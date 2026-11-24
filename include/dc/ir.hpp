@@ -75,13 +75,40 @@ enum class UnOp {
 
 bool isFpUnOp(UnOp op);
 
+// Condition-flag operations (IR v2). A Flag node yields ONE 1-bit result —
+// the named flag of the corresponding binary arithmetic — while the
+// arithmetic result itself is a separate Expr node (e.g. `a + b` as Bin::Add
+// plus `Flag(CarryAdd, a, b)` for its carry-out). This keeps every Expr a
+// single-result node, which all existing traversals assume. RV32 has no
+// flag-producing instructions, so no RV32 pass consumes these yet; they
+// exist so future x86/ARM lifters do not need hacks.
+enum class FlagOp : uint32_t {
+    CarryAdd,     // unsigned carry-out of lhs + rhs
+    CarrySub,     // unsigned borrow of lhs - rhs
+    OverflowAdd,  // signed overflow of lhs + rhs
+    OverflowSub,  // signed overflow of lhs - rhs
+};
+
+const char* flagOpName(FlagOp op);
+
 struct Expr;
 struct Stmt;
 using ExprPtr = std::shared_ptr<const Expr>;
 
 struct Expr {
+    // IR v2 kinds (additive infrastructure for future x86/ARM lifters —
+    // the RV32 lifter never produces them):
+    //   Extract:   bits [loBit, loBit + bits) of lhs; `bits` = slice width
+    //   Concat:    lhs (high) : rhs (low) join; `bits` = total width when
+    //              both operands carry one, else 0
+    //   ZeroExt:   zero-extend lhs to `bits` bits
+    //   SignExt:   sign-extend lhs to `bits` bits
+    //   Intrinsic: opaque `auxOp` id applied to `args` (the only n-ary
+    //              node; every other kind uses lhs/rhs/selElse)
+    //   Flag:      1-bit flag result; `auxOp` = FlagOp, lhs/rhs = operands
     enum class Kind { Imm, Reg, Ssa, Bin, Un, Load, Select, Opaque,
-                      FImm, Fma };
+                      FImm, Fma,
+                      Extract, Concat, ZeroExt, SignExt, Intrinsic, Flag };
 
     Kind kind = Kind::Opaque;
     int64_t imm = 0;
@@ -96,6 +123,18 @@ struct Expr {
     bool signExt = true;  // Load sign extension
     uint32_t fpSize = 0;  // Load: 4 (flw) / 8 (fld) marks an FP-typed load
     uint32_t fmaOp = 0;   // Fma: 0=fmadd, 1=fmsub, 2=fnmsub, 3=fnmadd
+
+    // IR v2 fields (all default to "unspecified"; see the Kind comment):
+    uint16_t bits = 0;    // explicit result width in bits (1/8/16/32/64/
+                          // 128/256); 0 = unspecified/legacy. Populated by
+                          // the factories where unambiguous: Imm/Reg/Ssa
+                          // -> 32, Load/FImm/Fma -> width*8, and the v2
+                          // kinds per their width parameter.
+    uint16_t loBit = 0;   // Extract: bit index of the slice's low end
+    uint32_t auxOp = 0;   // Intrinsic: intrinsic id; Flag: FlagOp value
+    // Intrinsic: argument list. Declared last so the hot scalar fields
+    // stay at their offsets; vector-of-shared_ptr is cheap to copy.
+    std::vector<ExprPtr> args;
 
     // Memoized isPure() result: -1 unknown, 0 false, 1 true. isPure() is a
     // pure function of the (immutable) node, so the cached value never goes
@@ -142,6 +181,16 @@ struct Expr {
     // selElse is the addend. `fmaOp` selects the sign variant.
     static ExprPtr makeFma(uint32_t fmaOp, uint32_t width, ExprPtr a,
                            ExprPtr b, ExprPtr c);
+
+    // IR v2 factories (all interned; no constant folding — the RV32
+    // lifter never builds these, so they stay opaque to the folder).
+    // Null/invalid operands yield makeOpaque(), matching the other makers.
+    static ExprPtr makeExtract(ExprPtr src, int loBit, int widthBits);
+    static ExprPtr makeConcat(ExprPtr hi, ExprPtr lo);
+    static ExprPtr makeZeroExt(ExprPtr src, int toBits);
+    static ExprPtr makeSignExt(ExprPtr src, int toBits);
+    static ExprPtr makeIntrinsic(uint32_t id, std::vector<ExprPtr> args);
+    static ExprPtr makeFlag(FlagOp op, ExprPtr lhs, ExprPtr rhs);
 
 private:
     void copyFrom(const Expr& o) noexcept;

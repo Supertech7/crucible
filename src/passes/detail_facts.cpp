@@ -239,6 +239,9 @@ int countRegReads(const ExprPtr& e, uint32_t r, const ArchInfo& arch) {
     int n = countRegReads(e->lhs, r) + countRegReads(e->rhs, r);
     if (e->kind == Expr::Kind::Select || e->kind == Expr::Kind::Fma)
         n += countRegReads(e->selElse, r);
+    // Intrinsic children live in `args`, not lhs/rhs/selElse.
+    if (e->kind == Expr::Kind::Intrinsic)
+        for (const auto& arg : e->args) n += countRegReads(arg, r, arch);
     return n;
 }
 

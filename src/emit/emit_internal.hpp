@@ -1057,6 +1057,47 @@ public:
                 precedence = p;
                 break;
             }
+            // IR v2 kinds: unreachable from the RV32 lifter, rendered only
+            // so --dump-ir/formatExpr never prints an empty string if a
+            // future lifter (or a hand-built test) produces them.
+            case Expr::Kind::Extract:
+                text = "__dc_extract(" + print(expr->lhs, 0) + ", " +
+                       std::to_string(expr->loBit) + ", " +
+                       std::to_string(expr->bits) + ")";
+                precedence = 100;
+                break;
+            case Expr::Kind::Concat:
+                text = "__dc_concat(" + print(expr->lhs, 0) + ", " +
+                       print(expr->rhs, 0) + ")";
+                precedence = 100;
+                break;
+            case Expr::Kind::ZeroExt:
+                text = "__dc_zext(" + print(expr->lhs, 0) + ", " +
+                       std::to_string(expr->bits) + ")";
+                precedence = 100;
+                break;
+            case Expr::Kind::SignExt:
+                text = "__dc_sext(" + print(expr->lhs, 0) + ", " +
+                       std::to_string(expr->bits) + ")";
+                precedence = 100;
+                break;
+            case Expr::Kind::Intrinsic: {
+                std::string t = "__dc_intrinsic_" +
+                                std::to_string(expr->auxOp) + "(";
+                for (size_t i = 0; i < expr->args.size(); ++i) {
+                    if (i != 0) t += ", ";
+                    t += print(expr->args[i], 0);
+                }
+                text = t + ")";
+                precedence = 100;
+                break;
+            }
+            case Expr::Kind::Flag:
+                text = std::string("__dc_flag_") +
+                       flagOpName(static_cast<FlagOp>(expr->auxOp)) + "(" +
+                       print(expr->lhs, 0) + ", " + print(expr->rhs, 0) + ")";
+                precedence = 100;
+                break;
             case Expr::Kind::Select: {
                 // C's `?:` sits below `||`; arms print one notch tighter so a
                 // nested select parenthesizes for readability (it would

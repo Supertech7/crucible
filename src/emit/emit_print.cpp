@@ -124,6 +124,19 @@ bool exprHasLoad(const ExprPtr& e) {
         case Expr::Kind::Fma:
             return exprHasLoad(e->lhs) || exprHasLoad(e->rhs) ||
                    exprHasLoad(e->selElse);
+        // IR v2 kinds (never produced by the RV32 lifter): recurse so a
+        // Load nested inside one still counts.
+        case Expr::Kind::Extract:
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
+            return exprHasLoad(e->lhs);
+        case Expr::Kind::Concat:
+        case Expr::Kind::Flag:
+            return exprHasLoad(e->lhs) || exprHasLoad(e->rhs);
+        case Expr::Kind::Intrinsic:
+            for (const auto& arg : e->args)
+                if (exprHasLoad(arg)) return true;
+            return false;
         default: return false;
     }
 }

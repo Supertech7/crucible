@@ -13,11 +13,22 @@ int exprCost(const ExprPtr& e, int depth, const ArchInfo& arch) {
             return 1 + exprCost(e->lhs, depth + 1) + exprCost(e->rhs, depth + 1);
         case Expr::Kind::Un:
         case Expr::Kind::Load:
+        case Expr::Kind::Extract:
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
             return 1 + exprCost(e->lhs, depth + 1);
         case Expr::Kind::Select:
         case Expr::Kind::Fma:
             return 1 + exprCost(e->lhs, depth + 1) + exprCost(e->rhs, depth + 1) +
                    exprCost(e->selElse, depth + 1);
+        case Expr::Kind::Concat:
+        case Expr::Kind::Flag:
+            return 1 + exprCost(e->lhs, depth + 1) + exprCost(e->rhs, depth + 1);
+        case Expr::Kind::Intrinsic: {
+            int c = 1;
+            for (const auto& arg : e->args) c += exprCost(arg, depth + 1);
+            return c;
+        }
         default:
             return 1;
     }

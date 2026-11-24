@@ -3459,6 +3459,8 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, b
         if (e->kind == Expr::Kind::Load && e->fpSize) return true;
         if (e->kind == Expr::Kind::Bin && isFpBinOp(e->binOp)) return true;
         if (e->kind == Expr::Kind::Un && isFpUnOp(e->unOp)) return true;
+        for (const auto& arg : e->args)
+            if (self(arg, self)) return true;
         return self(e->lhs, self) || self(e->rhs, self) || self(e->selElse, self);
     };
     bool anyFp = false;
@@ -3473,6 +3475,8 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, b
             (e->binOp == BinOp::Clmul || e->binOp == BinOp::ClmulH ||
              e->binOp == BinOp::ClmulR))
             return true;
+        for (const auto& arg : e->args)
+            if (self(arg, self)) return true;
         return self(e->lhs, self) || self(e->rhs, self) || self(e->selElse, self);
     };
     for (const auto& fn : functions) {

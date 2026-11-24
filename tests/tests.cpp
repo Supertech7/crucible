@@ -199,6 +199,94 @@ void testExpressions() {
     CHECK(dc::exprReadsReg(load, dc::rv::SP));
 }
 
+// IR v2 node kinds (Extract/Concat/ZeroExt/SignExt/Intrinsic/Flag):
+// additive infrastructure for future lifters — verify interning, purity,
+// read collection, and that the printer renders them without crashing.
+void testIrV2Nodes() {
+    using dc::Expr;
+    auto x = Expr::makeReg(dc::rv::A0);
+    auto y = Expr::makeReg(dc::rv::A1);
+
+    auto ex1 = Expr::makeExtract(x, 3, 8);
+    auto ex2 = Expr::makeExtract(x, 3, 8);
+    CHECK(ex1->kind == Expr::Kind::Extract);
+    CHECK(ex1->loBit == 3 && ex1->bits == 8);
+    CHECK(dc::sameExpr(ex1, ex2));
+    CHECK(ex1.get() == ex2.get());  // hash-consed to one canonical node
+    CHECK(!dc::sameExpr(ex1, Expr::makeExtract(x, 4, 8)));
+    CHECK(!dc::sameExpr(ex1, Expr::makeExtract(x, 3, 4)));
+    CHECK(dc::isPure(ex1));
+    CHECK(dc::exprReadsReg(ex1, dc::rv::A0));
+    CHECK(!dc::exprReadsReg(ex1, dc::rv::A2));
+
+    auto zx = Expr::makeZeroExt(x, 64);
+    CHECK(zx->kind == Expr::Kind::ZeroExt && zx->bits == 64);
+    CHECK(dc::isPure(zx));
+    auto sx = Expr::makeSignExt(Expr::makeImm(0xFF), 16);
+    CHECK(sx->kind == Expr::Kind::SignExt && sx->bits == 16);
+    CHECK(dc::isPure(sx));
+
+    auto cc = Expr::makeConcat(Expr::makeImm(0x12), Expr::makeImm(0x34));
+    CHECK(cc->kind == Expr::Kind::Concat);
+    CHECK(cc->bits == 64);  // 32 + 32 from the operand widths
+    CHECK(dc::isPure(cc));
+    CHECK(dc::sameExpr(cc, Expr::makeConcat(Expr::makeImm(0x12),
+                                            Expr::makeImm(0x34))));
+    CHECK(!dc::sameExpr(cc, Expr::makeConcat(Expr::makeImm(0x12),
+                                             Expr::makeImm(0x35))));
+
+    auto intr = Expr::makeIntrinsic(42, {x, y});
+    CHECK(intr->kind == Expr::Kind::Intrinsic && intr->auxOp == 42);
+    CHECK(intr->args.size() == 2);
+    CHECK(!dc::isPure(intr));  // intrinsics are conservatively impure
+    CHECK(dc::exprReadsReg(intr, dc::rv::A0));
+    CHECK(dc::exprReadsReg(intr, dc::rv::A1));
+    CHECK(!dc::exprReadsReg(intr, dc::rv::A2));
+    CHECK(dc::sameExpr(intr, Expr::makeIntrinsic(42, {x, y})));
+    CHECK(!dc::sameExpr(intr, Expr::makeIntrinsic(43, {x, y})));
+    CHECK(!dc::sameExpr(intr, Expr::makeIntrinsic(42, {x})));
+    CHECK(!dc::sameExpr(intr, Expr::makeIntrinsic(42, {y, x})));
+
+    auto fl = Expr::makeFlag(dc::FlagOp::CarryAdd, x, y);
+    CHECK(fl->kind == Expr::Kind::Flag);
+    CHECK(fl->bits == 1);
+    CHECK(fl->auxOp == static_cast<uint32_t>(dc::FlagOp::CarryAdd));
+    CHECK(dc::isPure(fl));
+    CHECK(dc::exprReadsReg(fl, dc::rv::A1));
+    CHECK(dc::sameExpr(fl, Expr::makeFlag(dc::FlagOp::CarryAdd, x, y)));
+    CHECK(!dc::sameExpr(fl, Expr::makeFlag(dc::FlagOp::OverflowSub, x, y)));
+
+    // collectReads sees children of every new kind, including Intrinsic's
+    // args vector.
+    std::unordered_set<uint32_t> reads;
+    dc::collectReads(Expr::makeConcat(Expr::makeExtract(x, 0, 8), y), reads);
+    CHECK(reads.count(dc::rv::A0) && reads.count(dc::rv::A1));
+    reads.clear();
+    dc::collectReads(Expr::makeFlag(dc::FlagOp::OverflowAdd, x, y), reads);
+    CHECK(reads.count(dc::rv::A0) && reads.count(dc::rv::A1));
+    reads.clear();
+    dc::collectReads(intr, reads);
+    CHECK(reads.count(dc::rv::A0) && reads.count(dc::rv::A1));
+
+    // The printer renders every new kind without crashing.
+    CHECK(!dc::formatExpr(ex1).empty());
+    CHECK(!dc::formatExpr(zx).empty());
+    CHECK(!dc::formatExpr(sx).empty());
+    CHECK(!dc::formatExpr(cc).empty());
+    CHECK(!dc::formatExpr(intr).empty());
+    CHECK(!dc::formatExpr(fl).empty());
+
+    // `bits` is populated on the legacy kinds where unambiguous.
+    CHECK(Expr::makeImm(1)->bits == 32);
+    CHECK(Expr::makeReg(dc::rv::A0)->bits == 32);
+    CHECK(Expr::makeSsa(7)->bits == 32);
+    CHECK(Expr::makeLoad(Expr::makeReg(dc::rv::SP), 4, true)->bits == 32);
+    CHECK(Expr::makeFImm(0, 8)->bits == 64);
+    CHECK(Expr::makeFma(0, 4, Expr::makeReg(dc::rv::F0),
+                        Expr::makeReg(dc::rv::fpRegAt(1)),
+                        Expr::makeReg(dc::rv::fpRegAt(2)))->bits == 32);
+}
+
 void testRv32Wrap() {
     using dc::BinOp;
     using dc::Expr;
@@ -12137,6 +12225,7 @@ int main() {
     testLift();
     testInsnAddr();
     testExpressions();
+    testIrV2Nodes();
     testRv32Wrap();
     testRv32DivRem();
     testMulHigh();

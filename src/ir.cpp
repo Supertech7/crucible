@@ -567,6 +567,11 @@ inline uint64_t hashChild(const ExprPtr& e) {
 // (e.g. `reg` on a Bin node) are excluded to maximize sharing.
 uint64_t exprHash(const Expr& e) {
     uint64_t h = static_cast<uint64_t>(e.kind) * 0x100000001b3ull;
+    // `bits` participates in equality for every kind (see
+    // exprFieldsEqual), so it must be hashed for every kind: an 8-bit and
+    // a 32-bit node with otherwise identical structure are different
+    // expressions.
+    h = mixHash(h, e.bits);
     switch (e.kind) {
         case Expr::Kind::Imm:
             h = mixHash(h, static_cast<uint64_t>(e.imm));
@@ -608,6 +613,28 @@ uint64_t exprHash(const Expr& e) {
             h = mixHash(h, hashChild(e.rhs));
             h = mixHash(h, hashChild(e.selElse));
             break;
+        case Expr::Kind::Extract:
+            h = mixHash(h, e.loBit);
+            h = mixHash(h, hashChild(e.lhs));
+            break;
+        case Expr::Kind::Concat:
+            h = mixHash(h, hashChild(e.lhs));
+            h = mixHash(h, hashChild(e.rhs));
+            break;
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
+            h = mixHash(h, hashChild(e.lhs));
+            break;
+        case Expr::Kind::Flag:
+            h = mixHash(h, e.auxOp);
+            h = mixHash(h, hashChild(e.lhs));
+            h = mixHash(h, hashChild(e.rhs));
+            break;
+        case Expr::Kind::Intrinsic:
+            h = mixHash(h, e.auxOp);
+            h = mixHash(h, e.args.size());
+            for (const ExprPtr& arg : e.args) h = mixHash(h, hashChild(arg));
+            break;
         case Expr::Kind::Opaque:
             break;  // never reaches the table; value unused
     }
@@ -619,6 +646,12 @@ uint64_t exprHash(const Expr& e) {
 // Children compare via sameExpr so the pointer fast path applies.
 bool exprFieldsEqual(const Expr& a, const Expr& b) {
     if (a.kind != b.kind) return false;
+    // `bits` distinguishes same-structure nodes of different widths (an
+    // 8-bit extract result is not a 32-bit one). Factories populate it
+    // deterministically, so legacy kinds compare equal exactly as before
+    // (their bits are either a fixed constant or 0=unspecified on both
+    // sides).
+    if (a.bits != b.bits) return false;
     switch (a.kind) {
         case Expr::Kind::Imm:
             return a.imm == b.imm;
@@ -643,6 +676,22 @@ bool exprFieldsEqual(const Expr& a, const Expr& b) {
             return a.fmaOp == b.fmaOp && a.width == b.width &&
                    sameExpr(a.lhs, b.lhs) && sameExpr(a.rhs, b.rhs) &&
                    sameExpr(a.selElse, b.selElse);
+        case Expr::Kind::Extract:
+            return a.loBit == b.loBit && sameExpr(a.lhs, b.lhs);
+        case Expr::Kind::Concat:
+            return sameExpr(a.lhs, b.lhs) && sameExpr(a.rhs, b.rhs);
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
+            return sameExpr(a.lhs, b.lhs);
+        case Expr::Kind::Flag:
+            return a.auxOp == b.auxOp && sameExpr(a.lhs, b.lhs) &&
+                   sameExpr(a.rhs, b.rhs);
+        case Expr::Kind::Intrinsic:
+            if (a.auxOp != b.auxOp || a.args.size() != b.args.size())
+                return false;
+            for (size_t i = 0; i < a.args.size(); ++i)
+                if (!sameExpr(a.args[i], b.args[i])) return false;
+            return true;
         case Expr::Kind::Opaque:
             return false;  // same as sameExpr: opaques never compare equal
     }
@@ -665,6 +714,10 @@ void Expr::copyFrom(const Expr& o) noexcept {
     signExt = o.signExt;
     fpSize = o.fpSize;
     fmaOp = o.fmaOp;
+    bits = o.bits;
+    loBit = o.loBit;
+    auxOp = o.auxOp;
+    args = o.args;
     pureCache.store(o.pureCache.load(std::memory_order_relaxed),
                     std::memory_order_relaxed);
 }
@@ -694,6 +747,7 @@ ExprPtr Expr::makeImm(int64_t value) {
     Expr e;
     e.kind = Kind::Imm;
     e.imm = value;
+    e.bits = 32;  // RV32 word
     return intern(std::move(e));
 }
 
@@ -701,6 +755,7 @@ ExprPtr Expr::makeReg(uint32_t reg) {
     Expr e;
     e.kind = Kind::Reg;
     e.reg = reg;
+    e.bits = 32;  // RV32 word
     return intern(std::move(e));
 }
 
@@ -708,6 +763,7 @@ ExprPtr Expr::makeSsa(uint32_t id) {
     Expr e;
     e.kind = Kind::Ssa;
     e.ssa = id;
+    e.bits = 32;  // SSA versions name 32-bit register values
     return intern(std::move(e));
 }
 
@@ -1275,6 +1331,7 @@ ExprPtr Expr::makeLoad(ExprPtr addr, uint32_t width, bool signExt,
     e.width = width;
     e.signExt = signExt;
     e.fpSize = fpSize;
+    e.bits = static_cast<uint16_t>(width * 8);
     return intern(std::move(e));
 }
 
@@ -1283,6 +1340,7 @@ ExprPtr Expr::makeFImm(int64_t bits, uint32_t width) {
     e.kind = Kind::FImm;
     e.imm = bits;
     e.width = width;
+    e.bits = static_cast<uint16_t>(width * 8);
     return intern(std::move(e));
 }
 
@@ -1300,6 +1358,7 @@ ExprPtr Expr::makeFma(uint32_t fmaOp, uint32_t width, ExprPtr a, ExprPtr b,
     e.kind = Kind::Fma;
     e.fmaOp = fmaOp;
     e.width = width;
+    e.bits = static_cast<uint16_t>(width * 8);
     e.lhs = std::move(a);
     e.rhs = std::move(b);
     e.selElse = std::move(c);
@@ -1340,6 +1399,76 @@ ExprPtr Expr::makeOpaque() {
     return intern(std::move(e));
 }
 
+// ---------------------------------------------------------------------------
+// IR v2 factories. None of these fold: the RV32 lifter never builds them,
+// and a future lifter gets exact structural nodes it can pattern-match.
+// ---------------------------------------------------------------------------
+
+ExprPtr Expr::makeExtract(ExprPtr src, int loBit, int widthBits) {
+    if (!src || loBit < 0 || widthBits <= 0 || widthBits > 0xffff ||
+        loBit > 0xffff) {
+        return makeOpaque();
+    }
+    Expr e;
+    e.kind = Kind::Extract;
+    e.lhs = std::move(src);
+    e.loBit = static_cast<uint16_t>(loBit);
+    e.bits = static_cast<uint16_t>(widthBits);
+    return intern(std::move(e));
+}
+
+ExprPtr Expr::makeConcat(ExprPtr hi, ExprPtr lo) {
+    if (!hi || !lo) return makeOpaque();
+    Expr e;
+    e.kind = Kind::Concat;
+    // Result width is known only when both halves carry one.
+    if (hi->bits != 0 && lo->bits != 0 &&
+        hi->bits + lo->bits <= 0xffff) {
+        e.bits = static_cast<uint16_t>(hi->bits + lo->bits);
+    }
+    e.lhs = std::move(hi);  // high bits
+    e.rhs = std::move(lo);  // low bits
+    return intern(std::move(e));
+}
+
+ExprPtr Expr::makeZeroExt(ExprPtr src, int toBits) {
+    if (!src || toBits <= 0 || toBits > 0xffff) return makeOpaque();
+    Expr e;
+    e.kind = Kind::ZeroExt;
+    e.lhs = std::move(src);
+    e.bits = static_cast<uint16_t>(toBits);
+    return intern(std::move(e));
+}
+
+ExprPtr Expr::makeSignExt(ExprPtr src, int toBits) {
+    if (!src || toBits <= 0 || toBits > 0xffff) return makeOpaque();
+    Expr e;
+    e.kind = Kind::SignExt;
+    e.lhs = std::move(src);
+    e.bits = static_cast<uint16_t>(toBits);
+    return intern(std::move(e));
+}
+
+ExprPtr Expr::makeIntrinsic(uint32_t id, std::vector<ExprPtr> args) {
+    Expr e;
+    e.kind = Kind::Intrinsic;
+    e.auxOp = id;
+    e.bits = 0;  // intrinsic result width is id-defined; left unspecified
+    e.args = std::move(args);
+    return intern(std::move(e));
+}
+
+ExprPtr Expr::makeFlag(FlagOp op, ExprPtr lhs, ExprPtr rhs) {
+    if (!lhs || !rhs) return makeOpaque();
+    Expr e;
+    e.kind = Kind::Flag;
+    e.auxOp = static_cast<uint32_t>(op);
+    e.bits = 1;  // flag results are single-bit
+    e.lhs = std::move(lhs);
+    e.rhs = std::move(rhs);
+    return intern(std::move(e));
+}
+
 bool isPure(const ExprPtr& expr) {
     if (!expr) return false;
     // Memoized per node: isPure is deterministic on the immutable tree, so
@@ -1369,6 +1498,21 @@ bool isPure(const ExprPtr& expr) {
             result = isPure(expr->lhs) && isPure(expr->rhs) &&
                      isPure(expr->selElse);
             break;
+        case Expr::Kind::Extract:
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
+            result = isPure(expr->lhs);
+            break;
+        case Expr::Kind::Concat:
+        case Expr::Kind::Flag:
+            result = isPure(expr->lhs) && isPure(expr->rhs);
+            break;
+        case Expr::Kind::Intrinsic:
+            // Conservative: intrinsics may trap, touch memory, or mutate
+            // state (barriers, atomics, fences). No purity table exists
+            // yet, so an intrinsic is never pure regardless of its args.
+            result = false;
+            break;
         case Expr::Kind::Load:
         case Expr::Kind::Opaque:
             result = false;
@@ -1395,7 +1539,17 @@ bool exprReadsReg(const ExprPtr& expr, uint32_t reg) {
             return exprReadsReg(expr->lhs, reg) || exprReadsReg(expr->rhs, reg) ||
                    exprReadsReg(expr->selElse, reg);
         case Expr::Kind::Load:
+        case Expr::Kind::Extract:
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
             return exprReadsReg(expr->lhs, reg);
+        case Expr::Kind::Concat:
+        case Expr::Kind::Flag:
+            return exprReadsReg(expr->lhs, reg) || exprReadsReg(expr->rhs, reg);
+        case Expr::Kind::Intrinsic:
+            for (const auto& arg : expr->args)
+                if (exprReadsReg(arg, reg)) return true;
+            return false;
         case Expr::Kind::Imm:
         case Expr::Kind::Ssa:
         case Expr::Kind::Opaque:
@@ -1445,6 +1599,29 @@ ExprPtr resolveRegExprs(const ExprPtr& e,
             return Expr::makeSelect(resolveRegExprs(e->lhs, defs, depth + 1),
                                     resolveRegExprs(e->rhs, defs, depth + 1),
                                     resolveRegExprs(e->selElse, defs, depth + 1));
+        case Expr::Kind::Extract:
+            return Expr::makeExtract(resolveRegExprs(e->lhs, defs, depth + 1),
+                                     e->loBit, e->bits);
+        case Expr::Kind::Concat:
+            return Expr::makeConcat(resolveRegExprs(e->lhs, defs, depth + 1),
+                                    resolveRegExprs(e->rhs, defs, depth + 1));
+        case Expr::Kind::ZeroExt:
+            return Expr::makeZeroExt(resolveRegExprs(e->lhs, defs, depth + 1),
+                                     e->bits);
+        case Expr::Kind::SignExt:
+            return Expr::makeSignExt(resolveRegExprs(e->lhs, defs, depth + 1),
+                                     e->bits);
+        case Expr::Kind::Flag:
+            return Expr::makeFlag(static_cast<FlagOp>(e->auxOp),
+                                  resolveRegExprs(e->lhs, defs, depth + 1),
+                                  resolveRegExprs(e->rhs, defs, depth + 1));
+        case Expr::Kind::Intrinsic: {
+            std::vector<ExprPtr> args;
+            args.reserve(e->args.size());
+            for (const auto& arg : e->args)
+                args.push_back(resolveRegExprs(arg, defs, depth + 1));
+            return Expr::makeIntrinsic(e->auxOp, std::move(args));
+        }
         default:
             return e;
     }
@@ -1475,6 +1652,19 @@ void collectReads(const ExprPtr& expr, std::unordered_set<uint32_t>& reads) {
             collectReads(expr->lhs, reads);
             collectReads(expr->rhs, reads);
             collectReads(expr->selElse, reads);
+            break;
+        case Expr::Kind::Extract:
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
+            collectReads(expr->lhs, reads);
+            break;
+        case Expr::Kind::Concat:
+        case Expr::Kind::Flag:
+            collectReads(expr->lhs, reads);
+            collectReads(expr->rhs, reads);
+            break;
+        case Expr::Kind::Intrinsic:
+            for (const auto& arg : expr->args) collectReads(arg, reads);
             break;
         case Expr::Kind::Imm:
         case Expr::Kind::Ssa:
@@ -1640,6 +1830,19 @@ void collectExprImms(const ExprPtr& expr, std::unordered_set<Addr>& imms) {
             collectExprImms(expr->rhs, imms);
             collectExprImms(expr->selElse, imms);
             break;
+        case Expr::Kind::Extract:
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
+            collectExprImms(expr->lhs, imms);
+            break;
+        case Expr::Kind::Concat:
+        case Expr::Kind::Flag:
+            collectExprImms(expr->lhs, imms);
+            collectExprImms(expr->rhs, imms);
+            break;
+        case Expr::Kind::Intrinsic:
+            for (const auto& arg : expr->args) collectExprImms(arg, imms);
+            break;
         case Expr::Kind::Reg:
         case Expr::Kind::Ssa:
         case Expr::Kind::Opaque:
@@ -1724,6 +1927,16 @@ const char* binOpSymbol(BinOp op) {
         case BinOp::FEqS: case BinOp::FEqD: return "==";
         case BinOp::FLtS: case BinOp::FLtD: return "<";
         case BinOp::FLeS: case BinOp::FLeD: return "<=";
+    }
+    return "?";
+}
+
+const char* flagOpName(FlagOp op) {
+    switch (op) {
+        case FlagOp::CarryAdd: return "carry_add";
+        case FlagOp::CarrySub: return "carry_sub";
+        case FlagOp::OverflowAdd: return "overflow_add";
+        case FlagOp::OverflowSub: return "overflow_sub";
     }
     return "?";
 }
