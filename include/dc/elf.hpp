@@ -118,6 +118,9 @@ public:
     // not hashed, so it is a heuristic warning source, not a guarantee.
     uint64_t fingerprint() const;
     const std::vector<ElfSection>& sections() const { return sections_; }
+    // Program headers (all types, including non-PT_LOAD). Loaders that
+    // build a mapped image (BinaryImage::fromElf) need the PT_LOAD ranges.
+    const std::vector<ElfSegment>& segments() const { return segments_; }
     // Raw bytes of a named section (e.g. ".debug_info") — works for
     // non-alloc sections that `view()` cannot reach. Empty span when the
     // section is missing or has no file bytes (SHT_NOBITS).

@@ -1,6 +1,7 @@
 #include "dc/cfg.hpp"
 #include "dc/dwarf.hpp"
 #include "dc/elf.hpp"
+#include "dc/image.hpp"
 #include "dc/emit.hpp"
 #include "dc/interp.hpp"
 #include "dc/ir.hpp"
@@ -9,6 +10,7 @@
 #include "dc/riscv.hpp"
 #include "dc/ssa.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -2940,6 +2942,225 @@ void testElfRelocations() {
     CHECK(u32(0x2010) == 0);                    // R_RISCV_64 high word
     CHECK(u32(0x2014) == (0x1040u - 0x2014u));  // 32_PCREL wraps mod 2^32
     CHECK(u32(0x2018) == 0x2100);               // REL: in-place 0x100 + obj
+}
+
+void testBinaryImage() {
+    // Synthetic ET_EXEC with two PT_LOAD segments (RX .text, RW .data+.bss)
+    // and a .symtab holding one function and one object. Exercises
+    // BinaryImage::fromElf end to end: segment bytes, BSS zero-fill,
+    // unified symbols/imports/exports, hashing, and the patch layer.
+    //
+    // Layout: ehdr(52) phdrs(2*32) .text(8) .data(16) .strtab(10)
+    //         .symtab(48) .shstrtab(44) pad shdrs(7*40)
+    size_t off = 52 + 2 * 32;
+    const size_t textOff = off; off += 8;
+    const size_t dataOff = off; off += 16;
+    const size_t strtabOff = off; off += 10;
+    const size_t symtabOff = off; off += 48;
+    const size_t shstrOff = off; off += 44;
+    const size_t shoff = (off + 3) & ~static_cast<size_t>(3);
+    std::vector<uint8_t> bytes(shoff + 7 * 40, 0);
+    const auto put16 = [&](size_t o, uint16_t v) {
+        bytes[o] = static_cast<uint8_t>(v);
+        bytes[o + 1] = static_cast<uint8_t>(v >> 8);
+    };
+    const auto put32 = [&](size_t o, uint32_t v) {
+        for (int i = 0; i < 4; ++i) bytes[o + i] = static_cast<uint8_t>(v >> (8 * i));
+    };
+
+    // ELF header: ET_EXEC, EM_RISCV, entry 0x1000.
+    bytes[0] = 0x7f; bytes[1] = 'E'; bytes[2] = 'L'; bytes[3] = 'F';
+    bytes[4] = 1; bytes[5] = 1; bytes[6] = 1;
+    put16(16, 2);       // ET_EXEC
+    put16(18, 243);     // EM_RISCV
+    put32(20, 1);
+    put32(24, 0x1000);  // entry -> .text
+    put32(28, 52);      // phoff
+    put32(32, static_cast<uint32_t>(shoff));
+    put16(40, 52);
+    put16(42, 32);      // phentsize
+    put16(44, 2);       // phnum
+    put16(46, 40);      // shentsize
+    put16(48, 7);       // shnum
+    put16(50, 6);       // shstrndx
+
+    // PT_LOAD 1: RX, .text only. PT_LOAD 2: RW, .data + 8-byte BSS tail.
+    const auto putPh = [&](uint32_t idx, uint32_t offset, uint32_t vaddr,
+                           uint32_t filesz, uint32_t memsz, uint32_t flags) {
+        const size_t p = 52 + static_cast<size_t>(idx) * 32;
+        put32(p + 0, 1);  // PT_LOAD
+        put32(p + 4, offset);
+        put32(p + 8, vaddr);
+        put32(p + 16, filesz);
+        put32(p + 20, memsz);
+        put32(p + 24, flags);
+    };
+    putPh(0, static_cast<uint32_t>(textOff), 0x1000, 8, 8, 5);    // R+X
+    putPh(1, static_cast<uint32_t>(dataOff), 0x1010, 16, 24, 6);  // R+W
+
+    put32(textOff, 0x00000013u);      // nop
+    put32(textOff + 4, 0x00000013u);  // nop
+    put32(dataOff, 42u);              // gvar = 42 (.data @ 0x1010)
+
+    // .strtab: "\0add\0gvar\0" — name offsets 1 and 5.
+    const char* strtab = "\0add\0gvar\0";
+    for (size_t i = 0; i < 10; ++i)
+        bytes[strtabOff + i] = static_cast<uint8_t>(strtab[i]);
+
+    // .symtab (3 x 16-byte Elf32_Sym): null, add (FUNC in .text),
+    // gvar (OBJECT in .data).
+    const auto putSym = [&](uint32_t idx, uint32_t name, uint32_t value,
+                            uint32_t size, uint8_t info, uint16_t shndx) {
+        const size_t o = symtabOff + idx * 16;
+        put32(o + 0, name);
+        put32(o + 4, value);
+        put32(o + 8, size);
+        bytes[o + 12] = info;
+        bytes[o + 13] = 0;
+        put16(o + 14, shndx);
+    };
+    putSym(1, 1, 0x1000, 8, 0x12, 1);   // add: STB_GLOBAL|STT_FUNC -> .text
+    putSym(2, 5, 0x1010, 4, 0x11, 2);   // gvar: STB_GLOBAL|STT_OBJECT -> .data
+
+    // .shstrtab name offsets: .text=1 .data=7 .bss=13 .strtab=18
+    //                        .symtab=26 .shstrtab=34
+    const char* shstr =
+        "\0.text\0.data\0.bss\0.strtab\0.symtab\0.shstrtab\0";
+    for (size_t i = 0; i < 44; ++i)
+        bytes[shstrOff + i] = static_cast<uint8_t>(shstr[i]);
+
+    const auto putShdr = [&](uint32_t idx, uint32_t name, uint32_t type,
+                             uint32_t flags, uint32_t addr, uint32_t offset,
+                             uint32_t size, uint32_t link, uint32_t entsize) {
+        const size_t o = shoff + idx * 40;
+        put32(o + 0, name);
+        put32(o + 4, type);
+        put32(o + 8, flags);
+        put32(o + 12, addr);
+        put32(o + 16, offset);
+        put32(o + 20, size);
+        put32(o + 24, link);
+        put32(o + 36, entsize);
+    };
+    putShdr(1, 1, 1, 0x6, 0x1000, static_cast<uint32_t>(textOff), 8, 0, 0);
+    putShdr(2, 7, 1, 0x3, 0x1010, static_cast<uint32_t>(dataOff), 16, 0, 0);
+    putShdr(3, 13, 8, 0x3, 0x1020, 0, 8, 0, 0);  // .bss: SHT_NOBITS
+    putShdr(4, 18, 3, 0, 0, static_cast<uint32_t>(strtabOff), 10, 0, 0);
+    putShdr(5, 26, 2, 0, 0, static_cast<uint32_t>(symtabOff), 48, 4, 16);
+    putShdr(6, 34, 3, 0, 0, static_cast<uint32_t>(shstrOff), 44, 0, 0);
+
+    const char* path = "dc_test_image.elf";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    auto elf = dc::ElfFile::load(path);
+    std::remove(path);
+    CHECK(elf.has_value());
+    if (!elf) {
+        std::cerr << "testBinaryImage load failed: " << elf.error << "\n";
+        return;
+    }
+
+    dc::BinaryImage img = dc::BinaryImage::fromElf(*elf);
+
+    // Scalar properties.
+    CHECK(img.entry() == 0x1000);
+    CHECK(img.entryPoints.size() == 1 && img.entryPoints[0] == 0x1000);
+    CHECK(img.imageBase() == 0x1000);
+    CHECK(img.arch() == dc::ArchId::RV32);
+    CHECK(img.segments.size() == 2);
+    CHECK(img.relocations.empty());  // ElfFile applies relocs during load
+
+    // Section metadata: perms and NOBITS flag.
+    const dc::ImageSection* text = img.sectionAt(0x1000);
+    CHECK(text && text->name == ".text");
+    if (text) {
+        CHECK(dc::hasPerm(text->perms, dc::Perm::Read));
+        CHECK(dc::hasPerm(text->perms, dc::Perm::Exec));
+        CHECK(!dc::hasPerm(text->perms, dc::Perm::Write));
+    }
+    const dc::ImageSection* bss = img.sectionAt(0x1020);
+    CHECK(bss && bss->name == ".bss");
+    if (bss) CHECK(dc::hasPerm(bss->perms, dc::Perm::Nobits));
+
+    // view() agrees with ElfFile::view() on file-backed bytes.
+    auto elfView = elf->view(0x1000, 8);
+    auto imgView = img.view(0x1000, 8);
+    CHECK(elfView.has_value() && imgView.has_value());
+    if (elfView && imgView) {
+        CHECK(elfView->size() == imgView->size());
+        CHECK(std::equal(elfView->begin(), elfView->end(), imgView->begin()));
+    }
+    CHECK(img.readU32(0x1010).value_or(0) == 42);
+    CHECK(img.readU16(0x1000).value_or(0) == 0x0013);
+
+    // BSS tail reads as zeros through the materialized segment storage.
+    auto bssBytes = img.view(0x1020, 8);
+    CHECK(bssBytes.has_value() && bssBytes->size() == 8);
+    if (bssBytes) {
+        for (uint8_t b : *bssBytes) CHECK(b == 0);
+    }
+    CHECK(!img.view(0x9000, 4).has_value());
+
+    // Permission queries track the PT_LOAD flags.
+    CHECK(img.isExecutable(0x1000, 8));
+    CHECK(!img.isWritable(0x1000, 8));
+    CHECK(img.isWritable(0x1010, 16));
+    CHECK(img.isReadable(0x1020, 8));
+    CHECK(img.segmentAt(0x1018) != nullptr);
+
+    // Unified symbols: add=Function, gvar=Object; both are global exports.
+    const dc::ImageSymbol* add = nullptr;
+    const dc::ImageSymbol* gvar = nullptr;
+    for (const auto& s : img.symbols) {
+        if (s.name == "add") add = &s;
+        if (s.name == "gvar") gvar = &s;
+    }
+    CHECK(add && add->kind == dc::SymbolKind::Function && add->value == 0x1000);
+    CHECK(gvar && gvar->kind == dc::SymbolKind::Object && gvar->value == 0x1010);
+    CHECK(img.imports.empty());
+    CHECK(img.exports.size() == 2);
+
+    // SHA-256: known-answer vectors plus image-level stability.
+    const std::string abc = "abc";
+    CHECK(dc::BinaryImage::sha256Hex(
+              std::span<const uint8_t>(
+                  reinterpret_cast<const uint8_t*>(abc.data()), abc.size())) ==
+          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(dc::BinaryImage::sha256Hex({}) ==
+          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    CHECK(img.sha256().size() == 64);
+    CHECK(img.sha256() == dc::BinaryImage::fromElf(*elf).sha256());
+    CHECK(img.sectionHash(".text") ==
+          dc::BinaryImage::sha256Hex(*imgView));
+
+    // FNV fingerprint is stable across identical adaptations.
+    CHECK(img.fingerprint() == dc::BinaryImage::fromElf(*elf).fingerprint());
+
+    // Patch layer: patch .data, observe via view(), revert via the
+    // returned original bytes. Patching RX storage is allowed.
+    const uint8_t newWord[4] = {0x13, 0x00, 0x00, 0x00};
+    auto orig = img.patchBytes(0x1010, std::span<const uint8_t>(newWord, 4));
+    CHECK(orig.has_value() && orig->size() == 4);
+    if (orig) CHECK((*orig)[0] == 42 && (*orig)[1] == 0);
+    auto patched = img.view(0x1010, 4);
+    CHECK(patched.has_value() && (*patched)[0] == 0x13);
+    CHECK(img.readU32(0x1010).value_or(0) == 0x13);
+
+    // RX segment storage is patchable too (analysis-side edits).
+    auto origText = img.patchBytes(0x1000, std::span<const uint8_t>(newWord, 4));
+    CHECK(origText.has_value());
+
+    // Revert both patches; unmapped addresses refuse.
+    CHECK(img.restoreBytes(0x1010, *orig));
+    if (origText) CHECK(img.restoreBytes(0x1000, *origText));
+    CHECK(img.readU32(0x1010).value_or(0) == 42);
+    CHECK(img.readU32(0x1000).value_or(0) == 0x13);
+    CHECK(!img.patchBytes(0x9000, std::span<const uint8_t>(newWord, 4)).has_value());
+    CHECK(img.patches().size() == 4);
+    CHECK(img.exportPatched().size() == 4);
 }
 
 void testIndirectJumpCfg() {
@@ -12255,6 +12476,7 @@ int main() {
     testRvcEmuParity();
     testElfLoader();
     testElfRelocations();
+    testBinaryImage();
     testIndirectJumpCfg();
     testEmitPolish();
     testFrameRecovery();

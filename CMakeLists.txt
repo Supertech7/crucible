@@ -9,6 +9,7 @@ add_library(dc
     src/ir.cpp
     src/arch.cpp
     src/elf.cpp
+    src/image.cpp
     src/riscv.cpp
     src/cfg.cpp
     src/passes.cpp

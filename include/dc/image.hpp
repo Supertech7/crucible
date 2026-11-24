@@ -1,0 +1,266 @@
+#pragma once
+
+// Format-agnostic binary image model (BUILD_PLAN Phase 1, Workstream 1.1).
+//
+// BinaryImage is the loader-facing view of a target program: segments carry
+// the materialized address space, sections/symbols/relocations/imports are
+// metadata future format loaders (ELF64, PE/PE+, Mach-O, raw/IHex/SRec)
+// populate. ElfFile remains the ELF32 pipeline loader; BinaryImage::fromElf
+// adapts it without changing any consumer.
+//
+// Address-space model: every ImageSegment declares an AddrSpace. Only
+// AddrSpace::Ram is produced today (from PT_LOAD / flat sections); Overlay
+// (e.g. Mach-O __LINKEDIT overlays, overlay managers) and External (memory
+// owned by another image, e.g. shared-library GOT views) exist so later
+// loaders do not need an ABI break. view() currently serves bytes for any
+// materialized segment regardless of space — space is metadata until a
+// consumer needs the distinction.
+//
+// Byte model (slice-1 decision): each segment's storage is a flat
+// std::vector<uint8_t> sized to memsz. File-backed bytes occupy the first
+// filesz bytes; the memsz-filesz tail — including all NOBITS/.bss — is
+// materialized as zeros so view() answers for the whole mapped range
+// uniformly. Memory cost is bounded by total memsz, which the ELF32 loader
+// already bounds to 4 GiB. A sparse/paged model is deferred until images
+// outgrow resident memory.
+//
+// Patch layer: patchBytes()/restoreBytes() form a copy-write-free edit
+// channel over segment storage — the working bytes ARE the image, so
+// view()/readU32() see patches immediately. Every write through the patch
+// API is appended to an ordered log; exportPatched() replays that log to
+// reconstruct (or persist) the delta. patchBytes() returns the pre-patch
+// bytes so callers can revert via restoreBytes(). Permissions do NOT gate
+// patching: Perm describes the loaded image's intended access rights
+// (isWritable() etc.), while patching is an analysis-side operation (e.g.
+// nop-ing RX code for a patched variant) that must reach RX segments too.
+
+#include "dc/arch.hpp"
+#include "dc/elf.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace dc {
+
+// Access rights bitmask. Nobits marks sections/segments whose bytes are not
+// file-backed (zero-fill on load); it is meaningful on ImageSection only.
+enum class Perm : uint8_t {
+    Read = 1,
+    Write = 2,
+    Exec = 4,
+    Nobits = 8,
+};
+
+constexpr Perm operator|(Perm a, Perm b) {
+    return static_cast<Perm>(static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
+}
+constexpr Perm operator&(Perm a, Perm b) {
+    return static_cast<Perm>(static_cast<uint8_t>(a) & static_cast<uint8_t>(b));
+}
+constexpr Perm operator~(Perm a) {
+    return static_cast<Perm>(~static_cast<uint8_t>(a));
+}
+// True when every bit of `flag` is present in `set`.
+constexpr bool hasPerm(Perm set, Perm flag) {
+    return (static_cast<uint8_t>(set) & static_cast<uint8_t>(flag)) ==
+           static_cast<uint8_t>(flag);
+}
+
+// Which address space a segment's bytes live in. See header comment.
+enum class AddrSpace : uint8_t {
+    Ram,       // the loaded image's own address space (all of slice 1)
+    Overlay,   // aliased/mapped-over region (reserved)
+    External,  // bytes owned by another image (reserved)
+};
+
+// Unified symbol classification — a superset of ElfSymbol (Function/Object),
+// ElfExternal (External), ElfString (String), and traversal-discovered
+// functions (Function or Label).
+enum class SymbolKind : uint8_t {
+    Function,
+    Object,
+    External,  // undefined/imported symbol (no image address)
+    String,    // defined-string literal; demangled holds the text
+    Label,     // address-only marker (jump-table target, discovered head)
+};
+
+// Relocation classes covering what format loaders surface. Values are
+// deliberately coarse: they describe the *shape* of the fixup, not a
+// per-architecture relocation number — arch-specific kinds belong to a
+// later relocation IR if/when consumers need them.
+enum class RelocKind : uint8_t {
+    None,
+    Absolute32,    // word32:   S + A
+    Absolute64,    // word64:   S + A
+    Relative,      // wordclass: B + A (base-relative, e.g. R_RISCV_RELATIVE)
+    JumpSlot,      // PLT/GOT slot: S
+    PCRelative32,  // word32:   S + A - P
+    Other,
+};
+
+// One mapped section (ELF section header equivalent). Fields mirror
+// ElfSection where they overlap so adapters stay mechanical.
+struct ImageSection {
+    std::string name;
+    Addr addr = 0;
+    uint64_t size = 0;
+    Perm perms = static_cast<Perm>(0);
+    bool fileBacked = false;   // bytes come from the file image (vs zero-fill)
+    uint64_t fileOffset = 0;   // offset into the source file image
+};
+
+// One mapped memory range with materialized storage. filesz <= memsz; the
+// tail [vaddr+filesz, vaddr+memsz) reads as zeros.
+struct ImageSegment {
+    Addr vaddr = 0;
+    uint64_t memsz = 0;
+    uint64_t filesz = 0;
+    Perm perms = static_cast<Perm>(0);
+    AddrSpace space = AddrSpace::Ram;
+};
+
+// Unified symbol record. `demangled` is reserved for a future demangler;
+// loaders leave it empty.
+struct ImageSymbol {
+    std::string name;
+    Addr value = 0;
+    uint64_t size = 0;
+    SymbolKind kind = SymbolKind::Label;
+    std::string demangled;
+};
+
+// A relocation site. Populated by loaders that retain raw fixup tables;
+// ElfFile applies relocations internally during load() and does not expose
+// them, so fromElf() leaves BinaryImage::relocations empty for now.
+struct RelocEntry {
+    Addr offset = 0;        // address of the relocated word
+    Addr target = 0;        // resolved target (S or B+A, loader-defined)
+    RelocKind kind = RelocKind::None;
+    int64_t addend = 0;
+    std::string symbol;     // referenced symbol name, empty if anonymous
+};
+
+// One recorded patch write (see exportPatched()).
+struct ImagePatch {
+    Addr addr = 0;
+    std::vector<uint8_t> bytes;
+};
+
+class BinaryImage {
+public:
+    // ---- metadata (public record; loaders populate before use) ----
+    // `segments` must be populated via addSegment() so the parallel storage
+    // stays index-aligned; pushing ImageSegment entries directly leaves them
+    // invisible to view()/patches.
+    std::vector<ImageSection> sections;
+    std::vector<ImageSegment> segments;
+    std::vector<ImageSymbol> symbols;
+    // Undefined symbols the image references (ELF dynsym UNDEF, PE imports).
+    std::vector<ImageSymbol> imports;
+    // Defined symbols visible to other images (ELF dynsym defined globals).
+    std::vector<ImageSymbol> exports;
+    // entryPoints[0] is the primary entry point (ELF e_entry); later entries
+    // will carry .init_array-style secondary entries.
+    std::vector<Addr> entryPoints;
+    std::vector<RelocEntry> relocations;
+
+    // ---- scalar properties ----
+    void setArch(ArchId id) { arch_ = id; }
+    ArchId arch() const { return arch_; }
+    void setImageBase(Addr base) { imageBase_ = base; }
+    Addr imageBase() const { return imageBase_; }
+    // Primary entry point; 0 when the image declares none.
+    Addr entry() const { return entryPoints.empty() ? Addr{0} : entryPoints.front(); }
+
+    // ---- segment construction (loader API) ----
+    // Appends a segment and its memsz-byte storage. `bytes` supplies the
+    // initial contents: its first min(bytes.size(), memsz) bytes are copied
+    // verbatim (file-backed image bytes, already relocated by the source
+    // loader where applicable); any shortfall — including the entire
+    // memsz-filesz NOBITS tail — is zero-filled. filesz is taken from
+    // desc.filesz, clamped to memsz.
+    void addSegment(const ImageSegment& desc, std::span<const uint8_t> bytes);
+    // Same, taking ownership of a sized buffer (moved, not copied).
+    void addSegment(const ImageSegment& desc, std::vector<uint8_t>&& bytes);
+
+    // ---- byte access ----
+    // [addr, addr+length) must lie fully inside ONE materialized segment;
+    // returns nullopt for unmapped or out-of-range requests. length==0
+    // yields an engaged empty span (mirrors ElfFile::view).
+    std::optional<std::span<const uint8_t>> view(Addr addr, size_t length) const;
+    std::optional<uint32_t> readU32(Addr addr) const;
+    std::optional<uint16_t> readU16(Addr addr) const;
+
+    // Permission queries: the whole range must be contained in a single
+    // segment carrying the requested Perm bit(s).
+    bool isReadable(Addr addr, size_t length) const;
+    bool isWritable(Addr addr, size_t length) const;
+    bool isExecutable(Addr addr, size_t length) const;
+
+    // Containment lookups (first match wins; sectionAt prefers an exec
+    // section over an earlier non-exec overlap, matching ElfFile).
+    const ImageSection* sectionAt(Addr addr) const;
+    const ImageSegment* segmentAt(Addr addr) const;
+
+    // ---- patch layer ----
+    // Writes `bytes` at `addr` (must be fully inside one segment's storage).
+    // Returns a COPY of the pre-patch bytes for revert via restoreBytes(),
+    // or nullopt when unmapped.
+    std::optional<std::vector<uint8_t>> patchBytes(Addr addr,
+                                                 std::span<const uint8_t> bytes);
+    // Writes `bytes` back at `addr` (typically the vector patchBytes()
+    // returned). Returns false when unmapped. Like patchBytes this appends
+    // to the patch log, so exportPatched() still reproduces the final state.
+    bool restoreBytes(Addr addr, std::span<const uint8_t> bytes);
+    // Ordered record of every write performed through the patch API.
+    // Replaying the entries in order over a pristine image reproduces the
+    // current bytes; an empty vector means the image is unpatched.
+    const std::vector<ImagePatch>& patches() const { return patchLog_; }
+    std::vector<ImagePatch> exportPatched() const { return patchLog_; }
+
+    // ---- hashing ----
+    // SHA-256 (lowercase hex) over the materialized image: every segment's
+    // memsz bytes, in segment order. Metadata (perms, symbols) is NOT
+    // hashed — this identifies the byte image, not the annotations.
+    std::string sha256() const;
+    // SHA-256 (lowercase hex) of one named section's bytes as seen through
+    // view() (zero-fill included). Returns the empty-input hash for missing
+    // sections or sections outside the mapped image (e.g. debug sections).
+    std::string sectionHash(const std::string& name) const;
+    // Stateless helper so tests/loaders can hash arbitrary buffers without
+    // constructing an image.
+    static std::string sha256Hex(std::span<const uint8_t> data);
+    // Cheap FNV-1a fingerprint over arch/base/entry/segment+section
+    // metadata/symbol names plus a bounded content sample — same role and
+    // spirit as ElfFile::fingerprint() ("is this the same binary?"), kept
+    // separate from the cryptographic sha256().
+    uint64_t fingerprint() const;
+
+    // ---- adapter ----
+    // Builds an image from an ElfFile: PT_LOAD segments become Ram
+    // segments (relocated bytes via view(), BSS zero-filled); sections,
+    // symbols (functions/objects/externals/strings/discovered), imports,
+    // exports, and the entry point are unified into the Image* records.
+    // Falls back to per-section segments when the ELF has no program
+    // headers (e.g. ElfFile::loadRaw output). Relocations are NOT carried
+    // over — ElfFile applies them during load() and keeps no raw table.
+    static BinaryImage fromElf(const ElfFile& elf);
+
+private:
+    // Segment byte storage, index-aligned with `segments`.
+    std::vector<std::vector<uint8_t>> segmentData_;
+    std::vector<ImagePatch> patchLog_;
+    Addr imageBase_ = 0;
+    ArchId arch_ = ArchId::RV32;
+
+    // Index of the segment fully containing [addr, addr+length) whose
+    // perms include `need`, or -1. length==0 checks `addr` as a point.
+    int findSegment(Addr addr, size_t length, Perm need) const;
+    // Shared patch write path: memcpy into segment storage + log entry.
+    bool writeBytes(Addr addr, std::span<const uint8_t> bytes);
+};
+
+}  // namespace dc
