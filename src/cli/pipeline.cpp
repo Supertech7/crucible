@@ -1,0 +1,1480 @@
+#include "cli_internal.hpp"
+
+namespace dc {
+namespace clidetail {
+
+namespace {
+
+// Canonical type names accepted by --type (the emitter's own vocabulary).
+bool canonicalType(const std::string& tok, std::string& canon) {
+    static const std::unordered_map<std::string, std::string> kTypes = {
+        {"int8_t", "int8_t"},       {"uint8_t", "uint8_t"},
+        {"int16_t", "int16_t"},     {"uint16_t", "uint16_t"},
+        {"int32_t", "int32_t"},     {"uint32_t", "uint32_t"},
+        {"int32_t*", "int32_t *"},  {"uint8_t*", "uint8_t *"},
+        {"uint16_t*", "uint16_t *"},
+    };
+    std::string compact;
+    for (char c : tok) {
+        if (c != ' ' && c != '\t') compact += c;
+    }
+    const auto it = kTypes.find(compact);
+    if (it == kTypes.end()) return false;
+    canon = it->second;
+    return true;
+}
+
+// SIG grammar: `void` | TYPE | TYPE(p0,p1,...) | void(p0,...)
+// A bare TYPE overrides only the return type; the parenthesized list
+// replaces the whole parameter list (`()` means zero params).
+bool parseSigOverride(const std::string& spec, dc::SigOverride& out,
+                      std::string& error) {
+    const size_t paren = spec.find('(');
+    std::string retTok;
+    std::string paramsPart;
+    bool hasParams = false;
+    if (paren == std::string::npos) {
+        retTok = trimSpaces(spec);
+    } else {
+        if (spec.back() != ')') {
+            error = "missing ')' in signature";
+            return false;
+        }
+        retTok = trimSpaces(spec.substr(0, paren));
+        paramsPart = spec.substr(paren + 1, spec.size() - paren - 2);
+        hasParams = true;
+    }
+    if (retTok == "void") {
+        out.returnsValue = false;
+    } else {
+        std::string canon;
+        if (!canonicalType(retTok, canon)) {
+            error = "unknown return type '" + retTok + "'";
+            return false;
+        }
+        out.returnsValue = true;
+        out.hasRetType = true;
+        out.retType = canon;
+    }
+    if (hasParams) {
+        out.hasParams = true;
+        const std::string inner = trimSpaces(paramsPart);
+        if (!inner.empty()) {
+            size_t start = 0;
+            while (true) {
+                const size_t comma = paramsPart.find(',', start);
+                const std::string tok =
+                    trimSpaces(paramsPart.substr(start, comma == std::string::npos
+                                                       ? std::string::npos
+                                                       : comma - start));
+                std::string canon;
+                if (!canonicalType(tok, canon)) {
+                    error = "unknown parameter type '" + tok + "'";
+                    return false;
+                }
+                out.params.push_back(canon);
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+int buildContext(const CliOptions& opt, PipelineContext& ctx) {
+    std::string error;
+    // Persistent context members (see PipelineContext). `functions`
+    // pointers reference elf/discovered/fallback - never reseat them.
+    auto& elf = ctx.elf;
+    auto& functions = ctx.functions;
+    auto& discovered = ctx.discovered;
+    auto& fallback = ctx.fallback;
+    auto& project = ctx.project;
+    auto& externalRenames = ctx.externalRenames;
+    auto& typeOverrides = ctx.typeOverrides;
+    // Context-affecting options.
+    const std::string& path = opt.path;
+    const std::optional<uint32_t>& rawBase = opt.rawBase;
+    const std::string& loadPath = opt.loadPath;
+    const auto& renames = opt.renames;
+    const auto& typeSpecs = opt.typeSpecs;
+    // elf: ctx member (aliased above)
+    if (rawBase) {
+        elf = dc::ElfFile::loadRaw(path, *rawBase, error);
+    } else {
+        elf = dc::ElfFile::load(path, error);
+    }
+    if (!elf) {
+        std::cerr << "error: " << error << "\n";
+        return 1;
+    }
+
+    ctx.functions = elf->functions();
+    // discovered: ctx member (aliased above)
+    // fallback: ctx member (aliased above)
+    if (functions.empty()) {
+        // No function symbols (e.g. strip --strip-all): discover functions
+        // by traversal from the entry point plus a linear sweep of the
+        // unclaimed executable bytes. Fall back to the bare entry point only
+        // when discovery finds nothing at all.
+        std::string discoverError;
+        discovered = dc::discoverFunctions(*elf, discoverError);
+        if (!discovered.empty()) {
+            for (const auto& sym : discovered) {
+                functions.push_back(&sym);
+                // Let functionAt resolve discovered callees too, so call
+                // arity and interprocedural types work on stripped binaries.
+                elf->addDiscoveredSymbol(sym);
+            }
+        } else {
+            fallback.name = "entry";
+            fallback.value = elf->entry();
+            fallback.size = 0;
+            functions.push_back(&fallback);
+        }
+    }
+
+    // --load FILE: read the saved project up front so its symbol names are
+    // the baseline --rename then overrides. The DWARF-derived maps are
+    // applied at emission time below (skipping parseDwarf entirely).
+    // project: ctx member (aliased above)
+    if (!loadPath.empty()) {
+        std::string projectError;
+        auto loaded = dc::loadProject(loadPath, projectError);
+        if (!loaded) {
+            std::cerr << "error: " << projectError << "\n";
+            return 1;
+        }
+        project = std::move(*loaded);
+        // Sanity check: the project records the fingerprint of the ELF it
+        // was saved from. A mismatch means a different (e.g. renamed or
+        // rebuilt) binary is loaded — warn but still apply, since the
+        // user may be doing that intentionally. Older project files carry
+        // no fingerprint and skip the check.
+        if (project->elfFingerprint &&
+            *project->elfFingerprint != elf->fingerprint()) {
+            std::cerr << "warning: --load: project file was saved from a "
+                         "different ELF (fingerprint mismatch); applying "
+                         "saved names/metadata anyway\n";
+        }
+        // External renames apply before function/object symbol names so a
+        // saved rename chain replays in the same order it was created.
+        for (const auto& [oldName, newName] : project->externalRenames) {
+            elf->renameExternal(oldName, newName);
+        }
+        externalRenames = project->externalRenames;
+        for (const auto& [addr, name] : project->symbolNames) {
+            elf->renameSymbolAt(addr, name);
+        }
+        // renameSymbolAt covers elf->discovered_; the local `discovered`
+        // vector backs the `functions` pointers for stripped binaries.
+        for (auto& sym : discovered) {
+            for (const auto& [addr, name] : project->symbolNames) {
+                if (sym.value == addr) {
+                    sym.name = name;
+                    break;
+                }
+            }
+        }
+    }
+
+    // --rename OLD=NEW: OLD is a symbol name or numeric address. The ELF
+    // tables cover symbolized functions/objects and the discovered_ copies
+    // used by functionAt; the local `discovered` vector backs the `functions`
+    // pointers for stripped binaries, so it is patched directly too.
+    //
+    // Every rename is validated before it is applied: the target name must
+    // not already belong to a *different* symbol (raw or sanitized — the
+    // emitter prints sanitized names), must not be a generated
+    // tmp_/local_/register-style name, and must not fan out to multiple
+    // distinct symbols (e.g. a function and an external sharing OLD).
+    struct RenameHit {
+        bool external = false;  // externals have no address; identity is name
+        uint32_t value = 0;     // symbol-table identity (shared copies dedup)
+        std::string name;
+    };
+    const auto collectRenameHits = [&](const std::string& oldName,
+                                       bool byAddr, uint32_t addr) {
+        std::vector<RenameHit> hits;
+        const auto scan = [&](const std::vector<dc::ElfSymbol>& syms) {
+            for (const auto& s : syms) {
+                const bool match = byAddr ? s.value == addr : s.name == oldName;
+                if (match) hits.push_back({false, s.value, s.name});
+            }
+        };
+        scan(elf->symbols());
+        scan(elf->objects());
+        scan(elf->discoveredSymbols());
+        scan(discovered);
+        if (!byAddr) {
+            for (const auto& e : elf->externals()) {
+                if (e.name == oldName) hits.push_back({true, 0, e.name});
+            }
+        }
+        // The same function can appear in symbols_ and discovered_ (and
+        // the local `discovered` copy for stripped binaries); dedup by
+        // (address, name) so one symbol counts once while distinct
+        // same-address aliases still count as multiple targets.
+        std::unordered_set<std::string> seen;
+        hits.erase(std::remove_if(hits.begin(), hits.end(),
+                                  [&](const RenameHit& h) {
+                                      const std::string key =
+                                          h.external
+                                              ? "x:" + h.name
+                                              : "s:" + std::to_string(h.value) +
+                                                    ":" + h.name;
+                                      return !seen.insert(key).second;
+                                  }),
+                   hits.end());
+        return hits;
+    };
+    for (const auto& [oldName, newName] : renames) {
+        uint32_t renameAddr = 0;
+        const bool oldIsAddr = parseAddress(oldName, renameAddr);
+        // Name matches take precedence over address matches, mirroring
+        // the renameSymbol-then-renameSymbolAt order below.
+        auto hits = collectRenameHits(oldName, false, 0);
+        const bool byAddr = hits.empty() && oldIsAddr;
+        if (byAddr) hits = collectRenameHits(oldName, true, renameAddr);
+        if (hits.empty()) {
+            std::cerr << "error: --rename: no symbol matches '" << oldName << "'\n";
+            return 2;
+        }
+        if (hits.size() > 1) {
+            std::cerr << "error: --rename: '" << oldName << "' matches multiple "
+                         "symbols; rename them by address instead\n";
+            return 2;
+        }
+        const RenameHit& hit = hits.front();
+        const std::string sanitized = dc::sanitizeName(newName);
+        if (isGeneratedSymbolName(newName) ||
+            isGeneratedSymbolName(sanitized)) {
+            std::cerr << "error: --rename: target name '" << newName
+                      << "' collides with generated names\n";
+            return 2;
+        }
+        // Names that survive this rename: everything the rename will not
+        // touch. Name-path renames hit every entry named OLD; address-path
+        // renames hit every entry at the address (renameSymbolAt semantics).
+        std::unordered_set<std::string> taken;
+        const auto addSyms = [&](const std::vector<dc::ElfSymbol>& syms) {
+            for (const auto& s : syms) {
+                const bool renamedAway =
+                    hit.external ? false
+                                 : byAddr ? s.value == hit.value
+                                          : s.name == oldName;
+                if (renamedAway) continue;
+                taken.insert(s.name);
+                taken.insert(dc::sanitizeName(s.name));
+            }
+        };
+        addSyms(elf->symbols());
+        addSyms(elf->objects());
+        addSyms(elf->discoveredSymbols());
+        addSyms(discovered);
+        for (const auto& e : elf->externals()) {
+            if (hit.external && e.name == hit.name) continue;
+            taken.insert(e.name);
+            taken.insert(dc::sanitizeName(e.name));
+        }
+        if (taken.count(newName) || taken.count(sanitized)) {
+            std::cerr << "error: --rename: target name '" << newName
+                      << "' is already used by another symbol\n";
+            return 2;
+        }
+        bool renamed = elf->renameSymbol(oldName, newName);
+        if (!renamed && oldIsAddr) {
+            renamed = elf->renameSymbolAt(renameAddr, newName);
+        }
+        for (auto& sym : discovered) {
+            if (sym.name == oldName || (oldIsAddr && sym.value == renameAddr)) {
+                sym.name = newName;
+                renamed = true;
+            }
+        }
+        if (!renamed) {
+            std::cerr << "error: --rename: no symbol matches '" << oldName << "'\n";
+            return 2;
+        }
+        // Externals persist via ProjectData::externalRenames (they have no
+        // address for symbolNames). Record the pre-rename name so chained
+        // renames replay correctly on --load.
+        if (hit.external) externalRenames.emplace_back(oldName, newName);
+    }
+
+    // Heuristic `main` naming for stripped _start images: detects the single
+    // function whose address _start materializes into a0 before calling
+    // __libc_start_main. Runs before the sys_* pass so this more specific
+    // naming wins; both run last so symbols, --load project names, and
+    // --rename always take precedence.
+    applyMainDetection(functions, discovered, *elf);
+
+    // Heuristic naming: upgrade synthesized sub_<hex>/sub_<dec> fallbacks
+    // that are exact Linux syscall wrappers to sys_<name>. Runs last so
+    // symbols, --load project names, and --rename always take precedence.
+    applyHeuristicNames(functions, discovered, *elf);
+
+    // --type FUNC=SIG: FUNC resolves like --func (name or address); the
+    // override is keyed by function address so it also reaches callees the
+    // emitter analyzes through CalleeTypes.
+    // typeOverrides: ctx member (aliased above)
+    for (const auto& [funcName, sigSpec] : typeSpecs) {
+        uint32_t addr = 0;
+        if (!parseAddress(funcName, addr)) {
+            int code = 0;
+            const dc::ElfSymbol* sym =
+                resolveFunction(functions, *elf, funcName, code);
+            if (!sym) return code;
+            addr = sym->value;
+        } else if (const dc::ElfSymbol* containing = elf->functionAt(addr)) {
+            // Numeric specs may name an interior address; key the override
+            // by the containing function's start like name resolution does.
+            addr = containing->value;
+        }
+        dc::SigOverride override;
+        std::string sigError;
+        if (!parseSigOverride(sigSpec, override, sigError)) {
+            std::cerr << "error: --type " << funcName << ": " << sigError << "\n";
+            return 2;
+        }
+        typeOverrides[addr] = override;
+    }
+    return 0;
+}
+
+int runPipeline(const CliOptions& opt, PipelineContext& ctx,
+                       const std::chrono::steady_clock::time_point started) {
+    // Cached context (built once per context key by buildContext).
+    auto& elf = ctx.elf;
+    auto& functions = ctx.functions;
+    auto& fallback = ctx.fallback;
+    auto& project = ctx.project;
+    auto& externalRenames = ctx.externalRenames;
+    auto& typeOverrides = ctx.typeOverrides;
+    auto& structOverrides = ctx.structOverrides;
+    auto& regNames = ctx.regNames;
+    auto& frameSlots = ctx.frameSlots;
+    auto& sourceLocs = ctx.sourceLocs;
+    auto& lineMarks = ctx.lineMarks;
+    // Per-call options.
+    const bool list = opt.list;
+    const bool listObjects = opt.listObjects;
+    const bool listStrings = opt.listStrings;
+    const bool jsonOut = opt.jsonOut;
+    const bool fidOut = opt.fidOut;
+    const std::optional<std::string>& searchPattern = opt.searchPattern;
+    const std::optional<std::string>& searchSection = opt.searchSection;
+    const std::string& emulateWanted = opt.emulateWanted;
+    const std::vector<uint32_t>& emuArgs = opt.emuArgs;
+    const bool listCallees = opt.listCallees;
+    const bool listCallers = opt.listCallers;
+    const bool dotOut = opt.dotOut;
+    const bool pathQuery = opt.pathQuery;
+    const bool transitive = opt.transitive;
+    const std::string& pathFrom = opt.pathFrom;
+    const std::string& pathTo = opt.pathTo;
+    const bool all = opt.all;
+    const std::string& wanted = opt.wanted;
+    const bool xrefsOut = opt.xrefsOut;
+    const std::optional<std::string>& refsTarget = opt.refsTarget;
+    const bool withCallees = opt.withCallees;
+    const bool dumpIr = opt.dumpIr;
+    const bool dumpCfg = opt.dumpCfg;
+    const bool dumpDisasmFlag = opt.dumpDisasmFlag;
+    const bool structure = opt.structure;
+    const bool stats = opt.stats;
+    const bool progress = opt.progress;
+    const std::string& outputPath = opt.outputPath;
+    const std::string& savePath = opt.savePath;
+    const unsigned jobs = opt.jobs;
+    const int maxDepth = opt.maxDepth;
+    if (list) {
+        printList(functions);
+        return 0;
+    }
+
+    if (jsonOut) {
+        std::cout << "{\n  \"entry\": \"0x" << std::hex << std::setw(8)
+                  << std::setfill('0') << elf->entry() << std::dec
+                  << std::setfill(' ') << "\",\n  \"functions\": [\n";
+        for (size_t i = 0; i < functions.size(); ++i) {
+            const dc::ElfSymbol* sym = functions[i];
+            std::cout << "    {\"name\": \"" << jsonEscape(sym->name)
+                      << "\", \"addr\": \"0x" << std::hex << std::setw(8)
+                      << std::setfill('0') << sym->value << std::dec
+                      << std::setfill(' ') << "\", \"size\": " << sym->size
+                      << "}" << (i + 1 < functions.size() ? "," : "") << "\n";
+        }
+        std::cout << "  ]\n}\n";
+        return 0;
+    }
+
+    if (fidOut) {
+        // FNV-1a over the function's raw bytes — a coarse identifier for
+        // spotting known library code across builds (Ghidra FID analog).
+        for (const dc::ElfSymbol* sym : functions) {
+            uint64_t h = 14695981039346656037ull;
+            if (auto bytes = elf->view(sym->value, sym->size); bytes) {
+                for (const uint8_t b : *bytes) {
+                    h ^= b;
+                    h *= 1099511628211ull;
+                }
+            }
+            std::cout << sym->name << " @ 0x" << std::hex << sym->value
+                      << std::dec << " (" << sym->size << " bytes) fid=0x"
+                      << std::hex << std::setw(16) << std::setfill('0') << h
+                      << std::dec << std::setfill(' ') << "\n";
+        }
+        return 0;
+    }
+
+    if (listObjects) {
+        std::vector<const dc::ElfSymbol*> objects;
+        for (const auto& sym : elf->objects()) objects.push_back(&sym);
+        printList(objects);
+        return 0;
+    }
+
+    if (listStrings) {
+        for (const auto& str : elf->strings()) {
+            std::cout << "0x" << std::hex << str.addr << std::dec << "  \"";
+            for (const char ch : str.text) {
+                switch (ch) {
+                    case '\n': std::cout << "\\n"; break;
+                    case '\t': std::cout << "\\t"; break;
+                    case '\r': std::cout << "\\r"; break;
+                    case '"': std::cout << "\\\""; break;
+                    case '\\': std::cout << "\\\\"; break;
+                    default: std::cout << ch; break;
+                }
+            }
+            std::cout << "\"\n";
+        }
+        return 0;
+    }
+
+    if (searchPattern) {
+        SearchPattern pat;
+        std::string patError;
+        if (!parseSearchPattern(*searchPattern, pat, patError)) {
+            std::cerr << "error: --search: " << patError << "\n";
+            return 2;
+        }
+        if (searchSection) {
+            bool found = false;
+            for (const auto& sec : elf->sections()) {
+                if (sec.name == *searchSection) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                std::cerr << "error: --search-in: no such section '"
+                          << *searchSection << "'\n";
+                return 2;
+            }
+        }
+        runByteSearch(*elf, pat, searchSection);
+        return 0;
+    }
+
+    if (!emulateWanted.empty()) {
+        uint32_t entry = 0;
+        if (uint32_t numeric = 0; parseAddress(emulateWanted, numeric)) {
+            // Numeric target: any address is runnable, symbol or not.
+            entry = numeric;
+        } else {
+            int code = 0;
+            const dc::ElfSymbol* sym =
+                resolveFunction(functions, *elf, emulateWanted, code);
+            if (!sym) return code;
+            entry = sym->value;
+        }
+        auto emu = dc::Emulator::create(*elf);
+        if (!emu) {
+            std::cerr << "error: ELF has no allocatable memory regions\n";
+            return 1;
+        }
+        const auto res = emu->run(entry, emuArgs);
+        if (res.ok) {
+            std::cout << "a0 = 0x" << std::hex << std::setw(8) << std::setfill('0')
+                      << res.a0 << std::dec << "\n";
+            return 0;
+        }
+        if (res.syscall) {
+            std::cerr << "error: emulation stopped at ecall/ebreak "
+                      << "at pc=0x" << std::hex << res.pc << std::dec
+                      << " after " << res.steps << " steps\n";
+            return 1;
+        }
+        std::cerr << "error: emulation "
+                  << (res.faulted ? "faulted" : "exceeded step budget")
+                  << " at pc=0x" << std::hex << res.pc << std::dec
+                  << " after " << res.steps << " steps\n";
+        return 1;
+    }
+
+    // Call-graph queries build the edge set once over every discovered
+    // function, then answer caller/callee/path/dot questions without
+    // emitting C.
+    if (listCallees || listCallers || pathQuery || dotOut) {
+        // The graph is a pure function of elf + functions (both fixed per
+        // context), so build it once per session instead of per query —
+        // each build lifts every function.
+        if (!ctx.callGraph) ctx.callGraph = buildCallGraph(*elf, functions);
+        CallGraph& graph = *ctx.callGraph;
+        if (dotOut) {
+            std::cout << "digraph calls {\n  rankdir=LR;\n";
+            for (const auto& [addr, edges] : graph.callees) {
+                const std::string from = "n" + hexPlain(addr);
+                std::cout << "  \"" << from << "\" [label=\""
+                          << dotEscape(nodeName(graph, addr)) << "\\n0x" << hexPlain(addr)
+                          << "\"];\n";
+                for (uint32_t callee : edges) {
+                    const std::string to = "n" + hexPlain(callee);
+                    std::cout << "  \"" << from << "\" -> \"" << to
+                              << "\" [label=\"" << dotEscape(nodeName(graph, callee))
+                              << "\"];\n";
+                }
+            }
+            // Callee-only nodes (no outgoing edges) still need declarations.
+            for (const auto& [addr, sym] : graph.byAddr) {
+                if (!graph.callees.count(addr)) {
+                    std::cout << "  \"n" << hexPlain(addr) << "\" [label=\""
+                              << dotEscape(nodeName(graph, addr)) << "\\n0x" << hexPlain(addr)
+                              << "\"];\n";
+                }
+            }
+            for (const auto& [site, label] : graph.labels) {
+                std::cout << "  \"n" << hexPlain(site) << "\" [label=\""
+                          << dotEscape(label) << "\", shape=box];\n";
+            }
+            std::cout << "}\n";
+            return 0;
+        }
+        if (listCallees) {
+            std::vector<const dc::ElfSymbol*> query;
+            if (all) {
+                query = functions;
+            } else if (!wanted.empty()) {
+                int code = 0;
+                if (const dc::ElfSymbol* sym = resolveFunction(functions, *elf, wanted, code)) {
+                    graph.byAddr[sym->value] = sym;
+                    query = {sym};
+                } else {
+                    return code;
+                }
+            } else if (functions.size() == 1) {
+                query = functions;
+            } else {
+                std::cerr << "error: --list-callees requires --func or --all\n";
+                return 2;
+            }
+            if (transitive && !all) {
+                std::unordered_set<uint32_t> seen;
+                std::vector<std::pair<uint32_t, int>> queue;
+                for (const dc::ElfSymbol* sym : query) {
+                    seen.insert(sym->value);
+                    queue.push_back({sym->value, 0});
+                }
+                for (size_t qi = 0; qi < queue.size(); ++qi) {
+                    const uint32_t cur = queue[qi].first;
+                    const int depth = queue[qi].second;
+                    if (maxDepth >= 0 && depth >= maxDepth) continue;
+                    const auto it = graph.callees.find(cur);
+                    if (it == graph.callees.end()) continue;
+                    for (uint32_t next : it->second) {
+                        if (seen.insert(next).second) {
+                            queue.push_back({next, depth + 1});
+                            std::cout << nodeName(graph, next) << " @ " << hexAddr(next) << "\n";
+                        }
+                    }
+                }
+                return 0;
+            }
+            for (const dc::ElfSymbol* sym : query) {
+                const auto it = graph.callees.find(sym->value);
+                if (it == graph.callees.end()) continue;
+                for (uint32_t callee : it->second) printEdge(graph, sym->value, callee);
+            }
+            return 0;
+        }
+        if (listCallers) {
+            if (wanted.empty()) {
+                std::cerr << "error: --list-callers requires --func NAME|ADDR\n";
+                return 2;
+            }
+            int code = 0;
+            const dc::ElfSymbol* target = resolveFunction(functions, *elf, wanted, code);
+            if (!target) return code;
+            graph.byAddr[target->value] = target;
+            if (transitive) {
+                std::unordered_set<uint32_t> seen{target->value};
+                std::vector<std::pair<uint32_t, int>> queue{{target->value, 0}};
+                for (size_t qi = 0; qi < queue.size(); ++qi) {
+                    const uint32_t cur = queue[qi].first;
+                    const int depth = queue[qi].second;
+                    if (maxDepth >= 0 && depth >= maxDepth) continue;
+                    const auto it = graph.callers.find(cur);
+                    if (it == graph.callers.end()) continue;
+                    for (uint32_t next : it->second) {
+                        if (seen.insert(next).second) {
+                            queue.push_back({next, depth + 1});
+                            std::cout << nodeName(graph, next) << " @ " << hexAddr(next) << "\n";
+                        }
+                    }
+                }
+                return 0;
+            }
+            const auto it = graph.callers.find(target->value);
+            if (it != graph.callers.end()) {
+                for (uint32_t caller : it->second) printEdge(graph, caller, target->value);
+            }
+            return 0;
+        }
+
+        int code = 0;
+        const dc::ElfSymbol* from = resolveFunction(functions, *elf, pathFrom, code);
+        if (!from) return code;
+        graph.byAddr[from->value] = from;
+        const dc::ElfSymbol* to = resolveFunction(functions, *elf, pathTo, code);
+        if (!to) return code;
+        graph.byAddr[to->value] = to;
+
+        std::unordered_map<uint32_t, uint32_t> parent;
+        std::unordered_set<uint32_t> seen;
+        std::vector<uint32_t> queue{from->value};
+        seen.insert(from->value);
+        parent[from->value] = from->value;
+        bool found = false;
+        for (size_t qi = 0; qi < queue.size() && !found; ++qi) {
+            const uint32_t cur = queue[qi];
+            if (cur == to->value) {
+                found = true;
+                break;
+            }
+            const auto it = graph.callees.find(cur);
+            if (it == graph.callees.end()) continue;
+            for (uint32_t next : it->second) {
+                if (seen.insert(next).second) {
+                    parent[next] = cur;
+                    queue.push_back(next);
+                }
+            }
+        }
+        if (!found) {
+            std::cout << "no path from " << nodeName(graph, from->value)
+                      << " to " << nodeName(graph, to->value) << "\n";
+            return 1;
+        }
+        std::vector<uint32_t> path;
+        for (uint32_t cur = to->value;; cur = parent[cur]) {
+            path.push_back(cur);
+            if (cur == from->value) break;
+        }
+        std::reverse(path.begin(), path.end());
+        for (size_t i = 0; i < path.size(); ++i) {
+            if (i != 0) std::cout << " -> ";
+            std::cout << nodeName(graph, path[i]);
+        }
+        std::cout << "\n";
+        return 0;
+    }
+
+    std::vector<const dc::ElfSymbol*> selected;
+    // --xrefs/--refs are whole-program queries: without an explicit --func
+    // they scan every function rather than listing and exiting.
+    if (all || ((xrefsOut || refsTarget) && wanted.empty())) {
+        selected = functions;
+    } else if (!wanted.empty()) {
+        uint32_t address = 0;
+        const bool numeric = parseAddress(wanted, address);
+        for (const auto* sym : functions) {
+            if (sym->name == wanted) {
+                selected = {sym};
+                break;
+            }
+        }
+        if (selected.empty() && numeric) {
+            for (const auto* sym : functions) {
+                if (sym->value == address) {
+                    selected = {sym};
+                    break;
+                }
+            }
+            if (selected.empty()) {
+                if (const dc::ElfSymbol* sym = elf->functionAt(address)) selected = {sym};
+            }
+        }
+        if (selected.empty()) {
+            std::vector<const dc::ElfSymbol*> matches;
+            for (const auto* sym : functions) {
+                if (sym->name.find(wanted) != std::string::npos) matches.push_back(sym);
+            }
+            if (matches.size() == 1) selected = matches;
+            if (matches.size() > 1) {
+                std::cerr << "error: ambiguous function name '" << wanted << "':\n";
+                printList(matches);
+                return 2;
+            }
+        }
+        if (selected.empty()) {
+            std::cerr << "error: no function matches '" << wanted << "'\n";
+            return 1;
+        }
+    } else if (functions.size() == 1) {
+        selected = functions;
+    } else {
+        printList(functions);
+        std::cerr << "\n" << functions.size()
+                  << " functions found; use --func NAME or --all to decompile.\n";
+        return 0;
+    }
+
+    // Recursive export expands the initial selection as callees are lifted:
+    // build each function once, harvest its direct call targets, and queue any
+    // newly discovered callees. Indirect calls cannot be resolved and stay
+    // external in the emitted program.
+    std::vector<QueueEntry> queue;
+    queue.reserve(selected.size());
+    for (const dc::ElfSymbol* sym : selected) queue.push_back({sym, 0});
+    std::unordered_set<uint32_t> enqueued;
+    for (const QueueEntry& entry : queue) enqueued.insert(entry.sym->value);
+
+    std::vector<dc::Function> built;
+    int failures = 0;
+    // --xrefs collects data-address immediates at build time: later folds
+    // (foldConstDataLoads etc.) erase the address constants they consume.
+    std::unordered_map<uint32_t, std::unordered_set<uint32_t>> dataRefs;
+    // Access widths folded loads had before they became constants; merged
+    // into emitProgram's object typing.
+    dc::ObjectAccessWidths preFoldAccesses;
+    // Per-function build pipeline, served from ctx.builtCache on repeats.
+    // The cache stores the post-recoverFrame IR plus the per-function imms
+    // and pre-fold object-access side tables; every call gets its own copy
+    // because foldConstCalls/emission mutate the Function afterwards. The
+    // sequence depends only on elf + the symbol (both fixed per context),
+    // so it is identical to what a fresh CLI invocation computes. Safe
+    // under the parallel worker pool: the mutex covers only the map.
+    const auto buildOne = [&](const dc::ElfSymbol* sym) -> BuiltFunction {
+        BuiltFunction out;
+        {
+            std::lock_guard<std::mutex> lock(ctx.builtCacheMu);
+            const auto it = ctx.builtCache.find(sym);
+            if (it != ctx.builtCache.end()) {
+                out.fn = it->second.fn;
+                out.imms = it->second.imms;
+                out.objAccesses = it->second.objAccesses;
+                return out;
+            }
+        }
+        std::string buildError;
+        auto fn = dc::buildFunction(*elf, *sym, buildError);
+        if (!fn) {
+            out.error = buildError;
+            return out;
+        }
+        dc::resolveIndirectCallTargets(*fn, *elf);
+        dc::prepareCalls(*fn, *elf);
+        dc::simplifyFunction(*fn);
+        // After simplify (lui+addi pairs are folded to absolute
+        // addresses) but before foldConstDataLoads erases the load
+        // address immediates it consumes.
+        dc::collectFunctionImms(*fn, out.imms);
+        dc::ObjectAccessWidths ownAccesses;
+        dc::foldConstDataLoads(*fn, *elf, &ownAccesses);
+        dc::recoverFrame(*fn);
+        if (ctx.retainBuiltCache) {
+            std::lock_guard<std::mutex> lock(ctx.builtCacheMu);
+            BuiltFunction& slot = ctx.builtCache[sym];
+            slot.fn = *fn;
+            slot.imms = out.imms;
+            slot.objAccesses = ownAccesses;
+        }
+        out.objAccesses = std::move(ownAccesses);
+        out.fn = std::move(*fn);
+        return out;
+    };
+    // Recursive export keeps queue growth sequential; non-recursive selections
+    // have a fixed queue and can build functions on a small worker pool. All
+    // passes run on per-function IR only, and ElfFile accessors are const.
+    const bool parallelBuild = jobs > 1 && !withCallees && queue.size() > 1;
+    if (parallelBuild) {
+        std::vector<BuiltFunction> results(queue.size());
+        std::atomic<size_t> next{0};
+        std::mutex progressMutex;
+        const unsigned workers = std::min<unsigned>(jobs, queue.size());
+        auto worker = [&]() {
+            for (;;) {
+                const size_t qi = next.fetch_add(1);
+                if (qi >= queue.size()) break;
+                const dc::ElfSymbol* sym = queue[qi].sym;
+                if (progress) {
+                    std::lock_guard<std::mutex> lock(progressMutex);
+                    std::cerr << "progress: [" << (qi + 1) << "] " << sym->name
+                              << " @ " << hexAddr(sym->value) << "\n";
+                }
+                BuiltFunction out = buildOne(sym);
+                out.index = qi;
+                results[qi] = std::move(out);
+            }
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(workers);
+        for (unsigned i = 0; i < workers; ++i) threads.emplace_back(worker);
+        for (auto& thread : threads) thread.join();
+        for (auto& result : results) {
+            for (const auto& [addr, ai] : result.objAccesses) {
+                auto& dst = preFoldAccesses[addr];
+                dst.widths.insert(ai.widths.begin(), ai.widths.end());
+                dst.loadSignExt.insert(ai.loadSignExt.begin(),
+                                       ai.loadSignExt.end());
+            }
+            if (!result.fn) {
+                std::cerr << "error: " << result.error << "\n";
+                ++failures;
+                continue;
+            }
+            dc::Function fn = std::move(*result.fn);
+            auto& refImms = dataRefs[fn.address];
+            refImms.insert(result.imms.begin(), result.imms.end());
+            if (dumpIr) dumpIR(fn);
+            if (dumpDisasmFlag) dumpDisasm(fn);
+            if (dumpCfg) dumpCFG(fn);
+            built.push_back(std::move(fn));
+        }
+    } else {
+        for (size_t qi = 0; qi < queue.size(); ++qi) {
+            const dc::ElfSymbol* sym = queue[qi].sym;
+            const int depth = queue[qi].depth;
+            if (progress) {
+                std::cerr << "progress: [" << (qi + 1) << "] " << sym->name
+                          << " @ " << hexAddr(sym->value) << "\n";
+            }
+            BuiltFunction bf = buildOne(sym);
+            if (!bf.fn) {
+                std::cerr << "error: " << bf.error << "\n";
+                ++failures;
+                continue;
+            }
+            dc::Function fn = std::move(*bf.fn);
+            // Same side-table merges the parallel path applies post-join.
+            {
+                auto& refImms = dataRefs[fn.address];
+                refImms.insert(bf.imms.begin(), bf.imms.end());
+                for (const auto& [addr, ai] : bf.objAccesses) {
+                    auto& dst = preFoldAccesses[addr];
+                    dst.widths.insert(ai.widths.begin(), ai.widths.end());
+                    dst.loadSignExt.insert(ai.loadSignExt.begin(),
+                                           ai.loadSignExt.end());
+                }
+            }
+            if (withCallees) {
+                const int nextDepth = depth + 1;
+                const bool expand = maxDepth < 0 || nextDepth <= maxDepth;
+                if (expand) {
+                    std::vector<uint32_t> targets;
+                    collectCallTargets(fn, targets);
+                    for (uint32_t target : targets) {
+                        if (enqueued.count(target)) continue;
+                        const dc::ElfSymbol* callee = elf->functionAt(target);
+                        if (!callee || callee->value != target) continue;
+                        enqueued.insert(target);
+                        queue.push_back({callee, nextDepth});
+                    }
+                }
+            }
+            if (dumpIr) dumpIR(fn);
+            if (dumpDisasmFlag) dumpDisasm(fn);
+            if (dumpCfg) dumpCFG(fn);
+            built.push_back(std::move(fn));
+        }
+    }
+
+    if (built.empty()) return 1;
+    // --with-callees is an export mode: keep the recovered call graph visible
+    // instead of folding calls to the included callees away. --all keeps the
+    // usual whole-program folding.
+    if (!withCallees || all) dc::foldConstCalls(built);
+    for (auto& fn : built) {
+        dc::foldPow2DivRem(fn);
+        dc::foldGuardedElseReturn(fn);
+    }
+
+    if (xrefsOut) {
+        const std::unordered_set<uint32_t> emptyImms;
+        for (const auto& fn : built) {
+            const auto it = dataRefs.find(fn.address);
+            const std::unordered_set<uint32_t>& imms =
+                it != dataRefs.end() ? it->second : emptyImms;
+            std::vector<std::string> refs;
+            for (const uint32_t addr : imms) {
+                DataRef ref = describeDataRef(*elf, addr);
+                if (!ref.text.empty()) refs.push_back(ref.text);
+            }
+            std::sort(refs.begin(), refs.end());
+            refs.erase(std::unique(refs.begin(), refs.end()), refs.end());
+            std::cout << fn.name << " @ " << hexAddr(fn.address) << ":";
+            if (refs.empty()) {
+                std::cout << " (no data refs)\n";
+            } else {
+                std::cout << "\n";
+                for (const auto& r : refs) std::cout << "  " << r << "\n";
+            }
+        }
+        return failures ? 1 : 0;
+    }
+
+    if (refsTarget) {
+        // Resolve the target: object name, string name (str_<hex>), or an
+        // address inside either.
+        DataRef target;
+        bool haveTarget = false;
+        uint32_t parsed = 0;
+        if (parseAddress(*refsTarget, parsed)) {
+            target = describeDataRef(*elf, parsed);
+            haveTarget = !target.text.empty();
+        } else {
+            for (const auto& obj : elf->objects()) {
+                if (obj.name == *refsTarget) {
+                    target = describeDataRef(*elf, obj.value);
+                    haveTarget = true;
+                    break;
+                }
+            }
+            if (!haveTarget && refsTarget->rfind("str_", 0) == 0) {
+                uint32_t saddr = 0;
+                if (parseAddress("0x" + refsTarget->substr(4), saddr) &&
+                    elf->stringAt(saddr)) {
+                    target = describeDataRef(*elf, saddr);
+                    haveTarget = true;
+                }
+            }
+        }
+        if (!haveTarget) {
+            std::cerr << "error: --refs: no data object or string matches '"
+                      << *refsTarget << "'\n";
+            return 2;
+        }
+        const std::unordered_set<uint32_t> emptyImms;
+        std::vector<std::string> hits;
+        for (const auto& fn : built) {
+            const auto it = dataRefs.find(fn.address);
+            const std::unordered_set<uint32_t>& imms =
+                it != dataRefs.end() ? it->second : emptyImms;
+            std::vector<std::string> mine;
+            for (const uint32_t addr : imms) {
+                DataRef ref = describeDataRef(*elf, addr);
+                const bool match =
+                    (target.obj && ref.obj == target.obj) ||
+                    (target.str && ref.str && ref.str->addr == target.str->addr);
+                if (match) mine.push_back(ref.text);
+            }
+            if (!mine.empty()) {
+                std::sort(mine.begin(), mine.end());
+                mine.erase(std::unique(mine.begin(), mine.end()), mine.end());
+                for (const auto& m : mine)
+                    hits.push_back(fn.name + " @ " + hexAddr(fn.address) +
+                                   " -> " + m);
+            }
+        }
+        std::cout << "refs to " << target.text << ":";
+        if (hits.empty()) {
+            std::cout << " (none)\n";
+        } else {
+            std::cout << "\n";
+            for (const auto& h : hits) std::cout << "  " << h << "\n";
+        }
+        return failures ? 1 : 0;
+    }
+
+    // DWARF debug info (-g binaries) supplies authoritative signatures and
+    // aggregate layouts. Signatures apply field-wise only where --type did
+    // not already set the same field, so explicit overrides always win.
+    if (!ctx.metaDone) {
+    if (project) {
+        // --load: the saved maps are already post-processed (sanitized,
+        // deduplicated), so they apply verbatim and parseDwarf is skipped
+        // entirely — this is what makes --load work on stripped/-g-less
+        // ELFs. Signature overrides merge field-wise so an explicit
+        // --type on this run still wins, mirroring the DWARF merge below.
+        for (const auto& [addr, ov] : project->typeOverrides) {
+            dc::SigOverride& dst = typeOverrides[addr];
+            if (!dst.hasRetType && dst.returnsValue) {
+                if (ov.hasRetType) {
+                    dst.hasRetType = true;
+                    dst.retType = ov.retType;
+                } else if (!ov.returnsValue) {
+                    dst.returnsValue = false;
+                }
+            }
+            if (!dst.hasParams && ov.hasParams) {
+                dst.hasParams = true;
+                dst.params = ov.params;
+            }
+            // --type cannot express variadic; only DWARF/project metadata
+            // sets it, so apply unconditionally like the DWARF merge does.
+            if (ov.variadic) dst.variadic = true;
+        }
+        structOverrides = project->structOverrides;
+        regNames = project->regNames;
+        frameSlots = project->frameSlots;
+        sourceLocs = project->sourceLocs;
+        lineMarks = project->lineMarks;
+    } else {
+        const dc::DwarfInfo dwarf = dc::parseDwarf(*elf);
+        // Generated variable-namespace names a DWARF identifier must not
+        // collide with: isGeneratedSymbolName (shared with --rename
+        // target validation) covers CSE temps, frame-slot pseudo-regs,
+        // csr_*, and SSA-split names; abiRegSpellings covers the ABI/FP
+        // register spellings. `S_`/`L_` prefixes are struct-tag/label
+        // namespaces — no collision.
+        for (const auto& [addr, df] : dwarf.funcs) {
+            for (size_t i = 0; i < df.params.size() && i < 8; ++i) {
+                const dc::DwarfParam& p = df.params[i];
+                if (p.structName.empty()) continue;
+                dc::StructOverride& so =
+                    structOverrides[addr][dc::rv::A0 + static_cast<uint32_t>(i)];
+                so.name = p.structName;
+                // Dedup member names: `p.x` resolves to the first `x` in the
+                // emitted struct, so repeats at other offsets would misname.
+                std::unordered_set<std::string> memberNames;
+                for (const auto& m : p.structMembers) {
+                    dc::StructMemberOverride mo;
+                    std::string mn = dc::sanitizeName(m.name);
+                    const std::string base = mn;
+                    for (int n = 2; !memberNames.insert(mn).second; ++n)
+                        mn = base + "_" + std::to_string(n);
+                    mo.name = mn;
+                    mo.offset = m.offset;
+                    mo.width = m.width;
+                    mo.type = m.type;
+                    mo.bitOffset = m.bitOffset;
+                    mo.bitSize = m.bitSize;
+                    so.members.push_back(std::move(mo));
+                }
+            }
+            // Parameter names: rename a0..a7 throughout the body. Skip
+            // names colliding with ABI register spellings or earlier
+            // params (the register name remains the fallback).
+            std::unordered_set<std::string> used;
+            for (size_t i = 0; i < df.params.size() && i < 8; ++i) {
+                const dc::DwarfParam& p = df.params[i];
+                if (p.name.empty()) continue;
+                const std::string nm = dc::sanitizeName(p.name);
+                if (nm.empty() || abiRegSpellings().count(nm) || used.count(nm) ||
+                    isGeneratedSymbolName(nm))
+                    continue;
+                used.insert(nm);
+                regNames[addr][dc::rv::A0 + static_cast<uint32_t>(i)] = nm;
+            }
+        }
+        // DWARF local/param home slots: `s0 - N` accesses print the source
+        // variable name. Param slots reuse the parameter's effective
+        // printed name; other slots must not collide with ABI spellings,
+        // renamed params, or earlier slots.
+        for (const auto& [addr, df] : dwarf.funcs) {
+            if (df.locals.empty()) continue;
+            std::unordered_set<std::string> slotUsed;
+            std::unordered_set<std::string> emittedSlots;
+            if (const auto nit = regNames.find(addr); nit != regNames.end())
+                for (const auto& [r, nm] : nit->second) slotUsed.insert(nm);
+            for (const dc::DwarfLocal& lv : df.locals) {
+                // Register-resident locals (DW_OP_reg*, whole-function
+                // coverage only): rename the register throughout the body.
+                // ABI arg registers already carry parameter names, and a
+                // register claimed by an earlier local/param is skipped.
+                if (lv.reg >= 0 && !lv.isParam) {
+                    const std::string nm = dc::sanitizeName(lv.name);
+                    if (nm.empty() || abiRegSpellings().count(nm) ||
+                        slotUsed.count(nm) || isGeneratedSymbolName(nm))
+                        continue;
+                    const auto ait = regNames[addr].find(
+                        static_cast<uint32_t>(lv.reg));
+                    if (ait != regNames[addr].end()) continue;
+                    regNames[addr][static_cast<uint32_t>(lv.reg)] = nm;
+                    slotUsed.insert(nm);
+                    continue;
+                }
+                dc::FrameSlot fs;
+                fs.fbreg = lv.fbreg;
+                fs.type = lv.type;
+                fs.width = lv.width;
+                fs.isParam = lv.isParam;
+                if (lv.isParam) {
+                    if (lv.paramIndex < 0 || lv.paramIndex >= 8) continue;
+                    const uint32_t areg = dc::rv::A0 + lv.paramIndex;
+                    const auto nit = regNames[addr].find(areg);
+                    fs.name = nit != regNames[addr].end()
+                                  ? nit->second
+                                  : dc::regName(areg);
+                    // Two locals sharing a paramIndex (malformed DWARF)
+                    // would emit `type name;` twice. slotUsed cannot be
+                    // used here — it is seeded with the param names this
+                    // branch legitimately reuses — so dedup against the
+                    // names already emitted as frame slots.
+                    if (emittedSlots.count(fs.name)) continue;
+                } else {
+                    const std::string nm = dc::sanitizeName(lv.name);
+                    if (nm.empty() || abiRegSpellings().count(nm) ||
+                        slotUsed.count(nm) || isGeneratedSymbolName(nm))
+                        continue;
+                    fs.name = nm;
+                }
+                if (!lv.structName.empty()) {
+                    fs.structName = dc::sanitizeName(lv.structName);
+                    fs.structSize = lv.structSize;
+                    // Member names must be unique within the emitted struct
+                    // declaration; crafted DWARF could repeat one.
+                    std::unordered_set<std::string> memberNames;
+                    for (const auto& m : lv.structMembers) {
+                        dc::StructMemberOverride mo;
+                        std::string mn = dc::sanitizeName(m.name);
+                        const std::string base = mn;
+                        for (int n = 2; !memberNames.insert(mn).second;
+                             ++n)
+                            mn = base + "_" + std::to_string(n);
+                        mo.name = mn;
+                        mo.offset = m.offset;
+                        mo.width = m.width;
+                        mo.type = m.type;
+                        mo.bitOffset = m.bitOffset;
+                        mo.bitSize = m.bitSize;
+                        fs.structMembers.push_back(std::move(mo));
+                    }
+                }
+                slotUsed.insert(fs.name);
+                emittedSlots.insert(fs.name);
+                frameSlots[addr].push_back(std::move(fs));
+            }
+        }
+        // DW_AT_decl_file/line -> `/* fn @ 0xADDR (file.c:12) */`.
+        for (const auto& [addr, df] : dwarf.funcs) {
+            if (df.srcFile.empty()) continue;
+            dc::SourceLoc loc;
+            loc.file = df.srcFile;
+            loc.line = df.srcLine;
+            sourceLocs[addr] = std::move(loc);
+        }
+        // .debug_line program rows -> per-label `/* file.c:line */` comments.
+        for (const auto& [addr, df] : dwarf.funcs) {
+            if (df.lines.empty()) continue;
+            auto& marks = lineMarks[addr];
+            marks.reserve(df.lines.size());
+            for (const auto& row : df.lines) {
+                dc::LineMark m;
+                m.addr = row.addr;
+                m.file = row.file;
+                m.line = row.line;
+                marks.push_back(std::move(m));
+            }
+        }
+        for (const auto& [addr, df] : dwarf.funcs) {
+            dc::SigOverride& ov = typeOverrides[addr];
+            if (!ov.hasRetType && ov.returnsValue) {
+                if (df.hasRetType) {
+                    ov.hasRetType = true;
+                    ov.retType = df.retType;
+                } else if (df.returnsVoid) {
+                    ov.returnsValue = false;
+                }
+            }
+            if (df.paramsComplete && !ov.hasParams) {
+                ov.hasParams = true;
+                ov.params.clear();
+                for (const auto& p : df.params) ov.params.push_back(p.type);
+            }
+            if (df.variadic) ov.variadic = true;
+        }
+    }
+    ctx.metaDone = true;
+    }
+
+    // --save FILE: serialize the final recovered metadata — post-merge
+    // signature/struct/reg-name/frame-slot/source/line maps plus every
+    // function and object symbol's current name (which captures --rename
+    // and any names a loaded project applied). Derived data (scalar-object
+    // typing, pre-fold access widths, discovered strings) is recomputed
+    // deterministically on load and intentionally not stored.
+    if (!savePath.empty()) {
+        dc::ProjectData out;
+        out.typeOverrides = typeOverrides;
+        out.structOverrides = structOverrides;
+        out.regNames = regNames;
+        out.frameSlots = frameSlots;
+        out.sourceLocs = sourceLocs;
+        out.lineMarks = lineMarks;
+        // Skip the synthesized "entry" fallback — persisting it would make a
+        // later --load rename whatever real symbol sits at that address.
+        for (const dc::ElfSymbol* sym : functions) {
+            if (sym == &fallback) continue;
+            out.symbolNames.emplace_back(sym->value, sym->name);
+        }
+        for (const auto& obj : elf->objects()) {
+            out.symbolNames.emplace_back(obj.value, obj.name);
+        }
+        // Externals have no address: persist the recorded rename chain so
+        // --load can replay it (see ProjectData::externalRenames).
+        out.externalRenames = externalRenames;
+        out.elfFingerprint = elf->fingerprint();
+        std::string saveError;
+        if (!dc::saveProject(savePath, out, saveError)) {
+            std::cerr << "error: " << saveError << "\n";
+            return 1;
+        }
+    }
+
+    const std::string output = dc::emitProgram(
+        built, *elf, structure, typeOverrides.empty() ? nullptr : &typeOverrides,
+        structOverrides.empty() ? nullptr : &structOverrides,
+        regNames.empty() ? nullptr : &regNames,
+        frameSlots.empty() ? nullptr : &frameSlots,
+        sourceLocs.empty() ? nullptr : &sourceLocs,
+        lineMarks.empty() ? nullptr : &lineMarks,
+        preFoldAccesses.empty() ? nullptr : &preFoldAccesses);
+    if (stats) {
+        const double elapsedMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started).count();
+        printStats(built, failures, elapsedMs);
+    }
+    if (outputPath.empty()) {
+        std::cout << output;
+    } else {
+        std::ofstream out(outputPath, std::ios::binary);
+        if (!out) {
+            std::cerr << "error: cannot write '" << outputPath << "'\n";
+            return 1;
+        }
+        out << output;
+        if (!out) {
+            std::cerr << "error: failed to write '" << outputPath << "'\n";
+            return 1;
+        }
+    }
+    return failures == 0 ? 0 : 1;
+}
+
+namespace {
+
+// Context identity: everything buildContext reads. File stamps make an
+// edited ELF or project file invalidate the cache like a fresh CLI run
+// would (the child path re-reads both every call).
+static void contextKeyAdd(std::string& key, const std::string& s) {
+    key += std::to_string(s.size());
+    key += ':';
+    key += s;
+    key += ';';
+}
+static void contextKeyStamp(std::string& key, const std::string& path) {
+    if (path.empty()) return;
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    const auto mtime = std::filesystem::last_write_time(path, ec);
+    if (ec) {
+        contextKeyAdd(key, "missing:" + path);
+        return;
+    }
+    key += std::to_string(size);
+    key += '/';
+    key += std::to_string(mtime.time_since_epoch().count());
+    key += ';';
+}
+static std::string contextKey(const CliOptions& opt) {
+    std::string key;
+    contextKeyAdd(key, opt.path);
+    if (opt.rawBase) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "0x%08x", *opt.rawBase);
+        contextKeyAdd(key, buf);
+    }
+    contextKeyStamp(key, opt.path);
+    contextKeyAdd(key, opt.loadPath);
+    contextKeyStamp(key, opt.loadPath);
+    for (const auto& [o, n] : opt.renames) {
+        contextKeyAdd(key, o);
+        contextKeyAdd(key, n);
+    }
+    for (const auto& [f, s] : opt.typeSpecs) {
+        contextKeyAdd(key, f);
+        contextKeyAdd(key, s);
+    }
+    return key;
+}
+// streambuf that merges stdout+stderr writes into one string, in order,
+// safe for the parallel build's worker-thread progress output.
+class CaptureBuf : public std::streambuf {
+  public:
+    int_type overflow(int_type ch) override {
+        if (ch != traits_type::eof()) {
+            std::lock_guard<std::mutex> lock(mu_);
+            text_ += static_cast<char>(ch);
+        }
+        return ch;
+    }
+    std::streamsize xsputn(const char* s, std::streamsize n) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        text_.append(s, static_cast<size_t>(n));
+        return n;
+    }
+    int sync() override { return 0; }
+    std::string text() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return text_;
+    }
+
+  private:
+    mutable std::mutex mu_;
+    std::string text_;
+};
+
+}  // namespace
+
+// Runs the full CLI in-process: identical argv handling to a spawned child,
+// but reuses the cached PipelineContext when the context key matches.
+// Returns nullopt when the caller should fall back to spawning (recursive
+// --mcp, or any exception — the partial capture is discarded and the child
+// path produces the authoritative output).
+std::optional<dc::CliCaptureResult> runCliInProcess(
+        CliSessionCache& cache, const std::vector<std::string>& args) {
+    for (const std::string& a : args) {
+        if (a == "--mcp") return std::nullopt;
+    }
+    std::vector<std::string> storage;
+    storage.reserve(args.size() + 1);
+    storage.emplace_back("riscv-decomp");
+    for (const std::string& a : args) storage.push_back(a);
+    std::vector<char*> argv;
+    argv.reserve(storage.size());
+    for (std::string& s : storage) argv.push_back(s.data());
+
+    CaptureBuf buf;
+    std::cout.flush();
+    std::cerr.flush();
+    std::streambuf* const oldOut = std::cout.rdbuf(&buf);
+    std::streambuf* const oldErr = std::cerr.rdbuf(&buf);
+    dc::CliCaptureResult result;
+    bool ok = false;
+    try {
+        CliOptions opt;
+        int parseCode = 0;
+        if (!parseCliArgs(static_cast<int>(argv.size()), argv.data(), opt,
+                          parseCode)) {
+            result.exitCode = parseCode;
+        } else if (opt.mcpMode) {
+            result.exitCode = 0;  // unreachable: --mcp filtered above
+        } else {
+            result.exitCode = runCliParsed(opt, &cache);
+        }
+        ok = true;
+    } catch (...) {
+        ok = false;
+    }
+    std::cout.rdbuf(oldOut);
+    std::cerr.rdbuf(oldErr);
+    if (!ok) return std::nullopt;
+    result.output = buf.text();
+    return result;
+}
+
+// Validation + jobs/depth resolution + context caching + pipeline. This is
+// the post-parse body of the old main(); `cache == nullptr` forces a fresh
+// context (plain CLI invocations).
+int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
+    if (opt.path.empty()) {
+        usage();
+        return 2;
+    }
+
+    const auto& renames = opt.renames;
+    const std::string& jobsArg = opt.jobsArg;
+    const bool jobsSet = opt.jobsSet;
+    const bool depthSet = opt.depthSet;
+    const std::string& depthArg = opt.depthArg;
+    const bool funcSet = opt.funcSet;
+    const std::string& wanted = opt.wanted;
+
+    // Two --rename operations producing the same emitted name would
+    // collide in the output; reject up front. Compare sanitized forms —
+    // that is what the emitter actually prints ("a-b" and "a_b" collide).
+    {
+        std::unordered_set<std::string> targets;
+        for (const auto& [oldName, newName] : renames) {
+            (void)oldName;
+            if (!targets.insert(dc::sanitizeName(newName)).second) {
+                std::cerr << "error: --rename: duplicate target name '"
+                          << newName << "'\n";
+                return 2;
+            }
+        }
+    }
+
+    // A flag present with an empty separate argument is an error, not the
+    // same as the flag being absent ("--jobs ''" must not silently mean
+    // auto-detect; "--func ''" must not silently mean "all functions").
+    if ((jobsSet && jobsArg.empty()) || (depthSet && depthArg.empty()) ||
+        (funcSet && wanted.empty())) {
+        std::cerr << "error: flag argument must not be empty\n";
+        return 2;
+    }
+
+    // Default to hardware concurrency: the parallel build path produces
+    // identical output (check_parallel.py) and only engages for multi-function
+    // non-recursive queues, so small/single-function runs stay effectively
+    // serial. Explicit --jobs N (including 0 = auto, 1 = serial) overrides.
+    unsigned jobs = 0;
+    if (jobsArg.empty()) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        jobs = std::min(64u, std::max(1u, hw));
+    } else {
+        uint32_t parsedJobs = 0;
+        if (!parseAddress(jobsArg, parsedJobs) || parsedJobs > 64) {
+            std::cerr << "error: --jobs must be between 0 and 64\n";
+            return 2;
+        }
+        if (parsedJobs == 0) {
+            const unsigned hw = std::thread::hardware_concurrency();
+            jobs = std::min(64u, std::max(1u, hw));
+        } else {
+            jobs = parsedJobs;
+        }
+    }
+
+    int maxDepth = -1;
+    if (!depthArg.empty()) {
+        uint32_t parsedDepth = 0;
+        if (!parseAddress(depthArg, parsedDepth) || parsedDepth > 1024) {
+            std::cerr << "error: --depth must be between 0 and 1024\n";
+            return 2;
+        }
+        maxDepth = static_cast<int>(parsedDepth);
+    }
+
+    opt.jobs = jobs;
+    opt.maxDepth = maxDepth;
+    const auto started = std::chrono::steady_clock::now();
+
+    const std::string key = contextKey(opt);
+    PipelineContext* ctx = nullptr;
+    std::unique_ptr<PipelineContext> owned;
+    if (cache && cache->key == key && cache->ctx) {
+        ctx = cache->ctx.get();
+    } else {
+        owned = std::make_unique<PipelineContext>();
+        const int rc = buildContext(opt, *owned);
+        if (rc != 0) return rc;
+        if (cache) {
+            cache->ctx = std::move(owned);
+            cache->key = key;
+            ctx = cache->ctx.get();
+            ctx->retainBuiltCache = true;
+        } else {
+            ctx = owned.get();
+        }
+    }
+    return runPipeline(opt, *ctx, started);
+}
+
+}  // namespace clidetail
+}  // namespace dc

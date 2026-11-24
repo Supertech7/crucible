@@ -1,0 +1,275 @@
+#pragma once
+
+// Private internals shared by the src/cli/*.cpp translation units (the
+// riscv-decomp executable driver split out of the monolithic
+// src/main.cpp). Everything here used to live in an anonymous namespace
+// inside main.cpp; it is NOT part of libdc's public API in include/dc/.
+// `namespace clidetail` (rather than dc::detail) keeps these names out of
+// both the dc:: namespace proper and the emit/passes detail namespaces,
+// so they cannot collide with symbols in other translation units.
+
+#include "dc/cfg.hpp"
+#include "dc/dwarf.hpp"
+#include "dc/elf.hpp"
+#include "dc/emit.hpp"
+#include "dc/interp.hpp"
+#include "dc/ir.hpp"
+#include "dc/mcp.hpp"
+#include "dc/passes.hpp"
+#include "dc/project.hpp"
+#include "dc/riscv.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace dc {
+namespace clidetail {
+
+// ---------------------------------------------------------------------------
+// Shared small helpers (defined in callgraph.cpp)
+// ---------------------------------------------------------------------------
+
+std::string hexAddr(uint32_t addr);
+std::string hexPlain(uint32_t addr);
+bool parseAddress(const std::string& text, uint32_t& value);
+std::string trimSpaces(const std::string& s);
+
+// ---------------------------------------------------------------------------
+// Call graph / symbol & data resolution (callgraph.cpp)
+// ---------------------------------------------------------------------------
+
+void collectCallTargets(const dc::Function& fn, std::vector<uint32_t>& targets);
+
+// Resolves an absolute address to the data item it denotes: a named object
+// (interior addresses report `name+off`) or a discovered string. Used by
+// --xrefs (per-function outgoing refs) and --refs (incoming references to a
+// target). obj/str identify the owner for --refs matching.
+struct DataRef {
+    std::string text;
+    const dc::ElfSymbol* obj = nullptr;
+    const dc::ElfString* str = nullptr;
+};
+
+DataRef describeDataRef(const dc::ElfFile& elf, uint32_t addr);
+
+struct CallGraph {
+    std::unordered_map<uint32_t, std::vector<uint32_t>> callees;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> callers;
+    std::unordered_map<uint32_t, const dc::ElfSymbol*> byAddr;
+    std::unordered_map<uint32_t, std::string> labels;
+    uint32_t nextIndirect = 0x80000000;
+};
+
+CallGraph buildCallGraph(const dc::ElfFile& elf,
+                         const std::vector<const dc::ElfSymbol*>& functions);
+
+std::string nodeName(const CallGraph& graph, uint32_t addr);
+void printEdge(const CallGraph& graph, uint32_t from, uint32_t to);
+
+const dc::ElfSymbol* resolveFunction(const std::vector<const dc::ElfSymbol*>& functions,
+                                     const dc::ElfFile& elf, const std::string& wanted,
+                                     int& exitCode);
+
+// ---------------------------------------------------------------------------
+// --search: byte-pattern scan over allocated section bytes (search.cpp)
+// ---------------------------------------------------------------------------
+// Pattern syntax: hex byte pairs, whitespace optional, '?' wildcards one
+// nibble — "de ad ?? be ef", "deadbeef", "d? ad" are all valid. Each byte
+// is exactly two characters; "??" wildcards the whole byte.
+
+struct SearchPattern {
+    std::vector<uint8_t> value;  // pattern bits (wildcard nibbles read as 0)
+    std::vector<uint8_t> mask;   // per-nibble significance (0xF = exact)
+};
+
+bool parseSearchPattern(const std::string& spec, SearchPattern& out,
+                        std::string& error);
+
+void runByteSearch(const dc::ElfFile& elf, const SearchPattern& pat,
+                   const std::optional<std::string>& onlySection);
+
+// ---------------------------------------------------------------------------
+// IR/CFG/disassembly dumps and list/stats output (output.cpp)
+// ---------------------------------------------------------------------------
+
+void dumpIR(const dc::Function& fn);
+void dumpCFG(const dc::Function& fn);
+void dumpDisasm(const dc::Function& fn);
+
+std::string jsonEscape(const std::string& s);
+
+// Escapes a string for embedding in a DOT quoted label/ID.
+std::string dotEscape(const std::string& s);
+
+void printList(const std::vector<const dc::ElfSymbol*>& functions);
+void printStats(const std::vector<dc::Function>& built, int failures,
+                double elapsedMs);
+
+// ---------------------------------------------------------------------------
+// Heuristic symbol naming for stripped binaries (heuristics.cpp)
+// ---------------------------------------------------------------------------
+
+const std::unordered_set<std::string>& abiRegSpellings();
+bool isGeneratedSymbolName(const std::string& nm);
+void applyHeuristicNames(std::vector<const dc::ElfSymbol*>& functions,
+                         std::vector<dc::ElfSymbol>& discovered,
+                         dc::ElfFile& elf);
+void applyMainDetection(const std::vector<const dc::ElfSymbol*>& functions,
+                        std::vector<dc::ElfSymbol>& discovered,
+                        dc::ElfFile& elf);
+
+// ---------------------------------------------------------------------------
+// CLI options, pipeline context, and session glue
+// ---------------------------------------------------------------------------
+
+struct BuiltFunction {
+    size_t index = 0;
+    std::optional<dc::Function> fn;
+    std::string error;
+    // Object access widths captured while foldConstDataLoads still had the
+    // load addresses (folded loads leave no trace in the final IR).
+    dc::ObjectAccessWidths objAccesses;
+    // Address immediates collected during the build; merged into dataRefs
+    // serially after the worker join (concurrent unordered_map inserts race).
+    std::unordered_set<uint32_t> imms;
+};
+
+struct QueueEntry {
+    const dc::ElfSymbol* sym;
+    int depth;
+};
+
+// Parsed command-line options (see parseCliArgs). `jobs`/`maxDepth` are
+// computed by runCliParsed; everything else comes straight from argv.
+struct CliOptions {
+    std::string path;
+    std::string wanted;
+    bool list = false;
+    bool listObjects = false;
+    bool listStrings = false;
+    bool jsonOut = false;
+    bool fidOut = false;
+    std::optional<std::string> searchPattern;
+    std::optional<std::string> searchSection;
+    bool all = false;
+    bool dumpIr = false;
+    bool dumpCfg = false;
+    bool dumpDisasmFlag = false;
+    bool structure = true;
+    bool withCallees = false;
+    std::string outputPath;
+    bool listCallees = false;
+    bool listCallers = false;
+    bool dotOut = false;
+    bool pathQuery = false;
+    bool transitive = false;
+    bool stats = false;
+    bool progress = false;
+    std::string jobsArg;
+    std::string depthArg;
+    bool jobsSet = false;
+    bool depthSet = false;
+    bool funcSet = false;
+    std::string pathFrom;
+    std::string pathTo;
+    std::string emulateWanted;
+    std::vector<uint32_t> emuArgs;
+    std::vector<std::pair<std::string, std::string>> renames;
+    std::vector<std::pair<std::string, std::string>> typeSpecs;
+    std::optional<uint32_t> rawBase;
+    bool xrefsOut = false;
+    std::optional<std::string> refsTarget;
+    std::string savePath;
+    std::string loadPath;
+    bool mcpMode = false;
+    unsigned jobs = 0;
+    int maxDepth = -1;
+};
+
+// Everything the decompile pipeline derives once per (path, --raw, --load,
+// --rename, --type) combination: the loaded ELF, function discovery, the
+// --load project, applied renames (both discovered copies — see the
+// renameSymbolAt + local-`discovered` patching below), heuristic names,
+// --type overrides, and the lazily merged DWARF/project emission maps.
+// The MCP server caches one of these across tool calls; per-call flags
+// (--func/--all/dumps/--output/...) never touch it, so renames and type
+// overrides always replay exactly like fresh CLI invocations.
+//
+// Lifetime note: `functions` holds pointers into `elf`'s symbol tables,
+// `discovered`, and `fallback`, so a PipelineContext must never move once
+// built — always heap-allocate (unique_ptr) and fill in place.
+struct PipelineContext {
+    std::optional<dc::ElfFile> elf;
+    std::vector<const dc::ElfSymbol*> functions;
+    std::vector<dc::ElfSymbol> discovered;  // storage for stripped binaries
+    dc::ElfSymbol fallback;
+    std::optional<dc::ProjectData> project;
+    std::vector<std::pair<std::string, std::string>> externalRenames;
+    dc::TypeOverrides typeOverrides;
+    // DWARF/project emission maps, merged once on first emit-path call.
+    bool metaDone = false;
+    dc::StructOverrides structOverrides;
+    dc::FnRegNames regNames;
+    dc::FnFrameSlots frameSlots;
+    dc::FnSourceLocs sourceLocs;
+    dc::FnLineMarks lineMarks;
+
+    // Lazily-built whole-program call graph for the callees/callers/path/
+    // dot queries. Depends only on elf + functions, both fixed for the
+    // context's lifetime; the query sites' byAddr inserts are idempotent.
+    std::optional<CallGraph> callGraph;
+
+    // Per-function build cache (the buildOne lambda in runPipeline): the
+    // buildFunction -> recoverFrame pipeline output plus the per-function
+    // imms and pre-fold object-access side tables, keyed by symbol identity
+    // (pointers into the ELF symbol tables are stable for the context's
+    // lifetime; keying by value would wrongly share IR between same-address
+    // aliases whose names/sizes differ). Program-level passes
+    // (foldConstCalls, foldPow2DivRem, emission) mutate only the per-call
+    // copies handed out — never the cached entry. Expr trees are
+    // shared_ptr<const Expr>, so cloning a Function shares them; the mutex
+    // covers only the map itself. Only populated when retainBuiltCache is
+    // set (persistent MCP sessions); one-shot CLI contexts skip it so --all
+    // does not hold a second copy of every function's IR.
+    bool retainBuiltCache = false;
+    std::unordered_map<const dc::ElfSymbol*, BuiltFunction> builtCache;
+    std::mutex builtCacheMu;
+};
+
+struct CliSessionCache {
+    std::string key;
+    std::unique_ptr<PipelineContext> ctx;
+};
+
+// Argument parsing and help text (main.cpp).
+void usage();
+bool parseCliArgs(int argc, char** argv, CliOptions& opt, int& exitCode);
+
+// Context construction, the decompile pipeline, and the MCP session glue
+// (pipeline.cpp).
+int buildContext(const CliOptions& opt, PipelineContext& ctx);
+int runPipeline(const CliOptions& opt, PipelineContext& ctx,
+                const std::chrono::steady_clock::time_point started);
+int runCliParsed(CliOptions& opt, CliSessionCache* cache);
+std::optional<dc::CliCaptureResult> runCliInProcess(
+        CliSessionCache& cache, const std::vector<std::string>& args);
+
+}  // namespace clidetail
+}  // namespace dc

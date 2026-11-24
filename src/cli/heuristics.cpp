@@ -1,0 +1,539 @@
+#include "cli_internal.hpp"
+
+namespace dc {
+namespace clidetail {
+
+// ---------------------------------------------------------------------------
+// Heuristic function naming for stripped binaries
+// ---------------------------------------------------------------------------
+// Functions without a symbol (discovered `sub_<hex>` names, or the `sub_<dec>`
+// names elf.cpp synthesizes for unnamed symtab entries) get one conservative
+// upgrade: a body that is essentially `li a7, N; ecall; ret` — possibly with
+// pure register-immediate argument shuffling in front — is an RV32 Linux
+// syscall wrapper and is named `sys_<name>` from the asm-generic table.
+//
+// Precedence: this runs AFTER --load and --rename, and only fires on the
+// exact synthesized fallback names, so every explicit naming channel
+// (symbols, DWARF-derived names via --load, --rename) always wins.
+namespace {
+
+// asm-generic (RV32/RV64 Linux) syscall table, sorted by number. Compat
+// suffixes are normalized to the common spelling (80 -> fstat, not fstat64;
+// 62 -> lseek, not llseek; 222 -> mmap, not mmap2). Numbers 245-259 and
+// 295-402 are reserved holes and are simply absent.
+const std::pair<int32_t, const char*> kRv32Syscalls[] = {
+    {0, "io_setup"}, {1, "io_destroy"}, {2, "io_submit"}, {3, "io_cancel"},
+    {4, "io_getevents"}, {5, "setxattr"}, {6, "lsetxattr"}, {7, "fsetxattr"},
+    {8, "getxattr"}, {9, "lgetxattr"}, {10, "fgetxattr"}, {11, "listxattr"},
+    {12, "llistxattr"}, {13, "flistxattr"}, {14, "removexattr"},
+    {15, "lremovexattr"}, {16, "fremovexattr"}, {17, "getcwd"},
+    {18, "lookup_dcookie"}, {19, "eventfd2"}, {20, "epoll_create1"},
+    {21, "epoll_ctl"}, {22, "epoll_pwait"}, {23, "dup"}, {24, "dup3"},
+    {25, "fcntl"}, {26, "inotify_init1"}, {27, "inotify_add_watch"},
+    {28, "inotify_rm_watch"}, {29, "ioctl"}, {30, "ioprio_set"},
+    {31, "ioprio_get"}, {32, "flock"}, {33, "mknodat"}, {34, "mkdirat"},
+    {35, "unlinkat"}, {36, "symlinkat"}, {37, "linkat"}, {38, "renameat"},
+    {39, "umount2"}, {40, "mount"}, {41, "pivot_root"}, {42, "nfsservctl"},
+    {43, "statfs"}, {44, "fstatfs"}, {45, "truncate"}, {46, "ftruncate"},
+    {47, "fallocate"}, {48, "faccessat"}, {49, "chdir"}, {50, "fchdir"},
+    {51, "chroot"}, {52, "fchmod"}, {53, "fchmodat"}, {54, "fchownat"},
+    {55, "fchown"}, {56, "openat"}, {57, "close"}, {58, "vhangup"},
+    {59, "pipe2"}, {60, "quotactl"}, {61, "getdents64"}, {62, "lseek"},
+    {63, "read"}, {64, "write"}, {65, "readv"}, {66, "writev"},
+    {67, "pread64"}, {68, "pwrite64"}, {69, "preadv"}, {70, "pwritev"},
+    {71, "sendfile"}, {72, "pselect6"}, {73, "ppoll"}, {74, "signalfd4"},
+    {75, "vmsplice"}, {76, "splice"}, {77, "tee"}, {78, "readlinkat"},
+    {79, "fstatat"}, {80, "fstat"}, {81, "sync"}, {82, "fsync"},
+    {83, "fdatasync"}, {84, "sync_file_range"}, {85, "timerfd_create"},
+    {86, "timerfd_settime"}, {87, "timerfd_gettime"}, {88, "utimensat"},
+    {89, "acct"}, {90, "capget"}, {91, "capset"}, {92, "personality"},
+    {93, "exit"}, {94, "exit_group"}, {95, "waitid"}, {96, "set_tid_address"},
+    {97, "unshare"}, {98, "futex"}, {99, "set_robust_list"},
+    {100, "get_robust_list"}, {101, "nanosleep"}, {102, "getitimer"},
+    {103, "setitimer"}, {104, "kexec_load"}, {105, "init_module"},
+    {106, "delete_module"}, {107, "timer_create"}, {108, "timer_gettime"},
+    {109, "timer_getoverrun"}, {110, "timer_settime"}, {111, "timer_delete"},
+    {112, "clock_settime"}, {113, "clock_gettime"}, {114, "clock_getres"},
+    {115, "clock_nanosleep"}, {116, "syslog"}, {117, "ptrace"},
+    {118, "sched_setparam"}, {119, "sched_setscheduler"},
+    {120, "sched_getscheduler"}, {121, "sched_getparam"},
+    {122, "sched_setaffinity"}, {123, "sched_getaffinity"},
+    {124, "sched_yield"}, {125, "sched_get_priority_max"},
+    {126, "sched_get_priority_min"}, {127, "sched_rr_get_interval"},
+    {128, "restart_syscall"}, {129, "kill"}, {130, "tkill"}, {131, "tgkill"},
+    {132, "sigaltstack"}, {133, "rt_sigsuspend"}, {134, "rt_sigaction"},
+    {135, "rt_sigprocmask"}, {136, "rt_sigpending"},
+    {137, "rt_sigtimedwait"}, {138, "rt_sigqueueinfo"}, {139, "rt_sigreturn"},
+    {140, "setpriority"}, {141, "getpriority"}, {142, "reboot"},
+    {143, "setregid"}, {144, "setgid"}, {145, "setreuid"}, {146, "setuid"},
+    {147, "setresuid"}, {148, "getresuid"}, {149, "setresgid"},
+    {150, "getresgid"}, {151, "setfsuid"}, {152, "setfsgid"}, {153, "times"},
+    {154, "setpgid"}, {155, "getpgid"}, {156, "getsid"}, {157, "setsid"},
+    {158, "getgroups"}, {159, "setgroups"}, {160, "uname"},
+    {161, "sethostname"}, {162, "setdomainname"}, {163, "getrlimit"},
+    {164, "setrlimit"}, {165, "getrusage"}, {166, "umask"}, {167, "prctl"},
+    {168, "getcpu"}, {169, "gettimeofday"}, {170, "settimeofday"},
+    {171, "adjtimex"}, {172, "getpid"}, {173, "getppid"}, {174, "getuid"},
+    {175, "geteuid"}, {176, "getgid"}, {177, "getegid"}, {178, "gettid"},
+    {179, "sysinfo"}, {180, "mq_open"}, {181, "mq_unlink"},
+    {182, "mq_timedsend"}, {183, "mq_timedreceive"}, {184, "mq_notify"},
+    {185, "mq_getsetattr"}, {186, "msgget"}, {187, "msgctl"}, {188, "msgrcv"},
+    {189, "msgsnd"}, {190, "semget"}, {191, "semctl"}, {192, "semtimedop"},
+    {193, "semop"}, {194, "shmget"}, {195, "shmctl"}, {196, "shmat"},
+    {197, "shmdt"}, {198, "socket"}, {199, "socketpair"}, {200, "bind"},
+    {201, "listen"}, {202, "accept"}, {203, "connect"},
+    {204, "getsockname"}, {205, "getpeername"}, {206, "sendto"},
+    {207, "recvfrom"}, {208, "setsockopt"}, {209, "getsockopt"},
+    {210, "shutdown"}, {211, "sendmsg"}, {212, "recvmsg"},
+    {213, "readahead"}, {214, "brk"}, {215, "munmap"}, {216, "mremap"},
+    {217, "add_key"}, {218, "request_key"}, {219, "keyctl"}, {220, "clone"},
+    {221, "execve"}, {222, "mmap"}, {223, "fadvise64"}, {224, "swapon"},
+    {225, "swapoff"}, {226, "mprotect"}, {227, "msync"}, {228, "mlock"},
+    {229, "munlock"}, {230, "mlockall"}, {231, "munlockall"}, {232, "mincore"},
+    {233, "madvise"}, {234, "remap_file_pages"}, {235, "mbind"},
+    {236, "get_mempolicy"}, {237, "set_mempolicy"}, {238, "migrate_pages"},
+    {239, "move_pages"}, {240, "rt_tgsigqueueinfo"}, {241, "perf_event_open"},
+    {242, "accept4"}, {243, "recvmmsg"}, {260, "wait4"}, {261, "prlimit64"},
+    {262, "fanotify_init"}, {263, "fanotify_mark"},
+    {264, "name_to_handle_at"}, {265, "open_by_handle_at"},
+    {266, "clock_adjtime"}, {267, "syncfs"}, {268, "setns"},
+    {269, "sendmmsg"}, {270, "process_vm_readv"}, {271, "process_vm_writev"},
+    {272, "kcmp"}, {273, "finit_module"}, {274, "sched_setattr"},
+    {275, "sched_getattr"}, {276, "renameat2"}, {277, "seccomp"},
+    {278, "getrandom"}, {279, "memfd_create"}, {280, "bpf"},
+    {281, "execveat"}, {282, "userfaultfd"}, {283, "membarrier"},
+    {284, "mlock2"}, {285, "copy_file_range"}, {286, "preadv2"},
+    {287, "pwritev2"}, {288, "pkey_mprotect"}, {289, "pkey_alloc"},
+    {290, "pkey_free"}, {291, "statx"}, {292, "io_pgetevents"},
+    {293, "rseq"}, {294, "kexec_file_load"},
+    // 32-bit time64 variants (403-423, with 415 reserved).
+    {403, "clock_gettime64"}, {404, "clock_settime64"},
+    {405, "clock_adjtime64"}, {406, "clock_getres_time64"},
+    {407, "clock_nanosleep_time64"}, {408, "timer_gettime64"},
+    {409, "timer_settime64"}, {410, "timerfd_gettime64"},
+    {411, "timerfd_settime64"}, {412, "utimensat_time64"},
+    {413, "pselect6_time64"}, {414, "ppoll_time64"},
+    {416, "io_pgetevents_time64"}, {417, "recvmmsg_time64"},
+    {418, "mq_timedsend_time64"}, {419, "mq_timedreceive_time64"},
+    {420, "semtimedop_time64"}, {421, "rt_sigtimedwait_time64"},
+    {422, "futex_time64"}, {423, "sched_rr_get_interval_time64"},
+    {424, "pidfd_send_signal"}, {425, "io_uring_setup"},
+    {426, "io_uring_enter"}, {427, "io_uring_register"},
+    {428, "open_tree"}, {429, "move_mount"}, {430, "fsopen"},
+    {431, "fsconfig"}, {432, "fsmount"}, {433, "fspick"}, {434, "pidfd_open"},
+    {435, "clone3"}, {436, "close_range"}, {437, "openat2"},
+    {438, "pidfd_getfd"}, {439, "faccessat2"}, {440, "process_madvise"},
+    {441, "epoll_pwait2"}, {442, "mount_setattr"}, {443, "quotactl_fd"},
+    {444, "landlock_create_ruleset"}, {445, "landlock_add_rule"},
+    {446, "landlock_restrict_self"}, {447, "memfd_secret"},
+    {448, "process_mrelease"}, {449, "futex_waitv"},
+    {450, "set_mempolicy_home_node"}, {451, "cachestat"},
+    {452, "fchmodat2"}, {453, "map_shadow_stack"}, {454, "futex_wake"},
+    {455, "futex_wait"}, {456, "futex_requeue"}, {457, "statmount"},
+    {458, "listmount"}, {459, "lsm_get_self_attr"}, {460, "lsm_set_self_attr"},
+    {461, "lsm_list_modules"}, {462, "mseal"}, {463, "setxattrat"},
+    {464, "getxattrat"}, {465, "listxattrat"}, {466, "removexattrat"},
+    {467, "open_tree_attr"}, {468, "file_getattr"}, {469, "file_setattr"},
+    {470, "listns"}, {471, "rseq_slice_yield"}, {472, "fchroot"},
+};
+
+const char* rv32SyscallName(int64_t nr) {
+    const auto it = std::lower_bound(
+        std::begin(kRv32Syscalls), std::end(kRv32Syscalls), nr,
+        [](const std::pair<int32_t, const char*>& e, int64_t v) {
+            return e.first < v;
+        });
+    if (it == std::end(kRv32Syscalls) || it->first != nr) return nullptr;
+    return it->second;
+}
+
+// Pure integer register computation: no memory access, no control flow, no
+// FP, no fences. Everything else in the pre-ecall prefix rejects the match.
+bool isPureRegInsn(dc::InsnId id) {
+    switch (id) {
+        case dc::InsnId::Lui:
+        case dc::InsnId::Addi: case dc::InsnId::Slti: case dc::InsnId::Sltiu:
+        case dc::InsnId::Xori: case dc::InsnId::Ori: case dc::InsnId::Andi:
+        case dc::InsnId::Slli: case dc::InsnId::Srli: case dc::InsnId::Srai:
+        case dc::InsnId::Add: case dc::InsnId::Sub: case dc::InsnId::Sll:
+        case dc::InsnId::Slt: case dc::InsnId::Sltu: case dc::InsnId::Xor:
+        case dc::InsnId::Srl: case dc::InsnId::Sra: case dc::InsnId::Or:
+        case dc::InsnId::And:
+        case dc::InsnId::Mul: case dc::InsnId::Mulh: case dc::InsnId::Mulhsu:
+        case dc::InsnId::Mulhu: case dc::InsnId::Div: case dc::InsnId::Divu:
+        case dc::InsnId::Rem: case dc::InsnId::Remu:
+        case dc::InsnId::Andn: case dc::InsnId::Orn: case dc::InsnId::Xnor:
+        case dc::InsnId::Clz: case dc::InsnId::Ctz: case dc::InsnId::CPop:
+        case dc::InsnId::Max: case dc::InsnId::Maxu:
+        case dc::InsnId::Min: case dc::InsnId::Minu:
+        case dc::InsnId::SextB: case dc::InsnId::SextH: case dc::InsnId::ZextH:
+        case dc::InsnId::Rol: case dc::InsnId::Ror: case dc::InsnId::Rori:
+        case dc::InsnId::Orcb: case dc::InsnId::Rev8:
+        case dc::InsnId::Sh1Add: case dc::InsnId::Sh2Add:
+        case dc::InsnId::Sh3Add: case dc::InsnId::AddUw:
+        case dc::InsnId::SlliUw: case dc::InsnId::Sh1AddUw:
+        case dc::InsnId::Sh2AddUw: case dc::InsnId::Sh3AddUw:
+        case dc::InsnId::Bclr: case dc::InsnId::Bclri:
+        case dc::InsnId::Bext: case dc::InsnId::Bexti:
+        case dc::InsnId::Binv: case dc::InsnId::Binvi:
+        case dc::InsnId::Bset: case dc::InsnId::Bseti:
+        case dc::InsnId::Pack: case dc::InsnId::Packh:
+        case dc::InsnId::Brev8: case dc::InsnId::Zip:
+        case dc::InsnId::Unzip:
+        case dc::InsnId::XpermN: case dc::InsnId::XpermB:
+        case dc::InsnId::XpermH:
+        case dc::InsnId::Clmul: case dc::InsnId::ClmulR:
+        case dc::InsnId::ClmulH:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Exact minimal wrapper shape, decoded straight from the image bytes so IR
+// passes cannot obscure it: a (possibly empty) prefix of pure register
+// computation with at most one constant write to a7, then `ecall` and an
+// immediate `ret` (`jalr x0, 0(ra)` — covers c.jr/c.ret via RVC expansion).
+// No prologue, no memory ops, no branches/calls, no second ecall, and no
+// writes to ra/sp. Returns "sys_<name>" or "".
+std::string syscallWrapperName(const dc::ElfFile& elf, const dc::ElfSymbol& sym) {
+    const uint32_t start = sym.value;
+    if (start == 0 || !elf.isExecutableAddress(start)) return "";
+    const uint32_t end = dc::functionEnd(elf, sym);
+    if (end <= start || end - start > 4096) return "";
+
+    bool a7Set = false;
+    int64_t a7Val = 0;
+    bool sawEcall = false;
+    int insns = 0;
+    for (uint32_t pc = start; pc + 2 <= end && insns < 64;) {
+        const auto half = elf.readU16(pc);
+        if (!half) return "";
+        uint32_t word = *half;
+        if ((*half & 3u) == 3u) {
+            if (pc + 4 > end) return "";
+            const auto full = elf.readU32(pc);
+            if (!full) return "";
+            word = *full;
+        }
+        dc::Insn insn;
+        std::string decodeError;
+        if (!dc::decodeInsn(pc, word, insn, decodeError)) return "";
+        ++insns;
+        pc += insn.length;
+
+        if (sawEcall) {
+            // Only an immediate ret may follow the ecall.
+            if (insn.id == dc::InsnId::Jalr && insn.rd == dc::rv::X0 &&
+                insn.rs1 == dc::rv::RA && insn.imm == 0) {
+                const char* name = rv32SyscallName(a7Val);
+                return name ? std::string("sys_") + name : "";
+            }
+            return "";
+        }
+        if (insn.id == dc::InsnId::Ecall) {
+            if (!a7Set) return "";
+            sawEcall = true;
+            continue;
+        }
+        if (!isPureRegInsn(insn.id)) return "";
+        if (insn.rd == dc::rv::RA || insn.rd == dc::rv::SP) return "";
+        if (insn.rd == dc::rv::A7) {
+            // The syscall number must be a single immediate `li`/`addi
+            // a7, zero, N` (covers c.li via RVC expansion).
+            if (a7Set || insn.id != dc::InsnId::Addi ||
+                insn.rs1 != dc::rv::X0)
+                return "";
+            a7Set = true;
+            a7Val = insn.imm;
+        }
+    }
+    return "";
+}
+
+// Names already taken by any symbol/object/extern (raw or sanitized) or by
+// an entry in `discovered`. Used by the heuristic naming passes so generated
+// names never collide with existing or earlier-renamed symbols.
+std::unordered_set<std::string> collectTakenNames(
+    const dc::ElfFile& elf, const std::vector<dc::ElfSymbol>& discovered) {
+    std::unordered_set<std::string> taken;
+    const auto add = [&](const std::string& name) {
+        taken.insert(name);
+        taken.insert(dc::sanitizeName(name));
+    };
+    for (const auto& s : elf.symbols()) add(s.name);
+    for (const auto& s : elf.objects()) add(s.name);
+    for (const auto& e : elf.externals()) add(e.name);
+    for (const auto& s : discovered) add(s.name);
+    return taken;
+}
+
+}  // namespace
+
+// Rename synthesized fallback names that match the syscall-wrapper shape.
+// `functions` holds the pointers buildFunction will read names from;
+// `discovered` is the mutable local copy for stripped binaries (patched
+// directly, mirroring --rename); elf.renameSymbolAt covers the symbol,
+// object, and discovered_ tables so call sites (functionAt) agree.
+// Names already taken are skipped, keeping the sub_<hex> fallback.
+void applyHeuristicNames(std::vector<const dc::ElfSymbol*>& functions,
+                         std::vector<dc::ElfSymbol>& discovered,
+                         dc::ElfFile& elf) {
+    std::unordered_set<std::string> taken =
+        collectTakenNames(elf, discovered);
+
+    for (const dc::ElfSymbol* sym : functions) {
+        // Only the synthesized fallbacks qualify: "sub_<hex>" (discovered
+        // functions, cfg.cpp) or "sub_<dec>" (unnamed symtab entries,
+        // elf.cpp). Anything else is an explicit name and wins.
+        const bool fallback =
+            sym->name == "sub_" + hexPlain(sym->value) ||
+            sym->name == "sub_" + std::to_string(sym->value);
+        if (!fallback) continue;
+        const std::string heuristic = syscallWrapperName(elf, *sym);
+        if (heuristic.empty() || taken.count(heuristic)) continue;
+        taken.insert(heuristic);
+        elf.renameSymbolAt(sym->value, heuristic);
+        for (auto& d : discovered) {
+            if (d.value == sym->value) d.name = heuristic;
+        }
+    }
+}
+namespace {
+
+// Heuristic `main` detection for stripped _start images. On RV32 the entry
+// point materializes the address of `main` into a0 — typically a
+// `lui`+`addi` or `auipc`+`addi` pair, possibly through `mv`/`li` chains —
+// shortly before calling __libc_start_main(main, argc, argv, ...), where
+// `main` is the first argument (a0). We decode the entry function linearly
+// and track a simple per-register constant (only LUI/AUIPC/ADDI/ADD with
+// known operands produce one); at every call instruction the constant in a0
+// is a candidate when it names a function start.
+//
+// Deliberately strict — a wrong "main" is worse than "sub_<hex>":
+//  - scanning stops at the first conditional branch, unconditional jump, or
+//    return (linear constant tracking is unsound past control flow);
+//  - after a call all caller-saved registers lose their constant;
+//  - a rename happens only when exactly ONE distinct candidate address was
+//    seen at calls, it is an exact-start function, and it still carries a
+//    synthesized sub_<hex>/sub_<dec> fallback name.
+// Not handled (documented limits): GOT/lw-based address materialization
+// (PIE/relocatable images), main passed in a register other than a0, and
+// bare-metal `call main(argc, argv)` where a0 holds argc — indistinguishable
+// from any other call without symbol names.
+std::optional<uint32_t> mainCandidate(const dc::ElfFile& elf,
+                                      const dc::ElfSymbol& entry) {
+    const uint32_t end = dc::functionEnd(elf, entry);
+    if (end <= entry.value || end - entry.value > 8192) return std::nullopt;
+
+    std::optional<uint32_t> known[32];
+    std::unordered_set<uint32_t> candidates;
+    const auto invalidate = [&](uint32_t r) {
+        if (r != dc::rv::X0 && r < 32) known[r].reset();
+    };
+    const auto clearCallerSaved = [&] {
+        for (const uint32_t r : {dc::rv::RA, dc::rv::T0, dc::rv::T1,
+                                 dc::rv::T2, dc::rv::A0, dc::rv::A1,
+                                 dc::rv::A2, dc::rv::A3, dc::rv::A4,
+                                 dc::rv::A5, dc::rv::A6, dc::rv::A7,
+                                 dc::rv::T3, dc::rv::T4, dc::rv::T5,
+                                 dc::rv::T6}) {
+            known[r].reset();
+        }
+    };
+    const auto noteCall = [&] {
+        if (known[dc::rv::A0] && elf.isExecutableAddress(*known[dc::rv::A0])) {
+            const dc::ElfSymbol* target = elf.functionAt(*known[dc::rv::A0]);
+            if (target && target->value == *known[dc::rv::A0]) {
+                candidates.insert(target->value);
+            }
+        }
+        clearCallerSaved();
+    };
+
+    int insns = 0;
+    bool stop = false;
+    for (uint32_t pc = entry.value; pc + 2 <= end && insns < 512 && !stop;) {
+        const auto half = elf.readU16(pc);
+        if (!half) break;  // undecodable tail: keep any candidate seen
+        uint32_t word = *half;
+        if ((*half & 3u) == 3u) {
+            if (pc + 4 > end) break;
+            const auto full = elf.readU32(pc);
+            if (!full) break;
+            word = *full;
+        }
+        dc::Insn insn;
+        std::string decodeError;
+        if (!dc::decodeInsn(pc, word, insn, decodeError)) break;
+        ++insns;
+        pc += insn.length;
+
+        switch (insn.id) {
+            case dc::InsnId::Lui:
+                if (insn.rd != dc::rv::X0)
+                    known[insn.rd] = static_cast<uint32_t>(insn.imm);
+                break;
+            case dc::InsnId::Auipc:
+                if (insn.rd != dc::rv::X0)
+                    known[insn.rd] = insn.pc + static_cast<uint32_t>(insn.imm);
+                break;
+            case dc::InsnId::Addi:
+                if (insn.rd != dc::rv::X0) {
+                    if (insn.rs1 == dc::rv::X0) {
+                        known[insn.rd] = static_cast<uint32_t>(insn.imm);
+                    } else if (known[insn.rs1]) {
+                        known[insn.rd] = *known[insn.rs1] +
+                                         static_cast<uint32_t>(insn.imm);
+                    } else {
+                        known[insn.rd].reset();
+                    }
+                }
+                break;
+            case dc::InsnId::Add:
+                if (insn.rd != dc::rv::X0) {
+                    const bool lo = insn.rs2 == dc::rv::X0 && known[insn.rs1];
+                    const bool both = known[insn.rs1] && known[insn.rs2];
+                    const bool hi = insn.rs1 == dc::rv::X0 && known[insn.rs2];
+                    if (lo) {
+                        known[insn.rd] = *known[insn.rs1];
+                    } else if (both) {
+                        known[insn.rd] = *known[insn.rs1] + *known[insn.rs2];
+                    } else if (hi) {
+                        known[insn.rd] = *known[insn.rs2];
+                    } else {
+                        known[insn.rd].reset();
+                    }
+                }
+                break;
+            case dc::InsnId::Jal:
+                if (insn.rd == dc::rv::RA) {
+                    noteCall();  // `jal ra, target`: direct call
+                } else {
+                    stop = true;  // jump or nonstandard link
+                }
+                break;
+            case dc::InsnId::Jalr:
+                if (insn.rd == dc::rv::RA) {
+                    noteCall();  // `jalr ra, off(rs1)`: indirect call
+                } else {
+                    stop = true;  // ret (rd=x0) or odd link target
+                }
+                break;
+            case dc::InsnId::Beq: case dc::InsnId::Bne:
+            case dc::InsnId::Blt: case dc::InsnId::Bge:
+            case dc::InsnId::Bltu: case dc::InsnId::Bgeu:
+                stop = true;  // control flow: linear tracking ends
+                break;
+            default:
+                // Any other instruction may write rd (loads, ALU ops; for
+                // stores the rd field aliases rs2 — clearing it is merely
+                // conservative). Never track through it.
+                invalidate(insn.rd);
+                break;
+        }
+        if (candidates.size() > 1) return std::nullopt;  // ambiguous
+    }
+    if (candidates.size() != 1) return std::nullopt;
+    return *candidates.begin();
+}
+
+}  // namespace
+
+// Rename the single _start candidate to "main". Runs before
+// applyHeuristicNames so the more specific naming wins; the sys_* pass then
+// skips it because the name is no longer a sub_<hex> fallback. Explicit
+// symbols, --load names, and --rename always win: we bail when any "main"
+// name already exists and only rename a function still carrying a
+// synthesized fallback name.
+void applyMainDetection(const std::vector<const dc::ElfSymbol*>& functions,
+                        std::vector<dc::ElfSymbol>& discovered,
+                        dc::ElfFile& elf) {
+    std::unordered_set<std::string> taken =
+        collectTakenNames(elf, discovered);
+    if (taken.count("main") || taken.count(dc::sanitizeName("main"))) return;
+
+    const dc::ElfSymbol* entrySym = nullptr;
+    for (const dc::ElfSymbol* sym : functions) {
+        if (sym->value == elf.entry()) {
+            entrySym = sym;
+            break;
+        }
+    }
+    if (!entrySym) return;
+
+    const std::optional<uint32_t> candidate = mainCandidate(elf, *entrySym);
+    if (!candidate) return;
+
+    const dc::ElfSymbol* target = elf.functionAt(*candidate);
+    if (!target || target->value != *candidate) return;
+    // Only synthesized fallbacks qualify; an explicit name always wins.
+    const bool fallback =
+        target->name == "sub_" + hexPlain(target->value) ||
+        target->name == "sub_" + std::to_string(target->value);
+    if (!fallback) return;
+
+    elf.renameSymbolAt(target->value, "main");
+    for (auto& d : discovered) {
+        if (d.value == target->value) d.name = "main";
+    }
+}
+
+// ABI register spellings (x0-x31 plus the FP ABI names ft0-11/fs0-11/
+// fa0-7, live in RV32FD bodies) that generated variable names must not
+// collide with. Shared by the DWARF-name filter below and the --rename
+// target validation.
+const std::unordered_set<std::string>& abiRegSpellings() {
+    static const std::unordered_set<std::string> spellings = [] {
+        std::unordered_set<std::string> s;
+        for (uint32_t r = 0; r < 32; ++r) s.insert(dc::regName(r));
+        for (uint32_t i = 0; i < dc::rv::FP_COUNT; ++i)
+            s.insert(dc::regName(dc::rv::fpRegAt(i)));
+        return s;
+    }();
+    return spellings;
+}
+
+// Generated variable-namespace names a user/DWARF identifier must not
+// collide with: CSE temps (`tmp_N`/`tmpN`), frame-slot pseudo-regs
+// (`local_N`), `csr`/`csr_*`, and SSA-split names (`<arch>_<seq>` where
+// the base is an ABI/FP register spelling or a `tmp` prefix). `S_`/`L_`
+// prefixes are struct-tag/label namespaces — no collision. Used for
+// DWARF param/local names and to reject --rename targets in that
+// namespace.
+bool isGeneratedSymbolName(const std::string& nm) {
+    const auto& regSpellings = abiRegSpellings();
+    if (regSpellings.count(nm)) return true;
+    if (nm == "csr" || nm.rfind("csr_", 0) == 0 ||
+        nm.rfind("tmp_", 0) == 0 ||
+        nm.rfind("local_", 0) == 0 ||
+        nm.rfind("dc_", 0) == 0)
+        return true;
+    // Emitter-synthesized globals: str_<addr> string objects, sub_<addr>
+    // external prototypes. Both use lowercase hexDigits.
+    for (const char* p : {"str_", "sub_"}) {
+        const size_t plen = std::strlen(p);
+        if (nm.rfind(p, 0) == 0 && nm.size() > plen &&
+            std::all_of(nm.begin() + static_cast<long>(plen), nm.end(),
+                        [](char c) {
+                            return (c >= '0' && c <= '9') ||
+                                   (c >= 'a' && c <= 'f');
+                        }))
+            return true;
+    }
+    const auto us = nm.rfind('_');
+    if (us != std::string::npos && us + 1 < nm.size() &&
+        std::all_of(nm.begin() + static_cast<long>(us) + 1, nm.end(),
+                    [](char c) { return c >= '0' && c <= '9'; })) {
+        const std::string base = nm.substr(0, us);
+        // Covers x-register and FP-register SSA-split bases.
+        if (regSpellings.count(base)) return true;
+        if (base.rfind("tmp", 0) == 0) return true;
+    }
+    return nm.rfind("tmp", 0) == 0 && nm.size() > 3 &&
+           std::all_of(nm.begin() + 3, nm.end(),
+                       [](char c) { return c >= '0' && c <= '9'; });
+}
+
+}  // namespace clidetail
+}  // namespace dc

@@ -48,7 +48,14 @@ else()
     target_compile_options(dc PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-add_executable(riscv-decomp src/main.cpp)
+add_executable(riscv-decomp
+    src/main.cpp
+    src/cli/callgraph.cpp
+    src/cli/search.cpp
+    src/cli/heuristics.cpp
+    src/cli/output.cpp
+    src/cli/pipeline.cpp
+)
 target_link_libraries(riscv-decomp PRIVATE dc)
 
 if(MINGW)
