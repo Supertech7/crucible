@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "dc/elf.hpp"
+#include "dc/result.hpp"
 
 namespace dc {
 
@@ -59,7 +60,7 @@ class Emulator : public MemAccess {
 public:
     // Builds regions from the ELF's allocated sections. Fails only when the
     // ELF has no alloc sections at all.
-    static std::optional<Emulator> create(const ElfFile& elf);
+    static Result<Emulator> create(const ElfFile& elf);
 
     // Runs `entry` with args in a0..a(n-1) (n <= 8), ra = kEmuHalt,
     // sp = stack top - 16. Returns a0 on normal halt; throws nothing —

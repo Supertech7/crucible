@@ -151,11 +151,11 @@ std::optional<dc::ElfFile> loadText(const TestElf& t, const char* path) {
         std::ofstream out(path, std::ios::binary);
         out.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size()));
     }
-    std::string error;
-    auto elf = dc::ElfFile::load(path, error);
+    auto elfRes = dc::ElfFile::load(path);
     std::remove(path);
-    if (!elf) std::cerr << "test ELF load failed: " << error << "\n";
-    return elf;
+    if (!elfRes) std::cerr << "test ELF load failed: " << elfRes.error << "\n";
+    if (!elfRes.ok) return std::nullopt;
+    return std::move(elfRes.value);
 }
 
 void expectSymbols(const std::vector<dc::ElfSymbol>& syms,
@@ -190,13 +190,11 @@ void testDiscoveryBasic() {
     CHECK(elf.has_value());
     if (!elf) return;
     CHECK(elf->functions().empty());
-    std::string error;
-    const auto syms = dc::discoverFunctions(*elf, error);
+    const auto syms = dc::discoverFunctions(*elf).value;
     expectSymbols(syms, {{0x1000, 8}, {0x1008, 8}});
     // Synthesized symbols must feed the existing pipeline unchanged.
     for (const auto& s : syms) {
-        std::string buildError;
-        auto fn = dc::buildFunction(*elf, s, buildError);
+        auto fn = dc::buildFunction(*elf, s);
         CHECK(fn.has_value());
         if (fn) CHECK(fn->blocks.size() == 1);
     }
@@ -214,8 +212,7 @@ void testRvcMixedLengths() {
     auto elf = loadText(t, "dc_stripped_rvc.elf");
     CHECK(elf.has_value());
     if (!elf) return;
-    std::string error;
-    const auto syms = dc::discoverFunctions(*elf, error);
+    const auto syms = dc::discoverFunctions(*elf).value;
     expectSymbols(syms, {{0x1000, 4}, {0x1004, 8}});
 }
 
@@ -234,12 +231,10 @@ void testSweepBranchTargets() {
     auto elf = loadText(t, "dc_stripped_branch.elf");
     CHECK(elf.has_value());
     if (!elf) return;
-    std::string error;
-    const auto syms = dc::discoverFunctions(*elf, error);
+    const auto syms = dc::discoverFunctions(*elf).value;
     expectSymbols(syms, {{0x1000, 8}, {0x1008, 16}, {0x1018, 8}});
     if (syms.size() == 3) {
-        std::string buildError;
-        auto fn = dc::buildFunction(*elf, syms[1], buildError);
+        auto fn = dc::buildFunction(*elf, syms[1]);
         CHECK(fn.has_value());
         if (fn) CHECK(fn->blocks.size() == 3);
     }
@@ -256,12 +251,10 @@ void testLoopGuard() {
     auto elf = loadText(t, "dc_stripped_loop.elf");
     CHECK(elf.has_value());
     if (!elf) return;
-    std::string error;
-    const auto syms = dc::discoverFunctions(*elf, error);
+    const auto syms = dc::discoverFunctions(*elf).value;
     expectSymbols(syms, {{0x1000, 16}});
     if (syms.size() == 1) {
-        std::string buildError;
-        auto fn = dc::buildFunction(*elf, syms[0], buildError);
+        auto fn = dc::buildFunction(*elf, syms[0]);
         CHECK(fn.has_value());
         if (fn) CHECK(fn->blocks.size() == 2);
     }
@@ -279,8 +272,7 @@ void testCallTargets() {
     auto elf = loadText(t, "dc_stripped_calls.elf");
     CHECK(elf.has_value());
     if (!elf) return;
-    std::string error;
-    const auto syms = dc::discoverFunctions(*elf, error);
+    const auto syms = dc::discoverFunctions(*elf).value;
     expectSymbols(syms, {{0x1000, 8}, {0x1008, 4}, {0x100c, 8}});
 }
 
@@ -300,8 +292,7 @@ void testRvcCall() {
     auto elf = loadText(t, "dc_stripped_rvccall.elf");
     CHECK(elf.has_value());
     if (!elf) return;
-    std::string error;
-    const auto syms = dc::discoverFunctions(*elf, error);
+    const auto syms = dc::discoverFunctions(*elf).value;
     expectSymbols(syms, {{0x1000, 4}, {0x1004, 6}, {0x100a, 4}, {0x100e, 8}});
 }
 
@@ -324,8 +315,7 @@ void testTailJumpTarget() {
     auto elf = loadText(tt, "dc_stripped_tail.elf");
     CHECK(elf.has_value());
     if (!elf) return;
-    std::string error;
-    const auto syms = dc::discoverFunctions(*elf, error);
+    const auto syms = dc::discoverFunctions(*elf).value;
     expectSymbols(syms, {{0x1000, 4}, {0x1004, 8}, {0x100c, 12}, {0x1018, 8}});
 }
 
@@ -350,12 +340,10 @@ void testComputedGotoArms() {
     auto elf = loadText(t, "dc_stripped_arms.elf");
     CHECK(elf.has_value());
     if (!elf) return;
-    std::string error;
-    const auto syms = dc::discoverFunctions(*elf, error);
+    const auto syms = dc::discoverFunctions(*elf).value;
     expectSymbols(syms, {{0x1000, 0x28}, {0x1028, 8}});
     if (syms.size() == 2) {
-        std::string buildError;
-        auto fn = dc::buildFunction(*elf, syms[0], buildError);
+        auto fn = dc::buildFunction(*elf, syms[0]);
         CHECK(fn.has_value());
         if (fn) {
             CHECK(fn->hasIndirectJump);
@@ -389,8 +377,7 @@ void testInlineDataRejected() {
     auto elf = loadText(t, "dc_stripped_data.elf");
     CHECK(elf.has_value());
     if (!elf) return;
-    std::string error;
-    const auto syms = dc::discoverFunctions(*elf, error);
+    const auto syms = dc::discoverFunctions(*elf).value;
     expectSymbols(syms, {{0x1000, 0x30}, {0x1030, 0x18}, {0x1048, 8}});
 }
 
@@ -409,8 +396,7 @@ void testDataWithBogusCall() {
     auto elf = loadText(t, "dc_stripped_boguscall.elf");
     CHECK(elf.has_value());
     if (!elf) return;
-    std::string error;
-    const auto syms = dc::discoverFunctions(*elf, error);
+    const auto syms = dc::discoverFunctions(*elf).value;
     // The run at 0x1008 contains a call to a non-executable address, so it
     // is rejected wholesale; only the entry and the trailing function remain.
     expectSymbols(syms, {{0x1000, 0x14}, {0x1014, 8}});

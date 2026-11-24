@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dc/emit.hpp"
+#include "dc/result.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -49,16 +50,14 @@ struct ProjectData {
 };
 
 // Writes a versioned, deterministic (sorted keys/addresses) binary
-// serialization. Returns false with `error` set on I/O failure.
-bool saveProject(const std::string& path, const ProjectData& project,
-                 std::string& error);
+// serialization. Result::error is set on I/O failure.
+Result<void> saveProject(const std::string& path, const ProjectData& project);
 
-// Reads a project file written by saveProject. Returns nullopt with `error`
-// set on any malformed/truncated input — every read is bounds-checked.
+// Reads a project file written by saveProject. Result::error is set on any
+// malformed/truncated input — every read is bounds-checked.
 // Missing sections are treated as empty (forward-compatible); unknown
 // section tags, duplicate sections, bad magic/version, and trailing bytes
 // are errors.
-std::optional<ProjectData> loadProject(const std::string& path,
-                                       std::string& error);
+Result<ProjectData> loadProject(const std::string& path);
 
 }  // namespace dc

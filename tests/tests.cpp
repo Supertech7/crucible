@@ -39,64 +39,64 @@ void testDecode() {
     dc::Insn insn;
     std::string error;
 
-    CHECK(dc::decodeInsn(0x1000, 0x00b50533, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x00b50533, insn));
     CHECK(insn.id == dc::InsnId::Add);
     CHECK(insn.rd == dc::rv::A0);
     CHECK(insn.rs1 == dc::rv::A0);
     CHECK(insn.rs2 == dc::rv::A1);
 
-    CHECK(dc::decodeInsn(0x1000, 0xff010113, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0xff010113, insn));
     CHECK(insn.id == dc::InsnId::Addi);
     CHECK(insn.rd == dc::rv::SP);
     CHECK(insn.rs1 == dc::rv::SP);
     CHECK(insn.imm == -16);
 
-    CHECK(dc::decodeInsn(0x1000, 0x00112623, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x00112623, insn));
     CHECK(insn.id == dc::InsnId::Sw);
     CHECK(insn.rs1 == dc::rv::SP);
     CHECK(insn.rs2 == dc::rv::RA);
     CHECK(insn.imm == 12);
 
-    CHECK(dc::decodeInsn(0x1000, 0x00c12083, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x00c12083, insn));
     CHECK(insn.id == dc::InsnId::Lw);
     CHECK(insn.rd == dc::rv::RA);
     CHECK(insn.imm == 12);
 
-    CHECK(dc::decodeInsn(0x1000, 0x00050463, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x00050463, insn));
     CHECK(insn.id == dc::InsnId::Beq);
     CHECK(insn.rs1 == dc::rv::A0);
     CHECK(insn.rs2 == dc::rv::X0);
     CHECK(insn.imm == 8);
 
-    CHECK(dc::decodeInsn(0x1000, 0x008000ef, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x008000ef, insn));
     CHECK(insn.id == dc::InsnId::Jal);
     CHECK(insn.rd == dc::rv::RA);
     CHECK(insn.imm == 8);
 
-    CHECK(dc::decodeInsn(0x1000, 0x00008067, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x00008067, insn));
     CHECK(insn.id == dc::InsnId::Jalr);
     CHECK(insn.rd == dc::rv::X0);
     CHECK(insn.rs1 == dc::rv::RA);
     CHECK(insn.imm == 0);
 
-    CHECK(dc::decodeInsn(0x1000, 0x12345537, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x12345537, insn));
     CHECK(insn.id == dc::InsnId::Lui);
     CHECK(insn.imm == 0x12345000);
 
-    CHECK(dc::decodeInsn(0x1000, 0x40355513, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x40355513, insn));
     CHECK(insn.id == dc::InsnId::Srai);
     CHECK(insn.rd == dc::rv::A0);
     CHECK(insn.rs1 == dc::rv::A0);
     CHECK((insn.imm & 0x1f) == 3);
 
-    CHECK(!dc::decodeInsn(0x1000, 0xffffffff, insn, error));
+    CHECK(!dc::decodeInsn(0x1000, 0xffffffff, insn));
 }
 
 void testLift() {
     dc::Insn insn;
     std::string error;
 
-    CHECK(dc::decodeInsn(0x1000, 0xff010113, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0xff010113, insn));
     auto lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts.size() == 1);
     if (lifted.stmts.size() == 1) {
@@ -110,7 +110,7 @@ void testLift() {
         CHECK(stmt.value->rhs->imm == 16);
     }
 
-    CHECK(dc::decodeInsn(0x1000, 0x00050463, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x00050463, insn));
     lifted = dc::liftInsn(insn);
     CHECK(lifted.term.kind == dc::TermKind::CondJump);
     CHECK(lifted.term.target == 0x1008);
@@ -118,11 +118,11 @@ void testLift() {
     CHECK(lifted.term.cond && lifted.term.cond->kind == dc::Expr::Kind::Bin);
     CHECK(lifted.term.cond->binOp == dc::BinOp::Eq);
 
-    CHECK(dc::decodeInsn(0x1000, 0x00008067, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x00008067, insn));
     lifted = dc::liftInsn(insn);
     CHECK(lifted.term.kind == dc::TermKind::Return);
 
-    CHECK(dc::decodeInsn(0x1000, 0x008000ef, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x008000ef, insn));
     lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts.size() == 1);
     CHECK(lifted.stmts[0].kind == dc::StmtKind::Call);
@@ -130,7 +130,7 @@ void testLift() {
     CHECK(lifted.stmts[0].callee->imm == 0x1008);
     CHECK(lifted.term.kind == dc::TermKind::Fall);
 
-    CHECK(dc::decodeInsn(0x1000, 0x12345537, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x12345537, insn));
     lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts.size() == 1);
     CHECK(lifted.stmts[0].value->kind == dc::Expr::Kind::Imm);
@@ -292,7 +292,7 @@ void testMulHigh() {
     // mulh must lift to a real operation, not Opaque.
     dc::Insn insn;
     std::string error;
-    CHECK(dc::decodeInsn(0x1000, 0x02b51533, insn, error));  // mulh a0, a0, a1
+    CHECK(dc::decodeInsn(0x1000, 0x02b51533, insn));  // mulh a0, a0, a1
     CHECK(insn.id == dc::InsnId::Mulh);
     auto lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts.size() == 1);
@@ -2544,15 +2544,15 @@ void testDecodeRvc() {
     // c.nop expands to addi x0, x0, 0 and decodes as a 2-byte instruction.
     dc::Insn insn;
     std::string error;
-    CHECK(dc::decodeInsn(0x1000, 0x0001, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x0001, insn));
     CHECK(insn.id == dc::InsnId::Addi);
     CHECK(insn.length == 2);
     CHECK(insn.rd == 0 && insn.rs1 == 0 && insn.imm == 0);
 
     // Reserved / RV64-only compressed encodings must still be rejected.
-    CHECK(!dc::decodeInsn(0x1000, 0x0000, insn, error));  // c.addi4spn, imm = 0
-    CHECK(!dc::decodeInsn(0x1000, 0x8000, insn, error));  // quadrant 0, funct3 = 100 (reserved)
-    CHECK(!dc::decodeInsn(0x1000, 0x4002, insn, error));  // c.lwsp rd = 0
+    CHECK(!dc::decodeInsn(0x1000, 0x0000, insn));  // c.addi4spn, imm = 0
+    CHECK(!dc::decodeInsn(0x1000, 0x8000, insn));  // quadrant 0, funct3 = 100 (reserved)
+    CHECK(!dc::decodeInsn(0x1000, 0x4002, insn));  // c.lwsp rd = 0
 }
 
 void testRvcExpand() {
@@ -2584,7 +2584,7 @@ void testRvcExpand() {
     for (const auto& v : vecs) {
         dc::Insn insn;
         std::string error;
-        CHECK(dc::decodeInsn(0x1000, v.hw, insn, error));
+        CHECK(dc::decodeInsn(0x1000, v.hw, insn));
         CHECK(insn.id == v.id);
         CHECK(insn.length == 2);
         if (v.fmt == 'R' || v.fmt == 'I' || v.fmt == 'J') CHECK(insn.rd == v.rd);
@@ -2598,7 +2598,7 @@ void testRvcExpand() {
     std::string error;
     // c.j -2: imm = 0xFFE -> imm[11]=1,imm[4]=1,imm[9:8]=11,imm[10]=1,
     // imm[6]=1,imm[7]=1,imm[3:1]=111,imm[5]=1 -> 101 1 1 11 1 1 1 111 1 01
-    CHECK(dc::decodeInsn(0x1000, 0xbffd, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0xbffd, insn));
     CHECK(insn.id == dc::InsnId::Jal);
     CHECK(insn.imm == -2);
 }
@@ -2612,7 +2612,7 @@ void testRvcEmuParity() {
         uint32_t emu = 0, dec = 0;
         std::string error;
         const bool emuOk = dc::expandCompressed(static_cast<uint16_t>(hw), emu);
-        const bool decOk = dc::expandRvc(0x1000, static_cast<uint16_t>(hw), dec, error);
+        const bool decOk = dc::expandRvc(0x1000, static_cast<uint16_t>(hw), dec).ok;
         CHECK(emuOk == decOk);
         if (emuOk && decOk) CHECK(emu == dec);
         if (emuOk) ++accepted;
@@ -2664,7 +2664,7 @@ void testElfLoader() {
         out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     }
     std::string error;
-    auto elf = dc::ElfFile::load(path, error);
+    auto elf = dc::ElfFile::load(path);
     CHECK(elf.has_value());
     if (elf) CHECK(elf->imageBase() == 0);
 
@@ -2674,9 +2674,9 @@ void testElfLoader() {
         std::ofstream out(path, std::ios::binary);
         out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     }
-    elf = dc::ElfFile::load(path, error);
+    elf = dc::ElfFile::load(path);
     CHECK(!elf.has_value());
-    CHECK(error.find("relocatable") != std::string::npos);
+    CHECK(elf.error.find("relocatable") != std::string::npos);
     std::remove(path);
 }
 
@@ -2794,11 +2794,11 @@ void testElfRelocations() {
                   static_cast<std::streamsize>(bytes.size()));
     }
     std::string error;
-    auto elf = dc::ElfFile::load(path, error);
+    auto elf = dc::ElfFile::load(path);
     std::remove(path);
     CHECK(elf.has_value());
     if (!elf) {
-        std::cerr << "testElfRelocations load failed: " << error << "\n";
+        std::cerr << "testElfRelocations load failed: " << elf.error << "\n";
         return;
     }
     CHECK(elf->type() == 3);  // ET_DYN accepted
@@ -2861,7 +2861,7 @@ void testIndirectJumpCfg() {
                       static_cast<std::streamsize>(bytes.size()));
         }
         std::string error;
-        auto elf = dc::ElfFile::load(path, error);
+        auto elf = dc::ElfFile::load(path);
         std::remove(path);
         return elf;
     };
@@ -2876,7 +2876,7 @@ void testIndirectJumpCfg() {
         sym.value = 0x1000;
         sym.size = 16;
         std::string error;
-        auto fn = dc::buildFunction(*elf, sym, error);
+        auto fn = dc::buildFunction(*elf, sym);
         CHECK(fn.has_value());
         if (fn) {
             CHECK(fn->hasIndirectJump);
@@ -2901,7 +2901,7 @@ void testIndirectJumpCfg() {
         sym.value = 0x1000;
         sym.size = 16;
         std::string error;
-        auto fn = dc::buildFunction(*elf, sym, error);
+        auto fn = dc::buildFunction(*elf, sym);
         CHECK(fn.has_value());
         if (fn) {
             CHECK(!fn->hasIndirectJump);
@@ -6721,7 +6721,7 @@ void testPtrObjAssignCast() {
                   static_cast<std::streamsize>(bytes.size()));
     }
     std::string error;
-    auto elf = dc::ElfFile::load(path, error);
+    auto elf = dc::ElfFile::load(path);
     std::remove(path);
     CHECK(elf.has_value());
     if (!elf) return;
@@ -6793,7 +6793,7 @@ void testStringUseAnnotation() {
                   static_cast<std::streamsize>(bytes.size()));
     }
     std::string error;
-    auto elf = dc::ElfFile::load(path, error);
+    auto elf = dc::ElfFile::load(path);
     std::remove(path);
     CHECK(elf.has_value());
     if (!elf) return;
@@ -6884,7 +6884,7 @@ void testStringLiteralReturnType() {
                   static_cast<std::streamsize>(bytes.size()));
     }
     std::string error;
-    auto elf = dc::ElfFile::load(path, error);
+    auto elf = dc::ElfFile::load(path);
     std::remove(path);
     CHECK(elf.has_value());
     if (!elf) return;
@@ -6893,7 +6893,7 @@ void testStringLiteralReturnType() {
     sym.name = "f";
     sym.value = 0x1000;
     sym.size = 16;
-    auto fn = dc::buildFunction(*elf, sym, error);
+    auto fn = dc::buildFunction(*elf, sym);
     CHECK(fn.has_value());
     if (!fn) return;
     dc::simplifyFunction(*fn);  // main.cpp pipeline step before emit
@@ -7591,7 +7591,7 @@ void testBitmanipDecode() {
         {R(0x07, 12, 11, 7, 10), dc::InsnId::CzeroNez},  // czero.nez a0,a1,a2
     };
     for (const auto& v : vecs) {
-        CHECK(dc::decodeInsn(0x1000, v.w, insn, error));
+        CHECK(dc::decodeInsn(0x1000, v.w, insn));
         CHECK(insn.id == v.id);
         CHECK(insn.rd == 10);
         CHECK(insn.rs1 == 11);
@@ -7601,32 +7601,32 @@ void testBitmanipDecode() {
         CHECK(lifted.stmts[0].dst == 10);
     }
     // Reserved neighbours must stay undecodable.
-    CHECK(!dc::decodeInsn(0x1000, R(0x30, 12, 11, 0, 10), insn, error));  // f3=0
-    CHECK(!dc::decodeInsn(0x1000, I(0x603, 11, 1, 10), insn, error));     // clz space, sub=3
-    CHECK(!dc::decodeInsn(0x1000, I(0x286, 11, 5, 10), insn, error));     // orc.b space, sub=6
-    CHECK(!dc::decodeInsn(0x1000, R(0x05, 12, 11, 0, 10), insn, error));  // f7=0x05 f3=0 reserved
-    CHECK(!dc::decodeInsn(0x1000, R32(0x04, 12, 11, 4, 10), insn, error)); // packw (RV64)
-    CHECK(!dc::decodeInsn(0x1000, I(0x686, 11, 5, 10), insn, error));     // brev8 space, sub=6
-    CHECK(!dc::decodeInsn(0x1000, I(0x08e, 11, 1, 10), insn, error));     // zip space, sub=14
-    CHECK(!dc::decodeInsn(0x1000, I(0x08e, 11, 5, 10), insn, error));     // unzip space, sub=14
+    CHECK(!dc::decodeInsn(0x1000, R(0x30, 12, 11, 0, 10), insn));  // f3=0
+    CHECK(!dc::decodeInsn(0x1000, I(0x603, 11, 1, 10), insn));     // clz space, sub=3
+    CHECK(!dc::decodeInsn(0x1000, I(0x286, 11, 5, 10), insn));     // orc.b space, sub=6
+    CHECK(!dc::decodeInsn(0x1000, R(0x05, 12, 11, 0, 10), insn));  // f7=0x05 f3=0 reserved
+    CHECK(!dc::decodeInsn(0x1000, R32(0x04, 12, 11, 4, 10), insn)); // packw (RV64)
+    CHECK(!dc::decodeInsn(0x1000, I(0x686, 11, 5, 10), insn));     // brev8 space, sub=6
+    CHECK(!dc::decodeInsn(0x1000, I(0x08e, 11, 1, 10), insn));     // zip space, sub=14
+    CHECK(!dc::decodeInsn(0x1000, I(0x08e, 11, 5, 10), insn));     // unzip space, sub=14
     // xperm disassembly.
-    CHECK(dc::decodeInsn(0x1000, R(0x14, 12, 11, 2, 10), insn, error));
+    CHECK(dc::decodeInsn(0x1000, R(0x14, 12, 11, 2, 10), insn));
     CHECK(insn.id == dc::InsnId::XpermN);
     CHECK(dc::disasmText(insn) == "xperm.n a0, a1, a2");
-    CHECK(dc::decodeInsn(0x1000, R(0x14, 12, 11, 4, 10), insn, error));
+    CHECK(dc::decodeInsn(0x1000, R(0x14, 12, 11, 4, 10), insn));
     CHECK(insn.id == dc::InsnId::XpermB);
     CHECK(dc::disasmText(insn) == "xperm.b a0, a1, a2");
-    CHECK(dc::decodeInsn(0x1000, R(0x14, 12, 11, 6, 10), insn, error));
+    CHECK(dc::decodeInsn(0x1000, R(0x14, 12, 11, 6, 10), insn));
     CHECK(insn.id == dc::InsnId::XpermH);
     CHECK(dc::disasmText(insn) == "xperm.h a0, a1, a2");
     // Zbc disassembly and lift shape: each id maps to its BinOp window.
-    CHECK(dc::decodeInsn(0x1000, R(0x05, 12, 11, 1, 10), insn, error));
+    CHECK(dc::decodeInsn(0x1000, R(0x05, 12, 11, 1, 10), insn));
     CHECK(insn.id == dc::InsnId::Clmul);
     CHECK(dc::disasmText(insn) == "clmul a0, a1, a2");
-    CHECK(dc::decodeInsn(0x1000, R(0x05, 12, 11, 2, 10), insn, error));
+    CHECK(dc::decodeInsn(0x1000, R(0x05, 12, 11, 2, 10), insn));
     CHECK(insn.id == dc::InsnId::ClmulR);
     CHECK(dc::disasmText(insn) == "clmulr a0, a1, a2");
-    CHECK(dc::decodeInsn(0x1000, R(0x05, 12, 11, 3, 10), insn, error));
+    CHECK(dc::decodeInsn(0x1000, R(0x05, 12, 11, 3, 10), insn));
     CHECK(insn.id == dc::InsnId::ClmulH);
     CHECK(dc::disasmText(insn) == "clmulh a0, a1, a2");
     {
@@ -7636,7 +7636,7 @@ void testBitmanipDecode() {
             {3, dc::InsnId::ClmulH, dc::BinOp::ClmulH},
         };
         for (const auto& c : clmulCases) {
-            CHECK(dc::decodeInsn(0x1000, R(0x05, 12, 11, c.f3, 10), insn, error));
+            CHECK(dc::decodeInsn(0x1000, R(0x05, 12, 11, c.f3, 10), insn));
             const auto lifted = dc::liftInsn(insn);
             CHECK(lifted.stmts.size() == 1);
             CHECK(lifted.stmts[0].kind == dc::StmtKind::Assign);
@@ -7657,7 +7657,7 @@ void testBitmanipDecode() {
         b.id = 0;
         b.start = 0x1000;
         b.end = 0x1004;
-        CHECK(dc::decodeInsn(0x1000, R(0x05, 12, 11, 1, 10), insn, error));
+        CHECK(dc::decodeInsn(0x1000, R(0x05, 12, 11, 1, 10), insn));
         b.stmts = dc::liftInsn(insn).stmts;
         b.term.kind = dc::TermKind::Return;
         fn.blocks.push_back(b);
@@ -7672,13 +7672,13 @@ void testBitmanipDecode() {
     // The remaining funct3 slots in the funct7 = 0x14 row are reserved.
     for (uint32_t f3 = 0; f3 < 8; ++f3) {
         if (f3 == 1 || f3 == 2 || f3 == 4 || f3 == 6) continue;
-        CHECK(!dc::decodeInsn(0x1000, R(0x14, 12, 11, f3, 10), insn, error));
+        CHECK(!dc::decodeInsn(0x1000, R(0x14, 12, 11, f3, 10), insn));
     }
     // Zicond disassembly and lift shape.
-    CHECK(dc::decodeInsn(0x1000, R(0x07, 12, 11, 5, 10), insn, error));
+    CHECK(dc::decodeInsn(0x1000, R(0x07, 12, 11, 5, 10), insn));
     CHECK(insn.id == dc::InsnId::CzeroEqz);
     CHECK(dc::disasmText(insn) == "czero.eqz a0, a1, a2");
-    CHECK(dc::decodeInsn(0x1000, R(0x07, 12, 11, 7, 10), insn, error));
+    CHECK(dc::decodeInsn(0x1000, R(0x07, 12, 11, 7, 10), insn));
     CHECK(insn.id == dc::InsnId::CzeroNez);
     CHECK(dc::disasmText(insn) == "czero.nez a0, a1, a2");
     {
@@ -7692,7 +7692,7 @@ void testBitmanipDecode() {
     // Every other funct3 in the funct7 = 0x07 row is reserved.
     for (uint32_t f3 = 0; f3 < 8; ++f3) {
         if (f3 == 5 || f3 == 7) continue;
-        CHECK(!dc::decodeInsn(0x1000, R(0x07, 12, 11, f3, 10), insn, error));
+        CHECK(!dc::decodeInsn(0x1000, R(0x07, 12, 11, f3, 10), insn));
     }
 }
 
@@ -7881,7 +7881,7 @@ void testZicsr() {
         {CSR(MSCRATCH, 0, 1, 10), 1, MSCRATCH, 0, 10},   // csrrw a0,mscratch,x0
     };
     for (const auto& v : vecs) {
-        CHECK(dc::decodeInsn(0x1000, v.w, insn, error));
+        CHECK(dc::decodeInsn(0x1000, v.w, insn));
         CHECK(insn.id == dc::InsnId::Csr);
         CHECK(insn.funct3 == v.f3);
         CHECK(insn.imm == static_cast<int32_t>(v.csr));
@@ -7892,21 +7892,21 @@ void testZicsr() {
     // Reserved system forms stay undecodable: funct3 = 4, and funct3 = 0
     // with an unrecognized immediate (mret/sret/uret/wfi/sfence.vma are now
     // supported; other funct12 values remain reserved).
-    CHECK(!dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 4, 10), insn, error));
-    CHECK(!dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 0, 10), insn, error));
-    CHECK(!dc::decodeInsn(0x1000, (0x300u << 20) | 0x73u, insn, error));  // reserved funct12
-    CHECK(dc::decodeInsn(0x1000, (0x302u << 20) | 0x73u, insn, error));   // mret
+    CHECK(!dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 4, 10), insn));
+    CHECK(!dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 0, 10), insn));
+    CHECK(!dc::decodeInsn(0x1000, (0x300u << 20) | 0x73u, insn));  // reserved funct12
+    CHECK(dc::decodeInsn(0x1000, (0x302u << 20) | 0x73u, insn));   // mret
     CHECK(insn.id == dc::InsnId::Mret);
     // ecall/ebreak still decode as system insns, not CSR ops.
-    CHECK(dc::decodeInsn(0x1000, 0x00000073u, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x00000073u, insn));
     CHECK(insn.id == dc::InsnId::Ecall);
-    CHECK(dc::decodeInsn(0x1000, 0x00100073u, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x00100073u, insn));
     CHECK(insn.id == dc::InsnId::Ebreak);
 
     // ---- lift ----
     auto lifted = dc::liftInsn(insn);
     (void)lifted;
-    CHECK(dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 1, 10), insn, error));
+    CHECK(dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 1, 10), insn));
     lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts.size() == 2);
     CHECK(lifted.stmts[0].kind == dc::StmtKind::Assign);
@@ -7924,25 +7924,25 @@ void testZicsr() {
     CHECK(!dc::isPure(lifted.stmts[0].value));  // CSR reads observe state
 
     // csrrs with rs1 = x0 suppresses the write: read-only.
-    CHECK(dc::decodeInsn(0x1000, CSR(MSCRATCH, 0, 2, 10), insn, error));
+    CHECK(dc::decodeInsn(0x1000, CSR(MSCRATCH, 0, 2, 10), insn));
     lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts.size() == 1);
     CHECK(lifted.stmts[0].kind == dc::StmtKind::Assign);
 
     // csrrwi: immediate source.
-    CHECK(dc::decodeInsn(0x1000, CSR(CYCLE, 5, 5, 10), insn, error));
+    CHECK(dc::decodeInsn(0x1000, CSR(CYCLE, 5, 5, 10), insn));
     lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts.size() == 2);
     CHECK(lifted.stmts[1].value->kind == dc::Expr::Kind::Imm);
     CHECK(lifted.stmts[1].value->imm == 5);
 
     // csrrci with uimm = 0 suppresses the write.
-    CHECK(dc::decodeInsn(0x1000, CSR(CYCLE, 0, 7, 10), insn, error));
+    CHECK(dc::decodeInsn(0x1000, CSR(CYCLE, 0, 7, 10), insn));
     lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts.size() == 1);
 
     // rd = x0: no readback assign, write still happens.
-    CHECK(dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 1, 0), insn, error));
+    CHECK(dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 1, 0), insn));
     lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts.size() == 1);
     CHECK(lifted.stmts[0].kind == dc::StmtKind::Store);
@@ -7950,7 +7950,7 @@ void testZicsr() {
     // rd == rs1: the readback and the write source cannot share one
     // register; the CSR read is staged in a temp so the store still sees
     // the old rs1 value.
-    CHECK(dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 1, 11), insn, error));
+    CHECK(dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 1, 11), insn));
     lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts.size() == 3);
     CHECK(lifted.stmts[0].dst != 11 && lifted.stmts[0].dst != 0);
@@ -7961,7 +7961,7 @@ void testZicsr() {
     CHECK(lifted.stmts[2].dst == 11);
 
     // csrrs read-modify-write: old | src.
-    CHECK(dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 2, 10), insn, error));
+    CHECK(dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 2, 10), insn));
     lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts.size() == 2);
     CHECK(lifted.stmts[1].value->kind == dc::Expr::Kind::Bin);
@@ -7969,7 +7969,7 @@ void testZicsr() {
     CHECK(lifted.stmts[1].value->lhs->unOp == dc::UnOp::CsrRead);
 
     // csrrc: old & ~src.
-    CHECK(dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 3, 10), insn, error));
+    CHECK(dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 3, 10), insn));
     lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts.size() == 2);
     CHECK(lifted.stmts[1].value->kind == dc::Expr::Kind::Bin);
@@ -8073,25 +8073,25 @@ void testAtomic() {
         {AMO(0x00, 12, 11, 10, 2), "amoadd.w.aq a0, a2, (a1)"},
     };
     for (const auto& v : vecs) {
-        CHECK(dc::decodeInsn(0x1000, v.w, insn, error));
+        CHECK(dc::decodeInsn(0x1000, v.w, insn));
         CHECK(insn.id == dc::InsnId::Atomic);
         CHECK(dc::disasmText(insn) == v.text);
     }
     // .d forms (funct3 == 3) are RV64-only: rejected on RV32.
-    CHECK(!dc::decodeInsn(0x1000, AMO(0x02, 0, 11, 10, 0, 3), insn, error));
-    CHECK(!dc::decodeInsn(0x1000, AMO(0x03, 12, 11, 10, 0, 3), insn, error));
-    CHECK(!dc::decodeInsn(0x1000, AMO(0x00, 12, 11, 10, 0, 3), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, AMO(0x02, 0, 11, 10, 0, 3), insn));
+    CHECK(!dc::decodeInsn(0x1000, AMO(0x03, 12, 11, 10, 0, 3), insn));
+    CHECK(!dc::decodeInsn(0x1000, AMO(0x00, 12, 11, 10, 0, 3), insn));
     // Reserved funct3 values and funct5 holes are rejected.
-    CHECK(!dc::decodeInsn(0x1000, AMO(0x02, 0, 11, 10, 0, 0), insn, error));
-    CHECK(!dc::decodeInsn(0x1000, AMO(0x05, 0, 11, 10), insn, error));
-    CHECK(!dc::decodeInsn(0x1000, AMO(0x09, 12, 11, 10), insn, error));
-    CHECK(!dc::decodeInsn(0x1000, AMO(0x0a, 12, 11, 10), insn, error));  // 0x0a reserved; amoor is 0x08
-    CHECK(!dc::decodeInsn(0x1000, AMO(0x1f, 12, 11, 10), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, AMO(0x02, 0, 11, 10, 0, 0), insn));
+    CHECK(!dc::decodeInsn(0x1000, AMO(0x05, 0, 11, 10), insn));
+    CHECK(!dc::decodeInsn(0x1000, AMO(0x09, 12, 11, 10), insn));
+    CHECK(!dc::decodeInsn(0x1000, AMO(0x0a, 12, 11, 10), insn));  // 0x0a reserved; amoor is 0x08
+    CHECK(!dc::decodeInsn(0x1000, AMO(0x1f, 12, 11, 10), insn));
     // lr.w's rs2 field is reserved-zero.
-    CHECK(!dc::decodeInsn(0x1000, AMO(0x02, 12, 11, 10), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, AMO(0x02, 12, 11, 10), insn));
 
     // ---- lift ----
-    CHECK(dc::decodeInsn(0x1000, AMO(0x00, 12, 11, 10), insn, error));
+    CHECK(dc::decodeInsn(0x1000, AMO(0x00, 12, 11, 10), insn));
     auto lifted = dc::liftInsn(insn);  // amoadd.w a0, a2, (a1)
     CHECK(lifted.stmts.size() == 2);
     if (lifted.stmts.size() == 2) {
@@ -8112,7 +8112,7 @@ void testAtomic() {
               st.value->reg == 12);
     }
     // lr.w: result is a load; the atomic store carries no rs2 operand.
-    CHECK(dc::decodeInsn(0x1000, AMO(0x02, 0, 11, 10), insn, error));
+    CHECK(dc::decodeInsn(0x1000, AMO(0x02, 0, 11, 10), insn));
     lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts.size() == 2);
     if (lifted.stmts.size() == 2) {
@@ -8124,7 +8124,7 @@ void testAtomic() {
         CHECK(!lifted.stmts[1].value);
     }
     // sc.w: the 0/1 result has no IR expression -> Opaque assign.
-    CHECK(dc::decodeInsn(0x1000, AMO(0x03, 12, 11, 10), insn, error));
+    CHECK(dc::decodeInsn(0x1000, AMO(0x03, 12, 11, 10), insn));
     lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts.size() == 2);
     if (lifted.stmts.size() == 2) {
@@ -8137,7 +8137,7 @@ void testAtomic() {
     }
     // rd == rs1 overlap: the result is staged through the lift scratch
     // register so the atomic store still reads the old rs1.
-    CHECK(dc::decodeInsn(0x1000, AMO(0x01, 12, 11, 11), insn, error));
+    CHECK(dc::decodeInsn(0x1000, AMO(0x01, 12, 11, 11), insn));
     // amoswap.w a1, a2, (a1)
     lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts.size() == 3);
@@ -8150,7 +8150,7 @@ void testAtomic() {
               lifted.stmts[2].dst == 11);
     }
     // rd == x0: no result assign, only the atomic store.
-    CHECK(dc::decodeInsn(0x1000, AMO(0x00, 12, 11, 0), insn, error));
+    CHECK(dc::decodeInsn(0x1000, AMO(0x00, 12, 11, 0), insn));
     lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts.size() == 1);
     CHECK(lifted.stmts[0].kind == dc::StmtKind::Store &&
@@ -8714,18 +8714,18 @@ void testProjectSaveLoad() {
     project.elfFingerprint = 0x9e3779b97f4a7c15ull;
 
     std::string error;
-    CHECK(dc::saveProject(path, project, error));
-    CHECK(dc::saveProject(path2, project, error));
+    CHECK(dc::saveProject(path, project));
+    CHECK(dc::saveProject(path2, project));
     CHECK(sameProjectBytes(path, path2));  // deterministic
 
-    auto loaded = dc::loadProject(path, error);
+    auto loaded = dc::loadProject(path);
     CHECK(loaded.has_value());
     if (!loaded) return;
     const dc::ProjectData& got = *loaded;
 
     // Re-saving the loaded project must produce identical bytes: every
     // serialized field round-tripped.
-    CHECK(dc::saveProject(path2, got, error));
+    CHECK(dc::saveProject(path2, got));
     CHECK(sameProjectBytes(path, path2));
 
     CHECK(got.symbolNames == project.symbolNames);
@@ -8749,8 +8749,8 @@ void testProjectSaveLoad() {
 
     // Empty project round-trips too.
     dc::ProjectData empty;
-    CHECK(dc::saveProject(path, empty, error));
-    auto gotEmpty = dc::loadProject(path, error);
+    CHECK(dc::saveProject(path, empty));
+    auto gotEmpty = dc::loadProject(path);
     CHECK(gotEmpty.has_value());
     if (gotEmpty) {
         CHECK(gotEmpty->symbolNames.empty());
@@ -8764,10 +8764,9 @@ void testProjectSaveLoad() {
     const auto valid = readRaw(path);
     auto expectFail = [&](const std::vector<uint8_t>& bytes, const char* what) {
         writeRaw(path, bytes);
-        std::string err;
-        auto res = dc::loadProject(path, err);
+        auto res = dc::loadProject(path);
         CHECK(!res.has_value());
-        CHECK(!err.empty());
+        CHECK(!res.error.empty());
         (void)what;
     };
     expectFail({}, "empty file");
@@ -8779,8 +8778,7 @@ void testProjectSaveLoad() {
     {   // header only is legal (all sections optional)
         std::vector<uint8_t> b = {'D', 'C', 'P', 'J', 1, 0, 0, 0};
         writeRaw(path, b);
-        std::string err;
-        auto res = dc::loadProject(path, err);
+        auto res = dc::loadProject(path);
         CHECK(res.has_value());
     }
     {   // trailing garbage
@@ -8833,40 +8831,40 @@ void testFp() {
     };
 
     // ---- decode ----
-    CHECK(dc::decodeInsn(0x1000, I(8, 10, 2, 1, 0x07), insn, error));   // flw f1,8(a0)
+    CHECK(dc::decodeInsn(0x1000, I(8, 10, 2, 1, 0x07), insn));   // flw f1,8(a0)
     CHECK(insn.id == dc::InsnId::Flw);
-    CHECK(dc::decodeInsn(0x1000, I(16, 11, 3, 2, 0x07), insn, error));  // fld f2,16(a1)
+    CHECK(dc::decodeInsn(0x1000, I(16, 11, 3, 2, 0x07), insn));  // fld f2,16(a1)
     CHECK(insn.id == dc::InsnId::Fld);
-    CHECK(dc::decodeInsn(0x1000, S(4, 3, 12, 2, 0x27), insn, error));   // fsw f3,4(a2)
+    CHECK(dc::decodeInsn(0x1000, S(4, 3, 12, 2, 0x27), insn));   // fsw f3,4(a2)
     CHECK(insn.id == dc::InsnId::Fsw);
-    CHECK(dc::decodeInsn(0x1000, S(8, 4, 12, 3, 0x27), insn, error));   // fsd f4,8(a2)
+    CHECK(dc::decodeInsn(0x1000, S(8, 4, 12, 3, 0x27), insn));   // fsd f4,8(a2)
     CHECK(insn.id == dc::InsnId::Fsd);
-    CHECK(dc::decodeInsn(0x1000, R(0x00, 3, 2, 0, 1, 0x53), insn, error));  // fadd.s
+    CHECK(dc::decodeInsn(0x1000, R(0x00, 3, 2, 0, 1, 0x53), insn));  // fadd.s
     CHECK(insn.id == dc::InsnId::FpArith);
-    CHECK(dc::decodeInsn(0x1000, R(0x01, 3, 2, 0, 1, 0x53), insn, error));  // fadd.d
+    CHECK(dc::decodeInsn(0x1000, R(0x01, 3, 2, 0, 1, 0x53), insn));  // fadd.d
     CHECK(insn.id == dc::InsnId::FpArith);
-    CHECK(dc::decodeInsn(0x1000, R(0x50, 2, 1, 2, 10, 0x53), insn, error)); // feq.s a0
+    CHECK(dc::decodeInsn(0x1000, R(0x50, 2, 1, 2, 10, 0x53), insn)); // feq.s a0
     CHECK(insn.id == dc::InsnId::FpArith);
-    CHECK(dc::decodeInsn(0x1000, R(0x60, 0, 1, 0, 10, 0x53), insn, error)); // fcvt.w.s
+    CHECK(dc::decodeInsn(0x1000, R(0x60, 0, 1, 0, 10, 0x53), insn)); // fcvt.w.s
     CHECK(insn.id == dc::InsnId::FpArith);
-    CHECK(dc::decodeInsn(0x1000, R(0x70, 0, 1, 0, 10, 0x53), insn, error)); // fmv.x.w
+    CHECK(dc::decodeInsn(0x1000, R(0x70, 0, 1, 0, 10, 0x53), insn)); // fmv.x.w
     CHECK(insn.id == dc::InsnId::FpArith);
-    CHECK(dc::decodeInsn(0x1000, R(0x78, 0, 10, 0, 1, 0x53), insn, error)); // fmv.w.x
+    CHECK(dc::decodeInsn(0x1000, R(0x78, 0, 10, 0, 1, 0x53), insn)); // fmv.w.x
     CHECK(insn.id == dc::InsnId::FpArith);
-    CHECK(dc::decodeInsn(0x1000, R(0x10, 3, 2, 0, 1, 0x43), insn, error));  // fmadd.s
+    CHECK(dc::decodeInsn(0x1000, R(0x10, 3, 2, 0, 1, 0x43), insn));  // fmadd.s
     CHECK(insn.id == dc::InsnId::FpFma);
-    CHECK(dc::decodeInsn(0x1000, R(0x11, 3, 2, 0, 1, 0x4f), insn, error));  // fnmadd.d
+    CHECK(dc::decodeInsn(0x1000, R(0x11, 3, 2, 0, 1, 0x4f), insn));  // fnmadd.d
     CHECK(insn.id == dc::InsnId::FpFma);
     // Reserved: Q fmt, fmv.x.d/fmv.d.x/fcvt.l.* on RV32, bad funct3.
-    CHECK(!dc::decodeInsn(0x1000, R(0x03, 3, 2, 0, 1, 0x53), insn, error));  // fmt=3
-    CHECK(!dc::decodeInsn(0x1000, R(0x71, 0, 1, 0, 10, 0x53), insn, error)); // fmv.x.d
-    CHECK(!dc::decodeInsn(0x1000, R(0x72, 0, 10, 0, 1, 0x53), insn, error)); // fmv.d.x
-    CHECK(!dc::decodeInsn(0x1000, R(0x60, 2, 1, 0, 10, 0x53), insn, error)); // fcvt.l.s
-    CHECK(!dc::decodeInsn(0x1000, R(0x00, 3, 2, 5, 1, 0x53), insn, error)); // rm=5 reserved
+    CHECK(!dc::decodeInsn(0x1000, R(0x03, 3, 2, 0, 1, 0x53), insn));  // fmt=3
+    CHECK(!dc::decodeInsn(0x1000, R(0x71, 0, 1, 0, 10, 0x53), insn)); // fmv.x.d
+    CHECK(!dc::decodeInsn(0x1000, R(0x72, 0, 10, 0, 1, 0x53), insn)); // fmv.d.x
+    CHECK(!dc::decodeInsn(0x1000, R(0x60, 2, 1, 0, 10, 0x53), insn)); // fcvt.l.s
+    CHECK(!dc::decodeInsn(0x1000, R(0x00, 3, 2, 5, 1, 0x53), insn)); // rm=5 reserved
 
     // ---- lift ----
     auto lifted = dc::liftInsn(insn);  // last decode was invalid; re-decode below
-    CHECK(dc::decodeInsn(0x1000, R(0x00, 3, 2, 0, 1, 0x53), insn, error));
+    CHECK(dc::decodeInsn(0x1000, R(0x00, 3, 2, 0, 1, 0x53), insn));
     lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts.size() == 1);
     CHECK(lifted.stmts[0].dst == dc::rv::fpRegAt(1));
@@ -8874,24 +8872,24 @@ void testFp() {
     CHECK(lifted.stmts[0].value->binOp == dc::BinOp::FAddS);
     CHECK(lifted.stmts[0].value->width == 4);
 
-    CHECK(dc::decodeInsn(0x1000, R(0x60, 0, 1, 0, 10, 0x53), insn, error)); // fcvt.w.s
+    CHECK(dc::decodeInsn(0x1000, R(0x60, 0, 1, 0, 10, 0x53), insn)); // fcvt.w.s
     lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts[0].dst == 10);  // integer rd
     CHECK(lifted.stmts[0].value->kind == dc::Expr::Kind::Un);
     CHECK(lifted.stmts[0].value->unOp == dc::UnOp::FCvtWS);
 
-    CHECK(dc::decodeInsn(0x1000, I(8, 10, 2, 1, 0x07), insn, error));  // flw
+    CHECK(dc::decodeInsn(0x1000, I(8, 10, 2, 1, 0x07), insn));  // flw
     lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts[0].dst == dc::rv::fpRegAt(1));
     CHECK(lifted.stmts[0].value->kind == dc::Expr::Kind::Load);
     CHECK(lifted.stmts[0].value->fpSize == 4);
 
-    CHECK(dc::decodeInsn(0x1000, S(4, 3, 12, 2, 0x27), insn, error));  // fsw
+    CHECK(dc::decodeInsn(0x1000, S(4, 3, 12, 2, 0x27), insn));  // fsw
     lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts[0].kind == dc::StmtKind::Store);
     CHECK(lifted.stmts[0].fpSize == 4);
 
-    CHECK(dc::decodeInsn(0x1000, R(0x10, 3, 2, 0, 1, 0x43), insn, error));  // fmadd.s
+    CHECK(dc::decodeInsn(0x1000, R(0x10, 3, 2, 0, 1, 0x43), insn));  // fmadd.s
     lifted = dc::liftInsn(insn);
     CHECK(lifted.stmts[0].value->kind == dc::Expr::Kind::Fma);
     CHECK(lifted.stmts[0].value->fmaOp == 0);
@@ -9070,7 +9068,7 @@ void testIsaDecodeRegressions() {
         {0x51, 2, dc::BinOp::FEqD},
     };
     for (const auto& v : cmps) {
-        CHECK(dc::decodeInsn(0x1000, R(v.f7, 2, 1, v.f3, 10, 0x53), insn, error));
+        CHECK(dc::decodeInsn(0x1000, R(v.f7, 2, 1, v.f3, 10, 0x53), insn));
         CHECK(insn.id == dc::InsnId::FpArith);
         const auto lifted = dc::liftInsn(insn);
         CHECK(lifted.stmts.size() == 1);
@@ -9080,21 +9078,21 @@ void testIsaDecodeRegressions() {
     }
     // Disassembly spot-checks for the mnemonic order (f-regs print by ABI
     // name: f1 -> ft1, f2 -> ft2).
-    CHECK(dc::decodeInsn(0x1000, R(0x50, 2, 1, 0, 10, 0x53), insn, error));
+    CHECK(dc::decodeInsn(0x1000, R(0x50, 2, 1, 0, 10, 0x53), insn));
     CHECK(dc::disasmText(insn) == "fle.s a0, ft1, ft2");
-    CHECK(dc::decodeInsn(0x1000, R(0x50, 2, 1, 1, 10, 0x53), insn, error));
+    CHECK(dc::decodeInsn(0x1000, R(0x50, 2, 1, 1, 10, 0x53), insn));
     CHECK(dc::disasmText(insn) == "flt.s a0, ft1, ft2");
-    CHECK(dc::decodeInsn(0x1000, R(0x51, 2, 1, 2, 10, 0x53), insn, error));
+    CHECK(dc::decodeInsn(0x1000, R(0x51, 2, 1, 2, 10, 0x53), insn));
     CHECK(dc::disasmText(insn) == "feq.d a0, ft1, ft2");
     // funct3 > 2 is reserved for compares (unlike the rm field elsewhere).
-    CHECK(!dc::decodeInsn(0x1000, R(0x50, 2, 1, 3, 10, 0x53), insn, error));
-    CHECK(!dc::decodeInsn(0x1000, R(0x51, 2, 1, 7, 10, 0x53), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, R(0x50, 2, 1, 3, 10, 0x53), insn));
+    CHECK(!dc::decodeInsn(0x1000, R(0x51, 2, 1, 7, 10, 0x53), insn));
 
     // ---- fcvt float->float: direction from fmt/rs2 ----
     // funct7 = (0x08 << 2) | fmt; fmt is the destination precision and the
     // rs2 field selects the source: fmt=0,rs2=1 -> fcvt.s.d; fmt=1,rs2=0 ->
     // fcvt.d.s. The other two combinations are reserved.
-    CHECK(dc::decodeInsn(0x1000, R(0x20, 1, 1, 0, 2, 0x53), insn, error));
+    CHECK(dc::decodeInsn(0x1000, R(0x20, 1, 1, 0, 2, 0x53), insn));
     CHECK(insn.id == dc::InsnId::FpArith);
     CHECK(dc::disasmText(insn) == "fcvt.s.d ft2, ft1");
     auto lifted = dc::liftInsn(insn);
@@ -9103,7 +9101,7 @@ void testIsaDecodeRegressions() {
     CHECK(lifted.stmts[0].value->kind == dc::Expr::Kind::Un);
     CHECK(lifted.stmts[0].value->unOp == dc::UnOp::FCvtSD);
 
-    CHECK(dc::decodeInsn(0x1000, R(0x21, 0, 1, 0, 2, 0x53), insn, error));
+    CHECK(dc::decodeInsn(0x1000, R(0x21, 0, 1, 0, 2, 0x53), insn));
     CHECK(insn.id == dc::InsnId::FpArith);
     CHECK(dc::disasmText(insn) == "fcvt.d.s ft2, ft1");
     lifted = dc::liftInsn(insn);
@@ -9113,13 +9111,13 @@ void testIsaDecodeRegressions() {
     CHECK(lifted.stmts[0].value->unOp == dc::UnOp::FCvtDS);
 
     // Same-precision and mismatched rs2 combinations stay reserved.
-    CHECK(!dc::decodeInsn(0x1000, R(0x20, 0, 1, 0, 2, 0x53), insn, error));
-    CHECK(!dc::decodeInsn(0x1000, R(0x21, 1, 1, 0, 2, 0x53), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, R(0x20, 0, 1, 0, 2, 0x53), insn));
+    CHECK(!dc::decodeInsn(0x1000, R(0x21, 1, 1, 0, 2, 0x53), insn));
 
     // ---- OP-FP rounding modes: rm 0-4 and 7 valid, 5-6 reserved ----
     for (uint32_t rm = 0; rm <= 7; ++rm) {
         const bool ok = dc::decodeInsn(0x1000, R(0x00, 2, 1, rm, 1, 0x53),
-                                       insn, error);  // fadd.s
+                                       insn).ok;  // fadd.s
         CHECK(ok == (rm <= 4 || rm == 7));
     }
     // Same rule for R4 fused multiply-add (opcodes 0x43/0x47/0x4b/0x4f):
@@ -9127,25 +9125,25 @@ void testIsaDecodeRegressions() {
     for (uint32_t op : {0x43u, 0x47u, 0x4bu, 0x4fu}) {
         for (uint32_t rm = 0; rm <= 7; ++rm) {
             const bool ok = dc::decodeInsn(0x1000, R(0x04, 2, 1, rm, 3, op),
-                                           insn, error);
+                                           insn).ok;
             CHECK(ok == (rm <= 4 || rm == 7));
             if (ok) CHECK(insn.id == dc::InsnId::FpFma);
         }
     }
     // Precision fmt = funct7[1:0] > 1 (Q) remains reserved on FMA.
-    CHECK(!dc::decodeInsn(0x1000, R(0x06, 2, 1, 0, 3, 0x43), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, R(0x06, 2, 1, 0, 3, 0x43), insn));
 
     // ---- c.lui with a zero immediate is reserved ----
     // Quadrant 1, funct3 = 011, rd = x1, every immediate bit zero: 0x6081.
     // (Ratified C spec: imm=0 code points are reserved; only rd=x0 with a
     // NONZERO immediate is a HINT.)
-    CHECK(!dc::decodeInsn(0x1000, 0x6081, insn, error));
+    CHECK(!dc::decodeInsn(0x1000, 0x6081, insn));
     // rd = x0 with a nonzero immediate IS a hint: expands to lui x0, imm.
-    CHECK(dc::decodeInsn(0x1000, 0x6005, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x6005, insn));
     CHECK(insn.id == dc::InsnId::Lui);
     CHECK(insn.rd == 0);
     // A nonzero immediate still decodes: imm bit0 -> c.lui x1, 0x1000.
-    CHECK(dc::decodeInsn(0x1000, 0x6085, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x6085, insn));
     CHECK(insn.id == dc::InsnId::Lui);
     CHECK(insn.length == 2);
     CHECK(insn.rd == 1);
@@ -9153,53 +9151,53 @@ void testIsaDecodeRegressions() {
 
     // ---- fence ignores rs1/rd (finer-grain fence hints per spec) ----
     // funct3 = 0, opcode 0x0f; rs1/rd fields may be nonzero.
-    CHECK(dc::decodeInsn(0x1000, 0x0ff0000f, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x0ff0000f, insn));
     CHECK(insn.id == dc::InsnId::Fence);
-    CHECK(dc::decodeInsn(0x1000, 0x0ff00f0f, insn, error));  // rd != 0
+    CHECK(dc::decodeInsn(0x1000, 0x0ff00f0f, insn));  // rd != 0
     CHECK(insn.id == dc::InsnId::Fence);
     // funct3 != 0 stays reserved (fence.i requires all-zero fields).
-    CHECK(!dc::decodeInsn(0x1000, 0x0ff0000f | (1u << 12), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, 0x0ff0000f | (1u << 12), insn));
 
     // ---- c.mv / c.add with rd = x0 are reserved ----
     // Quadrant 2, funct3 = 100, bit12 = 0 (c.mv): rd field = 0, rs2 = x5.
     // Layout: [15:13]=100 [12]=0 [11:7]=rd [6:2]=rs2 [1:0]=10.
-    CHECK(!dc::decodeInsn(0x1000, (4u << 13) | (5u << 2) | 2u, insn, error));
+    CHECK(!dc::decodeInsn(0x1000, (4u << 13) | (5u << 2) | 2u, insn));
     // Same but bit12 = 1 (c.add): rd = 0, rs2 = x5.
     CHECK(!dc::decodeInsn(0x1000, (4u << 13) | (1u << 12) | (5u << 2) | 2u,
-                          insn, error));
+                          insn));
     // rd != 0 still decodes as c.mv / c.add.
     CHECK(dc::decodeInsn(0x1000, (4u << 13) | (3u << 7) | (5u << 2) | 2u,
-                         insn, error));
+                         insn));
     CHECK(dc::decodeInsn(0x1000, (4u << 13) | (1u << 12) | (3u << 7) |
-                         (5u << 2) | 2u, insn, error));
+                         (5u << 2) | 2u, insn));
 
     // ---- ecall/ebreak require rs1 == rd == 0 ----
-    CHECK(dc::decodeInsn(0x1000, 0x00000073, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x00000073, insn));
     CHECK(insn.id == dc::InsnId::Ecall);
-    CHECK(dc::decodeInsn(0x1000, 0x00100073, insn, error));
+    CHECK(dc::decodeInsn(0x1000, 0x00100073, insn));
     CHECK(insn.id == dc::InsnId::Ebreak);
     // Nonzero rs1 or rd variants are reserved system encodings.
-    CHECK(!dc::decodeInsn(0x1000, 0x00000073 | (1u << 15), insn, error));
-    CHECK(!dc::decodeInsn(0x1000, 0x00000073 | (1u << 7), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, 0x00000073 | (1u << 15), insn));
+    CHECK(!dc::decodeInsn(0x1000, 0x00000073 | (1u << 7), insn));
 
     // ---- OP-32 add.uw / shNadd.uw ----
     // funct7 = 0x04, funct3 = 0 -> add.uw; funct7 = 0x10 -> shNadd.uw with
     // funct3 2/4/6. Other funct3 holes stay reserved.
-    CHECK(dc::decodeInsn(0x1000, R(0x04, 12, 11, 0, 10, 0x3b), insn, error));
+    CHECK(dc::decodeInsn(0x1000, R(0x04, 12, 11, 0, 10, 0x3b), insn));
     CHECK(insn.id == dc::InsnId::AddUw);
     CHECK(dc::disasmText(insn) == "add.uw a0, a1, a2");
-    CHECK(dc::decodeInsn(0x1000, R(0x10, 12, 11, 2, 10, 0x3b), insn, error));
+    CHECK(dc::decodeInsn(0x1000, R(0x10, 12, 11, 2, 10, 0x3b), insn));
     CHECK(insn.id == dc::InsnId::Sh1AddUw);
-    CHECK(dc::decodeInsn(0x1000, R(0x10, 12, 11, 4, 10, 0x3b), insn, error));
+    CHECK(dc::decodeInsn(0x1000, R(0x10, 12, 11, 4, 10, 0x3b), insn));
     CHECK(insn.id == dc::InsnId::Sh2AddUw);
-    CHECK(dc::decodeInsn(0x1000, R(0x10, 12, 11, 6, 10, 0x3b), insn, error));
+    CHECK(dc::decodeInsn(0x1000, R(0x10, 12, 11, 6, 10, 0x3b), insn));
     CHECK(insn.id == dc::InsnId::Sh3AddUw);
-    CHECK(!dc::decodeInsn(0x1000, R(0x10, 12, 11, 0, 10, 0x3b), insn, error));
-    CHECK(!dc::decodeInsn(0x1000, R(0x10, 12, 11, 1, 10, 0x3b), insn, error));
-    CHECK(!dc::decodeInsn(0x1000, R(0x10, 12, 11, 3, 10, 0x3b), insn, error));
-    CHECK(!dc::decodeInsn(0x1000, R(0x10, 12, 11, 5, 10, 0x3b), insn, error));
-    CHECK(!dc::decodeInsn(0x1000, R(0x10, 12, 11, 7, 10, 0x3b), insn, error));
-    CHECK(!dc::decodeInsn(0x1000, R(0x04, 12, 11, 2, 10, 0x3b), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, R(0x10, 12, 11, 0, 10, 0x3b), insn));
+    CHECK(!dc::decodeInsn(0x1000, R(0x10, 12, 11, 1, 10, 0x3b), insn));
+    CHECK(!dc::decodeInsn(0x1000, R(0x10, 12, 11, 3, 10, 0x3b), insn));
+    CHECK(!dc::decodeInsn(0x1000, R(0x10, 12, 11, 5, 10, 0x3b), insn));
+    CHECK(!dc::decodeInsn(0x1000, R(0x10, 12, 11, 7, 10, 0x3b), insn));
+    CHECK(!dc::decodeInsn(0x1000, R(0x04, 12, 11, 2, 10, 0x3b), insn));
 
     // ---- NaN boxing: single-precision FP writes set the upper 32 bits ----
     // flw f1, 0(a0) loads 0x40400000 (3.0f) from address 0; FLEN=64 boxing
@@ -9262,7 +9260,7 @@ void testDecodeFuzz() {
     const auto checkDecoded = [&](uint32_t pc, uint32_t word) -> bool {
         dc::Insn insn;
         std::string error;
-        if (!dc::decodeInsn(pc, word, insn, error)) return false;
+        if (!dc::decodeInsn(pc, word, insn)) return false;
 
         CHECK(insn.id != dc::InsnId::Invalid);
         CHECK(insn.pc == pc);
@@ -9280,7 +9278,7 @@ void testDecodeFuzz() {
             uint32_t expanded = 0;
             std::string expandError;
             CHECK(dc::expandRvc(pc, static_cast<uint16_t>(word & 0xffffu),
-                                expanded, expandError));
+                                expanded));
             w = expanded;
         }
         const auto sext = [](uint32_t v, uint32_t bits) -> int32_t {
@@ -9591,11 +9589,11 @@ void testExternRelocations() {
                   static_cast<std::streamsize>(bytes.size()));
     }
     std::string error;
-    auto elf = dc::ElfFile::load(path, error);
+    auto elf = dc::ElfFile::load(path);
     std::remove(path);
     CHECK(elf.has_value());
     if (!elf) {
-        std::cerr << "testExternRelocations load failed: " << error << "\n";
+        std::cerr << "testExternRelocations load failed: " << elf.error << "\n";
         return;
     }
 
@@ -9623,10 +9621,10 @@ void testExternRelocations() {
     caller.name = "caller";
     caller.value = 0x1000;
     caller.size = 0x20;
-    auto fn = dc::buildFunction(*elf, caller, error);
+    auto fn = dc::buildFunction(*elf, caller);
     CHECK(fn.has_value());
     if (!fn) {
-        std::cerr << "testExternRelocations buildFunction failed: " << error << "\n";
+        std::cerr << "testExternRelocations buildFunction failed: " << fn.error << "\n";
         return;
     }
     dc::resolveIndirectCallTargets(*fn, *elf);
@@ -10323,17 +10321,17 @@ void testFpCallSignatures() {
                   static_cast<std::streamsize>(bytes.size()));
     }
     std::string error;
-    auto elf = ElfFile::load(path, error);
+    auto elf = ElfFile::load(path);
     std::remove(path);
     CHECK(elf.has_value());
     if (!elf) {
-        std::cerr << "testFpCallSignatures load failed: " << error << "\n";
+        std::cerr << "testFpCallSignatures load failed: " << elf.error << "\n";
         return;
     }
 
     std::vector<Function> fns;
     for (const ElfSymbol* sym : elf->functions()) {
-        auto fn = buildFunction(*elf, *sym, error);
+        auto fn = buildFunction(*elf, *sym);
         CHECK(fn.has_value());
         if (!fn) continue;
         resolveIndirectCallTargets(*fn, *elf);
@@ -11136,11 +11134,11 @@ void testIndirectCallTargetSets() {
                   static_cast<std::streamsize>(bytes.size()));
     }
     std::string error;
-    auto elf = ElfFile::loadRaw(path, 0x1000, error);
+    auto elf = ElfFile::loadRaw(path, 0x1000);
     std::remove(path);
     CHECK(elf.has_value());
     if (!elf) {
-        std::cerr << "testIndirectCallTargetSets loadRaw failed: " << error
+        std::cerr << "testIndirectCallTargetSets loadRaw failed: " << elf.error
                   << "\n";
         return;
     }
@@ -11348,11 +11346,11 @@ void testTableCallTargets() {
                   static_cast<std::streamsize>(bytes.size()));
     }
     std::string error;
-    auto elf = ElfFile::loadRaw(path, 0x1000, error);
+    auto elf = ElfFile::loadRaw(path, 0x1000);
     std::remove(path);
     CHECK(elf.has_value());
     if (!elf) {
-        std::cerr << "testTableCallTargets loadRaw failed: " << error << "\n";
+        std::cerr << "testTableCallTargets loadRaw failed: " << elf.error << "\n";
         return;
     }
     // Executable range is [0x1000, 0x1100): every table entry resolves to

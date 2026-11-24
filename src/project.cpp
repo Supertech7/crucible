@@ -7,6 +7,7 @@
 #include <set>
 #include <span>
 #include <unordered_map>
+#include <utility>
 
 namespace dc {
 namespace {
@@ -486,8 +487,7 @@ bool readSection(Reader& r, ProjectData& project, uint32_t tag,
 
 }  // namespace
 
-bool saveProject(const std::string& path, const ProjectData& project,
-                 std::string& error) {
+Result<void> saveProject(const std::string& path, const ProjectData& project) {
     Writer w;
     for (char c : kMagic) w.u8(static_cast<uint8_t>(c));
     w.u32(kVersion);
@@ -495,41 +495,34 @@ bool saveProject(const std::string& path, const ProjectData& project,
 
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out) {
-        error = "cannot write '" + path + "'";
-        return false;
+        return Result<void>::failure("cannot write '" + path + "'");
     }
     out.write(reinterpret_cast<const char*>(w.buf.data()),
               static_cast<std::streamsize>(w.buf.size()));
     if (!out) {
-        error = "failed to write '" + path + "'";
-        return false;
+        return Result<void>::failure("failed to write '" + path + "'");
     }
-    return true;
+    return Result<void>::success();
 }
 
-std::optional<ProjectData> loadProject(const std::string& path,
-                                       std::string& error) {
+Result<ProjectData> loadProject(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
-        error = "cannot open '" + path + "'";
-        return std::nullopt;
+        return Result<ProjectData>::failure("cannot open '" + path + "'");
     }
     in.seekg(0, std::ios::end);
     const auto end = in.tellg();
     if (end <= 0) {
-        error = "empty or unreadable project file '" + path + "'";
-        return std::nullopt;
+        return Result<ProjectData>::failure("empty or unreadable project file '" + path + "'");
     }
     in.seekg(0, std::ios::beg);
     std::vector<uint8_t> bytes(static_cast<size_t>(end));
     if (!in.read(reinterpret_cast<char*>(bytes.data()), end)) {
-        error = "failed to read '" + path + "'";
-        return std::nullopt;
+        return Result<ProjectData>::failure("failed to read '" + path + "'");
     }
 
-    auto bad = [&](const std::string& msg) -> std::optional<ProjectData> {
-        error = "invalid project file '" + path + "': " + msg;
-        return std::nullopt;
+    auto bad = [&](const std::string& msg) -> Result<ProjectData> {
+        return Result<ProjectData>::failure("invalid project file '" + path + "': " + msg);
     };
     if (bytes.size() < 8) return bad("truncated header");
     if (std::memcmp(bytes.data(), kMagic, 4) != 0) return bad("bad magic");
@@ -551,7 +544,7 @@ std::optional<ProjectData> loadProject(const std::string& path,
         if (!readSection(r, project, tag, seen, version))
             return bad(r.error);
     }
-    return project;
+    return Result<ProjectData>::success(std::move(project));
 }
 
 }  // namespace dc

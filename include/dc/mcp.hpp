@@ -1,5 +1,7 @@
 #pragma once
 
+#include "dc/result.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -16,10 +18,11 @@ struct CliCaptureResult {
 };
 
 // Optional fast path for tools/call: run the CLI pipeline in-process,
-// reusing cached session state. Returns nullopt when the call cannot be
-// served in-process; the server then falls back to spawning a child.
+// reusing cached session state. Returns a failed Result when the call
+// cannot be served in-process; the server then falls back to spawning a
+// child.
 using CliRunner =
-    std::function<std::optional<CliCaptureResult>(
+    std::function<Result<CliCaptureResult>(
         const std::vector<std::string>& args)>;
 
 // Optional Model Context Protocol (MCP) interface: a JSON-RPC 2.0 server

@@ -207,7 +207,7 @@ const char* insnName(InsnId id) {
 // so the decoder/lifter below stay unchanged. FP, RV64-only, and reserved
 // encodings are rejected.
 // ---------------------------------------------------------------------------
-bool expandRvc(uint32_t pc, uint16_t hw, uint32_t& out, std::string& error) {
+Result<void> expandRvc(uint32_t pc, uint16_t hw, uint32_t& out) {
     const auto bit = [&](int i) -> uint32_t { return (hw >> i) & 1u; };
     const auto bits = [&](int hi, int lo) -> uint32_t {
         return (hw >> lo) & ((1u << (hi - lo + 1)) - 1u);
@@ -233,8 +233,8 @@ bool expandRvc(uint32_t pc, uint16_t hw, uint32_t& out, std::string& error) {
                (((u >> 12) & 0xff) << 12) | (rd << 7) | 0x6f;
     };
     const auto fail = [&](const char* why) {
-        error = "compressed instruction " + hex(hw) + " at " + hex(pc) + ": " + why;
-        return false;
+        return Result<void>::failure("compressed instruction " + hex(hw) +
+                                     " at " + hex(pc) + ": " + why);
     };
 
     const uint32_t quad = hw & 3u;
@@ -249,13 +249,13 @@ bool expandRvc(uint32_t pc, uint16_t hw, uint32_t& out, std::string& error) {
             const uint32_t imm = (bits(12, 11) << 4) | (bits(10, 7) << 6) | (bit(6) << 2) | (bit(5) << 3);
             if (imm == 0) return fail("reserved c.addi4spn with zero immediate");
             out = encI(static_cast<int32_t>(imm), 2, 0, rdp, 0x13);
-            return true;
+            return Result<void>::success();
         }
         if (f3 == 2 || f3 == 6) {  // c.lw / c.sw
             const uint32_t imm = (bits(12, 10) << 3) | (bit(6) << 2) | (bit(5) << 6);
             out = f3 == 2 ? encI(static_cast<int32_t>(imm), rs1p, 2, rdp, 0x03)
                           : encS(static_cast<int32_t>(imm), rdp, rs1p, 2);
-            return true;
+            return Result<void>::success();
         }
         return fail("floating-point or reserved quadrant-0 encoding");
     }
@@ -264,18 +264,18 @@ bool expandRvc(uint32_t pc, uint16_t hw, uint32_t& out, std::string& error) {
         const int32_t imm6 = signExtend((bit(12) << 5) | bits(6, 2), 6);
         if (f3 == 0) {  // c.addi / c.nop
             out = encI(imm6, rd, 0, rd, 0x13);
-            return true;
+            return Result<void>::success();
         }
         if (f3 == 2) {  // c.li
             out = encI(imm6, 0, 0, rd, 0x13);
-            return true;
+            return Result<void>::success();
         }
         if (f3 == 1 || f3 == 5) {  // c.jal (RV32) / c.j
             const int32_t imm = signExtend(
                 (bit(12) << 11) | (bit(11) << 4) | (bits(10, 9) << 8) | (bit(8) << 10) |
                 (bit(7) << 6) | (bit(6) << 7) | (bits(5, 3) << 1) | (bit(2) << 5), 12);
             out = encJ(imm, f3 == 1 ? 1u : 0u);
-            return true;
+            return Result<void>::success();
         }
         if (f3 == 3) {
             if (rd == 2) {  // c.addi16sp
@@ -283,7 +283,7 @@ bool expandRvc(uint32_t pc, uint16_t hw, uint32_t& out, std::string& error) {
                     (bit(12) << 9) | (bit(6) << 4) | (bit(5) << 6) | (bits(4, 3) << 7) | (bit(2) << 5), 10);
                 if (imm == 0) return fail("reserved c.addi16sp with zero immediate");
                 out = encI(imm, 2, 0, 2, 0x13);
-                return true;
+                return Result<void>::success();
             }
             // c.lui: nzimm == 0 is reserved per the ratified C spec (only
             // rd == x0 with a NONZERO immediate is a HINT — that path
@@ -293,7 +293,7 @@ bool expandRvc(uint32_t pc, uint16_t hw, uint32_t& out, std::string& error) {
                 (bit(12) << 5) | (bit(6) << 4) | (bit(5) << 3) | (bits(4, 3) << 1) | bit(2), 6);
             if (imm == 0) return fail("reserved c.lui with zero immediate");
             out = (static_cast<uint32_t>(imm) << 12) | (rd << 7) | 0x37;
-            return true;
+            return Result<void>::success();
         }
         if (f3 == 4) {
             const uint32_t sub = bits(11, 10);
@@ -301,18 +301,18 @@ bool expandRvc(uint32_t pc, uint16_t hw, uint32_t& out, std::string& error) {
             if (sub == 0 || sub == 1) {  // c.srli / c.srai
                 if (bit(12)) return fail("RV64-only compressed shift amount");
                 out = encI(static_cast<int32_t>(sub == 1 ? (0x400u | shamt) : shamt), rs1p, 5, rs1p, 0x13);
-                return true;
+                return Result<void>::success();
             }
             if (sub == 2) {  // c.andi
                 out = encI(imm6, rs1p, 7, rs1p, 0x13);
-                return true;
+                return Result<void>::success();
             }
             if (bit(12)) return fail("RV64-only c.subw/c.addw");
             switch (bits(6, 5)) {
-                case 0: out = encR(0x20, rdp, rs1p, 0, rs1p, 0x33); return true;  // c.sub
-                case 1: out = encR(0, rdp, rs1p, 4, rs1p, 0x33); return true;     // c.xor
-                case 2: out = encR(0, rdp, rs1p, 6, rs1p, 0x33); return true;     // c.or
-                default: out = encR(0, rdp, rs1p, 7, rs1p, 0x33); return true;    // c.and
+                case 0: out = encR(0x20, rdp, rs1p, 0, rs1p, 0x33); return Result<void>::success();  // c.sub
+                case 1: out = encR(0, rdp, rs1p, 4, rs1p, 0x33); return Result<void>::success();     // c.xor
+                case 2: out = encR(0, rdp, rs1p, 6, rs1p, 0x33); return Result<void>::success();     // c.or
+                default: out = encR(0, rdp, rs1p, 7, rs1p, 0x33); return Result<void>::success();    // c.and
             }
         }
         if (f3 == 6 || f3 == 7) {  // c.beqz / c.bnez
@@ -320,7 +320,7 @@ bool expandRvc(uint32_t pc, uint16_t hw, uint32_t& out, std::string& error) {
                 (bit(12) << 8) | (bits(11, 10) << 3) | (bits(6, 5) << 6) |
                 (bits(4, 3) << 1) | (bit(2) << 5), 9);
             out = encB(imm, 0, rs1p, f3 == 6 ? 0 : 1);
-            return true;
+            return Result<void>::success();
         }
     }
 
@@ -328,41 +328,41 @@ bool expandRvc(uint32_t pc, uint16_t hw, uint32_t& out, std::string& error) {
         if (f3 == 0) {  // c.slli
             if (bit(12)) return fail("RV64-only c.slli shift amount");
             out = encI(static_cast<int32_t>(bits(6, 2)), rd, 1, rd, 0x13);
-            return true;
+            return Result<void>::success();
         }
         if (f3 == 2) {  // c.lwsp
             if (rd == 0) return fail("reserved c.lwsp with rd = x0");
             const uint32_t imm = (bit(12) << 5) | (bits(6, 4) << 2) | (bits(3, 2) << 6);
             out = encI(static_cast<int32_t>(imm), 2, 2, rd, 0x03);
-            return true;
+            return Result<void>::success();
         }
         if (f3 == 4) {
             if (!bit(12)) {
                 if (rs2 == 0) {  // c.jr
                     if (rd == 0) return fail("reserved c.jr with rs1 = x0");
                     out = encI(0, rd, 0, 0, 0x67);
-                    return true;
+                    return Result<void>::success();
                 }
                 if (rd == 0) return fail("reserved c.mv with rd = x0");
                 out = encR(0, rs2, 0, 0, rd, 0x33);  // c.mv
-                return true;
+                return Result<void>::success();
             }
             if (rd == 0 && rs2 == 0) {  // c.ebreak
                 out = 0x00100073;
-                return true;
+                return Result<void>::success();
             }
             if (rs2 == 0) {  // c.jalr
                 out = encI(0, rd, 0, 1, 0x67);
-                return true;
+                return Result<void>::success();
             }
             if (rd == 0) return fail("reserved c.add with rd = x0");
             out = encR(0, rs2, rd, 0, rd, 0x33);  // c.add
-            return true;
+            return Result<void>::success();
         }
         if (f3 == 6) {  // c.swsp
             const uint32_t imm = (bits(12, 9) << 2) | (bits(8, 7) << 6);
             out = encS(static_cast<int32_t>(imm), rs2, 2, 2);
-            return true;
+            return Result<void>::success();
         }
         return fail("floating-point or reserved quadrant-2 encoding");
     }
@@ -370,13 +370,16 @@ bool expandRvc(uint32_t pc, uint16_t hw, uint32_t& out, std::string& error) {
     return fail("unknown encoding");
 }
 
-bool decodeInsn(uint32_t pc, uint32_t word, Insn& out, std::string& error) {
+Result<void> decodeInsn(uint32_t pc, uint32_t word, Insn& out) {
     out = Insn{};
     out.pc = pc;
     out.word = word;
     if ((word & 3u) != 3u) {
         uint32_t expanded = 0;
-        if (!expandRvc(pc, static_cast<uint16_t>(word & 0xffffu), expanded, error)) return false;
+        if (auto rvc = expandRvc(pc, static_cast<uint16_t>(word & 0xffffu), expanded);
+            !rvc.ok) {
+            return rvc;
+        }
         out.length = 2;
         word = expanded;
     }
@@ -407,20 +410,20 @@ bool decodeInsn(uint32_t pc, uint32_t word, Insn& out, std::string& error) {
         case 0x37:
             out.id = InsnId::Lui;
             out.imm = immU;
-            return true;
+            return Result<void>::success();
         case 0x17:
             out.id = InsnId::Auipc;
             out.imm = immU;
-            return true;
+            return Result<void>::success();
         case 0x6f:
             out.id = InsnId::Jal;
             out.imm = immJ;
-            return true;
+            return Result<void>::success();
         case 0x67:
             if (out.funct3 != 0) break;
             out.id = InsnId::Jalr;
             out.imm = immI;
-            return true;
+            return Result<void>::success();
         case 0x63:
             switch (out.funct3) {
                 case 0: out.id = InsnId::Beq; break;
@@ -433,7 +436,7 @@ bool decodeInsn(uint32_t pc, uint32_t word, Insn& out, std::string& error) {
             }
             if (out.id != InsnId::Invalid) {
                 out.imm = immB;
-                return true;
+                return Result<void>::success();
             }
             break;
         case 0x03:
@@ -447,19 +450,19 @@ bool decodeInsn(uint32_t pc, uint32_t word, Insn& out, std::string& error) {
             }
             if (out.id != InsnId::Invalid) {
                 out.imm = immI;
-                return true;
+                return Result<void>::success();
             }
             break;
         case 0x07:  // FLW/FLD (RV32F/RV32D loads)
             if (out.funct3 == 2) {
                 out.id = InsnId::Flw;
                 out.imm = immI;
-                return true;
+                return Result<void>::success();
             }
             if (out.funct3 == 3) {
                 out.id = InsnId::Fld;
                 out.imm = immI;
-                return true;
+                return Result<void>::success();
             }
             break;
         case 0x23:
@@ -471,31 +474,31 @@ bool decodeInsn(uint32_t pc, uint32_t word, Insn& out, std::string& error) {
             }
             if (out.id != InsnId::Invalid) {
                 out.imm = immS;
-                return true;
+                return Result<void>::success();
             }
             break;
         case 0x27:  // FSW/FSD (RV32F/RV32D stores)
             if (out.funct3 == 2) {
                 out.id = InsnId::Fsw;
                 out.imm = immS;
-                return true;
+                return Result<void>::success();
             }
             if (out.funct3 == 3) {
                 out.id = InsnId::Fsd;
                 out.imm = immS;
-                return true;
+                return Result<void>::success();
             }
             break;
         case 0x53:  // OP-FP: all RV32F/RV32D non-fused ops
             if (fpArithOp(out.funct7, out.funct3, out.rs2) >= 0) {
                 out.id = InsnId::FpArith;
-                return true;
+                return Result<void>::success();
             }
             break;
         case 0x43: case 0x47: case 0x4b: case 0x4f:  // R4 fused multiply-add
             if (fpFmaOk(opcode, out.funct7, out.funct3)) {
                 out.id = InsnId::FpFma;
-                return true;
+                return Result<void>::success();
             }
             break;
         case 0x13: {
@@ -557,7 +560,7 @@ bool decodeInsn(uint32_t pc, uint32_t word, Insn& out, std::string& error) {
             }
             if (out.id != InsnId::Invalid) {
                 out.imm = immI;
-                return true;
+                return Result<void>::success();
             }
             break;
         }
@@ -569,7 +572,7 @@ bool decodeInsn(uint32_t pc, uint32_t word, Insn& out, std::string& error) {
             if (out.funct3 == 1 && out.funct7 == 0x04) {
                 out.id = InsnId::SlliUw;
                 out.imm = immI;
-                return true;
+                return Result<void>::success();
             }
             break;
         case 0x33: {
@@ -674,7 +677,7 @@ bool decodeInsn(uint32_t pc, uint32_t word, Insn& out, std::string& error) {
                     default: break;
                 }
             }
-            if (out.id != InsnId::Invalid) return true;
+            if (out.id != InsnId::Invalid) return Result<void>::success();
             break;
         }
         case 0x3b:
@@ -684,7 +687,7 @@ bool decodeInsn(uint32_t pc, uint32_t word, Insn& out, std::string& error) {
             // add.uw is funct7=0x04/f3=0; shNadd.uw is funct7=0x10.
             if (out.funct7 == 0x04 && out.funct3 == 0) {
                 out.id = InsnId::AddUw;
-                return true;
+                return Result<void>::success();
             }
             if (out.funct7 == 0x10) {
                 switch (out.funct3) {
@@ -693,7 +696,7 @@ bool decodeInsn(uint32_t pc, uint32_t word, Insn& out, std::string& error) {
                     case 6: out.id = InsnId::Sh3AddUw; break;
                     default: break;
                 }
-                if (out.id != InsnId::Invalid) return true;
+                if (out.id != InsnId::Invalid) return Result<void>::success();
             }
             break;
         case 0x2f: {
@@ -707,7 +710,7 @@ bool decodeInsn(uint32_t pc, uint32_t word, Insn& out, std::string& error) {
                 case 0x02:  // lr.w — rs2 field is reserved-zero
                     if (out.rs2 != 0) break;
                     out.id = InsnId::Atomic;
-                    return true;
+                    return Result<void>::success();
                 case 0x03:  // sc.w
                 case 0x00:  // amoadd.w
                 case 0x01:  // amoswap.w
@@ -719,7 +722,7 @@ bool decodeInsn(uint32_t pc, uint32_t word, Insn& out, std::string& error) {
                 case 0x18:  // amominu.w
                 case 0x1c:  // amomaxu.w
                     out.id = InsnId::Atomic;
-                    return true;
+                    return Result<void>::success();
                 default:
                     break;
             }
@@ -735,21 +738,21 @@ bool decodeInsn(uint32_t pc, uint32_t word, Insn& out, std::string& error) {
             if (out.funct3 == 1 && out.funct7 == 0 && out.rs2 == 0 &&
                 out.rs1 == 0 && out.rd == 0) {
                 out.id = InsnId::FenceI;
-                return true;
+                return Result<void>::success();
             }
             if (out.funct3 != 0) break;
             out.id = InsnId::Fence;
-            return true;
+            return Result<void>::success();
         case 0x73:
             // ecall/ebreak require rs1 == rd == 0 (the SYSTEM fields are
             // fixed-zero; nonzero variants are reserved/other system insns).
             if (out.funct3 == 0 && out.rs1 == 0 && out.rd == 0 && immI == 0) {
                 out.id = InsnId::Ecall;
-                return true;
+                return Result<void>::success();
             }
             if (out.funct3 == 0 && out.rs1 == 0 && out.rd == 0 && immI == 1) {
                 out.id = InsnId::Ebreak;
-                return true;
+                return Result<void>::success();
             }
             // Privileged SYSTEM forms (funct3 == 0): trap returns and
             // wait-for-interrupt, selected by the 12-bit funct12 (immI)
@@ -758,10 +761,10 @@ bool decodeInsn(uint32_t pc, uint32_t word, Insn& out, std::string& error) {
             // mret=0x302 (0x00200073/0x10200073/0x10500073/0x30200073).
             if (out.funct3 == 0 && out.rs1 == 0 && out.rd == 0) {
                 switch (immI) {
-                    case 0x002: out.id = InsnId::Uret; return true;
-                    case 0x102: out.id = InsnId::Sret; return true;
-                    case 0x105: out.id = InsnId::Wfi; return true;
-                    case 0x302: out.id = InsnId::Mret; return true;
+                    case 0x002: out.id = InsnId::Uret; return Result<void>::success();
+                    case 0x102: out.id = InsnId::Sret; return Result<void>::success();
+                    case 0x105: out.id = InsnId::Wfi; return Result<void>::success();
+                    case 0x302: out.id = InsnId::Mret; return Result<void>::success();
                     default: break;
                 }
             }
@@ -770,7 +773,7 @@ bool decodeInsn(uint32_t pc, uint32_t word, Insn& out, std::string& error) {
             // address/ASID operands and rd must be x0.
             if (out.funct3 == 0 && out.rd == 0 && out.funct7 == 0x09) {
                 out.id = InsnId::SfenceVma;
-                return true;
+                return Result<void>::success();
             }
             // Zicsr: funct3 1-3 = csrrw/csrrs/csrrc, 5-7 = the immediate
             // forms; funct3 4 is reserved and funct3 0 stays system-only
@@ -779,15 +782,15 @@ bool decodeInsn(uint32_t pc, uint32_t word, Insn& out, std::string& error) {
                 (out.funct3 >= 5 && out.funct3 <= 7)) {
                 out.id = InsnId::Csr;
                 out.imm = static_cast<int32_t>((word >> 20) & 0xfffu);
-                return true;
+                return Result<void>::success();
             }
             break;
         default:
             break;
     }
 
-    error = "unsupported instruction " + hex(word) + " at " + hex(pc);
-    return false;
+    return Result<void>::failure("unsupported instruction " + hex(word) +
+                                 " at " + hex(pc));
 }
 
 // Full disassembly text for OP-FP and R4-FP instructions, including the

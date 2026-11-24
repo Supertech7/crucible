@@ -84,7 +84,6 @@ bool parseSigOverride(const std::string& spec, dc::SigOverride& out,
 }  // namespace
 
 int buildContext(const CliOptions& opt, PipelineContext& ctx) {
-    std::string error;
     // Persistent context members (see PipelineContext). `functions`
     // pointers reference elf/discovered/fallback - never reseat them.
     auto& elf = ctx.elf;
@@ -101,15 +100,13 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx) {
     const auto& renames = opt.renames;
     const auto& typeSpecs = opt.typeSpecs;
     // elf: ctx member (aliased above)
-    if (rawBase) {
-        elf = dc::ElfFile::loadRaw(path, *rawBase, error);
-    } else {
-        elf = dc::ElfFile::load(path, error);
-    }
-    if (!elf) {
-        std::cerr << "error: " << error << "\n";
+    dc::Result<dc::ElfFile> elfRes =
+        rawBase ? dc::ElfFile::loadRaw(path, *rawBase) : dc::ElfFile::load(path);
+    if (!elfRes) {
+        std::cerr << "error: " << elfRes.error << "\n";
         return 1;
     }
+    elf = std::move(elfRes.value);
 
     ctx.functions = elf->functions();
     // discovered: ctx member (aliased above)
@@ -119,8 +116,7 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx) {
         // by traversal from the entry point plus a linear sweep of the
         // unclaimed executable bytes. Fall back to the bare entry point only
         // when discovery finds nothing at all.
-        std::string discoverError;
-        discovered = dc::discoverFunctions(*elf, discoverError);
+        discovered = dc::discoverFunctions(*elf).value;
         if (!discovered.empty()) {
             for (const auto& sym : discovered) {
                 functions.push_back(&sym);
@@ -141,13 +137,12 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx) {
     // applied at emission time below (skipping parseDwarf entirely).
     // project: ctx member (aliased above)
     if (!loadPath.empty()) {
-        std::string projectError;
-        auto loaded = dc::loadProject(loadPath, projectError);
+        auto loaded = dc::loadProject(loadPath);
         if (!loaded) {
-            std::cerr << "error: " << projectError << "\n";
+            std::cerr << "error: " << loaded.error << "\n";
             return 1;
         }
-        project = std::move(*loaded);
+        project = std::move(loaded.value);
         // Sanity check: the project records the fingerprint of the ELF it
         // was saved from. A mismatch means a different (e.g. renamed or
         // rebuilt) binary is loaded — warn but still apply, since the
@@ -494,7 +489,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         }
         auto emu = dc::Emulator::create(*elf);
         if (!emu) {
-            std::cerr << "error: ELF has no allocatable memory regions\n";
+            std::cerr << "error: " << emu.error << "\n";
             return 1;
         }
         const auto res = emu->run(entry, emuArgs);
@@ -770,10 +765,9 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                 return out;
             }
         }
-        std::string buildError;
-        auto fn = dc::buildFunction(*elf, *sym, buildError);
+        auto fn = dc::buildFunction(*elf, *sym);
         if (!fn) {
-            out.error = buildError;
+            out.error = fn.error;
             return out;
         }
         dc::resolveIndirectCallTargets(*fn, *elf);
@@ -1219,9 +1213,8 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         // --load can replay it (see ProjectData::externalRenames).
         out.externalRenames = externalRenames;
         out.elfFingerprint = elf->fingerprint();
-        std::string saveError;
-        if (!dc::saveProject(savePath, out, saveError)) {
-            std::cerr << "error: " << saveError << "\n";
+        if (auto saved = dc::saveProject(savePath, out); !saved.ok) {
+            std::cerr << "error: " << saved.error << "\n";
             return 1;
         }
     }
@@ -1333,13 +1326,13 @@ class CaptureBuf : public std::streambuf {
 
 // Runs the full CLI in-process: identical argv handling to a spawned child,
 // but reuses the cached PipelineContext when the context key matches.
-// Returns nullopt when the caller should fall back to spawning (recursive
-// --mcp, or any exception — the partial capture is discarded and the child
-// path produces the authoritative output).
-std::optional<dc::CliCaptureResult> runCliInProcess(
+// Returns a failed Result when the caller should fall back to spawning
+// (recursive --mcp, or any exception — the partial capture is discarded and
+// the child path produces the authoritative output).
+dc::Result<dc::CliCaptureResult> runCliInProcess(
         CliSessionCache& cache, const std::vector<std::string>& args) {
     for (const std::string& a : args) {
-        if (a == "--mcp") return std::nullopt;
+        if (a == "--mcp") return dc::Result<dc::CliCaptureResult>::failure("recursive --mcp");
     }
     std::vector<std::string> storage;
     storage.reserve(args.size() + 1);
@@ -1373,9 +1366,9 @@ std::optional<dc::CliCaptureResult> runCliInProcess(
     }
     std::cout.rdbuf(oldOut);
     std::cerr.rdbuf(oldErr);
-    if (!ok) return std::nullopt;
+    if (!ok) return dc::Result<dc::CliCaptureResult>::failure("cli invocation failed");
     result.output = buf.text();
-    return result;
+    return dc::Result<dc::CliCaptureResult>::success(std::move(result));
 }
 
 // Validation + jobs/depth resolution + context caching + pipeline. This is

@@ -60,8 +60,7 @@ CallGraph buildCallGraph(const dc::ElfFile& elf,
     std::vector<uint32_t> pendingIndirect;  // callers with indirect call sites
     for (const dc::ElfSymbol* sym : functions) graph.byAddr[sym->value] = sym;
     for (const dc::ElfSymbol* sym : functions) {
-        std::string error;
-        auto fn = dc::buildFunction(elf, *sym, error);
+        auto fn = dc::buildFunction(elf, *sym);
         if (!fn) continue;
         dc::IndirectCallTargets multiTargets;
         dc::resolveIndirectCallTargets(*fn, elf, &multiTargets);

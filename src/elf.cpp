@@ -4,6 +4,7 @@
 #include <fstream>
 #include <limits>
 #include <unordered_map>
+#include <utility>
 
 namespace dc {
 namespace {
@@ -71,17 +72,15 @@ bool rangeInside(size_t offset, size_t length, size_t total) {
 
 }  // namespace
 
-std::optional<ElfFile> ElfFile::load(const std::string& path, std::string& error) {
+Result<ElfFile> ElfFile::load(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
-        error = "cannot open '" + path + "'";
-        return std::nullopt;
+        return Result<ElfFile>::failure("cannot open '" + path + "'");
     }
     in.seekg(0, std::ios::end);
     const auto end = in.tellg();
     if (end <= 0) {
-        error = "empty or unreadable file";
-        return std::nullopt;
+        return Result<ElfFile>::failure("empty or unreadable file");
     }
     in.seekg(0, std::ios::beg);
 
@@ -89,45 +88,36 @@ std::optional<ElfFile> ElfFile::load(const std::string& path, std::string& error
     // Same bound as loadRaw: the whole image is resident, so a multi-GB
     // file would exhaust memory before parsing begins.
     if (end > 0xffffffffll) {
-        error = "file too large";
-        return std::nullopt;
+        return Result<ElfFile>::failure("file too large");
     }
     elf.data_.resize(static_cast<size_t>(end));
     if (!in.read(reinterpret_cast<char*>(elf.data_.data()), end)) {
-        error = "failed to read file";
-        return std::nullopt;
+        return Result<ElfFile>::failure("failed to read file");
     }
 
     const auto& d = elf.data_;
     if (d.size() < 52) {
-        error = "file is too small to be an ELF32 file";
-        return std::nullopt;
+        return Result<ElfFile>::failure("file is too small to be an ELF32 file");
     }
     if (d[0] != 0x7f || d[1] != 'E' || d[2] != 'L' || d[3] != 'F') {
-        error = "not an ELF file";
-        return std::nullopt;
+        return Result<ElfFile>::failure("not an ELF file");
     }
     if (d[4] != 1) {
-        error = "only 32-bit ELF files are supported";
-        return std::nullopt;
+        return Result<ElfFile>::failure("only 32-bit ELF files are supported");
     }
     if (d[5] != 1) {
-        error = "only little-endian ELF files are supported";
-        return std::nullopt;
+        return Result<ElfFile>::failure("only little-endian ELF files are supported");
     }
     if (read16(d.data() + 18) != EM_RISCV) {
-        error = "not a RISC-V ELF file (e_machine != EM_RISCV)";
-        return std::nullopt;
+        return Result<ElfFile>::failure("not a RISC-V ELF file (e_machine != EM_RISCV)");
     }
 
     elf.type_ = read16(d.data() + 16);
     if (elf.type_ == 1) {
-        error = "relocatable object files (ET_REL) are not supported; link an executable first";
-        return std::nullopt;
+        return Result<ElfFile>::failure("relocatable object files (ET_REL) are not supported; link an executable first");
     }
     if (elf.type_ != 2 && elf.type_ != 3) {
-        error = "unsupported ELF type " + std::to_string(elf.type_) + " (expected ET_EXEC or ET_DYN)";
-        return std::nullopt;
+        return Result<ElfFile>::failure("unsupported ELF type " + std::to_string(elf.type_) + " (expected ET_EXEC or ET_DYN)");
     }
     elf.entry_ = read32(d.data() + 24);
     const uint32_t phoff = read32(d.data() + 28);
@@ -141,8 +131,7 @@ std::optional<ElfFile> ElfFile::load(const std::string& path, std::string& error
     std::optional<uint32_t> loadBase;
     if (phnum > 0) {
         if (phentsize < 32 || !rangeInside(phoff, static_cast<size_t>(phentsize) * phnum, d.size())) {
-            error = "malformed program header table";
-            return std::nullopt;
+            return Result<ElfFile>::failure("malformed program header table");
         }
         for (uint16_t i = 0; i < phnum; ++i) {
             const uint8_t* p = d.data() + phoff + static_cast<size_t>(i) * phentsize;
@@ -165,12 +154,10 @@ std::optional<ElfFile> ElfFile::load(const std::string& path, std::string& error
         // e_shnum == 0 means either a section-header-less (fully stripped)
         // image or extended section numbering (real count in sh_size of
         // section 0); both are unsupported.
-        error = "ELF file has no usable section headers (stripped or extended-numbering images are not supported)";
-        return std::nullopt;
+        return Result<ElfFile>::failure("ELF file has no usable section headers (stripped or extended-numbering images are not supported)");
     }
     if (shentsize < 40 || !rangeInside(shoff, static_cast<size_t>(shentsize) * shnum, d.size())) {
-        error = "malformed section header table";
-        return std::nullopt;
+        return Result<ElfFile>::failure("malformed section header table");
     }
 
     elf.sections_.reserve(shnum);
@@ -303,7 +290,7 @@ std::optional<ElfFile> ElfFile::load(const std::string& path, std::string& error
     std::sort(elf.strings_.begin(), elf.strings_.end(),
               [](const ElfString& a, const ElfString& b) { return a.addr < b.addr; });
 
-    return elf;
+    return Result<ElfFile>::success(std::move(elf));
 }
 
 std::vector<const ElfSymbol*> ElfFile::functions() const {
@@ -464,37 +451,31 @@ uint64_t ElfFile::fingerprint() const {
     return h;
 }
 
-std::optional<ElfFile> ElfFile::loadRaw(const std::string& path, uint32_t base,
-                                        std::string& error) {
+Result<ElfFile> ElfFile::loadRaw(const std::string& path, uint32_t base) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
-        error = "cannot open '" + path + "'";
-        return std::nullopt;
+        return Result<ElfFile>::failure("cannot open '" + path + "'");
     }
     in.seekg(0, std::ios::end);
     const auto end = in.tellg();
     if (end <= 0) {
-        error = "empty or unreadable file";
-        return std::nullopt;
+        return Result<ElfFile>::failure("empty or unreadable file");
     }
     // Reject oversized inputs before allocating/reading them, and keep the
     // fabricated section inside the 32-bit address space: sectionEnd() and
     // the discovery sweep compute addr+size in uint32_t and would wrap.
     if (static_cast<uint64_t>(end) > 0xffffffffull) {
-        error = "raw input exceeds 4 GiB";
-        return std::nullopt;
+        return Result<ElfFile>::failure("raw input exceeds 4 GiB");
     }
     if (static_cast<uint64_t>(base) + static_cast<uint64_t>(end) >
         0xffffffffull) {
-        error = "raw base + size exceeds the 32-bit address space";
-        return std::nullopt;
+        return Result<ElfFile>::failure("raw base + size exceeds the 32-bit address space");
     }
     in.seekg(0, std::ios::beg);
     ElfFile elf;
     elf.data_.resize(static_cast<size_t>(end));
     if (!in.read(reinterpret_cast<char*>(elf.data_.data()), end)) {
-        error = "failed to read file";
-        return std::nullopt;
+        return Result<ElfFile>::failure("failed to read file");
     }
     ElfSection text;
     text.name = ".text";
@@ -507,7 +488,7 @@ std::optional<ElfFile> ElfFile::loadRaw(const std::string& path, uint32_t base,
     elf.imageBase_ = base;
     elf.entry_ = base;
     elf.type_ = 2;  // ET_EXEC
-    return elf;
+    return Result<ElfFile>::success(std::move(elf));
 }
 
 std::optional<std::span<const uint8_t>> ElfFile::sectionBytes(const std::string& name) const {

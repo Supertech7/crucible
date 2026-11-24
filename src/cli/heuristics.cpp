@@ -217,8 +217,7 @@ std::string syscallWrapperName(const dc::ElfFile& elf, const dc::ElfSymbol& sym)
             word = *full;
         }
         dc::Insn insn;
-        std::string decodeError;
-        if (!dc::decodeInsn(pc, word, insn, decodeError)) return "";
+        if (!dc::decodeInsn(pc, word, insn).ok) return "";
         ++insns;
         pc += insn.length;
 
@@ -364,8 +363,7 @@ std::optional<uint32_t> mainCandidate(const dc::ElfFile& elf,
             word = *full;
         }
         dc::Insn insn;
-        std::string decodeError;
-        if (!dc::decodeInsn(pc, word, insn, decodeError)) break;
+        if (!dc::decodeInsn(pc, word, insn).ok) break;
         ++insns;
         pc += insn.length;
 

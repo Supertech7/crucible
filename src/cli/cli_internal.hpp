@@ -268,7 +268,7 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx);
 int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                 const std::chrono::steady_clock::time_point started);
 int runCliParsed(CliOptions& opt, CliSessionCache* cache);
-std::optional<dc::CliCaptureResult> runCliInProcess(
+dc::Result<dc::CliCaptureResult> runCliInProcess(
         CliSessionCache& cache, const std::vector<std::string>& args);
 
 }  // namespace clidetail

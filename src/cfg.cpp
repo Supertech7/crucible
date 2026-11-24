@@ -9,6 +9,7 @@
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace dc {
 namespace {
@@ -38,16 +39,14 @@ uint32_t functionEnd(const ElfFile& elf, const ElfSymbol& symbol) {
     return end;
 }
 
-std::optional<Function> buildFunction(const ElfFile& elf, const ElfSymbol& symbol, std::string& error) {
+Result<Function> buildFunction(const ElfFile& elf, const ElfSymbol& symbol) {
     const uint32_t start = symbol.value;
     const uint32_t end = functionEnd(elf, symbol);
     if (start % 2 != 0) {
-        error = "function " + symbol.name + " is not 2-byte aligned at " + hex(start);
-        return std::nullopt;
+        return Result<Function>::failure("function " + symbol.name + " is not 2-byte aligned at " + hex(start));
     }
     if (end <= start || end - start > 16u * 1024u * 1024u) {
-        error = "invalid extent for function " + symbol.name + " at " + hex(start);
-        return std::nullopt;
+        return Result<Function>::failure("invalid extent for function " + symbol.name + " at " + hex(start));
     }
 
     struct Decoded {
@@ -76,11 +75,9 @@ std::optional<Function> buildFunction(const ElfFile& elf, const ElfSymbol& symbo
             word = *full;
         }
         Insn insn;
-        std::string decodeError;
-        if (!decodeInsn(pc, word, insn, decodeError)) {
+        if (auto dec = decodeInsn(pc, word, insn); !dec.ok) {
             if (decoded.empty()) {
-                error = decodeError;
-                return std::nullopt;
+                return Result<Function>::failure(dec.error);
             }
             haltPc = pc;
             break;
@@ -91,8 +88,7 @@ std::optional<Function> buildFunction(const ElfFile& elf, const ElfSymbol& symbo
     }
 
     if (decoded.empty()) {
-        error = "no decodable instructions in function " + symbol.name + " at " + hex(start);
-        return std::nullopt;
+        return Result<Function>::failure("no decodable instructions in function " + symbol.name + " at " + hex(start));
     }
 
     // An indirect jump hides its targets (jump tables, computed gotos). When
@@ -163,8 +159,7 @@ std::optional<Function> buildFunction(const ElfFile& elf, const ElfSymbol& symbo
     }
 
     if (fn.blocks.empty() || fn.blocks.front().start != start) {
-        error = "failed to construct a basic block at the entry of " + fn.name;
-        return std::nullopt;
+        return Result<Function>::failure("failed to construct a basic block at the entry of " + fn.name);
     }
     fn.entry = 0;
 
@@ -251,7 +246,7 @@ std::optional<Function> buildFunction(const ElfFile& elf, const ElfSymbol& symbo
     fn.blocks = std::move(kept);
     fn.entry = 0;
 
-    return fn;
+    return Result<Function>::success(std::move(fn));
 }
 
 namespace {
@@ -518,8 +513,7 @@ private:
             if (!full) return false;
             word = *full;
         }
-        std::string error;
-        return decodeInsn(pc, word, insn, error);
+        return decodeInsn(pc, word, insn).ok;
     }
 
     // An address is internal to the function being traversed when it lies in
@@ -965,8 +959,7 @@ private:
 
 }  // namespace
 
-std::vector<ElfSymbol> discoverFunctions(const ElfFile& elf, std::string& error) {
-    error.clear();
+Result<std::vector<ElfSymbol>> discoverFunctions(const ElfFile& elf) {
     Discovery discovery(elf);
     discovery.addStart(elf.entry());
     discovery.drain();
@@ -975,7 +968,7 @@ std::vector<ElfSymbol> discoverFunctions(const ElfFile& elf, std::string& error)
     // late (pending_ is only drained at a trial's start); flush them so no
     // discovered function is dropped by results().
     discovery.drain();
-    return discovery.results();
+    return Result<std::vector<ElfSymbol>>::success(discovery.results());
 }
 
 }  // namespace dc

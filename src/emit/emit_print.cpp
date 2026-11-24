@@ -742,8 +742,7 @@ std::pair<int, int> knownArities(
     cache[addr] = {INT32_MIN, INT32_MIN};
     if (const ElfSymbol* sym = elf.functionAt(addr)) {
         if (sym->value == addr) {
-            std::string error;
-            if (auto fn = buildFunction(elf, *sym, error)) {
+            if (auto fn = buildFunction(elf, *sym)) {
                 annotateCallArgs(*fn);
                 // Refine the callee's own call arities before reading its
                 // signature: a pass-through callee never writes its argument

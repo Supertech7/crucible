@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -63,11 +64,10 @@ dc::ElfFile makeTableElf(uint32_t base, const std::vector<uint32_t>& words) {
         out.write(reinterpret_cast<const char*>(bytes.data()),
                   static_cast<std::streamsize>(bytes.size()));
     }
-    std::string error;
-    auto elf = dc::ElfFile::load(path, error);
+    auto elfRes = dc::ElfFile::load(path);
     std::remove(path);
-    if (!elf) std::cerr << "makeTableElf load failed: " << error << "\n";
-    return elf ? *elf : dc::ElfFile{};
+    if (!elfRes) std::cerr << "makeTableElf load failed: " << elfRes.error << "\n";
+    return elfRes.ok ? std::move(elfRes.value) : dc::ElfFile{};
 }
 
 // Post-simplify shape of the fixture switchfn: guard block, table-load block

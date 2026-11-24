@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 namespace dc {
 namespace {
@@ -954,7 +955,7 @@ int stepInsn(Sim& s, MemAccess& mem, uint64_t stepBudget) {
     return 0;
 }
 
-std::optional<Emulator> Emulator::create(const ElfFile& elf) {
+dc::Result<Emulator> Emulator::create(const ElfFile& elf) {
     Emulator emu;
     // Aggregate cap in addition to the per-region cap: shnum allows tens of
     // thousands of sections, so per-region limits alone permit huge totals.
@@ -977,14 +978,16 @@ std::optional<Emulator> Emulator::create(const ElfFile& elf) {
         }
         emu.regions_.push_back(std::move(r));
     }
-    if (emu.regions_.empty()) return std::nullopt;
+    if (emu.regions_.empty()) {
+        return dc::Result<Emulator>::failure("ELF has no allocatable memory regions");
+    }
     // Private stack below the halt sentinel.
     Emulator::Region stack;
     stack.base = STACK_BASE;
     stack.bytes.assign(STACK_SIZE, 0);
     emu.regions_.push_back(std::move(stack));
     emu.stackTop_ = STACK_BASE + STACK_SIZE - 16;
-    return emu;
+    return dc::Result<Emulator>::success(std::move(emu));
 }
 
 bool Emulator::read(uint32_t addr, uint32_t size, uint32_t& out) {

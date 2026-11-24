@@ -58,8 +58,7 @@ const CalleeTypes::Info* CalleeTypes::info(const ElfFile& elf, uint32_t addr) {
     Info result;
     if (const ElfSymbol* sym = elf.functionAt(addr)) {
         if (sym->value == addr) {
-            std::string error;
-            if (auto fn = buildFunction(elf, *sym, error)) {
+            if (auto fn = buildFunction(elf, *sym)) {
                 resolveIndirectCallTargets(*fn, elf);
                 prepareCalls(*fn, elf);
                 simplifyFunction(*fn);

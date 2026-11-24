@@ -1,5 +1,7 @@
 #pragma once
 
+#include "dc/result.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -56,12 +58,12 @@ struct ElfSegment {
 
 class ElfFile {
 public:
-    static std::optional<ElfFile> load(const std::string& path, std::string& error);
+    // Fallible loaders: Result carries the error message on failure.
+    static Result<ElfFile> load(const std::string& path);
     // Flat-binary loader (--raw): the whole file becomes one executable
     // ALLOC section at `base`; entry defaults to `base`. No symbols —
     // function discovery runs as for stripped ELFs.
-    static std::optional<ElfFile> loadRaw(const std::string& path, uint32_t base,
-                                          std::string& error);
+    static Result<ElfFile> loadRaw(const std::string& path, uint32_t base);
 
     const std::vector<ElfSymbol>& symbols() const { return symbols_; }
     std::vector<const ElfSymbol*> functions() const;
