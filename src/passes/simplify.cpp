@@ -1,0 +1,1123 @@
+#include "passes_internal.hpp"
+
+namespace dc {
+using namespace detail;
+
+
+// SSA-snapshot propagation sweep: rebuild SSA + per-version use
+// counts, then substitute same-block reaching definitions into their
+// uses (substituteSsa) and forward intra-block store-to-load facts.
+// Kept as a self-contained unit so simplifyFunctionOnce can re-run it
+// on a fresh snapshot after cross-block forwarding mutates the IR —
+// stale pre-pass use counts otherwise keep now-single-use defs alive.
+static void ssaPropagateSweep(Function& fn) {
+    const SsaForm ssa = constructSsa(fn);
+    // Per-version read counts (pre-simplification) gate multi-use inlining:
+    // a non-trivial value read more than once keeps its named temporary.
+    std::unordered_map<uint32_t, int> useCounts;
+    for (const auto& block : fn.blocks) {
+        for (int i = 0; i < static_cast<int>(block.stmts.size()); ++i)
+            countStmtUses(block.stmts[i], block.id, i, ssa, useCounts);
+        countVersionUses(block.term.cond, block.id, static_cast<int>(block.stmts.size()), ssa, useCounts);
+        countVersionUses(block.term.targetExpr, block.id, static_cast<int>(block.stmts.size()), ssa, useCounts);
+        countVersionUses(block.term.switchIndex, block.id, static_cast<int>(block.stmts.size()), ssa, useCounts);
+        countVersionUses(block.term.retVal, block.id, static_cast<int>(block.stmts.size()), ssa, useCounts);
+        for (const auto& a : block.term.tailArgs)
+            countVersionUses(a, block.id, static_cast<int>(block.stmts.size()), ssa, useCounts);
+    }
+    for (auto& block : fn.blocks) {
+        const int origSize = static_cast<int>(block.stmts.size());
+        std::vector<Stmt> kept;
+        kept.reserve(block.stmts.size());
+
+        // Memory clobber positions for impure (load-containing) inlining:
+        // stores, calls, and syscalls may change what a later load observes.
+        std::vector<char> memBarriers(block.stmts.size(), 0);
+        for (size_t i = 0; i < block.stmts.size(); ++i) {
+            const auto k = block.stmts[i].kind;
+            memBarriers[i] = (k == StmtKind::Store || k == StmtKind::Call ||
+                              k == StmtKind::Syscall) ? 1 : 0;
+        }
+
+        // Store-to-load forwarding facts for this block. A store makes its
+        // (pure) value available to later loads from the same address; the
+        // load observes the low bytes of the stored value, extended per its
+        // own width/sign. Calls/syscalls and register redefinitions invalidate.
+        std::vector<MemFact> mem;
+        const std::function<ExprPtr(const ExprPtr&)> forwardLoads = [&](const ExprPtr& e) -> ExprPtr {
+            return forwardLoadsWithFacts(e, mem);
+        };
+        const auto invalidate = [&](uint32_t dst) { killFactReads(mem, dst); };
+
+        for (int i = 0; i < origSize; ++i) {
+            Stmt& stmt = block.stmts[i];
+            switch (stmt.kind) {
+                case StmtKind::Assign: {
+                    ExprPtr value = substituteSsa(stmt.value, block.id, i, ssa, &useCounts, &memBarriers);
+                    value = forwardLoads(value);
+                    if (stmt.dst == rv::X0) break;
+                    if (value && value->kind == Expr::Kind::Reg && value->reg == stmt.dst) {
+                        break;  // x = x is a no-op; dropping it also drops
+                                // its self-read so dead defs can be swept
+                    }
+                    stmt.value = value;
+                    const uint64_t inv = selfInverseKey(stmt);
+                    if (inv != 0 && !kept.empty() && selfInverseKey(kept.back()) == inv) {
+                        kept.pop_back();  // adjacent self-inverse pair: net no-op
+                        break;
+                    }
+                    kept.push_back(std::move(stmt));
+                    invalidate(stmt.dst);
+                    break;
+                }
+                case StmtKind::Store:
+                    stmt.addr = forwardLoads(substituteSsa(stmt.addr, block.id, i, ssa, &useCounts, &memBarriers));
+                    stmt.value = forwardLoads(substituteSsa(stmt.value, block.id, i, ssa, &useCounts, &memBarriers));
+                    applyStoreFact(mem, stmt.addr, stmt.value, stmt.width,
+                                   stmt.fpSize, !stmt.atomic);
+                    kept.push_back(std::move(stmt));
+                    break;
+                case StmtKind::Call:
+                    stmt.callee = forwardLoads(substituteSsa(stmt.callee, block.id, i, ssa, &useCounts, &memBarriers));
+                    for (auto& arg : stmt.args) arg = forwardLoads(substituteSsa(arg, block.id, i, ssa, &useCounts, &memBarriers));
+                    mem.clear();  // the callee may read or write any memory
+                    kept.push_back(std::move(stmt));
+                    break;
+                case StmtKind::Syscall:
+                    mem.clear();
+                    kept.push_back(std::move(stmt));
+                    break;
+            }
+        }
+
+        block.term.cond = forwardLoads(substituteSsa(block.term.cond, block.id, origSize, ssa, &useCounts, &memBarriers));
+        block.term.targetExpr = forwardLoads(substituteSsa(block.term.targetExpr, block.id, origSize, ssa, &useCounts, &memBarriers));
+        block.term.switchIndex = forwardLoads(substituteSsa(block.term.switchIndex, block.id, origSize, ssa, &useCounts, &memBarriers));
+        block.term.retVal = forwardLoads(substituteSsa(block.term.retVal, block.id, origSize, ssa, &useCounts, &memBarriers));
+        for (auto& a : block.term.tailArgs)
+            a = forwardLoads(substituteSsa(a, block.id, origSize, ssa, &useCounts, &memBarriers));
+        block.stmts = std::move(kept);
+        foldReturnValues(block);
+    }
+}
+
+
+static void simplifyFunctionOnce(Function& fn) {
+    propagateEntryConsts(fn);
+    mergeIdenticalReturns(fn);
+
+    // Jump/fall-to-shared-return folding: a block unconditionally transferring
+    // to J (`goto J` or fallthrough) where J is a statement-free `return`
+    // block can execute the return directly — J does nothing, so its
+    // terminator evaluated with this block's final register state is
+    // identical. This turns `case N: a0 = K; goto join` /
+    // `join: return a0` shapes into per-arm `return a0`, which propagation
+    // then folds to `return K`. J stays for any predecessors not rewritten.
+    for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+        auto& b = fn.blocks[bi];
+        if ((b.term.kind != TermKind::Jump && b.term.kind != TermKind::Fall) ||
+            b.succ.size() != 1)
+            continue;
+        const int t = b.succ[0];
+        if (t < 0 || t >= static_cast<int>(fn.blocks.size()) ||
+            static_cast<size_t>(t) == bi) continue;
+        BasicBlock& j = fn.blocks[t];
+        if (!j.stmts.empty() || j.term.kind != TermKind::Return) continue;
+        b.term = j.term;
+        b.succ.clear();
+    }
+
+    // Adjacent same-dst assign composition: `r = E1; r = E2` where E2 reads
+    // r collapses to `r = E2[E1/r]`. substituteSsa cannot do this — the
+    // inlined value would carry an unversioned Reg(r) that reads the wrong
+    // SSA version — but positional adjacency makes the merge exact: every
+    // Reg(r) left inside E1 resolves to the definition that reached stmt i,
+    // exactly as before. A multi-read E2 may duplicate E1, so that case
+    // requires E1 pure (no loads to duplicate). sp is excluded: frame
+    // recovery pattern-matches explicit `sp = sp +/- const` adjusts.
+    for (auto& block : fn.blocks) {
+        auto& stmts = block.stmts;
+        for (size_t i = 0; i + 1 < stmts.size();) {
+            const Stmt& a = stmts[i];
+            const Stmt& b = stmts[i + 1];
+            if (a.kind == StmtKind::Assign && b.kind == StmtKind::Assign &&
+                a.dst == b.dst && a.dst != rv::X0 && a.dst != rv::SP &&
+                a.value && b.value && exprReadsReg(b.value, a.dst)) {
+                int reads = 0;
+                ExprPtr merged = substRegReads(b.value, a.dst, a.value, reads);
+                if (reads > 0 && (reads == 1 || isPure(a.value))) {
+                    stmts[i + 1].value = merged;
+                    stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i));
+                    continue;  // re-check the merged stmt against its successor
+                }
+            }
+            ++i;
+        }
+    }
+
+    // Intra-block redundant load elimination: `d = *A; ...; e = *A` reuses d.
+    // Runs before SSA construction so the inliner sees the deduplicated
+    // form rather than re-materializing the earlier load's destination.
+    eliminateRedundantLoads(fn);
+
+    ssaPropagateSweep(fn);
+
+    // Cross-block store-to-load forwarding: propagate the last stored value
+    // to loads in successor blocks when every path agrees on it.
+    forwardStoresAcrossBlocks(fn);
+
+    // Re-run the sweep on a fresh SSA snapshot (heritage.cc-style re-SSA
+    // between stages): inlining and cross-block forwarding above change
+    // which versions are single-use, but the first sweep's useCounts/ssa
+    // were snapshotted before those mutations, so substituteSsa kept
+    // now-single-use defs alive. The rebuilt snapshot lets it inline them.
+    // Semantics-preserving like the first sweep; bounded to one extra round
+    // per call — the outer simplifyFunction fixpoint iterates further when
+    // the statement count still shrinks.
+    ssaPropagateSweep(fn);
+    forwardStoresAcrossBlocks(fn);
+
+    // Global dead-assignment elimination. This is conservative (a register is
+    // kept if it is read anywhere), but removes most prologue/epilogue noise.
+    // Call-site argument reads follow the finalized argCount (see prepareCalls);
+    // tail calls and conditional branches leaving the function read their
+    // argument registers as well.
+    std::unordered_map<uint32_t, int> blockAt;
+    for (const auto& block : fn.blocks) blockAt[block.start] = block.id;
+    const auto markTermArgs = [&](const Terminator& term, std::unordered_set<uint32_t>& used) {
+        // FP argument registers are always implicit reads — tailArgs holds
+        // integer expressions only.
+        const int fcount = term.fpArgCount >= 0 ? std::min(term.fpArgCount, 8) : 0;
+        for (int i = 0; i < fcount; ++i)
+            used.insert(rv::fpArgRegAt(static_cast<uint32_t>(i)));
+        // Folded tail-call argument exprs carry the real reads; only an
+        // unfolded tail call reads its ABI argument registers implicitly.
+        if (!term.tailArgs.empty()) {
+            for (const auto& a : term.tailArgs) collectReads(a, used);
+            return;
+        }
+        const int count = term.argCount >= 0 ? std::min(term.argCount, 8) : 8;
+        for (int i = 0; i < count; ++i) used.insert(rv::A0 + static_cast<uint32_t>(i));
+    };
+    for (int iteration = 0; iteration < 8; ++iteration) {
+        std::unordered_set<uint32_t> used;
+        for (const auto& block : fn.blocks) {
+            collectReads(block.term.cond, used);
+            collectReads(block.term.targetExpr, used);
+            collectReads(block.term.switchIndex, used);
+            collectReads(block.term.retVal, used);
+            if (block.term.kind == TermKind::Return) {
+                if (!block.term.retVal) {
+                    used.insert(rv::A0);
+                    used.insert(rv::FA0);
+                }
+            } else if (block.term.kind == TermKind::TailCall) {
+                markTermArgs(block.term, used);
+            } else if (block.term.kind == TermKind::CondJump) {
+                if (!blockAt.count(block.term.target) || !blockAt.count(block.term.fallthrough)) {
+                    markTermArgs(block.term, used);
+                }
+            }
+            for (const auto& stmt : block.stmts) {
+                collectStmtReadsAll(stmt, used);
+            }
+        }
+
+        bool changed = false;
+
+        // ------------------------------------------------------------------
+        // Memory-store DCE: remove a store whose bytes are fully overwritten
+        // by a later store to the same address, with no intervening memory
+        // read/call/syscall. Scans each block backward, tracking covering
+        // stores (address + width). Only pure-value stores cover: a store
+        // whose value reads memory (e.g. a load) observes the old value
+        // before overwriting, so it does not cover earlier stores. A
+        // load/call/syscall (or an assign whose value reads memory) clears
+        // the covers because it may observe memory written by an earlier
+        // store. Surviving store addresses are recorded so DAE can keep
+        // memory-reading assigns that observe them.
+        // ------------------------------------------------------------------
+        std::vector<ExprPtr> survivingAddrs;
+        std::vector<uint32_t> survivingWidths;
+        for (auto& block : fn.blocks) {
+            std::vector<ExprPtr> coverAddrs;
+            std::vector<uint32_t> coverWidths;
+            std::vector<size_t> deadIdx;
+            for (int i = static_cast<int>(block.stmts.size()) - 1; i >= 0; --i) {
+                const Stmt& stmt = block.stmts[i];
+                if (stmt.kind == StmtKind::Store) {
+                    if (stmt.atomic) {
+                        // Atomics observe memory (and sc.w/AMOs write it):
+                        // never dead, never a cover for earlier stores, and
+                        // their read keeps earlier stores alive — so the
+                        // cover set must not survive them.
+                        coverAddrs.clear();
+                        coverWidths.clear();
+                        continue;
+                    }
+                    // Impure value (contains a load) reads memory: it cannot
+                    // cover earlier stores — its load may observe their
+                    // bytes — but it can itself be dead when a later store
+                    // covers its range; removing it drops the dead load too.
+                    if (!isPure(stmt.value)) {
+                        bool covered = false;
+                        for (size_t c = 0; c < coverAddrs.size(); ++c) {
+                            if (sameExpr(stmt.addr, coverAddrs[c]) &&
+                                coverWidths[c] >= stmt.width) {
+                                covered = true;
+                                break;
+                            }
+                        }
+                        if (covered) {
+                            deadIdx.push_back(static_cast<size_t>(i));
+                            changed = true;
+                        } else {
+                            coverAddrs.clear();
+                            coverWidths.clear();
+                        }
+                        continue;
+                    }
+                    bool fullyCovered = false;
+                    for (size_t c = 0; c < coverAddrs.size(); ++c) {
+                        if (sameExpr(stmt.addr, coverAddrs[c]) && coverWidths[c] >= stmt.width) {
+                            fullyCovered = true;
+                            break;
+                        }
+                    }
+                    if (fullyCovered) {
+                        deadIdx.push_back(static_cast<size_t>(i));
+                        changed = true;
+                        continue;
+                    }
+                    coverAddrs.push_back(stmt.addr);
+                    coverWidths.push_back(stmt.width);
+                } else if (stmt.kind == StmtKind::Call ||
+                           stmt.kind == StmtKind::Syscall ||
+                           (stmt.kind == StmtKind::Assign && stmt.value && !isPure(stmt.value))) {
+                    coverAddrs.clear();
+                    coverWidths.clear();
+                } else if (stmt.kind == StmtKind::Assign) {
+                    // Register redefinition between stores invalidates covers:
+                    // the earlier store writes to a different value of the
+                    // address register.
+                    std::unordered_set<uint32_t> addrReads;
+                    for (const auto& addr : coverAddrs) collectReads(addr, addrReads);
+                    if (addrReads.count(stmt.dst)) {
+                        coverAddrs.clear();
+                        coverWidths.clear();
+                    }
+                }
+            }
+            if (!deadIdx.empty()) {
+                std::vector<Stmt> kept;
+                kept.reserve(block.stmts.size() - deadIdx.size());
+                size_t di = 0;
+                for (size_t i = 0; i < block.stmts.size(); ++i) {
+                    if (di < deadIdx.size() && deadIdx[di] == i) {
+                        ++di;
+                        continue;
+                    }
+                    kept.push_back(std::move(block.stmts[i]));
+                }
+                block.stmts = std::move(kept);
+            }
+            for (const auto& stmt : block.stmts) {
+                if (stmt.kind == StmtKind::Store && isPure(stmt.value)) {
+                    survivingAddrs.push_back(stmt.addr);
+                    survivingWidths.push_back(stmt.width);
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Dead-assignment elimination. A memory-reading assign (e.g. a load)
+        // whose result is otherwise dead is still kept when it reads from an
+        // address that a surviving store writes to: the load observes the
+        // store's write, keeping it alive.
+        // ------------------------------------------------------------------
+        for (auto& block : fn.blocks) {
+            std::vector<Stmt> kept;
+            kept.reserve(block.stmts.size());
+            for (auto& stmt : block.stmts) {
+                if (stmt.kind == StmtKind::Assign && stmt.dst != rv::X0 && !used.count(stmt.dst)) {
+                    bool observesSurvivingStore = false;
+                    if (stmt.value && !isPure(stmt.value)) {
+                        // Recursive check: does stmt.value contain a load from
+                        // a surviving store address?
+                        const auto readsAddr = [&](const ExprPtr& e, auto& self) -> bool {
+                            if (!e) return false;
+                            if (e->kind == Expr::Kind::Load) {
+                                for (const auto& sa : survivingAddrs)
+                                    if (sameExpr(e->lhs, sa)) return true;
+                            }
+                            if (e->kind == Expr::Kind::Bin)
+                                return self(e->lhs, self) || self(e->rhs, self);
+                            if (e->kind == Expr::Kind::Un)
+                                return self(e->lhs, self);
+                            return false;
+                        };
+                        observesSurvivingStore = readsAddr(stmt.value, readsAddr);
+                    }
+                    if (observesSurvivingStore) {
+                        kept.push_back(std::move(stmt));
+                        continue;
+                    }
+                    changed = true;
+                    continue;
+                }
+                kept.push_back(std::move(stmt));
+            }
+            block.stmts = std::move(kept);
+        }
+
+        if (!changed) break;
+    }
+
+    // Version-precise dead-definition sweep. The register-level DCE above
+    // keeps every def of a register that is read anywhere, so a def whose
+    // value is overwritten before any use survives (e.g. `a0 = t0 + t1`
+    // when the next statement redefines a0 after inlining). SSA versions
+    // separate those defs: an Assign whose version has no uses and a pure
+    // value is dead. SSA is rebuilt each round because removals shift
+    // statement indices.
+    std::unordered_set<uint32_t> blockStarts;
+    for (const auto& b : fn.blocks) blockStarts.insert(b.start);
+    for (int round = 0; round < 8; ++round) {
+        const SsaForm vssa = constructSsa(fn);
+        std::unordered_map<uint32_t, int> vcounts;
+        std::unordered_set<uint32_t> unresolved;
+        std::vector<std::tuple<uint32_t, int, uint32_t>> clobberReads;
+
+        // (block, stmt) -> version id for statement definitions, and block
+        // lookup by id. Call/syscall clobbers carry no value and are never
+        // removal candidates anyway.
+        std::map<std::pair<int, int>, uint32_t> defVersion;
+        std::unordered_map<int, const BasicBlock*> blockById;
+        for (const auto& b : fn.blocks) blockById[b.id] = &b;
+        for (const auto& v : vssa.versions) {
+            if (v.isPhi || v.stmt < 0 || !v.value) continue;
+            const auto key = std::make_pair(v.block, v.stmt);
+            if (!defVersion.emplace(key, v.id).second) defVersion[key] = UINT32_MAX;
+        }
+
+        const auto bumpImplicit = [&](int b, int stmtIdx, uint32_t reg) {
+            if (reg == rv::X0) return;
+            auto it = vssa.readVersion.find(std::make_tuple(b, stmtIdx, reg));
+            if (it == vssa.readVersion.end()) {
+                unresolved.insert(reg);
+                return;
+            }
+            const SsaVersion& v = vssa.version(it->second);
+            if (!v.isPhi && v.stmt >= 0 && !v.value)
+                clobberReads.emplace_back(reg, b, it->second);
+            else
+                ++vcounts[it->second];
+        };
+        for (const auto& block : fn.blocks) {
+            for (int i = 0; i < static_cast<int>(block.stmts.size()); ++i) {
+                const Stmt& stmt = block.stmts[i];
+                countStmtUses(stmt, block.id, i, vssa, vcounts, &unresolved, &clobberReads);
+            }
+            const int ts = static_cast<int>(block.stmts.size());
+            countVersionUses(block.term.cond, block.id, ts, vssa, vcounts, &unresolved, &clobberReads);
+            countVersionUses(block.term.targetExpr, block.id, ts, vssa, vcounts, &unresolved, &clobberReads);
+            countVersionUses(block.term.switchIndex, block.id, ts, vssa, vcounts, &unresolved, &clobberReads);
+            countVersionUses(block.term.retVal, block.id, ts, vssa, vcounts, &unresolved, &clobberReads);
+            const Terminator& t = block.term;
+            const auto bumpTermArgs = [&](int n) {
+                for (int j = 0; j < n; ++j)
+                    bumpImplicit(block.id, ts, rv::A0 + static_cast<uint32_t>(j));
+            };
+            const auto bumpTermFpArgs = [&]() {
+                const int fcount = t.fpArgCount >= 0
+                    ? std::min(t.fpArgCount, 8) : 0;
+                for (int j = 0; j < fcount; ++j)
+                    bumpImplicit(block.id, ts,
+                                 rv::fpArgRegAt(static_cast<uint32_t>(j)));
+            };
+            if (t.kind == TermKind::Return) {
+                // Bare return reads the result register: a0 for integer,
+                // fa0 for FP returns — count both (no signature here).
+                if (!t.retVal) {
+                    bumpImplicit(block.id, ts, rv::A0);
+                    bumpImplicit(block.id, ts, rv::FA0);
+                }
+            } else if (t.kind == TermKind::TailCall) {
+                if (!t.tailArgs.empty()) {
+                    for (const auto& a : t.tailArgs)
+                        countVersionUses(a, block.id, ts, vssa, vcounts,
+                                         &unresolved, &clobberReads);
+                } else {
+                    bumpTermArgs(t.argCount >= 0 ? std::min(t.argCount, 8) : 8);
+                }
+                bumpTermFpArgs();
+            } else if (t.kind == TermKind::CondJump &&
+                       (!blockStarts.count(t.target) || !blockStarts.count(t.fallthrough))) {
+                bumpTermArgs(t.argCount >= 0 ? std::min(t.argCount, 8) : 8);
+                bumpTermFpArgs();
+            }
+        }
+        // Phi incoming versions are uses.
+        for (const auto& v : vssa.versions) {
+            if (v.isPhi)
+                for (uint32_t arg : v.phiArgs) ++vcounts[arg];
+        }
+        // Reads that resolved to a call/syscall clobber actually observe the
+        // register-IR reaching def: locals survive calls in the emitted code.
+        // When the read and the clobber share a block, the latest earlier
+        // Assign to that register provably reaches it; anything else (the
+        // def lives in another block, or there is none) taints the register.
+        for (const auto& [reg, rblock, cvid] : clobberReads) {
+            const SsaVersion& cv = vssa.version(cvid);
+            bool resolved = false;
+            if (cv.block == rblock) {
+                const auto bit = blockById.find(rblock);
+                if (bit != blockById.end()) {
+                    const auto& stmts = bit->second->stmts;
+                    // The clobbering statement itself is the reaching def
+                    // when it defines this register: a call produces a0, and
+                    // a syscall produces only a0 (the ecall result). Earlier
+                    // assigns to a1..a7/t0..t6 still reach post-syscall
+                    // reads — locals survive calls in the emitted code — so
+                    // they fall through to the reaching-def scan below.
+                    if (cv.stmt >= 0 && cv.stmt < static_cast<int>(stmts.size())) {
+                        const Stmt& cs = stmts[static_cast<size_t>(cv.stmt)];
+                        if ((cs.kind == StmtKind::Call && reg == rv::A0) ||
+                            (cs.kind == StmtKind::Syscall && cs.syscallNum <= 1 &&
+                             reg == rv::A0)) {
+                            resolved = true;
+                        }
+                    }
+                    for (int i = cv.stmt - 1; !resolved && i >= 0; --i) {
+                        const Stmt& s = stmts[static_cast<size_t>(i)];
+                        if (s.kind == StmtKind::Assign && s.dst == reg) {
+                            const auto dit = defVersion.find(std::make_pair(rblock, i));
+                            if (dit != defVersion.end() && dit->second != UINT32_MAX) {
+                                ++vcounts[dit->second];
+                                resolved = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!resolved) unresolved.insert(reg);
+        }
+        // Reads that failed to resolve keep every version of that register
+        // alive.
+        for (uint32_t r : unresolved)
+            for (const auto& v : vssa.versions)
+                if (v.reg == r) ++vcounts[v.id];
+
+        bool changed = false;
+        for (auto& block : fn.blocks) {
+            std::vector<Stmt> kept;
+            kept.reserve(block.stmts.size());
+            for (int i = 0; i < static_cast<int>(block.stmts.size()); ++i) {
+                const Stmt& stmt = block.stmts[i];
+                bool dead = false;
+                if (stmt.kind == StmtKind::Assign && stmt.dst != rv::X0 &&
+                    stmt.value && isPure(stmt.value)) {
+                    const auto it = defVersion.find(std::make_pair(block.id, i));
+                    if (it != defVersion.end() && it->second != UINT32_MAX) {
+                        const auto uc = vcounts.find(it->second);
+                        if (uc == vcounts.end() || uc->second == 0) dead = true;
+                    }
+                }
+                if (dead) {
+                    changed = true;
+                    continue;
+                }
+                kept.push_back(std::move(block.stmts[i]));
+            }
+            block.stmts = std::move(kept);
+        }
+        if (!changed) break;
+    }
+
+    foldPathConditions(fn);
+}
+
+
+void simplifyFunction(Function& fn) {
+    // Store-to-load forwarding can eliminate the last read of a register
+    // (e.g. `p = base + off; *p = v; x = *p` forwards the load to `v`, leaving
+    // `p` single-use), which only becomes visible to the multi-use inlining
+    // guard on a fresh SSA/use-count snapshot. Iterate while the statement
+    // count still shrinks; each round is independently semantics-preserving.
+    for (int round = 0; round < 4; ++round) {
+        size_t before = 0;
+        for (const auto& b : fn.blocks) before += b.stmts.size();
+        simplifyFunctionOnce(fn);
+        size_t after = 0;
+        for (const auto& b : fn.blocks) after += b.stmts.size();
+        if (after >= before) break;
+    }
+    inlineSelfRefAssigns(fn);
+    // The fixpoint only re-runs while the statement count shrinks, so
+    // expression-only rewrites from the last round — substituteSsa inlining
+    // a single-use load into a terminator condition, or
+    // inlineSelfRefAssigns doing the same — never see another dedup pass.
+    // One final sweep folds those re-materialized loads back to their
+    // defining register (`a5 = *p; ...; if (*p)` -> `if (a5)`).
+    eliminateRedundantLoads(fn);
+}
+
+
+void foldPathConditions(Function& fn) {
+    const int n = static_cast<int>(fn.blocks.size());
+    if (n == 0) return;
+
+    std::unordered_map<uint32_t, int> blockAt;   // start addr -> block id
+    std::unordered_map<int, int> posOfId;       // block id -> position
+    for (int i = 0; i < n; ++i) {
+        blockAt[fn.blocks[i].start] = fn.blocks[i].id;
+        posOfId[fn.blocks[i].id] = i;
+    }
+    const auto idToPos = [&](int id) -> int {
+        auto it = posOfId.find(id);
+        return it == posOfId.end() ? -1 : it->second;
+    };
+
+    std::vector<std::vector<int>> preds(n);
+    for (int i = 0; i < n; ++i)
+        for (int s : fn.blocks[i].succ) {
+            const int p = idToPos(s);
+            if (p >= 0) preds[p].push_back(i);
+        }
+    const int entryPos = idToPos(fn.entry);
+
+    // inF[i] = facts known on entry to block i; nullopt = TOP (no info, e.g.
+    // unreachable code). outF[i] = facts at the block's terminator.
+    std::vector<std::optional<RegFacts>> inF(n), outF(n);
+    if (entryPos >= 0) inF[entryPos] = RegFacts{};
+
+    for (int round = 0; round < n + 2; ++round) {
+        for (int i = 0; i < n; ++i) outF[i] = transferFacts(inF[i], fn.blocks[i]);
+
+        bool changed = false;
+        std::vector<std::optional<RegFacts>> newIn(n);
+        for (int i = 0; i < n; ++i) {
+            if (i == entryPos) {
+                newIn[i] = RegFacts{};
+                continue;
+            }
+            std::optional<RegFacts> acc;
+            for (int p : preds[i]) {
+                if (!outF[p]) continue;  // TOP predecessor: no constraint
+                RegFacts contrib = *outF[p];
+                std::vector<std::tuple<uint32_t, BinOp, int64_t>> ef;
+                edgeFacts(fn.blocks[p].term, fn.blocks[i].id, blockAt, ef);
+                for (const auto& [r, op, imm] : ef) contrib[r].insert({op, imm});
+                if (!acc) {
+                    acc = std::move(contrib);
+                } else {
+                    // Intersection: keep only facts present on every path.
+                    RegFacts merged;
+                    for (const auto& [r, set] : *acc) {
+                        auto bit = contrib.find(r);
+                        if (bit == contrib.end()) continue;
+                        std::set<PathFact> both;
+                        std::set_intersection(set.begin(), set.end(),
+                                              bit->second.begin(), bit->second.end(),
+                                              std::inserter(both, both.begin()));
+                        if (!both.empty()) merged[r] = std::move(both);
+                    }
+                    acc = std::move(merged);
+                }
+            }
+            newIn[i] = acc;
+        }
+        for (int i = 0; i < n; ++i) {
+            const bool same = (inF[i].has_value() == newIn[i].has_value()) &&
+                              (!inF[i] || *inF[i] == *newIn[i]);
+            if (!same) changed = true;
+            inF[i] = std::move(newIn[i]);
+        }
+        if (!changed) break;
+    }
+
+    // Fold terminators whose condition is decided by the exit facts.
+    for (int i = 0; i < n; ++i) {
+        BasicBlock& block = fn.blocks[i];
+        if (block.term.kind != TermKind::CondJump || !block.term.cond) continue;
+        if (!outF[i]) continue;
+        const int verdict = evalBoolExpr(block.term.cond, block, *outF[i]);
+        if (verdict == 0) continue;
+        const uint32_t dest = verdict > 0 ? block.term.target : block.term.fallthrough;
+        auto dit = blockAt.find(dest);
+        if (dit == blockAt.end()) {
+            // Leaving the function: model as a tail call.
+            block.term.kind = TermKind::TailCall;
+        } else {
+            block.term.kind = TermKind::Jump;
+        }
+        block.term.target = dest;
+        block.term.fallthrough = 0;
+        block.term.cond.reset();
+        block.succ.clear();
+        if (dit != blockAt.end()) {
+            const int dp = idToPos(dit->second);
+            if (dp >= 0) block.succ.push_back(fn.blocks[dp].id);
+        }
+    }
+}
+
+
+void annotateCallArgs(Function& fn) {
+    // Forward dataflow over the CFG: the state is the highest argument
+    // register index written so far (-1 = none), tracked independently for
+    // the integer sequence (a0..a7) and the FP sequence (fa0..fa7) — the ABI
+    // allocates the two classes separately. At joins each state is the max
+    // over predecessors, iterated to a fixpoint so writes on loop backedges
+    // reach calls in the header. The join can overapproximate on paths that
+    // wrote fewer registers; that keeps extra argument setup alive rather
+    // than dropping it.
+    const size_t n = fn.blocks.size();
+    if (n == 0) return;
+    std::vector<int> entryState(n, -1), exitState(n, -1);
+    std::vector<int> entryFState(n, -1), exitFState(n, -1);
+    std::vector<bool> queued(n, false);
+    std::vector<int> worklist;
+    worklist.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        worklist.push_back(static_cast<int>(i));
+        queued[i] = true;
+    }
+    size_t head = 0;
+    while (head < worklist.size()) {
+        const int id = worklist[head++];
+        queued[id] = false;
+        auto& block = fn.blocks[id];
+        int cur = entryState[id];
+        int fcur = entryFState[id];
+        for (auto& stmt : block.stmts) {
+            if (stmt.kind == StmtKind::Assign) {
+                int index = -1;
+                if (argRegIndex(stmt.dst, index)) cur = std::max(cur, index);
+                int fidx = -1;
+                if (rv::fpArgRegIndex(stmt.dst, fidx))
+                    fcur = std::max(fcur, fidx);
+            } else if (stmt.kind == StmtKind::Call) {
+                // argCount is monotone: a previous annotation may already
+                // have materialized stmt.args and let DCE remove the
+                // argument-setup assigns, so re-annotating must not shrink
+                // the count (indirect calls have no callee arity to restore).
+                stmt.argCount = std::max(stmt.argCount, cur + 1);
+                stmt.fpArgCount = std::max(stmt.fpArgCount, fcur + 1);
+                cur = 0;    // a0 now holds the return value
+                // Unlike a0, fa0 is only meaningful when the callee returns
+                // float/double — unknowable here. Reset to "no FP args"
+                // rather than assuming fa0 is an argument: an integer-only
+                // program must never sprout phantom FP call arguments.
+                // Direct callees get their real FP arity back from
+                // refineCallArgCounts.
+                fcur = -1;
+            } else if (stmt.kind == StmtKind::Syscall && stmt.syscallNum <= 1) {
+                // ecall produces a result in a0 (ebreak clobbers it);
+                // either way a0 holds a post-syscall value, matching the
+                // Call case. -1 would under-approximate and could drop
+                // argument materialization for a following call. FP
+                // registers are preserved across ecall, so fcur is
+                // unchanged. Privileged pseudo-syscalls (num > 1) preserve
+                // every register, so `cur` is likewise unchanged.
+                cur = 0;
+            }
+        }
+        if (block.term.kind == TermKind::TailCall || block.term.kind == TermKind::CondJump ||
+            block.term.kind == TermKind::Jump) {
+            block.term.argCount = std::max(block.term.argCount, cur + 1);
+            block.term.fpArgCount = std::max(block.term.fpArgCount, fcur + 1);
+        }
+        exitState[id] = cur;
+        exitFState[id] = fcur;
+        for (int succ : block.succ) {
+            if (succ < 0 || static_cast<size_t>(succ) >= n) continue;
+            const int joined = std::max(entryState[succ], exitState[id]);
+            const int joinedF = std::max(entryFState[succ], exitFState[id]);
+            if (joined != entryState[succ] || joinedF != entryFState[succ]) {
+                entryState[succ] = joined;
+                entryFState[succ] = joinedF;
+                if (!queued[succ]) {
+                    worklist.push_back(succ);
+                    queued[succ] = true;
+                }
+            }
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Call-result liveness
+// ---------------------------------------------------------------------------
+
+void markCallResults(Function& fn) {
+    const size_t n = fn.blocks.size();
+    if (n == 0) return;
+    std::unordered_map<uint32_t, int> blockAt;
+    for (const auto& block : fn.blocks) blockAt[block.start] = block.id;
+
+    const auto addReads = [](const ExprPtr& e, std::set<uint32_t>& set) {
+        std::unordered_set<uint32_t> reads;
+        collectReads(e, reads);
+        for (uint32_t r : reads) {
+            if (r != rv::X0) set.insert(r);
+        }
+    };
+    const auto addArgReads = [](int argCount, std::set<uint32_t>& set) {
+        const int count = argCount >= 0 ? std::min(argCount, 8) : 8;
+        for (int j = 0; j < count; ++j) set.insert(rv::A0 + static_cast<uint32_t>(j));
+    };
+    // FP argument slots fa0..fa{fpArgCount-1} read implicitly, parallel to
+    // the integer sequence. fpArgCount < 0 means "not annotated": unlike
+    // argCount there is no args-vector fallback, so it contributes nothing.
+    const auto addFpArgReads = [](int fpArgCount, std::set<uint32_t>& set) {
+        const int count = fpArgCount >= 0 ? std::min(fpArgCount, 8) : 0;
+        for (int j = 0; j < count; ++j)
+            set.insert(rv::fpArgRegAt(static_cast<uint32_t>(j)));
+    };
+    // Call arguments are explicit exprs (post-propagation): only slots the
+    // args vector does not cover still read their ABI register implicitly.
+    const auto addCallArgReads = [&](const Stmt& stmt, std::set<uint32_t>& set) {
+        const int count = stmt.argCount >= 0 ? std::min(stmt.argCount, 8)
+                                            : static_cast<int>(stmt.args.size());
+        const size_t n = std::min<size_t>(static_cast<size_t>(std::max(count, 0)),
+                                          stmt.args.size());
+        for (size_t i = 0; i < n; ++i) {
+            if (stmt.args[i]) addReads(stmt.args[i], set);
+            else set.insert(rv::A0 + static_cast<uint32_t>(i));
+        }
+        for (int j = static_cast<int>(n); j < count; ++j)
+            set.insert(rv::A0 + static_cast<uint32_t>(j));
+        addFpArgReads(stmt.fpArgCount, set);
+    };
+    // Folded tail-call argument exprs carry the real reads; an unfolded tail
+    // call reads its ABI argument registers implicitly. FP arguments are
+    // always implicit register reads — tailArgs holds integer exprs only.
+    const auto addTailArgReads = [&](const Terminator& term, std::set<uint32_t>& set) {
+        if (term.tailArgs.empty()) {
+            addArgReads(term.argCount, set);
+        } else {
+            for (const auto& a : term.tailArgs) addReads(a, set);
+        }
+        addFpArgReads(term.fpArgCount, set);
+    };
+    const auto addClobberDefs = [](std::set<uint32_t>& set) {
+        for (uint32_t r = 1; r < 32; ++r) {
+            if (isCallerSaved(r)) set.insert(r);
+        }
+        for (uint32_t r = rv::F0; r <= rv::F31; ++r) {
+            if (isCallerSaved(r)) set.insert(r);
+        }
+    };
+    const auto addSyscallDefs = [](std::set<uint32_t>& set) {
+        for (uint32_t r = rv::A0; r <= rv::A7; ++r) set.insert(r);
+        for (uint32_t r = rv::T0; r <= rv::T2; ++r) set.insert(r);
+        for (uint32_t r = rv::T3; r <= rv::T6; ++r) set.insert(r);
+    };
+
+    // Per-block use/def, plus the terminator-only reads: the reverse walk
+    // below starts from liveOut + terminator reads, not the whole use set
+    // (a later statement's read must not leak past an intervening write).
+    std::vector<std::set<uint32_t>> use(n), def(n), termUse(n);
+    for (size_t i = 0; i < n; ++i) {
+        const auto& block = fn.blocks[i];
+        for (const auto& stmt : block.stmts) {
+            switch (stmt.kind) {
+                case StmtKind::Assign:
+                    addReads(stmt.value, use[i]);
+                    if (stmt.dst != rv::X0) def[i].insert(stmt.dst);
+                    break;
+                case StmtKind::Store:
+                    addReads(stmt.addr, use[i]);
+                    addReads(stmt.value, use[i]);
+                    break;
+                case StmtKind::Call:
+                    addReads(stmt.callee, use[i]);
+                    addCallArgReads(stmt, use[i]);
+                    addClobberDefs(def[i]);
+                    break;
+                case StmtKind::Syscall:
+                    // ecall reads a0..a7 as arguments and clobbers
+                    // a0..a7 + t0..t6 — mirror collectStmtReadsAll/Defs.
+                    // Privileged pseudo-syscalls (num > 1) touch no regs.
+                    if (stmt.syscallNum <= 1) {
+                        addArgReads(8, use[i]);
+                        addSyscallDefs(def[i]);
+                    }
+                    break;
+            }
+        }
+        addReads(block.term.cond, termUse[i]);
+        addReads(block.term.targetExpr, termUse[i]);
+        addReads(block.term.switchIndex, termUse[i]);
+        addReads(block.term.retVal, termUse[i]);
+        if (block.term.kind == TermKind::Return) {
+            if (!block.term.retVal) {
+                termUse[i].insert(rv::A0);
+                // FP-returning functions read fa0 at a bare return; keep
+                // it live so fpResultUsed is computed for FP call results.
+                termUse[i].insert(rv::FA0);
+            }
+        } else if (block.term.kind == TermKind::TailCall) {
+            addTailArgReads(block.term, termUse[i]);
+        } else if (block.term.kind == TermKind::CondJump) {
+            // A branch leaving the function is emitted as a conditional tail
+            // call, so its argument registers are read here.
+            if (!blockAt.count(block.term.target) || !blockAt.count(block.term.fallthrough)) {
+                addArgReads(block.term.argCount, termUse[i]);
+                addFpArgReads(block.term.fpArgCount, termUse[i]);
+            }
+        } else if (block.term.kind == TermKind::Fall && !blockAt.count(block.end)) {
+            // Falling off the end of the function is emitted as `return a0;`
+            // (or `return fa0;` for FP returns).
+            termUse[i].insert(rv::A0);
+            termUse[i].insert(rv::FA0);
+        }
+        use[i].insert(termUse[i].begin(), termUse[i].end());
+    }
+
+    // Backward liveness fixpoint: liveIn = use ∪ (liveOut − def).
+    std::vector<std::set<uint32_t>> liveIn(n), liveOut(n);
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t i = n; i-- > 0;) {
+            liveOut[i].clear();
+            for (int succ : fn.blocks[i].succ) {
+                if (succ >= 0 && static_cast<size_t>(succ) < n) {
+                    liveOut[i].insert(liveIn[succ].begin(), liveIn[succ].end());
+                }
+            }
+            std::set<uint32_t> newIn = use[i];
+            for (uint32_t r : liveOut[i]) {
+                if (!def[i].count(r)) newIn.insert(r);
+            }
+            if (newIn != liveIn[i]) {
+                liveIn[i] = std::move(newIn);
+                changed = true;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+        std::set<uint32_t> live = liveOut[i];
+        live.insert(termUse[i].begin(), termUse[i].end());
+        for (size_t s = fn.blocks[i].stmts.size(); s-- > 0;) {
+            auto& stmt = fn.blocks[i].stmts[s];
+            switch (stmt.kind) {
+                case StmtKind::Call:
+                    stmt.resultUsed = live.count(rv::A0) != 0;
+                    stmt.fpResultUsed = live.count(rv::FA0) != 0;
+                    for (uint32_t r = 1; r < 32; ++r) {
+                        if (isCallerSaved(r)) live.erase(r);
+                    }
+                    for (uint32_t r = rv::F0; r <= rv::F31; ++r) {
+                        if (isCallerSaved(r)) live.erase(r);
+                    }
+                    addReads(stmt.callee, live);
+                    addCallArgReads(stmt, live);
+                    break;
+                case StmtKind::Assign:
+                    live.erase(stmt.dst);
+                    addReads(stmt.value, live);
+                    break;
+                case StmtKind::Store:
+                    addReads(stmt.addr, live);
+                    addReads(stmt.value, live);
+                    break;
+                case StmtKind::Syscall:
+                    if (stmt.syscallNum <= 1) {
+                        for (uint32_t r = rv::A0; r <= rv::A7; ++r) live.erase(r);
+                        for (uint32_t r = rv::T0; r <= rv::T2; ++r) live.erase(r);
+                        for (uint32_t r = rv::T3; r <= rv::T6; ++r) live.erase(r);
+                        // The syscall reads a0..a7 — defs kill, reads revive.
+                        for (uint32_t r = rv::A0; r <= rv::A7; ++r) live.insert(r);
+                    }
+                    break;
+            }
+        }
+    }
+}
+
+
+// Guarded-else elimination: `if (c) { <region reaching J> } else { return K; }`
+// where J is a bare `return E` block postdominating the then-side. When E
+// evaluated under the guard's outgoing register environment equals K, the
+// else edge is retargeted to J — the else block's `return K` and J's
+// `return E` are the same value on that path, so the redundant arm folds
+// away and the structurer emits the shared tail once. This is what turns
+// `if (c) { do {...} while (c); return t0; } else { return 0; }` into a
+// plain `while (c) {...} return t0;` once the emitter absorbs the guard.
+//
+// Safety: the else block must be statement-free (its only effect was the
+// return), J must postdominate the then-side (every then path reaches it),
+// and the equivalence is checked by substituting the guard's must-env
+// register definitions into BOTH return expressions — identical substituted
+// exprs evaluate identically at the same program point, loads included.
+// Redirects are applied one at a time with fresh analyses since each edge
+// change can shrink successor environments.
+void foldGuardedElseReturn(Function& fn) {
+    const int n = static_cast<int>(fn.blocks.size());
+    if (n < 3) return;
+    std::unordered_map<uint32_t, int> idAt;
+    for (const auto& b : fn.blocks) idAt[b.start] = b.id;
+    const auto bid = [&](uint32_t addr) -> int {
+        const auto it = idAt.find(addr);
+        return it == idAt.end() ? -1 : it->second;
+    };
+    const auto retExprOf = [](const BasicBlock& b) -> ExprPtr {
+        return b.term.retVal ? b.term.retVal : Expr::makeReg(rv::A0);
+    };
+
+    for (int round = 0; round < 8; ++round) {
+        std::vector<std::vector<int>> succ(n), pred(n);
+        for (const auto& b : fn.blocks) {
+            for (int s : b.succ) {
+                if (s >= 0 && s < n) {
+                    succ[b.id].push_back(s);
+                    pred[s].push_back(b.id);
+                }
+            }
+        }
+
+        // Forward must-env: reg -> closed defining expr (pure, no register
+        // reads — e.g. constants). Entries only survive when every
+        // predecessor agrees (sameExpr), so a present entry proves the
+        // register holds that exact value on every path. Reg-bearing or
+        // impure defs are dropped: their Reg reads would denote the def
+        // point's values, which a query-time env cannot reconstruct.
+        using EnvMap = std::unordered_map<uint32_t, ExprPtr>;
+        const auto envEq = [](const EnvMap& a, const EnvMap& b) {
+            if (a.size() != b.size()) return false;
+            for (const auto& [r, e] : a) {
+                const auto it = b.find(r);
+                if (it == b.end() || !sameExpr(e, it->second)) return false;
+            }
+            return true;
+        };
+        const auto closedExpr = [](const ExprPtr& e) {
+            if (!e || !isPure(e)) return false;
+            std::unordered_set<uint32_t> reads;
+            collectReads(e, reads);
+            return reads.empty();
+        };
+        std::vector<EnvMap> envIn(n), envOut(n);
+        const int entry = fn.entry >= 0 && fn.entry < n ? fn.entry : 0;
+        const auto rpoFwd = geRpo(succ, entry, n - 1);
+        bool envStable = false;
+        for (int iter = 0; iter < 4 * n + 8 && !envStable; ++iter) {
+            envStable = true;
+            for (int b : rpoFwd) {
+                if (b < 0 || b >= n) continue;
+                std::unordered_map<uint32_t, ExprPtr> in;
+                if (b == entry) {
+                    // params/unknowns stay absent
+                } else {
+                    bool first = true;
+                    for (int p : pred[b]) {
+                        const auto& out = envOut[p];
+                        if (first) {
+                            in = out;
+                            first = false;
+                            continue;
+                        }
+                        for (auto it = in.begin(); it != in.end();) {
+                            const auto jt = out.find(it->first);
+                            if (jt == out.end() || !sameExpr(it->second, jt->second)) {
+                                it = in.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                    }
+                }
+                auto out = in;
+                for (const Stmt& s : fn.blocks[b].stmts) {
+                    if (s.kind == StmtKind::Call || s.kind == StmtKind::Syscall) {
+                        for (uint32_t r = 0; r < 32; ++r)
+                            if (isCallerSaved(r)) out.erase(r);
+                        for (uint32_t r = rv::F0; r <= rv::F31; ++r)
+                            if (isCallerSaved(r)) out.erase(r);
+                    }
+                    if (s.kind == StmtKind::Assign && s.value) {
+                        // Substitute known closed values, then keep the def
+                        // only if the result is itself closed — env entries
+                        // must denote values valid at every use point.
+                        ExprPtr sub = substRegEnv(s.value, out);
+                        if (closedExpr(sub)) out[s.dst] = std::move(sub);
+                        else out.erase(s.dst);
+                    } else if (s.kind != StmtKind::Assign) {
+                        // Store/Call/Syscall don't write registers; closed
+                        // pure values are unaffected by memory or clobbers
+                        // beyond the caller-saved erase above.
+                    }
+                }
+                if (!envEq(envIn[b], in) || !envEq(envOut[b], out))
+                    envStable = false;
+                envIn[b] = std::move(in);
+                envOut[b] = std::move(out);
+            }
+        }
+        if (!envStable) return;  // envs did not converge; stay conservative
+
+        // Postdominators with a virtual exit (n), mirroring the Structurer.
+        const int vexit = n;
+        std::vector<std::vector<int>> fsucc(n + 1), radj(n + 1), rpredsPost(n + 1);
+        for (int b = 0; b < n; ++b) {
+            const BasicBlock& bb = fn.blocks[b];
+            bool exitsFunction = succ[b].empty();
+            if (bb.term.kind == TermKind::CondJump &&
+                (bid(bb.term.target) < 0 || bid(bb.term.fallthrough) < 0)) {
+                exitsFunction = true;
+            }
+            if (bb.term.kind == TermKind::Fall && idAt.count(bb.end) == 0) {
+                exitsFunction = true;
+            }
+            fsucc[b] = succ[b];
+            if (exitsFunction) fsucc[b].push_back(vexit);
+        }
+        for (int b = 0; b <= n; ++b) {
+            for (int s : fsucc[b]) {
+                if (s >= 0 && s <= n) {
+                    radj[s].push_back(b);
+                    rpredsPost[b].push_back(s);
+                }
+            }
+        }
+        const auto rpoPost = geRpo(radj, vexit, n);
+        const auto ipdom = geDom(rpredsPost, vexit, rpoPost);
+
+        bool applied = false;
+        for (int gi = 0; gi < n && !applied; ++gi) {
+            BasicBlock& g = fn.blocks[gi];
+            if (g.term.kind != TermKind::CondJump) continue;
+            const int T = bid(g.term.target);
+            const int F = bid(g.term.fallthrough);
+            if (T < 0 || F < 0 || T == F) continue;
+            const BasicBlock& fb = fn.blocks[F];
+            if (!fb.stmts.empty() || fb.term.kind != TermKind::Return) continue;
+            const int J = ipdom[T];
+            if (J < 0 || J >= n || J == F || J == T) continue;
+            const BasicBlock& jb = fn.blocks[J];
+            // J must be statement-free: redirecting the else edge to J
+            // makes its statements execute on a path that previously
+            // returned immediately, and its return value must be evaluated
+            // purely from the guard's exit env (no local redefinitions).
+            if (jb.term.kind != TermKind::Return || !jb.stmts.empty()) continue;
+            const ExprPtr eJ = substRegEnv(retExprOf(jb), envOut[gi]);
+            const ExprPtr eF = substRegEnv(retExprOf(fb), envOut[gi]);
+            if (!eJ || !eF || !sameExpr(eJ, eF)) continue;
+            // Redirect the false edge F -> J and mirror it in succ.
+            g.term.fallthrough = jb.start;
+            for (auto& s : g.succ) {
+                if (s == F) s = J;
+            }
+            applied = true;
+        }
+        if (!applied) break;
+    }
+}
+
+}  // namespace dc

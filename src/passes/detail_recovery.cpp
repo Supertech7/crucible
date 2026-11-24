@@ -1,0 +1,1070 @@
+#include "passes_internal.hpp"
+
+namespace dc {
+namespace detail {
+
+
+// ---------------------------------------------------------------------------
+// Stack-frame recovery (M5)
+// ---------------------------------------------------------------------------
+
+
+
+uint32_t slotReg(int offset) {
+    return SLOT_REG_BASE + static_cast<uint32_t>(-offset);
+}
+
+// True when v is `sp + constant` (either operand order, and the `sp - c`
+// form that negative Add constants canonicalize to); yields the constant.
+bool spAdjustOf(const ExprPtr& v, int64_t& c) {
+    if (!v || v->kind != Expr::Kind::Bin) return false;
+    if (v->binOp == BinOp::Sub &&
+        v->lhs && v->lhs->kind == Expr::Kind::Reg && v->lhs->reg == rv::SP &&
+        v->rhs && v->rhs->kind == Expr::Kind::Imm &&
+        v->rhs->imm != INT64_MIN) {
+        c = -v->rhs->imm;
+        return true;
+    }
+    if (v->binOp != BinOp::Add) return false;
+    if (v->lhs && v->lhs->kind == Expr::Kind::Reg && v->lhs->reg == rv::SP &&
+        v->rhs && v->rhs->kind == Expr::Kind::Imm) {
+        c = v->rhs->imm;
+        return true;
+    }
+    if (v->rhs && v->rhs->kind == Expr::Kind::Reg && v->rhs->reg == rv::SP &&
+        v->lhs && v->lhs->kind == Expr::Kind::Imm) {
+        c = v->lhs->imm;
+        return true;
+    }
+    return false;
+}
+
+// True when addr is sp-based; yields the offset relative to the entry sp.
+bool spOffsetOf(const ExprPtr& addr, int64_t delta, int64_t& offset) {
+    if (!addr) return false;
+    if (addr->kind == Expr::Kind::Reg && addr->reg == rv::SP) {
+        offset = delta;
+        return true;
+    }
+    int64_t c;
+    if (spAdjustOf(addr, c)) {
+        offset = delta + c;
+        return true;
+    }
+    return false;
+}
+
+// True when addr is `fpReg` or `fpReg ± imm` where fpReg is a proven
+// frame-pointer alias holding entry_sp + fpOff; yields the entry-relative
+// offset (fpOff + imm). Only single-level reg+imm shapes match — deeper
+// arithmetic stays on the raw deref form.
+bool fpOffsetOf(const ExprPtr& addr, uint32_t fpReg, int64_t fpOff,
+                int64_t& offset) {
+    if (!addr) return false;
+    if (addr->kind == Expr::Kind::Reg && addr->reg == fpReg) {
+        offset = fpOff;
+        return true;
+    }
+    if (addr->kind != Expr::Kind::Bin) return false;
+    const auto isFp = [&](const ExprPtr& e) {
+        return e && e->kind == Expr::Kind::Reg && e->reg == fpReg;
+    };
+    const auto isImm = [&](const ExprPtr& e, int64_t& v) {
+        if (!e || e->kind != Expr::Kind::Imm) return false;
+        v = e->imm;
+        return true;
+    };
+    int64_t k;
+    if (addr->binOp == BinOp::Add) {
+        if (isFp(addr->lhs) && isImm(addr->rhs, k)) {
+            offset = fpOff + k;
+            return true;
+        }
+        if (isFp(addr->rhs) && isImm(addr->lhs, k)) {
+            offset = fpOff + k;
+            return true;
+        }
+    } else if (addr->binOp == BinOp::Sub && isFp(addr->lhs) &&
+               isImm(addr->rhs, k)) {
+        offset = fpOff - k;
+        return true;
+    }
+    return false;
+}
+
+
+// Extract (case count, whether cond-true means in-range) from a bounds check
+// on `idx`. Handles unsigned comparisons and Eq/Ne-against-0 / LogNot wrappers.
+bool parseSwitchBound(const ExprPtr& cond, const ExprPtr& idx, int64_t& count, bool& trueInRange) {
+    if (!cond) return false;
+    if (cond->kind == Expr::Kind::Un && cond->unOp == UnOp::LogNot) {
+        if (!parseSwitchBound(cond->lhs, idx, count, trueInRange)) return false;
+        trueInRange = !trueInRange;
+        return true;
+    }
+    if (cond->kind == Expr::Kind::Bin &&
+        (cond->binOp == BinOp::Eq || cond->binOp == BinOp::Ne) &&
+        cond->rhs && cond->rhs->kind == Expr::Kind::Imm && cond->rhs->imm == 0) {
+        if (!parseSwitchBound(cond->lhs, idx, count, trueInRange)) return false;
+        if (cond->binOp == BinOp::Eq) trueInRange = !trueInRange;
+        return true;
+    }
+    if (cond->kind == Expr::Kind::Bin && cond->rhs && cond->rhs->kind == Expr::Kind::Imm &&
+        sameExpr(cond->lhs, idx)) {
+        const int64_t n = cond->rhs->imm;
+        switch (cond->binOp) {
+            case BinOp::LtU: count = n; trueInRange = true; return true;
+            case BinOp::LeU: count = n + 1; trueInRange = true; return true;
+            case BinOp::GeU: count = n; trueInRange = false; return true;
+            case BinOp::GtU: count = n + 1; trueInRange = false; return true;
+            default: return false;
+        }
+    }
+    return false;
+}
+
+// Split `idx` into `value + delta` (mod 2^32) when it is an affine +1 form
+// (`x - k`, `x + k`, `k + x`). Table slot i then corresponds to switch value
+// i - delta, so offset/ranged cases keep their original labels. Non-affine or
+// negative-coefficient forms keep idx as the value with delta 0.
+void splitSwitchIndex(const ExprPtr& idx, ExprPtr& value, int64_t& delta) {
+    value = idx;
+    delta = 0;
+    if (!idx || idx->kind != Expr::Kind::Bin) return;
+    const auto immOf = [](const ExprPtr& e) -> const Expr* {
+        return e && e->kind == Expr::Kind::Imm ? e.get() : nullptr;
+    };
+    if (idx->binOp == BinOp::Add) {
+        if (const Expr* r = immOf(idx->rhs)) {
+            value = idx->lhs;
+            delta = r->imm;
+        } else if (const Expr* l = immOf(idx->lhs)) {
+            value = idx->rhs;
+            delta = l->imm;
+        }
+    } else if (idx->binOp == BinOp::Sub) {
+        if (const Expr* r = immOf(idx->rhs)) {
+            value = idx->lhs;
+            delta = -r->imm;
+        }
+    }
+}
+
+// `e` is printed at a dispatch terminator but its value was computed
+// earlier; printing it is only safe when nothing in the window can change
+// it. Requires a pure expr (no Load observing intervening stores), no
+// leaf register assigned inside the window (the window includes the def
+// statement itself so self-referential defs like `t = t & 3` are caught),
+// and no Call/Syscall clobbering a caller-saved leaf. winB==nullptr checks
+// only winA[aBegin..end].
+bool switchIndexFresh(const ExprPtr& e, const std::vector<Stmt>& winA,
+                      size_t aBegin, const std::vector<Stmt>* winB,
+                      size_t bBegin) {
+    if (!e || !isPure(e)) return false;
+    std::unordered_set<uint32_t> leaves;
+    collectReads(e, leaves);
+    if (leaves.empty()) return true;
+    const auto bad = [&leaves](const std::vector<Stmt>& w, size_t b) {
+        for (size_t i = b; i < w.size(); ++i) {
+            const Stmt& s = w[i];
+            if (s.kind == StmtKind::Assign && leaves.count(s.dst)) return true;
+            if (s.kind != StmtKind::Call && s.kind != StmtKind::Syscall)
+                continue;
+            for (uint32_t r : leaves)
+                if (isCallerSaved(r)) return true;
+        }
+        return false;
+    };
+    return !bad(winA, aBegin) && (!winB || !bad(*winB, bBegin));
+}
+
+
+// ---------------------------------------------------------------------------
+// Switch recovery helpers: table classification, guard-chain bounds, and the
+// shared commit path used by every recovery attempt.
+// ---------------------------------------------------------------------------
+
+
+// Everything recoverSwitches needs once the indirect-jump target has been
+// classified as a word-indexed jump-table load.
+
+// Matches `Imm base + idx*4` (either operand order; a Mul-by-4 is accepted
+// for hand-built IR even though makeBin canonicalizes it to <<2).
+bool matchTableAddr(const ExprPtr& addr, uint32_t& base, ExprPtr& idx) {
+    if (!addr || addr->kind != Expr::Kind::Bin || addr->binOp != BinOp::Add)
+        return false;
+    ExprPtr baseE, scaled;
+    if (addr->lhs && addr->lhs->kind == Expr::Kind::Imm) {
+        baseE = addr->lhs;
+        scaled = addr->rhs;
+    } else if (addr->rhs && addr->rhs->kind == Expr::Kind::Imm) {
+        baseE = addr->rhs;
+        scaled = addr->lhs;
+    } else {
+        return false;
+    }
+    if (!scaled || scaled->kind != Expr::Kind::Bin) return false;
+    ExprPtr index;
+    if (scaled->binOp == BinOp::Shl) {
+        if (!scaled->rhs || scaled->rhs->kind != Expr::Kind::Imm ||
+            scaled->rhs->imm != 2)
+            return false;
+        index = scaled->lhs;
+    } else if (scaled->binOp == BinOp::Mul) {
+        const bool rhsImm = scaled->rhs && scaled->rhs->kind == Expr::Kind::Imm &&
+                            scaled->rhs->imm == 4;
+        const bool lhsImm = scaled->lhs && scaled->lhs->kind == Expr::Kind::Imm &&
+                            scaled->lhs->imm == 4;
+        if (!rhsImm && !lhsImm) return false;
+        index = rhsImm ? scaled->lhs : scaled->rhs;
+    } else {
+        return false;
+    }
+    if (!index) return false;
+    base = static_cast<uint32_t>(baseE->imm);
+    idx = index;
+    return true;
+}
+
+// Classifies a resolved indirect-jump target: absolute table load
+// (`*(base + idx*4)`), PIC/offset table (`anchor + *(base + idx*4)`), or
+// neither (tableless affine dispatch is handled by tryAffineSwitch).
+bool classifyTableTarget(const ExprPtr& target, TableDispatch& td) {
+    if (!target) return false;
+    if (target->kind == Expr::Kind::Load) {
+        if (target->width != 4 || target->fpSize) return false;
+        if (!matchTableAddr(target->lhs, td.base, td.idx)) return false;
+        td.offsetTable = false;
+        return true;
+    }
+    if (target->kind == Expr::Kind::Bin && target->binOp == BinOp::Add) {
+        const ExprPtr* immE = nullptr;
+        const ExprPtr* loadE = nullptr;
+        if (target->lhs && target->lhs->kind == Expr::Kind::Imm) {
+            immE = &target->lhs;
+            loadE = &target->rhs;
+        } else if (target->rhs && target->rhs->kind == Expr::Kind::Imm) {
+            immE = &target->rhs;
+            loadE = &target->lhs;
+        }
+        if (!immE || !loadE || !*loadE) return false;
+        const ExprPtr& load = *loadE;
+        if (load->kind != Expr::Kind::Load || load->width != 4 || load->fpSize)
+            return false;
+        if (!matchTableAddr(load->lhs, td.base, td.idx)) return false;
+        td.offsetTable = true;
+        td.anchor = static_cast<uint32_t>((*immE)->imm);
+        return true;
+    }
+    return false;
+}
+
+// Comparison ops with the immediate moved to the right-hand side.
+// (Distinct from the path-facts helpers above: these also cover the
+// unsigned comparisons.)
+BinOp boundSwapCmp(BinOp op) {
+    switch (op) {
+        case BinOp::Lt:  return BinOp::Gt;
+        case BinOp::Le:  return BinOp::Ge;
+        case BinOp::Gt:  return BinOp::Lt;
+        case BinOp::Ge:  return BinOp::Le;
+        case BinOp::LtU: return BinOp::GtU;
+        case BinOp::LeU: return BinOp::GeU;
+        case BinOp::GtU: return BinOp::LtU;
+        case BinOp::GeU: return BinOp::LeU;
+        default: return op;
+    }
+}
+
+// Comparison that holds when the original condition is false.
+BinOp boundNegateCmp(BinOp op) {
+    switch (op) {
+        case BinOp::Lt:  return BinOp::Ge;
+        case BinOp::Le:  return BinOp::Gt;
+        case BinOp::Gt:  return BinOp::Le;
+        case BinOp::Ge:  return BinOp::Lt;
+        case BinOp::LtU: return BinOp::GeU;
+        case BinOp::LeU: return BinOp::GtU;
+        case BinOp::GtU: return BinOp::LeU;
+        case BinOp::GeU: return BinOp::LtU;
+        default: return op;
+    }
+}
+
+// Which proven-range space a guard comparison constrains.
+
+// A single comparison extracted from a guard condition. `point` marks an
+// exact `expr == imm` equality; otherwise `op`/`imm` is an inclusive range
+// bound with the polarity of `cond == truth` already applied.
+
+bool isIntCompare(BinOp op) {
+    switch (op) {
+        case BinOp::Lt: case BinOp::Le: case BinOp::Gt: case BinOp::Ge:
+        case BinOp::LtU: case BinOp::LeU: case BinOp::GtU: case BinOp::GeU:
+        case BinOp::Eq: case BinOp::Ne:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Extracts the range constraints on the switch index proven when `cond`
+// evaluates to `truth`. Handles `!`, `&&` (truth side only), `||` (false
+// side only), `==/!= 0` unwrapping, and `x == k` point constraints.
+// `idxRaw` is the syntactic table index, `indexExpr` its reg-resolved form,
+// and `value`/`delta` come from splitSwitchIndex — comparisons may bind to
+// either space. Returns false on any unsupported shape.
+bool collectBounds(const ExprPtr& cond, bool truth, const ExprPtr& idxRaw,
+                   const ExprPtr& indexExpr, const ExprPtr& value,
+                   std::vector<RawBound>& out) {
+    if (!cond) return false;
+    if (cond->kind == Expr::Kind::Un && cond->unOp == UnOp::LogNot)
+        return collectBounds(cond->lhs, !truth, idxRaw, indexExpr, value, out);
+    if (cond->kind != Expr::Kind::Bin) return false;
+    const BinOp op = cond->binOp;
+    if (op == BinOp::And) {
+        if (!truth) return false;  // !(a && b) is a disjunction: not splittable
+        return collectBounds(cond->lhs, true, idxRaw, indexExpr, value, out) &&
+               collectBounds(cond->rhs, true, idxRaw, indexExpr, value, out);
+    }
+    if (op == BinOp::Or) {
+        if (truth) return false;  // a || b being true is a disjunction
+        return collectBounds(cond->lhs, false, idxRaw, indexExpr, value, out) &&
+               collectBounds(cond->rhs, false, idxRaw, indexExpr, value, out);
+    }
+    // `(cmp) == 0` / `(cmp) != 0` wrappers around a comparison.
+    if ((op == BinOp::Eq || op == BinOp::Ne) &&
+        ((cond->rhs && cond->rhs->kind == Expr::Kind::Imm && cond->rhs->imm == 0) ||
+         (cond->lhs && cond->lhs->kind == Expr::Kind::Imm && cond->lhs->imm == 0))) {
+        const ExprPtr& inner =
+            (cond->rhs && cond->rhs->kind == Expr::Kind::Imm && cond->rhs->imm == 0)
+                ? cond->lhs
+                : cond->rhs;
+        // cond == truth  <=>  inner == (op == Ne ? truth : !truth)
+        return collectBounds(inner, op == BinOp::Ne ? truth : !truth,
+                             idxRaw, indexExpr, value, out);
+    }
+    if (!isIntCompare(op)) return false;
+
+    // Normal form: expression on the left, immediate on the right.
+    const ExprPtr* valSide = nullptr;
+    int64_t k = 0;
+    BinOp cop = op;
+    if (cond->rhs && cond->rhs->kind == Expr::Kind::Imm) {
+        valSide = &cond->lhs;
+        k = cond->rhs->imm;
+    } else if (cond->lhs && cond->lhs->kind == Expr::Kind::Imm) {
+        valSide = &cond->rhs;
+        k = cond->lhs->imm;
+        cop = boundSwapCmp(op);
+    } else {
+        return false;
+    }
+    if (!*valSide) return false;
+
+    // Pick the proven-range space. `value` is checked first: when delta == 0
+    // it is structurally identical to the index and the value space accepts
+    // signed comparisons the raw-index space rejects.
+    BoundSpace space;
+    if (sameExpr(*valSide, value)) {
+        space = BoundSpace::kValue;
+    } else if (sameExpr(*valSide, idxRaw) || sameExpr(*valSide, indexExpr)) {
+        space = BoundSpace::kIndex;
+    } else {
+        return false;
+    }
+
+    if (cop == BinOp::Eq || cop == BinOp::Ne) {
+        // Only equality yields a usable point; disequality cannot bound.
+        const bool equal = (cop == BinOp::Eq) == truth;
+        if (!equal) return false;
+        out.push_back({space, BinOp::Eq, k, true});
+        return true;
+    }
+    if (!truth) cop = boundNegateCmp(cop);
+    out.push_back({space, cop, k, false});
+    return true;
+}
+
+// Folds the raw bounds of one guard chain into an inclusive index interval
+// [idxLo, idxHi]. Value-space intervals map through `delta` and must not
+// wrap; index-space intervals are unsigned only (signed compares on the raw
+// index can be non-contiguous once interpreted as uint32). Returns false
+// when the proven range cannot be represented.
+bool boundsToIndexRange(const std::vector<RawBound>& bounds, int64_t delta,
+                        int64_t& idxLo, int64_t& idxHi) {
+    idxLo = 0;
+    idxHi = 0xFFFFFFFFll;
+    bool iSet = false;
+    int64_t ilo = 0, ihi = 0xFFFFFFFFll;
+    bool vSet = false, vSigned = false, vInit = false;
+    int64_t vlo = 0, vhi = 0;
+    for (const RawBound& b : bounds) {
+        if (b.space == BoundSpace::kIndex) {
+            iSet = true;
+            if (b.point) {
+                const int64_t p = static_cast<int64_t>(static_cast<uint32_t>(b.imm));
+                ilo = std::max(ilo, p);
+                ihi = std::min(ihi, p);
+            } else {
+                const int64_t ku = static_cast<int64_t>(static_cast<uint32_t>(b.imm));
+                switch (b.op) {
+                    case BinOp::LtU: ihi = std::min(ihi, ku - 1); break;
+                    case BinOp::LeU: ihi = std::min(ihi, ku); break;
+                    case BinOp::GtU: ilo = std::max(ilo, ku + 1); break;
+                    case BinOp::GeU: ilo = std::max(ilo, ku); break;
+                    default: return false;  // signed compare on raw index
+                }
+            }
+            continue;
+        }
+        // kValue
+        if (b.point) {
+            // value == k  =>  idx = wrap32(k + delta): an exact point.
+            const int64_t p = static_cast<int64_t>(static_cast<uint32_t>(
+                static_cast<int64_t>(static_cast<uint32_t>(b.imm)) + delta));
+            idxLo = std::max(idxLo, p);
+            idxHi = std::min(idxHi, p);
+            continue;
+        }
+        const bool sgn = (b.op == BinOp::Lt || b.op == BinOp::Le ||
+                          b.op == BinOp::Gt || b.op == BinOp::Ge);
+        const bool uns = (b.op == BinOp::LtU || b.op == BinOp::LeU ||
+                          b.op == BinOp::GtU || b.op == BinOp::GeU);
+        if (!sgn && !uns) return false;
+        if (!vInit) {
+            vInit = true;
+            vSet = true;
+            vSigned = sgn;
+            vlo = sgn ? -2147483648ll : 0;
+            vhi = sgn ? 2147483647ll : 0xFFFFFFFFll;
+        } else if (vSigned != sgn) {
+            return false;  // cannot mix signed and unsigned domains
+        }
+        const int64_t k = sgn ? static_cast<int64_t>(static_cast<int32_t>(b.imm))
+                              : static_cast<int64_t>(static_cast<uint32_t>(b.imm));
+        switch (b.op) {
+            case BinOp::Lt: case BinOp::LtU: vhi = std::min(vhi, k - 1); break;
+            case BinOp::Le: case BinOp::LeU: vhi = std::min(vhi, k); break;
+            case BinOp::Gt: case BinOp::GtU: vlo = std::max(vlo, k + 1); break;
+            case BinOp::Ge: case BinOp::GeU: vlo = std::max(vlo, k); break;
+            default: return false;
+        }
+    }
+    if (iSet) {
+        idxLo = std::max(idxLo, ilo);
+        idxHi = std::min(idxHi, ihi);
+    }
+    if (vSet) {
+        // The whole proven value interval must map to idx without wrapping
+        // or the covered index set is not contiguous.
+        if (vlo + delta < 0 || vhi + delta > 0xFFFFFFFFll) return false;
+        idxLo = std::max(idxLo, vlo + delta);
+        idxHi = std::min(idxHi, vhi + delta);
+    }
+    return idxLo <= idxHi;
+}
+
+// Result of resolving a possibly-register table index through same-block
+// (or guard-block) assigns: `expr` is the pre-split index expression, and
+// (seg, stmt) locate the assign that produced it for freshness checks.
+
+// Resolves `idxRaw` when it is a bare register: scans `order` (innermost
+// block first) for the last assign to that register and returns its value.
+ResolvedIndex resolveSwitchIndex(const ExprPtr& idxRaw,
+                               const std::vector<const std::vector<Stmt>*>& order) {
+    ResolvedIndex r;
+    r.expr = idxRaw;
+    if (!idxRaw || idxRaw->kind != Expr::Kind::Reg) return r;
+    for (size_t s = 0; s < order.size(); ++s) {
+        const auto& w = *order[s];
+        ExprPtr val;
+        size_t last = 0;
+        bool found = false;
+        for (size_t i = 0; i < w.size(); ++i) {
+            if (w[i].kind == StmtKind::Assign && w[i].dst == idxRaw->reg) {
+                found = true;
+                last = i;
+                val = w[i].value;
+            }
+        }
+        if (found) {
+            r.expr = val;
+            r.seg = static_cast<int>(s);
+            r.stmt = last;
+            return r;
+        }
+    }
+    return r;
+}
+
+// One link in a proven guard chain feeding a jump-table dispatch.
+
+// Walks backwards from the dispatch block through CondJump predecessors
+// that all share one "other" (default-side) successor, collecting the guard
+// chain outermost-first. Every collected guard must have exactly the
+// previous guard (or, for the innermost, nothing else) as predecessor so
+// the proven bounds actually dominate the dispatch. Returns false when no
+// guard exists or the structure is ambiguous.
+bool collectGuardChain(Function& fn, BasicBlock& dispatch,
+                       const std::unordered_map<uint32_t, int>& blockAt,
+                       std::vector<GuardStep>& guards, uint32_t& defaultAddr) {
+    std::unordered_map<uint32_t, BasicBlock*> byStart;
+    for (auto& b : fn.blocks) byStart[b.start] = &b;
+
+    struct PredEdge { uint32_t from; };
+    std::unordered_map<uint32_t, std::vector<PredEdge>> preds;
+    auto addPred = [&](uint32_t to, uint32_t from) {
+        if (blockAt.count(to)) preds[to].push_back({from});
+    };
+    for (const auto& p : fn.blocks) {
+        switch (p.term.kind) {
+            case TermKind::CondJump:
+                addPred(p.term.target, p.start);
+                addPred(p.term.fallthrough, p.start);
+                break;
+            case TermKind::Jump:
+                addPred(p.term.target, p.start);
+                break;
+            case TermKind::Fall:
+                addPred(p.end, p.start);
+                break;
+            case TermKind::IndirectJump:
+                if (p.term.isSwitch)
+                    for (int s : p.succ)
+                        if (s >= 0 && s < static_cast<int>(fn.blocks.size()))
+                            addPred(fn.blocks[s].start, p.start);
+                break;
+            default:
+                break;
+        }
+    }
+
+    uint32_t current = dispatch.start;
+    uint32_t def = 0;
+    std::vector<GuardStep> rev;  // collected innermost-first
+    for (int step = 0; step < 4; ++step) {
+        const auto it = preds.find(current);
+        if (it == preds.end()) break;
+        BasicBlock* g = nullptr;
+        bool taken = false;
+        uint32_t other = 0;
+        int nCand = 0;
+        for (const auto& e : it->second) {
+            const auto bi = byStart.find(e.from);
+            if (bi == byStart.end()) continue;
+            BasicBlock* p = bi->second;
+            if (p->term.kind != TermKind::CondJump) continue;
+            const bool toT = p->term.target == current;
+            const bool toF = p->term.fallthrough == current;
+            if (!toT && !toF) continue;
+            ++nCand;
+            g = p;
+            taken = toT;
+            other = toT ? p->term.fallthrough : p->term.target;
+        }
+        if (nCand != 1 || !g) break;      // 0 or ambiguous: chain ends
+        if (other == current) break;      // degenerate: both edges continue
+        if (def == 0) {
+            def = other;
+        } else if (other != def) {
+            break;                        // unrelated predecessor: chain ends
+        }
+        rev.push_back({g, taken, other});
+        current = g->start;
+    }
+    if (rev.empty() || def == 0 || !blockAt.count(def) || def == dispatch.start)
+        return false;
+    for (const auto& s : rev)
+        if (s.block->start == def) return false;
+
+    guards.assign(rev.rbegin(), rev.rend());  // outermost-first
+    defaultAddr = def;
+
+    // Structural validation: the dispatch block's only predecessor must be
+    // the innermost guard, and each inner guard's only predecessor must be
+    // the previous (outer) guard — otherwise some path reaches the dispatch
+    // without passing every bound.
+    auto solePred = [&](uint32_t start, uint32_t expectFrom) {
+        const auto it = preds.find(start);
+        return it != preds.end() && it->second.size() == 1 &&
+               it->second[0].from == expectFrom;
+    };
+    {
+        const auto it = preds.find(dispatch.start);
+        if (it == preds.end() || it->second.size() != 1 ||
+            it->second[0].from != guards.back().block->start)
+            return false;
+    }
+    for (size_t i = 1; i < guards.size(); ++i)
+        if (!solePred(guards[i].block->start, guards[i - 1].block->start))
+            return false;
+    return true;
+}
+
+
+
+// ---------------------------------------------------------------------------
+// Per-register type recovery (M7)
+// ---------------------------------------------------------------------------
+
+
+
+const char* scalarName(ScalarTy t) {
+    switch (t) {
+        case ScalarTy::I8: return "int8_t";
+        case ScalarTy::U8: return "uint8_t";
+        case ScalarTy::I16: return "int16_t";
+        case ScalarTy::U16: return "uint16_t";
+        case ScalarTy::I32: return "int32_t";
+        case ScalarTy::U32: return "uint32_t";
+        default: return "int32_t";
+    }
+}
+
+// What a definition's root expression contributes to the register's type.
+
+Cand classifyDef(const ExprPtr& v) {
+    Cand c;
+    if (!v) return c;
+    switch (v->kind) {
+        case Expr::Kind::Load:
+            if (v->width == 1) {
+                c.kind = CandKind::Narrow;
+                c.narrow = v->signExt ? ScalarTy::I8 : ScalarTy::U8;
+            } else if (v->width == 2) {
+                c.kind = CandKind::Narrow;
+                c.narrow = v->signExt ? ScalarTy::I16 : ScalarTy::U16;
+            }
+            return c;
+        case Expr::Kind::Imm:
+            c.kind = CandKind::Wild;
+            c.imm = v->imm;
+            c.hasImm = true;
+            return c;
+        case Expr::Kind::Reg:
+            if (v->reg != rv::X0) {
+                c.kind = CandKind::Copy;
+                c.copySrc = v->reg;
+            } else {
+                c.kind = CandKind::Wild;  // x0 reads as constant zero
+                c.imm = 0;
+                c.hasImm = true;
+            }
+            return c;
+        case Expr::Kind::Bin:
+            if (v->binOp == BinOp::DivU || v->binOp == BinOp::RemU ||
+                v->binOp == BinOp::Shr || v->binOp == BinOp::MulHU ||
+                v->binOp == BinOp::MulHSU) {
+                c.kind = CandKind::U32;
+            }
+            return c;
+        default:
+            return c;
+    }
+}
+
+// Interprocedural return types arrive as emitter type names; only the scalar
+// kinds participate (pointer returns collapse to int32_t at emission anyway).
+ScalarTy scalarTyFromName(const std::string& name) {
+    if (name == "int8_t") return ScalarTy::I8;
+    if (name == "uint8_t") return ScalarTy::U8;
+    if (name == "int16_t") return ScalarTy::I16;
+    if (name == "uint16_t") return ScalarTy::U16;
+    if (name == "uint32_t") return ScalarTy::U32;
+    return ScalarTy::I32;
+}
+
+Cand scalarTyToCand(ScalarTy s) {
+    Cand c;
+    if (s == ScalarTy::I8 || s == ScalarTy::U8 || s == ScalarTy::I16 ||
+        s == ScalarTy::U16) {
+        c.kind = CandKind::Narrow;
+        c.narrow = s;
+    } else if (s == ScalarTy::U32) {
+        c.kind = CandKind::U32;
+    }
+    return c;
+}
+
+bool immFits(ScalarTy t, int64_t v) {
+    switch (t) {
+        case ScalarTy::I8: return v >= -128 && v <= 127;
+        case ScalarTy::U8: return v >= 0 && v <= 255;
+        case ScalarTy::I16: return v >= -32768 && v <= 32767;
+        case ScalarTy::U16: return v >= 0 && v <= 65535;
+        default: return true;
+    }
+}
+
+
+// signedCtx marks operands of operations printed without unsigned casts
+// (signed compares, signed div/rem): a uint32_t-typed register there would
+// change C semantics, so it must be demoted to int32_t. unsignedCtx marks
+// operands of unsigned-semantic ops (divu/remu/srl/unsigned compares):
+// evidence that a def-less register may honestly be uint32_t. signedCastCtx
+// marks operands of self-casting but signed-interpreted ops (sar, mulh*):
+// the printer casts explicitly, but the register is still used signed.
+
+void scanExprUses(const ExprPtr& e, bool signedCtx,
+                  std::unordered_map<uint32_t, UseInfo>& uses,
+                  bool unsignedCtx, bool signedCastCtx) {
+    if (!e) return;
+    switch (e->kind) {
+        case Expr::Kind::Reg:
+            if (e->reg == rv::X0) return;
+            {
+                UseInfo& u = uses[e->reg];
+                u.other = true;
+                ++u.reads;
+                if (signedCtx) u.signedUse = true;
+                if (unsignedCtx) u.unsignedUse = true;
+                if (signedCastCtx) u.signedCastUse = true;
+            }
+            return;
+        case Expr::Kind::Bin: {
+            const BinOp op = e->binOp;
+            // FP binary ops: operands are FP values — signedness is
+            // meaningless and must not mark FP registers as int/pointer.
+            if (isFpBinOp(op)) {
+                scanExprUses(e->lhs, false, uses);
+                scanExprUses(e->rhs, false, uses);
+                return;
+            }
+            // Self-casting ops wrap their operands in explicit (u)int32_t
+            // casts (or are sign-insensitive), so operand signedness does not
+            // matter there; transparent ops propagate the parent's context.
+            bool selfCasting = false;
+            switch (op) {
+                case BinOp::DivU: case BinOp::RemU: case BinOp::Shr:
+                case BinOp::Sar: case BinOp::MulH: case BinOp::MulHU:
+                case BinOp::MulHSU:
+                case BinOp::LtU: case BinOp::LeU: case BinOp::GtU: case BinOp::GeU:
+                case BinOp::Eq: case BinOp::Ne:
+                    selfCasting = true;
+                    break;
+                default:
+                    break;
+            }
+            const bool signedSensitive = op == BinOp::Lt || op == BinOp::Le ||
+                                         op == BinOp::Gt || op == BinOp::Ge ||
+                                         op == BinOp::Div || op == BinOp::Rem;
+            const bool unsignedOp = op == BinOp::DivU || op == BinOp::RemU ||
+                                    op == BinOp::Shr || op == BinOp::LtU ||
+                                    op == BinOp::LeU || op == BinOp::GtU ||
+                                    op == BinOp::GeU;
+            const bool signedCastOp = op == BinOp::Sar || op == BinOp::MulH ||
+                                      op == BinOp::MulHU || op == BinOp::MulHSU;
+            const bool childSigned = selfCasting
+                ? false
+                : (signedCtx || signedSensitive);
+            // Unsigned-semantic ops mark their whole operand subtree;
+            // signed-sensitive and signed-self-cast ops reset the context.
+            const bool childUnsigned = unsignedOp ? true
+                : (signedSensitive || signedCastOp ? false : unsignedCtx);
+            // Signed-cast context propagates conservatively through every op:
+            // over-marking only keeps a register int32_t, never the reverse.
+            const bool childSignedCast = signedCastOp ? true : signedCastCtx;
+            scanExprUses(e->lhs, childSigned, uses, childUnsigned, childSignedCast);
+            scanExprUses(e->rhs, childSigned, uses, childUnsigned, childSignedCast);
+            return;
+        }
+        case Expr::Kind::Un:
+            // FP unary ops: the operand's signedness is meaningless for FP
+            // sources; int-source ops (fmv.w.x, fcvt.s.w) are raw bit moves.
+            if (isFpUnOp(e->unOp)) {
+                scanExprUses(e->lhs, false, uses);
+                return;
+            }
+            scanExprUses(e->lhs, signedCtx, uses, unsignedCtx, signedCastCtx);
+            return;
+        case Expr::Kind::Select:
+            // The condition is a boolean use (sign-insensitive); the arms
+            // inherit the surrounding signedness context.
+            scanExprUses(e->lhs, false, uses);
+            scanExprUses(e->rhs, signedCtx, uses, unsignedCtx, signedCastCtx);
+            scanExprUses(e->selElse, signedCtx, uses, unsignedCtx, signedCastCtx);
+            return;
+        case Expr::Kind::Fma:
+            // All three operands are FP values; mark them sign-insensitive.
+            scanExprUses(e->lhs, false, uses);
+            scanExprUses(e->rhs, false, uses);
+            scanExprUses(e->selElse, false, uses);
+            return;
+        case Expr::Kind::Load:
+            // The address subtree is an address use, not a value use; the
+            // loaded value participates in the parent's signedness context.
+            scanAddrRoot(e->lhs, uses, static_cast<int>(e->width));
+            return;
+        default:
+            return;
+    }
+}
+
+// Address-context scan for a load/store address expression. Returns true
+// only when every node has an emitter-supported offset shape (Reg, Imm,
+// Add/Sub-by-Imm, *scale or <<k index terms); registers forming the single
+// base are collected in `bases`, and registers inside index terms are
+// ordinary integer uses. Any other node makes the whole address unclean so
+// its base registers fall back to integer uses — matching the emitter, which
+// only renders these shapes as byte arithmetic on a char* base.
+bool scanAddrExpr(const ExprPtr& e, std::vector<uint32_t>& bases,
+                  std::unordered_map<uint32_t, UseInfo>& uses, int width,
+                  int depth) {
+    if (!e || depth > 16) {
+        scanExprUses(e, false, uses);
+        return false;
+    }
+    switch (e->kind) {
+        case Expr::Kind::Reg:
+            if (e->reg != rv::X0) bases.push_back(e->reg);
+            return true;
+        case Expr::Kind::Imm:
+            return true;
+        case Expr::Kind::Bin: {
+            const BinOp op = e->binOp;
+            if (op == BinOp::Add) {
+                // `p + i` indexed form at byte granularity: two bare
+                // registers where the left is the base (compilers emit
+                // base + index) and the right is a byte-offset index read
+                // covered by idxReads. Restricted to width-1 accesses:
+                // wider accesses cannot render a bare register index as
+                // element arithmetic, so `p + q` stays unclean there.
+                const bool lReg = width == 1 && e->lhs &&
+                                  e->lhs->kind == Expr::Kind::Reg &&
+                                  e->lhs->reg != rv::X0;
+                const bool rReg = e->rhs && e->rhs->kind == Expr::Kind::Reg &&
+                                  e->rhs->reg != rv::X0;
+                if (lReg && rReg) {
+                    bases.push_back(e->lhs->reg);
+                    scanExprUses(e->rhs, false, uses);
+                    ++uses[e->rhs->reg].idxReads;
+                    return true;
+                }
+                const bool a = scanAddrExpr(e->lhs, bases, uses, width, depth + 1);
+                const bool b = scanAddrExpr(e->rhs, bases, uses, width, depth + 1);
+                return a && b;
+            }
+            if (op == BinOp::Sub && e->rhs->kind == Expr::Kind::Imm)
+                return scanAddrExpr(e->lhs, bases, uses, width, depth + 1);
+            // Scaled-index terms: the non-immediate operand is an integer use.
+            if (op == BinOp::Mul &&
+                (e->lhs->kind == Expr::Kind::Imm || e->rhs->kind == Expr::Kind::Imm)) {
+                scanExprUses(e->lhs->kind == Expr::Kind::Imm ? e->rhs : e->lhs, false, uses);
+                return true;
+            }
+            if (op == BinOp::Shl && e->rhs->kind == Expr::Kind::Imm &&
+                e->rhs->imm >= 0 && e->rhs->imm <= 16) {
+                scanExprUses(e->lhs, false, uses);
+                return true;
+            }
+            scanExprUses(e, false, uses);
+            return false;
+        }
+        default:
+            scanExprUses(e, false, uses);
+            return false;
+    }
+}
+
+void scanAddrRoot(const ExprPtr& e, std::unordered_map<uint32_t, UseInfo>& uses,
+                  int width) {
+    std::vector<uint32_t> bases;
+    const bool clean = scanAddrExpr(e, bases, uses, width);
+    // Exactly one base-register occurrence makes a clean pointer offset;
+    // zero (pure constant) or several (p + q, p + p) are not pointer uses.
+    if (clean && bases.size() == 1) {
+        uses[bases[0]].addrExact = true;
+        if (width > 0 && width <= 5) uses[bases[0]].addrWidthMask |= 1u << width;
+    } else {
+        for (uint32_t r : bases) {
+            uses[r].other = true;
+            ++uses[r].reads;
+        }
+    }
+}
+
+void scanStmtUses(const Stmt& stmt, std::unordered_map<uint32_t, UseInfo>& uses) {
+    switch (stmt.kind) {
+        case StmtKind::Assign:
+            scanExprUses(stmt.value, false, uses);
+            break;
+        case StmtKind::Store:
+            scanAddrRoot(stmt.addr, uses, static_cast<int>(stmt.width));
+            scanExprUses(stmt.value, false, uses);
+            break;
+        case StmtKind::Call:
+            scanExprUses(stmt.callee, false, uses);
+            for (const auto& arg : stmt.args) scanExprUses(arg, false, uses);
+            break;
+        case StmtKind::Syscall:
+            break;
+    }
+}
+
+
+
+// Would renaming pseudo-register B onto A preserve semantics? Merging two
+// versions that interfere only through their own phi copies (the loop-carried
+// `a0_2 = a0_0` / `a0_0 = a0_2 + x` shadows) is safe iff the single merged
+// cell always holds the value each read expects. PairState records what the
+// merged cell provably holds at a program point: Eq (A and B agree), A (holds
+// A's value), B (holds B's value), or Unk. A read of A is safe under A|Eq, a
+// read of B under B|Eq; joins keep a state only when every predecessor agrees
+// (Eq absorbs into the concrete state since it satisfies both reads).
+
+PairState pairMeet(PairState x, PairState y) {
+    if (x == y) return x;
+    if (x == PairState::Unk || y == PairState::Unk) return PairState::Unk;
+    if (x == PairState::Eq) return y;
+    if (y == PairState::Eq) return x;
+    return PairState::Unk;  // A vs B: the cell cannot hold both values
+}
+
+bool pseudoPairMergeSafe(const Function& fn, uint32_t A, uint32_t B) {
+    const int n = static_cast<int>(fn.blocks.size());
+    if (n == 0) return false;
+    std::vector<std::vector<int>> pred(n);
+    for (int b = 0; b < n; ++b)
+        for (int s : fn.blocks[b].succ)
+            if (s >= 0 && s < n) pred[s].push_back(b);
+
+    // Defs only: Assign is the sole pseudo-register definition. A cross copy
+    // (`A = B` / `B = A`) re-establishes equality; any other def of exactly
+    // one member leaves the cell holding that member's value.
+    auto transfer = [&](const Stmt& s, PairState st) -> PairState {
+        if (s.kind != StmtKind::Assign) return st;
+        const bool dA = s.dst == A, dB = s.dst == B;
+        if (!dA && !dB) return st;
+        if (s.value && s.value->kind == Expr::Kind::Reg &&
+            ((dA && s.value->reg == B) || (dB && s.value->reg == A)))
+            return PairState::Eq;
+        return dA ? PairState::A : PairState::B;
+    };
+    auto blockOut = [&](int b, PairState in) {
+        PairState st = in;
+        for (const auto& s : fn.blocks[b].stmts) st = transfer(s, st);
+        return st;
+    };
+    auto blockIn = [&](int b, const std::vector<PairState>& out) {
+        if (pred[b].empty()) return PairState::Unk;
+        PairState m = PairState::Eq;
+        for (int p : pred[b]) m = pairMeet(m, out[p]);
+        return m;
+    };
+
+    // Greatest-fixpoint over the four-state lattice (Eq is top). The
+    // transfer is non-monotone (Unk -> A/B), so chaotic iteration may not
+    // converge; an unconverged sweep leaves in[]/out[] mutually inconsistent
+    // and the verification below could bless an unsound merge — bail out.
+    std::vector<PairState> in(n, PairState::Unk), out(n, PairState::Eq);
+    bool converged = false;
+    for (int it = 0; it < 64; ++it) {
+        bool ch = false;
+        for (int b = 0; b < n; ++b) {
+            const PairState i = blockIn(b, out);
+            const PairState o = blockOut(b, i);
+            if (i != in[b] || o != out[b]) {
+                in[b] = i;
+                out[b] = o;
+                ch = true;
+            }
+        }
+        if (!ch) { converged = true; break; }
+    }
+    if (!converged) return false;
+
+    // Verify every read of A or B observes the value the merged cell holds.
+    for (int b = 0; b < n; ++b) {
+        PairState st = in[b];
+        auto readsOk = [&](const std::unordered_set<uint32_t>& rs) {
+            if (rs.count(A) && st != PairState::A && st != PairState::Eq)
+                return false;
+            if (rs.count(B) && st != PairState::B && st != PairState::Eq)
+                return false;
+            return true;
+        };
+        for (const auto& s : fn.blocks[b].stmts) {
+            // `X = X` self-assigns observe their own cell — always safe, and
+            // they must not poison the state (they are no-ops either way).
+            const bool selfCopy = s.kind == StmtKind::Assign && s.value &&
+                s.value->kind == Expr::Kind::Reg && s.value->reg == s.dst;
+            if (!selfCopy) {
+                std::unordered_set<uint32_t> rs;
+                collectStmtReads(s, rs);
+                if (!readsOk(rs)) return false;
+            }
+            st = transfer(s, st);
+        }
+        const Terminator& t = fn.blocks[b].term;
+        std::unordered_set<uint32_t> rs;
+        for (const ExprPtr& e : {t.cond, t.targetExpr, t.retVal, t.switchIndex})
+            if (e) collectReads(e, rs);
+        for (const auto& a : t.tailArgs) collectReads(a, rs);
+        if (!readsOk(rs)) return false;
+    }
+    return true;
+}
+
+
+
+// Loads from read-only data sections observe bytes that cannot change, so a
+// word load at a constant address folds to the file contents. Narrow loads
+// stay symbolic: byte accesses usually index strings or packed fields where
+// `*(uint8_t *)(&name)` is more informative than a bare number.
+ExprPtr foldConstDataLoad(const ExprPtr& e, const ElfFile& elf, int depth,
+                          ObjectAccessWidths* widths) {
+    if (!e || depth > 16) return e;
+    switch (e->kind) {
+        case Expr::Kind::Bin:
+            return Expr::makeBin(e->binOp, foldConstDataLoad(e->lhs, elf, depth + 1, widths),
+                                 foldConstDataLoad(e->rhs, elf, depth + 1, widths));
+        case Expr::Kind::Un:
+            return Expr::makeUn(e->unOp, foldConstDataLoad(e->lhs, elf, depth + 1, widths));
+        case Expr::Kind::Load: {
+            const ExprPtr addr = foldConstDataLoad(e->lhs, elf, depth + 1, widths);
+            // FP loads (flw/fld) fold to FImm bit patterns from rodata —
+            // this is how literal-pool constants reach FP registers.
+            if (e->fpSize && (e->fpSize == 4 || e->fpSize == 8) &&
+                addr->kind == Expr::Kind::Imm &&
+                addr->imm >= 0 && addr->imm <= 0xffffffffLL &&
+                elf.isReadOnlyData(static_cast<uint32_t>(addr->imm), e->fpSize)) {
+                if (auto bytes = elf.view(static_cast<uint32_t>(addr->imm), e->fpSize)) {
+                    uint64_t v = 0;
+                    for (uint32_t i = 0; i < e->fpSize; ++i)
+                        v |= static_cast<uint64_t>((*bytes)[i]) << (8 * i);
+                    return Expr::makeFImm(static_cast<int64_t>(v), e->fpSize);
+                }
+            }
+            if (!e->fpSize &&
+                (e->width == 1 || e->width == 2 || e->width == 4) &&
+                addr->kind == Expr::Kind::Imm &&
+                addr->imm >= 0 && addr->imm <= 0xffffffffLL &&
+                elf.isReadOnlyData(static_cast<uint32_t>(addr->imm), e->width)) {
+                if (auto bytes = elf.view(static_cast<uint32_t>(addr->imm), e->width)) {
+                    // The fold erases the access; record its width and sign
+                    // so object typing can still see read-only-data loads.
+                    if (widths && elf.objectAt(static_cast<uint32_t>(addr->imm))) {
+                        auto& ai = (*widths)[static_cast<uint32_t>(addr->imm)];
+                        ai.widths.insert(e->width);
+                        ai.loadSignExt.insert(e->signExt);
+                    }
+                    uint32_t v = 0;
+                    for (uint32_t i = 0; i < e->width; ++i)
+                        v |= static_cast<uint32_t>((*bytes)[i]) << (8 * i);
+                    const uint32_t mask = e->width == 4 ? 0xffffffffu
+                                                        : ((1u << (e->width * 8)) - 1u);
+                    if (e->signExt && (v & (1u << (e->width * 8 - 1)))) v |= ~mask;
+                    return Expr::makeImm(static_cast<int32_t>(v));
+                }
+            }
+            return Expr::makeLoad(addr, e->width, e->signExt, e->fpSize);
+        }
+        default:
+            return e;
+    }
+}
+
+
+}  // namespace detail
+}  // namespace dc

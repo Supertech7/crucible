@@ -1,0 +1,287 @@
+#include "passes_internal.hpp"
+
+namespace dc {
+namespace detail {
+
+
+// CSE temporaries are pseudo-registers 0x1000+ (see regName); each is
+// defined immediately before the statement that reads it, so the temps
+// need no SSA version, liveness, or type-map entry of their own.
+
+// Replaces every occurrence of `target` in `e` with Reg(temp). Load
+// addresses are not descended into: their shape feeds the address printer
+// (a1[i], &name, byte arithmetic), so occurrences there must not be
+// rewritten — and are never counted either (see cseCollect/cseCount).
+ExprPtr cseReplace(const ExprPtr& e, const ExprPtr& target, uint32_t temp, int depth) {
+    if (!e || depth > 16) return e;
+    if (sameExpr(e, target)) return Expr::makeReg(temp);
+    switch (e->kind) {
+        case Expr::Kind::Bin:
+            return Expr::makeBin(e->binOp,
+                                 cseReplace(e->lhs, target, temp, depth + 1),
+                                 cseReplace(e->rhs, target, temp, depth + 1));
+        case Expr::Kind::Un:
+            return Expr::makeUn(e->unOp, cseReplace(e->lhs, target, temp, depth + 1));
+        case Expr::Kind::Select:
+            return Expr::makeSelect(cseReplace(e->lhs, target, temp, depth + 1),
+                                    cseReplace(e->rhs, target, temp, depth + 1),
+                                    cseReplace(e->selElse, target, temp, depth + 1));
+        case Expr::Kind::Fma:
+            return Expr::makeFma(e->fmaOp, e->width,
+                cseReplace(e->lhs, target, temp, depth + 1),
+                cseReplace(e->rhs, target, temp, depth + 1),
+                cseReplace(e->selElse, target, temp, depth + 1));
+        case Expr::Kind::Load:
+            return e;  // address untouched; the Load itself is impure anyway
+        default:
+            return e;
+    }
+}
+
+// Counts occurrences of `target` in `e`, again skipping load addresses.
+// A match cannot contain another match (a tree is never equal to a proper
+// subterm), so matched nodes need no descent.
+int cseCount(const ExprPtr& e, const ExprPtr& target, int depth) {
+    if (!e || depth > 16) return 0;
+    if (sameExpr(e, target)) return 1;
+    switch (e->kind) {
+        case Expr::Kind::Bin:
+            return cseCount(e->lhs, target, depth + 1) + cseCount(e->rhs, target, depth + 1);
+        case Expr::Kind::Un:
+            return cseCount(e->lhs, target, depth + 1);
+        case Expr::Kind::Select:
+        case Expr::Kind::Fma:
+            return cseCount(e->lhs, target, depth + 1) + cseCount(e->rhs, target, depth + 1) +
+                   cseCount(e->selElse, target, depth + 1);
+        default:
+            return 0;
+    }
+}
+
+// Collects every pure subtree worth extracting (cost >= CSE_MIN_COST),
+// descending through impure parents so e.g. `load + (a+b)` still yields
+// `(a+b)` but never anything inside a load address.
+void cseCollect(const ExprPtr& e, std::vector<ExprPtr>& out, int depth) {
+    if (!e || depth > 16) return;
+    if (e->kind == Expr::Kind::Load) return;
+    // FP-valued exprs are never candidates: CSE temps are pseudo-regs that
+    // type as int32_t, so `tmp = fadd(...)` would truncate the double.
+    // Int-valued FP ops (fcvt/fclass/compares) still qualify, and descent
+    // continues so int subexpressions (e.g. a Select condition) can CSE.
+    if (isPure(e) && exprCost(e) >= CSE_MIN_COST && !exprFpResult(e))
+        out.push_back(e);
+    switch (e->kind) {
+        case Expr::Kind::Bin:
+            cseCollect(e->lhs, out, depth + 1);
+            cseCollect(e->rhs, out, depth + 1);
+            break;
+        case Expr::Kind::Un:
+            cseCollect(e->lhs, out, depth + 1);
+            break;
+        case Expr::Kind::Select:
+        case Expr::Kind::Fma:
+            cseCollect(e->lhs, out, depth + 1);
+            cseCollect(e->rhs, out, depth + 1);
+            cseCollect(e->selElse, out, depth + 1);
+            break;
+        default:
+            break;
+    }
+}
+
+// Extracts repeated pure subexpressions inside one statement's value
+// positions into temporaries defined just before it. Largest candidates
+// win each round; every extraction strictly shrinks the forest, so the
+// loop terminates (CSE_MAX_ROUNDS is only a safety bound).
+void cseForest(std::vector<ExprPtr>& forest, std::vector<Stmt>& temps, uint32_t& nextTemp) {
+    for (int round = 0; round < CSE_MAX_ROUNDS; ++round) {
+        std::vector<ExprPtr> nodes;
+        for (const auto& e : forest) cseCollect(e, nodes);
+        if (nodes.empty()) return;
+
+        ExprPtr best;
+        int bestCost = CSE_MIN_COST - 1;
+        std::vector<ExprPtr> tried;
+        for (const auto& u : nodes) {
+            bool dup = false;
+            for (const auto& t : tried)
+                if (sameExpr(u, t)) { dup = true; break; }
+            if (dup) continue;
+            tried.push_back(u);
+            int total = 0;
+            for (const auto& e : forest) total += cseCount(e, u);
+            const int cost = exprCost(u);
+            if (total >= 2 && cost > bestCost) {
+                best = u;
+                bestCost = cost;
+            }
+        }
+        if (!best) return;
+
+        const uint32_t temp = CSE_REG_BASE + nextTemp++;
+        for (auto& e : forest) e = cseReplace(e, best, temp);
+        temps.push_back(Stmt::makeAssign(temp, best));
+    }
+}
+
+// ---- Cross-block CSE -----------------------------------------------------
+// A pure subexpression computed into a register stays available on every
+// path until that register or any register the expression reads is
+// redefined (calls/syscalls clobber caller-saved registers). Availability
+// is a must-analysis: a candidate is usable at a program point only when
+// every predecessor agrees on the same bound register.
+
+
+void xcseCollectForests(const Function& fn, std::vector<ExprPtr>& nodes) {
+    for (const auto& block : fn.blocks) {
+        for (const auto& stmt : block.stmts) {
+            switch (stmt.kind) {
+                case StmtKind::Assign:
+                    cseCollect(stmt.value, nodes);
+                    break;
+                case StmtKind::Store:
+                    cseCollect(stmt.value, nodes);  // addr keeps its shape
+                    break;
+                case StmtKind::Call:
+                    for (const auto& arg : stmt.args) cseCollect(arg, nodes);
+                    break;
+                default:
+                    break;
+            }
+        }
+        if (block.term.retVal) cseCollect(block.term.retVal, nodes);
+        if (block.term.cond) cseCollect(block.term.cond, nodes);
+    }
+}
+
+// Unique candidates occurring at least twice function-wide, best first.
+std::vector<ExprPtr> xcseCandidates(const Function& fn) {
+    std::vector<ExprPtr> nodes;
+    xcseCollectForests(fn, nodes);
+    std::vector<ExprPtr> uniq;
+    std::vector<int> counts;
+    for (const auto& e : nodes) {
+        size_t i = 0;
+        for (; i < uniq.size(); ++i)
+            if (sameExpr(uniq[i], e)) break;
+        if (i == uniq.size()) {
+            uniq.push_back(e);
+            counts.push_back(1);
+        } else {
+            ++counts[i];
+        }
+    }
+    std::vector<size_t> order(uniq.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return counts[a] * exprCost(uniq[a]) > counts[b] * exprCost(uniq[b]);
+    });
+    std::vector<ExprPtr> out;
+    for (size_t i : order) {
+        if (counts[i] < 2) break;
+        out.push_back(uniq[i]);
+        if (static_cast<int>(out.size()) >= XG_MAX_CANDIDATES) break;
+    }
+    return out;
+}
+
+
+void xcseKillReg(XcseAvail& avail, const std::vector<std::unordered_set<uint32_t>>& reads,
+                 uint32_t reg) {
+    for (size_t i = 0; i < avail.size(); ++i) {
+        if (avail[i] < 0) continue;
+        if (static_cast<uint32_t>(avail[i]) == reg || reads[i].count(reg)) avail[i] = -1;
+    }
+}
+
+void xcseKillClobbered(XcseAvail& avail,
+                       const std::vector<std::unordered_set<uint32_t>>& reads) {
+    for (uint32_t r = 0; r < 32; ++r)
+        if (isCallerSaved(r)) xcseKillReg(avail, reads, r);
+    for (uint32_t r = rv::F0; r <= rv::F31; ++r)
+        if (isCallerSaved(r)) xcseKillReg(avail, reads, r);
+}
+
+// Updates availability for one statement. `matchValue` is the statement's
+// value before rewriting: `dst = matchValue` binds a candidate to dst even
+// when the emitted value was rewritten to the already-available register.
+void xcseStep(const Stmt& stmt, const ExprPtr& matchValue, XcseAvail& avail,
+              const std::vector<ExprPtr>& cand,
+              const std::vector<std::unordered_set<uint32_t>>& reads) {
+    switch (stmt.kind) {
+        case StmtKind::Assign: {
+            if (stmt.dst != rv::X0) xcseKillReg(avail, reads, stmt.dst);
+            if (matchValue) {
+                for (size_t i = 0; i < cand.size(); ++i) {
+                    if (stmt.dst != rv::X0 && sameExpr(matchValue, cand[i]) &&
+                        !exprReadsReg(matchValue, stmt.dst)) {
+                        avail[i] = static_cast<int32_t>(stmt.dst);
+                        break;
+                    }
+                }
+            }
+            break;
+        }
+        case StmtKind::Call:
+            xcseKillClobbered(avail, reads);
+            break;
+        case StmtKind::Syscall:
+            // Match the clobber set used by type inference: a0-a7, t0-t6.
+            for (uint32_t r = rv::A0; r <= rv::A7; ++r) xcseKillReg(avail, reads, r);
+            for (uint32_t r = rv::T0; r <= rv::T6; ++r) xcseKillReg(avail, reads, r);
+            break;
+        default:
+            break;
+    }
+}
+
+XcseAvail xcseTransfer(const BasicBlock& block, const XcseAvail& in,
+                       const std::vector<ExprPtr>& cand,
+                       const std::vector<std::unordered_set<uint32_t>>& reads) {
+    XcseAvail out = in;
+    for (const auto& stmt : block.stmts) xcseStep(stmt, stmt.value, out, cand, reads);
+    return out;
+}
+
+ExprPtr xcseRewrite(const ExprPtr& e, const XcseAvail& avail,
+                    const std::vector<ExprPtr>& cand, int depth) {
+    if (!e || depth > 16) return e;
+    if (e->kind == Expr::Kind::Load) return e;  // addresses keep their shape
+    for (size_t i = 0; i < cand.size(); ++i) {
+        if (avail[i] >= 0 && sameExpr(e, cand[i])) return Expr::makeReg(static_cast<uint32_t>(avail[i]));
+    }
+    switch (e->kind) {
+        case Expr::Kind::Bin: {
+            ExprPtr l = xcseRewrite(e->lhs, avail, cand, depth + 1);
+            ExprPtr r = xcseRewrite(e->rhs, avail, cand, depth + 1);
+            if (l == e->lhs && r == e->rhs) return e;
+            return Expr::makeBin(e->binOp, l, r);
+        }
+        case Expr::Kind::Un: {
+            ExprPtr l = xcseRewrite(e->lhs, avail, cand, depth + 1);
+            if (l == e->lhs) return e;
+            return Expr::makeUn(e->unOp, l);
+        }
+        case Expr::Kind::Select: {
+            ExprPtr c = xcseRewrite(e->lhs, avail, cand, depth + 1);
+            ExprPtr t = xcseRewrite(e->rhs, avail, cand, depth + 1);
+            ExprPtr el = xcseRewrite(e->selElse, avail, cand, depth + 1);
+            if (c == e->lhs && t == e->rhs && el == e->selElse) return e;
+            return Expr::makeSelect(c, t, el);
+        }
+        case Expr::Kind::Fma: {
+            ExprPtr a = xcseRewrite(e->lhs, avail, cand, depth + 1);
+            ExprPtr b = xcseRewrite(e->rhs, avail, cand, depth + 1);
+            ExprPtr c = xcseRewrite(e->selElse, avail, cand, depth + 1);
+            if (a == e->lhs && b == e->rhs && c == e->selElse) return e;
+            return Expr::makeFma(e->fmaOp, e->width, a, b, c);
+        }
+        default:
+            return e;
+    }
+}
+
+
+
+}  // namespace detail
+}  // namespace dc

@@ -11,6 +11,22 @@ add_library(dc
     src/riscv.cpp
     src/cfg.cpp
     src/passes.cpp
+    src/passes/detail_ssa.cpp
+    src/passes/detail_facts.cpp
+    src/passes/detail_recovery.cpp
+    src/passes/detail_cse.cpp
+    src/passes/detail_eval.cpp
+    src/passes/detail_misc.cpp
+    src/passes/arith.cpp
+    src/passes/simplify.cpp
+    src/passes/frame.cpp
+    src/passes/switch.cpp
+    src/passes/type_inference.cpp
+    src/passes/ssa_versions.cpp
+    src/passes/emit_prep.cpp
+    src/passes/cse.cpp
+    src/passes/calls.cpp
+    src/passes/constseq.cpp
     src/emit.cpp
     src/dwarf.cpp
     src/ssa.cpp
