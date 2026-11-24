@@ -1,0 +1,50 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace dc {
+
+// Result of an in-process CLI invocation: the child-equivalent exit code
+// and merged stdout+stderr text (the spawn path merges 2>&1 the same way).
+struct CliCaptureResult {
+    int exitCode = -1;
+    std::string output;
+};
+
+// Optional fast path for tools/call: run the CLI pipeline in-process,
+// reusing cached session state. Returns nullopt when the call cannot be
+// served in-process; the server then falls back to spawning a child.
+using CliRunner =
+    std::function<std::optional<CliCaptureResult>(
+        const std::vector<std::string>& args)>;
+
+// Optional Model Context Protocol (MCP) interface: a JSON-RPC 2.0 server
+// over newline-delimited JSON on stdin/stdout (the MCP stdio transport).
+//
+// Each tools/call is dispatched either in-process (when the host provides
+// a CliRunner — main.cpp's runCliInProcess, which caches the expensive
+// ELF/discovery/DWARF prefix across calls) or by re-invoking this same
+// executable as a child process with the equivalent CLI flags, so every
+// tool reuses the exact pipeline main() implements (ELF load, discovery,
+// DWARF merge, passes, emission, project save/load). Session-scoped
+// overrides
+// (--rename/--type/--load equivalents) accumulate server-side and are
+// prepended to every subsequent invocation.
+//
+// `inProcess`, when set, is tried before spawning a child process for each
+// tools/call; nullopt results (or exceptions) fall back to the spawn path.
+// Returns the process exit code (0 on clean EOF/shutdown).
+int runMcpServer(const std::string& exePath, const std::string& argv0,
+                 const std::string& defaultPath,
+                 std::optional<uint32_t> rawBase, CliRunner inProcess = {});
+
+// Best-effort absolute path of the running executable, used to re-invoke
+// the CLI for tool calls. Returns empty when it cannot be determined;
+// callers should fall back to argv[0].
+std::string currentExePath();
+
+}  // namespace dc

@@ -1,0 +1,2215 @@
+#include "dc/dwarf.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace dc {
+namespace {
+
+// ---- DWARF constants (stable across DWARF4/5) -------------------------------
+
+// Tags we interpret; everything else parses generically and resolves to
+// "unknown" during type mapping.
+constexpr uint64_t kTagArrayType = 0x01;
+constexpr uint64_t kTagEnumerationType = 0x04;
+constexpr uint64_t kTagFormalParameter = 0x05;
+constexpr uint64_t kTagPointerType = 0x0f;
+constexpr uint64_t kTagReferenceType = 0x10;
+constexpr uint64_t kTagCompileUnit = 0x11;
+constexpr uint64_t kTagStructureType = 0x13;
+constexpr uint64_t kTagSubroutineType = 0x15;
+constexpr uint64_t kTagTypedef = 0x16;
+constexpr uint64_t kTagUnionType = 0x17;
+constexpr uint64_t kTagUnspecifiedParameters = 0x18;
+constexpr uint64_t kTagSubrangeType = 0x21;
+constexpr uint64_t kTagBaseType = 0x24;
+constexpr uint64_t kTagConstType = 0x26;
+constexpr uint64_t kTagSubprogram = 0x2e;
+constexpr uint64_t kTagClassType = 0x02;
+constexpr uint64_t kTagMember = 0x0d;
+constexpr uint64_t kTagLexicalBlock = 0x0b;
+constexpr uint64_t kTagInlinedSubroutine = 0x1d;
+constexpr uint64_t kTagVariable = 0x34;
+constexpr uint64_t kTagVolatileType = 0x35;
+constexpr uint64_t kTagRestrictType = 0x37;
+constexpr uint64_t kTagUnspecifiedType = 0x3f;
+
+// Attributes we interpret.
+constexpr uint64_t kAttrName = 0x03;
+constexpr uint64_t kAttrLowPc = 0x11;
+constexpr uint64_t kAttrHighPc = 0x12;
+constexpr uint64_t kAttrByteSize = 0x0b;
+constexpr uint64_t kAttrType = 0x49;
+constexpr uint64_t kAttrEncoding = 0x3e;
+constexpr uint64_t kAttrArtificial = 0x34;
+constexpr uint64_t kAttrAbstractOrigin = 0x31;
+constexpr uint64_t kAttrSpecification = 0x47;
+constexpr uint64_t kAttrCallFile = 0x58;
+constexpr uint64_t kAttrCallLine = 0x59;
+constexpr uint64_t kAttrDataMemberLocation = 0x38;
+constexpr uint64_t kAttrBitOffset = 0x0c;        // DWARF2-4: bits from MSB
+constexpr uint64_t kAttrBitSize = 0x0d;          // bitfield width in bits
+constexpr uint64_t kAttrDataBitOffset = 0x6b;    // DWARF5: absolute bit offset
+constexpr uint64_t kAttrLocation = 0x02;
+constexpr uint64_t kAttrStmtList = 0x10;
+constexpr uint64_t kAttrDeclFile = 0x3a;
+constexpr uint64_t kAttrDeclLine = 0x3b;
+constexpr uint64_t kAttrLoclistsBase = 0x8c;
+constexpr uint64_t kAttrStrOffsetsBase = 0x72;  // DWARF5 .debug_str_offsets
+constexpr uint64_t kAttrAddrBase = 0x73;        // DWARF5 .debug_addr
+constexpr uint64_t kAttrRanges = 0x55;          // DW_AT_ranges
+constexpr uint64_t kAttrRnglistsBase = 0x74;    // DWARF5 .debug_rnglists
+
+// DW_AT_encoding values (DW_ATE_*); verified against readelf output:
+// signed=5, unsigned=7, unsigned char=8.
+constexpr uint64_t kEncAddress = 0x01;
+constexpr uint64_t kEncBoolean = 0x02;
+constexpr uint64_t kEncChar = 0x03;
+constexpr uint64_t kEncFloat = 0x04;
+constexpr uint64_t kEncSigned = 0x05;
+constexpr uint64_t kEncSignedChar = 0x06;
+constexpr uint64_t kEncUnsigned = 0x07;
+constexpr uint64_t kEncUnsignedChar = 0x08;
+
+// DWARF expression opcodes we interpret for DW_AT_location.
+constexpr uint8_t kOpFbreg = 0x91;
+constexpr uint8_t kOpCallFrameCfa = 0x9c;
+constexpr uint8_t kOpStackValue = 0x9f;
+constexpr uint8_t kOpRegx = 0x90;      // DW_OP_regx: uleb register number
+constexpr uint8_t kOpPiece = 0x93;     // composites: unsupported
+constexpr uint8_t kOpBitPiece = 0x94;
+
+// Forms.
+constexpr uint64_t kFormAddr = 0x01;
+constexpr uint64_t kFormBlock2 = 0x03;
+constexpr uint64_t kFormBlock4 = 0x04;
+constexpr uint64_t kFormData2 = 0x05;
+constexpr uint64_t kFormData4 = 0x06;
+constexpr uint64_t kFormData8 = 0x07;
+constexpr uint64_t kFormString = 0x08;
+constexpr uint64_t kFormBlock = 0x09;
+constexpr uint64_t kFormBlock1 = 0x0a;
+constexpr uint64_t kFormData1 = 0x0b;
+constexpr uint64_t kFormFlag = 0x0c;
+constexpr uint64_t kFormSdata = 0x0d;
+constexpr uint64_t kFormStrp = 0x0e;
+constexpr uint64_t kFormUdata = 0x0f;
+constexpr uint64_t kFormRefAddr = 0x10;
+constexpr uint64_t kFormRef1 = 0x11;
+constexpr uint64_t kFormRef2 = 0x12;
+constexpr uint64_t kFormRef4 = 0x13;
+constexpr uint64_t kFormRef8 = 0x14;
+constexpr uint64_t kFormRefUdata = 0x15;
+constexpr uint64_t kFormIndirect = 0x16;
+constexpr uint64_t kFormSecOffset = 0x17;
+constexpr uint64_t kFormExprloc = 0x18;
+constexpr uint64_t kFormFlagPresent = 0x19;
+constexpr uint64_t kFormData16 = 0x1e;
+constexpr uint64_t kFormLineStrp = 0x1f;
+constexpr uint64_t kFormStrx = 0x1a;   // ULEB index into .debug_str_offsets
+constexpr uint64_t kFormAddrx = 0x1b;  // ULEB index into .debug_addr
+constexpr uint64_t kFormStrx1 = 0x25;  // fixed-width strx indices
+constexpr uint64_t kFormStrx2 = 0x26;
+constexpr uint64_t kFormStrx3 = 0x27;
+constexpr uint64_t kFormStrx4 = 0x28;
+constexpr uint64_t kFormRefSig8 = 0x20;
+constexpr uint64_t kFormImplicitConst = 0x21;
+constexpr uint64_t kFormLoclistx = 0x22;
+constexpr uint64_t kFormRnglistx = 0x23;
+constexpr uint64_t kFormRefSup4 = 0x1c;
+constexpr uint64_t kFormStrpSup = 0x1d;
+
+constexpr uint64_t kFormRefSup8 = 0x24;
+constexpr uint64_t kFormAddrx1 = 0x29;  // fixed-width addrx indices
+constexpr uint64_t kFormAddrx2 = 0x2a;
+constexpr uint64_t kFormAddrx3 = 0x2b;
+constexpr uint64_t kFormAddrx4 = 0x2c;
+
+// Upper bound on DIEs parsed per compile unit — hostile .debug_info
+// sections must not exhaust memory (each DIE costs ~100+ bytes across
+// Die/byOffset/children).
+constexpr size_t kMaxDiesPerUnit = size_t{1} << 20;
+
+// ---- byte reader ------------------------------------------------------------
+
+struct Reader {
+    std::span<const uint8_t> d;
+    size_t pos = 0;
+    // Hard end bound (e.g. the current compile unit's unitEnd): reads may
+    // never cross it even though `d` spans the whole section.
+    size_t limit = static_cast<size_t>(-1);
+    bool ok = true;
+
+    size_t bound() const { return std::min(d.size(), limit); }
+    // n <= bound - pos, never pos + n: ULEB128 lengths can approach 2^64
+    // and pos + n would wrap the comparison.
+    bool left(size_t n) const { return ok && pos <= bound() && n <= bound() - pos; }
+    uint8_t u8() {
+        if (!left(1)) { ok = false; return 0; }
+        return d[pos++];
+    }
+    uint16_t u16() {
+        if (!left(2)) { ok = false; return 0; }
+        const uint16_t v = static_cast<uint16_t>(d[pos]) |
+                           static_cast<uint16_t>(d[pos + 1] << 8);
+        pos += 2;
+        return v;
+    }
+    uint32_t u32() {
+        if (!left(4)) { ok = false; return 0; }
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) v |= static_cast<uint32_t>(d[pos + i]) << (8 * i);
+        pos += 4;
+        return v;
+    }
+    uint64_t u64() {
+        if (!left(8)) { ok = false; return 0; }
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(d[pos + i]) << (8 * i);
+        pos += 8;
+        return v;
+    }
+    uint64_t uleb() {
+        uint64_t v = 0;
+        int shift = 0;
+        for (;;) {
+            const uint8_t b = u8();
+            if (!ok) return 0;
+            v |= static_cast<uint64_t>(b & 0x7f) << shift;
+            if (!(b & 0x80)) return v;
+            shift += 7;
+            if (shift > 63) { ok = false; return 0; }
+        }
+    }
+    int64_t sleb() {
+        // Accumulate in uint64_t: signed left-shift overflow is UB, and the
+        // sign extension below relies on wraparound bit patterns anyway.
+        uint64_t v = 0;
+        int shift = 0;
+        for (;;) {
+            const uint8_t b = u8();
+            if (!ok) return 0;
+            v |= static_cast<uint64_t>(b & 0x7f) << shift;
+            shift += 7;
+            if (!(b & 0x80)) {
+                if (shift < 64 && (b & 0x40)) v |= ~uint64_t{0} << shift;
+                return static_cast<int64_t>(v);
+            }
+            if (shift > 63) { ok = false; return 0; }
+        }
+    }
+    void skip(size_t n) {
+        if (!left(n)) { ok = false; return; }
+        pos += n;
+    }
+    std::span<const uint8_t> take(size_t n) {
+        if (!left(n)) { ok = false; return {}; }
+        const auto s = d.subspan(pos, n);
+        pos += n;
+        return s;
+    }
+    std::string cstr() {
+        const size_t start = pos;
+        while (ok && pos < bound() && d[pos] != 0) ++pos;
+        if (pos >= bound()) { ok = false; return {}; }
+        std::string s(reinterpret_cast<const char*>(d.data() + start), pos - start);
+        ++pos;  // NUL
+        return s;
+    }
+};
+
+// ---- abbrev table -----------------------------------------------------------
+
+struct AbbrevAttr {
+    uint64_t attr = 0;
+    uint64_t form = 0;
+    int64_t implicit = 0;  // DW_FORM_implicit_const value (stored in abbrev)
+};
+
+struct Abbrev {
+    uint64_t tag = 0;
+    bool children = false;
+    std::vector<AbbrevAttr> attrs;
+};
+
+using AbbrevTable = std::unordered_map<uint64_t, Abbrev>;
+
+bool parseAbbrevTable(std::span<const uint8_t> sec, uint32_t offset,
+                      AbbrevTable& out) {
+    if (offset >= sec.size()) return false;
+    Reader r{sec.subspan(offset)};
+    for (;;) {
+        const uint64_t code = r.uleb();
+        if (!r.ok) return false;
+        if (code == 0) return true;
+        Abbrev a;
+        a.tag = r.uleb();
+        a.children = r.u8() != 0;
+        for (;;) {
+            const uint64_t attr = r.uleb();
+            const uint64_t form = r.uleb();
+            if (!r.ok) return false;
+            if (attr == 0 && form == 0) break;
+            AbbrevAttr aa;
+            aa.attr = attr;
+            aa.form = form;
+            if (form == kFormImplicitConst) aa.implicit = r.sleb();
+            if (!r.ok) return false;
+            a.attrs.push_back(aa);
+        }
+        out[code] = std::move(a);
+    }
+}
+
+// ---- DIE records ------------------------------------------------------------
+
+enum class AttrKind : uint8_t { None, U64, Str, Ref };
+
+struct AttrVal {
+    AttrKind kind = AttrKind::None;
+    uint64_t u = 0;           // U64 value / string-section offset / Ref offset
+    uint64_t form = 0;        // DW_FORM_* that produced this value
+    bool uIsAddrForm = false; // addr-form flag (high_pc class)
+    std::string str;          // inline DW_FORM_string payload
+    uint32_t strSec = 0;      // 0=.debug_str 1=.debug_line_str 2=inline
+    std::vector<uint8_t> bytes;  // block/exprloc payload (DW_AT_location)
+};
+
+struct Die {
+    uint32_t offset = 0;      // CU-relative offset of this DIE's abbrev code
+    uint32_t parent = 0;      // CU-relative offset of parent DIE
+    bool hasParent = false;
+    uint64_t tag = 0;
+    bool hasChildren = false;
+    std::unordered_map<uint64_t, AttrVal> attrs;
+};
+
+struct CuContext {
+    std::vector<Die> dies;
+    std::unordered_map<uint32_t, uint32_t> byOffset;  // die offset -> index
+    std::unordered_map<uint32_t, std::vector<uint32_t>> children;
+    std::span<const uint8_t> debugStr;
+    std::span<const uint8_t> lineStr;
+    int addrSize = 4;
+    int offsetSize = 4;
+    // .debug_line file table for this CU, indexed by DW_AT_decl_file.
+    std::vector<std::string> lineFiles;
+    // .debug_line program rows (address -> file/line) for this CU; each
+    // DwarfFunc keeps the slice overlapping its [lowPc, highPc) range.
+    std::vector<DwarfLineRow> lineRows;
+    // .debug_loclists section (DWARF5 LLE entries) + this CU's contribution
+    // base (DW_AT_loclists_base) for DW_FORM_loclistx locations; .debug_loc
+    // holds the DWARF2-4 absolute-address format instead.
+    std::span<const uint8_t> loclists;
+    std::span<const uint8_t> loc;
+    // .debug_rnglists section (DWARF5 RLE entries) + this CU's contribution
+    // base (DW_AT_rnglists_base) for DW_FORM_rnglistx DW_AT_ranges.
+    std::span<const uint8_t> rnglists;
+    std::span<const uint8_t> debugAddr;
+    // .debug_str_offsets section + this CU's entry base
+    // (DW_AT_str_offsets_base; points at the first entry, past the
+    // contribution header). strx attribute values index entries of
+    // offsetSize bytes that hold .debug_str offsets.
+    std::span<const uint8_t> strOffsets;
+    uint64_t strOffsetsBase = 0;
+    // This CU's .debug_addr entry base (DW_AT_addr_base; also points at
+    // the first entry). addrx indices are resolved against it.
+    uint64_t addrBase = 0;
+    uint64_t loclistsBase = 0;
+    uint64_t rnglistsBase = 0;
+    int version = 0;  // CU DWARF version — selects .debug_loclists vs .debug_loc
+};
+
+std::string strAt(std::span<const uint8_t> sec, uint32_t off) {
+    if (off >= sec.size()) return {};
+    const char* p = reinterpret_cast<const char*>(sec.data() + off);
+    const size_t maxLen = sec.size() - off;
+    const size_t n = strnlen(p, maxLen);
+    return std::string(p, n);
+}
+
+// Reads the .debug_str offset stored at strx `index` in a CU's
+// .debug_str_offsets contribution (entries are offsetSize bytes starting
+// at `base`, the CU's DW_AT_str_offsets_base). Returns the raw entry
+// value; the caller bounds-checks it against .debug_str.
+uint64_t strxEntryAt(std::span<const uint8_t> offs, uint64_t base,
+                     uint64_t index, int offsetSize) {
+    const uint64_t os = static_cast<uint64_t>(offsetSize);
+    if (os == 0 || os > 8 || base > offs.size()) return ~uint64_t{0};
+    const uint64_t avail = offs.size() - base;
+    // Valid indices are 0 .. avail/os - 1 (whole entries only).
+    if (index >= avail / os) return ~uint64_t{0};
+    const size_t eoff = static_cast<size_t>(base + index * os);
+    uint64_t strOff = 0;
+    for (uint64_t i = 0; i < os; ++i)
+        strOff |= static_cast<uint64_t>(offs[eoff + i]) << (8 * i);
+    return strOff;
+}
+
+std::string resolveStr(const CuContext& cu, const AttrVal& v) {
+    if (v.kind != AttrKind::Str) return {};
+    if (v.strSec == 2) return v.str;
+    if (v.strSec == 3) {
+        // DW_FORM_strx*: v.u is the index into this CU's
+        // .debug_str_offsets entries. Each entry is offsetSize bytes
+        // holding an offset into .debug_str.
+        const uint64_t strOff = strxEntryAt(cu.strOffsets, cu.strOffsetsBase,
+                                            v.u, cu.offsetSize);
+        // .debug_str offsets are 32-bit in practice; guard the narrowing.
+        if (strOff == ~uint64_t{0} || strOff > 0xffffffffull) return {};
+        return strAt(cu.debugStr, static_cast<uint32_t>(strOff));
+    }
+    return strAt(v.strSec == 1 ? cu.lineStr : cu.debugStr,
+                 static_cast<uint32_t>(v.u));
+}
+
+// Reads one attribute value. Returns false on unsupported/malformed forms —
+// the caller abandons the compile unit (stream sync is lost).
+bool readAttrVal(Reader& r, uint64_t form, const CuContext& cu, AttrVal& out) {
+    out = AttrVal{};
+    out.form = form;
+    const int as = cu.addrSize;
+    const int os = cu.offsetSize;
+    switch (form) {
+        case kFormAddr:
+            if (as == 8) out.u = r.u64();
+            else if (as == 4) out.u = r.u32();
+            else if (as == 2) out.u = r.u16();
+            else { r.ok = false; return false; }
+            out.kind = AttrKind::U64;
+            out.uIsAddrForm = true;
+            return r.ok;
+        case kFormData1: out.u = r.u8(); out.kind = AttrKind::U64; return r.ok;
+        case kFormData2: out.u = r.u16(); out.kind = AttrKind::U64; return r.ok;
+        case kFormData4: out.u = r.u32(); out.kind = AttrKind::U64; return r.ok;
+        case kFormData8: out.u = r.u64(); out.kind = AttrKind::U64; return r.ok;
+        case kFormUdata: out.u = r.uleb(); out.kind = AttrKind::U64; return r.ok;
+        case kFormSdata: out.u = static_cast<uint64_t>(r.sleb()); out.kind = AttrKind::U64; return r.ok;
+        case kFormFlag: out.u = r.u8(); out.kind = AttrKind::U64; return r.ok;
+        case kFormFlagPresent: out.u = 1; out.kind = AttrKind::U64; return true;
+        case kFormString: out.str = r.cstr(); out.strSec = 2; out.kind = AttrKind::Str; return r.ok;
+        case kFormStrp:
+            out.u = os == 8 ? static_cast<uint32_t>(r.u64()) : r.u32();
+            out.strSec = 0; out.kind = AttrKind::Str; return r.ok;
+        case kFormLineStrp:
+            out.u = os == 8 ? static_cast<uint32_t>(r.u64()) : r.u32();
+            out.strSec = 1; out.kind = AttrKind::Str; return r.ok;
+        case kFormRef1: out.u = r.u8(); out.kind = AttrKind::Ref; return r.ok;
+        case kFormRef2: out.u = r.u16(); out.kind = AttrKind::Ref; return r.ok;
+        case kFormRef4: out.u = r.u32(); out.kind = AttrKind::Ref; return r.ok;
+        case kFormRef8: out.u = r.u64(); out.kind = AttrKind::Ref; return r.ok;
+        case kFormRefUdata: out.u = r.uleb(); out.kind = AttrKind::Ref; return r.ok;
+        case kFormRefAddr:
+            // Section-absolute reference; stored raw (unused by our queries).
+            out.u = os == 8 ? r.u64() : r.u32();
+            out.kind = AttrKind::U64;
+            return r.ok;
+        case kFormSecOffset:
+            out.u = os == 8 ? r.u64() : r.u32();
+            out.kind = AttrKind::U64;
+            return r.ok;
+        case kFormLoclistx:
+        case kFormRnglistx:
+            out.u = r.uleb(); out.kind = AttrKind::U64; return r.ok;
+        case kFormImplicitConst:
+            return false;  // handled by the caller from the abbrev entry
+        case kFormIndirect: {
+            // Indirect forms chain: each ULEB selects the next form. Cap the
+            // chain so a crafted section cannot recurse without bound.
+            for (int depth = 0; depth < 8; ++depth) {
+                const uint64_t realForm = r.uleb();
+                if (!r.ok) return false;
+                if (realForm != kFormIndirect) return readAttrVal(r, realForm, cu, out);
+            }
+            return false;
+        }
+        case kFormBlock1: { const uint8_t n = r.u8(); const auto b = r.take(n); out.bytes.assign(b.begin(), b.end()); return r.ok; }
+        case kFormBlock2: { const uint16_t n = r.u16(); const auto b = r.take(n); out.bytes.assign(b.begin(), b.end()); return r.ok; }
+        case kFormBlock4: { const uint32_t n = r.u32(); const auto b = r.take(n); out.bytes.assign(b.begin(), b.end()); return r.ok; }
+        case kFormBlock: { const uint64_t n = r.uleb(); const auto b = r.take(n); out.bytes.assign(b.begin(), b.end()); return r.ok; }
+        case kFormExprloc: { const uint64_t n = r.uleb(); const auto b = r.take(n); out.bytes.assign(b.begin(), b.end()); return r.ok; }
+        case kFormData16: r.skip(16); out.u = 0; out.kind = AttrKind::U64; return r.ok;
+        case kFormRefSig8: r.skip(8); out.u = 0; out.kind = AttrKind::U64; return r.ok;
+        case kFormRefSup4: out.u = r.u32(); out.kind = AttrKind::U64; return r.ok;
+        case kFormStrpSup: out.u = r.u32(); out.kind = AttrKind::U64; return r.ok;
+        case kFormRefSup8: r.skip(8); out.u = 0; out.kind = AttrKind::U64; return r.ok;
+        case kFormStrx:
+        case kFormStrx1:
+        case kFormStrx2:
+        case kFormStrx3:
+        case kFormStrx4: {
+            // Indexed string: u stores the raw strx index (strSec 3);
+            // resolveStr maps it through .debug_str_offsets once the
+            // CU's DW_AT_str_offsets_base is known — the base attribute
+            // may appear after the DIE that uses the form.
+            switch (form) {
+                case kFormStrx:  out.u = r.uleb(); break;
+                case kFormStrx1: out.u = r.u8(); break;
+                case kFormStrx2: out.u = r.u16(); break;
+                case kFormStrx3:
+                    out.u = static_cast<uint64_t>(r.u8()) |
+                            (static_cast<uint64_t>(r.u8()) << 8) |
+                            (static_cast<uint64_t>(r.u8()) << 16);
+                    break;
+                case kFormStrx4: out.u = r.u32(); break;
+                default: break;
+            }
+            out.strSec = 3;
+            out.kind = AttrKind::Str;
+            return r.ok;
+        }
+        case kFormAddrx:
+        case kFormAddrx1:
+        case kFormAddrx2:
+        case kFormAddrx3:
+        case kFormAddrx4: {
+            // Indexed address: u stores the raw .debug_addr index; it is
+            // resolved to a concrete address after the DIE walk, once
+            // the CU's DW_AT_addr_base is known.
+            switch (form) {
+                case kFormAddrx:  out.u = r.uleb(); break;
+                case kFormAddrx1: out.u = r.u8(); break;
+                case kFormAddrx2: out.u = r.u16(); break;
+                case kFormAddrx3:
+                    out.u = static_cast<uint64_t>(r.u8()) |
+                            (static_cast<uint64_t>(r.u8()) << 8) |
+                            (static_cast<uint64_t>(r.u8()) << 16);
+                    break;
+                case kFormAddrx4: out.u = r.u32(); break;
+                default: break;
+            }
+            out.kind = AttrKind::U64;
+            out.uIsAddrForm = true;
+            // Mark the raw index for the post-walk resolution pass: the
+            // form field survives (addrx forms are not reused elsewhere).
+            return r.ok;
+        }
+        default:
+            return false;  // anything else: abandon the CU
+    }
+}
+
+// Recursive DIE walk over one compile unit. `cuBase` is the .debug_info
+// offset of the unit_length field; DIE offsets (and ref4 targets) are
+// CU-relative to that point, header included.
+bool walkDies(Reader& r, size_t cuBase, size_t unitEnd,
+              const AbbrevTable& abbrevs, CuContext& cu, uint32_t parentOff,
+              int depth) {
+    if (depth > 200) return false;
+    for (;;) {
+        if (r.pos >= unitEnd) return true;  // unit boundary ends any list
+        const size_t dieOff = r.pos - cuBase;
+        const uint64_t code = r.uleb();
+        if (!r.ok || r.pos > unitEnd) return false;
+        if (code == 0) return true;  // end of this children list
+        // Cap DIEs per unit: a ~1-byte DIE still allocates a Die plus
+        // byOffset/children entries, so hostile sections could exhaust
+        // memory without a bound.
+        if (cu.dies.size() >= kMaxDiesPerUnit) return false;
+        const auto it = abbrevs.find(code);
+        if (it == abbrevs.end()) return false;
+        const Abbrev& ab = it->second;
+        Die d;
+        d.offset = static_cast<uint32_t>(dieOff);
+        d.parent = parentOff;
+        d.hasParent = parentOff != 0xffffffffu;
+        d.tag = ab.tag;
+        d.hasChildren = ab.children;
+        for (const auto& aa : ab.attrs) {
+            AttrVal v;
+            if (aa.form == kFormImplicitConst) {
+                v.kind = AttrKind::U64;
+                v.u = static_cast<uint64_t>(aa.implicit);
+            } else if (!readAttrVal(r, aa.form, cu, v)) {
+                return false;
+            }
+            d.attrs[aa.attr] = std::move(v);
+        }
+        if (!r.ok) return false;
+        const uint32_t idx = static_cast<uint32_t>(cu.dies.size());
+        cu.dies.push_back(std::move(d));
+        cu.byOffset[cu.dies.back().offset] = idx;
+        if (parentOff != 0xffffffffu) cu.children[parentOff].push_back(idx);
+        if (ab.children &&
+            !walkDies(r, cuBase, unitEnd, abbrevs, cu,
+                      cu.dies.back().offset, depth + 1))
+            return false;
+    }
+}
+
+uint32_t dieIndex(const CuContext& cu, uint32_t off) {
+    const auto it = cu.byOffset.find(off);
+    return it == cu.byOffset.end() ? 0xffffffffu : it->second;
+}
+
+const Die* dieAt(const CuContext& cu, uint32_t off) {
+    const uint32_t i = dieIndex(cu, off);
+    return i == 0xffffffffu ? nullptr : &cu.dies[i];
+}
+
+// First child DIE index of the DIE at `parentOff` matching `tag`
+// (tag == ~0 matches any), in declaration order.
+uint32_t firstChild(const CuContext& cu, uint32_t parentOff, uint64_t tag) {
+    const auto it = cu.children.find(parentOff);
+    if (it == cu.children.end()) return 0xffffffffu;
+    for (uint32_t ci : it->second) {
+        if (tag == ~0ull || cu.dies[ci].tag == tag) return ci;
+    }
+    return 0xffffffffu;
+}
+
+uint32_t typeAttrRef(const Die& d) {
+    const auto it = d.attrs.find(kAttrType);
+    return it != d.attrs.end() && it->second.kind == AttrKind::Ref
+               ? static_cast<uint32_t>(it->second.u)
+               : 0xffffffffu;
+}
+
+// Maps a type DIE to the emitter's canonical vocabulary. Returns "" when
+// the type cannot be expressed (struct/union/enum by value, function
+// pointers, 64-bit or FP types, unsupported forms).
+std::string resolveType(const CuContext& cu, uint32_t off, int depth,
+                        std::unordered_set<uint32_t>& visiting) {
+    if (off == 0xffffffffu || depth > 24) return {};
+    if (!visiting.insert(off).second) return {};
+    struct Guard {
+        std::unordered_set<uint32_t>& s; uint32_t k;
+        ~Guard() { s.erase(k); }
+    } guard{visiting, off};
+
+    const Die* d = dieAt(cu, off);
+    if (!d) return {};
+
+    switch (d->tag) {
+        case kTagTypedef:
+        case kTagConstType:
+        case kTagVolatileType:
+        case kTagRestrictType: {
+            // GCC carries the referent in DW_AT_type; the spec allows a
+            // child DIE instead — accept either.
+            uint32_t tref = typeAttrRef(*d);
+            if (tref == 0xffffffffu) {
+                const uint32_t ci = firstChild(cu, d->offset, ~0ull);
+                if (ci == 0xffffffffu) return {};
+                tref = cu.dies[ci].offset;
+            }
+            return resolveType(cu, tref, depth + 1, visiting);
+        }
+        case kTagBaseType: {
+            uint64_t size = 0;
+            const auto sit = d->attrs.find(kAttrByteSize);
+            if (sit != d->attrs.end() && sit->second.kind == AttrKind::U64)
+                size = sit->second.u;
+            uint64_t enc = 0;
+            const auto eit = d->attrs.find(kAttrEncoding);
+            if (eit != d->attrs.end() && eit->second.kind == AttrKind::U64)
+                enc = eit->second.u;
+            bool isUnsigned;
+            switch (enc) {
+                case kEncSigned:
+                case kEncSignedChar:
+                case kEncChar: isUnsigned = false; break;
+                case kEncUnsigned:
+                case kEncUnsignedChar:
+                case kEncBoolean: isUnsigned = true; break;
+                default: return {};  // float/address/UTF/etc.
+            }
+            if (size == 0 || size > 4) return {};
+            return isUnsigned
+                ? (size == 1 ? "uint8_t" : size == 2 ? "uint16_t" : "uint32_t")
+                : (size == 1 ? "int8_t" : size == 2 ? "int16_t" : "int32_t");
+        }
+        case kTagPointerType: {
+            const uint32_t tref = typeAttrRef(*d);
+            if (tref == 0xffffffffu) return "uint8_t *";  // void*
+            const std::string elem = resolveType(cu, tref, depth + 1, visiting);
+            if (elem.empty() || elem.find('*') != std::string::npos) return {};
+            // The canonical vocabulary has no int8_t*/int16_t*/uint32_t*
+            // element types; normalize to the closest printable form.
+            if (elem == "int8_t" || elem == "uint8_t") return "uint8_t *";
+            if (elem == "int16_t" || elem == "uint16_t") return "uint16_t *";
+            if (elem == "int32_t" || elem == "uint32_t") return "int32_t *";
+            return {};
+        }
+        case kTagStructureType:
+        case kTagUnionType:
+        case kTagClassType:
+            // The canonical vocabulary has no struct names; an aggregate
+            // viewed through a pointer behaves as int32_t elements for
+            // offset-indexed access. By-value aggregates degrade the same
+            // way — conservative but printable.
+            return "int32_t";
+        case kTagArrayType: {
+            // Array parameters decay to pointers in the ABI. The element
+            // type is the array DIE's own DW_AT_type; its children are only
+            // subrange bound DIEs.
+            const uint32_t tref = typeAttrRef(*d);
+            if (tref == 0xffffffffu) return {};
+            const std::string elem = resolveType(cu, tref, depth + 1, visiting);
+            if (elem.empty() || elem.find('*') != std::string::npos) return {};
+            if (elem == "int8_t" || elem == "uint8_t") return "uint8_t *";
+            if (elem == "int16_t" || elem == "uint16_t") return "uint16_t *";
+            if (elem == "int32_t" || elem == "uint32_t") return "int32_t *";
+            return {};
+        }
+        default:
+            return {};
+    }
+}
+
+// Unwraps typedef/qualifier DIEs down to the DIE carrying the real type.
+const Die* peelQualifiers(const CuContext& cu, uint32_t off, int depth,
+                          std::unordered_set<uint32_t>& visiting) {
+    if (off == 0xffffffffu || depth > 24) return nullptr;
+    if (!visiting.insert(off).second) return nullptr;
+    struct Guard {
+        std::unordered_set<uint32_t>& s; uint32_t k;
+        ~Guard() { s.erase(k); }
+    } guard{visiting, off};
+    const Die* d = dieAt(cu, off);
+    if (!d) return nullptr;
+    switch (d->tag) {
+        case kTagTypedef:
+        case kTagConstType:
+        case kTagVolatileType:
+        case kTagRestrictType: {
+            uint32_t tref = typeAttrRef(*d);
+            if (tref == 0xffffffffu) {
+                const uint32_t ci = firstChild(cu, d->offset, ~0ull);
+                if (ci == 0xffffffffu) return nullptr;
+                tref = cu.dies[ci].offset;
+            }
+            return peelQualifiers(cu, tref, depth + 1, visiting);
+        }
+        default:
+            return d;
+    }
+}
+
+// When `off` is (through typedefs/qualifiers) a pointer to a *named*
+// aggregate, returns that aggregate DIE; nullptr otherwise. By-value
+// aggregates and pointers to unnamed types are not struct candidates.
+const Die* structPointee(const CuContext& cu, uint32_t off) {
+    std::unordered_set<uint32_t> visiting;
+    const Die* d = peelQualifiers(cu, off, 0, visiting);
+    if (!d || d->tag != kTagPointerType) return nullptr;
+    const uint32_t tref = typeAttrRef(*d);
+    if (tref == 0xffffffffu) return nullptr;  // void*
+    visiting.clear();
+    const Die* e = peelQualifiers(cu, tref, 0, visiting);
+    if (!e || (e->tag != kTagStructureType && e->tag != kTagUnionType &&
+               e->tag != kTagClassType))
+        return nullptr;
+    return e->attrs.count(kAttrName) ? e : nullptr;
+}
+
+int widthOfTypeName(const std::string& t) {
+    if (t == "int8_t" || t == "uint8_t") return 1;
+    if (t == "int16_t" || t == "uint16_t") return 2;
+    if (t == "int32_t" || t == "uint32_t" || t == "int32_t *" ||
+        t == "uint8_t *" || t == "uint16_t *")
+        return 4;
+    return 0;
+}
+
+int typeWidthBytes(const CuContext& cu, uint32_t off);
+
+// Resolves a DW_TAG_member DIE's bitfield attributes to an absolute
+// LSB-first bit offset within the containing entity. Returns the bit
+// offset, or -1 when the member is not a (representable) bitfield.
+//   DWARF5: DW_AT_data_bit_offset is already the absolute bit offset.
+//   DWARF4: DW_AT_data_member_location (byte offset of the storage unit)
+//   + DW_AT_bit_offset (bits left of the field's MSB within a storage
+//   unit the size of the member's declared type) + DW_AT_bit_size.
+// Unnamed members and non-U64 forms are rejected by the caller.
+int64_t memberBitOffset(const CuContext& cu, const Die& md,
+                        const AttrVal* typeAttr, int64_t locBytes) {
+    const auto bsIt = md.attrs.find(kAttrBitSize);
+    if (bsIt == md.attrs.end() || bsIt->second.kind != AttrKind::U64)
+        return -1;
+    const uint64_t bitSize = bsIt->second.u;
+    if (bitSize == 0 || bitSize > 64) return -1;
+    const auto dbo = md.attrs.find(kAttrDataBitOffset);
+    if (dbo != md.attrs.end() && dbo->second.kind == AttrKind::U64) {
+        const uint64_t b = dbo->second.u;
+        // Absolute bit offset must stay inside plausible aggregates.
+        if (b > (uint64_t{1} << 23)) return -1;
+        return static_cast<int64_t>(b);
+    }
+    // DWARF4 form: bit_offset counts from the MSB of the member-type-sized
+    // storage unit at data_member_location.
+    const auto bo = md.attrs.find(kAttrBitOffset);
+    if (bo == md.attrs.end() || bo->second.kind != AttrKind::U64 ||
+        locBytes < 0 || typeAttr == nullptr)
+        return -1;
+    int typeBits = 0;
+    if (typeAttr->kind == AttrKind::Ref)
+        typeBits = typeWidthBytes(cu, static_cast<uint32_t>(typeAttr->u)) * 8;
+    if (typeBits <= 0 || typeBits > 64) return -1;
+    const uint64_t boff = bo->second.u;
+    // Subtract form: `boff + bitSize` could wrap u64 for a crafted huge
+    // DW_AT_bit_offset and slip past the range check.
+    if (boff >= static_cast<uint64_t>(typeBits) ||
+        static_cast<uint64_t>(bitSize) >
+            static_cast<uint64_t>(typeBits) - boff)
+        return -1;
+    const int64_t bitPos =
+        locBytes * 8 + (typeBits - static_cast<int64_t>(boff) -
+                        static_cast<int64_t>(bitSize));
+    if (bitPos < 0 || bitPos > (int64_t{1} << 23)) return -1;
+    return bitPos;
+}
+
+// Member names/offsets/widths of a named aggregate DIE. Members whose
+// location is not a plain constant (exprloc bitfields, etc.) are skipped —
+// except true DWARF bitfields, which carry DW_AT_bit_size plus
+// DW_AT_data_bit_offset (DWARF5) or DW_AT_bit_offset (DWARF4) and are
+// recorded with an absolute LSB-first `bitOffset`.
+void collectAggregateMembers(const CuContext& cu, const Die& sd,
+                             std::vector<DwarfMember>& out) {
+    const auto cit = cu.children.find(sd.offset);
+    if (cit == cu.children.end()) return;
+    for (uint32_t ci : cit->second) {
+        const Die& md = cu.dies[ci];
+        if (md.tag != kTagMember) continue;
+        const auto nm = md.attrs.find(kAttrName);
+        const auto loc = md.attrs.find(kAttrDataMemberLocation);
+        const auto mt = md.attrs.find(kAttrType);
+        const bool hasLoc = loc != md.attrs.end() &&
+                            loc->second.kind == AttrKind::U64;
+        // DWARF5 bitfields have no data_member_location at all.
+        if (nm == md.attrs.end() ||
+            (!hasLoc && !md.attrs.count(kAttrDataBitOffset)))
+            continue;
+        const int64_t locBytes = hasLoc
+                                     ? static_cast<int64_t>(loc->second.u)
+                                     : -1;
+        const int64_t bitOff =
+            memberBitOffset(cu, md, mt == md.attrs.end() ? nullptr : &mt->second,
+                            locBytes);
+        DwarfMember m;
+        if (bitOff >= 0) {
+            m.bitOffset = bitOff;
+            m.bitSize = static_cast<int>(md.attrs.at(kAttrBitSize).u);
+            // offset/width describe the declared type's byte size; the
+            // member's byte position is the floor of its bit offset.
+            m.offset = bitOff / 8;
+        } else {
+            if (!hasLoc) continue;
+            m.offset = locBytes;
+        }
+        m.name = resolveStr(cu, nm->second);
+        // A U64 offset above INT64_MAX wraps negative; absurd offsets would
+        // also overflow the emitter's padding arithmetic. Real struct
+        // members never sit outside [0, 1 MiB] on RV32 targets.
+        if (m.name.empty() || m.offset < 0 || m.offset > (int64_t{1} << 20))
+            continue;
+        if (bitOff >= 0 &&
+            (m.bitOffset + m.bitSize > (int64_t{1} << 23)))
+            continue;
+        if (mt != md.attrs.end() && mt->second.kind == AttrKind::Ref) {
+            std::unordered_set<uint32_t> visiting;
+            const std::string tt = resolveType(
+                cu, static_cast<uint32_t>(mt->second.u), 0, visiting);
+            m.type = tt;
+            m.width = widthOfTypeName(tt);
+        }
+        out.push_back(std::move(m));
+    }
+}
+
+std::string aggregateName(const CuContext& cu, const Die& sd) {
+    const auto nameIt = sd.attrs.find(kAttrName);
+    return nameIt == sd.attrs.end() ? std::string()
+                                    : resolveStr(cu, nameIt->second);
+}
+
+// Fills prm.structName/structMembers from a named aggregate DIE.
+void collectStructMembers(const CuContext& cu, const Die& sd, DwarfParam& prm) {
+    prm.structName = aggregateName(cu, sd);
+    if (prm.structName.empty()) return;
+    collectAggregateMembers(cu, sd, prm.structMembers);
+    if (prm.structMembers.empty()) prm.structName.clear();
+}
+
+// Byte size of a DWARF type for slot-width gating: pointers/refs are
+// addrSize, base types carry DW_AT_byte_size, everything else (arrays,
+// aggregates, unknown) reports 0.
+int typeWidthBytes(const CuContext& cu, uint32_t off) {
+    std::unordered_set<uint32_t> visiting;
+    const Die* d = peelQualifiers(cu, off, 0, visiting);
+    if (!d) return 0;
+    if (d->tag == kTagPointerType || d->tag == kTagReferenceType)
+        return cu.addrSize;
+    if (d->tag == kTagBaseType) {
+        const auto it = d->attrs.find(kAttrByteSize);
+        if (it != d->attrs.end() && it->second.kind == AttrKind::U64 &&
+            it->second.u <= 8)
+            return static_cast<int>(it->second.u);
+    }
+    return 0;
+}
+
+// ---- location expressions & .debug_loclists --------------------------------
+
+// A decoded DW_AT_location: a frame-base-relative slot, a register-resident
+// value, or something we can't represent (kind 0).
+struct LocSlot {
+    int kind = 0;        // 0=unsupported, 1=fbreg, 2=register
+    int64_t fbreg = 0;   // kind 1: offset from the frame base (s0)
+    int reg = -1;        // kind 2: architectural register number (x0-x31)
+};
+
+// Parses one location expression (an exprloc/block payload or a single
+// loclists entry's expression). Accepts DW_OP_fbreg, DW_OP_call_frame_cfa,
+// and DW_OP_reg0-31/DW_OP_regx, optionally followed by DW_OP_stack_value.
+// Piece composites, derefs, arithmetic, and entry values stay unsupported.
+LocSlot parseLocExpr(std::span<const uint8_t> expr) {
+    LocSlot out;
+    if (expr.empty()) return out;
+    Reader r{expr};
+    const uint8_t op = r.u8();
+    if (!r.ok) return out;
+    if (op == kOpFbreg) {
+        out.fbreg = r.sleb();
+        out.kind = r.ok ? 1 : 0;
+    } else if (op == kOpCallFrameCfa) {
+        out.fbreg = 0;
+        out.kind = 1;
+    } else if (op >= 0x50 && op <= 0x6f) {
+        out.reg = op - 0x50;
+        out.kind = 2;
+    } else if (op == kOpRegx) {
+        const uint64_t n = r.uleb();
+        if (!r.ok || n > 31) return out;
+        out.reg = static_cast<int>(n);
+        out.kind = 2;
+    }
+    if (out.kind == 0) return out;
+    // Only a trailing DW_OP_stack_value may follow the location itself.
+    if (r.pos == expr.size()) return out;
+    if (r.pos + 1 == expr.size() && expr[r.pos] == kOpStackValue) return out;
+    return {};
+}
+
+// One .debug_loclists entry: the [begin,end) PC range plus the location
+// expression bytes. end == UINT64_MAX marks DW_LLE_default_location, which
+// applies to the variable's whole scope.
+struct LocEnt {
+    uint64_t begin = 0;
+    uint64_t end = 0;
+    std::vector<uint8_t> expr;
+};
+
+uint64_t readRawAddr(Reader& r, int addrSize) {
+    if (addrSize == 8) return r.u64();
+    if (addrSize == 4) return r.u32();
+    if (addrSize == 2) return r.u16();
+    r.ok = false;
+    return 0;
+}
+
+// Reads .debug_addr[index] — entries are addrSize bytes, indexed from 0.
+uint64_t addrTableAt(std::span<const uint8_t> sec, uint64_t index,
+                     int addrSize) {
+    if (addrSize <= 0 ||
+        index > static_cast<uint64_t>(sec.size() / addrSize)) return 0;
+    const size_t off = static_cast<size_t>(index) *
+                       static_cast<size_t>(addrSize);
+    Reader r{sec};
+    r.pos = off;
+    return readRawAddr(r, addrSize);
+}
+
+// ---- .debug_loclists/.debug_rnglists offset tables (DWARF5 §7.28-7.29) ---
+//
+// Each CU's contribution begins with a 12-byte dwarf32 header
+// (unit_length, version=5, address_size, segment_selector_size,
+// offset_entry_count) followed by `offset_entry_count` offsets of
+// `offsetSize` bytes each. DW_AT_*lists_base points at the first offset
+// entry — 12 bytes into the contribution. Each entry holds an offset
+// *from that first entry* to the target list.
+
+// Reads the offset_entry_count of the dwarf32 contribution header at `hdr`.
+// Returns ~0 when fewer than 12 bytes remain or the header isn't a
+// plausible DWARF5 header (version/address_size sanity only — entry
+// offsets are still bounds-checked by the caller).
+uint64_t listsHeaderCount(std::span<const uint8_t> sec, size_t hdr) {
+    if (hdr > sec.size() || sec.size() - hdr < 12) return ~uint64_t{0};
+    const uint16_t ver = static_cast<uint16_t>(sec[hdr + 4]) |
+                         static_cast<uint16_t>(sec[hdr + 5] << 8);
+    const uint8_t addrSize = sec[hdr + 6];
+    if (ver != 5 || addrSize < 1 || addrSize > 8) return ~uint64_t{0};
+    uint32_t count = 0;
+    for (int i = 0; i < 4; ++i)
+        count |= static_cast<uint32_t>(sec[hdr + 8 + i]) << (8 * i);
+    return count;
+}
+
+// Resolves a DW_FORM_loclistx/DW_FORM_rnglistx index to the section offset
+// of the target list. `attrBase` is the CU's DW_AT_*lists_base (the first
+// offset-table entry); when absent (0) a lone leading contribution's table
+// is used instead — its first entry sits 12 bytes into the section
+// (fallback for producers that omit the base attribute, dwarfstd issue
+// 240618.2). The index is checked against the contribution's
+// offset_entry_count whenever the header is readable, then the stored
+// offset (relative to the first entry) is bounds-checked. Returns
+// SIZE_MAX on any failure.
+size_t listIndexPos(std::span<const uint8_t> sec, uint64_t attrBase,
+                    uint64_t index, int offsetSize) {
+    const size_t npos = static_cast<size_t>(-1);
+    uint64_t base;
+    if (attrBase != 0) {
+        // The base points just past a 12-byte header; anything smaller
+        // cannot address an offset entry.
+        if (attrBase < 12 || attrBase >= sec.size()) return npos;
+        base = attrBase;
+    } else {
+        // No DW_AT_*lists_base: only a section whose first contribution
+        // carries a non-empty offset table is resolvable.
+        const uint64_t count = listsHeaderCount(sec, 0);
+        if (count == ~uint64_t{0} || count == 0) return npos;
+        base = 12;
+    }
+    const uint64_t cnt = listsHeaderCount(sec, base - 12);
+    if (cnt != ~uint64_t{0} && index >= cnt) return npos;
+    const uint64_t os = static_cast<uint64_t>(offsetSize);
+    if (os == 0 || os > 8 || base > sec.size()) return npos;
+    const uint64_t avail = sec.size() - base;
+    if (index >= avail / os) return npos;
+    const size_t eoff = static_cast<size_t>(base) +
+                        static_cast<size_t>(index) * static_cast<size_t>(os);
+    uint64_t stored = 0;
+    for (uint64_t i = 0; i < os; ++i)
+        stored |= static_cast<uint64_t>(sec[eoff + static_cast<size_t>(i)])
+                  << (8 * i);
+    if (stored > avail) return npos;
+    return static_cast<size_t>(base + stored);
+}
+
+// Parses the DW_LLE entry list starting at `pos` in .debug_loclists, stopping
+// at end_of_list or the first unknown/malformed entry (entries already read
+// are kept — a later corruption doesn't invalidate earlier ranges).
+// `cuBase` seeds the base address for DW_LLE_offset_pair entries (the CU's
+// base — typically its low_pc); DW_LLE_base_address(0x06)/base_addressx(0x01)
+// entries update it.
+std::vector<LocEnt> parseLocEntries(std::span<const uint8_t> sec, size_t pos,
+                                    int addrSize,
+                                    std::span<const uint8_t> addrSec,
+                                    uint64_t cuBase) {
+    std::vector<LocEnt> out;
+    if (pos >= sec.size()) return out;
+    Reader r{sec};
+    r.pos = pos;
+    uint64_t base = cuBase;
+    const auto readExpr = [&](std::vector<uint8_t>& e) {
+        const uint64_t n = r.uleb();
+        if (!r.ok || n > r.d.size() - r.pos) { r.ok = false; return; }
+        e.assign(r.d.begin() + static_cast<ptrdiff_t>(r.pos),
+                 r.d.begin() + static_cast<ptrdiff_t>(r.pos + n));
+        r.pos += n;
+    };
+    for (int guard = 0; guard < 4096 && r.ok; ++guard) {
+        const uint8_t lle = r.u8();
+        LocEnt e;
+        switch (lle) {
+            case 0x00:  // DW_LLE_end_of_list
+                return out;
+            case 0x01: {  // DW_LLE_base_addressx
+                const uint64_t idx = r.uleb();
+                if (r.ok) base = addrTableAt(addrSec, idx, addrSize);
+                break;
+            }
+            case 0x02: {  // DW_LLE_startx_endx
+                const uint64_t bi = r.uleb(), ei = r.uleb();
+                e.begin = addrTableAt(addrSec, bi, addrSize);
+                e.end = addrTableAt(addrSec, ei, addrSize);
+                readExpr(e.expr);
+                if (r.ok) out.push_back(std::move(e));
+                break;
+            }
+            case 0x03: {  // DW_LLE_startx_length
+                const uint64_t bi = r.uleb(), len = r.uleb();
+                e.begin = addrTableAt(addrSec, bi, addrSize);
+                e.end = len > ~0ull - e.begin ? ~0ull : e.begin + len;
+                readExpr(e.expr);
+                if (r.ok) out.push_back(std::move(e));
+                break;
+            }
+            case 0x04: {  // DW_LLE_offset_pair
+                const uint64_t s = r.uleb(), t = r.uleb();
+                e.begin = base + s;
+                e.end = base + t;
+                readExpr(e.expr);
+                if (r.ok) out.push_back(std::move(e));
+                break;
+            }
+            case 0x05: {  // DW_LLE_default_location
+                readExpr(e.expr);
+                e.end = ~0ull;
+                if (r.ok) out.push_back(std::move(e));
+                break;
+            }
+            case 0x06:  // DW_LLE_base_address
+                base = readRawAddr(r, addrSize);
+                break;
+            case 0x07: {  // DW_LLE_start_end
+                e.begin = readRawAddr(r, addrSize);
+                e.end = readRawAddr(r, addrSize);
+                readExpr(e.expr);
+                if (r.ok) out.push_back(std::move(e));
+                break;
+            }
+            case 0x08: {  // DW_LLE_start_length
+                e.begin = readRawAddr(r, addrSize);
+                const uint64_t len = r.uleb();
+                e.end = len > ~0ull - e.begin ? ~0ull : e.begin + len;
+                readExpr(e.expr);
+                if (r.ok) out.push_back(std::move(e));
+                break;
+            }
+            default:
+                return out;  // unknown LLE: keep entries read so far
+        }
+    }
+    return out;
+}
+
+// DWARF2-4 .debug_loc: repeated {begin, end, uleb len, expr} entries.
+// (0,0) ends the list; (0, base) is a base-address selection entry after
+// which begin/end are offsets from `base`. Without a selection entry the
+// addresses are absolute.
+std::vector<LocEnt> parseLocEntries4(std::span<const uint8_t> sec, size_t pos,
+                                     int addrSize, uint64_t cuBase) {
+    std::vector<LocEnt> out;
+    Reader r{sec};
+    r.pos = pos;
+    uint64_t base = cuBase;
+    bool baseSelected = false;
+    for (int guard = 0; guard < 4096 && r.ok; ++guard) {
+        const uint64_t b0 = readRawAddr(r, addrSize);
+        const uint64_t e0 = readRawAddr(r, addrSize);
+        if (!r.ok) break;
+        if (b0 == 0 && e0 == 0) break;           // end of list
+        if (b0 == 0) { base = e0; baseSelected = true; continue; }
+        const uint64_t n = r.uleb();
+        if (!r.ok || n > r.d.size() - r.pos) break;
+        LocEnt e;
+        e.begin = baseSelected ? base + b0 : b0;
+        e.end = baseSelected ? base + e0 : e0;
+        e.expr.assign(r.d.begin() + static_cast<ptrdiff_t>(r.pos),
+                      r.d.begin() + static_cast<ptrdiff_t>(r.pos + n));
+        r.pos += n;
+        out.push_back(std::move(e));
+    }
+    return out;
+}
+
+// One .debug_rnglists entry: a [begin,end) PC range. Range lists never
+// carry location expressions, so there is no DW_RLE_default_location —
+// the kind numbering differs from DW_LLE after offset_pair.
+struct RngEnt {
+    uint64_t begin = 0;
+    uint64_t end = 0;
+};
+
+// Parses the DW_RLE entry list starting at `pos` in .debug_rnglists,
+// stopping at end_of_list or the first unknown/malformed entry (entries
+// already read are kept). `cuBase` seeds the base address for
+// DW_RLE_offset_pair entries (the CU's base — typically its low_pc);
+// DW_RLE_base_address(0x05)/base_addressx(0x01) entries update it.
+std::vector<RngEnt> parseRngEntries(std::span<const uint8_t> sec, size_t pos,
+                                    int addrSize,
+                                    std::span<const uint8_t> addrSec,
+                                    uint64_t cuBase) {
+    std::vector<RngEnt> out;
+    if (pos >= sec.size()) return out;
+    Reader r{sec};
+    r.pos = pos;
+    uint64_t base = cuBase;
+    const auto addLen = [](uint64_t b, uint64_t len) {
+        return len > ~uint64_t{0} - b ? ~uint64_t{0} : b + len;
+    };
+    for (int guard = 0; guard < 4096 && r.ok; ++guard) {
+        const uint8_t rle = r.u8();
+        RngEnt e;
+        switch (rle) {
+            case 0x00:  // DW_RLE_end_of_list
+                return out;
+            case 0x01: {  // DW_RLE_base_addressx
+                const uint64_t idx = r.uleb();
+                if (r.ok) base = addrTableAt(addrSec, idx, addrSize);
+                break;
+            }
+            case 0x02: {  // DW_RLE_startx_endx
+                const uint64_t bi = r.uleb(), ei = r.uleb();
+                e.begin = addrTableAt(addrSec, bi, addrSize);
+                e.end = addrTableAt(addrSec, ei, addrSize);
+                if (r.ok) out.push_back(std::move(e));
+                break;
+            }
+            case 0x03: {  // DW_RLE_startx_length
+                const uint64_t bi = r.uleb(), len = r.uleb();
+                e.begin = addrTableAt(addrSec, bi, addrSize);
+                e.end = addLen(e.begin, len);
+                if (r.ok) out.push_back(std::move(e));
+                break;
+            }
+            case 0x04: {  // DW_RLE_offset_pair
+                const uint64_t s = r.uleb(), t = r.uleb();
+                e.begin = base + s;
+                e.end = base + t;
+                if (r.ok) out.push_back(std::move(e));
+                break;
+            }
+            case 0x05:  // DW_RLE_base_address
+                base = readRawAddr(r, addrSize);
+                break;
+            case 0x06:  // DW_RLE_start_end
+                e.begin = readRawAddr(r, addrSize);
+                e.end = readRawAddr(r, addrSize);
+                if (r.ok) out.push_back(std::move(e));
+                break;
+            case 0x07: {  // DW_RLE_start_length
+                e.begin = readRawAddr(r, addrSize);
+                const uint64_t len = r.uleb();
+                e.end = addLen(e.begin, len);
+                if (r.ok) out.push_back(std::move(e));
+                break;
+            }
+            default:
+                return out;  // unknown RLE: keep entries read so far
+        }
+    }
+    return out;
+}
+
+// Resolves a DW_AT_ranges attribute to its .debug_rnglists entry list.
+// DW_FORM_rnglistx is a ULEB index into the CU's offset table
+// (DW_AT_rnglists_base); DW_FORM_sec_offset is a section-absolute offset
+// (the rnglist class, like loclist). Only DWARF5 CUs qualify —
+// .debug_rnglists is a v5 section, and pre-v5 DW_AT_ranges address the
+// unplumbed .debug_ranges section instead.
+std::vector<RngEnt> resolveRanges(const CuContext& cu, const AttrVal& v) {
+    std::vector<RngEnt> out;
+    if (cu.version < 5 || cu.rnglists.empty()) return out;
+    const size_t npos = static_cast<size_t>(-1);
+    size_t pos = npos;
+    if (v.form == kFormRnglistx) {
+        pos = listIndexPos(cu.rnglists, cu.rnglistsBase, v.u, cu.offsetSize);
+    } else if (v.form == kFormSecOffset && v.u <= cu.rnglists.size()) {
+        pos = static_cast<size_t>(v.u);
+    }
+    if (pos == npos) return out;
+    // offset_pair ranges are relative to the compilation unit's base
+    // address — the CU DIE's DW_AT_low_pc, or 0 when absent.
+    uint64_t cuBase = 0;
+    if (!cu.dies.empty()) {
+        const auto clo = cu.dies.front().attrs.find(kAttrLowPc);
+        if (clo != cu.dies.front().attrs.end() &&
+            clo->second.kind == AttrKind::U64)
+            cuBase = clo->second.u;
+    }
+    return parseRngEntries(cu.rnglists, pos, cu.addrSize, cu.debugAddr,
+                           cuBase);
+}
+
+// A candidate slot harvested from a DW_AT_location: fbreg slots are always
+// safe (the physical stack slot exists for the whole function); register
+// slots are only emitted when they provably cover (nearly) the whole
+// function because the emitter renames registers globally.
+struct LocCand {
+    int kind = 0;        // 1=fbreg, 2=register
+    int64_t fbreg = 0;
+    int reg = -1;
+};
+
+// Collects slots described by a DW_AT_location attribute within
+// [fnBegin, fnEnd). `allowReg` permits register candidates from plain
+// exprloc locations — callers restrict that to variables whose DIE sits
+// directly under the subprogram (whole-function scope); loclist register
+// entries must cover >=90% of the function range regardless.
+void collectLocSlots(const CuContext& cu, const AttrVal& loc,
+                     uint64_t fnBegin, uint64_t fnEnd, bool allowReg,
+                     std::vector<LocCand>& out) {
+    // DWARF <= 3 encodes loclist offsets as data4/data8; DWARF4+ uses
+    // sec_offset (a byte offset into .debug_loc for v<=4, into
+    // .debug_loclists for v5). DWARF5 additionally offers
+    // DW_FORM_loclistx, a ULEB index into the CU's .debug_loclists offset
+    // table (DW_AT_loclists_base).
+    const bool isLocOffset =
+        loc.form == kFormSecOffset || loc.form == kFormData4 ||
+        loc.form == kFormData8;
+    const bool isLocIndex = loc.form == kFormLoclistx;
+    if ((isLocOffset || isLocIndex) &&
+        (!cu.loclists.empty() || !cu.loc.empty())) {
+        // DW_LLE_offset_pair offsets are relative to the COMPILATION UNIT's
+        // base address (the CU DIE's DW_AT_low_pc), not the function's —
+        // a multi-function CU would otherwise shift every range by the
+        // low_pc delta and drop them all. When the CU DIE lacks
+        // DW_AT_low_pc we fall back to fnBegin, which is exact for
+        // single-function CUs (the common case for CU DIEs without an
+        // address) and merely imprecise for the rare multi-function CU
+        // that omits it — loclist entries then fail the range filters
+        // rather than misattributing names.
+        uint64_t cuBaseAddr = fnBegin;
+        if (!cu.dies.empty()) {
+            const auto& cd = cu.dies.front();
+            const auto clo = cd.attrs.find(kAttrLowPc);
+            if (clo != cd.attrs.end() && clo->second.kind == AttrKind::U64)
+                cuBaseAddr = clo->second.u;
+        }
+        // .debug_loclists is a DWARF5 section; DWARF<=4 CUs must read the
+        // .debug_loc {begin,end,len,expr} format even when a .debug_loclists
+        // section exists (mixed-version or crafted ELFs). A v5 CU with no
+        // .debug_loclists yields no entries rather than misparsing .debug_loc.
+        std::vector<LocEnt> ents;
+        if (cu.version >= 5) {
+            if (!cu.loclists.empty()) {
+                const size_t npos = static_cast<size_t>(-1);
+                size_t pos = npos;
+                if (isLocIndex) {
+                    pos = listIndexPos(cu.loclists, cu.loclistsBase, loc.u,
+                                       cu.offsetSize);
+                } else if (isLocOffset) {
+                    // The loclist class's DW_FORM_sec_offset operand is a
+                    // byte offset from the start of .debug_loclists — it is
+                    // NOT relative to DW_AT_loclists_base (which only
+                    // anchors the offset table used by loclistx).
+                    pos = static_cast<size_t>(loc.u);
+                }
+                if (pos != npos)
+                    ents = parseLocEntries(cu.loclists, pos, cu.addrSize,
+                                           cu.debugAddr, cuBaseAddr);
+            }
+        } else if (isLocOffset && !cu.loc.empty()) {
+            ents = parseLocEntries4(cu.loc, static_cast<size_t>(loc.u),
+                                    cu.addrSize, cuBaseAddr);
+        }
+        // Register candidates: merge each register's covered ranges, then
+        // accept only when the union covers ~the whole function.
+        std::unordered_map<int, std::vector<std::pair<uint64_t, uint64_t>>> regIv;
+        for (const LocEnt& e : ents) {
+            if (e.end <= fnBegin || e.begin >= fnEnd) continue;
+            const LocSlot s = parseLocExpr(e.expr);
+            if (s.kind == 1) {
+                out.push_back({1, s.fbreg, -1});
+            } else if (s.kind == 2 && s.reg > 0 && s.reg < 32) {
+                uint64_t b = e.begin > fnBegin ? e.begin : fnBegin;
+                uint64_t t = e.end < fnEnd ? e.end : fnEnd;
+                if (t > b) regIv[s.reg].push_back({b, t});
+            }
+        }
+        const uint64_t fnLen = fnEnd - fnBegin;
+        for (auto& [reg, ivs] : regIv) {
+            std::sort(ivs.begin(), ivs.end());
+            uint64_t cov = 0, curB = 0, curE = 0;
+            for (const auto& [b, e] : ivs) {
+                if (e <= curB) continue;
+                if (b > curE) { cov += curE - curB; curB = b; }
+                curE = std::max(curE, e);
+            }
+            cov += curE - curB;
+            // >=90% coverage: the register rename is faithful almost
+            // everywhere; boundary slivers stay on the ABI spelling.
+            // Multiply-free form: cov*10/fnLen*9 can wrap u64 when fnEnd
+            // is ~0 (no high_pc) or wrapped.
+            if (fnLen > 0 && cov >= fnLen - fnLen / 10)
+                out.push_back({2, 0, reg});
+        }
+        return;
+    }
+    if (loc.bytes.empty()) return;
+    const LocSlot s = parseLocExpr(loc.bytes);
+    if (s.kind == 1) {
+        out.push_back({1, s.fbreg, -1});
+    } else if (s.kind == 2 && allowReg && s.reg > 0 && s.reg < 32) {
+        out.push_back({2, 0, s.reg});
+    }
+}
+
+// True when the DIE's ancestor chain reaches the subprogram without crossing
+// a lexical block — i.e. the variable's scope is (approximately) the whole
+// function body, so a register location applies function-wide.
+bool wholeFunctionScope(const CuContext& cu, uint32_t dieOff) {
+    const auto it = cu.byOffset.find(dieOff);
+    if (it == cu.byOffset.end()) return false;
+    uint32_t cur = cu.dies[it->second].parent;
+    for (int depth = 0; depth < 64; ++depth) {
+        const auto pi = cu.byOffset.find(cur);
+        if (pi == cu.byOffset.end()) return false;
+        const Die& pd = cu.dies[pi->second];
+        if (pd.tag == kTagSubprogram) return true;
+        if (pd.tag == kTagLexicalBlock) return false;
+        if (!pd.hasParent) return false;
+        cur = pd.parent;
+    }
+    return false;
+}
+
+// Collects DW_TAG_variable DIE indices in a subprogram's subtree,
+// descending through lexical blocks but not into nested subprograms or
+// inlined instances (their variables belong to a different function).
+void collectLocalDies(const CuContext& cu, uint32_t dieOff,
+                      std::vector<uint32_t>& out, int depth) {
+    if (depth > 64) return;
+    const auto it = cu.children.find(dieOff);
+    if (it == cu.children.end()) return;
+    for (uint32_t ci : it->second) {
+        const Die& cd = cu.dies[ci];
+        if (cd.tag == kTagSubprogram || cd.tag == kTagInlinedSubroutine)
+            continue;
+        if (cd.tag == kTagVariable) out.push_back(ci);
+        collectLocalDies(cu, cd.offset, out, depth + 1);
+    }
+}
+
+// ---- .debug_line file table -----------------------------------------------
+//
+// String resolution context for line-header content fields. DWARF5 allows
+// DW_FORM_string/.debug_str (strp), DW_FORM_line_strp (.debug_line_str),
+// and the DW_FORM_strx* indexed forms — the latter resolve through the
+// CU's .debug_str_offsets contribution (base = DW_AT_str_offsets_base)
+// into .debug_str, exactly as strx attributes do in .debug_info. There is
+// no .debug_line_str_offsets section in DWARF (DWARF5 §6.2.4.1); the strx
+// forms never index .debug_line_str_offsets.
+struct LineStrCtx {
+    std::span<const uint8_t> strSec;        // .debug_str (strp, strx target)
+    std::span<const uint8_t> lineStrSec;    // .debug_line_str (line_strp)
+    std::span<const uint8_t> strOffsets;    // .debug_str_offsets (strx)
+    uint64_t strOffsetsBase = 0;            // CU's DW_AT_str_offsets_base
+    int offsetSize = 4;                     // dwarf32 entry width
+};
+
+// Resolves a DW_FORM_strx* index from a line-header field to a string.
+// Out-of-range indices or missing sections yield "" — the file entry
+// keeps its slot (empty name) so later indices stay aligned.
+std::string lineStrxAt(const LineStrCtx& ctx, uint64_t index) {
+    const uint64_t strOff =
+        strxEntryAt(ctx.strOffsets, ctx.strOffsetsBase, index, ctx.offsetSize);
+    if (strOff == ~uint64_t{0} || strOff > 0xffffffffull) return {};
+    return strAt(ctx.strSec, static_cast<uint32_t>(strOff));
+}
+
+// Reads one directory/file entry field of a DWARF5 line header. String
+// forms land in `str`; everything else is consumed and counted in `num`.
+// Unsupported forms (addrx/indirect/split-dwarf strp_sup) return false so
+// the caller can abandon the table rather than misalign every later entry.
+bool readLineField(Reader& r, uint64_t form, const LineStrCtx& lctx,
+                   std::string& str, uint64_t& num) {
+    str.clear();
+    num = 0;
+    switch (form) {
+        case kFormString: str = r.cstr(); return r.ok;
+        case kFormStrp:
+            num = r.u32();
+            str = strAt(lctx.strSec, static_cast<uint32_t>(num));
+            return r.ok;
+        case kFormLineStrp:
+            num = r.u32();
+            str = strAt(lctx.lineStrSec, static_cast<uint32_t>(num));
+            return r.ok;
+        case kFormStrx:
+        case kFormStrx1:
+        case kFormStrx2:
+        case kFormStrx3:
+        case kFormStrx4: {
+            // Indexed string into .debug_str_offsets -> .debug_str.
+            uint64_t idx = 0;
+            switch (form) {
+                case kFormStrx:  idx = r.uleb(); break;
+                case kFormStrx1: idx = r.u8(); break;
+                case kFormStrx2: idx = r.u16(); break;
+                case kFormStrx3:
+                    idx = static_cast<uint64_t>(r.u8()) |
+                          (static_cast<uint64_t>(r.u8()) << 8) |
+                          (static_cast<uint64_t>(r.u8()) << 16);
+                    break;
+                case kFormStrx4: idx = r.u32(); break;
+                default: break;
+            }
+            if (!r.ok) return false;
+            str = lineStrxAt(lctx, idx);
+            return true;
+        }
+        case kFormData1: num = r.u8(); return r.ok;
+        case kFormData2: num = r.u16(); return r.ok;
+        case kFormData4: num = r.u32(); return r.ok;
+        case kFormData8: num = r.u64(); return r.ok;
+        case kFormUdata: num = r.uleb(); return r.ok;
+        case kFormSdata: num = static_cast<uint64_t>(r.sleb()); return r.ok;
+        default: return false;
+    }
+}
+
+// Parses the file-name table of one .debug_line header at `offset`.
+// Returns names indexed by the DWARF decl_file value: DWARF5 indexes the
+// table directly (0 = the CU's primary file); DWARF4 reserves index 0, so
+// a leading empty entry keeps later indices aligned. Empty result means
+// "no usable table" — callers treat source locations as best-effort.
+// Parsed .debug_line unit header: the file table plus everything the
+// line-number state machine needs. progPos/progEnd bound the bytecode.
+struct LineHeader {
+    std::vector<std::string> files;
+    size_t progPos = 0;
+    size_t progEnd = 0;
+    uint16_t version = 0;
+    uint8_t minLen = 1;
+    uint8_t maxOps = 1;
+    int8_t lineBase = -5;
+    uint8_t lineRange = 14;
+    uint8_t opcodeBase = 13;
+    uint8_t addrSize = 4;
+};
+
+bool parseLineHeader(std::span<const uint8_t> sec, uint32_t offset,
+                     const LineStrCtx& lctx, uint8_t defAddrSize,
+                     LineHeader& h) {
+    if (offset + 6 > sec.size()) return false;
+    Reader r{sec};
+    r.pos = offset;
+    const uint32_t unitLen = r.u32();
+    if (!r.ok || unitLen == 0 || unitLen == 0xffffffffu ||
+        r.pos + unitLen > sec.size())
+        return false;
+    const size_t unitEnd = r.pos + unitLen;
+    r.limit = unitEnd;
+    h.progEnd = unitEnd;
+    const uint16_t version = r.u16();
+    if (!r.ok || version < 2 || version > 5) return false;
+    h.version = version;
+    if (version >= 5) {
+        h.addrSize = r.u8();
+        r.u8();  // segment_selector
+    } else {
+        // Pre-v5 line headers carry no address_size field: set_address
+        // operands are the target's address size, supplied by the CU.
+        h.addrSize = defAddrSize;
+    }
+    // set_address shifts by 8*i — addr_size > 8 is UB; >8 is invalid.
+    if (!r.ok || h.addrSize < 1 || h.addrSize > 8) return false;
+    const uint32_t headerLen = r.u32();
+    if (!r.ok) return false;
+    // header_length counts the bytes between this field and the first line
+    // program byte. Bound every header/table read to that point so a table
+    // that claims more entries than the header holds cannot read program
+    // bytes (or fail open into the next line unit).
+    const size_t headerStart = r.pos;
+    if (headerLen > unitEnd - headerStart) return false;
+    const size_t progPos = headerStart + headerLen;
+    r.limit = progPos;
+    h.progPos = progPos;
+
+    const auto fail = [&]() { return false; };
+    // Line-number program header proper.
+    h.minLen = r.u8();       // minimum_instruction_length
+    // maximum_operations_per_instruction was added in DWARF4; v2/v3 line
+    // headers go straight from minimum_instruction_length to
+    // default_is_stmt (reading it for v3 would misalign the whole header).
+    if (version >= 4) h.maxOps = r.u8();
+    r.u8();                  // default_is_stmt
+    h.lineBase = static_cast<int8_t>(r.u8());
+    h.lineRange = r.u8();
+    h.opcodeBase = r.u8();
+    // line_range is a divisor in the special-opcode advance math — a zero
+    // would fault; opcode_base bounds the standard_opcode_lengths skip.
+    if (!r.ok || h.opcodeBase < 1 || h.lineRange < 1 ||
+        r.pos + h.opcodeBase - 1 > progPos)
+        return fail();
+    r.skip(h.opcodeBase - 1);  // standard_opcode_lengths
+
+    if (version >= 5) {
+        // directory_entry_format pairs, then directory entries.
+        // (DWARF5: the two *_format_count fields are ubyte, not ULEB.)
+        const uint64_t dirFmtCount = r.u8();
+        std::vector<std::pair<uint64_t, uint64_t>> dirFmts;
+        for (uint64_t i = 0; i < dirFmtCount && r.ok; ++i) {
+            const uint64_t ct = r.uleb();
+            const uint64_t fm = r.uleb();
+            dirFmts.emplace_back(ct, fm);
+        }
+        const uint64_t dirCount = r.uleb();
+        // Zero format pairs with nonzero entries would consume no bytes per
+        // entry — an infinite loop on a huge ULEB count.
+        if (!r.ok || (dirFmtCount == 0 && dirCount != 0)) return fail();
+        for (uint64_t i = 0; i < dirCount && r.ok; ++i) {
+            for (const auto& f : dirFmts) {
+                std::string s; uint64_t n;
+                if (!readLineField(r, f.second, lctx, s, n))
+                    return fail();
+            }
+        }
+        // file_name_entry_format pairs, then file entries; content type
+        // 1 (DW_LNCT_path) carries the file name.
+        const uint64_t fileFmtCount = r.u8();
+        std::vector<std::pair<uint64_t, uint64_t>> fileFmts;
+        for (uint64_t i = 0; i < fileFmtCount && r.ok; ++i) {
+            const uint64_t ct = r.uleb();
+            const uint64_t fm = r.uleb();
+            fileFmts.emplace_back(ct, fm);
+        }
+        const uint64_t fileCount = r.uleb();
+        if (!r.ok || (fileFmtCount == 0 && fileCount != 0)) return fail();
+        // ULEB128 can claim absurd counts; the loop below is already bounded
+        // by r.ok, so cap only the reservation.
+        h.files.reserve(static_cast<size_t>(std::min<uint64_t>(fileCount, 1u << 16)));
+        for (uint64_t i = 0; i < fileCount && r.ok; ++i) {
+            std::string name;
+            for (const auto& f : fileFmts) {
+                std::string s; uint64_t n;
+                if (!readLineField(r, f.second, lctx, s, n))
+                    return fail();
+                if (f.first == 0x1) name = std::move(s);  // DW_LNCT_path
+            }
+            h.files.push_back(std::move(name));
+        }
+        if (!r.ok) return fail();
+    } else {
+        // DWARF2-4: NUL-terminated include directories, then file entries of
+        // (name, dir_idx, mtime, size) ending at an empty name.
+        for (;;) {
+            const std::string dir = r.cstr();
+            if (!r.ok || dir.empty()) break;
+        }
+        h.files.push_back("");  // index 0 is reserved in DWARF <= 4
+        for (;;) {
+            const std::string name = r.cstr();
+            if (!r.ok || name.empty()) break;
+            r.uleb(); r.uleb(); r.uleb();  // dir idx, mtime, size
+            h.files.push_back(name);
+        }
+        if (!r.ok) return fail();
+    }
+    // The program starts at headerStart + header_length regardless of how
+    // many bytes the tables consumed (r.pos <= progPos is guaranteed by
+    // the limit; well-formed units end the tables exactly there).
+    return true;
+}
+
+std::vector<std::string> parseLineFiles(std::span<const uint8_t> sec,
+                                        uint32_t offset,
+                                        const LineStrCtx& lctx,
+                                        uint8_t addrSize) {
+    LineHeader h;
+    if (!parseLineHeader(sec, offset, lctx, addrSize, h))
+        return {};
+    return std::move(h.files);
+}
+
+// Runs the DWARF line-number state machine over [progPos, progEnd) and
+// returns (address -> file/line) rows clipped to [lo, hi). File indices
+// resolve through the header's file table; rows arrive in address order.
+std::vector<DwarfLineRow> parseLineRows(std::span<const uint8_t> sec,
+                                        uint32_t offset,
+                                        const LineStrCtx& lctx,
+                                        uint8_t addrSize,
+                                        uint32_t lo, uint32_t hi) {
+    std::vector<DwarfLineRow> rows;
+    LineHeader h;
+    if (!parseLineHeader(sec, offset, lctx, addrSize, h) ||
+        h.progPos >= h.progEnd || h.progEnd > sec.size())
+        return rows;
+    Reader r{sec};
+    r.pos = h.progPos;
+    r.limit = h.progEnd;  // opcodes must not read into the next unit
+    const size_t end = h.progEnd;
+    const uint32_t fileInit = h.version >= 5 ? 0 : 1;
+
+    uint64_t addr = 0;
+    uint64_t opIndex = 0;
+    uint32_t file = fileInit;
+    int64_t line = 1;
+    const auto emitRow = [&]() {
+        if (addr < lo || addr >= hi || file >= h.files.size() || line <= 0)
+            return;
+        if (h.files[file].empty()) return;
+        DwarfLineRow row;
+        row.addr = static_cast<uint32_t>(addr);
+        row.file = h.files[file];
+        row.line = static_cast<int32_t>(
+            line > std::numeric_limits<int32_t>::max()
+                ? std::numeric_limits<int32_t>::max()
+                : line);
+        rows.push_back(std::move(row));
+    };
+    const auto resetSeq = [&]() {
+        addr = 0;
+        opIndex = 0;
+        file = fileInit;
+        line = 1;
+    };
+
+    while (r.ok && r.pos < end) {
+        const uint8_t op = r.u8();
+        if (!r.ok) break;
+        if (op == 0) {
+            // Extended opcode: uleb length, sub-opcode, operands.
+            const uint64_t len = r.uleb();
+            // Subtraction form: `r.pos + len` can wrap for len near 2^64.
+            if (!r.ok || len == 0 || len > end - r.pos) break;
+            const size_t extEnd = r.pos + len;
+            const uint8_t sub = r.u8();
+            switch (sub) {
+                case 1:  // end_sequence: emit the final row, reset state
+                    emitRow();
+                    resetSeq();
+                    break;
+                case 2: {  // set_address
+                    if (r.pos + h.addrSize <= extEnd) {
+                        uint64_t a = 0;
+                        for (uint32_t i = 0; i < h.addrSize; ++i)
+                            a |= static_cast<uint64_t>(r.u8()) << (8 * i);
+                        if (r.ok) { addr = a; opIndex = 0; }
+                    }
+                    break;
+                }
+                case 4:  // set_discriminator (operand skipped via extEnd)
+                    break;
+                default:
+                    break;  // define_file et al. — payload skipped below
+            }
+            r.pos = extEnd;
+            continue;
+        }
+        if (op < h.opcodeBase) {
+            // Standard opcodes: operand shapes are fixed per opcode, so
+            // standard_opcode_lengths is not needed.
+            switch (op) {
+                case 1:  // copy
+                    emitRow();
+                    opIndex = 0;
+                    break;
+                case 2:  // advance_pc
+                    addr += r.uleb() * h.minLen;
+                    opIndex = 0;
+                    break;
+                case 3: {  // advance_line — SLEB deltas can overflow int64
+                    const int64_t d = r.sleb();
+                    if (d > 0) {
+                        if (line > std::numeric_limits<int64_t>::max() - d)
+                            line = std::numeric_limits<int64_t>::max();
+                        else
+                            line += d;
+                    } else if (d < 0) {
+                        if (line < std::numeric_limits<int64_t>::min() - d)
+                            line = std::numeric_limits<int64_t>::min();
+                        else
+                            line += d;
+                    }
+                    break;
+                }
+                case 4:  // set_file
+                    file = static_cast<uint32_t>(r.uleb());
+                    break;
+                case 5:  // set_column
+                    r.uleb();
+                    break;
+                case 6:  // negate_stmt
+                case 7:  // set_basic_block
+                case 10: // set_prologue_end
+                case 11: // set_epilogue_begin
+                    break;
+                case 8: {  // const_add_pc == special opcode 255
+                    const uint64_t adjusted = 255 - h.opcodeBase;
+                    const uint64_t adv = adjusted / h.lineRange;
+                    addr += h.minLen *
+                            ((opIndex + adv) / std::max<uint8_t>(h.maxOps, 1));
+                    opIndex = (opIndex + adv) % std::max<uint8_t>(h.maxOps, 1);
+                    break;
+                }
+                case 9: {  // fixed_advance_pc: u16 operand
+                    if (r.pos + 2 <= end) {
+                        const uint16_t a =
+                            static_cast<uint16_t>(r.u8() |
+                                                  (static_cast<uint16_t>(r.u8()) << 8));
+                        if (r.ok) addr += a;
+                    } else {
+                        r.ok = false;
+                    }
+                    break;
+                }
+                case 12:  // set_isa
+                    r.uleb();
+                    break;
+                default:
+                    break;
+            }
+            continue;
+        }
+        // Special opcode: bundle advance + line advance + row.
+        const uint64_t adjusted = op - h.opcodeBase;
+        const uint64_t adv = adjusted / h.lineRange;
+        addr += h.minLen * ((opIndex + adv) / std::max<uint8_t>(h.maxOps, 1));
+        opIndex = (opIndex + adv) % std::max<uint8_t>(h.maxOps, 1);
+        line += static_cast<int64_t>(h.lineBase) +
+                static_cast<int64_t>(adjusted % h.lineRange);
+        emitRow();
+        opIndex = 0;
+    }
+    return rows;
+}
+
+}  // namespace
+
+DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
+                             std::span<const uint8_t> abbrevSec,
+                             std::span<const uint8_t> strSec,
+                             std::span<const uint8_t> lineStrSec,
+                             std::span<const uint8_t> lineSec,
+                             std::span<const uint8_t> loclistsSec,
+                             std::span<const uint8_t> addrSec,
+                             std::span<const uint8_t> locSec,
+                             std::span<const uint8_t> strOffsetsSec,
+                             std::span<const uint8_t> rnglistsSec) {
+    DwarfInfo info;
+    if (infoSec.empty() || abbrevSec.empty()) return info;
+
+    Reader r{infoSec};
+    while (r.ok && r.pos + 4 <= r.d.size()) {
+        const size_t unitStart = r.pos;
+        const uint32_t unitLength = r.u32();
+        if (!r.ok || unitLength == 0 || unitLength == 0xffffffffu) break;  // dwarf64 unsupported
+        const size_t unitEnd = r.pos + unitLength;
+        if (unitEnd > r.d.size()) break;
+        // Bound every read in this unit (header fields and DIE attributes)
+        // to unitEnd so a malformed DIE cannot pull bytes from the next CU.
+        r.limit = unitEnd;
+        const uint16_t version = r.u16();
+        if (!r.ok) break;
+        // Only DWARF2-5 use the unit_length/version/(unit_type/)abbrev_offset/
+        // addr_size header family this parser understands; anything else
+        // (v1, future versions) is skipped by unit length.
+        if (version < 2 || version > 5) {
+            r.pos = unitEnd;
+            r.limit = r.d.size();
+            continue;
+        }
+        uint8_t unitType = 0;
+        uint32_t abbrevOff = 0;
+        uint8_t addrSize = 4;
+        if (version >= 5) {
+            unitType = r.u8();
+            addrSize = r.u8();
+            abbrevOff = r.u32();
+        } else {
+            abbrevOff = r.u32();
+            addrSize = r.u8();
+        }
+        if (!r.ok || unitEnd <= r.pos) break;
+        // DW_UT_compile = 1; type/split units have different headers.
+        if (version >= 5 && unitType != 1) {
+            r.pos = unitEnd;
+            r.limit = r.d.size();
+            continue;
+        }
+        // addr_size feeds every DW_FORM_addr read and the .debug_loc entry
+        // widths; values outside [1,8] would fault the address math.
+        if (addrSize < 1 || addrSize > 8) {
+            r.pos = unitEnd;
+            r.limit = r.d.size();
+            continue;
+        }
+        CuContext cu;
+        cu.debugStr = strSec;
+        cu.lineStr = lineStrSec;
+        cu.loclists = loclistsSec;
+        cu.loc = locSec;
+        cu.rnglists = rnglistsSec;
+        cu.debugAddr = addrSec;
+        cu.strOffsets = strOffsetsSec;
+        cu.addrSize = addrSize;
+        cu.offsetSize = 4;  // dwarf32 only
+        cu.version = version;
+
+        AbbrevTable abbrevs;
+        if (!parseAbbrevTable(abbrevSec, abbrevOff, abbrevs)) {
+            r.pos = unitEnd;
+            r.limit = r.d.size();
+            continue;
+        }
+
+        const bool walked = walkDies(r, unitStart, unitEnd, abbrevs, cu,
+                                     0xffffffffu, 0);
+        r.pos = unitEnd;
+        r.limit = r.d.size();
+        r.ok = true;  // a malformed CU abandons only itself, not later CUs
+        if (!walked) continue;
+        // A well-formed CU's first DIE is the compile-unit DIE; every
+        // base/stmt_list attribute below is read from it unconditionally,
+        // so a crafted leading DIE of another tag would misdirect all
+        // downstream resolution for the unit.
+        if (cu.dies.empty() || cu.dies.front().tag != kTagCompileUnit)
+            continue;
+
+        // DWARF5 indexed forms: DW_AT_str_offsets_base / DW_AT_addr_base
+        // on the CU DIE locate this CU's .debug_str_offsets/.debug_addr
+        // tables. Both point at the first entry (past the contribution
+        // header) and may trail DIEs that already used strx/addrx forms,
+        // so strx values resolve lazily in resolveStr and addrx indices
+        // are patched here now that the base is known. This runs before
+        // the line-table parse because DW_FORM_strx* in .debug_line file
+        // entries indexes this same .debug_str_offsets contribution.
+        if (!cu.dies.empty()) {
+            const auto& cd = cu.dies.front();
+            const auto sb = cd.attrs.find(kAttrStrOffsetsBase);
+            if (sb != cd.attrs.end() && sb->second.kind == AttrKind::U64)
+                cu.strOffsetsBase = sb->second.u;
+            const auto ab = cd.attrs.find(kAttrAddrBase);
+            if (ab != cd.attrs.end() && ab->second.kind == AttrKind::U64)
+                cu.addrBase = ab->second.u;
+        }
+        // The CU DIE's DW_AT_stmt_list offsets into .debug_line; its file
+        // table resolves DW_AT_decl_file indices to source names.
+        if (!lineSec.empty() && !cu.dies.empty()) {
+            const auto sl = cu.dies.front().attrs.find(kAttrStmtList);
+            if (sl != cu.dies.front().attrs.end() &&
+                sl->second.kind == AttrKind::U64) {
+                const LineStrCtx lctx{strSec, lineStrSec, strOffsetsSec,
+                                      cu.strOffsetsBase, cu.offsetSize};
+                const uint32_t loff = static_cast<uint32_t>(sl->second.u);
+                cu.lineFiles = parseLineFiles(lineSec, loff, lctx,
+                                              static_cast<uint8_t>(cu.addrSize));
+                cu.lineRows = parseLineRows(lineSec, loff, lctx,
+                                            static_cast<uint8_t>(cu.addrSize),
+                                            0, 0xffffffffu);
+                // Sorted once per CU so per-function lookups can
+                // binary-search the [lowPc, highPc) window instead of
+                // scanning every row (O(functions x rows) otherwise).
+                std::sort(cu.lineRows.begin(), cu.lineRows.end(),
+                          [](const DwarfLineRow& a, const DwarfLineRow& b) {
+                              return a.addr < b.addr;
+                          });
+            }
+        }
+        if (cu.addrBase <= cu.debugAddr.size()) {
+            const auto entries =
+                cu.debugAddr.subspan(static_cast<size_t>(cu.addrBase));
+            for (auto& d : cu.dies) {
+                for (auto& [attrName, v] : d.attrs) {
+                    (void)attrName;
+                    if (v.kind == AttrKind::U64 &&
+                        (v.form == kFormAddrx || v.form == kFormAddrx1 ||
+                         v.form == kFormAddrx2 || v.form == kFormAddrx3 ||
+                         v.form == kFormAddrx4))
+                        v.u = addrTableAt(entries, v.u, cu.addrSize);
+                }
+            }
+        }
+        // DW_AT_loclists_base marks this CU's contribution inside
+        // .debug_loclists (first offset-table entry); DW_FORM_loclistx
+        // location attributes index that table. DW_FORM_sec_offset
+        // locations are section-absolute and ignore the base.
+        if (!loclistsSec.empty() && !cu.dies.empty()) {
+            const auto lb = cu.dies.front().attrs.find(kAttrLoclistsBase);
+            if (lb != cu.dies.front().attrs.end() &&
+                lb->second.kind == AttrKind::U64)
+                cu.loclistsBase = lb->second.u;
+        }
+        // DW_AT_rnglists_base is the .debug_rnglists counterpart for
+        // DW_FORM_rnglistx DW_AT_ranges.
+        if (!rnglistsSec.empty() && !cu.dies.empty()) {
+            const auto rb = cu.dies.front().attrs.find(kAttrRnglistsBase);
+            if (rb != cu.dies.front().attrs.end() &&
+                rb->second.kind == AttrKind::U64)
+                cu.rnglistsBase = rb->second.u;
+        }
+
+        // Extract subprograms.
+        for (const auto& d : cu.dies) {
+            if (d.tag != kTagSubprogram) continue;
+            // Inlined instances carry call-site attributes; declaration-only
+            // DIEs carry no usable signature of their own.
+            if (d.attrs.count(kAttrCallFile) || d.attrs.count(kAttrCallLine) ||
+                d.attrs.count(kAttrSpecification))
+                continue;
+            const auto lo = d.attrs.find(kAttrLowPc);
+            uint64_t fnLo = 0;
+            uint64_t rngEnd = 0;  // absolute end when bounds came from ranges
+            bool haveLo = false;
+            if (lo != d.attrs.end() && lo->second.kind == AttrKind::U64) {
+                fnLo = lo->second.u;
+                haveLo = true;
+            } else {
+                // No DW_AT_low_pc: a single contiguous DW_AT_ranges entry
+                // still identifies the function's extent — DW_FORM_rnglistx
+                // indexes the CU's .debug_rnglists offset table
+                // (DW_AT_rnglists_base), DW_FORM_sec_offset is a
+                // section-absolute offset. Disjoint multi-range functions
+                // stay unsupported: DwarfFunc models one [lowPc, highPc)
+                // window and gaps would misattribute addresses.
+                const auto rg = d.attrs.find(kAttrRanges);
+                if (rg != d.attrs.end()) {
+                    const std::vector<RngEnt> rs =
+                        resolveRanges(cu, rg->second);
+                    if (rs.size() == 1 && rs[0].end > rs[0].begin) {
+                        fnLo = rs[0].begin;
+                        rngEnd = rs[0].end;
+                        haveLo = true;
+                    }
+                }
+            }
+            if (!haveLo) continue;
+            // Concrete out-of-line copies of an abstract (inlined) function
+            // inherit their signature from the abstract_origin DIE.
+            const Die* sigDie = &d;
+            {
+                const auto ao = d.attrs.find(kAttrAbstractOrigin);
+                uint32_t cur = (ao != d.attrs.end() && ao->second.kind == AttrKind::Ref)
+                    ? static_cast<uint32_t>(ao->second.u) : 0xffffffffu;
+                for (int depth = 0; depth < 8 && cur != 0xffffffffu; ++depth) {
+                    const Die* od = dieAt(cu, cur);
+                    if (!od) break;
+                    sigDie = od;
+                    const auto ao2 = od->attrs.find(kAttrAbstractOrigin);
+                    if (ao2 == od->attrs.end() || ao2->second.kind != AttrKind::Ref)
+                        break;
+                    cur = static_cast<uint32_t>(ao2->second.u);
+                }
+            }
+            DwarfFunc f;
+            f.lowPc = static_cast<uint32_t>(fnLo);
+            const auto hi = d.attrs.find(kAttrHighPc);
+            if (hi != d.attrs.end() && hi->second.kind == AttrKind::U64) {
+                // u64 math: offset-form high_pc added to a u32 lowPc could
+                // wrap; an end <= lowPc or beyond 4 GiB silently drops all
+                // loclist ranges and line rows for the function.
+                const uint64_t endAddr =
+                    hi->second.uIsAddrForm
+                        ? hi->second.u
+                        : static_cast<uint64_t>(f.lowPc) + hi->second.u;
+                if (endAddr > f.lowPc && endAddr <= 0xffffffffull) {
+                    f.hasHighPc = true;
+                    f.highPc = static_cast<uint32_t>(endAddr);
+                }
+            } else if (rngEnd > f.lowPc && rngEnd <= 0xffffffffull) {
+                // Ranges-derived bound: the entry's end is already absolute.
+                f.hasHighPc = true;
+                f.highPc = static_cast<uint32_t>(rngEnd);
+            }
+            const auto tt = sigDie->attrs.find(kAttrType);
+            if (tt != sigDie->attrs.end() && tt->second.kind == AttrKind::Ref) {
+                std::unordered_set<uint32_t> visiting;
+                const std::string rt = resolveType(
+                    cu, static_cast<uint32_t>(tt->second.u), 0, visiting);
+                if (!rt.empty()) { f.hasRetType = true; f.retType = rt; }
+            } else {
+                f.returnsVoid = true;
+            }
+            // Formal parameters: direct children of the signature DIE in
+            // declaration order.
+            bool complete = true;
+            const auto cit = cu.children.find(sigDie->offset);
+            if (cit != cu.children.end()) {
+                for (uint32_t ci : cit->second) {
+                    const Die& pd = cu.dies[ci];
+                    if (pd.tag == kTagUnspecifiedParameters) {
+                        f.variadic = true;  // ...
+                        continue;
+                    }
+                    if (pd.tag != kTagFormalParameter) continue;
+                    if (pd.attrs.count(kAttrArtificial) ||
+                        pd.attrs.count(kAttrAbstractOrigin)) {
+                        complete = false;
+                        break;
+                    }
+                    DwarfParam prm;
+                    const auto nm = pd.attrs.find(kAttrName);
+                    if (nm != pd.attrs.end()) prm.name = resolveStr(cu, nm->second);
+                    const auto pt = pd.attrs.find(kAttrType);
+                    if (pt == pd.attrs.end() || pt->second.kind != AttrKind::Ref) {
+                        complete = false;
+                        break;
+                    }
+                    std::unordered_set<uint32_t> visiting;
+                    prm.type = resolveType(cu, static_cast<uint32_t>(pt->second.u),
+                                           0, visiting);
+                    if (prm.type.empty()) { complete = false; break; }
+                    if (const Die* sd = structPointee(
+                            cu, static_cast<uint32_t>(pt->second.u)))
+                        collectStructMembers(cu, *sd, prm);
+                    // The parameter's home slot (spill slot at -O0) lets
+                    // the emitter name `s0 - N` accesses after the param.
+                    // Loclist entries contribute every fbreg offset found
+                    // in the function's ranges; register locations are not
+                    // used for params (a0-a7 already carry param names).
+                    const auto ploc = pd.attrs.find(kAttrLocation);
+                    if (!prm.name.empty() && ploc != pd.attrs.end() &&
+                        widthOfTypeName(prm.type) > 0) {
+                        std::vector<LocCand> pc;
+                        collectLocSlots(cu, ploc->second, f.lowPc,
+                                        f.hasHighPc ? f.highPc : ~0ull,
+                                        false, pc);
+                        for (const LocCand& c : pc) {
+                            if (c.kind != 1) continue;
+                            DwarfLocal lv;
+                            lv.name = prm.name;
+                            lv.fbreg = c.fbreg;
+                            lv.type = prm.type;
+                            lv.width = widthOfTypeName(prm.type);
+                            lv.isParam = true;
+                            lv.paramIndex = static_cast<int>(f.params.size());
+                            f.locals.push_back(std::move(lv));
+                        }
+                    }
+                    f.params.push_back(std::move(prm));
+                }
+            }
+            f.paramsComplete = complete;
+            // Source location: decl_file/decl_line live on the signature
+            // DIE for abstract-origin copies, else on the concrete DIE.
+            {
+                const AttrVal* df = nullptr;
+                const AttrVal* dl = nullptr;
+                for (const Die* ld : {sigDie, &d}) {
+                    if (!df) {
+                        const auto it = ld->attrs.find(kAttrDeclFile);
+                        if (it != ld->attrs.end() && it->second.kind == AttrKind::U64)
+                            df = &it->second;
+                    }
+                    if (!dl) {
+                        const auto it = ld->attrs.find(kAttrDeclLine);
+                        if (it != ld->attrs.end() && it->second.kind == AttrKind::U64)
+                            dl = &it->second;
+                    }
+                }
+                if (df && dl && df->u < cu.lineFiles.size() &&
+                    !cu.lineFiles[df->u].empty()) {
+                    f.srcFile = cu.lineFiles[df->u];
+                    f.srcLine = static_cast<int>(dl->u);
+                }
+            }
+            // Local variables: DW_TAG_variable DIEs in the concrete body's
+            // subtree (and the abstract signature DIE's, for out-of-line
+            // copies whose declarations live there). Scalar/pointer types
+            // with fbreg or whole-function register locations qualify;
+            // aggregates keep their fbreg member layout. Loclists
+            // (DW_FORM_sec_offset/DW_FORM_loclistx into .debug_loclists)
+            // contribute every
+            // fbreg offset and >=90%-coverage register slots found in the
+            // function's PC ranges.
+            {
+                std::vector<uint32_t> varDies;
+                collectLocalDies(cu, d.offset, varDies, 0);
+                if (sigDie->offset != d.offset)
+                    collectLocalDies(cu, sigDie->offset, varDies, 0);
+                std::unordered_set<std::string> seen;
+                for (const DwarfLocal& pl : f.locals)
+                    seen.insert(pl.name + (pl.reg >= 0 && !pl.isParam
+                                               ? "@r" + std::to_string(pl.reg)
+                                               : "@f" + std::to_string(pl.fbreg)));
+                const uint64_t fnEnd = f.hasHighPc ? f.highPc : ~0ull;
+                for (uint32_t vi : varDies) {
+                    const Die& vd = cu.dies[vi];
+                    if (vd.attrs.count(kAttrArtificial)) continue;
+                    const auto nm = vd.attrs.find(kAttrName);
+                    const auto loc = vd.attrs.find(kAttrLocation);
+                    const auto tp = vd.attrs.find(kAttrType);
+                    if (nm == vd.attrs.end() || loc == vd.attrs.end() ||
+                        tp == vd.attrs.end() || tp->second.kind != AttrKind::Ref)
+                        continue;
+                    DwarfLocal base;
+                    base.name = resolveStr(cu, nm->second);
+                    if (base.name.empty()) continue;
+                    std::unordered_set<uint32_t> visiting;
+                    const uint32_t tref =
+                        static_cast<uint32_t>(tp->second.u);
+                    base.type = resolveType(cu, tref, 0, visiting);
+                    base.width = typeWidthBytes(cu, tref);
+                    if (base.type.empty()) continue;
+                    if (base.width <= 0) {
+                        // By-value aggregate local: keep the member layout
+                        // so `s0 - (base - off)` accesses print `v.member`.
+                        visiting.clear();
+                        const Die* ad = peelQualifiers(cu, tref, 0, visiting);
+                        if (!ad || (ad->tag != kTagStructureType &&
+                                    ad->tag != kTagUnionType &&
+                                    ad->tag != kTagClassType))
+                            continue;
+                        base.structName = aggregateName(cu, *ad);
+                        if (base.structName.empty()) continue;
+                        collectAggregateMembers(cu, *ad, base.structMembers);
+                        if (base.structMembers.empty()) {
+                            base.structName.clear();
+                            continue;
+                        }
+                        const auto bs = ad->attrs.find(kAttrByteSize);
+                        if (bs != ad->attrs.end() && bs->second.kind == AttrKind::U64)
+                            base.structSize = static_cast<int>(bs->second.u);
+                        base.type = "struct " + base.structName;
+                        base.width = base.structSize;
+                    }
+                    std::vector<LocCand> cands;
+                    collectLocSlots(cu, loc->second, f.lowPc, fnEnd,
+                                    wholeFunctionScope(cu, vd.offset), cands);
+                    for (const LocCand& c : cands) {
+                        if (c.kind == 2 && !base.structName.empty())
+                            continue;  // registers can't carry aggregates
+                        DwarfLocal lv = base;
+                        const std::string key =
+                            c.kind == 1
+                                ? lv.name + "@f" + std::to_string(c.fbreg)
+                                : lv.name + "@r" + std::to_string(c.reg);
+                        if (!seen.insert(key).second) continue;
+                        if (c.kind == 1) {
+                            lv.fbreg = c.fbreg;
+                        } else {
+                            lv.reg = c.reg;
+                        }
+                        f.locals.push_back(std::move(lv));
+                    }
+                }
+            }
+            // Line-program rows overlapping this function's address range
+            // become per-block source comments in the emitter. cu.lineRows
+            // is address-sorted, so binary-search the window.
+            if (f.hasHighPc && !cu.lineRows.empty()) {
+                const auto rowLo = std::lower_bound(
+                    cu.lineRows.begin(), cu.lineRows.end(), f.lowPc,
+                    [](const DwarfLineRow& r, uint32_t a) {
+                        return r.addr < a;
+                    });
+                const auto rowHi = std::lower_bound(
+                    rowLo, cu.lineRows.end(), f.highPc,
+                    [](const DwarfLineRow& r, uint32_t a) {
+                        return r.addr < a;
+                    });
+                f.lines.assign(rowLo, rowHi);
+            }
+            info.funcs[f.lowPc] = std::move(f);
+        }
+        info.ok = true;
+    }
+    return info;
+}
+
+DwarfInfo parseDwarf(const ElfFile& elf) {
+    const auto infoSec = elf.sectionBytes(".debug_info");
+    const auto abbrevSec = elf.sectionBytes(".debug_abbrev");
+    const auto strSec = elf.sectionBytes(".debug_str");
+    const auto lineStrSec = elf.sectionBytes(".debug_line_str");
+    const auto lineSec = elf.sectionBytes(".debug_line");
+    const auto loclistsSec = elf.sectionBytes(".debug_loclists");
+    const auto locSec = elf.sectionBytes(".debug_loc");
+    const auto addrSec = elf.sectionBytes(".debug_addr");
+    const auto strOffsetsSec = elf.sectionBytes(".debug_str_offsets");
+    const auto rnglistsSec = elf.sectionBytes(".debug_rnglists");
+    return parseDwarfSections(
+        infoSec ? *infoSec : std::span<const uint8_t>{},
+        abbrevSec ? *abbrevSec : std::span<const uint8_t>{},
+        strSec ? *strSec : std::span<const uint8_t>{},
+        lineStrSec ? *lineStrSec : std::span<const uint8_t>{},
+        lineSec ? *lineSec : std::span<const uint8_t>{},
+        loclistsSec ? *loclistsSec : std::span<const uint8_t>{},
+        addrSec ? *addrSec : std::span<const uint8_t>{},
+        locSec ? *locSec : std::span<const uint8_t>{},
+        strOffsetsSec ? *strOffsetsSec : std::span<const uint8_t>{},
+        rnglistsSec ? *rnglistsSec : std::span<const uint8_t>{});
+}
+
+}  // namespace dc

@@ -1,0 +1,136 @@
+#pragma once
+
+#include "dc/elf.hpp"
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace dc {
+
+// One struct/union member recovered from a DW_TAG_member DIE. `width` is
+// the member's size in bytes derived from its resolved canonical type (0
+// when unknown — e.g. nested aggregates).
+struct DwarfMember {
+    std::string name;
+    int64_t offset = 0;
+    int width = 0;
+    std::string type;  // canonical emitter type ("" when unresolved)
+    // DWARF bitfield members (DW_AT_bit_size + DW_AT_data_bit_offset in
+    // DWARF5, DW_AT_bit_offset + DW_AT_data_member_location in DWARF4):
+    // `bitOffset` is the member's absolute bit position within the
+    // containing entity, counted LSB-first from the entity's first byte
+    // (little-endian bit numbering); -1 marks an ordinary byte member.
+    // `bitSize` is the field width in bits (0 for byte members). For
+    // bitfields `offset`/`width` still describe the declared type's byte
+    // size so consumers can bound-check the bit range.
+    int64_t bitOffset = -1;
+    int bitSize = 0;
+};
+
+// One formal parameter recovered from DWARF debug info. `name` may be
+// empty (unnamed parameters still occupy an ABI slot); `type` is already
+// mapped into the emitter's canonical type vocabulary. When the parameter
+// is a pointer to a named aggregate, `structName`/`structMembers` carry
+// the pointee's layout so the emitter can print `p->member` instead of
+// offset arithmetic.
+struct DwarfParam {
+    std::string name;
+    std::string type;
+    std::string structName;
+    std::vector<DwarfMember> structMembers;
+};
+
+// One local variable's home slot recovered from DWARF debug info.
+// `fbreg` is the DW_OP_fbreg offset relative to the frame base — for
+// RV32 GCC binaries the CFI sets the frame base to s0, so a slot at
+// fbreg -36 is accessed as `s0 - 36`. `type`/`width` are the canonical
+// emitter type and its byte size, used to gate substitution so a byte
+// access never prints as a word-typed variable.
+struct DwarfLocal {
+    std::string name;
+    int64_t fbreg = 0;
+    std::string type;
+    int width = 0;
+    bool isParam = false;  // formal_parameter home slot (spill slot)
+    int paramIndex = -1;   // ABI arg index when isParam (a0 + index)
+    // Register-resident location (DW_OP_reg*): the variable lives in this
+    // architectural register for (part of) the function. -1 = none. Only
+    // populated when the location provably covers the whole function —
+    // the emitter renames the register globally, so partial coverage
+    // would mislabel unrelated values.
+    int reg = -1;
+    // By-value aggregate locals: member accesses at fbreg+offset print
+    // `name.member` instead of raw slot arithmetic.
+    std::string structName;
+    std::vector<DwarfMember> structMembers;
+    int structSize = 0;
+};
+
+// One row of the .debug_line line-number program: a machine address mapped
+// to a (file, line) pair. Rows are sorted by address; the source line for a
+// code address is the last row at or before it.
+struct DwarfLineRow {
+    uint32_t addr = 0;
+    std::string file;
+    int32_t line = 0;
+};
+
+// A subprogram's debug-info signature, keyed by its low_pc address.
+struct DwarfFunc {
+    uint32_t lowPc = 0;
+    uint32_t highPc = 0;
+    bool hasHighPc = false;
+    bool hasRetType = false;    // retType resolved to the canonical vocabulary
+    std::string retType;
+    bool returnsVoid = false;   // concrete subprogram with no DW_AT_type
+    bool paramsComplete = false;// every formal_parameter resolved
+    bool variadic = false;      // DW_TAG_unspecified_parameters seen (...)
+    std::vector<DwarfParam> params;
+    // Source location from DW_AT_decl_file/decl_line resolved through the
+    // CU's .debug_line file table. Empty srcFile = unknown.
+    std::string srcFile;
+    int srcLine = 0;
+    // Line-program rows clipped to [lowPc, highPc); empty when the CU has
+    // no line program or the function has no high_pc bound.
+    std::vector<DwarfLineRow> lines;
+    // DW_TAG_variable / formal_parameter home slots with simple
+    // DW_OP_fbreg locations (frame-base-relative stack slots).
+    std::vector<DwarfLocal> locals;
+};
+
+struct DwarfInfo {
+    // Function signatures keyed by low_pc (== the function's entry address
+    // for out-of-line definitions).
+    std::unordered_map<uint32_t, DwarfFunc> funcs;
+    bool ok = false;  // at least one compile unit parsed
+};
+
+// Parses .debug_info/.debug_abbrev/.debug_str/.debug_line_str for
+// DWARF2-DWARF5 C binaries (v2/v3/v4 share the pre-v5 CU and line-header
+// layouts; .debug_loc covers their loclist format). Returns an empty
+// DwarfInfo when the sections
+// are absent or malformed — callers treat that as "no debug info", never
+// an error. DWARF5 indexed forms resolve through their contribution
+// tables: strx* via .debug_str_offsets (DW_AT_str_offsets_base), addrx*
+// via .debug_addr (DW_AT_addr_base), loclistx via .debug_loclists
+// (DW_AT_loclists_base), and rnglistx via .debug_rnglists
+// (DW_AT_rnglists_base). Other unsupported forms (split-dwarf .dwo)
+// abandon the current compile unit only.
+DwarfInfo parseDwarf(const ElfFile& elf);
+
+// Span-based entry point (unit-testable without an ELF container).
+DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
+                             std::span<const uint8_t> abbrevSec,
+                             std::span<const uint8_t> strSec,
+                             std::span<const uint8_t> lineStrSec,
+                             std::span<const uint8_t> lineSec = {},
+                             std::span<const uint8_t> loclistsSec = {},
+                             std::span<const uint8_t> addrSec = {},
+                             std::span<const uint8_t> locSec = {},
+                             std::span<const uint8_t> strOffsetsSec = {},
+                             std::span<const uint8_t> rnglistsSec = {});
+
+}  // namespace dc

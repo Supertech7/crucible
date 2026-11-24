@@ -1,0 +1,316 @@
+# riscv-decomp User Manual
+
+`riscv-decomp` is a command-line decompiler for **RV32IMC/RVC** 32-bit
+RISC-V ELF binaries (plus raw firmware blobs). It lifts machine code to an
+internal IR, runs SSA construction and optimization passes, recovers control
+flow, and emits readable pseudo-C — with no external dependencies.
+
+This manual describes the current build. For internals and the engineering
+log see `Features/README.md` (architecture deep-dive) and `BUG_FIXES.md`
+(defect history).
+
+---
+
+## 1. Requirements and building
+
+- Windows: Visual Studio 2022+ build tools (MSVC), CMake ≥ 3.20, Ninja.
+- The codebase is C++20 and self-contained — no third-party libraries.
+- Python 3 is needed only to *generate* test fixtures, not to run the tool.
+
+```powershell
+cmake -S . -B build-msvc -G Ninja
+cmake --build build-msvc
+ctest --test-dir build-msvc          # 148 tests
+```
+
+The binary is `build-msvc/riscv-decomp.exe`. Test fixture:
+`build-msvc/sample.elf` (built by `tests/make_fixture.py`).
+
+---
+
+## 2. Quick start
+
+```powershell
+# List functions in a binary
+.\riscv-decomp.exe --list sample.elf
+
+# Decompile one function (by name, 0x-hex, or decimal address)
+.\riscv-decomp.exe --func add sample.elf
+.\riscv-decomp.exe --func 0x1000 sample.elf
+
+# Decompile everything
+.\riscv-decomp.exe --all sample.elf
+
+# Write output to a file
+.\riscv-decomp.exe --func main --output main.c sample.elf
+```
+
+Without `--func`/`--all`, a single-function binary decompiles directly and a
+multi-function binary prints the function list.
+
+---
+
+## 3. Command reference
+
+### Input modes
+
+| Flag | Description |
+|---|---|
+| `<elf>` | Positional path to an ELF32 RISC-V binary (the only required argument). |
+| `--raw ADDR` | Treat the input as a flat binary/firmware blob loaded at `ADDR` (`0x`-hex or decimal). The whole file becomes one executable section; entry defaults to `ADDR`. Stripped-style discovery supplies `sub_<hex>` names — all other modes work. |
+
+### Inventory and inspection
+
+| Flag | Description |
+|---|---|
+| `--list` | List function symbols (address, size, name) and exit. |
+| `--list-objects` | List `STT_OBJECT` data symbols. |
+| `--list-strings` | List discovered string literals with addresses. |
+| `--json` | Emit a JSON function inventory and exit. |
+| `--fid` | Print a per-function FNV-1a hash of raw bytes (library fingerprinting). |
+| `--xrefs` | List data references (objects/strings) per function. |
+| `--refs TARGET` | List functions referencing `TARGET` (name or address). |
+| `--search PAT` | Scan allocated section bytes for a hex pattern and exit. Bytes are hex pairs; whitespace optional; `?` wildcards a nibble. Examples: `"de ad ?? be ef"`, `"deadbeef"`, `"d? ad"`. Prints `0xADDR: bytes  [section] symbol[+off]` per hit (cap 1000 + `... N more`). Works with `--raw`. |
+| `--search-in SEC` | Restrict `--search` to one section name (unknown name is an error). |
+| `--stats` | Print IR counters and elapsed time to stderr (`functions`, `blocks`, `statements`, `calls`, `indirect_calls`, `tail_calls`, `switches`, `indirect`, `syscalls`, `bytes`, `failures`, `elapsed_ms`). |
+| `--progress` | Print `progress: [N] name @ 0xADDR` to stderr per function. |
+
+### Decompilation control
+
+| Flag | Description |
+|---|---|
+| `--func NAME\|ADDR` | Decompile one function. `NAME` matches exactly or as a unique substring; ambiguous names print candidates. |
+| `--all` | Decompile every function symbol. |
+| `--dump-ir` | Print the lifted IR before the C output. |
+| `--dump-cfg` | Print the control-flow graph before the C output. |
+| `--dump-disasm` | Print the disassembly before the C output. |
+| `--no-structure` | Emit labels/`goto` instead of structured `if`/`else`/loops/`switch`. |
+| `--with-callees` | Include direct callees recursively (bounded export). |
+| `--depth N` | Bound `--with-callees`/`--transitive` depth (`0` = roots only; default unlimited; max 1024). Also `--depth=N`. |
+| `--jobs N` | Worker threads for non-recursive builds (`0` = auto up to 64, `1`–`64` explicit; default auto = hardware concurrency capped at 64). Output order is unchanged. Recursive export stays sequential. |
+| `--output FILE` | Write pseudo-C to `FILE` instead of stdout. Also `--output=FILE`. |
+
+### Call graph
+
+| Flag | Description |
+|---|---|
+| `--list-callees` | List callee edges for `--func`/`--all` selections. |
+| `--list-callers` | List direct callers of the `--func` target. |
+| `--path FROM TO` | Print a call path between two functions (BFS). |
+| `--transitive` | List reachable callees/callers instead of direct edges. |
+| `--dot` | Export the call graph as Graphviz DOT. |
+
+Indirect calls whose callee register resolves to a **provable target set**
+(phi/select merges, all candidates executable) appear as real edges to every
+candidate; unresolvable sites appear as `?indirect?` nodes.
+
+### Emulation
+
+| Flag | Description |
+|---|---|
+| `--emulate FUNC [ARG ...]` | Execute `FUNC` (name, `0x`-hex, or decimal — a bare entry-point address works) in the built-in RV32IMC interpreter and print `a0`. Up to 8 numeric args map to `a0..a7`; `ra` halts at a sentinel; `sp` gets a private 64 KiB stack. Step budget: 10M instructions. Faults print `error: emulation faulted at pc=0x...`. |
+
+The interpreter covers the full integer/bitmanip/atomic/CSR/FP decode space.
+`ecall`/`ebreak` stop execution (no OS syscall emulation).
+
+### Interactive refinement
+
+| Flag | Description |
+|---|---|
+| `--rename OLD=NEW` | Rename a symbol (repeatable). `OLD` is a name or address; generated names (`sub_*`, `str_*`, `dc_*`) are protected. |
+| `--type FUNC=SIG` | Override a function signature (repeatable). `SIG` is `[ret][(p0,p1,...)]`, e.g. `--type add=uint32_t(uint32_t,int32_t)` or `--type f=void()`. Parameter types: `int8_t`/`uint8_t`/`int16_t`/`uint16_t`/`int32_t`/`uint32_t` and the pointer forms `int32_t *`/`uint8_t *`/`uint16_t *`. A bare type overrides only the return type. |
+| `--save FILE` | Write a project file capturing all recovered metadata (names, signatures, struct layouts, frame slots, source marks). |
+| `--load FILE` | Apply a `--save` project file instead of re-deriving DWARF metadata — works on stripped binaries and rebuilt ELFs with matching fingerprints. |
+
+Project files are versioned (currently v4); older versions load read-only
+compatible. `--load` warns when the ELF fingerprint differs.
+
+### MCP server (agent interface)
+
+| Flag | Description |
+|---|---|
+| `--mcp` | Run as an MCP (Model Context Protocol) server: newline-delimited JSON-RPC 2.0 on stdin/stdout. |
+
+Exposed tools: `decompile`, `list_functions`, `list_objects`,
+`list_strings`, `fid`, `xrefs`, `refs`, `callees`, `callers`, `call_path`,
+`emulate`, `rename`, `type_override`, `load_project`, `save_project`,
+`clear_overrides`. Session tools accumulate overrides applied to later
+calls. Each `tools/call` re-invokes the CLI, so the full pipeline is reused.
+The positional path/`--raw` become the default tool target. See §7.
+
+### Other
+
+| Flag | Description |
+|---|---|
+| `-h, --help` | Show usage and exit. |
+
+---
+
+## 4. Reading the output
+
+Emitted pseudo-C uses `stdint.h` types and a small set of `dc_*` helper
+functions for operations the target ISA expresses differently (e.g.
+`dc_f2u32`/`dc_u2f32` for float bit casts, `dc_clmul*` for carry-less
+multiply, `dc_ecall`/`dc_ebreak` markers). Helpers are emitted only when
+referenced.
+
+Common annotations:
+
+- `/* name @ 0xADDR (file.c:line) */` — DWARF declaration source location.
+- `L_xxxx: ; /* file.c:line */` — line-table marks on goto labels.
+- `/* WARNING: decode halted at 0x... */` — undecodable bytes truncated the
+  function; the function may be incomplete.
+- `str_xxxx /* "..." */`, `sub_xxxx`, `sys_*` — synthesized names for
+  strings, discovered functions, and Linux syscall wrappers.
+- `sret` — hidden struct-return pointer parameter.
+- `...` — variadic signature (detected from ABI register save area +
+  `va_list`-style frame walk).
+
+### Recovered constructs
+
+- **Structs**: register-based aggregates print as packed `struct S_<reg>`
+  types with `f_<off>` fields; DWARF-backed structs use real member names
+  (`p->x`). Uniform-indexing arrays stay pointer arithmetic.
+- **Bitfields**: contiguous mask/shift extract/insert idioms on struct
+  fields emit as `name : N` bitfield members when *every* access at that
+  field is an idiom access; DWARF `DW_AT_bit_size` members are authoritative.
+- **Enums**: dense jump-table switches (5–24 cases, span ≤1024, arbitrary
+  bases) emit `enum E_<fn>_<n>` with named cases.
+- **Switches**: jump-table recovery covers sparse labels, ranged values,
+  fallthrough, shared tails, and nested switches; multi-block bodies inline
+  through single-continuation chains.
+- **Signatures**: params/returns recover from ABI liveness; `--type` and
+  DWARF overrides are authoritative; FP params/results use `float`/`double`
+  with independent `fa0..fa7` argument sequences.
+- **Strings/objects**: `.rodata`/`.data` references resolve to named
+  literals and symbols.
+
+---
+
+## 5. DWARF debug info
+
+Binaries built with `-g` are parsed automatically — no flags needed:
+
+- **DWARF4 and DWARF5** compile units.
+- Function signatures (`DW_TAG_subprogram`), parameter names, return types.
+- Named aggregate members → `struct`/`p->member` output; **bitfield members**
+  (`DW_AT_bit_size`, `data_bit_offset`/`bit_offset`) emit as `:N` fields.
+- By-value aggregate locals and `fbreg` frame slots → named variables.
+- `.debug_line` → `file:line` marks on labels and declarations.
+- Indexed forms (`strx*`, `addrx*`, `loclistx`, `rnglistx`) resolve through
+  the DWARF5 contribution tables.
+
+Not supported: split-DWARF (`.dwp`); the offending compile unit is skipped,
+never fatal. Computed-value location expressions (`DW_OP_entry_value`,
+`DW_OP_piece`, etc.) are skipped.
+
+`--load` project files carry the same metadata forward for binaries without
+`-g`.
+
+---
+
+## 6. Project files (iterative analysis)
+
+The intended workflow for stripped or partially-known binaries:
+
+```powershell
+.\riscv-decomp.exe --all --save work.dcp sample.elf     # 1. analyze + save
+.\riscv-decomp.exe --load work.dcp --func foo sample.elf # 2. refine
+.\riscv-decomp.exe --load work.dcp --rename sub_1000=helper --type helper=uint32_t(uint32_t) sample.elf
+.\riscv-decomp.exe --load work.dcp --all --save work.dcp sample.elf  # 3. iterate
+```
+
+- `--save` captures names, signatures, struct layouts, frame slots, and
+  source marks for every analyzed function.
+- `--load` replays them; explicit `--rename`/`--type` on the command line
+  win over project values. A fingerprint check warns when the ELF changed.
+- Project format is versioned; files from older versions still load.
+
+---
+
+## 7. MCP server
+
+`--mcp` starts a stdio JSON-RPC 2.0 server for agentic/tooling use:
+
+```powershell
+.\riscv-decomp.exe --mcp sample.elf    # sample.elf is the default target
+```
+
+Protocol: newline-delimited JSON-RPC 2.0 (`initialize`, `tools/list`,
+`tools/call`, `ping`). Diagnostics go to stderr; stdout carries only JSON.
+
+Tools accept a `path` argument to override the default target. Session
+tools (`rename`, `type_override`, `load_project`) accumulate state applied
+to subsequent calls; `clear_overrides` resets.
+
+Example session:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"decompile","arguments":{"function":"add"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rename","arguments":{"old":"add","new":"myadd"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"decompile","arguments":{"function":"myadd"}}}
+```
+
+Tool calls run in-process against a cached session: the ELF load,
+function discovery, DWARF merge, per-function built IR, and the
+whole-program call graph are computed once and reused across calls.
+Session overrides (`rename`, `type_override`, `load_project`) change
+the session key, so they transparently rebuild the cached state exactly
+like fresh CLI flags. If in-process execution is unavailable the server
+falls back to spawning the CLI as a child process.
+
+The `mcp_server` ctest (`tests/check_mcp.py`) exercises a full session.
+
+---
+
+## 8. Supported ISA
+
+- **Base**: RV32I + compressed (RV32C/RVC) + M extension.
+- **Bitmanip**: Zba/Zbb/Zbs/Zbc/Zbkb/Zbkx/Zbp (incl. `xperm.n/b/h` —
+  funct3=6 is unratified Zbp draft, decoded with draft mnemonics),
+  Zicond, `slli.uw`/`add.uw`/`shNadd.uw`.
+- **Atomics**: RV32A (`lr.w`/`sc.w`/all AMOs).
+- **FP**: RV32F + RV32D (params, returns, `fcvt`, FMA, loads/stores).
+- **Privileged**: Zicsr CSR ops, `ecall`/`ebreak`/`mret`/`sret`/`uret`/`wfi`/
+  `fence.i` markers.
+- **Not supported**: RV64, non-RISC-V architectures, custom-ISA plugins.
+
+---
+
+## 9. Troubleshooting
+
+| Symptom | Likely cause / fix |
+|---|---|
+| `error: no function matches 'X'` | Symbol absent (stripped binary). Use `--list`, `sub_<hex>` names, or an address. |
+| `error: ambiguous function name` | Substring matched several symbols — use the full name or address. |
+| Output contains `intptr_t` casts | Frame recovery couldn't model the access (byte/half or dynamic offset); explicit memory form is emitted. |
+| `goto *((void *)(intptr_t)(...))` | Irrecoverable indirect jump (no bounded jump table). |
+| `/* WARNING: decode halted at 0x... */` | Undecodable bytes mid-function; output may be incomplete. |
+| `?indirect?` in call graph | Indirect call with no provable target set. |
+| `--load` fingerprint warning | The ELF changed since `--save`; metadata may not line up — re-`--save` or accept stale names. |
+| `--emulate` faults | Unmapped access, bad args, or runaway past the 64 KiB stack; check `pc=` in the error. |
+| `--emulate` "exceeded step budget" | Infinite loop or very long computation; budget is 10M steps. |
+
+Exit codes: `0` success, `1` resolution/emulation failure, `2` usage or
+input error.
+
+---
+
+## 10. Testing
+
+`ctest --test-dir build-msvc` runs 148 tests: unit tests (`dc_tests`),
+DWARF parser tests (`dc_dwarf_tests`), per-function end-to-end
+decompilation checks, switch/jump-table fixtures, stripped-binary
+discovery, call-graph queries, `--jobs` determinism, `--emulate`,
+`--raw`, project save/load round-trips, and the `mcp_server` session test.
+
+A `differential` test additionally cross-checks decompiled logic against
+the interpreter when a C toolchain (gcc/g++) is available.
+
+---
+
+*Keep this manual in sync with `src/main.cpp` usage text,
+`CMakeLists.txt` test targets, and the Roadmap section of
+`Features/README.md`.*

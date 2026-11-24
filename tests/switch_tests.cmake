@@ -1,0 +1,226 @@
+# E2E tests for switch/jump-table recovery (owned by the switch workstream).
+# Included from CMakeLists.txt inside the Python3 block; DC_FIXTURE is in scope.
+
+add_test(NAME decompile_switchfn COMMAND $<TARGET_FILE:riscv-decomp> --func switchfn ${DC_FIXTURE})
+set_tests_properties(decompile_switchfn PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\)"
+    FAIL_REGULAR_EXPRESSION "goto \\*")
+
+add_test(NAME decompile_switchfn_case0 COMMAND $<TARGET_FILE:riscv-decomp> --func switchfn ${DC_FIXTURE})
+set_tests_properties(decompile_switchfn_case0 PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "case 0:"
+    FAIL_REGULAR_EXPRESSION "L_1266")
+
+add_test(NAME decompile_switchfn_case3 COMMAND $<TARGET_FILE:riscv-decomp> --func switchfn ${DC_FIXTURE})
+set_tests_properties(decompile_switchfn_case3 PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "case 3:"
+    FAIL_REGULAR_EXPRESSION "L_127e")
+
+add_test(NAME decompile_switchfn_default COMMAND $<TARGET_FILE:riscv-decomp> --func switchfn ${DC_FIXTURE})
+set_tests_properties(decompile_switchfn_default PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "default:"
+    FAIL_REGULAR_EXPRESSION "L_1286")
+
+# The jump-table bounds check is subsumed by the switch's default arm: no
+# redundant `if (a0 >=u N) goto` guard may be emitted ahead of the switch.
+add_test(NAME decompile_switchfn_noguard COMMAND $<TARGET_FILE:riscv-decomp> --func switchfn ${DC_FIXTURE})
+set_tests_properties(decompile_switchfn_noguard PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\)"
+    FAIL_REGULAR_EXPRESSION ">=u")
+
+add_test(NAME decompile_switchfn_flat COMMAND $<TARGET_FILE:riscv-decomp> --no-structure --func switchfn ${DC_FIXTURE})
+set_tests_properties(decompile_switchfn_flat PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\)")
+
+# A computed (non-table) indirect jump must NOT be turned into a switch.
+# computed: tableless affine dispatch `jr base + (a0 & 1) * 8`. The bounded
+# index (mask 1 -> two targets, both block leaders) recovers as a switch on
+# the mask expression; the two-target switch then folds to a CondJump whose
+# bare-return arms collapse to the source ternary.
+add_test(NAME decompile_indirect COMMAND $<TARGET_FILE:riscv-decomp> --func computed ${DC_FIXTURE})
+set_tests_properties(decompile_indirect PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "return a0 & 1 [?] 222 : 111"
+    FAIL_REGULAR_EXPRESSION "switch \\(|goto \\*")
+
+# swjoin: every case body ends in a jump to a shared join block that continues
+# with `return a0`. Jump-to-shared-return folding turns each arm into a direct
+# `return K` — even cleaner than break arms.
+add_test(NAME decompile_swjoin COMMAND $<TARGET_FILE:riscv-decomp> --func swjoin ${DC_FIXTURE})
+set_tests_properties(decompile_swjoin PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 0:"
+)
+
+add_test(NAME decompile_swjoin_break COMMAND $<TARGET_FILE:riscv-decomp> --func swjoin ${DC_FIXTURE})
+set_tests_properties(decompile_swjoin_break PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "return 10"
+    FAIL_REGULAR_EXPRESSION "break\;")
+
+add_test(NAME decompile_swjoin_noarm COMMAND $<TARGET_FILE:riscv-decomp> --func swjoin ${DC_FIXTURE})
+set_tests_properties(decompile_swjoin_noarm PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    FAIL_REGULAR_EXPRESSION "case 0: goto")
+
+# swif: case 0's body was a three-block if/else diamond reconverging at the
+# shared join. Path-sensitive folding now proves `a0 < 6` always true under
+# case 0 (a0 == 0), so the arm collapses to its taken branch.
+add_test(NAME decompile_swif COMMAND $<TARGET_FILE:riscv-decomp> --func swif ${DC_FIXTURE})
+set_tests_properties(decompile_swif PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*return 2"
+    FAIL_REGULAR_EXPRESSION "if \\(a0 < 6\\);case 0: goto"
+)
+
+add_test(NAME decompile_swif_break COMMAND $<TARGET_FILE:riscv-decomp> --func swif ${DC_FIXTURE})
+set_tests_properties(decompile_swif_break PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "return 7"
+    FAIL_REGULAR_EXPRESSION "break\;")
+
+# swoff: the table index is `a0 - 5`; recovery should switch on `a0` and keep
+# the original case labels 5..8 instead of normalized labels 0..3.
+add_test(NAME decompile_swoff COMMAND $<TARGET_FILE:riscv-decomp> --func swoff ${DC_FIXTURE})
+set_tests_properties(decompile_swoff PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 5:.*case 8:"
+    FAIL_REGULAR_EXPRESSION "a0 - 5;case 0:"
+)
+
+add_test(NAME decompile_swoff_default COMMAND $<TARGET_FILE:riscv-decomp> --func swoff ${DC_FIXTURE})
+set_tests_properties(decompile_swoff_default PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "default:"
+    FAIL_REGULAR_EXPRESSION "goto \\*")
+
+# swsparse: jump-table slots 2 and 5 alias the default arm, so the recovered
+# case values are the sparse set {0,1,3,4,6,7} — real labels, not 0..7 — and
+# the widened enum recovery names them.
+add_test(NAME decompile_swsparse COMMAND $<TARGET_FILE:riscv-decomp> --func swsparse ${DC_FIXTURE})
+set_tests_properties(decompile_swsparse PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case E_swsparse_0_3:"
+    FAIL_REGULAR_EXPRESSION "goto \\*")
+
+add_test(NAME decompile_swsparse_enum COMMAND $<TARGET_FILE:riscv-decomp> --func swsparse ${DC_FIXTURE})
+set_tests_properties(decompile_swsparse_enum PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "E_swsparse_0_3 = 3.*E_swsparse_0_7,")
+
+# swbig: the table index is `a0 - 300`; labels 300..305 sit outside the old
+# [0,255] enum window but inside the widened span, so they still recover.
+add_test(NAME decompile_swbig COMMAND $<TARGET_FILE:riscv-decomp> --func swbig ${DC_FIXTURE})
+set_tests_properties(decompile_swbig PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case E_swbig_0_300:.*case E_swbig_0_305:"
+    FAIL_REGULAR_EXPRESSION "goto \\*")
+
+add_test(NAME decompile_swbig_enum COMMAND $<TARGET_FILE:riscv-decomp> --func swbig ${DC_FIXTURE})
+set_tests_properties(decompile_swbig_enum PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "E_swbig_0_300 = 300")
+
+# swfall: case 2 falls through into default and default falls through into
+# the shared join — TermKind::Fall bodies inline without `break`.
+add_test(NAME decompile_swfall COMMAND $<TARGET_FILE:riscv-decomp> --func swfall ${DC_FIXTURE})
+set_tests_properties(decompile_swfall PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 2:.*a0 \\+= 4.*default:"
+    FAIL_REGULAR_EXPRESSION "goto \\*")
+
+# swnest: a nested jump-table switch inside an outer case body. The inner
+# dispatch must also recover (as a second switch), not degrade to goto *.
+add_test(NAME decompile_swnest COMMAND $<TARGET_FILE:riscv-decomp> --func swnest ${DC_FIXTURE})
+set_tests_properties(decompile_swnest PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*switch \\(a1\\).*case 0:.*return 21"
+    FAIL_REGULAR_EXPRESSION "goto \\*")
+
+# swshare: multi-block case bodies whose exits forward through a shared tail
+# (`r += 10`) to the join must still inline instead of degrading to goto arms.
+add_test(NAME decompile_swshare COMMAND $<TARGET_FILE:riscv-decomp> --func swshare ${DC_FIXTURE})
+set_tests_properties(decompile_swshare PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 2:.*default:.*return 109"
+    FAIL_REGULAR_EXPRESSION "case 2: goto|default: goto|goto \\*")
+
+# swcmp: sparse compare chain (li+beq per case, no jump table). Four cases
+# with widely scattered values recover as a switch with bare integer labels —
+# the span is far beyond the enum window, so `case 300:`-style ints print.
+add_test(NAME decompile_swcmp COMMAND $<TARGET_FILE:riscv-decomp> --func swcmp ${DC_FIXTURE})
+set_tests_properties(decompile_swcmp PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 3:.*case 100:.*case 700:.*case -40:.*default:"
+    FAIL_REGULAR_EXPRESSION "goto \\*|if \\(a0 == 3\\)")
+
+add_test(NAME decompile_swcmp_flat COMMAND $<TARGET_FILE:riscv-decomp> --no-structure --func swcmp ${DC_FIXTURE})
+set_tests_properties(decompile_swcmp_flat PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 700: goto L_"
+    FAIL_REGULAR_EXPRESSION "goto \\*")
+
+# swcmpdense: five dense cases (10..14) in a compare chain — qualifies for
+# enum recovery, so labels print as E_swcmpdense_0_<value> enumerators.
+add_test(NAME decompile_swcmpdense COMMAND $<TARGET_FILE:riscv-decomp> --func swcmpdense ${DC_FIXTURE})
+set_tests_properties(decompile_swcmpdense PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case E_swcmpdense_0_10:.*case E_swcmpdense_0_14:.*default:"
+    FAIL_REGULAR_EXPRESSION "goto \\*")
+
+add_test(NAME decompile_swcmpdense_enum COMMAND $<TARGET_FILE:riscv-decomp> --func swcmpdense ${DC_FIXTURE})
+set_tests_properties(decompile_swcmpdense_enum PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "E_swcmpdense_0_10 = 10.*E_swcmpdense_0_14,")
+
+# swcmpno: four cases (dense enough) but the second compare block contains a
+# store — a side effect mid-dispatch — so the chain must stay an if-chain.
+add_test(NAME decompile_swcmpno COMMAND $<TARGET_FILE:riscv-decomp> --func swcmpno ${DC_FIXTURE})
+set_tests_properties(decompile_swcmpno PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "return 210"
+    FAIL_REGULAR_EXPRESSION "switch \\(|goto \\*")
+
+# swgrange: two signed guards (`a <s 5`, `a >=s 9`) prove the range [5,8]
+# jointly — neither is a parseSwitchBound shape alone. Recovery must switch
+# on the original value with real labels 5..8 and collapse both guards.
+add_test(NAME decompile_swgrange COMMAND $<TARGET_FILE:riscv-decomp> --func swgrange ${DC_FIXTURE})
+set_tests_properties(decompile_swgrange PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 5:.*case 8:.*default:"
+    FAIL_REGULAR_EXPRESSION "goto \\*")
+
+add_test(NAME decompile_swgrange_flat COMMAND $<TARGET_FILE:riscv-decomp> --no-structure --func swgrange ${DC_FIXTURE})
+set_tests_properties(decompile_swgrange_flat PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 5: goto")
+
+# swgrangeu: the same two-guard shape under unsigned compares (bltu/bgeu).
+add_test(NAME decompile_swgrangeu COMMAND $<TARGET_FILE:riscv-decomp> --func swgrangeu ${DC_FIXTURE})
+set_tests_properties(decompile_swgrangeu PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 5:.*case 8:.*default:"
+    FAIL_REGULAR_EXPRESSION "goto \\*")
+
+# swpic: PIC/offset jump table — entries are offsets relative to an auipc
+# anchor; recovery must add the anchor back to get absolute targets.
+add_test(NAME decompile_swpic COMMAND $<TARGET_FILE:riscv-decomp> --func swpic ${DC_FIXTURE})
+set_tests_properties(decompile_swpic PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 0:.*case 3:.*default:"
+    FAIL_REGULAR_EXPRESSION "goto \\*")
+
+# swmask: `a & 7` is mask-bounded, so the eight-slot table needs no range
+# proof. The redundant bounds check is NOT collapsed — it is a real guard
+# feeding the default arm — and the recovered switch dispatches on `a0 & 7`.
+add_test(NAME decompile_swmask COMMAND $<TARGET_FILE:riscv-decomp> --func swmask ${DC_FIXTURE})
+set_tests_properties(decompile_swmask PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0 & 7\\).*case E_swmask_0_7:.*default:"
+    FAIL_REGULAR_EXPRESSION "goto \\*")

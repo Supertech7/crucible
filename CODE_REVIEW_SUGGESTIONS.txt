@@ -1,0 +1,218 @@
+riscv-decomp CODE REVIEW SUGGESTIONS
+=====================================
+
+1. ARCHITECTURE / MODULARITY
+----------------------------
+1.1 main.cpp is a god file (~1150 lines) mixing CLI parsing, call-graph
+construction, syscall-wrapper detection, _start/main heuristic naming, and
+output formatting. Split into:
+  - src/cli.cpp        (argument parsing, usage, validation)
+  - src/callgraph.cpp  (buildCallGraph, nodeName, printEdge)
+  - src/heuristics.cpp (syscallWrapperName, applyHeuristicNames,
+                        applyMainDetection, mainCandidate)
+  - src/output.cpp     (dumpIR/dumpCFG/dumpDisasm, printStats, printList)
+1.2 The call graph + heuristic naming both rebuild an identical "taken names"
+set via a duplicated collect lambda. Factor into one helper
+  collectTakenNames(elf, functions, discovered) -> unordered_set<string>.
+1.3 Error handling is inconsistent: some functions return std::optional with
+an out std::string& error; others return bool; ElfFile::load returns
+std::optional<ElfFile>. Standardize on std::expected<T, Error> (C++23) or a
+tiny dc::Result<T> wrapper so callers cannot ignore failures.
+
+2. IR / EXPRESSION NODES (ir.hpp, ir.cpp)
+-----------------------------------------
+2.1 Expr uses std::shared_ptr<const Expr> for immutability but every folding
+step allocates fresh nodes. Add hash-consing / interning (Expr::intern) so
+identical expression trees share one node; sameExpr then becomes pointer
+equality and folding becomes O(1) dedup.
+2.2 sameExpr() is a deep recursive tree comparison called in hot folding
+paths (Add/Mul/And/Or/Xor/comparison cases) with no memoization — O(n) per
+call, repeated. With hash-consing this collapses to pointer comparison.
+2.3 isPure() is recursive and repeatedly re-walked for the same subtrees.
+Cache purity on the Expr node (mutable bool computed once) or rely on
+hash-consed node identity.
+2.4 resolveRegExprs() allocates new shared_ptr nodes at every level with a
+depth cap but no visited-set; a deeply chained def-use can re-copy the same
+subtree many times. Consider resolving in-place with a worklist or capping
+total work, not just depth.
+2.5 evalBin shift cases (Shl/Shr/Sar) return std::nullopt when the shift
+amount is outside [0,31], but callers of makeBin that rely on folding must
+handle the nullopt — check that no caller dereferences a null folded result
+from evalBin (e.g. in the Add/Sub immediate-combine cases).
+2.6 wrap32() does static_cast<int32_t>(static_cast<uint32_t>(value)) — the
+int32_t from uint32_t conversion is implementation-defined pre-C++20; on
+all two's-complement targets it's fine, but add a static_assert or use
+bit_cast<uint32_t> for clarity.
+2.7 evalFpBin / evalFpUn evaluate in native double then narrow to float;
+document that this assumes FLT_EVAL_METHOD == 0 and IEEE-754 host, which is
+true on x86-64/ARM but not exotic hosts.
+2.8 BinOpSymbol reuses "+" for MulH/MulHSU/MulHU — the emitter must print
+dc_clmul*/dc_* helpers elsewhere; ensure there's no ambiguity when an
+expression tree mixes integer multiply with high-word multiply in one Bin
+node (they are distinct ops, fine).
+2.9 No unit tests exist for the IR folder (ir.cpp) beyond decoder tests in
+tests.cpp. Add a dc_ir_tests target exercising evalBin edge cases
+(INT32_MIN/-1, x/0=-1, x%0=x, power-of-two div/rem bias, clmul windows,
+fcmp NaN canonicalization) directly.
+
+3. PASSES (passes.cpp)
+----------------------
+3.1 Dead-assignment elimination relies on "call/syscall clobbers resolved
+back to the register-IR reaching def" — verify the reaching-def analysis
+treats a Call as defining ALL caller-saved regs even when resultUsed=false,
+otherwise a dead call's clobbered regs keep earlier defs alive.
+3.2 Store-to-load forwarding across CFG edges requires "every predecessor
+agrees" on the bound register — confirm the meet operation handles
+critical edges (split them before forwarding, or use phi-aware analysis).
+3.3 The cross-block CSE pass requires must-availability; confirm it
+conservatively bails on loop-backedges where a register is redefined on the
+back edge (kills the binding).
+3.4 No CTest target covers passes.cpp transforms (DCE, forwarding, CSE,
+void inference, frame recovery) in isolation — only end-to-end regex tests.
+Add pass-level unit tests with hand-built IR.
+3.5 The intra-statement CSE extracts pure subexpressions (cost >= 3) occurring
+>=2x into tmp_N defined "immediately before" the statement — verify tmp_N is
+dominated by all uses (it is, since it's in the same block before the stmt),
+but check cross-block uses of the enclosing statement don't read tmp_N
+out of scope.
+
+4. EMITTER (emit.cpp) / TYPE RECOVERY
+-------------------------------------
+4.1 Type inference merges pointer/narrow/int32/uint32 per register; the
+docs say "pointer/narrow param types are not pro..." (truncated) — confirm
+the recovery lattice has a defined bottom/top and demotion order (e.g.
+uint8_t < int32_t < uint32_t, pointer incompatibility) so conflicting uses
+don't flip-flop between runs.
+4.2 Interprocedural type feedback is "cycle-guarded" — confirm the guard
+is a proper visited-set per propagation, not just a depth cap, so recursive
+mutual recursion (A calls B calls A) terminates with stable types.
+4.3 sret detection: "a0 arrives as pointer-typed argument, only used through
+address shapes, returns a0 unmodified" — verify a function that returns a0
+after storing through it but also uses a0 as a plain int is NOT misdetected
+as sret.
+4.4 Variadic detection requires >=4 spilled arg registers + computed frame
+walk — confirm false positives are impossible for non-variadic functions
+that happen to spill a0-a3 and walk a frame array.
+4.5 FP args (fa0-fa7) "are not yet modeled as C call parameters" — calls
+with FP arguments print fa regs as undeclared locals; either add FP params
+to prototypes or document that --type is required. Pick one.
+
+5. DECODER / LIFTER (riscv.cpp)
+-------------------------------
+5.1 RVC expansion happens at decode time; mixed 16/32-bit streams are
+supported. Verify the decoder rejects unaligned 32-bit instruction starts
+and that c.jal/c.j target calculations handle the sign bit correctly.
+5.2 CSR reads/writes are "never folded, forwarded, or eliminated" — confirm
+isPure() excludes CsrRead/CsrAddr (it does) and that DCE/CSE treat Syscall
+with syscallNum>=2 as impure (it does via the Syscall kind).
+5.3 Atomic stores (LR/SC/AMO) are never eliminated/forwarded/CSE'd —
+confirm the lifter emits the paired Assign for sc.w's result register and
+that the emitter prints AMOs correctly.
+
+6. CFG / FUNCTION DISCOVERY (cfg.cpp)
+-------------------------------------
+5.x Stripped discovery: recursive traversal from entry + linear sweep.
+Jump-table arms are "claimed into their owning function" — confirm a table
+entry pointing into the MIDDLE of an already-claimed function doesn't split
+it or create overlapping blocks.
+6.2 Function extent fallback (to section end or next symtab function) is
+duplicated in syscallWrapperName and mainCandidate — factor into
+elf.sectionEndForSymbol(sym) or a cfg helper.
+
+7. ELF LOADER (elf.cpp / elf.hpp)
+---------------------------------
+7.1 Relocations: R_RISCV_32/64, RELATIVE, JUMP_SLOT, 32_PCREL applied in
+place; COPY/TLS/instruction-field skipped. Undefined-symbol relocs keep S=0
+but are tracked. Confirm JUMP_SLOT on a non-PLT data slot still prints
+extern correctly and that RELATIVE (no symbol) doesn't create an extern.
+7.2 isReadOnlyData() requires "allocated, non-writable, non-executable,
+file-backed" — confirm .rodata with SHF_ALLOC but no SHF_WRITE/EXECINSTR
+passes, and that .data.rel.ro (write-once) is NOT folded (it's writable).
+7.3 fingerprint() hashes only a head sample of .text — document that a
+rebuilt binary with identical head but different later code loads a stale
+project silently (warning only).
+
+8. INTERPRETER (interp.cpp)
+---------------------------
+8.1 The interpreter core "mirrors tests/difftest.cpp's independent reference
+implementation — shares no code." Confirm this is truly separate (copy-paste
+divergence risk) and both implement RV32M div/rem edge cases identically.
+8.2 Emulation budget is 10M steps; unbounded loops fault — document that
+--emulate on functions with infinite loops will not hang but may give a
+partial/failed result.
+8.3 Unmapped accesses fault with a diagnostic — confirm the stack (64 KiB
+private) and alloc sections are the only mapped regions, and that gp/tp
+relative accesses within the image map correctly.
+
+9. CLI / UX (main.cpp)
+----------------------
+9.1 --rename/--type are repeatable; duplicate NEW targets and NEW already
+used by a different symbol are errors — good. But "NEW names in the
+tmp_*/local_*/register namespace" rejection — confirm sanitizeName()
+is applied before the namespace check so "Tmp_0" (case-differing) isn't
+wrongly rejected/allowed.
+9.2 parseAddress() uses std::stoul with try/catch — replace with
+std::from_chars (no exceptions, faster) and keep the "0x hex else decimal"
+rule (don't use base 0 due to octal).
+9.3 --jobs defaults to "auto" but the help says default auto while C++ thread::hardware_concurrency()
+may return 0 — guard against 0.
+9.4 --depth=0 means "roots only" for --with-callees and --transitive —
+document in usage (already partially done).
+9.5 --output writes pseudo-C but --stats goes to stderr — good separation.
+Confirm --output file open failure is reported (ofstream failbit check).
+
+10. TESTS / BUILD (CMakeLists.txt, tests/)
+------------------------------------------
+10.1 CMake test properties use non-standard PASS_REGULAR_EXPRESSION_1/_2/…
+(CTest only reads PASS_REGULAR_EXPRESSION and FAIL_REGULAR_EXPRESSION).
+Verify these custom properties are actually consumed by a custom test
+wrapper or they are dead code. If dead, either remove or wire them.
+10.2 The differential test requires gcc/g++ and is skipped with return 77 on
+MSVC — provide a fallback (e.g. compare against the built-in interpreter
+only) so Windows CI still exercises differential logic.
+10.3 Tests are regex-matched on pseudo-C output — brittle to whitespace or
+token changes. Consider an IR-level golden-file test for stable functions
+(add, max, sum_to) in addition to regex e2e.
+10.4 No unit tests for passes.cpp, cfg discovery, or elf relocation
+application. Add targeted unit tests (can be in tests/ without the ELF
+fixture).
+10.5 build.ps1 falls back to CLion's bundled toolchain on Windows — document
+exact fallback path and required CMake/Ninja versions.
+
+11. DOCUMENTATION (README.md)
+-----------------------------
+11.1 The type-inference and control-flow sections are truncated at 2000 chars
+in the rendered README — check the source file isn't actually truncated
+(it reads as complete in the file; fine).
+11.2 Document that --type overrides flow through CalleeTypes and affect
+callers (interprocedural), with an example.
+11.3 Document the stderr/stdout contract explicitly: pseudo-C on stdout,
+stats/progress/errors on stderr (so users can redirect output cleanly).
+
+12. SAFETY / CORRECTNESS (quick wins)
+-------------------------------------
+12.1 main.cpp: readU16/readU32 return std::optional; syscallWrapperName and
+mainCandidate check `if (!half) return ""` / break — good. Confirm the
+`pc + 2 <= end` loop condition doesn't read past the section when a 4-byte
+instruction starts at end-2 (inner checks pc+4 > end exist).
+12.2 nodeName(): falls back to "sub_" + hexPlain(addr) — for indirect
+sites >= 0x80000000 this prints a synthetic-looking sub_ address that could
+be confused with a real function; the "?indirect?" label takes priority,
+fine.
+12.3 collectCallTargets() adds CondJump target/fallthrough when NOT block
+starts — these are treated as call targets for recursive export, meaning a
+conditional jump out of the function (e.g. to a shared epilogue) becomes a
+callee edge; confirm that's intended (it models "conditional tail call"
+edges).
+12.4 In parseSigOverride, paramsPart.find(',', start) searches from `start`
+but substr uses start correctly; the empty-param case "()" yields
+hasParams=true with empty inner -> zero params — correct.
+
+PRIORITY ORDER
+--------------
+High:  1.1 (split main.cpp), 2.1/2.2 (hash-consing + sameExpr perf),
+       3.4 (pass-level unit tests), 10.1 (verify CTest custom properties).
+Medium: 2.3 (purity caching), 4.1 (type lattice), 6.2 (extent helper),
+       9.2 (from_chars), 12.1 (bounds re-check).
+Low:   3.1/3.2/3.3 (analysis edge cases — verify, not necessarily change),
+       8.1 (interpreter divergence), 11.x (docs).

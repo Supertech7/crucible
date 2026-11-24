@@ -1,0 +1,1697 @@
+#include "dc/ir.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <optional>
+
+namespace dc {
+namespace {
+
+// RV32I values are 32-bit: every arithmetic result wraps modulo 2^32 and is
+// kept sign-extended so signed comparisons and Sar behave correctly.
+int32_t wrap32(int64_t value) {
+    return std::bit_cast<int32_t>(static_cast<uint32_t>(value));
+}
+
+std::optional<int64_t> evalBin(BinOp op, int64_t a, int64_t b) {
+    a = wrap32(a);
+    b = wrap32(b);
+    switch (op) {
+        case BinOp::Add: return wrap32(static_cast<int64_t>(static_cast<uint64_t>(a) + static_cast<uint64_t>(b)));
+        case BinOp::Sub: return wrap32(static_cast<int64_t>(static_cast<uint64_t>(a) - static_cast<uint64_t>(b)));
+        case BinOp::Mul: return wrap32(static_cast<int64_t>(static_cast<uint64_t>(a) * static_cast<uint64_t>(b)));
+        // High-word multiplies: operands are int32-normalized, so the signed
+        // products fit in int64 without overflow.
+        case BinOp::MulH: return wrap32((a * b) >> 32);
+        case BinOp::MulHU:
+            return wrap32(static_cast<int64_t>(
+                (static_cast<uint64_t>(static_cast<uint32_t>(a)) *
+                 static_cast<uint64_t>(static_cast<uint32_t>(b))) >> 32));
+        case BinOp::MulHSU:
+            return wrap32((a * static_cast<int64_t>(static_cast<uint32_t>(b))) >> 32);
+        case BinOp::Div:
+            // RV32M: no traps. x/0 = -1; INT32_MIN/-1 = INT32_MIN.
+            if (b == 0) return -1;
+            if (a == std::numeric_limits<int32_t>::min() && b == -1) return a;
+            return wrap32(a / b);
+        case BinOp::DivU:
+            if (b == 0) return -1;
+            return wrap32(static_cast<uint32_t>(a) / static_cast<uint32_t>(b));
+        case BinOp::Rem:
+            // RV32M: x%0 = x; INT32_MIN%-1 = 0.
+            if (b == 0) return a;
+            if (a == std::numeric_limits<int32_t>::min() && b == -1) return 0;
+            return wrap32(a % b);
+        case BinOp::RemU:
+            if (b == 0) return a;
+            return wrap32(static_cast<uint32_t>(a) % static_cast<uint32_t>(b));
+        case BinOp::And: return a & b;
+        case BinOp::Or: return a | b;
+        case BinOp::Xor: return a ^ b;
+        case BinOp::Shl:
+            if (b < 0 || b > 31) return std::nullopt;
+            return wrap32(static_cast<uint32_t>(a) << b);
+        case BinOp::Shr:
+            if (b < 0 || b > 31) return std::nullopt;
+            return wrap32(static_cast<uint32_t>(a) >> b);
+        case BinOp::Sar:
+            if (b < 0 || b > 31) return std::nullopt;
+            return static_cast<int32_t>(a) >> b;
+        case BinOp::Eq: return a == b ? 1 : 0;
+        case BinOp::Ne: return a != b ? 1 : 0;
+        case BinOp::Lt: return a < b ? 1 : 0;
+        case BinOp::Le: return a <= b ? 1 : 0;
+        case BinOp::Gt: return a > b ? 1 : 0;
+        case BinOp::Ge: return a >= b ? 1 : 0;
+        case BinOp::LtU: return static_cast<uint32_t>(a) < static_cast<uint32_t>(b) ? 1 : 0;
+        case BinOp::LeU: return static_cast<uint32_t>(a) <= static_cast<uint32_t>(b) ? 1 : 0;
+        case BinOp::GtU: return static_cast<uint32_t>(a) > static_cast<uint32_t>(b) ? 1 : 0;
+        case BinOp::GeU: return static_cast<uint32_t>(a) >= static_cast<uint32_t>(b) ? 1 : 0;
+        case BinOp::Clmul:
+        case BinOp::ClmulH:
+        case BinOp::ClmulR: {
+            // Zbc: carry-less (GF(2)) product of the low 32 bits, then the
+            // selected XLEN-bit window. Bit i of the product is the parity
+            // of pairs (j, i-j); computed as a shift-and-xor accumulation.
+            uint64_t p = 0;
+            uint64_t x = static_cast<uint32_t>(a);
+            uint64_t y = static_cast<uint32_t>(b);
+            while (y) {
+                if (y & 1) p ^= x;
+                x <<= 1;
+                y >>= 1;
+            }
+            const uint32_t lo = static_cast<uint32_t>(p);
+            const uint32_t hi = static_cast<uint32_t>(p >> 32);
+            const uint32_t mid = static_cast<uint32_t>(p >> 31);
+            if (op == BinOp::Clmul) return wrap32(lo);
+            if (op == BinOp::ClmulH) return wrap32(hi);
+            return wrap32(mid);
+        }
+    }
+    return std::nullopt;
+}
+
+// Split `base & imm` / `imm & base` into (base, mask); false when the node
+// is not an And with exactly one immediate side.
+bool andMaskParts(const ExprPtr& e, ExprPtr& base, int32_t& mask) {
+    if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::And) return false;
+    if (e->rhs->kind == Expr::Kind::Imm && e->lhs->kind != Expr::Kind::Imm) {
+        base = e->lhs;
+        mask = e->rhs->imm;
+        return true;
+    }
+    if (e->lhs->kind == Expr::Kind::Imm && e->rhs->kind != Expr::Kind::Imm) {
+        base = e->rhs;
+        mask = e->lhs->imm;
+        return true;
+    }
+    return false;
+}
+
+bool isCommutative(BinOp op) {
+    switch (op) {
+        case BinOp::Add:
+        case BinOp::Mul:
+        case BinOp::MulH:
+        case BinOp::MulHU:
+        case BinOp::And:
+        case BinOp::Or:
+        case BinOp::Xor:
+        case BinOp::Eq:
+        case BinOp::Ne:
+        case BinOp::Clmul:
+        case BinOp::ClmulH:
+        case BinOp::ClmulR:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Logical inverse of a comparison, for `(a < b) == 0` -> `a >= b` folds.
+BinOp invertComparison(BinOp op) {
+    switch (op) {
+        case BinOp::Eq: return BinOp::Ne;
+        case BinOp::Ne: return BinOp::Eq;
+        case BinOp::Lt: return BinOp::Ge;
+        case BinOp::Ge: return BinOp::Lt;
+        case BinOp::Gt: return BinOp::Le;
+        case BinOp::Le: return BinOp::Gt;
+        case BinOp::LtU: return BinOp::GeU;
+        case BinOp::GeU: return BinOp::LtU;
+        case BinOp::GtU: return BinOp::LeU;
+        case BinOp::LeU: return BinOp::GtU;
+        default: return op;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RV32F/D constant folding. FP values travel as raw IEEE bit patterns in
+// FImm nodes (`imm` = bits, `width` = 4 for single / 8 for double). Arithmetic
+// is evaluated with native float/double; any NaN result is canonicalized to
+// the RISC-V canonical NaN for that precision (the spec requires canonical
+// NaN generation for invalid operations, and payload propagation is not
+// modeled).
+// ---------------------------------------------------------------------------
+
+// Evaluate an FP Bin op on two FImm operands. Returns the folded ExprPtr:
+// FImm for arithmetic, Imm (0/1) for compares.
+ExprPtr evalFpBin(BinOp op, const ExprPtr& lhs, const ExprPtr& rhs) {
+    const uint32_t w = fpBinWidth(op);
+    const double a = fp::bitsToDouble(lhs->imm, w);
+    const double b = fp::bitsToDouble(rhs->imm, w);
+    const bool single = (w == 4);
+    auto nanResult = [&]() -> ExprPtr {
+        return Expr::makeFImm(fp::canonicalNan(w), w);
+    };
+    switch (op) {
+        case BinOp::FAddS: case BinOp::FAddD: {
+            const double r = a + b;
+            if (single) {
+                const float fr = static_cast<float>(a) + static_cast<float>(b);
+                if (std::isnan(fr)) return nanResult();
+                return Expr::makeFImm(fp::doubleToBits(fr, 4), 4);
+            }
+            if (std::isnan(r)) return nanResult();
+            return Expr::makeFImm(fp::doubleToBits(r, 8), 8);
+        }
+        case BinOp::FSubS: case BinOp::FSubD: {
+            if (single) {
+                const float fr = static_cast<float>(a) - static_cast<float>(b);
+                if (std::isnan(fr)) return nanResult();
+                return Expr::makeFImm(fp::doubleToBits(fr, 4), 4);
+            }
+            const double r = a - b;
+            if (std::isnan(r)) return nanResult();
+            return Expr::makeFImm(fp::doubleToBits(r, 8), 8);
+        }
+        case BinOp::FMulS: case BinOp::FMulD: {
+            if (single) {
+                const float fr = static_cast<float>(a) * static_cast<float>(b);
+                if (std::isnan(fr)) return nanResult();
+                return Expr::makeFImm(fp::doubleToBits(fr, 4), 4);
+            }
+            const double r = a * b;
+            if (std::isnan(r)) return nanResult();
+            return Expr::makeFImm(fp::doubleToBits(r, 8), 8);
+        }
+        case BinOp::FDivS: case BinOp::FDivD: {
+            if (single) {
+                const float fr = static_cast<float>(a) / static_cast<float>(b);
+                if (std::isnan(fr)) return nanResult();
+                return Expr::makeFImm(fp::doubleToBits(fr, 4), 4);
+            }
+            const double r = a / b;
+            if (std::isnan(r)) return nanResult();
+            return Expr::makeFImm(fp::doubleToBits(r, 8), 8);
+        }
+        case BinOp::FMinS: case BinOp::FMinD:
+            return Expr::makeFImm(fp::minMaxBits(a, b, false, w), w);
+        case BinOp::FMaxS: case BinOp::FMaxD:
+            return Expr::makeFImm(fp::minMaxBits(a, b, true, w), w);
+        case BinOp::FSGnjS: case BinOp::FSGnjD:
+        case BinOp::FSGnjnS: case BinOp::FSGnjnD:
+        case BinOp::FSGnjxS: case BinOp::FSGnjxD: {
+            // Sign injection operates on raw bits: result = a's magnitude
+            // with sign derived from b (and op variant).
+            const uint64_t abits = static_cast<uint64_t>(lhs->imm) &
+                (w == 4 ? 0xffffffffull : ~0ull);
+            const uint64_t bbits = static_cast<uint64_t>(rhs->imm) &
+                (w == 4 ? 0xffffffffull : ~0ull);
+            const uint64_t signMask = w == 4 ? 0x80000000ull : 0x8000000000000000ull;
+            const bool bSign = (bbits & signMask) != 0;
+            uint64_t out = abits & ~signMask;
+            switch (op) {
+                case BinOp::FSGnjS: case BinOp::FSGnjD:
+                    if (bSign) out |= signMask;
+                    break;
+                case BinOp::FSGnjnS: case BinOp::FSGnjnD:
+                    if (!bSign) out |= signMask;
+                    break;
+                default:  // FSGnjx: sign = sign(a) XOR sign(b)
+                    if (((abits & signMask) != 0) != bSign) out |= signMask;
+                    break;
+            }
+            return Expr::makeFImm(static_cast<int64_t>(out), w);
+        }
+        case BinOp::FEqS: case BinOp::FEqD:
+            return Expr::makeImm((a == b) ? 1 : 0);
+        case BinOp::FLtS: case BinOp::FLtD:
+            return Expr::makeImm((a < b && !std::isnan(a) && !std::isnan(b)) ? 1 : 0);
+        case BinOp::FLeS: case BinOp::FLeD:
+            return Expr::makeImm((a <= b && !std::isnan(a) && !std::isnan(b)) ? 1 : 0);
+        default:
+            return nullptr;
+    }
+}
+
+// Evaluate an FP Un op. `operand` is an FImm for FP-source ops (sqrt, class,
+// fmv.x.w) and an Imm for int-source ops (fmv.w.x, fcvt.s.w, ...).
+ExprPtr evalFpUn(UnOp op, const ExprPtr& operand) {
+    switch (op) {
+        case UnOp::FSqrtS: case UnOp::FSqrtD: {
+            const uint32_t w = op == UnOp::FSqrtS ? 4 : 8;
+            if (operand->kind != Expr::Kind::FImm || operand->width != w)
+                return nullptr;
+            const double a = fp::bitsToDouble(operand->imm, w);
+            double r;
+            if (w == 4) {
+                const float fa = static_cast<float>(a);
+                if (fa < 0.0f) return Expr::makeFImm(fp::canonicalNan(4), 4);
+                const float fr = std::sqrt(fa);
+                if (std::isnan(fr)) return Expr::makeFImm(fp::canonicalNan(4), 4);
+                return Expr::makeFImm(fp::doubleToBits(fr, 4), 4);
+            }
+            if (a < 0.0) return Expr::makeFImm(fp::canonicalNan(8), 8);
+            r = std::sqrt(a);
+            if (std::isnan(r)) return Expr::makeFImm(fp::canonicalNan(8), 8);
+            return Expr::makeFImm(fp::doubleToBits(r, 8), 8);
+        }
+        case UnOp::FClassS: case UnOp::FClassD: {
+            const uint32_t w = op == UnOp::FClassS ? 4 : 8;
+            if (operand->kind != Expr::Kind::FImm || operand->width != w)
+                return nullptr;
+            return Expr::makeImm(fp::classBits(operand->imm, w));
+        }
+        case UnOp::FMvXW: {
+            if (operand->kind != Expr::Kind::FImm || operand->width != 4)
+                return nullptr;
+            return Expr::makeImm(wrap32(operand->imm));
+        }
+        case UnOp::FMvWX: {
+            if (operand->kind != Expr::Kind::Imm) return nullptr;
+            return Expr::makeFImm(static_cast<uint32_t>(operand->imm), 4);
+        }
+        case UnOp::FCvtWS: case UnOp::FCvtWUS:
+        case UnOp::FCvtWD: case UnOp::FCvtWUD: {
+            const bool toDouble = (op == UnOp::FCvtWD || op == UnOp::FCvtWUD);
+            const uint32_t w = toDouble ? 8 : 4;
+            const bool uns = (op == UnOp::FCvtWUS || op == UnOp::FCvtWUD);
+            if (operand->kind != Expr::Kind::FImm || operand->width != w)
+                return nullptr;
+            const double d = fp::bitsToDouble(operand->imm, w);
+            return Expr::makeImm(fp::cvtToInt(d, uns));
+        }
+        case UnOp::FCvtSW: case UnOp::FCvtSWU:
+        case UnOp::FCvtDW: case UnOp::FCvtDWU:
+        case UnOp::FCvtSD: case UnOp::FCvtDS: {
+            // Determine FP destination precision and source int/FP kind.
+            uint32_t dstW;
+            bool srcIsFp;
+            bool srcUnsigned = false;
+            switch (op) {
+                case UnOp::FCvtSW:  dstW = 4; srcIsFp = false; break;
+                case UnOp::FCvtSWU: dstW = 4; srcIsFp = false; srcUnsigned = true; break;
+                case UnOp::FCvtDW:  dstW = 8; srcIsFp = false; break;
+                case UnOp::FCvtDWU: dstW = 8; srcIsFp = false; srcUnsigned = true; break;
+                case UnOp::FCvtSD:  dstW = 4; srcIsFp = true;  break;  // .s.d: d->s
+                case UnOp::FCvtDS:  dstW = 8; srcIsFp = true;  break;  // .d.s: s->d
+                default: return nullptr;
+            }
+            double d;
+            if (srcIsFp) {
+                const uint32_t srcW = dstW == 4 ? 8 : 4;
+                if (operand->kind != Expr::Kind::FImm || operand->width != srcW)
+                    return nullptr;
+                d = fp::bitsToDouble(operand->imm, srcW);
+            } else {
+                if (operand->kind != Expr::Kind::Imm) return nullptr;
+                if (srcUnsigned)
+                    d = static_cast<double>(static_cast<uint32_t>(operand->imm));
+                else
+                    d = static_cast<double>(wrap32(operand->imm));
+            }
+            if (std::isnan(d)) return Expr::makeFImm(fp::canonicalNan(dstW), dstW);
+            // For float destination, go through float to get correct
+            // rounding and overflow-to-infinity.
+            if (dstW == 4) {
+                const float f = static_cast<float>(d);
+                if (std::isnan(f)) return Expr::makeFImm(fp::canonicalNan(4), 4);
+                return Expr::makeFImm(fp::doubleToBits(f, 4), 4);
+            }
+            return Expr::makeFImm(fp::doubleToBits(d, 8), 8);
+        }
+        default:
+            return nullptr;
+    }
+}
+
+}  // namespace
+
+bool isFpBinOp(BinOp op) {
+    return op >= BinOp::FAddS && op <= BinOp::FLeD;
+}
+bool isFpUnOp(UnOp op) {
+    return op >= UnOp::FSqrtS && op <= UnOp::FCvtDWU;
+}
+uint32_t fpBinWidth(BinOp op) { return op <= BinOp::FLeS ? 4u : 8u; }
+bool isFpSingle(BinOp op) { return op >= BinOp::FAddS && op <= BinOp::FLeS; }
+bool isFpCompare(BinOp op) {
+    return (op >= BinOp::FEqS && op <= BinOp::FLeS) ||
+           (op >= BinOp::FEqD && op <= BinOp::FLeD);
+}
+
+namespace fp {
+
+double bitsToDouble(int64_t bits, uint32_t width) {
+    if (width == 4) {
+        const uint32_t u = static_cast<uint32_t>(bits);
+        float f;
+        std::memcpy(&f, &u, 4);
+        return static_cast<double>(f);
+    }
+    const uint64_t u = static_cast<uint64_t>(bits);
+    double d;
+    std::memcpy(&d, &u, 8);
+    return d;
+}
+
+int64_t doubleToBits(double d, uint32_t width) {
+    if (width == 4) {
+        const float f = static_cast<float>(d);
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        return static_cast<int64_t>(static_cast<int32_t>(u));
+    }
+    uint64_t u;
+    std::memcpy(&u, &d, 8);
+    return static_cast<int64_t>(u);
+}
+
+int64_t canonicalNan(uint32_t width) {
+    return width == 4 ? int64_t{0x7fc00000}
+                      : static_cast<int64_t>(0x7ff8000000000000ull);
+}
+
+int64_t cvtToInt(double d, bool isUnsigned) {
+    if (std::isnan(d)) {
+        return isUnsigned ? static_cast<int64_t>(0xFFFFFFFFu)
+                          : static_cast<int64_t>(0x7FFFFFFF);
+    }
+    if (isUnsigned) {
+        if (d <= 0.0) return 0;
+        if (d >= 4294967295.0) return static_cast<int64_t>(0xFFFFFFFFu);
+        return static_cast<int64_t>(static_cast<uint32_t>(
+            static_cast<int64_t>(std::nearbyint(d))));
+    }
+    if (d >= 2147483647.0) return 0x7FFFFFFF;
+    if (d <= -2147483648.0) return static_cast<int64_t>(-2147483647 - 1);
+    return static_cast<int64_t>(static_cast<int32_t>(
+        static_cast<int64_t>(std::nearbyint(d))));
+}
+
+int64_t minMaxBits(double a, double b, bool isMax, uint32_t width) {
+    const bool aNan = std::isnan(a), bNan = std::isnan(b);
+    if (aNan && bNan) return canonicalNan(width);
+    if (aNan) return doubleToBits(b, width);
+    if (bNan) return doubleToBits(a, width);
+    const bool aNegZero = (a == 0.0) && std::signbit(a);
+    const bool bNegZero = (b == 0.0) && std::signbit(b);
+    double r;
+    if (a == b) {
+        // Signed zeros: min(-0,+0) = -0, max(-0,+0) = +0.
+        if (isMax) r = (aNegZero && !bNegZero) ? b : a;
+        else       r = aNegZero ? a : (bNegZero ? b : a);
+    } else {
+        r = isMax ? (a > b ? a : b) : (a < b ? a : b);
+    }
+    return doubleToBits(r, width);
+}
+
+int64_t classBits(int64_t bits, uint32_t width) {
+    const uint64_t b = static_cast<uint64_t>(bits) &
+        (width == 4 ? 0xffffffffull : ~0ull);
+    const uint64_t signMask = width == 4 ? 0x80000000ull : 0x8000000000000000ull;
+    const uint64_t fracMask = width == 4 ? 0x007fffffull : 0x000fffffffffffffull;
+    const uint64_t exp = width == 4 ? (b & 0x7f800000ull) : (b & 0x7ff0000000000000ull);
+    const uint64_t frac = b & fracMask;
+    const bool sign = (b & signMask) != 0;
+    const uint64_t expBits = width == 4 ? (exp >> 23) : (exp >> 52);
+    const uint64_t expMax = width == 4 ? 0xff : 0x7ff;
+    if (expBits == expMax && frac != 0) {
+        // Quiet bit is the MSB of the fraction field.
+        const uint64_t quiet = width == 4 ? 0x00400000ull
+                                          : 0x0008000000000000ull;
+        return (frac & quiet) ? (int64_t{1} << 9) : (int64_t{1} << 8);
+    }
+    if (expBits == expMax) return sign ? (int64_t{1} << 0) : (int64_t{1} << 7);
+    if (exp == 0) {
+        if (frac == 0) return sign ? (int64_t{1} << 3) : (int64_t{1} << 4);
+        return sign ? (int64_t{1} << 2) : (int64_t{1} << 5);
+    }
+    return sign ? (int64_t{1} << 1) : (int64_t{1} << 6);
+}
+
+int64_t sqrtBits(int64_t bits, uint32_t width) {
+    const double a = bitsToDouble(bits, width);
+    if (width == 4) {
+        const float fa = static_cast<float>(a);
+        if (fa < 0.0f) return canonicalNan(4);
+        const float fr = std::sqrt(fa);
+        if (std::isnan(fr)) return canonicalNan(4);
+        return doubleToBits(fr, 4);
+    }
+    if (a < 0.0) return canonicalNan(8);
+    const double r = std::sqrt(a);
+    if (std::isnan(r)) return canonicalNan(8);
+    return doubleToBits(r, 8);
+}
+
+int64_t fmaBits(uint32_t fmaOp, uint32_t width, int64_t a, int64_t b,
+                int64_t c) {
+    const double x = bitsToDouble(a, width);
+    const double y = bitsToDouble(b, width);
+    const double z = bitsToDouble(c, width);
+    double r;
+    switch (fmaOp) {
+        case 0: r = std::fma(x, y, z); break;
+        case 1: r = std::fma(x, y, -z); break;
+        case 2: r = std::fma(-x, y, z); break;
+        case 3: r = -std::fma(x, y, z); break;
+        default: return canonicalNan(width);
+    }
+    if (std::isnan(r)) return canonicalNan(width);
+    if (width == 4) {
+        const float fx = static_cast<float>(bitsToDouble(a, 4));
+        const float fy = static_cast<float>(bitsToDouble(b, 4));
+        const float fz = static_cast<float>(bitsToDouble(c, 4));
+        float fr;
+        switch (fmaOp) {
+            case 0: fr = std::fmaf(fx, fy, fz); break;
+            case 1: fr = std::fmaf(fx, fy, -fz); break;
+            case 2: fr = std::fmaf(-fx, fy, fz); break;
+            case 3: fr = -std::fmaf(fx, fy, fz); break;
+            default: fr = 0;
+        }
+        if (std::isnan(fr)) return canonicalNan(4);
+        return doubleToBits(fr, 4);
+    }
+    return doubleToBits(r, 8);
+}
+
+}  // namespace fp
+
+ExprPtr Expr::makeImm(int64_t value) {
+    auto e = std::make_shared<Expr>();
+    e->kind = Kind::Imm;
+    e->imm = value;
+    return e;
+}
+
+ExprPtr Expr::makeReg(uint32_t reg) {
+    auto e = std::make_shared<Expr>();
+    e->kind = Kind::Reg;
+    e->reg = reg;
+    return e;
+}
+
+ExprPtr Expr::makeSsa(uint32_t id) {
+    auto e = std::make_shared<Expr>();
+    e->kind = Kind::Ssa;
+    e->ssa = id;
+    return e;
+}
+
+ExprPtr Expr::makeBin(BinOp op, ExprPtr lhs, ExprPtr rhs) {
+    if (!lhs || !rhs) return makeOpaque();
+
+    if (lhs->kind == Kind::Imm && rhs->kind == Kind::Imm) {
+        if (auto folded = evalBin(op, lhs->imm, rhs->imm)) return makeImm(*folded);
+    }
+
+    // FP binary ops fold only on matching-precision FImm operands; no
+    // algebraic identities apply (NaN semantics forbid them).
+    if (isFpBinOp(op) && lhs->kind == Kind::FImm && rhs->kind == Kind::FImm &&
+        lhs->width == rhs->width) {
+        if (auto folded = evalFpBin(op, lhs, rhs)) {
+            if (folded) return folded;
+        }
+    }
+
+    const auto isImm = [](const ExprPtr& e, int64_t v) {
+        return e->kind == Expr::Kind::Imm && e->imm == v;
+    };
+
+    // Canonicalize ordered comparisons so immediates sit on the right:
+    // `0 >= x` prints as `x <= 0`.
+    switch (op) {
+        case BinOp::Lt: case BinOp::Le: case BinOp::Gt: case BinOp::Ge:
+        case BinOp::LtU: case BinOp::LeU: case BinOp::GtU: case BinOp::GeU:
+            if (lhs->kind == Kind::Imm && rhs->kind != Kind::Imm) {
+                std::swap(lhs, rhs);
+                switch (op) {
+                    case BinOp::Lt: op = BinOp::Gt; break;
+                    case BinOp::Le: op = BinOp::Ge; break;
+                    case BinOp::Gt: op = BinOp::Lt; break;
+                    case BinOp::Ge: op = BinOp::Le; break;
+                    case BinOp::LtU: op = BinOp::GtU; break;
+                    case BinOp::LeU: op = BinOp::GeU; break;
+                    case BinOp::GtU: op = BinOp::LtU; break;
+                    case BinOp::GeU: op = BinOp::LeU; break;
+                    default: break;
+                }
+            }
+            // Compare-against-zero canonicalization: `x >= 1` is `x > 0`,
+            // `x <= -1` is `x < 0`, etc. Only the ±1 boundary moves; wider
+            // constants keep their form. For unsigned, `x >=u 1` is `x >u 0`
+            // (both mean nonzero); the other unsigned boundaries have no
+            // equivalent zero-form.
+            if (rhs->kind == Kind::Imm) {
+                const int64_t k = rhs->imm;
+                switch (op) {
+                    case BinOp::Ge: if (k == 1) { op = BinOp::Gt; rhs = makeImm(0); } break;
+                    case BinOp::Le: if (k == -1) { op = BinOp::Lt; rhs = makeImm(0); } break;
+                    case BinOp::Lt: if (k == 1) { op = BinOp::Le; rhs = makeImm(0); } break;
+                    case BinOp::Gt: if (k == -1) { op = BinOp::Ge; rhs = makeImm(0); } break;
+                    case BinOp::GeU: if (k == 1) { op = BinOp::GtU; rhs = makeImm(0); } break;
+                    default: break;
+                }
+            }
+            break;
+        default:
+            break;
+    }
+
+    switch (op) {
+        case BinOp::Add:
+            if (rhs->kind == Kind::Imm && lhs->kind == Kind::Bin && lhs->rhs &&
+                lhs->rhs->kind == Kind::Imm) {
+                if (lhs->binOp == BinOp::Add) {
+                    return makeBin(BinOp::Add, lhs->lhs, makeImm(wrap32(lhs->rhs->imm + rhs->imm)));
+                }
+                if (lhs->binOp == BinOp::Sub) {
+                    return makeBin(BinOp::Add, lhs->lhs, makeImm(wrap32(rhs->imm - lhs->rhs->imm)));
+                }
+            }
+            // Regroup `(x + y) + x` → `(x + x) + y` so the doubling fold can
+            // fire. The operand multiset is unchanged — y still appears once
+            // — so this is safe even when y is an impure load.
+            if (lhs->kind == Kind::Bin && lhs->binOp == BinOp::Add) {
+                // The sibling must differ from rhs: `(x + x) + x` is already
+                // grouped and would regroup into itself forever.
+                if (lhs->lhs && sameExpr(lhs->lhs, rhs) &&
+                    !(lhs->rhs && sameExpr(lhs->rhs, rhs))) {
+                    return makeBin(BinOp::Add,
+                                   makeBin(BinOp::Add, lhs->lhs, rhs), lhs->rhs);
+                }
+                if (lhs->rhs && sameExpr(lhs->rhs, rhs) &&
+                    !(lhs->lhs && sameExpr(lhs->lhs, rhs))) {
+                    return makeBin(BinOp::Add,
+                                   makeBin(BinOp::Add, lhs->rhs, rhs), lhs->lhs);
+                }
+            }
+            if (isImm(lhs, 0)) return rhs;
+            if (isImm(rhs, 0)) return lhs;
+            // Adding a negative constant is subtraction; avoids `x + -5`.
+            // INT32_MIN is its own negation, so folding it would recurse.
+            if (rhs->kind == Kind::Imm && rhs->imm < 0 &&
+                rhs->imm != std::numeric_limits<int32_t>::min()) {
+                return makeBin(BinOp::Sub, lhs, makeImm(wrap32(-rhs->imm)));
+            }
+            // Same for `-c + x`, which the commutative swap below would
+            // otherwise leave in the unfolded `x + -c` form.
+            if (lhs->kind == Kind::Imm && lhs->imm < 0 &&
+                lhs->imm != std::numeric_limits<int32_t>::min() &&
+                rhs->kind != Kind::Imm) {
+                return makeBin(BinOp::Sub, rhs, makeImm(wrap32(-lhs->imm)));
+            }
+            // `x + (-y)` is `x - y`; `(-x) + (-y)` is `-(x + y)`. The operand
+            // multiset is preserved, so impure expressions stay safe.
+            if (rhs->kind == Kind::Un && rhs->unOp == UnOp::Neg &&
+                lhs->kind == Kind::Un && lhs->unOp == UnOp::Neg) {
+                return makeUn(UnOp::Neg,
+                              makeBin(BinOp::Add, lhs->lhs, rhs->lhs));
+            }
+            if (rhs->kind == Kind::Un && rhs->unOp == UnOp::Neg)
+                return makeBin(BinOp::Sub, lhs, rhs->lhs);
+            if (lhs->kind == Kind::Un && lhs->unOp == UnOp::Neg)
+                return makeBin(BinOp::Sub, rhs, lhs->lhs);
+            // Doubling idiom: x + x -> x * 2. Only for pure operands; folding
+            // load + load would evaluate the memory read once instead of twice.
+            if (isPure(lhs) && sameExpr(lhs, rhs)) return makeBin(BinOp::Mul, lhs, makeImm(2));
+            break;
+        case BinOp::Sub:
+            if (rhs->kind == Kind::Imm && lhs->kind == Kind::Bin && lhs->rhs &&
+                lhs->rhs->kind == Kind::Imm) {
+                if (lhs->binOp == BinOp::Add) {
+                    return makeBin(BinOp::Add, lhs->lhs, makeImm(wrap32(lhs->rhs->imm - rhs->imm)));
+                }
+                if (lhs->binOp == BinOp::Sub) {
+                    return makeBin(BinOp::Sub, lhs->lhs, makeImm(wrap32(lhs->rhs->imm + rhs->imm)));
+                }
+            }
+            if (isImm(rhs, 0)) return lhs;
+            if (isImm(lhs, 0)) return makeUn(UnOp::Neg, rhs);
+            // Subtracting a negative constant is addition; avoids `x - -5`.
+            // INT32_MIN is its own negation, so folding it would recurse.
+            if (rhs->kind == Kind::Imm && rhs->imm < 0 &&
+                rhs->imm != std::numeric_limits<int32_t>::min()) {
+                return makeBin(BinOp::Add, lhs, makeImm(wrap32(-rhs->imm)));
+            }
+            if (isPure(lhs) && sameExpr(lhs, rhs)) return makeImm(0);
+            // `x - (-y)` is `x + y`; `(-x) - y` is `-(x + y)`; `(-x) - (-y)`
+            // is `y - x`. Same operand multiset — safe for impure operands.
+            if (rhs->kind == Kind::Un && rhs->unOp == UnOp::Neg) {
+                if (lhs->kind == Kind::Un && lhs->unOp == UnOp::Neg)
+                    return makeBin(BinOp::Sub, rhs->lhs, lhs->lhs);
+                return makeBin(BinOp::Add, lhs, rhs->lhs);
+            }
+            if (lhs->kind == Kind::Un && lhs->unOp == UnOp::Neg)
+                return makeUn(UnOp::Neg, makeBin(BinOp::Add, lhs->lhs, rhs));
+            break;
+        case BinOp::Mul: {
+            if (isImm(lhs, 0) || isImm(rhs, 0)) return makeImm(0);
+            if (isImm(lhs, 1)) return rhs;
+            if (isImm(rhs, 1)) return lhs;
+            if (isImm(lhs, -1)) return makeUn(UnOp::Neg, rhs);
+            if (isImm(rhs, -1)) return makeUn(UnOp::Neg, lhs);
+            // Power-of-two multiply -> shift. wrap32 makes x * 2^k and
+            // x << k identical for every k in 0..31 (including 0x80000000,
+            // which is -2^31 but congruent to 2^31 mod 2^32).
+            const ExprPtr* immSide = rhs->kind == Kind::Imm ? &rhs
+                                      : lhs->kind == Kind::Imm ? &lhs : nullptr;
+            if (immSide) {
+                const uint32_t m = static_cast<uint32_t>((*immSide)->imm);
+                if (m != 0 && (m & (m - 1)) == 0) {
+                    int k = 0;
+                    while ((m >> k) > 1) ++k;
+                    const ExprPtr& x = immSide == &rhs ? lhs : rhs;
+                    return makeBin(BinOp::Shl, x, makeImm(k));
+                }
+            }
+            break;
+        }
+        case BinOp::Div: {
+            if (isImm(rhs, 0)) return makeImm(-1);  // RV32M quotient on divide by zero
+            if (isImm(rhs, 1)) return lhs;
+            // x / -1 == -x; INT32_MIN wraps to itself on both sides.
+            if (isImm(rhs, -1)) return makeUn(UnOp::Neg, lhs);
+            // Signed division by a power of two rounds toward zero, unlike
+            // an arithmetic shift's floor: x / 2^k ==
+            // (x + ((x >> 31) & (2^k - 1))) >> k. lhs is emitted twice, so
+            // only pure expressions may fold. The divisor must be positive:
+            // 0x80000000 is a power of two as uint32 but a NEGATIVE divisor,
+            // where the bias formula does not apply (x / INT32_MIN).
+            if (rhs->kind == Kind::Imm && rhs->imm > 0 && isPure(lhs)) {
+                const uint32_t d = static_cast<uint32_t>(rhs->imm);
+                if (d >= 2 && (d & (d - 1)) == 0) {
+                    int k = 0;
+                    while ((d >> k) > 1) ++k;
+                    const auto bias = makeBin(BinOp::And,
+                        makeBin(BinOp::Sar, lhs, makeImm(31)), makeImm(wrap32(d - 1)));
+                    return makeBin(BinOp::Sar,
+                        makeBin(BinOp::Add, lhs, bias), makeImm(k));
+                }
+            }
+            break;
+        }
+        case BinOp::DivU:
+            if (isImm(rhs, 0)) return makeImm(-1);  // RV32M quotient on divide by zero
+            if (isImm(rhs, 1)) return lhs;
+            // x /u 0xFFFFFFFF is 1 only when x == 0xFFFFFFFF.
+            if (isImm(rhs, -1)) return makeBin(BinOp::Eq, lhs, makeImm(-1));
+            // Unsigned division by a power of two is a logical shift.
+            if (rhs->kind == Kind::Imm) {
+                const uint32_t d = static_cast<uint32_t>(rhs->imm);
+                if (d != 0 && (d & (d - 1)) == 0) {
+                    int k = 0;
+                    while ((d >> k) > 1) ++k;
+                    return makeBin(BinOp::Shr, lhs, makeImm(k));
+                }
+            }
+            break;
+        case BinOp::Rem: {
+            if (isImm(rhs, 0)) return lhs;  // RV32M remainder on divide by zero
+            if (isImm(rhs, 1)) return makeImm(0);
+            // x % -1 == 0 on RV32M, including INT32_MIN % -1.
+            if (isImm(rhs, -1)) return makeImm(0);
+            // x % 2^k == x - (x / 2^k) * 2^k, reusing the signed-division
+            // fixup above (the * 2^k then folds to a shift). Positive
+            // divisors only — see the Div case for the 0x80000000 edge.
+            if (rhs->kind == Kind::Imm && rhs->imm > 0 && isPure(lhs)) {
+                const uint32_t d = static_cast<uint32_t>(rhs->imm);
+                if (d >= 2 && (d & (d - 1)) == 0) {
+                    int k = 0;
+                    while ((d >> k) > 1) ++k;
+                    const auto bias = makeBin(BinOp::And,
+                        makeBin(BinOp::Sar, lhs, makeImm(31)), makeImm(wrap32(d - 1)));
+                    const auto quot = makeBin(BinOp::Sar,
+                        makeBin(BinOp::Add, lhs, bias), makeImm(k));
+                    return makeBin(BinOp::Sub, lhs,
+                        makeBin(BinOp::Mul, quot, makeImm(wrap32(d))));
+                }
+            }
+            break;
+        }
+        case BinOp::RemU:
+            if (isImm(rhs, 0)) return lhs;  // RV32M remainder on divide by zero
+            if (isImm(rhs, 1)) return makeImm(0);
+            // Unsigned remainder by a power of two is a mask.
+            if (rhs->kind == Kind::Imm) {
+                const uint32_t d = static_cast<uint32_t>(rhs->imm);
+                if (d != 0 && (d & (d - 1)) == 0) {
+                    return makeBin(BinOp::And, lhs, makeImm(wrap32(d - 1)));
+                }
+            }
+            break;
+        case BinOp::And:
+            if (isImm(lhs, 0) || isImm(rhs, 0)) return makeImm(0);
+            if (isImm(lhs, -1)) return rhs;
+            if (isImm(rhs, -1)) return lhs;
+            if (isPure(lhs) && sameExpr(lhs, rhs)) return lhs;
+            // (x >>u k) & M == x >>u k when M covers every bit position the
+            // logical shift can produce (the low 32-k bits); dually,
+            // (x << k) & M == x << k when M covers the high 32-k bits. The
+            // shifted operand occurs once, so no purity requirement.
+            if (rhs->kind == Kind::Imm && lhs->kind == Kind::Bin &&
+                lhs->rhs->kind == Kind::Imm) {
+                const int64_t k = lhs->rhs->imm;
+                const uint32_t m = static_cast<uint32_t>(rhs->imm);
+                if (k > 0 && k < 32) {
+                    if (lhs->binOp == BinOp::Shr) {
+                        const uint32_t low = (uint32_t(1) << (32 - k)) - 1;
+                        if ((m & low) == low) return lhs;
+                    } else if (lhs->binOp == BinOp::Shl) {
+                        const uint32_t high = ~((uint32_t(1) << k) - 1);
+                        if ((m & high) == high) return lhs;
+                    }
+                }
+            }
+            // Absorption: x & (x | y) == x (and mirrored). The duplicated x
+            // and the dropped y each evaluate once fewer, so both must be
+            // pure.
+            if (rhs->kind == Kind::Bin && rhs->binOp == BinOp::Or && isPure(lhs)) {
+                if (sameExpr(lhs, rhs->lhs) && isPure(rhs->rhs)) return lhs;
+                if (sameExpr(lhs, rhs->rhs) && isPure(rhs->lhs)) return lhs;
+            }
+            if (lhs->kind == Kind::Bin && lhs->binOp == BinOp::Or && isPure(rhs)) {
+                if (sameExpr(rhs, lhs->lhs) && isPure(lhs->rhs)) return rhs;
+                if (sameExpr(rhs, lhs->rhs) && isPure(lhs->lhs)) return rhs;
+            }
+            break;
+        case BinOp::Or:
+            if (isImm(lhs, 0)) return rhs;
+            if (isImm(rhs, 0)) return lhs;
+            if (isImm(lhs, -1) || isImm(rhs, -1)) return makeImm(-1);
+            if (isPure(lhs) && sameExpr(lhs, rhs)) return lhs;
+            // (x & a) | (x & b) == x & (a | b): disjoint or overlapping
+            // masks on the same base merge into one mask.
+            if (lhs->kind == Kind::Bin && lhs->binOp == BinOp::And &&
+                rhs->kind == Kind::Bin && rhs->binOp == BinOp::And) {
+                ExprPtr lb, rb;
+                int32_t lm = 0, rm = 0;
+                if (andMaskParts(lhs, lb, lm) && andMaskParts(rhs, rb, rm) &&
+                    sameExpr(lb, rb)) {
+                    return makeBin(BinOp::And, lb,
+                                   makeImm(wrap32(static_cast<uint32_t>(lm) |
+                                                  static_cast<uint32_t>(rm))));
+                }
+            }
+            // Absorption: x | (x & y) == x (and mirrored). The duplicated x
+            // and the dropped y each evaluate once fewer, so both must be
+            // pure.
+            if (rhs->kind == Kind::Bin && rhs->binOp == BinOp::And && isPure(lhs)) {
+                if (sameExpr(lhs, rhs->lhs) && isPure(rhs->rhs)) return lhs;
+                if (sameExpr(lhs, rhs->rhs) && isPure(rhs->lhs)) return lhs;
+            }
+            if (lhs->kind == Kind::Bin && lhs->binOp == BinOp::And && isPure(rhs)) {
+                if (sameExpr(rhs, lhs->lhs) && isPure(lhs->rhs)) return rhs;
+                if (sameExpr(rhs, lhs->rhs) && isPure(lhs->lhs)) return rhs;
+            }
+            break;
+        case BinOp::Xor:
+            if (isImm(lhs, 0)) return rhs;
+            if (isImm(rhs, 0)) return lhs;
+            // All-ones mask is bitwise complement.
+            if (isImm(lhs, -1)) return makeUn(UnOp::BitNot, rhs);
+            if (isImm(rhs, -1)) return makeUn(UnOp::BitNot, lhs);
+            if (isPure(lhs) && sameExpr(lhs, rhs)) return makeImm(0);
+            break;
+        case BinOp::Shl:
+        case BinOp::Shr:
+        case BinOp::Sar:
+            if (isImm(rhs, 0)) return lhs;
+            // ((x >>u k) & M) << k re-seats the masked field at its original
+            // bit positions: bit p of the result is M[p-k] & x[p], i.e. the
+            // whole expression is x & (M << k). x occurs once — no purity
+            // requirement.
+            if (op == BinOp::Shl && rhs->kind == Kind::Imm &&
+                lhs->kind == Kind::Bin && lhs->binOp == BinOp::And) {
+                const int64_t k = rhs->imm;
+                if (k > 0 && k < 32) {
+                    ExprPtr field;
+                    int32_t mask = 0;
+                    if (andMaskParts(lhs, field, mask) &&
+                        field->kind == Kind::Bin && field->binOp == BinOp::Shr &&
+                        field->rhs->kind == Kind::Imm && field->rhs->imm == k) {
+                        return makeBin(BinOp::And, field->lhs,
+                                       makeImm(wrap32(static_cast<uint32_t>(mask) << k)));
+                    }
+                }
+            }
+            // (x & M) >> k == x >> k for logical and arithmetic shifts when
+            // M keeps every bit at position >= k: the masked-off low bits
+            // shift out anyway, and M's top bit preserves the sign.
+            if ((op == BinOp::Shr || op == BinOp::Sar) &&
+                rhs->kind == Kind::Imm &&
+                lhs->kind == Kind::Bin && lhs->binOp == BinOp::And) {
+                const int64_t k = rhs->imm;
+                if (k > 0 && k < 32) {
+                    ExprPtr base;
+                    int32_t mask = 0;
+                    if (andMaskParts(lhs, base, mask) &&
+                        (static_cast<uint32_t>(mask) >> k) ==
+                            ((static_cast<uint32_t>(1) << (32 - k)) - 1)) {
+                        return makeBin(op, base, rhs);
+                    }
+                }
+            }
+            // Mask idioms: (x >>u k) << k clears the low k bits and
+            // (x << k) >>u k keeps only the low 32-k bits. The inner
+            // operand occurs once in the result, so no purity check.
+            if (op != BinOp::Sar && rhs->kind == Kind::Imm &&
+                lhs->kind == Kind::Bin && lhs->rhs->kind == Kind::Imm &&
+                lhs->rhs->imm == rhs->imm) {
+                const int64_t k = rhs->imm;
+                const bool innerIsShr = lhs->binOp == BinOp::Shr;
+                const bool innerIsShl = lhs->binOp == BinOp::Shl;
+                if ((innerIsShr || innerIsShl) && innerIsShr == (op == BinOp::Shl) &&
+                    k > 0 && k < 32) {
+                    const int32_t m = innerIsShr
+                        ? wrap32(~((uint32_t(1) << k) - 1))
+                        : wrap32(((uint32_t(1) << (32 - k)) - 1));
+                    return makeBin(BinOp::And, lhs->lhs, makeImm(m));
+                }
+            }
+            break;
+        case BinOp::Eq:
+        case BinOp::Ne: {
+            if (isPure(lhs) && sameExpr(lhs, rhs)) return makeImm(op == BinOp::Eq ? 1 : 0);
+            // `(a < b) == 0` is `a >= b`, `(a < b) != 0` is `a < b`: a
+            // comparison yields 0/1, so equality with zero is logical
+            // negation. The operands occur once in the result, so no
+            // purity requirement; the zero may sit on either side.
+            const ExprPtr* cmp = nullptr;
+            if (isImm(rhs, 0) && lhs->kind == Kind::Bin && isComparison(lhs->binOp)) {
+                cmp = &lhs;
+            } else if (isImm(lhs, 0) && rhs->kind == Kind::Bin &&
+                       isComparison(rhs->binOp)) {
+                cmp = &rhs;
+            }
+            if (cmp) {
+                if (op == BinOp::Ne) return *cmp;
+                return makeBin(invertComparison((*cmp)->binOp), (*cmp)->lhs,
+                               (*cmp)->rhs);
+            }
+            break;
+        }
+        case BinOp::Lt:
+        case BinOp::Gt:
+            if (isPure(lhs) && sameExpr(lhs, rhs)) return makeImm(0);
+            // Signed extremes: nothing compares below INT32_MIN or above
+            // INT32_MAX. rhs is the imm side after canonicalization.
+            if (rhs->kind == Kind::Imm) {
+                const int32_t k = wrap32(rhs->imm);
+                if ((op == BinOp::Lt &&
+                     k == std::numeric_limits<int32_t>::min()) ||
+                    (op == BinOp::Gt &&
+                     k == std::numeric_limits<int32_t>::max())) {
+                    return makeImm(0);
+                }
+            }
+            break;
+        case BinOp::Le:
+        case BinOp::Ge:
+            if (isPure(lhs) && sameExpr(lhs, rhs)) return makeImm(1);
+            if (rhs->kind == Kind::Imm) {
+                const int32_t k = wrap32(rhs->imm);
+                if ((op == BinOp::Le &&
+                     k == std::numeric_limits<int32_t>::max()) ||
+                    (op == BinOp::Ge &&
+                     k == std::numeric_limits<int32_t>::min())) {
+                    return makeImm(1);
+                }
+            }
+            break;
+        case BinOp::LtU:
+            if (isPure(lhs) && sameExpr(lhs, rhs)) return makeImm(0);
+            // `x <u 0` is never true; `x <u 1` is `x == 0` (the seqz idiom).
+            if (rhs->kind == Kind::Imm) {
+                const uint32_t k = static_cast<uint32_t>(wrap32(rhs->imm));
+                if (k == 0) return makeImm(0);
+                if (k == 1) return makeBin(BinOp::Eq, lhs, makeImm(0));
+            }
+            break;
+        case BinOp::GtU:
+            if (isPure(lhs) && sameExpr(lhs, rhs)) return makeImm(0);
+            // `x >u 0` is `x != 0` (the snez idiom); nothing exceeds the
+            // unsigned maximum.
+            if (rhs->kind == Kind::Imm) {
+                const uint32_t k = static_cast<uint32_t>(wrap32(rhs->imm));
+                if (k == 0) return makeBin(BinOp::Ne, lhs, makeImm(0));
+                if (k == 0xFFFFFFFFu) return makeImm(0);
+            }
+            break;
+        case BinOp::LeU:
+            if (isPure(lhs) && sameExpr(lhs, rhs)) return makeImm(1);
+            // `x <=u 0` is `x == 0`; every value fits under the max.
+            if (rhs->kind == Kind::Imm) {
+                const uint32_t k = static_cast<uint32_t>(wrap32(rhs->imm));
+                if (k == 0) return makeBin(BinOp::Eq, lhs, makeImm(0));
+                if (k == 0xFFFFFFFFu) return makeImm(1);
+            }
+            break;
+        case BinOp::GeU:
+            if (isPure(lhs) && sameExpr(lhs, rhs)) return makeImm(1);
+            // `x >=u 0` is always true; `x >=u max` is `x == max`.
+            if (rhs->kind == Kind::Imm) {
+                const uint32_t k = static_cast<uint32_t>(wrap32(rhs->imm));
+                if (k == 0) return makeImm(1);
+                if (k == 0xFFFFFFFFu)
+                    return makeBin(BinOp::Eq, lhs, makeImm(-1));
+            }
+            break;
+        default:
+            break;
+    }
+
+    if (isCommutative(op) && lhs->kind == Kind::Imm && rhs->kind != Kind::Imm) {
+        std::swap(lhs, rhs);
+    }
+
+    auto e = std::make_shared<Expr>();
+    e->kind = Kind::Bin;
+    e->binOp = op;
+    e->lhs = std::move(lhs);
+    e->rhs = std::move(rhs);
+    if (isFpBinOp(op)) e->width = fpBinWidth(op);
+    return e;
+}
+
+ExprPtr Expr::makeUn(UnOp op, ExprPtr operand) {
+    if (!operand) return makeOpaque();
+    // FP unary ops fold on FImm (FP source) or Imm (int source) operands.
+    if (isFpUnOp(op) &&
+        ((operand->kind == Kind::FImm) || (operand->kind == Kind::Imm))) {
+        if (auto folded = evalFpUn(op, operand)) {
+            if (folded) return folded;
+        }
+    }
+    if (operand->kind == Kind::Imm) {
+        switch (op) {
+            case UnOp::Neg: return makeImm(wrap32(-operand->imm));
+            case UnOp::LogNot: return makeImm(operand->imm == 0 ? 1 : 0);
+            case UnOp::BitNot: return makeImm(~operand->imm);
+            case UnOp::Clz: {
+                // clz(0) == 32 per the Zbb spec.
+                const uint32_t v = static_cast<uint32_t>(operand->imm);
+                int n = 0;
+                for (int i = 31; i >= 0; --i)
+                    if ((v >> i) & 1u) break; else ++n;
+                return makeImm(n);
+            }
+            case UnOp::Ctz: {
+                // ctz(0) == 32 per the Zbb spec.
+                const uint32_t v = static_cast<uint32_t>(operand->imm);
+                int n = 0;
+                for (int i = 0; i < 32; ++i)
+                    if ((v >> i) & 1u) break; else ++n;
+                return makeImm(n);
+            }
+            case UnOp::CPop: {
+                const uint32_t v = static_cast<uint32_t>(operand->imm);
+                int n = 0;
+                for (uint32_t t = v; t; t >>= 1) n += t & 1u;
+                return makeImm(n);
+            }
+            case UnOp::Rev8: {
+                const uint32_t v = static_cast<uint32_t>(operand->imm);
+                return makeImm(wrap32(
+                    ((v & 0xffu) << 24) | ((v & 0xff00u) << 8) |
+                    ((v >> 8) & 0xff00u) | ((v >> 24) & 0xffu)));
+            }
+        }
+    }
+    if (op == UnOp::Neg && operand->kind == Kind::Un && operand->unOp == UnOp::Neg) {
+        return operand->lhs;
+    }
+    // `-(a - b)` is `b - a`.
+    if (op == UnOp::Neg && operand->kind == Kind::Bin &&
+        operand->binOp == BinOp::Sub) {
+        return makeBin(BinOp::Sub, operand->rhs, operand->lhs);
+    }
+    if (op == UnOp::LogNot && operand->kind == Kind::Un && operand->unOp == UnOp::LogNot) {
+        return operand->lhs;
+    }
+    if (op == UnOp::BitNot && operand->kind == Kind::Un && operand->unOp == UnOp::BitNot) {
+        return operand->lhs;
+    }
+    // Cross pairs: ~(-x) = x - 1 and -(~x) = x + 1 (two's complement).
+    if (op == UnOp::BitNot && operand->kind == Kind::Un && operand->unOp == UnOp::Neg) {
+        return makeBin(BinOp::Sub, operand->lhs, makeImm(1));
+    }
+    if (op == UnOp::Neg && operand->kind == Kind::Un && operand->unOp == UnOp::BitNot) {
+        return makeBin(BinOp::Add, operand->lhs, makeImm(1));
+    }
+    // `!(a < b)` is `a >= b`: comparisons yield 0/1, so logical negation
+    // is the inverse predicate.
+    if (op == UnOp::LogNot && operand->kind == Kind::Bin &&
+        isComparison(operand->binOp)) {
+        return makeBin(invertComparison(operand->binOp), operand->lhs,
+                       operand->rhs);
+    }
+    auto e = std::make_shared<Expr>();
+    e->kind = Kind::Un;
+    e->unOp = op;
+    e->lhs = std::move(operand);
+    return e;
+}
+
+ExprPtr Expr::makeLoad(ExprPtr addr, uint32_t width, bool signExt,
+                       uint32_t fpSize) {
+    if (!addr) return makeOpaque();
+    auto e = std::make_shared<Expr>();
+    e->kind = Kind::Load;
+    e->lhs = std::move(addr);
+    e->width = width;
+    e->signExt = signExt;
+    e->fpSize = fpSize;
+    return e;
+}
+
+ExprPtr Expr::makeFImm(int64_t bits, uint32_t width) {
+    auto e = std::make_shared<Expr>();
+    e->kind = Kind::FImm;
+    e->imm = bits;
+    e->width = width;
+    return e;
+}
+
+ExprPtr Expr::makeFma(uint32_t fmaOp, uint32_t width, ExprPtr a, ExprPtr b,
+                      ExprPtr c) {
+    if (!a || !b || !c) return makeOpaque();
+    // Constant folding: all three FImm at the same precision.
+    if (a->kind == Kind::FImm && b->kind == Kind::FImm &&
+        c->kind == Kind::FImm && a->width == width && b->width == width &&
+        c->width == width) {
+        return Expr::makeFImm(
+            fp::fmaBits(fmaOp, width, a->imm, b->imm, c->imm), width);
+    }
+    auto e = std::make_shared<Expr>();
+    e->kind = Kind::Fma;
+    e->fmaOp = fmaOp;
+    e->width = width;
+    e->lhs = std::move(a);
+    e->rhs = std::move(b);
+    e->selElse = std::move(c);
+    return e;
+}
+
+ExprPtr Expr::makeSelect(ExprPtr cond, ExprPtr thenE, ExprPtr elseE) {
+    if (!cond || !thenE || !elseE) return makeOpaque();
+    // Constant condition and identical arms collapse; `!c ? a : b` swaps to
+    // `c ? b : a` so the condition prints in positive form.
+    if (cond->kind == Kind::Imm) return cond->imm != 0 ? thenE : elseE;
+    // Identical arms collapse only when the condition is pure — dropping a
+    // CsrRead/Opaque condition would erase its side effect.
+    if (sameExpr(thenE, elseE) && isPure(cond)) return thenE;
+    if (cond->kind == Kind::Un && cond->unOp == UnOp::LogNot)
+        return makeSelect(cond->lhs, elseE, thenE);
+    // `cmp ? 1 : 0` is the comparison itself and `cmp ? 0 : 1` its inverse —
+    // comparisons already yield 0/1.
+    if (cond->kind == Kind::Bin && isComparison(cond->binOp) &&
+        thenE->kind == Kind::Imm && elseE->kind == Kind::Imm) {
+        if (thenE->imm == 1 && elseE->imm == 0) return cond;
+        if (thenE->imm == 0 && elseE->imm == 1) {
+            return makeBin(invertComparison(cond->binOp), cond->lhs,
+                           cond->rhs);
+        }
+    }
+    auto e = std::make_shared<Expr>();
+    e->kind = Kind::Select;
+    e->lhs = std::move(cond);
+    e->rhs = std::move(thenE);
+    e->selElse = std::move(elseE);
+    return e;
+}
+
+ExprPtr Expr::makeOpaque() {
+    auto e = std::make_shared<Expr>();
+    e->kind = Kind::Opaque;
+    return e;
+}
+
+bool isPure(const ExprPtr& expr) {
+    if (!expr) return false;
+    switch (expr->kind) {
+        case Expr::Kind::Imm:
+        case Expr::Kind::Reg:
+        case Expr::Kind::Ssa:
+            return true;
+        case Expr::Kind::Bin:
+            return isPure(expr->lhs) && isPure(expr->rhs);
+        case Expr::Kind::Un:
+            // CSR reads/writes observe mutable privileged state: never pure.
+            return expr->unOp != UnOp::CsrRead && expr->unOp != UnOp::CsrAddr &&
+                   isPure(expr->lhs);
+        case Expr::Kind::Select:
+            return isPure(expr->lhs) && isPure(expr->rhs) && isPure(expr->selElse);
+        case Expr::Kind::FImm:
+            return true;
+        case Expr::Kind::Fma:
+            return isPure(expr->lhs) && isPure(expr->rhs) && isPure(expr->selElse);
+        case Expr::Kind::Load:
+        case Expr::Kind::Opaque:
+            return false;
+    }
+    return false;
+}
+
+bool exprReadsReg(const ExprPtr& expr, uint32_t reg) {
+    if (!expr) return false;
+    switch (expr->kind) {
+        case Expr::Kind::Reg:
+            return expr->reg == reg;
+        case Expr::Kind::Bin:
+            return exprReadsReg(expr->lhs, reg) || exprReadsReg(expr->rhs, reg);
+        case Expr::Kind::Un:
+            return exprReadsReg(expr->lhs, reg);
+        case Expr::Kind::Select:
+            return exprReadsReg(expr->lhs, reg) || exprReadsReg(expr->rhs, reg) ||
+                   exprReadsReg(expr->selElse, reg);
+        case Expr::Kind::Fma:
+            return exprReadsReg(expr->lhs, reg) || exprReadsReg(expr->rhs, reg) ||
+                   exprReadsReg(expr->selElse, reg);
+        case Expr::Kind::Load:
+            return exprReadsReg(expr->lhs, reg);
+        case Expr::Kind::Imm:
+        case Expr::Kind::Ssa:
+        case Expr::Kind::Opaque:
+        case Expr::Kind::FImm:
+            return false;
+    }
+    return false;
+}
+
+bool sameExpr(const ExprPtr& a, const ExprPtr& b) {
+    if (a == b) return true;
+    if (!a || !b || a->kind != b->kind) return false;
+    switch (a->kind) {
+        case Expr::Kind::Imm:
+            return a->imm == b->imm;
+        case Expr::Kind::FImm:
+            return a->imm == b->imm && a->width == b->width;
+        case Expr::Kind::Reg:
+            return a->reg == b->reg;
+        case Expr::Kind::Ssa:
+            return a->ssa == b->ssa;
+        case Expr::Kind::Bin:
+            return a->binOp == b->binOp && sameExpr(a->lhs, b->lhs) && sameExpr(a->rhs, b->rhs);
+        case Expr::Kind::Un:
+            return a->unOp == b->unOp && sameExpr(a->lhs, b->lhs);
+        case Expr::Kind::Load:
+            return a->width == b->width && a->signExt == b->signExt &&
+                   a->fpSize == b->fpSize && sameExpr(a->lhs, b->lhs);
+        case Expr::Kind::Select:
+            return sameExpr(a->lhs, b->lhs) && sameExpr(a->rhs, b->rhs) &&
+                   sameExpr(a->selElse, b->selElse);
+        case Expr::Kind::Fma:
+            return a->fmaOp == b->fmaOp && a->width == b->width &&
+                   sameExpr(a->lhs, b->lhs) && sameExpr(a->rhs, b->rhs) &&
+                   sameExpr(a->selElse, b->selElse);
+        case Expr::Kind::Opaque:
+            // Distinct unknown values are not necessarily equal.
+            return false;
+    }
+    return false;
+}
+
+ExprPtr resolveRegExprs(const ExprPtr& e,
+                        const std::unordered_map<uint32_t, ExprPtr>& defs,
+                        int depth) {
+    if (!e || depth > 16) return e;
+    switch (e->kind) {
+        case Expr::Kind::Reg: {
+            auto it = defs.find(e->reg);
+            if (it != defs.end() && !sameExpr(it->second, e))
+                return resolveRegExprs(it->second, defs, depth + 1);
+            return e;
+        }
+        case Expr::Kind::Bin:
+            return Expr::makeBin(e->binOp,
+                                 resolveRegExprs(e->lhs, defs, depth + 1),
+                                 resolveRegExprs(e->rhs, defs, depth + 1));
+        case Expr::Kind::Un:
+            return Expr::makeUn(e->unOp, resolveRegExprs(e->lhs, defs, depth + 1));
+        case Expr::Kind::Load:
+            return Expr::makeLoad(resolveRegExprs(e->lhs, defs, depth + 1),
+                                  e->width, e->signExt, e->fpSize);
+        case Expr::Kind::Fma:
+            return Expr::makeFma(e->fmaOp, e->width,
+                                 resolveRegExprs(e->lhs, defs, depth + 1),
+                                 resolveRegExprs(e->rhs, defs, depth + 1),
+                                 resolveRegExprs(e->selElse, defs, depth + 1));
+        case Expr::Kind::Select:
+            return Expr::makeSelect(resolveRegExprs(e->lhs, defs, depth + 1),
+                                    resolveRegExprs(e->rhs, defs, depth + 1),
+                                    resolveRegExprs(e->selElse, defs, depth + 1));
+        default:
+            return e;
+    }
+}
+
+void collectReads(const ExprPtr& expr, std::unordered_set<uint32_t>& reads) {
+    if (!expr) return;
+    switch (expr->kind) {
+        case Expr::Kind::Reg:
+            reads.insert(expr->reg);
+            break;
+        case Expr::Kind::Bin:
+            collectReads(expr->lhs, reads);
+            collectReads(expr->rhs, reads);
+            break;
+        case Expr::Kind::Un:
+            collectReads(expr->lhs, reads);
+            break;
+        case Expr::Kind::Load:
+            collectReads(expr->lhs, reads);
+            break;
+        case Expr::Kind::Select:
+            collectReads(expr->lhs, reads);
+            collectReads(expr->rhs, reads);
+            collectReads(expr->selElse, reads);
+            break;
+        case Expr::Kind::Fma:
+            collectReads(expr->lhs, reads);
+            collectReads(expr->rhs, reads);
+            collectReads(expr->selElse, reads);
+            break;
+        case Expr::Kind::Imm:
+        case Expr::Kind::Ssa:
+        case Expr::Kind::Opaque:
+        case Expr::Kind::FImm:
+            break;
+    }
+}
+
+void collectStmtReads(const Stmt& stmt, std::unordered_set<uint32_t>& reads) {
+    switch (stmt.kind) {
+        case StmtKind::Assign:
+            collectReads(stmt.value, reads);
+            break;
+        case StmtKind::Store:
+            collectReads(stmt.addr, reads);
+            collectReads(stmt.value, reads);
+            break;
+        case StmtKind::Call:
+            collectReads(stmt.callee, reads);
+            if (stmt.argCount >= 0) {
+                const size_t count = std::min<size_t>(static_cast<size_t>(stmt.argCount), stmt.args.size());
+                for (size_t i = 0; i < count; ++i) collectReads(stmt.args[i], reads);
+            } else {
+                for (const auto& arg : stmt.args) collectReads(arg, reads);
+            }
+            break;
+        case StmtKind::Syscall:
+            break;
+    }
+}
+
+void collectStmtReadsAll(const Stmt& stmt, std::unordered_set<uint32_t>& reads) {
+    collectStmtReads(stmt, reads);
+    switch (stmt.kind) {
+        case StmtKind::Syscall:
+            // Only real traps (ecall=0/ebreak=1) consume a0..a7; the
+            // privileged pseudo-syscalls (mret/sret/uret/wfi/sfence/fence.i)
+            // neither read nor write the integer registers.
+            if (stmt.syscallNum <= 1)
+                for (uint32_t r = rv::A0; r <= rv::A7; ++r) reads.insert(r);
+            break;
+        case StmtKind::Call: {
+            // Slots the args vector does not cover — argCount tail slots
+            // and null arg exprs — still read their ABI register.
+            const int count = stmt.argCount >= 0 ? std::min(stmt.argCount, 8)
+                                                : static_cast<int>(stmt.args.size());
+            for (int j = 0; j < count; ++j) {
+                if (j >= static_cast<int>(stmt.args.size()) || !stmt.args[j])
+                    reads.insert(rv::A0 + static_cast<uint32_t>(j));
+            }
+            // FP argument slots fa0..fa{fpArgCount-1} are implicit reads too.
+            const int fcount = stmt.fpArgCount >= 0
+                ? std::min(stmt.fpArgCount, static_cast<int>(rv::FP_ARG_COUNT)) : 0;
+            for (int j = 0; j < fcount; ++j)
+                reads.insert(rv::fpArgRegAt(static_cast<uint32_t>(j)));
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void collectStmtDefs(const Stmt& stmt, std::unordered_set<uint32_t>& defs) {
+    switch (stmt.kind) {
+        case StmtKind::Assign:
+            if (stmt.dst != rv::X0) defs.insert(stmt.dst);
+            break;
+        case StmtKind::Call:
+            for (uint32_t r = 1; r < 32; ++r)
+                if (isCallerSaved(r)) defs.insert(r);
+            for (uint32_t r = rv::F0; r <= rv::F31; ++r)
+                if (isCallerSaved(r)) defs.insert(r);
+            break;
+        case StmtKind::Syscall:
+            // Only ecall/ebreak clobber the integer ABI; privileged
+            // pseudo-syscalls preserve every register.
+            if (stmt.syscallNum <= 1) {
+                for (uint32_t r = rv::A0; r <= rv::A7; ++r) defs.insert(r);
+                for (uint32_t r = rv::T0; r <= rv::T2; ++r) defs.insert(r);
+                for (uint32_t r = rv::T3; r <= rv::T6; ++r) defs.insert(r);
+            }
+            break;
+        case StmtKind::Store:
+            break;
+    }
+}
+
+void collectTermReadsAll(const Terminator& term, std::unordered_set<uint32_t>& reads,
+                         bool condJumpLeavesFunction) {
+    collectReads(term.cond, reads);
+    collectReads(term.targetExpr, reads);
+    collectReads(term.retVal, reads);
+    collectReads(term.switchIndex, reads);
+    for (const auto& a : term.tailArgs) collectReads(a, reads);
+    if (term.kind == TermKind::Return && !term.retVal) {
+        // Integer returns read a0; FP returns (float/double) read fa0.
+        // Report both — callers stay conservative without callee info.
+        reads.insert(rv::A0);
+        reads.insert(rv::FA0);
+    } else if (term.kind == TermKind::TailCall) {
+        if (term.tailArgs.empty()) {
+            const int count = term.argCount >= 0 ? std::min(term.argCount, 8) : 8;
+            for (int j = 0; j < count; ++j) reads.insert(rv::A0 + static_cast<uint32_t>(j));
+        }
+        // FP arguments arrive in fa0..fa{fpArgCount-1} regardless of whether
+        // the integer args were folded into tailArgs expressions.
+        const int fcount = term.fpArgCount >= 0
+            ? std::min(term.fpArgCount, static_cast<int>(rv::FP_ARG_COUNT)) : 0;
+        for (int j = 0; j < fcount; ++j)
+            reads.insert(rv::fpArgRegAt(static_cast<uint32_t>(j)));
+    } else if (term.kind == TermKind::CondJump && condJumpLeavesFunction) {
+        const int count = term.argCount >= 0 ? std::min(term.argCount, 8) : 8;
+        for (int j = 0; j < count; ++j) reads.insert(rv::A0 + static_cast<uint32_t>(j));
+        const int fcount = term.fpArgCount >= 0
+            ? std::min(term.fpArgCount, static_cast<int>(rv::FP_ARG_COUNT)) : 0;
+        for (int j = 0; j < fcount; ++j)
+            reads.insert(rv::fpArgRegAt(static_cast<uint32_t>(j)));
+    }
+}
+
+void collectExprImms(const ExprPtr& expr, std::unordered_set<uint32_t>& imms) {
+    if (!expr) return;
+    switch (expr->kind) {
+        case Expr::Kind::Imm:
+            imms.insert(static_cast<uint32_t>(expr->imm));
+            break;
+        case Expr::Kind::Bin:
+            collectExprImms(expr->lhs, imms);
+            collectExprImms(expr->rhs, imms);
+            break;
+        case Expr::Kind::Un:
+            // CsrRead/CsrAddr carry Imm(csr number) — a CSR index is not a
+            // data address and must not leak into --xrefs imm collection.
+            if (expr->unOp == UnOp::CsrRead || expr->unOp == UnOp::CsrAddr)
+                return;
+            collectExprImms(expr->lhs, imms);
+            break;
+        case Expr::Kind::Load:
+            collectExprImms(expr->lhs, imms);
+            break;
+        case Expr::Kind::Select:
+            collectExprImms(expr->lhs, imms);
+            collectExprImms(expr->rhs, imms);
+            collectExprImms(expr->selElse, imms);
+            break;
+        case Expr::Kind::Fma:
+            collectExprImms(expr->lhs, imms);
+            collectExprImms(expr->rhs, imms);
+            collectExprImms(expr->selElse, imms);
+            break;
+        case Expr::Kind::Reg:
+        case Expr::Kind::Ssa:
+        case Expr::Kind::Opaque:
+        case Expr::Kind::FImm:
+            break;
+    }
+}
+
+void collectStmtImms(const Stmt& stmt, std::unordered_set<uint32_t>& imms) {
+    switch (stmt.kind) {
+        case StmtKind::Assign:
+            collectExprImms(stmt.value, imms);
+            break;
+        case StmtKind::Store:
+            collectExprImms(stmt.addr, imms);
+            collectExprImms(stmt.value, imms);
+            break;
+        case StmtKind::Call:
+            collectExprImms(stmt.callee, imms);
+            for (const auto& arg : stmt.args) collectExprImms(arg, imms);
+            break;
+        case StmtKind::Syscall:
+            break;
+    }
+}
+
+void collectTermImms(const Terminator& term, std::unordered_set<uint32_t>& imms) {
+    collectExprImms(term.cond, imms);
+    collectExprImms(term.targetExpr, imms);
+    collectExprImms(term.retVal, imms);
+    collectExprImms(term.switchIndex, imms);
+    for (const auto& arg : term.tailArgs) collectExprImms(arg, imms);
+}
+
+void collectFunctionImms(const Function& fn, std::unordered_set<uint32_t>& imms) {
+    for (const auto& block : fn.blocks) {
+        for (const auto& stmt : block.stmts) collectStmtImms(stmt, imms);
+        collectTermImms(block.term, imms);
+    }
+}
+
+const char* binOpSymbol(BinOp op) {
+    switch (op) {
+        case BinOp::Add: return "+";
+        case BinOp::Sub: return "-";
+        case BinOp::Mul: return "*";
+        case BinOp::MulH: return "*";
+        case BinOp::MulHSU: return "*";
+        case BinOp::MulHU: return "*";
+        case BinOp::Div: return "/";
+        case BinOp::DivU: return "/";
+        case BinOp::Rem: return "%";
+        case BinOp::RemU: return "%";
+        case BinOp::And: return "&";
+        case BinOp::Or: return "|";
+        case BinOp::Xor: return "^";
+        case BinOp::Shl: return "<<";
+        case BinOp::Shr: return ">>";
+        case BinOp::Sar: return ">>";
+        case BinOp::Eq: return "==";
+        case BinOp::Ne: return "!=";
+        case BinOp::Lt: return "<";
+        case BinOp::Le: return "<=";
+        case BinOp::Gt: return ">";
+        case BinOp::Ge: return ">=";
+        case BinOp::LtU: return "<";
+        case BinOp::LeU: return "<=";
+        case BinOp::GtU: return ">";
+        case BinOp::GeU: return ">=";
+        case BinOp::Clmul: return "clmul";
+        case BinOp::ClmulH: return "clmulh";
+        case BinOp::ClmulR: return "clmulr";
+        case BinOp::FAddS: case BinOp::FAddD: return "+";
+        case BinOp::FSubS: case BinOp::FSubD: return "-";
+        case BinOp::FMulS: case BinOp::FMulD: return "*";
+        case BinOp::FDivS: case BinOp::FDivD: return "/";
+        case BinOp::FMinS: case BinOp::FMinD: return "min";
+        case BinOp::FMaxS: case BinOp::FMaxD: return "max";
+        case BinOp::FSGnjS: case BinOp::FSGnjD: return "sgnj";
+        case BinOp::FSGnjnS: case BinOp::FSGnjnD: return "sgnjn";
+        case BinOp::FSGnjxS: case BinOp::FSGnjxD: return "sgnjx";
+        case BinOp::FEqS: case BinOp::FEqD: return "==";
+        case BinOp::FLtS: case BinOp::FLtD: return "<";
+        case BinOp::FLeS: case BinOp::FLeD: return "<=";
+    }
+    return "?";
+}
+
+bool isComparison(BinOp op) {
+    switch (op) {
+        case BinOp::Eq:
+        case BinOp::Ne:
+        case BinOp::Lt:
+        case BinOp::Le:
+        case BinOp::Gt:
+        case BinOp::Ge:
+        case BinOp::LtU:
+        case BinOp::LeU:
+        case BinOp::GtU:
+        case BinOp::GeU:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool isUnsignedComparison(BinOp op) {
+    switch (op) {
+        case BinOp::LtU:
+        case BinOp::LeU:
+        case BinOp::GtU:
+        case BinOp::GeU:
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::string regName(uint32_t reg) {
+    static const char* names[32] = {
+        "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2",
+        "s0",   "s1", "a0", "a1", "a2", "a3", "a4", "a5",
+        "a6",   "a7", "s2", "s3", "s4", "s5", "s6", "s7",
+        "s8",   "s9", "s10", "s11", "t3", "t4", "t5", "t6",
+    };
+    if (reg < 32) return names[reg];
+    // FP registers f0..f31: ABI names per the psABI —
+    // f0-f7=ft0-7, f8-f9=fs0-1, f10-f17=fa0-7, f18-f27=fs2-11, f28-f31=ft8-11.
+    if (rv::isFpReg(reg)) {
+        const uint32_t i = rv::fpRegIndex(reg);
+        if (i < 8) return "ft" + std::to_string(i);
+        if (i < 10) return "fs" + std::to_string(i - 8);
+        if (i < 18) return "fa" + std::to_string(i - 10);
+        if (i < 28) return "fs" + std::to_string(i - 16);
+        return "ft" + std::to_string(i - 20);
+    }
+    // Frame-slot pseudo-registers (see recoverFrame): 0x100 + byte depth.
+    if (reg >= 0x100 && reg <= 0x100 + 1024) return "local_" + std::to_string(reg - 0x100);
+    // CSE temporaries (see eliminateCommonSubexprs): 0x1000 + index.
+    if (reg >= 0x1000 && reg < 0x1000 + 256) return "tmp_" + std::to_string(reg - 0x1000);
+    // SSA-version-split pseudo-registers (see splitRegVersions):
+    // 0x2000 + (seq << 6) + orig reg, printed as "<arch>_<seq>".
+    if (reg >= 0x2000) {
+        const uint32_t d = reg - 0x2000;
+        return regName(d & 63) + "_" + std::to_string(d >> 6);
+    }
+    return "tmp" + std::to_string(reg);
+}
+
+std::string csrName(uint32_t csr) {
+    static const std::pair<uint32_t, const char*> kNames[] = {
+        {0x001, "fflags"}, {0x002, "frm"}, {0x003, "fcsr"},
+        {0x100, "sstatus"}, {0x104, "sie"}, {0x105, "stvec"},
+        {0x106, "scounteren"}, {0x140, "sscratch"}, {0x141, "sepc"},
+        {0x142, "scause"}, {0x143, "stval"}, {0x144, "sip"},
+        {0x180, "satp"},
+        {0x300, "mstatus"}, {0x301, "misa"}, {0x302, "medeleg"},
+        {0x303, "mideleg"}, {0x304, "mie"}, {0x305, "mtvec"},
+        {0x306, "mcounteren"}, {0x340, "mscratch"},
+        {0x341, "mepc"}, {0x342, "mcause"}, {0x343, "mtval"},
+        {0x344, "mip"},
+        {0xc00, "cycle"}, {0xc01, "time"}, {0xc02, "instret"},
+        {0xc80, "cycleh"}, {0xc81, "timeh"}, {0xc82, "instreth"},
+        {0xf11, "mvendorid"}, {0xf12, "marchid"}, {0xf13, "mimpid"},
+        {0xf14, "mhartid"}, {0xf15, "mconfigptr"},
+    };
+    for (const auto& [num, name] : kNames)
+        if (num == csr) return name;
+    char buf[16];
+    std::snprintf(buf, sizeof buf, "csr_0x%03x", csr & 0xfffu);
+    return buf;
+}
+
+bool isCallerSaved(uint32_t reg) {
+    if (reg == rv::RA) return true;
+    if (reg >= rv::T0 && reg <= rv::T2) return true;
+    if (reg >= rv::A0 && reg <= rv::A7) return true;
+    if (reg >= rv::T3 && reg <= rv::T6) return true;
+    // FP temporaries and argument registers are caller-saved; fs0-fs11
+    // (f8-f9, f18-f27) are callee-saved.
+    if (rv::isFpReg(reg)) {
+        const uint32_t i = rv::fpRegIndex(reg);
+        return !(i >= 8 && i < 10) && !(i >= 18 && i < 28);
+    }
+    return false;
+}
+
+bool isCalleeSaved(uint32_t reg) {
+    if (reg == rv::SP || reg == rv::S0 || reg == rv::S1) return true;
+    if (reg >= rv::S2 && reg <= rv::S11) return true;
+    if (rv::isFpReg(reg)) {
+        const uint32_t i = rv::fpRegIndex(reg);
+        return (i >= 8 && i < 10) || (i >= 18 && i < 28);
+    }
+    return false;
+}
+
+bool isArgReg(uint32_t reg) {
+    return reg >= rv::A0 && reg <= rv::A7;
+}
+
+bool argRegIndex(uint32_t reg, int& index) {
+    if (!isArgReg(reg)) return false;
+    index = static_cast<int>(reg - rv::A0);
+    return true;
+}
+
+Stmt Stmt::makeAssign(uint32_t dst, ExprPtr value) {
+    Stmt s;
+    s.kind = StmtKind::Assign;
+    s.dst = dst;
+    s.value = std::move(value);
+    return s;
+}
+
+Stmt Stmt::makeStore(ExprPtr addr, ExprPtr value, uint32_t width,
+                     uint32_t fpSize) {
+    Stmt s;
+    s.kind = StmtKind::Store;
+    s.addr = std::move(addr);
+    s.value = std::move(value);
+    s.width = width;
+    s.fpSize = fpSize;
+    return s;
+}
+
+Stmt Stmt::makeAtomicStore(ExprPtr addr, ExprPtr value, AtomicOp op) {
+    Stmt s;
+    s.kind = StmtKind::Store;
+    s.addr = std::move(addr);
+    s.value = std::move(value);
+    s.width = 4;
+    s.atomic = true;
+    s.atomicOp = op;
+    return s;
+}
+
+Stmt Stmt::makeCall(ExprPtr callee, std::vector<ExprPtr> args) {
+    Stmt s;
+    s.kind = StmtKind::Call;
+    s.callee = std::move(callee);
+    s.args = std::move(args);
+    return s;
+}
+
+Stmt Stmt::makeSyscall(uint32_t number) {
+    Stmt s;
+    s.kind = StmtKind::Syscall;
+    s.syscallNum = number;
+    return s;
+}
+
+}  // namespace dc

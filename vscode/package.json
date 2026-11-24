@@ -1,0 +1,80 @@
+{
+  "name": "riscv-decomp",
+  "displayName": "RISC-V Decompiler",
+  "description": "Decompile RV32IMC/RVC ELF binaries to pseudo-C using riscv-decomp",
+  "version": "0.0.1",
+  "publisher": "local",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Debuggers"
+  ],
+  "activationEvents": [
+    "onView:riscvDecomp.functions",
+    "onCommand:riscvDecomp.refresh"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "riscvDecomp",
+          "title": "RISC-V Decomp",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "riscvDecomp": [
+        {
+          "id": "riscvDecomp.functions",
+          "name": "Functions",
+          "contextualTitle": "RISC-V Functions"
+        }
+      ]
+    },
+    "commands": [
+      { "command": "riscvDecomp.refresh", "title": "Refresh Functions", "category": "RISC-V Decomp", "icon": "$(refresh)" },
+      { "command": "riscvDecomp.decompile", "title": "Decompile Function", "category": "RISC-V Decomp" },
+      { "command": "riscvDecomp.decompileCallees", "title": "Decompile with Callees", "category": "RISC-V Decomp" },
+      { "command": "riscvDecomp.rename", "title": "Rename Function", "category": "RISC-V Decomp" },
+      { "command": "riscvDecomp.typeOverride", "title": "Set Type Override", "category": "RISC-V Decomp" },
+      { "command": "riscvDecomp.emulate", "title": "Emulate Function", "category": "RISC-V Decomp" },
+      { "command": "riscvDecomp.copyC", "title": "Copy Pseudo-C", "category": "RISC-V Decomp" },
+      { "command": "riscvDecomp.clearOverrides", "title": "Clear Overrides", "category": "RISC-V Decomp" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "riscvDecomp.refresh", "when": "view == riscvDecomp.functions", "group": "navigation" }
+      ],
+      "view/item/context": [
+        { "command": "riscvDecomp.decompile", "when": "view == riscvDecomp.functions && viewItem =~ /function/", "group": "inline" },
+        { "command": "riscvDecomp.decompileCallees", "when": "view == riscvDecomp.functions && viewItem =~ /function/" },
+        { "command": "riscvDecomp.rename", "when": "view == riscvDecomp.functions && viewItem =~ /function/" },
+        { "command": "riscvDecomp.typeOverride", "when": "view == riscvDecomp.functions && viewItem =~ /function/" },
+        { "command": "riscvDecomp.emulate", "when": "view == riscvDecomp.functions && viewItem =~ /function/" }
+      ]
+    },
+    "configuration": {
+      "title": "RISC-V Decompiler",
+      "properties": {
+        "riscvDecomp.executable": {
+          "type": "string",
+          "default": "",
+          "description": "Path to riscv-decomp executable. Empty = auto-detect (build-msvc/, build/, or PATH)."
+        },
+        "riscvDecomp.timeoutMs": {
+          "type": "number",
+          "default": 120000,
+          "description": "Per-invocation timeout in milliseconds."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "echo 'no build step'"
+  }
+}

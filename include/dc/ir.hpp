@@ -1,0 +1,394 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace dc {
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+enum class BinOp {
+    Add, Sub, Mul, MulH, MulHSU, MulHU, Div, DivU, Rem, RemU,
+    And, Or, Xor,
+    Shl, Shr, Sar,
+    Eq, Ne,
+    Lt, Le, Gt, Ge,
+    LtU, LeU, GtU, GeU,
+    // Zbc carry-less multiply (GF(2) polynomial product). Operands are the
+    // two 32-bit values; the op selects which XLEN-bit window of the 64-bit
+    // carry-less product is produced: Clmul = bits [31:0],
+    // ClmulH = bits [63:32], ClmulR = bits [62:31]. All three are
+    // commutative. Emitted as dc_clmul* helper calls (uint32_t result).
+    Clmul, ClmulH, ClmulR,
+    // RV32F/RV32D floating-point arithmetic and comparisons. Operands and
+    // results are FP registers (or FImm constants); the *S variants compute
+    // in single precision, the *D variants in double precision.
+    FAddS, FSubS, FMulS, FDivS, FMinS, FMaxS,
+    FSGnjS, FSGnjnS, FSGnjxS,
+    FEqS, FLtS, FLeS,   // produce int32 0/1 in an integer register
+    FAddD, FSubD, FMulD, FDivD, FMinD, FMaxD,
+    FSGnjD, FSGnjnD, FSGnjxD,
+    FEqD, FLtD, FLeD,
+};
+
+const char* binOpSymbol(BinOp op);
+bool isComparison(BinOp op);
+bool isUnsignedComparison(BinOp op);
+// RV32F/D classification helpers shared by passes/emitter.
+bool isFpBinOp(BinOp op);
+uint32_t fpBinWidth(BinOp op);   // 4 = single precision, 8 = double
+bool isFpSingle(BinOp op);
+bool isFpCompare(BinOp op);
+
+enum class UnOp {
+    Neg, LogNot, BitNot, Clz, Ctz, CPop, Rev8,
+    // RV32F/D unary FP ops: operand is an FP reg/FImm (*S single, *D double),
+    // result is FP reg/FImm.
+    FSqrtS, FSqrtD,
+    // Classify: result is int32 in an integer register.
+    FClassS, FClassD,
+    // Raw bit moves between integer and FP register files (no conversion):
+    // FMvXW: int32 <- low 32 bits of float reg; FMvWX: float <- int32 bits.
+    // (Only the 32-bit variants exist on RV32; the D variants are RV64-only.)
+    FMvXW, FMvWX,
+    // Integer <-> floating-point conversions. First letter = destination:
+    // FCvtWS = fcvt.w.s (int32 <- float), FCvtSW = fcvt.s.w (float <- int32),
+    // U suffix = unsigned integer side. SD/DS = float<->double.
+    FCvtWS, FCvtWUS, FCvtWD, FCvtWUD,
+    FCvtSW, FCvtSWU, FCvtSD, FCvtDS,
+    FCvtDW, FCvtDWU,
+    // Zicsr CSR access. The operand is Imm(csr number): CsrRead yields the
+    // CSR's current value (impure — CSRs are mutable state), CsrAddr marks
+    // a CSR store target (used only as a Store address).
+    CsrRead, CsrAddr,
+};
+
+bool isFpUnOp(UnOp op);
+
+struct Expr;
+struct Stmt;
+using ExprPtr = std::shared_ptr<const Expr>;
+
+struct Expr {
+    enum class Kind { Imm, Reg, Ssa, Bin, Un, Load, Select, Opaque,
+                      FImm, Fma };
+
+    Kind kind = Kind::Opaque;
+    int64_t imm = 0;
+    uint32_t reg = 0;
+    uint32_t ssa = 0;
+    BinOp binOp = BinOp::Add;
+    UnOp unOp = UnOp::Neg;
+    ExprPtr lhs;
+    ExprPtr rhs;
+    ExprPtr selElse;  // Select: else operand (lhs = condition, rhs = then)
+    uint32_t width = 4;   // Load/FImm/Fma width in bytes (F*: 4 = single, 8 = double)
+    bool signExt = true;  // Load sign extension
+    uint32_t fpSize = 0;  // Load: 4 (flw) / 8 (fld) marks an FP-typed load
+    uint32_t fmaOp = 0;   // Fma: 0=fmadd, 1=fmsub, 2=fnmsub, 3=fnmadd
+
+    static ExprPtr makeImm(int64_t value);
+    static ExprPtr makeReg(uint32_t reg);
+    static ExprPtr makeSsa(uint32_t id);
+    static ExprPtr makeBin(BinOp op, ExprPtr lhs, ExprPtr rhs);
+    static ExprPtr makeUn(UnOp op, ExprPtr operand);
+    static ExprPtr makeLoad(ExprPtr addr, uint32_t width, bool signExt,
+                            uint32_t fpSize = 0);
+    static ExprPtr makeSelect(ExprPtr cond, ExprPtr thenE, ExprPtr elseE);
+    static ExprPtr makeOpaque();
+    // FImm: raw IEEE bit pattern in `imm` (low 32 bits for width==4).
+    static ExprPtr makeFImm(int64_t bits, uint32_t width);
+    // Fma: fused multiply-add `a*b ± c`; lhs/rhs are multiplicands,
+    // selElse is the addend. `fmaOp` selects the sign variant.
+    static ExprPtr makeFma(uint32_t fmaOp, uint32_t width, ExprPtr a,
+                           ExprPtr b, ExprPtr c);
+};
+
+bool isPure(const ExprPtr& expr);
+bool exprReadsReg(const ExprPtr& expr, uint32_t reg);
+bool sameExpr(const ExprPtr& a, const ExprPtr& b);
+
+// ---------------------------------------------------------------------------
+// Shared RV32F/D floating-point semantics. Values are raw IEEE-754 bit
+// patterns; `width` is 4 (single) or 8 (double). Used by both the IR constant
+// folder and the instruction emulator so they agree on NaN/rounding rules.
+// ---------------------------------------------------------------------------
+namespace fp {
+
+double bitsToDouble(int64_t bits, uint32_t width);
+int64_t doubleToBits(double d, uint32_t width);
+int64_t canonicalNan(uint32_t width);          // 0x7fc00000 / 0x7ff8...
+int64_t cvtToInt(double d, bool isUnsigned);   // RISC-V fcvt.w*/fcvt.wu* rules
+int64_t minMaxBits(double a, double b, bool isMax, uint32_t width);
+int64_t classBits(int64_t bits, uint32_t width);  // fclass bitmask
+int64_t sqrtBits(int64_t bits, uint32_t width);   // fsqrt; neg -> canonical NaN
+int64_t fmaBits(uint32_t fmaOp, uint32_t width, int64_t a, int64_t b,
+                int64_t c);  // fmaOp: 0=fmadd 1=fmsub 2=fnmsub 3=fnmadd
+
+}  // namespace fp
+
+// Substitutes Reg reads with their defining expressions from `defs`,
+// recursively, with a depth cap and a self-reference guard. Registers with
+// no entry (or a self-referential definition) keep their Reg node.
+ExprPtr resolveRegExprs(const ExprPtr& e,
+                        const std::unordered_map<uint32_t, ExprPtr>& defs,
+                        int depth = 0);
+
+// Collects every register read by an expression / statement into `reads`
+// (Reg nodes only; Load addresses count, Imm/Ssa/Opaque do not).
+void collectReads(const ExprPtr& expr, std::unordered_set<uint32_t>& reads);
+void collectStmtReads(const Stmt& stmt, std::unordered_set<uint32_t>& reads);
+
+// ABI-complete variants. collectStmtReadsAll adds the implicit reads
+// collectStmtReads misses: Syscall consumes a0..a7, and a Call reads every
+// a-register slot its args vector does not cover (argCount tail slots and
+// null arg exprs). collectStmtDefs models register writes: Assign dst;
+// Call clobbers all caller-saved regs; Syscall clobbers a0..a7 + t0..t6.
+// collectTermReadsAll adds terminator implicit reads on top of the explicit
+// expr reads: bare `return` reads a0; a TailCall (or function-leaving
+// CondJump — caller supplies the CFG check via condJumpLeavesFunction)
+// reads a0..a{argCount-1} (or a0..a7 when arity is unknown) when tailArgs
+// is empty.
+struct Terminator;
+void collectStmtReadsAll(const Stmt& stmt, std::unordered_set<uint32_t>& reads);
+void collectStmtDefs(const Stmt& stmt, std::unordered_set<uint32_t>& defs);
+void collectTermReadsAll(const Terminator& term, std::unordered_set<uint32_t>& reads,
+                         bool condJumpLeavesFunction);
+
+// Collects every Imm leaf (as a uint32_t) in an expression, statement,
+// terminator, or whole function — used by --xrefs to find absolute data
+// references. Code addresses in terminators (target/fallthrough) are not
+// Exprs and are not collected.
+struct Stmt;
+struct Terminator;
+struct Function;
+
+void collectExprImms(const ExprPtr& expr, std::unordered_set<uint32_t>& imms);
+void collectStmtImms(const Stmt& stmt, std::unordered_set<uint32_t>& imms);
+void collectTermImms(const Terminator& term, std::unordered_set<uint32_t>& imms);
+void collectFunctionImms(const Function& fn, std::unordered_set<uint32_t>& imms);
+
+// ---------------------------------------------------------------------------
+// RV32I registers
+// ---------------------------------------------------------------------------
+
+namespace rv {
+constexpr uint32_t X0 = 0;
+constexpr uint32_t RA = 1;
+constexpr uint32_t SP = 2;
+constexpr uint32_t GP = 3;
+constexpr uint32_t TP = 4;
+constexpr uint32_t T0 = 5;
+constexpr uint32_t T1 = 6;
+constexpr uint32_t T2 = 7;
+constexpr uint32_t S0 = 8;
+constexpr uint32_t S1 = 9;
+constexpr uint32_t A0 = 10;
+constexpr uint32_t A1 = 11;
+constexpr uint32_t A2 = 12;
+constexpr uint32_t A3 = 13;
+constexpr uint32_t A4 = 14;
+constexpr uint32_t A5 = 15;
+constexpr uint32_t A6 = 16;
+constexpr uint32_t A7 = 17;
+constexpr uint32_t S2 = 18;
+constexpr uint32_t S11 = 27;
+constexpr uint32_t T3 = 28;
+constexpr uint32_t T4 = 29;
+constexpr uint32_t T5 = 30;
+constexpr uint32_t T6 = 31;
+
+// Floating-point registers live in their own ID range starting at 0x4000,
+// above every existing pseudo-register class (frame slots 0x100+, CSE
+// temporaries 0x1000+, SSA splits 0x2000+). f0..f31 map to F0..F31.
+constexpr uint32_t F0 = 0x4000;
+constexpr uint32_t F31 = 0x401F;
+constexpr uint32_t FP_BASE = F0;
+constexpr uint32_t FP_COUNT = 32;
+
+inline bool isFpReg(uint32_t reg) {
+    return reg >= F0 && reg < F0 + FP_COUNT;
+}
+inline uint32_t fpRegIndex(uint32_t reg) { return reg - F0; }
+inline uint32_t fpRegAt(uint32_t idx) { return F0 + idx; }
+
+// FP argument registers fa0..fa7 (f10..f17) — the FP analogue of a0..a7.
+// They form an independent argument sequence: integer and FP arguments
+// are allocated separately by the ABI.
+constexpr uint32_t FA0 = F0 + 10;
+constexpr uint32_t FA7 = F0 + 17;
+constexpr uint32_t FP_ARG_COUNT = 8;
+inline bool isFpArgReg(uint32_t reg) {
+    return reg >= FA0 && reg <= FA7;
+}
+inline uint32_t fpArgRegAt(uint32_t idx) { return FA0 + idx; }
+// Returns true and sets index (0..7) when reg is fa0..fa7.
+inline bool fpArgRegIndex(uint32_t reg, int& index) {
+    if (!isFpArgReg(reg)) return false;
+    index = static_cast<int>(reg - FA0);
+    return true;
+}
+}  // namespace rv
+
+std::string regName(uint32_t reg);
+// Zicsr CSR name for pseudocode emission (`csr.<name>`): known architectural
+// names, or "csr_0xNNN" for unrecognized numbers.
+std::string csrName(uint32_t csr);
+bool isCallerSaved(uint32_t reg);
+bool isCalleeSaved(uint32_t reg);
+bool isArgReg(uint32_t reg);
+// Returns true and sets index (0..7) when reg is a0..a7.
+bool argRegIndex(uint32_t reg, int& index);
+
+// ---------------------------------------------------------------------------
+// Statements and terminators
+// ---------------------------------------------------------------------------
+
+enum class StmtKind { Assign, Store, Call, Syscall };
+
+// RV32A atomic operation selector, meaningful only on Store statements with
+// `atomic == true`. LR/SC form the reservation pair; the rest are AMOs that
+// return the pre-access memory word. Width is always 4 (.w) on RV32 — .d
+// encodings are RV64-only and never reach the IR.
+enum class AtomicOp : uint32_t {
+    Lr,      // lr.w:  rd = *addr; records a reservation on addr
+    Sc,      // sc.w:  if reservation matches, *addr = value; rd = 0 else 1
+    Swap,    // amoswap.w
+    Add,     // amoadd.w
+    Xor,     // amoxor.w
+    And,     // amoand.w
+    Or,      // amoor.w
+    Min,     // amomin.w  (signed)
+    Max,     // amomax.w  (signed)
+    MinU,    // amominu.w (unsigned)
+    MaxU,    // amomaxu.w (unsigned)
+};
+
+struct Stmt {
+    StmtKind kind = StmtKind::Assign;
+
+    // Assign
+    uint32_t dst = 0;
+    ExprPtr value;
+
+    // Store
+    ExprPtr addr;
+    uint32_t width = 4;
+    uint32_t fpSize = 0;  // 4 (fsw) / 8 (fsd): value is an FP reg/FImm
+    // Store only: RV32A atomic RMW marker (lr.w/sc.w/amo*.w). `value` is the
+    // rs2 operand (nullptr for lr.w); the destination register lives on the
+    // sibling Assign the lifter emits next to this statement, so atomic
+    // stores define no registers of their own. Atomic stores observe and
+    // (except lr.w) write memory: they are never eliminated, forwarded, or
+    // CSE'd as ordinary loads/stores.
+    bool atomic = false;
+    AtomicOp atomicOp = AtomicOp::Lr;
+
+    // Call
+    ExprPtr callee;
+    std::vector<ExprPtr> args;
+    int argCount = -1;  // filled in by the emitter prepass
+    // FP argument count (fa0..fa{fpArgCount-1}) from the same forward
+    // analysis as argCount. FP args carry no expression slots: emission
+    // prints the ABI register names, which are real declared locals.
+    int fpArgCount = -1;
+    bool resultUsed = true;  // a0 live after the call (markCallResults)
+    // fa0 live after the call: set when the callee returns float/double.
+    bool fpResultUsed = false;
+
+    // Syscall
+    uint32_t syscallNum = 0;
+
+    // Call only: the call result is returned directly (`return f(...)`), so
+    // the emitter prints a return statement instead of `a0 = f(...)`.
+    bool retResult = false;
+
+    static Stmt makeAssign(uint32_t dst, ExprPtr value);
+    static Stmt makeStore(ExprPtr addr, ExprPtr value, uint32_t width,
+                          uint32_t fpSize = 0);
+    // RV32A atomic RMW (width is always 4 on RV32). `value` is the rs2
+    // operand — nullptr for lr.w, which has no rs2.
+    static Stmt makeAtomicStore(ExprPtr addr, ExprPtr value, AtomicOp op);
+    static Stmt makeCall(ExprPtr callee, std::vector<ExprPtr> args);
+    static Stmt makeSyscall(uint32_t number);
+};
+
+// Pseudo syscall numbers carried on StmtKind::Syscall for privileged
+// SYSTEM/MISC-MEM instructions that have no register-level IR semantics
+// (mret/sret/uret/wfi/sfence.vma/fence.i). They reuse the Syscall kind so
+// every pass treats them as opaque side effects; the emitter renders them
+// as comments. 0 = ecall and 1 = ebreak keep their existing meaning.
+constexpr uint32_t kScMret = 2;
+constexpr uint32_t kScSret = 3;
+constexpr uint32_t kScUret = 4;
+constexpr uint32_t kScWfi = 5;
+constexpr uint32_t kScSfenceVma = 6;
+constexpr uint32_t kScFenceI = 7;
+
+enum class TermKind {
+    Fall,
+    Jump,
+    CondJump,
+    Return,
+    IndirectJump,
+    TailCall,  // direct jump outside the current function
+};
+
+struct Terminator {
+    TermKind kind = TermKind::Fall;
+    uint32_t target = 0;       // Jump / CondJump / TailCall
+    uint32_t fallthrough = 0;  // CondJump
+    ExprPtr cond;              // CondJump
+    ExprPtr targetExpr;        // IndirectJump
+    ExprPtr retVal;            // Return: folded `a0 = expr; return` value
+    int argCount = -1;         // TailCall / conditional tail call, filled by emitter
+    // FP argument count for TailCall / function-leaving CondJump, filled by
+    // the same annotateCallArgs analysis as argCount.
+    int fpArgCount = -1;
+    // Return: true when retVal was folded from an `fa0 = expr` definition —
+    // the function returns its value through fa0 (float/double), not a0.
+    bool retIsFp = false;
+    // TailCall only: argument expressions folded from trailing a0..a7
+    // assignments at emission time. Empty means print ABI registers.
+    std::vector<ExprPtr> tailArgs;
+
+    // Recovered jump-table switch (only meaningful when kind == IndirectJump).
+    // switchCases maps case value -> target block start address; the arms are
+    // emitted as gotos. switchDefault is the out-of-range target block start.
+    bool isSwitch = false;
+    ExprPtr switchIndex;
+    std::vector<std::pair<int64_t, uint32_t>> switchCases;
+    uint32_t switchDefault = 0;
+};
+
+struct BasicBlock {
+    int id = -1;
+    uint32_t start = 0;
+    uint32_t end = 0;
+    std::vector<Stmt> stmts;
+    std::vector<std::string> disasm;
+    Terminator term;
+    std::vector<int> succ;
+};
+
+struct Function {
+    std::string name;
+    uint32_t address = 0;
+    uint32_t size = 0;
+    int entry = 0;
+    std::vector<BasicBlock> blocks;
+    bool hasIndirectJump = false;
+    // First address inside [address, address+size) that failed to decode
+    // (0 = the whole extent decoded). Everything past it is absent from
+    // blocks, so branches into it degrade to constant computed gotos.
+    uint32_t decodeHaltPc = 0;
+};
+
+}  // namespace dc

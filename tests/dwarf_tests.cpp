@@ -1,0 +1,1499 @@
+// Standalone DWARF unit tests: pre-DWARF5 (.debug_info/.debug_line v2-v4)
+// parsing, DWARF2-4 .debug_loc loclists, and malformed-input hardening.
+// Built as its own executable (dc_dwarf_tests) so it does not disturb the
+// shared dc_tests harness.
+
+#include "dc/dwarf.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+int failures = 0;
+
+#define CHECK(condition)                                                          \
+    do {                                                                          \
+        if (!(condition)) {                                                       \
+            std::fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__,           \
+                         __LINE__, #condition);                                   \
+            ++failures;                                                           \
+        }                                                                         \
+    } while (false)
+
+struct Buf {
+    std::vector<uint8_t> b;
+    void u8(uint8_t v) { b.push_back(v); }
+    void u16(uint16_t v) { u8(static_cast<uint8_t>(v)); u8(static_cast<uint8_t>(v >> 8)); }
+    void u32(uint32_t v) {
+        for (int i = 0; i < 4; ++i) u8(static_cast<uint8_t>(v >> (8 * i)));
+    }
+    void u64(uint64_t v) {
+        for (int i = 0; i < 8; ++i) u8(static_cast<uint8_t>(v >> (8 * i)));
+    }
+    void uleb(uint64_t v) {
+        do {
+            uint8_t x = static_cast<uint8_t>(v & 0x7f);
+            v >>= 7;
+            if (v) x |= 0x80;
+            u8(x);
+        } while (v);
+    }
+    void sleb(int64_t v) {
+        for (;;) {
+            uint8_t x = static_cast<uint8_t>(v & 0x7f);
+            v >>= 7;
+            if ((v == 0 && !(x & 0x40)) || (v == -1 && (x & 0x40))) {
+                u8(x);
+                return;
+            }
+            u8(x | 0x80);
+        }
+    }
+    void u24(uint32_t v) {
+        u8(static_cast<uint8_t>(v));
+        u8(static_cast<uint8_t>(v >> 8));
+        u8(static_cast<uint8_t>(v >> 16));
+    }
+    size_t tell() const { return b.size(); }
+    void patch32(size_t at, uint32_t v) {
+        for (int i = 0; i < 4; ++i) b[at + i] = static_cast<uint8_t>(v >> (8 * i));
+    }
+};
+
+void pair(Buf& b, uint64_t attr, uint64_t form) {
+    b.uleb(attr);
+    b.uleb(form);
+}
+
+// .debug_abbrev shared by all versions: CU(1), subprogram(2), param(3),
+// base_type(4), variable(5). `stmtForm` selects the DW_AT_stmt_list form
+// (0x17 sec_offset for DWARF4, 0x06 data4 for DWARF2/3).
+std::vector<uint8_t> makeAbbrev(uint64_t stmtForm) {
+    Buf b;
+    b.uleb(1); b.uleb(0x11); b.u8(1);                          // compile_unit
+    pair(b, 0x03, 0x0e);                                      // name strp
+    pair(b, 0x10, stmtForm);                                  // stmt_list
+    pair(b, 0x11, 0x01);                                      // low_pc addr
+    pair(b, 0, 0);
+    b.uleb(2); b.uleb(0x2e); b.u8(1);                          // subprogram
+    pair(b, 0x11, 0x01);                                      // low_pc addr
+    pair(b, 0x12, 0x06);                                      // high_pc data4
+    pair(b, 0x49, 0x13);                                      // type ref4
+    pair(b, 0x3a, 0x0b);                                      // decl_file data1
+    pair(b, 0x3b, 0x0b);                                      // decl_line data1
+    pair(b, 0, 0);
+    b.uleb(3); b.uleb(0x05); b.u8(0);                          // formal_parameter
+    pair(b, 0x03, 0x0e);                                      // name strp
+    pair(b, 0x49, 0x13);                                      // type ref4
+    pair(b, 0x02, 0x18);                                      // location exprloc
+    pair(b, 0, 0);
+    b.uleb(4); b.uleb(0x24); b.u8(0);                          // base_type
+    pair(b, 0x03, 0x0e);                                      // name strp
+    pair(b, 0x0b, 0x0b);                                      // byte_size data1
+    pair(b, 0x3e, 0x0b);                                      // encoding data1
+    pair(b, 0, 0);
+    b.uleb(5); b.uleb(0x34); b.u8(0);                          // variable
+    pair(b, 0x03, 0x0e);                                      // name strp
+    pair(b, 0x49, 0x13);                                      // type ref4
+    pair(b, 0x02, 0x06);                                      // location data4 (.debug_loc)
+    pair(b, 0, 0);
+    b.uleb(0);
+    return b.b;
+}
+
+struct Strs {
+    std::vector<uint8_t> b;
+    uint32_t testC = 0, integer = 0, greet = 0, who = 0, spilled = 0;
+    Strs() {
+        auto add = [&](const char* s) {
+            const uint32_t off = static_cast<uint32_t>(b.size());
+            for (const char* p = s; *p; ++p) b.push_back(static_cast<uint8_t>(*p));
+            b.push_back(0);
+            return off;
+        };
+        testC = add("test.c");
+        integer = add("int");
+        greet = add("greet");
+        who = add("who");
+        spilled = add("spilled");
+    }
+};
+
+// One CU: base_type int, greet(who:int)->int at [0x2000,0x2020) declared at
+// test.c:7, param `who` with an exprloc fbreg -28 location, variable
+// `spilled` with a .debug_loc loclist offset (DWARF2-4 form).
+// `version` selects the .debug_info CU header layout; `addrSize` the
+// address_size field (4 or 8). Returns the section bytes.
+std::vector<uint8_t> makeInfo(uint16_t version, uint8_t addrSize,
+                              uint64_t stmtForm, const Strs& ss,
+                              uint32_t locOffset) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0);                                     // unit_length (patched)
+    b.u16(version);
+    if (version >= 5) {
+        b.u8(1);                                  // DW_UT_compile
+        b.u8(addrSize);
+        b.u32(0);                                 // abbrev offset
+    } else {
+        b.u32(0);                                 // abbrev offset
+        b.u8(addrSize);                           // addr size
+    }
+    auto addr = [&](uint64_t v) {
+        if (addrSize == 8) b.u64(v); else b.u32(static_cast<uint32_t>(v));
+    };
+    // CU DIE: name strp, stmt_list, low_pc.
+    b.uleb(1); b.u32(ss.testC); b.u32(0); addr(0x1000);
+    const size_t intDie = b.tell();
+    b.uleb(4); b.u32(ss.integer); b.u8(4); b.u8(5);   // int: size 4, signed
+    const size_t greetDie = b.tell();
+    b.uleb(2);                                     // subprogram, children
+    addr(0x2000);                                  // low_pc
+    b.u32(0x20);                                   // high_pc (offset form)
+    const size_t retRef = b.tell();
+    b.u32(0);                                      // type -> int (patch)
+    b.u8(1); b.u8(7);                              // decl_file 1, decl_line 7
+    b.uleb(3); b.u32(ss.who);                      // param who
+    const size_t whoTy = b.tell();
+    b.u32(0);                                      // param type (patch)
+    b.uleb(2); b.u8(0x91); b.u8(0x64);             // loc: fbreg -28
+    b.uleb(5); b.u32(ss.spilled);                  // var spilled
+    const size_t spilledTy = b.tell();
+    b.u32(0);                                      // var type (patch)
+    b.u32(locOffset);                              // loc: .debug_loc + off
+    b.u8(0);                                       // end subprogram children
+    b.u8(0);                                       // end CU children
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    b.patch32(retRef, static_cast<uint32_t>(intDie));
+    b.patch32(whoTy, static_cast<uint32_t>(intDie));
+    b.patch32(spilledTy, static_cast<uint32_t>(intDie));
+    (void)greetDie;
+    (void)stmtForm;  // stmt_form only affects the abbrev table
+    return b.b;
+}
+
+// .debug_line for DWARF version `ver` (2-5). Rows: 0x2000->line 5,
+// 0x2008->line 9, 0x2010->line 12 of file 1 ("test.c"), then end_sequence.
+// `addrSize` is the CU address size used for pre-v5 set_address operands
+// (the v5 header carries its own address_size field = 4).
+std::vector<uint8_t> makeLine(uint16_t ver, uint8_t addrSize) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0);                                     // unit_length (patched)
+    b.u16(ver);
+    size_t hdrLenAt = 0;
+    if (ver >= 5) {
+        b.u8(4); b.u8(0);                         // addr size, seg size
+    }
+    hdrLenAt = b.tell();
+    b.u32(0);                                     // header_length (patched)
+    const size_t headerStart = b.tell();
+    b.u8(1);                                      // minimum_instruction_length
+    if (ver >= 4) b.u8(1);                        // maximum_operations_per_instruction
+    b.u8(1);                                      // default_is_stmt
+    b.u8(0xfb);                                   // line_base (-5)
+    b.u8(14);                                     // line_range
+    b.u8(13);                                     // opcode_base
+    for (int i = 0; i < 12; ++i) b.u8(0);          // standard_opcode_lengths
+    if (ver >= 5) {
+        b.u8(0);                                  // directory_entry_format_count
+        b.uleb(0);                                // directories_count
+        b.u8(2);                                  // file_name_entry_format_count
+        b.uleb(0x1); b.uleb(0x08);                // (path, string)
+        b.uleb(0x2); b.uleb(0x0f);                // (directory_index, udata)
+        b.uleb(2);                                // file_names_count
+        for (const char* f : {"dummy.c", "test.c"}) {  // file 0, file 1
+            for (const char* p = f; *p; ++p) b.u8(*p);
+            b.u8(0);
+            b.uleb(0);                            // directory_index
+        }
+    } else {
+        b.u8(0);                                  // include_directories: empty
+        // file_names: "test.c" at index 1, then the empty-name terminator.
+        for (const char* p = "test.c"; *p; ++p) b.u8(*p);
+        b.u8(0);
+        b.uleb(0); b.uleb(0); b.uleb(0);          // dir, mtime, size
+        b.u8(0);                                  // terminator
+    }
+    const size_t progPos = b.tell();
+    b.patch32(hdrLenAt, static_cast<uint32_t>(progPos - headerStart));
+    // Program. set_address operand is `addrSize` bytes (v5 header says 4,
+    // pre-v5 uses the CU's address size).
+    b.u8(0); b.uleb(1 + (ver >= 5 ? 4 : addrSize)); b.u8(2);  // ext set_address
+    for (int i = 0; i < (ver >= 5 ? 4 : addrSize); ++i)
+        b.u8(static_cast<uint8_t>(static_cast<uint64_t>(0x2000) >> (8 * i)));
+    b.u8(4); b.uleb(1);                           // set_file 1
+    b.u8(3); b.sleb(4);                           // advance_line +4 -> 5
+    b.u8(1);                                      // copy -> row @0x2000
+    b.u8(2); b.uleb(8);                           // advance_pc 8
+    b.u8(3); b.sleb(4);                           // advance_line +4 -> 9
+    b.u8(1);                                      // copy -> row @0x2008
+    b.u8(2); b.uleb(8);                           // advance_pc 8
+    b.u8(3); b.sleb(3);                           // advance_line +3 -> 12
+    b.u8(1);                                      // copy -> row @0x2010
+    b.u8(0); b.uleb(1); b.u8(1);                  // end_sequence
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    return b.b;
+}
+
+// .debug_loc (DWARF2-4 format): {begin,end} address pairs + uleb expr len.
+// One entry [0x2000,0x2020) -> fbreg -24 (0x91 0x68), then (0,0) terminator.
+std::vector<uint8_t> makeLoc(uint8_t addrSize) {
+    Buf b;
+    auto addr = [&](uint64_t v) {
+        if (addrSize == 8) b.u64(v); else b.u32(static_cast<uint32_t>(v));
+    };
+    addr(0x2000); addr(0x2020);
+    b.uleb(2); b.u8(0x91); b.u8(0x68);            // expr: fbreg -24
+    addr(0); addr(0);                             // end of list
+    return b.b;
+}
+
+void checkFunc(const dc::DwarfInfo& info) {
+    CHECK(info.ok);
+    CHECK(info.funcs.size() == 1);
+    const auto it = info.funcs.find(0x2000);
+    CHECK(it != info.funcs.end());
+    if (it == info.funcs.end()) return;
+    const dc::DwarfFunc& f = it->second;
+    CHECK(f.hasRetType);
+    CHECK(f.retType == "int32_t");
+    CHECK(f.srcFile == "test.c");
+    CHECK(f.srcLine == 7);
+    CHECK(f.paramsComplete);
+    CHECK(f.params.size() == 1);
+    if (!f.params.empty()) {
+        CHECK(f.params[0].name == "who");
+        CHECK(f.params[0].type == "int32_t");
+    }
+    // locals: `who` param slot (fbreg -28) + `spilled` loclist slot
+    // (fbreg -24 from .debug_loc).
+    CHECK(f.locals.size() == 2);
+    if (f.locals.size() == 2) {
+        CHECK(f.locals[0].name == "who");
+        CHECK(f.locals[0].isParam);
+        CHECK(f.locals[0].fbreg == -28);
+        CHECK(f.locals[1].name == "spilled");
+        CHECK(!f.locals[1].isParam);
+        CHECK(f.locals[1].fbreg == -24);
+        CHECK(f.locals[1].type == "int32_t");
+    }
+    CHECK(f.lines.size() == 4);
+    if (f.lines.size() == 4) {
+        CHECK(f.lines[0].addr == 0x2000 && f.lines[0].file == "test.c" &&
+              f.lines[0].line == 5);
+        CHECK(f.lines[1].addr == 0x2008 && f.lines[1].line == 9);
+        CHECK(f.lines[2].addr == 0x2010 && f.lines[2].line == 12);
+        CHECK(f.lines[3].addr == 0x2010 && f.lines[3].line == 12);
+    }
+}
+
+// DWARF2/3/4 end-to-end: pre-v5 CU header + pre-v5 line header + .debug_loc.
+void testPreDwarf5() {
+    using namespace dc;
+    const Strs ss;
+    for (uint16_t ver : {2, 3, 4}) {
+        // DWARF2/3 describe stmt_list as data4; DWARF4 uses sec_offset.
+        // Both are 4 bytes under dwarf32.
+        const uint64_t stmtForm = ver >= 4 ? 0x17 : 0x06;
+        const auto abbrev = makeAbbrev(stmtForm);
+        const auto info = makeInfo(ver, 4, stmtForm, ss, 0);
+        const auto line = makeLine(ver, 4);
+        const auto loc = makeLoc(4);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                line, {}, {}, loc);
+        checkFunc(di);
+    }
+    // DWARF5 line header paired with a DWARF4 CU still resolves (the v5
+    // header carries its own address_size).
+    {
+        const auto abbrev = makeAbbrev(0x17);
+        const auto info = makeInfo(4, 4, 0x17, ss, 0);
+        const auto line = makeLine(5, 4);
+        const auto loc = makeLoc(4);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                line, {}, {}, loc);
+        checkFunc(di);
+    }
+}
+
+// 64-bit CU: address_size=8 drives DW_FORM_addr, .debug_loc entry widths,
+// and pre-v5 set_address operands.
+void testAddrSize8() {
+    using namespace dc;
+    const Strs ss;
+    const auto abbrev = makeAbbrev(0x06);
+    const auto info = makeInfo(4, 8, 0x06, ss, 0);
+    const auto line = makeLine(4, 8);
+    const auto loc = makeLoc(8);
+    const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                            line, {}, {}, loc);
+    checkFunc(di);
+}
+
+// Unsupported CU versions and insane address sizes are skipped by unit
+// length; a truncated line header degrades to "no source info" without
+// losing the function signature.
+void testMalformed() {
+    using namespace dc;
+    const Strs ss;
+    const auto abbrev = makeAbbrev(0x17);
+    const auto line = makeLine(4, 4);
+    const auto loc = makeLoc(4);
+
+    for (uint16_t badVer : {1, 6, 7, 0xffff}) {
+        const auto info = makeInfo(badVer, 4, 0x17, ss, 0);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                line, {}, {}, loc);
+        CHECK(!di.ok);
+        CHECK(di.funcs.empty());
+    }
+    {   // address_size 0 in a v4 CU -> skipped.
+        Buf b;
+        // Hand-build: reuse makeInfo then corrupt the addr_size byte. The
+        // v4 header is len(4) ver(2) abbrev(4) addrsize(1): addr at +10.
+        auto info = makeInfo(4, 4, 0x17, ss, 0);
+        info[10] = 0;
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                line, {}, {}, loc);
+        CHECK(!di.ok);
+    }
+    {   // header_length larger than the unit -> line table rejected, func
+        // signature still recovered.
+        auto badLine = makeLine(4, 4);
+        // header_length field sits at offset 6 (len4+ver2); set it huge.
+        badLine[6] = 0xff; badLine[7] = 0xff; badLine[8] = 0xff;
+        badLine[9] = 0x7f;
+        const auto info = makeInfo(4, 4, 0x17, ss, 0);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                badLine, {}, {}, loc);
+        CHECK(di.ok);
+        CHECK(di.funcs.size() == 1);
+        const auto it = di.funcs.find(0x2000);
+        CHECK(it != di.funcs.end());
+        if (it != di.funcs.end()) {
+            CHECK(it->second.srcFile.empty());
+            CHECK(it->second.lines.empty());
+            CHECK(it->second.retType == "int32_t");
+        }
+    }
+    {   // .debug_line truncated inside the file table -> rejected.
+        const auto info = makeInfo(4, 4, 0x17, ss, 0);
+        const auto trunc = std::vector<uint8_t>(line.begin(), line.begin() + 20);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                trunc, {}, {}, loc);
+        CHECK(di.ok);
+        const auto it = di.funcs.find(0x2000);
+        CHECK(it != di.funcs.end());
+        if (it != di.funcs.end()) CHECK(it->second.srcFile.empty());
+    }
+    {   // line_range == 0 would fault the special-opcode math -> rejected.
+        auto badLine = makeLine(4, 4);
+        // Prologue layout (v4): len4 ver2 hdrlen4 min1 maxops1 stmt1
+        // linebase1 -> line_range is at offset 14.
+        badLine[14] = 0;
+        const auto info = makeInfo(4, 4, 0x17, ss, 0);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                badLine, {}, {}, loc);
+        CHECK(di.ok);
+        const auto it = di.funcs.find(0x2000);
+        CHECK(it != di.funcs.end());
+        if (it != di.funcs.end()) CHECK(it->second.srcFile.empty());
+    }
+}
+
+// .debug_str_offsets / .debug_addr tables for the DWARF5 indexed-form
+// tests. `withHeader` emits the spec contribution header (so the CU's
+// *_base attributes point at offset 12, the first entry); without it the
+// tables are bare entry arrays and the bases stay 0.
+std::vector<uint8_t> makeStrOffsets(bool withHeader,
+                                    const std::vector<uint32_t>& offs) {
+    Buf b;
+    if (withHeader) {
+        const size_t lenAt = b.tell();
+        b.u32(0);                                     // unit_length
+        b.u16(5);                                     // version
+        b.u16(0);                                     // padding
+        b.u32(static_cast<uint32_t>(offs.size()));   // entry count
+        for (uint32_t o : offs) b.u32(o);
+        b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    } else {
+        for (uint32_t o : offs) b.u32(o);
+    }
+    return b.b;
+}
+
+std::vector<uint8_t> makeAddrTable(bool withHeader,
+                                   const std::vector<uint32_t>& addrs) {
+    Buf b;
+    if (withHeader) {
+        const size_t lenAt = b.tell();
+        b.u32(0);                                     // unit_length
+        b.u16(5);                                     // version
+        b.u8(4);                                      // address_size
+        b.u8(0);                                      // segment_selector_size
+        b.u32(static_cast<uint32_t>(addrs.size()));  // entry count
+        for (uint32_t a : addrs) b.u32(a);
+        b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    } else {
+        for (uint32_t a : addrs) b.u32(a);
+    }
+    return b.b;
+}
+
+// Abbrev table exercising every indexed string form plus addrx:
+// CU(1): name strx, low_pc addrx, str_offsets_base/addr_base sec_offset.
+// subprogram(2): name strx2, low_pc addrx, high_pc data4, type ref4,
+// decl_file/line data1. param(3): name strx1, type ref4, loc exprloc.
+// base_type(4): name strx3, byte_size/encoding data1.
+// variable(5): name strx4, type ref4, loc exprloc.
+std::vector<uint8_t> makeIndexedAbbrev() {
+    Buf b;
+    b.uleb(1); b.uleb(0x11); b.u8(1);                          // compile_unit
+    pair(b, 0x03, 0x1a);                                      // name strx
+    pair(b, 0x11, 0x1b);                                      // low_pc addrx
+    pair(b, 0x72, 0x17);                                      // str_offsets_base
+    pair(b, 0x73, 0x17);                                      // addr_base
+    pair(b, 0, 0);
+    b.uleb(2); b.uleb(0x2e); b.u8(1);                          // subprogram
+    pair(b, 0x03, 0x26);                                      // name strx2
+    pair(b, 0x11, 0x1b);                                      // low_pc addrx
+    pair(b, 0x12, 0x06);                                      // high_pc data4
+    pair(b, 0x49, 0x13);                                      // type ref4
+    pair(b, 0x3a, 0x0b);                                      // decl_file data1
+    pair(b, 0x3b, 0x0b);                                      // decl_line data1
+    pair(b, 0, 0);
+    b.uleb(3); b.uleb(0x05); b.u8(0);                          // formal_parameter
+    pair(b, 0x03, 0x25);                                      // name strx1
+    pair(b, 0x49, 0x13);                                      // type ref4
+    pair(b, 0x02, 0x18);                                      // location exprloc
+    pair(b, 0, 0);
+    b.uleb(4); b.uleb(0x24); b.u8(0);                          // base_type
+    pair(b, 0x03, 0x27);                                      // name strx3
+    pair(b, 0x0b, 0x0b);                                      // byte_size data1
+    pair(b, 0x3e, 0x0b);                                      // encoding data1
+    pair(b, 0, 0);
+    b.uleb(5); b.uleb(0x34); b.u8(0);                          // variable
+    pair(b, 0x03, 0x28);                                      // name strx4
+    pair(b, 0x49, 0x13);                                      // type ref4
+    pair(b, 0x02, 0x18);                                      // location exprloc
+    pair(b, 0, 0);
+    b.uleb(0);
+    return b.b;
+}
+
+// DWARF5 CU whose names/addresses all use indexed forms. strx indices
+// select .debug_str_offsets entries [test.c, int, greet, who, spilled];
+// addrx indices select .debug_addr entries [0x2000, 0x1000].
+// `withBases` writes DW_AT_str_offsets_base/DW_AT_addr_base (=12, the
+// first entry past each contribution header) on the CU DIE; without it
+// the tables must be headerless and the bases default to 0.
+std::vector<uint8_t> makeIndexedInfo(bool withBases) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0);                                     // unit_length (patched)
+    b.u16(5);                                     // version
+    b.u8(1);                                      // DW_UT_compile
+    b.u8(4);                                      // addr size
+    b.u32(0);                                     // abbrev offset
+    // CU DIE: name strx idx0 ("test.c"), low_pc addrx idx1 (0x1000).
+    b.uleb(1);
+    b.uleb(0);                                    // strx -> entry 0
+    b.uleb(1);                                    // addrx -> entry 1
+    // The abbrev always declares the base attributes; headerless tables
+    // use base 0 (same as an absent attribute).
+    b.u32(withBases ? 12 : 0);                   // str_offsets_base
+    b.u32(withBases ? 12 : 0);                   // addr_base
+    const size_t intDie = b.tell();
+    // base_type int: name strx3 idx1 ("int"), size 4, signed.
+    b.uleb(4);
+    b.u24(1);                                     // strx3 index 1
+    b.u8(4); b.u8(5);
+    const size_t greetDie = b.tell();
+    // subprogram greet(who:int)->int at [0x2000,0x2020).
+    b.uleb(2);
+    b.u16(2);                                     // strx2 -> entry 2 ("greet")
+    b.uleb(0);                                    // low_pc addrx -> 0x2000
+    b.u32(0x20);                                  // high_pc offset form
+    const size_t retRef = b.tell();
+    b.u32(0);                                     // type -> int (patch)
+    b.u8(1); b.u8(7);                             // decl_file 1, decl_line 7
+    // param who: strx1 idx3, type int, fbreg -28.
+    b.uleb(3);
+    b.u8(3);                                      // strx1 -> entry 3 ("who")
+    const size_t whoTy = b.tell();
+    b.u32(0);                                     // type (patch)
+    b.uleb(2); b.u8(0x91); b.u8(0x64);            // loc: fbreg -28
+    // var spilled: strx4 idx4, type int, fbreg -24.
+    b.uleb(5);
+    b.u32(4);                                     // strx4 -> entry 4
+    const size_t spilledTy = b.tell();
+    b.u32(0);                                     // type (patch)
+    b.uleb(2); b.u8(0x91); b.u8(0x68);            // loc: fbreg -24
+    b.u8(0);                                      // end subprogram children
+    b.u8(0);                                      // end CU children
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    b.patch32(retRef, static_cast<uint32_t>(intDie));
+    b.patch32(whoTy, static_cast<uint32_t>(intDie));
+    b.patch32(spilledTy, static_cast<uint32_t>(intDie));
+    (void)greetDie;
+    return b.b;
+}
+
+void checkIndexedFunc(const dc::DwarfInfo& info) {
+    CHECK(info.ok);
+    CHECK(info.funcs.size() == 1);
+    const auto it = info.funcs.find(0x2000);
+    CHECK(it != info.funcs.end());
+    if (it == info.funcs.end()) return;
+    const dc::DwarfFunc& f = it->second;
+    CHECK(f.hasRetType);
+    CHECK(f.retType == "int32_t");
+    CHECK(f.paramsComplete);
+    CHECK(f.params.size() == 1);
+    if (!f.params.empty()) {
+        CHECK(f.params[0].name == "who");
+        CHECK(f.params[0].type == "int32_t");
+    }
+    CHECK(f.locals.size() == 2);
+    if (f.locals.size() == 2) {
+        CHECK(f.locals[0].name == "who");
+        CHECK(f.locals[0].isParam);
+        CHECK(f.locals[0].fbreg == -28);
+        CHECK(f.locals[1].name == "spilled");
+        CHECK(f.locals[1].fbreg == -24);
+    }
+}
+
+// DWARF5 indexed forms end-to-end: spec-style contribution headers with
+// DW_AT_str_offsets_base/DW_AT_addr_base, and headerless tables with the
+// bases defaulting to 0. Both must recover the same signature.
+void testIndexedForms() {
+    using namespace dc;
+    const Strs ss;
+    // Entries: index -> .debug_str offset.
+    const std::vector<uint32_t> offs = {ss.testC, ss.integer, ss.greet,
+                                        ss.who,   ss.spilled};
+    const std::vector<uint32_t> addrs = {0x2000, 0x1000};
+    for (bool withBases : {true, false}) {
+        const auto abbrev = makeIndexedAbbrev();
+        const auto info = makeIndexedInfo(withBases);
+        const auto strOff = makeStrOffsets(withBases, offs);
+        const auto addr = makeAddrTable(withBases, addrs);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                {}, {}, addr, {}, strOff);
+        checkIndexedFunc(di);
+    }
+    // Missing .debug_str_offsets: names degrade to empty but the CU still
+    // parses (previously any strx form abandoned the whole unit).
+    {
+        const auto abbrev = makeIndexedAbbrev();
+        const auto info = makeIndexedInfo(true);
+        const auto addr = makeAddrTable(true, addrs);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                {}, {}, addr, {});
+        CHECK(di.ok);
+        const auto it = di.funcs.find(0x2000);
+        CHECK(it != di.funcs.end());
+        if (it != di.funcs.end()) {
+            CHECK(it->second.retType == "int32_t");
+            CHECK(it->second.params.size() == 1);
+            if (!it->second.params.empty())
+                CHECK(it->second.params[0].name.empty());
+            CHECK(it->second.locals.empty());
+        }
+    }
+    // Out-of-range strx/addrx indices degrade gracefully (empty names,
+    // address 0) without abandoning the CU.
+    {
+        const auto abbrev = makeIndexedAbbrev();
+        const auto info = makeIndexedInfo(true);
+        // Only entry 0 exists: every strx index >= 1 is out of range.
+        const auto strOff = makeStrOffsets(true, {ss.testC});
+        const auto addr = makeAddrTable(true, addrs);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                {}, {}, addr, {}, strOff);
+        CHECK(di.ok);
+        const auto it = di.funcs.find(0x2000);
+        CHECK(it != di.funcs.end());
+        if (it != di.funcs.end()) {
+            CHECK(it->second.retType == "int32_t");
+            CHECK(it->second.params.size() == 1);
+            if (!it->second.params.empty())
+                CHECK(it->second.params[0].name.empty());
+        }
+    }
+}
+
+// ---- DWARF5 line-header string forms --------------------------------------
+//
+// .debug_line file entries may carry DW_FORM_line_strp (offsets into
+// .debug_line_str) and DW_FORM_strx* (indices into the CU's
+// .debug_str_offsets contribution -> .debug_str; there is no
+// .debug_line_str_offsets section in DWARF).
+
+// String pools for the line-string tests: `dbg` is .debug_str (CU name,
+// base-type name, and the strx targets), `line` is .debug_line_str.
+struct LineStrs {
+    std::vector<uint8_t> dbg;
+    std::vector<uint8_t> line;
+    uint32_t cu = 0, intT = 0, dummy = 0, test = 0;
+    uint32_t lineDummy = 0, lineTest = 0;
+    LineStrs() {
+        auto add = [](std::vector<uint8_t>& v, const char* s) {
+            const uint32_t off = static_cast<uint32_t>(v.size());
+            for (const char* p = s; *p; ++p) v.push_back(static_cast<uint8_t>(*p));
+            v.push_back(0);
+            return off;
+        };
+        cu = add(dbg, "cu.c");
+        intT = add(dbg, "int");
+        dummy = add(dbg, "dummy.c");
+        test = add(dbg, "test.c");
+        lineDummy = add(line, "dummy.c");
+        lineTest = add(line, "test.c");
+    }
+};
+
+// Abbrev table for the line tests: CU(1) name/strp + stmt_list/sec_offset +
+// str_offsets_base/sec_offset; base_type(2); subprogram(3) with
+// low_pc/high_pc/type/decl_file/decl_line.
+std::vector<uint8_t> makeLineAbbrev() {
+    Buf b;
+    b.uleb(1); b.uleb(0x11); b.u8(1);                          // compile_unit
+    pair(b, 0x03, 0x0e);                                      // name strp
+    pair(b, 0x10, 0x17);                                      // stmt_list sec_offset
+    pair(b, 0x72, 0x17);                                      // str_offsets_base
+    pair(b, 0, 0);
+    b.uleb(2); b.uleb(0x24); b.u8(0);                          // base_type
+    pair(b, 0x03, 0x0e);                                      // name strp
+    pair(b, 0x0b, 0x0b);                                      // byte_size data1
+    pair(b, 0x3e, 0x0b);                                      // encoding data1
+    pair(b, 0, 0);
+    b.uleb(3); b.uleb(0x2e); b.u8(1);                          // subprogram
+    pair(b, 0x11, 0x01);                                      // low_pc addr
+    pair(b, 0x12, 0x06);                                      // high_pc data4
+    pair(b, 0x49, 0x13);                                      // type ref4
+    pair(b, 0x3a, 0x0b);                                      // decl_file data1
+    pair(b, 0x3b, 0x0b);                                      // decl_line data1
+    pair(b, 0, 0);
+    b.uleb(0);
+    return b.b;
+}
+
+// DWARF5 CU: greet-like subprogram at [0x2000,0x2020) returning int,
+// declared at file 1 line 7. `strOffBase` is written to the CU DIE's
+// DW_AT_str_offsets_base (12 for a contribution-header table, 0 for a
+// headerless one).
+std::vector<uint8_t> makeLineInfo(const LineStrs& ls, uint32_t strOffBase) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0);                                     // unit_length (patched)
+    b.u16(5);                                     // version
+    b.u8(1);                                      // DW_UT_compile
+    b.u8(4);                                      // addr size
+    b.u32(0);                                     // abbrev offset
+    // CU DIE: name strp, stmt_list -> .debug_line+0, str_offsets_base.
+    b.uleb(1);
+    b.u32(ls.cu);
+    b.u32(0);
+    b.u32(strOffBase);
+    const size_t intDie = b.tell();
+    // base_type int.
+    b.uleb(2);
+    b.u32(ls.intT); b.u8(4); b.u8(5);
+    // subprogram at 0x2000, declared test.c:7 (file index 1).
+    b.uleb(3);
+    b.u32(0x2000);                                // low_pc (addr, 4 bytes)
+    b.u32(0x20);                                  // high_pc offset form
+    const size_t retRef = b.tell();
+    b.u32(0);                                     // type -> int (patch)
+    b.u8(1); b.u8(7);                             // decl_file 1, decl_line 7
+    b.u8(0);                                      // end subprogram children
+    b.u8(0);                                      // end CU children
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    b.patch32(retRef, static_cast<uint32_t>(intDie));
+    return b.b;
+}
+
+// DWARF5 .debug_line unit whose two file entries use caller-chosen content
+// forms. `fileForms` are (content_type, form) uleb pairs;
+// `emitFile(b, idx)` writes one file entry's field payloads in format
+// order. File 0 is the primary file, file 1 resolves decl_file=1; the
+// program emits the same rows as makeLine() v5.
+template <typename Emit>
+std::vector<uint8_t> makeLineV5Forms(
+    const std::vector<std::pair<uint64_t, uint64_t>>& fileForms,
+    Emit&& emitFile) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0);                                     // unit_length (patched)
+    b.u16(5);                                     // version
+    b.u8(4); b.u8(0);                             // addr size, seg size
+    const size_t hdrLenAt = b.tell();
+    b.u32(0);                                     // header_length (patched)
+    const size_t headerStart = b.tell();
+    b.u8(1);                                      // minimum_instruction_length
+    b.u8(1);                                      // maximum_operations_per_instruction
+    b.u8(1);                                      // default_is_stmt
+    b.u8(0xfb);                                   // line_base (-5)
+    b.u8(14);                                     // line_range
+    b.u8(13);                                     // opcode_base
+    for (int i = 0; i < 12; ++i) b.u8(0);          // standard_opcode_lengths
+    b.u8(0);                                      // directory_entry_format_count
+    b.uleb(0);                                    // directories_count
+    b.u8(static_cast<uint8_t>(fileForms.size())); // file_name_entry_format_count
+    for (const auto& f : fileForms) {
+        b.uleb(f.first);
+        b.uleb(f.second);
+    }
+    b.uleb(2);                                    // file_names_count
+    emitFile(b, 0);
+    emitFile(b, 1);
+    const size_t progPos = b.tell();
+    b.patch32(hdrLenAt, static_cast<uint32_t>(progPos - headerStart));
+    // Program: rows 0x2000->5, 0x2008->9, 0x2010->12 of file 1.
+    b.u8(0); b.uleb(5); b.u8(2);                  // ext set_address
+    for (int i = 0; i < 4; ++i)
+        b.u8(static_cast<uint8_t>(static_cast<uint64_t>(0x2000) >> (8 * i)));
+    b.u8(4); b.uleb(1);                           // set_file 1
+    b.u8(3); b.sleb(4);                           // advance_line +4 -> 5
+    b.u8(1);                                      // copy
+    b.u8(2); b.uleb(8);                           // advance_pc 8
+    b.u8(3); b.sleb(4);                           // -> 9
+    b.u8(1);
+    b.u8(2); b.uleb(8);
+    b.u8(3); b.sleb(3);                           // -> 12
+    b.u8(1);
+    b.u8(0); b.uleb(1); b.u8(1);                  // end_sequence
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    return b.b;
+}
+
+void checkLineFunc(const dc::DwarfInfo& di, const char* expectFile) {
+    CHECK(di.ok);
+    CHECK(di.funcs.size() == 1);
+    const auto it = di.funcs.find(0x2000);
+    CHECK(it != di.funcs.end());
+    if (it == di.funcs.end()) return;
+    const dc::DwarfFunc& f = it->second;
+    CHECK(f.srcFile == expectFile);
+    CHECK(f.srcLine == (expectFile[0] != '\0' ? 7 : 0));  // srcLine needs a file
+    CHECK(f.retType == "int32_t");
+    if (expectFile[0] != '\0') {
+        CHECK(f.lines.size() == 4);
+        if (!f.lines.empty()) CHECK(f.lines[0].file == expectFile);
+    } else {
+        CHECK(f.lines.empty());
+    }
+}
+
+// DWARF5 line file entries via DW_FORM_line_strp into .debug_line_str.
+void testLineStrp() {
+    using namespace dc;
+    const LineStrs ls;
+    const auto abbrev = makeLineAbbrev();
+    const auto info = makeLineInfo(ls, 0);
+    const auto line = makeLineV5Forms(
+        {{0x1, 0x1f}, {0x2, 0x0f}},  // (path, line_strp), (dir_idx, udata)
+        [&](Buf& b, int idx) {
+            b.u32(idx == 0 ? ls.lineDummy : ls.lineTest);
+            b.uleb(0);
+        });
+    const DwarfInfo di = parseDwarfSections(info, abbrev, ls.dbg, ls.line,
+                                            line, {}, {}, {}, {});
+    checkLineFunc(di, "test.c");
+}
+
+// DWARF5 line file entries via every DW_FORM_strx* width: indices select
+// .debug_str_offsets entries [dummy.c, test.c] -> .debug_str, resolved
+// with the CU's DW_AT_str_offsets_base (=12 past the contribution header).
+void testLineStrx() {
+    using namespace dc;
+    const LineStrs ls;
+    const auto abbrev = makeLineAbbrev();
+    const auto strOff = makeStrOffsets(true, {ls.dummy, ls.test});
+    // strx(0x1a)=uleb, strx1(0x25)=u8, strx2(0x26)=u16, strx3(0x27)=u24,
+    // strx4(0x28)=u32.
+    struct StrxForm { uint64_t form; int width; };
+    for (const StrxForm sf : {StrxForm{0x1a, 0}, StrxForm{0x25, 1},
+                              StrxForm{0x26, 2}, StrxForm{0x27, 3},
+                              StrxForm{0x28, 4}}) {
+        const auto info = makeLineInfo(ls, 12);
+        const auto line = makeLineV5Forms(
+            {{0x1, sf.form}, {0x2, 0x0f}},
+            [&](Buf& b, int idx) {
+                switch (sf.width) {
+                    case 0: b.uleb(idx); break;
+                    case 1: b.u8(static_cast<uint8_t>(idx)); break;
+                    case 2: b.u16(static_cast<uint16_t>(idx)); break;
+                    case 3:
+                        b.u8(static_cast<uint8_t>(idx));
+                        b.u8(0); b.u8(0);
+                        break;
+                    default: b.u32(static_cast<uint32_t>(idx)); break;
+                }
+                b.uleb(0);  // directory_index
+            });
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ls.dbg, {},
+                                                line, {}, {}, {}, strOff);
+        checkLineFunc(di, "test.c");
+    }
+    // Headerless table: base 0 selects the same entries without a header.
+    {
+        const auto info = makeLineInfo(ls, 0);
+        const auto strOffBare = makeStrOffsets(false, {ls.dummy, ls.test});
+        const auto line = makeLineV5Forms(
+            {{0x1, 0x1a}, {0x2, 0x0f}},
+            [&](Buf& b, int idx) { b.uleb(idx); b.uleb(0); });
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ls.dbg, {},
+                                                line, {}, {}, {}, strOffBare);
+        checkLineFunc(di, "test.c");
+    }
+}
+
+// Missing or unusable string sections degrade to empty file names while
+// the function signature still resolves — never a crash or misparse.
+void testLineStrDegrade() {
+    using namespace dc;
+    const LineStrs ls;
+    const auto abbrev = makeLineAbbrev();
+    // line_strp forms but no .debug_line_str section.
+    {
+        const auto info = makeLineInfo(ls, 0);
+        const auto line = makeLineV5Forms(
+            {{0x1, 0x1f}, {0x2, 0x0f}},
+            [&](Buf& b, int idx) {
+                b.u32(idx == 0 ? ls.lineDummy : ls.lineTest);
+                b.uleb(0);
+            });
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ls.dbg, {},
+                                                line, {}, {}, {}, {});
+        checkLineFunc(di, "");
+    }
+    // strx forms but no .debug_str_offsets section.
+    {
+        const auto info = makeLineInfo(ls, 12);
+        const auto line = makeLineV5Forms(
+            {{0x1, 0x1a}, {0x2, 0x0f}},
+            [&](Buf& b, int idx) { b.uleb(idx); b.uleb(0); });
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ls.dbg, {},
+                                                line, {}, {}, {}, {});
+        checkLineFunc(di, "");
+    }
+    // Out-of-range strx index for file 1: file 0 resolves, file 1 (the
+    // decl_file target) degrades to empty.
+    {
+        const auto info = makeLineInfo(ls, 12);
+        // Only one entry exists; index 1 is out of range.
+        const auto strOff = makeStrOffsets(true, {ls.dummy});
+        const auto line = makeLineV5Forms(
+            {{0x1, 0x1a}, {0x2, 0x0f}},
+            [&](Buf& b, int idx) { b.uleb(idx); b.uleb(0); });
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ls.dbg, {},
+                                                line, {}, {}, {}, strOff);
+        checkLineFunc(di, "");
+    }
+}
+
+// ---- DWARF5 loclistx / rnglistx ------------------------------------------
+//
+// .debug_loclists/.debug_rnglists contributions carry a 12-byte dwarf32
+// header (unit_length, version=5, address_size, segment_selector_size,
+// offset_entry_count) followed by that many offsetSize-byte offsets. Each
+// offset is relative to the first offset entry — the position
+// DW_AT_*lists_base points at — and yields the target list's section
+// offset. DW_FORM_loclistx/DW_FORM_rnglistx operands are ULEB indices into
+// that table; DW_FORM_sec_offset operands are section-absolute offsets.
+
+// Bare .debug_addr table (no contribution header): index 0 -> 0x1000,
+// 1 -> 0x2010, 2 -> 0x2018. LLE/RLE startx* operands index it directly.
+std::vector<uint8_t> makeAddrBare() {
+    Buf b;
+    b.u32(0x1000); b.u32(0x2010); b.u32(0x2018);
+    return b.b;
+}
+
+// .debug_loclists: one contribution — header, a one-entry offset table
+// (first entry at offset 12, stored offset 4 -> list at 16), then a single
+// location list exercising every DW_LLE kind. All entries overlap the
+// test function's [0x2000,0x2020) range; each yields a distinct fbreg
+// slot for `spilled`.
+std::vector<uint8_t> makeLoclists() {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0);                                     // unit_length (patched)
+    b.u16(5);                                     // version
+    b.u8(4);                                      // address_size
+    b.u8(0);                                      // segment_selector_size
+    b.u32(1);                                     // offset_entry_count
+    b.u32(4);                                     // offset[0] -> list at 16
+    // The list itself (offset 16).
+    b.u8(0x06); b.u32(0x1000);                    // base_address 0x1000
+    // offset_pair [0x2000,0x2004) -> fbreg -16
+    b.u8(0x04); b.uleb(0x1000); b.uleb(0x1004);
+    b.uleb(2); b.u8(0x91); b.u8(0x70);
+    b.u8(0x01); b.uleb(0);                        // base_addressx -> addr[0]
+    // offset_pair [0x2000,0x2004) again -> fbreg -20
+    b.u8(0x04); b.uleb(0x1000); b.uleb(0x1004);
+    b.uleb(2); b.u8(0x91); b.u8(0x6c);
+    // startx_endx addr[1],addr[2] = [0x2010,0x2018) -> fbreg -24
+    b.u8(0x02); b.uleb(1); b.uleb(2);
+    b.uleb(2); b.u8(0x91); b.u8(0x68);
+    // startx_length addr[1], len 8 = [0x2010,0x2018) -> fbreg -28
+    b.u8(0x03); b.uleb(1); b.uleb(8);
+    b.uleb(2); b.u8(0x91); b.u8(0x64);
+    // start_end [0x2000,0x2004) -> fbreg -32
+    b.u8(0x07); b.u32(0x2000); b.u32(0x2004);
+    b.uleb(2); b.u8(0x91); b.u8(0x60);
+    // start_length 0x2008 len 4 = [0x2008,0x200c) -> fbreg -36
+    b.u8(0x08); b.u32(0x2008); b.uleb(4);
+    b.uleb(2); b.u8(0x91); b.u8(0x5c);
+    // default_location (whole scope) -> fbreg -40
+    b.u8(0x05); b.uleb(2); b.u8(0x91); b.u8(0x58);
+    b.u8(0x00);                                   // end_of_list
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    return b.b;
+}
+
+// Abbrev table for the loclistx tests: like makeAbbrev but the variable's
+// DW_AT_location uses DW_FORM_loclistx (0x22), and the CU optionally
+// carries DW_AT_loclists_base (0x8c, sec_offset).
+std::vector<uint8_t> makeLoclistxAbbrev(bool withBase) {
+    Buf b;
+    b.uleb(1); b.uleb(0x11); b.u8(1);                          // compile_unit
+    pair(b, 0x03, 0x0e);                                      // name strp
+    pair(b, 0x10, 0x17);                                      // stmt_list
+    pair(b, 0x11, 0x01);                                      // low_pc addr
+    if (withBase) pair(b, 0x8c, 0x17);                        // loclists_base
+    pair(b, 0, 0);
+    b.uleb(2); b.uleb(0x2e); b.u8(1);                          // subprogram
+    pair(b, 0x11, 0x01);                                      // low_pc addr
+    pair(b, 0x12, 0x06);                                      // high_pc data4
+    pair(b, 0x49, 0x13);                                      // type ref4
+    pair(b, 0x3a, 0x0b);                                      // decl_file data1
+    pair(b, 0x3b, 0x0b);                                      // decl_line data1
+    pair(b, 0, 0);
+    b.uleb(3); b.uleb(0x05); b.u8(0);                          // formal_parameter
+    pair(b, 0x03, 0x0e);                                      // name strp
+    pair(b, 0x49, 0x13);                                      // type ref4
+    pair(b, 0x02, 0x18);                                      // location exprloc
+    pair(b, 0, 0);
+    b.uleb(4); b.uleb(0x24); b.u8(0);                          // base_type
+    pair(b, 0x03, 0x0e);                                      // name strp
+    pair(b, 0x0b, 0x0b);                                      // byte_size data1
+    pair(b, 0x3e, 0x0b);                                      // encoding data1
+    pair(b, 0, 0);
+    b.uleb(5); b.uleb(0x34); b.u8(0);                          // variable
+    pair(b, 0x03, 0x0e);                                      // name strp
+    pair(b, 0x49, 0x13);                                      // type ref4
+    pair(b, 0x02, 0x22);                                      // location loclistx
+    pair(b, 0, 0);
+    b.uleb(0);
+    return b.b;
+}
+
+// DWARF5 CU for the loclistx tests: greet(who:int)->int at [0x2000,0x2020)
+// plus variable `spilled` whose DW_AT_location is a loclistx index.
+// `withBase` writes DW_AT_loclists_base=12 (the first offset entry).
+std::vector<uint8_t> makeLoclistxInfo(bool withBase, uint64_t index,
+                                      const Strs& ss) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0);                                     // unit_length (patched)
+    b.u16(5);                                     // version
+    b.u8(1);                                      // DW_UT_compile
+    b.u8(4);                                      // addr size
+    b.u32(0);                                     // abbrev offset
+    // CU DIE: name, stmt_list, low_pc 0x1000 (offset_pair base), loclists_base.
+    b.uleb(1);
+    b.u32(ss.testC);
+    b.u32(0);
+    b.u32(0x1000);
+    if (withBase) b.u32(12);
+    const size_t intDie = b.tell();
+    b.uleb(4); b.u32(ss.integer); b.u8(4); b.u8(5);   // int
+    b.uleb(2);                                     // subprogram, children
+    b.u32(0x2000);                                 // low_pc
+    b.u32(0x20);                                   // high_pc offset form
+    const size_t retRef = b.tell();
+    b.u32(0);                                      // type -> int (patch)
+    b.u8(1); b.u8(7);                              // decl_file 1, decl_line 7
+    b.uleb(3); b.u32(ss.who);                      // param who
+    const size_t whoTy = b.tell();
+    b.u32(0);                                      // param type (patch)
+    b.uleb(2); b.u8(0x91); b.u8(0x64);             // loc: fbreg -28
+    b.uleb(5); b.u32(ss.spilled);                  // var spilled
+    const size_t spilledTy = b.tell();
+    b.u32(0);                                      // var type (patch)
+    b.uleb(index);                                 // loc: loclistx index
+    b.u8(0);                                       // end subprogram children
+    b.u8(0);                                       // end CU children
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    b.patch32(retRef, static_cast<uint32_t>(intDie));
+    b.patch32(whoTy, static_cast<uint32_t>(intDie));
+    b.patch32(spilledTy, static_cast<uint32_t>(intDie));
+    return b.b;
+}
+
+// Expected `spilled` fbreg slots produced by makeLoclists' seven location
+// entries (two offset_pairs, startx_endx, startx_length, start_end,
+// start_length, default_location).
+constexpr int64_t kSpilledFbregs[] = {-16, -20, -24, -28, -32, -36, -40};
+
+void checkLoclistxFunc(const dc::DwarfInfo& di, int expectedSpilled) {
+    CHECK(di.ok);
+    CHECK(di.funcs.size() == 1);
+    const auto it = di.funcs.find(0x2000);
+    CHECK(it != di.funcs.end());
+    if (it == di.funcs.end()) return;
+    const dc::DwarfFunc& f = it->second;
+    CHECK(f.retType == "int32_t");
+    CHECK(f.params.size() == 1);
+    if (!f.params.empty()) CHECK(f.params[0].name == "who");
+    CHECK(static_cast<int>(f.locals.size()) == 1 + expectedSpilled);
+    int whoCount = 0, spilledCount = 0;
+    for (const dc::DwarfLocal& l : f.locals) {
+        if (l.name == "who" && l.fbreg == -28 && l.isParam) ++whoCount;
+        if (l.name == "spilled") ++spilledCount;
+    }
+    CHECK(whoCount == 1);
+    CHECK(spilledCount == expectedSpilled);
+    if (expectedSpilled == 7) {
+        for (int64_t fb : kSpilledFbregs) {
+            int n = 0;
+            for (const dc::DwarfLocal& l : f.locals)
+                if (l.name == "spilled" && l.fbreg == fb) ++n;
+            CHECK(n == 1);
+        }
+    }
+}
+
+// DW_FORM_loclistx end-to-end: index 0 selects the single-entry offset
+// table; all eight DW_LLE kinds decode into fbreg slots. Also covers the
+// missing-DW_AT_loclists_base fallback and degradation paths.
+void testLoclistx() {
+    using namespace dc;
+    const Strs ss;
+    const auto loclists = makeLoclists();
+    const auto addr = makeAddrBare();
+
+    // With DW_AT_loclists_base=12.
+    {
+        const auto abbrev = makeLoclistxAbbrev(true);
+        const auto info = makeLoclistxInfo(true, 0, ss);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                {}, loclists, addr, {});
+        checkLoclistxFunc(di, 7);
+    }
+    // Without DW_AT_loclists_base: the lone leading contribution's offset
+    // table (right after its 12-byte header) is used instead.
+    {
+        const auto abbrev = makeLoclistxAbbrev(false);
+        const auto info = makeLoclistxInfo(false, 0, ss);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                {}, loclists, addr, {});
+        checkLoclistxFunc(di, 7);
+    }
+    // Out-of-range loclistx index: the offset table has one entry.
+    {
+        const auto abbrev = makeLoclistxAbbrev(true);
+        const auto info = makeLoclistxInfo(true, 5, ss);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                {}, loclists, addr, {});
+        checkLoclistxFunc(di, 0);
+    }
+    // Missing .debug_loclists section: same degradation.
+    {
+        const auto abbrev = makeLoclistxAbbrev(true);
+        const auto info = makeLoclistxInfo(true, 0, ss);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                {}, {}, addr, {});
+        checkLoclistxFunc(di, 0);
+    }
+}
+
+// Abbrev table for the rnglistx tests: CU(1) name strp + optional
+// rnglists_base; subprogram(2) with DW_AT_ranges in the caller's form and
+// a type ref (no low_pc — the range supplies the bounds); base_type(4).
+std::vector<uint8_t> makeRangesAbbrev(bool withBase, uint64_t rangesForm) {
+    Buf b;
+    b.uleb(1); b.uleb(0x11); b.u8(1);                          // compile_unit
+    pair(b, 0x03, 0x0e);                                      // name strp
+    if (withBase) pair(b, 0x74, 0x17);                        // rnglists_base
+    pair(b, 0, 0);
+    b.uleb(2); b.uleb(0x2e); b.u8(0);                          // subprogram
+    pair(b, 0x55, rangesForm);                                // ranges
+    pair(b, 0x49, 0x13);                                      // type ref4
+    pair(b, 0, 0);
+    b.uleb(4); b.uleb(0x24); b.u8(0);                          // base_type
+    pair(b, 0x03, 0x0e);                                      // name strp
+    pair(b, 0x0b, 0x0b);                                      // byte_size data1
+    pair(b, 0x3e, 0x0b);                                      // encoding data1
+    pair(b, 0, 0);
+    b.uleb(0);
+    return b.b;
+}
+
+// DWARF5 CU whose only subprogram has no DW_AT_low_pc: its DW_AT_ranges
+// (`rangesForm`: 0x23 rnglistx index or 0x17 sec_offset) must recover the
+// function's [lowPc, highPc) from .debug_rnglists.
+std::vector<uint8_t> makeRangesInfo(const Strs& ss, bool withBase,
+                                    uint64_t rangesForm, uint64_t rangesVal) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0);                                     // unit_length (patched)
+    b.u16(5);                                     // version
+    b.u8(1);                                      // DW_UT_compile
+    b.u8(4);                                      // addr size
+    b.u32(0);                                     // abbrev offset
+    // CU DIE: name strp, optional rnglists_base (=12).
+    b.uleb(1);
+    b.u32(ss.testC);
+    if (withBase) b.u32(12);
+    const size_t intDie = b.tell();
+    b.uleb(4); b.u32(ss.integer); b.u8(4); b.u8(5);   // int
+    b.uleb(2);                                     // subprogram (no children)
+    if (rangesForm == 0x23) b.uleb(rangesVal);     // rnglistx index
+    else b.u32(static_cast<uint32_t>(rangesVal));  // sec_offset
+    const size_t retRef = b.tell();
+    b.u32(0);                                      // type -> int (patch)
+    b.u8(0);                                       // end CU children
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    b.patch32(retRef, static_cast<uint32_t>(intDie));
+    return b.b;
+}
+
+// .debug_rnglists: one contribution, two-entry offset table at 12..19,
+// then two single-range lists — list0 [0x2000,0x2010) at offset 20,
+// list1 [0x2010,0x2020) at offset 30 (offsets relative to base 12).
+std::vector<uint8_t> makeRnglists() {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0);                                     // unit_length (patched)
+    b.u16(5);                                     // version
+    b.u8(4);                                      // address_size
+    b.u8(0);                                      // segment_selector_size
+    b.u32(2);                                     // offset_entry_count
+    b.u32(8);                                     // entry0 -> 12+8 = 20
+    b.u32(18);                                    // entry1 -> 12+18 = 30
+    // list0: DW_RLE_start_end [0x2000,0x2010) + end_of_list.
+    b.u8(0x06); b.u32(0x2000); b.u32(0x2010); b.u8(0x00);
+    // list1: DW_RLE_start_end [0x2010,0x2020) + end_of_list.
+    b.u8(0x06); b.u32(0x2010); b.u32(0x2020); b.u8(0x00);
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    return b.b;
+}
+
+// Same contribution but one list carrying two disjoint ranges — the
+// function's extent can't be represented as a single window.
+std::vector<uint8_t> makeRnglistsMulti() {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0); b.u16(5); b.u8(4); b.u8(0);
+    b.u32(1);                                     // offset_entry_count
+    b.u32(4);                                     // entry0 -> list at 16
+    // list: two start_end entries then end_of_list.
+    b.u8(0x06); b.u32(0x2000); b.u32(0x2010);
+    b.u8(0x06); b.u32(0x2018); b.u32(0x2020);
+    b.u8(0x00);
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    return b.b;
+}
+
+void checkRangeFunc(const dc::DwarfInfo& di, uint32_t lo, uint32_t hi) {
+    CHECK(di.ok);
+    CHECK(di.funcs.size() == 1);
+    const auto it = di.funcs.find(lo);
+    CHECK(it != di.funcs.end());
+    if (it == di.funcs.end()) return;
+    CHECK(it->second.hasHighPc);
+    CHECK(it->second.highPc == hi);
+    CHECK(it->second.retType == "int32_t");
+    CHECK(it->second.params.empty());
+}
+
+// DW_FORM_rnglistx / DW_FORM_sec_offset for DW_AT_ranges: the indexed
+// form selects an entry in the CU's .debug_rnglists offset table, the
+// sec_offset form is section-absolute. Missing bases/sections and
+// disjoint ranges degrade to "function skipped", never fatal.
+void testRnglistx() {
+    using namespace dc;
+    const Strs ss;
+    const auto rnglists = makeRnglists();
+
+    // rnglistx index 0 -> [0x2000,0x2010); index 1 -> [0x2010,0x2020).
+    for (uint64_t idx : {0ull, 1ull}) {
+        const uint32_t lo = idx == 0 ? 0x2000 : 0x2010;
+        const uint32_t hi = idx == 0 ? 0x2010 : 0x2020;
+        const auto abbrev = makeRangesAbbrev(true, 0x23);
+        const auto info = makeRangesInfo(ss, true, 0x23, idx);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                {}, {}, {}, {}, {},
+                                                rnglists);
+        checkRangeFunc(di, lo, hi);
+    }
+    // sec_offset (section-absolute) -> list1 at offset 30.
+    {
+        const auto abbrev = makeRangesAbbrev(true, 0x17);
+        const auto info = makeRangesInfo(ss, true, 0x17, 30);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                {}, {}, {}, {}, {},
+                                                rnglists);
+        checkRangeFunc(di, 0x2010, 0x2020);
+    }
+    // No DW_AT_rnglists_base: fallback to the leading contribution header.
+    {
+        const auto abbrev = makeRangesAbbrev(false, 0x23);
+        const auto info = makeRangesInfo(ss, false, 0x23, 0);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                {}, {}, {}, {}, {},
+                                                rnglists);
+        checkRangeFunc(di, 0x2000, 0x2010);
+    }
+    // Out-of-range rnglistx index (table has two entries).
+    {
+        const auto abbrev = makeRangesAbbrev(true, 0x23);
+        const auto info = makeRangesInfo(ss, true, 0x23, 7);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                {}, {}, {}, {}, {},
+                                                rnglists);
+        CHECK(di.ok);
+        CHECK(di.funcs.empty());
+    }
+    // Missing .debug_rnglists section.
+    {
+        const auto abbrev = makeRangesAbbrev(true, 0x23);
+        const auto info = makeRangesInfo(ss, true, 0x23, 0);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                {}, {}, {}, {}, {});
+        CHECK(di.ok);
+        CHECK(di.funcs.empty());
+    }
+    // Two disjoint ranges can't be represented as one function window.
+    {
+        const auto abbrev = makeRangesAbbrev(true, 0x23);
+        const auto info = makeRangesInfo(ss, true, 0x23, 0);
+        const auto multi = makeRnglistsMulti();
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                {}, {}, {}, {}, {}, multi);
+        CHECK(di.ok);
+        CHECK(di.funcs.empty());
+    }
+}
+
+// DWARF bitfield members: DW_TAG_member DIEs carrying DW_AT_bit_size plus
+// DW_AT_data_bit_offset (DWARF5) or DW_AT_bit_offset + DW_AT_data_member_
+// location (DWARF4). The parser must surface absolute LSB-first bit
+// offsets on DwarfMember::bitOffset/bitSize.
+
+struct BitfieldStrs {
+    std::vector<uint8_t> b;
+    uint32_t testC = 0, intT = 0, uintT = 0, ucharT = 0;
+    uint32_t bf = 0, use = 0, p = 0, a = 0, bb = 0, c = 0, d = 0;
+    BitfieldStrs() {
+        auto add = [&](const char* s) {
+            const uint32_t off = static_cast<uint32_t>(b.size());
+            for (const char* q = s; *q; ++q) b.push_back(static_cast<uint8_t>(*q));
+            b.push_back(0);
+            return off;
+        };
+        testC = add("test.c"); intT = add("int"); uintT = add("unsigned int");
+        ucharT = add("unsigned char");
+        bf = add("bf"); use = add("use"); p = add("p");
+        a = add("a"); bb = add("b"); c = add("c"); d = add("d");
+    }
+};
+
+// .debug_abbrev for the bitfield CU. `v5` selects DW_AT_data_bit_offset
+// (0x6b, no member location) over the DWARF4 bit_offset/data_member_
+// location pair. Codes: 1 CU, 2 subprogram, 3 param, 4 base_type,
+// 5 pointer_type, 6 structure_type, 7 plain member, 8 bitfield member.
+std::vector<uint8_t> makeBitfieldAbbrev(bool v5) {
+    Buf b;
+    b.uleb(1); b.uleb(0x11); b.u8(1);                    // compile_unit
+    pair(b, 0x03, 0x0e); pair(b, 0x11, 0x01);            // name, low_pc
+    pair(b, 0, 0);
+    b.uleb(2); b.uleb(0x2e); b.u8(1);                    // subprogram
+    pair(b, 0x11, 0x01); pair(b, 0x12, 0x06);            // low_pc, high_pc
+    pair(b, 0x49, 0x13);                                 // type ref4
+    pair(b, 0, 0);
+    b.uleb(3); b.uleb(0x05); b.u8(0);                    // formal_parameter
+    pair(b, 0x03, 0x0e); pair(b, 0x49, 0x13);            // name, type
+    pair(b, 0x02, 0x18);                                 // location exprloc
+    pair(b, 0, 0);
+    b.uleb(4); b.uleb(0x24); b.u8(0);                    // base_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b);            // name, byte_size
+    pair(b, 0x3e, 0x0b);                                 // encoding
+    pair(b, 0, 0);
+    b.uleb(5); b.uleb(0x0f); b.u8(0);                    // pointer_type
+    pair(b, 0x49, 0x13);
+    pair(b, 0, 0);
+    b.uleb(6); b.uleb(0x13); b.u8(1);                    // structure_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b);            // name, byte_size
+    pair(b, 0, 0);
+    b.uleb(7); b.uleb(0x0d); b.u8(0);                    // member (plain)
+    pair(b, 0x03, 0x0e);                                 // name
+    pair(b, 0x38, 0x0b);                                 // data_member_location
+    pair(b, 0x49, 0x13);                                 // type
+    pair(b, 0, 0);
+    b.uleb(8); b.uleb(0x0d); b.u8(0);                    // member (bitfield)
+    pair(b, 0x03, 0x0e);                                 // name
+    pair(b, 0x49, 0x13);                                 // type
+    pair(b, 0x0d, 0x0f);                                 // bit_size udata
+    if (v5) {
+        pair(b, 0x6b, 0x0f);                             // data_bit_offset
+    } else {
+        pair(b, 0x38, 0x0b);                             // data_member_location
+        pair(b, 0x0c, 0x0f);                             // bit_offset udata
+    }
+    pair(b, 0, 0);
+    b.uleb(0);
+    return b.b;
+}
+
+// One CU: `struct bf` { unsigned a:1 @bit0, b:3 @bits1-3, unsigned char
+// c:5 @bits8-12, int d @byte4 } and `use(struct bf *p)` at 0x2000.
+// `version` 4 emits DWARF4 bitfield attributes, 5 emits DWARF5 ones.
+std::vector<uint8_t> makeBitfieldInfo(uint16_t version,
+                                      const BitfieldStrs& ss) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0);
+    b.u16(version);
+    if (version >= 5) {
+        b.u8(1); b.u8(4); b.u32(0);
+    } else {
+        b.u32(0); b.u8(4);
+    }
+    b.uleb(1); b.u32(ss.testC); b.u32(0x1000);
+    const size_t uintDie = b.tell();
+    b.uleb(4); b.u32(ss.uintT); b.u8(4); b.u8(7);   // unsigned int
+    const size_t ucharDie = b.tell();
+    b.uleb(4); b.u32(ss.ucharT); b.u8(1); b.u8(8);  // unsigned char
+    const size_t bfDie = b.tell();
+    b.uleb(6); b.u32(ss.bf); b.u8(8);               // struct bf, size 8
+    // a: unsigned int :1 at bit 0
+    b.uleb(8); b.u32(ss.a);
+    const size_t aTy = b.tell(); b.u32(0);
+    b.u8(1);                                        // bit_size 1
+    if (version >= 5) {
+        b.u8(0);                                    // data_bit_offset 0
+    } else {
+        b.u8(0);                                    // data_member_location 0
+        b.u8(31);                                   // bit_offset (MSB-first)
+    }
+    // b: unsigned int :3 at bits 1-3
+    b.uleb(8); b.u32(ss.bb);
+    const size_t bTy = b.tell(); b.u32(0);
+    b.u8(3);                                        // bit_size 3
+    if (version >= 5) {
+        b.u8(1);                                    // data_bit_offset 1
+    } else {
+        b.u8(0);                                    // data_member_location 0
+        b.u8(28);                                   // 32-1-3 = 28
+    }
+    // c: unsigned char :5 at bits 8-12
+    b.uleb(8); b.u32(ss.c);
+    const size_t cTy = b.tell(); b.u32(0);
+    b.u8(5);                                        // bit_size 5
+    if (version >= 5) {
+        b.u8(8);                                    // data_bit_offset 8
+    } else {
+        b.u8(1);                                    // data_member_location 1
+        b.u8(3);                                    // 8-3-5 -> bit 8
+    }
+    // d: plain int member at byte offset 4
+    b.uleb(7); b.u32(ss.d); b.u8(4);
+    const size_t dTy = b.tell(); b.u32(0);
+    b.u8(0);                                        // end bf children
+    const size_t bfPtrDie = b.tell();
+    b.uleb(5);
+    const size_t bfPtrRef = b.tell(); b.u32(0);     // bf* (patch)
+    // use(struct bf *p) -> int at [0x2000,0x2020)
+    b.uleb(2); b.u32(0x2000); b.u32(0x20);       // low_pc, high_pc
+    const size_t retTy = b.tell(); b.u32(0);        // -> unsigned int
+    b.uleb(3); b.u32(ss.p);                        // param p
+    const size_t pTy = b.tell(); b.u32(0);          // -> bf*
+    b.uleb(2); b.u8(0x91); b.u8(0x64);              // loc: fbreg -28
+    b.u8(0);                                        // end use children
+    b.u8(0);                                        // end CU children
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    b.patch32(aTy, static_cast<uint32_t>(uintDie));
+    b.patch32(bTy, static_cast<uint32_t>(uintDie));
+    b.patch32(cTy, static_cast<uint32_t>(ucharDie));
+    b.patch32(dTy, static_cast<uint32_t>(uintDie)); // reuse uint for d? use int
+    b.patch32(bfPtrRef, static_cast<uint32_t>(bfDie));
+    b.patch32(retTy, static_cast<uint32_t>(uintDie));
+    b.patch32(pTy, static_cast<uint32_t>(bfPtrDie));
+    return b.b;
+}
+
+void checkBitfieldResult(const dc::DwarfInfo& info) {
+    CHECK(info.ok);
+    const auto it = info.funcs.find(0x2000);
+    CHECK(it != info.funcs.end());
+    if (it == info.funcs.end()) return;
+    const dc::DwarfFunc& f = it->second;
+    CHECK(f.params.size() == 1);
+    if (f.params.empty()) return;
+    const dc::DwarfParam& p = f.params[0];
+    CHECK(p.name == "p");
+    CHECK(p.structName == "bf");
+    CHECK(p.structMembers.size() == 4);
+    if (p.structMembers.size() != 4) return;
+    const auto& a = p.structMembers[0];
+    CHECK(a.name == "a");
+    CHECK(a.bitOffset == 0);
+    CHECK(a.bitSize == 1);
+    const auto& bb = p.structMembers[1];
+    CHECK(bb.name == "b");
+    CHECK(bb.bitOffset == 1);
+    CHECK(bb.bitSize == 3);
+    const auto& c = p.structMembers[2];
+    CHECK(c.name == "c");
+    CHECK(c.bitOffset == 8);
+    CHECK(c.bitSize == 5);
+    const auto& d = p.structMembers[3];
+    CHECK(d.name == "d");
+    CHECK(d.bitOffset == -1);
+    CHECK(d.bitSize == 0);
+    CHECK(d.offset == 4);
+    CHECK(d.width == 4);
+}
+
+void testBitfields() {
+    using namespace dc;
+    const BitfieldStrs ss;
+    for (uint16_t ver : {4, 5}) {
+        const auto abbrev = makeBitfieldAbbrev(ver >= 5);
+        const auto info = makeBitfieldInfo(ver, ss);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {});
+        checkBitfieldResult(di);
+    }
+}
+
+}  // namespace
+
+int main() {
+    testBitfields();
+    testPreDwarf5();
+    testAddrSize8();
+    testMalformed();
+    testIndexedForms();
+    testLineStrp();
+    testLineStrx();
+    testLineStrDegrade();
+    testLoclistx();
+    testRnglistx();
+    if (failures != 0) {
+        std::fprintf(stderr, "%d test(s) failed\n", failures);
+        return 1;
+    }
+    std::printf("all dwarf tests passed\n");
+    return 0;
+}

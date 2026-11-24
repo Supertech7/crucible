@@ -1,0 +1,330 @@
+#pragma once
+
+#include "dc/elf.hpp"
+#include "dc/emit.hpp"
+#include "dc/ir.hpp"
+
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace dc {
+
+// Ghidra-paramid-inspired classification of how each ABI argument
+// register's *incoming* (function-entry) value is used. Computed by a
+// forward may-analysis over the register IR: a register "holds the param
+// value" from entry until its first definition on each path; reads while
+// it holds that value are input uses, definitions while it holds an
+// unread value are written-before-read (output) evidence.
+struct ParamUseInfo {
+    bool input = false;     // incoming value may be read before redefinition
+    bool output = false;    // incoming value may be overwritten on a path
+                            // where it was never read (written-before-read)
+    bool address = false;   // incoming value read in a memory-address
+                            // position (load/store address subtree)
+    bool escapes = false;   // incoming value read at a boundary: store
+                            // value, call argument/callee, return value,
+                            // or an implicit ABI slot (syscall args,
+                            // uncovered call/tail-call argument registers,
+                            // bare-return result register)
+};
+using ParamUseMap = std::unordered_map<uint32_t, ParamUseInfo>;
+
+struct Signature {
+    std::vector<uint32_t> params;
+    std::vector<uint32_t> locals;
+    // False when a0 is never meaningfully defined (not live-in, never
+    // assigned, no call/syscall/tail call): the function returns void.
+    bool returnsValue = true;
+    // True when the register save area + va_list walk idiom is detected:
+    // the prototype appends `...`. params still lists every live-in
+    // argument register so call-site arity is unchanged.
+    bool variadic = false;
+    // True when the function returns its value through fa0 (float/double)
+    // instead of a0. params may contain FP argument registers fa0..fa7;
+    // they form an independent sequence appended after the integer params
+    // (the ABI allocates integer and FP arguments separately).
+    bool fpReturn = false;
+    // Per-ABI-register parameter-use classification, filled by
+    // analyzeSignature via classifyParamUses. Covers a0..a7 and fa0..fa7;
+    // the flags are may-facts about each register's incoming (function
+    // entry) argument value — ranking evidence, not verdicts. Consumers
+    // that only want the input-param set keep using `params`.
+    ParamUseMap paramUse;
+};
+
+// Classifies the use of every ABI argument register's incoming value.
+// The map always contains entries for a0..a7 and fa0..fa7; a register with
+// no flags was never meaningfully used (not a parameter). `input` on an
+// arg register coincides with register-level liveness at entry, so
+// sig.params remains the authoritative input-parameter list — `output`,
+// `address`, and `escapes` carry the extra ranking signal.
+ParamUseMap classifyParamUses(const Function& fn);
+
+// Parameter and local-variable recovery for the register-level IR. Parameters
+// are the argument registers live-in at the entry block (backward liveness
+// fixpoint); SSA-based inference replaces the register model later.
+Signature analyzeSignature(const Function& fn);
+
+// Hidden struct-return (sret) detection: true when a0 arrives as a pointer
+// argument, is used as a store base (directly or through pointer copies /
+// `+`/`-` derived registers), is never clobbered by a call/syscall/tail
+// call or overwritten by a non-derived value, and every return yields a
+// value derived from a0. `types` is the inferRegTypes result for fn — a0
+// must recover a pointer type, which also vetoes scalar reads of a0.
+// Callers flip Signature::returnsValue to false and keep params unchanged
+// when this reports true.
+bool detectSretReturn(
+    const Function& fn, const Signature& sig,
+    const std::unordered_map<uint32_t, std::string>* types);
+
+// Constant/copy propagation within basic blocks plus algebraic folding and a
+// simple global dead-assignment sweep.
+void simplifyFunction(Function& fn);
+
+// Call sites whose callee register provably holds one of several executable
+// addresses: maps the address of a Call Stmt inside the analyzed Function to
+// the sorted set of candidate target addresses (every member verified by
+// ElfFile::isExecutableAddress). Pointers key the map because Stmt has no
+// stable id; they stay valid until the Function's block/stms vectors are
+// reallocated, so consume the map before further IR transforms.
+using IndirectCallTargets =
+    std::unordered_map<const Stmt*, std::vector<uint32_t>>;
+
+// Rewrites indirect-call callees that are provably a single executable
+// address on every path (must-constant propagation over the register IR)
+// into Imm callees, so emission, arity, and call-graph queries see a direct
+// call. When the callee register provably holds one of several (bounded)
+// executable addresses instead, the call is left indirect but — if
+// `multiTargets` is non-null — the full candidate set is recorded there.
+// Runs on the raw lifted IR, before prepareCalls/simplifyFunction.
+void resolveIndirectCallTargets(Function& fn, const ElfFile& elf,
+                                IndirectCallTargets* multiTargets = nullptr);
+
+// Folds word-sized loads at constant addresses inside read-only data
+// sections (SHF_ALLOC, non-write, non-exec, file-backed) to the file bytes.
+// Must run after simplifyFunction, when address expressions have been
+// constant-propagated to immediates. Narrow loads stay symbolic. When
+// `widths` is non-null, every folded load that lands inside an STT_OBJECT
+// records its access width there — the fold erases the access that object
+// typing would otherwise see.
+void foldConstDataLoads(
+    Function& fn, const ElfFile& elf,
+    ObjectAccessWidths* widths = nullptr);
+
+// Path-sensitive condition folding: propagates per-register signed
+// comparison facts (reg <op> imm) along CFG edges — CondJump taken/not-taken
+// edges and recovered-switch case/default edges — intersected across
+// predecessors. A CondJump whose condition is decided becomes an
+// unconditional Jump; unreachable arms are left for the structurer to skip.
+// Runs at the end of simplifyFunction.
+void foldPathConditions(Function& fn);
+
+// Fills Stmt::argCount and Terminator::argCount with a forward CFG fixpoint
+// over argument-register writes (max join at merges, loop backedges included).
+void annotateCallArgs(Function& fn);
+
+// Marks Stmt::resultUsed on calls: false when a0 is dead after the call
+// (backward liveness fixpoint, then a reverse walk per block). Run after
+// argument counts are finalized; the emitter prints dead-result calls bare.
+void markCallResults(Function& fn);
+
+// Stack-frame recovery (M5): promotes constant-offset word-sized sp-relative
+// accesses to named locals (local_N pseudo-registers), eliminates closed
+// register save/restore pairs, and strips frame adjustments. Conservative:
+// any sp use the analysis cannot model leaves the function unchanged.
+// Run after simplifyFunction.
+void recoverFrame(Function& fn);
+
+// Jump-table switch recovery: recognizes an IndirectJump whose target is a
+// load from base + index*4, validates every table entry against the function's
+// block leaders, and (when a guarding bounds check supplies a defensible
+// default) attaches switch metadata and wires the indirect CFG edges. Anything
+// doubtful is left as a computed goto. Idempotent; run after simplifyFunction.
+void recoverSwitches(Function& fn, const ElfFile& elf);
+
+// Downgrades a recovered two-target switch (one case + default) to a
+// CondJump so the structurer emits if/else or a ternary instead of a
+// one-case switch. Runs after recoverSwitches.
+void foldTwoArmSwitches(Function& fn);
+
+// Per-register type recovery (M7): classifies each register as a narrow
+// integer (int8_t/uint8_t/int16_t/uint16_t), int32_t/uint32_t, or int32_t*
+// from its definitions and uses. Narrow types require every definition to
+// agree; uint32_t is demoted to int32_t by signed-sensitive uses; int32_t*
+// requires every read to be a whole load/store address and every definition
+// to be a copy of another pointer. The map covers every register mentioned
+// in the function (frame-slot pseudo-registers included); unlisted registers
+// default to int32_t.
+// callReturns optionally maps a direct-call target address to the callee's
+// recovered return type name (e.g. "uint32_t"); a0-after-call defs then
+// contribute that type instead of the conservative int32_t default.
+// callParams optionally maps a direct-call target address to the callee's
+// recovered parameter types keyed by ABI register (a0..a7); an argument that
+// is a bare Reg read contributes the callee param's type as a candidate for
+// that register (uint32_t params pull unsigned-ness back through wrappers).
+std::unordered_map<uint32_t, std::string> inferRegTypes(
+    const Function& fn, const std::unordered_map<uint32_t, std::string>* callReturns = nullptr,
+    const std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>>* callParams = nullptr,
+    std::unordered_set<uint32_t>* ptrBlocked = nullptr);
+
+// SSA-version splitting for dual-use registers: `blocked` is the set of
+// architectural registers that lost pointer candidacy despite address uses
+// (see inferRegTypes' ptrBlocked out-param). Each SSA version of a blocked
+// register that is not pinned by an implicit ABI read (bare return, tail
+// call, function-leaving CondJump, or Call argCount slots without exprs)
+// is rewritten to a pseudo-register (0x2000+, named `<arch>_<n>`), with
+// phi merges materialized as edge copies. The result is plain register IR
+// where each SSA range types independently; semantics are preserved.
+// Idempotent: returns immediately if the function already contains
+// pseudo-registers.
+void splitRegVersions(Function& fn, const std::unordered_set<uint32_t>& blocked,
+                      bool fpReturn = false);
+
+// SSA-version coalescing for split pseudo-registers (0x2000+): versions of
+// the same architectural register with the same recovered type whose live
+// ranges never overlap share one name, collapsing phi-copy noise
+// (`a0_2 = a0_1` / `a0_1 = a0_2 + x` -> `a0_N = a0_N + x`). Only
+// pseudo<->pseudo merges are attempted; architectural registers keep their
+// names for implicit ABI reads. callReturns/callParams mirror
+// inferRegTypes so grouping uses the same types the emitter will print.
+void coalescePseudoRegs(
+    Function& fn,
+    const std::unordered_map<uint32_t, std::string>* callReturns = nullptr,
+    const std::unordered_map<uint32_t,
+        std::unordered_map<uint32_t, std::string>>* callParams = nullptr);
+
+// Arithmetic idiom recovery on the final IR (post-split/coalesce, just
+// before emission): `(x << k) + x` -> `x * (2^k+1)` and the signed
+// divide-by-2^k shift sequence -> `x / 2^k` (raw Div node — makeBin would
+// canonicalize it back). Must run after every pass that rebuilds
+// expressions through Expr::makeBin.
+void recoverArithIdioms(Function& fn);
+
+// Intra-statement common-subexpression elimination: pure subexpressions
+// (cost >= 3) occurring at least twice inside a single statement's value
+// positions are extracted into tmp_N temporaries defined immediately
+// before it. Load/store addresses, call callees, and terminator targets
+// keep their shape. Intended as the last IR transform, right before
+// emission; idempotent.
+void eliminateCommonSubexprs(Function& fn);
+void eliminateCrossBlockCse(Function& fn);
+
+// Emission aid: fissions fused body+latch blocks so `for` recovery sees the
+// init/header/body/latch shape. Pure CFG fission; semantics unchanged.
+void splitLoopSteps(Function& fn);
+
+// Emission aid: folds trailing a0..a7 arg-setup assigns before a TailCall
+// into Terminator::tailArgs so the emitter prints `return f(exprs)`.
+void foldTailCallArgs(Function& fn);
+
+// Program-level constant folding: a `call f(consts)` consumed directly by
+// `return a0` becomes `return <value>` when f is a pure single-block leaf
+// present in `fns`. Runs after all selected functions are built and
+// simplified, before emission; iterates to a fixpoint. Also drives
+// inlineTrivialCallees (statement-level inlining) before folding.
+void foldConstCalls(std::vector<Function>& fns);
+
+// Conservative statement-level inlining: a callee that is a single basic
+// block of plain assignments ending in Return, with exactly one call site
+// in `fns`, is spliced into its caller at the call site. Callee argument
+// registers bind to the call's argument expressions; unsafe or impure
+// arguments and dead-result a0 defs are bound to fresh tmp_N temporaries.
+// Architectural register writes keep their names (a call clobbers exactly
+// the caller-saved registers the callee may write). Callee definitions
+// are always kept — the emitted function set is a stable interface.
+// Runs at the top of foldConstCalls — the last program-level hook before
+// emission — so --with-callees exports keep their call graph.
+void inlineTrivialCallees(std::vector<Function>& fns);
+
+// Presentation-only fold: recognizes makeBin's signed pow2 div/rem fixup
+// ((x + ((x >>s 31) & (d-1))) >>s k for `x / d`, and the matching
+// `x - (quot << k)` remainder shape for `x % d`) and re-materializes the
+// Div/Rem nodes so they print as `/` and `%`. Runs after all substitution
+// passes — makeBin would re-expand the nodes otherwise. Semantics are
+// identical either way; this only affects emitted text.
+void foldPow2DivRem(Function& fn);
+
+// Guarded-else elimination: retargets a CondJump's else edge from a
+// statement-free `return K` block to the then-side's postdominating return
+// block J when J's return expression provably equals K under the guard's
+// register environment (closed constant env). Lets `if (c) { loop; return
+// t } else { return 0 }` collapse so the structurer can emit `while`.
+void foldGuardedElseReturn(Function& fn);
+
+// ---------------------------------------------------------------------------
+// Constant-store-sequence -> aggregate recovery (Ghidra constseq.cc, gap #4)
+// ---------------------------------------------------------------------------
+
+// The statement shape a ConstInitRegion covers.
+enum class ConstInitKind : uint8_t {
+    // Run of `Assign(slotReg, imm)` — word-sized frame slots promoted to
+    // pseudo-registers (0x100+depth) by recoverFrame. The natural emission
+    // is an aggregate/frame-struct initializer (`struct S s = {v0, ...}`);
+    // sound only because detection proves every read of a member register
+    // is dominated by the run (see recoverConstInitRegions).
+    SlotAssigns,
+    // Run of `Store` stmts through one pure base expression plus constant
+    // offsets (e.g. `*(p + 0) = v; *(p + 4) = v`). Emission as an in-place
+    // `memcpy(base + baseOffset, "...", span)` is always faithful; merging
+    // into a named object's file initializer is a further emitter option.
+    RegStores,
+    // Run of `Store` stmts through absolute Imm addresses (globals). Same
+    // emission options as RegStores, plus merging the bytes into the
+    // object's `uint8_t name[] = {...}` initializer — which additionally
+    // requires proving no earlier read observes the pre-store bytes.
+    AbsStores,
+};
+
+struct ConstInitElem {
+    int64_t offset = 0;   // byte offset from the region image start
+    uint32_t width = 1;   // bytes written (1, 2, or 4)
+    uint32_t value = 0;   // stored word; only the low `width` bytes matter
+    uint32_t dst = 0;     // SlotAssigns only: the slot pseudo-register written
+};
+
+// One recovered constant-initializer region: `stmtCount` consecutive
+// statements in `fn.blocks[block]` starting at `firstStmt` write a fixed
+// little-endian byte image. `bytes` is that image packed little-endian;
+// `elems` carries the per-store (offset, width, value[, dst]) breakdown.
+struct ConstInitRegion {
+    ConstInitKind kind = ConstInitKind::SlotAssigns;
+    int block = -1;        // index into fn.blocks
+    size_t firstStmt = 0;  // first covered statement
+    size_t stmtCount = 0;  // covered statements are [firstStmt, +stmtCount)
+    ExprPtr baseExpr;      // RegStores only: the shared address root
+    int64_t baseOffset = 0;// address of image byte 0:
+                           //   RegStores  — byte offset added to baseExpr
+                           //   AbsStores  — absolute address of image byte 0
+                           //   SlotAssigns— smallest member dst (reference)
+    std::vector<ConstInitElem> elems;  // sorted by offset; tile [0, span)
+    std::vector<uint8_t> bytes;        // packed LE image; size == span
+};
+
+// Pure detection: finds runs of consecutive constant stores (or promoted
+// frame-slot constant assigns) that tile a contiguous byte range. No IR is
+// modified — the emitter can call this while printing and skip the covered
+// statements itself. Conservative: runs must be adjacent statements, same
+// base, contiguous non-overlapping coverage of >= 4 bytes with >= 2
+// elements, constant-foldable values, and (for SlotAssigns) proof that the
+// writes dominate every read of the member registers. AbsStores overlapping
+// executable or read-only-data addresses are rejected.
+//
+// Intended slot in the pipeline: after recoverFrame (slot assigns exist)
+// and after store-to-load forwarding, before emission — i.e. right after
+// `dc::recoverFrame(*fn)` in main.cpp's build loop, or inside emitFunction
+// before the Emitter is constructed. NOTE: emit.cpp/main.cpp wiring is
+// still required for the recovered regions to affect output.
+std::vector<ConstInitRegion> recoverConstInitRegions(const Function& fn,
+                                                     const ElfFile& elf);
+
+// Detection plus removal: erases every covered statement from the IR and
+// returns the regions (positions refer to the pre-removal IR — block
+// indices stay valid, statement indices do not). Only call this when the
+// consumer will emit the recovered initializers, e.g. the emitter wiring
+// described above; otherwise the writes are lost from the output.
+std::vector<ConstInitRegion> applyConstInitRecovery(Function& fn,
+                                                   const ElfFile& elf);
+
+}  // namespace dc

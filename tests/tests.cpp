@@ -1,0 +1,12218 @@
+#include "dc/cfg.hpp"
+#include "dc/dwarf.hpp"
+#include "dc/elf.hpp"
+#include "dc/emit.hpp"
+#include "dc/interp.hpp"
+#include "dc/ir.hpp"
+#include "dc/passes.hpp"
+#include "dc/project.hpp"
+#include "dc/riscv.hpp"
+#include "dc/ssa.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <set>
+#include <string>
+#include <vector>
+
+// Per-feature unit test suites (owned by their workstreams).
+int runStrippedTests();
+int runSwitchTests();
+
+namespace {
+
+int failures = 0;
+
+#define CHECK(condition)                                                          \
+    do {                                                                          \
+        if (!(condition)) {                                                       \
+            std::cerr << __FILE__ << ':' << __LINE__ << ": check failed: "        \
+                      << #condition << "\n";                                      \
+            ++failures;                                                           \
+        }                                                                         \
+    } while (false)
+
+void testDecode() {
+    dc::Insn insn;
+    std::string error;
+
+    CHECK(dc::decodeInsn(0x1000, 0x00b50533, insn, error));
+    CHECK(insn.id == dc::InsnId::Add);
+    CHECK(insn.rd == dc::rv::A0);
+    CHECK(insn.rs1 == dc::rv::A0);
+    CHECK(insn.rs2 == dc::rv::A1);
+
+    CHECK(dc::decodeInsn(0x1000, 0xff010113, insn, error));
+    CHECK(insn.id == dc::InsnId::Addi);
+    CHECK(insn.rd == dc::rv::SP);
+    CHECK(insn.rs1 == dc::rv::SP);
+    CHECK(insn.imm == -16);
+
+    CHECK(dc::decodeInsn(0x1000, 0x00112623, insn, error));
+    CHECK(insn.id == dc::InsnId::Sw);
+    CHECK(insn.rs1 == dc::rv::SP);
+    CHECK(insn.rs2 == dc::rv::RA);
+    CHECK(insn.imm == 12);
+
+    CHECK(dc::decodeInsn(0x1000, 0x00c12083, insn, error));
+    CHECK(insn.id == dc::InsnId::Lw);
+    CHECK(insn.rd == dc::rv::RA);
+    CHECK(insn.imm == 12);
+
+    CHECK(dc::decodeInsn(0x1000, 0x00050463, insn, error));
+    CHECK(insn.id == dc::InsnId::Beq);
+    CHECK(insn.rs1 == dc::rv::A0);
+    CHECK(insn.rs2 == dc::rv::X0);
+    CHECK(insn.imm == 8);
+
+    CHECK(dc::decodeInsn(0x1000, 0x008000ef, insn, error));
+    CHECK(insn.id == dc::InsnId::Jal);
+    CHECK(insn.rd == dc::rv::RA);
+    CHECK(insn.imm == 8);
+
+    CHECK(dc::decodeInsn(0x1000, 0x00008067, insn, error));
+    CHECK(insn.id == dc::InsnId::Jalr);
+    CHECK(insn.rd == dc::rv::X0);
+    CHECK(insn.rs1 == dc::rv::RA);
+    CHECK(insn.imm == 0);
+
+    CHECK(dc::decodeInsn(0x1000, 0x12345537, insn, error));
+    CHECK(insn.id == dc::InsnId::Lui);
+    CHECK(insn.imm == 0x12345000);
+
+    CHECK(dc::decodeInsn(0x1000, 0x40355513, insn, error));
+    CHECK(insn.id == dc::InsnId::Srai);
+    CHECK(insn.rd == dc::rv::A0);
+    CHECK(insn.rs1 == dc::rv::A0);
+    CHECK((insn.imm & 0x1f) == 3);
+
+    CHECK(!dc::decodeInsn(0x1000, 0xffffffff, insn, error));
+}
+
+void testLift() {
+    dc::Insn insn;
+    std::string error;
+
+    CHECK(dc::decodeInsn(0x1000, 0xff010113, insn, error));
+    auto lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 1);
+    if (lifted.stmts.size() == 1) {
+        const auto& stmt = lifted.stmts[0];
+        CHECK(stmt.kind == dc::StmtKind::Assign);
+        CHECK(stmt.dst == dc::rv::SP);
+        CHECK(stmt.value && stmt.value->kind == dc::Expr::Kind::Bin);
+        // `addi sp, sp, -16` canonicalizes to `sp - 16`.
+        CHECK(stmt.value->binOp == dc::BinOp::Sub);
+        CHECK(stmt.value->rhs && stmt.value->rhs->kind == dc::Expr::Kind::Imm);
+        CHECK(stmt.value->rhs->imm == 16);
+    }
+
+    CHECK(dc::decodeInsn(0x1000, 0x00050463, insn, error));
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.term.kind == dc::TermKind::CondJump);
+    CHECK(lifted.term.target == 0x1008);
+    CHECK(lifted.term.fallthrough == 0x1004);
+    CHECK(lifted.term.cond && lifted.term.cond->kind == dc::Expr::Kind::Bin);
+    CHECK(lifted.term.cond->binOp == dc::BinOp::Eq);
+
+    CHECK(dc::decodeInsn(0x1000, 0x00008067, insn, error));
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.term.kind == dc::TermKind::Return);
+
+    CHECK(dc::decodeInsn(0x1000, 0x008000ef, insn, error));
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 1);
+    CHECK(lifted.stmts[0].kind == dc::StmtKind::Call);
+    CHECK(lifted.stmts[0].callee->kind == dc::Expr::Kind::Imm);
+    CHECK(lifted.stmts[0].callee->imm == 0x1008);
+    CHECK(lifted.term.kind == dc::TermKind::Fall);
+
+    CHECK(dc::decodeInsn(0x1000, 0x12345537, insn, error));
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 1);
+    CHECK(lifted.stmts[0].value->kind == dc::Expr::Kind::Imm);
+    CHECK(lifted.stmts[0].value->imm == 0x12345000);
+}
+
+void testExpressions() {
+    using dc::BinOp;
+    using dc::Expr;
+
+    auto folded = Expr::makeBin(BinOp::Add, Expr::makeImm(2), Expr::makeImm(3));
+    CHECK(folded->kind == Expr::Kind::Imm);
+    CHECK(folded->imm == 5);
+
+    auto reg = Expr::makeReg(dc::rv::A0);
+    auto plusZero = Expr::makeBin(BinOp::Add, reg, Expr::makeImm(0));
+    CHECK(dc::sameExpr(plusZero, reg));
+
+    auto selfSub = Expr::makeBin(BinOp::Sub, reg, reg);
+    CHECK(selfSub->kind == Expr::Kind::Imm);
+    CHECK(selfSub->imm == 0);
+
+    auto unsignedCmp = Expr::makeBin(BinOp::LtU, Expr::makeImm(1), Expr::makeImm(2));
+    CHECK(unsignedCmp->kind == Expr::Kind::Imm);
+    CHECK(unsignedCmp->imm == 1);
+
+    auto load = Expr::makeLoad(Expr::makeBin(BinOp::Add, Expr::makeReg(dc::rv::SP), Expr::makeImm(12)), 4, true);
+    CHECK(!dc::isPure(load));
+    CHECK(dc::exprReadsReg(load, dc::rv::SP));
+}
+
+void testRv32Wrap() {
+    using dc::BinOp;
+    using dc::Expr;
+    const int64_t min32 = -2147483647LL - 1;
+    const int64_t max32 = 2147483647LL;
+
+    // RV32I arithmetic wraps at 32 bits.
+    auto add = Expr::makeBin(BinOp::Add, Expr::makeImm(min32), Expr::makeImm(-1));
+    CHECK(add->kind == Expr::Kind::Imm);
+    CHECK(add->imm == max32);
+
+    auto mul = Expr::makeBin(BinOp::Mul, Expr::makeImm(min32), Expr::makeImm(2));
+    CHECK(mul->kind == Expr::Kind::Imm);
+    CHECK(mul->imm == 0);
+
+    auto shl = Expr::makeBin(BinOp::Shl, Expr::makeImm(1), Expr::makeImm(31));
+    CHECK(shl->kind == Expr::Kind::Imm);
+    CHECK(shl->imm == min32);
+
+    auto shr = Expr::makeBin(BinOp::Shr, Expr::makeImm(min32), Expr::makeImm(1));
+    CHECK(shr->kind == Expr::Kind::Imm);
+    CHECK(shr->imm == 0x40000000LL);
+
+    auto neg = Expr::makeUn(dc::UnOp::Neg, Expr::makeImm(min32));
+    CHECK(neg->kind == Expr::Kind::Imm);
+    CHECK(neg->imm == min32);
+
+    // Reassociated constants must wrap too: (x + INT32_MIN) + -1 -> x + INT32_MAX.
+    auto x = Expr::makeReg(dc::rv::A0);
+    auto reassoc = Expr::makeBin(
+        BinOp::Add, Expr::makeBin(BinOp::Add, x, Expr::makeImm(min32)), Expr::makeImm(-1));
+    CHECK(reassoc->kind == Expr::Kind::Bin);
+    CHECK(reassoc->rhs && reassoc->rhs->kind == Expr::Kind::Imm);
+    CHECK(reassoc->rhs->imm == max32);
+
+    // Comparisons interpret operands as 32-bit, even when an immediate (e.g. an
+    // address) was constructed outside the signed range.
+    auto lt = Expr::makeBin(BinOp::Lt, Expr::makeImm(0x80000000LL), Expr::makeImm(1));
+    CHECK(lt->kind == Expr::Kind::Imm);
+    CHECK(lt->imm == 1);
+    auto ltu = Expr::makeBin(BinOp::LtU, Expr::makeImm(max32), Expr::makeImm(min32));
+    CHECK(ltu->kind == Expr::Kind::Imm);
+    CHECK(ltu->imm == 1);
+}
+
+void testRv32DivRem() {
+    using dc::BinOp;
+    using dc::Expr;
+    const int64_t min32 = -2147483647LL - 1;
+
+    // RV32M defines the edge cases instead of trapping:
+    // division by zero -> quotient -1, remainder = dividend;
+    // INT32_MIN / -1 -> quotient INT32_MIN, remainder 0.
+    auto divZero = Expr::makeBin(BinOp::Div, Expr::makeImm(5), Expr::makeImm(0));
+    CHECK(divZero->kind == Expr::Kind::Imm);
+    CHECK(divZero->imm == -1);
+    auto divuZero = Expr::makeBin(BinOp::DivU, Expr::makeImm(5), Expr::makeImm(0));
+    CHECK(divuZero->kind == Expr::Kind::Imm);
+    CHECK(divuZero->imm == -1);
+    auto remZero = Expr::makeBin(BinOp::Rem, Expr::makeImm(5), Expr::makeImm(0));
+    CHECK(remZero->kind == Expr::Kind::Imm);
+    CHECK(remZero->imm == 5);
+    auto remuZero = Expr::makeBin(BinOp::RemU, Expr::makeImm(5), Expr::makeImm(0));
+    CHECK(remuZero->kind == Expr::Kind::Imm);
+    CHECK(remuZero->imm == 5);
+    auto divOverflow = Expr::makeBin(BinOp::Div, Expr::makeImm(min32), Expr::makeImm(-1));
+    CHECK(divOverflow->kind == Expr::Kind::Imm);
+    CHECK(divOverflow->imm == min32);
+    auto remOverflow = Expr::makeBin(BinOp::Rem, Expr::makeImm(min32), Expr::makeImm(-1));
+    CHECK(remOverflow->kind == Expr::Kind::Imm);
+    CHECK(remOverflow->imm == 0);
+
+    // A zero divisor folds even when the dividend is not constant.
+    auto x = Expr::makeReg(dc::rv::A0);
+    auto dynDiv = Expr::makeBin(BinOp::Div, x, Expr::makeImm(0));
+    CHECK(dynDiv->kind == Expr::Kind::Imm);
+    CHECK(dynDiv->imm == -1);
+    auto dynRem = Expr::makeBin(BinOp::Rem, x, Expr::makeImm(0));
+    CHECK(dc::sameExpr(dynRem, x));
+
+    // Select construction: constant condition and identical arms collapse.
+    auto cond = Expr::makeBin(BinOp::Lt, x, Expr::makeImm(3));
+    auto selConst = Expr::makeSelect(Expr::makeImm(1), Expr::makeImm(7), Expr::makeImm(8));
+    CHECK(selConst->kind == Expr::Kind::Imm && selConst->imm == 7);
+    auto selSame = Expr::makeSelect(cond, x, x);
+    CHECK(dc::sameExpr(selSame, x));
+    auto sel = Expr::makeSelect(cond, Expr::makeImm(7), Expr::makeImm(8));
+    CHECK(sel->kind == Expr::Kind::Select);
+    CHECK(dc::exprReadsReg(sel, dc::rv::A0));
+    CHECK(!dc::exprReadsReg(sel, dc::rv::A1));
+    CHECK(dc::isPure(sel));
+    CHECK(!dc::sameExpr(sel, Expr::makeSelect(cond, Expr::makeImm(8), Expr::makeImm(7))));
+
+    // `cmp ? 1 : 0` collapses to the comparison; `cmp ? 0 : 1` inverts it.
+    auto selCmp = Expr::makeSelect(cond, Expr::makeImm(1), Expr::makeImm(0));
+    CHECK(dc::sameExpr(selCmp, cond));
+    auto selCmpInv = Expr::makeSelect(cond, Expr::makeImm(0), Expr::makeImm(1));
+    CHECK(selCmpInv->kind == Expr::Kind::Bin);
+    CHECK(selCmpInv->binOp == BinOp::Ge);
+    // Non-comparison conditions and non-0/1 arms keep the select.
+    auto selArms = Expr::makeSelect(cond, Expr::makeImm(5), Expr::makeImm(0));
+    CHECK(selArms->kind == Expr::Kind::Select);
+    auto selNonCmp = Expr::makeSelect(x, Expr::makeImm(1), Expr::makeImm(0));
+    CHECK(selNonCmp->kind == Expr::Kind::Select);
+}
+
+void testMulHigh() {
+    using dc::BinOp;
+    using dc::Expr;
+    const int64_t min32 = -2147483647LL - 1;
+
+    auto mulh = Expr::makeBin(BinOp::MulH, Expr::makeImm(min32), Expr::makeImm(min32));
+    CHECK(mulh->kind == Expr::Kind::Imm);
+    CHECK(mulh->imm == 0x40000000LL);
+
+    auto mulhu = Expr::makeBin(BinOp::MulHU, Expr::makeImm(-1), Expr::makeImm(-1));
+    CHECK(mulhu->kind == Expr::Kind::Imm);
+    CHECK(mulhu->imm == -2);  // high word of 0xfffffffe00000001
+
+    auto mulhsu = Expr::makeBin(BinOp::MulHSU, Expr::makeImm(-1), Expr::makeImm(2));
+    CHECK(mulhsu->kind == Expr::Kind::Imm);
+    CHECK(mulhsu->imm == -1);
+
+    auto small = Expr::makeBin(BinOp::MulH, Expr::makeImm(2), Expr::makeImm(3));
+    CHECK(small->kind == Expr::Kind::Imm);
+    CHECK(small->imm == 0);
+
+    // mulh must lift to a real operation, not Opaque.
+    dc::Insn insn;
+    std::string error;
+    CHECK(dc::decodeInsn(0x1000, 0x02b51533, insn, error));  // mulh a0, a0, a1
+    CHECK(insn.id == dc::InsnId::Mulh);
+    auto lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 1);
+    if (lifted.stmts.size() == 1) {
+        CHECK(lifted.stmts[0].value->kind == dc::Expr::Kind::Bin);
+        CHECK(lifted.stmts[0].value->binOp == dc::BinOp::MulH);
+    }
+}
+
+void testIdiomFolds() {
+    using dc::BinOp;
+    using dc::Expr;
+    auto x = Expr::makeReg(dc::rv::A0);
+
+    // x + x -> x * 2 -> x << 1 (doubling idiom, then pow2 strength reduction).
+    auto dbl = Expr::makeBin(BinOp::Add, x, x);
+    CHECK(dbl->kind == Expr::Kind::Bin);
+    CHECK(dbl->binOp == BinOp::Shl);
+    CHECK(dc::sameExpr(dbl->lhs, x));
+    CHECK(dbl->rhs && dbl->rhs->kind == Expr::Kind::Imm);
+    CHECK(dbl->rhs->imm == 1);
+
+    // Impure operands must not be duplicated: load + load stays an add.
+    auto load = Expr::makeLoad(Expr::makeReg(dc::rv::A1), 4, true);
+    auto loadDbl = Expr::makeBin(BinOp::Add, load, load);
+    CHECK(loadDbl->kind == Expr::Kind::Bin);
+    CHECK(loadDbl->binOp == BinOp::Add);
+
+    // 0 - x -> -x.
+    auto neg = Expr::makeBin(BinOp::Sub, Expr::makeImm(0), x);
+    CHECK(neg->kind == Expr::Kind::Un);
+    CHECK(neg->unOp == dc::UnOp::Neg);
+    CHECK(dc::sameExpr(neg->lhs, x));
+
+    // x - (-c) -> x + c (no double-negative printing).
+    auto subNeg = Expr::makeBin(BinOp::Sub, x, Expr::makeImm(-5));
+    CHECK(subNeg->kind == Expr::Kind::Bin);
+    CHECK(subNeg->binOp == BinOp::Add);
+    CHECK(subNeg->rhs && subNeg->rhs->kind == Expr::Kind::Imm);
+    CHECK(subNeg->rhs->imm == 5);
+
+    // x * -1 -> -x (both operand orders).
+    auto mulNeg = Expr::makeBin(BinOp::Mul, x, Expr::makeImm(-1));
+    CHECK(mulNeg->kind == Expr::Kind::Un);
+    CHECK(mulNeg->unOp == dc::UnOp::Neg);
+    auto mulNegL = Expr::makeBin(BinOp::Mul, Expr::makeImm(-1), x);
+    CHECK(mulNegL->kind == Expr::Kind::Un);
+    CHECK(mulNegL->unOp == dc::UnOp::Neg);
+
+    // x ^ -1 -> ~x (both operand orders).
+    auto xorOnes = Expr::makeBin(BinOp::Xor, x, Expr::makeImm(-1));
+    CHECK(xorOnes->kind == Expr::Kind::Un);
+    CHECK(xorOnes->unOp == dc::UnOp::BitNot);
+    auto xorOnesL = Expr::makeBin(BinOp::Xor, Expr::makeImm(-1), x);
+    CHECK(xorOnesL->kind == Expr::Kind::Un);
+    CHECK(xorOnesL->unOp == dc::UnOp::BitNot);
+
+    // x | -1 -> -1 (both operand orders).
+    auto orOnes = Expr::makeBin(BinOp::Or, x, Expr::makeImm(-1));
+    CHECK(orOnes->kind == Expr::Kind::Imm);
+    CHECK(orOnes->imm == -1);
+    auto orOnesL = Expr::makeBin(BinOp::Or, Expr::makeImm(-1), x);
+    CHECK(orOnesL->kind == Expr::Kind::Imm);
+    CHECK(orOnesL->imm == -1);
+
+    // x % 1 -> 0, signed and unsigned.
+    auto remOne = Expr::makeBin(BinOp::Rem, x, Expr::makeImm(1));
+    CHECK(remOne->kind == Expr::Kind::Imm);
+    CHECK(remOne->imm == 0);
+    auto remuOne = Expr::makeBin(BinOp::RemU, x, Expr::makeImm(1));
+    CHECK(remuOne->kind == Expr::Kind::Imm);
+    CHECK(remuOne->imm == 0);
+
+    // Power-of-two multiply -> shift (both operand orders).
+    auto mul4 = Expr::makeBin(BinOp::Mul, x, Expr::makeImm(4));
+    CHECK(mul4->kind == Expr::Kind::Bin);
+    CHECK(mul4->binOp == BinOp::Shl);
+    CHECK(mul4->rhs && mul4->rhs->imm == 2);
+    auto mul4L = Expr::makeBin(BinOp::Mul, Expr::makeImm(8), x);
+    CHECK(mul4L->kind == Expr::Kind::Bin);
+    CHECK(mul4L->binOp == BinOp::Shl);
+    CHECK(mul4L->rhs && mul4L->rhs->imm == 3);
+    // Non-power-of-two stays a multiply.
+    auto mul6 = Expr::makeBin(BinOp::Mul, x, Expr::makeImm(6));
+    CHECK(mul6->kind == Expr::Kind::Bin);
+    CHECK(mul6->binOp == BinOp::Mul);
+
+    // Unsigned div/rem by a power of two -> shift/mask.
+    auto divu8 = Expr::makeBin(BinOp::DivU, x, Expr::makeImm(8));
+    CHECK(divu8->kind == Expr::Kind::Bin);
+    CHECK(divu8->binOp == BinOp::Shr);
+    CHECK(divu8->rhs && divu8->rhs->imm == 3);
+    auto remu16 = Expr::makeBin(BinOp::RemU, x, Expr::makeImm(16));
+    CHECK(remu16->kind == Expr::Kind::Bin);
+    CHECK(remu16->binOp == BinOp::And);
+    CHECK(remu16->rhs && remu16->rhs->imm == 15);
+    // Signed div/rem by a power of two fold through the rounding fixup
+    // (top node is the final arithmetic shift / the remainder subtract);
+    // non-powers of two and impure dividends stay unfolded.
+    auto div8 = Expr::makeBin(BinOp::Div, x, Expr::makeImm(8));
+    CHECK(div8->kind == Expr::Kind::Bin);
+    CHECK(div8->binOp == BinOp::Sar);
+    CHECK(div8->rhs && div8->rhs->imm == 3);
+    auto rem8 = Expr::makeBin(BinOp::Rem, x, Expr::makeImm(8));
+    CHECK(rem8->kind == Expr::Kind::Bin);
+    CHECK(rem8->binOp == BinOp::Sub);
+    auto div6 = Expr::makeBin(BinOp::Div, x, Expr::makeImm(6));
+    CHECK(div6->kind == Expr::Kind::Bin);
+    CHECK(div6->binOp == BinOp::Div);
+    auto loadX = Expr::makeLoad(Expr::makeReg(dc::rv::A1), 4, true);
+    auto divLoad = Expr::makeBin(BinOp::Div, loadX, Expr::makeImm(8));
+    CHECK(divLoad->kind == Expr::Kind::Bin);
+    CHECK(divLoad->binOp == BinOp::Div);
+
+    // x + (-c) -> x - c, mirroring x - (-c) -> x + c.
+    auto addNeg = Expr::makeBin(BinOp::Add, x, Expr::makeImm(-5));
+    CHECK(addNeg->kind == Expr::Kind::Bin);
+    CHECK(addNeg->binOp == BinOp::Sub);
+    CHECK(addNeg->rhs && addNeg->rhs->imm == 5);
+
+    // x / -1 -> -x; x % -1 -> 0 (RV32M gives 0 even for INT32_MIN).
+    auto divNeg1 = Expr::makeBin(BinOp::Div, x, Expr::makeImm(-1));
+    CHECK(divNeg1->kind == Expr::Kind::Un);
+    CHECK(divNeg1->unOp == dc::UnOp::Neg);
+    auto remNeg1 = Expr::makeBin(BinOp::Rem, x, Expr::makeImm(-1));
+    CHECK(remNeg1->kind == Expr::Kind::Imm);
+    CHECK(remNeg1->imm == 0);
+
+    // x /u 0xFFFFFFFF == (x == 0xFFFFFFFF).
+    auto divuMax = Expr::makeBin(BinOp::DivU, x, Expr::makeImm(-1));
+    CHECK(divuMax->kind == Expr::Kind::Bin);
+    CHECK(divuMax->binOp == BinOp::Eq);
+
+    // (x >>u k) << k -> x & ~((1<<k)-1); (x << k) >>u k -> x & ((1<<(32-k))-1).
+    auto shrShl = Expr::makeBin(BinOp::Shl,
+        Expr::makeBin(BinOp::Shr, x, Expr::makeImm(16)), Expr::makeImm(16));
+    CHECK(shrShl->kind == Expr::Kind::Bin);
+    CHECK(shrShl->binOp == BinOp::And);
+    CHECK(shrShl->rhs && shrShl->rhs->kind == Expr::Kind::Imm);
+    CHECK(shrShl->rhs->imm == -65536);  // 0xffff0000 sign-extended
+    auto shlShr = Expr::makeBin(BinOp::Shr,
+        Expr::makeBin(BinOp::Shl, x, Expr::makeImm(8)), Expr::makeImm(8));
+    CHECK(shlShr->kind == Expr::Kind::Bin);
+    CHECK(shlShr->binOp == BinOp::And);
+    CHECK(shlShr->rhs && shlShr->rhs->imm == 0xffffff);
+
+    // Mismatched amounts and arithmetic shifts must not fold.
+    auto mismatched = Expr::makeBin(BinOp::Shl,
+        Expr::makeBin(BinOp::Shr, x, Expr::makeImm(8)), Expr::makeImm(4));
+    CHECK(mismatched->kind == Expr::Kind::Bin);
+    CHECK(mismatched->binOp == BinOp::Shl);
+    auto sarShl = Expr::makeBin(BinOp::Shl,
+        Expr::makeBin(BinOp::Sar, x, Expr::makeImm(16)), Expr::makeImm(16));
+    CHECK(sarShl->kind == Expr::Kind::Bin);
+    CHECK(sarShl->binOp == BinOp::Shl);
+
+    // ((x >>u k) & M) << k -> x & (M << k): masked field re-seated at its
+    // original bit positions.
+    auto field = Expr::makeBin(BinOp::Shl,
+        Expr::makeBin(BinOp::And,
+            Expr::makeBin(BinOp::Shr, x, Expr::makeImm(8)), Expr::makeImm(255)),
+        Expr::makeImm(8));
+    CHECK(field->kind == Expr::Kind::Bin);
+    CHECK(field->binOp == BinOp::And);
+    CHECK(dc::sameExpr(field->lhs, x));
+    CHECK(field->rhs && field->rhs->kind == Expr::Kind::Imm);
+    CHECK(field->rhs->imm == 0xff00);
+    // Mismatched inner shift amount must not fold.
+    auto fieldBad = Expr::makeBin(BinOp::Shl,
+        Expr::makeBin(BinOp::And,
+            Expr::makeBin(BinOp::Shr, x, Expr::makeImm(4)), Expr::makeImm(255)),
+        Expr::makeImm(8));
+    CHECK(fieldBad->kind == Expr::Kind::Bin);
+    CHECK(fieldBad->binOp == BinOp::Shl);
+
+    // (x & a) | (x & b) -> x & (a | b).
+    auto maskOr = Expr::makeBin(BinOp::Or,
+        Expr::makeBin(BinOp::And, x, Expr::makeImm(255)),
+        Expr::makeBin(BinOp::And, x, Expr::makeImm(0xff00)));
+    CHECK(maskOr->kind == Expr::Kind::Bin);
+    CHECK(maskOr->binOp == BinOp::And);
+    CHECK(dc::sameExpr(maskOr->lhs, x));
+    CHECK(maskOr->rhs && maskOr->rhs->kind == Expr::Kind::Imm);
+    CHECK(maskOr->rhs->imm == 0xffff);
+    // Different bases must not merge.
+    auto y = Expr::makeReg(dc::rv::A1);
+    auto maskOrBad = Expr::makeBin(BinOp::Or,
+        Expr::makeBin(BinOp::And, x, Expr::makeImm(255)),
+        Expr::makeBin(BinOp::And, y, Expr::makeImm(0xff00)));
+    CHECK(maskOrBad->kind == Expr::Kind::Bin);
+    CHECK(maskOrBad->binOp == BinOp::Or);
+
+    // (x & M) >> k -> x >> k when M keeps every bit >= k (both shift kinds).
+    auto sarMask = Expr::makeBin(BinOp::Sar,
+        Expr::makeBin(BinOp::And, x, Expr::makeImm(-65536)), Expr::makeImm(16));
+    CHECK(sarMask->kind == Expr::Kind::Bin);
+    CHECK(sarMask->binOp == BinOp::Sar);
+    CHECK(dc::sameExpr(sarMask->lhs, x));
+    CHECK(sarMask->rhs && sarMask->rhs->imm == 16);
+    auto shrMask = Expr::makeBin(BinOp::Shr,
+        Expr::makeBin(BinOp::And, x, Expr::makeImm(-256)), Expr::makeImm(8));
+    CHECK(shrMask->kind == Expr::Kind::Bin);
+    CHECK(shrMask->binOp == BinOp::Shr);
+    CHECK(dc::sameExpr(shrMask->lhs, x));
+    // A mask that drops high bits must survive the shift.
+    auto maskKeep = Expr::makeBin(BinOp::Sar,
+        Expr::makeBin(BinOp::And, x, Expr::makeImm(0xff)), Expr::makeImm(4));
+    CHECK(maskKeep->kind == Expr::Kind::Bin);
+    CHECK(maskKeep->binOp == BinOp::Sar);
+    CHECK(maskKeep->lhs->kind == Expr::Kind::Bin);
+    CHECK(maskKeep->lhs->binOp == BinOp::And);
+
+    // (x >>u k) & M -> x >>u k when M covers all 32-k result bits; the mask
+    // may carry extra high bits harmlessly. (x << k) & M dual.
+    auto shrRedundant = Expr::makeBin(BinOp::And,
+        Expr::makeBin(BinOp::Shr, x, Expr::makeImm(24)), Expr::makeImm(255));
+    CHECK(shrRedundant->kind == Expr::Kind::Bin);
+    CHECK(shrRedundant->binOp == BinOp::Shr);
+    CHECK(dc::sameExpr(shrRedundant->lhs, x));
+    CHECK(shrRedundant->rhs && shrRedundant->rhs->imm == 24);
+    auto shrRedundantWide = Expr::makeBin(BinOp::And,
+        Expr::makeBin(BinOp::Shr, x, Expr::makeImm(24)), Expr::makeImm(0xffff));
+    CHECK(shrRedundantWide->kind == Expr::Kind::Bin);
+    CHECK(shrRedundantWide->binOp == BinOp::Shr);
+    auto shlRedundant = Expr::makeBin(BinOp::And,
+        Expr::makeBin(BinOp::Shl, x, Expr::makeImm(8)), Expr::makeImm(-256));
+    CHECK(shlRedundant->kind == Expr::Kind::Bin);
+    CHECK(shlRedundant->binOp == BinOp::Shl);
+    CHECK(dc::sameExpr(shlRedundant->lhs, x));
+    // A mask narrower than the shift's reach must survive.
+    auto shrKeep = Expr::makeBin(BinOp::And,
+        Expr::makeBin(BinOp::Shr, x, Expr::makeImm(24)), Expr::makeImm(15));
+    CHECK(shrKeep->kind == Expr::Kind::Bin);
+    CHECK(shrKeep->binOp == BinOp::And);
+    auto shlKeep = Expr::makeBin(BinOp::And,
+        Expr::makeBin(BinOp::Shl, x, Expr::makeImm(8)), Expr::makeImm(0xff00));
+    CHECK(shlKeep->kind == Expr::Kind::Bin);
+    CHECK(shlKeep->binOp == BinOp::And);
+    // Arithmetic shift sign-extends into every bit — never redundant.
+    auto sarKeep = Expr::makeBin(BinOp::And,
+        Expr::makeBin(BinOp::Sar, x, Expr::makeImm(24)), Expr::makeImm(255));
+    CHECK(sarKeep->kind == Expr::Kind::Bin);
+    CHECK(sarKeep->binOp == BinOp::And);
+
+    // Unsigned comparison boundaries: x <u 0 is false, x >=u 0 is true,
+    // x <=u max is true, x >u max is false.
+    auto ltu0 = Expr::makeBin(BinOp::LtU, x, Expr::makeImm(0));
+    CHECK(ltu0->kind == Expr::Kind::Imm && ltu0->imm == 0);
+    auto geu0 = Expr::makeBin(BinOp::GeU, x, Expr::makeImm(0));
+    CHECK(geu0->kind == Expr::Kind::Imm && geu0->imm == 1);
+    auto leuMax = Expr::makeBin(BinOp::LeU, x, Expr::makeImm(-1));
+    CHECK(leuMax->kind == Expr::Kind::Imm && leuMax->imm == 1);
+    auto gtuMax = Expr::makeBin(BinOp::GtU, x, Expr::makeImm(-1));
+    CHECK(gtuMax->kind == Expr::Kind::Imm && gtuMax->imm == 0);
+
+    // Unsigned zero/max idioms: x <u 1 -> x == 0, x >u 0 -> x != 0,
+    // x <=u 0 -> x == 0, x >=u max -> x == max.
+    auto ltu1 = Expr::makeBin(BinOp::LtU, x, Expr::makeImm(1));
+    CHECK(ltu1->kind == Expr::Kind::Bin && ltu1->binOp == BinOp::Eq);
+    CHECK(ltu1->rhs && ltu1->rhs->imm == 0);
+    auto gtu0 = Expr::makeBin(BinOp::GtU, x, Expr::makeImm(0));
+    CHECK(gtu0->kind == Expr::Kind::Bin && gtu0->binOp == BinOp::Ne);
+    CHECK(gtu0->rhs && gtu0->rhs->imm == 0);
+    auto leu0 = Expr::makeBin(BinOp::LeU, x, Expr::makeImm(0));
+    CHECK(leu0->kind == Expr::Kind::Bin && leu0->binOp == BinOp::Eq);
+    auto geuMax = Expr::makeBin(BinOp::GeU, x, Expr::makeImm(-1));
+    CHECK(geuMax->kind == Expr::Kind::Bin && geuMax->binOp == BinOp::Eq);
+    CHECK(geuMax->rhs && geuMax->rhs->imm == -1);
+    // The GeU(x,1) -> GtU(x,0) canonicalization chains into != 0.
+    auto geu1 = Expr::makeBin(BinOp::GeU, x, Expr::makeImm(1));
+    CHECK(geu1->kind == Expr::Kind::Bin && geu1->binOp == BinOp::Ne);
+
+    // Signed extremes: x < INT32_MIN and x > INT32_MAX are false;
+    // x <= INT32_MAX and x >= INT32_MIN are true.
+    const int64_t min32 = -2147483647LL - 1;
+    const int64_t max32 = 2147483647LL;
+    auto ltMin = Expr::makeBin(BinOp::Lt, x, Expr::makeImm(min32));
+    CHECK(ltMin->kind == Expr::Kind::Imm && ltMin->imm == 0);
+    auto gtMax = Expr::makeBin(BinOp::Gt, x, Expr::makeImm(max32));
+    CHECK(gtMax->kind == Expr::Kind::Imm && gtMax->imm == 0);
+    auto leMax = Expr::makeBin(BinOp::Le, x, Expr::makeImm(max32));
+    CHECK(leMax->kind == Expr::Kind::Imm && leMax->imm == 1);
+    auto geMin = Expr::makeBin(BinOp::Ge, x, Expr::makeImm(min32));
+    CHECK(geMin->kind == Expr::Kind::Imm && geMin->imm == 1);
+
+    // (a < b) == 0 -> a >= b and (a < b) != 0 -> a < b in value position,
+    // with the zero on either side.
+    auto lt = Expr::makeBin(BinOp::Lt, x, Expr::makeImm(10));
+    auto eq0 = Expr::makeBin(BinOp::Eq, lt, Expr::makeImm(0));
+    CHECK(eq0->kind == Expr::Kind::Bin && eq0->binOp == BinOp::Ge);
+    auto lt2 = Expr::makeBin(BinOp::Lt, x, Expr::makeImm(10));
+    auto ne0 = Expr::makeBin(BinOp::Ne, Expr::makeImm(0), lt2);
+    CHECK(ne0->kind == Expr::Kind::Bin && ne0->binOp == BinOp::Lt);
+    // Non-comparison == 0 must not fold.
+    auto plainEq = Expr::makeBin(BinOp::Eq, x, Expr::makeImm(0));
+    CHECK(plainEq->kind == Expr::Kind::Bin && plainEq->binOp == BinOp::Eq);
+    // Unsigned comparisons invert to unsigned inverses.
+    auto ltu = Expr::makeBin(BinOp::LtU, x, Expr::makeImm(10));
+    auto eq0u = Expr::makeBin(BinOp::Eq, ltu, Expr::makeImm(0));
+    CHECK(eq0u->kind == Expr::Kind::Bin && eq0u->binOp == BinOp::GeU);
+
+    // !(a < b) -> a >= b at construction.
+    auto notLt = Expr::makeUn(dc::UnOp::LogNot,
+        Expr::makeBin(BinOp::Lt, x, Expr::makeImm(10)));
+    CHECK(notLt->kind == Expr::Kind::Bin && notLt->binOp == BinOp::Ge);
+    // !(x) on a non-comparison stays a logical not.
+    auto notX = Expr::makeUn(dc::UnOp::LogNot, x);
+    CHECK(notX->kind == Expr::Kind::Un && notX->unOp == dc::UnOp::LogNot);
+
+    // Neg-operand algebra: x + (-y) -> x - y, x - (-y) -> x + y,
+    // (-x) - y -> -(x + y), (-x) - (-y) -> y - x, -(a - b) -> b - a.
+    auto negX = Expr::makeUn(dc::UnOp::Neg, x);
+    auto negY = Expr::makeUn(dc::UnOp::Neg, y);
+    auto addNegExpr = Expr::makeBin(BinOp::Add, x, negY);
+    CHECK(addNegExpr->kind == Expr::Kind::Bin && addNegExpr->binOp == BinOp::Sub);
+    auto subNegExpr = Expr::makeBin(BinOp::Sub, x, negY);
+    CHECK(subNegExpr->kind == Expr::Kind::Bin && subNegExpr->binOp == BinOp::Add);
+    auto negSubExpr = Expr::makeBin(BinOp::Sub, negX, y);
+    CHECK(negSubExpr->kind == Expr::Kind::Un && negSubExpr->unOp == dc::UnOp::Neg);
+    CHECK(negSubExpr->lhs->kind == Expr::Kind::Bin &&
+          negSubExpr->lhs->binOp == BinOp::Add);
+    auto negNegSubExpr = Expr::makeBin(BinOp::Sub, negX, negY);
+    CHECK(negNegSubExpr->kind == Expr::Kind::Bin &&
+          negNegSubExpr->binOp == BinOp::Sub);
+    auto negAddExpr = Expr::makeBin(BinOp::Add, negX, negY);
+    CHECK(negAddExpr->kind == Expr::Kind::Un && negAddExpr->unOp == dc::UnOp::Neg);
+    auto negOfSubExpr = Expr::makeUn(dc::UnOp::Neg,
+        Expr::makeBin(BinOp::Sub, x, y));
+    CHECK(negOfSubExpr->kind == Expr::Kind::Bin && negOfSubExpr->binOp == BinOp::Sub);
+    CHECK(sameExpr(negOfSubExpr->lhs, y) && sameExpr(negOfSubExpr->rhs, x));
+
+    // Absorption: x | (x & y) -> x and x & (x | y) -> x, both operand
+    // orders; impure duplicated/dropped operands must block the fold.
+    auto orAbsorb = Expr::makeBin(BinOp::Or, x,
+        Expr::makeBin(BinOp::And, x, y));
+    CHECK(orAbsorb->kind == Expr::Kind::Reg);
+    auto orAbsorbMir = Expr::makeBin(BinOp::Or,
+        Expr::makeBin(BinOp::And, x, y), x);
+    CHECK(orAbsorbMir->kind == Expr::Kind::Reg);
+    auto andAbsorb = Expr::makeBin(BinOp::And, x,
+        Expr::makeBin(BinOp::Or, x, y));
+    CHECK(andAbsorb->kind == Expr::Kind::Reg);
+    auto andAbsorbMir = Expr::makeBin(BinOp::And,
+        Expr::makeBin(BinOp::Or, x, y), x);
+    CHECK(andAbsorbMir->kind == Expr::Kind::Reg);
+    // Impure dropped operand: x | (x & load) must keep the load.
+    auto impureY = Expr::makeLoad(Expr::makeReg(dc::rv::A2), 4, true);
+    auto orImpure = Expr::makeBin(BinOp::Or, x,
+        Expr::makeBin(BinOp::And, x, impureY));
+    CHECK(orImpure->kind == Expr::Kind::Bin && orImpure->binOp == BinOp::Or);
+    // Non-matching operand must not fold.
+    auto orNoMatch = Expr::makeBin(BinOp::Or, x,
+        Expr::makeBin(BinOp::And, y, Expr::makeReg(dc::rv::A2)));
+    CHECK(orNoMatch->kind == Expr::Kind::Bin && orNoMatch->binOp == BinOp::Or);
+}
+
+void testTailCallArgsKept() {
+    // Argument setup for a tail call must survive dead-assignment elimination.
+    dc::Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    dc::BasicBlock block;
+    block.id = 0;
+    block.start = 0x1000;
+    block.end = 0x100c;
+    block.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A0, dc::Expr::makeImm(5)));
+    block.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A1, dc::Expr::makeImm(7)));
+    block.term.kind = dc::TermKind::TailCall;
+    block.term.target = 0x2000;
+    block.term.argCount = 2;
+    fn.blocks.push_back(block);
+
+    dc::simplifyFunction(fn);
+    CHECK(fn.blocks[0].stmts.size() == 2);
+}
+
+void testPrepareCallsTrimsArgs() {
+    dc::Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    dc::BasicBlock block;
+    block.id = 0;
+    block.start = 0x1000;
+    block.end = 0x1010;
+    block.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A0, dc::Expr::makeImm(1)));
+    std::vector<dc::ExprPtr> args;
+    for (uint32_t r = dc::rv::A0; r <= dc::rv::A7; ++r) args.push_back(dc::Expr::makeReg(r));
+    block.stmts.push_back(dc::Stmt::makeCall(dc::Expr::makeImm(0x9000), args));
+    // Second call with no new argument setup: only a0 (the previous return value).
+    block.stmts.push_back(dc::Stmt::makeCall(dc::Expr::makeImm(0x9000), args));
+    block.term.kind = dc::TermKind::Return;
+    fn.blocks.push_back(block);
+
+    dc::ElfFile elf;  // empty: callee unknown, heuristic counts apply
+    dc::prepareCalls(fn, elf);
+    CHECK(fn.blocks[0].stmts[1].argCount == 1);
+    CHECK(fn.blocks[0].stmts[1].args.size() == 1);
+    CHECK(fn.blocks[0].stmts[2].argCount == 1);
+    CHECK(fn.blocks[0].stmts[2].args.size() == 1);
+}
+
+void testCallArgSetupSurvivesPropagation() {
+    // Propagation folds call arguments to constants; since the emitter prints
+    // the argument expressions, the assignments that produced them are dead
+    // and dead-assignment elimination removes them.
+    dc::Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    dc::BasicBlock block;
+    block.id = 0;
+    block.start = 0x1000;
+    block.end = 0x1010;
+    block.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A0, dc::Expr::makeImm(2)));
+    block.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A1, dc::Expr::makeImm(3)));
+    std::vector<dc::ExprPtr> args;
+    for (uint32_t r = dc::rv::A0; r <= dc::rv::A7; ++r) args.push_back(dc::Expr::makeReg(r));
+    auto call = dc::Stmt::makeCall(dc::Expr::makeImm(0x9000), args);
+    call.argCount = 2;
+    block.stmts.push_back(call);
+    block.term.kind = dc::TermKind::Return;
+    fn.blocks.push_back(block);
+
+    dc::simplifyFunction(fn);
+    CHECK(fn.blocks[0].stmts.size() == 1);
+    const auto& callStmt = fn.blocks[0].stmts[0];
+    CHECK(callStmt.kind == dc::StmtKind::Call);
+    CHECK(callStmt.args.size() >= 2);
+    CHECK(callStmt.args[0]->kind == dc::Expr::Kind::Imm && callStmt.args[0]->imm == 2);
+    CHECK(callStmt.args[1]->kind == dc::Expr::Kind::Imm && callStmt.args[1]->imm == 3);
+}
+
+void testDeadStoreSweep() {
+    // Memory-store DCE: a store whose bytes are fully overwritten by a later
+    // store in the same block, with no intervening memory read, call, or
+    // address-register redefinition, is dead. Final memory is unchanged.
+    const auto oneBlock = [](std::vector<dc::Stmt> stmts) {
+        dc::Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        dc::BasicBlock block;
+        block.id = 0;
+        block.start = 0x1000;
+        block.end = 0x1000 + 4 * static_cast<uint32_t>(stmts.size() + 1);
+        block.stmts = std::move(stmts);
+        block.term.kind = dc::TermKind::Return;
+        fn.blocks.push_back(block);
+        return fn;
+    };
+    const auto store = [](dc::ExprPtr addr, int64_t v, uint32_t width = 4) {
+        return dc::Stmt::makeStore(std::move(addr), dc::Expr::makeImm(v), width);
+    };
+    const auto countStores = [](const dc::Function& fn) {
+        size_t n = 0;
+        for (const auto& s : fn.blocks[0].stmts) {
+            if (s.kind == dc::StmtKind::Store) ++n;
+        }
+        return n;
+    };
+    const auto a0 = [] { return dc::Expr::makeReg(dc::rv::A0); };
+
+    // Overwritten store disappears; the covering store (value 222) survives.
+    {
+        auto fn = oneBlock({store(a0(), 111), store(a0(), 222)});
+        dc::simplifyFunction(fn);
+        CHECK(countStores(fn) == 1);
+        if (countStores(fn) == 1) {
+            const auto& s = fn.blocks[0].stmts[0];
+            CHECK(s.value && s.value->kind == dc::Expr::Kind::Imm && s.value->imm == 222);
+        }
+    }
+    // A wider store fully covers a narrower one at the same address.
+    {
+        auto fn = oneBlock({store(a0(), 111, 1), store(a0(), 222, 4)});
+        dc::simplifyFunction(fn);
+        CHECK(countStores(fn) == 1);
+    }
+    // A narrower store does NOT cover a wider one: bytes remain observable.
+    {
+        auto fn = oneBlock({store(a0(), 111, 4), store(a0(), 222, 1)});
+        dc::simplifyFunction(fn);
+        CHECK(countStores(fn) == 2);
+    }
+    // An intervening load observes the first store: both survive. The a0
+    // redefinition kills the forwarding fact, so the byte load cannot be
+    // replaced by the stored value and stays a genuine memory read.
+    {
+        auto fn = oneBlock({store(a0(), 111),
+                            dc::Stmt::makeAssign(dc::rv::A0, dc::Expr::makeBin(dc::BinOp::Add, a0(), dc::Expr::makeImm(1))),
+                            dc::Stmt::makeAssign(dc::rv::T1, dc::Expr::makeLoad(a0(), 1, true)),
+                            store(a0(), 222)});
+        dc::simplifyFunction(fn);
+        CHECK(countStores(fn) == 2);
+    }
+    // An intervening call may read memory: both survive.
+    {
+        auto call = dc::Stmt::makeCall(dc::Expr::makeImm(0x9000),
+                                       std::vector<dc::ExprPtr>{a0(), dc::Expr::makeReg(dc::rv::A1)});
+        call.argCount = 2;
+        auto fn = oneBlock({store(a0(), 111), call, store(a0(), 222)});
+        dc::simplifyFunction(fn);
+        CHECK(countStores(fn) == 2);
+    }
+    // The covering store's own value computation reads memory after the
+    // first write: the first store is observable and must survive. The a0
+    // redefinition kills the forwarding fact so the byte load stays a real
+    // memory read inside the covering store's value.
+    {
+        auto fn = oneBlock({store(a0(), 111),
+                            dc::Stmt::makeAssign(dc::rv::A0, dc::Expr::makeBin(dc::BinOp::Add, a0(), dc::Expr::makeImm(1))),
+                            dc::Stmt::makeStore(a0(), dc::Expr::makeLoad(a0(), 1, true), 4)});
+        dc::simplifyFunction(fn);
+        CHECK(countStores(fn) == 2);
+    }
+    // Address register redefined between the stores (self-referential def
+    // that propagation cannot inline): same expression, different address.
+    {
+        auto t0 = [] { return dc::Expr::makeReg(dc::rv::T0); };
+        auto fn = oneBlock({store(t0(), 111),
+                            dc::Stmt::makeAssign(dc::rv::T0, dc::Expr::makeBin(dc::BinOp::Add, t0(), dc::Expr::makeImm(1))),
+                            store(t0(), 222)});
+        dc::simplifyFunction(fn);
+        CHECK(countStores(fn) == 2);
+    }
+    // Different addresses: no overwrite relationship.
+    {
+        auto fn = oneBlock({store(a0(), 111), store(dc::Expr::makeReg(dc::rv::A1), 222)});
+        dc::simplifyFunction(fn);
+        CHECK(countStores(fn) == 2);
+    }
+    // Elimination cascades: the dead store's value setup (an impure def
+    // propagation cannot inline) becomes dead and is swept afterwards. An
+    // unrelated pure assignment between the stores does not block the sweep.
+    {
+        auto fn = oneBlock({dc::Stmt::makeAssign(dc::rv::T0, dc::Expr::makeLoad(dc::Expr::makeReg(dc::rv::A1), 4, true)),
+                            dc::Stmt::makeStore(a0(), dc::Expr::makeReg(dc::rv::T0), 4),
+                            dc::Stmt::makeAssign(dc::rv::T1, dc::Expr::makeBin(dc::BinOp::Add, a0(), dc::Expr::makeImm(5))),
+                            store(a0(), 222)});
+        dc::simplifyFunction(fn);
+        CHECK(countStores(fn) == 1);
+        CHECK(fn.blocks[0].stmts.size() == 1);
+    }
+}
+
+void testStoreLoadForwarding() {
+    // Store-to-load forwarding: a word load from an address with a preceding
+    // pure word store to the same address reads the stored value directly.
+    const auto oneBlock = [](std::vector<dc::Stmt> stmts) {
+        dc::Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        dc::BasicBlock block;
+        block.id = 0;
+        block.start = 0x1000;
+        block.end = 0x1000 + 4 * static_cast<uint32_t>(stmts.size() + 1);
+        block.stmts = std::move(stmts);
+        block.term.kind = dc::TermKind::Return;
+        fn.blocks.push_back(block);
+        return fn;
+    };
+    const auto a0 = [] { return dc::Expr::makeReg(dc::rv::A0); };
+    const auto a1 = [] { return dc::Expr::makeReg(dc::rv::A1); };
+    const auto load = [](dc::ExprPtr addr) { return dc::Expr::makeLoad(std::move(addr), 4, true); };
+    const auto store = [](dc::ExprPtr addr, dc::ExprPtr v) {
+        return dc::Stmt::makeStore(std::move(addr), std::move(v), 4);
+    };
+
+    // Loads land in a0 so the result is live at the return (dead assigns to
+    // scratch registers would be swept by DCE before we can inspect them).
+    // Return-value folding moves the final `a0 = expr` into term.retVal.
+    const auto loadIntoA0 = [&] { return dc::Stmt::makeAssign(dc::rv::A0, load(a0())); };
+    const auto retVal = [](const dc::Function& fn) -> const dc::Expr* {
+        if (fn.blocks[0].term.retVal) return fn.blocks[0].term.retVal.get();
+        return fn.blocks[0].stmts.empty() ? nullptr
+                                          : fn.blocks[0].stmts.back().value.get();
+    };
+
+    // Basic: *p = 7; a0 = *p  ->  return 7 (the load disappears).
+    {
+        auto fn = oneBlock({store(a0(), dc::Expr::makeImm(7)), loadIntoA0()});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = retVal(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Imm && v->imm == 7);
+    }
+    // Latest store wins: *p = 1; *p = 2; a0 = *p  ->  return 2.
+    {
+        auto fn = oneBlock({store(a0(), dc::Expr::makeImm(1)),
+                            store(a0(), dc::Expr::makeImm(2)),
+                            loadIntoA0()});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = retVal(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Imm && v->imm == 2);
+    }
+    // A call clobbers memory: the load must NOT be forwarded.
+    {
+        auto call = dc::Stmt::makeCall(dc::Expr::makeImm(0x9000),
+                                       std::vector<dc::ExprPtr>{a0(), a1()});
+        call.argCount = 2;
+        auto fn = oneBlock({store(a0(), dc::Expr::makeImm(7)), call, loadIntoA0()});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = retVal(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Load);
+    }
+    // Redefining a register the address reads invalidates the fact:
+    // *t0 = 7; t0 = t0 + 1; a0 = *t0 must stay a load.
+    {
+        auto t0 = [] { return dc::Expr::makeReg(dc::rv::T0); };
+        auto fn = oneBlock({store(t0(), dc::Expr::makeImm(7)),
+                            dc::Stmt::makeAssign(dc::rv::T0,
+                                                 dc::Expr::makeBin(dc::BinOp::Add, t0(), dc::Expr::makeImm(1))),
+                            dc::Stmt::makeAssign(dc::rv::A0, load(t0()))});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = retVal(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Load);
+    }
+    // Different address: no forwarding.
+    {
+        auto fn = oneBlock({store(a0(), dc::Expr::makeImm(7)),
+                            dc::Stmt::makeAssign(dc::rv::A0, load(a1()))});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = retVal(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Load);
+    }
+    // Impure stored value (it contains a load) is not forwarded:
+    // *p = *q + 1; a0 = *p keeps the load.
+    {
+        auto fn = oneBlock({store(a0(), dc::Expr::makeBin(dc::BinOp::Add, load(a1()), dc::Expr::makeImm(1))),
+                            loadIntoA0()});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = retVal(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Load);
+    }
+    // May-alias kill: *a0 = 7; *a1 = 9; a0 = *a0 — the a1 store can alias
+    // a0's fact (a0 == a1 at runtime), so the load must NOT forward 7.
+    {
+        auto fn = oneBlock({store(a0(), dc::Expr::makeImm(7)),
+                            store(a1(), dc::Expr::makeImm(9)),
+                            loadIntoA0()});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = retVal(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Load);
+    }
+    // Provably disjoint absolute addresses keep their facts:
+    // *(int*)0x2000 = 7; *(int*)0x3000 = 9; a0 = *(int*)0x2000 -> 7.
+    {
+        const auto immAddr = [](uint32_t a) { return dc::Expr::makeImm(a); };
+        auto fn = oneBlock({dc::Stmt::makeStore(immAddr(0x2000), dc::Expr::makeImm(7), 4),
+                            dc::Stmt::makeStore(immAddr(0x3000), dc::Expr::makeImm(9), 4),
+                            dc::Stmt::makeAssign(dc::rv::A0,
+                                dc::Expr::makeLoad(immAddr(0x2000), 4, true))});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = retVal(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Imm && v->imm == 7);
+    }
+    // Overlapping absolute addresses DO alias-kill: *(int*)0x2004 store
+    // must not leave the 0x2000 word fact forwarding a stale low half.
+    {
+        const auto immAddr = [](uint32_t a) { return dc::Expr::makeImm(a); };
+        auto fn = oneBlock({dc::Stmt::makeStore(immAddr(0x2000), dc::Expr::makeImm(7), 4),
+                            dc::Stmt::makeStore(immAddr(0x2002), dc::Expr::makeImm(9), 2),
+                            dc::Stmt::makeAssign(dc::rv::A0,
+                                dc::Expr::makeLoad(immAddr(0x2000), 4, true))});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = retVal(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Load);
+    }
+}
+
+void testNarrowStoreLoadForwarding() {
+    // Narrow store-to-load forwarding: a load narrower than (or equal to) the
+    // stored width observes the low bytes of the stored value, extended per
+    // the load's signedness. A wider load than the store must NOT forward.
+    const auto oneBlock = [](std::vector<dc::Stmt> stmts) {
+        dc::Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        dc::BasicBlock block;
+        block.id = 0;
+        block.start = 0x1000;
+        block.end = 0x1000 + 4 * static_cast<uint32_t>(stmts.size() + 1);
+        block.stmts = std::move(stmts);
+        block.term.kind = dc::TermKind::Return;
+        fn.blocks.push_back(block);
+        return fn;
+    };
+    const auto a0 = [] { return dc::Expr::makeReg(dc::rv::A0); };
+    const auto storeN = [](dc::ExprPtr addr, dc::ExprPtr v, uint32_t w) {
+        return dc::Stmt::makeStore(std::move(addr), std::move(v), w);
+    };
+    const auto loadN = [](dc::ExprPtr addr, uint32_t w, bool se) {
+        return dc::Stmt::makeAssign(dc::rv::A0, dc::Expr::makeLoad(std::move(addr), w, se));
+    };
+    const auto lastValue = [](const dc::Function& fn) -> const dc::Expr* {
+        if (fn.blocks[0].term.retVal) return fn.blocks[0].term.retVal.get();
+        const auto& s = fn.blocks[0].stmts.back();
+        return s.value.get();
+    };
+
+    // *p = 0x41 (byte); a0 = *(uint8_t*)p  ->  return 0x41 (folded)
+    {
+        auto fn = oneBlock({storeN(a0(), dc::Expr::makeImm(0x41), 1), loadN(a0(), 1, false)});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = lastValue(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Imm && v->imm == 0x41);
+    }
+    // *p = -1 (byte); a0 = *(int8_t*)p  ->  sign-extended -1
+    {
+        auto fn = oneBlock({storeN(a0(), dc::Expr::makeImm(-1), 1), loadN(a0(), 1, true)});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = lastValue(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Imm && v->imm == -1);
+    }
+    // *p = 0x12345678 (word); a0 = *(int16_t*)(p)  ->  sign-extended 0x5678
+    {
+        auto fn = oneBlock({storeN(a0(), dc::Expr::makeImm(0x12345678), 4), loadN(a0(), 2, true)});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = lastValue(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Imm && v->imm == 0x5678);
+    }
+    // *p = 0x12345678 (word); a0 = *(uint16_t*)(p)  ->  masked 0x5678
+    {
+        auto fn = oneBlock({storeN(a0(), dc::Expr::makeImm(0x12345678), 4), loadN(a0(), 2, false)});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = lastValue(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Imm && v->imm == 0x5678);
+    }
+    // A byte store does NOT cover a word load: stays a Load.
+    {
+        auto fn = oneBlock({storeN(a0(), dc::Expr::makeImm(0x41), 1), loadN(a0(), 4, true)});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = lastValue(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Load);
+    }
+    // Adjacent-but-different address (p + 1): no forwarding.
+    {
+        auto p1 = [&] { return dc::Expr::makeBin(dc::BinOp::Add, a0(), dc::Expr::makeImm(1)); };
+        auto fn = oneBlock({storeN(a0(), dc::Expr::makeImm(0x41), 1), loadN(p1(), 1, false)});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = lastValue(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Load);
+    }
+    // Overwriting store kills the earlier fact: byte 1 then byte 2 -> 2.
+    {
+        auto fn = oneBlock({storeN(a0(), dc::Expr::makeImm(1), 1),
+                            storeN(a0(), dc::Expr::makeImm(2), 1),
+                            loadN(a0(), 1, false)});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = lastValue(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Imm && v->imm == 2);
+    }
+}
+
+void testOffsetStoreLoadForwarding() {
+    // Offset store-to-load forwarding: facts are keyed on (root, byte
+    // offset) so a word store covers narrow loads at p+1/p+2/p+3, and an
+    // overlapping store splits surviving byte ranges instead of killing
+    // the whole fact.
+    const auto oneBlock = [](std::vector<dc::Stmt> stmts) {
+        dc::Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        dc::BasicBlock block;
+        block.id = 0;
+        block.start = 0x1000;
+        block.end = 0x1000 + 4 * static_cast<uint32_t>(stmts.size() + 1);
+        block.stmts = std::move(stmts);
+        block.term.kind = dc::TermKind::Return;
+        fn.blocks.push_back(block);
+        return fn;
+    };
+    const auto a0 = [] { return dc::Expr::makeReg(dc::rv::A0); };
+    const auto pOff = [&](int64_t off) {
+        return dc::Expr::makeBin(dc::BinOp::Add, a0(), dc::Expr::makeImm(off));
+    };
+    const auto storeN = [](dc::ExprPtr addr, dc::ExprPtr v, uint32_t w) {
+        return dc::Stmt::makeStore(std::move(addr), std::move(v), w);
+    };
+    const auto loadN = [](dc::ExprPtr addr, uint32_t w, bool se) {
+        return dc::Stmt::makeAssign(dc::rv::A0, dc::Expr::makeLoad(std::move(addr), w, se));
+    };
+    const auto lastValue = [](const dc::Function& fn) -> const dc::Expr* {
+        if (fn.blocks[0].term.retVal) return fn.blocks[0].term.retVal.get();
+        return fn.blocks[0].stmts.back().value.get();
+    };
+
+    // *p = 0xAABBCCDD (word, little-endian bytes DD CC BB AA);
+    // a0 = *(int16_t*)(p + 2)  ->  bytes BB AA = 0xAABB sign-extended.
+    {
+        auto fn = oneBlock({storeN(a0(), dc::Expr::makeImm(0xAABBCCDD), 4),
+                            loadN(pOff(2), 2, true)});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = lastValue(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Imm && v->imm == (int64_t)(int32_t)0xFFFFAABB);
+    }
+    // a0 = *(uint8_t*)(p + 3)  ->  top byte 0xAA.
+    {
+        auto fn = oneBlock({storeN(a0(), dc::Expr::makeImm(0xAABBCCDD), 4),
+                            loadN(pOff(3), 1, false)});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = lastValue(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Imm && v->imm == 0xAA);
+    }
+    // Overwrite the middle byte: *p = V (word); *(p + 2) = W (byte).
+    // The prefix [p, p+2) survives -> a0 = *(uint16_t*)p yields V's low half.
+    {
+        auto fn = oneBlock({storeN(a0(), dc::Expr::makeImm(0xAABBCCDD), 4),
+                            storeN(pOff(2), dc::Expr::makeImm(0x55), 1),
+                            loadN(a0(), 2, false)});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = lastValue(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Imm && v->imm == 0xCCDD);
+    }
+    // The suffix [p+3, p+4) also survives -> a0 = *(uint8_t*)(p + 3) = 0xAA.
+    {
+        auto fn = oneBlock({storeN(a0(), dc::Expr::makeImm(0xAABBCCDD), 4),
+                            storeN(pOff(2), dc::Expr::makeImm(0x55), 1),
+                            loadN(pOff(3), 1, false)});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = lastValue(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Imm && v->imm == 0xAA);
+    }
+    // The overwritten byte itself forwards the NEW value: *(p + 2) = 0x55.
+    {
+        auto fn = oneBlock({storeN(a0(), dc::Expr::makeImm(0xAABBCCDD), 4),
+                            storeN(pOff(2), dc::Expr::makeImm(0x55), 1),
+                            loadN(pOff(2), 1, false)});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = lastValue(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Imm && v->imm == 0x55);
+    }
+    // Two adjacent byte stores concatenate into a word load:
+    // *(uint8_t*)p = 1; *(uint8_t*)(p + 1) = 2; a0 = *(uint16_t*)p -> 0x0201.
+    {
+        auto fn = oneBlock({storeN(a0(), dc::Expr::makeImm(1), 1),
+                            storeN(pOff(1), dc::Expr::makeImm(2), 1),
+                            loadN(a0(), 2, false)});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = lastValue(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Imm && v->imm == 0x0201);
+    }
+    // A word load tiled by two halfword stores: low half from p, high half
+    // from p+2 -> (2 << 16) | 1.
+    {
+        auto fn = oneBlock({storeN(a0(), dc::Expr::makeImm(1), 2),
+                            storeN(pOff(2), dc::Expr::makeImm(2), 2),
+                            loadN(a0(), 4, false)});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = lastValue(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Imm && v->imm == 0x00020001);
+    }
+    // Load spanning a gap between two facts: p byte + p+2 byte, load w2 at p+1
+    // covers p+1 (unknown) and p+2 -> not fully tiled, stays a Load.
+    {
+        auto fn = oneBlock({storeN(a0(), dc::Expr::makeImm(1), 1),
+                            storeN(pOff(2), dc::Expr::makeImm(2), 1),
+                            loadN(pOff(1), 2, false)});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = lastValue(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Load);
+    }
+    // Concat respects signedness: two bytes 0xFF,0xFF as int16_t -> -1.
+    {
+        auto fn = oneBlock({storeN(a0(), dc::Expr::makeImm(0xFF), 1),
+                            storeN(pOff(1), dc::Expr::makeImm(0xFF), 1),
+                            loadN(a0(), 2, true)});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = lastValue(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Imm && v->imm == -1);
+    }
+    // Negative offset: store through p - 4, load through p - 4 forwards.
+    {
+        const auto pm4 = [&] {
+            return dc::Expr::makeBin(dc::BinOp::Sub, a0(), dc::Expr::makeImm(4));
+        };
+        auto fn = oneBlock({storeN(pm4(), dc::Expr::makeImm(0x1234), 4),
+                            loadN(pm4(), 4, true)});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = lastValue(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Imm && v->imm == 0x1234);
+    }
+    // Commutative forms agree: store through 4 + p, load through p + 4.
+    {
+        const auto c4p = [&] {
+            return dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeImm(4), a0());
+        };
+        auto fn = oneBlock({storeN(c4p(), dc::Expr::makeImm(0xBEEF), 4),
+                            loadN(pOff(4), 4, true)});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = lastValue(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Imm && v->imm == 0xBEEF);
+    }
+}
+
+void testCrossBlockStoreLoadForwarding() {
+    // Cross-block store-to-load forwarding: a store in a dominating block
+    // reaches a load in a dominated successor when every predecessor agrees.
+    using namespace dc;
+    const auto p0 = [] { return Expr::makeReg(rv::A0); };
+
+    // Diamond: entry stores *p = 7 unconditionally, both arms join at b3
+    // which loads *p. The load must be forwarded to 7.
+    {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x100c;
+        b0.stmts.push_back(Stmt::makeStore(p0(), Expr::makeImm(7), 4));
+        b0.term.kind = TermKind::CondJump;
+        b0.term.cond = Expr::makeReg(rv::A1);
+        b0.term.target = 0x100c; b0.term.fallthrough = 0x1008;
+        b0.succ = {1, 2};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x1008; b1.end = 0x100c;
+        b1.term.kind = TermKind::Jump; b1.term.target = 0x1014; b1.succ = {3};
+        BasicBlock b2;
+        b2.id = 2; b2.start = 0x100c; b2.end = 0x1010;
+        b2.term.kind = TermKind::Jump; b2.term.target = 0x1014; b2.succ = {3};
+        BasicBlock b3;
+        b3.id = 3; b3.start = 0x1014; b3.end = 0x1018;
+        b3.stmts.push_back(Stmt::makeAssign(rv::A0,
+            Expr::makeLoad(p0(), 4, true)));
+        b3.term.kind = TermKind::Return;
+        fn.blocks = {b0, b1, b2, b3};
+        simplifyFunction(fn);
+        const dc::Expr* v = fn.blocks[3].term.retVal ? fn.blocks[3].term.retVal.get()
+            : (fn.blocks[3].stmts.empty() ? nullptr : fn.blocks[3].stmts.back().value.get());
+        CHECK(v && v->kind == Expr::Kind::Imm && v->imm == 7);
+    }
+    // Same shape but the store lives in only ONE arm: the join's predecessors
+    // disagree, so the load must stay a Load.
+    {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        b0.term.kind = TermKind::CondJump;
+        b0.term.cond = Expr::makeReg(rv::A1);
+        b0.term.target = 0x1008; b0.term.fallthrough = 0x100c;
+        b0.succ = {1, 2};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x1008; b1.end = 0x100c;
+        b1.stmts.push_back(Stmt::makeStore(p0(), Expr::makeImm(7), 4));
+        b1.term.kind = TermKind::Jump; b1.term.target = 0x1014; b1.succ = {3};
+        BasicBlock b2;
+        b2.id = 2; b2.start = 0x100c; b2.end = 0x1010;
+        b2.term.kind = TermKind::Jump; b2.term.target = 0x1014; b2.succ = {3};
+        BasicBlock b3;
+        b3.id = 3; b3.start = 0x1014; b3.end = 0x1018;
+        b3.stmts.push_back(Stmt::makeAssign(rv::A0,
+            Expr::makeLoad(p0(), 4, true)));
+        b3.term.kind = TermKind::Return;
+        fn.blocks = {b0, b1, b2, b3};
+        simplifyFunction(fn);
+        const dc::Expr* v = fn.blocks[3].term.retVal ? fn.blocks[3].term.retVal.get()
+            : (fn.blocks[3].stmts.empty() ? nullptr : fn.blocks[3].stmts.back().value.get());
+        CHECK(v && v->kind == Expr::Kind::Load);
+    }
+    // Two predecessors store DIFFERENT values: the meet must not forward.
+    {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        b0.term.kind = TermKind::CondJump;
+        b0.term.cond = Expr::makeReg(rv::A1);
+        b0.term.target = 0x1008; b0.term.fallthrough = 0x100c;
+        b0.succ = {1, 2};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x1008; b1.end = 0x100c;
+        b1.stmts.push_back(Stmt::makeStore(p0(), Expr::makeImm(7), 4));
+        b1.term.kind = TermKind::Jump; b1.term.target = 0x1014; b1.succ = {3};
+        BasicBlock b2;
+        b2.id = 2; b2.start = 0x100c; b2.end = 0x1010;
+        b2.stmts.push_back(Stmt::makeStore(p0(), Expr::makeImm(9), 4));
+        b2.term.kind = TermKind::Jump; b2.term.target = 0x1014; b2.succ = {3};
+        BasicBlock b3;
+        b3.id = 3; b3.start = 0x1014; b3.end = 0x1018;
+        b3.stmts.push_back(Stmt::makeAssign(rv::A0,
+            Expr::makeLoad(p0(), 4, true)));
+        b3.term.kind = TermKind::Return;
+        fn.blocks = {b0, b1, b2, b3};
+        simplifyFunction(fn);
+        const dc::Expr* v = fn.blocks[3].term.retVal ? fn.blocks[3].term.retVal.get()
+            : (fn.blocks[3].stmts.empty() ? nullptr : fn.blocks[3].stmts.back().value.get());
+        CHECK(v && v->kind == Expr::Kind::Load);
+    }
+    // Two predecessors store the SAME value: facts agree, forward.
+    {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        b0.term.kind = TermKind::CondJump;
+        b0.term.cond = Expr::makeReg(rv::A1);
+        b0.term.target = 0x1008; b0.term.fallthrough = 0x100c;
+        b0.succ = {1, 2};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x1008; b1.end = 0x100c;
+        b1.stmts.push_back(Stmt::makeStore(p0(), Expr::makeImm(7), 4));
+        b1.term.kind = TermKind::Jump; b1.term.target = 0x1014; b1.succ = {3};
+        BasicBlock b2;
+        b2.id = 2; b2.start = 0x100c; b2.end = 0x1010;
+        b2.stmts.push_back(Stmt::makeStore(p0(), Expr::makeImm(7), 4));
+        b2.term.kind = TermKind::Jump; b2.term.target = 0x1014; b2.succ = {3};
+        BasicBlock b3;
+        b3.id = 3; b3.start = 0x1014; b3.end = 0x1018;
+        b3.stmts.push_back(Stmt::makeAssign(rv::A0,
+            Expr::makeLoad(p0(), 4, true)));
+        b3.term.kind = TermKind::Return;
+        fn.blocks = {b0, b1, b2, b3};
+        simplifyFunction(fn);
+        const dc::Expr* v = fn.blocks[3].term.retVal ? fn.blocks[3].term.retVal.get()
+            : (fn.blocks[3].stmts.empty() ? nullptr : fn.blocks[3].stmts.back().value.get());
+        CHECK(v && v->kind == Expr::Kind::Imm && v->imm == 7);
+    }
+}
+
+void testAbiReadWriteModels() {
+    // Shared ABI-complete read/write models (ir.cpp): every pass that
+    // enumerates register reads or defs must see implicit ABI semantics —
+    // syscall a0..a7 reads, uncovered/null call arg slots, full call and
+    // syscall clobber sets, and terminator implicit reads.
+    using namespace dc;
+    const auto has = [](const std::unordered_set<uint32_t>& s, uint32_t r) {
+        return s.count(r) != 0;
+    };
+
+    // Syscall reads a0..a7 even with no expression operands.
+    {
+        Stmt sc = Stmt::makeSyscall(0);  // ecall reads a0..a7
+        std::unordered_set<uint32_t> r;
+        collectStmtReadsAll(sc, r);
+        for (uint32_t i = rv::A0; i <= rv::A7; ++i) CHECK(has(r, i));
+        CHECK(!has(r, rv::T0));
+    }
+    // Call argCount=3 with one arg expr: a1/a2 read implicitly.
+    {
+        auto call = Stmt::makeCall(Expr::makeImm(0x900),
+                                   {Expr::makeReg(rv::A0)});
+        call.argCount = 3;
+        std::unordered_set<uint32_t> r;
+        collectStmtReadsAll(call, r);
+        CHECK(has(r, rv::A0));   // explicit arg expr
+        CHECK(has(r, rv::A1));   // uncovered slot
+        CHECK(has(r, rv::A2));   // uncovered slot
+        CHECK(!has(r, rv::A3));
+    }
+    // Call with a null arg expr inside the covered range reads that slot.
+    {
+        auto call = Stmt::makeCall(Expr::makeImm(0x900),
+                                   {Expr::makeReg(rv::A0), nullptr});
+        call.argCount = 2;
+        std::unordered_set<uint32_t> r;
+        collectStmtReadsAll(call, r);
+        CHECK(has(r, rv::A1));
+    }
+    // collectStmtDefs: Call clobbers ALL caller-saved regs (incl. t0),
+    // Syscall clobbers a0..a7 + t0..t6 but not s-regs.
+    {
+        auto call = Stmt::makeCall(Expr::makeImm(0x900), {});
+        std::unordered_set<uint32_t> d;
+        collectStmtDefs(call, d);
+        CHECK(has(d, rv::T0));
+        CHECK(has(d, rv::RA));
+        CHECK(!has(d, rv::S0));
+        auto sc = Stmt::makeSyscall(0);  // ecall
+        d.clear();
+        collectStmtDefs(sc, d);
+        CHECK(has(d, rv::A7));
+        CHECK(has(d, rv::T6));
+        CHECK(!has(d, rv::S0));
+        CHECK(!has(d, rv::RA));
+        // Privileged pseudo-syscalls (mret/sret/uret/wfi/sfence/fence.i,
+        // numbers 2-7) preserve every register — no defs at all.
+        auto ps = Stmt::makeSyscall(kScWfi);
+        d.clear();
+        collectStmtDefs(ps, d);
+        CHECK(d.empty());
+        std::unordered_set<uint32_t> pr;
+        collectStmtReadsAll(ps, pr);
+        CHECK(pr.empty());
+    }
+    // Terminator implicit reads: bare return reads a0; a function-leaving
+    // CondJump reads a0..a7 (unknown arity); an internal CondJump does not.
+    {
+        Terminator t;
+        t.kind = TermKind::Return;
+        std::unordered_set<uint32_t> r;
+        collectTermReadsAll(t, r, false);
+        CHECK(has(r, rv::A0));
+        CHECK(!has(r, rv::A1));
+
+        t = Terminator{};
+        t.kind = TermKind::CondJump;
+        t.target = 0x2000; t.fallthrough = 0x3000;  // neither is a block start
+        t.argCount = -1;
+        r.clear();
+        collectTermReadsAll(t, r, true);
+        for (uint32_t i = rv::A0; i <= rv::A7; ++i) CHECK(has(r, i));
+        r.clear();
+        collectTermReadsAll(t, r, false);  // internal: no implicit reads
+        CHECK(r.empty());
+
+        t = Terminator{};
+        t.kind = TermKind::TailCall;
+        t.argCount = 2;  // known arity: only a0..a1
+        r.clear();
+        collectTermReadsAll(t, r, false);
+        CHECK(has(r, rv::A0) && has(r, rv::A1));
+        CHECK(!has(r, rv::A2));
+    }
+}
+
+void testInferRegTypes() {
+    // Per-register type recovery: narrow loads recover narrow types, an
+    // unsigned-only definition recovers uint32_t, and a register used only as
+    // a whole-word load/store address recovers a pointer type.
+    using namespace dc;
+    const auto oneBlock = [](std::string name, std::vector<Stmt> stmts) {
+        Function fn;
+        fn.name = std::move(name);
+        fn.address = 0x1000;
+        fn.blocks.push_back(BasicBlock{});
+        fn.blocks[0].id = 0;
+        fn.blocks[0].start = 0x1000;
+        fn.blocks[0].end = 0x1000 + 4 * static_cast<uint32_t>(stmts.size() + 1);
+        fn.blocks[0].stmts = std::move(stmts);
+        fn.blocks[0].term.kind = TermKind::Return;
+        return fn;
+    };
+
+    // int8_t local from lb; uint8_t local from lbu.
+    {
+        auto fn = oneBlock("f", {
+            Stmt::makeAssign(rv::T0, Expr::makeLoad(Expr::makeReg(rv::A1), 1, true)),
+            Stmt::makeAssign(rv::T1, Expr::makeLoad(Expr::makeReg(rv::A1), 1, false)),
+            Stmt::makeAssign(rv::A0,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0), Expr::makeReg(rv::T1))),
+        });
+        const auto types = inferRegTypes(fn);
+        auto it0 = types.find(rv::T0), it1 = types.find(rv::T1);
+        CHECK(it0 != types.end() && it0->second == "int8_t");
+        CHECK(it1 != types.end() && it1->second == "uint8_t");
+        // a1 is only ever a byte load address -> byte pointer.
+        auto itP = types.find(rv::A1);
+        CHECK(itP != types.end() && itP->second == "uint8_t *");
+    }
+    // Mixed-width address uses stay int32_t * (byte offsets need casts).
+    {
+        auto fn = oneBlock("f", {
+            Stmt::makeAssign(rv::T0, Expr::makeLoad(Expr::makeReg(rv::A1), 1, false)),
+            Stmt::makeAssign(rv::T1, Expr::makeLoad(Expr::makeReg(rv::A1), 4, true)),
+            Stmt::makeAssign(rv::A0,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0), Expr::makeReg(rv::T1))),
+        });
+        const auto types = inferRegTypes(fn);
+        auto itP = types.find(rv::A1);
+        CHECK(itP != types.end() && itP->second == "int32_t *");
+    }
+    // All-halfword address uses recover uint16_t *; element-aligned offsets
+    // print as halfword indexing.
+    {
+        auto fn = oneBlock("f", {
+            Stmt::makeStore(
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A1), Expr::makeImm(2)),
+                Expr::makeReg(rv::A0), 2),
+            Stmt::makeAssign(rv::A0, Expr::makeLoad(
+                Expr::makeReg(rv::A1), 2, false)),
+        });
+        const auto types = inferRegTypes(fn);
+        auto itP = types.find(rv::A1);
+        CHECK(itP != types.end() && itP->second == "uint16_t *");
+        dc::ElfFile emptyElf;
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("uint16_t * a1") != std::string::npos);
+        CHECK(out.find("a1[1]") != std::string::npos);
+    }
+    // divu-only definition recovers uint32_t.
+    {
+        auto fn = oneBlock("f", {
+            Stmt::makeAssign(rv::A0,
+                Expr::makeBin(BinOp::DivU, Expr::makeReg(rv::A0), Expr::makeReg(rv::A1))),
+        });
+        const auto types = inferRegTypes(fn);
+        auto it = types.find(rv::A0);
+        CHECK(it != types.end() && it->second == "uint32_t");
+    }
+    // Signed-sensitive use demotes uint32_t to int32_t: a0 = divu then a signed compare.
+    {
+        auto fn = oneBlock("f", {
+            Stmt::makeAssign(rv::T0,
+                Expr::makeBin(BinOp::DivU, Expr::makeReg(rv::A0), Expr::makeReg(rv::A1))),
+        });
+        fn.blocks[0].term.kind = TermKind::CondJump;
+        fn.blocks[0].term.cond = Expr::makeBin(BinOp::Lt,
+            Expr::makeReg(rv::T0), Expr::makeImm(0));
+        const auto types = inferRegTypes(fn);
+        auto it = types.find(rv::T0);
+        CHECK(it != types.end() && it->second == "int32_t");
+    }
+    // Constant-offset address: *(p + 4) still makes p a pointer.
+    {
+        auto fn = oneBlock("f", {
+            Stmt::makeAssign(rv::T0, Expr::makeLoad(
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A1), Expr::makeImm(4)),
+                4, true)),
+        });
+        const auto types = inferRegTypes(fn);
+        auto it = types.find(rv::A1);
+        CHECK(it != types.end() && it->second == "int32_t *");
+    }
+    // Scaled-index address: p + (i << 2) -> p pointer, i stays int32_t.
+    {
+        auto fn = oneBlock("f", {
+            Stmt::makeAssign(rv::T0, Expr::makeLoad(
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A1),
+                    Expr::makeBin(BinOp::Shl, Expr::makeReg(rv::A2), Expr::makeImm(2))),
+                4, true)),
+        });
+        const auto types = inferRegTypes(fn);
+        auto itP = types.find(rv::A1), itI = types.find(rv::A2);
+        CHECK(itP != types.end() && itP->second == "int32_t *");
+        CHECK(itI != types.end() && itI->second == "int32_t");
+    }
+    // Two bare registers added: p + q is not a clean offset -> neither is a
+    // pointer (the emitter could not render it as byte arithmetic).
+    {
+        auto fn = oneBlock("f", {
+            Stmt::makeAssign(rv::T0, Expr::makeLoad(
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A1), Expr::makeReg(rv::A2)),
+                4, true)),
+        });
+        const auto types = inferRegTypes(fn);
+        auto itP = types.find(rv::A1), itQ = types.find(rv::A2);
+        CHECK(itP != types.end() && itP->second == "int32_t");
+        CHECK(itQ != types.end() && itQ->second == "int32_t");
+    }
+    // The same bare-register sum at byte width is the `p[i]` idiom for
+    // char pointers: the left operand is the base, the right a byte-offset
+    // index that stays scalar.
+    {
+        auto fn = oneBlock("f", {
+            Stmt::makeAssign(rv::T0, Expr::makeLoad(
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A1), Expr::makeReg(rv::A2)),
+                1, false)),
+        });
+        const auto types = inferRegTypes(fn);
+        auto itP = types.find(rv::A1), itI = types.find(rv::A2);
+        CHECK(itP != types.end() && itP->second == "uint8_t *");
+        CHECK(itI != types.end() && itI->second == "int32_t");
+    }
+    // An unrenderable node inside the address (a nested load) makes the
+    // whole address unclean: the base register stays int32_t.
+    {
+        auto fn = oneBlock("f", {
+            Stmt::makeAssign(rv::T0, Expr::makeLoad(
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A1),
+                    Expr::makeLoad(Expr::makeReg(rv::A2), 4, true)),
+                4, true)),
+        });
+        const auto types = inferRegTypes(fn);
+        auto it = types.find(rv::A1);
+        CHECK(it != types.end() && it->second == "int32_t");
+    }
+    // Store addresses count too: *(p - 8) = v keeps p a pointer.
+    {
+        auto fn = oneBlock("f", {
+            Stmt::makeStore(
+                Expr::makeBin(BinOp::Sub, Expr::makeReg(rv::A1), Expr::makeImm(8)),
+                Expr::makeImm(1), 4),
+        });
+        const auto types = inferRegTypes(fn);
+        auto it = types.find(rv::A1);
+        CHECK(it != types.end() && it->second == "int32_t *");
+    }
+    // Interprocedural return types: a0 after a direct call takes the callee's
+    // recovered return type; unknown callees and mixed wide defs stay i32.
+    {
+        const auto callFn = [&]() {
+            return oneBlock("f", {
+                Stmt::makeCall(Expr::makeImm(0x9000), {}),
+            });
+        };
+        std::unordered_map<uint32_t, std::string> rets;
+        rets[0x9000] = "uint32_t";
+        auto types = inferRegTypes(callFn(), &rets);
+        CHECK(types.at(rv::A0) == "uint32_t");
+        rets[0x9000] = "uint8_t";
+        types = inferRegTypes(callFn(), &rets);
+        CHECK(types.at(rv::A0) == "uint8_t");
+        // No map / unknown target: conservative int32_t.
+        types = inferRegTypes(callFn());
+        CHECK(types.at(rv::A0) == "int32_t");
+        rets[0x9000] = "int32_t";
+        types = inferRegTypes(callFn(), &rets);
+        CHECK(types.at(rv::A0) == "int32_t");
+        // A wide assign def joins with the call result -> int32_t.
+        auto mixed = oneBlock("f", {
+            Stmt::makeCall(Expr::makeImm(0x9000), {}),
+            Stmt::makeAssign(rv::A0,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeImm(1))),
+        });
+        rets[0x9000] = "uint32_t";
+        types = inferRegTypes(mixed, &rets);
+        CHECK(types.at(rv::A0) == "int32_t");
+    }
+    // Interprocedural argument types: a bare-Reg argument to a callee whose
+    // param recovered uint32_t pulls U32 back onto the source register;
+    // signed-sensitive uses still demote it, and non-uint32_t params do not.
+    {
+        const auto passthrough = [&]() {
+            return oneBlock("f", {
+                Stmt::makeCall(Expr::makeImm(0x9000),
+                               {Expr::makeReg(rv::A0), Expr::makeReg(rv::A1)}),
+            });
+        };
+        std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>> params;
+        params[0x9000] = {{rv::A0, "uint32_t"}, {rv::A1, "int32_t"}};
+        auto types = inferRegTypes(passthrough(), nullptr, &params);
+        CHECK(types.at(rv::A0) == "uint32_t");
+        CHECK(types.at(rv::A1) == "int32_t");
+        // A signed-sensitive use of the same register demotes the feedback.
+        auto signedUse = oneBlock("f", {
+            Stmt::makeCall(Expr::makeImm(0x9000), {Expr::makeReg(rv::A0)}),
+            Stmt::makeAssign(rv::T0,
+                Expr::makeBin(BinOp::Lt,
+                    Expr::makeReg(rv::A0), Expr::makeImm(3))),
+        });
+        types = inferRegTypes(signedUse, nullptr, &params);
+        CHECK(types.at(rv::A0) == "int32_t");
+        // No map / non-uint32_t callee param: conservative int32_t.
+        types = inferRegTypes(passthrough());
+        CHECK(types.at(rv::A0) == "int32_t");
+        params[0x9000][rv::A0] = "int32_t *";
+        types = inferRegTypes(passthrough(), nullptr, &params);
+        CHECK(types.at(rv::A0) == "int32_t");
+    }
+    // Tail-call argument feedback: implicit ABI args (empty tailArgs) read
+    // Reg(A0+i) at position i, so the callee's uint32_t param flows back the
+    // same way — for TailCall terminators and leaving CondJumps alike.
+    {
+        std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>> params;
+        params[0x9000] = {{rv::A0, "uint32_t"}, {rv::A1, "int32_t"}};
+        const auto tailFn = [&](TermKind kind) {
+            Function fn;
+            fn.name = "f"; fn.address = 0x1000;
+            fn.blocks.push_back(BasicBlock{});
+            fn.blocks[0].id = 0;
+            fn.blocks[0].start = 0x1000;
+            fn.blocks[0].end = 0x1004;
+            fn.blocks[0].term.kind = kind;
+            fn.blocks[0].term.target = 0x9000;
+            fn.blocks[0].term.argCount = 2;
+            return fn;
+        };
+        auto types = inferRegTypes(tailFn(TermKind::TailCall), nullptr, &params);
+        CHECK(types.at(rv::A0) == "uint32_t");
+        CHECK(types.at(rv::A0 + 1) == "int32_t");
+        types = inferRegTypes(tailFn(TermKind::CondJump), nullptr, &params);
+        CHECK(types.at(rv::A0) == "uint32_t");
+        // An internal CondJump (target is a block start, argCount unset) is
+        // a normal branch, not a tail call — no feedback.
+        auto internal = tailFn(TermKind::CondJump);
+        internal.blocks[0].term.target = 0x1000;
+        internal.blocks[0].term.argCount = -1;
+        internal.blocks.push_back(BasicBlock{});
+        internal.blocks[1].id = 1;
+        internal.blocks[1].start = 0x1000;
+        internal.blocks[1].end = 0x1004;
+        types = inferRegTypes(internal, nullptr, &params);
+        CHECK(types.at(rv::A0) == "int32_t");
+    }
+}
+
+void testDeadCallResults() {
+    dc::ElfFile emptyElf;
+    const auto callStmt = [] {
+        std::vector<dc::ExprPtr> args;
+        for (uint32_t r = dc::rv::A0; r <= dc::rv::A7; ++r) args.push_back(dc::Expr::makeReg(r));
+        return dc::Stmt::makeCall(dc::Expr::makeImm(0x9000), args);
+    };
+    const auto baseFn = [] {
+        dc::Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        return fn;
+    };
+
+    // Result overwritten before any read: emit a bare call, not `a0 = ...`.
+    {
+        auto fn = baseFn();
+        dc::BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1010;
+        b.stmts.push_back(callStmt());
+        b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A0, dc::Expr::makeImm(5)));
+        b.term.kind = dc::TermKind::Return;
+        fn.blocks.push_back(b);
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("a0 = sub_9000") == std::string::npos);
+        CHECK(out.find("sub_9000(") != std::string::npos);
+    }
+    // Result returned: the assignment must stay.
+    {
+        auto fn = baseFn();
+        dc::BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1008;
+        b.stmts.push_back(callStmt());
+        b.term.kind = dc::TermKind::Return;
+        fn.blocks.push_back(b);
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("a0 = sub_9000") != std::string::npos);
+    }
+    // Result read in a successor block: the assignment must stay.
+    {
+        auto fn = baseFn();
+        dc::BasicBlock b0;
+        b0.id = 0;
+        b0.start = 0x1000;
+        b0.end = 0x1004;
+        b0.stmts.push_back(callStmt());
+        b0.term.kind = dc::TermKind::Jump;
+        b0.term.target = 0x1010;
+        b0.succ = {1};
+        dc::BasicBlock b1;
+        b1.id = 1;
+        b1.start = 0x1010;
+        b1.end = 0x1018;
+        b1.stmts.push_back(dc::Stmt::makeAssign(
+            dc::rv::A0, dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(dc::rv::A0),
+                                          dc::Expr::makeImm(1))));
+        b1.term.kind = dc::TermKind::Return;
+        fn.blocks = {b0, b1};
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("a0 = sub_9000") != std::string::npos);
+    }
+    // Loop whose body overwrites a0 every iteration and never reads it:
+    // liveness must reach the fixpoint over the backedge and mark it dead.
+    {
+        auto fn = baseFn();
+        dc::BasicBlock b0;
+        b0.id = 0;
+        b0.start = 0x1000;
+        b0.end = 0x1004;
+        b0.stmts.push_back(callStmt());
+        b0.term.kind = dc::TermKind::Jump;
+        b0.term.target = 0x1010;
+        b0.succ = {1};
+        dc::BasicBlock b1;
+        b1.id = 1;
+        b1.start = 0x1010;
+        b1.end = 0x1018;
+        b1.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A0, dc::Expr::makeImm(5)));
+        b1.term.kind = dc::TermKind::Jump;
+        b1.term.target = 0x1000;
+        b1.succ = {0};
+        fn.blocks = {b0, b1};
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("a0 = sub_9000") == std::string::npos);
+        CHECK(out.find("sub_9000(") != std::string::npos);
+    }
+    // First call's result is consumed before the second call: both stay.
+    // (An explicit read is used because the known-arity cache flattens the
+    // heuristic counts of unknown callees to the first call site's count.)
+    {
+        auto fn = baseFn();
+        dc::BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1010;
+        b.stmts.push_back(callStmt());
+        b.stmts.push_back(dc::Stmt::makeAssign(
+            dc::rv::A0, dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(dc::rv::A0),
+                                          dc::Expr::makeImm(1))));
+        b.stmts.push_back(callStmt());
+        b.term.kind = dc::TermKind::Return;
+        fn.blocks.push_back(b);
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        size_t first = out.find("a0 = sub_9000");
+        CHECK(first != std::string::npos);
+        if (first != std::string::npos) {
+            CHECK(out.find("a0 = sub_9000", first + 1) != std::string::npos);
+        }
+    }
+    // Direct pass contract: the first call's result feeds the second call's
+    // a0 argument (argCount finalized by hand, no arity cache involved).
+    {
+        auto fn = baseFn();
+        dc::BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1010;
+        auto c1 = callStmt();
+        c1.argCount = 0;
+        auto c2 = callStmt();
+        c2.argCount = 1;
+        b.stmts.push_back(c1);
+        b.stmts.push_back(c2);
+        b.term.kind = dc::TermKind::Return;
+        fn.blocks.push_back(b);
+        dc::markCallResults(fn);
+        CHECK(fn.blocks[0].stmts[0].resultUsed);
+        CHECK(fn.blocks[0].stmts[1].resultUsed);
+    }
+}
+
+void testEmitForLoop() {
+    // Classic for-loop CFG: preheader init -> header cond -> body -> latch
+    // step -> header, with a single exit. The structurer should fold the
+    // init/step into a `for (...)` header and the body's jump to the latch
+    // into the (stripped) trailing continue.
+    dc::ElfFile emptyElf;
+    dc::Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+
+    const auto blk = [](int id, uint32_t start, uint32_t end) {
+        dc::BasicBlock b;
+        b.id = id;
+        b.start = start;
+        b.end = end;
+        return b;
+    };
+    const auto reg = [](uint32_t r) { return dc::Expr::makeReg(r); };
+    const auto imm = [](int64_t v) { return dc::Expr::makeImm(v); };
+
+    auto b0 = blk(0, 0x1000, 0x1004);  // t0 = 0; goto header
+    b0.stmts.push_back(dc::Stmt::makeAssign(dc::rv::T0, imm(0)));
+    b0.term.kind = dc::TermKind::Jump;
+    b0.term.target = 0x1004;
+    b0.succ = {1};
+
+    auto b1 = blk(1, 0x1004, 0x1008);  // header: if (t0 < a0) body else exit
+    b1.term.kind = dc::TermKind::CondJump;
+    b1.term.cond = dc::Expr::makeBin(dc::BinOp::Lt, reg(dc::rv::T0), reg(dc::rv::A0));
+    b1.term.target = 0x100c;
+    b1.term.fallthrough = 0x1014;
+    b1.succ = {2, 4};
+
+    auto b2 = blk(2, 0x100c, 0x1010);  // body: a1 = a1 + t0; goto latch
+    b2.stmts.push_back(dc::Stmt::makeAssign(
+        dc::rv::A1, dc::Expr::makeBin(dc::BinOp::Add, reg(dc::rv::A1), reg(dc::rv::T0))));
+    b2.term.kind = dc::TermKind::Jump;
+    b2.term.target = 0x1010;
+    b2.succ = {3};
+
+    auto b3 = blk(3, 0x1010, 0x1014);  // latch: t0 = t0 + 1; goto header
+    b3.stmts.push_back(dc::Stmt::makeAssign(
+        dc::rv::T0, dc::Expr::makeBin(dc::BinOp::Add, reg(dc::rv::T0), imm(1))));
+    b3.term.kind = dc::TermKind::Jump;
+    b3.term.target = 0x1004;
+    b3.succ = {1};
+
+    auto b4 = blk(4, 0x1014, 0x1018);  // exit
+    b4.term.kind = dc::TermKind::Return;
+
+    fn.blocks = {b0, b1, b2, b3, b4};
+    const std::string out = dc::emitFunction(fn, emptyElf);
+    CHECK(out.find("for (") != std::string::npos);
+    CHECK(out.find("while (") == std::string::npos);
+    // The body's jump to the consumed latch must not leak a goto to a label
+    // placed before the `for` (that would re-run the init: an infinite loop).
+    CHECK(out.find("goto L_") == std::string::npos);
+}
+
+void testEmitForInitFold() {
+    // Decl-init -> for-init folding (planForInits): a local whose entry
+    // first-def folded into `int32_t t0 = 0;` moves into the for clause when
+    // every read/write stays inside the loop body. Two polarities:
+    //  - t0 unread after the loop  -> `for (t0 = 0; ...)`, decl uninitialized
+    //  - t0 read by the exit block -> decl keeps `= 0`, `for (; ...)`
+    dc::ElfFile emptyElf;
+    const auto reg = [](uint32_t r) { return dc::Expr::makeReg(r); };
+    const auto imm = [](int64_t v) { return dc::Expr::makeImm(v); };
+    const auto blk = [](int id, uint32_t start, uint32_t end) {
+        dc::BasicBlock b;
+        b.id = id;
+        b.start = start;
+        b.end = end;
+        return b;
+    };
+    // initKind: 0 = `t0 = 0`, 1 = `t0 = a0` (param read), 2 = `t0 = a1`
+    // (a1 is written by the exit block, outside the loop body).
+    // exitMode: 0 = bare return, 1 = `a0 = t0; return` (reads t0 post-loop).
+    const auto build = [&](int initKind, int exitMode) {
+        dc::Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        fn.entry = 0;
+
+        auto b0 = blk(0, 0x1000, 0x1004);  // init; goto header
+        dc::ExprPtr initVal = imm(0);
+        if (initKind == 1) initVal = reg(dc::rv::A0);
+        if (initKind == 2) initVal = reg(dc::rv::A1);
+        b0.stmts.push_back(dc::Stmt::makeAssign(dc::rv::T0, initVal));
+        b0.term.kind = dc::TermKind::Jump;
+        b0.term.target = 0x1004;
+        b0.succ = {1};
+
+        auto b1 = blk(1, 0x1004, 0x1008);  // header: if (t0 < a0) body else exit
+        b1.term.kind = dc::TermKind::CondJump;
+        b1.term.cond = dc::Expr::makeBin(dc::BinOp::Lt, reg(dc::rv::T0), reg(dc::rv::A0));
+        b1.term.target = 0x100c;
+        b1.term.fallthrough = 0x1014;
+        b1.succ = {2, 4};
+
+        auto b2 = blk(2, 0x100c, 0x1010);  // body: a1 += t0; goto latch
+        b2.stmts.push_back(dc::Stmt::makeAssign(
+            dc::rv::A1, dc::Expr::makeBin(dc::BinOp::Add, reg(dc::rv::A1), reg(dc::rv::T0))));
+        b2.term.kind = dc::TermKind::Jump;
+        b2.term.target = 0x1010;
+        b2.succ = {3};
+
+        auto b3 = blk(3, 0x1010, 0x1014);  // latch: t0 += 1; goto header
+        b3.stmts.push_back(dc::Stmt::makeAssign(
+            dc::rv::T0, dc::Expr::makeBin(dc::BinOp::Add, reg(dc::rv::T0), imm(1))));
+        b3.term.kind = dc::TermKind::Jump;
+        b3.term.target = 0x1004;
+        b3.succ = {1};
+
+        auto b4 = blk(4, 0x1014, 0x1018);  // exit
+        if (exitMode == 1)
+            b4.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A0, reg(dc::rv::T0)));
+        if (initKind == 2)
+            b4.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A1, imm(7)));
+        b4.term.kind = dc::TermKind::Return;
+
+        fn.blocks = {b0, b1, b2, b3, b4};
+        return fn;
+    };
+
+    {
+        auto fn = build(0, 0);
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("for (int32_t t0 = 0;") != std::string::npos);
+        CHECK(out.find("int32_t t0;") == std::string::npos);
+    }
+    {
+        auto fn = build(0, 1);
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("for (;") != std::string::npos);
+        CHECK(out.find("int32_t t0 = 0;") != std::string::npos);
+    }
+    // Register-read init: a0 is never written, so `t0 = a0` folds too.
+    {
+        auto fn = build(1, 0);
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("for (int32_t t0 = a0;") != std::string::npos);
+        CHECK(out.find("int32_t t0;") == std::string::npos);
+    }
+    // a1 is written by the exit block (outside the loop), so its value at
+    // the for-init would differ from the decl-init point — no fold.
+    {
+        auto fn = build(2, 0);
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("for (;") != std::string::npos);
+        CHECK(out.find("int32_t t0 = a1;") != std::string::npos);
+    }
+
+    // Dead `= 0` suppression (zeroDrops): t1 has no entry assign, so it would
+    // fall back to `int32_t t1 = 0;` — but its only outside-body write is the
+    // loop pre-header `t1 = 0`, which dominates every read. exitMode 1 adds a
+    // post-loop read of t1 (still inside no body) which keeps the `= 0`.
+    //   b0 entry:    goto preheader
+    //   b1 prehead:  t1 = 0; goto header
+    //   b2 header:   if (t1 < a0) body else exit
+    //   b3 body:     a1 += t1; goto latch
+    //   b4 latch:    t1 += 1; goto header
+    //   b5 exit:     [a0 = t1;] return
+    const auto buildZero = [&](int exitMode) {
+        dc::Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        fn.entry = 0;
+
+        auto b0 = blk(0, 0x1000, 0x1004);
+        b0.term.kind = dc::TermKind::Jump;
+        b0.term.target = 0x1008;
+        b0.succ = {1};
+
+        auto b1 = blk(1, 0x1008, 0x100c);  // preheader
+        b1.stmts.push_back(dc::Stmt::makeAssign(dc::rv::T1, imm(0)));
+        b1.term.kind = dc::TermKind::Jump;
+        b1.term.target = 0x1010;
+        b1.succ = {2};
+
+        auto b2 = blk(2, 0x1010, 0x1014);  // header
+        b2.term.kind = dc::TermKind::CondJump;
+        b2.term.cond = dc::Expr::makeBin(dc::BinOp::Lt, reg(dc::rv::T1), reg(dc::rv::A0));
+        b2.term.target = 0x1018;
+        b2.term.fallthrough = 0x1020;
+        b2.succ = {3, 5};
+
+        auto b3 = blk(3, 0x1018, 0x101c);  // body
+        b3.stmts.push_back(dc::Stmt::makeAssign(
+            dc::rv::A1, dc::Expr::makeBin(dc::BinOp::Add, reg(dc::rv::A1), reg(dc::rv::T1))));
+        b3.term.kind = dc::TermKind::Jump;
+        b3.term.target = 0x1020 - 4;
+        b3.succ = {4};
+
+        auto b4 = blk(4, 0x101c, 0x1020);  // latch
+        b4.stmts.push_back(dc::Stmt::makeAssign(
+            dc::rv::T1, dc::Expr::makeBin(dc::BinOp::Add, reg(dc::rv::T1), imm(1))));
+        b4.term.kind = dc::TermKind::Jump;
+        b4.term.target = 0x1010;
+        b4.succ = {2};
+
+        auto b5 = blk(5, 0x1020, 0x1024);  // exit
+        if (exitMode == 1)
+            b5.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A0, reg(dc::rv::T1)));
+        b5.term.kind = dc::TermKind::Return;
+
+        fn.blocks = {b0, b1, b2, b3, b4, b5};
+        return fn;
+    };
+    {
+        auto fn = buildZero(0);
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("int32_t t1;") != std::string::npos);
+        CHECK(out.find("int32_t t1 = 0;") == std::string::npos);
+    }
+    {
+        auto fn = buildZero(1);
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("int32_t t1 = 0;") != std::string::npos);
+    }
+}
+
+void testEmitDoWhile() {
+    // Rotated bottom-tested loop: the header carries body statements and ends
+    // in `if (a0 >= 1) goto latch; <fallthrough exit>`. The fallthrough edge
+    // is the exit, so the continue condition prints unnegated.
+    //   b0: goto header
+    //   b1 (header): t0 += a0; a0 -= 1; if (a0 >= 1) goto b3 else b2
+    //   b2 (exit):  a0 = t0; return
+    //   b3 (latch): goto header
+    dc::ElfFile emptyElf;
+    dc::Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+
+    const auto blk = [](int id, uint32_t start, uint32_t end) {
+        dc::BasicBlock b;
+        b.id = id;
+        b.start = start;
+        b.end = end;
+        return b;
+    };
+    const auto reg = [](uint32_t r) { return dc::Expr::makeReg(r); };
+    const auto imm = [](int64_t v) { return dc::Expr::makeImm(v); };
+
+    auto b0 = blk(0, 0x1000, 0x1004);
+    b0.term.kind = dc::TermKind::Jump;
+    b0.term.target = 0x1004;
+    b0.succ = {1};
+
+    auto b1 = blk(1, 0x1004, 0x1010);
+    b1.stmts.push_back(dc::Stmt::makeAssign(
+        dc::rv::T0, dc::Expr::makeBin(dc::BinOp::Add, reg(dc::rv::T0), reg(dc::rv::A0))));
+    b1.stmts.push_back(dc::Stmt::makeAssign(
+        dc::rv::A0, dc::Expr::makeBin(dc::BinOp::Sub, reg(dc::rv::A0), imm(1))));
+    b1.term.kind = dc::TermKind::CondJump;
+    b1.term.cond = dc::Expr::makeBin(dc::BinOp::Ge, reg(dc::rv::A0), imm(1));
+    b1.term.target = 0x1010;      // latch (continue edge)
+    b1.term.fallthrough = 0x100c; // exit
+    b1.succ = {2, 3};
+
+    auto b2 = blk(2, 0x100c, 0x1010);
+    b2.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A0, reg(dc::rv::T0)));
+    b2.term.kind = dc::TermKind::Return;
+
+    auto b3 = blk(3, 0x1010, 0x1014);
+    b3.term.kind = dc::TermKind::Jump;
+    b3.term.target = 0x1004;
+    b3.succ = {1};
+
+    fn.blocks = {b0, b1, b2, b3};
+    const std::string out = dc::emitFunction(fn, emptyElf);
+    CHECK(out.find("do {") != std::string::npos);
+    CHECK(out.find("} while (a0 > 0);") != std::string::npos);
+    CHECK(out.find("t0 += a0") != std::string::npos);
+    CHECK(out.find("while (1)") == std::string::npos);
+    CHECK(out.find("break;") == std::string::npos);
+}
+
+void testEmitDoWhileBodyGuard() {
+    // Rotated-loop soundness guard: the header carries the exit test AND
+    // real body statements live in a separate block (f0.elf's `fill` —
+    // `while (n-- != 0) { *p++ = b }`). Emitting `do { header; body } while
+    // (cond)` would move the check after the body: it gates the wrong
+    // iteration and reads post-body register values (`while (ptr)` never
+    // terminates). Must fall back to `while (1) { ... if (!c) break; ... }`.
+    //   b0 entry:  goto header
+    //   b1 header: a5 = t0; t0 -= 1; if (a5 != 0) goto body else exit
+    //   b2 exit:   return
+    //   b3 body:   a5 = s0; s0 += 1; goto header
+    dc::ElfFile emptyElf;
+    dc::Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+
+    const auto blk = [](int id, uint32_t start, uint32_t end) {
+        dc::BasicBlock b;
+        b.id = id;
+        b.start = start;
+        b.end = end;
+        return b;
+    };
+    const auto reg = [](uint32_t r) { return dc::Expr::makeReg(r); };
+    const auto imm = [](int64_t v) { return dc::Expr::makeImm(v); };
+
+    auto b0 = blk(0, 0x1000, 0x1004);
+    b0.term.kind = dc::TermKind::Jump;
+    b0.term.target = 0x1008;
+    b0.succ = {1};
+
+    auto b1 = blk(1, 0x1008, 0x1014);
+    b1.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A5, reg(dc::rv::T0)));
+    b1.stmts.push_back(dc::Stmt::makeAssign(
+        dc::rv::T0, dc::Expr::makeBin(dc::BinOp::Sub, reg(dc::rv::T0), imm(1))));
+    b1.term.kind = dc::TermKind::CondJump;
+    b1.term.cond = dc::Expr::makeBin(dc::BinOp::Ne, reg(dc::rv::A5), imm(0));
+    b1.term.target = 0x1014;      // body (continue edge)
+    b1.term.fallthrough = 0x1010; // exit
+    b1.succ = {3, 2};
+
+    auto b2 = blk(2, 0x1010, 0x1014);
+    b2.term.kind = dc::TermKind::Return;
+
+    auto b3 = blk(3, 0x1014, 0x101c);
+    b3.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A5, reg(dc::rv::S0)));
+    b3.stmts.push_back(dc::Stmt::makeAssign(
+        dc::rv::S0, dc::Expr::makeBin(dc::BinOp::Add, reg(dc::rv::S0), imm(1))));
+    b3.term.kind = dc::TermKind::Jump;
+    b3.term.target = 0x1008;
+    b3.succ = {1};
+
+    fn.blocks = {b0, b1, b2, b3};
+    const std::string out = dc::emitFunction(fn, emptyElf);
+    CHECK(out.find("do {") == std::string::npos);
+    CHECK(out.find("while (1)") != std::string::npos);
+    CHECK(out.find("break;") != std::string::npos);
+    // The exit test must precede the body statements.
+    const size_t checkPos = out.find("if (!a5) break");
+    const size_t bodyPos = out.find("a5 = s0");
+    CHECK(checkPos != std::string::npos);
+    CHECK(bodyPos != std::string::npos);
+    CHECK(checkPos < bodyPos);
+}
+
+void testEmitGuardedWhileCondReads() {
+    // Guarded-while absorption rotates the header test to the loop top:
+    // `if (c) h: {S; if (c) body else exit}` becomes `while (c) {S; body}`.
+    // The machine tests c after S but before the body path; the emitted
+    // while re-tests after the whole body. The rotation is only faithful
+    // when the body path does not redefine a register c reads.
+    //   unsafe: body does `a0 -= 1` (a0 is read by `a0 > 0`) -> must not
+    //           become `while (a0 > 0) {`.
+    //   safe:   body writes t2 only -> absorption allowed.
+    dc::ElfFile emptyElf;
+    const auto blk = [](int id, uint32_t start, uint32_t end) {
+        dc::BasicBlock b;
+        b.id = id;
+        b.start = start;
+        b.end = end;
+        return b;
+    };
+    const auto reg = [](uint32_t r) { return dc::Expr::makeReg(r); };
+    const auto imm = [](int64_t v) { return dc::Expr::makeImm(v); };
+    const auto gt0 = [&] {
+        return dc::Expr::makeBin(dc::BinOp::Gt, reg(dc::rv::A0), imm(0));
+    };
+
+    const auto build = [&](const std::vector<dc::Stmt>& headerStmts,
+                           const std::vector<dc::Stmt>& bodyStmts) {
+        dc::Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        fn.entry = 0;
+
+        auto b0 = blk(0, 0x1000, 0x1008);
+        b0.term.kind = dc::TermKind::CondJump;
+        b0.term.cond = gt0();
+        b0.term.target = 0x1008;      // header
+        b0.term.fallthrough = 0x1030; // exit
+        b0.succ = {3, 1};
+
+        auto b1 = blk(1, 0x1008, 0x1010);
+        b1.stmts = headerStmts;
+        b1.term.kind = dc::TermKind::CondJump;
+        b1.term.cond = gt0();
+        b1.term.target = 0x1010;      // body
+        b1.term.fallthrough = 0x1030; // exit
+        b1.succ = {3, 2};
+
+        auto b2 = blk(2, 0x1010, 0x1018);
+        b2.stmts = bodyStmts;
+        b2.term.kind = dc::TermKind::Jump;
+        b2.term.target = 0x1008;
+        b2.succ = {1};
+
+        auto b3 = blk(3, 0x1030, 0x1034);
+        b3.term.kind = dc::TermKind::Return;
+
+        fn.blocks = {b0, b1, b2, b3};
+        return fn;
+    };
+    const auto addTo = [](uint32_t r, int64_t v) {
+        return dc::Stmt::makeAssign(
+            r, dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(r),
+                                 dc::Expr::makeImm(v)));
+    };
+
+    // Body path redefines a0 (read by `a0 > 0`): the rotated test would
+    // observe the post-body value — must not absorb.
+    dc::Function unsafeFn = build({addTo(dc::rv::T0, 1)}, {addTo(dc::rv::A0, 1)});
+    const std::string unsafe = dc::emitFunction(unsafeFn, emptyElf);
+    CHECK(unsafe.find("while (a0 > 0) {") == std::string::npos);
+
+    // Body writes only t2: condition reads stay stable — absorb.
+    dc::Function safeFn = build({addTo(dc::rv::T0, 1)}, {addTo(dc::rv::T2, 1)});
+    const std::string safe = dc::emitFunction(safeFn, emptyElf);
+    CHECK(safe.find("while (a0 > 0) {") != std::string::npos);
+
+    // Header redefines a0 AND the body has effects: the machine tests the
+    // decremented value before the body, C would test before the header
+    // stmt — the failing iteration's body effects differ. Must not absorb.
+    dc::Function hdrClobberFn =
+        build({addTo(dc::rv::A0, 1)}, {addTo(dc::rv::T2, 1)});
+    const std::string hdrClobber = dc::emitFunction(hdrClobberFn, emptyElf);
+    CHECK(hdrClobber.find("while (a0 > 0) {") == std::string::npos);
+
+    // Header redefines a0 but the body path is statement-free (loopexit's
+    // empty-latch shape): the extra run is unobservable — absorb.
+    dc::Function emptyLatchFn = build({addTo(dc::rv::A0, -1)}, {});
+    const std::string emptyLatch = dc::emitFunction(emptyLatchFn, emptyElf);
+    CHECK(emptyLatch.find("while (a0 > 0) {") != std::string::npos);
+}
+
+void testVoidReturns() {
+    dc::ElfFile emptyElf;
+    const auto baseFn = [] {
+        dc::Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        return fn;
+    };
+    const auto storeBlock = [] {
+        dc::BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1008;
+        b.stmts.push_back(dc::Stmt::makeStore(dc::Expr::makeReg(dc::rv::A1),
+                                              dc::Expr::makeReg(dc::rv::A2), 4));
+        return b;
+    };
+
+    // Never touches a0: void prototype. The trailing `return;` is redundant
+    // and stripped in both emitters; no `return a0;` anywhere.
+    {
+        auto fn = baseFn();
+        auto b = storeBlock();
+        b.term.kind = dc::TermKind::Return;
+        fn.blocks.push_back(b);
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("void f(") != std::string::npos);
+        CHECK(out.find("return;") == std::string::npos);
+        CHECK(out.find("return a0;") == std::string::npos);
+        const std::string flat = dc::emitFunction(fn, emptyElf, false);
+        CHECK(flat.find("void f(") != std::string::npos);
+        CHECK(flat.find("return;") == std::string::npos);
+        std::vector<dc::Function> fns;
+        fns.push_back(fn);
+        const std::string prog = dc::emitProgram(fns, emptyElf);
+        CHECK(prog.find("void f(int32_t * a1, int32_t a2);") != std::string::npos);
+    }
+    // Falling off the end of a void function needs no return at all.
+    {
+        auto fn = baseFn();
+        auto b = storeBlock();
+        b.term.kind = dc::TermKind::Fall;
+        fn.blocks.push_back(b);
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("void f(") != std::string::npos);
+        CHECK(out.find("return;") == std::string::npos);
+        CHECK(out.find("return a0;") == std::string::npos);
+    }
+    // a0 explicitly written: the return value is meaningful.
+    {
+        auto fn = baseFn();
+        dc::BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1008;
+        b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A0, dc::Expr::makeImm(5)));
+        b.term.kind = dc::TermKind::Return;
+        fn.blocks.push_back(b);
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("int32_t f(") != std::string::npos);
+        CHECK(out.find("return a0;") != std::string::npos);
+    }
+    // a0 live-in at entry (returned parameter): not void.
+    {
+        auto fn = baseFn();
+        dc::BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1008;
+        b.stmts.push_back(dc::Stmt::makeAssign(
+            dc::rv::A0, dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(dc::rv::A0),
+                                          dc::Expr::makeImm(1))));
+        b.term.kind = dc::TermKind::Return;
+        fn.blocks.push_back(b);
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("int32_t f(") != std::string::npos);
+    }
+    // A call defines a0 (its result may be returned): stay conservative.
+    {
+        auto fn = baseFn();
+        dc::BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1008;
+        std::vector<dc::ExprPtr> args;
+        for (uint32_t r = dc::rv::A0; r <= dc::rv::A7; ++r) args.push_back(dc::Expr::makeReg(r));
+        b.stmts.push_back(dc::Stmt::makeCall(dc::Expr::makeImm(0x9000), args));
+        b.term.kind = dc::TermKind::Return;
+        fn.blocks.push_back(b);
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("int32_t f(") != std::string::npos);
+    }
+    // Tail call returns the callee's result: not void.
+    {
+        auto fn = baseFn();
+        dc::BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1004;
+        b.term.kind = dc::TermKind::TailCall;
+        b.term.target = 0x9000;
+        b.term.argCount = 0;
+        fn.blocks.push_back(b);
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("int32_t f(") != std::string::npos);
+    }
+}
+
+void testEntryConstProp() {
+    const auto ltA0T1 = [] {
+        return dc::Expr::makeBin(dc::BinOp::Lt, dc::Expr::makeReg(dc::rv::A0),
+                                 dc::Expr::makeReg(dc::rv::T1));
+    };
+    const auto twoBlock = [&](dc::Function& fn, const std::vector<dc::Stmt>& entryStmts,
+                              const dc::ExprPtr& retVal) {
+        fn.name = "f";
+        fn.address = 0x1000;
+        dc::BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        b0.stmts = entryStmts;
+        b0.term.kind = dc::TermKind::Jump;
+        b0.term.target = 0x1008;
+        b0.succ = {1};
+        dc::BasicBlock b1;
+        b1.id = 1; b1.start = 0x1008; b1.end = 0x100c;
+        b1.term.kind = dc::TermKind::Return;
+        b1.term.retVal = retVal;
+        fn.blocks = {b0, b1};
+        fn.entry = 0;
+    };
+
+    // Entry constant reaches a successor's terminator: `t1 = 1` folds into
+    // the return expression and the dead assign is swept.
+    {
+        dc::Function fn;
+        twoBlock(fn, {dc::Stmt::makeAssign(dc::rv::T1, dc::Expr::makeImm(1))}, ltA0T1());
+        dc::simplifyFunction(fn);
+        CHECK(fn.blocks[0].stmts.empty());
+        const dc::ExprPtr& rv = fn.blocks[1].term.retVal;
+        // `a0 < 1` canonicalizes to `a0 <= 0` at construction.
+        CHECK(rv && rv->kind == dc::Expr::Kind::Bin);
+        CHECK(rv->binOp == dc::BinOp::Le);
+        CHECK(rv->rhs && rv->rhs->kind == dc::Expr::Kind::Imm && rv->rhs->imm == 0);
+    }
+
+    // A second definition anywhere disqualifies the register.
+    {
+        dc::Function fn;
+        twoBlock(fn, {dc::Stmt::makeAssign(dc::rv::T1, dc::Expr::makeImm(1))}, ltA0T1());
+        fn.blocks[1].stmts.push_back(
+            dc::Stmt::makeAssign(dc::rv::T1, dc::Expr::makeImm(2)));
+        fn.blocks.push_back(dc::BasicBlock{});
+        fn.blocks[2].id = 2; fn.blocks[2].start = 0x100c; fn.blocks[2].end = 0x1010;
+        fn.blocks[2].term.kind = dc::TermKind::Return;
+        fn.blocks[2].term.retVal = ltA0T1();
+        fn.blocks[1].term.kind = dc::TermKind::Jump;
+        fn.blocks[1].term.target = 0x100c;
+        fn.blocks[1].succ = {2};
+        fn.blocks[1].term.retVal.reset();
+        dc::simplifyFunction(fn);
+        const dc::ExprPtr& rv = fn.blocks[2].term.retVal;
+        CHECK(rv && dc::exprReadsReg(rv, dc::rv::T1));
+    }
+
+    // A call anywhere in the function clobbers caller-saved t1: no prop.
+    {
+        dc::Function fn;
+        twoBlock(fn,
+                 {dc::Stmt::makeAssign(dc::rv::T1, dc::Expr::makeImm(1)),
+                  dc::Stmt::makeCall(dc::Expr::makeImm(0x9000), {})},
+                 ltA0T1());
+        fn.blocks[0].term.kind = dc::TermKind::Jump;
+        dc::simplifyFunction(fn);
+        const dc::ExprPtr& rv = fn.blocks[1].term.retVal;
+        CHECK(rv && dc::exprReadsReg(rv, dc::rv::T1));
+    }
+
+    // Callee-saved s0 survives calls: it still propagates.
+    {
+        dc::Function fn;
+        twoBlock(fn,
+                 {dc::Stmt::makeAssign(dc::rv::S0, dc::Expr::makeImm(7)),
+                  dc::Stmt::makeCall(dc::Expr::makeImm(0x9000), {})},
+                 dc::Expr::makeBin(dc::BinOp::Lt, dc::Expr::makeReg(dc::rv::A0),
+                                   dc::Expr::makeReg(dc::rv::S0)));
+        dc::simplifyFunction(fn);
+        const dc::ExprPtr& rv = fn.blocks[1].term.retVal;
+        CHECK(rv && rv->kind == dc::Expr::Kind::Bin);
+        CHECK(rv->rhs && rv->rhs->kind == dc::Expr::Kind::Imm && rv->rhs->imm == 7);
+    }
+
+    // Reads before the definition in the entry block keep the old value.
+    {
+        dc::Function fn;
+        twoBlock(fn,
+                 {dc::Stmt::makeAssign(dc::rv::T0, dc::Expr::makeReg(dc::rv::T1)),
+                  dc::Stmt::makeAssign(dc::rv::T1, dc::Expr::makeImm(1))},
+                 dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(dc::rv::T0),
+                                   dc::Expr::makeReg(dc::rv::T1)));
+        dc::simplifyFunction(fn);
+        CHECK(fn.blocks[0].stmts.size() >= 1);
+        CHECK(dc::exprReadsReg(fn.blocks[0].stmts[0].value, dc::rv::T1));
+        const dc::ExprPtr& rv = fn.blocks[1].term.retVal;
+        CHECK(rv && rv->kind == dc::Expr::Kind::Bin);
+        CHECK(rv->rhs && rv->rhs->kind == dc::Expr::Kind::Imm && rv->rhs->imm == 1);
+    }
+}
+
+void testLivenessParams() {
+    // a1 is written only on the taken branch and read at the join, so it is
+    // live-in at entry (a parameter) even though a block-order scan sees the
+    // write before the read.
+    dc::Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+
+    dc::BasicBlock b0;
+    b0.id = 0;
+    b0.start = 0x1000;
+    b0.end = 0x1004;
+    b0.term.kind = dc::TermKind::CondJump;
+    b0.term.cond = dc::Expr::makeBin(dc::BinOp::Ne, dc::Expr::makeReg(dc::rv::A0), dc::Expr::makeImm(0));
+    b0.term.target = 0x1008;
+    b0.term.fallthrough = 0x100c;
+    b0.succ = {1, 2};
+
+    dc::BasicBlock b1;
+    b1.id = 1;
+    b1.start = 0x1008;
+    b1.end = 0x100c;
+    b1.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A1, dc::Expr::makeImm(5)));
+    b1.succ = {3};
+
+    dc::BasicBlock b2;
+    b2.id = 2;
+    b2.start = 0x100c;
+    b2.end = 0x1010;
+    b2.succ = {3};
+
+    dc::BasicBlock b3;
+    b3.id = 3;
+    b3.start = 0x1010;
+    b3.end = 0x1014;
+    b3.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A0, dc::Expr::makeReg(dc::rv::A1)));
+    b3.term.kind = dc::TermKind::Return;
+
+    fn.blocks = {b0, b1, b2, b3};
+    fn.entry = 0;
+
+    const auto sig = dc::analyzeSignature(fn);
+    bool hasA0 = false;
+    bool hasA1 = false;
+    for (uint32_t p : sig.params) {
+        if (p == dc::rv::A0) hasA0 = true;
+        if (p == dc::rv::A1) hasA1 = true;
+    }
+    CHECK(hasA0);
+    CHECK(hasA1);
+}
+
+void testCallArgsLoop() {
+    // The call's argument register is written on the loop backedge. An
+    // address-order scan visits the header first and misses it; a CFG-aware
+    // fixpoint must count it.
+    dc::Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+
+    std::vector<dc::ExprPtr> args;
+    for (uint32_t r = dc::rv::A0; r <= dc::rv::A7; ++r) args.push_back(dc::Expr::makeReg(r));
+
+    dc::BasicBlock b0;
+    b0.id = 0;
+    b0.start = 0x1000;
+    b0.end = 0x1004;
+    b0.stmts.push_back(dc::Stmt::makeCall(dc::Expr::makeImm(0x9000), args));
+    b0.succ = {1};
+
+    dc::BasicBlock b1;
+    b1.id = 1;
+    b1.start = 0x1004;
+    b1.end = 0x1008;
+    b1.stmts.push_back(dc::Stmt::makeAssign(
+        dc::rv::A0, dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(dc::rv::A0), dc::Expr::makeImm(1))));
+    b1.term.kind = dc::TermKind::Jump;
+    b1.term.target = 0x1000;
+    b1.succ = {0};
+
+    fn.blocks = {b0, b1};
+    fn.entry = 0;
+
+    dc::annotateCallArgs(fn);
+    CHECK(fn.blocks[0].stmts[0].argCount == 1);
+}
+
+void testDecodeRvc() {
+    // c.nop expands to addi x0, x0, 0 and decodes as a 2-byte instruction.
+    dc::Insn insn;
+    std::string error;
+    CHECK(dc::decodeInsn(0x1000, 0x0001, insn, error));
+    CHECK(insn.id == dc::InsnId::Addi);
+    CHECK(insn.length == 2);
+    CHECK(insn.rd == 0 && insn.rs1 == 0 && insn.imm == 0);
+
+    // Reserved / RV64-only compressed encodings must still be rejected.
+    CHECK(!dc::decodeInsn(0x1000, 0x0000, insn, error));  // c.addi4spn, imm = 0
+    CHECK(!dc::decodeInsn(0x1000, 0x8000, insn, error));  // quadrant 0, funct3 = 100 (reserved)
+    CHECK(!dc::decodeInsn(0x1000, 0x4002, insn, error));  // c.lwsp rd = 0
+}
+
+void testRvcExpand() {
+    // Hand-checked vectors: each compressed halfword must decode to the
+    // fields of its 32-bit equivalent. Several match the plain RV32I test
+    // words above (c.lwsp ra,12 == lw ra,12(sp), etc.). Only the fields that
+    // are architecturally meaningful for the format are checked (the decoder
+    // fills rd/rs1/rs2 from fixed bit positions regardless of format).
+    struct Vec { uint32_t hw; dc::InsnId id; char fmt; uint32_t rd, rs1, rs2; int32_t imm; };
+    const Vec vecs[] = {
+        {0x0505, dc::InsnId::Addi, 'I', dc::rv::A0, dc::rv::A0, 0, 1},    // c.addi a0, 1
+        {0x5529, dc::InsnId::Addi, 'I', dc::rv::A0, dc::rv::X0, 0, -22},  // c.li a0, -22
+        {0x852e, dc::InsnId::Add, 'R', dc::rv::A0, dc::rv::X0, dc::rv::A1, 0},  // c.mv a0, a1
+        {0x952e, dc::InsnId::Add, 'R', dc::rv::A0, dc::rv::A0, dc::rv::A1, 0},  // c.add a0, a1
+        {0x8082, dc::InsnId::Jalr, 'I', dc::rv::X0, dc::rv::RA, 0, 0},    // c.jr ra
+        {0x9082, dc::InsnId::Jalr, 'I', dc::rv::RA, dc::rv::RA, 0, 0},    // c.jalr ra
+        {0x9002, dc::InsnId::Ebreak, 'X', 0, 0, 0, 0},                    // c.ebreak
+        {0x0506, dc::InsnId::Slli, 'I', dc::rv::A0, dc::rv::A0, 0, 1},    // c.slli a0, 1
+        {0x717d, dc::InsnId::Addi, 'I', dc::rv::SP, dc::rv::SP, 0, -16},  // c.addi16sp -16
+        {0x40b2, dc::InsnId::Lw, 'I', dc::rv::RA, dc::rv::SP, 0, 12},     // c.lwsp ra, 12
+        {0xc606, dc::InsnId::Sw, 'S', 0, dc::rv::SP, dc::rv::RA, 12},     // c.swsp ra, 12
+        {0x0050, dc::InsnId::Addi, 'I', 12, dc::rv::SP, 0, 4},            // c.addi4spn a2, 4
+        {0x4208, dc::InsnId::Lw, 'I', dc::rv::A0, 12, 0, 0},              // c.lw a0, 0(a2)
+        {0xc20c, dc::InsnId::Sw, 'S', 0, 12, dc::rv::A1, 0},              // c.sw a1, 0(a2)
+        {0xc501, dc::InsnId::Beq, 'B', 0, dc::rv::A0, dc::rv::X0, 8},     // c.beqz a0, 8
+        {0xa021, dc::InsnId::Jal, 'J', dc::rv::X0, 0, 0, 8},              // c.j 8
+        {0x8905, dc::InsnId::Andi, 'I', dc::rv::A0, dc::rv::A0, 0, 1},    // c.andi a0, 1
+    };
+    for (const auto& v : vecs) {
+        dc::Insn insn;
+        std::string error;
+        CHECK(dc::decodeInsn(0x1000, v.hw, insn, error));
+        CHECK(insn.id == v.id);
+        CHECK(insn.length == 2);
+        if (v.fmt == 'R' || v.fmt == 'I' || v.fmt == 'J') CHECK(insn.rd == v.rd);
+        if (v.fmt == 'R' || v.fmt == 'I' || v.fmt == 'S' || v.fmt == 'B') CHECK(insn.rs1 == v.rs1);
+        if (v.fmt == 'R' || v.fmt == 'S' || v.fmt == 'B') CHECK(insn.rs2 == v.rs2);
+        if (v.fmt != 'R' && v.fmt != 'X') CHECK(insn.imm == v.imm);
+    }
+
+    // Negative jump offsets sign-extend.
+    dc::Insn insn;
+    std::string error;
+    // c.j -2: imm = 0xFFE -> imm[11]=1,imm[4]=1,imm[9:8]=11,imm[10]=1,
+    // imm[6]=1,imm[7]=1,imm[3:1]=111,imm[5]=1 -> 101 1 1 11 1 1 1 111 1 01
+    CHECK(dc::decodeInsn(0x1000, 0xbffd, insn, error));
+    CHECK(insn.id == dc::InsnId::Jal);
+    CHECK(insn.imm == -2);
+}
+
+void testRvcEmuParity() {
+    // The emulator's expandCompressed and the decoder's expandRvc are two
+    // parallel RVC expansions; they must accept/reject and produce identical
+    // 32-bit words for every possible halfword (reserved encodings included).
+    int accepted = 0;
+    for (uint32_t hw = 0; hw < 0x10000; ++hw) {
+        uint32_t emu = 0, dec = 0;
+        std::string error;
+        const bool emuOk = dc::expandCompressed(static_cast<uint16_t>(hw), emu);
+        const bool decOk = dc::expandRvc(0x1000, static_cast<uint16_t>(hw), dec, error);
+        CHECK(emuOk == decOk);
+        if (emuOk && decOk) CHECK(emu == dec);
+        if (emuOk) ++accepted;
+    }
+    CHECK(accepted > 0);
+}
+
+void testElfLoader() {
+    // Minimal ELF32: header + two PT_LOAD phdrs (vaddr 0 and 0x10000) + one
+    // null section. imageBase must be the minimum load address, including 0.
+    std::vector<uint8_t> bytes(52 + 2 * 32 + 40, 0);
+    const auto put16 = [&](size_t off, uint16_t v) {
+        bytes[off] = static_cast<uint8_t>(v);
+        bytes[off + 1] = static_cast<uint8_t>(v >> 8);
+    };
+    const auto put32 = [&](size_t off, uint32_t v) {
+        for (int i = 0; i < 4; ++i) bytes[off + i] = static_cast<uint8_t>(v >> (8 * i));
+    };
+    bytes[0] = 0x7f;
+    bytes[1] = 'E';
+    bytes[2] = 'L';
+    bytes[3] = 'F';
+    bytes[4] = 1;  // ELFCLASS32
+    bytes[5] = 1;  // ELFDATA2LSB
+    bytes[6] = 1;  // EV_CURRENT
+    put16(16, 2);    // ET_EXEC
+    put16(18, 243);  // EM_RISCV
+    put32(20, 1);
+    put32(28, 52);   // phoff
+    put32(32, 52 + 64);  // shoff
+    put16(40, 52);   // ehsize
+    put16(42, 32);   // phentsize
+    put16(44, 2);    // phnum
+    put16(46, 40);   // shentsize
+    put16(48, 1);    // shnum
+    put16(50, 0);    // shstrndx
+    for (int i = 0; i < 2; ++i) {
+        const size_t p = 52 + static_cast<size_t>(i) * 32;
+        put32(p, 1);  // PT_LOAD
+        put32(p + 8, i == 0 ? 0u : 0x10000u);   // vaddr
+        put32(p + 16, 0x100);                   // filesz
+        put32(p + 20, 0x100);                   // memsz
+        put32(p + 24, 5);                       // flags R+X
+    }
+
+    const char* path = "dc_test_loader.elf";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+    std::string error;
+    auto elf = dc::ElfFile::load(path, error);
+    CHECK(elf.has_value());
+    if (elf) CHECK(elf->imageBase() == 0);
+
+    // Relocatable objects are not decompilable inputs; reject with a message.
+    put16(16, 1);  // ET_REL
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+    elf = dc::ElfFile::load(path, error);
+    CHECK(!elf.has_value());
+    CHECK(error.find("relocatable") != std::string::npos);
+    std::remove(path);
+}
+
+void testElfRelocations() {
+    // Synthetic ET_DYN (PIE) image with .rela.dyn (SHT_RELA) and .rel.dyn
+    // (SHT_REL) fixups. Verifies that ElfFile::load() patches data_ in place
+    // so readU32()/view() expose relocated addresses.
+    //
+    // Layout: ehdr(52) .text(4) .data(32) .dynstr(16) .dynsym(64)
+    //         .rela.dyn(60) .rel.dyn(8) .shstrtab(58) pad shdrs(8*40)
+    size_t off = 52;
+    const size_t textOff = off; off += 4;
+    const size_t dataOff = off; off += 32;
+    const size_t dynstrOff = off; off += 16;
+    const size_t dynsymOff = off; off += 64;
+    const size_t relaOff = off; off += 60;
+    const size_t relOff = off; off += 8;
+    const size_t shstrOff = off; off += 58;
+    const size_t shoff = (off + 3) & ~static_cast<size_t>(3);
+    std::vector<uint8_t> bytes(shoff + 8 * 40, 0);
+    const auto put16 = [&](size_t o, uint16_t v) {
+        bytes[o] = static_cast<uint8_t>(v);
+        bytes[o + 1] = static_cast<uint8_t>(v >> 8);
+    };
+    const auto put32 = [&](size_t o, uint32_t v) {
+        for (int i = 0; i < 4; ++i) bytes[o + i] = static_cast<uint8_t>(v >> (8 * i));
+    };
+
+    // ELF header: ET_DYN, EM_RISCV, entry 0x1000, no program headers
+    // (imageBase stays 0, matching a base-0 PIE).
+    bytes[0] = 0x7f; bytes[1] = 'E'; bytes[2] = 'L'; bytes[3] = 'F';
+    bytes[4] = 1; bytes[5] = 1; bytes[6] = 1;
+    put16(16, 3);      // ET_DYN
+    put16(18, 243);    // EM_RISCV
+    put32(20, 1);
+    put32(24, 0x1000); // entry
+    put32(32, static_cast<uint32_t>(shoff));
+    put16(40, 52);
+    put16(46, 40);
+    put16(48, 8);      // shnum
+    put16(50, 7);      // shstrndx
+
+    put32(textOff, 0x00008067u);  // .text: ret
+    // .data at vaddr 0x2000: slot 0x18 holds the REL in-place addend 0x100.
+    put32(dataOff + 0x18, 0x100u);
+
+    // .dynstr: "\0func\0obj\0undef\0" — name offsets 1, 6, 10.
+    const char* dynstr = "\0func\0obj\0undef\0";
+    for (size_t i = 0; i < 16; ++i) bytes[dynstrOff + i] = static_cast<uint8_t>(dynstr[i]);
+
+    // .dynsym (4 x 16-byte Elf32_Sym): null, func, obj, undef.
+    const auto putSym = [&](uint32_t idx, uint32_t name, uint32_t value,
+                            uint32_t size, uint8_t info, uint16_t shndx) {
+        const size_t o = dynsymOff + idx * 16;
+        put32(o + 0, name);
+        put32(o + 4, value);
+        put32(o + 8, size);
+        bytes[o + 12] = info;
+        bytes[o + 13] = 0;
+        put16(o + 14, shndx);
+    };
+    putSym(1, 1, 0x1040, 4, 0x12, 1);  // func: STB_GLOBAL|STT_FUNC in .text
+    putSym(2, 6, 0x2000, 4, 0x11, 2);  // obj:  STB_GLOBAL|STT_OBJECT in .data
+    putSym(3, 10, 0, 0, 0x12, 0);      // undef: global func, SHN_UNDEF
+
+    // .rela.dyn (5 x 12-byte Elf32_Rela): r_offset, r_info=(sym<<8)|type, addend.
+    const auto putRela = [&](uint32_t i, uint32_t rOffset, uint32_t sym,
+                             uint32_t type, int32_t addend) {
+        const size_t o = relaOff + i * 12;
+        put32(o + 0, rOffset);
+        put32(o + 4, (sym << 8) | type);
+        put32(o + 8, static_cast<uint32_t>(addend));
+    };
+    putRela(0, 0x2000, 2, 1, 8);    // R_RISCV_32       -> obj + 8  = 0x2008
+    putRela(1, 0x2004, 0, 3, 0x1050);  // R_RISCV_RELATIVE -> addend   = 0x1050
+    putRela(2, 0x2008, 3, 5, 0);    // R_RISCV_JUMP_SLOT-> undef S=0  = 0
+    putRela(3, 0x200C, 1, 2, 0);    // R_RISCV_64       -> func      = 0x1040 (8 bytes)
+    putRela(4, 0x2014, 1, 57, 0);   // R_RISCV_32_PCREL -> func - P   = 0x1040-0x2014
+
+    // .rel.dyn (1 x 8-byte Elf32_Rel): in-place addend 0x100 + obj 0x2000.
+    const size_t ro = relOff;
+    put32(ro + 0, 0x2018);
+    put32(ro + 4, (2u << 8) | 1u);  // R_RISCV_32, sym=obj
+
+    // .shstrtab: "\0.text\0.data\0.dynstr\0.dynsym\0.rela.dyn\0.rel.dyn\0.shstrtab\0"
+    const char* shstr =
+        "\0.text\0.data\0.dynstr\0.dynsym\0.rela.dyn\0.rel.dyn\0.shstrtab\0";
+    for (size_t i = 0; i < 58; ++i) bytes[shstrOff + i] = static_cast<uint8_t>(shstr[i]);
+
+    const auto putShdr = [&](uint32_t idx, uint32_t name, uint32_t type,
+                             uint32_t flags, uint32_t addr, uint32_t offset,
+                             uint32_t size, uint32_t link, uint32_t entsize) {
+        const size_t o = shoff + idx * 40;
+        put32(o + 0, name);
+        put32(o + 4, type);
+        put32(o + 8, flags);
+        put32(o + 12, addr);
+        put32(o + 16, offset);
+        put32(o + 20, size);
+        put32(o + 24, link);
+        put32(o + 36, entsize);
+    };
+    putShdr(1, 1, 1, 0x6, 0x1000, static_cast<uint32_t>(textOff), 4, 0, 0);
+    putShdr(2, 7, 1, 0x3, 0x2000, static_cast<uint32_t>(dataOff), 32, 0, 0);
+    putShdr(3, 13, 3, 0, 0, static_cast<uint32_t>(dynstrOff), 16, 0, 0);
+    putShdr(4, 21, 11, 0, 0, static_cast<uint32_t>(dynsymOff), 64, 3, 16);
+    putShdr(5, 29, 4, 0, 0, static_cast<uint32_t>(relaOff), 60, 4, 12);
+    putShdr(6, 39, 9, 0, 0, static_cast<uint32_t>(relOff), 8, 4, 8);
+    putShdr(7, 48, 3, 0, 0, static_cast<uint32_t>(shstrOff), 58, 0, 0);
+
+    const char* path = "dc_test_reloc.elf";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    std::string error;
+    auto elf = dc::ElfFile::load(path, error);
+    std::remove(path);
+    CHECK(elf.has_value());
+    if (!elf) {
+        std::cerr << "testElfRelocations load failed: " << error << "\n";
+        return;
+    }
+    CHECK(elf->type() == 3);  // ET_DYN accepted
+
+    auto u32 = [&](uint32_t addr) {
+        auto v = elf->readU32(addr);
+        CHECK(v.has_value());
+        return v.value_or(0);
+    };
+    CHECK(u32(0x2000) == 0x2008);              // R_RISCV_32: obj(0x2000)+8
+    CHECK(u32(0x2004) == 0x1050);              // R_RISCV_RELATIVE: addend
+    CHECK(u32(0x2008) == 0);                    // JUMP_SLOT to undef: S=0
+    CHECK(u32(0x200C) == 0x1040);               // R_RISCV_64 low word
+    CHECK(u32(0x2010) == 0);                    // R_RISCV_64 high word
+    CHECK(u32(0x2014) == (0x1040u - 0x2014u));  // 32_PCREL wraps mod 2^32
+    CHECK(u32(0x2018) == 0x2100);               // REL: in-place 0x100 + obj
+}
+
+void testIndirectJumpCfg() {
+    // Code after an indirect jump is reachable only through the statically
+    // unknown indirect edge (e.g. jump-table case bodies). buildFunction must
+    // keep those blocks; without an indirect jump, dead code stays dropped.
+    const auto buildElf = [](const uint32_t text[4]) {
+        // header(52) + .text(16) + .shstrtab(17) + pad(3) + 3 shdrs(120)
+        std::vector<uint8_t> bytes(52 + 16 + 17 + 3 + 120, 0);
+        const auto put16 = [&](size_t off, uint16_t v) {
+            bytes[off] = static_cast<uint8_t>(v);
+            bytes[off + 1] = static_cast<uint8_t>(v >> 8);
+        };
+        const auto put32 = [&](size_t off, uint32_t v) {
+            for (int i = 0; i < 4; ++i) bytes[off + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+        bytes[0] = 0x7f; bytes[1] = 'E'; bytes[2] = 'L'; bytes[3] = 'F';
+        bytes[4] = 1; bytes[5] = 1; bytes[6] = 1;
+        put16(16, 2);     // ET_EXEC
+        put16(18, 243);   // EM_RISCV
+        put32(20, 1);
+        put32(24, 0x1000);  // entry
+        put32(32, 88);      // shoff
+        put16(40, 52);      // ehsize
+        put16(46, 40);      // shentsize
+        put16(48, 3);       // shnum
+        put16(50, 2);       // shstrndx
+        for (int i = 0; i < 4; ++i) put32(52 + 4 * i, text[i]);
+        const char* names = "\0.text\0.shstrtab\0";
+        for (int i = 0; i < 17; ++i) bytes[68 + i] = static_cast<uint8_t>(names[i]);
+        // .text shdr at 88+40: name=1 PROGBITS ALLOC|EXEC addr=0x1000 off=52 size=16
+        put32(128 + 0, 1); put32(128 + 4, 1); put32(128 + 8, 6);
+        put32(128 + 12, 0x1000); put32(128 + 16, 52); put32(128 + 20, 16);
+        // .shstrtab shdr at 88+80: name=7 STRTAB off=68 size=17
+        put32(168 + 0, 7); put32(168 + 4, 3);
+        put32(168 + 16, 68); put32(168 + 20, 17);
+        return bytes;
+    };
+    const auto load = [](const std::vector<uint8_t>& bytes) {
+        const char* path = "dc_test_ijcfg.elf";
+        {
+            std::ofstream out(path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size()));
+        }
+        std::string error;
+        auto elf = dc::ElfFile::load(path, error);
+        std::remove(path);
+        return elf;
+    };
+
+    // lui t0,0x1 ; jr t0 ; addi a0,x0,7 ; ret  — case body after the jr.
+    const uint32_t indirect[4] = {0x000012b7u, 0x00028067u, 0x00700513u, 0x00008067u};
+    auto elf = load(buildElf(indirect));
+    CHECK(elf.has_value());
+    if (elf) {
+        dc::ElfSymbol sym;
+        sym.name = "jf";
+        sym.value = 0x1000;
+        sym.size = 16;
+        std::string error;
+        auto fn = dc::buildFunction(*elf, sym, error);
+        CHECK(fn.has_value());
+        if (fn) {
+            CHECK(fn->hasIndirectJump);
+            CHECK(fn->blocks.size() == 2);
+            if (fn->blocks.size() == 2) {
+                CHECK(fn->blocks[0].start == 0x1000);
+                CHECK(fn->blocks[0].term.kind == dc::TermKind::IndirectJump);
+                CHECK(fn->blocks[1].start == 0x1008);
+                CHECK(fn->blocks[1].term.kind == dc::TermKind::Return);
+            }
+        }
+    }
+
+    // addi a0,x0,1 ; ret ; addi a0,x0,7 ; ret — no indirect jump: the trailing
+    // dead code must still be dropped (existing behavior unchanged).
+    const uint32_t direct[4] = {0x00100513u, 0x00008067u, 0x00700513u, 0x00008067u};
+    elf = load(buildElf(direct));
+    CHECK(elf.has_value());
+    if (elf) {
+        dc::ElfSymbol sym;
+        sym.name = "df";
+        sym.value = 0x1000;
+        sym.size = 16;
+        std::string error;
+        auto fn = dc::buildFunction(*elf, sym, error);
+        CHECK(fn.has_value());
+        if (fn) {
+            CHECK(!fn->hasIndirectJump);
+            CHECK(fn->blocks.size() == 1);
+        }
+    }
+}
+
+void testEmitPolish() {
+    // Large immediates print as hex, small ones stay decimal.
+    CHECK(dc::formatExpr(dc::Expr::makeImm(0x12345678)) == "0x12345678");
+    CHECK(dc::formatExpr(dc::Expr::makeImm(-4096)) == "-0x1000");
+    CHECK(dc::formatExpr(dc::Expr::makeImm(4095)) == "4095");
+    CHECK(dc::formatExpr(dc::Expr::makeImm(-1)) == "-1");
+
+    // Symbol names that collide with C++ keywords get sanitized.
+    dc::Function kw;
+    kw.name = "class";
+    kw.address = 0x1000;
+    dc::ElfFile emptyElf;
+    const std::string kwOut = dc::emitFunction(kw, emptyElf);
+    CHECK(kwOut.find("class_") != std::string::npos);
+
+    // A conditional branch whose fallthrough leaves the function is a
+    // conditional tail call on the not-taken path, not a fabricated return.
+    dc::Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    dc::BasicBlock b0;
+    b0.id = 0;
+    b0.start = 0x1000;
+    b0.end = 0x1004;
+    b0.term.kind = dc::TermKind::CondJump;
+    b0.term.cond = dc::Expr::makeBin(dc::BinOp::Ne, dc::Expr::makeReg(dc::rv::A0), dc::Expr::makeImm(0));
+    b0.term.target = 0x1004;
+    b0.term.fallthrough = 0x9000;
+    b0.succ = {1};
+    dc::BasicBlock b1;
+    b1.id = 1;
+    b1.start = 0x1004;
+    b1.end = 0x1008;
+    b1.term.kind = dc::TermKind::Return;
+    fn.blocks = {b0, b1};
+    fn.entry = 0;
+    const std::string out = dc::emitFunction(fn, emptyElf);
+    CHECK(out.find("sub_9000") != std::string::npos);
+
+    // Both edges external: both paths must call out.
+    fn.blocks.resize(1);
+    fn.blocks[0].succ.clear();
+    fn.blocks[0].term.target = 0x9000;
+    fn.blocks[0].term.fallthrough = 0xa000;
+    const std::string out2 = dc::emitFunction(fn, emptyElf);
+    CHECK(out2.find("sub_9000") != std::string::npos);
+    CHECK(out2.find("sub_a000") != std::string::npos);
+
+    // Type-aware cast elision: a provably-int32 composite operand of >> drops
+    // the (int32_t) wrap but keeps needed parens; a uint32 load keeps it.
+    const auto a0 = dc::Expr::makeReg(dc::rv::A0);
+    const auto a1 = dc::Expr::makeReg(dc::rv::A1);
+    const auto sarAdd = dc::formatExpr(dc::Expr::makeBin(dc::BinOp::Sar,
+        dc::Expr::makeBin(dc::BinOp::Add, a0, dc::Expr::makeImm(7)),
+        dc::Expr::makeImm(3)));
+    CHECK(sarAdd == "((a0 + 7) >> 3)");
+    const auto sarU32 = dc::formatExpr(dc::Expr::makeBin(dc::BinOp::Sar,
+        dc::Expr::makeLoad(a1, 4, false), dc::Expr::makeImm(3)));
+    CHECK(sarU32.find("(int32_t)") != std::string::npos);
+    // Provably-uint32 operands of >>u drop (uint32_t); signed composites keep it.
+    const auto shrDivu = dc::formatExpr(dc::Expr::makeBin(dc::BinOp::Shr,
+        dc::Expr::makeBin(dc::BinOp::DivU, a0, a1), dc::Expr::makeImm(3)));
+    CHECK(shrDivu.find("(uint32_t)(uint32_t)") == std::string::npos);
+    const auto shrAdd = dc::formatExpr(dc::Expr::makeBin(dc::BinOp::Shr,
+        dc::Expr::makeBin(dc::BinOp::Add, a0, a1), dc::Expr::makeImm(3)));
+    CHECK(shrAdd.find("(uint32_t)(a0 + a1)") != std::string::npos);
+}
+
+void testFrameRecovery() {
+    // sp -= 16; [sp+12] = ra; a0 = 2; ra = [sp+12]; sp += 16; return
+    // The closed ra save/restore pair and the frame adjustments must vanish.
+    dc::Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    dc::BasicBlock b;
+    b.id = 0;
+    b.start = 0x1000;
+    b.end = 0x1020;
+    const auto spPlus = [](int k) {
+        return dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(dc::rv::SP), dc::Expr::makeImm(k));
+    };
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::SP, spPlus(-16)));
+    b.stmts.push_back(dc::Stmt::makeStore(spPlus(12), dc::Expr::makeReg(dc::rv::RA), 4));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A0, dc::Expr::makeImm(2)));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::RA, dc::Expr::makeLoad(spPlus(12), 4, true)));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::SP, spPlus(16)));
+    b.term.kind = dc::TermKind::Return;
+    fn.blocks.push_back(b);
+
+    dc::recoverFrame(fn);
+
+    // `a0 = 2` folds into the return value; nothing else may remain.
+    CHECK(fn.blocks[0].stmts.empty());
+    CHECK(fn.blocks[0].term.retVal &&
+          fn.blocks[0].term.retVal->kind == dc::Expr::Kind::Imm &&
+          fn.blocks[0].term.retVal->imm == 2);
+    for (const auto& stmt : fn.blocks[0].stmts) {
+        CHECK(stmt.kind != dc::StmtKind::Store);
+        if (stmt.kind == dc::StmtKind::Assign) {
+            CHECK(stmt.dst != dc::rv::SP);
+            CHECK(stmt.dst != dc::rv::RA);
+            CHECK(!dc::exprReadsReg(stmt.value, dc::rv::SP));
+        }
+    }
+}
+
+void testFrameRecoveryAbort() {
+    // Byte-wide stack access: recovery must bail out and leave the IR intact.
+    dc::Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    dc::BasicBlock b;
+    b.id = 0;
+    b.start = 0x1000;
+    b.end = 0x1010;
+    const auto spPlus = [](int k) {
+        return dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(dc::rv::SP), dc::Expr::makeImm(k));
+    };
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::SP, spPlus(-16)));
+    b.stmts.push_back(dc::Stmt::makeStore(spPlus(8), dc::Expr::makeImm(65), 1));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::SP, spPlus(16)));
+    b.term.kind = dc::TermKind::Return;
+    fn.blocks.push_back(b);
+
+    dc::recoverFrame(fn);
+
+    CHECK(fn.blocks[0].stmts.size() == 3);
+    if (fn.blocks[0].stmts.size() == 3) {
+        CHECK(fn.blocks[0].stmts[1].kind == dc::StmtKind::Store);
+    }
+}
+
+void testFrameRecoveryOverlapAbort() {
+    // Overlapping word accesses at *different* offsets: sw -20(sp) covers
+    // [-20,-16) and sw -18(sp) covers [-18,-14). Promoting both to
+    // independent slot registers would lose the half-word clobber, so
+    // recovery must bail and leave the IR intact.
+    dc::Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    dc::BasicBlock b;
+    b.id = 0;
+    b.start = 0x1000;
+    b.end = 0x1010;
+    const auto spPlus = [](int k) {
+        return dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(dc::rv::SP), dc::Expr::makeImm(k));
+    };
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::SP, spPlus(-32)));
+    b.stmts.push_back(dc::Stmt::makeStore(spPlus(12), dc::Expr::makeReg(dc::rv::A0), 4));
+    b.stmts.push_back(dc::Stmt::makeStore(spPlus(14), dc::Expr::makeReg(dc::rv::A1), 4));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A2,
+                                           dc::Expr::makeLoad(spPlus(12), 4, true)));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::SP, spPlus(32)));
+    b.term.kind = dc::TermKind::Return;
+    fn.blocks.push_back(b);
+
+    dc::recoverFrame(fn);
+
+    // Recovery aborted: all five statements survive, stores stay stores.
+    CHECK(fn.blocks[0].stmts.size() == 5);
+    if (fn.blocks[0].stmts.size() == 5) {
+        CHECK(fn.blocks[0].stmts[1].kind == dc::StmtKind::Store);
+        CHECK(fn.blocks[0].stmts[2].kind == dc::StmtKind::Store);
+        CHECK(fn.blocks[0].stmts[0].dst == dc::rv::SP);
+        CHECK(fn.blocks[0].stmts[4].dst == dc::rv::SP);
+    }
+}
+
+void testFramePointerRecovery() {
+    // GCC -O0 shape: sp -= 32; save ra/s0; s0 = sp + 32; locals accessed as
+    // s0 - N (word slots promote, the byte slot stays a raw deref).
+    dc::Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    dc::BasicBlock b;
+    b.id = 0;
+    b.start = 0x1000;
+    b.end = 0x1040;
+    const auto spK = [](int k) {
+        return dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(dc::rv::SP),
+                                 dc::Expr::makeImm(k));
+    };
+    const auto s0K = [](int k) {
+        return dc::Expr::makeBin(dc::BinOp::Sub, dc::Expr::makeReg(dc::rv::S0),
+                                 dc::Expr::makeImm(k));
+    };
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::SP, spK(-32)));
+    b.stmts.push_back(dc::Stmt::makeStore(spK(28), dc::Expr::makeReg(dc::rv::RA), 4));
+    b.stmts.push_back(dc::Stmt::makeStore(spK(24), dc::Expr::makeReg(dc::rv::S0), 4));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::S0, spK(32)));
+    b.stmts.push_back(dc::Stmt::makeStore(s0K(20), dc::Expr::makeReg(dc::rv::A0), 4));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A2,
+                                           dc::Expr::makeLoad(s0K(20), 4, true)));
+    b.stmts.push_back(dc::Stmt::makeStore(s0K(21), dc::Expr::makeReg(dc::rv::A2), 1));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::RA,
+                                           dc::Expr::makeLoad(spK(28), 4, true)));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::S0,
+                                           dc::Expr::makeLoad(spK(24), 4, true)));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::SP, spK(32)));
+    b.term.kind = dc::TermKind::Return;
+    b.term.retVal = dc::Expr::makeReg(dc::rv::A0);
+    fn.blocks.push_back(b);
+
+    dc::recoverFrame(fn);
+
+    const auto& stmts = fn.blocks[0].stmts;
+    // No sp adjustments and no surviving fp-setup assign.
+    for (const auto& s : stmts) {
+        if (s.kind == dc::StmtKind::Assign) {
+            CHECK(s.dst != dc::rv::SP);
+            CHECK(!(s.dst == dc::rv::S0 && dc::exprReadsReg(s.value, dc::rv::SP)));
+        }
+    }
+    // The frame pointer is fully substituted: nothing reads s0 anymore, and
+    // the word slots promoted away — the only memory op left is the raw
+    // byte store (its width survives in the dereference).
+    bool sawByteStore = false;
+    bool sawWideMem = false;
+    for (const auto& s : stmts) {
+        if (dc::exprReadsReg(s.kind == dc::StmtKind::Assign ? s.value : nullptr, dc::rv::S0))
+            CHECK(false);
+        if (s.kind == dc::StmtKind::Store) {
+            CHECK(!dc::exprReadsReg(s.addr, dc::rv::S0));
+            CHECK(!dc::exprReadsReg(s.value, dc::rv::S0));
+            if (s.width == 1) sawByteStore = true;
+            if (s.width == 4) sawWideMem = true;
+        }
+        if (s.kind == dc::StmtKind::Assign && s.value &&
+            s.value->kind == dc::Expr::Kind::Load)
+            sawWideMem = true;
+    }
+    CHECK(sawByteStore);
+    CHECK(!sawWideMem);
+}
+
+void testFrameStructRecovery() {
+    // Heuristic stack-struct recovery: promoted frame slots (0x100 + depth)
+    // at consecutive 4-byte depths group into a packed struct whose members
+    // print `s.f_<off>`; gapped and single slots stay scalar `local_N`.
+    dc::ElfFile emptyElf;
+    const auto slotReg = [](int depth) { return 0x100 + static_cast<uint32_t>(depth); };
+    const auto oneBlock = [](std::vector<dc::Stmt> stmts, dc::ExprPtr retVal) {
+        dc::Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1008;
+        b.stmts = std::move(stmts);
+        b.term.kind = dc::TermKind::Return;
+        b.term.retVal = std::move(retVal);
+        fn.blocks.push_back(b);
+        return fn;
+    };
+    const auto add3 = [](uint32_t a, uint32_t b, uint32_t c) {
+        return dc::Expr::makeBin(dc::BinOp::Add,
+                                 dc::Expr::makeBin(dc::BinOp::Add,
+                                                   dc::Expr::makeReg(a),
+                                                   dc::Expr::makeReg(b)),
+                                 dc::Expr::makeReg(c));
+    };
+    {   // Adjacent depths 4/8 form one struct; the gapped depth-16 slot
+        // stays a scalar local.
+        auto fn = oneBlock(
+            {dc::Stmt::makeAssign(slotReg(4), dc::Expr::makeReg(dc::rv::A0)),
+             dc::Stmt::makeAssign(slotReg(8), dc::Expr::makeReg(dc::rv::A1)),
+             dc::Stmt::makeAssign(slotReg(16), dc::Expr::makeReg(dc::rv::A2))},
+            add3(slotReg(4), slotReg(8), slotReg(16)));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("struct __attribute__((packed)) S_frame_4") != std::string::npos);
+        CHECK(out.find("struct S_frame_4 s = {0};") != std::string::npos);
+        CHECK(out.find("s.f_0 = a0;") != std::string::npos);
+        CHECK(out.find("s.f_4 = a1;") != std::string::npos);
+        CHECK(out.find("local_16 = a2;") != std::string::npos ||
+              out.find("int32_t local_16 = a2;") != std::string::npos);
+        CHECK(out.find("return s.f_0 + s.f_4 + local_16;") != std::string::npos);
+        CHECK(out.find("local_4") == std::string::npos);
+        CHECK(out.find("local_8") == std::string::npos);
+    }
+    {   // Gapped slots (depths 4 and 16) never merge: both stay scalar.
+        auto fn = oneBlock(
+            {dc::Stmt::makeAssign(slotReg(4), dc::Expr::makeReg(dc::rv::A0)),
+             dc::Stmt::makeAssign(slotReg(16), dc::Expr::makeReg(dc::rv::A1))},
+            dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(slotReg(4)),
+                              dc::Expr::makeReg(slotReg(16))));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("S_frame") == std::string::npos);
+        CHECK(out.find("local_4") != std::string::npos);
+        CHECK(out.find("local_16") != std::string::npos);
+    }
+    {   // A single slot never forms a struct.
+        auto fn = oneBlock(
+            {dc::Stmt::makeAssign(slotReg(4), dc::Expr::makeReg(dc::rv::A0))},
+            dc::Expr::makeReg(slotReg(4)));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("S_frame") == std::string::npos);
+        CHECK(out.find("local_4") != std::string::npos);
+    }
+    {   // DWARF frame slots win: the same adjacent slots stay scalar when
+        // debug info already names stack accesses for the function.
+        auto fn = oneBlock(
+            {dc::Stmt::makeAssign(slotReg(4), dc::Expr::makeReg(dc::rv::A0)),
+             dc::Stmt::makeAssign(slotReg(8), dc::Expr::makeReg(dc::rv::A1))},
+            dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(slotReg(4)),
+                              dc::Expr::makeReg(slotReg(8))));
+        dc::FnFrameSlots fs;
+        fs[0x1000] = {dc::FrameSlot{-4, "x", "int32_t", 4, false}};
+        const std::string out = dc::emitFunction(
+            fn, emptyElf, true, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, &fs);
+        CHECK(out.find("S_frame") == std::string::npos);
+        CHECK(out.find("s.f_0") == std::string::npos);
+        CHECK(out.find("local_4") != std::string::npos);
+        CHECK(out.find("local_8") != std::string::npos);
+    }
+    {   // Three contiguous slots produce f_0/f_4/f_8 in one struct.
+        auto fn = oneBlock(
+            {dc::Stmt::makeAssign(slotReg(4), dc::Expr::makeReg(dc::rv::A0)),
+             dc::Stmt::makeAssign(slotReg(8), dc::Expr::makeReg(dc::rv::A1)),
+             dc::Stmt::makeAssign(slotReg(12), dc::Expr::makeReg(dc::rv::A2))},
+            add3(slotReg(4), slotReg(8), slotReg(12)));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("S_frame_4") != std::string::npos);
+        CHECK(out.find("s.f_0") != std::string::npos);
+        CHECK(out.find("s.f_4") != std::string::npos);
+        CHECK(out.find("s.f_8") != std::string::npos);
+    }
+}
+
+void testSignatureAndSimplify() {
+    dc::Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    dc::BasicBlock block;
+    block.id = 0;
+    block.start = 0x1000;
+    block.end = 0x1008;
+    block.stmts.push_back(dc::Stmt::makeAssign(
+        dc::rv::A0, dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(dc::rv::A0),
+                                      dc::Expr::makeReg(dc::rv::A1))));
+    block.term.kind = dc::TermKind::Return;
+    fn.blocks.push_back(block);
+
+    auto sig = dc::analyzeSignature(fn);
+    CHECK(sig.params.size() == 2);
+    if (sig.params.size() == 2) {
+        CHECK(sig.params[0] == dc::rv::A0);
+        CHECK(sig.params[1] == dc::rv::A1);
+    }
+
+    fn.blocks[0].stmts.clear();
+    fn.blocks[0].stmts.push_back(dc::Stmt::makeAssign(dc::rv::A0, dc::Expr::makeImm(2)));
+    fn.blocks[0].stmts.push_back(dc::Stmt::makeAssign(dc::rv::A1, dc::Expr::makeImm(3)));
+    fn.blocks[0].stmts.push_back(dc::Stmt::makeAssign(
+        dc::rv::A0, dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(dc::rv::A0),
+                                      dc::Expr::makeReg(dc::rv::A1))));
+    dc::simplifyFunction(fn);
+    CHECK(fn.blocks[0].term.retVal);
+    CHECK(fn.blocks[0].term.retVal->kind == dc::Expr::Kind::Imm);
+    CHECK(fn.blocks[0].term.retVal->imm == 5);
+}
+
+void testSsaStraightLine() {
+    using namespace dc;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    BasicBlock b;
+    b.id = 0; b.start = 0x1000; b.end = 0x100c;
+    b.stmts.push_back(Stmt::makeAssign(rv::A0,
+        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeReg(rv::A1))));
+    b.stmts.push_back(Stmt::makeAssign(rv::A0,
+        Expr::makeBin(BinOp::Mul, Expr::makeReg(rv::A0), Expr::makeImm(2))));
+    b.term.kind = TermKind::Return;
+    fn.blocks.push_back(b);
+    fn.entry = 0;
+
+    SsaForm ssa = constructSsa(fn);
+    // a0: live-in + two defs = 3 versions; a1: live-in only = 1.
+    CHECK(ssa.countVersions(rv::A0) == 3);
+    CHECK(ssa.countVersions(rv::A1) == 1);
+    // stmt0 reads the live-in a0 (block == -1).
+    auto r0 = ssa.readVersion.find(std::make_tuple(0, 0, rv::A0));
+    CHECK(r0 != ssa.readVersion.end());
+    if (r0 != ssa.readVersion.end()) CHECK(ssa.version(r0->second).block == -1);
+    // stmt1 reads the a0 defined by stmt0.
+    auto r1 = ssa.readVersion.find(std::make_tuple(0, 1, rv::A0));
+    CHECK(r1 != ssa.readVersion.end());
+    if (r1 != ssa.readVersion.end()) {
+        CHECK(ssa.version(r1->second).block == 0);
+        CHECK(ssa.version(r1->second).stmt == 0);
+    }
+    // terminator reads the a0 defined by stmt1.
+    auto rt = ssa.readVersion.find(std::make_tuple(0, 2, rv::A0));
+    CHECK(rt != ssa.readVersion.end());
+    if (rt != ssa.readVersion.end()) CHECK(ssa.version(rt->second).stmt == 1);
+}
+
+void testSsaDiamondPhi() {
+    using namespace dc;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    BasicBlock b0;
+    b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+    b0.term.kind = TermKind::CondJump;
+    b0.term.cond = Expr::makeBin(BinOp::Lt, Expr::makeReg(rv::A0), Expr::makeReg(rv::A1));
+    b0.term.target = 0x1010; b0.term.fallthrough = 0x1008;
+    b0.succ = {2, 1};
+    BasicBlock b1;
+    b1.id = 1; b1.start = 0x1008; b1.end = 0x1010;
+    b1.stmts.push_back(Stmt::makeAssign(rv::A0,
+        Expr::makeBin(BinOp::Sub, Expr::makeReg(rv::A0), Expr::makeReg(rv::A1))));
+    b1.term.kind = TermKind::Jump; b1.term.target = 0x1018; b1.succ = {3};
+    BasicBlock b2;
+    b2.id = 2; b2.start = 0x1010; b2.end = 0x1018;
+    b2.stmts.push_back(Stmt::makeAssign(rv::A0,
+        Expr::makeBin(BinOp::Sub, Expr::makeReg(rv::A1), Expr::makeReg(rv::A0))));
+    b2.term.kind = TermKind::Jump; b2.term.target = 0x1018; b2.succ = {3};
+    BasicBlock b3;
+    b3.id = 3; b3.start = 0x1018; b3.end = 0x1020;
+    b3.stmts.push_back(Stmt::makeAssign(rv::A0,
+        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeImm(1))));
+    b3.term.kind = TermKind::Return;
+    fn.blocks = {b0, b1, b2, b3};
+    fn.entry = 0;
+
+    SsaForm ssa = constructSsa(fn);
+    int phiId = -1;
+    for (const auto& v : ssa.versions)
+        if (v.reg == rv::A0 && v.isPhi && v.block == 3) phiId = static_cast<int>(v.id);
+    CHECK(phiId >= 0);
+    if (phiId >= 0) {
+        const auto& phi = ssa.version(static_cast<uint32_t>(phiId));
+        CHECK(phi.phiArgs.size() == 2);
+        auto r = ssa.readVersion.find(std::make_tuple(3, 0, rv::A0));
+        CHECK(r != ssa.readVersion.end());
+        if (r != ssa.readVersion.end()) CHECK(r->second == static_cast<uint32_t>(phiId));
+        bool sawB1 = false, sawB2 = false;
+        for (uint32_t arg : phi.phiArgs) {
+            const auto& av = ssa.version(arg);
+            if (av.block == 1 && av.stmt == 0) sawB1 = true;
+            if (av.block == 2 && av.stmt == 0) sawB2 = true;
+        }
+        CHECK(sawB1);
+        CHECK(sawB2);
+    }
+}
+
+void testSsaLoopPhi() {
+    using namespace dc;
+    Function fn;
+    fn.name = "sum";
+    fn.address = 0x1000;
+    BasicBlock b0;
+    b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+    b0.stmts.push_back(Stmt::makeAssign(rv::T0, Expr::makeImm(0)));
+    b0.stmts.push_back(Stmt::makeAssign(rv::T1, Expr::makeImm(1)));
+    b0.term.kind = TermKind::Jump; b0.term.target = 0x1008; b0.succ = {1};
+    BasicBlock b1;
+    b1.id = 1; b1.start = 0x1008; b1.end = 0x1010;
+    b1.term.kind = TermKind::CondJump;
+    b1.term.cond = Expr::makeBin(BinOp::Lt, Expr::makeReg(rv::A0), Expr::makeReg(rv::T1));
+    b1.term.target = 0x1018; b1.term.fallthrough = 0x1010;
+    b1.succ = {3, 2};
+    BasicBlock b2;
+    b2.id = 2; b2.start = 0x1010; b2.end = 0x1018;
+    b2.stmts.push_back(Stmt::makeAssign(rv::T0,
+        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0), Expr::makeReg(rv::T1))));
+    b2.stmts.push_back(Stmt::makeAssign(rv::T1,
+        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T1), Expr::makeImm(1))));
+    b2.term.kind = TermKind::Jump; b2.term.target = 0x1008; b2.succ = {1};
+    BasicBlock b3;
+    b3.id = 3; b3.start = 0x1018; b3.end = 0x1020;
+    b3.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeReg(rv::T0)));
+    b3.term.kind = TermKind::Return;
+    fn.blocks = {b0, b1, b2, b3};
+    fn.entry = 0;
+
+    SsaForm ssa = constructSsa(fn);
+    int phiT0 = -1, phiT1 = -1;
+    for (const auto& v : ssa.versions) {
+        if (v.isPhi && v.block == 1) {
+            if (v.reg == rv::T0) phiT0 = static_cast<int>(v.id);
+            if (v.reg == rv::T1) phiT1 = static_cast<int>(v.id);
+        }
+    }
+    CHECK(phiT0 >= 0);
+    CHECK(phiT1 >= 0);
+    if (phiT0 >= 0) {
+        // The loop body reads t0 through the header phi.
+        auto r = ssa.readVersion.find(std::make_tuple(2, 0, rv::T0));
+        CHECK(r != ssa.readVersion.end());
+        if (r != ssa.readVersion.end()) CHECK(r->second == static_cast<uint32_t>(phiT0));
+        // Phi args: preheader init (block0) and backedge update (block2).
+        const auto& phi = ssa.version(static_cast<uint32_t>(phiT0));
+        CHECK(phi.phiArgs.size() == 2);
+        bool sawInit = false, sawBackedge = false;
+        for (uint32_t arg : phi.phiArgs) {
+            const auto& av = ssa.version(arg);
+            if (av.block == 0) sawInit = true;
+            if (av.block == 2 && av.stmt == 0) sawBackedge = true;
+        }
+        CHECK(sawInit);
+        CHECK(sawBackedge);
+    }
+}
+
+void testSsaCallClobber() {
+    using namespace dc;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    BasicBlock b;
+    b.id = 0; b.start = 0x1000; b.end = 0x1010;
+    b.stmts.push_back(Stmt::makeAssign(rv::T0,
+        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeImm(1))));
+    Stmt call = Stmt::makeCall(Expr::makeImm(0x2000), {Expr::makeReg(rv::A0)});
+    call.argCount = 1;
+    b.stmts.push_back(call);
+    b.stmts.push_back(Stmt::makeAssign(rv::A0,
+        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0), Expr::makeImm(2))));
+    b.term.kind = TermKind::Return;
+    fn.blocks = {b};
+    fn.entry = 0;
+
+    SsaForm ssa = constructSsa(fn);
+    // t0 read after the call must be the call's clobber version (stmt1), not
+    // the pre-call definition at stmt0.
+    auto r = ssa.readVersion.find(std::make_tuple(0, 2, rv::T0));
+    CHECK(r != ssa.readVersion.end());
+    if (r != ssa.readVersion.end()) {
+        CHECK(ssa.version(r->second).block == 0);
+        CHECK(ssa.version(r->second).stmt == 1);
+    }
+    // a0 read as the call argument (stmt1) is the live-in value (no prior def).
+    auto ra = ssa.readVersion.find(std::make_tuple(0, 1, rv::A0));
+    CHECK(ra != ssa.readVersion.end());
+    if (ra != ssa.readVersion.end()) CHECK(ssa.version(ra->second).block == -1);
+}
+
+void testSsaPropagation() {
+    using namespace dc;
+    const auto lastA0Mul = [](const Function& f) -> ExprPtr {
+        ExprPtr found;
+        for (const auto& b : f.blocks) {
+            for (const auto& s : b.stmts)
+                if (s.kind == StmtKind::Assign && s.dst == rv::A0 && s.value &&
+                    s.value->kind == Expr::Kind::Bin && s.value->binOp == BinOp::Mul)
+                    found = s.value;
+            if (b.term.retVal && b.term.retVal->kind == Expr::Kind::Bin &&
+                b.term.retVal->binOp == BinOp::Mul)
+                found = b.term.retVal;
+        }
+        return found;
+    };
+    // Positive: t0 = a0+5 inlines into a0 = t0*2 (a0 not redefined between).
+    {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x100c;
+        b.stmts.push_back(Stmt::makeAssign(rv::T0,
+            Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeImm(5))));
+        b.stmts.push_back(Stmt::makeAssign(rv::A0,
+            Expr::makeBin(BinOp::Mul, Expr::makeReg(rv::T0), Expr::makeImm(3))));
+        b.term.kind = TermKind::Return;
+        fn.blocks = {b};
+        fn.entry = 0;
+        simplifyFunction(fn);
+        ExprPtr v = lastA0Mul(fn);
+        CHECK(v != nullptr);
+        if (v) CHECK(!exprReadsReg(v, rv::T0));
+    }
+    // Invalidation: a0 is redefined between t0's def and its use by a value
+    // that stays live (an impure load cannot inline), so t0's `a0 + 5` value
+    // is stale and must NOT be inlined — `return (a0_new + 5) * a0_new`
+    // would observe the wrong a0.
+    {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1010;
+        b.stmts.push_back(Stmt::makeAssign(rv::T0,
+            Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeImm(5))));
+        b.stmts.push_back(Stmt::makeAssign(rv::A0,
+            Expr::makeLoad(Expr::makeReg(rv::A1), 4, true)));
+        b.stmts.push_back(Stmt::makeAssign(rv::A0,
+            Expr::makeBin(BinOp::Mul, Expr::makeReg(rv::T0), Expr::makeReg(rv::A0))));
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeReg(rv::A0);
+        fn.blocks = {b};
+        fn.entry = 0;
+        simplifyFunction(fn);
+        ExprPtr v = lastA0Mul(fn);
+        CHECK(v != nullptr);
+        // Adjacent-assign merging absorbs the load into the multiply, and
+        // t0 then inlines — the `a0 + 5` operand must still read the
+        // PRE-load a0 (a plain Reg), never the load result. Inlining the
+        // post-load a0 here would be the stale-value bug.
+        if (v && v->kind == Expr::Kind::Bin) {
+            const ExprPtr& add =
+                (v->lhs && v->lhs->kind == Expr::Kind::Bin) ? v->lhs : v->rhs;
+            CHECK(add && add->kind == Expr::Kind::Bin && add->binOp == BinOp::Add);
+            if (add && add->kind == Expr::Kind::Bin)
+                CHECK(add->lhs && add->lhs->kind == Expr::Kind::Reg &&
+                      add->lhs->reg == rv::A0);
+        }
+    }
+    // Multi-use: t0 = a0+5 read twice in one expression keeps its temporary
+    // (non-trivial value, uses > 1) instead of being inlined at both sites.
+    {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1010;
+        b.stmts.push_back(Stmt::makeAssign(rv::T0,
+            Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeImm(5))));
+        b.stmts.push_back(Stmt::makeAssign(rv::A0,
+            Expr::makeBin(BinOp::Add,
+                Expr::makeBin(BinOp::Mul, Expr::makeReg(rv::T0), Expr::makeImm(3)),
+                Expr::makeReg(rv::T0))));
+        b.term.kind = TermKind::Return;
+        fn.blocks = {b};
+        fn.entry = 0;
+        simplifyFunction(fn);
+        bool keptDef = false, stillReads = false;
+        for (const auto& s : fn.blocks[0].stmts) {
+            if (s.kind == StmtKind::Assign && s.dst == rv::T0) keptDef = true;
+            if (s.kind == StmtKind::Assign && s.dst == rv::A0 && s.value &&
+                exprReadsReg(s.value, rv::T0)) stillReads = true;
+        }
+        if (fn.blocks[0].term.retVal && exprReadsReg(fn.blocks[0].term.retVal, rv::T0))
+            stillReads = true;
+        CHECK(keptDef);
+        CHECK(stillReads);
+    }
+    // Multi-use but trivial (a copy): still inlines — only cost >= 3 gates.
+    {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1010;
+        b.stmts.push_back(Stmt::makeAssign(rv::T0, Expr::makeReg(rv::A0)));
+        b.stmts.push_back(Stmt::makeAssign(rv::A0,
+            Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0), Expr::makeReg(rv::T0))));
+        b.term.kind = TermKind::Return;
+        fn.blocks = {b};
+        fn.entry = 0;
+        simplifyFunction(fn);
+        bool stillReads = false;
+        for (const auto& s : fn.blocks[0].stmts)
+            if (s.kind == StmtKind::Assign && s.dst == rv::A0 && s.value &&
+                exprReadsReg(s.value, rv::T0)) stillReads = true;
+        CHECK(!stillReads);
+    }
+    // Self-inverse pairs: adjacent `r = -r` / `r = ~r` assignments cancel.
+    {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1010;
+        auto neg = [] { return Expr::makeUn(UnOp::Neg, Expr::makeReg(rv::A0)); };
+        auto bnot = [] { return Expr::makeUn(UnOp::BitNot, Expr::makeReg(rv::A0)); };
+        b.stmts.push_back(Stmt::makeAssign(rv::A0, neg()));
+        b.stmts.push_back(Stmt::makeAssign(rv::A0, neg()));
+        b.stmts.push_back(Stmt::makeAssign(rv::A0, bnot()));
+        b.stmts.push_back(Stmt::makeAssign(rv::A0, bnot()));
+        b.term.kind = TermKind::Return;
+        fn.blocks = {b};
+        fn.entry = 0;
+        simplifyFunction(fn);
+        CHECK(fn.blocks[0].stmts.empty());
+    }
+    // Self-assignments are no-ops and drop entirely (their self-read must
+    // not keep the statement — or an earlier dead def — alive).
+    {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1010;
+        b.stmts.push_back(Stmt::makeAssign(rv::T0, Expr::makeReg(rv::A0)));
+        b.stmts.push_back(Stmt::makeAssign(rv::T0, Expr::makeReg(rv::T0)));
+        b.term.kind = TermKind::Return;
+        fn.blocks = {b};
+        fn.entry = 0;
+        simplifyFunction(fn);
+        CHECK(fn.blocks[0].stmts.empty());
+    }
+    // Non-cancelling shapes: different registers, mixed ops, and an
+    // intervening statement all keep both assignments.
+    {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1018;
+        auto negA0 = [] { return Expr::makeUn(UnOp::Neg, Expr::makeReg(rv::A0)); };
+        auto negA1 = [] { return Expr::makeUn(UnOp::Neg, Expr::makeReg(rv::A1)); };
+        auto bnotA0 = [] { return Expr::makeUn(UnOp::BitNot, Expr::makeReg(rv::A0)); };
+        b.stmts.push_back(Stmt::makeAssign(rv::A0, negA0()));
+        b.stmts.push_back(Stmt::makeAssign(rv::A1, negA1()));
+        b.stmts.push_back(Stmt::makeAssign(rv::A0, bnotA0()));
+        b.stmts.push_back(Stmt::makeAssign(rv::A0, negA0()));
+        // Keep a1 live so dead-assign elimination does not confound the count.
+        b.stmts.push_back(Stmt::makeAssign(rv::A0,
+            Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeReg(rv::A1))));
+        b.term.kind = TermKind::Return;
+        fn.blocks = {b};
+        fn.entry = 0;
+        simplifyFunction(fn);
+        // The final a0 = a0 + a1 folds into the return value, the adjacent
+        // same-dst assigns compose into it, and the post-fixpoint
+        // self-referential inline then folds every remaining self-read def
+        // into the return expression — no assigns remain.
+        CHECK(fn.blocks[0].stmts.empty());
+        CHECK(fn.blocks[0].term.retVal != nullptr);
+    }
+}
+
+void testCse() {
+    using namespace dc;
+    const auto cseTemps = [](const Function& f) {
+        int n = 0;
+        for (const auto& b : f.blocks)
+            for (const auto& s : b.stmts)
+                if (s.kind == StmtKind::Assign && s.dst >= 0x1000 && s.dst < 0x1100) ++n;
+        return n;
+    };
+    const auto mkFn = [](Stmt s) {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x100c;
+        b.stmts.push_back(std::move(s));
+        b.term.kind = TermKind::Return;
+        fn.blocks = {b};
+        fn.entry = 0;
+        return fn;
+    };
+
+    // (a0+1) and (a1+2) each occur twice -> two temps, uses become tmp regs.
+    {
+        auto x = Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeImm(1));
+        auto y = Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A1), Expr::makeImm(2));
+        Function fn = mkFn(Stmt::makeAssign(rv::A0,
+            Expr::makeBin(BinOp::Sub,
+                Expr::makeBin(BinOp::Add,
+                    Expr::makeBin(BinOp::Mul, x, y), x),
+                y)));
+        eliminateCommonSubexprs(fn);
+        CHECK(cseTemps(fn) == 2);
+        CHECK(fn.blocks[0].stmts.size() == 3);
+        const auto& last = fn.blocks[0].stmts.back();
+        CHECK(last.dst == rv::A0);
+        CHECK(!exprReadsReg(last.value, rv::A0));  // a0 lives only in the temp defs
+    }
+
+    // Load addresses are never rewritten: the (a1+4) inside the Load's
+    // address does not count, and the single value-side occurrence stays.
+    {
+        auto addr = Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A1), Expr::makeImm(4));
+        Function fn = mkFn(Stmt::makeAssign(rv::A0,
+            Expr::makeBin(BinOp::Add,
+                Expr::makeLoad(addr, 4, true), addr)));
+        eliminateCommonSubexprs(fn);
+        CHECK(cseTemps(fn) == 0);
+        CHECK(fn.blocks[0].stmts.size() == 1);
+    }
+
+    // A single occurrence is not extracted.
+    {
+        Function fn = mkFn(Stmt::makeAssign(rv::A0,
+            Expr::makeBin(BinOp::Add,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeImm(1)),
+                Expr::makeImm(2))));
+        eliminateCommonSubexprs(fn);
+        CHECK(cseTemps(fn) == 0);
+    }
+
+    // Idempotent: a second run finds nothing left to extract. (x*3)+x keeps
+    // two occurrences — x+x would fold to a shift before CSE ever sees it.
+    {
+        auto x = Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeImm(1));
+        Function fn = mkFn(Stmt::makeAssign(rv::A0,
+            Expr::makeBin(BinOp::Add,
+                Expr::makeBin(BinOp::Mul, x, Expr::makeImm(3)), x)));
+        eliminateCommonSubexprs(fn);
+        const int temps = cseTemps(fn);
+        CHECK(temps == 1);
+        eliminateCommonSubexprs(fn);
+        CHECK(cseTemps(fn) == temps);
+    }
+}
+
+void testVersionDce() {
+    using namespace dc;
+    const auto mkFn = [](std::vector<Stmt> stmts) {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1010;
+        b.stmts = std::move(stmts);
+        b.term.kind = TermKind::Return;
+        fn.blocks = {b};
+        fn.entry = 0;
+        return fn;
+    };
+    const auto countDst = [](const Function& f, uint32_t r) {
+        int n = 0;
+        for (const auto& s : f.blocks[0].stmts)
+            if (s.kind == StmtKind::Assign && s.dst == r) ++n;
+        return n;
+    };
+
+    // A def overwritten before any use is removed even though its register
+    // is read later (register-level DCE cannot see this). The surviving def
+    // folds into the return value.
+    {
+        Function fn = mkFn({
+            Stmt::makeAssign(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A1), Expr::makeImm(2))),
+            Stmt::makeAssign(rv::T0,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeImm(1))),
+            Stmt::makeAssign(rv::A0,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0), Expr::makeReg(rv::T1))),
+            Stmt::makeAssign(rv::A0,
+                Expr::makeBin(BinOp::Add,
+                    Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0), Expr::makeReg(rv::T1)),
+                    Expr::makeReg(rv::T0))),
+        });
+        simplifyFunction(fn);
+        CHECK(countDst(fn, rv::A0) == 0);
+        CHECK(fn.blocks[0].term.retVal != nullptr);
+    }
+
+    // The last def before return folds into retVal (return 2).
+    {
+        Function fn = mkFn({
+            Stmt::makeAssign(rv::A0, Expr::makeImm(1)),
+            Stmt::makeAssign(rv::A0, Expr::makeImm(2)),
+        });
+        simplifyFunction(fn);
+        CHECK(countDst(fn, rv::A0) == 0);
+        CHECK(fn.blocks[0].term.retVal &&
+              fn.blocks[0].term.retVal->kind == Expr::Kind::Imm &&
+              fn.blocks[0].term.retVal->imm == 2);
+    }
+
+    // A def read after a call resolves through the call's clobber version:
+    // locals survive calls in register-IR, so t0 = a0 must be kept.
+    {
+        auto call = Stmt::makeCall(Expr::makeImm(0x2000),
+                                   std::vector<ExprPtr>{Expr::makeReg(rv::A0),
+                                                        Expr::makeImm(5)});
+        call.argCount = 2;
+        Function fn = mkFn({
+            Stmt::makeAssign(rv::T0, Expr::makeReg(rv::A0)),
+            call,
+            Stmt::makeAssign(rv::A0,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0), Expr::makeImm(1))),
+        });
+        simplifyFunction(fn);
+        CHECK(countDst(fn, rv::T0) == 1);
+    }
+
+    // A genuinely dead def of a call-clobbered register is still removed:
+    // t1 is written, never read, and the call does not observe it.
+    {
+        auto call = Stmt::makeCall(Expr::makeImm(0x2000),
+                                   std::vector<ExprPtr>{Expr::makeReg(rv::A0)});
+        call.argCount = 1;
+        Function fn = mkFn({
+            Stmt::makeAssign(rv::T1, Expr::makeImm(9)),
+            call,
+            Stmt::makeAssign(rv::A0, Expr::makeImm(3)),
+        });
+        simplifyFunction(fn);
+        CHECK(countDst(fn, rv::T1) == 0);
+    }
+}
+
+void testPathConditions() {
+    using namespace dc;
+    const auto ret = [](uint32_t start) {
+        BasicBlock b;
+        b.start = start; b.end = start + 4;
+        b.term.kind = TermKind::Return;
+        return b;
+    };
+    const auto condJump = [](uint32_t start, ExprPtr cond, uint32_t tgt,
+                             uint32_t fall, int tid, int fid) {
+        BasicBlock b;
+        b.id = tid; b.start = start; b.end = start + 8;
+        b.term.kind = TermKind::CondJump;
+        b.term.cond = std::move(cond);
+        b.term.target = tgt;
+        b.term.fallthrough = fall;
+        b.succ = {tid, fid};
+        (void)fid;
+        return b;
+    };
+    const auto jmp = [](uint32_t start, uint32_t tgt, int id, int tid) {
+        BasicBlock b;
+        b.id = id; b.start = start; b.end = start + 4;
+        b.term.kind = TermKind::Jump;
+        b.term.target = tgt;
+        b.succ = {tid};
+        return b;
+    };
+    const auto eq0 = [] { return Expr::makeBin(BinOp::Eq, Expr::makeReg(rv::A0),
+                                               Expr::makeImm(0)); };
+
+    // Diamond: on the a0==0 edge, `a0 < 6` behind a boolean temp is provably
+    // true; on the a0!=0 edge, `a0 == 0` is provably false.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0 = condJump(0x1000, eq0(), 0x1010, 0x1020, 0, 1);
+        b0.succ = {1, 2};
+        // B1 @0x1010: a0==0 known. t0 = a0 < 6; if (t0 != 0) -> B3 else B4.
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x1010; b1.end = 0x1018;
+        b1.stmts = {
+            Stmt::makeAssign(rv::T0,
+                Expr::makeBin(BinOp::Lt, Expr::makeReg(rv::A0), Expr::makeImm(6))),
+        };
+        b1.term.kind = TermKind::CondJump;
+        b1.term.cond = Expr::makeBin(BinOp::Ne, Expr::makeReg(rv::T0),
+                                     Expr::makeImm(0));
+        b1.term.target = 0x1030; b1.term.fallthrough = 0x1040;
+        b1.succ = {3, 4};
+        // B2 @0x1020: a0!=0 known. if (a0 == 0) -> B3 else B5.
+        BasicBlock b2 = condJump(0x1020, eq0(), 0x1030, 0x1050, 2, 5);
+        b2.succ = {3, 5};
+        BasicBlock b3 = ret(0x1030); b3.id = 3;
+        BasicBlock b4 = ret(0x1040); b4.id = 4;
+        BasicBlock b5 = ret(0x1050); b5.id = 5;
+        fn.blocks = {b0, b1, b2, b3, b4, b5};
+        foldPathConditions(fn);
+        CHECK(fn.blocks[1].term.kind == TermKind::Jump);
+        CHECK(fn.blocks[1].term.target == 0x1030);
+        CHECK(fn.blocks[2].term.kind == TermKind::Jump);
+        CHECK(fn.blocks[2].term.target == 0x1050);
+        // Dead arms are unreachable but still present; structuring drops them.
+    }
+
+    // Join: a fact true on only one incoming path must not fold.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0 = condJump(0x1000, eq0(), 0x1010, 0x1020, 0, 0);
+        b0.succ = {1, 2};
+        BasicBlock b1 = jmp(0x1010, 0x1030, 1, 3);
+        BasicBlock b2 = jmp(0x1020, 0x1030, 2, 3);
+        // J @0x1030: a0==0 on one path, a0!=0 on the other -> unknown.
+        BasicBlock bj = condJump(0x1030,
+            Expr::makeBin(BinOp::Ne, Expr::makeReg(rv::A0), Expr::makeImm(0)),
+            0x1040, 0x1050, 3, 3);
+        bj.succ = {4, 5};
+        BasicBlock b4 = ret(0x1040); b4.id = 4;
+        BasicBlock b5 = ret(0x1050); b5.id = 5;
+        fn.blocks = {b0, b1, b2, bj, b4, b5};
+        foldPathConditions(fn);
+        CHECK(fn.blocks[3].term.kind == TermKind::CondJump);
+    }
+
+    // Redefinition replaces the fact: a0 = 7 makes `a0 == 0` false.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0 = condJump(0x1000, eq0(), 0x1010, 0x1020, 0, 0);
+        b0.succ = {1, 2};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x1010; b1.end = 0x1018;
+        b1.stmts = {Stmt::makeAssign(rv::A0, Expr::makeImm(7))};
+        b1.term = condJump(0x1010, eq0(), 0x1030, 0x1040, 1, 1).term;
+        b1.succ = {3, 4};
+        BasicBlock b2 = jmp(0x1020, 0x1040, 2, 4);
+        BasicBlock b3 = ret(0x1030); b3.id = 3;
+        BasicBlock b4 = ret(0x1040); b4.id = 4;
+        fn.blocks = {b0, b1, b2, b3, b4};
+        foldPathConditions(fn);
+        CHECK(fn.blocks[1].term.kind == TermKind::Jump);
+        CHECK(fn.blocks[1].term.target == 0x1040);
+    }
+
+    // Reg-vs-reg conditions carry no facts and stay conditional.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0 = condJump(0x1000, eq0(), 0x1010, 0x1020, 0, 0);
+        b0.succ = {1, 2};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x1010; b1.end = 0x1018;
+        b1.term.kind = TermKind::CondJump;
+        b1.term.cond = Expr::makeBin(BinOp::Lt, Expr::makeReg(rv::A0),
+                                     Expr::makeReg(rv::A1));
+        b1.term.target = 0x1030; b1.term.fallthrough = 0x1040;
+        b1.succ = {3, 4};
+        BasicBlock b2 = jmp(0x1020, 0x1040, 2, 4);
+        BasicBlock b3 = ret(0x1030); b3.id = 3;
+        BasicBlock b4 = ret(0x1040); b4.id = 4;
+        fn.blocks = {b0, b1, b2, b3, b4};
+        foldPathConditions(fn);
+        CHECK(fn.blocks[1].term.kind == TermKind::CondJump);
+    }
+
+    // Switch edges: case 0 knows a0==0; default knows a0!=0 and a0!=1.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        // Dispatch @0x1030 (entry): indirect jump, switch on a0.
+        BasicBlock bd;
+        bd.id = 0; bd.start = 0x1030; bd.end = 0x1038;
+        bd.term.kind = TermKind::IndirectJump;
+        bd.term.isSwitch = true;
+        bd.term.switchIndex = Expr::makeReg(rv::A0);
+        bd.term.switchCases = {{0, 0x1040}, {1, 0x1060}};
+        bd.term.switchDefault = 0x1080;
+        bd.succ = {1, 2, 3};
+        // Case 0 @0x1040: a0==0 -> `a0 < 6` true.
+        BasicBlock bc0;
+        bc0.id = 1; bc0.start = 0x1040; bc0.end = 0x1048;
+        bc0.term.kind = TermKind::CondJump;
+        bc0.term.cond = Expr::makeBin(BinOp::Lt, Expr::makeReg(rv::A0),
+                                      Expr::makeImm(6));
+        bc0.term.target = 0x1090; bc0.term.fallthrough = 0x10a0;
+        bc0.succ = {4, 5};
+        // Case 1 @0x1060: a0==1 -> `a0 == 1` true.
+        BasicBlock bc1;
+        bc1.id = 2; bc1.start = 0x1060; bc1.end = 0x1068;
+        bc1.term.kind = TermKind::CondJump;
+        bc1.term.cond = Expr::makeBin(BinOp::Eq, Expr::makeReg(rv::A0),
+                                      Expr::makeImm(1));
+        bc1.term.target = 0x1090; bc1.term.fallthrough = 0x10a0;
+        bc1.succ = {4, 5};
+        // Default @0x1080: a0!=0,!=1 -> `a0 == 0` false.
+        BasicBlock bcd;
+        bcd.id = 3; bcd.start = 0x1080; bcd.end = 0x1088;
+        bcd.term.kind = TermKind::CondJump;
+        bcd.term.cond = eq0();
+        bcd.term.target = 0x1090; bcd.term.fallthrough = 0x10a0;
+        bcd.succ = {4, 5};
+        BasicBlock b4 = ret(0x1090); b4.id = 4;
+        BasicBlock b5 = ret(0x10a0); b5.id = 5;
+        fn.blocks = {bd, bc0, bc1, bcd, b4, b5};
+        foldPathConditions(fn);
+        CHECK(fn.blocks[1].term.kind == TermKind::Jump);   // case 0
+        CHECK(fn.blocks[1].term.target == 0x1090);
+        CHECK(fn.blocks[2].term.kind == TermKind::Jump);   // case 1
+        CHECK(fn.blocks[2].term.target == 0x1090);
+        CHECK(fn.blocks[3].term.kind == TermKind::Jump);   // default
+        CHECK(fn.blocks[3].term.target == 0x10a0);
+    }
+}
+
+void testReturnValueFolding() {
+    using namespace dc;
+    const auto mkFn = [](std::vector<Stmt> stmts) {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1010;
+        b.stmts = std::move(stmts);
+        b.term.kind = TermKind::Return;
+        fn.blocks = {b};
+        fn.entry = 0;
+        return fn;
+    };
+    const auto a0 = [] { return Expr::makeReg(rv::A0); };
+    const auto t0 = [] { return Expr::makeReg(rv::T0); };
+
+    // a0 = a0 + 1; return  ->  return a0 + 1, assign erased.
+    {
+        Function fn = mkFn({
+            Stmt::makeAssign(rv::A0,
+                Expr::makeBin(BinOp::Add, a0(), Expr::makeImm(1))),
+        });
+        simplifyFunction(fn);
+        CHECK(fn.blocks[0].term.retVal != nullptr);
+        CHECK(fn.blocks[0].term.retVal->kind == Expr::Kind::Bin);
+        CHECK(fn.blocks[0].stmts.empty());
+    }
+
+    // Hazard resolved across rounds: `t0 = 99` is dead (t0 is never read
+    // after it), so version-DCE removes it and the now-safe `a0 = t0 + 1`
+    // folds into `return t0 + 1` on the next round.
+    {
+        Function fn = mkFn({
+            Stmt::makeAssign(rv::A0,
+                Expr::makeBin(BinOp::Add, t0(), Expr::makeImm(1))),
+            Stmt::makeAssign(rv::T0, Expr::makeImm(99)),
+        });
+        simplifyFunction(fn);
+        CHECK(fn.blocks[0].term.retVal != nullptr);
+        CHECK(fn.blocks[0].term.retVal->kind == Expr::Kind::Bin);
+    }
+
+    // Live hazard: `t0` is redefined after the a0-assign and the new value
+    // is observed by a surviving store, so `return t0 + 1` would read the
+    // NEW t0 — the fold must not fire.
+    {
+        Function fn = mkFn({
+            Stmt::makeAssign(rv::A0,
+                Expr::makeBin(BinOp::Add, t0(), Expr::makeImm(1))),
+            Stmt::makeAssign(rv::T0,
+                Expr::makeBin(BinOp::Add, t0(), Expr::makeImm(99))),
+            Stmt::makeStore(a0(), t0(), 4),
+        });
+        simplifyFunction(fn);
+        CHECK(fn.blocks[0].term.retVal == nullptr);
+    }
+
+    // Constant propagation inlines `a0 = 5` into the later read first, so
+    // the assign erases cleanly: t0 = 5; return 5.
+    {
+        Function fn = mkFn({
+            Stmt::makeAssign(rv::A0, Expr::makeImm(5)),
+            Stmt::makeAssign(rv::T0, a0()),
+        });
+        simplifyFunction(fn);
+        CHECK(fn.blocks[0].term.retVal &&
+              fn.blocks[0].term.retVal->kind == Expr::Kind::Imm &&
+              fn.blocks[0].term.retVal->imm == 5);
+        int a0Defs = 0;
+        for (const auto& s : fn.blocks[0].stmts)
+            if (s.kind == StmtKind::Assign && s.dst == rv::A0) ++a0Defs;
+        CHECK(a0Defs == 0);
+    }
+
+    // `call; return` — the call result is returned directly: retResult is
+    // set so the emitter prints `return f(...)`, and retVal stays empty.
+    {
+        auto call = Stmt::makeCall(Expr::makeImm(0x2000),
+                                   std::vector<ExprPtr>{a0()});
+        call.argCount = 1;
+        Function fn = mkFn({call});
+        simplifyFunction(fn);
+        CHECK(fn.blocks[0].term.retVal == nullptr);
+        CHECK(fn.blocks[0].stmts.size() == 1);
+        CHECK(fn.blocks[0].stmts[0].retResult);
+    }
+
+    // A call NOT in return position (followed by more statements) must not
+    // get retResult — `a0 = t0` after the call is live (it becomes the
+    // return value), so it cannot be DCE'd away.
+    {
+        auto call = Stmt::makeCall(Expr::makeImm(0x2000), {});
+        call.argCount = 0;
+        Function fn = mkFn({call,
+                            Stmt::makeAssign(rv::A0, t0())});
+        simplifyFunction(fn);
+        CHECK(!fn.blocks[0].stmts[0].retResult);
+    }
+
+    // Memory hazard: `a0 = *p; *p = k; return` must NOT fold the load into
+    // retVal — retVal re-evaluates at the return, after the store, and
+    // would return the NEW *p instead of the loaded old value.
+    {
+        Function fn = mkFn({
+            Stmt::makeAssign(rv::A0,
+                Expr::makeLoad(Expr::makeReg(rv::A1), 4, true)),
+            Stmt::makeStore(Expr::makeReg(rv::A1), Expr::makeImm(9), 4),
+        });
+        simplifyFunction(fn);
+        CHECK(fn.blocks[0].term.retVal == nullptr);
+        bool keptLoad = false;
+        for (const auto& s : fn.blocks[0].stmts)
+            if (s.kind == StmtKind::Assign && s.dst == rv::A0 && s.value &&
+                s.value->kind == Expr::Kind::Load) keptLoad = true;
+        CHECK(keptLoad);
+    }
+
+    // Same shape but the value is pure (no Load): the store cannot affect
+    // it, so the fold still fires.
+    {
+        Function fn = mkFn({
+            Stmt::makeAssign(rv::A0,
+                Expr::makeBin(BinOp::Add, t0(), Expr::makeImm(1))),
+            Stmt::makeStore(Expr::makeReg(rv::A1), Expr::makeImm(9), 4),
+        });
+        simplifyFunction(fn);
+        CHECK(fn.blocks[0].term.retVal != nullptr);
+    }
+}
+
+void testCrossBlockCse() {
+    using namespace dc;
+    // (a0 + a1) * (a0 - a1): pure, cost 7 — a cross-block CSE candidate.
+    const auto candExpr = [] {
+        return Expr::makeBin(BinOp::Mul,
+            Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeReg(rv::A1)),
+            Expr::makeBin(BinOp::Sub, Expr::makeReg(rv::A0), Expr::makeReg(rv::A1)));
+    };
+    const auto useExpr = [&] {
+        return Expr::makeBin(BinOp::Mul, candExpr(), Expr::makeImm(2));
+    };
+    const auto entry = [](std::vector<Stmt> stmts) {
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1004;
+        b.stmts = std::move(stmts);
+        b.term.kind = TermKind::Jump;
+        b.term.target = 0x1010;
+        b.succ = {1};
+        return b;
+    };
+    const auto leaf = [](std::vector<Stmt> stmts) {
+        BasicBlock b;
+        b.id = 1; b.start = 0x1010; b.end = 0x1014;
+        b.stmts = std::move(stmts);
+        b.term.kind = TermKind::Return;
+        return b;
+    };
+    const auto lhsIsT2 = [](const ExprPtr& v) {
+        // The candidate may appear under any parent op (and *2 folds to <<1).
+        return v && exprReadsReg(v, rv::T2);
+    };
+
+    // Dominator defines the expr; the use block rewrites to the bound reg.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        fn.blocks = {entry({Stmt::makeAssign(rv::T2, candExpr())}),
+                     leaf({Stmt::makeAssign(rv::A0, useExpr())})};
+        eliminateCrossBlockCse(fn);
+        CHECK(lhsIsT2(fn.blocks[1].stmts[0].value));
+    }
+
+    // Redefining a register the candidate reads kills the binding.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        fn.blocks = {entry({Stmt::makeAssign(rv::T2, candExpr())}),
+                     leaf({Stmt::makeAssign(rv::A0, Expr::makeImm(5)),
+                           Stmt::makeAssign(rv::A1, useExpr())})};
+        eliminateCrossBlockCse(fn);
+        CHECK(!lhsIsT2(fn.blocks[1].stmts[1].value));
+    }
+
+    // A call clobbers the candidate's argument-register reads.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        auto call = Stmt::makeCall(Expr::makeImm(0x2000), {});
+        call.argCount = 0;
+        fn.blocks = {entry({Stmt::makeAssign(rv::T2, candExpr()), call}),
+                     leaf({Stmt::makeAssign(rv::A0, useExpr())})};
+        eliminateCrossBlockCse(fn);
+        CHECK(!lhsIsT2(fn.blocks[1].stmts[0].value));
+    }
+}
+
+void testSplitLoopSteps() {
+    using namespace dc;
+    const auto reg = [](uint32_t r) { return Expr::makeReg(r); };
+    const auto imm = [](int64_t v) { return Expr::makeImm(v); };
+    const auto blk = [](int id, uint32_t start) {
+        BasicBlock b;
+        b.id = id; b.start = start; b.end = start + 4;
+        return b;
+    };
+
+    // Fused body+latch: {t0 += a0; a0 -= 1} -> header must split so the
+    // last assign becomes a separate latch block for `for` recovery.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        auto b0 = blk(0, 0x1000);
+        b0.stmts.push_back(Stmt::makeAssign(rv::T0, imm(0)));
+        b0.term.kind = TermKind::Jump; b0.term.target = 0x1010;
+        b0.succ = {1};
+        auto b1 = blk(1, 0x1010);
+        b1.term.kind = TermKind::CondJump;
+        b1.term.cond = Expr::makeBin(BinOp::Ge, reg(rv::A0), imm(1));
+        b1.term.target = 0x1040;      // exit on cond-true
+        b1.term.fallthrough = 0x1020; // body on cond-false
+        b1.succ = {3, 2};
+        auto b2 = blk(2, 0x1020);
+        b2.stmts.push_back(Stmt::makeAssign(
+            rv::T0, Expr::makeBin(BinOp::Add, reg(rv::T0), reg(rv::A0))));
+        b2.stmts.push_back(Stmt::makeAssign(
+            rv::A0, Expr::makeBin(BinOp::Sub, reg(rv::A0), imm(1))));
+        b2.term.kind = TermKind::Jump; b2.term.target = 0x1010;
+        b2.succ = {1};
+        auto b3 = blk(3, 0x1040);
+        b3.term.kind = TermKind::Return;
+        fn.blocks = {b0, b1, b2, b3};
+
+        splitLoopSteps(fn);
+        CHECK(fn.blocks.size() == 5);
+        CHECK(fn.blocks[2].stmts.size() == 1);
+        CHECK(fn.blocks[2].stmts[0].dst == rv::T0);
+        CHECK(fn.blocks[2].term.target == fn.blocks[4].start);
+        CHECK(fn.blocks[2].succ == std::vector<int>{4});
+        CHECK(fn.blocks[4].stmts.size() == 1);
+        CHECK(fn.blocks[4].stmts[0].dst == rv::A0);
+        CHECK(fn.blocks[4].term.kind == TermKind::Jump);
+        CHECK(fn.blocks[4].term.target == 0x1010);
+        CHECK(fn.blocks[4].succ == std::vector<int>{1});
+    }
+
+    // Jump to a CondJump that cannot reach back (an entry edge, not a
+    // back-edge): no split.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        auto b0 = blk(0, 0x1000);
+        b0.term.kind = TermKind::Jump; b0.term.target = 0x1050;
+        b0.succ = {1};
+        auto bx = blk(1, 0x1050);   // jumps into the header but unreachable from it
+        bx.stmts.push_back(Stmt::makeAssign(rv::T0, imm(0)));
+        bx.stmts.push_back(Stmt::makeAssign(rv::T1, imm(1)));
+        bx.term.kind = TermKind::Jump; bx.term.target = 0x1010;
+        bx.succ = {2};
+        auto b1 = blk(2, 0x1010);
+        b1.term.kind = TermKind::CondJump;
+        b1.term.cond = reg(rv::A0);
+        b1.term.target = 0x1020; b1.term.fallthrough = 0x1030;
+        b1.succ = {3, 4};
+        auto b2 = blk(3, 0x1020);
+        b2.stmts.push_back(Stmt::makeAssign(rv::T0, imm(2)));
+        b2.term.kind = TermKind::Jump; b2.term.target = 0x1030;
+        b2.succ = {4};
+        auto b3 = blk(4, 0x1030);
+        b3.term.kind = TermKind::Return;
+        fn.blocks = {b0, bx, b1, b2, b3};
+
+        splitLoopSteps(fn);
+        CHECK(fn.blocks.size() == 5);
+        CHECK(fn.blocks[1].stmts.size() == 2);
+    }
+}
+
+void testFoldTailCallArgs() {
+    using namespace dc;
+    const auto reg = [](uint32_t r) { return Expr::makeReg(r); };
+    const auto imm = [](int64_t v) { return Expr::makeImm(v); };
+    const auto mkFn = [](std::vector<Stmt> stmts) {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1010;
+        b.stmts = std::move(stmts);
+        b.term.kind = TermKind::TailCall;
+        b.term.target = 0x2000;
+        b.term.argCount = 2;
+        fn.blocks = {b};
+        return fn;
+    };
+    const auto argIs = [](const Terminator& t, int i, int64_t v) {
+        return i < static_cast<int>(t.tailArgs.size()) && t.tailArgs[i] &&
+               t.tailArgs[i]->kind == Expr::Kind::Imm && t.tailArgs[i]->imm == v;
+    };
+
+    // a0 = 5; a1 = 7; tailcall -> tailArgs {5, 7}, assigns erased.
+    {
+        Function fn = mkFn({Stmt::makeAssign(rv::A0, imm(5)),
+                            Stmt::makeAssign(rv::A1, imm(7))});
+        foldTailCallArgs(fn);
+        CHECK(fn.blocks[0].stmts.empty());
+        CHECK(argIs(fn.blocks[0].term, 0, 5));
+        CHECK(argIs(fn.blocks[0].term, 1, 7));
+    }
+
+    // Cross-arg dependency: a1 = 7; a0 = a1 + 1 -> arg0 resolves a1 -> 8.
+    {
+        Function fn = mkFn({Stmt::makeAssign(rv::A1, imm(7)),
+                            Stmt::makeAssign(rv::A0,
+                                Expr::makeBin(BinOp::Add, reg(rv::A1), imm(1)))});
+        foldTailCallArgs(fn);
+        CHECK(fn.blocks[0].stmts.empty());
+        CHECK(argIs(fn.blocks[0].term, 1, 7));
+        const ExprPtr& a0 = fn.blocks[0].term.tailArgs[0];
+        CHECK(a0 && a0->kind == Expr::Kind::Imm && a0->imm == 8);
+    }
+
+    // Non-trailing setup (a store between the assigns) folds only the run:
+    // a1 folds, a0 keeps its Reg since its assign is not trailing.
+    {
+        Function fn = mkFn({Stmt::makeAssign(rv::A0, imm(5)),
+                            Stmt::makeStore(reg(rv::A0), imm(1), 4),
+                            Stmt::makeAssign(rv::A1, imm(7))});
+        foldTailCallArgs(fn);
+        CHECK(fn.blocks[0].stmts.size() == 2);
+        CHECK(fn.blocks[0].term.tailArgs.size() == 2);
+        CHECK(argIs(fn.blocks[0].term, 1, 7));
+        CHECK(fn.blocks[0].term.tailArgs[0]->kind == Expr::Kind::Reg &&
+              fn.blocks[0].term.tailArgs[0]->reg == rv::A0);
+    }
+
+    // Cyclic arg defs bail: a0 = a1; a1 = a0 cannot resolve.
+    {
+        Function fn = mkFn({Stmt::makeAssign(rv::A0, reg(rv::A1)),
+                            Stmt::makeAssign(rv::A1, reg(rv::A0))});
+        foldTailCallArgs(fn);
+        CHECK(fn.blocks[0].term.tailArgs.empty());
+        CHECK(fn.blocks[0].stmts.size() == 2);
+    }
+
+    // Out-of-order read: a0 = a1 + 1 executes BEFORE a1 = 5, so arg0 must
+    // observe the pre-run a1 — inexpressible once the assigns are erased.
+    // The fold must bail rather than print g(6, 5).
+    {
+        Function fn = mkFn({Stmt::makeAssign(rv::A0,
+                                Expr::makeBin(BinOp::Add, reg(rv::A1), imm(1))),
+                            Stmt::makeAssign(rv::A1, imm(5))});
+        foldTailCallArgs(fn);
+        CHECK(fn.blocks[0].term.tailArgs.empty());
+        CHECK(fn.blocks[0].stmts.size() == 2);
+    }
+
+    // Same value, safe order: a1 = 5; a0 = a1 + 1 still folds to 6.
+    {
+        Function fn = mkFn({Stmt::makeAssign(rv::A1, imm(5)),
+                            Stmt::makeAssign(rv::A0,
+                                Expr::makeBin(BinOp::Add, reg(rv::A1), imm(1)))});
+        foldTailCallArgs(fn);
+        CHECK(fn.blocks[0].stmts.empty());
+        CHECK(argIs(fn.blocks[0].term, 1, 5));
+        const ExprPtr& a0 = fn.blocks[0].term.tailArgs[0];
+        CHECK(a0 && a0->kind == Expr::Kind::Imm && a0->imm == 6);
+    }
+}
+
+void testDropRedundantZeroInits() {
+    using namespace dc;
+    const auto reg = [](uint32_t r) { return Expr::makeReg(r); };
+    const auto imm = [](int64_t v) { return Expr::makeImm(v); };
+    const auto blk = [](uint32_t start) {
+        BasicBlock b;
+        b.id = 0; b.start = start; b.end = start + 4;
+        return b;
+    };
+    ElfFile emptyElf;
+
+    // `t0 = 0` as the first def is covered by the `int32_t t0 = 0;` decl.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        auto b0 = blk(0x1000);
+        b0.stmts.push_back(Stmt::makeAssign(rv::T0, imm(0)));
+        b0.stmts.push_back(Stmt::makeAssign(
+            rv::T0, Expr::makeBin(BinOp::Add, reg(rv::T0), imm(1))));
+        b0.term.kind = TermKind::Return;
+        fn.blocks = {b0};
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("\n  t0 = 0;") == std::string::npos);
+        CHECK(out.find("t0 += 1") != std::string::npos);
+    }
+
+    // A zero-assign after an earlier definition is a real re-init: kept.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        auto b0 = blk(0x1000);
+        b0.stmts.push_back(Stmt::makeAssign(rv::T0, imm(5)));
+        b0.stmts.push_back(Stmt::makeAssign(rv::T0, imm(0)));
+        b0.term.kind = TermKind::Return;
+        fn.blocks = {b0};
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("\n  t0 = 0;") != std::string::npos);
+    }
+
+    // A zero-assign whose dst was read before any def is kept too.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        auto b0 = blk(0x1000);
+        b0.stmts.push_back(Stmt::makeAssign(
+            rv::A0, Expr::makeBin(BinOp::Add, reg(rv::T0), imm(1))));
+        b0.stmts.push_back(Stmt::makeAssign(rv::T0, imm(0)));
+        b0.term.kind = TermKind::Return;
+        fn.blocks = {b0};
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("\n  t0 = 0;") != std::string::npos);
+    }
+
+    // Non-zero constants fold into the declaration too: `t1 = 1` becomes
+    // `int32_t t1 = 1;` and the assign disappears.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        auto b0 = blk(0x1000);
+        b0.stmts.push_back(Stmt::makeAssign(rv::T1, imm(1)));
+        b0.stmts.push_back(Stmt::makeAssign(
+            rv::A0, Expr::makeBin(BinOp::Add, reg(rv::T1), imm(2))));
+        b0.term.kind = TermKind::Return;
+        fn.blocks = {b0};
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("int32_t t1 = 1;") != std::string::npos);
+        CHECK(out.find("\n  t1 = 1;") == std::string::npos);
+    }
+
+    // Non-constant first defs fold too when safe: `t0 = a0 + 1` becomes
+    // `int32_t t0 = a0 + 1;`.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        auto b0 = blk(0x1000);
+        b0.stmts.push_back(Stmt::makeAssign(
+            rv::T0, Expr::makeBin(BinOp::Add, reg(rv::A0), imm(1))));
+        b0.stmts.push_back(Stmt::makeAssign(
+            rv::A0, Expr::makeBin(BinOp::Add, reg(rv::T0), imm(2))));
+        b0.term.kind = TermKind::Return;
+        fn.blocks = {b0};
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("int32_t t0 = a0 + 1;") != std::string::npos);
+        CHECK(out.find("\n  t0 = a0 + 1;") == std::string::npos);
+    }
+
+    // A register the init reads being redefined earlier in the entry block
+    // blocks the fold: the decl-init would see the param, the assign saw 5.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        auto b0 = blk(0x1000);
+        b0.stmts.push_back(Stmt::makeAssign(rv::A0, imm(5)));
+        b0.stmts.push_back(Stmt::makeAssign(
+            rv::T0, Expr::makeBin(BinOp::Add, reg(rv::A0), imm(1))));
+        b0.term.kind = TermKind::Return;
+        fn.blocks = {b0};
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("\n  t0 = a0 + 1;") != std::string::npos);
+    }
+
+    // A store before an impure first def is a memory barrier: the load must
+    // stay at its original position.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        auto b0 = blk(0x1000);
+        b0.stmts.push_back(Stmt::makeStore(reg(rv::A0), imm(1), 4));
+        b0.stmts.push_back(Stmt::makeAssign(
+            rv::T0, Expr::makeLoad(reg(rv::A1), 4, true)));
+        b0.term.kind = TermKind::Return;
+        fn.blocks = {b0};
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("= *(") != std::string::npos ||
+              out.find("t0 = *") != std::string::npos);
+        CHECK(out.find("int32_t t0 = *") == std::string::npos);
+    }
+
+    // Self-referential first defs never fold: `t0 = t0 + 1` reads the
+    // incoming t0, which a decl-init cannot express.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        auto b0 = blk(0x1000);
+        b0.stmts.push_back(Stmt::makeAssign(
+            rv::T0, Expr::makeBin(BinOp::Add, reg(rv::T0), imm(1))));
+        b0.term.kind = TermKind::Return;
+        fn.blocks = {b0};
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("int32_t t0 = t0 + 1;") == std::string::npos);
+    }
+}
+
+void testJumpToSharedReturn() {
+    using namespace dc;
+    const auto blkAt = [](int id, uint32_t start) {
+        BasicBlock b;
+        b.id = id; b.start = start; b.end = start + 4;
+        return b;
+    };
+
+    // b0: a0 = 10; goto b1 — b1 is a statement-free `return` block, so the
+    // fold copies its terminator into b0 and propagation yields return 10.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        auto b0 = blkAt(0, 0x1000);
+        b0.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeImm(10)));
+        b0.term.kind = TermKind::Jump; b0.term.target = 0x1004;
+        b0.succ = {1};
+        auto b1 = blkAt(1, 0x1004);
+        b1.term.kind = TermKind::Return;
+        b1.term.retVal = Expr::makeReg(rv::A0);
+        fn.blocks = {b0, b1};
+        simplifyFunction(fn);
+        CHECK(fn.blocks[0].term.kind == TermKind::Return);
+        CHECK(fn.blocks[0].term.retVal &&
+              fn.blocks[0].term.retVal->kind == Expr::Kind::Imm &&
+              fn.blocks[0].term.retVal->imm == 10);
+    }
+
+    // Fallthrough variant: `a0 = 2; fallthrough` into the same empty return
+    // block folds identically (nested's `a0 = 2; return a0` case).
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        auto b0 = blkAt(0, 0x1000);
+        b0.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeImm(2)));
+        b0.term.kind = TermKind::Fall;
+        b0.succ = {1};
+        auto b1 = blkAt(1, 0x1004);
+        b1.term.kind = TermKind::Return;
+        b1.term.retVal = Expr::makeReg(rv::A0);
+        fn.blocks = {b0, b1};
+        simplifyFunction(fn);
+        CHECK(fn.blocks[0].term.kind == TermKind::Return);
+        CHECK(fn.blocks[0].term.retVal &&
+              fn.blocks[0].term.retVal->kind == Expr::Kind::Imm &&
+              fn.blocks[0].term.retVal->imm == 2);
+    }
+
+    // Negative: the target has a statement that cannot fold away (a store),
+    // so it never becomes statement-free and the jump must be preserved.
+    {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        auto b0 = blkAt(0, 0x1000);
+        b0.term.kind = TermKind::Jump; b0.term.target = 0x1004;
+        b0.succ = {1};
+        auto b1 = blkAt(1, 0x1004);
+        b1.stmts.push_back(Stmt::makeStore(Expr::makeReg(rv::A0),
+                                           Expr::makeImm(3), 4));
+        b1.term.kind = TermKind::Return;
+        fn.blocks = {b0, b1};
+        simplifyFunction(fn);
+        CHECK(fn.blocks[0].term.kind == TermKind::Jump);
+    }
+}
+
+}  // namespace
+
+void testStoreAddrInliningRepro() {
+    using namespace dc;
+    // rvc2 shape: `p = sp + 4; *p = v; x = *p` — the reload forwards to the
+    // stored value, leaving `p` single-use, so a second simplify round inlines
+    // `sp + 4` into the store address and DCE drops the temp.
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    BasicBlock b;
+    b.id = 0; b.start = 0x1000; b.end = 0x1018;
+    b.stmts.push_back(Stmt::makeAssign(rv::SP,
+        Expr::makeBin(BinOp::Sub, Expr::makeReg(rv::SP), Expr::makeImm(16))));
+    b.stmts.push_back(Stmt::makeAssign(rv::A0,
+        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::SP), Expr::makeImm(4))));
+    b.stmts.push_back(Stmt::makeAssign(rv::A1, Expr::makeImm(7)));
+    b.stmts.push_back(Stmt::makeStore(Expr::makeReg(rv::A0), Expr::makeReg(rv::A1), 4));
+    b.stmts.push_back(Stmt::makeAssign(rv::A0,
+        Expr::makeLoad(Expr::makeReg(rv::A0), 4, true)));
+    b.term.kind = TermKind::Return;
+    b.term.retVal = Expr::makeReg(rv::A0);
+    fn.blocks = {b};
+    fn.entry = 0;
+    simplifyFunction(fn);
+    // The store address must be the inlined `sp + 4`, not a bare `a0` reg.
+    bool sawInlinedStore = false;
+    bool sawSp4Assign = false;
+    for (const auto& s : fn.blocks[0].stmts) {
+        if (s.kind == StmtKind::Store && s.addr && s.addr->kind == Expr::Kind::Bin)
+            sawInlinedStore = true;
+        if (s.kind == StmtKind::Assign && s.dst == rv::A0 && s.value &&
+            s.value->kind == Expr::Kind::Bin)
+            sawSp4Assign = true;
+    }
+    CHECK(sawInlinedStore);
+    CHECK(!sawSp4Assign);
+}
+
+void testAdjacentAssignMerge() {
+    using namespace dc;
+    const auto oneBlock = [](std::vector<Stmt> stmts) {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1018;
+        b.stmts = std::move(stmts);
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeReg(rv::A0);
+        fn.blocks = {b};
+        fn.entry = 0;
+        return fn;
+    };
+
+    // idioms shape: `a0 = a0 << 1; a0 = -a0; a0 = ~a0` composes to a single
+    // assign whose value reads the pre-chain a0.
+    {
+        Function fn = oneBlock({
+            Stmt::makeAssign(rv::A0, Expr::makeBin(BinOp::Shl, Expr::makeReg(rv::A0), Expr::makeImm(1))),
+            Stmt::makeAssign(rv::A0, Expr::makeUn(UnOp::Neg, Expr::makeReg(rv::A0))),
+            Stmt::makeAssign(rv::A0, Expr::makeUn(UnOp::BitNot, Expr::makeReg(rv::A0))),
+        });
+        simplifyFunction(fn);
+        // The three assigns compose into one self-referential def, which the
+        // post-fixpoint self-ref inline then folds into the return value.
+        CHECK(fn.blocks[0].stmts.empty());
+        CHECK(fn.blocks[0].term.retVal != nullptr);
+    }
+
+    // Non-adjacent same-dst assigns do not merge: an intervening stmt keeps
+    // them separate even though both read/write a0. The first def has two
+    // uses (the a1 copy and the second def's self-read), so the self-ref
+    // inline leaves it; the second def's only use is the return.
+    {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1018;
+        b.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeImm(1))));
+        b.stmts.push_back(Stmt::makeAssign(rv::A1, Expr::makeReg(rv::A0)));
+        b.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeBin(BinOp::Mul, Expr::makeReg(rv::A0), Expr::makeImm(2))));
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeReg(rv::A1));
+        fn.blocks = {b};
+        fn.entry = 0;
+        simplifyFunction(fn);
+        // The merge must not collapse the two a0 assigns across the a1 stmt,
+        // but the self-ref inline does fold the second (`a0 = a0 * 2`, whose
+        // only use is the return) into retVal — one a0 def remains.
+        int a0Defs = 0;
+        for (const auto& s : fn.blocks[0].stmts)
+            if (s.kind == StmtKind::Assign && s.dst == rv::A0) ++a0Defs;
+        CHECK(a0Defs == 1);
+    }
+
+    // sp is excluded: frame recovery needs explicit `sp = sp +/- const`.
+    // A trailing store keeps both adjusts live.
+    {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1018;
+        b.stmts.push_back(Stmt::makeAssign(rv::SP, Expr::makeBin(BinOp::Sub, Expr::makeReg(rv::SP), Expr::makeImm(16))));
+        b.stmts.push_back(Stmt::makeAssign(rv::SP, Expr::makeBin(BinOp::Add, Expr::makeReg(rv::SP), Expr::makeImm(8))));
+        b.stmts.push_back(Stmt::makeStore(Expr::makeReg(rv::SP), Expr::makeImm(1), 4));
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeReg(rv::SP);
+        fn.blocks = {b};
+        fn.entry = 0;
+        simplifyFunction(fn);
+        int spDefs = 0;
+        for (const auto& s : fn.blocks[0].stmts)
+            if (s.kind == StmtKind::Assign && s.dst == rv::SP) ++spDefs;
+        CHECK(spDefs == 2);
+    }
+}
+
+void testImpureSingleUseInline() {
+    using namespace dc;
+    const auto oneBlock = [](std::vector<Stmt> stmts, ExprPtr retVal) {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1018;
+        b.stmts = std::move(stmts);
+        b.term.kind = TermKind::Return;
+        b.term.retVal = std::move(retVal);
+        fn.blocks = {b};
+        fn.entry = 0;
+        return fn;
+    };
+    const auto loadA1 = [] {
+        return Expr::makeLoad(Expr::makeReg(rv::A1), 4, true);
+    };
+
+    // Single-use load with no clobber between def and use inlines into the
+    // return: `t = *a1; return t + 1` → `return *a1 + 1`.
+    {
+        Function fn = oneBlock(
+            {Stmt::makeAssign(rv::T0, loadA1())},
+            Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0), Expr::makeImm(1)));
+        simplifyFunction(fn);
+        CHECK(fn.blocks[0].term.retVal &&
+              fn.blocks[0].term.retVal->kind == Expr::Kind::Bin);
+        if (fn.blocks[0].term.retVal &&
+            fn.blocks[0].term.retVal->kind == Expr::Kind::Bin)
+            CHECK(fn.blocks[0].term.retVal->lhs &&
+                  fn.blocks[0].term.retVal->lhs->kind == Expr::Kind::Load);
+        // The dead load assign must be gone.
+        for (const auto& s : fn.blocks[0].stmts)
+            CHECK(!(s.kind == StmtKind::Assign && s.dst == rv::T0));
+    }
+
+    // A store between the def and the use is a memory barrier: the load must
+    // stay put so it observes pre-store memory.
+    {
+        Function fn = oneBlock(
+            {Stmt::makeAssign(rv::T0, loadA1()),
+             Stmt::makeStore(Expr::makeReg(rv::A0), Expr::makeImm(9), 4)},
+            Expr::makeReg(rv::T0));
+        simplifyFunction(fn);
+        bool sawLoadAssign = false;
+        for (const auto& s : fn.blocks[0].stmts)
+            if (s.kind == StmtKind::Assign && s.dst == rv::T0 &&
+                s.value && s.value->kind == Expr::Kind::Load)
+                sawLoadAssign = true;
+        CHECK(sawLoadAssign);
+    }
+
+    // Multi-use loads keep their temporary (inlining would duplicate the
+    // read at every site). `t + (t * 3)` reads t0 twice without folding.
+    {
+        Function fn = oneBlock(
+            {Stmt::makeAssign(rv::T0, loadA1())},
+            Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                          Expr::makeBin(BinOp::Mul, Expr::makeReg(rv::T0), Expr::makeImm(3))));
+        simplifyFunction(fn);
+        bool sawLoadAssign = false;
+        for (const auto& s : fn.blocks[0].stmts)
+            if (s.kind == StmtKind::Assign && s.dst == rv::T0 &&
+                s.value && s.value->kind == Expr::Kind::Load)
+                sawLoadAssign = true;
+        CHECK(sawLoadAssign);
+    }
+}
+
+void testSelfRefInline() {
+    using namespace dc;
+    const auto oneBlock = [](std::vector<Stmt> stmts, ExprPtr retVal) {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1018;
+        b.stmts = std::move(stmts);
+        b.term.kind = TermKind::Return;
+        b.term.retVal = std::move(retVal);
+        fn.blocks = {b};
+        fn.entry = 0;
+        return fn;
+    };
+    const auto a0DefCount = [](const Function& f) {
+        int n = 0;
+        for (const auto& s : f.blocks[0].stmts)
+            if (s.kind == StmtKind::Assign && s.dst == rv::A0) ++n;
+        return n;
+    };
+
+    // Positive: `a0 = a0 + 1; return a0 * 2` folds into the return — the
+    // Reg(a0) left inside reads the pre-def (parameter) value.
+    {
+        Function fn = oneBlock(
+            {Stmt::makeAssign(rv::A0, Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                                                    Expr::makeImm(1)))},
+            Expr::makeBin(BinOp::Mul, Expr::makeReg(rv::A0), Expr::makeImm(2)));
+        simplifyFunction(fn);
+        CHECK(fn.blocks[0].stmts.empty());
+        CHECK(fn.blocks[0].term.retVal && fn.blocks[0].term.retVal->kind == Expr::Kind::Bin);
+    }
+
+    // Chain through a redefining stmt: `a0 = a0 + 1; a0 = a0 * 2; return
+    // a0 + 7` collapses entirely — the first def's only use is the second
+    // def's self-read.
+    {
+        Function fn = oneBlock(
+            {Stmt::makeAssign(rv::A0, Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                                                    Expr::makeImm(1))),
+             Stmt::makeAssign(rv::A0, Expr::makeBin(BinOp::Mul, Expr::makeReg(rv::A0),
+                                                    Expr::makeImm(2)))},
+            Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeImm(7)));
+        simplifyFunction(fn);
+        CHECK(fn.blocks[0].stmts.empty());
+        CHECK(fn.blocks[0].term.retVal != nullptr);
+    }
+
+    // Operand redefined between def and use blocks the inline: `a1 = a1 + 1`
+    // (a self-ref def earlier passes cannot fold) changes what `a0 + a1`
+    // would read at the return site. retVal reads a1 so it stays live.
+    {
+        Function fn = oneBlock(
+            {Stmt::makeAssign(rv::A0, Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                                                    Expr::makeReg(rv::A1))),
+             Stmt::makeAssign(rv::A1, Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A1),
+                                                    Expr::makeImm(1)))},
+            Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeReg(rv::A1)));
+        simplifyFunction(fn);
+        CHECK(a0DefCount(fn) == 1);
+    }
+
+    // Impure self-ref value (contains a load) cannot cross a store.
+    {
+        Function fn = oneBlock(
+            {Stmt::makeAssign(rv::A0,
+                 Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                               Expr::makeLoad(Expr::makeReg(rv::A1), 4, true))),
+             Stmt::makeStore(Expr::makeReg(rv::A2), Expr::makeImm(9), 4)},
+            Expr::makeReg(rv::A0));
+        simplifyFunction(fn);
+        CHECK(a0DefCount(fn) == 1);
+    }
+
+    // Multiple reads of the self-def keep the assign: `a0 * 2 + a0` reads
+    // a0 twice, so inlining would duplicate the definition.
+    {
+        Function fn = oneBlock(
+            {Stmt::makeAssign(rv::A0, Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                                                    Expr::makeImm(1)))},
+            Expr::makeBin(BinOp::Add,
+                          Expr::makeBin(BinOp::Mul, Expr::makeReg(rv::A0), Expr::makeImm(2)),
+                          Expr::makeReg(rv::A0)));
+        simplifyFunction(fn);
+        CHECK(a0DefCount(fn) == 1);
+    }
+
+    // Implicit ABI reads cannot be substituted: `a0 = a0 + 1` has one
+    // explicit use (`a1 = a0 * 2`) but the trailing syscall also consumes
+    // a0 implicitly — folding would erase the def and leave ecall reading
+    // the stale register.
+    {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1018;
+        b.stmts = {
+            Stmt::makeAssign(rv::A0, Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                                                    Expr::makeImm(1))),
+            Stmt::makeAssign(rv::A1, Expr::makeBin(BinOp::Mul, Expr::makeReg(rv::A0),
+                                                    Expr::makeImm(2))),
+            Stmt::makeSyscall(0),
+        };
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeReg(rv::A1);
+        fn.blocks = {b};
+        fn.entry = 0;
+        simplifyFunction(fn);
+        CHECK(a0DefCount(fn) == 1);
+    }
+
+    // Uncovered call argument slot: argCount=2 with a single explicit arg
+    // means a1 is read implicitly — the self-ref `a1 = a1 + 1` def must
+    // survive even though its only *explicit* use is `a2 = a1 * 3`.
+    {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1018;
+        auto call = Stmt::makeCall(Expr::makeImm(0x3000), {Expr::makeReg(rv::A0)});
+        call.argCount = 2;
+        call.resultUsed = false;
+        b.stmts = {
+            Stmt::makeAssign(rv::A1, Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A1),
+                                                    Expr::makeImm(1))),
+            Stmt::makeAssign(rv::A2, Expr::makeBin(BinOp::Mul, Expr::makeReg(rv::A1),
+                                                    Expr::makeImm(3))),
+            call,
+        };
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeReg(rv::A2);
+        fn.blocks = {b};
+        fn.entry = 0;
+        simplifyFunction(fn);
+        int n = 0;
+        for (const auto& s : fn.blocks[0].stmts)
+            if (s.kind == StmtKind::Assign && s.dst == rv::A1) ++n;
+        CHECK(n == 1);
+    }
+
+    // Implicit tail-call argument read: `a0 = a0 + 1; goto g` (TailCall,
+    // argCount=1, no folded tailArgs) reads a0 implicitly — the def cannot
+    // fold into a terminator read that has no expression slot.
+    {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1018;
+        b.stmts = {
+            Stmt::makeAssign(rv::A0, Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                                                    Expr::makeImm(1))),
+        };
+        b.term.kind = TermKind::TailCall;
+        b.term.target = 0x3000;
+        b.term.argCount = 1;
+        fn.blocks = {b};
+        fn.entry = 0;
+        simplifyFunction(fn);
+        CHECK(a0DefCount(fn) == 1);
+    }
+}
+
+void testFoldConstCalls() {
+    using namespace dc;
+    const auto leafFn = [](std::vector<Stmt> stmts, ExprPtr retVal, uint32_t addr) {
+        Function fn;
+        fn.name = "leaf";
+        fn.address = addr;
+        BasicBlock b;
+        b.id = 0; b.start = addr; b.end = addr + 0x10;
+        b.stmts = std::move(stmts);
+        b.term.kind = TermKind::Return;
+        b.term.retVal = std::move(retVal);
+        fn.blocks = {b};
+        fn.entry = 0;
+        return fn;
+    };
+    const auto callerFn = [](uint32_t calleeAddr, std::vector<ExprPtr> args) {
+        Function fn;
+        fn.name = "caller";
+        fn.address = 0x2000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x2000; b.end = 0x2010;
+        auto call = Stmt::makeCall(Expr::makeImm(calleeAddr), std::move(args));
+        call.resultUsed = true;
+        b.stmts.push_back(call);
+        b.term.kind = TermKind::Return;
+        fn.blocks = {b};
+        fn.entry = 0;
+        return fn;
+    };
+
+    // Positive: `return add(2, 3)` where add is `a0 = a0 + a1; return a0`
+    // folds to `return 5` — the call disappears and retVal carries the value.
+    {
+        Function callee = leafFn(
+            {Stmt::makeAssign(rv::A0, Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                                                    Expr::makeReg(rv::A1)))},
+            nullptr, 0x1000);
+        Function caller = callerFn(0x1000, {Expr::makeImm(2), Expr::makeImm(3)});
+        std::vector<Function> fns{callee, caller};
+        foldConstCalls(fns);
+        CHECK(fns[1].blocks[0].stmts.empty());
+        CHECK(fns[1].blocks[0].term.retVal &&
+              fns[1].blocks[0].term.retVal->kind == Expr::Kind::Imm &&
+              fns[1].blocks[0].term.retVal->imm == 5);
+        ElfFile emptyElf;
+        const std::string out = emitFunction(fns[1], emptyElf);
+        CHECK(out.find("return 5;") != std::string::npos);
+    }
+
+    // Fixpoint: a folded caller becomes a leaf for its own caller.
+    {
+        Function inner = leafFn({}, Expr::makeImm(40), 0x1000);
+        Function mid = callerFn(0x1000, {Expr::makeImm(2)});
+        Function outer = callerFn(0x2000, {Expr::makeImm(9)});
+        outer.address = 0x3000;
+        std::vector<Function> fns{inner, mid, outer};
+        foldConstCalls(fns);
+        CHECK(fns[2].blocks[0].term.retVal && fns[2].blocks[0].term.retVal->imm == 40);
+    }
+
+    // Rejections: impure callee (store), non-constant argument, and a call
+    // whose result feeds more than the return all keep the call.
+    {
+        Function st = leafFn(
+            {Stmt::makeStore(Expr::makeReg(rv::A0), Expr::makeImm(1), 4)},
+            Expr::makeImm(7), 0x1000);
+        Function caller = callerFn(0x1000, {Expr::makeImm(1)});
+        std::vector<Function> fns{st, caller};
+        foldConstCalls(fns);
+        CHECK(fns[1].blocks[0].stmts.size() == 1);
+        CHECK(!fns[1].blocks[0].term.retVal);
+    }
+    {
+        // A non-constant argument no longer blocks the fold when the callee
+        // ignores it: symbolic inlining still yields `return 3`.
+        Function leaf = leafFn({}, Expr::makeImm(3), 0x1000);
+        Function caller = callerFn(0x1000, {Expr::makeReg(rv::A0)});
+        std::vector<Function> fns{leaf, caller};
+        foldConstCalls(fns);
+        CHECK(fns[1].blocks[0].stmts.empty());
+        CHECK(fns[1].blocks[0].term.retVal &&
+              fns[1].blocks[0].term.retVal->imm == 3);
+    }
+    {
+        // Call result read by a later assign, not just the return: the
+        // generalized pass substitutes the constant into the assign and
+        // re-simplification folds the whole thing to `return 3`.
+        Function leaf = leafFn({}, Expr::makeImm(3), 0x1000);
+        Function fn;
+        fn.name = "caller"; fn.address = 0x2000;
+        BasicBlock b; b.id = 0; b.start = 0x2000; b.end = 0x2010;
+        auto call = Stmt::makeCall(Expr::makeImm(0x1000), {Expr::makeImm(1)});
+        call.resultUsed = true;
+        b.stmts.push_back(call);
+        b.stmts.push_back(Stmt::makeAssign(rv::T0, Expr::makeReg(rv::A0)));
+        b.stmts.push_back(Stmt::makeAssign(rv::T1,
+            Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeImm(4))));
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeReg(rv::T1);
+        fn.blocks = {b}; fn.entry = 0;
+        std::vector<Function> fns{leaf, fn};
+        foldConstCalls(fns);
+        CHECK(fns[1].blocks[0].term.retVal &&
+              fns[1].blocks[0].term.retVal->kind == Expr::Kind::Imm &&
+              fns[1].blocks[0].term.retVal->imm == 7);
+    }
+    {
+        // But an a0 redefinition between call and use still blocks the fold.
+        Function leaf = leafFn({}, Expr::makeImm(3), 0x1000);
+        Function fn;
+        fn.name = "caller"; fn.address = 0x2000;
+        BasicBlock b; b.id = 0; b.start = 0x2000; b.end = 0x2010;
+        auto call = Stmt::makeCall(Expr::makeImm(0x1000), {Expr::makeImm(1)});
+        call.resultUsed = true;
+        b.stmts.push_back(call);
+        b.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeImm(9)));
+        b.term.kind = TermKind::Return;
+        fn.blocks = {b}; fn.entry = 0;
+        std::vector<Function> fns{leaf, fn};
+        foldConstCalls(fns);
+        CHECK(fns[1].blocks[0].stmts.size() == 2);
+    }
+
+    // Tail call: `a0 = 5; a1 = 7; tailcall add` folds to `return 12` —
+    // argument registers are evaluated through the block's assigns.
+    {
+        Function callee = leafFn(
+            {Stmt::makeAssign(rv::A0, Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                                                    Expr::makeReg(rv::A1)))},
+            nullptr, 0x1000);
+        Function fn;
+        fn.name = "caller"; fn.address = 0x2000;
+        BasicBlock b; b.id = 0; b.start = 0x2000; b.end = 0x2010;
+        b.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeImm(5)));
+        b.stmts.push_back(Stmt::makeAssign(rv::A1, Expr::makeImm(7)));
+        b.term.kind = TermKind::TailCall;
+        b.term.target = 0x1000;
+        b.term.argCount = 2;
+        fn.blocks = {b}; fn.entry = 0;
+        std::vector<Function> fns{callee, fn};
+        foldConstCalls(fns);
+        CHECK(fns[1].blocks[0].term.kind == TermKind::Return);
+        CHECK(fns[1].blocks[0].term.retVal &&
+              fns[1].blocks[0].term.retVal->kind == Expr::Kind::Imm &&
+              fns[1].blocks[0].term.retVal->imm == 12);
+    }
+
+    // Tail call through a symbolic argument register still inlines when
+    // the callee ignores it: `a0 = a1; tailcall leaf` -> `return 3`.
+    {
+        Function callee = leafFn({}, Expr::makeImm(3), 0x1000);
+        Function fn;
+        fn.name = "caller"; fn.address = 0x2000;
+        BasicBlock b; b.id = 0; b.start = 0x2000; b.end = 0x2010;
+        b.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeReg(rv::A1)));
+        b.term.kind = TermKind::TailCall;
+        b.term.target = 0x1000;
+        b.term.argCount = 1;
+        fn.blocks = {b}; fn.entry = 0;
+        std::vector<Function> fns{callee, fn};
+        foldConstCalls(fns);
+        CHECK(fns[1].blocks[0].term.kind == TermKind::Return);
+        CHECK(fns[1].blocks[0].term.retVal &&
+              fns[1].blocks[0].term.retVal->imm == 3);
+    }
+
+    // A tail call whose argument register was clobbered by an intervening
+    // call stays a tail call — the symbolic env marks it unknown.
+    {
+        Function callee = leafFn({}, Expr::makeImm(3), 0x1000);
+        Function fn;
+        fn.name = "caller"; fn.address = 0x2000;
+        BasicBlock b; b.id = 0; b.start = 0x2000; b.end = 0x2010;
+        auto g = Stmt::makeCall(Expr::makeImm(0x4000), {});
+        g.resultUsed = true;
+        b.stmts.push_back(g);
+        b.term.kind = TermKind::TailCall;
+        b.term.target = 0x1000;
+        b.term.argCount = 1;  // a0 was clobbered by the call above
+        fn.blocks = {b}; fn.entry = 0;
+        std::vector<Function> fns{callee, fn};
+        foldConstCalls(fns);
+        CHECK(fns[1].blocks[0].term.kind == TermKind::TailCall);
+    }
+
+    // Multi-block callee: a max-like diamond folds through constant-cond
+    // pruning — `max(4, 9)` returns 9, `max(9, 4)` returns 9 via the other arm.
+    {
+        const auto maxCallee = [] {
+            Function fn;
+            fn.name = "max"; fn.address = 0x1000; fn.entry = 0;
+            BasicBlock b0, b1, b2;
+            b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+            b0.term.kind = TermKind::CondJump;
+            b0.term.cond = Expr::makeBin(BinOp::Lt, Expr::makeReg(rv::A0),
+                                         Expr::makeReg(rv::A1));
+            b0.term.target = 0x1008; b0.term.fallthrough = 0x1010;
+            b1.id = 1; b1.start = 0x1008; b1.end = 0x1010;
+            b1.term.kind = TermKind::Return;
+            b1.term.retVal = Expr::makeReg(rv::A1);
+            b2.id = 2; b2.start = 0x1010; b2.end = 0x1018;
+            b2.term.kind = TermKind::Return;
+            b2.term.retVal = Expr::makeReg(rv::A0);
+            fn.blocks = {b0, b1, b2};
+            return fn;
+        };
+        {
+            Function caller = callerFn(0x1000, {Expr::makeImm(4), Expr::makeImm(9)});
+            std::vector<Function> fns{maxCallee(), caller};
+            foldConstCalls(fns);
+            CHECK(fns[1].blocks[0].term.retVal &&
+                  fns[1].blocks[0].term.retVal->imm == 9);
+        }
+        {
+            Function caller = callerFn(0x1000, {Expr::makeImm(9), Expr::makeImm(4)});
+            caller.address = 0x3000;
+            std::vector<Function> fns{maxCallee(), caller};
+            foldConstCalls(fns);
+            CHECK(fns[1].blocks[0].term.retVal &&
+                  fns[1].blocks[0].term.retVal->imm == 9);
+        }
+    }
+
+    // Unknown condition exploring both arms still folds when every reachable
+    // return agrees; divergent returns merge into a select (evalLeafExprMB).
+    {
+        const auto diamond = [](ExprPtr thenVal, ExprPtr elseVal) {
+            Function fn;
+            fn.name = "d"; fn.address = 0x1000; fn.entry = 0;
+            BasicBlock b0, b1, b2;
+            b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+            b0.term.kind = TermKind::CondJump;
+            // a2 is never seeded by a two-arg call: the condition is unknown.
+            b0.term.cond = Expr::makeReg(rv::A2);
+            b0.term.target = 0x1008; b0.term.fallthrough = 0x1010;
+            b1.id = 1; b1.start = 0x1008; b1.end = 0x1010;
+            b1.term.kind = TermKind::Return; b1.term.retVal = thenVal;
+            b2.id = 2; b2.start = 0x1010; b2.end = 0x1018;
+            b2.term.kind = TermKind::Return; b2.term.retVal = elseVal;
+            fn.blocks = {b0, b1, b2};
+            return fn;
+        };
+        {
+            Function caller = callerFn(0x1000, {Expr::makeImm(1), Expr::makeImm(2)});
+            std::vector<Function> fns{diamond(Expr::makeImm(7), Expr::makeImm(7)), caller};
+            foldConstCalls(fns);
+            CHECK(fns[1].blocks[0].term.retVal &&
+                  fns[1].blocks[0].term.retVal->imm == 7);
+        }
+        {
+            // Divergent returns no longer reject the fold: the multi-block
+            // symbolic evaluator merges them into a select on the unknown
+            // condition register (a2 passes through as a caller read).
+            Function caller = callerFn(0x1000, {Expr::makeImm(1), Expr::makeImm(2)});
+            caller.address = 0x3000;
+            std::vector<Function> fns{diamond(Expr::makeImm(7), Expr::makeImm(8)), caller};
+            foldConstCalls(fns);
+            const ExprPtr& res = fns[1].blocks[0].term.retVal;
+            CHECK(res && res->kind == Expr::Kind::Select);
+            CHECK(res->lhs && res->lhs->kind == Expr::Kind::Reg && res->lhs->reg == rv::A2);
+            CHECK(res->rhs && res->rhs->imm == 7);
+            CHECK(res->selElse && res->selElse->imm == 8);
+        }
+    }
+
+    // Path conditions must see the same arg substitution as return values:
+    // `max(a0, 7)` inlined into a caller must not leave a raw callee `a1`
+    // read in the Select condition (it would become a phantom caller param
+    // and read the wrong value). Regression: evalLeafExprMB pushed
+    // b.term.cond into the path condition without substRegEnv.
+    {
+        const auto maxCallee = [] {
+            Function fn;
+            fn.name = "max"; fn.address = 0x1000; fn.entry = 0;
+            BasicBlock b0, b1, b2;
+            b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+            b0.term.kind = TermKind::CondJump;
+            b0.term.cond = Expr::makeBin(BinOp::Lt, Expr::makeReg(rv::A0),
+                                         Expr::makeReg(rv::A1));
+            b0.term.target = 0x1008; b0.term.fallthrough = 0x1010;
+            b1.id = 1; b1.start = 0x1008; b1.end = 0x1010;
+            b1.term.kind = TermKind::Return;
+            b1.term.retVal = Expr::makeReg(rv::A1);
+            b2.id = 2; b2.start = 0x1010; b2.end = 0x1018;
+            b2.term.kind = TermKind::Return;
+            b2.term.retVal = Expr::makeReg(rv::A0);
+            fn.blocks = {b0, b1, b2};
+            return fn;
+        };
+        // Caller passes its own a0 symbolically and constant 7 for a1.
+        Function caller = callerFn(0x1000, {Expr::makeReg(rv::A0), Expr::makeImm(7)});
+        caller.address = 0x3000;
+        std::vector<Function> fns{maxCallee(), caller};
+        foldConstCalls(fns);
+        const ExprPtr& res = fns[1].blocks[0].term.retVal;
+        CHECK(res && res->kind == Expr::Kind::Select);
+        // No expression node anywhere may still read callee register a1,
+        // and the folded condition must compare against constant 7.
+        std::vector<ExprPtr> work{res};
+        bool hasA1 = false, sawSeven = false;
+        while (!work.empty()) {
+            const ExprPtr e = std::move(work.back());
+            work.pop_back();
+            if (!e) continue;
+            if (e->kind == Expr::Kind::Reg && e->reg == rv::A1) hasA1 = true;
+            if (e->kind == Expr::Kind::Imm && e->imm == 7) sawSeven = true;
+            work.push_back(e->lhs);
+            work.push_back(e->rhs);
+            work.push_back(e->selElse);
+        }
+        CHECK(!hasA1);
+        CHECK(sawSeven);
+        ElfFile emptyElf;
+        const std::string out = emitFunction(fns[1], emptyElf);
+        CHECK(out.find("a0 >= 7 ? a0 : 7") != std::string::npos);
+    }
+
+    // Loop callee: `sum_to(4)` — a1 accumulates while a0 counts down. Each
+    // back-edge carries an updated constant env, the header condition stays
+    // decidable, and the fold terminates once a0 reaches 0.
+    {
+        Function fn;
+        fn.name = "sum"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0, b1, b2, b3;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        b0.stmts.push_back(Stmt::makeAssign(rv::A1, Expr::makeImm(0)));
+        b0.term.kind = TermKind::Jump; b0.term.target = 0x1010;
+        b1.id = 1; b1.start = 0x1010; b1.end = 0x1018;
+        b1.term.kind = TermKind::CondJump;
+        b1.term.cond = Expr::makeBin(BinOp::Gt, Expr::makeReg(rv::A0),
+                                     Expr::makeImm(0));
+        b1.term.target = 0x1020; b1.term.fallthrough = 0x1030;
+        b2.id = 2; b2.start = 0x1020; b2.end = 0x102c;
+        b2.stmts.push_back(Stmt::makeAssign(rv::A1,
+            Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A1),
+                          Expr::makeReg(rv::A0))));
+        b2.stmts.push_back(Stmt::makeAssign(rv::A0,
+            Expr::makeBin(BinOp::Sub, Expr::makeReg(rv::A0),
+                          Expr::makeImm(1))));
+        b2.term.kind = TermKind::Jump; b2.term.target = 0x1010;
+        b3.id = 3; b3.start = 0x1030; b3.end = 0x1038;
+        b3.term.kind = TermKind::Return;
+        b3.term.retVal = Expr::makeReg(rv::A1);
+        fn.blocks = {b0, b1, b2, b3};
+        Function caller = callerFn(0x1000, {Expr::makeImm(4)});
+        std::vector<Function> fns{fn, caller};
+        foldConstCalls(fns);
+        CHECK(fns[1].blocks[0].term.retVal &&
+              fns[1].blocks[0].term.retVal->kind == Expr::Kind::Imm &&
+              fns[1].blocks[0].term.retVal->imm == 10);
+    }
+
+    // Symbolic leaf inlining: non-constant args inline the callee's pure
+    // a0-only body — `call dbl(a0); return a0` becomes `return a0 * 3`
+    // (x*2 would strength-reduce to a shift, so use 3 to keep Mul).
+    {
+        Function callee = leafFn(
+            {Stmt::makeAssign(rv::A0, Expr::makeBin(BinOp::Mul,
+                                                    Expr::makeReg(rv::A0),
+                                                    Expr::makeImm(3)))},
+            nullptr, 0x1000);
+        Function caller;
+        caller.name = "caller"; caller.address = 0x2000;
+        BasicBlock b; b.id = 0; b.start = 0x2000; b.end = 0x2010;
+        auto call = Stmt::makeCall(Expr::makeImm(0x1000), {Expr::makeReg(rv::A0)});
+        call.resultUsed = true;
+        b.stmts.push_back(call);
+        b.term.kind = TermKind::Return;  // implicit `return a0`
+        caller.blocks = {b}; caller.entry = 0;
+        std::vector<Function> fns{callee, caller};
+        foldConstCalls(fns);
+        CHECK(fns[1].blocks[0].stmts.empty());
+        CHECK(fns[1].blocks[0].term.retVal &&
+              fns[1].blocks[0].term.retVal->kind == Expr::Kind::Bin &&
+              fns[1].blocks[0].term.retVal->binOp == BinOp::Mul);
+    }
+
+    // A callee writing scratch registers still inlines when those
+    // destinations are unobservable after the call: `t0 = 1; a0 = t0`
+    // folds to `return 1` — the dead t0 write drops.
+    {
+        Function callee = leafFn(
+            {Stmt::makeAssign(rv::T0, Expr::makeImm(1)),
+             Stmt::makeAssign(rv::A0, Expr::makeReg(rv::T0))},
+            nullptr, 0x1000);
+        Function caller;
+        caller.name = "caller"; caller.address = 0x2000;
+        BasicBlock b; b.id = 0; b.start = 0x2000; b.end = 0x2010;
+        auto call = Stmt::makeCall(Expr::makeImm(0x1000), {Expr::makeReg(rv::A0)});
+        call.resultUsed = true;
+        b.stmts.push_back(call);
+        b.term.kind = TermKind::Return;
+        caller.blocks = {b}; caller.entry = 0;
+        std::vector<Function> fns{callee, caller};
+        foldConstCalls(fns);
+        CHECK(fns[1].blocks[0].stmts.empty());
+        CHECK(fns[1].blocks[0].term.retVal &&
+              fns[1].blocks[0].term.retVal->imm == 1);
+    }
+
+    // But a scratch destination the caller reads after the call keeps the
+    // call — inlining would lose the callee's leftover register value.
+    {
+        Function callee = leafFn(
+            {Stmt::makeAssign(rv::T0, Expr::makeImm(1)),
+             Stmt::makeAssign(rv::A0, Expr::makeReg(rv::T0))},
+            nullptr, 0x1000);
+        Function caller;
+        caller.name = "caller"; caller.address = 0x2000;
+        BasicBlock b; b.id = 0; b.start = 0x2000; b.end = 0x2010;
+        auto call = Stmt::makeCall(Expr::makeImm(0x1000), {Expr::makeReg(rv::A0)});
+        call.resultUsed = true;
+        b.stmts.push_back(call);
+        b.stmts.push_back(Stmt::makeAssign(rv::T1,
+            Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                          Expr::makeReg(rv::T0))));
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeReg(rv::T1);
+        caller.blocks = {b}; caller.entry = 0;
+        std::vector<Function> fns{callee, caller};
+        foldConstCalls(fns);
+        CHECK(fns[1].blocks[0].stmts.size() == 2);
+    }
+
+    // Dead pure-call elimination: an unused-result call to a pure leaf is
+    // erased when every register it writes is unobservable afterwards.
+    {
+        Function callee = leafFn(
+            {Stmt::makeAssign(rv::A0, Expr::makeBin(BinOp::Add,
+                                                    Expr::makeReg(rv::A0),
+                                                    Expr::makeReg(rv::A1)))},
+            nullptr, 0x1000);
+        Function caller;
+        caller.name = "caller"; caller.address = 0x2000;
+        BasicBlock b; b.id = 0; b.start = 0x2000; b.end = 0x2010;
+        auto call = Stmt::makeCall(Expr::makeImm(0x1000),
+                                   {Expr::makeReg(rv::A0), Expr::makeImm(5)});
+        call.resultUsed = false;
+        b.stmts.push_back(call);
+        b.stmts.push_back(Stmt::makeAssign(rv::T0, Expr::makeReg(rv::A1)));
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                                      Expr::makeImm(1));
+        caller.blocks = {b}; caller.entry = 0;
+        std::vector<Function> fns{callee, caller};
+        foldConstCalls(fns);
+        // simplifyFunction then folds `t0 = a1` into the return value.
+        for (const auto& s : fns[1].blocks[0].stmts) {
+            CHECK(s.kind != StmtKind::Call);
+        }
+    }
+
+    // But a dead call whose callee writes a register the caller reads
+    // after the call is preserved — the leftover value is observable.
+    {
+        Function callee = leafFn(
+            {Stmt::makeAssign(rv::T0, Expr::makeImm(7)),
+             Stmt::makeAssign(rv::A0, Expr::makeReg(rv::T0))},
+            nullptr, 0x1000);
+        Function caller;
+        caller.name = "caller"; caller.address = 0x2000;
+        BasicBlock b; b.id = 0; b.start = 0x2000; b.end = 0x2010;
+        auto call = Stmt::makeCall(Expr::makeImm(0x1000), {Expr::makeImm(1)});
+        call.resultUsed = false;
+        b.stmts.push_back(call);
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeReg(rv::T0);  // reads callee's t0 leftover
+        caller.blocks = {b}; caller.entry = 0;
+        std::vector<Function> fns{callee, caller};
+        foldConstCalls(fns);
+        CHECK(fns[1].blocks[0].stmts.size() == 1);  // the dead call stays
+    }
+
+    // Symbolic inlining embeds caller argument expressions at the result's
+    // read sites; those expressions observe call-site register values. A
+    // redefinition of any read register between the call and the use must
+    // block the fold — `call leaf(t0,t1); t0 = 99; return a0` cannot become
+    // `return t0 + t1` (that would read the NEW t0).
+    {
+        Function callee = leafFn({},
+            Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                          Expr::makeReg(rv::A1)), 0x1000);
+        const auto callerWith = [&](bool redefine) {
+            Function caller;
+            caller.name = "caller"; caller.address = 0x2000;
+            BasicBlock b; b.id = 0; b.start = 0x2000; b.end = 0x2010;
+            auto call = Stmt::makeCall(Expr::makeImm(0x1000),
+                                       {Expr::makeReg(rv::T0),
+                                        Expr::makeReg(rv::T1)});
+            call.resultUsed = true;
+            b.stmts.push_back(call);
+            // Unrelated redef (safe control) vs t0 redef (must block).
+            b.stmts.push_back(Stmt::makeAssign(
+                redefine ? rv::T0 : rv::T2, Expr::makeImm(99)));
+            b.term.kind = TermKind::Return;  // implicit `return a0`
+            caller.blocks = {b}; caller.entry = 0;
+            return caller;
+        };
+        {
+            Function caller = callerWith(true);
+            std::vector<Function> fns{callee, caller};
+            foldConstCalls(fns);
+            CHECK(fns[1].blocks[0].stmts.size() == 2);  // call survives
+            CHECK(!fns[1].blocks[0].term.retVal);
+        }
+        {
+            Function caller = callerWith(false);
+            std::vector<Function> fns{callee, caller};
+            foldConstCalls(fns);
+            CHECK(fns[1].blocks[0].stmts.empty());  // call folded away
+            const ExprPtr& res = fns[1].blocks[0].term.retVal;
+            CHECK(res && res->kind == Expr::Kind::Bin &&
+                  res->binOp == BinOp::Add);
+        }
+    }
+}
+
+void testFoldPow2DivRem() {
+    using namespace dc;
+    // makeBin expands `x / 8` into the round-toward-zero bias form; the pass
+    // must recognize it (and the matching `x - (q << 3)` remainder shape)
+    // and re-materialize Div/Rem nodes.
+    const auto div8 = [](const ExprPtr& x) {
+        return Expr::makeBin(BinOp::Div, x, Expr::makeImm(8));
+    };
+    const auto remShape = [](uint32_t qreg) {
+        return Expr::makeBin(BinOp::Sub, Expr::makeReg(rv::A0),
+                              Expr::makeBin(BinOp::Shl, Expr::makeReg(qreg),
+                                            Expr::makeImm(3)));
+    };
+    const auto makeFn = [&](std::vector<Stmt> stmts) {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        fn.blocks.push_back(BasicBlock{});
+        auto& b = fn.blocks[0];
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1004;
+        b.stmts = std::move(stmts);
+        b.term.kind = TermKind::Return;
+        return fn;
+    };
+    {   // quotient + remainder both fold
+        auto fn = makeFn({Stmt::makeAssign(rv::T0, div8(Expr::makeReg(rv::A0))),
+                          Stmt::makeAssign(rv::T1, remShape(rv::T0))});
+        foldPow2DivRem(fn);
+        CHECK(fn.blocks[0].stmts[0].value->binOp == BinOp::Div);
+        CHECK(fn.blocks[0].stmts[0].value->rhs->imm == 8);
+        CHECK(fn.blocks[0].stmts[1].value->binOp == BinOp::Rem);
+        CHECK(fn.blocks[0].stmts[1].value->rhs->imm == 8);
+    }
+    {   // dividend redefined between quotient def and use: div folds, rem does not
+        auto fn = makeFn({Stmt::makeAssign(rv::T0, div8(Expr::makeReg(rv::A0))),
+                          Stmt::makeAssign(rv::A0, Expr::makeImm(7)),
+                          Stmt::makeAssign(rv::T1, remShape(rv::T0))});
+        foldPow2DivRem(fn);
+        CHECK(fn.blocks[0].stmts[0].value->binOp == BinOp::Div);
+        CHECK(fn.blocks[0].stmts[2].value->binOp == BinOp::Sub);
+    }
+    {   // a call in the gap clobbers the quotient reg's provenance: no rem fold
+        auto fn = makeFn({Stmt::makeAssign(rv::T0, div8(Expr::makeReg(rv::A0))),
+                          Stmt::makeCall(Expr::makeReg(rv::A0), {}),
+                          Stmt::makeAssign(rv::T1, remShape(rv::T0))});
+        foldPow2DivRem(fn);
+        CHECK(fn.blocks[0].stmts[0].value->binOp == BinOp::Div);
+        CHECK(fn.blocks[0].stmts[2].value->binOp == BinOp::Sub);
+    }
+}
+
+void testFoldGuardedElseReturn() {
+    using namespace dc;
+    // loopexit-shaped CFG: guard -> {loop{body,latch}, else-return-K};
+    // loop exit -> return t0 with t0 = 0 at the guard. The else's `return 0`
+    // equals `return t0` under the guard env, so the false edge retargets
+    // to the exit block.
+    const auto makeFn = [](int64_t elseVal) {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        const std::vector<uint32_t> starts = {0x1000, 0x1004, 0x1008,
+                                              0x1014, 0x1018};
+        for (size_t i = 0; i < starts.size(); ++i) {
+            BasicBlock b;
+            b.id = static_cast<int>(i);
+            b.start = starts[i];
+            b.end = starts[i] + 4;
+            fn.blocks.push_back(b);
+        }
+        // b0: t0 = 0; if (a0 > 0) goto b2 else goto b1
+        fn.blocks[0].stmts.push_back(
+            Stmt::makeAssign(rv::T0, Expr::makeImm(0)));
+        fn.blocks[0].term.kind = TermKind::CondJump;
+        fn.blocks[0].term.cond =
+            Expr::makeBin(BinOp::Gt, Expr::makeReg(rv::A0), Expr::makeImm(0));
+        fn.blocks[0].term.target = 0x1008;
+        fn.blocks[0].term.fallthrough = 0x1004;
+        fn.blocks[0].succ = {2, 1};
+        // b1: return K (empty stmts)
+        fn.blocks[1].term.kind = TermKind::Return;
+        fn.blocks[1].term.retVal = Expr::makeImm(elseVal);
+        // b2: t0 += a0; a0 -= 1; if (a0 <= 0) goto b4 else goto b3
+        fn.blocks[2].stmts.push_back(Stmt::makeAssign(
+            rv::T0, Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                                  Expr::makeReg(rv::A0))));
+        fn.blocks[2].stmts.push_back(Stmt::makeAssign(
+            rv::A0, Expr::makeBin(BinOp::Sub, Expr::makeReg(rv::A0),
+                                  Expr::makeImm(1))));
+        fn.blocks[2].term.kind = TermKind::CondJump;
+        fn.blocks[2].term.cond =
+            Expr::makeBin(BinOp::Le, Expr::makeReg(rv::A0), Expr::makeImm(0));
+        fn.blocks[2].term.target = 0x1018;
+        fn.blocks[2].term.fallthrough = 0x1014;
+        fn.blocks[2].succ = {4, 3};
+        // b3: goto b2
+        fn.blocks[3].term.kind = TermKind::Jump;
+        fn.blocks[3].term.target = 0x1008;
+        fn.blocks[3].succ = {2};
+        // b4: return t0
+        fn.blocks[4].term.kind = TermKind::Return;
+        fn.blocks[4].term.retVal = Expr::makeReg(rv::T0);
+        return fn;
+    };
+    {   // K == 0 == t0's guard value -> redirect
+        auto fn = makeFn(0);
+        foldGuardedElseReturn(fn);
+        CHECK(fn.blocks[0].term.fallthrough == 0x1018);
+        CHECK(fn.blocks[0].succ == std::vector<int>({2, 4}));
+    }
+    {   // K != t0's guard value -> no redirect
+        auto fn = makeFn(5);
+        foldGuardedElseReturn(fn);
+        CHECK(fn.blocks[0].term.fallthrough == 0x1004);
+    }
+    {   // else block with a statement -> no redirect even when values match
+        auto fn = makeFn(0);
+        fn.blocks[1].stmts.push_back(
+            Stmt::makeAssign(rv::T1, Expr::makeImm(9)));
+        foldGuardedElseReturn(fn);
+        CHECK(fn.blocks[0].term.fallthrough == 0x1004);
+    }
+}
+
+void testEmitFrameSlots() {
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    const auto slotAddr = [](int64_t off) {
+        return Expr::makeBin(BinOp::Sub, Expr::makeReg(rv::S0),
+                             Expr::makeImm(off));
+    };
+    const auto oneBlock = [](std::vector<Stmt> stmts, ExprPtr retVal) {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1008;
+        b.stmts = std::move(stmts);
+        b.term.kind = TermKind::Return;
+        b.term.retVal = std::move(retVal);
+        fn.blocks.push_back(b);
+        return fn;
+    };
+    {   // `s0 - 20` store/load prints as the DWARF local `s`.
+        auto fn = oneBlock(
+            {Stmt::makeStore(slotAddr(20), Expr::makeImm(0), 4)},
+            Expr::makeLoad(slotAddr(20), 4, true));
+        FnFrameSlots fs;
+        fs[0x1000] = {FrameSlot{-20, "s", "int32_t", 4, false}};
+        const std::string out = emitFunction(
+            fn, emptyElf, true, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, &fs);
+        CHECK(out.find("int32_t s;") != std::string::npos);
+        CHECK(out.find("s = 0;") != std::string::npos);
+        CHECK(out.find("return s;") != std::string::npos);
+        CHECK(out.find("s0 - 20") == std::string::npos);
+    }
+    {   // A param home slot reuses the param name; its `p = p` spill is
+        // suppressed entirely.
+        auto fn = oneBlock(
+            {Stmt::makeStore(slotAddr(36), Expr::makeReg(rv::A0), 4)},
+            Expr::makeImm(0));
+        FnFrameSlots fs;
+        fs[0x1000] = {FrameSlot{-36, "p", "int32_t *", 4, true}};
+        FnRegNames rn;
+        rn[0x1000][rv::A0] = "p";
+        const std::string out = emitFunction(
+            fn, emptyElf, true, nullptr, nullptr, nullptr, nullptr,
+            nullptr, &rn, &fs);
+        CHECK(out.find("p = p") == std::string::npos);
+        CHECK(out.find("s0 - 36") == std::string::npos);
+    }
+    {   // Width mismatch keeps the raw dereference: a byte load into a
+        // word slot must not print as the int32_t variable.
+        auto fn = oneBlock({}, Expr::makeLoad(slotAddr(20), 1, false));
+        FnFrameSlots fs;
+        fs[0x1000] = {FrameSlot{-20, "s", "int32_t", 4, false}};
+        const std::string out = emitFunction(
+            fn, emptyElf, true, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, &fs);
+        CHECK(out.find("return s;") == std::string::npos);
+        // The byte access keeps dereference form (here indexedDeref's
+        // `s0[-20]` on the inferred byte pointer) — never the `int32_t s`
+        // slot name, which would claim a word read.
+        CHECK(out.find("s0[-20]") != std::string::npos);
+    }
+    {   // A by-value aggregate local: member loads/stores print `p.x` /
+        // `p.y`, the base address prints `&p`, and the packed struct is
+        // declared before the variable.
+        auto fn = oneBlock(
+            {Stmt::makeStore(slotAddr(24), Expr::makeImm(2), 4),
+             Stmt::makeStore(slotAddr(28), Expr::makeImm(1), 4)},
+            Expr::makeLoad(slotAddr(28), 4, true));
+        FnFrameSlots fs;
+        FrameSlot p{-28, "p", "struct point", 8, false, "point", {}};
+        p.structMembers = {{"x", 0, 4, "int32_t"}, {"y", 4, 4, "int32_t"}};
+        p.structSize = 8;
+        fs[0x1000] = {p};
+        const std::string out = emitFunction(
+            fn, emptyElf, true, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, &fs);
+        CHECK(out.find("struct point p;") != std::string::npos);
+        CHECK(out.find("p.x = 1;") != std::string::npos);
+        CHECK(out.find("p.y = 2;") != std::string::npos);
+        CHECK(out.find("return p.x;") != std::string::npos);
+        CHECK(out.find("s0 - 2") == std::string::npos);
+    }
+    {   // Bogus DWARF member offsets must not corrupt the packed-struct
+        // declaration: negative/absurd offsets are skipped, overlapping
+        // members keep the pad cursor monotonic, and no `_pad_-N` or
+        // giant array can be emitted.
+        auto fn = oneBlock(
+            {Stmt::makeStore(slotAddr(20), Expr::makeImm(1), 4),
+             Stmt::makeStore(slotAddr(24), Expr::makeImm(2), 4)},
+            Expr::makeLoad(slotAddr(24), 4, true));
+        FnFrameSlots fs;
+        FrameSlot p{-28, "p", "struct weird", 16, false, "weird", {}};
+        p.structMembers = {
+            {"neg", -4, 4, "int32_t"},
+            {"a", 0, 4, "int32_t"},
+            {"b", 4, 4, "int32_t"},
+            {"ovl", 2, 4, "int32_t"},   // overlaps a/b span
+            {"huge", int64_t{1} << 40, 4, "int32_t"},
+            {"c", 8, 4, "int32_t"},
+        };
+        p.structSize = 16;
+        fs[0x1000] = {p};
+        const std::string out = emitFunction(
+            fn, emptyElf, true, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, &fs);
+        CHECK(out.find("_pad_-") == std::string::npos);
+        // Pre-fix the 2^40-offset member emitted `_pad_12[1099511627764]`.
+        CHECK(out.find("1099511627764") == std::string::npos);
+        CHECK(out.find("neg") == std::string::npos);
+        CHECK(out.find("huge") == std::string::npos);
+        CHECK(out.find("int32_t a;") != std::string::npos);
+        CHECK(out.find("int32_t c;") != std::string::npos);
+    }
+    {   // Aggregate member address in value position prints `&p.y`.
+        auto fn = oneBlock(
+            {}, slotAddr(24));
+        FnFrameSlots fs;
+        FrameSlot p{-28, "p", "struct point", 8, false, "point", {}};
+        p.structMembers = {{"x", 0, 4, "int32_t"}, {"y", 4, 4, "int32_t"}};
+        p.structSize = 8;
+        fs[0x1000] = {p};
+        const std::string out = emitFunction(
+            fn, emptyElf, true, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, &fs);
+        CHECK(out.find("return &p.y;") != std::string::npos);
+    }
+}
+
+// ---- SSA-version splitting (dual-use registers) ---------------------------
+
+void testSplitRegVersions() {
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    const auto oneBlock = [](std::vector<Stmt> stmts, ExprPtr retVal) {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1008;
+        b.stmts = std::move(stmts);
+        b.term.kind = TermKind::Return;
+        b.term.retVal = std::move(retVal);
+        fn.blocks.push_back(b);
+        return fn;
+    };
+
+    // a0 is an address in stmt0 and a scalar afterwards (the `* 3` def is
+    // not pointer-arith shape): the probe must flag it, and the split must
+    // give the redefined version its own pseudo-register name.
+    auto fn = oneBlock(
+        {Stmt::makeAssign(rv::T0, Expr::makeLoad(Expr::makeReg(rv::A0), 1, true)),
+         Stmt::makeAssign(rv::A0, Expr::makeBin(BinOp::Mul, Expr::makeReg(rv::A0),
+                                              Expr::makeImm(3)))},
+        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeReg(rv::T0)));
+
+    std::unordered_set<uint32_t> blocked;
+    inferRegTypes(fn, nullptr, nullptr, &blocked);
+    CHECK(blocked.count(rv::A0) == 1);
+
+    splitRegVersions(fn, blocked);
+    // The redefined a0 version is a pseudo-register; the live-in param
+    // version stays a0.
+    bool sawPseudoDef = false, sawPseudoUse = false;
+    for (const auto& b : fn.blocks) {
+        for (const auto& s : b.stmts) {
+            if (s.kind == StmtKind::Assign && s.dst >= 0x2000) sawPseudoDef = true;
+            std::unordered_set<uint32_t> rs;
+            collectStmtReads(s, rs);
+            for (uint32_t r : rs) if (r >= 0x2000) sawPseudoUse = true;
+        }
+        std::unordered_set<uint32_t> rs;
+        collectReads(b.term.retVal, rs);
+        collectReads(b.term.cond, rs);
+        for (uint32_t r : rs) if (r >= 0x2000) sawPseudoUse = true;
+    }
+    CHECK(sawPseudoDef);
+    CHECK(sawPseudoUse);
+
+    const std::string out = emitFunction(fn, emptyElf);
+    CHECK(out.find("a0_0") != std::string::npos);
+    // Idempotent: a second probe+split must not grow the function further.
+    const size_t stmtsBefore = fn.blocks[0].stmts.size();
+    std::unordered_set<uint32_t> blocked2;
+    inferRegTypes(fn, nullptr, nullptr, &blocked2);
+    splitRegVersions(fn, blocked2);
+    CHECK(fn.blocks[0].stmts.size() == stmtsBefore);
+}
+
+void testSplitRegVersionsDeadMerge() {
+    // a0 is defined on both diamond arms but never read after the join:
+    // the phi merge and its edge copies are all dead. The split's
+    // post-DCE materialization must sweep them (and the now-unread arm
+    // defs) instead of leaving phantom pseudo-register assigns behind.
+    using namespace dc;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock b0;
+    b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+    b0.term.kind = TermKind::CondJump;
+    b0.term.cond = Expr::makeBin(BinOp::Lt, Expr::makeReg(rv::A0), Expr::makeReg(rv::A1));
+    b0.term.target = 0x1010; b0.term.fallthrough = 0x1008;
+    b0.succ = {2, 1};
+    BasicBlock b1;
+    b1.id = 1; b1.start = 0x1008; b1.end = 0x1010;
+    b1.stmts.push_back(Stmt::makeAssign(rv::A0,
+        Expr::makeBin(BinOp::Sub, Expr::makeReg(rv::A0), Expr::makeReg(rv::A1))));
+    b1.term.kind = TermKind::Jump; b1.term.target = 0x1018; b1.succ = {3};
+    BasicBlock b2;
+    b2.id = 2; b2.start = 0x1010; b2.end = 0x1018;
+    b2.stmts.push_back(Stmt::makeAssign(rv::A0,
+        Expr::makeBin(BinOp::Sub, Expr::makeReg(rv::A1), Expr::makeReg(rv::A0))));
+    b2.term.kind = TermKind::Jump; b2.term.target = 0x1018; b2.succ = {3};
+    BasicBlock b3;
+    b3.id = 3; b3.start = 0x1018; b3.end = 0x1020;
+    b3.stmts.push_back(Stmt::makeAssign(rv::A2, Expr::makeImm(7)));
+    b3.term.kind = TermKind::Return;
+    b3.term.retVal = Expr::makeReg(rv::A2);
+    fn.blocks = {b0, b1, b2, b3};
+
+    splitRegVersions(fn, {rv::A0});
+
+    for (const auto& b : fn.blocks) {
+        for (const auto& s : b.stmts) {
+            if (s.kind == StmtKind::Assign)
+                CHECK(s.dst < 0x2000);  // no dead pseudo assigns survive
+        }
+    }
+    CHECK(fn.blocks[1].stmts.empty());
+    CHECK(fn.blocks[2].stmts.empty());
+    CHECK(fn.blocks[3].stmts.size() == 1);  // `a2 = 7` is the only survivor
+}
+
+void testSplitRegVersionsBareReturn() {
+    // q.elf `g` shape: `a0 = *a0` redefines the pointer param with a
+    // loaded byte, and the loaded version reaches BOTH a bare `return`
+    // (implicit a0 read) and an explicit retVal. Pinning the implicit
+    // read to architectural a0 glued the scalar version to the pointer
+    // param and the split produced nothing. The bare return's read is
+    // now materialized as `return <pseudo>` so the versions separate.
+    using namespace dc;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock b0;
+    b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+    b0.stmts.push_back(Stmt::makeAssign(rv::A0,
+        Expr::makeLoad(Expr::makeReg(rv::A0), 1, true)));
+    b0.term.kind = TermKind::CondJump;
+    b0.term.cond = Expr::makeBin(BinOp::Eq, Expr::makeReg(rv::A1), Expr::makeImm(0));
+    b0.term.target = 0x1010; b0.term.fallthrough = 0x1008;
+    b0.succ = {2, 1};
+    BasicBlock b1;
+    b1.id = 1; b1.start = 0x1008; b1.end = 0x1010;
+    b1.term.kind = TermKind::Return;  // bare: implicit a0 read
+    BasicBlock b2;
+    b2.id = 2; b2.start = 0x1010; b2.end = 0x1018;
+    b2.term.kind = TermKind::Return;
+    b2.term.retVal = Expr::makeBin(BinOp::Shl, Expr::makeReg(rv::A0), Expr::makeImm(1));
+    fn.blocks = {b0, b1, b2};
+
+    std::unordered_set<uint32_t> blocked;
+    inferRegTypes(fn, nullptr, nullptr, &blocked);
+    CHECK(blocked.count(rv::A0) == 1);
+
+    splitRegVersions(fn, blocked);
+
+    // The loaded-byte version is a pseudo-register; the bare return reads
+    // it explicitly; the param version keeps only the dereference.
+    bool sawPseudo = false, sawMaterialized = false;
+    for (const auto& b : fn.blocks) {
+        for (const auto& s : b.stmts) {
+            if (s.kind == StmtKind::Assign && s.dst >= 0x2000) sawPseudo = true;
+        }
+        if (b.term.retVal) {
+            std::unordered_set<uint32_t> rs;
+            collectReads(b.term.retVal, rs);
+            for (uint32_t r : rs) if (r >= 0x2000) sawPseudo = true;
+            if (b.id == 1 && b.term.retVal->kind == Expr::Kind::Reg &&
+                b.term.retVal->reg >= 0x2000)
+                sawMaterialized = true;
+        }
+    }
+    CHECK(sawPseudo);
+    CHECK(sawMaterialized);
+
+    dc::ElfFile emptyElf;
+    const std::string out = emitFunction(fn, emptyElf);
+    CHECK(out.find("uint8_t * a0") != std::string::npos);
+    CHECK(out.find("intptr_t") == std::string::npos);
+}
+
+void testPtrPtrArith() {
+    // `a1 = a1 + a0` where both registers infer as pointers must not emit
+    // `a1 += a0` — pointer+pointer is invalid C. The emitter spells the
+    // machine add through intptr_t instead (zap6/zap7 shape).
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock b;
+    b.id = 0;
+    b.start = 0x1000;
+    b.end = 0x1008;
+    // Address uses give both registers pointer candidacy; the self-add is
+    // then a pointer+pointer machine add.
+    b.stmts.push_back(Stmt::makeAssign(
+        rv::T0, Expr::makeLoad(Expr::makeReg(rv::A0), 1, true)));
+    b.stmts.push_back(Stmt::makeAssign(
+        rv::T1, Expr::makeLoad(Expr::makeReg(rv::A1), 1, true)));
+    b.stmts.push_back(Stmt::makeAssign(
+        rv::A1, Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A1),
+                              Expr::makeReg(rv::A0))));
+    b.term.kind = TermKind::Return;
+    b.term.retVal = Expr::makeReg(rv::A1);
+    fn.blocks.push_back(b);
+
+    const std::string out = emitFunction(fn, emptyElf);
+    CHECK(out.find("(intptr_t)a0") != std::string::npos);
+    CHECK(out.find("a1 += a0") == std::string::npos);
+}
+
+void testPtrDifference() {
+    // `end - start` pointer difference: two registers in a reg-reg Sub
+    // inside a pure Add/Sub tree get mutual diffDeps. They recover pointer
+    // types only when anchored — an address-width immediate def (`start =
+    // 0x10190`) and a copy chain to a dereferenced pointer (`end = p`).
+    // The distance result itself stays int32_t.
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    {
+        Function fn;
+        fn.name = "len";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1008;
+        // a5 is a live-in pointer param: the byte load anchors it.
+        b.stmts.push_back(Stmt::makeAssign(
+            rv::T0, Expr::makeLoad(Expr::makeReg(rv::A5), 1, true)));
+        b.stmts.push_back(Stmt::makeAssign(
+            rv::A3, Expr::makeReg(rv::A5)));              // end = p
+        b.stmts.push_back(Stmt::makeAssign(
+            rv::A2, Expr::makeImm(0x10190)));             // start = "lit"
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeBin(BinOp::Sub,
+            Expr::makeReg(rv::A3), Expr::makeReg(rv::A2));
+        fn.blocks.push_back(b);
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("uint8_t * a5") != std::string::npos);
+        // Copy + diffDeps width propagation gives both difference operands
+        // the walked array's uint8 element type.
+        CHECK(out.find("uint8_t * a3") != std::string::npos);
+        CHECK(out.find("uint8_t * a2") != std::string::npos);
+        // Byte-pointer difference prints as C ptrdiff (`a3 - a2`), which is
+        // element-count == byte count for uint8_t* — the intptr_t casts are
+        // redundant and omitted.
+        CHECK(out.find("a3 - a2") != std::string::npos);
+        CHECK(out.find("(intptr_t)a3 - (intptr_t)a2") == std::string::npos);
+        CHECK(out.find("int32_t len(") != std::string::npos);
+    }
+    // Two unanchored int params in `a0 - a1` must NOT bootstrap pointers.
+    {
+        Function fn;
+        fn.name = "sub";
+        fn.address = 0x2000;
+        fn.entry = 0;
+        BasicBlock b;
+        b.id = 0; b.start = 0x2000; b.end = 0x2008;
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeBin(BinOp::Sub,
+            Expr::makeReg(rv::A0), Expr::makeReg(rv::A1));
+        fn.blocks.push_back(b);
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("int32_t sub(int32_t a0, int32_t a1)") != std::string::npos);
+        CHECK(out.find("return a0 - a1") != std::string::npos);
+    }
+}
+
+void testSplitRegVersionsCopySource() {
+    // f1.elf `collect` shape: `a5 = a0` copies the pointer param into a
+    // byte-walking register, but a0 is also reused as an integer checksum
+    // accumulator (`a0 = (a0 + *p) & 255`). The dereference reads the
+    // *incremented* walker version (`*(a5 - 1)` after `a5 += 1`), so the
+    // merged phi version's only pointer evidence is its derived-def
+    // operand read — it must still seed candidacy or the whole split
+    // collapses (after=0).
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    Function fn;
+    fn.name = "collect";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock b0;
+    b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+    b0.stmts.push_back(Stmt::makeAssign(rv::A5, Expr::makeReg(rv::A0)));
+    // `end = len + base` — a1 becomes the end pointer compared against
+    // the walker; the self-arith step source a0 propagates element width.
+    b0.stmts.push_back(Stmt::makeAssign(rv::A1,
+        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A1), Expr::makeReg(rv::A0))));
+    b0.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeImm(0)));
+    b0.term.kind = TermKind::Jump;
+    b0.term.target = 0x1010;
+    b0.succ = {1};
+    BasicBlock b1;
+    b1.id = 1; b1.start = 0x1010; b1.end = 0x1020;
+    // f1 order: increment first, then dereference `a5 - 1`.
+    b1.stmts.push_back(Stmt::makeAssign(rv::A5,
+        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A5), Expr::makeImm(1))));
+    b1.stmts.push_back(Stmt::makeAssign(rv::T0,
+        Expr::makeLoad(
+            Expr::makeBin(BinOp::Sub, Expr::makeReg(rv::A5), Expr::makeImm(1)),
+            1, true)));
+    b1.stmts.push_back(Stmt::makeAssign(rv::A0,
+        Expr::makeBin(BinOp::And,
+            Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeReg(rv::T0)),
+            Expr::makeImm(255))));
+    b1.term.kind = TermKind::CondJump;
+    b1.term.cond = Expr::makeBin(BinOp::Ne, Expr::makeReg(rv::A1), Expr::makeReg(rv::A5));
+    b1.term.target = 0x1010; b1.term.fallthrough = 0x1020;
+    b1.succ = {1, 2};
+    BasicBlock b2;
+    b2.id = 2; b2.start = 0x1020; b2.end = 0x1028;
+    b2.term.kind = TermKind::Return;
+    b2.term.retVal = Expr::makeReg(rv::A0);
+    b2.succ = {};
+    fn.blocks = {b0, b1, b2};
+
+    std::unordered_set<uint32_t> blocked;
+    inferRegTypes(fn, nullptr, nullptr, &blocked);
+    // a0 is split-worthy: its copy feeds the address-used walker a5 even
+    // though a0 itself has no address use.
+    CHECK(blocked.count(rv::A0) == 1);
+
+    const std::string out = emitFunction(fn, emptyElf);
+    // The pointer version of a0 and the walker versions recover pointer
+    // types; the checksum accumulator versions stay scalar. The uint8
+    // dereference width propagates backward through the derived-def
+    // operand edge (`phi + 1`) and copy chains to the param.
+    CHECK(out.find("uint8_t * a0") != std::string::npos);
+    CHECK(out.find("uint8_t * a1") != std::string::npos);
+    CHECK(out.find("intptr_t)(a5") == std::string::npos);
+}
+
+void testSplitRegVersionsCounterPointer() {
+    // str_len shape (t/real/rt .elf): the pointer param `a0` is copied into
+    // a walking register `a4`, dereferenced once (`*a0` NUL check), and
+    // then reused as an integer counter — `a0 = 0; a0 += 1` feeding both
+    // the `a4[a0]` byte-index reads and the return value. Without a split
+    // the borrowed pointer candidacy types the whole register `uint8_t *`
+    // and the function returns a pointer. The weak-candidate rule admits
+    // a0 to `blocked` (copy reads + self-arith + small Imm def) and the
+    // return-type tiebreak keeps the split: pointer count is unchanged
+    // but the return improves from `uint8_t *` to `int32_t`.
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock b0;
+    b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+    // `a5 = *a0` — the initial dereference gives a0 real address evidence.
+    b0.stmts.push_back(Stmt::makeAssign(
+        rv::A5, Expr::makeLoad(Expr::makeReg(rv::A0), 1, true)));
+    // `a4 = a0` — the walker borrows the pointer param.
+    b0.stmts.push_back(Stmt::makeAssign(rv::A4, Expr::makeReg(rv::A0)));
+    // `a0 = 0` — counter reset (small Imm def).
+    b0.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeImm(0)));
+    b0.term.kind = TermKind::Jump;
+    b0.term.target = 0x1010;
+    b0.succ = {1};
+    BasicBlock b1;
+    b1.id = 1; b1.start = 0x1010; b1.end = 0x1020;
+    // `a0 += 1; a5 = a4[a0]` — counter self-arith plus indexed byte load.
+    b1.stmts.push_back(Stmt::makeAssign(rv::A0,
+        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeImm(1))));
+    b1.stmts.push_back(Stmt::makeAssign(rv::A5,
+        Expr::makeLoad(Expr::makeBin(BinOp::Add,
+            Expr::makeReg(rv::A4), Expr::makeReg(rv::A0)), 1, true)));
+    b1.term.kind = TermKind::CondJump;
+    b1.term.cond = Expr::makeBin(BinOp::Ne, Expr::makeReg(rv::A5), Expr::makeImm(0));
+    b1.term.target = 0x1010; b1.term.fallthrough = 0x1020;
+    b1.succ = {1, 2};
+    BasicBlock b2;
+    b2.id = 2; b2.start = 0x1020; b2.end = 0x1028;
+    b2.term.kind = TermKind::Return;
+    b2.term.retVal = Expr::makeReg(rv::A0);   // returns the counter
+    b2.succ = {};
+    fn.blocks = {b0, b1, b2};
+
+    std::unordered_set<uint32_t> blocked;
+    inferRegTypes(fn, nullptr, nullptr, &blocked);
+    CHECK(blocked.count(rv::A0) == 1);
+
+    const std::string out = emitFunction(fn, emptyElf);
+    // Pointer param + walker stay pointers; the counter versions are int.
+    CHECK(out.find("int32_t f(uint8_t * a0)") != std::string::npos);
+    CHECK(out.find("uint8_t * a4") != std::string::npos);
+    CHECK(out.find("int32_t a0_") != std::string::npos);
+    CHECK(out.find("uint8_t * f(") == std::string::npos);
+}
+
+void testRedundantLoadElim() {
+    // `t0 = *a1; t1 = *a1; return t0 + t1` — the second load reuses t0, so
+    // t0 ends up multi-use and survives inlining: exactly one Load remains.
+    // A store between the loads is a memory barrier and keeps both.
+    using namespace dc;
+    const auto countLoads = [](const ExprPtr& e, auto&& self) -> int {
+        if (!e) return 0;
+        int n = e->kind == Expr::Kind::Load ? 1 : 0;
+        n += self(e->lhs, self) + self(e->rhs, self) + self(e->selElse, self);
+        return n;
+    };
+    const auto totalLoads = [&](const Function& fn) {
+        int n = 0;
+        for (const auto& b : fn.blocks) {
+            for (const auto& s : b.stmts) {
+                n += countLoads(s.value, countLoads);
+                n += countLoads(s.addr, countLoads);
+                n += countLoads(s.callee, countLoads);
+                for (const auto& a : s.args) n += countLoads(a, countLoads);
+            }
+            n += countLoads(b.term.cond, countLoads);
+            n += countLoads(b.term.retVal, countLoads);
+            n += countLoads(b.term.targetExpr, countLoads);
+            n += countLoads(b.term.switchIndex, countLoads);
+            for (const auto& a : b.term.tailArgs) n += countLoads(a, countLoads);
+        }
+        return n;
+    };
+    const auto oneBlock = [](std::vector<Stmt> stmts, ExprPtr retVal) {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1018;
+        b.stmts = std::move(stmts);
+        b.term.kind = TermKind::Return;
+        b.term.retVal = std::move(retVal);
+        fn.blocks = {b};
+        return fn;
+    };
+    const auto loadA1 = [] {
+        return Expr::makeLoad(Expr::makeReg(rv::A1), 4, true);
+    };
+
+    {
+        Function fn = oneBlock(
+            {Stmt::makeAssign(rv::T0, loadA1()),
+             Stmt::makeAssign(rv::T1, loadA1())},
+            Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                          Expr::makeReg(rv::T1)));
+        simplifyFunction(fn);
+        CHECK(totalLoads(fn) == 1);
+    }
+    {
+        Function fn = oneBlock(
+            {Stmt::makeAssign(rv::T0, loadA1()),
+             Stmt::makeStore(Expr::makeReg(rv::A2), Expr::makeImm(1), 4),
+             Stmt::makeAssign(rv::T1, loadA1())},
+            Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                          Expr::makeReg(rv::T1)));
+        simplifyFunction(fn);
+        CHECK(totalLoads(fn) == 2);
+    }
+    {
+        // Post-fixpoint dedup (str_len in t/real/rt .elf): substituteSsa
+        // inlines the single-use load into the branch condition after the
+        // last in-loop dedup pass — the fixpoint only re-runs while the
+        // statement count shrinks. The final sweep folds it back:
+        // `a5 = *p; if (*p != 0)` -> `a5 = *p; if (a5 != 0)`.
+        // str_len shape: entry guard `if (*a0 == 0) return 0`, then a
+        // self-loop `a5 = *(a4 + a0); if (a5 != 0) continue`.
+        const auto byteLoad = [](ExprPtr addr) {
+            return Expr::makeLoad(std::move(addr), 1, false);
+        };
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        b0.stmts = {
+            Stmt::makeAssign(rv::A5, byteLoad(Expr::makeReg(rv::A0))),
+            Stmt::makeAssign(rv::A4, Expr::makeReg(rv::A0)),
+            Stmt::makeAssign(rv::A0, Expr::makeImm(0))};
+        b0.term.kind = TermKind::CondJump;
+        b0.term.cond = Expr::makeBin(BinOp::Eq, Expr::makeReg(rv::A5),
+                                     Expr::makeImm(0));
+        b0.term.target = 0x1020; b0.term.fallthrough = 0x1010;
+        b0.succ = {2, 1};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x1010; b1.end = 0x1018;
+        b1.stmts = {
+            Stmt::makeAssign(rv::A0,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                              Expr::makeImm(1))),
+            Stmt::makeAssign(rv::A5,
+                byteLoad(Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A4),
+                                       Expr::makeReg(rv::A0))))};
+        b1.term.kind = TermKind::CondJump;
+        b1.term.cond = Expr::makeBin(BinOp::Ne, Expr::makeReg(rv::A5),
+                                     Expr::makeImm(0));
+        b1.term.target = 0x1010; b1.term.fallthrough = 0x1020;
+        b1.succ = {1, 2};
+        BasicBlock b2;
+        b2.id = 2; b2.start = 0x1020; b2.end = 0x1028;
+        b2.term.kind = TermKind::Return;
+        b2.term.retVal = Expr::makeReg(rv::A0);
+        fn.blocks = {b0, b1, b2};
+        simplifyFunction(fn);
+        CHECK(countLoads(fn.blocks[1].term.cond, countLoads) == 0);
+        CHECK(totalLoads(fn) == 2);
+    }
+}
+
+void testCoalescePseudoRegs() {
+    // Phi-copy noise from splitRegVersions: versions of the same arch reg
+    // with disjoint live ranges share one name; overlapping ones stay split.
+    using namespace dc;
+    const uint32_t P1 = 0x2000 + 10;      // slot 0, base a0
+    const uint32_t P2 = 0x2000 + 64 + 10; // slot 1, base a0
+    const auto pseudosIn = [](const Function& fn) {
+        std::set<uint32_t> out;
+        auto add = [&](uint32_t r) { if (r >= 0x2000) out.insert(r); };
+        for (const auto& b : fn.blocks) {
+            for (const auto& s : b.stmts) {
+                add(s.dst);
+                std::unordered_set<uint32_t> rs;
+                collectStmtReads(s, rs);
+                for (uint32_t r : rs) add(r);
+            }
+            std::unordered_set<uint32_t> rs;
+            collectReads(b.term.cond, rs);
+            collectReads(b.term.retVal, rs);
+            for (uint32_t r : rs) add(r);
+        }
+        return out;
+    };
+
+    {
+        // Disjoint lives: P1 dies in block 0, P2 is born in block 1.
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        b0.stmts = {Stmt::makeAssign(P1, Expr::makeImm(5)),
+                    Stmt::makeAssign(rv::A0, Expr::makeReg(P1))};
+        b0.term.kind = TermKind::Jump; b0.term.target = 0x1010; b0.succ = {1};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x1010; b1.end = 0x1018;
+        b1.stmts = {Stmt::makeAssign(P2, Expr::makeImm(9)),
+                    Stmt::makeAssign(rv::A0, Expr::makeReg(P2))};
+        b1.term.kind = TermKind::Return; b1.term.retVal = Expr::makeReg(rv::A0);
+        fn.blocks = {b0, b1};
+        coalescePseudoRegs(fn);
+        const auto ps = pseudosIn(fn);
+        CHECK(ps.size() == 1 && ps.count(P1) == 1);
+        CHECK(fn.blocks[1].stmts[0].dst == P1);
+        CHECK(fn.blocks[1].stmts[1].value->reg == P1);
+    }
+    {
+        // Overlapping lives: P1 stays live into block 1 where P2 is defined
+        // and both are read — they interfere and must not merge.
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        b0.stmts = {Stmt::makeAssign(P1, Expr::makeImm(5))};
+        b0.term.kind = TermKind::Jump; b0.term.target = 0x1010; b0.succ = {1};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x1010; b1.end = 0x1018;
+        b1.stmts = {Stmt::makeAssign(P2, Expr::makeImm(9)),
+                    Stmt::makeAssign(rv::A0,
+                        Expr::makeBin(BinOp::Add, Expr::makeReg(P1),
+                                      Expr::makeReg(P2)))};
+        b1.term.kind = TermKind::Return; b1.term.retVal = Expr::makeReg(rv::A0);
+        fn.blocks = {b0, b1};
+        coalescePseudoRegs(fn);
+        const auto ps = pseudosIn(fn);
+        CHECK(ps.size() == 2 && ps.count(P1) == 1 && ps.count(P2) == 1);
+    }
+    {
+        // Loop-carried phi copies (f1.collect shape): P1/P2 interfere only
+        // through `P2 = P1` / `P1 = P2 + x` copies, so the merged cell always
+        // holds the value each read expects — phase 2 merges them and the
+        // copies collapse to self-assigns.
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        b0.stmts = {Stmt::makeAssign(P1, Expr::makeImm(0)),
+                    Stmt::makeAssign(P2, Expr::makeReg(P1))};
+        b0.term.kind = TermKind::Jump; b0.term.target = 0x1010; b0.succ = {1};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x1010; b1.end = 0x1018;
+        b1.stmts = {Stmt::makeAssign(P1,
+                        Expr::makeBin(BinOp::Add, Expr::makeReg(P2),
+                                      Expr::makeReg(rv::A1))),
+                    Stmt::makeAssign(P2, Expr::makeReg(P1))};
+        b1.term.kind = TermKind::CondJump;
+        b1.term.cond = Expr::makeBin(BinOp::Ne, Expr::makeReg(P1),
+                                     Expr::makeImm(10));
+        b1.term.target = 0x1010; b1.term.fallthrough = 0x1020; b1.succ = {1, 2};
+        BasicBlock b2;
+        b2.id = 2; b2.start = 0x1020; b2.end = 0x1028;
+        b2.term.kind = TermKind::Return; b2.term.retVal = Expr::makeReg(P1);
+        fn.blocks = {b0, b1, b2};
+        coalescePseudoRegs(fn);
+        const auto ps = pseudosIn(fn);
+        CHECK(ps.size() == 1 && ps.count(P1) == 1);
+        CHECK(fn.blocks[1].stmts.size() == 1);
+        CHECK(fn.blocks[1].stmts[0].dst == P1);
+    }
+    {
+        // Unsafe pair: P1 and P2 hold different values when both are read —
+        // the merged cell cannot satisfy both, so they must stay split.
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        b0.stmts = {Stmt::makeAssign(P1, Expr::makeImm(1)),
+                    Stmt::makeAssign(P2, Expr::makeImm(2))};
+        b0.term.kind = TermKind::Jump; b0.term.target = 0x1010; b0.succ = {1};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x1010; b1.end = 0x1018;
+        b1.stmts = {Stmt::makeAssign(rv::A0,
+                        Expr::makeBin(BinOp::Add, Expr::makeReg(P1),
+                                      Expr::makeReg(P2)))};
+        b1.term.kind = TermKind::Return; b1.term.retVal = Expr::makeReg(rv::A0);
+        fn.blocks = {b0, b1};
+        coalescePseudoRegs(fn);
+        const auto ps = pseudosIn(fn);
+        CHECK(ps.size() == 2 && ps.count(P1) == 1 && ps.count(P2) == 1);
+    }
+}
+
+void testAnnotateCallArgsIdempotent() {
+    // sample.elf `icall` shape: `t0 = fn; a0 = x; call *t0`. The first
+    // annotation records argCount=1; once args are materialized, DCE removes
+    // the `a0 = x` setup (the explicit arg expr covers the implicit read), so
+    // a second annotation sees no argument-register writes. argCount must be
+    // monotone — indirect calls have no callee arity to restore it, and
+    // shrinking to 0 resized args away entirely (`fn(x)` printed `fn()`).
+    using namespace dc;
+    Function fn;
+    fn.name = "icall"; fn.address = 0x1000; fn.entry = 0;
+    BasicBlock b;
+    b.id = 0; b.start = 0x1000; b.end = 0x1008;
+    b.stmts = {Stmt::makeAssign(rv::T0, Expr::makeReg(rv::A0)),
+               Stmt::makeAssign(rv::A0, Expr::makeReg(rv::A1))};
+    auto call = Stmt::makeCall(Expr::makeReg(rv::T0), {});
+    for (uint32_t r = rv::A0; r <= rv::A7; ++r)
+        call.args.push_back(Expr::makeReg(r));
+    call.resultUsed = true;
+    b.stmts.push_back(call);
+    b.term.kind = TermKind::Return;
+    b.term.retVal = Expr::makeReg(rv::A0);
+    fn.blocks = {b};
+
+    annotateCallArgs(fn);
+    CHECK(fn.blocks[0].stmts[2].argCount == 1);
+
+    // Simulate post-materialization DCE: the a0 setup is gone and args holds
+    // only the resolved argument expression.
+    auto& stmts = fn.blocks[0].stmts;
+    stmts.erase(stmts.begin() + 1);
+    auto& c = stmts[1];
+    c.args.resize(1);
+    c.args[0] = Expr::makeReg(rv::A1);
+
+    annotateCallArgs(fn);
+    CHECK(c.argCount == 1);
+    CHECK(c.args.size() == 1);
+}
+
+void testMergeIdenticalReturns() {
+    // collatz_steps shape (rt/real .elf): a guarded body exits to its own
+    // bare `return a0` block while the unguarded path has an identical one.
+    // mergeIdenticalReturns retargets the body's exit edge to the earlier
+    // return block, so the emitter produces `if (c) { ...; } return a0;`
+    // instead of `if (c) { ...; return a0; } return a0;`.
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock b0;
+    b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+    b0.term.kind = TermKind::CondJump;
+    b0.term.cond = Expr::makeBin(BinOp::Ne, Expr::makeReg(rv::A0),
+                                 Expr::makeImm(0));
+    b0.term.target = 0x1010; b0.term.fallthrough = 0x1020;
+    b0.succ = {1, 2};
+    BasicBlock b1;
+    b1.id = 1; b1.start = 0x1010; b1.end = 0x1018;
+    b1.stmts.push_back(Stmt::makeAssign(rv::A1,
+        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A1), Expr::makeImm(1))));
+    b1.term.kind = TermKind::Jump; b1.term.target = 0x1030;
+    b1.succ = {3};
+    BasicBlock b2;
+    b2.id = 2; b2.start = 0x1020; b2.end = 0x1028;
+    b2.term.kind = TermKind::Return;
+    b2.term.retVal = Expr::makeReg(rv::A0);
+    b2.succ = {};
+    BasicBlock b3;
+    b3.id = 3; b3.start = 0x1030; b3.end = 0x1038;
+    b3.term.kind = TermKind::Return;
+    b3.term.retVal = Expr::makeReg(rv::A0);
+    b3.succ = {};
+    fn.blocks = {b0, b1, b2, b3};
+
+    simplifyFunction(fn);
+    const std::string out = emitFunction(fn, emptyElf);
+    const size_t first = out.find("return a0;");
+    CHECK(first != std::string::npos);
+    CHECK(out.find("return a0;", first + 1) == std::string::npos);
+}
+
+void testRecoverArithIdioms() {
+    // collatz/main shape (real.elf): `(x << 1) + x` -> `x * 3`, the masked
+    // signed-divide bias `(x + ((x >> 31) & 1)) >> 1` -> `x / 2`, the
+    // unmasked `srli` bias variant, the same recovery through a temp in
+    // the unique predecessor block, and the orphaned-temp sweep.
+    using namespace dc;
+    const auto imm = [](int64_t v) { return Expr::makeImm(v); };
+    const auto reg = [](uint32_t r) { return Expr::makeReg(r); };
+    const auto bin = [](BinOp op, ExprPtr a, ExprPtr b) {
+        return Expr::makeBin(op, std::move(a), std::move(b));
+    };
+    const auto isDiv2 = [](const ExprPtr& e, uint32_t x) {
+        return e && e->kind == Expr::Kind::Bin && e->binOp == BinOp::Div &&
+               e->rhs && e->rhs->kind == Expr::Kind::Imm && e->rhs->imm == 2 &&
+               e->lhs && e->lhs->kind == Expr::Kind::Reg && e->lhs->reg == x;
+    };
+
+    {
+        // Direct masked form in one statement.
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        const ExprPtr bias = bin(BinOp::And,
+            bin(BinOp::Sar, reg(rv::A0), imm(31)), imm(1));
+        b0.stmts = {Stmt::makeAssign(rv::A1,
+            bin(BinOp::Sar, bin(BinOp::Add, reg(rv::A0), bias), imm(1)))};
+        b0.term.kind = TermKind::Return;
+        b0.term.retVal = reg(rv::A1);
+        fn.blocks = {b0};
+        recoverArithIdioms(fn);
+        CHECK(isDiv2(fn.blocks[0].stmts[0].value, rv::A0));
+    }
+    {
+        // (x << 1) + x + 1  ->  x * 3 + 1
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        b0.stmts = {Stmt::makeAssign(rv::A1,
+            bin(BinOp::Add,
+                bin(BinOp::Add,
+                    bin(BinOp::Shl, reg(rv::A0), imm(1)), reg(rv::A0)),
+                imm(1)))};
+        b0.term.kind = TermKind::Return;
+        b0.term.retVal = reg(rv::A1);
+        fn.blocks = {b0};
+        recoverArithIdioms(fn);
+        const ExprPtr& v = fn.blocks[0].stmts[0].value;
+        CHECK(v && v->kind == Expr::Kind::Bin && v->binOp == BinOp::Add &&
+              v->lhs && v->lhs->kind == Expr::Kind::Bin &&
+              v->lhs->binOp == BinOp::Mul && v->rhs &&
+              v->rhs->kind == Expr::Kind::Imm && v->rhs->imm == 1);
+        CHECK(v->lhs->rhs && v->lhs->rhs->kind == Expr::Kind::Imm &&
+              v->lhs->rhs->imm == 3);
+    }
+    {
+        // Unmasked logical bias through a unique-predecessor temp:
+        // b0: a2 = (a0 >>u 31) + a0; b1: a1 = a2 >>s 1  ->  a1 = a0 / 2,
+        // and a2's now-dead architectural def is swept via the orphan set.
+        const uint32_t P = rv::A2;
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        b0.stmts = {Stmt::makeAssign(P,
+            bin(BinOp::Add,
+                bin(BinOp::Shr, reg(rv::A0), imm(31)), reg(rv::A0)))};
+        b0.term.kind = TermKind::Jump; b0.term.target = 0x1010;
+        b0.succ = {1};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x1010; b1.end = 0x1018;
+        b1.stmts = {Stmt::makeAssign(rv::A1,
+            bin(BinOp::Sar, reg(P), imm(1)))};
+        b1.term.kind = TermKind::Return;
+        b1.term.retVal = reg(rv::A1);
+        b1.succ = {};
+        fn.blocks = {b0, b1};
+        recoverArithIdioms(fn);
+        CHECK(isDiv2(fn.blocks[1].stmts[0].value, rv::A0));
+        CHECK(fn.blocks[0].stmts.empty());
+    }
+    {
+        // Unsafe control: a0 is redefined between the bias def and the
+        // shift, so the temp's value no longer matches — no fold.
+        const uint32_t P = 0x2000;
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        b0.stmts = {
+            Stmt::makeAssign(P,
+                bin(BinOp::Add,
+                    bin(BinOp::Shr, reg(rv::A0), imm(31)), reg(rv::A0))),
+            Stmt::makeAssign(rv::A0, imm(7))};
+        b0.term.kind = TermKind::Jump; b0.term.target = 0x1010;
+        b0.succ = {1};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x1010; b1.end = 0x1018;
+        b1.stmts = {Stmt::makeAssign(rv::A1,
+            bin(BinOp::Sar, reg(P), imm(1)))};
+        b1.term.kind = TermKind::Return;
+        b1.term.retVal = bin(BinOp::Add, reg(rv::A1), reg(rv::A0));
+        b1.succ = {};
+        fn.blocks = {b0, b1};
+        recoverArithIdioms(fn);
+        const ExprPtr& v = fn.blocks[1].stmts[0].value;
+        CHECK(v && v->kind == Expr::Kind::Bin && v->binOp == BinOp::Sar);
+        CHECK(fn.blocks[0].stmts.size() == 2);
+    }
+}
+
+void testStructurerSelfLoopDoWhile() {
+    // sum_idx shape (idx.elf): a single-block self-loop —
+    // `h: stmts; if (cont) goto h; goto exit` — is a do-while. The rotated
+    // do-while recovery used to reject bodyNext == h, emitting
+    // `while (1) { ...; if (c) continue; break; }` instead.
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock b0;
+    b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+    b0.term.kind = TermKind::Jump; b0.term.target = 0x1010;
+    b0.succ = {1};
+    BasicBlock b1;
+    b1.id = 1; b1.start = 0x1010; b1.end = 0x1018;
+    b1.stmts.push_back(Stmt::makeAssign(rv::A0,
+        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeImm(1))));
+    b1.term.kind = TermKind::CondJump;
+    b1.term.cond = Expr::makeBin(BinOp::Ne, Expr::makeReg(rv::A0),
+                                 Expr::makeReg(rv::A1));
+    b1.term.target = 0x1010; b1.term.fallthrough = 0x1020;
+    b1.succ = {1, 2};
+    BasicBlock b2;
+    b2.id = 2; b2.start = 0x1020; b2.end = 0x1028;
+    b2.term.kind = TermKind::Return;
+    b2.term.retVal = Expr::makeReg(rv::A0);
+    b2.succ = {};
+    fn.blocks = {b0, b1, b2};
+
+    const std::string out = emitFunction(fn, emptyElf);
+    CHECK(out.find("do {") != std::string::npos);
+    CHECK(out.find("} while (a0 != a1);") != std::string::npos);
+    CHECK(out.find("while (1)") == std::string::npos);
+}
+
+void testStructurerSplitConditionWhile() {
+    // zpend shape (sample/stripped .elf): the loop header performs the
+    // zero-trip entry check (`if (a0 == a2) goto latch`) and a dedicated
+    // latch block performs the back-edge check (`if (a2 != a0) goto h;
+    // goto exit`) — together `while (a0 != a2) { body }`. Used to emit
+    // `while (1) { if (a0 != a2) {...} if (a2 != a0) continue; break; }`.
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    // b0: preheader -> header
+    BasicBlock b0;
+    b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+    b0.term.kind = TermKind::Jump; b0.term.target = 0x1010;
+    b0.succ = {1};
+    // b1: header — `if (a0 == a2) goto latch else goto body`
+    BasicBlock b1;
+    b1.id = 1; b1.start = 0x1010; b1.end = 0x1014;
+    b1.term.kind = TermKind::CondJump;
+    b1.term.cond = Expr::makeBin(BinOp::Eq, Expr::makeReg(rv::A0),
+                                Expr::makeReg(rv::A2));
+    b1.term.target = 0x1030; b1.term.fallthrough = 0x1020;
+    b1.succ = {3, 2};
+    // b2: body — `t2 += *a0; a0 += 1` -> latch
+    BasicBlock b2;
+    b2.id = 2; b2.start = 0x1020; b2.end = 0x102c;
+    b2.stmts.push_back(Stmt::makeAssign(rv::T2,
+        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T2),
+            Expr::makeLoad(Expr::makeReg(rv::A0), 1, true))));
+    b2.stmts.push_back(Stmt::makeAssign(rv::A0,
+        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeImm(1))));
+    b2.term.kind = TermKind::Jump; b2.term.target = 0x1030;
+    b2.succ = {3};
+    // b3: latch — `if (a2 != a0) goto header else goto exit`
+    BasicBlock b3;
+    b3.id = 3; b3.start = 0x1030; b3.end = 0x1034;
+    b3.term.kind = TermKind::CondJump;
+    b3.term.cond = Expr::makeBin(BinOp::Ne, Expr::makeReg(rv::A2),
+                                Expr::makeReg(rv::A0));
+    b3.term.target = 0x1010; b3.term.fallthrough = 0x1040;
+    b3.succ = {1, 4};
+    // b4: exit
+    BasicBlock b4;
+    b4.id = 4; b4.start = 0x1040; b4.end = 0x1048;
+    b4.term.kind = TermKind::Return; b4.term.retVal = Expr::makeReg(rv::T2);
+    b4.succ = {};
+    fn.blocks = {b0, b1, b2, b3, b4};
+
+    const std::string out = emitFunction(fn, emptyElf);
+    CHECK(out.find("while (a0 != a2) {") != std::string::npos);
+    CHECK(out.find("while (1)") == std::string::npos);
+    CHECK(out.find("continue;") == std::string::npos);
+}
+
+void testStructurerContinueArm() {
+    // collatz_steps shape (rt/real .elf): the loop header's odd-path block
+    // sits AFTER the exit block in layout. Its only exit jumps back to the
+    // header, so the postdominator join swallows the whole loop and the
+    // branch used to fall back to `if (a4 & 1) goto L_x`. A self-contained
+    // region exiting only to the header/latch now emits as
+    // `if (c) { ...; continue; }` with the other side falling through.
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    Function fn;
+    fn.name = "collatz";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    // b0: entry -> header
+    BasicBlock b0;
+    b0.id = 0; b0.start = 0x1000; b0.end = 0x1010;
+    b0.term.kind = TermKind::Jump; b0.term.target = 0x1010;
+    b0.succ = {1};
+    // b1: header — `if (a4 & 1)` odd -> oddblock, even -> fallthrough
+    BasicBlock b1;
+    b1.id = 1; b1.start = 0x1010; b1.end = 0x1020;
+    b1.term.kind = TermKind::CondJump;
+    b1.term.cond = Expr::makeBin(BinOp::And, Expr::makeReg(rv::A4), Expr::makeImm(1));
+    b1.term.target = 0x1040; b1.term.fallthrough = 0x1020;
+    b1.succ = {4, 2};
+    // b2: even path — `if (a4 != 1) continue; break`
+    BasicBlock b2;
+    b2.id = 2; b2.start = 0x1020; b2.end = 0x1030;
+    b2.term.kind = TermKind::CondJump;
+    b2.term.cond = Expr::makeBin(BinOp::Ne, Expr::makeReg(rv::A4), Expr::makeImm(1));
+    b2.term.target = 0x1010; b2.term.fallthrough = 0x1030;
+    b2.succ = {1, 3};
+    // b3: exit — return a1 (laid out BEFORE the odd block, like the ELF)
+    BasicBlock b3;
+    b3.id = 3; b3.start = 0x1030; b3.end = 0x1040;
+    b3.term.kind = TermKind::Return;
+    b3.term.retVal = Expr::makeReg(rv::A1);
+    b3.succ = {};
+    // b4: odd block — stmts then back-edge to header (highest address)
+    BasicBlock b4;
+    b4.id = 4; b4.start = 0x1040; b4.end = 0x1050;
+    b4.stmts.push_back(Stmt::makeAssign(rv::A4,
+        Expr::makeBin(BinOp::Shr, Expr::makeReg(rv::A4), Expr::makeImm(1))));
+    b4.stmts.push_back(Stmt::makeAssign(rv::A1,
+        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A1), Expr::makeImm(2))));
+    b4.term.kind = TermKind::Jump; b4.term.target = 0x1010;
+    b4.succ = {1};
+    fn.blocks = {b0, b1, b2, b3, b4};
+
+    const std::string out = emitFunction(fn, emptyElf);
+    CHECK(out.find("while (1) {") != std::string::npos);
+    CHECK(out.find("continue;") != std::string::npos);
+    CHECK(out.find("goto") == std::string::npos);
+    CHECK(out.find("L_") == std::string::npos);
+}
+
+void testStructurerRedundantElse() {
+    // `if (!a1) return 0; else { a2 = a0 + 1; return a2; }` — both arms
+    // are sealed regions ending at the virtual exit, so every path
+    // terminates explicitly and the else is redundant. The statement-
+    // bearing else arm defeats the ternary probe, exercising the
+    // sealed-region if/else path in emitCond.
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock b0;
+    b0.id = 0; b0.start = 0x1000; b0.end = 0x1010;
+    b0.term.kind = TermKind::CondJump;
+    b0.term.cond = Expr::makeBin(BinOp::Eq, Expr::makeReg(rv::A1), Expr::makeImm(0));
+    b0.term.target = 0x1020; b0.term.fallthrough = 0x1010;
+    b0.succ = {2, 1};
+    BasicBlock b1;
+    b1.id = 1; b1.start = 0x1010; b1.end = 0x1020;
+    b1.stmts.push_back(Stmt::makeAssign(rv::A2,
+        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeImm(1))));
+    b1.term.kind = TermKind::Return;
+    b1.term.retVal = Expr::makeReg(rv::A2);
+    b1.succ = {};
+    BasicBlock b2;
+    b2.id = 2; b2.start = 0x1020; b2.end = 0x1030;
+    b2.term.kind = TermKind::Return;
+    b2.term.retVal = Expr::makeImm(0);
+    b2.succ = {};
+    fn.blocks = {b0, b1, b2};
+
+    const std::string out = emitFunction(fn, emptyElf);
+    CHECK(out.find("return 0;") != std::string::npos);
+    CHECK(out.find("a2 = a0 + 1") != std::string::npos);
+    CHECK(out.find("} else") == std::string::npos);
+}
+
+void testPtrObjAssignCast() {
+    // `a0 = &str` where a0 recovers a pointer type: the Imm prints
+    // `(intptr_t)(str_2000)` in value position, but assigning an integer
+    // to a pointer-typed register is inconsistent — the assign/decl-init
+    // sites recast it as `(uint8_t *)(str_2000)`. Call arguments to
+    // pointer-typed parameters get the same treatment instead of the
+    // double wrap `(uint8_t *)((intptr_t)(str_2000))`.
+    // ELF layout: ehdr(52) | .text(16)@0x1000 | "hello\0"@0x2000 |
+    // shstrtab | 3 shdrs — "hello" clears the 4-char string floor, so it
+    // discovers as the str_2000 global.
+    std::vector<uint8_t> bytes(104 + 3 * 40, 0);
+    const auto put16 = [&](size_t off, uint16_t v) {
+        bytes[off] = static_cast<uint8_t>(v);
+        bytes[off + 1] = static_cast<uint8_t>(v >> 8);
+    };
+    const auto put32 = [&](size_t off, uint32_t v) {
+        for (int i = 0; i < 4; ++i) bytes[off + i] = static_cast<uint8_t>(v >> (8 * i));
+    };
+    bytes[0] = 0x7f; bytes[1] = 'E'; bytes[2] = 'L'; bytes[3] = 'F';
+    bytes[4] = 1; bytes[5] = 1; bytes[6] = 1;
+    put16(16, 2); put16(18, 243); put32(20, 1);
+    put32(24, 0x1000); put32(32, 104);
+    put16(40, 52); put16(46, 40); put16(48, 3); put16(50, 2);
+    put32(52 + 0, 0x00000013u); put32(52 + 4, 0x00000013u);
+    put32(52 + 8, 0x00000013u); put32(52 + 12, 0x00000013u);
+    const char* msg = "hello";
+    for (int i = 0; i <= 5; ++i) bytes[68 + i] = static_cast<uint8_t>(msg[i]);
+    const char* names = "\0.text\0.rodata\0.shstrtab\0";
+    for (size_t i = 0; i < 25; ++i) bytes[76 + i] = static_cast<uint8_t>(names[i]);
+    const auto shdr = [&](int i, uint32_t name, uint32_t type, uint32_t flags,
+                          uint32_t addr, uint32_t off, uint32_t size) {
+        const size_t p = 104 + static_cast<size_t>(i) * 40;
+        put32(p + 0, name); put32(p + 4, type); put32(p + 8, flags);
+        put32(p + 12, addr); put32(p + 16, off); put32(p + 20, size);
+    };
+    shdr(0, 1, 1, 6, 0x1000, 52, 16);
+    shdr(1, 7, 1, 2, 0x2000, 68, 6);
+    shdr(2, 15, 3, 0, 0, 76, 25);
+
+    const char* path = "dc_test_ptrobj.elf";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    std::string error;
+    auto elf = dc::ElfFile::load(path, error);
+    std::remove(path);
+    CHECK(elf.has_value());
+    if (!elf) return;
+
+    using namespace dc;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock b;
+    b.id = 0; b.start = 0x1000; b.end = 0x1008;
+    // a0 = &str_2000; the byte deref makes a0 a uint8_t * local.
+    b.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeImm(0x2000)));
+    b.stmts.push_back(Stmt::makeAssign(rv::T0,
+        Expr::makeLoad(Expr::makeReg(rv::A0), 1, true)));
+    b.term.kind = TermKind::Return;
+    b.term.retVal = Expr::makeReg(rv::T0);
+    fn.blocks.push_back(b);
+
+    const std::string out = emitFunction(fn, *elf);
+    // Base-address uses carry the discovered content as a comment.
+    CHECK(out.find("str_2000 /* \"hello\" */") != std::string::npos);
+    CHECK(out.find("(uint8_t *)(str_2000 /* \"hello\" */)") != std::string::npos);
+    CHECK(out.find("(intptr_t)(str_2000") == std::string::npos);
+}
+
+void testStringUseAnnotation() {
+    // Use-site annotation: an Imm naming a discovered string's base
+    // address prints `str_<addr> /* "..." */`; a long string truncates at
+    // 48 chars with an ellipsis; an interior address names the owning
+    // string with a byte offset and no comment.
+    // ELF layout: ehdr(52) | .text(16)@0x1000 | .rodata@0x2000
+    //   "hello\0" + pad + 60*'a' + "\0" | shstrtab | 3 shdrs.
+    std::vector<uint8_t> bytes(296, 0);
+    const auto put16 = [&](size_t off, uint16_t v) {
+        bytes[off] = static_cast<uint8_t>(v);
+        bytes[off + 1] = static_cast<uint8_t>(v >> 8);
+    };
+    const auto put32 = [&](size_t off, uint32_t v) {
+        for (int i = 0; i < 4; ++i) bytes[off + i] = static_cast<uint8_t>(v >> (8 * i));
+    };
+    bytes[0] = 0x7f; bytes[1] = 'E'; bytes[2] = 'L'; bytes[3] = 'F';
+    bytes[4] = 1; bytes[5] = 1; bytes[6] = 1;
+    put16(16, 2); put16(18, 243); put32(20, 1);
+    put32(24, 0x1000); put32(32, 176);
+    put16(40, 52); put16(46, 40); put16(48, 3); put16(50, 2);
+    put32(52 + 0, 0x00000013u); put32(52 + 4, 0x00000013u);
+    put32(52 + 8, 0x00000013u); put32(52 + 12, 0x00000013u);
+    const char* msg = "hello";
+    for (int i = 0; i <= 5; ++i) bytes[68 + i] = static_cast<uint8_t>(msg[i]);
+    for (int i = 0; i < 60; ++i) bytes[84 + i] = static_cast<uint8_t>('a');
+    bytes[144] = 0;
+    const char* names = "\0.text\0.rodata\0.shstrtab\0";
+    for (size_t i = 0; i < 25; ++i) bytes[148 + i] = static_cast<uint8_t>(names[i]);
+    const auto shdr = [&](int i, uint32_t name, uint32_t type, uint32_t flags,
+                          uint32_t addr, uint32_t off, uint32_t size) {
+        const size_t p = 176 + static_cast<size_t>(i) * 40;
+        put32(p + 0, name); put32(p + 4, type); put32(p + 8, flags);
+        put32(p + 12, addr); put32(p + 16, off); put32(p + 20, size);
+    };
+    shdr(0, 1, 1, 6, 0x1000, 52, 16);
+    shdr(1, 7, 1, 2, 0x2000, 68, 77);   // covers 0x2000..0x204C
+    shdr(2, 15, 3, 0, 0, 148, 25);
+
+    const char* path = "dc_test_strcomment.elf";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    std::string error;
+    auto elf = dc::ElfFile::load(path, error);
+    std::remove(path);
+    CHECK(elf.has_value());
+    if (!elf) return;
+
+    using namespace dc;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock b;
+    b.id = 0; b.start = 0x1000; b.end = 0x1010;
+    b.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeImm(0x2000)));
+    b.stmts.push_back(Stmt::makeAssign(rv::T0, Expr::makeImm(0x2010)));
+    b.stmts.push_back(Stmt::makeAssign(rv::T1, Expr::makeImm(0x2001)));
+    b.term.kind = TermKind::Return;
+    b.term.retVal = Expr::makeReg(rv::T1);
+    fn.blocks.push_back(b);
+
+    const std::string out = emitFunction(fn, *elf);
+    // Exact base address: content annotated.
+    CHECK(out.find("str_2000 /* \"hello\" */") != std::string::npos);
+    // 60-char string: truncated to 48 chars + ellipsis.
+    const std::string expectLong =
+        "str_2010 /* \"" + std::string(48, 'a') + "...\" */";
+    CHECK(out.find(expectLong) != std::string::npos);
+    CHECK(out.find(std::string(49, 'a')) == std::string::npos);
+    // Interior address 0x2001: owning string + byte offset, no comment.
+    CHECK(out.find("str_2000 + 1") != std::string::npos);
+    CHECK(out.find("str_2001") == std::string::npos);
+    // Exactly one annotated use of str_2000 (the interior use is bare).
+    size_t annotated = 0, bare = 0, pos = 0;
+    while ((pos = out.find("str_2000", pos)) != std::string::npos) {
+        if (out.compare(pos, 11, "str_2000 /*") == 0) ++annotated; else ++bare;
+        pos += 7;
+    }
+    CHECK(annotated == 1);
+    CHECK(bare == 1);
+}
+
+void testStringLiteralReturnType() {
+    // `return "hi"` folds to an Imm retVal that bypasses a0's register
+    // typing; the signature must still be a pointer type. Requires a real
+    // ElfFile — the literal check scans rodata for the NUL-terminated run.
+    // ELF layout: ehdr(52) | .text(16)@0x1000 | "hi\0"@0x2000 | shstrtab | 3 shdrs
+    std::vector<uint8_t> bytes(104 + 3 * 40, 0);
+    const auto put16 = [&](size_t off, uint16_t v) {
+        bytes[off] = static_cast<uint8_t>(v);
+        bytes[off + 1] = static_cast<uint8_t>(v >> 8);
+    };
+    const auto put32 = [&](size_t off, uint32_t v) {
+        for (int i = 0; i < 4; ++i) bytes[off + i] = static_cast<uint8_t>(v >> (8 * i));
+    };
+    bytes[0] = 0x7f; bytes[1] = 'E'; bytes[2] = 'L'; bytes[3] = 'F';
+    bytes[4] = 1; bytes[5] = 1; bytes[6] = 1;
+    put16(16, 2);     // ET_EXEC
+    put16(18, 243);   // EM_RISCV
+    put32(20, 1);
+    put32(24, 0x1000);          // entry
+    put32(32, 104);             // shoff
+    put16(40, 52);              // ehsize
+    put16(46, 40);              // shentsize
+    put16(48, 3);               // shnum
+    put16(50, 2);               // shstrndx
+    // .text @ file 52, vaddr 0x1000: lui a0,0x2 ; ret ; nop ; nop
+    put32(52 + 0, 0x00002537u);  // lui a0, 0x2  -> a0 = 0x2000
+    put32(52 + 4, 0x00008067u);  // ret
+    put32(52 + 8, 0x00000013u);  // nop
+    put32(52 + 12, 0x00000013u);
+    // .rodata @ file 68, vaddr 0x2000: "hi\0" (below the 4-char discovery
+    // floor, so it prints as a literal, not a str_ global)
+    bytes[68] = 'h'; bytes[69] = 'i'; bytes[70] = 0;
+    const char* names = "\0.text\0.rodata\0.shstrtab\0";
+    for (size_t i = 0; i < 25; ++i) bytes[76 + i] = static_cast<uint8_t>(names[i]);
+    const auto shdr = [&](int i, uint32_t name, uint32_t type, uint32_t flags,
+                          uint32_t addr, uint32_t off, uint32_t size) {
+        const size_t p = 104 + static_cast<size_t>(i) * 40;
+        put32(p + 0, name); put32(p + 4, type); put32(p + 8, flags);
+        put32(p + 12, addr); put32(p + 16, off); put32(p + 20, size);
+    };
+    shdr(0, 1, 1, 6, 0x1000, 52, 16);    // .text PROGBITS ALLOC|EXEC
+    shdr(1, 7, 1, 2, 0x2000, 68, 3);     // .rodata PROGBITS ALLOC
+    shdr(2, 15, 3, 0, 0, 76, 25);        // .shstrtab STRTAB
+
+    const char* path = "dc_test_strlit.elf";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    std::string error;
+    auto elf = dc::ElfFile::load(path, error);
+    std::remove(path);
+    CHECK(elf.has_value());
+    if (!elf) return;
+
+    dc::ElfSymbol sym;
+    sym.name = "f";
+    sym.value = 0x1000;
+    sym.size = 16;
+    auto fn = dc::buildFunction(*elf, sym, error);
+    CHECK(fn.has_value());
+    if (!fn) return;
+    dc::simplifyFunction(*fn);  // main.cpp pipeline step before emit
+
+    const std::string out = emitFunction(*fn, *elf);
+    CHECK(out.find("uint8_t * f(void)") != std::string::npos);
+    CHECK(out.find("return \"hi\"") != std::string::npos);
+}
+
+// ---- DWARF debug-info parsing --------------------------------------------
+
+namespace {
+
+struct DwarfBuf {
+    std::vector<uint8_t> b;
+    void u8(uint8_t v) { b.push_back(v); }
+    void u16(uint16_t v) { u8(static_cast<uint8_t>(v)); u8(static_cast<uint8_t>(v >> 8)); }
+    void u32(uint32_t v) {
+        for (int i = 0; i < 4; ++i) u8(static_cast<uint8_t>(v >> (8 * i)));
+    }
+    void uleb(uint64_t v) {
+        do {
+            uint8_t x = static_cast<uint8_t>(v & 0x7f);
+            v >>= 7;
+            if (v) x |= 0x80;
+            u8(x);
+        } while (v);
+    }
+    size_t tell() const { return b.size(); }
+    void patch32(size_t at, uint32_t v) {
+        for (int i = 0; i < 4; ++i) b[at + i] = static_cast<uint8_t>(v >> (8 * i));
+    }
+};
+
+void abbrevPair(DwarfBuf& b, uint64_t attr, uint64_t form) {
+    b.uleb(attr);
+    b.uleb(form);
+}
+
+// .debug_abbrev: CU(1), subprogram-with-type(2), param(3), base_type(4),
+// pointer_type(5), void subprogram(6).
+std::vector<uint8_t> makeAbbrevSec() {
+    DwarfBuf b;
+    b.uleb(1); b.uleb(0x11); b.u8(1);              // compile_unit, children
+    abbrevPair(b, 0x03, 0x0e); abbrevPair(b, 0x11, 0x01);  // name strp, low_pc addr
+    abbrevPair(b, 0x10, 0x17);                     // stmt_list sec_offset
+    abbrevPair(b, 0, 0);
+    b.uleb(2); b.uleb(0x2e); b.u8(1);              // subprogram, children
+    abbrevPair(b, 0x03, 0x0e); abbrevPair(b, 0x11, 0x01);
+    abbrevPair(b, 0x12, 0x06); abbrevPair(b, 0x49, 0x13);  // high_pc data4, type ref4
+    abbrevPair(b, 0x3a, 0x0b); abbrevPair(b, 0x3b, 0x0b);  // decl_file, decl_line data1
+    abbrevPair(b, 0, 0);
+    b.uleb(3); b.uleb(0x05); b.u8(0);              // formal_parameter
+    abbrevPair(b, 0x03, 0x0e); abbrevPair(b, 0x49, 0x13);
+    abbrevPair(b, 0x02, 0x18);                     // location exprloc
+    abbrevPair(b, 0, 0);
+    b.uleb(4); b.uleb(0x24); b.u8(0);              // base_type
+    abbrevPair(b, 0x03, 0x0e); abbrevPair(b, 0x0b, 0x0b); abbrevPair(b, 0x3e, 0x0b);
+    abbrevPair(b, 0, 0);
+    b.uleb(5); b.uleb(0x0f); b.u8(0);              // pointer_type
+    abbrevPair(b, 0x49, 0x13);
+    abbrevPair(b, 0, 0);
+    b.uleb(6); b.uleb(0x2e); b.u8(0);              // subprogram, no type -> void
+    abbrevPair(b, 0x03, 0x0e); abbrevPair(b, 0x11, 0x01);
+    abbrevPair(b, 0, 0);
+    b.uleb(7); b.uleb(0x13); b.u8(1);              // structure_type, children
+    abbrevPair(b, 0x03, 0x0e); abbrevPair(b, 0x0b, 0x0b);  // name, byte_size
+    abbrevPair(b, 0, 0);
+    b.uleb(8); b.uleb(0x0d); b.u8(0);              // member
+    abbrevPair(b, 0x03, 0x0e); abbrevPair(b, 0x38, 0x0b);  // name, member loc
+    abbrevPair(b, 0x49, 0x13);                     // type ref4
+    abbrevPair(b, 0, 0);
+    b.uleb(9); b.uleb(0x34); b.u8(0);              // variable
+    abbrevPair(b, 0x03, 0x0e); abbrevPair(b, 0x49, 0x13);
+    abbrevPair(b, 0x02, 0x18);                     // location exprloc
+    abbrevPair(b, 0, 0);
+    b.uleb(10); b.uleb(0x34); b.u8(0);             // variable
+    abbrevPair(b, 0x03, 0x0e); abbrevPair(b, 0x49, 0x13);
+    abbrevPair(b, 0x02, 0x17);                     // location sec_offset
+    abbrevPair(b, 0, 0);
+    b.uleb(0);
+    return b.b;
+}
+
+// .debug_str: "test.c\0int\0unsigned char\0greet\0who\0noop\0".
+struct StrSec {
+    std::vector<uint8_t> b;
+    uint32_t testC = 0, intT = 0, ucharT = 0, greet = 0, who = 0, noop = 0;
+    uint32_t point = 0, x = 0, y = 0, sum2 = 0, p = 0, k = 0, total = 0;
+    uint32_t spilled = 0;
+    StrSec() {
+        auto add = [&](const char* s) {
+            const uint32_t off = static_cast<uint32_t>(b.size());
+            for (const char* p = s; *p; ++p) b.push_back(static_cast<uint8_t>(*p));
+            b.push_back(0);
+            return off;
+        };
+        testC = add("test.c"); intT = add("int"); ucharT = add("unsigned char");
+        greet = add("greet"); who = add("who"); noop = add("noop");
+        point = add("point"); x = add("x"); y = add("y");
+        sum2 = add("sum2"); p = add("p"); k = add("k");
+        total = add("total"); spilled = add("spilled");
+    }
+};
+
+// One CU holding: base int/uchar, uchar*, greet(who:int)->uchar*,
+// noop()->void. `version` selects the DWARF4 vs DWARF5 header layout.
+// DIE offsets (and ref4 targets) are CU-relative including the header.
+std::vector<uint8_t> makeInfoSec(uint16_t version, const StrSec& ss) {
+    DwarfBuf b;
+    const size_t lenAt = b.tell();
+    b.u32(0);                                     // unit_length (patched)
+    b.u16(version);
+    if (version >= 5) {
+        b.u8(1);                                  // DW_UT_compile
+        b.u8(4);                                  // addr size
+        b.u32(0);                                 // abbrev offset
+    } else {
+        b.u32(0);                                 // abbrev offset
+        b.u8(4);                                  // addr size
+    }
+    b.uleb(1); b.u32(ss.testC); b.u32(0x1000); b.u32(0);  // CU: name, low_pc, stmt_list
+    const size_t intDie = b.tell();
+    b.uleb(4); b.u32(ss.intT); b.u8(4); b.u8(5);  // int: size 4, signed
+    const size_t ucharDie = b.tell();
+    b.uleb(4); b.u32(ss.ucharT); b.u8(1); b.u8(8);// unsigned char
+    const size_t ptrDie = b.tell();
+    b.uleb(5);
+    const size_t ptrRef = b.tell();
+    b.u32(0);                                   // uchar* (patch ref)
+    const size_t pointDie = b.tell();
+    b.uleb(7); b.u32(ss.point); b.u8(8);         // struct point { int x, y }
+    b.uleb(8); b.u32(ss.x); b.u8(0);             // member x @ 0
+    const size_t xTy = b.tell();
+    b.u32(0);                                   // (patch ref -> int)
+    b.uleb(8); b.u32(ss.y); b.u8(4);             // member y @ 4
+    const size_t yTy = b.tell();
+    b.u32(0);                                   // (patch ref -> int)
+    b.u8(0);                                    // end point's children
+    const size_t pointPtrDie = b.tell();
+    b.uleb(5);
+    const size_t pointPtrRef = b.tell();
+    b.u32(0);                                   // point* (patch ref)
+    b.uleb(2); b.u32(ss.greet); b.u32(0x2000); b.u32(0x20);
+    const size_t greetTy = b.tell();
+    b.u32(0);                                     // ret type (patch ref)
+    b.u8(1); b.u8(7);                             // decl_file 1, decl_line 7
+    b.uleb(3); b.u32(ss.who);                     // param who
+    const size_t whoTy = b.tell();
+    b.u32(0);                                     // param type (patch ref)
+    b.uleb(2); b.u8(0x91); b.u8(0x64);            // loc: fbreg -28
+    b.uleb(9); b.u32(ss.total);                   // var total: int
+    b.u32(static_cast<uint32_t>(intDie));
+    b.uleb(2); b.u8(0x91); b.u8(0x6c);            // loc: fbreg -20
+    b.uleb(10); b.u32(ss.spilled);                // var spilled: loclist
+    b.u32(static_cast<uint32_t>(intDie));
+    b.u32(0xc);                                   // loc: .debug_loclists+0xc
+    b.u8(0);                                      // end greet's children
+    b.uleb(2); b.u32(ss.sum2); b.u32(0x4000); b.u32(0x10);
+    const size_t sum2Ty = b.tell();
+    b.u32(0);                                     // ret type -> int
+    b.u8(1); b.u8(12);                            // decl_file 1, decl_line 12
+    b.uleb(3); b.u32(ss.p);                       // param p: point*
+    const size_t pTy = b.tell();
+    b.u32(0);                                     // (patch ref)
+    b.uleb(2); b.u8(0x91); b.u8(0x5c);            // loc: fbreg -36
+    b.uleb(3); b.u32(ss.k);                       // param k: int
+    const size_t kTy = b.tell();
+    b.u32(0);                                     // (patch ref)
+    b.uleb(2); b.u8(0x91); b.u8(0x58);            // loc: fbreg -40
+    b.u8(0);                                      // end sum2's children
+    b.uleb(6); b.u32(ss.noop); b.u32(0x3000);     // noop: void, no children
+    b.u8(0);                                      // end CU's children
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    b.patch32(ptrRef, static_cast<uint32_t>(ucharDie));
+    b.patch32(pointPtrRef, static_cast<uint32_t>(pointDie));
+    b.patch32(xTy, static_cast<uint32_t>(intDie));
+    b.patch32(yTy, static_cast<uint32_t>(intDie));
+    b.patch32(greetTy, static_cast<uint32_t>(ptrDie));
+    b.patch32(whoTy, static_cast<uint32_t>(intDie));
+    b.patch32(sum2Ty, static_cast<uint32_t>(intDie));
+    b.patch32(pTy, static_cast<uint32_t>(pointPtrDie));
+    b.patch32(kTy, static_cast<uint32_t>(intDie));
+    return b.b;
+}
+
+void checkDwarfResult(const dc::DwarfInfo& info) {
+    CHECK(info.ok);
+    CHECK(info.funcs.size() == 3);
+    const auto gi = info.funcs.find(0x2000);
+    CHECK(gi != info.funcs.end());
+    if (gi == info.funcs.end()) return;
+    const dc::DwarfFunc& g = gi->second;
+    CHECK(g.hasRetType);
+    CHECK(g.retType == "uint8_t *");
+    CHECK(!g.returnsVoid);
+    CHECK(g.paramsComplete);
+    CHECK(g.params.size() == 1);
+    if (!g.params.empty()) {
+        CHECK(g.params[0].name == "who");
+        CHECK(g.params[0].type == "int32_t");
+    }
+    // greet's locals: `who` param home slot (fbreg -28), `total` variable
+    // (fbreg -20), `spilled` loclist variable (fbreg -24 from the first
+    // .debug_loclists entry; its second entry is a sub-90% reg11 range and
+    // must not produce a register slot).
+    CHECK(g.locals.size() == 3);
+    if (g.locals.size() == 3) {
+        CHECK(g.locals[0].name == "who");
+        CHECK(g.locals[0].isParam);
+        CHECK(g.locals[0].paramIndex == 0);
+        CHECK(g.locals[0].fbreg == -28);
+        CHECK(g.locals[0].type == "int32_t");
+        CHECK(g.locals[0].width == 4);
+        CHECK(g.locals[1].name == "total");
+        CHECK(!g.locals[1].isParam);
+        CHECK(g.locals[1].fbreg == -20);
+        CHECK(g.locals[1].width == 4);
+        CHECK(g.locals[2].name == "spilled");
+        CHECK(!g.locals[2].isParam);
+        CHECK(g.locals[2].fbreg == -24);
+        CHECK(g.locals[2].width == 4);
+        CHECK(g.locals[2].reg == -1);
+    }
+    CHECK(g.srcFile == "test.c");
+    CHECK(g.srcLine == 7);
+    // Line-program rows clipped to greet's [0x2000,0x2020): three copy rows
+    // plus the end_sequence row at the final address.
+    CHECK(g.lines.size() == 4);
+    if (g.lines.size() == 4) {
+        CHECK(g.lines[0].addr == 0x2000 && g.lines[0].file == "test.c" &&
+              g.lines[0].line == 5);
+        CHECK(g.lines[1].addr == 0x2008 && g.lines[1].line == 9);
+        CHECK(g.lines[2].addr == 0x2010 && g.lines[2].line == 12);
+        CHECK(g.lines[3].addr == 0x2010 && g.lines[3].line == 12);
+    }
+    const auto ni = info.funcs.find(0x3000);
+    CHECK(ni != info.funcs.end());
+    if (ni == info.funcs.end()) return;
+    CHECK(ni->second.returnsVoid);
+    CHECK(ni->second.srcFile.empty());
+    CHECK(!ni->second.hasRetType);
+    CHECK(ni->second.paramsComplete);
+    CHECK(ni->second.params.empty());
+    // sum2(struct point *p, int k): param 0 carries the aggregate layout.
+    const auto si = info.funcs.find(0x4000);
+    CHECK(si != info.funcs.end());
+    if (si == info.funcs.end()) return;
+    const dc::DwarfFunc& s = si->second;
+    CHECK(s.paramsComplete);
+    CHECK(s.params.size() == 2);
+    if (s.params.size() != 2) return;
+    CHECK(s.params[0].type == "int32_t *");
+    CHECK(s.params[0].structName == "point");
+    CHECK(s.params[0].structMembers.size() == 2);
+    if (s.params[0].structMembers.size() == 2) {
+        CHECK(s.params[0].structMembers[0].name == "x");
+        CHECK(s.params[0].structMembers[0].offset == 0);
+        CHECK(s.params[0].structMembers[0].width == 4);
+        CHECK(s.params[0].structMembers[1].name == "y");
+        CHECK(s.params[0].structMembers[1].offset == 4);
+        CHECK(s.params[0].structMembers[1].width == 4);
+    }
+    CHECK(s.params[1].name == "k");
+    CHECK(s.params[1].type == "int32_t");
+    CHECK(s.params[1].structName.empty());
+    CHECK(s.srcFile == "test.c");
+    CHECK(s.srcLine == 12);
+    // sum2's locals are the two param home slots.
+    CHECK(s.locals.size() == 2);
+    if (s.locals.size() == 2) {
+        CHECK(s.locals[0].name == "p");
+        CHECK(s.locals[0].isParam);
+        CHECK(s.locals[0].fbreg == -36);
+        CHECK(s.locals[0].type == "int32_t *");
+        CHECK(s.locals[1].name == "k");
+        CHECK(s.locals[1].fbreg == -40);
+    }
+}
+
+}  // namespace
+
+// .debug_line (DWARF5): two file entries so decl_file=1 resolves to "test.c".
+std::vector<uint8_t> makeLineSec() {
+    DwarfBuf b;
+    const size_t lenAt = b.tell();
+    b.u32(0);                                     // unit_length (patched)
+    b.u16(5);                                     // version
+    b.u8(4); b.u8(0);                             // addr size, seg size
+    const size_t hdrLenAt = b.tell();
+    b.u32(0);                                     // header_length (patched)
+    b.u8(1); b.u8(1); b.u8(1);                    // min_inst, max_ops, default_is_stmt
+    b.u8(0xfb); b.u8(14);                         // line_base, line_range
+    b.u8(13);                                     // opcode_base
+    for (int i = 0; i < 12; ++i) b.u8(0);          // std_opcode_lengths
+    b.u8(0);                                      // directory_entry_format_count
+    b.uleb(0);                                    // directories_count
+    b.u8(2);                                      // file_name_entry_format_count
+    b.uleb(0x1); b.uleb(0x08);                    // (path, string)
+    b.uleb(0x2); b.uleb(0x0f);                    // (directory_index, udata)
+    b.uleb(2);                                    // file_names_count
+    for (const char* f : {"dummy.c", "test.c"}) { // file 0, file 1
+        for (const char* p = f; *p; ++p) b.u8(*p);
+        b.u8(0);
+        b.uleb(0);                                // directory_index
+    }
+    // header_length ends at the first program byte.
+    const size_t progPos = b.tell();
+    b.patch32(hdrLenAt, static_cast<uint32_t>(progPos - hdrLenAt - 4));
+    // Line-number program: rows at 0x2000/0x2008/0x2010 (greet's range)
+    // on lines 5/9/12 of file 1 ("test.c"), then end_sequence.
+    b.u8(0); b.u8(5); b.u8(2);                    // ext: set_address
+    b.u32(0x2000);
+    b.u8(4); b.u8(1);                             // set_file 1
+    b.u8(3); b.u8(4);                             // advance_line +4 (line 5)
+    b.u8(1);                                      // copy -> row
+    b.u8(2); b.u8(8);                             // advance_pc 8
+    b.u8(3); b.u8(4);                             // advance_line +4 (line 9)
+    b.u8(1);                                      // copy -> row
+    b.u8(2); b.u8(8);                             // advance_pc 8
+    b.u8(3); b.u8(3);                             // advance_line +3 (line 12)
+    b.u8(1);                                      // copy -> row
+    b.u8(0); b.u8(1); b.u8(1);                    // end_sequence
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    return b.b;
+}
+
+// .debug_loclists (DWARF5): one table whose entries start at offset 0xc.
+// `spilled`'s loclist covers greet's range [0x2000,0x2020) with an fbreg
+// slot at -24 (0x91 0x68) plus a register-only range that must NOT produce
+// a slot (a1 coverage is far below the 90% bar).
+std::vector<uint8_t> makeLoclistsSec() {
+    DwarfBuf b;
+    const size_t lenAt = b.tell();
+    b.u32(0);                                     // unit_length (patched)
+    b.u16(5);                                     // version
+    b.u8(4); b.u8(0);                             // addr size, seg size
+    b.u32(0);                                     // offset_entry_count
+    // entry @ 0xc: DW_LLE_start_end, [0x2000,0x2010), expr fbreg -24
+    b.u8(0x07); b.u32(0x2000); b.u32(0x2010);
+    b.uleb(2); b.u8(0x91); b.u8(0x68);
+    // entry: DW_LLE_start_end, [0x2010,0x2020), expr DW_OP_reg11 (a1)
+    b.u8(0x07); b.u32(0x2010); b.u32(0x2020);
+    b.uleb(1); b.u8(0x5b);
+    b.u8(0x00);                                   // end_of_list
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    return b.b;
+}
+
+// .debug_loc (DWARF2-4): {begin,end,exprlen,expr} entries. Padded so the
+// CU's loc offset 0xc lands on the first entry, mirroring makeLoclistsSec.
+std::vector<uint8_t> makeLocSec() {
+    DwarfBuf b;
+    for (int i = 0; i < 12; ++i) b.u8(0);
+    // [0x2000,0x2010) fbreg -24
+    b.u32(0x2000); b.u32(0x2010); b.uleb(2); b.u8(0x91); b.u8(0x68);
+    // [0x2010,0x2020) DW_OP_reg11 (a1)
+    b.u32(0x2010); b.u32(0x2020); b.uleb(1); b.u8(0x5b);
+    b.u32(0); b.u32(0);                        // end of list
+    return b.b;
+}
+
+void testDwarfParse() {
+    using namespace dc;
+    const StrSec ss;
+    const auto abbrev = makeAbbrevSec();
+    const auto line = makeLineSec();
+    const auto loclists = makeLoclistsSec();
+    const auto loc = makeLocSec();
+    {   // DWARF5 header
+        const auto info = makeInfoSec(5, ss);
+        const DwarfInfo di = parseDwarfSections(
+            info, abbrev, ss.b, {}, line, loclists);
+        checkDwarfResult(di);
+    }
+    {   // DWARF4 header (different field order) — reads .debug_loc, not
+        // .debug_loclists, even when a loclists section is present.
+        const auto info = makeInfoSec(4, ss);
+        const DwarfInfo di = parseDwarfSections(
+            info, abbrev, ss.b, {}, line, {}, {}, loc);
+        checkDwarfResult(di);
+        // And with only .debug_loclists present, a v4 CU gets no loclist
+        // slots — only the two plain fbreg locals (who, total) survive.
+        const DwarfInfo di2 = parseDwarfSections(
+            info, abbrev, ss.b, {}, line, loclists);
+        const auto it = di2.funcs.find(0x2000);
+        CHECK(it != di2.funcs.end());
+        if (it != di2.funcs.end()) {
+            CHECK(it->second.locals.size() == 2);
+            for (const auto& lv : it->second.locals)
+                CHECK(lv.name != "spilled");
+        }
+    }
+    {   // Missing sections -> not ok, no funcs.
+        const DwarfInfo di = parseDwarfSections({}, {}, {}, {});
+        CHECK(!di.ok);
+        CHECK(di.funcs.empty());
+    }
+    {   // Truncated .debug_info -> abandoned CU, not ok.
+        const auto info = makeInfoSec(5, ss);
+        const DwarfInfo di = parseDwarfSections(
+            std::span<const uint8_t>(info.data(), info.size() / 2),
+            abbrev, ss.b, {});
+        CHECK(di.funcs.empty());
+    }
+}
+
+// Malformed/adversarial .debug_info handling: the reader must stay inside
+// the unit bounds, cap form recursion, and never over-read on huge lengths.
+void testDwarfMalformed() {
+    using namespace dc;
+    const StrSec ss;
+
+    // Minimal abbrev table: CU, void subprogram, int base_type, array_type
+    // with a subrange child, and a param carrying an exprloc location.
+    DwarfBuf ab;
+    ab.uleb(1); ab.uleb(0x11); ab.u8(1);                    // compile_unit
+    abbrevPair(ab, 0x03, 0x0e); abbrevPair(ab, 0x11, 0x01); // name, low_pc
+    abbrevPair(ab, 0, 0);
+    ab.uleb(2); ab.uleb(0x2e); ab.u8(1);                    // subprogram, children
+    abbrevPair(ab, 0x11, 0x01); abbrevPair(ab, 0x12, 0x06); // low_pc, high_pc
+    abbrevPair(ab, 0, 0);
+    ab.uleb(3); ab.uleb(0x24); ab.u8(0);                    // base_type
+    abbrevPair(ab, 0x03, 0x0e); abbrevPair(ab, 0x0b, 0x0b);
+    abbrevPair(ab, 0x3e, 0x0b);
+    abbrevPair(ab, 0, 0);
+    ab.uleb(4); ab.uleb(0x01); ab.u8(1);                    // array_type, children
+    abbrevPair(ab, 0x49, 0x13);                             // type ref4
+    abbrevPair(ab, 0, 0);
+    ab.uleb(5); ab.uleb(0x21); ab.u8(0);                    // subrange_type
+    abbrevPair(ab, 0, 0);
+    ab.uleb(6); ab.uleb(0x05); ab.u8(0);                    // formal_parameter
+    abbrevPair(ab, 0x03, 0x0e); abbrevPair(ab, 0x49, 0x13); // name, type ref4
+    abbrevPair(ab, 0x02, 0x18);                             // location exprloc
+    abbrevPair(ab, 0, 0);
+    ab.uleb(0);
+    const auto abbrevSec = ab.b;
+
+    const auto cuHead = [&](DwarfBuf& b) {
+        const size_t lenAt = b.tell();
+        b.u32(0); b.u16(5); b.u8(1); b.u8(4); b.u32(0);      // DWARF5 CU head
+        return lenAt;
+    };
+
+    {   // Array-typed parameter: element type comes from the array DIE's
+        // own DW_AT_type, not its subrange child -> "int32_t *".
+        DwarfBuf b;
+        const size_t lenAt = cuHead(b);
+        b.uleb(1); b.u32(ss.intT); b.u32(0x2000);            // CU DIE
+        const size_t intDie = b.tell();
+        b.uleb(3); b.u32(ss.intT); b.u8(4); b.u8(5);         // int
+        const size_t arrDie = b.tell();
+        b.uleb(4);
+        const size_t arrRef = b.tell();
+        b.u32(0);                                           // -> int (patch)
+        b.uleb(5);                                          // subrange child
+        b.u8(0);                                            // end array children
+        b.uleb(2); b.u32(0x2000); b.u32(0x2010);            // subprogram
+        b.uleb(6); b.u32(ss.who);
+        const size_t whoTy = b.tell();
+        b.u32(0);                                           // -> array (patch)
+        b.uleb(2); b.u8(0x91); b.u8(0x60);                  // fbreg -32
+        b.u8(0);                                            // end subprogram children
+        b.u8(0);                                            // end CU children
+        b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+        b.patch32(arrRef, static_cast<uint32_t>(intDie));
+        b.patch32(whoTy, static_cast<uint32_t>(arrDie));
+        const DwarfInfo di = parseDwarfSections(b.b, abbrevSec, ss.b, {});
+        CHECK(di.ok);
+        const auto it = di.funcs.find(0x2000);
+        CHECK(it != di.funcs.end());
+        if (it != di.funcs.end()) {
+            CHECK(it->second.params.size() == 1);
+            if (it->second.params.size() == 1)
+                CHECK(it->second.params[0].type == "int32_t *");
+        }
+    }
+
+    {   // Huge exprloc length: ULEB says ~2^64 bytes, buffer has 4.
+        // Must fail the attribute read and abandon the unit, not over-read.
+        DwarfBuf b;
+        const size_t lenAt = cuHead(b);
+        b.uleb(1); b.u32(ss.intT); b.u32(0x2000);
+        b.uleb(3); b.u32(ss.intT); b.u8(4); b.u8(5);
+        b.uleb(2); b.u32(0x2000); b.u32(0x2010);
+        b.uleb(6); b.u32(ss.who);
+        b.u32(static_cast<uint32_t>(b.tell() - 4));          // bogus self ref ok
+        // exprloc: maximal ULEB length then truncated payload.
+        for (int i = 0; i < 9; ++i) b.u8(0xff);
+        b.u8(0x01);
+        b.u8(0x91); b.u8(0x60); b.u8(0); b.u8(0);
+        b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+        const DwarfInfo di = parseDwarfSections(b.b, abbrevSec, ss.b, {});
+        CHECK(di.funcs.empty());  // malformed unit abandoned; no crash
+    }
+
+    {   // DW_FORM_indirect chains: shallow chains resolve; chains deeper
+        // than the recursion cap abandon the unit without hanging.
+        for (int depth : {3, 20}) {
+            DwarfBuf ai;                                       // abbrev w/ indirect name
+            ai.uleb(1); ai.uleb(0x11); ai.u8(0);               // CU, no children
+            abbrevPair(ai, 0x03, 0x16);                        // name = indirect
+            abbrevPair(ai, 0x11, 0x01);                        // low_pc addr
+            abbrevPair(ai, 0, 0);
+            ai.uleb(0);
+            DwarfBuf b;
+            const size_t lenAt = cuHead(b);
+            b.uleb(1);
+            for (int i = 0; i < depth; ++i) b.u8(0x16);        // indirect chain
+            b.u8(0x0e);                                        // -> strp
+            b.u32(ss.testC);
+            b.u32(0x2000);
+            b.u8(0);                                           // end CU children
+            b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+            const DwarfInfo di = parseDwarfSections(b.b, ai.b, ss.b, {});
+            if (depth <= 8) CHECK(di.ok);
+            else CHECK(di.funcs.empty());                      // cap hit -> unit dropped
+        }
+    }
+
+    {   // unit_length cutting mid-DIE: reader must not cross unitEnd into
+        // the trailing bytes; the truncated unit is abandoned.
+        const auto good = makeInfoSec(5, ss);
+        DwarfBuf b;
+        const size_t lenAt = cuHead(b);
+        b.uleb(1); b.u32(ss.testC); b.u32(0x2000);
+        const size_t intDie = b.tell();
+        b.uleb(3);                                            // base_type abbrev
+        b.u32(ss.intT); b.u8(4);                              // name, size -- cut here
+        // Patch unit_length to end inside the int DIE's attribute data.
+        b.patch32(lenAt, static_cast<uint32_t>(intDie + 2 - (lenAt + 4)));
+        // Trailing garbage that a missing unit bound would misparse as DIEs.
+        for (int i = 0; i < 32; ++i) b.u8(0xff);
+        const DwarfInfo di = parseDwarfSections(b.b, makeAbbrevSec(), ss.b, {});
+        CHECK(di.funcs.empty());
+        (void)good;
+    }
+    {   // .debug_line with line_range == 0: the special-opcode advance math
+        // divides by line_range — the header must be rejected, not fault.
+        const auto info = makeInfoSec(5, ss);
+        DwarfBuf lb;
+        const size_t llenAt = lb.tell();
+        lb.u32(0);                                  // unit_length
+        lb.u16(5); lb.u8(4); lb.u8(0);              // version, addr/seg size
+        const size_t lhdrAt = lb.tell();
+        lb.u32(0);                                  // header_length
+        lb.u8(1); lb.u8(1); lb.u8(1);               // min, max_ops, is_stmt
+        lb.u8(0xfb); lb.u8(0);                      // line_base, line_range=0
+        lb.u8(13);                                  // opcode_base
+        for (int i = 0; i < 12; ++i) lb.u8(0);
+        lb.u8(0); lb.uleb(0);                       // dir formats, dirs
+        lb.u8(0); lb.uleb(0);                       // file formats, files
+        const size_t lprog = lb.tell();
+        lb.patch32(lhdrAt, static_cast<uint32_t>(lprog - lhdrAt - 4));
+        lb.u8(200);                                 // special opcode -> /0 pre-fix
+        lb.patch32(llenAt, static_cast<uint32_t>(lb.tell() - llenAt - 4));
+        const DwarfInfo di = parseDwarfSections(
+            info, makeAbbrevSec(), ss.b, {}, lb.b, {});
+        CHECK(!di.funcs.empty());  // funcs survive; only line info is lost
+    }
+}
+
+// DWARF source-line emission: SourceLoc prints (file:line) in the function
+// header comment and FnLineMarks annotate goto-target labels with the
+// line-program row at their block address.
+void testSourceLineMarks() {
+    using namespace dc;
+    ElfFile emptyElf;
+    // b0 conditionally jumps to b1, else falls to b2; both arms jump to
+    // the b3 join so the flat emitter must label it (the structurer folds
+    // the diamond into if/else and needs no label).
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock b0;
+    b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+    b0.term.kind = TermKind::CondJump;
+    b0.term.cond = Expr::makeReg(rv::A1);
+    b0.term.target = 0x1008; b0.term.fallthrough = 0x100c;
+    b0.succ = {1, 2};
+    BasicBlock b1;
+    b1.id = 1; b1.start = 0x1008; b1.end = 0x100c;
+    b1.term.kind = TermKind::Jump; b1.term.target = 0x1014; b1.succ = {3};
+    BasicBlock b2;
+    b2.id = 2; b2.start = 0x100c; b2.end = 0x1010;
+    b2.term.kind = TermKind::Jump; b2.term.target = 0x1014; b2.succ = {3};
+    BasicBlock b3;
+    b3.id = 3; b3.start = 0x1014; b3.end = 0x1018;
+    b3.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeImm(1)));
+    b3.term.kind = TermKind::Return;
+    fn.blocks = {b0, b1, b2, b3};
+
+    FnSourceLocs locs;
+    SourceLoc loc;
+    loc.file = "test.c";
+    loc.line = 7;
+    locs[0x1000] = loc;
+    FnLineMarks marks;
+    LineMark m1;
+    m1.addr = 0x1004; m1.file = "test.c"; m1.line = 9;
+    LineMark m2;
+    m2.addr = 0x1014; m2.file = "test.c"; m2.line = 12;
+    marks[0x1000] = {m1, m2};
+
+    // Header comment carries the decl file:line in both modes.
+    const std::string structured = emitFunction(
+        fn, emptyElf, true, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, &locs, &marks);
+    CHECK(structured.find("/* f @ 0x1000 (test.c:7) */") != std::string::npos);
+    // Flat mode (--no-structure): the join label carries the line mark.
+    const std::string flat = emitFunction(
+        fn, emptyElf, false, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, &locs, &marks);
+    CHECK(flat.find("/* f @ 0x1000 (test.c:7) */") != std::string::npos);
+    CHECK(flat.find("L_1014: ; /* test.c:12 */") != std::string::npos);
+    // No marks -> no source comments at all.
+    const std::string bare = emitFunction(fn, emptyElf);
+    CHECK(bare.find("test.c") == std::string::npos);
+}
+
+void testBitmanipDecode() {
+    dc::Insn insn;
+    std::string error;
+    // Encoding helpers mirroring tests/make_fixture.py.
+    const auto R = [](uint32_t f7, uint32_t rs2, uint32_t rs1, uint32_t f3, uint32_t rd) {
+        return (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | 0x33u;
+    };
+    const auto I = [](uint32_t imm12, uint32_t rs1, uint32_t f3, uint32_t rd) {
+        return (imm12 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | 0x13u;
+    };
+    const auto R32 = [](uint32_t f7, uint32_t rs2, uint32_t rs1, uint32_t f3, uint32_t rd) {
+        return (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | 0x3bu;
+    };
+    const auto I32 = [](uint32_t imm12, uint32_t rs1, uint32_t f3, uint32_t rd) {
+        return (imm12 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | 0x1bu;
+    };
+    struct Vec { uint32_t w; dc::InsnId id; };
+    const Vec vecs[] = {
+        // Zbb
+        {R(0x20, 12, 11, 7, 10), dc::InsnId::Andn},   // andn a0,a1,a2
+        {R(0x20, 12, 11, 6, 10), dc::InsnId::Orn},    // orn
+        {R(0x20, 12, 11, 4, 10), dc::InsnId::Xnor},   // xnor
+        {I(0x600, 11, 1, 10), dc::InsnId::Clz},       // clz a0,a1
+        {I(0x601, 11, 1, 10), dc::InsnId::Ctz},       // ctz
+        {I(0x602, 11, 1, 10), dc::InsnId::CPop},      // cpop
+        {I(0x604, 11, 1, 10), dc::InsnId::SextB},     // sext.b
+        {I(0x605, 11, 1, 10), dc::InsnId::SextH},     // sext.h
+        {R(0x05, 12, 11, 4, 10), dc::InsnId::Min},    // min
+        {R(0x05, 12, 11, 5, 10), dc::InsnId::Minu},   // minu
+        {R(0x05, 12, 11, 6, 10), dc::InsnId::Max},    // max
+        {R(0x05, 12, 11, 7, 10), dc::InsnId::Maxu},   // maxu
+        {R(0x04, 0, 11, 4, 10), dc::InsnId::ZextH},   // zext.h (pack rd,rs,x0)
+        {R(0x30, 12, 11, 1, 10), dc::InsnId::Rol},    // rol
+        {R(0x30, 12, 11, 5, 10), dc::InsnId::Ror},    // ror
+        {I(0x605, 11, 5, 10), dc::InsnId::Rori},      // rori a0,a1,5
+        {I(0x287, 11, 5, 10), dc::InsnId::Orcb},      // orc.b
+        {I(0x698, 11, 5, 10), dc::InsnId::Rev8},      // rev8
+        // Zba
+        {R(0x10, 12, 11, 2, 10), dc::InsnId::Sh1Add},
+        {R(0x10, 12, 11, 4, 10), dc::InsnId::Sh2Add},
+        {R(0x10, 12, 11, 6, 10), dc::InsnId::Sh3Add},
+        {R32(0x04, 12, 11, 0, 10), dc::InsnId::AddUw},
+        {R32(0x10, 12, 11, 2, 10), dc::InsnId::Sh1AddUw},
+        {R32(0x10, 12, 11, 4, 10), dc::InsnId::Sh2AddUw},
+        {R32(0x10, 12, 11, 6, 10), dc::InsnId::Sh3AddUw},
+        {I32(0x83, 11, 1, 10), dc::InsnId::SlliUw},   // slli.uw a0,a1,3
+        // Zbs
+        {R(0x24, 12, 11, 1, 10), dc::InsnId::Bclr},
+        {R(0x24, 12, 11, 5, 10), dc::InsnId::Bext},
+        {R(0x34, 12, 11, 1, 10), dc::InsnId::Binv},
+        {R(0x14, 12, 11, 1, 10), dc::InsnId::Bset},
+        {I(0x487, 11, 1, 10), dc::InsnId::Bclri},     // bclri a0,a1,7
+        {I(0x487, 11, 5, 10), dc::InsnId::Bexti},     // bexti a0,a1,7
+        {I(0x687, 11, 1, 10), dc::InsnId::Binvi},     // binvi a0,a1,7
+        {I(0x287, 11, 1, 10), dc::InsnId::Bseti},     // bseti a0,a1,7
+        // Zbkb (RV32 subset)
+        {R(0x04, 12, 11, 4, 10), dc::InsnId::Pack},
+        {R(0x04, 12, 11, 7, 10), dc::InsnId::Packh},
+        {I(0x687, 11, 5, 10), dc::InsnId::Brev8},     // brev8 a0,a1
+        {I(0x08f, 11, 1, 10), dc::InsnId::Zip},       // zip a0,a1
+        {I(0x08f, 11, 5, 10), dc::InsnId::Unzip},     // unzip a0,a1
+        // Zbkx/Zbp crossbar permutations: funct7 = 0x14 (bset row),
+        // funct3 2/4/6 select nibble/byte/halfword element sizes.
+        {R(0x14, 12, 11, 2, 10), dc::InsnId::XpermN},
+        {R(0x14, 12, 11, 4, 10), dc::InsnId::XpermB},
+        {R(0x14, 12, 11, 6, 10), dc::InsnId::XpermH},
+        // Zbc carry-less multiply: funct7 = 0x05 row (shared with Zbb
+        // min/max funct3 4-7), funct3 1/2/3 = clmul/clmulr/clmulh.
+        {R(0x05, 12, 11, 1, 10), dc::InsnId::Clmul},
+        {R(0x05, 12, 11, 2, 10), dc::InsnId::ClmulR},
+        {R(0x05, 12, 11, 3, 10), dc::InsnId::ClmulH},
+        // Zicond (OP major, funct7 = 0x07): rs1 = value, rs2 = condition.
+        {R(0x07, 12, 11, 5, 10), dc::InsnId::CzeroEqz},  // czero.eqz a0,a1,a2
+        {R(0x07, 12, 11, 7, 10), dc::InsnId::CzeroNez},  // czero.nez a0,a1,a2
+    };
+    for (const auto& v : vecs) {
+        CHECK(dc::decodeInsn(0x1000, v.w, insn, error));
+        CHECK(insn.id == v.id);
+        CHECK(insn.rd == 10);
+        CHECK(insn.rs1 == 11);
+        const auto lifted = dc::liftInsn(insn);
+        CHECK(lifted.stmts.size() == 1);
+        CHECK(lifted.stmts[0].kind == dc::StmtKind::Assign);
+        CHECK(lifted.stmts[0].dst == 10);
+    }
+    // Reserved neighbours must stay undecodable.
+    CHECK(!dc::decodeInsn(0x1000, R(0x30, 12, 11, 0, 10), insn, error));  // f3=0
+    CHECK(!dc::decodeInsn(0x1000, I(0x603, 11, 1, 10), insn, error));     // clz space, sub=3
+    CHECK(!dc::decodeInsn(0x1000, I(0x286, 11, 5, 10), insn, error));     // orc.b space, sub=6
+    CHECK(!dc::decodeInsn(0x1000, R(0x05, 12, 11, 0, 10), insn, error));  // f7=0x05 f3=0 reserved
+    CHECK(!dc::decodeInsn(0x1000, R32(0x04, 12, 11, 4, 10), insn, error)); // packw (RV64)
+    CHECK(!dc::decodeInsn(0x1000, I(0x686, 11, 5, 10), insn, error));     // brev8 space, sub=6
+    CHECK(!dc::decodeInsn(0x1000, I(0x08e, 11, 1, 10), insn, error));     // zip space, sub=14
+    CHECK(!dc::decodeInsn(0x1000, I(0x08e, 11, 5, 10), insn, error));     // unzip space, sub=14
+    // xperm disassembly.
+    CHECK(dc::decodeInsn(0x1000, R(0x14, 12, 11, 2, 10), insn, error));
+    CHECK(insn.id == dc::InsnId::XpermN);
+    CHECK(dc::disasmText(insn) == "xperm.n a0, a1, a2");
+    CHECK(dc::decodeInsn(0x1000, R(0x14, 12, 11, 4, 10), insn, error));
+    CHECK(insn.id == dc::InsnId::XpermB);
+    CHECK(dc::disasmText(insn) == "xperm.b a0, a1, a2");
+    CHECK(dc::decodeInsn(0x1000, R(0x14, 12, 11, 6, 10), insn, error));
+    CHECK(insn.id == dc::InsnId::XpermH);
+    CHECK(dc::disasmText(insn) == "xperm.h a0, a1, a2");
+    // Zbc disassembly and lift shape: each id maps to its BinOp window.
+    CHECK(dc::decodeInsn(0x1000, R(0x05, 12, 11, 1, 10), insn, error));
+    CHECK(insn.id == dc::InsnId::Clmul);
+    CHECK(dc::disasmText(insn) == "clmul a0, a1, a2");
+    CHECK(dc::decodeInsn(0x1000, R(0x05, 12, 11, 2, 10), insn, error));
+    CHECK(insn.id == dc::InsnId::ClmulR);
+    CHECK(dc::disasmText(insn) == "clmulr a0, a1, a2");
+    CHECK(dc::decodeInsn(0x1000, R(0x05, 12, 11, 3, 10), insn, error));
+    CHECK(insn.id == dc::InsnId::ClmulH);
+    CHECK(dc::disasmText(insn) == "clmulh a0, a1, a2");
+    {
+        const struct { uint32_t f3; dc::InsnId id; dc::BinOp op; } clmulCases[] = {
+            {1, dc::InsnId::Clmul, dc::BinOp::Clmul},
+            {2, dc::InsnId::ClmulR, dc::BinOp::ClmulR},
+            {3, dc::InsnId::ClmulH, dc::BinOp::ClmulH},
+        };
+        for (const auto& c : clmulCases) {
+            CHECK(dc::decodeInsn(0x1000, R(0x05, 12, 11, c.f3, 10), insn, error));
+            const auto lifted = dc::liftInsn(insn);
+            CHECK(lifted.stmts.size() == 1);
+            CHECK(lifted.stmts[0].kind == dc::StmtKind::Assign);
+            CHECK(lifted.stmts[0].dst == 10);
+            CHECK(lifted.stmts[0].value &&
+                  lifted.stmts[0].value->kind == dc::Expr::Kind::Bin &&
+                  lifted.stmts[0].value->binOp == c.op);
+        }
+    }
+    // Emit smoke: a clmul assign prints through the dc_clmul helper, which
+    // emitProgram declares only when used.
+    {
+        dc::ElfFile emptyElf;
+        dc::Function fn;
+        fn.name = "clmul_fn";
+        fn.address = 0x1000;
+        dc::BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1004;
+        CHECK(dc::decodeInsn(0x1000, R(0x05, 12, 11, 1, 10), insn, error));
+        b.stmts = dc::liftInsn(insn).stmts;
+        b.term.kind = dc::TermKind::Return;
+        fn.blocks.push_back(b);
+        std::vector<dc::Function> fns;
+        fns.push_back(fn);
+        const std::string prog = dc::emitProgram(fns, emptyElf);
+        CHECK(prog.find("dc_clmul(") != std::string::npos);
+        CHECK(prog.find("dc_clmul64") != std::string::npos);
+        CHECK(prog.find("dc_clmulh(uint32_t") != std::string::npos);
+        CHECK(prog.find("dc_clmulr(uint32_t") != std::string::npos);
+    }
+    // The remaining funct3 slots in the funct7 = 0x14 row are reserved.
+    for (uint32_t f3 = 0; f3 < 8; ++f3) {
+        if (f3 == 1 || f3 == 2 || f3 == 4 || f3 == 6) continue;
+        CHECK(!dc::decodeInsn(0x1000, R(0x14, 12, 11, f3, 10), insn, error));
+    }
+    // Zicond disassembly and lift shape.
+    CHECK(dc::decodeInsn(0x1000, R(0x07, 12, 11, 5, 10), insn, error));
+    CHECK(insn.id == dc::InsnId::CzeroEqz);
+    CHECK(dc::disasmText(insn) == "czero.eqz a0, a1, a2");
+    CHECK(dc::decodeInsn(0x1000, R(0x07, 12, 11, 7, 10), insn, error));
+    CHECK(insn.id == dc::InsnId::CzeroNez);
+    CHECK(dc::disasmText(insn) == "czero.nez a0, a1, a2");
+    {
+        const auto lifted = dc::liftInsn(insn);  // czero.nez a0, a1, a2
+        CHECK(lifted.stmts.size() == 1);
+        CHECK(lifted.stmts[0].kind == dc::StmtKind::Assign);
+        CHECK(lifted.stmts[0].dst == 10);
+        CHECK(lifted.stmts[0].value &&
+              lifted.stmts[0].value->kind == dc::Expr::Kind::Select);
+    }
+    // Every other funct3 in the funct7 = 0x07 row is reserved.
+    for (uint32_t f3 = 0; f3 < 8; ++f3) {
+        if (f3 == 5 || f3 == 7) continue;
+        CHECK(!dc::decodeInsn(0x1000, R(0x07, 12, 11, f3, 10), insn, error));
+    }
+}
+
+void testBitmanipEmu() {
+    // Flat memory stub: instruction word at pc 0x1000, regs preset per case.
+    struct FlatMem : dc::MemAccess {
+        std::vector<uint8_t> bytes = std::vector<uint8_t>(0x2000, 0);
+        bool read(uint32_t addr, uint32_t size, uint32_t& out) override {
+            out = 0;
+            for (uint32_t i = 0; i < size; ++i) {
+                if (addr + i >= bytes.size()) return false;
+                out |= static_cast<uint32_t>(bytes[addr + i]) << (8 * i);
+            }
+            return true;
+        }
+        bool write(uint32_t addr, uint32_t size, uint32_t val) override {
+            for (uint32_t i = 0; i < size; ++i) {
+                if (addr + i >= bytes.size()) return false;
+                bytes[addr + i] = static_cast<uint8_t>(val >> (8 * i));
+            }
+            return true;
+        }
+    };
+    const auto R = [](uint32_t f7, uint32_t rs2, uint32_t rs1, uint32_t f3, uint32_t rd) {
+        return (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | 0x33u;
+    };
+    const auto I = [](uint32_t imm12, uint32_t rs1, uint32_t f3, uint32_t rd) {
+        return (imm12 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | 0x13u;
+    };
+    FlatMem mem;
+    auto run = [&](uint32_t w, uint32_t a1, uint32_t a2) -> uint32_t {
+        for (int i = 0; i < 4; ++i)
+            mem.bytes[0x1000 + i] = static_cast<uint8_t>(w >> (8 * i));
+        dc::Sim s;
+        s.pc = 0x1000;
+        s.regs[11] = a1;  // a1 = rs1
+        s.regs[12] = a2;  // a2 = rs2
+        CHECK(dc::stepInsn(s, mem) == 0);
+        return s.regs[10];  // a0 = rd
+    };
+    CHECK(run(I(0x600, 11, 1, 10), 0, 0) == 32);            // clz(0) = 32
+    CHECK(run(I(0x600, 11, 1, 10), 1u << 31, 0) == 0);      // clz(0x80000000)
+    CHECK(run(I(0x601, 11, 1, 10), 0, 0) == 32);            // ctz(0) = 32
+    CHECK(run(I(0x601, 11, 1, 10), 0x18, 0) == 3);          // ctz(0x18)
+    CHECK(run(I(0x602, 11, 1, 10), 0xF0F0F0F0u, 0) == 16);  // cpop
+    CHECK(run(I(0x604, 11, 1, 10), 0xFFFFFF80u, 0) == 0xFFFFFF80u);  // sext.b
+    CHECK(run(I(0x605, 11, 1, 10), 0x00008000u, 0) == 0xFFFF8000u);  // sext.h
+    CHECK(run(R(0x20, 12, 11, 7, 10), 0xFF00FF00u, 0x0FF00FF0u) ==
+          (0xFF00FF00u & ~0x0FF00FF0u));                    // andn
+    CHECK(run(R(0x20, 12, 11, 6, 10), 5, 3) == (5u | ~3u)); // orn
+    CHECK(run(R(0x20, 12, 11, 4, 10), 5, 3) == ~(5u ^ 3u)); // xnor
+    CHECK(run(R(0x05, 12, 11, 6, 10), 0x80000001u, 1) == 1);        // max signed
+    CHECK(run(R(0x05, 12, 11, 4, 10), 0x80000001u, 1) == 0x80000001u);// min signed
+    CHECK(run(R(0x05, 12, 11, 7, 10), 0x80000001u, 1) == 0x80000001u);// maxu
+    CHECK(run(R(0x05, 12, 11, 5, 10), 0x80000001u, 1) == 1);        // minu
+    // Zbc clmul/clmulr/clmulh (funct3 1/2/3 on the funct7 = 0x05 row).
+    // Expected values are the three XLEN-bit windows of the 64-bit
+    // carry-less product, e.g. clmul(3,5): (x+1)(x^2+1) = x^3+x^2+x+1.
+    CHECK(run(R(0x05, 12, 11, 1, 10), 3, 5) == 0xFu);               // clmul
+    CHECK(run(R(0x05, 12, 11, 3, 10), 3, 5) == 0);                 // clmulh
+    CHECK(run(R(0x05, 12, 11, 2, 10), 3, 5) == 0);                 // clmulr
+    // x^31 * (x^31 + 1) = x^62 + x^31: lo = 0x80000000, hi = 0x40000000,
+    // reversed window bits [62:31] = 0x80000001.
+    CHECK(run(R(0x05, 12, 11, 1, 10), 0x80000000u, 0x80000001u) == 0x80000000u);
+    CHECK(run(R(0x05, 12, 11, 3, 10), 0x80000000u, 0x80000001u) == 0x40000000u);
+    CHECK(run(R(0x05, 12, 11, 2, 10), 0x80000000u, 0x80000001u) == 0x80000001u);
+    // Wider vectors (verified against a reference shift-xor model):
+    // 0x12345678 * 0x9ABCDEF0 -> product windows.
+    CHECK(run(R(0x05, 12, 11, 1, 10), 0x12345678u, 0x9ABCDEF0u) == 0x5CD25A80u);
+    CHECK(run(R(0x05, 12, 11, 3, 10), 0x12345678u, 0x9ABCDEF0u) == 0x08860E94u);
+    CHECK(run(R(0x05, 12, 11, 2, 10), 0x12345678u, 0x9ABCDEF0u) == 0x110C1D28u);
+    // all-ones squared = 0x5555555555555555; reversed window = 0xAAAAAAAA.
+    CHECK(run(R(0x05, 12, 11, 1, 10), 0xFFFFFFFFu, 0xFFFFFFFFu) == 0x55555555u);
+    CHECK(run(R(0x05, 12, 11, 3, 10), 0xFFFFFFFFu, 0xFFFFFFFFu) == 0x55555555u);
+    CHECK(run(R(0x05, 12, 11, 2, 10), 0xFFFFFFFFu, 0xFFFFFFFFu) == 0xAAAAAAAAu);
+    // Degenerate: x^31 * x^31 = x^62 -> only the high windows are set.
+    CHECK(run(R(0x05, 12, 11, 1, 10), 0x80000000u, 0x80000000u) == 0);
+    CHECK(run(R(0x05, 12, 11, 3, 10), 0x80000000u, 0x80000000u) == 0x40000000u);
+    CHECK(run(R(0x05, 12, 11, 2, 10), 0x80000000u, 0x80000000u) == 0x80000000u);
+    CHECK(run(R(0x05, 12, 11, 1, 10), 0, 0x12345678u) == 0);           // clmul(0,b)
+    CHECK(run(R(0x05, 12, 11, 3, 10), 0x12345678u, 0) == 0);           // clmulh(a,0)
+    CHECK(run(R(0x05, 12, 11, 2, 10), 0x12345678u, 0) == 0);           // clmulr(a,0)
+    CHECK(run(R(0x04, 0, 11, 4, 10), 0x12345678u, 0) == 0x5678);    // zext.h
+    CHECK(run(R(0x04, 12, 11, 4, 10), 0x89ABu, 0xCDEFu) ==
+          0xCDEF89ABu);                                     // pack
+    CHECK(run(R(0x04, 12, 11, 7, 10), 0xABu, 0xCDu) == 0xCDABu);    // packh
+    // Zbkx/Zbp xperm.n/b/h: rs1 = a1 (data vector), rs2 = a2 (indices).
+    // xperm.b on 0x12345678 (bytes 78 56 34 12, LE):
+    CHECK(run(R(0x14, 12, 11, 4, 10), 0x12345678u, 0x00010203u) ==
+          0x78563412u);                                     // byte reverse
+    CHECK(run(R(0x14, 12, 11, 4, 10), 0x12345678u, 0x03020100u) ==
+          0x12345678u);                                     // identity
+    CHECK(run(R(0x14, 12, 11, 4, 10), 0x12345678u, 0x05040302u) ==
+          0x00001234u);   // indices 4/5 out of range -> 0
+    // xperm.n on 0x12345678 (nibbles 8 7 6 5 4 3 2 1, LE):
+    CHECK(run(R(0x14, 12, 11, 2, 10), 0x12345678u, 0x01234567u) ==
+          0x87654321u);                                     // nibble reverse
+    CHECK(run(R(0x14, 12, 11, 2, 10), 0x12345678u, 0x76543210u) ==
+          0x12345678u);                                     // identity
+    CHECK(run(R(0x14, 12, 11, 2, 10), 0x12345678u, 0x0000000Fu) ==
+          0x88888880u);   // index 15 >= 8 -> 0, others pick nibble 0
+    // xperm.h on 0x12345678 (halfwords 5678, 1234):
+    CHECK(run(R(0x14, 12, 11, 6, 10), 0x12345678u, 0x00000001u) ==
+          0x56781234u);                                     // swap halves
+    CHECK(run(R(0x14, 12, 11, 6, 10), 0x12345678u, 0x00010000u) ==
+          0x12345678u);                                     // identity
+    CHECK(run(R(0x14, 12, 11, 6, 10), 0x12345678u, 0x00020000u) ==
+          0x00005678u);   // halfword index 2 out of range -> 0
+    // rol/ror: k = 5
+    CHECK(run(R(0x30, 12, 11, 1, 10), 0x12345678u, 5) ==
+          ((0x12345678u << 5) | (0x12345678u >> 27)));
+    CHECK(run(R(0x30, 12, 11, 5, 10), 0x12345678u, 5) ==
+          ((0x12345678u >> 5) | (0x12345678u << 27)));
+    CHECK(run(R(0x30, 12, 11, 1, 10), 0x12345678u, 0) == 0x12345678u);  // rol 0
+    CHECK(run(I(0x605, 11, 5, 10), 0x12345678u, 0) ==
+          ((0x12345678u >> 5) | (0x12345678u << 27)));      // rori 5
+    CHECK(run(I(0x600, 11, 5, 10), 0x12345678u, 0) == 0x12345678u);    // rori 0
+    CHECK(run(I(0x287, 11, 5, 10), 0x00FF0001u, 0) == 0x00FF00FFu);   // orc.b
+    CHECK(run(I(0x287, 11, 5, 10), 0, 0) == 0);                        // orc.b(0)
+    CHECK(run(I(0x698, 11, 5, 10), 0x12345678u, 0) == 0x78563412u);   // rev8
+    CHECK(run(R(0x10, 12, 11, 2, 10), 5, 3) == 3 + (5u << 1));        // sh1add
+    CHECK(run(R(0x10, 12, 11, 6, 10), 5, 3) == 3 + (5u << 3));        // sh3add
+    CHECK(run(R(0x24, 12, 11, 1, 10), 0xFFu, 4) == (0xFFu & ~(1u << 4)));
+    CHECK(run(R(0x24, 12, 11, 5, 10), 0xFFu, 4) == 1);
+    CHECK(run(R(0x34, 12, 11, 1, 10), 0xFFu, 4) == (0xFFu ^ (1u << 4)));
+    CHECK(run(R(0x14, 12, 11, 1, 10), 0x00u, 4) == (1u << 4));
+    CHECK(run(I(0x487, 11, 1, 10), 0xFFu, 0) == (0xFFu & ~(1u << 7)));
+    CHECK(run(I(0x487, 11, 5, 10), 0xFFu, 0) == 1);
+    CHECK(run(I(0x687, 11, 1, 10), 0xFFu, 0) == (0xFFu ^ (1u << 7)));
+    CHECK(run(I(0x287, 11, 1, 10), 0x00u, 0) == (1u << 7));
+    // Zbkb brev8/zip/unzip (RV32)
+    CHECK(run(I(0x687, 11, 5, 10), 0x12345678u, 0) == 0x482C6A1Eu);  // brev8
+    CHECK(run(I(0x687, 11, 5, 10), 0, 0) == 0);                      // brev8(0)
+    CHECK(run(I(0x08f, 11, 1, 10), 0x0000FFFFu, 0) == 0x55555555u);  // zip lo half
+    CHECK(run(I(0x08f, 11, 1, 10), 0xFFFF0000u, 0) == 0xAAAAAAAAu);  // zip hi half
+    CHECK(run(I(0x08f, 11, 1, 10), 0x12345678u, 0) == 0x131C1F60u);  // zip
+    CHECK(run(I(0x08f, 11, 5, 10), 0x55555555u, 0) == 0x0000FFFFu);  // unzip evens
+    CHECK(run(I(0x08f, 11, 5, 10), 0xAAAAAAAAu, 0) == 0xFFFF0000u);  // unzip odds
+    CHECK(run(I(0x08f, 11, 5, 10), 0x12345678u, 0) == 0x141646ECu);  // unzip
+    CHECK(run(I(0x08f, 11, 5, 10),
+              run(I(0x08f, 11, 1, 10), 0x89ABCDEFu, 0), 0) == 0x89ABCDEFu);  // unzip(zip(x))
+    // Zicond czero.eqz/nez: a1 = rs1 (value), a2 = rs2 (condition).
+    CHECK(run(R(0x07, 12, 11, 5, 10), 0x12345678u, 0) == 0);             // eqz, cond == 0
+    CHECK(run(R(0x07, 12, 11, 5, 10), 0x12345678u, 7) == 0x12345678u);    // eqz, cond != 0
+    CHECK(run(R(0x07, 12, 11, 7, 10), 0x12345678u, 0) == 0x12345678u);    // nez, cond == 0
+    CHECK(run(R(0x07, 12, 11, 7, 10), 0x12345678u, 7) == 0);             // nez, cond != 0
+    CHECK(run(R(0x07, 12, 11, 5, 10), 0, 5) == 0);                       // eqz zero value
+    // Reserved funct3 in the funct7 = 0x07 row faults like an undecodable insn.
+    {
+        const uint32_t bad = R(0x07, 12, 11, 0, 10);
+        for (int i = 0; i < 4; ++i)
+            mem.bytes[0x1000 + i] = static_cast<uint8_t>(bad >> (8 * i));
+        dc::Sim s;
+        s.pc = 0x1000;
+        CHECK(dc::stepInsn(s, mem) == -1);
+    }
+    // funct3 = 0 in the funct7 = 0x05 row is reserved on both Zbb and Zbc.
+    {
+        const uint32_t bad = R(0x05, 12, 11, 0, 10);
+        for (int i = 0; i < 4; ++i)
+            mem.bytes[0x1000 + i] = static_cast<uint8_t>(bad >> (8 * i));
+        dc::Sim s;
+        s.pc = 0x1000;
+        CHECK(dc::stepInsn(s, mem) == -1);
+    }
+}
+
+void testZicsr() {
+    dc::Insn insn;
+    std::string error;
+    // SYSTEM format: csr[11:0] | rs1[4:0] | funct3 | rd | opcode 0x73.
+    const auto CSR = [](uint32_t csr, uint32_t rs1, uint32_t f3, uint32_t rd) {
+        return (csr << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | 0x73u;
+    };
+    const uint32_t MSTATUS = 0x300, MSCRATCH = 0x340, CYCLE = 0xc00;
+
+    // ---- decode ----
+    struct Vec { uint32_t w; uint32_t f3; uint32_t csr; uint32_t rs1; uint32_t rd; };
+    const Vec vecs[] = {
+        {CSR(MSTATUS, 11, 1, 10), 1, MSTATUS, 11, 10},   // csrrw  a0,mstatus,a1
+        {CSR(MSTATUS, 11, 2, 10), 2, MSTATUS, 11, 10},   // csrrs
+        {CSR(MSTATUS, 11, 3, 10), 3, MSTATUS, 11, 10},   // csrrc
+        {CSR(CYCLE, 5, 5, 10), 5, CYCLE, 5, 10},         // csrrwi a0,cycle,5
+        {CSR(CYCLE, 5, 6, 10), 6, CYCLE, 5, 10},         // csrrsi
+        {CSR(CYCLE, 5, 7, 10), 7, CYCLE, 5, 10},         // csrrci
+        {CSR(MSCRATCH, 0, 1, 10), 1, MSCRATCH, 0, 10},   // csrrw a0,mscratch,x0
+    };
+    for (const auto& v : vecs) {
+        CHECK(dc::decodeInsn(0x1000, v.w, insn, error));
+        CHECK(insn.id == dc::InsnId::Csr);
+        CHECK(insn.funct3 == v.f3);
+        CHECK(insn.imm == static_cast<int32_t>(v.csr));
+        CHECK(insn.rs1 == v.rs1);
+        CHECK(insn.rd == v.rd);
+        CHECK(insn.length == 4);
+    }
+    // Reserved system forms stay undecodable: funct3 = 4, and funct3 = 0
+    // with an unrecognized immediate (mret/sret/uret/wfi/sfence.vma are now
+    // supported; other funct12 values remain reserved).
+    CHECK(!dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 4, 10), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 0, 10), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, (0x300u << 20) | 0x73u, insn, error));  // reserved funct12
+    CHECK(dc::decodeInsn(0x1000, (0x302u << 20) | 0x73u, insn, error));   // mret
+    CHECK(insn.id == dc::InsnId::Mret);
+    // ecall/ebreak still decode as system insns, not CSR ops.
+    CHECK(dc::decodeInsn(0x1000, 0x00000073u, insn, error));
+    CHECK(insn.id == dc::InsnId::Ecall);
+    CHECK(dc::decodeInsn(0x1000, 0x00100073u, insn, error));
+    CHECK(insn.id == dc::InsnId::Ebreak);
+
+    // ---- lift ----
+    auto lifted = dc::liftInsn(insn);
+    (void)lifted;
+    CHECK(dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 1, 10), insn, error));
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 2);
+    CHECK(lifted.stmts[0].kind == dc::StmtKind::Assign);
+    CHECK(lifted.stmts[0].dst == 10);
+    CHECK(lifted.stmts[0].value->kind == dc::Expr::Kind::Un);
+    CHECK(lifted.stmts[0].value->unOp == dc::UnOp::CsrRead);
+    CHECK(lifted.stmts[0].value->lhs->kind == dc::Expr::Kind::Imm);
+    CHECK(lifted.stmts[0].value->lhs->imm == MSTATUS);
+    CHECK(lifted.stmts[1].kind == dc::StmtKind::Store);
+    CHECK(lifted.stmts[1].addr->kind == dc::Expr::Kind::Un);
+    CHECK(lifted.stmts[1].addr->unOp == dc::UnOp::CsrAddr);
+    CHECK(lifted.stmts[1].addr->lhs->imm == MSTATUS);
+    CHECK(lifted.stmts[1].value->kind == dc::Expr::Kind::Reg);
+    CHECK(lifted.stmts[1].value->reg == 11);
+    CHECK(!dc::isPure(lifted.stmts[0].value));  // CSR reads observe state
+
+    // csrrs with rs1 = x0 suppresses the write: read-only.
+    CHECK(dc::decodeInsn(0x1000, CSR(MSCRATCH, 0, 2, 10), insn, error));
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 1);
+    CHECK(lifted.stmts[0].kind == dc::StmtKind::Assign);
+
+    // csrrwi: immediate source.
+    CHECK(dc::decodeInsn(0x1000, CSR(CYCLE, 5, 5, 10), insn, error));
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 2);
+    CHECK(lifted.stmts[1].value->kind == dc::Expr::Kind::Imm);
+    CHECK(lifted.stmts[1].value->imm == 5);
+
+    // csrrci with uimm = 0 suppresses the write.
+    CHECK(dc::decodeInsn(0x1000, CSR(CYCLE, 0, 7, 10), insn, error));
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 1);
+
+    // rd = x0: no readback assign, write still happens.
+    CHECK(dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 1, 0), insn, error));
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 1);
+    CHECK(lifted.stmts[0].kind == dc::StmtKind::Store);
+
+    // rd == rs1: the readback and the write source cannot share one
+    // register; the CSR read is staged in a temp so the store still sees
+    // the old rs1 value.
+    CHECK(dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 1, 11), insn, error));
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 3);
+    CHECK(lifted.stmts[0].dst != 11 && lifted.stmts[0].dst != 0);
+    CHECK(lifted.stmts[1].kind == dc::StmtKind::Store);
+    CHECK(lifted.stmts[1].value->kind == dc::Expr::Kind::Reg);
+    CHECK(lifted.stmts[1].value->reg == 11);
+    CHECK(lifted.stmts[2].kind == dc::StmtKind::Assign);
+    CHECK(lifted.stmts[2].dst == 11);
+
+    // csrrs read-modify-write: old | src.
+    CHECK(dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 2, 10), insn, error));
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 2);
+    CHECK(lifted.stmts[1].value->kind == dc::Expr::Kind::Bin);
+    CHECK(lifted.stmts[1].value->binOp == dc::BinOp::Or);
+    CHECK(lifted.stmts[1].value->lhs->unOp == dc::UnOp::CsrRead);
+
+    // csrrc: old & ~src.
+    CHECK(dc::decodeInsn(0x1000, CSR(MSTATUS, 11, 3, 10), insn, error));
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 2);
+    CHECK(lifted.stmts[1].value->kind == dc::Expr::Kind::Bin);
+    CHECK(lifted.stmts[1].value->binOp == dc::BinOp::And);
+    CHECK(lifted.stmts[1].value->rhs->kind == dc::Expr::Kind::Un);
+    CHECK(lifted.stmts[1].value->rhs->unOp == dc::UnOp::BitNot);
+
+    // ---- emission ----
+    CHECK(dc::formatExpr(dc::Expr::makeUn(dc::UnOp::CsrRead,
+                                          dc::Expr::makeImm(MSTATUS))) ==
+          "csr_mstatus");
+    CHECK(dc::formatExpr(dc::Expr::makeUn(dc::UnOp::CsrRead,
+                                          dc::Expr::makeImm(0x999))) ==
+          "csr_0x999");
+    const auto storeStmt = dc::Stmt::makeStore(
+        dc::Expr::makeUn(dc::UnOp::CsrAddr, dc::Expr::makeImm(MSTATUS)),
+        dc::Expr::makeReg(11), 4);
+    CHECK(dc::formatStmt(storeStmt) == "csr_mstatus = a1;");
+
+    // ---- interpreter ----
+    // CodeMem serves instruction words fetched by stepInsn.
+    struct CodeMem : dc::MemAccess {
+        std::vector<uint8_t> b = std::vector<uint8_t>(0x2000, 0);
+        bool read(uint32_t addr, uint32_t size, uint32_t& out) override {
+            out = 0;
+            for (uint32_t i = 0; i < size; ++i)
+                out |= static_cast<uint32_t>(b[addr + i]) << (8 * i);
+            return true;
+        }
+        bool write(uint32_t addr, uint32_t size, uint32_t val) override {
+            for (uint32_t i = 0; i < size; ++i)
+                b[addr + i] = static_cast<uint8_t>(val >> (8 * i));
+            return true;
+        }
+    } cm;
+    dc::Sim s;
+    s.pc = 0x1000;
+    s.regs[11] = 0xdead;      // a1 = rs1
+    auto step = [&](dc::Sim& sim, uint32_t word) {
+        for (int i = 0; i < 4; ++i)
+            cm.b[static_cast<size_t>(sim.pc) + i] =
+                static_cast<uint8_t>(word >> (8 * i));
+        return dc::stepInsn(sim, cm);
+    };
+    CHECK(step(s, CSR(MSCRATCH, 11, 1, 10)) == 0);   // csrrw
+    CHECK(s.regs[10] == 0);                          // old mscratch = 0
+    CHECK(s.csr[MSCRATCH] == 0xdead);
+    CHECK(step(s, CSR(MSCRATCH, 0, 5, 10)) == 0);    // csrrwi a0,mscratch,0
+    CHECK(s.regs[10] == 0xdead);                     // readback
+    CHECK(s.csr[MSCRATCH] == 0);                      // written 0
+    s.regs[11] = 0x0f0f;
+    CHECK(step(s, CSR(MSCRATCH, 11, 2, 10)) == 0);   // csrrs: 0 | 0x0f0f
+    CHECK(s.csr[MSCRATCH] == 0x0f0f);
+    CHECK(step(s, CSR(MSCRATCH, 11, 3, 10)) == 0);   // csrrc: ~0x0f0f & 0x0f0f = 0
+    CHECK(s.csr[MSCRATCH] == 0);
+    // csrrs with rs1 = x0 leaves the CSR untouched.
+    s.csr[MSCRATCH] = 0x55;
+    CHECK(step(s, CSR(MSCRATCH, 0, 2, 10)) == 0);
+    CHECK(s.regs[10] == 0x55);
+    CHECK(s.csr[MSCRATCH] == 0x55);
+    // cycle reads as the step counter.
+    CHECK(step(s, CSR(CYCLE, 0, 2, 10)) == 0);
+    CHECK(s.regs[10] == static_cast<uint32_t>(s.steps));
+    // Reserved system forms fault.
+    CHECK(step(s, CSR(MSTATUS, 11, 4, 10)) == -1);
+    CHECK(step(s, CSR(MSTATUS, 11, 0, 10)) == -1);   // reserved funct12
+    // ecall/ebreak halt distinctly (-3): the emulator cannot cross a
+    // syscall boundary, but that is not a fault.
+    CHECK(step(s, 0x00000073u) == -3);               // ecall
+    CHECK(step(s, 0x00100073u) == -3);               // ebreak
+}
+
+void testAtomic() {
+    dc::Insn insn;
+    std::string error;
+    // AMO-format word: funct5<<27 | aq<<26 | rl<<25 | rs2<<20 | rs1<<15 |
+    // funct3<<12 | rd<<7 | opcode. funct3 == 2 (.w) throughout.
+    const auto AMO = [](uint32_t f5, uint32_t rs2, uint32_t rs1, uint32_t rd,
+                        uint32_t aqrl = 0, uint32_t f3 = 2) {
+        return ((f5 & 0x1f) << 27) | ((aqrl & 3) << 25) | (rs2 << 20) |
+               (rs1 << 15) | (f3 << 12) | (rd << 7) | 0x2fu;
+    };
+
+    // ---- decode + disassembly ----
+    struct Vec { uint32_t w; const char* text; };
+    const Vec vecs[] = {
+        {AMO(0x02, 0, 11, 10), "lr.w a0, (a1)"},
+        {AMO(0x03, 12, 11, 10), "sc.w a0, a2, (a1)"},
+        {AMO(0x00, 12, 11, 10), "amoadd.w a0, a2, (a1)"},
+        {AMO(0x01, 12, 11, 10), "amoswap.w a0, a2, (a1)"},
+        {AMO(0x04, 12, 11, 10), "amoxor.w a0, a2, (a1)"},
+        {AMO(0x08, 12, 11, 10), "amoor.w a0, a2, (a1)"},
+        {AMO(0x0c, 12, 11, 10), "amoand.w a0, a2, (a1)"},
+        {AMO(0x10, 12, 11, 10), "amomin.w a0, a2, (a1)"},
+        {AMO(0x14, 12, 11, 10), "amomax.w a0, a2, (a1)"},
+        {AMO(0x18, 12, 11, 10), "amominu.w a0, a2, (a1)"},
+        {AMO(0x1c, 12, 11, 10), "amomaxu.w a0, a2, (a1)"},
+        {AMO(0x02, 0, 11, 10, 3), "lr.w.aqrl a0, (a1)"},
+        // aqrl arg lands at bits 26:25: 1 -> rl only, 2 -> aq only.
+        {AMO(0x00, 12, 11, 10, 1), "amoadd.w.rl a0, a2, (a1)"},
+        {AMO(0x00, 12, 11, 10, 2), "amoadd.w.aq a0, a2, (a1)"},
+    };
+    for (const auto& v : vecs) {
+        CHECK(dc::decodeInsn(0x1000, v.w, insn, error));
+        CHECK(insn.id == dc::InsnId::Atomic);
+        CHECK(dc::disasmText(insn) == v.text);
+    }
+    // .d forms (funct3 == 3) are RV64-only: rejected on RV32.
+    CHECK(!dc::decodeInsn(0x1000, AMO(0x02, 0, 11, 10, 0, 3), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, AMO(0x03, 12, 11, 10, 0, 3), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, AMO(0x00, 12, 11, 10, 0, 3), insn, error));
+    // Reserved funct3 values and funct5 holes are rejected.
+    CHECK(!dc::decodeInsn(0x1000, AMO(0x02, 0, 11, 10, 0, 0), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, AMO(0x05, 0, 11, 10), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, AMO(0x09, 12, 11, 10), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, AMO(0x0a, 12, 11, 10), insn, error));  // 0x0a reserved; amoor is 0x08
+    CHECK(!dc::decodeInsn(0x1000, AMO(0x1f, 12, 11, 10), insn, error));
+    // lr.w's rs2 field is reserved-zero.
+    CHECK(!dc::decodeInsn(0x1000, AMO(0x02, 12, 11, 10), insn, error));
+
+    // ---- lift ----
+    CHECK(dc::decodeInsn(0x1000, AMO(0x00, 12, 11, 10), insn, error));
+    auto lifted = dc::liftInsn(insn);  // amoadd.w a0, a2, (a1)
+    CHECK(lifted.stmts.size() == 2);
+    if (lifted.stmts.size() == 2) {
+        const auto& res = lifted.stmts[0];
+        CHECK(res.kind == dc::StmtKind::Assign);
+        CHECK(res.dst == 10);
+        CHECK(res.value && res.value->kind == dc::Expr::Kind::Load);
+        CHECK(res.value->lhs && res.value->lhs->kind == dc::Expr::Kind::Reg &&
+              res.value->lhs->reg == 11);
+        const auto& st = lifted.stmts[1];
+        CHECK(st.kind == dc::StmtKind::Store);
+        CHECK(st.atomic);
+        CHECK(st.atomicOp == dc::AtomicOp::Add);
+        CHECK(st.width == 4);
+        CHECK(st.addr && st.addr->kind == dc::Expr::Kind::Reg &&
+              st.addr->reg == 11);
+        CHECK(st.value && st.value->kind == dc::Expr::Kind::Reg &&
+              st.value->reg == 12);
+    }
+    // lr.w: result is a load; the atomic store carries no rs2 operand.
+    CHECK(dc::decodeInsn(0x1000, AMO(0x02, 0, 11, 10), insn, error));
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 2);
+    if (lifted.stmts.size() == 2) {
+        CHECK(lifted.stmts[0].kind == dc::StmtKind::Assign);
+        CHECK(lifted.stmts[0].value &&
+              lifted.stmts[0].value->kind == dc::Expr::Kind::Load);
+        CHECK(lifted.stmts[1].kind == dc::StmtKind::Store);
+        CHECK(lifted.stmts[1].atomicOp == dc::AtomicOp::Lr);
+        CHECK(!lifted.stmts[1].value);
+    }
+    // sc.w: the 0/1 result has no IR expression -> Opaque assign.
+    CHECK(dc::decodeInsn(0x1000, AMO(0x03, 12, 11, 10), insn, error));
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 2);
+    if (lifted.stmts.size() == 2) {
+        CHECK(lifted.stmts[0].value &&
+              lifted.stmts[0].value->kind == dc::Expr::Kind::Opaque);
+        CHECK(lifted.stmts[1].atomicOp == dc::AtomicOp::Sc);
+        CHECK(lifted.stmts[1].value &&
+              lifted.stmts[1].value->kind == dc::Expr::Kind::Reg &&
+              lifted.stmts[1].value->reg == 12);
+    }
+    // rd == rs1 overlap: the result is staged through the lift scratch
+    // register so the atomic store still reads the old rs1.
+    CHECK(dc::decodeInsn(0x1000, AMO(0x01, 12, 11, 11), insn, error));
+    // amoswap.w a1, a2, (a1)
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 3);
+    if (lifted.stmts.size() == 3) {
+        CHECK(lifted.stmts[0].kind == dc::StmtKind::Assign);
+        CHECK(lifted.stmts[0].dst == 0x1000);  // kCsrTmp
+        CHECK(lifted.stmts[1].kind == dc::StmtKind::Store &&
+              lifted.stmts[1].atomicOp == dc::AtomicOp::Swap);
+        CHECK(lifted.stmts[2].kind == dc::StmtKind::Assign &&
+              lifted.stmts[2].dst == 11);
+    }
+    // rd == x0: no result assign, only the atomic store.
+    CHECK(dc::decodeInsn(0x1000, AMO(0x00, 12, 11, 0), insn, error));
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 1);
+    CHECK(lifted.stmts[0].kind == dc::StmtKind::Store &&
+          lifted.stmts[0].atomicOp == dc::AtomicOp::Add);
+
+    // ---- formatStmt ----
+    {
+        auto st = dc::Stmt::makeAtomicStore(dc::Expr::makeReg(11),
+                                          dc::Expr::makeReg(12),
+                                          dc::AtomicOp::Add);
+        CHECK(dc::formatStmt(st) == "amoadd.w a1, a2");
+        auto lr = dc::Stmt::makeAtomicStore(dc::Expr::makeReg(11), nullptr,
+                                            dc::AtomicOp::Lr);
+        CHECK(dc::formatStmt(lr) == "lr.w a1");
+    }
+
+    // ---- optimization safety ----
+    const auto oneBlock = [](std::vector<dc::Stmt> stmts) {
+        dc::Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        dc::BasicBlock block;
+        block.id = 0;
+        block.start = 0x1000;
+        block.end = 0x1000 + 4 * static_cast<uint32_t>(stmts.size() + 1);
+        block.stmts = std::move(stmts);
+        block.term.kind = dc::TermKind::Return;
+        fn.blocks.push_back(block);
+        return fn;
+    };
+    const auto t0 = [] { return dc::Expr::makeReg(dc::rv::T0); };
+    const auto a1 = [] { return dc::Expr::makeReg(dc::rv::A1); };
+    const auto load = [](dc::ExprPtr addr) {
+        return dc::Expr::makeLoad(std::move(addr), 4, true);
+    };
+    const auto retVal = [](const dc::Function& fn) -> const dc::Expr* {
+        if (fn.blocks[0].term.retVal) return fn.blocks[0].term.retVal.get();
+        return fn.blocks[0].stmts.empty() ? nullptr
+                                          : fn.blocks[0].stmts.back().value.get();
+    };
+    const auto amo = [&] {
+        return dc::Stmt::makeAtomicStore(t0(), a1(), dc::AtomicOp::Add);
+    };
+
+    // Store-to-load forwarding must not cross an atomic RMW:
+    // *t0 = 7; amoadd; a0 = *t0  ->  the load stays a load.
+    {
+        auto fn = oneBlock({dc::Stmt::makeStore(t0(), dc::Expr::makeImm(7), 4),
+                            amo(),
+                            dc::Stmt::makeAssign(dc::rv::A0, load(t0()))});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = retVal(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Load);
+    }
+    // Control: without the atomic the same load forwards the stored 7.
+    {
+        auto fn = oneBlock({dc::Stmt::makeStore(t0(), dc::Expr::makeImm(7), 4),
+                            dc::Stmt::makeAssign(dc::rv::A0, load(t0()))});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = retVal(fn);
+        CHECK(v && v->kind == dc::Expr::Kind::Imm && v->imm == 7);
+    }
+    // The atomic's own result assign DOES see the pre-atomic store fact:
+    // *t0 = 7; a1 = *t0 (amo result); amoadd -> a1 folds to 7.
+    {
+        auto fn = oneBlock({dc::Stmt::makeStore(t0(), dc::Expr::makeImm(7), 4),
+                            dc::Stmt::makeAssign(dc::rv::A1, load(t0())),
+                            amo(),
+                            dc::Stmt::makeAssign(dc::rv::A0,
+                                                 dc::Expr::makeReg(dc::rv::A1))});
+        dc::simplifyFunction(fn);
+        const dc::Expr* v = retVal(fn);
+        CHECK(v && ((v->kind == dc::Expr::Kind::Imm && v->imm == 7) ||
+                    (v->kind == dc::Expr::Kind::Reg && v->reg == dc::rv::A1)));
+    }
+    // Store-DCE: an atomic between two stores to the same address observes
+    // memory, so the earlier store must survive (it is not covered).
+    {
+        auto fn = oneBlock({dc::Stmt::makeStore(t0(), dc::Expr::makeImm(1), 4),
+                            amo(),
+                            dc::Stmt::makeStore(t0(), dc::Expr::makeImm(2), 4)});
+        dc::simplifyFunction(fn);
+        int stores = 0, atomics = 0;
+        for (const auto& s : fn.blocks[0].stmts) {
+            if (s.kind == dc::StmtKind::Store) {
+                ++stores;
+                if (s.atomic) ++atomics;
+            }
+        }
+        CHECK(stores == 3);
+        CHECK(atomics == 1);
+    }
+    // The atomic itself is never eliminated even when fully "covered".
+    {
+        auto fn = oneBlock({amo(),
+                            dc::Stmt::makeStore(t0(), dc::Expr::makeImm(2), 4)});
+        dc::simplifyFunction(fn);
+        int atomics = 0;
+        for (const auto& s : fn.blocks[0].stmts)
+            if (s.kind == dc::StmtKind::Store && s.atomic) ++atomics;
+        CHECK(atomics == 1);
+    }
+
+    // ---- interpreter ----
+    struct FlatMem : dc::MemAccess {
+        std::vector<uint8_t> bytes = std::vector<uint8_t>(0x2000, 0);
+        bool read(uint32_t addr, uint32_t size, uint32_t& out) override {
+            out = 0;
+            for (uint32_t i = 0; i < size; ++i) {
+                if (addr + i >= bytes.size()) return false;
+                out |= static_cast<uint32_t>(bytes[addr + i]) << (8 * i);
+            }
+            return true;
+        }
+        bool write(uint32_t addr, uint32_t size, uint32_t val) override {
+            for (uint32_t i = 0; i < size; ++i) {
+                if (addr + i >= bytes.size()) return false;
+                bytes[addr + i] = static_cast<uint8_t>(val >> (8 * i));
+            }
+            return true;
+        }
+        uint32_t word(uint32_t addr) const {
+            return static_cast<uint32_t>(bytes[addr]) |
+                   (static_cast<uint32_t>(bytes[addr + 1]) << 8) |
+                   (static_cast<uint32_t>(bytes[addr + 2]) << 16) |
+                   (static_cast<uint32_t>(bytes[addr + 3]) << 24);
+        }
+        void setWord(uint32_t addr, uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                bytes[addr + i] = static_cast<uint8_t>(v >> (8 * i));
+        }
+    };
+    const uint32_t DATA = 0x1800;
+    FlatMem mem;
+    auto putInsn = [&](uint32_t pc, uint32_t w) {
+        for (int i = 0; i < 4; ++i)
+            mem.bytes[pc + i] = static_cast<uint8_t>(w >> (8 * i));
+    };
+    // Runs `count` instructions starting at 0x1000 with a1 = DATA (address),
+    // a2 = operand. Returns the final a0.
+    auto runSeq = [&](std::initializer_list<uint32_t> words, uint32_t operand,
+                      uint32_t preset) -> dc::Sim {
+        dc::Sim s;
+        s.pc = 0x1000;
+        s.regs[11] = DATA;
+        s.regs[12] = operand;
+        mem.setWord(DATA, preset);
+        uint32_t pc = 0x1000;
+        for (uint32_t w : words) {
+            putInsn(pc, w);
+            pc += 4;
+        }
+        for (uint32_t i = 0; i < words.size(); ++i) {
+            CHECK(dc::stepInsn(s, mem) == 0);
+        }
+        return s;
+    };
+    const auto LR = AMO(0x02, 0, 11, 10);
+    const auto SC = AMO(0x03, 12, 11, 10);
+    const auto SW = [](uint32_t rs2, uint32_t rs1, uint32_t imm) {
+        // sw rs2, imm(rs1): imm[11:5]<<25 | rs2<<20 | rs1<<15 | 2<<12 | imm[4:0]<<7 | 0x23
+        const uint32_t u = static_cast<uint32_t>(imm) & 0xfff;
+        return ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (2u << 12) |
+               ((u & 31) << 7) | 0x23u;
+    };
+
+    // lr.w + sc.w success: reservation matches, word is stored, rd = 0.
+    {
+        dc::Sim s = runSeq({LR, SC}, 0xAABBCCDD, 0x11223344);
+        CHECK(s.regs[10] == 0);
+        CHECK(mem.word(DATA) == 0xAABBCCDD);
+    }
+    // sc.w without a reservation fails: rd = 1, memory untouched.
+    {
+        mem.setWord(DATA, 0x11223344);
+        dc::Sim s;
+        s.pc = 0x1000;
+        s.regs[11] = DATA;
+        s.regs[12] = 0xAABBCCDD;
+        putInsn(0x1000, SC);
+        CHECK(dc::stepInsn(s, mem) == 0);
+        CHECK(s.regs[10] == 1);
+        CHECK(mem.word(DATA) == 0x11223344);
+    }
+    // A plain store to the reserved word clears the reservation.
+    {
+        dc::Sim s = runSeq({LR, SW(12, 11, 0), SC}, 0x55667788, 0x11223344);
+        CHECK(s.regs[10] == 1);                    // sc failed
+        CHECK(mem.word(DATA) == 0x55667788);       // the sw landed
+    }
+    // Interval-intersection invalidation: any store whose byte range
+    // touches [DATA, DATA+4) clears the reservation — including stores
+    // that begin INSIDE the word or overlap only its tail.
+    const auto SH = [](uint32_t rs2, uint32_t rs1, uint32_t imm) {
+        const uint32_t u = static_cast<uint32_t>(imm) & 0xfff;
+        return ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (1u << 12) |
+               ((u & 31) << 7) | 0x23u;
+    };
+    const auto SB = [](uint32_t rs2, uint32_t rs1, uint32_t imm) {
+        const uint32_t u = static_cast<uint32_t>(imm) & 0xfff;
+        return ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (0u << 12) |
+               ((u & 31) << 7) | 0x23u;
+    };
+    const auto FSW = [](uint32_t frs2, uint32_t rs1, uint32_t imm) {
+        const uint32_t u = static_cast<uint32_t>(imm) & 0xfff;
+        return ((u >> 5) << 25) | (frs2 << 20) | (rs1 << 15) | (2u << 12) |
+               ((u & 31) << 7) | 0x27u;
+    };
+    const auto FSD = [](uint32_t frs2, uint32_t rs1, uint32_t imm) {
+        const uint32_t u = static_cast<uint32_t>(imm) & 0xfff;
+        return ((u >> 5) << 25) | (frs2 << 20) | (rs1 << 15) | (3u << 12) |
+               ((u & 31) << 7) | 0x27u;
+    };
+    {   // sw at DATA+1: begins inside the reserved word.
+        dc::Sim s = runSeq({LR, SW(12, 11, 1), SC}, 0x55667788, 0x11223344);
+        CHECK(s.regs[10] == 1);
+    }
+    {   // sw at DATA+3: overlaps only the word's last byte.
+        dc::Sim s = runSeq({LR, SW(12, 11, 3), SC}, 0x55667788, 0x11223344);
+        CHECK(s.regs[10] == 1);
+    }
+    {   // sh at DATA+1 and sb at DATA+2: narrow interior overlaps.
+        dc::Sim s = runSeq({LR, SH(12, 11, 1), SC}, 0x5566, 0x11223344);
+        CHECK(s.regs[10] == 1);
+        dc::Sim s2 = runSeq({LR, SB(12, 11, 2), SC}, 0x55, 0x11223344);
+        CHECK(s2.regs[10] == 1);
+    }
+    {   // fsd at DATA+1: 8-byte FP store starting inside the word.
+        dc::Sim s = runSeq({LR, FSD(1, 11, 1), SC}, 0x55667788, 0x11223344);
+        CHECK(s.regs[10] == 1);
+    }
+    {   // fsw at DATA+2: 4-byte FP store overlapping the tail.
+        dc::Sim s = runSeq({LR, FSW(1, 11, 2), SC}, 0x55667788, 0x11223344);
+        CHECK(s.regs[10] == 1);
+    }
+    {   // Adjacent non-overlapping stores must NOT invalidate.
+        dc::Sim s = runSeq({LR, SW(12, 11, -4), SC}, 0x55667788, 0x11223344);
+        CHECK(s.regs[10] == 0);                    // sc succeeded
+        dc::Sim s2 = runSeq({LR, SW(12, 11, 4), SC}, 0x55667788, 0x11223344);
+        CHECK(s2.regs[10] == 0);
+    }
+    {   // An AMO beginning inside the reserved word invalidates it.
+        mem.setWord(DATA, 0x11223344);
+        dc::Sim s;
+        s.pc = 0x1000;
+        s.regs[11] = DATA;
+        s.regs[12] = 5;
+        putInsn(0x1000, LR);
+        putInsn(0x1004, AMO(0x00, 12, 11, 10));
+        putInsn(0x1008, SC);
+        CHECK(dc::stepInsn(s, mem) == 0);            // lr.w @ DATA
+        CHECK(s.reservationAddr == DATA);
+        s.regs[11] = DATA + 1;                       // amoadd @ DATA+1
+        CHECK(dc::stepInsn(s, mem) == 0);
+        s.regs[11] = DATA;                           // sc.w @ DATA
+        CHECK(dc::stepInsn(s, mem) == 0);
+        CHECK(s.regs[10] == 1);                      // sc failed
+    }
+    // lr.w records the reservation; a following sc.w to the same address
+    // succeeds and consumes it.
+    {
+        dc::Sim s;
+        s.pc = 0x1000;
+        s.regs[11] = DATA;
+        s.regs[12] = 0x99;
+        mem.setWord(DATA, 0x11223344);
+        putInsn(0x1000, LR);
+        putInsn(0x1004, SC);
+        CHECK(dc::stepInsn(s, mem) == 0);   // lr.w
+        CHECK(s.regs[10] == 0x11223344);
+        CHECK(s.reservationAddr == DATA);
+        CHECK(dc::stepInsn(s, mem) == 0);   // sc.w
+        CHECK(s.regs[10] == 0);             // success
+        CHECK(s.reservationAddr == dc::Sim::kNoReservation);
+        CHECK(mem.word(DATA) == 0x99);
+    }
+
+    // Every AMO: rd = old word, memory = f(old, rs2).
+    const uint32_t OLD = 0x11223344, VAL = 0x01020304;
+    struct Expect { uint32_t f5; uint32_t nw; };
+    const Expect cases[] = {
+        {0x00, OLD + VAL},   // amoadd
+        {0x01, VAL},         // amoswap
+        {0x04, OLD ^ VAL},   // amoxor
+        {0x0c, OLD & VAL},   // amoand
+        {0x08, OLD | VAL},   // amoor
+        {0x10, OLD < VAL ? OLD : VAL},  // amomin (signed; OLD>0 here)
+        {0x14, OLD < VAL ? VAL : OLD},  // amomax
+        {0x18, OLD < VAL ? OLD : VAL},  // amominu
+        {0x1c, OLD < VAL ? VAL : OLD},  // amomaxu
+    };
+    for (const auto& c : cases) {
+        mem.setWord(DATA, OLD);
+        dc::Sim s;
+        s.pc = 0x1000;
+        s.regs[11] = DATA;
+        s.regs[12] = VAL;
+        putInsn(0x1000, AMO(c.f5, 12, 11, 10));
+        CHECK(dc::stepInsn(s, mem) == 0);
+        CHECK(s.regs[10] == OLD);
+        CHECK(mem.word(DATA) == c.nw);
+    }
+    // Signed min/max edge: OLD = INT32_MIN (negative), VAL = 1.
+    {
+        const uint32_t NEG = 0x80000001u;
+        mem.setWord(DATA, NEG);
+        dc::Sim s;
+        s.pc = 0x1000;
+        s.regs[11] = DATA;
+        s.regs[12] = 1;
+        putInsn(0x1000, AMO(0x10, 12, 11, 10));  // amomin
+        CHECK(dc::stepInsn(s, mem) == 0);
+        CHECK(mem.word(DATA) == NEG);           // signed min picks NEG
+        mem.setWord(DATA, NEG);
+        dc::Sim s2;
+        s2.pc = 0x1000;
+        s2.regs[11] = DATA;
+        s2.regs[12] = 1;
+        putInsn(0x1000, AMO(0x14, 12, 11, 10));  // amomax
+        CHECK(dc::stepInsn(s2, mem) == 0);
+        CHECK(mem.word(DATA) == 1);             // signed max picks 1
+        // Unsigned: NEG >u 1 so minu = 1, maxu = NEG.
+        mem.setWord(DATA, NEG);
+        dc::Sim s3;
+        s3.pc = 0x1000;
+        s3.regs[11] = DATA;
+        s3.regs[12] = 1;
+        putInsn(0x1000, AMO(0x18, 12, 11, 10));  // amominu
+        CHECK(dc::stepInsn(s3, mem) == 0);
+        CHECK(mem.word(DATA) == 1);
+        mem.setWord(DATA, NEG);
+        dc::Sim s4;
+        s4.pc = 0x1000;
+        s4.regs[11] = DATA;
+        s4.regs[12] = 1;
+        putInsn(0x1000, AMO(0x1c, 12, 11, 10));  // amomaxu
+        CHECK(dc::stepInsn(s4, mem) == 0);
+        CHECK(mem.word(DATA) == NEG);
+    }
+    // An AMO write clears a reservation on the same address.
+    {
+        mem.setWord(DATA, 0x11223344);
+        dc::Sim s;
+        s.pc = 0x1000;
+        s.regs[11] = DATA;
+        s.regs[12] = 5;
+        putInsn(0x1000, LR);
+        putInsn(0x1004, AMO(0x00, 12, 11, 10));  // amoadd clears reservation
+        putInsn(0x1008, SC);
+        CHECK(dc::stepInsn(s, mem) == 0);
+        CHECK(dc::stepInsn(s, mem) == 0);
+        CHECK(dc::stepInsn(s, mem) == 0);
+        CHECK(s.regs[10] == 1);                  // sc failed
+    }
+    // .d and reserved funct5 fault in the interpreter too.
+    {
+        dc::Sim s;
+        s.pc = 0x1000;
+        s.regs[11] = DATA;
+        putInsn(0x1000, AMO(0x02, 0, 11, 10, 0, 3));  // lr.d
+        CHECK(dc::stepInsn(s, mem) == -1);
+        dc::Sim s2;
+        s2.pc = 0x1000;
+        s2.regs[11] = DATA;
+        putInsn(0x1000, AMO(0x05, 0, 11, 10));        // reserved funct5
+        CHECK(dc::stepInsn(s2, mem) == -1);
+        dc::Sim s3;
+        s3.pc = 0x1000;
+        s3.regs[11] = DATA;
+        putInsn(0x1000, AMO(0x02, 5, 11, 10));        // lr.w rs2 != 0
+        CHECK(dc::stepInsn(s3, mem) == -1);
+    }
+}
+
+// ---- interpreter audit regressions ----------------------------------------
+
+void testInterpAuditFixes() {
+    struct FlatMem : dc::MemAccess {
+        std::vector<uint8_t> bytes = std::vector<uint8_t>(0x2000, 0);
+        bool read(uint32_t addr, uint32_t size, uint32_t& out) override {
+            out = 0;
+            for (uint32_t i = 0; i < size; ++i) {
+                if (addr + i >= bytes.size()) return false;
+                out |= static_cast<uint32_t>(bytes[addr + i]) << (8 * i);
+            }
+            return true;
+        }
+        bool write(uint32_t addr, uint32_t size, uint32_t val) override {
+            for (uint32_t i = 0; i < size; ++i) {
+                if (addr + i >= bytes.size()) return false;
+                bytes[addr + i] = static_cast<uint8_t>(val >> (8 * i));
+            }
+            return true;
+        }
+        void setWord(uint32_t addr, uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                bytes[addr + i] = static_cast<uint8_t>(v >> (8 * i));
+        }
+    };
+    FlatMem mem;
+    const auto putInsn = [&](uint32_t pc, uint32_t w) {
+        for (int i = 0; i < 4; ++i)
+            mem.bytes[pc + i] = static_cast<uint8_t>(w >> (8 * i));
+    };
+    // csrw: funct3=1, rd=x0. csrr: funct3=2, rs1=x0.
+    const auto CSRRW = [](uint32_t csr, uint32_t rs1) {
+        return (csr << 20) | (rs1 << 15) | (1u << 12) | 0x73u;
+    };
+    const auto CSRRS = [](uint32_t csr, uint32_t rd) {
+        return (csr << 20) | (2u << 12) | (rd << 7) | 0x73u;
+    };
+    // Runs words at 0x1000.. and returns the Sim.
+    const auto run = [&](std::initializer_list<uint32_t> words,
+                         uint32_t a0 = 0) -> dc::Sim {
+        dc::Sim s;
+        s.pc = 0x1000;
+        s.regs[10] = a0;
+        uint32_t pc = 0x1000;
+        for (uint32_t w : words) {
+            putInsn(pc, w);
+            pc += 4;
+        }
+        for (size_t i = 0; i < words.size(); ++i)
+            CHECK(dc::stepInsn(s, mem) == 0);
+        return s;
+    };
+
+    // NOTE: 32-bit fetch at pc == 2 (mod 4) is intentionally NOT a fault —
+    // the emulator is permissive about fetch alignment (documented
+    // divergence; the fixture packs functions at unaligned addresses).
+
+    // sstatus is a view of mstatus: csrw sstatus must update the bits
+    // sret reads (SIE=1, SPIE=5, SPP=8); csrr sstatus masks mstatus.
+    {
+        dc::Sim s = run({CSRRW(0x100, 10),          // csrw sstatus, a0
+                         CSRRS(0x300, 11)},        // csrr a1, mstatus
+                        0x122);                    // SIE|SPIE|SPP
+        CHECK(s.regs[11] == 0x122);
+    }
+    {
+        dc::Sim s = run({CSRRW(0x300, 10),          // csrw mstatus, a0
+                         CSRRS(0x100, 11)},        // csrr a1, sstatus
+                        0x122 | (1u << 20));       // + TVM (not in sstatus)
+        CHECK(s.regs[11] == 0x122);
+    }
+
+    // Machine-mode counters read the step counter like the user ones, and
+    // writes to them are ignored.
+    {
+        dc::Sim s = run({CSRRS(0xc00, 10),          // csrr a0, cycle
+                         CSRRS(0xb00, 11),          // csrr a1, mcycle
+                         CSRRW(0xb00, 10),          // csrw mcycle, a0
+                         CSRRS(0xb00, 12),          // csrr a2, mcycle
+                         CSRRS(0xb80, 13)},        // csrr a3, mcycleh
+                        0);
+        CHECK(s.regs[10] != 0);
+        CHECK(s.regs[11] == s.regs[10] + 1);       // one step later
+        CHECK(s.regs[12] == s.regs[11] + 2);       // write was ignored
+        CHECK(s.regs[13] == 0);
+    }
+}
+
+// ---- project save/load ---------------------------------------------------
+
+namespace {
+
+bool sameProjectBytes(const char* a, const char* b) {
+    std::ifstream fa(a, std::ios::binary), fb(b, std::ios::binary);
+    std::string ba((std::istreambuf_iterator<char>(fa)), std::istreambuf_iterator<char>());
+    std::string bb((std::istreambuf_iterator<char>(fb)), std::istreambuf_iterator<char>());
+    return ba == bb;
+}
+
+void writeRaw(const char* path, const std::vector<uint8_t>& bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+}
+
+std::vector<uint8_t> readRaw(const char* path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(in),
+                                std::istreambuf_iterator<char>());
+}
+
+void testProjectSaveLoad() {
+    const char* path = "dc_test_project.dcp";
+    const char* path2 = "dc_test_project2.dcp";
+
+    dc::ProjectData project;
+    // Saved sorted by (addr, name); keep the expected order identical.
+    project.symbolNames = {{0x1000, "add"}, {0x1018, "mysum"}, {0x2000, "gvar"}};
+
+    dc::SigOverride sig;
+    sig.returnsValue = true;
+    sig.hasRetType = true;
+    sig.retType = "uint32_t";
+    sig.hasParams = true;
+    sig.params = {"int32_t", "uint8_t *"};
+    project.typeOverrides[0x1018] = sig;
+    dc::SigOverride vac;
+    vac.returnsValue = false;
+    project.typeOverrides[0x1078] = vac;
+
+    dc::StructMemberOverride mem;
+    mem.name = "field_";
+    mem.offset = -8;
+    mem.width = 4;
+    mem.type = "int32_t";
+    dc::StructOverride so;
+    so.name = "Point";
+    so.members = {mem};
+    dc::StructMemberOverride mem2 = mem;
+    mem2.name = "other";
+    mem2.offset = 16;
+    so.members.push_back(mem2);
+    project.structOverrides[0x1018][10] = so;
+    project.structOverrides[0x1018][11] = so;
+
+    project.regNames[0x1018][10] = "acc";
+    project.regNames[0x1018][11] = "idx";
+    project.regNames[0x1078][8] = "spare";
+
+    dc::FrameSlot fs;
+    fs.fbreg = -36;
+    fs.name = "local_0";
+    fs.type = "int32_t";
+    fs.width = 4;
+    fs.isParam = false;
+    fs.structName = "Point";
+    fs.structMembers = {mem};
+    fs.structSize = 24;
+    dc::FrameSlot fsParam;
+    fsParam.fbreg = -8;
+    fsParam.name = "k";
+    fsParam.type = "int32_t";
+    fsParam.width = 4;
+    fsParam.isParam = true;
+    project.frameSlots[0x1018] = {fs, fsParam};
+
+    dc::SourceLoc loc;
+    loc.file = "dbg.c";
+    loc.line = 42;
+    project.sourceLocs[0x1018] = loc;
+
+    dc::LineMark mark;
+    mark.addr = 0x1018;
+    mark.file = "dbg.c";
+    mark.line = 43;
+    project.lineMarks[0x1018] = {mark};
+    dc::LineMark mark2 = mark;
+    mark2.addr = 0x101c;
+    mark2.line = 44;
+    project.lineMarks[0x1018].push_back(mark2);
+
+    // v2 fields: externals have no address so they persist as an ordered
+    // (old, new) rename chain; the fingerprint is an opaque u64 here.
+    project.externalRenames = {{"ext_fn", "my_ext_fn"},
+                               {"my_ext_fn", "final_ext"},
+                               {"ext_obj", "my_ext_obj"}};
+    project.elfFingerprint = 0x9e3779b97f4a7c15ull;
+
+    std::string error;
+    CHECK(dc::saveProject(path, project, error));
+    CHECK(dc::saveProject(path2, project, error));
+    CHECK(sameProjectBytes(path, path2));  // deterministic
+
+    auto loaded = dc::loadProject(path, error);
+    CHECK(loaded.has_value());
+    if (!loaded) return;
+    const dc::ProjectData& got = *loaded;
+
+    // Re-saving the loaded project must produce identical bytes: every
+    // serialized field round-tripped.
+    CHECK(dc::saveProject(path2, got, error));
+    CHECK(sameProjectBytes(path, path2));
+
+    CHECK(got.symbolNames == project.symbolNames);
+    CHECK(got.typeOverrides.size() == 2);
+    CHECK(got.typeOverrides.at(0x1018).retType == "uint32_t");
+    CHECK(got.typeOverrides.at(0x1018).params.size() == 2);
+    CHECK(!got.typeOverrides.at(0x1078).returnsValue);
+    CHECK(got.structOverrides.at(0x1018).at(10).name == "Point");
+    CHECK(got.structOverrides.at(0x1018).at(11).members.size() == 2);
+    CHECK(got.structOverrides.at(0x1018).at(10).members[0].offset == -8);
+    CHECK(got.regNames.at(0x1018).at(10) == "acc");
+    CHECK(got.frameSlots.at(0x1018).size() == 2);
+    CHECK(got.frameSlots.at(0x1018)[0].fbreg == -36);
+    CHECK(got.frameSlots.at(0x1018)[0].structMembers.size() == 1);
+    CHECK(got.frameSlots.at(0x1018)[1].isParam);
+    CHECK(got.sourceLocs.at(0x1018).line == 42);
+    CHECK(got.lineMarks.at(0x1018).size() == 2);
+    CHECK(got.lineMarks.at(0x1018)[1].line == 44);
+    CHECK(got.externalRenames == project.externalRenames);
+    CHECK(got.elfFingerprint == project.elfFingerprint);
+
+    // Empty project round-trips too.
+    dc::ProjectData empty;
+    CHECK(dc::saveProject(path, empty, error));
+    auto gotEmpty = dc::loadProject(path, error);
+    CHECK(gotEmpty.has_value());
+    if (gotEmpty) {
+        CHECK(gotEmpty->symbolNames.empty());
+        CHECK(gotEmpty->typeOverrides.empty());
+        CHECK(gotEmpty->frameSlots.empty());
+        CHECK(gotEmpty->externalRenames.empty());
+        CHECK(!gotEmpty->elfFingerprint.has_value());
+    }
+
+    // Malformed inputs: every variant must fail cleanly with an error.
+    const auto valid = readRaw(path);
+    auto expectFail = [&](const std::vector<uint8_t>& bytes, const char* what) {
+        writeRaw(path, bytes);
+        std::string err;
+        auto res = dc::loadProject(path, err);
+        CHECK(!res.has_value());
+        CHECK(!err.empty());
+        (void)what;
+    };
+    expectFail({}, "empty file");
+    expectFail({'N', 'O', 'T', 'A', 'P', 'R', 'O', 'J'}, "bad magic");
+    {   // bad version
+        std::vector<uint8_t> b = {'D', 'C', 'P', 'J', 0, 0, 0, 99};
+        expectFail(b, "bad version");
+    }
+    {   // header only is legal (all sections optional)
+        std::vector<uint8_t> b = {'D', 'C', 'P', 'J', 1, 0, 0, 0};
+        writeRaw(path, b);
+        std::string err;
+        auto res = dc::loadProject(path, err);
+        CHECK(res.has_value());
+    }
+    {   // trailing garbage
+        std::vector<uint8_t> b = valid;
+        b.push_back(0);
+        expectFail(b, "trailing byte");
+    }
+    {   // unknown section tag
+        std::vector<uint8_t> b = {'D', 'C', 'P', 'J', 1, 0, 0, 0,
+                                  99, 0, 0, 0, 0, 0, 0, 0};
+        expectFail(b, "unknown tag");
+    }
+    {   // duplicate section
+        std::vector<uint8_t> b = {'D', 'C', 'P', 'J', 1, 0, 0, 0,
+                                  1, 0, 0, 0, 0, 0, 0, 0,
+                                  1, 0, 0, 0, 0, 0, 0, 0};
+        expectFail(b, "duplicate section");
+    }
+    {   // absurd record count
+        std::vector<uint8_t> b = {'D', 'C', 'P', 'J', 1, 0, 0, 0,
+                                  1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF};
+        expectFail(b, "huge count");
+    }
+    {   // truncated mid-record
+        std::vector<uint8_t> b = valid;
+        b.resize(b.size() - 3);
+        expectFail(b, "truncated tail");
+    }
+    std::remove(path);
+    std::remove(path2);
+}
+
+// RV32F/RV32D coverage: decode, lift to FP IR, constant folding, and
+// emulator execution for the main opcode groups.
+void testFp() {
+    dc::Insn insn;
+    std::string error;
+    const auto R = [](uint32_t f7, uint32_t rs2, uint32_t rs1, uint32_t f3,
+                      uint32_t rd, uint32_t op) {
+        return (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op;
+    };
+    const auto I = [](uint32_t imm12, uint32_t rs1, uint32_t f3, uint32_t rd,
+                      uint32_t op) {
+        return (imm12 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op;
+    };
+    const auto S = [](uint32_t imm, uint32_t rs2, uint32_t rs1, uint32_t f3,
+                      uint32_t op) {
+        return ((imm >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) |
+               ((imm & 31) << 7) | op;
+    };
+
+    // ---- decode ----
+    CHECK(dc::decodeInsn(0x1000, I(8, 10, 2, 1, 0x07), insn, error));   // flw f1,8(a0)
+    CHECK(insn.id == dc::InsnId::Flw);
+    CHECK(dc::decodeInsn(0x1000, I(16, 11, 3, 2, 0x07), insn, error));  // fld f2,16(a1)
+    CHECK(insn.id == dc::InsnId::Fld);
+    CHECK(dc::decodeInsn(0x1000, S(4, 3, 12, 2, 0x27), insn, error));   // fsw f3,4(a2)
+    CHECK(insn.id == dc::InsnId::Fsw);
+    CHECK(dc::decodeInsn(0x1000, S(8, 4, 12, 3, 0x27), insn, error));   // fsd f4,8(a2)
+    CHECK(insn.id == dc::InsnId::Fsd);
+    CHECK(dc::decodeInsn(0x1000, R(0x00, 3, 2, 0, 1, 0x53), insn, error));  // fadd.s
+    CHECK(insn.id == dc::InsnId::FpArith);
+    CHECK(dc::decodeInsn(0x1000, R(0x01, 3, 2, 0, 1, 0x53), insn, error));  // fadd.d
+    CHECK(insn.id == dc::InsnId::FpArith);
+    CHECK(dc::decodeInsn(0x1000, R(0x50, 2, 1, 2, 10, 0x53), insn, error)); // feq.s a0
+    CHECK(insn.id == dc::InsnId::FpArith);
+    CHECK(dc::decodeInsn(0x1000, R(0x60, 0, 1, 0, 10, 0x53), insn, error)); // fcvt.w.s
+    CHECK(insn.id == dc::InsnId::FpArith);
+    CHECK(dc::decodeInsn(0x1000, R(0x70, 0, 1, 0, 10, 0x53), insn, error)); // fmv.x.w
+    CHECK(insn.id == dc::InsnId::FpArith);
+    CHECK(dc::decodeInsn(0x1000, R(0x78, 0, 10, 0, 1, 0x53), insn, error)); // fmv.w.x
+    CHECK(insn.id == dc::InsnId::FpArith);
+    CHECK(dc::decodeInsn(0x1000, R(0x10, 3, 2, 0, 1, 0x43), insn, error));  // fmadd.s
+    CHECK(insn.id == dc::InsnId::FpFma);
+    CHECK(dc::decodeInsn(0x1000, R(0x11, 3, 2, 0, 1, 0x4f), insn, error));  // fnmadd.d
+    CHECK(insn.id == dc::InsnId::FpFma);
+    // Reserved: Q fmt, fmv.x.d/fmv.d.x/fcvt.l.* on RV32, bad funct3.
+    CHECK(!dc::decodeInsn(0x1000, R(0x03, 3, 2, 0, 1, 0x53), insn, error));  // fmt=3
+    CHECK(!dc::decodeInsn(0x1000, R(0x71, 0, 1, 0, 10, 0x53), insn, error)); // fmv.x.d
+    CHECK(!dc::decodeInsn(0x1000, R(0x72, 0, 10, 0, 1, 0x53), insn, error)); // fmv.d.x
+    CHECK(!dc::decodeInsn(0x1000, R(0x60, 2, 1, 0, 10, 0x53), insn, error)); // fcvt.l.s
+    CHECK(!dc::decodeInsn(0x1000, R(0x00, 3, 2, 5, 1, 0x53), insn, error)); // rm=5 reserved
+
+    // ---- lift ----
+    auto lifted = dc::liftInsn(insn);  // last decode was invalid; re-decode below
+    CHECK(dc::decodeInsn(0x1000, R(0x00, 3, 2, 0, 1, 0x53), insn, error));
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 1);
+    CHECK(lifted.stmts[0].dst == dc::rv::fpRegAt(1));
+    CHECK(lifted.stmts[0].value->kind == dc::Expr::Kind::Bin);
+    CHECK(lifted.stmts[0].value->binOp == dc::BinOp::FAddS);
+    CHECK(lifted.stmts[0].value->width == 4);
+
+    CHECK(dc::decodeInsn(0x1000, R(0x60, 0, 1, 0, 10, 0x53), insn, error)); // fcvt.w.s
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts[0].dst == 10);  // integer rd
+    CHECK(lifted.stmts[0].value->kind == dc::Expr::Kind::Un);
+    CHECK(lifted.stmts[0].value->unOp == dc::UnOp::FCvtWS);
+
+    CHECK(dc::decodeInsn(0x1000, I(8, 10, 2, 1, 0x07), insn, error));  // flw
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts[0].dst == dc::rv::fpRegAt(1));
+    CHECK(lifted.stmts[0].value->kind == dc::Expr::Kind::Load);
+    CHECK(lifted.stmts[0].value->fpSize == 4);
+
+    CHECK(dc::decodeInsn(0x1000, S(4, 3, 12, 2, 0x27), insn, error));  // fsw
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts[0].kind == dc::StmtKind::Store);
+    CHECK(lifted.stmts[0].fpSize == 4);
+
+    CHECK(dc::decodeInsn(0x1000, R(0x10, 3, 2, 0, 1, 0x43), insn, error));  // fmadd.s
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts[0].value->kind == dc::Expr::Kind::Fma);
+    CHECK(lifted.stmts[0].value->fmaOp == 0);
+    CHECK(lifted.stmts[0].value->width == 4);
+
+    // ---- IR constant folding ----
+    const auto fimm = [](uint32_t bits) { return dc::Expr::makeFImm(bits, 4); };
+    // 1.5f + 2.25f = 3.75f = 0x40700000
+    auto e = dc::Expr::makeBin(dc::BinOp::FAddS, fimm(0x3fc00000), fimm(0x40100000));
+    CHECK(e->kind == dc::Expr::Kind::FImm);
+    CHECK(static_cast<uint32_t>(e->imm) == 0x40700000u);
+    // feq.s 1.0,1.0 -> Imm 1
+    e = dc::Expr::makeBin(dc::BinOp::FEqS, fimm(0x3f800000), fimm(0x3f800000));
+    CHECK(e->kind == dc::Expr::Kind::Imm && e->imm == 1);
+    // fadd with NaN operand -> canonical NaN 0x7fc00000
+    e = dc::Expr::makeBin(dc::BinOp::FAddS, fimm(0x7fc00000), fimm(0x3f800000));
+    CHECK(e->kind == dc::Expr::Kind::FImm);
+    CHECK(static_cast<uint32_t>(e->imm) == 0x7fc00000u);
+    // flt.s with NaN -> 0
+    e = dc::Expr::makeBin(dc::BinOp::FLtS, fimm(0x7fc00000), fimm(0x3f800000));
+    CHECK(e->kind == dc::Expr::Kind::Imm && e->imm == 0);
+    // fmin.s(+0,-0) -> -0 (0x80000000)
+    e = dc::Expr::makeBin(dc::BinOp::FMinS, fimm(0x00000000), fimm(0x80000000));
+    CHECK(e->kind == dc::Expr::Kind::FImm);
+    CHECK(static_cast<uint32_t>(e->imm) == 0x80000000u);
+    // fsgnj.s: sign of b onto a: a=1.0(0x3f800000), b=-2.0(0xc0000000) -> -1.0
+    e = dc::Expr::makeBin(dc::BinOp::FSGnjS, fimm(0x3f800000), fimm(0xc0000000));
+    CHECK(e->kind == dc::Expr::Kind::FImm);
+    CHECK(static_cast<uint32_t>(e->imm) == 0xbf800000u);
+    // fsqrt.s 4.0 -> 2.0 (0x40000000); fsqrt.s -1 -> canonical NaN
+    e = dc::Expr::makeUn(dc::UnOp::FSqrtS, fimm(0x40800000));
+    CHECK(e->kind == dc::Expr::Kind::FImm);
+    CHECK(static_cast<uint32_t>(e->imm) == 0x40000000u);
+    e = dc::Expr::makeUn(dc::UnOp::FSqrtS, fimm(0xbf800000));
+    CHECK(e->kind == dc::Expr::Kind::FImm);
+    CHECK(static_cast<uint32_t>(e->imm) == 0x7fc00000u);
+    // fclass.s +0 -> bit4 (16); -inf -> bit0 (1); qNaN -> bit9 (512)
+    e = dc::Expr::makeUn(dc::UnOp::FClassS, fimm(0x00000000));
+    CHECK(e->kind == dc::Expr::Kind::Imm && e->imm == 16);
+    e = dc::Expr::makeUn(dc::UnOp::FClassS, fimm(0xff800000));
+    CHECK(e->kind == dc::Expr::Kind::Imm && e->imm == 1);
+    e = dc::Expr::makeUn(dc::UnOp::FClassS, fimm(0x7fc00000));
+    CHECK(e->kind == dc::Expr::Kind::Imm && e->imm == 512);
+    // fcvt.w.s 2.5 -> 2 (round-to-nearest-even via nearbyint); fcvt.w.s NaN -> INT32_MAX
+    e = dc::Expr::makeUn(dc::UnOp::FCvtWS, fimm(0x40200000));
+    CHECK(e->kind == dc::Expr::Kind::Imm && e->imm == 2);
+    e = dc::Expr::makeUn(dc::UnOp::FCvtWS, fimm(0x7fc00000));
+    CHECK(e->kind == dc::Expr::Kind::Imm && e->imm == 2147483647);
+    // fcvt.wu.s -1.0 -> 0
+    e = dc::Expr::makeUn(dc::UnOp::FCvtWUS, fimm(0xbf800000));
+    CHECK(e->kind == dc::Expr::Kind::Imm && e->imm == 0);
+    // fcvt.s.w int 3 -> 3.0f (0x40400000)
+    e = dc::Expr::makeUn(dc::UnOp::FCvtSW, dc::Expr::makeImm(3));
+    CHECK(e->kind == dc::Expr::Kind::FImm);
+    CHECK(static_cast<uint32_t>(e->imm) == 0x40400000u);
+    // fcvt.s.d: double 1.5 (0x3ff8000000000000) -> float 1.5 (0x3fc00000)
+    {
+        auto d = dc::Expr::makeFImm(0x3ff8000000000000ll, 8);
+        e = dc::Expr::makeUn(dc::UnOp::FCvtSD, d);
+        CHECK(e->kind == dc::Expr::Kind::FImm);
+        CHECK(static_cast<uint32_t>(e->imm) == 0x3fc00000u);
+    }
+    // fmadd.s 2*3+4 = 10.0f (0x41200000)
+    e = dc::Expr::makeFma(0, 4, fimm(0x40000000), fimm(0x40400000), fimm(0x40800000));
+    CHECK(e->kind == dc::Expr::Kind::FImm);
+    CHECK(static_cast<uint32_t>(e->imm) == 0x41200000u);
+
+    // ---- emulator ----
+    struct FlatMem : dc::MemAccess {
+        std::vector<uint8_t> bytes = std::vector<uint8_t>(0x2000, 0);
+        bool read(uint32_t addr, uint32_t size, uint32_t& out) override {
+            out = 0;
+            for (uint32_t i = 0; i < size; ++i) {
+                if (addr + i >= bytes.size()) return false;
+                out |= static_cast<uint32_t>(bytes[addr + i]) << (8 * i);
+            }
+            return true;
+        }
+        bool write(uint32_t addr, uint32_t size, uint32_t val) override {
+            for (uint32_t i = 0; i < size; ++i) {
+                if (addr + i >= bytes.size()) return false;
+                bytes[addr + i] = static_cast<uint8_t>(val >> (8 * i));
+            }
+            return true;
+        }
+    };
+    FlatMem mem;
+    auto runFp = [&](uint32_t w, uint64_t f1, uint64_t f2) -> uint64_t {
+        for (int i = 0; i < 4; ++i)
+            mem.bytes[0x1000 + i] = static_cast<uint8_t>(w >> (8 * i));
+        dc::Sim s;
+        s.pc = 0x1000;
+        s.fregs[1] = f1;
+        s.fregs[2] = f2;
+        CHECK(dc::stepInsn(s, mem) == 0);
+        return s.fregs[1];
+    };
+    // fadd.s f1,f1,f2: 1.0f + 2.0f = 3.0f = 0x40400000, NaN-boxed to
+    // 0xFFFFFFFF40400000 in the 64-bit f register (FLEN=64 boxing).
+    CHECK(runFp(R(0x00, 2, 1, 0, 1, 0x53), 0x3f800000, 0x40000000) ==
+          0xFFFFFFFF40400000ull);
+    // fmul.d f1,f1,f2: 1.0 * 2.0 = 2.0 = 0x4000000000000000 (f7=0x09).
+    CHECK(runFp(R(0x09, 2, 1, 0, 1, 0x53), 0x3ff0000000000000ull,
+                0x4000000000000000ull) == 0x4000000000000000ull);
+    // fmin.s(+0,-0) -> -0 bits in low word.
+    {
+        for (int i = 0; i < 4; ++i)
+            mem.bytes[0x1000 + i] = static_cast<uint8_t>(
+                R(0x05, 2, 1, 0, 1, 0x53) >> (8 * i));
+        dc::Sim s;
+        s.pc = 0x1000;
+        s.fregs[1] = 0;
+        s.fregs[2] = 0x80000000ull;
+        CHECK(dc::stepInsn(s, mem) == 0);
+        CHECK((s.fregs[1] & 0xffffffffull) == 0x80000000ull);
+    }
+    // fcvt.w.s a0,f1 of 2.5f -> a0 = 2 (f7=0x60, f3=0, rd=10).
+    {
+        for (int i = 0; i < 4; ++i)
+            mem.bytes[0x1000 + i] = static_cast<uint8_t>(
+                R(0x60, 0, 1, 0, 10, 0x53) >> (8 * i));
+        dc::Sim s;
+        s.pc = 0x1000;
+        s.fregs[1] = 0x40200000;
+        CHECK(dc::stepInsn(s, mem) == 0);
+        CHECK(s.regs[10] == 2);
+    }
+    // fmv.x.w a0,f1 of -1.5f (0xbfc00000) -> raw bits.
+    {
+        for (int i = 0; i < 4; ++i)
+            mem.bytes[0x1000 + i] = static_cast<uint8_t>(
+                R(0x70, 0, 1, 0, 10, 0x53) >> (8 * i));
+        dc::Sim s;
+        s.pc = 0x1000;
+        s.fregs[1] = 0xbfc00000;
+        CHECK(dc::stepInsn(s, mem) == 0);
+        CHECK(s.regs[10] == 0xbfc00000u);
+    }
+    // fmadd.s f1,f1,f2,f0: 1*2+0 = 2.0f; fnmadd.d variant check skipped.
+    {
+        // fmadd.s: opcode 0x43, f7 = rs3(0)<<2 | fmt 0 = 0
+        const uint32_t w = (0u << 25) | (2u << 20) | (1u << 15) | (0u << 12) |
+                           (1u << 7) | 0x43u;
+        for (int i = 0; i < 4; ++i)
+            mem.bytes[0x1000 + i] = static_cast<uint8_t>(w >> (8 * i));
+        dc::Sim s;
+        s.pc = 0x1000;
+        s.fregs[1] = 0x3f800000;
+        s.fregs[2] = 0x40000000;
+        CHECK(dc::stepInsn(s, mem) == 0);
+        CHECK((s.fregs[1] & 0xffffffffull) == 0x40000000ull);
+    }
+}
+
+void testIsaDecodeRegressions() {
+    // Regression coverage for recently-fixed ISA decode bugs: OP-FP compare
+    // funct3 order, fcvt.s.d/fcvt.d.s direction, rounding-mode validation,
+    // c.lui with a zero immediate, ecall/ebreak field checks, and the
+    // OP-32 add.uw/shNadd.uw encodings.
+    dc::Insn insn;
+    std::string error;
+    const auto R = [](uint32_t f7, uint32_t rs2, uint32_t rs1, uint32_t f3,
+                      uint32_t rd, uint32_t op) {
+        return (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) |
+               (rd << 7) | op;
+    };
+
+    // ---- OP-FP compares: funct3 = 000 FLE, 001 FLT, 010 FEQ ----
+    // funct7 = (f5 << 2) | fmt with f5 = 0x14 for compares (f7 = 0x50 for .s,
+    // 0x51 for .d); the integer rd receives the 0/1 result.
+    struct CmpVec { uint32_t f7, f3; dc::BinOp op; };
+    const CmpVec cmps[] = {
+        {0x50, 0, dc::BinOp::FLeS}, {0x50, 1, dc::BinOp::FLtS},
+        {0x50, 2, dc::BinOp::FEqS},
+        {0x51, 0, dc::BinOp::FLeD}, {0x51, 1, dc::BinOp::FLtD},
+        {0x51, 2, dc::BinOp::FEqD},
+    };
+    for (const auto& v : cmps) {
+        CHECK(dc::decodeInsn(0x1000, R(v.f7, 2, 1, v.f3, 10, 0x53), insn, error));
+        CHECK(insn.id == dc::InsnId::FpArith);
+        const auto lifted = dc::liftInsn(insn);
+        CHECK(lifted.stmts.size() == 1);
+        CHECK(lifted.stmts[0].dst == 10);  // integer result register
+        CHECK(lifted.stmts[0].value->kind == dc::Expr::Kind::Bin);
+        CHECK(lifted.stmts[0].value->binOp == v.op);
+    }
+    // Disassembly spot-checks for the mnemonic order (f-regs print by ABI
+    // name: f1 -> ft1, f2 -> ft2).
+    CHECK(dc::decodeInsn(0x1000, R(0x50, 2, 1, 0, 10, 0x53), insn, error));
+    CHECK(dc::disasmText(insn) == "fle.s a0, ft1, ft2");
+    CHECK(dc::decodeInsn(0x1000, R(0x50, 2, 1, 1, 10, 0x53), insn, error));
+    CHECK(dc::disasmText(insn) == "flt.s a0, ft1, ft2");
+    CHECK(dc::decodeInsn(0x1000, R(0x51, 2, 1, 2, 10, 0x53), insn, error));
+    CHECK(dc::disasmText(insn) == "feq.d a0, ft1, ft2");
+    // funct3 > 2 is reserved for compares (unlike the rm field elsewhere).
+    CHECK(!dc::decodeInsn(0x1000, R(0x50, 2, 1, 3, 10, 0x53), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, R(0x51, 2, 1, 7, 10, 0x53), insn, error));
+
+    // ---- fcvt float->float: direction from fmt/rs2 ----
+    // funct7 = (0x08 << 2) | fmt; fmt is the destination precision and the
+    // rs2 field selects the source: fmt=0,rs2=1 -> fcvt.s.d; fmt=1,rs2=0 ->
+    // fcvt.d.s. The other two combinations are reserved.
+    CHECK(dc::decodeInsn(0x1000, R(0x20, 1, 1, 0, 2, 0x53), insn, error));
+    CHECK(insn.id == dc::InsnId::FpArith);
+    CHECK(dc::disasmText(insn) == "fcvt.s.d ft2, ft1");
+    auto lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 1);
+    CHECK(lifted.stmts[0].dst == dc::rv::fpRegAt(2));
+    CHECK(lifted.stmts[0].value->kind == dc::Expr::Kind::Un);
+    CHECK(lifted.stmts[0].value->unOp == dc::UnOp::FCvtSD);
+
+    CHECK(dc::decodeInsn(0x1000, R(0x21, 0, 1, 0, 2, 0x53), insn, error));
+    CHECK(insn.id == dc::InsnId::FpArith);
+    CHECK(dc::disasmText(insn) == "fcvt.d.s ft2, ft1");
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 1);
+    CHECK(lifted.stmts[0].dst == dc::rv::fpRegAt(2));
+    CHECK(lifted.stmts[0].value->kind == dc::Expr::Kind::Un);
+    CHECK(lifted.stmts[0].value->unOp == dc::UnOp::FCvtDS);
+
+    // Same-precision and mismatched rs2 combinations stay reserved.
+    CHECK(!dc::decodeInsn(0x1000, R(0x20, 0, 1, 0, 2, 0x53), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, R(0x21, 1, 1, 0, 2, 0x53), insn, error));
+
+    // ---- OP-FP rounding modes: rm 0-4 and 7 valid, 5-6 reserved ----
+    for (uint32_t rm = 0; rm <= 7; ++rm) {
+        const bool ok = dc::decodeInsn(0x1000, R(0x00, 2, 1, rm, 1, 0x53),
+                                       insn, error);  // fadd.s
+        CHECK(ok == (rm <= 4 || rm == 7));
+    }
+    // Same rule for R4 fused multiply-add (opcodes 0x43/0x47/0x4b/0x4f):
+    // funct7 = (rs3 << 2) | fmt, so 0x04 is .s with rs3 = x1.
+    for (uint32_t op : {0x43u, 0x47u, 0x4bu, 0x4fu}) {
+        for (uint32_t rm = 0; rm <= 7; ++rm) {
+            const bool ok = dc::decodeInsn(0x1000, R(0x04, 2, 1, rm, 3, op),
+                                           insn, error);
+            CHECK(ok == (rm <= 4 || rm == 7));
+            if (ok) CHECK(insn.id == dc::InsnId::FpFma);
+        }
+    }
+    // Precision fmt = funct7[1:0] > 1 (Q) remains reserved on FMA.
+    CHECK(!dc::decodeInsn(0x1000, R(0x06, 2, 1, 0, 3, 0x43), insn, error));
+
+    // ---- c.lui with a zero immediate is reserved ----
+    // Quadrant 1, funct3 = 011, rd = x1, every immediate bit zero: 0x6081.
+    // (Ratified C spec: imm=0 code points are reserved; only rd=x0 with a
+    // NONZERO immediate is a HINT.)
+    CHECK(!dc::decodeInsn(0x1000, 0x6081, insn, error));
+    // rd = x0 with a nonzero immediate IS a hint: expands to lui x0, imm.
+    CHECK(dc::decodeInsn(0x1000, 0x6005, insn, error));
+    CHECK(insn.id == dc::InsnId::Lui);
+    CHECK(insn.rd == 0);
+    // A nonzero immediate still decodes: imm bit0 -> c.lui x1, 0x1000.
+    CHECK(dc::decodeInsn(0x1000, 0x6085, insn, error));
+    CHECK(insn.id == dc::InsnId::Lui);
+    CHECK(insn.length == 2);
+    CHECK(insn.rd == 1);
+    CHECK(insn.imm == 0x1000);
+
+    // ---- fence ignores rs1/rd (finer-grain fence hints per spec) ----
+    // funct3 = 0, opcode 0x0f; rs1/rd fields may be nonzero.
+    CHECK(dc::decodeInsn(0x1000, 0x0ff0000f, insn, error));
+    CHECK(insn.id == dc::InsnId::Fence);
+    CHECK(dc::decodeInsn(0x1000, 0x0ff00f0f, insn, error));  // rd != 0
+    CHECK(insn.id == dc::InsnId::Fence);
+    // funct3 != 0 stays reserved (fence.i requires all-zero fields).
+    CHECK(!dc::decodeInsn(0x1000, 0x0ff0000f | (1u << 12), insn, error));
+
+    // ---- c.mv / c.add with rd = x0 are reserved ----
+    // Quadrant 2, funct3 = 100, bit12 = 0 (c.mv): rd field = 0, rs2 = x5.
+    // Layout: [15:13]=100 [12]=0 [11:7]=rd [6:2]=rs2 [1:0]=10.
+    CHECK(!dc::decodeInsn(0x1000, (4u << 13) | (5u << 2) | 2u, insn, error));
+    // Same but bit12 = 1 (c.add): rd = 0, rs2 = x5.
+    CHECK(!dc::decodeInsn(0x1000, (4u << 13) | (1u << 12) | (5u << 2) | 2u,
+                          insn, error));
+    // rd != 0 still decodes as c.mv / c.add.
+    CHECK(dc::decodeInsn(0x1000, (4u << 13) | (3u << 7) | (5u << 2) | 2u,
+                         insn, error));
+    CHECK(dc::decodeInsn(0x1000, (4u << 13) | (1u << 12) | (3u << 7) |
+                         (5u << 2) | 2u, insn, error));
+
+    // ---- ecall/ebreak require rs1 == rd == 0 ----
+    CHECK(dc::decodeInsn(0x1000, 0x00000073, insn, error));
+    CHECK(insn.id == dc::InsnId::Ecall);
+    CHECK(dc::decodeInsn(0x1000, 0x00100073, insn, error));
+    CHECK(insn.id == dc::InsnId::Ebreak);
+    // Nonzero rs1 or rd variants are reserved system encodings.
+    CHECK(!dc::decodeInsn(0x1000, 0x00000073 | (1u << 15), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, 0x00000073 | (1u << 7), insn, error));
+
+    // ---- OP-32 add.uw / shNadd.uw ----
+    // funct7 = 0x04, funct3 = 0 -> add.uw; funct7 = 0x10 -> shNadd.uw with
+    // funct3 2/4/6. Other funct3 holes stay reserved.
+    CHECK(dc::decodeInsn(0x1000, R(0x04, 12, 11, 0, 10, 0x3b), insn, error));
+    CHECK(insn.id == dc::InsnId::AddUw);
+    CHECK(dc::disasmText(insn) == "add.uw a0, a1, a2");
+    CHECK(dc::decodeInsn(0x1000, R(0x10, 12, 11, 2, 10, 0x3b), insn, error));
+    CHECK(insn.id == dc::InsnId::Sh1AddUw);
+    CHECK(dc::decodeInsn(0x1000, R(0x10, 12, 11, 4, 10, 0x3b), insn, error));
+    CHECK(insn.id == dc::InsnId::Sh2AddUw);
+    CHECK(dc::decodeInsn(0x1000, R(0x10, 12, 11, 6, 10, 0x3b), insn, error));
+    CHECK(insn.id == dc::InsnId::Sh3AddUw);
+    CHECK(!dc::decodeInsn(0x1000, R(0x10, 12, 11, 0, 10, 0x3b), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, R(0x10, 12, 11, 1, 10, 0x3b), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, R(0x10, 12, 11, 3, 10, 0x3b), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, R(0x10, 12, 11, 5, 10, 0x3b), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, R(0x10, 12, 11, 7, 10, 0x3b), insn, error));
+    CHECK(!dc::decodeInsn(0x1000, R(0x04, 12, 11, 2, 10, 0x3b), insn, error));
+
+    // ---- NaN boxing: single-precision FP writes set the upper 32 bits ----
+    // flw f1, 0(a0) loads 0x40400000 (3.0f) from address 0; FLEN=64 boxing
+    // must produce 0xFFFFFFFF40400000 in the 64-bit f register.
+    struct BoxMem : dc::MemAccess {
+        std::vector<uint8_t> b = std::vector<uint8_t>(0x100, 0);
+        bool read(uint32_t addr, uint32_t size, uint32_t& out) override {
+            out = 0;
+            for (uint32_t i = 0; i < size; ++i)
+                out |= static_cast<uint32_t>(b[addr + i]) << (8 * i);
+            return true;
+        }
+        bool write(uint32_t addr, uint32_t size, uint32_t val) override {
+            for (uint32_t i = 0; i < size; ++i)
+                b[addr + i] = static_cast<uint8_t>(val >> (8 * i));
+            return true;
+        }
+    } bm;
+    for (int i = 0; i < 4; ++i)
+        bm.b[i] = static_cast<uint8_t>(0x40400000u >> (8 * i));
+    // Instruction word at pc = 0x10: flw f1, 0(a0).
+    const uint32_t flwWord = (10u << 15) | (2u << 12) | (1u << 7) | 0x07u;
+    for (int i = 0; i < 4; ++i)
+        bm.b[0x10 + i] = static_cast<uint8_t>(flwWord >> (8 * i));
+    dc::Sim sim;
+    sim.pc = 0x10;
+    CHECK(dc::stepInsn(sim, bm) == 0);
+    CHECK(sim.fregs[1] == 0xFFFFFFFF40400000ull);
+}
+
+void testDecodeFuzz() {
+    // Decode-robustness fuzz: hammers dc::decodeInsn with a deterministic
+    // sample of instruction words and asserts structural invariants on every
+    // success, catching decoder crashes/asserts/UB and field inconsistencies.
+    //
+    // Sources (~3.7M decodes total, tuned to run in ~1-2s under MSVC -O2):
+    //   - 3,000,000 splitmix64 random 32-bit words.
+    //   - Structured sweep: opcode(7b) x funct3(3b) x funct7(7b) = 131072
+    //     combos, three register-field fills (all-zero, all-31, rs-only) for
+    //     near-complete encoding-table coverage including rd==0/rs==0
+    //     reserved-field checks.
+    //   - SYSTEM/MISC-MEM mini-sweep: opcodes 0x0f/0x73 x funct3 x full
+    //     12-bit funct12 x two rs1/rd fills — covers ecall/ebreak and the
+    //     privileged funct12-selected forms the coarse sweep's rs2-only
+    //     immediate bits cannot reach.
+    //   - All 65536 compressed halfwords with high 16 bits = 0 and = 0xFFFF
+    //     (2 x 65536): the decoder keys off (word & 3) and the low halfword.
+    //
+    // On each successful decode: id valid, pc/word echoed, length in {2,4}
+    // (length==2 implies (word&3)!=3), register fields < 32, disasmText
+    // non-empty, and imm re-derived from the (expanded) encoding for the
+    // U/J/B/S/I immediate classes. Every 64th success is lifted through
+    // liftInsn into a single-block Function; every 8th of those also runs
+    // simplifyFunction, bounding lifter/pipeline crash coverage at ~20k/~2.5k
+    // samples.
+
+    uint32_t successes = 0;
+    uint32_t liftSamples = 0;
+
+    const auto checkDecoded = [&](uint32_t pc, uint32_t word) -> bool {
+        dc::Insn insn;
+        std::string error;
+        if (!dc::decodeInsn(pc, word, insn, error)) return false;
+
+        CHECK(insn.id != dc::InsnId::Invalid);
+        CHECK(insn.pc == pc);
+        CHECK(insn.word == word);
+        CHECK(insn.length == 2 || insn.length == 4);
+        if (insn.length == 2) CHECK((word & 3u) != 3u);
+        CHECK(insn.rd < 32 && insn.rs1 < 32 && insn.rs2 < 32);
+        CHECK(insn.funct3 < 8 && insn.funct7 < 128);
+        CHECK(!dc::disasmText(insn).empty());
+
+        // Re-derive the architectural word (RVC expands to its 32-bit
+        // equivalent; imm fields are computed from the expanded encoding).
+        uint32_t w = word;
+        if (insn.length == 2) {
+            uint32_t expanded = 0;
+            std::string expandError;
+            CHECK(dc::expandRvc(pc, static_cast<uint16_t>(word & 0xffffu),
+                                expanded, expandError));
+            w = expanded;
+        }
+        const auto sext = [](uint32_t v, uint32_t bits) -> int32_t {
+            const uint32_t sign = 1u << (bits - 1);
+            v &= (1u << bits) - 1u;
+            return static_cast<int32_t>((v ^ sign) - sign);
+        };
+        const int32_t immI = sext(w >> 20, 12);
+        switch (insn.id) {
+            case dc::InsnId::Lui:
+            case dc::InsnId::Auipc:
+                CHECK(insn.imm == static_cast<int32_t>(w & 0xfffff000u));
+                break;
+            case dc::InsnId::Jal: {
+                const int32_t immJ = sext(
+                    (((w >> 31) & 1u) << 20) | (((w >> 12) & 0xffu) << 12) |
+                        (((w >> 20) & 1u) << 11) | (((w >> 21) & 0x3ffu) << 1),
+                    21);
+                CHECK(insn.imm == immJ);
+                CHECK((insn.imm & 1) == 0);
+                break;
+            }
+            case dc::InsnId::Beq:
+            case dc::InsnId::Bne:
+            case dc::InsnId::Blt:
+            case dc::InsnId::Bge:
+            case dc::InsnId::Bltu:
+            case dc::InsnId::Bgeu: {
+                const int32_t immB = sext(
+                    (((w >> 31) & 1u) << 12) | (((w >> 7) & 1u) << 11) |
+                        (((w >> 25) & 0x3fu) << 5) | (((w >> 8) & 0xfu) << 1),
+                    13);
+                CHECK(insn.imm == immB);
+                CHECK((insn.imm & 1) == 0);
+                break;
+            }
+            case dc::InsnId::Sb:
+            case dc::InsnId::Sh:
+            case dc::InsnId::Sw:
+            case dc::InsnId::Fsw:
+            case dc::InsnId::Fsd: {
+                const int32_t immS = sext(((w >> 25) << 5) | ((w >> 7) & 0x1fu),
+                                          12);
+                CHECK(insn.imm == immS);
+                break;
+            }
+            case dc::InsnId::Csr:
+                // CSR number is the zero-extended 12-bit funct12 field.
+                CHECK(insn.imm >= 0 && insn.imm <= 0xfff);
+                break;
+            case dc::InsnId::Jalr:
+            case dc::InsnId::Lb:
+            case dc::InsnId::Lh:
+            case dc::InsnId::Lw:
+            case dc::InsnId::Lbu:
+            case dc::InsnId::Lhu:
+            case dc::InsnId::Flw:
+            case dc::InsnId::Fld:
+            case dc::InsnId::Addi:
+            case dc::InsnId::Slti:
+            case dc::InsnId::Sltiu:
+            case dc::InsnId::Xori:
+            case dc::InsnId::Ori:
+            case dc::InsnId::Andi:
+            case dc::InsnId::Slli:
+            case dc::InsnId::Srli:
+            case dc::InsnId::Srai:
+            case dc::InsnId::Clz:
+            case dc::InsnId::Ctz:
+            case dc::InsnId::CPop:
+            case dc::InsnId::SextB:
+            case dc::InsnId::SextH:
+            case dc::InsnId::Zip:
+            case dc::InsnId::Unzip:
+            case dc::InsnId::Orcb:
+            case dc::InsnId::Rev8:
+            case dc::InsnId::Brev8:
+            case dc::InsnId::Rori:
+            case dc::InsnId::Bclri:
+            case dc::InsnId::Binvi:
+            case dc::InsnId::Bseti:
+            case dc::InsnId::Bexti:
+            case dc::InsnId::SlliUw:
+                CHECK(insn.imm == immI);
+                break;
+            default:
+                // R-type, system, fence, FP, and atomic ids do not carry a
+                // sign-extended immediate (imm stays 0 or is a raw field).
+                break;
+        }
+
+        // Sample the decode -> lift -> simplify pipeline for crash/UB
+        // coverage. The lifted terminator is kept verbatim; the synthetic
+        // single-block Function uses an empty succ list, matching what
+        // constructSsa consumes.
+        ++successes;
+        if ((successes & 63u) == 0 && liftSamples < 20000) {
+            ++liftSamples;
+            const auto lifted = dc::liftInsn(insn);
+            dc::Function fn;
+            fn.name = "fuzz";
+            fn.address = insn.pc;
+            fn.entry = 0;
+            dc::BasicBlock block;
+            block.id = 0;
+            block.start = insn.pc;
+            block.end = insn.pc + insn.length;
+            block.stmts = lifted.stmts;
+            block.term = lifted.term;
+            block.disasm.push_back(dc::disasmText(insn));
+            fn.blocks.push_back(block);
+            if ((liftSamples & 7u) == 0) dc::simplifyFunction(fn);
+        }
+        return true;
+    };
+
+    // ---- deterministic random words (splitmix64) ----
+    uint64_t rng = 0x243F6A8885A308D3ull;
+    const auto next64 = [&]() {
+        rng += 0x9E3779B97F4A7C15ull;
+        uint64_t z = rng;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        return z ^ (z >> 31);
+    };
+    for (uint32_t i = 0; i < 3000000u; ++i) {
+        const uint32_t word = static_cast<uint32_t>(next64());
+        checkDecoded(0x1000 + i * 4u, word);
+    }
+
+    // ---- structured encoding-table sweep ----
+    // opcode x funct3 x funct7 with three register-field fills. The rs2
+    // field doubles as the low 5 bits of I-type immediates, so varying it
+    // (0 vs 31) also exercises imm sign/zero patterns; the SYSTEM mini-sweep
+    // below covers the remaining imm12 low bits.
+    for (uint32_t pass = 0; pass < 3u; ++pass) {
+        const uint32_t regs = (pass == 0) ? 0u : 31u;   // rd/rs1/rs2 fill
+        const uint32_t rd = (pass == 2) ? 0u : regs;    // pass 2: rs-only
+        for (uint32_t op = 0; op < 128u; ++op) {
+            for (uint32_t f3 = 0; f3 < 8u; ++f3) {
+                for (uint32_t f7 = 0; f7 < 128u; ++f7) {
+                    const uint32_t word = (f7 << 25) | (regs << 20) |
+                                          (regs << 15) | (f3 << 12) |
+                                          (rd << 7) | op;
+                    checkDecoded(0x400000 + (op << 12) + (f3 << 7) +
+                                     (f7 << 2) + pass,
+                                 word);
+                }
+            }
+        }
+    }
+
+    // ---- SYSTEM (0x73) / MISC-MEM (0x0f) funct12 sweep ----
+    // The coarse sweep only varies rs2 (imm12 bits 4:0); ebreak/uret/sret/
+    // wfi/mret and sfence.vma live at specific funct12 values whose low bits
+    // sit in rs2 — iterate the full 12-bit immediate instead, with rs1/rd
+    // all-zero and all-one fills.
+    for (uint32_t op : {0x0fu, 0x73u}) {
+        for (uint32_t fill = 0; fill < 2u; ++fill) {
+            const uint32_t rs1 = fill ? 31u : 0u;
+            const uint32_t rd = fill ? 31u : 0u;
+            for (uint32_t f3 = 0; f3 < 8u; ++f3) {
+                for (uint32_t imm12 = 0; imm12 < 4096u; ++imm12) {
+                    const uint32_t word = (imm12 << 20) | (rs1 << 15) |
+                                          (f3 << 12) | (rd << 7) | op;
+                    checkDecoded(0x500000 + op * 8u + f3 * 4096u +
+                                     imm12 * 2u + fill,
+                                 word);
+                }
+            }
+        }
+    }
+
+    // ---- compressed halfword sweep ----
+    // decodeInsn keys off (word & 3) and expands the low 16 bits; the high
+    // half is architecturally ignored. Feed every halfword twice.
+    for (uint32_t hw = 0; hw < 65536u; ++hw) {
+        checkDecoded(0x6000 + hw * 2u, hw);
+        checkDecoded(0x6000 + hw * 2u, 0xffff0000u | hw);
+    }
+}
+
+void testExternRelocations() {
+    // Synthetic ET_DYN with undefined FUNC/OBJECT dynsyms referenced by
+    // applied relocations: a JUMP_SLOT GOT entry (ext_fn, also targeted by
+    // a PLT stub) and an R_RISCV_32 data slot (ext_obj). Verifies that
+    // ElfFile records the externs and that emitProgram renders `extern`
+    // decls plus symbol names at call/data reference sites.
+    //
+    // .text @ 0x1000 (44 bytes):
+    //   0x1000 lui t0,0x2        ; t0 = 0x2000 (.got)
+    //   0x1004 lw  t1,8(t0)      ; t1 = *(0x2008) -> ext_fn
+    //   0x1008 addi a0,x0,42
+    //   0x100C jalr ra,t1,0      ; call *t1
+    //   0x1010 lui t0,0x2
+    //   0x1014 lw  a1,16(t0)     ; a1 = *(0x2010) -> &ext_obj
+    //   0x1018 add a0,a0,a1
+    //   0x101C jal ra,+4         ; tail call -> PLT stub at 0x1020
+    //   0x1020 auipc t1,1        ; PLT stub: pc+0x1000 = 0x2020
+    //   0x1024 lw   t1,-24(t1)   ; *(0x2020-24) = *(0x2008) GOT slot
+    //   0x1028 jr   t1           ; jalr x0,t1,0
+    //
+    // Layout: ehdr(52) .text(44) .got(32) .dynstr(24) .dynsym(64)
+    //         .rela.dyn(24) .shstrtab(48) pad shdrs(7*40)
+    size_t off = 52;
+    const size_t textOff = off; off += 44;
+    const size_t gotOff = off; off += 32;
+    const size_t dynstrOff = off; off += 24;
+    const size_t dynsymOff = off; off += 64;
+    const size_t relaOff = off; off += 24;
+    const size_t shstrOff = off; off += 48;
+    const size_t shoff = (off + 3) & ~static_cast<size_t>(3);
+    std::vector<uint8_t> bytes(shoff + 7 * 40, 0);
+    const auto put16 = [&](size_t o, uint16_t v) {
+        bytes[o] = static_cast<uint8_t>(v);
+        bytes[o + 1] = static_cast<uint8_t>(v >> 8);
+    };
+    const auto put32 = [&](size_t o, uint32_t v) {
+        for (int i = 0; i < 4; ++i) bytes[o + i] = static_cast<uint8_t>(v >> (8 * i));
+    };
+
+    bytes[0] = 0x7f; bytes[1] = 'E'; bytes[2] = 'L'; bytes[3] = 'F';
+    bytes[4] = 1; bytes[5] = 1; bytes[6] = 1;
+    put16(16, 3);      // ET_DYN
+    put16(18, 243);    // EM_RISCV
+    put32(20, 1);
+    put32(24, 0x1000); // entry
+    put32(32, static_cast<uint32_t>(shoff));
+    put16(40, 52);
+    put16(46, 40);
+    put16(48, 7);      // shnum
+    put16(50, 6);      // shstrndx
+
+    const uint32_t text[11] = {
+        0x000022B7u,  // 0x1000 lui t0,0x2
+        0x0082A303u,  // 0x1004 lw  t1,8(t0)
+        0x02A00513u,  // 0x1008 addi a0,x0,42
+        0x000300E7u,  // 0x100C jalr ra,t1,0
+        0x000022B7u,  // 0x1010 lui t0,0x2
+        0x0102A583u,  // 0x1014 lw  a1,16(t0)
+        0x00B50533u,  // 0x1018 add a0,a0,a1
+        0x004000EFu,  // 0x101C jal ra,+4 -> 0x1020
+        0x00001317u,  // 0x1020 auipc t1,1
+        0xFE832303u,  // 0x1024 lw   t1,-24(t1)
+        0x00030067u,  // 0x1028 jr   t1
+    };
+    for (int i = 0; i < 11; ++i) put32(textOff + i * 4, text[i]);
+
+    // .dynstr: "\0caller\0ext_fn\0ext_obj\0" — name offsets 1, 8, 15.
+    const char* dynstr = "\0caller\0ext_fn\0ext_obj\0";
+    for (size_t i = 0; i < 24; ++i) bytes[dynstrOff + i] = static_cast<uint8_t>(dynstr[i]);
+
+    // .dynsym (4 x 16-byte Elf32_Sym): null, caller, ext_fn, ext_obj.
+    const auto putSym = [&](uint32_t idx, uint32_t name, uint32_t value,
+                            uint32_t size, uint8_t info, uint16_t shndx) {
+        const size_t o = dynsymOff + idx * 16;
+        put32(o + 0, name);
+        put32(o + 4, value);
+        put32(o + 8, size);
+        bytes[o + 12] = info;
+        bytes[o + 13] = 0;
+        put16(o + 14, shndx);
+    };
+    putSym(1, 1, 0x1000, 0x20, 0x12, 1);  // caller: STB_GLOBAL|STT_FUNC in .text
+    putSym(2, 8, 0, 0, 0x12, 0);          // ext_fn: global FUNC, SHN_UNDEF
+    putSym(3, 15, 0, 4, 0x11, 0);         // ext_obj: global OBJECT, SHN_UNDEF
+
+    // .rela.dyn (2 x 12-byte Elf32_Rela).
+    const auto putRela = [&](uint32_t i, uint32_t rOffset, uint32_t sym,
+                             uint32_t type, int32_t addend) {
+        const size_t o = relaOff + i * 12;
+        put32(o + 0, rOffset);
+        put32(o + 4, (sym << 8) | type);
+        put32(o + 8, static_cast<uint32_t>(addend));
+    };
+    putRela(0, 0x2008, 2, 5, 0);  // JUMP_SLOT -> ext_fn GOT slot
+    putRela(1, 0x2010, 3, 1, 0);  // R_RISCV_32  -> ext_obj data slot
+
+    // .shstrtab: "\0.text\0.got\0.dynstr\0.dynsym\0.rela.dyn\0.shstrtab\0"
+    const char* shstr =
+        "\0.text\0.got\0.dynstr\0.dynsym\0.rela.dyn\0.shstrtab\0";
+    for (size_t i = 0; i < 48; ++i) bytes[shstrOff + i] = static_cast<uint8_t>(shstr[i]);
+
+    const auto putShdr = [&](uint32_t idx, uint32_t name, uint32_t type,
+                             uint32_t flags, uint32_t addr, uint32_t offset,
+                             uint32_t size, uint32_t link, uint32_t entsize) {
+        const size_t o = shoff + idx * 40;
+        put32(o + 0, name);
+        put32(o + 4, type);
+        put32(o + 8, flags);
+        put32(o + 12, addr);
+        put32(o + 16, offset);
+        put32(o + 20, size);
+        put32(o + 24, link);
+        put32(o + 36, entsize);
+    };
+    putShdr(1, 1, 1, 0x6, 0x1000, static_cast<uint32_t>(textOff), 44, 0, 0);
+    putShdr(2, 7, 1, 0x3, 0x2000, static_cast<uint32_t>(gotOff), 32, 0, 0);
+    putShdr(3, 12, 3, 0, 0, static_cast<uint32_t>(dynstrOff), 24, 0, 0);
+    putShdr(4, 20, 11, 0, 0, static_cast<uint32_t>(dynsymOff), 64, 3, 16);
+    putShdr(5, 28, 4, 0, 0, static_cast<uint32_t>(relaOff), 24, 4, 12);
+    putShdr(6, 38, 3, 0, 0, static_cast<uint32_t>(shstrOff), 48, 0, 0);
+
+    const char* path = "dc_test_extern.elf";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    std::string error;
+    auto elf = dc::ElfFile::load(path, error);
+    std::remove(path);
+    CHECK(elf.has_value());
+    if (!elf) {
+        std::cerr << "testExternRelocations load failed: " << error << "\n";
+        return;
+    }
+
+    // Extern tracking: only relocation-referenced undefs are recorded.
+    CHECK(elf->externals().size() == 2);
+    if (elf->externals().size() == 2) {
+        CHECK(elf->externals()[0].name == "ext_fn");
+        CHECK(elf->externals()[0].function);
+        CHECK(elf->externals()[1].name == "ext_obj");
+        CHECK(!elf->externals()[1].function);
+    }
+    const dc::ElfExternal* fnExt = elf->externAt(0x2008);
+    CHECK(fnExt && fnExt->name == "ext_fn" && fnExt->function);
+    const dc::ElfExternal* objExt = elf->externAt(0x2010);
+    CHECK(objExt && objExt->name == "ext_obj" && !objExt->function);
+    CHECK(elf->externAt(0x2000) == nullptr);   // unrelocated slot
+    CHECK(elf->externAt(0x1040) == nullptr);   // code address
+    const dc::ElfExternal* pltExt = elf->pltExternAt(0x1020);
+    CHECK(pltExt && pltExt->name == "ext_fn");
+    CHECK(elf->pltExternAt(0x1000) == nullptr);
+    CHECK(elf->pltExternAt(0x1024) == nullptr);  // mid-stub is not an entry
+
+    // Lift + emit the caller through the normal pipeline.
+    dc::ElfSymbol caller;
+    caller.name = "caller";
+    caller.value = 0x1000;
+    caller.size = 0x20;
+    auto fn = dc::buildFunction(*elf, caller, error);
+    CHECK(fn.has_value());
+    if (!fn) {
+        std::cerr << "testExternRelocations buildFunction failed: " << error << "\n";
+        return;
+    }
+    dc::resolveIndirectCallTargets(*fn, *elf);
+    dc::prepareCalls(*fn, *elf);
+    dc::simplifyFunction(*fn);
+    dc::foldConstDataLoads(*fn, *elf, nullptr);
+    dc::recoverFrame(*fn);
+
+    std::vector<dc::Function> fns{std::move(*fn)};
+    const std::string out = dc::emitProgram(fns, *elf);
+    CHECK(out.find("extern int32_t ext_fn();") != std::string::npos);
+    CHECK(out.find("extern int32_t ext_obj;") != std::string::npos);
+    CHECK(out.find("ext_fn(") != std::string::npos);
+    CHECK(out.find("ext_obj") != std::string::npos);
+    CHECK(out.find("sub_1020") == std::string::npos);
+    CHECK(out.find("sub_2008") == std::string::npos);
+
+    // Externals carry no address: renameSymbolAt cannot reach them, but
+    // renameExternal (the --rename/--load persistence path) can.
+    CHECK(elf->renameExternal("ext_fn", "my_ext_fn"));
+    CHECK(elf->externals()[0].name == "my_ext_fn");
+    CHECK(elf->externals()[0].function);
+    CHECK(elf->externAt(0x2008)->name == "my_ext_fn");
+    CHECK(!elf->renameExternal("no_such_ext", "x"));
+    // renameExternal must not touch defined symbols.
+    CHECK(elf->renameExternal("caller", "caller2") == false);
+
+    // Fingerprint: deterministic, nonzero, and sensitive to the image.
+    const uint64_t fp1 = elf->fingerprint();
+    CHECK(fp1 != 0);
+    CHECK(elf->fingerprint() == fp1);
+}
+
+void testSretDetection() {
+    // Hidden struct-return pointer: a0 arrives as a pointer argument, is
+    // used as a store base, is never clobbered, and the function returns
+    // the same pointer value -> `void f(T *sret, ...)`.
+    using namespace dc;
+    const auto oneBlock = [](std::string name, std::vector<Stmt> stmts,
+                             ExprPtr retVal = nullptr) {
+        Function fn;
+        fn.name = std::move(name);
+        fn.address = 0x1000;
+        fn.blocks.push_back(BasicBlock{});
+        fn.blocks[0].id = 0;
+        fn.blocks[0].start = 0x1000;
+        fn.blocks[0].end = 0x1000 + 4 * static_cast<uint32_t>(stmts.size() + 1);
+        fn.blocks[0].stmts = std::move(stmts);
+        fn.blocks[0].term.kind = TermKind::Return;
+        fn.blocks[0].term.retVal = std::move(retVal);
+        return fn;
+    };
+
+    // Positive: *sret = 1; sret[1] = a1; return sret.
+    {
+        auto fn = oneBlock("sret_fn", {
+            Stmt::makeStore(Expr::makeReg(rv::A0), Expr::makeImm(1), 4),
+            Stmt::makeStore(
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                              Expr::makeImm(4)),
+                Expr::makeReg(rv::A1), 4),
+        }, Expr::makeReg(rv::A0));
+        const Signature sig = analyzeSignature(fn);
+        const auto types = inferRegTypes(fn);
+        CHECK(detectSretReturn(fn, sig, &types));
+        dc::ElfFile emptyElf;
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("void sret_fn(int32_t * sret") != std::string::npos);
+        // Body keeps pointer-deref semantics through the sret name; no
+        // value-returning `return a0`/`return sret` survives the flip.
+        CHECK(out.find("*sret = 1;") != std::string::npos);
+        CHECK(out.find("return sret") == std::string::npos);
+        CHECK(out.find("return a0") == std::string::npos);
+    }
+    // Negative: pointer arg mutated before return (retp shape) — the
+    // returned pointer is not the incoming value.
+    {
+        auto fn = oneBlock("adv_fn", {
+            Stmt::makeStore(Expr::makeReg(rv::A0), Expr::makeImm(0), 1),
+            Stmt::makeAssign(rv::A0,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                              Expr::makeImm(1))),
+        }, Expr::makeReg(rv::A0));
+        const Signature sig = analyzeSignature(fn);
+        const auto types = inferRegTypes(fn);
+        CHECK(!detectSretReturn(fn, sig, &types));
+    }
+    // Negative: returns *p (a load), not the pointer.
+    {
+        auto fn = oneBlock("ld_fn", {
+            Stmt::makeStore(Expr::makeReg(rv::A0), Expr::makeImm(7), 4),
+        }, Expr::makeLoad(Expr::makeReg(rv::A0), 4, true));
+        const Signature sig = analyzeSignature(fn);
+        const auto types = inferRegTypes(fn);
+        CHECK(!detectSretReturn(fn, sig, &types));
+    }
+    // Negative: store through a0 but returns a different register.
+    {
+        auto fn = oneBlock("oth_fn", {
+            Stmt::makeStore(Expr::makeReg(rv::A0), Expr::makeImm(1), 4),
+        }, Expr::makeReg(rv::A1));
+        const Signature sig = analyzeSignature(fn);
+        const auto types = inferRegTypes(fn);
+        CHECK(!detectSretReturn(fn, sig, &types));
+    }
+    // Negative: returns a0 but never stores through it.
+    {
+        auto fn = oneBlock("nop_fn", {}, Expr::makeReg(rv::A0));
+        const Signature sig = analyzeSignature(fn);
+        const auto types = inferRegTypes(fn);
+        CHECK(!detectSretReturn(fn, sig, &types));
+    }
+}
+
+void testVarArgsDetection() {
+    // Variadic prologue: a0..a3 spilled to consecutive sp slots (the
+    // register save area) plus a va_list-style walk through a computed
+    // frame address -> `...` in the prototype.
+    using namespace dc;
+    const auto vaFn = [&](int saves, bool walk) {
+        Function fn;
+        fn.name = "va_fn";
+        fn.address = 0x1000;
+        fn.blocks.push_back(BasicBlock{});
+        fn.blocks[0].id = 0;
+        fn.blocks[0].start = 0x1000;
+        std::vector<Stmt> stmts;
+        for (int i = 0; i < saves; ++i) {
+            stmts.push_back(Stmt::makeStore(
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::SP),
+                              Expr::makeImm(4 * i)),
+                Expr::makeReg(rv::A0 + static_cast<uint32_t>(i)), 4));
+        }
+        if (walk) {
+            // gp = *(sp) — a va_list field load (memory-derived offset);
+            // rsa = sp + 32; v = *(rsa + gp) — computed frame address.
+            stmts.push_back(Stmt::makeAssign(rv::T2,
+                Expr::makeLoad(Expr::makeReg(rv::SP), 4, true)));
+            stmts.push_back(Stmt::makeAssign(rv::T0,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::SP),
+                              Expr::makeImm(32))));
+            stmts.push_back(Stmt::makeAssign(rv::T1,
+                Expr::makeLoad(
+                    Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                                  Expr::makeReg(rv::T2)),
+                    4, true)));
+        }
+        fn.blocks[0].end = 0x1000 + 4 * static_cast<uint32_t>(stmts.size() + 1);
+        fn.blocks[0].stmts = std::move(stmts);
+        fn.blocks[0].term.kind = TermKind::Return;
+        fn.blocks[0].term.retVal = Expr::makeReg(rv::A0);
+        return fn;
+    };
+
+    {
+        auto fn = vaFn(4, true);
+        const Signature sig = analyzeSignature(fn);
+        CHECK(sig.variadic);
+        dc::ElfFile emptyElf;
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("...") != std::string::npos);
+    }
+    // Save area without a va_list walk: not variadic.
+    {
+        auto fn = vaFn(8, false);
+        CHECK(!analyzeSignature(fn).variadic);
+    }
+    // Walk without a save run (only 2 spills): not variadic.
+    {
+        auto fn = vaFn(2, true);
+        CHECK(!analyzeSignature(fn).variadic);
+    }
+    // Non-consecutive spill offsets: not a register save area.
+    {
+        Function fn;
+        fn.name = "va_fn";
+        fn.address = 0x1000;
+        fn.blocks.push_back(BasicBlock{});
+        fn.blocks[0].id = 0;
+        fn.blocks[0].start = 0x1000;
+        fn.blocks[0].end = 0x1010;
+        for (int i = 0; i < 4; ++i) {
+            fn.blocks[0].stmts.push_back(Stmt::makeStore(
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::SP),
+                              Expr::makeImm(16 * i)),
+                Expr::makeReg(rv::A0 + static_cast<uint32_t>(i)), 4));
+        }
+        fn.blocks[0].term.kind = TermKind::Return;
+        fn.blocks[0].term.retVal = Expr::makeReg(rv::A0);
+        CHECK(!analyzeSignature(fn).variadic);
+    }
+}
+
+void testSwitchEnumRecovery() {
+    using namespace dc;
+    ElfFile emptyElf;
+    const auto retBlock = [](int id, uint32_t start, int64_t val) {
+        BasicBlock b;
+        b.id = id; b.start = start; b.end = start + 8;
+        b.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeImm(val)));
+        b.term.kind = TermKind::Return;
+        return b;
+    };
+    const auto mkFn = [&](const char* name,
+                          std::vector<std::pair<int64_t, uint32_t>> cases,
+                          uint32_t defAddr) {
+        Function fn;
+        fn.name = name; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock d;
+        d.id = 0; d.start = 0x1000; d.end = 0x1008;
+        d.term.kind = TermKind::IndirectJump;
+        d.term.isSwitch = true;
+        d.term.switchIndex = Expr::makeReg(rv::A0);
+        d.term.switchCases = cases;
+        d.term.switchDefault = defAddr;
+        fn.blocks.push_back(d);
+        int id = 1;
+        for (const auto& [v, addr] : cases) {
+            fn.blocks.push_back(retBlock(id++, addr, v * 10 + 10));
+            d.succ.push_back(id - 1);
+        }
+        fn.blocks.push_back(retBlock(id, defAddr, -1));
+        d.succ.push_back(id);
+        fn.blocks[0] = d;
+        return fn;
+    };
+
+    // Dense 0..4 switch: qualifies — enum decl plus enumerator case labels
+    // on both the structured and the flat (--no-structure) paths.
+    {
+        Function fn = mkFn("sw", {{0, 0x1010}, {1, 0x1020}, {2, 0x1030},
+                                  {3, 0x1040}, {4, 0x1050}}, 0x1060);
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("enum E_sw_0 {") != std::string::npos);
+        CHECK(out.find("E_sw_0_0 = 0") != std::string::npos);
+        CHECK(out.find("case E_sw_0_3:") != std::string::npos);
+        CHECK(out.find("case E_sw_0_4:") != std::string::npos);
+        CHECK(out.find("case 3:") == std::string::npos);
+        CHECK(out.find("default:") != std::string::npos);
+        const std::string flat = emitFunction(fn, emptyElf, false);
+        CHECK(flat.find("enum E_sw_0 {") != std::string::npos);
+        CHECK(flat.find("case E_sw_0_3:") != std::string::npos);
+    }
+
+    // A gap in the range still qualifies: the skipped value gets no
+    // enumerator and the member after it carries an explicit `= value`.
+    {
+        Function fn = mkFn("swg", {{0, 0x1010}, {1, 0x1020}, {2, 0x1030},
+                                   {3, 0x1040}, {5, 0x1050}}, 0x1060);
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("enum E_swg_0 {") != std::string::npos);
+        CHECK(out.find("E_swg_0_5 = 5") != std::string::npos);
+        CHECK(out.find("E_swg_0_4") == std::string::npos);
+        CHECK(out.find("case E_swg_0_5:") != std::string::npos);
+    }
+
+    // Four cases is below the admission floor: labels stay bare integers.
+    {
+        Function fn = mkFn("sw4", {{0, 0x1010}, {1, 0x1020}, {2, 0x1030},
+                                   {3, 0x1040}}, 0x1050);
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("enum E_sw4_0") == std::string::npos);
+        CHECK(out.find("case 3:") != std::string::npos);
+    }
+
+    // Sparse/out-of-range values (span > 32) stay integers too.
+    {
+        Function fn = mkFn("sws", {{0, 0x1010}, {10, 0x1020}, {20, 0x1030},
+                                   {30, 0x1040}, {40, 0x1050}}, 0x1060);
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("enum E_sws_0") == std::string::npos);
+        CHECK(out.find("case 40:") != std::string::npos);
+    }
+}
+
+}  // namespace
+
+void testEmitAuditFixes() {
+    // Emitter audit regressions: FP operand parenthesization, valid and
+    // bit-exact FP immediates, composite pointer arithmetic, ptr+ptr
+    // integer results, and the ecall ABI emission.
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    const auto mkFn = [](std::vector<Stmt> stmts, ExprPtr ret) {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1000 + 4 * static_cast<uint32_t>(stmts.size() + 1);
+        b.stmts = std::move(stmts);
+        b.term.kind = TermKind::Return;
+        b.term.retVal = std::move(ret);
+        fn.blocks.push_back(std::move(b));
+        return fn;
+    };
+
+    // ecall: the IR defs a0 as the syscall result — emission must assign
+    // it explicitly instead of leaving a bare `/* ecall */;` comment that
+    // silently preserved the stale value.
+    {
+        auto fn = mkFn({Stmt::makeSyscall(0)}, Expr::makeReg(rv::A0));
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("dc_ecall(") != std::string::npos);
+        CHECK(out.find("a0 = dc_ecall((int32_t)(intptr_t)(a0)") !=
+              std::string::npos);
+    }
+
+    // FP immediates: integral floats need a decimal point (`5f` is not a
+    // valid C literal), -0.0 keeps its sign, NaN keeps sign+payload via
+    // the bit-exact dc_u32f helper, doubles get ".0" not "f".
+    {
+        auto fn = mkFn({
+            Stmt::makeAssign(rv::fpRegAt(0),
+                Expr::makeFImm(dc::fp::doubleToBits(5.0, 4), 4)),
+            Stmt::makeAssign(rv::fpRegAt(1),
+                Expr::makeFImm(dc::fp::doubleToBits(-0.0, 4), 4)),
+            Stmt::makeAssign(rv::fpRegAt(2),
+                Expr::makeFImm(0x7fc00001, 4)),
+            Stmt::makeAssign(rv::fpRegAt(3),
+                Expr::makeBin(BinOp::FAddS, Expr::makeReg(rv::fpRegAt(0)),
+                              Expr::makeReg(rv::fpRegAt(1)))),
+            Stmt::makeAssign(rv::fpRegAt(4),
+                Expr::makeBin(BinOp::FAddS, Expr::makeReg(rv::fpRegAt(3)),
+                              Expr::makeReg(rv::fpRegAt(2)))),
+            Stmt::makeAssign(rv::fpRegAt(5),
+                Expr::makeFImm(dc::fp::doubleToBits(5.0, 8), 8)),
+            Stmt::makeAssign(rv::fpRegAt(6),
+                Expr::makeBin(BinOp::FAddD, Expr::makeReg(rv::fpRegAt(5)),
+                              Expr::makeReg(rv::fpRegAt(4)))),
+        }, Expr::makeReg(rv::fpRegAt(6)));
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("5.0f") != std::string::npos);
+        CHECK(out.find("-0.0f") != std::string::npos);
+        CHECK(out.find("dc_u32f(0x7fc00001u)") != std::string::npos);
+        CHECK(out.find(" = 5.0;") != std::string::npos);
+    }
+
+    // A Select operand inside a double-precision FP op must be
+    // parenthesized: `(c ? x : y) + z`, not `c ? x : y + z` (the `?:`
+    // would swallow the `+`).
+    {
+        auto sel = Expr::makeSelect(Expr::makeReg(rv::A0),
+            Expr::makeReg(rv::fpRegAt(1)), Expr::makeReg(rv::fpRegAt(2)));
+        auto fn = mkFn({
+            Stmt::makeAssign(rv::fpRegAt(3),
+                Expr::makeBin(BinOp::FAddD, sel,
+                              Expr::makeReg(rv::fpRegAt(4)))),
+        }, Expr::makeReg(rv::fpRegAt(3)));
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("(a0 ? ft1 : ft2) + ft4") != std::string::npos);
+    }
+
+    // Composite pointer arithmetic: `(p + i) + 8` on an int32_t* base is
+    // byte arithmetic — the outer +8 must not be rescaled by C pointer
+    // arithmetic (the old Reg-only gate let it print `... + 8`, i.e. +32
+    // bytes).
+    {
+        auto fn = mkFn({
+            Stmt::makeAssign(rv::A2,
+                Expr::makeBin(BinOp::Add,
+                    Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                                  Expr::makeReg(rv::A1)),
+                    Expr::makeImm(8))),
+        }, Expr::makeReg(rv::A2));
+        // a0 is an int32_t* parameter via a signature override.
+        TypeOverrides ovr;
+        ovr[0x1000].hasParams = true;
+        ovr[0x1000].params = {"int32_t *", "int32_t"};
+        const std::string out =
+            emitFunction(fn, emptyElf, true, nullptr, nullptr, &ovr);
+        // The +8 must apply to the intptr_t byte address, not scale by
+        // the int32_t element size: `(intptr_t)(<ptr expr>) + 8`.
+        CHECK(out.find("(intptr_t)a1) + 8") != std::string::npos);
+        CHECK(out.find("((intptr_t)a0 + (intptr_t)a1)") != std::string::npos);
+    }
+
+    // `cond ? p : 0` + k on a wide pointer: exprPtrType must recover the
+    // pointer arm's element size — otherwise the select prints pointer-
+    // typed and C rescales k by the element size (4x miscompile).
+    {
+        auto fn = mkFn({
+            Stmt::makeAssign(rv::A2,
+                Expr::makeBin(BinOp::Add,
+                    Expr::makeSelect(Expr::makeReg(rv::A1),
+                                     Expr::makeReg(rv::A0),
+                                     Expr::makeImm(0)),
+                    Expr::makeImm(8))),
+        }, Expr::makeReg(rv::A2));
+        TypeOverrides ovr;
+        ovr[0x1000].hasParams = true;
+        ovr[0x1000].params = {"int32_t *", "int32_t"};
+        const std::string out =
+            emitFunction(fn, emptyElf, true, nullptr, nullptr, &ovr);
+        CHECK(out.find("(intptr_t)(a1 ? a0 : 0) + 8") != std::string::npos);
+    }
+
+    // ptr + ptr is machine integer arithmetic: the result prints through
+    // intptr_t with no pointer cast, and a scalar destination needs no
+    // further wrapping.
+    {
+        auto fn = mkFn({
+            Stmt::makeAssign(rv::T0,
+                Expr::makeLoad(Expr::makeReg(rv::A0), 1, true)),
+            Stmt::makeAssign(rv::T1,
+                Expr::makeLoad(Expr::makeReg(rv::A1), 1, true)),
+            Stmt::makeAssign(rv::A2,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                              Expr::makeReg(rv::A1))),
+        }, Expr::makeReg(rv::A2));
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("((intptr_t)a0 + (intptr_t)a1)") != std::string::npos);
+        CHECK(out.find("(uint8_t *)((intptr_t)a0") == std::string::npos);
+    }
+}
+
+void testFpAbi() {
+    using namespace dc;
+    ElfFile emptyElf;
+
+    // FP argument registers are tracked independently of a0..a7: two fa
+    // setups before a call give fpArgCount=2 while argCount stays 0, and a
+    // later fa0 read marks the call's FP result live.
+    {
+        Function caller;
+        caller.name = "caller"; caller.address = 0x1000; caller.entry = 0;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x100c;
+        b.stmts.push_back(Stmt::makeAssign(rv::fpArgRegAt(0),
+            Expr::makeFImm(0x3ff0000000000000ULL, 8)));
+        b.stmts.push_back(Stmt::makeAssign(rv::fpArgRegAt(1),
+            Expr::makeFImm(0x4000000000000000ULL, 8)));
+        std::vector<ExprPtr> args;
+        for (uint32_t r = rv::A0; r <= rv::A7; ++r)
+            args.push_back(Expr::makeReg(r));
+        b.stmts.push_back(Stmt::makeCall(Expr::makeImm(0x9000), args));
+        // fa0 (the call result) feeds a later FP op.
+        b.stmts.push_back(Stmt::makeAssign(rv::fpRegAt(2),
+            Expr::makeBin(BinOp::FAddD, Expr::makeReg(rv::FA0),
+                          Expr::makeReg(rv::fpArgRegAt(0)))));
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeReg(rv::A0);
+        caller.blocks = {b};
+        prepareCalls(caller, emptyElf);
+        const auto& c = caller.blocks[0].stmts[2];
+        CHECK(c.fpArgCount == 2);
+        CHECK(c.fpResultUsed);
+        CHECK(c.argCount == 0);
+
+        const std::string out = emitFunction(caller, emptyElf);
+        CHECK(out.find("fa0") != std::string::npos);
+        CHECK(out.find("fa1") != std::string::npos);
+    }
+
+    // A function computing into fa0 and returning bare is FP-returning:
+    // fa0/fa1 are live-in params, fpReturn is set, and emission spells the
+    // result register fa0.
+    {
+        Function f;
+        f.name = "dadd"; f.address = 0x2000; f.entry = 0;
+        BasicBlock b;
+        b.id = 0; b.start = 0x2000; b.end = 0x2008;
+        b.stmts.push_back(Stmt::makeAssign(rv::fpRegAt(2),
+            Expr::makeBin(BinOp::FAddD, Expr::makeReg(rv::FA0),
+                          Expr::makeReg(rv::fpArgRegAt(1)))));
+        b.stmts.push_back(Stmt::makeAssign(rv::FA0,
+                                           Expr::makeReg(rv::fpRegAt(2))));
+        b.term.kind = TermKind::Return;
+        f.blocks = {b};
+        simplifyFunction(f);
+        const auto sig = analyzeSignature(f);
+        CHECK(sig.fpReturn);
+        CHECK(sig.returnsValue);
+        bool fa0p = false, fa1p = false;
+        for (uint32_t p : sig.params) {
+            if (p == rv::FA0) fa0p = true;
+            if (p == rv::fpArgRegAt(1)) fa1p = true;
+        }
+        CHECK(fa0p);
+        CHECK(fa1p);
+        const std::string out = emitFunction(f, emptyElf);
+        CHECK(out.find("double") != std::string::npos);
+        CHECK(out.find("fa0") != std::string::npos);
+    }
+
+    // Mixed signature: a0 (integer) and fa0 (FP) are independent sequences —
+    // both appear in params while fpReturn stays false for an a0 result.
+    {
+        Function f;
+        f.name = "mix"; f.address = 0x3000; f.entry = 0;
+        BasicBlock b;
+        b.id = 0; b.start = 0x3000; b.end = 0x3010;
+        b.stmts.push_back(Stmt::makeAssign(rv::A1,
+            Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeImm(1))));
+        b.stmts.push_back(Stmt::makeAssign(rv::fpRegAt(2),
+            Expr::makeBin(BinOp::FAddD, Expr::makeReg(rv::FA0),
+                          Expr::makeFImm(0x3ff0000000000000ULL, 8))));
+        // Keep the FP value live so fa0 stays a parameter.
+        b.stmts.push_back(Stmt::makeStore(Expr::makeImm(0x8000),
+            Expr::makeReg(rv::fpRegAt(2)), 8, 8));
+        b.stmts.push_back(Stmt::makeAssign(rv::A0,
+                                           Expr::makeReg(rv::A1)));
+        b.term.kind = TermKind::Return;
+        f.blocks = {b};
+        simplifyFunction(f);
+        const auto sig = analyzeSignature(f);
+        CHECK(!sig.fpReturn);
+        bool a0p = false, fa0p = false;
+        for (uint32_t p : sig.params) {
+            if (p == rv::A0) a0p = true;
+            if (p == rv::FA0) fa0p = true;
+        }
+        CHECK(a0p);
+        CHECK(fa0p);
+    }
+
+    // A tail call records the FP argument count on the terminator.
+    {
+        Function t;
+        t.name = "t"; t.address = 0x4000; t.entry = 0;
+        BasicBlock b;
+        b.id = 0; b.start = 0x4000; b.end = 0x4008;
+        b.stmts.push_back(Stmt::makeAssign(rv::fpArgRegAt(0),
+            Expr::makeFImm(0x3ff0000000000000ULL, 8)));
+        b.term.kind = TermKind::TailCall;
+        b.term.target = 0x9000;
+        t.blocks = {b};
+        annotateCallArgs(t);
+        CHECK(b.term.fpArgCount == 1 || t.blocks[0].term.fpArgCount == 1);
+    }
+}
+
+// End-to-end FP ABI coverage: a hand-built RV32D ELF exercises FP-only and
+// mixed int+FP signatures, FP returns through fa0, and FP call arguments —
+// plus a foldConstCalls regression where an FP-result call must not be
+// erased as a dead a0 call.
+void testFpCallSignatures() {
+    using namespace dc;
+
+    // ---- IR-level regression: foldConstCalls must not erase an FP-result
+    // call. The caller's retVal reads fa0 (the call result); the a0 result
+    // is dead, so the dead-call path applies — but the callee's implicit
+    // fa0 write is not in dsts, so without the FP guard the call would be
+    // dropped and fa0's pre-call constant would leak into the result.
+    {
+        ElfFile emptyElf;
+        Function callee;
+        callee.name = "dadd"; callee.address = 0x2000; callee.entry = 0;
+        BasicBlock cb;
+        cb.id = 0; cb.start = 0x2000; cb.end = 0x2008;
+        cb.term.kind = TermKind::Return;
+        cb.term.retVal = Expr::makeBin(
+            BinOp::FAddD, Expr::makeReg(rv::FA0),
+            Expr::makeReg(rv::fpArgRegAt(1)));
+        callee.blocks = {cb};
+
+        Function caller;
+        caller.name = "caller2"; caller.address = 0x1000; caller.entry = 0;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1010;
+        b.stmts.push_back(Stmt::makeAssign(rv::FA0,
+            Expr::makeFImm(0x3ff0000000000000ULL, 8)));  // 1.0
+        b.stmts.push_back(Stmt::makeAssign(rv::fpArgRegAt(1),
+            Expr::makeFImm(0x4000000000000000ULL, 8)));  // 2.0
+        std::vector<ExprPtr> noArgs;
+        b.stmts.push_back(Stmt::makeCall(Expr::makeImm(0x2000), noArgs));
+        b.term.kind = TermKind::Return;
+        // `a0 = fmv.x.w fa0; return a0` folded: the return value reads the
+        // FP call result register, not a0.
+        b.term.retVal = Expr::makeUn(UnOp::FMvXW, Expr::makeReg(rv::FA0));
+        caller.blocks = {b};
+        prepareCalls(caller, emptyElf);
+        CHECK(caller.blocks[0].stmts[2].fpResultUsed);
+        CHECK(!caller.blocks[0].stmts[2].resultUsed);
+
+        std::vector<Function> fns{caller, callee};
+        foldConstCalls(fns);
+        // The call must survive: erasing it would leave fa0 = 1.0.
+        CHECK(fns[0].blocks[0].stmts.size() == 3);
+        CHECK(fns[0].blocks[0].stmts[2].kind == StmtKind::Call);
+        CHECK(fns[0].blocks[0].term.retVal &&
+              fns[0].blocks[0].term.retVal->kind == Expr::Kind::Un);
+    }
+
+    // ---- End-to-end: a minimal RV32D ELF with dadd/mix/caller/caller2.
+    // Encodings mirror a GCC-style output: fa0/fa1 args, fcvt.d.w setups,
+    // jal calls, fmv.x.w result extraction.
+    const auto R = [](uint32_t f7, uint32_t rs2, uint32_t rs1, uint32_t f3,
+                      uint32_t rd, uint32_t op) {
+        return (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) |
+               (rd << 7) | op;
+    };
+    const auto I = [](uint32_t imm12, uint32_t rs1, uint32_t f3, uint32_t rd,
+                      uint32_t op) {
+        return ((imm12 & 0xfffu) << 20) | (rs1 << 15) | (f3 << 12) |
+               (rd << 7) | op;
+    };
+    const auto J = [](uint32_t rd, int32_t imm) {
+        const uint32_t u = static_cast<uint32_t>(imm) & 0x1fffffu;
+        return (((u >> 20) & 1) << 31) | (((u >> 1) & 0x3ff) << 21) |
+               (((u >> 11) & 1) << 20) | (((u >> 12) & 0xff) << 12) |
+               (rd << 7) | 0x6fu;
+    };
+    constexpr uint32_t kRet = 0x00008067u;  // jalr zero, 0(ra)
+    constexpr uint32_t kDadd = 0x1000, kMix = 0x1008;
+    constexpr uint32_t kCaller = 0x1014, kCaller2 = 0x1028;
+    const uint32_t text[] = {
+        // dadd: fadd.d fa0, fa0, fa1; ret
+        R(0x01, 11, 10, 0, 10, 0x53), kRet,
+        // mix: fcvt.w.d a2, fa0; add a0, a0, a2; ret  (int a0 + double fa0)
+        R(0x61, 0, 10, 0, 12, 0x53), R(0x00, 12, 10, 0, 10, 0x33), kRet,
+        // caller: a0=7; a1=4; fa0=(double)a1; call mix; ret
+        I(7, 0, 0, 10, 0x13), I(4, 0, 0, 11, 0x13),
+        R(0x69, 0, 11, 0, 10, 0x53),
+        J(1, static_cast<int32_t>(kMix) - static_cast<int32_t>(kCaller + 12)),
+        kRet,
+        // caller2: fa0=1.0; fa1=2.0; call dadd; a0=fmv.x.w fa0; ret
+        I(1, 0, 0, 10, 0x13), R(0x69, 0, 10, 0, 10, 0x53),
+        I(2, 0, 0, 10, 0x13), R(0x69, 0, 10, 0, 11, 0x53),
+        J(1, static_cast<int32_t>(kDadd) - static_cast<int32_t>(kCaller2 + 16)),
+        R(0x70, 0, 10, 0, 10, 0x53), kRet,
+    };
+
+    // ELF: ehdr(52) + pad to .text @ file 0x100, then symtab/strtab/shstrtab.
+    const size_t textOff = 0x100;
+    const size_t textSize = sizeof(text);
+    const size_t symtabOff = (textOff + textSize + 3) & ~size_t(3);
+    const size_t strtabOff = symtabOff + 5 * 16;
+    const char* strtab = "\0dadd\0mix\0caller\0caller2\0";
+    const size_t strtabSize = 25;
+    const char* shstr = "\0.text\0.symtab\0.strtab\0.shstrtab\0";
+    const size_t shstrOff = strtabOff + strtabSize;
+    const size_t shstrSize = 33;
+    const size_t shoff = (shstrOff + shstrSize + 3) & ~size_t(3);
+    const size_t total = shoff + 5 * 40;
+    std::vector<uint8_t> bytes(total, 0);
+    const auto put16 = [&](size_t o, uint16_t v) {
+        bytes[o] = static_cast<uint8_t>(v);
+        bytes[o + 1] = static_cast<uint8_t>(v >> 8);
+    };
+    const auto put32 = [&](size_t o, uint32_t v) {
+        for (int i = 0; i < 4; ++i)
+            bytes[o + i] = static_cast<uint8_t>(v >> (8 * i));
+    };
+    // ELF header: ET_EXEC, EM_RISCV, entry = dadd.
+    bytes[0] = 0x7f; bytes[1] = 'E'; bytes[2] = 'L'; bytes[3] = 'F';
+    bytes[4] = 1; bytes[5] = 1; bytes[6] = 1;
+    put16(16, 2); put16(18, 243); put32(20, 1); put32(24, kDadd);
+    put32(32, static_cast<uint32_t>(shoff));
+    put16(40, 52); put16(46, 40); put16(48, 5); put16(50, 4);
+    for (size_t i = 0; i < textSize; ++i)
+        put32(textOff + i * 4, text[i]);
+    // symtab: null + 4 STT_FUNC symbols.
+    const struct { const char* name; uint32_t value; uint32_t size; } syms[] = {
+        {"dadd", kDadd, 8}, {"mix", kMix, 12},
+        {"caller", kCaller, 20}, {"caller2", kCaller2, 28},
+    };
+    uint32_t nameOff = 1;
+    for (size_t i = 0; i < 4; ++i) {
+        const size_t o = symtabOff + (i + 1) * 16;
+        put32(o + 0, nameOff);
+        put32(o + 4, syms[i].value);
+        put32(o + 8, syms[i].size);
+        bytes[o + 12] = 0x12;  // STB_GLOBAL | STT_FUNC
+        put16(o + 14, 1);
+        nameOff += static_cast<uint32_t>(std::strlen(syms[i].name)) + 1;
+    }
+    for (size_t i = 0; i < strtabSize; ++i)
+        bytes[strtabOff + i] = static_cast<uint8_t>(strtab[i]);
+    for (size_t i = 0; i < shstrSize; ++i)
+        bytes[shstrOff + i] = static_cast<uint8_t>(shstr[i]);
+    const auto putShdr = [&](uint32_t idx, uint32_t name, uint32_t type,
+                             uint32_t flags, uint32_t addr, uint32_t offset,
+                             uint32_t size, uint32_t link, uint32_t entsize) {
+        const size_t o = shoff + idx * 40;
+        put32(o + 0, name); put32(o + 4, type); put32(o + 8, flags);
+        put32(o + 12, addr); put32(o + 16, offset); put32(o + 20, size);
+        put32(o + 24, link); put32(o + 36, entsize);
+    };
+    putShdr(1, 1, 1, 0x6, 0x1000, static_cast<uint32_t>(textOff),
+            static_cast<uint32_t>(textSize), 0, 0);
+    putShdr(2, 7, 2, 0, 0, static_cast<uint32_t>(symtabOff), 80, 3, 16);
+    putShdr(3, 15, 3, 0, 0, static_cast<uint32_t>(strtabOff),
+            static_cast<uint32_t>(strtabSize), 0, 0);
+    putShdr(4, 23, 3, 0, 0, static_cast<uint32_t>(shstrOff),
+            static_cast<uint32_t>(shstrSize), 0, 0);
+
+    const char* path = "dc_test_fp.elf";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    std::string error;
+    auto elf = ElfFile::load(path, error);
+    std::remove(path);
+    CHECK(elf.has_value());
+    if (!elf) {
+        std::cerr << "testFpCallSignatures load failed: " << error << "\n";
+        return;
+    }
+
+    std::vector<Function> fns;
+    for (const ElfSymbol* sym : elf->functions()) {
+        auto fn = buildFunction(*elf, *sym, error);
+        CHECK(fn.has_value());
+        if (!fn) continue;
+        resolveIndirectCallTargets(*fn, *elf);
+        prepareCalls(*fn, *elf);
+        simplifyFunction(*fn);
+        foldConstDataLoads(*fn, *elf, nullptr);
+        recoverFrame(*fn);
+        fns.push_back(std::move(*fn));
+    }
+    CHECK(fns.size() == 4);
+    foldConstCalls(fns);
+    const std::string out = emitProgram(fns, *elf);
+
+    // FP-only signature: both parameters are doubles in ABI order.
+    CHECK(out.find("double dadd(double fa0, double fa1)") != std::string::npos);
+    CHECK(out.find("return (fa0 + fa1);") != std::string::npos);
+    // Mixed signature: integer a0 sequence and FP fa0 sequence stay
+    // independent — a0 is not shifted by the FP argument.
+    CHECK(out.find("int32_t mix(int32_t a0, double fa0)") != std::string::npos);
+    // FP return: the call result is assigned to fa0, and the prototype
+    // reports double.
+    CHECK(out.find("fa0 = dadd(fa0, fa1);") != std::string::npos);
+    CHECK(out.find("int32_t caller2(void)") != std::string::npos);
+}
+
+void testBitfieldRecovery() {
+    // Bitfield recovery: mask/shift idioms on a recovered aggregate field
+    // synthesize C bitfield members (`s->f_0_b3_5`); any plain access to
+    // the same word vetoes the rewrite.
+    dc::ElfFile emptyElf;
+    const auto oneBlock = [](std::vector<dc::Stmt> stmts, dc::ExprPtr retVal) {
+        dc::Function fn;
+        fn.name = "bf";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1008;
+        b.stmts = std::move(stmts);
+        b.term.kind = dc::TermKind::Return;
+        b.term.retVal = std::move(retVal);
+        fn.blocks.push_back(b);
+        return fn;
+    };
+    const auto addr = [](uint32_t base, int64_t off) {
+        return off == 0
+                   ? dc::Expr::makeReg(base)
+                   : dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(base),
+                                        dc::Expr::makeImm(off));
+    };
+    const auto load4 = [](dc::ExprPtr a) {
+        return dc::Expr::makeLoad(std::move(a), 4, true);
+    };
+    using dc::BinOp;
+    using dc::Expr;
+    using dc::Stmt;
+    {   // Extract `(w >> 3) & 7` plus insert `(w & ~0x38) | ((a2 & 7) << 3)`
+        // on the same [3,5] range -> one bitfield member.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(
+                 dc::rv::A0,
+                 Expr::makeBin(
+                     BinOp::And,
+                     Expr::makeBin(BinOp::Shr, load4(addr(dc::rv::A1, 0)),
+                                   Expr::makeImm(3)),
+                     Expr::makeImm(7))),
+             Stmt::makeStore(
+                 addr(dc::rv::A1, 0),
+                 Expr::makeBin(
+                     BinOp::Or,
+                     Expr::makeBin(BinOp::And, load4(addr(dc::rv::A1, 0)),
+                                   Expr::makeImm(-57)),  // ~0x38
+                     Expr::makeBin(
+                         BinOp::Shl,
+                         Expr::makeBin(BinOp::And, Expr::makeReg(dc::rv::A2),
+                                       Expr::makeImm(7)),
+                         Expr::makeImm(3))),
+                 4),
+             // A second, narrower field keeps the aggregate non-uniform so
+             // recoverStructs synthesizes a struct rather than a1[i].
+             Stmt::makeStore(addr(dc::rv::A1, 4), Expr::makeReg(dc::rv::A2), 2),
+             Stmt::makeAssign(dc::rv::A3,
+                              Expr::makeLoad(addr(dc::rv::A1, 4), 2, true))},
+            Expr::makeReg(dc::rv::A0));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("struct __attribute__((packed)) S_a1") !=
+              std::string::npos);
+        CHECK(out.find("f_0_b3_5 : 3;") != std::string::npos);
+        CHECK(out.find("->f_0_b3_5") != std::string::npos);
+        CHECK(out.find("= a2 & 7;") != std::string::npos);
+        // The neighboring byte field is untouched.
+        CHECK(out.find("f_4") != std::string::npos);
+    }
+    {   // Two disjoint ranges plus the `(v << n) & maskAtN` insert variant.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(
+                 dc::rv::A0,
+                 Expr::makeBin(BinOp::Add,
+                               Expr::makeBin(BinOp::And, load4(addr(dc::rv::A1, 0)),
+                                             Expr::makeImm(15)),
+                               Expr::makeBin(
+                                   BinOp::And,
+                                   Expr::makeBin(BinOp::Shr,
+                                                 load4(addr(dc::rv::A1, 0)),
+                                                 Expr::makeImm(8)),
+                                   Expr::makeImm(15)))),
+             Stmt::makeStore(
+                 addr(dc::rv::A1, 0),
+                 Expr::makeBin(
+                     BinOp::Or,
+                     Expr::makeBin(BinOp::And, load4(addr(dc::rv::A1, 0)),
+                                   Expr::makeImm(static_cast<int64_t>(
+                                       0xFFFFF0FFu))),  // ~0xF00
+                     Expr::makeBin(
+                         BinOp::And,
+                         Expr::makeBin(BinOp::Shl,
+                                       Expr::makeReg(dc::rv::A2),
+                                       Expr::makeImm(8)),
+                         Expr::makeImm(0xF00))),
+                 4),
+             Stmt::makeStore(addr(dc::rv::A1, 4), Expr::makeReg(dc::rv::A2), 2),
+             Stmt::makeAssign(dc::rv::A3,
+                              Expr::makeLoad(addr(dc::rv::A1, 4), 2, true))},
+            Expr::makeReg(dc::rv::A0));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("f_0_b0_3 : 4;") != std::string::npos);
+        CHECK(out.find("f_0_b8_11 : 4;") != std::string::npos);
+        // The unnamed gap between the two members is spelled out.
+        CHECK(out.find("uint32_t : 4;") != std::string::npos);
+        CHECK(out.find("->f_0_b0_3") != std::string::npos);
+        CHECK(out.find("->f_0_b8_11") != std::string::npos);
+        CHECK(out.find("= a2 & 15;") != std::string::npos);
+    }
+    {   // A plain whole-word access vetoes bitfield synthesis for the
+        // offset: the byte field stays and no member is declared.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(
+                 dc::rv::A0,
+                 Expr::makeBin(
+                     BinOp::And,
+                     Expr::makeBin(BinOp::Shr, load4(addr(dc::rv::A1, 0)),
+                                   Expr::makeImm(3)),
+                     Expr::makeImm(7))),
+             Stmt::makeAssign(dc::rv::A3, load4(addr(dc::rv::A1, 0))),
+             Stmt::makeStore(addr(dc::rv::A1, 4), Expr::makeReg(dc::rv::A2), 2),
+             Stmt::makeAssign(dc::rv::A4,
+                              Expr::makeLoad(addr(dc::rv::A1, 4), 2, true))},
+            Expr::makeReg(dc::rv::A0));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("_b3_5") == std::string::npos);
+        CHECK(out.find("int32_t f_0;") != std::string::npos);
+    }
+}
+
+void testDwarfBitfieldEmit() {
+    // DWARF-declared bitfield members (DwarfMember.bitOffset/bitSize ->
+    // StructMemberOverride): the packed decl prints `type name : N;` with
+    // unnamed `:k` fillers for gaps, extract/insert idioms print the real
+    // member names, and `&s.bitfield` is never produced.
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    const auto oneBlock = [](std::vector<dc::Stmt> stmts, dc::ExprPtr retVal) {
+        dc::Function fn;
+        fn.name = "bf";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1008;
+        b.stmts = std::move(stmts);
+        b.term.kind = dc::TermKind::Return;
+        b.term.retVal = std::move(retVal);
+        fn.blocks.push_back(b);
+        return fn;
+    };
+    const auto load4 = [](dc::ExprPtr a) {
+        return dc::Expr::makeLoad(std::move(a), 4, true);
+    };
+    using dc::BinOp;
+    using dc::Expr;
+    using dc::Stmt;
+    {   // Frame-slot aggregate local: DWARF bitfields a:1@bit0, b:3@bits1-3
+        // and c:4@bits32-35 inside `struct bf`; `tail` is a plain byte
+        // member. The extract `(w >> 1) & 7` prints `p.b`; taking the
+        // address of bitfield member c's floor byte must not print `&p.c`.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(
+                 dc::rv::A0,
+                 Expr::makeBin(
+                     BinOp::And,
+                     Expr::makeBin(BinOp::Shr,
+                                   load4(Expr::makeBin(
+                                       BinOp::Sub, Expr::makeReg(dc::rv::S0),
+                                       Expr::makeImm(16))),
+                                   Expr::makeImm(1)),
+                     Expr::makeImm(7)))},
+            // s0 - 12 == fbreg+4, the floor byte of bitfield c.
+            Expr::makeBin(BinOp::Sub, Expr::makeReg(dc::rv::S0),
+                          Expr::makeImm(12)));
+        FnFrameSlots fs;
+        FrameSlot p{-16, "p", "struct bf", 12, false, "bf", {}};
+        p.structMembers = {
+            {"a", 0, 4, "uint32_t", 0, 1},
+            {"b", 0, 4, "uint32_t", 1, 3},
+            {"c", 4, 4, "uint32_t", 32, 4},
+            {"tail", 8, 4, "int32_t", -1, 0},
+        };
+        p.structSize = 12;
+        fs[0x1000] = {p};
+        const std::string out = emitFunction(
+            fn, emptyElf, true, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, &fs);
+        CHECK(out.find("uint32_t a : 1;") != std::string::npos);
+        CHECK(out.find("uint32_t b : 3;") != std::string::npos);
+        CHECK(out.find("uint32_t c : 4;") != std::string::npos);
+        CHECK(out.find("int32_t tail;") != std::string::npos);
+        CHECK(out.find("p.b") != std::string::npos);
+        // `&p.c` is illegal C; the address keeps raw s0-offset form.
+        CHECK(out.find("p.c") == std::string::npos);
+        CHECK(out.find("&p.c") == std::string::npos);
+    }
+    {   // Param struct override: mask/shift idioms on `a1` resolve to the
+        // DWARF member names (`->b`) instead of synthesized `f_bLo_Hi`.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(
+                 dc::rv::A0,
+                 Expr::makeBin(
+                     BinOp::And,
+                     Expr::makeBin(BinOp::Shr,
+                                   load4(Expr::makeBin(
+                                       BinOp::Add, Expr::makeReg(dc::rv::A1),
+                                       Expr::makeImm(0))),
+                                   Expr::makeImm(1)),
+                     Expr::makeImm(7))),
+             Stmt::makeStore(
+                 Expr::makeBin(BinOp::Add, Expr::makeReg(dc::rv::A1),
+                               Expr::makeImm(0)),
+                 Expr::makeBin(
+                     BinOp::Or,
+                     Expr::makeBin(BinOp::And,
+                                   load4(Expr::makeBin(
+                                       BinOp::Add, Expr::makeReg(dc::rv::A1),
+                                       Expr::makeImm(0))),
+                                   Expr::makeImm(-15)),  // ~0xe
+                     Expr::makeBin(
+                         BinOp::Shl,
+                         Expr::makeBin(BinOp::And, Expr::makeReg(dc::rv::A2),
+                                       Expr::makeImm(7)),
+                         Expr::makeImm(1))),
+                 4),
+             // A second, byte-granular field keeps the aggregate a struct.
+             Stmt::makeStore(
+                 Expr::makeBin(BinOp::Add, Expr::makeReg(dc::rv::A1),
+                               Expr::makeImm(4)),
+                 Expr::makeReg(dc::rv::A2), 2),
+             Stmt::makeAssign(dc::rv::A3,
+                              load4(Expr::makeBin(
+                                  BinOp::Add, Expr::makeReg(dc::rv::A1),
+                                  Expr::makeImm(4))))},
+            Expr::makeReg(dc::rv::A0));
+        StructOverrides so;
+        StructOverride bf;
+        bf.name = "bf";
+        bf.members = {
+            {"a", 0, 4, "uint32_t", 0, 1},
+            {"b", 0, 4, "uint32_t", 1, 3},
+            {"tail", 4, 2, "int16_t", -1, 0},
+        };
+        so[0x1000][dc::rv::A1] = bf;
+        const std::string out = emitFunction(
+            fn, emptyElf, true, nullptr, nullptr, nullptr, nullptr, &so,
+            nullptr, nullptr);
+        CHECK(out.find("uint32_t a : 1;") != std::string::npos);
+        CHECK(out.find("uint32_t b : 3;") != std::string::npos);
+        CHECK(out.find("->b") != std::string::npos);
+        CHECK(out.find("_b1_3") == std::string::npos);
+        CHECK(out.find("= a2 & 7;") != std::string::npos);
+    }
+}
+
+void testBitfieldExtended() {
+    // Extended bitfield recovery: qualified load temps (a register defined
+    // once by a container load, used both as an extract and as a plain
+    // value), non-Or insert combiners (+ and ^), provably-fitting or
+    // top-anchored unmasked inserts, and sign-extended (sar) extracts.
+    dc::ElfFile emptyElf;
+    const auto oneBlock = [](std::vector<dc::Stmt> stmts, dc::ExprPtr retVal) {
+        dc::Function fn;
+        fn.name = "bfx";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1008;
+        b.stmts = std::move(stmts);
+        b.term.kind = dc::TermKind::Return;
+        b.term.retVal = std::move(retVal);
+        fn.blocks.push_back(b);
+        return fn;
+    };
+    const auto addr = [](uint32_t base, int64_t off) {
+        return off == 0
+                   ? dc::Expr::makeReg(base)
+                   : dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(base),
+                                        dc::Expr::makeImm(off));
+    };
+    const auto load4 = [](dc::ExprPtr a) {
+        return dc::Expr::makeLoad(std::move(a), 4, true);
+    };
+    using dc::BinOp;
+    using dc::Expr;
+    using dc::Stmt;
+    const auto secondField = [&]() {
+        // A neighboring byte field keeps the aggregate a struct (and gives
+        // recoverStructs the two fields it needs).
+        return std::vector<Stmt>{
+            Stmt::makeStore(addr(dc::rv::A1, 4), Expr::makeReg(dc::rv::A2), 2),
+            Stmt::makeAssign(dc::rv::A4,
+                             Expr::makeLoad(addr(dc::rv::A1, 4), 2, true))};
+    };
+    {   // Multi-use load temp: t0 = lw(a1) feeds both the extract
+        // `(t0 >> 3) & 7` and a plain `a3 = t0`. The temp's defining load
+        // is excused from the plain-access veto; the extract prints the
+        // bitfield member while plain uses keep the register.
+        std::vector<Stmt> stmts{
+            Stmt::makeAssign(dc::rv::T0, load4(addr(dc::rv::A1, 0))),
+            Stmt::makeAssign(
+                dc::rv::A0,
+                Expr::makeBin(BinOp::And,
+                              Expr::makeBin(BinOp::Shr,
+                                            Expr::makeReg(dc::rv::T0),
+                                            Expr::makeImm(3)),
+                              Expr::makeImm(7))),
+            Stmt::makeAssign(dc::rv::A3, Expr::makeReg(dc::rv::T0))};
+        auto extra = secondField();
+        stmts.insert(stmts.end(), extra.begin(), extra.end());
+        auto fn = oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("f_0_b3_5 : 3;") != std::string::npos);
+        CHECK(out.find("->f_0_b3_5") != std::string::npos);
+        // The raw extract form must not survive anywhere.
+        CHECK(out.find(">> 3) & 7") == std::string::npos);
+    }
+    {   // Unsafe temp: a store between the load and the extract use means
+        // the member re-read could observe different memory — the temp is
+        // rejected, the extract stays raw, and the plain load vetoes the
+        // whole offset back to the byte field.
+        std::vector<Stmt> stmts{
+            Stmt::makeAssign(dc::rv::T0, load4(addr(dc::rv::A1, 0))),
+            Stmt::makeStore(addr(dc::rv::A1, 8), Expr::makeReg(dc::rv::A2),
+                            4),
+            Stmt::makeAssign(
+                dc::rv::A0,
+                Expr::makeBin(BinOp::And,
+                              Expr::makeBin(BinOp::Shr,
+                                            Expr::makeReg(dc::rv::T0),
+                                            Expr::makeImm(3)),
+                              Expr::makeImm(7)))};
+        auto extra = secondField();
+        stmts.insert(stmts.end(), extra.begin(), extra.end());
+        auto fn = oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("_b3_5") == std::string::npos);
+        CHECK(out.find("int32_t f_0;") != std::string::npos);
+    }
+    {   // `+` combiner: disjoint preserve/insert bits make it identical
+        // to `|`.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(
+                 dc::rv::A0,
+                 Expr::makeBin(
+                     BinOp::And,
+                     Expr::makeBin(BinOp::Shr, load4(addr(dc::rv::A1, 0)),
+                                   Expr::makeImm(3)),
+                     Expr::makeImm(7))),
+             Stmt::makeStore(
+                 addr(dc::rv::A1, 0),
+                 Expr::makeBin(
+                     BinOp::Add,
+                     Expr::makeBin(BinOp::And, load4(addr(dc::rv::A1, 0)),
+                                   Expr::makeImm(-57)),  // ~0x38
+                     Expr::makeBin(BinOp::Shl,
+                                   Expr::makeBin(BinOp::And,
+                                                 Expr::makeReg(dc::rv::A2),
+                                                 Expr::makeImm(7)),
+                                   Expr::makeImm(3))),
+                 4)},
+            Expr::makeReg(dc::rv::A0));
+        auto extra = secondField();
+        for (auto& s : extra) fn.blocks[0].stmts.push_back(std::move(s));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("f_0_b3_5 : 3;") != std::string::npos);
+        CHECK(out.find("->f_0_b3_5 = a2 & 7;") != std::string::npos);
+    }
+    {   // `^` combiner: same disjointness argument.
+        auto fn = oneBlock(
+            {Stmt::makeStore(
+                 addr(dc::rv::A1, 0),
+                 Expr::makeBin(
+                     BinOp::Xor,
+                     Expr::makeBin(BinOp::And, load4(addr(dc::rv::A1, 0)),
+                                   Expr::makeImm(-57)),
+                     Expr::makeBin(BinOp::Shl,
+                                   Expr::makeBin(BinOp::And,
+                                                 Expr::makeReg(dc::rv::A2),
+                                                 Expr::makeImm(7)),
+                                   Expr::makeImm(3))),
+                 4)},
+            Expr::makeReg(dc::rv::A0));
+        auto extra = secondField();
+        for (auto& s : extra) fn.blocks[0].stmts.push_back(std::move(s));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("->f_0_b3_5 = a2 & 7;") != std::string::npos);
+    }
+    {   // Unmasked insert into a field reaching the container's top bit:
+    // `(w & 7) | (v << 3)` — v's excess bits shift out of the word exactly
+    // like the bitfield assignment's mask.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(dc::rv::A0,
+                              Expr::makeBin(BinOp::Shr,
+                                            load4(addr(dc::rv::A1, 0)),
+                                            Expr::makeImm(3))),
+             Stmt::makeStore(
+                 addr(dc::rv::A1, 0),
+                 Expr::makeBin(
+                     BinOp::Or,
+                     Expr::makeBin(BinOp::And, load4(addr(dc::rv::A1, 0)),
+                                   Expr::makeImm(7)),
+                     Expr::makeBin(BinOp::Shl, Expr::makeReg(dc::rv::A2),
+                                   Expr::makeImm(3))),
+                 4)},
+            Expr::makeReg(dc::rv::A0));
+        auto extra = secondField();
+        for (auto& s : extra) fn.blocks[0].stmts.push_back(std::move(s));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("f_0_b3_31 : 29;") != std::string::npos);
+        CHECK(out.find("->f_0_b3_31 = a2 &") != std::string::npos);
+    }
+    {   // Unmasked insert into a NON-top field with an unprovable value:
+        // `v << 3` could set bits above the field — must not become a
+        // bitfield store; the offset stays a byte field.
+        auto fn = oneBlock(
+            {Stmt::makeStore(
+                 addr(dc::rv::A1, 0),
+                 Expr::makeBin(
+                     BinOp::Or,
+                     Expr::makeBin(BinOp::And, load4(addr(dc::rv::A1, 0)),
+                                   Expr::makeImm(-57)),
+                     Expr::makeBin(BinOp::Shl, Expr::makeReg(dc::rv::A2),
+                                   Expr::makeImm(3))),
+                 4)},
+            Expr::makeReg(dc::rv::A0));
+        auto extra = secondField();
+        for (auto& s : extra) fn.blocks[0].stmts.push_back(std::move(s));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("_b3_5") == std::string::npos);
+        CHECK(out.find("int32_t f_0;") != std::string::npos);
+    }
+    {   // Unmasked insert whose value is provably masked inside the field:
+        // `((w2 >> 1) & 7) << 3` fits [3,5] because the value is < 8.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(
+                 dc::rv::A0,
+                 Expr::makeBin(
+                     BinOp::And,
+                     Expr::makeBin(BinOp::Shr, load4(addr(dc::rv::A1, 0)),
+                                   Expr::makeImm(3)),
+                     Expr::makeImm(7))),
+             Stmt::makeStore(
+                 addr(dc::rv::A1, 0),
+                 Expr::makeBin(
+                     BinOp::Or,
+                     Expr::makeBin(BinOp::And, load4(addr(dc::rv::A1, 0)),
+                                   Expr::makeImm(-57)),
+                     Expr::makeBin(
+                         BinOp::Shl,
+                         Expr::makeBin(
+                             BinOp::And,
+                             Expr::makeBin(BinOp::Shr,
+                                           load4(addr(dc::rv::A1, 8)),
+                                           Expr::makeImm(1)),
+                             Expr::makeImm(7)),
+                         Expr::makeImm(3))),
+                 4)},
+            Expr::makeReg(dc::rv::A0));
+        auto extra = secondField();
+        for (auto& s : extra) fn.blocks[0].stmts.push_back(std::move(s));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("->f_0_b3_5 =") != std::string::npos);
+    }
+    {   // Sign-extended extract `(x << 24) >>s 24`: bits [0,7] as a signed
+        // field — the member must be declared with a signed type.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(
+                 dc::rv::A0,
+                 Expr::makeBin(
+                     BinOp::Sar,
+                     Expr::makeBin(BinOp::Shl, load4(addr(dc::rv::A1, 0)),
+                                   Expr::makeImm(24)),
+                     Expr::makeImm(24)))},
+            Expr::makeReg(dc::rv::A0));
+        auto extra = secondField();
+        for (auto& s : extra) fn.blocks[0].stmts.push_back(std::move(s));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("int32_t f_0_b0_7 : 8;") != std::string::npos);
+        CHECK(out.find("->f_0_b0_7") != std::string::npos);
+    }
+    {   // Sign/zero conflict: the same [0,7] range is read both
+        // zero-extended (`x & 0xFF`) and sign-extended (`<<24 >>s 24`).
+        // One member cannot model both — the offset stays a byte field.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(dc::rv::A0,
+                              Expr::makeBin(BinOp::And,
+                                            load4(addr(dc::rv::A1, 0)),
+                                            Expr::makeImm(255))),
+             Stmt::makeAssign(
+                 dc::rv::A3,
+                 Expr::makeBin(
+                     BinOp::Sar,
+                     Expr::makeBin(BinOp::Shl,
+                                   load4(addr(dc::rv::A1, 0)),
+                                   Expr::makeImm(24)),
+                     Expr::makeImm(24)))},
+            Expr::makeReg(dc::rv::A0));
+        auto extra = secondField();
+        for (auto& s : extra) fn.blocks[0].stmts.push_back(std::move(s));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("_b0_7") == std::string::npos);
+        CHECK(out.find("int32_t f_0;") != std::string::npos);
+    }
+    {   // Plain whole-word store still vetoes: a bitfield member access
+        // and an unrelated full-word store cannot share the field.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(
+                 dc::rv::A0,
+                 Expr::makeBin(
+                     BinOp::And,
+                     Expr::makeBin(BinOp::Shr, load4(addr(dc::rv::A1, 0)),
+                                   Expr::makeImm(3)),
+                     Expr::makeImm(7))),
+             Stmt::makeStore(addr(dc::rv::A1, 0), Expr::makeReg(dc::rv::A2),
+                             4)},
+            Expr::makeReg(dc::rv::A0));
+        auto extra = secondField();
+        for (auto& s : extra) fn.blocks[0].stmts.push_back(std::move(s));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("_b3_5") == std::string::npos);
+        CHECK(out.find("int32_t f_0;") != std::string::npos);
+    }
+    {   // Preserve-load through a qualified temp: `t0 = lw(a1)` then
+        // `sw a1, (t0 & ~0x38) | ((a2 & 7) << 3)` — the store's preserve
+        // side resolves through the temp.
+        std::vector<Stmt> stmts{
+            Stmt::makeAssign(dc::rv::T0, load4(addr(dc::rv::A1, 0))),
+            Stmt::makeStore(
+                addr(dc::rv::A1, 0),
+                Expr::makeBin(
+                    BinOp::Or,
+                    Expr::makeBin(BinOp::And, Expr::makeReg(dc::rv::T0),
+                                  Expr::makeImm(-57)),
+                    Expr::makeBin(
+                        BinOp::Shl,
+                        Expr::makeBin(BinOp::And, Expr::makeReg(dc::rv::A2),
+                                      Expr::makeImm(7)),
+                        Expr::makeImm(3))),
+                4),
+            Stmt::makeAssign(dc::rv::A3, Expr::makeReg(dc::rv::T0))};
+        auto extra = secondField();
+        stmts.insert(stmts.end(), extra.begin(), extra.end());
+        auto fn = oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("->f_0_b3_5 = a2 & 7;") != std::string::npos);
+    }
+}
+
+void testFrameBitfieldRecovery() {
+    // Frame-slot (stack object) bitfield recovery: the same mask/shift
+    // idioms on `reg + const` memory — the shape stack objects take
+    // after recoverFrame — synthesize packed `struct S_frame_<reg>_
+    // <anchor>` aggregates whose base sits at `reg + anchor`, and member
+    // accesses print through an intptr_t cast so pointer-typed bases
+    // (s0/sp) stay byte-faithful. Plain accesses veto per container;
+    // DWARF aggregate slots keep their member names.
+    dc::ElfFile emptyElf;
+    const auto oneBlock = [](std::vector<dc::Stmt> stmts, dc::ExprPtr retVal) {
+        dc::Function fn;
+        fn.name = "fbf";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1008;
+        b.stmts = std::move(stmts);
+        b.term.kind = dc::TermKind::Return;
+        b.term.retVal = std::move(retVal);
+        fn.blocks.push_back(b);
+        return fn;
+    };
+    const auto s0m = [](int64_t off) {
+        return dc::Expr::makeBin(dc::BinOp::Sub, dc::Expr::makeReg(dc::rv::S0),
+                                 dc::Expr::makeImm(off));
+    };
+    const auto spm = [](int64_t off) {
+        return dc::Expr::makeBin(dc::BinOp::Sub, dc::Expr::makeReg(dc::rv::SP),
+                                 dc::Expr::makeImm(off));
+    };
+    const auto load4 = [](dc::ExprPtr a) {
+        return dc::Expr::makeLoad(std::move(a), 4, true);
+    };
+    using dc::BinOp;
+    using dc::Expr;
+    using dc::Stmt;
+    {   // s0-relative container: extract `(w >> 3) & 7` plus the
+        // `(w & ~0x38) | ((a2 & 7) << 3)` insert on `s0 - 20`.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(
+                 dc::rv::A0,
+                 Expr::makeBin(
+                     BinOp::And,
+                     Expr::makeBin(BinOp::Shr, load4(s0m(20)),
+                                   Expr::makeImm(3)),
+                     Expr::makeImm(7))),
+             Stmt::makeStore(
+                 s0m(20),
+                 Expr::makeBin(
+                     BinOp::Or,
+                     Expr::makeBin(BinOp::And, load4(s0m(20)),
+                                   Expr::makeImm(-57)),  // ~0x38
+                     Expr::makeBin(
+                         BinOp::Shl,
+                         Expr::makeBin(BinOp::And, Expr::makeReg(dc::rv::A2),
+                                       Expr::makeImm(7)),
+                         Expr::makeImm(3))),
+                 4)},
+            Expr::makeReg(dc::rv::A0));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("struct __attribute__((packed)) S_frame_s0_m20") !=
+              std::string::npos);
+        CHECK(out.find("uint32_t f_0_b3_5 : 3;") != std::string::npos);
+        CHECK(out.find("((struct S_frame_s0_m20 *)((intptr_t)(s0) - 20))"
+                       "->f_0_b3_5") != std::string::npos);
+        CHECK(out.find("->f_0_b3_5 = a2 & 7;") != std::string::npos);
+    }
+    {   // Two containers on the same base rebase to one struct: `s0 - 20`
+        // anchors at offset 0, `s0 - 16` lands at offset 4.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(
+                 dc::rv::A0,
+                 Expr::makeBin(
+                     BinOp::And,
+                     Expr::makeBin(BinOp::Shr, load4(s0m(20)),
+                                   Expr::makeImm(3)),
+                     Expr::makeImm(7))),
+             Stmt::makeAssign(
+                 dc::rv::A1,
+                 Expr::makeBin(
+                     BinOp::And,
+                     Expr::makeBin(BinOp::Shr, load4(s0m(16)),
+                                   Expr::makeImm(8)),
+                     Expr::makeImm(15))),
+             Stmt::makeStore(
+                 s0m(16),
+                 Expr::makeBin(
+                     BinOp::Or,
+                     Expr::makeBin(BinOp::And, load4(s0m(16)),
+                                   Expr::makeImm(static_cast<int64_t>(
+                                       0xFFFFF0FFu))),  // ~0xF00
+                     Expr::makeBin(
+                         BinOp::And,
+                         Expr::makeBin(BinOp::Shl,
+                                       Expr::makeReg(dc::rv::A2),
+                                       Expr::makeImm(8)),
+                         Expr::makeImm(0xF00))),
+                 4)},
+            Expr::makeReg(dc::rv::A0));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("S_frame_s0_m20") != std::string::npos);
+        CHECK(out.find("f_0_b3_5 : 3;") != std::string::npos);
+        CHECK(out.find("f_4_b8_11 : 4;") != std::string::npos);
+        CHECK(out.find("->f_4_b8_11") != std::string::npos);
+    }
+    {   // sp-relative survivor (post-recoverFrame shape): same idioms on
+        // `sp - 21` name through `struct S_frame_sp_m21`.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(
+                 dc::rv::A0,
+                 Expr::makeBin(
+                     BinOp::And,
+                     Expr::makeBin(BinOp::Shr, load4(spm(21)),
+                                   Expr::makeImm(3)),
+                     Expr::makeImm(7))),
+             Stmt::makeStore(
+                 spm(21),
+                 Expr::makeBin(
+                     BinOp::Or,
+                     Expr::makeBin(BinOp::And, load4(spm(21)),
+                                   Expr::makeImm(-57)),
+                     Expr::makeBin(
+                         BinOp::Shl,
+                         Expr::makeBin(BinOp::And, Expr::makeReg(dc::rv::A2),
+                                       Expr::makeImm(7)),
+                         Expr::makeImm(3))),
+                 4)},
+            Expr::makeReg(dc::rv::A0));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("S_frame_sp_m21") != std::string::npos);
+        CHECK(out.find("((struct S_frame_sp_m21 *)((intptr_t)(sp) - 21))"
+                       "->f_0_b3_5") != std::string::npos);
+    }
+    {   // Qualified load temp on a frame container: `t0 = *(s0 - 20)`
+        // feeds the extract and the preserve load; the member still
+        // names and the temp's own plain use keeps the register.
+        std::vector<dc::Stmt> stmts{
+            Stmt::makeAssign(dc::rv::T0, load4(s0m(20))),
+            Stmt::makeAssign(
+                dc::rv::A0,
+                Expr::makeBin(BinOp::And,
+                              Expr::makeBin(BinOp::Shr,
+                                            Expr::makeReg(dc::rv::T0),
+                                            Expr::makeImm(3)),
+                              Expr::makeImm(7))),
+            Stmt::makeAssign(dc::rv::A3, Expr::makeReg(dc::rv::T0)),
+            Stmt::makeStore(
+                s0m(20),
+                Expr::makeBin(
+                    BinOp::Or,
+                    Expr::makeBin(BinOp::And, Expr::makeReg(dc::rv::T0),
+                                  Expr::makeImm(-57)),
+                    Expr::makeBin(
+                        BinOp::Shl,
+                        Expr::makeBin(BinOp::And,
+                                      Expr::makeReg(dc::rv::A2),
+                                      Expr::makeImm(7)),
+                        Expr::makeImm(3))),
+                4)};
+        auto fn = oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("S_frame_s0_m20") != std::string::npos);
+        CHECK(out.find("->f_0_b3_5") != std::string::npos);
+        CHECK(out.find("= a2 & 7;") != std::string::npos);
+        CHECK(out.find("a3 = t0;") != std::string::npos);
+    }
+    {   // Veto: a plain whole-word load at the same container wins — no
+        // frame struct, no member names.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(
+                 dc::rv::A0,
+                 Expr::makeBin(
+                     BinOp::And,
+                     Expr::makeBin(BinOp::Shr, load4(s0m(20)),
+                                   Expr::makeImm(3)),
+                     Expr::makeImm(7))),
+             Stmt::makeAssign(dc::rv::A3, load4(s0m(20)))},
+            Expr::makeReg(dc::rv::A0));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("S_frame") == std::string::npos);
+        CHECK(out.find("f_0_b3_5") == std::string::npos);
+    }
+    {   // DWARF aggregate slot wins: the synthesized frame pass must not
+        // compete for bytes a named struct local already covers.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(
+                 dc::rv::A0,
+                 Expr::makeBin(
+                     BinOp::And,
+                     Expr::makeBin(BinOp::Shr, load4(s0m(20)),
+                                   Expr::makeImm(3)),
+                     Expr::makeImm(7)))},
+            Expr::makeReg(dc::rv::A0));
+        dc::FnFrameSlots fs;
+        dc::FrameSlot p{-20, "p", "struct bf", 4, false, "bf", {}};
+        p.structMembers = {
+            {"x", 0, 4, "uint32_t", 3, 3},
+        };
+        p.structSize = 4;
+        fs[0x1000] = {p};
+        const std::string out = emitFunction(
+            fn, emptyElf, true, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, &fs);
+        CHECK(out.find("p.x") != std::string::npos);
+        CHECK(out.find("S_frame") == std::string::npos);
+    }
+}
+
+void testIndirectCallTargetSets() {
+    // resolveIndirectCallTargets multi-target extension: a callee register
+    // proven to hold one of several executable addresses stays indirect but
+    // is reported through the optional out-map; single-target folds and the
+    // executable-address gate are unchanged.
+    using namespace dc;
+    const char* path = "dc_test_multitarget.elf";
+    {
+        std::vector<uint8_t> bytes(0x100, 0);
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    std::string error;
+    auto elf = ElfFile::loadRaw(path, 0x1000, error);
+    std::remove(path);
+    CHECK(elf.has_value());
+    if (!elf) {
+        std::cerr << "testIndirectCallTargetSets loadRaw failed: " << error
+                  << "\n";
+        return;
+    }
+    // Executable range is [0x1000, 0x1100): 0x1010/0x1020/0x1030/0x1040 are
+    // code addresses; 0x2000 is outside the image.
+    const auto block = [](int id, uint32_t start, std::vector<Stmt> stmts,
+                          Terminator term, std::vector<int> succ) {
+        BasicBlock b;
+        b.id = id;
+        b.start = start;
+        b.end = start + 4;
+        b.stmts = std::move(stmts);
+        b.term = std::move(term);
+        b.succ = std::move(succ);
+        return b;
+    };
+    const auto condJump = [](ExprPtr cond, uint32_t target,
+                             uint32_t fallthrough) {
+        Terminator t;
+        t.kind = TermKind::CondJump;
+        t.cond = std::move(cond);
+        t.target = target;
+        t.fallthrough = fallthrough;
+        return t;
+    };
+    const auto jumpTo = [](uint32_t target) {
+        Terminator t;
+        t.kind = TermKind::Jump;
+        t.target = target;
+        return t;
+    };
+    const auto ret = [] {
+        Terminator t;
+        t.kind = TermKind::Return;
+        return t;
+    };
+    const auto callReg = [](uint32_t reg) {
+        return Stmt::makeCall(Expr::makeReg(reg), {});
+    };
+    // Diamond CFG: entry branches on a0; each arm assigns T0 a different
+    // address and jumps to the shared call block.
+    const auto diamond = [&](uint32_t addrA, std::vector<Stmt> elseStmts) {
+        Function fn;
+        fn.name = "diamond";
+        fn.address = 0x5000;
+        fn.blocks.push_back(
+            block(0, 0x5000, {},
+                  condJump(Expr::makeReg(rv::A0), 0x5010, 0x5020), {1, 2}));
+        fn.blocks.push_back(block(
+            1, 0x5010,
+            {Stmt::makeAssign(rv::T0, Expr::makeImm(
+                                   static_cast<int32_t>(addrA)))},
+            jumpTo(0x5030), {3}));
+        fn.blocks.push_back(block(2, 0x5020, std::move(elseStmts),
+                                  jumpTo(0x5030), {3}));
+        fn.blocks.push_back(block(3, 0x5030, {callReg(rv::T0)}, ret(), {}));
+        return fn;
+    };
+
+    {   // Phi-shaped callee: two executable addresses -> recorded set.
+        auto fn = diamond(0x1010,
+                          {Stmt::makeAssign(rv::T0, Expr::makeImm(0x1020))});
+        IndirectCallTargets targets;
+        resolveIndirectCallTargets(fn, *elf, &targets);
+        CHECK(targets.size() == 1);
+        const Stmt* site = &fn.blocks[3].stmts[0];
+        const auto it = targets.find(site);
+        CHECK(it != targets.end());
+        if (it != targets.end()) {
+            CHECK(it->second ==
+                  std::vector<uint32_t>({0x1010u, 0x1020u}));
+        }
+        // Still indirect: multi-target calls are not folded to Imm.
+        CHECK(fn.blocks[3].stmts[0].callee->kind == Expr::Kind::Reg);
+    }
+    {   // Select-shaped callee with a runtime condition: the arms union.
+        Function fn;
+        fn.name = "select";
+        fn.address = 0x5000;
+        fn.blocks.push_back(block(
+            0, 0x5000,
+            {Stmt::makeAssign(
+                 rv::T0,
+                 Expr::makeSelect(
+                     Expr::makeBin(BinOp::Ne, Expr::makeReg(rv::A0),
+                                   Expr::makeImm(0)),
+                     Expr::makeImm(0x1010), Expr::makeImm(0x1020))),
+             callReg(rv::T0)},
+            ret(), {}));
+        IndirectCallTargets targets;
+        resolveIndirectCallTargets(fn, *elf, &targets);
+        CHECK(targets.size() == 1);
+        const Stmt* site = &fn.blocks[0].stmts[1];
+        const auto it = targets.find(site);
+        CHECK(it != targets.end());
+        if (it != targets.end()) {
+            CHECK(it->second ==
+                  std::vector<uint32_t>({0x1010u, 0x1020u}));
+        }
+    }
+    {   // One non-executable candidate vetoes the whole set.
+        auto fn = diamond(0x1010,
+                          {Stmt::makeAssign(rv::T0, Expr::makeImm(0x2000))});
+        IndirectCallTargets targets;
+        resolveIndirectCallTargets(fn, *elf, &targets);
+        CHECK(targets.empty());
+        CHECK(fn.blocks[3].stmts[0].callee->kind == Expr::Kind::Reg);
+    }
+    {   // An unconstrained arm (load) leaves the callee unproven.
+        auto fn = diamond(
+            0x1010,
+            {Stmt::makeAssign(
+                 rv::T0,
+                 Expr::makeLoad(Expr::makeReg(rv::A0), 4, true))});
+        IndirectCallTargets targets;
+        resolveIndirectCallTargets(fn, *elf, &targets);
+        CHECK(targets.empty());
+    }
+    {   // A call between the definition and the indirect call kills the
+        // caller-saved callee register.
+        Function fn;
+        fn.name = "clobber";
+        fn.address = 0x5000;
+        fn.blocks.push_back(block(
+            0, 0x5000,
+            {Stmt::makeAssign(rv::T0, Expr::makeImm(0x1010)),
+             Stmt::makeCall(Expr::makeImm(0x1040), {}),
+             callReg(rv::T0)},
+            ret(), {}));
+        IndirectCallTargets targets;
+        resolveIndirectCallTargets(fn, *elf, &targets);
+        CHECK(targets.empty());
+    }
+    {   // Regression: identical candidates on every path still fold to a
+        // single Imm callee and produce no map entry.
+        auto fn = diamond(0x1010,
+                          {Stmt::makeAssign(rv::T0, Expr::makeImm(0x1010))});
+        IndirectCallTargets targets;
+        resolveIndirectCallTargets(fn, *elf, &targets);
+        CHECK(targets.empty());
+        CHECK(fn.blocks[3].stmts[0].callee->kind == Expr::Kind::Imm);
+        CHECK(fn.blocks[3].stmts[0].callee->imm == 0x1010);
+    }
+    {   // Three-way merge stays within the bound and sorts the set.
+        // Merge block 4 has three preds carrying 0x1030 / 0x1010 / 0x1020.
+        Function fn;
+        fn.name = "three";
+        fn.address = 0x5000;
+        fn.blocks.push_back(
+            block(0, 0x5000, {},
+                  condJump(Expr::makeReg(rv::A0), 0x5010, 0x5020), {1, 2}));
+        fn.blocks.push_back(
+            block(1, 0x5010,
+                  {Stmt::makeAssign(rv::T0, Expr::makeImm(0x1030))},
+                  jumpTo(0x5060), {4}));
+        fn.blocks.push_back(
+            block(2, 0x5020,
+                  {Stmt::makeAssign(rv::T0, Expr::makeImm(0x1010))},
+                  condJump(Expr::makeReg(rv::A1), 0x5040, 0x5060), {3, 4}));
+        fn.blocks.push_back(
+            block(3, 0x5040,
+                  {Stmt::makeAssign(rv::T0, Expr::makeImm(0x1020))},
+                  jumpTo(0x5060), {4}));
+        fn.blocks.push_back(block(4, 0x5060, {callReg(rv::T0)}, ret(), {}));
+        IndirectCallTargets targets;
+        resolveIndirectCallTargets(fn, *elf, &targets);
+        CHECK(targets.size() == 1);
+        const auto it = targets.find(&fn.blocks[4].stmts[0]);
+        CHECK(it != targets.end());
+        if (it != targets.end()) {
+            CHECK(it->second == std::vector<uint32_t>(
+                                    {0x1010u, 0x1020u, 0x1030u}));
+        }
+    }
+}
+
+// Table-mediated indirect-call resolution: a call target loaded through a
+// word table (`*(base + idx*4)`, absolute or anchor-relative) with a
+// provably bounded index enumerates the table slots into the callee
+// register's value set — singleton sets fold to Imm, multi-target sets are
+// reported through the out-map, and unproven indices stay indirect.
+void testTableCallTargets() {
+    using namespace dc;
+    const char* path = "dc_test_tablecall.elf";
+    {
+        std::vector<uint8_t> bytes(0x100, 0);
+        const auto put32 = [&](size_t off, uint32_t v) {
+            bytes[off] = static_cast<uint8_t>(v);
+            bytes[off + 1] = static_cast<uint8_t>(v >> 8);
+            bytes[off + 2] = static_cast<uint8_t>(v >> 16);
+            bytes[off + 3] = static_cast<uint8_t>(v >> 24);
+        };
+        // Absolute table @0x1080 -> file off 0x80: targets 0x1010..0x1040.
+        put32(0x80, 0x1010);
+        put32(0x84, 0x1020);
+        put32(0x88, 0x1030);
+        put32(0x8c, 0x1040);
+        // Offset table @0x1090 -> file off 0x90: offsets added to anchor.
+        put32(0x90, 0x10);
+        put32(0x94, 0x20);
+        put32(0x98, 0x30);
+        put32(0x9c, 0x40);
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    std::string error;
+    auto elf = ElfFile::loadRaw(path, 0x1000, error);
+    std::remove(path);
+    CHECK(elf.has_value());
+    if (!elf) {
+        std::cerr << "testTableCallTargets loadRaw failed: " << error << "\n";
+        return;
+    }
+    // Executable range is [0x1000, 0x1100): every table entry resolves to
+    // an executable address.
+    const auto ret = [] {
+        Terminator t;
+        t.kind = TermKind::Return;
+        return t;
+    };
+    const auto callReg = [](uint32_t reg) {
+        return Stmt::makeCall(Expr::makeReg(reg), {});
+    };
+    const auto oneBlock = [&](std::vector<Stmt> stmts) {
+        Function fn;
+        fn.name = "tablecall";
+        fn.address = 0x5000;
+        BasicBlock b;
+        b.id = 0;
+        b.start = 0x5000;
+        b.end = 0x5004;
+        b.stmts = std::move(stmts);
+        b.term = ret();
+        fn.blocks.push_back(std::move(b));
+        return fn;
+    };
+    // `base + idx*4` absolute table address.
+    const auto tableAddr = [](uint32_t base, const ExprPtr& idx) {
+        return Expr::makeBin(
+            BinOp::Add, Expr::makeImm(static_cast<int64_t>(base)),
+            Expr::makeBin(BinOp::Shl, idx, Expr::makeImm(2)));
+    };
+    const auto maskIdx = [](uint32_t reg, int64_t m) {
+        return Expr::makeBin(BinOp::And, Expr::makeReg(reg),
+                             Expr::makeImm(m));
+    };
+
+    {   // Mask-bounded index through a split load chain: `i = a0 & 3` then
+        // `t = *(0x1080 + i*4)`; `call t` records all four targets.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(rv::T0, maskIdx(rv::A0, 3)),
+             Stmt::makeAssign(rv::T1, Expr::makeLoad(tableAddr(0x1080,
+                                                               Expr::makeReg(rv::T0)),
+                                                  4, true)),
+             callReg(rv::T1)});
+        IndirectCallTargets targets;
+        resolveIndirectCallTargets(fn, *elf, &targets);
+        CHECK(targets.size() == 1);
+        const Stmt* site = &fn.blocks[0].stmts[2];
+        const auto it = targets.find(site);
+        CHECK(it != targets.end());
+        if (it != targets.end()) {
+            CHECK(it->second == std::vector<uint32_t>(
+                                    {0x1010u, 0x1020u, 0x1030u, 0x1040u}));
+        }
+        CHECK(fn.blocks[0].stmts[2].callee->kind == Expr::Kind::Reg);
+    }
+    {   // Mask index inlined in the address expression (no separate def).
+        auto fn = oneBlock(
+            {Stmt::makeAssign(rv::T1, Expr::makeLoad(
+                                       tableAddr(0x1080, maskIdx(rv::A0, 3)),
+                                       4, true)),
+             callReg(rv::T1)});
+        IndirectCallTargets targets;
+        resolveIndirectCallTargets(fn, *elf, &targets);
+        CHECK(targets.size() == 1);
+    }
+    {   // PIC/offset table: `anchor + *(0x1090 + (a0 & 3)*4)` split across
+        // two assigns; entries are offsets added to the anchor 0x1000.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(rv::T1, Expr::makeLoad(
+                                       tableAddr(0x1090, maskIdx(rv::A0, 3)),
+                                       4, true)),
+             Stmt::makeAssign(
+                 rv::A5,
+                 Expr::makeBin(BinOp::Add, Expr::makeImm(0x1000),
+                               Expr::makeReg(rv::T1))),
+             callReg(rv::A5)});
+        IndirectCallTargets targets;
+        resolveIndirectCallTargets(fn, *elf, &targets);
+        CHECK(targets.size() == 1);
+        const Stmt* site = &fn.blocks[0].stmts[2];
+        const auto it = targets.find(site);
+        CHECK(it != targets.end());
+        if (it != targets.end()) {
+            CHECK(it->second == std::vector<uint32_t>(
+                                    {0x1010u, 0x1020u, 0x1030u, 0x1040u}));
+        }
+    }
+    {   // Constant index proven across a block boundary: `i = 2` in the
+        // dominator gives env[T0] = {2}; the load block keeps `i` as a Reg
+        // (same-block defs cannot see it) and enumerates slot 2 alone ->
+        // singleton fold to a direct Imm callee. (A same-block constant
+        // index folds the whole address to an Imm and conservatively
+        // stays indirect.)
+        Function fn;
+        fn.name = "tablecall";
+        fn.address = 0x5000;
+        {
+            BasicBlock b;
+            b.id = 0;
+            b.start = 0x5000;
+            b.end = 0x5004;
+            b.stmts = {Stmt::makeAssign(rv::T0, Expr::makeImm(2))};
+            b.term.kind = TermKind::Jump;
+            b.term.target = 0x5010;
+            b.succ = {1};
+            fn.blocks.push_back(std::move(b));
+        }
+        {
+            BasicBlock b;
+            b.id = 1;
+            b.start = 0x5010;
+            b.end = 0x5014;
+            b.stmts = {
+                Stmt::makeAssign(rv::T1, Expr::makeLoad(tableAddr(0x1080,
+                                                                  Expr::makeReg(rv::T0)),
+                                                     4, true)),
+                callReg(rv::T1)};
+            b.term = ret();
+            fn.blocks.push_back(std::move(b));
+        }
+        IndirectCallTargets targets;
+        resolveIndirectCallTargets(fn, *elf, &targets);
+        CHECK(targets.empty());
+        const Stmt& call = fn.blocks[1].stmts[1];
+        CHECK(call.callee->kind == Expr::Kind::Imm);
+        CHECK(call.callee->imm == 0x1030);
+    }
+    {   // Unbounded index stays indirect with no recorded targets.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(rv::T1, Expr::makeLoad(tableAddr(0x1080,
+                                                               Expr::makeReg(rv::A1)),
+                                                  4, true)),
+             callReg(rv::T1)});
+        IndirectCallTargets targets;
+        resolveIndirectCallTargets(fn, *elf, &targets);
+        CHECK(targets.empty());
+        CHECK(fn.blocks[0].stmts[1].callee->kind == Expr::Kind::Reg);
+    }
+    {   // A call between the load and the indirect call kills the
+        // caller-saved target register.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(rv::T1, Expr::makeLoad(
+                                       tableAddr(0x1080, maskIdx(rv::A0, 3)),
+                                       4, true)),
+             Stmt::makeCall(Expr::makeImm(0x1040), {}),
+             callReg(rv::T1)});
+        IndirectCallTargets targets;
+        resolveIndirectCallTargets(fn, *elf, &targets);
+        CHECK(targets.empty());
+        CHECK(fn.blocks[0].stmts[2].callee->kind == Expr::Kind::Reg);
+    }
+}
+
+// Compare-chain switch recovery (recoverCompareSwitches in emit.cpp): a
+// linear chain of `key == v` / `key != v` CondJump blocks on one register
+// rewrites into the same isSwitch terminator jump-table recovery produces.
+void testCompareChainSwitch() {
+    using namespace dc;
+    ElfFile emptyElf;
+    const auto cmpBlock = [](int id, uint32_t start, BinOp op, uint32_t keyReg,
+                             int64_t v, uint32_t target, uint32_t fall,
+                             std::vector<int> succ, std::vector<Stmt> stmts = {}) {
+        BasicBlock b;
+        b.id = id;
+        b.start = start;
+        b.end = start + 8;
+        b.stmts = std::move(stmts);
+        b.term.kind = TermKind::CondJump;
+        b.term.cond = Expr::makeBin(op, Expr::makeReg(keyReg), Expr::makeImm(v));
+        b.term.target = target;
+        b.term.fallthrough = fall;
+        b.succ = std::move(succ);
+        return b;
+    };
+    const auto retBlock = [](int id, uint32_t start, int64_t v) {
+        BasicBlock b;
+        b.id = id;
+        b.start = start;
+        b.end = start + 8;
+        b.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeImm(v)));
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeImm(v);
+        return b;
+    };
+    // Four links mixing polarities: Eq takes the case on the true edge, Ne
+    // takes it on the fallthrough edge. Links at 0x1000..0x1018, case bodies
+    // at 0x1040..0x1058, default at 0x1060.
+    const auto mkChain = [&]() {
+        Function fn;
+        fn.name = "swcmpu";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        fn.blocks.push_back(cmpBlock(0, 0x1000, BinOp::Eq, rv::A0, 5,
+                                     0x1040, 0x1008, {4, 1}));
+        fn.blocks.push_back(cmpBlock(1, 0x1008, BinOp::Ne, rv::A0, 6,
+                                     0x1010, 0x1048, {2, 5}));
+        fn.blocks.push_back(cmpBlock(2, 0x1010, BinOp::Eq, rv::A0, 7,
+                                     0x1050, 0x1018, {6, 3}));
+        fn.blocks.push_back(cmpBlock(3, 0x1018, BinOp::Ne, rv::A0, 8,
+                                     0x1060, 0x1058, {8, 7}));
+        fn.blocks.push_back(retBlock(4, 0x1040, 50));
+        fn.blocks.push_back(retBlock(5, 0x1048, 60));
+        fn.blocks.push_back(retBlock(6, 0x1050, 70));
+        fn.blocks.push_back(retBlock(7, 0x1058, 80));
+        fn.blocks.push_back(retBlock(8, 0x1060, -1));
+        return fn;
+    };
+
+    {
+        Function fn = mkChain();
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("switch (a0)") != std::string::npos);
+        CHECK(out.find("case 5:") != std::string::npos);
+        CHECK(out.find("case 6:") != std::string::npos);
+        CHECK(out.find("case 7:") != std::string::npos);
+        CHECK(out.find("case 8:") != std::string::npos);
+        CHECK(out.find("default:") != std::string::npos);
+        CHECK(out.find("return 50") != std::string::npos);
+        CHECK(out.find("return -1") != std::string::npos);
+        // The three non-head compare blocks are gone: head + 4 bodies +
+        // default remain.
+        CHECK(fn.blocks.size() == 6);
+    }
+    // Flat emission prints the same recovered switch as goto arms.
+    {
+        Function fn = mkChain();
+        const std::string out = emitFunction(fn, emptyElf, false);
+        CHECK(out.find("switch (a0)") != std::string::npos);
+        CHECK(out.find("case 8: goto L_") != std::string::npos);
+        CHECK(out.find("default: goto L_") != std::string::npos);
+    }
+    // A statement inside a non-head compare block disqualifies the chain.
+    {
+        Function fn = mkChain();
+        fn.blocks[1].stmts.push_back(Stmt::makeStore(
+            Expr::makeImm(0x2000), Expr::makeImm(22), 4));
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("switch (") == std::string::npos);
+        CHECK(fn.blocks.size() == 9);
+    }
+    // Mixed compared registers disqualify the chain.
+    {
+        Function fn = mkChain();
+        fn.blocks[2].term.cond = Expr::makeBin(
+            BinOp::Eq, Expr::makeReg(rv::A1), Expr::makeImm(7));
+        fn.blocks[2].succ = {6, 3};
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("switch (") == std::string::npos);
+    }
+    // Three links is below the four-case floor: stays an if-chain.
+    {
+        Function fn;
+        fn.name = "swcmp3";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        fn.blocks.push_back(cmpBlock(0, 0x1000, BinOp::Eq, rv::A0, 5,
+                                     0x1020, 0x1008, {2, 1}));
+        fn.blocks.push_back(cmpBlock(1, 0x1008, BinOp::Ne, rv::A0, 6,
+                                     0x1010, 0x1028, {3, 4}));
+        fn.blocks.push_back(cmpBlock(2, 0x1010, BinOp::Eq, rv::A0, 7,
+                                     0x1030, 0x1038, {5, 6}));
+        fn.blocks.push_back(retBlock(3, 0x1020, 50));
+        fn.blocks.push_back(retBlock(4, 0x1028, 60));
+        fn.blocks.push_back(retBlock(5, 0x1030, 70));
+        fn.blocks.push_back(retBlock(6, 0x1038, -1));
+        const std::string out = emitFunction(fn, emptyElf);
+        CHECK(out.find("switch (") == std::string::npos);
+        CHECK(out.find("if (") != std::string::npos);
+    }
+}
+
+void testParamRanking() {
+    // Ghidra-paramid-inspired param-use classification: forward tracking of
+    // each ABI argument register's incoming (entry) value.
+    using namespace dc;
+    const auto pu = [](const ParamUseMap& m, uint32_t r) -> const ParamUseInfo& {
+        const auto it = m.find(r);
+        static const ParamUseInfo none;
+        CHECK(it != m.end());
+        return it == m.end() ? none : it->second;
+    };
+    const auto imm = [](int64_t v) { return Expr::makeImm(v); };
+    const auto reg = [](uint32_t r) { return Expr::makeReg(r); };
+
+    {
+        // Read-only param: a0 feeds an internal branch condition only.
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        b0.term.kind = TermKind::CondJump;
+        b0.term.cond = Expr::makeBin(BinOp::Ne, reg(rv::A0), imm(0));
+        b0.term.target = 0x1008; b0.term.fallthrough = 0x1010;
+        b0.succ = {1, 2};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x1008; b1.end = 0x100c;
+        b1.term.kind = TermKind::Return; b1.term.retVal = imm(0);
+        BasicBlock b2;
+        b2.id = 2; b2.start = 0x1010; b2.end = 0x1014;
+        b2.term.kind = TermKind::Return; b2.term.retVal = imm(1);
+        fn.blocks = {b0, b1, b2};
+
+        const ParamUseMap m = classifyParamUses(fn);
+        CHECK(m.size() == 16);
+        const ParamUseInfo& a0 = pu(m, rv::A0);
+        CHECK(a0.input && !a0.output && !a0.address && !a0.escapes);
+        CHECK(!pu(m, rv::A1).input && !pu(m, rv::A1).output);
+        CHECK(!pu(m, rv::FA0).input);
+        const Signature sig = analyzeSignature(fn);
+        CHECK(sig.params.size() == 1 && sig.params[0] == rv::A0);
+        CHECK(sig.paramUse.count(rv::A0) == 1);
+        // Every reported param must have input evidence.
+        for (uint32_t p : sig.params)
+            CHECK(sig.paramUse.at(p).input);
+    }
+    {
+        // Written-before-read params: a1 and a0 are both overwritten before
+        // their incoming values are ever read -> pure output, not params.
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x100c;
+        b0.stmts = {Stmt::makeAssign(rv::A1, imm(7)),
+                    Stmt::makeAssign(rv::A0, reg(rv::A1))};
+        b0.term.kind = TermKind::Return; b0.term.retVal = reg(rv::A0);
+        fn.blocks = {b0};
+
+        const ParamUseMap m = classifyParamUses(fn);
+        CHECK(pu(m, rv::A1).output && !pu(m, rv::A1).input);
+        CHECK(pu(m, rv::A0).output && !pu(m, rv::A0).input);
+        const Signature sig = analyzeSignature(fn);
+        CHECK(sig.params.empty());
+    }
+    {
+        // Address-taken param: a0 is a load address; a1 takes the store
+        // address while a0's value is stored (escapes).
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x100c;
+        b0.stmts = {Stmt::makeAssign(rv::A2,
+                          Expr::makeLoad(reg(rv::A0), 4, true)),
+                    Stmt::makeStore(reg(rv::A1), reg(rv::A0), 4)};
+        b0.term.kind = TermKind::Return; b0.term.retVal = imm(0);
+        fn.blocks = {b0};
+
+        const ParamUseMap m = classifyParamUses(fn);
+        const ParamUseInfo& a0 = pu(m, rv::A0);
+        CHECK(a0.input && a0.address);
+        const ParamUseInfo& a1 = pu(m, rv::A1);
+        CHECK(a1.input && a1.address && !a1.escapes);
+        CHECK(pu(m, rv::A0).escapes);   // stored to memory
+        CHECK(!pu(m, rv::A0).output);
+        const Signature sig = analyzeSignature(fn);
+        // a0 and a1 are both live-in params; a2 is written before read.
+        CHECK(sig.params.size() == 2);
+        CHECK(pu(m, rv::A2).output && !pu(m, rv::A2).input);
+    }
+    {
+        // Read-write param: a1 is written on one branch and read at the
+        // join -> both input and output evidence (testLivenessParams shape).
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1004;
+        b0.term.kind = TermKind::CondJump;
+        b0.term.cond = Expr::makeBin(BinOp::Ne, reg(rv::A0), imm(0));
+        b0.term.target = 0x1008; b0.term.fallthrough = 0x100c;
+        b0.succ = {1, 2};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x1008; b1.end = 0x100c;
+        b1.stmts.push_back(Stmt::makeAssign(rv::A1, imm(5)));
+        b1.term.kind = TermKind::Jump; b1.term.target = 0x1010; b1.succ = {3};
+        BasicBlock b2;
+        b2.id = 2; b2.start = 0x100c; b2.end = 0x1010;
+        b2.term.kind = TermKind::Jump; b2.term.target = 0x1010; b2.succ = {3};
+        BasicBlock b3;
+        b3.id = 3; b3.start = 0x1010; b3.end = 0x1014;
+        b3.stmts.push_back(Stmt::makeAssign(rv::A0, reg(rv::A1)));
+        b3.term.kind = TermKind::Return;
+        fn.blocks = {b0, b1, b2, b3};
+
+        const ParamUseMap m = classifyParamUses(fn);
+        CHECK(pu(m, rv::A1).input && pu(m, rv::A1).output);
+        const Signature sig = analyzeSignature(fn);
+        CHECK(sig.params.size() == 2);
+    }
+    {
+        // Unused params: only a0 is returned; every other arg register has
+        // no flags at all.
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        b0.term.kind = TermKind::Return; b0.term.retVal = reg(rv::A0);
+        fn.blocks = {b0};
+
+        const ParamUseMap m = classifyParamUses(fn);
+        const ParamUseInfo& a0 = pu(m, rv::A0);
+        CHECK(a0.input && a0.escapes && !a0.output && !a0.address);
+        for (int i = 1; i < 8; ++i) {
+            const ParamUseInfo& p = pu(m, rv::A0 + static_cast<uint32_t>(i));
+            CHECK(!p.input && !p.output && !p.address && !p.escapes);
+        }
+        for (int i = 0; i < 8; ++i) {
+            const ParamUseInfo& p = pu(m, rv::fpArgRegAt(static_cast<uint32_t>(i)));
+            CHECK(!p.input && !p.output && !p.address && !p.escapes);
+        }
+        const Signature sig = analyzeSignature(fn);
+        CHECK(sig.params.size() == 1 && sig.params[0] == rv::A0);
+    }
+    {
+        // Call boundary: a0/a2 are forwarded as call arguments (escape),
+        // while arg registers the call clobbers unread are output-only.
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        auto call = Stmt::makeCall(imm(0x2000), {reg(rv::A0), reg(rv::A2)});
+        call.argCount = 2;
+        b0.stmts.push_back(call);
+        b0.term.kind = TermKind::Return;
+        fn.blocks = {b0};
+
+        const ParamUseMap m = classifyParamUses(fn);
+        CHECK(pu(m, rv::A0).input && pu(m, rv::A0).escapes &&
+              !pu(m, rv::A0).output);
+        CHECK(pu(m, rv::A2).input && pu(m, rv::A2).escapes);
+        // a1 is clobbered by the call before ever being read.
+        CHECK(pu(m, rv::A1).output && !pu(m, rv::A1).input);
+    }
+    {
+        // Regression: signature output for the classic a0+a1 shape is
+        // unchanged — params {a0,a1}, both pure inputs, no output flags.
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        b0.stmts.push_back(Stmt::makeAssign(rv::A0,
+            Expr::makeBin(BinOp::Add, reg(rv::A0), reg(rv::A1))));
+        b0.term.kind = TermKind::Return;
+        fn.blocks = {b0};
+
+        const Signature sig = analyzeSignature(fn);
+        CHECK(sig.params.size() == 2);
+        CHECK(sig.params[0] == rv::A0 && sig.params[1] == rv::A1);
+        CHECK(sig.paramUse.at(rv::A0).input && !sig.paramUse.at(rv::A0).output);
+        CHECK(sig.paramUse.at(rv::A1).input && !sig.paramUse.at(rv::A1).output);
+    }
+}
+
+void testConstInitRecovery() {
+    // Constant-store-sequence -> aggregate recovery (constseq.cc gap #4):
+    // runs of consecutive constant stores / promoted frame-slot assigns
+    // that tile a contiguous byte range become ConstInitRegions.
+    using namespace dc;
+    ElfFile emptyElf;
+    const auto imm = [](int64_t v) { return Expr::makeImm(v); };
+    const auto reg = [](uint32_t r) { return Expr::makeReg(r); };
+    const auto oneBlock = [](std::vector<Stmt> stmts, ExprPtr retVal) {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x2000;
+        b.stmts = std::move(stmts);
+        b.term.kind = TermKind::Return;
+        b.term.retVal = std::move(retVal);
+        fn.blocks = {b};
+        return fn;
+    };
+    const auto pStore = [](int64_t off, int64_t v, uint32_t w = 4) {
+        return Stmt::makeStore(
+            Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0), Expr::makeImm(off)),
+            Expr::makeImm(v), w);
+    };
+
+    {
+        // Positive: four consecutive const stores through p+0..p+12 -> one
+        // RegStores region covering a 16-byte image.
+        Function fn = oneBlock(
+            {pStore(0, 0x11223344), pStore(4, 0x55667788),
+             pStore(8, 0x99aabbcc), pStore(12, 0xdeadbeef)},
+            imm(0));
+        const auto regions = recoverConstInitRegions(fn, emptyElf);
+        CHECK(regions.size() == 1);
+        CHECK(regions[0].kind == ConstInitKind::RegStores);
+        CHECK(regions[0].block == 0);
+        CHECK(regions[0].firstStmt == 0);
+        CHECK(regions[0].stmtCount == 4);
+        CHECK(regions[0].baseOffset == 0);
+        CHECK(regions[0].bytes.size() == 16);
+        CHECK(regions[0].elems.size() == 4);
+        CHECK(regions[0].bytes[0] == 0x44 && regions[0].bytes[1] == 0x33 &&
+              regions[0].bytes[2] == 0x22 && regions[0].bytes[3] == 0x11);
+        CHECK(regions[0].bytes[12] == 0xef && regions[0].bytes[15] == 0xde);
+        // Pure query: the IR is untouched.
+        CHECK(fn.blocks[0].stmts.size() == 4);
+    }
+    {
+        // Positive: promoted frame-slot assigns (recoverFrame output shape)
+        // -> one SlotAssigns region; the trailing read is dominated by the
+        // run so the initializer is faithful.
+        Function fn = oneBlock(
+            {Stmt::makeAssign(0x104, imm(0x11223344)),
+             Stmt::makeAssign(0x108, imm(0x55667788)),
+             Stmt::makeAssign(0x10c, imm(0x99aabbcc))},
+            Expr::makeBin(BinOp::Add, reg(0x104), reg(0x108)));
+        const auto regions = recoverConstInitRegions(fn, emptyElf);
+        CHECK(regions.size() == 1);
+        CHECK(regions[0].kind == ConstInitKind::SlotAssigns);
+        CHECK(regions[0].elems.size() == 3);
+        CHECK(regions[0].bytes.size() == 12);
+        CHECK(regions[0].elems[0].dst == 0x104);
+        CHECK(regions[0].elems[1].dst == 0x108);
+        CHECK(regions[0].bytes[0] == 0x44 && regions[0].bytes[4] == 0x88 &&
+              regions[0].bytes[7] == 0x55);
+        // apply removes the covered assigns.
+        auto applied = applyConstInitRecovery(fn, emptyElf);
+        CHECK(applied.size() == 1);
+        CHECK(fn.blocks[0].stmts.empty());
+    }
+    {
+        // Positive: absolute-address stores -> AbsStores region.
+        Function fn = oneBlock(
+            {Stmt::makeStore(imm(0x2000), imm(0xaabbccdd), 4),
+             Stmt::makeStore(imm(0x2004), imm(0x11223344), 4)},
+            imm(0));
+        const auto regions = recoverConstInitRegions(fn, emptyElf);
+        CHECK(regions.size() == 1);
+        CHECK(regions[0].kind == ConstInitKind::AbsStores);
+        CHECK(regions[0].baseOffset == 0x2000);
+        CHECK(regions[0].bytes.size() == 8);
+    }
+    {
+        // Store-then-load: the run still recovers, and the trailing load
+        // keeps its Load expr — an in-place memcpy emits the same bytes at
+        // the same program point, so the load observes identical values.
+        Function fn = oneBlock(
+            {pStore(0, 1), pStore(4, 2), pStore(8, 3),
+             Stmt::makeAssign(rv::T0,
+                 Expr::makeLoad(Expr::makeBin(BinOp::Add,
+                                               Expr::makeReg(rv::A0),
+                                               Expr::makeImm(4)),
+                                4, true))},
+            reg(rv::T0));
+        const auto regions = recoverConstInitRegions(fn, emptyElf);
+        CHECK(regions.size() == 1);
+        CHECK(regions[0].stmtCount == 3);
+        CHECK(fn.blocks[0].stmts.size() == 4);
+        CHECK(fn.blocks[0].stmts[3].value->kind == Expr::Kind::Load);
+    }
+    {
+        // Negative: gapped offsets do not tile -> no region.
+        Function fn = oneBlock(
+            {pStore(0, 1), pStore(8, 2), pStore(16, 3)}, imm(0));
+        CHECK(recoverConstInitRegions(fn, emptyElf).empty());
+    }
+    {
+        // Negative: an intervening (may-alias) store splits the run into
+        // singletons below the threshold.
+        Function fn = oneBlock(
+            {pStore(0, 1),
+             Stmt::makeStore(Expr::makeReg(rv::A1), imm(9), 4),
+             pStore(4, 2)}, imm(0));
+        CHECK(recoverConstInitRegions(fn, emptyElf).empty());
+    }
+    {
+        // Negative: non-constant stored value breaks the run.
+        Function fn = oneBlock(
+            {pStore(0, 1),
+             Stmt::makeStore(Expr::makeBin(BinOp::Add, reg(rv::A0),
+                                           imm(4)),
+                             reg(rv::A1), 4),
+             pStore(8, 3)}, imm(0));
+        CHECK(recoverConstInitRegions(fn, emptyElf).empty());
+    }
+    {
+        // Negative: a single store is below the aggregate threshold; two
+        // byte stores span only 2 bytes (< 4).
+        Function fn = oneBlock({pStore(0, 1)}, imm(0));
+        CHECK(recoverConstInitRegions(fn, emptyElf).empty());
+        Function fn2 = oneBlock(
+            {Stmt::makeStore(Expr::makeBin(BinOp::Add, reg(rv::A0),
+                                           imm(0)), imm('a'), 1),
+             Stmt::makeStore(Expr::makeBin(BinOp::Add, reg(rv::A0),
+                                           imm(1)), imm('b'), 1)},
+            imm(0));
+        CHECK(recoverConstInitRegions(fn2, emptyElf).empty());
+    }
+    {
+        // Negative: a read of a member slot before the run would observe
+        // the pre-initializer value -> region rejected.
+        Function fn = oneBlock(
+            {Stmt::makeAssign(rv::T0, reg(0x104)),
+             Stmt::makeAssign(0x104, imm(1)),
+             Stmt::makeAssign(0x108, imm(2))},
+            reg(rv::T0));
+        CHECK(recoverConstInitRegions(fn, emptyElf).empty());
+    }
+    {
+        // Positive dominance: slot assigns in the entry block, reads in a
+        // dominated successor -> region accepted.
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        b0.stmts = {Stmt::makeAssign(0x104, imm(5)),
+                    Stmt::makeAssign(0x108, imm(6))};
+        b0.term.kind = TermKind::Jump; b0.term.target = 0x1010;
+        b0.succ = {1};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x1010; b1.end = 0x1018;
+        b1.term.kind = TermKind::Return;
+        b1.term.retVal = Expr::makeBin(BinOp::Add, reg(0x104), reg(0x108));
+        fn.blocks = {b0, b1};
+        const auto regions = recoverConstInitRegions(fn, emptyElf);
+        CHECK(regions.size() == 1);
+        CHECK(regions[0].kind == ConstInitKind::SlotAssigns);
+    }
+    {
+        // Negative dominance: the same assigns in a non-dominating block
+        // while the entry block reads the slot -> rejected.
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        b0.stmts = {Stmt::makeAssign(rv::T0, reg(0x104))};
+        b0.term.kind = TermKind::CondJump;
+        b0.term.cond = imm(1);
+        b0.term.target = 0x1010; b0.term.fallthrough = 0x1020;
+        b0.succ = {1, 2};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x1010; b1.end = 0x1018;
+        b1.stmts = {Stmt::makeAssign(0x104, imm(5)),
+                    Stmt::makeAssign(0x108, imm(6))};
+        b1.term.kind = TermKind::Return; b1.term.retVal = imm(0);
+        BasicBlock b2;
+        b2.id = 2; b2.start = 0x1020; b2.end = 0x1028;
+        b2.term.kind = TermKind::Return; b2.term.retVal = reg(rv::T0);
+        fn.blocks = {b0, b1, b2};
+        CHECK(recoverConstInitRegions(fn, emptyElf).empty());
+    }
+}
+
+// Re-SSA between propagation stages: simplifyFunctionOnce runs the
+// substituteSsa/store-forwarding sweep, then cross-block store forwarding,
+// then a SECOND sweep on a freshly rebuilt SSA snapshot. The first sweep's
+// mutations (inlining, forwarded loads) change which versions are
+// single-use, but its useCounts were snapshotted beforehand — the second
+// sweep is what lets substituteSsa inline defs that only became
+// single-use after forwarding.
+void testReSsaFreshSnapshot() {
+    using namespace dc;
+    const auto mkFn = [](std::vector<Stmt> stmts) {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1010;
+        b.stmts = std::move(stmts);
+        b.term.kind = TermKind::Return;
+        fn.blocks = {b};
+        fn.entry = 0;
+        return fn;
+    };
+    // exprCost >= 3 so substituteSsa's multi-use guard applies: with two
+    // reads the def keeps its temporary; with one read it inlines.
+    const auto bigExpr = [] {
+        return Expr::makeBin(BinOp::Add,
+            Expr::makeBin(BinOp::Mul,
+                Expr::makeReg(rv::A0), Expr::makeReg(rv::A1)),
+            Expr::makeReg(rv::A2));
+    };
+
+    // Positive: `t0 = <big>; *t0 = <big2>; t1 = *t0; call(t1, t1+1)`.
+    // The intra-block store-to-load fact forwards the load to the stored
+    // expression, eliminating the second read of t0 — but t1 keeps two
+    // reads (the call args) so its multi-use def survives and NOTHING in
+    // the round shrinks the statement count. The outer simplifyFunction
+    // fixpoint therefore stops after this round; only the in-round
+    // fresh-SSA second sweep sees t0 as single-use, inlines <big> into the
+    // surviving store address, and version-DCE removes the dead `t0 =` def.
+    {
+        const auto valExpr = [] {
+            return Expr::makeBin(BinOp::Add,
+                Expr::makeBin(BinOp::Mul,
+                    Expr::makeReg(rv::A3), Expr::makeReg(rv::A4)),
+                Expr::makeReg(rv::A5));
+        };
+        auto call = Stmt::makeCall(Expr::makeImm(0x2000),
+            std::vector<ExprPtr>{
+                Expr::makeReg(rv::T1),
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T1),
+                              Expr::makeImm(1)),
+            });
+        call.argCount = 2;
+        Function fn = mkFn({
+            Stmt::makeAssign(rv::T0, bigExpr()),
+            Stmt::makeStore(Expr::makeReg(rv::T0), valExpr(), 4),
+            Stmt::makeAssign(rv::T1,
+                Expr::makeLoad(Expr::makeReg(rv::T0), 4, true)),
+            call,
+        });
+        simplifyFunction(fn);
+        bool t0Def = false;
+        const Stmt* store = nullptr;
+        for (const auto& s : fn.blocks[0].stmts) {
+            if (s.kind == StmtKind::Assign && s.dst == rv::T0) t0Def = true;
+            if (s.kind == StmtKind::Store) store = &s;
+        }
+        CHECK(!t0Def);
+        CHECK(store != nullptr);
+        // The surviving store address is the inlined arithmetic tree, not
+        // a bare Reg(t0) read.
+        CHECK(store->addr && store->addr->kind == Expr::Kind::Bin);
+    }
+
+    // Negative control: same def, but the second read of t0 is a real use
+    // (`a0 = t0 + 1`, kept alive by the bare return's implicit a0 read), so
+    // no forwarding fires and the fresh snapshot still counts two uses —
+    // the multi-use def must NOT be inlined into the store address.
+    {
+        Function fn = mkFn({
+            Stmt::makeAssign(rv::T0, bigExpr()),
+            Stmt::makeStore(Expr::makeReg(rv::T0), Expr::makeImm(7), 4),
+            Stmt::makeAssign(rv::A0,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(1))),
+        });
+        simplifyFunction(fn);
+        bool t0Def = false;
+        bool storeRegAddr = false;
+        for (const auto& s : fn.blocks[0].stmts) {
+            if (s.kind == StmtKind::Assign && s.dst == rv::T0) t0Def = true;
+            if (s.kind == StmtKind::Store && s.addr &&
+                s.addr->kind == Expr::Kind::Reg && s.addr->reg == rv::T0)
+                storeRegAddr = true;
+        }
+        CHECK(t0Def);
+        CHECK(storeRegAddr);
+    }
+}
+
+int main() {
+    testDecode();
+    testLift();
+    testExpressions();
+    testRv32Wrap();
+    testRv32DivRem();
+    testMulHigh();
+    testIdiomFolds();
+    testTailCallArgsKept();
+    testPrepareCallsTrimsArgs();
+    testCallArgSetupSurvivesPropagation();
+    testDeadStoreSweep();
+    testStoreLoadForwarding();
+    testNarrowStoreLoadForwarding();
+    testOffsetStoreLoadForwarding();
+    testCrossBlockStoreLoadForwarding();
+    testAbiReadWriteModels();
+    testInferRegTypes();
+    testDeadCallResults();
+    testEmitForLoop();
+    testEmitForInitFold();
+    testEmitDoWhile();
+    testEmitDoWhileBodyGuard();
+    testEmitGuardedWhileCondReads();
+    testVoidReturns();
+    testEntryConstProp();
+    testLivenessParams();
+    testCallArgsLoop();
+    testDecodeRvc();
+    testRvcExpand();
+    testRvcEmuParity();
+    testElfLoader();
+    testElfRelocations();
+    testIndirectJumpCfg();
+    testEmitPolish();
+    testFrameRecovery();
+    testFrameRecoveryAbort();
+    testFrameRecoveryOverlapAbort();
+    testFramePointerRecovery();
+    testFrameStructRecovery();
+    testSignatureAndSimplify();
+    testSsaStraightLine();
+    testSsaDiamondPhi();
+    testSsaLoopPhi();
+    testSsaCallClobber();
+    testSsaPropagation();
+    testCse();
+    testVersionDce();
+    testPathConditions();
+    testReturnValueFolding();
+    testCrossBlockCse();
+    testSplitLoopSteps();
+    testFoldTailCallArgs();
+    testDropRedundantZeroInits();
+    testJumpToSharedReturn();
+    testStoreAddrInliningRepro();
+    testAdjacentAssignMerge();
+    testImpureSingleUseInline();
+    testSelfRefInline();
+    testFoldConstCalls();
+    testFoldPow2DivRem();
+    testFoldGuardedElseReturn();
+    testEmitFrameSlots();
+    testSplitRegVersions();
+    testSplitRegVersionsDeadMerge();
+    testSplitRegVersionsBareReturn();
+    testPtrPtrArith();
+    testPtrDifference();
+    testSplitRegVersionsCopySource();
+    testSplitRegVersionsCounterPointer();
+    testPtrObjAssignCast();
+    testStringUseAnnotation();
+    testStructurerContinueArm();
+    testStructurerRedundantElse();
+    testRedundantLoadElim();
+    testCoalescePseudoRegs();
+    testAnnotateCallArgsIdempotent();
+    testMergeIdenticalReturns();
+    testRecoverArithIdioms();
+    testStructurerSelfLoopDoWhile();
+    testStructurerSplitConditionWhile();
+    testStringLiteralReturnType();
+    testDwarfParse();
+    testDwarfMalformed();
+    testSourceLineMarks();
+    testProjectSaveLoad();
+    testBitmanipDecode();
+    testBitmanipEmu();
+    testZicsr();
+    testAtomic();
+    testInterpAuditFixes();
+    testFp();
+    testEmitAuditFixes();
+    testFpAbi();
+    testFpCallSignatures();
+    testBitfieldRecovery();
+    testBitfieldExtended();
+    testFrameBitfieldRecovery();
+    testIsaDecodeRegressions();
+    testDecodeFuzz();
+    testExternRelocations();
+    testSretDetection();
+    testIndirectCallTargetSets();
+    testTableCallTargets();
+    testVarArgsDetection();
+    testSwitchEnumRecovery();
+    testCompareChainSwitch();
+    testParamRanking();
+    testConstInitRecovery();
+    testReSsaFreshSnapshot();
+    failures += runStrippedTests();
+    failures += runSwitchTests();
+    if (failures != 0) {
+        std::cerr << failures << " test(s) failed\n";
+        return 1;
+    }
+    std::cout << "all tests passed\n";
+    return 0;
+}

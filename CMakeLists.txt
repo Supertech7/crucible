@@ -1,0 +1,861 @@
+cmake_minimum_required(VERSION 3.25)
+project(riscv_decomp LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+add_library(dc
+    src/ir.cpp
+    src/elf.cpp
+    src/riscv.cpp
+    src/cfg.cpp
+    src/passes.cpp
+    src/emit.cpp
+    src/dwarf.cpp
+    src/ssa.cpp
+    src/interp.cpp
+    src/project.cpp
+    src/mcp.cpp
+)
+target_include_directories(dc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+if(MSVC)
+    target_compile_options(dc PRIVATE /W4)
+else()
+    target_compile_options(dc PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_executable(riscv-decomp src/main.cpp)
+target_link_libraries(riscv-decomp PRIVATE dc)
+
+if(MINGW)
+    # Keep the tools self-contained when built with the MinGW toolchain.
+    target_link_options(riscv-decomp PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET riscv-decomp POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:riscv-decomp>")
+endif()
+
+enable_testing()
+
+add_executable(dc_tests tests/tests.cpp tests/stripped_tests.cpp tests/switch_tests.cpp)
+target_link_libraries(dc_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_tests>")
+endif()
+add_test(NAME dc_tests COMMAND dc_tests)
+
+# Standalone DWARF parser tests (pre-DWARF5 line/info headers, .debug_loc,
+# malformed-input hardening). Separate executable: the shared dc_tests
+# harness is owned by another workstream.
+add_executable(dc_dwarf_tests tests/dwarf_tests.cpp)
+target_link_libraries(dc_dwarf_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_dwarf_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_dwarf_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_dwarf_tests>")
+endif()
+add_test(NAME dc_dwarf_tests COMMAND dc_dwarf_tests)
+
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    set(DC_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/sample.elf")
+    add_test(NAME make_fixture
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/make_fixture.py ${DC_FIXTURE})
+    set_tests_properties(make_fixture PROPERTIES FIXTURES_SETUP sample_elf)
+
+    add_test(NAME decompile_add COMMAND $<TARGET_FILE:riscv-decomp> --func add ${DC_FIXTURE})
+    set_tests_properties(decompile_add PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "a0 \\+ a1")
+
+    add_test(NAME decompile_max COMMAND $<TARGET_FILE:riscv-decomp> --func max ${DC_FIXTURE})
+    set_tests_properties(decompile_max PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return a0 < a1 \\? a1 : a0")
+
+    add_test(NAME decompile_sum_to COMMAND $<TARGET_FILE:riscv-decomp> --func sum_to ${DC_FIXTURE})
+    set_tests_properties(decompile_sum_to PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "for \\(int32_t t1 = 1\\; a0 >= t1\\; t1 \\+= 1\\)")
+
+    add_test(NAME decompile_sum_to_flat COMMAND $<TARGET_FILE:riscv-decomp> --no-structure --func sum_to ${DC_FIXTURE})
+    set_tests_properties(decompile_sum_to_flat PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "goto")
+
+    add_test(NAME decompile_main COMMAND $<TARGET_FILE:riscv-decomp> --func main ${DC_FIXTURE})
+    set_tests_properties(decompile_main PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "add\\("
+        FAIL_REGULAR_EXPRESSION "intptr_t")
+
+    # Recursive export: --with-callees emits main plus its direct callee add.
+    # Export mode keeps the call visible (no whole-program call folding).
+    add_test(NAME decompile_recursive_main COMMAND $<TARGET_FILE:riscv-decomp> --func main --with-callees ${DC_FIXTURE})
+    set_tests_properties(decompile_recursive_main PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return add\\(2, 3\\).*int32_t add\\(int32_t a0, int32_t a1\\) \\{.*return a0 \\+ a1"
+        FAIL_REGULAR_EXPRESSION "return 5"
+)
+
+    # Tail-call expansion: tail's `jal x0, add` must pull add into the export.
+    add_test(NAME decompile_recursive_tail COMMAND $<TARGET_FILE:riscv-decomp> --func tail --with-callees ${DC_FIXTURE})
+    set_tests_properties(decompile_recursive_tail PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return add\\(5, 7\\).*int32_t add\\(int32_t a0, int32_t a1\\) \\{"
+)
+
+    # Constant-call folding is skipped in export mode, so callmax keeps the
+    # max(4, 9) call even though max's body is also emitted.
+    add_test(NAME decompile_recursive_callmax COMMAND $<TARGET_FILE:riscv-decomp> --func callmax --with-callees ${DC_FIXTURE})
+    set_tests_properties(decompile_recursive_callmax PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return max\\(4, 9\\).*int32_t max\\(int32_t a0, int32_t a1\\) \\{"
+        FAIL_REGULAR_EXPRESSION "return 9"
+)
+
+    add_test(NAME decompile_recursive_output COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_recursive.py --decomp $<TARGET_FILE:riscv-decomp> --elf ${DC_FIXTURE})
+    set_tests_properties(decompile_recursive_output PROPERTIES
+        FIXTURES_REQUIRED sample_elf)
+
+    # Call-graph queries exercise direct calls and tail-call edges without
+    # emitting pseudo-C.
+    add_test(NAME callgraph_queries COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_callgraph.py --decomp $<TARGET_FILE:riscv-decomp> --elf ${DC_FIXTURE})
+    set_tests_properties(callgraph_queries PROPERTIES
+        FIXTURES_REQUIRED sample_elf)
+
+    # --stats reports IR sizes on stderr without polluting pseudo-C stdout.
+    add_test(NAME stats_report COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_stats.py --decomp $<TARGET_FILE:riscv-decomp> --elf ${DC_FIXTURE})
+    set_tests_properties(stats_report PROPERTIES
+        FIXTURES_REQUIRED sample_elf)
+
+    # --progress reports per-function build order on stderr only.
+    add_test(NAME progress_report COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_progress.py --decomp $<TARGET_FILE:riscv-decomp> --elf ${DC_FIXTURE})
+    set_tests_properties(progress_report PROPERTIES
+        FIXTURES_REQUIRED sample_elf)
+
+    # --jobs must preserve deterministic --all output order/content.
+    add_test(NAME parallel_all COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_parallel.py --decomp $<TARGET_FILE:riscv-decomp> --elf ${DC_FIXTURE})
+    set_tests_properties(parallel_all PROPERTIES
+        FIXTURES_REQUIRED sample_elf)
+
+    # --depth bounds recursive export: 0 keeps only the selected function.
+    add_test(NAME depth_export COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_depth.py --decomp $<TARGET_FILE:riscv-decomp> --elf ${DC_FIXTURE})
+    set_tests_properties(depth_export PROPERTIES
+        FIXTURES_REQUIRED sample_elf)
+
+    # --mcp JSON-RPC 2.0 stdio server: initialize/tools-list/tools-call.
+    add_test(NAME mcp_server COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_mcp.py --decomp $<TARGET_FILE:riscv-decomp> --elf ${DC_FIXTURE})
+    set_tests_properties(mcp_server PROPERTIES
+        FIXTURES_REQUIRED sample_elf)
+
+    add_test(NAME decompile_locals COMMAND $<TARGET_FILE:riscv-decomp> --func locals ${DC_FIXTURE})
+    set_tests_properties(decompile_locals PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return tmp_0 \\* tmp_1"
+        FAIL_REGULAR_EXPRESSION "intptr_t")
+
+    # keepslot's s0 save slot forwards to the entry value, so the spill
+    # dance collapses; the post-restore read keeps `s0` live.
+    add_test(NAME decompile_keepslot COMMAND $<TARGET_FILE:riscv-decomp> --func keepslot ${DC_FIXTURE})
+    set_tests_properties(decompile_keepslot PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return s0 \\+ 1"
+        FAIL_REGULAR_EXPRESSION "local_8")
+
+    # byteframe's sb has no surviving reader (the lbu was forwarded to 65),
+    # but the frame store itself must remain: stack bytes are observable.
+    add_test(NAME decompile_byteframe COMMAND $<TARGET_FILE:riscv-decomp> --func byteframe ${DC_FIXTURE})
+    set_tests_properties(decompile_byteframe PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "sp -= 16.*sp\\[8\\] = 65")
+
+    add_test(NAME decompile_rvc COMMAND $<TARGET_FILE:riscv-decomp> --func rvc ${DC_FIXTURE})
+    set_tests_properties(decompile_rvc PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return a0 < 10 \\?"
+        FAIL_REGULAR_EXPRESSION "intptr_t")
+
+    add_test(NAME decompile_rvc2 COMMAND $<TARGET_FILE:riscv-decomp> --func rvc2 ${DC_FIXTURE})
+    set_tests_properties(decompile_rvc2 PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return add\\(7, 7\\)"
+        FAIL_REGULAR_EXPRESSION "sp = sp")
+
+    add_test(NAME decompile_rvbranch COMMAND $<TARGET_FILE:riscv-decomp> --func rvbranch ${DC_FIXTURE})
+    set_tests_properties(decompile_rvbranch PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return !a0 \\? 1 : 2")
+
+    add_test(NAME decompile_wrap COMMAND $<TARGET_FILE:riscv-decomp> --func wrap ${DC_FIXTURE})
+    set_tests_properties(decompile_wrap PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "2147483647|0x7fffffff")
+
+    add_test(NAME decompile_divzero COMMAND $<TARGET_FILE:riscv-decomp> --func divzero ${DC_FIXTURE})
+    set_tests_properties(decompile_divzero PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return -1\;")
+
+    add_test(NAME decompile_mulhigh COMMAND $<TARGET_FILE:riscv-decomp> --func mulhigh ${DC_FIXTURE})
+    set_tests_properties(decompile_mulhigh PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "int64_t")
+
+    add_test(NAME decompile_mulhu COMMAND $<TARGET_FILE:riscv-decomp> --func mulhu ${DC_FIXTURE})
+    set_tests_properties(decompile_mulhu PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "uint64_t")
+
+    add_test(NAME decompile_mulhsu COMMAND $<TARGET_FILE:riscv-decomp> --func mulhsu ${DC_FIXTURE})
+    set_tests_properties(decompile_mulhsu PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "int64_t.*uint64_t")
+
+    # Nested loops: inner for-loop inside an outer one, with the inner
+    # preheader init folded into the inner for-header.
+    add_test(NAME decompile_nestloop COMMAND $<TARGET_FILE:riscv-decomp> --func nestloop ${DC_FIXTURE})
+    set_tests_properties(decompile_nestloop PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "for \\(int32_t t1 = 0\\; t1 < a0\\; t1 \\+= 1\\).*for \\(int32_t t2 = 0\\; t2 < t1\\; t2 \\+= 1\\).*t0 \\+= t2.*return t0"
+        FAIL_REGULAR_EXPRESSION "while|goto"
+)
+
+    # Aggregate recovery: mixed-width constant-offset fields through one
+    # base print as packed-struct member accesses, not byte arithmetic.
+    add_test(NAME decompile_structfn COMMAND $<TARGET_FILE:riscv-decomp> --func structfn ${DC_FIXTURE})
+    set_tests_properties(decompile_structfn PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "struct __attribute__\\(\\(packed\\)\\) S_a0.*int32_t f_0.*int8_t f_4.*int16_t f_6.*\\(struct S_a0 \\*\\)\\(a0\\)\\)->f_0 = a1.*\\)->f_4 = a1.*->f_6 \\+ a1"
+        FAIL_REGULAR_EXPRESSION "char \*\\)a0 \\+ 6"
+)
+
+    # Symbolic multi-block inlining: callmaxv's `return max(a, b)` merges
+    # max's two-arm diamond into a select under --all.
+    add_test(NAME decompile_callmaxv COMMAND $<TARGET_FILE:riscv-decomp> --all ${DC_FIXTURE})
+    set_tests_properties(decompile_callmaxv PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "callmaxv\\(int32_t a0, int32_t a1\\) \\{[^}]*return a0 >= a1 \\? a0 : a1"
+        FAIL_REGULAR_EXPRESSION "callmaxv\\(int32_t a0, int32_t a1\\) \\{[^}]*max\\(")
+
+    # Interprocedural argument types: ustash's srl recovers uint32_t for its
+    # first param; wrapustash passes a0 straight through, so the callee's
+    # param type must flow back and its own a0 print uint32_t.
+    add_test(NAME decompile_wrapustash COMMAND $<TARGET_FILE:riscv-decomp> --func wrapustash ${DC_FIXTURE})
+    set_tests_properties(decompile_wrapustash PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "wrapustash\\(uint32_t a0, int32_t a1\\).*ustash\\(a0,"
+        FAIL_REGULAR_EXPRESSION "wrapustash\\(int32_t a0"
+)
+
+    add_test(NAME decompile_ustash COMMAND $<TARGET_FILE:riscv-decomp> --func ustash ${DC_FIXTURE})
+    set_tests_properties(decompile_ustash PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "ustash\\(uint32_t a0, int32_t \\* a1\\).*return a0\\;"
+)
+
+    # Tail-call argument feedback: tailustash ends in `jal x0, ustash`, so its
+    # a0 is only read implicitly as the tail call's first argument — the
+    # callee's uint32_t param must flow back through the TailCall terminator.
+    add_test(NAME decompile_tailustash COMMAND $<TARGET_FILE:riscv-decomp> --func tailustash ${DC_FIXTURE})
+    set_tests_properties(decompile_tailustash PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "tailustash\\(uint32_t a0, int32_t a1\\).*return ustash\\(a0,"
+        FAIL_REGULAR_EXPRESSION "tailustash\\(int32_t a0"
+)
+
+    # Multi-hop argument feedback: midustash passes a0 to ustash (one hop);
+    # deepustash tail-calls midustash, so its a0 only recovers uint32_t when
+    # the callee cache feeds midustash its own argument feedback. This also
+    # pins the knownArity fix: pass-through callees that never write their
+    # argument registers must still report their true arity.
+    add_test(NAME decompile_midustash COMMAND $<TARGET_FILE:riscv-decomp> --func midustash ${DC_FIXTURE})
+    set_tests_properties(decompile_midustash PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "midustash\\(uint32_t a0, int32_t a1\\).*return ustash\\(a0,"
+        FAIL_REGULAR_EXPRESSION "midustash\\(int32_t a0"
+)
+
+    add_test(NAME decompile_deepustash COMMAND $<TARGET_FILE:riscv-decomp> --func deepustash ${DC_FIXTURE})
+    set_tests_properties(decompile_deepustash PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "deepustash\\(uint32_t a0, int32_t a1\\).*return midustash\\(a0, a1\\)"
+        FAIL_REGULAR_EXPRESSION "deepustash\\(void\\)|deepustash\\(int32_t a0"
+)
+
+    add_test(NAME decompile_strref COMMAND $<TARGET_FILE:riscv-decomp> --func strref ${DC_FIXTURE})
+    set_tests_properties(decompile_strref PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "char str_2040\\[15\\] = \"Hidden string!\".*uint8_t \\* strref\\(void\\).*return \\(uint8_t \\*\\)\\(str_2040")
+
+    # gvar is a 4-byte STT_OBJECT accessed only as int32_t: it collapses to
+    # a scalar global and references print the bare name.
+    add_test(NAME decompile_gstore COMMAND $<TARGET_FILE:riscv-decomp> --func gstore ${DC_FIXTURE})
+    set_tests_properties(decompile_gstore PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "int32_t gvar = 42;.*gvar = a0\;"
+)
+
+    add_test(NAME decompile_gload COMMAND $<TARGET_FILE:riscv-decomp> --func gload ${DC_FIXTURE})
+    set_tests_properties(decompile_gload PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return 42\;")
+
+    # cpbyte's `q = p` copy survives in a successor block, so pointer
+    # candidacy must flow backward through it: a0 recovers as uint8_t *.
+    add_test(NAME decompile_cpbyte COMMAND $<TARGET_FILE:riscv-decomp> --func cpbyte ${DC_FIXTURE})
+    set_tests_properties(decompile_cpbyte PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "cpbyte\\(uint8_t \\* a0, int32_t a1\\).*uint8_t \\* t0 = a0\\;.*return !a1 \\? t0\\[1\\] : \\*t0\\;"
+)
+
+    # cpadd has the same copy shape but feeds arithmetic: no pointer leak.
+    add_test(NAME decompile_cpadd COMMAND $<TARGET_FILE:riscv-decomp> --func cpadd ${DC_FIXTURE})
+    set_tests_properties(decompile_cpadd PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "cpadd\\(int32_t a0, int32_t a1\\).*int32_t t0 = a0\\;"
+)
+
+    # zmem's induction pointer lives in a1 and self-increments inside a
+    # loop whose header is the entry block: the back-edge SSA phi must
+    # keep `a1 += 1` alive, and self-arith + byte accesses recover
+    # uint8_t *.
+    add_test(NAME decompile_zmem COMMAND $<TARGET_FILE:riscv-decomp> --func zmem ${DC_FIXTURE})
+    set_tests_properties(decompile_zmem PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "zmem\\(uint8_t \\* a1\\).*a1 \\+= 1\\;"
+)
+
+    # retp is zmem's shape with the pointer in a0 and returned: the
+    # implicit `return a0` read is pointer-compatible, so the signature
+    # recovers `uint8_t *` on both the parameter and the return type.
+    add_test(NAME decompile_retp COMMAND $<TARGET_FILE:riscv-decomp> --func retp ${DC_FIXTURE})
+    set_tests_properties(decompile_retp PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "uint8_t \\* retp\\(uint8_t \\* a0\\).*a0 \\+= 1\\;.*return a0\\;"
+)
+
+    # zpend's `end` register is never dereferenced — only compared — so it
+    # recovers as a pointer purely through the derived-def (`a2 = a0 + a1`)
+    # and anchored-comparison rules, inheriting a0's byte element width.
+    # The complex `return t2 + a1` keeps the return type int32_t even
+    # though a0 is pointer-typed.
+    add_test(NAME decompile_zpend COMMAND $<TARGET_FILE:riscv-decomp> --func zpend ${DC_FIXTURE})
+    set_tests_properties(decompile_zpend PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "int32_t zpend\\(uint8_t \\* a0, int32_t a1\\).*uint8_t \\* a2 = a0 \\+ a1.*a0 != a2.*return t2 \\+ a1\\;"
+)
+
+    add_test(NAME decompile_tail COMMAND $<TARGET_FILE:riscv-decomp> --func tail ${DC_FIXTURE})
+    set_tests_properties(decompile_tail PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return add\\(5, 7\\)\;")
+
+    add_test(NAME decompile_ifelse COMMAND $<TARGET_FILE:riscv-decomp> --func ifelse ${DC_FIXTURE})
+    set_tests_properties(decompile_ifelse PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return a0 < a1 \\? a1 - a0")
+
+    add_test(NAME decompile_nested COMMAND $<TARGET_FILE:riscv-decomp> --func nested ${DC_FIXTURE})
+    set_tests_properties(decompile_nested PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return a0 < a1 \\? \\(a0 >= a2 \\? 2 : 1\\) : 3\\;")
+
+    add_test(NAME decompile_loopbreak COMMAND $<TARGET_FILE:riscv-decomp> --func loopbreak ${DC_FIXTURE})
+    set_tests_properties(decompile_loopbreak PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "for \\(\; a0 > 0\; a0 -= 1\\)")
+
+    # loopexit's guarded do-while rotates to a plain while: the else's
+    # `return 0` equals `return t0` under the guard env (t0 = 0), so
+    # foldGuardedElseReturn retargets the else edge and emitGuardedWhile
+    # absorbs the matching guard.
+    add_test(NAME decompile_loopexit COMMAND $<TARGET_FILE:riscv-decomp> --func loopexit ${DC_FIXTURE})
+    set_tests_properties(decompile_loopexit PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "while \\(a0 > 0\\) \\{.*return t0\\;"
+)
+
+    add_test(NAME decompile_loopcont COMMAND $<TARGET_FILE:riscv-decomp> --func loopcont ${DC_FIXTURE})
+    set_tests_properties(decompile_loopcont PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "continue\;")
+
+    # forcont: an inner loop edge targets the *enclosing* for-loop's latch.
+    # The goto must land on the loop's continue label (step+cond), never on
+    # the block before `for (` which would re-run the init.
+    add_test(NAME decompile_forcont COMMAND $<TARGET_FILE:riscv-decomp> --func forcont ${DC_FIXTURE})
+    set_tests_properties(decompile_forcont PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "goto L_cont_1a2e"
+        FAIL_REGULAR_EXPRESSION "goto L_1a5a")
+
+    add_test(NAME decompile_idioms COMMAND $<TARGET_FILE:riscv-decomp> --func idioms ${DC_FIXTURE})
+    set_tests_properties(decompile_idioms PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return \\(a0 << 1\\) \\+ 4"
+        FAIL_REGULAR_EXPRESSION "a0 \\+ a0;0 - a0;a0 \\^ -1;a0 % 1;\\* -1;\\| -1")
+
+    # guard: && / || guard diamonds collapse into merged conditions.
+    add_test(NAME decompile_guard COMMAND $<TARGET_FILE:riscv-decomp> --func guard ${DC_FIXTURE})
+    set_tests_properties(decompile_guard PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "\|\|"
+        FAIL_REGULAR_EXPRESSION "goto L_")
+
+    # sdiv's signed div/rem by 8 print as `/` and `%`: foldPow2DivRem
+    # re-materializes the makeBin fixup expansion into Div/Rem nodes.
+    add_test(NAME decompile_sdiv COMMAND $<TARGET_FILE:riscv-decomp> --func sdiv ${DC_FIXTURE})
+    set_tests_properties(decompile_sdiv PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return a0 / 8 \\+ a0 % 8\\;")
+
+    # absld: both the word load and the byte load from read-only .rodata
+    # fold to the file bytes — the whole body collapses to a constant.
+    add_test(NAME decompile_absld COMMAND $<TARGET_FILE:riscv-decomp> --func absld ${DC_FIXTURE})
+    set_tests_properties(decompile_absld PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return 0x1278"
+        FAIL_REGULAR_EXPRESSION "intptr_t..0x200")
+    add_test(NAME decompile_absld_offset COMMAND $<TARGET_FILE:riscv-decomp> --func absld ${DC_FIXTURE})
+    set_tests_properties(decompile_absld_offset PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "0x1278"
+        FAIL_REGULAR_EXPRESSION "&rodata")
+
+    # iarr: uniform aligned word accesses at offsets 0/4/8 recover the
+    # 12-byte STT_OBJECT as `int32_t iarr[3]`; arrset's store prints scaled
+    # element arithmetic (`iarr + 1`), arrsum's folded loads still count
+    # toward the element type via the pre-fold width capture.
+    add_test(NAME decompile_typed_array COMMAND $<TARGET_FILE:riscv-decomp> --func arrset ${DC_FIXTURE})
+    set_tests_properties(decompile_typed_array PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "int32_t iarr\\[3\\] = \\{10, 20, 30\\}.*\\*\\(int32_t \\*\\)\\(iarr \\+ 1\\) = a0"
+        FAIL_REGULAR_EXPRESSION "uint8_t iarr"
+)
+    add_test(NAME decompile_typed_array_loads COMMAND $<TARGET_FILE:riscv-decomp> --func arrsum ${DC_FIXTURE})
+    set_tests_properties(decompile_typed_array_loads PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "int32_t iarr\\[3\\]"
+        FAIL_REGULAR_EXPRESSION "uint8_t iarr")
+
+    # uarr: lhu/sh accesses at halfword offsets recover the 16-byte
+    # STT_OBJECT as `uint16_t uarr[8]` — all surviving loads are
+    # zero-extending (the folded 0x8001 element proves it). uarrset's
+    # store-only view stays conservatively signed in --func mode.
+    add_test(NAME decompile_unsigned_array COMMAND $<TARGET_FILE:riscv-decomp> --func uarrsum ${DC_FIXTURE})
+    set_tests_properties(decompile_unsigned_array PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "uint16_t uarr\\[8\\]"
+        FAIL_REGULAR_EXPRESSION "\\bint16_t uarr")
+    add_test(NAME decompile_unsigned_array_store COMMAND $<TARGET_FILE:riscv-decomp> --func uarrset ${DC_FIXTURE})
+    set_tests_properties(decompile_unsigned_array_store PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "uarr \\+ 1")
+    add_test(NAME decompile_ipcall COMMAND $<TARGET_FILE:riscv-decomp> --func ipcall ${DC_FIXTURE})
+    set_tests_properties(decompile_ipcall PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return max\\(a0, 7\\)"
+        FAIL_REGULAR_EXPRESSION "\\(\\*\\)")
+
+    # tabone calls through a function-pointer table whose every slot is
+    # `add`: the mask-bounded index proves the singleton target set, so the
+    # jalr folds to a direct `add(...)` call — no function-pointer cast.
+    add_test(NAME decompile_tabone COMMAND $<TARGET_FILE:riscv-decomp> --func tabone ${DC_FIXTURE})
+    set_tests_properties(decompile_tabone PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return add\\(a0, a1\\)"
+        FAIL_REGULAR_EXPRESSION "\\(\\(int32_t")
+
+    # tabcall's four-slot table proves a multi-target set: the emitted call
+    # stays indirect (function-pointer cast), but --list-callees (checked in
+    # check_callgraph.py) reports real edges to add/max/sum_to/main.
+    add_test(NAME decompile_tabcall COMMAND $<TARGET_FILE:riscv-decomp> --func tabcall ${DC_FIXTURE})
+    set_tests_properties(decompile_tabcall PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "\\(\\(int32_t \\(\\*\\)"
+        FAIL_REGULAR_EXPRESSION "return add\\(")
+
+    # aliasst: a store through a different address expression must kill a
+    # potentially-aliased mem fact — `return *a0` may observe gvar's store.
+    add_test(NAME decompile_aliasst COMMAND $<TARGET_FILE:riscv-decomp> --func aliasst ${DC_FIXTURE})
+    set_tests_properties(decompile_aliasst PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return \\*a0")
+    # wstep: `t1 = a0 + 4` on an int32_t* is a 4-BYTE offset in the machine;
+    # the emitted form must spell byte arithmetic, not C element scaling.
+    add_test(NAME decompile_wstep COMMAND $<TARGET_FILE:riscv-decomp> --func wstep ${DC_FIXTURE})
+    set_tests_properties(decompile_wstep PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "intptr_t\\)a0 \\+ 4"
+        FAIL_REGULAR_EXPRESSION "\\* \\*\\)|a0 \\+ \\(intptr_t\\)4")
+
+    # msgld reads a printable STT_OBJECT: contents emit as a C string
+    # literal; the byte load itself folds to 'D' (0x44 = 68).
+    add_test(NAME decompile_msgld_string COMMAND $<TARGET_FILE:riscv-decomp> --func msgld ${DC_FIXTURE})
+    set_tests_properties(decompile_msgld_string PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "char msg\\[14\\] = \"Decompile me!\"")
+    add_test(NAME decompile_msgld_ref COMMAND $<TARGET_FILE:riscv-decomp> --func msgld ${DC_FIXTURE})
+    set_tests_properties(decompile_msgld_ref PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return 68"
+        FAIL_REGULAR_EXPRESSION "&msg")
+
+    # callu32 returns retu32's uint32_t result directly: interprocedural
+    # return-type propagation must type the caller's a0 (and return) u32.
+    add_test(NAME decompile_callu32 COMMAND $<TARGET_FILE:riscv-decomp> --func callu32 ${DC_FIXTURE})
+    set_tests_properties(decompile_callu32 PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "uint32_t callu32.uint32_t a0"
+        FAIL_REGULAR_EXPRESSION "\\bint32_t callu32")
+
+    add_test(NAME decompile_idioms_not COMMAND $<TARGET_FILE:riscv-decomp> --func idioms ${DC_FIXTURE})
+    set_tests_properties(decompile_idioms_not PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return \\(a0 << 1\\) \\+ 4"
+        FAIL_REGULAR_EXPRESSION "a0 - -5")
+
+    add_test(NAME decompile_deadcall COMMAND $<TARGET_FILE:riscv-decomp> --func deadcall ${DC_FIXTURE})
+    set_tests_properties(decompile_deadcall PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "add\\(a0, 5\\)\;"
+        FAIL_REGULAR_EXPRESSION "a0 = add\\(")
+
+    add_test(NAME decompile_poke COMMAND $<TARGET_FILE:riscv-decomp> --func poke ${DC_FIXTURE})
+    set_tests_properties(decompile_poke PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "void poke\\(int32_t \\* a1, int32_t a2\\)"
+        FAIL_REGULAR_EXPRESSION "return a0")
+
+    # The trailing `return;` in a void function is redundant and stripped;
+    # only the store remains.
+    add_test(NAME decompile_poke_ret COMMAND $<TARGET_FILE:riscv-decomp> --func poke ${DC_FIXTURE})
+    set_tests_properties(decompile_poke_ret PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "\\*a1 = a2"
+        FAIL_REGULAR_EXPRESSION "return")
+
+    # Memory-store DCE: the first store in deadstore is fully overwritten
+    # before any read/call/address change and must disappear (its 111 value
+    # setup included); the surviving store keeps the 222 value.
+    add_test(NAME decompile_deadstore COMMAND $<TARGET_FILE:riscv-decomp> --func deadstore ${DC_FIXTURE})
+    set_tests_properties(decompile_deadstore PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "a0 \\+ 222"
+        FAIL_REGULAR_EXPRESSION "111")
+
+    # Guards: an intervening load (livestore) or call (callstore) observes
+    # the first store, so BOTH stores must survive in each function.
+    add_test(NAME decompile_livestore COMMAND $<TARGET_FILE:riscv-decomp> --func livestore ${DC_FIXTURE})
+    set_tests_properties(decompile_livestore PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "a0 \\+ 111")
+
+    add_test(NAME decompile_livestore_second COMMAND $<TARGET_FILE:riscv-decomp> --func livestore ${DC_FIXTURE})
+    set_tests_properties(decompile_livestore_second PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "a0 \\+ 222")
+
+    add_test(NAME decompile_callstore COMMAND $<TARGET_FILE:riscv-decomp> --func callstore ${DC_FIXTURE})
+    set_tests_properties(decompile_callstore PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "a2 \\+ 111")
+
+    add_test(NAME decompile_callstore_second COMMAND $<TARGET_FILE:riscv-decomp> --func callstore ${DC_FIXTURE})
+    set_tests_properties(decompile_callstore_second PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "a2 \\+ 222")
+
+    # Cross-block forwarding: xblock stores through a0 in the entry block and
+    # loads the same address in a dominated successor; the load must be
+    # replaced by the stored value (a1 + 1) across the CFG edge.
+    add_test(NAME decompile_xblock COMMAND $<TARGET_FILE:riscv-decomp> --func xblock ${DC_FIXTURE})
+    set_tests_properties(decompile_xblock PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return a1 <= 0 \\? 0 : a1 \\+ 1\;")
+
+    add_test(NAME decompile_xblock_store COMMAND $<TARGET_FILE:riscv-decomp> --func xblock ${DC_FIXTURE})
+    set_tests_properties(decompile_xblock_store PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "\\*a0 = a1 \\+ 1\;")
+
+    # Type recovery: narrow loads recover int8_t/uint8_t locals and a byte
+    # pointer parameter for the all-width-1 address register.
+    add_test(NAME decompile_narrow COMMAND $<TARGET_FILE:riscv-decomp> --func narrow ${DC_FIXTURE})
+    set_tests_properties(decompile_narrow PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "uint8_t \\* a1")
+
+    add_test(NAME decompile_narrow_i8 COMMAND $<TARGET_FILE:riscv-decomp> --func narrow ${DC_FIXTURE})
+    set_tests_properties(decompile_narrow_i8 PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "\\*\\(int8_t \\*\\)\\(a1\\)")
+
+    add_test(NAME decompile_narrow_u8 COMMAND $<TARGET_FILE:riscv-decomp> --func narrow ${DC_FIXTURE})
+    set_tests_properties(decompile_narrow_u8 PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "return .*\\*a1")
+
+    # Unsigned-only definition recovers uint32_t parameter/return.
+    add_test(NAME decompile_udiv COMMAND $<TARGET_FILE:riscv-decomp> --func udiv ${DC_FIXTURE})
+    set_tests_properties(decompile_udiv PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "uint32_t udiv\\(uint32_t a0, uint32_t a1\\)")
+
+    # Pointer-offset addressing: parr's a1 is only ever a load/store base
+    # (with constant and scaled-index offsets), so it recovers int32_t *.
+    # Element-aligned word accesses print as indexing (`a1[1]`,
+    # `a1[a0 & 7]`); parrb's all-byte accesses recover uint8_t * and its
+    # odd byte offset prints as `a1[1]`.
+    add_test(NAME decompile_parr COMMAND $<TARGET_FILE:riscv-decomp> --func parr ${DC_FIXTURE})
+    set_tests_properties(decompile_parr PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "int32_t \\* a1")
+
+    add_test(NAME decompile_parr_elem COMMAND $<TARGET_FILE:riscv-decomp> --func parr ${DC_FIXTURE})
+    set_tests_properties(decompile_parr_elem PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "a1\\[1\\]"
+        FAIL_REGULAR_EXPRESSION "\\(char \\*\\)a1")
+
+    add_test(NAME decompile_parr_index COMMAND $<TARGET_FILE:riscv-decomp> --func parr ${DC_FIXTURE})
+    set_tests_properties(decompile_parr_index PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "a1\\[a0 & 7\\] =")
+
+    add_test(NAME decompile_parrb COMMAND $<TARGET_FILE:riscv-decomp> --func parrb ${DC_FIXTURE})
+    set_tests_properties(decompile_parrb PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "a1\\[1\\]"
+        FAIL_REGULAR_EXPRESSION "\\(char \\*\\)a1")
+
+    # Constant-call folding needs --all so the callee (max) is in the
+    # selected set; callmax's body must collapse to `return 9`.
+    add_test(NAME decompile_callmax COMMAND $<TARGET_FILE:riscv-decomp> --all ${DC_FIXTURE})
+    set_tests_properties(decompile_callmax PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "callmax\\(void\\) \\{[^}]*return 9"
+        FAIL_REGULAR_EXPRESSION "callmax\\(void\\) \\{[^}]*max\\(")
+
+    # Loop-callee folding: callsum's `return sum_to(4)` collapses to
+    # `return 10` through the bounded path exploration in evalLeafCall.
+    add_test(NAME decompile_callsum COMMAND $<TARGET_FILE:riscv-decomp> --all ${DC_FIXTURE})
+    set_tests_properties(decompile_callsum PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "callsum\\(void\\) \\{[^}]*return 10"
+        FAIL_REGULAR_EXPRESSION "callsum\\(void\\) \\{[^}]*sum_to\\(")
+
+    # Dead pure-call elimination: under --all, deadcall's unused-result call
+    # to the pure leaf `add` is erased (all callee-written registers are
+    # unobservable), leaving only the live computation.
+    add_test(NAME decompile_deadcall_all COMMAND $<TARGET_FILE:riscv-decomp> --all ${DC_FIXTURE})
+    set_tests_properties(decompile_deadcall_all PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "deadcall\\(int32_t a0\\) \\{[^}]*return a0 \\+ 1"
+        FAIL_REGULAR_EXPRESSION "deadcall\\(int32_t a0\\) \\{[^}]*add\\(")
+
+    # Offset forwarding: fldx's word store covers the halfword load at p+2
+    # and the byte load at p+3, so both narrow loads fold to byte-range
+    # extracts of the stored value instead of remaining Load nodes.
+    add_test(NAME decompile_fldx COMMAND $<TARGET_FILE:riscv-decomp> --func fldx ${DC_FIXTURE})
+    set_tests_properties(decompile_fldx PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "a1 >> 16"
+        FAIL_REGULAR_EXPRESSION "0x10000")
+
+    add_test(NAME decompile_fldx_byte COMMAND $<TARGET_FILE:riscv-decomp> --func fldx ${DC_FIXTURE})
+    set_tests_properties(decompile_fldx_byte PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "a1\\) >> 24")
+
+    # Fact concatenation: catb's two adjacent byte stores tile the halfword
+    # load, folding through mask merges to a single a1 & 0xffff. a1 is used
+    # only in unsigned contexts (srl + byte stores), so it recovers uint32_t.
+    add_test(NAME decompile_catb COMMAND $<TARGET_FILE:riscv-decomp> --func catb ${DC_FIXTURE})
+    set_tests_properties(decompile_catb PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "uint32_t a1.*return a1 & 0xffff"
+)
+
+    add_test(NAME list_functions COMMAND $<TARGET_FILE:riscv-decomp> --list ${DC_FIXTURE})
+    set_tests_properties(list_functions PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "sum_to")
+
+    add_test(NAME json_inventory COMMAND $<TARGET_FILE:riscv-decomp> --json ${DC_FIXTURE})
+    set_tests_properties(json_inventory PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "\"entry\": \"0x00001038\".*\"name\": \"sum_to\", \"addr\": \"0x00001018\", \"size\": 32"
+)
+
+    add_test(NAME fid_hash COMMAND $<TARGET_FILE:riscv-decomp> --fid ${DC_FIXTURE})
+    set_tests_properties(fid_hash PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "add @ 0x1000 .8 bytes. fid=0x159a5ba5bbe7ccc7.*sum_to @ 0x1018 .32 bytes. fid=0x4dd6652f8877e48a"
+)
+
+    add_test(NAME list_strings COMMAND $<TARGET_FILE:riscv-decomp> --list-strings ${DC_FIXTURE})
+    set_tests_properties(list_strings PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "0x2040  \"Hidden string!\"")
+
+    add_test(NAME xrefs_strref COMMAND $<TARGET_FILE:riscv-decomp>
+        --xrefs --func strref ${DC_FIXTURE})
+    set_tests_properties(xrefs_strref PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "strref @ 0x0000160e:.*str_2040 @ 0x00002040"
+)
+
+    add_test(NAME xrefs_msgld COMMAND $<TARGET_FILE:riscv-decomp>
+        --xrefs --func msgld ${DC_FIXTURE})
+    set_tests_properties(xrefs_msgld PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "msgld @ 0x00001492:.*msg @ 0x00002020"
+)
+
+    add_test(NAME xrefs_empty COMMAND $<TARGET_FILE:riscv-decomp>
+        --xrefs --func add ${DC_FIXTURE})
+    set_tests_properties(xrefs_empty PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "add @ 0x00001000: .no data refs.")
+
+    add_test(NAME refs_msg COMMAND $<TARGET_FILE:riscv-decomp>
+        --refs msg ${DC_FIXTURE})
+    set_tests_properties(refs_msg PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "refs to msg @ 0x00002020:.*msgld @ 0x00001492 -> msg @ 0x00002020"
+)
+
+    add_test(NAME refs_string COMMAND $<TARGET_FILE:riscv-decomp>
+        --refs str_2040 ${DC_FIXTURE})
+    set_tests_properties(refs_string PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "refs to str_2040 @ 0x00002040:.*strref @ 0x0000160e -> str_2040 @ 0x00002040"
+)
+
+    add_test(NAME refs_missing COMMAND $<TARGET_FILE:riscv-decomp>
+        --refs bogus ${DC_FIXTURE})
+    set_tests_properties(refs_missing PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        WILL_FAIL TRUE)
+
+    add_test(NAME dot_callgraph COMMAND $<TARGET_FILE:riscv-decomp> --dot ${DC_FIXTURE})
+    set_tests_properties(dot_callgraph PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "digraph calls.*\"n1078\" -> \"n1000\".*indirect")
+
+    add_test(NAME emulate_sum_to COMMAND $<TARGET_FILE:riscv-decomp>
+        --emulate sum_to 10 ${DC_FIXTURE})
+    set_tests_properties(emulate_sum_to PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "a0 = 0x00000037")
+
+    add_test(NAME emulate_multi_arg COMMAND $<TARGET_FILE:riscv-decomp>
+        --emulate add 40 2 ${DC_FIXTURE})
+    set_tests_properties(emulate_multi_arg PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "a0 = 0x0000002a")
+
+    add_test(NAME emulate_fault COMMAND $<TARGET_FILE:riscv-decomp>
+        --emulate 0xdeadbeef ${DC_FIXTURE})
+    set_tests_properties(emulate_fault PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        WILL_FAIL TRUE)
+
+    # zpend's derived-pointer loop sums n bytes from p and returns s + n:
+    # "Decom" = 488 + 5 = 493 = 0x1ed over the msg string at 0x2020.
+    add_test(NAME emulate_zpend COMMAND $<TARGET_FILE:riscv-decomp>
+        --emulate zpend 0x2020 5 ${DC_FIXTURE})
+    set_tests_properties(emulate_zpend PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "a0 = 0x000001ed")
+
+    add_test(NAME rename_func COMMAND $<TARGET_FILE:riscv-decomp>
+        --rename sum_to=mysum --func callsum ${DC_FIXTURE})
+    set_tests_properties(rename_func PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "int32_t mysum.*return mysum.4."
+)
+
+    add_test(NAME rename_addr COMMAND $<TARGET_FILE:riscv-decomp>
+        --rename 0x1018=mysum --func mysum ${DC_FIXTURE})
+    set_tests_properties(rename_addr PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "int32_t mysum")
+
+    add_test(NAME rename_missing COMMAND $<TARGET_FILE:riscv-decomp>
+        --rename bogus=x --func add ${DC_FIXTURE})
+    set_tests_properties(rename_missing PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        WILL_FAIL TRUE)
+
+    add_test(NAME type_rettype COMMAND $<TARGET_FILE:riscv-decomp>
+        --type sum_to=uint32_t --func sum_to ${DC_FIXTURE})
+    set_tests_properties(type_rettype PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "uint32_t sum_to.int32_t a0.")
+
+    add_test(NAME type_cascade COMMAND $<TARGET_FILE:riscv-decomp>
+        --type sum_to=uint32_t --func callsum ${DC_FIXTURE})
+    set_tests_properties(type_cascade PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "uint32_t callsum.void..*uint32_t sum_to"
+)
+
+    add_test(NAME type_params COMMAND $<TARGET_FILE:riscv-decomp>
+        --type "add=uint32_t(int32_t,uint32_t)" --func add ${DC_FIXTURE})
+    set_tests_properties(type_params PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        PASS_REGULAR_EXPRESSION "uint32_t add.int32_t a0, uint32_t a1.")
+
+    add_test(NAME type_bad COMMAND $<TARGET_FILE:riscv-decomp>
+        --type add=bogus --func add ${DC_FIXTURE})
+    set_tests_properties(type_bad PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        WILL_FAIL TRUE)
+
+    # Differential test: an independent RV32IM interpreter executes the fixture
+    # and compares against the recompiled decompiler output (return values and
+    # stack memory). Requires gcc/g++; skipped when unavailable.
+    if(NOT MSVC)
+        get_filename_component(DC_TOOLCHAIN_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        find_program(DC_DIFF_CC NAMES gcc PATHS "${DC_TOOLCHAIN_BIN}" NO_DEFAULT_PATH)
+        find_program(DC_DIFF_CXX NAMES g++ PATHS "${DC_TOOLCHAIN_BIN}" NO_DEFAULT_PATH)
+        if(NOT DC_DIFF_CC)
+            find_program(DC_DIFF_CC NAMES gcc)
+        endif()
+        if(NOT DC_DIFF_CXX)
+            find_program(DC_DIFF_CXX NAMES g++)
+        endif()
+        if(DC_DIFF_CC AND DC_DIFF_CXX)
+            add_test(NAME differential
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_differential.py
+                    --decomp $<TARGET_FILE:riscv-decomp>
+                    --elf ${DC_FIXTURE}
+                    --cc ${DC_DIFF_CC}
+                    --cxx ${DC_DIFF_CXX}
+                    --workdir ${CMAKE_CURRENT_BINARY_DIR}/difftest)
+            set_tests_properties(differential PROPERTIES
+                FIXTURES_REQUIRED sample_elf
+                SKIP_RETURN_CODE 77
+                TIMEOUT 600)
+        endif()
+    endif()
+
+    # Per-feature e2e test fragments (each workstream owns its own file).
+    include(${CMAKE_CURRENT_SOURCE_DIR}/tests/stripped_tests.cmake OPTIONAL)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/tests/switch_tests.cmake OPTIONAL)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/tests/raw_tests.cmake OPTIONAL)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/tests/search_tests.cmake OPTIONAL)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/tests/project_tests.cmake OPTIONAL)
+endif()
