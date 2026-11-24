@@ -17,7 +17,7 @@ namespace dc {
 using namespace detail;
 
 
-Signature analyzeSignature(const Function& fn) {
+Signature analyzeSignature(const Function& fn, const ArchInfo& arch) {
     const size_t n = fn.blocks.size();
     Signature sig;
     sig.returnsValue = false;
@@ -31,7 +31,7 @@ Signature analyzeSignature(const Function& fn) {
     // signatures keep the conservative a0 model.
     bool sawFpRet = false, sawIntRet = false;
     for (const auto& block : fn.blocks) {
-        switch (classifyExit(block)) {
+        switch (classifyExit(block, arch)) {
             case RetClass::Fp: sawFpRet = true; break;
             case RetClass::Int: sawIntRet = true; break;
             default: break;
@@ -51,31 +51,31 @@ Signature analyzeSignature(const Function& fn) {
             std::unordered_set<uint32_t> reads;
             collectReads(expr, reads);
             for (uint32_t r : reads) {
-                if (r == rv::X0) continue;
-                if (r == rv::A0) a0Used = true;
+                if (r == arch.conv.zeroReg) continue;
+                if (r == arch.conv.retReg) a0Used = true;
                 touched.insert(r);
                 if (!def[i].count(r)) use[i].insert(r);
             }
         };
         const auto noteWrite = [&](uint32_t r) {
-            if (r != rv::X0) def[i].insert(r);
+            if (r != arch.conv.zeroReg) def[i].insert(r);
         };
         const auto noteArgReads = [&](int argCount) {
             const int count = argCount >= 0 ? std::min(argCount, 8) : 8;
-            for (int j = 0; j < count; ++j) noteRead(Expr::makeReg(rv::A0 + static_cast<uint32_t>(j)));
+            for (int j = 0; j < count; ++j) noteRead(Expr::makeReg(arch.conv.intArgRegAt(j)));
         };
         const auto noteFpArgReads = [&](int fpArgCount) {
             const int count = fpArgCount >= 0 ? std::min(fpArgCount, 8) : 0;
             for (int j = 0; j < count; ++j)
-                noteRead(Expr::makeReg(rv::fpArgRegAt(static_cast<uint32_t>(j))));
+                noteRead(Expr::makeReg(arch.conv.fpArgRegAt(static_cast<uint32_t>(j))));
         };
         for (const auto& stmt : block.stmts) {
             switch (stmt.kind) {
                 case StmtKind::Assign:
                     noteRead(stmt.value);
                     noteWrite(stmt.dst);
-                    if (stmt.dst != rv::X0) touched.insert(stmt.dst);
-                    if (stmt.dst == rv::A0) sig.returnsValue = true;
+                    if (stmt.dst != arch.conv.zeroReg) touched.insert(stmt.dst);
+                    if (stmt.dst == arch.conv.retReg) sig.returnsValue = true;
                     break;
                 case StmtKind::Store:
                     noteRead(stmt.addr);
@@ -92,19 +92,19 @@ Signature analyzeSignature(const Function& fn) {
                             static_cast<size_t>(std::max(count, 0)), stmt.args.size());
                         for (size_t j = 0; j < na; ++j) {
                             if (stmt.args[j]) noteRead(stmt.args[j]);
-                            else noteRead(Expr::makeReg(rv::A0 + static_cast<uint32_t>(j)));
+                            else noteRead(Expr::makeReg(arch.conv.intArgRegAt(j)));
                         }
                         for (int j = static_cast<int>(na); j < count; ++j)
-                            noteRead(Expr::makeReg(rv::A0 + static_cast<uint32_t>(j)));
+                            noteRead(Expr::makeReg(arch.conv.intArgRegAt(j)));
                         noteFpArgReads(stmt.fpArgCount);
                     }
                     // A call clobbers exactly the caller-saved registers —
                     // integer and FP argument registers alike.
                     for (uint32_t r = 1; r < 32; ++r) {
-                        if (isCallerSaved(r)) noteWrite(r);
+                        if (isCallerSaved(r, arch)) noteWrite(r);
                     }
-                    for (uint32_t r = rv::F0; r <= rv::F31; ++r) {
-                        if (isCallerSaved(r)) noteWrite(r);
+                    for (uint32_t r : arch.regs.fpIds()) {
+                        if (isCallerSaved(r, arch)) noteWrite(r);
                     }
                     // a0 may hold the callee's result at a return.
                     sig.returnsValue = true;
@@ -118,12 +118,11 @@ Signature analyzeSignature(const Function& fn) {
                         // ecall/ebreak read a0..a7 as trap arguments —
                         // without these reads a syscall-only function's
                         // params look dead and its signature collapses.
-                        for (uint32_t r = rv::A0; r <= rv::A7; ++r) {
+                        for (uint32_t r : arch.conv.intArgRegs) {
                             noteRead(Expr::makeReg(r));
                             noteWrite(r);
                         }
-                        for (uint32_t r = rv::T0; r <= rv::T2; ++r) noteWrite(r);
-                        for (uint32_t r = rv::T3; r <= rv::T6; ++r) noteWrite(r);
+                        for (uint32_t r : arch.conv.scratchRegs) noteWrite(r);
                         sig.returnsValue = true;
                     }
                     break;
@@ -141,13 +140,13 @@ Signature analyzeSignature(const Function& fn) {
                 sig.returnsValue = true;
             } else if (fpReturn) {
                 // FP return: the bare `return fa0` reads fa0, not a0.
-                if (!def[i].count(rv::FA0)) use[i].insert(rv::FA0);
-            } else if (!def[i].count(rv::A0)) {
+                if (!def[i].count(arch.conv.fpRetReg)) use[i].insert(arch.conv.fpRetReg);
+            } else if (!def[i].count(arch.conv.retReg)) {
                 // Liveness only: the return reads whatever a0 holds, but that
                 // is not a genuine use for type recovery (see the phantom
-                // check below). Read-before-write still applies: a block that
+                // check below, arch). Read-before-write still applies: a block that
                 // defines a0 before returning does not expose it upward.
-                use[i].insert(rv::A0);
+                use[i].insert(arch.conv.retReg);
             }
         } else if (block.term.kind == TermKind::TailCall) {
             if (!block.term.tailArgs.empty()) {
@@ -202,20 +201,20 @@ Signature analyzeSignature(const Function& fn) {
         // Integer a0..a7 and FP fa0..fa7 are both ABI argument registers;
         // sorting below places every FP register after the integer ones,
         // matching the independent-sequence ABI layout.
-        if (isArgReg(r) || rv::isFpArgReg(r)) sig.params.push_back(r);
+        if (isArgReg(r, arch) || arch.conv.isFpArgReg(r)) sig.params.push_back(r);
     }
     // Return-type recovery. During the scan sig.returnsValue accumulated
     // "a0 is defined here" (explicit write, call, syscall, tail call). If a0
     // is never defined and its only read is the return itself, the function
     // returns void: the live-in a0 is a phantom parameter, so drop it. Any
     // other genuine use of a0 keeps the conservative int32_t type. An
-    // FP-returning function (fa0 carries the result) is a value return too.
+    // FP-returning function (fa0 carries the result, arch) is a value return too.
     sig.fpReturn = fpReturn;
     if (fpReturn) sig.returnsValue = true;
     if (sig.returnsValue || a0Used) {
         sig.returnsValue = true;
     } else {
-        sig.params.erase(std::remove(sig.params.begin(), sig.params.end(), rv::A0),
+        sig.params.erase(std::remove(sig.params.begin(), sig.params.end(), arch.conv.retReg),
                          sig.params.end());
     }
 
@@ -225,12 +224,12 @@ Signature analyzeSignature(const Function& fn) {
             sig.locals.push_back(r);
         }
     }
-    // a0 can be referenced only implicitly — a call result (`a0 = f()`) or
+    // a0 can be referenced only implicitly — a call result (`a0 = f(arch)`) or
     // the bare `return a0` / fall-off-end return — with no explicit assign
     // or read to mark it touched. It still needs a declaration.
     if (sig.returnsValue &&
-        std::find(sig.params.begin(), sig.params.end(), rv::A0) == sig.params.end() &&
-        std::find(sig.locals.begin(), sig.locals.end(), rv::A0) == sig.locals.end()) {
+        std::find(sig.params.begin(), sig.params.end(), arch.conv.retReg) == sig.params.end() &&
+        std::find(sig.locals.begin(), sig.locals.end(), arch.conv.retReg) == sig.locals.end()) {
         for (const auto& block : fn.blocks) {
             const bool viaCall =
                 !block.stmts.empty() && block.stmts.back().retResult;
@@ -244,17 +243,17 @@ Signature analyzeSignature(const Function& fn) {
             for (const auto& s : block.stmts)
                 if (s.kind == StmtKind::Call && s.resultUsed && !s.retResult) need = true;
             if (need) {
-                sig.locals.push_back(rv::A0);
+                sig.locals.push_back(arch.conv.retReg);
                 break;
             }
         }
     }
     // fa0 gets the same treatment for FP returns: referenced only implicitly
-    // (a `fa0 = f()` FP call result or the bare `return fa0`), it still needs
+    // (a `fa0 = f(arch)` FP call result or the bare `return fa0`), it still needs
     // a declaration.
     if (sig.fpReturn &&
-        std::find(sig.params.begin(), sig.params.end(), rv::FA0) == sig.params.end() &&
-        std::find(sig.locals.begin(), sig.locals.end(), rv::FA0) == sig.locals.end()) {
+        std::find(sig.params.begin(), sig.params.end(), arch.conv.fpRetReg) == sig.params.end() &&
+        std::find(sig.locals.begin(), sig.locals.end(), arch.conv.fpRetReg) == sig.locals.end()) {
         for (const auto& block : fn.blocks) {
             const bool viaCall =
                 !block.stmts.empty() && block.stmts.back().retResult;
@@ -265,35 +264,35 @@ Signature analyzeSignature(const Function& fn) {
                 if (s.kind == StmtKind::Call && s.fpResultUsed && !s.retResult)
                     need = true;
             if (need) {
-                sig.locals.push_back(rv::FA0);
+                sig.locals.push_back(arch.conv.fpRetReg);
                 break;
             }
         }
     }
     std::sort(sig.params.begin(), sig.params.end());
     std::sort(sig.locals.begin(), sig.locals.end());
-    sig.variadic = detectVarArgs(fn);
+    sig.variadic = detectVarArgs(fn, arch);
     // Ghidra-paramid-style use ranking: input/output/address/escape facts
     // per ABI argument register. params stays the authoritative input list
     // (paramUse.input coincides with entry liveness); the extra flags let
     // consumers rank hidden output params and pointer-likely arguments.
-    sig.paramUse = classifyParamUses(fn);
+    sig.paramUse = classifyParamUses(fn, arch);
     return sig;
 }
 
 
 bool detectSretReturn(
     const Function& fn, const Signature& sig,
-    const std::unordered_map<uint32_t, std::string>* types) {
+    const std::unordered_map<uint32_t, std::string>* types, const ArchInfo& arch) {
     if (!sig.returnsValue || !types) return false;
     // a0 must arrive as an argument (live-in at entry).
-    if (std::find(sig.params.begin(), sig.params.end(), rv::A0) ==
+    if (std::find(sig.params.begin(), sig.params.end(), arch.conv.retReg) ==
         sig.params.end())
         return false;
     // Pointer-typed a0: inferRegTypes only recovers a pointer when every
     // read is address-compatible, which doubles as the "never read as a
     // scalar" veto.
-    const auto tit = types->find(rv::A0);
+    const auto tit = types->find(arch.conv.retReg);
     if (tit == types->end() ||
         tit->second.find('*') == std::string::npos)
         return false;
@@ -316,7 +315,7 @@ bool detectSretReturn(
     for (const auto& b : fn.blocks) {
         const bool inEntry = entryBlock && &b == entryBlock;
         for (const auto& s : b.stmts) {
-            if (s.kind == StmtKind::Assign && s.dst != rv::X0 && s.value) {
+            if (s.kind == StmtKind::Assign && s.dst != arch.conv.zeroReg && s.value) {
                 defs[s.dst].push_back(s.value);
                 auto [it, ins] = entryOk.emplace(s.dst, inEntry);
                 if (!ins) it->second = it->second && inEntry;
@@ -353,7 +352,7 @@ bool detectSretReturn(
         std::unordered_set<uint32_t> r;
         collectReads(e, r);
         for (uint32_t q : r)
-            if (q != rv::X0 && set.count(q)) return true;
+            if (q != arch.conv.zeroReg && set.count(q)) return true;
         return false;
     };
 
@@ -361,15 +360,15 @@ bool detectSretReturn(
     // Reg copies only, and ORDER matters inside the entry block: the swap
     // `a0 = a1; a1 = a0` must not qualify `a1` (its "copy of a0" executes
     // after a0 already holds arg1). Since every qualifying def sits in the
-    // entry block (entryOk) and entry dominates all returns, simulate the
+    // entry block (entryOk, arch) and entry dominates all returns, simulate the
     // block forward tracking which registers currently hold incoming a0.
     // `a0 = s0` restores and `s0 = a0` callee-saved copies qualify;
     // `p += 1` does not, so a function returning an advanced pointer
     // (retp) is rejected.
-    std::unordered_set<uint32_t> same{rv::A0};
+    std::unordered_set<uint32_t> same{arch.conv.retReg};
     if (entryBlock) {
         for (const Stmt& s : entryBlock->stmts) {
-            if (s.kind != StmtKind::Assign || s.dst == rv::X0 || !s.value)
+            if (s.kind != StmtKind::Assign || s.dst == arch.conv.zeroReg || !s.value)
                 continue;
             const bool keeps =
                 s.value->kind == Expr::Kind::Reg &&
@@ -382,9 +381,9 @@ bool detectSretReturn(
     // elsewhere can hold a foreign value on other paths, so membership is
     // restricted to registers whose EVERY definition is in the entry
     // block (a0 itself is exempt: its out-of-entry defs are vetted by the
-    // all-defs-Reg-same check below).
+    // all-defs-Reg-same check below, arch).
     for (auto it = same.begin(); it != same.end();) {
-        if (*it != rv::A0) {
+        if (*it != arch.conv.retReg) {
             const auto eok = entryOk.find(*it);
             if (eok == entryOk.end() || !eok->second) {
                 it = same.erase(it);
@@ -397,7 +396,7 @@ bool detectSretReturn(
     // `derived`: registers holding an a0-derived *address* — copies plus
     // `+`/`-` offsets (`p + 4`, `end = p + n`). Store-base evidence only;
     // the return value itself must stay in `same`.
-    std::unordered_set<uint32_t> derived{rv::A0};
+    std::unordered_set<uint32_t> derived{arch.conv.retReg};
     for (bool changed = true; changed;) {
         changed = false;
         for (const auto& [d, es] : defs) {
@@ -423,7 +422,7 @@ bool detectSretReturn(
     // Every a0 definition must preserve the incoming value: a bare copy
     // of a `same` register (`a0 = s0` restore). `a0 = a0 + 1`, loads, or
     // foreign values all break the sret contract.
-    const auto ait = defs.find(rv::A0);
+    const auto ait = defs.find(arch.conv.retReg);
     if (ait != defs.end()) {
         for (const ExprPtr& e : ait->second) {
             if (!e || e->kind != Expr::Kind::Reg || !same.count(e->reg))
@@ -461,9 +460,9 @@ bool detectSretReturn(
 }
 
 
-ParamUseMap classifyParamUses(const Function& fn) {
+ParamUseMap classifyParamUses(const Function& fn, const ArchInfo& arch) {
     ParamUseMap result;
-    for (int i = 0; i < 16; ++i) result[paramUseReg(i)] = ParamUseInfo{};
+    for (int i = 0; i < 16; ++i) result[paramUseReg(i, arch)] = ParamUseInfo{};
     const size_t n = fn.blocks.size();
     if (n == 0) return result;
 
@@ -471,7 +470,7 @@ ParamUseMap classifyParamUses(const Function& fn) {
     // bare `return` reads fa0 for FP returns and a0 otherwise.
     bool sawFpRet = false, sawIntRet = false;
     for (const auto& block : fn.blocks) {
-        switch (classifyExit(block)) {
+        switch (classifyExit(block, arch)) {
             case RetClass::Fp: sawFpRet = true; break;
             case RetClass::Int: sawIntRet = true; break;
             default: break;
@@ -501,9 +500,9 @@ ParamUseMap classifyParamUses(const Function& fn) {
         PState cur = in;
         const BasicBlock& blk = fn.blocks[b];
         const auto noteRead = [&](uint32_t r, bool addrPos, bool escPos) {
-            const int i = paramUseBit(r);
+            const int i = paramUseBit(r, arch);
             if (i < 0 || !(cur.live & (1u << i))) return;
-            ParamUseInfo& pi = result[paramUseReg(i)];
+            ParamUseInfo& pi = result[paramUseReg(i, arch)];
             pi.input = true;
             pi.address = pi.address || addrPos;
             pi.escapes = pi.escapes || escPos;
@@ -511,9 +510,9 @@ ParamUseMap classifyParamUses(const Function& fn) {
         };
         const auto noteStmt = [&](const Stmt& s) {
             std::unordered_set<uint32_t> all, expl, addr, esc;
-            collectStmtReadsAll(s, all);
+            collectStmtReadsAll(s, all, arch);
             collectStmtReads(s, expl);
-            stmtUseContexts(s, addr, esc);
+            stmtUseContexts(s, addr, esc, arch);
             // Implicit ABI reads (uncovered call arg slots, FP arg slots,
             // syscall a0..a7) are boundary uses: the value leaves through
             // the call/trap interface.
@@ -522,9 +521,9 @@ ParamUseMap classifyParamUses(const Function& fn) {
             for (uint32_t r : all)
                 noteRead(r, addr.count(r) != 0, esc.count(r) != 0);
             std::unordered_set<uint32_t> defs;
-            collectStmtDefs(s, defs);
+            collectStmtDefs(s, defs, arch);
             for (uint32_t r : defs) {
-                const int i = paramUseBit(r);
+                const int i = paramUseBit(r, arch);
                 if (i < 0) continue;
                 const uint32_t bit = 1u << i;
                 if (cur.live & bit) {
@@ -533,7 +532,7 @@ ParamUseMap classifyParamUses(const Function& fn) {
                     // `rd` is set the read/write order is path-ambiguous —
                     // stay conservative and claim nothing.
                     if (!(cur.rd & bit))
-                        result[paramUseReg(i)].output = true;
+                        result[paramUseReg(i, arch)].output = true;
                     cur.live &= ~bit;
                     cur.rd &= ~bit;
                 }
@@ -545,13 +544,13 @@ ParamUseMap classifyParamUses(const Function& fn) {
         std::unordered_set<uint32_t> all, expl, addr, esc;
         const bool leaves = !blockStarts.count(t.target) ||
                             !blockStarts.count(t.fallthrough);
-        collectTermReadsAll(t, all, leaves);
+        collectTermReadsAll(t, all, leaves, arch);
         collectReads(t.cond, expl);
         collectReads(t.targetExpr, expl);
         collectReads(t.retVal, expl);
         collectReads(t.switchIndex, expl);
         for (const auto& a : t.tailArgs) collectReads(a, expl);
-        termUseContexts(t, addr, esc);
+        termUseContexts(t, addr, esc, arch);
         for (uint32_t r : all)
             if (!expl.count(r)) esc.insert(r);
         if (t.kind == TermKind::Return && !t.retVal) {
@@ -559,10 +558,10 @@ ParamUseMap classifyParamUses(const Function& fn) {
             // for a bare return; mirror analyzeSignature's choice — fa0
             // for FP returns, a0 otherwise.
             all.clear();
-            all.insert(fpReturn ? rv::FA0 : rv::A0);
+            all.insert(fpReturn ? arch.conv.fpRetReg : arch.conv.retReg);
             expl.clear();
             esc.clear();
-            esc.insert(fpReturn ? rv::FA0 : rv::A0);
+            esc.insert(fpReturn ? arch.conv.fpRetReg : arch.conv.retReg);
         }
         for (uint32_t r : all)
             noteRead(r, addr.count(r) != 0, esc.count(r) != 0);
@@ -600,9 +599,9 @@ ParamUseMap classifyParamUses(const Function& fn) {
 // the copy assignment can never be propagated away. The assign is erased
 // only when a0 has no other reads between it and the return; otherwise it
 // stays for its remaining readers while the return still prints the expr.
-void foldReturnValues(BasicBlock& block) {
+void foldReturnValues(BasicBlock& block, const ArchInfo& arch) {
     if (block.term.kind != TermKind::Return || block.term.retVal) return;
-    // `call; return` -> `return f(...)`: the call leaves its result in a0,
+    // `call; return` -> `return f(..., arch)`: the call leaves its result in a0,
     // which the return reads immediately after — nothing can intervene.
     if (!block.stmts.empty() && block.stmts.back().kind == StmtKind::Call) {
         block.stmts.back().retResult = true;
@@ -613,11 +612,11 @@ void foldReturnValues(BasicBlock& block) {
     // Assign value). Both a0 (integer) and fa0 (float/double) are scanned —
     // whichever is defined closest to the return carries the result.
     int defIdx = -1;
-    uint32_t retReg = rv::A0;
+    uint32_t retReg = arch.conv.retReg;
     for (int i = static_cast<int>(block.stmts.size()) - 1; i >= 0; --i) {
         const Stmt& s = block.stmts[i];
         if (s.kind == StmtKind::Assign &&
-            (s.dst == rv::A0 || s.dst == rv::FA0)) {
+            (s.dst == arch.conv.retReg || s.dst == arch.conv.fpRetReg)) {
             defIdx = i;
             retReg = s.dst;
             break;
@@ -640,12 +639,12 @@ void foldReturnValues(BasicBlock& block) {
         if (t.kind == StmtKind::Assign) {
             if (vreads.count(t.dst)) return;  // value would read a new value
             std::unordered_set<uint32_t> reads;
-            collectStmtReadsAll(t, reads);
+            collectStmtReadsAll(t, reads, arch);
             if (reads.count(retReg)) retReadAfter = true;
         } else if (t.kind == StmtKind::Store) {
             storeBetween = true;
             std::unordered_set<uint32_t> reads;
-            collectStmtReadsAll(t, reads);
+            collectStmtReadsAll(t, reads, arch);
             if (reads.count(retReg)) retReadAfter = true;
         }
     }
@@ -653,26 +652,26 @@ void foldReturnValues(BasicBlock& block) {
     // clobber memory a Load inside `value` observes (`t = *p; *p = k;
     // return t` must return the OLD *p). Impure values cannot cross a store.
     if (storeBetween && !isPure(value)) return;
-    // A self-referential def (`a0 = f(a0)`) may fold only when the assign is
+    // A self-referential def (`a0 = f(a0, arch)`) may fold only when the assign is
     // erased: retVal evaluates at the return where the register already
-    // holds the new value, so `f(a0)` would read it twice. With later
+    // holds the new value, so `f(a0, arch)` would read it twice. With later
     // result-register reads the assign must stay a statement and the return
     // keeps the implicit `return a0`/`return fa0`.
     if (retReadAfter && vreads.count(retReg)) return;
     block.term.retVal = value;
-    block.term.retIsFp = (retReg == rv::FA0);
+    block.term.retIsFp = (retReg == arch.conv.fpRetReg);
     if (!retReadAfter) block.stmts.erase(block.stmts.begin() + defIdx);
 }
 
 
 // `r = -r` and `r = ~r` are self-inverse: two adjacent identical assignments
 // cancel to a no-op. Returns a cancellation key (dst/op packed) or 0.
-uint64_t selfInverseKey(const Stmt& s) {
+uint64_t selfInverseKey(const Stmt& s, const ArchInfo& arch) {
     if (s.kind != StmtKind::Assign || !s.value ||
         s.value->kind != Expr::Kind::Un) return 0;
     if (s.value->unOp != UnOp::Neg && s.value->unOp != UnOp::BitNot) return 0;
     const ExprPtr& o = s.value->lhs;
-    if (!o || o->kind != Expr::Kind::Reg || o->reg != s.dst || s.dst == rv::X0) return 0;
+    if (!o || o->kind != Expr::Kind::Reg || o->reg != s.dst || s.dst == arch.conv.zeroReg) return 0;
     return (static_cast<uint64_t>(s.dst) << 8) |
            static_cast<uint64_t>(s.value->unOp == UnOp::Neg ? 1 : 2);
 }
@@ -681,7 +680,7 @@ uint64_t selfInverseKey(const Stmt& s) {
 // Replace every Reg(reg) read in `e` with `repl`, counting occurrences.
 // Used by adjacent same-dst assign composition below.
 ExprPtr substRegReads(const ExprPtr& e, uint32_t reg, const ExprPtr& repl,
-                      int& count, int depth) {
+                      int& count, int depth, const ArchInfo& arch) {
     if (!e || depth > 16) return e;
     switch (e->kind) {
         case Expr::Kind::Reg:

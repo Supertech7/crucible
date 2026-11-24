@@ -60,12 +60,14 @@ struct Signature {
 // arg register coincides with register-level liveness at entry, so
 // sig.params remains the authoritative input-parameter list — `output`,
 // `address`, and `escapes` carry the extra ranking signal.
-ParamUseMap classifyParamUses(const Function& fn);
+ParamUseMap classifyParamUses(const Function& fn,
+                             const ArchInfo& arch = rv32Arch());
 
 // Parameter and local-variable recovery for the register-level IR. Parameters
 // are the argument registers live-in at the entry block (backward liveness
 // fixpoint); SSA-based inference replaces the register model later.
-Signature analyzeSignature(const Function& fn);
+Signature analyzeSignature(const Function& fn,
+                        const ArchInfo& arch = rv32Arch());
 
 // Hidden struct-return (sret) detection: true when a0 arrives as a pointer
 // argument, is used as a store base (directly or through pointer copies /
@@ -77,11 +79,12 @@ Signature analyzeSignature(const Function& fn);
 // when this reports true.
 bool detectSretReturn(
     const Function& fn, const Signature& sig,
-    const std::unordered_map<uint32_t, std::string>* types);
+    const std::unordered_map<uint32_t, std::string>* types,
+    const ArchInfo& arch = rv32Arch());
 
 // Constant/copy propagation within basic blocks plus algebraic folding and a
 // simple global dead-assignment sweep.
-void simplifyFunction(Function& fn);
+void simplifyFunction(Function& fn, const ArchInfo& arch = rv32Arch());
 
 // Call sites whose callee register provably holds one of several executable
 // addresses: maps the address of a Call Stmt inside the analyzed Function to
@@ -100,7 +103,8 @@ using IndirectCallTargets =
 // `multiTargets` is non-null — the full candidate set is recorded there.
 // Runs on the raw lifted IR, before prepareCalls/simplifyFunction.
 void resolveIndirectCallTargets(Function& fn, const ElfFile& elf,
-                                IndirectCallTargets* multiTargets = nullptr);
+                                IndirectCallTargets* multiTargets = nullptr,
+                                const ArchInfo& arch = rv32Arch());
 
 // Folds word-sized loads at constant addresses inside read-only data
 // sections (SHF_ALLOC, non-write, non-exec, file-backed) to the file bytes.
@@ -111,7 +115,8 @@ void resolveIndirectCallTargets(Function& fn, const ElfFile& elf,
 // typing would otherwise see.
 void foldConstDataLoads(
     Function& fn, const ElfFile& elf,
-    ObjectAccessWidths* widths = nullptr);
+    ObjectAccessWidths* widths = nullptr,
+    const ArchInfo& arch = rv32Arch());
 
 // Path-sensitive condition folding: propagates per-register signed
 // comparison facts (reg <op> imm) along CFG edges — CondJump taken/not-taken
@@ -119,35 +124,36 @@ void foldConstDataLoads(
 // predecessors. A CondJump whose condition is decided becomes an
 // unconditional Jump; unreachable arms are left for the structurer to skip.
 // Runs at the end of simplifyFunction.
-void foldPathConditions(Function& fn);
+void foldPathConditions(Function& fn, const ArchInfo& arch = rv32Arch());
 
 // Fills Stmt::argCount and Terminator::argCount with a forward CFG fixpoint
 // over argument-register writes (max join at merges, loop backedges included).
-void annotateCallArgs(Function& fn);
+void annotateCallArgs(Function& fn, const ArchInfo& arch = rv32Arch());
 
 // Marks Stmt::resultUsed on calls: false when a0 is dead after the call
 // (backward liveness fixpoint, then a reverse walk per block). Run after
 // argument counts are finalized; the emitter prints dead-result calls bare.
-void markCallResults(Function& fn);
+void markCallResults(Function& fn, const ArchInfo& arch = rv32Arch());
 
 // Stack-frame recovery (M5): promotes constant-offset word-sized sp-relative
 // accesses to named locals (local_N pseudo-registers), eliminates closed
 // register save/restore pairs, and strips frame adjustments. Conservative:
 // any sp use the analysis cannot model leaves the function unchanged.
 // Run after simplifyFunction.
-void recoverFrame(Function& fn);
+void recoverFrame(Function& fn, const ArchInfo& arch = rv32Arch());
 
 // Jump-table switch recovery: recognizes an IndirectJump whose target is a
 // load from base + index*4, validates every table entry against the function's
 // block leaders, and (when a guarding bounds check supplies a defensible
 // default) attaches switch metadata and wires the indirect CFG edges. Anything
 // doubtful is left as a computed goto. Idempotent; run after simplifyFunction.
-void recoverSwitches(Function& fn, const ElfFile& elf);
+void recoverSwitches(Function& fn, const ElfFile& elf,
+                    const ArchInfo& arch = rv32Arch());
 
 // Downgrades a recovered two-target switch (one case + default) to a
 // CondJump so the structurer emits if/else or a ternary instead of a
 // one-case switch. Runs after recoverSwitches.
-void foldTwoArmSwitches(Function& fn);
+void foldTwoArmSwitches(Function& fn, const ArchInfo& arch = rv32Arch());
 
 // Per-register type recovery (M7): classifies each register as a narrow
 // integer (int8_t/uint8_t/int16_t/uint16_t), int32_t/uint32_t, or int32_t*
@@ -167,7 +173,8 @@ void foldTwoArmSwitches(Function& fn);
 std::unordered_map<uint32_t, std::string> inferRegTypes(
     const Function& fn, const std::unordered_map<Addr, std::string>* callReturns = nullptr,
     const std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>* callParams = nullptr,
-    std::unordered_set<uint32_t>* ptrBlocked = nullptr);
+    std::unordered_set<uint32_t>* ptrBlocked = nullptr,
+    const ArchInfo& arch = rv32Arch());
 
 // SSA-version splitting for dual-use registers: `blocked` is the set of
 // architectural registers that lost pointer candidacy despite address uses
@@ -180,7 +187,8 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
 // Idempotent: returns immediately if the function already contains
 // pseudo-registers.
 void splitRegVersions(Function& fn, const std::unordered_set<uint32_t>& blocked,
-                      bool fpReturn = false);
+                      bool fpReturn = false,
+                      const ArchInfo& arch = rv32Arch());
 
 // SSA-version coalescing for split pseudo-registers (0x2000+): versions of
 // the same architectural register with the same recovered type whose live
@@ -193,14 +201,15 @@ void coalescePseudoRegs(
     Function& fn,
     const std::unordered_map<Addr, std::string>* callReturns = nullptr,
     const std::unordered_map<Addr,
-        std::unordered_map<uint32_t, std::string>>* callParams = nullptr);
+        std::unordered_map<uint32_t, std::string>>* callParams = nullptr,
+    const ArchInfo& arch = rv32Arch());
 
 // Arithmetic idiom recovery on the final IR (post-split/coalesce, just
 // before emission): `(x << k) + x` -> `x * (2^k+1)` and the signed
 // divide-by-2^k shift sequence -> `x / 2^k` (raw Div node — makeBin would
 // canonicalize it back). Must run after every pass that rebuilds
 // expressions through Expr::makeBin.
-void recoverArithIdioms(Function& fn);
+void recoverArithIdioms(Function& fn, const ArchInfo& arch = rv32Arch());
 
 // Intra-statement common-subexpression elimination: pure subexpressions
 // (cost >= 3) occurring at least twice inside a single statement's value
@@ -208,23 +217,24 @@ void recoverArithIdioms(Function& fn);
 // before it. Load/store addresses, call callees, and terminator targets
 // keep their shape. Intended as the last IR transform, right before
 // emission; idempotent.
-void eliminateCommonSubexprs(Function& fn);
-void eliminateCrossBlockCse(Function& fn);
+void eliminateCommonSubexprs(Function& fn, const ArchInfo& arch = rv32Arch());
+void eliminateCrossBlockCse(Function& fn, const ArchInfo& arch = rv32Arch());
 
 // Emission aid: fissions fused body+latch blocks so `for` recovery sees the
 // init/header/body/latch shape. Pure CFG fission; semantics unchanged.
-void splitLoopSteps(Function& fn);
+void splitLoopSteps(Function& fn, const ArchInfo& arch = rv32Arch());
 
 // Emission aid: folds trailing a0..a7 arg-setup assigns before a TailCall
 // into Terminator::tailArgs so the emitter prints `return f(exprs)`.
-void foldTailCallArgs(Function& fn);
+void foldTailCallArgs(Function& fn, const ArchInfo& arch = rv32Arch());
 
 // Program-level constant folding: a `call f(consts)` consumed directly by
 // `return a0` becomes `return <value>` when f is a pure single-block leaf
 // present in `fns`. Runs after all selected functions are built and
 // simplified, before emission; iterates to a fixpoint. Also drives
 // inlineTrivialCallees (statement-level inlining) before folding.
-void foldConstCalls(std::vector<Function>& fns);
+void foldConstCalls(std::vector<Function>& fns,
+                   const ArchInfo& arch = rv32Arch());
 
 // Conservative statement-level inlining: a callee that is a single basic
 // block of plain assignments ending in Return, with exactly one call site
@@ -236,7 +246,8 @@ void foldConstCalls(std::vector<Function>& fns);
 // are always kept — the emitted function set is a stable interface.
 // Runs at the top of foldConstCalls — the last program-level hook before
 // emission — so --with-callees exports keep their call graph.
-void inlineTrivialCallees(std::vector<Function>& fns);
+void inlineTrivialCallees(std::vector<Function>& fns,
+                         const ArchInfo& arch = rv32Arch());
 
 // Presentation-only fold: recognizes makeBin's signed pow2 div/rem fixup
 // ((x + ((x >>s 31) & (d-1))) >>s k for `x / d`, and the matching
@@ -244,14 +255,14 @@ void inlineTrivialCallees(std::vector<Function>& fns);
 // Div/Rem nodes so they print as `/` and `%`. Runs after all substitution
 // passes — makeBin would re-expand the nodes otherwise. Semantics are
 // identical either way; this only affects emitted text.
-void foldPow2DivRem(Function& fn);
+void foldPow2DivRem(Function& fn, const ArchInfo& arch = rv32Arch());
 
 // Guarded-else elimination: retargets a CondJump's else edge from a
 // statement-free `return K` block to the then-side's postdominating return
 // block J when J's return expression provably equals K under the guard's
 // register environment (closed constant env). Lets `if (c) { loop; return
 // t } else { return 0 }` collapse so the structurer can emit `while`.
-void foldGuardedElseReturn(Function& fn);
+void foldGuardedElseReturn(Function& fn, const ArchInfo& arch = rv32Arch());
 
 // ---------------------------------------------------------------------------
 // Constant-store-sequence -> aggregate recovery (Ghidra constseq.cc, gap #4)
@@ -317,7 +328,8 @@ struct ConstInitRegion {
 // before the Emitter is constructed. NOTE: emit.cpp/main.cpp wiring is
 // still required for the recovered regions to affect output.
 std::vector<ConstInitRegion> recoverConstInitRegions(const Function& fn,
-                                                     const ElfFile& elf);
+                                                     const ElfFile& elf,
+                                                     const ArchInfo& arch = rv32Arch());
 
 // Detection plus removal: erases every covered statement from the IR and
 // returns the regions (positions refer to the pre-removal IR — block
@@ -325,6 +337,7 @@ std::vector<ConstInitRegion> recoverConstInitRegions(const Function& fn,
 // consumer will emit the recovered initializers, e.g. the emitter wiring
 // described above; otherwise the writes are lost from the output.
 std::vector<ConstInitRegion> applyConstInitRecovery(Function& fn,
-                                                   const ElfFile& elf);
+                                                   const ElfFile& elf,
+                                                   const ArchInfo& arch = rv32Arch());
 
 }  // namespace dc

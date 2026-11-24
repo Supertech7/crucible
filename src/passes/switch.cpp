@@ -12,7 +12,7 @@ using namespace detail;
 bool tryAffineSwitch(
     BasicBlock& block,
     const std::unordered_map<uint32_t, std::pair<int, ExprPtr>>& defs,
-    const std::unordered_map<Addr, int>& blockAt) {
+    const std::unordered_map<Addr, int>& blockAt, const ArchInfo& arch) {
     Terminator& term = block.term;
     ExprPtr target = term.targetExpr;
     int targetDefIdx = -1;
@@ -93,7 +93,7 @@ bool tryAffineSwitch(
     const int effDefIdx = idxDefIdx >= 0 ? idxDefIdx : targetDefIdx;
     if (effDefIdx >= 0 &&
         !switchIndexFresh(idx, block.stmts, static_cast<size_t>(effDefIdx),
-                          nullptr, 0))
+                          nullptr, 0, arch))
         return false;
 
     term.isSwitch = true;
@@ -110,7 +110,7 @@ bool tryAffineSwitch(
 }
 
 
-void recoverSwitches(Function& fn, const ElfFile& elf) {
+void recoverSwitches(Function& fn, const ElfFile& elf, const ArchInfo& arch) {
     std::unordered_map<Addr, int> blockAt;
     for (const auto& b : fn.blocks) blockAt[b.start] = b.id;
 
@@ -140,9 +140,9 @@ void recoverSwitches(Function& fn, const ElfFile& elf) {
             targetDefIdx = it->second.first;
         }
         TableDispatch td;
-        if (!classifyTableTarget(target, td)) {
+        if (!classifyTableTarget(target, td, arch)) {
             // Not a table load — try the tableless affine form.
-            if (tryAffineSwitch(block, defs, blockAt)) recoveredAny = true;
+            if (tryAffineSwitch(block, defs, blockAt, arch)) recoveredAny = true;
             continue;
         }
 
@@ -162,13 +162,13 @@ void recoverSwitches(Function& fn, const ElfFile& elf) {
             for (const auto& cg : collapse)
                 if (!blockAt.count(cg.second)) return false;
 
-            const ResolvedIndex ri = resolveSwitchIndex(td.idx, resolveOrder);
+            const ResolvedIndex ri = resolveSwitchIndex(td.idx, resolveOrder, arch);
             ExprPtr switchIndex;
             int64_t indexDelta = 0;
-            splitSwitchIndex(ri.expr, switchIndex, indexDelta);
+            splitSwitchIndex(ri.expr, switchIndex, indexDelta, arch);
             if (!switchIndex) return false;
             for (const auto& w : freshWin)
-                if (!switchIndexFresh(switchIndex, *w.first, w.second, nullptr, 0))
+                if (!switchIndexFresh(switchIndex, *w.first, w.second, nullptr, 0, arch))
                     return false;
 
             // Read every slot first so an automatic default can be the modal
@@ -278,7 +278,7 @@ void recoverSwitches(Function& fn, const ElfFile& elf) {
                     }
                     if (edgeOk && blockAt.count(defaultAddr)) {
                         const std::vector<const std::vector<Stmt>*> order = {&guard->stmts};
-                        const ResolvedIndex ri = resolveSwitchIndex(td.idx, order);
+                        const ResolvedIndex ri = resolveSwitchIndex(td.idx, order, arch);
                         std::vector<std::pair<const std::vector<Stmt>*, size_t>> fw;
                         if (ri.seg >= 0) {
                             fw = {{&guard->stmts, ri.stmt}, {&block.stmts, 0}};
@@ -302,17 +302,17 @@ void recoverSwitches(Function& fn, const ElfFile& elf) {
         {
             std::vector<GuardStep> guards;
             Addr defAddr = 0;
-            if (collectGuardChain(fn, block, blockAt, guards, defAddr)) {
+            if (collectGuardChain(fn, block, blockAt, guards, defAddr, arch)) {
                 // Reaching-def order for the index register: the dispatch
                 // block executes last, then the guards innermost-first.
                 std::vector<const std::vector<Stmt>*> order;
                 order.push_back(&block.stmts);
                 for (auto it = guards.rbegin(); it != guards.rend(); ++it)
                     order.push_back(&it->block->stmts);
-                const ResolvedIndex ri = resolveSwitchIndex(td.idx, order);
+                const ResolvedIndex ri = resolveSwitchIndex(td.idx, order, arch);
                 ExprPtr value;
                 int64_t delta = 0;
-                splitSwitchIndex(ri.expr, value, delta);
+                splitSwitchIndex(ri.expr, value, delta, arch);
                 std::vector<RawBound> bounds;
                 bool ok = value != nullptr;
                 if (ok) {
@@ -325,7 +325,7 @@ void recoverSwitches(Function& fn, const ElfFile& elf) {
                     }
                 }
                 int64_t lo = 0, hi = -1;
-                if (ok) ok = boundsToIndexRange(bounds, delta, lo, hi);
+                if (ok) ok = boundsToIndexRange(bounds, delta, lo, hi, arch);
                 if (ok) {
                     // Leaf stability is needed from each guard's condition to
                     // the terminator: all guard bodies except the outermost
@@ -397,7 +397,7 @@ void recoverSwitches(Function& fn, const ElfFile& elf) {
     }
 
     // Sweep the now-dead table-load chains (targetExpr was cleared above).
-    if (recoveredAny) simplifyFunction(fn);
+    if (recoveredAny) simplifyFunction(fn, arch);
 }
 
 
@@ -407,7 +407,7 @@ void recoverSwitches(Function& fn, const ElfFile& elf) {
 // the structurer fold bare-return arms into a ternary (`computed` recovers
 // `return (a0 & 1) ? 222 : 111`). The conversion is semantics-identical —
 // the same two edges, evaluated at the same program point.
-void foldTwoArmSwitches(Function& fn) {
+void foldTwoArmSwitches(Function& fn, const ArchInfo& arch) {
     std::unordered_map<Addr, int> blockAt;
     for (const auto& b : fn.blocks) blockAt[b.start] = b.id;
     for (auto& block : fn.blocks) {

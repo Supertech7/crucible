@@ -10,8 +10,8 @@ using namespace detail;
 // Kept as a self-contained unit so simplifyFunctionOnce can re-run it
 // on a fresh snapshot after cross-block forwarding mutates the IR —
 // stale pre-pass use counts otherwise keep now-single-use defs alive.
-static void ssaPropagateSweep(Function& fn) {
-    const SsaForm ssa = constructSsa(fn);
+static void ssaPropagateSweep(Function& fn, const ArchInfo& arch) {
+    const SsaForm ssa = constructSsa(fn, arch);
     // Per-version read counts (pre-simplification) gate multi-use inlining:
     // a non-trivial value read more than once keeps its named temporary.
     std::unordered_map<uint32_t, int> useCounts;
@@ -47,7 +47,7 @@ static void ssaPropagateSweep(Function& fn) {
         const std::function<ExprPtr(const ExprPtr&)> forwardLoads = [&](const ExprPtr& e) -> ExprPtr {
             return forwardLoadsWithFacts(e, mem);
         };
-        const auto invalidate = [&](uint32_t dst) { killFactReads(mem, dst); };
+        const auto invalidate = [&](uint32_t dst) { killFactReads(mem, dst, arch); };
 
         for (int i = 0; i < origSize; ++i) {
             Stmt& stmt = block.stmts[i];
@@ -55,14 +55,14 @@ static void ssaPropagateSweep(Function& fn) {
                 case StmtKind::Assign: {
                     ExprPtr value = substituteSsa(stmt.value, block.id, i, ssa, &useCounts, &memBarriers);
                     value = forwardLoads(value);
-                    if (stmt.dst == rv::X0) break;
+                    if (stmt.dst == arch.conv.zeroReg) break;
                     if (value && value->kind == Expr::Kind::Reg && value->reg == stmt.dst) {
                         break;  // x = x is a no-op; dropping it also drops
                                 // its self-read so dead defs can be swept
                     }
                     stmt.value = value;
-                    const uint64_t inv = selfInverseKey(stmt);
-                    if (inv != 0 && !kept.empty() && selfInverseKey(kept.back()) == inv) {
+                    const uint64_t inv = selfInverseKey(stmt, arch);
+                    if (inv != 0 && !kept.empty() && selfInverseKey(kept.back(), arch) == inv) {
                         kept.pop_back();  // adjacent self-inverse pair: net no-op
                         break;
                     }
@@ -74,7 +74,7 @@ static void ssaPropagateSweep(Function& fn) {
                     stmt.addr = forwardLoads(substituteSsa(stmt.addr, block.id, i, ssa, &useCounts, &memBarriers));
                     stmt.value = forwardLoads(substituteSsa(stmt.value, block.id, i, ssa, &useCounts, &memBarriers));
                     applyStoreFact(mem, stmt.addr, stmt.value, stmt.width,
-                                   stmt.fpSize, !stmt.atomic);
+                                   stmt.fpSize, !stmt.atomic, arch);
                     kept.push_back(std::move(stmt));
                     break;
                 case StmtKind::Call:
@@ -97,14 +97,14 @@ static void ssaPropagateSweep(Function& fn) {
         for (auto& a : block.term.tailArgs)
             a = forwardLoads(substituteSsa(a, block.id, origSize, ssa, &useCounts, &memBarriers));
         block.stmts = std::move(kept);
-        foldReturnValues(block);
+        foldReturnValues(block, arch);
     }
 }
 
 
-static void simplifyFunctionOnce(Function& fn) {
-    propagateEntryConsts(fn);
-    mergeIdenticalReturns(fn);
+static void simplifyFunctionOnce(Function& fn, const ArchInfo& arch) {
+    propagateEntryConsts(fn, arch);
+    mergeIdenticalReturns(fn, arch);
 
     // Jump/fall-to-shared-return folding: a block unconditionally transferring
     // to J (`goto J` or fallthrough) where J is a statement-free `return`
@@ -141,7 +141,7 @@ static void simplifyFunctionOnce(Function& fn) {
             const Stmt& a = stmts[i];
             const Stmt& b = stmts[i + 1];
             if (a.kind == StmtKind::Assign && b.kind == StmtKind::Assign &&
-                a.dst == b.dst && a.dst != rv::X0 && a.dst != rv::SP &&
+                a.dst == b.dst && a.dst != arch.conv.zeroReg && a.dst != arch.conv.stackPointer &&
                 a.value && b.value && exprReadsReg(b.value, a.dst)) {
                 int reads = 0;
                 ExprPtr merged = substRegReads(b.value, a.dst, a.value, reads);
@@ -158,13 +158,13 @@ static void simplifyFunctionOnce(Function& fn) {
     // Intra-block redundant load elimination: `d = *A; ...; e = *A` reuses d.
     // Runs before SSA construction so the inliner sees the deduplicated
     // form rather than re-materializing the earlier load's destination.
-    eliminateRedundantLoads(fn);
+    eliminateRedundantLoads(fn, arch);
 
-    ssaPropagateSweep(fn);
+    ssaPropagateSweep(fn, arch);
 
     // Cross-block store-to-load forwarding: propagate the last stored value
     // to loads in successor blocks when every path agrees on it.
-    forwardStoresAcrossBlocks(fn);
+    forwardStoresAcrossBlocks(fn, arch);
 
     // Re-run the sweep on a fresh SSA snapshot (heritage.cc-style re-SSA
     // between stages): inlining and cross-block forwarding above change
@@ -174,8 +174,8 @@ static void simplifyFunctionOnce(Function& fn) {
     // Semantics-preserving like the first sweep; bounded to one extra round
     // per call — the outer simplifyFunction fixpoint iterates further when
     // the statement count still shrinks.
-    ssaPropagateSweep(fn);
-    forwardStoresAcrossBlocks(fn);
+    ssaPropagateSweep(fn, arch);
+    forwardStoresAcrossBlocks(fn, arch);
 
     // Global dead-assignment elimination. This is conservative (a register is
     // kept if it is read anywhere), but removes most prologue/epilogue noise.
@@ -189,7 +189,7 @@ static void simplifyFunctionOnce(Function& fn) {
         // integer expressions only.
         const int fcount = term.fpArgCount >= 0 ? std::min(term.fpArgCount, 8) : 0;
         for (int i = 0; i < fcount; ++i)
-            used.insert(rv::fpArgRegAt(static_cast<uint32_t>(i)));
+            used.insert(arch.conv.fpArgRegAt(static_cast<uint32_t>(i)));
         // Folded tail-call argument exprs carry the real reads; only an
         // unfolded tail call reads its ABI argument registers implicitly.
         if (!term.tailArgs.empty()) {
@@ -197,7 +197,7 @@ static void simplifyFunctionOnce(Function& fn) {
             return;
         }
         const int count = term.argCount >= 0 ? std::min(term.argCount, 8) : 8;
-        for (int i = 0; i < count; ++i) used.insert(rv::A0 + static_cast<uint32_t>(i));
+        for (int i = 0; i < count; ++i) used.insert(arch.conv.intArgRegAt(i));
     };
     for (int iteration = 0; iteration < 8; ++iteration) {
         std::unordered_set<uint32_t> used;
@@ -208,8 +208,8 @@ static void simplifyFunctionOnce(Function& fn) {
             collectReads(block.term.retVal, used);
             if (block.term.kind == TermKind::Return) {
                 if (!block.term.retVal) {
-                    used.insert(rv::A0);
-                    used.insert(rv::FA0);
+                    used.insert(arch.conv.retReg);
+                    used.insert(arch.conv.fpRetReg);
                 }
             } else if (block.term.kind == TermKind::TailCall) {
                 markTermArgs(block.term, used);
@@ -219,7 +219,7 @@ static void simplifyFunctionOnce(Function& fn) {
                 }
             }
             for (const auto& stmt : block.stmts) {
-                collectStmtReadsAll(stmt, used);
+                collectStmtReadsAll(stmt, used, arch);
             }
         }
 
@@ -229,7 +229,7 @@ static void simplifyFunctionOnce(Function& fn) {
         // Memory-store DCE: remove a store whose bytes are fully overwritten
         // by a later store to the same address, with no intervening memory
         // read/call/syscall. Scans each block backward, tracking covering
-        // stores (address + width). Only pure-value stores cover: a store
+        // stores (address + width, arch). Only pure-value stores cover: a store
         // whose value reads memory (e.g. a load) observes the old value
         // before overwriting, so it does not cover earlier stores. A
         // load/call/syscall (or an assign whose value reads memory) clears
@@ -339,7 +339,7 @@ static void simplifyFunctionOnce(Function& fn) {
             std::vector<Stmt> kept;
             kept.reserve(block.stmts.size());
             for (auto& stmt : block.stmts) {
-                if (stmt.kind == StmtKind::Assign && stmt.dst != rv::X0 && !used.count(stmt.dst)) {
+                if (stmt.kind == StmtKind::Assign && stmt.dst != arch.conv.zeroReg && !used.count(stmt.dst)) {
                     bool observesSurvivingStore = false;
                     if (stmt.value && !isPure(stmt.value)) {
                         // Recursive check: does stmt.value contain a load from
@@ -383,7 +383,7 @@ static void simplifyFunctionOnce(Function& fn) {
     std::unordered_set<Addr> blockStarts;
     for (const auto& b : fn.blocks) blockStarts.insert(b.start);
     for (int round = 0; round < 8; ++round) {
-        const SsaForm vssa = constructSsa(fn);
+        const SsaForm vssa = constructSsa(fn, arch);
         std::unordered_map<uint32_t, int> vcounts;
         std::unordered_set<uint32_t> unresolved;
         std::vector<std::tuple<uint32_t, int, uint32_t>> clobberReads;
@@ -401,7 +401,7 @@ static void simplifyFunctionOnce(Function& fn) {
         }
 
         const auto bumpImplicit = [&](int b, int stmtIdx, uint32_t reg) {
-            if (reg == rv::X0) return;
+            if (reg == arch.conv.zeroReg) return;
             auto it = vssa.readVersion.find(std::make_tuple(b, stmtIdx, reg));
             if (it == vssa.readVersion.end()) {
                 unresolved.insert(reg);
@@ -416,7 +416,7 @@ static void simplifyFunctionOnce(Function& fn) {
         for (const auto& block : fn.blocks) {
             for (int i = 0; i < static_cast<int>(block.stmts.size()); ++i) {
                 const Stmt& stmt = block.stmts[i];
-                countStmtUses(stmt, block.id, i, vssa, vcounts, &unresolved, &clobberReads);
+                countStmtUses(stmt, block.id, i, vssa, vcounts, &unresolved, &clobberReads, arch);
             }
             const int ts = static_cast<int>(block.stmts.size());
             countVersionUses(block.term.cond, block.id, ts, vssa, vcounts, &unresolved, &clobberReads);
@@ -426,21 +426,21 @@ static void simplifyFunctionOnce(Function& fn) {
             const Terminator& t = block.term;
             const auto bumpTermArgs = [&](int n) {
                 for (int j = 0; j < n; ++j)
-                    bumpImplicit(block.id, ts, rv::A0 + static_cast<uint32_t>(j));
+                    bumpImplicit(block.id, ts, arch.conv.intArgRegAt(j));
             };
             const auto bumpTermFpArgs = [&]() {
                 const int fcount = t.fpArgCount >= 0
                     ? std::min(t.fpArgCount, 8) : 0;
                 for (int j = 0; j < fcount; ++j)
                     bumpImplicit(block.id, ts,
-                                 rv::fpArgRegAt(static_cast<uint32_t>(j)));
+                                 arch.conv.fpArgRegAt(static_cast<uint32_t>(j)));
             };
             if (t.kind == TermKind::Return) {
                 // Bare return reads the result register: a0 for integer,
                 // fa0 for FP returns — count both (no signature here).
                 if (!t.retVal) {
-                    bumpImplicit(block.id, ts, rv::A0);
-                    bumpImplicit(block.id, ts, rv::FA0);
+                    bumpImplicit(block.id, ts, arch.conv.retReg);
+                    bumpImplicit(block.id, ts, arch.conv.fpRetReg);
                 }
             } else if (t.kind == TermKind::TailCall) {
                 if (!t.tailArgs.empty()) {
@@ -482,9 +482,9 @@ static void simplifyFunctionOnce(Function& fn) {
                     // they fall through to the reaching-def scan below.
                     if (cv.stmt >= 0 && cv.stmt < static_cast<int>(stmts.size())) {
                         const Stmt& cs = stmts[static_cast<size_t>(cv.stmt)];
-                        if ((cs.kind == StmtKind::Call && reg == rv::A0) ||
+                        if ((cs.kind == StmtKind::Call && reg == arch.conv.retReg) ||
                             (cs.kind == StmtKind::Syscall && cs.syscallNum <= 1 &&
-                             reg == rv::A0)) {
+                             reg == arch.conv.retReg)) {
                             resolved = true;
                         }
                     }
@@ -516,7 +516,7 @@ static void simplifyFunctionOnce(Function& fn) {
             for (int i = 0; i < static_cast<int>(block.stmts.size()); ++i) {
                 const Stmt& stmt = block.stmts[i];
                 bool dead = false;
-                if (stmt.kind == StmtKind::Assign && stmt.dst != rv::X0 &&
+                if (stmt.kind == StmtKind::Assign && stmt.dst != arch.conv.zeroReg &&
                     stmt.value && isPure(stmt.value)) {
                     const auto it = defVersion.find(std::make_pair(block.id, i));
                     if (it != defVersion.end() && it->second != UINT32_MAX) {
@@ -535,11 +535,11 @@ static void simplifyFunctionOnce(Function& fn) {
         if (!changed) break;
     }
 
-    foldPathConditions(fn);
+    foldPathConditions(fn, arch);
 }
 
 
-void simplifyFunction(Function& fn) {
+void simplifyFunction(Function& fn, const ArchInfo& arch) {
     // Store-to-load forwarding can eliminate the last read of a register
     // (e.g. `p = base + off; *p = v; x = *p` forwards the load to `v`, leaving
     // `p` single-use), which only becomes visible to the multi-use inlining
@@ -548,23 +548,23 @@ void simplifyFunction(Function& fn) {
     for (int round = 0; round < 4; ++round) {
         size_t before = 0;
         for (const auto& b : fn.blocks) before += b.stmts.size();
-        simplifyFunctionOnce(fn);
+        simplifyFunctionOnce(fn, arch);
         size_t after = 0;
         for (const auto& b : fn.blocks) after += b.stmts.size();
         if (after >= before) break;
     }
-    inlineSelfRefAssigns(fn);
+    inlineSelfRefAssigns(fn, arch);
     // The fixpoint only re-runs while the statement count shrinks, so
     // expression-only rewrites from the last round — substituteSsa inlining
     // a single-use load into a terminator condition, or
     // inlineSelfRefAssigns doing the same — never see another dedup pass.
     // One final sweep folds those re-materialized loads back to their
     // defining register (`a5 = *p; ...; if (*p)` -> `if (a5)`).
-    eliminateRedundantLoads(fn);
+    eliminateRedundantLoads(fn, arch);
 }
 
 
-void foldPathConditions(Function& fn) {
+void foldPathConditions(Function& fn, const ArchInfo& arch) {
     const int n = static_cast<int>(fn.blocks.size());
     if (n == 0) return;
 
@@ -593,7 +593,7 @@ void foldPathConditions(Function& fn) {
     if (entryPos >= 0) inF[entryPos] = RegFacts{};
 
     for (int round = 0; round < n + 2; ++round) {
-        for (int i = 0; i < n; ++i) outF[i] = transferFacts(inF[i], fn.blocks[i]);
+        for (int i = 0; i < n; ++i) outF[i] = transferFacts(inF[i], fn.blocks[i], arch);
 
         bool changed = false;
         std::vector<std::optional<RegFacts>> newIn(n);
@@ -607,7 +607,7 @@ void foldPathConditions(Function& fn) {
                 if (!outF[p]) continue;  // TOP predecessor: no constraint
                 RegFacts contrib = *outF[p];
                 std::vector<std::tuple<uint32_t, BinOp, int64_t>> ef;
-                edgeFacts(fn.blocks[p].term, fn.blocks[i].id, blockAt, ef);
+                edgeFacts(fn.blocks[p].term, fn.blocks[i].id, blockAt, ef, arch);
                 for (const auto& [r, op, imm] : ef) contrib[r].insert({op, imm});
                 if (!acc) {
                     acc = std::move(contrib);
@@ -664,7 +664,7 @@ void foldPathConditions(Function& fn) {
 }
 
 
-void annotateCallArgs(Function& fn) {
+void annotateCallArgs(Function& fn, const ArchInfo& arch) {
     // Forward dataflow over the CFG: the state is the highest argument
     // register index written so far (-1 = none), tracked independently for
     // the integer sequence (a0..a7) and the FP sequence (fa0..fa7) — the ABI
@@ -694,9 +694,9 @@ void annotateCallArgs(Function& fn) {
         for (auto& stmt : block.stmts) {
             if (stmt.kind == StmtKind::Assign) {
                 int index = -1;
-                if (argRegIndex(stmt.dst, index)) cur = std::max(cur, index);
+                if (argRegIndex(stmt.dst, index, arch)) cur = std::max(cur, index);
                 int fidx = -1;
-                if (rv::fpArgRegIndex(stmt.dst, fidx))
+                if (arch.conv.fpArgRegIndex(stmt.dst, fidx))
                     fcur = std::max(fcur, fidx);
             } else if (stmt.kind == StmtKind::Call) {
                 // argCount is monotone: a previous annotation may already
@@ -752,30 +752,34 @@ void annotateCallArgs(Function& fn) {
 // Call-result liveness
 // ---------------------------------------------------------------------------
 
-void markCallResults(Function& fn) {
+void markCallResults(Function& fn, const ArchInfo& arch) {
     const size_t n = fn.blocks.size();
     if (n == 0) return;
     std::unordered_map<Addr, int> blockAt;
     for (const auto& block : fn.blocks) blockAt[block.start] = block.id;
 
-    const auto addReads = [](const ExprPtr& e, std::set<uint32_t>& set) {
+    const auto addReads = [&arch](const ExprPtr& e, std::set<uint32_t>& set) {
         std::unordered_set<uint32_t> reads;
         collectReads(e, reads);
         for (uint32_t r : reads) {
-            if (r != rv::X0) set.insert(r);
+            if (r != arch.conv.zeroReg) set.insert(r);
         }
     };
-    const auto addArgReads = [](int argCount, std::set<uint32_t>& set) {
-        const int count = argCount >= 0 ? std::min(argCount, 8) : 8;
-        for (int j = 0; j < count; ++j) set.insert(rv::A0 + static_cast<uint32_t>(j));
+    const auto addArgReads = [&arch](int argCount, std::set<uint32_t>& set) {
+        const int count = argCount >= 0
+            ? std::min(argCount, static_cast<int>(arch.conv.intArgRegs.size()))
+            : static_cast<int>(arch.conv.intArgRegs.size());
+        for (int j = 0; j < count; ++j) set.insert(arch.conv.intArgRegAt(j));
     };
     // FP argument slots fa0..fa{fpArgCount-1} read implicitly, parallel to
     // the integer sequence. fpArgCount < 0 means "not annotated": unlike
     // argCount there is no args-vector fallback, so it contributes nothing.
-    const auto addFpArgReads = [](int fpArgCount, std::set<uint32_t>& set) {
-        const int count = fpArgCount >= 0 ? std::min(fpArgCount, 8) : 0;
+    const auto addFpArgReads = [&arch](int fpArgCount, std::set<uint32_t>& set) {
+        const int count = fpArgCount >= 0
+            ? std::min(fpArgCount, static_cast<int>(arch.conv.fpArgRegs.size()))
+            : 0;
         for (int j = 0; j < count; ++j)
-            set.insert(rv::fpArgRegAt(static_cast<uint32_t>(j)));
+            set.insert(arch.conv.fpArgRegAt(static_cast<uint32_t>(j)));
     };
     // Call arguments are explicit exprs (post-propagation): only slots the
     // args vector does not cover still read their ABI register implicitly.
@@ -786,10 +790,10 @@ void markCallResults(Function& fn) {
                                           stmt.args.size());
         for (size_t i = 0; i < n; ++i) {
             if (stmt.args[i]) addReads(stmt.args[i], set);
-            else set.insert(rv::A0 + static_cast<uint32_t>(i));
+            else set.insert(arch.conv.intArgRegAt(i));
         }
         for (int j = static_cast<int>(n); j < count; ++j)
-            set.insert(rv::A0 + static_cast<uint32_t>(j));
+            set.insert(arch.conv.intArgRegAt(j));
         addFpArgReads(stmt.fpArgCount, set);
     };
     // Folded tail-call argument exprs carry the real reads; an unfolded tail
@@ -803,18 +807,17 @@ void markCallResults(Function& fn) {
         }
         addFpArgReads(term.fpArgCount, set);
     };
-    const auto addClobberDefs = [](std::set<uint32_t>& set) {
-        for (uint32_t r = 1; r < 32; ++r) {
-            if (isCallerSaved(r)) set.insert(r);
+    const auto addClobberDefs = [&arch](std::set<uint32_t>& set) {
+        for (uint32_t r = 1; r < arch.conv.intRegCount; ++r) {
+            if (isCallerSaved(r, arch)) set.insert(r);
         }
-        for (uint32_t r = rv::F0; r <= rv::F31; ++r) {
-            if (isCallerSaved(r)) set.insert(r);
+        for (uint32_t r : arch.regs.fpIds()) {
+            if (isCallerSaved(r, arch)) set.insert(r);
         }
     };
-    const auto addSyscallDefs = [](std::set<uint32_t>& set) {
-        for (uint32_t r = rv::A0; r <= rv::A7; ++r) set.insert(r);
-        for (uint32_t r = rv::T0; r <= rv::T2; ++r) set.insert(r);
-        for (uint32_t r = rv::T3; r <= rv::T6; ++r) set.insert(r);
+    const auto addSyscallDefs = [&arch](std::set<uint32_t>& set) {
+        for (uint32_t r : arch.conv.intArgRegs) set.insert(r);
+        for (uint32_t r : arch.conv.scratchRegs) set.insert(r);
     };
 
     // Per-block use/def, plus the terminator-only reads: the reverse walk
@@ -827,7 +830,7 @@ void markCallResults(Function& fn) {
             switch (stmt.kind) {
                 case StmtKind::Assign:
                     addReads(stmt.value, use[i]);
-                    if (stmt.dst != rv::X0) def[i].insert(stmt.dst);
+                    if (stmt.dst != arch.conv.zeroReg) def[i].insert(stmt.dst);
                     break;
                 case StmtKind::Store:
                     addReads(stmt.addr, use[i]);
@@ -855,10 +858,10 @@ void markCallResults(Function& fn) {
         addReads(block.term.retVal, termUse[i]);
         if (block.term.kind == TermKind::Return) {
             if (!block.term.retVal) {
-                termUse[i].insert(rv::A0);
+                termUse[i].insert(arch.conv.retReg);
                 // FP-returning functions read fa0 at a bare return; keep
                 // it live so fpResultUsed is computed for FP call results.
-                termUse[i].insert(rv::FA0);
+                termUse[i].insert(arch.conv.fpRetReg);
             }
         } else if (block.term.kind == TermKind::TailCall) {
             addTailArgReads(block.term, termUse[i]);
@@ -872,8 +875,8 @@ void markCallResults(Function& fn) {
         } else if (block.term.kind == TermKind::Fall && !blockAt.count(block.end)) {
             // Falling off the end of the function is emitted as `return a0;`
             // (or `return fa0;` for FP returns).
-            termUse[i].insert(rv::A0);
-            termUse[i].insert(rv::FA0);
+            termUse[i].insert(arch.conv.retReg);
+            termUse[i].insert(arch.conv.fpRetReg);
         }
         use[i].insert(termUse[i].begin(), termUse[i].end());
     }
@@ -908,13 +911,13 @@ void markCallResults(Function& fn) {
             auto& stmt = fn.blocks[i].stmts[s];
             switch (stmt.kind) {
                 case StmtKind::Call:
-                    stmt.resultUsed = live.count(rv::A0) != 0;
-                    stmt.fpResultUsed = live.count(rv::FA0) != 0;
-                    for (uint32_t r = 1; r < 32; ++r) {
-                        if (isCallerSaved(r)) live.erase(r);
+                    stmt.resultUsed = live.count(arch.conv.retReg) != 0;
+                    stmt.fpResultUsed = live.count(arch.conv.fpRetReg) != 0;
+                    for (uint32_t r = 1; r < arch.conv.intRegCount; ++r) {
+                        if (isCallerSaved(r, arch)) live.erase(r);
                     }
-                    for (uint32_t r = rv::F0; r <= rv::F31; ++r) {
-                        if (isCallerSaved(r)) live.erase(r);
+                    for (uint32_t r : arch.regs.fpIds()) {
+                        if (isCallerSaved(r, arch)) live.erase(r);
                     }
                     addReads(stmt.callee, live);
                     addCallArgReads(stmt, live);
@@ -929,11 +932,10 @@ void markCallResults(Function& fn) {
                     break;
                 case StmtKind::Syscall:
                     if (stmt.syscallNum <= 1) {
-                        for (uint32_t r = rv::A0; r <= rv::A7; ++r) live.erase(r);
-                        for (uint32_t r = rv::T0; r <= rv::T2; ++r) live.erase(r);
-                        for (uint32_t r = rv::T3; r <= rv::T6; ++r) live.erase(r);
+                        for (uint32_t r : arch.conv.intArgRegs) live.erase(r);
+                        for (uint32_t r : arch.conv.scratchRegs) live.erase(r);
                         // The syscall reads a0..a7 — defs kill, reads revive.
-                        for (uint32_t r = rv::A0; r <= rv::A7; ++r) live.insert(r);
+                        for (uint32_t r : arch.conv.intArgRegs) live.insert(r);
                     }
                     break;
             }
@@ -958,7 +960,7 @@ void markCallResults(Function& fn) {
 // exprs evaluate identically at the same program point, loads included.
 // Redirects are applied one at a time with fresh analyses since each edge
 // change can shrink successor environments.
-void foldGuardedElseReturn(Function& fn) {
+void foldGuardedElseReturn(Function& fn, const ArchInfo& arch) {
     const int n = static_cast<int>(fn.blocks.size());
     if (n < 3) return;
     std::unordered_map<Addr, int> idAt;
@@ -967,8 +969,8 @@ void foldGuardedElseReturn(Function& fn) {
         const auto it = idAt.find(addr);
         return it == idAt.end() ? -1 : it->second;
     };
-    const auto retExprOf = [](const BasicBlock& b) -> ExprPtr {
-        return b.term.retVal ? b.term.retVal : Expr::makeReg(rv::A0);
+    const auto retExprOf = [&arch](const BasicBlock& b) -> ExprPtr {
+        return b.term.retVal ? b.term.retVal : Expr::makeReg(arch.conv.retReg);
     };
 
     for (int round = 0; round < 8; ++round) {
@@ -1005,7 +1007,7 @@ void foldGuardedElseReturn(Function& fn) {
         };
         std::vector<EnvMap> envIn(n), envOut(n);
         const int entry = fn.entry >= 0 && fn.entry < n ? fn.entry : 0;
-        const auto rpoFwd = geRpo(succ, entry, n - 1);
+        const auto rpoFwd = geRpo(succ, entry, n - 1, arch);
         bool envStable = false;
         for (int iter = 0; iter < 4 * n + 8 && !envStable; ++iter) {
             envStable = true;
@@ -1036,16 +1038,16 @@ void foldGuardedElseReturn(Function& fn) {
                 auto out = in;
                 for (const Stmt& s : fn.blocks[b].stmts) {
                     if (s.kind == StmtKind::Call || s.kind == StmtKind::Syscall) {
-                        for (uint32_t r = 0; r < 32; ++r)
-                            if (isCallerSaved(r)) out.erase(r);
-                        for (uint32_t r = rv::F0; r <= rv::F31; ++r)
-                            if (isCallerSaved(r)) out.erase(r);
+                        for (uint32_t r : arch.regs.intIds())
+                            if (isCallerSaved(r, arch)) out.erase(r);
+                        for (uint32_t r : arch.regs.fpIds())
+                            if (isCallerSaved(r, arch)) out.erase(r);
                     }
                     if (s.kind == StmtKind::Assign && s.value) {
                         // Substitute known closed values, then keep the def
                         // only if the result is itself closed — env entries
                         // must denote values valid at every use point.
-                        ExprPtr sub = substRegEnv(s.value, out);
+                        ExprPtr sub = substRegEnv(s.value, out, arch);
                         if (closedExpr(sub)) out[s.dst] = std::move(sub);
                         else out.erase(s.dst);
                     } else if (s.kind != StmtKind::Assign) {
@@ -1086,8 +1088,8 @@ void foldGuardedElseReturn(Function& fn) {
                 }
             }
         }
-        const auto rpoPost = geRpo(radj, vexit, n);
-        const auto ipdom = geDom(rpredsPost, vexit, rpoPost);
+        const auto rpoPost = geRpo(radj, vexit, n, arch);
+        const auto ipdom = geDom(rpredsPost, vexit, rpoPost, arch);
 
         bool applied = false;
         for (int gi = 0; gi < n && !applied; ++gi) {
@@ -1106,8 +1108,8 @@ void foldGuardedElseReturn(Function& fn) {
             // returned immediately, and its return value must be evaluated
             // purely from the guard's exit env (no local redefinitions).
             if (jb.term.kind != TermKind::Return || !jb.stmts.empty()) continue;
-            const ExprPtr eJ = substRegEnv(retExprOf(jb), envOut[gi]);
-            const ExprPtr eF = substRegEnv(retExprOf(fb), envOut[gi]);
+            const ExprPtr eJ = substRegEnv(retExprOf(jb), envOut[gi], arch);
+            const ExprPtr eF = substRegEnv(retExprOf(fb), envOut[gi], arch);
             if (!eJ || !eF || !sameExpr(eJ, eF)) continue;
             // Redirect the false edge F -> J and mirror it in succ.
             g.term.fallthrough = jb.start;

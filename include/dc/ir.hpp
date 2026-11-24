@@ -149,20 +149,27 @@ void collectReads(const ExprPtr& expr, std::unordered_set<uint32_t>& reads);
 void collectStmtReads(const Stmt& stmt, std::unordered_set<uint32_t>& reads);
 
 // ABI-complete variants. collectStmtReadsAll adds the implicit reads
-// collectStmtReads misses: Syscall consumes a0..a7, and a Call reads every
-// a-register slot its args vector does not cover (argCount tail slots and
-// null arg exprs). collectStmtDefs models register writes: Assign dst;
-// Call clobbers all caller-saved regs; Syscall clobbers a0..a7 + t0..t6.
-// collectTermReadsAll adds terminator implicit reads on top of the explicit
-// expr reads: bare `return` reads a0; a TailCall (or function-leaving
-// CondJump — caller supplies the CFG check via condJumpLeavesFunction)
-// reads a0..a{argCount-1} (or a0..a7 when arity is unknown) when tailArgs
-// is empty.
+// collectStmtReads misses: Syscall consumes the int arg registers
+// (a0..a7 on RV32), and a Call reads every arg-register slot its args
+// vector does not cover (argCount tail slots and null arg exprs).
+// collectStmtDefs models register writes: Assign dst; Call clobbers all
+// caller-saved regs; Syscall clobbers intArgRegs + scratchRegs
+// (a0..a7 + t0..t6 on RV32). collectTermReadsAll adds terminator
+// implicit reads on top of the explicit expr reads: bare `return` reads
+// retReg (+fpRetReg, reported conservatively); a TailCall (or
+// function-leaving CondJump — caller supplies the CFG check via
+// condJumpLeavesFunction) reads a0..a{argCount-1} (or all int arg regs
+// when arity is unknown) when tailArgs is empty. All three take the
+// architecture descriptor; the default keeps RV32 behavior for callers
+// that have not been migrated yet.
 struct Terminator;
-void collectStmtReadsAll(const Stmt& stmt, std::unordered_set<uint32_t>& reads);
-void collectStmtDefs(const Stmt& stmt, std::unordered_set<uint32_t>& defs);
+void collectStmtReadsAll(const Stmt& stmt, std::unordered_set<uint32_t>& reads,
+                         const ArchInfo& arch = rv32Arch());
+void collectStmtDefs(const Stmt& stmt, std::unordered_set<uint32_t>& defs,
+                     const ArchInfo& arch = rv32Arch());
 void collectTermReadsAll(const Terminator& term, std::unordered_set<uint32_t>& reads,
-                         bool condJumpLeavesFunction);
+                         bool condJumpLeavesFunction,
+                         const ArchInfo& arch = rv32Arch());
 
 // Collects every Imm leaf (as a uint32_t) in an expression, statement,
 // terminator, or whole function — used by --xrefs to find absolute data
@@ -239,15 +246,21 @@ inline bool fpArgRegIndex(uint32_t reg, int& index) {
 }
 }  // namespace rv
 
-std::string regName(uint32_t reg);
+// Register naming/predicates take the architecture descriptor (default:
+// RV32) so passes/emit can be migrated off the hardcoded rv:: tables.
+// regName prints the ABI name for architectural ids (from
+// ArchInfo::regs) and keeps the IR pseudo-register spellings
+// (local_N/tmp_N/<arch>_<n>) for non-architectural ids.
+std::string regName(uint32_t reg, const ArchInfo& arch = rv32Arch());
 // Zicsr CSR name for pseudocode emission (`csr.<name>`): known architectural
-// names, or "csr_0xNNN" for unrecognized numbers.
+// names, or "csr_0xNNN" for unrecognized numbers. RV32-specific by nature —
+// deliberately not parameterized on ArchInfo.
 std::string csrName(uint32_t csr);
-bool isCallerSaved(uint32_t reg);
-bool isCalleeSaved(uint32_t reg);
-bool isArgReg(uint32_t reg);
-// Returns true and sets index (0..7) when reg is a0..a7.
-bool argRegIndex(uint32_t reg, int& index);
+bool isCallerSaved(uint32_t reg, const ArchInfo& arch = rv32Arch());
+bool isCalleeSaved(uint32_t reg, const ArchInfo& arch = rv32Arch());
+bool isArgReg(uint32_t reg, const ArchInfo& arch = rv32Arch());
+// Returns true and sets index (0..n-1) when reg is an integer arg register.
+bool argRegIndex(uint32_t reg, int& index, const ArchInfo& arch = rv32Arch());
 
 // ---------------------------------------------------------------------------
 // Statements and terminators

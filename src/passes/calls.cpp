@@ -5,7 +5,7 @@ using namespace detail;
 
 
 void resolveIndirectCallTargets(Function& fn, const ElfFile& elf,
-                                IndirectCallTargets* multiTargets) {
+                                IndirectCallTargets* multiTargets, const ArchInfo& arch) {
     const int n = static_cast<int>(fn.blocks.size());
     if (n == 0) return;
     std::vector<std::vector<int>> pred(n);
@@ -27,15 +27,15 @@ void resolveIndirectCallTargets(Function& fn, const ElfFile& elf,
                                std::unordered_map<uint32_t, ExprPtr>& defs) {
         switch (s.kind) {
             case StmtKind::Assign:
-                if (s.dst == rv::X0) {
-                    env[rv::X0] = CallTargetSet{0};
+                if (s.dst == arch.conv.zeroReg) {
+                    env[arch.conv.zeroReg] = CallTargetSet{0};
                 } else {
                     CallTargetSet vals;
-                    if (evalCallTargetSet(s.value, env, vals) && !vals.empty()) {
+                    if (evalCallTargetSet(s.value, env, vals, arch) && !vals.empty()) {
                         env[s.dst] = std::move(vals);
                     } else {
                         CallTargetSet tvals;
-                        if (evalTableCallTargets(s.value, env, defs, elf, tvals))
+                        if (evalTableCallTargets(s.value, env, defs, elf, tvals, arch))
                             env[s.dst] = std::move(tvals);
                         else
                             env.erase(s.dst);
@@ -44,22 +44,18 @@ void resolveIndirectCallTargets(Function& fn, const ElfFile& elf,
                 }
                 return;
             case StmtKind::Call:
-                for (uint32_t r = 0; r < 32; ++r)
-                    if (isCallerSaved(r)) {
+                for (uint32_t r : arch.regs.intIds())
+                    if (isCallerSaved(r, arch)) {
                         env.erase(r);
                         defs.erase(r);
                     }
                 return;
             case StmtKind::Syscall:
-                for (uint32_t r = rv::A0; r <= rv::A7; ++r) {
+                for (uint32_t r : arch.conv.intArgRegs) {
                     env.erase(r);
                     defs.erase(r);
                 }
-                for (uint32_t r = rv::T0; r <= rv::T2; ++r) {
-                    env.erase(r);
-                    defs.erase(r);
-                }
-                for (uint32_t r = rv::T3; r <= rv::T6; ++r) {
+                for (uint32_t r : arch.conv.scratchRegs) {
                     env.erase(r);
                     defs.erase(r);
                 }
@@ -71,7 +67,7 @@ void resolveIndirectCallTargets(Function& fn, const ElfFile& elf,
 
     const int entryIdx = (fn.entry >= 0 && fn.entry < n) ? fn.entry : 0;
     std::vector<std::optional<CallTargetEnv>> in(n), out(n);
-    in[entryIdx] = CallTargetEnv{{rv::X0, CallTargetSet{0}}};
+    in[entryIdx] = CallTargetEnv{{arch.conv.zeroReg, CallTargetSet{0}}};
     std::vector<char> queued(n, 1);
     std::vector<int> wl;
     wl.reserve(n);
@@ -85,7 +81,7 @@ void resolveIndirectCallTargets(Function& fn, const ElfFile& elf,
         // optimistic top — unreachable predecessors never constrain).
         std::optional<CallTargetEnv> bin;
         if (b == entryIdx) {
-            bin = CallTargetEnv{{rv::X0, CallTargetSet{0}}};
+            bin = CallTargetEnv{{arch.conv.zeroReg, CallTargetSet{0}}};
         } else {
             for (int p : pred[b]) {
                 if (!out[p]) continue;
@@ -109,7 +105,7 @@ void resolveIndirectCallTargets(Function& fn, const ElfFile& elf,
             CallTargetEnv env = *bin;
             std::unordered_map<uint32_t, ExprPtr> defs;
             for (const auto& s : fn.blocks[b].stmts) applyStmt(s, env, defs);
-            env[rv::X0] = CallTargetSet{0};
+            env[arch.conv.zeroReg] = CallTargetSet{0};
             res = std::move(env);
         }
         if (res != out[b]) {
@@ -129,9 +125,9 @@ void resolveIndirectCallTargets(Function& fn, const ElfFile& elf,
     // form; multi-target sets are recorded only when EVERY candidate is
     // executable, so the map never claims a data address as a call target.
     for (auto& b : fn.blocks) {
-        CallTargetEnv env{{rv::X0, CallTargetSet{0}}};
+        CallTargetEnv env{{arch.conv.zeroReg, CallTargetSet{0}}};
         if (b.id >= 0 && b.id < n && in[b.id]) env = *in[b.id];
-        env[rv::X0] = CallTargetSet{0};
+        env[arch.conv.zeroReg] = CallTargetSet{0};
         std::unordered_map<uint32_t, ExprPtr> defs;
         for (auto& s : b.stmts) {
             if (s.kind == StmtKind::Call && s.callee &&
@@ -152,26 +148,26 @@ void resolveIndirectCallTargets(Function& fn, const ElfFile& elf,
                 }
             }
             applyStmt(s, env, defs);
-            env[rv::X0] = CallTargetSet{0};
+            env[arch.conv.zeroReg] = CallTargetSet{0};
         }
     }
 }
 
 
-// Program-level constant folding: a `call f(consts)` whose result register
+// Program-level constant folding: a `call f(consts, arch)` whose result register
 // a0 is only read later in the same block becomes those reads spelled with
 // the computed constant when f is a pure single-block leaf present in `fns`.
 // Runs after every function has been built/simplified, before emission; only
 // callees in the selected set qualify (single-function --func runs keep the
 // call). Iterates to a fixpoint so folded callers can feed further folds,
 // then re-simplifies each touched function so `5 + 2` collapses to `7`.
-void foldConstCalls(std::vector<Function>& fns) {
+void foldConstCalls(std::vector<Function>& fns, const ArchInfo& arch) {
     // Statement-level inlining runs first: it is the last program-level
     // IR transform main.cpp invokes before emission, and it is already
     // skipped for --with-callees exports (which must keep the recovered
     // call graph visible). Running before the const-fold rounds lets the
     // spliced statements take part in the usual fixpoint simplification.
-    inlineTrivialCallees(fns);
+    inlineTrivialCallees(fns, arch);
     std::unordered_map<Addr, const Function*> byAddr;
     for (const auto& f : fns) byAddr[f.address] = &f;
     for (int round = 0; round < 8; ++round) {
@@ -187,7 +183,7 @@ void foldConstCalls(std::vector<Function>& fns) {
             for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
                 auto& block = fn.blocks[bi];
                 // Right-to-left so erasing a call never disturbs pending
-                // lower indices; chains like `f(1); g(a0)` resolve over
+                // lower indices; chains like `f(1, arch); g(a0)` resolve over
                 // fixpoint rounds as args turn constant.
                 for (int i = static_cast<int>(block.stmts.size()) - 1; i >= 0; --i) {
                     const Stmt& call = block.stmts[i];
@@ -197,7 +193,7 @@ void foldConstCalls(std::vector<Function>& fns) {
                     }
                     if (!auxDone) {
                         for (const auto& b : fn.blocks) blockAt[b.start] = b.id;
-                        liveOut = liveOutSets(fn);
+                        liveOut = liveOutSets(fn, arch);
                         auxDone = true;
                     }
                     const auto calleeIt =
@@ -211,7 +207,7 @@ void foldConstCalls(std::vector<Function>& fns) {
                         // must be unobservable after the call.
                         ExprPtr dummy;
                         std::set<uint32_t> dsts;
-                        dsts.insert(rv::A0);
+                        dsts.insert(arch.conv.retReg);
                         if (!evalLeafExpr(*calleeIt->second, call.args, dummy, dsts)) {
                             continue;
                         }
@@ -238,15 +234,15 @@ void foldConstCalls(std::vector<Function>& fns) {
                         bool dstsOk = true;
                         for (uint32_t r : dsts) {
                             if (liveOut[bi].count(r) ||
-                                (implicitArgs && r >= rv::A0 && r < rv::A0 + 8) ||
-                                countTermRegReads(block.term, r) > 0) {
+                                (implicitArgs && r >= arch.conv.retReg && r < arch.conv.retReg + 8) ||
+                                countTermRegReads(block.term, r, arch) > 0) {
                                 dstsOk = false;
                                 break;
                             }
                             for (size_t j = static_cast<size_t>(i) + 1;
                                  j < block.stmts.size() && dstsOk; ++j) {
-                                if (countStmtRegReads(block.stmts[j], r) > 0 ||
-                                    stmtImplicitRegRead(block.stmts[j], r)) {
+                                if (countStmtRegReads(block.stmts[j], r, arch) > 0 ||
+                                    stmtImplicitRegRead(block.stmts[j], r, arch)) {
                                     dstsOk = false;
                                 }
                             }
@@ -272,10 +268,10 @@ void foldConstCalls(std::vector<Function>& fns) {
                     for (size_t j = static_cast<size_t>(i) + 1;
                          j < block.stmts.size() && !blocked; ++j) {
                         const Stmt& s = block.stmts[j];
-                        if ((s.kind == StmtKind::Assign && s.dst == rv::A0) ||
+                        if ((s.kind == StmtKind::Assign && s.dst == arch.conv.retReg) ||
                             s.kind == StmtKind::Call || s.kind == StmtKind::Syscall) {
                             blocked = true;
-                        } else if (countStmtRegReads(s, rv::A0) > 0) {
+                        } else if (countStmtRegReads(s, arch.conv.retReg, arch) > 0) {
                             readStmts.push_back(static_cast<int>(j));
                         }
                     }
@@ -287,7 +283,7 @@ void foldConstCalls(std::vector<Function>& fns) {
                     // is emitted as a tail call reading them too.
                     const bool implicitRet =
                         block.term.kind == TermKind::Return && !block.term.retVal;
-                    const int termReads = countTermRegReads(block.term, rv::A0);
+                    const int termReads = countTermRegReads(block.term, arch.conv.retReg, arch);
                     bool implicitArgs = false;
                     if (block.term.kind == TermKind::TailCall && block.term.tailArgs.empty()) {
                         implicitArgs = block.term.argCount != 0;
@@ -297,13 +293,13 @@ void foldConstCalls(std::vector<Function>& fns) {
                          !blockAt.count(block.term.fallthrough))) {
                         implicitArgs = true;
                     }
-                    if (implicitArgs || liveOut[bi].count(rv::A0)) continue;
+                    if (implicitArgs || liveOut[bi].count(arch.conv.retReg)) continue;
                     if (readStmts.empty() && termReads == 0 && !implicitRet) continue;
                     // a0-centric evaluators cannot model an FP-returning
                     // callee: its result lives in fa0 while a0 holds
                     // unrelated scratch, so folding would erase the call
                     // and misattribute the value (same class as #241).
-                    if (analyzeSignature(*calleeIt->second).fpReturn) continue;
+                    if (analyzeSignature(*calleeIt->second, arch).fpReturn) continue;
                     ExprPtr folded;
                     uint32_t v;
                     std::set<uint32_t> leafDsts;
@@ -323,7 +319,7 @@ void foldConstCalls(std::vector<Function>& fns) {
                         for (const auto& cb : calleeIt->second->blocks)
                             for (const auto& s : cb.stmts)
                                 if (s.kind == StmtKind::Assign &&
-                                    (s.dst < 32 || rv::isFpReg(s.dst)))
+                                    (arch.regs.find(s.dst) != nullptr))
                                     leafDsts.insert(s.dst);
                     } else {
                         if (!pureArgs ||
@@ -340,20 +336,20 @@ void foldConstCalls(std::vector<Function>& fns) {
                     // argument register. Scratch writes then drop.
                     bool dstsOk = true;
                     for (uint32_t r : leafDsts) {
-                        if (r == rv::A0) continue;
+                        if (r == arch.conv.retReg) continue;
                         if (liveOut[bi].count(r) ||
-                            (implicitArgs && r >= rv::A0 && r < rv::A0 + 8)) {
+                            (implicitArgs && r >= arch.conv.retReg && r < arch.conv.retReg + 8)) {
                             dstsOk = false;
                             break;
                         }
                         for (size_t j = static_cast<size_t>(i) + 1;
                              j < block.stmts.size() && dstsOk; ++j) {
-                            if (countStmtRegReads(block.stmts[j], r) > 0 ||
-                                stmtImplicitRegRead(block.stmts[j], r)) {
+                            if (countStmtRegReads(block.stmts[j], r, arch) > 0 ||
+                                stmtImplicitRegRead(block.stmts[j], r, arch)) {
                                 dstsOk = false;
                             }
                         }
-                        if (dstsOk && countTermRegReads(block.term, r) > 0) {
+                        if (dstsOk && countTermRegReads(block.term, r, arch) > 0) {
                             dstsOk = false;
                         }
                         if (!dstsOk) break;
@@ -381,7 +377,7 @@ void foldConstCalls(std::vector<Function>& fns) {
                         // unresolved Reg(t0) in `folded` would read the
                         // caller's t0, not the value the callee computed.
                         for (uint32_t r : foldedReads) {
-                            if (r != rv::A0 && leafDsts.count(r)) {
+                            if (r != arch.conv.retReg && leafDsts.count(r)) {
                                 redef = true;
                                 break;
                             }
@@ -396,16 +392,16 @@ void foldConstCalls(std::vector<Function>& fns) {
                         }
                         if (redef) continue;
                     }
-                    for (int j : readStmts) replaceStmtRegRead(block.stmts[j], rv::A0, folded);
+                    for (int j : readStmts) replaceStmtRegRead(block.stmts[j], arch.conv.retReg, folded, arch);
                     if (implicitRet) {
                         block.term.retVal = folded;
                     } else if (termReads > 0) {
-                        replaceTermRegRead(block.term, rv::A0, folded);
+                        replaceTermRegRead(block.term, arch.conv.retReg, folded, arch);
                     }
                     block.stmts.erase(block.stmts.begin() + i);
                     fnChanged = changed = true;
                 }
-                // Tail calls: `a0 = x; ...; tailcall f` is `return f(x)`.
+                // Tail calls: `a0 = x; ...; tailcall f` is `return f(x, arch)`.
                 // When every argument register holds a constant (tailArgs
                 // already folded, or trailing assigns that evaluate), the
                 // whole terminator becomes `return <value>`; the dead arg
@@ -417,7 +413,7 @@ void foldConstCalls(std::vector<Function>& fns) {
                         // FP-returning callee (result in fa0, a0 is
                         // unrelated scratch) — keep the tail call.
                         const bool calleeFp =
-                            analyzeSignature(*it->second).fpReturn;
+                            analyzeSignature(*it->second, arch).fpReturn;
                         std::vector<ExprPtr> args;
                         if (!block.term.tailArgs.empty()) {
                             args = block.term.tailArgs;
@@ -429,17 +425,17 @@ void foldConstCalls(std::vector<Function>& fns) {
                             std::unordered_map<uint32_t, uint32_t> env;
                             for (const Stmt& s : block.stmts) {
                                 if (s.kind == StmtKind::Call || s.kind == StmtKind::Syscall) {
-                                    for (uint32_t r = 0; r < 32; ++r)
-                                        if (isCallerSaved(r)) env.erase(r);
+                                    for (uint32_t r : arch.regs.intIds())
+                                        if (isCallerSaved(r, arch)) env.erase(r);
                                     continue;
                                 }
                                 if (s.kind != StmtKind::Assign || !s.value) continue;
                                 uint32_t v;
-                                if (evalConst(s.value, env, v)) env[s.dst] = v;
+                                if (evalConst(s.value, env, v, arch)) env[s.dst] = v;
                                 else env.erase(s.dst);
                             }
                             for (int k = 0; k < block.term.argCount; ++k) {
-                                const auto ait = env.find(rv::A0 + static_cast<uint32_t>(k));
+                                const auto ait = env.find(arch.conv.intArgRegAt(k));
                                 if (ait == env.end()) { args.clear(); break; }
                                 args.push_back(Expr::makeImm(static_cast<int32_t>(ait->second)));
                             }
@@ -463,9 +459,9 @@ void foldConstCalls(std::vector<Function>& fns) {
                             eargs = block.term.tailArgs;
                         } else if (block.term.argCount > 0 &&
                                    block.term.argCount <= 8) {
-                            const auto env = exprEnvFromStmts(block.stmts);
+                            const auto env = exprEnvFromStmts(block.stmts, arch);
                             for (int k = 0; k < block.term.argCount; ++k) {
-                                const uint32_t r = rv::A0 + static_cast<uint32_t>(k);
+                                const uint32_t r = arch.conv.intArgRegAt(k);
                                 const auto ait = env.find(r);
                                 eargs.push_back(ait == env.end()
                                                     ? Expr::makeReg(r)
@@ -486,14 +482,14 @@ void foldConstCalls(std::vector<Function>& fns) {
                     }
                 }
             }
-            if (fnChanged) simplifyFunction(fn);
+            if (fnChanged) simplifyFunction(fn, arch);
         }
         if (!changed) break;
     }
 }
 
 
-void inlineTrivialCallees(std::vector<Function>& fns) {
+void inlineTrivialCallees(std::vector<Function>& fns, const ArchInfo& arch) {
     if (fns.size() < 2) return;
     std::unordered_map<Addr, size_t> fnIndex;
     for (size_t i = 0; i < fns.size(); ++i) fnIndex[fns[i].address] = i;
@@ -542,7 +538,7 @@ void inlineTrivialCallees(std::vector<Function>& fns) {
     };
 
     for (auto& fn : fns) {
-        uint32_t nextTmp = nextFreeTmpReg(fn);
+        uint32_t nextTmp = nextFreeTmpReg(fn, arch);
         for (auto& block : fn.blocks) {
             // Same lifter-provenance gate as the callee side: only splice
             // into blocks buildFunction produced (disasm is populated per
@@ -565,7 +561,7 @@ void inlineTrivialCallees(std::vector<Function>& fns) {
                         // a dead a0 result lets the body's a0 defs become
                         // temporaries instead of dead register writes.
                         if (buildInlineBody(callee, s, s.resultUsed,
-                                            nextTmp, body)) {
+                                            nextTmp, body, arch)) {
                             for (auto& st : body) kept.push_back(std::move(st));
                             done = true;
                         }

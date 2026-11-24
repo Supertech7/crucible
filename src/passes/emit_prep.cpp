@@ -6,30 +6,30 @@ using namespace detail;
 
 void foldConstDataLoads(
     Function& fn, const ElfFile& elf,
-    ObjectAccessWidths* widths) {
+    ObjectAccessWidths* widths, const ArchInfo& arch) {
     for (auto& block : fn.blocks) {
         for (auto& stmt : block.stmts) {
             switch (stmt.kind) {
                 case StmtKind::Assign:
-                    stmt.value = foldConstDataLoad(stmt.value, elf, 0, widths);
+                    stmt.value = foldConstDataLoad(stmt.value, elf, 0, widths, arch);
                     break;
                 case StmtKind::Store:
-                    stmt.addr = foldConstDataLoad(stmt.addr, elf, 0, widths);
-                    stmt.value = foldConstDataLoad(stmt.value, elf, 0, widths);
+                    stmt.addr = foldConstDataLoad(stmt.addr, elf, 0, widths, arch);
+                    stmt.value = foldConstDataLoad(stmt.value, elf, 0, widths, arch);
                     break;
                 case StmtKind::Call:
-                    stmt.callee = foldConstDataLoad(stmt.callee, elf, 0, widths);
+                    stmt.callee = foldConstDataLoad(stmt.callee, elf, 0, widths, arch);
                     for (auto& arg : stmt.args)
-                        arg = foldConstDataLoad(arg, elf, 0, widths);
+                        arg = foldConstDataLoad(arg, elf, 0, widths, arch);
                     break;
                 case StmtKind::Syscall:
                     break;
             }
         }
-        block.term.cond = foldConstDataLoad(block.term.cond, elf, 0, widths);
-        block.term.targetExpr = foldConstDataLoad(block.term.targetExpr, elf, 0, widths);
-        block.term.switchIndex = foldConstDataLoad(block.term.switchIndex, elf, 0, widths);
-        block.term.retVal = foldConstDataLoad(block.term.retVal, elf, 0, widths);
+        block.term.cond = foldConstDataLoad(block.term.cond, elf, 0, widths, arch);
+        block.term.targetExpr = foldConstDataLoad(block.term.targetExpr, elf, 0, widths, arch);
+        block.term.switchIndex = foldConstDataLoad(block.term.switchIndex, elf, 0, widths, arch);
+        block.term.retVal = foldConstDataLoad(block.term.retVal, elf, 0, widths, arch);
     }
 }
 
@@ -40,7 +40,7 @@ void foldConstDataLoads(
 // recovery needs the init/header/body/latch block shape; this is plain CFG
 // fission (body stmts keep their order ahead of the step), so semantics are
 // unchanged. Runs at emission time, after every analysis.
-void splitLoopSteps(Function& fn) {
+void splitLoopSteps(Function& fn, const ArchInfo& arch) {
     std::unordered_map<Addr, int> at;
     at.reserve(fn.blocks.size() * 2);
     for (int i = 0; i < static_cast<int>(fn.blocks.size()); ++i)
@@ -105,7 +105,7 @@ void splitLoopSteps(Function& fn) {
 // Argument expressions resolve folded-register reads to their own folded
 // values (the machine assigns them before the call), and the fold bails when
 // a cyclic or depth-limited substitution would leave a folded register read.
-void foldTailCallArgs(Function& fn) {
+void foldTailCallArgs(Function& fn, const ArchInfo& arch) {
     for (auto& block : fn.blocks) {
         if (block.term.kind != TermKind::TailCall) continue;
         const int argc = block.term.argCount;
@@ -118,7 +118,7 @@ void foldTailCallArgs(Function& fn) {
         for (int i = static_cast<int>(block.stmts.size()) - 1; i >= 0; --i) {
             const Stmt& s = block.stmts[i];
             if (s.kind != StmtKind::Assign || !s.value) break;
-            if (s.dst < rv::A0 || s.dst >= rv::A0 + static_cast<uint32_t>(argc)) break;
+            if (s.dst < arch.conv.retReg || s.dst >= arch.conv.intArgRegAt(argc)) break;
             if (seen.count(s.dst)) break;
             seen.insert(s.dst);
             foldIdx.push_back(i);
@@ -149,7 +149,7 @@ void foldTailCallArgs(Function& fn) {
         std::vector<ExprPtr> args(argc);
         bool ok = true;
         for (int k = 0; k < argc && ok; ++k) {
-            const uint32_t r = rv::A0 + static_cast<uint32_t>(k);
+            const uint32_t r = arch.conv.intArgRegAt(k);
             if (!def.count(r)) {
                 args[k] = Expr::makeReg(r);
                 continue;

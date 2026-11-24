@@ -8,15 +8,17 @@
 namespace dc {
 namespace {
 
-void stmtReads(const Stmt& s, std::unordered_set<uint32_t>& out) {
+void stmtReads(const Stmt& s, std::unordered_set<uint32_t>& out,
+               const ArchInfo& arch) {
     // Shared ABI-complete model: explicit expr reads plus implicit syscall
     // a0..a7 reads and uncovered/null call argument slots.
-    collectStmtReadsAll(s, out);
+    collectStmtReadsAll(s, out, arch);
 }
 
 // Registers a statement defines (Assign dst; call/syscall clobbers).
-void stmtDefs(const Stmt& s, std::unordered_set<uint32_t>& out) {
-    collectStmtDefs(s, out);
+void stmtDefs(const Stmt& s, std::unordered_set<uint32_t>& out,
+              const ArchInfo& arch) {
+    collectStmtDefs(s, out, arch);
 }
 
 struct Cfg {
@@ -121,7 +123,7 @@ int SsaForm::countVersions(uint32_t reg) const {
     return count;
 }
 
-SsaForm constructSsa(const Function& fn) {
+SsaForm constructSsa(const Function& fn, const ArchInfo& arch) {
     SsaForm form;
     const int n = static_cast<int>(fn.blocks.size());
     if (n == 0) return form;
@@ -153,13 +155,13 @@ SsaForm constructSsa(const Function& fn) {
     for (const auto& b : fn.blocks) {
         for (const auto& s : b.stmts) {
             std::unordered_set<uint32_t> defs;
-            stmtDefs(s, defs);
+            stmtDefs(s, defs, arch);
             for (uint32_t r : defs) {
                 defRegs[b.id].insert(r);
                 allRegs.insert(r);
             }
             std::unordered_set<uint32_t> reads;
-            stmtReads(s, reads);
+            stmtReads(s, reads, arch);
             for (uint32_t r : reads) allRegs.insert(r);
         }
         // ABI-complete terminator reads: explicit exprs plus tailArgs,
@@ -171,7 +173,7 @@ SsaForm constructSsa(const Function& fn) {
             (!termBlockStarts.count(b.term.target) ||
              !termBlockStarts.count(b.term.fallthrough));
         std::unordered_set<uint32_t> reads;
-        collectTermReadsAll(b.term, reads, condLeaves);
+        collectTermReadsAll(b.term, reads, condLeaves, arch);
         for (uint32_t r : reads) allRegs.insert(r);
     }
 
@@ -315,10 +317,10 @@ SsaForm constructSsa(const Function& fn) {
         for (size_t i = 0; i < block.stmts.size(); ++i) {
             const auto& s = block.stmts[i];
             std::unordered_set<uint32_t> reads;
-            stmtReads(s, reads);
+            stmtReads(s, reads, arch);
             recordReads(b, static_cast<int>(i), reads);
             std::unordered_set<uint32_t> defs;
-            stmtDefs(s, defs);
+            stmtDefs(s, defs, arch);
             for (uint32_t r : defs) {
                 const uint32_t vid = newVersion(r, b, static_cast<int>(i), false);
                 if (s.kind == StmtKind::Assign && r == s.dst)
@@ -333,7 +335,7 @@ SsaForm constructSsa(const Function& fn) {
             block.term.kind == TermKind::CondJump &&
             (!termBlockStarts.count(block.term.target) ||
              !termBlockStarts.count(block.term.fallthrough));
-        collectTermReadsAll(block.term, treads, condLeaves);
+        collectTermReadsAll(block.term, treads, condLeaves, arch);
         recordReads(b, static_cast<int>(block.stmts.size()), treads);
 
         // Fill each successor's phi arguments with the version leaving this block.

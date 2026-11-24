@@ -1834,12 +1834,14 @@ std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types 
 // FP arity}: integer and FP argument registers form independent ABI
 // sequences, so a callee's params split into a-count and fa-count.
 void refineCallArgCounts(Function& fn, const ElfFile& elf,
-                         std::unordered_map<Addr, std::pair<int, int>>& cache);
+                         std::unordered_map<Addr, std::pair<int, int>>& cache,
+                         const ArchInfo& arch = rv32Arch());
 std::pair<int, int> knownArities(
     const ElfFile& elf, const ExprPtr& callee, int fbInt, int fbFp,
     std::unordered_map<Addr, std::pair<int, int>>& cache);
 void refineCallArgCounts(Function& fn, const ElfFile& elf,
-                         std::unordered_map<Addr, std::pair<int, int>>& cache);
+                         std::unordered_map<Addr, std::pair<int, int>>& cache,
+                         const ArchInfo& arch);
 
 // ---------------------------------------------------------------------------
 // Control-flow structuring (M6): if/else and while loops with break/continue.
@@ -1855,6 +1857,6 @@ ExprPtr negateCond(const ExprPtr& e);
 
 // Compare-chain switch recovery: defined in src/emit.cpp, called by
 // emitFunction in src/emit/emit_emit.cpp. Not part of the public API.
-void recoverCompareSwitches(Function& fn);
+void recoverCompareSwitches(Function& fn, const ArchInfo& arch = rv32Arch());
 
 }  // namespace dc

@@ -28,7 +28,7 @@ namespace detail {
 //     move to fresh tmp_N temporaries so no dead `a0 = ...` noise prints;
 //   * argument expressions are substituted for the callee's a0..a7 reads.
 //     An argument that reads a register the inlined body writes (or that
-//     is impure, e.g. contains a load) is first bound to a tmp_N temporary
+//     is impure, e.g. contains a load, arch) is first bound to a tmp_N temporary
 //     so it evaluates once, at the call point, before any callee write
 //     can clobber a register it observes.
 //
@@ -38,13 +38,13 @@ namespace detail {
 
 // Returns true when `callee` is a trivial inline candidate and fills `dsts`
 // with the architectural registers its body defines.
-bool trivialInlineShape(const Function& callee, std::set<uint32_t>& dsts) {
+bool trivialInlineShape(const Function& callee, std::set<uint32_t>& dsts, const ArchInfo& arch) {
     if (callee.blocks.size() != 1) return false;
     const BasicBlock& b = callee.blocks[0];
     if (b.term.kind != TermKind::Return || !b.succ.empty()) return false;
     // Lifter provenance: buildFunction records a disassembly line per
     // instruction, so a lifted block always has one. Hand-built IR (unit
-    // tests, synthetic callers) carries none and is left untouched.
+    // tests, synthetic callers, arch) carries none and is left untouched.
     if (b.disasm.empty()) return false;
     if (b.stmts.size() > 8) return false;
     int cost = 0;
@@ -53,30 +53,30 @@ bool trivialInlineShape(const Function& callee, std::set<uint32_t>& dsts) {
         std::unordered_set<uint32_t> reads;
         collectReads(e, reads);
         for (uint32_t r : reads) {
-            if (r == rv::X0) continue;
+            if (r == arch.conv.zeroReg) continue;
             // Pseudo-registers (frame slots 0x100+, CSE temps 0x1000+, SSA
             // splits 0x2000+) and the FP register file have no inlining
             // contract; ra is call-clobbered ABI state whose post-call
             // value (the return address) cannot be reproduced.
-            if (r >= 0x100 || rv::isFpReg(r) || r == rv::RA) return false;
+            if (r >= 0x100 || arch.regs.isFp(r) || r == arch.conv.linkRegister) return false;
             // A read must be defined earlier in the block, an argument
             // register (bound to the call's argument expressions at the
             // site), or x0 — anything else would observe caller state the
             // spliced body cannot account for.
-            if (!defined.count(r) && !isArgReg(r)) return false;
+            if (!defined.count(r) && !isArgReg(r, arch)) return false;
         }
         return true;
     };
     for (const Stmt& s : b.stmts) {
-        if (s.kind != StmtKind::Assign || !s.value || s.dst == rv::X0)
+        if (s.kind != StmtKind::Assign || !s.value || s.dst == arch.conv.zeroReg)
             return false;
         cost += exprCost(s.value);
         if (cost > 48) return false;
         // Only caller-saved registers may be written: callee-saved writes
         // would need a save/restore the leaf body does not show, and
         // sp/gp/tp are frame/global state a trivial helper never touches.
-        if (!isCallerSaved(s.dst) || s.dst == rv::RA || s.dst >= 0x100 ||
-            rv::isFpReg(s.dst)) {
+        if (!isCallerSaved(s.dst, arch) || s.dst == arch.conv.linkRegister || s.dst >= 0x100 ||
+            arch.regs.isFp(s.dst)) {
             return false;
         }
         if (!readsOk(s.value)) return false;
@@ -89,7 +89,7 @@ bool trivialInlineShape(const Function& callee, std::set<uint32_t>& dsts) {
 // Highest tmp_N index (CSE_REG_BASE range) already present in `fn`, plus
 // one — the next free inline temporary. CSE temps share the range, so both
 // allocators must skip occupied slots (eliminateCommonSubexprs scans too).
-uint32_t nextFreeTmpReg(const Function& fn) {
+uint32_t nextFreeTmpReg(const Function& fn, const ArchInfo& arch) {
     uint32_t next = 0;
     const auto note = [&](uint32_t r) {
         if (r >= CSE_REG_BASE && r < CSE_REG_BASE + 256)
@@ -132,7 +132,7 @@ uint32_t nextFreeTmpReg(const Function& fn) {
 // address inside `caller`). Returns false — leaving `out` unused — when
 // the site fails the conservative checks; the caller then keeps the call.
 bool buildInlineBody(const Function& callee, const Stmt& call, bool keepA0,
-                     uint32_t& nextTmp, std::vector<Stmt>& out) {
+                     uint32_t& nextTmp, std::vector<Stmt>& out, const ArchInfo& arch) {
     const BasicBlock& b = callee.blocks[0];
     const int argc = call.argCount >= 0 ? std::min(call.argCount, 8)
                                      : static_cast<int>(call.args.size());
@@ -140,10 +140,10 @@ bool buildInlineBody(const Function& callee, const Stmt& call, bool keepA0,
     // when the result is dead (its defs move to temporaries instead).
     std::unordered_set<uint32_t> written;
     for (const Stmt& s : b.stmts)
-        if (s.dst != rv::A0 || keepA0) written.insert(s.dst);
+        if (s.dst != arch.conv.retReg || keepA0) written.insert(s.dst);
 
     const auto allocTmp = [&]() -> uint32_t {
-        if (nextTmp >= 256) return rv::X0;  // tmp_ range exhausted: bail
+        if (nextTmp >= 256) return arch.conv.zeroReg;  // tmp_ range exhausted: bail
         return CSE_REG_BASE + nextTmp++;
     };
 
@@ -155,7 +155,7 @@ bool buildInlineBody(const Function& callee, const Stmt& call, bool keepA0,
     const size_t nargs = std::min<size_t>(call.args.size(), 8);
     for (size_t i = 0; i < nargs; ++i) {
         if (!call.args[i]) continue;
-        const uint32_t areg = rv::A0 + static_cast<uint32_t>(i);
+        const uint32_t areg = arch.conv.intArgRegAt(i);
         bool safe = isPure(call.args[i]);
         if (safe) {
             std::unordered_set<uint32_t> reads;
@@ -165,7 +165,7 @@ bool buildInlineBody(const Function& callee, const Stmt& call, bool keepA0,
         }
         if (!safe) {
             const uint32_t t = allocTmp();
-            if (t == rv::X0) return false;
+            if (t == arch.conv.zeroReg) return false;
             out.push_back(Stmt::makeAssign(t, call.args[i]));
             env[areg] = Expr::makeReg(t);
         } else {
@@ -180,10 +180,10 @@ bool buildInlineBody(const Function& callee, const Stmt& call, bool keepA0,
         std::unordered_set<uint32_t> reads;
         collectReads(e, reads);
         for (uint32_t r : reads) {
-            if (r == rv::X0) continue;
+            if (r == arch.conv.zeroReg) continue;
             if (env.count(r) || defined.count(r)) continue;
             int idx = -1;
-            if (isArgReg(r) && argRegIndex(r, idx) && idx < argc) continue;
+            if (isArgReg(r, arch) && argRegIndex(r, idx, arch) && idx < argc) continue;
             return false;
         }
         return true;
@@ -192,10 +192,10 @@ bool buildInlineBody(const Function& callee, const Stmt& call, bool keepA0,
     for (const Stmt& s : b.stmts) {
         if (!readsOk(s.value)) return false;
         Stmt moved = s;
-        moved.value = substRegEnv(s.value, env);
-        if (s.dst == rv::A0 && !keepA0) {
+        moved.value = substRegEnv(s.value, env, arch);
+        if (s.dst == arch.conv.retReg && !keepA0) {
             const uint32_t t = allocTmp();
-            if (t == rv::X0) return false;
+            if (t == arch.conv.zeroReg) return false;
             moved.dst = t;
             env[s.dst] = Expr::makeReg(t);
         } else {
@@ -210,7 +210,7 @@ bool buildInlineBody(const Function& callee, const Stmt& call, bool keepA0,
         if (!readsOk(b.term.retVal)) return false;
         if (keepA0) {
             out.push_back(Stmt::makeAssign(
-                rv::A0, substRegEnv(b.term.retVal, env)));
+                arch.conv.retReg, substRegEnv(b.term.retVal, env, arch)));
         }
     }
     return true;
@@ -218,7 +218,7 @@ bool buildInlineBody(const Function& callee, const Stmt& call, bool keepA0,
 
 
 
-ExprPtr makeRawBin(BinOp op, ExprPtr lhs, ExprPtr rhs) {
+ExprPtr makeRawBin(BinOp op, ExprPtr lhs, ExprPtr rhs, const ArchInfo& arch) {
     auto e = std::make_shared<Expr>();
     e->kind = Expr::Kind::Bin;
     e->binOp = op;
@@ -232,7 +232,7 @@ ExprPtr makeRawBin(BinOp op, ExprPtr lhs, ExprPtr rhs) {
 // The (x >>s 31) & mask bias is a fingerprint only this fold produces, so
 // the match is exact even on coincidental shapes. On success returns the
 // dividend and the shift count k (1..31).
-bool matchSarDivPow2(const ExprPtr& e, ExprPtr& dividend, int& k) {
+bool matchSarDivPow2(const ExprPtr& e, ExprPtr& dividend, int& k, const ArchInfo& arch) {
     if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::Sar) return false;
     if (!e->rhs || e->rhs->kind != Expr::Kind::Imm ||
         e->rhs->imm < 1 || e->rhs->imm > 31) return false;
@@ -266,7 +266,7 @@ bool matchSarDivPow2(const ExprPtr& e, ExprPtr& dividend, int& k) {
 // resolved expr and the defining stmt index (-1 when the input was not a
 // resolvable Reg).
 std::pair<ExprPtr, int> resolveDivRemDef(const ExprPtr& e,
-                                         const std::unordered_map<uint32_t, DivRemDef>& defs) {
+                                         const std::unordered_map<uint32_t, DivRemDef>& defs, const ArchInfo& arch) {
     ExprPtr cur = e;
     int idx = -1;
     for (int depth = 0; cur && cur->kind == Expr::Kind::Reg && depth < 8; ++depth) {
@@ -283,7 +283,7 @@ std::pair<ExprPtr, int> resolveDivRemDef(const ExprPtr& e,
 // redefined between the quotient's def and the use, and no store/call may
 // intervene (loads inside x would otherwise observe new memory).
 bool divRemGapSafe(const ExprPtr& dividend, int defIdx, int useIdx,
-                   const std::vector<Stmt>& stmts) {
+                   const std::vector<Stmt>& stmts, const ArchInfo& arch) {
     if (defIdx < 0) return true;  // inline expr: evaluated at the use point
     std::unordered_set<uint32_t> reads;
     collectReads(dividend, reads);
@@ -298,7 +298,7 @@ bool divRemGapSafe(const ExprPtr& dividend, int defIdx, int useIdx,
 
 ExprPtr foldDivRemExpr(const ExprPtr& e,
                        const std::unordered_map<uint32_t, DivRemDef>& defs,
-                       int useIdx, const std::vector<Stmt>& stmts, int depth) {
+                       int useIdx, const std::vector<Stmt>& stmts, int depth, const ArchInfo& arch) {
     if (!e || depth > 32) return e;
     ExprPtr cur = e;
     // Post-order: fold children first so an inline expansion inside a Shl
@@ -353,10 +353,10 @@ ExprPtr foldDivRemExpr(const ExprPtr& e,
     // (x + ((x >>s 31) & (d-1))) >>s k  ->  x / d
     ExprPtr dividend;
     int k = 0;
-    if (matchSarDivPow2(cur, dividend, k)) {
+    if (matchSarDivPow2(cur, dividend, k, arch)) {
         return makeRawBin(BinOp::Div, dividend,
                           Expr::makeImm(static_cast<int64_t>(
-                              static_cast<int32_t>(1u << k))));
+                              static_cast<int32_t>(1u << k))), arch);
     }
     // x - (x / 2^k << k)  ->  x % 2^k   (quotient may be a same-block reg)
     if (cur->kind == Expr::Kind::Bin && cur->binOp == BinOp::Sub &&
@@ -387,9 +387,9 @@ ExprPtr foldDivRemExpr(const ExprPtr& e,
 
 
 // Reverse postorder / immediate-dominator helpers for
-// foldGuardedElseReturn (the Structurer keeps its own private copies).
+// foldGuardedElseReturn (the Structurer keeps its own private copies, arch).
 std::vector<int> geRpo(const std::vector<std::vector<int>>& adj, int entry,
-                         int n) {
+                         int n, const ArchInfo& arch) {
     std::vector<bool> seen(n + 1, false);
     std::vector<int> order;
     std::vector<std::pair<int, size_t>> stack;
@@ -418,7 +418,7 @@ std::vector<int> geRpo(const std::vector<std::vector<int>>& adj, int entry,
 }
 
 std::vector<int> geDom(const std::vector<std::vector<int>>& preds, int entry,
-                         const std::vector<int>& rpo) {
+                         const std::vector<int>& rpo, const ArchInfo& arch) {
     const int n = static_cast<int>(preds.size());
     std::vector<int> idom(n, -1), rpoNum(n, -1);
     for (size_t i = 0; i < rpo.size(); ++i) rpoNum[rpo[i]] = static_cast<int>(i);
@@ -460,17 +460,17 @@ std::vector<int> geDom(const std::vector<std::vector<int>>& preds, int entry,
 // 0x100 + byteDepth for byteDepth in [1, FRAME_BUDGET] (see slotReg above).
 // Only Assigns to that range can be promoted stores; CSE temps (0x1000+),
 // SSA splits (0x2000+), and FP regs (0x4000+) are excluded by the range.
-bool isFrameSlotReg(uint32_t r) {
+bool isFrameSlotReg(uint32_t r, const ArchInfo& arch) {
     return r > SLOT_REG_BASE && r <= SLOT_REG_BASE + FRAME_BUDGET;
 }
 
 // Folds a store/assign value to a 32-bit constant. The env seeds x0 -> 0
 // (the register always reads as zero); every other register must already
 // be an Imm/Bin-of-Imms shape — evalConst rejects loads and reg reads.
-bool constInitValue(const ExprPtr& e, uint32_t& out) {
+bool constInitValue(const ExprPtr& e, uint32_t& out, const ArchInfo& arch) {
     std::unordered_map<uint32_t, uint32_t> env;
-    env[rv::X0] = 0;
-    return evalConst(e, env, out);
+    env[arch.conv.zeroReg] = 0;
+    return evalConst(e, env, out, arch);
 }
 
 // One candidate element of a constant-store run. `group` selects the
@@ -478,10 +478,10 @@ bool constInitValue(const ExprPtr& e, uint32_t& out) {
 // store. `off` is the unified sort key — the slot dst for group 0, the
 // addrBaseOffset byte offset for group 1, the absolute address for group 2.
 
-bool classifyConstStore(const Stmt& s, ConstCand& c) {
-    if (s.kind == StmtKind::Assign && s.value && isFrameSlotReg(s.dst)) {
+bool classifyConstStore(const Stmt& s, ConstCand& c, const ArchInfo& arch) {
+    if (s.kind == StmtKind::Assign && s.value && isFrameSlotReg(s.dst, arch)) {
         uint32_t v;
-        if (!constInitValue(s.value, v)) return false;
+        if (!constInitValue(s.value, v, arch)) return false;
         c.group = 0;
         c.off = static_cast<int64_t>(s.dst);
         c.width = 4;
@@ -492,7 +492,7 @@ bool classifyConstStore(const Stmt& s, ConstCand& c) {
     if (s.kind == StmtKind::Store && !s.atomic && s.fpSize == 0 && s.addr &&
         s.value && (s.width == 1 || s.width == 2 || s.width == 4)) {
         uint32_t v;
-        if (!constInitValue(s.value, v)) return false;
+        if (!constInitValue(s.value, v, arch)) return false;
         const uint32_t mask = s.width == 1 ? 0xffu
                               : s.width == 2 ? 0xffffu : 0xffffffffu;
         v &= mask;
@@ -520,7 +520,7 @@ bool classifyConstStore(const Stmt& s, ConstCand& c) {
 // A candidate joins the open run only when it has the same shape; register
 // stores additionally require the identical address root so `*(p+k)` runs
 // never merge with `*(q+k)` runs (sameExpr is structural).
-bool constCandCompatible(const ConstCand& a, const ConstCand& b) {
+bool constCandCompatible(const ConstCand& a, const ConstCand& b, const ArchInfo& arch) {
     if (a.group != b.group) return false;
     if (a.group == 1) return sameExpr(a.base, b.base);
     return true;
@@ -529,7 +529,7 @@ bool constCandCompatible(const ConstCand& a, const ConstCand& b) {
 // Dominator info over block ids (ids are dense 0..n-1, matching the
 // succ-as-index convention used by forwardStoresAcrossBlocks).
 
-ConstDomInfo constDomInfo(const Function& fn) {
+ConstDomInfo constDomInfo(const Function& fn, const ArchInfo& arch) {
     ConstDomInfo d;
     const int n = static_cast<int>(fn.blocks.size());
     if (n <= 0) return d;
@@ -544,16 +544,16 @@ ConstDomInfo constDomInfo(const Function& fn) {
         }
     }
     const int entry = (fn.entry >= 0 && fn.entry < n) ? fn.entry : 0;
-    const std::vector<int> rpo = geRpo(adj, entry, n - 1);
+    const std::vector<int> rpo = geRpo(adj, entry, n - 1, arch);
     d.reach.assign(n, 0);
     for (int b : rpo)
         if (b >= 0 && b < n) d.reach[b] = 1;
-    d.idom = geDom(pred, entry, rpo);
+    d.idom = geDom(pred, entry, rpo, arch);
     d.ok = true;
     return d;
 }
 
-bool constDominates(const ConstDomInfo& d, int a, int b) {
+bool constDominates(const ConstDomInfo& d, int a, int b, const ArchInfo& arch) {
     if (a == b) return true;
     if (!d.ok || a < 0 || b < 0) return false;
     const int n = static_cast<int>(d.idom.size());
@@ -569,11 +569,11 @@ bool constDominates(const ConstDomInfo& d, int a, int b) {
 // implicit ABI slots — collectStmtReadsAll covers both; terminator reads
 // are scanned by the caller over the same reg set (implicit terminator
 // reads are a0..a7/fa*, never frame-slot pseudo-registers).
-void collectStmtRegReads(const Stmt& s, std::unordered_set<uint32_t>& reads) {
-    collectStmtReadsAll(s, reads);
+void collectStmtRegReads(const Stmt& s, std::unordered_set<uint32_t>& reads, const ArchInfo& arch) {
+    collectStmtReadsAll(s, reads, arch);
 }
 
-void collectTermRegReads(const Terminator& t, std::unordered_set<uint32_t>& reads) {
+void collectTermRegReads(const Terminator& t, std::unordered_set<uint32_t>& reads, const ArchInfo& arch) {
     collectReads(t.cond, reads);
     collectReads(t.targetExpr, reads);
     collectReads(t.retVal, reads);
@@ -585,13 +585,13 @@ void collectTermRegReads(const Terminator& t, std::unordered_set<uint32_t>& read
 // its statement position to the aggregate's declaration at function entry.
 // That is only faithful when every read of every member register observes
 // the written value — i.e. each read is dominated by the run block (entry
-// block included) or sits inside the run block at/after firstStmt. Reads
+// block included, arch) or sits inside the run block at/after firstStmt. Reads
 // in unreachable blocks can never execute and are ignored. Additionally
 // each member register must have exactly one definition in the function —
 // the run's assign — so no earlier or later write can disagree with the
 // initializer.
 bool slotRegionSafe(const Function& fn, const ConstDomInfo& dom, int runBlock,
-                    size_t firstStmt, const std::vector<uint32_t>& dsts) {
+                    size_t firstStmt, const std::vector<uint32_t>& dsts, const ArchInfo& arch) {
     if (!dom.ok) return false;
     for (uint32_t d : dsts) {
         int defs = 0;
@@ -609,8 +609,8 @@ bool slotRegionSafe(const Function& fn, const ConstDomInfo& dom, int runBlock,
         const size_t ns = blk.stmts.size();
         for (size_t k = 0; k <= ns; ++k) {
             std::unordered_set<uint32_t> reads;
-            if (k < ns) collectStmtRegReads(blk.stmts[k], reads);
-            else collectTermRegReads(blk.term, reads);
+            if (k < ns) collectStmtRegReads(blk.stmts[k], reads, arch);
+            else collectTermRegReads(blk.term, reads, arch);
             bool hit = false;
             for (uint32_t d : want) {
                 if (reads.count(d)) { hit = true; break; }
@@ -627,7 +627,7 @@ bool slotRegionSafe(const Function& fn, const ConstDomInfo& dom, int runBlock,
                 if (!dom.reach[r]) continue;
                 // Reachable read: the run block must dominate it so the
                 // writes always happen first.
-                if (!constDominates(dom, runBlock, r)) return false;
+                if (!constDominates(dom, runBlock, r, arch)) return false;
             }
         }
     }
@@ -641,7 +641,7 @@ bool slotRegionSafe(const Function& fn, const ConstDomInfo& dom, int runBlock,
 void collectConstRegions(const Function& fn, const ConstDomInfo& dom,
                          const ElfFile& elf, int bi,
                          std::vector<ConstCand>& elems,
-                         std::vector<ConstInitRegion>& out) {
+                         std::vector<ConstInitRegion>& out, const ArchInfo& arch) {
     if (elems.empty()) return;
     std::sort(elems.begin(), elems.end(),
               [](const ConstCand& a, const ConstCand& b) { return a.off < b.off; });
@@ -730,7 +730,7 @@ void collectConstRegions(const Function& fn, const ConstDomInfo& dom,
         if (reject) continue;
 
         if (group == 0) {
-            if (!slotRegionSafe(fn, dom, bi, sLo, dsts)) continue;
+            if (!slotRegionSafe(fn, dom, bi, sLo, dsts, arch)) continue;
             region.baseOffset = t.lo;  // smallest member dst (reference)
         }
         out.push_back(std::move(region));

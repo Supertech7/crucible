@@ -4,7 +4,7 @@ namespace dc {
 using namespace detail;
 
 
-void recoverFrame(Function& fn) {
+void recoverFrame(Function& fn, const ArchInfo& arch) {
     const size_t n = fn.blocks.size();
     if (n == 0) return;
 
@@ -24,9 +24,9 @@ void recoverFrame(Function& fn) {
         queued[b] = false;
         int64_t cur = *deltaIn[b];
         for (const auto& stmt : fn.blocks[b].stmts) {
-            if (stmt.kind == StmtKind::Assign && stmt.dst == rv::SP) {
+            if (stmt.kind == StmtKind::Assign && stmt.dst == arch.conv.stackPointer) {
                 int64_t c;
-                if (!spAdjustOf(stmt.value, c)) {
+                if (!spAdjustOf(stmt.value, c, arch)) {
                     ok = false;
                     break;
                 }
@@ -66,8 +66,8 @@ void recoverFrame(Function& fn) {
     };
     std::map<uint32_t, std::vector<FpDef>> fpDefs;
     std::unordered_set<uint32_t> fpBad;
-    const auto isRealReg = [](uint32_t r) {
-        return r < 32 && r != rv::X0 && r != rv::SP;
+    const auto isRealReg = [&arch](uint32_t r) {
+        return arch.regs.isInt(r) && r != arch.conv.zeroReg && r != arch.conv.stackPointer;
     };
     for (size_t i = 0; i < n; ++i) {
         if (!deltaIn[i]) continue;
@@ -75,19 +75,19 @@ void recoverFrame(Function& fn) {
         const auto& stmts = fn.blocks[i].stmts;
         for (size_t j = 0; j < stmts.size(); ++j) {
             const Stmt& stmt = stmts[j];
-            if (stmt.kind != StmtKind::Assign || stmt.dst == rv::SP) {
-                if (stmt.kind == StmtKind::Assign && stmt.dst == rv::SP) {
+            if (stmt.kind != StmtKind::Assign || stmt.dst == arch.conv.stackPointer) {
+                if (stmt.kind == StmtKind::Assign && stmt.dst == arch.conv.stackPointer) {
                     int64_t c;
-                    if (spAdjustOf(stmt.value, c)) cur += c;
+                    if (spAdjustOf(stmt.value, c, arch)) cur += c;
                 }
                 continue;
             }
             if (!isRealReg(stmt.dst)) continue;
             int64_t fc;
             if (stmt.value && stmt.value->kind == Expr::Kind::Reg &&
-                stmt.value->reg == rv::SP) {
+                stmt.value->reg == arch.conv.stackPointer) {
                 fpDefs[stmt.dst].push_back({cur, static_cast<int>(i), j});
-            } else if (spAdjustOf(stmt.value, fc)) {
+            } else if (spAdjustOf(stmt.value, fc, arch)) {
                 fpDefs[stmt.dst].push_back({cur + fc, static_cast<int>(i), j});
             } else if (stmt.value && stmt.value->kind == Expr::Kind::Load) {
                 // Epilogue restore `fp = *(sp + k)` reloads the caller's
@@ -145,7 +145,7 @@ void recoverFrame(Function& fn) {
                 if (s.kind == StmtKind::Assign) bad = fpUsedBefore(s.value, 0);
                 else if (s.kind == StmtKind::Store) {
                     int64_t off0;
-                    bad = fpOffsetOf(s.addr, r, fpOff, off0) ||
+                    bad = fpOffsetOf(s.addr, r, fpOff, off0, arch) ||
                           fpUsedBefore(s.addr, 0) || fpUsedBefore(s.value, 0);
                 } else if (s.kind == StmtKind::Call) {
                     bad = fpUsedBefore(s.callee, 0);
@@ -194,9 +194,9 @@ void recoverFrame(Function& fn) {
     const auto matchAddr = [&](const ExprPtr& addr, uint32_t w,
                                int64_t& off) -> int {
         for (const auto& [r, fo] : validFp) {
-            if (fpOffsetOf(addr, r, fo, off)) return slotCheck(off, w);
+            if (fpOffsetOf(addr, r, fo, off, arch)) return slotCheck(off, w);
         }
-        if (spOffsetOf(addr, cur, off)) {
+        if (spOffsetOf(addr, cur, off, arch)) {
             const int v = slotCheck(off, w);
             // A narrow sp-relative access cannot stay raw: stripping the
             // sp adjustments would change what it addresses.
@@ -209,7 +209,7 @@ void recoverFrame(Function& fn) {
         if (!e) return true;
         switch (e->kind) {
             case Expr::Kind::Reg:
-                return e->reg != rv::SP || spAllowed;
+                return e->reg != arch.conv.stackPointer || spAllowed;
             case Expr::Kind::Imm:
             case Expr::Kind::Ssa:
             case Expr::Kind::Opaque:
@@ -239,9 +239,9 @@ void recoverFrame(Function& fn) {
         for (const auto& stmt : fn.blocks[i].stmts) {
             switch (stmt.kind) {
                 case StmtKind::Assign:
-                    if (stmt.dst == rv::SP) {
+                    if (stmt.dst == arch.conv.stackPointer) {
                         int64_t c;
-                        if (!spAdjustOf(stmt.value, c)) ok = false;
+                        if (!spAdjustOf(stmt.value, c, arch)) ok = false;
                         else cur += c;
                     } else {
                         // `fp = sp` / `fp = sp ± k` is the one permitted
@@ -250,8 +250,8 @@ void recoverFrame(Function& fn) {
                         const bool fpSetup =
                             validFp.count(stmt.dst) && stmt.value &&
                             ((stmt.value->kind == Expr::Kind::Reg &&
-                              stmt.value->reg == rv::SP) ||
-                             spAdjustOf(stmt.value, fc));
+                              stmt.value->reg == arch.conv.stackPointer) ||
+                             spAdjustOf(stmt.value, fc, arch));
                         if (!fpSetup && !checkExpr(stmt.value, false)) ok = false;
                     }
                     break;
@@ -309,32 +309,32 @@ void recoverFrame(Function& fn) {
                 for (const auto& [r, fo] : validFp) {
                     if (e->reg == r)
                         return fo == 0
-                                   ? Expr::makeReg(rv::SP)
-                                   : Expr::makeBin(BinOp::Add, Expr::makeReg(rv::SP),
+                                   ? Expr::makeReg(arch.conv.stackPointer)
+                                   : Expr::makeBin(BinOp::Add, Expr::makeReg(arch.conv.stackPointer),
                                                    Expr::makeImm(fo));
                 }
                 // A bare `sp` read evaluates to entry_sp + delta; sp
                 // adjustments were stripped, so spell the delta out.
-                if (e->reg == rv::SP && delta != 0)
-                    return Expr::makeBin(BinOp::Add, Expr::makeReg(rv::SP),
+                if (e->reg == arch.conv.stackPointer && delta != 0)
+                    return Expr::makeBin(BinOp::Add, Expr::makeReg(arch.conv.stackPointer),
                                          Expr::makeImm(delta));
                 return e;
             case Expr::Kind::Load: {
                 int64_t off;
                 for (const auto& [r, fo] : validFp) {
                     if (fpOffsetOf(e->lhs, r, fo, off) && promotable(off, e->width))
-                        return Expr::makeReg(slotReg(static_cast<int>(off)));
+                        return Expr::makeReg(slotReg(static_cast<int>(off), arch));
                 }
                 if (spOffsetOf(e->lhs, delta, off) && promotable(off, e->width))
-                    return Expr::makeReg(slotReg(static_cast<int>(off)));
+                    return Expr::makeReg(slotReg(static_cast<int>(off), arch));
                 return Expr::makeLoad(rewrite(e->lhs, delta), e->width, e->signExt, e->fpSize);
             }
             case Expr::Kind::Bin: {
                 // `sp ± k` surviving into a rewrite is the fp-setup value:
                 // the machine operand is (entry_sp + delta) + k.
                 int64_t ac;
-                if (spAdjustOf(e, ac))
-                    return Expr::makeBin(BinOp::Add, Expr::makeReg(rv::SP),
+                if (spAdjustOf(e, ac, arch))
+                    return Expr::makeBin(BinOp::Add, Expr::makeReg(arch.conv.stackPointer),
                                          Expr::makeImm(ac + delta));
                 return Expr::makeBin(e->binOp, rewrite(e->lhs, delta), rewrite(e->rhs, delta));
             }
@@ -353,18 +353,18 @@ void recoverFrame(Function& fn) {
         if (!deltaIn[i]) continue;
         int64_t cur = *deltaIn[i];
         for (const auto& stmt : fn.blocks[i].stmts) {
-            if (stmt.kind == StmtKind::Assign && stmt.dst == rv::SP) {
+            if (stmt.kind == StmtKind::Assign && stmt.dst == arch.conv.stackPointer) {
                 int64_t c;
-                if (spAdjustOf(stmt.value, c)) cur += c;
+                if (spAdjustOf(stmt.value, c, arch)) cur += c;
                 continue;
             }
             if (stmt.kind == StmtKind::Store && stmt.atomic && stmt.addr) {
                 int64_t off;
                 for (const auto& [r, fo] : validFp)
-                    if (fpOffsetOf(stmt.addr, r, fo, off) &&
+                    if (fpOffsetOf(stmt.addr, r, fo, off, arch) &&
                         promotable(off, stmt.width))
                         return;
-                if (spOffsetOf(stmt.addr, cur, off) &&
+                if (spOffsetOf(stmt.addr, cur, off, arch) &&
                     promotable(off, stmt.width))
                     return;
             }
@@ -376,9 +376,9 @@ void recoverFrame(Function& fn) {
         std::vector<Stmt> kept;
         kept.reserve(fn.blocks[i].stmts.size());
         for (auto& stmt : fn.blocks[i].stmts) {
-            if (stmt.kind == StmtKind::Assign && stmt.dst == rv::SP) {
+            if (stmt.kind == StmtKind::Assign && stmt.dst == arch.conv.stackPointer) {
                 int64_t c;
-                spAdjustOf(stmt.value, c);
+                spAdjustOf(stmt.value, c, arch);
                 cur += c;
                 continue;
             }
@@ -388,26 +388,26 @@ void recoverFrame(Function& fn) {
                 stmt.value) {
                 int64_t fc;
                 if ((stmt.value->kind == Expr::Kind::Reg &&
-                     stmt.value->reg == rv::SP) ||
-                    spAdjustOf(stmt.value, fc))
+                     stmt.value->reg == arch.conv.stackPointer) ||
+                    spAdjustOf(stmt.value, fc, arch))
                     continue;
             }
             if (stmt.kind == StmtKind::Store) {
                 int64_t off;
                 bool promoted = false;
                 for (const auto& [r, fo] : validFp) {
-                    if (fpOffsetOf(stmt.addr, r, fo, off) &&
+                    if (fpOffsetOf(stmt.addr, r, fo, off, arch) &&
                         promotable(off, stmt.width)) {
                         kept.push_back(Stmt::makeAssign(
-                            slotReg(static_cast<int>(off)), rewrite(stmt.value, cur)));
+                            slotReg(static_cast<int>(off), arch), rewrite(stmt.value, cur)));
                         promoted = true;
                         break;
                     }
                 }
-                if (!promoted && spOffsetOf(stmt.addr, cur, off) &&
+                if (!promoted && spOffsetOf(stmt.addr, cur, off, arch) &&
                     promotable(off, stmt.width)) {
                     kept.push_back(Stmt::makeAssign(
-                        slotReg(static_cast<int>(off)), rewrite(stmt.value, cur)));
+                        slotReg(static_cast<int>(off), arch), rewrite(stmt.value, cur)));
                     promoted = true;
                 }
                 if (promoted) continue;
@@ -436,14 +436,14 @@ void recoverFrame(Function& fn) {
     std::unordered_set<Addr> fnStarts;
     for (const auto& b : fn.blocks) fnStarts.insert(b.start);
     for (const auto& [off, width] : slotWidth) {
-        const uint32_t S = slotReg(off);
+        const uint32_t S = slotReg(off, arch);
         int R = -1;
         bool closed = true;
         for (const auto& block : fn.blocks) {
             for (const auto& stmt : block.stmts) {
                 if (stmt.kind == StmtKind::Assign && stmt.dst == S) {
                     if (stmt.value && stmt.value->kind == Expr::Kind::Reg &&
-                        stmt.value->reg < 32 && stmt.value->reg != rv::SP) {
+                        arch.regs.isInt(stmt.value->reg) && stmt.value->reg != arch.conv.stackPointer) {
                         const int r = static_cast<int>(stmt.value->reg);
                         if (R == -1) R = r;
                         else if (R != r) closed = false;
@@ -483,14 +483,14 @@ void recoverFrame(Function& fn) {
                                                       : static_cast<int>(stmt.args.size());
                     for (int j = 0; j < cnt; ++j) {
                         if ((j >= static_cast<int>(stmt.args.size()) || !stmt.args[j]) &&
-                            (rv::A0 + static_cast<uint32_t>(j) == Ru ||
-                             rv::A0 + static_cast<uint32_t>(j) == S)) {
+                            (arch.conv.intArgRegAt(j) == Ru ||
+                             arch.conv.intArgRegAt(j) == S)) {
                             closed = false;
                         }
                     }
                 } else if (stmt.kind == StmtKind::Syscall && stmt.syscallNum <= 1) {
                     // ecall/ebreak implicitly read a0..a7.
-                    for (uint32_t r = rv::A0; r <= rv::A7; ++r) {
+                    for (uint32_t r : arch.conv.intArgRegs) {
                         if (r == Ru || r == S) closed = false;
                     }
                 }
@@ -500,7 +500,7 @@ void recoverFrame(Function& fn) {
                 (!fnStarts.count(block.term.target) ||
                  !fnStarts.count(block.term.fallthrough));
             std::unordered_set<uint32_t> termReads;
-            collectTermReadsAll(block.term, termReads, condLeaves);
+            collectTermReadsAll(block.term, termReads, condLeaves, arch);
             if (termReads.count(S) || termReads.count(Ru)) closed = false;
         }
         if (!closed) continue;
@@ -516,7 +516,7 @@ void recoverFrame(Function& fn) {
     }
 
     // Phase 5: propagate slot values and sweep what became dead.
-    simplifyFunction(fn);
+    simplifyFunction(fn, arch);
 }
 
 }  // namespace dc

@@ -6,7 +6,7 @@ namespace detail {
 
 // Expression size in AST nodes; used to decide whether inlining a
 // multi-use definition is cheaper than keeping its temporary.
-int exprCost(const ExprPtr& e, int depth) {
+int exprCost(const ExprPtr& e, int depth, const ArchInfo& arch) {
     if (!e || depth > 16) return 1;
     switch (e->kind) {
         case Expr::Kind::Bin:
@@ -30,11 +30,11 @@ void countVersionUses(const ExprPtr& e, int block, int stmtIdx, const SsaForm& s
                       std::unordered_map<uint32_t, int>& counts,
                       std::unordered_set<uint32_t>* unresolved,
                       std::vector<std::tuple<uint32_t, int, uint32_t>>* clobberReads,
-                      int depth) {
+                      int depth, const ArchInfo& arch) {
     if (!e || depth > 16) return;
     switch (e->kind) {
         case Expr::Kind::Reg: {
-            if (e->reg == rv::X0) return;
+            if (e->reg == arch.conv.zeroReg) return;
             auto it = ssa.readVersion.find(std::make_tuple(block, stmtIdx, e->reg));
             if (it == ssa.readVersion.end()) {
                 if (unresolved) unresolved->insert(e->reg);
@@ -74,13 +74,13 @@ void countVersionUses(const ExprPtr& e, int block, int stmtIdx, const SsaForm& s
 void countStmtUses(const Stmt& stmt, int block, int stmtIdx, const SsaForm& ssa,
                    std::unordered_map<uint32_t, int>& counts,
                    std::unordered_set<uint32_t>* unresolved,
-                   std::vector<std::tuple<uint32_t, int, uint32_t>>* clobberReads) {
+                   std::vector<std::tuple<uint32_t, int, uint32_t>>* clobberReads, const ArchInfo& arch) {
     // Implicit ABI reads have no expression slot: a Syscall consumes
     // a0..a7, and a Call reads every argument slot its args vector does not
     // cover (including null entries). They resolve through readVersion like
     // expression reads so use counts match what the machine observes.
     const auto bumpImplicit = [&](uint32_t reg) {
-        if (reg == rv::X0) return;
+        if (reg == arch.conv.zeroReg) return;
         auto it = ssa.readVersion.find(std::make_tuple(block, stmtIdx, reg));
         if (it == ssa.readVersion.end()) {
             if (unresolved) unresolved->insert(reg);
@@ -110,18 +110,18 @@ void countStmtUses(const Stmt& stmt, int block, int stmtIdx, const SsaForm& ssa,
             const size_t covered = std::min<size_t>(stmt.args.size(),
                                                     static_cast<size_t>(std::max(count, 0)));
             for (size_t j = 0; j < covered; ++j)
-                if (!stmt.args[j]) bumpImplicit(rv::A0 + static_cast<uint32_t>(j));
+                if (!stmt.args[j]) bumpImplicit(arch.conv.intArgRegAt(j));
             for (int j = static_cast<int>(covered); j < count; ++j)
-                bumpImplicit(rv::A0 + static_cast<uint32_t>(j));
+                bumpImplicit(arch.conv.intArgRegAt(j));
             const int fcount = stmt.fpArgCount >= 0
                 ? std::min(stmt.fpArgCount, 8) : 0;
             for (int j = 0; j < fcount; ++j)
-                bumpImplicit(rv::fpArgRegAt(static_cast<uint32_t>(j)));
+                bumpImplicit(arch.conv.fpArgRegAt(static_cast<uint32_t>(j)));
             break;
         }
         case StmtKind::Syscall:
             if (stmt.syscallNum <= 1)
-                for (uint32_t r = rv::A0; r <= rv::A7; ++r) bumpImplicit(r);
+                for (uint32_t r : arch.conv.intArgRegs) bumpImplicit(r);
             break;
     }
 }
@@ -137,18 +137,18 @@ void countStmtUses(const Stmt& stmt, int block, int stmtIdx, const SsaForm& ssa,
 ExprPtr substituteSsa(const ExprPtr& expr, int block, int stmtIdx, const SsaForm& ssa,
                       const std::unordered_map<uint32_t, int>* useCounts,
                       const std::vector<char>* memBarriers,
-                      int depth) {
+                      int depth, const ArchInfo& arch) {
     if (!expr || depth > 16) return expr;
     switch (expr->kind) {
         case Expr::Kind::Reg: {
             const uint32_t r = expr->reg;
-            if (r == rv::X0) return expr;
+            if (r == arch.conv.zeroReg) return expr;
             auto it = ssa.readVersion.find(std::make_tuple(block, stmtIdx, r));
             if (it == ssa.readVersion.end()) return expr;
             const SsaVersion& v = ssa.version(it->second);
             if (v.block != block || v.stmt < 0 || v.isPhi || v.stmt >= stmtIdx || !v.value)
                 return expr;
-            const ExprPtr sub = substituteSsa(v.value, block, v.stmt, ssa, useCounts, memBarriers, depth + 1);
+            const ExprPtr sub = substituteSsa(v.value, block, v.stmt, ssa, useCounts, memBarriers, depth + 1, arch);
             if (exprReadsReg(sub, r)) return expr;
             if (!isPure(sub)) {
                 // Impure values (contain loads) inline only when the version
@@ -215,7 +215,7 @@ ExprPtr substituteSsa(const ExprPtr& expr, int block, int stmtIdx, const SsaForm
 // offset: `p + 4`, `4 + p`, and `p - 4` all yield (p, +/-4). Anything not
 // shaped like base +/- const keeps the whole expression as the root with
 // offset 0, which degrades to exact-expression matching.
-std::pair<ExprPtr, int64_t> addrBaseOffset(const ExprPtr& e, int depth) {
+std::pair<ExprPtr, int64_t> addrBaseOffset(const ExprPtr& e, int depth, const ArchInfo& arch) {
     if (!e || depth > 16) return {e, 0};
     if (e->kind == Expr::Kind::Bin &&
         (e->binOp == BinOp::Add || e->binOp == BinOp::Sub)) {
@@ -236,20 +236,20 @@ std::pair<ExprPtr, int64_t> addrBaseOffset(const ExprPtr& e, int depth) {
 // the low `width` bytes of `value`. `addr` is the offset-stripped root, so
 // facts cover constant-offset accesses into the same base.
 
-void factReads(const MemFact& f, std::unordered_set<uint32_t>& out) {
+void factReads(const MemFact& f, std::unordered_set<uint32_t>& out, const ArchInfo& arch) {
     collectReads(f.addr, out);
     collectReads(f.value, out);
 }
 
-bool sameFact(const MemFact& a, const MemFact& b) {
+bool sameFact(const MemFact& a, const MemFact& b, const ArchInfo& arch) {
     return a.width == b.width && a.offset == b.offset &&
            sameExpr(a.addr, b.addr) && sameExpr(a.value, b.value);
 }
 
-bool sameFacts(const std::vector<MemFact>& a, const std::vector<MemFact>& b) {
+bool sameFacts(const std::vector<MemFact>& a, const std::vector<MemFact>& b, const ArchInfo& arch) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i)
-        if (!sameFact(a[i], b[i])) return false;
+        if (!sameFact(a[i], b[i], arch)) return false;
     return true;
 }
 
@@ -257,7 +257,7 @@ bool sameFacts(const std::vector<MemFact>& a, const std::vector<MemFact>& b) {
 // extended per the load's signedness. The stored value's low bytes are the
 // bytes written to memory in little-endian order.
 ExprPtr extractStoredBytes(const ExprPtr& stored, int64_t byteOff, uint32_t width,
-                           bool signExt) {
+                           bool signExt, const ArchInfo& arch) {
     ExprPtr x = stored;
     if (byteOff != 0)
         x = Expr::makeBin(BinOp::Shr, x, Expr::makeImm(byteOff * 8));
@@ -278,7 +278,7 @@ ExprPtr extractStoredBytes(const ExprPtr& stored, int64_t byteOff, uint32_t widt
 // value overlapping the load, shifted into position and OR-ed together.
 // Returns nullptr when any byte in the range is not fact-covered.
 ExprPtr concatFactsForLoad(const ExprPtr& root, int64_t loff, uint32_t lw,
-                           const std::vector<MemFact>& facts) {
+                           const std::vector<MemFact>& facts, const ArchInfo& arch) {
     if (lw < 2 || lw > 4) return nullptr;
     const int64_t hi = loff + lw;
     ExprPtr result;
@@ -313,7 +313,7 @@ ExprPtr concatFactsForLoad(const ExprPtr& root, int64_t loff, uint32_t lw,
 }
 
 // Sign- or zero-extend a raw `width`-byte value per the load's signedness.
-ExprPtr extendLoadedValue(ExprPtr v, uint32_t width, bool signExt) {
+ExprPtr extendLoadedValue(ExprPtr v, uint32_t width, bool signExt, const ArchInfo& arch) {
     if (width >= 4 || !signExt) return v;
     const int shift = 32 - static_cast<int>(width) * 8;
     return Expr::makeBin(BinOp::Sar,
@@ -324,7 +324,7 @@ ExprPtr extendLoadedValue(ExprPtr v, uint32_t width, bool signExt) {
 // Replace Load nodes whose byte range is covered by fact(s) with the
 // corresponding bytes of the stored value(s).
 ExprPtr forwardLoadsWithFacts(const ExprPtr& e, const std::vector<MemFact>& facts,
-                              int depth) {
+                              int depth, const ArchInfo& arch) {
     if (!e || depth > 32) return e;
     if (e->kind == Expr::Kind::Load) {
         // FP loads never forward: the fact value is an integer expression
@@ -366,11 +366,11 @@ ExprPtr forwardLoadsWithFacts(const ExprPtr& e, const std::vector<MemFact>& fact
     }
 }
 
-void killFactReads(std::vector<MemFact>& facts, uint32_t dst) {
-    if (dst == rv::X0) return;
+void killFactReads(std::vector<MemFact>& facts, uint32_t dst, const ArchInfo& arch) {
+    if (dst == arch.conv.zeroReg) return;
     facts.erase(std::remove_if(facts.begin(), facts.end(), [&](const MemFact& f) {
                     std::unordered_set<uint32_t> reads;
-                    factReads(f, reads);
+                    factReads(f, reads, arch);
                     return reads.count(dst) != 0;
                 }),
                 facts.end());
@@ -380,7 +380,7 @@ void killFactReads(std::vector<MemFact>& facts, uint32_t dst) {
 // Imm addresses whose byte ranges do not overlap; every other root pairing
 // may alias at runtime, so the older fact must be killed.
 bool storeFactDisjoint(const MemFact& f, const ExprPtr& root, int64_t off,
-                       int64_t width) {
+                       int64_t width, const ArchInfo& arch) {
     if (f.addr->kind != Expr::Kind::Imm || root->kind != Expr::Kind::Imm)
         return false;
     const int64_t fs = f.addr->imm + f.offset;
@@ -397,7 +397,7 @@ bool storeFactDisjoint(const MemFact& f, const ExprPtr& root, int64_t off,
 // through a different address expression may alias, so non-constant roots
 // kill every fact they cannot prove disjoint from.
 void applyStoreFact(std::vector<MemFact>& facts, const ExprPtr& addr, const ExprPtr& value,
-                    uint32_t width, uint32_t fpSize, bool recordFact) {
+                    uint32_t width, uint32_t fpSize, bool recordFact, const ArchInfo& arch) {
     auto [root, off] = addrBaseOffset(addr);
     const int64_t no = off, nw = width;
     std::vector<MemFact> kept;
@@ -405,7 +405,7 @@ void applyStoreFact(std::vector<MemFact>& facts, const ExprPtr& addr, const Expr
     for (const MemFact& f : facts) {
         const int64_t fo = f.offset, fw = f.width;
         if (!sameExpr(f.addr, root)) {
-            if (storeFactDisjoint(f, root, no, nw)) kept.push_back(f);
+            if (storeFactDisjoint(f, root, no, nw, arch)) kept.push_back(f);
             continue;
         }
         if (no >= fo + fw || no + nw <= fo) {
@@ -439,15 +439,15 @@ void applyStoreFact(std::vector<MemFact>& facts, const ExprPtr& addr, const Expr
 
 // Transfer function shared by the analysis and the rewrite: statements that
 // define a register kill facts reading it; calls/syscalls kill all facts.
-void transferStoreFacts(const BasicBlock& block, std::vector<MemFact>& facts) {
+void transferStoreFacts(const BasicBlock& block, std::vector<MemFact>& facts, const ArchInfo& arch) {
     for (const auto& stmt : block.stmts) {
         switch (stmt.kind) {
             case StmtKind::Assign:
-                killFactReads(facts, stmt.dst);
+                killFactReads(facts, stmt.dst, arch);
                 break;
             case StmtKind::Store:
                 applyStoreFact(facts, stmt.addr, stmt.value, stmt.width,
-                               stmt.fpSize, !stmt.atomic);
+                               stmt.fpSize, !stmt.atomic, arch);
                 break;
             case StmtKind::Call:
             case StmtKind::Syscall:
@@ -459,14 +459,14 @@ void transferStoreFacts(const BasicBlock& block, std::vector<MemFact>& facts) {
 
 // Meet over predecessor exits: a fact survives only when every predecessor
 // agrees on the same (address, value, width).
-std::vector<MemFact> meetFacts(const std::vector<const std::vector<MemFact>*>& sets) {
+std::vector<MemFact> meetFacts(const std::vector<const std::vector<MemFact>*>& sets, const ArchInfo& arch) {
     if (sets.empty()) return {};
     std::vector<MemFact> out = *sets[0];
     for (size_t i = 1; i < sets.size() && !out.empty(); ++i) {
         std::vector<MemFact> next;
         for (const auto& f : out) {
             for (const auto& g : *sets[i]) {
-                if (sameFact(f, g)) {
+                if (sameFact(f, g, arch)) {
                     next.push_back(f);
                     break;
                 }
@@ -483,7 +483,7 @@ std::vector<MemFact> meetFacts(const std::vector<const std::vector<MemFact>*>& s
 // have written. Facts are killed by calls/syscalls and by redefinition of any
 // register they read, exactly as in the intra-block pass. The entry block
 // starts with no facts: memory state at function entry is unknown.
-void forwardStoresAcrossBlocks(Function& fn) {
+void forwardStoresAcrossBlocks(Function& fn, const ArchInfo& arch) {
     const int n = static_cast<int>(fn.blocks.size());
     if (n == 0) return;
     std::vector<std::vector<int>> preds(n);
@@ -501,10 +501,10 @@ void forwardStoresAcrossBlocks(Function& fn) {
         for (int b = 0; b < n; ++b) {
             std::vector<const std::vector<MemFact>*> sets;
             for (int p : preds[b]) sets.push_back(&outFacts[p]);
-            std::vector<MemFact> in = b == fn.entry ? std::vector<MemFact>{} : meetFacts(sets);
+            std::vector<MemFact> in = b == fn.entry ? std::vector<MemFact>{} : meetFacts(sets, arch);
             std::vector<MemFact> out = in;
-            transferStoreFacts(fn.blocks[b], out);
-            if (!sameFacts(in, inFacts[b]) || !sameFacts(out, outFacts[b])) {
+            transferStoreFacts(fn.blocks[b], out, arch);
+            if (!sameFacts(in, inFacts[b], arch) || !sameFacts(out, outFacts[b], arch)) {
                 inFacts[b] = std::move(in);
                 outFacts[b] = std::move(out);
                 changed = true;
@@ -523,13 +523,13 @@ void forwardStoresAcrossBlocks(Function& fn) {
             switch (stmt.kind) {
                 case StmtKind::Assign:
                     stmt.value = forwardLoadsWithFacts(stmt.value, facts);
-                    killFactReads(facts, stmt.dst);
+                    killFactReads(facts, stmt.dst, arch);
                     break;
                 case StmtKind::Store:
                     stmt.addr = forwardLoadsWithFacts(stmt.addr, facts);
                     stmt.value = forwardLoadsWithFacts(stmt.value, facts);
                     applyStoreFact(facts, stmt.addr, stmt.value, stmt.width,
-                                   stmt.fpSize, !stmt.atomic);
+                                   stmt.fpSize, !stmt.atomic, arch);
                     break;
                 case StmtKind::Call:
                     stmt.callee = forwardLoadsWithFacts(stmt.callee, facts);
@@ -557,7 +557,7 @@ void forwardStoresAcrossBlocks(Function& fn) {
 // ---------------------------------------------------------------------------
 
 // `base`, `base + k`, `base - k` address shapes yield the constant offset.
-bool frameBaseOffset(const ExprPtr& addr, uint32_t base, int64_t& off) {
+bool frameBaseOffset(const ExprPtr& addr, uint32_t base, int64_t& off, const ArchInfo& arch) {
     if (!addr) return false;
     if (addr->kind == Expr::Kind::Reg) {
         if (addr->reg != base) return false;
@@ -589,8 +589,8 @@ bool frameBaseOffset(const ExprPtr& addr, uint32_t base, int64_t& off) {
 
 // True when `saves` holds >= 4 distinct argument registers at consecutive
 // 4-byte offsets — the shape of the ABI register save area a variadic
-// prologue writes (`sw a0..a7, 0..28(base)`).
-bool hasArgSaveRun(const std::vector<ArgSave>& saves) {
+// prologue writes (`sw a0..a7, 0..28(base)`, arch).
+bool hasArgSaveRun(const std::vector<ArgSave>& saves, const ArchInfo& arch) {
     std::map<int, int64_t> byReg;
     std::unordered_set<int> conflict;
     for (const ArgSave& s : saves) {
@@ -621,29 +621,32 @@ bool hasArgSaveRun(const std::vector<ArgSave>& saves) {
 // register (`reg_save_area + gp_offset`), a self-stepping frame pointer,
 // or a dynamic sp/fp offset. Either signal alone is too weak: arg spills
 // happen around calls, and stack indexing is ubiquitous.
-bool detectVarArgs(const Function& fn) {
+bool detectVarArgs(const Function& fn, const ArchInfo& arch) {
     constexpr uint32_t kSlotBase = 0x100;
     constexpr uint32_t kSlotLimit = 0x100 + 1024;
     // Save-area bases: sp plus the callee-saved frame-pointer candidates
     // (s0=8, s1=9, s2..s11=18..27 — the rv namespace only names S0/S1/S2/
     // S11, so the range is spelled numerically).
-    std::vector<uint32_t> saveBases = {rv::SP, rv::S0, rv::S1};
-    for (uint32_t r = rv::S2; r <= rv::S11; ++r) saveBases.push_back(r);
+    // Save-area bases: sp plus the callee-saved integer registers
+    // (s0..s11 on RV32) — i.e. every callee-saved architectural int reg.
+    std::vector<uint32_t> saveBases;
+    for (const RegisterInfo& e : arch.regs.entries)
+        if (!e.isFp && arch.conv.isCalleeSaved(e.id)) saveBases.push_back(e.id);
 
     std::map<uint32_t, std::vector<ArgSave>> memSaves;
     std::vector<ArgSave> slotSaves;
     std::unordered_map<uint32_t, std::vector<ExprPtr>> defs;
 
-    const auto argIdxOf = [](const ExprPtr& v, int& idx) {
+    const auto argIdxOf = [&arch](const ExprPtr& v, int& idx) {
         return v && v->kind == Expr::Kind::Reg &&
-               argRegIndex(v->reg, idx);
+               argRegIndex(v->reg, idx, arch);
     };
 
     for (const auto& block : fn.blocks) {
         for (const auto& s : block.stmts) {
             switch (s.kind) {
                 case StmtKind::Assign:
-                    if (s.dst != rv::X0 && s.value)
+                    if (s.dst != arch.conv.zeroReg && s.value)
                         defs[s.dst].push_back(s.value);
                     // recoverFrame-promoted save slots: `local_N = aN`.
                     {
@@ -662,7 +665,7 @@ bool detectVarArgs(const Function& fn) {
                         if (argIdxOf(s.value, idx)) {
                             for (uint32_t base : saveBases) {
                                 int64_t off;
-                                if (frameBaseOffset(s.addr, base, off)) {
+                                if (frameBaseOffset(s.addr, base, off, arch)) {
                                     memSaves[base].push_back({idx, off});
                                     break;
                                 }
@@ -676,9 +679,9 @@ bool detectVarArgs(const Function& fn) {
         }
     }
 
-    bool saved = hasArgSaveRun(slotSaves);
+    bool saved = hasArgSaveRun(slotSaves, arch);
     for (const auto& [base, saves] : memSaves)
-        if (!saved && hasArgSaveRun(saves)) saved = true;
+        if (!saved && hasArgSaveRun(saves, arch)) saved = true;
     if (!saved) return false;
 
     // Memory-derived registers: a va_list walk is driven by fields loaded
@@ -729,7 +732,7 @@ bool detectVarArgs(const Function& fn) {
             for (const ExprPtr& e : es) {
                 std::unordered_set<uint32_t> r;
                 collectReads(e, r);
-                bool hit = r.count(rv::SP) != 0;
+                bool hit = r.count(arch.conv.stackPointer) != 0;
                 if (!hit)
                     for (uint32_t q : r)
                         if (frameRegs.count(q)) { hit = true; break; }
@@ -759,7 +762,7 @@ bool detectVarArgs(const Function& fn) {
             std::unordered_set<uint32_t> r;
             collectReads(e, r);
             if (r.size() < 2) continue;
-            bool hit = r.count(rv::SP) != 0;
+            bool hit = r.count(arch.conv.stackPointer) != 0;
             if (!hit)
                 for (uint32_t q : r)
                     if (frameRegs.count(q)) { hit = true; break; }
@@ -780,7 +783,7 @@ bool detectVarArgs(const Function& fn) {
             // Two-register frame address only counts as a va_list walk
             // when the non-frame operand is memory-derived.
             if (!readsLoadDerived(addr)) return;
-            if (r.count(rv::SP)) { vaWalk = true; return; }
+            if (r.count(arch.conv.stackPointer)) { vaWalk = true; return; }
             for (uint32_t q : r)
                 if (frameRegs.count(q)) { vaWalk = true; return; }
         }
@@ -865,11 +868,11 @@ bool detectVarArgs(const Function& fn) {
 // register file / is an FP immediate. FP ops whose RESULT is integral
 // (fcvt.* to int, fmv.x, fclass, FP compares) return false even though
 // their operands are FP.
-bool exprFpResult(const ExprPtr& e, int depth) {
+bool exprFpResult(const ExprPtr& e, int depth, const ArchInfo& arch) {
     if (!e || depth > 16) return false;
     switch (e->kind) {
         case Expr::Kind::Reg:
-            return rv::isFpReg(e->reg);
+            return arch.regs.isFp(e->reg);
         case Expr::Kind::FImm:
         case Expr::Kind::Fma:
             return true;
@@ -906,7 +909,7 @@ bool exprFpResult(const ExprPtr& e, int depth) {
 // definition in the block; a `call; return` tail is unknown (the callee's
 // signature decides, resolved later through CalleeTypes).
 
-RetClass classifyExit(const BasicBlock& block) {
+RetClass classifyExit(const BasicBlock& block, const ArchInfo& arch) {
     const Terminator& t = block.term;
     if (t.kind != TermKind::Return &&
         !(t.kind == TermKind::Fall && block.succ.empty()))
@@ -920,8 +923,8 @@ RetClass classifyExit(const BasicBlock& block) {
     for (int i = static_cast<int>(block.stmts.size()) - 1; i >= 0; --i) {
         const Stmt& s = block.stmts[i];
         if (s.kind == StmtKind::Assign) {
-            if (s.dst == rv::FA0) return RetClass::Fp;
-            if (s.dst == rv::A0) return RetClass::Int;
+            if (s.dst == arch.conv.fpRetReg) return RetClass::Fp;
+            if (s.dst == arch.conv.retReg) return RetClass::Int;
             continue;
         }
         if (s.kind == StmtKind::Call || s.kind == StmtKind::Syscall)
@@ -949,23 +952,26 @@ RetClass classifyExit(const BasicBlock& block) {
 
 // Bit index of an ABI argument register inside the flow masks:
 // a0..a7 -> 0..7, fa0..fa7 -> 8..15. -1 for non-argument registers.
-int paramUseBit(uint32_t r) {
-    if (r >= rv::A0 && r <= rv::A7) return static_cast<int>(r - rv::A0);
+int paramUseBit(uint32_t r, const ArchInfo& arch) {
+    int j = -1;
+    if (arch.conv.argRegIndex(r, j)) return j;
     int fi = -1;
-    if (rv::fpArgRegIndex(r, fi)) return 8 + fi;
+    if (arch.conv.fpArgRegIndex(r, fi))
+        return static_cast<int>(arch.conv.intArgRegs.size()) + fi;
     return -1;
 }
 
-uint32_t paramUseReg(int bit) {
-    return bit < 8 ? rv::A0 + static_cast<uint32_t>(bit)
-                   : rv::fpArgRegAt(static_cast<uint32_t>(bit - 8));
+uint32_t paramUseReg(int bit, const ArchInfo& arch) {
+    const int nInt = static_cast<int>(arch.conv.intArgRegs.size());
+    return bit < nInt ? arch.conv.intArgRegAt(bit)
+                      : arch.conv.fpArgRegAt(bit - nInt);
 }
 
 // Registers read in memory-address position inside `e`: a Load's whole
 // address operand is address context; every other node recurses as value
 // context (a nested Load contributes its own address reads).
 void collectAddrReads(const ExprPtr& e, std::unordered_set<uint32_t>& out,
-                      int depth) {
+                      int depth, const ArchInfo& arch) {
     if (!e || depth > 16) return;
     switch (e->kind) {
         case Expr::Kind::Load:
@@ -991,7 +997,7 @@ void collectAddrReads(const ExprPtr& e, std::unordered_set<uint32_t>& out,
 
 // Expression reads minus address-position reads — the value-position
 // remainder used for escape classification.
-void valueReadsOf(const ExprPtr& e, std::unordered_set<uint32_t>& out) {
+void valueReadsOf(const ExprPtr& e, std::unordered_set<uint32_t>& out, const ArchInfo& arch) {
     std::unordered_set<uint32_t> all, addr;
     collectReads(e, all);
     collectAddrReads(e, addr);
@@ -1005,7 +1011,7 @@ void valueReadsOf(const ExprPtr& e, std::unordered_set<uint32_t>& out) {
 // callee operands. Implicit ABI reads (uncovered call slots, syscall
 // a0..a7) are added by the caller as escapes.
 void stmtUseContexts(const Stmt& s, std::unordered_set<uint32_t>& addr,
-                     std::unordered_set<uint32_t>& esc) {
+                     std::unordered_set<uint32_t>& esc, const ArchInfo& arch) {
     switch (s.kind) {
         case StmtKind::Assign:
             collectAddrReads(s.value, addr);
@@ -1016,7 +1022,7 @@ void stmtUseContexts(const Stmt& s, std::unordered_set<uint32_t>& addr,
                 std::unordered_set<uint32_t> va;
                 collectAddrReads(s.value, va);
                 addr.insert(va.begin(), va.end());
-                valueReadsOf(s.value, esc);
+                valueReadsOf(s.value, esc, arch);
             }
             break;
         case StmtKind::Call:
@@ -1038,7 +1044,7 @@ void stmtUseContexts(const Stmt& s, std::unordered_set<uint32_t>& addr,
                     std::unordered_set<uint32_t> va;
                     collectAddrReads(s.args[j], va);
                     addr.insert(va.begin(), va.end());
-                    valueReadsOf(s.args[j], esc);
+                    valueReadsOf(s.args[j], esc, arch);
                 }
             }
             break;
@@ -1051,18 +1057,18 @@ void stmtUseContexts(const Stmt& s, std::unordered_set<uint32_t>& addr,
 // expressions stay internal (address reads only), while the return value
 // and folded tail-call arguments escape to the caller/callee.
 void termUseContexts(const Terminator& t, std::unordered_set<uint32_t>& addr,
-                     std::unordered_set<uint32_t>& esc) {
+                     std::unordered_set<uint32_t>& esc, const ArchInfo& arch) {
     collectAddrReads(t.cond, addr);
     collectAddrReads(t.targetExpr, addr);
     collectAddrReads(t.switchIndex, addr);
-    valueReadsOf(t.retVal, esc);
+    valueReadsOf(t.retVal, esc, arch);
     collectAddrReads(t.retVal, addr);
     for (const auto& a : t.tailArgs) {
         if (!a) continue;
         std::unordered_set<uint32_t> va;
         collectAddrReads(a, va);
         addr.insert(va.begin(), va.end());
-        valueReadsOf(a, esc);
+        valueReadsOf(a, esc, arch);
     }
 }
 

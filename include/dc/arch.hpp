@@ -58,6 +58,57 @@ struct RegisterFile {
             if (r.id == id) return &r;
         return nullptr;
     }
+    // True when id names an FP-file register (f0.. on RV32). Pseudo-register
+    // ids are never members, so this is false for them.
+    bool isFp(uint32_t id) const {
+        const RegisterInfo* r = find(id);
+        return r && r->isFp;
+    }
+    // True when id names an integer-file register. Replaces the
+    // `r < 32`-style "architectural integer register" tests (pseudo-register
+    // ids are >= 0x100 and never members).
+    bool isInt(uint32_t id) const {
+        const RegisterInfo* r = find(id);
+        return r && !r->isFp;
+    }
+    // Index of an FP-file register within the FP sequence (rv::fpRegIndex
+    // equivalent); SIZE_MAX when id is not an FP register.
+    size_t fpRegIndex(uint32_t id) const {
+        if (!isFp(id)) return static_cast<size_t>(-1);
+        size_t n = 0;
+        for (const auto& r : entries) {
+            if (!r.isFp) continue;
+            if (r.id == id) return n;
+            ++n;
+        }
+        return static_cast<size_t>(-1);
+    }
+    // Id of the i-th FP-file entry (ABI order of `entries`); 0 when out of
+    // range. Replaces rv::fpRegAt for descriptor-driven code.
+    uint32_t fpRegAt(size_t i) const {
+        size_t n = 0;
+        for (const auto& r : entries) {
+            if (!r.isFp) continue;
+            if (n == i) return r.id;
+            ++n;
+        }
+        return 0;
+    }
+    // All FP-file register ids in file order — replaces `for (r = rv::F0;
+    // r <= rv::F31; ++r)` loops over the contiguous RV32 FP id range.
+    std::vector<uint32_t> fpIds() const {
+        std::vector<uint32_t> out;
+        for (const auto& r : entries)
+            if (r.isFp) out.push_back(r.id);
+        return out;
+    }
+    // All integer-file register ids in file order.
+    std::vector<uint32_t> intIds() const {
+        std::vector<uint32_t> out;
+        for (const auto& r : entries)
+            if (!r.isFp) out.push_back(r.id);
+        return out;
+    }
     size_t size() const { return entries.size(); }
     bool empty() const { return entries.empty(); }
 };
@@ -77,9 +128,21 @@ struct CallingConv {
     uint32_t stackPointer = 0;  // sp  (RV32: 2)
     uint32_t framePointer = 0;  // fp/s0 (RV32: 8)
     uint32_t linkRegister = 0;  // ra  (RV32: 1)
+    uint32_t zeroReg = 0;       // hard-wired zero register (RV32: x0 = 0)
     uint32_t intRegCount = 0;   // architectural integer registers (32)
     uint32_t fpRegCount = 0;    // architectural FP registers (32; 0 = none)
     bool variadic = false;      // callee may consume a varargs save area
+
+    // Scratch registers clobbered by trap handlers (ecall/ebreak) in
+    // addition to intArgRegs. RV32: t0..t6 — the IR's Syscall def model is
+    // intArgRegs U scratchRegs (a0..a7 + t0..t6). Empty = no extra clobbers.
+    std::vector<uint32_t> scratchRegs;
+
+    bool isScratchReg(uint32_t reg) const {
+        for (uint32_t r : scratchRegs)
+            if (r == reg) return true;
+        return false;
+    }
 
     // Exact caller/callee-saved membership, mirroring src/ir.cpp:
     //   caller-saved ints : ra, t0-t2, a0-a7, t3-t6
@@ -126,6 +189,24 @@ struct CallingConv {
                 return true;
             }
         return false;
+    }
+    // ABI-order lookup by slot index. Slots past the declared sequence fall
+    // back to first+j — reproducing the contiguous RV32 id arithmetic
+    // (`rv::A0 + j`, `rv::fpArgRegAt(j)`) for hand-built IR that carries
+    // more argument slots than the ABI sequence declares.
+    uint32_t intArgRegAt(int i) const {
+        if (i < 0) return 0;
+        if (static_cast<size_t>(i) < intArgRegs.size())
+            return intArgRegs[static_cast<size_t>(i)];
+        return intArgRegs.empty() ? 0u
+                                  : intArgRegs.front() + static_cast<uint32_t>(i);
+    }
+    uint32_t fpArgRegAt(int i) const {
+        if (i < 0) return 0;
+        if (static_cast<size_t>(i) < fpArgRegs.size())
+            return fpArgRegs[static_cast<size_t>(i)];
+        return fpArgRegs.empty() ? 0u
+                                 : fpArgRegs.front() + static_cast<uint32_t>(i);
     }
 };
 

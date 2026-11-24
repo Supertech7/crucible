@@ -7,7 +7,7 @@ using namespace detail;
 std::unordered_map<uint32_t, std::string> inferRegTypes(
     const Function& fn, const std::unordered_map<Addr, std::string>* callReturns,
     const std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>* callParams,
-    std::unordered_set<uint32_t>* ptrBlocked) {
+    std::unordered_set<uint32_t>* ptrBlocked, const ArchInfo& arch) {
     std::unordered_map<uint32_t, UseInfo> uses;
     std::unordered_map<uint32_t, std::vector<ExprPtr>> assignDefs;
     // Return-terminator value exprs are pseudo-defs of a0 (`return expr` is
@@ -44,33 +44,33 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         const int explicitCount = static_cast<int>(argExprs.size());
         const int count = std::max(explicitCount, implicitArgs);
         for (int i = 0; i < count; ++i) {
-            const uint32_t paramReg = rv::A0 + static_cast<uint32_t>(i);
+            const uint32_t paramReg = arch.conv.intArgRegAt(i);
             const auto tit = pit->second.find(paramReg);
             if (tit == pit->second.end() || tit->second != "uint32_t") continue;
-            uint32_t src = rv::X0;
+            uint32_t src = arch.conv.zeroReg;
             if (i < explicitCount) {
                 if (argExprs[i] && argExprs[i]->kind == Expr::Kind::Reg)
                     src = argExprs[i]->reg;
             } else {
                 src = paramReg;
             }
-            if (src != rv::X0) callArgDefs[src].push_back(ScalarTy::U32);
+            if (src != arch.conv.zeroReg) callArgDefs[src].push_back(ScalarTy::U32);
         }
     };
 
     for (const auto& block : fn.blocks) {
         for (const auto& stmt : block.stmts) {
-            scanStmtUses(stmt, uses);
+            scanStmtUses(stmt, uses, arch);
             switch (stmt.kind) {
                 case StmtKind::Assign:
-                    if (stmt.dst != rv::X0) {
+                    if (stmt.dst != arch.conv.zeroReg) {
                         assignDefs[stmt.dst].push_back(stmt.value);
                         allRegs.insert(stmt.dst);
                     }
                     break;
                 case StmtKind::Call:
-                    for (uint32_t r = 1; r < 32; ++r) {
-                        if (isCallerSaved(r)) {
+                    for (uint32_t r = 1; r < arch.conv.intRegCount; ++r) {
+                        if (isCallerSaved(r, arch)) {
                             clobbered.insert(r);
                             allRegs.insert(r);
                         }
@@ -80,7 +80,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                         const auto it = callReturns->find(
                             static_cast<Addr>(static_cast<uint32_t>(stmt.callee->imm)));
                         if (it != callReturns->end()) {
-                            callRetDefs[rv::A0].push_back(scalarTyFromName(it->second));
+                            callRetDefs[arch.conv.retReg].push_back(scalarTyFromName(it->second, arch));
                         }
                     }
                     if (stmt.callee && stmt.callee->kind == Expr::Kind::Imm)
@@ -92,15 +92,11 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                     // pseudo-syscalls (mret/sret/uret/wfi/sfence/fence.i)
                     // preserve all registers (matches collectStmtDefs).
                     if (stmt.syscallNum <= 1) {
-                        for (uint32_t r = rv::A0; r <= rv::A7; ++r) {
+                        for (uint32_t r : arch.conv.intArgRegs) {
                             clobbered.insert(r);
                             allRegs.insert(r);
                         }
-                        for (uint32_t r = rv::T0; r <= rv::T2; ++r) {
-                            clobbered.insert(r);
-                            allRegs.insert(r);
-                        }
-                        for (uint32_t r = rv::T3; r <= rv::T6; ++r) {
+                        for (uint32_t r : arch.conv.scratchRegs) {
                             clobbered.insert(r);
                             allRegs.insert(r);
                         }
@@ -118,13 +114,13 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
             if (block.term.retVal) {
                 // `return expr` is `a0 = expr; return a0`: the folded value
                 // is still a definition of the return register.
-                assignDefs[rv::A0].push_back(block.term.retVal);
-                retValDefs[rv::A0].push_back(block.term.retVal);
-                allRegs.insert(rv::A0);
+                assignDefs[arch.conv.retReg].push_back(block.term.retVal);
+                retValDefs[arch.conv.retReg].push_back(block.term.retVal);
+                allRegs.insert(arch.conv.retReg);
             } else {
-                uses[rv::A0].other = true;
-                ++uses[rv::A0].reads;
-                allRegs.insert(rv::A0);
+                uses[arch.conv.retReg].other = true;
+                ++uses[arch.conv.retReg].reads;
+                allRegs.insert(arch.conv.retReg);
             }
         } else if (block.term.kind == TermKind::TailCall) {
             if (!block.term.tailArgs.empty()) {
@@ -135,17 +131,17 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
             } else {
                 const int count = block.term.argCount >= 0 ? std::min(block.term.argCount, 8) : 8;
                 for (int j = 0; j < count; ++j) {
-                    uses[rv::A0 + static_cast<uint32_t>(j)].other = true;
-                    ++uses[rv::A0 + static_cast<uint32_t>(j)].reads;
-                    allRegs.insert(rv::A0 + static_cast<uint32_t>(j));
+                    uses[arch.conv.intArgRegAt(j)].other = true;
+                    ++uses[arch.conv.intArgRegAt(j)].reads;
+                    allRegs.insert(arch.conv.intArgRegAt(j));
                 }
             }
             // FP args arrive in fa0.. regardless of folded tailArgs.
             const int fcount = block.term.fpArgCount >= 0
                 ? std::min(block.term.fpArgCount,
-                           static_cast<int>(rv::FP_ARG_COUNT)) : 0;
+                           static_cast<int>(arch.conv.fpArgRegs.size())) : 0;
             for (int j = 0; j < fcount; ++j) {
-                const uint32_t r = rv::fpArgRegAt(static_cast<uint32_t>(j));
+                const uint32_t r = arch.conv.fpArgRegAt(static_cast<uint32_t>(j));
                 uses[r].other = true;
                 ++uses[r].reads;
                 allRegs.insert(r);
@@ -162,16 +158,16 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
             } else {
                 const int count = block.term.argCount >= 0 ? std::min(block.term.argCount, 8) : 8;
                 for (int j = 0; j < count; ++j) {
-                    uses[rv::A0 + static_cast<uint32_t>(j)].other = true;
-                    ++uses[rv::A0 + static_cast<uint32_t>(j)].reads;
-                    allRegs.insert(rv::A0 + static_cast<uint32_t>(j));
+                    uses[arch.conv.intArgRegAt(j)].other = true;
+                    ++uses[arch.conv.intArgRegAt(j)].reads;
+                    allRegs.insert(arch.conv.intArgRegAt(j));
                 }
             }
             const int fcount = block.term.fpArgCount >= 0
                 ? std::min(block.term.fpArgCount,
-                           static_cast<int>(rv::FP_ARG_COUNT)) : 0;
+                           static_cast<int>(arch.conv.fpArgRegs.size())) : 0;
             for (int j = 0; j < fcount; ++j) {
-                const uint32_t r = rv::fpArgRegAt(static_cast<uint32_t>(j));
+                const uint32_t r = arch.conv.fpArgRegAt(static_cast<uint32_t>(j));
                 uses[r].other = true;
                 ++uses[r].reads;
                 allRegs.insert(r);
@@ -206,7 +202,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
     for (uint32_t r : allRegs) ty[r] = ScalarTy::Unknown;
 
     const auto candOf = [&](const ExprPtr& v) -> Cand {
-        Cand c = classifyDef(v);
+        Cand c = classifyDef(v, arch);
         if (c.kind == CandKind::Copy) {
             const auto it = ty.find(c.copySrc);
             const ScalarTy s = it != ty.end() ? it->second : ScalarTy::Unknown;
@@ -233,11 +229,11 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         }
         auto cit = callRetDefs.find(r);
         if (cit != callRetDefs.end()) {
-            for (ScalarTy s : cit->second) cands.push_back(scalarTyToCand(s));
+            for (ScalarTy s : cit->second) cands.push_back(scalarTyToCand(s, arch));
         }
         auto ait = callArgDefs.find(r);
         if (ait != callArgDefs.end()) {
-            for (ScalarTy s : ait->second) cands.push_back(scalarTyToCand(s));
+            for (ScalarTy s : ait->second) cands.push_back(scalarTyToCand(s, arch));
         }
         if (cands.empty()) {
             // Live-in or call/syscall-defined only. A parameter consumed
@@ -284,7 +280,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         if (sawNarrow && !narrowConflict && !sawI32 && !sawU32) {
             result = narrow;
             for (int64_t imm : wildImms) {
-                if (!immFits(result, imm)) {
+                if (!immFits(result, imm, arch)) {
                     result = ScalarTy::I32;
                     break;
                 }
@@ -366,9 +362,9 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
     // induction (`p++`, `p += 4`, `end = p + n`). `r = k - r` and
     // `r = r + r` are negations/doublings, not steps, and non-self
     // arithmetic (`x = y + 1`) stays scalar. otherReg receives the
-    // non-r register operand (rv::X0 for immediate steps).
-    auto arithDefShape = [](const ExprPtr& v, uint32_t r, uint32_t& otherReg) {
-        otherReg = rv::X0;
+    // non-r register operand (arch.conv.zeroReg for immediate steps).
+    auto arithDefShape = [&arch](const ExprPtr& v, uint32_t r, uint32_t& otherReg) {
+        otherReg = arch.conv.zeroReg;
         if (!v || v->kind != Expr::Kind::Bin) return false;
         if (v->binOp != BinOp::Add && v->binOp != BinOp::Sub) return false;
         const ExprPtr& L = v->lhs;
@@ -397,17 +393,17 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
     // requires (Add: every reg operand — either side may be the pointer;
     // Sub: the minuend only — `n - p` is a distance, not a pointer).
     // `ops` receives every register operand for read coverage.
-    auto derivedShape = [](const ExprPtr& v, uint32_t dst,
+    auto derivedShape = [&arch](const ExprPtr& v, uint32_t dst,
                            std::vector<uint32_t>& need,
                            std::vector<uint32_t>& ops) {
         need.clear();
         ops.clear();
-        if (!v || v->kind != Expr::Kind::Bin || dst == rv::X0) return false;
+        if (!v || v->kind != Expr::Kind::Bin || dst == arch.conv.zeroReg) return false;
         if (v->binOp != BinOp::Add && v->binOp != BinOp::Sub) return false;
         const ExprPtr& L = v->lhs;
         const ExprPtr& R = v->rhs;
-        const bool lReg = L && L->kind == Expr::Kind::Reg && L->reg != rv::X0 && L->reg != dst;
-        const bool rReg = R && R->kind == Expr::Kind::Reg && R->reg != rv::X0 && R->reg != dst;
+        const bool lReg = L && L->kind == Expr::Kind::Reg && L->reg != arch.conv.zeroReg && L->reg != dst;
+        const bool rReg = R && R->kind == Expr::Kind::Reg && R->reg != arch.conv.zeroReg && R->reg != dst;
         const bool lImm = L && L->kind == Expr::Kind::Imm;
         const bool rImm = R && R->kind == Expr::Kind::Imm;
         if (v->binOp == BinOp::Add) {
@@ -443,7 +439,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
             std::vector<std::pair<uint32_t, uint32_t>>& diffs) -> bool {
         if (!e) return false;
         if (e->kind == Expr::Kind::Reg) {
-            if (e->reg != rv::X0) leaves.push_back(e->reg);
+            if (e->reg != arch.conv.zeroReg) leaves.push_back(e->reg);
             return true;
         }
         if (e->kind == Expr::Kind::Imm) return true;
@@ -460,7 +456,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         diffs.insert(diffs.end(), rd_.begin(), rd_.end());
         if (e->binOp == BinOp::Sub && e->lhs->kind == Expr::Kind::Reg &&
             e->rhs->kind == Expr::Kind::Reg &&
-            e->lhs->reg != rv::X0 && e->rhs->reg != rv::X0 &&
+            e->lhs->reg != arch.conv.zeroReg && e->rhs->reg != arch.conv.zeroReg &&
             e->lhs->reg != e->rhs->reg)
             diffs.emplace_back(e->lhs->reg, e->rhs->reg);
         return true;
@@ -492,8 +488,8 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         if (e->kind == Expr::Kind::Bin && isComparison(e->binOp)) {
             const ExprPtr& L = e->lhs;
             const ExprPtr& R = e->rhs;
-            const bool lok = L && L->kind == Expr::Kind::Reg && L->reg != rv::X0;
-            const bool rok = R && R->kind == Expr::Kind::Reg && R->reg != rv::X0;
+            const bool lok = L && L->kind == Expr::Kind::Reg && L->reg != arch.conv.zeroReg;
+            const bool rok = R && R->kind == Expr::Kind::Reg && R->reg != arch.conv.zeroReg;
             if (lok) {
                 if (rok) cmpDeps[L->reg].insert(R->reg);
                 if (rok || (R && R->kind == Expr::Kind::Imm)) ++cmpReads[L->reg];
@@ -535,16 +531,16 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                 // diffDeps), 2 = derivedShape (reads covered; diffDeps
                 // still recorded for `n = p - q`).
                 int shapeCovered = 0;
-                if (stmt.value->kind == Expr::Kind::Reg && stmt.value->reg != rv::X0) {
+                if (stmt.value->kind == Expr::Kind::Reg && stmt.value->reg != arch.conv.zeroReg) {
                     ++copyReads[stmt.value->reg];
                     copyTargets[stmt.value->reg].push_back(stmt.dst);
                     copySrcs[stmt.dst].push_back(stmt.value->reg);
                 } else if (stmt.value->kind == Expr::Kind::Bin) {
-                    uint32_t other = rv::X0;
+                    uint32_t other = arch.conv.zeroReg;
                     if (arithDefShape(stmt.value, stmt.dst, other)) {
                         ++arithReads[stmt.dst];
                         shapeCovered = 1;
-                        if (other != rv::X0) {
+                        if (other != arch.conv.zeroReg) {
                             ++arithOps[other];
                             arithStepSrc[stmt.dst].push_back(other);
                         }
@@ -605,10 +601,10 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         scanArithTree(t.retVal, retShape);
         if (t.kind == TermKind::Return) {
             if (t.retVal && t.retVal->kind == Expr::Kind::Reg &&
-                t.retVal->reg != rv::X0) {
+                t.retVal->reg != arch.conv.zeroReg) {
                 ++retReads[t.retVal->reg];
             } else if (!t.retVal) {
-                ++retReads[rv::A0];
+                ++retReads[arch.conv.retReg];
             }
         }
     }
@@ -633,7 +629,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                 if (rit != retValDefs.end() &&
                     std::find(rit->second.begin(), rit->second.end(), v) != rit->second.end())
                     continue;
-                if (v && v->kind == Expr::Kind::Reg && v->reg != rv::X0) {
+                if (v && v->kind == Expr::Kind::Reg && v->reg != arch.conv.zeroReg) {
                     // Copy def — the source's candidacy is checked in the
                     // fixpoint below.
                 } else if (v && derivedDefs.count(v.get())) {
@@ -645,7 +641,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                     // value. Candidacy still requires address-use
                     // evidence through hasUse and the fixpoint.
                 } else {
-                    uint32_t other = rv::X0;
+                    uint32_t other = arch.conv.zeroReg;
                     if (!(v && arithDefShape(v, r, other))) {
                         defsOk = false;
                         break;
@@ -721,7 +717,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
             if (rit != retValDefs.end() &&
                 std::find(rit->second.begin(), rit->second.end(), v) != rit->second.end())
                 continue;
-            if (v && v->kind == Expr::Kind::Reg && v->reg != rv::X0) {
+            if (v && v->kind == Expr::Kind::Reg && v->reg != arch.conv.zeroReg) {
                 const auto sit = ptrCand.find(v->reg);
                 if (sit != ptrCand.end() && sit->second &&
                     anchored(v->reg, depth + 1))
@@ -1055,7 +1051,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         const char* ptrName = "int32_t *";
         if (effMask[r] == (1u << 1)) ptrName = "uint8_t *";
         else if (effMask[r] == (1u << 2)) ptrName = "uint16_t *";
-        out[r] = ptrCand[r] ? ptrName : scalarName(ty[r]);
+        out[r] = ptrCand[r] ? ptrName : scalarName(ty[r], arch);
     }
     // Registers that *wanted* pointer candidacy — they have address uses —
     // but lost it to a vetoing non-pointer read. These are the dual-use
@@ -1075,7 +1071,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
             // Only architectural registers may split: pseudoFor packs the
             // base into 6 bits, so frame-slot (0x100+) / CSE-temp (0x1000+)
             // bases would collide with unrelated arch pseudo-versions.
-            if (r >= 32 || ptrCand[r]) continue;
+            if (!arch.regs.isInt(r) || ptrCand[r]) continue;
             bool feedsAddrUse = false;
             if (copyReads[r] > 0) {
                 const auto tit = copyTargets.find(r);
@@ -1108,7 +1104,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         // and then reused as a counter (`str_len`'s `*a0` check plus
         // `a0 = 0; a0 += 1`) still benefits from separating versions.
         for (uint32_t r : allRegs) {
-            if (r >= 32 || !ptrCand[r]) continue;
+            if (!arch.regs.isInt(r) || !ptrCand[r]) continue;
             const auto cdi = cmpDeps.find(r);
             if (cdi != cmpDeps.end() && !cdi->second.empty()) continue;
             const auto ddi = diffDeps.find(r);

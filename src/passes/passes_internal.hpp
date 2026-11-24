@@ -22,25 +22,25 @@
 namespace dc {
 namespace detail {
 
-int exprCost(const ExprPtr& e, int depth = 0);
+int exprCost(const ExprPtr& e, int depth = 0, const ArchInfo& arch = rv32Arch());
 
 void countVersionUses(const ExprPtr& e, int block, int stmtIdx, const SsaForm& ssa,
                       std::unordered_map<uint32_t, int>& counts,
                       std::unordered_set<uint32_t>* unresolved = nullptr,
                       std::vector<std::tuple<uint32_t, int, uint32_t>>* clobberReads = nullptr,
-                      int depth = 0);
+                      int depth = 0, const ArchInfo& arch = rv32Arch());
 
 void countStmtUses(const Stmt& stmt, int block, int stmtIdx, const SsaForm& ssa,
                    std::unordered_map<uint32_t, int>& counts,
                    std::unordered_set<uint32_t>* unresolved = nullptr,
-                   std::vector<std::tuple<uint32_t, int, uint32_t>>* clobberReads = nullptr);
+                   std::vector<std::tuple<uint32_t, int, uint32_t>>* clobberReads = nullptr, const ArchInfo& arch = rv32Arch());
 
 ExprPtr substituteSsa(const ExprPtr& expr, int block, int stmtIdx, const SsaForm& ssa,
                       const std::unordered_map<uint32_t, int>* useCounts = nullptr,
                       const std::vector<char>* memBarriers = nullptr,
-                      int depth = 0);
+                      int depth = 0, const ArchInfo& arch = rv32Arch());
 
-std::pair<ExprPtr, int64_t> addrBaseOffset(const ExprPtr& e, int depth = 0);
+std::pair<ExprPtr, int64_t> addrBaseOffset(const ExprPtr& e, int depth = 0, const ArchInfo& arch = rv32Arch());
 
 struct MemFact {
     ExprPtr addr;
@@ -49,72 +49,72 @@ struct MemFact {
     uint32_t width = 4;
 };
 
-void factReads(const MemFact& f, std::unordered_set<uint32_t>& out);
+void factReads(const MemFact& f, std::unordered_set<uint32_t>& out, const ArchInfo& arch = rv32Arch());
 
-bool sameFact(const MemFact& a, const MemFact& b);
+bool sameFact(const MemFact& a, const MemFact& b, const ArchInfo& arch = rv32Arch());
 
-bool sameFacts(const std::vector<MemFact>& a, const std::vector<MemFact>& b);
+bool sameFacts(const std::vector<MemFact>& a, const std::vector<MemFact>& b, const ArchInfo& arch = rv32Arch());
 
 ExprPtr extractStoredBytes(const ExprPtr& stored, int64_t byteOff, uint32_t width,
-                           bool signExt);
+                           bool signExt, const ArchInfo& arch = rv32Arch());
 
 ExprPtr concatFactsForLoad(const ExprPtr& root, int64_t loff, uint32_t lw,
-                           const std::vector<MemFact>& facts);
+                           const std::vector<MemFact>& facts, const ArchInfo& arch = rv32Arch());
 
-ExprPtr extendLoadedValue(ExprPtr v, uint32_t width, bool signExt);
+ExprPtr extendLoadedValue(ExprPtr v, uint32_t width, bool signExt, const ArchInfo& arch = rv32Arch());
 
 ExprPtr forwardLoadsWithFacts(const ExprPtr& e, const std::vector<MemFact>& facts,
-                              int depth = 0);
+                              int depth = 0, const ArchInfo& arch = rv32Arch());
 
-void killFactReads(std::vector<MemFact>& facts, uint32_t dst);
+void killFactReads(std::vector<MemFact>& facts, uint32_t dst, const ArchInfo& arch = rv32Arch());
 
 bool storeFactDisjoint(const MemFact& f, const ExprPtr& root, int64_t off,
-                       int64_t width);
+                       int64_t width, const ArchInfo& arch = rv32Arch());
 
 void applyStoreFact(std::vector<MemFact>& facts, const ExprPtr& addr, const ExprPtr& value,
-                    uint32_t width, uint32_t fpSize = 0, bool recordFact = true);
+                    uint32_t width, uint32_t fpSize = 0, bool recordFact = true, const ArchInfo& arch = rv32Arch());
 
-void transferStoreFacts(const BasicBlock& block, std::vector<MemFact>& facts);
+void transferStoreFacts(const BasicBlock& block, std::vector<MemFact>& facts, const ArchInfo& arch = rv32Arch());
 
-std::vector<MemFact> meetFacts(const std::vector<const std::vector<MemFact>*>& sets);
+std::vector<MemFact> meetFacts(const std::vector<const std::vector<MemFact>*>& sets, const ArchInfo& arch = rv32Arch());
 
-void forwardStoresAcrossBlocks(Function& fn);
+void forwardStoresAcrossBlocks(Function& fn, const ArchInfo& arch = rv32Arch());
 
-bool frameBaseOffset(const ExprPtr& addr, uint32_t base, int64_t& off);
+bool frameBaseOffset(const ExprPtr& addr, uint32_t base, int64_t& off, const ArchInfo& arch = rv32Arch());
 
 struct ArgSave {
     int idx;        // a0..a7 -> 0..7
     int64_t off;    // slot offset (or pseudo-slot depth for promoted frames)
 };
 
-bool hasArgSaveRun(const std::vector<ArgSave>& saves);
+bool hasArgSaveRun(const std::vector<ArgSave>& saves, const ArchInfo& arch = rv32Arch());
 
-bool detectVarArgs(const Function& fn);
+bool detectVarArgs(const Function& fn, const ArchInfo& arch = rv32Arch());
 
-bool exprFpResult(const ExprPtr& e, int depth = 0);
+bool exprFpResult(const ExprPtr& e, int depth = 0, const ArchInfo& arch = rv32Arch());
 
 enum class RetClass { Int, Fp, Unknown };
 
-RetClass classifyExit(const BasicBlock& block);
+RetClass classifyExit(const BasicBlock& block, const ArchInfo& arch = rv32Arch());
 
 inline constexpr uint32_t kParamLiveAll = 0xFFFF;  // a0..a7 | fa0..fa7
 
-int paramUseBit(uint32_t r);
+int paramUseBit(uint32_t r, const ArchInfo& arch = rv32Arch());
 
-uint32_t paramUseReg(int bit);
+uint32_t paramUseReg(int bit, const ArchInfo& arch = rv32Arch());
 
 void collectAddrReads(const ExprPtr& e, std::unordered_set<uint32_t>& out,
-                      int depth = 0);
+                      int depth = 0, const ArchInfo& arch = rv32Arch());
 
-void valueReadsOf(const ExprPtr& e, std::unordered_set<uint32_t>& out);
+void valueReadsOf(const ExprPtr& e, std::unordered_set<uint32_t>& out, const ArchInfo& arch = rv32Arch());
 
 void stmtUseContexts(const Stmt& s, std::unordered_set<uint32_t>& addr,
-                     std::unordered_set<uint32_t>& esc);
+                     std::unordered_set<uint32_t>& esc, const ArchInfo& arch = rv32Arch());
 
 void termUseContexts(const Terminator& t, std::unordered_set<uint32_t>& addr,
-                     std::unordered_set<uint32_t>& esc);
+                     std::unordered_set<uint32_t>& esc, const ArchInfo& arch = rv32Arch());
 
-void propagateEntryConsts(Function& fn);
+void propagateEntryConsts(Function& fn, const ArchInfo& arch = rv32Arch());
 
 struct LoadFact {
     ExprPtr addr;
@@ -126,95 +126,95 @@ struct LoadFact {
 };
 
 ExprPtr dedupLoads(const ExprPtr& e, const std::vector<LoadFact>& facts,
-                   int depth = 0);
+                   int depth = 0, const ArchInfo& arch = rv32Arch());
 
-void eliminateRedundantLoads(Function& fn);
+void eliminateRedundantLoads(Function& fn, const ArchInfo& arch = rv32Arch());
 
-void mergeIdenticalReturns(Function& fn);
+void mergeIdenticalReturns(Function& fn, const ArchInfo& arch = rv32Arch());
 
-bool sdivBiasMatch(const ExprPtr& bias, const ExprPtr& x, int64_t k);
+bool sdivBiasMatch(const ExprPtr& bias, const ExprPtr& x, int64_t k, const ArchInfo& arch = rv32Arch());
 
-bool sdivAddMatch(const ExprPtr& e, ExprPtr& xOut, int64_t k);
+bool sdivAddMatch(const ExprPtr& e, ExprPtr& xOut, int64_t k, const ArchInfo& arch = rv32Arch());
 
-bool sdivPow2Match(const ExprPtr& e, ExprPtr& xOut, int64_t& kOut);
+bool sdivPow2Match(const ExprPtr& e, ExprPtr& xOut, int64_t& kOut, const ArchInfo& arch = rv32Arch());
 
-ExprPtr makeRawDivPow2(const ExprPtr& x, int64_t k);
+ExprPtr makeRawDivPow2(const ExprPtr& x, int64_t k, const ArchInfo& arch = rv32Arch());
 
-std::vector<std::set<uint32_t>> liveOutSets(const Function& fn);
+std::vector<std::set<uint32_t>> liveOutSets(const Function& fn, const ArchInfo& arch = rv32Arch());
 
-int countRegReads(const ExprPtr& e, uint32_t r);
+int countRegReads(const ExprPtr& e, uint32_t r, const ArchInfo& arch = rv32Arch());
 
-int countStmtRegReads(const Stmt& stmt, uint32_t r);
+int countStmtRegReads(const Stmt& stmt, uint32_t r, const ArchInfo& arch = rv32Arch());
 
-bool stmtImplicitRegRead(const Stmt& stmt, uint32_t r);
+bool stmtImplicitRegRead(const Stmt& stmt, uint32_t r, const ArchInfo& arch = rv32Arch());
 
-ExprPtr replaceRegReads(const ExprPtr& e, uint32_t r, const ExprPtr& repl);
+ExprPtr replaceRegReads(const ExprPtr& e, uint32_t r, const ExprPtr& repl, const ArchInfo& arch = rv32Arch());
 
-void replaceStmtRegRead(Stmt& stmt, uint32_t r, const ExprPtr& repl);
+void replaceStmtRegRead(Stmt& stmt, uint32_t r, const ExprPtr& repl, const ArchInfo& arch = rv32Arch());
 
-void replaceTermRegRead(Terminator& term, uint32_t r, const ExprPtr& repl);
+void replaceTermRegRead(Terminator& term, uint32_t r, const ExprPtr& repl, const ArchInfo& arch = rv32Arch());
 
-int countTermRegReads(const Terminator& term, uint32_t r);
+int countTermRegReads(const Terminator& term, uint32_t r, const ArchInfo& arch = rv32Arch());
 
-std::vector<std::set<uint32_t>> liveOutSets(const Function& fn);
+std::vector<std::set<uint32_t>> liveOutSets(const Function& fn, const ArchInfo& arch );
 
-void inlineSelfRefAssigns(Function& fn);
+void inlineSelfRefAssigns(Function& fn, const ArchInfo& arch = rv32Arch());
 
 using PathFact = std::pair<BinOp, int64_t>;  // (comparison, immediate)
 
 using RegFacts = std::map<uint32_t, std::set<PathFact>>;
 
-BinOp negateCmp(BinOp op);
+BinOp negateCmp(BinOp op, const ArchInfo& arch = rv32Arch());
 
-BinOp swapCmp(BinOp op);
+BinOp swapCmp(BinOp op, const ArchInfo& arch = rv32Arch());
 
-bool isSignedCmp(BinOp op);
+bool isSignedCmp(BinOp op, const ArchInfo& arch = rv32Arch());
 
 void condFacts(const ExprPtr& e, bool polarity,
-               std::vector<std::tuple<uint32_t, BinOp, int64_t>>& out);
+               std::vector<std::tuple<uint32_t, BinOp, int64_t>>& out, const ArchInfo& arch = rv32Arch());
 
 void edgeFacts(const Terminator& term, int succId,
                const std::unordered_map<Addr, int>& blockAt,
-               std::vector<std::tuple<uint32_t, BinOp, int64_t>>& out);
+               std::vector<std::tuple<uint32_t, BinOp, int64_t>>& out, const ArchInfo& arch = rv32Arch());
 
 std::optional<RegFacts> transferFacts(const std::optional<RegFacts>& in,
-                                      const BasicBlock& block);
+                                      const BasicBlock& block, const ArchInfo& arch = rv32Arch());
 
-int evalRegCmp(uint32_t r, BinOp op, int64_t k, const RegFacts& facts);
+int evalRegCmp(uint32_t r, BinOp op, int64_t k, const RegFacts& facts, const ArchInfo& arch = rv32Arch());
 
-bool isBoolExpr(const ExprPtr& e);
+bool isBoolExpr(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
 
-bool syscallClobbers(uint32_t r);
+bool syscallClobbers(uint32_t r, const ArchInfo& arch = rv32Arch());
 
 int evalBoolExpr(const ExprPtr& e, const BasicBlock& b, const RegFacts& facts,
-                 int depth);
+                 int depth, const ArchInfo& arch = rv32Arch());
 
 int evalLocalBoolDef(uint32_t reg, const BasicBlock& b, const RegFacts& facts,
-                     int depth);
+                     int depth, const ArchInfo& arch = rv32Arch());
 
 int evalBoolExpr(const ExprPtr& e, const BasicBlock& b, const RegFacts& facts,
-                 int depth = 0);
+                 int depth = 0, const ArchInfo& arch );
 
 inline constexpr uint32_t SLOT_REG_BASE = 0x100;
 
 inline constexpr int FRAME_BUDGET = 1024;
 
-uint32_t slotReg(int offset);
+uint32_t slotReg(int offset, const ArchInfo& arch = rv32Arch());
 
-bool spAdjustOf(const ExprPtr& v, int64_t& c);
+bool spAdjustOf(const ExprPtr& v, int64_t& c, const ArchInfo& arch = rv32Arch());
 
-bool spOffsetOf(const ExprPtr& addr, int64_t delta, int64_t& offset);
+bool spOffsetOf(const ExprPtr& addr, int64_t delta, int64_t& offset, const ArchInfo& arch = rv32Arch());
 
 bool fpOffsetOf(const ExprPtr& addr, uint32_t fpReg, int64_t fpOff,
-                int64_t& offset);
+                int64_t& offset, const ArchInfo& arch = rv32Arch());
 
-bool parseSwitchBound(const ExprPtr& cond, const ExprPtr& idx, int64_t& count, bool& trueInRange);
+bool parseSwitchBound(const ExprPtr& cond, const ExprPtr& idx, int64_t& count, bool& trueInRange, const ArchInfo& arch = rv32Arch());
 
-void splitSwitchIndex(const ExprPtr& idx, ExprPtr& value, int64_t& delta);
+void splitSwitchIndex(const ExprPtr& idx, ExprPtr& value, int64_t& delta, const ArchInfo& arch = rv32Arch());
 
 bool switchIndexFresh(const ExprPtr& e, const std::vector<Stmt>& winA,
                       size_t aBegin, const std::vector<Stmt>* winB,
-                      size_t bBegin);
+                      size_t bBegin, const ArchInfo& arch = rv32Arch());
 
 struct TableDispatch {
     bool offsetTable = false;  // entries are offsets added to `anchor`
@@ -223,13 +223,13 @@ struct TableDispatch {
     ExprPtr idx;               // raw table index expression
 };
 
-bool matchTableAddr(const ExprPtr& addr, Addr& base, ExprPtr& idx);
+bool matchTableAddr(const ExprPtr& addr, Addr& base, ExprPtr& idx, const ArchInfo& arch = rv32Arch());
 
-bool classifyTableTarget(const ExprPtr& target, TableDispatch& td);
+bool classifyTableTarget(const ExprPtr& target, TableDispatch& td, const ArchInfo& arch = rv32Arch());
 
-BinOp boundSwapCmp(BinOp op);
+BinOp boundSwapCmp(BinOp op, const ArchInfo& arch = rv32Arch());
 
-BinOp boundNegateCmp(BinOp op);
+BinOp boundNegateCmp(BinOp op, const ArchInfo& arch = rv32Arch());
 
 enum class BoundSpace : uint8_t { kIndex, kValue };
 
@@ -240,14 +240,14 @@ struct RawBound {
     bool point = false;
 };
 
-bool isIntCompare(BinOp op);
+bool isIntCompare(BinOp op, const ArchInfo& arch = rv32Arch());
 
 bool collectBounds(const ExprPtr& cond, bool truth, const ExprPtr& idxRaw,
                    const ExprPtr& indexExpr, const ExprPtr& value,
-                   std::vector<RawBound>& out);
+                   std::vector<RawBound>& out, const ArchInfo& arch = rv32Arch());
 
 bool boundsToIndexRange(const std::vector<RawBound>& bounds, int64_t delta,
-                        int64_t& idxLo, int64_t& idxHi);
+                        int64_t& idxLo, int64_t& idxHi, const ArchInfo& arch = rv32Arch());
 
 struct ResolvedIndex {
     ExprPtr expr;
@@ -256,7 +256,7 @@ struct ResolvedIndex {
 };
 
 ResolvedIndex resolveSwitchIndex(const ExprPtr& idxRaw,
-                               const std::vector<const std::vector<Stmt>*>& order);
+                               const std::vector<const std::vector<Stmt>*>& order, const ArchInfo& arch = rv32Arch());
 
 struct GuardStep {
     BasicBlock* block = nullptr;
@@ -266,11 +266,11 @@ struct GuardStep {
 
 bool collectGuardChain(Function& fn, BasicBlock& dispatch,
                        const std::unordered_map<Addr, int>& blockAt,
-                       std::vector<GuardStep>& guards, Addr& defaultAddr);
+                       std::vector<GuardStep>& guards, Addr& defaultAddr, const ArchInfo& arch = rv32Arch());
 
 enum class ScalarTy { Unknown, I8, U8, I16, U16, I32, U32 };
 
-const char* scalarName(ScalarTy t);
+const char* scalarName(ScalarTy t, const ArchInfo& arch = rv32Arch());
 
 enum class CandKind { Narrow, I32, U32, Wild, Copy };
 
@@ -282,13 +282,13 @@ struct Cand {
     bool hasImm = false;
 };
 
-Cand classifyDef(const ExprPtr& v);
+Cand classifyDef(const ExprPtr& v, const ArchInfo& arch = rv32Arch());
 
-ScalarTy scalarTyFromName(const std::string& name);
+ScalarTy scalarTyFromName(const std::string& name, const ArchInfo& arch = rv32Arch());
 
-Cand scalarTyToCand(ScalarTy s);
+Cand scalarTyToCand(ScalarTy s, const ArchInfo& arch = rv32Arch());
 
-bool immFits(ScalarTy t, int64_t v);
+bool immFits(ScalarTy t, int64_t v, const ArchInfo& arch = rv32Arch());
 
 struct UseInfo {
     bool addrExact = false;   // read as the whole Load/Store address
@@ -305,29 +305,29 @@ struct UseInfo {
 };
 
 void scanAddrRoot(const ExprPtr& e, std::unordered_map<uint32_t, UseInfo>& uses,
-                  int width = 0);
+                  int width = 0, const ArchInfo& arch = rv32Arch());
 
 void scanExprUses(const ExprPtr& e, bool signedCtx,
                   std::unordered_map<uint32_t, UseInfo>& uses,
-                  bool unsignedCtx = false, bool signedCastCtx = false);
+                  bool unsignedCtx = false, bool signedCastCtx = false, const ArchInfo& arch = rv32Arch());
 
 bool scanAddrExpr(const ExprPtr& e, std::vector<uint32_t>& bases,
                   std::unordered_map<uint32_t, UseInfo>& uses, int width,
-                  int depth = 0);
+                  int depth = 0, const ArchInfo& arch = rv32Arch());
 
 void scanAddrRoot(const ExprPtr& e, std::unordered_map<uint32_t, UseInfo>& uses,
-                  int width);
+                  int width, const ArchInfo& arch );
 
-void scanStmtUses(const Stmt& stmt, std::unordered_map<uint32_t, UseInfo>& uses);
+void scanStmtUses(const Stmt& stmt, std::unordered_map<uint32_t, UseInfo>& uses, const ArchInfo& arch = rv32Arch());
 
 enum class PairState : uint8_t { Unk, Eq, A, B };
 
-PairState pairMeet(PairState x, PairState y);
+PairState pairMeet(PairState x, PairState y, const ArchInfo& arch = rv32Arch());
 
-bool pseudoPairMergeSafe(const Function& fn, uint32_t A, uint32_t B);
+bool pseudoPairMergeSafe(const Function& fn, uint32_t A, uint32_t B, const ArchInfo& arch = rv32Arch());
 
 ExprPtr foldConstDataLoad(const ExprPtr& e, const ElfFile& elf, int depth = 0,
-                          ObjectAccessWidths* widths = nullptr);
+                          ObjectAccessWidths* widths = nullptr, const ArchInfo& arch = rv32Arch());
 
 inline constexpr uint32_t CSE_REG_BASE = 0x1000;
 
@@ -335,65 +335,65 @@ inline constexpr int CSE_MIN_COST = 3;
 
 inline constexpr int CSE_MAX_ROUNDS = 64;
 
-ExprPtr cseReplace(const ExprPtr& e, const ExprPtr& target, uint32_t temp, int depth = 0);
+ExprPtr cseReplace(const ExprPtr& e, const ExprPtr& target, uint32_t temp, int depth = 0, const ArchInfo& arch = rv32Arch());
 
-int cseCount(const ExprPtr& e, const ExprPtr& target, int depth = 0);
+int cseCount(const ExprPtr& e, const ExprPtr& target, int depth = 0, const ArchInfo& arch = rv32Arch());
 
-void cseCollect(const ExprPtr& e, std::vector<ExprPtr>& out, int depth = 0);
+void cseCollect(const ExprPtr& e, std::vector<ExprPtr>& out, int depth = 0, const ArchInfo& arch = rv32Arch());
 
-void cseForest(std::vector<ExprPtr>& forest, std::vector<Stmt>& temps, uint32_t& nextTemp);
+void cseForest(std::vector<ExprPtr>& forest, std::vector<Stmt>& temps, uint32_t& nextTemp, const ArchInfo& arch = rv32Arch());
 
 inline constexpr int XG_MAX_CANDIDATES = 48;
 
-void xcseCollectForests(const Function& fn, std::vector<ExprPtr>& nodes);
+void xcseCollectForests(const Function& fn, std::vector<ExprPtr>& nodes, const ArchInfo& arch = rv32Arch());
 
-std::vector<ExprPtr> xcseCandidates(const Function& fn);
+std::vector<ExprPtr> xcseCandidates(const Function& fn, const ArchInfo& arch = rv32Arch());
 
 using XcseAvail = std::vector<int32_t>;  // candidate -> bound register, -1 = none
 
 void xcseKillReg(XcseAvail& avail, const std::vector<std::unordered_set<uint32_t>>& reads,
-                 uint32_t reg);
+                 uint32_t reg, const ArchInfo& arch = rv32Arch());
 
 void xcseKillClobbered(XcseAvail& avail,
-                       const std::vector<std::unordered_set<uint32_t>>& reads);
+                       const std::vector<std::unordered_set<uint32_t>>& reads, const ArchInfo& arch = rv32Arch());
 
 void xcseStep(const Stmt& stmt, const ExprPtr& matchValue, XcseAvail& avail,
               const std::vector<ExprPtr>& cand,
-              const std::vector<std::unordered_set<uint32_t>>& reads);
+              const std::vector<std::unordered_set<uint32_t>>& reads, const ArchInfo& arch = rv32Arch());
 
 XcseAvail xcseTransfer(const BasicBlock& block, const XcseAvail& in,
                        const std::vector<ExprPtr>& cand,
-                       const std::vector<std::unordered_set<uint32_t>>& reads);
+                       const std::vector<std::unordered_set<uint32_t>>& reads, const ArchInfo& arch = rv32Arch());
 
 ExprPtr xcseRewrite(const ExprPtr& e, const XcseAvail& avail,
-                    const std::vector<ExprPtr>& cand, int depth = 0);
+                    const std::vector<ExprPtr>& cand, int depth = 0, const ArchInfo& arch = rv32Arch());
 
-uint32_t nextFreeTmpReg(const Function& fn);
+uint32_t nextFreeTmpReg(const Function& fn, const ArchInfo& arch = rv32Arch());
 
 bool evalConst(const ExprPtr& e, const std::unordered_map<uint32_t, uint32_t>& env,
-               uint32_t& out);
+               uint32_t& out, const ArchInfo& arch = rv32Arch());
 
 bool evalLeafCall(const Function& callee, const std::vector<ExprPtr>& args,
-                  uint32_t& out);
+                  uint32_t& out, const ArchInfo& arch = rv32Arch());
 
 ExprPtr substRegEnv(const ExprPtr& e,
-                    const std::unordered_map<uint32_t, ExprPtr>& env);
+                    const std::unordered_map<uint32_t, ExprPtr>& env, const ArchInfo& arch = rv32Arch());
 
 ExprPtr substRegEnvTainted(
-    const ExprPtr& e, const std::unordered_map<uint32_t, ExprPtr>& env);
+    const ExprPtr& e, const std::unordered_map<uint32_t, ExprPtr>& env, const ArchInfo& arch = rv32Arch());
 
 std::unordered_map<uint32_t, ExprPtr> exprEnvFromStmts(
-    const std::vector<Stmt>& stmts);
+    const std::vector<Stmt>& stmts, const ArchInfo& arch = rv32Arch());
 
 bool evalLeafExpr(const Function& callee, const std::vector<ExprPtr>& args,
-                  ExprPtr& out, std::set<uint32_t>& dsts);
+                  ExprPtr& out, std::set<uint32_t>& dsts, const ArchInfo& arch = rv32Arch());
 
-ExprPtr negatePathCond(const ExprPtr& e);
+ExprPtr negatePathCond(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
 
 bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
-                    ExprPtr& out, std::set<uint32_t>& dsts);
+                    ExprPtr& out, std::set<uint32_t>& dsts, const ArchInfo& arch = rv32Arch());
 
-void propagateEntryConsts(Function& fn);
+void propagateEntryConsts(Function& fn, const ArchInfo& arch );
 
 using CallTargetSet = std::vector<Addr>;
 
@@ -401,27 +401,27 @@ using CallTargetEnv = std::unordered_map<uint32_t, CallTargetSet>;
 
 inline constexpr size_t kMaxCallTargetSet = 64;
 
-bool mergeCallTargetSets(CallTargetSet& a, const CallTargetSet& b);
+bool mergeCallTargetSets(CallTargetSet& a, const CallTargetSet& b, const ArchInfo& arch = rv32Arch());
 
 bool evalCallTargetSet(const ExprPtr& e, const CallTargetEnv& env,
-                       CallTargetSet& out);
+                       CallTargetSet& out, const ArchInfo& arch = rv32Arch());
 
-bool callTableMaskBound(const ExprPtr& e, int64_t& m);
+bool callTableMaskBound(const ExprPtr& e, int64_t& m, const ArchInfo& arch = rv32Arch());
 
 bool evalTableCallTargets(const ExprPtr& value, const CallTargetEnv& env,
                           const std::unordered_map<uint32_t, ExprPtr>& defs,
-                          const ElfFile& elf, CallTargetSet& out);
+                          const ElfFile& elf, CallTargetSet& out, const ArchInfo& arch = rv32Arch());
 
-bool trivialInlineShape(const Function& callee, std::set<uint32_t>& dsts);
+bool trivialInlineShape(const Function& callee, std::set<uint32_t>& dsts, const ArchInfo& arch = rv32Arch());
 
-uint32_t nextFreeTmpReg(const Function& fn);
+uint32_t nextFreeTmpReg(const Function& fn, const ArchInfo& arch );
 
 bool buildInlineBody(const Function& callee, const Stmt& call, bool keepA0,
-                     uint32_t& nextTmp, std::vector<Stmt>& out);
+                     uint32_t& nextTmp, std::vector<Stmt>& out, const ArchInfo& arch = rv32Arch());
 
-ExprPtr makeRawBin(BinOp op, ExprPtr lhs, ExprPtr rhs);
+ExprPtr makeRawBin(BinOp op, ExprPtr lhs, ExprPtr rhs, const ArchInfo& arch = rv32Arch());
 
-bool matchSarDivPow2(const ExprPtr& e, ExprPtr& dividend, int& k);
+bool matchSarDivPow2(const ExprPtr& e, ExprPtr& dividend, int& k, const ArchInfo& arch = rv32Arch());
 
 struct DivRemDef {
     ExprPtr value;
@@ -429,24 +429,24 @@ struct DivRemDef {
 };
 
 std::pair<ExprPtr, int> resolveDivRemDef(const ExprPtr& e,
-                                         const std::unordered_map<uint32_t, DivRemDef>& defs);
+                                         const std::unordered_map<uint32_t, DivRemDef>& defs, const ArchInfo& arch = rv32Arch());
 
 bool divRemGapSafe(const ExprPtr& dividend, int defIdx, int useIdx,
-                   const std::vector<Stmt>& stmts);
+                   const std::vector<Stmt>& stmts, const ArchInfo& arch = rv32Arch());
 
 ExprPtr foldDivRemExpr(const ExprPtr& e,
                        const std::unordered_map<uint32_t, DivRemDef>& defs,
-                       int useIdx, const std::vector<Stmt>& stmts, int depth);
+                       int useIdx, const std::vector<Stmt>& stmts, int depth, const ArchInfo& arch = rv32Arch());
 
 std::vector<int> geRpo(const std::vector<std::vector<int>>& adj, int entry,
-                         int n);
+                         int n, const ArchInfo& arch = rv32Arch());
 
 std::vector<int> geDom(const std::vector<std::vector<int>>& preds, int entry,
-                         const std::vector<int>& rpo);
+                         const std::vector<int>& rpo, const ArchInfo& arch = rv32Arch());
 
-bool isFrameSlotReg(uint32_t r);
+bool isFrameSlotReg(uint32_t r, const ArchInfo& arch = rv32Arch());
 
-bool constInitValue(const ExprPtr& e, uint32_t& out);
+bool constInitValue(const ExprPtr& e, uint32_t& out, const ArchInfo& arch = rv32Arch());
 
 struct ConstCand {
     int group = -1;
@@ -458,9 +458,9 @@ struct ConstCand {
     size_t stmt = 0;     // statement index inside the block
 };
 
-bool classifyConstStore(const Stmt& s, ConstCand& c);
+bool classifyConstStore(const Stmt& s, ConstCand& c, const ArchInfo& arch = rv32Arch());
 
-bool constCandCompatible(const ConstCand& a, const ConstCand& b);
+bool constCandCompatible(const ConstCand& a, const ConstCand& b, const ArchInfo& arch = rv32Arch());
 
 struct ConstDomInfo {
     std::vector<int> idom;
@@ -468,28 +468,28 @@ struct ConstDomInfo {
     bool ok = false;
 };
 
-ConstDomInfo constDomInfo(const Function& fn);
+ConstDomInfo constDomInfo(const Function& fn, const ArchInfo& arch = rv32Arch());
 
-bool constDominates(const ConstDomInfo& d, int a, int b);
+bool constDominates(const ConstDomInfo& d, int a, int b, const ArchInfo& arch = rv32Arch());
 
-void collectStmtRegReads(const Stmt& s, std::unordered_set<uint32_t>& reads);
+void collectStmtRegReads(const Stmt& s, std::unordered_set<uint32_t>& reads, const ArchInfo& arch = rv32Arch());
 
-void collectTermRegReads(const Terminator& t, std::unordered_set<uint32_t>& reads);
+void collectTermRegReads(const Terminator& t, std::unordered_set<uint32_t>& reads, const ArchInfo& arch = rv32Arch());
 
 bool slotRegionSafe(const Function& fn, const ConstDomInfo& dom, int runBlock,
-                    size_t firstStmt, const std::vector<uint32_t>& dsts);
+                    size_t firstStmt, const std::vector<uint32_t>& dsts, const ArchInfo& arch = rv32Arch());
 
 void collectConstRegions(const Function& fn, const ConstDomInfo& dom,
                          const ElfFile& elf, int bi,
                          std::vector<ConstCand>& elems,
-                         std::vector<ConstInitRegion>& out);
+                         std::vector<ConstInitRegion>& out, const ArchInfo& arch = rv32Arch());
 
 }  // namespace detail
 
 // dc-scope helpers shared between passes.cpp and the other pass TUs.
-uint64_t selfInverseKey(const Stmt& s);
+uint64_t selfInverseKey(const Stmt& s, const ArchInfo& arch = rv32Arch());
 ExprPtr substRegReads(const ExprPtr& e, uint32_t reg, const ExprPtr& repl,
-                    int& count, int depth = 0);
-void foldReturnValues(BasicBlock& block);
+                    int& count, int depth = 0, const ArchInfo& arch = rv32Arch());
+void foldReturnValues(BasicBlock& block, const ArchInfo& arch = rv32Arch());
 
 }  // namespace dc

@@ -23,7 +23,7 @@ namespace detail {
 // holds *p.
 
 ExprPtr dedupLoads(const ExprPtr& e, const std::vector<LoadFact>& facts,
-                   int depth) {
+                   int depth, const ArchInfo& arch) {
     if (!e || depth > 32) return e;
     if (e->kind == Expr::Kind::Load) {
         for (auto it = facts.rbegin(); it != facts.rend(); ++it)
@@ -54,11 +54,11 @@ ExprPtr dedupLoads(const ExprPtr& e, const std::vector<LoadFact>& facts,
     }
 }
 
-void eliminateRedundantLoads(Function& fn) {
+void eliminateRedundantLoads(Function& fn, const ArchInfo& arch) {
     for (auto& block : fn.blocks) {
         std::vector<LoadFact> facts;
         const auto killForWrite = [&](uint32_t dst) {
-            if (dst == rv::X0) return;
+            if (dst == arch.conv.zeroReg) return;
             facts.erase(std::remove_if(facts.begin(), facts.end(),
                                        [&](const LoadFact& f) {
                                            return f.dst == dst ||
@@ -87,7 +87,7 @@ void eliminateRedundantLoads(Function& fn) {
             switch (stmt.kind) {
                 case StmtKind::Assign:
                     killForWrite(stmt.dst);
-                    if (stmt.value && stmt.dst != rv::X0 &&
+                    if (stmt.value && stmt.dst != arch.conv.zeroReg &&
                         stmt.value->kind == Expr::Kind::Load) {
                         LoadFact f;
                         f.addr = stmt.value->lhs;
@@ -121,7 +121,7 @@ void eliminateRedundantLoads(Function& fn) {
 // same continuation as the unguarded path. Only Jump/CondJump edges can be
 // retargeted (Fall successors are positional and IndirectJump arms are
 // left alone); partial merges are still sound.
-void mergeIdenticalReturns(Function& fn) {
+void mergeIdenticalReturns(Function& fn, const ArchInfo& arch) {
     std::vector<int> rets;
     for (const auto& b : fn.blocks)
         if (b.term.kind == TermKind::Return && b.stmts.empty())
@@ -173,7 +173,7 @@ void mergeIdenticalReturns(Function& fn) {
 // A shift by (32-k) is NOT equivalent for k >= 2 — it extracts the top k
 // bits of x, which is nonzero for large positive x. The unmasked logical
 // `(u32)x >> 31` yields 0/1, which is only the k == 1 bias.
-bool sdivBiasMatch(const ExprPtr& bias, const ExprPtr& x, int64_t k) {
+bool sdivBiasMatch(const ExprPtr& bias, const ExprPtr& x, int64_t k, const ArchInfo& arch) {
     if (!bias || !x || bias->kind != Expr::Kind::Bin) return false;
     const auto isSignX = [&](const ExprPtr& e, bool arith) {
         return e && e->kind == Expr::Kind::Bin &&
@@ -188,14 +188,14 @@ bool sdivBiasMatch(const ExprPtr& bias, const ExprPtr& x, int64_t k) {
 }
 
 // `x + bias`  ==>  dividend `x` of a signed divide-by-2^k.
-bool sdivAddMatch(const ExprPtr& e, ExprPtr& xOut, int64_t k) {
+bool sdivAddMatch(const ExprPtr& e, ExprPtr& xOut, int64_t k, const ArchInfo& arch) {
     if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::Add ||
         !e->lhs || !e->rhs)
         return false;
     for (int o = 0; o < 2; ++o) {
         const ExprPtr& x = o ? e->rhs : e->lhs;
         const ExprPtr& bias = o ? e->lhs : e->rhs;
-        if (sdivBiasMatch(bias, x, k)) {
+        if (sdivBiasMatch(bias, x, k, arch)) {
             xOut = x;
             return true;
         }
@@ -204,7 +204,7 @@ bool sdivAddMatch(const ExprPtr& e, ExprPtr& xOut, int64_t k) {
 }
 
 // `(x + bias) >> k` (arithmetic)  ==>  `x / 2^k`  (signed, truncating).
-bool sdivPow2Match(const ExprPtr& e, ExprPtr& xOut, int64_t& kOut) {
+bool sdivPow2Match(const ExprPtr& e, ExprPtr& xOut, int64_t& kOut, const ArchInfo& arch) {
     if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::Sar ||
         !e->rhs || e->rhs->kind != Expr::Kind::Imm)
         return false;
@@ -218,7 +218,7 @@ bool sdivPow2Match(const ExprPtr& e, ExprPtr& xOut, int64_t& kOut) {
 
 // Raw Div node: Expr::makeBin canonicalizes x / 2^k back into the shift
 // idiom, which is exactly what this pass is undoing.
-ExprPtr makeRawDivPow2(const ExprPtr& x, int64_t k) {
+ExprPtr makeRawDivPow2(const ExprPtr& x, int64_t k, const ArchInfo& arch) {
     auto e = std::make_shared<Expr>();
     e->kind = Expr::Kind::Bin;
     e->binOp = BinOp::Div;
@@ -232,7 +232,7 @@ ExprPtr makeRawDivPow2(const ExprPtr& x, int64_t k) {
 
 
 // Counts Reg(r) occurrences in an expression.
-int countRegReads(const ExprPtr& e, uint32_t r) {
+int countRegReads(const ExprPtr& e, uint32_t r, const ArchInfo& arch) {
     if (!e) return 0;
     if (e->kind == Expr::Kind::Reg) return e->reg == r ? 1 : 0;
     int n = countRegReads(e->lhs, r) + countRegReads(e->rhs, r);
@@ -243,13 +243,13 @@ int countRegReads(const ExprPtr& e, uint32_t r) {
 
 // Reg reads in a statement's expression positions, in a fixed order shared
 // with replaceRegReadStmt so counting and substitution agree.
-int countStmtRegReads(const Stmt& stmt, uint32_t r) {
+int countStmtRegReads(const Stmt& stmt, uint32_t r, const ArchInfo& arch) {
     switch (stmt.kind) {
-        case StmtKind::Assign: return countRegReads(stmt.value, r);
-        case StmtKind::Store: return countRegReads(stmt.addr, r) + countRegReads(stmt.value, r);
+        case StmtKind::Assign: return countRegReads(stmt.value, r, arch);
+        case StmtKind::Store: return countRegReads(stmt.addr, r, arch) + countRegReads(stmt.value, r, arch);
         case StmtKind::Call: {
-            int n = countRegReads(stmt.callee, r);
-            for (const auto& a : stmt.args) n += countRegReads(a, r);
+            int n = countRegReads(stmt.callee, r, arch);
+            for (const auto& a : stmt.args) n += countRegReads(a, r, arch);
             return n;
         }
         case StmtKind::Syscall: return 0;
@@ -261,24 +261,25 @@ int countStmtRegReads(const Stmt& stmt, uint32_t r) {
 // the liveness model): a Syscall consumes a0..a7, and a Call reads the
 // a-registers for argument slots its args vector does not cover — including
 // null arg exprs, which read their ABI register implicitly.
-bool stmtImplicitRegRead(const Stmt& stmt, uint32_t r) {
+bool stmtImplicitRegRead(const Stmt& stmt, uint32_t r, const ArchInfo& arch) {
     if (stmt.kind == StmtKind::Syscall)
-        return stmt.syscallNum <= 1 && r >= rv::A0 && r <= rv::A7;
+        return stmt.syscallNum <= 1 && arch.conv.isArgReg(r);
     if (stmt.kind != StmtKind::Call) return false;
-    if (rv::isFpArgReg(r)) {
+    if (arch.conv.isFpArgReg(r)) {
         int fidx = -1;
-        if (!rv::fpArgRegIndex(r, fidx)) return false;
+        if (!arch.conv.fpArgRegIndex(r, fidx)) return false;
         return stmt.fpArgCount >= 0 && fidx < stmt.fpArgCount;
     }
-    const int count = stmt.argCount >= 0 ? std::min(stmt.argCount, 8)
-                                        : static_cast<int>(stmt.args.size());
-    if (r < rv::A0 || r >= rv::A0 + count) return false;
-    const int j = static_cast<int>(r - rv::A0);
+    const int count = stmt.argCount >= 0
+        ? std::min(stmt.argCount, static_cast<int>(arch.conv.intArgRegs.size()))
+        : static_cast<int>(stmt.args.size());
+    int j = -1;
+    if (!arch.conv.argRegIndex(r, j) || j >= count) return false;
     return j >= static_cast<int>(stmt.args.size()) || !stmt.args[j];
 }
 
 // Replaces every Reg(r) read inside `e` with `repl`, rebuilding parents.
-ExprPtr replaceRegReads(const ExprPtr& e, uint32_t r, const ExprPtr& repl) {
+ExprPtr replaceRegReads(const ExprPtr& e, uint32_t r, const ExprPtr& repl, const ArchInfo& arch) {
     if (!e) return e;
     if (e->kind == Expr::Kind::Reg) return e->reg == r ? repl : e;
     if (e->kind == Expr::Kind::Bin)
@@ -302,33 +303,33 @@ ExprPtr replaceRegReads(const ExprPtr& e, uint32_t r, const ExprPtr& repl) {
 
 // Substitutes the single Reg(r) read in a statement's expression positions.
 // Precondition: the statement contains exactly one such read.
-void replaceStmtRegRead(Stmt& stmt, uint32_t r, const ExprPtr& repl) {
+void replaceStmtRegRead(Stmt& stmt, uint32_t r, const ExprPtr& repl, const ArchInfo& arch) {
     switch (stmt.kind) {
-        case StmtKind::Assign: stmt.value = replaceRegReads(stmt.value, r, repl); break;
+        case StmtKind::Assign: stmt.value = replaceRegReads(stmt.value, r, repl, arch); break;
         case StmtKind::Store:
-            stmt.addr = replaceRegReads(stmt.addr, r, repl);
-            stmt.value = replaceRegReads(stmt.value, r, repl);
+            stmt.addr = replaceRegReads(stmt.addr, r, repl, arch);
+            stmt.value = replaceRegReads(stmt.value, r, repl, arch);
             break;
         case StmtKind::Call:
-            stmt.callee = replaceRegReads(stmt.callee, r, repl);
-            for (auto& a : stmt.args) a = replaceRegReads(a, r, repl);
+            stmt.callee = replaceRegReads(stmt.callee, r, repl, arch);
+            for (auto& a : stmt.args) a = replaceRegReads(a, r, repl, arch);
             break;
         case StmtKind::Syscall: break;
     }
 }
 
-void replaceTermRegRead(Terminator& term, uint32_t r, const ExprPtr& repl) {
-    term.cond = replaceRegReads(term.cond, r, repl);
-    term.targetExpr = replaceRegReads(term.targetExpr, r, repl);
-    term.retVal = replaceRegReads(term.retVal, r, repl);
-    term.switchIndex = replaceRegReads(term.switchIndex, r, repl);
-    for (auto& a : term.tailArgs) a = replaceRegReads(a, r, repl);
+void replaceTermRegRead(Terminator& term, uint32_t r, const ExprPtr& repl, const ArchInfo& arch) {
+    term.cond = replaceRegReads(term.cond, r, repl, arch);
+    term.targetExpr = replaceRegReads(term.targetExpr, r, repl, arch);
+    term.retVal = replaceRegReads(term.retVal, r, repl, arch);
+    term.switchIndex = replaceRegReads(term.switchIndex, r, repl, arch);
+    for (auto& a : term.tailArgs) a = replaceRegReads(a, r, repl, arch);
 }
 
-int countTermRegReads(const Terminator& term, uint32_t r) {
-    int n = countRegReads(term.cond, r) + countRegReads(term.targetExpr, r) +
-            countRegReads(term.retVal, r) + countRegReads(term.switchIndex, r);
-    for (const auto& a : term.tailArgs) n += countRegReads(a, r);
+int countTermRegReads(const Terminator& term, uint32_t r, const ArchInfo& arch) {
+    int n = countRegReads(term.cond, r, arch) + countRegReads(term.targetExpr, r, arch) +
+            countRegReads(term.retVal, r, arch) + countRegReads(term.switchIndex, r, arch);
+    for (const auto& a : term.tailArgs) n += countRegReads(a, r, arch);
     // Implicit ABI reads with no expression slot: a bare `return` reads the
     // result register (a0 for integer, fa0 for FP returns — report both),
     // and a tail call (or CondJump marked as a conditional tail call via
@@ -336,18 +337,18 @@ int countTermRegReads(const Terminator& term, uint32_t r) {
     // registers when the arity is known, all eight when it is not. FP args
     // read fa0..fa{fpArgCount-1} implicitly.
     if (term.kind == TermKind::Return && !term.retVal &&
-        (r == rv::A0 || r == rv::FA0)) ++n;
+        (r == arch.conv.retReg || r == arch.conv.fpRetReg)) ++n;
     const bool tailish = term.kind == TermKind::TailCall ||
         (term.kind == TermKind::CondJump && term.argCount >= 0);
     if (tailish && term.tailArgs.empty()) {
         const int count = term.argCount >= 0 ? std::min(term.argCount, 8) : 8;
-        if (r >= rv::A0 && r < rv::A0 + count) ++n;
+        if (r >= arch.conv.retReg && r < arch.conv.retReg + count) ++n;
         const int fcount = term.fpArgCount >= 0 ? std::min(term.fpArgCount, 8) : 0;
-        if (r >= rv::FA0 && r < rv::FA0 + fcount) ++n;
+        if (r >= arch.conv.fpRetReg && r < arch.conv.fpRetReg + fcount) ++n;
     } else if (tailish && !term.tailArgs.empty()) {
         // Folded integer args are explicit exprs; FP args stay implicit.
         const int fcount = term.fpArgCount >= 0 ? std::min(term.fpArgCount, 8) : 0;
-        if (r >= rv::FA0 && r < rv::FA0 + fcount) ++n;
+        if (r >= arch.conv.fpRetReg && r < arch.conv.fpRetReg + fcount) ++n;
     }
     return n;
 }
@@ -356,7 +357,7 @@ int countTermRegReads(const Terminator& term, uint32_t r) {
 // block before being redefined. Models the same read/def scan as
 // analyzeSignature — terminator exprs count as reads, assigns and
 // call/syscall clobbers as defs.
-std::vector<std::set<uint32_t>> liveOutSets(const Function& fn) {
+std::vector<std::set<uint32_t>> liveOutSets(const Function& fn, const ArchInfo& arch) {
     const size_t n = fn.blocks.size();
     std::unordered_set<Addr> blockStarts;
     for (const auto& b : fn.blocks) blockStarts.insert(b.start);
@@ -375,7 +376,7 @@ std::vector<std::set<uint32_t>> liveOutSets(const Function& fn) {
             // uncovered/null argument slots implicitly — both before the
             // statement's clobbers, so they count as upward-exposed uses.
             std::unordered_set<uint32_t> stmtReads;
-            collectStmtReadsAll(s, stmtReads);
+            collectStmtReadsAll(s, stmtReads, arch);
             for (uint32_t r : stmtReads) {
                 if (!defined.count(r)) use[i].insert(r);
             }
@@ -387,10 +388,10 @@ std::vector<std::set<uint32_t>> liveOutSets(const Function& fn) {
                 case StmtKind::Store:
                     break;
                 case StmtKind::Call: {
-                    for (uint32_t r = 0; r < 32; ++r)
-                        if (isCallerSaved(r)) defined.insert(r), blkDef[i].insert(r);
-                    for (uint32_t r = rv::F0; r <= rv::F31; ++r)
-                        if (isCallerSaved(r)) defined.insert(r), blkDef[i].insert(r);
+                    for (uint32_t r : arch.regs.intIds())
+                        if (isCallerSaved(r, arch)) defined.insert(r), blkDef[i].insert(r);
+                    for (uint32_t r : arch.regs.fpIds())
+                        if (isCallerSaved(r, arch)) defined.insert(r), blkDef[i].insert(r);
                     break;
                 }
                 case StmtKind::Syscall:
@@ -398,11 +399,9 @@ std::vector<std::set<uint32_t>> liveOutSets(const Function& fn) {
                         // Match collectStmtDefs: ecall/ebreak define only
                         // a0..a7 and t0..t6 — not ra or other caller-saved
                         // registers the ABI model doesn't clobber here.
-                        for (uint32_t r = rv::A0; r <= rv::A7; ++r)
+                        for (uint32_t r : arch.conv.intArgRegs)
                             defined.insert(r), blkDef[i].insert(r);
-                        for (uint32_t r = rv::T0; r <= rv::T2; ++r)
-                            defined.insert(r), blkDef[i].insert(r);
-                        for (uint32_t r = rv::T3; r <= rv::T6; ++r)
+                        for (uint32_t r : arch.conv.scratchRegs)
                             defined.insert(r), blkDef[i].insert(r);
                     }
                     // ecall preserves FP registers (the kernel saves them),
@@ -420,9 +419,9 @@ std::vector<std::set<uint32_t>> liveOutSets(const Function& fn) {
         // with no folded tailArgs reads a0..a7 (or argCount registers) plus
         // fa0..fa{fpArgCount-1}.
         if (t.kind == TermKind::Return && !t.retVal &&
-            (!defined.count(rv::A0) || !defined.count(rv::FA0))) {
-            if (!defined.count(rv::A0)) use[i].insert(rv::A0);
-            if (!defined.count(rv::FA0)) use[i].insert(rv::FA0);
+            (!defined.count(arch.conv.retReg) || !defined.count(arch.conv.fpRetReg))) {
+            if (!defined.count(arch.conv.retReg)) use[i].insert(arch.conv.retReg);
+            if (!defined.count(arch.conv.fpRetReg)) use[i].insert(arch.conv.fpRetReg);
         }
         if ((t.kind == TermKind::TailCall ||
              (t.kind == TermKind::CondJump && t.tailArgs.empty() &&
@@ -430,12 +429,12 @@ std::vector<std::set<uint32_t>> liveOutSets(const Function& fn) {
             t.tailArgs.empty()) {
             const int count = t.argCount >= 0 ? std::min(t.argCount, 8) : 8;
             for (int j = 0; j < count; ++j) {
-                const uint32_t r = rv::A0 + static_cast<uint32_t>(j);
+                const uint32_t r = arch.conv.intArgRegAt(j);
                 if (!defined.count(r)) use[i].insert(r);
             }
             const int fcount = t.fpArgCount >= 0 ? std::min(t.fpArgCount, 8) : 0;
             for (int j = 0; j < fcount; ++j) {
-                const uint32_t r = rv::fpArgRegAt(static_cast<uint32_t>(j));
+                const uint32_t r = arch.conv.fpArgRegAt(static_cast<uint32_t>(j));
                 if (!defined.count(r)) use[i].insert(r);
             }
         } else if ((t.kind == TermKind::TailCall ||
@@ -446,7 +445,7 @@ std::vector<std::set<uint32_t>> liveOutSets(const Function& fn) {
             // Folded integer args are explicit exprs; FP args stay implicit.
             const int fcount = t.fpArgCount >= 0 ? std::min(t.fpArgCount, 8) : 0;
             for (int j = 0; j < fcount; ++j) {
-                const uint32_t r = rv::fpArgRegAt(static_cast<uint32_t>(j));
+                const uint32_t r = arch.conv.fpArgRegAt(static_cast<uint32_t>(j));
                 if (!defined.count(r)) use[i].insert(r);
             }
         }
@@ -478,20 +477,20 @@ std::vector<std::set<uint32_t>> liveOutSets(const Function& fn) {
 // the emitted C variable holds at the use site provided no redefinition of
 // r intervenes — the scan below guarantees that. Inside substituteSsa the
 // leftover reads would re-resolve to the same def on the next round.
-void inlineSelfRefAssigns(Function& fn) {
+void inlineSelfRefAssigns(Function& fn, const ArchInfo& arch) {
     const size_t n = fn.blocks.size();
     // A self-ref def may only inline when its register is not live-out —
     // otherwise successor blocks read the same version and the same-block
     // use scan would miss them.
-    const auto liveOut = liveOutSets(fn);
+    const auto liveOut = liveOutSets(fn, arch);
     for (size_t bi = 0; bi < n; ++bi) {
         auto& block = fn.blocks[bi];
         auto& stmts = block.stmts;
         for (size_t i = 0; i < stmts.size(); ++i) {
             Stmt& def = stmts[i];
             if (def.kind != StmtKind::Assign || !def.value ||
-                !exprReadsReg(def.value, def.dst) || def.dst == rv::SP ||
-                def.dst == rv::X0 || liveOut[bi].count(def.dst)) {
+                !exprReadsReg(def.value, def.dst) || def.dst == arch.conv.stackPointer ||
+                def.dst == arch.conv.zeroReg || liveOut[bi].count(def.dst)) {
                 continue;
             }
             const uint32_t r = def.dst;
@@ -508,19 +507,19 @@ void inlineSelfRefAssigns(Function& fn) {
             int uses = 0;
             for (size_t j = i + 1; j <= stmts.size(); ++j) {
                 if (j == stmts.size()) {
-                    uses += countTermRegReads(block.term, r);
+                    uses += countTermRegReads(block.term, r, arch);
                     break;
                 }
                 const Stmt& s = stmts[j];
-                uses += countStmtRegReads(s, r);
+                uses += countStmtRegReads(s, r, arch);
                 // Implicit ABI reads (syscall a0..a7, uncovered call arg
                 // slots) observe r but have no expression slot to substitute
                 // — folding would erase the def and leave them stale.
-                if (stmtImplicitRegRead(s, r)) uses = 2;
+                if (stmtImplicitRegRead(s, r, arch)) uses = 2;
                 if (uses > 1) break;
                 if (s.kind == StmtKind::Assign && s.dst == r) break;
                 if ((s.kind == StmtKind::Call || s.kind == StmtKind::Syscall) &&
-                    isCallerSaved(r)) {
+                    isCallerSaved(r, arch)) {
                     break;
                 }
             }
@@ -529,7 +528,7 @@ void inlineSelfRefAssigns(Function& fn) {
             // read, or the terminator when none do.
             size_t j = i + 1;
             for (; j < stmts.size(); ++j) {
-                if (countStmtRegReads(stmts[j], r) > 0) break;
+                if (countStmtRegReads(stmts[j], r, arch) > 0) break;
             }
             const bool inTerm = j == stmts.size();
             const size_t betweenEnd = inTerm ? stmts.size() : j;
@@ -543,7 +542,7 @@ void inlineSelfRefAssigns(Function& fn) {
                     blocked = true;
                 } else if (s.kind == StmtKind::Call || s.kind == StmtKind::Syscall) {
                     for (uint32_t x : operands) {
-                        if (isCallerSaved(x)) { blocked = true; break; }
+                        if (isCallerSaved(x, arch)) { blocked = true; break; }
                     }
                     if (impure) blocked = true;
                 } else if (impure && s.kind == StmtKind::Store) {
@@ -557,19 +556,19 @@ void inlineSelfRefAssigns(Function& fn) {
                 // replaceTermRegRead cannot rewrite — folding there would
                 // erase the def and leave the implicit reader stale.
                 int explicitReads =
-                    countRegReads(block.term.cond, r) +
-                    countRegReads(block.term.targetExpr, r) +
-                    countRegReads(block.term.retVal, r) +
-                    countRegReads(block.term.switchIndex, r);
+                    countRegReads(block.term.cond, r, arch) +
+                    countRegReads(block.term.targetExpr, r, arch) +
+                    countRegReads(block.term.retVal, r, arch) +
+                    countRegReads(block.term.switchIndex, r, arch);
                 for (const auto& a : block.term.tailArgs)
-                    explicitReads += countRegReads(a, r);
+                    explicitReads += countRegReads(a, r, arch);
                 if (explicitReads == 0) continue;
-                replaceTermRegRead(block.term, r, sub);
+                replaceTermRegRead(block.term, r, sub, arch);
             } else {
-                replaceStmtRegRead(stmts[j], r, sub);
+                replaceStmtRegRead(stmts[j], r, sub, arch);
             }
             stmts.erase(stmts.begin() + static_cast<long>(i));
-            --i;  // rescan the same slot: chains like a=f(a); a=g(a) collapse
+            --i;  // rescan the same slot: chains like a=f(a, arch); a=g(a) collapse
         }
     }
 }
@@ -587,7 +586,7 @@ void inlineSelfRefAssigns(Function& fn) {
 // under the block's exit facts becomes an unconditional Jump.
 
 
-BinOp negateCmp(BinOp op) {
+BinOp negateCmp(BinOp op, const ArchInfo& arch) {
     switch (op) {
         case BinOp::Eq: return BinOp::Ne;
         case BinOp::Ne: return BinOp::Eq;
@@ -599,7 +598,7 @@ BinOp negateCmp(BinOp op) {
     }
 }
 
-BinOp swapCmp(BinOp op) {  // for immediates on the left: x < k  ==  k > x
+BinOp swapCmp(BinOp op, const ArchInfo& arch) {  // for immediates on the left: x < k  ==  k > x
     switch (op) {
         case BinOp::Lt: return BinOp::Gt;
         case BinOp::Le: return BinOp::Ge;
@@ -609,14 +608,14 @@ BinOp swapCmp(BinOp op) {  // for immediates on the left: x < k  ==  k > x
     }
 }
 
-bool isSignedCmp(BinOp op) {
+bool isSignedCmp(BinOp op, const ArchInfo& arch) {
     return op == BinOp::Eq || op == BinOp::Ne || op == BinOp::Lt ||
            op == BinOp::Le || op == BinOp::Gt || op == BinOp::Ge;
 }
 
 // Facts implied by taking (polarity=true) or not taking a branch on `cond`.
 void condFacts(const ExprPtr& e, bool polarity,
-               std::vector<std::tuple<uint32_t, BinOp, int64_t>>& out) {
+               std::vector<std::tuple<uint32_t, BinOp, int64_t>>& out, const ArchInfo& arch) {
     if (!e) return;
     if (e->kind == Expr::Kind::Un && e->unOp == UnOp::LogNot) {
         condFacts(e->lhs, !polarity, out);
@@ -627,8 +626,8 @@ void condFacts(const ExprPtr& e, bool polarity,
         else out.emplace_back(e->reg, BinOp::Eq, 0);
         return;
     }
-    if (e->kind != Expr::Kind::Bin || !isSignedCmp(e->binOp)) return;
-    BinOp op = polarity ? e->binOp : negateCmp(e->binOp);
+    if (e->kind != Expr::Kind::Bin || !isSignedCmp(e->binOp, arch)) return;
+    BinOp op = polarity ? e->binOp : negateCmp(e->binOp, arch);
     const ExprPtr* regSide = nullptr;
     const ExprPtr* immSide = nullptr;
     if (e->lhs->kind == Expr::Kind::Reg && e->rhs->kind == Expr::Kind::Imm) {
@@ -637,7 +636,7 @@ void condFacts(const ExprPtr& e, bool polarity,
     } else if (e->lhs->kind == Expr::Kind::Imm && e->rhs->kind == Expr::Kind::Reg) {
         regSide = &e->rhs;
         immSide = &e->lhs;
-        op = swapCmp(op);
+        op = swapCmp(op, arch);
     } else {
         return;
     }
@@ -647,13 +646,13 @@ void condFacts(const ExprPtr& e, bool polarity,
 // Facts contributed by the edge from `term`'s block to successor `succId`.
 void edgeFacts(const Terminator& term, int succId,
                const std::unordered_map<Addr, int>& blockAt,
-               std::vector<std::tuple<uint32_t, BinOp, int64_t>>& out) {
+               std::vector<std::tuple<uint32_t, BinOp, int64_t>>& out, const ArchInfo& arch) {
     if (term.kind == TermKind::CondJump) {
         if (blockAt.count(term.target) && blockAt.at(term.target) == succId) {
-            condFacts(term.cond, true, out);
+            condFacts(term.cond, true, out, arch);
         } else if (blockAt.count(term.fallthrough) &&
                    blockAt.at(term.fallthrough) == succId) {
-            condFacts(term.cond, false, out);
+            condFacts(term.cond, false, out, arch);
         }
         return;
     }
@@ -697,7 +696,7 @@ void edgeFacts(const Terminator& term, int succId,
 // Transfer function: kill facts for redefined registers, then add facts
 // established by constant assignments. TOP (nullopt) stays TOP.
 std::optional<RegFacts> transferFacts(const std::optional<RegFacts>& in,
-                                      const BasicBlock& block) {
+                                      const BasicBlock& block, const ArchInfo& arch) {
     if (!in) return std::nullopt;
     RegFacts f = *in;
     const auto kill = [&](uint32_t r) { f.erase(r); };
@@ -712,13 +711,13 @@ std::optional<RegFacts> transferFacts(const std::optional<RegFacts>& in,
                 // A call clobbers every caller-saved register, not just the
                 // a0 result — facts about a1..a7/t0..t6/ra must not survive
                 // it or foldPathConditions can fold on a stale value.
-                for (uint32_t r = 0; r < 32; ++r)
-                    if (isCallerSaved(r)) kill(r);
+                for (uint32_t r : arch.regs.intIds())
+                    if (isCallerSaved(r, arch)) kill(r);
                 break;
             case StmtKind::Syscall:
                 if (s.syscallNum <= 1) {
-                    for (uint32_t r = rv::A0; r <= rv::A7; ++r) kill(r);
-                    for (uint32_t r : {rv::T0, rv::T1, rv::T2, rv::T3, rv::T4, rv::T5, rv::T6})
+                    for (uint32_t r : arch.conv.intArgRegs) kill(r);
+                    for (uint32_t r : arch.conv.scratchRegs)
                         kill(r);
                 }
                 break;
@@ -735,7 +734,7 @@ std::optional<RegFacts> transferFacts(const std::optional<RegFacts>& in,
 
 // Evaluate `r <op> k` under the known facts for r. Returns 1 true, -1 false,
 // 0 unknown.
-int evalRegCmp(uint32_t r, BinOp op, int64_t k, const RegFacts& facts) {
+int evalRegCmp(uint32_t r, BinOp op, int64_t k, const RegFacts& facts, const ArchInfo& arch) {
     const auto it = facts.find(r);
     if (it == facts.end()) return 0;
     const auto& set = it->second;
@@ -814,15 +813,14 @@ int evalRegCmp(uint32_t r, BinOp op, int64_t k, const RegFacts& facts) {
 
 // Boolean-shaped expressions: comparisons and negations thereof — the only
 // shapes whose truth value is a clean 0/1.
-bool isBoolExpr(const ExprPtr& e) {
+bool isBoolExpr(const ExprPtr& e, const ArchInfo& arch) {
     if (!e) return false;
-    if (e->kind == Expr::Kind::Un && e->unOp == UnOp::LogNot) return isBoolExpr(e->lhs);
-    return e->kind == Expr::Kind::Bin && isSignedCmp(e->binOp);
+    if (e->kind == Expr::Kind::Un && e->unOp == UnOp::LogNot) return isBoolExpr(e->lhs, arch);
+    return e->kind == Expr::Kind::Bin && isSignedCmp(e->binOp, arch);
 }
 
-bool syscallClobbers(uint32_t r) {
-    if (r >= rv::A0 && r <= rv::A7) return true;
-    return (r >= rv::T0 && r <= rv::T2) || (r >= rv::T3 && r <= rv::T6);
+bool syscallClobbers(uint32_t r, const ArchInfo& arch) {
+    return arch.conv.isArgReg(r) || arch.conv.isScratchReg(r);
 }
 
 
@@ -830,16 +828,16 @@ bool syscallClobbers(uint32_t r) {
 // boolean def (`t = a < b; ...; if (t != 0)`), provided nothing the def
 // reads was redefined before the terminator. Returns 1/0/-1 or 0 unknown.
 int evalLocalBoolDef(uint32_t reg, const BasicBlock& b, const RegFacts& facts,
-                     int depth) {
+                     int depth, const ArchInfo& arch) {
     for (int i = static_cast<int>(b.stmts.size()) - 1; i >= 0; --i) {
         const Stmt& s = b.stmts[i];
         const bool defines =
             (s.kind == StmtKind::Assign && s.dst == reg) ||
-            (s.kind == StmtKind::Call && reg == rv::A0) ||
-            (s.kind == StmtKind::Syscall && s.syscallNum <= 1 && syscallClobbers(reg));
+            (s.kind == StmtKind::Call && reg == arch.conv.retReg) ||
+            (s.kind == StmtKind::Syscall && s.syscallNum <= 1 && syscallClobbers(reg, arch));
         if (!defines) continue;
         if (s.kind != StmtKind::Assign || !s.value || !isPure(s.value) ||
-            !isBoolExpr(s.value))
+            !isBoolExpr(s.value, arch))
             return 0;
         std::unordered_set<uint32_t> reads;
         collectReads(s.value, reads);
@@ -850,14 +848,14 @@ int evalLocalBoolDef(uint32_t reg, const BasicBlock& b, const RegFacts& facts,
             // not just a0 (the result register).
             if (t.kind == StmtKind::Call) {
                 for (uint32_t r2 : reads)
-                    if (r2 < 32 && isCallerSaved(r2)) return 0;
+                    if (arch.regs.isInt(r2) && arch.conv.isCallerSaved(r2)) return 0;
             }
             if (t.kind == StmtKind::Syscall && t.syscallNum <= 1) {
                 for (uint32_t r2 : reads)
-                    if (syscallClobbers(r2)) return 0;
+                    if (syscallClobbers(r2, arch)) return 0;
             }
         }
-        return evalBoolExpr(s.value, b, facts, depth + 1);
+        return evalBoolExpr(s.value, b, facts, depth + 1, arch);
     }
     return 0;
 }
@@ -866,7 +864,7 @@ int evalLocalBoolDef(uint32_t reg, const BasicBlock& b, const RegFacts& facts,
 // reg-vs-imm operands consult the fact set; a `reg != 0` / bare `reg` read
 // whose facts are silent resolves through evalLocalBoolDef.
 int evalBoolExpr(const ExprPtr& e, const BasicBlock& b, const RegFacts& facts,
-                 int depth) {
+                 int depth, const ArchInfo& arch) {
     if (!e || depth > 12) return 0;
     if (e->kind == Expr::Kind::Un && e->unOp == UnOp::LogNot) {
         const int r = evalBoolExpr(e->lhs, b, facts, depth + 1);
@@ -882,19 +880,19 @@ int evalBoolExpr(const ExprPtr& e, const BasicBlock& b, const RegFacts& facts,
     // `boolExpr != 0` / `boolExpr == 0` over a comparison-shaped operand.
     if ((e->binOp == BinOp::Ne || e->binOp == BinOp::Eq) &&
         e->rhs->kind == Expr::Kind::Imm && e->rhs->imm == 0 &&
-        isBoolExpr(e->lhs)) {
+        isBoolExpr(e->lhs, arch)) {
         const int v = evalBoolExpr(e->lhs, b, facts, depth + 1);
         if (v == 0) return 0;
         return e->binOp == BinOp::Ne ? v : -v;
     }
     if ((e->binOp == BinOp::Ne || e->binOp == BinOp::Eq) &&
         e->lhs->kind == Expr::Kind::Imm && e->lhs->imm == 0 &&
-        isBoolExpr(e->rhs)) {
+        isBoolExpr(e->rhs, arch)) {
         const int v = evalBoolExpr(e->rhs, b, facts, depth + 1);
         if (v == 0) return 0;
         return e->binOp == BinOp::Ne ? v : -v;
     }
-    if (!isSignedCmp(e->binOp)) return 0;
+    if (!isSignedCmp(e->binOp, arch)) return 0;
     // Normalize to (reg, op, imm); reg-vs-0 comparisons may also resolve
     // through a local boolean def when facts are silent.
     if (e->lhs->kind == Expr::Kind::Reg && e->rhs->kind == Expr::Kind::Imm) {
@@ -907,7 +905,7 @@ int evalBoolExpr(const ExprPtr& e, const BasicBlock& b, const RegFacts& facts,
         return v;
     }
     if (e->lhs->kind == Expr::Kind::Imm && e->rhs->kind == Expr::Kind::Reg) {
-        const BinOp op = swapCmp(e->binOp);
+        const BinOp op = swapCmp(e->binOp, arch);
         int v = evalRegCmp(e->rhs->reg, op, e->lhs->imm, facts);
         if (v == 0 && e->lhs->imm == 0 &&
             (op == BinOp::Ne || op == BinOp::Eq)) {

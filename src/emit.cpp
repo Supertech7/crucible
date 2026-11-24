@@ -3,13 +3,13 @@
 namespace dc {
 using namespace detail;
 
-void prepareCalls(Function& fn, const ElfFile& elf) {
-    annotateCallArgs(fn);
+void prepareCalls(Function& fn, const ElfFile& elf, const ArchInfo& arch) {
+    annotateCallArgs(fn, arch);
     std::unordered_map<Addr, std::pair<int, int>> cache;
-    refineCallArgCounts(fn, elf, cache);
-    markCallResults(fn);
-    recoverSwitches(fn, elf);
-    foldTwoArmSwitches(fn);
+    refineCallArgCounts(fn, elf, cache, arch);
+    markCallResults(fn, arch);
+    recoverSwitches(fn, elf, arch);
+    foldTwoArmSwitches(fn, arch);
 }
 
 namespace {
@@ -47,7 +47,7 @@ struct CaseCond {
     bool caseOnTaken = false;  // term.target reaches the case body
 };
 
-bool parseCaseCond(const ExprPtr& cond, CaseCond& out) {
+bool parseCaseCond(const ExprPtr& cond, CaseCond& out, const ArchInfo& arch) {
     const ExprPtr* e = &cond;
     // Peel `!` and `(cmp) == 0` / `(cmp) != 0` wrappers, tracking parity:
     // every `!` or `== 0` inverts the inner comparison's truth value while
@@ -64,9 +64,9 @@ bool parseCaseCond(const ExprPtr& cond, CaseCond& out) {
         }
         if ((*e)->kind == Expr::Kind::Bin &&
             ((*e)->binOp == BinOp::Eq || (*e)->binOp == BinOp::Ne)) {
-            const auto isZeroImm = [](const ExprPtr& x) {
+            const auto isZeroImm = [&arch](const ExprPtr& x) {
                 return x && ((x->kind == Expr::Kind::Imm && x->imm == 0) ||
-                             (x->kind == Expr::Kind::Reg && x->reg == rv::X0));
+                             (x->kind == Expr::Kind::Reg && x->reg == arch.conv.zeroReg));
             };
             const ExprPtr* inner = nullptr;
             if (isZeroImm((*e)->rhs)) {
@@ -93,15 +93,15 @@ bool parseCaseCond(const ExprPtr& cond, CaseCond& out) {
     // to the same value throughout the chain. Constants (foldable) and
     // x0 (always zero) are not useful dispatch keys; Loads/Opaque/CSR
     // reads are impure and stay rejected.
-    const auto isKey = [](const ExprPtr& x) {
+    const auto isKey = [&arch](const ExprPtr& x) {
         if (!x || x->kind == Expr::Kind::Imm || x->kind == Expr::Kind::FImm) {
             return false;
         }
-        if (x->kind == Expr::Kind::Reg && x->reg == rv::X0) return false;
+        if (x->kind == Expr::Kind::Reg && x->reg == arch.conv.zeroReg) return false;
         return isPure(x);
     };
-    const auto isZero = [](const ExprPtr& x) {
-        return x->kind == Expr::Kind::Reg && x->reg == rv::X0;
+    const auto isZero = [&arch](const ExprPtr& x) {
+        return x->kind == Expr::Kind::Reg && x->reg == arch.conv.zeroReg;
     };
     const ExprPtr* keySide = nullptr;
     const ExprPtr* immSide = nullptr;
@@ -143,7 +143,7 @@ struct CompareChain {
 
 }  // namespace
 
-void recoverCompareSwitches(Function& fn) {
+void recoverCompareSwitches(Function& fn, const ArchInfo& arch) {
     const int n = static_cast<int>(fn.blocks.size());
     if (n < 6) return;  // head + >=4 compares + bodies + default cannot fit
 
@@ -165,7 +165,7 @@ void recoverCompareSwitches(Function& fn) {
         const BasicBlock& hb = fn.blocks[h];
         if (hb.term.kind != TermKind::CondJump || !hb.term.cond) continue;
         CaseCond c0;
-        if (!parseCaseCond(hb.term.cond, c0)) continue;
+        if (!parseCaseCond(hb.term.cond, c0, arch)) continue;
 
         CompareChain ch;
         ch.head = h;
@@ -179,7 +179,7 @@ void recoverCompareSwitches(Function& fn) {
         for (int steps = 0; steps < 64 && ok; ++steps) {
             const BasicBlock& b = fn.blocks[cur];
             CaseCond c;
-            if (!parseCaseCond(b.term.cond, c) ||
+            if (!parseCaseCond(b.term.cond, c, arch) ||
                 !sameExpr(c.keyExpr, ch.keyExpr)) {
                 ok = false;
                 break;
@@ -201,7 +201,7 @@ void recoverCompareSwitches(Function& fn) {
             if (!inChain.count(nextT) && nb.stmts.empty() &&
                 nb.term.kind == TermKind::CondJump &&
                 preds[nextT].size() == 1 && preds[nextT][0] == cur &&
-                parseCaseCond(nb.term.cond, nc) &&
+                parseCaseCond(nb.term.cond, nc, arch) &&
                 sameExpr(nc.keyExpr, ch.keyExpr)) {
                 inChain.insert(nextT);
                 cur = nextT;

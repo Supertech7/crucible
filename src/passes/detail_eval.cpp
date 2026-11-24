@@ -10,7 +10,7 @@ namespace detail {
 // specification for the two overflow/divide-by-zero-adjacent cases that C
 // cannot express (INT32_MIN / -1, x / 0, x % 0 all fail the fold instead).
 bool evalConst(const ExprPtr& e, const std::unordered_map<uint32_t, uint32_t>& env,
-               uint32_t& out) {
+               uint32_t& out, const ArchInfo& arch) {
     if (!e) return false;
     switch (e->kind) {
         case Expr::Kind::Imm:
@@ -146,7 +146,7 @@ bool evalConst(const ExprPtr& e, const std::unordered_map<uint32_t, uint32_t>& e
 // conditions explore both. Every reachable return must produce the same
 // value, so `if (c) return K; else return K` still folds.
 bool evalLeafCall(const Function& callee, const std::vector<ExprPtr>& args,
-                  uint32_t& out) {
+                  uint32_t& out, const ArchInfo& arch) {
     if (callee.blocks.empty()) return false;
     const size_t n = callee.blocks.size();
     std::unordered_map<Addr, size_t> blkAt;
@@ -172,7 +172,7 @@ bool evalLeafCall(const Function& callee, const std::vector<ExprPtr>& args,
     Env seed;
     for (size_t i = 0; i < args.size() && i < 8; ++i) {
         if (!args[i] || args[i]->kind != Expr::Kind::Imm) return false;
-        seed[rv::A0 + static_cast<uint32_t>(i)] = static_cast<uint32_t>(args[i]->imm);
+        seed[arch.conv.intArgRegAt(i)] = static_cast<uint32_t>(args[i]->imm);
     }
     const size_t entry =
         (callee.entry >= 0 && static_cast<size_t>(callee.entry) < n)
@@ -196,7 +196,7 @@ bool evalLeafCall(const Function& callee, const std::vector<ExprPtr>& args,
         Env env = std::move(f.env);
         for (const Stmt& s : b.stmts) {
             uint32_t v;
-            if (evalConst(s.value, env, v)) env[s.dst] = v;
+            if (evalConst(s.value, env, v, arch)) env[s.dst] = v;
             else env.erase(s.dst);
         }
         // Successor frames carry a copy of the post-block environment.
@@ -208,9 +208,9 @@ bool evalLeafCall(const Function& callee, const std::vector<ExprPtr>& args,
                 uint32_t v = 0;
                 bool ok;
                 if (b.term.retVal) {
-                    ok = evalConst(b.term.retVal, env, v);
+                    ok = evalConst(b.term.retVal, env, v, arch);
                 } else {
-                    const auto it = env.find(rv::A0);
+                    const auto it = env.find(arch.conv.retReg);
                     ok = it != env.end();
                     if (ok) v = it->second;
                 }
@@ -238,7 +238,7 @@ bool evalLeafCall(const Function& callee, const std::vector<ExprPtr>& args,
                 const auto fit = blkAt.find(b.term.fallthrough);
                 if (tit == blkAt.end() || fit == blkAt.end()) return false;
                 uint32_t c = 0;
-                if (evalConst(b.term.cond, env, c)) {
+                if (evalConst(b.term.cond, env, c, arch)) {
                     emit(c != 0 ? tit->second : fit->second);
                 } else if (tit->second == fit->second) {
                     emit(tit->second);
@@ -262,7 +262,7 @@ bool evalLeafCall(const Function& callee, const std::vector<ExprPtr>& args,
 // expressions may legitimately read caller registers that share numbers
 // with callee argument registers.
 ExprPtr substRegEnv(const ExprPtr& e,
-                    const std::unordered_map<uint32_t, ExprPtr>& env) {
+                    const std::unordered_map<uint32_t, ExprPtr>& env, const ArchInfo& arch) {
     if (!e) return e;
     if (e->kind == Expr::Kind::Reg) {
         const auto it = env.find(e->reg);
@@ -290,7 +290,7 @@ ExprPtr substRegEnv(const ExprPtr& e,
 // expression reads such a register, propagating the taint so the register
 // itself becomes unknown.
 ExprPtr substRegEnvTainted(
-    const ExprPtr& e, const std::unordered_map<uint32_t, ExprPtr>& env) {
+    const ExprPtr& e, const std::unordered_map<uint32_t, ExprPtr>& env, const ArchInfo& arch) {
     if (!e) return nullptr;
     if (e->kind == Expr::Kind::Reg) {
         const auto it = env.find(e->reg);
@@ -330,14 +330,14 @@ ExprPtr substRegEnvTainted(
 // caller-saved registers (nullptr = unknown); stores, calls, and syscalls
 // invalidate impure (load-containing) values since memory may have changed.
 std::unordered_map<uint32_t, ExprPtr> exprEnvFromStmts(
-    const std::vector<Stmt>& stmts) {
+    const std::vector<Stmt>& stmts, const ArchInfo& arch) {
     std::unordered_map<uint32_t, ExprPtr> env;
     for (const Stmt& s : stmts) {
         if (s.kind == StmtKind::Call || s.kind == StmtKind::Syscall) {
-            for (uint32_t r = 0; r < 32; ++r)
-                if (isCallerSaved(r)) env[r] = nullptr;
-            for (uint32_t r = rv::F0; r <= rv::F31; ++r)
-                if (isCallerSaved(r)) env[r] = nullptr;
+            for (uint32_t r : arch.regs.intIds())
+                if (isCallerSaved(r, arch)) env[r] = nullptr;
+            for (uint32_t r : arch.regs.fpIds())
+                if (isCallerSaved(r, arch)) env[r] = nullptr;
         }
         if (s.kind != StmtKind::Assign) {
             if (s.kind == StmtKind::Store || s.kind == StmtKind::Call ||
@@ -348,7 +348,7 @@ std::unordered_map<uint32_t, ExprPtr> exprEnvFromStmts(
             continue;
         }
         if (!s.value) continue;
-        env[s.dst] = substRegEnvTainted(s.value, env);
+        env[s.dst] = substRegEnvTainted(s.value, env, arch);
     }
     return env;
 }
@@ -362,26 +362,26 @@ std::unordered_map<uint32_t, ExprPtr> exprEnvFromStmts(
 // Register reads pass through unchanged, evaluating caller register values
 // exactly as the machine would.
 bool evalLeafExpr(const Function& callee, const std::vector<ExprPtr>& args,
-                  ExprPtr& out, std::set<uint32_t>& dsts) {
+                  ExprPtr& out, std::set<uint32_t>& dsts, const ArchInfo& arch) {
     if (callee.blocks.size() != 1) return false;
     const BasicBlock& b = callee.blocks[0];
     if (b.term.kind != TermKind::Return) return false;
     std::unordered_map<uint32_t, ExprPtr> env;
     for (size_t i = 0; i < args.size() && i < 8; ++i) {
-        if (args[i]) env[rv::A0 + static_cast<uint32_t>(i)] = args[i];
+        if (args[i]) env[arch.conv.intArgRegAt(i)] = args[i];
     }
     for (const Stmt& s : b.stmts) {
-        if (s.kind != StmtKind::Assign || !s.value || s.dst == rv::X0 ||
+        if (s.kind != StmtKind::Assign || !s.value || s.dst == arch.conv.zeroReg ||
             !isPure(s.value)) {
             return false;
         }
-        env[s.dst] = substRegEnv(s.value, env);
+        env[s.dst] = substRegEnv(s.value, env, arch);
         dsts.insert(s.dst);
     }
     if (b.term.retVal) {
-        out = substRegEnv(b.term.retVal, env);
+        out = substRegEnv(b.term.retVal, env, arch);
     } else {
-        const auto it = env.find(rv::A0);
+        const auto it = env.find(arch.conv.retReg);
         if (it == env.end()) return false;
         out = it->second;
     }
@@ -391,7 +391,7 @@ bool evalLeafExpr(const Function& callee, const std::vector<ExprPtr>& args,
 // Negates a branch condition for path-condition accumulation: comparisons
 // flip to their inverse op (cleaner than `!(a < b)`), double negation
 // cancels, everything else wraps in `!`.
-ExprPtr negatePathCond(const ExprPtr& e) {
+ExprPtr negatePathCond(const ExprPtr& e, const ArchInfo& arch) {
     if (e && e->kind == Expr::Kind::Bin && isComparison(e->binOp)) {
         BinOp inv = e->binOp;
         switch (e->binOp) {
@@ -425,14 +425,14 @@ ExprPtr negatePathCond(const ExprPtr& e) {
 // bound or step cap bails. Any store, call, syscall, load, switch, indirect
 // jump, tail call, or impure value rejects the fold, matching evalLeafExpr.
 bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
-                    ExprPtr& out, std::set<uint32_t>& dsts) {
+                    ExprPtr& out, std::set<uint32_t>& dsts, const ArchInfo& arch) {
     if (callee.blocks.empty()) return false;
     const size_t n = callee.blocks.size();
     std::unordered_map<Addr, size_t> blkAt;
     for (size_t i = 0; i < n; ++i) blkAt[callee.blocks[i].start] = i;
     for (const auto& b : callee.blocks) {
         for (const auto& s : b.stmts) {
-            if (s.kind != StmtKind::Assign || !s.value || s.dst == rv::X0 ||
+            if (s.kind != StmtKind::Assign || !s.value || s.dst == arch.conv.zeroReg ||
                 !isPure(s.value)) {
                 return false;
             }
@@ -453,7 +453,7 @@ bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
     using Env = std::unordered_map<uint32_t, ExprPtr>;
     Env seed;
     for (size_t i = 0; i < args.size() && i < 8; ++i) {
-        if (args[i]) seed[rv::A0 + static_cast<uint32_t>(i)] = args[i];
+        if (args[i]) seed[arch.conv.intArgRegAt(i)] = args[i];
     }
     const size_t entry =
         (callee.entry >= 0 && static_cast<size_t>(callee.entry) < n)
@@ -477,7 +477,7 @@ bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
         Env env = std::move(f.env);
         bool bad = false;
         for (const Stmt& s : b.stmts) {
-            ExprPtr v = substRegEnv(s.value, env);
+            ExprPtr v = substRegEnv(s.value, env, arch);
             if (!v || exprCost(v) > 96) { bad = true; break; }
             env[s.dst] = v;
             dsts.insert(s.dst);
@@ -495,9 +495,9 @@ bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
             case TermKind::Return: {
                 ExprPtr v;
                 if (b.term.retVal) {
-                    v = substRegEnv(b.term.retVal, env);
+                    v = substRegEnv(b.term.retVal, env, arch);
                 } else {
-                    const auto it = env.find(rv::A0);
+                    const auto it = env.find(arch.conv.retReg);
                     if (it == env.end()) return false;
                     v = it->second;
                 }
@@ -528,7 +528,7 @@ bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
                 // expression, so it must see the same register→argument
                 // substitution as stmt values and retVal — a raw callee
                 // `a1` here would leak into the caller as a phantom read.
-                ExprPtr cond = substRegEnv(b.term.cond, env);
+                ExprPtr cond = substRegEnv(b.term.cond, env, arch);
                 if (!cond || exprCost(cond) > 96) return false;
                 // Constant conditions arrive as Imm (makeBin folds at
                 // construction) and prune to the taken edge.
@@ -538,7 +538,7 @@ bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
                     emit(tit->second, f.pc);
                 } else {
                     emit(tit->second, withCond(cond));
-                    emit(fit->second, withCond(negatePathCond(cond)));
+                    emit(fit->second, withCond(negatePathCond(cond, arch)));
                 }
                 break;
             }
@@ -558,7 +558,7 @@ bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
     return out != nullptr;
 }
 
-void propagateEntryConsts(Function& fn) {
+void propagateEntryConsts(Function& fn, const ArchInfo& arch) {
     if (fn.blocks.empty()) return;
     const int entry =
         (fn.entry >= 0 && fn.entry < static_cast<int>(fn.blocks.size())) ? fn.entry : 0;
@@ -585,20 +585,20 @@ void propagateEntryConsts(Function& fn) {
         if (s.kind == StmtKind::Call || s.kind == StmtKind::Syscall) {
             // A clobber invalidates every caller-saved env entry: later
             // assigns can no longer assume those registers held constants.
-            for (uint32_t r = 0; r < 32; ++r)
-                if (isCallerSaved(r)) env.erase(r);
+            for (uint32_t r : arch.regs.intIds())
+                if (isCallerSaved(r, arch)) env.erase(r);
             continue;
         }
-        if (s.kind != StmtKind::Assign || s.dst == rv::X0 || s.dst == rv::SP ||
-            s.dst == rv::RA)
+        if (s.kind != StmtKind::Assign || s.dst == arch.conv.zeroReg || s.dst == arch.conv.stackPointer ||
+            s.dst == arch.conv.linkRegister)
             continue;
         const auto it = defs.find(s.dst);
         if (it == defs.end() || it->second != 1) continue;
         uint32_t v;
-        if (!evalConst(s.value, env, v)) continue;
+        if (!evalConst(s.value, env, v, arch)) continue;
         env[s.dst] = v;  // later entry assigns may chain off this constant
-        if (s.dst >= rv::A0 && s.dst < rv::A0 + 8) continue;
-        if (hasClobber && isCallerSaved(s.dst)) continue;
+        if (s.dst >= arch.conv.retReg && s.dst < arch.conv.retReg + 8) continue;
+        if (hasClobber && isCallerSaved(s.dst, arch)) continue;
         cands.push_back({s.dst, v, i});
     }
     if (cands.empty()) return;
@@ -609,8 +609,8 @@ void propagateEntryConsts(Function& fn) {
             BasicBlock& b = fn.blocks[bi];
             const int start = static_cast<int>(bi) == entry ? c.stmtIdx + 1 : 0;
             for (int j = start; j < static_cast<int>(b.stmts.size()); ++j)
-                replaceStmtRegRead(b.stmts[j], c.reg, imm);
-            replaceTermRegRead(b.term, c.reg, imm);
+                replaceStmtRegRead(b.stmts[j], c.reg, imm, arch);
+            replaceTermRegRead(b.term, c.reg, imm, arch);
         }
     }
 }
@@ -628,7 +628,7 @@ void propagateEntryConsts(Function& fn) {
 
 // Unions `b` into sorted-unique `a`; false when the union would exceed
 // kMaxCallTargetSet — the caller then drops the register to unconstrained.
-bool mergeCallTargetSets(CallTargetSet& a, const CallTargetSet& b) {
+bool mergeCallTargetSets(CallTargetSet& a, const CallTargetSet& b, const ArchInfo& arch) {
     CallTargetSet out;
     out.reserve(a.size() + b.size());
     std::set_union(a.begin(), a.end(), b.begin(), b.end(),
@@ -644,14 +644,14 @@ bool mergeCallTargetSets(CallTargetSet& a, const CallTargetSet& b) {
 // with a multi-valued condition union both arms — a superset of the actual
 // outcomes, which is the safe direction for target collection.
 bool evalCallTargetSet(const ExprPtr& e, const CallTargetEnv& env,
-                       CallTargetSet& out) {
+                       CallTargetSet& out, const ArchInfo& arch) {
     if (!e) return false;
     switch (e->kind) {
         case Expr::Kind::Imm:
             out = {static_cast<Addr>(static_cast<uint32_t>(e->imm))};
             return true;
         case Expr::Kind::Reg: {
-            if (e->reg == rv::X0) {
+            if (e->reg == arch.conv.zeroReg) {
                 out = {0};
                 return true;
             }
@@ -673,7 +673,7 @@ bool evalCallTargetSet(const ExprPtr& e, const CallTargetEnv& env,
                 !evalCallTargetSet(e->selElse, env, elseSet))
                 return false;
             out = std::move(thenSet);
-            return mergeCallTargetSets(out, elseSet);
+            return mergeCallTargetSets(out, elseSet, arch);
         }
         default:
             break;
@@ -684,7 +684,7 @@ bool evalCallTargetSet(const ExprPtr& e, const CallTargetEnv& env,
     collectReads(e, reads);
     std::unordered_map<uint32_t, uint32_t> scalar;
     for (uint32_t r : reads) {
-        if (r == rv::X0) {
+        if (r == arch.conv.zeroReg) {
             scalar[r] = 0;
             continue;
         }
@@ -693,7 +693,7 @@ bool evalCallTargetSet(const ExprPtr& e, const CallTargetEnv& env,
         scalar[r] = static_cast<uint32_t>(it->second[0]);
     }
     uint32_t v;
-    if (!evalConst(e, scalar, v)) return false;
+    if (!evalConst(e, scalar, v, arch)) return false;
     out = {v};
     return true;
 }
@@ -703,7 +703,7 @@ bool evalCallTargetSet(const ExprPtr& e, const CallTargetEnv& env,
 // so it can never exceed m — giving an inclusive slot range with no
 // dominating range check required. Returns the mask when `e` has that
 // shape (exactly one Imm side, 0 <= m <= 1023).
-bool callTableMaskBound(const ExprPtr& e, int64_t& m) {
+bool callTableMaskBound(const ExprPtr& e, int64_t& m, const ArchInfo& arch) {
     if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::And)
         return false;
     const ExprPtr* immSide = nullptr;
@@ -729,20 +729,20 @@ bool callTableMaskBound(const ExprPtr& e, int64_t& m) {
 // would not over-approximate the runtime values.
 bool evalTableCallTargets(const ExprPtr& value, const CallTargetEnv& env,
                           const std::unordered_map<uint32_t, ExprPtr>& defs,
-                          const ElfFile& elf, CallTargetSet& out) {
+                          const ElfFile& elf, CallTargetSet& out, const ArchInfo& arch) {
     // Inline same-block register defs so load chains split across assigns
     // (`t = *(...); u = anchor + t`) and register indices classify.
     const ExprPtr resolved = resolveRegExprs(value, defs);
     TableDispatch td;
-    if (!classifyTableTarget(resolved, td)) return false;
+    if (!classifyTableTarget(resolved, td, arch)) return false;
 
     // Proven index candidates: prefer the env's exact value set (covers
     // constants and merged singletons); fall back to the mask range.
     CallTargetSet idxSet;
     int64_t mask = -1;
     const bool haveSet =
-        evalCallTargetSet(td.idx, env, idxSet) && !idxSet.empty();
-    const bool haveMask = !haveSet && callTableMaskBound(td.idx, mask);
+        evalCallTargetSet(td.idx, env, idxSet, arch) && !idxSet.empty();
+    const bool haveMask = !haveSet && callTableMaskBound(td.idx, mask, arch);
     if (!haveSet && !haveMask) return false;
 
     CallTargetSet targets;  // sorted unique

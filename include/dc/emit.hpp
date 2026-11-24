@@ -178,7 +178,8 @@ EmitDocument emitFunction(
     const FnRegNames* regNames = nullptr,
     const FnFrameSlots* frameSlots = nullptr,
     const FnSourceLocs* sourceLocs = nullptr,
-    const FnLineMarks* lineMarks = nullptr);
+    const FnLineMarks* lineMarks = nullptr,
+    const ArchInfo& arch = rv32Arch());
 EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, bool structure = true,
                         const TypeOverrides* typeOverrides = nullptr,
                         const StructOverrides* structOverrides = nullptr,
@@ -186,17 +187,19 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, b
                         const FnFrameSlots* frameSlots = nullptr,
                         const FnSourceLocs* sourceLocs = nullptr,
                         const FnLineMarks* lineMarks = nullptr,
-                        const ObjectAccessWidths* preFoldAccesses = nullptr);
+                        const ObjectAccessWidths* preFoldAccesses = nullptr,
+                        const ArchInfo& arch = rv32Arch());
 
 // Finalizes call-site argument counts (heuristic pass + known callee signatures)
 // and trims the lifted argument lists to match. Run before simplifyFunction so
 // dead-assignment elimination sees the final arities, and before any signature
 // is printed so prototypes and definitions agree.
-void prepareCalls(Function& fn, const ElfFile& elf);
+void prepareCalls(Function& fn, const ElfFile& elf,
+                 const ArchInfo& arch = rv32Arch());
 
 // Formatting helpers shared with the IR/CFG dumpers.
-std::string formatExpr(const ExprPtr& expr);
-std::string formatStmt(const Stmt& stmt);
+std::string formatExpr(const ExprPtr& expr, const ArchInfo& arch = rv32Arch());
+std::string formatStmt(const Stmt& stmt, const ArchInfo& arch = rv32Arch());
 
 // Maps an arbitrary identifier to a safe C identifier (keywords suffixed).
 std::string sanitizeName(std::string name);

@@ -5,33 +5,33 @@ namespace detail {
 
 
 // ---------------------------------------------------------------------------
-// Stack-frame recovery (M5)
+// Stack-frame recovery (M5, arch)
 // ---------------------------------------------------------------------------
 
 
 
-uint32_t slotReg(int offset) {
+uint32_t slotReg(int offset, const ArchInfo& arch) {
     return SLOT_REG_BASE + static_cast<uint32_t>(-offset);
 }
 
 // True when v is `sp + constant` (either operand order, and the `sp - c`
 // form that negative Add constants canonicalize to); yields the constant.
-bool spAdjustOf(const ExprPtr& v, int64_t& c) {
+bool spAdjustOf(const ExprPtr& v, int64_t& c, const ArchInfo& arch) {
     if (!v || v->kind != Expr::Kind::Bin) return false;
     if (v->binOp == BinOp::Sub &&
-        v->lhs && v->lhs->kind == Expr::Kind::Reg && v->lhs->reg == rv::SP &&
+        v->lhs && v->lhs->kind == Expr::Kind::Reg && v->lhs->reg == arch.conv.stackPointer &&
         v->rhs && v->rhs->kind == Expr::Kind::Imm &&
         v->rhs->imm != INT64_MIN) {
         c = -v->rhs->imm;
         return true;
     }
     if (v->binOp != BinOp::Add) return false;
-    if (v->lhs && v->lhs->kind == Expr::Kind::Reg && v->lhs->reg == rv::SP &&
+    if (v->lhs && v->lhs->kind == Expr::Kind::Reg && v->lhs->reg == arch.conv.stackPointer &&
         v->rhs && v->rhs->kind == Expr::Kind::Imm) {
         c = v->rhs->imm;
         return true;
     }
-    if (v->rhs && v->rhs->kind == Expr::Kind::Reg && v->rhs->reg == rv::SP &&
+    if (v->rhs && v->rhs->kind == Expr::Kind::Reg && v->rhs->reg == arch.conv.stackPointer &&
         v->lhs && v->lhs->kind == Expr::Kind::Imm) {
         c = v->lhs->imm;
         return true;
@@ -40,14 +40,14 @@ bool spAdjustOf(const ExprPtr& v, int64_t& c) {
 }
 
 // True when addr is sp-based; yields the offset relative to the entry sp.
-bool spOffsetOf(const ExprPtr& addr, int64_t delta, int64_t& offset) {
+bool spOffsetOf(const ExprPtr& addr, int64_t delta, int64_t& offset, const ArchInfo& arch) {
     if (!addr) return false;
-    if (addr->kind == Expr::Kind::Reg && addr->reg == rv::SP) {
+    if (addr->kind == Expr::Kind::Reg && addr->reg == arch.conv.stackPointer) {
         offset = delta;
         return true;
     }
     int64_t c;
-    if (spAdjustOf(addr, c)) {
+    if (spAdjustOf(addr, c, arch)) {
         offset = delta + c;
         return true;
     }
@@ -59,7 +59,7 @@ bool spOffsetOf(const ExprPtr& addr, int64_t delta, int64_t& offset) {
 // offset (fpOff + imm). Only single-level reg+imm shapes match — deeper
 // arithmetic stays on the raw deref form.
 bool fpOffsetOf(const ExprPtr& addr, uint32_t fpReg, int64_t fpOff,
-                int64_t& offset) {
+                int64_t& offset, const ArchInfo& arch) {
     if (!addr) return false;
     if (addr->kind == Expr::Kind::Reg && addr->reg == fpReg) {
         offset = fpOff;
@@ -95,7 +95,7 @@ bool fpOffsetOf(const ExprPtr& addr, uint32_t fpReg, int64_t fpOff,
 
 // Extract (case count, whether cond-true means in-range) from a bounds check
 // on `idx`. Handles unsigned comparisons and Eq/Ne-against-0 / LogNot wrappers.
-bool parseSwitchBound(const ExprPtr& cond, const ExprPtr& idx, int64_t& count, bool& trueInRange) {
+bool parseSwitchBound(const ExprPtr& cond, const ExprPtr& idx, int64_t& count, bool& trueInRange, const ArchInfo& arch) {
     if (!cond) return false;
     if (cond->kind == Expr::Kind::Un && cond->unOp == UnOp::LogNot) {
         if (!parseSwitchBound(cond->lhs, idx, count, trueInRange)) return false;
@@ -127,7 +127,7 @@ bool parseSwitchBound(const ExprPtr& cond, const ExprPtr& idx, int64_t& count, b
 // (`x - k`, `x + k`, `k + x`). Table slot i then corresponds to switch value
 // i - delta, so offset/ranged cases keep their original labels. Non-affine or
 // negative-coefficient forms keep idx as the value with delta 0.
-void splitSwitchIndex(const ExprPtr& idx, ExprPtr& value, int64_t& delta) {
+void splitSwitchIndex(const ExprPtr& idx, ExprPtr& value, int64_t& delta, const ArchInfo& arch) {
     value = idx;
     delta = 0;
     if (!idx || idx->kind != Expr::Kind::Bin) return;
@@ -159,19 +159,19 @@ void splitSwitchIndex(const ExprPtr& idx, ExprPtr& value, int64_t& delta) {
 // only winA[aBegin..end].
 bool switchIndexFresh(const ExprPtr& e, const std::vector<Stmt>& winA,
                       size_t aBegin, const std::vector<Stmt>* winB,
-                      size_t bBegin) {
+                      size_t bBegin, const ArchInfo& arch) {
     if (!e || !isPure(e)) return false;
     std::unordered_set<uint32_t> leaves;
     collectReads(e, leaves);
     if (leaves.empty()) return true;
-    const auto bad = [&leaves](const std::vector<Stmt>& w, size_t b) {
+    const auto bad = [&leaves, &arch](const std::vector<Stmt>& w, size_t b) {
         for (size_t i = b; i < w.size(); ++i) {
             const Stmt& s = w[i];
             if (s.kind == StmtKind::Assign && leaves.count(s.dst)) return true;
             if (s.kind != StmtKind::Call && s.kind != StmtKind::Syscall)
                 continue;
             for (uint32_t r : leaves)
-                if (isCallerSaved(r)) return true;
+                if (isCallerSaved(r, arch)) return true;
         }
         return false;
     };
@@ -190,7 +190,7 @@ bool switchIndexFresh(const ExprPtr& e, const std::vector<Stmt>& winA,
 
 // Matches `Imm base + idx*4` (either operand order; a Mul-by-4 is accepted
 // for hand-built IR even though makeBin canonicalizes it to <<2).
-bool matchTableAddr(const ExprPtr& addr, Addr& base, ExprPtr& idx) {
+bool matchTableAddr(const ExprPtr& addr, Addr& base, ExprPtr& idx, const ArchInfo& arch) {
     if (!addr || addr->kind != Expr::Kind::Bin || addr->binOp != BinOp::Add)
         return false;
     ExprPtr baseE, scaled;
@@ -229,7 +229,7 @@ bool matchTableAddr(const ExprPtr& addr, Addr& base, ExprPtr& idx) {
 // Classifies a resolved indirect-jump target: absolute table load
 // (`*(base + idx*4)`), PIC/offset table (`anchor + *(base + idx*4)`), or
 // neither (tableless affine dispatch is handled by tryAffineSwitch).
-bool classifyTableTarget(const ExprPtr& target, TableDispatch& td) {
+bool classifyTableTarget(const ExprPtr& target, TableDispatch& td, const ArchInfo& arch) {
     if (!target) return false;
     if (target->kind == Expr::Kind::Load) {
         if (target->width != 4 || target->fpSize) return false;
@@ -262,7 +262,7 @@ bool classifyTableTarget(const ExprPtr& target, TableDispatch& td) {
 // Comparison ops with the immediate moved to the right-hand side.
 // (Distinct from the path-facts helpers above: these also cover the
 // unsigned comparisons.)
-BinOp boundSwapCmp(BinOp op) {
+BinOp boundSwapCmp(BinOp op, const ArchInfo& arch) {
     switch (op) {
         case BinOp::Lt:  return BinOp::Gt;
         case BinOp::Le:  return BinOp::Ge;
@@ -277,7 +277,7 @@ BinOp boundSwapCmp(BinOp op) {
 }
 
 // Comparison that holds when the original condition is false.
-BinOp boundNegateCmp(BinOp op) {
+BinOp boundNegateCmp(BinOp op, const ArchInfo& arch) {
     switch (op) {
         case BinOp::Lt:  return BinOp::Ge;
         case BinOp::Le:  return BinOp::Gt;
@@ -297,7 +297,7 @@ BinOp boundNegateCmp(BinOp op) {
 // exact `expr == imm` equality; otherwise `op`/`imm` is an inclusive range
 // bound with the polarity of `cond == truth` already applied.
 
-bool isIntCompare(BinOp op) {
+bool isIntCompare(BinOp op, const ArchInfo& arch) {
     switch (op) {
         case BinOp::Lt: case BinOp::Le: case BinOp::Gt: case BinOp::Ge:
         case BinOp::LtU: case BinOp::LeU: case BinOp::GtU: case BinOp::GeU:
@@ -316,7 +316,7 @@ bool isIntCompare(BinOp op) {
 // either space. Returns false on any unsupported shape.
 bool collectBounds(const ExprPtr& cond, bool truth, const ExprPtr& idxRaw,
                    const ExprPtr& indexExpr, const ExprPtr& value,
-                   std::vector<RawBound>& out) {
+                   std::vector<RawBound>& out, const ArchInfo& arch) {
     if (!cond) return false;
     if (cond->kind == Expr::Kind::Un && cond->unOp == UnOp::LogNot)
         return collectBounds(cond->lhs, !truth, idxRaw, indexExpr, value, out);
@@ -342,9 +342,9 @@ bool collectBounds(const ExprPtr& cond, bool truth, const ExprPtr& idxRaw,
                 : cond->rhs;
         // cond == truth  <=>  inner == (op == Ne ? truth : !truth)
         return collectBounds(inner, op == BinOp::Ne ? truth : !truth,
-                             idxRaw, indexExpr, value, out);
+                             idxRaw, indexExpr, value, out, arch);
     }
-    if (!isIntCompare(op)) return false;
+    if (!isIntCompare(op, arch)) return false;
 
     // Normal form: expression on the left, immediate on the right.
     const ExprPtr* valSide = nullptr;
@@ -356,7 +356,7 @@ bool collectBounds(const ExprPtr& cond, bool truth, const ExprPtr& idxRaw,
     } else if (cond->lhs && cond->lhs->kind == Expr::Kind::Imm) {
         valSide = &cond->rhs;
         k = cond->lhs->imm;
-        cop = boundSwapCmp(op);
+        cop = boundSwapCmp(op, arch);
     } else {
         return false;
     }
@@ -381,7 +381,7 @@ bool collectBounds(const ExprPtr& cond, bool truth, const ExprPtr& idxRaw,
         out.push_back({space, BinOp::Eq, k, true});
         return true;
     }
-    if (!truth) cop = boundNegateCmp(cop);
+    if (!truth) cop = boundNegateCmp(cop, arch);
     out.push_back({space, cop, k, false});
     return true;
 }
@@ -392,7 +392,7 @@ bool collectBounds(const ExprPtr& cond, bool truth, const ExprPtr& idxRaw,
 // index can be non-contiguous once interpreted as uint32). Returns false
 // when the proven range cannot be represented.
 bool boundsToIndexRange(const std::vector<RawBound>& bounds, int64_t delta,
-                        int64_t& idxLo, int64_t& idxHi) {
+                        int64_t& idxLo, int64_t& idxHi, const ArchInfo& arch) {
     idxLo = 0;
     idxHi = 0xFFFFFFFFll;
     bool iSet = false;
@@ -472,7 +472,7 @@ bool boundsToIndexRange(const std::vector<RawBound>& bounds, int64_t delta,
 // Resolves `idxRaw` when it is a bare register: scans `order` (innermost
 // block first) for the last assign to that register and returns its value.
 ResolvedIndex resolveSwitchIndex(const ExprPtr& idxRaw,
-                               const std::vector<const std::vector<Stmt>*>& order) {
+                               const std::vector<const std::vector<Stmt>*>& order, const ArchInfo& arch) {
     ResolvedIndex r;
     r.expr = idxRaw;
     if (!idxRaw || idxRaw->kind != Expr::Kind::Reg) return r;
@@ -508,7 +508,7 @@ ResolvedIndex resolveSwitchIndex(const ExprPtr& idxRaw,
 // guard exists or the structure is ambiguous.
 bool collectGuardChain(Function& fn, BasicBlock& dispatch,
                        const std::unordered_map<Addr, int>& blockAt,
-                       std::vector<GuardStep>& guards, Addr& defaultAddr) {
+                       std::vector<GuardStep>& guards, Addr& defaultAddr, const ArchInfo& arch) {
     std::unordered_map<Addr, BasicBlock*> byStart;
     for (auto& b : fn.blocks) byStart[b.start] = &b;
 
@@ -605,12 +605,12 @@ bool collectGuardChain(Function& fn, BasicBlock& dispatch,
 
 
 // ---------------------------------------------------------------------------
-// Per-register type recovery (M7)
+// Per-register type recovery (M7, arch)
 // ---------------------------------------------------------------------------
 
 
 
-const char* scalarName(ScalarTy t) {
+const char* scalarName(ScalarTy t, const ArchInfo& arch) {
     switch (t) {
         case ScalarTy::I8: return "int8_t";
         case ScalarTy::U8: return "uint8_t";
@@ -624,7 +624,7 @@ const char* scalarName(ScalarTy t) {
 
 // What a definition's root expression contributes to the register's type.
 
-Cand classifyDef(const ExprPtr& v) {
+Cand classifyDef(const ExprPtr& v, const ArchInfo& arch) {
     Cand c;
     if (!v) return c;
     switch (v->kind) {
@@ -643,7 +643,7 @@ Cand classifyDef(const ExprPtr& v) {
             c.hasImm = true;
             return c;
         case Expr::Kind::Reg:
-            if (v->reg != rv::X0) {
+            if (v->reg != arch.conv.zeroReg) {
                 c.kind = CandKind::Copy;
                 c.copySrc = v->reg;
             } else {
@@ -666,7 +666,7 @@ Cand classifyDef(const ExprPtr& v) {
 
 // Interprocedural return types arrive as emitter type names; only the scalar
 // kinds participate (pointer returns collapse to int32_t at emission anyway).
-ScalarTy scalarTyFromName(const std::string& name) {
+ScalarTy scalarTyFromName(const std::string& name, const ArchInfo& arch) {
     if (name == "int8_t") return ScalarTy::I8;
     if (name == "uint8_t") return ScalarTy::U8;
     if (name == "int16_t") return ScalarTy::I16;
@@ -675,7 +675,7 @@ ScalarTy scalarTyFromName(const std::string& name) {
     return ScalarTy::I32;
 }
 
-Cand scalarTyToCand(ScalarTy s) {
+Cand scalarTyToCand(ScalarTy s, const ArchInfo& arch) {
     Cand c;
     if (s == ScalarTy::I8 || s == ScalarTy::U8 || s == ScalarTy::I16 ||
         s == ScalarTy::U16) {
@@ -687,7 +687,7 @@ Cand scalarTyToCand(ScalarTy s) {
     return c;
 }
 
-bool immFits(ScalarTy t, int64_t v) {
+bool immFits(ScalarTy t, int64_t v, const ArchInfo& arch) {
     switch (t) {
         case ScalarTy::I8: return v >= -128 && v <= 127;
         case ScalarTy::U8: return v >= 0 && v <= 255;
@@ -708,11 +708,11 @@ bool immFits(ScalarTy t, int64_t v) {
 
 void scanExprUses(const ExprPtr& e, bool signedCtx,
                   std::unordered_map<uint32_t, UseInfo>& uses,
-                  bool unsignedCtx, bool signedCastCtx) {
+                  bool unsignedCtx, bool signedCastCtx, const ArchInfo& arch) {
     if (!e) return;
     switch (e->kind) {
         case Expr::Kind::Reg:
-            if (e->reg == rv::X0) return;
+            if (e->reg == arch.conv.zeroReg) return;
             {
                 UseInfo& u = uses[e->reg];
                 u.other = true;
@@ -810,14 +810,14 @@ void scanExprUses(const ExprPtr& e, bool signedCtx,
 // only renders these shapes as byte arithmetic on a char* base.
 bool scanAddrExpr(const ExprPtr& e, std::vector<uint32_t>& bases,
                   std::unordered_map<uint32_t, UseInfo>& uses, int width,
-                  int depth) {
+                  int depth, const ArchInfo& arch) {
     if (!e || depth > 16) {
         scanExprUses(e, false, uses);
         return false;
     }
     switch (e->kind) {
         case Expr::Kind::Reg:
-            if (e->reg != rv::X0) bases.push_back(e->reg);
+            if (e->reg != arch.conv.zeroReg) bases.push_back(e->reg);
             return true;
         case Expr::Kind::Imm:
             return true;
@@ -832,9 +832,9 @@ bool scanAddrExpr(const ExprPtr& e, std::vector<uint32_t>& bases,
                 // element arithmetic, so `p + q` stays unclean there.
                 const bool lReg = width == 1 && e->lhs &&
                                   e->lhs->kind == Expr::Kind::Reg &&
-                                  e->lhs->reg != rv::X0;
+                                  e->lhs->reg != arch.conv.zeroReg;
                 const bool rReg = e->rhs && e->rhs->kind == Expr::Kind::Reg &&
-                                  e->rhs->reg != rv::X0;
+                                  e->rhs->reg != arch.conv.zeroReg;
                 if (lReg && rReg) {
                     bases.push_back(e->lhs->reg);
                     scanExprUses(e->rhs, false, uses);
@@ -868,7 +868,7 @@ bool scanAddrExpr(const ExprPtr& e, std::vector<uint32_t>& bases,
 }
 
 void scanAddrRoot(const ExprPtr& e, std::unordered_map<uint32_t, UseInfo>& uses,
-                  int width) {
+                  int width, const ArchInfo& arch) {
     std::vector<uint32_t> bases;
     const bool clean = scanAddrExpr(e, bases, uses, width);
     // Exactly one base-register occurrence makes a clean pointer offset;
@@ -884,13 +884,13 @@ void scanAddrRoot(const ExprPtr& e, std::unordered_map<uint32_t, UseInfo>& uses,
     }
 }
 
-void scanStmtUses(const Stmt& stmt, std::unordered_map<uint32_t, UseInfo>& uses) {
+void scanStmtUses(const Stmt& stmt, std::unordered_map<uint32_t, UseInfo>& uses, const ArchInfo& arch) {
     switch (stmt.kind) {
         case StmtKind::Assign:
             scanExprUses(stmt.value, false, uses);
             break;
         case StmtKind::Store:
-            scanAddrRoot(stmt.addr, uses, static_cast<int>(stmt.width));
+            scanAddrRoot(stmt.addr, uses, static_cast<int>(stmt.width), arch);
             scanExprUses(stmt.value, false, uses);
             break;
         case StmtKind::Call:
@@ -913,7 +913,7 @@ void scanStmtUses(const Stmt& stmt, std::unordered_map<uint32_t, UseInfo>& uses)
 // read of B under B|Eq; joins keep a state only when every predecessor agrees
 // (Eq absorbs into the concrete state since it satisfies both reads).
 
-PairState pairMeet(PairState x, PairState y) {
+PairState pairMeet(PairState x, PairState y, const ArchInfo& arch) {
     if (x == y) return x;
     if (x == PairState::Unk || y == PairState::Unk) return PairState::Unk;
     if (x == PairState::Eq) return y;
@@ -921,7 +921,7 @@ PairState pairMeet(PairState x, PairState y) {
     return PairState::Unk;  // A vs B: the cell cannot hold both values
 }
 
-bool pseudoPairMergeSafe(const Function& fn, uint32_t A, uint32_t B) {
+bool pseudoPairMergeSafe(const Function& fn, uint32_t A, uint32_t B, const ArchInfo& arch) {
     const int n = static_cast<int>(fn.blocks.size());
     if (n == 0) return false;
     std::vector<std::vector<int>> pred(n);
@@ -949,7 +949,7 @@ bool pseudoPairMergeSafe(const Function& fn, uint32_t A, uint32_t B) {
     auto blockIn = [&](int b, const std::vector<PairState>& out) {
         if (pred[b].empty()) return PairState::Unk;
         PairState m = PairState::Eq;
-        for (int p : pred[b]) m = pairMeet(m, out[p]);
+        for (int p : pred[b]) m = pairMeet(m, out[p], arch);
         return m;
     };
 
@@ -1013,7 +1013,7 @@ bool pseudoPairMergeSafe(const Function& fn, uint32_t A, uint32_t B) {
 // stay symbolic: byte accesses usually index strings or packed fields where
 // `*(uint8_t *)(&name)` is more informative than a bare number.
 ExprPtr foldConstDataLoad(const ExprPtr& e, const ElfFile& elf, int depth,
-                          ObjectAccessWidths* widths) {
+                          ObjectAccessWidths* widths, const ArchInfo& arch) {
     if (!e || depth > 16) return e;
     switch (e->kind) {
         case Expr::Kind::Bin:

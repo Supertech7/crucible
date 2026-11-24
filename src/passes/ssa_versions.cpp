@@ -5,7 +5,7 @@ using namespace detail;
 
 
 void splitRegVersions(Function& fn, const std::unordered_set<uint32_t>& blocked,
-                      bool fpReturn) {
+                      bool fpReturn, const ArchInfo& arch) {
     if (blocked.empty()) return;
     // Indirect jumps keep predecessor-less blocks (unrecovered jump-table
     // arms) that constructSsa never visits: they would stay on architectural
@@ -34,7 +34,7 @@ void splitRegVersions(Function& fn, const std::unordered_set<uint32_t>& blocked,
     }
     if (already) return;
 
-    const SsaForm ssa = constructSsa(fn);
+    const SsaForm ssa = constructSsa(fn, arch);
     const int n = static_cast<int>(fn.blocks.size());
 
     // Versions pinned to their architectural register: any version read
@@ -65,7 +65,7 @@ void splitRegVersions(Function& fn, const std::unordered_set<uint32_t>& blocked,
                     if (j >= static_cast<int>(s.args.size()) || !s.args[j]) {
                         const auto it = ssa.readVersion.find(
                             std::make_tuple(b, static_cast<int>(i),
-                                            rv::A0 + static_cast<uint32_t>(j)));
+                                            arch.conv.intArgRegAt(j)));
                         if (it != ssa.readVersion.end()) pinned.insert(it->second);
                     }
                 }
@@ -75,12 +75,12 @@ void splitRegVersions(Function& fn, const std::unordered_set<uint32_t>& blocked,
                 for (int j = 0; j < fcount; ++j) {
                     const auto it = ssa.readVersion.find(
                         std::make_tuple(b, static_cast<int>(i),
-                                        rv::fpArgRegAt(static_cast<uint32_t>(j))));
+                                        arch.conv.fpArgRegAt(static_cast<uint32_t>(j))));
                     if (it != ssa.readVersion.end()) pinned.insert(it->second);
                 }
             } else if (s.kind == StmtKind::Syscall) {
                 // ecall/ebreak implicitly read a0..a7 (collectStmtReadsAll).
-                for (uint32_t r = rv::A0; r <= rv::A7; ++r) {
+                for (uint32_t r : arch.conv.intArgRegs) {
                     const auto it = ssa.readVersion.find(
                         std::make_tuple(b, static_cast<int>(i), r));
                     if (it != ssa.readVersion.end()) pinned.insert(it->second);
@@ -92,12 +92,12 @@ void splitRegVersions(Function& fn, const std::unordered_set<uint32_t>& blocked,
             bareReturns.push_back(b);
         } else if (blk.term.kind == TermKind::TailCall && blk.term.tailArgs.empty()) {
             const int count = blk.term.argCount >= 0 ? std::min(blk.term.argCount, 8) : 8;
-            for (int j = 0; j < count; ++j) implicit.insert(rv::A0 + static_cast<uint32_t>(j));
+            for (int j = 0; j < count; ++j) implicit.insert(arch.conv.intArgRegAt(j));
         } else if (blk.term.kind == TermKind::CondJump &&
                    (!blockStarts.count(blk.term.target) ||
                     !blockStarts.count(blk.term.fallthrough))) {
             const int count = blk.term.argCount >= 0 ? std::min(blk.term.argCount, 8) : 8;
-            for (int j = 0; j < count; ++j) implicit.insert(rv::A0 + static_cast<uint32_t>(j));
+            for (int j = 0; j < count; ++j) implicit.insert(arch.conv.intArgRegAt(j));
         }
         // FP tail-call argument slots are implicit reads even when the
         // integer args were folded into tailArgs expressions.
@@ -108,7 +108,7 @@ void splitRegVersions(Function& fn, const std::unordered_set<uint32_t>& blocked,
             const int fcount = blk.term.fpArgCount >= 0
                 ? std::min(blk.term.fpArgCount, 8) : 0;
             for (int j = 0; j < fcount; ++j)
-                implicit.insert(rv::fpArgRegAt(static_cast<uint32_t>(j)));
+                implicit.insert(arch.conv.fpArgRegAt(static_cast<uint32_t>(j)));
         }
         const int termIdx = static_cast<int>(blk.stmts.size());
         for (uint32_t r : implicit) {
@@ -253,16 +253,16 @@ void splitRegVersions(Function& fn, const std::unordered_set<uint32_t>& blocked,
         if (ni == vname.end() || ni->second == r) continue;
         const ExprPtr repl = Expr::makeReg(ni->second);
         if (i == static_cast<int>(fn.blocks[b].stmts.size()))
-            replaceTermRegRead(fn.blocks[b].term, r, repl);
+            replaceTermRegRead(fn.blocks[b].term, r, repl, arch);
         else if (i >= 0 && i < static_cast<int>(fn.blocks[b].stmts.size()))
-            replaceStmtRegRead(fn.blocks[b].stmts[static_cast<size_t>(i)], r, repl);
+            replaceStmtRegRead(fn.blocks[b].stmts[static_cast<size_t>(i)], r, repl, arch);
     }
     // Materialize implicit `return` reads now that versions are resolved:
     // a bare Return's result-register version may live in a pseudo-register,
     // so the read becomes an explicit retVal — `return <pseudo>` observes
     // the same value the physical register would have held. FP returns read
     // fa0; everything else reads a0.
-    const uint32_t retReg = fpReturn ? rv::FA0 : rv::A0;
+    const uint32_t retReg = fpReturn ? arch.conv.fpRetReg : arch.conv.retReg;
     for (int b : bareReturns) {
         const int termIdx = static_cast<int>(fn.blocks[b].stmts.size());
         const auto it = ssa.readVersion.find(std::make_tuple(b, termIdx, retReg));
@@ -344,7 +344,7 @@ void coalescePseudoRegs(
     Function& fn,
     const std::unordered_map<Addr, std::string>* callReturns,
     const std::unordered_map<Addr,
-        std::unordered_map<uint32_t, std::string>>* callParams) {
+        std::unordered_map<uint32_t, std::string>>* callParams, const ArchInfo& arch) {
     const int n = static_cast<int>(fn.blocks.size());
     if (n == 0) return;
 
@@ -521,10 +521,10 @@ void coalescePseudoRegs(
             const ExprPtr repl = Expr::makeReg(canon);
             for (auto& b : fn.blocks) {
                 for (auto& s : b.stmts) {
-                    replaceStmtRegRead(s, m, repl);
+                    replaceStmtRegRead(s, m, repl, arch);
                     if (s.kind == StmtKind::Assign && s.dst == m) s.dst = canon;
                 }
-                replaceTermRegRead(b.term, m, repl);
+                replaceTermRegRead(b.term, m, repl, arch);
             }
         }
         // Merged phi copies collapse to `r = r`; drop them.
@@ -584,16 +584,16 @@ void coalescePseudoRegs(
             std::sort(mem.begin(), mem.end());
             for (size_t i = 0; i < mem.size() && !progress; ++i)
                 for (size_t j = i + 1; j < mem.size() && !progress; ++j) {
-                    if (!pseudoPairMergeSafe(fn, mem[i], mem[j])) continue;
+                    if (!pseudoPairMergeSafe(fn, mem[i], mem[j], arch)) continue;
                     const uint32_t canon = mem[i], drop = mem[j];
                     const ExprPtr repl = Expr::makeReg(canon);
                     for (auto& b : fn.blocks) {
                         for (auto& s : b.stmts) {
-                            replaceStmtRegRead(s, drop, repl);
+                            replaceStmtRegRead(s, drop, repl, arch);
                             if (s.kind == StmtKind::Assign && s.dst == drop)
                                 s.dst = canon;
                         }
-                        replaceTermRegRead(b.term, drop, repl);
+                        replaceTermRegRead(b.term, drop, repl, arch);
                     }
                     progress = true;
                 }

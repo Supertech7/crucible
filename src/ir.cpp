@@ -1323,30 +1323,35 @@ void collectStmtReads(const Stmt& stmt, std::unordered_set<uint32_t>& reads) {
     }
 }
 
-void collectStmtReadsAll(const Stmt& stmt, std::unordered_set<uint32_t>& reads) {
+void collectStmtReadsAll(const Stmt& stmt, std::unordered_set<uint32_t>& reads,
+                         const ArchInfo& arch) {
     collectStmtReads(stmt, reads);
+    const CallingConv& conv = arch.conv;
     switch (stmt.kind) {
         case StmtKind::Syscall:
-            // Only real traps (ecall=0/ebreak=1) consume a0..a7; the
-            // privileged pseudo-syscalls (mret/sret/uret/wfi/sfence/fence.i)
-            // neither read nor write the integer registers.
+            // Only real traps (ecall=0/ebreak=1) consume the integer
+            // argument registers; the privileged pseudo-syscalls
+            // (mret/sret/uret/wfi/sfence/fence.i) neither read nor write
+            // the integer registers.
             if (stmt.syscallNum <= 1)
-                for (uint32_t r = rv::A0; r <= rv::A7; ++r) reads.insert(r);
+                for (uint32_t r : conv.intArgRegs) reads.insert(r);
             break;
         case StmtKind::Call: {
             // Slots the args vector does not cover — argCount tail slots
             // and null arg exprs — still read their ABI register.
-            const int count = stmt.argCount >= 0 ? std::min(stmt.argCount, 8)
-                                                : static_cast<int>(stmt.args.size());
+            const int count = stmt.argCount >= 0
+                ? std::min(stmt.argCount, static_cast<int>(conv.intArgRegs.size()))
+                : static_cast<int>(stmt.args.size());
             for (int j = 0; j < count; ++j) {
                 if (j >= static_cast<int>(stmt.args.size()) || !stmt.args[j])
-                    reads.insert(rv::A0 + static_cast<uint32_t>(j));
+                    reads.insert(conv.intArgRegAt(j));
             }
             // FP argument slots fa0..fa{fpArgCount-1} are implicit reads too.
             const int fcount = stmt.fpArgCount >= 0
-                ? std::min(stmt.fpArgCount, static_cast<int>(rv::FP_ARG_COUNT)) : 0;
+                ? std::min(stmt.fpArgCount, static_cast<int>(conv.fpArgRegs.size()))
+                : 0;
             for (int j = 0; j < fcount; ++j)
-                reads.insert(rv::fpArgRegAt(static_cast<uint32_t>(j)));
+                reads.insert(conv.fpArgRegAt(j));
             break;
         }
         default:
@@ -1354,24 +1359,24 @@ void collectStmtReadsAll(const Stmt& stmt, std::unordered_set<uint32_t>& reads) 
     }
 }
 
-void collectStmtDefs(const Stmt& stmt, std::unordered_set<uint32_t>& defs) {
+void collectStmtDefs(const Stmt& stmt, std::unordered_set<uint32_t>& defs,
+                     const ArchInfo& arch) {
+    const CallingConv& conv = arch.conv;
     switch (stmt.kind) {
         case StmtKind::Assign:
-            if (stmt.dst != rv::X0) defs.insert(stmt.dst);
+            if (stmt.dst != conv.zeroReg) defs.insert(stmt.dst);
             break;
         case StmtKind::Call:
-            for (uint32_t r = 1; r < 32; ++r)
-                if (isCallerSaved(r)) defs.insert(r);
-            for (uint32_t r = rv::F0; r <= rv::F31; ++r)
-                if (isCallerSaved(r)) defs.insert(r);
+            for (const RegisterInfo& e : arch.regs.entries)
+                if (conv.isCallerSaved(e.id)) defs.insert(e.id);
             break;
         case StmtKind::Syscall:
             // Only ecall/ebreak clobber the integer ABI; privileged
-            // pseudo-syscalls preserve every register.
+            // pseudo-syscalls preserve every register. Defs = argument
+            // registers U scratch registers (a0..a7 + t0..t6 on RV32).
             if (stmt.syscallNum <= 1) {
-                for (uint32_t r = rv::A0; r <= rv::A7; ++r) defs.insert(r);
-                for (uint32_t r = rv::T0; r <= rv::T2; ++r) defs.insert(r);
-                for (uint32_t r = rv::T3; r <= rv::T6; ++r) defs.insert(r);
+                for (uint32_t r : conv.intArgRegs) defs.insert(r);
+                for (uint32_t r : conv.scratchRegs) defs.insert(r);
             }
             break;
         case StmtKind::Store:
@@ -1380,35 +1385,44 @@ void collectStmtDefs(const Stmt& stmt, std::unordered_set<uint32_t>& defs) {
 }
 
 void collectTermReadsAll(const Terminator& term, std::unordered_set<uint32_t>& reads,
-                         bool condJumpLeavesFunction) {
+                         bool condJumpLeavesFunction, const ArchInfo& arch) {
+    const CallingConv& conv = arch.conv;
     collectReads(term.cond, reads);
     collectReads(term.targetExpr, reads);
     collectReads(term.retVal, reads);
     collectReads(term.switchIndex, reads);
     for (const auto& a : term.tailArgs) collectReads(a, reads);
     if (term.kind == TermKind::Return && !term.retVal) {
-        // Integer returns read a0; FP returns (float/double) read fa0.
-        // Report both — callers stay conservative without callee info.
-        reads.insert(rv::A0);
-        reads.insert(rv::FA0);
+        // Integer returns read retReg; FP returns read fpRetReg. Report
+        // both — callers stay conservative without callee info.
+        reads.insert(conv.retReg);
+        reads.insert(conv.fpRetReg);
     } else if (term.kind == TermKind::TailCall) {
         if (term.tailArgs.empty()) {
-            const int count = term.argCount >= 0 ? std::min(term.argCount, 8) : 8;
-            for (int j = 0; j < count; ++j) reads.insert(rv::A0 + static_cast<uint32_t>(j));
+            const int count = term.argCount >= 0
+                ? std::min(term.argCount, static_cast<int>(conv.intArgRegs.size()))
+                : static_cast<int>(conv.intArgRegs.size());
+            for (int j = 0; j < count; ++j)
+                reads.insert(conv.intArgRegAt(j));
         }
         // FP arguments arrive in fa0..fa{fpArgCount-1} regardless of whether
         // the integer args were folded into tailArgs expressions.
         const int fcount = term.fpArgCount >= 0
-            ? std::min(term.fpArgCount, static_cast<int>(rv::FP_ARG_COUNT)) : 0;
+            ? std::min(term.fpArgCount, static_cast<int>(conv.fpArgRegs.size()))
+            : 0;
         for (int j = 0; j < fcount; ++j)
-            reads.insert(rv::fpArgRegAt(static_cast<uint32_t>(j)));
+            reads.insert(conv.fpArgRegAt(j));
     } else if (term.kind == TermKind::CondJump && condJumpLeavesFunction) {
-        const int count = term.argCount >= 0 ? std::min(term.argCount, 8) : 8;
-        for (int j = 0; j < count; ++j) reads.insert(rv::A0 + static_cast<uint32_t>(j));
+        const int count = term.argCount >= 0
+            ? std::min(term.argCount, static_cast<int>(conv.intArgRegs.size()))
+            : static_cast<int>(conv.intArgRegs.size());
+        for (int j = 0; j < count; ++j)
+            reads.insert(conv.intArgRegAt(j));
         const int fcount = term.fpArgCount >= 0
-            ? std::min(term.fpArgCount, static_cast<int>(rv::FP_ARG_COUNT)) : 0;
+            ? std::min(term.fpArgCount, static_cast<int>(conv.fpArgRegs.size()))
+            : 0;
         for (int j = 0; j < fcount; ++j)
-            reads.insert(rv::fpArgRegAt(static_cast<uint32_t>(j)));
+            reads.insert(conv.fpArgRegAt(j));
     }
 }
 
@@ -1560,24 +1574,10 @@ bool isUnsignedComparison(BinOp op) {
     }
 }
 
-std::string regName(uint32_t reg) {
-    static const char* names[32] = {
-        "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2",
-        "s0",   "s1", "a0", "a1", "a2", "a3", "a4", "a5",
-        "a6",   "a7", "s2", "s3", "s4", "s5", "s6", "s7",
-        "s8",   "s9", "s10", "s11", "t3", "t4", "t5", "t6",
-    };
-    if (reg < 32) return names[reg];
-    // FP registers f0..f31: ABI names per the psABI —
-    // f0-f7=ft0-7, f8-f9=fs0-1, f10-f17=fa0-7, f18-f27=fs2-11, f28-f31=ft8-11.
-    if (rv::isFpReg(reg)) {
-        const uint32_t i = rv::fpRegIndex(reg);
-        if (i < 8) return "ft" + std::to_string(i);
-        if (i < 10) return "fs" + std::to_string(i - 8);
-        if (i < 18) return "fa" + std::to_string(i - 10);
-        if (i < 28) return "fs" + std::to_string(i - 16);
-        return "ft" + std::to_string(i - 20);
-    }
+std::string regName(uint32_t reg, const ArchInfo& arch) {
+    // Architectural registers print their ABI name from the descriptor
+    // (RV32: x0..t6 then f0..f31 with psABI spellings).
+    if (const RegisterInfo* info = arch.regs.find(reg)) return info->name;
     // Frame-slot pseudo-registers (see recoverFrame): 0x100 + byte depth.
     if (reg >= 0x100 && reg <= 0x100 + 1024) return "local_" + std::to_string(reg - 0x100);
     // CSE temporaries (see eliminateCommonSubexprs): 0x1000 + index.
@@ -1586,7 +1586,7 @@ std::string regName(uint32_t reg) {
     // 0x2000 + (seq << 6) + orig reg, printed as "<arch>_<seq>".
     if (reg >= 0x2000) {
         const uint32_t d = reg - 0x2000;
-        return regName(d & 63) + "_" + std::to_string(d >> 6);
+        return regName(d & 63, arch) + "_" + std::to_string(d >> 6);
     }
     return "tmp" + std::to_string(reg);
 }
@@ -1615,38 +1615,20 @@ std::string csrName(uint32_t csr) {
     return buf;
 }
 
-bool isCallerSaved(uint32_t reg) {
-    if (reg == rv::RA) return true;
-    if (reg >= rv::T0 && reg <= rv::T2) return true;
-    if (reg >= rv::A0 && reg <= rv::A7) return true;
-    if (reg >= rv::T3 && reg <= rv::T6) return true;
-    // FP temporaries and argument registers are caller-saved; fs0-fs11
-    // (f8-f9, f18-f27) are callee-saved.
-    if (rv::isFpReg(reg)) {
-        const uint32_t i = rv::fpRegIndex(reg);
-        return !(i >= 8 && i < 10) && !(i >= 18 && i < 28);
-    }
-    return false;
+bool isCallerSaved(uint32_t reg, const ArchInfo& arch) {
+    return arch.conv.isCallerSaved(reg);
 }
 
-bool isCalleeSaved(uint32_t reg) {
-    if (reg == rv::SP || reg == rv::S0 || reg == rv::S1) return true;
-    if (reg >= rv::S2 && reg <= rv::S11) return true;
-    if (rv::isFpReg(reg)) {
-        const uint32_t i = rv::fpRegIndex(reg);
-        return (i >= 8 && i < 10) || (i >= 18 && i < 28);
-    }
-    return false;
+bool isCalleeSaved(uint32_t reg, const ArchInfo& arch) {
+    return arch.conv.isCalleeSaved(reg);
 }
 
-bool isArgReg(uint32_t reg) {
-    return reg >= rv::A0 && reg <= rv::A7;
+bool isArgReg(uint32_t reg, const ArchInfo& arch) {
+    return arch.conv.isArgReg(reg);
 }
 
-bool argRegIndex(uint32_t reg, int& index) {
-    if (!isArgReg(reg)) return false;
-    index = static_cast<int>(reg - rv::A0);
-    return true;
+bool argRegIndex(uint32_t reg, int& index, const ArchInfo& arch) {
+    return arch.conv.argRegIndex(reg, index);
 }
 
 Stmt Stmt::makeAssign(uint32_t dst, ExprPtr value) {

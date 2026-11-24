@@ -12,7 +12,7 @@ namespace detail {
 // addresses are not descended into: their shape feeds the address printer
 // (a1[i], &name, byte arithmetic), so occurrences there must not be
 // rewritten — and are never counted either (see cseCollect/cseCount).
-ExprPtr cseReplace(const ExprPtr& e, const ExprPtr& target, uint32_t temp, int depth) {
+ExprPtr cseReplace(const ExprPtr& e, const ExprPtr& target, uint32_t temp, int depth, const ArchInfo& arch) {
     if (!e || depth > 16) return e;
     if (sameExpr(e, target)) return Expr::makeReg(temp);
     switch (e->kind) {
@@ -41,7 +41,7 @@ ExprPtr cseReplace(const ExprPtr& e, const ExprPtr& target, uint32_t temp, int d
 // Counts occurrences of `target` in `e`, again skipping load addresses.
 // A match cannot contain another match (a tree is never equal to a proper
 // subterm), so matched nodes need no descent.
-int cseCount(const ExprPtr& e, const ExprPtr& target, int depth) {
+int cseCount(const ExprPtr& e, const ExprPtr& target, int depth, const ArchInfo& arch) {
     if (!e || depth > 16) return 0;
     if (sameExpr(e, target)) return 1;
     switch (e->kind) {
@@ -61,7 +61,7 @@ int cseCount(const ExprPtr& e, const ExprPtr& target, int depth) {
 // Collects every pure subtree worth extracting (cost >= CSE_MIN_COST),
 // descending through impure parents so e.g. `load + (a+b)` still yields
 // `(a+b)` but never anything inside a load address.
-void cseCollect(const ExprPtr& e, std::vector<ExprPtr>& out, int depth) {
+void cseCollect(const ExprPtr& e, std::vector<ExprPtr>& out, int depth, const ArchInfo& arch) {
     if (!e || depth > 16) return;
     if (e->kind == Expr::Kind::Load) return;
     // FP-valued exprs are never candidates: CSE temps are pseudo-regs that
@@ -93,7 +93,7 @@ void cseCollect(const ExprPtr& e, std::vector<ExprPtr>& out, int depth) {
 // positions into temporaries defined just before it. Largest candidates
 // win each round; every extraction strictly shrinks the forest, so the
 // loop terminates (CSE_MAX_ROUNDS is only a safety bound).
-void cseForest(std::vector<ExprPtr>& forest, std::vector<Stmt>& temps, uint32_t& nextTemp) {
+void cseForest(std::vector<ExprPtr>& forest, std::vector<Stmt>& temps, uint32_t& nextTemp, const ArchInfo& arch) {
     for (int round = 0; round < CSE_MAX_ROUNDS; ++round) {
         std::vector<ExprPtr> nodes;
         for (const auto& e : forest) cseCollect(e, nodes);
@@ -132,7 +132,7 @@ void cseForest(std::vector<ExprPtr>& forest, std::vector<Stmt>& temps, uint32_t&
 // every predecessor agrees on the same bound register.
 
 
-void xcseCollectForests(const Function& fn, std::vector<ExprPtr>& nodes) {
+void xcseCollectForests(const Function& fn, std::vector<ExprPtr>& nodes, const ArchInfo& arch) {
     for (const auto& block : fn.blocks) {
         for (const auto& stmt : block.stmts) {
             switch (stmt.kind) {
@@ -155,9 +155,9 @@ void xcseCollectForests(const Function& fn, std::vector<ExprPtr>& nodes) {
 }
 
 // Unique candidates occurring at least twice function-wide, best first.
-std::vector<ExprPtr> xcseCandidates(const Function& fn) {
+std::vector<ExprPtr> xcseCandidates(const Function& fn, const ArchInfo& arch) {
     std::vector<ExprPtr> nodes;
-    xcseCollectForests(fn, nodes);
+    xcseCollectForests(fn, nodes, arch);
     std::vector<ExprPtr> uniq;
     std::vector<int> counts;
     for (const auto& e : nodes) {
@@ -187,7 +187,7 @@ std::vector<ExprPtr> xcseCandidates(const Function& fn) {
 
 
 void xcseKillReg(XcseAvail& avail, const std::vector<std::unordered_set<uint32_t>>& reads,
-                 uint32_t reg) {
+                 uint32_t reg, const ArchInfo& arch) {
     for (size_t i = 0; i < avail.size(); ++i) {
         if (avail[i] < 0) continue;
         if (static_cast<uint32_t>(avail[i]) == reg || reads[i].count(reg)) avail[i] = -1;
@@ -195,11 +195,11 @@ void xcseKillReg(XcseAvail& avail, const std::vector<std::unordered_set<uint32_t
 }
 
 void xcseKillClobbered(XcseAvail& avail,
-                       const std::vector<std::unordered_set<uint32_t>>& reads) {
-    for (uint32_t r = 0; r < 32; ++r)
-        if (isCallerSaved(r)) xcseKillReg(avail, reads, r);
-    for (uint32_t r = rv::F0; r <= rv::F31; ++r)
-        if (isCallerSaved(r)) xcseKillReg(avail, reads, r);
+                       const std::vector<std::unordered_set<uint32_t>>& reads, const ArchInfo& arch) {
+    for (uint32_t r : arch.regs.intIds())
+        if (isCallerSaved(r, arch)) xcseKillReg(avail, reads, r, arch);
+    for (uint32_t r : arch.regs.fpIds())
+        if (isCallerSaved(r, arch)) xcseKillReg(avail, reads, r, arch);
 }
 
 // Updates availability for one statement. `matchValue` is the statement's
@@ -207,13 +207,13 @@ void xcseKillClobbered(XcseAvail& avail,
 // when the emitted value was rewritten to the already-available register.
 void xcseStep(const Stmt& stmt, const ExprPtr& matchValue, XcseAvail& avail,
               const std::vector<ExprPtr>& cand,
-              const std::vector<std::unordered_set<uint32_t>>& reads) {
+              const std::vector<std::unordered_set<uint32_t>>& reads, const ArchInfo& arch) {
     switch (stmt.kind) {
         case StmtKind::Assign: {
-            if (stmt.dst != rv::X0) xcseKillReg(avail, reads, stmt.dst);
+            if (stmt.dst != arch.conv.zeroReg) xcseKillReg(avail, reads, stmt.dst, arch);
             if (matchValue) {
                 for (size_t i = 0; i < cand.size(); ++i) {
-                    if (stmt.dst != rv::X0 && sameExpr(matchValue, cand[i]) &&
+                    if (stmt.dst != arch.conv.zeroReg && sameExpr(matchValue, cand[i]) &&
                         !exprReadsReg(matchValue, stmt.dst)) {
                         avail[i] = static_cast<int32_t>(stmt.dst);
                         break;
@@ -223,12 +223,12 @@ void xcseStep(const Stmt& stmt, const ExprPtr& matchValue, XcseAvail& avail,
             break;
         }
         case StmtKind::Call:
-            xcseKillClobbered(avail, reads);
+            xcseKillClobbered(avail, reads, arch);
             break;
         case StmtKind::Syscall:
             // Match the clobber set used by type inference: a0-a7, t0-t6.
-            for (uint32_t r = rv::A0; r <= rv::A7; ++r) xcseKillReg(avail, reads, r);
-            for (uint32_t r = rv::T0; r <= rv::T6; ++r) xcseKillReg(avail, reads, r);
+            for (uint32_t r : arch.conv.intArgRegs) xcseKillReg(avail, reads, r, arch);
+            for (uint32_t r : arch.conv.scratchRegs) xcseKillReg(avail, reads, r, arch);
             break;
         default:
             break;
@@ -237,14 +237,14 @@ void xcseStep(const Stmt& stmt, const ExprPtr& matchValue, XcseAvail& avail,
 
 XcseAvail xcseTransfer(const BasicBlock& block, const XcseAvail& in,
                        const std::vector<ExprPtr>& cand,
-                       const std::vector<std::unordered_set<uint32_t>>& reads) {
+                       const std::vector<std::unordered_set<uint32_t>>& reads, const ArchInfo& arch) {
     XcseAvail out = in;
-    for (const auto& stmt : block.stmts) xcseStep(stmt, stmt.value, out, cand, reads);
+    for (const auto& stmt : block.stmts) xcseStep(stmt, stmt.value, out, cand, reads, arch);
     return out;
 }
 
 ExprPtr xcseRewrite(const ExprPtr& e, const XcseAvail& avail,
-                    const std::vector<ExprPtr>& cand, int depth) {
+                    const std::vector<ExprPtr>& cand, int depth, const ArchInfo& arch) {
     if (!e || depth > 16) return e;
     if (e->kind == Expr::Kind::Load) return e;  // addresses keep their shape
     for (size_t i = 0; i < cand.size(); ++i) {

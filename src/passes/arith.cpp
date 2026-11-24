@@ -4,7 +4,7 @@ namespace dc {
 using namespace detail;
 
 
-void recoverArithIdioms(Function& fn) {
+void recoverArithIdioms(Function& fn, const ArchInfo& arch) {
     const int nb = static_cast<int>(fn.blocks.size());
     // Per-block Assign defs in program order: reg -> [(stmtIdx, value)].
     std::vector<std::unordered_map<uint32_t, std::vector<std::pair<int, ExprPtr>>>> defs(nb);
@@ -16,7 +16,7 @@ void recoverArithIdioms(Function& fn) {
             if (s < static_cast<uint32_t>(nb)) preds[s].push_back(i);
         for (int j = 0; j < static_cast<int>(b.stmts.size()); ++j) {
             const Stmt& st = b.stmts[static_cast<size_t>(j)];
-            if (st.kind == StmtKind::Assign && st.dst != rv::X0 && st.value) {
+            if (st.kind == StmtKind::Assign && st.dst != arch.conv.zeroReg && st.value) {
                 defs[i][st.dst].push_back({j, st.value});
                 defIdx[i][st.dst].push_back(j);
             }
@@ -53,7 +53,7 @@ void recoverArithIdioms(Function& fn) {
         reads.insert(t);
         bool archInvolved = false;
         for (uint32_t q : reads)
-            if (q != rv::SP && q < 0x2000) archInvolved = true;
+            if (q != arch.conv.stackPointer && q < 0x2000) archInvolved = true;
         const auto zoneBad = [&](int blk, int lo, int hi) {
             for (uint32_t q : reads) {
                 const auto qi = defIdx[blk].find(q);
@@ -187,14 +187,14 @@ void recoverArithIdioms(Function& fn) {
             if (out->binOp == BinOp::Sar) {
                 ExprPtr x;
                 int64_t k = 0;
-                if (sdivPow2Match(out, x, k)) {
-                    return makeRawDivPow2(x, k);
+                if (sdivPow2Match(out, x, k, arch)) {
+                    return makeRawDivPow2(x, k, arch);
                 }
                 if (out->lhs && out->lhs->kind == Expr::Kind::Reg &&
                     out->rhs && out->rhs->kind == Expr::Kind::Imm &&
                     out->rhs->imm >= 1 && out->rhs->imm <= 30 &&
                     splitDivX(bi, at, out->lhs->reg, out->rhs->imm, x)) {
-                    return makeRawDivPow2(x, out->rhs->imm);
+                    return makeRawDivPow2(x, out->rhs->imm, arch);
                 }
             }
             return out;
@@ -235,7 +235,7 @@ void recoverArithIdioms(Function& fn) {
     // no folded tailArgs reads a0..a{argCount-1}) keeps those exact.
     std::unordered_set<Addr> blockStarts;
     for (const auto& b : fn.blocks) blockStarts.insert(b.start);
-    const auto liveOut = liveOutSets(fn);
+    const auto liveOut = liveOutSets(fn, arch);
     for (int bi = 0; bi < nb; ++bi) {
         auto& b = fn.blocks[static_cast<size_t>(bi)];
         auto& stmts = b.stmts;
@@ -246,8 +246,8 @@ void recoverArithIdioms(Function& fn) {
             collectReads(e, live);
         for (const auto& a : t.tailArgs) collectReads(a, live);
         if (t.kind == TermKind::Return && !t.retVal) {
-            live.insert(rv::A0);
-            live.insert(rv::FA0);
+            live.insert(arch.conv.retReg);
+            live.insert(arch.conv.fpRetReg);
         }
         if (t.tailArgs.empty() &&
             (t.kind == TermKind::TailCall ||
@@ -255,10 +255,10 @@ void recoverArithIdioms(Function& fn) {
               (!blockStarts.count(t.target) || !blockStarts.count(t.fallthrough))))) {
             const int count = t.argCount >= 0 ? std::min(t.argCount, 8) : 8;
             for (int j = 0; j < count; ++j)
-                live.insert(rv::A0 + static_cast<uint32_t>(j));
+                live.insert(arch.conv.intArgRegAt(j));
             const int fcount = t.fpArgCount >= 0 ? std::min(t.fpArgCount, 8) : 0;
             for (int j = 0; j < fcount; ++j)
-                live.insert(rv::fpArgRegAt(static_cast<uint32_t>(j)));
+                live.insert(arch.conv.fpArgRegAt(static_cast<uint32_t>(j)));
         } else if (!t.tailArgs.empty() &&
                    (t.kind == TermKind::TailCall ||
                     (t.kind == TermKind::CondJump &&
@@ -267,7 +267,7 @@ void recoverArithIdioms(Function& fn) {
             // Folded integer args are explicit exprs; FP args stay implicit.
             const int fcount = t.fpArgCount >= 0 ? std::min(t.fpArgCount, 8) : 0;
             for (int j = 0; j < fcount; ++j)
-                live.insert(rv::fpArgRegAt(static_cast<uint32_t>(j)));
+                live.insert(arch.conv.fpArgRegAt(static_cast<uint32_t>(j)));
         }
         for (int i = static_cast<int>(stmts.size()) - 1; i >= 0; --i) {
             Stmt& s = stmts[static_cast<size_t>(i)];
@@ -295,9 +295,9 @@ void recoverArithIdioms(Function& fn) {
                     // live; collectStmtDefs avoids over-erasing regs the
                     // statement does not actually write (e.g. ra on syscall).
                     std::unordered_set<uint32_t> defs;
-                    collectStmtDefs(s, defs);
+                    collectStmtDefs(s, defs, arch);
                     for (uint32_t r : defs) live.erase(r);
-                    collectStmtReadsAll(s, live);
+                    collectStmtReadsAll(s, live, arch);
                     break;
                 }
             }
@@ -306,7 +306,7 @@ void recoverArithIdioms(Function& fn) {
 }
 
 
-void foldPow2DivRem(Function& fn) {
+void foldPow2DivRem(Function& fn, const ArchInfo& arch) {
     for (auto& block : fn.blocks) {
         std::unordered_map<uint32_t, DivRemDef> defs;
         const int n = static_cast<int>(block.stmts.size());
@@ -314,25 +314,25 @@ void foldPow2DivRem(Function& fn) {
             Stmt& s = block.stmts[i];
             switch (s.kind) {
                 case StmtKind::Assign:
-                    s.value = foldDivRemExpr(s.value, defs, i, block.stmts, 0);
+                    s.value = foldDivRemExpr(s.value, defs, i, block.stmts, 0, arch);
                     defs[s.dst] = {s.value, i};
                     break;
                 case StmtKind::Store:
-                    s.addr = foldDivRemExpr(s.addr, defs, i, block.stmts, 0);
-                    s.value = foldDivRemExpr(s.value, defs, i, block.stmts, 0);
+                    s.addr = foldDivRemExpr(s.addr, defs, i, block.stmts, 0, arch);
+                    s.value = foldDivRemExpr(s.value, defs, i, block.stmts, 0, arch);
                     break;
                 case StmtKind::Call:
-                    s.callee = foldDivRemExpr(s.callee, defs, i, block.stmts, 0);
+                    s.callee = foldDivRemExpr(s.callee, defs, i, block.stmts, 0, arch);
                     for (auto& a : s.args)
-                        a = foldDivRemExpr(a, defs, i, block.stmts, 0);
+                        a = foldDivRemExpr(a, defs, i, block.stmts, 0, arch);
                     for (auto it = defs.begin(); it != defs.end();) {
-                        if (isCallerSaved(it->first)) it = defs.erase(it);
+                        if (isCallerSaved(it->first, arch)) it = defs.erase(it);
                         else ++it;
                     }
                     break;
                 case StmtKind::Syscall:
                     for (auto it = defs.begin(); it != defs.end();) {
-                        if (isCallerSaved(it->first)) it = defs.erase(it);
+                        if (isCallerSaved(it->first, arch)) it = defs.erase(it);
                         else ++it;
                     }
                     break;
@@ -342,24 +342,24 @@ void foldPow2DivRem(Function& fn) {
         Terminator& t = block.term;
         switch (t.kind) {
             case TermKind::CondJump:
-                t.cond = foldDivRemExpr(t.cond, defs, termIdx, block.stmts, 0);
+                t.cond = foldDivRemExpr(t.cond, defs, termIdx, block.stmts, 0, arch);
                 break;
             case TermKind::Return:
                 if (t.retVal)
                     t.retVal = foldDivRemExpr(t.retVal, defs, termIdx,
-                                              block.stmts, 0);
+                                              block.stmts, 0, arch);
                 break;
             case TermKind::IndirectJump:
                 if (t.targetExpr)
                     t.targetExpr = foldDivRemExpr(t.targetExpr, defs, termIdx,
-                                                  block.stmts, 0);
+                                                  block.stmts, 0, arch);
                 if (t.isSwitch && t.switchIndex)
                     t.switchIndex = foldDivRemExpr(t.switchIndex, defs,
-                                                   termIdx, block.stmts, 0);
+                                                   termIdx, block.stmts, 0, arch);
                 break;
             case TermKind::TailCall:
                 for (auto& a : t.tailArgs)
-                    a = foldDivRemExpr(a, defs, termIdx, block.stmts, 0);
+                    a = foldDivRemExpr(a, defs, termIdx, block.stmts, 0, arch);
                 break;
             default:
                 break;

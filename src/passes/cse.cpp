@@ -11,8 +11,8 @@ using namespace detail;
 // call/syscall clobbers killing bindings) reaches the use. Complements the
 // intra-statement pass, which only extracts duplicates within one
 // statement's forest.
-void eliminateCrossBlockCse(Function& fn) {
-    const std::vector<ExprPtr> cand = xcseCandidates(fn);
+void eliminateCrossBlockCse(Function& fn, const ArchInfo& arch) {
+    const std::vector<ExprPtr> cand = xcseCandidates(fn, arch);
     if (cand.empty()) return;
     const int n = static_cast<int>(fn.blocks.size());
     const int c = static_cast<int>(cand.size());
@@ -49,7 +49,7 @@ void eliminateCrossBlockCse(Function& fn) {
                         if (bin[i] != o[i]) bin[i] = -1;
                 }
             }
-            XcseAvail bout = xcseTransfer(fn.blocks[b], bin, cand, reads);
+            XcseAvail bout = xcseTransfer(fn.blocks[b], bin, cand, reads, arch);
             if (bin != in[b] || bout != out[b]) {
                 in[b] = std::move(bin);
                 out[b] = std::move(bout);
@@ -74,7 +74,7 @@ void eliminateCrossBlockCse(Function& fn) {
                 case StmtKind::Assign: {
                     ExprPtr orig = stmt.value;
                     stmt.value = xcseRewrite(stmt.value, avail, cand);
-                    xcseStep(stmt, orig, avail, cand, reads);
+                    xcseStep(stmt, orig, avail, cand, reads, arch);
                     break;
                 }
                 case StmtKind::Store:
@@ -82,10 +82,10 @@ void eliminateCrossBlockCse(Function& fn) {
                     break;
                 case StmtKind::Call:
                     for (auto& arg : stmt.args) arg = xcseRewrite(arg, avail, cand);
-                    xcseStep(stmt, nullptr, avail, cand, reads);
+                    xcseStep(stmt, nullptr, avail, cand, reads, arch);
                     break;
                 case StmtKind::Syscall:
-                    xcseStep(stmt, nullptr, avail, cand, reads);
+                    xcseStep(stmt, nullptr, avail, cand, reads, arch);
                     break;
                 default:
                     break;
@@ -103,10 +103,10 @@ void eliminateCrossBlockCse(Function& fn) {
 // immediately before it. Load/store addresses, call callees, and
 // terminator targets are deliberately untouched. Run as the last IR
 // transform, right before emission.
-void eliminateCommonSubexprs(Function& fn) {
+void eliminateCommonSubexprs(Function& fn, const ArchInfo& arch) {
     // Start above any tmp_N temporaries already present (e.g. ones planted
     // by inlineTrivialCallees) — the 0x1000+ range is shared and unscanned.
-    uint32_t nextTemp = nextFreeTmpReg(fn);
+    uint32_t nextTemp = nextFreeTmpReg(fn, arch);
     for (auto& block : fn.blocks) {
         std::vector<Stmt> out;
         out.reserve(block.stmts.size());
@@ -127,7 +127,7 @@ void eliminateCommonSubexprs(Function& fn) {
                     break;
             }
             if (!forest.empty()) {
-                cseForest(forest, temps, nextTemp);
+                cseForest(forest, temps, nextTemp, arch);
                 switch (stmt.kind) {
                     case StmtKind::Assign:
                         stmt.value = forest[0];
@@ -150,12 +150,12 @@ void eliminateCommonSubexprs(Function& fn) {
         std::vector<Stmt> termTemps;
         if (block.term.retVal) {
             std::vector<ExprPtr> forest{block.term.retVal};
-            cseForest(forest, termTemps, nextTemp);
+            cseForest(forest, termTemps, nextTemp, arch);
             block.term.retVal = forest[0];
         }
         if (block.term.cond) {
             std::vector<ExprPtr> forest{block.term.cond};
-            cseForest(forest, termTemps, nextTemp);
+            cseForest(forest, termTemps, nextTemp, arch);
             block.term.cond = forest[0];
         }
         for (auto& t : termTemps) out.push_back(std::move(t));

@@ -766,7 +766,8 @@ std::pair<int, int> knownArities(
 
 
 void refineCallArgCounts(Function& fn, const ElfFile& elf,
-                         std::unordered_map<Addr, std::pair<int, int>>& cache) {
+                         std::unordered_map<Addr, std::pair<int, int>>& cache,
+                         const ArchInfo& arch) {
     std::unordered_map<Addr, int> blockAt;
     for (const auto& block : fn.blocks) blockAt[block.start] = block.id;
     for (auto& block : fn.blocks) {
@@ -837,12 +838,12 @@ ExprPtr negateCond(const ExprPtr& e) {
 
 using namespace detail;
 
-std::string formatExpr(const ExprPtr& expr) {
+std::string formatExpr(const ExprPtr& expr, const ArchInfo& arch) {
     ExprPrinter printer;
     return printer.print(expr, 0);
 }
 
-std::string formatStmt(const Stmt& stmt) {
+std::string formatStmt(const Stmt& stmt, const ArchInfo& arch) {
     ExprPrinter printer;
     switch (stmt.kind) {
         case StmtKind::Assign:

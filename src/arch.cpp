@@ -42,9 +42,14 @@ CallingConv buildRv32Conv() {
     conv.stackPointer = rv::SP;
     conv.framePointer = rv::S0;
     conv.linkRegister = rv::RA;
+    conv.zeroReg = rv::X0;
     conv.intRegCount = 32;
     conv.fpRegCount = rv::FP_COUNT;
     conv.variadic = false;
+    // Trap-handler clobbers beyond the argument registers: t0..t6 — the
+    // same set collectStmtDefs unions with a0..a7 for Syscall defs.
+    for (uint32_t r = rv::T0; r <= rv::T2; ++r) conv.scratchRegs.push_back(r);
+    for (uint32_t r = rv::T3; r <= rv::T6; ++r) conv.scratchRegs.push_back(r);
 
     // Integer caller-saved: ra, t0-t2, a0-a7, t3-t6 — exactly the id ranges
     // isCallerSaved() tests in src/ir.cpp. Callee-saved: sp, s0-s11.

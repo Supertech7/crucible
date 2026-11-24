@@ -5,7 +5,7 @@ using namespace detail;
 
 
 std::vector<ConstInitRegion> recoverConstInitRegions(const Function& fn,
-                                                     const ElfFile& elf) {
+                                                     const ElfFile& elf, const ArchInfo& arch) {
     std::vector<ConstInitRegion> out;
     const int n = static_cast<int>(fn.blocks.size());
     if (n == 0) return out;
@@ -18,15 +18,15 @@ std::vector<ConstInitRegion> recoverConstInitRegions(const Function& fn,
         const auto& stmts = fn.blocks[bi].stmts;
         for (size_t i = 0; i < stmts.size();) {
             ConstCand first;
-            if (!classifyConstStore(stmts[i], first)) { ++i; continue; }
+            if (!classifyConstStore(stmts[i], first, arch)) { ++i; continue; }
             first.stmt = i;
             // Maximal run of compatible candidates.
             std::vector<ConstCand> run{first};
             size_t j = i + 1;
             for (; j < stmts.size(); ++j) {
                 ConstCand e;
-                if (!classifyConstStore(stmts[j], e)) break;
-                if (!constCandCompatible(run.front(), e)) break;
+                if (!classifyConstStore(stmts[j], e, arch)) break;
+                if (!constCandCompatible(run.front(), e, arch)) break;
                 e.stmt = j;
                 run.push_back(std::move(e));
             }
@@ -35,10 +35,10 @@ std::vector<ConstInitRegion> recoverConstInitRegions(const Function& fn,
             for (const auto& e : run)
                 if (e.group == 0) { needsDom = true; break; }
             if (needsDom && !domTried) {
-                dom = constDomInfo(fn);
+                dom = constDomInfo(fn, arch);
                 domTried = true;
             }
-            collectConstRegions(fn, dom, elf, bi, run, out);
+            collectConstRegions(fn, dom, elf, bi, run, out, arch);
             i = j;
         }
     }
@@ -47,8 +47,8 @@ std::vector<ConstInitRegion> recoverConstInitRegions(const Function& fn,
 
 
 std::vector<ConstInitRegion> applyConstInitRecovery(Function& fn,
-                                                   const ElfFile& elf) {
-    std::vector<ConstInitRegion> regions = recoverConstInitRegions(fn, elf);
+                                                   const ElfFile& elf, const ArchInfo& arch) {
+    std::vector<ConstInitRegion> regions = recoverConstInitRegions(fn, elf, arch);
     if (regions.empty()) return regions;
 
     // Erase covered statement ranges. Regions were collected in block order

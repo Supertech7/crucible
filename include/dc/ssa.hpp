@@ -45,6 +45,6 @@ struct SsaForm {
 
 // Construct SSA form: dominance-frontier phi placement + renaming over the
 // register CFG. Call clobbers and live-in parameters are modeled as defs.
-SsaForm constructSsa(const Function& fn);
+SsaForm constructSsa(const Function& fn, const ArchInfo& arch = rv32Arch());
 
 }  // namespace dc
