@@ -1,13 +1,17 @@
 #include "dc/ir.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <optional>
+#include <vector>
 
 namespace dc {
 namespace {
@@ -497,25 +501,214 @@ int64_t fmaBits(uint32_t fmaOp, uint32_t width, int64_t a, int64_t b,
 
 }  // namespace fp
 
+// ---------------------------------------------------------------------------
+// Expr hash-consing (Expr::intern)
+// ---------------------------------------------------------------------------
+//
+// Design notes:
+// - GLOBAL table, not per-function arenas. A per-function ExprArena would
+//   have to be threaded through every makeX call site (thousands, spread
+//   across passes that only see ExprPtr, not the owning Function) and kept
+//   consistent across Function copies that share ExprPtrs. A process-wide
+//   table needs no plumbing: any structurally identical expression anywhere
+//   shares one canonical object. Cost: canonical exprs live for the process
+//   lifetime (the table holds one ref each). For the test-suite/CLI scale
+//   this is bounded by the number of distinct expressions ever built and is
+//   an accepted trade-off; a per-function arena can replace this later
+//   without changing the ExprPtr API.
+// - Hash keys on the CHILD POINTER VALUES, not their contents. Every child
+//   reachable through the factories/intern() is itself canonical, so
+//   child.get() is a perfect O(1) fingerprint: equal children => equal
+//   pointers => equal hashes. Children that escaped interning (hand-built
+//   temporaries passed straight to intern) get unique addresses, so they
+//   hash uniquely — they still intern correctly (equality falls back to the
+//   structural exprFieldsEqual check inside the bucket) but may produce a
+//   duplicate canonical entry. Correctness never depends on 100% interning.
+// - Equality inside a bucket is exprFieldsEqual: the same per-kind field
+//   comparison sameExpr performs, with sameExpr() on the children (pointer
+//   fast path first).
+// - Thread safety: 64 shards selected by the low hash bits, each with its
+//   own mutex. Parallel builds (--jobs) contend only within a shard.
+// - Kind::Opaque is never interned: sameExpr treats two Opaques as unequal
+//   ("distinct unknown values"), so merging them would change semantics.
+//   intern() returns a fresh object for Opaque, matching old behavior.
+
+namespace {
+
+constexpr size_t kExprArenaShards = 64;
+
+struct ExprArena {
+    struct Shard {
+        std::mutex mu;
+        // hash -> candidate canonical exprs (usually size 0 or 1)
+        std::unordered_map<uint64_t, std::vector<ExprPtr>> buckets;
+    };
+    std::array<Shard, kExprArenaShards> shards;
+};
+
+ExprArena& exprArena() {
+    static ExprArena arena;
+    return arena;
+}
+
+inline uint64_t mixHash(uint64_t h, uint64_t v) {
+    // boost::hash_combine-style mixer.
+    return h ^ (v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
+}
+
+inline uint64_t hashChild(const ExprPtr& e) {
+    return e ? static_cast<uint64_t>(
+                   reinterpret_cast<uintptr_t>(e.get()))
+             : 0;
+}
+
+// Hash covers exactly the fields exprFieldsEqual compares per kind, so
+// equal exprs always land in the same bucket. Fields sameExpr ignores
+// (e.g. `reg` on a Bin node) are excluded to maximize sharing.
+uint64_t exprHash(const Expr& e) {
+    uint64_t h = static_cast<uint64_t>(e.kind) * 0x100000001b3ull;
+    switch (e.kind) {
+        case Expr::Kind::Imm:
+            h = mixHash(h, static_cast<uint64_t>(e.imm));
+            break;
+        case Expr::Kind::FImm:
+            h = mixHash(h, static_cast<uint64_t>(e.imm));
+            h = mixHash(h, e.width);
+            break;
+        case Expr::Kind::Reg:
+            h = mixHash(h, e.reg);
+            break;
+        case Expr::Kind::Ssa:
+            h = mixHash(h, e.ssa);
+            break;
+        case Expr::Kind::Bin:
+            h = mixHash(h, static_cast<uint64_t>(e.binOp));
+            h = mixHash(h, hashChild(e.lhs));
+            h = mixHash(h, hashChild(e.rhs));
+            break;
+        case Expr::Kind::Un:
+            h = mixHash(h, static_cast<uint64_t>(e.unOp));
+            h = mixHash(h, hashChild(e.lhs));
+            break;
+        case Expr::Kind::Load:
+            h = mixHash(h, e.width);
+            h = mixHash(h, e.signExt ? 1 : 0);
+            h = mixHash(h, e.fpSize);
+            h = mixHash(h, hashChild(e.lhs));
+            break;
+        case Expr::Kind::Select:
+            h = mixHash(h, hashChild(e.lhs));
+            h = mixHash(h, hashChild(e.rhs));
+            h = mixHash(h, hashChild(e.selElse));
+            break;
+        case Expr::Kind::Fma:
+            h = mixHash(h, e.fmaOp);
+            h = mixHash(h, e.width);
+            h = mixHash(h, hashChild(e.lhs));
+            h = mixHash(h, hashChild(e.rhs));
+            h = mixHash(h, hashChild(e.selElse));
+            break;
+        case Expr::Kind::Opaque:
+            break;  // never reaches the table; value unused
+    }
+    return h;
+}
+
+// Per-kind structural equality identical to sameExpr()'s switch, but
+// callable on raw Expr& (the intern candidate is not yet a shared_ptr).
+// Children compare via sameExpr so the pointer fast path applies.
+bool exprFieldsEqual(const Expr& a, const Expr& b) {
+    if (a.kind != b.kind) return false;
+    switch (a.kind) {
+        case Expr::Kind::Imm:
+            return a.imm == b.imm;
+        case Expr::Kind::FImm:
+            return a.imm == b.imm && a.width == b.width;
+        case Expr::Kind::Reg:
+            return a.reg == b.reg;
+        case Expr::Kind::Ssa:
+            return a.ssa == b.ssa;
+        case Expr::Kind::Bin:
+            return a.binOp == b.binOp && sameExpr(a.lhs, b.lhs) &&
+                   sameExpr(a.rhs, b.rhs);
+        case Expr::Kind::Un:
+            return a.unOp == b.unOp && sameExpr(a.lhs, b.lhs);
+        case Expr::Kind::Load:
+            return a.width == b.width && a.signExt == b.signExt &&
+                   a.fpSize == b.fpSize && sameExpr(a.lhs, b.lhs);
+        case Expr::Kind::Select:
+            return sameExpr(a.lhs, b.lhs) && sameExpr(a.rhs, b.rhs) &&
+                   sameExpr(a.selElse, b.selElse);
+        case Expr::Kind::Fma:
+            return a.fmaOp == b.fmaOp && a.width == b.width &&
+                   sameExpr(a.lhs, b.lhs) && sameExpr(a.rhs, b.rhs) &&
+                   sameExpr(a.selElse, b.selElse);
+        case Expr::Kind::Opaque:
+            return false;  // same as sameExpr: opaques never compare equal
+    }
+    return false;
+}
+
+}  // namespace
+
+void Expr::copyFrom(const Expr& o) noexcept {
+    kind = o.kind;
+    imm = o.imm;
+    reg = o.reg;
+    ssa = o.ssa;
+    binOp = o.binOp;
+    unOp = o.unOp;
+    lhs = o.lhs;
+    rhs = o.rhs;
+    selElse = o.selElse;
+    width = o.width;
+    signExt = o.signExt;
+    fpSize = o.fpSize;
+    fmaOp = o.fmaOp;
+    pureCache.store(o.pureCache.load(std::memory_order_relaxed),
+                    std::memory_order_relaxed);
+}
+
+ExprPtr Expr::intern(Expr e) {
+    // A copied-then-mutated node can carry a stale pureCache from its
+    // source; the cache is only valid for the exact field values it was
+    // computed on. intern() always (re)computes lazily, so reset it.
+    e.pureCache.store(-1, std::memory_order_relaxed);
+    if (e.kind == Kind::Opaque) {
+        // Never merged: two Opaques are not provably equal (see sameExpr).
+        return std::make_shared<Expr>(std::move(e));
+    }
+    const uint64_t h = exprHash(e);
+    auto& shard = exprArena().shards[h & (kExprArenaShards - 1)];
+    std::lock_guard<std::mutex> lock(shard.mu);
+    auto& bucket = shard.buckets[h];
+    for (const ExprPtr& cand : bucket) {
+        if (exprFieldsEqual(*cand, e)) return cand;
+    }
+    auto stored = std::make_shared<Expr>(std::move(e));
+    bucket.push_back(stored);
+    return stored;
+}
+
 ExprPtr Expr::makeImm(int64_t value) {
-    auto e = std::make_shared<Expr>();
-    e->kind = Kind::Imm;
-    e->imm = value;
-    return e;
+    Expr e;
+    e.kind = Kind::Imm;
+    e.imm = value;
+    return intern(std::move(e));
 }
 
 ExprPtr Expr::makeReg(uint32_t reg) {
-    auto e = std::make_shared<Expr>();
-    e->kind = Kind::Reg;
-    e->reg = reg;
-    return e;
+    Expr e;
+    e.kind = Kind::Reg;
+    e.reg = reg;
+    return intern(std::move(e));
 }
 
 ExprPtr Expr::makeSsa(uint32_t id) {
-    auto e = std::make_shared<Expr>();
-    e->kind = Kind::Ssa;
-    e->ssa = id;
-    return e;
+    Expr e;
+    e.kind = Kind::Ssa;
+    e.ssa = id;
+    return intern(std::move(e));
 }
 
 ExprPtr Expr::makeBin(BinOp op, ExprPtr lhs, ExprPtr rhs) {
@@ -985,13 +1178,13 @@ ExprPtr Expr::makeBin(BinOp op, ExprPtr lhs, ExprPtr rhs) {
         std::swap(lhs, rhs);
     }
 
-    auto e = std::make_shared<Expr>();
-    e->kind = Kind::Bin;
-    e->binOp = op;
-    e->lhs = std::move(lhs);
-    e->rhs = std::move(rhs);
-    if (isFpBinOp(op)) e->width = fpBinWidth(op);
-    return e;
+    Expr e;
+    e.kind = Kind::Bin;
+    e.binOp = op;
+    e.lhs = std::move(lhs);
+    e.rhs = std::move(rhs);
+    if (isFpBinOp(op)) e.width = fpBinWidth(op);
+    return intern(std::move(e));
 }
 
 ExprPtr Expr::makeUn(UnOp op, ExprPtr operand) {
@@ -1066,31 +1259,31 @@ ExprPtr Expr::makeUn(UnOp op, ExprPtr operand) {
         return makeBin(invertComparison(operand->binOp), operand->lhs,
                        operand->rhs);
     }
-    auto e = std::make_shared<Expr>();
-    e->kind = Kind::Un;
-    e->unOp = op;
-    e->lhs = std::move(operand);
-    return e;
+    Expr e;
+    e.kind = Kind::Un;
+    e.unOp = op;
+    e.lhs = std::move(operand);
+    return intern(std::move(e));
 }
 
 ExprPtr Expr::makeLoad(ExprPtr addr, uint32_t width, bool signExt,
                        uint32_t fpSize) {
     if (!addr) return makeOpaque();
-    auto e = std::make_shared<Expr>();
-    e->kind = Kind::Load;
-    e->lhs = std::move(addr);
-    e->width = width;
-    e->signExt = signExt;
-    e->fpSize = fpSize;
-    return e;
+    Expr e;
+    e.kind = Kind::Load;
+    e.lhs = std::move(addr);
+    e.width = width;
+    e.signExt = signExt;
+    e.fpSize = fpSize;
+    return intern(std::move(e));
 }
 
 ExprPtr Expr::makeFImm(int64_t bits, uint32_t width) {
-    auto e = std::make_shared<Expr>();
-    e->kind = Kind::FImm;
-    e->imm = bits;
-    e->width = width;
-    return e;
+    Expr e;
+    e.kind = Kind::FImm;
+    e.imm = bits;
+    e.width = width;
+    return intern(std::move(e));
 }
 
 ExprPtr Expr::makeFma(uint32_t fmaOp, uint32_t width, ExprPtr a, ExprPtr b,
@@ -1103,14 +1296,14 @@ ExprPtr Expr::makeFma(uint32_t fmaOp, uint32_t width, ExprPtr a, ExprPtr b,
         return Expr::makeFImm(
             fp::fmaBits(fmaOp, width, a->imm, b->imm, c->imm), width);
     }
-    auto e = std::make_shared<Expr>();
-    e->kind = Kind::Fma;
-    e->fmaOp = fmaOp;
-    e->width = width;
-    e->lhs = std::move(a);
-    e->rhs = std::move(b);
-    e->selElse = std::move(c);
-    return e;
+    Expr e;
+    e.kind = Kind::Fma;
+    e.fmaOp = fmaOp;
+    e.width = width;
+    e.lhs = std::move(a);
+    e.rhs = std::move(b);
+    e.selElse = std::move(c);
+    return intern(std::move(e));
 }
 
 ExprPtr Expr::makeSelect(ExprPtr cond, ExprPtr thenE, ExprPtr elseE) {
@@ -1133,44 +1326,57 @@ ExprPtr Expr::makeSelect(ExprPtr cond, ExprPtr thenE, ExprPtr elseE) {
                            cond->rhs);
         }
     }
-    auto e = std::make_shared<Expr>();
-    e->kind = Kind::Select;
-    e->lhs = std::move(cond);
-    e->rhs = std::move(thenE);
-    e->selElse = std::move(elseE);
-    return e;
+    Expr e;
+    e.kind = Kind::Select;
+    e.lhs = std::move(cond);
+    e.rhs = std::move(thenE);
+    e.selElse = std::move(elseE);
+    return intern(std::move(e));
 }
 
 ExprPtr Expr::makeOpaque() {
-    auto e = std::make_shared<Expr>();
-    e->kind = Kind::Opaque;
-    return e;
+    Expr e;
+    e.kind = Kind::Opaque;
+    return intern(std::move(e));
 }
 
 bool isPure(const ExprPtr& expr) {
     if (!expr) return false;
+    // Memoized per node: isPure is deterministic on the immutable tree, so
+    // the first computation is cached in the node's atomic pureCache.
+    // Concurrent first-computations may both store, but always the same
+    // value — no synchronization needed beyond the atomic itself.
+    const int8_t cached = expr->pureCache.load(std::memory_order_relaxed);
+    if (cached >= 0) return cached == 1;
+    bool result = false;
     switch (expr->kind) {
         case Expr::Kind::Imm:
         case Expr::Kind::Reg:
         case Expr::Kind::Ssa:
-            return true;
+        case Expr::Kind::FImm:
+            result = true;
+            break;
         case Expr::Kind::Bin:
-            return isPure(expr->lhs) && isPure(expr->rhs);
+            result = isPure(expr->lhs) && isPure(expr->rhs);
+            break;
         case Expr::Kind::Un:
             // CSR reads/writes observe mutable privileged state: never pure.
-            return expr->unOp != UnOp::CsrRead && expr->unOp != UnOp::CsrAddr &&
-                   isPure(expr->lhs);
+            result = expr->unOp != UnOp::CsrRead &&
+                     expr->unOp != UnOp::CsrAddr && isPure(expr->lhs);
+            break;
         case Expr::Kind::Select:
-            return isPure(expr->lhs) && isPure(expr->rhs) && isPure(expr->selElse);
-        case Expr::Kind::FImm:
-            return true;
         case Expr::Kind::Fma:
-            return isPure(expr->lhs) && isPure(expr->rhs) && isPure(expr->selElse);
+            result = isPure(expr->lhs) && isPure(expr->rhs) &&
+                     isPure(expr->selElse);
+            break;
         case Expr::Kind::Load:
         case Expr::Kind::Opaque:
-            return false;
+            result = false;
+            break;
     }
-    return false;
+    expr->pureCache.store(result ? int8_t{1} : int8_t{0},
+                          std::memory_order_relaxed);
+    return result;
 }
 
 bool exprReadsReg(const ExprPtr& expr, uint32_t reg) {
@@ -1200,36 +1406,14 @@ bool exprReadsReg(const ExprPtr& expr, uint32_t reg) {
 }
 
 bool sameExpr(const ExprPtr& a, const ExprPtr& b) {
-    if (a == b) return true;
-    if (!a || !b || a->kind != b->kind) return false;
-    switch (a->kind) {
-        case Expr::Kind::Imm:
-            return a->imm == b->imm;
-        case Expr::Kind::FImm:
-            return a->imm == b->imm && a->width == b->width;
-        case Expr::Kind::Reg:
-            return a->reg == b->reg;
-        case Expr::Kind::Ssa:
-            return a->ssa == b->ssa;
-        case Expr::Kind::Bin:
-            return a->binOp == b->binOp && sameExpr(a->lhs, b->lhs) && sameExpr(a->rhs, b->rhs);
-        case Expr::Kind::Un:
-            return a->unOp == b->unOp && sameExpr(a->lhs, b->lhs);
-        case Expr::Kind::Load:
-            return a->width == b->width && a->signExt == b->signExt &&
-                   a->fpSize == b->fpSize && sameExpr(a->lhs, b->lhs);
-        case Expr::Kind::Select:
-            return sameExpr(a->lhs, b->lhs) && sameExpr(a->rhs, b->rhs) &&
-                   sameExpr(a->selElse, b->selElse);
-        case Expr::Kind::Fma:
-            return a->fmaOp == b->fmaOp && a->width == b->width &&
-                   sameExpr(a->lhs, b->lhs) && sameExpr(a->rhs, b->rhs) &&
-                   sameExpr(a->selElse, b->selElse);
-        case Expr::Kind::Opaque:
-            // Distinct unknown values are not necessarily equal.
-            return false;
-    }
-    return false;
+    // O(1) fast path: hash-consed exprs that are structurally identical
+    // share one canonical object, so pointer equality decides. This also
+    // preserves the historical `a == b` semantics (two nulls compare equal).
+    // The structural walk below remains as a fallback for exprs that
+    // escaped interning — correctness never depends on 100% interning.
+    if (a.get() == b.get()) return true;
+    if (!a || !b) return false;
+    return exprFieldsEqual(*a, *b);
 }
 
 ExprPtr resolveRegExprs(const ExprPtr& e,

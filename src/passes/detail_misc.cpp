@@ -227,12 +227,14 @@ bool buildInlineBody(const Function& callee, const Stmt& call, bool keepA0,
 
 
 ExprPtr makeRawBin(BinOp op, ExprPtr lhs, ExprPtr rhs, const ArchInfo& arch) {
-    auto e = std::make_shared<Expr>();
-    e->kind = Expr::Kind::Bin;
-    e->binOp = op;
-    e->lhs = std::move(lhs);
-    e->rhs = std::move(rhs);
-    return e;
+    // Raw Bin node without makeBin's canonicalization folds; interned so
+    // identical raw nodes share one canonical object.
+    Expr e;
+    e.kind = Expr::Kind::Bin;
+    e.binOp = op;
+    e.lhs = std::move(lhs);
+    e.rhs = std::move(rhs);
+    return Expr::intern(std::move(e));
 }
 
 // Recognizes makeBin's signed pow2-division expansion
@@ -316,19 +318,19 @@ ExprPtr foldDivRemExpr(const ExprPtr& e,
             auto l = foldDivRemExpr(cur->lhs, defs, useIdx, stmts, depth + 1);
             auto r = foldDivRemExpr(cur->rhs, defs, useIdx, stmts, depth + 1);
             if (l != cur->lhs || r != cur->rhs) {
-                auto m = std::make_shared<Expr>(*cur);
-                m->lhs = std::move(l);
-                m->rhs = std::move(r);
-                cur = m;
+                Expr m(*cur);
+                m.lhs = std::move(l);
+                m.rhs = std::move(r);
+                cur = Expr::intern(std::move(m));
             }
             break;
         }
         case Expr::Kind::Un: {
             auto l = foldDivRemExpr(cur->lhs, defs, useIdx, stmts, depth + 1);
             if (l != cur->lhs) {
-                auto m = std::make_shared<Expr>(*cur);
-                m->lhs = std::move(l);
-                cur = m;
+                Expr m(*cur);
+                m.lhs = std::move(l);
+                cur = Expr::intern(std::move(m));
             }
             break;
         }
@@ -338,20 +340,20 @@ ExprPtr foldDivRemExpr(const ExprPtr& e,
             auto t = foldDivRemExpr(cur->rhs, defs, useIdx, stmts, depth + 1);
             auto f = foldDivRemExpr(cur->selElse, defs, useIdx, stmts, depth + 1);
             if (c != cur->lhs || t != cur->rhs || f != cur->selElse) {
-                auto m = std::make_shared<Expr>(*cur);
-                m->lhs = std::move(c);
-                m->rhs = std::move(t);
-                m->selElse = std::move(f);
-                cur = m;
+                Expr m(*cur);
+                m.lhs = std::move(c);
+                m.rhs = std::move(t);
+                m.selElse = std::move(f);
+                cur = Expr::intern(std::move(m));
             }
             break;
         }
         case Expr::Kind::Load: {
             auto a = foldDivRemExpr(cur->lhs, defs, useIdx, stmts, depth + 1);
             if (a != cur->lhs) {
-                auto m = std::make_shared<Expr>(*cur);
-                m->lhs = std::move(a);
-                cur = m;
+                Expr m(*cur);
+                m.lhs = std::move(a);
+                cur = Expr::intern(std::move(m));
             }
             break;
         }

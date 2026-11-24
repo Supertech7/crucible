@@ -135,31 +135,31 @@ void recoverArithIdioms(Function& fn, const ArchInfo& arch) {
             ExprPtr out = e;
             switch (e->kind) {
                 case Expr::Kind::Bin: {
-                    auto m = std::make_shared<Expr>(*e);
-                    m->lhs = rw(e->lhs, at);
-                    m->rhs = rw(e->rhs, at);
-                    out = m;
+                    Expr m(*e);
+                    m.lhs = rw(e->lhs, at);
+                    m.rhs = rw(e->rhs, at);
+                    out = Expr::intern(std::move(m));
                     break;
                 }
                 case Expr::Kind::Un: {
-                    auto m = std::make_shared<Expr>(*e);
-                    m->lhs = rw(e->lhs, at);
-                    out = m;
+                    Expr m(*e);
+                    m.lhs = rw(e->lhs, at);
+                    out = Expr::intern(std::move(m));
                     break;
                 }
                 case Expr::Kind::Load: {
-                    auto m = std::make_shared<Expr>(*e);
-                    m->lhs = rw(e->lhs, at);
-                    out = m;
+                    Expr m(*e);
+                    m.lhs = rw(e->lhs, at);
+                    out = Expr::intern(std::move(m));
                     break;
                 }
                 case Expr::Kind::Select:
                 case Expr::Kind::Fma: {
-                    auto m = std::make_shared<Expr>(*e);
-                    m->lhs = rw(e->lhs, at);
-                    m->rhs = rw(e->rhs, at);
-                    m->selElse = rw(e->selElse, at);
-                    out = m;
+                    Expr m(*e);
+                    m.lhs = rw(e->lhs, at);
+                    m.rhs = rw(e->rhs, at);
+                    m.selElse = rw(e->selElse, at);
+                    out = Expr::intern(std::move(m));
                     break;
                 }
                 default:

@@ -219,12 +219,13 @@ bool sdivPow2Match(const ExprPtr& e, ExprPtr& xOut, int64_t& kOut, const ArchInf
 // Raw Div node: Expr::makeBin canonicalizes x / 2^k back into the shift
 // idiom, which is exactly what this pass is undoing.
 ExprPtr makeRawDivPow2(const ExprPtr& x, int64_t k, const ArchInfo& arch) {
-    auto e = std::make_shared<Expr>();
-    e->kind = Expr::Kind::Bin;
-    e->binOp = BinOp::Div;
-    e->lhs = x;
-    e->rhs = Expr::makeImm(int64_t(1) << k);
-    return e;
+    // Expr::intern hash-conses without canonicalizing (unlike makeBin).
+    Expr e;
+    e.kind = Expr::Kind::Bin;
+    e.binOp = BinOp::Div;
+    e.lhs = x;
+    e.rhs = Expr::makeImm(int64_t(1) << k);
+    return Expr::intern(std::move(e));
 }
 
 // Defined below with the other liveness helpers.

@@ -2,6 +2,7 @@
 
 #include "dc/arch.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -96,6 +97,36 @@ struct Expr {
     uint32_t fpSize = 0;  // Load: 4 (flw) / 8 (fld) marks an FP-typed load
     uint32_t fmaOp = 0;   // Fma: 0=fmadd, 1=fmsub, 2=fnmsub, 3=fnmadd
 
+    // Memoized isPure() result: -1 unknown, 0 false, 1 true. isPure() is a
+    // pure function of the (immutable) node, so the cached value never goes
+    // stale; it exists so repeated purity queries on hot paths are O(1).
+    // mutable + atomic because isPure takes const ExprPtr& and passes may
+    // query from worker threads.
+    mutable std::atomic<int8_t> pureCache{-1};
+
+    Expr() = default;
+    // std::atomic is neither copyable nor assignable, so the implicit
+    // special members are replaced by explicit ones that copy the cached
+    // purity bit (harmless: intern() resets it before storing).
+    Expr(const Expr& o) noexcept { copyFrom(o); }
+    Expr& operator=(const Expr& o) noexcept {
+        if (this != &o) copyFrom(o);
+        return *this;
+    }
+
+    // Hash-consing entry point: returns the canonical shared_ptr for `e`.
+    // Structurally identical expressions (per sameExpr) that were built
+    // through the makeX factories or this function share ONE object, so
+    // sameExpr's pointer-equality fast path fires. Expr::Kind::Opaque is
+    // exempt: sameExpr deliberately treats two Opaques as unequal, so they
+    // are never merged — intern() returns a fresh object for them, exactly
+    // like the old make_shared behavior.
+    //
+    // `e` is taken BY VALUE: pass std::move(node) from factories to avoid a
+    // copy. On a table miss the node is moved into the canonical object;
+    // on a hit the argument is discarded.
+    static ExprPtr intern(Expr e);
+
     static ExprPtr makeImm(int64_t value);
     static ExprPtr makeReg(uint32_t reg);
     static ExprPtr makeSsa(uint32_t id);
@@ -111,6 +142,9 @@ struct Expr {
     // selElse is the addend. `fmaOp` selects the sign variant.
     static ExprPtr makeFma(uint32_t fmaOp, uint32_t width, ExprPtr a,
                            ExprPtr b, ExprPtr c);
+
+private:
+    void copyFrom(const Expr& o) noexcept;
 };
 
 bool isPure(const ExprPtr& expr);
