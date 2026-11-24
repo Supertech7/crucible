@@ -1,0 +1,240 @@
+#include "emit_internal.hpp"
+
+namespace dc {
+namespace detail {
+
+
+// Byte size a member's declared type occupies inside the packed struct —
+// used only for padding so offsetof() stays honest for narrow field types.
+int frameFieldSize(const std::string& t) {
+    if (!t.empty() && t.back() == '*') return 4;
+    if (t.find("16") != std::string::npos) return 2;
+    if (t.find('8') != std::string::npos) return 1;
+    return 4;
+}
+
+
+// Decompose `base + const` where base is a single register: Add/Sub with
+// immediates only and exactly one register leaf. Returns false for indexed
+// or multi-register shapes.
+bool constOffsetAddr(const ExprPtr& e, uint32_t& base, bool& baseSet,
+                     int64_t& off, int depth) {
+    if (!e || depth > 16) return false;
+    switch (e->kind) {
+        case Expr::Kind::Reg:
+            if (e->reg == rv::X0 || baseSet) return false;
+            base = e->reg;
+            baseSet = true;
+            return true;
+        case Expr::Kind::Imm:
+            off += e->imm;
+            return true;
+        case Expr::Kind::Bin: {
+            if (e->binOp == BinOp::Add)
+                return constOffsetAddr(e->lhs, base, baseSet, off, depth + 1) &&
+                       constOffsetAddr(e->rhs, base, baseSet, off, depth + 1);
+            if (e->binOp == BinOp::Sub && e->rhs->kind == Expr::Kind::Imm) {
+                if (!constOffsetAddr(e->lhs, base, baseSet, off, depth + 1))
+                    return false;
+                off -= e->rhs->imm;
+                return true;
+            }
+            return false;
+        }
+        default:
+            return false;
+    }
+}
+
+
+void noteConstAccess(const ExprPtr& addr, AccessTable& acc, bool isStore,
+                     uint32_t storeWidth) {
+    uint32_t base = 0;
+    bool baseSet = false;
+    int64_t off = 0;
+    if (!constOffsetAddr(addr, base, baseSet, off) || !baseSet || off < 0 ||
+        off > 4096)
+        return;
+    auto& slot = acc[base][off];
+    if (isStore)
+        slot.storeWidths.insert(static_cast<int>(storeWidth));
+}
+
+
+void collectExprAccesses(const ExprPtr& e, AccessTable& acc, int depth) {
+    if (!e || depth > 24) return;
+    if (e->kind == Expr::Kind::Load) {
+        uint32_t base = 0;
+        bool baseSet = false;
+        int64_t off = 0;
+        if (constOffsetAddr(e->lhs, base, baseSet, off) && baseSet && off >= 0 &&
+            off <= 4096) {
+            acc[base][off].loadKinds.emplace(static_cast<int>(e->width), e->signExt);
+        }
+        collectExprAccesses(e->lhs, acc, depth + 1);
+        return;
+    }
+    if (e->kind == Expr::Kind::Bin || e->kind == Expr::Kind::Select ||
+        e->kind == Expr::Kind::Fma) {
+        collectExprAccesses(e->lhs, acc, depth + 1);
+        collectExprAccesses(e->rhs, acc, depth + 1);
+        if (e->kind != Expr::Kind::Bin)
+            collectExprAccesses(e->selElse, acc, depth + 1);
+    } else if (e->kind == Expr::Kind::Un) {
+        collectExprAccesses(e->lhs, acc, depth + 1);
+    }
+}
+
+
+void collectStmtAccesses(const Stmt& stmt, AccessTable& acc) {
+    switch (stmt.kind) {
+        case StmtKind::Assign:
+            collectExprAccesses(stmt.value, acc);
+            break;
+        case StmtKind::Store:
+            // lr.w only reads; sc.w/AMOs do write (conditionally for sc.w,
+            // which still counts as a potential store access).
+            if (!stmt.atomic || stmt.atomicOp != AtomicOp::Lr)
+                noteConstAccess(stmt.addr, acc, true, stmt.width);
+            collectExprAccesses(stmt.value, acc);
+            break;
+        case StmtKind::Call:
+            collectExprAccesses(stmt.callee, acc);
+            for (const auto& a : stmt.args) collectExprAccesses(a, acc);
+            break;
+        default:
+            break;
+    }
+}
+
+
+// Scan every load/store address in the function; group accesses by base
+// register and constant offset. A struct is synthesized per base register
+// when at least two consistent, non-overlapping fields remain — and only
+// when the pattern is not already expressible as uniform element indexing
+// (`a1[0]`, `a1[1]`, ... reads better than `->f_0`, `->f_4`, ...).
+StructMap recoverStructs(const Function& fn, const TypeMap* types,
+                        const std::unordered_map<uint32_t, StructOverride>* ov) {
+    AccessTable acc;
+    for (const auto& b : fn.blocks) {
+        for (const auto& s : b.stmts) collectStmtAccesses(s, acc);
+        collectExprAccesses(b.term.cond, acc);
+        collectExprAccesses(b.term.targetExpr, acc);
+        collectExprAccesses(b.term.switchIndex, acc);
+        collectExprAccesses(b.term.retVal, acc);
+        for (const auto& a : b.term.tailArgs) collectExprAccesses(a, acc);
+    }
+
+    StructMap out;
+    for (auto& [reg, offs] : acc) {
+        const StructOverride* sov = nullptr;
+        if (ov) {
+            const auto oit = ov->find(reg);
+            if (oit != ov->end()) sov = &oit->second;
+        }
+        struct Cand {
+            int64_t off;
+            int width;
+            std::string ctype;
+        };
+        std::vector<Cand> cands;
+        for (auto& [off, info] : offs) {
+            int width = 0;
+            std::string ctype;
+            bool ok = true;
+            if (!info.loadKinds.empty()) {
+                if (info.loadKinds.size() != 1) {
+                    ok = false;
+                } else {
+                    const auto [w, s] = *info.loadKinds.begin();
+                    width = w;
+                    ctype = loadType(static_cast<uint32_t>(w), s);
+                }
+            } else if (info.storeWidths.size() == 1) {
+                // Store-only field: any signedness truncates identically.
+                width = *info.storeWidths.begin();
+                ctype = loadType(static_cast<uint32_t>(width), true);
+            } else {
+                ok = false;
+            }
+            if (!ok || (width != 1 && width != 2 && width != 4)) continue;
+            for (int sw : info.storeWidths) {
+                if (sw != width) { ok = false; break; }
+            }
+            if (ok) cands.push_back({off, width, ctype});
+        }
+        if (cands.size() < 2) continue;
+        std::sort(cands.begin(), cands.end(),
+                  [](const Cand& a, const Cand& b) { return a.off < b.off; });
+        // Reject overlapping field intervals (e.g. lw@4 beside lh@6).
+        int64_t cursor = -1;
+        bool overlap = false;
+        for (const auto& c : cands) {
+            if (c.off < cursor) { overlap = true; break; }
+            cursor = c.off + c.width;
+        }
+        if (overlap) continue;
+        // Uniform element-indexing pattern: `a1[i]`/`a1[0]` already expresses
+        // it when every field matches the pointer's element size and stays
+        // element-aligned. Scalar (non-pointer) bases never qualify. A DWARF
+        // aggregate override overrides this: `p->x`/`p->y` beats `p[0]`/`p[1]`.
+        const int elem = ptrElemSize(typeName(types, reg));
+        bool uniform = elem > 0;
+        for (const auto& c : cands) {
+            if (c.width != elem || c.off % elem != 0) uniform = false;
+        }
+        if (uniform && !sov) continue;
+
+        StructDef sd;
+        sd.name = sov && !sov->name.empty() ? sanitizeName(sov->name)
+                                          : "S_" + regName(reg);
+        for (const auto& c : cands) {
+            StructField f;
+            f.offset = c.off;
+            f.ctype = c.ctype;
+            f.width = c.width;
+            if (sov) {
+                for (const auto& m : sov->members) {
+                    // DWARF bitfield members share their container's byte
+                    // offset; they never name the byte field — recoverBitfields
+                    // turns them into named bitfield declarators instead.
+                    if (m.bitSize > 0) continue;
+                    if (m.offset == c.off &&
+                        (m.width == 0 || m.width == c.width) &&
+                        !m.name.empty()) {
+                        f.name = sanitizeName(m.name);
+                        break;
+                    }
+                }
+            }
+            sd.fields.push_back(std::move(f));
+        }
+        if (sov) {
+            for (const auto& m : sov->members) {
+                if (m.bitSize <= 0 || m.bitSize > 32 || m.bitOffset < 0 ||
+                    m.name.empty())
+                    continue;
+                sd.dwarfBits.push_back(m);
+            }
+            std::sort(sd.dwarfBits.begin(), sd.dwarfBits.end(),
+                      [](const StructMemberOverride& a,
+                         const StructMemberOverride& b) {
+                          return a.bitOffset < b.bitOffset;
+                      });
+        }
+        out.emplace(reg, std::move(sd));
+    }
+    // Two parameter registers may share one DWARF struct type; identical
+    // block-scope redefinitions would not compile, so suffix collisions.
+    {
+        std::unordered_map<std::string, int> nameCount;
+        for (const auto& [reg, sd] : out) ++nameCount[sd.name];
+        for (auto& [reg, sd] : out) {
+            if (nameCount[sd.name] > 1) sd.name += "_" + regName(reg);
+        }
+    }
+    return out;
+}
+
+}  // namespace detail
+}  // namespace dc

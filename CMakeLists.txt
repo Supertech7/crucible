@@ -28,6 +28,12 @@ add_library(dc
     src/passes/calls.cpp
     src/passes/constseq.cpp
     src/emit.cpp
+    src/emit/emit_types.cpp
+    src/emit/emit_recover.cpp
+    src/emit/emit_bitfield.cpp
+    src/emit/emit_structs.cpp
+    src/emit/emit_print.cpp
+    src/emit/emit_emit.cpp
     src/dwarf.cpp
     src/ssa.cpp
     src/interp.cpp

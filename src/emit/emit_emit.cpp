@@ -1,0 +1,3845 @@
+#include "emit_internal.hpp"
+
+namespace dc {
+using namespace detail;
+
+namespace {
+
+
+struct LoopRegion {
+    std::set<int> body;
+    int exit = -1;  // single exit block; -1 = infinite loop
+    bool structurable = false;
+    int preHeader = -1;  // block immediately before header (for-loop init), -1 = none
+    int latch = -1;      // block that jumps back to header (for-loop step), -1 = none
+};
+
+
+// Source comment for a goto-target label at machine address `addr`: the
+// file:line of the last line-program row at or before it ("" when absent).
+std::string lineCommentText(const std::vector<LineMark>* marks, uint32_t addr) {
+    if (!marks) return "";
+    const LineMark* best = nullptr;
+    for (const LineMark& m : *marks) {
+        if (m.addr > addr) break;
+        best = &m;
+    }
+    if (!best || best->file.empty()) return "";
+    return " /* " + best->file + ":" + std::to_string(best->line) + " */";
+}
+
+
+// Enum recovery for dense jump-table switches (Hex-Rays/Ghidra style).
+// A recovered switch whose distinct case values form a small, near-dense
+// range gets a block-scope `enum` inside the function body and its `case`
+// labels print enumerator names instead of bare integers.
+//
+// Admission (kept deliberately narrow so small or wildly-sparse switches
+// stay readable as integers and existing fixtures are unaffected):
+//   * 5..24 distinct case values — fewer arms gain little from names,
+//   * values within a span of 1024 — covers offset/ranged switches (case
+//     labels like 300..305) and negative affine offsets, while rejecting
+//     tables scattered across the whole int32 range,
+//   * a non-null switch index — every recovered switch is already
+//     bounds-checked by construction, so the enum faithfully covers the
+//     in-range cases while `default:` keeps covering everything else.
+// Naming: tag `E_<fn>_<n>` (n counts qualifying switches in block order),
+// enumerator `E_<fn>_<n>_<value>` — the value suffix keeps affine-based
+// labels (e.g. case 5..8) distinct and collision-free. Negative values
+// print as `m<abs>` (`E_f_0_m5` for -5) so the identifier stays a valid,
+// sanitizeName-clean C name.
+struct SwitchEnum {
+    int blockId = -1;
+    std::string tag;
+    std::vector<std::pair<int64_t, std::string>> members;  // sorted by value
+    std::unordered_map<int64_t, std::string> labelOf;
+};
+
+
+// Block-scope enum declarations for every qualifying switch in `fn`, in
+// block order. Deterministic: both the structurer and the flat emitter
+// recompute it from the same IR.
+std::vector<SwitchEnum> recoverSwitchEnums(const Function& fn) {
+    std::vector<SwitchEnum> out;
+    const std::string fnTag = sanitizeName(fn.name);
+    int n = 0;
+    for (const auto& b : fn.blocks) {
+        const Terminator& t = b.term;
+        if (t.kind != TermKind::IndirectJump || !t.isSwitch || !t.switchIndex)
+            continue;
+        std::set<int64_t> vals;
+        for (const auto& [v, tgt] : t.switchCases) vals.insert(v);
+        const size_t count = vals.size();
+        if (count < 5 || count > 24) continue;
+        const int64_t lo = *vals.begin();
+        const int64_t hi = *vals.rbegin();
+        // Near-dense span check: ranged/offset switches (values like
+        // 300..305 or negative affine labels) still qualify because only
+        // the SPAN is bounded, not the absolute range; tables whose cases
+        // are scattered across a wide span stay bare integers.
+        if (hi - lo + 1 > 32) continue;
+        SwitchEnum e;
+        e.blockId = b.id;
+        e.tag = "E_" + fnTag + "_" + std::to_string(n++);
+        for (int64_t v : vals) {
+            // Negative values cannot appear in an identifier: encode them
+            // as `m<abs>` so the enumerator stays a valid C name.
+            const std::string en =
+                e.tag + "_" + (v >= 0 ? std::to_string(v)
+                                      : "m" + std::to_string(-v));
+            e.members.emplace_back(v, en);
+            e.labelOf[v] = en;
+        }
+        out.push_back(std::move(e));
+    }
+    return out;
+}
+
+
+// `enum E_x { ... };` lines (function-body indent) for the recovered
+// switch enums; empty string when there are none.
+std::string switchEnumDeclText(const std::vector<SwitchEnum>& enums) {
+    if (enums.empty()) return "";
+    std::string out;
+    for (const SwitchEnum& e : enums) {
+        out += "  enum " + e.tag + " {\n";
+        int64_t prev = -1;
+        bool first = true;
+        for (const auto& [v, name] : e.members) {
+            out += "    " + name;
+            // Sequential members need no initializer; the first always
+            // does (an enum starts at 0, not at `lo`), and gaps print
+            // their explicit value so sparse members stay faithful.
+            if (first || v != prev + 1)
+                out += " = " + std::to_string(v);
+            out += ",\n";
+            prev = v;
+            first = false;
+        }
+        out += "  };\n";
+    }
+    out += "\n";
+    return out;
+}
+
+
+// Consumption plan for dc::recoverConstInitRegions: the emitter detects
+// constant-initializer regions on the final IR (inside Emitter::emit, after
+// foldEntryConstInits — the only remaining statement-erasing step — so the
+// recorded statement indices stay valid through emission) and records which
+// statements to skip plus the text emitted in their place. SlotAssigns
+// regions carry no payload: their values move into the frame-struct
+// initializer / scalar decl-init. Store regions carry one `memcpy(...)`
+// line emitted at the position of the first covered statement.
+struct ConstInitPlan {
+    // block index -> covered [first, first+count) statement ranges.
+    std::unordered_map<int, std::vector<std::pair<size_t, size_t>>> covered;
+    // (block, firstStmt) -> payload lines emitted where the run started.
+    std::unordered_map<uint64_t, std::vector<std::string>> payloads;
+
+    static uint64_t key(int block, size_t stmt) {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(block)) << 32) |
+               static_cast<uint32_t>(stmt);
+    }
+    bool skips(int block, size_t stmt) const {
+        const auto it = covered.find(block);
+        if (it == covered.end()) return false;
+        for (const auto& [lo, hi] : it->second)
+            if (stmt >= lo && stmt < hi) return true;
+        return false;
+    }
+    const std::vector<std::string>* payload(int block, size_t stmt) const {
+        const auto it = payloads.find(key(block, stmt));
+        return it == payloads.end() ? nullptr : &it->second;
+    }
+};
+
+
+class Structurer {
+public:
+    Structurer(Function& fn, const ElfFile& elf, bool returnsValue,
+               const TypeMap* types = nullptr, CalleeTypes* calleeTypes = nullptr,
+               const StructMap* structs = nullptr,
+               const ScalarObjectMap* scalarObjs = nullptr,
+               const RegNames* names = nullptr,
+               const FrameSlots* slots = nullptr,
+               const std::vector<LineMark>* lineMarks = nullptr,
+               bool fpReturn = false,
+               const ConstInitPlan* constInit = nullptr)
+        : fn_(fn), elf_(elf), returnsValue_(returnsValue), types_(types),
+          calleeTypes_(calleeTypes), structs_(structs), scalarObjs_(scalarObjs),
+          names_(names), slots_(slots), lineMarks_(lineMarks),
+          fpReturn_(fpReturn), cip_(constInit) {
+        const int n = static_cast<int>(fn_.blocks.size());
+        virtualExit_ = n;
+        for (const auto& b : fn_.blocks) blockAt_[b.start] = b.id;
+
+        rsucc_.resize(n);
+        rpreds_.resize(n);
+        fsucc_.resize(n + 1);
+        for (const auto& b : fn_.blocks) {
+            rsucc_[b.id] = b.succ;
+            for (int s : b.succ) {
+                if (s >= 0 && s < n) rpreds_[s].push_back(b.id);
+            }
+            bool exitsFunction = b.succ.empty();
+            if (b.term.kind == TermKind::CondJump &&
+                (!blockAt_.count(b.term.target) || !blockAt_.count(b.term.fallthrough))) {
+                exitsFunction = true;
+            }
+            if (b.term.kind == TermKind::Fall && !blockAt_.count(b.end)) exitsFunction = true;
+            fsucc_[b.id] = b.succ;
+            if (exitsFunction) fsucc_[b.id].push_back(virtualExit_);
+        }
+
+        rpo_ = rpoOf(rsucc_, fn_.entry);
+        idom_ = domOf(rpreds_, fn_.entry, rpo_);
+
+        // Postdominators: dominators of the reversed graph rooted at the
+        // virtual exit node.
+        std::vector<std::vector<int>> radj(n + 1), rpredsPost(n + 1);
+        for (int b = 0; b <= n; ++b) {
+            for (int s : fsucc_[b]) {
+                if (s >= 0 && s <= n) {
+                    radj[s].push_back(b);
+                    rpredsPost[b].push_back(s);
+                }
+            }
+        }
+        const auto rpoPost = rpoOf(radj, virtualExit_);
+        ipdom_ = domOf(rpredsPost, virtualExit_, rpoPost);
+
+        findLoops();
+        switchEnums_ = recoverSwitchEnums(fn_);
+        consumed_.assign(n, false);
+        guardMerged_.clear();
+    }
+
+    std::string emit() {
+        for (int b : rpo_) {
+            if (!consumed_[b]) emitSeq(b, {});
+        }
+        // With an indirect jump, buildFunction keeps every block because
+        // reachability is unknowable — but blocks with no static
+        // predecessor (computed-goto arms, unresolved jump-table bodies)
+        // never enter the RPO. Emit them too or their statements
+        // silently vanish, and label them since nothing falls through.
+        if (fn_.hasIndirectJump) {
+            for (size_t b = 0; b < fn_.blocks.size(); ++b) {
+                const int id = static_cast<int>(b);
+                if (!consumed_[id]) {
+                    needLabel_.insert(id);
+                    emitSeq(id, {});
+                }
+            }
+        }
+        // Retrofit labels at the recorded emission positions of goto targets.
+        // L_cont_ labels join the same pass: needLoopLabel_ may be set after
+        // a loop closes (top-level goto emission), so they can't be emitted
+        // inline at pop time.
+        std::vector<std::pair<size_t, std::string>> inserts;
+        for (int b : needLabel_) {
+            auto it = blockPos_.find(b);
+            if (it != blockPos_.end())
+                inserts.emplace_back(it->second,
+                                     "L_" + hexDigits(fn_.blocks[b].start) + ": ;" +
+                                         lineCommentText(lineMarks_, fn_.blocks[b].start) + "\n");
+        }
+        for (const auto& [h, pos] : contLabelPos_) {
+            if (needLoopLabel_.count(h))
+                inserts.emplace_back(pos, "L_cont_" + hexDigits(fn_.blocks[h].start) + ": ;\n");
+        }
+        std::sort(inserts.begin(), inserts.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& [pos, text] : inserts) out_.insert(pos, text);
+        return out_;
+    }
+
+    // Plans decl-init -> for-init folding. A local whose entry-block first
+    // def was folded into its declaration (`int32_t t1 = 1;`) may instead be
+    // initialized by the `for` clause (`for (t1 = 1; ...)`) when every read
+    // and write of the register stays inside one for-emittable loop body —
+    // the for-init then dominates all uses exactly like the decl-init did.
+    // Init exprs may read other registers only when every write to those
+    // regs also stays inside the body (value unchanged since entry) and the
+    // read regs are not themselves for-init candidates (their declarations
+    // would be uninitialized). When zeroDrops is non-null it also receives
+    // regs whose fallback `= 0` initializer is dead: every read is dominated
+    // by a write in some single-entry loop's pre-header, so the declaration
+    // can print uninitialized like a folded for-init. Returns the regs whose
+    // declarations must print without an initializer.
+    const std::unordered_set<uint32_t>& forDeclRegs() const { return forDeclRegs_; }
+
+    std::unordered_set<uint32_t> planForInits(
+        const std::unordered_map<uint32_t, ExprPtr>& declInits,
+        const std::vector<uint32_t>& locals,
+        std::unordered_set<uint32_t>* zeroDrops = nullptr) {
+        plannedForInits_.clear();
+        forDeclRegs_.clear();
+        preDecls_.clear();
+        std::unordered_set<uint32_t> planned;
+        if (locals.empty()) return planned;
+        if (zeroDrops) zeroDrops->clear();
+
+        // Per-block register reads and writes, using the shared ABI-complete
+        // models: implicit syscall/call-arg reads, full call/syscall clobber
+        // sets, and terminator implicit reads (bare return, tail-call and
+        // function-leaving CondJump ABI slots).
+        std::unordered_set<uint32_t> blkStarts;
+        for (const auto& b : fn_.blocks) blkStarts.insert(b.start);
+        std::unordered_map<int, std::unordered_set<uint32_t>> blkReads, blkWrites;
+        for (const auto& b : fn_.blocks) {
+            auto& R = blkReads[b.id];
+            auto& W = blkWrites[b.id];
+            for (const auto& s : b.stmts) {
+                collectStmtReadsAll(s, R);
+                collectStmtDefs(s, W);
+            }
+            const Terminator& t = b.term;
+            const bool condLeaves =
+                t.kind == TermKind::CondJump &&
+                (!blkStarts.count(t.target) || !blkStarts.count(t.fallthrough));
+            collectTermReadsAll(t, R, condLeaves);
+        }
+
+        // Per loop: is the region single-entry (every body block's preds are
+        // inside the body or its pre-header)? Required so the for-init
+        // dominates every use.
+        std::unordered_map<int, bool> singleEntry;
+        auto singleEntryOf = [&](int h, const LoopRegion& L) {
+            auto it = singleEntry.find(h);
+            if (it != singleEntry.end()) return it->second;
+            bool ok = true;
+            for (int b : L.body) {
+                for (int p : rpreds_[b]) {
+                    if (!L.body.count(p) && p != L.preHeader) { ok = false; break; }
+                }
+                if (!ok) break;
+            }
+            singleEntry[h] = ok;
+            return ok;
+        };
+
+        // Init-expr register reads, cached per reg. A read reg q is safe when
+        // every write to q stays inside the same loop body — then q's value
+        // at the for-init equals its entry value. q must also not end up
+        // for-init-planned itself (checked in pass 2) so its declaration
+        // keeps a defined value.
+        std::unordered_map<uint32_t, std::unordered_set<uint32_t>> ereadsOf;
+        for (uint32_t r : locals) {
+            const auto dit = declInits.find(r);
+            if (dit == declInits.end()) continue;
+            std::unordered_set<uint32_t> ereads;
+            collectReads(dit->second, ereads);
+            ereadsOf[r] = std::move(ereads);
+        }
+        const auto readsSubsetOf = [&](uint32_t q, const std::set<int>& body) {
+            for (const auto& [bid, ws] : blkWrites) {
+                if (ws.count(q) && !body.count(bid)) return false;
+            }
+            return true;
+        };
+
+        // Pass 0: dead `= 0` suppression. A local with no entry init keeps the
+        // interpreter-zero fallback — but when every read is dominated by a
+        // write in a single-entry loop's pre-header (and all writes stay in
+        // the body or that pre-header), the first executed write always
+        // precedes any read, so the initializer is dead and the declaration
+        // can print uninitialized.
+        if (zeroDrops) {
+            for (uint32_t r : locals) {
+                if (declInits.count(r)) continue;
+                for (const auto& [h, L] : loops_) {
+                    if (L.preHeader < 0 || !singleEntryOf(h, L)) continue;
+                    const auto pw = blkWrites.find(L.preHeader);
+                    if (pw == blkWrites.end() || !pw->second.count(r)) continue;
+                    bool ok = true;
+                    for (const auto& [bid, rs] : blkReads) {
+                        if (rs.count(r) && !L.body.count(bid)) { ok = false; break; }
+                    }
+                    if (!ok) break;
+                    for (const auto& [bid, ws] : blkWrites) {
+                        if (ws.count(r) && !L.body.count(bid) && bid != L.preHeader) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) { zeroDrops->insert(r); break; }
+                }
+            }
+        }
+
+        // Pass 1: for each reg find the outermost eligible loop (largest
+        // body) — an outer for-init runs once like the decl-init did; an
+        // inner one would re-initialize every outer iteration.
+        std::unordered_map<uint32_t, int> owner;
+        std::unordered_map<uint32_t, size_t> ownerSize;
+        for (const auto& [h, L] : loops_) {
+            if (!forEmittable(h, L) || !singleEntryOf(h, L)) continue;
+            for (uint32_t r : locals) {
+                if (!ereadsOf.count(r)) continue;
+                // Impure init exprs (Load/Opaque/CSR) observe memory or
+                // privileged state at their original entry position; the
+                // register read/write analysis below cannot see intervening
+                // stores or calls, so moving the eval into the for clause
+                // could observe different state. Keep those at the decl.
+                if (!isPure(declInits.at(r))) continue;
+                auto oit = owner.find(r);
+                if (oit != owner.end() && L.body.size() <= ownerSize[r]) continue;
+                bool ok = true;
+                for (const auto& [bid, rs] : blkReads) {
+                    if (rs.count(r) && !L.body.count(bid)) { ok = false; break; }
+                }
+                if (!ok) continue;
+                for (const auto& [bid, ws] : blkWrites) {
+                    if (ws.count(r) && !L.body.count(bid)) { ok = false; break; }
+                }
+                if (!ok) continue;
+                for (uint32_t q : ereadsOf[r]) {
+                    if (!readsSubsetOf(q, L.body)) { ok = false; break; }
+                }
+                if (!ok) continue;
+                owner[r] = h;
+                ownerSize[r] = L.body.size();
+            }
+        }
+        if (owner.empty()) return planned;
+
+        // Init exprs may only read regs that are not for-init candidates
+        // themselves — a planned reg's declaration is uninitialized, so any
+        // for-init reading it (in any clause order or loop) could observe
+        // garbage. Non-candidate regs keep defined decl-inits/`= 0`/params.
+        std::unordered_set<uint32_t> ownedRegs;
+        for (const auto& [r, h] : owner) ownedRegs.insert(r);
+
+        // Pass 2: group approved regs by owner loop (locals order inside each
+        // group for determinism). A loop whose pre-header is statement-free
+        // and whose planned regs share one type name can carry typed
+        // decl-inits (`for (int32_t t1 = 1, t2 = 0; ...)`) — the declarations
+        // then move into the for clause entirely. Mixed-type or non-empty
+        // pre-headers keep the untyped `name = expr` form plus an
+        // uninitialized top-level declaration.
+        std::unordered_map<int, std::vector<uint32_t>> byLoop;
+        for (uint32_t r : locals) {
+            const auto oit = owner.find(r);
+            if (oit == owner.end()) continue;
+            bool conflict = false;
+            for (uint32_t q : ereadsOf[r]) {
+                if (ownedRegs.count(q)) { conflict = true; break; }
+            }
+            if (conflict) continue;
+            byLoop[oit->second].push_back(r);
+        }
+        for (const auto& [h, regs] : byLoop) {
+            const auto lit = loops_.find(h);
+            if (lit == loops_.end()) continue;
+            const LoopRegion& L = lit->second;
+            bool typed = L.preHeader >= 0 &&
+                         fn_.blocks[L.preHeader].stmts.empty();
+            if (typed) {
+                const std::string tn = typeName(types_, regs.front());
+                for (uint32_t r : regs) {
+                    if (typeName(types_, r) != tn) { typed = false; break; }
+                }
+            }
+            for (uint32_t r : regs) {
+                if (typed) forDeclRegs_.insert(r);
+                plannedForInits_[h].push_back({r, declInits.at(r)});
+                planned.insert(r);
+            }
+        }
+
+        // Pass 3: typed decl-in-for for zero-drop pre-header assigns. When
+        // every pre-header stmt is a plain assign to a distinct zero-drop
+        // local (never read in the pre-header, all uses inside the loop) and
+        // the whole init clause — these plus any planned decl-inits — shares
+        // one type name with no clause expr reading a clause-declared reg,
+        // the declarations move into the for clause as well.
+        if (zeroDrops && !zeroDrops->empty()) {
+            std::unordered_set<uint32_t> localSet(locals.begin(), locals.end());
+            for (const auto& [h, L] : loops_) {
+                if (L.preHeader < 0 || !forEmittable(h, L) ||
+                    !singleEntryOf(h, L))
+                    continue;
+                auto& pre = fn_.blocks[L.preHeader].stmts;
+                if (pre.empty()) continue;
+                const auto pit = plannedForInits_.find(h);
+                std::unordered_set<uint32_t> plannedHere;
+                if (pit != plannedForInits_.end())
+                    for (const auto& [r, e] : pit->second) plannedHere.insert(r);
+
+                std::vector<std::pair<uint32_t, ExprPtr>> decls;
+                std::unordered_set<uint32_t> declRegs;
+                bool ok = true;
+                for (const auto& s : pre) {
+                    if (s.kind != StmtKind::Assign || s.dst == rv::X0 ||
+                        !localSet.count(s.dst) || !zeroDrops->count(s.dst) ||
+                        plannedHere.count(s.dst) || declRegs.count(s.dst) ||
+                        !s.value) {
+                        ok = false;
+                        break;
+                    }
+                    decls.push_back({s.dst, s.value});
+                    declRegs.insert(s.dst);
+                }
+                if (!ok || decls.empty()) continue;
+                if (pit != plannedForInits_.end())
+                    for (const auto& [r, e] : pit->second) declRegs.insert(r);
+
+                const std::string tn = typeName(types_, decls.front().first);
+                for (uint32_t r : declRegs) {
+                    if (typeName(types_, r) != tn) { ok = false; break; }
+                }
+                if (!ok) continue;
+                // No clause expr may read a clause-declared reg: a later
+                // declarator would be used before its declaration.
+                auto readsClauseReg = [&](const ExprPtr& e) {
+                    std::unordered_set<uint32_t> reads;
+                    collectReads(e, reads);
+                    for (uint32_t r : reads)
+                        if (declRegs.count(r)) return true;
+                    return false;
+                };
+                for (const auto& [r, e] : decls) {
+                    if (readsClauseReg(e)) { ok = false; break; }
+                }
+                if (ok && pit != plannedForInits_.end()) {
+                    for (const auto& [r, e] : pit->second) {
+                        if (readsClauseReg(e)) { ok = false; break; }
+                    }
+                }
+                if (!ok) continue;
+                forDeclRegs_.insert(declRegs.begin(), declRegs.end());
+                preDecls_[h] = std::move(decls);
+            }
+        }
+        return planned;
+    }
+
+private:
+    struct LoopCtx {
+        int header;
+        int exit;
+        const std::set<int>* body;
+        int latch = -1;  // for-loops only: consumed step block == continue
+    };
+    struct Region {
+        std::set<int> set;
+        bool valid = true;
+    };
+
+    Function& fn_;
+    const ElfFile& elf_;
+    bool returnsValue_;
+    const TypeMap* types_ = nullptr;
+    CalleeTypes* calleeTypes_ = nullptr;
+    const StructMap* structs_ = nullptr;
+    const ScalarObjectMap* scalarObjs_ = nullptr;
+    const RegNames* names_ = nullptr;
+    const FrameSlots* slots_ = nullptr;
+    const std::vector<LineMark>* lineMarks_ = nullptr;
+    bool fpReturn_ = false;
+    int virtualExit_ = 0;
+    std::unordered_map<uint32_t, int> blockAt_;
+    std::vector<std::vector<int>> rsucc_, rpreds_, fsucc_;
+    std::vector<int> rpo_, idom_, ipdom_;
+    std::unordered_map<int, LoopRegion> loops_;
+    std::vector<bool> consumed_;
+    std::set<int> guardMerged_;
+    std::set<int> needLabel_;
+    std::unordered_map<int, size_t> blockPos_;
+    // Loop header -> decl-init exprs to fold into the `for` init clause
+    // (populated by planForInits, consumed by emitLoop).
+    std::unordered_map<int, std::vector<std::pair<uint32_t, ExprPtr>>> plannedForInits_;
+    // Subset of planned for-init regs whose declarations move into the for
+    // clause as typed decls (`for (int32_t t1 = 1; ...)`) — only when the
+    // pre-header is statement-free and every planned reg shares one type, so
+    // the clause stays a valid single decl-specifier.
+    std::unordered_set<uint32_t> forDeclRegs_;
+    // Zero-drop pre-header assigns promoted to typed decl-inits, per loop
+    // header (populated by planForInits pass 3, consumed by emitLoop). When
+    // present for a loop, ALL its pre-header stmts are covered — they print
+    // as `type reg = expr` instead of plain assigns.
+    std::unordered_map<int, std::vector<std::pair<uint32_t, ExprPtr>>> preDecls_;
+    // Dense-switch enums recovered for this function (see recoverSwitchEnums);
+    // case labels on the matching blocks print enumerator names.
+    std::vector<SwitchEnum> switchEnums_;
+    std::vector<LoopCtx> ctx_;
+    // Loop headers (block ids) that need a synthetic `L_cont_<addr>:` label
+    // at the end of their body: emitted when a nested region contains an
+    // edge to an *enclosing* loop's header/latch, which C cannot express as
+    // continue/break (those bind the innermost loop only). Bit 1 = cont.
+    std::unordered_map<int, int> needLoopLabel_;
+    // out_ offset just before each structured loop's closing brace — where
+    // a deferred L_cont_ label is retrofitted (needLoopLabel_ may be set
+    // after the loop closes, e.g. by top-level goto emission).
+    std::unordered_map<int, size_t> contLabelPos_;
+    // Blocks folded into a `for` header clause (pre-header init, latch step,
+    // header cond) map to their loop's header id: they have no real label —
+    // blockPos_ sits before `for (`, so a goto there would re-run init.
+    std::unordered_map<int, int> clauseOwner_;
+    // Recovered constant-initializer regions (see ConstInitPlan): covered
+    // statements are skipped and store-region payloads (memcpy lines) are
+    // emitted at the run's first statement. Null when none were recovered.
+    const ConstInitPlan* cip_ = nullptr;
+    std::string out_;
+    int depth_ = 1;
+
+    static std::vector<int> rpoOf(const std::vector<std::vector<int>>& adj, int entry) {
+        const int n = static_cast<int>(adj.size());
+        std::vector<bool> seen(n, false);
+        std::vector<int> order;
+        std::vector<std::pair<int, size_t>> stack;
+        if (entry >= 0 && entry < n) {
+            seen[entry] = true;
+            stack.emplace_back(entry, 0);
+        }
+        while (!stack.empty()) {
+            const size_t top = stack.size() - 1;
+            const int id = stack[top].first;
+            if (stack[top].second < adj[id].size()) {
+                const int s = adj[id][stack[top].second++];
+                if (s >= 0 && s < n && !seen[s]) {
+                    seen[s] = true;
+                    stack.emplace_back(s, 0);
+                }
+            } else {
+                order.push_back(id);
+                stack.pop_back();
+            }
+        }
+        std::reverse(order.begin(), order.end());
+        return order;
+    }
+
+    static std::vector<int> domOf(const std::vector<std::vector<int>>& preds, int entry,
+                                  const std::vector<int>& rpo) {
+        const int n = static_cast<int>(preds.size());
+        std::vector<int> idom(n, -1), rpoNum(n, -1);
+        for (size_t i = 0; i < rpo.size(); ++i) rpoNum[rpo[i]] = static_cast<int>(i);
+        if (entry >= 0 && entry < n) idom[entry] = entry;
+        const auto intersect = [&](int a, int b) {
+            while (a != b) {
+                while (rpoNum[a] > rpoNum[b]) a = idom[a];
+                while (rpoNum[b] > rpoNum[a]) b = idom[b];
+            }
+            return a;
+        };
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (int b : rpo) {
+                if (b == entry) continue;
+                int newIdom = -1;
+                for (int p : preds[b]) {
+                    if (p < 0 || p >= n || idom[p] == -1) continue;
+                    newIdom = newIdom == -1 ? p : intersect(p, newIdom);
+                }
+                if (newIdom != -1 && idom[b] != newIdom) {
+                    idom[b] = newIdom;
+                    changed = true;
+                }
+            }
+        }
+        return idom;
+    }
+
+    bool dominates(int a, int b) const {
+        while (b >= 0 && b < static_cast<int>(idom_.size())) {
+            if (b == a) return true;
+            if (idom_[b] == b || idom_[b] == -1) break;
+            b = idom_[b];
+        }
+        return false;
+    }
+
+    void findLoops() {
+        const int n = static_cast<int>(fn_.blocks.size());
+        for (int u = 0; u < n; ++u) {
+            for (int h : rsucc_[u]) {
+                if (!dominates(h, u)) continue;  // backedge h <- u
+                std::set<int> body;
+                body.insert(h);
+                std::vector<int> stack{u};
+                while (!stack.empty()) {
+                    const int x = stack.back();
+                    stack.pop_back();
+                    if (body.count(x)) continue;
+                    body.insert(x);
+                    for (int p : rpreds_[x]) stack.push_back(p);
+                }
+                auto& L = loops_[h];
+                L.body.insert(body.begin(), body.end());
+            }
+        }
+        for (auto& [h, L] : loops_) {
+            std::set<int> exits;
+            for (int x : L.body) {
+                for (int s : rsucc_[x]) {
+                    if (!L.body.count(s)) exits.insert(s);
+                }
+            }
+            // Returns/external calls inside the body are fine; only real
+            // block exits constrain structuring. Multiple exits -> goto form.
+            if (exits.size() == 1) {
+                L.exit = *exits.begin();
+                L.structurable = true;
+            } else if (exits.empty()) {
+                L.exit = -1;
+                L.structurable = true;
+            }
+
+            // For-loop induction recovery: a pre-header block whose only
+            // successor is the loop header (the init) plus a latch block that
+            // jumps back to the header (the step) identify a `for` shape.
+            L.preHeader = -1;
+            L.latch = -1;
+            for (int p : rpreds_[h]) {
+                if (L.body.count(p)) continue;  // inside the loop: not a pre-header
+                if (rsucc_[p].size() != 1 || rsucc_[p][0] != h) continue;
+                L.preHeader = p;
+                break;
+            }
+            // Latch: body block with a back-edge to the header.
+            for (int x : L.body) {
+                for (int s : rsucc_[x]) {
+                    if (s == h) {
+                        L.latch = x;
+                        break;
+                    }
+                }
+                if (L.latch != -1) break;
+            }
+        }
+    }
+
+    void line(const std::string& s) {
+        if (s.empty()) return;  // suppressed statements (e.g. spill self-assigns)
+        out_.append(static_cast<size_t>(depth_) * 2, ' ');
+        out_ += s;
+        out_ += '\n';
+    }
+
+    // Emits a block's statements, skipping statements covered by a recovered
+    // constant-initializer region and emitting the region's payload (a
+    // memcpy line for store runs) where the run started. Every site that
+    // prints a block's stmt list must go through here so covered statements
+    // cannot leak into the output twice (once as payload, once as stmts).
+    void emitStmts(int blockId) {
+        const BasicBlock& block = fn_.blocks[blockId];
+        for (size_t i = 0; i < block.stmts.size(); ++i) {
+            if (cip_) {
+                if (const auto* pl = cip_->payload(blockId, i))
+                    for (const std::string& t : *pl) line(t);
+                if (cip_->skips(blockId, i)) continue;
+            }
+            line(stmtText(block.stmts[i], elf_, types_, calleeTypes_, structs_,
+                          scalarObjs_, names_, slots_));
+        }
+    }
+
+    void gotoLabel(int b) {
+        line(gotoTargetText(b));
+    }
+
+    bool regionClean(const std::set<int>& body, const std::set<int>& stop) const {
+        for (int x : body) {
+            if (consumed_[x] || stop.count(x)) return false;
+        }
+        return true;
+    }
+
+    // Case-label text for a switch value: the enumerator name when the
+    // block's switch qualified for enum recovery, else the bare integer.
+    std::string caseValueText(int blockId, int64_t value) const {
+        for (const SwitchEnum& e : switchEnums_) {
+            if (e.blockId != blockId) continue;
+            const auto it = e.labelOf.find(value);
+            if (it != e.labelOf.end()) return it->second;
+            break;
+        }
+        return std::to_string(value);
+    }
+
+    // Emits starting at cur (which the caller guarantees is fresh). Returns
+    // the stop block reached, or -1 when every path ended explicitly.
+    int emitSeq(int cur, const std::set<int>& stop) {
+        // Skip pre-headers of unconsumed structurable loops that have a clean
+        // for-loop shape: emitLoop will consume the init and emit a `for`.
+        for (auto& [h, L] : loops_) {
+            if (L.preHeader == cur && !consumed_[h] && L.structurable &&
+                !stop.count(h) && regionClean(L.body, stop)) {
+                if (forEmittable(h, L)) {
+                    consumed_[cur] = true;
+                    if (fn_.blocks[cur].succ.size() == 1) {
+                        return advance(fn_.blocks[cur].succ[0], stop);
+                    }
+                    return -1;
+                }
+            }
+        }
+        auto lit = loops_.find(cur);
+        if (lit != loops_.end() && lit->second.structurable && !stop.count(cur) &&
+            regionClean(lit->second.body, stop)) {
+            return emitLoop(cur, lit->second, stop);
+        }
+        consumed_[cur] = true;
+        blockPos_[cur] = out_.size();
+        const BasicBlock& block = fn_.blocks[cur];
+        emitStmts(cur);
+        const Terminator& term = block.term;
+        switch (term.kind) {
+            case TermKind::Return:
+                if (!returnsViaCall(block, elf_, calleeTypes_))
+                    line(returnStmt(term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_));
+                return -1;
+            case TermKind::TailCall:
+                line(retCallText(elf_, calleeTypes_, term.target, term.argCount,
+                                 term.fpArgCount, types_,
+                                 term.tailArgs.empty() ? nullptr : &term.tailArgs,
+                                 structs_, scalarObjs_, names_, slots_, fpReturn_));
+                return -1;
+            case TermKind::IndirectJump: {
+                ExprPrinter printer(types_, &elf_, structs_, scalarObjs_, names_, slots_);
+                if (term.isSwitch) {
+                    line("switch (" + printer.print(term.switchIndex, 0) + ") {");
+                    depth_++;
+                    // Inline-case switch structuring (M7): emit each case body
+                    // inline when it is a single block that nothing else needs
+                    // a label for; otherwise emit a `case N: goto L_x;` arm.
+                    // Per-body classification keeps common shapes working —
+                    // e.g. a default block shared with a bounds-check guard
+                    // stays a goto arm while the other cases inline.
+                    struct SwitchBody {
+                        int64_t value;
+                        uint32_t addr;
+                        int id;
+                        bool isDefault;
+                    };
+                    std::vector<SwitchBody> bodies;
+                    for (const auto& c : term.switchCases) {
+                        auto it = blockAt_.find(c.second);
+                        bodies.push_back({c.first, c.second,
+                                          it != blockAt_.end() ? it->second : -1, false});
+                    }
+                    {
+                        auto defIt = blockAt_.find(term.switchDefault);
+                        bodies.push_back({0, term.switchDefault,
+                                          defIt != blockAt_.end() ? defIt->second : -1, true});
+                    }
+
+                    const int nb = static_cast<int>(bodies.size());
+                    const int nBlocks = static_cast<int>(fn_.blocks.size());
+                    // Case values may share one target block. Every occurrence
+                    // of a duplicated id must take the armed `goto` path:
+                    // inlining the first occurrence would consume the block
+                    // without recording blockPos_, leaving the later `goto
+                    // L_<addr>` with no label to land on.
+                    std::unordered_map<int, int> bodyIdCount;
+                    for (const auto& b : bodies)
+                        if (b.id >= 0) ++bodyIdCount[b.id];
+                    std::unordered_set<int> dupBodyIds;
+                    for (const auto& [id, cnt] : bodyIdCount)
+                        if (cnt > 1) dupBodyIds.insert(id);
+                    std::vector<char> arm(nb, 0);
+                    std::vector<int> fallTarget(nb, -1);
+                    std::unordered_map<int, int> idToIdx;
+                    std::set<int> bodyIds;
+                    for (int i = 0; i < nb; ++i) {
+                        const int id = bodies[i].id;
+                        if (id < 0 || id == cur || consumed_[id] || stop.count(id) ||
+                            dupBodyIds.count(id) || idToIdx.count(id)) {
+                            arm[i] = 1;
+                        } else {
+                            idToIdx[id] = i;
+                            bodyIds.insert(id);
+                        }
+                    }
+
+                    // Monotone classification: hard term/pred failures arm a
+                    // body; join conflicts and bad fallthroughs arm more.
+                    // Arms only grow, so this reaches a fixpoint.
+                    for (bool changed = true; changed;) {
+                        changed = false;
+                        for (int i = 0; i < nb && !arm[i]; ++i) {
+                            const auto& bb = fn_.blocks[bodies[i].id];
+                            bool bad = false;
+                            switch (bb.term.kind) {
+                                case TermKind::Return:
+                                case TermKind::TailCall:
+                                    break;
+                                case TermKind::Jump:
+                                    for (int s : bb.succ) {
+                                        if (s < 0 || s >= nBlocks || bodyIds.count(s)) bad = true;
+                                    }
+                                    break;
+                                case TermKind::Fall: {
+                                    auto it = blockAt_.find(bb.end);
+                                    if (it == blockAt_.end()) {
+                                        bad = true;
+                                    } else {
+                                        fallTarget[i] = it->second;
+                                    }
+                                    break;
+                                }
+                                default:
+                                    bad = true;
+                                    break;
+                            }
+                            if (!bad) {
+                                for (int p : rpreds_[bodies[i].id]) {
+                                    if (p == cur) continue;
+                                    const auto pit = idToIdx.find(p);
+                                    if (pit == idToIdx.end() || arm[pit->second]) {
+                                        bad = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (bad) {
+                                arm[i] = 1;
+                                changed = true;
+                            }
+                        }
+                        // Join targets among surviving Jump bodies.
+                        std::set<int> joins;
+                        for (int i = 0; i < nb; ++i) {
+                            if (arm[i]) continue;
+                            const auto& bb = fn_.blocks[bodies[i].id];
+                            if (bb.term.kind != TermKind::Jump) continue;
+                            for (int s : bb.succ) joins.insert(s);
+                        }
+                        const bool joinConflict = joins.size() > 1;
+                        const int joinBlock = joins.size() == 1 ? *joins.begin() : -1;
+                        for (int i = 0; i < nb && !arm[i]; ++i) {
+                            const auto& bb = fn_.blocks[bodies[i].id];
+                            if (bb.term.kind == TermKind::Jump && joinConflict) {
+                                arm[i] = 1;
+                                changed = true;
+                                continue;
+                            }
+                            if (bb.term.kind == TermKind::Fall && fallTarget[i] != -1) {
+                                const int expected = i + 1 < nb ? bodies[i + 1].id : joinBlock;
+                                if (expected == -1 || fallTarget[i] != expected) {
+                                    arm[i] = 1;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+
+                    // Recompute the join among the final inline Jump bodies.
+                    int joinBlock = -1;
+                    {
+                        std::set<int> joins;
+                        for (int i = 0; i < nb; ++i) {
+                            if (arm[i]) continue;
+                            const auto& b = fn_.blocks[bodies[i].id];
+                            if (b.term.kind == TermKind::Jump) {
+                                for (int s : b.succ) joins.insert(s);
+                            }
+                        }
+                        if (joins.size() == 1) joinBlock = *joins.begin();
+                    }
+
+                    // Multi-block body expansion: an armed body may still
+                    // inline when its private region — blocks reachable only
+                    // through the body entry — exits solely to the join (or
+                    // nowhere, i.e. every path returns). A successor joins
+                    // the region only when ALL its preds are already inside,
+                    // which rejects shared tails, the join itself, and every
+                    // other case entry. Exits to anything else (the next
+                    // case, loop actions, outer stops, labels) disqualify
+                    // the body: emitSeq's internal branches may only stop at
+                    // ONE join, so fallthrough is left to single-block bodies.
+                    std::vector<char> multi(nb, 0);
+                    {
+                        const int nB = static_cast<int>(fn_.blocks.size());
+                        std::set<int> bodyIdSet;
+                        for (const auto& b : bodies) {
+                            if (b.id >= 0) bodyIdSet.insert(b.id);
+                        }
+                        std::vector<std::set<int>> exitsOf(nb);
+                        for (int i = 0; i < nb; ++i) {
+                            if (!arm[i] || bodies[i].id < 0) continue;
+                            std::set<int> region{bodies[i].id};
+                            std::set<int>& exits = exitsOf[i];
+                            std::vector<int> wl{bodies[i].id};
+                            while (!wl.empty()) {
+                                const int x = wl.back();
+                                wl.pop_back();
+                                for (int s : rsucc_[x]) {
+                                    if (s < 0 || s >= nB || region.count(s)) continue;
+                                    if (bodyIdSet.count(s) || consumed_[s] || s == cur) {
+                                        exits.insert(s);
+                                        continue;
+                                    }
+                                    bool priv = true;
+                                    for (int p : rpreds_[s]) {
+                                        if (!region.count(p)) {
+                                            priv = false;
+                                            break;
+                                        }
+                                    }
+                                    if (priv) {
+                                        region.insert(s);
+                                        wl.push_back(s);
+                                    } else {
+                                        exits.insert(s);
+                                    }
+                                }
+                            }
+                        }
+                        // Join-forwarding: an exit block that reaches the join
+                        // through only single-continuation edges (straight-line
+                        // code, or blocks whose every edge lands on the same
+                        // successor — shared `goto join` tails) is
+                        // join-compatible: emitSeq inlines it inside the arm
+                        // and the chain stops at the join like any other
+                        // path. Bodies whose exits resolve to DIFFERENT joins
+                        // still stay goto arms — emitSeq can only express one
+                        // continuation per body.
+                        //
+                        // fwdToJoin(e, J): true when e == J's forward cone —
+                        // walking unique-successor edges from e reaches J
+                        // without branching, cycling, or crossing a case entry,
+                        // the dispatch block, or an already-emitted block
+                        // (those emit gotos/labels instead of inlining).
+                        const auto singleSucc = [&](int x, int& next) -> bool {
+                            next = -1;
+                            for (int s : rsucc_[x]) {
+                                if (s < 0 || s >= nB) return false;
+                                if (next == -1) next = s;
+                                else if (next != s) return false;
+                            }
+                            return next != -1;
+                        };
+                        const auto fwdToJoin = [&](int e, int J) -> bool {
+                            int x = e;
+                            std::unordered_set<int> seen;
+                            for (int steps = 0; steps < nB + 8; ++steps) {
+                                if (x == J) return true;
+                                if (x < 0 || x >= nB || seen.count(x) ||
+                                    bodyIdSet.count(x) || x == cur ||
+                                    consumed_[x]) {
+                                    return false;
+                                }
+                                seen.insert(x);
+                                int next = -1;
+                                if (!singleSucc(x, next)) return false;
+                                x = next;
+                            }
+                            return false;
+                        };
+                        // Ultimate single-continuation sink of e: the first
+                        // block where the forward chain diverges (multi-edge
+                        // or no successors). Only used to PROPOSE join
+                        // candidates — viability is rechecked per exit by
+                        // fwdToJoin, so a bogus sink just loses the vote.
+                        const auto sinkOf = [&](int e) -> int {
+                            int x = e;
+                            std::unordered_set<int> seen;
+                            for (int steps = 0; steps < nB + 8; ++steps) {
+                                if (x < 0 || x >= nB || seen.count(x)) return -1;
+                                seen.insert(x);
+                                int next = -1;
+                                if (!singleSucc(x, next)) return x;
+                                x = next;
+                            }
+                            return -1;
+                        };
+                        int expJoin = joinBlock;
+                        if (expJoin == -1) {
+                            // Candidate joins: every raw exit first (stopping
+                            // earlier inlines less), then each exit's ultimate
+                            // sink (covers exits that are themselves forward
+                            // stubs to a shared join). A candidate is viable
+                            // only when EVERY exit of EVERY armed body is the
+                            // candidate or forwards to it.
+                            std::vector<int> candRaw, candSink;
+                            {
+                                std::set<int> raw, sinks;
+                                for (int i = 0; i < nb; ++i) {
+                                    if (!arm[i] || bodies[i].id < 0 ||
+                                        dupBodyIds.count(bodies[i].id))
+                                        continue;
+                                    for (int e : exitsOf[i]) {
+                                        raw.insert(e);
+                                        const int s = sinkOf(e);
+                                        if (s != -1) sinks.insert(s);
+                                    }
+                                }
+                                for (int c : raw) {
+                                    if (c >= 0 && c < nB && !bodyIdSet.count(c) &&
+                                        c != cur)
+                                        candRaw.push_back(c);
+                                }
+                                for (int c : sinks) {
+                                    if (c >= 0 && c < nB && !bodyIdSet.count(c) &&
+                                        c != cur &&
+                                        std::find(candRaw.begin(), candRaw.end(),
+                                                  c) == candRaw.end())
+                                        candSink.push_back(c);
+                                }
+                            }
+                            auto viable = [&](int c) {
+                                for (int i = 0; i < nb; ++i) {
+                                    if (!arm[i] || bodies[i].id < 0 ||
+                                        dupBodyIds.count(bodies[i].id))
+                                        continue;
+                                    for (int e : exitsOf[i]) {
+                                        if (e != c && !fwdToJoin(e, c))
+                                            return false;
+                                    }
+                                }
+                                return true;
+                            };
+                            for (int c : candRaw) {
+                                if (viable(c)) { expJoin = c; break; }
+                            }
+                            if (expJoin == -1) {
+                                for (int c : candSink) {
+                                    if (viable(c)) { expJoin = c; break; }
+                                }
+                            }
+                            if (expJoin == -1 && !candRaw.empty() &&
+                                !candSink.empty()) {
+                                expJoin = -2;  // conflicting joins: no expansion
+                            }
+                        }
+                        for (int i = 0; i < nb && expJoin != -2; ++i) {
+                            // Duplicated ids stay pure gotos: expanding the
+                            // same block under two case labels via emitSeq
+                            // would emit it twice and corrupt blockPos_.
+                            if (!arm[i] || bodies[i].id < 0 ||
+                                dupBodyIds.count(bodies[i].id)) continue;
+                            const auto& ex = exitsOf[i];
+                            bool ok = ex.empty();
+                            if (!ok && expJoin != -1 && !bodyIdSet.count(expJoin)) {
+                                ok = true;
+                                for (int e : ex) {
+                                    if (e != expJoin && !fwdToJoin(e, expJoin)) {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (ok) {
+                                multi[i] = 1;
+                                if (joinBlock == -1 && expJoin != -1) joinBlock = expJoin;
+                            }
+                        }
+                    }
+
+                    auto armGoto = [&](const std::string& prefix, const SwitchBody& body) {
+                        out_.append(static_cast<size_t>(depth_) * 2, ' ');
+                        if (body.id >= 0) {
+                            needLabel_.insert(body.id);
+                            out_ += prefix + "goto L_" + hexDigits(body.addr) + ";\n";
+                        } else {
+                            // No block backs this arm (switch recovery
+                            // verifies every target, so this is a latent
+                            // path): never emit a goto to a label that
+                            // cannot exist.
+                            out_ += prefix + "/* unresolved switch arm -> 0x" +
+                                   hexDigits(body.addr) + " */\n";
+                        }
+                    };
+
+                    for (int i = 0; i < nb; ++i) {
+                        const SwitchBody& body = bodies[i];
+                        if (multi[i]) {
+                            line(body.isDefault ? "default:"
+                                                : "case " + caseValueText(cur, body.value) + ":");
+                            std::set<int> bstop;
+                            if (joinBlock != -1) bstop.insert(joinBlock);
+                            depth_++;
+                            const int r = emitSeq(body.id, bstop);
+                            depth_--;
+                            if (r >= 0 && r == joinBlock) line("break;");
+                            // r == -1 means every path returned or looped away.
+                            continue;
+                        }
+                        if (arm[i]) {
+                            armGoto(body.isDefault ? "default: "
+                                                   : "case " + caseValueText(cur, body.value) + ": ",
+                                    body);
+                            continue;
+                        }
+                        const int targetId = body.id;
+                        consumed_[targetId] = true;
+                        // Record the emission position so a `goto` into this
+                        // body (case->case edge, shared forwarder) retrofits a
+                        // label here instead of dangling.
+                        blockPos_[targetId] = out_.size();
+                        const BasicBlock& cb = fn_.blocks[targetId];
+                        line(body.isDefault ? "default:"
+                                            : "case " + caseValueText(cur, body.value) + ":");
+                        depth_++;
+                        emitStmts(targetId);
+                        switch (cb.term.kind) {
+                            case TermKind::Return:
+                                if (!returnsViaCall(cb, elf_, calleeTypes_))
+                                    line(returnStmt(cb.term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_));
+                                break;
+                            case TermKind::TailCall:
+                                line(retCallText(elf_, calleeTypes_, cb.term.target,
+                                                 cb.term.argCount, cb.term.fpArgCount, types_,
+                                                 cb.term.tailArgs.empty()
+                                                     ? nullptr
+                                                     : &cb.term.tailArgs,
+                                                 structs_, scalarObjs_, names_,
+                                                 slots_, fpReturn_));
+                                break;
+                            case TermKind::Jump:
+                                line("break;");
+                                break;
+                            case TermKind::Fall:
+                                break;  // verified fallthrough to next body/join
+                            default:
+                                line("goto L_" + hexDigits(cb.start) + ";");
+                                break;
+                        }
+                        depth_--;
+                    }
+                    depth_--;
+                    line("}");
+                    // `break` exits to whatever is emitted next, so the join
+                    // block must be emitted immediately after the switch.
+                    if (joinBlock != -1) return advance(joinBlock, stop);
+                    return -1;
+                }
+                line("goto *((void *)(intptr_t)(" + printer.print(term.targetExpr, 0) +
+                     "));  /* indirect */");
+                return -1;
+            }
+            case TermKind::Fall: {
+                auto it = blockAt_.find(block.end);
+                if (it == blockAt_.end()) {
+                    line(returnStmt(block.term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_));
+                    return -1;
+                }
+                return advance(it->second, stop);
+            }
+            case TermKind::Jump:
+                return advance(blockAt_.at(term.target), stop);
+            case TermKind::CondJump:
+                return emitCond(cur, stop);
+        }
+        return -1;
+    }
+
+    // `goto` for an edge from a nested region to an enclosing loop's header
+    // or latch. The label sits at the loop's body end, so reaching it runs
+    // the loop's continue semantics: the for-step + condition for `for`,
+    // the condition re-test for `while`/`do-while`. (A `for` header edge is
+    // unreachable — forEmittable pins header preds to {preHeader, latch} —
+    // and a do-while header edge is excluded by its single-pred check.)
+    std::string outerLoopGoto(int ctxIdx) {
+        const LoopCtx& O = ctx_[ctxIdx];
+        needLoopLabel_[O.header] |= 1;
+        return "goto L_cont_" + hexDigits(fn_.blocks[O.header].start) + ";";
+    }
+
+    // Records where this loop's deferred L_cont_ label belongs (end of its
+    // body, before the closing brace). The label itself is retrofitted by
+    // emit() only if needLoopLabel_ ends up referencing it.
+    void emitContLabel(int h) { contLabelPos_[h] = out_.size(); }
+
+    // Text for `goto <block>`: for-clause blocks have no real label — their
+    // blockPos_ sits before `for (`, so a goto there re-runs the init.
+    // Redirect to the owning loop's continue label (continue semantics:
+    // for-step + condition, or condition re-test for while/do-while).
+    std::string gotoTargetText(int S) {
+        const auto it = clauseOwner_.find(S);
+        if (it != clauseOwner_.end()) {
+            needLoopLabel_[it->second] |= 1;
+            return "goto L_cont_" + hexDigits(fn_.blocks[it->second].start) + ";";
+        }
+        needLabel_.insert(S);
+        return "goto L_" + hexDigits(fn_.blocks[S].start) + ";";
+    }
+
+    // True when S is the header or latch of any enclosing (non-innermost)
+    // loop context — the goto-target cases advance/actionText must emit.
+    bool outerLoopTarget(int S) const {
+        for (size_t i = ctx_.size() - 1; i-- > 0;) {
+            const LoopCtx& O = ctx_[i];
+            if (S == O.header || (O.latch != -1 && S == O.latch)) return true;
+        }
+        return false;
+    }
+
+    // Move control to S: break/continue inside loops, silent stop at region
+    // joins, goto for anything already emitted or outside the loop body.
+    int advance(int S, const std::set<int>& stop) {
+        if (!ctx_.empty()) {
+            const LoopCtx& L = ctx_.back();
+            if (S == L.header || (L.latch != -1 && S == L.latch)) {
+                line("continue;");
+                return -1;
+            }
+            if (S == L.exit) {
+                line("break;");
+                return -1;
+            }
+            if (outerLoopTarget(S)) {
+                for (size_t i = ctx_.size() - 1; i-- > 0;) {
+                    const LoopCtx& O = ctx_[i];
+                    if (S == O.header || (O.latch != -1 && S == O.latch)) {
+                        line(outerLoopGoto(static_cast<int>(i)));
+                        return -1;
+                    }
+                }
+            }
+            if (!L.body->count(S)) {
+                gotoLabel(S);
+                return -1;
+            }
+        }
+        if (stop.count(S)) return S;
+        if (consumed_[S]) {
+            gotoLabel(S);
+            return -1;
+        }
+        return emitSeq(S, stop);
+    }
+
+    bool isAction(int S, const std::set<int>& stop) const {
+        if (!ctx_.empty()) {
+            const LoopCtx& L = ctx_.back();
+            if (S == L.header || S == L.exit || (L.latch != -1 && S == L.latch)) return true;
+            if (!L.body->count(S) || outerLoopTarget(S)) return true;
+        }
+        if (stop.count(S)) return false;
+        return consumed_[S];
+    }
+
+    std::string actionText(int S) {
+        if (!ctx_.empty()) {
+            const LoopCtx& L = ctx_.back();
+            if (S == L.header || (L.latch != -1 && S == L.latch)) return "continue;";
+            if (S == L.exit) return "break;";
+            if (outerLoopTarget(S)) {
+                for (size_t i = ctx_.size() - 1; i-- > 0;) {
+                    const LoopCtx& O = ctx_[i];
+                    if (S == O.header || (O.latch != -1 && S == O.latch))
+                        return outerLoopGoto(static_cast<int>(i));
+                }
+            }
+        }
+        return gotoTargetText(S);
+    }
+
+    Region reach(int start, int J, const std::set<int>& stop, int cur) {
+        Region r;
+        if (start == J) return r;
+        const int n = static_cast<int>(fn_.blocks.size());
+        std::vector<int> stack{start};
+        while (!stack.empty()) {
+            const int x = stack.back();
+            stack.pop_back();
+            if (x == J || r.set.count(x)) continue;
+            if (x < 0 || x >= n || consumed_[x] || x == cur || stop.count(x)) {
+                r.valid = false;
+                continue;
+            }
+            r.set.insert(x);
+            for (int s : rsucc_[x]) stack.push_back(s);
+        }
+        return r;
+    }
+
+    bool exitsOk(const Region& r, int J, const std::set<int>& stop) const {
+        for (int x : r.set) {
+            for (int s : rsucc_[x]) {
+                if (r.set.count(s) || s == J || stop.count(s)) continue;
+                if (!ctx_.empty()) {
+                    const LoopCtx& L = ctx_.back();
+                    if (s == L.header || s == L.exit) continue;
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool sealed(const Region& r) const {
+        for (int x : r.set) {
+            for (int s : rsucc_[x]) {
+                if (!r.set.count(s)) return false;
+            }
+        }
+        return true;
+    }
+
+    static bool disjoint(const std::set<int>& a, const std::set<int>& b) {
+        for (int x : a) {
+            if (b.count(x)) return false;
+        }
+        return true;
+    }
+
+    static std::set<int> stopPlus(const std::set<int>& stop, int J) {
+        std::set<int> s = stop;
+        s.insert(J);
+        return s;
+    }
+
+    // Guarded do-while -> while absorption: `if (c) { do { B } while (c); }`
+    // where the guard's other edge is the loop exit and the do-while's
+    // continue condition equals the entering condition is exactly
+    // `while (c) { B }`. h is the loop-header candidate on the entering
+    // edge, exitBlk the block on the other edge (must be L.exit), and
+    // enterCond the condition under which the loop is entered. Returns the
+    // emitSeq-style next block, or -2 when the shape does not match.
+    int emitGuardedWhile(int cur, int h, int exitBlk, const ExprPtr& enterCond,
+                         const std::set<int>& stop) {
+        auto lit = loops_.find(h);
+        if (lit == loops_.end()) return -2;
+        const LoopRegion& L = lit->second;
+        if (!L.structurable || L.exit != exitBlk || L.exit < 0) return -2;
+        if (consumed_[h] || stop.count(h)) return -2;
+        if (!regionClean(L.body, stop)) return -2;
+        const BasicBlock& header = fn_.blocks[h];
+        if (header.term.kind != TermKind::CondJump) return -2;
+        auto tIt = blockAt_.find(header.term.target);
+        auto fIt = blockAt_.find(header.term.fallthrough);
+        const int T = tIt != blockAt_.end() ? tIt->second : -1;
+        const int F = fIt != blockAt_.end() ? fIt->second : -1;
+        const bool tExit = T == L.exit, fExit = F == L.exit;
+        if (tExit == fExit) return -2;
+        const int bodyNext = tExit ? F : T;
+        if (bodyNext < 0 || bodyNext == h || !L.body.count(bodyNext)) return -2;
+        // Single-entry: the header's only outside predecessor is this guard.
+        for (int p : rpreds_[h]) {
+            if (p != cur && !L.body.count(p)) return -2;
+        }
+        ExprPtr cont = tidyCond(header.term.cond);
+        if (tExit) cont = negateCond(cont);  // exit on true -> continue on false
+        if (!sameExpr(cont, enterCond)) return -2;
+
+        // The machine evaluates the header test before the bodyNext path
+        // runs; `while (enterCond)` re-tests after the whole body. The
+        // rotation is only faithful when no statement on the body path
+        // (every loop block except the header, whose own stmts feed both
+        // tests on the same schedule) redefines a register the condition
+        // reads. Calls/syscalls clobber all caller-saved registers.
+        std::unordered_set<uint32_t> condReads;
+        collectReads(enterCond, condReads);
+        auto clobbersCondRead = [&](const Stmt& s) {
+            if (s.kind == StmtKind::Assign)
+                return condReads.count(s.dst) != 0;
+            if (s.kind == StmtKind::Call || s.kind == StmtKind::Syscall) {
+                for (uint32_t r = 0; r < 32; ++r)
+                    if (isCallerSaved(r) && condReads.count(r)) return true;
+                for (uint32_t r = rv::F0; r <= rv::F31; ++r)
+                    if (isCallerSaved(r) && condReads.count(r)) return true;
+            }
+            return false;
+        };
+        if (!condReads.empty()) {
+            for (int b : L.body) {
+                if (b == h) continue;
+                for (const Stmt& s : fn_.blocks[b].stmts) {
+                    if (clobbersCondRead(s)) return -2;
+                }
+            }
+            // Header stmts run before the machine's exit test but inside
+            // the emitted while body — after the test. When they redefine
+            // a condition register the two evaluations diverge (the machine
+            // may skip the body on the failing iteration while C already
+            // ran it), so the rotation is only safe if the body path is
+            // statement-free and its extra run is unobservable.
+            bool headerClobbers = false;
+            for (const Stmt& s : header.stmts) {
+                if (clobbersCondRead(s)) { headerClobbers = true; break; }
+            }
+            if (headerClobbers) {
+                for (int b : L.body) {
+                    if (b != h && !fn_.blocks[b].stmts.empty()) return -2;
+                }
+            }
+        }
+        // Memory dimension: when the condition loads memory, a header
+        // Store/Call/Syscall changes what the rotated `while` test observes
+        // — the machine's exit test runs AFTER header.stmts while C's
+        // `while (enterCond)` test runs before them. (Independent of
+        // condReads: an absolute-address load reads no registers.)
+        if (exprHasLoad(enterCond)) {
+            for (const Stmt& s : header.stmts) {
+                if (s.kind == StmtKind::Store || s.kind == StmtKind::Call ||
+                    s.kind == StmtKind::Syscall) return -2;
+            }
+        }
+
+        std::set<int> innerStop = stop;
+        innerStop.insert(h);
+        innerStop.insert(L.exit);
+        consumed_[h] = true;
+        blockPos_[h] = out_.size();
+        ctx_.push_back({h, L.exit, &L.body});
+        ExprPrinter printer(types_, &elf_, structs_, scalarObjs_, names_, slots_);
+        line("while (" + printer.print(enterCond, 0) + ") {");
+        depth_++;
+        emitStmts(h);
+        emitSeq(bodyNext, innerStop);
+        const std::string tail =
+            std::string(static_cast<size_t>(depth_) * 2, ' ') + "continue;\n";
+        if (out_.size() >= tail.size() &&
+            out_.compare(out_.size() - tail.size(), tail.size(), tail) == 0) {
+            out_.erase(out_.size() - tail.size());
+        }
+        emitContLabel(h);
+        depth_--;
+        line("}");
+        ctx_.pop_back();
+        return advance(L.exit, stop);
+    }
+
+    int emitCond(int cur, const std::set<int>& stop) {
+        const Terminator& term = fn_.blocks[cur].term;
+        ExprPrinter printer(types_, &elf_, structs_, scalarObjs_, names_, slots_);
+        auto trueIt = blockAt_.find(term.target);
+        auto falseIt = blockAt_.find(term.fallthrough);
+        int T = trueIt != blockAt_.end() ? trueIt->second : -1;
+        int F = falseIt != blockAt_.end() ? falseIt->second : -1;
+        std::string cond = printer.print(tidyCond(term.cond), 0);
+        std::string ncond = printer.print(negateCond(tidyCond(term.cond)), 0);
+
+        // Edges leaving the function become conditional tail calls.
+        if (T == -1 && F == -1) {
+            line("if (" + cond + ") " +
+                 condCallText(elf_, calleeTypes_, term.target, term.argCount,
+                              term.fpArgCount, types_, structs_, scalarObjs_,
+                              names_, slots_, fpReturn_));
+            line(retCallText(elf_, calleeTypes_, term.fallthrough,
+                             term.argCount, term.fpArgCount, types_, nullptr,
+                             structs_, scalarObjs_, names_, slots_, fpReturn_));
+            return -1;
+        }
+        if (T == -1) {
+            line("if (" + cond + ") " +
+                 condCallText(elf_, calleeTypes_, term.target, term.argCount,
+                              term.fpArgCount, types_, structs_, scalarObjs_,
+                              names_, slots_, fpReturn_));
+            return advance(F, stop);
+        }
+        if (F == -1) {
+            line("if (" + ncond + ") " +
+                 condCallText(elf_, calleeTypes_, term.fallthrough,
+                              term.argCount, term.fpArgCount, types_, structs_,
+                              scalarObjs_, names_, slots_, fpReturn_));
+            return advance(T, stop);
+        }
+
+        // Guarded do-while absorption: `if (c) { do {...} while (c) } exit`
+        // is a while loop. Try the true edge as header (enter on cond) and
+        // the false edge (enter on !cond) before generic if/else handling.
+        {
+            const ExprPtr enterT = tidyCond(term.cond);
+            const int r1 = emitGuardedWhile(cur, T, F, enterT, stop);
+            if (r1 != -2) return r1;
+            const ExprPtr enterF = negateCond(enterT);
+            const int r2 = emitGuardedWhile(cur, F, T, enterF, stop);
+            if (r2 != -2) return r2;
+        }
+
+        // Guard merging: an arm that is itself a statement-free conditional
+        // branching back to the same outcome folds into the condition —
+        // `if (c1) { if (c2) A } else B` with shared B becomes
+        // `if (c1 && c2) A else B`, and the dual gives `||`. Only blocks with
+        // no statements merge: a block computing values for its branch must
+        // stay a nested if so those assignments are emitted. Short-circuit
+        // `&&`/`||` matches the machine exactly — the second condition (and
+        // any loads inside it) evaluates only when the first guard passes.
+        bool merged = false;
+        for (;;) {
+            const auto guardBlock = [&](int arm) -> const BasicBlock* {
+                if (arm < 0 || arm == cur || consumed_[arm] || stop.count(arm)) return nullptr;
+                const BasicBlock& b = fn_.blocks[arm];
+                if (b.term.kind != TermKind::CondJump || !b.stmts.empty()) return nullptr;
+                for (int p : rpreds_[arm]) {
+                    if (p != cur) return nullptr;
+                }
+                return &b;
+            };
+            const auto succId = [&](const Terminator& t, bool truth) -> int {
+                const auto it = blockAt_.find(truth ? t.target : t.fallthrough);
+                return it != blockAt_.end() ? it->second : -1;
+            };
+            const BasicBlock* gb = nullptr;
+            bool asAnd = false;
+            int arm = -1, nextArm = -1;
+            if (const BasicBlock* g = guardBlock(T)) {
+                if (succId(g->term, false) == F) {
+                    gb = g; asAnd = true; arm = T; nextArm = succId(g->term, true);
+                }
+            }
+            if (!gb) {
+                if (const BasicBlock* g = guardBlock(F)) {
+                    if (succId(g->term, true) == T) {
+                        gb = g; asAnd = false; arm = F; nextArm = succId(g->term, false);
+                    }
+                }
+            }
+            if (!gb || nextArm < 0) break;
+            const std::string c2 = printer.print(tidyCond(gb->term.cond), 0);
+            cond = "(" + cond + ")" + (asAnd ? " && " : " || ") + "(" + c2 + ")";
+            if (asAnd) T = nextArm; else F = nextArm;
+            consumed_[arm] = true;
+            guardMerged_.insert(arm);
+            merged = true;
+        }
+        if (merged) ncond = "!(" + cond + ")";
+
+        // One-sided branches: break / continue / goto.
+        if (isAction(T, stop)) {
+            line("if (" + cond + ") " + actionText(T));
+            return advance(F, stop);
+        }
+        if (isAction(F, stop)) {
+            line("if (" + ncond + ") " + actionText(F));
+            return advance(T, stop);
+        }
+
+        // Continue-arm: inside a loop, one branch can be a self-contained
+        // region whose only exits jump back to the header/latch — the
+        // collatz odd-block shape, laid out after the exit so the
+        // postdominator join swallows the whole loop and generic if/else
+        // cannot form. Emit `if (c) { ...; continue; }` and let the other
+        // side fall through. The region must be single-entry (only the
+        // branch edge enters it) so no outside predecessor loses its
+        // target to a consumed block.
+        if (!ctx_.empty()) {
+            const LoopCtx& L = ctx_.back();
+            const auto contArm = [&](int arm, int other) -> bool {
+                if (arm < 0 || arm == cur || arm == other || arm == L.header ||
+                    arm == L.exit || consumed_[arm] || stop.count(arm))
+                    return false;
+                const Region r = reach(arm, L.header, stop, cur);
+                if (!r.valid || r.set.empty() || r.set.count(other)) return false;
+                for (int x : r.set) {
+                    for (int p : rpreds_[x]) {
+                        if (r.set.count(p)) continue;
+                        if (x == arm && p == cur) continue;
+                        return false;
+                    }
+                    for (int s : rsucc_[x]) {
+                        if (r.set.count(s) || s == L.header ||
+                            (L.latch != -1 && s == L.latch))
+                            continue;
+                        return false;
+                    }
+                }
+                return true;
+            };
+            if (contArm(T, F)) {
+                line("if (" + cond + ") {");
+                depth_++;
+                emitSeq(T, stop);
+                depth_--;
+                line("}");
+                return advance(F, stop);
+            }
+            if (contArm(F, T)) {
+                line("if (" + ncond + ") {");
+                depth_++;
+                emitSeq(F, stop);
+                depth_--;
+                line("}");
+                return advance(T, stop);
+            }
+        }
+
+        // if / if-else around the immediate postdominator.
+        const int J = ipdom_[cur];
+        if (J == virtualExit_) {
+            // Ternary: both arms are bare `return <expr>` blocks — no
+            // statements, a single predecessor (this branch), and a folded
+            // retVal. `if (c) return x; else return y` collapses to
+            // `return c ? x : y`.
+            const auto retExpr = [&](int b) -> ExprPtr {
+                if (b < 0 || b == cur || consumed_[b] || stop.count(b) ||
+                    !returnsValue_) {
+                    return nullptr;
+                }
+                const BasicBlock& bb = fn_.blocks[b];
+                if (!bb.stmts.empty() || bb.term.kind != TermKind::Return) {
+                    return nullptr;
+                }
+                for (int p : rpreds_[b]) {
+                    // A merged &&/|| guard block is folded into this
+                    // branch's condition, so its edge to `b` is subsumed.
+                    if (p != cur && !guardMerged_.count(p)) return nullptr;
+                }
+                // No retVal means the conventional `return a0`.
+                return bb.term.retVal ? bb.term.retVal : Expr::makeReg(rv::A0);
+            };
+            // An arm can also be a whole region that emits exactly one
+            // `return <expr>;` line (e.g. a nested return-diamond). Probe it
+            // transactionally: emit into out_, keep the consumed-block marks
+            // on success, roll everything back on failure.
+            const auto probeRet = [&](int b, std::string& exprOut) -> bool {
+                if (!returnsValue_ || b < 0 || b == cur || consumed_[b] ||
+                    stop.count(b)) {
+                    return false;
+                }
+                const std::string savedOut = out_;
+                const auto savedPos = blockPos_;
+                const auto savedNeed = needLabel_;
+                const auto savedConsumed = consumed_;
+                const auto savedMerged = guardMerged_;
+                emitSeq(b, stop);
+                const std::string tail = out_.substr(savedOut.size());
+                const size_t nl = tail.find('\n');
+                bool ok = nl != std::string::npos &&
+                          tail.find('\n', nl + 1) == std::string::npos;
+                std::string text;
+                if (ok) {
+                    std::string_view ln(tail.data(), nl);
+                    const size_t first = ln.find_first_not_of(' ');
+                    if (first == std::string_view::npos ||
+                        ln.substr(first, 7) != "return " ||
+                        ln.size() < first + 8 || ln.back() != ';') {
+                        ok = false;
+                    } else {
+                        text = std::string(ln.substr(first + 7, ln.size() - first - 8));
+                    }
+                }
+                if (ok) {
+                    exprOut = text;
+                    out_ = savedOut;
+                    blockPos_ = savedPos;
+                    needLabel_ = savedNeed;
+                    // Keep consumed_/guardMerged_ — the ternary covers every
+                    // block the probe emitted.
+                    return true;
+                }
+                out_ = savedOut;
+                blockPos_ = savedPos;
+                needLabel_ = savedNeed;
+                consumed_ = savedConsumed;
+                guardMerged_ = savedMerged;
+                return false;
+            };
+            const auto armText = [&](int b) -> std::optional<std::string> {
+                if (ExprPtr e = retExpr(b)) return printer.print(e, 0);
+                std::string s;
+                if (probeRet(b, s)) return s;
+                return std::nullopt;
+            };
+            // Probe both arms under one outer transaction: a successful probe
+            // keeps its consumed-block marks, so if either arm fails the whole
+            // attempt must roll back or the fallback path would skip blocks.
+            const std::string savedOut = out_;
+            const auto savedPos = blockPos_;
+            const auto savedNeed = needLabel_;
+            const auto savedConsumed = consumed_;
+            const auto savedMerged = guardMerged_;
+            const auto tt = armText(T);
+            const auto ft = armText(F);
+            if (tt && ft && *tt != *ft) {
+                // Every block the probes consumed must be reachable only
+                // from inside the ternary region (or from `cur`/merged
+                // guards): an outside predecessor would later emit a `goto`
+                // onto the shared `return c ? x : y;` line — or onto a
+                // probed block that has no recorded emission position.
+                std::unordered_set<int> region;
+                region.insert(T);
+                region.insert(F);
+                for (size_t bi = 0; bi < fn_.blocks.size(); ++bi)
+                    if (consumed_[bi] && !savedConsumed[bi])
+                        region.insert(static_cast<int>(bi));
+                bool predsOk = true;
+                for (int rb : region) {
+                    // A pending `goto L_x` into any probed block can never
+                    // be satisfied: internal blocks get no blockPos_, and
+                    // T/F's position is the shared ternary return itself.
+                    if (needLabel_.count(rb)) predsOk = false;
+                    for (int p : rpreds_[rb]) {
+                        if (p != cur && !guardMerged_.count(p) &&
+                            !region.count(p)) {
+                            predsOk = false;
+                            break;
+                        }
+                    }
+                    if (!predsOk) break;
+                }
+                if (predsOk) {
+                    consumed_[T] = true;
+                    consumed_[F] = true;
+                    blockPos_[T] = out_.size();
+                    blockPos_[F] = out_.size();
+                    // Parenthesize a nested ternary arm for readability.
+                    const auto arm = [](const std::string& s) {
+                        return s.find('?') != std::string::npos ? "(" + s + ")" : s;
+                    };
+                    line("return " + cond + " ? " + arm(*tt) + " : " + arm(*ft) + ";");
+                    return -1;
+                }
+            }
+            out_ = savedOut;
+            blockPos_ = savedPos;
+            needLabel_ = savedNeed;
+            consumed_ = savedConsumed;
+            guardMerged_ = savedMerged;
+            const Region thenR = reach(T, -1, stop, cur);
+            const Region elseR = reach(F, -1, stop, cur);
+            if (thenR.valid && elseR.valid && disjoint(thenR.set, elseR.set) &&
+                sealed(thenR) && sealed(elseR)) {
+                // Both arms are sealed regions ending at the virtual exit —
+                // every path terminates explicitly, so the else is always
+                // redundant: `if (c) { ... return x; } <else body>`.
+                line("if (" + cond + ") {");
+                depth_++;
+                emitSeq(T, stop);
+                depth_--;
+                line("}");
+                emitSeq(F, stop);
+                return -1;
+            }
+        } else if (J >= 0 && J != cur && !consumed_[J]) {
+            const Region thenR = T == J ? Region{} : reach(T, J, stop, cur);
+            const Region elseR = F == J ? Region{} : reach(F, J, stop, cur);
+            if (thenR.valid && elseR.valid && disjoint(thenR.set, elseR.set) &&
+                exitsOk(thenR, J, stop) && exitsOk(elseR, J, stop)) {
+                const std::set<int> inner = stopPlus(stop, J);
+                if (T == J) {
+                    line("if (" + ncond + ") {");
+                    depth_++;
+                    emitSeq(F, inner);
+                    depth_--;
+                    line("}");
+                } else if (F == J) {
+                    line("if (" + cond + ") {");
+                    depth_++;
+                    emitSeq(T, inner);
+                    depth_--;
+                    line("}");
+                } else {
+                    // An arm with no edge to the join can never fall
+                    // through, so wrapping the other side in `else` is
+                    // redundant — `if (!a1) return 0; <rest>` reads
+                    // cleaner. Emit the exiting arm under the negated
+                    // condition when it is the else side.
+                    const auto reachesJoin = [&](const Region& r) {
+                        for (int x : r.set)
+                            for (int s : rsucc_[x])
+                                if (s == J) return true;
+                        return false;
+                    };
+                    const bool tJ = reachesJoin(thenR);
+                    const bool fJ = reachesJoin(elseR);
+                    if (!tJ) {
+                        line("if (" + cond + ") {");
+                        depth_++;
+                        emitSeq(T, inner);
+                        depth_--;
+                        line("}");
+                        emitSeq(F, inner);
+                        return advance(J, stop);
+                    }
+                    if (!fJ) {
+                        line("if (" + ncond + ") {");
+                        depth_++;
+                        emitSeq(F, inner);
+                        depth_--;
+                        line("}");
+                        emitSeq(T, inner);
+                        return advance(J, stop);
+                    }
+                    line("if (" + cond + ") {");
+                    depth_++;
+                    emitSeq(T, inner);
+                    depth_--;
+                    line("} else {");
+                    depth_++;
+                    emitSeq(F, inner);
+                    depth_--;
+                    line("}");
+                }
+                return advance(J, stop);
+            }
+        }
+
+        // Fallback: conditional goto; the fallthrough path continues here and
+        // the target is emitted (with a label) by the outer walk.
+        line("if (" + cond + ") " + gotoTargetText(T));
+        return advance(F, stop);
+    }
+
+    // True when block b belongs to a loop nested inside L (a back-edge loop
+    // other than L whose header lies in L's body). Edges from such blocks to
+    // consumed loop parts cannot be expressed as break/continue — those bind
+    // the inner loop — so the enclosing loop must not take the for/do-while
+    // form; the while/goto fallbacks label the parts correctly instead.
+    bool inNestedLoop(int b, int h, const LoopRegion& L) const {
+        for (const auto& [nh, NL] : loops_) {
+            if (nh == h || !L.body.count(nh)) continue;
+            if (NL.body.count(b)) return true;
+        }
+        return false;
+    }
+
+    // True when the loop will actually emit as `for (...)`: clean for-shape
+    // plus assignment-only pre-header and latch clauses. emitSeq's
+    // pre-header skip and emitLoop's for-branch must agree on this — a
+    // pre-header consumed on forShape alone would lose its statements when
+    // the clause check later fails.
+    bool forEmittable(int h, const LoopRegion& L) const {
+        int bodyStart = -1;
+        std::string condOut;
+        if (!forShape(h, L, bodyStart, condOut)) return false;
+        const auto& pre = fn_.blocks[L.preHeader];
+        const auto& latch = fn_.blocks[L.latch];
+        if (latch.stmts.empty()) return false;
+        for (const auto& s : pre.stmts)
+            if (s.kind != StmtKind::Assign) return false;
+        for (const auto& s : latch.stmts)
+            if (s.kind != StmtKind::Assign) return false;
+        // The `for` clause is only faithful with the canonical predecessor
+        // shape: the header's ONLY predecessors are the pre-header (init)
+        // and the latch (step). A second body->header backedge would print
+        // `continue` (which runs the step) where the machine skipped it;
+        // any other header predecessor is a multi-entry edge whose `goto`
+        // would land before the `for` and re-run the init. Likewise every
+        // latch predecessor must stay inside the loop body — an outside
+        // edge would `goto` the position before `for (` and re-run init.
+        if (rpreds_[h].size() != 2 ||
+            !std::count(rpreds_[h].begin(), rpreds_[h].end(), L.preHeader) ||
+            !std::count(rpreds_[h].begin(), rpreds_[h].end(), L.latch)) {
+            return false;
+        }
+        // NB: a nested loop's normal exit edge to the latch is a legitimate
+        // predecessor (it is sequential fall-through, not `continue outer`),
+        // so nested-loop membership is NOT rejected here — only the
+        // do-while header check below uses inNestedLoop.
+        for (int p : rpreds_[L.latch])
+            if (!L.body.count(p)) return false;
+        return true;
+    }
+
+    bool forShape(int h, const LoopRegion& L, int& bodyStart,
+                  std::string& condOut) const {
+        if (L.preHeader < 0 || L.latch < 0 || L.exit < 0) return false;
+        const BasicBlock& header = fn_.blocks[h];
+        // For clean for-loop, header should have no statements (cond in term only).
+        if (!header.stmts.empty()) return false;
+        if (header.term.kind != TermKind::CondJump) return false;
+        auto tIt = blockAt_.find(header.term.target);
+        auto fIt = blockAt_.find(header.term.fallthrough);
+        int T = tIt != blockAt_.end() ? tIt->second : -1;
+        int F = fIt != blockAt_.end() ? fIt->second : -1;
+        int exit = L.exit;
+        // Determine body start: the fallthrough successor (the body block),
+        // if it's not the same as the latch (step must be separate).
+        if (T == exit && F != -1 && L.body.count(F)) {
+            bodyStart = F;
+        } else if (F == exit && T != -1 && L.body.count(T)) {
+            bodyStart = T;
+        } else {
+            return false;
+        }
+        // The step (latch) must be a distinct block from the body.
+        if (bodyStart == L.latch) return false;
+        // Latch must have an unconditional jump back to header.
+        const auto& latch = fn_.blocks[L.latch];
+        if (latch.term.kind != TermKind::Jump ||
+            !blockAt_.count(latch.term.target) ||
+            blockAt_.at(latch.term.target) != h) {
+            return false;
+        }
+        ExprPtr cond = tidyCond(header.term.cond);
+        // The `for` condition is the body-entry test: when the exit edge is
+        // the cond-true successor, the body runs on cond-false and the
+        // printed condition must be negated (same polarity rule as `while`).
+        if (T == exit) cond = negateCond(cond);
+        condOut = ExprPrinter{types_, &elf_, structs_, scalarObjs_, names_, slots_}.print(cond, 0);
+        return true;
+    }
+
+    int emitLoop(int h, const LoopRegion& L, const std::set<int>& stop) {
+        const BasicBlock& header = fn_.blocks[h];
+        std::set<int> innerStop = stop;
+        innerStop.insert(h);
+        if (L.exit != -1) innerStop.insert(L.exit);
+
+        // Clean while: no header statements, exit condition at the top.
+        bool clean = false;
+        int inside = -1;
+        std::string condText;
+        if (header.stmts.empty() && header.term.kind == TermKind::CondJump && L.exit != -1) {
+            auto tIt = blockAt_.find(header.term.target);
+            auto fIt = blockAt_.find(header.term.fallthrough);
+            const int T = tIt != blockAt_.end() ? tIt->second : -1;
+            const int F = fIt != blockAt_.end() ? fIt->second : -1;
+            if (T == L.exit && F != -1 && L.body.count(F)) {
+                clean = true;
+                inside = F;
+                condText = ExprPrinter{types_, &elf_, structs_, scalarObjs_, names_, slots_}.print(negateCond(tidyCond(header.term.cond)), 0);
+            } else if (F == L.exit && T != -1 && L.body.count(T)) {
+                clean = true;
+                inside = T;
+                condText = ExprPrinter{types_, &elf_, structs_, scalarObjs_, names_, slots_}.print(tidyCond(header.term.cond), 0);
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // For-loop induction-variable recovery.
+        // Shape: pre-header (init) -> header (cond) -> body -> latch (step) -> header.
+        // Only a clean, separable shape is recovered; otherwise fall back to `while`.
+        // ------------------------------------------------------------------
+        int forBody = -1;
+        std::string forCond;
+        // forEmittable adds the predecessor invariants forShape lacks
+        // (header preds == {preHeader,latch}, latch preds inside body and
+        // outside nested loops); emitSeq's pre-header skip and this branch
+        // must agree or the init is emitted twice / continue skips the step.
+        if (forEmittable(h, L) && forShape(h, L, forBody, forCond)) {
+            const auto& pre = fn_.blocks[L.preHeader];
+            const auto& latch = fn_.blocks[L.latch];
+            // Only assignment statements can appear in the for-header clauses.
+            // stmtText also renders `x = x + y` as `x += y`.
+            auto assignText = [&](const Stmt& stmt, std::string& out) {
+                if (stmt.kind != StmtKind::Assign) return false;
+                std::string t = stmtText(stmt, elf_, types_, calleeTypes_, structs_, scalarObjs_, names_, slots_);
+                if (!t.empty() && t.back() == ';') t.pop_back();
+                out += t;
+                return true;
+            };
+            std::string initText;
+            // An empty preheader is fine: `for (; cond; step)` — decl-init or
+            // earlier blocks already established the loop variables.
+            bool initOk = true;
+            const auto pdi = preDecls_.find(h);
+            if (pdi != preDecls_.end()) {
+                // Pass-3 promoted zero-drop pre-header assigns: every stmt
+                // became a typed decl-init sharing the clause's
+                // decl-specifier.
+                for (size_t i = 0; i < pdi->second.size(); ++i) {
+                    if (i != 0) initText += ", ";
+                    const auto& [dreg, dexpr] = pdi->second[i];
+                    ExprPrinter p{types_, &elf_, structs_, scalarObjs_, names_, slots_};
+                    std::string rhs = p.print(dexpr, 0);
+                    rhs = ptrObjAssignRhs(dexpr, rhs, types_, dreg);
+                    rhs = ptrArithIntDstRhs(dexpr, rhs, p, types_, dreg);
+                    // Only the first declarator carries the decl-specifier;
+                    // every promoted assign shares the clause's type.
+                    if (i == 0)
+                        initText += typeName(types_, dreg) + " ";
+                    initText += nameOfReg(dreg, names_) + " = " + rhs;
+                }
+            } else {
+                for (size_t i = 0; i < pre.stmts.size() && initOk; ++i) {
+                    if (i != 0) initText += ", ";
+                    initOk = assignText(pre.stmts[i], initText);
+                }
+            }
+            // Decl-inits planned by planForInits move into the for clause;
+            // their declarations print uninitialized since every use is
+            // dominated by this init.
+            if (const auto pit = plannedForInits_.find(h);
+                pit != plannedForInits_.end()) {
+                // Typed decl-inits (`for (int32_t t1 = 1, t2 = 0; ...)`) are
+                // only planned when the pre-header is statement-free and all
+                // regs share a type — the first declarator carries the
+                // decl-specifier, the rest are plain declarators. When
+                // preDecls_ already opened the clause with a decl-specifier,
+                // planned regs are additional declarators of the same type.
+                bool typedDecl = pdi == preDecls_.end() &&
+                                 !pit->second.empty() &&
+                                 forDeclRegs_.count(pit->second.front().first);
+                bool firstDecl = true;
+                for (const auto& [reg, expr] : pit->second) {
+                    if (!initText.empty()) initText += ", ";
+                    if (typedDecl && firstDecl) {
+                        initText += typeName(types_, reg) + " ";
+                        firstDecl = false;
+                    }
+                    ExprPrinter p{types_, &elf_, structs_, scalarObjs_, names_, slots_};
+                    std::string rhs = p.print(expr, 0);
+                    rhs = ptrObjAssignRhs(expr, rhs, types_, reg);
+                    rhs = ptrArithIntDstRhs(expr, rhs, p, types_, reg);
+                    initText += nameOfReg(reg, names_) + " = " + rhs;
+                }
+            }
+            std::string stepText;
+            bool stepOk = !latch.stmts.empty();
+            for (size_t i = 0; i < latch.stmts.size() && stepOk; ++i) {
+                if (i != 0) stepText += ", ";
+                stepOk = assignText(latch.stmts[i], stepText);
+            }
+
+            if (initOk && stepOk) {
+                consumed_[L.preHeader] = true;
+                consumed_[L.latch] = true;
+                consumed_[h] = true;
+                // The init/step text is folded into the `for (...)` header, so
+                // these blocks emit no body of their own; still record positions
+                // so a goto targeting them can be labeled (before the `for`).
+                blockPos_[L.preHeader] = out_.size();
+                blockPos_[L.latch] = out_.size();
+                blockPos_[h] = out_.size();
+                clauseOwner_[L.preHeader] = h;
+                clauseOwner_[L.latch] = h;
+                clauseOwner_[h] = h;
+                ctx_.push_back({h, L.exit, &L.body, L.latch});
+                line("for (" + initText + "; " + forCond + "; " + stepText + ") {");
+                depth_++;
+                emitSeq(forBody, innerStop);
+                // A trailing `continue;` is implied by falling off the body.
+                const std::string tail = std::string(static_cast<size_t>(depth_) * 2, ' ') + "continue;\n";
+                if (out_.size() >= tail.size() && out_.compare(out_.size() - tail.size(), tail.size(), tail) == 0) {
+                    out_.erase(out_.size() - tail.size());
+                }
+                emitContLabel(h);
+                depth_--;
+                line("}");
+                ctx_.pop_back();
+                return advance(L.exit, stop);
+            }
+        }
+
+        // Rotated do-while: the header fuses body statements with a bottom
+        // exit test — `header stmts; if (exitCond) goto exit; <body>; goto
+        // header`. Emits `do { ... } while (contCond);` where contCond is the
+        // non-exit edge's condition. Requires exactly one successor to be the
+        // loop exit and the other to stay inside the body.
+        if (!clean && L.exit != -1 && header.term.kind == TermKind::CondJump) {
+            auto tIt = blockAt_.find(header.term.target);
+            auto fIt = blockAt_.find(header.term.fallthrough);
+            const int T = tIt != blockAt_.end() ? tIt->second : -1;
+            const int F = fIt != blockAt_.end() ? fIt->second : -1;
+            const bool tExit = T == L.exit, fExit = F == L.exit;
+            if (tExit != fExit) {
+                const int bodyNext = tExit ? F : T;
+                // Sound when the body is the header's own statements
+                // (self-loop) or when every block between the exit test and
+                // the back-edge is statement-free — then statements+check
+                // still keep their machine order per iteration. A body with
+                // real statements would move the exit test after them: the
+                // check gates the wrong iteration (off by one) and reads
+                // post-body register values — fill's counter check emitted
+                // `while (ptr)` and never terminated.
+                auto emptyLatchPath = [&](int start) {
+                    std::vector<int> stack{start};
+                    std::unordered_set<int> seen;
+                    while (!stack.empty()) {
+                        const int b = stack.back();
+                        stack.pop_back();
+                        if (b == h) return true;
+                        if (b < 0 || b >= static_cast<int>(fn_.blocks.size()) ||
+                            !seen.insert(b).second)
+                            continue;
+                        const BasicBlock& bb = fn_.blocks[b];
+                        if (!bb.stmts.empty() || bb.term.kind != TermKind::Jump)
+                            return false;
+                        const auto it = blockAt_.find(bb.term.target);
+                        if (it == blockAt_.end()) return false;
+                        stack.push_back(it->second);
+                    }
+                    return false;
+                };
+                // Every in-body predecessor of the header must be the single
+                // stmt-free latch tail validated by emptyLatchPath (or the
+                // header itself for a self-loop). Any other back-edge would
+                // emit continue/goto whose C semantics run the exit test
+                // BEFORE header.stmts — the machine runs the statements
+                // first — and an edge from inside a nested loop cannot be
+                // expressed as continue at all.
+                int headerPreds = 0, headerPred = -1;
+                for (int p : rpreds_[h])
+                    if (L.body.count(p)) { ++headerPreds; headerPred = p; }
+                bool headerPredsOk = false;
+                if (headerPreds == 1) {
+                    if (headerPred == h) {
+                        headerPredsOk = (bodyNext == h);
+                    } else {
+                        const BasicBlock& tp = fn_.blocks[headerPred];
+                        headerPredsOk =
+                            tp.stmts.empty() &&
+                            tp.term.kind == TermKind::Jump &&
+                            blockAt_.count(tp.term.target) &&
+                            blockAt_.at(tp.term.target) == h &&
+                            !inNestedLoop(headerPred, h, L);
+                    }
+                }
+                const bool doWhileOk =
+                    headerPredsOk &&
+                    (bodyNext == h ||
+                     (bodyNext >= 0 && L.body.count(bodyNext) &&
+                      emptyLatchPath(bodyNext)));
+                if (bodyNext >= 0 && doWhileOk &&
+                    (bodyNext == h || L.body.count(bodyNext))) {
+                    ExprPtr cont = tidyCond(header.term.cond);
+                    if (tExit) cont = negateCond(cont);  // exit on true
+                    consumed_[h] = true;
+                    blockPos_[h] = out_.size();
+                    ctx_.push_back({h, L.exit, &L.body});
+                    line("do {");
+                    depth_++;
+                    emitStmts(h);
+                    if (bodyNext != h) emitSeq(bodyNext, innerStop);
+                    // A trailing top-level `continue;` is implied by falling
+                    // off the body.
+                    const std::string tail =
+                        std::string(static_cast<size_t>(depth_) * 2, ' ') +
+                        "continue;\n";
+                    if (out_.size() >= tail.size() &&
+                        out_.compare(out_.size() - tail.size(), tail.size(),
+                                     tail) == 0) {
+                        out_.erase(out_.size() - tail.size());
+                    }
+                    emitContLabel(h);
+                    depth_--;
+                    line("} while (" +
+                         ExprPrinter{types_, &elf_, structs_, scalarObjs_, names_, slots_}.print(cont, 0) + ");");
+                    ctx_.pop_back();
+                    return advance(L.exit, stop);
+                }
+            }
+        }
+
+        // Split-condition while: the header performs the zero-trip entry
+        // check (`if (!c) goto latch`) and a dedicated latch block performs
+        // the back-edge check (`if (c) goto h; goto exit`) — together
+        // `while (c) { body }` (zpend shape). Requires empty header/latch
+        // (their statements would have to move inside the body), the
+        // latch's only in-body predecessors to be the header plus a single
+        // unconditional tail block (no mid-body edge may skip to the
+        // back-edge check), and the two conditions to match up to
+        // commutativity. Re-evaluating the condition at both checks is
+        // harmless: the latch->header edge carries no statements, so the
+        // second evaluation always observes the value the first approved.
+        if (!clean && L.exit != -1 && header.term.kind == TermKind::CondJump &&
+            header.stmts.empty()) {
+            auto tIt = blockAt_.find(header.term.target);
+            auto fIt = blockAt_.find(header.term.fallthrough);
+            const int T = tIt != blockAt_.end() ? tIt->second : -1;
+            const int F = fIt != blockAt_.end() ? fIt->second : -1;
+            static const auto commutative = [](BinOp op) {
+                switch (op) {
+                    case BinOp::Add: case BinOp::Mul: case BinOp::MulH:
+                    case BinOp::MulHU: case BinOp::And: case BinOp::Or:
+                    case BinOp::Xor: case BinOp::Eq: case BinOp::Ne:
+                        return true;
+                    default: return false;
+                }
+            };
+            const std::function<bool(const ExprPtr&, const ExprPtr&)>
+                sameCond = [&](const ExprPtr& a, const ExprPtr& b) -> bool {
+                if (sameExpr(a, b)) return true;
+                return a && b && a->kind == Expr::Kind::Bin &&
+                       b->kind == Expr::Kind::Bin && a->binOp == b->binOp &&
+                       commutative(a->binOp) && sameExpr(a->lhs, b->rhs) &&
+                       sameExpr(a->rhs, b->lhs);
+            };
+            const auto tryLatch = [&](int X) -> bool {
+                if (X < 0 || X == h || X == L.exit || !L.body.count(X))
+                    return false;
+                const BasicBlock& lb = fn_.blocks[X];
+                if (lb.term.kind != TermKind::CondJump || !lb.stmts.empty())
+                    return false;
+                auto lt = blockAt_.find(lb.term.target);
+                auto lf = blockAt_.find(lb.term.fallthrough);
+                const int LT = lt != blockAt_.end() ? lt->second : -1;
+                const int LF = lf != blockAt_.end() ? lf->second : -1;
+                if (!((LT == h && LF == L.exit) || (LF == h && LT == L.exit)))
+                    return false;
+                // Preds of X: the header plus exactly one in-body tail block
+                // whose sole successor is X.
+                int tails = 0;
+                for (int p : rpreds_[X]) {
+                    if (p == h) continue;
+                    if (!L.body.count(p)) return false;
+                    if (rsucc_[p].size() != 1 || rsucc_[p][0] != X)
+                        return false;
+                    ++tails;
+                }
+                return tails == 1;
+            };
+            for (int ori = 0; ori < 2 && !clean; ++ori) {
+                const int B = ori == 0 ? T : F;
+                const int X = ori == 0 ? F : T;
+                if (B < 0 || B == h || B == X || B == L.exit ||
+                    !L.body.count(B) || !tryLatch(X))
+                    continue;
+                const BasicBlock& lb = fn_.blocks[X];
+                const bool bTrue = ori == 0;   // B is the true edge of h
+                const bool hBack = lb.term.target == fn_.blocks[h].start;
+                ExprPtr proceed = tidyCond(header.term.cond);
+                if (!bTrue) proceed = negateCond(proceed);
+                ExprPtr cont = tidyCond(lb.term.cond);
+                if (!hBack) cont = negateCond(cont);
+                if (!sameCond(proceed, cont)) continue;
+
+                std::set<int> innerStopX = innerStop;
+                innerStopX.insert(X);
+                consumed_[h] = true;
+                consumed_[X] = true;
+                blockPos_[h] = out_.size();
+                blockPos_[X] = out_.size();
+                ctx_.push_back({h, L.exit, &L.body});
+                ExprPrinter printer{types_, &elf_, structs_, scalarObjs_, names_, slots_};
+                line("while (" + printer.print(proceed, 0) + ") {");
+                depth_++;
+                emitSeq(B, innerStopX);
+                const std::string tail =
+                    std::string(static_cast<size_t>(depth_) * 2, ' ') + "continue;\n";
+                if (out_.size() >= tail.size() &&
+                    out_.compare(out_.size() - tail.size(), tail.size(), tail) == 0) {
+                    out_.erase(out_.size() - tail.size());
+                }
+                emitContLabel(h);
+                depth_--;
+                line("}");
+                ctx_.pop_back();
+                return advance(L.exit, stop);
+            }
+        }
+
+        consumed_[h] = true;
+        blockPos_[h] = out_.size();
+        ctx_.push_back({h, L.exit, &L.body});
+        line(clean ? "while (" + condText + ") {" : "while (1) {");
+        depth_++;
+        emitSeq(clean ? inside : h, innerStop);
+        // A trailing top-level `continue;` is implied by falling off the body.
+        const std::string tail = std::string(static_cast<size_t>(depth_) * 2, ' ') + "continue;\n";
+        if (out_.size() >= tail.size() && out_.compare(out_.size() - tail.size(), tail.size(), tail) == 0) {
+            out_.erase(out_.size() - tail.size());
+        }
+        emitContLabel(h);
+        depth_--;
+        line("}");
+        ctx_.pop_back();
+
+        if (L.exit == -1) return -1;
+        return advance(L.exit, stop);
+    }
+};
+
+
+class Emitter {
+public:
+    Emitter(Function& fn, const ElfFile& elf, bool structure,
+            const std::unordered_map<uint32_t, std::string>* callReturns = nullptr,
+            const std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>>* callParams = nullptr,
+            const TypeOverrides* typeOverrides = nullptr,
+            const ScalarObjectMap* scalarObjs = nullptr,
+            const StructOverrides* structOverrides = nullptr,
+            const FnRegNames* regNames = nullptr,
+            const FnFrameSlots* frameSlots = nullptr,
+            const FnSourceLocs* sourceLocs = nullptr,
+            const FnLineMarks* lineMarks = nullptr)
+        : fn_(fn), elf_(elf), structure_(structure), scalarObjs_(scalarObjs) {
+        if (regNames) {
+            const auto nit = regNames->find(fn_.address);
+            if (nit != regNames->end()) names_ = &nit->second;
+        }
+        if (frameSlots) {
+            const auto sit = frameSlots->find(fn_.address);
+            if (sit != frameSlots->end()) slots_ = &sit->second;
+        }
+        if (sourceLocs) {
+            const auto sit = sourceLocs->find(fn_.address);
+            if (sit != sourceLocs->end()) srcLoc_ = &sit->second;
+        }
+        if (lineMarks) {
+            const auto lit = lineMarks->find(fn_.address);
+            if (lit != lineMarks->end()) lineMarks_ = &lit->second;
+        }
+        prepareCalls(fn_, elf_);
+        for (const auto& block : fn_.blocks) blockAt_[block.start] = block.id;
+        // Call-site argument casts must honor the same --type/DWARF
+        // overrides the program-wide prototype pass applies, or callers
+        // can cast to a different signature than the callee declares.
+        calleeTypes_.overrides = typeOverrides;
+        sig_ = analyzeSignature(fn_);
+        override_ = findOverride(typeOverrides, fn_.address);
+        // A `void` override flips the whole emission path to the void
+        // convention (bare `return;`, void prototype) just like an
+        // inferred void signature.
+        if (override_ && !override_->returnsValue) sig_.returnsValue = false;
+        // Void-callee tail calls emit `f(); return a0;` — declare a0 when
+        // nothing else does (analyzeSignature can't see callee voidness).
+        // FP returns use `return fa0` instead.
+        const uint32_t retReg = sig_.fpReturn ? rv::FA0 : rv::A0;
+        if (sig_.returnsValue &&
+            std::find(sig_.params.begin(), sig_.params.end(), retReg) ==
+                sig_.params.end() &&
+            std::find(sig_.locals.begin(), sig_.locals.end(), retReg) ==
+                sig_.locals.end() &&
+            voidTailCallNeedsA0(fn_, elf_, &calleeTypes_)) {
+            sig_.locals.push_back(retReg);
+        }
+        // ecall/ebreak emit `a0 = dc_ecall(a0..a7)` — every integer ABI
+        // register the helper names must be declared. analyzeSignature
+        // defs them but never reads them, so they only appear in locals
+        // when otherwise touched; params already count as declared.
+        {
+            bool hasEcall = false;
+            for (const auto& b : fn_.blocks)
+                for (const auto& s : b.stmts)
+                    if (s.kind == StmtKind::Syscall && s.syscallNum <= 1) {
+                        hasEcall = true;
+                        break;
+                    }
+            if (hasEcall) {
+                for (uint32_t i = 0; i < 8; ++i) {
+                    const uint32_t r = rv::A0 + i;
+                    const bool isParam =
+                        std::find(sig_.params.begin(), sig_.params.end(), r) !=
+                        sig_.params.end();
+                    if (!isParam &&
+                        std::find(sig_.locals.begin(), sig_.locals.end(), r) ==
+                            sig_.locals.end())
+                        sig_.locals.push_back(r);
+                }
+            }
+        }
+        types_ = inferRegTypes(fn_, callReturns, callParams);
+        // Authoritative param types (--type / DWARF) also type the ABI
+        // registers in the body: the signature already declares them, so
+        // dereference forms and p[i] indexing must agree with it.
+        if (override_ && override_->hasParams) {
+            for (size_t i = 0; i < override_->params.size() && i < 8; ++i)
+                if (!override_->params[i].empty())
+                    types_[rv::A0 + static_cast<uint32_t>(i)] =
+                        override_->params[i];
+        }
+        // sret: a0 is the hidden struct-return pointer — the function
+        // returns void and a0 prints as `sret` unless a DWARF name exists.
+        // Skipped under --type/DWARF overrides, which stay authoritative.
+        if (!override_ && sig_.returnsValue &&
+            detectSretReturn(fn_, sig_, &types_)) {
+            sig_.returnsValue = false;
+            ownNames_ = names_ ? *names_ : RegNames{};
+            if (!ownNames_.count(rv::A0)) ownNames_[rv::A0] = "sret";
+            names_ = &ownNames_;
+        }
+        const std::unordered_map<uint32_t, StructOverride>* fnStructs = nullptr;
+        if (structOverrides) {
+            const auto sit = structOverrides->find(fn_.address);
+            if (sit != structOverrides->end()) fnStructs = &sit->second;
+        }
+        structs_ = recoverStructs(fn_, &types_, fnStructs);
+        recoverBitfields(fn_, structs_, slots_);
+        recoverFrameStructs();
+        computeOrder();
+        // Dense-switch enum recovery runs last: prepareCalls above has
+        // finalized the switch case lists this scans.
+        switchEnums_ = recoverSwitchEnums(fn_);
+    }
+
+    // Groups promoted frame-slot pseudo-registers (0x100 + depth, printed
+    // `local_N`) into inferred aggregates. A maximal run of slots at
+    // consecutive 4-byte depths with at least two members becomes one packed
+    // struct; member registers print as `<var>.f_<off>` through the merged
+    // name map and leave sig_.locals so no scalar declaration is emitted
+    // for them. DWARF always wins: functions with DWARF frame slots and
+    // registers already named through regNames are never regrouped. Member
+    // registers keep their inferred type, so pointer-typed slots stay
+    // pointers. Single slots and gapped runs stay scalar `local_N`.
+    void recoverFrameStructs() {
+        frameStructs_.clear();
+        frameMemberNames_.clear();
+        if (slots_ && !slots_->empty()) return;
+
+        std::vector<uint32_t> depths;
+        for (uint32_t r : sig_.locals) {
+            if (r < 0x100 || r > 0x100 + 1024) continue;
+            if (names_ && names_->find(r) != names_->end()) continue;
+            depths.push_back(r - 0x100);
+        }
+        if (depths.size() < 2) return;
+        std::sort(depths.begin(), depths.end());
+
+        std::unordered_set<std::string> usedNames;
+        if (names_)
+            for (const auto& [r, nm] : *names_) usedNames.insert(nm);
+
+        std::unordered_set<uint32_t> memberRegs;
+        for (size_t i = 0; i < depths.size();) {
+            size_t j = i + 1;
+            while (j < depths.size() && depths[j] == depths[j - 1] + 4) ++j;
+            if (j - i >= 2) {
+                std::string var;
+                for (int k = 0;; ++k) {
+                    var = k == 0 ? "s" : "s_" + std::to_string(k);
+                    if (!usedNames.count(var)) break;
+                }
+                usedNames.insert(var);
+                FrameStructDef fs;
+                fs.var = var;
+                fs.tag = "S_frame_" + std::to_string(depths[i]);
+                const int64_t base = depths[i];
+                for (size_t k = i; k < j; ++k) {
+                    const uint32_t reg = 0x100 + depths[k];
+                    FrameStructMember m;
+                    m.reg = reg;
+                    m.off = depths[k] - base;
+                    m.ctype = typeName(&types_, reg);
+                    m.name = "f_" + std::to_string(m.off);
+                    memberRegs.insert(reg);
+                    frameMemberNames_[reg] = var + "." + m.name;
+                    fs.members.push_back(std::move(m));
+                }
+                frameStructs_.push_back(std::move(fs));
+            }
+            i = j;
+        }
+        if (frameStructs_.empty()) return;
+        sig_.locals.erase(
+            std::remove_if(sig_.locals.begin(), sig_.locals.end(),
+                           [&](uint32_t r) { return memberRegs.count(r) != 0; }),
+            sig_.locals.end());
+        // Member registers print through the same name channel DWARF param
+        // names use, so every read/write site (`s.f_0 = ...`, `x + s.f_4`)
+        // needs no special casing.
+        ownNames_ = names_ ? *names_ : RegNames{};
+        for (const auto& [r, nm] : frameMemberNames_) ownNames_[r] = nm;
+        names_ = &ownNames_;
+    }
+
+    // Local declarations initialize every local, so a leading `dst = <expr>`
+    // in the entry block can move into the declaration itself when dst has
+    // no earlier read or definition — the decl-init plays the role of that
+    // first def. The expr must evaluate identically at function entry: it
+    // cannot read dst, no earlier entry stmt may redefine a register it
+    // reads, every local it reads must be declared before dst, and an
+    // impure expr (containing a load) requires no intervening
+    // store/call/syscall. Registers defined by folded assigns count as
+    // defined at position 0, so later candidates may read them.
+    void foldEntryConstInits() {
+        declInitExprs_.clear();
+        if (fn_.blocks.empty() || sig_.locals.empty()) return;
+        const std::unordered_set<uint32_t> locals(sig_.locals.begin(), sig_.locals.end());
+        std::unordered_map<uint32_t, size_t> localIdx;
+        for (size_t i = 0; i < sig_.locals.size(); ++i) localIdx[sig_.locals[i]] = i;
+        BasicBlock* entry = nullptr;
+        for (auto& b : fn_.blocks)
+            if (b.id == fn_.entry) { entry = &b; break; }
+        if (!entry) return;
+        std::unordered_set<uint32_t> seen;
+        std::unordered_set<uint32_t> definedEarly;
+        bool memBarrier = false;
+        std::vector<size_t> drop;
+        for (size_t k = 0; k < entry->stmts.size(); ++k) {
+            const Stmt& s = entry->stmts[k];
+            bool folded = false;
+            if (s.kind == StmtKind::Assign && locals.count(s.dst) &&
+                s.value && !seen.count(s.dst)) {
+                std::unordered_set<uint32_t> ereads;
+                collectReads(s.value, ereads);
+                bool ok = !ereads.count(s.dst) &&
+                          !(memBarrier && !isPure(s.value));
+                for (uint32_t r : ereads) {
+                    if (!ok) break;
+                    if (definedEarly.count(r)) { ok = false; break; }
+                    const auto li = localIdx.find(r);
+                    if (li != localIdx.end() && li->second >= localIdx[s.dst]) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    declInitExprs_[s.dst] = s.value;
+                    drop.push_back(k);
+                    folded = true;
+                }
+            }
+            std::unordered_set<uint32_t> reads;
+            collectStmtReadsAll(s, reads);
+            seen.insert(reads.begin(), reads.end());
+            switch (s.kind) {
+                case StmtKind::Assign:
+                    seen.insert(s.dst);
+                    if (!folded) definedEarly.insert(s.dst);
+                    break;
+                case StmtKind::Call:
+                case StmtKind::Syscall: {
+                    // Emitted-C locals survive calls, but the IR models arg
+                    // regs as clobbered; treat every clobbered register as
+                    // defined to stay safe (full caller-saved/syscall sets,
+                    // not just a0..a7).
+                    std::unordered_set<uint32_t> defs;
+                    collectStmtDefs(s, defs);
+                    for (uint32_t r : defs) {
+                        seen.insert(r);
+                        definedEarly.insert(r);
+                    }
+                    memBarrier = true;
+                    break;
+                }
+                case StmtKind::Store:
+                    memBarrier = true;
+                    break;
+            }
+        }
+        if (drop.empty()) return;
+        std::vector<Stmt> kept;
+        kept.reserve(entry->stmts.size() - drop.size());
+        for (size_t k = 0; k < entry->stmts.size(); ++k)
+            if (std::find(drop.begin(), drop.end(), k) == drop.end())
+                kept.push_back(entry->stmts[k]);
+        entry->stmts = std::move(kept);
+    }
+
+    // Detects constant-initializer regions on the final IR and records how
+    // to consume them (see ConstInitPlan). SlotAssigns values move into the
+    // frame-struct designated initializers (fsInitVals_) or scalar decl
+    // inits (declInitExprs_); store runs become one memcpy payload emitted
+    // at the run's first statement. A region is consumed only when every
+    // covered statement can be represented — anything else keeps the
+    // original per-store emission.
+    void buildConstInitPlan() {
+        constPlan_ = ConstInitPlan{};
+        fsInitVals_.clear();
+        const std::vector<ConstInitRegion> regions =
+            recoverConstInitRegions(fn_, elf_);
+        if (regions.empty()) return;
+
+        // Frame-struct member lookup: slot pseudo-reg -> struct index.
+        std::unordered_map<uint32_t, int> memberFs;
+        for (size_t fi = 0; fi < frameStructs_.size(); ++fi)
+            for (const FrameStructMember& m : frameStructs_[fi].members)
+                memberFs[m.reg] = static_cast<int>(fi);
+
+        const std::unordered_set<uint32_t> locals(sig_.locals.begin(),
+                                                  sig_.locals.end());
+        ExprPrinter printer{&types_, &elf_, &structs_, scalarObjs_, names_,
+                            slots_};
+
+        for (const ConstInitRegion& r : regions) {
+            if (r.block < 0 || r.block >= static_cast<int>(fn_.blocks.size()))
+                continue;
+            const size_t ns = fn_.blocks[r.block].stmts.size();
+            if (r.stmtCount == 0 || r.firstStmt >= ns ||
+                r.firstStmt + r.stmtCount > ns)
+                continue;
+            // Re-validate the covered statements still have the region's
+            // shape — the indices were recorded on this exact IR, so this is
+            // belt-and-braces against a future statement-erasing step.
+            bool shapeOk = true;
+            for (size_t k = 0; k < r.stmtCount; ++k) {
+                const Stmt& s = fn_.blocks[r.block].stmts[r.firstStmt + k];
+                if (r.kind == ConstInitKind::SlotAssigns) {
+                    if (s.kind != StmtKind::Assign ||
+                        !isFrameSlotPseudoReg(s.dst)) {
+                        shapeOk = false;
+                        break;
+                    }
+                } else if (s.kind != StmtKind::Store || s.atomic ||
+                           s.fpSize != 0) {
+                    shapeOk = false;
+                    break;
+                }
+            }
+            if (!shapeOk) continue;
+
+            if (r.kind == ConstInitKind::SlotAssigns) {
+                // Every covered dst must land somewhere an initializer can
+                // reach: a frame-struct member (designated init) or a
+                // declared scalar local (declInitExprs_). Pointer-typed
+                // locals cannot take a bare integer initializer, and a dst
+                // already holding a folded entry init would be written
+                // twice — reject the whole region in those cases.
+                std::vector<std::pair<uint32_t, uint32_t>> localInits;
+                std::unordered_map<int,
+                                   std::unordered_map<uint32_t, uint32_t>>
+                    fsVals;
+                bool ok = true;
+                for (const ConstInitElem& e : r.elems) {
+                    const auto mit = memberFs.find(e.dst);
+                    if (mit != memberFs.end()) {
+                        fsVals[mit->second][e.dst] = e.value;
+                        continue;
+                    }
+                    if (locals.count(e.dst) && !declInitExprs_.count(e.dst) &&
+                        !isPtrType(typeName(&types_, e.dst))) {
+                        localInits.push_back({e.dst, e.value});
+                        continue;
+                    }
+                    ok = false;
+                    break;
+                }
+                if (!ok) continue;
+                for (const auto& [reg, v] : localInits)
+                    declInitExprs_[reg] = Expr::makeImm(
+                        static_cast<int64_t>(static_cast<int32_t>(v)));
+                for (auto& [fi, vals] : fsVals)
+                    for (auto& [reg, v] : vals) fsInitVals_[fi][reg] = v;
+            } else {
+                // Store run: one memcpy payload replaces the whole tile.
+                // Covered statements are consecutive with no effects
+                // between them, the address root is pure, and the image is
+                // contiguous — evaluating the base once at the first
+                // statement is faithful. Bytes use fixed-width octal escapes
+                // so no escape can consume a following character.
+                std::string base;
+                if (r.kind == ConstInitKind::RegStores) {
+                    if (!r.baseExpr) continue;
+                    // Frame-pointer-relative runs keep their per-store
+                    // emission: the dedicated slot printers render them as
+                    // named locals/struct members (`p.x = 1;`), which a raw
+                    // memcpy through s0 would lose.
+                    std::unordered_set<uint32_t> bread;
+                    collectReads(r.baseExpr, bread);
+                    if (bread.count(rv::SP) || bread.count(rv::S0)) continue;
+                    base = printer.print(r.baseExpr, 0);
+                    if (base.empty()) continue;
+                    base = "(intptr_t)(" + base + ")" +
+                           (r.baseOffset != 0 ? " + " + immText(r.baseOffset)
+                                              : "");
+                } else {
+                    base = "(intptr_t)(" + immText(r.baseOffset) + ")";
+                }
+                std::string lit = "\"";
+                char oct[5];
+                for (uint8_t b : r.bytes) {
+                    std::snprintf(oct, sizeof(oct), "\\%03o", b);
+                    lit += oct;
+                }
+                lit += '"';
+                constPlan_.payloads[ConstInitPlan::key(r.block, r.firstStmt)]
+                    .push_back("memcpy((void *)(" + base + "), " + lit + ", " +
+                               std::to_string(r.bytes.size()) + ");");
+            }
+            constPlan_.covered[r.block].push_back(
+                {r.firstStmt, r.firstStmt + r.stmtCount});
+        }
+    }
+
+    std::string emit() {
+        foldEntryConstInits();
+        // Constant-store-sequence recovery runs on the final IR: this is
+        // the last point where statement indices are stable (nothing below
+        // erases statements), so the recorded regions stay valid through
+        // both the structured and flat emission paths.
+        buildConstInitPlan();
+        std::string out;
+        out += "/* " + sanitizeName(fn_.name) + " @ 0x" + hexDigits(fn_.address);
+        if (srcLoc_ && !srcLoc_->file.empty()) {
+            out += " (" + srcLoc_->file;
+            if (srcLoc_->line > 0) out += ":" + std::to_string(srcLoc_->line);
+            out += ")";
+        }
+        out += " */";
+        if (fn_.decodeHaltPc)
+            out += "\n/* WARNING: decode halted at 0x" + hexDigits(fn_.decodeHaltPc) +
+                   " — bytes past it are not represented in this output */";
+        out += "\n";
+        out += signatureText(sig_, &types_, override_, sanitizeName(fn_.name),
+                             &fn_, names_, &elf_, &calleeTypes_) + " {\n";
+
+        // Recovered aggregates: block-scope packed structs whose explicit
+        // byte padding reproduces the machine field offsets exactly.
+        if (!structs_.empty()) {
+            std::vector<const StructDef*> defs;
+            for (const auto& [reg, sd] : structs_) defs.push_back(&sd);
+            std::sort(defs.begin(), defs.end(),
+                      [](const StructDef* a, const StructDef* b) {
+                          return a->name < b->name;
+                      });
+            for (const StructDef* sd : defs) {
+                out += "  struct __attribute__((packed)) " + sd->name + " {\n";
+                // Byte fields and bitfield groups interleave by offset;
+                // bitfield groups emit `: gap` padding so the observed bit
+                // ranges land at their container positions (LSB-first on
+                // little-endian targets, matching the RV32 word order).
+                size_t fi = 0, bi = 0;
+                int64_t cursor = 0;
+                const auto padTo = [&](int64_t target) {
+                    if (target > cursor) {
+                        out += "    uint8_t _pad_" + std::to_string(cursor) +
+                               "[" + std::to_string(target - cursor) + "];\n";
+                        cursor = target;
+                    }
+                };
+                while (fi < sd->fields.size() || bi < sd->bitfields.size()) {
+                    const bool useField =
+                        bi >= sd->bitfields.size() ||
+                        (fi < sd->fields.size() &&
+                         sd->fields[fi].offset < sd->bitfields[bi].offset);
+                    if (useField) {
+                        const StructField& f = sd->fields[fi++];
+                        padTo(f.offset);
+                        const std::string fname =
+                            f.name.empty() ? "f_" + std::to_string(f.offset)
+                                           : f.name;
+                        out += "    " + f.ctype + " " + fname + ";\n";
+                        cursor = f.offset + f.width;
+                    } else {
+                        const BitfieldGroup& g = sd->bitfields[bi++];
+                        padTo(g.offset);
+                        // Groups with a sign-proven member spell fillers
+                        // with the signed container type so the whole run
+                        // shares one declarator signedness class.
+                        const char* bt = g.hasSigned
+                                              ? (g.widthBytes == 1   ? "int8_t"
+                                                 : g.widthBytes == 2 ? "int16_t"
+                                                                     : "int32_t")
+                                              : (g.widthBytes == 1   ? "uint8_t"
+                                                 : g.widthBytes == 2 ? "uint16_t"
+                                                                     : "uint32_t");
+                        int bitCur = 0;
+                        for (const auto& m : g.members) {
+                            if (m.lo > bitCur)
+                                out += "    " + std::string(bt) + " : " +
+                                       std::to_string(m.lo - bitCur) + ";\n";
+                            // DWARF members carry their real declarator
+                            // type (signedness matters on read); synthesized
+                            // members fall back to the container type.
+                            const std::string mt =
+                                m.ctype.empty() ? bt : m.ctype;
+                            out += "    " + mt + " " + m.name + " : " +
+                                   std::to_string(m.hi - m.lo + 1) + ";\n";
+                            bitCur = m.hi + 1;
+                        }
+                        if (bitCur < g.widthBytes * 8)
+                            out += "    " + std::string(bt) + " : " +
+                                   std::to_string(g.widthBytes * 8 - bitCur) +
+                                   ";\n";
+                        cursor = g.offset + g.widthBytes;
+                    }
+                }
+                out += "  };\n";
+            }
+            out += "\n";
+        }
+
+        // Heuristic frame aggregates: packed structs backing the `s.f_<off>`
+        // member names for promoted stack slots. Explicit byte padding keeps
+        // offsetof() aligned with the machine slot offsets. The objects are
+        // declared here — before the locals — because a folded local
+        // decl-init may read a member (`int32_t t = s.f_0 + 1;`). `= {0}`
+        // preserves the interpreter-zero contract every scalar local gets.
+        for (const FrameStructDef& fs : frameStructs_) {
+            out += "  struct __attribute__((packed)) " + fs.tag + " {\n";
+            int64_t cursor = 0;
+            for (const auto& m : fs.members) {
+                if (m.off > cursor)
+                    out += "    uint8_t _pad_" + std::to_string(cursor) + "[" +
+                           std::to_string(m.off - cursor) + "];\n";
+                out += "    " + m.ctype + " " + m.name + ";\n";
+                cursor = m.off + frameFieldSize(m.ctype);
+            }
+            out += "  };\n";
+        }
+        for (size_t fi = 0; fi < frameStructs_.size(); ++fi) {
+            const FrameStructDef& fs = frameStructs_[fi];
+            out += "  struct " + fs.tag + " " + fs.var + " = ";
+            const auto vit = fsInitVals_.find(static_cast<int>(fi));
+            if (vit == fsInitVals_.end() || vit->second.empty()) {
+                out += "{0};\n";
+                continue;
+            }
+            // Covered members carry their recovered constants as designated
+            // initializers in declaration order (positional init cannot skip
+            // the _pad_ members); uncovered members keep the zero fill.
+            out += "{ ";
+            bool firstInit = true;
+            for (const FrameStructMember& m : fs.members) {
+                const auto mit = vit->second.find(m.reg);
+                if (mit == vit->second.end()) continue;
+                if (!firstInit) out += ", ";
+                firstInit = false;
+                const int32_t sv = static_cast<int32_t>(mit->second);
+                std::string v = immText(static_cast<int64_t>(sv));
+                if (isPtrType(m.ctype))
+                    v = "(" + m.ctype + ")(intptr_t)(" + v + ")";
+                out += "." + m.name + " = " + v;
+            }
+            out += " };\n";
+        }
+        if (!frameStructs_.empty()) out += "\n";
+
+        // The structurer runs before locals print so planForInits can move
+        // eligible decl-inits into `for` clauses; those declarations then
+        // print uninitialized (every use is dominated by the for-init).
+        // zeroDropRegs are locals whose `= 0` fallback is dead for the same
+        // reason: a loop pre-header write dominates every read.
+        std::unique_ptr<Structurer> structurer;
+        std::unordered_set<uint32_t> forInitRegs, zeroDropRegs;
+        if (structure_) {
+            structurer = std::make_unique<Structurer>(fn_, elf_, sig_.returnsValue,
+                                                      &types_, &calleeTypes_,
+                                                      &structs_, scalarObjs_, names_, slots_,
+                                                      lineMarks_, sig_.fpReturn,
+                                                      &constPlan_);
+            forInitRegs = structurer->planForInits(declInitExprs_, sig_.locals,
+                                                   &zeroDropRegs);
+        }
+
+        if (!sig_.locals.empty()) {
+            static const std::unordered_set<uint32_t> emptyDeclRegs;
+            ExprPrinter printer{&types_, &elf_, &structs_, scalarObjs_, names_, slots_};
+            const auto& forDecls = structure_ ? structurer->forDeclRegs()
+                                              : emptyDeclRegs;
+            for (uint32_t reg : sig_.locals) {
+                if (forDecls.count(reg)) continue;  // declared in the for clause
+                if (forInitRegs.count(reg) || zeroDropRegs.count(reg)) {
+                    out += "  " + typeName(&types_, reg) + " " + nameOfReg(reg, names_) + ";";
+                    // Keep the ABI markers on the no-init path too —
+                    // patch_reg_inits and reviewers rely on them.
+                    if (reg == rv::SP) out += "  /* stack pointer */";
+                    else if (reg == rv::RA) out += "  /* return address */";
+                    else if (reg == rv::S0) out += "  /* frame pointer */";
+                    out += "\n";
+                    continue;
+                }
+                // No foldable entry-init means the register keeps its incoming
+                // (interpreter-zeroed) value — `= 0` is load-bearing for the
+                // differential contract, not a claim about real callers.
+                std::string init = "0";
+                if (const auto it = declInitExprs_.find(reg); it != declInitExprs_.end()) {
+                    init = printer.print(it->second, 0);
+                    init = ptrObjAssignRhs(it->second, init, &types_, reg);
+                    init = ptrArithIntDstRhs(it->second, init, printer, &types_, reg);
+                }
+                out += "  " + typeName(&types_, reg) + " " + nameOfReg(reg, names_) + " = " + init + ";";
+                if (reg == rv::SP) out += "  /* stack pointer */";
+                else if (reg == rv::RA) out += "  /* return address */";
+                else if (reg == rv::S0) out += "  /* frame pointer */";
+                out += "\n";
+            }
+            out += "\n";
+        }
+
+        // DWARF-named stack slots: `type name;` declarations for local
+        // variables whose fbreg home the body accesses through s0. Param
+        // home slots reuse the parameter name and need no redeclaration.
+        // Aggregate locals first get their packed struct declaration so
+        // `struct point p;` and `p.x` accesses are well-formed.
+        if (slots_ && !slots_->empty()) {
+            std::unordered_map<std::string, const FrameSlot*> structDecls;
+            for (const FrameSlot& s : *slots_) {
+                if (s.isParam || s.structName.empty()) continue;
+                structDecls.emplace(s.structName, &s);
+            }
+            for (const auto& [sname, s] : structDecls) {
+                out += "  struct __attribute__((packed)) " + sname + " {\n";
+                std::vector<StructMemberOverride> members = s->structMembers;
+                // Byte members and DWARF bitfield members interleave by bit
+                // position: a bitfield's startBit is its absolute
+                // LSB-first bitOffset, a byte member's is offset * 8.
+                const auto startBit = [](const StructMemberOverride& m) {
+                    return m.bitSize > 0 && m.bitOffset >= 0
+                               ? m.bitOffset
+                               : m.offset * 8;
+                };
+                std::sort(members.begin(), members.end(),
+                          [&](const StructMemberOverride& a,
+                             const StructMemberOverride& b) {
+                              const int64_t sa = startBit(a), sb = startBit(b);
+                              if (sa != sb) return sa < sb;
+                              return a.offset < b.offset;
+                          });
+                int64_t cursor = 0;  // fully-allocated byte count (_pad base)
+                int64_t bitCur = 0;  // next unallocated bit in the struct
+                // Allocates `target - bitCur` anonymous bits. Whole bytes
+                // become `_pad_N` arrays (only at byte boundaries, where a
+                // byte member can legally resume); sub-byte or unaligned
+                // gaps become unnamed `uint32_t :k` bitfield fillers,
+                // which pack contiguously under GCC's little-endian
+                // bitfield allocation.
+                const auto padBitsTo = [&](int64_t target) {
+                    while (bitCur < target) {
+                        const int64_t gap = target - bitCur;
+                        if (bitCur % 8 == 0 && gap >= 8 &&
+                            cursor == bitCur / 8) {
+                            const int64_t bytes = gap / 8;
+                            out += "    uint8_t _pad_" +
+                                   std::to_string(cursor) + "[" +
+                                   std::to_string(bytes) + "];\n";
+                            cursor += bytes;
+                            bitCur += bytes * 8;
+                        } else {
+                            const int k = static_cast<int>(
+                                std::min<int64_t>(gap, 32));
+                            out += "    uint32_t : " + std::to_string(k) +
+                                   ";\n";
+                            bitCur += k;
+                            cursor = bitCur / 8;
+                        }
+                    }
+                };
+                const auto bitPad = [&](int64_t bits) {
+                    int64_t rem = bits;
+                    while (rem > 0) {
+                        const int k = static_cast<int>(
+                            std::min<int64_t>(rem, 32));
+                        out += "    uint32_t : " + std::to_string(k) + ";\n";
+                        bitCur += k;
+                        rem -= k;
+                    }
+                    cursor = bitCur / 8;
+                };
+                for (const auto& m : members) {
+                    if (m.bitSize > 0 && m.bitOffset >= 0) {
+                        // DWARF bitfield: `ctype name:bits;` at its
+                        // absolute bit position. Bogus ranges (>32 bits or
+                        // beyond any plausible aggregate) degrade to
+                        // anonymous bit padding so the layout survives.
+                        if (m.bitSize > 32 || m.bitOffset + m.bitSize >
+                                                 (int64_t{1} << 23)) {
+                            if (m.bitOffset > bitCur) padBitsTo(m.bitOffset);
+                            bitPad(m.bitSize);
+                            continue;
+                        }
+                        padBitsTo(m.bitOffset);
+                        std::string ft = bitfieldCtype(m.type, m.bitSize);
+                        if (ft.empty()) {
+                            bitPad(m.bitSize);
+                            continue;
+                        }
+                        // Access printing only recognizes zero-extending
+                        // (logical) extract idioms, so a signed member type
+                        // would sign-extend `s.x` reads the machine never
+                        // performs. Declare the unsigned spelling.
+                        if (ft == "int8_t") ft = "uint8_t";
+                        else if (ft == "int16_t") ft = "uint16_t";
+                        else if (ft == "int32_t") ft = "uint32_t";
+                        out += "    " + ft + " " + m.name + " : " +
+                               std::to_string(m.bitSize) + ";\n";
+                        bitCur = m.bitOffset + m.bitSize;
+                        cursor = bitCur / 8;
+                        continue;
+                    }
+                    // Byte member (existing path, now bit-aware).
+                    if (m.offset < 0 || m.offset > (int64_t{1} << 20))
+                        continue;
+                    const int64_t mbit = m.offset * 8;
+                    if (mbit < bitCur) continue;  // overlaps bitfield bits
+                    padBitsTo(mbit);
+                    std::string ft = m.type;
+                    if (ft.empty())
+                        ft = m.width == 1 ? "int8_t"
+                             : m.width == 2 ? "int16_t" : "int32_t";
+                    out += "    " + ft + " " + m.name + ";\n";
+                    cursor = m.offset +
+                             std::max<int64_t>(
+                                 std::max<int64_t>(m.width, 0),
+                                 frameFieldSize(ft));
+                    bitCur = cursor * 8;
+                }
+                out += "  };\n";
+            }
+            if (!structDecls.empty()) out += "\n";
+            bool any = false;
+            for (const FrameSlot& s : *slots_) {
+                if (s.isParam) continue;
+                out += "  " + s.type + " " + s.name + ";\n";
+                any = true;
+            }
+            if (any) out += "\n";
+        }
+
+        // Dense-switch enums: block-scope declarations so the enumerator
+        // names used by `case` labels below are declared before use.
+        out += switchEnumDeclText(switchEnums_);
+
+        if (structure_) {
+            out += structurer->emit();
+        } else {
+            for (size_t pos = 0; pos < order_.size(); ++pos) {
+                const int id = order_[pos];
+                BasicBlock& block = fn_.blocks[id];
+                if (labels_.count(id)) {
+                    out += "L_" + hexDigits(block.start) + ": ;" +
+                           lineCommentFor(block.start) + "\n";
+                }
+
+                bool emitted = false;
+                for (size_t si = 0; si < block.stmts.size(); ++si) {
+                    if (const auto* pl = constPlan_.payload(id, si))
+                        for (const std::string& t : *pl) out += "  " + t + "\n";
+                    if (constPlan_.skips(id, si)) continue;
+                    if (const std::string st = stmtText(block.stmts[si], elf_, &types_, &calleeTypes_, &structs_, scalarObjs_, names_, slots_);
+                        !st.empty())
+                        out += "  " + st + "\n";
+                    emitted = true;
+                }
+                const std::string term = termText(block, pos);
+                if (!term.empty()) {
+                    out += term;
+                    emitted = true;
+                }
+                if (!emitted) out += "  ;\n";
+                out += "\n";
+            }
+
+            if (!out.empty() && out.back() == '\n') out.pop_back();
+        }
+
+        // A `return;` as a void function's last top-level statement is
+        // redundant — falling off the end returns anyway. Only strip a
+        // final line that is exactly `return;` or `  return;`: deeper-
+        // indented returns inside nested arms are load-bearing.
+        if (!sig_.returnsValue) {
+            std::string trimmed = out;
+            while (!trimmed.empty() && trimmed.back() == '\n') trimmed.pop_back();
+            const std::string_view tv(trimmed);
+            const size_t nl = tv.rfind('\n');
+            const std::string_view lastLine = tv.substr(nl == std::string_view::npos ? 0 : nl + 1);
+            if (lastLine == "return;" || lastLine == "  return;") {
+                out = trimmed.substr(0, nl == std::string::npos ? 0 : nl);
+                while (!out.empty() && out.back() == '\n') out.pop_back();
+                out += "\n";
+            }
+        }
+
+        out += "}\n";
+        return out;
+    }
+
+private:
+    Function& fn_;
+    const ElfFile& elf_;
+    bool structure_;
+    Signature sig_;
+    const SigOverride* override_ = nullptr;
+    TypeMap types_;
+    StructMap structs_;
+    CalleeTypes calleeTypes_;
+    const ScalarObjectMap* scalarObjs_ = nullptr;
+    const RegNames* names_ = nullptr;
+    const FrameSlots* slots_ = nullptr;
+    const SourceLoc* srcLoc_ = nullptr;
+    const std::vector<LineMark>* lineMarks_ = nullptr;
+    // Heuristic frame aggregates (see recoverFrameStructs): packed struct
+    // declarations plus the reg -> `var.f_<off>` print names merged into
+    // names_ (ownNames_ owns the merged map names_ points at).
+    std::vector<FrameStructDef> frameStructs_;
+    std::unordered_map<uint32_t, std::string> frameMemberNames_;
+    RegNames ownNames_;
+    // Recovered constant-initializer regions (see ConstInitPlan), built by
+    // buildConstInitPlan() at the top of emit() on the final statement
+    // indices; consumed by the Structurer and the flat emission path.
+    ConstInitPlan constPlan_;
+    // Frame-struct index -> member reg -> constant value, collected from
+    // SlotAssigns regions; printed as designated initializers.
+    std::unordered_map<int, std::unordered_map<uint32_t, uint32_t>>
+        fsInitVals_;
+
+    // Source comment for a goto-target label at machine address `addr`.
+    std::string lineCommentFor(uint32_t addr) const {
+        return lineCommentText(lineMarks_, addr);
+    }
+    // Constant initializers recovered from the entry block's first-def
+    // assigns, keyed by register; printed in place of the default `= 0`.
+    std::unordered_map<uint32_t, ExprPtr> declInitExprs_;
+    std::unordered_map<uint32_t, int> blockAt_;
+    std::vector<int> order_;
+    std::unordered_set<int> labels_;
+    // Dense-switch enums recovered for this function (see recoverSwitchEnums);
+    // their declarations print at the top of the body and `case` labels on
+    // the matching blocks use the enumerator names.
+    std::vector<SwitchEnum> switchEnums_;
+
+    // Case-label text for a switch value: enumerator name when the block's
+    // switch qualified, else the bare integer.
+    std::string caseValueText(int blockId, int64_t value) const {
+        for (const SwitchEnum& e : switchEnums_) {
+            if (e.blockId != blockId) continue;
+            const auto it = e.labelOf.find(value);
+            if (it != e.labelOf.end()) return it->second;
+            break;
+        }
+        return std::to_string(value);
+    }
+
+    void computeOrder() {
+        // Iterative postorder DFS (a recursive walk can overflow the stack on
+        // very large functions), reversed into an RPO-like layout.
+        std::vector<bool> seen(fn_.blocks.size(), false);
+        const int blockCount = static_cast<int>(fn_.blocks.size());
+        const auto dfs = [&](int root) {
+            if (root < 0 || root >= blockCount || seen[root]) return;
+            std::vector<std::pair<int, size_t>> stack;
+            seen[root] = true;
+            stack.emplace_back(root, 0);
+            while (!stack.empty()) {
+                const size_t top = stack.size() - 1;
+                const int id = stack[top].first;
+                const auto& succ = fn_.blocks[id].succ;
+                if (stack[top].second < succ.size()) {
+                    const int s = succ[stack[top].second++];
+                    if (s >= 0 && s < blockCount && !seen[s]) {
+                        seen[s] = true;
+                        stack.emplace_back(s, 0);
+                    }
+                } else {
+                    order_.push_back(id);
+                    stack.pop_back();
+                }
+            }
+        };
+        dfs(fn_.entry);
+        for (int i = 0; i < blockCount; ++i) dfs(i);
+        std::reverse(order_.begin(), order_.end());
+
+        // A label is only required when the emitter will actually produce a
+        // goto to the block. Fallthrough successors that are already next in
+        // the emission order need no label.
+        const auto mark = [&](size_t pos, uint32_t target) {
+            auto it = blockAt_.find(target);
+            if (it != blockAt_.end() && it->second != nextBlock(pos)) labels_.insert(it->second);
+        };
+        for (size_t pos = 0; pos < order_.size(); ++pos) {
+            const BasicBlock& block = fn_.blocks[order_[pos]];
+            switch (block.term.kind) {
+                case TermKind::Fall:
+                    mark(pos, block.end);
+                    break;
+                case TermKind::Jump:
+                case TermKind::TailCall:
+                    mark(pos, block.term.target);
+                    break;
+                case TermKind::CondJump:
+                    mark(pos, block.term.target);
+                    mark(pos, block.term.fallthrough);
+                    break;
+                case TermKind::Return:
+                    break;
+                case TermKind::IndirectJump:
+                    if (block.term.isSwitch) {
+                        for (const auto& c : block.term.switchCases) {
+                            auto it = blockAt_.find(c.second);
+                            if (it != blockAt_.end()) labels_.insert(it->second);
+                        }
+                        auto it = blockAt_.find(block.term.switchDefault);
+                        if (it != blockAt_.end()) labels_.insert(it->second);
+                    }
+                    break;
+            }
+        }
+    }
+
+    int nextBlock(size_t pos) const {
+        return pos + 1 < order_.size() ? order_[pos + 1] : -1;
+    }
+
+    std::string labelFor(int id) const {
+        return "L_" + hexDigits(fn_.blocks[id].start);
+    }
+
+    std::string gotoIfNotNext(int targetBlock, size_t pos) const {
+        if (targetBlock == nextBlock(pos)) return {};
+        return "  goto " + labelFor(targetBlock) + ";\n";
+    }
+
+    std::string termText(const BasicBlock& block, size_t pos) {
+        ExprPrinter printer(&types_, &elf_, &structs_, scalarObjs_, names_, slots_);
+        switch (block.term.kind) {
+            case TermKind::Fall: {
+                auto it = blockAt_.find(block.end);
+                if (it == blockAt_.end()) {
+                    // Falls off the function extent: emit the return inline.
+                    // Doing nothing here would let control fall through into
+                    // whatever block computeOrder placed next.
+                    return "  " + returnStmt(block.term, sig_.returnsValue,
+                                             &types_, &elf_, &structs_,
+                                             scalarObjs_, names_, slots_,
+                                             sig_.fpReturn) + "\n";
+                }
+                return gotoIfNotNext(it->second, pos);
+            }
+            case TermKind::Jump: {
+                auto it = blockAt_.find(block.term.target);
+                if (it != blockAt_.end()) return gotoIfNotNext(it->second, pos);
+                return "  " +
+                       retCallText(elf_, &calleeTypes_, block.term.target,
+                                   block.term.argCount, block.term.fpArgCount,
+                                   &types_, nullptr,
+                                   &structs_, scalarObjs_, names_, slots_,
+                                   sig_.fpReturn) +
+                       "\n";
+            }
+            case TermKind::TailCall:
+                return "  " +
+                       retCallText(elf_, &calleeTypes_, block.term.target,
+                                   block.term.argCount, block.term.fpArgCount,
+                                   &types_,
+                                   block.term.tailArgs.empty()
+                                       ? nullptr
+                                       : &block.term.tailArgs,
+                                   &structs_, scalarObjs_, names_, slots_,
+                                   sig_.fpReturn) +
+                       "\n";
+            case TermKind::Return:
+                if (returnsViaCall(block, elf_, &calleeTypes_)) return {};
+                return "  " + returnStmt(block.term, sig_.returnsValue, &types_, &elf_, &structs_, scalarObjs_, names_, slots_, sig_.fpReturn) + "\n";
+            case TermKind::IndirectJump: {
+                if (block.term.isSwitch) {
+                    std::string out = "  switch (" + printer.print(block.term.switchIndex, 0) + ") {\n";
+                    for (const auto& c : block.term.switchCases) {
+                        auto it = blockAt_.find(c.second);
+                        if (it == blockAt_.end()) continue;
+                        out += "  case " + caseValueText(block.id, c.first) + ": goto " +
+                               labelFor(it->second) + ";\n";
+                    }
+                    auto defIt = blockAt_.find(block.term.switchDefault);
+                    if (defIt != blockAt_.end()) {
+                        out += "  default: goto " + labelFor(defIt->second) + ";\n";
+                    }
+                    out += "  }\n";
+                    return out;
+                }
+                return "  goto *((void *)(intptr_t)(" + printer.print(block.term.targetExpr, 0) + "));  /* indirect */\n";
+            }
+            case TermKind::CondJump: {
+                auto trueIt = blockAt_.find(block.term.target);
+                auto falseIt = blockAt_.find(block.term.fallthrough);
+                const std::string cond = printer.print(block.term.cond, 0);
+                std::string out;
+
+                if (trueIt != blockAt_.end() && falseIt != blockAt_.end()) {
+                    if (trueIt->second == falseIt->second) {
+                        // Both edges converge (e.g. `beq a0, a0, +4`): an
+                        // unconditional branch. Emitting `if (!cond) goto`
+                        // here could reference a label `mark` suppressed.
+                        return gotoIfNotNext(trueIt->second, pos);
+                    }
+                    if (nextBlock(pos) == trueIt->second) {
+                        out += "  if (!(" + cond + ")) goto " + labelFor(falseIt->second) + ";\n";
+                    } else if (nextBlock(pos) == falseIt->second) {
+                        out += "  if (" + cond + ") goto " + labelFor(trueIt->second) + ";\n";
+                    } else {
+                        out += "  if (" + cond + ") goto " + labelFor(trueIt->second) + ";\n";
+                        out += "  goto " + labelFor(falseIt->second) + ";\n";
+                    }
+                    return out;
+                }
+
+                if (trueIt != blockAt_.end()) {
+                    out += "  if (" + cond + ") goto " + labelFor(trueIt->second) + ";\n";
+                    out += "  " +
+                           retCallText(elf_, &calleeTypes_, block.term.fallthrough,
+                                       block.term.argCount, block.term.fpArgCount,
+                                       &types_, nullptr,
+                                       &structs_, scalarObjs_, names_, slots_,
+                                       sig_.fpReturn) +
+                           "\n";
+                    return out;
+                }
+                if (falseIt != blockAt_.end()) {
+                    out += "  if (!(" + cond + ")) goto " + labelFor(falseIt->second) + ";\n";
+                    out += "  " +
+                           retCallText(elf_, &calleeTypes_, block.term.target,
+                                       block.term.argCount, block.term.fpArgCount,
+                                       &types_, nullptr,
+                                       &structs_, scalarObjs_, names_, slots_,
+                                       sig_.fpReturn) +
+                           "\n";
+                    return out;
+                }
+                out += "  if (" + cond + ") " +
+                       condCallText(elf_, &calleeTypes_, block.term.target,
+                                    block.term.argCount, block.term.fpArgCount,
+                                    &types_, &structs_,
+                                    scalarObjs_, names_, slots_, sig_.fpReturn) + "\n";
+                out += "  " +
+                       retCallText(elf_, &calleeTypes_, block.term.fallthrough,
+                                   block.term.argCount, block.term.fpArgCount,
+                                   &types_, nullptr,
+                                   &structs_, scalarObjs_, names_, slots_,
+                                   sig_.fpReturn) +
+                       "\n";
+                return out;
+            }
+        }
+        return {};
+    }
+};
+
+}  // namespace
+
+std::string emitFunction(Function& fn, const ElfFile& elf, bool structure,
+                         const std::unordered_map<uint32_t, std::string>* callReturns,
+                         const std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>>* callParams,
+                         const TypeOverrides* typeOverrides,
+                         const ScalarObjectMap* scalarObjects,
+                         const StructOverrides* structOverrides,
+                         const FnRegNames* regNames,
+                         const FnFrameSlots* frameSlots,
+                         const FnSourceLocs* sourceLocs,
+                         const FnLineMarks* lineMarks) {
+    foldTailCallArgs(fn);
+    splitLoopSteps(fn);
+    // Finalize call arities before the SSA probe: implicit a0..aN argument
+    // reads depend on argCount (the Emitter re-runs this idempotently).
+    prepareCalls(fn, elf);
+    // SSA-version splitting for dual-use registers — speculative: keep the
+    // split only when it recovers more pointer types (idempotent — a fn
+    // already split by emitProgram compares equal and is kept as-is).
+    speculativeSplitRegVersions(fn, elf, callReturns, callParams);
+    // Last IR transform: idiom recovery emits raw Div nodes that any
+    // later makeBin rebuild would canonicalize back into shifts.
+    recoverArithIdioms(fn);
+    // Compare-chain switches run truly last: they rewrite CondJump chains
+    // into the same isSwitch terminators jump-table recovery produces, and
+    // nothing downstream may rebuild the removed compare blocks' edges.
+    recoverCompareSwitches(fn);
+    Emitter emitter(fn, elf, structure, callReturns, callParams, typeOverrides,
+                    scalarObjects, structOverrides, regNames, frameSlots,
+                    sourceLocs, lineMarks);
+    return emitter.emit();
+}
+
+std::string emitProgram(std::vector<Function>& functions, const ElfFile& elf, bool structure,
+                        const TypeOverrides* typeOverrides,
+                        const StructOverrides* structOverrides,
+                        const FnRegNames* regNames,
+                        const FnFrameSlots* frameSlots,
+                        const FnSourceLocs* sourceLocs,
+                        const FnLineMarks* lineMarks,
+                        const ObjectAccessWidths* preFoldAccesses) {
+    std::string out;
+    out += "/* Generated by riscv-decomp (RV32I). Pseudocode, not guaranteed to recompile. */\n";
+    out += "#include <stdint.h>\n#include <math.h>\n#include <string.h>\n\n";
+
+    // FP helpers are emitted only when some function actually uses the FP
+    // register file or FP-typed memory ops — keeps integer-only output clean.
+    const auto exprUsesFp = [](const ExprPtr& e, auto&& self) -> bool {
+        if (!e) return false;
+        if (e->kind == Expr::Kind::FImm || e->kind == Expr::Kind::Fma) return true;
+        if (e->kind == Expr::Kind::Load && e->fpSize) return true;
+        if (e->kind == Expr::Kind::Bin && isFpBinOp(e->binOp)) return true;
+        if (e->kind == Expr::Kind::Un && isFpUnOp(e->unOp)) return true;
+        return self(e->lhs, self) || self(e->rhs, self) || self(e->selElse, self);
+    };
+    bool anyFp = false;
+    bool anyAtomic = false;
+    bool anySyscall = false;
+    bool anyClmul = false;
+    // Zbc clmul ops print as dc_clmul* helper calls; the helpers are emitted
+    // only when some expression actually uses them.
+    const auto exprUsesClmul = [](const ExprPtr& e, auto&& self) -> bool {
+        if (!e) return false;
+        if (e->kind == Expr::Kind::Bin &&
+            (e->binOp == BinOp::Clmul || e->binOp == BinOp::ClmulH ||
+             e->binOp == BinOp::ClmulR))
+            return true;
+        return self(e->lhs, self) || self(e->rhs, self) || self(e->selElse, self);
+    };
+    for (const auto& fn : functions) {
+        if (anyFp && anyAtomic && anySyscall && anyClmul) break;
+        for (const auto& b : fn.blocks) {
+            if (anyFp && anyAtomic && anySyscall && anyClmul) break;
+            for (const auto& st : b.stmts) {
+                if (st.kind == StmtKind::Store && st.atomic) anyAtomic = true;
+                if (st.kind == StmtKind::Syscall && st.syscallNum <= 1)
+                    anySyscall = true;
+                if (!anyClmul &&
+                    (exprUsesClmul(st.value, exprUsesClmul) ||
+                     exprUsesClmul(st.addr, exprUsesClmul) ||
+                     exprUsesClmul(st.callee, exprUsesClmul) ||
+                     std::any_of(st.args.begin(), st.args.end(),
+                                 [&](const ExprPtr& a) {
+                                     return exprUsesClmul(a, exprUsesClmul);
+                                 })))
+                    anyClmul = true;
+                if (anyFp && anyAtomic && anyClmul) break;
+                if (st.fpSize || rv::isFpReg(st.dst) || exprUsesFp(st.value, exprUsesFp)) {
+                    anyFp = true;
+                    break;
+                }
+                if (st.kind == StmtKind::Call &&
+                    (exprUsesFp(st.callee, exprUsesFp) ||
+                     std::any_of(st.args.begin(), st.args.end(),
+                                 [&](const ExprPtr& a) {
+                                     return exprUsesFp(a, exprUsesFp);
+                                 }))) {
+                    anyFp = true;
+                    break;
+                }
+                if (st.kind == StmtKind::Store &&
+                    (st.fpSize || exprUsesFp(st.value, exprUsesFp))) {
+                    anyFp = true;
+                    break;
+                }
+            }
+            const Terminator& t = b.term;
+            if (!anyFp &&
+                (exprUsesFp(t.cond, exprUsesFp) || exprUsesFp(t.targetExpr, exprUsesFp) ||
+                 exprUsesFp(t.retVal, exprUsesFp) || exprUsesFp(t.switchIndex, exprUsesFp)))
+                anyFp = true;
+            if (!anyFp)
+                for (const auto& a : t.tailArgs)
+                    if (exprUsesFp(a, exprUsesFp)) { anyFp = true; break; }
+            if (!anyClmul &&
+                (exprUsesClmul(t.cond, exprUsesClmul) ||
+                 exprUsesClmul(t.targetExpr, exprUsesClmul) ||
+                 exprUsesClmul(t.retVal, exprUsesClmul) ||
+                 exprUsesClmul(t.switchIndex, exprUsesClmul)))
+                anyClmul = true;
+            if (!anyClmul)
+                for (const auto& a : t.tailArgs)
+                    if (exprUsesClmul(a, exprUsesClmul)) { anyClmul = true; break; }
+        }
+    }
+    if (anyFp) {
+        // FP helpers used by RV32F/D codegen: raw bit moves and fclass.
+        out += "static inline uint32_t dc_f2u32(float f){uint32_t u;memcpy(&u,&f,4);return u;}\n";
+        out += "static inline float dc_u32f(uint32_t u){float f;memcpy(&f,&u,4);return f;}\n";
+        out += "static inline double dc_u64d(uint64_t u){double d;memcpy(&d,&u,8);return d;}\n";
+        out += "static inline int dc_fclass_s(float f){uint32_t u=dc_f2u32(f);"
+               "uint32_t e=(u>>23)&0xff,fr=u&0x7fffff;int s=u>>31;"
+               "if(e==0xff){if(fr)return (fr&0x400000)?512:256;return s?1:128;}"
+               "if(e==0){if(!fr)return s?8:16;return s?4:32;}"
+               "return s?2:64;}\n";
+        out += "static inline int dc_fclass_d(double d){uint64_t u;memcpy(&u,&d,8);"
+               "uint64_t e=(u>>52)&0x7ff,fr=u&0xfffffffffffffull;int s=(int)(u>>63);"
+               "if(e==0x7ff){if(fr)return (fr&0x8000000000000ull)?512:256;return s?1:128;}"
+               "if(e==0){if(!fr)return s?8:16;return s?4:32;}"
+               "return s?2:64;}\n\n";
+    }
+
+    // RV32A helpers, emitted only when some function uses atomics.
+    // Single-hart reservation model (mirrors the interpreter): lr.w records
+    // the reserved address, sc.w succeeds iff it still matches and clears
+    // the reservation unconditionally (spec: the reservation is consumed
+    // by any sc.w regardless of outcome). Limitation: plain emitted stores
+    // (`*p = v`) and the AMO helpers write through raw pointers and do not
+    // invalidate dc_resv — only lr.w/sc.w manage the reservation word.
+    // aq/rl ordering bits have no single-hart effect and are not modeled.
+    if (anyAtomic) {
+        out += "static volatile uint32_t* dc_resv;\n";
+        out += "static inline uint32_t dc_lr_w(uint32_t* p){dc_resv=p;return *p;}\n";
+        out += "static inline uint32_t dc_sc_w(uint32_t* p,uint32_t v){"
+               "uint32_t ok=(dc_resv==p)?0:1;dc_resv=0;"
+               "if(!ok)*p=v;return ok;}\n";
+        out += "static inline uint32_t dc_amo_swapw(uint32_t* p,uint32_t v){uint32_t o=*p;*p=v;return o;}\n";
+        out += "static inline uint32_t dc_amo_addw(uint32_t* p,uint32_t v){uint32_t o=*p;*p=o+v;return o;}\n";
+        out += "static inline uint32_t dc_amo_xorw(uint32_t* p,uint32_t v){uint32_t o=*p;*p=o^v;return o;}\n";
+        out += "static inline uint32_t dc_amo_andw(uint32_t* p,uint32_t v){uint32_t o=*p;*p=o&v;return o;}\n";
+        out += "static inline uint32_t dc_amo_orw(uint32_t* p,uint32_t v){uint32_t o=*p;*p=o|v;return o;}\n";
+        out += "static inline uint32_t dc_amo_minw(uint32_t* p,uint32_t v){uint32_t o=*p;*p=(int32_t)o<(int32_t)v?o:v;return o;}\n";
+        out += "static inline uint32_t dc_amo_maxw(uint32_t* p,uint32_t v){uint32_t o=*p;*p=(int32_t)o>(int32_t)v?o:v;return o;}\n";
+        out += "static inline uint32_t dc_amo_minuw(uint32_t* p,uint32_t v){uint32_t o=*p;*p=o<v?o:v;return o;}\n";
+        out += "static inline uint32_t dc_amo_maxuw(uint32_t* p,uint32_t v){uint32_t o=*p;*p=o>v?o:v;return o;}\n\n";
+    }
+
+    // Zbc carry-less multiply helpers, emitted only when some function uses
+    // clmul/clmulh/clmulr. dc_clmul64 computes the full 64-bit GF(2)
+    // product by shift-and-xor; the three entry points select the
+    // architectural XLEN-bit windows (clmul = [31:0], clmulh = [63:32],
+    // clmulr = [62:31]).
+    if (anyClmul) {
+        out += "static inline uint64_t dc_clmul64(uint32_t a, uint32_t b) {"
+               "uint64_t p = 0, x = a, y = b;"
+               "while (y) { if (y & 1) p ^= x; x <<= 1; y >>= 1; }"
+               "return p; }\n";
+        out += "static inline uint32_t dc_clmul(uint32_t a, uint32_t b) {"
+               "return (uint32_t)dc_clmul64(a, b); }\n";
+        out += "static inline uint32_t dc_clmulh(uint32_t a, uint32_t b) {"
+               "return (uint32_t)(dc_clmul64(a, b) >> 32); }\n";
+        out += "static inline uint32_t dc_clmulr(uint32_t a, uint32_t b) {"
+               "return (uint32_t)(dc_clmul64(a, b) >> 31); }\n\n";
+    }
+
+    // ecall/ebreak helpers, emitted only when some function contains a real
+    // syscall. Syscall semantics are kernel-defined; the helpers model only
+    // the register contract — arguments in, result in a0 — by passing a0
+    // through unchanged. Privileged pseudo-syscalls stay comments.
+    if (anySyscall) {
+        out += "static inline int32_t dc_ecall(int32_t a0,int32_t a1,int32_t a2,int32_t a3,"
+               "int32_t a4,int32_t a5,int32_t a6,int32_t a7){return a0;}\n";
+        out += "static inline int32_t dc_ebreak(int32_t a0,int32_t a1,int32_t a2,int32_t a3,"
+               "int32_t a4,int32_t a5,int32_t a6,int32_t a7){return a0;}\n\n";
+    }
+
+    // CSR state is global machine state: declare every referenced CSR once
+    // at program scope so `csr_<name>` lvalues compile and stay shared
+    // across functions.
+    {
+        std::set<uint32_t> csrs;
+        for (const auto& fn : functions) collectFnCsr(fn, csrs);
+        for (uint32_t c : csrs)
+            out += "static volatile uint32_t " + csrLvalue(c) + ";\n";
+        if (!csrs.empty()) out += "\n";
+    }
+
+    // Finalize call arities everywhere first, so prototypes and the bodies
+    // emitted below are derived from identical argument counts. CSE runs
+    // after it so extracted temps can never disturb argument setup.
+    for (auto& fn : functions) {
+        prepareCalls(fn, elf);
+        eliminateCommonSubexprs(fn);
+        eliminateCrossBlockCse(fn);
+        // Fold tail-call arg setup before signature/type analysis so every
+        // consumer sees the same IR (tailArgs are scanned like other
+        // terminator expressions).
+        foldTailCallArgs(fn);
+    }
+
+    // Objects accessed only as a single scalar width emit as scalars; the
+    // map is shared by the global declarations and every function body.
+    const ScalarObjectMap scalarObjs =
+        scalarObjectTypes(functions, elf, preFoldAccesses);
+
+    // Interprocedural return types: resolve every direct-call target once
+    // (shared callee cache) so prototypes and bodies agree on a0's type.
+    CalleeTypes callTypes;
+    callTypes.overrides = typeOverrides;
+    std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>> fnCallReturns;
+    std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>>> fnCallParams;
+    for (auto& fn : functions) {
+        fnCallReturns[fn.address] = callReturnsFor(fn, elf, callTypes);
+        fnCallParams[fn.address] = callArgTypesFor(fn, elf, callTypes);
+    }
+
+    // SSA-version splitting: registers dual-used as pointer and scalar lose
+    // pointer candidacy under one global type. Split their SSA versions into
+    // pseudo-registers before prototypes/bodies so each range types on its
+    // own — but only keep the split when it actually recovers more pointer
+    // types; otherwise the extra versions are pure noise (and can break
+    // comparison-anchor evidence). Runs before signature analysis so
+    // prototypes and bodies agree.
+    for (auto& fn : functions) {
+        speculativeSplitRegVersions(fn, elf, &fnCallReturns[fn.address],
+                                    &fnCallParams[fn.address]);
+    }
+
+    for (auto& fn : functions) {
+        // PLT stubs that resolve to undefined symbols emit as the extern
+        // name at call sites; the stub body itself is not real code.
+        if (elf.pltExternAt(fn.address)) continue;
+        const Signature sig0 = analyzeSignature(fn);
+        const auto types = inferRegTypes(fn, &fnCallReturns[fn.address], &fnCallParams[fn.address]);
+        Signature sig = sig0;
+        const SigOverride* ov = findOverride(typeOverrides, fn.address);
+        const RegNames* fnNames = nullptr;
+        if (regNames) {
+            const auto nit = regNames->find(fn.address);
+            if (nit != regNames->end()) fnNames = &nit->second;
+        }
+        // sret: hidden pointer in a0, void return — mirrors the Emitter's
+        // body-side flip so prototype and definition agree. The a0 param
+        // prints as `sret` unless DWARF/--type named it.
+        RegNames sretNames;
+        if (!ov && sig.returnsValue && detectSretReturn(fn, sig, &types)) {
+            sig.returnsValue = false;
+            sretNames = fnNames ? *fnNames : RegNames{};
+            if (!sretNames.count(rv::A0)) sretNames[rv::A0] = "sret";
+            fnNames = &sretNames;
+        }
+        out += signatureText(sig, &types, ov,
+                             sanitizeName(fn.name), &fn, fnNames, &elf,
+                             &callTypes) + ";\n";
+    }
+
+    std::unordered_set<uint32_t> selected;
+    for (const auto& fn : functions) selected.insert(fn.address);
+
+    std::set<uint32_t> externals;
+    for (const auto& fn : functions) {
+        for (const auto& block : fn.blocks) {
+            for (const auto& stmt : block.stmts) {
+                if (stmt.kind == StmtKind::Call && stmt.callee && stmt.callee->kind == Expr::Kind::Imm) {
+                    const uint32_t target = static_cast<uint32_t>(stmt.callee->imm);
+                    if (!selected.count(target)) externals.insert(target);
+                }
+            }
+            if (block.term.kind == TermKind::TailCall) {
+                if (!selected.count(block.term.target)) externals.insert(block.term.target);
+            } else if (block.term.kind == TermKind::CondJump) {
+                // Either edge can leave the function (conditional tail-call
+                // idiom) — a branch at the extent end has fallthrough ==
+                // fn.address + fn.size, outside the range check.
+                const uint64_t lo = fn.address;
+                const uint64_t hi = static_cast<uint64_t>(fn.address) + fn.size;
+                for (const uint32_t edge : {block.term.target, block.term.fallthrough}) {
+                    if ((edge < lo || edge >= hi) && !selected.count(edge))
+                        externals.insert(edge);
+                }
+            }
+        }
+    }
+
+    std::set<std::string> declarations;
+    for (uint32_t addr : externals) {
+        // PLT-stub targets print the undefined symbol's name instead; the
+        // extern decl emitted below is their prototype.
+        if (elf.pltExternAt(addr)) continue;
+        std::string name = "sub_" + hexDigits(addr);
+        int arity = -1;
+        bool returnsValue = true;
+        bool variadic = false;
+        std::string retType = "int32_t";
+        std::vector<std::string> paramTypes;
+        // Parameter registers in signature order: integer a0..a7 first,
+        // then FP fa0..fa7 (ascending ids match sig.params' sort order).
+        std::vector<uint32_t> paramRegs;
+        if (const ElfSymbol* sym = elf.functionAt(addr)) {
+            if (sym->value == addr) {
+                name = sanitizeName(sym->name);
+                const CalleeTypes::Info* callee = callTypes.info(elf, addr);
+                if (callee->ok) {
+                    arity = static_cast<int>(callee->params.size());
+                    returnsValue = callee->returnsValue;
+                    retType = callee->retType;
+                    paramTypes = callee->params;
+                    variadic = callee->variadic;
+                    for (const auto& kv : callee->regTypes)
+                        paramRegs.push_back(kv.first);
+                    std::sort(paramRegs.begin(), paramRegs.end());
+                }
+            }
+        }
+
+        std::string declaration = (returnsValue ? retType + " " : "void ") + name + "(";
+        if (arity < 0) {
+            declaration += ");";
+        } else if (arity == 0) {
+            declaration += variadic ? "...);" : "void);";
+        } else {
+            for (int i = 0; i < arity && i < 16; ++i) {
+                if (i != 0) declaration += ", ";
+                const std::string pt = i < static_cast<int>(paramTypes.size())
+                                           ? paramTypes[i]
+                                           : std::string("int32_t");
+                const uint32_t reg = i < static_cast<int>(paramRegs.size())
+                                         ? paramRegs[i]
+                                         : rv::A0 + static_cast<uint32_t>(i);
+                declaration += pt + " " + regName(reg);
+            }
+            if (variadic) declaration += ", ...";
+            declaration += ");";
+        }
+        declarations.insert(declaration);
+    }
+    for (const auto& declaration : declarations) out += declaration + "\n";
+    // Undefined dynamic symbols referenced by applied relocations: file-
+    // scope extern decls so call sites (`name(...)`) and data refs
+    // (`&name` / `(intptr_t)name`) have a declaration to bind to. Unprototyped
+    // `()` mirrors the existing external-prototype style.
+    for (const auto& ext : elf.externals()) {
+        const std::string name = sanitizeName(ext.name);
+        out += ext.function ? "extern int32_t " + name + "();\n"
+                            : "extern int32_t " + name + ";\n";
+    }
+    // Named data objects referenced by absolute accesses get a byte-array
+    // definition so the output links when recompiled. File-backed contents
+    // are emitted as an initializer (NOBITS/bss and oversized objects stay
+    // zero-initialized, matching their semantics). Objects that look like
+    // strings become `char name[] = "..."` instead of a byte list.
+    constexpr uint32_t kMaxObjectInit = 4096;
+    const auto looksLikeString = [](std::span<const uint8_t> b) {
+        if (b.size() < 4) return false;
+        size_t printable = 0;
+        for (const uint8_t c : b) {
+            if (c == 0) continue;
+            if (c == '\n' || c == '\t' || c == '\r' ||
+                (c >= 0x20 && c <= 0x7e)) {
+                ++printable;
+                continue;
+            }
+            return false;
+        }
+        return printable * 2 >= b.size();
+    };
+    for (const auto& obj : elf.objects()) {
+        const std::string name = sanitizeName(obj.name);
+        const uint32_t size = obj.size != 0 ? obj.size : 1;
+        std::optional<std::span<const uint8_t>> bytes;
+        if (obj.size != 0 && obj.size <= kMaxObjectInit) {
+            bytes = elf.view(obj.value, obj.size);
+        }
+        if (bytes && looksLikeString(*bytes)) {
+            // The literal's implicit NUL needs one slot beyond the emitted
+            // text: a trailing-NUL object fits in `size`, a NUL-less one
+            // needs `size + 1` or the initializer overflows the array.
+            const size_t emitLen = bytes->back() == 0
+                ? bytes->size() - 1 : bytes->size();
+            out += "char " + name + "[" +
+                   std::to_string(bytes->back() == 0 ? size : size + 1) + "] = \"";
+            appendCStringBody(out, std::string_view(
+                reinterpret_cast<const char*>(bytes->data()), emitLen));
+            out += "\";\n";
+            continue;
+        }
+        if (const auto sit = scalarObjs.find(obj.value); sit != scalarObjs.end()) {
+            const ScalarObject& so = sit->second;
+            if (so.isArray) {
+                out += so.type + " " + name + "[" +
+                       std::to_string(so.count) + "]";
+                if (bytes && !bytes->empty()) {
+                    // Element initializer: little-endian w-byte chunks,
+                    // sign-extended to the element width for clean literals.
+                    const uint32_t w = so.elemWidth;
+                    const size_t n =
+                        std::min<size_t>(so.count, bytes->size() / w);
+                    out += " = {";
+                    for (size_t i = 0; i < n; ++i) {
+                        uint64_t v = 0;
+                        for (uint32_t j = 0; j < w; ++j)
+                            v |= static_cast<uint64_t>((*bytes)[i * w + j])
+                                 << (8 * j);
+                        const int bits = static_cast<int>(w * 8);
+                        const int64_t sv =
+                            static_cast<int64_t>(v << (64 - bits)) >>
+                            (64 - bits);
+                        // Unsigned element types print the zero-extended
+                        // value (`0x8001`), not the sign-extended literal.
+                        const bool uns = so.type.rfind("uint", 0) == 0;
+                        if (i != 0) out += ", ";
+                        out += immText(uns ? static_cast<int64_t>(v) : sv);
+                    }
+                    out += "}";
+                }
+                out += ";\n";
+                continue;
+            }
+            out += so.type + " " + name;
+            if (bytes && !bytes->empty()) {
+                uint64_t v = 0;
+                for (size_t i = 0; i < bytes->size() && i < 8; ++i)
+                    v |= static_cast<uint64_t>((*bytes)[i]) << (8 * i);
+                out += " = " + immText(static_cast<int64_t>(v));
+            }
+            out += ";\n";
+            continue;
+        }
+        out += "uint8_t " + name + "[" + std::to_string(size) + "]";
+        if (bytes && !bytes->empty()) {
+            out += " = {";
+            static const char* kHex = "0123456789abcdef";
+            for (size_t i = 0; i < bytes->size(); ++i) {
+                if (i != 0) out += ", ";
+                const uint8_t b = (*bytes)[i];
+                out += "0x";
+                out += kHex[b >> 4];
+                out += kHex[b & 0xf];
+            }
+            out += "}";
+        }
+        out += ";\n";
+    }
+    // Strings discovered in read-only data outside every named object get
+    // `char str_<addr>[]` globals so absolute references have a name.
+    for (const auto& str : elf.strings()) {
+        out += "char str_" + hexDigits(str.addr) + "[" +
+               std::to_string(str.text.size() + 1) + "] = \"";
+        appendCStringBody(out, str.text);
+        out += "\";\n";
+    }
+    if (!functions.empty() || !externals.empty() || !elf.objects().empty() ||
+        !elf.strings().empty() || !elf.externals().empty()) out += "\n";
+
+    for (size_t i = 0; i < functions.size(); ++i) {
+        // Skip PLT stubs bound to undefined symbols (see the prototype
+        // loop): their calls print the extern name.
+        if (elf.pltExternAt(functions[i].address)) continue;
+        out += emitFunction(functions[i], elf, structure, &fnCallReturns[functions[i].address],
+                            &fnCallParams[functions[i].address], typeOverrides, &scalarObjs,
+                            structOverrides, regNames, frameSlots, sourceLocs, lineMarks);
+        if (i + 1 < functions.size()) out += "\n";
+    }
+    return out;
+}
+
+}  // namespace dc

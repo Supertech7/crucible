@@ -1,0 +1,896 @@
+#include "emit_internal.hpp"
+
+namespace dc {
+namespace detail {
+
+
+// Render an FImm constant as a C floating literal. Uses %.*g with
+// round-trip precision (FLT_DIG/DBL_DIG); inf/NaN map to builtins.
+std::string fpImmText(int64_t bits, uint32_t width) {
+    const double d = dc::fp::bitsToDouble(bits, width);
+    char buf[64];
+    if (std::isnan(d)) {
+        // Bit-exact NaN: __builtin_nan*() collapses every payload to the
+        // canonical quiet NaN and loses the sign — fmv.x observations and
+        // NaN-payload comparisons would change. dc_u32f/dc_u64d preserve
+        // the raw bits (helpers are emitted whenever FP code exists).
+        if (width == 4) {
+            std::snprintf(buf, sizeof(buf), "dc_u32f(0x%08xu)",
+                          static_cast<uint32_t>(bits));
+        } else {
+            std::snprintf(buf, sizeof(buf), "dc_u64d(0x%016llxu)",
+                          static_cast<unsigned long long>(
+                              static_cast<uint64_t>(bits)));
+        }
+        return buf;
+    }
+    if (std::isinf(d)) {
+        const char* base = width == 4 ? "__builtin_inff()" : "__builtin_inf()";
+        if (d < 0) return "-(" + std::string(base) + ")";
+        return base;
+    }
+    std::snprintf(buf, sizeof(buf), "%.*g", width == 4 ? 9 : 17, d);
+    std::string s = buf;
+    // %g emits "5"/"-0" for integral values — not a valid floating literal
+    // once suffixed. Ensure a decimal point or exponent before the f
+    // suffix (or append ".0" for doubles).
+    const bool fpForm = s.find_first_of(".eEnN") != std::string::npos;
+    if (width == 4) s += fpForm ? "f" : ".0f";
+    else if (!fpForm) s += ".0";
+    return s;
+}
+
+
+// RISC-V fcvt.w.s/d / fcvt.wu.s/d with round-to-nearest and saturation:
+// NaN -> max, +overflow -> max, -overflow -> min (signed) or 0 (unsigned).
+std::string fpCvtToIntText(const std::string& arg, bool isUnsigned) {
+    if (isUnsigned) {
+        return "(isnan(" + arg + ") ? 0xFFFFFFFFu : ((" + arg + ") <= 0.0 ? 0u : ((" +
+               arg + ") >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t)nearbyint(" +
+               arg + "))))";
+    }
+    return "(isnan(" + arg + ") || (" + arg + ") >= 2147483647.0 ? 2147483647 : ((" +
+           arg + ") <= -2147483648.0 ? (int32_t)-2147483648 : (int32_t)nearbyint(" +
+           arg + ")))";
+}
+
+
+// `return` statement text honoring a folded Terminator::retVal.
+std::string returnStmt(const Terminator& term, bool returnsValue,
+                       const TypeMap* types, const ElfFile* elf,
+                       const StructMap* structs,
+                       const ScalarObjectMap* scalarObjs,
+                       const RegNames* names,
+                       const FrameSlots* slots,
+                       bool fpReturn) {
+    if (!returnsValue) return "return;";
+    if (term.retVal) {
+        std::string text =
+            ExprPrinter(types, elf, structs, scalarObjs, names, slots)
+                .print(term.retVal, 0);
+        // A discovered string object prints `(intptr_t)(str_X)`; its return
+        // type is `uint8_t *`, so spell the cast pointer-typed (no-op for
+        // literal/`"..."` text and non-string objects).
+        if (elf && term.retVal->kind == Expr::Kind::Imm) {
+            const int64_t a = term.retVal->imm;
+            if (a >= 0 && a <= 0xFFFFFFFFll &&
+                elf->stringAt(static_cast<uint32_t>(a)))
+                text = ptrObjRhs(text, "uint8_t *");
+        }
+        return "return " + text + ";";
+    }
+    // FP returns read fa0; integer returns read a0.
+    return "return " +
+           nameOfReg(fpReturn ? rv::FA0 : rv::A0, names) + ";";
+}
+
+
+// True when the block's last statement returns a call result directly
+// (`return f(...)`), so the Return terminator must emit nothing.
+// A call to a callee proven void cannot appear in value position:
+// `return f()` / `a0 = f()` is a constraint violation when f returns void.
+// Unknown or indirect callees keep the optimistic value-returning form.
+bool callReturnsValue(const ElfFile& elf, CalleeTypes* calleeTypes,
+                      const ExprPtr& callee) {
+    if (!callee || callee->kind != Expr::Kind::Imm || !calleeTypes) return true;
+    const CalleeTypes::Info* info =
+        calleeTypes->info(elf, static_cast<uint32_t>(callee->imm));
+    return !info->ok || info->returnsValue;
+}
+
+
+bool returnsViaCall(const BasicBlock& block, const ElfFile& elf,
+                    CalleeTypes* calleeTypes) {
+    return !block.stmts.empty() && block.stmts.back().retResult &&
+           callReturnsValue(elf, calleeTypes, block.stmts.back().callee);
+}
+
+
+// True when the expression contains a Load anywhere — i.e. it observes
+// memory whose contents intervening stores/calls could change.
+bool exprHasLoad(const ExprPtr& e) {
+    if (!e) return false;
+    switch (e->kind) {
+        case Expr::Kind::Load: return true;
+        case Expr::Kind::Bin:
+            return exprHasLoad(e->lhs) || exprHasLoad(e->rhs);
+        case Expr::Kind::Un:
+            // CsrRead observes volatile machine state like a Load — a CSR
+            // write in the loop header could change the value it reads.
+            if (e->unOp == UnOp::CsrRead) return true;
+            return exprHasLoad(e->lhs);
+        case Expr::Kind::Select:
+        case Expr::Kind::Fma:
+            return exprHasLoad(e->lhs) || exprHasLoad(e->rhs) ||
+                   exprHasLoad(e->selElse);
+        default: return false;
+    }
+}
+
+
+std::string paramList(const Signature& sig, const TypeMap* types,
+                      const RegNames* names) {
+    if (sig.params.empty()) return "void";
+    std::string out;
+    for (size_t i = 0; i < sig.params.size(); ++i) {
+        if (i != 0) out += ", ";
+        out += typeName(types, sig.params[i]) + " " + nameOfReg(sig.params[i], names);
+    }
+    return out;
+}
+
+
+const SigOverride* findOverride(const TypeOverrides* overrides, uint32_t addr) {
+    if (!overrides) return nullptr;
+    const auto it = overrides->find(addr);
+    return it == overrides->end() ? nullptr : &it->second;
+}
+
+
+// `rettype name(params)` honoring a --type override; falls back to the
+// inferred signature. Override params print as a0, a1, ... matching the
+// register names the body references.
+std::string signatureText(const Signature& sig, const TypeMap* types,
+                          const SigOverride* o, const std::string& name,
+                          const Function* fn,
+                          const RegNames* names,
+                          const ElfFile* elf,
+                          CalleeTypes* calleeTypes) {
+    const bool rv = o ? o->returnsValue : sig.returnsValue;
+    std::string ret;
+    if (o && o->hasRetType) {
+        ret = scalarType(o->retType);
+    } else if (rv) {
+        ret = fn ? returnTypeName(*fn, types, true, elf, sig.fpReturn,
+                                  calleeTypes)
+                 : scalarType(typeName(types, rv::A0));
+    }
+    std::string params;
+    if (o && o->hasParams) {
+        if (o->params.empty()) {
+            params = o->variadic ? "..." : "void";
+        } else {
+            for (size_t i = 0; i < o->params.size(); ++i) {
+                if (i != 0) params += ", ";
+                params += o->params[i] + " " +
+                          nameOfReg(rv::A0 + static_cast<uint32_t>(i), names);
+            }
+            if (o->variadic) params += ", ...";
+        }
+    } else {
+        params = paramList(sig, types, names);
+        // Variadic recovery appends `...`; an authoritative --type/DWARF
+        // parameter list (handled above) suppresses it unless the override
+        // itself carries the marker.
+        if (sig.variadic || (o && o->variadic))
+            params = params == "void" ? "..." : params + ", ...";
+    }
+    return (rv ? ret + " " : "void ") + name + "(" + params + ")";
+}
+
+
+std::string functionNameAt(const ElfFile& elf, uint32_t addr) {
+    if (const ElfSymbol* sym = elf.functionAt(addr)) return sanitizeName(sym->name);
+    return "sub_" + hexDigits(addr);
+}
+
+
+// An Imm naming a data object prints `(intptr_t)(name)` in value position.
+// When the destination is pointer-typed the array name is already
+// pointer-valued, so spell the cast as `(T *)(name)` — `uint8_t * p =
+// (intptr_t)(msg)` would otherwise assign an integer to a pointer.
+std::string ptrObjRhs(const std::string& rhs, const std::string& ptrTy) {
+    if (ptrTy.empty() || !isPtrType(ptrTy) || rhs.size() < 12 ||
+        rhs.rfind("(intptr_t)(", 0) != 0 || rhs.back() != ')')
+        return rhs;
+    return "(" + ptrTy + ")" + rhs.substr(10);
+}
+
+
+// Compile-time address of a pure Imm / Add / Sub expression tree. The IR
+// folds these to a single Imm long before emission; this is a safety net
+// for shapes that survive un-folded.
+bool constAddrOf(const ExprPtr& e, uint32_t& out, int depth) {
+    if (!e || depth > 16) return false;
+    if (e->kind == Expr::Kind::Imm) {
+        if (e->imm < 0 || e->imm > 0xffffffffLL) return false;
+        out = static_cast<uint32_t>(e->imm);
+        return true;
+    }
+    if (e->kind == Expr::Kind::Bin &&
+        (e->binOp == BinOp::Add || e->binOp == BinOp::Sub)) {
+        uint32_t a = 0, b = 0;
+        if (!constAddrOf(e->lhs, a, depth + 1) ||
+            !constAddrOf(e->rhs, b, depth + 1)) return false;
+        out = e->binOp == BinOp::Add ? a + b : a - b;
+        return true;
+    }
+    return false;
+}
+
+
+// An indirect-call callee that loads a function pointer from a slot an
+// applied relocation tied to an undefined symbol — `*(T *)(slot)` where
+// slot is a GOT entry or relocated pointer word. Only function externs
+// qualify: calling a data object's address would not recompile.
+const ElfExternal* externCalleeSym(const ElfFile& elf, const ExprPtr& callee) {
+    if (!callee || callee->kind != Expr::Kind::Load || callee->width != 4)
+        return nullptr;
+    uint32_t slot = 0;
+    if (!constAddrOf(callee->lhs, slot)) return nullptr;
+    int32_t addend = 0;
+    const ElfExternal* ext = elf.externAt(slot, &addend);
+    // A symbol+offset slot (`name + A`) is not a direct call to `name` —
+    // printing `name(args)` would drop the offset. Only exact slots qualify.
+    if (addend != 0) return nullptr;
+    return ext && ext->function ? ext : nullptr;
+}
+
+
+std::string callText(const ElfFile& elf, const ExprPtr& callee, int argCount,
+                     int fpArgCount,
+                     const TypeMap* types, CalleeTypes* calleeTypes,
+                     const std::vector<ExprPtr>* args,
+                     const StructMap* structs,
+                     const ScalarObjectMap* scalarObjs,
+                     const RegNames* names,
+                     const FrameSlots* slots) {
+    std::string name;
+    const std::vector<std::string>* paramTypes = nullptr;
+    ExprPrinter printer(types, &elf, structs, scalarObjs, names, slots);
+    if (callee && callee->kind == Expr::Kind::Imm) {
+        const uint32_t addr = static_cast<uint32_t>(callee->imm);
+        // A direct call/jump to a recognized PLT stub prints the undefined
+        // symbol's name; the file-scope extern decl covers the prototype.
+        if (const ElfExternal* pe = elf.pltExternAt(addr)) {
+            name = sanitizeName(pe->name);
+        } else {
+            name = functionNameAt(elf, addr);
+            if (calleeTypes) paramTypes = calleeTypes->get(elf, addr);
+        }
+    } else if (const ElfExternal* ext = externCalleeSym(elf, callee)) {
+        // GOT/PLT-indirect call through a relocated undefined symbol.
+        name = sanitizeName(ext->name);
+    } else {
+        // Indirect call: spell the function-pointer type with argCount
+        // parameters — a bare `()` reads as `(void)` to a C compiler, so
+        // `fn(a1)` would not recompile. Param types come from the argument
+        // expressions' recovered types (bare pointer registers keep their
+        // pointer type); anything uncertain stays int32_t. FP arguments
+        // follow the integer sequence as `double` params (fa0..fa7).
+        std::string params;
+        const int pc = std::clamp(argCount, 0, 8);
+        for (int i = 0; i < pc; ++i) {
+            if (i != 0) params += ", ";
+            std::string pt = "int32_t";
+            if (args && i < static_cast<int>(args->size()) && (*args)[i]) {
+                const ExprPtr& a = (*args)[i];
+                if (a->kind == Expr::Kind::Reg && types) {
+                    const std::string t = typeName(types, a->reg);
+                    if (isPtrType(t)) pt = t;
+                } else if (printer.exprPrintsPtr(a)) {
+                    // Composite pointer argument (p + k, ptr - int): the
+                    // printed form is pointer-typed, so the synthesized
+                    // parameter must accept a pointer — `void *` is the
+                    // honest unknown-pointee choice.
+                    pt = "void *";
+                }
+            }
+            params += pt;
+        }
+        const int fpc = std::clamp(fpArgCount, 0, 8);
+        for (int i = 0; i < fpc; ++i) {
+            params += ", double";
+        }
+        name = "((int32_t (*)(" + params + "))(intptr_t)(" +
+               printer.print(callee, 0) + "))";
+    }
+    const int count = std::clamp(argCount, 0, 8);
+    std::string out;
+    for (int i = 0; i < count; ++i) {
+        if (i != 0) out += ", ";
+        // Propagated argument expressions (SSA reaching defs) print directly;
+        // tail calls carry no exprs and fall back to the ABI register names.
+        std::string arg = (args && i < static_cast<int>(args->size()) && (*args)[i])
+                              ? printer.print((*args)[i], 0)
+                              : nameOfReg(rv::A0 + static_cast<uint32_t>(i), names);
+        // Cast arguments whose callee parameter is pointer-typed: the caller
+        // side only ever sees a plain 32-bit value here. An Imm naming a
+        // data object already prints `(intptr_t)(name)` — recast it as the
+        // parameter's pointer type instead of double-wrapping.
+        if (paramTypes && i < static_cast<int>(paramTypes->size()) &&
+            isPtrType((*paramTypes)[i])) {
+            const std::string casted = ptrObjRhs(arg, (*paramTypes)[i]);
+            arg = casted != arg ? casted
+                                : "(" + (*paramTypes)[i] + ")(" + arg + ")";
+        } else if (paramTypes && i < static_cast<int>(paramTypes->size()) &&
+                   !(*paramTypes)[i].empty()) {
+            // Pointer value into a scalar parameter: `f(p)` where the
+            // prototype says `int32_t` is not valid C — reinterpret the
+            // 32-bit pattern through intptr_t. The argument prints as a
+            // pointer either via its expr or, for ABI-register fallbacks,
+            // via the caller-side register type.
+            bool argIsPtr = false;
+            if (args && i < static_cast<int>(args->size()) && (*args)[i])
+                argIsPtr = printer.exprPrintsPtr((*args)[i]);
+            else if (types)
+                argIsPtr = isPtrType(
+                    typeName(types, rv::A0 + static_cast<uint32_t>(i)));
+            if (argIsPtr)
+                arg = "(" + (*paramTypes)[i] + ")(intptr_t)(" + arg + ")";
+        }
+        out += arg;
+    }
+    // FP arguments: implicit fa0..fa{fpArgCount-1} register reads appended
+    // after the integer sequence (the ABI allocates the two classes
+    // independently). They print as the declared register names — there are
+    // no expression slots for them.
+    const int fcount = std::clamp(fpArgCount, 0, 8);
+    for (int i = 0; i < fcount; ++i) {
+        if (!out.empty()) out += ", ";
+        out += nameOfReg(rv::fpArgRegAt(static_cast<uint32_t>(i)), names);
+    }
+    return name + "(" + out + ")";
+}
+
+
+// Tail-position call to `target`: `return f(args)` normally, but a callee
+// proven void cannot be returned — emit `f(args); return a0;` instead (the
+// post-call a0 is unknowable, matching the clobber model).
+std::string retCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
+                        uint32_t target, int argCount, int fpArgCount,
+                        const TypeMap* types,
+                        const std::vector<ExprPtr>* args,
+                        const StructMap* structs,
+                        const ScalarObjectMap* scalarObjs,
+                        const RegNames* names, const FrameSlots* slots,
+                        bool fpReturn) {
+    const ExprPtr callee = Expr::makeImm(target);
+    const std::string call =
+        callText(elf, callee, argCount, fpArgCount, types, calleeTypes, args,
+                 structs, scalarObjs, names, slots);
+    if (callReturnsValue(elf, calleeTypes, callee)) return "return " + call + ";";
+    return call + "; return " +
+           nameOfReg(fpReturn ? rv::FA0 : rv::A0, names) + ";";
+}
+
+
+// Same for a conditional edge: yields the statement following `if (c) ` —
+// `return f(...);` or a braced `{ f(...); return a0; }` for void callees.
+std::string condCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
+                         uint32_t target, int argCount, int fpArgCount,
+                         const TypeMap* types,
+                         const StructMap* structs,
+                         const ScalarObjectMap* scalarObjs,
+                         const RegNames* names, const FrameSlots* slots,
+                         bool fpReturn) {
+    const ExprPtr callee = Expr::makeImm(target);
+    const std::string call =
+        callText(elf, callee, argCount, fpArgCount, types, calleeTypes,
+                 nullptr, structs, scalarObjs, names, slots);
+    if (callReturnsValue(elf, calleeTypes, callee)) return "return " + call + ";";
+    return "{ " + call + "; return " +
+           nameOfReg(fpReturn ? rv::FA0 : rv::A0, names) + "; }";
+}
+
+
+// True when any tail-position call edge targets a proven-void callee —
+// those emit `f(); return a0;`, so a0 needs a declaration even when no
+// other statement touches it.
+bool voidTailCallNeedsA0(const Function& fn, const ElfFile& elf,
+                         CalleeTypes* calleeTypes) {
+    std::unordered_set<uint32_t> starts;
+    for (const auto& b : fn.blocks) starts.insert(b.start);
+    for (const auto& b : fn.blocks) {
+        if (!b.stmts.empty() && b.stmts.back().retResult &&
+            !callReturnsValue(elf, calleeTypes, b.stmts.back().callee))
+            return true;
+        const Terminator& t = b.term;
+        if (t.kind == TermKind::TailCall &&
+            !callReturnsValue(elf, calleeTypes, Expr::makeImm(t.target)))
+            return true;
+        if (t.kind == TermKind::CondJump) {
+            for (const uint32_t edge : {t.target, t.fallthrough}) {
+                if (!starts.count(edge) &&
+                    !callReturnsValue(elf, calleeTypes, Expr::makeImm(edge)))
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+
+std::string ptrObjAssignRhs(const ExprPtr& value, const std::string& rhs,
+                            const TypeMap* types, uint32_t dst) {
+    if (!value || value->kind != Expr::Kind::Imm) return rhs;
+    const std::string dty = typeName(types, dst);
+    const std::string out = ptrObjRhs(rhs, dty);
+    // A bare integer literal cannot initialize a pointer in C (`T * p =
+    // 0x2000` is a constraint violation) — reinterpret it through
+    // intptr_t. String literals (`"..."`) and `0` (null pointer constant)
+    // are already valid pointer initializers.
+    if (out == rhs && isPtrType(dty) && rhs != "0" &&
+        rhs.front() != '"')
+        return "(" + dty + ")(intptr_t)(" + rhs + ")";
+    return out;
+}
+
+
+// `x = p + k` with a scalar destination: the Bin prints a pointer-typed
+// byte-arith expression, so cast back through intptr_t to keep the
+// assignment valid C. Sub only needs it for `ptr - int` (ptr result);
+// `int - ptr` already prints as an intptr_t integer expression.
+std::string ptrArithIntDstRhs(const ExprPtr& value, const std::string& rhs,
+                              ExprPrinter& printer, const TypeMap* types,
+                              uint32_t dst) {
+    if (!value || value->kind != Expr::Kind::Bin ||
+        (value->binOp != BinOp::Add && value->binOp != BinOp::Sub) ||
+        isPtrType(typeName(types, dst)) ||
+        printer.exprPrintsPtr(value->lhs) == printer.exprPrintsPtr(value->rhs) ||
+        (value->binOp == BinOp::Sub && !printer.exprPrintsPtr(value->lhs))) {
+        return rhs;
+    }
+    return "(" + typeName(types, dst) + ")(intptr_t)(" + rhs + ")";
+}
+
+
+// RV32A atomic operation names: architectural mnemonic for comments and
+// the emitted dc_* helper name. Pseudocode only — the helpers implement
+// the single-hart reservation model documented in emitProgram.
+const char* atomicOpName(AtomicOp op) {
+    switch (op) {
+        case AtomicOp::Lr: return "lr.w";
+        case AtomicOp::Sc: return "sc.w";
+        case AtomicOp::Swap: return "amoswap.w";
+        case AtomicOp::Add: return "amoadd.w";
+        case AtomicOp::Xor: return "amoxor.w";
+        case AtomicOp::And: return "amoand.w";
+        case AtomicOp::Or: return "amoor.w";
+        case AtomicOp::Min: return "amomin.w";
+        case AtomicOp::Max: return "amomax.w";
+        case AtomicOp::MinU: return "amominu.w";
+        case AtomicOp::MaxU: return "amomaxu.w";
+    }
+    return "amo";
+}
+
+const char* atomicHelperName(AtomicOp op) {
+    switch (op) {
+        case AtomicOp::Lr: return "dc_lr_w";
+        case AtomicOp::Sc: return "dc_sc_w";
+        case AtomicOp::Swap: return "dc_amo_swapw";
+        case AtomicOp::Add: return "dc_amo_addw";
+        case AtomicOp::Xor: return "dc_amo_xorw";
+        case AtomicOp::And: return "dc_amo_andw";
+        case AtomicOp::Or: return "dc_amo_orw";
+        case AtomicOp::Min: return "dc_amo_minw";
+        case AtomicOp::Max: return "dc_amo_maxw";
+        case AtomicOp::MinU: return "dc_amo_minuw";
+        case AtomicOp::MaxU: return "dc_amo_maxuw";
+    }
+    return "dc_amo";
+}
+
+std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types,
+                     CalleeTypes* calleeTypes, const StructMap* structs,
+                     const ScalarObjectMap* scalarObjs,
+                     const RegNames* names,
+                     const FrameSlots* slots) {
+    ExprPrinter printer(types, &elf, structs, scalarObjs, names, slots);
+    switch (stmt.kind) {
+        case StmtKind::Assign: {
+            // `x = x + y` / `x = x - y` read better as compound assignment.
+            // The rhs prints at top level: assignment RHS is an
+            // assignment-expression, so `x += a + b` still parses as
+            // `x += (a + b)`.
+            if (stmt.value && stmt.value->kind == Expr::Kind::Bin &&
+                (stmt.value->binOp == BinOp::Add || stmt.value->binOp == BinOp::Sub) &&
+                stmt.value->lhs && stmt.value->lhs->kind == Expr::Kind::Reg &&
+                stmt.value->lhs->reg == stmt.dst && stmt.dst != rv::X0) {
+                std::string rhsText = printer.print(stmt.value->rhs, 0);
+                // `p += q` with a pointer-typed step is invalid C; the
+                // machine add is integer arithmetic, so spell any step that
+                // is not provably an integer as an intptr_t (ptr += int is
+                // valid and faithful). Covers composite pointer expressions
+                // like `p += (q + 4)`, not just bare pointer registers.
+                // Composite steps need parens: `(intptr_t)a + b` would cast
+                // only the first operand and leave `int * ptr`-style mixes.
+                if (isPtrType(typeName(types, stmt.dst)) &&
+                    !printer.exprPrintsInt(stmt.value->rhs)) {
+                    rhsText = stmt.value->rhs->kind == Expr::Kind::Reg
+                                  ? "(intptr_t)" + rhsText
+                                  : "(intptr_t)(" + rhsText + ")";
+                } else if (!isPtrType(typeName(types, stmt.dst)) &&
+                           !printer.exprPrintsInt(stmt.value->rhs)) {
+                    // Scalar dst += pointer-typed step is invalid C; the
+                    // machine add is raw 32-bit arithmetic, so spell the
+                    // step through intptr_t (mirrors ptrArithIntDstRhs).
+                    rhsText = stmt.value->rhs->kind == Expr::Kind::Reg
+                                  ? "(intptr_t)" + rhsText
+                                  : "(intptr_t)(" + rhsText + ")";
+                }
+                return nameOfReg(stmt.dst, names) +
+                       (stmt.value->binOp == BinOp::Add ? " += " : " -= ") +
+                       rhsText + ";";
+            }
+            std::string rhs = printer.print(stmt.value, 0);
+            rhs = ptrObjAssignRhs(stmt.value, rhs, types, stmt.dst);
+            // `x = p + k` with an integer destination needs an intptr_t
+            // round trip — see ptrArithIntDstRhs.
+            rhs = ptrArithIntDstRhs(stmt.value, rhs, printer, types, stmt.dst);
+            // `x = s0 - k` prints as `x = &slot` — pointer-typed even though
+            // the IR shape isn't pointer-candidacy typed; a scalar dst needs
+            // the same intptr_t round trip as other pointer->int copies.
+            if (!isPtrType(typeName(types, stmt.dst)) && stmt.value &&
+                printer.printsFrameSlotAddr(stmt.value)) {
+                rhs = "(int32_t)(intptr_t)(" + rhs + ")";
+            }
+            // Pointer<->scalar copies need an explicit cast to keep the C
+            // types consistent. Covers any expression whose printed form is
+            // pointer-typed (Select of pointers, composite ptr arith), not
+            // just bare register copies. Bin values with a scalar dst are
+            // already handled by ptrArithIntDstRhs above; the reverse case
+            // — a Bin printing integer (ptr+ptr) into a pointer dst — still
+            // needs the cast. Imm values are handled by ptrObjAssignRhs.
+            if (stmt.value && stmt.value->kind != Expr::Kind::Imm) {
+                const bool srcPtr = printer.exprPrintsPtr(stmt.value);
+                const bool dstPtr = isPtrType(typeName(types, stmt.dst));
+                const bool isBin = stmt.value->kind == Expr::Kind::Bin;
+                if (srcPtr != dstPtr && (!isBin || dstPtr)) {
+                    rhs = (srcPtr ? "(int32_t)(intptr_t)("
+                                  : "(" + typeName(types, stmt.dst) + ")(intptr_t)(") +
+                          rhs + ")";
+                }
+            }
+            return nameOfReg(stmt.dst, names) + " = " + rhs + ";";
+        }
+        case StmtKind::Store: {
+            // RV32A atomic RMW: a helper call performing the atomic
+            // read-modify-write (or reservation op). The result register is
+            // assigned by the sibling Assign the lifter emits next to this
+            // statement, so the call's return value is intentionally unused.
+            if (stmt.atomic) {
+                const std::string saddr =
+                    stmt.addr && stmt.addr->kind == Expr::Kind::Imm
+                        ? immText(stmt.addr->imm)
+                        : printer.print(stmt.addr, 0);
+                std::string call = std::string(atomicHelperName(stmt.atomicOp)) +
+                    "((uint32_t *)(intptr_t)(" + saddr + ")";
+                if (stmt.atomicOp != AtomicOp::Lr)
+                    call += ", " + printer.print(stmt.value, 0);
+                return call + "); /* " + atomicOpName(stmt.atomicOp) + " */";
+            }
+            // Zicsr CSR write: `csr_<name> = value;`
+            if (stmt.addr && stmt.addr->kind == Expr::Kind::Un &&
+                stmt.addr->unOp == UnOp::CsrAddr) {
+                return csrLvalue(csrIndex(stmt.addr)) + " = " +
+                       printer.print(stmt.value, 0) + ";";
+            }
+            // FP store (fsw/fsd): always a raw float/double dereference —
+            // FP stack slots are not promoted to named locals.
+            if (stmt.fpSize) {
+                const std::string ft = stmt.fpSize == 4 ? "float" : "double";
+                return "*(" + ft + " *)(intptr_t)(" + printer.print(stmt.addr, 0) +
+                       ") = " + printer.print(stmt.value, 0) + ";";
+            }
+            // Bitfield read-modify-write store: prints as a bitfield member
+            // assignment (`s->f_b3_5 = v & 7;`).
+            if (const std::string bf = printer.bitfieldStoreText(stmt);
+                !bf.empty())
+                return bf;
+            if (const std::string sf =
+                    printer.structFieldAccess(stmt.addr, stmt.width, true, true);
+                !sf.empty()) {
+                return sf + " = " + printer.print(stmt.value, 0) + ";";
+            }
+            if (const std::string sn = printer.frameSlotName(stmt.addr, stmt.width);
+                !sn.empty()) {
+                const std::string rhs = printer.print(stmt.value, 0);
+                // `p = p` is the parameter's spill into its DWARF home
+                // slot — the store is implicit in the naming, drop it.
+                if (rhs == sn) return "";
+                return sn + " = " + rhs + ";";
+            }
+            if (const std::string mn = printer.frameSlotMemberName(stmt.addr, stmt.width);
+                !mn.empty()) {
+                return mn + " = " + printer.print(stmt.value, 0) + ";";
+            }
+            const bool ptrAddr = stmt.addr && stmt.addr->kind == Expr::Kind::Reg &&
+                                 isPtrType(typeName(types, stmt.addr->reg));
+            if (ptrAddr &&
+                stmt.width == static_cast<uint32_t>(
+                                 ptrElemSize(typeName(types, stmt.addr->reg)))) {
+                return "*" + printer.print(stmt.addr, 0) + " = " + printer.print(stmt.value, 0) + ";";
+            }
+            if (!ptrAddr) {
+                if (stmt.addr && stmt.addr->kind == Expr::Kind::Imm) {
+                    const uint32_t a = static_cast<uint32_t>(stmt.addr->imm);
+                    if (const ScalarObject* so = printer.scalarObject(a, stmt.width)) {
+                        return so->name + " = " + printer.print(stmt.value, 0) + ";";
+                    }
+                    if (const std::string oa = printer.objectAddrText(stmt.addr->imm); !oa.empty()) {
+                        std::string ct = printer.objectAccessType(stmt.addr->imm, stmt.width);
+                        if (ct.empty()) ct = loadType(stmt.width, true);
+                        return "*(" + ct + " *)(" + oa + ") = " +
+                               printer.print(stmt.value, 0) + ";";
+                    }
+                }
+                if (const std::string id = printer.indexedDeref(stmt.addr, stmt.width);
+                    !id.empty()) {
+                    return id + " = " + printer.print(stmt.value, 0) + ";";
+                }
+                if (const std::string ba = printer.printByteAddr(stmt.addr); !ba.empty()) {
+                    return "*(" + loadType(stmt.width, true) + " *)(" + ba + ") = " +
+                           printer.print(stmt.value, 0) + ";";
+                }
+            }
+            const std::string saddr =
+                stmt.addr && stmt.addr->kind == Expr::Kind::Imm
+                    ? immText(stmt.addr->imm)
+                    : printer.print(stmt.addr, 0);
+            return "*(" + loadType(stmt.width, true) + " *)" +
+                   (ptrAddr ? "(" : "(intptr_t)(") + saddr + ") = " +
+                   printer.print(stmt.value, 0) + ";";
+        }
+        case StmtKind::Call: {
+            const std::string text =
+                callText(elf, stmt.callee, stmt.argCount, stmt.fpArgCount,
+                         types, calleeTypes, &stmt.args, structs, scalarObjs,
+                         names, slots);
+            if (!callReturnsValue(elf, calleeTypes, stmt.callee))
+                return text + ";";
+            if (stmt.retResult) return "return " + text + ";";
+            // A callee proven to return float/double leaves its result in
+            // fa0, not a0 — emit the assignment to the FP register (or a
+            // bare call when the result is dead).
+            if (stmt.callee && stmt.callee->kind == Expr::Kind::Imm &&
+                calleeTypes) {
+                const CalleeTypes::Info* ci = calleeTypes->info(
+                    elf, static_cast<uint32_t>(stmt.callee->imm));
+                if (ci->ok && ci->returnsValue &&
+                    (ci->retType == "double" || ci->retType == "float")) {
+                    return stmt.fpResultUsed
+                               ? nameOfReg(rv::FA0, names) + " = " + text + ";"
+                               : text + ";";
+                }
+            }
+            return stmt.resultUsed
+                       ? nameOfReg(rv::A0, names) + " = " + text + ";"
+                       : text + ";";
+        }
+        case StmtKind::Syscall: {
+            const char* text = nullptr;
+            switch (stmt.syscallNum) {
+                case 0: text = "ecall"; break;
+                case 1: text = "ebreak"; break;
+                case kScMret: text = "mret"; break;
+                case kScSret: text = "sret"; break;
+                case kScUret: text = "uret"; break;
+                case kScWfi: text = "wfi"; break;
+                case kScSfenceVma: text = "sfence.vma"; break;
+                case kScFenceI: text = "fence.i"; break;
+                default: text = "ebreak"; break;
+            }
+            if (stmt.syscallNum <= 1) {
+                // The IR models the full integer ABI: a0-a7 are read as
+                // arguments and a0 is defined as the result. Emit an
+                // explicit helper call so the result assignment is not
+                // silently dropped (a bare `/* ecall */;` left a0 stale).
+                // ABI registers may be pointer-typed — route every argument
+                // and the a0 result through intptr_t so the int32_t helper
+                // boundary stays valid C.
+                std::string args;
+                for (uint32_t i = 0; i < 8; ++i) {
+                    if (i) args += ", ";
+                    args += "(int32_t)(intptr_t)(" +
+                            nameOfReg(rv::A0 + i, names) + ")";
+                }
+                std::string rhs = std::string(stmt.syscallNum == 0
+                                                  ? "dc_ecall("
+                                                  : "dc_ebreak(") +
+                                     args + ")";
+                if (types) {
+                    const std::string dt = typeName(types, rv::A0);
+                    if (isPtrType(dt))
+                        rhs = "(" + dt + ")(intptr_t)(" + rhs + ")";
+                }
+                return nameOfReg(rv::A0, names) + " = " + rhs +
+                       "; /* " + text + " */";
+            }
+            return std::string("/* ") + text + " */ ;";
+        }
+    }
+    return ";";
+}
+
+
+std::pair<int, int> knownArities(
+    const ElfFile& elf, const ExprPtr& callee, int fbInt, int fbFp,
+    std::unordered_map<uint32_t, std::pair<int, int>>& cache) {
+    if (!callee || callee->kind != Expr::Kind::Imm) return {fbInt, fbFp};
+    const uint32_t addr = static_cast<uint32_t>(callee->imm);
+    auto cached = cache.find(addr);
+    if (cached != cache.end()) {
+        // INT32_MIN marks an in-progress recursive query (cyclic call
+        // graph): report the caller's fallback rather than recursing.
+        return cached->second.first == INT32_MIN ? std::pair<int, int>{fbInt, fbFp}
+                                                 : cached->second;
+    }
+
+    std::pair<int, int> arity{fbInt, fbFp};
+    cache[addr] = {INT32_MIN, INT32_MIN};
+    if (const ElfSymbol* sym = elf.functionAt(addr)) {
+        if (sym->value == addr) {
+            std::string error;
+            if (auto fn = buildFunction(elf, *sym, error)) {
+                annotateCallArgs(*fn);
+                // Refine the callee's own call arities before reading its
+                // signature: a pass-through callee never writes its argument
+                // registers, so annotateCallArgs alone reports arity 0 and
+                // analyzeSignature misses params that are only read as call
+                // arguments (midustash -> ustash).
+                refineCallArgCounts(*fn, elf, cache);
+                int ia = 0, fa = 0;
+                for (uint32_t r : analyzeSignature(*fn).params) {
+                    if (rv::isFpArgReg(r)) ++fa; else ++ia;
+                }
+                arity = {ia, fa};
+            }
+        }
+    }
+    cache[addr] = arity;
+    return arity;
+}
+
+
+void refineCallArgCounts(Function& fn, const ElfFile& elf,
+                         std::unordered_map<uint32_t, std::pair<int, int>>& cache) {
+    std::unordered_map<uint32_t, int> blockAt;
+    for (const auto& block : fn.blocks) blockAt[block.start] = block.id;
+    for (auto& block : fn.blocks) {
+        for (auto& stmt : block.stmts) {
+            if (stmt.kind == StmtKind::Call) {
+                const auto ar = knownArities(elf, stmt.callee, stmt.argCount,
+                                             stmt.fpArgCount, cache);
+                stmt.argCount = ar.first;
+                stmt.fpArgCount = ar.second;
+                const size_t count = static_cast<size_t>(std::clamp(stmt.argCount, 0, 8));
+                if (stmt.args.size() > count) stmt.args.resize(count);
+            }
+        }
+        if ((block.term.kind == TermKind::TailCall || block.term.kind == TermKind::CondJump) &&
+            !blockAt.count(block.term.target)) {
+            const ExprPtr callee = Expr::makeImm(block.term.target);
+            const auto ar = knownArities(elf, callee, block.term.argCount,
+                                         block.term.fpArgCount, cache);
+            block.term.argCount = ar.first;
+            block.term.fpArgCount = ar.second;
+        }
+    }
+}
+
+
+// `(a < b) != 0` is just `a < b`; `(a < b) == 0` is its negation. The lifter
+// and propagation produce these forms around branch conditions constantly.
+ExprPtr tidyCond(const ExprPtr& e) {
+    if (e && e->kind == Expr::Kind::Bin && (e->binOp == BinOp::Eq || e->binOp == BinOp::Ne) &&
+        e->rhs && e->rhs->kind == Expr::Kind::Imm && e->rhs->imm == 0 &&
+        e->lhs && e->lhs->kind == Expr::Kind::Bin && isComparison(e->lhs->binOp)) {
+        return e->binOp == BinOp::Eq ? negateCond(e->lhs) : e->lhs;
+    }
+    // In condition position `x != 0` is just `x` and `x == 0` is `!x` —
+    // every emitted operand is a 32-bit scalar, so truthiness matches.
+    // Opaque is excluded: its `0 /* unknown */` text is clearer under `!= 0`.
+    if (e && e->kind == Expr::Kind::Bin && (e->binOp == BinOp::Eq || e->binOp == BinOp::Ne) &&
+        e->rhs && e->rhs->kind == Expr::Kind::Imm && e->rhs->imm == 0 &&
+        e->lhs && e->lhs->kind != Expr::Kind::Imm && e->lhs->kind != Expr::Kind::Opaque) {
+        return e->binOp == BinOp::Ne ? e->lhs : Expr::makeUn(UnOp::LogNot, e->lhs);
+    }
+    return e;
+}
+
+
+ExprPtr negateCond(const ExprPtr& e) {
+    if (e && e->kind == Expr::Kind::Bin && isComparison(e->binOp)) {
+        BinOp inv = e->binOp;
+        switch (e->binOp) {
+            case BinOp::Eq: inv = BinOp::Ne; break;
+            case BinOp::Ne: inv = BinOp::Eq; break;
+            case BinOp::Lt: inv = BinOp::Ge; break;
+            case BinOp::Ge: inv = BinOp::Lt; break;
+            case BinOp::Gt: inv = BinOp::Le; break;
+            case BinOp::Le: inv = BinOp::Gt; break;
+            case BinOp::LtU: inv = BinOp::GeU; break;
+            case BinOp::GeU: inv = BinOp::LtU; break;
+            case BinOp::GtU: inv = BinOp::LeU; break;
+            case BinOp::LeU: inv = BinOp::GtU; break;
+            default: break;
+        }
+        return Expr::makeBin(inv, e->lhs, e->rhs);
+    }
+    return Expr::makeUn(UnOp::LogNot, e);
+}
+
+}  // namespace detail
+
+using namespace detail;
+
+std::string formatExpr(const ExprPtr& expr) {
+    ExprPrinter printer;
+    return printer.print(expr, 0);
+}
+
+std::string formatStmt(const Stmt& stmt) {
+    ExprPrinter printer;
+    switch (stmt.kind) {
+        case StmtKind::Assign:
+            return regName(stmt.dst) + " = " + printer.print(stmt.value, 0);
+        case StmtKind::Store:
+            if (stmt.atomic) {
+                return std::string(atomicOpName(stmt.atomicOp)) + " " +
+                       printer.print(stmt.addr, 0) +
+                       (stmt.atomicOp == AtomicOp::Lr
+                            ? ""
+                            : ", " + printer.print(stmt.value, 0));
+            }
+            if (stmt.addr && stmt.addr->kind == Expr::Kind::Un &&
+                stmt.addr->unOp == UnOp::CsrAddr) {
+                return csrLvalue(csrIndex(stmt.addr)) + " = " +
+                       printer.print(stmt.value, 0) + ";";
+            }
+            return "*(" + std::string(stmt.fpSize == 8 ? "double" : stmt.fpSize == 4 ? "float" : "int32_t") +
+                   " *)(intptr_t)(" + printer.print(stmt.addr, 0) +
+                   ") = " + printer.print(stmt.value, 0);
+        case StmtKind::Call: {
+            std::string out = "call " + printer.print(stmt.callee, 0) + "(";
+            for (size_t i = 0; i < stmt.args.size(); ++i) {
+                if (i != 0) out += ", ";
+                out += printer.print(stmt.args[i], 0);
+            }
+            const int fcount = stmt.fpArgCount >= 0
+                ? std::min(stmt.fpArgCount, 8) : 0;
+            for (int i = 0; i < fcount; ++i) {
+                if (!stmt.args.empty() || i != 0) out += ", ";
+                out += regName(rv::fpArgRegAt(static_cast<uint32_t>(i)));
+            }
+            return out + ")";
+        }
+        case StmtKind::Syscall: {
+            switch (stmt.syscallNum) {
+                case 0: return "ecall";
+                case 1: return "ebreak";
+                case kScMret: return "mret";
+                case kScSret: return "sret";
+                case kScUret: return "uret";
+                case kScWfi: return "wfi";
+                case kScSfenceVma: return "sfence.vma";
+                case kScFenceI: return "fence.i";
+                default: return "ebreak";
+            }
+        }
+    }
+    return "?";
+}
+
+}  // namespace dc

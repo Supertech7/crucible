@@ -1,0 +1,1853 @@
+#pragma once
+
+// Private internals shared by the src/emit/*.cpp translation units.
+// Everything here used to live in anonymous namespaces inside the
+// monolithic src/emit.cpp; it is NOT part of the public API in
+// include/dc/emit.hpp. `namespace detail` keeps these names out of
+// the dc:: namespace proper so they cannot collide with symbols in
+// other translation units.
+
+#include "dc/emit.hpp"
+
+#include "dc/cfg.hpp"
+#include "dc/passes.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <iomanip>
+#include <limits>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace dc {
+namespace detail {
+
+std::string hexDigits(uint32_t value);
+std::string nameOfReg(uint32_t reg, const RegNames* names);
+uint32_t csrIndex(const ExprPtr& e);
+std::string csrLvalue(uint32_t csr);
+void collectExprCsr(const ExprPtr& e, std::set<uint32_t>& out);
+void collectStmtCsr(const Stmt& s, std::set<uint32_t>& out);
+void collectFnCsr(const Function& fn, std::set<uint32_t>& out);
+std::string immText(int64_t value);
+void scanAccessExpr(const ExprPtr& e, const ElfFile& elf,
+                    ObjectAccessWidths& widths);
+void scanAccessStmt(const Stmt& s, const ElfFile& elf,
+                    ObjectAccessWidths& widths);
+void scanAccessTerm(const Terminator& t, const ElfFile& elf,
+                    ObjectAccessWidths& widths);
+bool unsignedOnly(const ObjectAccessWidths& widths,
+                  const std::vector<uint32_t>& addrs);
+ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
+                                  const ElfFile& elf,
+                                  const ObjectAccessWidths* preFold);
+void appendCStringBody(std::string& out, std::string_view text);
+std::string stringComment(const ElfString& str);
+std::string loadType(uint32_t width, bool signExt);
+
+// Per-register type names produced by inferRegTypes (M7).
+using TypeMap = std::unordered_map<uint32_t, std::string>;
+
+inline const char* kPtrType = "int32_t *";
+inline const char* kBytePtrType = "uint8_t *";
+inline const char* kShortPtrType = "uint16_t *";
+std::string typeName(const TypeMap* types, uint32_t reg);
+bool isPtrType(const std::string& t);
+int ptrElemSize(const std::string& t);
+
+// Unsigned pointee scalar name for a pointer type (drives `*p` rendering).
+const char* ptrPointee(const std::string& t);
+std::string exprPtrType(const ExprPtr& e, const TypeMap* types, int depth = 0);
+std::string stringLiteralTextImpl(const ElfFile& elf, int64_t addr);
+std::string scalarType(const std::string& t);
+
+struct CalleeTypes;
+// Forward declaration: defined after CalleeTypes below. Returns the FP
+// type ("double"/"float") when every function exit forwards an FP call
+// result (`return f(...)` to a float/double callee), else "".
+std::string fpForwardRetType(const Function& fn, const ElfFile& elf,
+                             CalleeTypes& ct);
+std::string returnTypeName(const Function& fn, const TypeMap* types,
+                           bool returnsValue, const ElfFile* elf = nullptr,
+                           bool fpReturn = false, CalleeTypes* ct = nullptr);
+
+// Callee signature data recovered by running the full pipeline on the callee
+// once and caching the result per target address. The same info feeds
+// interprocedural type feedback and external prototype emission.
+struct CalleeTypes {
+    struct Info {
+        bool ok = false;
+        bool returnsValue = true;
+        std::string retType = "int32_t";
+        std::vector<std::string> params;
+        std::unordered_map<uint32_t, std::string> regTypes;
+        // Register-save-area + va_list walk detected: prototypes append
+        // `...`. params keeps every live-in arg register so call arity is
+        // unchanged.
+        bool variadic = false;
+    };
+
+    std::unordered_map<uint32_t, Info> infos;
+    // User --type overrides, applied on top of the inferred signature so
+    // callers, prototypes, and interprocedural feedback all agree.
+    const TypeOverrides* overrides = nullptr;
+    // Recursion guard: info() feeds each callee its own interprocedural
+    // feedback, which recursively queries this cache. A cyclic call graph
+    // reports the in-progress callee as unknown — types lose precision but
+    // never become wrong.
+    std::unordered_set<uint32_t> active;
+
+    const Info* info(const ElfFile& elf, uint32_t addr);
+
+    const std::vector<std::string>* get(const ElfFile& elf, uint32_t addr) {
+        return &info(elf, addr)->params;
+    }
+
+    // nullptr when the callee is unknown or returns void.
+    const std::string* retType(const ElfFile& elf, uint32_t addr) {
+        const Info* callee = info(elf, addr);
+        if (!callee->ok || !callee->returnsValue) return nullptr;
+        return &callee->retType;
+    }
+};
+std::string fpForwardRetType(const Function& fn, const ElfFile& elf,
+                             CalleeTypes& ct);
+std::unordered_map<uint32_t, std::string> callReturnsFor(
+    const Function& fn, const ElfFile& elf, CalleeTypes& calleeTypes);
+std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>>
+callArgTypesFor(const Function& fn, const ElfFile& elf, CalleeTypes& calleeTypes);
+void speculativeSplitRegVersions(
+    Function& fn, const ElfFile& elf,
+    const std::unordered_map<uint32_t, std::string>* callReturns,
+    const std::unordered_map<uint32_t,
+        std::unordered_map<uint32_t, std::string>>* callParams);
+// CalleeTypes::info is defined in emit_recover.cpp; the member is declared
+// inside the CalleeTypes class above (out-of-class redeclaration is ill-formed).
+int precedenceOf(BinOp op);
+
+// ---- Aggregate (struct) recovery -----------------------------------------
+// Loads/stores through one base register at constant byte offsets are
+// printed as `((struct S_<reg> *)base)->f_<off>` instead of raw
+// `*(type *)(base + off)` arithmetic. The synthesized struct declares
+// explicit byte padding so offsetof() reproduces the machine layout
+// exactly; it is emitted block-scope inside the function body, so names
+// cannot collide across functions.
+
+struct StructField {
+    int64_t offset = 0;
+    std::string ctype;
+    int width = 4;
+    std::string name;  // DWARF member name; empty prints f_<offset>
+};
+
+// Bitfield member inside a synthesized aggregate: a contiguous bit range
+// [lo, hi] (inclusive) of the container word at `offset`.
+struct BitfieldMember {
+    int lo = 0;
+    int hi = 0;
+    std::string name;
+    std::string ctype;  // declarator type; empty uses the group container type
+};
+
+struct BitfieldGroup {
+    int64_t offset = 0;    // container byte offset within the struct
+    int widthBytes = 4;    // container width (the replaced field's width)
+    std::vector<BitfieldMember> members;  // sorted by lo, non-overlapping
+    // True when any member was proven sign-extending (arithmetic-shift
+    // extract idiom): fillers then use the signed container type so the
+    // whole bitfield run shares one declarator signedness class.
+    bool hasSigned = false;
+};
+
+// A register whose single definition is `r = *addr` and whose every use is
+// provably positioned after that definition with no intervening memory
+// write: the container word may be re-read through a bitfield member at
+// each use site while the register keeps the raw load for plain uses.
+// Maps temp register -> the defining Load expression.
+using LoadTempMap = std::unordered_map<uint32_t, ExprPtr>;
+
+struct StructDef {
+    std::string name;
+    std::vector<StructField> fields;  // sorted by offset, non-overlapping
+    // Bitfield groups recovered from mask/shift idioms: each replaces the
+    // byte field that used to sit at `offset` (that field is removed from
+    // `fields`). Members are sorted by lo and never overlap.
+    std::vector<BitfieldGroup> bitfields;
+    // DWARF-declared bitfield members (StructMemberOverride entries with
+    // bitSize > 0) inside this aggregate. recoverBitfields prefers these
+    // real names/types over synthesized `f_bLo_Hi` names when a container
+    // field's accesses are all bitfield idioms.
+    std::vector<StructMemberOverride> dwarfBits;
+    // Qualified load temps whose container load targets THIS base
+    // register's fields (see LoadTempMap). Stored per-struct so the
+    // ExprPrinter — which only receives the StructMap — can resolve
+    // `Reg -> Load` for extract/insert idiom matching without signature
+    // changes. Maps are disjoint across structs (a temp has one load).
+    LoadTempMap loadTemps;
+    // Frame-slot (stack object) aggregate synthesized by the frame
+    // bitfield pass: accesses through `reg + frameAnchor + group.offset`
+    // (e.g. `s0 - 20` -> reg=s0, frameAnchor=-20) print as bitfield member
+    // accesses on `struct S_frame_<reg>_<anchor>`. `frameAnchor` is the
+    // byte delta of the struct base relative to `reg`; bitfield group
+    // offsets are rebased to it (always >= 0). Register-recovered structs
+    // leave both at their defaults (isFrame=false, frameAnchor=0).
+    bool isFrame = false;
+    int64_t frameAnchor = 0;
+};
+
+using StructMap = std::unordered_map<uint32_t, StructDef>;
+
+// Read-only resolver for load temps, usable both by the recovery scan
+// (flat per-function map) and the emitter (per-StructDef maps).
+struct BitTempLookup {
+    const LoadTempMap* flat = nullptr;
+    const StructMap* byStruct = nullptr;
+    const ExprPtr* operator()(uint32_t reg) const {
+        if (flat) {
+            const auto it = flat->find(reg);
+            return it == flat->end() ? nullptr : &it->second;
+        }
+        if (byStruct) {
+            for (const auto& [base, sd] : *byStruct) {
+                const auto it = sd.loadTemps.find(reg);
+                if (it != sd.loadTemps.end()) return &it->second;
+            }
+        }
+        return nullptr;
+    }
+};
+int ctypeBitWidth(const std::string& t);
+std::string bitfieldCtype(const std::string& t, int bits);
+
+// Heuristic stack-aggregate recovery for stripped binaries: recoverFrame
+// promotes each word-sized stack slot to a pseudo-register (0x100 + byte
+// depth, printed `local_N`). A run of at least two slots at consecutive
+// 4-byte depths is very likely one aggregate local, so the member registers
+// are renamed to `s.f_<off>` and declared as fields of a packed struct
+// instead of unrelated `local_N` scalars. Offsets are relative to the
+// cluster's highest slot (smallest depth).
+struct FrameStructMember {
+    uint32_t reg = 0;
+    int64_t off = 0;
+    std::string ctype;
+    std::string name;  // f_<off>
+};
+struct FrameStructDef {
+    std::string tag;
+    std::string var;
+    std::vector<FrameStructMember> members;  // sorted by off
+};
+bool isFrameSlotPseudoReg(uint32_t r);
+
+// Defined below with the other aggregate helpers; forward-declared so the
+// bitfield matchers can resolve field accesses.
+bool constOffsetAddr(const ExprPtr& e, uint32_t& base, bool& baseSet,
+                     int64_t& off, int depth = 0);
+bool lowOnesMask(uint32_t m, int& kOut);
+std::optional<std::pair<ExprPtr, uint32_t>> andImmParts(const ExprPtr& e);
+
+struct BitExtract {
+    ExprPtr load;        // container Load node
+    int lo = 0, hi = 0;  // inclusive bit range within the container word
+    // True when the idiom sign-extends (arithmetic-shift pair): the
+    // extracted value is the signed interpretation of bits [lo, hi].
+    // Only the [0, 31-s] `Sar(Shl(x, s), s)` form is recognized; it
+    // always has lo == 0.
+    bool signExt = false;
+};
+const ExprPtr* bitContainer(const ExprPtr& x, const BitTempLookup* temps);
+std::optional<BitExtract> matchBitExtract(const ExprPtr& e,
+                                           const BitTempLookup* temps =
+                                               nullptr);
+
+struct BitInsert {
+    ExprPtr load;      // preserve-side Load (same address as the store)
+    ExprPtr value;     // source value before masking/shifting
+    int lo = 0, hi = 0;  // inclusive bit range within the container word
+};
+
+// Shape of the "inserted bits" side of a bitfield store, before the
+// preserve mask is taken into account.
+struct InsertShape {
+    int n = 0;             // destination bit position
+    ExprPtr value;         // value before the position shift
+    bool hasAndMask = false;
+    uint32_t andMask = 0;  // mask applied after the shift (or at n == 0)
+};
+std::optional<InsertShape> insertShape(const ExprPtr& ins);
+bool exprFitsMask(const ExprPtr& v, uint32_t fieldMask,
+                  const BitTempLookup* temps, int depth = 0);
+std::optional<BitInsert> matchBitInsert(const ExprPtr& e, const ExprPtr& addr,
+                                        uint32_t width,
+                                        const BitTempLookup* temps =
+                                            nullptr);
+bool structFieldAt(const StructMap& structs, const ExprPtr& addr,
+                   uint32_t width, uint32_t& baseOut, int64_t& offOut);
+bool frameContainerKey(const StructMap& structs, const FrameSlots* slots,
+                       const ExprPtr& addr, uint32_t width,
+                       uint32_t& regOut, int64_t& deltaOut);
+
+// Accumulated evidence for one observed bit range [lo, hi]: whether an
+// insert idiom writes it, and which extension behavior extracts proved
+// (0 = none yet, 1 = zero-extending, 2 = sign-extending). A range seen
+// with BOTH extension behaviors cannot be modeled by one member.
+struct BitRangeAcc {
+    bool insert = false;
+    int sign = 0;
+};
+
+// Per-offset access classification for bitfield recovery: `plain` marks
+// any load/store that is not part of a recognized idiom (disqualifies the
+// offset); `tempDef` marks the defining load of a qualified load temp —
+// its plain uses ride on the register, so the single raw load it prints
+// is the split-temp case rather than an unrelated whole-word access.
+// `bad` marks an idiom access whose bit range cannot be modeled.
+struct BitfieldScan {
+    struct OffInfo {
+        bool plain = false;
+        bool tempDef = false;
+        bool bad = false;
+        // Container access width in bytes (frame candidates only — record
+        // sites call noteFrameWidth). A second width at the same
+        // (reg, delta) marks the entry bad: the container is ambiguous.
+        int width = 0;
+        std::map<std::pair<int, int>, BitRangeAcc> ranges;
+    };
+    std::unordered_map<uint32_t, std::map<int64_t, OffInfo>> byBase;
+};
+void noteFrameWidth(BitfieldScan::OffInfo& oi, uint32_t width);
+bool noteExtractSign(BitRangeAcc& acc, bool signExt);
+void scanBitfieldExpr(const ExprPtr& e, StructMap& structs,
+                      BitfieldScan& scan, const BitTempLookup* temps,
+                      const FrameSlots* slots, int depth = 0);
+void scanBitfieldStmt(const Stmt& stmt, StructMap& structs,
+                      BitfieldScan& scan, const BitTempLookup* temps,
+                      const FrameSlots* slots);
+bool bitMemBarrier(const Stmt& stmt);
+void collectRegUsePos(const ExprPtr& e, int block, int stmt, uint32_t reg,
+                      std::vector<std::pair<int, int>>& out, int depth = 0);
+void collectStmtRegUsePos(const Stmt& stmt, int block, int stmtIdx,
+                          uint32_t reg,
+                          std::vector<std::pair<int, int>>& out);
+bool exprMentionsReg(const ExprPtr& e, uint32_t reg, int depth = 0);
+bool exprExposesTemp(const ExprPtr& e, uint32_t reg,
+                     const BitTempLookup& lookup, int depth = 0);
+bool stmtExposesTemp(const Stmt& stmt, uint32_t reg,
+                     const BitTempLookup& lookup);
+LoadTempMap collectLoadTemps(const Function& fn, StructMap& structs,
+                             const FrameSlots* slots);
+std::string unsignedContainerCtype(int widthBytes);
+std::string signedContainerCtype(int widthBytes);
+bool isSignedIntCtype(const std::string& t);
+
+// Rewrites recovered aggregates whose every access at a field offset is a
+// mask/shift bitfield idiom: the byte field is replaced by bitfield
+// members. Runs on the final IR inside emitFunction, after recoverStructs.
+void buildFrameBitfieldGroups(BitfieldScan& scan, StructMap& structs);
+void recoverBitfields(const Function& fn, StructMap& structs,
+                      const FrameSlots* slots);
+void buildFrameBitfieldGroups(BitfieldScan& scan, StructMap& structs);
+int frameFieldSize(const std::string& t);
+bool constOffsetAddr(const ExprPtr& e, uint32_t& base, bool& baseSet,
+                     int64_t& off, int depth);
+
+// Per-offset access record: a field is only emitted when every access at
+// that offset agrees on width (and sign for loads).
+struct OffsetAccess {
+    std::set<std::pair<int, bool>> loadKinds;  // (width, signExt)
+    std::set<int> storeWidths;
+};
+
+using OffsetMap = std::map<int64_t, OffsetAccess>;
+using AccessTable = std::unordered_map<uint32_t, OffsetMap>;
+void noteConstAccess(const ExprPtr& addr, AccessTable& acc, bool isStore,
+                     uint32_t storeWidth = 0);
+void collectExprAccesses(const ExprPtr& e, AccessTable& acc, int depth = 0);
+void collectStmtAccesses(const Stmt& stmt, AccessTable& acc);
+StructMap recoverStructs(const Function& fn, const TypeMap* types,
+                        const std::unordered_map<uint32_t, StructOverride>* ov =
+                            nullptr);
+std::string fpImmText(int64_t bits, uint32_t width);
+std::string fpCvtToIntText(const std::string& arg, bool isUnsigned);
+
+class ExprPrinter {
+public:
+    explicit ExprPrinter(const TypeMap* types = nullptr, const ElfFile* elf = nullptr,
+                         const StructMap* structs = nullptr,
+                         const ScalarObjectMap* scalarObjs = nullptr,
+                         const RegNames* names = nullptr,
+                         const FrameSlots* slots = nullptr)
+        : types_(types), elf_(elf), structs_(structs), scalarObjs_(scalarObjs),
+          names_(names), slots_(slots) {}
+
+    std::string regText(uint32_t reg) const { return nameOfReg(reg, names_); }
+
+    // The scalar-object entry for an absolute access address, when the
+    // access width matches the object's uniform access width.
+    const ScalarObject* scalarObject(uint32_t addr, uint32_t width) const {
+        if (!scalarObjs_) return nullptr;
+        const auto it = scalarObjs_->find(addr);
+        if (it == scalarObjs_->end() || it->second.isArray ||
+            it->second.width != width) return nullptr;
+        return &it->second;
+    }
+
+    // A load/store through `s0 - k` names the DWARF fbreg slot at -k.
+    // The width must match the slot's declared type exactly — a byte
+    // access into a word slot keeps the raw dereference form.
+    const FrameSlot* frameSlotMatch(const ExprPtr& addr, uint32_t width) const {
+        if (!slots_ || !addr || addr->kind != Expr::Kind::Bin) return nullptr;
+        int64_t fb = 0;
+        bool match = false;
+        if (addr->binOp == BinOp::Sub && addr->lhs && addr->rhs &&
+            addr->lhs->kind == Expr::Kind::Reg && addr->lhs->reg == rv::S0 &&
+            addr->rhs->kind == Expr::Kind::Imm) {
+            fb = -addr->rhs->imm;
+            match = true;
+        } else if (addr->binOp == BinOp::Add && addr->lhs && addr->rhs &&
+                   addr->lhs->kind == Expr::Kind::Reg && addr->lhs->reg == rv::S0 &&
+                   addr->rhs->kind == Expr::Kind::Imm) {
+            fb = addr->rhs->imm;
+            match = true;
+        }
+        if (!match) return nullptr;
+        for (const FrameSlot& s : *slots_) {
+            if (s.fbreg == fb && s.width == static_cast<int>(width))
+                return &s;
+        }
+        return nullptr;
+    }
+
+    std::string frameSlotName(const ExprPtr& addr, uint32_t width) const {
+        if (const FrameSlot* s = frameSlotMatch(addr, width)) return s->name;
+        return {};
+    }
+
+    // `name.member` for an access into a by-value aggregate local's home
+    // slot: the absolute fbreg equals slot.fbreg + member.offset and the
+    // access width must equal the member's declared width.
+    std::string frameSlotMemberName(const ExprPtr& addr, uint32_t width) const {
+        if (!slots_ || !addr || addr->kind != Expr::Kind::Bin) return {};
+        int64_t fb = 0;
+        bool match = false;
+        if (addr->binOp == BinOp::Sub && addr->lhs && addr->rhs &&
+            addr->lhs->kind == Expr::Kind::Reg && addr->lhs->reg == rv::S0 &&
+            addr->rhs->kind == Expr::Kind::Imm) {
+            fb = -addr->rhs->imm;
+            match = true;
+        } else if (addr->binOp == BinOp::Add && addr->lhs && addr->rhs &&
+                   addr->lhs->kind == Expr::Kind::Reg && addr->lhs->reg == rv::S0 &&
+                   addr->rhs->kind == Expr::Kind::Imm) {
+            fb = addr->rhs->imm;
+            match = true;
+        }
+        if (!match) return {};
+        for (const FrameSlot& s : *slots_) {
+            if (s.structName.empty()) continue;
+            for (const auto& m : s.structMembers) {
+                // Bitfield members have no byte-granular address; a word
+                // access at their floor byte offset must not print `s.b`.
+                if (m.bitSize > 0) continue;
+                if (m.offset < 0 || m.offset > (int64_t{1} << 20)) continue;
+                if (fb == s.fbreg + m.offset &&
+                    m.width == static_cast<int>(width))
+                    return s.name + "." + m.name;
+            }
+        }
+        return {};
+    }
+
+    // `name.member` for a DWARF bitfield inside a by-value aggregate
+    // local: the machine access is a container-word load at `addr` whose
+    // mask/shift extract covers exactly the member's absolute bit range
+    // [lo, hi] within that load. `&s.bitfield` is illegal C, so this is
+    // only used for value reads/writes through the extract/insert idioms.
+    std::string frameSlotBitfieldName(const ExprPtr& addr, int lo,
+                                      int hi, uint32_t width) const {
+        if (!slots_ || !addr || addr->kind != Expr::Kind::Bin) return {};
+        int64_t fb = 0;
+        bool match = false;
+        if (addr->binOp == BinOp::Sub && addr->lhs && addr->rhs &&
+            addr->lhs->kind == Expr::Kind::Reg && addr->lhs->reg == rv::S0 &&
+            addr->rhs->kind == Expr::Kind::Imm) {
+            fb = -addr->rhs->imm;
+            match = true;
+        } else if (addr->binOp == BinOp::Add && addr->lhs && addr->rhs &&
+                   addr->lhs->kind == Expr::Kind::Reg && addr->lhs->reg == rv::S0 &&
+                   addr->rhs->kind == Expr::Kind::Imm) {
+            fb = addr->rhs->imm;
+            match = true;
+        }
+        if (!match) return {};
+        for (const FrameSlot& s : *slots_) {
+            if (s.structName.empty()) continue;
+            const int64_t aoff = fb - s.fbreg;  // byte offset into struct
+            if (aoff < 0) continue;
+            const int64_t winLo = aoff * 8;
+            const int64_t winHi = winLo + static_cast<int64_t>(width) * 8;
+            for (const auto& m : s.structMembers) {
+                if (m.bitSize <= 0 || m.bitOffset < 0) continue;
+                // The member's whole bit range must lie inside the
+                // container load: `L >> 8` on a byte load cannot name a
+                // member living in the next byte.
+                if (m.bitOffset + m.bitSize > winHi) continue;
+                if (m.bitOffset == winLo + lo &&
+                    m.bitOffset + m.bitSize - 1 == winLo + hi)
+                    return s.name + "." + m.name;
+            }
+        }
+        return {};
+    }
+
+    // `e` is a Load of a DWARF-named pointer home slot (`*(s0-k)` holding
+    // a `T *` param/local) — the loaded value is the pointer itself.
+    const FrameSlot* slotPtrLoad(const ExprPtr& e) const {
+        if (!e || e->kind != Expr::Kind::Load || !e->lhs) return nullptr;
+        const FrameSlot* s = frameSlotMatch(e->lhs, e->width);
+        if (!s) return nullptr;
+        return ptrElemSize(s->type) > 0 ? s : nullptr;
+    }
+
+    // Value-position `s0 - k`: the address of a DWARF slot (`&s`) or of a
+    // struct member (`&p.x`). Only used at top-level precedence so nested
+    // arithmetic keeps byte-offset form (`(s0 - 28) + 4`, not `&p + 4`).
+    std::string frameSlotAddrName(const ExprPtr& e) const {
+        if (!slots_ || !e || e->kind != Expr::Kind::Bin) return {};
+        int64_t fb = 0;
+        bool match = false;
+        if (e->binOp == BinOp::Sub && e->lhs && e->rhs &&
+            e->lhs->kind == Expr::Kind::Reg && e->lhs->reg == rv::S0 &&
+            e->rhs->kind == Expr::Kind::Imm) {
+            fb = -e->rhs->imm;
+            match = true;
+        } else if (e->binOp == BinOp::Add && e->lhs && e->rhs &&
+                   e->lhs->kind == Expr::Kind::Reg && e->lhs->reg == rv::S0 &&
+                   e->rhs->kind == Expr::Kind::Imm) {
+            fb = e->rhs->imm;
+            match = true;
+        }
+        if (!match) return {};
+        for (const FrameSlot& s : *slots_) {
+            if (s.fbreg == fb) return "&" + s.name;
+            for (const auto& m : s.structMembers) {
+                // `&s.bitfield` is illegal C — bitfield members never
+                // produce an address-of name.
+                if (m.bitSize > 0) continue;
+                if (m.offset < 0 || m.offset > (int64_t{1} << 20)) continue;
+                if (fb == s.fbreg + m.offset)
+                    return "&" + s.name + "." + m.name;
+            }
+        }
+        return {};
+    }
+
+    // True when `e` prints as `&name`/`&s.member` in value position — the
+    // frameSlotAddrName substitution. The IR shape (`s0 ± k`) is not
+    // pointer-candidacy typed, so exprPrintsPtr misses it; callers that
+    // reconcile scalar vs pointer destinations must check this separately.
+    bool printsFrameSlotAddr(const ExprPtr& e) const {
+        return !frameSlotAddrName(e).empty();
+    }
+
+    // valuePos=false suppresses the `s0 - k` -> `&slot` substitution for
+    // sub-expression positions (array indices, scale terms) where an
+    // address-of would be scaled or subscripted into invalid C.
+    std::string print(const ExprPtr& expr, int parentPrecedence = 0,
+                      bool valuePos = true) const {
+        if (!expr) return "0";
+        // `s0 - k` in value position is a slot/member address (`&s`,
+        // `&p.x`) — only at top level, where no enclosing arithmetic
+        // could misinterpret the pointer as a byte offset.
+        if (parentPrecedence == 0 && valuePos) {
+            if (const std::string an = frameSlotAddrName(expr); !an.empty())
+                return an;
+        }
+
+        int precedence = 100;
+        std::string text;
+        switch (expr->kind) {
+            case Expr::Kind::Imm:
+                text = valueObjectText(expr->imm);
+                if (text.empty()) text = stringLiteralText(expr->imm);
+                if (text.empty()) text = immText(expr->imm);
+                break;
+            case Expr::Kind::Reg:
+                text = expr->reg == rv::X0 ? "0" : regText(expr->reg);
+                break;
+            case Expr::Kind::Ssa:
+                text = "v" + std::to_string(expr->ssa);
+                break;
+            case Expr::Kind::Opaque:
+                text = "0 /* unknown */";
+                break;
+            case Expr::Kind::FImm:
+                text = fpImmText(expr->imm, expr->width);
+                break;
+            case Expr::Kind::Fma: {
+                const char* fn = expr->width == 4 ? "fmaf" : "fma";
+                const std::string a = print(expr->lhs, 0);
+                const std::string b = print(expr->rhs, 0);
+                const std::string c = print(expr->selElse, 0);
+                switch (expr->fmaOp) {
+                    case 0: text = fn + std::string("(") + a + ", " + b + ", " + c + ")"; break;
+                    case 1: text = fn + std::string("(") + a + ", " + b + ", -(" + c + ")"; break;
+                    case 2: text = fn + std::string("(-") + a + ", " + b + ", " + c + ")"; break;
+                    default: text = std::string("-(") + fn + "(" + a + ", " + b + ", " + c + "))"; break;
+                }
+                precedence = 100;
+                break;
+            }
+            case Expr::Kind::Load: {
+                if (expr->fpSize) {
+                    // FP-typed load: flw/fld read a float/double value.
+                    const std::string ft = expr->fpSize == 4 ? "float" : "double";
+                    const std::string addr =
+                        expr->lhs && expr->lhs->kind == Expr::Kind::Imm
+                            ? immText(expr->lhs->imm)
+                            : print(expr->lhs, 0);
+                    text = "*(" + ft + " *)(intptr_t)(" + addr + ")";
+                    break;
+                }
+                const std::string lt = loadType(expr->width, expr->signExt);
+                if (expr->lhs && expr->lhs->kind == Expr::Kind::Imm) {
+                    const uint32_t a = static_cast<uint32_t>(expr->lhs->imm);
+                    if (const ScalarObject* so = scalarObject(a, expr->width)) {
+                        text = so->name;
+                        break;
+                    }
+                    // A word load from a slot an applied relocation tied to
+                    // an undefined symbol yields that symbol's address:
+                    // print `&name`/`name` plus the reloc addend instead of
+                    // dereferencing the (zero) relocated contents.
+                    if (elf_ && expr->width == 4) {
+                        int32_t xadd = 0;
+                        if (const ElfExternal* ext = elf_->externAt(a, &xadd)) {
+                            std::string t = ext->function
+                                ? "(intptr_t)(" + sanitizeName(ext->name) + ")"
+                                : "(intptr_t)(&" + sanitizeName(ext->name) + ")";
+                            if (xadd > 0) {
+                                t += " + " + std::to_string(xadd);
+                            } else if (xadd < 0) {
+                                t += " - " +
+                                     std::to_string(-static_cast<int64_t>(xadd));
+                            }
+                            text = t;
+                            break;
+                        }
+                    }
+                    if (const std::string oa = objectAddrText(expr->lhs->imm); !oa.empty()) {
+                        text = "*(" + lt + " *)(" + oa + ")";
+                        break;
+                    }
+                }
+                if (const std::string sn = frameSlotName(expr->lhs, expr->width);
+                    !sn.empty()) {
+                    text = sn;
+                    break;
+                }
+                if (const std::string mn = frameSlotMemberName(expr->lhs, expr->width);
+                    !mn.empty()) {
+                    text = mn;
+                    break;
+                }
+                if (const std::string sf =
+                        structFieldAccess(expr->lhs, expr->width, expr->signExt, false);
+                    !sf.empty()) {
+                    text = sf;
+                    break;
+                }
+                // A whole-address load through a pointer-typed register drops
+                // the intptr_t cast and reads as a normal dereference.
+                if (expr->lhs && expr->lhs->kind == Expr::Kind::Reg &&
+                    isPtrType(typeName(types_, expr->lhs->reg))) {
+                    const std::string addr = regText(expr->lhs->reg);
+                    const std::string bt = typeName(types_, expr->lhs->reg);
+                    text = lt == ptrPointee(bt) ? "*" + addr
+                                                : "*(" + lt + " *)(" + addr + ")";
+                } else if (const std::string id =
+                               (lt == "int32_t" || lt == "uint8_t" || lt == "uint16_t")
+                                   ? indexedDeref(expr->lhs, expr->width)
+                                   : "";
+                           !id.empty()) {
+                    text = id;
+                } else if (const std::string ba = printByteAddr(expr->lhs); !ba.empty()) {
+                    text = "*(" + lt + " *)(" + ba + ")";
+                } else {
+                    // An Imm address operand keeps numeric form — a string
+                    // literal would claim lvalue/string semantics it lacks.
+                    const std::string addr =
+                        expr->lhs && expr->lhs->kind == Expr::Kind::Imm
+                            ? immText(expr->lhs->imm)
+                            : print(expr->lhs, 0);
+                    text = "*(" + lt + " *)(intptr_t)(" + addr + ")";
+                }
+                break;
+            }
+            case Expr::Kind::Un: {
+                // Zicsr CSR access: reads and store-target markers print as
+                // `csr_<name>` lvalues (unknown numbers keep csr_0xNNN).
+                if (expr->unOp == UnOp::CsrRead || expr->unOp == UnOp::CsrAddr) {
+                    text = csrLvalue(csrIndex(expr));
+                    precedence = 100;
+                    break;
+                }
+                // RV32F/D unary ops: sqrt, conversions, raw moves, fclass.
+                if (expr->unOp >= UnOp::FSqrtS) {
+                    const std::string arg = print(expr->lhs, 0);
+                    switch (expr->unOp) {
+                        case UnOp::FSqrtS: text = "sqrtf((float)(" + arg + "))"; break;
+                        case UnOp::FSqrtD: text = "sqrt(" + arg + ")"; break;
+                        case UnOp::FMvXW: text = "dc_f2u32((float)(" + arg + "))"; break;
+                        case UnOp::FMvWX: text = "dc_u32f((uint32_t)(" + arg + "))"; break;
+                        case UnOp::FClassS: text = "dc_fclass_s((float)(" + arg + "))"; break;
+                        case UnOp::FClassD: text = "dc_fclass_d(" + arg + ")"; break;
+                        case UnOp::FCvtWS: case UnOp::FCvtWD:
+                            text = fpCvtToIntText(arg, false); break;
+                        case UnOp::FCvtWUS: case UnOp::FCvtWUD:
+                            text = fpCvtToIntText(arg, true); break;
+                        case UnOp::FCvtSW: case UnOp::FCvtDW:
+                            text = "((" + std::string(expr->unOp == UnOp::FCvtSW
+                                     ? "float" : "double") + ")(int32_t)(" +
+                                   arg + "))";
+                            break;
+                        case UnOp::FCvtSWU: case UnOp::FCvtDWU:
+                            text = "((" + std::string(expr->unOp == UnOp::FCvtSWU
+                                     ? "float" : "double") + ")(uint32_t)(" +
+                                   arg + "))";
+                            break;
+                        case UnOp::FCvtSD: text = "((float)(" + arg + "))"; break;
+                        case UnOp::FCvtDS: text = "(" + arg + ")"; break;
+                        default: text = arg; break;
+                    }
+                    precedence = 100;
+                    break;
+                }
+                // Zbb bitmanip unary ops print as GCC builtins. clz/ctz are
+                // undefined at 0 in C, so they get an explicit guard
+                // (clz(0) == ctz(0) == 32 per the spec).
+                if (expr->unOp == UnOp::Clz || expr->unOp == UnOp::Ctz ||
+                    expr->unOp == UnOp::CPop || expr->unOp == UnOp::Rev8) {
+                    const std::string arg = print(expr->lhs, 0);
+                    switch (expr->unOp) {
+                        case UnOp::Clz:
+                            text = "((" + arg + ") ? __builtin_clz((unsigned int)(" +
+                                   arg + ")) : 32)";
+                            break;
+                        case UnOp::Ctz:
+                            text = "((" + arg + ") ? __builtin_ctz((unsigned int)(" +
+                                   arg + ")) : 32)";
+                            break;
+                        case UnOp::CPop:
+                            text = "__builtin_popcount((unsigned int)(" + arg + "))";
+                            break;
+                        case UnOp::Rev8:
+                            text = "__builtin_bswap32((unsigned int)(" + arg + "))";
+                            break;
+                        default:
+                            break;
+                    }
+                    precedence = 100;
+                    break;
+                }
+                const char* op = "?";
+                switch (expr->unOp) {
+                    case UnOp::Neg: op = "-"; break;
+                    case UnOp::LogNot: op = "!"; break;
+                    case UnOp::BitNot: op = "~"; break;
+                    default: break;
+                }
+                text = std::string(op) + print(expr->lhs, 90);
+                precedence = 90;
+                break;
+            }
+            case Expr::Kind::Bin: {
+                const BinOp op = expr->binOp;
+                // Bitfield extract on a recovered aggregate word: prints as
+                // the synthesized bitfield member (atomic, never parens).
+                if (const std::string bf = bitfieldExtractText(expr);
+                    !bf.empty()) {
+                    text = bf;
+                    precedence = 100;
+                    break;
+                }
+                // RV32F/D binary ops: arithmetic, min/max, sign injection,
+                // and comparisons (which yield an integer 0/1).
+                if (isFpBinOp(op)) {
+                    const bool single = isFpSingle(op);
+                    // Operands print at atomic precedence: a bare Select
+                    // (precedence ~20) would otherwise be swallowed by the
+                    // surrounding operator — `(a + c ? x : y)` parses as
+                    // `(a + c) ? x : y`. The (float)(...) cast already
+                    // parenthesizes single-precision operands, but doubles
+                    // go in bare, so 100 is required for both.
+                    const std::string a = print(expr->lhs, 100);
+                    const std::string b = print(expr->rhs, 100);
+                    if (isFpCompare(op)) {
+                        const char* sym = op == BinOp::FEqS || op == BinOp::FEqD ? "=="
+                            : op == BinOp::FLtS || op == BinOp::FLtD ? "<" : "<=";
+                        const std::string ae = single ? "(float)(" + a + ")" : a;
+                        const std::string be = single ? "(float)(" + b + ")" : b;
+                        text = "(" + ae + " " + sym + " " + be + ")";
+                    } else if (op == BinOp::FMinS || op == BinOp::FMinD ||
+                               op == BinOp::FMaxS || op == BinOp::FMaxD) {
+                        const std::string fn =
+                            (op == BinOp::FMinS ? "fminf" : op == BinOp::FMinD ? "fmin"
+                             : op == BinOp::FMaxS ? "fmaxf" : "fmax");
+                        text = fn + "(" + (single ? "(float)(" + a + "),(float)(" + b + ")"
+                                                  : a + "," + b) + ")";
+                    } else if (op == BinOp::FSGnjS || op == BinOp::FSGnjD ||
+                               op == BinOp::FSGnjnS || op == BinOp::FSGnjnD ||
+                               op == BinOp::FSGnjxS || op == BinOp::FSGnjxD) {
+                        const std::string fn = single ? "copysignf" : "copysign";
+                        std::string signSrc;
+                        if (op == BinOp::FSGnjS || op == BinOp::FSGnjD)
+                            signSrc = b;
+                        else if (op == BinOp::FSGnjnS || op == BinOp::FSGnjnD)
+                            signSrc = "-(" + b + ")";
+                        else {
+                            // fsgnjx: result sign = sign(a) XOR sign(b).
+                            // copysign(±1, x) extracts exactly the sign bit —
+                            // correct for NaN/inf operands where a*b would
+                            // produce a NaN whose sign is not the XOR — and
+                            // the product is always ±1, never NaN.
+                            const std::string one = single ? "1.0f" : "1.0";
+                            const std::string aw =
+                                single ? "(float)(" + a + ")" : a;
+                            const std::string bw =
+                                single ? "(float)(" + b + ")" : b;
+                            signSrc = fn + "(" + one + ",(" + aw + "))*" +
+                                      fn + "(" + one + ",(" + bw + "))";
+                        }
+                        text = fn + "((" + (single ? "(float)(" + a + ")" : a) + "),(" +
+                               signSrc + "))";
+                    } else {
+                        // FAdd/FSub/FMul/FDiv/FNeg per precision.
+                        const char* sym = op == BinOp::FAddS || op == BinOp::FAddD ? "+"
+                            : op == BinOp::FSubS || op == BinOp::FSubD ? "-"
+                            : op == BinOp::FMulS || op == BinOp::FMulD ? "*" : "/";
+                        const std::string ae = single ? "(float)(" + a + ")" : a;
+                        const std::string be = single ? "(float)(" + b + ")" : b;
+                        text = "(" + ae + " " + sym + " " + be + ")";
+                    }
+                    precedence = 100;
+                    break;
+                }
+                const char* symbol = binOpSymbol(op);
+
+                if (isUnsignedComparison(op)) {
+                    text = "(" + castU32(expr->lhs, 50) + " " + symbol + " " +
+                           castU32(expr->rhs, 50) + ")";
+                    precedence = 100;
+                    break;
+                }
+                // Signed/equality comparison with exactly one pointer-typed
+                // operand: `p < 5` / `p == q` mixes pointer and integer,
+                // which C forbids. The machine compares 32-bit patterns,
+                // so reinterpret the pointer side as int32_t (signed
+                // semantics match slt/sle/seq on the raw bits). `p == 0`
+                // stays a plain null-pointer comparison.
+                if (op == BinOp::Lt || op == BinOp::Le || op == BinOp::Gt ||
+                    op == BinOp::Ge || op == BinOp::Eq || op == BinOp::Ne) {
+                    const bool lp = exprPrintsPtr(expr->lhs);
+                    const bool rp = exprPrintsPtr(expr->rhs);
+                    if (lp != rp) {
+                        const ExprPtr& pexpr = lp ? expr->lhs : expr->rhs;
+                        const ExprPtr& iexpr = lp ? expr->rhs : expr->lhs;
+                        const bool nullCmp =
+                            (op == BinOp::Eq || op == BinOp::Ne) &&
+                            iexpr->kind == Expr::Kind::Imm && iexpr->imm == 0;
+                        if (!nullCmp) {
+                            const std::string ptxt =
+                                "(int32_t)(" + print(pexpr, 0) + ")";
+                            const std::string itxt = castI32(iexpr, 50);
+                            text = lp ? "(" + ptxt + " " + symbol + " " + itxt + ")"
+                                      : "(" + itxt + " " + symbol + " " + ptxt + ")";
+                            precedence = 100;
+                            break;
+                        }
+                    }
+                }
+                if (op == BinOp::DivU || op == BinOp::RemU) {
+                    text = "(" + castU32(expr->lhs, 80) + " " + symbol + " " +
+                           castU32(expr->rhs, 81) + ")";
+                    precedence = 100;
+                    break;
+                }
+                if (op == BinOp::MulH || op == BinOp::MulHU || op == BinOp::MulHSU) {
+                    // High word of a 64-bit product, spelled out with explicit
+                    // operand signedness so the C semantics match RV32M.
+                    const bool lSign = op != BinOp::MulHU;
+                    const bool rSign = op == BinOp::MulH;
+                    text = std::string("(int32_t)((") + mulOperand(expr->lhs, lSign) + " * " +
+                           mulOperand(expr->rhs, rSign) + ") >> 32)";
+                    precedence = 100;
+                    break;
+                }
+                if (op == BinOp::Clmul || op == BinOp::ClmulH ||
+                    op == BinOp::ClmulR) {
+                    // Zbc carry-less multiply has no C operator; the
+                    // dc_clmul* helpers (emitted when used) compute the
+                    // selected window of the 64-bit GF(2) product.
+                    const char* fn = op == BinOp::Clmul ? "dc_clmul"
+                                    : op == BinOp::ClmulH ? "dc_clmulh"
+                                                          : "dc_clmulr";
+                    text = std::string(fn) + "(" + print(expr->lhs, 0) + "," +
+                           print(expr->rhs, 0) + ")";
+                    precedence = 100;
+                    break;
+                }
+                if (op == BinOp::Shr) {
+                    text = "(" + castU32(expr->lhs, 71) + " >> " + print(expr->rhs, 90) + ")";
+                    precedence = 100;
+                    break;
+                }
+                if (op == BinOp::Sar) {
+                    text = "(" + castI32(expr->lhs, 71) + " >> " + print(expr->rhs, 90) + ")";
+                    precedence = 100;
+                    break;
+                }
+                if (op == BinOp::Shl) {
+                    // C binds shifts looser than +/-/*, so `a + b << c` reads
+                    // ambiguously even though it parses as `(a + b) << c`;
+                    // parenthesize any composite operand for clarity.
+                    text = print(expr->lhs, 71) + " << " + print(expr->rhs, 71);
+                    precedence = 60;
+                    break;
+                }
+
+                const int p = precedenceOf(op);
+                const int childPrecedence = p + 1;
+                // Pointer +/- integer is byte arithmetic on the machine; C
+                // scales the integer operand by the pointee element size, so
+                // spell it through intptr_t and keep the pointer type on the
+                // result. Self-arithmetic (`p += k`) on a wide pointer never
+                // reaches here — inference demotes those registers to scalar —
+                // but derived defs (`q = p + k`) keep the operand's pointer
+                // type, so the cast is required for correctness.
+                if (op == BinOp::Add || op == BinOp::Sub) {
+                    const bool lp = exprPrintsPtr(expr->lhs);
+                    const bool rp = exprPrintsPtr(expr->rhs);
+                    // `int - ptr` has no pointer-result form and `i - p` is
+                    // not valid C — spell it as integer subtraction through
+                    // intptr_t (same shape as the ptr-ptr case below).
+                    if (op == BinOp::Sub && rp && !lp) {
+                        text = "((intptr_t)" + print(expr->lhs, 100) +
+                               " - (intptr_t)" + print(expr->rhs, 100) + ")";
+                        precedence = 100;
+                        break;
+                    }
+                    if (lp != rp && (op == BinOp::Add || lp)) {
+                        const ExprPtr& pexpr = lp ? expr->lhs : expr->rhs;
+                        const ExprPtr& iexpr = lp ? expr->rhs : expr->lhs;
+                        // Byte pointers scale by 1 — plain `p + k` is already
+                        // faithful; only wider element types need intptr_t.
+                        // The pointer operand may be composite (`(p + i) + k`
+                        // on an int32_t* base) — exprPtrType finds its type
+                        // through the Add/Sub/Select chain, and the printed
+                        // operand is already pointer-typed so (intptr_t)
+                        // recovers the raw address.
+                        const std::string pt = exprPtrType(pexpr, types_);
+                        if (ptrElemSize(pt) > 1) {
+                            std::string sym = op == BinOp::Sub ? "-" : "+";
+                            std::string itext;
+                            if (iexpr->kind == Expr::Kind::Imm) {
+                                if (op == BinOp::Add && iexpr->imm < 0) {
+                                    sym = "-";
+                                    itext = immText(-iexpr->imm);
+                                } else {
+                                    itext = immText(iexpr->imm);
+                                }
+                            } else {
+                                itext = "(intptr_t)" + print(iexpr, 100);
+                            }
+                            text = "(" + pt + ")((intptr_t)" +
+                                   print(pexpr, 100) + " " + sym + " " +
+                                   itext + ")";
+                            precedence = 100;
+                            break;
+                        }
+                    }
+                }
+                if (op == BinOp::Add && expr->rhs->kind == Expr::Kind::Imm && expr->rhs->imm < 0) {
+                    text = print(expr->lhs, p) + " - " + immText(-expr->rhs->imm);
+                    precedence = p;
+                    break;
+                }
+                // Pointer + pointer is not valid C — the machine add is
+                // integer arithmetic (e.g. `end = p + q` on two pointer-
+                // typed registers). Spell it through intptr_t as an integer
+                // result; pointer difference likewise yields an integer,
+                // not a pointer. Operands may be composite pointer
+                // expressions, so test exprPrintsPtr rather than Reg kind.
+                if ((op == BinOp::Add || op == BinOp::Sub) &&
+                    exprPrintsPtr(expr->lhs) && exprPrintsPtr(expr->rhs)) {
+                    if (op == BinOp::Add) {
+                        text = "((intptr_t)" + print(expr->lhs, 100) +
+                               " + (intptr_t)" + print(expr->rhs, 100) + ")";
+                        precedence = 100;
+                    } else {
+                        // Byte-pointer difference: `a - b` on two uint8_t*
+                        // yields ptrdiff_t in elements == the machine's byte
+                        // count, so the intptr_t casts are redundant. Wider
+                        // element types would scale by element size — wrong.
+                        const std::string lt = exprPtrType(expr->lhs, types_);
+                        const std::string rt = exprPtrType(expr->rhs, types_);
+                        if (lt == kBytePtrType && rt == kBytePtrType) {
+                            text = print(expr->lhs, p) + " - " +
+                                   print(expr->rhs, childPrecedence);
+                            precedence = p;
+                        } else {
+                            text = "((intptr_t)" + print(expr->lhs, 100) + " - (intptr_t)" +
+                                   print(expr->rhs, 100) + ")";
+                            precedence = 100;
+                        }
+                    }
+                    break;
+                }
+                // Signed comparisons and division: an unsigned-typed
+                // subexpression (e.g. an inlined DivU/Shr result) would flip
+                // C semantics — `0xFFFFFFFFu < 5` is false where the machine's
+                // slt says -1 < 5. Pin both operands to int32_t; the cast
+                // elides itself when the operand is provably signed.
+                if (op == BinOp::Lt || op == BinOp::Le || op == BinOp::Gt ||
+                    op == BinOp::Ge || op == BinOp::Div || op == BinOp::Rem) {
+                    text = castI32(expr->lhs, p) + " " + symbol + " " +
+                           castI32(expr->rhs, childPrecedence);
+                    precedence = p;
+                    break;
+                }
+                text = print(expr->lhs, p) + " " + symbol + " " + print(expr->rhs, childPrecedence);
+                precedence = p;
+                break;
+            }
+            case Expr::Kind::Select: {
+                // C's `?:` sits below `||`; arms print one notch tighter so a
+                // nested select parenthesizes for readability (it would
+                // associate correctly either way).
+                bool tp = exprPrintsPtr(expr->rhs);
+                bool ep = exprPrintsPtr(expr->selElse);
+                std::string tt = print(expr->rhs, 21);
+                std::string te = print(expr->selElse, 21);
+                // `cond ? ptr : int` is a C constraint violation (only a
+                // null-pointer-constant integer arm is allowed). Route a
+                // non-zero integer arm through void* so the select is
+                // pointer-typed; a literal 0 arm is already valid.
+                if (tp != ep) {
+                    auto fixArm = [](const ExprPtr& e, std::string& s) {
+                        if (e->kind == Expr::Kind::Imm && e->imm == 0) return;
+                        s = "(void *)(intptr_t)(" + s + ")";
+                    };
+                    if (tp) fixArm(expr->selElse, te);
+                    else fixArm(expr->rhs, tt);
+                }
+                text = print(expr->lhs, 21) + " ? " + tt + " : " + te;
+                precedence = 20;
+                break;
+            }
+        }
+
+        if (precedence < parentPrecedence) return "(" + text + ")";
+        return text;
+    }
+
+    // Renders `e` as arithmetic on a pointer-typed base when it is a
+    // pointer register plus constant or scaled-index offsets; returns ""
+    // for any other shape. For an int32_t* base whose offsets are all
+    // multiples of the element size, terms are emitted in elements
+    // (`a1 + (i)` == byte offset i*4); anything else falls back to byte
+    // arithmetic on a char* base. Mirrors scanAddrExpr in passes.cpp:
+    // pointer registers may only appear where the machine adds raw
+    // addresses, so offsets must be spelled in the right units.
+    std::string printByteAddr(const ExprPtr& e) const {
+        uint32_t base = 0;
+        bool baseSet = false;
+        std::vector<std::string> terms;
+        if (!collectByteAddr(e, base, baseSet, terms, 0, 0) || !baseSet) {
+            return "";
+        }
+        const std::string bt = typeName(types_, base);
+        if (!isPtrType(bt)) return "";
+        if (bt == kBytePtrType) {
+            // Byte pointer: byte offsets are already element offsets, so
+            // plain pointer arithmetic needs no char* detour.
+            std::string out = regText(base);
+            for (const std::string& t : terms) out += " " + t;
+            return out;
+        }
+        {
+            const int es = ptrElemSize(bt);
+            uint32_t ebase = 0;
+            bool eset = false;
+            std::vector<std::string> eterms;
+            if (collectByteAddr(e, ebase, eset, eterms, 0, es) && eset &&
+                ebase == base) {
+                std::string out = regText(base);
+                for (const std::string& t : eterms) out += " " + t;
+                return out;
+            }
+        }
+        std::string out = "(char *)" + regText(base);
+        for (const std::string& t : terms) out += " " + t;
+        return out;
+    }
+
+    // Decomposes an address into `base + index` where index counts pointer
+    // elements (elemSize bytes each): every offset term must be
+    // element-aligned. index accumulates through makeBin so constant terms
+    // fold. Returns false for any non-element-aligned or non-decomposable
+    // shape.
+    bool elemIndexOf(const ExprPtr& e, uint32_t& base, bool& baseSet,
+                     ExprPtr& index, int elemSize, int elemShift, int depth) const {
+        if (!e || depth > 16) return false;
+        const auto addTerm = [&](ExprPtr term) {
+            index = index ? Expr::makeBin(BinOp::Add, index, std::move(term))
+                          : std::move(term);
+        };
+        switch (e->kind) {
+            case Expr::Kind::Reg:
+                if (e->reg == rv::X0) return false;
+                if (!baseSet) {
+                    base = e->reg;
+                    baseSet = true;
+                    return true;
+                }
+                // Byte-element pointers: a second bare register is the
+                // `p[i]` index (`char *p; p[i]` compiles to `p + i` with a
+                // byte offset). Wider elements cannot take a bare register
+                // index — it would be a byte offset, not an element count.
+                // A pointer-typed index would print `p[q]` — invalid C.
+                if (elemSize == 1 &&
+                    !isPtrType(typeName(types_, e->reg))) {
+                    addTerm(Expr::makeReg(e->reg));
+                    return true;
+                }
+                return false;
+            case Expr::Kind::Imm:
+                if (e->imm % elemSize != 0) return false;
+                addTerm(Expr::makeImm(e->imm / elemSize));
+                return true;
+            case Expr::Kind::Bin: {
+                const BinOp op = e->binOp;
+                if (op == BinOp::Add)
+                    return elemIndexOf(e->lhs, base, baseSet, index, elemSize,
+                                       elemShift, depth + 1) &&
+                           elemIndexOf(e->rhs, base, baseSet, index, elemSize,
+                                       elemShift, depth + 1);
+                if (op == BinOp::Sub && e->rhs->kind == Expr::Kind::Imm) {
+                    const int64_t v = e->rhs->imm;
+                    if (v % elemSize != 0) return false;
+                    if (!elemIndexOf(e->lhs, base, baseSet, index, elemSize,
+                                     elemShift, depth + 1))
+                        return false;
+                    addTerm(Expr::makeImm(-v / elemSize));
+                    return true;
+                }
+                if (op == BinOp::Mul &&
+                    (e->lhs->kind == Expr::Kind::Imm || e->rhs->kind == Expr::Kind::Imm)) {
+                    const ExprPtr& x = e->lhs->kind == Expr::Kind::Imm ? e->rhs : e->lhs;
+                    const int64_t scale = e->lhs->kind == Expr::Kind::Imm ? e->lhs->imm : e->rhs->imm;
+                    if (scale % elemSize != 0 || exprPrintsPtr(x)) return false;
+                    const int64_t shown = scale / elemSize;
+                    addTerm(shown == 1 ? x
+                                       : Expr::makeBin(BinOp::Mul, x, Expr::makeImm(shown)));
+                    return true;
+                }
+                if (op == BinOp::Shl && e->rhs->kind == Expr::Kind::Imm &&
+                    e->rhs->imm >= elemShift && e->rhs->imm <= 16 &&
+                    !exprPrintsPtr(e->lhs)) {
+                    // `i << elemShift` is exactly the element scale — the
+                    // index is `i` itself, not `i << 0`.
+                    if (e->rhs->imm == elemShift) {
+                        addTerm(e->lhs);
+                    } else {
+                        addTerm(Expr::makeBin(BinOp::Shl, e->lhs,
+                                              Expr::makeImm(e->rhs->imm - elemShift)));
+                    }
+                    return true;
+                }
+                return false;
+            }
+            default:
+                return false;
+        }
+    }
+
+    // `((struct S_<reg> *)base)->f_<off>` when addr is `base + constoff`
+    // and the recovered aggregate has a field at that offset with a
+    // matching access width/type. Returns "" otherwise.
+    std::string structFieldAccess(const ExprPtr& addr, uint32_t width,
+                                  bool signExt, bool isStore) const {
+        if (!structs_ || !addr) return "";
+        uint32_t base = 0;
+        bool baseSet = false;
+        int64_t off = 0;
+        if (!constOffsetAddr(addr, base, baseSet, off) || !baseSet || off < 0)
+            return "";
+        const auto it = structs_->find(base);
+        if (it == structs_->end()) return "";
+        const StructDef& sd = it->second;
+        for (const auto& f : sd.fields) {
+            if (f.offset != off || f.width != static_cast<int>(width)) continue;
+            if (!isStore && f.ctype != loadType(width, signExt)) return "";
+            const std::string bt = typeName(types_, base);
+            const std::string casted =
+                isPtrType(bt)
+                    ? "(struct " + sd.name + " *)(" + regText(base) + ")"
+                    : "(struct " + sd.name + " *)(intptr_t)(" + regText(base) + ")";
+            // Parenthesize the cast: `->` binds tighter than a C cast, so
+            // `(struct S *)(p)->f` would parse as `(struct S *)((p)->f)`.
+            const std::string fname =
+                f.name.empty() ? "f_" + std::to_string(off) : f.name;
+            return "(" + casted + ")->" + fname;
+        }
+        return "";
+    }
+
+    // `((struct S_<reg> *)base)-><bitfield>` when addr is `base + constoff`
+    // and the recovered aggregate has a bitfield group at that offset
+    // containing exactly [lo, hi]. Frame aggregates (isFrame) anchor the
+    // struct at `base + frameAnchor`, so group offsets compare against
+    // `off - frameAnchor` and the cast recomputes the byte address
+    // through intptr_t — faithful for pointer-typed bases like s0/sp.
+    // Returns "" otherwise.
+    std::string bitfieldAccess(const ExprPtr& addr, int lo, int hi,
+                               uint32_t width) const {
+        if (!structs_ || !addr) return "";
+        uint32_t base = 0;
+        bool baseSet = false;
+        int64_t off = 0;
+        if (!constOffsetAddr(addr, base, baseSet, off) || !baseSet)
+            return "";
+        const auto it = structs_->find(base);
+        if (it == structs_->end()) return "";
+        const StructDef& sd = it->second;
+        int64_t rel = off;
+        if (sd.isFrame) {
+            rel = off - sd.frameAnchor;
+            if (rel < 0) return "";
+        } else if (off < 0) {
+            return "";
+        }
+        for (const auto& g : sd.bitfields) {
+            if (g.offset != rel || g.widthBytes != static_cast<int>(width))
+                continue;
+            for (const auto& m : g.members) {
+                if (m.lo != lo || m.hi != hi) continue;
+                std::string casted;
+                if (sd.isFrame) {
+                    // No register base to cast: spell the struct address
+                    // as `reg +/- frameAnchor` bytes via intptr_t.
+                    std::string baseExpr =
+                        "(intptr_t)(" + regText(base) + ")";
+                    if (sd.frameAnchor != 0)
+                        baseExpr += sd.frameAnchor > 0
+                                        ? " + " +
+                                              std::to_string(sd.frameAnchor)
+                                        : " - " +
+                                              std::to_string(-sd.frameAnchor);
+                    casted = "(struct " + sd.name + " *)(" + baseExpr + ")";
+                } else {
+                    const std::string bt = typeName(types_, base);
+                    casted =
+                        isPtrType(bt)
+                            ? "(struct " + sd.name + " *)(" +
+                                  regText(base) + ")"
+                            : "(struct " + sd.name +
+                              " *)(intptr_t)(" + regText(base) + ")";
+                }
+                return "(" + casted + ")->" + m.name;
+            }
+        }
+        return "";
+    }
+
+    // Load-temp resolver for idiom matching: qualified temps live inside
+    // the per-base StructDefs (see StructDef::loadTemps).
+    BitTempLookup tempLookup() const { return BitTempLookup{nullptr, structs_}; }
+
+    // Bitfield extract: `(w >> n) & mask` (and its canonical variants) on a
+    // recovered aggregate word prints as the synthesized bitfield member.
+    // Returns "" for any other expression.
+    std::string bitfieldExtractText(const ExprPtr& e) const {
+        if (!structs_ && !slots_) return "";
+        const BitTempLookup temps = tempLookup();
+        const auto ex = matchBitExtract(e, &temps);
+        if (!ex) return "";
+        std::string r = bitfieldAccess(ex->load->lhs, ex->lo, ex->hi,
+                                       ex->load->width);
+        if (r.empty())
+            r = frameSlotBitfieldName(ex->load->lhs, ex->lo, ex->hi,
+                                      ex->load->width);
+        return r;
+    }
+
+    // Bitfield store: `addr = (addr & ~mask) | (v << n)` prints as
+    // `s->f_bLo_Hi = v & mask;`. Returns the full statement text or "".
+    std::string bitfieldStoreText(const Stmt& stmt) const {
+        if ((!structs_ && !slots_) || stmt.atomic || stmt.fpSize ||
+            stmt.width < 1 || stmt.width > 4)
+            return "";
+        if (stmt.addr && stmt.addr->kind == Expr::Kind::Un &&
+            stmt.addr->unOp == UnOp::CsrAddr)
+            return "";
+        const BitTempLookup temps = tempLookup();
+        const auto ins = matchBitInsert(stmt.value, stmt.addr, stmt.width,
+                                        &temps);
+        if (!ins || ins->load->width != stmt.width) return "";
+        std::string lhs = bitfieldAccess(ins->load->lhs, ins->lo, ins->hi,
+                                         ins->load->width);
+        if (lhs.empty())
+            lhs = frameSlotBitfieldName(ins->load->lhs, ins->lo, ins->hi,
+                                        ins->load->width);
+        if (lhs.empty()) return "";
+        const int w = ins->hi - ins->lo + 1;
+        const uint32_t fmask =
+            w >= 32 ? 0xFFFFFFFFu : ((uint32_t(1) << w) - 1);
+        return lhs + " = " + print(ins->value, 36) + " & " +
+               immText(fmask) + ";";
+    }
+
+    // `a1[i]` sugar for an access through a pointer base whose element size
+    // matches the access: `accessWidth` is the machine access width in
+    // bytes. Returns "" for any other shape (caller falls back to the
+    // dereference form).
+    std::string indexedDeref(const ExprPtr& addr, uint32_t accessWidth) const {
+        if (!addr || addr->kind != Expr::Kind::Bin) return "";
+        // `slot[i]` where `slot` is a DWARF-named pointer home: the
+        // address is `Load(slot) + index * elemsize`. The loaded pointer
+        // has no register, so the register-based decomposition below
+        // cannot see it.
+        if (addr->binOp == BinOp::Add && slots_) {
+            const FrameSlot* ps = nullptr;
+            const ExprPtr* idxExpr = nullptr;
+            if ((ps = slotPtrLoad(addr->lhs)) != nullptr) {
+                idxExpr = &addr->rhs;
+            } else if ((ps = slotPtrLoad(addr->rhs)) != nullptr) {
+                idxExpr = &addr->lhs;
+            }
+            if (ps && idxExpr && *idxExpr) {
+                const int elemSize = ptrElemSize(ps->type);
+                if (elemSize > 0 &&
+                    static_cast<int>(accessWidth) == elemSize) {
+                    uint32_t base = 0;
+                    bool baseSet = false;
+                    ExprPtr index;
+                    const int elemShift = elemSize == 4 ? 2 : elemSize == 2 ? 1 : 0;
+                    if (elemIndexOf(*idxExpr, base, baseSet, index, elemSize,
+                                    elemShift, 0) &&
+                        !baseSet) {
+                        return ps->name + "[" +
+                               print(index ? index : Expr::makeImm(0), 0, false) + "]";
+                    }
+                }
+            }
+        }
+        // First pass at byte granularity discovers the base register; the
+        // real decomposition then runs at that pointer's element size.
+        uint32_t base = 0;
+        bool baseSet = false;
+        ExprPtr index;
+        if (!elemIndexOf(addr, base, baseSet, index, 1, 0, 0) || !baseSet) {
+            return "";
+        }
+        const int elemSize = ptrElemSize(typeName(types_, base));
+        if (elemSize <= 0 || static_cast<int>(accessWidth) != elemSize) return "";
+        const int elemShift = elemSize == 4 ? 2 : elemSize == 2 ? 1 : 0;
+        base = 0;
+        baseSet = false;
+        index.reset();
+        if (!elemIndexOf(addr, base, baseSet, index, elemSize, elemShift, 0) ||
+            !baseSet || !isPtrType(typeName(types_, base))) {
+            return "";
+        }
+        return regText(base) + "[" + print(index ? index : Expr::makeImm(0), 0, false) + "]";
+    }
+
+    // Absolute load/store addresses that land inside a named STT_OBJECT
+    // print as `&name` (plus a byte offset into the object) instead of hex.
+    std::string objectAddrText(int64_t addr) const {
+        if (!elf_) return {};
+        const auto* sym = elf_->objectAt(static_cast<uint32_t>(addr));
+        if (!sym) {
+            // A discovered string's start address names its emitted global;
+            // the bare array name decays to char* in pointer contexts.
+            // The global is declared at the string's base address, so name
+            // it by `s->addr` (an interior reference resolves to the owning
+            // string) and annotate only an exact base-address use with the
+            // string's content.
+            if (const ElfString* s =
+                    elf_->stringAt(static_cast<uint32_t>(addr))) {
+                const std::string name =
+                    "str_" + hexDigits(s->addr);
+                if (s->addr == static_cast<uint32_t>(addr))
+                    return name + stringComment(*s);
+                // Interior reference: the char array decays to char*, so
+                // `str_X + k` is the honest byte-offset spelling.
+                return name + " + " +
+                       std::to_string(static_cast<uint32_t>(addr) - s->addr);
+            }
+            return {};
+        }
+        const int64_t off = addr - static_cast<int64_t>(sym->value);
+        // Objects are always emitted as arrays, so the bare name decays to
+        // a pointer to the first element — `name + off`, not `&name + off`.
+        const std::string base = sanitizeName(sym->name);
+        if (off == 0) return base;
+        // Typed-array objects scale offsets by the element width: an
+        // aligned byte offset k*w prints `name + k` (element arithmetic).
+        if (scalarObjs_) {
+            const auto it = scalarObjs_->find(sym->value);
+            if (it != scalarObjs_->end() && it->second.isArray &&
+                off % static_cast<int64_t>(it->second.elemWidth) == 0) {
+                return base + " + " +
+                       std::to_string(off / it->second.elemWidth);
+            }
+        }
+        return "(char *)" + base + " + " + immText(off);
+    }
+
+    // Cast type for an absolute access naming a typed-array object: the
+    // declared element type when the access width matches elemWidth, so a
+    // `uint16_t uarr[8]` store prints `*(uint16_t *)(uarr + 1)` rather than
+    // the signed width-derived `int16_t`. Empty for scalars, byte arrays,
+    // and width-mismatched accesses.
+    std::string objectAccessType(int64_t addr, uint32_t width) const {
+        if (!elf_ || !scalarObjs_ || addr < 0 || addr > 0xFFFFFFFFll)
+            return {};
+        const auto* sym = elf_->objectAt(static_cast<uint32_t>(addr));
+        if (!sym) return {};
+        const auto it = scalarObjs_->find(sym->value);
+        if (it == scalarObjs_->end() || !it->second.isArray ||
+            it->second.elemWidth != width)
+            return {};
+        return it->second.type;
+    }
+
+    // Value-position absolute addresses that name a data object or a
+    // discovered string print as `(intptr_t)name` — bit-identical to the
+    // hex literal but readable. Scalar-collapsed objects are lvalues, not
+    // arrays, so they need `&name`; interior offsets keep the `(char *)`
+    // byte-arithmetic form inside the cast.
+    std::string valueObjectText(int64_t addr) const {
+        if (!elf_ || addr < 0 || addr > 0xFFFFFFFFll) return {};
+        const uint32_t a = static_cast<uint32_t>(addr);
+        if (scalarObjs_) {
+            const auto it = scalarObjs_->find(a);
+            if (it != scalarObjs_->end() && !it->second.isArray)
+                return "(intptr_t)&" + it->second.name;
+        }
+        const std::string oa = objectAddrText(addr);
+        if (oa.empty()) return {};
+        return "(intptr_t)(" + oa + ")";
+    }
+
+    // Value-position address of a short NUL-terminated printable run in
+    // read-only data that string discovery skipped (its floor is 4 chars):
+    // referenced strings like "hi"/"yo" still deserve a literal. Requires
+    // the address to begin a run (previous byte non-printable or section
+    // start) so interior pointers keep the hex form.
+    std::string stringLiteralText(int64_t addr) const {
+        return elf_ ? stringLiteralTextImpl(*elf_, addr) : std::string();
+    }
+
+    // True when the printed form is provably a C integer type — used to
+    // decide whether a pointer compound-assign step needs an intptr_t cast.
+    bool exprPrintsInt(const ExprPtr& e) const {
+        return exprIsI32(e) || exprIsU32(e);
+    }
+
+    // True when the printed form is pointer-typed: a pointer-typed register,
+    // or Add/Sub arithmetic this printer spells as a pointer (exactly one
+    // pointer operand — ptr - ptr prints an integer difference instead).
+    bool exprPrintsPtr(const ExprPtr& e, int depth = 0) const {
+        if (!e || depth > 8) return false;
+        if (e->kind == Expr::Kind::Reg)
+            return isPtrType(typeName(types_, e->reg));
+        if (e->kind != Expr::Kind::Bin) {
+            // `cond ? p : q` on two pointer-typed arms prints pointer-typed;
+            // mixed ptr/int arms are routed through void* and also print
+            // pointer-typed, so any pointer arm makes the result a pointer.
+            if (e->kind == Expr::Kind::Select)
+                return exprPrintsPtr(e->rhs, depth + 1) ||
+                       exprPrintsPtr(e->selElse, depth + 1);
+            return false;
+        }
+        if (e->binOp == BinOp::Add) {
+            // ptr + ptr is integer arithmetic (intptr_t spelling), not a
+            // pointer — only exactly-one-pointer-operand adds stay pointer.
+            const bool lp = exprPrintsPtr(e->lhs, depth + 1);
+            const bool rp = exprPrintsPtr(e->rhs, depth + 1);
+            return lp != rp;
+        }
+        if (e->binOp == BinOp::Sub) {
+            const bool lp = exprPrintsPtr(e->lhs, depth + 1);
+            const bool rp = exprPrintsPtr(e->rhs, depth + 1);
+            // Only `ptr - int` prints pointer-typed: `int - ptr` and
+            // `ptr - ptr` both spell integer subtraction through intptr_t.
+            return lp && !rp;
+        }
+        return false;
+    }
+
+private:
+    const TypeMap* types_ = nullptr;
+    const ElfFile* elf_ = nullptr;
+    const StructMap* structs_ = nullptr;
+    const ScalarObjectMap* scalarObjs_ = nullptr;
+    const RegNames* names_ = nullptr;
+    const FrameSlots* slots_ = nullptr;
+
+    // elem=true collects offsets in int32_t elements: every byte offset must
+    // be a multiple of 4 and every scale a multiple of 4, otherwise the
+    // collection fails and the caller falls back to the byte form.
+    // elemSize 0 collects byte offsets; otherwise offsets must be multiples
+    // of elemSize and terms are emitted in elements.
+    bool collectByteAddr(const ExprPtr& e, uint32_t& base, bool& baseSet,
+                         std::vector<std::string>& terms, int depth,
+                         int elemSize) const {
+        if (!e || depth > 16) return false;
+        const int elemShift = elemSize == 4 ? 2 : elemSize == 2 ? 1 : 0;
+        const auto scaleText = [&](const ExprPtr& x, int64_t scale) {
+            const int64_t shown = elemSize ? scale / elemSize : scale;
+            if (shown == 1) return "+ (" + print(x, 0, false) + ")";
+            return "+ (" + print(x, 0, false) + ") * " + std::to_string(shown);
+        };
+        switch (e->kind) {
+            case Expr::Kind::Reg:
+                if (e->reg == rv::X0) return true;
+                if (baseSet) return false;
+                base = e->reg;
+                baseSet = true;
+                return true;
+            case Expr::Kind::Imm:
+                if (e->imm == INT64_MIN) return false;
+                if (elemSize) {
+                    if (e->imm % elemSize != 0) return false;
+                    const int64_t v = e->imm / elemSize;
+                    terms.push_back(v >= 0 ? "+ " + std::to_string(v)
+                                           : "- " + std::to_string(-v));
+                    return true;
+                }
+                terms.push_back(e->imm >= 0 ? "+ " + immText(e->imm)
+                                            : "- " + immText(-e->imm));
+                return true;
+            case Expr::Kind::Bin: {
+                const BinOp op = e->binOp;
+                if (op == BinOp::Add)
+                    return collectByteAddr(e->lhs, base, baseSet, terms, depth + 1, elemSize) &&
+                           collectByteAddr(e->rhs, base, baseSet, terms, depth + 1, elemSize);
+                if (op == BinOp::Sub && e->rhs->kind == Expr::Kind::Imm) {
+                    if (!collectByteAddr(e->lhs, base, baseSet, terms, depth + 1, elemSize))
+                        return false;
+                    int64_t v = e->rhs->imm;
+                    if (v == INT64_MIN) return false;
+                    if (elemSize) {
+                        if (v % elemSize != 0) return false;
+                        v /= elemSize;
+                    }
+                    terms.push_back(v >= 0 ? "- " + (elemSize ? std::to_string(v) : immText(v))
+                                           : "+ " + (elemSize ? std::to_string(-v) : immText(-v)));
+                    return true;
+                }
+                if (op == BinOp::Mul &&
+                    (e->lhs->kind == Expr::Kind::Imm || e->rhs->kind == Expr::Kind::Imm)) {
+                    const ExprPtr& x = e->lhs->kind == Expr::Kind::Imm ? e->rhs : e->lhs;
+                    const int64_t scale = e->lhs->kind == Expr::Kind::Imm ? e->lhs->imm : e->rhs->imm;
+                    // A pointer-typed scale operand would print `p * k` —
+                    // invalid C; bail to the plain dereference form.
+                    if (exprPrintsPtr(x)) return false;
+                    if (elemSize && (scale % elemSize != 0 || scale / elemSize == 0))
+                        return false;
+                    terms.push_back(scaleText(x, scale));
+                    return true;
+                }
+                if (op == BinOp::Shl && e->rhs->kind == Expr::Kind::Imm &&
+                    e->rhs->imm >= elemShift && e->rhs->imm <= 16 &&
+                    !exprPrintsPtr(e->lhs)) {
+                    terms.push_back(scaleText(e->lhs, int64_t{1} << e->rhs->imm));
+                    return true;
+                }
+                return false;
+            }
+            default:
+                return false;
+        }
+    }
+
+    // True when expr is a bare register whose recovered type is exactly t.
+    bool regIsType(const ExprPtr& expr, const char* t) const {
+        return expr && expr->kind == Expr::Kind::Reg &&
+               typeName(types_, expr->reg) == t;
+    }
+
+    // Conservative C-type predicates over the *printed* expression, used to
+    // elide casts that would be identity. Only returns true when the printed
+    // form is provably `int` (exprIsI32) or `unsigned int` (exprIsU32) under
+    // the usual arithmetic conversions — anything uncertain stays false so
+    // the cast is kept.
+
+    // True when the printed expression is float/double-typed. Mirrors the
+    // passes.cpp exprFpResult classification (that copy is TU-private);
+    // int-producing FP ops (fcvt-to-int, fmv.x, fclass, compares) return
+    // false because they print integer values.
+    bool exprFpValued(const ExprPtr& e, int depth = 0) const {
+        if (!e || depth > 16) return false;
+        switch (e->kind) {
+            case Expr::Kind::Reg:
+                return rv::isFpReg(e->reg);
+            case Expr::Kind::FImm:
+            case Expr::Kind::Fma:
+                return true;
+            case Expr::Kind::Load:
+                return e->fpSize != 0;
+            case Expr::Kind::Bin:
+                return isFpBinOp(e->binOp) && !isFpCompare(e->binOp);
+            case Expr::Kind::Un:
+                if (!isFpUnOp(e->unOp)) return false;
+                switch (e->unOp) {
+                    case UnOp::FClassS:
+                    case UnOp::FClassD:
+                    case UnOp::FMvXW:
+                    case UnOp::FCvtWS:
+                    case UnOp::FCvtWUS:
+                    case UnOp::FCvtWD:
+                    case UnOp::FCvtWUD:
+                        return false;
+                    default:
+                        return true;
+                }
+            case Expr::Kind::Select:
+                return exprFpValued(e->rhs, depth + 1) &&
+                       exprFpValued(e->selElse, depth + 1);
+            default:
+                return false;
+        }
+    }
+
+    bool exprIsI32(const ExprPtr& e, int depth = 0) const {
+        if (!e || depth > 16) return false;
+        if (exprFpValued(e)) return false;  // prints float/double, not int
+        switch (e->kind) {
+            case Expr::Kind::Reg:
+                if (e->reg == rv::X0) return true;  // prints "0"
+                // int8/16 and uint8/16 all promote to int; uint32 and
+                // pointers do not.
+                return typeName(types_, e->reg) != "uint32_t" &&
+                       !isPtrType(typeName(types_, e->reg));
+            case Expr::Kind::Imm:
+                // Decimal |v| <= 4095 and hex magnitudes <= INT32_MAX print as
+                // int; INT32_MIN's magnitude is 0x80000000 (unsigned) and
+                // larger values print unsigned.
+                return e->imm > std::numeric_limits<int32_t>::min() &&
+                       e->imm <= std::numeric_limits<int32_t>::max();
+            case Expr::Kind::Load:
+                // Narrow loads promote to int; only a word zero-extend load
+                // stays unsigned.
+                return !(e->width == 4 && !e->signExt);
+            case Expr::Kind::Un:
+                if (e->unOp == UnOp::LogNot) return true;  // prints int 0/1
+                return exprIsI32(e->lhs, depth + 1);
+            case Expr::Kind::Bin: {
+                const BinOp op = e->binOp;
+                if (isComparison(op) || op == BinOp::MulH ||
+                    op == BinOp::MulHU || op == BinOp::MulHSU) {
+                    return true;  // comparisons print int; MulH* prints (int32_t)
+                }
+                if (op == BinOp::DivU || op == BinOp::RemU || op == BinOp::Shr ||
+                    op == BinOp::Clmul || op == BinOp::ClmulH ||
+                    op == BinOp::ClmulR)
+                    return false;  // dc_clmul* helpers return uint32_t
+                return exprIsI32(e->lhs, depth + 1) &&
+                       exprIsI32(e->rhs, depth + 1);
+            }
+            case Expr::Kind::Select:
+                // `c ? a : b` takes the composite type of the arms; both
+                // arms being int makes the result int.
+                return exprIsI32(e->rhs, depth + 1) && exprIsI32(e->selElse, depth + 1);
+            default:
+                return false;
+        }
+    }
+
+    bool exprIsU32(const ExprPtr& e, int depth = 0) const {
+        if (!e || depth > 16) return false;
+        if (exprFpValued(e)) return false;  // prints float/double, not uint
+        switch (e->kind) {
+            case Expr::Kind::Reg:
+                return typeName(types_, e->reg) == "uint32_t";
+            case Expr::Kind::Imm:
+                // Only magnitudes above INT32_MAX print as unsigned literals.
+                return e->imm > std::numeric_limits<int32_t>::max() &&
+                       e->imm <= std::numeric_limits<uint32_t>::max();
+            case Expr::Kind::Load:
+                return e->width == 4 && !e->signExt;
+            case Expr::Kind::Un:
+                if (e->unOp == UnOp::LogNot) return false;
+                return exprIsU32(e->lhs, depth + 1);
+            case Expr::Kind::Bin: {
+                const BinOp op = e->binOp;
+                if (op == BinOp::DivU || op == BinOp::RemU || op == BinOp::Shr)
+                    return true;
+                // dc_clmul* helpers return uint32_t.
+                if (op == BinOp::Clmul || op == BinOp::ClmulH ||
+                    op == BinOp::ClmulR)
+                    return true;
+                if (isComparison(op) || op == BinOp::MulH ||
+                    op == BinOp::MulHU || op == BinOp::MulHSU)
+                    return false;
+                // Div/Rem/Sar print with forced signed casts — the result
+                // is C `int`, not uint32_t, so they must NOT claim unsigned
+                // here or castU32 elides a load-bearing (uint32_t) cast and
+                // an enclosing srl/ltu/divu silently turns signed.
+                if (op == BinOp::Div || op == BinOp::Rem || op == BinOp::Sar)
+                    return false;
+                return exprIsU32(e->lhs, depth + 1) &&
+                       exprIsU32(e->rhs, depth + 1);
+            }
+            case Expr::Kind::Select:
+                // Both arms unsigned makes the composite unsigned; mixed
+                // arms stay uncertain (cast kept).
+                return exprIsU32(e->rhs, depth + 1) && exprIsU32(e->selElse, depth + 1);
+            default:
+                return false;
+        }
+    }
+
+    // Sign/width casts are only spelled when the operand's recovered type
+    // does not already guarantee them — `(uint32_t)(a0)` on a `uint32_t`
+    // param is noise, while the same cast on an `int32_t` is load-bearing.
+    // parentPrec is the precedence of the surrounding operator context: an
+    // elided cast must still parenthesize composite operands that would
+    // misparse (the kept-cast form self-parenthesizes via `(type)(...)`).
+    std::string castU32(const ExprPtr& expr, int parentPrec = 100) const {
+        if (regIsType(expr, "uint32_t") || exprIsU32(expr))
+            return print(expr, parentPrec);
+        return "(uint32_t)(" + print(expr, 0) + ")";
+    }
+    std::string castI32(const ExprPtr& expr, int parentPrec = 100) const {
+        if (regIsType(expr, "int32_t") || exprIsI32(expr))
+            return print(expr, parentPrec);
+        return "(int32_t)(" + print(expr, 0) + ")";
+    }
+
+    // MulH-family operand: widen to 64 bits with the required signedness.
+    // The inner 32-bit cast is only spelled when the operand's recovered
+    // type does not already guarantee it — `(int64_t)a0` suffices for an
+    // `int32_t` param, while a `uint32_t` operand still needs `(int32_t)`
+    // to reinterpret its bits before sign extension.
+    std::string mulOperand(const ExprPtr& expr, bool signExtend) const {
+        const char* innerT = signExtend ? "int32_t" : "uint32_t";
+        const char* outerT = signExtend ? "int64_t" : "uint64_t";
+        const std::string inner = print(expr, 0);
+        if (regIsType(expr, innerT)) return "(" + std::string(outerT) + ")" + inner;
+        return "(" + std::string(outerT) + ")(" + innerT + ")(" + inner + ")";
+    }
+};
+
+std::string ptrObjRhs(const std::string& rhs, const std::string& ptrTy);
+std::string returnStmt(const Terminator& term, bool returnsValue,
+                       const TypeMap* types, const ElfFile* elf,
+                       const StructMap* structs = nullptr,
+                       const ScalarObjectMap* scalarObjs = nullptr,
+                       const RegNames* names = nullptr,
+                       const FrameSlots* slots = nullptr,
+                       bool fpReturn = false);
+bool callReturnsValue(const ElfFile& elf, CalleeTypes* calleeTypes,
+                      const ExprPtr& callee);
+bool returnsViaCall(const BasicBlock& block, const ElfFile& elf,
+                    CalleeTypes* calleeTypes);
+bool exprHasLoad(const ExprPtr& e);
+std::string paramList(const Signature& sig, const TypeMap* types = nullptr,
+                      const RegNames* names = nullptr);
+const SigOverride* findOverride(const TypeOverrides* overrides, uint32_t addr);
+std::string signatureText(const Signature& sig, const TypeMap* types,
+                          const SigOverride* o, const std::string& name,
+                          const Function* fn = nullptr,
+                          const RegNames* names = nullptr,
+                          const ElfFile* elf = nullptr,
+                          CalleeTypes* calleeTypes = nullptr);
+std::string functionNameAt(const ElfFile& elf, uint32_t addr);
+std::string ptrObjRhs(const std::string& rhs, const std::string& ptrTy);
+bool constAddrOf(const ExprPtr& e, uint32_t& out, int depth = 0);
+const ElfExternal* externCalleeSym(const ElfFile& elf, const ExprPtr& callee);
+std::string callText(const ElfFile& elf, const ExprPtr& callee, int argCount,
+                     int fpArgCount,
+                     const TypeMap* types = nullptr, CalleeTypes* calleeTypes = nullptr,
+                     const std::vector<ExprPtr>* args = nullptr,
+                     const StructMap* structs = nullptr,
+                     const ScalarObjectMap* scalarObjs = nullptr,
+                     const RegNames* names = nullptr,
+                     const FrameSlots* slots = nullptr);
+std::string retCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
+                        uint32_t target, int argCount, int fpArgCount,
+                        const TypeMap* types,
+                        const std::vector<ExprPtr>* args,
+                        const StructMap* structs,
+                        const ScalarObjectMap* scalarObjs,
+                        const RegNames* names, const FrameSlots* slots,
+                        bool fpReturn = false);
+std::string condCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
+                         uint32_t target, int argCount, int fpArgCount,
+                         const TypeMap* types,
+                         const StructMap* structs,
+                         const ScalarObjectMap* scalarObjs,
+                         const RegNames* names, const FrameSlots* slots,
+                         bool fpReturn = false);
+bool voidTailCallNeedsA0(const Function& fn, const ElfFile& elf,
+                         CalleeTypes* calleeTypes);
+std::string ptrObjAssignRhs(const ExprPtr& value, const std::string& rhs,
+                            const TypeMap* types, uint32_t dst);
+std::string ptrArithIntDstRhs(const ExprPtr& value, const std::string& rhs,
+                              ExprPrinter& printer, const TypeMap* types,
+                              uint32_t dst);
+
+// RV32A atomic operation names: architectural mnemonic for comments and
+// the emitted dc_* helper name. Pseudocode only — the helpers implement
+// the single-hart reservation model documented in emitProgram.
+const char* atomicOpName(AtomicOp op);
+const char* atomicHelperName(AtomicOp op);
+std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types = nullptr,
+                     CalleeTypes* calleeTypes = nullptr, const StructMap* structs = nullptr,
+                     const ScalarObjectMap* scalarObjs = nullptr,
+                     const RegNames* names = nullptr,
+                     const FrameSlots* slots = nullptr);
+
+// Arity of a direct callee, recovered from its own lifted IR. Only the
+// heuristic argument pass runs on the callee (no known-arity override), so
+// recursive and mutually recursive calls terminate. Returns {int arity,
+// FP arity}: integer and FP argument registers form independent ABI
+// sequences, so a callee's params split into a-count and fa-count.
+void refineCallArgCounts(Function& fn, const ElfFile& elf,
+                         std::unordered_map<uint32_t, std::pair<int, int>>& cache);
+std::pair<int, int> knownArities(
+    const ElfFile& elf, const ExprPtr& callee, int fbInt, int fbFp,
+    std::unordered_map<uint32_t, std::pair<int, int>>& cache);
+void refineCallArgCounts(Function& fn, const ElfFile& elf,
+                         std::unordered_map<uint32_t, std::pair<int, int>>& cache);
+
+// ---------------------------------------------------------------------------
+// Control-flow structuring (M6): if/else and while loops with break/continue.
+// Recursive region emission over dominators/postdominators and natural loops;
+// any construct that does not form a clean single-entry region falls back to
+// the label/goto form, so output is always emitted and semantics preserved.
+// ---------------------------------------------------------------------------
+
+ExprPtr negateCond(const ExprPtr& e);
+ExprPtr tidyCond(const ExprPtr& e);
+ExprPtr negateCond(const ExprPtr& e);
+}  // namespace detail
+
+// Compare-chain switch recovery: defined in src/emit.cpp, called by
+// emitFunction in src/emit/emit_emit.cpp. Not part of the public API.
+void recoverCompareSwitches(Function& fn);
+
+}  // namespace dc
