@@ -23,6 +23,7 @@
 // Per-feature unit test suites (owned by their workstreams).
 int runStrippedTests();
 int runSwitchTests();
+int runDbTests();
 
 namespace {
 
@@ -12556,6 +12557,7 @@ int main() {
     testReSsaFreshSnapshot();
     failures += runStrippedTests();
     failures += runSwitchTests();
+    failures += runDbTests();
     if (failures != 0) {
         std::cerr << failures << " test(s) failed\n";
         return 1;

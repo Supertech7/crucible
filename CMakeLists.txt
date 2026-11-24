@@ -42,8 +42,22 @@ add_library(dc
     src/interp.cpp
     src/project.cpp
     src/mcp.cpp
+    src/db.cpp
 )
-target_include_directories(dc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(dc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
+
+# Vendored SQLite 3.51.1 amalgamation (public domain) backing the .reproj
+# program database (dc_db, BUILD_PLAN Phase 1 WS2). Compiled as C; extension
+# loading and FTS/RTREE are omitted — the DB layer uses plain tables only.
+enable_language(C)
+add_library(dc_sqlite STATIC third_party/sqlite/sqlite3.c)
+target_compile_definitions(dc_sqlite PRIVATE
+    SQLITE_THREADSAFE=1
+    SQLITE_OMIT_LOAD_EXTENSION)
+target_include_directories(dc_sqlite PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
+target_link_libraries(dc PRIVATE dc_sqlite)
 
 if(MSVC)
     target_compile_options(dc PRIVATE /W4)
@@ -72,7 +86,7 @@ endif()
 
 enable_testing()
 
-add_executable(dc_tests tests/tests.cpp tests/stripped_tests.cpp tests/switch_tests.cpp)
+add_executable(dc_tests tests/tests.cpp tests/stripped_tests.cpp tests/switch_tests.cpp tests/db_tests.cpp)
 target_link_libraries(dc_tests PRIVATE dc)
 if(MINGW)
     target_link_options(dc_tests PRIVATE -static-libgcc -static-libstdc++)

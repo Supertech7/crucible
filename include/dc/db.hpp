@@ -1,0 +1,377 @@
+#pragma once
+
+// Persistent interactive program database (`.reproj`) — BUILD_PLAN Phase 1,
+// Workstream 2, slice 1: storage engine + schema + transactional undo.
+//
+// ReprojDb is the "single source of truth" for the future GUI/disassembler:
+// segments (with materialized bytes), analyst byte patches, the item map
+// (Code/Data/String/Unexplored intervals), functions, symbols, the
+// bidirectional xref graph, comments, bookmarks, opaque type blobs, and a
+// persisted undo/redo log — all inside one SQLite database (WAL mode).
+//
+// Storage engine: vendored SQLite 3.51.1 amalgamation
+// (third_party/sqlite), compiled into libdc. The .reproj file IS the
+// database — no external runtime dependency.
+//
+// Thread-safety: ReprojDb is NOT internally synchronized. SQLite WAL allows
+// multiple connections, but a single ReprojDb serializes all access through
+// one sqlite3* handle — the caller must serialize calls (the planned
+// dc_db controller will own a worker/GUI marshaling layer).
+//
+// Transactions & undo: every public mutating call runs inside a "user
+// transaction". Callers may group several ops into ONE undo step via
+// beginUserTransaction()/commit(); ops outside an explicit transaction are
+// auto-wrapped in an implicit one-op transaction. Each row-level write
+// appends an inverse delta (old_json/new_json) to undo_log keyed by
+// tx_id; undo()/redo() replay those deltas command-style. The log is
+// ordinary tables, so undo history survives close/reopen (cross-session
+// undo). A new committed transaction invalidates the redo stack.
+//
+// Patches: `byte_patches` is the copy-on-write delta layer over PRISTINE
+// segment bytes kept in `segment_bytes`. readBytes()/toImage() apply the
+// deltas; BinaryImage::patchBytes history of an imported image is baked
+// into the stored bytes (see importFromImage notes in db.cpp).
+
+#include "dc/image.hpp"
+#include "dc/project.hpp"
+#include "dc/result.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <span>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+struct sqlite3;
+struct sqlite3_stmt;
+
+namespace dc {
+
+// ---- enumerations stored as INTEGER columns ----
+
+// items.kind
+constexpr uint8_t kItemCode = 0;
+constexpr uint8_t kItemData = 1;
+constexpr uint8_t kItemString = 2;
+constexpr uint8_t kItemUnexplored = 3;
+
+// symbols.priority — lower value wins (User is strongest).
+enum class SymbolPriority : uint8_t { User = 0, Debug = 1, Sig = 2, Auto = 3 };
+
+// xrefs.kind
+constexpr uint8_t kXrefCall = 0;
+constexpr uint8_t kXrefJump = 1;
+constexpr uint8_t kXrefCondJump = 2;
+constexpr uint8_t kXrefDataRead = 3;
+constexpr uint8_t kXrefDataWrite = 4;
+constexpr uint8_t kXrefDataOffset = 5;
+constexpr uint8_t kXrefTailCall = 6;
+
+// comments.kind
+constexpr uint8_t kCommentPre = 0;
+constexpr uint8_t kCommentPost = 1;
+constexpr uint8_t kCommentEol = 2;
+constexpr uint8_t kCommentRepeatable = 3;
+constexpr uint8_t kCommentFunctionHeader = 4;
+
+// functions.flags bitmask (slice-1 definitions; extend as consumers land).
+constexpr uint32_t kFnFlagNone = 0;
+constexpr uint32_t kFnNoreturn = 1u << 0;
+constexpr uint32_t kFnThunk = 1u << 1;
+constexpr uint32_t kFnLibrary = 1u << 2;
+constexpr uint32_t kFnIndirect = 1u << 3;
+
+// symbols.src — which image list a row was imported from (import only;
+// user-added symbols use "sym").
+constexpr char kSymSrcSymbols[] = "sym";
+constexpr char kSymSrcImports[] = "imp";
+constexpr char kSymSrcExports[] = "exp";
+
+// ---- row records ----
+
+struct SegmentRow {
+    uint64_t id = 0;
+    Addr vaddr = 0;
+    uint64_t memsz = 0;
+    uint64_t filesz = 0;
+    Perm perms = static_cast<Perm>(0);
+    AddrSpace space = AddrSpace::Ram;
+};
+
+struct Item {
+    Addr addr = 0;        // start address (items.addr is the PK)
+    uint32_t length = 0;  // covered byte count
+    uint8_t kind = kItemUnexplored;
+    int32_t typeId = -1;  // types.id for Data items, -1 = none
+    uint32_t count = 0;   // array/struct element count for Data items
+};
+
+struct FunctionRow {
+    Addr addr = 0;             // entry address (functions.addr is the PK)
+    std::string name;
+    Addr end = 0;              // exclusive end address, 0 = unknown
+    int64_t frameSize = 0;     // stack frame size in bytes
+    uint32_t flags = kFnFlagNone;
+    std::vector<uint8_t> proto;  // opaque serialized prototype blob
+};
+
+struct Symbol {
+    uint64_t id = 0;
+    Addr addr = 0;
+    std::string name;
+    SymbolKind kind = SymbolKind::Label;
+    std::string demangled;
+    uint64_t size = 0;
+    SymbolPriority priority = SymbolPriority::Auto;
+    std::string src = kSymSrcSymbols;  // sym|imp|exp
+    uint32_t ord = 0;                  // import order within src list
+};
+
+struct Xref {
+    uint64_t id = 0;
+    Addr from = 0;
+    Addr to = 0;
+    uint8_t kind = kXrefDataOffset;
+};
+
+struct Comment {
+    uint64_t id = 0;
+    Addr addr = 0;
+    uint8_t kind = kCommentEol;
+    std::string text;
+};
+
+struct Bookmark {
+    Addr addr = 0;
+    std::string name;
+};
+
+struct BytePatch {
+    uint64_t id = 0;
+    Addr addr = 0;
+    std::vector<uint8_t> bytes;  // new bytes written at addr
+    std::vector<uint8_t> orig;   // bytes that were there before (revert data)
+};
+
+struct SectionRow {
+    std::string name;
+    Addr addr = 0;
+    uint64_t size = 0;
+    Perm perms = static_cast<Perm>(0);
+    bool fileBacked = false;
+    uint64_t fileOffset = 0;
+    uint32_t ord = 0;
+};
+
+struct RelocRow {
+    Addr offset = 0;
+    Addr target = 0;
+    RelocKind kind = RelocKind::None;
+    int64_t addend = 0;
+    std::string symbol;
+    uint32_t ord = 0;
+};
+
+// Current on-disk schema version. open() refuses databases stamped with a
+// newer version (forward-compat error, never silent corruption).
+inline constexpr uint32_t kReprojSchemaVersion = 1;
+
+class ReprojDb {
+public:
+    ReprojDb() = default;
+    ~ReprojDb();
+    ReprojDb(const ReprojDb&) = delete;
+    ReprojDb& operator=(const ReprojDb&) = delete;
+    ReprojDb(ReprojDb&& other) noexcept;
+    ReprojDb& operator=(ReprojDb&& other) noexcept;
+
+    // Opens (creating if absent) a .reproj SQLite database at `path`
+    // (":memory:" supported). Enables WAL journal mode and a 5s busy
+    // timeout, creates the schema on first open, and stamps meta.
+    static Result<ReprojDb> open(const std::string& path);
+
+    // Flushes and closes the database. Safe to call twice; the dtor calls
+    // it. An open user transaction is rolled back.
+    Result<void> close();
+    bool isOpen() const { return db_ != nullptr; }
+    const std::string& path() const { return path_; }
+
+    // ---- meta (key/value) ----
+    Result<std::optional<std::string>> getMeta(const std::string& key);
+    Result<void> setMeta(const std::string& key, const std::string& value);
+
+    // ---- segments ----
+    // Stores segment metadata plus its materialized memsz bytes (pristine —
+    // later byte_patches apply on top at read/export time).
+    Result<uint64_t> addSegment(const ImageSegment& seg,
+                                std::span<const uint8_t> bytes);
+    Result<std::vector<SegmentRow>> segments();
+    Result<std::optional<std::vector<uint8_t>>> segmentBytes(uint64_t id);
+    Result<bool> removeSegment(uint64_t id);
+
+    // ---- items (interval map over the address space) ----
+    Result<void> putItem(const Item& item);
+    Result<std::optional<Item>> getItem(Addr addr);
+    Result<bool> deleteItem(Addr addr);
+    // Items whose [addr, addr+length) overlaps [start, end).
+    Result<std::vector<Item>> itemsInRange(Addr start, Addr end);
+    Result<std::vector<Item>> items();
+
+    // ---- functions ----
+    Result<void> upsertFunction(const FunctionRow& fn);
+    Result<std::optional<FunctionRow>> getFunction(Addr addr);
+    Result<bool> deleteFunction(Addr addr);
+
+    // ---- symbols ----
+    // Priority-aware upsert keyed by (addr, name): an existing row is only
+    // overwritten when the new priority is at least as strong
+    // (User > Debug > Sig > Auto).
+    Result<void> upsertSymbol(const Symbol& sym);
+    // All symbol rows at an address, strongest priority first.
+    Result<std::vector<Symbol>> symbolsAt(Addr addr);
+    Result<std::vector<Symbol>> symbols();
+    Result<bool> deleteSymbol(uint64_t id);
+
+    // ---- xrefs (bidirectional) ----
+    Result<void> addXref(Addr from, Addr to, uint8_t kind);
+    Result<std::vector<Xref>> xrefsFrom(Addr addr);
+    Result<std::vector<Xref>> xrefsTo(Addr addr);
+    Result<bool> removeXref(Addr from, Addr to, uint8_t kind);
+
+    // ---- comments ----
+    Result<uint64_t> addComment(Addr addr, uint8_t kind,
+                                const std::string& text);
+    Result<std::vector<Comment>> commentsAt(Addr addr);
+    Result<void> setCommentText(uint64_t id, const std::string& text);
+    Result<bool> deleteComment(uint64_t id);
+
+    // ---- bookmarks ----
+    Result<void> addBookmark(Addr addr, const std::string& name = "");
+    Result<std::vector<Bookmark>> bookmarks();
+    Result<bool> removeBookmark(Addr addr);
+
+    // ---- types (opaque serialized blobs owned by the future TypeFactory) ----
+    Result<uint64_t> addType(const std::vector<uint8_t>& blob,
+                             const std::string& label = "");
+    Result<std::optional<std::vector<uint8_t>>> getType(uint64_t id);
+    Result<bool> deleteType(uint64_t id);
+
+    // ---- byte patches (copy-on-write over pristine segment bytes) ----
+    // Records `bytes` as the new contents at `addr` and snapshots the
+    // pre-patch bytes (read through the patch layer) into `orig`. Returns
+    // the patch row id. Fails when [addr, addr+len) is not fully covered
+    // by stored segment bytes.
+    Result<uint64_t> patchBytes(Addr addr, std::span<const uint8_t> bytes);
+    Result<std::vector<BytePatch>> patches();
+    // Reads [addr, addr+len) with all recorded patches applied.
+    Result<std::optional<std::vector<uint8_t>>> readBytes(Addr addr,
+                                                        size_t len);
+    Result<bool> removePatch(uint64_t id);
+
+    // ---- user transactions & undo/redo ----
+    // Groups subsequent mutations into ONE undo step. Errors when a user
+    // transaction is already active. Mutations outside an explicit
+    // transaction are auto-wrapped (one undo step per call).
+    Result<void> beginUserTransaction(const std::string& name);
+    Result<void> commit();
+    Result<void> rollback();
+    bool inTransaction() const { return inUserTx_; }
+
+    // Undo/redo replay persisted undo_log deltas. undo() reverts the most
+    // recent committed transaction; redo() re-applies the most recently
+    // undone one. A fresh commit clears the redo stack.
+    Result<void> undo();
+    Result<void> redo();
+    bool canUndo();
+    bool canRedo();
+    // Display name of the transaction undo()/redo() would replay next
+    // (empty when the stack side is empty).
+    std::string undoName();
+    std::string redoName();
+
+    // ---- image import/export ----
+    // Seeds meta (arch/imageBase/sha256/entryPoints), sections, segments +
+    // bytes, symbols/imports/exports (order-preserving), relocations, and
+    // Unexplored items covering every mapped byte — all in ONE user
+    // transaction (one undo step). Image patch history is baked into the
+    // stored segment bytes; byte_patches starts empty.
+    Result<void> importFromImage(const BinaryImage& img);
+    // Rebuilds a BinaryImage: segments carry pristine bytes with all
+    // byte_patches applied, plus sections/symbols/imports/exports/
+    // relocations/entryPoints/arch/base restored. sha256() of the result
+    // matches the imported image when no patches were recorded.
+    Result<BinaryImage> toImage();
+
+    // Best-effort importer for legacy .dcproj ProjectData (project.cpp).
+    // Maps symbolNames -> User-priority symbols (+ function renames),
+    // per-function type/struct/regName/frameSlot/sourceLoc/lineMark data ->
+    // functions.proto serialized blob, elfFingerprint -> meta. Gaps:
+    // externalRenames have no address key in this schema and are dropped;
+    // scalar object typing is re-derived, not stored.
+    Result<void> importProject(const ProjectData& project);
+
+private:
+    sqlite3* db_ = nullptr;
+    std::string path_;
+    bool inUserTx_ = false;
+    bool implicitTx_ = false;   // current tx was auto-started by a mutator
+    bool replaying_ = false;    // inside undo/redo delta replay (no logging)
+    uint64_t txId_ = 0;
+    uint64_t undoSeq_ = 0;
+
+    // -- sqlite helpers (db.cpp) --
+    Result<void> exec(const std::string& sql);
+    // prepare + step once; binds via the supplied functor is overkill —
+    // mutators use explicit Stmt objects below.
+    struct Stmt;
+    Result<Stmt> prepare(const std::string& sql);
+    std::string lastError() const;
+
+    // -- transaction plumbing --
+    Result<void> beginTxInternal(const std::string& name, bool implicit);
+    // Runs `fn` inside an auto user-tx when none is active; commits on
+    // success, rolls back on failure. fn must return a dc::Result<T>;
+    // withTx returns that same Result<T>.
+    template <typename F>
+    std::invoke_result_t<F> withTx(const char* autoName, F&& fn);
+
+    // -- undo logging --
+    // Captures old/new row JSON around `write` and appends the inferred
+    // delta (insert/update/delete). No-op logging while replaying_.
+    // `rowid` is the sqlite rowid of the affected row.
+    Result<void> loggedWrite(const char* table, int64_t rowid,
+                             const std::function<Result<void>()>& write);
+    void logDelta(int64_t txId, uint64_t seq, const char* table,
+                  const char* op, int64_t rowid,
+                  const std::optional<std::string>& oldJson,
+                  const std::optional<std::string>& newJson);
+    Result<std::optional<std::string>> rowJson(const char* table,
+                                               int64_t rowid);
+    // Generic delta application used by undo()/redo().
+    Result<void> applyDelta(const std::string& table, int64_t rowid,
+                            const std::string& op,
+                            const std::optional<std::string>& oldJson,
+                            const std::optional<std::string>& newJson,
+                            bool forward);
+
+    // -- row (de)serialization for undo deltas --
+    static std::string rowToJson(sqlite3_stmt* stmt);
+    Result<void> applyJsonRow(const char* table, int64_t rowid,
+                              const std::string& json, bool insert);
+
+    // -- primitive row access (db.cpp) --
+    // Bookkeeping meta write WITHOUT undo logging (open/beginTx only).
+    Result<void> setMetaRaw(const std::string& key,
+                            const std::string& value);
+    // Next replayable transaction for undo (+1: newest 'done') or
+    // redo (-1: oldest 'undone'); nullopt when the side is empty.
+    Result<std::optional<std::pair<int64_t, std::string>>>
+    nextTxImpl(int dir);
+    // Shared xref query: whereClause must bind ?1 to the address.
+    Result<std::vector<Xref>> xrefsQuery(const char* whereClause, Addr addr);
+};
+
+}  // namespace dc
