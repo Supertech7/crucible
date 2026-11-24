@@ -268,12 +268,13 @@ std::optional<BitInsert> matchBitInsert(const ExprPtr& e, const ExprPtr& addr,
 // struct field of the given access width. Returns false when the base has
 // no struct or no field sits at that offset with that width.
 bool structFieldAt(const StructMap& structs, const ExprPtr& addr,
-                   uint32_t width, uint32_t& baseOut, int64_t& offOut) {
+                   uint32_t width, uint32_t& baseOut, int64_t& offOut,
+                   const ArchInfo& arch) {
     if (!addr) return false;
     uint32_t base = 0;
     bool baseSet = false;
     int64_t off = 0;
-    if (!constOffsetAddr(addr, base, baseSet, off) || !baseSet || off < 0)
+    if (!constOffsetAddr(addr, base, baseSet, off, 0, arch) || !baseSet || off < 0)
         return false;
     const auto it = structs.find(base);
     if (it == structs.end()) return false;
@@ -302,17 +303,18 @@ bool structFieldAt(const StructMap& structs, const ExprPtr& addr,
 // the access width is not a plain integer width.
 bool frameContainerKey(const StructMap& structs, const FrameSlots* slots,
                        const ExprPtr& addr, uint32_t width,
-                       uint32_t& regOut, int64_t& deltaOut) {
+                       uint32_t& regOut, int64_t& deltaOut,
+                       const ArchInfo& arch) {
     if (!addr || (width != 1 && width != 2 && width != 4)) return false;
     uint32_t base = 0;
     bool baseSet = false;
     int64_t off = 0;
-    if (!constOffsetAddr(addr, base, baseSet, off) || !baseSet ||
+    if (!constOffsetAddr(addr, base, baseSet, off, 0, arch) || !baseSet ||
         off < -4096 || off > 4096)
         return false;
     const auto it = structs.find(base);
     if (it != structs.end() && !it->second.isFrame) return false;
-    if (slots && base == rv::S0) {
+    if (slots && base == arch.conv.framePointer) {
         for (const FrameSlot& s : *slots) {
             // DWARF aggregate locals name their members through
             // frameSlotBitfieldName; synthesized groups must not compete
@@ -351,7 +353,8 @@ bool noteExtractSign(BitRangeAcc& acc, bool signExt) {
 
 void scanBitfieldExpr(const ExprPtr& e, StructMap& structs,
                       BitfieldScan& scan, const BitTempLookup* temps,
-                      const FrameSlots* slots, int depth) {
+                      const FrameSlots* slots, int depth,
+                      const ArchInfo& arch) {
     if (!e || depth > 24) return;
     if (e->kind == Expr::Kind::Bin) {
         if (auto ex = matchBitExtract(e, temps)) {
@@ -359,11 +362,11 @@ void scanBitfieldExpr(const ExprPtr& e, StructMap& structs,
             int64_t off = 0;
             bool hit = false, frame = false;
             if (structFieldAt(structs, ex->load->lhs, ex->load->width,
-                              base, off)) {
+                              base, off, arch)) {
                 hit = true;
             } else if (!ex->load->fpSize &&
                        frameContainerKey(structs, slots, ex->load->lhs,
-                                         ex->load->width, base, off)) {
+                                         ex->load->width, base, off, arch)) {
                 hit = true;
                 frame = true;
             }
@@ -381,37 +384,37 @@ void scanBitfieldExpr(const ExprPtr& e, StructMap& structs,
                 // The container load is consumed; only its address may
                 // hide further accesses.
                 scanBitfieldExpr(ex->load->lhs, structs, scan, temps,
-                                 slots, depth + 1);
+                                 slots, depth + 1, arch);
                 return;
             }
         }
-        scanBitfieldExpr(e->lhs, structs, scan, temps, slots, depth + 1);
-        scanBitfieldExpr(e->rhs, structs, scan, temps, slots, depth + 1);
+        scanBitfieldExpr(e->lhs, structs, scan, temps, slots, depth + 1, arch);
+        scanBitfieldExpr(e->rhs, structs, scan, temps, slots, depth + 1, arch);
         return;
     }
     if (e->kind == Expr::Kind::Un) {
-        scanBitfieldExpr(e->lhs, structs, scan, temps, slots, depth + 1);
+        scanBitfieldExpr(e->lhs, structs, scan, temps, slots, depth + 1, arch);
         return;
     }
     if (e->kind == Expr::Kind::Select || e->kind == Expr::Kind::Fma) {
-        scanBitfieldExpr(e->lhs, structs, scan, temps, slots, depth + 1);
-        scanBitfieldExpr(e->rhs, structs, scan, temps, slots, depth + 1);
-        scanBitfieldExpr(e->selElse, structs, scan, temps, slots, depth + 1);
+        scanBitfieldExpr(e->lhs, structs, scan, temps, slots, depth + 1, arch);
+        scanBitfieldExpr(e->rhs, structs, scan, temps, slots, depth + 1, arch);
+        scanBitfieldExpr(e->selElse, structs, scan, temps, slots, depth + 1, arch);
         return;
     }
     if (e->kind == Expr::Kind::Load) {
         uint32_t base = 0;
         int64_t off = 0;
-        if (structFieldAt(structs, e->lhs, e->width, base, off)) {
+        if (structFieldAt(structs, e->lhs, e->width, base, off, arch)) {
             scan.byBase[base][off].plain = true;
         } else if (!e->fpSize &&
                    frameContainerKey(structs, slots, e->lhs, e->width,
-                                     base, off)) {
+                                     base, off, arch)) {
             auto& oi = scan.byBase[base][off];
             noteFrameWidth(oi, e->width);
             oi.plain = true;
         }
-        scanBitfieldExpr(e->lhs, structs, scan, temps, slots, depth + 1);
+        scanBitfieldExpr(e->lhs, structs, scan, temps, slots, depth + 1, arch);
         return;
     }
 }
@@ -419,7 +422,7 @@ void scanBitfieldExpr(const ExprPtr& e, StructMap& structs,
 
 void scanBitfieldStmt(const Stmt& stmt, StructMap& structs,
                       BitfieldScan& scan, const BitTempLookup* temps,
-                      const FrameSlots* slots) {
+                      const FrameSlots* slots, const ArchInfo& arch) {
     switch (stmt.kind) {
         case StmtKind::Assign: {
             // The defining load of a qualified load temp is the split-temp
@@ -433,13 +436,13 @@ void scanBitfieldStmt(const Stmt& stmt, StructMap& structs,
                     int64_t off = 0;
                     bool hit = false, frame = false;
                     if (structFieldAt(structs, stmt.value->lhs,
-                                      stmt.value->width, base, off)) {
+                                      stmt.value->width, base, off, arch)) {
                         hit = true;
                     } else if (!stmt.value->fpSize &&
                                frameContainerKey(structs, slots,
                                                  stmt.value->lhs,
                                                  stmt.value->width,
-                                                 base, off)) {
+                                                 base, off, arch)) {
                         hit = true;
                         frame = true;
                     }
@@ -449,12 +452,12 @@ void scanBitfieldStmt(const Stmt& stmt, StructMap& structs,
                             noteFrameWidth(oi, stmt.value->width);
                         oi.tempDef = true;
                         scanBitfieldExpr(stmt.value->lhs, structs, scan,
-                                         temps, slots);
+                                         temps, slots, 0, arch);
                         break;
                     }
                 }
             }
-            scanBitfieldExpr(stmt.value, structs, scan, temps, slots);
+            scanBitfieldExpr(stmt.value, structs, scan, temps, slots, 0, arch);
             break;
         }
         case StmtKind::Store: {
@@ -469,13 +472,13 @@ void scanBitfieldStmt(const Stmt& stmt, StructMap& structs,
                     int64_t off = 0;
                     bool hit = false, frame = false;
                     if (structFieldAt(structs, ins->load->lhs,
-                                      ins->load->width, base, off)) {
+                                      ins->load->width, base, off, arch)) {
                         hit = true;
                     } else if (!ins->load->fpSize &&
                                frameContainerKey(structs, slots,
                                                  ins->load->lhs,
                                                  ins->load->width,
-                                                 base, off)) {
+                                                 base, off, arch)) {
                         hit = true;
                         frame = true;
                     }
@@ -491,9 +494,9 @@ void scanBitfieldStmt(const Stmt& stmt, StructMap& structs,
                         else
                             oi.bad = true;
                         scanBitfieldExpr(ins->value, structs, scan, temps,
-                                         slots);
+                                         slots, 0, arch);
                         scanBitfieldExpr(ins->load->lhs, structs, scan,
-                                         temps, slots);
+                                         temps, slots, 0, arch);
                         consumed = true;
                     }
                 }
@@ -502,24 +505,24 @@ void scanBitfieldStmt(const Stmt& stmt, StructMap& structs,
                 uint32_t base = 0;
                 int64_t off = 0;
                 if (structFieldAt(structs, stmt.addr, stmt.width, base,
-                                  off)) {
+                                  off, arch)) {
                     scan.byBase[base][off].plain = true;
                 } else if (!stmt.fpSize &&
                            frameContainerKey(structs, slots, stmt.addr,
-                                             stmt.width, base, off)) {
+                                             stmt.width, base, off, arch)) {
                     auto& oi = scan.byBase[base][off];
                     noteFrameWidth(oi, stmt.width);
                     oi.plain = true;
                 }
-                scanBitfieldExpr(stmt.addr, structs, scan, temps, slots);
-                scanBitfieldExpr(stmt.value, structs, scan, temps, slots);
+                scanBitfieldExpr(stmt.addr, structs, scan, temps, slots, 0, arch);
+                scanBitfieldExpr(stmt.value, structs, scan, temps, slots, 0, arch);
             }
             break;
         }
         case StmtKind::Call:
-            scanBitfieldExpr(stmt.callee, structs, scan, temps, slots);
+            scanBitfieldExpr(stmt.callee, structs, scan, temps, slots, 0, arch);
             for (const auto& a : stmt.args)
-                scanBitfieldExpr(a, structs, scan, temps, slots);
+                scanBitfieldExpr(a, structs, scan, temps, slots, 0, arch);
             break;
         case StmtKind::Syscall:
             break;
@@ -684,7 +687,7 @@ bool stmtExposesTemp(const Stmt& stmt, uint32_t reg,
 // map (for the scan) and inside the StructDef of the base their load
 // targets (for the emitter).
 LoadTempMap collectLoadTemps(const Function& fn, StructMap& structs,
-                             const FrameSlots* slots) {
+                             const FrameSlots* slots, const ArchInfo& arch) {
     LoadTempMap temps;
     // Pass 1: definition counts (collectStmtDefs models Assign dst plus
     // call/syscall register clobbers) and the single Assign-of-Load shape.
@@ -694,8 +697,8 @@ LoadTempMap collectLoadTemps(const Function& fn, StructMap& structs,
         const auto& blk = fn.blocks[b];
         for (size_t i = 0; i < blk.stmts.size(); ++i) {
             const Stmt& s = blk.stmts[i];
-            if (s.kind == StmtKind::Assign && s.dst != rv::X0 &&
-                s.dst != rv::SP && !rv::isFpReg(s.dst) && s.value &&
+            if (s.kind == StmtKind::Assign && s.dst != arch.conv.zeroReg &&
+                s.dst != arch.conv.stackPointer && !arch.regs.isFp(s.dst) && s.value &&
                 s.value->kind == Expr::Kind::Load && !s.value->fpSize &&
                 s.value->width >= 1 && s.value->width <= 4) {
                 loadDef.emplace(s.dst, std::make_pair(
@@ -747,13 +750,13 @@ LoadTempMap collectLoadTemps(const Function& fn, StructMap& structs,
         uint32_t base = 0;
         int64_t off = 0;
         StructDef* target = nullptr;
-        if (structFieldAt(structs, load->lhs, load->width, base, off)) {
+        if (structFieldAt(structs, load->lhs, load->width, base, off, arch)) {
             target = &structs[base];
         } else {
             uint32_t fb = 0;
             int64_t fd = 0;
             if (!frameContainerKey(structs, slots, load->lhs, load->width,
-                                   fb, fd))
+                                   fb, fd, arch))
                 continue;
             StructDef& fsd = structs[fb];
             fsd.isFrame = true;
@@ -832,19 +835,19 @@ bool isSignedIntCtype(const std::string& t) {
 
 
 void recoverBitfields(const Function& fn, StructMap& structs,
-                      const FrameSlots* slots) {
-    const LoadTempMap temps = collectLoadTemps(fn, structs, slots);
+                      const FrameSlots* slots, const ArchInfo& arch) {
+    const LoadTempMap temps = collectLoadTemps(fn, structs, slots, arch);
     const BitTempLookup tlookup{&temps, nullptr};
     BitfieldScan scan;
     for (const auto& b : fn.blocks) {
         for (const auto& s : b.stmts)
-            scanBitfieldStmt(s, structs, scan, &tlookup, slots);
+            scanBitfieldStmt(s, structs, scan, &tlookup, slots, arch);
         const Terminator& t = b.term;
         for (const ExprPtr& e :
              {t.cond, t.targetExpr, t.retVal, t.switchIndex})
-            scanBitfieldExpr(e, structs, scan, &tlookup, slots);
+            scanBitfieldExpr(e, structs, scan, &tlookup, slots, 0, arch);
         for (const auto& a : t.tailArgs)
-            scanBitfieldExpr(a, structs, scan, &tlookup, slots);
+            scanBitfieldExpr(a, structs, scan, &tlookup, slots, 0, arch);
     }
     if (scan.byBase.empty()) return;
     for (auto& [reg, sd] : structs) {

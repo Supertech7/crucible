@@ -32,7 +32,8 @@ namespace dc {
 namespace detail {
 
 std::string hexDigits(Addr value);
-std::string nameOfReg(uint32_t reg, const RegNames* names);
+std::string nameOfReg(uint32_t reg, const RegNames* names,
+                      const ArchInfo& arch = rv32Arch());
 uint32_t csrIndex(const ExprPtr& e);
 std::string csrLvalue(uint32_t csr);
 void collectExprCsr(const ExprPtr& e, std::set<uint32_t>& out);
@@ -67,13 +68,15 @@ using TypeMap = std::unordered_map<uint32_t, std::string>;
 inline const char* kPtrType = "int32_t *";
 inline const char* kBytePtrType = "uint8_t *";
 inline const char* kShortPtrType = "uint16_t *";
-std::string typeName(const TypeMap* types, uint32_t reg);
+std::string typeName(const TypeMap* types, uint32_t reg,
+                     const ArchInfo& arch = rv32Arch());
 bool isPtrType(const std::string& t);
 int ptrElemSize(const std::string& t);
 
 // Unsigned pointee scalar name for a pointer type (drives `*p` rendering).
 const char* ptrPointee(const std::string& t);
-std::string exprPtrType(const ExprPtr& e, const TypeMap* types, int depth = 0);
+std::string exprPtrType(const ExprPtr& e, const TypeMap* types, int depth = 0,
+                        const ArchInfo& arch = rv32Arch());
 std::string stringLiteralTextImpl(const ElfFile& elf, int64_t addr);
 std::string scalarType(const std::string& t);
 
@@ -85,7 +88,8 @@ std::string fpForwardRetType(const Function& fn, const ElfFile& elf,
                              CalleeTypes& ct);
 std::string returnTypeName(const Function& fn, const TypeMap* types,
                            bool returnsValue, const ElfFile* elf = nullptr,
-                           bool fpReturn = false, CalleeTypes* ct = nullptr);
+                           bool fpReturn = false, CalleeTypes* ct = nullptr,
+                           const ArchInfo& arch = rv32Arch());
 
 // Callee signature data recovered by running the full pipeline on the callee
 // once and caching the result per target address. The same info feeds
@@ -114,6 +118,9 @@ struct CalleeTypes {
     std::unordered_set<Addr> active;
 
     const Info* info(const ElfFile& elf, Addr addr);
+    // Architecture descriptor for ABI queries inside info(); nullptr
+    // resolves rv32Arch(). Set by emitters that carry an injected arch.
+    const ArchInfo* arch = nullptr;
 
     const std::vector<std::string>* get(const ElfFile& elf, Addr addr) {
         return &info(elf, addr)->params;
@@ -136,7 +143,8 @@ void speculativeSplitRegVersions(
     Function& fn, const ElfFile& elf,
     const std::unordered_map<Addr, std::string>* callReturns,
     const std::unordered_map<Addr,
-        std::unordered_map<uint32_t, std::string>>* callParams);
+        std::unordered_map<uint32_t, std::string>>* callParams,
+    const ArchInfo& arch = rv32Arch());
 // CalleeTypes::info is defined in emit_recover.cpp; the member is declared
 // inside the CalleeTypes class above (out-of-class redeclaration is ill-formed).
 int precedenceOf(BinOp op);
@@ -258,7 +266,8 @@ bool isFrameSlotPseudoReg(uint32_t r);
 // Defined below with the other aggregate helpers; forward-declared so the
 // bitfield matchers can resolve field accesses.
 bool constOffsetAddr(const ExprPtr& e, uint32_t& base, bool& baseSet,
-                     int64_t& off, int depth = 0);
+                     int64_t& off, int depth = 0,
+                     const ArchInfo& arch = rv32Arch());
 bool lowOnesMask(uint32_t m, int& kOut);
 std::optional<std::pair<ExprPtr, uint32_t>> andImmParts(const ExprPtr& e);
 
@@ -298,10 +307,12 @@ std::optional<BitInsert> matchBitInsert(const ExprPtr& e, const ExprPtr& addr,
                                         const BitTempLookup* temps =
                                             nullptr);
 bool structFieldAt(const StructMap& structs, const ExprPtr& addr,
-                   uint32_t width, uint32_t& baseOut, int64_t& offOut);
+                   uint32_t width, uint32_t& baseOut, int64_t& offOut,
+                   const ArchInfo& arch = rv32Arch());
 bool frameContainerKey(const StructMap& structs, const FrameSlots* slots,
                        const ExprPtr& addr, uint32_t width,
-                       uint32_t& regOut, int64_t& deltaOut);
+                       uint32_t& regOut, int64_t& deltaOut,
+                       const ArchInfo& arch = rv32Arch());
 
 // Accumulated evidence for one observed bit range [lo, hi]: whether an
 // insert idiom writes it, and which extension behavior extracts proved
@@ -335,10 +346,12 @@ void noteFrameWidth(BitfieldScan::OffInfo& oi, uint32_t width);
 bool noteExtractSign(BitRangeAcc& acc, bool signExt);
 void scanBitfieldExpr(const ExprPtr& e, StructMap& structs,
                       BitfieldScan& scan, const BitTempLookup* temps,
-                      const FrameSlots* slots, int depth = 0);
+                      const FrameSlots* slots, int depth = 0,
+                      const ArchInfo& arch = rv32Arch());
 void scanBitfieldStmt(const Stmt& stmt, StructMap& structs,
                       BitfieldScan& scan, const BitTempLookup* temps,
-                      const FrameSlots* slots);
+                      const FrameSlots* slots,
+                      const ArchInfo& arch = rv32Arch());
 bool bitMemBarrier(const Stmt& stmt);
 void collectRegUsePos(const ExprPtr& e, int block, int stmt, uint32_t reg,
                       std::vector<std::pair<int, int>>& out, int depth = 0);
@@ -351,7 +364,8 @@ bool exprExposesTemp(const ExprPtr& e, uint32_t reg,
 bool stmtExposesTemp(const Stmt& stmt, uint32_t reg,
                      const BitTempLookup& lookup);
 LoadTempMap collectLoadTemps(const Function& fn, StructMap& structs,
-                             const FrameSlots* slots);
+                             const FrameSlots* slots,
+                             const ArchInfo& arch = rv32Arch());
 std::string unsignedContainerCtype(int widthBytes);
 std::string signedContainerCtype(int widthBytes);
 bool isSignedIntCtype(const std::string& t);
@@ -361,11 +375,13 @@ bool isSignedIntCtype(const std::string& t);
 // members. Runs on the final IR inside emitFunction, after recoverStructs.
 void buildFrameBitfieldGroups(BitfieldScan& scan, StructMap& structs);
 void recoverBitfields(const Function& fn, StructMap& structs,
-                      const FrameSlots* slots);
+                      const FrameSlots* slots,
+                      const ArchInfo& arch = rv32Arch());
 void buildFrameBitfieldGroups(BitfieldScan& scan, StructMap& structs);
 int frameFieldSize(const std::string& t);
 bool constOffsetAddr(const ExprPtr& e, uint32_t& base, bool& baseSet,
-                     int64_t& off, int depth);
+                     int64_t& off, int depth,
+                     const ArchInfo& arch);
 
 // Per-offset access record: a field is only emitted when every access at
 // that offset agrees on width (and sign for loads).
@@ -377,12 +393,16 @@ struct OffsetAccess {
 using OffsetMap = std::map<int64_t, OffsetAccess>;
 using AccessTable = std::unordered_map<uint32_t, OffsetMap>;
 void noteConstAccess(const ExprPtr& addr, AccessTable& acc, bool isStore,
-                     uint32_t storeWidth = 0);
-void collectExprAccesses(const ExprPtr& e, AccessTable& acc, int depth = 0);
-void collectStmtAccesses(const Stmt& stmt, AccessTable& acc);
+                     uint32_t storeWidth = 0,
+                     const ArchInfo& arch = rv32Arch());
+void collectExprAccesses(const ExprPtr& e, AccessTable& acc, int depth = 0,
+                         const ArchInfo& arch = rv32Arch());
+void collectStmtAccesses(const Stmt& stmt, AccessTable& acc,
+                         const ArchInfo& arch = rv32Arch());
 StructMap recoverStructs(const Function& fn, const TypeMap* types,
                         const std::unordered_map<uint32_t, StructOverride>* ov =
-                            nullptr);
+                            nullptr,
+                        const ArchInfo& arch = rv32Arch());
 std::string fpImmText(int64_t bits, uint32_t width);
 std::string fpCvtToIntText(const std::string& arg, bool isUnsigned);
 
@@ -392,11 +412,12 @@ public:
                          const StructMap* structs = nullptr,
                          const ScalarObjectMap* scalarObjs = nullptr,
                          const RegNames* names = nullptr,
-                         const FrameSlots* slots = nullptr)
+                         const FrameSlots* slots = nullptr,
+                         const ArchInfo& arch = rv32Arch())
         : types_(types), elf_(elf), structs_(structs), scalarObjs_(scalarObjs),
-          names_(names), slots_(slots) {}
+          names_(names), slots_(slots), arch_(arch) {}
 
-    std::string regText(uint32_t reg) const { return nameOfReg(reg, names_); }
+    std::string regText(uint32_t reg) const { return nameOfReg(reg, names_, arch_); }
 
     // The scalar-object entry for an absolute access address, when the
     // access width matches the object's uniform access width.
@@ -416,12 +437,12 @@ public:
         int64_t fb = 0;
         bool match = false;
         if (addr->binOp == BinOp::Sub && addr->lhs && addr->rhs &&
-            addr->lhs->kind == Expr::Kind::Reg && addr->lhs->reg == rv::S0 &&
+            addr->lhs->kind == Expr::Kind::Reg && addr->lhs->reg == arch_.conv.framePointer &&
             addr->rhs->kind == Expr::Kind::Imm) {
             fb = -addr->rhs->imm;
             match = true;
         } else if (addr->binOp == BinOp::Add && addr->lhs && addr->rhs &&
-                   addr->lhs->kind == Expr::Kind::Reg && addr->lhs->reg == rv::S0 &&
+                   addr->lhs->kind == Expr::Kind::Reg && addr->lhs->reg == arch_.conv.framePointer &&
                    addr->rhs->kind == Expr::Kind::Imm) {
             fb = addr->rhs->imm;
             match = true;
@@ -447,12 +468,12 @@ public:
         int64_t fb = 0;
         bool match = false;
         if (addr->binOp == BinOp::Sub && addr->lhs && addr->rhs &&
-            addr->lhs->kind == Expr::Kind::Reg && addr->lhs->reg == rv::S0 &&
+            addr->lhs->kind == Expr::Kind::Reg && addr->lhs->reg == arch_.conv.framePointer &&
             addr->rhs->kind == Expr::Kind::Imm) {
             fb = -addr->rhs->imm;
             match = true;
         } else if (addr->binOp == BinOp::Add && addr->lhs && addr->rhs &&
-                   addr->lhs->kind == Expr::Kind::Reg && addr->lhs->reg == rv::S0 &&
+                   addr->lhs->kind == Expr::Kind::Reg && addr->lhs->reg == arch_.conv.framePointer &&
                    addr->rhs->kind == Expr::Kind::Imm) {
             fb = addr->rhs->imm;
             match = true;
@@ -484,12 +505,12 @@ public:
         int64_t fb = 0;
         bool match = false;
         if (addr->binOp == BinOp::Sub && addr->lhs && addr->rhs &&
-            addr->lhs->kind == Expr::Kind::Reg && addr->lhs->reg == rv::S0 &&
+            addr->lhs->kind == Expr::Kind::Reg && addr->lhs->reg == arch_.conv.framePointer &&
             addr->rhs->kind == Expr::Kind::Imm) {
             fb = -addr->rhs->imm;
             match = true;
         } else if (addr->binOp == BinOp::Add && addr->lhs && addr->rhs &&
-                   addr->lhs->kind == Expr::Kind::Reg && addr->lhs->reg == rv::S0 &&
+                   addr->lhs->kind == Expr::Kind::Reg && addr->lhs->reg == arch_.conv.framePointer &&
                    addr->rhs->kind == Expr::Kind::Imm) {
             fb = addr->rhs->imm;
             match = true;
@@ -532,12 +553,12 @@ public:
         int64_t fb = 0;
         bool match = false;
         if (e->binOp == BinOp::Sub && e->lhs && e->rhs &&
-            e->lhs->kind == Expr::Kind::Reg && e->lhs->reg == rv::S0 &&
+            e->lhs->kind == Expr::Kind::Reg && e->lhs->reg == arch_.conv.framePointer &&
             e->rhs->kind == Expr::Kind::Imm) {
             fb = -e->rhs->imm;
             match = true;
         } else if (e->binOp == BinOp::Add && e->lhs && e->rhs &&
-                   e->lhs->kind == Expr::Kind::Reg && e->lhs->reg == rv::S0 &&
+                   e->lhs->kind == Expr::Kind::Reg && e->lhs->reg == arch_.conv.framePointer &&
                    e->rhs->kind == Expr::Kind::Imm) {
             fb = e->rhs->imm;
             match = true;
@@ -588,7 +609,7 @@ public:
                 if (text.empty()) text = immText(expr->imm);
                 break;
             case Expr::Kind::Reg:
-                text = expr->reg == rv::X0 ? "0" : regText(expr->reg);
+                text = expr->reg == arch_.conv.zeroReg ? "0" : regText(expr->reg);
                 break;
             case Expr::Kind::Ssa:
                 text = "v" + std::to_string(expr->ssa);
@@ -675,9 +696,9 @@ public:
                 // A whole-address load through a pointer-typed register drops
                 // the intptr_t cast and reads as a normal dereference.
                 if (expr->lhs && expr->lhs->kind == Expr::Kind::Reg &&
-                    isPtrType(typeName(types_, expr->lhs->reg))) {
+                    isPtrType(typeName(types_, expr->lhs->reg, arch_))) {
                     const std::string addr = regText(expr->lhs->reg);
-                    const std::string bt = typeName(types_, expr->lhs->reg);
+                    const std::string bt = typeName(types_, expr->lhs->reg, arch_);
                     text = lt == ptrPointee(bt) ? "*" + addr
                                                 : "*(" + lt + " *)(" + addr + ")";
                 } else if (const std::string id =
@@ -962,7 +983,7 @@ public:
                         // through the Add/Sub/Select chain, and the printed
                         // operand is already pointer-typed so (intptr_t)
                         // recovers the raw address.
-                        const std::string pt = exprPtrType(pexpr, types_);
+                        const std::string pt = exprPtrType(pexpr, types_, 0, arch_);
                         if (ptrElemSize(pt) > 1) {
                             std::string sym = op == BinOp::Sub ? "-" : "+";
                             std::string itext;
@@ -1006,8 +1027,8 @@ public:
                         // yields ptrdiff_t in elements == the machine's byte
                         // count, so the intptr_t casts are redundant. Wider
                         // element types would scale by element size — wrong.
-                        const std::string lt = exprPtrType(expr->lhs, types_);
-                        const std::string rt = exprPtrType(expr->rhs, types_);
+                        const std::string lt = exprPtrType(expr->lhs, types_, 0, arch_);
+                        const std::string rt = exprPtrType(expr->rhs, types_, 0, arch_);
                         if (lt == kBytePtrType && rt == kBytePtrType) {
                             text = print(expr->lhs, p) + " - " +
                                    print(expr->rhs, childPrecedence);
@@ -1081,7 +1102,7 @@ public:
         if (!collectByteAddr(e, base, baseSet, terms, 0, 0) || !baseSet) {
             return "";
         }
-        const std::string bt = typeName(types_, base);
+        const std::string bt = typeName(types_, base, arch_);
         if (!isPtrType(bt)) return "";
         if (bt == kBytePtrType) {
             // Byte pointer: byte offsets are already element offsets, so
@@ -1121,7 +1142,7 @@ public:
         };
         switch (e->kind) {
             case Expr::Kind::Reg:
-                if (e->reg == rv::X0) return false;
+                if (e->reg == arch_.conv.zeroReg) return false;
                 if (!baseSet) {
                     base = e->reg;
                     baseSet = true;
@@ -1133,7 +1154,7 @@ public:
                 // index — it would be a byte offset, not an element count.
                 // A pointer-typed index would print `p[q]` — invalid C.
                 if (elemSize == 1 &&
-                    !isPtrType(typeName(types_, e->reg))) {
+                    !isPtrType(typeName(types_, e->reg, arch_))) {
                     addTerm(Expr::makeReg(e->reg));
                     return true;
                 }
@@ -1197,7 +1218,7 @@ public:
         uint32_t base = 0;
         bool baseSet = false;
         int64_t off = 0;
-        if (!constOffsetAddr(addr, base, baseSet, off) || !baseSet || off < 0)
+        if (!constOffsetAddr(addr, base, baseSet, off, 0, arch_) || !baseSet || off < 0)
             return "";
         const auto it = structs_->find(base);
         if (it == structs_->end()) return "";
@@ -1205,7 +1226,7 @@ public:
         for (const auto& f : sd.fields) {
             if (f.offset != off || f.width != static_cast<int>(width)) continue;
             if (!isStore && f.ctype != loadType(width, signExt)) return "";
-            const std::string bt = typeName(types_, base);
+            const std::string bt = typeName(types_, base, arch_);
             const std::string casted =
                 isPtrType(bt)
                     ? "(struct " + sd.name + " *)(" + regText(base) + ")"
@@ -1232,7 +1253,7 @@ public:
         uint32_t base = 0;
         bool baseSet = false;
         int64_t off = 0;
-        if (!constOffsetAddr(addr, base, baseSet, off) || !baseSet)
+        if (!constOffsetAddr(addr, base, baseSet, off, 0, arch_) || !baseSet)
             return "";
         const auto it = structs_->find(base);
         if (it == structs_->end()) return "";
@@ -1263,7 +1284,7 @@ public:
                                               std::to_string(-sd.frameAnchor);
                     casted = "(struct " + sd.name + " *)(" + baseExpr + ")";
                 } else {
-                    const std::string bt = typeName(types_, base);
+                    const std::string bt = typeName(types_, base, arch_);
                     casted =
                         isPtrType(bt)
                             ? "(struct " + sd.name + " *)(" +
@@ -1366,14 +1387,14 @@ public:
         if (!elemIndexOf(addr, base, baseSet, index, 1, 0, 0) || !baseSet) {
             return "";
         }
-        const int elemSize = ptrElemSize(typeName(types_, base));
+        const int elemSize = ptrElemSize(typeName(types_, base, arch_));
         if (elemSize <= 0 || static_cast<int>(accessWidth) != elemSize) return "";
         const int elemShift = elemSize == 4 ? 2 : elemSize == 2 ? 1 : 0;
         base = 0;
         baseSet = false;
         index.reset();
         if (!elemIndexOf(addr, base, baseSet, index, elemSize, elemShift, 0) ||
-            !baseSet || !isPtrType(typeName(types_, base))) {
+            !baseSet || !isPtrType(typeName(types_, base, arch_))) {
             return "";
         }
         return regText(base) + "[" + print(index ? index : Expr::makeImm(0), 0, false) + "]";
@@ -1478,7 +1499,7 @@ public:
     bool exprPrintsPtr(const ExprPtr& e, int depth = 0) const {
         if (!e || depth > 8) return false;
         if (e->kind == Expr::Kind::Reg)
-            return isPtrType(typeName(types_, e->reg));
+            return isPtrType(typeName(types_, e->reg, arch_));
         if (e->kind != Expr::Kind::Bin) {
             // `cond ? p : q` on two pointer-typed arms prints pointer-typed;
             // mixed ptr/int arms are routed through void* and also print
@@ -1512,6 +1533,7 @@ private:
     const ScalarObjectMap* scalarObjs_ = nullptr;
     const RegNames* names_ = nullptr;
     const FrameSlots* slots_ = nullptr;
+    const ArchInfo& arch_;
 
     // elem=true collects offsets in int32_t elements: every byte offset must
     // be a multiple of 4 and every scale a multiple of 4, otherwise the
@@ -1530,7 +1552,7 @@ private:
         };
         switch (e->kind) {
             case Expr::Kind::Reg:
-                if (e->reg == rv::X0) return true;
+                if (e->reg == arch_.conv.zeroReg) return true;
                 if (baseSet) return false;
                 base = e->reg;
                 baseSet = true;
@@ -1593,7 +1615,7 @@ private:
     // True when expr is a bare register whose recovered type is exactly t.
     bool regIsType(const ExprPtr& expr, const char* t) const {
         return expr && expr->kind == Expr::Kind::Reg &&
-               typeName(types_, expr->reg) == t;
+               typeName(types_, expr->reg, arch_) == t;
     }
 
     // Conservative C-type predicates over the *printed* expression, used to
@@ -1610,7 +1632,7 @@ private:
         if (!e || depth > 16) return false;
         switch (e->kind) {
             case Expr::Kind::Reg:
-                return rv::isFpReg(e->reg);
+                return arch_.regs.isFp(e->reg);
             case Expr::Kind::FImm:
             case Expr::Kind::Fma:
                 return true;
@@ -1645,11 +1667,11 @@ private:
         if (exprFpValued(e)) return false;  // prints float/double, not int
         switch (e->kind) {
             case Expr::Kind::Reg:
-                if (e->reg == rv::X0) return true;  // prints "0"
+                if (e->reg == arch_.conv.zeroReg) return true;  // prints "0"
                 // int8/16 and uint8/16 all promote to int; uint32 and
                 // pointers do not.
-                return typeName(types_, e->reg) != "uint32_t" &&
-                       !isPtrType(typeName(types_, e->reg));
+                return typeName(types_, e->reg, arch_) != "uint32_t" &&
+                       !isPtrType(typeName(types_, e->reg, arch_));
             case Expr::Kind::Imm:
                 // Decimal |v| <= 4095 and hex magnitudes <= INT32_MAX print as
                 // int; INT32_MIN's magnitude is 0x80000000 (unsigned) and
@@ -1690,7 +1712,7 @@ private:
         if (exprFpValued(e)) return false;  // prints float/double, not uint
         switch (e->kind) {
             case Expr::Kind::Reg:
-                return typeName(types_, e->reg) == "uint32_t";
+                return typeName(types_, e->reg, arch_) == "uint32_t";
             case Expr::Kind::Imm:
                 // Only magnitudes above INT32_MAX print as unsigned literals.
                 return e->imm > std::numeric_limits<int32_t>::max() &&
@@ -1767,21 +1789,24 @@ std::string returnStmt(const Terminator& term, bool returnsValue,
                        const ScalarObjectMap* scalarObjs = nullptr,
                        const RegNames* names = nullptr,
                        const FrameSlots* slots = nullptr,
-                       bool fpReturn = false);
+                       bool fpReturn = false,
+                       const ArchInfo& arch = rv32Arch());
 bool callReturnsValue(const ElfFile& elf, CalleeTypes* calleeTypes,
                       const ExprPtr& callee);
 bool returnsViaCall(const BasicBlock& block, const ElfFile& elf,
                     CalleeTypes* calleeTypes);
 bool exprHasLoad(const ExprPtr& e);
 std::string paramList(const Signature& sig, const TypeMap* types = nullptr,
-                      const RegNames* names = nullptr);
+                      const RegNames* names = nullptr,
+                      const ArchInfo& arch = rv32Arch());
 const SigOverride* findOverride(const TypeOverrides* overrides, Addr addr);
 std::string signatureText(const Signature& sig, const TypeMap* types,
                           const SigOverride* o, const std::string& name,
                           const Function* fn = nullptr,
                           const RegNames* names = nullptr,
                           const ElfFile* elf = nullptr,
-                          CalleeTypes* calleeTypes = nullptr);
+                          CalleeTypes* calleeTypes = nullptr,
+                          const ArchInfo& arch = rv32Arch());
 std::string functionNameAt(const ElfFile& elf, Addr addr);
 std::string ptrObjRhs(const std::string& rhs, const std::string& ptrTy);
 bool constAddrOf(const ExprPtr& e, Addr& out, int depth = 0);
@@ -1793,7 +1818,8 @@ std::string callText(const ElfFile& elf, const ExprPtr& callee, int argCount,
                      const StructMap* structs = nullptr,
                      const ScalarObjectMap* scalarObjs = nullptr,
                      const RegNames* names = nullptr,
-                     const FrameSlots* slots = nullptr);
+                     const FrameSlots* slots = nullptr,
+                     const ArchInfo& arch = rv32Arch());
 std::string retCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
                         Addr target, int argCount, int fpArgCount,
                         const TypeMap* types,
@@ -1801,21 +1827,25 @@ std::string retCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
                         const StructMap* structs,
                         const ScalarObjectMap* scalarObjs,
                         const RegNames* names, const FrameSlots* slots,
-                        bool fpReturn = false);
+                        bool fpReturn = false,
+                        const ArchInfo& arch = rv32Arch());
 std::string condCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
                          Addr target, int argCount, int fpArgCount,
                          const TypeMap* types,
                          const StructMap* structs,
                          const ScalarObjectMap* scalarObjs,
                          const RegNames* names, const FrameSlots* slots,
-                         bool fpReturn = false);
+                         bool fpReturn = false,
+                         const ArchInfo& arch = rv32Arch());
 bool voidTailCallNeedsA0(const Function& fn, const ElfFile& elf,
                          CalleeTypes* calleeTypes);
 std::string ptrObjAssignRhs(const ExprPtr& value, const std::string& rhs,
-                            const TypeMap* types, uint32_t dst);
+                            const TypeMap* types, uint32_t dst,
+                            const ArchInfo& arch = rv32Arch());
 std::string ptrArithIntDstRhs(const ExprPtr& value, const std::string& rhs,
                               ExprPrinter& printer, const TypeMap* types,
-                              uint32_t dst);
+                              uint32_t dst,
+                              const ArchInfo& arch = rv32Arch());
 
 // RV32A atomic operation names: architectural mnemonic for comments and
 // the emitted dc_* helper name. Pseudocode only — the helpers implement
@@ -1826,7 +1856,8 @@ std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types 
                      CalleeTypes* calleeTypes = nullptr, const StructMap* structs = nullptr,
                      const ScalarObjectMap* scalarObjs = nullptr,
                      const RegNames* names = nullptr,
-                     const FrameSlots* slots = nullptr);
+                     const FrameSlots* slots = nullptr,
+                     const ArchInfo& arch = rv32Arch());
 
 // Arity of a direct callee, recovered from its own lifted IR. Only the
 // heuristic argument pass runs on the callee (no known-arity override), so
@@ -1838,7 +1869,8 @@ void refineCallArgCounts(Function& fn, const ElfFile& elf,
                          const ArchInfo& arch = rv32Arch());
 std::pair<int, int> knownArities(
     const ElfFile& elf, const ExprPtr& callee, int fbInt, int fbFp,
-    std::unordered_map<Addr, std::pair<int, int>>& cache);
+    std::unordered_map<Addr, std::pair<int, int>>& cache,
+    const ArchInfo& arch = rv32Arch());
 void refineCallArgCounts(Function& fn, const ElfFile& elf,
                          std::unordered_map<Addr, std::pair<int, int>>& cache,
                          const ArchInfo& arch);

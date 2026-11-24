@@ -14,7 +14,8 @@ void speculativeSplitRegVersions(
     Function& fn, const ElfFile& elf,
     const std::unordered_map<Addr, std::string>* callReturns,
     const std::unordered_map<Addr,
-        std::unordered_map<uint32_t, std::string>>* callParams) {
+        std::unordered_map<uint32_t, std::string>>* callParams,
+    const ArchInfo& arch) {
     const auto ptrCount = [](const std::unordered_map<uint32_t, std::string>& types) {
         size_t n = 0;
         for (const auto& kv : types)
@@ -22,33 +23,34 @@ void speculativeSplitRegVersions(
         return n;
     };
     std::unordered_set<uint32_t> blocked;
-    inferRegTypes(fn, callReturns, callParams, &blocked);
+    inferRegTypes(fn, callReturns, callParams, &blocked, arch);
     if (blocked.empty()) return;
-    const auto typesBefore = inferRegTypes(fn, callReturns, callParams);
+    const auto typesBefore = inferRegTypes(fn, callReturns, callParams, nullptr, arch);
     const size_t before = ptrCount(typesBefore);
     Function split = fn;
-    splitRegVersions(split, blocked, analyzeSignature(split).fpReturn);
-    const auto typesAfter = inferRegTypes(split, callReturns, callParams);
+    splitRegVersions(split, blocked, analyzeSignature(split, arch).fpReturn, arch);
+    const auto typesAfter = inferRegTypes(split, callReturns, callParams, nullptr, arch);
     const size_t after = ptrCount(typesAfter);
     bool keep = after > before;
     if (!keep && after == before) {
-        const Signature sig = analyzeSignature(fn);
+        const Signature sig = analyzeSignature(fn, arch);
         const bool retPtrBefore = sig.returnsValue &&
-            returnTypeName(fn, &typesBefore, true, &elf).find('*') !=
+            returnTypeName(fn, &typesBefore, true, &elf, false, nullptr, arch).find('*') !=
                 std::string::npos;
         const bool retPtrAfter = sig.returnsValue &&
-            returnTypeName(split, &typesAfter, true, &elf).find('*') !=
+            returnTypeName(split, &typesAfter, true, &elf, false, nullptr, arch).find('*') !=
                 std::string::npos;
         keep = retPtrBefore && !retPtrAfter;
     }
     if (keep) {
         fn = std::move(split);
-        coalescePseudoRegs(fn, callReturns, callParams);
+        coalescePseudoRegs(fn, callReturns, callParams, arch);
     }
 }
 
 
 const CalleeTypes::Info* CalleeTypes::info(const ElfFile& elf, Addr addr) {
+    const ArchInfo& ai = this->arch ? *this->arch : rv32Arch();
     const auto it = infos.find(addr);
     if (it != infos.end()) return &it->second;
     if (!active.insert(addr).second) {
@@ -59,27 +61,27 @@ const CalleeTypes::Info* CalleeTypes::info(const ElfFile& elf, Addr addr) {
     if (const ElfSymbol* sym = elf.functionAt(addr)) {
         if (sym->value == addr) {
             if (auto fn = buildFunction(elf, *sym)) {
-                resolveIndirectCallTargets(*fn, elf);
-                prepareCalls(*fn, elf);
-                simplifyFunction(*fn);
-                foldConstDataLoads(*fn, elf);
-                recoverFrame(*fn);
+                resolveIndirectCallTargets(*fn, elf, nullptr, ai);
+                prepareCalls(*fn, elf, ai);
+                simplifyFunction(*fn, ai);
+                foldConstDataLoads(*fn, elf, nullptr, ai);
+                recoverFrame(*fn, ai);
                 // Match emitProgram's signature-relevant transforms so the
                 // cached signature agrees with the emitted prototype/body:
                 // CSE and tail-call folding run there before type analysis.
-                eliminateCommonSubexprs(*fn);
-                eliminateCrossBlockCse(*fn);
-                foldTailCallArgs(*fn);
+                eliminateCommonSubexprs(*fn, ai);
+                eliminateCrossBlockCse(*fn, ai);
+                foldTailCallArgs(*fn, ai);
                 // Feed the callee its own interprocedural feedback so types
                 // propagate through multi-hop call chains: this callee's
                 // param types can depend on the param types of ITS callees,
                 // which this same cache resolves recursively.
                 auto callReturns = callReturnsFor(*fn, elf, *this);
                 auto callParams = callArgTypesFor(*fn, elf, *this);
-                speculativeSplitRegVersions(*fn, elf, &callReturns, &callParams);
-                const Signature sig = analyzeSignature(*fn);
+                speculativeSplitRegVersions(*fn, elf, &callReturns, &callParams, ai);
+                const Signature sig = analyzeSignature(*fn, ai);
                 const auto types =
-                    inferRegTypes(*fn, &callReturns, &callParams);
+                    inferRegTypes(*fn, &callReturns, &callParams, nullptr, ai);
                 result.ok = true;
                 result.returnsValue = sig.returnsValue;
                 result.variadic = sig.variadic;
@@ -87,18 +89,18 @@ const CalleeTypes::Info* CalleeTypes::info(const ElfFile& elf, Addr addr) {
                 // a0 — report void so call sites drop the `a0 =` assignment.
                 // A --type/DWARF override applied below still wins.
                 if (!overrides || overrides->find(addr) == overrides->end()) {
-                    if (detectSretReturn(*fn, sig, &types))
+                    if (detectSretReturn(*fn, sig, &types, ai))
                         result.returnsValue = false;
                 }
                 result.retType = result.returnsValue
                                      ? returnTypeName(*fn, &types, true, &elf,
-                                                      sig.fpReturn, this)
+                                                      sig.fpReturn, this, ai)
                                      : std::string("void");
                 for (uint32_t r : sig.params) {
                     const auto t = types.find(r);
                     // FP registers always emit as double regardless of the
                     // scalar lattice (which only models integer types).
-                    const std::string pt = rv::isFpReg(r)
+                    const std::string pt = ai.regs.isFp(r)
                         ? std::string("double")
                         : (t != types.end() ? t->second
                                             : std::string("int32_t"));
@@ -119,7 +121,7 @@ const CalleeTypes::Info* CalleeTypes::info(const ElfFile& elf, Addr addr) {
                 result.regTypes.clear();
                 for (size_t i = 0; i < o.params.size() && i < 8; ++i) {
                     result.params.push_back(o.params[i]);
-                    result.regTypes[rv::A0 + static_cast<uint32_t>(i)] = o.params[i];
+                    result.regTypes[ai.conv.intArgRegAt(i)] = o.params[i];
                 }
                 // An authoritative parameter list replaces inference —
                 // including the variadic marker.

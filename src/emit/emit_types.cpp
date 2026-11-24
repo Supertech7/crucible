@@ -15,12 +15,13 @@ std::string hexDigits(Addr value) {
 
 // Printed name for a register: a DWARF parameter name when one was
 // recovered for this function, else the ABI name.
-std::string nameOfReg(uint32_t reg, const RegNames* names) {
+std::string nameOfReg(uint32_t reg, const RegNames* names,
+                      const ArchInfo& arch) {
     if (names) {
         const auto it = names->find(reg);
         if (it != names->end()) return it->second;
     }
-    return regName(reg);
+    return regName(reg, arch);
 }
 
 
@@ -288,10 +289,11 @@ std::string loadType(uint32_t width, bool signExt) {
 }
 
 
-std::string typeName(const TypeMap* types, uint32_t reg) {
+std::string typeName(const TypeMap* types, uint32_t reg,
+                     const ArchInfo& arch) {
     // FP registers always emit as double: single-precision values are held
     // exactly (float -> double is lossless) and .s ops cast back to float.
-    if (rv::isFpReg(reg)) return "double";
+    if (arch.regs.isFp(reg)) return "double";
     if (types) {
         const auto it = types->find(reg);
         if (it != types->end()) return it->second;
@@ -330,15 +332,16 @@ const char* ptrPointee(const std::string& t) {
 // both arms share one pointer type. "" means the expression prints a
 // non-pointer (or ambiguous) type. Used for return typing and for the
 // intptr_t casts on composite pointer arithmetic.
-std::string exprPtrType(const ExprPtr& e, const TypeMap* types, int depth) {
+std::string exprPtrType(const ExprPtr& e, const TypeMap* types, int depth,
+                        const ArchInfo& arch) {
     if (!e || depth > 8) return "";
     if (e->kind == Expr::Kind::Reg) {
-        const std::string t = typeName(types, e->reg);
+        const std::string t = typeName(types, e->reg, arch);
         return isPtrType(t) ? t : "";
     }
     if (e->kind == Expr::Kind::Select) {
-        const std::string a = exprPtrType(e->rhs, types, depth + 1);
-        const std::string b = exprPtrType(e->selElse, types, depth + 1);
+        const std::string a = exprPtrType(e->rhs, types, depth + 1, arch);
+        const std::string b = exprPtrType(e->selElse, types, depth + 1, arch);
         // `cond ? p : 0` (or an int arm routed through void*) keeps the
         // pointer arm's type — C gives the select that pointer type, so
         // pointer arithmetic on it must use that element size. Two
@@ -347,8 +350,8 @@ std::string exprPtrType(const ExprPtr& e, const TypeMap* types, int depth) {
         return a.empty() ? b : a;
     }
     if (e->kind != Expr::Kind::Bin) return "";
-    const std::string lt = exprPtrType(e->lhs, types, depth + 1);
-    const std::string rt = exprPtrType(e->rhs, types, depth + 1);
+    const std::string lt = exprPtrType(e->lhs, types, depth + 1, arch);
+    const std::string rt = exprPtrType(e->rhs, types, depth + 1, arch);
     const bool lp = !lt.empty(), rp = !rt.empty();
     if (e->binOp == BinOp::Add) return lp != rp ? (lp ? lt : rt) : "";
     if (e->binOp == BinOp::Sub) return lp && !rp ? lt : "";
@@ -418,7 +421,8 @@ std::string scalarType(const std::string& t) { return t; }
 // int32_t there. Mixed return registers collapse conservatively.
 std::string returnTypeName(const Function& fn, const TypeMap* types,
                            bool returnsValue, const ElfFile* elf,
-                           bool fpReturn, CalleeTypes* ct) {
+                           bool fpReturn, CalleeTypes* ct,
+                           const ArchInfo& arch) {
     if (!returnsValue) return "void";
     // FP returns carry the result in fa0 — always a double in this model
     // (single-precision values are held exactly in double; `.s` ops cast
@@ -435,9 +439,9 @@ std::string returnTypeName(const Function& fn, const TypeMap* types,
         if (b.term.kind != TermKind::Return) continue;
         std::string t;
         if (b.term.retVal && b.term.retVal->kind == Expr::Kind::Reg) {
-            t = typeName(types, b.term.retVal->reg);
+            t = typeName(types, b.term.retVal->reg, arch);
         } else {
-            t = typeName(types, rv::A0);
+            t = typeName(types, arch.conv.retReg, arch);
             if (b.term.retVal && isPtrType(t)) t = "int32_t";
             // `return "lit"` yields a pointer even though the folded retVal
             // bypassed a0's register typing entirely. Only when the Imm
@@ -468,14 +472,14 @@ std::string returnTypeName(const Function& fn, const TypeMap* types,
             if (b.term.retVal && b.term.retVal->kind == Expr::Kind::Bin &&
                 (b.term.retVal->binOp == BinOp::Add ||
                  b.term.retVal->binOp == BinOp::Sub)) {
-                const std::string pt = exprPtrType(b.term.retVal, types);
+                const std::string pt = exprPtrType(b.term.retVal, types, 0, arch);
                 t = pt.empty() ? "int32_t" : pt;
             }
             // `return cond ? p : 0` prints pointer-typed — the function
             // must return the pointer type or the bare `return <expr>`
             // is a constraint violation.
             if (b.term.retVal && b.term.retVal->kind == Expr::Kind::Select) {
-                const std::string pt = exprPtrType(b.term.retVal, types);
+                const std::string pt = exprPtrType(b.term.retVal, types, 0, arch);
                 if (!pt.empty()) t = pt;
             }
         }

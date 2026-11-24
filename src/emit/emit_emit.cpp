@@ -198,11 +198,12 @@ public:
                const FrameSlots* slots = nullptr,
                const std::vector<LineMark>* lineMarks = nullptr,
                bool fpReturn = false,
-               const ConstInitPlan* constInit = nullptr)
+               const ConstInitPlan* constInit = nullptr,
+               const ArchInfo& arch = rv32Arch())
         : fn_(fn), elf_(elf), returnsValue_(returnsValue), types_(types),
           calleeTypes_(calleeTypes), structs_(structs), scalarObjs_(scalarObjs),
           names_(names), slots_(slots), lineMarks_(lineMarks),
-          fpReturn_(fpReturn), cip_(constInit) {
+          fpReturn_(fpReturn), cip_(constInit), arch_(arch) {
         const int n = static_cast<int>(fn_.blocks.size());
         virtualExit_ = n;
         for (const auto& b : fn_.blocks) blockAt_[b.start] = b.id;
@@ -470,9 +471,9 @@ public:
             bool typed = L.preHeader >= 0 &&
                          fn_.blocks[L.preHeader].stmts.empty();
             if (typed) {
-                const std::string tn = typeName(types_, regs.front());
+                const std::string tn = typeName(types_, regs.front(), arch_);
                 for (uint32_t r : regs) {
-                    if (typeName(types_, r) != tn) { typed = false; break; }
+                    if (typeName(types_, r, arch_) != tn) { typed = false; break; }
                 }
             }
             for (uint32_t r : regs) {
@@ -505,7 +506,7 @@ public:
                 std::unordered_set<uint32_t> declRegs;
                 bool ok = true;
                 for (const auto& s : pre) {
-                    if (s.kind != StmtKind::Assign || s.dst == rv::X0 ||
+                    if (s.kind != StmtKind::Assign || s.dst == arch_.conv.zeroReg ||
                         !localSet.count(s.dst) || !zeroDrops->count(s.dst) ||
                         plannedHere.count(s.dst) || declRegs.count(s.dst) ||
                         !s.value) {
@@ -519,9 +520,9 @@ public:
                 if (pit != plannedForInits_.end())
                     for (const auto& [r, e] : pit->second) declRegs.insert(r);
 
-                const std::string tn = typeName(types_, decls.front().first);
+                const std::string tn = typeName(types_, decls.front().first, arch_);
                 for (uint32_t r : declRegs) {
-                    if (typeName(types_, r) != tn) { ok = false; break; }
+                    if (typeName(types_, r, arch_) != tn) { ok = false; break; }
                 }
                 if (!ok) continue;
                 // No clause expr may read a clause-declared reg: a later
@@ -615,6 +616,7 @@ private:
     // statements are skipped and store-region payloads (memcpy lines) are
     // emitted at the run's first statement. Null when none were recovered.
     const ConstInitPlan* cip_ = nullptr;
+    const ArchInfo& arch_;
     std::string out_;
     int depth_ = 1;
 
@@ -767,7 +769,7 @@ private:
                 if (cip_->skips(blockId, i)) continue;
             }
             line(stmtText(block.stmts[i], elf_, types_, calleeTypes_, structs_,
-                          scalarObjs_, names_, slots_));
+                          scalarObjs_, names_, slots_, arch_));
         }
     }
 
@@ -824,16 +826,16 @@ private:
         switch (term.kind) {
             case TermKind::Return:
                 if (!returnsViaCall(block, elf_, calleeTypes_))
-                    line(returnStmt(term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_));
+                    line(returnStmt(term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_, arch_));
                 return -1;
             case TermKind::TailCall:
                 line(retCallText(elf_, calleeTypes_, term.target, term.argCount,
                                  term.fpArgCount, types_,
                                  term.tailArgs.empty() ? nullptr : &term.tailArgs,
-                                 structs_, scalarObjs_, names_, slots_, fpReturn_));
+                                 structs_, scalarObjs_, names_, slots_, fpReturn_, arch_));
                 return -1;
             case TermKind::IndirectJump: {
-                ExprPrinter printer(types_, &elf_, structs_, scalarObjs_, names_, slots_);
+                ExprPrinter printer(types_, &elf_, structs_, scalarObjs_, names_, slots_, arch_);
                 if (term.isSwitch) {
                     line("switch (" + printer.print(term.switchIndex, 0) + ") {");
                     depth_++;
@@ -1213,7 +1215,7 @@ private:
                         switch (cb.term.kind) {
                             case TermKind::Return:
                                 if (!returnsViaCall(cb, elf_, calleeTypes_))
-                                    line(returnStmt(cb.term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_));
+                                    line(returnStmt(cb.term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_, arch_));
                                 break;
                             case TermKind::TailCall:
                                 line(retCallText(elf_, calleeTypes_, cb.term.target,
@@ -1222,7 +1224,7 @@ private:
                                                      ? nullptr
                                                      : &cb.term.tailArgs,
                                                  structs_, scalarObjs_, names_,
-                                                 slots_, fpReturn_));
+                                                 slots_, fpReturn_, arch_));
                                 break;
                             case TermKind::Jump:
                                 line("break;");
@@ -1249,7 +1251,7 @@ private:
             case TermKind::Fall: {
                 auto it = blockAt_.find(block.end);
                 if (it == blockAt_.end()) {
-                    line(returnStmt(block.term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_));
+                    line(returnStmt(block.term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_, arch_));
                     return -1;
                 }
                 return advance(it->second, stop);
@@ -1464,10 +1466,12 @@ private:
             if (s.kind == StmtKind::Assign)
                 return condReads.count(s.dst) != 0;
             if (s.kind == StmtKind::Call || s.kind == StmtKind::Syscall) {
-                for (uint32_t r = 0; r < 32; ++r)
-                    if (isCallerSaved(r) && condReads.count(r)) return true;
-                for (uint32_t r = rv::F0; r <= rv::F31; ++r)
-                    if (isCallerSaved(r) && condReads.count(r)) return true;
+                for (uint32_t r = 0; r < arch_.conv.intRegCount; ++r)
+                    if (isCallerSaved(r, arch_) && condReads.count(r))
+                        return true;
+                for (uint32_t r : arch_.regs.fpIds())
+                    if (isCallerSaved(r, arch_) && condReads.count(r))
+                        return true;
             }
             return false;
         };
@@ -1512,7 +1516,7 @@ private:
         consumed_[h] = true;
         blockPos_[h] = out_.size();
         ctx_.push_back({h, L.exit, &L.body});
-        ExprPrinter printer(types_, &elf_, structs_, scalarObjs_, names_, slots_);
+        ExprPrinter printer(types_, &elf_, structs_, scalarObjs_, names_, slots_, arch_);
         line("while (" + printer.print(enterCond, 0) + ") {");
         depth_++;
         emitStmts(h);
@@ -1532,7 +1536,7 @@ private:
 
     int emitCond(int cur, const std::set<int>& stop) {
         const Terminator& term = fn_.blocks[cur].term;
-        ExprPrinter printer(types_, &elf_, structs_, scalarObjs_, names_, slots_);
+        ExprPrinter printer(types_, &elf_, structs_, scalarObjs_, names_, slots_, arch_);
         auto trueIt = blockAt_.find(term.target);
         auto falseIt = blockAt_.find(term.fallthrough);
         int T = trueIt != blockAt_.end() ? trueIt->second : -1;
@@ -1545,24 +1549,24 @@ private:
             line("if (" + cond + ") " +
                  condCallText(elf_, calleeTypes_, term.target, term.argCount,
                               term.fpArgCount, types_, structs_, scalarObjs_,
-                              names_, slots_, fpReturn_));
+                              names_, slots_, fpReturn_, arch_));
             line(retCallText(elf_, calleeTypes_, term.fallthrough,
                              term.argCount, term.fpArgCount, types_, nullptr,
-                             structs_, scalarObjs_, names_, slots_, fpReturn_));
+                             structs_, scalarObjs_, names_, slots_, fpReturn_, arch_));
             return -1;
         }
         if (T == -1) {
             line("if (" + cond + ") " +
                  condCallText(elf_, calleeTypes_, term.target, term.argCount,
                               term.fpArgCount, types_, structs_, scalarObjs_,
-                              names_, slots_, fpReturn_));
+                              names_, slots_, fpReturn_, arch_));
             return advance(F, stop);
         }
         if (F == -1) {
             line("if (" + ncond + ") " +
                  condCallText(elf_, calleeTypes_, term.fallthrough,
                               term.argCount, term.fpArgCount, types_, structs_,
-                              scalarObjs_, names_, slots_, fpReturn_));
+                              scalarObjs_, names_, slots_, fpReturn_, arch_));
             return advance(T, stop);
         }
 
@@ -1707,7 +1711,8 @@ private:
                     if (p != cur && !guardMerged_.count(p)) return nullptr;
                 }
                 // No retVal means the conventional `return a0`.
-                return bb.term.retVal ? bb.term.retVal : Expr::makeReg(rv::A0);
+                return bb.term.retVal ? bb.term.retVal
+                                          : Expr::makeReg(arch_.conv.retReg);
             };
             // An arm can also be a whole region that emits exactly one
             // `return <expr>;` line (e.g. a nested return-diamond). Probe it
@@ -1988,7 +1993,7 @@ private:
         // the cond-true successor, the body runs on cond-false and the
         // printed condition must be negated (same polarity rule as `while`).
         if (T == exit) cond = negateCond(cond);
-        condOut = ExprPrinter{types_, &elf_, structs_, scalarObjs_, names_, slots_}.print(cond, 0);
+        condOut = ExprPrinter{types_, &elf_, structs_, scalarObjs_, names_, slots_, arch_}.print(cond, 0);
         return true;
     }
 
@@ -2010,11 +2015,11 @@ private:
             if (T == L.exit && F != -1 && L.body.count(F)) {
                 clean = true;
                 inside = F;
-                condText = ExprPrinter{types_, &elf_, structs_, scalarObjs_, names_, slots_}.print(negateCond(tidyCond(header.term.cond)), 0);
+                condText = ExprPrinter{types_, &elf_, structs_, scalarObjs_, names_, slots_, arch_}.print(negateCond(tidyCond(header.term.cond)), 0);
             } else if (F == L.exit && T != -1 && L.body.count(T)) {
                 clean = true;
                 inside = T;
-                condText = ExprPrinter{types_, &elf_, structs_, scalarObjs_, names_, slots_}.print(tidyCond(header.term.cond), 0);
+                condText = ExprPrinter{types_, &elf_, structs_, scalarObjs_, names_, slots_, arch_}.print(tidyCond(header.term.cond), 0);
             }
         }
 
@@ -2036,7 +2041,7 @@ private:
             // stmtText also renders `x = x + y` as `x += y`.
             auto assignText = [&](const Stmt& stmt, std::string& out) {
                 if (stmt.kind != StmtKind::Assign) return false;
-                std::string t = stmtText(stmt, elf_, types_, calleeTypes_, structs_, scalarObjs_, names_, slots_);
+                std::string t = stmtText(stmt, elf_, types_, calleeTypes_, structs_, scalarObjs_, names_, slots_, arch_);
                 if (!t.empty() && t.back() == ';') t.pop_back();
                 out += t;
                 return true;
@@ -2053,15 +2058,15 @@ private:
                 for (size_t i = 0; i < pdi->second.size(); ++i) {
                     if (i != 0) initText += ", ";
                     const auto& [dreg, dexpr] = pdi->second[i];
-                    ExprPrinter p{types_, &elf_, structs_, scalarObjs_, names_, slots_};
+                    ExprPrinter p{types_, &elf_, structs_, scalarObjs_, names_, slots_, arch_};
                     std::string rhs = p.print(dexpr, 0);
-                    rhs = ptrObjAssignRhs(dexpr, rhs, types_, dreg);
-                    rhs = ptrArithIntDstRhs(dexpr, rhs, p, types_, dreg);
+                    rhs = ptrObjAssignRhs(dexpr, rhs, types_, dreg, arch_);
+                    rhs = ptrArithIntDstRhs(dexpr, rhs, p, types_, dreg, arch_);
                     // Only the first declarator carries the decl-specifier;
                     // every promoted assign shares the clause's type.
                     if (i == 0)
-                        initText += typeName(types_, dreg) + " ";
-                    initText += nameOfReg(dreg, names_) + " = " + rhs;
+                        initText += typeName(types_, dreg, arch_) + " ";
+                    initText += nameOfReg(dreg, names_, arch_) + " = " + rhs;
                 }
             } else {
                 for (size_t i = 0; i < pre.stmts.size() && initOk; ++i) {
@@ -2087,14 +2092,14 @@ private:
                 for (const auto& [reg, expr] : pit->second) {
                     if (!initText.empty()) initText += ", ";
                     if (typedDecl && firstDecl) {
-                        initText += typeName(types_, reg) + " ";
+                        initText += typeName(types_, reg, arch_) + " ";
                         firstDecl = false;
                     }
-                    ExprPrinter p{types_, &elf_, structs_, scalarObjs_, names_, slots_};
+                    ExprPrinter p{types_, &elf_, structs_, scalarObjs_, names_, slots_, arch_};
                     std::string rhs = p.print(expr, 0);
-                    rhs = ptrObjAssignRhs(expr, rhs, types_, reg);
-                    rhs = ptrArithIntDstRhs(expr, rhs, p, types_, reg);
-                    initText += nameOfReg(reg, names_) + " = " + rhs;
+                    rhs = ptrObjAssignRhs(expr, rhs, types_, reg, arch_);
+                    rhs = ptrArithIntDstRhs(expr, rhs, p, types_, reg, arch_);
+                    initText += nameOfReg(reg, names_, arch_) + " = " + rhs;
                 }
             }
             std::string stepText;
@@ -2227,7 +2232,7 @@ private:
                     emitContLabel(h);
                     depth_--;
                     line("} while (" +
-                         ExprPrinter{types_, &elf_, structs_, scalarObjs_, names_, slots_}.print(cont, 0) + ");");
+                         ExprPrinter{types_, &elf_, structs_, scalarObjs_, names_, slots_, arch_}.print(cont, 0) + ");");
                     ctx_.pop_back();
                     return advance(L.exit, stop);
                 }
@@ -2314,7 +2319,7 @@ private:
                 blockPos_[h] = out_.size();
                 blockPos_[X] = out_.size();
                 ctx_.push_back({h, L.exit, &L.body});
-                ExprPrinter printer{types_, &elf_, structs_, scalarObjs_, names_, slots_};
+                ExprPrinter printer{types_, &elf_, structs_, scalarObjs_, names_, slots_, arch_};
                 line("while (" + printer.print(proceed, 0) + ") {");
                 depth_++;
                 emitSeq(B, innerStopX);
@@ -2365,8 +2370,10 @@ public:
             const FnRegNames* regNames = nullptr,
             const FnFrameSlots* frameSlots = nullptr,
             const FnSourceLocs* sourceLocs = nullptr,
-            const FnLineMarks* lineMarks = nullptr)
-        : fn_(fn), elf_(elf), structure_(structure), scalarObjs_(scalarObjs) {
+            const FnLineMarks* lineMarks = nullptr,
+            const ArchInfo& arch = rv32Arch())
+        : fn_(fn), elf_(elf), structure_(structure), scalarObjs_(scalarObjs),
+          arch_(arch) {
         if (regNames) {
             const auto nit = regNames->find(fn_.address);
             if (nit != regNames->end()) names_ = &nit->second;
@@ -2383,13 +2390,14 @@ public:
             const auto lit = lineMarks->find(fn_.address);
             if (lit != lineMarks->end()) lineMarks_ = &lit->second;
         }
-        prepareCalls(fn_, elf_);
+        prepareCalls(fn_, elf_, arch_);
         for (const auto& block : fn_.blocks) blockAt_[block.start] = block.id;
         // Call-site argument casts must honor the same --type/DWARF
         // overrides the program-wide prototype pass applies, or callers
         // can cast to a different signature than the callee declares.
         calleeTypes_.overrides = typeOverrides;
-        sig_ = analyzeSignature(fn_);
+        calleeTypes_.arch = &arch_;
+        sig_ = analyzeSignature(fn_, arch_);
         override_ = findOverride(typeOverrides, fn_.address);
         // A `void` override flips the whole emission path to the void
         // convention (bare `return;`, void prototype) just like an
@@ -2398,7 +2406,8 @@ public:
         // Void-callee tail calls emit `f(); return a0;` — declare a0 when
         // nothing else does (analyzeSignature can't see callee voidness).
         // FP returns use `return fa0` instead.
-        const uint32_t retReg = sig_.fpReturn ? rv::FA0 : rv::A0;
+        const uint32_t retReg = sig_.fpReturn ? arch_.conv.fpRetReg
+                                              : arch_.conv.retReg;
         if (sig_.returnsValue &&
             std::find(sig_.params.begin(), sig_.params.end(), retReg) ==
                 sig_.params.end() &&
@@ -2420,8 +2429,8 @@ public:
                         break;
                     }
             if (hasEcall) {
-                for (uint32_t i = 0; i < 8; ++i) {
-                    const uint32_t r = rv::A0 + i;
+                for (uint32_t i = 0; i < arch_.conv.intArgRegs.size(); ++i) {
+                    const uint32_t r = arch_.conv.intArgRegAt(i);
                     const bool isParam =
                         std::find(sig_.params.begin(), sig_.params.end(), r) !=
                         sig_.params.end();
@@ -2432,24 +2441,25 @@ public:
                 }
             }
         }
-        types_ = inferRegTypes(fn_, callReturns, callParams);
+        types_ = inferRegTypes(fn_, callReturns, callParams, nullptr, arch_);
         // Authoritative param types (--type / DWARF) also type the ABI
         // registers in the body: the signature already declares them, so
         // dereference forms and p[i] indexing must agree with it.
         if (override_ && override_->hasParams) {
             for (size_t i = 0; i < override_->params.size() && i < 8; ++i)
                 if (!override_->params[i].empty())
-                    types_[rv::A0 + static_cast<uint32_t>(i)] =
+                    types_[arch_.conv.intArgRegAt(static_cast<int>(i))] =
                         override_->params[i];
         }
         // sret: a0 is the hidden struct-return pointer — the function
         // returns void and a0 prints as `sret` unless a DWARF name exists.
         // Skipped under --type/DWARF overrides, which stay authoritative.
         if (!override_ && sig_.returnsValue &&
-            detectSretReturn(fn_, sig_, &types_)) {
+            detectSretReturn(fn_, sig_, &types_, arch_)) {
             sig_.returnsValue = false;
             ownNames_ = names_ ? *names_ : RegNames{};
-            if (!ownNames_.count(rv::A0)) ownNames_[rv::A0] = "sret";
+            if (!ownNames_.count(arch_.conv.intArgRegAt(0)))
+                ownNames_[arch_.conv.intArgRegAt(0)] = "sret";
             names_ = &ownNames_;
         }
         const std::unordered_map<uint32_t, StructOverride>* fnStructs = nullptr;
@@ -2457,8 +2467,8 @@ public:
             const auto sit = structOverrides->find(fn_.address);
             if (sit != structOverrides->end()) fnStructs = &sit->second;
         }
-        structs_ = recoverStructs(fn_, &types_, fnStructs);
-        recoverBitfields(fn_, structs_, slots_);
+        structs_ = recoverStructs(fn_, &types_, fnStructs, arch_);
+        recoverBitfields(fn_, structs_, slots_, arch_);
         recoverFrameStructs();
         computeOrder();
         // Dense-switch enum recovery runs last: prepareCalls above has
@@ -2513,7 +2523,7 @@ public:
                     FrameStructMember m;
                     m.reg = reg;
                     m.off = depths[k] - base;
-                    m.ctype = typeName(&types_, reg);
+                    m.ctype = typeName(&types_, reg, arch_);
                     m.name = "f_" + std::to_string(m.off);
                     memberRegs.insert(reg);
                     frameMemberNames_[reg] = var + "." + m.name;
@@ -2643,7 +2653,7 @@ public:
         const std::unordered_set<uint32_t> locals(sig_.locals.begin(),
                                                   sig_.locals.end());
         ExprPrinter printer{&types_, &elf_, &structs_, scalarObjs_, names_,
-                            slots_};
+                            slots_, arch_};
 
         for (const ConstInitRegion& r : regions) {
             if (r.block < 0 || r.block >= static_cast<int>(fn_.blocks.size()))
@@ -2691,7 +2701,7 @@ public:
                         continue;
                     }
                     if (locals.count(e.dst) && !declInitExprs_.count(e.dst) &&
-                        !isPtrType(typeName(&types_, e.dst))) {
+                        !isPtrType(typeName(&types_, e.dst, arch_))) {
                         localInits.push_back({e.dst, e.value});
                         continue;
                     }
@@ -2720,7 +2730,9 @@ public:
                     // memcpy through s0 would lose.
                     std::unordered_set<uint32_t> bread;
                     collectReads(r.baseExpr, bread);
-                    if (bread.count(rv::SP) || bread.count(rv::S0)) continue;
+                    if (bread.count(arch_.conv.stackPointer) ||
+                        bread.count(arch_.conv.framePointer))
+                        continue;
                     base = printer.print(r.baseExpr, 0);
                     if (base.empty()) continue;
                     base = "(intptr_t)(" + base + ")" +
@@ -2765,7 +2777,7 @@ public:
                    " — bytes past it are not represented in this output */";
         out += "\n";
         out += signatureText(sig_, &types_, override_, sanitizeName(fn_.name),
-                             &fn_, names_, &elf_, &calleeTypes_) + " {\n";
+                             &fn_, names_, &elf_, &calleeTypes_, arch_) + " {\n";
 
         // Recovered aggregates: block-scope packed structs whose explicit
         // byte padding reproduces the machine field offsets exactly.
@@ -2901,25 +2913,25 @@ public:
                                                       &types_, &calleeTypes_,
                                                       &structs_, scalarObjs_, names_, slots_,
                                                       lineMarks_, sig_.fpReturn,
-                                                      &constPlan_);
+                                                      &constPlan_, arch_);
             forInitRegs = structurer->planForInits(declInitExprs_, sig_.locals,
                                                    &zeroDropRegs);
         }
 
         if (!sig_.locals.empty()) {
             static const std::unordered_set<uint32_t> emptyDeclRegs;
-            ExprPrinter printer{&types_, &elf_, &structs_, scalarObjs_, names_, slots_};
+            ExprPrinter printer{&types_, &elf_, &structs_, scalarObjs_, names_, slots_, arch_};
             const auto& forDecls = structure_ ? structurer->forDeclRegs()
                                               : emptyDeclRegs;
             for (uint32_t reg : sig_.locals) {
                 if (forDecls.count(reg)) continue;  // declared in the for clause
                 if (forInitRegs.count(reg) || zeroDropRegs.count(reg)) {
-                    out += "  " + typeName(&types_, reg) + " " + nameOfReg(reg, names_) + ";";
+                    out += "  " + typeName(&types_, reg, arch_) + " " + nameOfReg(reg, names_, arch_) + ";";
                     // Keep the ABI markers on the no-init path too —
                     // patch_reg_inits and reviewers rely on them.
-                    if (reg == rv::SP) out += "  /* stack pointer */";
-                    else if (reg == rv::RA) out += "  /* return address */";
-                    else if (reg == rv::S0) out += "  /* frame pointer */";
+                    if (reg == arch_.conv.stackPointer) out += "  /* stack pointer */";
+                    else if (reg == arch_.conv.linkRegister) out += "  /* return address */";
+                    else if (reg == arch_.conv.framePointer) out += "  /* frame pointer */";
                     out += "\n";
                     continue;
                 }
@@ -2929,13 +2941,13 @@ public:
                 std::string init = "0";
                 if (const auto it = declInitExprs_.find(reg); it != declInitExprs_.end()) {
                     init = printer.print(it->second, 0);
-                    init = ptrObjAssignRhs(it->second, init, &types_, reg);
-                    init = ptrArithIntDstRhs(it->second, init, printer, &types_, reg);
+                    init = ptrObjAssignRhs(it->second, init, &types_, reg, arch_);
+                    init = ptrArithIntDstRhs(it->second, init, printer, &types_, reg, arch_);
                 }
-                out += "  " + typeName(&types_, reg) + " " + nameOfReg(reg, names_) + " = " + init + ";";
-                if (reg == rv::SP) out += "  /* stack pointer */";
-                else if (reg == rv::RA) out += "  /* return address */";
-                else if (reg == rv::S0) out += "  /* frame pointer */";
+                out += "  " + typeName(&types_, reg, arch_) + " " + nameOfReg(reg, names_, arch_) + " = " + init + ";";
+                if (reg == arch_.conv.stackPointer) out += "  /* stack pointer */";
+                else if (reg == arch_.conv.linkRegister) out += "  /* return address */";
+                else if (reg == arch_.conv.framePointer) out += "  /* frame pointer */";
                 out += "\n";
             }
             out += "\n";
@@ -3090,7 +3102,7 @@ public:
                     if (const auto* pl = constPlan_.payload(id, si))
                         for (const std::string& t : *pl) out += "  " + t + "\n";
                     if (constPlan_.skips(id, si)) continue;
-                    if (const std::string st = stmtText(block.stmts[si], elf_, &types_, &calleeTypes_, &structs_, scalarObjs_, names_, slots_);
+                    if (const std::string st = stmtText(block.stmts[si], elf_, &types_, &calleeTypes_, &structs_, scalarObjs_, names_, slots_, arch_);
                         !st.empty())
                         out += "  " + st + "\n";
                     emitted = true;
@@ -3132,6 +3144,7 @@ private:
     Function& fn_;
     const ElfFile& elf_;
     bool structure_;
+    const ArchInfo& arch_;
     Signature sig_;
     const SigOverride* override_ = nullptr;
     TypeMap types_;
@@ -3265,7 +3278,7 @@ private:
     }
 
     std::string termText(const BasicBlock& block, size_t pos) {
-        ExprPrinter printer(&types_, &elf_, &structs_, scalarObjs_, names_, slots_);
+        ExprPrinter printer(&types_, &elf_, &structs_, scalarObjs_, names_, slots_, arch_);
         switch (block.term.kind) {
             case TermKind::Fall: {
                 auto it = blockAt_.find(block.end);
@@ -3276,7 +3289,7 @@ private:
                     return "  " + returnStmt(block.term, sig_.returnsValue,
                                              &types_, &elf_, &structs_,
                                              scalarObjs_, names_, slots_,
-                                             sig_.fpReturn) + "\n";
+                                             sig_.fpReturn, arch_) + "\n";
                 }
                 return gotoIfNotNext(it->second, pos);
             }
@@ -3288,7 +3301,7 @@ private:
                                    block.term.argCount, block.term.fpArgCount,
                                    &types_, nullptr,
                                    &structs_, scalarObjs_, names_, slots_,
-                                   sig_.fpReturn) +
+                                   sig_.fpReturn, arch_) +
                        "\n";
             }
             case TermKind::TailCall:
@@ -3300,11 +3313,11 @@ private:
                                        ? nullptr
                                        : &block.term.tailArgs,
                                    &structs_, scalarObjs_, names_, slots_,
-                                   sig_.fpReturn) +
+                                   sig_.fpReturn, arch_) +
                        "\n";
             case TermKind::Return:
                 if (returnsViaCall(block, elf_, &calleeTypes_)) return {};
-                return "  " + returnStmt(block.term, sig_.returnsValue, &types_, &elf_, &structs_, scalarObjs_, names_, slots_, sig_.fpReturn) + "\n";
+                return "  " + returnStmt(block.term, sig_.returnsValue, &types_, &elf_, &structs_, scalarObjs_, names_, slots_, sig_.fpReturn, arch_) + "\n";
             case TermKind::IndirectJump: {
                 if (block.term.isSwitch) {
                     std::string out = "  switch (" + printer.print(block.term.switchIndex, 0) + ") {\n";
@@ -3354,7 +3367,7 @@ private:
                                        block.term.argCount, block.term.fpArgCount,
                                        &types_, nullptr,
                                        &structs_, scalarObjs_, names_, slots_,
-                                       sig_.fpReturn) +
+                                       sig_.fpReturn, arch_) +
                            "\n";
                     return out;
                 }
@@ -3365,7 +3378,7 @@ private:
                                        block.term.argCount, block.term.fpArgCount,
                                        &types_, nullptr,
                                        &structs_, scalarObjs_, names_, slots_,
-                                       sig_.fpReturn) +
+                                       sig_.fpReturn, arch_) +
                            "\n";
                     return out;
                 }
@@ -3373,13 +3386,13 @@ private:
                        condCallText(elf_, &calleeTypes_, block.term.target,
                                     block.term.argCount, block.term.fpArgCount,
                                     &types_, &structs_,
-                                    scalarObjs_, names_, slots_, sig_.fpReturn) + "\n";
+                                    scalarObjs_, names_, slots_, sig_.fpReturn, arch_) + "\n";
                 out += "  " +
                        retCallText(elf_, &calleeTypes_, block.term.fallthrough,
                                    block.term.argCount, block.term.fpArgCount,
                                    &types_, nullptr,
                                    &structs_, scalarObjs_, names_, slots_,
-                                   sig_.fpReturn) +
+                                   sig_.fpReturn, arch_) +
                        "\n";
                 return out;
             }
@@ -3402,24 +3415,24 @@ EmitDocument emitFunction(Function& fn, const ElfFile& elf, bool structure,
                          const FnLineMarks* lineMarks,
                          const ArchInfo& arch) {
     foldTailCallArgs(fn, arch);
-    splitLoopSteps(fn);
+    splitLoopSteps(fn, arch);
     // Finalize call arities before the SSA probe: implicit a0..aN argument
     // reads depend on argCount (the Emitter re-runs this idempotently).
     prepareCalls(fn, elf);
     // SSA-version splitting for dual-use registers — speculative: keep the
     // split only when it recovers more pointer types (idempotent — a fn
     // already split by emitProgram compares equal and is kept as-is).
-    speculativeSplitRegVersions(fn, elf, callReturns, callParams);
+    speculativeSplitRegVersions(fn, elf, callReturns, callParams, arch);
     // Last IR transform: idiom recovery emits raw Div nodes that any
     // later makeBin rebuild would canonicalize back into shifts.
-    recoverArithIdioms(fn);
+    recoverArithIdioms(fn, arch);
     // Compare-chain switches run truly last: they rewrite CondJump chains
     // into the same isSwitch terminators jump-table recovery produces, and
     // nothing downstream may rebuild the removed compare blocks' edges.
     recoverCompareSwitches(fn, arch);
     Emitter emitter(fn, elf, structure, callReturns, callParams, typeOverrides,
                     scalarObjects, structOverrides, regNames, frameSlots,
-                    sourceLocs, lineMarks);
+                    sourceLocs, lineMarks, arch);
     std::unordered_set<Addr> addrs;
     collectEmitAddrs(fn, elf, addrs);
     return finalizeEmitDocument(emitter.emit(), addrs);
@@ -3480,7 +3493,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, b
                                  })))
                     anyClmul = true;
                 if (anyFp && anyAtomic && anyClmul) break;
-                if (st.fpSize || rv::isFpReg(st.dst) || exprUsesFp(st.value, exprUsesFp)) {
+                if (st.fpSize || arch.regs.isFp(st.dst) || exprUsesFp(st.value, exprUsesFp)) {
                     anyFp = true;
                     break;
                 }
@@ -3604,13 +3617,13 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, b
     // emitted below are derived from identical argument counts. CSE runs
     // after it so extracted temps can never disturb argument setup.
     for (auto& fn : functions) {
-        prepareCalls(fn, elf);
-        eliminateCommonSubexprs(fn);
-        eliminateCrossBlockCse(fn);
+        prepareCalls(fn, elf, arch);
+        eliminateCommonSubexprs(fn, arch);
+        eliminateCrossBlockCse(fn, arch);
         // Fold tail-call arg setup before signature/type analysis so every
         // consumer sees the same IR (tailArgs are scanned like other
         // terminator expressions).
-        foldTailCallArgs(fn);
+        foldTailCallArgs(fn, arch);
     }
 
     // Objects accessed only as a single scalar width emit as scalars; the
@@ -3622,6 +3635,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, b
     // (shared callee cache) so prototypes and bodies agree on a0's type.
     CalleeTypes callTypes;
     callTypes.overrides = typeOverrides;
+    callTypes.arch = &arch;
     std::unordered_map<Addr, std::unordered_map<Addr, std::string>> fnCallReturns;
     std::unordered_map<Addr, std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>> fnCallParams;
     for (auto& fn : functions) {
@@ -3638,15 +3652,15 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, b
     // prototypes and bodies agree.
     for (auto& fn : functions) {
         speculativeSplitRegVersions(fn, elf, &fnCallReturns[fn.address],
-                                    &fnCallParams[fn.address]);
+                                    &fnCallParams[fn.address], arch);
     }
 
     for (auto& fn : functions) {
         // PLT stubs that resolve to undefined symbols emit as the extern
         // name at call sites; the stub body itself is not real code.
         if (elf.pltExternAt(fn.address)) continue;
-        const Signature sig0 = analyzeSignature(fn);
-        const auto types = inferRegTypes(fn, &fnCallReturns[fn.address], &fnCallParams[fn.address]);
+        const Signature sig0 = analyzeSignature(fn, arch);
+        const auto types = inferRegTypes(fn, &fnCallReturns[fn.address], &fnCallParams[fn.address], nullptr, arch);
         Signature sig = sig0;
         const SigOverride* ov = findOverride(typeOverrides, fn.address);
         const RegNames* fnNames = nullptr;
@@ -3658,15 +3672,16 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, b
         // body-side flip so prototype and definition agree. The a0 param
         // prints as `sret` unless DWARF/--type named it.
         RegNames sretNames;
-        if (!ov && sig.returnsValue && detectSretReturn(fn, sig, &types)) {
+        if (!ov && sig.returnsValue && detectSretReturn(fn, sig, &types, arch)) {
             sig.returnsValue = false;
             sretNames = fnNames ? *fnNames : RegNames{};
-            if (!sretNames.count(rv::A0)) sretNames[rv::A0] = "sret";
+            if (!sretNames.count(arch.conv.intArgRegAt(0)))
+                sretNames[arch.conv.intArgRegAt(0)] = "sret";
             fnNames = &sretNames;
         }
         out += signatureText(sig, &types, ov,
                              sanitizeName(fn.name), &fn, fnNames, &elf,
-                             &callTypes) + ";\n";
+                             &callTypes, arch) + ";\n";
     }
 
     std::unordered_set<Addr> selected;
@@ -3742,8 +3757,8 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, b
                                            : std::string("int32_t");
                 const uint32_t reg = i < static_cast<int>(paramRegs.size())
                                          ? paramRegs[i]
-                                         : rv::A0 + static_cast<uint32_t>(i);
-                declaration += pt + " " + regName(reg);
+                                         : arch.conv.intArgRegAt(i);
+                declaration += pt + " " + regName(reg, arch);
             }
             if (variadic) declaration += ", ...";
             declaration += ");";

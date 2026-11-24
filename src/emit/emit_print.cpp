@@ -62,11 +62,11 @@ std::string returnStmt(const Terminator& term, bool returnsValue,
                        const ScalarObjectMap* scalarObjs,
                        const RegNames* names,
                        const FrameSlots* slots,
-                       bool fpReturn) {
+                       bool fpReturn, const ArchInfo& arch) {
     if (!returnsValue) return "return;";
     if (term.retVal) {
         std::string text =
-            ExprPrinter(types, elf, structs, scalarObjs, names, slots)
+            ExprPrinter(types, elf, structs, scalarObjs, names, slots, arch)
                 .print(term.retVal, 0);
         // A discovered string object prints `(intptr_t)(str_X)`; its return
         // type is `uint8_t *`, so spell the cast pointer-typed (no-op for
@@ -81,7 +81,8 @@ std::string returnStmt(const Terminator& term, bool returnsValue,
     }
     // FP returns read fa0; integer returns read a0.
     return "return " +
-           nameOfReg(fpReturn ? rv::FA0 : rv::A0, names) + ";";
+           nameOfReg(fpReturn ? arch.conv.fpRetReg : arch.conv.retReg,
+                    names, arch) + ";";
 }
 
 
@@ -129,12 +130,12 @@ bool exprHasLoad(const ExprPtr& e) {
 
 
 std::string paramList(const Signature& sig, const TypeMap* types,
-                      const RegNames* names) {
+                      const RegNames* names, const ArchInfo& arch) {
     if (sig.params.empty()) return "void";
     std::string out;
     for (size_t i = 0; i < sig.params.size(); ++i) {
         if (i != 0) out += ", ";
-        out += typeName(types, sig.params[i]) + " " + nameOfReg(sig.params[i], names);
+        out += typeName(types, sig.params[i], arch) + " " + nameOfReg(sig.params[i], names, arch);
     }
     return out;
 }
@@ -155,15 +156,15 @@ std::string signatureText(const Signature& sig, const TypeMap* types,
                           const Function* fn,
                           const RegNames* names,
                           const ElfFile* elf,
-                          CalleeTypes* calleeTypes) {
+                          CalleeTypes* calleeTypes, const ArchInfo& arch) {
     const bool rv = o ? o->returnsValue : sig.returnsValue;
     std::string ret;
     if (o && o->hasRetType) {
         ret = scalarType(o->retType);
     } else if (rv) {
         ret = fn ? returnTypeName(*fn, types, true, elf, sig.fpReturn,
-                                  calleeTypes)
-                 : scalarType(typeName(types, rv::A0));
+                                  calleeTypes, arch)
+                 : scalarType(typeName(types, arch.conv.retReg, arch));
     }
     std::string params;
     if (o && o->hasParams) {
@@ -173,12 +174,12 @@ std::string signatureText(const Signature& sig, const TypeMap* types,
             for (size_t i = 0; i < o->params.size(); ++i) {
                 if (i != 0) params += ", ";
                 params += o->params[i] + " " +
-                          nameOfReg(rv::A0 + static_cast<uint32_t>(i), names);
+                          nameOfReg(arch.conv.intArgRegAt(i), names, arch);
             }
             if (o->variadic) params += ", ...";
         }
     } else {
-        params = paramList(sig, types, names);
+        params = paramList(sig, types, names, arch);
         // Variadic recovery appends `...`; an authoritative --type/DWARF
         // parameter list (handled above) suppresses it unless the override
         // itself carries the marker.
@@ -256,10 +257,10 @@ std::string callText(const ElfFile& elf, const ExprPtr& callee, int argCount,
                      const StructMap* structs,
                      const ScalarObjectMap* scalarObjs,
                      const RegNames* names,
-                     const FrameSlots* slots) {
+                     const FrameSlots* slots, const ArchInfo& arch) {
     std::string name;
     const std::vector<std::string>* paramTypes = nullptr;
-    ExprPrinter printer(types, &elf, structs, scalarObjs, names, slots);
+    ExprPrinter printer(types, &elf, structs, scalarObjs, names, slots, arch);
     if (callee && callee->kind == Expr::Kind::Imm) {
         const uint32_t addr = static_cast<uint32_t>(callee->imm);
         // A direct call/jump to a recognized PLT stub prints the undefined
@@ -288,7 +289,7 @@ std::string callText(const ElfFile& elf, const ExprPtr& callee, int argCount,
             if (args && i < static_cast<int>(args->size()) && (*args)[i]) {
                 const ExprPtr& a = (*args)[i];
                 if (a->kind == Expr::Kind::Reg && types) {
-                    const std::string t = typeName(types, a->reg);
+                    const std::string t = typeName(types, a->reg, arch);
                     if (isPtrType(t)) pt = t;
                 } else if (printer.exprPrintsPtr(a)) {
                     // Composite pointer argument (p + k, ptr - int): the
@@ -315,7 +316,7 @@ std::string callText(const ElfFile& elf, const ExprPtr& callee, int argCount,
         // tail calls carry no exprs and fall back to the ABI register names.
         std::string arg = (args && i < static_cast<int>(args->size()) && (*args)[i])
                               ? printer.print((*args)[i], 0)
-                              : nameOfReg(rv::A0 + static_cast<uint32_t>(i), names);
+                              : nameOfReg(arch.conv.intArgRegAt(i), names, arch);
         // Cast arguments whose callee parameter is pointer-typed: the caller
         // side only ever sees a plain 32-bit value here. An Imm naming a
         // data object already prints `(intptr_t)(name)` — recast it as the
@@ -337,7 +338,7 @@ std::string callText(const ElfFile& elf, const ExprPtr& callee, int argCount,
                 argIsPtr = printer.exprPrintsPtr((*args)[i]);
             else if (types)
                 argIsPtr = isPtrType(
-                    typeName(types, rv::A0 + static_cast<uint32_t>(i)));
+                    typeName(types, arch.conv.intArgRegAt(i), arch));
             if (argIsPtr)
                 arg = "(" + (*paramTypes)[i] + ")(intptr_t)(" + arg + ")";
         }
@@ -350,7 +351,7 @@ std::string callText(const ElfFile& elf, const ExprPtr& callee, int argCount,
     const int fcount = std::clamp(fpArgCount, 0, 8);
     for (int i = 0; i < fcount; ++i) {
         if (!out.empty()) out += ", ";
-        out += nameOfReg(rv::fpArgRegAt(static_cast<uint32_t>(i)), names);
+        out += nameOfReg(arch.conv.fpArgRegAt(i), names, arch);
     }
     return name + "(" + out + ")";
 }
@@ -366,14 +367,15 @@ std::string retCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
                         const StructMap* structs,
                         const ScalarObjectMap* scalarObjs,
                         const RegNames* names, const FrameSlots* slots,
-                        bool fpReturn) {
+                        bool fpReturn, const ArchInfo& arch) {
     const ExprPtr callee = Expr::makeImm(target);
     const std::string call =
         callText(elf, callee, argCount, fpArgCount, types, calleeTypes, args,
-                 structs, scalarObjs, names, slots);
+                 structs, scalarObjs, names, slots, arch);
     if (callReturnsValue(elf, calleeTypes, callee)) return "return " + call + ";";
     return call + "; return " +
-           nameOfReg(fpReturn ? rv::FA0 : rv::A0, names) + ";";
+           nameOfReg(fpReturn ? arch.conv.fpRetReg : arch.conv.retReg,
+                    names, arch) + ";";
 }
 
 
@@ -385,14 +387,15 @@ std::string condCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
                          const StructMap* structs,
                          const ScalarObjectMap* scalarObjs,
                          const RegNames* names, const FrameSlots* slots,
-                         bool fpReturn) {
+                         bool fpReturn, const ArchInfo& arch) {
     const ExprPtr callee = Expr::makeImm(target);
     const std::string call =
         callText(elf, callee, argCount, fpArgCount, types, calleeTypes,
-                 nullptr, structs, scalarObjs, names, slots);
+                 nullptr, structs, scalarObjs, names, slots, arch);
     if (callReturnsValue(elf, calleeTypes, callee)) return "return " + call + ";";
     return "{ " + call + "; return " +
-           nameOfReg(fpReturn ? rv::FA0 : rv::A0, names) + "; }";
+           nameOfReg(fpReturn ? arch.conv.fpRetReg : arch.conv.retReg,
+                    names, arch) + "; }";
 }
 
 
@@ -424,9 +427,10 @@ bool voidTailCallNeedsA0(const Function& fn, const ElfFile& elf,
 
 
 std::string ptrObjAssignRhs(const ExprPtr& value, const std::string& rhs,
-                            const TypeMap* types, uint32_t dst) {
+                            const TypeMap* types, uint32_t dst,
+                            const ArchInfo& arch) {
     if (!value || value->kind != Expr::Kind::Imm) return rhs;
-    const std::string dty = typeName(types, dst);
+    const std::string dty = typeName(types, dst, arch);
     const std::string out = ptrObjRhs(rhs, dty);
     // A bare integer literal cannot initialize a pointer in C (`T * p =
     // 0x2000` is a constraint violation) — reinterpret it through
@@ -445,15 +449,15 @@ std::string ptrObjAssignRhs(const ExprPtr& value, const std::string& rhs,
 // `int - ptr` already prints as an intptr_t integer expression.
 std::string ptrArithIntDstRhs(const ExprPtr& value, const std::string& rhs,
                               ExprPrinter& printer, const TypeMap* types,
-                              uint32_t dst) {
+                              uint32_t dst, const ArchInfo& arch) {
     if (!value || value->kind != Expr::Kind::Bin ||
         (value->binOp != BinOp::Add && value->binOp != BinOp::Sub) ||
-        isPtrType(typeName(types, dst)) ||
+        isPtrType(typeName(types, dst, arch)) ||
         printer.exprPrintsPtr(value->lhs) == printer.exprPrintsPtr(value->rhs) ||
         (value->binOp == BinOp::Sub && !printer.exprPrintsPtr(value->lhs))) {
         return rhs;
     }
-    return "(" + typeName(types, dst) + ")(intptr_t)(" + rhs + ")";
+    return "(" + typeName(types, dst, arch) + ")(intptr_t)(" + rhs + ")";
 }
 
 
@@ -498,8 +502,8 @@ std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types,
                      CalleeTypes* calleeTypes, const StructMap* structs,
                      const ScalarObjectMap* scalarObjs,
                      const RegNames* names,
-                     const FrameSlots* slots) {
-    ExprPrinter printer(types, &elf, structs, scalarObjs, names, slots);
+                     const FrameSlots* slots, const ArchInfo& arch) {
+    ExprPrinter printer(types, &elf, structs, scalarObjs, names, slots, arch);
     switch (stmt.kind) {
         case StmtKind::Assign: {
             // `x = x + y` / `x = x - y` read better as compound assignment.
@@ -509,7 +513,7 @@ std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types,
             if (stmt.value && stmt.value->kind == Expr::Kind::Bin &&
                 (stmt.value->binOp == BinOp::Add || stmt.value->binOp == BinOp::Sub) &&
                 stmt.value->lhs && stmt.value->lhs->kind == Expr::Kind::Reg &&
-                stmt.value->lhs->reg == stmt.dst && stmt.dst != rv::X0) {
+                stmt.value->lhs->reg == stmt.dst && stmt.dst != arch.conv.zeroReg) {
                 std::string rhsText = printer.print(stmt.value->rhs, 0);
                 // `p += q` with a pointer-typed step is invalid C; the
                 // machine add is integer arithmetic, so spell any step that
@@ -518,12 +522,12 @@ std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types,
                 // like `p += (q + 4)`, not just bare pointer registers.
                 // Composite steps need parens: `(intptr_t)a + b` would cast
                 // only the first operand and leave `int * ptr`-style mixes.
-                if (isPtrType(typeName(types, stmt.dst)) &&
+                if (isPtrType(typeName(types, stmt.dst, arch)) &&
                     !printer.exprPrintsInt(stmt.value->rhs)) {
                     rhsText = stmt.value->rhs->kind == Expr::Kind::Reg
                                   ? "(intptr_t)" + rhsText
                                   : "(intptr_t)(" + rhsText + ")";
-                } else if (!isPtrType(typeName(types, stmt.dst)) &&
+                } else if (!isPtrType(typeName(types, stmt.dst, arch)) &&
                            !printer.exprPrintsInt(stmt.value->rhs)) {
                     // Scalar dst += pointer-typed step is invalid C; the
                     // machine add is raw 32-bit arithmetic, so spell the
@@ -532,19 +536,19 @@ std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types,
                                   ? "(intptr_t)" + rhsText
                                   : "(intptr_t)(" + rhsText + ")";
                 }
-                return nameOfReg(stmt.dst, names) +
+                return nameOfReg(stmt.dst, names, arch) +
                        (stmt.value->binOp == BinOp::Add ? " += " : " -= ") +
                        rhsText + ";";
             }
             std::string rhs = printer.print(stmt.value, 0);
-            rhs = ptrObjAssignRhs(stmt.value, rhs, types, stmt.dst);
+            rhs = ptrObjAssignRhs(stmt.value, rhs, types, stmt.dst, arch);
             // `x = p + k` with an integer destination needs an intptr_t
             // round trip — see ptrArithIntDstRhs.
-            rhs = ptrArithIntDstRhs(stmt.value, rhs, printer, types, stmt.dst);
+            rhs = ptrArithIntDstRhs(stmt.value, rhs, printer, types, stmt.dst, arch);
             // `x = s0 - k` prints as `x = &slot` — pointer-typed even though
             // the IR shape isn't pointer-candidacy typed; a scalar dst needs
             // the same intptr_t round trip as other pointer->int copies.
-            if (!isPtrType(typeName(types, stmt.dst)) && stmt.value &&
+            if (!isPtrType(typeName(types, stmt.dst, arch)) && stmt.value &&
                 printer.printsFrameSlotAddr(stmt.value)) {
                 rhs = "(int32_t)(intptr_t)(" + rhs + ")";
             }
@@ -557,15 +561,15 @@ std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types,
             // needs the cast. Imm values are handled by ptrObjAssignRhs.
             if (stmt.value && stmt.value->kind != Expr::Kind::Imm) {
                 const bool srcPtr = printer.exprPrintsPtr(stmt.value);
-                const bool dstPtr = isPtrType(typeName(types, stmt.dst));
+                const bool dstPtr = isPtrType(typeName(types, stmt.dst, arch));
                 const bool isBin = stmt.value->kind == Expr::Kind::Bin;
                 if (srcPtr != dstPtr && (!isBin || dstPtr)) {
                     rhs = (srcPtr ? "(int32_t)(intptr_t)("
-                                  : "(" + typeName(types, stmt.dst) + ")(intptr_t)(") +
+                                  : "(" + typeName(types, stmt.dst, arch) + ")(intptr_t)(") +
                           rhs + ")";
                 }
             }
-            return nameOfReg(stmt.dst, names) + " = " + rhs + ";";
+            return nameOfReg(stmt.dst, names, arch) + " = " + rhs + ";";
         }
         case StmtKind::Store: {
             // RV32A atomic RMW: a helper call performing the atomic
@@ -619,10 +623,10 @@ std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types,
                 return mn + " = " + printer.print(stmt.value, 0) + ";";
             }
             const bool ptrAddr = stmt.addr && stmt.addr->kind == Expr::Kind::Reg &&
-                                 isPtrType(typeName(types, stmt.addr->reg));
+                                 isPtrType(typeName(types, stmt.addr->reg, arch));
             if (ptrAddr &&
                 stmt.width == static_cast<uint32_t>(
-                                 ptrElemSize(typeName(types, stmt.addr->reg)))) {
+                                 ptrElemSize(typeName(types, stmt.addr->reg, arch)))) {
                 return "*" + printer.print(stmt.addr, 0) + " = " + printer.print(stmt.value, 0) + ";";
             }
             if (!ptrAddr) {
@@ -659,7 +663,7 @@ std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types,
             const std::string text =
                 callText(elf, stmt.callee, stmt.argCount, stmt.fpArgCount,
                          types, calleeTypes, &stmt.args, structs, scalarObjs,
-                         names, slots);
+                         names, slots, arch);
             if (!callReturnsValue(elf, calleeTypes, stmt.callee))
                 return text + ";";
             if (stmt.retResult) return "return " + text + ";";
@@ -673,12 +677,12 @@ std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types,
                 if (ci->ok && ci->returnsValue &&
                     (ci->retType == "double" || ci->retType == "float")) {
                     return stmt.fpResultUsed
-                               ? nameOfReg(rv::FA0, names) + " = " + text + ";"
+                               ? nameOfReg(arch.conv.fpRetReg, names, arch) + " = " + text + ";"
                                : text + ";";
                 }
             }
             return stmt.resultUsed
-                       ? nameOfReg(rv::A0, names) + " = " + text + ";"
+                       ? nameOfReg(arch.conv.retReg, names, arch) + " = " + text + ";"
                        : text + ";";
         }
         case StmtKind::Syscall: {
@@ -706,18 +710,18 @@ std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types,
                 for (uint32_t i = 0; i < 8; ++i) {
                     if (i) args += ", ";
                     args += "(int32_t)(intptr_t)(" +
-                            nameOfReg(rv::A0 + i, names) + ")";
+                            nameOfReg(arch.conv.intArgRegAt(i), names, arch) + ")";
                 }
                 std::string rhs = std::string(stmt.syscallNum == 0
                                                   ? "dc_ecall("
                                                   : "dc_ebreak(") +
                                      args + ")";
                 if (types) {
-                    const std::string dt = typeName(types, rv::A0);
+                    const std::string dt = typeName(types, arch.conv.retReg, arch);
                     if (isPtrType(dt))
                         rhs = "(" + dt + ")(intptr_t)(" + rhs + ")";
                 }
-                return nameOfReg(rv::A0, names) + " = " + rhs +
+                return nameOfReg(arch.conv.retReg, names, arch) + " = " + rhs +
                        "; /* " + text + " */";
             }
             return std::string("/* ") + text + " */ ;";
@@ -729,7 +733,8 @@ std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types,
 
 std::pair<int, int> knownArities(
     const ElfFile& elf, const ExprPtr& callee, int fbInt, int fbFp,
-    std::unordered_map<Addr, std::pair<int, int>>& cache) {
+    std::unordered_map<Addr, std::pair<int, int>>& cache,
+    const ArchInfo& arch) {
     if (!callee || callee->kind != Expr::Kind::Imm) return {fbInt, fbFp};
     const uint32_t addr = static_cast<uint32_t>(callee->imm);
     auto cached = cache.find(addr);
@@ -751,10 +756,10 @@ std::pair<int, int> knownArities(
                 // registers, so annotateCallArgs alone reports arity 0 and
                 // analyzeSignature misses params that are only read as call
                 // arguments (midustash -> ustash).
-                refineCallArgCounts(*fn, elf, cache);
+                refineCallArgCounts(*fn, elf, cache, arch);
                 int ia = 0, fa = 0;
                 for (uint32_t r : analyzeSignature(*fn).params) {
-                    if (rv::isFpArgReg(r)) ++fa; else ++ia;
+                    if (arch.conv.isFpArgReg(r)) ++fa; else ++ia;
                 }
                 arity = {ia, fa};
             }
@@ -774,7 +779,7 @@ void refineCallArgCounts(Function& fn, const ElfFile& elf,
         for (auto& stmt : block.stmts) {
             if (stmt.kind == StmtKind::Call) {
                 const auto ar = knownArities(elf, stmt.callee, stmt.argCount,
-                                             stmt.fpArgCount, cache);
+                                             stmt.fpArgCount, cache, arch);
                 stmt.argCount = ar.first;
                 stmt.fpArgCount = ar.second;
                 const size_t count = static_cast<size_t>(std::clamp(stmt.argCount, 0, 8));
@@ -785,7 +790,7 @@ void refineCallArgCounts(Function& fn, const ElfFile& elf,
             !blockAt.count(block.term.target)) {
             const ExprPtr callee = Expr::makeImm(block.term.target);
             const auto ar = knownArities(elf, callee, block.term.argCount,
-                                         block.term.fpArgCount, cache);
+                                         block.term.fpArgCount, cache, arch);
             block.term.argCount = ar.first;
             block.term.fpArgCount = ar.second;
         }
@@ -839,15 +844,17 @@ ExprPtr negateCond(const ExprPtr& e) {
 using namespace detail;
 
 std::string formatExpr(const ExprPtr& expr, const ArchInfo& arch) {
-    ExprPrinter printer;
+    ExprPrinter printer(nullptr, nullptr, nullptr, nullptr, nullptr,
+                        nullptr, arch);
     return printer.print(expr, 0);
 }
 
 std::string formatStmt(const Stmt& stmt, const ArchInfo& arch) {
-    ExprPrinter printer;
+    ExprPrinter printer(nullptr, nullptr, nullptr, nullptr, nullptr,
+                        nullptr, arch);
     switch (stmt.kind) {
         case StmtKind::Assign:
-            return regName(stmt.dst) + " = " + printer.print(stmt.value, 0);
+            return regName(stmt.dst, arch) + " = " + printer.print(stmt.value, 0);
         case StmtKind::Store:
             if (stmt.atomic) {
                 return std::string(atomicOpName(stmt.atomicOp)) + " " +
@@ -874,7 +881,7 @@ std::string formatStmt(const Stmt& stmt, const ArchInfo& arch) {
                 ? std::min(stmt.fpArgCount, 8) : 0;
             for (int i = 0; i < fcount; ++i) {
                 if (!stmt.args.empty() || i != 0) out += ", ";
-                out += regName(rv::fpArgRegAt(static_cast<uint32_t>(i)));
+                out += regName(arch.conv.fpArgRegAt(i), arch);
             }
             return out + ")";
         }

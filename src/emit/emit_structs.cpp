@@ -18,11 +18,11 @@ int frameFieldSize(const std::string& t) {
 // immediates only and exactly one register leaf. Returns false for indexed
 // or multi-register shapes.
 bool constOffsetAddr(const ExprPtr& e, uint32_t& base, bool& baseSet,
-                     int64_t& off, int depth) {
+                     int64_t& off, int depth, const ArchInfo& arch) {
     if (!e || depth > 16) return false;
     switch (e->kind) {
         case Expr::Kind::Reg:
-            if (e->reg == rv::X0 || baseSet) return false;
+            if (e->reg == arch.conv.zeroReg || baseSet) return false;
             base = e->reg;
             baseSet = true;
             return true;
@@ -31,10 +31,10 @@ bool constOffsetAddr(const ExprPtr& e, uint32_t& base, bool& baseSet,
             return true;
         case Expr::Kind::Bin: {
             if (e->binOp == BinOp::Add)
-                return constOffsetAddr(e->lhs, base, baseSet, off, depth + 1) &&
-                       constOffsetAddr(e->rhs, base, baseSet, off, depth + 1);
+                return constOffsetAddr(e->lhs, base, baseSet, off, depth + 1, arch) &&
+                       constOffsetAddr(e->rhs, base, baseSet, off, depth + 1, arch);
             if (e->binOp == BinOp::Sub && e->rhs->kind == Expr::Kind::Imm) {
-                if (!constOffsetAddr(e->lhs, base, baseSet, off, depth + 1))
+                if (!constOffsetAddr(e->lhs, base, baseSet, off, depth + 1, arch))
                     return false;
                 off -= e->rhs->imm;
                 return true;
@@ -48,11 +48,11 @@ bool constOffsetAddr(const ExprPtr& e, uint32_t& base, bool& baseSet,
 
 
 void noteConstAccess(const ExprPtr& addr, AccessTable& acc, bool isStore,
-                     uint32_t storeWidth) {
+                     uint32_t storeWidth, const ArchInfo& arch) {
     uint32_t base = 0;
     bool baseSet = false;
     int64_t off = 0;
-    if (!constOffsetAddr(addr, base, baseSet, off) || !baseSet || off < 0 ||
+    if (!constOffsetAddr(addr, base, baseSet, off, 0, arch) || !baseSet || off < 0 ||
         off > 4096)
         return;
     auto& slot = acc[base][off];
@@ -61,46 +61,48 @@ void noteConstAccess(const ExprPtr& addr, AccessTable& acc, bool isStore,
 }
 
 
-void collectExprAccesses(const ExprPtr& e, AccessTable& acc, int depth) {
+void collectExprAccesses(const ExprPtr& e, AccessTable& acc, int depth,
+                         const ArchInfo& arch) {
     if (!e || depth > 24) return;
     if (e->kind == Expr::Kind::Load) {
         uint32_t base = 0;
         bool baseSet = false;
         int64_t off = 0;
-        if (constOffsetAddr(e->lhs, base, baseSet, off) && baseSet && off >= 0 &&
+        if (constOffsetAddr(e->lhs, base, baseSet, off, 0, arch) && baseSet && off >= 0 &&
             off <= 4096) {
             acc[base][off].loadKinds.emplace(static_cast<int>(e->width), e->signExt);
         }
-        collectExprAccesses(e->lhs, acc, depth + 1);
+        collectExprAccesses(e->lhs, acc, depth + 1, arch);
         return;
     }
     if (e->kind == Expr::Kind::Bin || e->kind == Expr::Kind::Select ||
         e->kind == Expr::Kind::Fma) {
-        collectExprAccesses(e->lhs, acc, depth + 1);
-        collectExprAccesses(e->rhs, acc, depth + 1);
+        collectExprAccesses(e->lhs, acc, depth + 1, arch);
+        collectExprAccesses(e->rhs, acc, depth + 1, arch);
         if (e->kind != Expr::Kind::Bin)
-            collectExprAccesses(e->selElse, acc, depth + 1);
+            collectExprAccesses(e->selElse, acc, depth + 1, arch);
     } else if (e->kind == Expr::Kind::Un) {
-        collectExprAccesses(e->lhs, acc, depth + 1);
+        collectExprAccesses(e->lhs, acc, depth + 1, arch);
     }
 }
 
 
-void collectStmtAccesses(const Stmt& stmt, AccessTable& acc) {
+void collectStmtAccesses(const Stmt& stmt, AccessTable& acc,
+                         const ArchInfo& arch) {
     switch (stmt.kind) {
         case StmtKind::Assign:
-            collectExprAccesses(stmt.value, acc);
+            collectExprAccesses(stmt.value, acc, 0, arch);
             break;
         case StmtKind::Store:
             // lr.w only reads; sc.w/AMOs do write (conditionally for sc.w,
             // which still counts as a potential store access).
             if (!stmt.atomic || stmt.atomicOp != AtomicOp::Lr)
-                noteConstAccess(stmt.addr, acc, true, stmt.width);
-            collectExprAccesses(stmt.value, acc);
+                noteConstAccess(stmt.addr, acc, true, stmt.width, arch);
+            collectExprAccesses(stmt.value, acc, 0, arch);
             break;
         case StmtKind::Call:
-            collectExprAccesses(stmt.callee, acc);
-            for (const auto& a : stmt.args) collectExprAccesses(a, acc);
+            collectExprAccesses(stmt.callee, acc, 0, arch);
+            for (const auto& a : stmt.args) collectExprAccesses(a, acc, 0, arch);
             break;
         default:
             break;
@@ -114,15 +116,16 @@ void collectStmtAccesses(const Stmt& stmt, AccessTable& acc) {
 // when the pattern is not already expressible as uniform element indexing
 // (`a1[0]`, `a1[1]`, ... reads better than `->f_0`, `->f_4`, ...).
 StructMap recoverStructs(const Function& fn, const TypeMap* types,
-                        const std::unordered_map<uint32_t, StructOverride>* ov) {
+                        const std::unordered_map<uint32_t, StructOverride>* ov,
+                        const ArchInfo& arch) {
     AccessTable acc;
     for (const auto& b : fn.blocks) {
-        for (const auto& s : b.stmts) collectStmtAccesses(s, acc);
-        collectExprAccesses(b.term.cond, acc);
-        collectExprAccesses(b.term.targetExpr, acc);
-        collectExprAccesses(b.term.switchIndex, acc);
-        collectExprAccesses(b.term.retVal, acc);
-        for (const auto& a : b.term.tailArgs) collectExprAccesses(a, acc);
+        for (const auto& s : b.stmts) collectStmtAccesses(s, acc, arch);
+        collectExprAccesses(b.term.cond, acc, 0, arch);
+        collectExprAccesses(b.term.targetExpr, acc, 0, arch);
+        collectExprAccesses(b.term.switchIndex, acc, 0, arch);
+        collectExprAccesses(b.term.retVal, acc, 0, arch);
+        for (const auto& a : b.term.tailArgs) collectExprAccesses(a, acc, 0, arch);
     }
 
     StructMap out;
@@ -178,7 +181,7 @@ StructMap recoverStructs(const Function& fn, const TypeMap* types,
         // it when every field matches the pointer's element size and stays
         // element-aligned. Scalar (non-pointer) bases never qualify. A DWARF
         // aggregate override overrides this: `p->x`/`p->y` beats `p[0]`/`p[1]`.
-        const int elem = ptrElemSize(typeName(types, reg));
+        const int elem = ptrElemSize(typeName(types, reg, arch));
         bool uniform = elem > 0;
         for (const auto& c : cands) {
             if (c.width != elem || c.off % elem != 0) uniform = false;
@@ -187,7 +190,7 @@ StructMap recoverStructs(const Function& fn, const TypeMap* types,
 
         StructDef sd;
         sd.name = sov && !sov->name.empty() ? sanitizeName(sov->name)
-                                          : "S_" + regName(reg);
+                                          : "S_" + regName(reg, arch);
         for (const auto& c : cands) {
             StructField f;
             f.offset = c.off;
@@ -230,7 +233,7 @@ StructMap recoverStructs(const Function& fn, const TypeMap* types,
         std::unordered_map<std::string, int> nameCount;
         for (const auto& [reg, sd] : out) ++nameCount[sd.name];
         for (auto& [reg, sd] : out) {
-            if (nameCount[sd.name] > 1) sd.name += "_" + regName(reg);
+            if (nameCount[sd.name] > 1) sd.name += "_" + regName(reg, arch);
         }
     }
     return out;
