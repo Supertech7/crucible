@@ -34,6 +34,7 @@ add_library(dc
     src/emit/emit_structs.cpp
     src/emit/emit_print.cpp
     src/emit/emit_emit.cpp
+    src/emit/emit_doc.cpp
     src/dwarf.cpp
     src/ssa.cpp
     src/interp.cpp

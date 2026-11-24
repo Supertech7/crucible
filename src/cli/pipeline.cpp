@@ -1219,7 +1219,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         }
     }
 
-    const std::string output = dc::emitProgram(
+    const dc::EmitDocument outputDoc = dc::emitProgram(
         built, *elf, structure, typeOverrides.empty() ? nullptr : &typeOverrides,
         structOverrides.empty() ? nullptr : &structOverrides,
         regNames.empty() ? nullptr : &regNames,
@@ -1227,6 +1227,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         sourceLocs.empty() ? nullptr : &sourceLocs,
         lineMarks.empty() ? nullptr : &lineMarks,
         preFoldAccesses.empty() ? nullptr : &preFoldAccesses);
+    const std::string& output = outputDoc.text;
     if (stats) {
         const double elapsedMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - started).count();

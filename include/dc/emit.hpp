@@ -119,7 +119,56 @@ struct LineMark {
 };
 using FnLineMarks = std::unordered_map<uint32_t, std::vector<LineMark>>;
 
-std::string emitFunction(
+// One classified token of emitted C text, for bidirectional token mapping
+// (C token -> machine address / symbol / variable / type). Coordinates are
+// 1-based line numbers and 0-based byte columns; `colEnd` is exclusive and
+// every span lies on a single line. Whitespace runs (spaces/tabs/CR) are
+// emitted as Kind::Text; the '\n' characters themselves carry no span.
+//
+// Provenance fields:
+//   insnAddr — the machine instruction address the token denotes when the
+//              printed text honestly encodes one: `L_<hex>`/`L_cont_<hex>`
+//              goto labels and label definitions (the block's start
+//              address), `sub_<hex>`/`str_<hex>` address-derived names, and
+//              `/* name @ 0x<addr> */` header comments. 0 = no address info
+//              (the IR has no per-statement instruction addresses yet).
+//   symbolId / varId / typeId — reserved for resolved symbol, variable, and
+//              type identities. Always 0 for now; populated once the IR
+//              carries provenance (Phase 0 follow-up).
+struct TokenSpan {
+    enum class Kind {
+        Text,        // whitespace runs
+        Keyword,     // C keywords and qualifiers (if/for/return/struct/...)
+        Type,        // builtin/typedef type names (int32_t, uint8_t, void, ...)
+        Identifier,  // other identifiers (variables, tags, member names)
+        Function,    // identifier immediately followed by '('
+        Constant,    // numeric literals, char and string literals
+        Comment,     // // and /* */ comments
+        Punct        // operators and punctuation
+    };
+
+    int line = 0;
+    int colStart = 0;
+    int colEnd = 0;
+    Kind kind = Kind::Text;
+    uint32_t insnAddr = 0;
+    uint32_t symbolId = 0;
+    uint32_t varId = 0;
+    uint32_t typeId = 0;
+};
+
+// Emitted C text plus its token-level annotation. `text` is exactly what the
+// emitter produced before — byte-identical to the historical std::string
+// return. The implicit conversion keeps string-typed call sites (tests,
+// string concatenation) working unchanged; new code should use `.text`.
+struct EmitDocument {
+    std::string text;
+    std::vector<TokenSpan> spans;
+
+    operator const std::string&() const { return text; }
+};
+
+EmitDocument emitFunction(
     Function& fn, const ElfFile& elf, bool structure = true,
     const std::unordered_map<uint32_t, std::string>* callReturns = nullptr,
     const std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>>* callParams = nullptr,
@@ -130,7 +179,7 @@ std::string emitFunction(
     const FnFrameSlots* frameSlots = nullptr,
     const FnSourceLocs* sourceLocs = nullptr,
     const FnLineMarks* lineMarks = nullptr);
-std::string emitProgram(std::vector<Function>& functions, const ElfFile& elf, bool structure = true,
+EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, bool structure = true,
                         const TypeOverrides* typeOverrides = nullptr,
                         const StructOverrides* structOverrides = nullptr,
                         const FnRegNames* regNames = nullptr,

@@ -51,6 +51,13 @@ ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
                                   const ElfFile& elf,
                                   const ObjectAccessWidths* preFold);
 void appendCStringBody(std::string& out, std::string_view text);
+// Post-pass over finished emitted C text (emit_doc.cpp): lexes it into
+// TokenSpans with kind classification and insnAddr provenance for tokens
+// whose printed text honestly encodes a machine address (L_<hex> labels,
+// sub_<hex>/str_<hex> names, `/* name @ 0x<addr> */` comments). `knownAddrs`
+// gates the address resolution so coincidental identifiers never tag.
+EmitDocument finalizeEmitDocument(std::string text,
+                                  const std::unordered_set<uint32_t>& knownAddrs);
 std::string stringComment(const ElfString& str);
 std::string loadType(uint32_t width, bool signExt);
 

@@ -155,6 +155,39 @@ struct ConstInitPlan {
 };
 
 
+// Addresses the emitted text can honestly name back to machine code:
+// function/block start addresses, decode-halt PCs, ELF symbol/object/
+// string addresses, and direct branch/call targets. finalizeEmitDocument
+// gates insnAddr provenance on this set so only genuinely address-derived
+// tokens (L_<hex> labels, sub_<hex>/str_<hex> names, `/* name @ 0x<addr> */`
+// comments) get tagged — a coincidental identifier never does.
+void collectEmitAddrs(const Function& fn, const ElfFile& elf,
+                      std::unordered_set<uint32_t>& out) {
+    if (fn.address) out.insert(fn.address);
+    if (fn.decodeHaltPc) out.insert(fn.decodeHaltPc);
+    for (const BasicBlock& b : fn.blocks) {
+        if (b.start) out.insert(b.start);
+        const Terminator& t = b.term;
+        if (t.target) out.insert(t.target);
+        if (t.fallthrough) out.insert(t.fallthrough);
+        if (t.switchDefault) out.insert(t.switchDefault);
+        for (const auto& [v, tgt] : t.switchCases)
+            if (tgt) out.insert(tgt);
+        for (const Stmt& s : b.stmts) {
+            if (s.kind == StmtKind::Call && s.callee &&
+                s.callee->kind == Expr::Kind::Imm)
+                out.insert(static_cast<uint32_t>(s.callee->imm));
+        }
+    }
+    for (const ElfSymbol& sym : elf.symbols())
+        if (sym.value) out.insert(sym.value);
+    for (const ElfSymbol& obj : elf.objects())
+        if (obj.value) out.insert(obj.value);
+    for (const ElfString& str : elf.strings())
+        if (str.addr) out.insert(str.addr);
+}
+
+
 class Structurer {
 public:
     Structurer(Function& fn, const ElfFile& elf, bool returnsValue,
@@ -3357,7 +3390,7 @@ private:
 
 }  // namespace
 
-std::string emitFunction(Function& fn, const ElfFile& elf, bool structure,
+EmitDocument emitFunction(Function& fn, const ElfFile& elf, bool structure,
                          const std::unordered_map<uint32_t, std::string>* callReturns,
                          const std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>>* callParams,
                          const TypeOverrides* typeOverrides,
@@ -3386,10 +3419,12 @@ std::string emitFunction(Function& fn, const ElfFile& elf, bool structure,
     Emitter emitter(fn, elf, structure, callReturns, callParams, typeOverrides,
                     scalarObjects, structOverrides, regNames, frameSlots,
                     sourceLocs, lineMarks);
-    return emitter.emit();
+    std::unordered_set<uint32_t> addrs;
+    collectEmitAddrs(fn, elf, addrs);
+    return finalizeEmitDocument(emitter.emit(), addrs);
 }
 
-std::string emitProgram(std::vector<Function>& functions, const ElfFile& elf, bool structure,
+EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, bool structure,
                         const TypeOverrides* typeOverrides,
                         const StructOverrides* structOverrides,
                         const FnRegNames* regNames,
@@ -3836,10 +3871,12 @@ std::string emitProgram(std::vector<Function>& functions, const ElfFile& elf, bo
         if (elf.pltExternAt(functions[i].address)) continue;
         out += emitFunction(functions[i], elf, structure, &fnCallReturns[functions[i].address],
                             &fnCallParams[functions[i].address], typeOverrides, &scalarObjs,
-                            structOverrides, regNames, frameSlots, sourceLocs, lineMarks);
+                            structOverrides, regNames, frameSlots, sourceLocs, lineMarks).text;
         if (i + 1 < functions.size()) out += "\n";
     }
-    return out;
+    std::unordered_set<uint32_t> addrs;
+    for (const Function& fn : functions) collectEmitAddrs(fn, elf, addrs);
+    return finalizeEmitDocument(std::move(out), addrs);
 }
 
 }  // namespace dc
