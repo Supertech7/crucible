@@ -398,16 +398,20 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
                 for (const auto& [r, fo] : validFp) {
                     if (fpOffsetOf(stmt.addr, r, fo, off, arch) &&
                         promotable(off, stmt.width)) {
-                        kept.push_back(Stmt::makeAssign(
-                            slotReg(static_cast<int>(off), arch), rewrite(stmt.value, cur)));
+                        Stmt promoted_ = Stmt::makeAssign(
+                            slotReg(static_cast<int>(off), arch), rewrite(stmt.value, cur));
+                        promoted_.insnAddr = stmt.insnAddr;
+                        kept.push_back(std::move(promoted_));
                         promoted = true;
                         break;
                     }
                 }
                 if (!promoted && spOffsetOf(stmt.addr, cur, off, arch) &&
                     promotable(off, stmt.width)) {
-                    kept.push_back(Stmt::makeAssign(
-                        slotReg(static_cast<int>(off), arch), rewrite(stmt.value, cur)));
+                    Stmt promoted_ = Stmt::makeAssign(
+                        slotReg(static_cast<int>(off), arch), rewrite(stmt.value, cur));
+                    promoted_.insnAddr = stmt.insnAddr;
+                    kept.push_back(std::move(promoted_));
                     promoted = true;
                 }
                 if (promoted) continue;

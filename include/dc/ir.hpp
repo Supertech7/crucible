@@ -325,6 +325,12 @@ struct Stmt {
     // the emitter prints a return statement instead of `a0 = f(...)`.
     bool retResult = false;
 
+    // Address of the machine instruction(s) that produced this node; 0 when
+    // not attributable (e.g. statements synthesized by passes). All stmts an
+    // instruction expands to (atomic lr/amo pairs, CSR staging, call arg
+    // setup) share the same insnAddr.
+    Addr insnAddr = 0;
+
     static Stmt makeAssign(uint32_t dst, ExprPtr value);
     static Stmt makeStore(ExprPtr addr, ExprPtr value, uint32_t width,
                           uint32_t fpSize = 0);
@@ -381,6 +387,13 @@ struct Terminator {
     ExprPtr switchIndex;
     std::vector<std::pair<int64_t, Addr>> switchCases;
     Addr switchDefault = 0;
+
+    // Address of the machine instruction that produced this terminator; 0
+    // when not attributable (CFG-synthesized edges such as the emit_prep
+    // latch jump). Terminators rewritten in place (Fall -> Return at
+    // function end, Jump -> TailCall/IndirectJump) keep the original
+    // instruction's address.
+    Addr insnAddr = 0;
 };
 
 struct BasicBlock {

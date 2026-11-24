@@ -166,7 +166,11 @@ bool buildInlineBody(const Function& callee, const Stmt& call, bool keepA0,
         if (!safe) {
             const uint32_t t = allocTmp();
             if (t == arch.conv.zeroReg) return false;
-            out.push_back(Stmt::makeAssign(t, call.args[i]));
+            Stmt staged = Stmt::makeAssign(t, call.args[i]);
+            // The staged argument is evaluated at the call site: attribute
+            // it to the call instruction that produced the argument expr.
+            staged.insnAddr = call.insnAddr;
+            out.push_back(std::move(staged));
             env[areg] = Expr::makeReg(t);
         } else {
             env[areg] = call.args[i];
@@ -209,8 +213,12 @@ bool buildInlineBody(const Function& callee, const Stmt& call, bool keepA0,
     if (b.term.retVal) {
         if (!readsOk(b.term.retVal)) return false;
         if (keepA0) {
-            out.push_back(Stmt::makeAssign(
-                arch.conv.retReg, substRegEnv(b.term.retVal, env, arch)));
+            Stmt retAssign = Stmt::makeAssign(
+                arch.conv.retReg, substRegEnv(b.term.retVal, env, arch));
+            // Materializes the callee's return value at the call/branch
+            // instruction that produced the terminator.
+            retAssign.insnAddr = b.term.insnAddr;
+            out.push_back(std::move(retAssign));
         }
     }
     return true;

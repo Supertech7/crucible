@@ -137,6 +137,43 @@ void testLift() {
     CHECK(lifted.stmts[0].value->imm == 0x12345000);
 }
 
+void testInsnAddr() {
+    dc::Insn insn;
+
+    // Single-stmt instruction: the Assign carries the instruction pc.
+    CHECK(dc::decodeInsn(0x1000, 0xff010113, insn));
+    auto lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 1);
+    CHECK(lifted.stmts[0].insnAddr == 0x1000);
+    CHECK(lifted.term.insnAddr == 0x1000);
+
+    // Branch: the CondJump terminator carries the branch address.
+    CHECK(dc::decodeInsn(0x2000, 0x00050463, insn));
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.term.kind == dc::TermKind::CondJump);
+    CHECK(lifted.term.insnAddr == 0x2000);
+
+    // jal ra: the Call stmt and the (Fall) terminator share the pc.
+    CHECK(dc::decodeInsn(0x3000, 0x008000ef, insn));
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 1);
+    CHECK(lifted.stmts[0].insnAddr == 0x3000);
+    CHECK(lifted.term.insnAddr == 0x3000);
+
+    // lr.w a0, (a1): expands to load-assign + atomic store — both share
+    // the instruction address.
+    CHECK(dc::decodeInsn(0x4000, 0x0805a52f, insn));
+    lifted = dc::liftInsn(insn);
+    CHECK(lifted.stmts.size() == 2);
+    for (const auto& s : lifted.stmts) CHECK(s.insnAddr == 0x4000);
+
+    // Factory-built (pass-synthesized) nodes have no provenance.
+    dc::Stmt synth = dc::Stmt::makeAssign(dc::rv::A0, dc::Expr::makeImm(1));
+    CHECK(synth.insnAddr == 0);
+    dc::Terminator synthTerm;
+    CHECK(synthTerm.insnAddr == 0);
+}
+
 void testExpressions() {
     using dc::BinOp;
     using dc::Expr;
@@ -12098,6 +12135,7 @@ void testReSsaFreshSnapshot() {
 int main() {
     testDecode();
     testLift();
+    testInsnAddr();
     testExpressions();
     testRv32Wrap();
     testRv32DivRem();

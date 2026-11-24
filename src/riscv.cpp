@@ -1804,6 +1804,14 @@ LiftedInsn liftInsn(const Insn& insn) {
             break;
     }
 
+    // Instruction-address provenance: every node this instruction produced
+    // (all stmts plus the terminator) shares the instruction's pc —
+    // multi-statement expansions (atomic lr/amo pairs, CSR staging) have no
+    // finer attribution. insn.pc is 0 when the decoder left it unset, which
+    // matches the "0 = unknown" convention.
+    for (auto& s : out.stmts) s.insnAddr = insn.pc;
+    out.term.insnAddr = insn.pc;
+
     return out;
 }
 
