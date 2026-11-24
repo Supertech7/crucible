@@ -140,7 +140,7 @@ std::string paramList(const Signature& sig, const TypeMap* types,
 }
 
 
-const SigOverride* findOverride(const TypeOverrides* overrides, uint32_t addr) {
+const SigOverride* findOverride(const TypeOverrides* overrides, Addr addr) {
     if (!overrides) return nullptr;
     const auto it = overrides->find(addr);
     return it == overrides->end() ? nullptr : &it->second;
@@ -189,7 +189,7 @@ std::string signatureText(const Signature& sig, const TypeMap* types,
 }
 
 
-std::string functionNameAt(const ElfFile& elf, uint32_t addr) {
+std::string functionNameAt(const ElfFile& elf, Addr addr) {
     if (const ElfSymbol* sym = elf.functionAt(addr)) return sanitizeName(sym->name);
     return "sub_" + hexDigits(addr);
 }
@@ -210,19 +210,21 @@ std::string ptrObjRhs(const std::string& rhs, const std::string& ptrTy) {
 // Compile-time address of a pure Imm / Add / Sub expression tree. The IR
 // folds these to a single Imm long before emission; this is a safety net
 // for shapes that survive un-folded.
-bool constAddrOf(const ExprPtr& e, uint32_t& out, int depth) {
+bool constAddrOf(const ExprPtr& e, Addr& out, int depth) {
     if (!e || depth > 16) return false;
     if (e->kind == Expr::Kind::Imm) {
         if (e->imm < 0 || e->imm > 0xffffffffLL) return false;
-        out = static_cast<uint32_t>(e->imm);
+        out = static_cast<Addr>(e->imm);
         return true;
     }
     if (e->kind == Expr::Kind::Bin &&
         (e->binOp == BinOp::Add || e->binOp == BinOp::Sub)) {
-        uint32_t a = 0, b = 0;
+        Addr a = 0, b = 0;
         if (!constAddrOf(e->lhs, a, depth + 1) ||
             !constAddrOf(e->rhs, b, depth + 1)) return false;
-        out = e->binOp == BinOp::Add ? a + b : a - b;
+        // RV32 wrap: address arithmetic was uint32_t.
+        out = maskAddr(e->binOp == BinOp::Add ? a + b : a - b,
+                       rv32Arch().addrBits);
         return true;
     }
     return false;
@@ -236,7 +238,7 @@ bool constAddrOf(const ExprPtr& e, uint32_t& out, int depth) {
 const ElfExternal* externCalleeSym(const ElfFile& elf, const ExprPtr& callee) {
     if (!callee || callee->kind != Expr::Kind::Load || callee->width != 4)
         return nullptr;
-    uint32_t slot = 0;
+    Addr slot = 0;
     if (!constAddrOf(callee->lhs, slot)) return nullptr;
     int32_t addend = 0;
     const ElfExternal* ext = elf.externAt(slot, &addend);
@@ -358,7 +360,7 @@ std::string callText(const ElfFile& elf, const ExprPtr& callee, int argCount,
 // proven void cannot be returned — emit `f(args); return a0;` instead (the
 // post-call a0 is unknowable, matching the clobber model).
 std::string retCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
-                        uint32_t target, int argCount, int fpArgCount,
+                        Addr target, int argCount, int fpArgCount,
                         const TypeMap* types,
                         const std::vector<ExprPtr>* args,
                         const StructMap* structs,
@@ -378,7 +380,7 @@ std::string retCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
 // Same for a conditional edge: yields the statement following `if (c) ` —
 // `return f(...);` or a braced `{ f(...); return a0; }` for void callees.
 std::string condCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
-                         uint32_t target, int argCount, int fpArgCount,
+                         Addr target, int argCount, int fpArgCount,
                          const TypeMap* types,
                          const StructMap* structs,
                          const ScalarObjectMap* scalarObjs,
@@ -399,7 +401,7 @@ std::string condCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
 // other statement touches it.
 bool voidTailCallNeedsA0(const Function& fn, const ElfFile& elf,
                          CalleeTypes* calleeTypes) {
-    std::unordered_set<uint32_t> starts;
+    std::unordered_set<Addr> starts;
     for (const auto& b : fn.blocks) starts.insert(b.start);
     for (const auto& b : fn.blocks) {
         if (!b.stmts.empty() && b.stmts.back().retResult &&
@@ -410,7 +412,7 @@ bool voidTailCallNeedsA0(const Function& fn, const ElfFile& elf,
             !callReturnsValue(elf, calleeTypes, Expr::makeImm(t.target)))
             return true;
         if (t.kind == TermKind::CondJump) {
-            for (const uint32_t edge : {t.target, t.fallthrough}) {
+            for (const Addr edge : {t.target, t.fallthrough}) {
                 if (!starts.count(edge) &&
                     !callReturnsValue(elf, calleeTypes, Expr::makeImm(edge)))
                     return true;
@@ -727,7 +729,7 @@ std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types,
 
 std::pair<int, int> knownArities(
     const ElfFile& elf, const ExprPtr& callee, int fbInt, int fbFp,
-    std::unordered_map<uint32_t, std::pair<int, int>>& cache) {
+    std::unordered_map<Addr, std::pair<int, int>>& cache) {
     if (!callee || callee->kind != Expr::Kind::Imm) return {fbInt, fbFp};
     const uint32_t addr = static_cast<uint32_t>(callee->imm);
     auto cached = cache.find(addr);
@@ -764,8 +766,8 @@ std::pair<int, int> knownArities(
 
 
 void refineCallArgCounts(Function& fn, const ElfFile& elf,
-                         std::unordered_map<uint32_t, std::pair<int, int>>& cache) {
-    std::unordered_map<uint32_t, int> blockAt;
+                         std::unordered_map<Addr, std::pair<int, int>>& cache) {
+    std::unordered_map<Addr, int> blockAt;
     for (const auto& block : fn.blocks) blockAt[block.start] = block.id;
     for (auto& block : fn.blocks) {
         for (auto& stmt : block.stmts) {

@@ -16,7 +16,7 @@ Result<Function> buildFunction(const ElfFile& elf, const ElfSymbol& symbol);
 
 // Effective byte extent of a function symbol: sym.value+size, or — for
 // size==0 symbols — the section end clamped to the next symtab function.
-uint32_t functionEnd(const ElfFile& elf, const ElfSymbol& symbol);
+Addr functionEnd(const ElfFile& elf, const ElfSymbol& symbol);
 
 // Function discovery for stripped ELFs (section headers present, no function
 // symbols): recursive traversal from the entry point records direct call and

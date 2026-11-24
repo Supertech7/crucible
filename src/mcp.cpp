@@ -655,7 +655,7 @@ struct McpSession {
     std::string exePath;
     std::string argv0;
     std::string defaultPath;
-    std::optional<uint32_t> rawBase;
+    std::optional<Addr> rawBase;
     // Optional in-process runner (persistent session fast path). When it
     // returns a result the spawn path is skipped entirely.
     CliRunner inProcess;
@@ -686,7 +686,7 @@ struct McpSession {
         std::vector<std::string> argv = sessionArgs;
         if (rawBase) {
             char buf[16];
-            std::snprintf(buf, sizeof(buf), "0x%08x", *rawBase);
+            std::snprintf(buf, sizeof(buf), "0x%08x", static_cast<uint32_t>(*rawBase));
             argv.push_back("--raw");
             argv.push_back(buf);
         }
@@ -1248,7 +1248,7 @@ std::string currentExePath() {
 
 int runMcpServer(const std::string& exePath, const std::string& argv0,
                  const std::string& defaultPath,
-                 std::optional<uint32_t> rawBase, CliRunner inProcess) {
+                 std::optional<Addr> rawBase, CliRunner inProcess) {
     McpSession session;
     session.exePath = exePath;
     session.argv0 = argv0;

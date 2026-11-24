@@ -21,7 +21,7 @@ struct SigOverride {
     bool variadic = false;       // append `...` to the parameter list
 };
 
-using TypeOverrides = std::unordered_map<uint32_t, SigOverride>;
+using TypeOverrides = std::unordered_map<Addr, SigOverride>;
 
 // DWARF-derived aggregate layout for one parameter register: the real
 // struct name plus member names/offsets/widths. The emitter merges these
@@ -42,13 +42,13 @@ struct StructOverride {
     std::vector<StructMemberOverride> members;
 };
 using StructOverrides =
-    std::unordered_map<uint32_t, std::unordered_map<uint32_t, StructOverride>>;
+    std::unordered_map<Addr, std::unordered_map<uint32_t, StructOverride>>;
 
 // DWARF-derived parameter names: fnAddr -> ABI register -> printed name.
 // When present, every read/write of that register prints the source name
 // (`s`, `n`, ...) instead of the ABI name (`a0`, `a1`, ...).
 using RegNames = std::unordered_map<uint32_t, std::string>;
-using FnRegNames = std::unordered_map<uint32_t, RegNames>;
+using FnRegNames = std::unordered_map<Addr, RegNames>;
 
 // DWARF-derived stack-slot names: fnAddr -> slots. A slot's `fbreg` is
 // the DW_OP_fbreg offset relative to the frame base (s0 for RV32 GCC);
@@ -69,7 +69,7 @@ struct FrameSlot {
     int structSize = 0;
 };
 using FrameSlots = std::vector<FrameSlot>;
-using FnFrameSlots = std::unordered_map<uint32_t, FrameSlots>;
+using FnFrameSlots = std::unordered_map<Addr, FrameSlots>;
 
 // A named data object whose every absolute-addressed access is a single
 // load/store of exactly the object's size at its base — emitted as a scalar
@@ -86,7 +86,7 @@ struct ScalarObject {
     uint32_t elemWidth = 0;
     uint32_t count = 0;
 };
-using ScalarObjectMap = std::unordered_map<uint32_t, ScalarObject>;
+using ScalarObjectMap = std::unordered_map<Addr, ScalarObject>;
 
 // Per-address access record for STT_OBJECT typing: every absolute access
 // width, plus the signExt flag of each Load access (empty when the address
@@ -98,7 +98,7 @@ struct ObjectAccessInfo {
 // Absolute-address access records keyed by access address. Merged from
 // pre-fold captures (foldConstDataLoads erases the immediates) and the
 // post-simplify IR scan so read-only-data objects still recover their type.
-using ObjectAccessWidths = std::unordered_map<uint32_t, ObjectAccessInfo>;
+using ObjectAccessWidths = std::unordered_map<Addr, ObjectAccessInfo>;
 
 // DWARF-derived source locations: fnAddr -> {file, line} from
 // DW_AT_decl_file/decl_line resolved through the .debug_line file table.
@@ -107,17 +107,17 @@ struct SourceLoc {
     std::string file;
     int line = 0;
 };
-using FnSourceLocs = std::unordered_map<uint32_t, SourceLoc>;
+using FnSourceLocs = std::unordered_map<Addr, SourceLoc>;
 
 // DWARF line-program rows for goto-target labels: fnAddr -> sorted
 // (address, file, line) marks. A label at block address A prints the line
 // of the last row at or before A.
 struct LineMark {
-    uint32_t addr = 0;
+    Addr addr = 0;
     std::string file;
     int line = 0;
 };
-using FnLineMarks = std::unordered_map<uint32_t, std::vector<LineMark>>;
+using FnLineMarks = std::unordered_map<Addr, std::vector<LineMark>>;
 
 // One classified token of emitted C text, for bidirectional token mapping
 // (C token -> machine address / symbol / variable / type). Coordinates are
@@ -151,7 +151,7 @@ struct TokenSpan {
     int colStart = 0;
     int colEnd = 0;
     Kind kind = Kind::Text;
-    uint32_t insnAddr = 0;
+    Addr insnAddr = 0;
     uint32_t symbolId = 0;
     uint32_t varId = 0;
     uint32_t typeId = 0;
@@ -170,8 +170,8 @@ struct EmitDocument {
 
 EmitDocument emitFunction(
     Function& fn, const ElfFile& elf, bool structure = true,
-    const std::unordered_map<uint32_t, std::string>* callReturns = nullptr,
-    const std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>>* callParams = nullptr,
+    const std::unordered_map<Addr, std::string>* callReturns = nullptr,
+    const std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>* callParams = nullptr,
     const TypeOverrides* typeOverrides = nullptr,
     const ScalarObjectMap* scalarObjects = nullptr,
     const StructOverrides* structOverrides = nullptr,

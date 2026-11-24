@@ -172,7 +172,7 @@ void foldConstCalls(std::vector<Function>& fns) {
     // call graph visible). Running before the const-fold rounds lets the
     // spliced statements take part in the usual fixpoint simplification.
     inlineTrivialCallees(fns);
-    std::unordered_map<uint32_t, const Function*> byAddr;
+    std::unordered_map<Addr, const Function*> byAddr;
     for (const auto& f : fns) byAddr[f.address] = &f;
     for (int round = 0; round < 8; ++round) {
         bool changed = false;
@@ -181,7 +181,7 @@ void foldConstCalls(std::vector<Function>& fns) {
             // Lazily computed per function: block-start set for the
             // leaving-function CondJump check, and live-out sets proving
             // no successor block reads the call's a0 result.
-            std::unordered_map<uint32_t, int> blockAt;
+            std::unordered_map<Addr, int> blockAt;
             std::vector<std::set<uint32_t>> liveOut;
             bool auxDone = false;
             for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
@@ -495,21 +495,21 @@ void foldConstCalls(std::vector<Function>& fns) {
 
 void inlineTrivialCallees(std::vector<Function>& fns) {
     if (fns.size() < 2) return;
-    std::unordered_map<uint32_t, size_t> fnIndex;
+    std::unordered_map<Addr, size_t> fnIndex;
     for (size_t i = 0; i < fns.size(); ++i) fnIndex[fns[i].address] = i;
 
     // Count every call site per target address across the whole program:
     // Call statements, tail calls, and conditional tail calls (a CondJump
     // whose target leaves the function) all consume the callee.
-    std::unordered_map<uint32_t, int> sites;
+    std::unordered_map<Addr, int> sites;
     for (const auto& fn : fns) {
-        std::unordered_set<uint32_t> starts;
+        std::unordered_set<Addr> starts;
         for (const auto& b : fn.blocks) starts.insert(b.start);
         for (const auto& b : fn.blocks) {
             for (const auto& s : b.stmts) {
                 if (s.kind == StmtKind::Call && s.callee &&
                     s.callee->kind == Expr::Kind::Imm) {
-                    ++sites[static_cast<uint32_t>(s.callee->imm)];
+                    ++sites[static_cast<Addr>(static_cast<uint32_t>(s.callee->imm))];
                 }
             }
             const Terminator& t = b.term;
@@ -527,8 +527,8 @@ void inlineTrivialCallees(std::vector<Function>& fns) {
     }
 
     // Candidate check cache: address -> shape result (dsts unused here).
-    std::unordered_map<uint32_t, bool> candidateOk;
-    const auto isCandidate = [&](uint32_t addr) -> bool {
+    std::unordered_map<Addr, bool> candidateOk;
+    const auto isCandidate = [&](Addr addr) -> bool {
         const auto it = candidateOk.find(addr);
         if (it != candidateOk.end()) return it->second;
         bool ok = false;
@@ -554,8 +554,8 @@ void inlineTrivialCallees(std::vector<Function>& fns) {
                 bool done = false;
                 if (lifted && s.kind == StmtKind::Call && s.callee &&
                     s.callee->kind == Expr::Kind::Imm) {
-                    const uint32_t addr =
-                        static_cast<uint32_t>(s.callee->imm);
+                    const Addr addr =
+                        static_cast<Addr>(static_cast<uint32_t>(s.callee->imm));
                     const auto sit = sites.find(addr);
                     if (sit != sites.end() && sit->second == 1 &&
                         isCandidate(addr)) {

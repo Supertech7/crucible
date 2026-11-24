@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dc/arch.hpp"
 #include "dc/result.hpp"
 
 #include <cstdint>
@@ -43,7 +44,7 @@ using CliRunner =
 // Returns the process exit code (0 on clean EOF/shutdown).
 int runMcpServer(const std::string& exePath, const std::string& argv0,
                  const std::string& defaultPath,
-                 std::optional<uint32_t> rawBase, CliRunner inProcess = {});
+                 std::optional<Addr> rawBase, CliRunner inProcess = {});
 
 // Best-effort absolute path of the running executable, used to re-invoke
 // the CLI for tool calls. Returns empty when it cannot be determined;

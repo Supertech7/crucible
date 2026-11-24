@@ -233,7 +233,7 @@ void recoverArithIdioms(Function& fn) {
     // explicit reads plus the same implicit ABI reads liveOutSets models
     // (bare `return` reads a0; a tail call or function-leaving CondJump with
     // no folded tailArgs reads a0..a{argCount-1}) keeps those exact.
-    std::unordered_set<uint32_t> blockStarts;
+    std::unordered_set<Addr> blockStarts;
     for (const auto& b : fn.blocks) blockStarts.insert(b.start);
     const auto liveOut = liveOutSets(fn);
     for (int bi = 0; bi < nb; ++bi) {

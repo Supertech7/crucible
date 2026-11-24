@@ -5,8 +5,8 @@ using namespace detail;
 
 
 std::unordered_map<uint32_t, std::string> inferRegTypes(
-    const Function& fn, const std::unordered_map<uint32_t, std::string>* callReturns,
-    const std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>>* callParams,
+    const Function& fn, const std::unordered_map<Addr, std::string>* callReturns,
+    const std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>* callParams,
     std::unordered_set<uint32_t>* ptrBlocked) {
     std::unordered_map<uint32_t, UseInfo> uses;
     std::unordered_map<uint32_t, std::vector<ExprPtr>> assignDefs;
@@ -26,7 +26,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
     std::unordered_set<uint32_t> allRegs;
     // Block start addresses: a CondJump targeting one is an internal branch;
     // a target outside the function is a conditional tail call.
-    std::unordered_set<uint32_t> blockStarts;
+    std::unordered_set<Addr> blockStarts;
     for (const auto& b : fn.blocks) blockStarts.insert(b.start);
 
     // Interprocedural argument feedback: for each call argument position i,
@@ -35,7 +35,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
     // the explicit argument expressions (Call stmt args / folded tailArgs);
     // implicitArgs > 0 means positions beyond the explicit exprs read
     // Reg(A0+i) implicitly (unfolded tail-call ABI registers).
-    const auto argTypeFeedback = [&](uint32_t calleeAddr,
+    const auto argTypeFeedback = [&](Addr calleeAddr,
                                      const std::vector<ExprPtr>& argExprs,
                                      int implicitArgs) {
         if (!callParams) return;
@@ -78,13 +78,13 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                     if (callReturns && stmt.callee &&
                         stmt.callee->kind == Expr::Kind::Imm) {
                         const auto it = callReturns->find(
-                            static_cast<uint32_t>(stmt.callee->imm));
+                            static_cast<Addr>(static_cast<uint32_t>(stmt.callee->imm)));
                         if (it != callReturns->end()) {
                             callRetDefs[rv::A0].push_back(scalarTyFromName(it->second));
                         }
                     }
                     if (stmt.callee && stmt.callee->kind == Expr::Kind::Imm)
-                        argTypeFeedback(static_cast<uint32_t>(stmt.callee->imm),
+                        argTypeFeedback(static_cast<Addr>(static_cast<uint32_t>(stmt.callee->imm)),
                                         stmt.args, 0);
                     break;
                 case StmtKind::Syscall:

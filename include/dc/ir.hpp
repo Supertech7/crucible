@@ -1,5 +1,7 @@
 #pragma once
 
+#include "dc/arch.hpp"
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -170,10 +172,10 @@ struct Stmt;
 struct Terminator;
 struct Function;
 
-void collectExprImms(const ExprPtr& expr, std::unordered_set<uint32_t>& imms);
-void collectStmtImms(const Stmt& stmt, std::unordered_set<uint32_t>& imms);
-void collectTermImms(const Terminator& term, std::unordered_set<uint32_t>& imms);
-void collectFunctionImms(const Function& fn, std::unordered_set<uint32_t>& imms);
+void collectExprImms(const ExprPtr& expr, std::unordered_set<Addr>& imms);
+void collectStmtImms(const Stmt& stmt, std::unordered_set<Addr>& imms);
+void collectTermImms(const Terminator& term, std::unordered_set<Addr>& imms);
+void collectFunctionImms(const Function& fn, std::unordered_set<Addr>& imms);
 
 // ---------------------------------------------------------------------------
 // RV32I registers
@@ -343,8 +345,8 @@ enum class TermKind {
 
 struct Terminator {
     TermKind kind = TermKind::Fall;
-    uint32_t target = 0;       // Jump / CondJump / TailCall
-    uint32_t fallthrough = 0;  // CondJump
+    Addr target = 0;       // Jump / CondJump / TailCall
+    Addr fallthrough = 0;  // CondJump
     ExprPtr cond;              // CondJump
     ExprPtr targetExpr;        // IndirectJump
     ExprPtr retVal;            // Return: folded `a0 = expr; return` value
@@ -364,14 +366,14 @@ struct Terminator {
     // emitted as gotos. switchDefault is the out-of-range target block start.
     bool isSwitch = false;
     ExprPtr switchIndex;
-    std::vector<std::pair<int64_t, uint32_t>> switchCases;
-    uint32_t switchDefault = 0;
+    std::vector<std::pair<int64_t, Addr>> switchCases;
+    Addr switchDefault = 0;
 };
 
 struct BasicBlock {
     int id = -1;
-    uint32_t start = 0;
-    uint32_t end = 0;
+    Addr start = 0;
+    Addr end = 0;
     std::vector<Stmt> stmts;
     std::vector<std::string> disasm;
     Terminator term;
@@ -380,15 +382,15 @@ struct BasicBlock {
 
 struct Function {
     std::string name;
-    uint32_t address = 0;
-    uint32_t size = 0;
+    Addr address = 0;
+    Addr size = 0;
     int entry = 0;
     std::vector<BasicBlock> blocks;
     bool hasIndirectJump = false;
     // First address inside [address, address+size) that failed to decode
     // (0 = the whole extent decoded). Everything past it is absent from
     // blocks, so branches into it degrade to constant computed gotos.
-    uint32_t decodeHaltPc = 0;
+    Addr decodeHaltPc = 0;
 };
 
 }  // namespace dc

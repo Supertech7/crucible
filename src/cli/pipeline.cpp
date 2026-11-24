@@ -95,7 +95,7 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx) {
     auto& typeOverrides = ctx.typeOverrides;
     // Context-affecting options.
     const std::string& path = opt.path;
-    const std::optional<uint32_t>& rawBase = opt.rawBase;
+    const std::optional<Addr>& rawBase = opt.rawBase;
     const std::string& loadPath = opt.loadPath;
     const auto& renames = opt.renames;
     const auto& typeSpecs = opt.typeSpecs;
@@ -187,11 +187,11 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx) {
     // distinct symbols (e.g. a function and an external sharing OLD).
     struct RenameHit {
         bool external = false;  // externals have no address; identity is name
-        uint32_t value = 0;     // symbol-table identity (shared copies dedup)
+        Addr value = 0;          // symbol-table identity (shared copies dedup)
         std::string name;
     };
     const auto collectRenameHits = [&](const std::string& oldName,
-                                       bool byAddr, uint32_t addr) {
+                                       bool byAddr, Addr addr) {
         std::vector<RenameHit> hits;
         const auto scan = [&](const std::vector<dc::ElfSymbol>& syms) {
             for (const auto& s : syms) {
@@ -226,7 +226,7 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx) {
         return hits;
     };
     for (const auto& [oldName, newName] : renames) {
-        uint32_t renameAddr = 0;
+        Addr renameAddr = 0;
         const bool oldIsAddr = parseAddress(oldName, renameAddr);
         // Name matches take precedence over address matches, mirroring
         // the renameSymbol-then-renameSymbolAt order below.
@@ -316,7 +316,7 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx) {
     // emitter analyzes through CalleeTypes.
     // typeOverrides: ctx member (aliased above)
     for (const auto& [funcName, sigSpec] : typeSpecs) {
-        uint32_t addr = 0;
+        Addr addr = 0;
         if (!parseAddress(funcName, addr)) {
             int code = 0;
             const dc::ElfSymbol* sym =
@@ -476,8 +476,8 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     }
 
     if (!emulateWanted.empty()) {
-        uint32_t entry = 0;
-        if (uint32_t numeric = 0; parseAddress(emulateWanted, numeric)) {
+        Addr entry = 0;
+        if (Addr numeric = 0; parseAddress(emulateWanted, numeric)) {
             // Numeric target: any address is runnable, symbol or not.
             entry = numeric;
         } else {
@@ -527,7 +527,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                 std::cout << "  \"" << from << "\" [label=\""
                           << dotEscape(nodeName(graph, addr)) << "\\n0x" << hexPlain(addr)
                           << "\"];\n";
-                for (uint32_t callee : edges) {
+                for (Addr callee : edges) {
                     const std::string to = "n" + hexPlain(callee);
                     std::cout << "  \"" << from << "\" -> \"" << to
                               << "\" [label=\"" << dotEscape(nodeName(graph, callee))
@@ -568,19 +568,19 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                 return 2;
             }
             if (transitive && !all) {
-                std::unordered_set<uint32_t> seen;
-                std::vector<std::pair<uint32_t, int>> queue;
+                std::unordered_set<Addr> seen;
+                std::vector<std::pair<Addr, int>> queue;
                 for (const dc::ElfSymbol* sym : query) {
                     seen.insert(sym->value);
                     queue.push_back({sym->value, 0});
                 }
                 for (size_t qi = 0; qi < queue.size(); ++qi) {
-                    const uint32_t cur = queue[qi].first;
+                    const Addr cur = queue[qi].first;
                     const int depth = queue[qi].second;
                     if (maxDepth >= 0 && depth >= maxDepth) continue;
                     const auto it = graph.callees.find(cur);
                     if (it == graph.callees.end()) continue;
-                    for (uint32_t next : it->second) {
+                    for (Addr next : it->second) {
                         if (seen.insert(next).second) {
                             queue.push_back({next, depth + 1});
                             std::cout << nodeName(graph, next) << " @ " << hexAddr(next) << "\n";
@@ -592,7 +592,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             for (const dc::ElfSymbol* sym : query) {
                 const auto it = graph.callees.find(sym->value);
                 if (it == graph.callees.end()) continue;
-                for (uint32_t callee : it->second) printEdge(graph, sym->value, callee);
+                for (Addr callee : it->second) printEdge(graph, sym->value, callee);
             }
             return 0;
         }
@@ -606,15 +606,15 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             if (!target) return code;
             graph.byAddr[target->value] = target;
             if (transitive) {
-                std::unordered_set<uint32_t> seen{target->value};
-                std::vector<std::pair<uint32_t, int>> queue{{target->value, 0}};
+                std::unordered_set<Addr> seen{target->value};
+                std::vector<std::pair<Addr, int>> queue{{target->value, 0}};
                 for (size_t qi = 0; qi < queue.size(); ++qi) {
-                    const uint32_t cur = queue[qi].first;
+                    const Addr cur = queue[qi].first;
                     const int depth = queue[qi].second;
                     if (maxDepth >= 0 && depth >= maxDepth) continue;
                     const auto it = graph.callers.find(cur);
                     if (it == graph.callers.end()) continue;
-                    for (uint32_t next : it->second) {
+                    for (Addr next : it->second) {
                         if (seen.insert(next).second) {
                             queue.push_back({next, depth + 1});
                             std::cout << nodeName(graph, next) << " @ " << hexAddr(next) << "\n";
@@ -625,7 +625,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             }
             const auto it = graph.callers.find(target->value);
             if (it != graph.callers.end()) {
-                for (uint32_t caller : it->second) printEdge(graph, caller, target->value);
+                for (Addr caller : it->second) printEdge(graph, caller, target->value);
             }
             return 0;
         }
@@ -638,21 +638,21 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         if (!to) return code;
         graph.byAddr[to->value] = to;
 
-        std::unordered_map<uint32_t, uint32_t> parent;
-        std::unordered_set<uint32_t> seen;
-        std::vector<uint32_t> queue{from->value};
+        std::unordered_map<Addr, Addr> parent;
+        std::unordered_set<Addr> seen;
+        std::vector<Addr> queue{from->value};
         seen.insert(from->value);
         parent[from->value] = from->value;
         bool found = false;
         for (size_t qi = 0; qi < queue.size() && !found; ++qi) {
-            const uint32_t cur = queue[qi];
+            const Addr cur = queue[qi];
             if (cur == to->value) {
                 found = true;
                 break;
             }
             const auto it = graph.callees.find(cur);
             if (it == graph.callees.end()) continue;
-            for (uint32_t next : it->second) {
+            for (Addr next : it->second) {
                 if (seen.insert(next).second) {
                     parent[next] = cur;
                     queue.push_back(next);
@@ -664,8 +664,8 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                       << " to " << nodeName(graph, to->value) << "\n";
             return 1;
         }
-        std::vector<uint32_t> path;
-        for (uint32_t cur = to->value;; cur = parent[cur]) {
+        std::vector<Addr> path;
+        for (Addr cur = to->value;; cur = parent[cur]) {
             path.push_back(cur);
             if (cur == from->value) break;
         }
@@ -684,7 +684,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     if (all || ((xrefsOut || refsTarget) && wanted.empty())) {
         selected = functions;
     } else if (!wanted.empty()) {
-        uint32_t address = 0;
+        Addr address = 0;
         const bool numeric = parseAddress(wanted, address);
         for (const auto* sym : functions) {
             if (sym->name == wanted) {
@@ -735,14 +735,14 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     std::vector<QueueEntry> queue;
     queue.reserve(selected.size());
     for (const dc::ElfSymbol* sym : selected) queue.push_back({sym, 0});
-    std::unordered_set<uint32_t> enqueued;
+    std::unordered_set<Addr> enqueued;
     for (const QueueEntry& entry : queue) enqueued.insert(entry.sym->value);
 
     std::vector<dc::Function> built;
     int failures = 0;
     // --xrefs collects data-address immediates at build time: later folds
     // (foldConstDataLoads etc.) erase the address constants they consume.
-    std::unordered_map<uint32_t, std::unordered_set<uint32_t>> dataRefs;
+    std::unordered_map<Addr, std::unordered_set<Addr>> dataRefs;
     // Access widths folded loads had before they became constants; merged
     // into emitProgram's object typing.
     dc::ObjectAccessWidths preFoldAccesses;
@@ -869,9 +869,9 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                 const int nextDepth = depth + 1;
                 const bool expand = maxDepth < 0 || nextDepth <= maxDepth;
                 if (expand) {
-                    std::vector<uint32_t> targets;
+                    std::vector<Addr> targets;
                     collectCallTargets(fn, targets);
-                    for (uint32_t target : targets) {
+                    for (Addr target : targets) {
                         if (enqueued.count(target)) continue;
                         const dc::ElfSymbol* callee = elf->functionAt(target);
                         if (!callee || callee->value != target) continue;
@@ -898,13 +898,13 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     }
 
     if (xrefsOut) {
-        const std::unordered_set<uint32_t> emptyImms;
+        const std::unordered_set<Addr> emptyImms;
         for (const auto& fn : built) {
             const auto it = dataRefs.find(fn.address);
-            const std::unordered_set<uint32_t>& imms =
+            const std::unordered_set<Addr>& imms =
                 it != dataRefs.end() ? it->second : emptyImms;
             std::vector<std::string> refs;
-            for (const uint32_t addr : imms) {
+            for (const Addr addr : imms) {
                 DataRef ref = describeDataRef(*elf, addr);
                 if (!ref.text.empty()) refs.push_back(ref.text);
             }
@@ -926,7 +926,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         // address inside either.
         DataRef target;
         bool haveTarget = false;
-        uint32_t parsed = 0;
+        Addr parsed = 0;
         if (parseAddress(*refsTarget, parsed)) {
             target = describeDataRef(*elf, parsed);
             haveTarget = !target.text.empty();
@@ -939,7 +939,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                 }
             }
             if (!haveTarget && refsTarget->rfind("str_", 0) == 0) {
-                uint32_t saddr = 0;
+                Addr saddr = 0;
                 if (parseAddress("0x" + refsTarget->substr(4), saddr) &&
                     elf->stringAt(saddr)) {
                     target = describeDataRef(*elf, saddr);
@@ -952,14 +952,14 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                       << *refsTarget << "'\n";
             return 2;
         }
-        const std::unordered_set<uint32_t> emptyImms;
+        const std::unordered_set<Addr> emptyImms;
         std::vector<std::string> hits;
         for (const auto& fn : built) {
             const auto it = dataRefs.find(fn.address);
-            const std::unordered_set<uint32_t>& imms =
+            const std::unordered_set<Addr>& imms =
                 it != dataRefs.end() ? it->second : emptyImms;
             std::vector<std::string> mine;
-            for (const uint32_t addr : imms) {
+            for (const Addr addr : imms) {
                 DataRef ref = describeDataRef(*elf, addr);
                 const bool match =
                     (target.obj && ref.obj == target.obj) ||
@@ -1280,7 +1280,7 @@ static std::string contextKey(const CliOptions& opt) {
     contextKeyAdd(key, opt.path);
     if (opt.rawBase) {
         char buf[16];
-        std::snprintf(buf, sizeof(buf), "0x%08x", *opt.rawBase);
+        std::snprintf(buf, sizeof(buf), "0x%08x", static_cast<uint32_t>(*opt.rawBase));
         contextKeyAdd(key, buf);
     }
     contextKeyStamp(key, opt.path);
@@ -1422,7 +1422,7 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
         const unsigned hw = std::thread::hardware_concurrency();
         jobs = std::min(64u, std::max(1u, hw));
     } else {
-        uint32_t parsedJobs = 0;
+        Addr parsedJobs = 0;
         if (!parseAddress(jobsArg, parsedJobs) || parsedJobs > 64) {
             std::cerr << "error: --jobs must be between 0 and 64\n";
             return 2;
@@ -1431,13 +1431,13 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
             const unsigned hw = std::thread::hardware_concurrency();
             jobs = std::min(64u, std::max(1u, hw));
         } else {
-            jobs = parsedJobs;
+            jobs = static_cast<unsigned>(parsedJobs);
         }
     }
 
     int maxDepth = -1;
     if (!depthArg.empty()) {
-        uint32_t parsedDepth = 0;
+        Addr parsedDepth = 0;
         if (!parseAddress(depthArg, parsedDepth) || parsedDepth > 1024) {
             std::cerr << "error: --depth must be between 0 and 1024\n";
             return 2;

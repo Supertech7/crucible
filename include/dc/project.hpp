@@ -36,7 +36,7 @@ namespace dc {
 // emitProgram), pre-fold access widths, discovered string literals, and
 // the raw DwarfInfo itself.
 struct ProjectData {
-    std::vector<std::pair<uint32_t, std::string>> symbolNames;
+    std::vector<std::pair<Addr, std::string>> symbolNames;
     // Order matters: chained renames (a->b then b->c) must replay in the
     // same sequence they were applied.
     std::vector<std::pair<std::string, std::string>> externalRenames;

@@ -90,7 +90,7 @@ void simplifyFunction(Function& fn);
 // stable id; they stay valid until the Function's block/stms vectors are
 // reallocated, so consume the map before further IR transforms.
 using IndirectCallTargets =
-    std::unordered_map<const Stmt*, std::vector<uint32_t>>;
+    std::unordered_map<const Stmt*, std::vector<Addr>>;
 
 // Rewrites indirect-call callees that are provably a single executable
 // address on every path (must-constant propagation over the register IR)
@@ -165,8 +165,8 @@ void foldTwoArmSwitches(Function& fn);
 // is a bare Reg read contributes the callee param's type as a candidate for
 // that register (uint32_t params pull unsigned-ness back through wrappers).
 std::unordered_map<uint32_t, std::string> inferRegTypes(
-    const Function& fn, const std::unordered_map<uint32_t, std::string>* callReturns = nullptr,
-    const std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>>* callParams = nullptr,
+    const Function& fn, const std::unordered_map<Addr, std::string>* callReturns = nullptr,
+    const std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>* callParams = nullptr,
     std::unordered_set<uint32_t>* ptrBlocked = nullptr);
 
 // SSA-version splitting for dual-use registers: `blocked` is the set of
@@ -191,8 +191,8 @@ void splitRegVersions(Function& fn, const std::unordered_set<uint32_t>& blocked,
 // inferRegTypes so grouping uses the same types the emitter will print.
 void coalescePseudoRegs(
     Function& fn,
-    const std::unordered_map<uint32_t, std::string>* callReturns = nullptr,
-    const std::unordered_map<uint32_t,
+    const std::unordered_map<Addr, std::string>* callReturns = nullptr,
+    const std::unordered_map<Addr,
         std::unordered_map<uint32_t, std::string>>* callParams = nullptr);
 
 // Arithmetic idiom recovery on the final IR (post-split/coalesce, just

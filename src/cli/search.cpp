@@ -93,7 +93,7 @@ void runByteSearch(const dc::ElfFile& elf, const SearchPattern& pat,
             // Resolve the containing symbol the same way --xrefs does:
             // function, then named object, then a discovered string.
             std::string symName;
-            uint32_t symAddr = 0;
+            Addr symAddr = 0;
             if (const dc::ElfSymbol* sym = elf.functionAt(addr)) {
                 symName = sym->name;
                 symAddr = sym->value;

@@ -1412,11 +1412,11 @@ void collectTermReadsAll(const Terminator& term, std::unordered_set<uint32_t>& r
     }
 }
 
-void collectExprImms(const ExprPtr& expr, std::unordered_set<uint32_t>& imms) {
+void collectExprImms(const ExprPtr& expr, std::unordered_set<Addr>& imms) {
     if (!expr) return;
     switch (expr->kind) {
         case Expr::Kind::Imm:
-            imms.insert(static_cast<uint32_t>(expr->imm));
+            imms.insert(static_cast<Addr>(static_cast<uint32_t>(expr->imm)));
             break;
         case Expr::Kind::Bin:
             collectExprImms(expr->lhs, imms);
@@ -1450,7 +1450,7 @@ void collectExprImms(const ExprPtr& expr, std::unordered_set<uint32_t>& imms) {
     }
 }
 
-void collectStmtImms(const Stmt& stmt, std::unordered_set<uint32_t>& imms) {
+void collectStmtImms(const Stmt& stmt, std::unordered_set<Addr>& imms) {
     switch (stmt.kind) {
         case StmtKind::Assign:
             collectExprImms(stmt.value, imms);
@@ -1468,7 +1468,7 @@ void collectStmtImms(const Stmt& stmt, std::unordered_set<uint32_t>& imms) {
     }
 }
 
-void collectTermImms(const Terminator& term, std::unordered_set<uint32_t>& imms) {
+void collectTermImms(const Terminator& term, std::unordered_set<Addr>& imms) {
     collectExprImms(term.cond, imms);
     collectExprImms(term.targetExpr, imms);
     collectExprImms(term.retVal, imms);
@@ -1476,7 +1476,7 @@ void collectTermImms(const Terminator& term, std::unordered_set<uint32_t>& imms)
     for (const auto& arg : term.tailArgs) collectExprImms(arg, imms);
 }
 
-void collectFunctionImms(const Function& fn, std::unordered_set<uint32_t>& imms) {
+void collectFunctionImms(const Function& fn, std::unordered_set<Addr>& imms) {
     for (const auto& block : fn.blocks) {
         for (const auto& stmt : block.stmts) collectStmtImms(stmt, imms);
         collectTermImms(block.term, imms);

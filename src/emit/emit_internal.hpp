@@ -31,7 +31,7 @@
 namespace dc {
 namespace detail {
 
-std::string hexDigits(uint32_t value);
+std::string hexDigits(Addr value);
 std::string nameOfReg(uint32_t reg, const RegNames* names);
 uint32_t csrIndex(const ExprPtr& e);
 std::string csrLvalue(uint32_t csr);
@@ -46,7 +46,7 @@ void scanAccessStmt(const Stmt& s, const ElfFile& elf,
 void scanAccessTerm(const Terminator& t, const ElfFile& elf,
                     ObjectAccessWidths& widths);
 bool unsignedOnly(const ObjectAccessWidths& widths,
-                  const std::vector<uint32_t>& addrs);
+                  const std::vector<Addr>& addrs);
 ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
                                   const ElfFile& elf,
                                   const ObjectAccessWidths* preFold);
@@ -57,7 +57,7 @@ void appendCStringBody(std::string& out, std::string_view text);
 // sub_<hex>/str_<hex> names, `/* name @ 0x<addr> */` comments). `knownAddrs`
 // gates the address resolution so coincidental identifiers never tag.
 EmitDocument finalizeEmitDocument(std::string text,
-                                  const std::unordered_set<uint32_t>& knownAddrs);
+                                  const std::unordered_set<Addr>& knownAddrs);
 std::string stringComment(const ElfString& str);
 std::string loadType(uint32_t width, bool signExt);
 
@@ -103,7 +103,7 @@ struct CalleeTypes {
         bool variadic = false;
     };
 
-    std::unordered_map<uint32_t, Info> infos;
+    std::unordered_map<Addr, Info> infos;
     // User --type overrides, applied on top of the inferred signature so
     // callers, prototypes, and interprocedural feedback all agree.
     const TypeOverrides* overrides = nullptr;
@@ -111,16 +111,16 @@ struct CalleeTypes {
     // feedback, which recursively queries this cache. A cyclic call graph
     // reports the in-progress callee as unknown — types lose precision but
     // never become wrong.
-    std::unordered_set<uint32_t> active;
+    std::unordered_set<Addr> active;
 
-    const Info* info(const ElfFile& elf, uint32_t addr);
+    const Info* info(const ElfFile& elf, Addr addr);
 
-    const std::vector<std::string>* get(const ElfFile& elf, uint32_t addr) {
+    const std::vector<std::string>* get(const ElfFile& elf, Addr addr) {
         return &info(elf, addr)->params;
     }
 
     // nullptr when the callee is unknown or returns void.
-    const std::string* retType(const ElfFile& elf, uint32_t addr) {
+    const std::string* retType(const ElfFile& elf, Addr addr) {
         const Info* callee = info(elf, addr);
         if (!callee->ok || !callee->returnsValue) return nullptr;
         return &callee->retType;
@@ -128,14 +128,14 @@ struct CalleeTypes {
 };
 std::string fpForwardRetType(const Function& fn, const ElfFile& elf,
                              CalleeTypes& ct);
-std::unordered_map<uint32_t, std::string> callReturnsFor(
+std::unordered_map<Addr, std::string> callReturnsFor(
     const Function& fn, const ElfFile& elf, CalleeTypes& calleeTypes);
-std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>>
+std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>
 callArgTypesFor(const Function& fn, const ElfFile& elf, CalleeTypes& calleeTypes);
 void speculativeSplitRegVersions(
     Function& fn, const ElfFile& elf,
-    const std::unordered_map<uint32_t, std::string>* callReturns,
-    const std::unordered_map<uint32_t,
+    const std::unordered_map<Addr, std::string>* callReturns,
+    const std::unordered_map<Addr,
         std::unordered_map<uint32_t, std::string>>* callParams);
 // CalleeTypes::info is defined in emit_recover.cpp; the member is declared
 // inside the CalleeTypes class above (out-of-class redeclaration is ill-formed).
@@ -400,7 +400,7 @@ public:
 
     // The scalar-object entry for an absolute access address, when the
     // access width matches the object's uniform access width.
-    const ScalarObject* scalarObject(uint32_t addr, uint32_t width) const {
+    const ScalarObject* scalarObject(Addr addr, uint32_t width) const {
         if (!scalarObjs_) return nullptr;
         const auto it = scalarObjs_->find(addr);
         if (it == scalarObjs_->end() || it->second.isArray ||
@@ -1775,16 +1775,16 @@ bool returnsViaCall(const BasicBlock& block, const ElfFile& elf,
 bool exprHasLoad(const ExprPtr& e);
 std::string paramList(const Signature& sig, const TypeMap* types = nullptr,
                       const RegNames* names = nullptr);
-const SigOverride* findOverride(const TypeOverrides* overrides, uint32_t addr);
+const SigOverride* findOverride(const TypeOverrides* overrides, Addr addr);
 std::string signatureText(const Signature& sig, const TypeMap* types,
                           const SigOverride* o, const std::string& name,
                           const Function* fn = nullptr,
                           const RegNames* names = nullptr,
                           const ElfFile* elf = nullptr,
                           CalleeTypes* calleeTypes = nullptr);
-std::string functionNameAt(const ElfFile& elf, uint32_t addr);
+std::string functionNameAt(const ElfFile& elf, Addr addr);
 std::string ptrObjRhs(const std::string& rhs, const std::string& ptrTy);
-bool constAddrOf(const ExprPtr& e, uint32_t& out, int depth = 0);
+bool constAddrOf(const ExprPtr& e, Addr& out, int depth = 0);
 const ElfExternal* externCalleeSym(const ElfFile& elf, const ExprPtr& callee);
 std::string callText(const ElfFile& elf, const ExprPtr& callee, int argCount,
                      int fpArgCount,
@@ -1795,7 +1795,7 @@ std::string callText(const ElfFile& elf, const ExprPtr& callee, int argCount,
                      const RegNames* names = nullptr,
                      const FrameSlots* slots = nullptr);
 std::string retCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
-                        uint32_t target, int argCount, int fpArgCount,
+                        Addr target, int argCount, int fpArgCount,
                         const TypeMap* types,
                         const std::vector<ExprPtr>* args,
                         const StructMap* structs,
@@ -1803,7 +1803,7 @@ std::string retCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
                         const RegNames* names, const FrameSlots* slots,
                         bool fpReturn = false);
 std::string condCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
-                         uint32_t target, int argCount, int fpArgCount,
+                         Addr target, int argCount, int fpArgCount,
                          const TypeMap* types,
                          const StructMap* structs,
                          const ScalarObjectMap* scalarObjs,
@@ -1834,12 +1834,12 @@ std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types 
 // FP arity}: integer and FP argument registers form independent ABI
 // sequences, so a callee's params split into a-count and fa-count.
 void refineCallArgCounts(Function& fn, const ElfFile& elf,
-                         std::unordered_map<uint32_t, std::pair<int, int>>& cache);
+                         std::unordered_map<Addr, std::pair<int, int>>& cache);
 std::pair<int, int> knownArities(
     const ElfFile& elf, const ExprPtr& callee, int fbInt, int fbFp,
-    std::unordered_map<uint32_t, std::pair<int, int>>& cache);
+    std::unordered_map<Addr, std::pair<int, int>>& cache);
 void refineCallArgCounts(Function& fn, const ElfFile& elf,
-                         std::unordered_map<uint32_t, std::pair<int, int>>& cache);
+                         std::unordered_map<Addr, std::pair<int, int>>& cache);
 
 // ---------------------------------------------------------------------------
 // Control-flow structuring (M6): if/else and while loops with break/continue.

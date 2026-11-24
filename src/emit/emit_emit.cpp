@@ -17,7 +17,7 @@ struct LoopRegion {
 
 // Source comment for a goto-target label at machine address `addr`: the
 // file:line of the last line-program row at or before it ("" when absent).
-std::string lineCommentText(const std::vector<LineMark>* marks, uint32_t addr) {
+std::string lineCommentText(const std::vector<LineMark>* marks, Addr addr) {
     if (!marks) return "";
     const LineMark* best = nullptr;
     for (const LineMark& m : *marks) {
@@ -162,7 +162,7 @@ struct ConstInitPlan {
 // tokens (L_<hex> labels, sub_<hex>/str_<hex> names, `/* name @ 0x<addr> */`
 // comments) get tagged — a coincidental identifier never does.
 void collectEmitAddrs(const Function& fn, const ElfFile& elf,
-                      std::unordered_set<uint32_t>& out) {
+                      std::unordered_set<Addr>& out) {
     if (fn.address) out.insert(fn.address);
     if (fn.decodeHaltPc) out.insert(fn.decodeHaltPc);
     for (const BasicBlock& b : fn.blocks) {
@@ -176,7 +176,7 @@ void collectEmitAddrs(const Function& fn, const ElfFile& elf,
         for (const Stmt& s : b.stmts) {
             if (s.kind == StmtKind::Call && s.callee &&
                 s.callee->kind == Expr::Kind::Imm)
-                out.insert(static_cast<uint32_t>(s.callee->imm));
+                out.insert(static_cast<Addr>(static_cast<uint32_t>(s.callee->imm)));
         }
     }
     for (const ElfSymbol& sym : elf.symbols())
@@ -318,7 +318,7 @@ public:
         // models: implicit syscall/call-arg reads, full call/syscall clobber
         // sets, and terminator implicit reads (bare return, tail-call and
         // function-leaving CondJump ABI slots).
-        std::unordered_set<uint32_t> blkStarts;
+        std::unordered_set<Addr> blkStarts;
         for (const auto& b : fn_.blocks) blkStarts.insert(b.start);
         std::unordered_map<int, std::unordered_set<uint32_t>> blkReads, blkWrites;
         for (const auto& b : fn_.blocks) {
@@ -573,7 +573,7 @@ private:
     const std::vector<LineMark>* lineMarks_ = nullptr;
     bool fpReturn_ = false;
     int virtualExit_ = 0;
-    std::unordered_map<uint32_t, int> blockAt_;
+    std::unordered_map<Addr, int> blockAt_;
     std::vector<std::vector<int>> rsucc_, rpreds_, fsucc_;
     std::vector<int> rpo_, idom_, ipdom_;
     std::unordered_map<int, LoopRegion> loops_;
@@ -845,7 +845,7 @@ private:
                     // stays a goto arm while the other cases inline.
                     struct SwitchBody {
                         int64_t value;
-                        uint32_t addr;
+                        Addr addr;
                         int id;
                         bool isDefault;
                     };
@@ -2357,8 +2357,8 @@ private:
 class Emitter {
 public:
     Emitter(Function& fn, const ElfFile& elf, bool structure,
-            const std::unordered_map<uint32_t, std::string>* callReturns = nullptr,
-            const std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>>* callParams = nullptr,
+            const std::unordered_map<Addr, std::string>* callReturns = nullptr,
+            const std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>* callParams = nullptr,
             const TypeOverrides* typeOverrides = nullptr,
             const ScalarObjectMap* scalarObjs = nullptr,
             const StructOverrides* structOverrides = nullptr,
@@ -3158,13 +3158,13 @@ private:
         fsInitVals_;
 
     // Source comment for a goto-target label at machine address `addr`.
-    std::string lineCommentFor(uint32_t addr) const {
+    std::string lineCommentFor(Addr addr) const {
         return lineCommentText(lineMarks_, addr);
     }
     // Constant initializers recovered from the entry block's first-def
     // assigns, keyed by register; printed in place of the default `= 0`.
     std::unordered_map<uint32_t, ExprPtr> declInitExprs_;
-    std::unordered_map<uint32_t, int> blockAt_;
+    std::unordered_map<Addr, int> blockAt_;
     std::vector<int> order_;
     std::unordered_set<int> labels_;
     // Dense-switch enums recovered for this function (see recoverSwitchEnums);
@@ -3217,7 +3217,7 @@ private:
         // A label is only required when the emitter will actually produce a
         // goto to the block. Fallthrough successors that are already next in
         // the emission order need no label.
-        const auto mark = [&](size_t pos, uint32_t target) {
+        const auto mark = [&](size_t pos, Addr target) {
             auto it = blockAt_.find(target);
             if (it != blockAt_.end() && it->second != nextBlock(pos)) labels_.insert(it->second);
         };
@@ -3391,8 +3391,8 @@ private:
 }  // namespace
 
 EmitDocument emitFunction(Function& fn, const ElfFile& elf, bool structure,
-                         const std::unordered_map<uint32_t, std::string>* callReturns,
-                         const std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>>* callParams,
+                         const std::unordered_map<Addr, std::string>* callReturns,
+                         const std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>* callParams,
                          const TypeOverrides* typeOverrides,
                          const ScalarObjectMap* scalarObjects,
                          const StructOverrides* structOverrides,
@@ -3419,7 +3419,7 @@ EmitDocument emitFunction(Function& fn, const ElfFile& elf, bool structure,
     Emitter emitter(fn, elf, structure, callReturns, callParams, typeOverrides,
                     scalarObjects, structOverrides, regNames, frameSlots,
                     sourceLocs, lineMarks);
-    std::unordered_set<uint32_t> addrs;
+    std::unordered_set<Addr> addrs;
     collectEmitAddrs(fn, elf, addrs);
     return finalizeEmitDocument(emitter.emit(), addrs);
 }
@@ -3620,8 +3620,8 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, b
     // (shared callee cache) so prototypes and bodies agree on a0's type.
     CalleeTypes callTypes;
     callTypes.overrides = typeOverrides;
-    std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>> fnCallReturns;
-    std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>>> fnCallParams;
+    std::unordered_map<Addr, std::unordered_map<Addr, std::string>> fnCallReturns;
+    std::unordered_map<Addr, std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>> fnCallParams;
     for (auto& fn : functions) {
         fnCallReturns[fn.address] = callReturnsFor(fn, elf, callTypes);
         fnCallParams[fn.address] = callArgTypesFor(fn, elf, callTypes);
@@ -3667,15 +3667,16 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, b
                              &callTypes) + ";\n";
     }
 
-    std::unordered_set<uint32_t> selected;
+    std::unordered_set<Addr> selected;
     for (const auto& fn : functions) selected.insert(fn.address);
 
-    std::set<uint32_t> externals;
+    std::set<Addr> externals;
     for (const auto& fn : functions) {
         for (const auto& block : fn.blocks) {
             for (const auto& stmt : block.stmts) {
                 if (stmt.kind == StmtKind::Call && stmt.callee && stmt.callee->kind == Expr::Kind::Imm) {
-                    const uint32_t target = static_cast<uint32_t>(stmt.callee->imm);
+                    const Addr target =
+                        static_cast<Addr>(static_cast<uint32_t>(stmt.callee->imm));
                     if (!selected.count(target)) externals.insert(target);
                 }
             }
@@ -3687,7 +3688,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, b
                 // fn.address + fn.size, outside the range check.
                 const uint64_t lo = fn.address;
                 const uint64_t hi = static_cast<uint64_t>(fn.address) + fn.size;
-                for (const uint32_t edge : {block.term.target, block.term.fallthrough}) {
+                for (const Addr edge : {block.term.target, block.term.fallthrough}) {
                     if ((edge < lo || edge >= hi) && !selected.count(edge))
                         externals.insert(edge);
                 }
@@ -3696,7 +3697,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, b
     }
 
     std::set<std::string> declarations;
-    for (uint32_t addr : externals) {
+    for (Addr addr : externals) {
         // PLT-stub targets print the undefined symbol's name instead; the
         // extern decl emitted below is their prototype.
         if (elf.pltExternAt(addr)) continue;
@@ -3779,7 +3780,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, b
     };
     for (const auto& obj : elf.objects()) {
         const std::string name = sanitizeName(obj.name);
-        const uint32_t size = obj.size != 0 ? obj.size : 1;
+        const uint32_t size = static_cast<uint32_t>(obj.size != 0 ? obj.size : 1);
         std::optional<std::span<const uint8_t>> bytes;
         if (obj.size != 0 && obj.size <= kMaxObjectInit) {
             bytes = elf.view(obj.value, obj.size);
@@ -3874,7 +3875,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, b
                             structOverrides, regNames, frameSlots, sourceLocs, lineMarks).text;
         if (i + 1 < functions.size()) out += "\n";
     }
-    std::unordered_set<uint32_t> addrs;
+    std::unordered_set<Addr> addrs;
     for (const Function& fn : functions) collectEmitAddrs(fn, elf, addrs);
     return finalizeEmitDocument(std::move(out), addrs);
 }

@@ -41,7 +41,7 @@ void foldConstDataLoads(
 // fission (body stmts keep their order ahead of the step), so semantics are
 // unchanged. Runs at emission time, after every analysis.
 void splitLoopSteps(Function& fn) {
-    std::unordered_map<uint32_t, int> at;
+    std::unordered_map<Addr, int> at;
     at.reserve(fn.blocks.size() * 2);
     for (int i = 0; i < static_cast<int>(fn.blocks.size()); ++i)
         at[fn.blocks[i].start] = i;
@@ -76,7 +76,7 @@ void splitLoopSteps(Function& fn) {
         }
         if (!reaches) continue;
 
-        const uint32_t dest = b.term.target;
+        const Addr dest = b.term.target;
         const int latchId = static_cast<int>(fn.blocks.size());
         const uint32_t latchAddr = synth++;
         Stmt step = std::move(b.stmts.back());

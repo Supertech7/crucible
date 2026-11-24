@@ -5,7 +5,7 @@ using namespace detail;
 
 void prepareCalls(Function& fn, const ElfFile& elf) {
     annotateCallArgs(fn);
-    std::unordered_map<uint32_t, std::pair<int, int>> cache;
+    std::unordered_map<Addr, std::pair<int, int>> cache;
     refineCallArgCounts(fn, elf, cache);
     markCallResults(fn);
     recoverSwitches(fn, elf);
@@ -147,7 +147,7 @@ void recoverCompareSwitches(Function& fn) {
     const int n = static_cast<int>(fn.blocks.size());
     if (n < 6) return;  // head + >=4 compares + bodies + default cannot fit
 
-    std::unordered_map<uint32_t, int> blockAt;
+    std::unordered_map<Addr, int> blockAt;
     for (const auto& b : fn.blocks) blockAt[b.start] = b.id;
     std::vector<std::vector<int>> preds(n);
     for (const auto& b : fn.blocks) {

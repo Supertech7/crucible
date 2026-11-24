@@ -4,9 +4,10 @@ namespace dc {
 namespace detail {
 
 
-std::string hexDigits(uint32_t value) {
+std::string hexDigits(Addr value) {
     std::ostringstream out;
-    out << std::hex << value;
+    // Addresses print as 32-bit hex (RV32); data callers pass small values.
+    out << std::hex << static_cast<uint32_t>(value);
     return out.str();
 }
 
@@ -151,9 +152,9 @@ void scanAccessTerm(const Terminator& t, const ElfFile& elf,
 // zero-extending (lbu/lhu) — stores carry no sign information, and an
 // object with no surviving loads stays signed (conservative).
 bool unsignedOnly(const ObjectAccessWidths& widths,
-                  const std::vector<uint32_t>& addrs) {
+                  const std::vector<Addr>& addrs) {
     bool sawLoad = false;
-    for (const uint32_t a : addrs) {
+    for (const Addr a : addrs) {
         const auto it = widths.find(a);
         if (it == widths.end()) continue;
         for (const bool s : it->second.loadSignExt) {
@@ -186,7 +187,7 @@ ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
         }
     }
     // Group each absolute access address by its containing object.
-    std::unordered_map<uint32_t, std::vector<uint32_t>> byObj;
+    std::unordered_map<Addr, std::vector<Addr>> byObj;
     for (const auto& [addr, ws] : widths) {
         if (const ElfSymbol* o = elf.objectAt(addr)) byObj[o->value].push_back(addr);
     }
@@ -198,7 +199,7 @@ ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
         // Scalar form: size 1/2/4, every access at the base with that width.
         if (o->size == 1 || o->size == 2 || o->size == 4) {
             bool ok = true;
-            for (const uint32_t a : addrs) {
+            for (const Addr a : addrs) {
                 if (a != base) { ok = false; break; }
                 const auto& ws = widths[a].widths;
                 if (ws.size() != 1 || *ws.begin() != o->size) { ok = false; break; }
@@ -208,7 +209,7 @@ ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
                 const char* type = o->size == 4 ? (uns ? "uint32_t" : "int32_t")
                                   : o->size == 2 ? (uns ? "uint16_t" : "int16_t")
                                   : (uns ? "uint8_t" : "int8_t");
-                out[base] = {type, name, o->size};
+                out[base] = {type, name, static_cast<uint32_t>(o->size)};
                 continue;
             }
         }
@@ -218,14 +219,14 @@ ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
         // `uint8_t arr[12]`.
         uint32_t w = 0;
         bool ok = true;
-        for (const uint32_t a : addrs) {
+        for (const Addr a : addrs) {
             const auto& ws = widths[a].widths;
             if (ws.size() != 1) { ok = false; break; }
             const uint32_t aw = *ws.begin();
             if (aw != 2 && aw != 4) { ok = false; break; }
             if (w == 0) w = aw;
             else if (aw != w) { ok = false; break; }
-            const uint32_t off = a - base;
+            const uint32_t off = static_cast<uint32_t>(a - base);
             if (off % w ||
                 static_cast<uint64_t>(a) + w >
                     static_cast<uint64_t>(base) + o->size) {
@@ -234,7 +235,7 @@ ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
             }
         }
         if (!ok || w == 0 || o->size % w != 0) continue;
-        const uint32_t count = o->size / w;
+        const uint32_t count = static_cast<uint32_t>(o->size / w);
         if (count < 2) continue;
         const bool uns = unsignedOnly(widths, addrs);
         out[base] = {w == 4 ? (uns ? "uint32_t" : "int32_t")
@@ -373,7 +374,8 @@ std::string stringLiteralTextImpl(const ElfFile& elf, int64_t addr) {
     for (const auto& s : elf.sections()) {
         if (!(s.flags & kShfAlloc) || (s.flags & (kShfWrite | kShfExec)) ||
             s.type == kShtNobits || s.size == 0 ||
-            a < s.addr || a >= s.addr + s.size)
+            a < s.addr ||
+            a >= maskAddr(s.addr + s.size, rv32Arch().addrBits))
             continue;
         const auto bytes = elf.view(s.addr, s.size);
         if (!bytes) continue;
@@ -511,14 +513,15 @@ std::string fpForwardRetType(const Function& fn, const ElfFile& elf,
 
 
 // Direct-call targets of fn mapped to their recovered return type names.
-std::unordered_map<uint32_t, std::string> callReturnsFor(
+std::unordered_map<Addr, std::string> callReturnsFor(
     const Function& fn, const ElfFile& elf, CalleeTypes& calleeTypes) {
-    std::unordered_map<uint32_t, std::string> out;
+    std::unordered_map<Addr, std::string> out;
     for (const auto& block : fn.blocks) {
         for (const auto& stmt : block.stmts) {
             if (stmt.kind == StmtKind::Call && stmt.callee &&
                 stmt.callee->kind == Expr::Kind::Imm) {
-                const uint32_t addr = static_cast<uint32_t>(stmt.callee->imm);
+                const Addr addr =
+                    static_cast<Addr>(static_cast<uint32_t>(stmt.callee->imm));
                 if (const std::string* rt = calleeTypes.retType(elf, addr)) {
                     out[addr] = *rt;
                 }
@@ -531,12 +534,12 @@ std::unordered_map<uint32_t, std::string> callReturnsFor(
 
 // Direct-call targets of fn mapped to the callee's recovered parameter types
 // keyed by ABI register — feeds inferRegTypes' argument-type feedback.
-std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>>
+std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>
 callArgTypesFor(const Function& fn, const ElfFile& elf, CalleeTypes& calleeTypes) {
-    std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>> out;
-    std::unordered_set<uint32_t> blockStarts;
+    std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>> out;
+    std::unordered_set<Addr> blockStarts;
     for (const auto& b : fn.blocks) blockStarts.insert(b.start);
-    const auto noteCallee = [&](uint32_t addr) {
+    const auto noteCallee = [&](Addr addr) {
         if (!addr) return;
         const CalleeTypes::Info* callee = calleeTypes.info(elf, addr);
         if (callee->ok) out[addr] = callee->regTypes;
@@ -545,7 +548,7 @@ callArgTypesFor(const Function& fn, const ElfFile& elf, CalleeTypes& calleeTypes
         for (const auto& stmt : block.stmts) {
             if (stmt.kind == StmtKind::Call && stmt.callee &&
                 stmt.callee->kind == Expr::Kind::Imm) {
-                noteCallee(static_cast<uint32_t>(stmt.callee->imm));
+                noteCallee(static_cast<Addr>(static_cast<uint32_t>(stmt.callee->imm)));
             }
         }
         // Tail calls and conditional tail calls carry the same argument

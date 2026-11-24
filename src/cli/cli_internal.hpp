@@ -46,16 +46,16 @@ namespace clidetail {
 // Shared small helpers (defined in callgraph.cpp)
 // ---------------------------------------------------------------------------
 
-std::string hexAddr(uint32_t addr);
-std::string hexPlain(uint32_t addr);
-bool parseAddress(const std::string& text, uint32_t& value);
+std::string hexAddr(Addr addr);
+std::string hexPlain(Addr addr);
+bool parseAddress(const std::string& text, Addr& value);
 std::string trimSpaces(const std::string& s);
 
 // ---------------------------------------------------------------------------
 // Call graph / symbol & data resolution (callgraph.cpp)
 // ---------------------------------------------------------------------------
 
-void collectCallTargets(const dc::Function& fn, std::vector<uint32_t>& targets);
+void collectCallTargets(const dc::Function& fn, std::vector<Addr>& targets);
 
 // Resolves an absolute address to the data item it denotes: a named object
 // (interior addresses report `name+off`) or a discovered string. Used by
@@ -67,21 +67,21 @@ struct DataRef {
     const dc::ElfString* str = nullptr;
 };
 
-DataRef describeDataRef(const dc::ElfFile& elf, uint32_t addr);
+DataRef describeDataRef(const dc::ElfFile& elf, Addr addr);
 
 struct CallGraph {
-    std::unordered_map<uint32_t, std::vector<uint32_t>> callees;
-    std::unordered_map<uint32_t, std::vector<uint32_t>> callers;
-    std::unordered_map<uint32_t, const dc::ElfSymbol*> byAddr;
-    std::unordered_map<uint32_t, std::string> labels;
-    uint32_t nextIndirect = 0x80000000;
+    std::unordered_map<Addr, std::vector<Addr>> callees;
+    std::unordered_map<Addr, std::vector<Addr>> callers;
+    std::unordered_map<Addr, const dc::ElfSymbol*> byAddr;
+    std::unordered_map<Addr, std::string> labels;
+    Addr nextIndirect = 0x80000000;
 };
 
 CallGraph buildCallGraph(const dc::ElfFile& elf,
                          const std::vector<const dc::ElfSymbol*>& functions);
 
-std::string nodeName(const CallGraph& graph, uint32_t addr);
-void printEdge(const CallGraph& graph, uint32_t from, uint32_t to);
+std::string nodeName(const CallGraph& graph, Addr addr);
+void printEdge(const CallGraph& graph, Addr from, Addr to);
 
 const dc::ElfSymbol* resolveFunction(const std::vector<const dc::ElfSymbol*>& functions,
                                      const dc::ElfFile& elf, const std::string& wanted,
@@ -148,7 +148,7 @@ struct BuiltFunction {
     dc::ObjectAccessWidths objAccesses;
     // Address immediates collected during the build; merged into dataRefs
     // serially after the worker join (concurrent unordered_map inserts race).
-    std::unordered_set<uint32_t> imms;
+    std::unordered_set<Addr> imms;
 };
 
 struct QueueEntry {
@@ -193,7 +193,7 @@ struct CliOptions {
     std::vector<uint32_t> emuArgs;
     std::vector<std::pair<std::string, std::string>> renames;
     std::vector<std::pair<std::string, std::string>> typeSpecs;
-    std::optional<uint32_t> rawBase;
+    std::optional<Addr> rawBase;
     bool xrefsOut = false;
     std::optional<std::string> refsTarget;
     std::string savePath;

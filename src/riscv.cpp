@@ -12,7 +12,7 @@ int32_t signExtend(uint32_t value, int bits) {
     return static_cast<int32_t>((value ^ sign) - sign);
 }
 
-std::string hex(uint32_t value) {
+std::string hex(Addr value) {
     std::ostringstream out;
     out << "0x" << std::hex << value;
     return out.str();
@@ -207,7 +207,7 @@ const char* insnName(InsnId id) {
 // so the decoder/lifter below stay unchanged. FP, RV64-only, and reserved
 // encodings are rejected.
 // ---------------------------------------------------------------------------
-Result<void> expandRvc(uint32_t pc, uint16_t hw, uint32_t& out) {
+Result<void> expandRvc(Addr pc, uint16_t hw, uint32_t& out) {
     const auto bit = [&](int i) -> uint32_t { return (hw >> i) & 1u; };
     const auto bits = [&](int hi, int lo) -> uint32_t {
         return (hw >> lo) & ((1u << (hi - lo + 1)) - 1u);
@@ -370,7 +370,7 @@ Result<void> expandRvc(uint32_t pc, uint16_t hw, uint32_t& out) {
     return fail("unknown encoding");
 }
 
-Result<void> decodeInsn(uint32_t pc, uint32_t word, Insn& out) {
+Result<void> decodeInsn(Addr pc, uint32_t word, Insn& out) {
     out = Insn{};
     out.pc = pc;
     out.word = word;
@@ -917,7 +917,10 @@ std::string disasmText(const Insn& insn) {
             out << name << ' ' << regName(insn.rd) << ", " << insn.imm;
             break;
         case InsnId::Jal:
-            out << name << ' ' << regName(insn.rd) << ", " << hex(insn.pc + insn.imm);
+            // RV32 wrap: pc+imm was uint32_t arithmetic (branch targets
+            // wrap at the 32-bit address-space top).
+            out << name << ' ' << regName(insn.rd) << ", "
+                << hex(maskAddr(insn.pc + insn.imm, rv32Arch().addrBits));
             break;
         case InsnId::Jalr:
             out << name << ' ' << regName(insn.rd) << ", " << insn.imm << '(' << regName(insn.rs1) << ')';
@@ -929,7 +932,8 @@ std::string disasmText(const Insn& insn) {
         case InsnId::Bltu:
         case InsnId::Bgeu:
             out << name << ' ' << regName(insn.rs1) << ", " << regName(insn.rs2)
-                << ", " << hex(insn.pc + insn.imm);
+                << ", "
+                << hex(maskAddr(insn.pc + insn.imm, rv32Arch().addrBits));
             break;
         case InsnId::Lb:
         case InsnId::Lh:
@@ -1130,7 +1134,11 @@ LiftedInsn liftInsn(const Insn& insn) {
                 static_cast<uint32_t>(static_cast<int64_t>(insn.pc) + insn.imm))));
             break;
         case InsnId::Jal: {
-            const uint32_t target = insn.pc + static_cast<uint32_t>(insn.imm);
+            // RV32 wrap: pc+imm was uint32_t arithmetic before the Addr
+            // migration; maskAddr keeps branch targets inside 32 bits.
+            const Addr target = maskAddr(
+                insn.pc + static_cast<Addr>(static_cast<uint32_t>(insn.imm)),
+                rv32Arch().addrBits);
             if (insn.rd == rv::X0) {
                 out.term.kind = TermKind::Jump;
                 out.term.target = target;
@@ -1174,8 +1182,12 @@ LiftedInsn liftInsn(const Insn& insn) {
             }
             out.term.kind = TermKind::CondJump;
             out.term.cond = Expr::makeBin(op, reg(insn.rs1), reg(insn.rs2));
-            out.term.target = insn.pc + static_cast<uint32_t>(insn.imm);
-            out.term.fallthrough = insn.pc + insn.length;
+            // RV32 wrap: branch targets/fallthrough wrapped at 32 bits.
+            out.term.target = maskAddr(insn.pc + static_cast<Addr>(
+                                            static_cast<uint32_t>(insn.imm)),
+                                        rv32Arch().addrBits);
+            out.term.fallthrough = maskAddr(insn.pc + insn.length,
+                                             rv32Arch().addrBits);
             break;
         }
         case InsnId::Lb:

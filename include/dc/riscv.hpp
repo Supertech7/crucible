@@ -63,7 +63,7 @@ enum class InsnId {
 };
 
 struct Insn {
-    uint32_t pc = 0;
+    Addr pc = 0;
     uint32_t word = 0;
     InsnId id = InsnId::Invalid;
     uint32_t rd = 0;
@@ -78,9 +78,9 @@ struct Insn {
 const char* insnName(InsnId id);
 // Decode one instruction word (expanding RVC halfwords in place via
 // out.length). Result::error describes undecodable/reserved encodings.
-Result<void> decodeInsn(uint32_t pc, uint32_t word, Insn& out);
+Result<void> decodeInsn(Addr pc, uint32_t word, Insn& out);
 // Expands an RV32C halfword to its 32-bit equivalent instruction word.
-Result<void> expandRvc(uint32_t pc, uint16_t hw, uint32_t& out);
+Result<void> expandRvc(Addr pc, uint16_t hw, uint32_t& out);
 std::string disasmText(const Insn& insn);
 
 struct LiftedInsn {

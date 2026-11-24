@@ -148,7 +148,7 @@ SsaForm constructSsa(const Function& fn) {
     // Registers that define each block, and every register mentioned anywhere.
     std::vector<std::unordered_set<uint32_t>> defRegs(n);
     std::unordered_set<uint32_t> allRegs;
-    std::unordered_set<uint32_t> termBlockStarts;
+    std::unordered_set<Addr> termBlockStarts;
     for (const auto& b : fn.blocks) termBlockStarts.insert(b.start);
     for (const auto& b : fn.blocks) {
         for (const auto& s : b.stmts) {

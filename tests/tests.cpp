@@ -1583,7 +1583,7 @@ void testInferRegTypes() {
                 Stmt::makeCall(Expr::makeImm(0x9000), {}),
             });
         };
-        std::unordered_map<uint32_t, std::string> rets;
+        std::unordered_map<dc::Addr, std::string> rets;
         rets[0x9000] = "uint32_t";
         auto types = inferRegTypes(callFn(), &rets);
         CHECK(types.at(rv::A0) == "uint32_t");
@@ -1616,7 +1616,7 @@ void testInferRegTypes() {
                                {Expr::makeReg(rv::A0), Expr::makeReg(rv::A1)}),
             });
         };
-        std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>> params;
+        std::unordered_map<dc::Addr, std::unordered_map<uint32_t, std::string>> params;
         params[0x9000] = {{rv::A0, "uint32_t"}, {rv::A1, "int32_t"}};
         auto types = inferRegTypes(passthrough(), nullptr, &params);
         CHECK(types.at(rv::A0) == "uint32_t");
@@ -1641,7 +1641,7 @@ void testInferRegTypes() {
     // Reg(A0+i) at position i, so the callee's uint32_t param flows back the
     // same way — for TailCall terminators and leaving CondJumps alike.
     {
-        std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::string>> params;
+        std::unordered_map<dc::Addr, std::unordered_map<uint32_t, std::string>> params;
         params[0x9000] = {{rv::A0, "uint32_t"}, {rv::A1, "int32_t"}};
         const auto tailFn = [&](TermKind kind) {
             Function fn;
@@ -7700,7 +7700,7 @@ void testBitmanipEmu() {
     // Flat memory stub: instruction word at pc 0x1000, regs preset per case.
     struct FlatMem : dc::MemAccess {
         std::vector<uint8_t> bytes = std::vector<uint8_t>(0x2000, 0);
-        bool read(uint32_t addr, uint32_t size, uint32_t& out) override {
+        bool read(dc::Addr addr, uint32_t size, uint32_t& out) override {
             out = 0;
             for (uint32_t i = 0; i < size; ++i) {
                 if (addr + i >= bytes.size()) return false;
@@ -7708,7 +7708,7 @@ void testBitmanipEmu() {
             }
             return true;
         }
-        bool write(uint32_t addr, uint32_t size, uint32_t val) override {
+        bool write(dc::Addr addr, uint32_t size, uint32_t val) override {
             for (uint32_t i = 0; i < size; ++i) {
                 if (addr + i >= bytes.size()) return false;
                 bytes[addr + i] = static_cast<uint8_t>(val >> (8 * i));
@@ -7993,13 +7993,13 @@ void testZicsr() {
     // CodeMem serves instruction words fetched by stepInsn.
     struct CodeMem : dc::MemAccess {
         std::vector<uint8_t> b = std::vector<uint8_t>(0x2000, 0);
-        bool read(uint32_t addr, uint32_t size, uint32_t& out) override {
+        bool read(dc::Addr addr, uint32_t size, uint32_t& out) override {
             out = 0;
             for (uint32_t i = 0; i < size; ++i)
                 out |= static_cast<uint32_t>(b[addr + i]) << (8 * i);
             return true;
         }
-        bool write(uint32_t addr, uint32_t size, uint32_t val) override {
+        bool write(dc::Addr addr, uint32_t size, uint32_t val) override {
             for (uint32_t i = 0; i < size; ++i)
                 b[addr + i] = static_cast<uint8_t>(val >> (8 * i));
             return true;
@@ -8257,7 +8257,7 @@ void testAtomic() {
     // ---- interpreter ----
     struct FlatMem : dc::MemAccess {
         std::vector<uint8_t> bytes = std::vector<uint8_t>(0x2000, 0);
-        bool read(uint32_t addr, uint32_t size, uint32_t& out) override {
+        bool read(dc::Addr addr, uint32_t size, uint32_t& out) override {
             out = 0;
             for (uint32_t i = 0; i < size; ++i) {
                 if (addr + i >= bytes.size()) return false;
@@ -8265,7 +8265,7 @@ void testAtomic() {
             }
             return true;
         }
-        bool write(uint32_t addr, uint32_t size, uint32_t val) override {
+        bool write(dc::Addr addr, uint32_t size, uint32_t val) override {
             for (uint32_t i = 0; i < size; ++i) {
                 if (addr + i >= bytes.size()) return false;
                 bytes[addr + i] = static_cast<uint8_t>(val >> (8 * i));
@@ -8530,7 +8530,7 @@ void testAtomic() {
 void testInterpAuditFixes() {
     struct FlatMem : dc::MemAccess {
         std::vector<uint8_t> bytes = std::vector<uint8_t>(0x2000, 0);
-        bool read(uint32_t addr, uint32_t size, uint32_t& out) override {
+        bool read(dc::Addr addr, uint32_t size, uint32_t& out) override {
             out = 0;
             for (uint32_t i = 0; i < size; ++i) {
                 if (addr + i >= bytes.size()) return false;
@@ -8538,7 +8538,7 @@ void testInterpAuditFixes() {
             }
             return true;
         }
-        bool write(uint32_t addr, uint32_t size, uint32_t val) override {
+        bool write(dc::Addr addr, uint32_t size, uint32_t val) override {
             for (uint32_t i = 0; i < size; ++i) {
                 if (addr + i >= bytes.size()) return false;
                 bytes[addr + i] = static_cast<uint8_t>(val >> (8 * i));
@@ -8960,7 +8960,7 @@ void testFp() {
     // ---- emulator ----
     struct FlatMem : dc::MemAccess {
         std::vector<uint8_t> bytes = std::vector<uint8_t>(0x2000, 0);
-        bool read(uint32_t addr, uint32_t size, uint32_t& out) override {
+        bool read(dc::Addr addr, uint32_t size, uint32_t& out) override {
             out = 0;
             for (uint32_t i = 0; i < size; ++i) {
                 if (addr + i >= bytes.size()) return false;
@@ -8968,7 +8968,7 @@ void testFp() {
             }
             return true;
         }
-        bool write(uint32_t addr, uint32_t size, uint32_t val) override {
+        bool write(dc::Addr addr, uint32_t size, uint32_t val) override {
             for (uint32_t i = 0; i < size; ++i) {
                 if (addr + i >= bytes.size()) return false;
                 bytes[addr + i] = static_cast<uint8_t>(val >> (8 * i));
@@ -9204,13 +9204,13 @@ void testIsaDecodeRegressions() {
     // must produce 0xFFFFFFFF40400000 in the 64-bit f register.
     struct BoxMem : dc::MemAccess {
         std::vector<uint8_t> b = std::vector<uint8_t>(0x100, 0);
-        bool read(uint32_t addr, uint32_t size, uint32_t& out) override {
+        bool read(dc::Addr addr, uint32_t size, uint32_t& out) override {
             out = 0;
             for (uint32_t i = 0; i < size; ++i)
                 out |= static_cast<uint32_t>(b[addr + i]) << (8 * i);
             return true;
         }
-        bool write(uint32_t addr, uint32_t size, uint32_t val) override {
+        bool write(dc::Addr addr, uint32_t size, uint32_t val) override {
             for (uint32_t i = 0; i < size; ++i)
                 b[addr + i] = static_cast<uint8_t>(val >> (8 * i));
             return true;
@@ -9829,8 +9829,8 @@ void testSwitchEnumRecovery() {
         return b;
     };
     const auto mkFn = [&](const char* name,
-                          std::vector<std::pair<int64_t, uint32_t>> cases,
-                          uint32_t defAddr) {
+                          std::vector<std::pair<int64_t, dc::Addr>> cases,
+                          dc::Addr defAddr) {
         Function fn;
         fn.name = name; fn.address = 0x1000; fn.entry = 0;
         BasicBlock d;
@@ -11209,7 +11209,7 @@ void testIndirectCallTargetSets() {
         CHECK(it != targets.end());
         if (it != targets.end()) {
             CHECK(it->second ==
-                  std::vector<uint32_t>({0x1010u, 0x1020u}));
+                  std::vector<dc::Addr>({0x1010, 0x1020}));
         }
         // Still indirect: multi-target calls are not folded to Imm.
         CHECK(fn.blocks[3].stmts[0].callee->kind == Expr::Kind::Reg);
@@ -11236,7 +11236,7 @@ void testIndirectCallTargetSets() {
         CHECK(it != targets.end());
         if (it != targets.end()) {
             CHECK(it->second ==
-                  std::vector<uint32_t>({0x1010u, 0x1020u}));
+                  std::vector<dc::Addr>({0x1010, 0x1020}));
         }
     }
     {   // One non-executable candidate vetoes the whole set.
@@ -11309,8 +11309,8 @@ void testIndirectCallTargetSets() {
         const auto it = targets.find(&fn.blocks[4].stmts[0]);
         CHECK(it != targets.end());
         if (it != targets.end()) {
-            CHECK(it->second == std::vector<uint32_t>(
-                                    {0x1010u, 0x1020u, 0x1030u}));
+            CHECK(it->second == std::vector<dc::Addr>(
+                                    {0x1010, 0x1020, 0x1030}));
         }
     }
 }
@@ -11402,8 +11402,8 @@ void testTableCallTargets() {
         const auto it = targets.find(site);
         CHECK(it != targets.end());
         if (it != targets.end()) {
-            CHECK(it->second == std::vector<uint32_t>(
-                                    {0x1010u, 0x1020u, 0x1030u, 0x1040u}));
+            CHECK(it->second == std::vector<dc::Addr>(
+                                    {0x1010, 0x1020, 0x1030, 0x1040}));
         }
         CHECK(fn.blocks[0].stmts[2].callee->kind == Expr::Kind::Reg);
     }
@@ -11435,8 +11435,8 @@ void testTableCallTargets() {
         const auto it = targets.find(site);
         CHECK(it != targets.end());
         if (it != targets.end()) {
-            CHECK(it->second == std::vector<uint32_t>(
-                                    {0x1010u, 0x1020u, 0x1030u, 0x1040u}));
+            CHECK(it->second == std::vector<dc::Addr>(
+                                    {0x1010, 0x1020, 0x1030, 0x1040}));
         }
     }
     {   // Constant index proven across a block boundary: `i = 2` in the

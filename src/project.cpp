@@ -60,7 +60,9 @@ struct Writer {
     std::vector<uint8_t> buf;
 
     void u8(uint8_t v) { buf.push_back(v); }
-    void u32(uint32_t v) {
+    // Takes uint64_t so Addr keys convert without narrowing; only the low
+    // 32 bits are written — the on-disk format is unchanged.
+    void u32(uint64_t v) {
         for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>(v >> (8 * i)));
     }
     void u64(uint64_t v) {
@@ -139,7 +141,10 @@ void putRegKeyed(Writer& w, const std::unordered_map<uint32_t, V>& inner,
 void saveProjectBody(Writer& w, const ProjectData& project) {
     // Symbol names: functions + objects, sorted by (addr, name).
     {
-        std::vector<std::pair<uint32_t, std::string>> names = project.symbolNames;
+        std::vector<std::pair<uint32_t, std::string>> names;
+        names.reserve(project.symbolNames.size());
+        for (const auto& [addr, name] : project.symbolNames)
+            names.emplace_back(static_cast<uint32_t>(addr), name);
         std::sort(names.begin(), names.end());
         w.u32(kSecSymbols);
         w.u32(static_cast<uint32_t>(names.size()));
@@ -259,6 +264,12 @@ struct Reader {
         v = 0;
         for (int i = 0; i < 4; ++i) v |= static_cast<uint32_t>(data[pos + i]) << (8 * i);
         pos += 4;
+        return true;
+    }
+    bool u32(Addr& v) {
+        uint32_t u = 0;
+        if (!u32(u)) return false;
+        v = u;
         return true;
     }
     bool u64(uint64_t& v) {

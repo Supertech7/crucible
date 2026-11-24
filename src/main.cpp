@@ -88,7 +88,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     // them. Order is significant (chained renames).
     std::vector<std::pair<std::string, std::string>> externalRenames;
     std::vector<std::pair<std::string, std::string>> typeSpecs;
-    std::optional<uint32_t> rawBase;
+    std::optional<Addr> rawBase;
     bool xrefsOut = false;
     std::optional<std::string> refsTarget;
     std::string savePath;
@@ -140,14 +140,14 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
                 std::cerr << "error: --raw requires a base address\n";
                 exitCode = 2; return false;
             }
-            uint32_t base = 0;
+            Addr base = 0;
             if (!parseAddress(argv[++i], base)) {
                 std::cerr << "error: --raw requires a numeric base address\n";
                 exitCode = 2; return false;
             }
             rawBase = base;
         } else if (arg.rfind("--raw=", 0) == 0) {
-            uint32_t base = 0;
+            Addr base = 0;
             if (!parseAddress(arg.substr(6), base)) {
                 std::cerr << "error: --raw requires a numeric base address\n";
                 exitCode = 2; return false;
@@ -341,9 +341,9 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
             std::cerr << "error: unknown option '" << arg << "'\n";
             exitCode = 2; return false;
         } else if (collectEmuArgs) {
-            uint32_t value = 0;
+            Addr value = 0;
             if (emuArgs.size() < 8 && parseAddress(arg, value)) {
-                emuArgs.push_back(value);
+                emuArgs.push_back(static_cast<uint32_t>(value));
             } else if (path.empty() && !parseAddress(arg, value)) {
                 // Non-numeric token (or 8 args already collected): the
                 // input path, not another argument.

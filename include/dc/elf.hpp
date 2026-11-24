@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dc/arch.hpp"
 #include "dc/result.hpp"
 
 #include <cstdint>
@@ -15,17 +16,17 @@ struct ElfSection {
     std::string name;
     uint32_t type = 0;
     uint32_t flags = 0;
-    uint32_t addr = 0;
+    Addr addr = 0;
     uint32_t offset = 0;
-    uint32_t size = 0;
+    Addr size = 0;
     uint32_t link = 0;
     uint32_t entsize = 0;
 };
 
 struct ElfSymbol {
     std::string name;
-    uint32_t value = 0;
-    uint32_t size = 0;
+    Addr value = 0;
+    Addr size = 0;
     uint8_t info = 0;
     uint8_t other = 0;
     uint16_t shndx = 0;
@@ -43,16 +44,16 @@ struct ElfExternal {
 // A printable NUL-terminated string discovered in a read-only allocated
 // section that no named STT_OBJECT covers (Ghidra's "defined strings").
 struct ElfString {
-    uint32_t addr = 0;
+    Addr addr = 0;
     std::string text;
 };
 
 struct ElfSegment {
     uint32_t type = 0;
     uint32_t offset = 0;
-    uint32_t vaddr = 0;
-    uint32_t filesz = 0;
-    uint32_t memsz = 0;
+    Addr vaddr = 0;
+    Addr filesz = 0;
+    Addr memsz = 0;
     uint32_t flags = 0;
 };
 
@@ -63,15 +64,15 @@ public:
     // Flat-binary loader (--raw): the whole file becomes one executable
     // ALLOC section at `base`; entry defaults to `base`. No symbols —
     // function discovery runs as for stripped ELFs.
-    static Result<ElfFile> loadRaw(const std::string& path, uint32_t base);
+    static Result<ElfFile> loadRaw(const std::string& path, Addr base);
 
     const std::vector<ElfSymbol>& symbols() const { return symbols_; }
     std::vector<const ElfSymbol*> functions() const;
-    const ElfSymbol* functionAt(uint32_t addr) const;
+    const ElfSymbol* functionAt(Addr addr) const;
     // Named data objects (STT_OBJECT in allocated non-exec sections) used to
     // print absolute load/store addresses as `&name` instead of raw hex.
     const std::vector<ElfSymbol>& objects() const { return objects_; }
-    const ElfSymbol* objectAt(uint32_t addr) const;
+    const ElfSymbol* objectAt(Addr addr) const;
     // Printable NUL-terminated strings found in allocated read-only sections
     // outside every named object, sorted by address.
     const std::vector<ElfString>& strings() const { return strings_; }
@@ -84,13 +85,13 @@ public:
     // address. PC-relative relocations record the extern but not the slot.
     // `addend`, when non-null, receives the relocation addend (symbol+offset
     // references). nullptr when `addr` is not an extern relocation slot.
-    const ElfExternal* externAt(uint32_t addr, int32_t* addend = nullptr) const;
+    const ElfExternal* externAt(Addr addr, int32_t* addend = nullptr) const;
     // The undefined symbol a PLT stub at `addr` jumps to, or nullptr.
     // Stubs are recognized as `auipc rd,hi; lw rd2,lo(rd); jr rd2` sequences
     // computing a GOT slot tied to an undefined symbol.
-    const ElfExternal* pltExternAt(uint32_t addr) const;
+    const ElfExternal* pltExternAt(Addr addr) const;
     // Exact-start lookup: the string beginning at `addr`, or nullptr.
-    const ElfString* stringAt(uint32_t addr) const;
+    const ElfString* stringAt(Addr addr) const;
     // Register a function discovered by traversal/sweep (stripped binaries) so
     // functionAt-based lookups (call arity, callee types) resolve it too.
     void addDiscoveredSymbol(const ElfSymbol& sym) { discovered_.push_back(sym); }
@@ -98,7 +99,7 @@ public:
     // and discovered-symbol tables (--rename support). Returns true when at
     // least one entry matched.
     bool renameSymbol(const std::string& name, const std::string& newName);
-    bool renameSymbolAt(uint32_t addr, const std::string& newName);
+    bool renameSymbolAt(Addr addr, const std::string& newName);
     // Rename an undefined external by exact name. Externals carry no
     // address, so renameSymbolAt cannot reach them; renameSymbol covers
     // them by name but this variant never touches defined symbols.
@@ -127,18 +128,18 @@ public:
     // sections. Used by --search.
     std::optional<std::span<const uint8_t>> sectionImage(const ElfSection& s) const;
 
-    std::optional<std::span<const uint8_t>> view(uint32_t addr, size_t length) const;
+    std::optional<std::span<const uint8_t>> view(Addr addr, size_t length) const;
     // True when [addr, addr+length) lies fully inside an allocated,
     // non-writable, non-executable, file-backed section — bytes there are
     // constants, so loads from them can fold.
-    bool isReadOnlyData(uint32_t addr, size_t length) const;
-    std::optional<uint32_t> readU32(uint32_t addr) const;
-    std::optional<uint16_t> readU16(uint32_t addr) const;
-    bool isExecutableAddress(uint32_t addr) const;
-    uint32_t sectionEnd(uint32_t addr) const;
+    bool isReadOnlyData(Addr addr, size_t length) const;
+    std::optional<uint32_t> readU32(Addr addr) const;
+    std::optional<uint16_t> readU16(Addr addr) const;
+    bool isExecutableAddress(Addr addr) const;
+    Addr sectionEnd(Addr addr) const;
 
-    uint32_t entry() const { return entry_; }
-    uint32_t imageBase() const { return imageBase_; }
+    Addr entry() const { return entry_; }
+    Addr imageBase() const { return imageBase_; }
     uint32_t type() const { return type_; }
 
 private:
@@ -152,11 +153,11 @@ private:
     // Undefined symbols referenced by applied relocations plus the slot
     // address -> (externals_ index, addend) map used by externAt().
     std::vector<ElfExternal> externals_;
-    std::unordered_map<uint32_t, std::pair<uint32_t, int32_t>> externSlots_;
+    std::unordered_map<Addr, std::pair<uint32_t, int32_t>> externSlots_;
     // PLT stub entry pc -> externals_ index (see pltExternAt()).
-    std::unordered_map<uint32_t, uint32_t> pltSlots_;
-    uint32_t entry_ = 0;
-    uint32_t imageBase_ = 0;
+    std::unordered_map<Addr, uint32_t> pltSlots_;
+    Addr entry_ = 0;
+    Addr imageBase_ = 0;
     uint32_t type_ = 0;
     // Applies SHT_REL/SHT_RELA fixups in place so view()/readU32() expose the
     // relocated image. Runs during load() for ET_EXEC/ET_DYN files that carry

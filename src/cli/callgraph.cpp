@@ -6,14 +6,14 @@ namespace clidetail {
 // Direct call targets worth including in a recursive export. Indirect calls
 // stay unresolved; conditional tail calls carry their external target in the
 // CondJump target/fallthrough when either edge leaves the function.
-void collectCallTargets(const dc::Function& fn, std::vector<uint32_t>& targets) {
-    std::unordered_set<uint32_t> blockStarts;
+void collectCallTargets(const dc::Function& fn, std::vector<Addr>& targets) {
+    std::unordered_set<Addr> blockStarts;
     for (const auto& block : fn.blocks) blockStarts.insert(block.start);
     for (const auto& block : fn.blocks) {
         for (const auto& stmt : block.stmts) {
             if (stmt.kind == dc::StmtKind::Call && stmt.callee &&
                 stmt.callee->kind == dc::Expr::Kind::Imm) {
-                targets.push_back(static_cast<uint32_t>(stmt.callee->imm));
+                targets.push_back(static_cast<Addr>(static_cast<uint32_t>(stmt.callee->imm)));
             }
         }
         const dc::Terminator& term = block.term;
@@ -26,19 +26,19 @@ void collectCallTargets(const dc::Function& fn, std::vector<uint32_t>& targets) 
     }
 }
 
-std::string hexAddr(uint32_t addr) {
+std::string hexAddr(Addr addr) {
     char buf[16];
-    std::snprintf(buf, sizeof(buf), "0x%08x", addr);
+    std::snprintf(buf, sizeof(buf), "0x%08x", static_cast<uint32_t>(addr));
     return buf;
 }
 
-std::string hexPlain(uint32_t addr) {
+std::string hexPlain(Addr addr) {
     char buf[16];
-    std::snprintf(buf, sizeof(buf), "%x", addr);
+    std::snprintf(buf, sizeof(buf), "%x", static_cast<uint32_t>(addr));
     return buf;
 }
 
-DataRef describeDataRef(const dc::ElfFile& elf, uint32_t addr) {
+DataRef describeDataRef(const dc::ElfFile& elf, Addr addr) {
     DataRef ref;
     if (const dc::ElfSymbol* obj = elf.objectAt(addr)) {
         ref.obj = obj;
@@ -57,19 +57,19 @@ DataRef describeDataRef(const dc::ElfFile& elf, uint32_t addr) {
 CallGraph buildCallGraph(const dc::ElfFile& elf,
                          const std::vector<const dc::ElfSymbol*>& functions) {
     CallGraph graph;
-    std::vector<uint32_t> pendingIndirect;  // callers with indirect call sites
+    std::vector<Addr> pendingIndirect;  // callers with indirect call sites
     for (const dc::ElfSymbol* sym : functions) graph.byAddr[sym->value] = sym;
     for (const dc::ElfSymbol* sym : functions) {
         auto fn = dc::buildFunction(elf, *sym);
         if (!fn) continue;
         dc::IndirectCallTargets multiTargets;
         dc::resolveIndirectCallTargets(*fn, elf, &multiTargets);
-        std::vector<uint32_t> targets;
+        std::vector<Addr> targets;
         collectCallTargets(*fn, targets);
-        std::unordered_set<uint32_t> seen;
-        for (uint32_t target : targets) {
+        std::unordered_set<Addr> seen;
+        for (Addr target : targets) {
             const dc::ElfSymbol* callee = elf.functionAt(target);
-            const uint32_t calleeAddr = callee ? callee->value : target;
+            const Addr calleeAddr = callee ? callee->value : target;
             if (calleeAddr == 0) continue;
             // Direct calls to executable addresses without a symbol still get
             // a node (printed as sub_<hex>); indirect calls never reach here.
@@ -85,7 +85,7 @@ CallGraph buildCallGraph(const dc::ElfFile& elf,
         // real edge endpoints are known. Calls whose callee register
         // resolves to a provable multi-target set get real edges to every
         // candidate instead of the ?indirect? placeholder.
-        std::unordered_set<uint32_t> seenIndirect;
+        std::unordered_set<Addr> seenIndirect;
         for (const auto& block : fn->blocks) {
             for (const auto& stmt : block.stmts) {
                 if (stmt.kind == dc::StmtKind::Call && stmt.callee &&
@@ -95,9 +95,9 @@ CallGraph buildCallGraph(const dc::ElfFile& elf,
                         pendingIndirect.push_back(sym->value);
                         continue;
                     }
-                    for (uint32_t target : mi->second) {
+                    for (Addr target : mi->second) {
                         const dc::ElfSymbol* callee = elf.functionAt(target);
-                        const uint32_t calleeAddr = callee ? callee->value : target;
+                        const Addr calleeAddr = callee ? callee->value : target;
                         if (calleeAddr == 0 || !seenIndirect.insert(calleeAddr).second)
                             continue;
                         if (callee && !graph.byAddr.count(calleeAddr))
@@ -111,14 +111,14 @@ CallGraph buildCallGraph(const dc::ElfFile& elf,
     }
     // Every real edge endpoint — including unsymbolled direct-call targets
     // absent from byAddr — is off-limits for synthetic ids.
-    std::unordered_set<uint32_t> realTargets;
+    std::unordered_set<Addr> realTargets;
     for (const auto& [_, edges] : graph.callees)
-        for (uint32_t t : edges) realTargets.insert(t);
+        for (Addr t : edges) realTargets.insert(t);
     for (const auto& [_, edges] : graph.callers)
-        for (uint32_t t : edges) realTargets.insert(t);
+        for (Addr t : edges) realTargets.insert(t);
     for (const auto& [addr, _] : graph.byAddr) realTargets.insert(addr);
-    for (uint32_t caller : pendingIndirect) {
-        uint32_t site = graph.nextIndirect++;
+    for (Addr caller : pendingIndirect) {
+        Addr site = graph.nextIndirect++;
         while (realTargets.count(site) || graph.labels.count(site))
             site = graph.nextIndirect++;
         graph.labels[site] = "?indirect?";
@@ -136,7 +136,7 @@ CallGraph buildCallGraph(const dc::ElfFile& elf,
     return graph;
 }
 
-std::string nodeName(const CallGraph& graph, uint32_t addr) {
+std::string nodeName(const CallGraph& graph, Addr addr) {
     const auto label = graph.labels.find(addr);
     if (label != graph.labels.end()) return label->second;
     const auto it = graph.byAddr.find(addr);
@@ -144,12 +144,12 @@ std::string nodeName(const CallGraph& graph, uint32_t addr) {
     return "sub_" + hexPlain(addr);
 }
 
-void printEdge(const CallGraph& graph, uint32_t from, uint32_t to) {
+void printEdge(const CallGraph& graph, Addr from, Addr to) {
     std::cout << nodeName(graph, from) << " -> " << nodeName(graph, to)
               << "  # " << hexAddr(from) << " -> " << hexAddr(to) << "\n";
 }
 
-bool parseAddress(const std::string& text, uint32_t& value) {
+bool parseAddress(const std::string& text, Addr& value) {
     if (text.empty()) return false;
     // Base 0 would read "010" as octal; accept only explicit 0x hex,
     // everything else is decimal.
@@ -177,7 +177,7 @@ const dc::ElfSymbol* resolveFunction(const std::vector<const dc::ElfSymbol*>& fu
                                      const dc::ElfFile& elf, const std::string& wanted,
                                      int& exitCode) {
     exitCode = 0;
-    uint32_t address = 0;
+    Addr address = 0;
     const bool numeric = parseAddress(wanted, address);
     for (const dc::ElfSymbol* sym : functions) {
         if (sym->name == wanted) return sym;

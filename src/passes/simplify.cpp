@@ -182,7 +182,7 @@ static void simplifyFunctionOnce(Function& fn) {
     // Call-site argument reads follow the finalized argCount (see prepareCalls);
     // tail calls and conditional branches leaving the function read their
     // argument registers as well.
-    std::unordered_map<uint32_t, int> blockAt;
+    std::unordered_map<Addr, int> blockAt;
     for (const auto& block : fn.blocks) blockAt[block.start] = block.id;
     const auto markTermArgs = [&](const Terminator& term, std::unordered_set<uint32_t>& used) {
         // FP argument registers are always implicit reads — tailArgs holds
@@ -380,7 +380,7 @@ static void simplifyFunctionOnce(Function& fn) {
     // separate those defs: an Assign whose version has no uses and a pure
     // value is dead. SSA is rebuilt each round because removals shift
     // statement indices.
-    std::unordered_set<uint32_t> blockStarts;
+    std::unordered_set<Addr> blockStarts;
     for (const auto& b : fn.blocks) blockStarts.insert(b.start);
     for (int round = 0; round < 8; ++round) {
         const SsaForm vssa = constructSsa(fn);
@@ -568,7 +568,7 @@ void foldPathConditions(Function& fn) {
     const int n = static_cast<int>(fn.blocks.size());
     if (n == 0) return;
 
-    std::unordered_map<uint32_t, int> blockAt;   // start addr -> block id
+    std::unordered_map<Addr, int> blockAt;   // start addr -> block id
     std::unordered_map<int, int> posOfId;       // block id -> position
     for (int i = 0; i < n; ++i) {
         blockAt[fn.blocks[i].start] = fn.blocks[i].id;
@@ -644,7 +644,7 @@ void foldPathConditions(Function& fn) {
         if (!outF[i]) continue;
         const int verdict = evalBoolExpr(block.term.cond, block, *outF[i]);
         if (verdict == 0) continue;
-        const uint32_t dest = verdict > 0 ? block.term.target : block.term.fallthrough;
+        const Addr dest = verdict > 0 ? block.term.target : block.term.fallthrough;
         auto dit = blockAt.find(dest);
         if (dit == blockAt.end()) {
             // Leaving the function: model as a tail call.
@@ -755,7 +755,7 @@ void annotateCallArgs(Function& fn) {
 void markCallResults(Function& fn) {
     const size_t n = fn.blocks.size();
     if (n == 0) return;
-    std::unordered_map<uint32_t, int> blockAt;
+    std::unordered_map<Addr, int> blockAt;
     for (const auto& block : fn.blocks) blockAt[block.start] = block.id;
 
     const auto addReads = [](const ExprPtr& e, std::set<uint32_t>& set) {
@@ -961,9 +961,9 @@ void markCallResults(Function& fn) {
 void foldGuardedElseReturn(Function& fn) {
     const int n = static_cast<int>(fn.blocks.size());
     if (n < 3) return;
-    std::unordered_map<uint32_t, int> idAt;
+    std::unordered_map<Addr, int> idAt;
     for (const auto& b : fn.blocks) idAt[b.start] = b.id;
-    const auto bid = [&](uint32_t addr) -> int {
+    const auto bid = [&](Addr addr) -> int {
         const auto it = idAt.find(addr);
         return it == idAt.end() ? -1 : it->second;
     };

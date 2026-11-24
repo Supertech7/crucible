@@ -73,15 +73,15 @@ struct DwarfLocal {
 // to a (file, line) pair. Rows are sorted by address; the source line for a
 // code address is the last row at or before it.
 struct DwarfLineRow {
-    uint32_t addr = 0;
+    Addr addr = 0;
     std::string file;
     int32_t line = 0;
 };
 
 // A subprogram's debug-info signature, keyed by its low_pc address.
 struct DwarfFunc {
-    uint32_t lowPc = 0;
-    uint32_t highPc = 0;
+    Addr lowPc = 0;
+    Addr highPc = 0;
     bool hasHighPc = false;
     bool hasRetType = false;    // retType resolved to the canonical vocabulary
     std::string retType;
@@ -104,7 +104,7 @@ struct DwarfFunc {
 struct DwarfInfo {
     // Function signatures keyed by low_pc (== the function's entry address
     // for out-of-line definitions).
-    std::unordered_map<uint32_t, DwarfFunc> funcs;
+    std::unordered_map<Addr, DwarfFunc> funcs;
     bool ok = false;  // at least one compile unit parsed
 };
 

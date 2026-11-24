@@ -149,7 +149,7 @@ bool evalLeafCall(const Function& callee, const std::vector<ExprPtr>& args,
                   uint32_t& out) {
     if (callee.blocks.empty()) return false;
     const size_t n = callee.blocks.size();
-    std::unordered_map<uint32_t, size_t> blkAt;
+    std::unordered_map<Addr, size_t> blkAt;
     for (size_t i = 0; i < n; ++i) blkAt[callee.blocks[i].start] = i;
     for (const auto& b : callee.blocks) {
         for (const auto& s : b.stmts) {
@@ -221,7 +221,7 @@ bool evalLeafCall(const Function& callee, const std::vector<ExprPtr>& args,
             }
             case TermKind::Jump:
             case TermKind::Fall: {
-                uint32_t next = b.term.kind == TermKind::Jump ? b.term.target : b.end;
+                Addr next = b.term.kind == TermKind::Jump ? b.term.target : b.end;
                 size_t succ = n;
                 if (next && blkAt.count(next)) {
                     succ = blkAt[next];
@@ -428,7 +428,7 @@ bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
                     ExprPtr& out, std::set<uint32_t>& dsts) {
     if (callee.blocks.empty()) return false;
     const size_t n = callee.blocks.size();
-    std::unordered_map<uint32_t, size_t> blkAt;
+    std::unordered_map<Addr, size_t> blkAt;
     for (size_t i = 0; i < n; ++i) blkAt[callee.blocks[i].start] = i;
     for (const auto& b : callee.blocks) {
         for (const auto& s : b.stmts) {
@@ -507,7 +507,7 @@ bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
             }
             case TermKind::Jump:
             case TermKind::Fall: {
-                const uint32_t next =
+                const Addr next =
                     b.term.kind == TermKind::Jump ? b.term.target : b.end;
                 size_t succ = n;
                 if (next && blkAt.count(next)) {
@@ -648,7 +648,7 @@ bool evalCallTargetSet(const ExprPtr& e, const CallTargetEnv& env,
     if (!e) return false;
     switch (e->kind) {
         case Expr::Kind::Imm:
-            out = {static_cast<uint32_t>(e->imm)};
+            out = {static_cast<Addr>(static_cast<uint32_t>(e->imm))};
             return true;
         case Expr::Kind::Reg: {
             if (e->reg == rv::X0) {
@@ -690,7 +690,7 @@ bool evalCallTargetSet(const ExprPtr& e, const CallTargetEnv& env,
         }
         const auto it = env.find(r);
         if (it == env.end() || it->second.size() != 1) return false;
-        scalar[r] = it->second[0];
+        scalar[r] = static_cast<uint32_t>(it->second[0]);
     }
     uint32_t v;
     if (!evalConst(e, scalar, v)) return false;
@@ -746,20 +746,20 @@ bool evalTableCallTargets(const ExprPtr& value, const CallTargetEnv& env,
     if (!haveSet && !haveMask) return false;
 
     CallTargetSet targets;  // sorted unique
-    const auto addSlot = [&](uint32_t idx) -> bool {
+    const auto addSlot = [&](Addr idx) -> bool {
         // 64-bit slot address: a `base` near the top of the 32-bit space
         // must not wrap into a readable address (same rule as
         // recoverSwitches).
         const uint64_t entryAddr =
             static_cast<uint64_t>(td.base) + static_cast<uint64_t>(idx) * 4;
         if (entryAddr > 0xFFFFFFFFull) return false;
-        const auto word = elf.readU32(static_cast<uint32_t>(entryAddr));
+        const auto word = elf.readU32(entryAddr);
         if (!word) return false;
-        const uint32_t t =
+        // RV32 wrap: anchor+*word was uint32_t arithmetic.
+        const Addr t =
             td.offsetTable
-                ? static_cast<uint32_t>(static_cast<uint64_t>(td.anchor) +
-                                        static_cast<uint64_t>(*word))
-                : *word;
+                ? maskAddr(td.anchor + *word, rv32Arch().addrBits)
+                : static_cast<Addr>(*word);
         const auto it =
             std::lower_bound(targets.begin(), targets.end(), t);
         if (it != targets.end() && *it == t) return true;
@@ -769,7 +769,7 @@ bool evalTableCallTargets(const ExprPtr& value, const CallTargetEnv& env,
     };
 
     if (haveSet) {
-        for (uint32_t idx : idxSet)
+        for (Addr idx : idxSet)
             if (!addSlot(idx)) return false;
     } else {
         for (int64_t i = 0; i <= mask; ++i)

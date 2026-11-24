@@ -128,7 +128,7 @@ Result<ElfFile> ElfFile::load(const std::string& path) {
     const uint16_t shnum = read16(d.data() + 48);
     const uint16_t shstrndx = read16(d.data() + 50);
 
-    std::optional<uint32_t> loadBase;
+    std::optional<Addr> loadBase;
     if (phnum > 0) {
         if (phentsize < 32 || !rangeInside(phoff, static_cast<size_t>(phentsize) * phnum, d.size())) {
             return Result<ElfFile>::failure("malformed program header table");
@@ -187,8 +187,8 @@ Result<ElfFile> ElfFile::load(const std::string& path) {
         s.name = cstring(shstrtab, read32(p));
     }
 
-    std::unordered_map<uint32_t, bool> seen;
-    std::unordered_map<uint32_t, bool> seenObj;
+    std::unordered_map<Addr, bool> seen;
+    std::unordered_map<Addr, bool> seenObj;
     for (const auto& section : elf.sections_) {
         if (section.type != SHT_SYMTAB && section.type != SHT_DYNSYM) continue;
         if (section.link >= elf.sections_.size()) continue;
@@ -198,7 +198,7 @@ Result<ElfFile> ElfFile::load(const std::string& path) {
 
         const uint32_t entsize = section.entsize ? section.entsize : 16;
         if (entsize < 16 || !rangeInside(section.offset, section.size, d.size())) continue;
-        const uint32_t count = section.size / entsize;
+        const uint32_t count = static_cast<uint32_t>(section.size / entsize);
         for (uint32_t i = 0; i < count; ++i) {
             const uint8_t* p = d.data() + section.offset + static_cast<size_t>(i) * entsize;
             ElfSymbol sym;
@@ -252,11 +252,11 @@ Result<ElfFile> ElfFile::load(const std::string& path) {
         return c == '\n' || c == '\t' || c == '\r' ||
                (c >= 0x20 && c <= 0x7e);
     };
-    const auto overlapsObject = [&elf](uint32_t addr, uint32_t len) {
-        const uint64_t end = static_cast<uint64_t>(addr) + len;
+    const auto overlapsObject = [&elf](Addr addr, uint32_t len) {
+        const uint64_t end = addr + len;
         for (const auto& o : elf.objects_) {
             if (o.size == 0) continue;
-            if (static_cast<uint64_t>(addr) < static_cast<uint64_t>(o.value) + o.size && end > o.value) return true;
+            if (addr < static_cast<uint64_t>(o.value) + o.size && end > o.value) return true;
         }
         return false;
     };
@@ -276,7 +276,11 @@ Result<ElfFile> ElfFile::load(const std::string& path) {
             const size_t len = j - i;
             if (len >= 4 && len <= kMaxStringLen && j < bytes->size() &&
                 (*bytes)[j] == 0) {
-                const uint32_t addr = s.addr + static_cast<uint32_t>(i);
+                // RV32 wrap: s.addr + i was uint32_t arithmetic before the
+                // Addr migration; keep the same 32-bit wrap for crafted
+                // section addr/size pairs that overflow the address space.
+                const Addr addr = maskAddr(s.addr + static_cast<Addr>(i),
+                                           rv32Arch().addrBits);
                 if (!overlapsObject(addr, static_cast<uint32_t>(len + 1))) {
                     elf.strings_.push_back({addr,
                         std::string(reinterpret_cast<const char*>(bytes->data() + i), len)});
@@ -300,7 +304,7 @@ std::vector<const ElfSymbol*> ElfFile::functions() const {
     return result;
 }
 
-const ElfSymbol* ElfFile::functionAt(uint32_t addr) const {
+const ElfSymbol* ElfFile::functionAt(Addr addr) const {
     for (const auto& s : symbols_) {
         if (s.value == addr) return &s;
     }
@@ -316,7 +320,7 @@ const ElfSymbol* ElfFile::functionAt(uint32_t addr) const {
     return nullptr;
 }
 
-const ElfSymbol* ElfFile::objectAt(uint32_t addr) const {
+const ElfSymbol* ElfFile::objectAt(Addr addr) const {
     for (const auto& s : objects_) {
         if (s.value == addr) return &s;
     }
@@ -326,9 +330,9 @@ const ElfSymbol* ElfFile::objectAt(uint32_t addr) const {
     return nullptr;
 }
 
-const ElfString* ElfFile::stringAt(uint32_t addr) const {
+const ElfString* ElfFile::stringAt(Addr addr) const {
     auto it = std::lower_bound(strings_.begin(), strings_.end(), addr,
-        [](const ElfString& s, uint32_t a) { return s.addr < a; });
+        [](const ElfString& s, Addr a) { return s.addr < a; });
     if (it != strings_.end() && it->addr == addr) return &*it;
     // Interior reference: an address inside a recorded string still
     // identifies that string (e.g. a pointer into the middle of a literal).
@@ -355,7 +359,7 @@ bool renameIn(std::vector<Sym>& syms, const std::string& match,
     return found;
 }
 
-bool renameAtIn(std::vector<ElfSymbol>& syms, uint32_t addr,
+bool renameAtIn(std::vector<ElfSymbol>& syms, Addr addr,
                 const std::string& newName) {
     bool found = false;
     for (auto& s : syms) {
@@ -377,7 +381,7 @@ bool ElfFile::renameSymbol(const std::string& name, const std::string& newName) 
     return found;
 }
 
-bool ElfFile::renameSymbolAt(uint32_t addr, const std::string& newName) {
+bool ElfFile::renameSymbolAt(Addr addr, const std::string& newName) {
     bool found = renameAtIn(symbols_, addr, newName) |
                  renameAtIn(objects_, addr, newName) |
                  renameAtIn(discovered_, addr, newName);
@@ -451,7 +455,7 @@ uint64_t ElfFile::fingerprint() const {
     return h;
 }
 
-Result<ElfFile> ElfFile::loadRaw(const std::string& path, uint32_t base) {
+Result<ElfFile> ElfFile::loadRaw(const std::string& path, Addr base) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         return Result<ElfFile>::failure("cannot open '" + path + "'");
@@ -483,7 +487,7 @@ Result<ElfFile> ElfFile::loadRaw(const std::string& path, uint32_t base) {
     text.flags = SHF_ALLOC | SHF_EXECINSTR;
     text.addr = base;
     text.offset = 0;
-    text.size = static_cast<uint32_t>(elf.data_.size());
+    text.size = static_cast<Addr>(elf.data_.size());
     elf.sections_.push_back(text);
     elf.imageBase_ = base;
     elf.entry_ = base;
@@ -507,7 +511,7 @@ std::optional<std::span<const uint8_t>> ElfFile::sectionImage(const ElfSection& 
     return std::span<const uint8_t>(data_.data() + s.offset, s.size);
 }
 
-std::optional<std::span<const uint8_t>> ElfFile::view(uint32_t addr, size_t length) const {
+std::optional<std::span<const uint8_t>> ElfFile::view(Addr addr, size_t length) const {
     if (length == 0) return std::span<const uint8_t>{};
     const uint64_t begin = addr;
     if (length > std::numeric_limits<uint64_t>::max() - begin)
@@ -543,7 +547,7 @@ std::optional<std::span<const uint8_t>> ElfFile::view(uint32_t addr, size_t leng
     return std::nullopt;
 }
 
-bool ElfFile::isReadOnlyData(uint32_t addr, size_t length) const {
+bool ElfFile::isReadOnlyData(Addr addr, size_t length) const {
     const uint64_t begin = addr;
     if (length > std::numeric_limits<uint64_t>::max() - begin) return false;
     const uint64_t end = begin + length;
@@ -564,19 +568,19 @@ bool ElfFile::isReadOnlyData(uint32_t addr, size_t length) const {
     return covered;
 }
 
-std::optional<uint32_t> ElfFile::readU32(uint32_t addr) const {
+std::optional<uint32_t> ElfFile::readU32(Addr addr) const {
     auto bytes = view(addr, 4);
     if (!bytes) return std::nullopt;
     return read32(bytes->data());
 }
 
-std::optional<uint16_t> ElfFile::readU16(uint32_t addr) const {
+std::optional<uint16_t> ElfFile::readU16(Addr addr) const {
     auto bytes = view(addr, 2);
     if (!bytes) return std::nullopt;
     return read16(bytes->data());
 }
 
-bool ElfFile::isExecutableAddress(uint32_t addr) const {
+bool ElfFile::isExecutableAddress(Addr addr) const {
     // Prefer an executable section when allocated sections overlap in
     // address space (crafted ELFs): a non-exec section listed first must
     // not shadow .text and report code addresses as non-executable.
@@ -593,7 +597,7 @@ bool ElfFile::isExecutableAddress(uint32_t addr) const {
     return false;
 }
 
-uint32_t ElfFile::sectionEnd(uint32_t addr) const {
+Addr ElfFile::sectionEnd(Addr addr) const {
     // Same overlap preference as isExecutableAddress: an exec section
     // containing the address wins over a non-exec section listed first.
     for (int pass = 0; pass < 2; ++pass) {
@@ -603,12 +607,12 @@ uint32_t ElfFile::sectionEnd(uint32_t addr) const {
             if (static_cast<uint64_t>(addr) >= s.addr &&
                 static_cast<uint64_t>(addr) <
                     static_cast<uint64_t>(s.addr) + s.size) {
-                // u64 math + saturate: addr+size can exceed 4 GiB on a
-                // crafted section header; wrapping would truncate the
-                // section extent used to bound function decode.
+                // u64 math + saturate at the ELF32 address-space top:
+                // addr+size can exceed 4 GiB on a crafted section header;
+                // clamping keeps the section extent bounded for function
+                // decode (ELF32 images never address above 4 GiB).
                 const uint64_t end = static_cast<uint64_t>(s.addr) + s.size;
-                return static_cast<uint32_t>(
-                    end > 0xffffffffull ? 0xffffffffull : end);
+                return end > 0xffffffffull ? Addr{0xffffffffull} : end;
             }
         }
     }
@@ -627,7 +631,7 @@ void ElfFile::applyRelocations() {
     // Maps a virtual address + width to a writable file offset inside data_,
     // using the same lookup order as view(): allocated sections first, then
     // PT_LOAD segments. Returns false when the range is not file-backed.
-    const auto fileOffsetOf = [this](uint32_t addr, uint32_t width,
+    const auto fileOffsetOf = [this](Addr addr, uint32_t width,
                                      size_t& out) -> bool {
         const uint64_t begin = addr;
         const uint64_t end = begin + width;
@@ -678,7 +682,7 @@ void ElfFile::applyRelocations() {
     // Resolves the "S" operand of a relocation: the link-time virtual
     // address a symbol denotes. Undefined symbols resolve to 0; section
     // symbols (STT_SECTION) resolve to their section's address.
-    const auto symbolValue = [this](const ElfSymbol& sym) -> uint32_t {
+    const auto symbolValue = [this](const ElfSymbol& sym) -> Addr {
         if (sym.shndx == SHN_UNDEF) return 0;
         if (sym.shndx == SHN_ABS || sym.shndx == SHN_COMMON) return sym.value;
         if (sym.shndx < sections_.size() && (sym.info & 0x0f) == STT_SECTION)
@@ -765,7 +769,7 @@ void ElfFile::applyRelocations() {
             // Read the referenced symbol once: its value feeds the "S"
             // operand, and SHN_UNDEF entries are recorded as externals so
             // the emitter can name GOT/data slots and PLT targets.
-            uint32_t sym = 0;
+            Addr sym = 0;
             ElfSymbol relocSym;
             bool undefSym = false;
             if (type != R_RISCV_RELATIVE &&
@@ -891,15 +895,19 @@ void ElfFile::applyRelocations() {
                     static_cast<uint32_t>(pc + hi + lo);
                 const auto it = externSlots_.find(got);
                 if (it != externSlots_.end()) {
+                    // RV32 wrap: sec.addr + i*2 was uint32_t arithmetic
+                    // before the Addr migration.
                     pltSlots_.emplace(
-                        sec.addr + static_cast<uint32_t>(i * 2), it->second.first);
+                        maskAddr(sec.addr + static_cast<Addr>(i * 2),
+                                 rv32Arch().addrBits),
+                        it->second.first);
                 }
             }
         }
     }
 }
 
-const ElfExternal* ElfFile::externAt(uint32_t addr, int32_t* addend) const {
+const ElfExternal* ElfFile::externAt(Addr addr, int32_t* addend) const {
     const auto it = externSlots_.find(addr);
     if (it == externSlots_.end() || it->second.first >= externals_.size())
         return nullptr;
@@ -907,7 +915,7 @@ const ElfExternal* ElfFile::externAt(uint32_t addr, int32_t* addend) const {
     return &externals_[it->second.first];
 }
 
-const ElfExternal* ElfFile::pltExternAt(uint32_t addr) const {
+const ElfExternal* ElfFile::pltExternAt(Addr addr) const {
     const auto it = pltSlots_.find(addr);
     if (it == pltSlots_.end() || it->second >= externals_.size())
         return nullptr;

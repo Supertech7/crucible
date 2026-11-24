@@ -12,7 +12,7 @@ using namespace detail;
 bool tryAffineSwitch(
     BasicBlock& block,
     const std::unordered_map<uint32_t, std::pair<int, ExprPtr>>& defs,
-    const std::unordered_map<uint32_t, int>& blockAt) {
+    const std::unordered_map<Addr, int>& blockAt) {
     Terminator& term = block.term;
     ExprPtr target = term.targetExpr;
     int targetDefIdx = -1;
@@ -71,18 +71,20 @@ bool tryAffineSwitch(
     const int64_t m = (*maskSide)->imm;
     if (m < 1 || m > 15) return false;
     const int count = static_cast<int>(m) + 1;
-    const uint32_t base = static_cast<uint32_t>(baseE->imm);
+    const Addr base = static_cast<Addr>(static_cast<uint32_t>(baseE->imm));
 
-    std::vector<std::pair<int64_t, uint32_t>> cases;
-    std::vector<uint32_t> targets;
+    std::vector<std::pair<int64_t, Addr>> cases;
+    std::vector<Addr> targets;
     for (int i = 0; i < count; ++i) {
-        const uint32_t addr = base + static_cast<uint32_t>(i) * stride;
+        // RV32 wrap: base+i*stride was uint32_t arithmetic.
+        const Addr addr = maskAddr(base + static_cast<Addr>(i) * stride,
+                                   rv32Arch().addrBits);
         if (!blockAt.count(addr)) return false;
         targets.push_back(addr);
         if (i < count - 1) cases.emplace_back(i, addr);
     }
     // Top index becomes the default arm.
-    const uint32_t defaultAddr = targets.back();
+    const Addr defaultAddr = targets.back();
 
     // The resolved `x & m` expr is printed at the terminator; it was
     // computed at idxDefIdx — or, when it is already a subexpr of the
@@ -99,7 +101,7 @@ bool tryAffineSwitch(
     term.switchCases = std::move(cases);
     term.switchDefault = defaultAddr;
     term.targetExpr = nullptr;
-    for (uint32_t t : targets) {
+    for (Addr t : targets) {
         const int id = blockAt.at(t);
         if (std::find(block.succ.begin(), block.succ.end(), id) == block.succ.end())
             block.succ.push_back(id);
@@ -109,7 +111,7 @@ bool tryAffineSwitch(
 
 
 void recoverSwitches(Function& fn, const ElfFile& elf) {
-    std::unordered_map<uint32_t, int> blockAt;
+    std::unordered_map<Addr, int> blockAt;
     for (const auto& b : fn.blocks) blockAt[b.start] = b.id;
 
     bool recoveredAny = false;
@@ -149,8 +151,8 @@ void recoverSwitches(Function& fn, const ElfFile& elf) {
         // freshness, reads the table (absolute or anchor-relative entries),
         // rewrites the terminator, wires successors, and collapses the
         // guards that the proven range subsumes.
-        auto commitSwitch = [&](int64_t idxLo, int64_t idxHi, uint32_t defaultAddr,
-                                const std::vector<std::pair<BasicBlock*, uint32_t>>& collapse,
+        auto commitSwitch = [&](int64_t idxLo, int64_t idxHi, Addr defaultAddr,
+                                const std::vector<std::pair<BasicBlock*, Addr>>& collapse,
                                 const std::vector<const std::vector<Stmt>*>& resolveOrder,
                                 const std::vector<std::pair<const std::vector<Stmt>*, size_t>>& freshWin,
                                 bool autoDefault) -> bool {
@@ -171,7 +173,7 @@ void recoverSwitches(Function& fn, const ElfFile& elf) {
 
             // Read every slot first so an automatic default can be the modal
             // target (the compiler's default-fill entry).
-            std::vector<uint32_t> tgts;
+            std::vector<Addr> tgts;
             tgts.reserve(static_cast<size_t>(count));
             for (int64_t i = 0; i < count; ++i) {
                 // Table address arithmetic in 64 bits: a `base` near the top
@@ -179,18 +181,19 @@ void recoverSwitches(Function& fn, const ElfFile& elf) {
                 const uint64_t entryAddr = static_cast<uint64_t>(td.base) +
                                            static_cast<uint64_t>(idxLo + i) * 4;
                 if (entryAddr > 0xFFFFFFFFull) return false;
-                const auto word = elf.readU32(static_cast<uint32_t>(entryAddr));
+                const auto word = elf.readU32(entryAddr);
                 if (!word) return false;
+                // RV32 wrap: anchor+*word was uint32_t arithmetic.
                 tgts.push_back(td.offsetTable
-                    ? static_cast<uint32_t>(static_cast<uint64_t>(td.anchor) + *word)
-                    : *word);
+                    ? maskAddr(td.anchor + *word, rv32Arch().addrBits)
+                    : static_cast<Addr>(*word));
             }
 
-            uint32_t defAddr = defaultAddr;
+            Addr defAddr = defaultAddr;
             if (autoDefault) {
-                std::unordered_map<uint32_t, int> freq;
+                std::unordered_map<Addr, int> freq;
                 int bestN = 0;
-                for (uint32_t t : tgts) {
+                for (Addr t : tgts) {
                     if (!blockAt.count(t)) continue;
                     const int n = ++freq[t];
                     if (n > bestN) { bestN = n; defAddr = t; }
@@ -199,9 +202,9 @@ void recoverSwitches(Function& fn, const ElfFile& elf) {
             }
             if (!blockAt.count(defAddr)) return false;
 
-            std::vector<std::pair<int64_t, uint32_t>> cases;
+            std::vector<std::pair<int64_t, Addr>> cases;
             for (int64_t i = 0; i < count; ++i) {
-                const uint32_t tgt = tgts[static_cast<size_t>(i)];
+                const Addr tgt = tgts[static_cast<size_t>(i)];
                 // Slots already targeting the default arm are covered by it:
                 // skipping them keeps sparse/ranged tables from emitting
                 // duplicate `case` labels to the same body.
@@ -226,10 +229,10 @@ void recoverSwitches(Function& fn, const ElfFile& elf) {
             recoveredAny = true;
 
             // Wire the indirect edges so structuring/emission reaches the arms.
-            std::unordered_set<uint32_t> targets;
+            std::unordered_set<Addr> targets;
             for (const auto& c : term.switchCases) targets.insert(c.second);
             targets.insert(defAddr);
-            for (uint32_t t : targets) {
+            for (Addr t : targets) {
                 const int id = blockAt[t];
                 if (std::find(block.succ.begin(), block.succ.end(), id) == block.succ.end())
                     block.succ.push_back(id);
@@ -264,7 +267,7 @@ void recoverSwitches(Function& fn, const ElfFile& elf) {
                     count >= 2 && count <= 1024) {
                     // The edge into this block is the in-range (table) path;
                     // the other edge of the guard is the default.
-                    uint32_t defaultAddr = 0;
+                    Addr defaultAddr = 0;
                     bool edgeOk = true;
                     if (trueInRange) {
                         if (guard->term.target != block.start) edgeOk = false;
@@ -298,7 +301,7 @@ void recoverSwitches(Function& fn, const ElfFile& elf) {
         // redundant and collapses into the dispatch.
         {
             std::vector<GuardStep> guards;
-            uint32_t defAddr = 0;
+            Addr defAddr = 0;
             if (collectGuardChain(fn, block, blockAt, guards, defAddr)) {
                 // Reaching-def order for the index register: the dispatch
                 // block executes last, then the guards innermost-first.
@@ -332,7 +335,7 @@ void recoverSwitches(Function& fn, const ElfFile& elf) {
                     for (size_t i = 1; i < guards.size(); ++i)
                         fw.push_back({&guards[i].block->stmts, 0});
                     fw.push_back({&block.stmts, 0});
-                    std::vector<std::pair<BasicBlock*, uint32_t>> collapse;
+                    std::vector<std::pair<BasicBlock*, Addr>> collapse;
                     for (size_t i = 0; i < guards.size(); ++i)
                         collapse.push_back({guards[i].block,
                             i + 1 < guards.size() ? guards[i + 1].block->start
@@ -366,10 +369,10 @@ void recoverSwitches(Function& fn, const ElfFile& elf) {
                 if (immSide) {
                     const int64_t m = (*immSide)->imm;
                     if (m >= 0 && m <= 1023) {
-                        uint32_t guardDef = 0;
+                        Addr guardDef = 0;
                         for (const auto& p : fn.blocks) {
                             if (p.term.kind != TermKind::CondJump) continue;
-                            uint32_t other = 0;
+                            Addr other = 0;
                             if (p.term.target == block.start &&
                                 p.term.fallthrough != block.start)
                                 other = p.term.fallthrough;
@@ -405,14 +408,14 @@ void recoverSwitches(Function& fn, const ElfFile& elf) {
 // `return (a0 & 1) ? 222 : 111`). The conversion is semantics-identical —
 // the same two edges, evaluated at the same program point.
 void foldTwoArmSwitches(Function& fn) {
-    std::unordered_map<uint32_t, int> blockAt;
+    std::unordered_map<Addr, int> blockAt;
     for (const auto& b : fn.blocks) blockAt[b.start] = b.id;
     for (auto& block : fn.blocks) {
         Terminator& term = block.term;
         if (term.kind != TermKind::IndirectJump || !term.isSwitch) continue;
         if (term.switchCases.size() != 1 || !term.switchIndex) continue;
-        const uint32_t caseAddr = term.switchCases[0].second;
-        const uint32_t defAddr = term.switchDefault;
+        const Addr caseAddr = term.switchCases[0].second;
+        const Addr defAddr = term.switchDefault;
         if (caseAddr == defAddr) continue;
         if (!blockAt.count(caseAddr) || !blockAt.count(defAddr)) continue;
         const int64_t caseVal = term.switchCases[0].first;

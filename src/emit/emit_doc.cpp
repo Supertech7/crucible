@@ -49,7 +49,7 @@ const char* const kPunct2[] = {
 // Parses a hex address tail (the part after a known prefix). Returns true
 // and sets `addr` only when the whole tail is lowercase hex digits forming
 // a uint32 — the same spelling hexDigits() produces.
-bool parseHexAddr(std::string_view tail, uint32_t& addr) {
+bool parseHexAddr(std::string_view tail, Addr& addr) {
     if (tail.empty() || tail.size() > 8) return false;
     uint64_t v = 0;
     for (char c : tail) {
@@ -59,7 +59,7 @@ bool parseHexAddr(std::string_view tail, uint32_t& addr) {
         else return false;  // uppercase/other: not hexDigits() output
         v = v * 16 + static_cast<uint64_t>(d);
     }
-    addr = static_cast<uint32_t>(v);
+    addr = static_cast<Addr>(v);
     return true;
 }
 
@@ -71,10 +71,10 @@ bool parseHexAddr(std::string_view tail, uint32_t& addr) {
 //   /* ... @ 0x<hex> ... */  function header comment (fn.address)
 // The candidate must appear in `knownAddrs` so a coincidental identifier
 // (e.g. a DWARF-named variable literally called `sub_beef`) never tags.
-uint32_t tokenInsnAddr(std::string_view text,
-                       const std::unordered_set<uint32_t>& knownAddrs) {
-    auto resolve = [&](std::string_view hex) -> uint32_t {
-        uint32_t addr = 0;
+Addr tokenInsnAddr(std::string_view text,
+                       const std::unordered_set<Addr>& knownAddrs) {
+    auto resolve = [&](std::string_view hex) -> Addr {
+        Addr addr = 0;
         if (!parseHexAddr(hex, addr)) return 0;
         return knownAddrs.count(addr) ? addr : 0;
     };
@@ -100,7 +100,7 @@ uint32_t tokenInsnAddr(std::string_view text,
                 // The comment's hex may be followed by more text
                 // (`*/`, ` file:line`, ` — bytes ...`); parse just the
                 // hex run.
-                uint32_t addr = 0;
+                Addr addr = 0;
                 if (parseHexAddr(text.substr(h, e - h), addr) &&
                     knownAddrs.count(addr))
                     return addr;
@@ -121,7 +121,7 @@ struct LexTok {
 }  // namespace
 
 EmitDocument finalizeEmitDocument(std::string text,
-                                  const std::unordered_set<uint32_t>& knownAddrs) {
+                                  const std::unordered_set<Addr>& knownAddrs) {
     EmitDocument doc;
     doc.text = std::move(text);
     const std::string& s = doc.text;

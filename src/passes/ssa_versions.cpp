@@ -48,7 +48,7 @@ void splitRegVersions(Function& fn, const std::unordered_set<uint32_t>& blocked,
     // split), the read is materialized as an explicit `retVal` after
     // version resolution — `return <pseudo>` returns the same value.
     std::vector<int> bareReturns;
-    std::unordered_set<uint32_t> blockStarts;
+    std::unordered_set<Addr> blockStarts;
     for (const auto& b : fn.blocks) blockStarts.insert(b.start);
     for (int b = 0; b < n; ++b) {
         const auto& blk = fn.blocks[b];
@@ -342,8 +342,8 @@ void splitRegVersions(Function& fn, const std::unordered_set<uint32_t>& blocked,
 // implicit ABI reads (calls clobber a0..a7) and pinned versions.
 void coalescePseudoRegs(
     Function& fn,
-    const std::unordered_map<uint32_t, std::string>* callReturns,
-    const std::unordered_map<uint32_t,
+    const std::unordered_map<Addr, std::string>* callReturns,
+    const std::unordered_map<Addr,
         std::unordered_map<uint32_t, std::string>>* callParams) {
     const int n = static_cast<int>(fn.blocks.size());
     if (n == 0) return;

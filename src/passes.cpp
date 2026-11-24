@@ -23,7 +23,7 @@ Signature analyzeSignature(const Function& fn) {
     sig.returnsValue = false;
     if (n == 0) return sig;
 
-    std::unordered_map<uint32_t, int> blockAt;
+    std::unordered_map<Addr, int> blockAt;
     for (const auto& block : fn.blocks) blockAt[block.start] = block.id;
 
     // FP-return pre-scan: classify every function exit. fpReturn requires
@@ -298,7 +298,7 @@ bool detectSretReturn(
         tit->second.find('*') == std::string::npos)
         return false;
 
-    std::unordered_set<uint32_t> blockStarts;
+    std::unordered_set<Addr> blockStarts;
     for (const auto& b : fn.blocks) blockStarts.insert(b.start);
 
     // Register definitions (Assign only) feed the a0-derived set: pointer
@@ -479,7 +479,7 @@ ParamUseMap classifyParamUses(const Function& fn) {
     }
     const bool fpReturn = sawFpRet && !sawIntRet;
 
-    std::unordered_set<uint32_t> blockStarts;
+    std::unordered_set<Addr> blockStarts;
     for (const auto& b : fn.blocks) blockStarts.insert(b.start);
     const int entryIdx =
         (fn.entry >= 0 && static_cast<size_t>(fn.entry) < n)

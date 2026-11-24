@@ -138,7 +138,7 @@ void mergeIdenticalReturns(Function& fn) {
             if (same) { win = rets[j]; break; }
         }
         if (win < 0) continue;
-        const uint32_t winStart = fn.blocks[win].start;
+        const Addr winStart = fn.blocks[win].start;
         for (auto& p : fn.blocks) {
             Terminator& t = p.term;
             bool hit = false;
@@ -358,7 +358,7 @@ int countTermRegReads(const Terminator& term, uint32_t r) {
 // call/syscall clobbers as defs.
 std::vector<std::set<uint32_t>> liveOutSets(const Function& fn) {
     const size_t n = fn.blocks.size();
-    std::unordered_set<uint32_t> blockStarts;
+    std::unordered_set<Addr> blockStarts;
     for (const auto& b : fn.blocks) blockStarts.insert(b.start);
     std::vector<std::set<uint32_t>> use(n), blkDef(n), liveIn(n), liveOut(n);
     for (size_t i = 0; i < n; ++i) {
@@ -646,7 +646,7 @@ void condFacts(const ExprPtr& e, bool polarity,
 
 // Facts contributed by the edge from `term`'s block to successor `succId`.
 void edgeFacts(const Terminator& term, int succId,
-               const std::unordered_map<uint32_t, int>& blockAt,
+               const std::unordered_map<Addr, int>& blockAt,
                std::vector<std::tuple<uint32_t, BinOp, int64_t>>& out) {
     if (term.kind == TermKind::CondJump) {
         if (blockAt.count(term.target) && blockAt.at(term.target) == succId) {

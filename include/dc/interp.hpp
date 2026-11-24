@@ -16,8 +16,8 @@ namespace dc {
 // CLI emulator maps ELF sections plus a private stack).
 struct MemAccess {
     virtual ~MemAccess() = default;
-    virtual bool read(uint32_t addr, uint32_t size, uint32_t& out) = 0;
-    virtual bool write(uint32_t addr, uint32_t size, uint32_t val) = 0;
+    virtual bool read(Addr addr, uint32_t size, uint32_t& out) = 0;
+    virtual bool write(Addr addr, uint32_t size, uint32_t val) = 0;
 };
 
 struct Sim {
@@ -28,7 +28,7 @@ struct Sim {
     // Zicsr CSR file (addresses 0x000-0xFFF). cycle/time/instret and their
     // high halves are synthesized from the step counter on access.
     uint32_t csr[4096] = {};
-    uint32_t pc = 0;
+    Addr pc = 0;
     uint64_t steps = 0;
     // RV32A reservation (single-hart model): the address of the most recent
     // lr.w, or kNoReservation when none is held. sc.w succeeds iff its
@@ -51,7 +51,7 @@ inline constexpr uint64_t kStepBudget = 10000000;
 int stepInsn(Sim& s, MemAccess& mem, uint64_t stepBudget = kStepBudget);
 
 // Sentinel PC/RA value that halts execution (checked before fetch).
-inline constexpr uint32_t kEmuHalt = 0x7fff0000;
+inline constexpr Addr kEmuHalt = 0x7fff0000;
 
 // RV32IMC emulator over an ELF image: alloc sections become memory regions
 // (file bytes for PROGBITS, zeros for NOBITS), plus a private stack. Stores
@@ -71,25 +71,25 @@ public:
                                 // leaves all three flags false)
         bool syscall = false;   // stopped at ecall/ebreak (pc = that insn)
         uint32_t a0 = 0;
-        uint32_t pc = 0;        // pc at halt/fault
+        Addr pc = 0;            // pc at halt/fault
         uint64_t steps = 0;
     };
-    Result run(uint32_t entry, const std::vector<uint32_t>& args,
+    Result run(Addr entry, const std::vector<uint32_t>& args,
                uint64_t stepBudget = kStepBudget);
 
     // MemAccess
-    bool read(uint32_t addr, uint32_t size, uint32_t& out) override;
-    bool write(uint32_t addr, uint32_t size, uint32_t val) override;
+    bool read(Addr addr, uint32_t size, uint32_t& out) override;
+    bool write(Addr addr, uint32_t size, uint32_t val) override;
 
     uint32_t reg(uint32_t i) const { return sim_.regs[i & 31]; }
 
 private:
     struct Region {
-        uint32_t base = 0;
+        Addr base = 0;
         std::vector<uint8_t> bytes;
     };
     std::vector<Region> regions_;
-    uint32_t stackTop_ = 0;
+    Addr stackTop_ = 0;
     Sim sim_;
 };
 

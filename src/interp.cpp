@@ -314,18 +314,20 @@ int stepInsn(Sim& s, MemAccess& mem, uint64_t stepBudget) {
 
     uint32_t* R = s.regs;
     const uint32_t a = R[rs1], b = R[rs2];
-    uint32_t next = s.pc + len;
+    // RV32 wrap: pc arithmetic was uint32_t; s.pc stays < 2^32, so the
+    // u32 truncation of s.pc plus u32 wrap reproduces it exactly.
+    Addr next = static_cast<uint32_t>(s.pc) + len;
 
     switch (op) {
         case 0x37: R[rd] = static_cast<uint32_t>(immU); break;
-        case 0x17: R[rd] = s.pc + static_cast<uint32_t>(immU); break;
+        case 0x17: R[rd] = static_cast<uint32_t>(s.pc) + static_cast<uint32_t>(immU); break;
         case 0x6f:
-            R[rd] = next;
-            next = s.pc + static_cast<uint32_t>(immJ);
+            R[rd] = static_cast<uint32_t>(next);
+            next = static_cast<uint32_t>(s.pc) + static_cast<uint32_t>(immJ);
             break;
         case 0x67:
             if (f3 != 0) return -1;
-            R[rd] = next;
+            R[rd] = static_cast<uint32_t>(next);
             next = (a + static_cast<uint32_t>(immI)) & ~1u;
             break;
         case 0x63: {
@@ -339,7 +341,7 @@ int stepInsn(Sim& s, MemAccess& mem, uint64_t stepBudget) {
                 case 7: take = a >= b; break;
                 default: return -1;
             }
-            if (take) next = s.pc + static_cast<uint32_t>(immB);
+            if (take) next = static_cast<uint32_t>(s.pc) + static_cast<uint32_t>(immB);
             break;
         }
         case 0x03: {
@@ -990,14 +992,14 @@ dc::Result<Emulator> Emulator::create(const ElfFile& elf) {
     return dc::Result<Emulator>::success(std::move(emu));
 }
 
-bool Emulator::read(uint32_t addr, uint32_t size, uint32_t& out) {
+bool Emulator::read(Addr addr, uint32_t size, uint32_t& out) {
     out = 0;
     if (size == 0 || size > 4) return false;  // shifts by 8*i require i < 4
     // addr + i must not wrap past 2^32 (a 4-byte access at 0xFFFFFFFE would
     // otherwise reach bytes near address 0).
     if (static_cast<uint64_t>(addr) + size > 0x100000000ull) return false;
     for (uint32_t i = 0; i < size; ++i) {
-        const uint32_t a = addr + i;
+        const Addr a = addr + i;
         bool found = false;
         for (const auto& r : regions_) {
             if (a >= r.base && a < r.base + r.bytes.size()) {
@@ -1011,13 +1013,13 @@ bool Emulator::read(uint32_t addr, uint32_t size, uint32_t& out) {
     return true;
 }
 
-bool Emulator::write(uint32_t addr, uint32_t size, uint32_t val) {
+bool Emulator::write(Addr addr, uint32_t size, uint32_t val) {
     if (size == 0 || size > 4) return false;
     if (static_cast<uint64_t>(addr) + size > 0x100000000ull) return false;
     // Validate the whole byte range before committing any of it: a store
     // crossing a region edge must not leave a partial write behind.
     for (uint32_t i = 0; i < size; ++i) {
-        const uint32_t a = addr + i;
+        const Addr a = addr + i;
         bool found = false;
         for (const auto& r : regions_) {
             if (a >= r.base && a < r.base + r.bytes.size()) {
@@ -1028,7 +1030,7 @@ bool Emulator::write(uint32_t addr, uint32_t size, uint32_t val) {
         if (!found) return false;
     }
     for (uint32_t i = 0; i < size; ++i) {
-        const uint32_t a = addr + i;
+        const Addr a = addr + i;
         for (auto& r : regions_) {
             if (a >= r.base && a < r.base + r.bytes.size()) {
                 r.bytes[a - r.base] = static_cast<uint8_t>(val >> (8 * i));
@@ -1039,14 +1041,14 @@ bool Emulator::write(uint32_t addr, uint32_t size, uint32_t val) {
     return true;
 }
 
-Emulator::Result Emulator::run(uint32_t entry,
+Emulator::Result Emulator::run(Addr entry,
                                const std::vector<uint32_t>& args,
                                uint64_t stepBudget) {
     Result res;
     std::memset(sim_.regs, 0, sizeof(sim_.regs));
     std::memset(sim_.fregs, 0, sizeof(sim_.fregs));
     std::memset(sim_.csr, 0, sizeof(sim_.csr));
-    sim_.regs[2] = stackTop_;
+    sim_.regs[2] = static_cast<uint32_t>(stackTop_);
     sim_.regs[1] = kEmuHalt;
     for (size_t i = 0; i < args.size() && i < 8; ++i)
         sim_.regs[10 + i] = args[i];

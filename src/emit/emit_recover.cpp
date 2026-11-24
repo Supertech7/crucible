@@ -12,8 +12,8 @@ namespace detail {
 // and bodies all derive signatures from the same IR shape.
 void speculativeSplitRegVersions(
     Function& fn, const ElfFile& elf,
-    const std::unordered_map<uint32_t, std::string>* callReturns,
-    const std::unordered_map<uint32_t,
+    const std::unordered_map<Addr, std::string>* callReturns,
+    const std::unordered_map<Addr,
         std::unordered_map<uint32_t, std::string>>* callParams) {
     const auto ptrCount = [](const std::unordered_map<uint32_t, std::string>& types) {
         size_t n = 0;
@@ -48,7 +48,7 @@ void speculativeSplitRegVersions(
 }
 
 
-const CalleeTypes::Info* CalleeTypes::info(const ElfFile& elf, uint32_t addr) {
+const CalleeTypes::Info* CalleeTypes::info(const ElfFile& elf, Addr addr) {
     const auto it = infos.find(addr);
     if (it != infos.end()) return &it->second;
     if (!active.insert(addr).second) {

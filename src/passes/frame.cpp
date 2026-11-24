@@ -433,7 +433,7 @@ void recoverFrame(Function& fn) {
     // is `R = S`, every write of R is `R = S`, and every read of R is `S = R`.
     // In C, R is a local that calls do not clobber, so the pair is pure
     // machine-level prologue/epilogue noise. Any other use keeps the slot.
-    std::unordered_set<uint32_t> fnStarts;
+    std::unordered_set<Addr> fnStarts;
     for (const auto& b : fn.blocks) fnStarts.insert(b.start);
     for (const auto& [off, width] : slotWidth) {
         const uint32_t S = slotReg(off);

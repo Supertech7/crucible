@@ -197,16 +197,16 @@ bool isPureRegInsn(dc::InsnId id) {
 // No prologue, no memory ops, no branches/calls, no second ecall, and no
 // writes to ra/sp. Returns "sys_<name>" or "".
 std::string syscallWrapperName(const dc::ElfFile& elf, const dc::ElfSymbol& sym) {
-    const uint32_t start = sym.value;
+    const Addr start = sym.value;
     if (start == 0 || !elf.isExecutableAddress(start)) return "";
-    const uint32_t end = dc::functionEnd(elf, sym);
+    const Addr end = dc::functionEnd(elf, sym);
     if (end <= start || end - start > 4096) return "";
 
     bool a7Set = false;
     int64_t a7Val = 0;
     bool sawEcall = false;
     int insns = 0;
-    for (uint32_t pc = start; pc + 2 <= end && insns < 64;) {
+    for (Addr pc = start; pc + 2 <= end && insns < 64;) {
         const auto half = elf.readU16(pc);
         if (!half) return "";
         uint32_t word = *half;
@@ -320,13 +320,13 @@ namespace {
 // (PIE/relocatable images), main passed in a register other than a0, and
 // bare-metal `call main(argc, argv)` where a0 holds argc — indistinguishable
 // from any other call without symbol names.
-std::optional<uint32_t> mainCandidate(const dc::ElfFile& elf,
+std::optional<Addr> mainCandidate(const dc::ElfFile& elf,
                                       const dc::ElfSymbol& entry) {
-    const uint32_t end = dc::functionEnd(elf, entry);
+    const Addr end = dc::functionEnd(elf, entry);
     if (end <= entry.value || end - entry.value > 8192) return std::nullopt;
 
-    std::optional<uint32_t> known[32];
-    std::unordered_set<uint32_t> candidates;
+    std::optional<Addr> known[32];
+    std::unordered_set<Addr> candidates;
     const auto invalidate = [&](uint32_t r) {
         if (r != dc::rv::X0 && r < 32) known[r].reset();
     };
@@ -352,7 +352,7 @@ std::optional<uint32_t> mainCandidate(const dc::ElfFile& elf,
 
     int insns = 0;
     bool stop = false;
-    for (uint32_t pc = entry.value; pc + 2 <= end && insns < 512 && !stop;) {
+    for (Addr pc = entry.value; pc + 2 <= end && insns < 512 && !stop;) {
         const auto half = elf.readU16(pc);
         if (!half) break;  // undecodable tail: keep any candidate seen
         uint32_t word = *half;
@@ -374,15 +374,17 @@ std::optional<uint32_t> mainCandidate(const dc::ElfFile& elf,
                 break;
             case dc::InsnId::Auipc:
                 if (insn.rd != dc::rv::X0)
-                    known[insn.rd] = insn.pc + static_cast<uint32_t>(insn.imm);
+                    known[insn.rd] = maskAddr(insn.pc + static_cast<uint32_t>(insn.imm),
+                                          dc::rv32Arch().addrBits);
                 break;
             case dc::InsnId::Addi:
                 if (insn.rd != dc::rv::X0) {
                     if (insn.rs1 == dc::rv::X0) {
                         known[insn.rd] = static_cast<uint32_t>(insn.imm);
                     } else if (known[insn.rs1]) {
-                        known[insn.rd] = *known[insn.rs1] +
-                                         static_cast<uint32_t>(insn.imm);
+                        known[insn.rd] = maskAddr(*known[insn.rs1] +
+                                                     static_cast<uint32_t>(insn.imm),
+                                                 dc::rv32Arch().addrBits);
                     } else {
                         known[insn.rd].reset();
                     }
@@ -396,7 +398,8 @@ std::optional<uint32_t> mainCandidate(const dc::ElfFile& elf,
                     if (lo) {
                         known[insn.rd] = *known[insn.rs1];
                     } else if (both) {
-                        known[insn.rd] = *known[insn.rs1] + *known[insn.rs2];
+                        known[insn.rd] = maskAddr(*known[insn.rs1] + *known[insn.rs2],
+                                          dc::rv32Arch().addrBits);
                     } else if (hi) {
                         known[insn.rd] = *known[insn.rs2];
                     } else {
@@ -460,7 +463,7 @@ void applyMainDetection(const std::vector<const dc::ElfSymbol*>& functions,
     }
     if (!entrySym) return;
 
-    const std::optional<uint32_t> candidate = mainCandidate(elf, *entrySym);
+    const std::optional<Addr> candidate = mainCandidate(elf, *entrySym);
     if (!candidate) return;
 
     const dc::ElfSymbol* target = elf.functionAt(*candidate);

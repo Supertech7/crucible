@@ -174,7 +174,7 @@ void condFacts(const ExprPtr& e, bool polarity,
                std::vector<std::tuple<uint32_t, BinOp, int64_t>>& out);
 
 void edgeFacts(const Terminator& term, int succId,
-               const std::unordered_map<uint32_t, int>& blockAt,
+               const std::unordered_map<Addr, int>& blockAt,
                std::vector<std::tuple<uint32_t, BinOp, int64_t>>& out);
 
 std::optional<RegFacts> transferFacts(const std::optional<RegFacts>& in,
@@ -218,12 +218,12 @@ bool switchIndexFresh(const ExprPtr& e, const std::vector<Stmt>& winA,
 
 struct TableDispatch {
     bool offsetTable = false;  // entries are offsets added to `anchor`
-    uint32_t anchor = 0;
-    uint32_t base = 0;         // byte address of table slot 0
+    Addr anchor = 0;
+    Addr base = 0;             // byte address of table slot 0
     ExprPtr idx;               // raw table index expression
 };
 
-bool matchTableAddr(const ExprPtr& addr, uint32_t& base, ExprPtr& idx);
+bool matchTableAddr(const ExprPtr& addr, Addr& base, ExprPtr& idx);
 
 bool classifyTableTarget(const ExprPtr& target, TableDispatch& td);
 
@@ -261,12 +261,12 @@ ResolvedIndex resolveSwitchIndex(const ExprPtr& idxRaw,
 struct GuardStep {
     BasicBlock* block = nullptr;
     bool continueOnTaken = false;  // the edge toward the dispatch is term.target
-    uint32_t other = 0;            // the default-side successor address
+    Addr other = 0;                // the default-side successor address
 };
 
 bool collectGuardChain(Function& fn, BasicBlock& dispatch,
-                       const std::unordered_map<uint32_t, int>& blockAt,
-                       std::vector<GuardStep>& guards, uint32_t& defaultAddr);
+                       const std::unordered_map<Addr, int>& blockAt,
+                       std::vector<GuardStep>& guards, Addr& defaultAddr);
 
 enum class ScalarTy { Unknown, I8, U8, I16, U16, I32, U32 };
 
@@ -395,7 +395,7 @@ bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
 
 void propagateEntryConsts(Function& fn);
 
-using CallTargetSet = std::vector<uint32_t>;
+using CallTargetSet = std::vector<Addr>;
 
 using CallTargetEnv = std::unordered_map<uint32_t, CallTargetSet>;
 

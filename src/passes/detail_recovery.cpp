@@ -190,7 +190,7 @@ bool switchIndexFresh(const ExprPtr& e, const std::vector<Stmt>& winA,
 
 // Matches `Imm base + idx*4` (either operand order; a Mul-by-4 is accepted
 // for hand-built IR even though makeBin canonicalizes it to <<2).
-bool matchTableAddr(const ExprPtr& addr, uint32_t& base, ExprPtr& idx) {
+bool matchTableAddr(const ExprPtr& addr, Addr& base, ExprPtr& idx) {
     if (!addr || addr->kind != Expr::Kind::Bin || addr->binOp != BinOp::Add)
         return false;
     ExprPtr baseE, scaled;
@@ -221,7 +221,7 @@ bool matchTableAddr(const ExprPtr& addr, uint32_t& base, ExprPtr& idx) {
         return false;
     }
     if (!index) return false;
-    base = static_cast<uint32_t>(baseE->imm);
+    base = static_cast<Addr>(static_cast<uint32_t>(baseE->imm));
     idx = index;
     return true;
 }
@@ -253,7 +253,7 @@ bool classifyTableTarget(const ExprPtr& target, TableDispatch& td) {
             return false;
         if (!matchTableAddr(load->lhs, td.base, td.idx)) return false;
         td.offsetTable = true;
-        td.anchor = static_cast<uint32_t>((*immE)->imm);
+        td.anchor = static_cast<Addr>(static_cast<uint32_t>((*immE)->imm));
         return true;
     }
     return false;
@@ -507,14 +507,14 @@ ResolvedIndex resolveSwitchIndex(const ExprPtr& idxRaw,
 // the proven bounds actually dominate the dispatch. Returns false when no
 // guard exists or the structure is ambiguous.
 bool collectGuardChain(Function& fn, BasicBlock& dispatch,
-                       const std::unordered_map<uint32_t, int>& blockAt,
-                       std::vector<GuardStep>& guards, uint32_t& defaultAddr) {
-    std::unordered_map<uint32_t, BasicBlock*> byStart;
+                       const std::unordered_map<Addr, int>& blockAt,
+                       std::vector<GuardStep>& guards, Addr& defaultAddr) {
+    std::unordered_map<Addr, BasicBlock*> byStart;
     for (auto& b : fn.blocks) byStart[b.start] = &b;
 
-    struct PredEdge { uint32_t from; };
-    std::unordered_map<uint32_t, std::vector<PredEdge>> preds;
-    auto addPred = [&](uint32_t to, uint32_t from) {
+    struct PredEdge { Addr from; };
+    std::unordered_map<Addr, std::vector<PredEdge>> preds;
+    auto addPred = [&](Addr to, Addr from) {
         if (blockAt.count(to)) preds[to].push_back({from});
     };
     for (const auto& p : fn.blocks) {
@@ -540,15 +540,15 @@ bool collectGuardChain(Function& fn, BasicBlock& dispatch,
         }
     }
 
-    uint32_t current = dispatch.start;
-    uint32_t def = 0;
+    Addr current = dispatch.start;
+    Addr def = 0;
     std::vector<GuardStep> rev;  // collected innermost-first
     for (int step = 0; step < 4; ++step) {
         const auto it = preds.find(current);
         if (it == preds.end()) break;
         BasicBlock* g = nullptr;
         bool taken = false;
-        uint32_t other = 0;
+        Addr other = 0;
         int nCand = 0;
         for (const auto& e : it->second) {
             const auto bi = byStart.find(e.from);
@@ -585,7 +585,7 @@ bool collectGuardChain(Function& fn, BasicBlock& dispatch,
     // the innermost guard, and each inner guard's only predecessor must be
     // the previous (outer) guard — otherwise some path reaches the dispatch
     // without passing every bound.
-    auto solePred = [&](uint32_t start, uint32_t expectFrom) {
+    auto solePred = [&](Addr start, Addr expectFrom) {
         const auto it = preds.find(start);
         return it != preds.end() && it->second.size() == 1 &&
                it->second[0].from == expectFrom;
