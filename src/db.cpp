@@ -1558,6 +1558,28 @@ Result<std::optional<FunctionRow>> ReprojDb::getFunction(Addr addr) {
     return Result<std::optional<FunctionRow>>::success(fn);
 }
 
+Result<std::vector<FunctionRow>> ReprojDb::functions() {
+    auto st = prepare(
+        "SELECT addr,name,endAddr,frameSize,flags,proto FROM functions "
+        "ORDER BY addr");
+    if (!st) return Result<std::vector<FunctionRow>>::failure(st.error);
+    std::vector<FunctionRow> out;
+    while (true) {
+        auto r = stepRow(st->s, db_);
+        if (!r) return Result<std::vector<FunctionRow>>::failure(r.error);
+        if (!*r) break;
+        FunctionRow fn;
+        fn.addr = static_cast<Addr>(colInt(st->s, 0));
+        fn.name = colText(st->s, 1);
+        fn.end = static_cast<Addr>(colInt(st->s, 2));
+        fn.frameSize = colInt(st->s, 3);
+        fn.flags = static_cast<uint32_t>(colInt(st->s, 4));
+        fn.proto = colBlob(st->s, 5);
+        out.push_back(std::move(fn));
+    }
+    return Result<std::vector<FunctionRow>>::success(std::move(out));
+}
+
 Result<bool> ReprojDb::deleteFunction(Addr addr) {
     return withTx("delete function", [&]() -> Result<bool> {
         auto r = loggedWrite("functions", static_cast<int64_t>(addr),
@@ -1805,6 +1827,38 @@ Result<bool> ReprojDb::removeXref(Addr from, Addr to, uint8_t kind) {
         });
         if (!r) return Result<bool>::failure(r.error);
         return Result<bool>::success(true);
+    });
+}
+
+Result<uint64_t> ReprojDb::removeXrefsFromRange(Addr start, Addr end) {
+    return withTx("remove xrefs in range", [&]() -> Result<uint64_t> {
+        // Collect rowids first (deleting while iterating skips rows).
+        std::vector<int64_t> rids;
+        {
+            auto st = prepare(
+                "SELECT id FROM xrefs WHERE from_addr>=?1 AND from_addr<?2");
+            if (!st) return Result<uint64_t>::failure(st.error);
+            if (auto b = bindInt(st->s, 1, static_cast<int64_t>(start)); !b)
+                return Result<uint64_t>::failure(b.error);
+            if (auto b = bindInt(st->s, 2, static_cast<int64_t>(end)); !b)
+                return Result<uint64_t>::failure(b.error);
+            while (true) {
+                auto r = stepRow(st->s, db_);
+                if (!r) return Result<uint64_t>::failure(r.error);
+                if (!*r) break;
+                rids.push_back(colInt(st->s, 0));
+            }
+        }
+        for (int64_t rid : rids) {
+            auto d = loggedWrite("xrefs", rid, [&]() -> Result<void> {
+                auto st = prepare("DELETE FROM xrefs WHERE id=?1");
+                if (!st) return Result<void>::failure(st.error);
+                if (auto b = bindInt(st->s, 1, rid); !b) return b;
+                return stepDone(st->s, db_);
+            });
+            if (!d) return Result<uint64_t>::failure(d.error);
+        }
+        return Result<uint64_t>::success(rids.size());
     });
 }
 
@@ -2198,6 +2252,26 @@ Result<void> ReprojDb::importFromImage(const BinaryImage& img) {
             });
         };
         auto insertSymbolRowRaw = [&](const Symbol& s) -> Result<void> {
+            // UNIQUE(addr,name) cannot hold the same entity twice, but
+            // BinaryImage::fromElf legitimately emits a defined global
+            // into BOTH symbols and exports (and undefined names can
+            // repeat across imports). Skip duplicates up front — an
+            // INSERT OR IGNORE inside loggedWrite would leave
+            // last_insert_rowid stale and corrupt the undo log. First
+            // row wins (image order: symbols, imports, exports); `src`
+            // cannot represent the duplicate anyway.
+            {
+                auto st = prepare(
+                    "SELECT id FROM symbols WHERE addr=?1 AND name=?2");
+                if (!st) return Result<void>::failure(st.error);
+                if (auto b = bindInt(st->s, 1,
+                                     static_cast<int64_t>(s.addr)); !b)
+                    return b;
+                if (auto b = bindText(st->s, 2, s.name); !b) return b;
+                auto r = stepRow(st->s, db_);
+                if (!r) return Result<void>::failure(r.error);
+                if (*r) return Result<void>::success();
+            }
             return loggedWrite("symbols", -1, [&]() -> Result<void> {
                 auto st = prepare(
                     "INSERT INTO symbols(addr,name,kind,demangled,size,"

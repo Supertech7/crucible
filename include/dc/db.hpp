@@ -223,6 +223,8 @@ public:
     // ---- functions ----
     Result<void> upsertFunction(const FunctionRow& fn);
     Result<std::optional<FunctionRow>> getFunction(Addr addr);
+    // Every function row, ordered by entry address.
+    Result<std::vector<FunctionRow>> functions();
     Result<bool> deleteFunction(Addr addr);
 
     // ---- symbols ----
@@ -240,6 +242,9 @@ public:
     Result<std::vector<Xref>> xrefsFrom(Addr addr);
     Result<std::vector<Xref>> xrefsTo(Addr addr);
     Result<bool> removeXref(Addr from, Addr to, uint8_t kind);
+    // Deletes every xref whose `from` address lies in [start, end) — used
+    // by the disassembler's function invalidation. Returns rows removed.
+    Result<uint64_t> removeXrefsFromRange(Addr start, Addr end);
 
     // ---- comments ----
     Result<uint64_t> addComment(Addr addr, uint8_t kind,

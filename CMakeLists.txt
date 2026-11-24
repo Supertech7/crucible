@@ -43,6 +43,7 @@ add_library(dc
     src/project.cpp
     src/mcp.cpp
     src/db.cpp
+    src/disasm.cpp
 )
 target_include_directories(dc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
@@ -111,12 +112,28 @@ if(MINGW)
 endif()
 add_test(NAME dc_dwarf_tests COMMAND dc_dwarf_tests)
 
+# Auto-analysis engine tests (dc_disasm slice 1): needs the sample.elf
+# fixture, so it is a separate executable gated on FIXTURES_REQUIRED.
+add_executable(dc_disasm_tests tests/disasm_tests.cpp)
+target_link_libraries(dc_disasm_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_disasm_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_disasm_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_disasm_tests>")
+endif()
+
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     set(DC_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/sample.elf")
     add_test(NAME make_fixture
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/make_fixture.py ${DC_FIXTURE})
     set_tests_properties(make_fixture PROPERTIES FIXTURES_SETUP sample_elf)
+
+    add_test(NAME dc_disasm_tests COMMAND dc_disasm_tests ${DC_FIXTURE})
+    set_tests_properties(dc_disasm_tests PROPERTIES
+        FIXTURES_REQUIRED sample_elf)
 
     add_test(NAME decompile_add COMMAND $<TARGET_FILE:riscv-decomp> --func add ${DC_FIXTURE})
     set_tests_properties(decompile_add PROPERTIES
