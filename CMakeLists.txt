@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(dc
     src/ir.cpp
     src/arch.cpp
+    src/archive.cpp
     src/elf.cpp
     src/elf64.cpp
     src/firmware.cpp

@@ -665,6 +665,20 @@ Result<BinaryImage> BinaryImage::load(const std::string& path) {
         if (isMachO) return loadMachO(path);
     }
 
+    // Static archives (Phase 1): "!<arch>\n" (GNU ar / COFF .lib) and
+    // "!<thin>\n" (thin). Archive members are relocatable objects
+    // (ET_REL / COFF .obj) that BinaryImage cannot represent, so the
+    // dispatcher fails cleanly and points at ArchiveFile for member
+    // enumeration/extraction (include/dc/archive.hpp).
+    if (in.gcount() >= 6 && ident[0] == '!' && ident[1] == '<' &&
+        (std::memcmp(ident + 2, "arch", 4) == 0 ||
+         std::memcmp(ident + 2, "thin", 4) == 0)) {
+        return Result<BinaryImage>::failure(
+            "static archive in '" + path +
+            "' (members are relocatable objects); use ArchiveFile::load "
+            "to enumerate or extract members");
+    }
+
     // Text-format sniff: scan the head of the file for the first
     // non-whitespace byte. 4 KiB is generous — records start on line 1
     // in every real producer.
