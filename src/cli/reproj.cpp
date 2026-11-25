@@ -14,8 +14,10 @@
 //     never clobbered and repeat runs are read-only. A .reproj whose
 //     fingerprint does NOT match is a hard error — the CLI refuses to
 //     overwrite a database built from a different image.
-//   * --jobs does not apply (Analyzer is single-threaded in slice 1);
-//     --progress maps onto the analyzer's progress callback.
+//   * --jobs maps onto AnalysisOptions::jobs (parallel build workers;
+//     db writes stay strictly ordered, so the database is identical at
+//     any job count); --progress maps onto the analyzer's progress
+//     callback.
 //
 // --reproj-info is standalone: it needs no ELF input and only reads the
 // database (meta keys + per-table row counts).
@@ -607,6 +609,11 @@ int runReprojBuild(const CliOptions& opt, PipelineContext& ctx) {
     } else {
         dc::Analyzer analyzer;
         dc::AnalysisOptions aopt;
+        // opt.jobs is already resolved (default = hardware concurrency,
+        // --jobs 1 = serial). The analyzer's parallel path produces an
+        // identical database at any job count — writes are applied in
+        // worklist order on the calling thread.
+        aopt.jobs = opt.jobs;
         if (opt.progress) {
             aopt.progress = [](size_t done, size_t total) {
                 std::cerr << "reproj: analysis " << done << "/" << total

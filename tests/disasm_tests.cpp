@@ -7,9 +7,13 @@
 #include "dc/elf.hpp"
 #include "dc/image.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
 #include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 using namespace dc;
 
@@ -338,6 +342,238 @@ void testCancel(const ElfFile& elf) {
     CHECK(!f->has_value());
 }
 
+// ---- parallel analyze() (AnalysisOptions::jobs) --------------------------
+
+// Collects every xref row: xrefsFrom() is exact-match, so scan each Code
+// item's extent at instruction granularity (RV32/RVC insns are >= 2-byte
+// aligned). Only used on the small test fixture.
+std::vector<Xref> allXrefs(ReprojDb& db) {
+    std::vector<Xref> out;
+    auto items = db.items();
+    if (!items) return out;
+    for (const Item& it : items.value) {
+        if (it.kind != kItemCode || it.length == 0) continue;
+        const Addr end = it.addr + it.length;
+        for (Addr a = it.addr; a + 1 < end; a += 2) {
+            auto xs = db.xrefsFrom(a);
+            if (xs) out.insert(out.end(), xs->begin(), xs->end());
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const Xref& x, const Xref& y) {
+        return std::tie(x.from, x.to, x.kind) <
+               std::tie(y.from, y.to, y.kind);
+    });
+    return out;
+}
+
+bool sameItem(const Item& a, const Item& b) {
+    return a.addr == b.addr && a.length == b.length && a.kind == b.kind &&
+           a.typeId == b.typeId && a.count == b.count;
+}
+bool sameFnRow(const FunctionRow& a, const FunctionRow& b) {
+    return a.addr == b.addr && a.name == b.name && a.end == b.end &&
+           a.frameSize == b.frameSize && a.flags == b.flags &&
+           a.proto == b.proto;
+}
+bool sameSymbol(const Symbol& a, const Symbol& b) {
+    return a.addr == b.addr && a.name == b.name &&
+           static_cast<int>(a.kind) == static_cast<int>(b.kind) &&
+           a.size == b.size &&
+           static_cast<int>(a.priority) == static_cast<int>(b.priority) &&
+           a.src == b.src && a.ord == b.ord;
+}
+bool sameXref(const Xref& a, const Xref& b) {
+    return a.from == b.from && a.to == b.to && a.kind == b.kind;
+}
+bool sameReport(const AnalysisReport& a, const AnalysisReport& b) {
+    return a.seedsQueued == b.seedsQueued &&
+           a.functionsWritten == b.functionsWritten &&
+           a.functionsFailed == b.functionsFailed &&
+           a.functionsSkipped == b.functionsSkipped &&
+           a.itemsWritten == b.itemsWritten &&
+           a.xrefsWritten == b.xrefsWritten &&
+           a.stringItems == b.stringItems &&
+           a.dataItems == b.dataItems && a.errors == b.errors &&
+           a.cancelled == b.cancelled;
+}
+
+// Deep-compares two databases produced by analyze() runs. Prints the
+// first difference found; returns true when identical.
+bool sameDb(ReprojDb& a, ReprojDb& b, const char* tag) {
+    auto countsA = a.tableCounts();
+    auto countsB = b.tableCounts();
+    CHECK(countsA && countsB);
+    if (!countsA || !countsB) return false;
+    if (countsA->size() != countsB->size()) {
+        std::cerr << tag << ": tableCounts size differs\n";
+        return false;
+    }
+    for (size_t i = 0; i < countsA->size(); ++i) {
+        if ((*countsA)[i].table != (*countsB)[i].table ||
+            (*countsA)[i].rows != (*countsB)[i].rows) {
+            std::cerr << tag << ": tableCounts differ at "
+                      << (*countsA)[i].table << " (" << (*countsA)[i].rows
+                      << " vs " << (*countsB)[i].rows << ")\n";
+            return false;
+        }
+    }
+    auto itemsA = a.items(), itemsB = b.items();
+    CHECK(itemsA && itemsB);
+    if (!itemsA || !itemsB || itemsA->size() != itemsB->size()) {
+        std::cerr << tag << ": items() differ\n";
+        return false;
+    }
+    for (size_t i = 0; i < itemsA->size(); ++i) {
+        if (!sameItem((*itemsA)[i], (*itemsB)[i])) {
+            std::cerr << tag << ": item " << i << " differs\n";
+            return false;
+        }
+    }
+    auto fnsA = a.functions(), fnsB = b.functions();
+    CHECK(fnsA && fnsB);
+    if (!fnsA || !fnsB || fnsA->size() != fnsB->size()) {
+        std::cerr << tag << ": functions() differ\n";
+        return false;
+    }
+    for (size_t i = 0; i < fnsA->size(); ++i) {
+        if (!sameFnRow((*fnsA)[i], (*fnsB)[i])) {
+            std::cerr << tag << ": function row " << i << " ("
+                      << (*fnsA)[i].name << ") differs\n";
+            return false;
+        }
+    }
+    auto symsA = a.symbols(), symsB = b.symbols();
+    CHECK(symsA && symsB);
+    if (!symsA || !symsB || symsA->size() != symsB->size()) {
+        std::cerr << tag << ": symbols() differ\n";
+        return false;
+    }
+    for (size_t i = 0; i < symsA->size(); ++i) {
+        if (!sameSymbol((*symsA)[i], (*symsB)[i])) {
+            std::cerr << tag << ": symbol row " << i << " ("
+                      << (*symsA)[i].name << ") differs\n";
+            return false;
+        }
+    }
+    std::vector<Xref> xsA = allXrefs(a), xsB = allXrefs(b);
+    if (xsA.size() != xsB.size()) {
+        std::cerr << tag << ": xref count differs (" << xsA.size() << " vs "
+                  << xsB.size() << ")\n";
+        return false;
+    }
+    for (size_t i = 0; i < xsA.size(); ++i) {
+        if (!sameXref(xsA[i], xsB[i])) {
+            std::cerr << tag << ": xref " << i << " differs\n";
+            return false;
+        }
+    }
+    return true;
+}
+
+void testParallelDeterminism(const ElfFile& elf) {
+    const ElfSymbol* add = findSymbol(elf, "add");
+    const ElfSymbol* main = findSymbol(elf, "main");
+    CHECK(add && main);
+    if (!add || !main) return;
+
+    // Fresh db pair: jobs=0 (serial) vs jobs=4 (parallel) must produce
+    // identical databases and identical reports.
+    auto openPair = [&]() {
+        auto a = ReprojDb::open(":memory:");
+        auto b = ReprojDb::open(":memory:");
+        CHECK(a && b);
+        return std::pair<ReprojDb, ReprojDb>(std::move(a.value),
+                                             std::move(b.value));
+    };
+    auto runPair = [&](unsigned jobsB, AnalysisReport* repA,
+                       AnalysisReport* repB, ReprojDb* dbA, ReprojDb* dbB,
+                       Analyzer* anA, Analyzer* anB) {
+        AnalysisOptions oa, ob;
+        ob.jobs = jobsB;
+        auto ra = anA->analyze(elf, *dbA, oa);
+        auto rb = anB->analyze(elf, *dbB, ob);
+        CHECK(ra && rb);
+        if (ra && rb) {
+            *repA = *ra;
+            *repB = *rb;
+        }
+    };
+
+    {
+        auto p = openPair();
+        ReprojDb& dbA = p.first;
+        ReprojDb& dbB = p.second;
+        CHECK(dbA.importFromImage(BinaryImage::fromElf(elf)));
+        CHECK(dbB.importFromImage(BinaryImage::fromElf(elf)));
+        Analyzer anA, anB;
+        AnalysisReport repA, repB;
+        runPair(4, &repA, &repB, &dbA, &dbB, &anA, &anB);
+        CHECK(repA.functionsWritten > 1);  // multi-function fixture
+        CHECK(sameReport(repA, repB));
+        CHECK(sameDb(dbA, dbB, "parallel vs serial"));
+
+        // Skip path: a second analyze() on both must skip everything and
+        // leave the databases identical.
+        {
+            AnalysisReport repA2, repB2;
+            runPair(4, &repA2, &repB2, &dbA, &dbB, &anA, &anB);
+            CHECK(repA2.functionsWritten == 0);
+            CHECK(repA2.functionsSkipped >= elf.functions().size());
+            CHECK(sameReport(repA2, repB2));
+            CHECK(sameDb(dbA, dbB, "second analyze"));
+        }
+
+        // Dirty seeds: markFunctionDirty queues at top priority on the
+        // next analyze(); parallel and serial must rebuild identically.
+        CHECK(anA.markFunctionDirty(dbA, main->value));
+        CHECK(anB.markFunctionDirty(dbB, main->value));
+        {
+            AnalysisReport repA3, repB3;
+            runPair(4, &repA3, &repB3, &dbA, &dbB, &anA, &anB);
+            CHECK(repA3.functionsWritten >= 1);
+            CHECK(sameReport(repA3, repB3));
+            CHECK(sameDb(dbA, dbB, "dirty rebuild"));
+        }
+    }
+
+    // Cancellation mid-run with workers active: the run must roll back
+    // cleanly (no partial writes) and join all workers before returning.
+    {
+        auto p = openPair();
+        ReprojDb& dbA = p.first;
+        ReprojDb& dbB = p.second;
+        CHECK(dbA.importFromImage(BinaryImage::fromElf(elf)));
+        CHECK(dbB.importFromImage(BinaryImage::fromElf(elf)));
+        Analyzer anA, anB;
+        size_t progressA = 0, progressB = 0;
+        AnalysisOptions oa, ob;
+        ob.jobs = 4;
+        // Trip after a couple of writes so both runs cancel mid-flight
+        // (the fixture queues well over 4 seeds).
+        oa.shouldCancel = [&] { return progressA >= 2; };
+        ob.shouldCancel = [&] { return progressB >= 2; };
+        oa.progress = [&](size_t, size_t) { ++progressA; };
+        ob.progress = [&](size_t, size_t) { ++progressB; };
+        auto ra = anA.analyze(elf, dbA, oa);
+        auto rb = anB.analyze(elf, dbB, ob);
+        CHECK(ra && rb);
+        if (ra && rb) {
+            CHECK(ra->seedsQueued > 4);
+            CHECK(rb->seedsQueued > 4);
+            CHECK(ra->cancelled);
+            CHECK(rb->cancelled);
+        }
+        // Rolled back: no analyzed function rows on either db.
+        auto fa = dbA.getFunction(add->value);
+        auto fb = dbB.getFunction(add->value);
+        CHECK(fa && fb);
+        if (fa && fb) {
+            CHECK(!fa->has_value());
+            CHECK(!fb->has_value());
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -355,6 +591,7 @@ int main(int argc, char** argv) {
     testAnalyzeBareDb(elf);
     testUndoRestores(elf);
     testCancel(elf);
+    testParallelDeterminism(elf);
     if (failures == 0) {
         std::cout << "dc_disasm_tests: all checks passed\n";
         return 0;

@@ -60,11 +60,19 @@
 //   that function. Callers' xrefs TO the function are kept — signature-
 //   change propagation to callers is deferred work.
 //
-// Threading: slice 1 is single-threaded. The worklist is a priority
-// queue and per-function build/xref extraction is side-effect free
-// outside ReprojDb, so a later slice can fan buildFunction out to
-// workers and serialize only the db-write phase (ReprojDb itself is not
-// internally synchronized).
+// Threading: the worklist is a priority queue and per-function build/xref
+// extraction is side-effect free outside ReprojDb (buildFunction,
+// resolveIndirectCallTargets and collectXrefs only read the const
+// ElfFile and per-call state — the same contract the CLI's --jobs worker
+// pool already relies on). AnalysisOptions::jobs > 1 therefore fans the
+// pure build half out to a small worker pool while the calling thread
+// applies db writes strictly in worklist order, so claimRange/
+// itemsInRange overlap resolution sees exactly the serial db state and
+// the resulting database is identical for any job count. ReprojDb
+// itself is not internally synchronized — all db access stays on the
+// analyze() calling thread. jobs == 0 (the default) keeps the whole run
+// on the calling thread. markFunctionDirty()/reanalyzeFunction() are
+// single-function paths and always run serially.
 
 #include "dc/db.hpp"
 #include "dc/elf.hpp"
@@ -100,6 +108,12 @@ struct AnalysisOptions {
     std::function<bool()> shouldCancel;
     // User-transaction name for the whole run.
     std::string transactionName = "auto-analysis";
+
+    // Worker threads for the per-function build phase. 0 (default) runs
+    // everything on the calling thread; >1 enables the worker pool
+    // described in the header's Threading note (clamped to 64). Output
+    // is identical either way — only wall-clock time differs.
+    unsigned jobs = 0;
 };
 
 struct AnalysisReport {

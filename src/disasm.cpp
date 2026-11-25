@@ -4,11 +4,14 @@
 #include "dc/passes.hpp"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <map>
 #include <queue>
 #include <set>
+#include <thread>
 #include <tuple>
 #include <utility>
 
@@ -343,20 +346,75 @@ Result<Addr> clearFunctionRows(ReprojDb& db, Addr addr) {
     return Result<Addr>::success(end);
 }
 
-// ---- per-function write --------------------------------------------------
+// ---- skip check ----------------------------------------------------------
 
-// Builds `sym` through the CFG lifter and writes its functions row, Code
-// item, symbol row and xrefs. buildFunction failures are counted, not
-// propagated — one bad extent must not sink the whole run.
-Result<void> writeFunction(const ElfFile& elf, ReprojDb& db,
-                           const ElfSymbol& sym, AnalysisReport& rep) {
+// True when the seed needs no build on the CURRENT db state: the function
+// is already analyzed (endAddr set — an importFromImage placeholder row
+// with end==0 does not count), or its entry lies strictly inside an
+// existing Code item (interior of a previously claimed extent). db reads
+// only; shared by the serial and parallel analyze() loops.
+Result<bool> seedSkipped(ReprojDb& db, Addr addr) {
+    auto analyzed = functionAnalyzed(db, addr);
+    if (!analyzed) return Result<bool>::failure(analyzed.error);
+    if (*analyzed) return Result<bool>::success(true);
+    auto cov = db.itemsInRange(addr, addr + 1);
+    if (!cov) return Result<bool>::failure(cov.error);
+    for (const Item& it : cov.value) {
+        if (it.kind == kItemCode && it.addr < addr && itemEnd(it) > addr)
+            return Result<bool>::success(true);
+    }
+    return Result<bool>::success(false);
+}
+
+// ---- per-function build/write split --------------------------------------
+
+// Outcome of the per-function pipeline. `state`:
+//   kSkip   — the dispatch-time skip check fired; no build was run.
+//   kOk     — fn/xrefs are ready for writeFnRows.
+//   kFailed — buildFunction refused the extent (error carries why).
+struct FnBuild {
+    enum class State : uint8_t { kSkip, kOk, kFailed };
+    State state = State::kSkip;
+    Addr addr = 0;                 // seed address (write-time recheck key)
+    std::string error;             // buildFunction error text (kFailed)
+    Function fn;                   // lifted IR (kOk)
+    uint64_t symSize = 0;          // ElfSymbol.size for the Symbol row
+    std::vector<XrefEdge> xrefs;   // collectXrefs output (kOk)
+};
+
+// Pure half of writeFunction: lift the function, resolve indirect-call
+// targets, extract xrefs. Reads only `elf` (const) and per-call state —
+// safe to run concurrently on worker threads; ReprojDb is never touched.
+FnBuild buildFnRows(const ElfFile& elf, const ElfSymbol& sym) {
+    FnBuild out;
+    out.addr = sym.value;
     auto fnR = buildFunction(elf, sym);
     if (!fnR) {
-        ++rep.functionsFailed;
-        if (rep.errors.size() < 16) rep.errors.push_back(fnR.error);
-        return Result<void>::success();
+        out.state = FnBuild::State::kFailed;
+        out.error = std::move(fnR.error);
+        return out;
     }
-    Function& fn = *fnR;
+    out.fn = std::move(fnR.value);
+    // Indirect-call resolution runs on the raw lifted IR (same contract
+    // as the CLI callgraph): provable callees become Imm targets, and
+    // bounded multi-target sets are recorded for xref emission. The
+    // `multi` Stmt* keys stay valid — fn's vectors are not reallocated
+    // before collectXrefs consumes the map.
+    IndirectCallTargets multi;
+    resolveIndirectCallTargets(out.fn, elf, &multi);
+    out.xrefs = collectXrefs(out.fn, multi);
+    out.symSize = sym.size;
+    out.state = FnBuild::State::kOk;
+    return out;
+}
+
+// Db-write half: applies a kOk FnBuild in the exact order the serial
+// writeFunction used — functions row, symbol row, Code item claim, then
+// xrefs. Runs on the analyze() calling thread only (ReprojDb is not
+// internally synchronized).
+Result<void> writeFnRows(ReprojDb& db, const FnBuild& b,
+                         AnalysisReport& rep) {
+    const Function& fn = b.fn;
 
     FunctionRow row;
     row.addr = fn.address;
@@ -369,7 +427,7 @@ Result<void> writeFunction(const ElfFile& elf, ReprojDb& db,
     s.addr = fn.address;
     s.name = fn.name;
     s.kind = SymbolKind::Function;
-    s.size = sym.size;
+    s.size = b.symSize;
     s.priority = SymbolPriority::Auto;
     s.src = kSymSrcSymbols;
     if (auto u = db.upsertSymbol(s); !u) return u;
@@ -383,12 +441,7 @@ Result<void> writeFunction(const ElfFile& elf, ReprojDb& db,
     if (!c) return Result<void>::failure(c.error);
     if (*c) ++rep.itemsWritten;
 
-    // Indirect-call resolution runs on the raw lifted IR (same contract
-    // as the CLI callgraph): provable callees become Imm targets, and
-    // bounded multi-target sets are recorded for xref emission.
-    IndirectCallTargets multi;
-    resolveIndirectCallTargets(fn, elf, &multi);
-    for (const XrefEdge& e : collectXrefs(fn, multi)) {
+    for (const XrefEdge& e : b.xrefs) {
         if (auto x = db.addXref(e.from, e.to, e.kind); !x)
             return Result<void>::failure(x.error);
         ++rep.xrefsWritten;
@@ -396,6 +449,117 @@ Result<void> writeFunction(const ElfFile& elf, ReprojDb& db,
     ++rep.functionsWritten;
     return Result<void>::success();
 }
+
+// Serial build+write for the single-function paths (reanalyzeFunction)
+// and the analyze() jobs==0 loop. buildFunction failures are counted,
+// not propagated — one bad extent must not sink the whole run.
+Result<void> writeFunction(const ElfFile& elf, ReprojDb& db,
+                           const ElfSymbol& sym, AnalysisReport& rep) {
+    FnBuild b = buildFnRows(elf, sym);
+    if (b.state != FnBuild::State::kOk) {
+        ++rep.functionsFailed;
+        if (rep.errors.size() < 16)
+            rep.errors.push_back(b.state == FnBuild::State::kFailed
+                                     ? b.error
+                                     : "internal: empty function build");
+        return Result<void>::success();
+    }
+    return writeFnRows(db, b, rep);
+}
+
+// Worker pool for analyze()'s parallel path (AnalysisOptions::jobs > 1).
+// Workers run only the pure build half (buildFnRows); completed builds
+// are tagged with their worklist sequence number so the calling thread
+// can apply db writes strictly in pop order. In-flight builds are
+// bounded by the worker count: submit() queues at most `workers` jobs
+// ahead of the drain (the caller throttles submission).
+// shutdown() is idempotent, always joins, and drops queued (not yet
+// started) jobs; a job already running finishes — it only reads `elf` —
+// and its result is discarded.
+class FnBuildPool {
+public:
+    explicit FnBuildPool(const ElfFile& elf, unsigned workers)
+        : elf_(elf) {
+        threads_.reserve(workers);
+        for (unsigned i = 0; i < workers; ++i)
+            threads_.emplace_back([this] { workerLoop(); });
+    }
+    FnBuildPool(const FnBuildPool&) = delete;
+    FnBuildPool& operator=(const FnBuildPool&) = delete;
+    ~FnBuildPool() { shutdown(); }
+
+    void submit(size_t seq, const ElfSymbol& sym) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            queue_.push_back(Job{seq, sym});
+        }
+        cvWork_.notify_one();
+    }
+
+    // Blocks for the next completed build. Returns false only after
+    // shutdown() — callers must not waitDone() past shutdown.
+    bool waitDone(size_t& seq, FnBuild& build) {
+        std::unique_lock<std::mutex> lk(mu_);
+        cvDone_.wait(lk, [&] { return !done_.empty() || stop_; });
+        if (done_.empty()) return false;
+        seq = done_.front().seq;
+        build = std::move(done_.front().build);
+        done_.pop_front();
+        return true;
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            queue_.clear();  // queued-but-unstarted jobs are dropped
+        }
+        cvWork_.notify_all();
+        cvDone_.notify_all();
+        for (auto& t : threads_)
+            if (t.joinable()) t.join();
+        threads_.clear();
+    }
+
+private:
+    struct Job {
+        size_t seq = 0;
+        ElfSymbol sym;
+    };
+    struct Done {
+        size_t seq = 0;
+        FnBuild build;
+    };
+
+    void workerLoop() {
+        for (;;) {
+            Job job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cvWork_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+                if (stop_) return;
+                if (queue_.empty()) continue;  // defensive: spurious wakeup
+                job = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            FnBuild b = buildFnRows(elf_, job.sym);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                done_.push_back(Done{job.seq, std::move(b)});
+            }
+            cvDone_.notify_one();
+        }
+    }
+
+    const ElfFile& elf_;
+    std::vector<std::thread> threads_;
+    std::mutex mu_;
+    std::condition_variable cvWork_;
+    std::condition_variable cvDone_;
+    std::deque<Job> queue_;
+    std::deque<Done> done_;
+    bool stop_ = false;
+};
 
 // Resolves the ElfSymbol to build for a seed address: exact function
 // symbol, then pre-registered discovered symbol, else a synthesized
@@ -536,36 +700,133 @@ Result<AnalysisReport> Analyzer::analyze(const ElfFile& elf, ReprojDb& db,
     }
 
     size_t done = 0;
-    while (!worklist.empty()) {
-        if (shouldCancel()) return cancelledRun();
-        Seed seed = worklist.top();
-        worklist.pop();
+    if (opt.jobs > 1) {
+        // Parallel path (AnalysisOptions::jobs): workers run only the
+        // pure build half; the calling thread alone touches ReprojDb and
+        // applies outcomes strictly in worklist order, so claimRange/
+        // itemsInRange see exactly the serial db state and the result
+        // is identical to jobs==0. `ready` buffers completed builds by
+        // sequence number; head-of-line blocking is expected (builds are
+        // the expensive part, writes are cheap).
+        const unsigned nWorkers = std::min<unsigned>(
+            {opt.jobs, 64u, static_cast<unsigned>(rep.seedsQueued)});
+        FnBuildPool pool(elf, nWorkers);
+        std::map<size_t, FnBuild> ready;  // seq -> outcome awaiting write
+        size_t inflight = 0;   // submitted builds not yet collected
+        // Outstanding outcomes (ready + inflight) are capped at
+        // nWorkers: bounds both concurrent builds AND buffered Function
+        // IR when an early seed's build is the slowest (head-of-line).
+        size_t nextSeq = 0;    // seq assigned to the next popped seed
+        size_t nextWrite = 0;  // seq of the next outcome to apply
+        bool abortRun = false;    // db error — finish(false, abortErr)
+        bool cancelRun = false;   // shouldCancel()/cancel() — cancelledRun()
+        std::string abortErr;
 
-        // Incremental skip: already-analyzed functions and addresses
-        // interior to an existing Code item are left alone. Dirty seeds
-        // were cleared by markFunctionDirty so they pass naturally.
-        auto analyzed = functionAnalyzed(db, seed.addr);
-        if (!analyzed) return finish(false, analyzed.error);
-        bool skip = *analyzed;
-        if (!skip) {
-            auto cov = db.itemsInRange(seed.addr, seed.addr + 1);
-            if (!cov) return finish(false, cov.error);
-            for (const Item& it : cov.value) {
-                if (it.kind == kItemCode && it.addr < seed.addr &&
-                    itemEnd(it) > seed.addr) {
-                    skip = true;
-                    break;
+        while (nextWrite < rep.seedsQueued) {
+            // Dispatch: keep at most nWorkers outcomes outstanding.
+            // The dispatch-time skip check sees a SUBSET of the serial
+            // db state (earlier writes may still be in flight) — safe
+            // because skip verdicts are monotone (rows are only added),
+            // so a skip here implies a skip in serial order too. Built
+            // outcomes are re-checked at write time below.
+            while (!abortRun && !cancelRun && !worklist.empty() &&
+                   ready.size() + inflight <
+                       static_cast<size_t>(nWorkers)) {
+                if (shouldCancel()) { cancelRun = true; break; }
+                Seed seed = worklist.top();
+                worklist.pop();
+                const size_t seq = nextSeq++;
+                auto sk = seedSkipped(db, seed.addr);
+                if (!sk) { abortRun = true; abortErr = sk.error; break; }
+                if (*sk) {
+                    FnBuild b;  // state stays kSkip
+                    b.addr = seed.addr;
+                    ready.emplace(seq, std::move(b));
+                } else {
+                    pool.submit(seq, seed.sym);
+                    ++inflight;
                 }
             }
+            if (abortRun || cancelRun) break;
+            // Poll cancel once per applied outcome too — the dispatch
+            // loop above stops checking once the worklist drains, and
+            // the serial path polls every iteration.
+            if (shouldCancel()) { cancelRun = true; break; }
+
+            if (ready.find(nextWrite) == ready.end()) {
+                // The next outcome is still building (or queued): block
+                // for one completion, then loop — this frees dispatch
+                // capacity and/or fills `ready`.
+                size_t cseq = 0;
+                FnBuild cb;
+                if (!pool.waitDone(cseq, cb)) {  // unreachable: pool alive
+                    abortRun = true;
+                    abortErr = "internal: build pool stopped early";
+                    break;
+                }
+                ready.emplace(cseq, std::move(cb));
+                --inflight;
+                continue;
+            }
+
+            FnBuild b = std::move(ready[nextWrite]);
+            ready.erase(nextWrite);
+            ++nextWrite;
+
+            if (b.state == FnBuild::State::kSkip) {
+                ++rep.functionsSkipped;
+            } else {
+                // Write-time recheck against the complete prior-write
+                // state — exactly what the serial loop observes. A
+                // build that serial analysis would have skipped is
+                // discarded (its work was speculative).
+                auto sk = seedSkipped(db, b.addr);
+                if (!sk) { abortRun = true; abortErr = sk.error; break; }
+                if (*sk) {
+                    ++rep.functionsSkipped;
+                } else if (b.state == FnBuild::State::kOk) {
+                    if (auto w = writeFnRows(db, b, rep); !w) {
+                        abortRun = true;
+                        abortErr = w.error;
+                        break;
+                    }
+                } else {  // kFailed — buildFunction refused the extent
+                    ++rep.functionsFailed;
+                    if (rep.errors.size() < 16)
+                        rep.errors.push_back(b.error);
+                }
+            }
+            ++done;
+            if (opt.progress) opt.progress(done, rep.seedsQueued);
         }
-        if (skip) {
-            ++rep.functionsSkipped;
-        } else {
-            if (auto w = writeFunction(elf, db, seed.sym, rep); !w)
-                return finish(false, w.error);
+        // Join workers before any return: queued jobs are dropped,
+        // in-flight builds run to completion and their results are
+        // discarded — the transaction rollback makes partial writes
+        // safe, and no worker touches `db`.
+        pool.shutdown();
+        if (cancelRun) return cancelledRun();
+        if (abortRun) return finish(false, std::move(abortErr));
+    } else {
+        while (!worklist.empty()) {
+            if (shouldCancel()) return cancelledRun();
+            Seed seed = worklist.top();
+            worklist.pop();
+
+            // Incremental skip: already-analyzed functions and addresses
+            // interior to an existing Code item are left alone. Dirty
+            // seeds were cleared by markFunctionDirty so they pass
+            // naturally.
+            auto sk = seedSkipped(db, seed.addr);
+            if (!sk) return finish(false, sk.error);
+            if (*sk) {
+                ++rep.functionsSkipped;
+            } else {
+                if (auto w = writeFunction(elf, db, seed.sym, rep); !w)
+                    return finish(false, w.error);
+            }
+            ++done;
+            if (opt.progress) opt.progress(done, rep.seedsQueued);
         }
-        ++done;
-        if (opt.progress) opt.progress(done, rep.seedsQueued);
     }
 
     // ---- data classification ----
