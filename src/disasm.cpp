@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <queue>
 #include <set>
@@ -37,6 +38,28 @@ std::string subName(Addr addr) {
     std::snprintf(buf, sizeof(buf), "sub_%llx",
                   static_cast<unsigned long long>(addr));
     return buf;
+}
+
+// Parses the persisted "dirty_functions" meta set: a comma-separated
+// list of "0x.."/decimal addresses written by ReprojDb::retype (db.cpp).
+std::vector<Addr> parseDirtyAddrs(const std::string& text) {
+    std::vector<Addr> out;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        const size_t comma = text.find(',', pos);
+        const std::string tok = text.substr(
+            pos, comma == std::string::npos ? std::string::npos
+                                            : comma - pos);
+        if (!tok.empty()) {
+            char* endp = nullptr;
+            const unsigned long long v =
+                std::strtoull(tok.c_str(), &endp, 0);
+            if (endp && *endp == '\0') out.push_back(static_cast<Addr>(v));
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return out;
 }
 
 // ---- item claiming -------------------------------------------------------
@@ -410,6 +433,16 @@ Result<AnalysisReport> Analyzer::analyze(const ElfFile& elf, ReprojDb& db,
                (opt.shouldCancel && opt.shouldCancel());
     };
 
+    // Persisted dirty set written by db-level invalidators
+    // (ReprojDb::retype's caller/callee propagation). Read up front;
+    // consumed inside the analysis transaction below — each address gets
+    // the same row-clearing as markFunctionDirty() and is re-queued.
+    std::vector<Addr> metaDirty;
+    {
+        auto dm = db.getMeta("dirty_functions");
+        if (dm && dm->has_value()) metaDirty = parseDirtyAddrs(**dm);
+    }
+
     // ---- seed the worklist ----
     // map addr -> Seed so entry-point promotion keeps the symbol name.
     std::map<Addr, Seed> byAddr;
@@ -482,6 +515,25 @@ Result<AnalysisReport> Analyzer::analyze(const ElfFile& elf, ReprojDb& db,
         if (ownTx) db.rollback();
         return Result<AnalysisReport>::success(rep);
     };
+
+    // Consume the persisted dirty set inside this transaction: clear each
+    // function's rows exactly like markFunctionDirty() so the next pass
+    // rebuilds it, enqueue addresses that have no other seed, then empty
+    // the set. Addresses already seeded from the ELF need no extra queue
+    // entry — clearing their rows is enough for the skip check to fail.
+    if (!metaDirty.empty()) {
+        for (Addr addr : metaDirty) {
+            auto cl = clearFunctionRows(db, addr);
+            if (!cl) return finish(false, cl.error);
+            if (!byAddr.count(addr)) {
+                ElfSymbol sym = symForAddr(elf, addr, subName(addr));
+                worklist.push(Seed{addr, sym, 0});
+                ++rep.seedsQueued;
+            }
+        }
+        if (auto sm = db.setMeta("dirty_functions", ""); !sm)
+            return finish(false, sm.error);
+    }
 
     size_t done = 0;
     while (!worklist.empty()) {

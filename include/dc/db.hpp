@@ -282,6 +282,87 @@ public:
                                                         size_t len);
     Result<bool> removePatch(uint64_t id);
 
+    // ---- interactive edits (Phase 1, Workstream 3) ----
+    // Analyst-facing edit operations. Each public op runs inside its own
+    // named user transaction (e.g. "make code 0x1000") so it is a single
+    // undo step; callers may wrap several ops in beginUserTransaction()
+    // to group them. Item ops perform interval surgery over the items
+    // table: every item overlapping the claimed range is split — its
+    // parts outside the claim survive as remainder rows (same
+    // kind/typeId/count) — the claim row is written, and any tail that
+    // cannot be re-anchored (its natural start address is already taken
+    // by a surviving item) degrades to Unexplored filler. The claim wins
+    // over ALL existing items, including analyst ones (this is the
+    // analyst's own edit). No disassembly happens here: a Code claim is
+    // item metadata only — the next Analyzer::analyze()/reanalyzeFunction()
+    // (which needs the ELF) fills in the function/xref rows. undefine()
+    // likewise only rewrites items; function/xref cleanup is the
+    // analyzer's job (markFunctionDirty).
+    Result<void> makeCode(Addr addr, uint32_t len);
+    // typeId references types.id (-1 = untyped); count is the array/
+    // struct element count recorded on the item row.
+    Result<void> makeData(Addr addr, uint32_t len, int32_t typeId = -1,
+                          uint32_t count = 0);
+    Result<void> undefine(Addr addr, uint32_t len);
+    // Creates a functions row at addr (end=0 = unanalyzed placeholder,
+    // name from the strongest existing symbol or "sub_<hex>") and ensures
+    // a User-priority symbol exists there. Disassembly is deferred to
+    // analyze()/reanalyzeFunction().
+    Result<void> createFunction(Addr addr);
+    // Sets functions.end (exclusive) for the function starting at addr
+    // and resizes a Code item anchored at addr to match. Fails when no
+    // function row exists at addr.
+    Result<void> setFunctionEnd(Addr addr, Addr end);
+
+    // ---- symbols / functions naming ----
+    // renameSymbol makes `name` the User-priority (strongest) name at
+    // addr: the current effective symbol row is removed and `name` is
+    // upserted with User priority, preserving kind/size/demangled/src.
+    // Weaker same-address aliases are kept. With no existing symbol a
+    // fresh Label row is inserted.
+    Result<void> renameSymbol(Addr addr, const std::string& name);
+    // renameSymbol + updates functions.name when a function row exists
+    // at addr (no row is created — use createFunction for that).
+    Result<void> renameFunction(Addr addr, const std::string& name);
+
+    // ---- type signatures ----
+    // retype stores an analyst type signature for the function at
+    // `target` ("0x.."/decimal address or a symbol/function name
+    // resolved through the symbols/functions tables). The signature is
+    // stored as an opaque blob in the types table; meta key
+    // "fn_type_<hexaddr>" records the types.id. functions.proto is NOT
+    // touched (its FnExtras blob has no reader yet — merging would drop
+    // existing extras; deferred).
+    //
+    // Dependency invalidation: the resolved function plus every caller
+    // and callee reachable through the xref graph (callers = xrefs whose
+    // `to` is the function entry; callees = xrefs originating inside the
+    // function extent, resolved to their containing function) are
+    // appended to the persisted meta set "dirty_functions". The next
+    // Analyzer::analyze() consumes that set: it clears each listed
+    // function's rows (same path as markFunctionDirty) and re-queues it
+    // at top priority, then empties the set. This survives close/reopen
+    // and works without an Analyzer instance — the honest db-level
+    // counterpart of Analyzer::markFunctionDirty's in-memory queue.
+    // Returns the resolved function/address on success.
+    Result<Addr> retype(const std::string& target,
+                        const std::string& sig);
+
+    // ---- comments (analyst CRUD; id-based primitives above) ----
+    // setComment upserts by (addr, kind): the first existing comment at
+    // addr with `kind` is edited in place, otherwise a new row is added.
+    // Returns the comment row id.
+    Result<uint64_t> setComment(Addr addr, uint8_t kind,
+                                const std::string& text);
+    // Deletes comments at addr; when `kind` is given only that kind is
+    // removed. Returns true when at least one row was deleted.
+    Result<bool> deleteCommentAt(Addr addr,
+                                 std::optional<uint8_t> kind = std::nullopt);
+
+    // Manual xref insert (same row shape as addXref; kept as a named
+    // op so edit callers get the "add manual xref" undo label).
+    Result<void> addManualXref(Addr from, Addr to, uint8_t kind);
+
     // ---- user transactions & undo/redo ----
     // Groups subsequent mutations into ONE undo step. Errors when a user
     // transaction is already active. Mutations outside an explicit

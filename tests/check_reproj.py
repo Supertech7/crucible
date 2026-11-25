@@ -95,7 +95,96 @@ def main() -> int:
         check(missing.returncode != 0,
               "--reproj-info on a missing file was accepted")
 
-    print("reproj: build/info/idempotent/mismatch checks OK")
+        # 6. Interactive edits (--db-*): comment+xref in ONE invocation
+        #    commit as a single "interactive edits" transaction; --db-undo
+        #    reverts both, --db-redo reapplies them.
+        import json
+        j = run(args.decomp, "--json", args.elf)
+        check(j.returncode == 0, f"--json failed: {j.stderr.decode()}")
+        funcs = json.loads(j.stdout.decode())["functions"]
+        check(funcs, "--json listed no functions")
+        faddr = funcs[0]["addr"]
+
+        def table_rows(info_text: str, table: str) -> int:
+            for line in info_text.splitlines():
+                line = line.strip()
+                if line.startswith(table + ":"):
+                    return int(line.split(":", 1)[1].strip())
+            return -1
+
+        base_comments = table_rows(info1, "comments")
+        base_xrefs = table_rows(info1, "xrefs")
+        check(base_comments >= 0 and base_xrefs >= 0,
+              "could not parse baseline table counts")
+
+        e1 = run(args.decomp, "--db-comment", reproj, faddr,
+                 "db edit check", "--db-xref", reproj, faddr,
+                 "0x2000", "call")
+        check(e1.returncode == 0,
+              f"--db-comment/--db-xref failed: {e1.stderr.decode()}")
+        check(b"db: comment" in e1.stdout and b"db: xref" in e1.stdout,
+              "edit ops did not confirm on stdout")
+        i_mid = run(args.decomp, "--reproj-info", reproj)
+        check(i_mid.returncode == 0, "--reproj-info after edits failed")
+        mid_text = i_mid.stdout.decode()
+        check(table_rows(mid_text, "comments") == base_comments + 1,
+              "comment row count did not increase by 1")
+        check(table_rows(mid_text, "xrefs") == base_xrefs + 1,
+              "xref row count did not increase by 1")
+
+        u1 = run(args.decomp, "--db-undo", reproj)
+        check(u1.returncode == 0, f"--db-undo failed: {u1.stderr.decode()}")
+        check(b"undo 'interactive edits'" in u1.stdout,
+              "--db-undo did not report the 'interactive edits' tx")
+        i_back = run(args.decomp, "--reproj-info", reproj)
+        check(i_back.returncode == 0, "--reproj-info after undo failed")
+        back_text = i_back.stdout.decode()
+        check(table_rows(back_text, "comments") == base_comments,
+              "undo did not revert the comment")
+        check(table_rows(back_text, "xrefs") == base_xrefs,
+              "undo did not revert the xref (ops were not one tx)")
+
+        r1 = run(args.decomp, "--db-redo", reproj)
+        check(r1.returncode == 0, f"--db-redo failed: {r1.stderr.decode()}")
+        check(b"redo 'interactive edits'" in r1.stdout,
+              "--db-redo did not report the 'interactive edits' tx")
+        i_redo = run(args.decomp, "--reproj-info", reproj)
+        check(table_rows(i_redo.stdout.decode(), "comments") ==
+              base_comments + 1, "redo did not reapply the comment")
+
+        # Remaining ops smoke-test (each its own undo step).
+        e2 = run(args.decomp, "--db-rename", reproj, faddr, "db_renamed")
+        check(e2.returncode == 0 and b"db: renamed" in e2.stdout,
+              f"--db-rename failed: {e2.stderr.decode()}")
+        e3 = run(args.decomp, "--db-make-code", reproj, faddr, "4")
+        check(e3.returncode == 0 and b"db: code item" in e3.stdout,
+              f"--db-make-code failed: {e3.stderr.decode()}")
+        e4 = run(args.decomp, "--db-undefine", reproj, faddr, "4")
+        check(e4.returncode == 0 and b"db: unexplored item" in e4.stdout,
+              f"--db-undefine failed: {e4.stderr.decode()}")
+        e5 = run(args.decomp, "--db-type", reproj, faddr,
+                 "uint32_t(uint32_t)")
+        check(e5.returncode == 0 and b"db: type" in e5.stdout,
+              f"--db-type failed: {e5.stderr.decode()}")
+        e6 = run(args.decomp, "--db-comment-del", reproj, faddr)
+        check(e6.returncode == 0, f"--db-comment-del failed: "
+                                 f"{e6.stderr.decode()}")
+        i_end = run(args.decomp, "--reproj-info", reproj)
+        check(table_rows(i_end.stdout.decode(), "comments") ==
+              base_comments, "--db-comment-del left the comment behind")
+
+        # Error paths: missing file, bad address, ELF positional rejected.
+        bad1 = run(args.decomp, "--db-rename",
+                   os.path.join(td, "nope.reproj"), "0x1000", "x")
+        check(bad1.returncode != 0, "--db-rename on missing file accepted")
+        bad2 = run(args.decomp, "--db-comment", reproj, "notanaddr", "t")
+        check(bad2.returncode != 0, "--db-comment with bad addr accepted")
+        bad3 = run(args.decomp, args.elf, "--db-rename", reproj,
+                   "0x1000", "x")
+        check(bad3.returncode != 0,
+              "--db-* accepted an ELF positional input")
+
+    print("reproj: build/info/idempotent/mismatch/edit checks OK")
     return 0
 
 

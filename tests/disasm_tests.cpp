@@ -233,6 +233,30 @@ void testAnalyzeImported(const ElfFile& elf, const char* path) {
         auto it = db.getItem(add->value);
         CHECK(it && it->has_value() && it->value().kind == kItemCode);
     }
+
+    // Persisted dirty set (ReprojDb::retype): analyze() consumes it —
+    // clears the listed functions' rows, rebuilds them, empties meta.
+    {
+        char addrBuf[24];
+        std::snprintf(addrBuf, sizeof(addrBuf), "0x%llx",
+                      static_cast<unsigned long long>(add->value));
+        auto rt = db.retype(addrBuf, "uint32_t(uint32_t)");
+        CHECK(rt);
+        auto dm = db.getMeta("dirty_functions");
+        CHECK(dm && dm->has_value() &&
+              dm->value().find(addrBuf) != std::string::npos);
+        auto r4 = analyzer.analyze(elf, db, AnalysisOptions{});
+        CHECK(r4);
+        if (r4) CHECK(r4->functionsWritten >= 1);
+        // Set consumed.
+        dm = db.getMeta("dirty_functions");
+        CHECK(dm && (!dm->has_value() || dm->value().empty()));
+        // The dirty-marked function was rebuilt.
+        auto f = db.getFunction(add->value);
+        CHECK(f && f->has_value() && f->value().name == "add");
+        auto it = db.getItem(add->value);
+        CHECK(it && it->has_value() && it->value().kind == kItemCode);
+    }
     (void)path;
 }
 

@@ -131,6 +131,27 @@ compatible. `--load` warns when the ELF fingerprint differs.
 |---|---|
 | `--reproj FILE` | Build/refresh a `.reproj` SQLite project database for the input image: imports segments/symbols, runs auto-analysis (functions, items, xrefs), and prints per-table row counts. Idempotent — an existing database whose image `sha256` matches is left untouched; a fingerprint mismatch is a hard error (it will not overwrite analyst work). Works with `--raw`. `--jobs` does not apply (analysis is single-threaded); `--progress` reports analyzer progress. |
 | `--reproj-info FILE` | Print a `.reproj` database's metadata (`image_sha256`, `schema_version`, …) and per-table row counts, then exit. Standalone — no ELF input needed. |
+| `--db-<op> FILE …` | Interactive edits to an existing `.reproj` database (standalone — no ELF input). Each op carries its own `FILE`; ops may be mixed freely in one invocation. Consecutive edits are committed as a single "interactive edits" transaction (one undo step); any failure rolls the whole batch back. |
+
+`--db-<op>` subcommands:
+
+| Flag | Description |
+|---|---|
+| `--db-rename FILE ADDR NAME` | Rename the symbol/function at `ADDR` (User-priority name; also updates `functions.name` when a function row exists). |
+| `--db-comment FILE ADDR [KIND] TEXT` | Set a comment at `ADDR`. `KIND`: `pre`, `post`, `eol` (default), `repeatable`, `function`. Re-setting the same `(addr, kind)` updates the text in place. |
+| `--db-comment-del FILE ADDR [KIND]` | Delete comment(s) at `ADDR`; `KIND` restricts to one kind, omitted deletes all. |
+| `--db-make-code FILE ADDR LEN` | Claim `[ADDR, ADDR+LEN)` as a `Code` item, splitting/overwriting overlapping items (an analyst claim wins over analyzer claims). |
+| `--db-make-data FILE ADDR LEN [TYPEID]` | Same, claiming a `Data` item (optional type id, element count 1). |
+| `--db-undefine FILE ADDR LEN` | Restore `[ADDR, ADDR+LEN)` to `Unexplored` items. |
+| `--db-new-function FILE ADDR` | Create a function row (and User symbol) at `ADDR`. |
+| `--db-function-end FILE ADDR END` | Set the end address of the function at `ADDR`. |
+| `--db-xref FILE FROM TO [KIND]` | Add a manual xref. `KIND`: `call`, `jump`, `condjump`, `dataread`, `datawrite`, `dataoffset`, `tailcall`, or `0`–`6` (default `call`). Duplicates are ignored. |
+| `--db-type FILE FUNC SIG` | Store a type signature for `FUNC` (address or symbol name) and dirty-mark the function plus its callers/callees so the next `analyze()` rebuilds them. `SIG` uses the same syntax as `--type` (e.g. `uint32_t(uint32_t)`). |
+| `--db-undo FILE [N]` / `--db-redo FILE [N]` | Undo/redo the last `N` (default 1) committed transactions on `FILE`. |
+
+Item edits (`--db-make-*`, `--db-undefine`) are metadata-only: they do
+not disassemble. Re-run the build (`decomp ELF --reproj FILE`) to let
+the analyzer refresh code items and xrefs over the edited layout.
 
 `--reproj` is a build mode: decompile-selection flags (`--func`, `--all`,
 dumps, `--output`, `--save`) are ignored; inventory/query flags

@@ -27,6 +27,8 @@
 #include "dc/image.hpp"
 
 #include <cstdlib>
+#include <map>
+#include <memory>
 
 namespace dc {
 namespace clidetail {
@@ -60,7 +62,329 @@ int64_t tableRowCount(dc::ReprojDb& db, const char* table) {
     return 0;
 }
 
+// ============================ --db-* interactive edits ======================
+// Standalone edit mode (no ELF): each --db-<op> flag carries its own FILE
+// operand like --reproj-info. Consecutive edit ops on the same file are
+// grouped into ONE user transaction named "interactive edits" (a single
+// undo step per invocation); --db-undo/--db-redo flush the pending edit
+// transaction first, then replay committed history. Any failure rolls
+// the file's pending transaction back — a batch is all-or-nothing.
+
+// comments.kind name -> value (-1 when unrecognized).
+int commentKindValue(const std::string& s) {
+    if (s == "pre") return kCommentPre;
+    if (s == "post") return kCommentPost;
+    if (s == "eol") return kCommentEol;
+    if (s == "repeatable") return kCommentRepeatable;
+    if (s == "function") return kCommentFunctionHeader;
+    return -1;
+}
+
+// xrefs.kind name or decimal 0-6 -> value (-1 when unrecognized).
+int xrefKindValue(const std::string& s) {
+    if (s == "call") return kXrefCall;
+    if (s == "jump") return kXrefJump;
+    if (s == "condjump") return kXrefCondJump;
+    if (s == "dataread") return kXrefDataRead;
+    if (s == "datawrite") return kXrefDataWrite;
+    if (s == "dataoffset") return kXrefDataOffset;
+    if (s == "tailcall") return kXrefTailCall;
+    if (!s.empty()) {
+        bool digits = true;
+        for (char c : s)
+            if (c < '0' || c > '9') { digits = false; break; }
+        if (digits) {
+            const long v = std::strtol(s.c_str(), nullptr, 10);
+            if (v >= 0 && v <= 6) return static_cast<int>(v);
+        }
+    }
+    return -1;
+}
+
+// Parses an address operand (0x-hex or decimal, u64) for a db op.
+bool opAddr(const std::string& s, Addr& out) {
+    if (s.empty()) return false;
+    const bool hex = s.size() > 2 && s[0] == '0' &&
+                     (s[1] == 'x' || s[1] == 'X');
+    const char* const first = s.data() + (hex ? 2 : 0);
+    char* endp = nullptr;
+    const unsigned long long v = std::strtoull(first, &endp, hex ? 16 : 10);
+    if (endp == first || (endp && *endp != '\0')) return false;
+    out = static_cast<Addr>(v);
+    return true;
+}
+
+// Parses a u32 length operand.
+bool opLen(const std::string& s, uint32_t& out) {
+    Addr v = 0;
+    if (!opAddr(s, v) || v == 0 || v > 0xffffffffull) return false;
+    out = static_cast<uint32_t>(v);
+    return true;
+}
+
+// Executes one non-undo edit op against an open db. Prints a one-line
+// confirmation on success; returns false (error already reported) on
+// failure.
+bool execDbOp(dc::ReprojDb& db, const DbOp& op) {
+    const std::string& tag = op.file;
+    auto bad = [&](const std::string& msg) {
+        std::cerr << "error: " << tag << ": " << msg << "\n";
+        return false;
+    };
+    switch (op.kind) {
+        case DbOpKind::Rename: {
+            Addr a = 0;
+            if (op.args.size() != 2 || !opAddr(op.args[0], a))
+                return bad("--db-rename expects ADDR NAME");
+            if (auto r = db.renameFunction(a, op.args[1]); !r)
+                return bad(r.error);
+            std::cout << "db: renamed " << hexAddr(a) << " -> "
+                      << op.args[1] << "\n";
+            return true;
+        }
+        case DbOpKind::Comment: {
+            Addr a = 0;
+            if (op.args.size() < 2 || op.args.size() > 3 ||
+                !opAddr(op.args[0], a))
+                return bad("--db-comment expects ADDR [KIND] TEXT");
+            int kind = kCommentEol;
+            const std::string* text = &op.args.back();
+            if (op.args.size() == 3) {
+                const int k = commentKindValue(op.args[1]);
+                if (k < 0) return bad("unknown comment kind '" + op.args[1] + "'");
+                kind = k;
+            }
+            if (auto r = db.setComment(a, static_cast<uint8_t>(kind), *text);
+                !r)
+                return bad(r.error);
+            std::cout << "db: comment " << hexAddr(a) << " ["
+                      << (*text) << "]\n";
+            return true;
+        }
+        case DbOpKind::CommentDel: {
+            Addr a = 0;
+            if (op.args.empty() || op.args.size() > 2 ||
+                !opAddr(op.args[0], a))
+                return bad("--db-comment-del expects ADDR [KIND]");
+            std::optional<uint8_t> kind;
+            if (op.args.size() == 2) {
+                const int k = commentKindValue(op.args[1]);
+                if (k < 0) return bad("unknown comment kind '" + op.args[1] + "'");
+                kind = static_cast<uint8_t>(k);
+            }
+            auto r = db.deleteCommentAt(a, kind);
+            if (!r) return bad(r.error);
+            std::cout << "db: deleted comment(s) " << hexAddr(a)
+                      << (*r ? "" : " (none)") << "\n";
+            return true;
+        }
+        case DbOpKind::MakeCode:
+        case DbOpKind::MakeData:
+        case DbOpKind::Undefine: {
+            Addr a = 0;
+            uint32_t len = 0;
+            const size_t want =
+                op.kind == DbOpKind::MakeData ? 3 : 2;  // max args
+            if (op.args.size() < 2 || op.args.size() > want ||
+                !opAddr(op.args[0], a) || !opLen(op.args[1], len))
+                return bad("expects ADDR LEN");
+            Result<void> r = Result<void>::success();
+            if (op.kind == DbOpKind::MakeCode) {
+                r = db.makeCode(a, len);
+            } else if (op.kind == DbOpKind::MakeData) {
+                int32_t typeId = -1;
+                if (op.args.size() == 3) {
+                    Addr tv = 0;
+                    if (!opAddr(op.args[2], tv) || tv > 0x7fffffff)
+                        return bad("invalid TYPEID '" + op.args[2] + "'");
+                    typeId = static_cast<int32_t>(tv);
+                }
+                r = db.makeData(a, len, typeId, 0);
+            } else {
+                r = db.undefine(a, len);
+            }
+            if (!r) return bad(r.error);
+            const char* what = op.kind == DbOpKind::MakeCode ? "code"
+                                : op.kind == DbOpKind::MakeData ? "data"
+                                                                 : "unexplored";
+            std::cout << "db: " << what << " item " << hexAddr(a) << " +"
+                      << len << "\n";
+            return true;
+        }
+        case DbOpKind::NewFunction: {
+            Addr a = 0;
+            if (op.args.size() != 1 || !opAddr(op.args[0], a))
+                return bad("--db-new-function expects ADDR");
+            if (auto r = db.createFunction(a); !r) return bad(r.error);
+            std::cout << "db: function " << hexAddr(a) << "\n";
+            return true;
+        }
+        case DbOpKind::FunctionEnd: {
+            Addr a = 0, e = 0;
+            if (op.args.size() != 2 || !opAddr(op.args[0], a) ||
+                !opAddr(op.args[1], e))
+                return bad("--db-function-end expects ADDR END");
+            if (auto r = db.setFunctionEnd(a, e); !r) return bad(r.error);
+            std::cout << "db: function " << hexAddr(a) << " end "
+                      << hexAddr(e) << "\n";
+            return true;
+        }
+        case DbOpKind::Xref: {
+            Addr from = 0, to = 0;
+            int kind = kXrefCall;
+            if (op.args.size() < 2 || op.args.size() > 3 ||
+                !opAddr(op.args[0], from) || !opAddr(op.args[1], to))
+                return bad("--db-xref expects FROM TO [KIND]");
+            if (op.args.size() == 3) {
+                const int k = xrefKindValue(op.args[2]);
+                if (k < 0) return bad("unknown xref kind '" + op.args[2] + "'");
+                kind = k;
+            }
+            if (auto r = db.addManualXref(from, to,
+                                          static_cast<uint8_t>(kind));
+                !r)
+                return bad(r.error);
+            std::cout << "db: xref " << hexAddr(from) << " -> "
+                      << hexAddr(to) << "\n";
+            return true;
+        }
+        case DbOpKind::Type: {
+            if (op.args.size() != 2)
+                return bad("--db-type expects FUNC SIG");
+            auto r = db.retype(op.args[0], op.args[1]);
+            if (!r) return bad(r.error);
+            std::cout << "db: type " << op.args[0] << " = " << op.args[1]
+                      << " (fn " << hexAddr(*r) << ")\n";
+            return true;
+        }
+        case DbOpKind::Undo:
+        case DbOpKind::Redo: {
+            // Handled by the caller (needs the tx-flush protocol).
+            return bad("internal: undo/redo handled separately");
+        }
+    }
+    return bad("unknown db op");
+}
+
 }  // namespace
+
+int runDbEdits(const CliOptions& opt) {
+    struct DbSlot {
+        std::unique_ptr<dc::ReprojDb> db;
+        bool txOpen = false;
+    };
+    std::map<std::string, DbSlot> slots;
+
+    // Opens (must already exist) and returns the slot, or nullptr after
+    // reporting the error.
+    auto slotFor = [&](const std::string& file) -> DbSlot* {
+        auto it = slots.find(file);
+        if (it != slots.end()) return &it->second;
+        std::error_code ec;
+        if (!std::filesystem::exists(file, ec) || ec) {
+            std::cerr << "error: --db-*: no such file '" << file << "'\n";
+            return nullptr;
+        }
+        auto opened = dc::ReprojDb::open(file);
+        if (!opened) {
+            std::cerr << "error: " << opened.error << "\n";
+            return nullptr;
+        }
+        DbSlot slot;
+        slot.db = std::make_unique<dc::ReprojDb>(std::move(opened.value));
+        auto [ins, _] = slots.emplace(file, std::move(slot));
+        return &ins->second;
+    };
+
+    auto ensureTx = [&](DbSlot& slot) -> bool {
+        if (slot.txOpen) return true;
+        if (auto r = slot.db->beginUserTransaction("interactive edits"); !r) {
+            std::cerr << "error: " << r.error << "\n";
+            return false;
+        }
+        slot.txOpen = true;
+        return true;
+    };
+    auto commitTx = [&](DbSlot& slot) -> bool {
+        if (!slot.txOpen) return true;
+        slot.txOpen = false;
+        if (auto r = slot.db->commit(); !r) {
+            std::cerr << "error: " << r.error << "\n";
+            return false;
+        }
+        return true;
+    };
+
+    auto rollbackAll = [&]() {
+        for (auto& [file, slot] : slots) {
+            if (slot.txOpen) slot.db->rollback();
+            slot.db->close();
+        }
+        slots.clear();
+    };
+
+    for (const DbOp& op : opt.dbOps) {
+        DbSlot* slot = slotFor(op.file);
+        if (!slot) {
+            rollbackAll();
+            return 1;
+        }
+        if (op.kind == DbOpKind::Undo || op.kind == DbOpKind::Redo) {
+            // History ops are not part of the edit transaction.
+            if (!commitTx(*slot)) {
+                rollbackAll();
+                return 1;
+            }
+            int count = 1;
+            if (!op.args.empty()) {
+                char* endp = nullptr;
+                const long n = std::strtol(op.args[0].c_str(), &endp, 10);
+                if (!endp || *endp != '\0' || n < 1 || n > 1000) {
+                    std::cerr << "error: " << op.file << ": --db-"
+                              << (op.kind == DbOpKind::Undo ? "undo"
+                                                             : "redo")
+                              << " count must be 1-1000\n";
+                    rollbackAll();
+                    return 1;
+                }
+                count = static_cast<int>(n);
+            }
+            const bool isUndo = op.kind == DbOpKind::Undo;
+            for (int n = 0; n < count; ++n) {
+                const std::string name =
+                    isUndo ? slot->db->undoName() : slot->db->redoName();
+                auto r = isUndo ? slot->db->undo() : slot->db->redo();
+                if (!r) {
+                    std::cerr << "error: " << op.file << ": " << r.error
+                              << "\n";
+                    rollbackAll();
+                    return 1;
+                }
+                std::cout << "db: " << (isUndo ? "undo" : "redo") << " '"
+                          << name << "'\n";
+            }
+            continue;
+        }
+        if (!ensureTx(*slot) || !execDbOp(*slot->db, op)) {
+            rollbackAll();
+            return 1;
+        }
+    }
+    // Flush every pending edit transaction.
+    for (auto& [file, slot] : slots) {
+        if (!commitTx(slot)) {
+            rollbackAll();
+            return 1;
+        }
+    }
+    for (auto& [file, slot] : slots) {
+        if (auto r = slot.db->close(); !r) {
+            std::cerr << "error: " << r.error << "\n";
+            return 1;
+        }
+    }
+    return 0;
+}
 
 int runReprojInfo(const std::string& path) {
     std::error_code ec;

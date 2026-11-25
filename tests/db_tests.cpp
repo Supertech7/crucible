@@ -464,6 +464,208 @@ void testImportProject() {
     CHECK(db.close());
 }
 
+void testInteractiveEdits() {
+    TempDir td("edit");
+    auto opened = ReprojDb::open(td.file("edit.reproj"));
+    CHECK(opened);
+    if (!opened) return;
+    ReprojDb db = std::move(*opened);
+
+    BinaryImage img = makeTestImage();
+    CHECK(db.importFromImage(img));
+    // Undo the import so edit-op undos are unambiguous.
+    CHECK(db.undo());
+    CHECK(db.importFromImage(img));
+
+    // Items after import: Unexplored [0x8000,16), point Code @0x8004,
+    // Unexplored [0x9000,12). getItem() only matches row-start addresses,
+    // so probe the interior of the first Unexplored run via itemsInRange.
+    auto cov = db.itemsInRange(0x8008, 0x8009);
+    CHECK(cov && cov->size() == 1 && (*cov)[0].kind == kItemUnexplored &&
+          (*cov)[0].addr == 0x8000 && (*cov)[0].length == 16);
+
+    // ---- makeCode splits the covering Unexplored item ----
+    CHECK(db.makeCode(0x8008, 4));
+    {
+        auto l = db.getItem(0x8000);
+        CHECK(l && l->has_value() && l->value().kind == kItemUnexplored &&
+              l->value().length == 8);
+        auto c = db.getItem(0x8008);
+        CHECK(c && c->has_value() && c->value().kind == kItemCode &&
+              c->value().length == 4);
+        auto r = db.getItem(0x800c);
+        CHECK(r && r->has_value() && r->value().kind == kItemUnexplored &&
+              r->value().length == 4);
+        // The entry point's point-Code item is untouched.
+        auto e = db.getItem(0x8004);
+        CHECK(e && e->has_value() && e->value().kind == kItemCode);
+    }
+    // makeCode is one undo step: restores the single Unexplored row.
+    CHECK(db.undo());
+    {
+        auto u = db.getItem(0x8000);
+        CHECK(u && u->has_value() && u->value().kind == kItemUnexplored &&
+              u->value().length == 16);
+        CHECK(!db.getItem(0x8008)->has_value() ||
+              db.getItem(0x8008)->value().kind == kItemUnexplored);
+    }
+    CHECK(db.redo());
+    CHECK(db.getItem(0x8008)->value().kind == kItemCode);
+
+    // ---- analyst claim wins over an existing Code item ----
+    CHECK(db.makeData(0x8008, 4, 42, 2));
+    {
+        auto d = db.getItem(0x8008);
+        CHECK(d && d->has_value() && d->value().kind == kItemData &&
+              d->value().typeId == 42 && d->value().count == 2);
+    }
+    // undefine restores Unexplored over the same range.
+    CHECK(db.undefine(0x8008, 4));
+    CHECK(db.getItem(0x8008)->value().kind == kItemUnexplored);
+
+    // ---- renameSymbol / renameFunction ----
+    CHECK(db.renameSymbol(0x8000, "entry_main"));
+    {
+        auto rows = db.symbolsAt(0x8000);
+        CHECK(rows && !rows->empty() && (*rows)[0].name == "entry_main" &&
+              (*rows)[0].priority == SymbolPriority::User);
+    }
+    // renameFunction also updates functions.name (entry placeholder @0x8004
+    // exists from import; give it a real row first via createFunction path).
+    CHECK(db.upsertFunction(FunctionRow{0x9004, "data_fn", 0x9008, 0, 0, {}}));
+    CHECK(db.renameFunction(0x9004, "renamed_data_fn"));
+    {
+        auto f = db.getFunction(0x9004);
+        CHECK(f && f->has_value() && f->value().name == "renamed_data_fn");
+        auto rows = db.symbolsAt(0x9004);
+        CHECK(rows && !rows->empty() && (*rows)[0].name == "renamed_data_fn");
+    }
+
+    // ---- grouped transaction: rename + comment = ONE undo step ----
+    CHECK(db.beginUserTransaction("batch edit"));
+    CHECK(db.renameFunction(0x8004, "real_entry"));
+    auto cmid = db.setComment(0x8004, kCommentEol, "hello");
+    CHECK(cmid);
+    CHECK(db.commit());
+    CHECK(db.undoName() == "batch edit");
+    CHECK(db.undo());  // single undo reverts BOTH ops
+    {
+        auto f = db.getFunction(0x8004);
+        CHECK(f && f->has_value() && f->value().name.empty());
+        CHECK(db.commentsAt(0x8004)->empty());
+    }
+    CHECK(db.redo());
+    CHECK(db.getFunction(0x8004)->value().name == "real_entry");
+    CHECK(db.commentsAt(0x8004)->size() == 1);
+
+    // ---- comment upsert + deleteCommentAt ----
+    auto c2 = db.setComment(0x9000, kCommentPre, "first");
+    CHECK(c2);
+    auto c2b = db.setComment(0x9000, kCommentPre, "edited");
+    CHECK(c2b && *c2b == *c2);  // same row updated in place
+    {
+        auto cs = db.commentsAt(0x9000);
+        CHECK(cs && cs->size() == 1 && (*cs)[0].text == "edited");
+    }
+    CHECK(db.setComment(0x9000, kCommentPost, "second"));
+    {
+        auto cs = db.commentsAt(0x9000);
+        CHECK(cs && cs->size() == 2);
+    }
+    CHECK(db.deleteCommentAt(0x9000, kCommentPre));
+    {
+        auto cs = db.commentsAt(0x9000);
+        CHECK(cs && cs->size() == 1 && (*cs)[0].kind == kCommentPost);
+    }
+    CHECK(db.deleteCommentAt(0x9000, std::nullopt));
+    CHECK(db.commentsAt(0x9000)->empty());
+
+    // ---- manual xref ----
+    CHECK(db.addManualXref(0x8004, 0x9000, kXrefDataRead));
+    {
+        auto xf = db.xrefsFrom(0x8004);
+        CHECK(xf && xf->size() == 1 && (*xf)[0].to == 0x9000 &&
+              (*xf)[0].kind == kXrefDataRead);
+    }
+    // dedup: same triple is a no-op (no second undo step needed but the
+    // call still succeeds).
+    CHECK(db.addManualXref(0x8004, 0x9000, kXrefDataRead));
+    CHECK(db.xrefsFrom(0x8004)->size() == 1);
+
+    // ---- createFunction / setFunctionEnd ----
+    CHECK(db.createFunction(0x9010));
+    {
+        auto f = db.getFunction(0x9010);
+        CHECK(f && f->has_value() && f->value().end == 0);
+        auto rows = db.symbolsAt(0x9010);
+        CHECK(rows && !rows->empty() &&
+              (*rows)[0].priority == SymbolPriority::User);
+    }
+    CHECK(db.setFunctionEnd(0x9010, 0x9018));
+    CHECK(db.getFunction(0x9010)->value().end == 0x9018);
+    // setFunctionEnd on a missing function fails.
+    CHECK(!db.setFunctionEnd(0x7777, 0x7780));
+
+    // ---- retype: types row + meta + persisted dirty set ----
+    // Set up a caller/callee pair around 0x9010.
+    CHECK(db.upsertFunction(
+        FunctionRow{0x9020, "caller_fn", 0x9040, 0, 0, {}}));
+    CHECK(db.addXref(0x9024, 0x9010, kXrefCall));   // caller -> 0x9010
+    CHECK(db.upsertFunction(
+        FunctionRow{0x9050, "callee_fn", 0x9060, 0, 0, {}}));
+    CHECK(db.addXref(0x9014, 0x9050, kXrefCall));   // 0x9010 -> callee
+    auto rt = db.retype("0x9010", "uint32_t(uint32_t)");
+    CHECK(rt && *rt == 0x9010);
+    {
+        auto tidMeta = db.getMeta("fn_type_0x9010");
+        CHECK(tidMeta && tidMeta->has_value());
+        if (tidMeta && tidMeta->has_value()) {
+            auto blob = db.getType(
+                static_cast<uint64_t>(std::stoull(**tidMeta)));
+            CHECK(blob && blob->has_value());
+            if (blob && blob->has_value()) {
+                const auto& vec = blob->value();
+                const std::string text(vec.begin(), vec.end());
+                CHECK(text == "uint32_t(uint32_t)");
+            }
+        }
+        // dirty_functions: the function + caller + callee.
+        auto dirty = db.getMeta("dirty_functions");
+        CHECK(dirty && dirty->has_value());
+        if (dirty && dirty->has_value()) {
+            const std::string& d = **dirty;
+            CHECK(d.find("0x9010") != std::string::npos);
+            CHECK(d.find("0x9020") != std::string::npos);
+            CHECK(d.find("0x9050") != std::string::npos);
+        }
+    }
+    // Name resolution path: retype by symbol name.
+    CHECK(db.renameFunction(0x9050, "my_callee"));
+    auto rt2 = db.retype("my_callee", "void()");
+    CHECK(rt2 && *rt2 == 0x9050);
+    // Unresolvable target fails.
+    CHECK(!db.retype("no_such_symbol_xyz", "int()"));
+
+    // ---- persistence: rename + dirty set survive reopen ----
+    CHECK(db.close());
+    auto reopened = ReprojDb::open(td.file("edit.reproj"));
+    CHECK(reopened);
+    if (!reopened) return;
+    ReprojDb db2 = std::move(*reopened);
+    {
+        auto rows = db2.symbolsAt(0x8000);
+        CHECK(rows && !rows->empty() && (*rows)[0].name == "entry_main");
+        auto f = db2.getFunction(0x8004);
+        CHECK(f && f->has_value() && f->value().name == "real_entry");
+        auto dirty = db2.getMeta("dirty_functions");
+        CHECK(dirty && dirty->has_value() &&
+              (**dirty).find("0x9010") != std::string::npos);
+        CHECK(db2.canUndo());
+        CHECK(db2.undo());  // reverts the last auto-wrapped edit op
+    }
+    CHECK(db2.close());
+}
+
 }  // namespace
 
 int runDbTests() {
@@ -472,5 +674,6 @@ int runDbTests() {
     testImportExportImage();
     testUndoImportImage();
     testImportProject();
+    testInteractiveEdits();
     return failures;
 }

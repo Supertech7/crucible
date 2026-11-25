@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -595,6 +596,195 @@ void applyPatchesToSegment(std::vector<uint8_t>& buf, Addr vaddr,
         if (srcOff + n <= p.bytes.size())
             std::memcpy(buf.data() + dstOff, p.bytes.data() + srcOff, n);
     }
+}
+
+// ==================== interactive-edit helpers ====================
+// Item-interval surgery for the analyst edit ops (makeCode/makeData/
+// undefine). Mirrors the claimRange/ensureUnexploredCoverage partitioning
+// used by the analyzer (src/disasm.cpp, file-local there) but with
+// analyst-wins semantics: EVERY overlapping item — Code/Data/String/
+// Unexplored alike — is split into the parts outside the claim, which
+// survive as remainder rows preserving kind/typeId/count.
+
+// Effective covered end of an item row (length==0 reads as one byte,
+// matching itemsInRange's overlap test).
+uint64_t editItemEnd(const Item& it) {
+    return it.addr + (it.length != 0 ? it.length : 1);
+}
+
+std::string editHex(Addr addr) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "0x%llx",
+                  static_cast<unsigned long long>(addr));
+    return buf;
+}
+
+// Fills every gap in [a,b) not covered by an existing item with
+// kItemUnexplored rows (same algorithm as the analyzer's
+// ensureUnexploredCoverage).
+Result<void> fillUnexploredGaps(ReprojDb& db, Addr a, Addr b) {
+    if (b <= a) return Result<void>::success();
+    auto ovsR = db.itemsInRange(a, b);
+    if (!ovsR) return Result<void>::failure(ovsR.error);
+    const std::vector<Item>& ovs = ovsR.value;
+    Addr cur = a;
+    for (size_t guard = 0; guard < 4 * ovs.size() + 8 && cur < b; ++guard) {
+        Addr reach = cur;
+        for (const Item& it : ovs) {
+            if (it.addr <= cur && editItemEnd(it) > cur &&
+                editItemEnd(it) > reach)
+                reach = static_cast<Addr>(editItemEnd(it));
+        }
+        if (reach > cur) {
+            cur = std::min<Addr>(reach, b);
+            continue;
+        }
+        Addr gapEnd = b;
+        for (const Item& it : ovs) {
+            if (it.addr > cur && it.addr < gapEnd) gapEnd = it.addr;
+        }
+        if (gapEnd <= cur) break;
+        Item u;
+        u.addr = cur;
+        u.length = static_cast<uint32_t>(std::min<uint64_t>(
+            gapEnd - cur, 0xffffffffull));
+        u.kind = kItemUnexplored;
+        u.typeId = -1;
+        if (auto p = db.putItem(u); !p) return Result<void>::failure(p.error);
+        cur = gapEnd;
+    }
+    return Result<void>::success();
+}
+
+// Replaces coverage of [start,end) with one item row of `kind`, splitting
+// every overlapped item into its outside-the-claim remainders. See
+// db.hpp for the exact contract (claim wins; Unexplored filler for
+// unanchorable tails).
+Result<void> replaceItemRange(ReprojDb& db, Addr start, Addr end,
+                              uint8_t kind, int32_t typeId,
+                              uint32_t count) {
+    if (end <= start)
+        return Result<void>::failure("empty item range");
+    if (end - start > 0xffffffffull) end = start + 0xffffffffull;
+    const uint32_t len = static_cast<uint32_t>(end - start);
+
+    auto ovsR = db.itemsInRange(start, end);
+    if (!ovsR) return Result<void>::failure(ovsR.error);
+    const std::vector<Item>& ovs = ovsR.value;
+
+    std::vector<Item> lefts;
+    // Right tails all re-anchor at `end`; keep the furthest-reaching one
+    // (first wins ties — itemsInRange is addr-ordered). Overlapping
+    // items past `end` are inherently ambiguous; documented in db.hpp.
+    Addr rightEnd = 0;
+    Item rightProto;
+    bool haveRight = false;
+
+    for (const Item& u : ovs) {
+        const Addr ue = static_cast<Addr>(editItemEnd(u));
+        if (auto d = db.deleteItem(u.addr); !d)
+            return Result<void>::failure(d.error);
+        if (u.addr < start) {
+            Item l;
+            l.addr = u.addr;
+            l.length = static_cast<uint32_t>(std::min<uint64_t>(
+                start - u.addr, 0xffffffffull));
+            l.kind = u.kind;
+            l.typeId = u.typeId;
+            l.count = u.count;
+            lefts.push_back(l);
+        }
+        if (ue > end && (!haveRight || ue > rightEnd)) {
+            rightEnd = ue;
+            rightProto = u;
+            haveRight = true;
+        }
+    }
+
+    // The claim row.
+    Item claim;
+    claim.addr = start;
+    claim.length = len;
+    claim.kind = kind;
+    claim.typeId = typeId;
+    claim.count = count;
+    if (auto p = db.putItem(claim); !p)
+        return Result<void>::failure(p.error);
+
+    // Left remainders keep their original start addresses (freed by the
+    // deletes above — items.addr is unique).
+    for (const Item& lr : lefts) {
+        if (auto p = db.putItem(lr); !p)
+            return Result<void>::failure(p.error);
+    }
+
+    // Right tail: anchor at the first address >= `end` that no surviving
+    // item uses as its start (items.addr is the PK — putItem would
+    // otherwise clobber the occupant). Advancing past an occupant's end
+    // keeps the tail contiguous with the coverage that replaced it;
+    // whatever [end,anchor) the survivors do not cover is refilled with
+    // Unexplored below.
+    if (haveRight) {
+        Addr anchor = end;
+        for (int guard = 0; guard < 128 && anchor < rightEnd; ++guard) {
+            auto occ = db.getItem(anchor);
+            if (!occ) return Result<void>::failure(occ.error);
+            if (!occ->has_value()) break;
+            const Addr oe = static_cast<Addr>(editItemEnd(*occ.value));
+            if (oe <= anchor) {
+                ++anchor;  // defensive: zero-progress occupant
+                continue;
+            }
+            anchor = oe;
+        }
+        if (anchor < rightEnd) {
+            Item r;
+            r.addr = anchor;
+            r.length = static_cast<uint32_t>(std::min<uint64_t>(
+                rightEnd - anchor, 0xffffffffull));
+            r.kind = rightProto.kind;
+            r.typeId = rightProto.typeId;
+            r.count = rightProto.count;
+            if (auto p = db.putItem(r); !p)
+                return Result<void>::failure(p.error);
+        }
+        if (auto f = fillUnexploredGaps(db, end, rightEnd); !f)
+            return Result<void>::failure(f.error);
+    }
+    return Result<void>::success();
+}
+
+// Parses "0x.." hex or decimal into an Addr (mirrors the CLI's
+// parseAddress but at u64 width for db-internal use).
+bool parseDbAddr(const std::string& text, Addr& value) {
+    if (text.empty()) return false;
+    const bool hex = text.size() > 2 && text[0] == '0' &&
+                     (text[1] == 'x' || text[1] == 'X');
+    const char* const first = text.data() + (hex ? 2 : 0);
+    const char* const last = text.data() + text.size();
+    uint64_t parsed = 0;
+    const auto result = std::from_chars(first, last, parsed,
+                                        hex ? 16 : 10);
+    if (result.ec != std::errc() || result.ptr != last) return false;
+    value = parsed;
+    return true;
+}
+
+// Splits a comma-separated "0x.." list (the dirty_functions meta set).
+std::vector<Addr> parseAddrList(const std::string& text) {
+    std::vector<Addr> out;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        const size_t comma = text.find(',', pos);
+        const std::string tok = text.substr(
+            pos, comma == std::string::npos ? std::string::npos
+                                            : comma - pos);
+        Addr a = 0;
+        if (parseDbAddr(tok, a)) out.push_back(a);
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return out;
 }
 
 }  // namespace
@@ -2212,6 +2402,343 @@ Result<bool> ReprojDb::removePatch(uint64_t id) {
         });
         if (!r) return Result<bool>::failure(r.error);
         return Result<bool>::success(true);
+    });
+}
+
+// ==================== interactive edits ============================
+// Analyst edit ops — see db.hpp for contracts. Every op runs inside its
+// own named user transaction (withTx auto-wraps when the caller has not
+// opened one), so each is a single undo step and composes under
+// beginUserTransaction().
+
+Result<void> ReprojDb::makeCode(Addr addr, uint32_t len) {
+    if (len == 0)
+        return Result<void>::failure("makeCode: length must be > 0");
+    if (addr + len < addr)
+        return Result<void>::failure("makeCode: range wraps");
+    return withTx(("make code " + editHex(addr)).c_str(), [&]() -> Result<void> {
+        return replaceItemRange(*this, addr, addr + len, kItemCode, -1, 0);
+    });
+}
+
+Result<void> ReprojDb::makeData(Addr addr, uint32_t len, int32_t typeId,
+                                uint32_t count) {
+    if (len == 0)
+        return Result<void>::failure("makeData: length must be > 0");
+    if (addr + len < addr)
+        return Result<void>::failure("makeData: range wraps");
+    return withTx(("make data " + editHex(addr)).c_str(), [&]() -> Result<void> {
+        return replaceItemRange(*this, addr, addr + len, kItemData,
+                                typeId, count);
+    });
+}
+
+Result<void> ReprojDb::undefine(Addr addr, uint32_t len) {
+    if (len == 0)
+        return Result<void>::failure("undefine: length must be > 0");
+    if (addr + len < addr)
+        return Result<void>::failure("undefine: range wraps");
+    return withTx(("undefine " + editHex(addr)).c_str(), [&]() -> Result<void> {
+        return replaceItemRange(*this, addr, addr + len, kItemUnexplored,
+                                -1, 0);
+    });
+}
+
+Result<void> ReprojDb::createFunction(Addr addr) {
+    return withTx(("create function " + editHex(addr)).c_str(), [&]() -> Result<void> {
+        auto fn = getFunction(addr);
+        if (!fn) return Result<void>::failure(fn.error);
+        auto syms = symbolsAt(addr);
+        if (!syms) return Result<void>::failure(syms.error);
+
+        // Name: existing function row wins, then the strongest symbol,
+        // then a synthesized sub_<hex>.
+        std::string name;
+        if (fn->has_value()) name = fn->value().name;
+        if (name.empty() && !syms->empty()) name = (*syms)[0].name;
+        if (name.empty()) name = "sub_" + editHex(addr).substr(2);
+
+        if (!fn->has_value()) {
+            FunctionRow row;
+            row.addr = addr;
+            row.name = name;
+            row.end = 0;  // unanalyzed placeholder (see functionAnalyzed)
+            if (auto u = upsertFunction(row); !u) return u;
+        }
+
+        // Ensure a User-priority Function symbol carries the name,
+        // preserving the strongest existing row's metadata when present.
+        Symbol s;
+        s.addr = addr;
+        s.name = name;
+        s.kind = SymbolKind::Function;
+        s.priority = SymbolPriority::User;
+        s.src = kSymSrcSymbols;
+        if (!syms->empty()) {
+            s.demangled = (*syms)[0].demangled;
+            s.size = (*syms)[0].size;
+            s.src = (*syms)[0].src;
+            s.ord = (*syms)[0].ord;
+        }
+        return upsertSymbol(s);
+    });
+}
+
+Result<void> ReprojDb::setFunctionEnd(Addr addr, Addr end) {
+    if (end <= addr)
+        return Result<void>::failure("setFunctionEnd: end must exceed addr");
+    return withTx(("set function end " + editHex(addr)).c_str(),
+                  [&]() -> Result<void> {
+        auto fn = getFunction(addr);
+        if (!fn) return Result<void>::failure(fn.error);
+        if (!fn->has_value())
+            return Result<void>::failure(
+                "setFunctionEnd: no function at " + editHex(addr));
+        fn->value().end = end;
+        if (auto u = upsertFunction(fn->value()); !u) return u;
+        // Keep a Code item anchored at the entry sized to the extent.
+        auto it = getItem(addr);
+        if (!it) return Result<void>::failure(it.error);
+        if (it->has_value() && it->value().kind == kItemCode) {
+            Item resized = it->value();
+            resized.length = static_cast<uint32_t>(
+                std::min<uint64_t>(end - addr, 0xffffffffull));
+            return putItem(resized);
+        }
+        return Result<void>::success();
+    });
+}
+
+Result<void> ReprojDb::renameSymbol(Addr addr, const std::string& name) {
+    if (name.empty())
+        return Result<void>::failure("renameSymbol: empty name");
+    return withTx(("rename " + editHex(addr)).c_str(), [&]() -> Result<void> {
+        auto rowsR = symbolsAt(addr);
+        if (!rowsR) return Result<void>::failure(rowsR.error);
+        const std::vector<Symbol>& rows = *rowsR;
+        if (!rows.empty() && rows[0].name == name) {
+            // Already the effective name — just make sure it is User.
+            if (rows[0].priority == SymbolPriority::User)
+                return Result<void>::success();
+            Symbol s = rows[0];
+            s.priority = SymbolPriority::User;
+            return upsertSymbol(s);
+        }
+        Symbol s;
+        if (rows.empty()) {
+            s.addr = addr;
+            s.name = name;
+            auto fn = getFunction(addr);
+            if (!fn) return Result<void>::failure(fn.error);
+            s.kind = fn->has_value() ? SymbolKind::Function
+                                     : SymbolKind::Label;
+            s.priority = SymbolPriority::User;
+            s.src = kSymSrcSymbols;
+        } else {
+            // Demote-and-replace: drop the current effective row and
+            // upsert `name` at User priority, preserving its metadata.
+            // (A weaker row already named `name` is upgraded in place by
+            // upsertSymbol's priority rule.)
+            s = rows[0];
+            if (auto d = deleteSymbol(s.id); !d)
+                return Result<void>::failure(d.error);
+            s.name = name;
+            s.priority = SymbolPriority::User;
+        }
+        return upsertSymbol(s);
+    });
+}
+
+Result<void> ReprojDb::renameFunction(Addr addr,
+                                      const std::string& name) {
+    return withTx(("rename function " + editHex(addr)).c_str(),
+                  [&]() -> Result<void> {
+        if (auto r = renameSymbol(addr, name); !r) return r;
+        auto fn = getFunction(addr);
+        if (!fn) return Result<void>::failure(fn.error);
+        if (fn->has_value() && fn->value().name != name) {
+            fn->value().name = name;
+            return upsertFunction(fn->value());
+        }
+        return Result<void>::success();
+    });
+}
+
+Result<Addr> ReprojDb::retype(const std::string& target,
+                              const std::string& sig) {
+    if (sig.empty())
+        return Result<Addr>::failure("retype: empty signature");
+    return withTx(("retype " + target).c_str(), [&]() -> Result<Addr> {
+        // Resolve target: address first, then symbol/function name.
+        Addr t = 0;
+        bool resolved = parseDbAddr(target, t);
+        if (!resolved) {
+            auto syms = symbols();
+            if (!syms) return Result<Addr>::failure(syms.error);
+            for (const Symbol& s : *syms) {
+                if (s.name == target) { t = s.addr; resolved = true; break; }
+            }
+            if (!resolved) {
+                auto fns = functions();
+                if (!fns) return Result<Addr>::failure(fns.error);
+                for (const FunctionRow& f : *fns) {
+                    if (f.name == target) { t = f.addr; resolved = true; break; }
+                }
+            }
+        }
+        if (!resolved)
+            return Result<Addr>::failure(
+                "retype: cannot resolve '" + target + "'");
+
+        // Containing function of an address (entry when end==0 rows are
+        // excluded by the endAddr>?1 predicate).
+        auto containingFn = [&](Addr a, Addr& out) -> Result<bool> {
+            auto st = prepare(
+                "SELECT addr FROM functions WHERE addr<=?1 AND "
+                "endAddr>?1 ORDER BY addr DESC LIMIT 1");
+            if (!st) return Result<bool>::failure(st.error);
+            if (auto b = bindInt(st->s, 1, static_cast<int64_t>(a)); !b)
+                return Result<bool>::failure(b.error);
+            auto r = stepRow(st->s, db_);
+            if (!r) return Result<bool>::failure(r.error);
+            if (!*r) return Result<bool>::success(false);
+            out = static_cast<Addr>(colInt(st->s, 0));
+            return Result<bool>::success(true);
+        };
+
+        Addr fnAddr = t;
+        Addr fnEnd = 0;
+        {
+            auto st = prepare(
+                "SELECT addr,endAddr FROM functions WHERE addr<=?1 AND "
+                "endAddr>?1 ORDER BY addr DESC LIMIT 1");
+            if (!st) return Result<Addr>::failure(st.error);
+            if (auto b = bindInt(st->s, 1, static_cast<int64_t>(t)); !b)
+                return Result<Addr>::failure(b.error);
+            auto r = stepRow(st->s, db_);
+            if (!r) return Result<Addr>::failure(r.error);
+            if (*r) {
+                fnAddr = static_cast<Addr>(colInt(st->s, 0));
+                fnEnd = static_cast<Addr>(colInt(st->s, 1));
+            }
+        }
+
+        // Dependency set: the function itself + callers (xrefs whose `to`
+        // is the entry) + callees (xrefs originating inside the extent,
+        // resolved to their containing function). Only real function
+        // rows are marked — raw xref endpoints that belong to no known
+        // function are skipped so analyze() never seeds mid-function.
+        std::set<Addr> dirty;
+        dirty.insert(fnAddr);
+        {
+            auto st = prepare(
+                "SELECT from_addr FROM xrefs WHERE to_addr=?1");
+            if (!st) return Result<Addr>::failure(st.error);
+            if (auto b = bindInt(st->s, 1,
+                                 static_cast<int64_t>(fnAddr)); !b)
+                return Result<Addr>::failure(b.error);
+            while (true) {
+                auto r = stepRow(st->s, db_);
+                if (!r) return Result<Addr>::failure(r.error);
+                if (!*r) break;
+                Addr owner = 0;
+                auto cf = containingFn(static_cast<Addr>(colInt(st->s, 0)),
+                                       owner);
+                if (!cf) return Result<Addr>::failure(cf.error);
+                if (*cf) dirty.insert(owner);
+            }
+        }
+        if (fnEnd > fnAddr) {
+            auto st = prepare(
+                "SELECT to_addr FROM xrefs WHERE from_addr>=?1 AND "
+                "from_addr<?2");
+            if (!st) return Result<Addr>::failure(st.error);
+            if (auto b = bindInt(st->s, 1,
+                                 static_cast<int64_t>(fnAddr)); !b)
+                return Result<Addr>::failure(b.error);
+            if (auto b = bindInt(st->s, 2,
+                                 static_cast<int64_t>(fnEnd)); !b)
+                return Result<Addr>::failure(b.error);
+            while (true) {
+                auto r = stepRow(st->s, db_);
+                if (!r) return Result<Addr>::failure(r.error);
+                if (!*r) break;
+                Addr owner = 0;
+                auto cf = containingFn(static_cast<Addr>(colInt(st->s, 0)),
+                                       owner);
+                if (!cf) return Result<Addr>::failure(cf.error);
+                if (*cf) dirty.insert(owner);
+            }
+        }
+
+        // Persist the signature as an opaque types blob; the meta key
+        // records which types.id belongs to this function.
+        const std::vector<uint8_t> blob(sig.begin(), sig.end());
+        auto tid = addType(blob, "retype@" + editHex(fnAddr));
+        if (!tid) return Result<Addr>::failure(tid.error);
+        if (auto m = setMeta("fn_type_" + editHex(fnAddr),
+                             std::to_string(*tid));
+            !m) return Result<Addr>::failure(m.error);
+
+        // Merge into the persisted dirty set (consumed by the next
+        // Analyzer::analyze — see disasm.cpp).
+        std::set<Addr> all;
+        {
+            auto cur = getMeta("dirty_functions");
+            if (!cur) return Result<Addr>::failure(cur.error);
+            if (cur->has_value()) {
+                for (Addr a : parseAddrList(**cur)) all.insert(a);
+            }
+        }
+        all.insert(dirty.begin(), dirty.end());
+        std::string joined;
+        for (Addr a : all) {
+            if (!joined.empty()) joined += ',';
+            joined += editHex(a);
+        }
+        if (auto m = setMeta("dirty_functions", joined); !m)
+            return Result<Addr>::failure(m.error);
+        return Result<Addr>::success(fnAddr);
+    });
+}
+
+Result<uint64_t> ReprojDb::setComment(Addr addr, uint8_t kind,
+                                      const std::string& text) {
+    return withTx(("set comment " + editHex(addr)).c_str(), [&]() -> Result<uint64_t> {
+        auto rows = commentsAt(addr);
+        if (!rows) return Result<uint64_t>::failure(rows.error);
+        for (const Comment& c : *rows) {
+            if (c.kind == kind) {
+                if (auto r = setCommentText(c.id, text); !r)
+                    return Result<uint64_t>::failure(r.error);
+                return Result<uint64_t>::success(c.id);
+            }
+        }
+        return addComment(addr, kind, text);
+    });
+}
+
+Result<bool> ReprojDb::deleteCommentAt(Addr addr,
+                                       std::optional<uint8_t> kind) {
+    return withTx(("delete comment " + editHex(addr)).c_str(),
+                  [&]() -> Result<bool> {
+        auto rows = commentsAt(addr);
+        if (!rows) return Result<bool>::failure(rows.error);
+        bool removed = false;
+        for (const Comment& c : *rows) {
+            if (kind.has_value() && c.kind != *kind) continue;
+            if (auto d = deleteComment(c.id); !d)
+                return Result<bool>::failure(d.error);
+            removed = true;
+        }
+        return Result<bool>::success(removed);
+    });
+}
+
+Result<void> ReprojDb::addManualXref(Addr from, Addr to, uint8_t kind) {
+    return withTx(("add manual xref " + editHex(from) + "->" + editHex(to)).c_str(),
+                  [&]() -> Result<void> {
+        return addXref(from, to, kind);
     });
 }
 

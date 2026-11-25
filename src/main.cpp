@@ -3,6 +3,38 @@
 namespace dc {
 namespace clidetail {
 
+namespace {
+
+// Tokens accepted as --db-comment KIND / --db-comment-del KIND operands
+// (comments.kind values in dc/db.hpp).
+bool isCommentKindTok(const std::string& s) {
+    return s == "pre" || s == "post" || s == "eol" ||
+           s == "repeatable" || s == "function";
+}
+
+// Tokens accepted as --db-xref KIND: the xrefs.kind names plus raw
+// integers 0-6 (validated again at execution time).
+bool isXrefKindTok(const std::string& s) {
+    if (s == "call" || s == "jump" || s == "condjump" ||
+        s == "dataread" || s == "datawrite" || s == "dataoffset" ||
+        s == "tailcall")
+        return true;
+    if (s.empty()) return false;
+    for (char c : s)
+        if (c < '0' || c > '9') return false;
+    return true;
+}
+
+// Nonempty all-decimal token (for optional LEN/TYPEID/N operands).
+bool isUintTok(const std::string& s) {
+    if (s.empty() || s[0] == '-') return false;
+    for (char c : s)
+        if (c < '0' || c > '9') return false;
+    return true;
+}
+
+}  // namespace
+
 void usage() {
     std::cout << "usage: riscv-decomp <elf32-riscv> [options]\n"
                  "  --list            list function symbols and exit\n"
@@ -41,6 +73,33 @@ void usage() {
                  "  --reproj-info FILE print a .reproj database's metadata and\n"
                  "                    per-table row counts and exit (no ELF\n"
                  "                    input needed)\n"
+                 "  --db-<op> FILE ... interactive .reproj edits (no ELF\n"
+                 "                    needed; each op names its own FILE):\n"
+                 "    --db-rename FILE ADDR NAME        rename symbol/function\n"
+                 "    --db-comment FILE ADDR [KIND] TEXT\n"
+                 "                    set comment (KIND: pre|post|eol|\n"
+                 "                    repeatable|function; default eol)\n"
+                 "    --db-comment-del FILE ADDR [KIND]\n"
+                 "                    delete comments at ADDR\n"
+                 "    --db-make-code FILE ADDR LEN     claim a Code item range\n"
+                 "    --db-make-data FILE ADDR LEN [TYPEID]\n"
+                 "                    claim a Data item range\n"
+                 "    --db-undefine FILE ADDR LEN      restore Unexplored\n"
+                 "    --db-new-function FILE ADDR      create a function row\n"
+                 "    --db-function-end FILE ADDR END  set function extent end\n"
+                 "    --db-xref FILE FROM TO [KIND]     add a manual xref\n"
+                 "                    (KIND: call|jump|condjump|dataread|\n"
+                 "                    datawrite|dataoffset|tailcall, or 0-6)\n"
+                 "    --db-type FILE FUNC SIG          store a type signature\n"
+                 "                    and dirty-mark the function's callers/\n"
+                 "                    callees for the next analyze()\n"
+                 "    --db-undo FILE [N] / --db-redo FILE [N]\n"
+                 "                    undo/redo the last N transactions\n"
+                 "                    Consecutive edits in one invocation are\n"
+                 "                    committed as a single undo step. Item\n"
+                 "                    edits are metadata only — run --reproj\n"
+                 "                    again (with the ELF) to refresh\n"
+                 "                    disassembly/xrefs.\n"
                  "  --type FUNC=SIG    override a function signature (repeatable);\n"
                  "                    SIG is [ret][(p0,p1,...)] e.g. uint32_t(uint32_t,int32_t *)\n"
                  "  --transitive      list reachable callees/callers instead of direct edges\n"
@@ -108,6 +167,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     std::string loadPath;
     std::string reprojPath;
     std::string reprojInfoPath;
+    std::vector<DbOp> dbOps;
     bool mcpMode = false;
 
     bool dumpDisasmFlag = false;
@@ -356,6 +416,101 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
                 std::cerr << "error: --reproj-info requires a file path\n";
                 exitCode = 2; return false;
             }
+        } else if (arg == "--db-rename") {
+            if (i + 3 >= argc) {
+                std::cerr << "error: --db-rename requires FILE ADDR NAME\n";
+                exitCode = 2; return false;
+            }
+            dbOps.push_back({DbOpKind::Rename, argv[++i],
+                             {argv[++i], argv[++i]}});
+        } else if (arg == "--db-comment") {
+            if (i + 3 >= argc) {
+                std::cerr << "error: --db-comment requires FILE ADDR TEXT\n";
+                exitCode = 2; return false;
+            }
+            DbOp op{DbOpKind::Comment, argv[++i], {}};
+            op.args.push_back(argv[++i]);  // ADDR
+            // Optional KIND only when a kind word is followed by TEXT;
+            // a lone kind-looking token is the comment text itself.
+            if (i + 2 < argc && isCommentKindTok(argv[i + 1])) {
+                op.args.push_back(argv[++i]);
+            }
+            op.args.push_back(argv[++i]);  // TEXT
+            dbOps.push_back(std::move(op));
+        } else if (arg == "--db-comment-del") {
+            if (i + 2 >= argc) {
+                std::cerr << "error: --db-comment-del requires FILE ADDR\n";
+                exitCode = 2; return false;
+            }
+            DbOp op{DbOpKind::CommentDel, argv[++i], {argv[++i]}};
+            if (i + 1 < argc && isCommentKindTok(argv[i + 1]))
+                op.args.push_back(argv[++i]);
+            dbOps.push_back(std::move(op));
+        } else if (arg == "--db-make-code") {
+            if (i + 3 >= argc) {
+                std::cerr << "error: --db-make-code requires FILE ADDR LEN\n";
+                exitCode = 2; return false;
+            }
+            dbOps.push_back({DbOpKind::MakeCode, argv[++i],
+                             {argv[++i], argv[++i]}});
+        } else if (arg == "--db-make-data") {
+            if (i + 3 >= argc) {
+                std::cerr << "error: --db-make-data requires FILE ADDR LEN\n";
+                exitCode = 2; return false;
+            }
+            DbOp op{DbOpKind::MakeData, argv[++i],
+                    {argv[++i], argv[++i]}};
+            if (i + 1 < argc && isUintTok(argv[i + 1]))
+                op.args.push_back(argv[++i]);  // optional TYPEID
+            dbOps.push_back(std::move(op));
+        } else if (arg == "--db-undefine") {
+            if (i + 3 >= argc) {
+                std::cerr << "error: --db-undefine requires FILE ADDR LEN\n";
+                exitCode = 2; return false;
+            }
+            dbOps.push_back({DbOpKind::Undefine, argv[++i],
+                             {argv[++i], argv[++i]}});
+        } else if (arg == "--db-new-function") {
+            if (i + 2 >= argc) {
+                std::cerr << "error: --db-new-function requires FILE ADDR\n";
+                exitCode = 2; return false;
+            }
+            dbOps.push_back({DbOpKind::NewFunction, argv[++i], {argv[++i]}});
+        } else if (arg == "--db-function-end") {
+            if (i + 3 >= argc) {
+                std::cerr << "error: --db-function-end requires FILE ADDR END\n";
+                exitCode = 2; return false;
+            }
+            dbOps.push_back({DbOpKind::FunctionEnd, argv[++i],
+                             {argv[++i], argv[++i]}});
+        } else if (arg == "--db-xref") {
+            if (i + 3 >= argc) {
+                std::cerr << "error: --db-xref requires FILE FROM TO\n";
+                exitCode = 2; return false;
+            }
+            DbOp op{DbOpKind::Xref, argv[++i],
+                    {argv[++i], argv[++i]}};
+            if (i + 1 < argc && isXrefKindTok(argv[i + 1]))
+                op.args.push_back(argv[++i]);  // optional KIND
+            dbOps.push_back(std::move(op));
+        } else if (arg == "--db-type") {
+            if (i + 3 >= argc) {
+                std::cerr << "error: --db-type requires FILE FUNC SIG\n";
+                exitCode = 2; return false;
+            }
+            dbOps.push_back({DbOpKind::Type, argv[++i],
+                             {argv[++i], argv[++i]}});
+        } else if (arg == "--db-undo" || arg == "--db-redo") {
+            const bool isUndo = arg == "--db-undo";
+            if (i + 1 >= argc) {
+                std::cerr << "error: " << arg << " requires a file path\n";
+                exitCode = 2; return false;
+            }
+            DbOp op{isUndo ? DbOpKind::Undo : DbOpKind::Redo,
+                    argv[++i], {}};
+            if (i + 1 < argc && isUintTok(argv[i + 1]))
+                op.args.push_back(argv[++i]);  // optional N
+            dbOps.push_back(std::move(op));
         } else if (arg == "--mcp") {
             mcpMode = true;
         } else if (arg == "--output") {
@@ -451,6 +606,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.loadPath = loadPath;
     opt.reprojPath = reprojPath;
     opt.reprojInfoPath = reprojInfoPath;
+    opt.dbOps = std::move(dbOps);
     opt.mcpMode = mcpMode;
     return true;
 }

@@ -1392,6 +1392,19 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
         return runReprojInfo(opt.reprojInfoPath);
     }
 
+    // --db-* interactive edits are likewise standalone: each op carries
+    // its own .reproj FILE operand and no disassembly context is needed
+    // (item edits are metadata; the next --reproj/analyze refreshes
+    // code). An ELF positional alongside them is a usage error.
+    if (!opt.dbOps.empty()) {
+        if (!opt.path.empty()) {
+            std::cerr << "error: --db-* edit flags do not take an ELF "
+                         "input file\n";
+            return 2;
+        }
+        return runDbEdits(opt);
+    }
+
     if (opt.path.empty()) {
         usage();
         return 2;

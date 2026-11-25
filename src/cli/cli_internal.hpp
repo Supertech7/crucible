@@ -156,6 +156,32 @@ struct QueueEntry {
     int depth;
 };
 
+// One --db-* edit operation. `file` is the .reproj path (each op is
+// self-contained like --reproj-info); `args` holds the remaining raw
+// operand strings in flag order (addresses/numbers still unparsed —
+// reproj.cpp validates them so parse errors are runtime errors, not
+// usage errors).
+enum class DbOpKind : uint8_t {
+    Rename,       // --db-rename FILE ADDR NAME
+    Comment,      // --db-comment FILE ADDR [KIND] TEXT
+    CommentDel,   // --db-comment-del FILE ADDR [KIND]
+    MakeCode,     // --db-make-code FILE ADDR LEN
+    MakeData,     // --db-make-data FILE ADDR LEN [TYPEID]
+    Undefine,     // --db-undefine FILE ADDR LEN
+    NewFunction,  // --db-new-function FILE ADDR
+    FunctionEnd,  // --db-function-end FILE ADDR END
+    Xref,         // --db-xref FILE FROM TO [KIND]
+    Type,         // --db-type FILE FUNC SIG
+    Undo,         // --db-undo FILE [N]
+    Redo,         // --db-redo FILE [N]
+};
+
+struct DbOp {
+    DbOpKind kind = DbOpKind::Rename;
+    std::string file;
+    std::vector<std::string> args;
+};
+
 // Parsed command-line options (see parseCliArgs). `jobs`/`maxDepth` are
 // computed by runCliParsed; everything else comes straight from argv.
 struct CliOptions {
@@ -203,6 +229,10 @@ struct CliOptions {
     // --reproj-info FILE: standalone .reproj stats dump (no ELF needed).
     std::string reprojPath;
     std::string reprojInfoPath;
+    // --db-* interactive .reproj edit ops (self-contained: each carries
+    // its own FILE operand, mirroring --reproj-info). Standalone mode —
+    // no ELF input. See reproj.cpp / parseCliArgs.
+    std::vector<DbOp> dbOps;
     bool mcpMode = false;
     unsigned jobs = 0;
     int maxDepth = -1;
@@ -274,6 +304,9 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx);
 // runPipeline once the ELF context exists; runReprojInfo is standalone.
 int runReprojBuild(const CliOptions& opt, PipelineContext& ctx);
 int runReprojInfo(const std::string& path);
+// --db-* interactive edit batch (standalone; no ELF). Returns process
+// exit code.
+int runDbEdits(const CliOptions& opt);
 int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                 const std::chrono::steady_clock::time_point started);
 int runCliParsed(CliOptions& opt, CliSessionCache* cache);
