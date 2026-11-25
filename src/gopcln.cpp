@@ -1,0 +1,663 @@
+// Go pclntab parsing — see include/dc/gopcln.hpp for the format overview
+// and deferred-work notes. Layout details verified against Go runtime
+// (runtime/symtab.go pcHeader/step/pcvalue/funcfile), runtime/runtime2.go
+// (_func), and debug/gosym/pclntab.go (version dispatch, functab sizing,
+// filetab/cutab decoding) for Go 1.16–1.24.
+
+#include "dc/gopcln.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <utility>
+
+namespace dc {
+namespace {
+
+// ---------- bounds-checked little/big-endian reader ----------
+struct Reader {
+    std::span<const uint8_t> d;
+    bool be = false;
+
+    bool u8(size_t off, uint8_t& v) const {
+        if (off >= d.size()) return false;
+        v = d[off];
+        return true;
+    }
+    bool u16(size_t off, uint16_t& v) const {
+        if (off + 2 > d.size()) return false;
+        if (be) {
+            v = static_cast<uint16_t>((d[off] << 8) | d[off + 1]);
+        } else {
+            v = static_cast<uint16_t>(d[off] | (d[off + 1] << 8));
+        }
+        return true;
+    }
+    bool u32(size_t off, uint32_t& v) const {
+        if (off + 4 > d.size()) return false;
+        if (be) {
+            v = (static_cast<uint32_t>(d[off]) << 24) |
+                (static_cast<uint32_t>(d[off + 1]) << 16) |
+                (static_cast<uint32_t>(d[off + 2]) << 8) | d[off + 3];
+        } else {
+            v = static_cast<uint32_t>(d[off]) |
+                (static_cast<uint32_t>(d[off + 1]) << 8) |
+                (static_cast<uint32_t>(d[off + 2]) << 16) |
+                (static_cast<uint32_t>(d[off + 3]) << 24);
+        }
+        return true;
+    }
+    bool u64(size_t off, uint64_t& v) const {
+        if (off + 8 > d.size()) return false;
+        v = 0;
+        if (be) {
+            for (int i = 0; i < 8; ++i) v = (v << 8) | d[off + i];
+        } else {
+            for (int i = 7; i >= 0; --i) v = (v << 8) | d[off + i];
+        }
+        return true;
+    }
+    // Pointer-sized word at `off` (4 or 8 bytes per ptrSize).
+    bool uptr(size_t off, uint32_t ptrSize, uint64_t& v) const {
+        if (ptrSize == 4) {
+            uint32_t t = 0;
+            if (!u32(off, t)) return false;
+            v = t;
+            return true;
+        }
+        return u64(off, v);
+    }
+};
+
+// pcHeader magics (debug/gosym pclntab.go).
+constexpr uint32_t kMagicGo12 = 0xFFFFFFFB;   // Go 1.2–1.15
+constexpr uint32_t kMagicGo116 = 0xFFFFFFFA;  // Go 1.16–1.17
+constexpr uint32_t kMagicGo118 = 0xFFFFFFF0;  // Go 1.18–1.19
+constexpr uint32_t kMagicGo120 = 0xFFFFFFF1;  // Go 1.20+
+
+// NUL-terminated string at `off` inside `region`; "" when off is out of
+// range or no terminator exists before the region end (hostile input).
+std::string cstr(const std::vector<uint8_t>& region, uint32_t off) {
+    if (off >= region.size()) return {};
+    const uint8_t* p = region.data() + off;
+    const uint8_t* e = region.data() + region.size();
+    const void* nul = std::memchr(p, 0, static_cast<size_t>(e - p));
+    if (!nul) return {};
+    return std::string(reinterpret_cast<const char*>(p),
+                       static_cast<const char*>(nul));
+}
+std::string cstrSpan(std::span<const uint8_t> region, uint32_t off) {
+    if (off >= region.size()) return {};
+    const uint8_t* p = region.data() + off;
+    const uint8_t* e = region.data() + region.size();
+    const void* nul = std::memchr(p, 0, static_cast<size_t>(e - p));
+    if (!nul) return {};
+    return std::string(reinterpret_cast<const char*>(p),
+                       static_cast<const char*>(nul));
+}
+
+// Unsigned LEB128 varint, max 5 bytes (u32 payload) — mirrors runtime
+// readvarint but bounded so hostile input cannot run away.
+bool readVarint(const uint8_t*& p, const uint8_t* end, uint32_t& out) {
+    uint32_t v = 0;
+    int shift = 0;
+    for (int i = 0; i < 5; ++i) {
+        if (p >= end) return false;
+        uint8_t b = *p++;
+        v |= static_cast<uint32_t>(b & 0x7F) << shift;
+        if ((b & 0x80) == 0) {
+            out = v;
+            return true;
+        }
+        shift += 7;
+    }
+    return false;
+}
+
+// One pcvalue-table step (runtime/symtab.go step()): reads a zigzag
+// value delta and a PC delta (scaled by quantum). Returns false at the
+// table terminator or on truncation — callers treat both as "no more".
+bool pcStep(const uint8_t*& p, const uint8_t* end, uint64_t& pc,
+            int32_t& val, uint32_t quantum, bool first) {
+    uint32_t uvdelta = 0;
+    if (!readVarint(p, end, uvdelta)) return false;
+    if (uvdelta == 0 && !first) return false;
+    int64_t d;
+    if (uvdelta & 1) {
+        d = -static_cast<int64_t>(uvdelta >> 1) - 1;
+    } else {
+        d = static_cast<int64_t>(uvdelta >> 1);
+    }
+    val = static_cast<int32_t>(val + d);
+    uint32_t pcdelta = 0;
+    if (!readVarint(p, end, pcdelta)) return false;
+    pc += static_cast<uint64_t>(pcdelta) * quantum;
+    return true;
+}
+
+std::string lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(
+        static_cast<unsigned char>(c)));
+    return s;
+}
+
+}  // namespace
+
+// ===================== parse(span) =====================
+
+Result<GoPclnTab> GoPclnTab::parse(
+    std::span<const uint8_t> data,
+    std::optional<uint64_t> textStartOverride) {
+    if (data.size() < 16) {
+        return Result<GoPclnTab>::failure("pclntab: shorter than header");
+    }
+    Reader r{data, false};
+    if (data[4] != 0 || data[5] != 0) {
+        return Result<GoPclnTab>::failure("pclntab: bad pad bytes");
+    }
+    uint8_t quantum = data[6];
+    uint8_t ptrSize = data[7];
+    if (quantum != 1 && quantum != 2 && quantum != 4) {
+        return Result<GoPclnTab>::failure("pclntab: bad pc quantum");
+    }
+    if (ptrSize != 4 && ptrSize != 8) {
+        return Result<GoPclnTab>::failure("pclntab: bad pointer size");
+    }
+
+    // Endianness: try little then big (a BE magic read as LE cannot
+    // collide with the LE constants — the constants have three 0xFF
+    // high bytes).
+    uint32_t magicLE = 0, magicBE = 0;
+    {
+        Reader le{data, false}, be{data, true};
+        (void)le.u32(0, magicLE);
+        (void)be.u32(0, magicBE);
+    }
+    GoPclnVersion ver = GoPclnVersion::Unknown;
+    bool be = false;
+    if (magicLE == kMagicGo12) ver = GoPclnVersion::Go12;
+    else if (magicLE == kMagicGo116) ver = GoPclnVersion::Go116;
+    else if (magicLE == kMagicGo118) ver = GoPclnVersion::Go118;
+    else if (magicLE == kMagicGo120) ver = GoPclnVersion::Go120;
+    else if (magicBE == kMagicGo12) { ver = GoPclnVersion::Go12; be = true; }
+    else if (magicBE == kMagicGo116) { ver = GoPclnVersion::Go116; be = true; }
+    else if (magicBE == kMagicGo118) { ver = GoPclnVersion::Go118; be = true; }
+    else if (magicBE == kMagicGo120) { ver = GoPclnVersion::Go120; be = true; }
+    else {
+        return Result<GoPclnTab>::failure("pclntab: unrecognized magic");
+    }
+    r.be = be;
+
+    GoPclnTab t;
+    t.version_ = ver;
+    t.quantum_ = quantum;
+    t.ptrSize_ = ptrSize;
+    t.bigEndian_ = be;
+
+    // ---- header words ----
+    // ver118/120: nfunc,nfiles,textStart,funcnameOff,cuOff,filetabOff,
+    //             pctabOff,pclnOff  (8 pointer-sized words at offset 8)
+    // ver116:     nfunc,nfiles,funcnameOff,cuOff,filetabOff,pctabOff,
+    //             pclnOff            (7 words — no textStart)
+    // ver12:      nfunc pointer-sized word at offset 8, then functab.
+    uint64_t nfunc = 0, nfiles = 0, textStart = 0;
+    uint64_t funcnameOff = 0, cuOff = 0, filetabOff = 0, pctabOff = 0,
+             pclnOff = 0;
+    uint64_t functabOff = 0;   // absolute offset of functab inside data
+    uint32_t fsz = 0;          // functab field size in bytes
+    bool ver12 = (ver == GoPclnVersion::Go12);
+
+    auto word = [&](int idx, uint64_t& out) -> bool {
+        return r.uptr(8 + static_cast<size_t>(idx) * ptrSize, ptrSize, out);
+    };
+
+    if (ver12) {
+        if (!r.uptr(8, ptrSize, nfunc)) {
+            return Result<GoPclnTab>::failure("pclntab: truncated header");
+        }
+        functabOff = 8 + ptrSize;
+        fsz = ptrSize;
+    } else {
+        const int nWords = (ver == GoPclnVersion::Go116) ? 7 : 8;
+        uint64_t w[8] = {};
+        for (int i = 0; i < nWords; ++i) {
+            if (!word(i, w[i])) {
+                return Result<GoPclnTab>::failure("pclntab: truncated header");
+            }
+        }
+        nfunc = w[0];
+        nfiles = w[1];
+        int k = 2;
+        if (ver != GoPclnVersion::Go116) {
+            textStart = w[k++];
+        }
+        funcnameOff = w[k++];
+        cuOff = w[k++];
+        filetabOff = w[k++];
+        pctabOff = w[k++];
+        pclnOff = w[k++];
+        functabOff = pclnOff;
+        fsz = (ver == GoPclnVersion::Go118 ||
+               ver == GoPclnVersion::Go120)
+                  ? 4u
+                  : ptrSize;
+    }
+
+    // ---- sanity bounds ----
+    // Every function costs >= 2*fsz functab bytes plus a minimum-size
+    // _func record inside the pclntable region [functabOff, end). The
+    // 32-bytes-per-function floor is deliberately loose (the real
+    // minimum is ~44) so it only rejects absurd counts.
+    const uint64_t pclnRegion =
+        data.size() > functabOff ? data.size() - functabOff : 0;
+    if (nfunc > 0x100000 ||
+        nfunc * 32 > pclnRegion) {
+        return Result<GoPclnTab>::failure("pclntab: absurd nfunc");
+    }
+    const uint64_t functabBytes =
+        (nfunc * 2 + 1) * static_cast<uint64_t>(fsz);
+    if (functabOff > data.size() || functabBytes > data.size() - functabOff) {
+        return Result<GoPclnTab>::failure("pclntab: functab out of range");
+    }
+
+    if (textStartOverride && *textStartOverride != 0) {
+        textStart = *textStartOverride;
+    }
+    t.textStart_ = textStart;
+    t.nfunc_ = static_cast<uint32_t>(nfunc);
+    t.nfiles_ = static_cast<uint32_t>(nfiles);
+
+    // Region containing funcnametab/cutab/filetab/pctab for ver>=116:
+    // offsets are relative to the pcHeader and emitted in ascending
+    // order; each region ends where the next begins.
+    std::span<const uint8_t> funcnameRegion;
+    if (!ver12) {
+        if (!(funcnameOff <= cuOff && cuOff <= filetabOff &&
+              filetabOff <= pctabOff && pctabOff <= pclnOff &&
+              pclnOff <= data.size())) {
+            return Result<GoPclnTab>::failure(
+                "pclntab: table offsets out of order/range");
+        }
+        funcnameRegion = data.subspan(
+            static_cast<size_t>(funcnameOff),
+            static_cast<size_t>(cuOff - funcnameOff));
+        // Retain the regions needed after parse() returns.
+        t.cutab_.assign(data.begin() + cuOff, data.begin() + filetabOff);
+        t.filetab_.assign(data.begin() + filetabOff,
+                          data.begin() + pctabOff);
+        t.pctab_.assign(data.begin() + pctabOff, data.begin() + pclnOff);
+    } else {
+        // Go <=1.15: every offset indexes the whole pclntab blob.
+        t.blob_.assign(data.begin(), data.end());
+        // functab end marker position -> filetab.
+        uint64_t filetabPos = functabOff + functabBytes;
+        uint32_t fileoff = 0;
+        if (filetabPos + 4 > data.size() ||
+            !r.u32(static_cast<size_t>(filetabPos), fileoff)) {
+            return Result<GoPclnTab>::failure("pclntab: missing filetab");
+        }
+        if (static_cast<uint64_t>(fileoff) + 4 > data.size() ||
+            !r.u32(fileoff, t.nfiletab_)) {
+            return Result<GoPclnTab>::failure("pclntab: bad filetab");
+        }
+        t.filetabOff_ = fileoff;
+        t.nfiles_ = t.nfiletab_;
+        funcnameRegion = data;  // funcnametab offsets are absolute
+    }
+
+    // ---- functab + _func decode ----
+    // nfunc is already bounded by the region size; reserve conservatively.
+    t.funcs_.reserve(static_cast<size_t>(nfunc));
+    uint64_t prevEntry = 0;
+    for (uint64_t i = 0; i < nfunc; ++i) {
+        const size_t fo =
+            static_cast<size_t>(functabOff) + static_cast<size_t>(i) * 2 * fsz;
+        uint64_t entryField = 0, funcoff = 0;
+        if (!r.uptr(fo, fsz, entryField) ||
+            !r.uptr(fo + fsz, fsz, funcoff)) {
+            return Result<GoPclnTab>::failure("pclntab: functab truncated");
+        }
+        Addr entry = 0;
+        if (ver == GoPclnVersion::Go118 || ver == GoPclnVersion::Go120) {
+            entry = static_cast<Addr>(textStart) +
+                    static_cast<Addr>(entryField);
+        } else {
+            entry = static_cast<Addr>(entryField);
+        }
+        if (i != 0 && entry < prevEntry) {
+            return Result<GoPclnTab>::failure(
+                "pclntab: functab entries out of order");
+        }
+        prevEntry = entry;
+
+        // _func location: ver>=116 offsets are relative to the pclntable
+        // region (pclnOff); ver12 offsets are relative to the blob start.
+        const uint64_t funcBase = ver12 ? funcoff : pclnOff + funcoff;
+        if (funcBase > data.size()) {
+            return Result<GoPclnTab>::failure("pclntab: bad funcoff");
+        }
+        const size_t fb = static_cast<size_t>(funcBase);
+
+        GoFuncInfo f;
+        f.entry = entry;
+        f.entryOff = static_cast<uint32_t>(entryField);
+        // nameOff (i32), args (i32), deferreturn, pcsp, pcfile, pcln,
+        // npcdata, cuOffset — all u32 after the entry field whose size
+        // is 4 (ver118/120) or ptrSize (ver116/12).
+        const size_t sz0 = (ver == GoPclnVersion::Go118 ||
+                            ver == GoPclnVersion::Go120)
+                               ? 4
+                               : ptrSize;
+        // Minimum fixed _func size that must be present: through
+        // cuOffset (Go>=1.16) / npcdata (Go12); the funcID/nfuncdata
+        // tail bytes are read best-effort afterwards.
+        const size_t minFunc =
+            (ver == GoPclnVersion::Go120) ? 44
+            : (ver == GoPclnVersion::Go118) ? 40
+            : (ver == GoPclnVersion::Go12) ? sz0 + 7 * 4 + 4
+                                           : sz0 + 8 * 4 + 4;
+        if (fb + minFunc > data.size()) {
+            return Result<GoPclnTab>::failure("pclntab: _func truncated");
+        }
+        auto field = [&](int idx, uint32_t& out) -> bool {
+            // idx 0..7 -> byte offset sz0 + idx*4
+            return r.u32(fb + sz0 + static_cast<size_t>(idx) * 4, out);
+        };
+        uint32_t nameOff = 0, args = 0, deferret = 0, pcsp = 0;
+        if (!field(0, nameOff) || !field(1, args) || !field(2, deferret) ||
+            !field(3, pcsp) || !field(4, f.pcfileOff) ||
+            !field(5, f.pclnOff) || !field(6, f.npcdata)) {
+            return Result<GoPclnTab>::failure("pclntab: _func truncated");
+        }
+        f.nameOff = nameOff;
+        f.argsSize = static_cast<int32_t>(args);
+        f.deferreturn = deferret;
+        f.pcspOff = pcsp;
+        if (ver != GoPclnVersion::Go12) {
+            // cuOffset is a cutab element index (Go >= 1.16).
+            if (!field(7, f.cuOffset)) {
+                return Result<GoPclnTab>::failure("pclntab: _func truncated");
+            }
+        }
+        // funcID/flag/nfuncdata tail.
+        if (ver == GoPclnVersion::Go120) {
+            // startLine i32 @36, funcID @40, flag @41, pad @42, nfuncdata @43
+            uint32_t sl = 0;
+            uint8_t b0 = 0, b1 = 0, b2 = 0;
+            if (fb + 44 <= data.size()) {
+                (void)r.u32(fb + 36, sl);
+                f.startLine = static_cast<int32_t>(sl);
+                (void)r.u8(fb + 40, b0);
+                (void)r.u8(fb + 41, b1);
+                (void)r.u8(fb + 43, b2);
+                f.funcID = b0;
+                f.flag = b1;
+                f.nfuncdata = b2;
+            }
+        } else if (ver == GoPclnVersion::Go118) {
+            // funcID @36, flag @37, pad @38, nfuncdata @39 (no startLine)
+            uint8_t b0 = 0, b1 = 0, b2 = 0;
+            if (fb + 40 <= data.size()) {
+                (void)r.u8(fb + 36, b0);
+                (void)r.u8(fb + 37, b1);
+                (void)r.u8(fb + 39, b2);
+                f.funcID = b0;
+                f.flag = b1;
+                f.nfuncdata = b2;
+            }
+        } else {
+            // ver116/12: after cuOffset (ver116) or npcdata (ver12)
+            // come funcID/pad/nfuncdata; offsets differ, read best-effort.
+            const size_t tail = (ver == GoPclnVersion::Go116)
+                                    ? sz0 + 8 * 4
+                                    : sz0 + 7 * 4;
+            uint8_t b0 = 0;
+            if (fb + tail < data.size() &&
+                r.u8(fb + tail, b0)) {
+                f.funcID = b0;
+            }
+        }
+
+        // Function name: NUL-terminated inside funcnametab.
+        if (static_cast<int32_t>(nameOff) > 0 &&
+            static_cast<uint64_t>(nameOff) < funcnameRegion.size()) {
+            f.name = cstrSpan(funcnameRegion,
+                              static_cast<uint32_t>(nameOff));
+        }
+        // ver12 nameOff is absolute into the whole blob (funcnametab ==
+        // Data); funcnameRegion == data covers that already.
+        t.funcs_.push_back(std::move(f));
+    }
+
+    // End PCs: each function ends where the next begins; the last ends
+    // at the functab terminator entry (pc(nfunc)).
+    for (size_t i = 0; i + 1 < t.funcs_.size(); ++i) {
+        t.funcs_[i].end = t.funcs_[i + 1].entry;
+    }
+    if (!t.funcs_.empty()) {
+        const size_t lastField =
+            static_cast<size_t>(functabOff) +
+            static_cast<size_t>(nfunc) * 2 * fsz;
+        uint64_t endField = 0;
+        if (r.uptr(lastField, fsz, endField)) {
+            Addr end = (ver == GoPclnVersion::Go118 ||
+                        ver == GoPclnVersion::Go120)
+                           ? static_cast<Addr>(textStart) +
+                                 static_cast<Addr>(endField)
+                           : static_cast<Addr>(endField);
+            t.funcs_.back().end = end;
+        }
+    }
+
+    // Source file at each function's entry PC (best-effort; "" when the
+    // function has no usable pcfile table).
+    for (GoFuncInfo& f : t.funcs_) {
+        if (f.pcfileOff == 0) continue;
+        int32_t fileno = t.pcvalue(t.pctabRegion(), f.pcfileOff, f.entry,
+                                   f.entry);
+        if (fileno >= 0) {
+            f.file = t.fileNameForFileIndex(f, fileno);
+        }
+    }
+
+    return Result<GoPclnTab>::success(std::move(t));
+}
+
+// ===================== pcvalue decoding =====================
+
+int32_t GoPclnTab::pcvalue(const std::vector<uint8_t>& tab, uint32_t tabOff,
+                           Addr entryPC, Addr targetPC) const {
+    if (tabOff == 0 || tabOff >= tab.size() || tab.empty()) return -1;
+    const uint8_t* p = tab.data() + tabOff;
+    const uint8_t* end = tab.data() + tab.size();
+    int32_t val = -1;
+    uint64_t pc = entryPC;
+    for (;;) {
+        if (!pcStep(p, end, pc, val, quantum_, pc == entryPC)) break;
+        if (targetPC < pc) return val;
+    }
+    return -1;
+}
+
+std::string GoPclnTab::fileNameForFileIndex(const GoFuncInfo& f,
+                                            int32_t fileno) const {
+    if (fileno < 0) return {};
+    if (version_ == GoPclnVersion::Go12) {
+        // filetab: u32 count at filetabOff_, then u32 offsets into blob_.
+        if (fileno == 0 || static_cast<uint32_t>(fileno) >= nfiletab_ ||
+            blob_.empty()) {
+            return {};
+        }
+        const uint64_t pos =
+            static_cast<uint64_t>(filetabOff_) +
+            static_cast<uint64_t>(fileno) * 4;
+        if (pos + 4 > blob_.size()) return {};
+        uint32_t strOff = 0;
+        Reader r{std::span<const uint8_t>(blob_), bigEndian_};
+        if (!r.u32(static_cast<size_t>(pos), strOff)) return {};
+        return cstr(blob_, strOff);
+    }
+    // Go >= 1.16: cutab[cuOffset + fileno] -> byte offset into filetab.
+    if (f.cuOffset == 0xFFFFFFFFu) return {};
+    const uint64_t idx =
+        static_cast<uint64_t>(f.cuOffset) + static_cast<uint64_t>(fileno);
+    if (idx > (cutab_.size() / 4)) return {};
+    const size_t pos = static_cast<size_t>(idx) * 4;
+    uint32_t fileoff = 0;
+    Reader r{std::span<const uint8_t>(cutab_), bigEndian_};
+    if (!r.u32(pos, fileoff) || fileoff == 0xFFFFFFFFu) return {};
+    return cstr(filetab_, fileoff);
+}
+
+// ===================== queries =====================
+
+const GoFuncInfo* GoPclnTab::functionContaining(Addr pc) const {
+    if (funcs_.empty() || pc < funcs_.front().entry) return nullptr;
+    // Last function with entry <= pc.
+    auto it = std::upper_bound(
+        funcs_.begin(), funcs_.end(), pc,
+        [](Addr v, const GoFuncInfo& f) { return v < f.entry; });
+    if (it == funcs_.begin()) return nullptr;
+    --it;
+    if (pc >= it->entry) return &*it;
+    return nullptr;
+}
+
+const GoFuncInfo* GoPclnTab::functionAt(Addr pc) const {
+    const GoFuncInfo* f = functionContaining(pc);
+    if (!f) return nullptr;
+    // Respect the recorded end when present; fall back to the next
+    // entry otherwise.
+    Addr end = f->end;
+    if (end == 0) {
+        auto it = std::upper_bound(
+            funcs_.begin(), funcs_.end(), pc,
+            [](Addr v, const GoFuncInfo& g) { return v < g.entry; });
+        end = (it == funcs_.end()) ? ~Addr{0} : it->entry;
+    }
+    return (pc >= f->entry && pc < end) ? f : nullptr;
+}
+
+GoLineInfo GoPclnTab::lineForPC(Addr pc) const {
+    GoLineInfo out;
+    const GoFuncInfo* f = functionAt(pc);
+    if (!f) f = functionContaining(pc);
+    if (!f) return out;
+    if (f->pcfileOff == 0 || f->pclnOff == 0) return out;
+    const auto& tab = pctabRegion();
+    int32_t fileno = pcvalue(tab, f->pcfileOff, f->entry, pc);
+    int32_t line = pcvalue(tab, f->pclnOff, f->entry, pc);
+    if (fileno < 0 || line < 0) return out;
+    out.file = fileNameForFileIndex(*f, fileno);
+    out.line = line;
+    out.valid = !out.file.empty() || line > 0;
+    return out;
+}
+
+// ===================== locate + parse(ProgramView) =====================
+
+Result<GoPclnTab> GoPclnTab::parse(const ProgramView& view) {
+    // Candidate spans are subspans of section bytes; parse() copies what
+    // it needs, so temporaries are fine.
+    auto tryParse = [&](std::span<const uint8_t> s,
+                        std::optional<uint64_t> ts) -> Result<GoPclnTab> {
+        if (s.size() < 16) {
+            return Result<GoPclnTab>::failure("pclntab: too small");
+        }
+        return parse(s, ts);
+    };
+
+    const auto& secs = view.sections();
+
+    // 1. Sections named *gopclntab* — the canonical location on ELF
+    //    (.gopclntab) and Mach-O (__gopclntab).
+    for (const ElfSection& sec : secs) {
+        if (lower(sec.name).find("gopclntab") == std::string::npos) {
+            continue;
+        }
+        auto span = view.view(sec.addr, static_cast<size_t>(sec.size));
+        if (!span) continue;
+        auto r = tryParse(*span, std::nullopt);
+        if (r) return r;
+        // The table may not sit at the section start — fall through to
+        // the magic scan below for this section.
+        const uint8_t* p = span->data();
+        const size_t n = span->size();
+        for (size_t i = 0; i + 16 <= n; ++i) {
+            // Cheap header pre-filter before the full parse.
+            if (p[i + 4] != 0 || p[i + 5] != 0) continue;
+            if (p[i + 6] != 1 && p[i + 6] != 2 && p[i + 6] != 4) continue;
+            if (p[i + 7] != 4 && p[i + 7] != 8) continue;
+            auto sub = tryParse(
+                std::span<const uint8_t>(p + i, n - i), std::nullopt);
+            if (sub) return sub;
+        }
+    }
+
+    // 2. runtime.pclntab symbol (present even when the section name is
+    //    unhelpful, e.g. Go PE binaries keep it inside .rdata).
+    auto trySymbol = [&](const ElfSymbol& sym) -> Result<GoPclnTab> {
+        if (sym.name != "runtime.pclntab") {
+            return Result<GoPclnTab>::failure("not pclntab");
+        }
+        for (const ElfSection& sec : secs) {
+            if (sym.value < sec.addr ||
+                sym.value >= sec.addr + sec.size) {
+                continue;
+            }
+            auto span = view.view(sec.addr, static_cast<size_t>(sec.size));
+            if (!span) continue;
+            const uint64_t off = sym.value - sec.addr;
+            if (off >= span->size()) continue;
+            return tryParse(
+                span->subspan(static_cast<size_t>(off)), std::nullopt);
+        }
+        return Result<GoPclnTab>::failure("pclntab symbol unmapped");
+    };
+    for (const ElfSymbol& sym : view.symbols()) {
+        auto r = trySymbol(sym);
+        if (r) return r;
+    }
+    for (const ElfSymbol& sym : view.objects()) {
+        auto r = trySymbol(sym);
+        if (r) return r;
+    }
+
+    // 3. Fallback: magic-scan every section's bytes.
+    for (const ElfSection& sec : secs) {
+        auto span = view.view(sec.addr, static_cast<size_t>(sec.size));
+        if (!span || span->size() < 16) continue;
+        const uint8_t* p = span->data();
+        const size_t n = span->size();
+        for (size_t i = 0; i + 16 <= n; ++i) {
+            if (p[i + 4] != 0 || p[i + 5] != 0) continue;
+            if (p[i + 6] != 1 && p[i + 6] != 2 && p[i + 6] != 4) continue;
+            if (p[i + 7] != 4 && p[i + 7] != 8) continue;
+            uint32_t m = static_cast<uint32_t>(p[i]) |
+                         (static_cast<uint32_t>(p[i + 1]) << 8) |
+                         (static_cast<uint32_t>(p[i + 2]) << 16) |
+                         (static_cast<uint32_t>(p[i + 3]) << 24);
+            if (m != kMagicGo12 && m != kMagicGo116 && m != kMagicGo118 &&
+                m != kMagicGo120) {
+                // Big-endian tables have the magic byte-reversed; check
+                // the reversed form too.
+                uint32_t mb = (static_cast<uint32_t>(p[i]) << 24) |
+                              (static_cast<uint32_t>(p[i + 1]) << 16) |
+                              (static_cast<uint32_t>(p[i + 2]) << 8) |
+                              static_cast<uint32_t>(p[i + 3]);
+                if (mb != kMagicGo12 && mb != kMagicGo116 &&
+                    mb != kMagicGo118 && mb != kMagicGo120) {
+                    continue;
+                }
+            }
+            auto sub = tryParse(
+                std::span<const uint8_t>(p + i, n - i), std::nullopt);
+            if (sub) return sub;
+        }
+    }
+
+    return Result<GoPclnTab>::failure(
+        "gopcln: no pclntab found in image");
+}
+
+}  // namespace dc

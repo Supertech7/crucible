@@ -55,6 +55,7 @@ add_library(dc
     src/demangle.cpp
     src/typefactory.cpp
     src/cheader.cpp
+    src/gopcln.cpp
 )
 target_include_directories(dc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
@@ -1157,6 +1158,20 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_typefactory_tests>")
 endif()
 add_test(NAME dc_typefactory_tests COMMAND dc_typefactory_tests)
+
+# Go pclntab recovery tests (Phase 3 WS5): synthetic pcHeader/functab/
+# _func/pctab fixtures for Go 1.2-1.24 formats + malformed hardening.
+# Self-contained block appended at EOF to minimize merge friction.
+add_executable(dc_gopcln_tests tests/gopcln_tests.cpp)
+target_link_libraries(dc_gopcln_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_gopcln_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_gopcln_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_gopcln_tests>")
+endif()
+add_test(NAME dc_gopcln_tests COMMAND dc_gopcln_tests)
 
 # C11 header parser tests (Phase 3 WS1): parseCHeader over the C11
 # declaration subset — scalars, tags, typedefs, bitfields, fn ptrs,
