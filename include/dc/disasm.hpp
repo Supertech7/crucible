@@ -99,6 +99,10 @@ struct AnalysisOptions {
     // non-exec sections.
     bool classifyStrings = true;
     bool classifyData = true;
+    // Rust &str string-slice recovery (rust.cpp recoverStringSlices)
+    // folded into String items — only consulted when the image
+    // fingerprints as Rust (cheap gate; non-Rust images pay nothing).
+    bool recoverRustStrings = true;
 
     // Called after each worklist item with (processed, queued). `queued`
     // is the seed count known so far (the queue does not grow during a
@@ -124,6 +128,7 @@ struct AnalysisReport {
     size_t itemsWritten = 0;      // claimRange writes (Code/Data/String)
     size_t xrefsWritten = 0;
     size_t stringItems = 0;
+    size_t rustStrings = 0;   // of stringItems, recovered Rust &str slices
     size_t dataItems = 0;
     // First few buildFunction error strings (capped at 16).
     std::vector<std::string> errors;

@@ -545,5 +545,217 @@ bool isGeneratedSymbolName(const std::string& nm) {
                        [](char c) { return c >= '0' && c <= '9'; });
 }
 
+// ---------------------------------------------------------------------------
+// Language detection / metadata enrichment (Phase 3 WS5 wiring)
+// ---------------------------------------------------------------------------
+// detectLanguage() runs once per pipeline entry and answers "what was this
+// binary written in?" cheaply: a parseable Go pclntab is definitive (it is
+// the compiler's own function table); otherwise the Rust fingerprint
+// decides. The results feed three consumers:
+//   * the `language:` hint line printed by every pipeline entry,
+//   * goPclnFunctions() — pclntab functions become discovered symbols so
+//     stripped Go binaries decompile with real names and extents,
+//   * rustAugmentedView() — recovered &str slices join the string table
+//     so emission/xref code sees Rust strings like ELF string entries.
+
+LanguageInfo detectLanguage(const ProgramView& view) {
+    LanguageInfo li;
+    // Go first: a parseable pclntab is authoritative.
+    if (auto go = GoPclnTab::parse(view); go.ok && go.value.nfunc() != 0) {
+        li.kind = LanguageInfo::Kind::Go;
+        li.tag = "go";
+        li.go = std::move(go.value);
+        li.hint = "language: go (pclntab, " +
+                  std::to_string(li.go->nfunc()) + " funcs)";
+        return li;
+    }
+    li.rust = fingerprintRust(view);
+    if (li.rust.isRust) {
+        li.kind = LanguageInfo::Kind::Rust;
+        li.tag = "rust";
+        li.hint = "language: rust";
+        if (!li.rust.rustcVersion.empty()) {
+            li.hint += " (rustc " + li.rust.rustcVersion;
+            if (!li.rust.channel.empty()) li.hint += " " + li.rust.channel;
+            li.hint += ")";
+        }
+    } else {
+        li.tag = "unknown";
+        li.hint = "language: unknown";
+    }
+    return li;
+}
+
+size_t goPclnFunctions(const GoPclnTab& tab, std::vector<ElfSymbol>& out,
+                       const ProgramView& view) {
+    const auto& secs = view.sections();
+    size_t added = 0;
+    for (const GoFuncInfo& gf : tab.functions()) {
+        if (gf.entry == 0 || gf.name.empty()) continue;
+        ElfSymbol sym;
+        sym.name = gf.name;
+        sym.value = gf.entry;
+        // end is the next functab slot; it can overrun into padding or
+        // be 0 — clamp to the containing section so discovery never
+        // claims bytes outside the function's own section.
+        Addr end = gf.end;
+        if (end <= gf.entry) end = 0;
+        for (size_t i = 0; i < secs.size(); ++i) {
+            const ElfSection& s = secs[i];
+            if (gf.entry >= s.addr && gf.entry - s.addr < s.size) {
+                sym.shndx = static_cast<uint16_t>(i);
+                if (end != 0 &&
+                    !(end > s.addr && end - s.addr <= s.size))
+                    end = s.addr + s.size;
+                break;
+            }
+        }
+        sym.size = end > gf.entry ? end - gf.entry : 0;
+        // STB_GLOBAL|STT_FUNC — same info byte elf.cpp uses for real
+        // function symbols so buildFunction/emission treat these like
+        // any other defined function.
+        sym.info = 0x12;
+        out.push_back(sym);
+        ++added;
+    }
+    return added;
+}
+
+namespace {
+
+// ProgramView decorator that serves a merged string table: the inner
+// view's strings plus recovered Rust &str slices. Everything else
+// delegates unchanged — the decompiler's string machinery (emitProgram's
+// str_<addr> objects, xref comments) consumes strings()/stringAt()
+// through the ProgramView interface, so this is the single injection
+// point for Rust strings on both the ELF and --image pipelines.
+class RustStringView final : public ProgramView {
+public:
+    RustStringView(const ProgramView& inner, std::vector<ElfString> extra)
+        : inner_(inner) {
+        strings_ = inner_.strings();
+        strings_.insert(strings_.end(),
+                        std::make_move_iterator(extra.begin()),
+                        std::make_move_iterator(extra.end()));
+        std::stable_sort(strings_.begin(), strings_.end(),
+                         [](const ElfString& a, const ElfString& b) {
+                             return a.addr < b.addr;
+                         });
+        // Extras never collide with inner strings (rustAugmentedView
+        // skips addrs already covered by stringAt) but dedup defensively.
+        strings_.erase(std::unique(strings_.begin(), strings_.end(),
+                                   [](const ElfString& a,
+                                      const ElfString& b) {
+                                       return a.addr == b.addr;
+                                   }),
+                       strings_.end());
+    }
+
+    std::optional<std::span<const uint8_t>> view(
+        Addr addr, size_t length) const override {
+        return inner_.view(addr, length);
+    }
+    std::optional<uint32_t> readU32(Addr addr) const override {
+        return inner_.readU32(addr);
+    }
+    std::optional<uint16_t> readU16(Addr addr) const override {
+        return inner_.readU16(addr);
+    }
+    bool isExecutableAddress(Addr addr) const override {
+        return inner_.isExecutableAddress(addr);
+    }
+    Addr sectionEnd(Addr addr) const override { return inner_.sectionEnd(addr); }
+    bool isReadOnlyData(Addr addr, size_t length) const override {
+        return inner_.isReadOnlyData(addr, length);
+    }
+    Addr entry() const override { return inner_.entry(); }
+    ArchId arch() const override { return inner_.arch(); }
+    uint64_t fingerprint() const override { return inner_.fingerprint(); }
+    const std::vector<ElfSymbol>& symbols() const override {
+        return inner_.symbols();
+    }
+    std::vector<const ElfSymbol*> functions() const override {
+        return inner_.functions();
+    }
+    const ElfSymbol* functionAt(Addr addr) const override {
+        return inner_.functionAt(addr);
+    }
+    const std::vector<ElfSymbol>& objects() const override {
+        return inner_.objects();
+    }
+    const ElfSymbol* objectAt(Addr addr) const override {
+        return inner_.objectAt(addr);
+    }
+    const std::vector<ElfString>& strings() const override {
+        return strings_;
+    }
+    const ElfString* stringAt(Addr addr) const override {
+        // Same lookup contract as ElfFile::stringAt: exact start, then
+        // interior references resolve to the containing string.
+        const ElfString* best = nullptr;
+        for (const ElfString& s : strings_) {
+            if (s.addr == addr) return &s;
+            if (s.addr < addr &&
+                static_cast<uint64_t>(addr - s.addr) <
+                    static_cast<uint64_t>(s.text.size())) {
+                best = &s;
+            } else if (s.addr > addr) {
+                break;
+            }
+        }
+        return best;
+    }
+    const std::vector<ElfExternal>& externals() const override {
+        return inner_.externals();
+    }
+    const ElfExternal* externAt(Addr addr,
+                                int32_t* addend = nullptr) const override {
+        return inner_.externAt(addr, addend);
+    }
+    const ElfExternal* pltExternAt(Addr addr) const override {
+        return inner_.pltExternAt(addr);
+    }
+    const std::vector<ElfSymbol>& discoveredSymbols() const override {
+        return inner_.discoveredSymbols();
+    }
+    const std::vector<ElfSection>& sections() const override {
+        return inner_.sections();
+    }
+
+private:
+    const ProgramView& inner_;
+    std::vector<ElfString> strings_;
+};
+
+}  // namespace
+
+std::unique_ptr<ProgramView> rustAugmentedView(
+    const ProgramView& view, const RustFingerprint& fp) {
+    if (!fp.isRust) return nullptr;
+    const std::vector<RustStringSlice> slices = recoverStringSlices(view);
+    if (slices.empty()) return nullptr;
+    std::vector<ElfString> extra;
+    for (const RustStringSlice& s : slices) {
+        // recoverStringSlices already caps len at maxLen (512); the
+        // emitter prints strings verbatim so keep only sane sizes.
+        if (s.len == 0 || s.len > 1024) continue;
+        // Skip slices already covered by a discovered string (NUL-
+        // terminated scan or an interior of one).
+        if (view.stringAt(s.addr)) continue;
+        auto bytes = view.view(s.addr, static_cast<size_t>(s.len));
+        if (!bytes || bytes->size() != s.len) continue;
+        // Rust &str data is not NUL-terminated; store the raw text.
+        // The emitter's string comments handle embedded content the
+        // same way as ELF strings (UTF-8 passes through).
+        ElfString es;
+        es.addr = s.addr;
+        es.text.assign(reinterpret_cast<const char*>(bytes->data()),
+                       bytes->size());
+        extra.push_back(std::move(es));
+    }
+    if (extra.empty()) return nullptr;
+    return std::make_unique<RustStringView>(view, std::move(extra));
+}
+
 }  // namespace clidetail
 }  // namespace dc

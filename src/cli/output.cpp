@@ -134,7 +134,7 @@ void printList(const std::vector<const dc::ElfSymbol*>& functions) {
 }
 
 void printStats(const std::vector<dc::Function>& built, int failures,
-                double elapsedMs) {
+                double elapsedMs, const std::string& languageTag) {
     size_t blocks = 0;
     size_t statements = 0;
     size_t calls = 0;
@@ -177,6 +177,7 @@ void printStats(const std::vector<dc::Function>& built, int failures,
               << " syscalls=" << syscalls
               << " bytes=" << bytes
               << " failures=" << failures
+              << " language=" << (languageTag.empty() ? "unknown" : languageTag)
               << " elapsed_ms=" << std::fixed << std::setprecision(1) << elapsedMs
               << "\n";
 }

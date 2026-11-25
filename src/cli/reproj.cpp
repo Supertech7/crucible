@@ -520,6 +520,12 @@ int reprojBuildCore(const CliOptions& opt, const dc::BinaryImage& img,
     }
     dc::ReprojDb db = std::move(opened.value);
 
+    // Language hint (Go pclntab / Rust fingerprint) — surfaced in the
+    // reproj report so the db's provenance is visible. Also enables
+    // Rust string-slice recovery inside the Analyzer below.
+    const LanguageInfo lang = detectLanguage(view);
+    std::cout << "reproj: " << lang.hint << "\n";
+
     bool skipImport = false;
     bool skipAnalysis = false;
     if (existed) {
@@ -629,6 +635,7 @@ int reprojBuildCore(const CliOptions& opt, const dc::BinaryImage& img,
                   << " items=" << rep->itemsWritten
                   << " xrefs=" << rep->xrefsWritten
                   << " strings=" << rep->stringItems
+                  << " rust_strings=" << rep->rustStrings
                   << " data_items=" << rep->dataItems << "\n";
         for (const std::string& e : rep->errors) {
             std::cerr << "  warning: analysis: " << e << "\n";

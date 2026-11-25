@@ -1263,3 +1263,24 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_badedge_tests>")
 endif()
 add_test(NAME dc_badedge_tests COMMAND dc_badedge_tests)
+
+# Language-detection / metadata-enrichment pipeline tests (Phase 3 WS5
+# wiring): dc::clidetail::detectLanguage() Go-vs-Rust-vs-unknown
+# precedence, the pclntab -> discovered-symbol conversion
+# (goPclnFunctions), and the Rust-augmented string view
+# (rustAugmentedView). Compiles the clidetail sources under test
+# (heuristics.cpp + its callgraph.cpp/output.cpp helper deps) directly
+# into the test exe. Self-contained block appended at EOF.
+add_executable(dc_lang_tests tests/lang_tests.cpp
+    src/cli/heuristics.cpp src/cli/callgraph.cpp src/cli/output.cpp)
+target_include_directories(dc_lang_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/cli)
+target_link_libraries(dc_lang_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_lang_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_lang_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_lang_tests>")
+endif()
+add_test(NAME dc_lang_tests COMMAND dc_lang_tests)

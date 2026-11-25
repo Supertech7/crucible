@@ -358,8 +358,19 @@ int runImagePipeline(const CliOptions& opt,
 
     ImageProgramView view(img);
 
-    // ---- function list: defined symbols, else traversal discovery,
-    // else the bare entry point (same fallback chain as buildContext). ----
+    // Language detection (Go pclntab / Rust fingerprint — see
+    // heuristics.cpp). One stderr line per invocation; the Rust result
+    // also feeds string-slice recovery below.
+    LanguageInfo lang = detectLanguage(view);
+    std::unique_ptr<ProgramView> rustView;
+    if (lang.kind == LanguageInfo::Kind::Rust) {
+        rustView = rustAugmentedView(view, lang.rust);
+    }
+    const ProgramView& stringView = rustView ? *rustView : view;
+
+    // ---- function list: defined symbols, else Go pclntab / traversal
+    // discovery, else the bare entry point (same fallback chain as
+    // buildContext). ----
     std::vector<const ElfSymbol*> functions;
     {
         auto ptrs = view.functions();
@@ -368,8 +379,16 @@ int runImagePipeline(const CliOptions& opt,
     std::vector<ElfSymbol> discovered;  // storage for stripped images
     ElfSymbol fallback;
     if (functions.empty()) {
-        if (auto disc = discoverFunctions(view); disc) {
-            discovered = std::move(disc.value);
+        // Go pclntab first (authoritative names + extents for stripped
+        // Go images); traversal discovery is the fallback — same
+        // precedence as buildContext.
+        if (lang.go) {
+            goPclnFunctions(*lang.go, discovered, view);
+        }
+        if (discovered.empty()) {
+            if (auto disc = discoverFunctions(view); disc) {
+                discovered = std::move(disc.value);
+            }
         }
         for (const auto& sym : discovered) functions.push_back(&sym);
         if (functions.empty()) {
@@ -437,7 +456,7 @@ int runImagePipeline(const CliOptions& opt,
         return 0;
     }
     if (opt.listStrings) {
-        for (const auto& str : view.strings()) {
+        for (const auto& str : stringView.strings()) {
             std::cout << "0x" << std::hex << str.addr << std::dec << "  \"";
             for (const char ch : str.text) {
                 switch (ch) {
@@ -658,7 +677,7 @@ int runImagePipeline(const CliOptions& opt,
     }
 
     const dc::EmitDocument outputDoc = dc::emitProgram(
-        built, view, structure,
+        built, stringView, structure,
         typeOverrides.empty() ? nullptr : &typeOverrides,
         nullptr, nullptr, nullptr, nullptr, nullptr,
         preFoldAccesses.empty() ? nullptr : &preFoldAccesses, arch, nullptr);
@@ -666,7 +685,7 @@ int runImagePipeline(const CliOptions& opt,
     if (stats) {
         const double elapsedMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - started).count();
-        printStats(built, failures, elapsedMs);
+        printStats(built, failures, elapsedMs, lang.tag);
     }
     if (outputPath.empty()) {
         std::cout << output;
@@ -682,6 +701,9 @@ int runImagePipeline(const CliOptions& opt,
             return 1;
         }
     }
+    // Language hint last, on stderr — same ordering rationale as
+    // runPipeline (stdout stays pure C; MCP capture stays identical).
+    std::cerr << lang.hint << "\n";
     return failures == 0 ? 0 : 1;
 }
 

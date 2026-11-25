@@ -2,6 +2,7 @@
 
 #include "dc/cfg.hpp"
 #include "dc/passes.hpp"
+#include "dc/rust.hpp"
 
 #include <algorithm>
 #include <condition_variable>
@@ -842,6 +843,33 @@ Result<AnalysisReport> Analyzer::analyze(const ProgramView& elf, ReprojDb& db,
             auto c = claimRange(db, str.addr, end, kItemString);
             if (!c) return finish(false, c.error);
             if (*c) { ++rep.itemsWritten; ++rep.stringItems; }
+        }
+    }
+    // Rust &str slices: fat {ptr,len} pairs recovered by rust.cpp. Runs
+    // after the NUL-terminated string scan (those win) and before data
+    // classification so slice regions are not swallowed as Data. Gated on
+    // the cheap fingerprint so non-Rust images pay nothing.
+    if (opt.classifyStrings && opt.recoverRustStrings &&
+        fingerprintRust(elf).isRust) {
+        size_t i = 0;
+        for (const RustStringSlice& s : recoverStringSlices(elf)) {
+            if ((++i & 0x3f) == 0 && shouldCancel()) return cancelledRun();
+            // Skip slices already covered by a String item (the
+            // NUL-terminated scan above or an analyst claim) — items
+            // are interval-keyed and a second overlapping claim would
+            // split coverage confusingly.
+            auto cov = db.itemsInRange(s.addr, s.addr + 1);
+            if (!cov) return finish(false, cov.error);
+            bool covered = false;
+            for (const Item& it : cov.value) {
+                if (it.kind == kItemString) { covered = true; break; }
+            }
+            if (covered) continue;
+            // Rust &str data is not NUL-terminated: claim exactly len
+            // bytes (recoverStringSlices caps len at maxLen=512).
+            auto c = claimRange(db, s.addr, s.addr + s.len, kItemString);
+            if (!c) return finish(false, c.error);
+            if (*c) { ++rep.itemsWritten; ++rep.stringItems; ++rep.rustStrings; }
         }
     }
     if (opt.classifyData) {

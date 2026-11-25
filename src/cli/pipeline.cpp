@@ -115,6 +115,11 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx) {
     elf = std::move(elfRes.value);
 
     ctx.functions = elf->functions();
+    // Language detection once per context: a parseable Go pclntab is the
+    // stripped-Go function-discovery source (real names + extents); the
+    // Rust fingerprint feeds the `language:` hint and string recovery in
+    // runPipeline. ELF32 binaries only reach this path.
+    ctx.langInfo = detectLanguage(*elf);
     // discovered: ctx member (aliased above)
     // fallback: ctx member (aliased above)
     if (functions.empty()) {
@@ -122,8 +127,19 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx) {
         // by traversal from the entry point plus a linear sweep of the
         // unclaimed executable bytes. Fall back to the bare entry point only
         // when discovery finds nothing at all.
-        if (auto disc = dc::discoverFunctions(*elf); disc) {
-            discovered = std::move(disc.value);
+        //
+        // Go binaries embed an authoritative function table (pclntab)
+        // with real names and extents — prefer it over traversal
+        // discovery. Its records land in `discovered` so --load/--rename
+        // and the heuristic passes treat pclntab names like any other
+        // discovered symbol (explicit names always win).
+        if (ctx.langInfo.go) {
+            goPclnFunctions(*ctx.langInfo.go, discovered, *elf);
+        }
+        if (discovered.empty()) {
+            if (auto disc = dc::discoverFunctions(*elf); disc) {
+                discovered = std::move(disc.value);
+            }
         }
         if (!discovered.empty()) {
             for (const auto& sym : discovered) {
@@ -403,6 +419,17 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     const std::string& savePath = opt.savePath;
     const unsigned jobs = opt.jobs;
     const int maxDepth = opt.maxDepth;
+
+    // Rust string recovery: when the fingerprint says Rust, fold
+    // recovered &str slices into the view's string table so --list-strings
+    // and the emitter see them through the same ProgramView path as ELF
+    // string-table entries.
+    std::unique_ptr<dc::ProgramView> rustView;
+    if (ctx.langInfo.kind == LanguageInfo::Kind::Rust) {
+        rustView = rustAugmentedView(*elf, ctx.langInfo.rust);
+    }
+    const dc::ProgramView& stringView = rustView ? *rustView : *elf;
+
     if (list) {
         printList(functions);
         return 0;
@@ -451,7 +478,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     }
 
     if (listStrings) {
-        for (const auto& str : elf->strings()) {
+        for (const auto& str : stringView.strings()) {
             std::cout << "0x" << std::hex << str.addr << std::dec << "  \"";
             for (const char ch : str.text) {
                 switch (ch) {
@@ -1341,7 +1368,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     }
 
     const dc::EmitDocument outputDoc = dc::emitProgram(
-        built, *elf, structure, typeOverrides.empty() ? nullptr : &typeOverrides,
+        built, stringView, structure, typeOverrides.empty() ? nullptr : &typeOverrides,
         structOverrides.empty() ? nullptr : &structOverrides,
         regNames.empty() ? nullptr : &regNames,
         frameSlots.empty() ? nullptr : &frameSlots,
@@ -1354,7 +1381,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     if (stats) {
         const double elapsedMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - started).count();
-        printStats(built, failures, elapsedMs);
+        printStats(built, failures, elapsedMs, ctx.langInfo.tag);
     }
     if (outputPath.empty()) {
         std::cout << output;
@@ -1370,6 +1397,11 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             return 1;
         }
     }
+    // Language hint last, on stderr: stdout stays pure C (and --json/
+    // --list output stays machine-readable), while the in-process MCP
+    // capture — which interleaves cout/cerr — still produces byte-identical
+    // text to a spawned CLI run (stdout then stderr).
+    std::cerr << ctx.langInfo.hint << "\n";
     return failures == 0 ? 0 : 1;
 }
 

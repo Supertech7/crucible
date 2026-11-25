@@ -12,12 +12,14 @@
 #include "dc/dwarf.hpp"
 #include "dc/elf.hpp"
 #include "dc/emit.hpp"
+#include "dc/gopcln.hpp"
 #include "dc/interp.hpp"
 #include "dc/ir.hpp"
 #include "dc/mcp.hpp"
 #include "dc/passes.hpp"
 #include "dc/project.hpp"
 #include "dc/riscv.hpp"
+#include "dc/rust.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -157,7 +159,7 @@ std::string dotEscape(const std::string& s);
 
 void printList(const std::vector<const dc::ElfSymbol*>& functions);
 void printStats(const std::vector<dc::Function>& built, int failures,
-                double elapsedMs);
+                double elapsedMs, const std::string& languageTag = "");
 
 // ---------------------------------------------------------------------------
 // Heuristic symbol naming for stripped binaries (heuristics.cpp)
@@ -171,6 +173,42 @@ void applyHeuristicNames(std::vector<const dc::ElfSymbol*>& functions,
 void applyMainDetection(const std::vector<const dc::ElfSymbol*>& functions,
                         std::vector<dc::ElfSymbol>& discovered,
                         dc::ElfFile& elf);
+
+// ---------------------------------------------------------------------------
+// Language detection / metadata enrichment (heuristics.cpp): Go pclntab
+// parsing and Rust fingerprinting, surfaced as a one-line `language:` hint
+// and used to seed function names / recovered string tables.
+// ---------------------------------------------------------------------------
+
+struct LanguageInfo {
+    enum class Kind : uint8_t { Unknown, Go, Rust } kind = Kind::Unknown;
+    std::string hint;   // "language: ..." one-liner for stderr/stdout
+    std::string tag;    // "go" | "rust" | "unknown" — printStats token
+    std::optional<dc::GoPclnTab> go;   // parsed pclntab when kind==Go
+    dc::RustFingerprint rust;          // fingerprint when kind==Rust
+};
+
+// Detect the source language of an image. Go wins when a valid pclntab is
+// found (an authoritative function table); otherwise the Rust fingerprint
+// decides. Cheap enough to run unconditionally on every pipeline entry.
+LanguageInfo detectLanguage(const dc::ProgramView& view);
+
+// Convert decoded pclntab functions into ElfSymbol-shaped discovered-
+// function records (entry=address, size=extent clamped to the containing
+// section, info=STB_GLOBAL|STT_FUNC so buildFunction emits a real
+// prototype). Names are fully qualified (pkg/path.fn); callers sanitize
+// them like every other symbol. Returns the number of records appended.
+size_t goPclnFunctions(const dc::GoPclnTab& tab,
+                       std::vector<dc::ElfSymbol>& out,
+                       const dc::ProgramView& view);
+
+// When `fp` indicates Rust, recover &str slices and return a ProgramView
+// decorator whose strings() table additionally contains them (so the
+// decompiler's string machinery — emitProgram's str_<addr> objects and
+// xref comments — sees Rust strings like it sees ELF string-table
+// entries). Returns nullptr when nothing was recovered.
+std::unique_ptr<dc::ProgramView> rustAugmentedView(
+    const dc::ProgramView& view, const dc::RustFingerprint& fp);
 
 // ---------------------------------------------------------------------------
 // CLI options, pipeline context, and session glue
@@ -332,6 +370,12 @@ struct PipelineContext {
     // dot queries. Depends only on elf + functions, both fixed for the
     // context's lifetime; the query sites' byAddr inserts are idempotent.
     std::optional<CallGraph> callGraph;
+
+    // LanguageInfo (parsed Go pclntab / Rust fingerprint) computed once in
+    // buildContext / runImagePipeline and consumed by runPipeline /
+    // reprojBuildCore / imagepipe for the `language:` hint, pclntab
+    // function seeding, and Rust string recovery.
+    LanguageInfo langInfo;
 
     // Per-function build cache (the buildOne lambda in runPipeline): the
     // buildFunction -> recoverFrame pipeline output plus the per-function
