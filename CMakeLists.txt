@@ -53,6 +53,7 @@ add_library(dc
     src/db.cpp
     src/disasm.cpp
     src/demangle.cpp
+    src/typefactory.cpp
 )
 target_include_directories(dc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
@@ -1141,3 +1142,17 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_x86_tests>")
 endif()
 add_test(NAME dc_x86_tests COMMAND dc_x86_tests)
+
+# TypeFactory tests (Phase 3 WS1): algebraic type interning, layout,
+# member/bitfield lookup, typedef resolution, and C-spelling names.
+# Self-contained block appended at EOF to minimize merge friction.
+add_executable(dc_typefactory_tests tests/typefactory_tests.cpp)
+target_link_libraries(dc_typefactory_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_typefactory_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_typefactory_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_typefactory_tests>")
+endif()
+add_test(NAME dc_typefactory_tests COMMAND dc_typefactory_tests)
