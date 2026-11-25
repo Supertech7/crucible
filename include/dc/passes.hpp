@@ -4,6 +4,7 @@
 #include "dc/emit.hpp"
 #include "dc/ir.hpp"
 
+#include <functional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -235,6 +236,86 @@ void foldTailCallArgs(Function& fn, const ArchInfo& arch = rv32Arch());
 // inlineTrivialCallees (statement-level inlining) before folding.
 void foldConstCalls(std::vector<Function>& fns,
                    const ArchInfo& arch = rv32Arch());
+
+// ---------------------------------------------------------------------------
+// RulePool: priority worklist of pure Expr->Expr rewrite rules (Phase 3).
+// ---------------------------------------------------------------------------
+//
+// Replaces ad-hoc expression folds scattered across the passes with a
+// composable rule list run to a fixpoint over the hash-consed Expr DAG.
+//
+// Contract for rule authors:
+//  * `apply` must be pure and deterministic: same input -> same output, no
+//    mutation of the input DAG, no dependence on pass state beyond `arch`.
+//  * Return nullptr for "no match". Returning the input pointer itself is
+//    also treated as no-match (prevents trivial self-loops).
+//  * Rules must be semantics-preserving on the RV32 wrap-around model.
+//    Duplication/erasure of subexpressions must respect isPure() exactly
+//    like the hand-rolled folds they replace.
+//  * Rules SHOULD be idempotent and size-non-increasing in spirit; the
+//    pool cannot prove termination, so `fuel` bounds total accepted
+//    rewrites per rewrite() call. On exhaustion the last stable form is
+//    returned — sound because every accepted rewrite preserves semantics.
+//  * Rules may return nodes built by ANY Expr factory, including the raw
+//    (non-canonicalizing) makers used by the div/rem recovery passes —
+//    the pool rebuilds parents by shallow copy + intern, never through
+//    Expr::makeBin, so canonicalization cannot fight a rule's intent.
+//
+// Migrated vs pending families (see src/passes/arith.cpp):
+//  MIGRATED:  (x << k) + x -> x * (2^k+1)        [mul_shift_add, prio 10]
+//             sdiv-bias shift tree -> raw Div    [sar_div_pow2, prio 20]
+//  PENDING:   general arithmetic/boolean algebra beyond makeBin's
+//             construction-time canonicalization, magic-inverse
+//             div/mod-by-constant recognition, dead-flag collapse
+//             (Flag nodes are not produced by the RV32 lifter yet),
+//             sub-register narrowing rewrites, string/memory intrinsic
+//             recovery, and 64-bit split-pair recovery (separate slices).
+//             Context-sensitive folds (foldDivRemExpr's quotient-def
+//             Rem match, recoverArithIdioms' cross-statement sdiv match)
+//             stay ad-hoc: they need statement/def context a pure
+//             Expr->Expr rule cannot see.
+struct ExprRewriteRule {
+    std::string name;    // diagnostic label (tests/debugging)
+    int priority = 0;    // lower runs first; ties keep insertion order
+    std::function<ExprPtr(const ExprPtr&, const ArchInfo&)> apply;
+};
+
+class RulePool {
+public:
+    // Bounds accepted rule applications per rewrite() call; truncation is
+    // sound (every rewrite preserves semantics) but may leave a
+    // partially-rewritten expression.
+    static constexpr int kDefaultFuel = 4096;
+    // Recursion cap for the bottom-up traversal; deeper subtrees are left
+    // unrewritten rather than risking stack exhaustion.
+    static constexpr int kMaxDepth = 256;
+
+    // Inserts sorted by (priority, insertion sequence) so equal-priority
+    // rules keep registration order — fully deterministic.
+    void addRule(ExprRewriteRule rule);
+
+    const std::vector<ExprRewriteRule>& rules() const { return rules_; }
+
+    // Bottom-up fixpoint rewrite: children are rewritten first (memoized
+    // per call, so shared DAG nodes are visited once), then rules are
+    // tried in priority order at each node; a fired rule restarts the
+    // scan from the highest priority so cascades converge. Returns the
+    // input pointer unchanged when no rule fires anywhere.
+    ExprPtr rewrite(const ExprPtr& e, const ArchInfo& arch = rv32Arch(),
+                    int fuel = kDefaultFuel) const;
+
+private:
+    struct RewriteState;
+    ExprPtr rewriteNode(const ExprPtr& e, RewriteState& st, int depth,
+                        const ArchInfo& arch) const;
+
+    std::vector<ExprRewriteRule> rules_;
+};
+
+// The canonical pool: migrated fold families only. Extended/experimental
+// rules are registered by callers building their own RulePool until they
+// are validated against the differential harness.
+const RulePool& defaultRulePool();
 
 // Conservative statement-level inlining: a callee that is a single basic
 // block of plain assignments ending in Return, with exactly one call site

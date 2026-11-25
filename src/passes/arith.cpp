@@ -1,7 +1,216 @@
 #include "passes_internal.hpp"
 
+#include <unordered_map>
+
 namespace dc {
 using namespace detail;
+
+
+// ---------------------------------------------------------------------------
+// RulePool: priority worklist of pure Expr->Expr rewrite rules.
+//
+// The traversal is bottom-up with per-call memoization (the Expr DAG is
+// hash-consed, so shared subtrees rewrite once). Parents are rebuilt by
+// shallow copy + Expr::intern — NEVER through the Expr::makeX factories —
+// so a rule's raw result (e.g. a recovered Div node) cannot be
+// canonicalized back into the pattern it just escaped. Rules run in
+// (priority, registration) order at each node; a fired rule restarts the
+// scan at the highest priority, and `fuel` bounds accepted rewrites so
+// non-idempotent rule pairs cannot loop forever.
+// ---------------------------------------------------------------------------
+
+struct RulePool::RewriteState {
+    int fuel = 0;
+    std::unordered_map<const Expr*, ExprPtr> memo;
+};
+
+void RulePool::addRule(ExprRewriteRule rule) {
+    // rules_ stays sorted by (priority, insertion order): insert before the
+    // first strictly-higher-priority rule so equal priorities keep FIFO.
+    auto it = rules_.begin();
+    while (it != rules_.end() && it->priority <= rule.priority) ++it;
+    rules_.insert(it, std::move(rule));
+}
+
+ExprPtr RulePool::rewrite(const ExprPtr& e, const ArchInfo& arch,
+                          int fuel) const {
+    RewriteState st;
+    st.fuel = fuel;
+    return rewriteNode(e, st, 0, arch);
+}
+
+ExprPtr RulePool::rewriteNode(const ExprPtr& e, RewriteState& st, int depth,
+                              const ArchInfo& arch) const {
+    if (!e || depth > kMaxDepth || st.fuel <= 0) return e;
+    if (const auto it = st.memo.find(e.get()); it != st.memo.end())
+        return it->second;
+
+    const auto child = [&](const ExprPtr& c) {
+        return rewriteNode(c, st, depth + 1, arch);
+    };
+
+    ExprPtr cur = e;
+    ExprPtr l, r, se;
+    std::vector<ExprPtr> newArgs;
+    bool childrenChanged = false;
+    switch (cur->kind) {
+        case Expr::Kind::Bin:
+            l = child(cur->lhs);
+            r = child(cur->rhs);
+            childrenChanged = (l != cur->lhs || r != cur->rhs);
+            break;
+        case Expr::Kind::Un:
+        case Expr::Kind::Load:
+        case Expr::Kind::Extract:
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
+            l = child(cur->lhs);
+            childrenChanged = (l != cur->lhs);
+            break;
+        case Expr::Kind::Concat:
+        case Expr::Kind::Flag:
+            l = child(cur->lhs);
+            r = child(cur->rhs);
+            childrenChanged = (l != cur->lhs || r != cur->rhs);
+            break;
+        case Expr::Kind::Select:
+        case Expr::Kind::Fma:
+            l = child(cur->lhs);
+            r = child(cur->rhs);
+            se = child(cur->selElse);
+            childrenChanged = (l != cur->lhs || r != cur->rhs ||
+                               se != cur->selElse);
+            break;
+        case Expr::Kind::Intrinsic:
+            newArgs.reserve(cur->args.size());
+            for (const auto& a : cur->args) newArgs.push_back(child(a));
+            for (size_t i = 0; i < newArgs.size(); ++i)
+                if (newArgs[i] != cur->args[i]) {
+                    childrenChanged = true;
+                    break;
+                }
+            break;
+        default:
+            break;  // Imm/Reg/Ssa/Opaque/FImm: leaves
+    }
+    if (childrenChanged) {
+        Expr m(*cur);
+        m.lhs = std::move(l);
+        m.rhs = std::move(r);
+        m.selElse = std::move(se);
+        if (cur->kind == Expr::Kind::Intrinsic) m.args = std::move(newArgs);
+        cur = Expr::intern(std::move(m));
+    }
+
+    // Rule fixpoint at this node: lowest priority first; a fired rule
+    // restarts the scan so higher-priority rules see the new shape.
+    for (;;) {
+        bool fired = false;
+        for (const auto& rule : rules_) {
+            if (st.fuel <= 0) break;
+            ExprPtr out = rule.apply(cur, arch);
+            if (out && out.get() != cur.get()) {
+                --st.fuel;
+                cur = out;
+                fired = true;
+                break;
+            }
+        }
+        if (!fired || st.fuel <= 0) break;
+    }
+
+    st.memo[e.get()] = cur;
+    return cur;
+}
+
+// ---------------------------------------------------------------------------
+// Migrated fold rules — shared bodies used by defaultRulePool() AND the
+// legacy ad-hoc call sites (recoverArithIdioms, foldDivRemExpr) so the two
+// paths cannot diverge. Internal (detail) helpers; the pool registers them
+// below.
+// ---------------------------------------------------------------------------
+
+namespace detail {
+
+// `(x << k) + x`  ==>  `x * (2^k + 1)`   (either operand order, k in [1,4]).
+// Migrated verbatim from recoverArithIdioms' inline Add match: the
+// multiplier 2^k+1 is never a power of two, so Expr::makeBin keeps the Mul.
+ExprPtr ruleMulShiftAdd(const ExprPtr& e, const ArchInfo& arch) {
+    (void)arch;
+    if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::Add)
+        return nullptr;
+    for (int o = 0; o < 2; ++o) {
+        const ExprPtr& s = o ? e->rhs : e->lhs;
+        const ExprPtr& x = o ? e->lhs : e->rhs;
+        if (x && s && s->kind == Expr::Kind::Bin &&
+            s->binOp == BinOp::Shl && s->rhs &&
+            s->rhs->kind == Expr::Kind::Imm &&
+            s->rhs->imm >= 1 && s->rhs->imm <= 4 && s->lhs &&
+            sameExpr(s->lhs, x)) {
+            return Expr::makeBin(BinOp::Mul, x,
+                Expr::makeImm((int64_t(1) << s->rhs->imm) + 1));
+        }
+    }
+    return nullptr;
+}
+
+// `(x + ((x >>s 31) & (2^k - 1))) >>s k`  ==>  raw `Div(x, 2^k)`.
+// Migrated verbatim from foldDivRemExpr's matchSarDivPow2 call site; the
+// result MUST be a raw Bin node — Expr::makeBin would re-expand x / 2^k
+// into the shift idiom this rule exists to undo.
+ExprPtr ruleSarDivPow2ToDiv(const ExprPtr& e, const ArchInfo& arch) {
+    ExprPtr dividend;
+    int k = 0;
+    if (!matchSarDivPow2(e, dividend, k, arch)) return nullptr;
+    return makeRawBin(BinOp::Div, dividend,
+        Expr::makeImm(static_cast<int64_t>(
+            static_cast<int32_t>(1u << k))), arch);
+}
+
+void rewriteFunctionExprs(Function& fn, const RulePool& pool,
+                          const ArchInfo& arch) {
+    const auto rw = [&](ExprPtr& e) { e = pool.rewrite(e, arch); };
+    for (auto& block : fn.blocks) {
+        for (auto& s : block.stmts) {
+            switch (s.kind) {
+                case StmtKind::Assign:
+                    rw(s.value);
+                    break;
+                case StmtKind::Store:
+                    rw(s.addr);
+                    rw(s.value);
+                    break;
+                case StmtKind::Call:
+                    rw(s.callee);
+                    for (auto& a : s.args) rw(a);
+                    break;
+                case StmtKind::Syscall:
+                    break;
+            }
+        }
+        Terminator& t = block.term;
+        rw(t.cond);
+        rw(t.targetExpr);
+        rw(t.retVal);
+        rw(t.switchIndex);
+        for (auto& a : t.tailArgs) rw(a);
+    }
+}
+
+}  // namespace detail
+
+const RulePool& defaultRulePool() {
+    static const RulePool pool = [] {
+        RulePool p;
+        // Priority order is the fixpoint priority: cheaper/local rewrites
+        // first so their results are visible to later rules in the same
+        // node scan.
+        p.addRule({"mul_shift_add", 10, ruleMulShiftAdd});
+        p.addRule({"sar_div_pow2", 20, ruleSarDivPow2ToDiv});
+        return p;
+    }();
+    return pool;
+}
 
 
 void recoverArithIdioms(Function& fn, const ArchInfo& arch) {
@@ -166,21 +375,11 @@ void recoverArithIdioms(Function& fn, const ArchInfo& arch) {
                     break;
             }
             if (!out || out->kind != Expr::Kind::Bin) return out;
-            // `(x << k) + x`  ==>  `x * (2^k + 1)`
+            // `(x << k) + x`  ==>  `x * (2^k + 1)` — shared RulePool rule
+            // (detail::ruleMulShiftAdd); kept as a direct call because this
+            // traversal already rebuilt the children.
             if (out->binOp == BinOp::Add) {
-                for (int o = 0; o < 2; ++o) {
-                    const ExprPtr& s = o ? out->rhs : out->lhs;
-                    const ExprPtr& x = o ? out->lhs : out->rhs;
-                    if (s && s->kind == Expr::Kind::Bin &&
-                        s->binOp == BinOp::Shl && s->rhs &&
-                        s->rhs->kind == Expr::Kind::Imm &&
-                        s->rhs->imm >= 1 && s->rhs->imm <= 4 && s->lhs &&
-                        sameExpr(s->lhs, x)) {
-                        out = Expr::makeBin(BinOp::Mul, x,
-                            Expr::makeImm((int64_t(1) << s->rhs->imm) + 1));
-                        break;
-                    }
-                }
+                if (ExprPtr r = ruleMulShiftAdd(out, arch)) return r;
                 return out;
             }
             // `(x + bias) >> k`  ==>  `x / 2^k`, directly or through a temp.

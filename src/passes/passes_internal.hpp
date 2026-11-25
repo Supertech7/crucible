@@ -441,6 +441,32 @@ ExprPtr foldDivRemExpr(const ExprPtr& e,
                        const std::unordered_map<uint32_t, DivRemDef>& defs,
                        int useIdx, const std::vector<Stmt>& stmts, int depth, const ArchInfo& arch = rv32Arch());
 
+// ---------------------------------------------------------------------------
+// RulePool rule implementations (see the RulePool contract in
+// dc/passes.hpp). Each returns the replacement ExprPtr or nullptr when the
+// pattern does not match; they are the shared bodies used BOTH by
+// defaultRulePool() and by the legacy ad-hoc call sites being migrated, so
+// the two paths cannot diverge.
+// ---------------------------------------------------------------------------
+
+// `(x << k) + x` (either operand order, k in [1,4])  ==>  `x * (2^k + 1)`.
+// Migrated from recoverArithIdioms' inline Add match. The multiplier is
+// never a power of two, so Expr::makeBin keeps the Mul node.
+ExprPtr ruleMulShiftAdd(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
+
+// `(x + ((x >>s 31) & (2^k - 1))) >>s k`  ==>  raw `Div(x, 2^k)`.
+// Migrated from foldDivRemExpr's matchSarDivPow2 call site; the result is
+// a RAW Div node (makeRawBin) — Expr::makeBin would re-expand it into the
+// shift idiom this rule exists to undo.
+ExprPtr ruleSarDivPow2ToDiv(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
+
+// Applies `pool` to every ExprPtr field of every statement and terminator
+// in `fn` (Assign.value, Store.addr/value, Call.callee/args; term.cond,
+// targetExpr, retVal, switchIndex, tailArgs). Expression positions only —
+// no statement/CFG structure is touched.
+void rewriteFunctionExprs(Function& fn, const RulePool& pool,
+                          const ArchInfo& arch = rv32Arch());
+
 std::vector<int> geRpo(const std::vector<std::vector<int>>& adj, int entry,
                          int n, const ArchInfo& arch = rv32Arch());
 

@@ -360,14 +360,8 @@ ExprPtr foldDivRemExpr(const ExprPtr& e,
         default:
             break;
     }
-    // (x + ((x >>s 31) & (d-1))) >>s k  ->  x / d
-    ExprPtr dividend;
-    int k = 0;
-    if (matchSarDivPow2(cur, dividend, k, arch)) {
-        return makeRawBin(BinOp::Div, dividend,
-                          Expr::makeImm(static_cast<int64_t>(
-                              static_cast<int32_t>(1u << k))), arch);
-    }
+    // (x + ((x >>s 31) & (d-1))) >>s k  ->  x / d   (shared RulePool rule)
+    if (ExprPtr r = ruleSarDivPow2ToDiv(cur, arch)) return r;
     // x - (x / 2^k << k)  ->  x % 2^k   (quotient may be a same-block reg)
     if (cur->kind == Expr::Kind::Bin && cur->binOp == BinOp::Sub &&
         cur->rhs && cur->rhs->kind == Expr::Kind::Bin &&

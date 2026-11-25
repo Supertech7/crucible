@@ -561,6 +561,14 @@ void simplifyFunction(Function& fn, const ArchInfo& arch) {
     // One final sweep folds those re-materialized loads back to their
     // defining register (`a5 = *p; ...; if (*p)` -> `if (a5)`).
     eliminateRedundantLoads(fn, arch);
+
+    // RulePool (Phase 3): run the priority rewrite rules to a fixpoint over
+    // every expression position. The migrated families ((x<<k)+x -> x*C and
+    // the sdiv-bias shift tree -> raw Div) duplicate what
+    // recoverArithIdioms/foldPow2DivRem recover at emit-prep time, so this
+    // is semantics-preserving; it runs once here — not inside the fixpoint —
+    // because the rules create no new register definitions for DCE to find.
+    rewriteFunctionExprs(fn, defaultRulePool(), arch);
 }
 
 
