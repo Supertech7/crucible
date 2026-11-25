@@ -101,11 +101,87 @@ struct DwarfFunc {
     std::vector<DwarfLocal> locals;
 };
 
+// One DW_TAG_inlined_subroutine instance: a region of a caller's machine
+// code where an inlined callee's body was emitted. The signature (name,
+// return type, parameters) is recovered by following the DIE's
+// DW_AT_abstract_origin / DW_AT_specification chain to the abstract
+// declaration, exactly like concrete out-of-line subprogram copies.
+struct DwarfInlineSite {
+    Addr lowPc = 0;
+    Addr highPc = 0;  // exclusive end of the primary span; see hasHighPc
+    bool hasHighPc = false;
+    // Discontiguous spans from DW_AT_ranges (DW_FORM_rnglistx/sec_offset
+    // resolved through the CU's .debug_rnglists contribution). Empty when
+    // the site used plain low_pc/high_pc.
+    std::vector<std::pair<Addr, Addr>> ranges;
+    // Callee identity recovered from the origin chain. `name` may be empty
+    // for anonymous or unresolvable origins.
+    std::string name;
+    bool hasRetType = false;
+    std::string retType;
+    bool returnsVoid = false;    // origin DIE carried no DW_AT_type
+    bool paramsComplete = false; // every formal_parameter resolved
+    bool variadic = false;
+    std::vector<DwarfParam> params;
+    // Call-site source location: the inlined_subroutine DIE's own
+    // DW_AT_call_file/DW_AT_call_line resolved through the CU's
+    // .debug_line file table (where the call was written), versus
+    // declFile/declLine (where the callee was declared).
+    std::string callFile;
+    int callLine = 0;
+    std::string declFile;
+    int declLine = 0;
+    // low_pc of the nearest enclosing DW_TAG_subprogram DIE (the function
+    // this instance was inlined into); 0 when unknown.
+    Addr callerLowPc = 0;
+    // Entry addresses of every span (lowPc plus each range begin), sorted
+    // and deduplicated — the points where "inlined code starts here"
+    // annotations can attach.
+    std::vector<Addr> entries() const;
+    // True when `addr` lies inside any span of this instance.
+    bool contains(Addr addr) const;
+};
+
+// One named DW_TAG_class_type/structure_type/union_type DIE: aggregate
+// metadata beyond the per-parameter member layouts already carried by
+// DwarfParam::structMembers — base classes (DW_TAG_inheritance) and the
+// names of member-function declarations.
+struct DwarfClassInfo {
+    std::string name;
+    uint64_t tag = 0;  // DW_TAG_* value (class/structure/union type)
+    int64_t byteSize = -1;  // DW_AT_byte_size; -1 = unknown
+    std::vector<std::string> baseClasses;      // resolved type names
+    std::vector<std::string> memberFunctions;  // declared method names
+};
+
 struct DwarfInfo {
     // Function signatures keyed by low_pc (== the function's entry address
     // for out-of-line definitions).
     std::unordered_map<Addr, DwarfFunc> funcs;
+    // DW_TAG_inlined_subroutine instances across all CUs, sorted by lowPc.
+    std::vector<DwarfInlineSite> inlineSites;
+    // Named aggregate type DIEs across all CUs, in DIE order.
+    std::vector<DwarfClassInfo> classes;
+    // Every .debug_line row across all CUs, sorted by address. Per-function
+    // slices remain available as DwarfFunc::lines; this flat view backs the
+    // lineForAddr/linesForRange queries for consumers that only have an
+    // address (e.g. annotating emitted tokens).
+    std::vector<DwarfLineRow> lineRows;
+    // DW_AT_dwo_name references found on skeleton/split compile units —
+    // the .dwo file names a full split-DWARF resolution would need. The
+    // parser does not open them (see parseDwarf note).
+    std::vector<std::string> dwoNames;
+    // True when the ELF carried a .debug_names section. The DWARF5 name
+    // index is recognized but not yet consumed for lookups.
+    bool hasDebugNames = false;
     bool ok = false;  // at least one compile unit parsed
+
+    // Last .debug_line row at or before `addr` (rows are address-sorted);
+    // nullptr when there is no row at or before it.
+    const DwarfLineRow* lineForAddr(Addr addr) const;
+    // All rows in [lo, hi) — the same slice DwarfFunc::lines carries, for
+    // consumers working from raw addresses.
+    std::vector<DwarfLineRow> linesForRange(Addr lo, Addr hi) const;
 };
 
 // Parses .debug_info/.debug_abbrev/.debug_str/.debug_line_str for
@@ -117,7 +193,11 @@ struct DwarfInfo {
 // tables: strx* via .debug_str_offsets (DW_AT_str_offsets_base), addrx*
 // via .debug_addr (DW_AT_addr_base), loclistx via .debug_loclists
 // (DW_AT_loclists_base), and rnglistx via .debug_rnglists
-// (DW_AT_rnglists_base). Other unsupported forms (split-dwarf .dwo)
+// (DW_AT_rnglists_base). Split DWARF is partially supported: skeleton
+// (DW_UT_skeleton) and split (DW_UT_split_compile) units parse like compile
+// units, DW_AT_dwo_name references are collected into DwarfInfo::dwoNames,
+// and .debug_names presence is flagged — but .dwp package resolution and
+// cross-file .dwo lookup are not performed. Other unsupported forms
 // abandon the current compile unit only.
 DwarfInfo parseDwarf(const ElfFile& elf);
 

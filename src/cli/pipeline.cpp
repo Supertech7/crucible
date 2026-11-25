@@ -361,6 +361,9 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     auto& frameSlots = ctx.frameSlots;
     auto& sourceLocs = ctx.sourceLocs;
     auto& lineMarks = ctx.lineMarks;
+    // DWARF inlined_subroutine instances, keyed by enclosing function
+    // address (populated only on the live-DWARF path; --load has no DIEs).
+    dc::FnInlineMarks inlineMarks;
     // The program view's architecture descriptor drives every pass and
     // the emitter below; ElfFile inputs resolve to RV32 today, but the
     // plumbing follows ProgramView::arch() so a future non-RV32 view
@@ -1212,6 +1215,67 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                 marks.push_back(std::move(m));
             }
         }
+        // DW_TAG_inlined_subroutine instances -> per-function InlineMark
+        // lists for `/* inlined: name */` region annotations. The owner is
+        // the enclosing subprogram's low_pc (DIE hierarchy is authoritative);
+        // when that is unavailable or fails a span sanity check, fall back
+        // to the function whose [lowPc, highPc) contains a span address.
+        {
+            // Sorted [lowPc, highPc) windows of bounded functions for the
+            // containment fallback (unbounded funcs can't be verified).
+            std::vector<std::pair<dc::Addr, dc::Addr>> fnWin;
+            fnWin.reserve(dwarf.funcs.size());
+            for (const auto& [addr, df] : dwarf.funcs)
+                if (df.hasHighPc) fnWin.emplace_back(addr, df.highPc);
+            std::sort(fnWin.begin(), fnWin.end());
+            const auto siteOverlaps = [](const dc::DwarfFunc& df,
+                                         const dc::DwarfInlineSite& s) {
+                if (!df.hasHighPc) return true;  // can't disprove
+                if (s.hasHighPc && s.lowPc < df.highPc && s.highPc > df.lowPc)
+                    return true;
+                for (const auto& r : s.ranges)
+                    if (r.second > df.lowPc && r.first < df.highPc)
+                        return true;
+                return false;
+            };
+            for (const dc::DwarfInlineSite& s : dwarf.inlineSites) {
+                dc::Addr owner = 0;
+                if (s.callerLowPc && dwarf.funcs.count(s.callerLowPc) &&
+                    siteOverlaps(dwarf.funcs.at(s.callerLowPc), s))
+                    owner = s.callerLowPc;
+                if (!owner) {
+                    dc::Addr probe = s.lowPc;
+                    if (probe == 0 && !s.ranges.empty())
+                        probe = s.ranges.front().first;
+                    if (probe != 0) {
+                        // Last window with low <= probe (fnWin sorted).
+                        size_t lo = 0, hi = fnWin.size();
+                        while (lo < hi) {
+                            const size_t mid = (lo + hi) / 2;
+                            if (fnWin[mid].first <= probe) lo = mid + 1;
+                            else hi = mid;
+                        }
+                        if (lo != 0) {
+                            const auto& w = fnWin[lo - 1];
+                            if (probe >= w.first && probe < w.second)
+                                owner = w.first;
+                        }
+                    }
+                }
+                if (!owner) continue;
+                dc::InlineMark m;
+                m.lowPc = s.lowPc;
+                m.highPc = s.hasHighPc ? s.highPc : 0;
+                m.ranges = s.ranges;
+                m.name = s.name;
+                m.retType = s.retType;
+                m.callFile = s.callFile;
+                m.callLine = s.callLine;
+                m.declFile = s.declFile;
+                m.declLine = s.declLine;
+                inlineMarks[owner].push_back(std::move(m));
+            }
+        }
         for (const auto& [addr, df] : dwarf.funcs) {
             dc::SigOverride& ov = typeOverrides[addr];
             if (!ov.hasRetType && ov.returnsValue) {
@@ -1284,7 +1348,8 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         sourceLocs.empty() ? nullptr : &sourceLocs,
         lineMarks.empty() ? nullptr : &lineMarks,
         preFoldAccesses.empty() ? nullptr : &preFoldAccesses,
-        viewArch, dbComments.empty() ? nullptr : &dbComments);
+        viewArch, dbComments.empty() ? nullptr : &dbComments,
+        inlineMarks.empty() ? nullptr : &inlineMarks);
     const std::string& output = outputDoc.text;
     if (stats) {
         const double elapsedMs = std::chrono::duration<double, std::milli>(

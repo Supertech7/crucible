@@ -44,6 +44,51 @@ std::string lineCommentText(const std::vector<LineMark>* marks, Addr addr) {
     return " /* " + best->file + ":" + std::to_string(best->line) + " */";
 }
 
+// Inline-site note for a block starting at machine address `addr`: marks
+// where an inlined callee's code begins. Only span ENTRY addresses
+// (low_pc / range begins) qualify, so each site annotates once. Multiple
+// sites may share an entry (nested inlines); their notes join with "; ".
+std::string inlineNoteText(const std::vector<InlineMark>* marks, Addr addr) {
+    if (!marks) return "";
+    std::string out;
+    for (const InlineMark& m : *marks) {
+        bool hit = false;
+        for (const Addr e : m.entries())
+            if (e == addr) { hit = true; break; }
+        if (!hit) continue;
+        if (!out.empty()) out += "; ";
+        out += "inlined: ";
+        out += m.name.empty() ? "<anonymous>" : m.name;
+        if (!m.callFile.empty()) {
+            out += " @ " + m.callFile;
+            if (m.callLine > 0) out += ":" + std::to_string(m.callLine);
+        }
+    }
+    return out;
+}
+
+// Distinct inlined-callee names for the function header comment
+// (`[inlined: foo, bar]`), capped so pathological inputs stay readable.
+std::string inlineNamesText(const std::vector<InlineMark>* marks) {
+    if (!marks) return "";
+    std::vector<std::string> names;
+    for (const InlineMark& m : *marks) {
+        if (m.name.empty()) continue;
+        if (std::find(names.begin(), names.end(), m.name) == names.end())
+            names.push_back(m.name);
+    }
+    if (names.empty()) return "";
+    std::string out;
+    const size_t shown = names.size() < 4 ? names.size() : 4;
+    for (size_t i = 0; i < shown; ++i) {
+        if (i) out += ", ";
+        out += names[i];
+    }
+    if (names.size() > shown)
+        out += ", +" + std::to_string(names.size() - shown) + " more";
+    return out;
+}
+
 
 // Enum recovery for dense jump-table switches (Hex-Rays/Ghidra style).
 // A recovered switch whose distinct case values form a small, near-dense
@@ -215,10 +260,12 @@ public:
                const std::vector<LineMark>* lineMarks = nullptr,
                bool fpReturn = false,
                const ConstInitPlan* constInit = nullptr,
-               const ArchInfo& arch = rv32Arch())
+               const ArchInfo& arch = rv32Arch(),
+               const std::vector<InlineMark>* inlineMarks = nullptr)
         : fn_(fn), elf_(elf), returnsValue_(returnsValue), types_(types),
           calleeTypes_(calleeTypes), structs_(structs), scalarObjs_(scalarObjs),
           names_(names), slots_(slots), lineMarks_(lineMarks),
+          inlineMarks_(inlineMarks),
           fpReturn_(fpReturn), cip_(constInit), arch_(arch) {
         const int n = static_cast<int>(fn_.blocks.size());
         virtualExit_ = n;
@@ -293,7 +340,8 @@ public:
             if (it != blockPos_.end())
                 inserts.emplace_back(it->second,
                                      "L_" + hexDigits(fn_.blocks[b].start) + ": ;" +
-                                         lineCommentText(lineMarks_, fn_.blocks[b].start) + "\n");
+                                         lineCommentText(lineMarks_, fn_.blocks[b].start) +
+                                         inlineLabelSuffix(fn_.blocks[b].start) + "\n");
         }
         for (const auto& [h, pos] : contLabelPos_) {
             if (needLoopLabel_.count(h))
@@ -592,6 +640,7 @@ private:
     const RegNames* names_ = nullptr;
     const FrameSlots* slots_ = nullptr;
     const std::vector<LineMark>* lineMarks_ = nullptr;
+    const std::vector<InlineMark>* inlineMarks_ = nullptr;
     bool fpReturn_ = false;
     int virtualExit_ = 0;
     std::unordered_map<Addr, int> blockAt_;
@@ -832,6 +881,18 @@ private:
         out_ += '\n';
     }
 
+    // ` /* inlined: name @ file:line */` suffix for a label at `addr`, or ""
+    // when no inlined-instance span starts there.
+    std::string inlineLabelSuffix(Addr addr) const {
+        const std::string note = inlineNoteText(inlineMarks_, addr);
+        return note.empty() ? std::string() : " /* " + note + " */";
+    }
+    // Same note as a standalone comment line for unlabeled blocks.
+    std::string inlineNoteLine(Addr addr) const {
+        const std::string note = inlineNoteText(inlineMarks_, addr);
+        return note.empty() ? std::string() : "/* " + note + " */";
+    }
+
     // Emits a block's statements, skipping statements covered by a recovered
     // constant-initializer region and emitting the region's payload (a
     // memcpy line for store runs) where the run started. Every site that
@@ -898,8 +959,17 @@ private:
         consumed_[cur] = true;
         blockPos_[cur] = out_.size();
         const BasicBlock& block = fn_.blocks[cur];
-        emitStmts(cur);
         const Terminator& term = block.term;
+        // Inline-instance marker: a comment line where an inlined callee's
+        // span begins. Skipped for return/tail-call blocks — the
+        // if-conversion probe (probeRet) requires the probed emission to
+        // be exactly one `return` line, and an extra comment would defeat
+        // it (the label/header annotations still cover those sites).
+        if (term.kind != TermKind::Return && term.kind != TermKind::TailCall) {
+            const std::string note = inlineNoteLine(block.start);
+            if (!note.empty()) line(note);
+        }
+        emitStmts(cur);
         switch (term.kind) {
             case TermKind::Return:
                 if (!returnsViaCall(block, elf_, calleeTypes_))
@@ -2460,7 +2530,8 @@ public:
             const FnSourceLocs* sourceLocs = nullptr,
             const FnLineMarks* lineMarks = nullptr,
             const ArchInfo& arch = rv32Arch(),
-            const FnComments* comments = nullptr)
+            const FnComments* comments = nullptr,
+            const FnInlineMarks* inlineMarks = nullptr)
         : fn_(fn), elf_(elf), structure_(structure), scalarObjs_(scalarObjs),
           arch_(arch) {
         if (comments) {
@@ -2482,6 +2553,10 @@ public:
         if (lineMarks) {
             const auto lit = lineMarks->find(fn_.address);
             if (lit != lineMarks->end()) lineMarks_ = &lit->second;
+        }
+        if (inlineMarks) {
+            const auto iit = inlineMarks->find(fn_.address);
+            if (iit != inlineMarks->end()) inlineMarks_ = &iit->second;
         }
         prepareCalls(fn_, elf_, arch_);
         for (const auto& block : fn_.blocks) blockAt_[block.start] = block.id;
@@ -2864,6 +2939,8 @@ public:
             if (srcLoc_->line > 0) out += ":" + std::to_string(srcLoc_->line);
             out += ")";
         }
+        const std::string inlNames = inlineNamesText(inlineMarks_);
+        if (!inlNames.empty()) out += " [inlined: " + inlNames + "]";
         out += " */";
         if (fn_.decodeHaltPc)
             out += "\n/* WARNING: decode halted at 0x" + hexDigits(fn_.decodeHaltPc) +
@@ -3021,7 +3098,8 @@ public:
                                                       &types_, &calleeTypes_,
                                                       &structs_, scalarObjs_, names_, slots_,
                                                       lineMarks_, sig_.fpReturn,
-                                                      &constPlan_, arch_);
+                                                      &constPlan_, arch_,
+                                                      inlineMarks_);
             forInitRegs = structurer->planForInits(declInitExprs_, sig_.locals,
                                                    &zeroDropRegs);
         }
@@ -3202,7 +3280,13 @@ public:
                 BasicBlock& block = fn_.blocks[id];
                 if (labels_.count(id)) {
                     out += "L_" + hexDigits(block.start) + ": ;" +
-                           lineCommentFor(block.start) + "\n";
+                           lineCommentFor(block.start) +
+                           inlineSuffixFor(block.start) + "\n";
+                } else {
+                    // Unlabeled block that starts an inlined-instance span:
+                    // mark the region entry with a standalone comment.
+                    const std::string inote = inlineNoteText(inlineMarks_, block.start);
+                    if (!inote.empty()) out += "  /* " + inote + " */\n";
                 }
 
                 bool emitted = false;
@@ -3263,6 +3347,7 @@ private:
     const FrameSlots* slots_ = nullptr;
     const SourceLoc* srcLoc_ = nullptr;
     const std::vector<LineMark>* lineMarks_ = nullptr;
+    const std::vector<InlineMark>* inlineMarks_ = nullptr;
     const std::vector<std::string>* fnComments_ = nullptr;
     // Heuristic frame aggregates (see recoverFrameStructs): packed struct
     // declarations plus the reg -> `var.f_<off>` print names merged into
@@ -3282,6 +3367,11 @@ private:
     // Source comment for a goto-target label at machine address `addr`.
     std::string lineCommentFor(Addr addr) const {
         return lineCommentText(lineMarks_, addr);
+    }
+    // ` /* inlined: name @ file:line */` suffix for a label at `addr`.
+    std::string inlineSuffixFor(Addr addr) const {
+        const std::string note = inlineNoteText(inlineMarks_, addr);
+        return note.empty() ? std::string() : " /* " + note + " */";
     }
     // Constant initializers recovered from the entry block's first-def
     // assigns, keyed by register; printed in place of the default `= 0`.
@@ -3512,6 +3602,23 @@ private:
 
 }  // namespace
 
+// InlineMark span helpers (declared in emit.hpp).
+std::vector<Addr> InlineMark::entries() const {
+    std::vector<Addr> out;
+    out.push_back(lowPc);  // 0 is harmless: no emitted block starts there
+    for (const auto& r : ranges) out.push_back(r.first);
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+bool InlineMark::contains(Addr addr) const {
+    if (highPc > lowPc && addr >= lowPc && addr < highPc) return true;
+    for (const auto& r : ranges)
+        if (addr >= r.first && addr < r.second) return true;
+    return false;
+}
+
 EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
                          const std::unordered_map<Addr, std::string>* callReturns,
                          const std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>* callParams,
@@ -3523,7 +3630,8 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
                          const FnSourceLocs* sourceLocs,
                          const FnLineMarks* lineMarks,
                          const ArchInfo& archIn,
-                         const FnComments* comments) {
+                         const FnComments* comments,
+                         const FnInlineMarks* inlineMarks) {
     const ArchInfo& arch = emitViewArch(elf, archIn);
     foldTailCallArgs(fn, arch);
     splitLoopSteps(fn, arch);
@@ -3550,7 +3658,7 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
     recoverCompareSwitches(fn, arch);
     Emitter emitter(fn, elf, structure, callReturns, callParams, typeOverrides,
                     scalarObjects, structOverrides, regNames, frameSlots,
-                    sourceLocs, lineMarks, arch, comments);
+                    sourceLocs, lineMarks, arch, comments, inlineMarks);
     std::unordered_set<Addr> addrs;
     collectEmitAddrs(fn, elf, addrs);
     return finalizeEmitDocument(emitter.emit(), addrs);
@@ -3565,7 +3673,8 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                         const FnLineMarks* lineMarks,
                         const ObjectAccessWidths* preFoldAccesses,
                         const ArchInfo& archIn,
-                        const FnComments* comments) {
+                        const FnComments* comments,
+                        const FnInlineMarks* inlineMarks) {
     const ArchInfo& arch = emitViewArch(elf, archIn);
     std::string out;
     out += "/* Generated by riscv-decomp (" +
@@ -4027,7 +4136,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         out += emitFunction(functions[i], elf, structure, &fnCallReturns[functions[i].address],
                             &fnCallParams[functions[i].address], typeOverrides, &scalarObjs,
                             structOverrides, regNames, frameSlots, sourceLocs, lineMarks,
-                            arch, comments).text;
+                            arch, comments, inlineMarks).text;
         if (i + 1 < functions.size()) out += "\n";
     }
     std::unordered_set<Addr> addrs;

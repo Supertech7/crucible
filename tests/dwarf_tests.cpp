@@ -1477,6 +1477,438 @@ void testBitfields() {
     }
 }
 
+// ---- Phase 3 WS4: inline instances, member specs, class DIEs, split ----
+//
+// String pool shared by the new tests.
+struct UpStrs {
+    std::vector<uint8_t> b;
+    uint32_t testC = 0, integer = 0, helper = 0, x = 0;
+    uint32_t s = 0, base = 0, meth = 0, v = 0;
+    uint32_t skel = 0, dwo = 0;
+    UpStrs() {
+        auto add = [&](const char* str) {
+            const uint32_t off = static_cast<uint32_t>(b.size());
+            for (const char* p = str; *p; ++p)
+                b.push_back(static_cast<uint8_t>(*p));
+            b.push_back(0);
+            return off;
+        };
+        testC = add("test.c"); integer = add("int");
+        helper = add("helper"); x = add("x");
+        s = add("S"); base = add("Base"); meth = add("meth"); v = add("v");
+        skel = add("skel.c"); dwo = add("skel.dwo");
+    }
+};
+
+// Abbrev table for the inline-instance CU (DWARF4):
+//   1 compile_unit(children)  2 subprogram(children)
+//   3 formal_parameter        4 base_type
+//   5 subprogram abstract decl(children, no low_pc)
+//   6 inlined_subroutine      7 subprogram concrete copy
+std::vector<uint8_t> makeInlineAbbrev() {
+    Buf b;
+    b.uleb(1); b.uleb(0x11); b.u8(1);                    // compile_unit
+    pair(b, 0x03, 0x0e); pair(b, 0x10, 0x17);            // name, stmt_list
+    pair(b, 0x11, 0x01);                                 // low_pc
+    pair(b, 0, 0);
+    b.uleb(2); b.uleb(0x2e); b.u8(1);                    // subprogram
+    pair(b, 0x11, 0x01); pair(b, 0x12, 0x06);            // low/high_pc
+    pair(b, 0x49, 0x13);                                 // type ref4
+    pair(b, 0x3a, 0x0b); pair(b, 0x3b, 0x0b);            // decl file/line
+    pair(b, 0, 0);
+    b.uleb(3); b.uleb(0x05); b.u8(0);                    // formal_parameter
+    pair(b, 0x03, 0x0e); pair(b, 0x49, 0x13);            // name, type
+    pair(b, 0x02, 0x18);                                 // location exprloc
+    pair(b, 0, 0);
+    b.uleb(4); b.uleb(0x24); b.u8(0);                    // base_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b);            // name, byte_size
+    pair(b, 0x3e, 0x0b);                                 // encoding
+    pair(b, 0, 0);
+    b.uleb(5); b.uleb(0x2e); b.u8(1);                    // abstract subprogram
+    pair(b, 0x03, 0x0e); pair(b, 0x49, 0x13);            // name, type
+    pair(b, 0x3a, 0x0b); pair(b, 0x3b, 0x0b);            // decl file/line
+    pair(b, 0, 0);
+    b.uleb(6); b.uleb(0x1d); b.u8(0);                    // inlined_subroutine
+    pair(b, 0x11, 0x01); pair(b, 0x12, 0x06);            // low/high_pc
+    pair(b, 0x31, 0x13);                                 // abstract_origin ref4
+    pair(b, 0x58, 0x0b); pair(b, 0x59, 0x0b);            // call_file/line
+    pair(b, 0, 0);
+    b.uleb(7); b.uleb(0x2e); b.u8(0);                    // concrete copy
+    pair(b, 0x11, 0x01); pair(b, 0x12, 0x06);            // low/high_pc
+    pair(b, 0x31, 0x13);                                 // abstract_origin ref4
+    pair(b, 0, 0);
+    b.uleb(0);
+    return b.b;
+}
+
+// DWARF4 CU: abstract `helper(int x)->int` declared at test.c:12, caller
+// `main`-like subprogram at [0x2000,0x2040) containing an inlined instance
+// of helper at [0x2010,0x2020) called from test.c:33, a span-less inline
+// DIE (dropped), an inline DIE with a dangling abstract_origin (kept,
+// nameless), and a concrete out-of-line copy of helper at [0x3000,0x3020).
+std::vector<uint8_t> makeInlineInfo(const UpStrs& ss) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0); b.u16(4); b.u32(0); b.u8(4);               // v4 header
+    b.uleb(1); b.u32(ss.testC); b.u32(0); b.u32(0x1000);
+    const size_t intDie = b.tell();
+    b.uleb(4); b.u32(ss.integer); b.u8(4); b.u8(5);      // int
+    // helper: abstract subprogram, children.
+    const size_t helperDie = b.tell();
+    b.uleb(5); b.u32(ss.helper);
+    const size_t hTy = b.tell(); b.u32(0);               // type -> int
+    b.u8(1); b.u8(12);                                    // decl 1:12
+    b.uleb(3); b.u32(ss.x);                              // param x
+    const size_t xTy = b.tell(); b.u32(0);               // -> int
+    b.uleb(2); b.u8(0x91); b.u8(0x64);                   // loc fbreg -28
+    b.u8(0);                                             // end helper children
+    // caller subprogram at 0x2000.
+    b.uleb(2); b.u32(0x2000); b.u32(0x40);
+    const size_t mTy = b.tell(); b.u32(0);               // -> int
+    b.u8(1); b.u8(7);                                    // decl 1:7
+    // inlined instance of helper at [0x2010,0x2020).
+    b.uleb(6); b.u32(0x2010); b.u32(0x10);
+    const size_t ao1 = b.tell(); b.u32(0);               // -> helper
+    b.u8(1); b.u8(33);                                   // call_file 1:33
+    // span-less inline DIE: low_pc=0, high_pc=0 -> dropped.
+    b.uleb(6); b.u32(0); b.u32(0);
+    const size_t ao2 = b.tell(); b.u32(0);               // -> helper
+    b.u8(1); b.u8(34);
+    // inline DIE with dangling abstract_origin -> kept, nameless.
+    b.uleb(6); b.u32(0x2050); b.u32(0x10);
+    const size_t ao3 = b.tell(); b.u32(0x9999);          // bogus ref
+    b.u8(1); b.u8(35);
+    b.u8(0);                                             // end caller children
+    // concrete out-of-line copy of helper at [0x3000,0x3020).
+    b.uleb(7); b.u32(0x3000); b.u32(0x20);
+    const size_t ao4 = b.tell(); b.u32(0);               // -> helper
+    b.u8(0);                                             // end CU children
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    b.patch32(hTy, static_cast<uint32_t>(intDie));
+    b.patch32(xTy, static_cast<uint32_t>(intDie));
+    b.patch32(mTy, static_cast<uint32_t>(intDie));
+    b.patch32(ao1, static_cast<uint32_t>(helperDie));
+    b.patch32(ao2, static_cast<uint32_t>(helperDie));
+    b.patch32(ao4, static_cast<uint32_t>(helperDie));
+    (void)ao3;
+    return b.b;
+}
+
+void testInlineSites() {
+    using namespace dc;
+    const UpStrs ss;
+    const auto abbrev = makeInlineAbbrev();
+    const auto info = makeInlineInfo(ss);
+    // .debug_line v4 with "test.c" at file index 1 (makeLine emits it).
+    const auto line = makeLine(4, 4);
+    const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                            line, {}, {}, {});
+    CHECK(di.ok);
+    // Two functions: caller at 0x2000 and the concrete copy at 0x3000
+    // (signature inherited from the abstract origin, per skill §2).
+    CHECK(di.funcs.size() == 2);
+    const auto caller = di.funcs.find(0x2000);
+    CHECK(caller != di.funcs.end());
+    const auto copy = di.funcs.find(0x3000);
+    CHECK(copy != di.funcs.end());
+    if (copy != di.funcs.end()) {
+        CHECK(copy->second.hasRetType);
+        CHECK(copy->second.retType == "int32_t");
+        CHECK(copy->second.paramsComplete);
+        CHECK(copy->second.params.size() == 1);
+        if (!copy->second.params.empty()) {
+            CHECK(copy->second.params[0].name == "x");
+            CHECK(copy->second.params[0].type == "int32_t");
+        }
+    }
+    // Two usable inline sites (span-less DIE dropped): the real instance
+    // plus the dangling-origin one.
+    CHECK(di.inlineSites.size() == 2);
+    if (di.inlineSites.size() == 2) {
+        const DwarfInlineSite& s0 = di.inlineSites[0];
+        CHECK(s0.lowPc == 0x2010);
+        CHECK(s0.hasHighPc);
+        CHECK(s0.highPc == 0x2020);
+        CHECK(s0.name == "helper");
+        CHECK(s0.hasRetType);
+        CHECK(s0.retType == "int32_t");
+        CHECK(s0.returnsVoid == false);
+        CHECK(s0.paramsComplete);
+        CHECK(s0.params.size() == 1);
+        if (!s0.params.empty()) {
+            CHECK(s0.params[0].name == "x");
+            CHECK(s0.params[0].type == "int32_t");
+        }
+        CHECK(s0.callFile == "test.c");
+        CHECK(s0.callLine == 33);
+        CHECK(s0.declFile == "test.c");
+        CHECK(s0.declLine == 12);
+        CHECK(s0.callerLowPc == 0x2000);
+        CHECK(s0.contains(0x2010));
+        CHECK(s0.contains(0x201f));
+        CHECK(!s0.contains(0x2020));
+        CHECK(!s0.contains(0x200f));
+        const auto ents = s0.entries();
+        CHECK(ents.size() == 1 && ents[0] == 0x2010);
+        const DwarfInlineSite& s1 = di.inlineSites[1];
+        CHECK(s1.lowPc == 0x2050);
+        CHECK(s1.name.empty());       // dangling abstract_origin
+        CHECK(s1.retType.empty());
+        CHECK(s1.callLine == 35);
+        CHECK(s1.callerLowPc == 0x2000);
+    }
+}
+
+// Abbrev table for the class/member-spec CU:
+//   1 compile_unit(children)  3 formal_parameter  4 base_type
+//   5 class_type(children)    6 structure_type(children)
+//   7 inheritance             8 subprogram decl(children)
+//   9 subprogram def(specification ref4)
+std::vector<uint8_t> makeClassAbbrev() {
+    Buf b;
+    b.uleb(1); b.uleb(0x11); b.u8(1);                    // compile_unit
+    pair(b, 0x03, 0x0e); pair(b, 0x10, 0x17);            // name, stmt_list
+    pair(b, 0x11, 0x01);                                 // low_pc
+    pair(b, 0, 0);
+    b.uleb(3); b.uleb(0x05); b.u8(0);                    // formal_parameter
+    pair(b, 0x03, 0x0e); pair(b, 0x49, 0x13);            // name, type
+    pair(b, 0x02, 0x18);                                 // location exprloc
+    pair(b, 0, 0);
+    b.uleb(4); b.uleb(0x24); b.u8(0);                    // base_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b);            // name, byte_size
+    pair(b, 0x3e, 0x0b);                                 // encoding
+    pair(b, 0, 0);
+    b.uleb(5); b.uleb(0x02); b.u8(1);                    // class_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b);            // name, byte_size
+    pair(b, 0, 0);
+    b.uleb(6); b.uleb(0x13); b.u8(1);                    // structure_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b);            // name, byte_size
+    pair(b, 0, 0);
+    b.uleb(7); b.uleb(0x1c); b.u8(0);                    // inheritance
+    pair(b, 0x49, 0x13); pair(b, 0x38, 0x0b);            // type, member loc
+    pair(b, 0, 0);
+    b.uleb(8); b.uleb(0x2e); b.u8(1);                    // member decl
+    pair(b, 0x03, 0x0e); pair(b, 0x49, 0x13);            // name, type
+    pair(b, 0x3a, 0x0b); pair(b, 0x3b, 0x0b);            // decl file/line
+    pair(b, 0, 0);
+    b.uleb(9); b.uleb(0x2e); b.u8(0);                    // out-of-line def
+    pair(b, 0x11, 0x01); pair(b, 0x12, 0x06);            // low/high_pc
+    pair(b, 0x47, 0x13);                                 // specification ref4
+    pair(b, 0, 0);
+    b.uleb(0);
+    return b.b;
+}
+
+// CU: struct Base; class S : Base { int meth(int v) decl }; out-of-line
+// definition of S::meth at [0x4000,0x4020) via DW_AT_specification.
+std::vector<uint8_t> makeClassInfo(const UpStrs& ss) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0); b.u16(4); b.u32(0); b.u8(4);               // v4 header
+    b.uleb(1); b.u32(ss.testC); b.u32(0); b.u32(0x1000);
+    const size_t intDie = b.tell();
+    b.uleb(4); b.u32(ss.integer); b.u8(4); b.u8(5);      // int
+    const size_t baseDie = b.tell();
+    b.uleb(6); b.u32(ss.base); b.u8(4);                  // struct Base
+    b.u8(0);                                             // end Base children
+    b.uleb(5); b.u32(ss.s); b.u8(8);                     // class S, size 8
+    // inheritance: S : Base at offset 0.
+    b.uleb(7);
+    const size_t inhTy = b.tell(); b.u32(0);
+    b.u8(0);
+    // meth declaration inside S.
+    const size_t methDie = b.tell();
+    b.uleb(8); b.u32(ss.meth);
+    const size_t mTy = b.tell(); b.u32(0);               // -> int
+    b.u8(1); b.u8(20);                                    // decl 1:20
+    // param v.
+    b.uleb(3); b.u32(ss.v);
+    const size_t vTy = b.tell(); b.u32(0);               // -> int
+    b.uleb(2); b.u8(0x91); b.u8(0x64);                   // loc fbreg -28
+    b.u8(0);                                             // end meth children
+    b.u8(0);                                             // end S children
+    // out-of-line definition S::meth at [0x4000,0x4020).
+    b.uleb(9); b.u32(0x4000); b.u32(0x20);
+    const size_t specRef = b.tell(); b.u32(0);           // -> meth decl
+    b.u8(0);                                             // end CU children
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    b.patch32(inhTy, static_cast<uint32_t>(baseDie));
+    b.patch32(mTy, static_cast<uint32_t>(intDie));
+    b.patch32(vTy, static_cast<uint32_t>(intDie));
+    b.patch32(specRef, static_cast<uint32_t>(methDie));
+    return b.b;
+}
+
+void testClassAndSpec() {
+    using namespace dc;
+    const UpStrs ss;
+    const auto abbrev = makeClassAbbrev();
+    const auto info = makeClassInfo(ss);
+    const auto line = makeLine(4, 4);  // file index 1 -> "test.c"
+    const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                            line, {}, {}, {});
+    CHECK(di.ok);
+    // The out-of-line member definition is recovered through
+    // DW_AT_specification (previously skipped outright).
+    CHECK(di.funcs.size() == 1);
+    const auto it = di.funcs.find(0x4000);
+    CHECK(it != di.funcs.end());
+    if (it != di.funcs.end()) {
+        CHECK(it->second.hasRetType);
+        CHECK(it->second.retType == "int32_t");
+        CHECK(it->second.paramsComplete);
+        CHECK(it->second.params.size() == 1);
+        if (!it->second.params.empty()) {
+            CHECK(it->second.params[0].name == "v");
+            CHECK(it->second.params[0].type == "int32_t");
+        }
+        CHECK(it->second.srcFile == "test.c");
+        CHECK(it->second.srcLine == 20);
+    }
+    // Class metadata: both aggregates recorded; S knows its base and its
+    // member function.
+    CHECK(di.classes.size() == 2);
+    const DwarfClassInfo* sInfo = nullptr;
+    const DwarfClassInfo* baseInfo = nullptr;
+    for (const auto& c : di.classes) {
+        if (c.name == "S") sInfo = &c;
+        if (c.name == "Base") baseInfo = &c;
+    }
+    CHECK(sInfo != nullptr);
+    CHECK(baseInfo != nullptr);
+    if (sInfo) {
+        CHECK(sInfo->tag == 0x02);           // DW_TAG_class_type
+        CHECK(sInfo->byteSize == 8);
+        CHECK(sInfo->baseClasses.size() == 1);
+        if (!sInfo->baseClasses.empty())
+            CHECK(sInfo->baseClasses[0] == "Base");
+        CHECK(sInfo->memberFunctions.size() == 1);
+        if (!sInfo->memberFunctions.empty())
+            CHECK(sInfo->memberFunctions[0] == "meth");
+    }
+    if (baseInfo) {
+        CHECK(baseInfo->tag == 0x13);        // DW_TAG_structure_type
+        CHECK(baseInfo->byteSize == 4);
+        CHECK(baseInfo->baseClasses.empty());
+        CHECK(baseInfo->memberFunctions.empty());
+    }
+}
+
+// Skeleton-unit abbrev: compile_unit DIE carrying name + DW_AT_dwo_name
+// (0x76, strp), no children.
+std::vector<uint8_t> makeSkeletonAbbrev() {
+    Buf b;
+    b.uleb(1); b.uleb(0x11); b.u8(0);                    // compile_unit
+    pair(b, 0x03, 0x0e);                                 // name strp
+    pair(b, 0x76, 0x0e);                                 // dwo_name strp
+    pair(b, 0, 0);
+    b.uleb(0);
+    return b.b;
+}
+
+// DWARF5 skeleton CU (unit_type DW_UT_skeleton = 4).
+std::vector<uint8_t> makeSkeletonInfo(const UpStrs& ss) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0); b.u16(5); b.u8(4); b.u8(4); b.u32(0);
+    b.uleb(1); b.u32(ss.skel); b.u32(ss.dwo);
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    return b.b;
+}
+
+void testSplitDwarf() {
+    using namespace dc;
+    const UpStrs ss;
+    // Skeleton unit: dwo name recorded, no functions recovered.
+    {
+        const auto abbrev = makeSkeletonAbbrev();
+        const auto info = makeSkeletonInfo(ss);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {});
+        CHECK(di.dwoNames.size() == 1);
+        if (!di.dwoNames.empty()) CHECK(di.dwoNames[0] == "skel.dwo");
+        CHECK(di.funcs.empty());
+        CHECK(di.inlineSites.empty());
+    }
+    // Split-compile unit (DW_UT_split_compile = 5, the .dwo side) parses
+    // like a compile unit: reuse the v4-shaped CU under a v5 header.
+    {
+        const Strs ls;
+        const auto abbrev = makeAbbrev(0x17);
+        auto info = makeInfo(5, 4, 0x17, ls, 0);
+        info[6] = 5;  // unit_type: DW_UT_compile -> DW_UT_split_compile
+        const auto line = makeLine(5, 4);
+        const auto loc = makeLoc(4);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ls.b, {},
+                                                line, {}, {}, loc);
+        // The v5 CU reads locations through .debug_loclists (absent here),
+        // so `spilled` has no slot — check the signature-level fields.
+        CHECK(di.ok);
+        CHECK(di.funcs.size() == 1);
+        const auto it = di.funcs.find(0x2000);
+        CHECK(it != di.funcs.end());
+        if (it != di.funcs.end()) {
+            CHECK(it->second.hasRetType);
+            CHECK(it->second.retType == "int32_t");
+            CHECK(it->second.paramsComplete);
+            CHECK(it->second.params.size() == 1);
+            if (!it->second.params.empty()) {
+                CHECK(it->second.params[0].name == "who");
+                CHECK(it->second.params[0].type == "int32_t");
+            }
+            CHECK(it->second.srcFile == "test.c");
+            CHECK(it->second.srcLine == 7);
+        }
+    }
+    // Type units (DW_UT_type = 2) still skip by unit length.
+    {
+        const Strs ls;
+        const auto abbrev = makeAbbrev(0x17);
+        auto info = makeInfo(5, 4, 0x17, ls, 0);
+        info[6] = 2;
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ls.b, {},
+                                                {}, {}, {}, {});
+        CHECK(!di.ok);
+        CHECK(di.funcs.empty());
+    }
+}
+
+// .debug_line flat API: lineForAddr returns the last row at or before an
+// address; linesForRange returns the [lo,hi) slice matching
+// DwarfFunc::lines.
+void testLineApi() {
+    using namespace dc;
+    const Strs ss;
+    const auto abbrev = makeAbbrev(0x17);
+    const auto info = makeInfo(4, 4, 0x17, ss, 0);
+    const auto line = makeLine(4, 4);
+    const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                            line, {}, {}, {});
+    CHECK(di.ok);
+    // Rows: 0x2000->5, 0x2008->9, 0x2010->12, 0x2010->12 (end_sequence).
+    CHECK(di.lineRows.size() == 4);
+    const DwarfLineRow* r = di.lineForAddr(0x2004);
+    CHECK(r != nullptr);
+    if (r) {
+        CHECK(r->addr == 0x2000);
+        CHECK(r->file == "test.c");
+        CHECK(r->line == 5);
+    }
+    r = di.lineForAddr(0x2015);
+    CHECK(r != nullptr);
+    if (r) CHECK(r->line == 12);
+    CHECK(di.lineForAddr(0x1fff) == nullptr);
+    CHECK(di.linesForRange(0x2000, 0x2010).size() == 2);
+    CHECK(di.linesForRange(0x2000, 0x2020).size() == 4);
+    CHECK(di.linesForRange(0x2008, 0x2009).size() == 1);
+    CHECK(di.linesForRange(0x3000, 0x4000).empty());
+    // Consistency with the per-function slice.
+    const auto it = di.funcs.find(0x2000);
+    CHECK(it != di.funcs.end());
+    if (it != di.funcs.end()) {
+        CHECK(it->second.lines.size() == di.linesForRange(0x2000, 0x2020).size());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1490,6 +1922,10 @@ int main() {
     testLineStrDegrade();
     testLoclistx();
     testRnglistx();
+    testInlineSites();
+    testClassAndSpec();
+    testSplitDwarf();
+    testLineApi();
     if (failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;

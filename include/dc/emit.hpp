@@ -119,6 +119,30 @@ struct LineMark {
 };
 using FnLineMarks = std::unordered_map<Addr, std::vector<LineMark>>;
 
+// DWARF DW_TAG_inlined_subroutine instance clipped to one function:
+// machine-address span(s) where an inlined callee's code was emitted,
+// the resolved callee name/signature, and the call-site source location.
+// Used to annotate emitted regions (`/* inlined: name */` comments) —
+// best-effort, since the IR carries no per-statement addresses.
+struct InlineMark {
+    Addr lowPc = 0;
+    Addr highPc = 0;  // exclusive end of the primary span; 0 = unbounded
+    // Extra discontiguous spans (DW_AT_ranges), [begin, end) pairs.
+    std::vector<std::pair<Addr, Addr>> ranges;
+    std::string name;        // resolved callee name ("" = unknown)
+    std::string retType;     // canonical return type ("" = unknown/void)
+    std::string callFile;    // call-site file ("" = unknown)
+    int callLine = 0;        // call-site line (0 = unknown)
+    std::string declFile;    // callee declaration file ("" = unknown)
+    int declLine = 0;
+    // Entry addresses of every span (lowPc plus each range begin), for
+    // "inlined code starts here" annotation points.
+    std::vector<Addr> entries() const;
+    // True when `addr` lies inside any span.
+    bool contains(Addr addr) const;
+};
+using FnInlineMarks = std::unordered_map<Addr, std::vector<InlineMark>>;
+
 // Analyst/db comments keyed by function entry address: each string is
 // emitted verbatim as a `//` line between the `/* name @ 0xADDR */` header
 // comment and the signature. Newlines inside a comment are folded to
@@ -191,7 +215,8 @@ EmitDocument emitFunction(
     // view's ProgramView::arch() descriptor is used instead, so RV64
     // images emit 64-bit types/address masking without an explicit arg.
     const ArchInfo& arch = rv32Arch(),
-    const FnComments* comments = nullptr);
+    const FnComments* comments = nullptr,
+    const FnInlineMarks* inlineMarks = nullptr);
 EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& elf, bool structure = true,
                         const TypeOverrides* typeOverrides = nullptr,
                         const StructOverrides* structOverrides = nullptr,
@@ -202,7 +227,8 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                         const ObjectAccessWidths* preFoldAccesses = nullptr,
                         // Same view-derived default as emitFunction.
                         const ArchInfo& arch = rv32Arch(),
-                        const FnComments* comments = nullptr);
+                        const FnComments* comments = nullptr,
+                        const FnInlineMarks* inlineMarks = nullptr);
 
 // Finalizes call-site argument counts (heuristic pass + known callee signatures)
 // and trims the lifted argument lists to match. Run before simplifyFunction so

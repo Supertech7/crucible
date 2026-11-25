@@ -35,6 +35,7 @@ constexpr uint64_t kTagClassType = 0x02;
 constexpr uint64_t kTagMember = 0x0d;
 constexpr uint64_t kTagLexicalBlock = 0x0b;
 constexpr uint64_t kTagInlinedSubroutine = 0x1d;
+constexpr uint64_t kTagInheritance = 0x1c;
 constexpr uint64_t kTagVariable = 0x34;
 constexpr uint64_t kTagVolatileType = 0x35;
 constexpr uint64_t kTagRestrictType = 0x37;
@@ -65,6 +66,8 @@ constexpr uint64_t kAttrStrOffsetsBase = 0x72;  // DWARF5 .debug_str_offsets
 constexpr uint64_t kAttrAddrBase = 0x73;        // DWARF5 .debug_addr
 constexpr uint64_t kAttrRanges = 0x55;          // DW_AT_ranges
 constexpr uint64_t kAttrRnglistsBase = 0x74;    // DWARF5 .debug_rnglists
+constexpr uint64_t kAttrDwoName = 0x76;         // DWARF5 split-DWARF .dwo file
+constexpr uint64_t kAttrGNUdwoName = 0x2130;    // GNU variant (DWARF4 .dwo)
 
 // DW_AT_encoding values (DW_ATE_*); verified against readelf output:
 // signed=5, unsigned=7, unsigned char=8.
@@ -850,6 +853,75 @@ void collectStructMembers(const CuContext& cu, const Die& sd, DwarfParam& prm) {
     if (prm.structName.empty()) return;
     collectAggregateMembers(cu, sd, prm.structMembers);
     if (prm.structMembers.empty()) prm.structName.clear();
+}
+
+// Reads one DW_TAG_formal_parameter DIE into prm: name, canonical type,
+// and pointee aggregate members. Returns false when the parameter cannot
+// contribute a usable type (artificial, abstract_origin reference,
+// missing/unresolvable DW_AT_type) — callers mark the signature
+// incomplete, matching the historical subprogram behavior.
+bool readParamDie(const CuContext& cu, const Die& pd, DwarfParam& prm) {
+    if (pd.attrs.count(kAttrArtificial) || pd.attrs.count(kAttrAbstractOrigin))
+        return false;
+    const auto nm = pd.attrs.find(kAttrName);
+    if (nm != pd.attrs.end()) prm.name = resolveStr(cu, nm->second);
+    const auto pt = pd.attrs.find(kAttrType);
+    if (pt == pd.attrs.end() || pt->second.kind != AttrKind::Ref)
+        return false;
+    std::unordered_set<uint32_t> visiting;
+    prm.type = resolveType(cu, static_cast<uint32_t>(pt->second.u), 0,
+                           visiting);
+    if (prm.type.empty()) return false;
+    if (const Die* sd =
+            structPointee(cu, static_cast<uint32_t>(pt->second.u)))
+        collectStructMembers(cu, *sd, prm);
+    return true;
+}
+
+// True when the DIE's direct children include a DW_TAG_formal_parameter.
+bool hasFormalParams(const CuContext& cu, const Die& d) {
+    const auto it = cu.children.find(d.offset);
+    if (it == cu.children.end()) return false;
+    for (uint32_t ci : it->second)
+        if (cu.dies[ci].tag == kTagFormalParameter) return true;
+    return false;
+}
+
+// Follows a DIE's DW_AT_abstract_origin / DW_AT_specification reference
+// chain (bounded depth, terminates on missing/self/cyclic references) to
+// the DIE carrying the signature. Per the DWARF rules this codebase
+// follows: concrete out-of-line copies keep their own low_pc but inherit
+// the signature from the origin DIE; member-function definitions reach
+// their in-class declaration through DW_AT_specification. Returns the
+// last DIE in the chain (the starting DIE itself when it has no refs).
+const Die* resolveSigDie(const CuContext& cu, uint32_t startOff) {
+    uint32_t cur = startOff;
+    const Die* sig = dieAt(cu, cur);
+    for (int depth = 0; depth < 8 && cur != 0xffffffffu; ++depth) {
+        const Die* od = dieAt(cu, cur);
+        if (!od) break;
+        sig = od;
+        uint32_t next = 0xffffffffu;
+        for (const uint64_t attr :
+             {kAttrAbstractOrigin, kAttrSpecification}) {
+            const auto it = od->attrs.find(attr);
+            if (it != od->attrs.end() && it->second.kind == AttrKind::Ref) {
+                next = static_cast<uint32_t>(it->second.u);
+                break;
+            }
+        }
+        if (next == 0xffffffffu || next == cur) break;
+        cur = next;
+    }
+    return sig;
+}
+
+// U64 attribute value of `d`, or `fallback` when absent/non-U64.
+uint64_t attrU64(const Die& d, uint64_t attr, uint64_t fallback = 0) {
+    const auto it = d.attrs.find(attr);
+    return it != d.attrs.end() && it->second.kind == AttrKind::U64
+               ? it->second.u
+               : fallback;
 }
 
 // Byte size of a DWARF type for slot-width gating: pointers/refs are
@@ -1816,8 +1888,13 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
             addrSize = r.u8();
         }
         if (!r.ok || unitEnd <= r.pos) break;
-        // DW_UT_compile = 1; type/split units have different headers.
-        if (version >= 5 && unitType != 1) {
+        // DW_UT_compile = 1. Split DWARF unit types share the same header
+        // layout and are parsed like compile units: DW_UT_skeleton (4)
+        // contributes dwo-name references (its DIEs carry no addresses),
+        // DW_UT_split_compile (5) is the .dwo-side unit that carries the
+        // real code DIEs when .debug_info.dwo sections are supplied.
+        // Type/split units (2/3) have different headers and stay skipped.
+        if (version >= 5 && unitType != 1 && unitType != 4 && unitType != 5) {
             r.pos = unitEnd;
             r.limit = r.d.size();
             continue;
@@ -1853,23 +1930,18 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
         r.pos = unitEnd;
         r.limit = r.d.size();
         r.ok = true;  // a malformed CU abandons only itself, not later CUs
-        if (!walked) continue;
-        // A well-formed CU's first DIE is the compile-unit DIE; every
-        // base/stmt_list attribute below is read from it unconditionally,
-        // so a crafted leading DIE of another tag would misdirect all
-        // downstream resolution for the unit.
-        if (cu.dies.empty() || cu.dies.front().tag != kTagCompileUnit)
-            continue;
+        if (!walked || cu.dies.empty()) continue;
 
         // DWARF5 indexed forms: DW_AT_str_offsets_base / DW_AT_addr_base
-        // on the CU DIE locate this CU's .debug_str_offsets/.debug_addr
+        // on the unit DIE locate this CU's .debug_str_offsets/.debug_addr
         // tables. Both point at the first entry (past the contribution
         // header) and may trail DIEs that already used strx/addrx forms,
         // so strx values resolve lazily in resolveStr and addrx indices
         // are patched here now that the base is known. This runs before
         // the line-table parse because DW_FORM_strx* in .debug_line file
-        // entries indexes this same .debug_str_offsets contribution.
-        if (!cu.dies.empty()) {
+        // entries indexes this same .debug_str_offsets contribution, and
+        // before dwo-name resolution so strx forms work there too.
+        {
             const auto& cd = cu.dies.front();
             const auto sb = cd.attrs.find(kAttrStrOffsetsBase);
             if (sb != cd.attrs.end() && sb->second.kind == AttrKind::U64)
@@ -1878,6 +1950,31 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
             if (ab != cd.attrs.end() && ab->second.kind == AttrKind::U64)
                 cu.addrBase = ab->second.u;
         }
+
+        // Split DWARF: skeleton (DW_UT_skeleton) and .dwo
+        // (DW_UT_split_compile) units name their .dwo file through
+        // DW_AT_dwo_name / DW_AT_GNU_dwo_name on the unit DIE. Record the
+        // names before the tag gate so skeleton units still surface them.
+        // Full split-DWARF resolution (locating and parsing the referenced
+        // .dwo files, or a .dwp package) is out of scope — the names are
+        // diagnostics for "debug info exists but lives elsewhere".
+        for (const uint64_t attr : {kAttrDwoName, kAttrGNUdwoName}) {
+            const auto it = cu.dies.front().attrs.find(attr);
+            if (it == cu.dies.front().attrs.end()) continue;
+            const std::string dn = resolveStr(cu, it->second);
+            if (!dn.empty() &&
+                std::find(info.dwoNames.begin(), info.dwoNames.end(), dn) ==
+                    info.dwoNames.end())
+                info.dwoNames.push_back(dn);
+        }
+
+        // A well-formed CU's first DIE is the compile-unit DIE; every
+        // base/stmt_list attribute below is read from it unconditionally,
+        // so a crafted leading DIE of another tag would misdirect all
+        // downstream resolution for the unit.
+        if (cu.dies.front().tag != kTagCompileUnit)
+            continue;
+
         // The CU DIE's DW_AT_stmt_list offsets into .debug_line; its file
         // table resolves DW_AT_decl_file indices to source names.
         if (!lineSec.empty() && !cu.dies.empty()) {
@@ -1937,10 +2034,13 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
         // Extract subprograms.
         for (const auto& d : cu.dies) {
             if (d.tag != kTagSubprogram) continue;
-            // Inlined instances carry call-site attributes; declaration-only
-            // DIEs carry no usable signature of their own.
-            if (d.attrs.count(kAttrCallFile) || d.attrs.count(kAttrCallLine) ||
-                d.attrs.count(kAttrSpecification))
+            // True inlined call-site instances carry call_file/call_line;
+            // declaration-only DIEs carry no usable signature of their
+            // own. DW_AT_specification does NOT disqualify: out-of-line
+            // member-function definitions reference their in-class
+            // declaration through it while keeping a concrete low_pc —
+            // resolveSigDie recovers the signature from the spec target.
+            if (d.attrs.count(kAttrCallFile) || d.attrs.count(kAttrCallLine))
                 continue;
             const auto lo = d.attrs.find(kAttrLowPc);
             uint64_t fnLo = 0;
@@ -1970,22 +2070,10 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
             }
             if (!haveLo) continue;
             // Concrete out-of-line copies of an abstract (inlined) function
-            // inherit their signature from the abstract_origin DIE.
-            const Die* sigDie = &d;
-            {
-                const auto ao = d.attrs.find(kAttrAbstractOrigin);
-                uint32_t cur = (ao != d.attrs.end() && ao->second.kind == AttrKind::Ref)
-                    ? static_cast<uint32_t>(ao->second.u) : 0xffffffffu;
-                for (int depth = 0; depth < 8 && cur != 0xffffffffu; ++depth) {
-                    const Die* od = dieAt(cu, cur);
-                    if (!od) break;
-                    sigDie = od;
-                    const auto ao2 = od->attrs.find(kAttrAbstractOrigin);
-                    if (ao2 == od->attrs.end() || ao2->second.kind != AttrKind::Ref)
-                        break;
-                    cur = static_cast<uint32_t>(ao2->second.u);
-                }
-            }
+            // and out-of-line member-function definitions inherit their
+            // signature from the abstract_origin / specification chain.
+            const Die* sigDie = resolveSigDie(cu, d.offset);
+            if (!sigDie) continue;
             DwarfFunc f;
             f.lowPc = static_cast<uint32_t>(fnLo);
             const auto hi = d.attrs.find(kAttrHighPc);
@@ -2016,9 +2104,15 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                 f.returnsVoid = true;
             }
             // Formal parameters: direct children of the signature DIE in
-            // declaration order.
+            // declaration order. When the signature DIE declares none but
+            // the concrete DIE does (out-of-line member-function
+            // definitions keep their parameter list — and locations — on
+            // the definition itself), the concrete DIE supplies them.
+            const Die* paramDie = sigDie;
+            if (!hasFormalParams(cu, *sigDie) && hasFormalParams(cu, d))
+                paramDie = &d;
             bool complete = true;
-            const auto cit = cu.children.find(sigDie->offset);
+            const auto cit = cu.children.find(paramDie->offset);
             if (cit != cu.children.end()) {
                 for (uint32_t ci : cit->second) {
                     const Die& pd = cu.dies[ci];
@@ -2027,26 +2121,11 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                         continue;
                     }
                     if (pd.tag != kTagFormalParameter) continue;
-                    if (pd.attrs.count(kAttrArtificial) ||
-                        pd.attrs.count(kAttrAbstractOrigin)) {
-                        complete = false;
-                        break;
-                    }
                     DwarfParam prm;
-                    const auto nm = pd.attrs.find(kAttrName);
-                    if (nm != pd.attrs.end()) prm.name = resolveStr(cu, nm->second);
-                    const auto pt = pd.attrs.find(kAttrType);
-                    if (pt == pd.attrs.end() || pt->second.kind != AttrKind::Ref) {
+                    if (!readParamDie(cu, pd, prm)) {
                         complete = false;
                         break;
                     }
-                    std::unordered_set<uint32_t> visiting;
-                    prm.type = resolveType(cu, static_cast<uint32_t>(pt->second.u),
-                                           0, visiting);
-                    if (prm.type.empty()) { complete = false; break; }
-                    if (const Die* sd = structPointee(
-                            cu, static_cast<uint32_t>(pt->second.u)))
-                        collectStructMembers(cu, *sd, prm);
                     // The parameter's home slot (spill slot at -O0) lets
                     // the emitter name `s0 - N` accesses after the param.
                     // Loclist entries contribute every fbreg offset found
@@ -2197,33 +2276,303 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
             }
             info.funcs[f.lowPc] = std::move(f);
         }
+
+        // DW_TAG_inlined_subroutine instances: recover each inlined call
+        // site's address span plus the callee signature resolved through
+        // its abstract_origin/specification chain. These DIEs are distinct
+        // from concrete out-of-line subprogram copies (which keep the
+        // subprogram tag and carry call_file/call_line ONLY when they are
+        // true inline instances — handled above), so no subprogram/signature
+        // confusion arises here.
+        for (const auto& d : cu.dies) {
+            if (d.tag != kTagInlinedSubroutine) continue;
+            DwarfInlineSite s;
+            const auto lo = d.attrs.find(kAttrLowPc);
+            if (lo != d.attrs.end() && lo->second.kind == AttrKind::U64)
+                s.lowPc = static_cast<Addr>(lo->second.u);
+            const auto hi = d.attrs.find(kAttrHighPc);
+            if (hi != d.attrs.end() && hi->second.kind == AttrKind::U64) {
+                const uint64_t endAddr =
+                    hi->second.uIsAddrForm
+                        ? hi->second.u
+                        : static_cast<uint64_t>(s.lowPc) + hi->second.u;
+                if (endAddr > s.lowPc && endAddr <= 0xffffffffull) {
+                    s.hasHighPc = true;
+                    s.highPc = static_cast<Addr>(endAddr);
+                }
+            }
+            const auto rg = d.attrs.find(kAttrRanges);
+            if (rg != d.attrs.end()) {
+                for (const RngEnt& e : resolveRanges(cu, rg->second)) {
+                    // Keep only wholly in-range, non-empty, u32-sized spans;
+                    // cap the count so a hostile rnglist cannot balloon the
+                    // record (real inline sites have a handful of ranges).
+                    if (e.end <= e.begin || e.end > 0xffffffffull ||
+                        s.ranges.size() >= 1024)
+                        continue;
+                    s.ranges.push_back({static_cast<Addr>(e.begin),
+                                        static_cast<Addr>(e.end)});
+                }
+            }
+            // A site needs at least one usable span to be annotatable.
+            if ((!s.hasHighPc || s.highPc <= s.lowPc) && s.ranges.empty())
+                continue;
+
+            // Signature chain: walk abstract_origin/specification refs from
+            // the instance outward. The FIRST DIE providing each field wins
+            // for name/decl location (nearest the instance is most
+            // specific); the chain end supplies the parameter list, same
+            // rule as concrete subprogram copies.
+            std::vector<const Die*> chain;
+            {
+                uint32_t cur = d.offset;
+                std::unordered_set<uint32_t> seen;
+                for (int depth = 0; depth < 8 && cur != 0xffffffffu;
+                     ++depth) {
+                    const Die* od = dieAt(cu, cur);
+                    if (!od || !seen.insert(cur).second) break;
+                    chain.push_back(od);
+                    uint32_t next = 0xffffffffu;
+                    for (const uint64_t attr :
+                         {kAttrAbstractOrigin, kAttrSpecification}) {
+                        const auto it = od->attrs.find(attr);
+                        if (it != od->attrs.end() &&
+                            it->second.kind == AttrKind::Ref) {
+                            next = static_cast<uint32_t>(it->second.u);
+                            break;
+                        }
+                    }
+                    if (next == 0xffffffffu || next == cur) break;
+                    cur = next;
+                }
+            }
+            const Die* sigDie = chain.empty() ? nullptr : chain.back();
+            if (sigDie && sigDie->offset != d.offset) {
+                for (const Die* cd2 : chain) {
+                    if (s.name.empty()) {
+                        const auto nm = cd2->attrs.find(kAttrName);
+                        if (nm != cd2->attrs.end())
+                            s.name = resolveStr(cu, nm->second);
+                    }
+                    const auto tt = cd2->attrs.find(kAttrType);
+                    if (!s.hasRetType && tt != cd2->attrs.end() &&
+                        tt->second.kind == AttrKind::Ref) {
+                        std::unordered_set<uint32_t> visiting;
+                        const std::string rt = resolveType(
+                            cu, static_cast<uint32_t>(tt->second.u), 0,
+                            visiting);
+                        if (!rt.empty()) {
+                            s.hasRetType = true;
+                            s.retType = rt;
+                        }
+                    }
+                    if (s.declFile.empty()) {
+                        const auto df = cd2->attrs.find(kAttrDeclFile);
+                        const auto dl = cd2->attrs.find(kAttrDeclLine);
+                        if (df != cd2->attrs.end() &&
+                            df->second.kind == AttrKind::U64 &&
+                            dl != cd2->attrs.end() &&
+                            dl->second.kind == AttrKind::U64 &&
+                            df->second.u < cu.lineFiles.size() &&
+                            !cu.lineFiles[df->second.u].empty()) {
+                            s.declFile = cu.lineFiles[df->second.u];
+                            s.declLine = static_cast<int>(dl->second.u);
+                        }
+                    }
+                }
+                if (sigDie && !s.hasRetType) {
+                    const auto tt = sigDie->attrs.find(kAttrType);
+                    if (tt == sigDie->attrs.end()) s.returnsVoid = true;
+                }
+                // Parameters: formal_parameter children of the chain-end
+                // DIE (the abstract declaration), same as subprograms.
+                bool complete = true;
+                const auto pcit = cu.children.find(sigDie->offset);
+                if (pcit != cu.children.end()) {
+                    for (uint32_t ci : pcit->second) {
+                        const Die& pd = cu.dies[ci];
+                        if (pd.tag == kTagUnspecifiedParameters) {
+                            s.variadic = true;
+                            continue;
+                        }
+                        if (pd.tag != kTagFormalParameter) continue;
+                        DwarfParam prm;
+                        if (!readParamDie(cu, pd, prm)) {
+                            complete = false;
+                            break;
+                        }
+                        s.params.push_back(std::move(prm));
+                    }
+                }
+                s.paramsComplete = complete;
+            }
+            // Call-site location lives on the instance DIE itself.
+            const auto cf = d.attrs.find(kAttrCallFile);
+            if (cf != d.attrs.end() && cf->second.kind == AttrKind::U64 &&
+                cf->second.u < cu.lineFiles.size())
+                s.callFile = cu.lineFiles[cf->second.u];
+            s.callLine = static_cast<int>(attrU64(d, kAttrCallLine));
+            // Enclosing subprogram = nearest subprogram ancestor.
+            uint32_t p = d.parent;
+            for (int depth = 0; depth < 64 && p != 0xffffffffu;
+                 ++depth) {
+                const Die* pd = dieAt(cu, p);
+                if (!pd) break;
+                if (pd->tag == kTagSubprogram) {
+                    s.callerLowPc =
+                        static_cast<Addr>(attrU64(*pd, kAttrLowPc));
+                    break;
+                }
+                if (!pd->hasParent) break;
+                p = pd->parent;
+            }
+            info.inlineSites.push_back(std::move(s));
+        }
+
+        // Named aggregate DIEs: class/struct/union metadata — byte size,
+        // base classes (DW_TAG_inheritance -> resolved type name), and
+        // member-function declaration names. Feeds future TypeFactory /
+        // struct-recovery consumers; per-parameter member layouts already
+        // flow through DwarfParam::structMembers.
+        for (const auto& d : cu.dies) {
+            if (d.tag != kTagClassType && d.tag != kTagStructureType &&
+                d.tag != kTagUnionType)
+                continue;
+            const auto nm = d.attrs.find(kAttrName);
+            if (nm == d.attrs.end()) continue;
+            DwarfClassInfo ci;
+            ci.name = resolveStr(cu, nm->second);
+            if (ci.name.empty()) continue;
+            ci.tag = d.tag;
+            const auto bs = d.attrs.find(kAttrByteSize);
+            if (bs != d.attrs.end() && bs->second.kind == AttrKind::U64 &&
+                bs->second.u <= static_cast<uint64_t>(
+                                      std::numeric_limits<int64_t>::max()))
+                ci.byteSize = static_cast<int64_t>(bs->second.u);
+            const auto cit = cu.children.find(d.offset);
+            if (cit != cu.children.end()) {
+                for (uint32_t cii : cit->second) {
+                    const Die& cd2 = cu.dies[cii];
+                    if (cd2.tag == kTagInheritance &&
+                        ci.baseClasses.size() < 256) {
+                        const auto bt = cd2.attrs.find(kAttrType);
+                        if (bt != cd2.attrs.end() &&
+                            bt->second.kind == AttrKind::Ref) {
+                            std::unordered_set<uint32_t> visiting;
+                            const Die* bd = peelQualifiers(
+                                cu, static_cast<uint32_t>(bt->second.u), 0,
+                                visiting);
+                            if (bd &&
+                                (bd->tag == kTagClassType ||
+                                 bd->tag == kTagStructureType ||
+                                 bd->tag == kTagUnionType)) {
+                                const std::string bn = aggregateName(cu, *bd);
+                                if (!bn.empty())
+                                    ci.baseClasses.push_back(bn);
+                            }
+                        }
+                    } else if (cd2.tag == kTagSubprogram &&
+                               ci.memberFunctions.size() < 256) {
+                        const auto mn = cd2.attrs.find(kAttrName);
+                        if (mn != cd2.attrs.end()) {
+                            const std::string mnn =
+                                resolveStr(cu, mn->second);
+                            if (!mnn.empty())
+                                ci.memberFunctions.push_back(mnn);
+                        }
+                    }
+                }
+            }
+            info.classes.push_back(std::move(ci));
+        }
+
+        // Accumulate this CU's line rows into the flat cross-CU table
+        // (sorted once after the unit loop).
+        info.lineRows.insert(info.lineRows.end(), cu.lineRows.begin(),
+                             cu.lineRows.end());
         info.ok = true;
     }
+    std::sort(info.inlineSites.begin(), info.inlineSites.end(),
+              [](const DwarfInlineSite& a, const DwarfInlineSite& b) {
+                  return a.lowPc != b.lowPc ? a.lowPc < b.lowPc
+                                            : a.highPc < b.highPc;
+              });
+    std::sort(info.lineRows.begin(), info.lineRows.end(),
+              [](const DwarfLineRow& a, const DwarfLineRow& b) {
+                  return a.addr < b.addr;
+              });
     return info;
 }
 
+// DwarfInlineSite span helpers (declared in dwarf.hpp).
+std::vector<Addr> DwarfInlineSite::entries() const {
+    std::vector<Addr> out;
+    out.push_back(lowPc);  // 0 is harmless: no emitted block starts there
+    for (const auto& r : ranges) out.push_back(r.first);
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+bool DwarfInlineSite::contains(Addr addr) const {
+    if (hasHighPc && addr >= lowPc && addr < highPc) return true;
+    for (const auto& r : ranges)
+        if (addr >= r.first && addr < r.second) return true;
+    return false;
+}
+
+const DwarfLineRow* DwarfInfo::lineForAddr(Addr addr) const {
+    // Rows are address-sorted; find the last row at or before addr.
+    const auto it = std::upper_bound(
+        lineRows.begin(), lineRows.end(), addr,
+        [](Addr a, const DwarfLineRow& r) { return a < r.addr; });
+    if (it == lineRows.begin()) return nullptr;
+    return &*(it - 1);
+}
+
+std::vector<DwarfLineRow> DwarfInfo::linesForRange(Addr lo, Addr hi) const {
+    std::vector<DwarfLineRow> out;
+    const auto first = std::lower_bound(
+        lineRows.begin(), lineRows.end(), lo,
+        [](const DwarfLineRow& r, Addr a) { return r.addr < a; });
+    const auto last = std::lower_bound(
+        first, lineRows.end(), hi,
+        [](const DwarfLineRow& r, Addr a) { return r.addr < a; });
+    out.assign(first, last);
+    return out;
+}
+
 DwarfInfo parseDwarf(const ElfFile& elf) {
-    const auto infoSec = elf.sectionBytes(".debug_info");
-    const auto abbrevSec = elf.sectionBytes(".debug_abbrev");
-    const auto strSec = elf.sectionBytes(".debug_str");
-    const auto lineStrSec = elf.sectionBytes(".debug_line_str");
-    const auto lineSec = elf.sectionBytes(".debug_line");
-    const auto loclistsSec = elf.sectionBytes(".debug_loclists");
-    const auto locSec = elf.sectionBytes(".debug_loc");
-    const auto addrSec = elf.sectionBytes(".debug_addr");
-    const auto strOffsetsSec = elf.sectionBytes(".debug_str_offsets");
-    const auto rnglistsSec = elf.sectionBytes(".debug_rnglists");
-    return parseDwarfSections(
-        infoSec ? *infoSec : std::span<const uint8_t>{},
-        abbrevSec ? *abbrevSec : std::span<const uint8_t>{},
-        strSec ? *strSec : std::span<const uint8_t>{},
-        lineStrSec ? *lineStrSec : std::span<const uint8_t>{},
-        lineSec ? *lineSec : std::span<const uint8_t>{},
-        loclistsSec ? *loclistsSec : std::span<const uint8_t>{},
-        addrSec ? *addrSec : std::span<const uint8_t>{},
-        locSec ? *locSec : std::span<const uint8_t>{},
-        strOffsetsSec ? *strOffsetsSec : std::span<const uint8_t>{},
-        rnglistsSec ? *rnglistsSec : std::span<const uint8_t>{});
+    // Section lookup with split-DWARF fallback: when a producer emitted
+    // .debug_*.dwo sections into the image (or the image IS a .dwo), the
+    // suffixed names carry the real DIEs while the plain skeleton units
+    // reference them by name. Prefer the plain sections; fall back per
+    // section so a mixed image still yields what it can.
+    const auto pick = [&](const char* name) -> std::span<const uint8_t> {
+        if (const auto s = elf.sectionBytes(name)) return *s;
+        const std::string dwo = std::string(name) + ".dwo";
+        if (const auto s = elf.sectionBytes(dwo)) return *s;
+        return {};
+    };
+    const auto infoSec = pick(".debug_info");
+    const auto abbrevSec = pick(".debug_abbrev");
+    const auto strSec = pick(".debug_str");
+    const auto lineStrSec = pick(".debug_line_str");
+    const auto lineSec = pick(".debug_line");
+    const auto loclistsSec = pick(".debug_loclists");
+    const auto locSec = pick(".debug_loc");
+    const auto addrSec = pick(".debug_addr");
+    const auto strOffsetsSec = pick(".debug_str_offsets");
+    const auto rnglistsSec = pick(".debug_rnglists");
+    DwarfInfo info = parseDwarfSections(
+        infoSec, abbrevSec, strSec, lineStrSec, lineSec, loclistsSec,
+        addrSec, locSec, strOffsetsSec, rnglistsSec);
+    // .debug_names is the DWARF5 accelerator index; recognized here so
+    // consumers can tell "index present" from "index parsed" — the index
+    // itself is not yet used for lookups.
+    info.hasDebugNames = elf.sectionBytes(".debug_names").has_value() ||
+                         elf.sectionBytes(".debug_names.dwo").has_value();
+    return info;
 }
 
 }  // namespace dc
