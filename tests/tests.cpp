@@ -3164,6 +3164,343 @@ void testBinaryImage() {
     CHECK(img.exportPatched().size() == 4);
 }
 
+void testBinaryImageElf64() {
+    // Synthetic little-endian ELF64 (EM_RISCV, ET_EXEC) exercising
+    // BinaryImage::loadElf64 end to end: two PT_LOAD segments (RX .text,
+    // RW .data + BSS tail), section headers with names, .symtab holding
+    // FUNC/OBJECT/local/UNDEF symbols, and a .rela.dyn table recorded
+    // into relocations (application deferred). No ELF64 fixtures or
+    // 64-bit toolchain exist, so the bytes are built in-code.
+    //
+    // Layout: ehdr(64) phdrs(2*56) .text(8) .data(32) .strtab(24)
+    //         .symtab(5*24) .rela.dyn(3*24) .shstrtab(54) pad shdrs(8*64)
+    size_t off = 64 + 2 * 56;
+    const size_t textOff = off; off += 8;
+    const size_t dataOff = off; off += 32;
+    const size_t strtabOff = off; off += 24;
+    const size_t symtabOff = off; off += 5 * 24;
+    const size_t relaOff = off; off += 3 * 24;
+    const size_t shstrOff = off; off += 54;
+    const size_t shoff = (off + 7) & ~static_cast<size_t>(7);
+    const size_t total = shoff + 8 * 64;
+    std::vector<uint8_t> bytes(total, 0);
+    const auto put16 = [&](size_t o, uint16_t v) {
+        bytes[o] = static_cast<uint8_t>(v);
+        bytes[o + 1] = static_cast<uint8_t>(v >> 8);
+    };
+    const auto put32 = [&](size_t o, uint32_t v) {
+        for (int i = 0; i < 4; ++i) bytes[o + i] = static_cast<uint8_t>(v >> (8 * i));
+    };
+    const auto put64 = [&](size_t o, uint64_t v) {
+        for (int i = 0; i < 8; ++i) bytes[o + i] = static_cast<uint8_t>(v >> (8 * i));
+    };
+
+    // ELF64 header: ET_EXEC, EM_RISCV, entry 0x1000.
+    bytes[0] = 0x7f; bytes[1] = 'E'; bytes[2] = 'L'; bytes[3] = 'F';
+    bytes[4] = 2;  // ELFCLASS64
+    bytes[5] = 1;  // ELFDATA2LSB
+    bytes[6] = 1;  // EV_CURRENT
+    put16(16, 2);        // ET_EXEC
+    put16(18, 243);      // EM_RISCV
+    put32(20, 1);
+    put64(24, 0x1000);   // e_entry -> .text
+    put64(32, 64);       // e_phoff
+    put64(40, shoff);    // e_shoff
+    put16(52, 64);       // e_ehsize
+    put16(54, 56);       // e_phentsize
+    put16(56, 2);        // e_phnum
+    put16(58, 64);       // e_shentsize
+    put16(60, 8);        // e_shnum
+    put16(62, 7);        // e_shstrndx
+
+    // Program headers (Elf64_Phdr): p_type, p_flags, p_offset, p_vaddr,
+    // p_paddr, p_filesz, p_memsz, p_align.
+    const auto putPh = [&](uint32_t idx, uint32_t ptype, uint32_t flags,
+                           uint64_t offset, uint64_t vaddr,
+                           uint64_t filesz, uint64_t memsz) {
+        const size_t p = 64 + static_cast<size_t>(idx) * 56;
+        put32(p + 0, ptype);
+        put32(p + 4, flags);
+        put64(p + 8, offset);
+        put64(p + 16, vaddr);
+        put64(p + 24, vaddr);  // p_paddr
+        put64(p + 32, filesz);
+        put64(p + 40, memsz);
+        put64(p + 48, 0x1000); // p_align
+    };
+    putPh(0, 1, 5, textOff, 0x1000, 8, 8);     // PT_LOAD R+X .text
+    putPh(1, 1, 6, dataOff, 0x2000, 32, 48);   // PT_LOAD R+W .data + 16B BSS
+
+    put32(textOff, 0x00000013u);       // nop
+    put32(textOff + 4, 0x00008067u);   // ret (bytes only; RV64 not lifted)
+    put32(dataOff, 0x11223344u);       // gvar = 0x11223344 (.data @ 0x2000)
+
+    // .strtab: "\0add\0gvar\0extfn\0localfn\0" — name offsets 1, 5, 10, 16.
+    const char* strtab = "\0add\0gvar\0extfn\0localfn\0";
+    for (size_t i = 0; i < 24; ++i)
+        bytes[strtabOff + i] = static_cast<uint8_t>(strtab[i]);
+
+    // .symtab (5 x 24-byte Elf64_Sym): null, add (FUNC global .text),
+    // gvar (OBJECT global .data), extfn (FUNC global UNDEF),
+    // localfn (FUNC local .text).
+    const auto putSym = [&](uint32_t idx, uint32_t name, uint8_t info,
+                            uint16_t shndx, uint64_t value, uint64_t size) {
+        const size_t o = symtabOff + idx * 24;
+        put32(o + 0, name);
+        bytes[o + 4] = info;
+        bytes[o + 5] = 0;  // st_other
+        put16(o + 6, shndx);
+        put64(o + 8, value);
+        put64(o + 16, size);
+    };
+    putSym(1, 1, 0x12, 1, 0x1000, 8);   // add: STB_GLOBAL|STT_FUNC
+    putSym(2, 5, 0x11, 2, 0x2000, 4);   // gvar: STB_GLOBAL|STT_OBJECT
+    putSym(3, 10, 0x12, 0, 0, 0);       // extfn: STB_GLOBAL|STT_FUNC UNDEF
+    putSym(4, 16, 0x02, 1, 0x1004, 4);  // localfn: STB_LOCAL|STT_FUNC
+
+    // .rela.dyn (3 x 24-byte Elf64_Rela): r_offset, r_info=(sym<<32)|type,
+    // r_addend. Recorded only — relocations are not applied.
+    const auto putRela = [&](uint32_t idx, uint64_t rOffset, uint64_t sym,
+                             uint32_t type, int64_t addend) {
+        const size_t o = relaOff + idx * 24;
+        put64(o + 0, rOffset);
+        put64(o + 8, (sym << 32) | type);
+        put64(o + 16, static_cast<uint64_t>(addend));
+    };
+    putRela(0, 0x2008, 1, 2, 0);        // R_RISCV_64        -> add (0x1000)
+    putRela(1, 0x2010, 0, 3, 0x1050);   // R_RISCV_RELATIVE  -> addend 0x1050
+    putRela(2, 0x2018, 3, 5, 0);        // R_RISCV_JUMP_SLOT -> extfn (undef)
+
+    // .shstrtab name offsets: .text=1 .data=7 .bss=13 .symtab=18
+    //                        .strtab=26 .rela.dyn=34 .shstrtab=44
+    const char* shstr =
+        "\0.text\0.data\0.bss\0.symtab\0.strtab\0.rela.dyn\0.shstrtab\0";
+    for (size_t i = 0; i < 54; ++i)
+        bytes[shstrOff + i] = static_cast<uint8_t>(shstr[i]);
+
+    // Section headers (Elf64_Shdr): name,type,flags,addr,offset,size,
+    // link,info,addralign,entsize.
+    const auto putShdr = [&](uint32_t idx, uint32_t name, uint32_t type,
+                             uint64_t flags, uint64_t addr, uint64_t offset,
+                             uint64_t size, uint32_t link, uint64_t entsize) {
+        const size_t o = shoff + idx * 64;
+        put32(o + 0, name);
+        put32(o + 4, type);
+        put64(o + 8, flags);
+        put64(o + 16, addr);
+        put64(o + 24, offset);
+        put64(o + 32, size);
+        put32(o + 40, link);
+        put32(o + 44, 0);  // sh_info
+        put64(o + 48, 8);  // sh_addralign
+        put64(o + 56, entsize);
+    };
+    putShdr(1, 1, 1, 0x6, 0x1000, textOff, 8, 0, 0);       // .text AX
+    putShdr(2, 7, 1, 0x3, 0x2000, dataOff, 32, 0, 0);     // .data WA
+    putShdr(3, 13, 8, 0x3, 0x2020, 0, 16, 0, 0);          // .bss NOBITS WA
+    putShdr(4, 18, 2, 0, 0, symtabOff, 5 * 24, 5, 24);    // .symtab
+    putShdr(5, 26, 3, 0, 0, strtabOff, 24, 0, 0);         // .strtab
+    putShdr(6, 34, 4, 0, 0, relaOff, 3 * 24, 4, 24);      // .rela.dyn
+    putShdr(7, 44, 3, 0, 0, shstrOff, 54, 0, 0);          // .shstrtab
+
+    const char* path = "dc_test_image64.elf";
+    const auto writeFile = [&](const std::vector<uint8_t>& data, size_t len) {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(len));
+    };
+    writeFile(bytes, total);
+
+    auto imgRes = dc::BinaryImage::loadElf64(path);
+    CHECK(imgRes.has_value());
+    if (!imgRes) {
+        std::cerr << "testBinaryImageElf64 load failed: " << imgRes.error
+                  << "\n";
+        std::remove(path);
+        return;
+    }
+    dc::BinaryImage& img = *imgRes;  // non-const: patch layer mutates
+
+    // Scalar properties.
+    CHECK(img.arch() == dc::ArchId::RV64);
+    CHECK(img.imageBase() == 0x1000);
+    CHECK(img.entry() == 0x1000);
+    CHECK(img.entryPoints.size() == 1 && img.entryPoints[0] == 0x1000);
+
+    // Segments: PT_LOAD order preserved, perms from p_flags, memsz >
+    // filesz zero-fill on the second.
+    CHECK(img.segments.size() == 2);
+    if (img.segments.size() == 2) {
+        const auto& s0 = img.segments[0];
+        CHECK(s0.vaddr == 0x1000 && s0.filesz == 8 && s0.memsz == 8);
+        CHECK(dc::hasPerm(s0.perms, dc::Perm::Read));
+        CHECK(dc::hasPerm(s0.perms, dc::Perm::Exec));
+        CHECK(!dc::hasPerm(s0.perms, dc::Perm::Write));
+        const auto& s1 = img.segments[1];
+        CHECK(s1.vaddr == 0x2000 && s1.filesz == 32 && s1.memsz == 48);
+        CHECK(dc::hasPerm(s1.perms, dc::Perm::Read));
+        CHECK(dc::hasPerm(s1.perms, dc::Perm::Write));
+        CHECK(!dc::hasPerm(s1.perms, dc::Perm::Exec));
+    }
+
+    // view()/readU32 over file-backed and zero-filled bytes.
+    auto textView = img.view(0x1000, 8);
+    CHECK(textView.has_value() && textView->size() == 8);
+    if (textView) {
+        CHECK((*textView)[0] == 0x13 && (*textView)[4] == 0x67);
+    }
+    CHECK(img.readU32(0x2000).value_or(0) == 0x11223344u);
+    auto bssView = img.view(0x2028, 8);  // inside memsz tail, past filesz
+    CHECK(bssView.has_value() && bssView->size() == 8);
+    if (bssView) {
+        for (uint8_t b : *bssView) CHECK(b == 0);
+    }
+    CHECK(!img.view(0x9000, 4).has_value());
+
+    // Permission queries track the PT_LOAD flags.
+    CHECK(img.isExecutable(0x1000, 8));
+    CHECK(!img.isWritable(0x1000, 8));
+    CHECK(img.isWritable(0x2000, 32));
+    CHECK(img.isReadable(0x2030 - 1, 1));
+
+    // Sections: names via shstrtab, SHF->Perms, SHT_NOBITS->Nobits.
+    const dc::ImageSection* text = img.sectionAt(0x1000);
+    CHECK(text && text->name == ".text");
+    if (text) {
+        CHECK(dc::hasPerm(text->perms, dc::Perm::Exec));
+        CHECK(text->fileBacked);
+    }
+    const dc::ImageSection* data = img.sectionAt(0x2010);
+    CHECK(data && data->name == ".data");
+    const dc::ImageSection* bss = img.sectionAt(0x2024);
+    CHECK(bss && bss->name == ".bss");
+    if (bss) {
+        CHECK(dc::hasPerm(bss->perms, dc::Perm::Nobits));
+        CHECK(!bss->fileBacked);
+    }
+    CHECK(img.sections.size() == 8);
+
+    // Symbols: add=Function, gvar=Object, localfn=Function (local, still
+    // in symbols), extfn=External import.
+    const dc::ImageSymbol* add = nullptr;
+    const dc::ImageSymbol* gvar = nullptr;
+    const dc::ImageSymbol* localfn = nullptr;
+    const dc::ImageSymbol* extfn = nullptr;
+    for (const auto& s : img.symbols) {
+        if (s.name == "add") add = &s;
+        if (s.name == "gvar") gvar = &s;
+        if (s.name == "localfn") localfn = &s;
+        if (s.name == "extfn") extfn = &s;
+    }
+    CHECK(add && add->kind == dc::SymbolKind::Function && add->value == 0x1000);
+    CHECK(gvar && gvar->kind == dc::SymbolKind::Object && gvar->value == 0x2000);
+    CHECK(localfn && localfn->kind == dc::SymbolKind::Function &&
+          localfn->value == 0x1004);
+    CHECK(extfn && extfn->kind == dc::SymbolKind::External);
+    CHECK(img.imports.size() == 1 && img.imports[0].name == "extfn");
+    // Exports = defined non-local: add + gvar (localfn is STB_LOCAL,
+    // extfn is UNDEF).
+    CHECK(img.exports.size() == 2);
+
+    // Relocations recorded, not applied: kinds, offsets, addends,
+    // resolved targets, symbol names.
+    CHECK(img.relocations.size() == 3);
+    if (img.relocations.size() == 3) {
+        CHECK(img.relocations[0].offset == 0x2008);
+        CHECK(img.relocations[0].kind == dc::RelocKind::Absolute64);
+        CHECK(img.relocations[0].target == 0x1000);
+        CHECK(img.relocations[0].symbol == "add");
+        CHECK(img.relocations[1].offset == 0x2010);
+        CHECK(img.relocations[1].kind == dc::RelocKind::Relative);
+        CHECK(img.relocations[1].addend == 0x1050);
+        CHECK(img.relocations[1].target == 0x1050);
+        CHECK(img.relocations[2].offset == 0x2018);
+        CHECK(img.relocations[2].kind == dc::RelocKind::JumpSlot);
+        CHECK(img.relocations[2].symbol == "extfn");
+    }
+    // Relocation application deferred: .data bytes are the file bytes,
+    // not fixup results.
+    CHECK(img.readU32(0x2008).value_or(0) == 0);
+
+    // Hashing is deterministic across loads of the same file.
+    CHECK(img.sha256().size() == 64);
+    writeFile(bytes, total);
+    auto img2 = dc::BinaryImage::loadElf64(path);
+    CHECK(img2.has_value());
+    if (img2) {
+        CHECK(img2->sha256() == img.sha256());
+        CHECK(img2->fingerprint() == img.fingerprint());
+    }
+
+    // Patch layer works on ELF64-backed segments.
+    const uint8_t patchWord[4] = {0x44, 0x33, 0x22, 0x11};
+    auto orig = img.patchBytes(0x2004, std::span<const uint8_t>(patchWord, 4));
+    CHECK(orig.has_value());
+    if (orig) CHECK(img.restoreBytes(0x2004, *orig));
+    CHECK(img.readU32(0x2004).value_or(0) == 0);
+
+    // Format dispatcher: EI_CLASS=2 routes to the ELF64 loader.
+    auto viaLoad = dc::BinaryImage::load(path);
+    CHECK(viaLoad.has_value());
+    if (viaLoad) CHECK(viaLoad->arch() == dc::ArchId::RV64);
+
+    // ---- robustness: malformed inputs fail cleanly, never crash ----
+    // Truncations at every structural boundary must produce a Result
+    // failure (or, where the truncated prefix still forms a valid image,
+    // are simply not exercised — all cuts below precede the section
+    // table tail or cut inside required tables).
+    const size_t cuts[] = {16, 63, 100, textOff, textOff + 4, dataOff + 8,
+                           strtabOff + 4, symtabOff + 10, relaOff + 20,
+                           shoff, shoff + 300, total - 1};
+    for (size_t cut : cuts) {
+        writeFile(bytes, cut);
+        auto bad = dc::BinaryImage::loadElf64(path);
+        CHECK(!bad.has_value());
+    }
+
+    // Header mutations: wrong class, wrong endianness, wrong machine.
+    {
+        std::vector<uint8_t> m = bytes;
+        m[4] = 1;  // EI_CLASS=ELFCLASS32 -> loadElf64 must refuse
+        writeFile(m, total);
+        CHECK(!dc::BinaryImage::loadElf64(path).has_value());
+        m = bytes;
+        m[5] = 2;  // ELFDATA2MSB -> big-endian unsupported
+        writeFile(m, total);
+        CHECK(!dc::BinaryImage::loadElf64(path).has_value());
+        m = bytes;
+        m[18] = 62;  // e_machine low byte -> EM_X86_64
+        writeFile(m, total);
+        CHECK(!dc::BinaryImage::loadElf64(path).has_value());
+    }
+
+    // Hostile sizes: oversized p_memsz trips the segment-byte cap, and
+    // p_filesz beyond EOF fails the file-range check.
+    {
+        std::vector<uint8_t> m = bytes;
+        const size_t p = 64 + 56;  // phdr 1
+        for (int i = 0; i < 8; ++i)
+            m[p + 40 + i] = static_cast<uint8_t>(
+                (1ull << 32) >> (8 * i));  // memsz = 4 GiB > 1 GiB cap
+        writeFile(m, total);
+        CHECK(!dc::BinaryImage::loadElf64(path).has_value());
+        m = bytes;
+        for (int i = 0; i < 8; ++i)
+            m[64 + 32 + i] = static_cast<uint8_t>(0x10000ull >> (8 * i));
+        // phdr 0 filesz = 0x10000 >> file size -> out of bounds
+        writeFile(m, total);
+        CHECK(!dc::BinaryImage::loadElf64(path).has_value());
+    }
+
+    // Dispatcher rejects non-ELF input.
+    {
+        std::vector<uint8_t> junk = {'n', 'o', 't', ' ', 'e', 'l', 'f'};
+        writeFile(junk, junk.size());
+        CHECK(!dc::BinaryImage::load(path).has_value());
+    }
+    std::remove(path);
+}
+
 void testIndirectJumpCfg() {
     // Code after an indirect jump is reachable only through the statically
     // unknown indirect edge (e.g. jump-table case bodies). buildFunction must
@@ -12478,6 +12815,7 @@ int main() {
     testElfLoader();
     testElfRelocations();
     testBinaryImage();
+    testBinaryImageElf64();
     testIndirectJumpCfg();
     testEmitPolish();
     testFrameRecovery();

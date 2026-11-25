@@ -249,6 +249,21 @@ public:
     // over — ElfFile applies them during load() and keeps no raw table.
     static BinaryImage fromElf(const ElfFile& elf);
 
+    // ---- ELF64 loader (Phase 1, Workstream 1) ----
+    // Loads a 64-bit little-endian RISC-V ELF (EI_CLASS=2, EM_RISCV;
+    // ET_EXEC/ET_DYN/ET_REL) directly into a BinaryImage: PT_LOAD ->
+    // segments, section headers -> sections, .symtab/.dynsym ->
+    // symbols/imports/exports, e_entry -> entryPoints, SHT_RELA/SHT_REL
+    // -> relocations (recorded, NOT applied). arch() reports RV64; the
+    // ElfFile pipeline and analyze()/lifter remain ELF32-only, so an
+    // ELF64 image is metadata for the db/disasm layers, not yet
+    // decompilable. Deferred: RELA application, .init_array secondary
+    // entries, big-endian ELF64.
+    static Result<BinaryImage> loadElf64(const std::string& path);
+    // Format-sniffing dispatcher: EI_CLASS 1 -> ElfFile::load + fromElf
+    // (ELF32/RV32), EI_CLASS 2 -> loadElf64, anything else -> failure.
+    static Result<BinaryImage> load(const std::string& path);
+
 private:
     // Segment byte storage, index-aligned with `segments`.
     std::vector<std::vector<uint8_t>> segmentData_;
