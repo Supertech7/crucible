@@ -131,6 +131,7 @@ compatible. `--load` warns when the ELF fingerprint differs.
 |---|---|
 | `--reproj FILE` | Build/refresh a `.reproj` SQLite project database for the input image: imports segments/symbols, runs auto-analysis (functions, items, xrefs), and prints per-table row counts. Idempotent — an existing database whose image `sha256` matches is left untouched; a fingerprint mismatch is a hard error (it will not overwrite analyst work). Works with `--raw`. `--jobs` does not apply (analysis is single-threaded); `--progress` reports analyzer progress. |
 | `--reproj-info FILE` | Print a `.reproj` database's metadata (`image_sha256`, `schema_version`, …) and per-table row counts, then exit. Standalone — no ELF input needed. |
+| `--db-decompile FILE` | Decompile the ELF input using analyst edits stored in the `.reproj` database. Requires the ELF positional; composes with `--func`/`--all`/`--output`/etc. Applies: User-priority symbol renames (like `--rename`), `--db-type` retypes (parsed with the `--type` signature grammar), saved per-function emission metadata (struct layouts, register names, frame slots, source locations, line marks — the `functions.proto` extras written by `.dcproj` import and future edit ops), and comments (emitted as `//` lines above each function; comment kind is not distinguished). **Precedence: db edits win** over DWARF/`--load`/`--type`/`--rename` for the functions they cover — they are explicit analyst actions applied last. The database's image fingerprint is verified against the loaded ELF (mismatch is a hard error). Decompilation still lifts from the ELF bytes: db `byte_patches` and pending re-analysis (`dirty_functions`) are not applied — functions marked dirty still decompile from current bytes. Cannot be combined with `--reproj` or `--db-*` edit flags. |
 | `--db-<op> FILE …` | Interactive edits to an existing `.reproj` database (standalone — no ELF input). Each op carries its own `FILE`; ops may be mixed freely in one invocation. Consecutive edits are committed as a single "interactive edits" transaction (one undo step); any failure rolls the whole batch back. |
 
 `--db-<op>` subcommands:
@@ -156,9 +157,11 @@ the analyzer refresh code items and xrefs over the edited layout.
 `--reproj` is a build mode: decompile-selection flags (`--func`, `--all`,
 dumps, `--output`, `--save`) are ignored; inventory/query flags
 (`--list`, `--json`, `--search`, `--emulate`, call-graph queries) still
-take precedence. Decompiling *from* the database is not yet wired — the
-lifter still needs the ELF/`--raw` input. Delete the `.reproj` file to
-force a full rebuild.
+take precedence. Decompiling *from* the database is not yet fully wired —
+`--db-decompile FILE` applies the analyst edits on top of the normal ELF
+pipeline, but the lifter still needs the ELF/`--raw` input (db
+`byte_patches` and pending re-analysis are not applied). Delete the
+`.reproj` file to force a full rebuild.
 
 ### MCP server (agent interface)
 

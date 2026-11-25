@@ -74,6 +74,7 @@ add_executable(riscv-decomp
     src/cli/output.cpp
     src/cli/pipeline.cpp
     src/cli/reproj.cpp
+    src/cli/dbemit.cpp
 )
 target_link_libraries(riscv-decomp PRIVATE dc)
 

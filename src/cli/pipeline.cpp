@@ -1,5 +1,7 @@
 #include "cli_internal.hpp"
 
+#include "dc/db.hpp"  // ReprojDb (std::optional member needs the full type)
+
 namespace dc {
 namespace clidetail {
 
@@ -24,9 +26,13 @@ bool canonicalType(const std::string& tok, std::string& canon) {
     return true;
 }
 
+}  // namespace
+
 // SIG grammar: `void` | TYPE | TYPE(p0,p1,...) | void(p0,...)
 // A bare TYPE overrides only the return type; the parenthesized list
-// replaces the whole parameter list (`()` means zero params).
+// replaces the whole parameter list (`()` means zero params). Shared
+// with the --db-decompile retype path (dbemit.cpp) — declared in
+// cli_internal.hpp.
 bool parseSigOverride(const std::string& spec, dc::SigOverride& out,
                       std::string& error) {
     const size_t paren = spec.find('(');
@@ -80,8 +86,6 @@ bool parseSigOverride(const std::string& spec, dc::SigOverride& out,
     }
     return true;
 }
-
-}  // namespace
 
 int buildContext(const CliOptions& opt, PipelineContext& ctx) {
     // Persistent context members (see PipelineContext). `functions`
@@ -688,6 +692,28 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         return runReprojBuild(opt, ctx);
     }
 
+    // --db-decompile FILE: the normal ELF pipeline, but analyst overrides
+    // (User-priority symbol renames, retypes, functions.proto extras,
+    // comments) are sourced from the .reproj database. The db is opened
+    // and fingerprint-checked here; renames apply BEFORE function
+    // selection so --func resolves db names too. The extras/comment
+    // merge happens once inside the ctx.metaDone block below (same
+    // once-per-context rule as the DWARF/project merge).
+    std::optional<dc::ReprojDb> dbDecomp;
+    dc::FnComments dbComments;
+    if (!opt.dbDecompilePath.empty()) {
+        auto opened = openDbForDecompile(opt, ctx);
+        if (!opened) {
+            std::cerr << "error: " << opened.error << "\n";
+            return 1;
+        }
+        dbDecomp.emplace(std::move(*opened.value));
+        if (auto r = applyDbRenames(*dbDecomp, *elf, ctx.discovered); !r) {
+            std::cerr << "error: " << r.error << "\n";
+            return 1;
+        }
+    }
+
     std::vector<const dc::ElfSymbol*> selected;
     // --xrefs/--refs are whole-program queries: without an explicit --func
     // they scan every function rather than listing and exiting.
@@ -1193,6 +1219,16 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             if (df.variadic) ov.variadic = true;
         }
     }
+    // --db-decompile: db analyst edits merge LAST so they win over
+    // DWARF/project/--type data for the functions they cover (explicit
+    // analyst actions are the strongest signal). Renames already applied
+    // above; this merges retypes, functions.proto extras, and comments.
+    if (dbDecomp) {
+        if (auto r = mergeDbOverrides(*dbDecomp, ctx, dbComments); !r) {
+            std::cerr << "error: " << r.error << "\n";
+            return 1;
+        }
+    }
     ctx.metaDone = true;
     }
 
@@ -1236,7 +1272,8 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         frameSlots.empty() ? nullptr : &frameSlots,
         sourceLocs.empty() ? nullptr : &sourceLocs,
         lineMarks.empty() ? nullptr : &lineMarks,
-        preFoldAccesses.empty() ? nullptr : &preFoldAccesses);
+        preFoldAccesses.empty() ? nullptr : &preFoldAccesses,
+        rv32Arch(), dbComments.empty() ? nullptr : &dbComments);
     const std::string& output = outputDoc.text;
     if (stats) {
         const double elapsedMs = std::chrono::duration<double, std::milli>(
@@ -1304,6 +1341,8 @@ static std::string contextKey(const CliOptions& opt) {
         contextKeyAdd(key, f);
         contextKeyAdd(key, s);
     }
+    contextKeyAdd(key, opt.dbDecompilePath);
+    contextKeyStamp(key, opt.dbDecompilePath);
     return key;
 }
 // streambuf that merges stdout+stderr writes into one string, in order,
@@ -1390,6 +1429,26 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
     // input, so it bypasses the positional-path requirement entirely.
     if (!opt.reprojInfoPath.empty()) {
         return runReprojInfo(opt.reprojInfoPath);
+    }
+
+    // --db-decompile needs the ELF pipeline context, so it requires the
+    // positional input and cannot be combined with the standalone
+    // --reproj build or --db-* edit batches.
+    if (!opt.dbDecompilePath.empty()) {
+        if (opt.path.empty()) {
+            std::cerr << "error: --db-decompile requires an ELF input file\n";
+            return 2;
+        }
+        if (!opt.dbOps.empty()) {
+            std::cerr << "error: --db-decompile cannot be combined with "
+                         "--db-* edit flags\n";
+            return 2;
+        }
+        if (!opt.reprojPath.empty()) {
+            std::cerr << "error: --db-decompile cannot be combined with "
+                         "--reproj\n";
+            return 2;
+        }
     }
 
     // --db-* interactive edits are likewise standalone: each op carries

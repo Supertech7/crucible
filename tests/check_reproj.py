@@ -184,7 +184,52 @@ def main() -> int:
         check(bad3.returncode != 0,
               "--db-* accepted an ELF positional input")
 
-    print("reproj: build/info/idempotent/mismatch/edit checks OK")
+        # 7. --db-decompile FILE: analyst edits flow into the emitted
+        #    pseudocode. Baseline first (no db), then rename + retype +
+        #    comment, then assert all three appear and the output differs.
+        dbase = run(args.decomp, "--func", faddr, args.elf)
+        check(dbase.returncode == 0,
+              f"baseline --func decompile failed: {dbase.stderr.decode()}")
+        base_out = dbase.stdout.decode()
+        check("db_decompile_fn" not in base_out,
+              "baseline output unexpectedly contains the db rename")
+
+        e7 = run(args.decomp, "--db-rename", reproj, faddr,
+                 "db_decompile_fn",
+                 "--db-type", reproj, faddr, "uint32_t(uint32_t)",
+                 "--db-comment", reproj, faddr, "decompile bridge check")
+        check(e7.returncode == 0,
+              f"--db-decompile setup edits failed: {e7.stderr.decode()}")
+
+        d1 = run(args.decomp, args.elf, "--db-decompile", reproj,
+                 "--func", faddr)
+        check(d1.returncode == 0,
+              f"--db-decompile --func failed: {d1.stderr.decode()}")
+        out1 = d1.stdout.decode()
+        check("db_decompile_fn" in out1,
+              "--db-decompile did not apply the db rename")
+        check("uint32_t db_decompile_fn(" in out1,
+              "--db-decompile did not apply the db retype")
+        check("decompile bridge check" in out1,
+              "--db-decompile did not emit the db comment")
+        check(out1 != base_out,
+              "--db-decompile output identical to non-db decompile")
+
+        # --all path picks up the same overrides.
+        d2 = run(args.decomp, args.elf, "--db-decompile", reproj, "--all")
+        check(d2.returncode == 0 and b"db_decompile_fn" in d2.stdout,
+              "--db-decompile --all missed the db rename")
+
+        # Error paths: missing ELF positional, fingerprint mismatch.
+        bad4 = run(args.decomp, "--db-decompile", reproj)
+        check(bad4.returncode != 0,
+              "--db-decompile without an ELF input was accepted")
+        bad5 = run(args.decomp, "--raw", "0x1000", "--db-decompile",
+                   reproj, args.raw)
+        check(bad5.returncode != 0 and b"different image" in bad5.stderr,
+              "--db-decompile accepted a fingerprint-mismatched db")
+
+    print("reproj: build/info/idempotent/mismatch/edit/decompile checks OK")
     return 0
 
 

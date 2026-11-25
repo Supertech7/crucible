@@ -119,6 +119,14 @@ struct LineMark {
 };
 using FnLineMarks = std::unordered_map<Addr, std::vector<LineMark>>;
 
+// Analyst/db comments keyed by function entry address: each string is
+// emitted verbatim as a `//` line between the `/* name @ 0xADDR */` header
+// comment and the signature. Newlines inside a comment are folded to
+// spaces by the emitter. Populated by the --db-decompile bridge from the
+// .reproj comments table (comment kind is not distinguished — pre/post/
+// eol all print above the function in phase 1).
+using FnComments = std::unordered_map<Addr, std::vector<std::string>>;
+
 // One classified token of emitted C text, for bidirectional token mapping
 // (C token -> machine address / symbol / variable / type). Coordinates are
 // 1-based line numbers and 0-based byte columns; `colEnd` is exclusive and
@@ -179,7 +187,8 @@ EmitDocument emitFunction(
     const FnFrameSlots* frameSlots = nullptr,
     const FnSourceLocs* sourceLocs = nullptr,
     const FnLineMarks* lineMarks = nullptr,
-    const ArchInfo& arch = rv32Arch());
+    const ArchInfo& arch = rv32Arch(),
+    const FnComments* comments = nullptr);
 EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, bool structure = true,
                         const TypeOverrides* typeOverrides = nullptr,
                         const StructOverrides* structOverrides = nullptr,
@@ -188,7 +197,8 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, b
                         const FnSourceLocs* sourceLocs = nullptr,
                         const FnLineMarks* lineMarks = nullptr,
                         const ObjectAccessWidths* preFoldAccesses = nullptr,
-                        const ArchInfo& arch = rv32Arch());
+                        const ArchInfo& arch = rv32Arch(),
+                        const FnComments* comments = nullptr);
 
 // Finalizes call-site argument counts (heuristic pass + known callee signatures)
 // and trims the lifted argument lists to match. Run before simplifyFunction so

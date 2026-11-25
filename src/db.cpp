@@ -55,6 +55,10 @@ namespace {
 
 constexpr const char* kSchemaVersionKey = "schema_version";
 
+// Defined in the PB (de)serialization block near the bottom of this file
+// (functions.proto format, shared with serializeExtras).
+bool deserializeExtras(std::span<const uint8_t> d, FunctionExtras& out);
+
 std::string nowString() {
     return std::to_string(static_cast<long long>(std::time(nullptr)));
 }
@@ -1770,6 +1774,31 @@ Result<std::vector<FunctionRow>> ReprojDb::functions() {
     return Result<std::vector<FunctionRow>>::success(std::move(out));
 }
 
+Result<std::optional<FunctionExtras>> ReprojDb::functionExtras(Addr addr) {
+    if (!db_)
+        return Result<std::optional<FunctionExtras>>::failure(
+            "database is not open");
+    auto st = prepare("SELECT proto FROM functions WHERE addr=?1");
+    if (!st)
+        return Result<std::optional<FunctionExtras>>::failure(st.error);
+    if (auto b = bindInt(st->s, 1, static_cast<int64_t>(addr)); !b)
+        return Result<std::optional<FunctionExtras>>::failure(b.error);
+    auto r = stepRow(st->s, db_);
+    if (!r)
+        return Result<std::optional<FunctionExtras>>::failure(r.error);
+    if (!*r)
+        return Result<std::optional<FunctionExtras>>::success(std::nullopt);
+    const std::vector<uint8_t> blob = colBlob(st->s, 0);
+    if (blob.empty())
+        return Result<std::optional<FunctionExtras>>::success(std::nullopt);
+    FunctionExtras out;
+    if (!deserializeExtras(blob, out))
+        return Result<std::optional<FunctionExtras>>::failure(
+            "functionExtras: malformed functions.proto blob at " +
+            editHex(addr));
+    return Result<std::optional<FunctionExtras>>::success(std::move(out));
+}
+
 Result<bool> ReprojDb::deleteFunction(Addr addr) {
     return withTx("delete function", [&]() -> Result<bool> {
         auto r = loggedWrite("functions", static_cast<int64_t>(addr),
@@ -2081,6 +2110,31 @@ Result<std::vector<Comment>> ReprojDb::commentsAt(Addr addr) {
         "SELECT id,addr,kind,text FROM comments WHERE addr=?1 ORDER BY id");
     if (!st) return Result<std::vector<Comment>>::failure(st.error);
     if (auto b = bindInt(st->s, 1, static_cast<int64_t>(addr)); !b)
+        return Result<std::vector<Comment>>::failure(b.error);
+    std::vector<Comment> out;
+    while (true) {
+        auto r = stepRow(st->s, db_);
+        if (!r) return Result<std::vector<Comment>>::failure(r.error);
+        if (!*r) break;
+        Comment c;
+        c.id = static_cast<uint64_t>(colInt(st->s, 0));
+        c.addr = static_cast<Addr>(colInt(st->s, 1));
+        c.kind = static_cast<uint8_t>(colInt(st->s, 2));
+        c.text = colText(st->s, 3);
+        out.push_back(std::move(c));
+    }
+    return Result<std::vector<Comment>>::success(std::move(out));
+}
+
+Result<std::vector<Comment>> ReprojDb::commentsInRange(Addr start,
+                                                     Addr end) {
+    auto st = prepare(
+        "SELECT id,addr,kind,text FROM comments WHERE addr>=?1 AND addr<?2 "
+        "ORDER BY addr,id");
+    if (!st) return Result<std::vector<Comment>>::failure(st.error);
+    if (auto b = bindInt(st->s, 1, static_cast<int64_t>(start)); !b)
+        return Result<std::vector<Comment>>::failure(b.error);
+    if (auto b = bindInt(st->s, 2, static_cast<int64_t>(end)); !b)
         return Result<std::vector<Comment>>::failure(b.error);
     std::vector<Comment> out;
     while (true) {
@@ -3248,15 +3302,108 @@ void putSlotPB(PBWriter& w, const FrameSlot& fs) {
     w.i32(fs.structSize);
 }
 
+// ---- readers (mirror the writers above; used by functionExtras) ----
+
+bool getSigPB(PBReader& r, SigOverride& ov) {
+    ov.returnsValue = r.boolean();
+    ov.hasRetType = r.boolean();
+    ov.retType = r.str();
+    ov.hasParams = r.boolean();
+    const uint64_t n = r.u32();
+    // Bound the count before reserving: a corrupt length must not turn
+    // into a huge allocation.
+    if (!r.ok || n > r.d.size() - r.pos) { r.ok = false; return false; }
+    ov.params.clear();
+    ov.params.reserve(static_cast<size_t>(n));
+    for (uint64_t i = 0; i < n; ++i) ov.params.push_back(r.str());
+    ov.variadic = r.boolean();
+    return r.ok;
+}
+
+bool getStructPB(PBReader& r, StructOverride& so) {
+    so.name = r.str();
+    return getMembersPB(r, so.members) && r.ok;
+}
+
+bool getSlotPB(PBReader& r, FrameSlot& fs) {
+    fs.fbreg = r.i64();
+    fs.name = r.str();
+    fs.type = r.str();
+    fs.width = static_cast<int>(r.i32());
+    fs.isParam = r.boolean();
+    fs.structName = r.str();
+    if (!getMembersPB(r, fs.structMembers)) return false;
+    fs.structSize = static_cast<int>(r.i32());
+    return r.ok;
+}
+
+// Inverse of serializeExtras. Returns false on any malformed input
+// (bad version, truncated field, trailing garbage is tolerated — future
+// format revisions may append channels).
+bool deserializeExtras(std::span<const uint8_t> d, FunctionExtras& out) {
+    PBReader r{d, 0, true};
+    if (d.size() < 2) return false;
+    const uint8_t version = r.u8();
+    if (version != 1 || !r.ok) return false;
+    const uint8_t flags = r.u8();
+    if (flags & 1) {  // sig
+        SigOverride ov;
+        if (!getSigPB(r, ov)) return false;
+        out.sig = std::move(ov);
+    }
+    if (flags & 2) {  // structs: u32 count of (u32 reg, StructOverride)
+        const uint64_t n = r.u32();
+        if (!r.ok || n > r.d.size() - r.pos) return false;
+        for (uint64_t i = 0; i < n; ++i) {
+            const uint32_t reg = static_cast<uint32_t>(r.u32());
+            StructOverride so;
+            if (!getStructPB(r, so)) return false;
+            out.structs[reg] = std::move(so);
+        }
+    }
+    if (flags & 4) {  // regNames: u32 count of (u32 reg, str name)
+        const uint64_t n = r.u32();
+        if (!r.ok || n > r.d.size() - r.pos) return false;
+        for (uint64_t i = 0; i < n; ++i) {
+            const uint32_t reg = static_cast<uint32_t>(r.u32());
+            out.regNames[reg] = r.str();
+            if (!r.ok) return false;
+        }
+    }
+    if (flags & 8) {  // frameSlots: u32 count of FrameSlot
+        const uint64_t n = r.u32();
+        if (!r.ok || n > r.d.size() - r.pos) return false;
+        for (uint64_t i = 0; i < n; ++i) {
+            FrameSlot fs;
+            if (!getSlotPB(r, fs)) return false;
+            out.frameSlots.push_back(std::move(fs));
+        }
+    }
+    if (flags & 16) {  // source loc
+        SourceLoc loc;
+        loc.file = r.str();
+        loc.line = static_cast<int>(r.i32());
+        if (!r.ok) return false;
+        out.loc = std::move(loc);
+    }
+    if (flags & 32) {  // line marks: u32 count of (u32 addr, str, i32)
+        const uint64_t n = r.u32();
+        if (!r.ok || n > r.d.size() - r.pos) return false;
+        for (uint64_t i = 0; i < n; ++i) {
+            LineMark m;
+            m.addr = static_cast<Addr>(r.u32());
+            m.file = r.str();
+            m.line = static_cast<int>(r.i32());
+            if (!r.ok) return false;
+            out.marks.push_back(std::move(m));
+        }
+    }
+    return r.ok;
+}
+
 // Per-function extras accumulated from a ProjectData before serialization.
-struct FnExtras {
-    std::optional<SigOverride> sig;
-    std::unordered_map<uint32_t, StructOverride> structs;
-    RegNames regNames;
-    FrameSlots frameSlots;
-    std::optional<SourceLoc> loc;
-    std::vector<LineMark> marks;
-};
+// Same layout as the public FunctionExtras read back by functionExtras().
+using FnExtras = FunctionExtras;
 
 std::vector<uint8_t> serializeExtras(const FnExtras& e) {
     PBWriter w;

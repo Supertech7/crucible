@@ -73,6 +73,15 @@ void usage() {
                  "  --reproj-info FILE print a .reproj database's metadata and\n"
                  "                    per-table row counts and exit (no ELF\n"
                  "                    input needed)\n"
+                 "  --db-decompile FILE\n"
+                 "                    decompile the ELF input using analyst\n"
+                 "                    edits stored in the .reproj database:\n"
+                 "                    symbol renames, retypes, saved type/\n"
+                 "                    struct/reg-name/frame-slot/source\n"
+                 "                    metadata, and comments. Db edits win\n"
+                 "                    over DWARF/--type/--rename for the\n"
+                 "                    functions they cover. Requires the ELF\n"
+                 "                    positional; works with --func/--all.\n"
                  "  --db-<op> FILE ... interactive .reproj edits (no ELF\n"
                  "                    needed; each op names its own FILE):\n"
                  "    --db-rename FILE ADDR NAME        rename symbol/function\n"
@@ -167,6 +176,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     std::string loadPath;
     std::string reprojPath;
     std::string reprojInfoPath;
+    std::string dbDecompilePath;
     std::vector<DbOp> dbOps;
     bool mcpMode = false;
 
@@ -416,6 +426,22 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
                 std::cerr << "error: --reproj-info requires a file path\n";
                 exitCode = 2; return false;
             }
+        } else if (arg == "--db-decompile") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --db-decompile requires a file path\n";
+                exitCode = 2; return false;
+            }
+            dbDecompilePath = argv[++i];
+            if (dbDecompilePath.empty()) {
+                std::cerr << "error: --db-decompile requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg.rfind("--db-decompile=", 0) == 0) {
+            dbDecompilePath = arg.substr(15);
+            if (dbDecompilePath.empty()) {
+                std::cerr << "error: --db-decompile requires a file path\n";
+                exitCode = 2; return false;
+            }
         } else if (arg == "--db-rename") {
             if (i + 3 >= argc) {
                 std::cerr << "error: --db-rename requires FILE ADDR NAME\n";
@@ -606,6 +632,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.loadPath = loadPath;
     opt.reprojPath = reprojPath;
     opt.reprojInfoPath = reprojInfoPath;
+    opt.dbDecompilePath = dbDecompilePath;
     opt.dbOps = std::move(dbOps);
     opt.mcpMode = mcpMode;
     return true;

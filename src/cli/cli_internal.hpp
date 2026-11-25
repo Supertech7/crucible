@@ -40,6 +40,7 @@
 #include <vector>
 
 namespace dc {
+class ReprojDb;  // fwd: db.hpp (fns below only name the type)
 namespace clidetail {
 
 // ---------------------------------------------------------------------------
@@ -229,6 +230,11 @@ struct CliOptions {
     // --reproj-info FILE: standalone .reproj stats dump (no ELF needed).
     std::string reprojPath;
     std::string reprojInfoPath;
+    // --db-decompile FILE: run the normal ELF decompile pipeline but
+    // source analyst overrides (symbol renames, retypes, function
+    // extras, comments) from the .reproj database. Requires the ELF
+    // positional; composes with --func/--all/--output/etc.
+    std::string dbDecompilePath;
     // --db-* interactive .reproj edit ops (self-contained: each carries
     // its own FILE operand, mirroring --reproj-info). Standalone mode —
     // no ELF input. See reproj.cpp / parseCliArgs.
@@ -307,6 +313,22 @@ int runReprojInfo(const std::string& path);
 // --db-* interactive edit batch (standalone; no ELF). Returns process
 // exit code.
 int runDbEdits(const CliOptions& opt);
+
+// --db-decompile bridge (dbemit.cpp): opens the .reproj (fingerprint-
+// checked against the loaded ELF), applies User-priority symbol renames
+// to the ELF symbol tables, and merges db retypes/extras/comments into
+// the PipelineContext emission maps. Called from runPipeline.
+Result<std::unique_ptr<ReprojDb>> openDbForDecompile(const CliOptions& opt,
+                                                   PipelineContext& ctx);
+Result<void> applyDbRenames(ReprojDb& db, ElfFile& elf,
+                            std::vector<ElfSymbol>& discovered);
+Result<void> mergeDbOverrides(ReprojDb& db, PipelineContext& ctx,
+                              FnComments& comments);
+
+// SIG grammar parser shared by --type (pipeline.cpp) and --db-decompile
+// retype blobs (dbemit.cpp): `void` | TYPE | TYPE(p0,p1,...) | void(...).
+bool parseSigOverride(const std::string& spec, SigOverride& out,
+                      std::string& error);
 int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                 const std::chrono::steady_clock::time_point started);
 int runCliParsed(CliOptions& opt, CliSessionCache* cache);

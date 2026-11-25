@@ -175,6 +175,20 @@ struct RelocRow {
     uint32_t ord = 0;
 };
 
+// Deserialized functions.proto extras in the emitter's override form
+// (the emit.hpp channel types). Written by importProject()/future edit
+// ops via the private serializeExtras format in db.cpp; read back by
+// functionExtras() for the --db-decompile bridge. All fields optional —
+// an absent channel simply contributes nothing.
+struct FunctionExtras {
+    std::optional<SigOverride> sig;
+    std::unordered_map<uint32_t, StructOverride> structs;
+    RegNames regNames;
+    FrameSlots frameSlots;
+    std::optional<SourceLoc> loc;
+    std::vector<LineMark> marks;
+};
+
 // Row count for one database table (see ReprojDb::tableCounts).
 struct DbTableCount {
     std::string table;
@@ -232,6 +246,11 @@ public:
     // Every function row, ordered by entry address.
     Result<std::vector<FunctionRow>> functions();
     Result<bool> deleteFunction(Addr addr);
+    // Deserializes the functions.proto extras blob of the function at
+    // `addr` into emitter override types (FunctionExtras). Returns
+    // nullopt when no function row exists or its proto blob is empty;
+    // fails on a malformed blob (version mismatch / truncated fields).
+    Result<std::optional<FunctionExtras>> functionExtras(Addr addr);
 
     // ---- symbols ----
     // Priority-aware upsert keyed by (addr, name): an existing row is only
@@ -256,6 +275,9 @@ public:
     Result<uint64_t> addComment(Addr addr, uint8_t kind,
                                 const std::string& text);
     Result<std::vector<Comment>> commentsAt(Addr addr);
+    // All comments whose addr lies in [start, end), ordered by addr then
+    // row id — used by --db-decompile to gather a function's comments.
+    Result<std::vector<Comment>> commentsInRange(Addr start, Addr end);
     Result<void> setCommentText(uint64_t id, const std::string& text);
     Result<bool> deleteComment(uint64_t id);
 
