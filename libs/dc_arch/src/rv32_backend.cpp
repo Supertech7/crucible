@@ -80,7 +80,9 @@ const IArchBackend* backendFor(ArchId id) {
     switch (id) {
         case ArchId::RV32:
             return &rv32Backend();
-        // RV64/X86/X64/ARM/AARCH64/SLEIGH land in later Phase-2 slices.
+        case ArchId::RV64:
+            return &rv64Backend();
+        // X86/X64/ARM/AARCH64/SLEIGH land in later Phase-2 slices.
         default:
             return nullptr;
     }

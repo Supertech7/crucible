@@ -60,6 +60,17 @@ enum class InsnId {
     // selected by funct3 (1-3 register, 5-7 immediate); the CSR number is
     // in insn.imm.
     Csr,
+    // ---- RV64-only instruction ids (appended; the RV32 decoder can never
+    // produce them). Everything else RV64 shares with RV32 reuses the ids
+    // above: the mnemonic/encoding is identical and any width-dependent
+    // semantics (64-bit mul/div/rem/mulh, sext32 loads, .uw forms, 6-bit
+    // shifts, orc.b/rev8/clz widths) are resolved by the arch-aware
+    // lifter, not by the id. `insn.imm` on RV64 shift/bitmanip-immediate
+    // forms holds the raw 6-bit shamt (0..63), not a sign-extended imm12.
+    Ld, Lwu, Sd,          // 64-bit load / lwu / 64-bit store
+    Addiw,                // OP-IMM-32 addiw (sext32 of low-32 add)
+    Addw, Subw, Sllw, Srlw, Sraw,   // OP-32 word ops
+    Mulw, Divw, Divuw, Remw, Remuw, // OP-32 M-extension word ops
 };
 
 struct Insn {
@@ -89,5 +100,19 @@ struct LiftedInsn {
 };
 
 LiftedInsn liftInsn(const Insn& insn);
+
+// ---------------------------------------------------------------------------
+// RV64 decoder/lifter (dc_arch backend). Same Insn/InsnId carrier types —
+// RV64-only encodings use the appended InsnId values above; shared ids mean
+// "same encoding", with 64-bit semantics resolved by liftInsnRv64.
+// decodeInsnRv64/expandRvcRv64 mirror decodeInsn/expandRvc but implement
+// the RV64C quadrant map and the RV64 opcode differences documented in
+// libs/dc_arch/src/rv64_decode.cpp. disasmTextRv64 prints RV64 operand
+// forms (6-bit shift amounts, ld/sd/lwu, W-suffix mnemonics).
+// ---------------------------------------------------------------------------
+Result<void> decodeInsnRv64(Addr pc, uint32_t word, Insn& out);
+Result<void> expandRvcRv64(Addr pc, uint16_t hw, uint32_t& out);
+std::string disasmTextRv64(const Insn& insn);
+LiftedInsn liftInsnRv64(const Insn& insn);
 
 }  // namespace dc

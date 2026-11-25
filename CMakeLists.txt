@@ -73,7 +73,10 @@ target_link_libraries(dc PRIVATE dc_sqlite)
 # Pure addition — no pipeline code consumes it yet (Phase-2c/d does the
 # rewiring). Links dc for decodeInsn/liftInsn/disasmText/assembleBlock.
 add_library(dc_arch STATIC
-    libs/dc_arch/src/rv32_backend.cpp)
+    libs/dc_arch/src/rv32_backend.cpp
+    libs/dc_arch/src/rv64_backend.cpp
+    libs/dc_arch/src/rv64_decode.cpp
+    libs/dc_arch/src/rv64_lift.cpp)
 target_include_directories(dc_arch PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/dc_arch/include)
 target_link_libraries(dc_arch PUBLIC dc)
@@ -1036,3 +1039,19 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_ir_path_switch_tests>")
 endif()
 add_test(NAME dc_ir_path_switch_tests COMMAND dc_ir_path_switch_tests)
+
+# Static archive (.a / .lib) parser tests (Phase 1 loader coverage):
+# synthetic in-code archives — normal members, "//" long names, BSD
+# "#1/" names, symbol tables, thin archives, and malformed inputs.
+# Self-contained block appended at the end of the test section to
+# minimize merge friction.
+add_executable(dc_archive_tests tests/archive_tests.cpp)
+target_link_libraries(dc_archive_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_archive_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_archive_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_archive_tests>")
+endif()
+add_test(NAME dc_archive_tests COMMAND dc_archive_tests)

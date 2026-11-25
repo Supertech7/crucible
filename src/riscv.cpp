@@ -197,6 +197,22 @@ const char* insnName(InsnId id) {
         case InsnId::SfenceVma: return "sfence.vma";
         case InsnId::FenceI: return "fence.i";
         case InsnId::Csr: return "csr";
+        // RV64-only ids (decodeInsnRv64 in dc_arch produces these; the
+        // RV32 decoder never does). Names are arch-independent.
+        case InsnId::Ld: return "ld";
+        case InsnId::Lwu: return "lwu";
+        case InsnId::Sd: return "sd";
+        case InsnId::Addiw: return "addiw";
+        case InsnId::Addw: return "addw";
+        case InsnId::Subw: return "subw";
+        case InsnId::Sllw: return "sllw";
+        case InsnId::Srlw: return "srlw";
+        case InsnId::Sraw: return "sraw";
+        case InsnId::Mulw: return "mulw";
+        case InsnId::Divw: return "divw";
+        case InsnId::Divuw: return "divuw";
+        case InsnId::Remw: return "remw";
+        case InsnId::Remuw: return "remuw";
         case InsnId::Invalid: return "invalid";
     }
     return "invalid";
@@ -1079,6 +1095,11 @@ std::string disasmText(const Insn& insn) {
         case InsnId::Invalid:
             out << "invalid";
             break;
+        default:
+            // RV64-only ids: unreachable through decodeInsn (the RV32
+            // decoder rejects those encodings); print raw for safety.
+            out << name << " .word " << std::hex << insn.word;
+            break;
     }
     return out.str();
 }
@@ -1801,6 +1822,10 @@ LiftedInsn liftInsn(const Insn& insn) {
             out.stmts.push_back(Stmt::makeSyscall(1));
             break;
         case InsnId::Invalid:
+            break;
+        default:
+            // RV64-only ids never reach the RV32 lifter (decodeInsn
+            // rejects their encodings); leave an empty fallthrough lift.
             break;
     }
 

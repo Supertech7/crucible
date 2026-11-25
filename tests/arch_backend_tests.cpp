@@ -96,7 +96,7 @@ int main() {
 
     // Registry.
     CHECK(dc::backendFor(ArchId::RV32) == &be);
-    CHECK(dc::backendFor(ArchId::RV64) == nullptr);
+    CHECK(dc::backendFor(ArchId::RV64) == &dc::rv64Backend());
     CHECK(dc::backendFor(ArchId::X86) == nullptr);
     CHECK(dc::backendFor(ArchId::X64) == nullptr);
     CHECK(dc::backendFor(ArchId::ARM) == nullptr);
@@ -160,6 +160,215 @@ int main() {
         if (blk.ok) CHECK(blk->size() == 8);
         // Unsupported mnemonic -> clean error, not a crash.
         CHECK(!be.assemble("definitely_not_an_insn", 0x7000).ok);
+    }
+
+    // ---------------- RV64 backend ----------------
+    const dc::IArchBackend& be64 = dc::rv64Backend();
+    CHECK(be64.archId() == ArchId::RV64);
+    CHECK(be64.archInfo().id == ArchId::RV64);
+    CHECK(be64.archInfo().addrBits == 64);
+    CHECK(be64.archInfo().name == "rv64");
+    CHECK(be64.registerFile().size() == 64);
+    CHECK(be64.callingConventions().intArgRegs.size() == 8);
+    CHECK(be64.callingConventions().retReg == dc::rv::A0);
+    CHECK(be64.canAssemble() == false);   // no RV64 assembler yet
+
+    // Helper: decode a little-endian instruction image and check the
+    // decoded fields. rs2/rd are only meaningful for the register-register
+    // forms; pass the actual extracted values (immediate bits alias the
+    // unused register fields on I/S-type encodings).
+    const auto dec64 = [&](const char* what, const uint8_t* bytes, size_t n,
+                           Addr pc, dc::InsnId wantId, uint32_t wantRd,
+                           uint32_t wantRs1, uint32_t wantRs2, int32_t wantImm,
+                           uint32_t wantLen) {
+        auto d = be64.decode(std::span<const uint8_t>(bytes, n), pc);
+        if (!d.ok) {
+            std::fprintf(stderr, "  RV64 decode of %s failed: %s\n", what,
+                         d.error.c_str());
+            ++failures;
+            return;
+        }
+        const dc::Insn& i = d->insn;
+        CHECK(i.id == wantId);
+        CHECK(i.rd == wantRd);
+        CHECK(i.rs1 == wantRs1);
+        CHECK(i.rs2 == wantRs2);
+        CHECK(i.imm == wantImm);
+        CHECK(i.length == wantLen);
+        CHECK(d->bytes.size() == wantLen);
+        CHECK(!be64.formatInsn(i).empty());
+        // Lift smoke: ALU/memory ops produce statements and fall through.
+        const dc::LiftedInsn l = be64.lift(i);
+        CHECK(l.term.kind == dc::TermKind::Fall);
+    };
+
+    // 32-bit encodings (hand-assembled; the RV64 backend has no assembler).
+    {
+        // ld a0, 8(a1): op=0x03 f3=3 (rs2 field aliases imm[4:0] = 8)
+        const uint8_t b[4] = {0x03, 0xb5, 0x85, 0x00};
+        dec64("ld", b, 4, 0x8000, InsnId::Ld, dc::rv::A0, dc::rv::A1, 8, 8, 4);
+        auto d = be64.decode(b, 0x8000);
+        CHECK(d.ok);
+        if (d.ok) CHECK(be64.formatInsn(d->insn) == "ld a0, 8(a1)");
+    }
+    {
+        // sd a0, 16(a1): op=0x23 f3=3, immS=16 (rd field aliases imm[4:0])
+        const uint8_t b[4] = {0x23, 0xb8, 0xa5, 0x00};
+        dec64("sd", b, 4, 0x8004, InsnId::Sd, 16, dc::rv::A1, dc::rv::A0,
+              16, 4);
+        auto d = be64.decode(b, 0x8004);
+        CHECK(d.ok);
+        if (d.ok) CHECK(be64.formatInsn(d->insn) == "sd a0, 16(a1)");
+    }
+    {
+        // lwu a0, 4(a1): op=0x03 f3=6 (rs2 field aliases imm[4:0] = 4)
+        const uint8_t b[4] = {0x03, 0xe5, 0x45, 0x00};
+        dec64("lwu", b, 4, 0x8008, InsnId::Lwu, dc::rv::A0, dc::rv::A1, 4,
+              4, 4);
+    }
+    {
+        // addw a0, a1, a2: op=0x3b f7=0 f3=0
+        const uint8_t b[4] = {0x3b, 0x85, 0xc5, 0x00};
+        dec64("addw", b, 4, 0x800c, InsnId::Addw, dc::rv::A0, dc::rv::A1,
+              dc::rv::A2, 0, 4);
+        auto d = be64.decode(b, 0x800c);
+        CHECK(d.ok);
+        if (d.ok) CHECK(be64.formatInsn(d->insn) == "addw a0, a1, a2");
+    }
+    {
+        // subw a0, a1, a2: op=0x3b f7=0x20 f3=0
+        const uint8_t b[4] = {0x3b, 0x85, 0xc5, 0x40};
+        dec64("subw", b, 4, 0x8010, InsnId::Subw, dc::rv::A0, dc::rv::A1,
+              dc::rv::A2, 0, 4);
+    }
+    {
+        // mulw a0, a1, a2: op=0x3b f7=0x01 f3=0
+        const uint8_t b[4] = {0x3b, 0x85, 0xc5, 0x02};
+        dec64("mulw", b, 4, 0x8014, InsnId::Mulw, dc::rv::A0, dc::rv::A1,
+              dc::rv::A2, 0, 4);
+    }
+    {
+        // div a0, a1, a2 (64-bit M): op=0x33 f7=0x01 f3=4
+        const uint8_t b[4] = {0x33, 0xc5, 0xc5, 0x02};
+        dec64("div", b, 4, 0x8018, InsnId::Div, dc::rv::A0, dc::rv::A1,
+              dc::rv::A2, 0, 4);
+    }
+    {
+        // addiw a0, a1, -1: op=0x1b f3=0 immI=-1 (rs2 field aliases
+        // imm[4:0] = 0x1f = 31)
+        const uint8_t b[4] = {0x1b, 0x85, 0xf5, 0xff};
+        dec64("addiw", b, 4, 0x801c, InsnId::Addiw, dc::rv::A0, dc::rv::A1,
+              31, -1, 4);
+    }
+    {
+        // slli a0, a1, 40: op=0x13 f3=1 funct6=0 shamt=40 (6-bit shamt;
+        // rs2 field aliases shamt[4:0] = 8)
+        const uint8_t b[4] = {0x13, 0x95, 0x85, 0x02};
+        dec64("slli", b, 4, 0x8020, InsnId::Slli, dc::rv::A0, dc::rv::A1,
+              8, 40, 4);
+        auto d = be64.decode(b, 0x8020);
+        CHECK(d.ok);
+        if (d.ok) CHECK(be64.formatInsn(d->insn) == "slli a0, a1, 40");
+    }
+    {
+        // jal a0, +8: op=0x6f rd=a0 immJ=8 — control flow, not Fall.
+        const uint8_t b[4] = {0x6f, 0x05, 0x80, 0x00};
+        auto d = be64.decode(b, 0x8024);
+        CHECK(d.ok);
+        if (d.ok) {
+            CHECK(d->insn.id == InsnId::Jal);
+            CHECK(d->insn.rd == dc::rv::A0);
+            CHECK(d->insn.imm == 8);
+            CHECK(d->insn.length == 4);
+            const dc::LiftedInsn l = be64.lift(d->insn);
+            CHECK(l.term.kind == dc::TermKind::Jump);
+        }
+    }
+
+    // Compressed RV64C forms (2-byte): hand-encoded halfwords, LE bytes.
+    {
+        // c.ld a0, 16(a1) = 0x6988 -> expands to ld a0, 16(a1)
+        // (rs2 field aliases imm[4:0] = 16)
+        const uint8_t b[2] = {0x88, 0x69};
+        dec64("c.ld", b, 2, 0x8030, InsnId::Ld, dc::rv::A0, dc::rv::A1, 16,
+              16, 2);
+        auto d = be64.decode(b, 0x8030);
+        CHECK(d.ok);
+        if (d.ok) CHECK(be64.formatInsn(d->insn) == "ld a0, 16(a1)");
+    }
+    {
+        // c.sd a0, 16(a1) = 0xe988 -> expands to sd a0, 16(a1)
+        const uint8_t b[2] = {0x88, 0xe9};
+        dec64("c.sd", b, 2, 0x8032, InsnId::Sd, 16, dc::rv::A1, dc::rv::A0,
+              16, 2);
+    }
+    {
+        // c.addiw a0, 1 = 0x2505 -> addiw a0, a0, 1
+        // (rs2 field aliases imm[4:0] = 1)
+        const uint8_t b[2] = {0x05, 0x25};
+        dec64("c.addiw", b, 2, 0x8034, InsnId::Addiw, dc::rv::A0, dc::rv::A0,
+              1, 1, 2);
+        auto d = be64.decode(b, 0x8034);
+        CHECK(d.ok);
+        if (d.ok) CHECK(be64.formatInsn(d->insn) == "addiw a0, a0, 1");
+    }
+    {
+        // c.addw a0, a0, a1 = 0x9d2d -> addw a0, a0, a1
+        const uint8_t b[2] = {0x2d, 0x9d};
+        dec64("c.addw", b, 2, 0x8036, InsnId::Addw, dc::rv::A0, dc::rv::A0,
+              dc::rv::A1, 0, 2);
+        auto d = be64.decode(b, 0x8036);
+        CHECK(d.ok);
+        if (d.ok) CHECK(be64.formatInsn(d->insn) == "addw a0, a0, a1");
+    }
+
+    // Rejection paths: FP, .d atomics, XLEN-dependent bitmanip, reserved.
+    {
+        // fld a0, 0(a1): op=0x07 f3=1 -> clean FP rejection
+        const uint8_t b[4] = {0x07, 0x05, 0x40, 0x00};
+        CHECK(!be64.decode(b, 0x8040).ok);
+        // fsd a0, 0(a1): op=0x27 f3=3
+        const uint8_t b2[4] = {0x27, 0xa0, 0xa0, 0x00};
+        CHECK(!be64.decode(b2, 0x8044).ok);
+        // fadd.s a0, a1, a2: op=0x53 f7=0 f3=0 -> FP op rejection
+        const uint8_t b3[4] = {0x53, 0x05, 0xc5, 0x00};
+        CHECK(!be64.decode(b3, 0x8048).ok);
+        // amoadd.d a0, a1, a2: op=0x2f f3=3 f5=0 -> .d atomic rejection
+        const uint8_t b4[4] = {0x2f, 0xb5, 0xc5, 0x00};
+        CHECK(!be64.decode(b4, 0x804c).ok);
+        // clmul a0, a1, a2: op=0x33 f7=0x05 f3=1 -> Zbc rejection
+        const uint8_t b5[4] = {0x33, 0x95, 0xc5, 0x0a};
+        CHECK(!be64.decode(b5, 0x8050).ok);
+        // Reserved opcode 0x0b.
+        const uint8_t b6[4] = {0x0b, 0x00, 0x00, 0x00};
+        CHECK(!be64.decode(b6, 0x8054).ok);
+        // Reserved compressed: quadrant-0 funct3=4 (reserved slot).
+        const uint8_t b7[2] = {0x00, 0x20};
+        CHECK(!be64.decode(b7, 0x8056).ok);
+        // Short buffer.
+        const uint8_t one[1] = {0x03};
+        CHECK(!be64.decode(one, 0x8058).ok);
+    }
+
+    // Lift smoke on the 64-bit-specific nodes: ld produces a width-8 load
+    // and addw produces Extract+SignExt; both fall through.
+    {
+        const uint8_t ld[4] = {0x03, 0xb5, 0x85, 0x00};
+        auto d = be64.decode(ld, 0x9000);
+        CHECK(d.ok);
+        if (d.ok) {
+            const dc::LiftedInsn l = be64.lift(d->insn);
+            CHECK(l.stmts.size() == 1);
+            CHECK(l.term.kind == dc::TermKind::Fall);
+        }
+        const uint8_t aw[4] = {0x3b, 0x85, 0xc5, 0x00};
+        auto d2 = be64.decode(aw, 0x9004);
+        CHECK(d2.ok);
+        if (d2.ok) {
+            const dc::LiftedInsn l = be64.lift(d2->insn);
+            CHECK(l.stmts.size() == 1);
+            CHECK(l.term.kind == dc::TermKind::Fall);
+        }
     }
 
     if (failures == 0) {

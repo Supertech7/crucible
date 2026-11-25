@@ -107,8 +107,13 @@ public:
 // existing decoder knows). Always available.
 const IArchBackend& rv32Backend();
 
+// The RV64 backend singleton (RV64I/M/A(.w)/C + Zicsr + the Zba/Zbb/Zbs/
+// Zicond subset implemented in libs/dc_arch/src/rv64_decode.cpp; FP and
+// XLEN-dependent bitmanip are rejected at decode). Always available.
+const IArchBackend& rv64Backend();
+
 // Registry lookup by ArchId. Returns nullptr for architectures whose
-// backend has not landed yet (RV64/x86/ARM/AArch64/SLEIGH in Phase 2+);
+// backend has not landed yet (X86/X64/ARM/AARCH64/SLEIGH in Phase 2+);
 // callers treat nullptr as "unsupported", not as an error.
 const IArchBackend* backendFor(ArchId id);
 

@@ -93,10 +93,27 @@ const ArchInfo& rv32Info() {
 
 const ArchInfo& rv32Arch() { return rv32Info(); }
 
+const ArchInfo& rv64Arch() {
+    static const ArchInfo kRv64 = [] {
+        ArchInfo a;
+        a.id = ArchId::RV64;
+        a.addrBits = 64;
+        a.name = "rv64";
+        // Identical register file and calling convention to RV32: the
+        // psABI assigns the same x0..x31 roles and a0..a7/fa0..fa7 argument
+        // registers; only the data width (addrBits) differs.
+        a.regs = buildRv32Regs();
+        a.conv = buildRv32Conv();
+        return a;
+    }();
+    return kRv64;
+}
+
 const ArchInfo* archById(ArchId id) {
     switch (id) {
         case ArchId::RV32: return &rv32Info();
-        default: return nullptr;  // RV64/X86/X64/ARM/AARCH64/SLEIGH: TBD
+        case ArchId::RV64: return &rv64Arch();
+        default: return nullptr;  // X86/X64/ARM/AARCH64/SLEIGH: TBD
     }
 }
 
