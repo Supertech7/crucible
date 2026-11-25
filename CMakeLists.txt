@@ -54,6 +54,7 @@ add_library(dc
     src/disasm.cpp
     src/demangle.cpp
     src/typefactory.cpp
+    src/cheader.cpp
 )
 target_include_directories(dc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
@@ -1156,3 +1157,17 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_typefactory_tests>")
 endif()
 add_test(NAME dc_typefactory_tests COMMAND dc_typefactory_tests)
+
+# C11 header parser tests (Phase 3 WS1): parseCHeader over the C11
+# declaration subset — scalars, tags, typedefs, bitfields, fn ptrs,
+# errors and caps. Self-contained block appended at EOF.
+add_executable(dc_cheader_tests tests/cheader_tests.cpp)
+target_link_libraries(dc_cheader_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_cheader_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_cheader_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_cheader_tests>")
+endif()
+add_test(NAME dc_cheader_tests COMMAND dc_cheader_tests)
