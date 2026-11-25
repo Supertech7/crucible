@@ -65,10 +65,22 @@ target_include_directories(dc_sqlite PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
 target_link_libraries(dc PRIVATE dc_sqlite)
 
+# Phase-2 architecture backend abstraction (BUILD_PLAN WS1): the
+# IArchBackend interface plus the RV32 adapter under libs/dc_arch/.
+# Pure addition — no pipeline code consumes it yet (Phase-2c/d does the
+# rewiring). Links dc for decodeInsn/liftInsn/disasmText/assembleBlock.
+add_library(dc_arch STATIC
+    libs/dc_arch/src/rv32_backend.cpp)
+target_include_directories(dc_arch PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/dc_arch/include)
+target_link_libraries(dc_arch PUBLIC dc)
+
 if(MSVC)
     target_compile_options(dc PRIVATE /W4)
+    target_compile_options(dc_arch PRIVATE /W4)
 else()
     target_compile_options(dc PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(dc_arch PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 add_executable(riscv-decomp
@@ -118,6 +130,20 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_dwarf_tests>")
 endif()
 add_test(NAME dc_dwarf_tests COMMAND dc_dwarf_tests)
+
+# IArchBackend tests (Phase 2 WS1): RV32 adapter decode/format/lift/
+# assemble round-trips and the backendFor() registry. Separate executable
+# like dc_dwarf_tests — the shared dc_tests harness is owned elsewhere.
+add_executable(dc_arch_tests tests/arch_backend_tests.cpp)
+target_link_libraries(dc_arch_tests PRIVATE dc_arch)
+if(MINGW)
+    target_link_options(dc_arch_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_arch_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_arch_tests>")
+endif()
+add_test(NAME dc_arch_tests COMMAND dc_arch_tests)
 
 # Auto-analysis engine tests (dc_disasm slice 1): needs the sample.elf
 # fixture, so it is a separate executable gated on FIXTURES_REQUIRED.

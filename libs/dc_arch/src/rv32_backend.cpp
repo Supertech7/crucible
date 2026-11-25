@@ -1,0 +1,89 @@
+// RV32 IArchBackend adapter (BUILD_PLAN Phase 2, WS1).
+//
+// Pure delegation over the existing RV32 implementation: decodeInsn +
+// expandRvc (src/riscv.cpp), disasmText/insnName, liftInsn, and
+// assembleInsn/assembleBlock (src/riscv_asm.cpp). Nothing here changes
+// pipeline behavior — cfg.cpp keeps calling the free functions directly
+// until the Phase-2c/d rewiring consumes backendFor()/rv32Backend().
+
+#include "dc/arch_backend.hpp"
+
+#include "dc/riscv_asm.hpp"
+
+namespace dc {
+namespace {
+
+class Rv32Backend final : public IArchBackend {
+public:
+    ArchId archId() const override { return ArchId::RV32; }
+
+    const ArchInfo& archInfo() const override { return rv32Arch(); }
+
+    Result<DecodedInsn> decode(std::span<const uint8_t> bytes,
+                               Addr pc) const override {
+        // RV32 instructions are 2 bytes (RVC, low bits != 11) or 4 bytes.
+        if (bytes.size() < 2) {
+            return Result<DecodedInsn>::failure(
+                "need at least 2 bytes to decode an RV32 instruction");
+        }
+        const uint16_t hw = static_cast<uint16_t>(bytes[0]) |
+                             static_cast<uint16_t>(static_cast<uint16_t>(bytes[1]) << 8);
+        uint32_t word = hw;
+        size_t length = 2;
+        if ((hw & 3u) == 3u) {
+            if (bytes.size() < 4) {
+                return Result<DecodedInsn>::failure(
+                    "need 4 bytes for a 32-bit RV32 instruction");
+            }
+            word = static_cast<uint32_t>(bytes[0]) |
+                   (static_cast<uint32_t>(bytes[1]) << 8) |
+                   (static_cast<uint32_t>(bytes[2]) << 16) |
+                   (static_cast<uint32_t>(bytes[3]) << 24);
+            length = 4;
+        }
+        Insn insn;
+        auto dec = decodeInsn(pc, word, insn);
+        if (!dec.ok) {
+            return Result<DecodedInsn>::failure(dec.error);
+        }
+        DecodedInsn out;
+        out.insn = insn;
+        out.bytes.assign(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(length));
+        return Result<DecodedInsn>::success(std::move(out));
+    }
+
+    std::string formatInsn(const Insn& insn,
+                           const InsnSymResolver* /*symResolver*/) const override {
+        return disasmText(insn);
+    }
+
+    LiftedInsn lift(const Insn& insn) const override { return liftInsn(insn); }
+
+    Result<std::vector<uint8_t>> assemble(std::string_view asmText,
+                                          Addr pc) const override {
+        // assembleBlock accepts single lines too and lays multi-line
+        // blocks out consecutively from pc, so it covers both uses.
+        return assembleBlock(asmText, pc);
+    }
+
+    bool canAssemble() const override { return true; }
+};
+
+}  // namespace
+
+const IArchBackend& rv32Backend() {
+    static const Rv32Backend kRv32;
+    return kRv32;
+}
+
+const IArchBackend* backendFor(ArchId id) {
+    switch (id) {
+        case ArchId::RV32:
+            return &rv32Backend();
+        // RV64/X86/X64/ARM/AARCH64/SLEIGH land in later Phase-2 slices.
+        default:
+            return nullptr;
+    }
+}
+
+}  // namespace dc
