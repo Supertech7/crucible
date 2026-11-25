@@ -769,9 +769,14 @@ private:
                 // Typedef name?
                 const auto it = typedefs_.find(s);
                 if (it != typedefs_.end()) {
+                    // A typedef-name may only continue the spec when the
+                    // spec is still empty; once a scalar/tag spec exists
+                    // the identifier is the declarator (e.g. `typedef
+                    // unsigned int uint32_t;` where uint32_t is already a
+                    // known typedef).
                     if (spec.type != kInvalidTypeId || sawScalar ||
                         sign != 0)
-                        fail(t, "conflicting type specifiers");
+                        break;
                     take();
                     spec.type = it->second;
                     spec.isTagLike = true;

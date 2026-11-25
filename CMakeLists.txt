@@ -57,6 +57,7 @@ add_library(dc
     src/cheader.cpp
     src/gopcln.cpp
     src/rust.cpp
+    src/retypes.cpp
 )
 target_include_directories(dc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
@@ -1285,3 +1286,17 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_lang_tests>")
 endif()
 add_test(NAME dc_lang_tests COMMAND dc_lang_tests)
+
+# .retypes archive tests (Phase 3): serialize/parse round-trips over
+# nested/recursive/bitfield/fn-ptr type DAGs, canonical byte-stability,
+# retypesFromCHeader, malformed-input hardening. Self-contained block.
+add_executable(dc_retypes_tests tests/retypes_tests.cpp)
+target_link_libraries(dc_retypes_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_retypes_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_retypes_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_retypes_tests>")
+endif()
+add_test(NAME dc_retypes_tests COMMAND dc_retypes_tests)
