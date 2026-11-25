@@ -12,6 +12,7 @@ add_library(dc
     src/elf64.cpp
     src/firmware.cpp
     src/image.cpp
+    src/pe.cpp
     src/riscv.cpp
     src/cfg.cpp
     src/passes.cpp

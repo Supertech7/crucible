@@ -598,6 +598,14 @@ Result<BinaryImage> BinaryImage::load(const std::string& path) {
             " in '" + path + "'");
     }
 
+    // PE/PE+ (Phase 1 WS1): 'MZ' DOS magic. Checked before the text-format
+    // sniff — MZ is unambiguous, and a raw binary starting with those two
+    // bytes is claimed here and fails PE validation (documented trade-off;
+    // such input was already undetectable as raw anyway).
+    if (in.gcount() >= 2 && ident[0] == 'M' && ident[1] == 'Z') {
+        return loadPe(path);
+    }
+
     // Text-format sniff: scan the head of the file for the first
     // non-whitespace byte. 4 KiB is generous — records start on line 1
     // in every real producer.
@@ -618,7 +626,7 @@ Result<BinaryImage> BinaryImage::load(const std::string& path) {
     if (tag == 'S') return loadSRecord(path);
     return Result<BinaryImage>::failure(
         "unrecognized binary format in '" + path +
-        "' (not ELF, Intel HEX, or S-Record); for raw binaries call "
+        "' (not ELF, PE, Intel HEX, or S-Record); for raw binaries call "
         "loadRawImage()/use --raw ADDR");
 }
 

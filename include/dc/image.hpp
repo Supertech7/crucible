@@ -313,10 +313,29 @@ public:
     static Result<BinaryImage> loadRawImage(
         const std::string& path, const RawImageOptions& opts = {});
 
+    // ---- PE/PE+ loader (Phase 1, Workstream 1) ----
+    // Loads a PE32 (optional-header magic 0x10b) or PE32+ (0x20b) image:
+    // sections -> segments/sections (ImageBase + RVA, MEM_* -> Perms,
+    // uninitialized data -> Nobits zero-fill), import directory ->
+    // imports as "dll.func" External symbols, export directory ->
+    // exports/symbols, base relocations -> relocations (recorded, NOT
+    // applied — bytes stay at the preferred ImageBase),
+    // AddressOfEntryPoint -> entryPoints. arch() maps the COFF machine
+    // (i386->X86, x64->X64, ARM->ARM, ARM64->AARCH64; unknown machines
+    // keep the RV32 default — ArchId has no "unknown"). PE images are
+    // metadata for the db/disasm layers; the x86/x64 backend is Phase 2.
+    // Deferred: delay-imports, TLS, pdata/load-config, Rich header,
+    // CodeView PDB GUID, ARM64EC, reloc application.
+    static Result<BinaryImage> loadPe(const std::string& path);
+
     // Format-sniffing dispatcher: ELF magic -> EI_CLASS 1 (ElfFile+fromElf)
-    // / EI_CLASS 2 (loadElf64); first non-whitespace byte ':' ->
-    // loadIntelHex, 'S' -> loadSRecord; anything else (incl. bare binary)
-    // -> failure suggesting loadRawImage()/--raw.
+    // / EI_CLASS 2 (loadElf64); 'MZ' -> loadPe (unambiguous: the two-byte
+    // DOS magic is checked before the text-format sniff, so a raw binary
+    // that happens to start with 'MZ' is claimed by the PE loader and
+    // then fails PE validation rather than the raw path); first
+    // non-whitespace byte ':' -> loadIntelHex, 'S' -> loadSRecord;
+    // anything else (incl. bare binary) -> failure suggesting
+    // loadRawImage()/--raw.
     static Result<BinaryImage> load(const std::string& path);
 
 private:

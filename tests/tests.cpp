@@ -3873,6 +3873,384 @@ void testBinaryImageFirmware() {
     }
 }
 
+void testBinaryImagePe() {
+    // Phase 1 WS1: PE32/PE32+ loader. All inputs are synthesized in-code
+    // (no PE fixtures or toolchain guaranteed). The main fixture is a
+    // PE32+ (x64) image exercising sections, entry, exports, imports and
+    // base relocations end to end; a second minimal PE32 (i386) image
+    // pins the 32-bit optional-header layout and X86 arch mapping.
+    const auto writeBin = [](const char* path,
+                             const std::vector<uint8_t>& v) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(v.data()),
+                  static_cast<std::streamsize>(v.size()));
+    };
+
+    // ---- PE32+ (x64) fixture ----
+    // Layout: DOS hdr(0x80) | PE sig+COFF+opt(0xF0)+sectbl -> 0x1D8
+    //         pad to 0x200 | .text raw 0x200 @0x200 | .data raw 0x400 @0x400
+    // .data holds: export dir @RVA 0x2000, import dir @0x2100,
+    //              reloc block @0x2200 (all inside the 0x400 raw span).
+    {
+        std::vector<uint8_t> b(0x800, 0);
+        const auto put16 = [&](size_t o, uint16_t v) {
+            b[o] = static_cast<uint8_t>(v);
+            b[o + 1] = static_cast<uint8_t>(v >> 8);
+        };
+        const auto put32 = [&](size_t o, uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+        const auto put64 = [&](size_t o, uint64_t v) {
+            for (int i = 0; i < 8; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+        const auto putStr = [&](size_t o, const char* s) {
+            for (size_t i = 0; s[i]; ++i)
+                b[o + i] = static_cast<uint8_t>(s[i]);
+            b[o + std::strlen(s)] = 0;
+        };
+
+        // DOS header: 'MZ' + e_lfanew -> 0x80.
+        b[0] = 'M'; b[1] = 'Z';
+        put32(0x3c, 0x80);
+        // PE signature + COFF header @0x84.
+        b[0x80] = 'P'; b[0x81] = 'E'; b[0x82] = 0; b[0x83] = 0;
+        put16(0x84, 0x8664);   // Machine = AMD64
+        put16(0x86, 2);        // NumberOfSections
+        put16(0x94, 0xF0);     // SizeOfOptionalHeader (PE32+ = 240)
+        put16(0x96, 0x0002);   // Characteristics: EXECUTABLE_IMAGE
+
+        // Optional header @0x98 (PE32+).
+        const size_t oh = 0x98;
+        put16(oh + 0, 0x20b);              // Magic PE32+
+        put32(oh + 16, 0x1000);            // AddressOfEntryPoint (RVA)
+        put64(oh + 24, 0x140000000ull);    // ImageBase
+        put32(oh + 32, 0x1000);            // SectionAlignment
+        put32(oh + 36, 0x200);             // FileAlignment
+        put32(oh + 56, 0x3000);            // SizeOfImage
+        put32(oh + 60, 0x200);             // SizeOfHeaders
+        put32(oh + 108, 16);               // NumberOfRvaAndSizes
+        const size_t dd = oh + 112;        // DataDirectory[0]
+        put32(dd + 0 * 8, 0x2000);         // [0] export -> .data+0x00
+        put32(dd + 0 * 8 + 4, 40);
+        put32(dd + 1 * 8, 0x2100);         // [1] import -> .data+0x100
+        put32(dd + 1 * 8 + 4, 40);
+        put32(dd + 5 * 8, 0x2200);         // [5] reloc  -> .data+0x200
+        put32(dd + 5 * 8 + 4, 14);
+
+        // Section table @0x188 (2 x 40 bytes).
+        const size_t st = 0x188;
+        // .text: vsize 0x10, RVA 0x1000, raw 0x200 @0x200, RX+code.
+        std::memcpy(&b[st], ".text", 6);
+        put32(st + 8, 0x10);               // VirtualSize
+        put32(st + 12, 0x1000);            // VirtualAddress (RVA)
+        put32(st + 16, 0x200);             // SizeOfRawData
+        put32(st + 20, 0x200);             // PointerToRawData
+        put32(st + 36, 0x60000020);        // CNT_CODE|MEM_EXECUTE|MEM_READ
+        // .data: vsize/raw 0x400, RVA 0x2000, raw 0x400 @0x400, RW+init.
+        std::memcpy(&b[st + 40], ".data", 6);
+        put32(st + 40 + 8, 0x400);
+        put32(st + 40 + 12, 0x2000);
+        put32(st + 40 + 16, 0x400);
+        put32(st + 40 + 20, 0x400);
+        put32(st + 40 + 36, 0xC0000040);   // CNT_INIT_DATA|MEM_READ|MEM_WRITE
+
+        // .text raw: a lone `ret` (0xC3) as recognizable content.
+        b[0x200] = 0xC3;
+
+        // .data raw @0x400 == RVA 0x2000 (delta = file - rva = -0x1C00).
+        const auto dataOff = [](uint32_t rva) { return 0x400 + (rva - 0x2000); };
+        // Export directory @RVA 0x2000: one name "myfunc" -> funcs[0]=0x1000.
+        put32(dataOff(0x2000) + 12, 0x2060);  // Name -> "test.dll"
+        put32(dataOff(0x2000) + 16, 1);       // Base
+        put32(dataOff(0x2000) + 20, 1);       // NumberOfFunctions
+        put32(dataOff(0x2000) + 24, 1);       // NumberOfNames
+        put32(dataOff(0x2000) + 28, 0x2070);  // AddressOfFunctions
+        put32(dataOff(0x2000) + 32, 0x2074);  // AddressOfNames
+        put32(dataOff(0x2000) + 36, 0x2078);  // AddressOfNameOrdinals
+        put32(dataOff(0x2070), 0x1000);       // funcs[0] -> .text entry
+        put32(dataOff(0x2074), 0x2068);       // names[0] -> "myfunc"
+        put16(dataOff(0x2078), 0);            // ords[0] = 0
+        putStr(dataOff(0x2060), "test.dll");
+        putStr(dataOff(0x2068), "myfunc");
+
+        // Import directory @RVA 0x2100: one descriptor for KERNEL32.dll.
+        put32(dataOff(0x2100) + 0, 0x2140);   // OriginalFirstThunk (ILT)
+        put32(dataOff(0x2100) + 12, 0x2160);  // Name -> "KERNEL32.dll"
+        put32(dataOff(0x2100) + 16, 0x2150);  // FirstThunk (IAT)
+        // ILT @0x2140 / IAT @0x2150: one thunk -> hint/name @0x2180, then 0.
+        put64(dataOff(0x2140), 0x2180);
+        put64(dataOff(0x2148), 0);
+        put64(dataOff(0x2150), 0x2180);
+        put64(dataOff(0x2158), 0);
+        putStr(dataOff(0x2160), "KERNEL32.dll");
+        put16(dataOff(0x2180), 0);            // hint
+        putStr(dataOff(0x2182), "ExitProcess");
+
+        // Base relocation block @RVA 0x2200: PageRVA 0x2000, 3 entries
+        // (DIR64@+0x10, HIGHLOW@+0x08, ABSOLUTE padding@+0x20).
+        put32(dataOff(0x2200), 0x2000);       // PageRVA
+        put32(dataOff(0x2200) + 4, 14);       // BlockSize = 8 + 3*2
+        put16(dataOff(0x2200) + 8, (10u << 12) | 0x10);  // DIR64
+        put16(dataOff(0x2200) + 10, (3u << 12) | 0x08);  // HIGHLOW
+        put16(dataOff(0x2200) + 12, (0u << 12) | 0x20);  // ABSOLUTE (skip)
+
+        const char* path = "dc_test_pe64.exe";
+        writeBin(path, b);
+
+        auto res = dc::BinaryImage::loadPe(path);
+        CHECK(res.has_value());
+        if (!res) {
+            std::cerr << "testBinaryImagePe load failed: " << res.error
+                      << "\n";
+            std::remove(path);
+            return;
+        }
+        const dc::BinaryImage& img = *res;
+
+        // Scalars.
+        CHECK(img.arch() == dc::ArchId::X64);
+        CHECK(img.imageBase() == 0x140000000ull);
+        CHECK(img.entry() == 0x140001000ull);
+        CHECK(img.entryPoints.size() == 1);
+
+        // Segments: one per section, ImageBase+RVA, perms from MEM_*.
+        CHECK(img.segments.size() == 2);
+        if (img.segments.size() == 2) {
+            const auto& t = img.segments[0];
+            CHECK(t.vaddr == 0x140001000ull);
+            CHECK(t.memsz == 0x200 && t.filesz == 0x200);
+            CHECK(dc::hasPerm(t.perms, dc::Perm::Read));
+            CHECK(dc::hasPerm(t.perms, dc::Perm::Exec));
+            CHECK(!dc::hasPerm(t.perms, dc::Perm::Write));
+            const auto& d = img.segments[1];
+            CHECK(d.vaddr == 0x140002000ull);
+            CHECK(d.memsz == 0x400 && d.filesz == 0x400);
+            CHECK(dc::hasPerm(d.perms, dc::Perm::Read));
+            CHECK(dc::hasPerm(d.perms, dc::Perm::Write));
+            CHECK(!dc::hasPerm(d.perms, dc::Perm::Exec));
+        }
+        // Section bytes readable; .text holds the 0xC3 byte.
+        auto tv = img.view(0x140001000ull, 1);
+        CHECK(tv.has_value());
+        if (tv) CHECK((*tv)[0] == 0xC3);
+        CHECK(img.isExecutable(0x140001000ull, 4));
+        CHECK(img.isWritable(0x140002000ull, 4));
+
+        // Sections keep PE names/perms.
+        const dc::ImageSection* text = img.sectionAt(0x140001000ull);
+        CHECK(text && text->name == ".text");
+        if (text) CHECK(dc::hasPerm(text->perms, dc::Perm::Exec));
+        const dc::ImageSection* data = img.sectionAt(0x140002100ull);
+        CHECK(data && data->name == ".data");
+        if (data) CHECK(data->fileBacked);
+
+        // Export: "myfunc" -> imageBase+0x1000, Function kind (.text exec).
+        CHECK(img.exports.size() == 1);
+        if (!img.exports.empty()) {
+            CHECK(img.exports[0].name == "myfunc");
+            CHECK(img.exports[0].value == 0x140001000ull);
+            CHECK(img.exports[0].kind == dc::SymbolKind::Function);
+        }
+        bool symMyfunc = false;
+        for (const auto& s : img.symbols) {
+            if (s.name == "myfunc") {
+                symMyfunc = true;
+                CHECK(s.value == 0x140001000ull);
+            }
+        }
+        CHECK(symMyfunc);
+
+        // Import: KERNEL32.dll!ExitProcess as "dll.func" External.
+        CHECK(img.imports.size() == 1);
+        if (!img.imports.empty()) {
+            CHECK(img.imports[0].name == "KERNEL32.dll.ExitProcess");
+            CHECK(img.imports[0].kind == dc::SymbolKind::External);
+            CHECK(img.imports[0].value == 0);
+        }
+        bool symImp = false;
+        for (const auto& s : img.symbols) {
+            if (s.name == "KERNEL32.dll.ExitProcess" &&
+                s.kind == dc::SymbolKind::External) symImp = true;
+        }
+        CHECK(symImp);
+
+        // Relocations recorded, not applied: DIR64 + HIGHLOW kept,
+        // ABSOLUTE padding skipped; offsets are preferred-base VMAs.
+        CHECK(img.relocations.size() == 2);
+        if (img.relocations.size() == 2) {
+            CHECK(img.relocations[0].offset == 0x140002010ull);
+            CHECK(img.relocations[0].kind == dc::RelocKind::Absolute64);
+            CHECK(img.relocations[1].offset == 0x140002008ull);
+            CHECK(img.relocations[1].kind == dc::RelocKind::Absolute32);
+        }
+
+        // Dispatcher routes 'MZ' to the PE loader.
+        auto viaLoad = dc::BinaryImage::load(path);
+        CHECK(viaLoad.has_value());
+        if (viaLoad) {
+            CHECK(viaLoad->arch() == dc::ArchId::X64);
+            CHECK(viaLoad->entry() == 0x140001000ull);
+        }
+
+        // ---- malformed inputs fail cleanly ----
+        const std::vector<uint8_t> good = b;  // pristine copy for mutants
+        // Not MZ at all.
+        {
+            std::vector<uint8_t> junk = {'n', 'o', 't', 'p', 'e'};
+            writeBin("dc_test_pe_bad.exe", junk);
+            CHECK(!dc::BinaryImage::loadPe("dc_test_pe_bad.exe")
+                       .has_value());
+            std::remove("dc_test_pe_bad.exe");
+        }
+        // MZ but e_lfanew out of bounds.
+        {
+            b = good;
+            put32(0x3c, 0xfffff000u);
+            writeBin("dc_test_pe_bad.exe", b);
+            CHECK(!dc::BinaryImage::loadPe("dc_test_pe_bad.exe")
+                       .has_value());
+            std::remove("dc_test_pe_bad.exe");
+        }
+        // Truncations at structural boundaries.
+        const size_t cuts[] = {0x10, 0x80, 0x98, 0x188, 0x1d8, 0x500};
+        for (size_t cut : cuts) {
+            writeBin("dc_test_pe_bad.exe",
+                     std::vector<uint8_t>(good.begin(),
+                                          good.begin() + cut));
+            CHECK(!dc::BinaryImage::loadPe("dc_test_pe_bad.exe")
+                       .has_value());
+        }
+        std::remove("dc_test_pe_bad.exe");
+
+        // Mutations: bad opt magic, bad section count, bad import name
+        // RVA, oversized reloc block.
+        {
+            b = good;
+            put16(0x98, 0x107);  // neither PE32 nor PE32+
+            writeBin("dc_test_pe_bad.exe", b);
+            CHECK(!dc::BinaryImage::loadPe("dc_test_pe_bad.exe")
+                       .has_value());
+
+            b = good;
+            put16(0x86, 0);      // zero sections
+            writeBin("dc_test_pe_bad.exe", b);
+            CHECK(!dc::BinaryImage::loadPe("dc_test_pe_bad.exe")
+                       .has_value());
+
+            b = good;
+            put32(dataOff(0x2100) + 12, 0xfffff000u);  // name RVA wild
+            writeBin("dc_test_pe_bad.exe", b);
+            CHECK(!dc::BinaryImage::loadPe("dc_test_pe_bad.exe")
+                       .has_value());
+
+            b = good;
+            put32(dd + 5 * 8 + 4, 4);   // reloc dir size < block header
+            writeBin("dc_test_pe_bad.exe", b);
+            CHECK(!dc::BinaryImage::loadPe("dc_test_pe_bad.exe")
+                       .has_value());
+            std::remove("dc_test_pe_bad.exe");
+        }
+        b = good;
+        std::remove(path);
+    }
+
+    // ---- PE32 (i386) minimal fixture: headers + one RX section ----
+    {
+        std::vector<uint8_t> b(0x400, 0);
+        const auto put16 = [&](size_t o, uint16_t v) {
+            b[o] = static_cast<uint8_t>(v);
+            b[o + 1] = static_cast<uint8_t>(v >> 8);
+        };
+        const auto put32 = [&](size_t o, uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+        b[0] = 'M'; b[1] = 'Z';
+        put32(0x3c, 0x80);
+        b[0x80] = 'P'; b[0x81] = 'E'; b[0x82] = 0; b[0x83] = 0;
+        put16(0x84, 0x14c);   // Machine = i386
+        put16(0x86, 1);       // one section
+        put16(0x94, 0xE0);    // SizeOfOptionalHeader (PE32 = 224)
+        put16(0x96, 0x0002);
+        const size_t oh = 0x98;
+        put16(oh + 0, 0x10b);        // Magic PE32
+        put32(oh + 16, 0x1000);      // AddressOfEntryPoint
+        put32(oh + 28, 0x400000);    // ImageBase (u32)
+        put32(oh + 32, 0x1000);
+        put32(oh + 36, 0x200);
+        put32(oh + 56, 0x2000);
+        put32(oh + 60, 0x200);
+        put32(oh + 92, 16);          // NumberOfRvaAndSizes
+        // No data directories populated.
+        const size_t st = 0x98 + 0xE0;  // 0x178
+        std::memcpy(&b[st], ".text", 6);
+        put32(st + 8, 0x10);
+        put32(st + 12, 0x1000);
+        put32(st + 16, 0x200);
+        put32(st + 20, 0x200);
+        put32(st + 36, 0x60000020);
+        b[0x200] = 0xC3;  // ret
+
+        const char* path = "dc_test_pe32.exe";
+        writeBin(path, b);
+        auto res = dc::BinaryImage::loadPe(path);
+        CHECK(res.has_value());
+        if (res) {
+            CHECK(res->arch() == dc::ArchId::X86);
+            CHECK(res->imageBase() == 0x400000);
+            CHECK(res->entry() == 0x401000);
+            CHECK(res->segments.size() == 1);
+            if (res->segments.size() == 1) {
+                CHECK(res->segments[0].vaddr == 0x401000);
+                CHECK(dc::hasPerm(res->segments[0].perms, dc::Perm::Exec));
+            }
+            CHECK(res->imports.empty());
+            CHECK(res->exports.empty());
+            CHECK(res->relocations.empty());
+        }
+        std::remove(path);
+    }
+
+    // Unknown machine -> arch stays RV32 (no "unknown" ArchId exists).
+    {
+        std::vector<uint8_t> b(0x400, 0);
+        const auto put16 = [&](size_t o, uint16_t v) {
+            b[o] = static_cast<uint8_t>(v);
+            b[o + 1] = static_cast<uint8_t>(v >> 8);
+        };
+        const auto put32 = [&](size_t o, uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+        b[0] = 'M'; b[1] = 'Z';
+        put32(0x3c, 0x80);
+        b[0x80] = 'P'; b[0x81] = 'E'; b[0x82] = 0; b[0x83] = 0;
+        put16(0x84, 0x200);   // machine 0x200: not a known arch
+        put16(0x86, 1);
+        put16(0x94, 0xE0);
+        const size_t oh = 0x98;
+        put16(oh + 0, 0x10b);
+        put32(oh + 28, 0x400000);
+        put32(oh + 92, 0);
+        const size_t st = 0x178;
+        std::memcpy(&b[st], ".text", 6);
+        put32(st + 8, 0x10);
+        put32(st + 12, 0x1000);
+        put32(st + 16, 0x200);
+        put32(st + 20, 0x200);
+        put32(st + 36, 0x60000020);
+
+        const char* path = "dc_test_pe_mips.exe";
+        writeBin(path, b);
+        auto res = dc::BinaryImage::loadPe(path);
+        CHECK(res.has_value());
+        if (res) CHECK(res->arch() == dc::ArchId::RV32);
+        std::remove(path);
+    }
+}
+
 void testIndirectJumpCfg() {
     // Code after an indirect jump is reachable only through the statically
     // unknown indirect edge (e.g. jump-table case bodies). buildFunction must
@@ -13189,6 +13567,7 @@ int main() {
     testBinaryImage();
     testBinaryImageElf64();
     testBinaryImageFirmware();
+    testBinaryImagePe();
     testIndirectJumpCfg();
     testEmitPolish();
     testFrameRecovery();
