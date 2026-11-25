@@ -606,6 +606,27 @@ Result<BinaryImage> BinaryImage::load(const std::string& path) {
         return loadPe(path);
     }
 
+    // Mach-O (Phase 1 WS1): thin MH_MAGIC/MH_MAGIC_64 and byte-swapped
+    // CIGAM variants, plus fat/universal FAT_MAGIC/FAT_CIGAM(+_64). All
+    // eight magics are distinct 4-byte patterns checked before the
+    // text-format sniff. 0xCAFEBABE collides with the Java .class magic
+    // — we claim it as a fat Mach-O; a real .class file fails fat_arch
+    // bounds validation and returns a clean error rather than a crash.
+    if (in.gcount() >= 4) {
+        const uint8_t m0 = ident[0], m1 = ident[1], m2 = ident[2],
+                      m3 = ident[3];
+        const bool isMachO =
+            (m0 == 0xcf && m1 == 0xfa && m2 == 0xed && m3 == 0xfe) ||
+            (m0 == 0xfe && m1 == 0xed && m2 == 0xfa && m3 == 0xcf) ||
+            (m0 == 0xce && m1 == 0xfa && m2 == 0xed && m3 == 0xfe) ||
+            (m0 == 0xfe && m1 == 0xed && m2 == 0xfa && m3 == 0xce) ||
+            (m0 == 0xca && m1 == 0xfe && m2 == 0xba &&
+             (m3 == 0xbe || m3 == 0xbf)) ||
+            (m0 == 0xbe && m1 == 0xba && m2 == 0xfe && m3 == 0xca) ||
+            (m0 == 0xbf && m1 == 0xba && m2 == 0xfe && m3 == 0xca);
+        if (isMachO) return loadMachO(path);
+    }
+
     // Text-format sniff: scan the head of the file for the first
     // non-whitespace byte. 4 KiB is generous — records start on line 1
     // in every real producer.

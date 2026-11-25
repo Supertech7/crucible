@@ -4251,6 +4251,481 @@ void testBinaryImagePe() {
     }
 }
 
+void testBinaryImageMachO() {
+    // Phase 1 WS1: Mach-O loader. All inputs are synthesized in-code.
+    // Main fixture: thin Mach-O-64 little-endian (arm64 cputype) with one
+    // LC_SEGMENT_64 (__TEXT, 2 sections), LC_SYMTAB (defined+undefined
+    // nlist_64 records), LC_MAIN and LC_LOAD_DYLIB. A fat wrapper with
+    // x86_64 listed FIRST pins the arm64 > x86_64 slice preference; a
+    // minimal big-endian thin image pins the CIGAM path; malformed
+    // variants must fail cleanly.
+    const auto writeBin = [](const char* path,
+                             const std::vector<uint8_t>& v) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(v.data()),
+                  static_cast<std::streamsize>(v.size()));
+    };
+
+    // Builds the thin LE Mach-O-64 fixture; only cputype varies so the
+    // same bytes serve as both fat slices.
+    // Layout: header(0x20) | cmds(0x1E0) -> 0x200 | __TEXT file
+    // 0x200-0x2FF | __DATA file 0x300-0x3FF | symtab 0x400 | strtab 0x440.
+    const auto buildThin64 = [&](uint32_t cputype) {
+        std::vector<uint8_t> b(0x600, 0);
+        const auto put16 = [&](size_t o, uint16_t v) {
+            b[o] = static_cast<uint8_t>(v);
+            b[o + 1] = static_cast<uint8_t>(v >> 8);
+        };
+        const auto put32 = [&](size_t o, uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+        const auto put64 = [&](size_t o, uint64_t v) {
+            for (int i = 0; i < 8; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+        const auto putStr = [&](size_t o, const char* s) {
+            for (size_t i = 0; s[i]; ++i)
+                b[o + i] = static_cast<uint8_t>(s[i]);
+            b[o + std::strlen(s)] = 0;
+        };
+
+        // mach_header_64 @0: magic CF FA ED FE (LE), cputype, cpusubtype,
+        // filetype=MH_EXECUTE(2), ncmds=5, sizeofcmds=480.
+        b[0] = 0xcf; b[1] = 0xfa; b[2] = 0xed; b[3] = 0xfe;
+        put32(4, cputype);
+        put32(8, 0);
+        put32(12, 2);
+        put32(16, 5);
+        put32(20, 232 + 152 + 24 + 24 + 48);
+        put32(24, 0);   // flags
+        put32(28, 0);   // reserved
+
+        // LC_SEGMENT_64 @0x20, cmdsize = 72 + 2*80 = 232.
+        size_t c = 0x20;
+        put32(c + 0, 0x19);
+        put32(c + 4, 232);
+        std::memcpy(&b[c + 8], "__TEXT", 6);
+        put64(c + 24, 0x100000000ull);  // vmaddr
+        put64(c + 32, 0x100);           // vmsize
+        put64(c + 40, 0x200);           // fileoff
+        put64(c + 48, 0x100);           // filesize
+        put32(c + 56, 5);               // maxprot  r-x
+        put32(c + 60, 5);               // initprot r-x
+        put32(c + 64, 2);               // nsects
+        put32(c + 68, 0);               // flags
+        // section 1 @c+72: __text, addr=base, size=0x40, offset=0x200,
+        // flags = S_ATTR_PURE_INSTRUCTIONS.
+        size_t s = c + 72;
+        std::memcpy(&b[s], "__text", 6);
+        std::memcpy(&b[s + 16], "__TEXT", 6);
+        put64(s + 32, 0x100000000ull);
+        put64(s + 40, 0x40);
+        put32(s + 48, 0x200);
+        put32(s + 64, 0x80000000u);
+        // section 2 @s+80: __cstring, addr=base+0x40, size=8,
+        // offset=0x240, flags=0 (regular).
+        s += 80;
+        std::memcpy(&b[s], "__cstring", 9);
+        std::memcpy(&b[s + 16], "__TEXT", 6);
+        put64(s + 32, 0x100000040ull);
+        put64(s + 40, 8);
+        put32(s + 48, 0x240);
+        put32(s + 64, 0);
+
+        // LC_SEGMENT_64 __DATA @0x108: cmdsize = 72 + 1*80 = 152,
+        // vmaddr=0x100001000, fileoff=0x300, initprot rw- (3).
+        c = 0x108;
+        put32(c + 0, 0x19);
+        put32(c + 4, 152);
+        std::memcpy(&b[c + 8], "__DATA", 6);
+        put64(c + 24, 0x100001000ull);  // vmaddr
+        put64(c + 32, 0x100);           // vmsize
+        put64(c + 40, 0x300);           // fileoff
+        put64(c + 48, 0x100);           // filesize
+        put32(c + 56, 3);               // maxprot  rw-
+        put32(c + 60, 3);               // initprot rw-
+        put32(c + 64, 1);               // nsects
+        put32(c + 68, 0);
+        // section @c+72: __data, addr=0x100001000, size=0x40,
+        // offset=0x300, flags=0.
+        s = c + 72;
+        std::memcpy(&b[s], "__data", 6);
+        std::memcpy(&b[s + 16], "__DATA", 6);
+        put64(s + 32, 0x100001000ull);
+        put64(s + 40, 0x40);
+        put32(s + 48, 0x300);
+        put32(s + 64, 0);
+
+        // LC_SYMTAB @0x1A0: symoff=0x400, nsyms=3, stroff=0x440,
+        // strsize=0x20.
+        c = 0x1a0;
+        put32(c + 0, 2);
+        put32(c + 4, 24);
+        put32(c + 8, 0x400);
+        put32(c + 12, 3);
+        put32(c + 16, 0x440);
+        put32(c + 20, 0x20);
+
+        // LC_MAIN @0x1B8: entryoff=0x20, stacksize=0.
+        c = 0x1b8;
+        put32(c + 0, 0x80000028u);
+        put32(c + 4, 24);
+        put64(c + 8, 0x20);
+        put64(c + 16, 0);
+
+        // LC_LOAD_DYLIB @0x1D0: name offset 24, install name
+        // "@rpath/libfoo.dylib" padded into cmdsize=48.
+        c = 0x1d0;
+        put32(c + 0, 0xc);
+        put32(c + 4, 48);
+        put32(c + 8, 24);
+        put32(c + 12, 0);
+        put32(c + 16, 0);
+        put32(c + 20, 0);
+        putStr(c + 24, "@rpath/libfoo.dylib");
+
+        // Segment content @0x200 (maps to vmaddr 0x100000000).
+        b[0x200] = 0xc3;              // recognizable __text byte
+        putStr(0x240, "hi");          // __cstring content
+
+        // Symtab @0x400: three nlist_64 records (16 bytes each).
+        // strtab @0x440: "\0_main\0_somevar\0_printf\0"
+        //   -> _main@1, _somevar@7, _printf@16.
+        const auto sym = [&](int i, uint32_t strx, uint8_t type,
+                             uint8_t sect, uint64_t val) {
+            const size_t o = 0x400 + i * 16;
+            put32(o, strx);
+            b[o + 4] = type;
+            b[o + 5] = sect;
+            put64(o + 8, val);
+        };
+        sym(0, 1, 0x0f, 1, 0x100000000ull);  // N_SECT|N_EXT -> export
+        sym(1, 7, 0x0e, 2, 0x100001000ull);  // N_SECT -> __data Object
+        sym(2, 16, 0x01, 0, 0);              // N_UNDF|N_EXT -> import
+        // strtab @0x440: "\0_main\0_somevar\0_printf\0" (24 bytes;
+        // strlen() can't be used — the first byte is the NUL).
+        const char st[] = "\0_main\0_somevar\0_printf\0";
+        std::memcpy(&b[0x440], st, sizeof(st));
+        return b;
+    };
+
+    // ---- thin Mach-O-64 LE (arm64) end to end ----
+    {
+        const char* path = "dc_test_macho_arm64";
+        writeBin(path, buildThin64(0x0100000c));
+
+        auto res = dc::BinaryImage::loadMachO(path);
+        CHECK(res.has_value());
+        if (!res) {
+            std::cerr << "testBinaryImageMachO load failed: " << res.error
+                      << "\n";
+            std::remove(path);
+            return;
+        }
+        const dc::BinaryImage& img = *res;
+
+        CHECK(img.arch() == dc::ArchId::AARCH64);
+        CHECK(img.imageBase() == 0x100000000ull);
+        CHECK(img.entry() == 0x100000020ull);
+        CHECK(img.entryPoints.size() == 1);
+
+        // Two materialized segments: __TEXT r-x, __DATA rw-.
+        CHECK(img.segments.size() == 2);
+        if (img.segments.size() == 2) {
+            const auto& s = img.segments[0];
+            CHECK(s.vaddr == 0x100000000ull);
+            CHECK(s.memsz == 0x100 && s.filesz == 0x100);
+            CHECK(dc::hasPerm(s.perms, dc::Perm::Read));
+            CHECK(dc::hasPerm(s.perms, dc::Perm::Exec));
+            CHECK(!dc::hasPerm(s.perms, dc::Perm::Write));
+            const auto& d = img.segments[1];
+            CHECK(d.vaddr == 0x100001000ull);
+            CHECK(d.memsz == 0x100 && d.filesz == 0x100);
+            CHECK(dc::hasPerm(d.perms, dc::Perm::Read));
+            CHECK(dc::hasPerm(d.perms, dc::Perm::Write));
+            CHECK(!dc::hasPerm(d.perms, dc::Perm::Exec));
+        }
+        auto tv = img.view(0x100000000ull, 1);
+        CHECK(tv.has_value());
+        if (tv) CHECK((*tv)[0] == 0xc3);
+        auto cv = img.view(0x100000040ull, 2);
+        CHECK(cv.has_value());
+        if (cv) CHECK((*cv)[0] == 'h' && (*cv)[1] == 'i');
+        CHECK(img.isExecutable(0x100000000ull, 4));
+
+        // Sections: __text exec, __cstring non-exec.
+        const dc::ImageSection* text = img.sectionAt(0x100000000ull);
+        CHECK(text && text->name == "__text");
+        if (text) CHECK(dc::hasPerm(text->perms, dc::Perm::Exec));
+        const dc::ImageSection* cstr = img.sectionAt(0x100000040ull);
+        CHECK(cstr && cstr->name == "__cstring");
+        // Mach-O sections inherit segment protection: __cstring lives in
+        // the r-x __TEXT segment, so it is readable+executable but not
+        // writable (sections carry no independent r-x bits).
+        if (cstr) {
+            CHECK(dc::hasPerm(cstr->perms, dc::Perm::Read));
+            CHECK(!dc::hasPerm(cstr->perms, dc::Perm::Write));
+            CHECK(cstr->fileBacked);
+        }
+
+        // Symbols: _main exported Function, _somevar local Object,
+        // _printf External import.
+        bool expMain = false, symMain = false, symVar = false,
+             impPrintf = false;
+        for (const auto& s : img.exports) {
+            if (s.name == "_main") {
+                expMain = true;
+                CHECK(s.value == 0x100000000ull);
+                CHECK(s.kind == dc::SymbolKind::Function);
+            }
+        }
+        for (const auto& s : img.symbols) {
+            if (s.name == "_main" &&
+                s.kind == dc::SymbolKind::Function)
+                symMain = true;
+            if (s.name == "_somevar" &&
+                s.kind == dc::SymbolKind::Object &&
+                s.value == 0x100001000ull)
+                symVar = true;
+            if (s.name == "_printf" &&
+                s.kind == dc::SymbolKind::External)
+                impPrintf = true;
+        }
+        CHECK(expMain);
+        CHECK(symMain);
+        CHECK(symVar);
+        CHECK(impPrintf);
+        CHECK(img.imports.size() == 2);  // _printf + install name
+        bool dylibImport = false;
+        for (const auto& s : img.imports) {
+            if (s.name == "@rpath/libfoo.dylib" &&
+                s.kind == dc::SymbolKind::External)
+                dylibImport = true;
+        }
+        CHECK(dylibImport);
+
+        // Dispatcher routes the thin magic to the Mach-O loader.
+        auto viaLoad = dc::BinaryImage::load(path);
+        CHECK(viaLoad.has_value());
+        if (viaLoad) {
+            CHECK(viaLoad->arch() == dc::ArchId::AARCH64);
+            CHECK(viaLoad->entry() == 0x100000020ull);
+        }
+        std::remove(path);
+    }
+
+    // ---- fat/universal: x86_64 listed first, arm64 must win ----
+    {
+        const auto thinArm = buildThin64(0x0100000c);
+        const auto thinX64 = buildThin64(0x01000007);
+        // FAT_MAGIC (CA FE BA BE) + nfat_arch=2, all fields big-endian.
+        std::vector<uint8_t> f(0x400 + thinArm.size(), 0);
+        const auto put32be = [&](size_t o, uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                f[o + i] = static_cast<uint8_t>(v >> (24 - 8 * i));
+        };
+        f[0] = 0xca; f[1] = 0xfe; f[2] = 0xba; f[3] = 0xbe;
+        put32be(4, 2);
+        // fat_arch[0]: x86_64 @0x100 (lower rank, listed first).
+        put32be(8, 0x01000007);
+        put32be(12, 0);
+        put32be(16, 0x100);
+        put32be(20, static_cast<uint32_t>(thinX64.size()));
+        put32be(24, 0);
+        // fat_arch[1]: arm64 @0x400.
+        put32be(28, 0x0100000c);
+        put32be(32, 0);
+        put32be(36, 0x400);
+        put32be(40, static_cast<uint32_t>(thinArm.size()));
+        put32be(44, 0);
+        std::memcpy(&f[0x100], thinX64.data(), thinX64.size());
+        std::memcpy(&f[0x400], thinArm.data(), thinArm.size());
+
+        const char* path = "dc_test_macho_fat";
+        writeBin(path, f);
+        auto res = dc::BinaryImage::loadMachO(path);
+        CHECK(res.has_value());
+        if (res) {
+            CHECK(res->arch() == dc::ArchId::AARCH64);
+            CHECK(res->imageBase() == 0x100000000ull);
+            CHECK(res->entry() == 0x100000020ull);
+        }
+        auto viaLoad = dc::BinaryImage::load(path);
+        CHECK(viaLoad.has_value());
+        if (viaLoad) CHECK(viaLoad->arch() == dc::ArchId::AARCH64);
+        std::remove(path);
+
+        // Single-slice fat uses its only arch (x86_64 -> X64).
+        std::vector<uint8_t> f1(0x100 + thinX64.size(), 0);
+        f1[0] = 0xca; f1[1] = 0xfe; f1[2] = 0xba; f1[3] = 0xbe;
+        const auto put32be1 = [&](size_t o, uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                f1[o + i] = static_cast<uint8_t>(v >> (24 - 8 * i));
+        };
+        put32be1(4, 1);
+        put32be1(8, 0x01000007);
+        put32be1(12, 0);
+        put32be1(16, 0x100);
+        put32be1(20, static_cast<uint32_t>(thinX64.size()));
+        put32be1(24, 0);
+        std::memcpy(&f1[0x100], thinX64.data(), thinX64.size());
+        writeBin(path, f1);
+        auto res1 = dc::BinaryImage::loadMachO(path);
+        CHECK(res1.has_value());
+        if (res1) CHECK(res1->arch() == dc::ArchId::X64);
+        std::remove(path);
+    }
+
+    // ---- thin Mach-O-64 big-endian (MH_CIGAM_64 bytes) ----
+    {
+        std::vector<uint8_t> b(0x120, 0);
+        const auto put32be = [&](size_t o, uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (24 - 8 * i));
+        };
+        const auto put64be = [&](size_t o, uint64_t v) {
+            for (int i = 0; i < 8; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (56 - 8 * i));
+        };
+        // mach_header_64 BE: magic FE ED FA CF, arm64, MH_EXECUTE,
+        // ncmds=1, sizeofcmds=72.
+        b[0] = 0xfe; b[1] = 0xed; b[2] = 0xfa; b[3] = 0xcf;
+        put32be(4, 0x0100000c);
+        put32be(8, 0);
+        put32be(12, 2);
+        put32be(16, 1);
+        put32be(20, 72);
+        put32be(24, 0);
+        put32be(28, 0);
+        // LC_SEGMENT_64 @0x20, cmdsize=72, nsects=0, __TEXT r-x,
+        // vmaddr=0x100000000, vmsize=0x100, fileoff=0x100, filesize=0x10.
+        put32be(0x20, 0x19);
+        put32be(0x24, 72);
+        std::memcpy(&b[0x28], "__TEXT", 6);
+        put64be(0x38, 0x100000000ull);  // vmaddr  (@+24)
+        put64be(0x40, 0x100);           // vmsize  (@+32)
+        put64be(0x48, 0x100);           // fileoff (@+40)
+        put64be(0x50, 0x10);            // filesize(@+48)
+        put32be(0x58, 5);               // maxprot (@+56)
+        put32be(0x5c, 5);               // initprot(@+60)
+        put32be(0x60, 0);               // nsects (@+64)
+        put32be(0x64, 0);               // flags  (@+68)
+        b[0x100] = 0xa5;                // segment content
+
+        const char* path = "dc_test_macho_be";
+        writeBin(path, b);
+        auto res = dc::BinaryImage::loadMachO(path);
+        CHECK(res.has_value());
+        if (!res) {
+            std::cerr << "testBinaryImageMachO BE load failed: "
+                      << res.error << "\n";
+            std::remove(path);
+            return;
+        }
+        CHECK(res->arch() == dc::ArchId::AARCH64);
+        CHECK(res->imageBase() == 0x100000000ull);
+        CHECK(res->entry() == 0);  // no LC_MAIN
+        CHECK(res->segments.size() == 1);
+        if (res->segments.size() == 1) {
+            CHECK(res->segments[0].memsz == 0x100);
+            CHECK(res->segments[0].filesz == 0x10);
+            CHECK(dc::hasPerm(res->segments[0].perms, dc::Perm::Exec));
+        }
+        auto v = res->view(0x100000000ull, 1);
+        CHECK(v.has_value());
+        if (v) CHECK((*v)[0] == 0xa5);
+        std::remove(path);
+    }
+
+    // ---- malformed inputs fail cleanly ----
+    {
+        const auto good = buildThin64(0x0100000c);
+        const char* bad = "dc_test_macho_bad";
+        // Not Mach-O at all.
+        {
+            const std::vector<uint8_t> junk = {'n', 'o', 't', 'm', 'o'};
+            writeBin(bad, junk);
+            CHECK(!dc::BinaryImage::loadMachO(bad).has_value());
+        }
+        // Truncated header (< 32 bytes for 64-bit).
+        {
+            writeBin(bad, std::vector<uint8_t>(good.begin(),
+                                               good.begin() + 16));
+            CHECK(!dc::BinaryImage::loadMachO(bad).has_value());
+        }
+        // Truncated inside the load-command region.
+        {
+            writeBin(bad, std::vector<uint8_t>(good.begin(),
+                                               good.begin() + 0x100));
+            CHECK(!dc::BinaryImage::loadMachO(bad).has_value());
+        }
+        std::remove(bad);
+
+        const auto put32m = [](std::vector<uint8_t>& b, size_t o,
+                               uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+        // nsects exceeds the segment command's section table.
+        {
+            auto b = good;
+            put32m(b, 0x20 + 64, 5);  // LC_SEGMENT_64.nsects = 5
+            writeBin(bad, b);
+            CHECK(!dc::BinaryImage::loadMachO(bad).has_value());
+        }
+        // LC_SYMTAB symoff wild.
+        {
+            auto b = good;
+            put32m(b, 0x1a0 + 8, 0xfffff000u);
+            writeBin(bad, b);
+            CHECK(!dc::BinaryImage::loadMachO(bad).has_value());
+        }
+        // LC_MAIN cmdsize too small.
+        {
+            auto b = good;
+            put32m(b, 0x1b8 + 4, 8);
+            writeBin(bad, b);
+            CHECK(!dc::BinaryImage::loadMachO(bad).has_value());
+        }
+        // ncmds beyond the command region.
+        {
+            auto b = good;
+            put32m(b, 16, 0x100);
+            writeBin(bad, b);
+            CHECK(!dc::BinaryImage::loadMachO(bad).has_value());
+        }
+        std::remove(bad);
+
+        // Fat: nfat_arch absurd; slice offset out of bounds.
+        {
+            std::vector<uint8_t> f(0x40, 0);
+            f[0] = 0xca; f[1] = 0xfe; f[2] = 0xba; f[3] = 0xbe;
+            const auto put32be = [&](size_t o, uint32_t v) {
+                for (int i = 0; i < 4; ++i)
+                    f[o + i] = static_cast<uint8_t>(v >> (24 - 8 * i));
+            };
+            put32be(4, 0x10000);  // absurd slice count
+            writeBin(bad, f);
+            CHECK(!dc::BinaryImage::loadMachO(bad).has_value());
+
+            std::vector<uint8_t> f2(0x28, 0);
+            f2[0] = 0xca; f2[1] = 0xfe; f2[2] = 0xba; f2[3] = 0xbe;
+            const auto put32be2 = [&](size_t o, uint32_t v) {
+                for (int i = 0; i < 4; ++i)
+                    f2[o + i] = static_cast<uint8_t>(v >> (24 - 8 * i));
+            };
+            put32be2(4, 1);
+            put32be2(8, 0x0100000c);
+            put32be2(16, 0xfffff000u);  // slice offset wild
+            put32be2(20, 0x100);
+            writeBin(bad, f2);
+            CHECK(!dc::BinaryImage::loadMachO(bad).has_value());
+            std::remove(bad);
+        }
+    }
+}
+
 void testIndirectJumpCfg() {
     // Code after an indirect jump is reachable only through the statically
     // unknown indirect edge (e.g. jump-table case bodies). buildFunction must
@@ -13568,6 +14043,7 @@ int main() {
     testBinaryImageElf64();
     testBinaryImageFirmware();
     testBinaryImagePe();
+    testBinaryImageMachO();
     testIndirectJumpCfg();
     testEmitPolish();
     testFrameRecovery();

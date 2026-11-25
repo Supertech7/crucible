@@ -328,11 +328,29 @@ public:
     // CodeView PDB GUID, ARM64EC, reloc application.
     static Result<BinaryImage> loadPe(const std::string& path);
 
+    // ---- Mach-O loader (Phase 1, Workstream 1) ----
+    // Loads thin Mach-O (MH_MAGIC/MH_CIGAM 32-bit, MH_MAGIC_64/MH_CIGAM_64
+    // 64-bit, both byte orders) and fat/universal binaries
+    // (FAT_MAGIC/FAT_CIGAM, FAT_MAGIC_64/FAT_CIGAM_64). Fat slices are
+    // ranked arm64 > x86_64 > arm64e > i386 > first. LC_SEGMENT(_64) ->
+    // segments/sections (initprot -> Perms, zerofill -> Nobits,
+    // __PAGEZERO-style guard segments skipped), LC_SYMTAB ->
+    // symbols/imports/exports (N_EXT defined -> exports), dylib load
+    // commands -> install-name imports, LC_MAIN -> entryPoints.
+    // arch() maps cputype (ARM64/ARM64_32->AARCH64, X86_64->X64,
+    // I386->X86, ARM->ARM). Mach-O images are metadata for the db/disasm
+    // layers; no Mach-O backend exists yet. Deferred: dysymtab, dyld
+    // export trie, chained fixups, LC_UNIXTHREAD, encryption info.
+    static Result<BinaryImage> loadMachO(const std::string& path);
+
     // Format-sniffing dispatcher: ELF magic -> EI_CLASS 1 (ElfFile+fromElf)
     // / EI_CLASS 2 (loadElf64); 'MZ' -> loadPe (unambiguous: the two-byte
     // DOS magic is checked before the text-format sniff, so a raw binary
     // that happens to start with 'MZ' is claimed by the PE loader and
-    // then fails PE validation rather than the raw path); first
+    // then fails PE validation rather than the raw path); Mach-O thin
+    // and fat magics -> loadMachO (checked before the text-format sniff;
+    // 0xCAFEBABE collides with the Java .class magic — claimed as fat
+    // Mach-O, a real .class fails fat_arch validation cleanly); first
     // non-whitespace byte ':' -> loadIntelHex, 'S' -> loadSRecord;
     // anything else (incl. bare binary) -> failure suggesting
     // loadRawImage()/--raw.

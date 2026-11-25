@@ -13,6 +13,7 @@ add_library(dc
     src/firmware.cpp
     src/image.cpp
     src/pe.cpp
+    src/macho.cpp
     src/riscv.cpp
     src/cfg.cpp
     src/passes.cpp
