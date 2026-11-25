@@ -167,6 +167,98 @@ ExprPtr ruleSarDivPow2ToDiv(const ExprPtr& e, const ArchInfo& arch) {
             static_cast<int32_t>(1u << k))), arch);
 }
 
+// `x - ((x /s 2^k) << k)`  ==>  raw `x %s 2^k`.
+// This is the inline-quotient half of foldDivRemExpr's rem match: when the
+// shifted operand IS a Div node on the same dividend (a raw node this pool
+// or makeRawDivPow2 produced — makeBin never leaves Div(x, 2^k) unexpanded),
+// no def/use gap check is needed because the quotient is evaluated at the
+// use point. Quotients hidden behind a same-block register stay with the
+// ad-hoc pass, which resolves them through DivRemDef. The result MUST be a
+// raw Rem node — Expr::makeBin would re-expand x % 2^k into the very
+// shift tree this rule exists to undo.
+ExprPtr ruleSubDivRemPow2(const ExprPtr& e, const ArchInfo& arch) {
+    if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::Sub)
+        return nullptr;
+    const ExprPtr& shl = e->rhs;
+    if (!shl || shl->kind != Expr::Kind::Bin || shl->binOp != BinOp::Shl ||
+        !shl->rhs || shl->rhs->kind != Expr::Kind::Imm)
+        return nullptr;
+    const int64_t k = shl->rhs->imm;
+    if (k < 1 || k > 31) return nullptr;
+    const ExprPtr& q = shl->lhs;
+    if (!q || q->kind != Expr::Kind::Bin || q->binOp != BinOp::Div ||
+        !q->lhs || !q->rhs || q->rhs->kind != Expr::Kind::Imm)
+        return nullptr;
+    const int64_t d = q->rhs->imm;
+    if (d < 2 || d > (int64_t{1} << 31) || (d & (d - 1)) != 0) return nullptr;
+    int lz = 0;
+    while ((d >> lz) > 1) ++lz;
+    if (lz != k) return nullptr;
+    if (!sameExpr(e->lhs, q->lhs)) return nullptr;
+    return makeRawBin(BinOp::Rem, e->lhs, Expr::makeImm(d), arch);
+}
+
+// Boolean factorization: `outer(inner(x, a), inner(x, b))`  ==>
+// `inner(x, outer(a, b))` for the distributive (outer, inner) pairs
+// (Or,And), (And,Or), (Xor,And) and the idempotent reassociations
+// (And,And), (Or,Or) — all exact bitwise identities on 32-bit values.
+// The common operand x occurs twice in the input and once in the output,
+// so it must be pure (the same convention makeBin uses for its
+// self-operand folds: dropping a duplicated load would remove a read).
+// Children ops must match exactly, so at most one (outer, inner) pair can
+// apply at a node; operand-order variants are tried in a fixed order.
+ExprPtr ruleBoolFactor(const ExprPtr& e, const ArchInfo& arch) {
+    static const struct { BinOp outer, inner; } kPairs[] = {
+        {BinOp::Or, BinOp::And},
+        {BinOp::And, BinOp::Or},
+        {BinOp::Xor, BinOp::And},
+        {BinOp::And, BinOp::And},
+        {BinOp::Or, BinOp::Or},
+    };
+    // Both children must be Bin nodes with the same op, and that op must
+    // be a legal `inner` (And or Or — Xor never appears as inner).
+    if (!e || e->kind != Expr::Kind::Bin ||
+        (e->binOp != BinOp::Or && e->binOp != BinOp::And &&
+         e->binOp != BinOp::Xor) ||
+        !e->lhs || !e->rhs ||
+        e->lhs->kind != Expr::Kind::Bin || e->rhs->kind != Expr::Kind::Bin ||
+        e->lhs->binOp != e->rhs->binOp ||
+        (e->lhs->binOp != BinOp::And && e->lhs->binOp != BinOp::Or))
+        return nullptr;
+    for (const auto& p : kPairs) {
+        if (e->binOp != p.outer || e->lhs->binOp != p.inner) continue;
+        const ExprPtr* lops[2] = {&e->lhs->lhs, &e->lhs->rhs};
+        const ExprPtr* rops[2] = {&e->rhs->lhs, &e->rhs->rhs};
+        for (int i = 0; i < 2; ++i) {
+            for (int j = 0; j < 2; ++j) {
+                const ExprPtr& x = *lops[i];
+                const ExprPtr& y = *lops[1 - i];
+                const ExprPtr& z = *rops[j];
+                const ExprPtr& w = *rops[1 - j];
+                if (!x || !y || !z || !w) continue;
+                if (!sameExpr(x, z) || !isPure(x)) continue;
+                return Expr::makeBin(p.inner, x,
+                                     Expr::makeBin(p.outer, y, w));
+            }
+        }
+    }
+    return nullptr;
+}
+
+// `x % x` and `x %u x`  ==>  `0`. RV32M defines remainder-by-zero as the
+// dividend, and when x == 0 the dividend is 0 anyway, so the result is
+// always 0. Both operand evaluations disappear, so x must be pure.
+// (x / x is NOT folded: x == 0 yields quotient -1, not 1.)
+ExprPtr ruleRemSelf(const ExprPtr& e, const ArchInfo& arch) {
+    (void)arch;
+    if (!e || e->kind != Expr::Kind::Bin ||
+        (e->binOp != BinOp::Rem && e->binOp != BinOp::RemU))
+        return nullptr;
+    if (!e->lhs || !e->rhs || !sameExpr(e->lhs, e->rhs) || !isPure(e->lhs))
+        return nullptr;
+    return Expr::makeImm(0);
+}
+
 void rewriteFunctionExprs(Function& fn, const RulePool& pool,
                           const ArchInfo& arch) {
     const auto rw = [&](ExprPtr& e) { e = pool.rewrite(e, arch); };
@@ -206,7 +298,10 @@ const RulePool& defaultRulePool() {
         // first so their results are visible to later rules in the same
         // node scan.
         p.addRule({"mul_shift_add", 10, ruleMulShiftAdd});
+        p.addRule({"sub_divrem_pow2", 15, ruleSubDivRemPow2});
         p.addRule({"sar_div_pow2", 20, ruleSarDivPow2ToDiv});
+        p.addRule({"bool_factor", 30, ruleBoolFactor});
+        p.addRule({"rem_self", 40, ruleRemSelf});
         return p;
     }();
     return pool;

@@ -128,9 +128,12 @@ void testFuelBoundsRewrites() {
 
 void testDefaultPoolRules() {
     const RulePool& pool = dc::defaultRulePool();
-    CHECK(pool.rules().size() == 2);
+    CHECK(pool.rules().size() == 5);
     CHECK(pool.rules()[0].name == "mul_shift_add");
-    CHECK(pool.rules()[1].name == "sar_div_pow2");
+    CHECK(pool.rules()[1].name == "sub_divrem_pow2");
+    CHECK(pool.rules()[2].name == "sar_div_pow2");
+    CHECK(pool.rules()[3].name == "bool_factor");
+    CHECK(pool.rules()[4].name == "rem_self");
 }
 
 void testMulShiftAdd() {
@@ -198,6 +201,119 @@ void testSarDivPow2() {
     CHECK(dc::defaultRulePool().rewrite(tree4, arch).get() == tree4.get());
 }
 
+void testSubDivRemPow2() {
+    const ExprPtr x = reg(15);
+    // makeBin expands x % 4 into `x - ((x + bias) >>s 2 << 2)`; bottom-up
+    // rewriting turns the inner Sar into raw Div(x,4), then the Sub rule
+    // must recover a raw Rem(x,4).
+    ExprPtr tree = Expr::makeBin(BinOp::Rem, x, imm(4));
+    CHECK(tree->kind == Expr::Kind::Bin);
+    CHECK(tree->binOp == BinOp::Sub);
+    ExprPtr out = dc::defaultRulePool().rewrite(tree, arch);
+    CHECK(out->kind == Expr::Kind::Bin);
+    CHECK(out->binOp == BinOp::Rem);
+    CHECK(out->rhs->kind == Expr::Kind::Imm);
+    CHECK(out->rhs->imm == 4);
+    CHECK(dc::sameExpr(out->lhs, x));
+    // Idempotent: the raw Rem is stable under the pool.
+    CHECK(dc::defaultRulePool().rewrite(out, arch).get() == out.get());
+
+    // x % 2 -> raw Rem(x, 2).
+    ExprPtr tree2 = Expr::makeBin(BinOp::Rem, x, imm(2));
+    ExprPtr out2 = dc::defaultRulePool().rewrite(tree2, arch);
+    CHECK(out2->binOp == BinOp::Rem);
+    CHECK(out2->rhs->imm == 2);
+
+    // Negative: k must equal log2(d) — build the raw Div the way the pool
+    // itself would (makeBin would re-expand Div(x,4) into the shift tree).
+    ExprPtr rawDiv = rawBin(BinOp::Div, x, imm(4));
+    ExprPtr e4 = Expr::makeBin(BinOp::Sub, x,
+        Expr::makeBin(BinOp::Shl, rawDiv, imm(3)));  // k=3 != lz(4)=2
+    CHECK(dc::defaultRulePool().rewrite(e4, arch).get() == e4.get());
+
+    // Negative: mismatched dividends must not fire.
+    ExprPtr e5 = Expr::makeBin(BinOp::Sub, reg(16),
+        Expr::makeBin(BinOp::Shl, rawDiv, imm(2)));
+    CHECK(dc::defaultRulePool().rewrite(e5, arch).get() == e5.get());
+}
+
+void testBoolFactor() {
+    const ExprPtr x = reg(17), a = reg(18), b = reg(19);
+    // (x & a) | (x & b)  ->  x & (a | b)
+    ExprPtr e = Expr::makeBin(BinOp::Or,
+        Expr::makeBin(BinOp::And, x, a),
+        Expr::makeBin(BinOp::And, x, b));
+    ExprPtr out = dc::defaultRulePool().rewrite(e, arch);
+    CHECK(out->kind == Expr::Kind::Bin);
+    CHECK(out->binOp == BinOp::And);
+    // One side is x; the other is (a | b) in either order.
+    const bool xLeft = dc::sameExpr(out->lhs, x);
+    const ExprPtr comb = xLeft ? out->rhs : out->lhs;
+    CHECK(xLeft || dc::sameExpr(out->rhs, x));
+    CHECK(comb->kind == Expr::Kind::Bin);
+    CHECK(comb->binOp == BinOp::Or);
+    CHECK((dc::sameExpr(comb->lhs, a) && dc::sameExpr(comb->rhs, b)) ||
+          (dc::sameExpr(comb->lhs, b) && dc::sameExpr(comb->rhs, a)));
+    // Idempotent.
+    CHECK(dc::defaultRulePool().rewrite(out, arch).get() == out.get());
+
+    // Mirrored operand order: (a & x) | (b & x) -> same result.
+    ExprPtr e2 = Expr::makeBin(BinOp::Or,
+        Expr::makeBin(BinOp::And, a, x),
+        Expr::makeBin(BinOp::And, b, x));
+    ExprPtr out2 = dc::defaultRulePool().rewrite(e2, arch);
+    CHECK(out2->binOp == BinOp::And);
+    CHECK(dc::sameExpr(out2, out));
+
+    // (x | a) & (x | b)  ->  x | (a & b)
+    ExprPtr e3 = Expr::makeBin(BinOp::And,
+        Expr::makeBin(BinOp::Or, x, a),
+        Expr::makeBin(BinOp::Or, x, b));
+    ExprPtr out3 = dc::defaultRulePool().rewrite(e3, arch);
+    CHECK(out3->binOp == BinOp::Or);
+
+    // Negative: no common operand.
+    ExprPtr e4 = Expr::makeBin(BinOp::Or,
+        Expr::makeBin(BinOp::And, x, a),
+        Expr::makeBin(BinOp::And, b, reg(20)));
+    CHECK(dc::defaultRulePool().rewrite(e4, arch).get() == e4.get());
+
+    // Negative: impure common operand (a load) must not be deduplicated.
+    ExprPtr ld = Expr::makeLoad(reg(21), 4, true);
+    ExprPtr e5 = Expr::makeBin(BinOp::Or,
+        Expr::makeBin(BinOp::And, ld, a),
+        Expr::makeBin(BinOp::And, ld, b));
+    CHECK(dc::defaultRulePool().rewrite(e5, arch).get() == e5.get());
+}
+
+void testRemSelf() {
+    const ExprPtr x = reg(22);
+    // x % x -> 0; x %u x -> 0.
+    ExprPtr e = Expr::makeBin(BinOp::Rem, x, x);
+    CHECK(e->binOp == BinOp::Rem);  // makeBin does not self-fold Rem
+    ExprPtr out = dc::defaultRulePool().rewrite(e, arch);
+    CHECK(out->kind == Expr::Kind::Imm);
+    CHECK(out->imm == 0);
+
+    ExprPtr e2 = Expr::makeBin(BinOp::RemU, x, x);
+    ExprPtr out2 = dc::defaultRulePool().rewrite(e2, arch);
+    CHECK(out2->kind == Expr::Kind::Imm);
+    CHECK(out2->imm == 0);
+
+    // Negative: different operands.
+    ExprPtr e3 = Expr::makeBin(BinOp::Rem, x, reg(23));
+    CHECK(dc::defaultRulePool().rewrite(e3, arch).get() == e3.get());
+
+    // Negative: impure operand — both load evaluations would be dropped.
+    ExprPtr ld = Expr::makeLoad(reg(24), 4, true);
+    ExprPtr e4 = Expr::makeBin(BinOp::Rem, ld, ld);
+    CHECK(dc::defaultRulePool().rewrite(e4, arch).get() == e4.get());
+
+    // Negative: x / x is NOT 1 (x == 0 yields -1 on RV32M).
+    ExprPtr e5 = Expr::makeBin(BinOp::Div, x, x);
+    CHECK(dc::defaultRulePool().rewrite(e5, arch).get() == e5.get());
+}
+
 void testNestedRewrite() {
     // Rules must fire at every depth, not just the root: the mul_shift_add
     // pattern nested inside a larger expression rewrites bottom-up.
@@ -226,6 +342,9 @@ int main() {
     testDefaultPoolRules();
     testMulShiftAdd();
     testSarDivPow2();
+    testSubDivRemPow2();
+    testBoolFactor();
+    testRemSelf();
     testNestedRewrite();
     if (failures == 0) {
         std::puts("dc_rulepool_tests: all checks passed");

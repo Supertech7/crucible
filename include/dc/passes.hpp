@@ -263,16 +263,35 @@ void foldConstCalls(std::vector<Function>& fns,
 //
 // Migrated vs pending families (see src/passes/arith.cpp):
 //  MIGRATED:  (x << k) + x -> x * (2^k+1)        [mul_shift_add, prio 10]
+//             x - ((x /s 2^k) << k) -> x % 2^k   [sub_divrem_pow2, prio 15]
+//                 (inline-quotient half of foldDivRemExpr's rem match;
+//                 register-hidden quotients stay ad-hoc — they need
+//                 DivRemDef statement context)
 //             sdiv-bias shift tree -> raw Div    [sar_div_pow2, prio 20]
+//  NEW:       boolean factorization            [bool_factor, prio 30]
+//                 (x&a)|(x&b) -> x&(a|b) and the (And,Or)/(Xor,And)/
+//                 (And,And)/(Or,Or) duals — makeBin has no cross-op
+//                 factorization, only self-operand and absorption folds
+//             x % x / x %u x -> 0                [rem_self, prio 40]
+//                 (RV32M rem-by-zero yields the dividend; x == 0 makes
+//                 it 0 anyway — x / x is NOT folded, quotient is -1)
 //  PENDING:   general arithmetic/boolean algebra beyond makeBin's
-//             construction-time canonicalization, magic-inverse
-//             div/mod-by-constant recognition, dead-flag collapse
-//             (Flag nodes are not produced by the RV32 lifter yet),
-//             sub-register narrowing rewrites, string/memory intrinsic
-//             recovery, and 64-bit split-pair recovery (separate slices).
-//             Context-sensitive folds (foldDivRemExpr's quotient-def
-//             Rem match, recoverArithIdioms' cross-statement sdiv match)
-//             stay ad-hoc: they need statement/def context a pure
+//             construction-time canonicalization (De Morgan,
+//             reassociation), magic-inverse div/mod-by-constant
+//             recognition ((x*M)>>s -> x/d — needs the MulH*/fixup
+//             tree shapes verified and would change emitted output),
+//             dead-flag collapse (Flag nodes are not produced by the
+//             RV32 lifter yet, and "never consumed" is a use-count
+//             property a pure Expr->Expr rule cannot see),
+//             sub-register narrowing rewrites (Extract/Concat/
+//             ZeroExt/SignExt have no RV32 producers yet),
+//             string/memory intrinsic recovery, and 64-bit split-pair
+//             recovery (separate slices). Condition simplification
+//             (x == 0 -> !x style) stays emitter-side: it changes
+//             printed text, not semantics. Context-sensitive folds
+//             (foldDivRemExpr's quotient-def Rem match,
+//             recoverArithIdioms' cross-statement sdiv match) stay
+//             ad-hoc: they need statement/def context a pure
 //             Expr->Expr rule cannot see.
 struct ExprRewriteRule {
     std::string name;    // diagnostic label (tests/debugging)

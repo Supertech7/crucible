@@ -563,11 +563,12 @@ void simplifyFunction(Function& fn, const ArchInfo& arch) {
     eliminateRedundantLoads(fn, arch);
 
     // RulePool (Phase 3): run the priority rewrite rules to a fixpoint over
-    // every expression position. The migrated families ((x<<k)+x -> x*C and
-    // the sdiv-bias shift tree -> raw Div) duplicate what
-    // recoverArithIdioms/foldPow2DivRem recover at emit-prep time, so this
-    // is semantics-preserving; it runs once here — not inside the fixpoint —
-    // because the rules create no new register definitions for DCE to find.
+    // every expression position. The migrated families ((x<<k)+x -> x*C, the
+    // sdiv-bias shift tree -> raw Div, and the inline x % 2^k rem match)
+    // duplicate what recoverArithIdioms/foldPow2DivRem recover at
+    // emit-prep time, so this is semantics-preserving; it runs once here —
+    // not inside the fixpoint — because the rules create no new register
+    // definitions for DCE to find.
     rewriteFunctionExprs(fn, defaultRulePool(), arch);
 }
 

@@ -460,6 +460,19 @@ ExprPtr ruleMulShiftAdd(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
 // shift idiom this rule exists to undo.
 ExprPtr ruleSarDivPow2ToDiv(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
 
+// `x - ((x /s 2^k) << k)`  ==>  raw `x %s 2^k`. The inline-quotient half of
+// foldDivRemExpr's rem match (register-hidden quotients stay ad-hoc).
+ExprPtr ruleSubDivRemPow2(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
+
+// Boolean factorization `outer(inner(x,a), inner(x,b))` ==>
+// `inner(x, outer(a,b))` for (Or,And), (And,Or), (Xor,And), (And,And),
+// (Or,Or); the duplicated common operand must be pure.
+ExprPtr ruleBoolFactor(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
+
+// `x % x` / `x %u x`  ==>  `0` (RV32M rem-by-zero yields the dividend,
+// which is 0 exactly when x == 0). Requires a pure operand.
+ExprPtr ruleRemSelf(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
+
 // Applies `pool` to every ExprPtr field of every statement and terminator
 // in `fn` (Assign.value, Store.addr/value, Call.callee/args; term.cond,
 // targetExpr, retVal, switchIndex, tailArgs). Expression positions only —
