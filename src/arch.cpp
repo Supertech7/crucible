@@ -196,12 +196,92 @@ const ArchInfo& x64Arch() {
     return kX64;
 }
 
+// ---------------------------------------------------------------------------
+// AArch64 (ARMv8-A AAPCS64) descriptor for the dc_arm backend.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Integer register ids: x0..x30 -> 1..31, xzr -> 32, sp -> 33 (see
+// arch.hpp). FP/SIMD ids: v0..v31 -> 0x4000..0x401F.
+constexpr uint32_t kA64X0 = 1;    // x0 .. x30 -> 1..31
+constexpr uint32_t kA64Xzr = 32;
+constexpr uint32_t kA64Sp = 33;
+constexpr uint32_t kA64V0 = 0x4000;
+
+RegisterFile buildArm64Regs() {
+    RegisterFile file;
+    file.entries.reserve(33 + 32);
+    for (uint32_t i = 0; i < 31; ++i)
+        file.entries.push_back({kA64X0 + i, "x" + std::to_string(i), false});
+    file.entries.push_back({kA64Xzr, "xzr", false});
+    file.entries.push_back({kA64Sp, "sp", false});
+    for (uint32_t i = 0; i < 32; ++i)
+        file.entries.push_back({kA64V0 + i, "v" + std::to_string(i), true});
+    return file;
+}
+
+CallingConv buildArm64Conv() {
+    CallingConv conv;
+    // AAPCS64: integer args x0..x7, FP/SIMD args v0..v7 (independent
+    // sequences), return x0 / v0.
+    for (uint32_t i = 0; i < 8; ++i) {
+        conv.intArgRegs.push_back(kA64X0 + i);       // x0..x7 -> 1..8
+        conv.fpArgRegs.push_back(kA64V0 + i);         // v0..v7
+    }
+    conv.retReg = kA64X0;          // x0
+    conv.fpRetReg = kA64V0;        // v0
+    conv.stackPointer = kA64Sp;
+    conv.framePointer = kA64X0 + 29;  // x29 -> 30
+    conv.linkRegister = kA64X0 + 30;  // x30 -> 31
+    conv.zeroReg = kA64Xzr;
+    conv.intRegCount = 33;         // x0..x30 + xzr + sp
+    conv.fpRegCount = 32;
+    conv.variadic = false;
+
+    // Caller-saved ints: x0..x18 (args + temporaries incl. x16/x17 IP
+    // regs) and x30 (link register — bl clobbers it). Callee-saved:
+    // x19..x29 and sp. xzr belongs to neither set (hard-wired zero).
+    for (uint32_t r = kA64X0; r <= kA64X0 + 18; ++r)
+        conv.callerSaved.insert(r);
+    conv.callerSaved.insert(kA64X0 + 30);  // x30
+    for (uint32_t r = kA64X0 + 19; r <= kA64X0 + 29; ++r)
+        conv.calleeSaved.insert(r);
+    conv.calleeSaved.insert(kA64Sp);
+    // Scratch clobbers for svc/brk-style traps beyond the arg regs:
+    // x8..x18 are caller-saved temporaries.
+    for (uint32_t r = kA64X0 + 8; r <= kA64X0 + 18; ++r)
+        conv.scratchRegs.push_back(r);
+
+    // FP/SIMD: AAPCS64 makes v8..v15's low 64 bits callee-saved in
+    // non-variadic calls; the v1 decoder rejects FP entirely, so keep the
+    // conservative choice — every v reg caller-saved.
+    for (uint32_t i = 0; i < 32; ++i) conv.callerSaved.insert(kA64V0 + i);
+    return conv;
+}
+
+}  // namespace
+
+const ArchInfo& arm64Arch() {
+    static const ArchInfo kA64 = [] {
+        ArchInfo a;
+        a.id = ArchId::AARCH64;
+        a.addrBits = 64;
+        a.name = "arm64";
+        a.regs = buildArm64Regs();
+        a.conv = buildArm64Conv();
+        return a;
+    }();
+    return kA64;
+}
+
 const ArchInfo* archById(ArchId id) {
     switch (id) {
         case ArchId::RV32: return &rv32Info();
         case ArchId::RV64: return &rv64Arch();
         case ArchId::X64: return &x64Arch();
-        default: return nullptr;  // X86/ARM/AARCH64/SLEIGH: TBD
+        case ArchId::AARCH64: return &arm64Arch();
+        default: return nullptr;  // X86/ARM/SLEIGH: TBD
     }
 }
 

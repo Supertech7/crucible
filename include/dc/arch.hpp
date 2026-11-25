@@ -244,6 +244,18 @@ const ArchInfo& rv64Arch();
 //   sit between the frame-slot range (<=0x500) and CSE temps (0x1000+).
 const ArchInfo& x64Arch();
 
+// The AArch64 (ARMv8-A AAPCS64) descriptor used by the dc_arm backend.
+// Register-id scheme (dc_arm, documented in libs/dc_arm):
+//   integer regs : ids 1..31 for x0..x30 (architectural field number n
+//                  maps to id n+1), id 32 = xzr (zero register),
+//                  id 33 = sp. Id 0 stays unused so generic
+//                  `reg != 0`/"no register" tests keep their meaning.
+//   SIMD/FP regs : ids 0x4000..0x401F (isFp=true; v0..v31) — declared for
+//                  ABI completeness; the v1 decoder rejects FP/SIMD.
+//   NZCV flag pseudo-registers are NOT file members; the lifter uses
+//   dc_arm-internal ids 0x600..0x603 (N/Z/C/V), same convention as dc_x86.
+const ArchInfo& arm64Arch();
+
 // Descriptor lookup by id. Returns nullptr for architectures that have no
 // descriptor yet (X86/ARM/AARCH64/SLEIGH at this slice; X64 is provided by
 // the dc_x86 backend work).

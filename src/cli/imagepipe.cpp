@@ -329,11 +329,12 @@ int runImagePipeline(const CliOptions& opt,
     }
     const ArchInfo& arch = *archPtr;
 
-    // dc_x86 is a static library: its IArchBackend TU (and the
-    // backendFor self-registration in x64_backend.cpp) is only linked
-    // when something references it. Touch x64Backend() so x86-64 images
-    // resolve through backendFor() like every other architecture.
+    // dc_x86/dc_arm are static libraries: their IArchBackend TUs (and the
+    // backendFor self-registration) are only linked when something
+    // references them. Touch the singletons so images resolve through
+    // backendFor() like every other architecture.
     if (img.arch() == ArchId::X64) (void)dc::x64Backend();
+    if (img.arch() == ArchId::AARCH64) (void)dc::arm64Backend();
 
     // ---- --rename phase A: image symbol/import tables (pre-view, so the
     // names flow into ImageProgramView's converted records). ----

@@ -154,6 +154,11 @@ const IArchBackend& rv64Backend();
 // the dc_x86 library; always available once linked.
 const IArchBackend& x64Backend();
 
+// The AArch64 backend singleton (ARMv8-A A64 decoder/formatter/lifter;
+// hand-rolled, no external decoder — see libs/dc_arm). Lives in the
+// dc_arm library; always available once linked.
+const IArchBackend& arm64Backend();
+
 // Registry lookup by ArchId. Returns nullptr for architectures whose
 // backend has not landed yet (X86/ARM/AARCH64/SLEIGH in Phase 2+);
 // callers treat nullptr as "unsupported", not as an error.

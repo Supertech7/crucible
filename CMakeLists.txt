@@ -56,6 +56,7 @@ add_library(dc
     src/typefactory.cpp
     src/cheader.cpp
     src/gopcln.cpp
+    src/rust.cpp
 )
 target_include_directories(dc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
@@ -115,14 +116,28 @@ add_library(dc_x86 STATIC
     libs/dc_x86/src/x64_backend.cpp)
 target_link_libraries(dc_x86 PUBLIC dc_arch dc_zydis)
 
+# AArch64 backend: hand-rolled A64 decoder/disassembler + IR lifter +
+# IArchBackend adapter under libs/dc_arm (no external decoder library).
+# Self-registers with backendFor() via registerArchBackend, same pattern
+# as dc_x86.
+add_library(dc_arm STATIC
+    libs/dc_arm/src/arm64_decode.cpp
+    libs/dc_arm/src/arm64_lift.cpp
+    libs/dc_arm/src/arm64_backend.cpp)
+target_include_directories(dc_arm PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/dc_arm/include)
+target_link_libraries(dc_arm PUBLIC dc_arch)
+
 if(MSVC)
     target_compile_options(dc PRIVATE /W4)
     target_compile_options(dc_arch PRIVATE /W4)
     target_compile_options(dc_x86 PRIVATE /W4)
+    target_compile_options(dc_arm PRIVATE /W4)
 else()
     target_compile_options(dc PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(dc_arch PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(dc_x86 PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(dc_arm PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 add_executable(riscv-decomp
@@ -136,11 +151,11 @@ add_executable(riscv-decomp
     src/cli/reproj.cpp
     src/cli/dbemit.cpp
 )
-# dc_x86 is linked so --image can decompile x86-64 BinaryImages: the
-# backend self-registers with backendFor() from a static initializer in
-# x64_backend.cpp (imagepipe.cpp touches x64Backend() to force the
-# static-lib object to be pulled).
-target_link_libraries(riscv-decomp PRIVATE dc dc_x86)
+# dc_x86 is linked so --image can decompile x86-64 BinaryImages and
+# dc_arm for AArch64 Mach-O/PE images: each backend self-registers with
+# backendFor() from a static initializer (imagepipe.cpp touches the
+# backend singletons to force the static-lib objects to be pulled).
+target_link_libraries(riscv-decomp PRIVATE dc dc_x86 dc_arm)
 
 if(MINGW)
     # Keep the tools self-contained when built with the MinGW toolchain.
@@ -1186,3 +1201,35 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_cheader_tests>")
 endif()
 add_test(NAME dc_cheader_tests COMMAND dc_cheader_tests)
+
+# AArch64 backend tests (dc_arm): hand-encoded A64 decode/format
+# round-trips, lift smoke, unsupported-encoding rejection, and the
+# backendFor() self-registration. Links dc_arm (which pulls dc_arch +
+# dc transitively). Self-contained block appended at EOF.
+add_executable(dc_arm_tests tests/arm64_backend_tests.cpp)
+target_link_libraries(dc_arm_tests PRIVATE dc_arm)
+if(MINGW)
+    target_link_options(dc_arm_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_arm_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_arm_tests>")
+endif()
+add_test(NAME dc_arm_tests COMMAND dc_arm_tests)
+
+# Rust metadata recovery tests (Phase 3 WS5): synthetic fingerprint
+# fixtures (.comment/embedded rustc version strings, panic/stdlib
+# evidence, rust_* symbols), &str {ptr,len} slice recovery over
+# crafted rodata + pointer tables (64/32-bit shapes, UTF-8 validation,
+# dedup, caps), malformed-input hardening, and the enum-layout table.
+# Self-contained block appended at EOF to minimize merge friction.
+add_executable(dc_rust_tests tests/rust_tests.cpp)
+target_link_libraries(dc_rust_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_rust_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_rust_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_rust_tests>")
+endif()
+add_test(NAME dc_rust_tests COMMAND dc_rust_tests)
