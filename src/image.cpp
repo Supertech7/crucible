@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <fstream>
 #include <limits>
 
 namespace dc {
@@ -168,6 +169,20 @@ Perm elfSegmentPerms(uint32_t flags) {
     if (flags & PF_X) p = p | Perm::Exec;
     return p;
 }
+
+// Saturating add for address arithmetic on hostile metadata (a wrapped
+// vaddr+memsz must not silently shrink a range).
+Addr satAdd(Addr a, uint64_t b) {
+    return b > std::numeric_limits<uint64_t>::max() - a
+               ? std::numeric_limits<uint64_t>::max()
+               : a + b;
+}
+
+// Cap for flat-image reconstruction: sparse segment layouts can span
+// far more address space than the materialized bytes warrant (two IHex
+// runs at 0x0 and 0xFFFF0000 would otherwise demand a 4 GiB output).
+// Loader materialization caps are far lower, so 1 GiB is generous.
+constexpr uint64_t kMaxFlatExportBytes = 1ull << 30;
 
 }  // namespace
 
@@ -538,6 +553,169 @@ BinaryImage BinaryImage::fromElf(const ElfFile& elf) {
     // during load() and retains no raw fixup table. A future loader that
     // exposes relocations populates `relocations` directly.
     return img;
+}
+
+Result<BinaryExportInfo> BinaryImage::exportPatchedBinary(
+    const std::string& path) const {
+    BinaryExportInfo info;
+    info.patchRecords = patchLog_.size();
+
+    const bool fileFormat =
+        sourceFormat_ == "elf32" || sourceFormat_ == "elf64" ||
+        sourceFormat_ == "pe" || sourceFormat_ == "macho";
+    bool anyFileBacked = false;
+    for (const auto& s : sections) {
+        if (s.fileBacked && s.size != 0) {
+            anyFileBacked = true;
+            break;
+        }
+    }
+
+    std::vector<uint8_t> out;
+    if (fileFormat && anyFileBacked) {
+        // ---- overlay path: verbatim source + patch deltas ----
+        if (sourceBytes_.empty()) {
+            return Result<BinaryExportInfo>::failure(
+                "image has no retained source bytes (hand-built image or "
+                "loaded before source retention); cannot overlay patches "
+                "onto the original file");
+        }
+        out = sourceBytes_;
+        for (const auto& p : patchLog_) {
+            const Addr start = p.addr;
+            const size_t total = p.bytes.size();
+            const Addr pend = satAdd(start, total);
+            if (total == 0 || pend <= start) continue;  // empty/wrapped
+            size_t off = 0;
+            while (off < total) {
+                const Addr cur = start + off;
+                // First segment containing cur (same rule as view()).
+                const ImageSegment* seg = nullptr;
+                for (const auto& s : segments) {
+                    if (cur >= s.vaddr && cur - s.vaddr < s.memsz) {
+                        seg = &s;
+                        break;
+                    }
+                }
+                if (!seg) break;  // patch outside all segments
+                // File-backed extent of this segment: [vaddr,
+                // vaddr+filesz). The memsz tail (BSS/NOBITS) has no file
+                // bytes — patches there are skipped.
+                const uint64_t fileLen =
+                    std::min<uint64_t>(seg->filesz, seg->memsz);
+                const Addr segFileEnd = satAdd(seg->vaddr, fileLen);
+                if (cur >= segFileEnd) {
+                    const Addr lim =
+                        std::min<Addr>(satAdd(seg->vaddr, seg->memsz), pend);
+                    const size_t adv = static_cast<size_t>(
+                        std::min<uint64_t>(lim - cur, total - off));
+                    info.skippedBytes += adv;
+                    off += adv;
+                    continue;
+                }
+                // First file-backed section containing cur wins on
+                // overlap (matches sectionAt's first-match policy).
+                const ImageSection* sec = nullptr;
+                for (const auto& s : sections) {
+                    if (s.fileBacked && s.size != 0 && cur >= s.addr &&
+                        cur - s.addr < s.size) {
+                        sec = &s;
+                        break;
+                    }
+                }
+                if (!sec) {
+                    // No file-backed section claims this byte: skip to
+                    // the next file-backed section start, the segment's
+                    // file-backed end, or the patch end — whichever is
+                    // nearest.
+                    Addr next = std::min<Addr>(segFileEnd, pend);
+                    for (const auto& s : sections) {
+                        if (s.fileBacked && s.size != 0 && s.addr > cur &&
+                            s.addr < next) {
+                            next = s.addr;
+                        }
+                    }
+                    const size_t adv = static_cast<size_t>(
+                        std::min<uint64_t>(next - cur, total - off));
+                    info.skippedBytes += adv;
+                    off += adv;
+                    continue;
+                }
+                const uint64_t fpos64 = sec->fileOffset + (cur - sec->addr);
+                if (fpos64 >= out.size()) {
+                    // Section metadata points outside the retained file
+                    // (truncated/foreign source): skip this byte.
+                    ++info.skippedBytes;
+                    ++off;
+                    continue;
+                }
+                const size_t fpos = static_cast<size_t>(fpos64);
+                // Clip to: patch remainder, section end, segment
+                // file-backed end, and retained file size.
+                const uint64_t n64 = std::min<uint64_t>(
+                    {pend - cur,
+                     sec->size - (cur - sec->addr),
+                     segFileEnd - cur,
+                     static_cast<uint64_t>(out.size()) - fpos64});
+                const size_t n = static_cast<size_t>(n64);
+                if (n == 0) {
+                    ++info.skippedBytes;
+                    ++off;
+                    continue;
+                }
+                std::memcpy(out.data() + fpos, p.bytes.data() + off, n);
+                off += n;
+            }
+        }
+    } else {
+        // ---- flat path: reconstruct [minVaddr, maxEnd) from storage ----
+        info.flat = true;
+        if (segments.empty()) {
+            return Result<BinaryExportInfo>::failure(
+                "image has no segments to export");
+        }
+        Addr lo = segments.front().vaddr;
+        Addr hi = satAdd(segments.front().vaddr, segments.front().memsz);
+        for (const auto& s : segments) {
+            lo = std::min(lo, s.vaddr);
+            hi = std::max(hi, satAdd(s.vaddr, s.memsz));
+        }
+        if (hi <= lo) {
+            return Result<BinaryExportInfo>::failure(
+                "image segments are empty");
+        }
+        if (hi - lo > kMaxFlatExportBytes) {
+            return Result<BinaryExportInfo>::failure(
+                "image address span exceeds the " +
+                std::to_string(kMaxFlatExportBytes) +
+                " byte flat-export limit");
+        }
+        out.assign(static_cast<size_t>(hi - lo), 0);
+        const size_t nseg = std::min(segments.size(), segmentData_.size());
+        for (size_t i = 0; i < nseg; ++i) {
+            const auto& s = segments[i];
+            const auto& d = segmentData_[i];
+            if (s.vaddr < lo || s.vaddr - lo >= out.size()) continue;
+            const size_t dst = static_cast<size_t>(s.vaddr - lo);
+            const size_t n =
+                std::min<size_t>(d.size(), out.size() - dst);
+            if (n != 0) std::memcpy(out.data() + dst, d.data(), n);
+        }
+    }
+
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) {
+        return Result<BinaryExportInfo>::failure(
+            "cannot open '" + path + "' for writing");
+    }
+    f.write(reinterpret_cast<const char*>(out.data()),
+            static_cast<std::streamsize>(out.size()));
+    if (!f) {
+        return Result<BinaryExportInfo>::failure(
+            "failed writing '" + path + "'");
+    }
+    info.bytesWritten = out.size();
+    return Result<BinaryExportInfo>::success(std::move(info));
 }
 
 }  // namespace dc

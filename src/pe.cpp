@@ -759,7 +759,15 @@ Result<BinaryImage> BinaryImage::loadPe(const std::string& path) {
         return Result<BinaryImage>::failure(dataRes.error);
     }
     try {
-        return parseImage(dataRes.value);
+        auto res = parseImage(dataRes.value);
+        if (res) {
+            // Retain the file bytes for patched-binary export (PE
+            // relocations are recorded, not applied, so the buffer is
+            // still the on-disk image).
+            res->setSourceFormat("pe");
+            res->setSourceBytes(std::move(dataRes.value));
+        }
+        return res;
     } catch (const std::bad_alloc&) {
         return Result<BinaryImage>::failure(
             "out of memory while loading PE image");

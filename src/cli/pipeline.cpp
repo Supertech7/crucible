@@ -1431,6 +1431,12 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
         return runReprojInfo(opt.reprojInfoPath);
     }
 
+    // --reproj-export DB OUT is likewise standalone: it reads the .reproj
+    // and writes the patched binary; no ELF input needed.
+    if (!opt.reprojExportDb.empty()) {
+        return runReprojExport(opt.reprojExportDb, opt.reprojExportOut);
+    }
+
     // --db-decompile needs the ELF pipeline context, so it requires the
     // positional input and cannot be combined with the standalone
     // --reproj build or --db-* edit batches.

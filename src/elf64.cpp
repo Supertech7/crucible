@@ -534,6 +534,28 @@ Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
     return Result<BinaryImage>::success(std::move(img));
 }
 
+// Reads a whole file (same 4 GiB bound as loadElf64) for source-image
+// retention on the ELF32 dispatch path of BinaryImage::load().
+Result<std::vector<uint8_t>> readWholeFile(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return Result<std::vector<uint8_t>>::failure(
+            "cannot open '" + path + "'");
+    }
+    in.seekg(0, std::ios::end);
+    const auto end = in.tellg();
+    if (end <= 0 || end > 0xffffffffll) {
+        return Result<std::vector<uint8_t>>::failure(
+            "empty or oversized file");
+    }
+    in.seekg(0, std::ios::beg);
+    std::vector<uint8_t> data(static_cast<size_t>(end));
+    if (!in.read(reinterpret_cast<char*>(data.data()), end)) {
+        return Result<std::vector<uint8_t>>::failure("failed to read file");
+    }
+    return Result<std::vector<uint8_t>>::success(std::move(data));
+}
+
 }  // namespace
 
 Result<BinaryImage> BinaryImage::loadElf64(const std::string& path) {
@@ -558,7 +580,15 @@ Result<BinaryImage> BinaryImage::loadElf64(const std::string& path) {
     // addSegment() allocates memsz bytes per segment; a hostile ELF64
     // could otherwise throw std::bad_alloc out of the loader.
     try {
-        return parseImage(data);
+        auto res = parseImage(data);
+        if (res) {
+            // Retain the pristine file bytes for patched-binary export
+            // (ELF64 relocations are recorded, not applied, so `data`
+            // is still the on-disk image).
+            res->setSourceFormat("elf64");
+            res->setSourceBytes(std::move(data));
+        }
+        return res;
     } catch (const std::bad_alloc&) {
         return Result<BinaryImage>::failure(
             "out of memory while loading ELF64 image");
@@ -590,8 +620,16 @@ Result<BinaryImage> BinaryImage::load(const std::string& path) {
             if (!elf) {
                 return Result<BinaryImage>::failure(elf.error);
             }
-            return Result<BinaryImage>::success(
-                BinaryImage::fromElf(*elf));
+            BinaryImage img = BinaryImage::fromElf(*elf);
+            img.setSourceFormat("elf32");
+            // Retain PRISTINE file bytes for patched-binary export:
+            // ElfFile::data_ is relocated in place during load(), so a
+            // fresh read keeps the overlay base byte-identical to the
+            // input file (only analyst patches are written back).
+            if (auto bytes = readWholeFile(path)) {
+                img.setSourceBytes(std::move(bytes.value));
+            }
+            return Result<BinaryImage>::success(std::move(img));
         }
         return Result<BinaryImage>::failure(
             "unsupported ELF class " + std::to_string(ident[4]) +

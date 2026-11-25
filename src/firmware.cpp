@@ -493,7 +493,12 @@ Result<BinaryImage> BinaryImage::loadIntelHex(const std::string& path) {
         return Result<BinaryImage>::failure(dataRes.error);
     }
     try {
-        return parseIntelHex(dataRes.value);
+        auto res = parseIntelHex(dataRes.value);
+        if (res) {
+            res->setSourceFormat("ihex");
+            res->setSourceBytes(std::move(dataRes.value));
+        }
+        return res;
     } catch (const std::bad_alloc&) {
         return Result<BinaryImage>::failure(
             "out of memory while loading Intel HEX image");
@@ -509,7 +514,12 @@ Result<BinaryImage> BinaryImage::loadSRecord(const std::string& path) {
         return Result<BinaryImage>::failure(dataRes.error);
     }
     try {
-        return parseSRecord(dataRes.value);
+        auto res = parseSRecord(dataRes.value);
+        if (res) {
+            res->setSourceFormat("srec");
+            res->setSourceBytes(std::move(dataRes.value));
+        }
+        return res;
     } catch (const std::bad_alloc&) {
         return Result<BinaryImage>::failure(
             "out of memory while loading S-Record image");
@@ -553,6 +563,8 @@ Result<BinaryImage> BinaryImage::loadRawImage(
     img.setArch(opts.arch);
     img.setImageBase(opts.base);
     img.entryPoints.push_back(opts.entry.value_or(opts.base));
+    img.setSourceFormat("raw");
+    img.setSourceBytes(bytes);  // copy: `bytes` moves into the segment
 
     ImageSegment seg;
     seg.vaddr = opts.base;

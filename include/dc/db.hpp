@@ -416,8 +416,17 @@ public:
     // Rebuilds a BinaryImage: segments carry pristine bytes with all
     // byte_patches applied, plus sections/symbols/imports/exports/
     // relocations/entryPoints/arch/base restored. sha256() of the result
-    // matches the imported image when no patches were recorded.
+    // matches the imported image when no patches were recorded. The
+    // retained source file bytes/format (source_image table) are
+    // re-attached and the recorded patches are replayed into the image's
+    // patch log, so the result can feed exportPatchedBinary() directly.
     Result<BinaryImage> toImage();
+    // Patched-binary export: toImage() + BinaryImage::
+    // exportPatchedBinary(). Requires the db to retain source-image
+    // bytes for overlay formats (elf32/elf64/pe/macho); raw/ihex/srec
+    // images export as a flat blob. Returns the BinaryExportInfo
+    // summary (bytes written, patch records, skipped bytes).
+    Result<BinaryExportInfo> exportPatchedBinary(const std::string& path);
 
     // Best-effort importer for legacy .dcproj ProjectData (project.cpp).
     // Maps symbolNames -> User-priority symbols (+ function renames),

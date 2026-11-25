@@ -560,6 +560,16 @@ CREATE TABLE IF NOT EXISTS entry_points(
     ord INTEGER PRIMARY KEY,
     addr INTEGER NOT NULL
 );
+-- Retained source file image for patched-binary export (single row).
+-- `format` is the BinaryImage::sourceFormat() tag (elf32/elf64/pe/
+-- macho/ihex/srec/raw); `data` the original file bytes. Written
+-- WITHOUT undo logging by importFromImage (the blob can be tens of
+-- MiB and undo_log stores row JSON).
+CREATE TABLE IF NOT EXISTS source_image(
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    format TEXT NOT NULL,
+    data BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS undo_log(
     tx_id INTEGER NOT NULL,
     seq INTEGER NOT NULL,
@@ -2425,9 +2435,12 @@ Result<uint64_t> ReprojDb::patchBytes(Addr addr,
 }
 
 Result<std::vector<BytePatch>> ReprojDb::patches() {
+    // id order == insertion order, matching readBytes()' replay order —
+    // required for overlapping patches at different addresses to
+    // reproduce the same final bytes everywhere (toImage/export).
     auto st = prepare(
         "SELECT id,addr,len,bytes,orig FROM byte_patches "
-        "ORDER BY addr,id");
+        "ORDER BY id");
     if (!st) return Result<std::vector<BytePatch>>::failure(st.error);
     std::vector<BytePatch> out;
     while (true) {
@@ -2944,6 +2957,23 @@ Result<void> ReprojDb::importFromImage(const BinaryImage& img) {
             if (auto r = clearImageTable(t); !r) return r;
         }
 
+        // Source-image retention for patched-binary export. Deliberately
+        // NOT undo-logged (see schema comment): the blob is derived data
+        // that a re-import recreates, and hex-encoding it into undo_log
+        // would be pathological.
+        if (auto r = exec("DELETE FROM source_image"); !r) return r;
+        if (!img.sourceFormat().empty() || !img.sourceBytes().empty()) {
+            auto st = prepare(
+                "INSERT INTO source_image(id,format,data) "
+                "VALUES(1,?1,?2)");
+            if (!st) return Result<void>::failure(st.error);
+            if (auto b = bindText(st->s, 1, img.sourceFormat()); !b)
+                return b;
+            if (auto b = bindBlob(st->s, 2, img.sourceBytes()); !b)
+                return b;
+            if (auto r = stepDone(st->s, db_); !r) return r;
+        }
+
         if (auto r = setMeta("arch", std::to_string(
                                  static_cast<int>(img.arch())));
             !r) return r;
@@ -2969,7 +2999,12 @@ Result<void> ReprojDb::importFromImage(const BinaryImage& img) {
         }
 
         // Segments + materialized bytes. view() covers the whole segment
-        // (memsz, zero-filled tail included).
+        // (memsz, zero-filled tail included). Image patch history is
+        // baked into these stored bytes AND recorded as byte_patches
+        // rows below: baking alone would make the deltas invisible to
+        // exportPatchedBinary() (which overlays the patch log onto the
+        // retained source file). Re-applying identical bytes through
+        // readBytes()/toImage() is a no-op, so reads are unaffected.
         for (const auto& seg : img.segments) {
             auto bytes = img.view(seg.vaddr, static_cast<size_t>(seg.memsz));
             if (!bytes)
@@ -2979,6 +3014,37 @@ Result<void> ReprojDb::importFromImage(const BinaryImage& img) {
             ImageSegment desc = seg;
             auto id = addSegment(desc, *bytes);
             if (!id) return Result<void>::failure(id.error);
+        }
+
+        // Image patch log -> byte_patches rows (in log order). `orig`
+        // snapshots the post-bake effective bytes — the true pre-patch
+        // bytes are unrecoverable once baked, and orig is revert
+        // metadata no consumer reads. Rows are image-derived: cleared
+        // with the other image tables on re-import.
+        for (const auto& ip : img.patches()) {
+            if (ip.bytes.empty()) continue;
+            auto cur = readBytes(ip.addr, ip.bytes.size());
+            if (!cur) return Result<void>::failure(cur.error);
+            const std::vector<uint8_t> orig =
+                cur->has_value() ? **cur : std::vector<uint8_t>{};
+            auto ins = loggedWrite("byte_patches", -1,
+                                   [&]() -> Result<void> {
+                auto st = prepare(
+                    "INSERT INTO byte_patches(addr,len,bytes,orig) "
+                    "VALUES(?1,?2,?3,?4)");
+                if (!st) return Result<void>::failure(st.error);
+                if (auto b = bindInt(st->s, 1,
+                                     static_cast<int64_t>(ip.addr)); !b)
+                    return b;
+                if (auto b = bindInt(
+                        st->s, 2,
+                        static_cast<int64_t>(ip.bytes.size())); !b)
+                    return b;
+                if (auto b = bindBlob(st->s, 3, ip.bytes); !b) return b;
+                if (auto b = bindBlob(st->s, 4, orig); !b) return b;
+                return stepDone(st->s, db_);
+            });
+            if (!ins) return Result<void>::failure(ins.error);
         }
 
         // Symbols / imports / exports — order-preserving via ord.
@@ -3181,7 +3247,62 @@ Result<BinaryImage> ReprojDb::toImage() {
                 static_cast<Addr>(colInt(st->s, 0)));
         }
     }
+
+    // Retained source image for patched-binary export (absent on dbs
+    // imported before source retention or built without it).
+    {
+        auto st = prepare(
+            "SELECT format,data FROM source_image WHERE id=1");
+        if (!st) return Result<BinaryImage>::failure(st.error);
+        auto r = stepRow(st->s, db_);
+        if (!r) return Result<BinaryImage>::failure(r.error);
+        if (*r) {
+            img.setSourceFormat(colText(st->s, 0));
+            img.setSourceBytes(colBlob(st->s, 1));
+        }
+    }
+
+    // Replay the recorded deltas into the image's patch log so
+    // exportPatched()/exportPatchedBinary() observe them (the segment
+    // bytes already carry the patched contents — patchBytes rewrites
+    // identical bytes and only appends the log entry). Patches are
+    // clipped per segment because BinaryImage::patchBytes requires the
+    // whole write inside ONE segment while db patches may span
+    // segments. Best-effort: a patch piece that cannot be logged (e.g.
+    // a segment without Perm::Read) still has its bytes in storage.
+    if (patchList) {
+        for (const auto& bp : *patchList) {
+            if (bp.bytes.empty()) continue;
+            const Addr start = bp.addr;
+            const size_t total = bp.bytes.size();
+            const Addr pend = start + total;
+            if (pend < start) continue;  // wrapped range (hostile row)
+            size_t off = 0;
+            while (off < total) {
+                const Addr cur = start + off;
+                const ImageSegment* seg = img.segmentAt(cur);
+                if (!seg) break;
+                const uint64_t left =
+                    seg->vaddr + seg->memsz - cur;
+                const size_t n = static_cast<size_t>(
+                    std::min<uint64_t>(left, total - off));
+                img.patchBytes(
+                    cur, std::span<const uint8_t>(bp.bytes.data() + off,
+                                                  n));
+                off += n;
+            }
+        }
+    }
     return Result<BinaryImage>::success(std::move(img));
+}
+
+Result<BinaryExportInfo> ReprojDb::exportPatchedBinary(
+    const std::string& path) {
+    auto imgRes = toImage();
+    if (!imgRes) {
+        return Result<BinaryExportInfo>::failure(imgRes.error);
+    }
+    return imgRes->exportPatchedBinary(path);
 }
 
 // ============================ legacy .dcproj import ============================

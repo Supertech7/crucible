@@ -230,6 +230,11 @@ struct CliOptions {
     // --reproj-info FILE: standalone .reproj stats dump (no ELF needed).
     std::string reprojPath;
     std::string reprojInfoPath;
+    // --reproj-export DB OUT: standalone patched-binary export — loads
+    // the .reproj, applies recorded byte patches onto the retained
+    // source image, writes the binary to OUT. No ELF input needed.
+    std::string reprojExportDb;
+    std::string reprojExportOut;
     // --db-decompile FILE: run the normal ELF decompile pipeline but
     // source analyst overrides (symbol renames, retypes, function
     // extras, comments) from the .reproj database. Requires the ELF
@@ -310,6 +315,8 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx);
 // runPipeline once the ELF context exists; runReprojInfo is standalone.
 int runReprojBuild(const CliOptions& opt, PipelineContext& ctx);
 int runReprojInfo(const std::string& path);
+// --reproj-export DB OUT (standalone; no ELF). Returns process exit code.
+int runReprojExport(const std::string& dbPath, const std::string& outPath);
 // --db-* interactive edit batch (standalone; no ELF). Returns process
 // exit code.
 int runDbEdits(const CliOptions& opt);

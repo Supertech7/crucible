@@ -790,8 +790,15 @@ Result<BinaryImage> parseFat(std::span<const uint8_t> d, bool le,
         }
     }
     // bestRank is always set: nfat >= 1 and rank >= 0 > -1.
-    return parseThin(d.subspan(static_cast<size_t>(bestOff),
-                               static_cast<size_t>(bestSize)));
+    auto res = parseThin(d.subspan(static_cast<size_t>(bestOff),
+                                   static_cast<size_t>(bestSize)));
+    if (res) {
+        // Section file offsets are slice-relative; rebasing them onto
+        // the fat file lets exportPatchedBinary() overlay patches at
+        // true file offsets.
+        for (auto& s : res->sections) s.fileOffset += bestOff;
+    }
+    return res;
 }
 
 Result<BinaryImage> parseImage(std::span<const uint8_t> d) {
@@ -845,9 +852,15 @@ Result<BinaryImage> BinaryImage::loadMachO(const std::string& path) {
         return Result<BinaryImage>::failure(dataRes.error);
     }
     try {
-        return parseImage(
+        auto res = parseImage(
             std::span<const uint8_t>(dataRes.value.data(),
                                      dataRes.value.size()));
+        if (res) {
+            // Retain the file bytes for patched-binary export.
+            res->setSourceFormat("macho");
+            res->setSourceBytes(std::move(dataRes.value));
+        }
+        return res;
     } catch (const std::bad_alloc&) {
         return Result<BinaryImage>::failure(
             "out of memory while loading Mach-O image");

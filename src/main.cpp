@@ -73,6 +73,14 @@ void usage() {
                  "  --reproj-info FILE print a .reproj database's metadata and\n"
                  "                    per-table row counts and exit (no ELF\n"
                  "                    input needed)\n"
+                 "  --reproj-export DB OUT\n"
+                 "                    write the .reproj's patched binary to\n"
+                 "                    OUT and exit (no ELF input needed): the\n"
+                 "                    retained source file bytes are copied\n"
+                 "                    verbatim and recorded byte patches are\n"
+                 "                    overlaid at their file offsets; raw/\n"
+                 "                    Intel-HEX/S-Record images export as a\n"
+                 "                    flat blob instead\n"
                  "  --db-decompile FILE\n"
                  "                    decompile the ELF input using analyst\n"
                  "                    edits stored in the .reproj database:\n"
@@ -176,6 +184,8 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     std::string loadPath;
     std::string reprojPath;
     std::string reprojInfoPath;
+    std::string reprojExportDb;
+    std::string reprojExportOut;
     std::string dbDecompilePath;
     std::vector<DbOp> dbOps;
     bool mcpMode = false;
@@ -426,6 +436,28 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
                 std::cerr << "error: --reproj-info requires a file path\n";
                 exitCode = 2; return false;
             }
+        } else if (arg == "--reproj-export") {
+            if (i + 2 >= argc) {
+                std::cerr << "error: --reproj-export requires DB and OUT paths\n";
+                exitCode = 2; return false;
+            }
+            reprojExportDb = argv[++i];
+            reprojExportOut = argv[++i];
+            if (reprojExportDb.empty() || reprojExportOut.empty()) {
+                std::cerr << "error: --reproj-export requires DB and OUT paths\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg.rfind("--reproj-export=", 0) == 0) {
+            reprojExportDb = arg.substr(16);
+            if (reprojExportDb.empty() || i + 1 >= argc) {
+                std::cerr << "error: --reproj-export requires DB and OUT paths\n";
+                exitCode = 2; return false;
+            }
+            reprojExportOut = argv[++i];
+            if (reprojExportOut.empty()) {
+                std::cerr << "error: --reproj-export requires DB and OUT paths\n";
+                exitCode = 2; return false;
+            }
         } else if (arg == "--db-decompile") {
             if (i + 1 >= argc) {
                 std::cerr << "error: --db-decompile requires a file path\n";
@@ -632,6 +664,8 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.loadPath = loadPath;
     opt.reprojPath = reprojPath;
     opt.reprojInfoPath = reprojInfoPath;
+    opt.reprojExportDb = reprojExportDb;
+    opt.reprojExportOut = reprojExportOut;
     opt.dbDecompilePath = dbDecompilePath;
     opt.dbOps = std::move(dbOps);
     opt.mcpMode = mcpMode;

@@ -5,8 +5,10 @@
 #include "dc/image.hpp"
 #include "dc/project.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -666,6 +668,311 @@ void testInteractiveEdits() {
     CHECK(db2.close());
 }
 
+// Builds a synthetic ELF32 fixture on disk and loads it through
+// BinaryImage::load (the format-sniffing dispatcher), exercising
+// source-image retention + patched-binary export end to end.
+//
+// Layout: ehdr(52) phdrs(2*32) .text(8 @0x1000) .data(16 @0x1010)
+//         .bss(NOBITS 8 @0x1020) .shstrtab shdrs(5*40)
+// PT_LOAD1 RX filesz=memsz=8; PT_LOAD2 RW filesz=16 memsz=24 (8-byte
+// BSS tail inside the segment, covered by the .bss section).
+struct ExportFixture {
+    std::vector<uint8_t> bytes;
+    size_t textOff = 0;
+    size_t dataOff = 0;
+    size_t shstrOff = 0;
+    size_t shoff = 0;
+};
+
+ExportFixture makeExportElf() {
+    ExportFixture f;
+    size_t off = 52 + 2 * 32;
+    f.textOff = off; off += 8;
+    f.dataOff = off; off += 16;
+    f.shstrOff = off;
+    const char* shstr = "\0.text\0.data\0.bss\0.shstrtab\0";
+    const size_t shstrLen = std::strlen(shstr) + 1;  // include NUL
+    off += shstrLen;
+    f.shoff = (off + 3) & ~static_cast<size_t>(3);
+    f.bytes.assign(f.shoff + 5 * 40, 0);
+    auto& bytes = f.bytes;
+    const auto put16 = [&](size_t o, uint16_t v) {
+        bytes[o] = static_cast<uint8_t>(v);
+        bytes[o + 1] = static_cast<uint8_t>(v >> 8);
+    };
+    const auto put32 = [&](size_t o, uint32_t v) {
+        for (int i = 0; i < 4; ++i)
+            bytes[o + i] = static_cast<uint8_t>(v >> (8 * i));
+    };
+
+    bytes[0] = 0x7f; bytes[1] = 'E'; bytes[2] = 'L'; bytes[3] = 'F';
+    bytes[4] = 1; bytes[5] = 1; bytes[6] = 1;
+    put16(16, 2);        // ET_EXEC
+    put16(18, 243);      // EM_RISCV
+    put32(20, 1);
+    put32(24, 0x1000);   // entry -> .text
+    put32(28, 52);       // phoff
+    put32(32, static_cast<uint32_t>(f.shoff));
+    put16(40, 52);
+    put16(42, 32);
+    put16(44, 2);        // phnum
+    put16(46, 40);
+    put16(48, 5);        // shnum
+    put16(50, 4);        // shstrndx
+
+    const auto putPh = [&](uint32_t idx, uint32_t offset, uint32_t vaddr,
+                           uint32_t filesz, uint32_t memsz, uint32_t flags) {
+        const size_t p = 52 + static_cast<size_t>(idx) * 32;
+        put32(p + 0, 1);  // PT_LOAD
+        put32(p + 4, offset);
+        put32(p + 8, vaddr);
+        put32(p + 16, filesz);
+        put32(p + 20, memsz);
+        put32(p + 24, flags);
+    };
+    putPh(0, static_cast<uint32_t>(f.textOff), 0x1000, 8, 8, 5);   // R+X
+    putPh(1, static_cast<uint32_t>(f.dataOff), 0x1010, 16, 24, 6); // R+W
+
+    put32(f.textOff, 0x00000013u);      // nop
+    put32(f.textOff + 4, 0x00000013u);  // nop
+    for (int i = 0; i < 16; ++i)
+        bytes[f.dataOff + i] = static_cast<uint8_t>(0x30 + i);
+    for (size_t i = 0; i < shstrLen; ++i)
+        bytes[f.shstrOff + i] = static_cast<uint8_t>(shstr[i]);
+
+    const auto putShdr = [&](uint32_t idx, uint32_t name, uint32_t type,
+                             uint32_t flags, uint32_t addr, uint32_t offset,
+                             uint32_t size) {
+        const size_t o = f.shoff + idx * 40;
+        put32(o + 0, name);
+        put32(o + 4, type);
+        put32(o + 8, flags);
+        put32(o + 12, addr);
+        put32(o + 16, offset);
+        put32(o + 20, size);
+    };
+    // name offsets into shstr: .text=1 .data=7 .bss=13 .shstrtab=18
+    putShdr(1, 1, 1, 0x6, 0x1000, static_cast<uint32_t>(f.textOff), 8);
+    putShdr(2, 7, 1, 0x3, 0x1010, static_cast<uint32_t>(f.dataOff), 16);
+    putShdr(3, 13, 8, 0x3, 0x1020, 0, 8);  // .bss: SHT_NOBITS
+    putShdr(4, 18, 3, 0, 0, static_cast<uint32_t>(f.shstrOff),
+            static_cast<uint32_t>(shstrLen));
+    return f;
+}
+
+std::vector<uint8_t> readWhole(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(in),
+                                std::istreambuf_iterator<char>());
+}
+
+void testPatchedBinaryExport() {
+    TempDir td("export");
+    const ExportFixture fx = makeExportElf();
+    const std::string elfPath = td.file("src.elf");
+    {
+        std::ofstream out(elfPath, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(fx.bytes.data()),
+                  static_cast<std::streamsize>(fx.bytes.size()));
+    }
+
+    // ---- load through the dispatcher: source retention must happen ----
+    auto imgRes = BinaryImage::load(elfPath);
+    CHECK(imgRes);
+    if (!imgRes) return;
+    BinaryImage img = std::move(imgRes.value);
+    CHECK(img.sourceFormat() == "elf32");
+    CHECK(img.sourceBytes() == fx.bytes);
+    CHECK(img.segments.size() == 2);
+
+    // Image-level patches (baked into the db's stored bytes).
+    const std::vector<uint8_t> textPatch = {0x6F, 0x00, 0x00, 0x00};
+    const std::vector<uint8_t> dataPatch = {0xAA, 0xBB, 0xCC, 0xDD};
+    CHECK(img.patchBytes(0x1000, textPatch));
+    CHECK(img.patchBytes(0x1010, dataPatch));
+
+    auto opened = ReprojDb::open(td.file("p.reproj"));
+    CHECK(opened);
+    if (!opened) return;
+    ReprojDb db = std::move(*opened);
+    CHECK(db.importFromImage(img));
+    // Db-level patches: one in .data, one in the BSS tail (no file bytes).
+    const std::vector<uint8_t> dbPatch = {0x11, 0x22, 0x33, 0x44};
+    const std::vector<uint8_t> bssPatch = {0x55, 0x66, 0x77, 0x88};
+    CHECK(db.patchBytes(0x1014, dbPatch));
+    CHECK(db.patchBytes(0x1020, bssPatch));
+
+    const std::string outPath = td.file("out.elf");
+    auto info = db.exportPatchedBinary(outPath);
+    CHECK(info);
+    if (!info) {
+        std::cerr << "exportPatchedBinary error: " << info.error << "\n";
+        return;
+    }
+    CHECK(info->bytesWritten == fx.bytes.size());
+    CHECK(info->patchRecords == 4);   // 2 image + 2 db patch rows
+    CHECK(info->skippedBytes == 4);   // the BSS patch has no file bytes
+    CHECK(!info->flat);
+
+    const std::vector<uint8_t> outBytes = readWhole(outPath);
+    CHECK(outBytes.size() == fx.bytes.size());
+    if (outBytes.size() != fx.bytes.size()) return;
+    // Patched file offsets: .text at textOff, .data at dataOff.
+    CHECK(std::equal(textPatch.begin(), textPatch.end(),
+                     outBytes.begin() + fx.textOff));
+    CHECK(std::equal(dataPatch.begin(), dataPatch.end(),
+                     outBytes.begin() + fx.dataOff));
+    CHECK(std::equal(dbPatch.begin(), dbPatch.end(),
+                     outBytes.begin() + fx.dataOff + 4));
+    // Everything outside the patched file ranges is byte-identical.
+    for (size_t i = 0; i < outBytes.size(); ++i) {
+        const bool inText = i >= fx.textOff && i < fx.textOff + 4;
+        const bool inData = i >= fx.dataOff && i < fx.dataOff + 8;
+        if (!inText && !inData) {
+            if (outBytes[i] != fx.bytes[i]) {
+                std::cerr << "unexpected diff at file offset " << i << "\n";
+                CHECK(false);
+                break;
+            }
+        }
+    }
+
+    // ---- round-trip: the patched file reloads with patched bytes ----
+    auto img2Res = BinaryImage::load(outPath);
+    CHECK(img2Res);
+    if (img2Res) {
+        CHECK(img2Res->sourceFormat() == "elf32");
+        auto v = img2Res->readU32(0x1000);
+        CHECK(v && *v == 0x0000006F);
+        v = img2Res->readU32(0x1010);
+        CHECK(v && *v == 0xDDCCBBAA);
+        v = img2Res->readU32(0x1014);
+        CHECK(v && *v == 0x44332211);
+        // BSS is not file-backed: the bss patch cannot appear in the
+        // exported file, but re-importing still yields a consistent db.
+        auto opened2 = ReprojDb::open(td.file("p2.reproj"));
+        CHECK(opened2);
+        if (opened2) {
+            ReprojDb db2 = std::move(*opened2);
+            CHECK(db2.importFromImage(*img2Res));
+            auto img3 = db2.toImage();
+            CHECK(img3);
+            if (img3) {
+                v = img3->readU32(0x1014);
+                CHECK(v && *v == 0x44332211);
+                // The patched file re-imports cleanly: the deltas are
+                // now ordinary file bytes, so there is no patch log.
+                CHECK(img3->exportPatched().empty());
+            }
+            CHECK(db2.close());
+        }
+    }
+
+    // ---- error case: overlay format without retained source bytes ----
+    {
+        dc::BinaryImage noSrc;
+        noSrc.setSourceFormat("elf32");  // format but NO source bytes
+        dc::ImageSection s;
+        s.name = ".text";
+        s.addr = 0x1000;
+        s.size = 4;
+        s.perms = Perm::Read | Perm::Exec;
+        s.fileBacked = true;
+        s.fileOffset = 0;
+        noSrc.sections.push_back(s);
+        dc::ImageSegment g;
+        g.vaddr = 0x1000;
+        g.memsz = 4;
+        g.filesz = 4;
+        g.perms = Perm::Read | Perm::Exec;
+        noSrc.addSegment(g, std::vector<uint8_t>{1, 2, 3, 4});
+        auto opened3 = ReprojDb::open(td.file("nosrc.reproj"));
+        CHECK(opened3);
+        if (opened3) {
+            ReprojDb db3 = std::move(*opened3);
+            CHECK(db3.importFromImage(noSrc));
+            auto bad = db3.exportPatchedBinary(td.file("nosrc.bin"));
+            CHECK(!bad);
+            if (!bad) {
+                CHECK(bad.error.find("no retained source bytes") !=
+                      std::string::npos);
+            }
+            CHECK(db3.close());
+        }
+    }
+
+    // ---- truncated source: patches beyond the file are skipped ----
+    {
+        dc::BinaryImage truncImg = img;  // copy retains source bytes
+        const auto& src = truncImg.sourceBytes();
+        truncImg.setSourceBytes(std::vector<uint8_t>(src.begin(),
+                                                     src.begin() + 100));
+        auto opened4 = ReprojDb::open(td.file("trunc.reproj"));
+        CHECK(opened4);
+        if (opened4) {
+            ReprojDb db4 = std::move(*opened4);
+            CHECK(db4.importFromImage(truncImg));
+            auto tinfo = db4.exportPatchedBinary(td.file("trunc.elf"));
+            CHECK(tinfo);
+            if (tinfo) {
+                CHECK(tinfo->bytesWritten == 100);
+                // Both image patches (8 bytes) land past EOF -> skipped.
+                CHECK(tinfo->skippedBytes == 8);
+            }
+            CHECK(db4.close());
+        }
+    }
+
+    // ---- flat path: raw firmware exports as a flat blob ----
+    {
+        const std::string rawPath = td.file("fw.bin");
+        std::vector<uint8_t> rawBytes(16);
+        for (int i = 0; i < 16; ++i)
+            rawBytes[i] = static_cast<uint8_t>(0x40 + i);
+        {
+            std::ofstream out(rawPath, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(rawBytes.data()), 16);
+        }
+        dc::RawImageOptions ro;
+        ro.base = 0x8000;
+        auto rawRes = BinaryImage::loadRawImage(rawPath, ro);
+        CHECK(rawRes);
+        if (!rawRes) return;
+        const std::vector<uint8_t> rawPatch = {0xDE, 0xAD, 0xBE, 0xEF};
+        CHECK(rawRes->patchBytes(0x8000, rawPatch));
+        auto opened5 = ReprojDb::open(td.file("raw.reproj"));
+        CHECK(opened5);
+        if (!opened5) return;
+        ReprojDb db5 = std::move(*opened5);
+        CHECK(db5.importFromImage(*rawRes));
+        const std::string flatOut = td.file("fw.patched.bin");
+        auto finfo = db5.exportPatchedBinary(flatOut);
+        CHECK(finfo);
+        if (finfo) {
+            CHECK(finfo->flat);
+            CHECK(finfo->bytesWritten == 16);
+            CHECK(finfo->skippedBytes == 0);
+        }
+        const std::vector<uint8_t> flatBytes = readWhole(flatOut);
+        CHECK(flatBytes.size() == 16);
+        if (flatBytes.size() == 16) {
+            CHECK(flatBytes[0] == 0xDE && flatBytes[1] == 0xAD &&
+                  flatBytes[2] == 0xBE && flatBytes[3] == 0xEF);
+            CHECK(flatBytes[4] == 0x44 && flatBytes[15] == 0x4F);
+        }
+        // Reload the flat blob at the same base: patched bytes visible.
+        auto reRes = BinaryImage::loadRawImage(flatOut, ro);
+        CHECK(reRes);
+        if (reRes) {
+            auto v = reRes->readU32(0x8000);
+            CHECK(v && *v == 0xEFBEADDE);
+        }
+        CHECK(db5.close());
+    }
+
+    CHECK(db.close());
+}
+
 }  // namespace
 
 int runDbTests() {
@@ -675,5 +982,6 @@ int runDbTests() {
     testUndoImportImage();
     testImportProject();
     testInteractiveEdits();
+    testPatchedBinaryExport();
     return failures;
 }

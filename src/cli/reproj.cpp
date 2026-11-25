@@ -62,6 +62,23 @@ int64_t tableRowCount(dc::ReprojDb& db, const char* table) {
     return 0;
 }
 
+// Reads a whole file for source-image retention on the imported
+// BinaryImage (best-effort: a read failure leaves the image without
+// source bytes and a later --reproj-export reports it cleanly).
+std::optional<std::vector<uint8_t>> readFileBytes(
+    const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return std::nullopt;
+    in.seekg(0, std::ios::end);
+    const auto end = in.tellg();
+    if (end <= 0) return std::nullopt;
+    in.seekg(0, std::ios::beg);
+    std::vector<uint8_t> data(static_cast<size_t>(end));
+    if (!in.read(reinterpret_cast<char*>(data.data()), end))
+        return std::nullopt;
+    return data;
+}
+
 // ============================ --db-* interactive edits ======================
 // Standalone edit mode (no ELF): each --db-<op> flag carries its own FILE
 // operand like --reproj-info. Consecutive edit ops on the same file are
@@ -386,6 +403,35 @@ int runDbEdits(const CliOptions& opt) {
     return 0;
 }
 
+int runReprojExport(const std::string& dbPath, const std::string& outPath) {
+    std::error_code ec;
+    if (!std::filesystem::exists(dbPath, ec) || ec) {
+        std::cerr << "error: --reproj-export: no such file '" << dbPath
+                  << "'\n";
+        return 1;
+    }
+    auto opened = dc::ReprojDb::open(dbPath);
+    if (!opened) {
+        std::cerr << "error: " << opened.error << "\n";
+        return 1;
+    }
+    dc::ReprojDb db = std::move(opened.value);
+    auto info = db.exportPatchedBinary(outPath);
+    if (!info) {
+        std::cerr << "error: " << info.error << "\n";
+        return 1;
+    }
+    std::cerr << "export: " << outPath << " (" << info->bytesWritten
+              << " bytes, " << info->patchRecords << " patch record(s)";
+    if (info->skippedBytes != 0) {
+        std::cerr << ", " << info->skippedBytes
+                  << " patch byte(s) skipped (no file backing)";
+    }
+    if (info->flat) std::cerr << ", flat image";
+    std::cerr << ")\n";
+    return 0;
+}
+
 int runReprojInfo(const std::string& path) {
     std::error_code ec;
     if (!std::filesystem::exists(path, ec) || ec) {
@@ -422,6 +468,15 @@ int runReprojBuild(const CliOptions& opt, PipelineContext& ctx) {
     // Adapt the loaded image once: needed both for the fingerprint check
     // and (on a fresh/mismatched-free db) for importFromImage.
     dc::BinaryImage img = dc::BinaryImage::fromElf(*elf);
+    // Retain the source file so a later --reproj-export can rebuild a
+    // patched binary. ELF inputs overlay patches onto the file image;
+    // --raw inputs export as a flat blob at the raw base. Read fresh
+    // (not elf->data_) so ELF32 exports stay pristine — ElfFile applies
+    // relocations in place.
+    img.setSourceFormat(opt.rawBase ? "raw" : "elf32");
+    if (auto bytes = readFileBytes(opt.path)) {
+        img.setSourceBytes(std::move(*bytes));
+    }
     const std::string sha = img.sha256();
     const uint64_t fp = img.fingerprint();
 

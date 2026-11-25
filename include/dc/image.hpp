@@ -41,6 +41,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace dc {
@@ -174,6 +175,15 @@ struct ImagePatch {
     std::vector<uint8_t> bytes;
 };
 
+// Outcome summary for BinaryImage::exportPatchedBinary() /
+// ReprojDb::exportPatchedBinary().
+struct BinaryExportInfo {
+    uint64_t bytesWritten = 0;   // size of the file written
+    uint64_t patchRecords = 0;   // patch-log entries replayed
+    uint64_t skippedBytes = 0;   // patch bytes with no file-backed destination
+    bool flat = false;           // true: flat blob reconstructed from segments
+};
+
 class BinaryImage {
 public:
     // ---- metadata (public record; loaders populate before use) ----
@@ -245,6 +255,45 @@ public:
     // current bytes; an empty vector means the image is unpatched.
     const std::vector<ImagePatch>& patches() const { return patchLog_; }
     std::vector<ImagePatch> exportPatched() const { return patchLog_; }
+
+    // ---- source-image retention (patched-binary export) ----
+    // Loaders retain the original file bytes plus a format tag so
+    // exportPatchedBinary() can overlay patch deltas onto a verbatim
+    // copy of the container instead of rebuilding the format. Format
+    // tags: "elf32", "elf64", "pe", "macho" (file-offset overlay onto the
+    // retained bytes); "ihex", "srec", "raw" (flat blob — the text/raw
+    // formats carry no file layout worth preserving). Empty format or
+    // empty bytes means no retention (hand-built images, older .reproj).
+    void setSourceBytes(std::vector<uint8_t> bytes) {
+        sourceBytes_ = std::move(bytes);
+    }
+    const std::vector<uint8_t>& sourceBytes() const { return sourceBytes_; }
+    void setSourceFormat(std::string format) {
+        sourceFormat_ = std::move(format);
+    }
+    const std::string& sourceFormat() const { return sourceFormat_; }
+
+    // Writes the patched binary image to `path`.
+    //
+    // Overlay path (elf32/elf64/pe/macho with at least one file-backed
+    // section): copies the retained source bytes verbatim, then writes
+    // each patch-log entry at its file offset — the FIRST file-backed
+    // section (in `sections` order) containing the address supplies
+    // fileOffset + (addr - section.addr); writes are clipped to the
+    // section extent, the containing segment's filesz (the BSS tail is
+    // never file-backed), and the retained file size. Patch bytes that
+    // land in NOBITS/unmapped regions are skipped and counted in
+    // BinaryExportInfo::skippedBytes. Fails when the format calls for
+    // overlay but no source bytes were retained.
+    //
+    // Flat path (ihex/srec/raw, or any image without file-backed
+    // sections): reconstructs a raw blob covering [lowest segment
+    // vaddr, highest segment end) from the materialized (already
+    // patched) segment storage, zero-filling gaps. This is the
+    // documented choice for the text formats — re-emitting IHex/SREC
+    // would need per-record bookkeeping for no benefit.
+    Result<BinaryExportInfo> exportPatchedBinary(
+        const std::string& path) const;
 
     // ---- hashing ----
     // SHA-256 (lowercase hex) over the materialized image: every segment's
@@ -360,6 +409,11 @@ private:
     // Segment byte storage, index-aligned with `segments`.
     std::vector<std::vector<uint8_t>> segmentData_;
     std::vector<ImagePatch> patchLog_;
+    // Retained source file bytes + loader format tag (see
+    // exportPatchedBinary). Populated by BinaryImage::load* loaders and
+    // re-populated by ReprojDb::toImage() from the source_image table.
+    std::vector<uint8_t> sourceBytes_;
+    std::string sourceFormat_;
     Addr imageBase_ = 0;
     ArchId arch_ = ArchId::RV32;
 
