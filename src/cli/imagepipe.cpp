@@ -368,6 +368,19 @@ int runImagePipeline(const CliOptions& opt,
     }
     const ProgramView& stringView = rustView ? *rustView : view;
 
+    // PDB enrichment for PE images (no-op for every other format or a
+    // missing PDB): publics/procedures -> discovered-symbol names and
+    // LF_PROCEDURE signatures -> SigOverride fields. --rename/--type
+    // keep precedence (applied by the caller after).
+    PdbImageInfo pdb = loadImagePdb(img, opt.path);
+    std::string pdbHint;
+    if (pdb.loaded) {
+        pdbHint = "pdb: " + pdb.path + " (" +
+                  std::to_string(pdb.publics) + " publics, " +
+                  std::to_string(pdb.functions) + " functions, " +
+                  std::to_string(pdb.modules) + " modules)";
+    }
+
     // ---- function list: defined symbols, else Go pclntab / traversal
     // discovery, else the bare entry point (same fallback chain as
     // buildContext). ----
@@ -403,6 +416,8 @@ int runImagePipeline(const CliOptions& opt,
                 applyDiscoveredRename(deferredRenames, discovered, img);
             if (rc != 0) return rc;
         }
+        // PDB names fill remaining synthesized fallback names only.
+        applyPdbFunctionNames(pdb, discovered);
     } else if (!deferredRenames.empty()) {
         // Symbolized image: every rename must have matched the image
         // tables; leftovers have nothing left to hit.
@@ -509,6 +524,23 @@ int runImagePipeline(const CliOptions& opt,
             return 2;
         }
         typeOverrides[addr] = override;
+    }
+
+    // ---- PDB signatures: fill SigOverride fields --type left unset ----
+    for (const auto& [addr, psig] : pdb.sigs) {
+        if (typeOverrides.count(addr)) continue;  // explicit --type wins
+        dc::SigOverride o;
+        if (psig.hasRetType) {
+            o.hasRetType = true;
+            o.retType = psig.retType;
+        }
+        if (psig.returnsVoid) o.returnsValue = false;
+        if (psig.paramsComplete) {
+            o.hasParams = true;
+            o.params = psig.params;
+        }
+        if (o.hasRetType || o.hasParams || !o.returnsValue)
+            typeOverrides[addr] = o;
     }
 
     // ---- function selection (--func/--all; single-function images
@@ -701,8 +733,9 @@ int runImagePipeline(const CliOptions& opt,
             return 1;
         }
     }
-    // Language hint last, on stderr — same ordering rationale as
+    // PDB + language hints last, on stderr — same ordering rationale as
     // runPipeline (stdout stays pure C; MCP capture stays identical).
+    if (!pdbHint.empty()) std::cerr << pdbHint << "\n";
     std::cerr << lang.hint << "\n";
     return failures == 0 ? 0 : 1;
 }

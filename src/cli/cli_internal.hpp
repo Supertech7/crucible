@@ -17,6 +17,7 @@
 #include "dc/ir.hpp"
 #include "dc/mcp.hpp"
 #include "dc/passes.hpp"
+#include "dc/pdb.hpp"
 #include "dc/project.hpp"
 #include "dc/riscv.hpp"
 #include "dc/rust.hpp"
@@ -209,6 +210,39 @@ size_t goPclnFunctions(const dc::GoPclnTab& tab,
 // entries). Returns nullptr when nothing was recovered.
 std::unique_ptr<dc::ProgramView> rustAugmentedView(
     const dc::ProgramView& view, const dc::RustFingerprint& fp);
+
+// ---------------------------------------------------------------------------
+// PDB (MSF 7.0) enrichment for --image PE inputs (pdbpipe.cpp): CodeView
+// RSDS discovery -> PdbFile load -> function names + canonical
+// signatures. Silent no-op for non-PE images and missing PDBs; user
+// --rename/--type always keep precedence (applied by the caller after).
+// ---------------------------------------------------------------------------
+
+struct PdbImageInfo {
+    bool loaded = false;
+    std::string path;                    // resolved PDB file (stderr hint)
+    size_t publics = 0;
+    size_t functions = 0;
+    size_t modules = 0;
+    size_t types = 0;
+    // VA -> identifier-ish function name from publics/procedures.
+    std::unordered_map<Addr, std::string> names;
+    // VA -> canonical signature from LF_PROCEDURE types.
+    std::unordered_map<Addr, dc::PdbSignature> sigs;
+};
+
+// Discovers and parses the PDB for a loaded PE BinaryImage. `pePath` is
+// the CLI input path (used for sibling-directory candidates). Returns an
+// unloaded PdbImageInfo for non-PE images or when no PDB is found.
+PdbImageInfo loadImagePdb(const dc::BinaryImage& img,
+                          const std::string& pePath);
+
+// Renames discovered functions carrying synthesized fallback names
+// ("sub_<hex>"/"sub_<dec>"/"entry") to their PDB names. Runs after
+// --rename so explicit names keep precedence; only generated names are
+// touched, and PDB names in the generated namespace are skipped.
+void applyPdbFunctionNames(const PdbImageInfo& info,
+                           std::vector<dc::ElfSymbol>& discovered);
 
 // ---------------------------------------------------------------------------
 // CLI options, pipeline context, and session glue

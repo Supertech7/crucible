@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace dc {
@@ -89,6 +90,9 @@ struct PdbSymbol {
     uint16_t section = 0;          // 1-based section number
     uint32_t flags = 0;            // PUB32 flags / DATA32 TI+segment
     uint32_t codeSize = 0;         // procedures only
+    uint32_t typeIndex = 0;        // TPI index of the symbol's type
+                                   // (procedures: LF_PROCEDURE; data:
+                                   // the data type — same value as flags)
 };
 
 // Classification of a TPI type record.
@@ -141,6 +145,7 @@ struct PdbType {
     uint32_t returnType = 0;       // FUNCTION/MEMBER_FUNCTION
     uint32_t classType = 0;        // MEMBER_FUNCTION
     uint32_t argList = 0;          // FUNCTION/MEMBER_FUNCTION (or ARGLIST self)
+    uint32_t paramCount = 0;       // FUNCTION/MEMBER_FUNCTION declared count
     std::vector<uint32_t> params;  // ARGLIST contents / function params
     uint32_t fieldList = 0;        // STRUCT/UNION/ENUM member list TI
     uint32_t underlyingType = 0;   // ENUM
@@ -160,6 +165,30 @@ struct PdbInfo {
     uint32_t age = 0;
     std::string guid;              // 16-byte GUID as hex
     bool hasIdStream = false;      // PDB contains an IPI (item) stream
+};
+
+// CodeView RSDS hint extracted from a PE debug directory (data dir 6):
+// the PDB path recorded at link time plus the GUID+age that identify the
+// expected PDB contents. guid uses the same 36-char text form as
+// PdbInfo::guid so a candidate file can be verified before use.
+struct PdbPeHint {
+    std::string pdbPath;   // embedded path; may be absolute or bare name
+    std::string guid;      // "" when the PE carries no RSDS record
+    uint32_t age = 0;
+};
+
+// One function signature recovered from a procedure symbol's
+// LF_PROCEDURE type record, spelled in the emitter's canonical
+// vocabulary (the same limited set --type/DWARF produce: void, the
+// intN_t/uintN_t scalars, "T *" pointer forms, int32_t for aggregates).
+// Fields left unset mean "unknown — keep the inferred value"; merge
+// field-wise like the DWARF/project signature merge does.
+struct PdbSignature {
+    bool hasRetType = false;
+    std::string retType;
+    bool returnsVoid = false;    // return type resolved to void
+    bool paramsComplete = false; // every declared param resolved
+    std::vector<std::string> params;
 };
 
 // Lightweight descriptor of one MSF stream.
@@ -225,6 +254,35 @@ public:
     // Name of a simple (built-in) type index, or "" when not simple.
     static std::string simpleTypeName(uint32_t typeIndex);
 
+    // ---- PE-image enrichment helpers ----
+    // Path this PdbFile was loaded from ("" for load(span)).
+    const std::string& sourcePath() const { return path_; }
+
+    // GUID -> 36-char text form ("xxxxxxxx-xxxx-...") shared with the PE
+    // loader's RSDS decoding so hint.guid compares equal to info().guid.
+    static std::string guidToHex(const uint8_t* p);
+
+    // Reduce a PDB symbol name to an identifier-ish spelling for use as
+    // a discovered-function name: MSVC decorated names ("?foo@@YAXXZ",
+    // "?method@Class@@QAEXXZ") reduce to the base identifier ("foo",
+    // "method"); undecorated names pass through trimmed. Returns "" for
+    // names with no usable identifier (empty, "??_" special names like
+    // vftable/RTTI records).
+    static std::string identName(const std::string& raw);
+
+    // Collects function locations from the symbol streams keyed by image
+    // VA (imageBase + RVA via the section table — pass the PE's
+    // ImageBase and call setPeSections() first for best results).
+    // `names` gets identifier-ish names (procedures visited before
+    // publics; first record per VA wins). `sigs` gets canonical
+    // signatures for procedure symbols whose type index resolves to an
+    // LF_PROCEDURE record (merged, not cleared). Both maps may be
+    // non-empty on entry; existing entries are never overwritten.
+    void collectImageFunctions(
+        uint64_t imageBase,
+        std::unordered_map<uint64_t, std::string>& names,
+        std::unordered_map<uint64_t, PdbSignature>& sigs) const;
+
 private:
     std::vector<uint8_t> data_;
     std::vector<PdbStreamInfo> streams_;
@@ -257,6 +315,7 @@ private:
     uint16_t symbolRecordStream_ = 0xffff;
 
     uint32_t blockSize_ = 0;
+    std::string path_;   // source path for load(path); "" for load(span)
 
     void parseStreams();
     void parsePdbInfo(uint32_t index);
@@ -266,6 +325,30 @@ private:
     void decodeFieldListMembers(uint32_t fieldListTi, int depth,
                                 std::vector<PdbTypeMember>& out);
     const PdbSection* findSection(uint16_t section) const;
+    // O(1) lookup of a decoded TPI record by type index (nullptr when
+    // the index is out of range or the record was not retained).
+    const PdbType* typeByIndex(uint32_t index) const;
+    // Maps a type index to the emitter's canonical vocabulary ("" when
+    // the type cannot be spelled there). Depth-bounded.
+    std::string canonType(uint32_t typeIndex, int depth = 0) const;
+    // Builds the PdbSignature for a procedure symbol, or disengaged
+    // optional when its type index does not resolve to a function type.
+    std::optional<PdbSignature> signatureOf(const PdbSymbol& sym) const;
 };
+
+// Locate and load the PDB matching a PE image. Candidate paths come
+// from (in order): the RSDS hint's embedded path (as recorded and as a
+// bare filename beside the PE), `<pe-stem>.pdb` beside the PE, then the
+// same names under each directory of the _NT_SYMBOL_PATH and
+// _NT_ALT_SYMBOL_PATH env vars (';' separated; srv* cache specs are
+// skipped). Each existing candidate is parsed; a GUID+age match with
+// `hint` wins immediately, otherwise the first parseable PDB is used.
+// `peSections` (the PE's own section table as PdbSection records) is
+// installed via setPeSections() on the accepted file so symbol RVAs map
+// against the image layout. Any failure (no candidates, unreadable or
+// non-PDB files) returns a Result error — callers degrade silently.
+Result<PdbFile> loadPdbForPe(const std::string& pePath,
+                             const PdbPeHint& hint,
+                             const std::vector<PdbSection>& peSections);
 
 }  // namespace dc

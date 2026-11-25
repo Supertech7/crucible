@@ -44,9 +44,11 @@
 //   - Entry: AddressOfEntryPoint + ImageBase (skipped when 0).
 //
 // Deferred: delay-imports (dir 13), TLS (dir 9), load-config/SEH
-// pdata (dirs 10/3), Rich header, CodeView PDB GUID (dir 6 RSDS),
-// ARM64EC (machine 0xa641), reloc application, IAT fixup of import
-// slots (IAT contents stay the file bytes).
+// pdata (dirs 10/3), Rich header, ARM64EC (machine 0xa641), reloc
+// application, IAT fixup of import slots (IAT contents stay the file
+// bytes). The CodeView RSDS record (dir 6) IS parsed — into
+// BinaryImage::pdbPath/pdbGuid/pdbAge for PDB discovery; NB10 and
+// non-RSDS CodeView forms are skipped.
 //
 // Robustness: every file offset and RVA translation is bounds-checked
 // (hostile-input discipline per plan §5.2); malformed input yields a
@@ -54,6 +56,7 @@
 // segment bytes are capped at kMaxImageBytes.
 
 #include "dc/image.hpp"
+#include "dc/pdb.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -91,7 +94,14 @@ constexpr uint32_t kScnMemWrite = 0x80000000;       // IMAGE_SCN_MEM_WRITE
 constexpr size_t kDirExport = 0;
 constexpr size_t kDirImport = 1;
 constexpr size_t kDirReloc = 5;
+constexpr size_t kDirDebug = 6;
 constexpr size_t kNumDirs = 16;
+
+// IMAGE_DEBUG_TYPE_CODEVIEW: the debug data is a CodeView record; the
+// modern "RSDS" form is GUID(16) + age(u32) + NUL-terminated PDB path.
+constexpr uint32_t kDebugTypeCodeview = 2;
+constexpr uint64_t kDebugDirEntrySize = 28;  // IMAGE_DEBUG_DIRECTORY
+constexpr uint64_t kMaxDebugEntries = 64;
 
 // Import thunk ordinal flag (top bit of the thunk entry).
 constexpr uint64_t kOrdinalFlag32 = 0x80000000ull;
@@ -598,6 +608,69 @@ Result<void> parseRelocs(PeImage& img, BinaryImage& out) {
     return Result<void>::success();
 }
 
+// Parses the debug directory (dir 6) for the first CodeView RSDS
+// record -> BinaryImage::pdbPath/pdbGuid/pdbAge. NB10 (pre-RSDS) and
+// non-CodeView entries are skipped; a missing/truncated directory is
+// not an error (many stripped PEs have none).
+Result<void> parseDebugDir(PeImage& img, BinaryImage& out) {
+    const auto [dirRva, dirSize] = img.dir(kDirDebug);
+    if (dirRva == 0 || dirSize == 0) return Result<void>::success();
+    const uint64_t maxEnt =
+        std::min<uint64_t>(dirSize / kDebugDirEntrySize, kMaxDebugEntries);
+    for (uint64_t i = 0; i < maxEnt; ++i) {
+        const uint64_t entRva =
+            static_cast<uint64_t>(dirRva) + i * kDebugDirEntrySize;
+        uint8_t ent[28];
+        if (!img.readAtRva(entRva, ent, 28)) {
+            return Result<void>::failure("debug directory truncated");
+        }
+        if (read32(ent + 12) != kDebugTypeCodeview) continue;
+        const uint32_t sizeOfData = read32(ent + 16);
+        const uint32_t rawRva = read32(ent + 20);        // AddressOfRawData
+        const uint32_t rawOff = read32(ent + 24);        // PointerToRawData
+        // The RSDS record is "RSDS" + GUID(16) + age(4) + path; it may
+        // sit in a section's raw data or the header area. Translate the
+        // RVA first (spec-conformant), falling back to the raw file
+        // offset for producers that leave AddressOfRawData stale.
+        uint64_t dataOff = 0;
+        bool haveOff = false;
+        if (rawRva != 0) {
+            if (auto o = img.rvaToOff(rawRva)) {
+                dataOff = *o;
+                haveOff = true;
+            }
+        }
+        if (!haveOff && rawOff != 0 && rangeInside(rawOff, 1, img.fsz)) {
+            dataOff = rawOff;
+            haveOff = true;
+        }
+        if (!haveOff || !rangeInside(dataOff, 4, img.fsz)) continue;
+        if (std::memcmp(img.d.data() + dataOff, "RSDS", 4) != 0) continue;
+        // Need signature + GUID + age before the path string.
+        if (!rangeInside(dataOff, 24, img.fsz)) continue;
+        out.pdbGuid = PdbFile::guidToHex(img.d.data() + dataOff + 4);
+        out.pdbAge = read32(img.d.data() + dataOff + 20);
+        out.pdbPath = cstringAt(img.d, dataOff + 24);
+        if (out.pdbPath.empty()) {
+            // Path may be truncated by the record's SizeOfData rather
+            // than NUL-terminated; accept a bounded raw read.
+            if (sizeOfData > 24 &&
+                rangeInside(dataOff + 24, sizeOfData - 24, img.fsz)) {
+                const size_t avail =
+                    static_cast<size_t>(sizeOfData - 24);
+                size_t n = 0;
+                while (n < avail && img.d[dataOff + 24 + n] != 0) ++n;
+                out.pdbPath.assign(
+                    reinterpret_cast<const char*>(img.d.data() + dataOff +
+                                                  24),
+                    n);
+            }
+        }
+        return Result<void>::success();  // first RSDS record wins
+    }
+    return Result<void>::success();
+}
+
 Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
     const uint64_t fsz = static_cast<uint64_t>(d.size());
     if (fsz < 0x40) {
@@ -747,6 +820,8 @@ Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
     if (!expRes) return Result<BinaryImage>::failure(expRes.error);
     auto relRes = parseRelocs(img, out);
     if (!relRes) return Result<BinaryImage>::failure(relRes.error);
+    auto dbgRes = parseDebugDir(img, out);
+    if (!dbgRes) return Result<BinaryImage>::failure(dbgRes.error);
 
     return Result<BinaryImage>::success(std::move(out));
 }

@@ -5,7 +5,9 @@
 #include "dc/pdb.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <unordered_map>
@@ -103,7 +105,7 @@ std::string cstrAt(std::span<const uint8_t> buf, size_t pos,
                        end - pos);
 }
 
-std::string guidToHex(const uint8_t* p) {
+std::string formatGuidHex(const uint8_t* p) {
     static const char* kHex = "0123456789abcdef";
     std::string out;
     out.reserve(36);
@@ -236,6 +238,8 @@ inline size_t align4(size_t v) { return (v + 3) & ~size_t(3); }
 
 }  // namespace
 
+std::string PdbFile::guidToHex(const uint8_t* p) { return formatGuidHex(p); }
+
 // ---------------------------------------------------------------- MSF ----
 
 Result<PdbFile> PdbFile::load(const std::string& path) {
@@ -253,7 +257,9 @@ Result<PdbFile> PdbFile::load(const std::string& path) {
     if (!in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(end))) {
         return Result<PdbFile>::failure("failed to read file");
     }
-    return load(std::span<const uint8_t>(data));
+    auto res = load(std::span<const uint8_t>(data));
+    if (res) res.value.path_ = path;
+    return res;
 }
 
 Result<PdbFile> PdbFile::load(std::span<const uint8_t> data) {
@@ -422,7 +428,7 @@ void PdbFile::parsePdbInfo(uint32_t index) {
     info_.version = rd32(p);
     info_.signature = rd32(p + 4);
     info_.age = rd32(p + 8);
-    info_.guid = guidToHex(p + 12);
+    info_.guid = PdbFile::guidToHex(p + 12);
     // Stream 4 (IPI) presence implies the ID stream exists; stream count
     // alone is a weak signal, so just report whether IPI is present.
     info_.hasIdStream = streams_.size() > 4;
@@ -607,6 +613,7 @@ void PdbFile::parseSymbolStream(uint32_t index) {
                 sym.kind = PdbSymbol::Kind::Procedure;
                 sym.recordKind = kind;
                 sym.codeSize = rd32(r + 12);
+                sym.typeIndex = rd32(r + 24);  // LF_PROCEDURE type index
                 sym.offset = rd32(r + 28);
                 sym.section = rd16(r + 32);
                 sym.flags = r[34];
@@ -623,6 +630,7 @@ void PdbFile::parseSymbolStream(uint32_t index) {
                 sym.kind = PdbSymbol::Kind::Data;
                 sym.recordKind = kind;
                 sym.flags = rd32(r);  // TypeIndex of the data
+                sym.typeIndex = rd32(r);
                 sym.offset = rd32(r + 4);
                 sym.section = rd16(r + 8);
                 sym.name = cstrAt(s, nameOff + 10);
@@ -749,6 +757,7 @@ void PdbFile::parseTpi(uint32_t index) {
             if (!rd.u8(cc) || !rd.u8(fo) || !rd.u16(pc) || !rd.u32(al)) break;
             t.returnType = rv;
             t.argList = al;
+            t.paramCount = pc;
             break;
         }
         case kLFArgList: {
@@ -1190,6 +1199,299 @@ std::string PdbFile::typeName(uint32_t ti, int depth) const {
         return buf;
     }
     }
+}
+
+// ------------------------------------------------- PE enrichment ----
+
+const PdbType* PdbFile::typeByIndex(uint32_t index) const {
+    if (typeIndexBegin_ == 0 || index < typeIndexBegin_) return nullptr;
+    const uint32_t slot = index - typeIndexBegin_;
+    if (slot >= types_.size()) return nullptr;
+    // types_ is record-order aligned with type indices; verify anyway.
+    return types_[slot].index == index ? &types_[slot] : nullptr;
+}
+
+namespace {
+
+// Pointer/array decay normalization shared by canonType: the canonical
+// vocabulary only spells pointers to the four int widths (and uint8_t*
+// for void*/char*). Returns "" for anything else — same policy as the
+// DWARF resolveType() pointer case.
+std::string canonPtr(const std::string& elem) {
+    if (elem.empty() || elem.find('*') != std::string::npos) return {};
+    if (elem == "void") return "uint8_t *";
+    if (elem == "int8_t" || elem == "uint8_t") return "uint8_t *";
+    if (elem == "int16_t" || elem == "uint16_t") return "uint16_t *";
+    if (elem == "int32_t" || elem == "uint32_t") return "int32_t *";
+    if (elem == "int64_t" || elem == "uint64_t") return "int64_t *";
+    return {};
+}
+
+// Maps a simpleTypeName() spelling onto the canonical vocabulary.
+// Returns "" for spellings the vocabulary cannot express (wchar/char16,
+// bool is kept as uint8_t mirroring DWARF EncBoolean, floats, HRESULT,
+// __int128, "<untranslated>"). A trailing " *" (pointer-mode simple
+// kinds) recurses through canonPtr.
+std::string canonSimple(uint32_t ti) {
+    std::string s = PdbFile::simpleTypeName(ti);
+    if (s.empty()) return {};
+    bool ptr = false;
+    if (s.size() > 2 && s.compare(s.size() - 2, 2, " *") == 0) {
+        ptr = true;
+        s.resize(s.size() - 2);
+    }
+    std::string base;
+    if (s == "void") {
+        base = "void";
+    } else if (s == "int8_t" || s == "uint8_t" || s == "int16_t" ||
+               s == "uint16_t" || s == "int32_t" || s == "uint32_t" ||
+               s == "int64_t" || s == "uint64_t") {
+        base = s;
+    } else if (s == "char" || s == "signed char") {
+        base = "int8_t";
+    } else if (s == "unsigned char") {
+        base = "uint8_t";
+    } else if (s == "bool") {
+        base = "uint8_t";  // same degradation DWARF applies to _Bool
+    } else {
+        return {};
+    }
+    if (!ptr) return base;
+    return canonPtr(base);
+}
+
+std::string baseNameOf(const std::string& path) {
+    const size_t slash = path.find_last_of("/\\");
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+std::string dirNameOf(const std::string& path) {
+    const size_t slash = path.find_last_of("/\\");
+    if (slash == std::string::npos) return {};
+    return path.substr(0, slash);
+}
+
+std::string joinPath(const std::string& dir, const std::string& base) {
+    if (dir.empty()) return base;
+    if (dir.back() == '/' || dir.back() == '\\') return dir + base;
+    return dir + "/" + base;
+}
+
+std::string stemOf(const std::string& base) {
+    const size_t dot = base.find_last_of('.');
+    // Keep a leading-dot name intact (".foo" -> stem ".foo"? treat like
+    // no extension when the dot is the first char).
+    if (dot == std::string::npos || dot == 0) return base;
+    return base.substr(0, dot);
+}
+
+void pushCandidate(std::vector<std::string>& out, const std::string& p) {
+    if (p.empty()) return;
+    if (std::find(out.begin(), out.end(), p) == out.end()) out.push_back(p);
+}
+
+// Directories from a _NT_SYMBOL_PATH-style env var: ';' separated,
+// srv*cache*url entries skipped (store/symbol-server syntax unsupported).
+std::vector<std::string> symbolPathDirs(const char* var) {
+    std::vector<std::string> dirs;
+    const char* env = std::getenv(var);
+    if (!env) return dirs;
+    const std::string all(env);
+    size_t start = 0;
+    while (start <= all.size()) {
+        const size_t semi = all.find(';', start);
+        std::string d = all.substr(
+            start, semi == std::string::npos ? std::string::npos
+                                             : semi - start);
+        // trim whitespace
+        const size_t b = d.find_first_not_of(" \t");
+        const size_t e = d.find_last_not_of(" \t");
+        d = (b == std::string::npos) ? "" : d.substr(b, e - b + 1);
+        while (!d.empty() && (d.back() == '/' || d.back() == '\\'))
+            d.pop_back();
+        if (!d.empty() && d.find('*') == std::string::npos)
+            dirs.push_back(d);
+        if (semi == std::string::npos) break;
+        start = semi + 1;
+    }
+    return dirs;
+}
+
+bool fileExists(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return static_cast<bool>(in);
+}
+
+}  // namespace
+
+std::string PdbFile::identName(const std::string& raw) {
+    // Trim surrounding whitespace.
+    size_t b = 0, e = raw.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+    if (b >= e) return {};
+    const std::string s = raw.substr(b, e - b);
+    if (s[0] != '?') return s;  // undecorated name: keep as-is
+    const std::string body = s.substr(1);
+    if (body.empty() || body[0] == '?') return {};  // ??_ special names
+    // ?name@scope@@<type>: the identifier is the segment before the
+    // first '@'. Templates/operators degrade to whatever identifier
+    // prefix survives — still a usable, collision-checked name.
+    const size_t at = body.find('@');
+    const std::string base =
+        at == std::string::npos ? body : body.substr(0, at);
+    std::string id;
+    for (char c : base) {
+        const auto u = static_cast<unsigned char>(c);
+        if (std::isalnum(u) || c == '_' || c == '~' || c == '$') {
+            id += c;
+        } else {
+            break;
+        }
+    }
+    return id;
+}
+
+std::string PdbFile::canonType(uint32_t ti, int depth) const {
+    if (ti == 0) return "void";
+    if (depth > 16) return {};
+    if (typeIndexBegin_ != 0 && ti >= typeIndexBegin_) {
+        const PdbType* t = typeByIndex(ti);
+        if (!t) return {};
+        switch (t->kind) {
+        case PdbTypeKind::Void:
+            return "void";
+        case PdbTypeKind::Simple:
+            return canonSimple(ti);
+        case PdbTypeKind::Pointer:
+            return canonPtr(canonType(t->referent, depth + 1));
+        case PdbTypeKind::Modifier:
+            return canonType(t->referent, depth + 1);
+        case PdbTypeKind::Array:
+            // Array parameters decay to pointers (same as DWARF).
+            return canonPtr(canonType(t->referent, depth + 1));
+        case PdbTypeKind::Struct:
+        case PdbTypeKind::Union:
+        case PdbTypeKind::Enum:
+            // The canonical vocabulary has no aggregate names; an
+            // aggregate viewed through the emitter degrades to int32_t
+            // element access — identical policy to DWARF resolveType().
+            return "int32_t";
+        default:
+            return {};  // functions, arglists, field/method lists, etc.
+        }
+    }
+    return canonSimple(ti);
+}
+
+std::optional<PdbSignature> PdbFile::signatureOf(const PdbSymbol& sym) const {
+    if (sym.typeIndex == 0) return std::nullopt;
+    const PdbType* t = typeByIndex(sym.typeIndex);
+    if (!t || (t->kind != PdbTypeKind::Function &&
+               t->kind != PdbTypeKind::MemberFunction)) {
+        return std::nullopt;
+    }
+    PdbSignature sig;
+    const std::string ret = canonType(t->returnType);
+    if (ret == "void") {
+        sig.returnsVoid = true;
+    } else if (!ret.empty()) {
+        sig.hasRetType = true;
+        sig.retType = ret;
+    }
+    // params are complete only when the declared count matches the
+    // resolved arglist AND every parameter type spells canonically.
+    sig.paramsComplete = (t->paramCount == t->params.size());
+    if (sig.paramsComplete) {
+        for (uint32_t pti : t->params) {
+            const std::string pt = canonType(pti);
+            if (pt.empty()) {
+                sig.paramsComplete = false;
+                sig.params.clear();
+                break;
+            }
+            sig.params.push_back(pt);
+        }
+    }
+    return sig;
+}
+
+void PdbFile::collectImageFunctions(
+    uint64_t imageBase,
+    std::unordered_map<uint64_t, std::string>& names,
+    std::unordered_map<uint64_t, PdbSignature>& sigs) const {
+    const auto vaOf = [&](const PdbSymbol& s) -> std::optional<uint64_t> {
+        const std::optional<uint64_t> rva = rvaOf(s.section, s.offset);
+        if (!rva) return std::nullopt;
+        return imageBase + *rva;
+    };
+    const auto visit = [&](const PdbSymbol& s, bool isProc) {
+        const std::optional<uint64_t> va = vaOf(s);
+        if (!va) return;
+        const std::string ident = identName(s.name);
+        if (!ident.empty()) names.try_emplace(*va, ident);
+        if (isProc && sigs.find(*va) == sigs.end()) {
+            if (std::optional<PdbSignature> sig = signatureOf(s)) {
+                sigs.emplace(*va, std::move(*sig));
+            }
+        }
+    };
+    // Procedures first: they carry the authoritative function names and
+    // signatures; publics only fill VAs the procedure stream missed.
+    for (const PdbSymbol& s : functions_) visit(s, true);
+    for (const PdbSymbol& s : publics_) visit(s, false);
+}
+
+Result<PdbFile> loadPdbForPe(const std::string& pePath,
+                             const PdbPeHint& hint,
+                             const std::vector<PdbSection>& peSections) {
+    std::vector<std::string> cands;
+    const std::string peDir = dirNameOf(pePath);
+    const std::string embeddedBase = baseNameOf(hint.pdbPath);
+    const std::string peBase = baseNameOf(pePath);
+    const std::string guess = stemOf(peBase) + ".pdb";
+    const std::string preferred = embeddedBase.empty() ? guess : embeddedBase;
+
+    if (!hint.pdbPath.empty()) {
+        pushCandidate(cands, hint.pdbPath);  // as recorded (abs or rel)
+        if (!embeddedBase.empty() && embeddedBase != hint.pdbPath) {
+            pushCandidate(cands, joinPath(peDir, embeddedBase));
+        }
+    }
+    pushCandidate(cands, joinPath(peDir, guess));
+    for (const char* var : {"_NT_SYMBOL_PATH", "_NT_ALT_SYMBOL_PATH"}) {
+        for (const std::string& dir : symbolPathDirs(var)) {
+            pushCandidate(cands, joinPath(dir, preferred));
+            if (preferred != guess) {
+                pushCandidate(cands, joinPath(dir, guess));
+            }
+        }
+    }
+
+    // Parse existing candidates; a GUID+age match with the RSDS hint
+    // wins immediately, otherwise keep the first parseable PDB.
+    constexpr int kMaxParseAttempts = 16;
+    int attempts = 0;
+    std::optional<PdbFile> fallback;
+    for (const std::string& path : cands) {
+        if (attempts >= kMaxParseAttempts) break;
+        if (!fileExists(path)) continue;
+        ++attempts;
+        auto res = PdbFile::load(path);
+        if (!res) continue;
+        PdbFile f = std::move(res.value);
+        if (!hint.guid.empty() && f.info().guid == hint.guid &&
+            f.info().age == hint.age) {
+            if (!peSections.empty()) f.setPeSections(peSections);
+            return Result<PdbFile>::success(std::move(f));
+        }
+        if (!fallback) fallback = std::move(f);
+    }
+    if (fallback) {
+        if (!peSections.empty()) fallback->setPeSections(peSections);
+        return Result<PdbFile>::success(std::move(*fallback));
+    }
+    return Result<PdbFile>::failure("no PDB found for '" + pePath + "'");
 }
 
 }  // namespace dc

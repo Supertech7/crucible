@@ -150,6 +150,7 @@ add_executable(riscv-decomp
     src/cli/imagepipe.cpp
     src/cli/reproj.cpp
     src/cli/dbemit.cpp
+    src/cli/pdbpipe.cpp
 )
 # dc_x86 is linked so --image can decompile x86-64 BinaryImages and
 # dc_arm for AArch64 Mach-O/PE images: each backend self-registers with

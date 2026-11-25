@@ -203,6 +203,16 @@ public:
     std::vector<Addr> entryPoints;
     std::vector<RelocEntry> relocations;
 
+    // PE CodeView (IMAGE_DEBUG_TYPE_CODEVIEW/RSDS, data directory 6)
+    // reference populated by loadPe: the PDB path recorded at link
+    // time (may be a build-machine absolute path that does not exist
+    // locally) plus the GUID+age identifying the expected PDB contents.
+    // pdbPath empty means the PE carries no RSDS record. GUID uses the
+    // same 36-char text form as dc::PdbFile::info().guid.
+    std::string pdbPath;
+    std::string pdbGuid;
+    uint32_t pdbAge = 0;
+
     // ---- scalar properties ----
     void setArch(ArchId id) { arch_ = id; }
     ArchId arch() const { return arch_; }
@@ -370,12 +380,13 @@ public:
     // imports as "dll.func" External symbols, export directory ->
     // exports/symbols, base relocations -> relocations (recorded, NOT
     // applied — bytes stay at the preferred ImageBase),
-    // AddressOfEntryPoint -> entryPoints. arch() maps the COFF machine
+    // AddressOfEntryPoint -> entryPoints, CodeView RSDS (dir 6) ->
+    // pdbPath/pdbGuid/pdbAge. arch() maps the COFF machine
     // (i386->X86, x64->X64, ARM->ARM, ARM64->AARCH64; unknown machines
     // keep the RV32 default — ArchId has no "unknown"). PE images are
     // metadata for the db/disasm layers; the x86/x64 backend is Phase 2.
     // Deferred: delay-imports, TLS, pdata/load-config, Rich header,
-    // CodeView PDB GUID, ARM64EC, reloc application.
+    // ARM64EC, reloc application.
     static Result<BinaryImage> loadPe(const std::string& path);
 
     // ---- Mach-O loader (Phase 1, Workstream 1) ----
