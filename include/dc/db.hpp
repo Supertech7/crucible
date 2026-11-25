@@ -175,6 +175,12 @@ struct RelocRow {
     uint32_t ord = 0;
 };
 
+// Row count for one database table (see ReprojDb::tableCounts).
+struct DbTableCount {
+    std::string table;
+    uint64_t rows = 0;
+};
+
 // Current on-disk schema version. open() refuses databases stamped with a
 // newer version (forward-compat error, never silent corruption).
 inline constexpr uint32_t kReprojSchemaVersion = 1;
@@ -317,6 +323,11 @@ public:
     // externalRenames have no address key in this schema and are dropped;
     // scalar object typing is re-derived, not stored.
     Result<void> importProject(const ProjectData& project);
+
+    // Row counts for every table in the database (sorted by table name,
+    // sqlite internal tables excluded). Read-only; backs --reproj-info
+    // and the --reproj build summary.
+    Result<std::vector<DbTableCount>> tableCounts();
 
 private:
     sqlite3* db_ = nullptr;

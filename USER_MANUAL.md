@@ -125,6 +125,20 @@ The interpreter covers the full integer/bitmanip/atomic/CSR/FP decode space.
 Project files are versioned (currently v4); older versions load read-only
 compatible. `--load` warns when the ELF fingerprint differs.
 
+### .reproj project database
+
+| Flag | Description |
+|---|---|
+| `--reproj FILE` | Build/refresh a `.reproj` SQLite project database for the input image: imports segments/symbols, runs auto-analysis (functions, items, xrefs), and prints per-table row counts. Idempotent — an existing database whose image `sha256` matches is left untouched; a fingerprint mismatch is a hard error (it will not overwrite analyst work). Works with `--raw`. `--jobs` does not apply (analysis is single-threaded); `--progress` reports analyzer progress. |
+| `--reproj-info FILE` | Print a `.reproj` database's metadata (`image_sha256`, `schema_version`, …) and per-table row counts, then exit. Standalone — no ELF input needed. |
+
+`--reproj` is a build mode: decompile-selection flags (`--func`, `--all`,
+dumps, `--output`, `--save`) are ignored; inventory/query flags
+(`--list`, `--json`, `--search`, `--emulate`, call-graph queries) still
+take precedence. Decompiling *from* the database is not yet wired — the
+lifter still needs the ELF/`--raw` input. Delete the `.reproj` file to
+force a full rebuild.
+
 ### MCP server (agent interface)
 
 | Flag | Description |

@@ -28,6 +28,19 @@ void usage() {
                  "                    metadata (names, signatures, struct layouts)\n"
                  "  --load FILE        apply a --save project file instead of\n"
                  "                    re-deriving DWARF metadata (works without -g)\n"
+                 "  --reproj FILE      build/refresh a .reproj project database\n"
+                 "                    for the input image: imports segments/\n"
+                 "                    symbols, runs auto-analysis (functions,\n"
+                 "                    items, xrefs), then prints row counts.\n"
+                 "                    Idempotent: an existing database whose\n"
+                 "                    image fingerprint matches is left\n"
+                 "                    untouched; a mismatch is an error.\n"
+                 "                    --jobs does not apply (analysis is\n"
+                 "                    single-threaded); --progress reports\n"
+                 "                    analyzer progress on stderr\n"
+                 "  --reproj-info FILE print a .reproj database's metadata and\n"
+                 "                    per-table row counts and exit (no ELF\n"
+                 "                    input needed)\n"
                  "  --type FUNC=SIG    override a function signature (repeatable);\n"
                  "                    SIG is [ret][(p0,p1,...)] e.g. uint32_t(uint32_t,int32_t *)\n"
                  "  --transitive      list reachable callees/callers instead of direct edges\n"
@@ -93,6 +106,8 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     std::optional<std::string> refsTarget;
     std::string savePath;
     std::string loadPath;
+    std::string reprojPath;
+    std::string reprojInfoPath;
     bool mcpMode = false;
 
     bool dumpDisasmFlag = false;
@@ -309,6 +324,38 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
                 std::cerr << "error: --load requires a file path\n";
                 exitCode = 2; return false;
             }
+        } else if (arg == "--reproj") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --reproj requires a file path\n";
+                exitCode = 2; return false;
+            }
+            reprojPath = argv[++i];
+            if (reprojPath.empty()) {
+                std::cerr << "error: --reproj requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg.rfind("--reproj=", 0) == 0) {
+            reprojPath = arg.substr(9);
+            if (reprojPath.empty()) {
+                std::cerr << "error: --reproj requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg == "--reproj-info") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --reproj-info requires a file path\n";
+                exitCode = 2; return false;
+            }
+            reprojInfoPath = argv[++i];
+            if (reprojInfoPath.empty()) {
+                std::cerr << "error: --reproj-info requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg.rfind("--reproj-info=", 0) == 0) {
+            reprojInfoPath = arg.substr(13);
+            if (reprojInfoPath.empty()) {
+                std::cerr << "error: --reproj-info requires a file path\n";
+                exitCode = 2; return false;
+            }
         } else if (arg == "--mcp") {
             mcpMode = true;
         } else if (arg == "--output") {
@@ -402,6 +449,8 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.refsTarget = refsTarget;
     opt.savePath = savePath;
     opt.loadPath = loadPath;
+    opt.reprojPath = reprojPath;
+    opt.reprojInfoPath = reprojInfoPath;
     opt.mcpMode = mcpMode;
     return true;
 }

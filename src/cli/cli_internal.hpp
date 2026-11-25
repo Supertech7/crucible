@@ -198,6 +198,11 @@ struct CliOptions {
     std::optional<std::string> refsTarget;
     std::string savePath;
     std::string loadPath;
+    // --reproj FILE: build/refresh the .reproj project database for the
+    // loaded image (import + auto-analysis; fingerprint-gated reopen).
+    // --reproj-info FILE: standalone .reproj stats dump (no ELF needed).
+    std::string reprojPath;
+    std::string reprojInfoPath;
     bool mcpMode = false;
     unsigned jobs = 0;
     int maxDepth = -1;
@@ -265,6 +270,10 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt, int& exitCode);
 // Context construction, the decompile pipeline, and the MCP session glue
 // (pipeline.cpp).
 int buildContext(const CliOptions& opt, PipelineContext& ctx);
+// .reproj project-database modes (reproj.cpp): runReprojBuild runs inside
+// runPipeline once the ELF context exists; runReprojInfo is standalone.
+int runReprojBuild(const CliOptions& opt, PipelineContext& ctx);
+int runReprojInfo(const std::string& path);
 int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                 const std::chrono::steady_clock::time_point started);
 int runCliParsed(CliOptions& opt, CliSessionCache* cache);

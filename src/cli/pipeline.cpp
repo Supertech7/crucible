@@ -678,6 +678,16 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         return 0;
     }
 
+    // --reproj FILE: build/refresh the .reproj project database for this
+    // image (BinaryImage import + Analyzer pass, fingerprint-gated
+    // idempotent reopen). Standalone mode: it replaces the decompile
+    // phase, so --func/--all/dump/--output/--save flags are ignored.
+    // Inventory/query flags above (--list/--json/--search/--emulate/
+    // call-graph) still take precedence when combined.
+    if (!opt.reprojPath.empty()) {
+        return runReprojBuild(opt, ctx);
+    }
+
     std::vector<const dc::ElfSymbol*> selected;
     // --xrefs/--refs are whole-program queries: without an explicit --func
     // they scan every function rather than listing and exiting.
@@ -1376,6 +1386,12 @@ dc::Result<dc::CliCaptureResult> runCliInProcess(
 // the post-parse body of the old main(); `cache == nullptr` forces a fresh
 // context (plain CLI invocations).
 int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
+    // --reproj-info FILE is a standalone database query: it needs no ELF
+    // input, so it bypasses the positional-path requirement entirely.
+    if (!opt.reprojInfoPath.empty()) {
+        return runReprojInfo(opt.reprojInfoPath);
+    }
+
     if (opt.path.empty()) {
         usage();
         return 2;

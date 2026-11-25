@@ -73,6 +73,7 @@ add_executable(riscv-decomp
     src/cli/heuristics.cpp
     src/cli/output.cpp
     src/cli/pipeline.cpp
+    src/cli/reproj.cpp
 )
 target_link_libraries(riscv-decomp PRIVATE dc)
 
@@ -921,4 +922,5 @@ if(Python3_Interpreter_FOUND)
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/raw_tests.cmake OPTIONAL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/search_tests.cmake OPTIONAL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/project_tests.cmake OPTIONAL)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/tests/reproj_tests.cmake OPTIONAL)
 endif()

@@ -2858,4 +2858,42 @@ Result<void> ReprojDb::importProject(const ProjectData& project) {
     });
 }
 
+Result<std::vector<DbTableCount>> ReprojDb::tableCounts() {
+    if (!db_)
+        return Result<std::vector<DbTableCount>>::failure(
+            "database is not open");
+    std::vector<std::string> tables;
+    {
+        auto st = prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY name");
+        if (!st)
+            return Result<std::vector<DbTableCount>>::failure(st.error);
+        while (true) {
+            auto r = stepRow(st->s, db_);
+            if (!r)
+                return Result<std::vector<DbTableCount>>::failure(r.error);
+            if (!*r) break;
+            tables.push_back(colText(st->s, 0));
+        }
+    }
+    std::vector<DbTableCount> out;
+    out.reserve(tables.size());
+    for (const std::string& t : tables) {
+        // Table names come from sqlite_master (our own schema); quoting
+        // keeps the statement safe regardless.
+        auto st = prepare("SELECT COUNT(*) FROM \"" + t + "\"");
+        if (!st)
+            return Result<std::vector<DbTableCount>>::failure(st.error);
+        auto r = stepRow(st->s, db_);
+        if (!r)
+            return Result<std::vector<DbTableCount>>::failure(r.error);
+        DbTableCount c;
+        c.table = t;
+        c.rows = *r ? static_cast<uint64_t>(colInt(st->s, 0)) : 0;
+        out.push_back(std::move(c));
+    }
+    return Result<std::vector<DbTableCount>>::success(std::move(out));
+}
+
 }  // namespace dc
