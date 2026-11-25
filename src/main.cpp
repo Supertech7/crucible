@@ -61,6 +61,17 @@ void usage() {
                  "  --json            emit a JSON function inventory and exit\n"
                  "  --fid             print a per-function FNV-1a hash and exit\n"
                  "  --raw ADDR        treat input as a flat binary loaded at ADDR\n"
+                 "  --image           treat the input as a generic binary image\n"
+                 "                    (ELF64/RV64, PE, Mach-O, Intel HEX,\n"
+                 "                    S-Record) via the format-agnostic loader\n"
+                 "                    instead of the ELF32-only path; combines\n"
+                 "                    with --raw ADDR. Only RV32/RV64 images have\n"
+                 "                    a decompile backend today — other arches\n"
+                 "                    fail cleanly. Unsupported with --image:\n"
+                 "                    --load/--save/--emulate/--search/--search-in/\n"
+                 "                    --xrefs/--refs/--list-callees/--list-callers/\n"
+                 "                    --path/--dot/--transitive/--db-decompile\n"
+                 "                    (ELF32-only features)\n"
                  "  --xrefs           list data references (objects/strings) per function\n"
                  "  --refs TARGET     list functions referencing TARGET (name or address)\n"
                  "  --list-callees    list callee edges (--func/--all)\n"
@@ -198,6 +209,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     std::vector<std::pair<std::string, std::string>> externalRenames;
     std::vector<std::pair<std::string, std::string>> typeSpecs;
     std::optional<Addr> rawBase;
+    bool imageMode = false;
     bool xrefsOut = false;
     std::optional<std::string> refsTarget;
     std::string savePath;
@@ -293,6 +305,8 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
                 exitCode = 2; return false;
             }
             rawBase = base;
+        } else if (arg == "--image") {
+            imageMode = true;
         } else if (arg == "--xrefs") {
             xrefsOut = true;
         } else if (arg == "--refs") {
@@ -739,6 +753,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.renames = renames;
     opt.typeSpecs = typeSpecs;
     opt.rawBase = rawBase;
+    opt.imageMode = imageMode;
     opt.xrefsOut = xrefsOut;
     opt.refsTarget = refsTarget;
     opt.savePath = savePath;

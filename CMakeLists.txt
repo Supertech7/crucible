@@ -105,6 +105,7 @@ add_executable(riscv-decomp
     src/cli/heuristics.cpp
     src/cli/output.cpp
     src/cli/pipeline.cpp
+    src/cli/imagepipe.cpp
     src/cli/reproj.cpp
     src/cli/dbemit.cpp
 )
@@ -987,6 +988,7 @@ if(Python3_Interpreter_FOUND)
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/search_tests.cmake OPTIONAL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/project_tests.cmake OPTIONAL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/reproj_tests.cmake OPTIONAL)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/tests/image_tests.cmake OPTIONAL)
 endif()
 
 # RV64 end-to-end CFG-build tests: hand-built BinaryImage (arch=RV64)

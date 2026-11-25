@@ -1575,6 +1575,14 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
     opt.maxDepth = maxDepth;
     const auto started = std::chrono::steady_clock::now();
 
+    // --image: generic BinaryImage input (ELF64/PE/Mach-O/firmware/raw)
+    // through ImageProgramView — bypasses the ElfFile-bound
+    // PipelineContext entirely (see imagepipe.cpp for the supported/
+    // unsupported flag matrix).
+    if (opt.imageMode) {
+        return runImagePipeline(opt, started);
+    }
+
     const std::string key = contextKey(opt);
     PipelineContext* ctx = nullptr;
     std::unique_ptr<PipelineContext> owned;

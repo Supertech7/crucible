@@ -494,22 +494,14 @@ int runReprojInfo(const std::string& path) {
     return printTableCounts(db);
 }
 
-int runReprojBuild(const CliOptions& opt, PipelineContext& ctx) {
-    const std::string& path = opt.reprojPath;
-    auto& elf = ctx.elf;
-
-    // Adapt the loaded image once: needed both for the fingerprint check
-    // and (on a fresh/mismatched-free db) for importFromImage.
-    dc::BinaryImage img = dc::BinaryImage::fromElf(*elf);
-    // Retain the source file so a later --reproj-export can rebuild a
-    // patched binary. ELF inputs overlay patches onto the file image;
-    // --raw inputs export as a flat blob at the raw base. Read fresh
-    // (not elf->data_) so ELF32 exports stay pristine — ElfFile applies
-    // relocations in place.
-    img.setSourceFormat(opt.rawBase ? "raw" : "elf32");
-    if (auto bytes = readFileBytes(opt.path)) {
-        img.setSourceBytes(std::move(*bytes));
-    }
+// Shared --reproj core: fingerprint gate -> import (skipped on match) ->
+// Analyzer pass (skipped when functions already exist). `img` must carry
+// its source bytes/format already (ELF path sets them from the file;
+// image path keeps the loader-retained ones). `view` is the
+// ProgramView the Analyzer lifts through — ElfFile for ELF inputs,
+// ImageProgramView for --image inputs.
+int reprojBuildCore(const CliOptions& opt, const dc::BinaryImage& img,
+                    const dc::ProgramView& view, const std::string& path) {
     const std::string sha = img.sha256();
     const uint64_t fp = img.fingerprint();
 
@@ -620,7 +612,7 @@ int runReprojBuild(const CliOptions& opt, PipelineContext& ctx) {
                           << "\n";
             };
         }
-        auto rep = analyzer.analyze(*elf, db, aopt);
+        auto rep = analyzer.analyze(view, db, aopt);
         if (!rep) {
             std::cerr << "error: " << rep.error << "\n";
             return 1;
@@ -643,6 +635,41 @@ int runReprojBuild(const CliOptions& opt, PipelineContext& ctx) {
         }
     }
     return printTableCounts(db);
+}
+
+int runReprojBuild(const CliOptions& opt, PipelineContext& ctx) {
+    const std::string& path = opt.reprojPath;
+    auto& elf = ctx.elf;
+
+    // Adapt the loaded image once: needed both for the fingerprint check
+    // and (on a fresh/mismatched-free db) for importFromImage.
+    dc::BinaryImage img = dc::BinaryImage::fromElf(*elf);
+    // Retain the source file so a later --reproj-export can rebuild a
+    // patched binary. ELF inputs overlay patches onto the file image;
+    // --raw inputs export as a flat blob at the raw base. Read fresh
+    // (not elf->data_) so ELF32 exports stay pristine — ElfFile applies
+    // relocations in place.
+    img.setSourceFormat(opt.rawBase ? "raw" : "elf32");
+    if (auto bytes = readFileBytes(opt.path)) {
+        img.setSourceBytes(std::move(*bytes));
+    }
+    return reprojBuildCore(opt, img, *elf, path);
+}
+
+int runReprojBuildImage(const CliOptions& opt, dc::BinaryImage& img,
+                        const dc::ProgramView& view) {
+    // Loaders already retain source bytes + a format tag (elf64/pe/macho/
+    // ihex/srec/raw); top up best-effort for hand-built/older images so
+    // --reproj-export still has something to overlay.
+    if (img.sourceBytes().empty()) {
+        if (auto bytes = readFileBytes(opt.path)) {
+            img.setSourceBytes(std::move(*bytes));
+        }
+    }
+    if (img.sourceFormat().empty() && opt.rawBase) {
+        img.setSourceFormat("raw");
+    }
+    return reprojBuildCore(opt, img, view, opt.reprojPath);
 }
 
 }  // namespace clidetail

@@ -41,6 +41,7 @@
 #include <vector>
 
 namespace dc {
+class BinaryImage;  // fwd: image.hpp (runImagePipeline/runReprojBuildImage args)
 class ReprojDb;  // fwd: db.hpp (fns below only name the type)
 namespace clidetail {
 
@@ -258,6 +259,10 @@ struct CliOptions {
     std::vector<std::pair<std::string, std::string>> renames;
     std::vector<std::pair<std::string, std::string>> typeSpecs;
     std::optional<Addr> rawBase;
+    // --image: treat the positional input as a generic binary image
+    // (ELF64/PE/Mach-O/IHex/SRec via BinaryImage) decompiled through
+    // ImageProgramView instead of the ELF32-only ElfFile pipeline.
+    bool imageMode = false;
     bool xrefsOut = false;
     std::optional<std::string> refsTarget;
     std::string savePath;
@@ -382,6 +387,16 @@ Result<void> mergeDbOverrides(ReprojDb& db, PipelineContext& ctx,
 // retype blobs (dbemit.cpp): `void` | TYPE | TYPE(p0,p1,...) | void(...).
 bool parseSigOverride(const std::string& spec, SigOverride& out,
                       std::string& error);
+// --image mode (imagepipe.cpp): standalone ProgramView pipeline for
+// non-ELF32 images. Bypasses PipelineContext entirely — ELF32-bound
+// features (DWARF, --load/--save, --emulate, --search, call-graph
+// queries, --db-decompile) are rejected up front.
+int runImagePipeline(const CliOptions& opt,
+                     const std::chrono::steady_clock::time_point started);
+// .reproj build for an already-loaded BinaryImage + ProgramView pair
+// (reproj.cpp); shares runReprojBuild's fingerprint-gated core.
+int runReprojBuildImage(const CliOptions& opt, BinaryImage& img,
+                        const ProgramView& view);
 int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                 const std::chrono::steady_clock::time_point started);
 int runCliParsed(CliOptions& opt, CliSessionCache* cache);

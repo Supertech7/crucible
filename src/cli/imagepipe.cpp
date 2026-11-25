@@ -1,0 +1,681 @@
+// --image pipeline: decompile any BinaryImage-loadable input (ELF64/RV64
+// first; PE/Mach-O/IHex/SRec/raw once a backend exists for their arch)
+// through ImageProgramView, bypassing the ELF32-bound PipelineContext.
+//
+// This is a deliberately slim sibling of runPipeline (pipeline.cpp):
+// it reuses the same view-based passes (buildFunction,
+// resolveIndirectCallTargets, prepareCalls, simplifyFunction,
+// foldConstDataLoads, recoverFrame, foldConstCalls, foldPow2DivRem,
+// foldGuardedElseReturn) and emitProgram, but skips every feature that
+// is hard-wired to ElfFile:
+//
+//   * DWARF / PDB metadata (parseDwarf is ELF32-only; --load/--save
+//     project files are fingerprint-bound to the ELF pipeline) —
+//     rejected at entry.
+//   * --emulate (the RV32 interpreter consumes ElfFile), --search and
+//     the call-graph queries (--list-callees/--list-callers/--path/--dot/
+//     --transitive — buildCallGraph/describeDataRef/runSearch take
+//     ElfFile&), --xrefs/--refs, --db-decompile (db renames apply through
+//     ElfFile::renameSymbolAt) — all rejected at entry.
+//
+// Supported: --func/--all/--with-callees/--depth/--jobs/--progress/
+// --stats/--output/--no-structure/--dump-ir/--dump-cfg/--dump-disasm,
+// --list/--list-objects/--list-strings/--json/--fid, --rename, --type,
+// --reproj (Analyzer already consumes ProgramView), and --raw ADDR
+// (flat image via BinaryImage::loadRawImage).
+//
+// Known fidelity gaps vs the ELF32 path (inherited from
+// ImageProgramView): no PLT-stub model (pltExternAt -> nullptr), no
+// discovered-symbol registration on the view (with-callees expansion
+// consults the local discovery list instead), and no heuristic
+// main/sys_* naming (applyMainDetection/applyHeuristicNames are
+// ElfFile-bound).
+
+#include "cli_internal.hpp"
+
+#include "dc/image.hpp"
+
+#include <atomic>
+#include <fstream>
+#include <thread>
+
+namespace dc {
+namespace clidetail {
+namespace {
+
+// ---------------------------------------------------------------------------
+// --image entry: reject ELF32-only flags before doing any work.
+// ---------------------------------------------------------------------------
+int rejectUnsupportedImageFlags(const CliOptions& opt) {
+    const auto bad = [](const char* flag, const char* why) {
+        std::cerr << "error: --image does not support " << flag << " (" << why
+                  << ")\n";
+        return 2;
+    };
+    if (!opt.loadPath.empty())
+        return bad("--load", "project files are bound to the ELF32 pipeline");
+    if (!opt.savePath.empty())
+        return bad("--save", "project files are bound to the ELF32 pipeline");
+    if (!opt.emulateWanted.empty())
+        return bad("--emulate", "the interpreter consumes ElfFile (RV32 ELF)");
+    if (opt.searchPattern)
+        return bad("--search", "runSearch consumes ElfFile");
+    if (opt.searchSection)
+        return bad("--search-in", "runSearch consumes ElfFile");
+    if (opt.xrefsOut || opt.refsTarget)
+        return bad("--xrefs/--refs", "data-ref queries consume ElfFile");
+    if (opt.listCallees || opt.listCallers || opt.pathQuery || opt.dotOut ||
+        opt.transitive)
+        return bad("--list-callees/--list-callers/--path/--dot/--transitive",
+                   "the call graph consumes ElfFile");
+    if (!opt.dbDecompilePath.empty())
+        return bad("--db-decompile", "db renames apply through ElfFile");
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// --rename over image records. ImageProgramView snapshots image.symbols/
+// imports into Elf* records at construction, so renames must mutate the
+// BinaryImage BEFORE the view is built. Stripped images have no image
+// symbols: renames that match nothing there are deferred and applied to
+// the discoverFunctions() result afterwards (same precedence as the ELF
+// path — symbol tables first, discovered copies second).
+// ---------------------------------------------------------------------------
+struct ImageRenameHit {
+    bool external = false;  // imports have no address; identity is name
+    Addr value = 0;
+    std::string name;
+};
+
+std::vector<ImageRenameHit> collectImageRenameHits(
+    const BinaryImage& img, const std::string& oldName, bool byAddr,
+    Addr addr) {
+    std::vector<ImageRenameHit> hits;
+    const auto scan = [&](const std::vector<ImageSymbol>& syms) {
+        for (const auto& s : syms) {
+            const bool match = byAddr ? s.value == addr : s.name == oldName;
+            if (!match) continue;
+            hits.push_back(
+                {s.kind == SymbolKind::External, s.value, s.name});
+        }
+    };
+    scan(img.symbols);
+    scan(img.imports);
+    // imports appear in both img.imports and img.symbols on some loaders;
+    // dedup like the ELF path: externals by name, defined by value+name.
+    std::unordered_set<std::string> seen;
+    hits.erase(std::remove_if(hits.begin(), hits.end(),
+                              [&](const ImageRenameHit& h) {
+                                  const std::string key =
+                                      h.external ? "x:" + h.name
+                                                 : "s:" +
+                                                       std::to_string(h.value) +
+                                                       ":" + h.name;
+                                  return !seen.insert(key).second;
+                              }),
+               hits.end());
+    return hits;
+}
+
+// Every name currently taken by an image symbol/import (raw + sanitized),
+// excluding records the pending rename will touch.
+std::unordered_set<std::string> imageTakenNames(
+    const BinaryImage& img, const std::string& oldName, bool byAddr,
+    Addr addr) {
+    std::unordered_set<std::string> taken;
+    const auto add = [&](const std::vector<ImageSymbol>& syms) {
+        for (const auto& s : syms) {
+            const bool renamedAway =
+                byAddr ? s.value == addr : s.name == oldName;
+            if (renamedAway) continue;
+            taken.insert(s.name);
+            taken.insert(sanitizeName(s.name));
+        }
+    };
+    add(img.symbols);
+    add(img.imports);
+    return taken;
+}
+
+// Validates NEW against the hit set + taken names; applies the rename to
+// img.symbols/img.imports. Returns a process exit code (0 = ok).
+int applyImageRename(BinaryImage& img, const std::string& oldName,
+                     const std::string& newName,
+                     const std::vector<ImageRenameHit>& hits, bool byAddr,
+                     Addr addr) {
+    if (hits.empty()) {
+        std::cerr << "error: --rename: no symbol matches '" << oldName << "'\n";
+        return 1;
+    }
+    if (hits.size() > 1) {
+        std::cerr << "error: --rename: '" << oldName << "' matches multiple "
+                     "symbols; rename them by address instead\n";
+        return 2;
+    }
+    const std::string sanitized = sanitizeName(newName);
+    if (isGeneratedSymbolName(newName) || isGeneratedSymbolName(sanitized)) {
+        std::cerr << "error: --rename: target name '" << newName
+                  << "' collides with generated names\n";
+        return 2;
+    }
+    const auto taken = imageTakenNames(img, oldName, byAddr, addr);
+    if (taken.count(newName) || taken.count(sanitized)) {
+        std::cerr << "error: --rename: target name '" << newName
+                  << "' is already used by another symbol\n";
+        return 2;
+    }
+    const auto apply = [&](std::vector<ImageSymbol>& syms) {
+        for (auto& s : syms) {
+            const bool match =
+                byAddr ? s.value == addr : s.name == oldName;
+            if (match) s.name = newName;
+        }
+    };
+    apply(img.symbols);
+    apply(img.imports);
+    return 0;
+}
+
+// Deferred phase: renames that matched no image symbol are resolved
+// against the discoverFunctions() result (stripped images). Mirrors the
+// name-then-address precedence of the image-table pass.
+int applyDiscoveredRename(
+    const std::vector<std::pair<std::string, std::string>>& deferred,
+    std::vector<ElfSymbol>& discovered, const BinaryImage& img) {
+    for (const auto& [oldName, newName] : deferred) {
+        Addr addr = 0;
+        const bool oldIsAddr = parseAddress(oldName, addr);
+        std::vector<ImageRenameHit> hits;
+        for (const auto& s : discovered) {
+            if (s.name == oldName)
+                hits.push_back({false, s.value, s.name});
+        }
+        const bool byAddr = hits.empty() && oldIsAddr;
+        if (byAddr) {
+            for (const auto& s : discovered) {
+                if (s.value == addr) hits.push_back({false, s.value, s.name});
+            }
+        }
+        if (hits.empty()) {
+            std::cerr << "error: --rename: no symbol matches '" << oldName
+                      << "'\n";
+            return 1;
+        }
+        // Distinct (value,name) pairs only — same dedup as the image pass.
+        std::unordered_set<std::string> seen;
+        hits.erase(std::remove_if(hits.begin(), hits.end(),
+                                  [&](const ImageRenameHit& h) {
+                                      return !seen.insert(
+                                          "s:" + std::to_string(h.value) +
+                                          ":" + h.name)
+                                          .second;
+                                  }),
+                   hits.end());
+        const std::string sanitized = sanitizeName(newName);
+        if (isGeneratedSymbolName(newName) ||
+            isGeneratedSymbolName(sanitized)) {
+            std::cerr << "error: --rename: target name '" << newName
+                      << "' collides with generated names\n";
+            return 2;
+        }
+        // Taken names: image tables plus discovered entries the rename
+        // will not touch.
+        std::unordered_set<std::string> taken =
+            imageTakenNames(img, oldName, byAddr, addr);
+        for (const auto& s : discovered) {
+            const bool renamedAway = byAddr ? s.value == addr
+                                            : s.name == oldName;
+            if (renamedAway) continue;
+            taken.insert(s.name);
+            taken.insert(sanitizeName(s.name));
+        }
+        if (taken.count(newName) || taken.count(sanitized)) {
+            std::cerr << "error: --rename: target name '" << newName
+                      << "' is already used by another symbol\n";
+            return 2;
+        }
+        for (auto& s : discovered) {
+            const bool match = byAddr ? s.value == addr : s.name == oldName;
+            if (match) s.name = newName;
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Symbol resolution shared by --func selection and --type: name, numeric
+// address (exact or containing function), or unique substring — the same
+// precedence runPipeline's selection block uses.
+// ---------------------------------------------------------------------------
+const ElfSymbol* imageFunctionAt(const ProgramView& view,
+                                 const std::vector<ElfSymbol>& discovered,
+                                 Addr addr) {
+    if (const ElfSymbol* s = view.functionAt(addr)) return s;
+    for (const auto& s : discovered) {
+        if (s.value == addr) return &s;
+        if (s.size != 0 && addr > s.value && addr - s.value < s.size)
+            return &s;
+    }
+    return nullptr;
+}
+
+// Returns the selected function, or nullptr with `code` set (2 = usage,
+// 1 = not found; ambiguous matches print the candidate list).
+const ElfSymbol* resolveImageFunction(
+    const ProgramView& view, const std::vector<const ElfSymbol*>& functions,
+    const std::vector<ElfSymbol>& discovered, const std::string& wanted,
+    int& code) {
+    code = 0;
+    for (const auto* sym : functions) {
+        if (sym->name == wanted) return sym;
+    }
+    Addr address = 0;
+    if (parseAddress(wanted, address)) {
+        for (const auto* sym : functions) {
+            if (sym->value == address) return sym;
+        }
+        // Containment hit: imageFunctionAt returns a pointer into either
+        // view.functions_ or `discovered` — both already back `functions`.
+        return imageFunctionAt(view, discovered, address);
+    }
+    std::vector<const ElfSymbol*> matches;
+    for (const auto* sym : functions) {
+        if (sym->name.find(wanted) != std::string::npos) matches.push_back(sym);
+    }
+    if (matches.size() == 1) return matches.front();
+    if (matches.size() > 1) {
+        std::cerr << "error: ambiguous function name '" << wanted << "':\n";
+        printList(matches);
+        code = 2;
+        return nullptr;
+    }
+    std::cerr << "error: no function matches '" << wanted << "'\n";
+    code = 1;
+    return nullptr;
+}
+
+}  // namespace
+
+int runImagePipeline(const CliOptions& opt,
+                     const std::chrono::steady_clock::time_point started) {
+    if (const int rc = rejectUnsupportedImageFlags(opt); rc != 0) return rc;
+
+    // ---- load: generic image dispatcher (ELF32 included — --image on an
+    // ELF32 file goes through fromElf + ImageProgramView, which is a
+    // supported reduced-feature path) ----
+    Result<BinaryImage> imgRes;
+    if (opt.rawBase) {
+        RawImageOptions rawOpts;
+        rawOpts.base = *opt.rawBase;
+        imgRes = BinaryImage::loadRawImage(opt.path, rawOpts);
+    } else {
+        imgRes = BinaryImage::load(opt.path);
+    }
+    if (!imgRes) {
+        std::cerr << "error: " << imgRes.error << "\n";
+        return 1;
+    }
+    BinaryImage img = std::move(imgRes.value);
+
+    // ---- arch gate: ArchInfo descriptor (RV32/RV64 today). A missing
+    // descriptor means no backend either — fail before doing work. ----
+    const ArchInfo* archPtr = archById(img.arch());
+    if (!archPtr) {
+        std::cerr << "error: --image: unsupported architecture (arch id "
+                  << static_cast<int>(img.arch()) << ") in '" << opt.path
+                  << "'\n";
+        return 1;
+    }
+    const ArchInfo& arch = *archPtr;
+
+    // ---- --rename phase A: image symbol/import tables (pre-view, so the
+    // names flow into ImageProgramView's converted records). ----
+    std::vector<std::pair<std::string, std::string>> deferredRenames;
+    for (const auto& [oldName, newName] : opt.renames) {
+        Addr renameAddr = 0;
+        const bool oldIsAddr = parseAddress(oldName, renameAddr);
+        auto hits = collectImageRenameHits(img, oldName, false, 0);
+        const bool byAddr = hits.empty() && oldIsAddr;
+        if (byAddr) hits = collectImageRenameHits(img, oldName, true, renameAddr);
+        if (hits.empty()) {
+            deferredRenames.emplace_back(oldName, newName);
+            continue;
+        }
+        if (const int rc =
+                applyImageRename(img, oldName, newName, hits, byAddr,
+                                 renameAddr);
+            rc != 0)
+            return rc;
+    }
+
+    ImageProgramView view(img);
+
+    // ---- function list: defined symbols, else traversal discovery,
+    // else the bare entry point (same fallback chain as buildContext). ----
+    std::vector<const ElfSymbol*> functions;
+    {
+        auto ptrs = view.functions();
+        functions = std::move(ptrs);
+    }
+    std::vector<ElfSymbol> discovered;  // storage for stripped images
+    ElfSymbol fallback;
+    if (functions.empty()) {
+        if (auto disc = discoverFunctions(view); disc) {
+            discovered = std::move(disc.value);
+        }
+        for (const auto& sym : discovered) functions.push_back(&sym);
+        if (functions.empty()) {
+            fallback.name = "entry";
+            fallback.value = view.entry();
+            fallback.size = 0;
+            functions.push_back(&fallback);
+        }
+        // ---- --rename phase B: discovered-only renames ----
+        if (!deferredRenames.empty()) {
+            const int rc =
+                applyDiscoveredRename(deferredRenames, discovered, img);
+            if (rc != 0) return rc;
+        }
+    } else if (!deferredRenames.empty()) {
+        // Symbolized image: every rename must have matched the image
+        // tables; leftovers have nothing left to hit.
+        const std::string& oldName = deferredRenames.front().first;
+        std::cerr << "error: --rename: no symbol matches '" << oldName
+                  << "'\n";
+        return 1;
+    }
+
+    // ---- inventory flags (same precedence as runPipeline) ----
+    if (opt.list) {
+        printList(functions);
+        return 0;
+    }
+    if (opt.jsonOut) {
+        std::cout << "{\n  \"entry\": \"0x" << std::hex << std::setw(8)
+                  << std::setfill('0') << view.entry() << std::dec
+                  << std::setfill(' ') << "\",\n  \"functions\": [\n";
+        for (size_t i = 0; i < functions.size(); ++i) {
+            const ElfSymbol* sym = functions[i];
+            std::cout << "    {\"name\": \"" << jsonEscape(sym->name)
+                      << "\", \"addr\": \"0x" << std::hex << std::setw(8)
+                      << std::setfill('0') << sym->value << std::dec
+                      << std::setfill(' ') << "\", \"size\": " << sym->size
+                      << "}" << (i + 1 < functions.size() ? "," : "")
+                      << "\n";
+        }
+        std::cout << "  ]\n}\n";
+        return 0;
+    }
+    if (opt.fidOut) {
+        for (const ElfSymbol* sym : functions) {
+            uint64_t h = 14695981039346656037ull;
+            if (auto bytes = view.view(sym->value, sym->size); bytes) {
+                for (const uint8_t b : *bytes) {
+                    h ^= b;
+                    h *= 1099511628211ull;
+                }
+            }
+            std::cout << sym->name << " @ 0x" << std::hex << sym->value
+                      << std::dec << " (" << sym->size << " bytes) fid=0x"
+                      << std::hex << std::setw(16) << std::setfill('0') << h
+                      << std::dec << std::setfill(' ') << "\n";
+        }
+        return 0;
+    }
+    if (opt.listObjects) {
+        std::vector<const ElfSymbol*> objects;
+        for (const auto& sym : view.objects()) objects.push_back(&sym);
+        printList(objects);
+        return 0;
+    }
+    if (opt.listStrings) {
+        for (const auto& str : view.strings()) {
+            std::cout << "0x" << std::hex << str.addr << std::dec << "  \"";
+            for (const char ch : str.text) {
+                switch (ch) {
+                    case '\n': std::cout << "\\n"; break;
+                    case '\t': std::cout << "\\t"; break;
+                    case '\r': std::cout << "\\r"; break;
+                    case '"': std::cout << "\\\""; break;
+                    case '\\': std::cout << "\\\\"; break;
+                    default: std::cout << ch; break;
+                }
+            }
+            std::cout << "\"\n";
+        }
+        return 0;
+    }
+
+    // ---- --reproj FILE: Analyzer consumes ProgramView directly; the
+    // already-loaded BinaryImage supplies import + fingerprinting. ----
+    if (!opt.reprojPath.empty()) {
+        return runReprojBuildImage(opt, img, view);
+    }
+
+    // ---- --type FUNC=SIG overrides (keyed by function address, same as
+    // the ELF path) ----
+    dc::TypeOverrides typeOverrides;
+    for (const auto& [funcName, sigSpec] : opt.typeSpecs) {
+        Addr addr = 0;
+        int code = 0;
+        const ElfSymbol* sym = nullptr;
+        if (parseAddress(funcName, addr)) {
+            if (const ElfSymbol* containing =
+                    imageFunctionAt(view, discovered, addr)) {
+                addr = containing->value;
+            } else {
+                std::cerr << "error: --type: no function at " << funcName
+                          << "\n";
+                return 1;
+            }
+        } else {
+            sym = resolveImageFunction(view, functions, discovered, funcName,
+                                       code);
+            if (!sym) return code;
+            addr = sym->value;
+        }
+        dc::SigOverride override;
+        std::string sigError;
+        if (!parseSigOverride(sigSpec, override, sigError)) {
+            std::cerr << "error: --type " << funcName << ": " << sigError
+                      << "\n";
+            return 2;
+        }
+        typeOverrides[addr] = override;
+    }
+
+    // ---- function selection (--func/--all; single-function images
+    // default to that function, else list + hint — same as runPipeline) ----
+    const bool all = opt.all;
+    const bool withCallees = opt.withCallees;
+    const bool dumpIr = opt.dumpIr;
+    const bool dumpCfg = opt.dumpCfg;
+    const bool dumpDisasmFlag = opt.dumpDisasmFlag;
+    const bool structure = opt.structure;
+    const bool stats = opt.stats;
+    const bool progress = opt.progress;
+    const std::string& outputPath = opt.outputPath;
+    const unsigned jobs = opt.jobs;
+    const int maxDepth = opt.maxDepth;
+    const std::string& wanted = opt.wanted;
+
+    std::vector<const ElfSymbol*> selected;
+    if (all) {
+        selected = functions;
+    } else if (!wanted.empty()) {
+        int code = 0;
+        const ElfSymbol* sym = resolveImageFunction(
+            view, functions, discovered, wanted, code);
+        if (!sym) return code;
+        selected = {sym};
+    } else if (functions.size() == 1) {
+        selected = functions;
+    } else {
+        printList(functions);
+        std::cerr << "\n" << functions.size()
+                  << " functions found; use --func NAME or --all to "
+                     "decompile.\n";
+        return 0;
+    }
+
+    // ---- recursive export queue (same shape as runPipeline) ----
+    std::vector<QueueEntry> queue;
+    queue.reserve(selected.size());
+    for (const ElfSymbol* sym : selected) queue.push_back({sym, 0});
+    std::unordered_set<Addr> enqueued;
+    for (const QueueEntry& entry : queue) enqueued.insert(entry.sym->value);
+
+    std::vector<Function> built;
+    int failures = 0;
+    // Pre-fold object access widths for emitProgram's object typing
+    // (foldConstDataLoads erases the load addresses it consumes).
+    dc::ObjectAccessWidths preFoldAccesses;
+
+    // Per-function build pipeline — identical pass order to runPipeline's
+    // buildOne, with the view standing in for the ElfFile (both are
+    // ProgramView).
+    const auto buildOne = [&](const ElfSymbol* sym) -> BuiltFunction {
+        BuiltFunction out;
+        auto fn = dc::buildFunction(view, *sym);
+        if (!fn) {
+            out.error = fn.error;
+            return out;
+        }
+        dc::resolveIndirectCallTargets(*fn, view, nullptr, arch);
+        dc::prepareCalls(*fn, view, arch);
+        dc::simplifyFunction(*fn, arch);
+        dc::ObjectAccessWidths ownAccesses;
+        dc::foldConstDataLoads(*fn, view, &ownAccesses, arch);
+        dc::recoverFrame(*fn, arch);
+        out.objAccesses = std::move(ownAccesses);
+        out.fn = std::move(*fn);
+        return out;
+    };
+
+    const bool parallelBuild = jobs > 1 && !withCallees && queue.size() > 1;
+    if (parallelBuild) {
+        std::vector<BuiltFunction> results(queue.size());
+        std::atomic<size_t> next{0};
+        std::mutex progressMutex;
+        const unsigned workers = std::min<unsigned>(jobs, queue.size());
+        auto worker = [&]() {
+            for (;;) {
+                const size_t qi = next.fetch_add(1);
+                if (qi >= queue.size()) break;
+                const ElfSymbol* sym = queue[qi].sym;
+                if (progress) {
+                    std::lock_guard<std::mutex> lock(progressMutex);
+                    std::cerr << "progress: [" << (qi + 1) << "] " << sym->name
+                              << " @ " << hexAddr(sym->value) << "\n";
+                }
+                BuiltFunction out = buildOne(sym);
+                out.index = qi;
+                results[qi] = std::move(out);
+            }
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(workers);
+        for (unsigned i = 0; i < workers; ++i) threads.emplace_back(worker);
+        for (auto& thread : threads) thread.join();
+        for (auto& result : results) {
+            for (const auto& [addr, ai] : result.objAccesses) {
+                auto& dst = preFoldAccesses[addr];
+                dst.widths.insert(ai.widths.begin(), ai.widths.end());
+                dst.loadSignExt.insert(ai.loadSignExt.begin(),
+                                       ai.loadSignExt.end());
+            }
+            if (!result.fn) {
+                std::cerr << "error: " << result.error << "\n";
+                ++failures;
+                continue;
+            }
+            Function fn = std::move(*result.fn);
+            if (dumpIr) dumpIR(fn);
+            if (dumpDisasmFlag) dumpDisasm(fn);
+            if (dumpCfg) dumpCFG(fn);
+            built.push_back(std::move(fn));
+        }
+    } else {
+        for (size_t qi = 0; qi < queue.size(); ++qi) {
+            const ElfSymbol* sym = queue[qi].sym;
+            const int depth = queue[qi].depth;
+            if (progress) {
+                std::cerr << "progress: [" << (qi + 1) << "] " << sym->name
+                          << " @ " << hexAddr(sym->value) << "\n";
+            }
+            BuiltFunction bf = buildOne(sym);
+            if (!bf.fn) {
+                std::cerr << "error: " << bf.error << "\n";
+                ++failures;
+                continue;
+            }
+            Function fn = std::move(*bf.fn);
+            for (const auto& [addr, ai] : bf.objAccesses) {
+                auto& dst = preFoldAccesses[addr];
+                dst.widths.insert(ai.widths.begin(), ai.widths.end());
+                dst.loadSignExt.insert(ai.loadSignExt.begin(),
+                                       ai.loadSignExt.end());
+            }
+            if (withCallees) {
+                const int nextDepth = depth + 1;
+                const bool expand = maxDepth < 0 || nextDepth <= maxDepth;
+                if (expand) {
+                    std::vector<Addr> targets;
+                    collectCallTargets(fn, targets);
+                    for (Addr target : targets) {
+                        if (enqueued.count(target)) continue;
+                        // view.functionAt covers defined symbols;
+                        // imageFunctionAt additionally resolves the
+                        // local discovered list (stripped images).
+                        const ElfSymbol* callee =
+                            imageFunctionAt(view, discovered, target);
+                        if (!callee || callee->value != target) continue;
+                        enqueued.insert(target);
+                        queue.push_back({callee, nextDepth});
+                    }
+                }
+            }
+            if (dumpIr) dumpIR(fn);
+            if (dumpDisasmFlag) dumpDisasm(fn);
+            if (dumpCfg) dumpCFG(fn);
+            built.push_back(std::move(fn));
+        }
+    }
+
+    if (built.empty()) return 1;
+    if (!withCallees || all) dc::foldConstCalls(built, arch);
+    for (auto& fn : built) {
+        dc::foldPow2DivRem(fn, arch);
+        dc::foldGuardedElseReturn(fn, arch);
+    }
+
+    const dc::EmitDocument outputDoc = dc::emitProgram(
+        built, view, structure,
+        typeOverrides.empty() ? nullptr : &typeOverrides,
+        nullptr, nullptr, nullptr, nullptr, nullptr,
+        preFoldAccesses.empty() ? nullptr : &preFoldAccesses, arch, nullptr);
+    const std::string& output = outputDoc.text;
+    if (stats) {
+        const double elapsedMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started).count();
+        printStats(built, failures, elapsedMs);
+    }
+    if (outputPath.empty()) {
+        std::cout << output;
+    } else {
+        std::ofstream out(outputPath, std::ios::binary);
+        if (!out) {
+            std::cerr << "error: cannot write '" << outputPath << "'\n";
+            return 1;
+        }
+        out << output;
+        if (!out) {
+            std::cerr << "error: failed to write '" << outputPath << "'\n";
+            return 1;
+        }
+    }
+    return failures == 0 ? 0 : 1;
+}
+
+}  // namespace clidetail
+}  // namespace dc
