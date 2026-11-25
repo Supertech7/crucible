@@ -89,6 +89,14 @@ flowchart TD
 
 ### Target Repository & CMake Library Layout
 
+> **Layout decision (confirmed): hybrid.** Existing Phase-0/1 code stays in
+> `src/` + `include/dc/` (the de-facto `dc_core`/`dc_loader`/`dc_db`/
+> `dc_disasm`/`dc_decompile`/`dc_rpc` equivalents — a full `libs/` rename
+> was judged churn without functional payoff). **New** Phase-2+
+> libraries (arch backends, sleigh bridge, debugger, GUI-adjacent libs)
+> go under `libs/dc_*/` as shown below. `apps/` is adopted when the GUI
+> lands (Phase 4); the CLI stays at repo root.
+
 ```text
 F:\Projects\decompiler\
 ├── CMakeLists.txt
