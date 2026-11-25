@@ -2055,14 +2055,24 @@ private:
         // stay a nested if so those assignments are emitted. Short-circuit
         // `&&`/`||` matches the machine exactly — the second condition (and
         // any loads inside it) evaluates only when the first guard passes.
+        //
+        // Iterated innermost-first to a fixpoint (Ghidra ConditionalJoin):
+        // after folding one guard, the next link's only predecessor is the
+        // guard just consumed, so the single-entry check must accept
+        // predecessors that are `cur` or guards already merged into THIS
+        // condition — `if (a && b && c)` collapses to one flat condition
+        // instead of `if (a && b) { if (c) ... }`. The set is local to this
+        // merge loop: a guardMerged_ block from an unrelated earlier branch
+        // can never legitimize a new candidate here.
         bool merged = false;
+        std::set<int> mergedHere;
         for (;;) {
             const auto guardBlock = [&](int arm) -> const BasicBlock* {
                 if (arm < 0 || arm == cur || consumed_[arm] || stop.count(arm)) return nullptr;
                 const BasicBlock& b = fn_.blocks[arm];
                 if (b.term.kind != TermKind::CondJump || !b.stmts.empty()) return nullptr;
                 for (int p : rpreds_[arm]) {
-                    if (p != cur) return nullptr;
+                    if (p != cur && !mergedHere.count(p)) return nullptr;
                 }
                 return &b;
             };
@@ -2091,6 +2101,7 @@ private:
             if (asAnd) T = nextArm; else F = nextArm;
             consumed_[arm] = true;
             guardMerged_.insert(arm);
+            mergedHere.insert(arm);
             merged = true;
         }
         if (merged) ncond = "!(" + cond + ")";

@@ -8854,6 +8854,106 @@ void testStructurerRedundantElse() {
     CHECK(out.find("} else") == std::string::npos);
 }
 
+void testStructurerCondChain() {
+    // ConditionalJoin fixpoint: `if (a0 > 0 && a1 > 0 && a2 > 0) return 1;
+    // return 0;` is a three-link guard chain — each inner guard's only
+    // predecessor is the guard folded just before it. The merge loop must
+    // accept chain predecessors (not just `cur`) so the whole chain
+    // collapses into ONE flat condition instead of `if (a0 > 0 && a1 > 0)
+    // { if (a2 > 0) ... }`.
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    const auto guard = [&](int id, uint32_t addr, uint32_t reg,
+                           uint32_t tAddr, uint32_t fAddr,
+                           int tId, int fId) {
+        BasicBlock b;
+        b.id = id; b.start = addr; b.end = addr + 4;
+        b.term.kind = TermKind::CondJump;
+        b.term.cond = Expr::makeBin(BinOp::Gt, Expr::makeReg(reg), Expr::makeImm(0));
+        b.term.target = tAddr; b.term.fallthrough = fAddr;
+        b.succ = {tId, fId};
+        return b;
+    };
+    auto b0 = guard(0, 0x1000, rv::A0, 0x1010, 0x1050, 1, 4);
+    auto b1 = guard(1, 0x1010, rv::A1, 0x1020, 0x1050, 2, 4);
+    auto b2 = guard(2, 0x1020, rv::A2, 0x1030, 0x1050, 3, 4);
+    BasicBlock b3;
+    b3.id = 3; b3.start = 0x1030; b3.end = 0x1040;
+    b3.term.kind = TermKind::Return; b3.term.retVal = Expr::makeImm(1);
+    b3.succ = {};
+    BasicBlock b4;
+    b4.id = 4; b4.start = 0x1050; b4.end = 0x1060;
+    b4.term.kind = TermKind::Return; b4.term.retVal = Expr::makeImm(0);
+    b4.succ = {};
+    fn.blocks = {b0, b1, b2, b3, b4};
+
+    const std::string out = emitFunction(fn, emptyElf);
+    // Both && links folded into the single emitted condition (ternary or
+    // if — either way exactly two && operators and no nested guard if).
+    size_t first = out.find("&&");
+    CHECK(first != std::string::npos);
+    CHECK(out.find("&&", first + 1) != std::string::npos);
+    CHECK(out.find("&&", out.find("&&", first + 1) + 1) == std::string::npos);
+    CHECK(out.find("a0 > 0") != std::string::npos);
+    CHECK(out.find("a1 > 0") != std::string::npos);
+    CHECK(out.find("a2 > 0") != std::string::npos);
+}
+
+void testStructurerCondChainOutsidePred() {
+    // Negative control for the chain predecessor relaxation: the second
+    // guard (a2 > 0) is ALSO reachable from an unrelated block b4, so it is
+    // not single-entry through the condition chain and must NOT merge —
+    // exactly one && survives (the a0/a1 link); a2 stays a nested branch.
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    const auto guard = [&](int id, uint32_t addr, uint32_t reg,
+                           uint32_t tAddr, uint32_t fAddr,
+                           int tId, int fId) {
+        BasicBlock b;
+        b.id = id; b.start = addr; b.end = addr + 4;
+        b.term.kind = TermKind::CondJump;
+        b.term.cond = Expr::makeBin(BinOp::Gt, Expr::makeReg(reg), Expr::makeImm(0));
+        b.term.target = tAddr; b.term.fallthrough = fAddr;
+        b.succ = {tId, fId};
+        return b;
+    };
+    // b0: a0 > 0 -> b1 else -> b4; b1: a1 > 0 -> b2 else -> b4 (shared
+    // false side so the first && merge fires); b4 jumps into b2, giving
+    // the a2 guard an outside predecessor.
+    auto b0 = guard(0, 0x1000, rv::A0, 0x1010, 0x1040, 1, 3);
+    auto b1 = guard(1, 0x1010, rv::A1, 0x1020, 0x1040, 2, 3);
+    auto b2 = guard(2, 0x1020, rv::A2, 0x1030, 0x1050, 4, 5);
+    BasicBlock b3;
+    b3.id = 3; b3.start = 0x1040; b3.end = 0x1048;
+    b3.term.kind = TermKind::Jump; b3.term.target = 0x1020;
+    b3.succ = {2};
+    BasicBlock b4;
+    b4.id = 4; b4.start = 0x1030; b4.end = 0x1040;
+    b4.term.kind = TermKind::Return; b4.term.retVal = Expr::makeImm(1);
+    b4.succ = {};
+    BasicBlock b5;
+    b5.id = 5; b5.start = 0x1050; b5.end = 0x1060;
+    b5.term.kind = TermKind::Return; b5.term.retVal = Expr::makeImm(0);
+    b5.succ = {};
+    fn.blocks = {b0, b1, b2, b3, b4, b5};
+
+    const std::string out = emitFunction(fn, emptyElf);
+    // Exactly one && — the a2 guard must remain a nested branch (or a
+    // goto), never folded into the flat condition.
+    const size_t first = out.find("&&");
+    CHECK(first != std::string::npos);
+    CHECK(out.find("&&", first + 1) == std::string::npos);
+    CHECK(out.find("a2 > 0") != std::string::npos);
+}
+
 void testPtrObjAssignCast() {
     // `a0 = &str` where a0 recovers a pointer type: the Imm prints
     // `(intptr_t)(str_2000)` in value position, but assigning an integer
@@ -14813,6 +14913,8 @@ int main() {
     testStringUseAnnotation();
     testStructurerContinueArm();
     testStructurerRedundantElse();
+    testStructurerCondChain();
+    testStructurerCondChainOutsidePred();
     testRedundantLoadElim();
     testCoalescePseudoRegs();
     testAnnotateCallArgsIdempotent();
