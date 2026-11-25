@@ -570,29 +570,56 @@ Result<BinaryImage> BinaryImage::loadElf64(const std::string& path) {
 
 Result<BinaryImage> BinaryImage::load(const std::string& path) {
     // Sniff EI_CLASS: 1 -> ELF32 via the existing ElfFile pipeline +
-    // fromElf adapter, 2 -> the ELF64 loader, anything else -> error.
+    // fromElf adapter, 2 -> the ELF64 loader. Non-ELF input is sniffed
+    // for the text firmware formats (Phase 1 WS1): first non-whitespace
+    // byte ':' -> Intel HEX, 'S' -> Motorola S-Record. Bare binary is
+    // deliberately NOT auto-detected — its load base is unknowable — so
+    // it fails with a pointer to the explicit raw loader.
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         return Result<BinaryImage>::failure("cannot open '" + path + "'");
     }
     uint8_t ident[6] = {};
     in.read(reinterpret_cast<char*>(ident), sizeof(ident));
-    if (!in || ident[0] != 0x7f || ident[1] != 'E' ||
-        ident[2] != 'L' || ident[3] != 'F') {
-        return Result<BinaryImage>::failure(
-            "not an ELF file: '" + path + "'");
-    }
-    if (ident[4] == 2) return loadElf64(path);
-    if (ident[4] == 1) {
-        auto elf = ElfFile::load(path);
-        if (!elf) {
-            return Result<BinaryImage>::failure(elf.error);
+    const bool isElf = in.gcount() >= 4 && ident[0] == 0x7f &&
+                       ident[1] == 'E' && ident[2] == 'L' && ident[3] == 'F';
+    if (isElf) {
+        if (ident[4] == 2) return loadElf64(path);
+        if (ident[4] == 1) {
+            auto elf = ElfFile::load(path);
+            if (!elf) {
+                return Result<BinaryImage>::failure(elf.error);
+            }
+            return Result<BinaryImage>::success(
+                BinaryImage::fromElf(*elf));
         }
-        return Result<BinaryImage>::success(BinaryImage::fromElf(*elf));
+        return Result<BinaryImage>::failure(
+            "unsupported ELF class " + std::to_string(ident[4]) +
+            " in '" + path + "'");
     }
+
+    // Text-format sniff: scan the head of the file for the first
+    // non-whitespace byte. 4 KiB is generous — records start on line 1
+    // in every real producer.
+    in.clear();
+    in.seekg(0, std::ios::beg);
+    char head[4096];
+    in.read(head, sizeof(head));
+    const std::streamsize headLen = in.gcount();
+    char tag = 0;
+    for (std::streamsize i = 0; i < headLen; ++i) {
+        const char c = head[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+            c == '\v' || c == '\f') continue;
+        tag = c;
+        break;
+    }
+    if (tag == ':') return loadIntelHex(path);
+    if (tag == 'S') return loadSRecord(path);
     return Result<BinaryImage>::failure(
-        "unsupported ELF class " + std::to_string(ident[4]) +
-        " in '" + path + "'");
+        "unrecognized binary format in '" + path +
+        "' (not ELF, Intel HEX, or S-Record); for raw binaries call "
+        "loadRawImage()/use --raw ADDR");
 }
 
 }  // namespace dc

@@ -3501,6 +3501,378 @@ void testBinaryImageElf64() {
     std::remove(path);
 }
 
+void testBinaryImageFirmware() {
+    // Phase 1 WS1: Intel HEX, Motorola S-Record, and raw-binary loaders.
+    // All inputs are synthesized in-code (no fixtures).
+    const auto writeText = [](const char* path, const std::string& s) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << s;
+    };
+    const auto writeBin = [](const char* path,
+                             const std::vector<uint8_t>& v) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(v.data()),
+                  static_cast<std::streamsize>(v.size()));
+    };
+
+    // Intel HEX record builder: count = DATA bytes only; checksum makes
+    // the sum of every record byte (count..checksum) == 0 mod 256.
+    const auto ihexRec = [](uint8_t type, uint16_t addr,
+                            const std::vector<uint8_t>& data) {
+        std::vector<uint8_t> r;
+        r.push_back(static_cast<uint8_t>(data.size()));
+        r.push_back(static_cast<uint8_t>(addr >> 8));
+        r.push_back(static_cast<uint8_t>(addr & 0xff));
+        r.push_back(type);
+        r.insert(r.end(), data.begin(), data.end());
+        uint32_t sum = 0;
+        for (uint8_t b : r) sum += b;
+        r.push_back(static_cast<uint8_t>((0x100 - (sum & 0xff)) & 0xff));
+        std::string s = ":";
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        for (uint8_t b : r) {
+            s.push_back(kHex[b >> 4]);
+            s.push_back(kHex[b & 0xf]);
+        }
+        s.push_back('\n');
+        return s;
+    };
+    // S-Record builder: count = addr + data + checksum bytes (excludes
+    // the count byte itself); same complement checksum rule.
+    const auto srecRec = [](char type, const std::vector<uint8_t>& addr,
+                            const std::vector<uint8_t>& data) {
+        std::vector<uint8_t> body = addr;
+        body.insert(body.end(), data.begin(), data.end());
+        const uint8_t count = static_cast<uint8_t>(body.size() + 1);
+        uint32_t sum = count;
+        for (uint8_t b : body) sum += b;
+        body.push_back(static_cast<uint8_t>((0x100 - (sum & 0xff)) & 0xff));
+        std::string s = "S";
+        s.push_back(type);
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        auto emit = [&](uint8_t b) {
+            s.push_back(kHex[b >> 4]);
+            s.push_back(kHex[b & 0xf]);
+        };
+        emit(count);
+        for (uint8_t b : body) emit(b);
+        s.push_back('\n');
+        return s;
+    };
+
+    // ---- Intel HEX: ext-linear base + data + start-linear entry ----
+    {
+        const char* path = "dc_test_fw.hex";
+        std::string text;
+        text += ihexRec(0x04, 0x0800, {0x08, 0x00});   // base 0x08000000
+        text += ihexRec(0x00, 0x0000, {0x01, 0x02, 0x03, 0x04});
+        text += ihexRec(0x00, 0x0004, {0x05, 0x06});
+        text += ihexRec(0x05, 0, {0x08, 0x00, 0x00, 0x00});  // entry
+        text += ":00000001FF\n";
+        writeText(path, text);
+
+        auto res = dc::BinaryImage::loadIntelHex(path);
+        CHECK(res.has_value());
+        if (res) {
+            const dc::BinaryImage& img = *res;
+            CHECK(img.arch() == dc::ArchId::RV32);
+            CHECK(img.imageBase() == 0x08000000);
+            CHECK(img.entry() == 0x08000000);
+            CHECK(img.segments.size() == 1);
+            if (img.segments.size() == 1) {
+                CHECK(img.segments[0].vaddr == 0x08000000);
+                CHECK(img.segments[0].memsz == 6);
+                CHECK(dc::hasPerm(img.segments[0].perms, dc::Perm::Read));
+                CHECK(dc::hasPerm(img.segments[0].perms, dc::Perm::Exec));
+                CHECK(!dc::hasPerm(img.segments[0].perms, dc::Perm::Write));
+            }
+            auto v = img.view(0x08000000, 6);
+            CHECK(v.has_value());
+            if (v) {
+                CHECK((*v)[0] == 0x01 && (*v)[5] == 0x06);
+            }
+            CHECK(img.sections.size() == 1);
+            if (!img.sections.empty()) {
+                CHECK(img.sections[0].name == ".text");
+                CHECK(img.sections[0].addr == 0x08000000);
+            }
+        }
+        // Dispatcher routes ':' files to the IHex loader.
+        auto viaLoad = dc::BinaryImage::load(path);
+        CHECK(viaLoad.has_value());
+        if (viaLoad) CHECK(viaLoad->entry() == 0x08000000);
+        std::remove(path);
+    }
+
+    // ---- Intel HEX: gap -> two segments; overlap -> later wins ----
+    {
+        const char* path = "dc_test_fw_gap.hex";
+        std::string text;
+        text += ihexRec(0x04, 0x0800, {0x08, 0x00});
+        text += ihexRec(0x00, 0x0000, {0xAA, 0xBB});
+        text += ihexRec(0x00, 0x0100, {0xCC, 0xDD});   // 256-byte gap
+        // Overlapping record at 0x08000001: last write wins -> 0xEE.
+        text += ihexRec(0x00, 0x0001, {0xEE});
+        text += ":00000001FF\n";
+        writeText(path, text);
+
+        auto res = dc::BinaryImage::loadIntelHex(path);
+        CHECK(res.has_value());
+        if (res) {
+            CHECK(res->segments.size() == 2);
+            if (res->segments.size() == 2) {
+                CHECK(res->segments[0].vaddr == 0x08000000);
+                CHECK(res->segments[0].memsz == 2);
+                CHECK(res->segments[1].vaddr == 0x08000100);
+                CHECK(res->segments[1].memsz == 2);
+            }
+            auto v0 = res->view(0x08000000, 2);
+            CHECK(v0.has_value());
+            if (v0) {
+                CHECK((*v0)[0] == 0xAA && (*v0)[1] == 0xEE);
+            }
+            auto v1 = res->view(0x08000100, 2);
+            CHECK(v1.has_value());
+            if (v1) CHECK((*v1)[0] == 0xCC && (*v1)[1] == 0xDD);
+            // No entry record -> entry() is 0.
+            CHECK(res->entry() == 0);
+            // Per-segment sections: ".text" then ".data1".
+            CHECK(res->sections.size() == 2);
+            if (res->sections.size() == 2) {
+                CHECK(res->sections[0].name == ".text");
+                CHECK(res->sections[1].name == ".data1");
+            }
+        }
+        std::remove(path);
+    }
+
+    // ---- Intel HEX: extended segment address (type 02) ----
+    {
+        const char* path = "dc_test_fw_seg.hex";
+        std::string text;
+        text += ihexRec(0x02, 0x0000, {0x12, 0x34});  // base = 0x1234<<4
+        text += ihexRec(0x00, 0x0005, {0x7F});
+        text += ":00000001FF\n";
+        writeText(path, text);
+        auto res = dc::BinaryImage::loadIntelHex(path);
+        CHECK(res.has_value());
+        if (res) {
+            CHECK(res->imageBase() == 0x12345);
+            auto v = res->view(0x12345, 1);
+            CHECK(v.has_value());
+            if (v) CHECK((*v)[0] == 0x7F);
+        }
+        std::remove(path);
+    }
+
+    // ---- Intel HEX robustness ----
+    {
+        const char* path = "dc_test_fw_bad.hex";
+        // Bad checksum: flip a data byte without fixing the checksum.
+        writeText(path, ":0400000001020304FB\n:00000001FF\n");
+        CHECK(!dc::BinaryImage::loadIntelHex(path).has_value());
+        // Odd hex digit count.
+        writeText(path, ":0400000001020\n");
+        CHECK(!dc::BinaryImage::loadIntelHex(path).has_value());
+        // Byte count mismatch (claims 5 data bytes, record has 4).
+        writeText(path, ":050000000102030400\n");
+        CHECK(!dc::BinaryImage::loadIntelHex(path).has_value());
+        // Non-hex garbage.
+        writeText(path, ":04000000ZZZZ0000\n");
+        CHECK(!dc::BinaryImage::loadIntelHex(path).has_value());
+        // No data records (EOF only).
+        writeText(path, ":00000001FF\n");
+        auto r = dc::BinaryImage::loadIntelHex(path);
+        CHECK(!r.has_value());
+        if (!r) CHECK(r.error.find("no data records") != std::string::npos);
+        // Empty file.
+        writeText(path, "");
+        CHECK(!dc::BinaryImage::loadIntelHex(path).has_value());
+        // Unsupported record type (checksum valid so the type check is hit).
+        writeText(path, ":00000006FA\n");
+        CHECK(!dc::BinaryImage::loadIntelHex(path).has_value());
+        std::remove(path);
+    }
+
+    // ---- Motorola S-Record: S0 header + S3 data + gap + S9 entry ----
+    {
+        const char* path = "dc_test_fw.srec";
+        std::string text;
+        const std::vector<uint8_t> a0 = {0x08, 0x00, 0x00, 0x00};
+        text += srecRec('0', {0x00, 0x00}, {'H', 'D', 'R'});
+        text += srecRec('3', a0, {0x11, 0x22, 0x33});
+        const std::vector<uint8_t> a1 = {0x08, 0x00, 0x10, 0x00};
+        text += srecRec('3', a1, {0x44});
+        // S9: 4-byte entry + 2-byte record count.
+        {
+            std::vector<uint8_t> body = a0;
+            body.push_back(0x00);
+            body.push_back(0x03);
+            const uint8_t count = static_cast<uint8_t>(body.size() + 1);
+            uint32_t sum = count;
+            for (uint8_t b : body) sum += b;
+            body.push_back(
+                static_cast<uint8_t>((0x100 - (sum & 0xff)) & 0xff));
+            text += "S9";
+            static constexpr char kHex[] = "0123456789ABCDEF";
+            auto emit = [&](uint8_t b) {
+                text.push_back(kHex[b >> 4]);
+                text.push_back(kHex[b & 0xf]);
+            };
+            emit(count);
+            for (uint8_t b : body) emit(b);
+        }
+        text += "\n";
+        writeText(path, text);
+
+        auto res = dc::BinaryImage::loadSRecord(path);
+        CHECK(res.has_value());
+        if (res) {
+            const dc::BinaryImage& img = *res;
+            CHECK(img.arch() == dc::ArchId::RV32);
+            CHECK(img.imageBase() == 0x08000000);
+            CHECK(img.entry() == 0x08000000);
+            CHECK(img.segments.size() == 2);
+            if (img.segments.size() == 2) {
+                CHECK(img.segments[0].vaddr == 0x08000000);
+                CHECK(img.segments[0].memsz == 3);
+                CHECK(img.segments[1].vaddr == 0x08001000);
+                CHECK(img.segments[1].memsz == 1);
+            }
+            auto v0 = img.view(0x08000000, 3);
+            CHECK(v0.has_value());
+            if (v0) {
+                CHECK((*v0)[0] == 0x11 && (*v0)[2] == 0x33);
+            }
+            auto v1 = img.view(0x08001000, 1);
+            CHECK(v1.has_value());
+            if (v1) CHECK((*v1)[0] == 0x44);
+        }
+        // Dispatcher routes 'S' files to the S-Record loader.
+        auto viaLoad = dc::BinaryImage::load(path);
+        CHECK(viaLoad.has_value());
+        if (viaLoad) CHECK(viaLoad->entry() == 0x08000000);
+        std::remove(path);
+    }
+
+    // ---- Motorola S-Record: 16/24-bit records + robustness ----
+    {
+        const char* path = "dc_test_fw16.srec";
+        std::string text;
+        text += srecRec('1', {0x00, 0x10}, {0x01, 0x02});   // 16-bit addr
+        text += srecRec('2', {0x01, 0x00, 0x20}, {0x03});   // 24-bit addr
+        text += "\n";
+        writeText(path, text);
+        auto res = dc::BinaryImage::loadSRecord(path);
+        CHECK(res.has_value());
+        if (res) {
+            CHECK(res->segments.size() == 2);
+            if (res->segments.size() == 2) {
+                CHECK(res->segments[0].vaddr == 0x0010);
+                CHECK(res->segments[1].vaddr == 0x010020);
+            }
+            // No entry record -> entry() is 0.
+            CHECK(res->entry() == 0);
+        }
+        std::remove(path);
+
+        // Bad checksum (well-formed S1 record, wrong checksum byte).
+        writeText(path, "S1070000AABBCCDD00\n");
+        CHECK(!dc::BinaryImage::loadSRecord(path).has_value());
+        // Non-S line.
+        writeText(path, "hello world\n");
+        CHECK(!dc::BinaryImage::loadSRecord(path).has_value());
+        // Unsupported record type 'X' (non-hex type char).
+        writeText(path, "SX23000011223344\n");
+        CHECK(!dc::BinaryImage::loadSRecord(path).has_value());
+        // Count/length mismatch.
+        writeText(path, "S10700001122\n");
+        CHECK(!dc::BinaryImage::loadSRecord(path).has_value());
+        // Empty file.
+        writeText(path, "");
+        CHECK(!dc::BinaryImage::loadSRecord(path).has_value());
+        // Valid record but no data (S0 header only) -> error.
+        writeText(path, srecRec('0', {0x00, 0x00}, {'H'}) + "\n");
+        CHECK(!dc::BinaryImage::loadSRecord(path).has_value());
+        std::remove(path);
+    }
+
+    // ---- Raw binary loader ----
+    {
+        const char* path = "dc_test_fw.bin";
+        writeBin(path, {0x01, 0x02, 0x03, 0x04, 0x05});
+        dc::RawImageOptions opts;
+        opts.base = 0x8000;
+        auto res = dc::BinaryImage::loadRawImage(path, opts);
+        CHECK(res.has_value());
+        if (res) {
+            const dc::BinaryImage& img = *res;
+            CHECK(img.arch() == dc::ArchId::RV32);
+            CHECK(img.imageBase() == 0x8000);
+            CHECK(img.entry() == 0x8000);   // defaults to base
+            CHECK(img.segments.size() == 1);
+            if (img.segments.size() == 1) {
+                CHECK(img.segments[0].vaddr == 0x8000);
+                CHECK(img.segments[0].memsz == 5);
+                CHECK(img.segments[0].filesz == 5);
+                CHECK(dc::hasPerm(img.segments[0].perms, dc::Perm::Read));
+                CHECK(dc::hasPerm(img.segments[0].perms, dc::Perm::Exec));
+                CHECK(!dc::hasPerm(img.segments[0].perms, dc::Perm::Write));
+            }
+            auto v = img.view(0x8000, 5);
+            CHECK(v.has_value());
+            if (v) CHECK((*v)[4] == 0x05);
+            CHECK(!img.sections.empty());
+            if (!img.sections.empty()) CHECK(img.sections[0].name == ".text");
+        }
+
+        // Entry override + arch hint.
+        opts.entry = 0x8002;
+        opts.arch = dc::ArchId::RV64;
+        auto res2 = dc::BinaryImage::loadRawImage(path, opts);
+        CHECK(res2.has_value());
+        if (res2) {
+            CHECK(res2->entry() == 0x8002);
+            CHECK(res2->arch() == dc::ArchId::RV64);
+        }
+
+        // Big-endian: each 32-bit word is byte-reversed on load so the
+        // stored image reads as little-endian words.
+        writeBin(path, {0x01, 0x02, 0x03, 0x04, 0xAA});
+        dc::RawImageOptions be;
+        be.base = 0x1000;
+        be.endian = dc::ImageEndian::Big;
+        auto res3 = dc::BinaryImage::loadRawImage(path, be);
+        CHECK(res3.has_value());
+        if (res3) {
+            // BE word 0x01020304 -> stored LE bytes {4,3,2,1} -> readU32
+            // returns the original BE value 0x01020304.
+            CHECK(res3->readU32(0x1000).value_or(0) == 0x01020304u);
+            auto v = res3->view(0x1004, 1);   // partial-word tail verbatim
+            CHECK(v.has_value());
+            if (v) CHECK((*v)[0] == 0xAA);
+        }
+
+        // Empty raw file -> error.
+        writeBin(path, {});
+        CHECK(!dc::BinaryImage::loadRawImage(path, opts).has_value());
+        std::remove(path);
+    }
+
+    // ---- Dispatcher: bare binary is rejected with guidance ----
+    {
+        const char* path = "dc_test_fw_raw.bin";
+        writeBin(path, {0x13, 0x05, 0xA0, 0x02});  // looks like code bytes
+        auto res = dc::BinaryImage::load(path);
+        CHECK(!res.has_value());
+        if (!res) {
+            CHECK(res.error.find("loadRawImage") != std::string::npos ||
+                  res.error.find("--raw") != std::string::npos);
+        }
+        std::remove(path);
+    }
+}
+
 void testIndirectJumpCfg() {
     // Code after an indirect jump is reachable only through the statically
     // unknown indirect edge (e.g. jump-table case bodies). buildFunction must
@@ -12816,6 +13188,7 @@ int main() {
     testElfRelocations();
     testBinaryImage();
     testBinaryImageElf64();
+    testBinaryImageFirmware();
     testIndirectJumpCfg();
     testEmitPolish();
     testFrameRecovery();

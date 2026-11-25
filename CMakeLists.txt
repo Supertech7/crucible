@@ -10,6 +10,7 @@ add_library(dc
     src/arch.cpp
     src/elf.cpp
     src/elf64.cpp
+    src/firmware.cpp
     src/image.cpp
     src/riscv.cpp
     src/cfg.cpp

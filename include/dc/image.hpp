@@ -143,6 +143,31 @@ struct RelocEntry {
     std::string symbol;     // referenced symbol name, empty if anonymous
 };
 
+// Byte order hint for BinaryImage::loadRawImage. Text formats (IHex,
+// S-Record) carry no endianness — they are byte streams — so the option
+// exists only on the raw loader.
+enum class ImageEndian : uint8_t {
+    Little,
+    Big,
+};
+
+// Options for BinaryImage::loadRawImage (flat binary blob -> one segment).
+// `base` is the load address the whole file maps at; there is no universally
+// right default, so 0x8000 is a placeholder — pass the real base for real
+// firmware (mirrors --raw ADDR on the CLI). `entry` overrides the entry
+// point; when unset the entry defaults to `base` (same convention as
+// ElfFile::loadRaw). `arch` is a hint recorded on the image (RV32 default).
+// `endian` selects byte order: Little stores the file verbatim; Big
+// byte-reverses each aligned 32-bit word so a big-endian image reads as
+// little-endian words through view()/readU32 (a trailing partial word of
+// 1-3 bytes is copied verbatim).
+struct RawImageOptions {
+    Addr base = 0x8000;
+    ImageEndian endian = ImageEndian::Little;
+    std::optional<Addr> entry;
+    ArchId arch = ArchId::RV32;
+};
+
 // One recorded patch write (see exportPatched()).
 struct ImagePatch {
     Addr addr = 0;
@@ -260,8 +285,38 @@ public:
     // decompilable. Deferred: RELA application, .init_array secondary
     // entries, big-endian ELF64.
     static Result<BinaryImage> loadElf64(const std::string& path);
-    // Format-sniffing dispatcher: EI_CLASS 1 -> ElfFile::load + fromElf
-    // (ELF32/RV32), EI_CLASS 2 -> loadElf64, anything else -> failure.
+    // ---- firmware & raw format loaders (Phase 1, Workstream 1) ----
+    // Intel HEX (':' records) and Motorola S-Record ('S' records) text
+    // formats plus flat raw binaries. All three produce Ram segments with
+    // Perm::Read|Perm::Exec — the formats carry no permission metadata, so
+    // the executable-flash assumption mirrors ElfFile::loadRaw's
+    // ALLOC|EXECINSTR .text convention. arch() is RV32 (these are RV
+    // firmware formats); entryPoints[] is populated only when the format
+    // supplies an entry record (IHex types 03/05, SREC S7/S8/S9) — the
+    // raw loader always sets one (options.entry or base). One synthetic
+    // ImageSection per
+    // segment (".text" for the first, ".data.N" for the rest) keeps
+    // sectionAt()/sectionHash() usable for db import.
+    //
+    // Sparse-placement policy: data records are sorted by address and
+    // merged into runs of touching/overlapping bytes — each run becomes
+    // ONE segment covering [runStart, runEnd) (interior bytes are always
+    // covered by some record, so nothing is invented). A gap of even one
+    // byte starts a new segment, so sparse firmware never pays for giant
+    // zero-filled spans. Materialized bytes are capped at 64 MiB total.
+    // Malformed lines/checksum failures fail with the 1-based line number.
+    static Result<BinaryImage> loadIntelHex(const std::string& path);
+    static Result<BinaryImage> loadSRecord(const std::string& path);
+    // Whole file -> one R+X Ram segment at opts.base (entry defaults to
+    // base). Bare binary has no self-describing base, so BinaryImage::load
+    // does NOT auto-detect it — call this (or the CLI --raw path) explicitly.
+    static Result<BinaryImage> loadRawImage(
+        const std::string& path, const RawImageOptions& opts = {});
+
+    // Format-sniffing dispatcher: ELF magic -> EI_CLASS 1 (ElfFile+fromElf)
+    // / EI_CLASS 2 (loadElf64); first non-whitespace byte ':' ->
+    // loadIntelHex, 'S' -> loadSRecord; anything else (incl. bare binary)
+    // -> failure suggesting loadRawImage()/--raw.
     static Result<BinaryImage> load(const std::string& path);
 
 private:
