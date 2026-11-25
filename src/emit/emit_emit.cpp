@@ -8,7 +8,8 @@ namespace {
 
 struct LoopRegion {
     std::set<int> body;
-    int exit = -1;  // single exit block; -1 = infinite loop
+    int exit = -1;  // canonical exit block (the `break` target); -1 = infinite loop
+    std::set<int> exits;  // every block outside the body a body edge targets
     bool structurable = false;
     int preHeader = -1;  // block immediately before header (for-loop init), -1 = none
     int latch = -1;      // block that jumps back to header (for-loop step), -1 = none
@@ -556,6 +557,10 @@ private:
         int exit;
         const std::set<int>* body;
         int latch = -1;  // for-loops only: consumed step block == continue
+        // All exit blocks of a multi-exit loop (nullptr for single-exit
+        // shapes): region checks treat edges to any of them like the
+        // canonical exit — they emit `goto`, never `break`.
+        const std::set<int>* exits = nullptr;
     };
     struct Region {
         std::set<int> set;
@@ -688,6 +693,56 @@ private:
         return false;
     }
 
+    // Picks the canonical exit block for a (possibly multi-exit) loop: the
+    // target `break` reaches and emission continues at once the loop
+    // closes. Preference order, all deterministic:
+    //   1. a header successor — lets emitLoop take the while(c)/for/
+    //      do-while/split-while forms instead of `while (1)`;
+    //   2. the header's immediate postdominator when it is itself an exit
+    //      (the point every exit path funnels through);
+    //   3. an exit reachable from every other exit (a reconvergence join
+    //      that is itself an exit target);
+    //   4. the smallest block id.
+    // The choice only decides break-vs-goto for each exit edge — every
+    // candidate is correct, so reachability may be approximate.
+    int chooseLoopExit(int h, const std::set<int>& exits) const {
+        int best = -1;
+        for (int s : rsucc_[h]) {
+            if (exits.count(s) && (best < 0 || s < best)) best = s;
+        }
+        if (best >= 0) return best;
+        const int ip = ipdom_[h];
+        if (ip >= 0 && ip < static_cast<int>(ipdom_.size()) && exits.count(ip))
+            return ip;
+        const int n = static_cast<int>(fn_.blocks.size());
+        const auto reaches = [&](int from, int to) {
+            if (from == to) return true;
+            std::vector<int> wl{from};
+            std::unordered_set<int> seen{from};
+            while (!wl.empty()) {
+                const int x = wl.back();
+                wl.pop_back();
+                for (int s : rsucc_[x]) {
+                    if (s == to) return true;
+                    if (s < 0 || s >= n || !seen.insert(s).second) continue;
+                    wl.push_back(s);
+                }
+            }
+            return false;
+        };
+        for (int e : exits) {
+            bool all = true;
+            for (int o : exits) {
+                if (o != e && !reaches(o, e)) {
+                    all = false;
+                    break;
+                }
+            }
+            if (all) return e;
+        }
+        return *exits.begin();
+    }
+
     void findLoops() {
         const int n = static_cast<int>(fn_.blocks.size());
         for (int u = 0; u < n; ++u) {
@@ -715,14 +770,21 @@ private:
                 }
             }
             // Returns/external calls inside the body are fine; only real
-            // block exits constrain structuring. Multiple exits -> goto form.
-            if (exits.size() == 1) {
-                L.exit = *exits.begin();
-                L.structurable = true;
-            } else if (exits.empty()) {
+            // block exits constrain structuring. Every exit edge is
+            // expressible: the canonical exit emits `break` and each
+            // additional exit emits `goto L_<addr>` (advance/actionText
+            // treat any non-body successor that way), so multi-exit loops
+            // structure exactly like single-exit ones — the loop wrapper
+            // (while/for/do-while/while(1)) is purely syntactic and the
+            // back-edge `continue` keeps machine semantics. This replaces
+            // the old bail-to-flat-gotos behaviour for exits.size() > 1.
+            L.exits = exits;
+            if (exits.empty()) {
                 L.exit = -1;
-                L.structurable = true;
+            } else {
+                L.exit = chooseLoopExit(h, exits);
             }
+            L.structurable = true;
 
             // For-loop induction recovery: a pre-header block whose only
             // successor is the loop header (the init) plus a latch block that
@@ -1370,11 +1432,19 @@ private:
         Region r;
         if (start == J) return r;
         const int n = static_cast<int>(fn_.blocks.size());
+        // Inside a multi-exit loop, sibling exit blocks bound the region
+        // exactly like J: an arm may leave through `goto L_<exit>` without
+        // dragging post-loop code into the region.
+        const std::set<int>* lexits =
+            !ctx_.empty() ? ctx_.back().exits : nullptr;
         std::vector<int> stack{start};
         while (!stack.empty()) {
             const int x = stack.back();
             stack.pop_back();
-            if (x == J || r.set.count(x)) continue;
+            if (x == J || r.set.count(x) ||
+                (lexits && lexits->count(x))) {
+                continue;
+            }
             if (x < 0 || x >= n || consumed_[x] || x == cur || stop.count(x)) {
                 r.valid = false;
                 continue;
@@ -1392,6 +1462,9 @@ private:
                 if (!ctx_.empty()) {
                     const LoopCtx& L = ctx_.back();
                     if (s == L.header || s == L.exit) continue;
+                    // Multi-exit loop: sibling exits are valid arm exits —
+                    // they emit `goto L_<addr>` inside the region.
+                    if (L.exits && L.exits->count(s)) continue;
                 }
                 return false;
             }
@@ -1515,7 +1588,7 @@ private:
         innerStop.insert(L.exit);
         consumed_[h] = true;
         blockPos_[h] = out_.size();
-        ctx_.push_back({h, L.exit, &L.body});
+        ctx_.push_back({h, L.exit, &L.body, -1, &L.exits});
         ExprPrinter printer(types_, &elf_, structs_, scalarObjs_, names_, slots_, arch_);
         line("while (" + printer.print(enterCond, 0) + ") {");
         depth_++;
@@ -2122,7 +2195,7 @@ private:
                 clauseOwner_[L.preHeader] = h;
                 clauseOwner_[L.latch] = h;
                 clauseOwner_[h] = h;
-                ctx_.push_back({h, L.exit, &L.body, L.latch});
+                ctx_.push_back({h, L.exit, &L.body, L.latch, &L.exits});
                 line("for (" + initText + "; " + forCond + "; " + stepText + ") {");
                 depth_++;
                 emitSeq(forBody, innerStop);
@@ -2214,7 +2287,7 @@ private:
                     if (tExit) cont = negateCond(cont);  // exit on true
                     consumed_[h] = true;
                     blockPos_[h] = out_.size();
-                    ctx_.push_back({h, L.exit, &L.body});
+                    ctx_.push_back({h, L.exit, &L.body, -1, &L.exits});
                     line("do {");
                     depth_++;
                     emitStmts(h);
@@ -2318,7 +2391,7 @@ private:
                 consumed_[X] = true;
                 blockPos_[h] = out_.size();
                 blockPos_[X] = out_.size();
-                ctx_.push_back({h, L.exit, &L.body});
+                ctx_.push_back({h, L.exit, &L.body, -1, &L.exits});
                 ExprPrinter printer{types_, &elf_, structs_, scalarObjs_, names_, slots_, arch_};
                 line("while (" + printer.print(proceed, 0) + ") {");
                 depth_++;
@@ -2339,7 +2412,7 @@ private:
 
         consumed_[h] = true;
         blockPos_[h] = out_.size();
-        ctx_.push_back({h, L.exit, &L.body});
+        ctx_.push_back({h, L.exit, &L.body, -1, &L.exits});
         line(clean ? "while (" + condText + ") {" : "while (1) {");
         depth_++;
         emitSeq(clean ? inside : h, innerStop);

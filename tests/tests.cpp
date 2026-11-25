@@ -2493,6 +2493,156 @@ void testEmitGuardedWhileCondReads() {
     CHECK(emptyLatch.find("while (a0 > 0) {") != std::string::npos);
 }
 
+void testEmitMultiExitLoop() {
+    // Multi-exit loops (exits.size() > 1) used to bail to flat
+    // `L_h: ... goto L_h` spaghetti because findLoops only marked
+    // single-exit loops structurable. They now emit a normal loop
+    // wrapper: one canonical exit becomes `break` (or the while
+    // condition when it is a header successor) and every sibling exit
+    // emits `goto L_<addr>`.
+    //
+    // Scenario A — header-conditional exit plus an interior exit:
+    //   b0 entry -> h
+    //   b1 h:     if (a0 > 0) goto body else goto E1
+    //   b2 body:  t0 += 1; if (a1 > 0) goto E2 else goto h
+    //   b3 E1:    a0 = 1; goto J
+    //   b4 E2:    a0 = 2; goto J
+    //   b5 J:     return
+    // E1 is a header successor -> canonical exit -> `while (a0 > 0)`.
+    // E2 is a sibling exit -> `goto L_1024` inside the body.
+    dc::ElfFile emptyElf;
+    const auto blk = [](int id, uint32_t start, uint32_t end) {
+        dc::BasicBlock b;
+        b.id = id;
+        b.start = start;
+        b.end = end;
+        return b;
+    };
+    const auto reg = [](uint32_t r) { return dc::Expr::makeReg(r); };
+    const auto imm = [](int64_t v) { return dc::Expr::makeImm(v); };
+    const auto gt = [&](uint32_t r, int64_t v) {
+        return dc::Expr::makeBin(dc::BinOp::Gt, reg(r), imm(v));
+    };
+
+    {
+        dc::Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        fn.entry = 0;
+
+        auto b0 = blk(0, 0x1000, 0x1004);
+        b0.term.kind = dc::TermKind::Jump;
+        b0.term.target = 0x1004;
+        b0.succ = {1};
+
+        auto b1 = blk(1, 0x1004, 0x1008);  // header
+        b1.term.kind = dc::TermKind::CondJump;
+        b1.term.cond = gt(dc::rv::A0, 0);
+        b1.term.target = 0x100c;      // body
+        b1.term.fallthrough = 0x1020; // E1 (exit)
+        b1.succ = {2, 3};
+
+        auto b2 = blk(2, 0x100c, 0x1010);  // body
+        b2.stmts.push_back(dc::Stmt::makeAssign(
+            dc::rv::T0, dc::Expr::makeBin(dc::BinOp::Add, reg(dc::rv::T0), imm(1))));
+        b2.term.kind = dc::TermKind::CondJump;
+        b2.term.cond = gt(dc::rv::A1, 0);
+        b2.term.target = 0x1024;      // E2 (sibling exit)
+        b2.term.fallthrough = 0x1004; // header (backedge)
+        b2.succ = {4, 1};
+
+        auto b3 = blk(3, 0x1020, 0x1024);  // E1
+        b3.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A0, imm(1)));
+        b3.term.kind = dc::TermKind::Jump;
+        b3.term.target = 0x1028;
+        b3.succ = {5};
+
+        auto b4 = blk(4, 0x1024, 0x1028);  // E2
+        b4.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A0, imm(2)));
+        b4.term.kind = dc::TermKind::Jump;
+        b4.term.target = 0x1028;
+        b4.succ = {5};
+
+        auto b5 = blk(5, 0x1028, 0x102c);  // join
+        b5.term.kind = dc::TermKind::Return;
+
+        fn.blocks = {b0, b1, b2, b3, b4, b5};
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("while (a0 > 0) {") != std::string::npos);
+        CHECK(out.find("while (1)") == std::string::npos);
+        // The sibling exit keeps a goto (C has no break-to-arbitrary-block);
+        // the back-edge must NOT leak a `goto` to the header label.
+        CHECK(out.find("goto L_1004") == std::string::npos);
+        CHECK(out.find("goto L_1024") != std::string::npos);
+        CHECK(out.find("break;") == std::string::npos);
+    }
+
+    // Scenario B — no header successor is an exit: unconditional header,
+    // two interior exits. Smallest-id exit becomes the `break` target,
+    // the other stays a `goto`. Must emit `while (1)` — never flat gotos.
+    //   b0 entry -> h
+    //   b1 h:     t0 += 1; goto chk
+    //   b2 chk:   if (a0 > 0) goto E1 else goto chk2
+    //   b3 chk2:  if (a1 > 0) goto E2 else goto h
+    //   b4 E1:    a0 = 1; goto J
+    //   b5 E2:    a0 = 2; goto J
+    //   b6 J:     return
+    {
+        dc::Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        fn.entry = 0;
+
+        auto b0 = blk(0, 0x1000, 0x1004);
+        b0.term.kind = dc::TermKind::Jump;
+        b0.term.target = 0x1008;
+        b0.succ = {1};
+
+        auto b1 = blk(1, 0x1008, 0x100c);  // header (statements, unconditional)
+        b1.stmts.push_back(dc::Stmt::makeAssign(
+            dc::rv::T0, dc::Expr::makeBin(dc::BinOp::Add, reg(dc::rv::T0), imm(1))));
+        b1.term.kind = dc::TermKind::Jump;
+        b1.term.target = 0x100c;
+        b1.succ = {2};
+
+        auto b2 = blk(2, 0x100c, 0x1010);  // chk
+        b2.term.kind = dc::TermKind::CondJump;
+        b2.term.cond = gt(dc::rv::A0, 0);
+        b2.term.target = 0x1018;      // E1 (exit)
+        b2.term.fallthrough = 0x1014; // chk2
+        b2.succ = {4, 3};
+
+        auto b3 = blk(3, 0x1014, 0x1018);  // chk2
+        b3.term.kind = dc::TermKind::CondJump;
+        b3.term.cond = gt(dc::rv::A1, 0);
+        b3.term.target = 0x101c;      // E2 (sibling exit)
+        b3.term.fallthrough = 0x1008; // header (backedge)
+        b3.succ = {5, 1};
+
+        auto b4 = blk(4, 0x1018, 0x101c);  // E1 (canonical exit: smallest id)
+        b4.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A0, imm(1)));
+        b4.term.kind = dc::TermKind::Jump;
+        b4.term.target = 0x1020;
+        b4.succ = {6};
+
+        auto b5 = blk(5, 0x101c, 0x1020);  // E2
+        b5.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A0, imm(2)));
+        b5.term.kind = dc::TermKind::Jump;
+        b5.term.target = 0x1020;
+        b5.succ = {6};
+
+        auto b6 = blk(6, 0x1020, 0x1024);  // join
+        b6.term.kind = dc::TermKind::Return;
+
+        fn.blocks = {b0, b1, b2, b3, b4, b5, b6};
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("while (1) {") != std::string::npos);
+        CHECK(out.find("break;") != std::string::npos);
+        CHECK(out.find("goto L_1008") == std::string::npos);
+        CHECK(out.find("goto L_101c") != std::string::npos);
+    }
+}
+
 void testVoidReturns() {
     dc::ElfFile emptyElf;
     const auto baseFn = [] {
@@ -14607,6 +14757,7 @@ int main() {
     testEmitDoWhile();
     testEmitDoWhileBodyGuard();
     testEmitGuardedWhileCondReads();
+    testEmitMultiExitLoop();
     testVoidReturns();
     testEntryConstProp();
     testLivenessParams();
