@@ -76,16 +76,40 @@ const IArchBackend& rv32Backend() {
     return kRv32;
 }
 
+// ---------------------------------------------------------------------------
+// Self-registration slots for backends living outside dc_arch (dc_x86).
+// See registerArchBackend() in arch_backend.hpp for why dc_arch cannot
+// reference those backends' symbols directly. Indexed by ArchId; entries
+// are written once during static init / first use, then read-only.
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr size_t kRegistrySlots = 16;  // > ArchId::SLEIGH with headroom
+const IArchBackend* g_registered[kRegistrySlots] = {};
+
+}  // namespace
+
+void registerArchBackend(ArchId id, const IArchBackend& backend) {
+    const size_t slot = static_cast<size_t>(id);
+    if (slot < kRegistrySlots) g_registered[slot] = &backend;
+}
+
 const IArchBackend* backendFor(ArchId id) {
+    // Foreign-registered backends win nothing over the hardcoded cases —
+    // they only fill ids this switch does not implement (X64 today).
     switch (id) {
         case ArchId::RV32:
             return &rv32Backend();
         case ArchId::RV64:
             return &rv64Backend();
-        // X86/X64/ARM/AARCH64/SLEIGH land in later Phase-2 slices.
+        // X86/X64/ARM/AARCH64/SLEIGH: X64 self-registers from dc_x86 via
+        // registerArchBackend(); the rest land in later Phase-2 slices.
         default:
-            return nullptr;
+            break;
     }
+    const size_t slot = static_cast<size_t>(id);
+    if (slot < kRegistrySlots) return g_registered[slot];
+    return nullptr;
 }
 
 }  // namespace dc

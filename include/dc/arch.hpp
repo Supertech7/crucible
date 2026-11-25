@@ -232,8 +232,21 @@ const ArchInfo& rv32Arch();
 // RV64 decoder rejects the F/D extension.
 const ArchInfo& rv64Arch();
 
+// The x86-64 (System V AMD64 psABI) descriptor used by the dc_x86 backend.
+// Register-id scheme (dc_x86, documented in libs/dc_x86):
+//   integer GPRs : ids 1..16 in Zydis GPR64 enum order
+//                  (rax=1, rcx=2, rdx=3, rbx=4, rsp=5, rbp=6, rsi=7,
+//                   rdi=8, r8..r15=9..16) — id 0 stays unused so generic
+//                  `reg != 0`/"no register" tests keep their meaning.
+//   XMM regs     : ids 0x4000..0x400F (isFp=true; xmm0..15).
+//   EFLAGS pseudo-registers are NOT architectural file members; the
+//   lifter uses the dc_x86-internal ids 0x600+ (CF/ZF/SF/OF/PF) which
+//   sit between the frame-slot range (<=0x500) and CSE temps (0x1000+).
+const ArchInfo& x64Arch();
+
 // Descriptor lookup by id. Returns nullptr for architectures that have no
-// descriptor yet (everything except RV32/RV64 at this slice).
+// descriptor yet (X86/ARM/AARCH64/SLEIGH at this slice; X64 is provided by
+// the dc_x86 backend work).
 const ArchInfo* archById(ArchId id);
 
 // Address-width helpers. maskAddr truncates an Addr to the architecture's

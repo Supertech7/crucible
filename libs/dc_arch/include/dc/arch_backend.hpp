@@ -85,6 +85,43 @@ public:
     // This is the liftInsn() contract cfg.cpp already uses.
     virtual LiftedInsn lift(const Insn& insn) const = 0;
 
+    // -----------------------------------------------------------------
+    // DecodedInsn-based hooks (added for variable-length ISAs).
+    //
+    // `Insn` is RISC-V-shaped (one 32-bit word + fixed operand fields);
+    // x86-64 instructions are 1-15 bytes with implicit flag state and do
+    // not fit it. Backends whose decoded form cannot be recovered from
+    // `Insn` alone override these hooks: `DecodedInsn::bytes` carries the
+    // raw encoding, which is everything a stateless re-decode needs.
+    // The defaults forward to the Insn-based hooks, so RV32/RV64 (and
+    // every existing caller that only holds an `Insn`) are unaffected.
+    // New pipeline code should prefer these hooks and keep the
+    // DecodedInsn returned by decode().
+    // -----------------------------------------------------------------
+    virtual std::string formatDecoded(const DecodedInsn& decoded,
+                                      const InsnSymResolver* symResolver = nullptr)
+        const {
+        return formatInsn(decoded.insn, symResolver);
+    }
+    virtual LiftedInsn liftDecoded(const DecodedInsn& decoded) const {
+        return lift(decoded.insn);
+    }
+
+    // Maximum number of bytes decode() may consume for ONE instruction:
+    // 4 for fixed-width RISC-V (2-byte compressed forms decode from the
+    // same window), 15 for variable-length x86-64. Pipeline fetch loops
+    // size their byte window with this so backends whose instructions
+    // exceed 4 bytes (x86-64) still decode. The default preserves the
+    // historical RISC-V behavior for every existing implementor.
+    virtual size_t maxInsnBytes() const { return 4; }
+
+    // Smallest instruction this backend can decode, in bytes: 2 for
+    // RISC-V (compressed halfword floor), 1 for x86-64. Decode loops use
+    // it to bound the final fetch so a 1-byte instruction at the very
+    // end of an extent is still attempted (and genuinely undecodable
+    // tails still surface as decode halts).
+    virtual size_t minInsnBytes() const { return 2; }
+
     // Assemble assembler text at `pc` into raw bytes. OPTIONAL: backends
     // without an assembler inherit the default failure. `canAssemble()`
     // reports support up front.
@@ -112,9 +149,26 @@ const IArchBackend& rv32Backend();
 // XLEN-dependent bitmanip are rejected at decode). Always available.
 const IArchBackend& rv64Backend();
 
+// The x86-64 backend singleton (Zydis decoder/formatter; SysV psABI
+// descriptor; bounded IR lifter — see libs/dc_x86 for coverage). Lives in
+// the dc_x86 library; always available once linked.
+const IArchBackend& x64Backend();
+
 // Registry lookup by ArchId. Returns nullptr for architectures whose
-// backend has not landed yet (X86/X64/ARM/AARCH64/SLEIGH in Phase 2+);
+// backend has not landed yet (X86/ARM/AARCH64/SLEIGH in Phase 2+);
 // callers treat nullptr as "unsupported", not as an error.
 const IArchBackend* backendFor(ArchId id);
+
+// Self-registration hook for backends that live in a SEPARATE library
+// from dc_arch (e.g. dc_x86). dc_arch cannot reference x64Backend()
+// directly — that would make dc_arch depend on dc_x86, whose objects in
+// turn depend on dc_arch (a static-lib cycle every consumer would have
+// to resolve). Instead the foreign backend calls this once (from a
+// static initializer in its own TU, or lazily on first use) and
+// backendFor() picks it up. RV32/RV64 remain hardcoded in backendFor();
+// the registry is only consulted for ids the switch does not cover.
+// Registration is expected during static initialization / first use,
+// before concurrent backendFor() traffic; it is not synchronized.
+void registerArchBackend(ArchId id, const IArchBackend& backend);
 
 }  // namespace dc

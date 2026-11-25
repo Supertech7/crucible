@@ -80,7 +80,10 @@ Result<Function> buildFunction(const ProgramView& elf, const ElfSymbol& symbol) 
     const uint8_t addrBits = backend->archInfo().addrBits;
     const Addr start = symbol.value;
     const Addr end = functionEnd(elf, symbol);
-    if (start % 2 != 0) {
+    // Alignment floor = the backend's smallest instruction: RISC-V
+    // needs 2-byte alignment (compressed halfwords), x86-64 has no
+    // alignment requirement at all (minInsnBytes == 1).
+    if (backend->minInsnBytes() > 1 && start % 2 != 0) {
         return Result<Function>::failure("function " + symbol.name + " is not 2-byte aligned at " + hex(start));
     }
     if (end <= start || end - start > 16u * 1024u * 1024u) {
@@ -98,18 +101,25 @@ Result<Function> buildFunction(const ProgramView& elf, const ElfSymbol& symbol) 
     decoded.reserve(std::min<size_t>(static_cast<size_t>((end - start) / 2),
                                      size_t{1} << 20));
 
-    // Instructions are 4 bytes, or 2 bytes when compressed (RVC); the
-    // backend decides from the encoding itself. The fetch supplies up to
-    // 4 bytes and falls back to 2 so a compressed insn at a section or
-    // segment edge still decodes — the same reach the old readU16 /
-    // conditional readU32 pattern had.
+    // Instruction width is backend-defined: RISC-V is 4 bytes or 2 when
+    // compressed (RVC); x86-64 is 1..15 bytes. The fetch window is sized
+    // by the backend (maxInsnBytes) and shrunk until ProgramView::view
+    // backs it — view() requires the WHOLE range, so instructions near
+    // a section/segment edge still decode from whatever tail remains.
+    // The loop bound uses minInsnBytes so a 1-byte x86 insn at the very
+    // end of the extent is attempted (RISC-V keeps its 2-byte floor).
+    const size_t fetchHint = backend->maxInsnBytes();
+    const size_t minFetch = backend->minInsnBytes();
     Addr haltPc = 0;  // first undecoded address, 0 = fully decoded
-    for (Addr pc = start; pc + 2 <= end;) {
-        const size_t want =
-            std::min<size_t>(4, static_cast<size_t>(end - pc));
-        auto bytes = elf.view(pc, want);
-        if (!bytes) bytes = elf.view(pc, 2);
-        if (!bytes || bytes->size() < 2) { haltPc = pc; break; }
+    for (Addr pc = start; pc + minFetch <= end;) {
+        std::optional<std::span<const uint8_t>> bytes;
+        size_t want = std::min<size_t>(fetchHint,
+                                       static_cast<size_t>(end - pc));
+        for (; want >= minFetch; --want) {
+            bytes = elf.view(pc, want);
+            if (bytes) break;
+        }
+        if (!bytes || bytes->empty()) { haltPc = pc; break; }
         auto dec = backend->decode(*bytes, pc);
         if (!dec.ok) {
             if (decoded.empty()) {
@@ -119,7 +129,9 @@ Result<Function> buildFunction(const ProgramView& elf, const ElfSymbol& symbol) 
             break;
         }
         index[pc] = decoded.size();
-        decoded.push_back(Decoded{dec->insn, backend->lift(dec->insn)});
+        // liftDecoded keeps the DecodedInsn (raw bytes) so variable-
+        // length backends do not depend on the Insn-only cache path.
+        decoded.push_back(Decoded{dec->insn, backend->liftDecoded(*dec)});
         // Wrap pc advance to the image's address width (RV32 wraps at
         // 32 bits; RV64 is a no-op).
         pc = maskAddr(pc + dec->insn.length, addrBits);
@@ -558,22 +570,30 @@ private:
         Claim prior;
     };
 
-    // Backend decode: fetch up to 4 bytes (falling back to 2 so a
-    // compressed insn at a section/segment edge still decodes — the same
-    // reach the old readU16/readU32 pair had) and let the arch backend
-    // pick the encoding width. A decoded 4-byte insn may not run past
-    // the section end: the upper halfword could be unrelated data.
+    // Backend decode: fetch up to maxInsnBytes (4 for RISC-V — falling
+    // back so a compressed insn at a section/segment edge still decodes,
+    // 15 for x86-64) bounded by the section end, shrinking until the
+    // view backs the range, and let the arch backend pick the encoding
+    // width. A decoded insn longer than 2 bytes may not run past the
+    // section end: the tail could be unrelated data.
     bool decodeAt(Addr pc, Insn& insn) const {
         if (!backend_) return false;
-        auto bytes = elf_.view(pc, 4);
-        if (!bytes) bytes = elf_.view(pc, 2);
-        if (!bytes || bytes->size() < 2) return false;
+        const Addr send = elf_.sectionEnd(pc);
+        size_t want = backend_->maxInsnBytes();
+        if (send > pc && send - pc < want)
+            want = static_cast<size_t>(send - pc);
+        const size_t minFetch = backend_->minInsnBytes();
+        std::optional<std::span<const uint8_t>> bytes;
+        for (; want >= minFetch; --want) {
+            bytes = elf_.view(pc, want);
+            if (bytes) break;
+        }
+        if (!bytes || bytes->empty()) return false;
         Insn decoded;
         auto dec = backend_->decode(*bytes, pc);
         if (!dec.ok) return false;
-        if (dec->insn.length == 4) {
-            const Addr send = elf_.sectionEnd(pc);
-            if (send <= pc || send - pc < 4) return false;
+        if (dec->insn.length > 2) {
+            if (send <= pc || send - pc < dec->insn.length) return false;
         }
         insn = dec->insn;
         return true;

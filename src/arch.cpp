@@ -109,11 +109,99 @@ const ArchInfo& rv64Arch() {
     return kRv64;
 }
 
+// ---------------------------------------------------------------------------
+// x86-64 (System V AMD64 psABI) descriptor for the dc_x86 backend.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// GPR register ids follow the Zydis GPR64 enum order (see arch.hpp).
+constexpr uint32_t kX64Rax = 1;
+constexpr uint32_t kX64Rcx = 2;
+constexpr uint32_t kX64Rdx = 3;
+constexpr uint32_t kX64Rbx = 4;
+constexpr uint32_t kX64Rsp = 5;
+constexpr uint32_t kX64Rbp = 6;
+constexpr uint32_t kX64Rsi = 7;
+constexpr uint32_t kX64Rdi = 8;
+constexpr uint32_t kX64R8 = 9;
+constexpr uint32_t kX64R9 = 10;
+constexpr uint32_t kX64R10 = 11;
+constexpr uint32_t kX64R11 = 12;
+constexpr uint32_t kX64R12 = 13;
+constexpr uint32_t kX64R15 = 16;
+constexpr uint32_t kX64Xmm0 = 0x4000;
+constexpr uint32_t kX64Xmm15 = 0x400F;
+
+RegisterFile buildX64Regs() {
+    static const char* kGprNames[16] = {
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+        "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15",
+    };
+    RegisterFile file;
+    file.entries.reserve(32);
+    for (uint32_t i = 0; i < 16; ++i)
+        file.entries.push_back({i + 1, kGprNames[i], false});
+    for (uint32_t i = 0; i < 16; ++i)
+        file.entries.push_back({kX64Xmm0 + i, "xmm" + std::to_string(i), true});
+    return file;
+}
+
+CallingConv buildX64Conv() {
+    CallingConv conv;
+    // System V AMD64: integer args rdi, rsi, rdx, rcx, r8, r9; FP/SSE args
+    // xmm0..xmm7 as an independent sequence.
+    conv.intArgRegs = {kX64Rdi, kX64Rsi, kX64Rdx, kX64Rcx, kX64R8, kX64R9};
+    for (uint32_t i = 0; i < 8; ++i) conv.fpArgRegs.push_back(kX64Xmm0 + i);
+    conv.retReg = kX64Rax;
+    conv.fpRetReg = kX64Xmm0;
+    conv.stackPointer = kX64Rsp;
+    conv.framePointer = kX64Rbp;
+    conv.linkRegister = 0;   // x86 has no link register (call pushes retaddr)
+    conv.zeroReg = 0;        // no hard-wired zero register; id 0 unused
+    conv.intRegCount = 16;
+    conv.fpRegCount = 16;
+    conv.variadic = false;
+
+    // SysV caller-saved GPRs: rax, rcx, rdx, rsi, rdi, r8-r11. All XMM
+    // registers are volatile in the SysV psABI.
+    conv.callerSaved.insert(kX64Rax);
+    conv.callerSaved.insert(kX64Rcx);
+    conv.callerSaved.insert(kX64Rdx);
+    conv.callerSaved.insert(kX64Rsi);
+    conv.callerSaved.insert(kX64Rdi);
+    for (uint32_t r = kX64R8; r <= kX64R11; ++r) conv.callerSaved.insert(r);
+    for (uint32_t i = 0; i < 16; ++i)
+        conv.callerSaved.insert(kX64Xmm0 + i);
+    // Callee-saved: rbx, rsp, rbp, r12-r15.
+    conv.calleeSaved.insert(kX64Rbx);
+    conv.calleeSaved.insert(kX64Rsp);
+    conv.calleeSaved.insert(kX64Rbp);
+    for (uint32_t r = kX64R12; r <= kX64R15; ++r) conv.calleeSaved.insert(r);
+    return conv;
+}
+
+}  // namespace
+
+const ArchInfo& x64Arch() {
+    static const ArchInfo kX64 = [] {
+        ArchInfo a;
+        a.id = ArchId::X64;
+        a.addrBits = 64;
+        a.name = "x64";
+        a.regs = buildX64Regs();
+        a.conv = buildX64Conv();
+        return a;
+    }();
+    return kX64;
+}
+
 const ArchInfo* archById(ArchId id) {
     switch (id) {
         case ArchId::RV32: return &rv32Info();
         case ArchId::RV64: return &rv64Arch();
-        default: return nullptr;  // X86/X64/ARM/AARCH64/SLEIGH: TBD
+        case ArchId::X64: return &x64Arch();
+        default: return nullptr;  // X86/ARM/AARCH64/SLEIGH: TBD
     }
 }
 

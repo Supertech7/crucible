@@ -90,12 +90,36 @@ target_link_libraries(dc_arch PUBLIC dc)
 # link lines as needed (dc -> dc_arch -> dc resolves for exe/test links).
 target_link_libraries(dc PRIVATE dc_arch)
 
+# x86-64 backend (Phase 2): Zydis decoder/formatter (vendored
+# single-file amalgamation, MIT — see third_party/zydis/LICENSE) plus
+# the dc_x86 IArchBackend adapter under libs/dc_x86/. Zydis.c is plain
+# C (the amalgamation also supports C++, but C keeps its warnings and
+# compile time down). dc_x86 links dc_arch for the backend interface
+# and dc for ArchInfo/IR; it self-registers with backendFor() via
+# registerArchBackend — dc_arch cannot reference dc_x86 symbols (that
+# would be a static-lib cycle), see libs/dc_x86/src/x64_backend.cpp.
+add_library(dc_zydis STATIC third_party/zydis/Zydis.c)
+target_include_directories(dc_zydis PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zydis)
+# Without ZYDIS_STATIC_BUILD the amalgamation marks every API
+# __declspec(dllimport) and the definitions fail to compile; PUBLIC so
+# dc_x86 sources see the same non-dllimport declarations.
+target_compile_definitions(dc_zydis PUBLIC ZYDIS_STATIC_BUILD)
+
+add_library(dc_x86 STATIC
+    libs/dc_x86/src/x64_decode.cpp
+    libs/dc_x86/src/x64_lift.cpp
+    libs/dc_x86/src/x64_backend.cpp)
+target_link_libraries(dc_x86 PUBLIC dc_arch dc_zydis)
+
 if(MSVC)
     target_compile_options(dc PRIVATE /W4)
     target_compile_options(dc_arch PRIVATE /W4)
+    target_compile_options(dc_x86 PRIVATE /W4)
 else()
     target_compile_options(dc PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(dc_arch PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(dc_x86 PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 add_executable(riscv-decomp
@@ -109,7 +133,11 @@ add_executable(riscv-decomp
     src/cli/reproj.cpp
     src/cli/dbemit.cpp
 )
-target_link_libraries(riscv-decomp PRIVATE dc)
+# dc_x86 is linked so --image can decompile x86-64 BinaryImages: the
+# backend self-registers with backendFor() from a static initializer in
+# x64_backend.cpp (imagepipe.cpp touches x64Backend() to force the
+# static-lib object to be pulled).
+target_link_libraries(riscv-decomp PRIVATE dc dc_x86)
 
 if(MINGW)
     # Keep the tools self-contained when built with the MinGW toolchain.
@@ -1097,3 +1125,19 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_rv64_asm_tests>")
 endif()
 add_test(NAME dc_rv64_asm_tests COMMAND dc_rv64_asm_tests)
+
+# x86-64 backend tests (dc_x86): Zydis decode/format round-trips on
+# hand-encoded bytes, lift smoke over the supported subset, unsupported
+# -encoding rejection, and the backendFor() self-registration. Links
+# dc_x86 (which pulls dc_arch + dc + dc_zydis transitively). Self-
+# contained block appended at EOF to minimize merge friction.
+add_executable(dc_x86_tests tests/x64_backend_tests.cpp)
+target_link_libraries(dc_x86_tests PRIVATE dc_x86)
+if(MINGW)
+    target_link_options(dc_x86_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_x86_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_x86_tests>")
+endif()
+add_test(NAME dc_x86_tests COMMAND dc_x86_tests)

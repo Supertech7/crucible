@@ -1,0 +1,93 @@
+#pragma once
+
+// Internal helpers shared by the dc_x86 translation units (decode/format
+// and lift). Not part of the public interface — see x64_backend.cpp for
+// the backend class and the register-id/flag-id conventions.
+//
+// Register-id scheme (mirrors include/dc/arch.hpp x64Arch() docs):
+//   GPRs  : ids 1..16 in Zydis GPR64 enum order (rax=1, rcx=2, rdx=3,
+//           rbx=4, rsp=5, rbp=6, rsi=7, rdi=8, r8..r15=9..16).
+//   XMM   : ids 0x4000..0x400F (isFp entries in the register file).
+//   Flags : pseudo-register ids 0x600..0x604 (CF, ZF, SF, OF, PF) used by
+//           the lifter to model EFLAGS lazily; they are NOT members of
+//           ArchInfo::regs and sit clear of the frame-slot (<=0x500),
+//           CSE-temp (0x1000+) and SSA-split (>=0x2000) pseudo ranges.
+
+#include "dc/arch_backend.hpp"
+
+#include <Zydis.h>
+
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace dc {
+namespace x64 {
+
+// Canonical GPR ids for implicit operands (matches the x64Arch()
+// register-id scheme: Zydis GPR64 enum order, rax=1 .. r15=16).
+constexpr uint32_t kRax = 1;
+constexpr uint32_t kRcx = 2;
+constexpr uint32_t kRdx = 3;
+constexpr uint32_t kRsp = 5;
+constexpr uint32_t kRbp = 6;
+
+// Decode `bytes` at `pc` into IR via the lifter in x64_lift.cpp. On any
+// decode failure or unsupported encoding the result is an opaque
+// kUnsupportedSyscall marker + Fall terminator.
+LiftedInsn liftInstruction(Addr pc, std::span<const uint8_t> bytes);
+
+// Shared decoder/formatter instances. Zydis decode/format entry points
+// take `const` context pointers and do not mutate them, so one
+// process-wide instance per role is safe (magic-static init is
+// thread-safe).
+const ZydisDecoder& decoder();
+const ZydisFormatter& formatter();
+
+// Decode `bytes` at `pc` into `insn` + `operands` (operand array must
+// hold ZYDIS_MAX_OPERAND_COUNT entries). Returns false on failure or
+// when the buffer is too short / the encoding invalid.
+bool decodeFull(std::span<const uint8_t> bytes, Addr pc,
+                ZydisDecodedInstruction& insn,
+                ZydisDecodedOperand* operands);
+
+// Map any GPR-class Zydis register (8/16/32/64-bit, incl. REX-extended
+// forms) to the canonical 64-bit GPR id (1..16). Returns 0 when `reg` is
+// not a general-purpose register. High-byte registers AH/CH/DH/BH map to
+// their enclosing GPR — callers that need the byte offset must special-
+// case them (the v1 lifter rejects them).
+uint32_t gprId(ZydisRegister reg);
+
+// True when `reg` is one of the legacy high-byte registers
+// (AH/CH/DH/BH) — the v1 lifter cannot address them (they alias bits
+// [15:8] of the low word, not bits [7:0]).
+bool isHighByteReg(ZydisRegister reg);
+
+// Map an XMM register to its IR id (0x4000..0x400F). Returns 0 for
+// non-XMM or xmm16+ registers.
+uint32_t xmmId(ZydisRegister reg);
+
+// Logical operand width in bits. Prefers the decoded operand's `size`
+// field; falls back to the register width for register operands.
+int operandWidthBits(const ZydisDecodedOperand& op);
+
+// EFLAGS pseudo-register ids (see file header).
+constexpr uint32_t kFlagCF = 0x600;
+constexpr uint32_t kFlagZF = 0x601;
+constexpr uint32_t kFlagSF = 0x602;
+constexpr uint32_t kFlagOF = 0x603;
+constexpr uint32_t kFlagPF = 0x604;
+
+// Scratch pseudo-register used by multi-statement expansions that need a
+// temporary (xchg, pop r/m). 0x60F is clear of flags (0x600-0x604) and of
+// every documented pseudo range.
+constexpr uint32_t kScratchReg = 0x60f;
+
+// Syscall pseudo-number marking an instruction the v1 lifter does not
+// model. Syscall statements are opaque side effects: passes never delete
+// them, so an unsupported insn can never silently vanish from the IR.
+// emit currently renders unknown syscall markers as a generic comment.
+constexpr uint32_t kUnsupportedSyscall = 0xffff;
+
+}  // namespace x64
+}  // namespace dc
