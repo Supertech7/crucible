@@ -43,6 +43,7 @@ add_library(dc
     src/emit/emit_emit.cpp
     src/emit/emit_doc.cpp
     src/dwarf.cpp
+    src/pdb.cpp
     src/ssa.cpp
     src/interp.cpp
     src/project.cpp
@@ -988,3 +989,18 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_demangle_tests>")
 endif()
 add_test(NAME dc_demangle_tests COMMAND dc_demangle_tests)
+
+# PDB (MSF 7.0) parser tests (dc_lang item): synthetic MSF/PDB container,
+# DBI modules/contributions, symbol records, TPI type records and
+# malformed-input hardening. Self-contained block appended at the end of
+# the test section to minimize merge friction.
+add_executable(dc_pdb_tests tests/pdb_tests.cpp)
+target_link_libraries(dc_pdb_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_pdb_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_pdb_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_pdb_tests>")
+endif()
+add_test(NAME dc_pdb_tests COMMAND dc_pdb_tests)
