@@ -46,7 +46,12 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         for (int i = 0; i < count; ++i) {
             const uint32_t paramReg = arch.conv.intArgRegAt(i);
             const auto tit = pit->second.find(paramReg);
-            if (tit == pit->second.end() || tit->second != "uint32_t") continue;
+            if (tit == pit->second.end()) continue;
+            // Unsigned word-width params feed back their unsigned scalar:
+            // "uint32_t" on RV32, "uint64_t" on RV64 (a genuinely-32-bit
+            // "uint32_t" param still feeds back U32).
+            const ScalarTy fb = scalarTyFromName(tit->second, arch);
+            if (fb != ScalarTy::U32 && fb != ScalarTy::U64) continue;
             uint32_t src = arch.conv.zeroReg;
             if (i < explicitCount) {
                 if (argExprs[i] && argExprs[i]->kind == Expr::Kind::Reg)
@@ -54,7 +59,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
             } else {
                 src = paramReg;
             }
-            if (src != arch.conv.zeroReg) callArgDefs[src].push_back(ScalarTy::U32);
+            if (src != arch.conv.zeroReg) callArgDefs[src].push_back(fb);
         }
     };
 
@@ -78,13 +83,13 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                     if (callReturns && stmt.callee &&
                         stmt.callee->kind == Expr::Kind::Imm) {
                         const auto it = callReturns->find(
-                            static_cast<Addr>(static_cast<uint32_t>(stmt.callee->imm)));
+                            static_cast<Addr>(stmt.callee->imm));
                         if (it != callReturns->end()) {
                             callRetDefs[arch.conv.retReg].push_back(scalarTyFromName(it->second, arch));
                         }
                     }
                     if (stmt.callee && stmt.callee->kind == Expr::Kind::Imm)
-                        argTypeFeedback(static_cast<Addr>(static_cast<uint32_t>(stmt.callee->imm)),
+                        argTypeFeedback(static_cast<Addr>(stmt.callee->imm),
                                         stmt.args, 0);
                     break;
                 case StmtKind::Syscall:
@@ -214,6 +219,10 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                 c.narrow = s;
             } else if (s == ScalarTy::U32) {
                 c.kind = CandKind::U32;
+            } else if (s == ScalarTy::U64) {
+                c.kind = CandKind::U64;
+            } else if (s == ScalarTy::I64) {
+                c.kind = CandKind::I64;
             } else {
                 c.kind = CandKind::I32;
             }
@@ -235,23 +244,31 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         if (ait != callArgDefs.end()) {
             for (ScalarTy s : ait->second) cands.push_back(scalarTyToCand(s, arch));
         }
+        // The register word scalar: int64_t/uint64_t on 64-bit targets,
+        // int32_t/uint32_t on RV32 (word width = arch.addrBits).
+        const ScalarTy wordSigned =
+            arch.addrBits >= 64 ? ScalarTy::I64 : ScalarTy::I32;
+        const ScalarTy wordUnsigned =
+            arch.addrBits >= 64 ? ScalarTy::U64 : ScalarTy::U32;
         if (cands.empty()) {
             // Live-in or call/syscall-defined only. A parameter consumed
             // exclusively inside unsigned-semantic operands (divu/remu/srl/
             // unsigned compares) with no signed-sensitive or signed-self-cast
-            // use may honestly be uint32_t — every signed-sensitive site
-            // prints its own cast anyway, and this lets the emitter drop the
-            // redundant (uint32_t) wrappers on the unsigned ops themselves.
+            // use may honestly be the unsigned word type — every
+            // signed-sensitive site prints its own cast anyway, and this
+            // lets the emitter drop the redundant (uintN_t) wrappers on the
+            // unsigned ops themselves.
             const auto uit = uses.find(r);
             if (uit != uses.end()) {
                 const UseInfo& u = uit->second;
                 if (u.unsignedUse && !u.signedUse && !u.signedCastUse &&
                     !u.addrExact)
-                    return ScalarTy::U32;
+                    return wordUnsigned;
             }
-            return ScalarTy::I32;
+            return wordSigned;
         }
         bool sawNarrow = false, sawI32 = false, sawU32 = false, sawI8or16 = false;
+        bool sawI64 = false, sawU64 = false;
         ScalarTy narrow = ScalarTy::I32;
         bool narrowConflict = false;
         std::vector<int64_t> wildImms;
@@ -263,7 +280,8 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                 case CandKind::Narrow:
                     sawNarrow = true;
                     if (c.narrow == ScalarTy::I8 || c.narrow == ScalarTy::I16) sawI8or16 = true;
-                    if (narrow == ScalarTy::I32 && !sawI32 && !sawU32) narrow = c.narrow;
+                    if (narrow == ScalarTy::I32 && !sawI32 && !sawU32 &&
+                        !sawI64 && !sawU64) narrow = c.narrow;
                     else if (narrow != c.narrow) narrowConflict = true;
                     break;
                 case CandKind::I32:
@@ -272,24 +290,43 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                 case CandKind::U32:
                     sawU32 = true;
                     break;
+                case CandKind::I64:
+                    sawI64 = true;
+                    break;
+                case CandKind::U64:
+                    sawU64 = true;
+                    break;
                 case CandKind::Copy:
                     break;  // unresolved copies act as wild
             }
         }
-        ScalarTy result = ScalarTy::I32;
-        if (sawNarrow && !narrowConflict && !sawI32 && !sawU32) {
+        const bool sawWide64 = sawI64 || sawU64;
+        ScalarTy result = wordSigned;
+        if (sawNarrow && !narrowConflict && !sawI32 && !sawU32 && !sawWide64) {
             result = narrow;
             for (int64_t imm : wildImms) {
                 if (!immFits(result, imm, arch)) {
-                    result = ScalarTy::I32;
+                    result = wordSigned;
                     break;
                 }
             }
+        } else if (sawWide64) {
+            // 64-bit word evidence dominates narrower defs: unsigned only
+            // when every word-width def is unsigned and no signed evidence
+            // (32-bit signed or signed-narrow) exists.
+            result = (sawU64 && !sawI64 && !sawI32 && !sawI8or16)
+                         ? wordUnsigned
+                         : wordSigned;
         } else if (sawU32 && !sawI32 && !sawI8or16) {
             // Unsigned-wide defs; unsigned narrow defs fit inside uint32_t.
             result = ScalarTy::U32;
+        } else if (sawI32) {
+            // Genuine 32-bit data (e.g. an RV64 `lw`): the register holds
+            // a 32-bit value, so it names int32_t even though the word
+            // type is 64-bit. sawU32+sawI32 stays signed (I32 wins).
+            result = ScalarTy::I32;
         } else if (!sawNarrow && !sawI32 && !sawU32) {
-            result = ScalarTy::I32;  // only wilds/copies: default
+            result = wordSigned;  // only wilds/copies: default to word
         }
         return result;
     };
@@ -305,11 +342,13 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         }
         if (!changed) break;
     }
-    // Signed-sensitive uses demote uint32_t to int32_t.
+    // Signed-sensitive uses demote the unsigned scalars to their signed
+    // counterparts (uint32_t -> int32_t, uint64_t -> int64_t).
     for (uint32_t r : allRegs) {
-        if (ty[r] == ScalarTy::U32) {
+        if (ty[r] == ScalarTy::U32 || ty[r] == ScalarTy::U64) {
             auto uit = uses.find(r);
-            if (uit != uses.end() && uit->second.signedUse) ty[r] = ScalarTy::I32;
+            if (uit != uses.end() && uit->second.signedUse)
+                ty[r] = ty[r] == ScalarTy::U32 ? ScalarTy::I32 : ScalarTy::I64;
         }
     }
 
@@ -1046,11 +1085,14 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
     for (uint32_t r : allRegs) {
         // A pointer candidate whose every address access is a single width
         // recovers that element type: all width-1 -> uint8_t *, all
-        // width-2 -> uint16_t *, otherwise int32_t *. Element arithmetic
-        // is then plain indexing; mixed widths stay int32_t *.
-        const char* ptrName = "int32_t *";
+        // width-2 -> uint16_t *, all width-4 -> int32_t *, and (on 64-bit
+        // targets) all width-8 -> int64_t *. Mixed/unknown widths fall
+        // back to the register-word pointer: int64_t * on RV64, int32_t *
+        // on RV32. Element arithmetic is then plain indexing.
+        std::string ptrName = std::string(wordIntType(arch)) + " *";
         if (effMask[r] == (1u << 1)) ptrName = "uint8_t *";
         else if (effMask[r] == (1u << 2)) ptrName = "uint16_t *";
+        else if (effMask[r] == (1u << 4)) ptrName = "int32_t *";
         out[r] = ptrCand[r] ? ptrName : scalarName(ty[r], arch);
     }
     // Registers that *wanted* pointer candidacy — they have address uses —

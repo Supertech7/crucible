@@ -618,15 +618,27 @@ const char* scalarName(ScalarTy t, const ArchInfo& arch) {
         case ScalarTy::U16: return "uint16_t";
         case ScalarTy::I32: return "int32_t";
         case ScalarTy::U32: return "uint32_t";
-        default: return "int32_t";
+        case ScalarTy::I64: return "int64_t";
+        case ScalarTy::U64: return "uint64_t";
+        // Unknown and word-width signed scalars both name the register
+        // word type: int32_t on RV32, int64_t on 64-bit targets.
+        default: return wordIntType(arch);
     }
 }
 
 // What a definition's root expression contributes to the register's type.
+// "Word" candidates key off the arch's integer data width (= addrBits):
+// a full-register definition is I32/U32 evidence on RV32 and I64/U64 on
+// RV64. Sub-word loads keep their data width on every arch (a width-4
+// load is 32-bit data even on RV64).
 
 Cand classifyDef(const ExprPtr& v, const ArchInfo& arch) {
     Cand c;
     if (!v) return c;
+    const CandKind wordI =
+        arch.addrBits >= 64 ? CandKind::I64 : CandKind::I32;
+    const CandKind wordU =
+        arch.addrBits >= 64 ? CandKind::U64 : CandKind::U32;
     switch (v->kind) {
         case Expr::Kind::Load:
             if (v->width == 1) {
@@ -635,6 +647,16 @@ Cand classifyDef(const ExprPtr& v, const ArchInfo& arch) {
             } else if (v->width == 2) {
                 c.kind = CandKind::Narrow;
                 c.narrow = v->signExt ? ScalarTy::I16 : ScalarTy::U16;
+            } else if (v->width * 8 >= arch.addrBits) {
+                // Full-register load: the register holds a word-width
+                // value (RV64 `ld`, RV32 `lw`/`lwu`). Signed is the
+                // conservative default, matching the historical I32.
+                c.kind = wordI;
+            } else {
+                // Sub-word data load wider than 2 bytes (RV64 `lw`/`lwu`):
+                // 32-bit data on a 64-bit register — keep the historical
+                // 32-bit candidate.
+                c.kind = CandKind::I32;
             }
             return c;
         case Expr::Kind::Imm:
@@ -656,23 +678,35 @@ Cand classifyDef(const ExprPtr& v, const ArchInfo& arch) {
             if (v->binOp == BinOp::DivU || v->binOp == BinOp::RemU ||
                 v->binOp == BinOp::Shr || v->binOp == BinOp::MulHU ||
                 v->binOp == BinOp::MulHSU) {
-                c.kind = CandKind::U32;
+                c.kind = wordU;
+            } else {
+                c.kind = wordI;
             }
             return c;
         default:
+            c.kind = wordI;
             return c;
     }
 }
 
 // Interprocedural return types arrive as emitter type names; only the scalar
-// kinds participate (pointer returns collapse to int32_t at emission anyway).
+// kinds participate (pointer returns collapse to the word int type at
+// emission anyway, so an unrecognized name defaults to the signed word).
 ScalarTy scalarTyFromName(const std::string& name, const ArchInfo& arch) {
     if (name == "int8_t") return ScalarTy::I8;
     if (name == "uint8_t") return ScalarTy::U8;
     if (name == "int16_t") return ScalarTy::I16;
     if (name == "uint16_t") return ScalarTy::U16;
+    if (name == "int32_t") return ScalarTy::I32;
     if (name == "uint32_t") return ScalarTy::U32;
-    return ScalarTy::I32;
+    if (arch.addrBits >= 64) {
+        // 64-bit scalar names exist only on 64-bit targets; on RV32 they
+        // collapse to the historical signed-word default below.
+        if (name == "int64_t") return ScalarTy::I64;
+        if (name == "uint64_t") return ScalarTy::U64;
+    }
+    // Pointer/other names collapse to the signed register word.
+    return arch.addrBits >= 64 ? ScalarTy::I64 : ScalarTy::I32;
 }
 
 Cand scalarTyToCand(ScalarTy s, const ArchInfo& arch) {
@@ -683,6 +717,10 @@ Cand scalarTyToCand(ScalarTy s, const ArchInfo& arch) {
         c.narrow = s;
     } else if (s == ScalarTy::U32) {
         c.kind = CandKind::U32;
+    } else if (s == ScalarTy::U64) {
+        c.kind = CandKind::U64;
+    } else if (s == ScalarTy::I64) {
+        c.kind = CandKind::I64;
     }
     return c;
 }
@@ -875,7 +913,9 @@ void scanAddrRoot(const ExprPtr& e, std::unordered_map<uint32_t, UseInfo>& uses,
     // zero (pure constant) or several (p + q, p + p) are not pointer uses.
     if (clean && bases.size() == 1) {
         uses[bases[0]].addrExact = true;
-        if (width > 0 && width <= 5) uses[bases[0]].addrWidthMask |= 1u << width;
+        // Width is the access size in bytes (1,2,4,8); bit `1 << width`
+        // records it. Width 8 exists only on 64-bit targets.
+        if (width > 0 && width <= 8) uses[bases[0]].addrWidthMask |= 1u << width;
     } else {
         for (uint32_t r : bases) {
             uses[r].other = true;
@@ -1023,39 +1063,55 @@ ExprPtr foldConstDataLoad(const ExprPtr& e, const ProgramView& elf, int depth,
             return Expr::makeUn(e->unOp, foldConstDataLoad(e->lhs, elf, depth + 1, widths));
         case Expr::Kind::Load: {
             const ExprPtr addr = foldConstDataLoad(e->lhs, elf, depth + 1, widths);
+            const bool addrOk =
+                addr->kind == Expr::Kind::Imm && addr->imm >= 0 &&
+                static_cast<uint64_t>(addr->imm) <=
+                    maskAddr(std::numeric_limits<Addr>::max(), arch.addrBits);
+            const Addr a = addrOk ? static_cast<Addr>(addr->imm) : Addr{0};
             // FP loads (flw/fld) fold to FImm bit patterns from rodata —
             // this is how literal-pool constants reach FP registers.
-            if (e->fpSize && (e->fpSize == 4 || e->fpSize == 8) &&
-                addr->kind == Expr::Kind::Imm &&
-                addr->imm >= 0 && addr->imm <= 0xffffffffLL &&
-                elf.isReadOnlyData(static_cast<uint32_t>(addr->imm), e->fpSize)) {
-                if (auto bytes = elf.view(static_cast<uint32_t>(addr->imm), e->fpSize)) {
+            if (e->fpSize && (e->fpSize == 4 || e->fpSize == 8) && addrOk &&
+                elf.isReadOnlyData(a, e->fpSize)) {
+                if (auto bytes = elf.view(a, e->fpSize)) {
                     uint64_t v = 0;
                     for (uint32_t i = 0; i < e->fpSize; ++i)
                         v |= static_cast<uint64_t>((*bytes)[i]) << (8 * i);
                     return Expr::makeFImm(static_cast<int64_t>(v), e->fpSize);
                 }
             }
+            // Widths 1/2/4 are sub-word data on every arch; the register
+            // word width (4 on RV32, 8 on RV64) folds too — `ld` from
+            // rodata yields the same 64-bit constant the register holds.
             if (!e->fpSize &&
-                (e->width == 1 || e->width == 2 || e->width == 4) &&
-                addr->kind == Expr::Kind::Imm &&
-                addr->imm >= 0 && addr->imm <= 0xffffffffLL &&
-                elf.isReadOnlyData(static_cast<uint32_t>(addr->imm), e->width)) {
-                if (auto bytes = elf.view(static_cast<uint32_t>(addr->imm), e->width)) {
+                (e->width == 1 || e->width == 2 || e->width == 4 ||
+                 e->width * 8 == arch.addrBits) &&
+                addrOk &&
+                elf.isReadOnlyData(a, e->width)) {
+                if (auto bytes = elf.view(a, e->width)) {
                     // The fold erases the access; record its width and sign
                     // so object typing can still see read-only-data loads.
-                    if (widths && elf.objectAt(static_cast<uint32_t>(addr->imm))) {
-                        auto& ai = (*widths)[static_cast<uint32_t>(addr->imm)];
+                    if (widths && elf.objectAt(a)) {
+                        auto& ai = (*widths)[a];
                         ai.widths.insert(e->width);
                         ai.loadSignExt.insert(e->signExt);
                     }
-                    uint32_t v = 0;
+                    uint64_t v = 0;
                     for (uint32_t i = 0; i < e->width; ++i)
-                        v |= static_cast<uint32_t>((*bytes)[i]) << (8 * i);
-                    const uint32_t mask = e->width == 4 ? 0xffffffffu
-                                                        : ((1u << (e->width * 8)) - 1u);
-                    if (e->signExt && (v & (1u << (e->width * 8 - 1)))) v |= ~mask;
-                    return Expr::makeImm(static_cast<int32_t>(v));
+                        v |= static_cast<uint64_t>((*bytes)[i]) << (8 * i);
+                    const uint64_t mask = e->width >= 8
+                        ? ~uint64_t{0}
+                        : ((uint64_t{1} << (e->width * 8)) - 1u);
+                    if (e->signExt && (v & (uint64_t{1} << (e->width * 8 - 1))))
+                        v |= ~mask;
+                    // On RV32 the IR stores the access result as a
+                    // sign-extended int32 (the historical spelling); on
+                    // 64-bit targets the register holds the value extended
+                    // to XLEN, which is what `v` now carries.
+                    const int64_t imm = arch.addrBits >= 64
+                        ? static_cast<int64_t>(v)
+                        : static_cast<int64_t>(
+                              static_cast<int32_t>(static_cast<uint32_t>(v)));
+                    return Expr::makeImm(imm);
                 }
             }
             return Expr::makeLoad(addr, e->width, e->signExt, e->fpSize);

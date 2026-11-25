@@ -816,21 +816,21 @@ LoadTempMap collectLoadTemps(const Function& fn, StructMap& structs,
 }
 
 
-// Container declarator types for bitfield groups.
+// Container declarator types for bitfield groups — named by the
+// container's byte width, so a 64-bit container spells int64_t/uint64_t.
 std::string unsignedContainerCtype(int widthBytes) {
-    return widthBytes == 1 ? "uint8_t" : widthBytes == 2 ? "uint16_t"
-                                                        : "uint32_t";
+    return uintTypeForWidth(widthBytes * 8);
 }
 
 
 std::string signedContainerCtype(int widthBytes) {
-    return widthBytes == 1 ? "int8_t" : widthBytes == 2 ? "int16_t"
-                                                      : "int32_t";
+    return intTypeForWidth(widthBytes * 8);
 }
 
 
 bool isSignedIntCtype(const std::string& t) {
-    return t == "int8_t" || t == "int16_t" || t == "int32_t";
+    return t == "int8_t" || t == "int16_t" || t == "int32_t" ||
+           t == "int64_t";
 }
 
 
@@ -942,6 +942,8 @@ void recoverBitfields(const Function& fn, StructMap& structs,
                                     m.ctype = "uint16_t";
                                 else if (m.ctype == "int32_t")
                                     m.ctype = "uint32_t";
+                                else if (m.ctype == "int64_t")
+                                    m.ctype = "uint64_t";
                             }
                         } else {
                             m.name = sanitizeName(prefix + "_b" +

@@ -103,7 +103,7 @@ const CalleeTypes::Info* CalleeTypes::info(const ProgramView& elf, Addr addr) {
                     const std::string pt = ai.regs.isFp(r)
                         ? std::string("double")
                         : (t != types.end() ? t->second
-                                            : std::string("int32_t"));
+                                            : std::string(wordIntType(ai)));
                     result.regTypes[r] = pt;
                     result.params.push_back(pt);
                 }
@@ -199,6 +199,7 @@ int ctypeBitWidth(const std::string& t) {
     if (t == "int8_t" || t == "uint8_t") return 8;
     if (t == "int16_t" || t == "uint16_t") return 16;
     if (t == "int32_t" || t == "uint32_t") return 32;
+    if (t == "int64_t" || t == "uint64_t") return 64;
     return 0;
 }
 
@@ -206,7 +207,8 @@ int ctypeBitWidth(const std::string& t) {
 // Declarator type for a DWARF bitfield member: keeps the DWARF signedness
 // when the canonical type is wide enough for `bits`, else widens to the
 // smallest unsigned type that fits. Returns "" when `bits` exceeds 32 —
-// the canonical vocabulary has no wider integer type.
+// bitfield members are at most a machine word and the access idioms only
+// model <=32-bit extracts.
 std::string bitfieldCtype(const std::string& t, int bits) {
     if (bits <= 0 || bits > 32) return {};
     if (!t.empty() && ctypeBitWidth(t) >= bits) return t;

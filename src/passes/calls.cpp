@@ -197,7 +197,7 @@ void foldConstCalls(std::vector<Function>& fns, const ArchInfo& arch) {
                         auxDone = true;
                     }
                     const auto calleeIt =
-                        byAddr.find(static_cast<uint32_t>(call.callee->imm));
+                        byAddr.find(static_cast<Addr>(call.callee->imm));
                     if (calleeIt == byAddr.end()) continue;
                     if (!call.resultUsed) {
                         // Dead pure-call elimination: the result is unused,
@@ -505,7 +505,7 @@ void inlineTrivialCallees(std::vector<Function>& fns, const ArchInfo& arch) {
             for (const auto& s : b.stmts) {
                 if (s.kind == StmtKind::Call && s.callee &&
                     s.callee->kind == Expr::Kind::Imm) {
-                    ++sites[static_cast<Addr>(static_cast<uint32_t>(s.callee->imm))];
+                    ++sites[static_cast<Addr>(s.callee->imm)];
                 }
             }
             const Terminator& t = b.term;
@@ -551,7 +551,7 @@ void inlineTrivialCallees(std::vector<Function>& fns, const ArchInfo& arch) {
                 if (lifted && s.kind == StmtKind::Call && s.callee &&
                     s.callee->kind == Expr::Kind::Imm) {
                     const Addr addr =
-                        static_cast<Addr>(static_cast<uint32_t>(s.callee->imm));
+                        static_cast<Addr>(s.callee->imm);
                     const auto sit = sites.find(addr);
                     if (sit != sites.end() && sit->second == 1 &&
                         isCandidate(addr)) {

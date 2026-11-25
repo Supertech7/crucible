@@ -28,10 +28,10 @@ using Addr = uint64_t;
 
 // Supported/planned backends (BUILD_PLAN Phase 2 ordering:
 // RV32 -> RV64 -> x86/x86-64 -> ARM/AArch64, plus the Tier-2 SLEIGH bridge).
-// Only RV32 has a descriptor today; archById() returns nullptr for the rest.
+// RV32 and RV64 have descriptors; archById() returns nullptr for the rest.
 enum class ArchId : uint8_t {
-    RV32,     // implemented (this header's only live descriptor)
-    RV64,     // planned Tier-1
+    RV32,     // implemented
+    RV64,     // implemented (LP64D descriptor; decoder/lifter in dc_arch)
     X86,      // planned Tier-1
     X64,      // planned Tier-1
     ARM,      // planned Tier-1 (ARMv7/Thumb-2)
@@ -225,8 +225,15 @@ struct ArchInfo {
 // shared instance — callers hold `const ArchInfo&`.
 const ArchInfo& rv32Arch();
 
+// The RV64 (LP64) descriptor: same 32 integer + 32 FP register ids and the
+// same integer calling convention as RV32 (the psABI register assignments
+// are identical; only the element width differs, carried by addrBits=64).
+// The FP register file is listed for completeness even though the current
+// RV64 decoder rejects the F/D extension.
+const ArchInfo& rv64Arch();
+
 // Descriptor lookup by id. Returns nullptr for architectures that have no
-// descriptor yet (everything except RV32 at this slice).
+// descriptor yet (everything except RV32/RV64 at this slice).
 const ArchInfo* archById(ArchId id);
 
 // Address-width helpers. maskAddr truncates an Addr to the architecture's
@@ -238,6 +245,54 @@ inline Addr maskAddr(Addr addr, uint8_t addrBits) {
 }
 inline Addr maskAddr(Addr addr, const ArchInfo& arch) {
     return maskAddr(addr, arch.addrBits);
+}
+
+// ---------------------------------------------------------------------------
+// Emitted-C type-name helpers
+// ---------------------------------------------------------------------------
+//
+// Canonical type names are <stdint.h> spellings only — never `long` /
+// `unsigned long`, which are 32-bit under MSVC's LLP64 model. Names are
+// selected by DATA width in bits, not by the access that produced the
+// value: a width-4 load is int32_t on every arch, while a full-register
+// ("word") value is int32_t on RV32 and int64_t on RV64/X64/ARM64.
+//
+// The word width is the architecture's integer data width. For every
+// supported target it equals addrBits (RV32=32, RV64/X64/ARM64=64), so
+// wordIntType/wordUintType key off arch.addrBits; a future arch whose
+// data width diverges from its address width would add a dataBits field.
+
+// Signed/unsigned stdint name for a data width in bits. Widths above 32
+// map to the 64-bit names (the widest integer type the emitter knows);
+// sub-byte widths are not representable and also fall through.
+inline const char* intTypeForWidth(unsigned bits) {
+    if (bits <= 8) return "int8_t";
+    if (bits <= 16) return "int16_t";
+    if (bits <= 32) return "int32_t";
+    return "int64_t";
+}
+inline const char* uintTypeForWidth(unsigned bits) {
+    if (bits <= 8) return "uint8_t";
+    if (bits <= 16) return "uint16_t";
+    if (bits <= 32) return "uint32_t";
+    return "uint64_t";
+}
+
+// Integer word width in bits (arch.addrBits — see the note above).
+inline unsigned wordBits(const ArchInfo& arch) { return arch.addrBits; }
+
+// Signed/unsigned C type name for a full-register ("word") value:
+// int32_t/uint32_t on RV32, int64_t/uint64_t on RV64 and later 64-bit
+// targets.
+inline const char* wordIntType(const ArchInfo& arch) {
+    return intTypeForWidth(wordBits(arch));
+}
+inline const char* wordUintType(const ArchInfo& arch) {
+    return uintTypeForWidth(wordBits(arch));
+}
+// Signedness-selected word type name.
+inline const char* wordTypeName(bool isUnsigned, const ArchInfo& arch) {
+    return isUnsigned ? wordUintType(arch) : wordIntType(arch);
 }
 
 }  // namespace dc

@@ -176,7 +176,7 @@ void collectEmitAddrs(const Function& fn, const ProgramView& elf,
         for (const Stmt& s : b.stmts) {
             if (s.kind == StmtKind::Call && s.callee &&
                 s.callee->kind == Expr::Kind::Imm)
-                out.insert(static_cast<Addr>(static_cast<uint32_t>(s.callee->imm)));
+                out.insert(static_cast<Addr>(s.callee->imm));
         }
     }
     for (const ElfSymbol& sym : elf.symbols())
@@ -2841,10 +2841,14 @@ public:
                         const char* bt = g.hasSigned
                                               ? (g.widthBytes == 1   ? "int8_t"
                                                  : g.widthBytes == 2 ? "int16_t"
-                                                                     : "int32_t")
+                                                     : g.widthBytes == 4
+                                                           ? "int32_t"
+                                                           : "int64_t")
                                               : (g.widthBytes == 1   ? "uint8_t"
                                                  : g.widthBytes == 2 ? "uint16_t"
-                                                                     : "uint32_t");
+                                                     : g.widthBytes == 4
+                                                           ? "uint32_t"
+                                                           : "uint64_t");
                         int bitCur = 0;
                         for (const auto& m : g.members) {
                             if (m.lo > bitCur)
@@ -2885,7 +2889,7 @@ public:
                     out += "    uint8_t _pad_" + std::to_string(cursor) + "[" +
                            std::to_string(m.off - cursor) + "];\n";
                 out += "    " + m.ctype + " " + m.name + ";\n";
-                cursor = m.off + frameFieldSize(m.ctype);
+                cursor = m.off + frameFieldSize(m.ctype, arch_);
             }
             out += "  };\n";
         }
@@ -3063,6 +3067,7 @@ public:
                         if (ft == "int8_t") ft = "uint8_t";
                         else if (ft == "int16_t") ft = "uint16_t";
                         else if (ft == "int32_t") ft = "uint32_t";
+                        else if (ft == "int64_t") ft = "uint64_t";
                         out += "    " + ft + " " + m.name + " : " +
                                std::to_string(m.bitSize) + ";\n";
                         bitCur = m.bitOffset + m.bitSize;
@@ -3077,13 +3082,12 @@ public:
                     padBitsTo(mbit);
                     std::string ft = m.type;
                     if (ft.empty())
-                        ft = m.width == 1 ? "int8_t"
-                             : m.width == 2 ? "int16_t" : "int32_t";
+                        ft = intTypeForWidth(m.width * 8);
                     out += "    " + ft + " " + m.name + ";\n";
                     cursor = m.offset +
                              std::max<int64_t>(
                                  std::max<int64_t>(m.width, 0),
-                                 frameFieldSize(ft));
+                                 frameFieldSize(ft, arch_));
                     bitCur = cursor * 8;
                 }
                 out += "  };\n";
@@ -3619,10 +3623,15 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     // the register contract — arguments in, result in a0 — by passing a0
     // through unchanged. Privileged pseudo-syscalls stay comments.
     if (anySyscall) {
-        out += "static inline int32_t dc_ecall(int32_t a0,int32_t a1,int32_t a2,int32_t a3,"
-               "int32_t a4,int32_t a5,int32_t a6,int32_t a7){return a0;}\n";
-        out += "static inline int32_t dc_ebreak(int32_t a0,int32_t a1,int32_t a2,int32_t a3,"
-               "int32_t a4,int32_t a5,int32_t a6,int32_t a7){return a0;}\n\n";
+        // Helper boundary uses the machine word type: int32_t on RV32,
+        // int64_t on 64-bit targets.
+        const std::string wi = wordIntType(arch);
+        out += "static inline " + wi + " dc_ecall(" + wi + " a0," + wi +
+               " a1," + wi + " a2," + wi + " a3," + wi + " a4," + wi +
+               " a5," + wi + " a6," + wi + " a7){return a0;}\n";
+        out += "static inline " + wi + " dc_ebreak(" + wi + " a0," + wi +
+               " a1," + wi + " a2," + wi + " a3," + wi + " a4," + wi +
+               " a5," + wi + " a6," + wi + " a7){return a0;}\n\n";
     }
 
     // CSR state is global machine state: declare every referenced CSR once
@@ -3631,8 +3640,11 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     {
         std::set<uint32_t> csrs;
         for (const auto& fn : functions) collectFnCsr(fn, csrs);
+        // CSR state is XLEN bits wide: uint32_t on RV32, uint64_t on
+        // 64-bit targets.
+        const std::string wu = wordUintType(arch);
         for (uint32_t c : csrs)
-            out += "static volatile uint32_t " + csrLvalue(c) + ";\n";
+            out += "static volatile " + wu + " " + csrLvalue(c) + ";\n";
         if (!csrs.empty()) out += "\n";
     }
 
@@ -3652,7 +3664,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     // Objects accessed only as a single scalar width emit as scalars; the
     // map is shared by the global declarations and every function body.
     const ScalarObjectMap scalarObjs =
-        scalarObjectTypes(functions, elf, preFoldAccesses);
+        scalarObjectTypes(functions, elf, preFoldAccesses, arch);
 
     // Interprocedural return types: resolve every direct-call target once
     // (shared callee cache) so prototypes and bodies agree on a0's type.
@@ -3716,7 +3728,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
             for (const auto& stmt : block.stmts) {
                 if (stmt.kind == StmtKind::Call && stmt.callee && stmt.callee->kind == Expr::Kind::Imm) {
                     const Addr target =
-                        static_cast<Addr>(static_cast<uint32_t>(stmt.callee->imm));
+                        static_cast<Addr>(stmt.callee->imm);
                     if (!selected.count(target)) externals.insert(target);
                 }
             }
@@ -3745,7 +3757,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         int arity = -1;
         bool returnsValue = true;
         bool variadic = false;
-        std::string retType = "int32_t";
+        std::string retType = wordIntType(arch);
         std::vector<std::string> paramTypes;
         // Parameter registers in signature order: integer a0..a7 first,
         // then FP fa0..fa7 (ascending ids match sig.params' sort order).
@@ -3777,7 +3789,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                 if (i != 0) declaration += ", ";
                 const std::string pt = i < static_cast<int>(paramTypes.size())
                                            ? paramTypes[i]
-                                           : std::string("int32_t");
+                                           : std::string(wordIntType(arch));
                 const uint32_t reg = i < static_cast<int>(paramRegs.size())
                                          ? paramRegs[i]
                                          : arch.conv.intArgRegAt(i);
@@ -3795,8 +3807,11 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     // `()` mirrors the existing external-prototype style.
     for (const auto& ext : elf.externals()) {
         const std::string name = sanitizeName(ext.name);
-        out += ext.function ? "extern int32_t " + name + "();\n"
-                            : "extern int32_t " + name + ";\n";
+        out += ext.function
+                   ? "extern " + std::string(wordIntType(arch)) + " " + name +
+                         "();\n"
+                   : "extern " + std::string(wordIntType(arch)) + " " + name +
+                         ";\n";
     }
     // Named data objects referenced by absolute accesses get a byte-array
     // definition so the output links when recompiled. File-backed contents

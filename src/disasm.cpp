@@ -247,8 +247,7 @@ std::vector<XrefEdge> collectXrefs(const Function& fn,
             if (stmt.kind != StmtKind::Call || !stmt.callee) continue;
             const Addr from = stmt.insnAddr != 0 ? stmt.insnAddr : block.start;
             if (stmt.callee->kind == Expr::Kind::Imm) {
-                const Addr to = static_cast<Addr>(
-                    static_cast<uint32_t>(stmt.callee->imm));
+                const Addr to = static_cast<Addr>(stmt.callee->imm);
                 if (to != 0) push(from, to, kXrefCall);
                 continue;
             }

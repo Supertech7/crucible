@@ -13,7 +13,7 @@ void collectCallTargets(const dc::Function& fn, std::vector<Addr>& targets) {
         for (const auto& stmt : block.stmts) {
             if (stmt.kind == dc::StmtKind::Call && stmt.callee &&
                 stmt.callee->kind == dc::Expr::Kind::Imm) {
-                targets.push_back(static_cast<Addr>(static_cast<uint32_t>(stmt.callee->imm)));
+                targets.push_back(static_cast<Addr>(stmt.callee->imm));
             }
         }
         const dc::Terminator& term = block.term;

@@ -620,10 +620,16 @@ std::string resolveType(const CuContext& cu, uint32_t off, int depth,
                 case kEncBoolean: isUnsigned = true; break;
                 default: return {};  // float/address/UTF/etc.
             }
-            if (size == 0 || size > 4) return {};
+            if (size == 0 || size > 8) return {};
+            // 8-byte base types are genuine 64-bit data on any arch —
+            // emit the stdint names (the canonical vocabulary now has
+            // them); sizes 3/5/6/7 have no spelling and degrade.
+            if (size != 1 && size != 2 && size != 4 && size != 8) return {};
             return isUnsigned
-                ? (size == 1 ? "uint8_t" : size == 2 ? "uint16_t" : "uint32_t")
-                : (size == 1 ? "int8_t" : size == 2 ? "int16_t" : "int32_t");
+                ? (size == 1 ? "uint8_t" : size == 2 ? "uint16_t"
+                     : size == 4 ? "uint32_t" : "uint64_t")
+                : (size == 1 ? "int8_t" : size == 2 ? "int16_t"
+                     : size == 4 ? "int32_t" : "int64_t");
         }
         case kTagPointerType: {
             const uint32_t tref = typeAttrRef(*d);
@@ -635,6 +641,7 @@ std::string resolveType(const CuContext& cu, uint32_t off, int depth,
             if (elem == "int8_t" || elem == "uint8_t") return "uint8_t *";
             if (elem == "int16_t" || elem == "uint16_t") return "uint16_t *";
             if (elem == "int32_t" || elem == "uint32_t") return "int32_t *";
+            if (elem == "int64_t" || elem == "uint64_t") return "int64_t *";
             return {};
         }
         case kTagStructureType:
@@ -656,6 +663,7 @@ std::string resolveType(const CuContext& cu, uint32_t off, int depth,
             if (elem == "int8_t" || elem == "uint8_t") return "uint8_t *";
             if (elem == "int16_t" || elem == "uint16_t") return "uint16_t *";
             if (elem == "int32_t" || elem == "uint32_t") return "int32_t *";
+            if (elem == "int64_t" || elem == "uint64_t") return "int64_t *";
             return {};
         }
         default:
@@ -709,12 +717,18 @@ const Die* structPointee(const CuContext& cu, uint32_t off) {
     return e->attrs.count(kAttrName) ? e : nullptr;
 }
 
-int widthOfTypeName(const std::string& t) {
+// `ptrBytes` is the target's address size in bytes (cu.addrSize): pointer
+// types occupy a full pointer slot regardless of pointee width. The
+// 64-bit-int pointer spellings only exist on 64-bit targets, so they keep
+// reporting 0 on 32-bit ones (status quo).
+int widthOfTypeName(const std::string& t, int ptrBytes) {
     if (t == "int8_t" || t == "uint8_t") return 1;
     if (t == "int16_t" || t == "uint16_t") return 2;
-    if (t == "int32_t" || t == "uint32_t" || t == "int32_t *" ||
-        t == "uint8_t *" || t == "uint16_t *")
-        return 4;
+    if (t == "int32_t" || t == "uint32_t") return 4;
+    if (t == "int32_t *" || t == "uint8_t *" || t == "uint16_t *")
+        return ptrBytes;
+    if (t == "int64_t" || t == "uint64_t") return 8;
+    if (t == "int64_t *" || t == "uint64_t *") return ptrBytes == 8 ? 8 : 0;
     return 0;
 }
 
@@ -818,7 +832,7 @@ void collectAggregateMembers(const CuContext& cu, const Die& sd,
             const std::string tt = resolveType(
                 cu, static_cast<uint32_t>(mt->second.u), 0, visiting);
             m.type = tt;
-            m.width = widthOfTypeName(tt);
+            m.width = widthOfTypeName(tt, cu.addrSize);
         }
         out.push_back(std::move(m));
     }
@@ -2040,7 +2054,7 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                     // used for params (a0-a7 already carry param names).
                     const auto ploc = pd.attrs.find(kAttrLocation);
                     if (!prm.name.empty() && ploc != pd.attrs.end() &&
-                        widthOfTypeName(prm.type) > 0) {
+                        widthOfTypeName(prm.type, cu.addrSize) > 0) {
                         std::vector<LocCand> pc;
                         collectLocSlots(cu, ploc->second, f.lowPc,
                                         f.hasHighPc ? f.highPc : ~0ull,
@@ -2051,7 +2065,7 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                             lv.name = prm.name;
                             lv.fbreg = c.fbreg;
                             lv.type = prm.type;
-                            lv.width = widthOfTypeName(prm.type);
+                            lv.width = widthOfTypeName(prm.type, cu.addrSize);
                             lv.isParam = true;
                             lv.paramIndex = static_cast<int>(f.params.size());
                             f.locals.push_back(std::move(lv));

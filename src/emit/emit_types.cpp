@@ -6,8 +6,10 @@ namespace detail {
 
 std::string hexDigits(Addr value) {
     std::ostringstream out;
-    // Addresses print as 32-bit hex (RV32); data callers pass small values.
-    out << std::hex << static_cast<uint32_t>(value);
+    // Addresses print at the architecture's address width: RV32 masks to
+    // 32 bits upstream so this stays byte-identical there; RV64 prints
+    // the full 64-bit address.
+    out << std::hex << value;
     return out.str();
 }
 
@@ -98,40 +100,42 @@ std::string immText(int64_t value) {
 // the object's base with a single width equal to the object size.
 
 void scanAccessExpr(const ExprPtr& e, const ProgramView& elf,
-                    ObjectAccessWidths& widths) {
+                    ObjectAccessWidths& widths, const ArchInfo& arch) {
     if (!e) return;
     if (e->kind == Expr::Kind::Load && e->lhs && !e->fpSize &&
-        e->lhs->kind == Expr::Kind::Imm) {
-        const uint32_t a = static_cast<uint32_t>(e->lhs->imm);
+        e->lhs->kind == Expr::Kind::Imm && e->lhs->imm >= 0) {
+        const Addr a = static_cast<Addr>(e->lhs->imm);
         if (elf.objectAt(a)) {
             auto& ai = widths[a];
             ai.widths.insert(e->width);
             ai.loadSignExt.insert(e->signExt);
         }
     }
-    scanAccessExpr(e->lhs, elf, widths);
-    scanAccessExpr(e->rhs, elf, widths);
-    scanAccessExpr(e->selElse, elf, widths);
+    scanAccessExpr(e->lhs, elf, widths, arch);
+    scanAccessExpr(e->rhs, elf, widths, arch);
+    scanAccessExpr(e->selElse, elf, widths, arch);
 }
 
 
 void scanAccessStmt(const Stmt& s, const ProgramView& elf,
-                    ObjectAccessWidths& widths) {
+                    ObjectAccessWidths& widths, const ArchInfo& arch) {
     switch (s.kind) {
         case StmtKind::Assign:
-            scanAccessExpr(s.value, elf, widths);
+            scanAccessExpr(s.value, elf, widths, arch);
             break;
         case StmtKind::Store:
-            if (!s.fpSize && s.addr && s.addr->kind == Expr::Kind::Imm) {
-                const uint32_t a = static_cast<uint32_t>(s.addr->imm);
+            if (!s.fpSize && s.addr && s.addr->kind == Expr::Kind::Imm &&
+                s.addr->imm >= 0) {
+                const Addr a = static_cast<Addr>(s.addr->imm);
                 if (elf.objectAt(a)) widths[a].widths.insert(s.width);
             }
-            scanAccessExpr(s.addr, elf, widths);
-            scanAccessExpr(s.value, elf, widths);
+            scanAccessExpr(s.addr, elf, widths, arch);
+            scanAccessExpr(s.value, elf, widths, arch);
             break;
         case StmtKind::Call:
-            scanAccessExpr(s.callee, elf, widths);
-            for (const auto& arg : s.args) scanAccessExpr(arg, elf, widths);
+            scanAccessExpr(s.callee, elf, widths, arch);
+            for (const auto& arg : s.args)
+                scanAccessExpr(arg, elf, widths, arch);
             break;
         case StmtKind::Syscall:
             break;
@@ -140,12 +144,13 @@ void scanAccessStmt(const Stmt& s, const ProgramView& elf,
 
 
 void scanAccessTerm(const Terminator& t, const ProgramView& elf,
-                    ObjectAccessWidths& widths) {
-    scanAccessExpr(t.cond, elf, widths);
-    scanAccessExpr(t.targetExpr, elf, widths);
-    scanAccessExpr(t.retVal, elf, widths);
-    scanAccessExpr(t.switchIndex, elf, widths);
-    for (const auto& arg : t.tailArgs) scanAccessExpr(arg, elf, widths);
+                    ObjectAccessWidths& widths, const ArchInfo& arch) {
+    scanAccessExpr(t.cond, elf, widths, arch);
+    scanAccessExpr(t.targetExpr, elf, widths, arch);
+    scanAccessExpr(t.retVal, elf, widths, arch);
+    scanAccessExpr(t.switchIndex, elf, widths, arch);
+    for (const auto& arg : t.tailArgs)
+        scanAccessExpr(arg, elf, widths, arch);
 }
 
 
@@ -169,7 +174,8 @@ bool unsignedOnly(const ObjectAccessWidths& widths,
 
 ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
                                   const ProgramView& elf,
-                                  const ObjectAccessWidths* preFold) {
+                                  const ObjectAccessWidths* preFold,
+                                  const ArchInfo& arch) {
     ObjectAccessWidths widths;
     // Loads folded to file bytes by foldConstDataLoads leave no trace in the
     // IR; merge the records captured at fold time so read-only-data objects
@@ -183,8 +189,8 @@ ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
     }
     for (const auto& fn : functions) {
         for (const auto& b : fn.blocks) {
-            for (const auto& s : b.stmts) scanAccessStmt(s, elf, widths);
-            scanAccessTerm(b.term, elf, widths);
+            for (const auto& s : b.stmts) scanAccessStmt(s, elf, widths, arch);
+            scanAccessTerm(b.term, elf, widths, arch);
         }
     }
     // Group each absolute access address by its containing object.
@@ -197,8 +203,12 @@ ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
         const ElfSymbol* o = elf.objectAt(base);
         if (!o || o->value != base || addrs.empty()) continue;
         const std::string name = sanitizeName(o->name);
-        // Scalar form: size 1/2/4, every access at the base with that width.
-        if (o->size == 1 || o->size == 2 || o->size == 4) {
+        // Scalar form: size 1/2/4 (every arch) or a full-register object
+        // (size == wordBytes, RV64 only), every access at the base with
+        // that width.
+        const unsigned wordBytes = arch.addrBits / 8;
+        if (o->size == 1 || o->size == 2 || o->size == 4 ||
+            (wordBytes > 4 && o->size == wordBytes)) {
             bool ok = true;
             for (const Addr a : addrs) {
                 if (a != base) { ok = false; break; }
@@ -207,24 +217,29 @@ ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
             }
             if (ok) {
                 const bool uns = unsignedOnly(widths, addrs);
-                const char* type = o->size == 4 ? (uns ? "uint32_t" : "int32_t")
-                                  : o->size == 2 ? (uns ? "uint16_t" : "int16_t")
-                                  : (uns ? "uint8_t" : "int8_t");
+                // Element type follows the access width in bits: size 4 is
+                // always 32-bit data; a size-8 object is 64-bit data on
+                // 64-bit targets.
+                const unsigned bits =
+                    static_cast<unsigned>(o->size) * 8;
+                const std::string type =
+                    std::string(uns ? uintTypeForWidth(bits)
+                                    : intTypeForWidth(bits));
                 out[base] = {type, name, static_cast<uint32_t>(o->size)};
                 continue;
             }
         }
         // Typed-array form: every absolute access uses one element width
-        // (2 or 4) at offsets that are multiples of it and inside the
-        // object, and the size divides evenly — `int32_t arr[3]` instead of
-        // `uint8_t arr[12]`.
+        // (2, 4, or the register word width) at offsets that are multiples
+        // of it and inside the object, and the size divides evenly —
+        // `int32_t arr[3]` instead of `uint8_t arr[12]`.
         uint32_t w = 0;
         bool ok = true;
         for (const Addr a : addrs) {
             const auto& ws = widths[a].widths;
             if (ws.size() != 1) { ok = false; break; }
             const uint32_t aw = *ws.begin();
-            if (aw != 2 && aw != 4) { ok = false; break; }
+            if (aw != 2 && aw != 4 && aw != wordBytes) { ok = false; break; }
             if (w == 0) w = aw;
             else if (aw != w) { ok = false; break; }
             const uint32_t off = static_cast<uint32_t>(a - base);
@@ -239,8 +254,8 @@ ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
         const uint32_t count = static_cast<uint32_t>(o->size / w);
         if (count < 2) continue;
         const bool uns = unsignedOnly(widths, addrs);
-        out[base] = {w == 4 ? (uns ? "uint32_t" : "int32_t")
-                           : (uns ? "uint16_t" : "int16_t"),
+        out[base] = {std::string(uns ? uintTypeForWidth(w * 8)
+                                     : intTypeForWidth(w * 8)),
                      name, 0, true, w, count};
     }
     return out;
@@ -283,9 +298,11 @@ std::string stringComment(const ElfString& str) {
 
 
 std::string loadType(uint32_t width, bool signExt) {
-    if (width == 1) return signExt ? "int8_t" : "uint8_t";
-    if (width == 2) return signExt ? "int16_t" : "uint16_t";
-    return signExt ? "int32_t" : "uint32_t";
+    // The C type names the access width in bits — a width-4 load is
+    // int32_t/uint32_t on every arch; only a full-register (width ==
+    // wordBytes) load reaches the 64-bit names on 64-bit targets.
+    const unsigned bits = width * 8;
+    return signExt ? intTypeForWidth(bits) : uintTypeForWidth(bits);
 }
 
 
@@ -298,12 +315,15 @@ std::string typeName(const TypeMap* types, uint32_t reg,
         const auto it = types->find(reg);
         if (it != types->end()) return it->second;
     }
-    return "int32_t";
+    // Untyped registers hold register-width values: int32_t on RV32,
+    // int64_t on 64-bit targets.
+    return wordIntType(arch);
 }
 
 
 bool isPtrType(const std::string& t) {
-    return t == kPtrType || t == kBytePtrType || t == kShortPtrType;
+    return t == kPtrType || t == kBytePtrType || t == kShortPtrType ||
+           t == kLongPtrType || t == "uint64_t *";
 }
 
 
@@ -312,6 +332,7 @@ int ptrElemSize(const std::string& t) {
     if (t == kPtrType) return 4;
     if (t == kBytePtrType) return 1;
     if (t == kShortPtrType) return 2;
+    if (t == kLongPtrType || t == "uint64_t *") return 8;
     return 0;
 }
 
@@ -322,6 +343,7 @@ const char* ptrPointee(const std::string& t) {
     if (es == 1) return "uint8_t";
     if (es == 2) return "uint16_t";
     if (es == 4) return "int32_t";
+    if (es == 8) return t == "uint64_t *" ? "uint64_t" : "int64_t";
     return "int32_t";
 }
 
@@ -364,9 +386,13 @@ std::string exprPtrType(const ExprPtr& e, const TypeMap* types, int depth,
 // referenced strings like "hi"/"yo" still deserve a literal. Requires
 // the address to begin a run (previous byte non-printable or section
 // start) so interior pointers keep the hex form.
-std::string stringLiteralTextImpl(const ProgramView& elf, int64_t addr) {
-    if (addr < 0 || addr > 0xFFFFFFFFll) return {};
-    const uint32_t a = static_cast<uint32_t>(addr);
+std::string stringLiteralTextImpl(const ProgramView& elf, int64_t addr,
+                                  const ArchInfo& arch) {
+    if (addr < 0 ||
+        static_cast<uint64_t>(addr) >
+            maskAddr(std::numeric_limits<Addr>::max(), arch.addrBits))
+        return {};
+    const Addr a = static_cast<Addr>(addr);
     constexpr uint32_t kShfWrite = 0x1, kShfAlloc = 0x2,
                        kShfExec = 0x4;
     constexpr uint32_t kShtNobits = 8;
@@ -378,7 +404,7 @@ std::string stringLiteralTextImpl(const ProgramView& elf, int64_t addr) {
         if (!(s.flags & kShfAlloc) || (s.flags & (kShfWrite | kShfExec)) ||
             s.type == kShtNobits || s.size == 0 ||
             a < s.addr ||
-            a >= maskAddr(s.addr + s.size, rv32Arch().addrBits))
+            a >= maskAddr(s.addr + s.size, arch.addrBits))
             continue;
         const auto bytes = elf.view(s.addr, s.size);
         if (!bytes) continue;
@@ -442,7 +468,7 @@ std::string returnTypeName(const Function& fn, const TypeMap* types,
             t = typeName(types, b.term.retVal->reg, arch);
         } else {
             t = typeName(types, arch.conv.retReg, arch);
-            if (b.term.retVal && isPtrType(t)) t = "int32_t";
+            if (b.term.retVal && isPtrType(t)) t = wordIntType(arch);
             // `return "lit"` yields a pointer even though the folded retVal
             // bypassed a0's register typing entirely. Only when the Imm
             // prints as a literal: named objects/strings take the
@@ -453,14 +479,16 @@ std::string returnTypeName(const Function& fn, const TypeMap* types,
                 b.term.retVal->kind == Expr::Kind::Imm) {
                 const int64_t a = b.term.retVal->imm;
                 const bool named =
-                    a >= 0 && a <= 0xFFFFFFFFll &&
-                    (elf->objectAt(static_cast<uint32_t>(a)) ||
-                     elf->stringAt(static_cast<uint32_t>(a)));
+                    a >= 0 &&
+                    static_cast<uint64_t>(a) <=
+                        maskAddr(std::numeric_limits<Addr>::max(),
+                                 arch.addrBits) &&
+                    (elf->objectAt(static_cast<Addr>(a)) ||
+                     elf->stringAt(static_cast<Addr>(a)));
                 if (!named &&
-                    !stringLiteralTextImpl(*elf, a).empty())
+                    !stringLiteralTextImpl(*elf, a, arch).empty())
                     t = "uint8_t *";
-                else if (named &&
-                         elf->stringAt(static_cast<uint32_t>(a)))
+                else if (named && elf->stringAt(static_cast<Addr>(a)))
                     t = "uint8_t *";
             }
             // Derived-pointer return: `return p + i` / `return p - i`
@@ -473,7 +501,7 @@ std::string returnTypeName(const Function& fn, const TypeMap* types,
                 (b.term.retVal->binOp == BinOp::Add ||
                  b.term.retVal->binOp == BinOp::Sub)) {
                 const std::string pt = exprPtrType(b.term.retVal, types, 0, arch);
-                t = pt.empty() ? "int32_t" : pt;
+                t = pt.empty() ? wordIntType(arch) : pt;
             }
             // `return cond ? p : 0` prints pointer-typed — the function
             // must return the pointer type or the bare `return <expr>`
@@ -484,9 +512,9 @@ std::string returnTypeName(const Function& fn, const TypeMap* types,
             }
         }
         if (ret.empty()) ret = t;
-        else if (ret != t) return "int32_t";
+        else if (ret != t) return wordIntType(arch);
     }
-    return ret.empty() ? "int32_t" : ret;
+    return ret.empty() ? wordIntType(arch) : ret;
 }
 
 
@@ -505,7 +533,7 @@ std::string fpForwardRetType(const Function& fn, const ProgramView& elf,
             b.stmts.back().callee->kind != Expr::Kind::Imm)
             return "";
         const CalleeTypes::Info* ci =
-            ct.info(elf, static_cast<uint32_t>(b.stmts.back().callee->imm));
+            ct.info(elf, static_cast<Addr>(b.stmts.back().callee->imm));
         if (!ci->ok || !ci->returnsValue ||
             (ci->retType != "double" && ci->retType != "float"))
             return "";
@@ -525,7 +553,7 @@ std::unordered_map<Addr, std::string> callReturnsFor(
             if (stmt.kind == StmtKind::Call && stmt.callee &&
                 stmt.callee->kind == Expr::Kind::Imm) {
                 const Addr addr =
-                    static_cast<Addr>(static_cast<uint32_t>(stmt.callee->imm));
+                    static_cast<Addr>(stmt.callee->imm);
                 if (const std::string* rt = calleeTypes.retType(elf, addr)) {
                     out[addr] = *rt;
                 }
@@ -552,7 +580,7 @@ callArgTypesFor(const Function& fn, const ProgramView& elf, CalleeTypes& calleeT
         for (const auto& stmt : block.stmts) {
             if (stmt.kind == StmtKind::Call && stmt.callee &&
                 stmt.callee->kind == Expr::Kind::Imm) {
-                noteCallee(static_cast<Addr>(static_cast<uint32_t>(stmt.callee->imm)));
+                noteCallee(static_cast<Addr>(stmt.callee->imm));
             }
         }
         // Tail calls and conditional tail calls carry the same argument

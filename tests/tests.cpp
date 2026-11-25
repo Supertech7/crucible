@@ -1803,6 +1803,125 @@ void testInferRegTypes() {
     }
 }
 
+void testWordTypeNames64() {
+    // 64-bit targets: full-register ("word") values name int64_t/uint64_t
+    // and word pointers int64_t *, while sub-word and width-4 accesses keep
+    // their data widths (a 4-byte load is int32_t even on RV64). The same
+    // shapes on RV32 keep the historical int32_t/uint32_t spellings.
+    using namespace dc;
+    const auto oneBlock = [](std::string name, std::vector<Stmt> stmts) {
+        Function fn;
+        fn.name = std::move(name);
+        fn.address = 0x1000;
+        fn.blocks.push_back(BasicBlock{});
+        fn.blocks[0].id = 0;
+        fn.blocks[0].start = 0x1000;
+        fn.blocks[0].end = 0x1000 + 8 * static_cast<uint32_t>(stmts.size() + 1);
+        fn.blocks[0].stmts = std::move(stmts);
+        fn.blocks[0].term.kind = TermKind::Return;
+        return fn;
+    };
+    ElfFile emptyElf;
+    const ArchInfo& a64 = rv64Arch();
+
+    // Width helpers: the <stdint.h> vocabulary is width-driven; the word
+    // names key off addrBits.
+    CHECK(wordIntType(rv32Arch()) == "int32_t");
+    CHECK(wordUintType(rv32Arch()) == "uint32_t");
+    CHECK(wordIntType(a64) == "int64_t");
+    CHECK(wordUintType(a64) == "uint64_t");
+    CHECK(intTypeForWidth(8) == "int8_t");
+    CHECK(intTypeForWidth(16) == "int16_t");
+    CHECK(intTypeForWidth(32) == "int32_t");
+    CHECK(intTypeForWidth(64) == "int64_t");
+    CHECK(uintTypeForWidth(64) == "uint64_t");
+    CHECK(uintTypeForWidth(1) == "uint8_t");
+
+    // Word-width load -> int64_t; width-4 load -> int32_t (data width, not
+    // register width). A1 sees mixed address widths -> word pointer.
+    {
+        auto fn = oneBlock("f", {
+            Stmt::makeAssign(rv::T0,
+                Expr::makeLoad(Expr::makeReg(rv::A1), 8, true)),
+            Stmt::makeAssign(rv::T1,
+                Expr::makeLoad(Expr::makeReg(rv::A1), 4, true)),
+            Stmt::makeAssign(rv::A0,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeReg(rv::T1))),
+        });
+        const auto types = inferRegTypes(fn, nullptr, nullptr, nullptr, a64);
+        CHECK(types.at(rv::T0) == "int64_t");
+        CHECK(types.at(rv::T1) == "int32_t");
+        CHECK(types.at(rv::A1) == "int64_t *");
+        // The same shapes on RV32 keep the 32-bit spellings.
+        const auto t32 = inferRegTypes(fn);
+        CHECK(t32.at(rv::T0) == "int32_t");
+        CHECK(t32.at(rv::T1) == "int32_t");
+        CHECK(t32.at(rv::A1) == "int32_t *");
+    }
+    // Uniform width-8 address uses recover the 64-bit word pointer; uniform
+    // width-4 uses recover int32_t * (element type, not register width).
+    {
+        auto fn = oneBlock("f", {
+            Stmt::makeStore(Expr::makeReg(rv::A1), Expr::makeReg(rv::A0), 8),
+            Stmt::makeAssign(rv::A0,
+                Expr::makeLoad(Expr::makeReg(rv::A1), 8, true)),
+        });
+        const auto types = inferRegTypes(fn, nullptr, nullptr, nullptr, a64);
+        CHECK(types.at(rv::A1) == "int64_t *");
+    }
+    {
+        auto fn = oneBlock("f", {
+            Stmt::makeStore(Expr::makeReg(rv::A1), Expr::makeReg(rv::A0), 4),
+            Stmt::makeAssign(rv::A0,
+                Expr::makeLoad(Expr::makeReg(rv::A1), 4, true)),
+        });
+        const auto types = inferRegTypes(fn, nullptr, nullptr, nullptr, a64);
+        CHECK(types.at(rv::A1) == "int32_t *");
+    }
+    // divu-only definition recovers the unsigned word: uint64_t on RV64.
+    {
+        auto fn = oneBlock("f", {
+            Stmt::makeAssign(rv::A0,
+                Expr::makeBin(BinOp::DivU, Expr::makeReg(rv::A0),
+                              Expr::makeReg(rv::A1))),
+        });
+        const auto types = inferRegTypes(fn, nullptr, nullptr, nullptr, a64);
+        CHECK(types.at(rv::A0) == "uint64_t");
+        // Signed-sensitive use demotes to the signed word.
+        fn.blocks[0].term.kind = TermKind::CondJump;
+        fn.blocks[0].term.cond = Expr::makeBin(BinOp::Lt,
+            Expr::makeReg(rv::A0), Expr::makeImm(0));
+        const auto t2 = inferRegTypes(fn, nullptr, nullptr, nullptr, a64);
+        CHECK(t2.at(rv::A0) == "int64_t");
+    }
+    // Interprocedural feedback: a callee "uint64_t" param pulls the unsigned
+    // word type back through the argument register.
+    {
+        auto fn = oneBlock("f", {
+            Stmt::makeCall(Expr::makeImm(0x9000),
+                           {Expr::makeReg(rv::T0)}),
+        });
+        std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>> params;
+        params[0x9000][rv::A0] = "uint64_t";
+        const auto types = inferRegTypes(fn, nullptr, &params, nullptr, a64);
+        CHECK(types.at(rv::T0) == "uint64_t");
+    }
+    // Emission: the signature and the word load print 64-bit spellings.
+    {
+        auto fn = oneBlock("f", {
+            Stmt::makeAssign(rv::A0,
+                Expr::makeLoad(Expr::makeReg(rv::A1), 8, true)),
+        });
+        const std::string out = emitFunction(
+            fn, emptyElf, true, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, a64);
+        CHECK(out.find("int64_t") != std::string::npos);
+        CHECK(out.find("int64_t *") != std::string::npos);
+        CHECK(out.find("int32_t") == std::string::npos);
+    }
+}
+
 void testDeadCallResults() {
     dc::ElfFile emptyElf;
     const auto callStmt = [] {
@@ -14481,6 +14600,7 @@ int main() {
     testCrossBlockStoreLoadForwarding();
     testAbiReadWriteModels();
     testInferRegTypes();
+    testWordTypeNames64();
     testDeadCallResults();
     testEmitForLoop();
     testEmitForInitFold();

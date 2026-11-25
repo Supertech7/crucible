@@ -41,16 +41,17 @@ void collectStmtCsr(const Stmt& s, std::set<uint32_t>& out);
 void collectFnCsr(const Function& fn, std::set<uint32_t>& out);
 std::string immText(int64_t value);
 void scanAccessExpr(const ExprPtr& e, const ProgramView& elf,
-                    ObjectAccessWidths& widths);
+                    ObjectAccessWidths& widths, const ArchInfo& arch);
 void scanAccessStmt(const Stmt& s, const ProgramView& elf,
-                    ObjectAccessWidths& widths);
+                    ObjectAccessWidths& widths, const ArchInfo& arch);
 void scanAccessTerm(const Terminator& t, const ProgramView& elf,
-                    ObjectAccessWidths& widths);
+                    ObjectAccessWidths& widths, const ArchInfo& arch);
 bool unsignedOnly(const ObjectAccessWidths& widths,
                   const std::vector<Addr>& addrs);
 ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
                                   const ProgramView& elf,
-                                  const ObjectAccessWidths* preFold);
+                                  const ObjectAccessWidths* preFold,
+                                  const ArchInfo& arch = rv32Arch());
 void appendCStringBody(std::string& out, std::string_view text);
 // Post-pass over finished emitted C text (emit_doc.cpp): lexes it into
 // TokenSpans with kind classification and insnAddr provenance for tokens
@@ -68,6 +69,9 @@ using TypeMap = std::unordered_map<uint32_t, std::string>;
 inline const char* kPtrType = "int32_t *";
 inline const char* kBytePtrType = "uint8_t *";
 inline const char* kShortPtrType = "uint16_t *";
+// 64-bit-target word-element pointer (RV64 `int64_t *` reg types). Never
+// produced on RV32, where the word pointer stays kPtrType.
+inline const char* kLongPtrType = "int64_t *";
 std::string typeName(const TypeMap* types, uint32_t reg,
                      const ArchInfo& arch = rv32Arch());
 bool isPtrType(const std::string& t);
@@ -77,7 +81,8 @@ int ptrElemSize(const std::string& t);
 const char* ptrPointee(const std::string& t);
 std::string exprPtrType(const ExprPtr& e, const TypeMap* types, int depth = 0,
                         const ArchInfo& arch = rv32Arch());
-std::string stringLiteralTextImpl(const ProgramView& elf, int64_t addr);
+std::string stringLiteralTextImpl(const ProgramView& elf, int64_t addr,
+                                  const ArchInfo& arch);
 std::string scalarType(const std::string& t);
 
 struct CalleeTypes;
@@ -378,7 +383,8 @@ void recoverBitfields(const Function& fn, StructMap& structs,
                       const FrameSlots* slots,
                       const ArchInfo& arch = rv32Arch());
 void buildFrameBitfieldGroups(BitfieldScan& scan, StructMap& structs);
-int frameFieldSize(const std::string& t);
+int frameFieldSize(const std::string& t,
+                   const ArchInfo& arch = rv32Arch());
 bool constOffsetAddr(const ExprPtr& e, uint32_t& base, bool& baseSet,
                      int64_t& off, int depth,
                      const ArchInfo& arch);
@@ -647,7 +653,7 @@ public:
                 }
                 const std::string lt = loadType(expr->width, expr->signExt);
                 if (expr->lhs && expr->lhs->kind == Expr::Kind::Imm) {
-                    const uint32_t a = static_cast<uint32_t>(expr->lhs->imm);
+                    const Addr a = static_cast<Addr>(expr->lhs->imm);
                     if (const ScalarObject* so = scalarObject(a, expr->width)) {
                         text = so->name;
                         break;
@@ -656,7 +662,8 @@ public:
                     // an undefined symbol yields that symbol's address:
                     // print `&name`/`name` plus the reloc addend instead of
                     // dereferencing the (zero) relocated contents.
-                    if (elf_ && expr->width == 4) {
+                    if (elf_ && expr->width ==
+                                     static_cast<uint32_t>(arch_.addrBits / 8)) {
                         int32_t xadd = 0;
                         if (const ElfExternal* ext = elf_->externAt(a, &xadd)) {
                             std::string t = ext->function
@@ -702,7 +709,9 @@ public:
                     text = lt == ptrPointee(bt) ? "*" + addr
                                                 : "*(" + lt + " *)(" + addr + ")";
                 } else if (const std::string id =
-                               (lt == "int32_t" || lt == "uint8_t" || lt == "uint16_t")
+                               (lt == "int32_t" || lt == "uint8_t" ||
+                                lt == "uint16_t" || lt == "int64_t" ||
+                                lt == "uint64_t")
                                    ? indexedDeref(expr->lhs, expr->width)
                                    : "";
                            !id.empty()) {
@@ -872,17 +881,17 @@ public:
                 const char* symbol = binOpSymbol(op);
 
                 if (isUnsignedComparison(op)) {
-                    text = "(" + castU32(expr->lhs, 50) + " " + symbol + " " +
-                           castU32(expr->rhs, 50) + ")";
+                    text = "(" + castUnsignedWord(expr->lhs, 50) + " " + symbol + " " +
+                           castUnsignedWord(expr->rhs, 50) + ")";
                     precedence = 100;
                     break;
                 }
                 // Signed/equality comparison with exactly one pointer-typed
                 // operand: `p < 5` / `p == q` mixes pointer and integer,
-                // which C forbids. The machine compares 32-bit patterns,
-                // so reinterpret the pointer side as int32_t (signed
-                // semantics match slt/sle/seq on the raw bits). `p == 0`
-                // stays a plain null-pointer comparison.
+                // which C forbids. The machine compares word-width
+                // patterns, so reinterpret the pointer side as the signed
+                // word type (signed semantics match slt/sle/seq on the
+                // raw bits). `p == 0` stays a plain null-pointer comparison.
                 if (op == BinOp::Lt || op == BinOp::Le || op == BinOp::Gt ||
                     op == BinOp::Ge || op == BinOp::Eq || op == BinOp::Ne) {
                     const bool lp = exprPrintsPtr(expr->lhs);
@@ -895,8 +904,9 @@ public:
                             iexpr->kind == Expr::Kind::Imm && iexpr->imm == 0;
                         if (!nullCmp) {
                             const std::string ptxt =
-                                "(int32_t)(" + print(pexpr, 0) + ")";
-                            const std::string itxt = castI32(iexpr, 50);
+                                "(" + std::string(signedWordT()) + ")(" +
+                                print(pexpr, 0) + ")";
+                            const std::string itxt = castSignedWord(iexpr, 50);
                             text = lp ? "(" + ptxt + " " + symbol + " " + itxt + ")"
                                       : "(" + itxt + " " + symbol + " " + ptxt + ")";
                             precedence = 100;
@@ -905,8 +915,8 @@ public:
                     }
                 }
                 if (op == BinOp::DivU || op == BinOp::RemU) {
-                    text = "(" + castU32(expr->lhs, 80) + " " + symbol + " " +
-                           castU32(expr->rhs, 81) + ")";
+                    text = "(" + castUnsignedWord(expr->lhs, 80) + " " + symbol + " " +
+                           castUnsignedWord(expr->rhs, 81) + ")";
                     precedence = 100;
                     break;
                 }
@@ -934,12 +944,12 @@ public:
                     break;
                 }
                 if (op == BinOp::Shr) {
-                    text = "(" + castU32(expr->lhs, 71) + " >> " + print(expr->rhs, 90) + ")";
+                    text = "(" + castUnsignedWord(expr->lhs, 71) + " >> " + print(expr->rhs, 90) + ")";
                     precedence = 100;
                     break;
                 }
                 if (op == BinOp::Sar) {
-                    text = "(" + castI32(expr->lhs, 71) + " >> " + print(expr->rhs, 90) + ")";
+                    text = "(" + castSignedWord(expr->lhs, 71) + " >> " + print(expr->rhs, 90) + ")";
                     precedence = 100;
                     break;
                 }
@@ -1044,12 +1054,13 @@ public:
                 // Signed comparisons and division: an unsigned-typed
                 // subexpression (e.g. an inlined DivU/Shr result) would flip
                 // C semantics — `0xFFFFFFFFu < 5` is false where the machine's
-                // slt says -1 < 5. Pin both operands to int32_t; the cast
-                // elides itself when the operand is provably signed.
+                // slt says -1 < 5. Pin both operands to the signed word
+                // type; the cast elides itself when the operand is provably
+                // signed.
                 if (op == BinOp::Lt || op == BinOp::Le || op == BinOp::Gt ||
                     op == BinOp::Ge || op == BinOp::Div || op == BinOp::Rem) {
-                    text = castI32(expr->lhs, p) + " " + symbol + " " +
-                           castI32(expr->rhs, childPrecedence);
+                    text = castSignedWord(expr->lhs, p) + " " + symbol + " " +
+                           castSignedWord(expr->rhs, childPrecedence);
                     precedence = p;
                     break;
                 }
@@ -1410,7 +1421,7 @@ public:
                     uint32_t base = 0;
                     bool baseSet = false;
                     ExprPtr index;
-                    const int elemShift = elemSize == 4 ? 2 : elemSize == 2 ? 1 : 0;
+                    const int elemShift = elemShiftOf(elemSize);
                     if (elemIndexOf(*idxExpr, base, baseSet, index, elemSize,
                                     elemShift, 0) &&
                         !baseSet) {
@@ -1430,7 +1441,7 @@ public:
         }
         const int elemSize = ptrElemSize(typeName(types_, base, arch_));
         if (elemSize <= 0 || static_cast<int>(accessWidth) != elemSize) return "";
-        const int elemShift = elemSize == 4 ? 2 : elemSize == 2 ? 1 : 0;
+        const int elemShift = elemShiftOf(elemSize);
         base = 0;
         baseSet = false;
         index.reset();
@@ -1444,8 +1455,9 @@ public:
     // Absolute load/store addresses that land inside a named STT_OBJECT
     // print as `&name` (plus a byte offset into the object) instead of hex.
     std::string objectAddrText(int64_t addr) const {
-        if (!elf_) return {};
-        const auto* sym = elf_->objectAt(static_cast<uint32_t>(addr));
+        if (!elf_ || addr < 0) return {};
+        const Addr a = static_cast<Addr>(addr);
+        const auto* sym = elf_->objectAt(a);
         if (!sym) {
             // A discovered string's start address names its emitted global;
             // the bare array name decays to char* in pointer contexts.
@@ -1453,16 +1465,14 @@ public:
             // it by `s->addr` (an interior reference resolves to the owning
             // string) and annotate only an exact base-address use with the
             // string's content.
-            if (const ElfString* s =
-                    elf_->stringAt(static_cast<uint32_t>(addr))) {
+            if (const ElfString* s = elf_->stringAt(a)) {
                 const std::string name =
                     "str_" + hexDigits(s->addr);
-                if (s->addr == static_cast<uint32_t>(addr))
+                if (s->addr == a)
                     return name + stringComment(*s);
                 // Interior reference: the char array decays to char*, so
                 // `str_X + k` is the honest byte-offset spelling.
-                return name + " + " +
-                       std::to_string(static_cast<uint32_t>(addr) - s->addr);
+                return name + " + " + std::to_string(a - s->addr);
             }
             return {};
         }
@@ -1490,9 +1500,11 @@ public:
     // the signed width-derived `int16_t`. Empty for scalars, byte arrays,
     // and width-mismatched accesses.
     std::string objectAccessType(int64_t addr, uint32_t width) const {
-        if (!elf_ || !scalarObjs_ || addr < 0 || addr > 0xFFFFFFFFll)
+        if (!elf_ || !scalarObjs_ || addr < 0 ||
+            static_cast<uint64_t>(addr) >
+                maskAddr(std::numeric_limits<Addr>::max(), arch_))
             return {};
-        const auto* sym = elf_->objectAt(static_cast<uint32_t>(addr));
+        const auto* sym = elf_->objectAt(static_cast<Addr>(addr));
         if (!sym) return {};
         const auto it = scalarObjs_->find(sym->value);
         if (it == scalarObjs_->end() || !it->second.isArray ||
@@ -1507,8 +1519,11 @@ public:
     // arrays, so they need `&name`; interior offsets keep the `(char *)`
     // byte-arithmetic form inside the cast.
     std::string valueObjectText(int64_t addr) const {
-        if (!elf_ || addr < 0 || addr > 0xFFFFFFFFll) return {};
-        const uint32_t a = static_cast<uint32_t>(addr);
+        if (!elf_ || addr < 0 ||
+            static_cast<uint64_t>(addr) >
+                maskAddr(std::numeric_limits<Addr>::max(), arch_))
+            return {};
+        const Addr a = static_cast<Addr>(addr);
         if (scalarObjs_) {
             const auto it = scalarObjs_->find(a);
             if (it != scalarObjs_->end() && !it->second.isArray)
@@ -1525,13 +1540,13 @@ public:
     // the address to begin a run (previous byte non-printable or section
     // start) so interior pointers keep the hex form.
     std::string stringLiteralText(int64_t addr) const {
-        return elf_ ? stringLiteralTextImpl(*elf_, addr) : std::string();
+        return elf_ ? stringLiteralTextImpl(*elf_, addr, arch_) : std::string();
     }
 
     // True when the printed form is provably a C integer type — used to
     // decide whether a pointer compound-assign step needs an intptr_t cast.
     bool exprPrintsInt(const ExprPtr& e) const {
-        return exprIsI32(e) || exprIsU32(e);
+        return exprIsSignedWord(e) || exprIsUnsignedWord(e);
     }
 
     // True when the printed form is pointer-typed: a pointer-typed register,
@@ -1581,11 +1596,16 @@ private:
     // collection fails and the caller falls back to the byte form.
     // elemSize 0 collects byte offsets; otherwise offsets must be multiples
     // of elemSize and terms are emitted in elements.
+    // log2 of a pointer element size in bytes (8->3, 4->2, 2->1, else 0).
+    static int elemShiftOf(int elemSize) {
+        return elemSize == 8 ? 3 : elemSize == 4 ? 2 : elemSize == 2 ? 1 : 0;
+    }
+
     bool collectByteAddr(const ExprPtr& e, uint32_t& base, bool& baseSet,
                          std::vector<std::string>& terms, int depth,
                          int elemSize) const {
         if (!e || depth > 16) return false;
-        const int elemShift = elemSize == 4 ? 2 : elemSize == 2 ? 1 : 0;
+        const int elemShift = elemShiftOf(elemSize);
         const auto scaleText = [&](const ExprPtr& x, int64_t scale) {
             const int64_t shown = elemSize ? scale / elemSize : scale;
             if (shown == 1) return "+ (" + print(x, 0, false) + ")";
@@ -1659,11 +1679,26 @@ private:
                typeName(types_, expr->reg, arch_) == t;
     }
 
+    // Signed/unsigned machine-word C type names for this arch:
+    // int32_t/uint32_t on RV32, int64_t/uint64_t on 64-bit targets.
+    const char* signedWordT() const { return wordIntType(arch_); }
+    const char* unsignedWordT() const { return wordUintType(arch_); }
+
     // Conservative C-type predicates over the *printed* expression, used to
     // elide casts that would be identity. Only returns true when the printed
-    // form is provably `int` (exprIsI32) or `unsigned int` (exprIsU32) under
-    // the usual arithmetic conversions — anything uncertain stays false so
-    // the cast is kept.
+    // form is provably the signed/unsigned word type under the usual
+    // arithmetic conversions — anything uncertain stays false so the cast
+    // is kept.
+    //
+    // On 32-bit targets the predicates keep their historical meaning:
+    // "signed" accepts every signed-promoting form (int8/16, uint8/16,
+    // int32) and "unsigned" accepts exactly uint32_t. On 64-bit targets
+    // they tighten to the word type alone: C integer promotion tops out
+    // at 32-bit `int`, so a int32_t/narrow operand would perform 32-bit
+    // arithmetic where the machine performed 64-bit (e.g. `x >> 40` is
+    // defined on RV64 but UB on a 32-bit C type). Keeping the (int64_t)
+    // cast on those operands is always correct — only word-typed forms
+    // elide it.
 
     // True when the printed expression is float/double-typed. Mirrors the
     // passes.cpp exprFpResult classification (that copy is TU-private);
@@ -1703,90 +1738,118 @@ private:
         }
     }
 
-    bool exprIsI32(const ExprPtr& e, int depth = 0) const {
+    bool exprIsSignedWord(const ExprPtr& e, int depth = 0) const {
         if (!e || depth > 16) return false;
         if (exprFpValued(e)) return false;  // prints float/double, not int
+        const bool wide = arch_.addrBits >= 64;
         switch (e->kind) {
             case Expr::Kind::Reg:
-                if (e->reg == arch_.conv.zeroReg) return true;  // prints "0"
+                if (e->reg == arch_.conv.zeroReg)
+                    return !wide;  // prints "0" — an int literal, not int64_t
+                if (wide)
+                    return typeName(types_, e->reg, arch_) == signedWordT();
                 // int8/16 and uint8/16 all promote to int; uint32 and
                 // pointers do not.
                 return typeName(types_, e->reg, arch_) != "uint32_t" &&
                        !isPtrType(typeName(types_, e->reg, arch_));
             case Expr::Kind::Imm:
+                if (wide) return false;  // literals are int/unsigned, not int64_t
                 // Decimal |v| <= 4095 and hex magnitudes <= INT32_MAX print as
                 // int; INT32_MIN's magnitude is 0x80000000 (unsigned) and
                 // larger values print unsigned.
                 return e->imm > std::numeric_limits<int32_t>::min() &&
                        e->imm <= std::numeric_limits<int32_t>::max();
             case Expr::Kind::Load:
+                if (wide)
+                    // Only a full-word sign-extending load prints int64_t;
+                    // narrower loads print 32-bit-or-smaller types.
+                    return e->width * 8 == arch_.addrBits && e->signExt;
                 // Narrow loads promote to int; only a word zero-extend load
                 // stays unsigned.
                 return !(e->width == 4 && !e->signExt);
             case Expr::Kind::Un:
-                if (e->unOp == UnOp::LogNot) return true;  // prints int 0/1
-                return exprIsI32(e->lhs, depth + 1);
+                if (e->unOp == UnOp::LogNot)
+                    return !wide;  // prints int 0/1
+                if (wide && (e->unOp == UnOp::Clz || e->unOp == UnOp::Ctz ||
+                             e->unOp == UnOp::CPop || e->unOp == UnOp::Rev8))
+                    return false;  // Zbb helpers print 32-bit results
+                return exprIsSignedWord(e->lhs, depth + 1);
             case Expr::Kind::Bin: {
                 const BinOp op = e->binOp;
                 if (isComparison(op) || op == BinOp::MulH ||
                     op == BinOp::MulHU || op == BinOp::MulHSU) {
-                    return true;  // comparisons print int; MulH* prints (int32_t)
+                    // comparisons print int; MulH* prints (int32_t)
+                    return !wide;
                 }
                 if (op == BinOp::DivU || op == BinOp::RemU || op == BinOp::Shr ||
                     op == BinOp::Clmul || op == BinOp::ClmulH ||
                     op == BinOp::ClmulR)
-                    return false;  // dc_clmul* helpers return uint32_t
-                return exprIsI32(e->lhs, depth + 1) &&
-                       exprIsI32(e->rhs, depth + 1);
+                    return false;  // unsigned-word/dc_clmul* (uint32_t) forms
+                if (wide && (op == BinOp::Div || op == BinOp::Rem ||
+                             op == BinOp::Sar))
+                    // These print (int64_t)-cast operands -> int64_t result.
+                    return true;
+                return exprIsSignedWord(e->lhs, depth + 1) &&
+                       exprIsSignedWord(e->rhs, depth + 1);
             }
             case Expr::Kind::Select:
                 // `c ? a : b` takes the composite type of the arms; both
-                // arms being int makes the result int.
-                return exprIsI32(e->rhs, depth + 1) && exprIsI32(e->selElse, depth + 1);
+                // arms being word-signed makes the result word-signed.
+                return exprIsSignedWord(e->rhs, depth + 1) &&
+                       exprIsSignedWord(e->selElse, depth + 1);
             default:
                 return false;
         }
     }
 
-    bool exprIsU32(const ExprPtr& e, int depth = 0) const {
+    bool exprIsUnsignedWord(const ExprPtr& e, int depth = 0) const {
         if (!e || depth > 16) return false;
         if (exprFpValued(e)) return false;  // prints float/double, not uint
+        const bool wide = arch_.addrBits >= 64;
         switch (e->kind) {
             case Expr::Kind::Reg:
+                if (wide)
+                    return typeName(types_, e->reg, arch_) == unsignedWordT();
                 return typeName(types_, e->reg, arch_) == "uint32_t";
             case Expr::Kind::Imm:
+                if (wide) return false;  // literals are not uint64_t-typed
                 // Only magnitudes above INT32_MAX print as unsigned literals.
                 return e->imm > std::numeric_limits<int32_t>::max() &&
                        e->imm <= std::numeric_limits<uint32_t>::max();
             case Expr::Kind::Load:
+                if (wide)
+                    return e->width * 8 == arch_.addrBits && !e->signExt;
                 return e->width == 4 && !e->signExt;
             case Expr::Kind::Un:
                 if (e->unOp == UnOp::LogNot) return false;
-                return exprIsU32(e->lhs, depth + 1);
+                return exprIsUnsignedWord(e->lhs, depth + 1);
             case Expr::Kind::Bin: {
                 const BinOp op = e->binOp;
                 if (op == BinOp::DivU || op == BinOp::RemU || op == BinOp::Shr)
-                    return true;
-                // dc_clmul* helpers return uint32_t.
+                    return true;  // (uintN_t)-cast operands -> uintN_t result
+                // dc_clmul* helpers return uint32_t — the unsigned word
+                // type only on 32-bit targets.
                 if (op == BinOp::Clmul || op == BinOp::ClmulH ||
                     op == BinOp::ClmulR)
-                    return true;
+                    return !wide;
                 if (isComparison(op) || op == BinOp::MulH ||
                     op == BinOp::MulHU || op == BinOp::MulHSU)
                     return false;
                 // Div/Rem/Sar print with forced signed casts — the result
-                // is C `int`, not uint32_t, so they must NOT claim unsigned
-                // here or castU32 elides a load-bearing (uint32_t) cast and
-                // an enclosing srl/ltu/divu silently turns signed.
+                // is the signed word type, not unsigned, so they must NOT
+                // claim unsigned here or the word-unsigned cast elides a
+                // load-bearing cast and an enclosing srl/ltu/divu silently
+                // turns signed.
                 if (op == BinOp::Div || op == BinOp::Rem || op == BinOp::Sar)
                     return false;
-                return exprIsU32(e->lhs, depth + 1) &&
-                       exprIsU32(e->rhs, depth + 1);
+                return exprIsUnsignedWord(e->lhs, depth + 1) &&
+                       exprIsUnsignedWord(e->rhs, depth + 1);
             }
             case Expr::Kind::Select:
-                // Both arms unsigned makes the composite unsigned; mixed
-                // arms stay uncertain (cast kept).
-                return exprIsU32(e->rhs, depth + 1) && exprIsU32(e->selElse, depth + 1);
+                // Both arms unsigned-word makes the composite unsigned;
+                // mixed arms stay uncertain (cast kept).
+                return exprIsUnsignedWord(e->rhs, depth + 1) &&
+                       exprIsUnsignedWord(e->selElse, depth + 1);
             default:
                 return false;
         }
@@ -1795,18 +1858,19 @@ private:
     // Sign/width casts are only spelled when the operand's recovered type
     // does not already guarantee them — `(uint32_t)(a0)` on a `uint32_t`
     // param is noise, while the same cast on an `int32_t` is load-bearing.
+    // On 64-bit targets the cast names the 64-bit word type instead.
     // parentPrec is the precedence of the surrounding operator context: an
     // elided cast must still parenthesize composite operands that would
     // misparse (the kept-cast form self-parenthesizes via `(type)(...)`).
-    std::string castU32(const ExprPtr& expr, int parentPrec = 100) const {
-        if (regIsType(expr, "uint32_t") || exprIsU32(expr))
+    std::string castUnsignedWord(const ExprPtr& expr, int parentPrec = 100) const {
+        if (regIsType(expr, unsignedWordT()) || exprIsUnsignedWord(expr))
             return print(expr, parentPrec);
-        return "(uint32_t)(" + print(expr, 0) + ")";
+        return "(" + std::string(unsignedWordT()) + ")(" + print(expr, 0) + ")";
     }
-    std::string castI32(const ExprPtr& expr, int parentPrec = 100) const {
-        if (regIsType(expr, "int32_t") || exprIsI32(expr))
+    std::string castSignedWord(const ExprPtr& expr, int parentPrec = 100) const {
+        if (regIsType(expr, signedWordT()) || exprIsSignedWord(expr))
             return print(expr, parentPrec);
-        return "(int32_t)(" + print(expr, 0) + ")";
+        return "(" + std::string(signedWordT()) + ")(" + print(expr, 0) + ")";
     }
 
     // MulH-family operand: widen to 64 bits with the required signedness.
@@ -1850,8 +1914,10 @@ std::string signatureText(const Signature& sig, const TypeMap* types,
                           const ArchInfo& arch = rv32Arch());
 std::string functionNameAt(const ProgramView& elf, Addr addr);
 std::string ptrObjRhs(const std::string& rhs, const std::string& ptrTy);
-bool constAddrOf(const ExprPtr& e, Addr& out, int depth = 0);
-const ElfExternal* externCalleeSym(const ProgramView& elf, const ExprPtr& callee);
+bool constAddrOf(const ExprPtr& e, Addr& out, int depth = 0,
+                 const ArchInfo& arch = rv32Arch());
+const ElfExternal* externCalleeSym(const ProgramView& elf, const ExprPtr& callee,
+                                   const ArchInfo& arch = rv32Arch());
 std::string callText(const ProgramView& elf, const ExprPtr& callee, int argCount,
                      int fpArgCount,
                      const TypeMap* types = nullptr, CalleeTypes* calleeTypes = nullptr,

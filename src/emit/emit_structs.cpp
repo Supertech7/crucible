@@ -6,8 +6,12 @@ namespace detail {
 
 // Byte size a member's declared type occupies inside the packed struct —
 // used only for padding so offsetof() stays honest for narrow field types.
-int frameFieldSize(const std::string& t) {
-    if (!t.empty() && t.back() == '*') return 4;
+// Pointers occupy the arch word size (4 on RV32, 8 on 64-bit targets);
+// canonical scalar names size themselves via ctypeBitWidth.
+int frameFieldSize(const std::string& t, const ArchInfo& arch) {
+    if (!t.empty() && t.back() == '*') return arch.addrBits / 8;
+    const int w = ctypeBitWidth(t);
+    if (w > 0) return w / 8;
     if (t.find("16") != std::string::npos) return 2;
     if (t.find('8') != std::string::npos) return 1;
     return 4;

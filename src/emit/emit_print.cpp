@@ -73,8 +73,7 @@ std::string returnStmt(const Terminator& term, bool returnsValue,
         // literal/`"..."` text and non-string objects).
         if (elf && term.retVal->kind == Expr::Kind::Imm) {
             const int64_t a = term.retVal->imm;
-            if (a >= 0 && a <= 0xFFFFFFFFll &&
-                elf->stringAt(static_cast<uint32_t>(a)))
+            if (a >= 0 && elf->stringAt(static_cast<Addr>(a)))
                 text = ptrObjRhs(text, "uint8_t *");
         }
         return "return " + text + ";";
@@ -95,7 +94,7 @@ bool callReturnsValue(const ProgramView& elf, CalleeTypes* calleeTypes,
                       const ExprPtr& callee) {
     if (!callee || callee->kind != Expr::Kind::Imm || !calleeTypes) return true;
     const CalleeTypes::Info* info =
-        calleeTypes->info(elf, static_cast<uint32_t>(callee->imm));
+        calleeTypes->info(elf, static_cast<Addr>(callee->imm));
     return !info->ok || info->returnsValue;
 }
 
@@ -224,21 +223,25 @@ std::string ptrObjRhs(const std::string& rhs, const std::string& ptrTy) {
 // Compile-time address of a pure Imm / Add / Sub expression tree. The IR
 // folds these to a single Imm long before emission; this is a safety net
 // for shapes that survive un-folded.
-bool constAddrOf(const ExprPtr& e, Addr& out, int depth) {
+bool constAddrOf(const ExprPtr& e, Addr& out, int depth,
+                 const ArchInfo& arch) {
     if (!e || depth > 16) return false;
     if (e->kind == Expr::Kind::Imm) {
-        if (e->imm < 0 || e->imm > 0xffffffffLL) return false;
+        if (e->imm < 0 ||
+            static_cast<uint64_t>(e->imm) >
+                maskAddr(std::numeric_limits<Addr>::max(), arch))
+            return false;
         out = static_cast<Addr>(e->imm);
         return true;
     }
     if (e->kind == Expr::Kind::Bin &&
         (e->binOp == BinOp::Add || e->binOp == BinOp::Sub)) {
         Addr a = 0, b = 0;
-        if (!constAddrOf(e->lhs, a, depth + 1) ||
-            !constAddrOf(e->rhs, b, depth + 1)) return false;
-        // RV32 wrap: address arithmetic was uint32_t.
+        if (!constAddrOf(e->lhs, a, depth + 1, arch) ||
+            !constAddrOf(e->rhs, b, depth + 1, arch)) return false;
+        // Address arithmetic wraps at the arch's address width.
         out = maskAddr(e->binOp == BinOp::Add ? a + b : a - b,
-                       rv32Arch().addrBits);
+                       arch.addrBits);
         return true;
     }
     return false;
@@ -249,11 +252,15 @@ bool constAddrOf(const ExprPtr& e, Addr& out, int depth) {
 // applied relocation tied to an undefined symbol — `*(T *)(slot)` where
 // slot is a GOT entry or relocated pointer word. Only function externs
 // qualify: calling a data object's address would not recompile.
-const ElfExternal* externCalleeSym(const ProgramView& elf, const ExprPtr& callee) {
-    if (!callee || callee->kind != Expr::Kind::Load || callee->width != 4)
+const ElfExternal* externCalleeSym(const ProgramView& elf,
+                                   const ExprPtr& callee,
+                                   const ArchInfo& arch) {
+    // The slot load is word-width: 4 bytes on RV32, 8 on 64-bit targets.
+    if (!callee || callee->kind != Expr::Kind::Load ||
+        callee->width != static_cast<uint32_t>(arch.addrBits / 8))
         return nullptr;
     Addr slot = 0;
-    if (!constAddrOf(callee->lhs, slot)) return nullptr;
+    if (!constAddrOf(callee->lhs, slot, 0, arch)) return nullptr;
     int32_t addend = 0;
     const ElfExternal* ext = elf.externAt(slot, &addend);
     // A symbol+offset slot (`name + A`) is not a direct call to `name` —
@@ -275,7 +282,7 @@ std::string callText(const ProgramView& elf, const ExprPtr& callee, int argCount
     const std::vector<std::string>* paramTypes = nullptr;
     ExprPrinter printer(types, &elf, structs, scalarObjs, names, slots, arch);
     if (callee && callee->kind == Expr::Kind::Imm) {
-        const uint32_t addr = static_cast<uint32_t>(callee->imm);
+        const Addr addr = static_cast<Addr>(callee->imm);
         // A direct call/jump to a recognized PLT stub prints the undefined
         // symbol's name; the file-scope extern decl covers the prototype.
         if (const ElfExternal* pe = elf.pltExternAt(addr)) {
@@ -284,7 +291,7 @@ std::string callText(const ProgramView& elf, const ExprPtr& callee, int argCount
             name = functionNameAt(elf, addr);
             if (calleeTypes) paramTypes = calleeTypes->get(elf, addr);
         }
-    } else if (const ElfExternal* ext = externCalleeSym(elf, callee)) {
+    } else if (const ElfExternal* ext = externCalleeSym(elf, callee, arch)) {
         // GOT/PLT-indirect call through a relocated undefined symbol.
         name = sanitizeName(ext->name);
     } else {
@@ -292,13 +299,14 @@ std::string callText(const ProgramView& elf, const ExprPtr& callee, int argCount
         // parameters — a bare `()` reads as `(void)` to a C compiler, so
         // `fn(a1)` would not recompile. Param types come from the argument
         // expressions' recovered types (bare pointer registers keep their
-        // pointer type); anything uncertain stays int32_t. FP arguments
-        // follow the integer sequence as `double` params (fa0..fa7).
+        // pointer type); anything uncertain stays the word int type. FP
+        // arguments follow the integer sequence as `double` params
+        // (fa0..fa7).
         std::string params;
         const int pc = std::clamp(argCount, 0, 8);
         for (int i = 0; i < pc; ++i) {
             if (i != 0) params += ", ";
-            std::string pt = "int32_t";
+            std::string pt = wordIntType(arch);
             if (args && i < static_cast<int>(args->size()) && (*args)[i]) {
                 const ExprPtr& a = (*args)[i];
                 if (a->kind == Expr::Kind::Reg && types) {
@@ -318,8 +326,8 @@ std::string callText(const ProgramView& elf, const ExprPtr& callee, int argCount
         for (int i = 0; i < fpc; ++i) {
             params += ", double";
         }
-        name = "((int32_t (*)(" + params + "))(intptr_t)(" +
-               printer.print(callee, 0) + "))";
+        name = "((" + std::string(wordIntType(arch)) + " (*)(" + params +
+               "))(intptr_t)(" + printer.print(callee, 0) + "))";
     }
     const int count = std::clamp(argCount, 0, 8);
     std::string out;
@@ -563,7 +571,8 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
             // the same intptr_t round trip as other pointer->int copies.
             if (!isPtrType(typeName(types, stmt.dst, arch)) && stmt.value &&
                 printer.printsFrameSlotAddr(stmt.value)) {
-                rhs = "(int32_t)(intptr_t)(" + rhs + ")";
+                rhs = "(" + std::string(wordIntType(arch)) +
+                      ")(intptr_t)(" + rhs + ")";
             }
             // Pointer<->scalar copies need an explicit cast to keep the C
             // types consistent. Covers any expression whose printed form is
@@ -577,7 +586,8 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                 const bool dstPtr = isPtrType(typeName(types, stmt.dst, arch));
                 const bool isBin = stmt.value->kind == Expr::Kind::Bin;
                 if (srcPtr != dstPtr && (!isBin || dstPtr)) {
-                    rhs = (srcPtr ? "(int32_t)(intptr_t)("
+                    rhs = (srcPtr ? "(" + std::string(wordIntType(arch)) +
+                                        ")(intptr_t)("
                                   : "(" + typeName(types, stmt.dst, arch) + ")(intptr_t)(") +
                           rhs + ")";
                 }
@@ -644,7 +654,7 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
             }
             if (!ptrAddr) {
                 if (stmt.addr && stmt.addr->kind == Expr::Kind::Imm) {
-                    const uint32_t a = static_cast<uint32_t>(stmt.addr->imm);
+                    const Addr a = static_cast<Addr>(stmt.addr->imm);
                     if (const ScalarObject* so = printer.scalarObject(a, stmt.width)) {
                         return so->name + " = " + printer.print(stmt.value, 0) + ";";
                     }
@@ -686,7 +696,7 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
             if (stmt.callee && stmt.callee->kind == Expr::Kind::Imm &&
                 calleeTypes) {
                 const CalleeTypes::Info* ci = calleeTypes->info(
-                    elf, static_cast<uint32_t>(stmt.callee->imm));
+                    elf, static_cast<Addr>(stmt.callee->imm));
                 if (ci->ok && ci->returnsValue &&
                     (ci->retType == "double" || ci->retType == "float")) {
                     return stmt.fpResultUsed
@@ -717,12 +727,13 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                 // explicit helper call so the result assignment is not
                 // silently dropped (a bare `/* ecall */;` left a0 stale).
                 // ABI registers may be pointer-typed — route every argument
-                // and the a0 result through intptr_t so the int32_t helper
+                // and the a0 result through intptr_t so the word-int helper
                 // boundary stays valid C.
                 std::string args;
                 for (uint32_t i = 0; i < 8; ++i) {
                     if (i) args += ", ";
-                    args += "(int32_t)(intptr_t)(" +
+                    args += "(" + std::string(wordIntType(arch)) +
+                            ")(intptr_t)(" +
                             nameOfReg(arch.conv.intArgRegAt(i), names, arch) + ")";
                 }
                 std::string rhs = std::string(stmt.syscallNum == 0
@@ -749,7 +760,7 @@ std::pair<int, int> knownArities(
     std::unordered_map<Addr, std::pair<int, int>>& cache,
     const ArchInfo& arch) {
     if (!callee || callee->kind != Expr::Kind::Imm) return {fbInt, fbFp};
-    const uint32_t addr = static_cast<uint32_t>(callee->imm);
+    const Addr addr = static_cast<Addr>(callee->imm);
     auto cached = cache.find(addr);
     if (cached != cache.end()) {
         // INT32_MIN marks an in-progress recursive query (cyclic call
@@ -881,7 +892,12 @@ std::string formatStmt(const Stmt& stmt, const ArchInfo& arch) {
                 return csrLvalue(csrIndex(stmt.addr)) + " = " +
                        printer.print(stmt.value, 0) + ";";
             }
-            return "*(" + std::string(stmt.fpSize == 8 ? "double" : stmt.fpSize == 4 ? "float" : "int32_t") +
+            return "*(" +
+                   std::string(stmt.fpSize == 8
+                                   ? "double"
+                                   : stmt.fpSize == 4
+                                         ? "float"
+                                         : stmt.width == 8 ? "int64_t" : "int32_t") +
                    " *)(intptr_t)(" + printer.print(stmt.addr, 0) +
                    ") = " + printer.print(stmt.value, 0);
         case StmtKind::Call: {

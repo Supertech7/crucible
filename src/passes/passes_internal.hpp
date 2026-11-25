@@ -268,11 +268,14 @@ bool collectGuardChain(Function& fn, BasicBlock& dispatch,
                        const std::unordered_map<Addr, int>& blockAt,
                        std::vector<GuardStep>& guards, Addr& defaultAddr, const ArchInfo& arch = rv32Arch());
 
-enum class ScalarTy { Unknown, I8, U8, I16, U16, I32, U32 };
+// ScalarTy covers the full data-width ladder. I32/U32 name the 32-bit
+// scalars on every arch; I64/U64 are the register-width scalars produced
+// only on 64-bit targets (wordBitWidth = arch.addrBits).
+enum class ScalarTy { Unknown, I8, U8, I16, U16, I32, U32, I64, U64 };
 
 const char* scalarName(ScalarTy t, const ArchInfo& arch = rv32Arch());
 
-enum class CandKind { Narrow, I32, U32, Wild, Copy };
+enum class CandKind { Narrow, I32, U32, I64, U64, Wild, Copy };
 
 struct Cand {
     CandKind kind = CandKind::I32;
