@@ -361,6 +361,13 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     auto& frameSlots = ctx.frameSlots;
     auto& sourceLocs = ctx.sourceLocs;
     auto& lineMarks = ctx.lineMarks;
+    // The program view's architecture descriptor drives every pass and
+    // the emitter below; ElfFile inputs resolve to RV32 today, but the
+    // plumbing follows ProgramView::arch() so a future non-RV32 view
+    // gets the right word width/address masking end-to-end.
+    const dc::ArchInfo* viewArchPtr = dc::archById(elf->arch());
+    const dc::ArchInfo& viewArch =
+        viewArchPtr ? *viewArchPtr : dc::rv32Arch();
     // Per-call options.
     const bool list = opt.list;
     const bool listObjects = opt.listObjects;
@@ -810,16 +817,16 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             out.error = fn.error;
             return out;
         }
-        dc::resolveIndirectCallTargets(*fn, *elf);
-        dc::prepareCalls(*fn, *elf);
-        dc::simplifyFunction(*fn);
+        dc::resolveIndirectCallTargets(*fn, *elf, nullptr, viewArch);
+        dc::prepareCalls(*fn, *elf, viewArch);
+        dc::simplifyFunction(*fn, viewArch);
         // After simplify (lui+addi pairs are folded to absolute
         // addresses) but before foldConstDataLoads erases the load
         // address immediates it consumes.
         dc::collectFunctionImms(*fn, out.imms);
         dc::ObjectAccessWidths ownAccesses;
-        dc::foldConstDataLoads(*fn, *elf, &ownAccesses);
-        dc::recoverFrame(*fn);
+        dc::foldConstDataLoads(*fn, *elf, &ownAccesses, viewArch);
+        dc::recoverFrame(*fn, viewArch);
         if (ctx.retainBuiltCache) {
             std::lock_guard<std::mutex> lock(ctx.builtCacheMu);
             BuiltFunction& slot = ctx.builtCache[sym];
@@ -931,10 +938,10 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     // --with-callees is an export mode: keep the recovered call graph visible
     // instead of folding calls to the included callees away. --all keeps the
     // usual whole-program folding.
-    if (!withCallees || all) dc::foldConstCalls(built);
+    if (!withCallees || all) dc::foldConstCalls(built, viewArch);
     for (auto& fn : built) {
-        dc::foldPow2DivRem(fn);
-        dc::foldGuardedElseReturn(fn);
+        dc::foldPow2DivRem(fn, viewArch);
+        dc::foldGuardedElseReturn(fn, viewArch);
     }
 
     if (xrefsOut) {
@@ -1277,7 +1284,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         sourceLocs.empty() ? nullptr : &sourceLocs,
         lineMarks.empty() ? nullptr : &lineMarks,
         preFoldAccesses.empty() ? nullptr : &preFoldAccesses,
-        rv32Arch(), dbComments.empty() ? nullptr : &dbComments);
+        viewArch, dbComments.empty() ? nullptr : &dbComments);
     const std::string& output = outputDoc.text;
     if (stats) {
         const double elapsedMs = std::chrono::duration<double, std::milli>(

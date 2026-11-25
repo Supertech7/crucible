@@ -63,7 +63,11 @@ CallGraph buildCallGraph(const dc::ElfFile& elf,
         auto fn = dc::buildFunction(elf, *sym);
         if (!fn) continue;
         dc::IndirectCallTargets multiTargets;
-        dc::resolveIndirectCallTargets(*fn, elf, &multiTargets);
+        // ElfFile inputs are RV32 today; resolve through archById anyway
+        // so the call-graph pass follows the view's descriptor.
+        const dc::ArchInfo* viewAi = dc::archById(elf.arch());
+        const dc::ArchInfo& arch = viewAi ? *viewAi : dc::rv32Arch();
+        dc::resolveIndirectCallTargets(*fn, elf, &multiTargets, arch);
         std::vector<Addr> targets;
         collectCallTargets(*fn, targets);
         std::unordered_set<Addr> seen;

@@ -196,6 +196,12 @@ bool isPureRegInsn(dc::InsnId id) {
 // immediate `ret` (`jalr x0, 0(ra)` — covers c.jr/c.ret via RVC expansion).
 // No prologue, no memory ops, no branches/calls, no second ecall, and no
 // writes to ra/sp. Returns "sys_<name>" or "".
+//
+// RV32-ONLY by construction: the input is a dc::ElfFile (arch() == RV32
+// always) and the scan decodes with the RV32 decodeInsn/rv32Arch()
+// helpers. RV64 images never reach this path — the CLI loads ElfFile,
+// not ImageProgramView — so the hardcoded RV32 register ids and 32-bit
+// address masking below are correct, not a missed generalization.
 std::string syscallWrapperName(const dc::ElfFile& elf, const dc::ElfSymbol& sym) {
     const Addr start = sym.value;
     if (start == 0 || !elf.isExecutableAddress(start)) return "";
@@ -300,7 +306,10 @@ void applyHeuristicNames(std::vector<const dc::ElfSymbol*>& functions,
 }
 namespace {
 
-// Heuristic `main` detection for stripped _start images. On RV32 the entry
+// Heuristic `main` detection for stripped _start images. RV32-ONLY like
+// syscallWrapperName above: dc::ElfFile inputs are always RV32, so the
+// decodeInsn scan, rv:: register ids, and rv32Arch().addrBits masking
+// are exact. On RV32 the entry
 // point materializes the address of `main` into a0 — typically a
 // `lui`+`addi` or `auipc`+`addi` pair, possibly through `mv`/`li` chains —
 // shortly before calling __libc_start_main(main, argc, argv, ...), where

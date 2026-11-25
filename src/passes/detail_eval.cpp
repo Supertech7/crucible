@@ -648,7 +648,9 @@ bool evalCallTargetSet(const ExprPtr& e, const CallTargetEnv& env,
     if (!e) return false;
     switch (e->kind) {
         case Expr::Kind::Imm:
-            out = {static_cast<Addr>(static_cast<uint32_t>(e->imm))};
+            // Address-width truncation: 32-bit targets wrap at 4 GiB,
+            // 64-bit targets keep the full immediate.
+            out = {maskAddr(static_cast<Addr>(e->imm), arch.addrBits)};
             return true;
         case Expr::Kind::Reg: {
             if (e->reg == arch.conv.zeroReg) {
@@ -665,12 +667,12 @@ bool evalCallTargetSet(const ExprPtr& e, const CallTargetEnv& env,
             // multi-valued condition still yields the union of the arm
             // sets; only a proven singleton condition selects one arm.
             CallTargetSet cond;
-            if (evalCallTargetSet(e->lhs, env, cond) && cond.size() == 1)
+            if (evalCallTargetSet(e->lhs, env, cond, arch) && cond.size() == 1)
                 return evalCallTargetSet(cond[0] != 0 ? e->rhs : e->selElse,
-                                         env, out);
+                                         env, out, arch);
             CallTargetSet thenSet, elseSet;
-            if (!evalCallTargetSet(e->rhs, env, thenSet) ||
-                !evalCallTargetSet(e->selElse, env, elseSet))
+            if (!evalCallTargetSet(e->rhs, env, thenSet, arch) ||
+                !evalCallTargetSet(e->selElse, env, elseSet, arch))
                 return false;
             out = std::move(thenSet);
             return mergeCallTargetSets(out, elseSet, arch);
@@ -690,10 +692,18 @@ bool evalCallTargetSet(const ExprPtr& e, const CallTargetEnv& env,
         }
         const auto it = env.find(r);
         if (it == env.end() || it->second.size() != 1) return false;
+        // evalConst below is a 32-bit evaluator: on 64-bit targets a
+        // wider singleton would truncate into a wrong (not merely
+        // imprecise) value set, so reject instead.
+        if (arch.addrBits > 32 && it->second[0] > 0xFFFFFFFFull) return false;
         scalar[r] = static_cast<uint32_t>(it->second[0]);
     }
     uint32_t v;
     if (!evalConst(e, scalar, v, arch)) return false;
+    // Same width caveat: a 64-bit add/sub/mul can carry past 32 bits
+    // where the evaluator wraps, so only 32-bit targets may fold Bin/Un
+    // shapes through evalConst.
+    if (arch.addrBits > 32) return false;
     out = {v};
     return true;
 }
@@ -752,13 +762,16 @@ bool evalTableCallTargets(const ExprPtr& value, const CallTargetEnv& env,
         // recoverSwitches).
         const uint64_t entryAddr =
             static_cast<uint64_t>(td.base) + static_cast<uint64_t>(idx) * 4;
-        if (entryAddr > 0xFFFFFFFFull) return false;
+        // The slot address must fit the image's address space (32-bit
+        // tables reject entries past 4 GiB; RV64 allows the full range).
+        if (arch.addrBits < 64 && (entryAddr >> arch.addrBits) != 0)
+            return false;
         const auto word = elf.readU32(entryAddr);
         if (!word) return false;
-        // RV32 wrap: anchor+*word was uint32_t arithmetic.
+        // Address-width wrap: anchor+*word was machine-word arithmetic.
         const Addr t =
             td.offsetTable
-                ? maskAddr(td.anchor + *word, rv32Arch().addrBits)
+                ? maskAddr(td.anchor + *word, arch.addrBits)
                 : static_cast<Addr>(*word);
         const auto it =
             std::lower_bound(targets.begin(), targets.end(), t);

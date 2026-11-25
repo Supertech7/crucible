@@ -187,6 +187,9 @@ EmitDocument emitFunction(
     const FnFrameSlots* frameSlots = nullptr,
     const FnSourceLocs* sourceLocs = nullptr,
     const FnLineMarks* lineMarks = nullptr,
+    // Defaults to rv32Arch(); when the default is left in place the
+    // view's ProgramView::arch() descriptor is used instead, so RV64
+    // images emit 64-bit types/address masking without an explicit arg.
     const ArchInfo& arch = rv32Arch(),
     const FnComments* comments = nullptr);
 EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& elf, bool structure = true,
@@ -197,6 +200,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                         const FnSourceLocs* sourceLocs = nullptr,
                         const FnLineMarks* lineMarks = nullptr,
                         const ObjectAccessWidths* preFoldAccesses = nullptr,
+                        // Same view-derived default as emitFunction.
                         const ArchInfo& arch = rv32Arch(),
                         const FnComments* comments = nullptr);
 

@@ -5,6 +5,7 @@
 // backend fails cleanly. No fixture required; registered as
 // dc_rv64_cfg_tests.
 #include "dc/cfg.hpp"
+#include "dc/emit.hpp"
 #include "dc/image.hpp"
 
 #include <cstdint>
@@ -155,6 +156,69 @@ void testRv64Discovery() {
     CHECK(disc.value.front().name == "sub_3000");
 }
 
+// add a0, a1, a2 (64-bit add, opcode OP) / ret.
+const std::vector<uint8_t> kAdd64 = {
+    0x33, 0x85, 0xc5, 0x00,  // add a0, a1, a2
+    0x67, 0x80, 0x00, 0x00,  // jalr x0, 0(ra) == ret
+};
+
+// ld a0, 8(a1) / ret — a1 is used purely as a load base.
+const std::vector<uint8_t> kLoad64 = {
+    0x03, 0xb5, 0x85, 0x00,  // ld a0, 8(a1)
+    0x67, 0x80, 0x00, 0x00,  // jalr x0, 0(ra) == ret
+};
+
+// divu a0, a1, a2 (M extension, unsigned) / ret.
+const std::vector<uint8_t> kDivu64 = {
+    0x33, 0xd5, 0xc5, 0x02,  // divu a0, a1, a2
+    0x67, 0x80, 0x00, 0x00,  // jalr x0, 0(ra) == ret
+};
+
+// emitFunction must derive the RV64 ArchInfo from the view itself
+// (ProgramView::arch() -> archById), so a default-arch call emits
+// 64-bit word types and 64-bit address masking end-to-end.
+void testRv64EmitTypes() {
+    // add64: word-width ALU -> int64_t params and return.
+    {
+        BinaryImage img = makeImage(ArchId::RV64, 0x5000, kAdd64);
+        ImageProgramView view(img);
+        auto fnR = buildFunction(view, fnSym("add64", 0x5000, kAdd64.size()));
+        CHECK(fnR.ok);
+        if (!fnR) return;
+        Function fn = std::move(fnR.value);
+        const std::string out = emitFunction(fn, view).text;
+        CHECK(out.find("int64_t add64(") != std::string::npos);
+        CHECK(out.find("int64_t a1") != std::string::npos);
+        CHECK(out.find("int64_t a2") != std::string::npos);
+        CHECK(out.find("int32_t") == std::string::npos);
+    }
+    // load64: a1 is only ever a load base -> int64_t * parameter.
+    {
+        BinaryImage img = makeImage(ArchId::RV64, 0x6000, kLoad64);
+        ImageProgramView view(img);
+        auto fnR = buildFunction(view, fnSym("load64", 0x6000, kLoad64.size()));
+        CHECK(fnR.ok);
+        if (!fnR) return;
+        Function fn = std::move(fnR.value);
+        const std::string out = emitFunction(fn, view).text;
+        CHECK(out.find("int64_t *") != std::string::npos);
+        CHECK(out.find("int64_t * a1") != std::string::npos ||
+              out.find("int64_t *a1") != std::string::npos ||
+              out.find("int64_t* a1") != std::string::npos);
+    }
+    // divu64: unsigned word op -> uint64_t types.
+    {
+        BinaryImage img = makeImage(ArchId::RV64, 0x7000, kDivu64);
+        ImageProgramView view(img);
+        auto fnR = buildFunction(view, fnSym("divu64", 0x7000, kDivu64.size()));
+        CHECK(fnR.ok);
+        if (!fnR) return;
+        Function fn = std::move(fnR.value);
+        const std::string out = emitFunction(fn, view).text;
+        CHECK(out.find("uint64_t") != std::string::npos);
+    }
+}
+
 void testUnsupportedArch() {
     // X86 has no backend: both entry points must fail cleanly, not decode
     // garbage through the wrong ISA.
@@ -182,6 +246,7 @@ int main() {
     testRv64BuildFunction();
     testRv64BranchAndCompressed();
     testRv64Discovery();
+    testRv64EmitTypes();
     testUnsupportedArch();
 
     if (failures == 0) {

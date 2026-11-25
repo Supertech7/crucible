@@ -98,14 +98,14 @@ bool fpOffsetOf(const ExprPtr& addr, uint32_t fpReg, int64_t fpOff,
 bool parseSwitchBound(const ExprPtr& cond, const ExprPtr& idx, int64_t& count, bool& trueInRange, const ArchInfo& arch) {
     if (!cond) return false;
     if (cond->kind == Expr::Kind::Un && cond->unOp == UnOp::LogNot) {
-        if (!parseSwitchBound(cond->lhs, idx, count, trueInRange)) return false;
+        if (!parseSwitchBound(cond->lhs, idx, count, trueInRange, arch)) return false;
         trueInRange = !trueInRange;
         return true;
     }
     if (cond->kind == Expr::Kind::Bin &&
         (cond->binOp == BinOp::Eq || cond->binOp == BinOp::Ne) &&
         cond->rhs && cond->rhs->kind == Expr::Kind::Imm && cond->rhs->imm == 0) {
-        if (!parseSwitchBound(cond->lhs, idx, count, trueInRange)) return false;
+        if (!parseSwitchBound(cond->lhs, idx, count, trueInRange, arch)) return false;
         if (cond->binOp == BinOp::Eq) trueInRange = !trueInRange;
         return true;
     }
@@ -221,7 +221,7 @@ bool matchTableAddr(const ExprPtr& addr, Addr& base, ExprPtr& idx, const ArchInf
         return false;
     }
     if (!index) return false;
-    base = static_cast<Addr>(static_cast<uint32_t>(baseE->imm));
+    base = maskAddr(static_cast<Addr>(baseE->imm), arch.addrBits);
     idx = index;
     return true;
 }
@@ -233,7 +233,7 @@ bool classifyTableTarget(const ExprPtr& target, TableDispatch& td, const ArchInf
     if (!target) return false;
     if (target->kind == Expr::Kind::Load) {
         if (target->width != 4 || target->fpSize) return false;
-        if (!matchTableAddr(target->lhs, td.base, td.idx)) return false;
+        if (!matchTableAddr(target->lhs, td.base, td.idx, arch)) return false;
         td.offsetTable = false;
         return true;
     }
@@ -251,9 +251,9 @@ bool classifyTableTarget(const ExprPtr& target, TableDispatch& td, const ArchInf
         const ExprPtr& load = *loadE;
         if (load->kind != Expr::Kind::Load || load->width != 4 || load->fpSize)
             return false;
-        if (!matchTableAddr(load->lhs, td.base, td.idx)) return false;
+        if (!matchTableAddr(load->lhs, td.base, td.idx, arch)) return false;
         td.offsetTable = true;
-        td.anchor = static_cast<Addr>(static_cast<uint32_t>((*immE)->imm));
+        td.anchor = maskAddr(static_cast<Addr>((*immE)->imm), arch.addrBits);
         return true;
     }
     return false;
@@ -319,18 +319,18 @@ bool collectBounds(const ExprPtr& cond, bool truth, const ExprPtr& idxRaw,
                    std::vector<RawBound>& out, const ArchInfo& arch) {
     if (!cond) return false;
     if (cond->kind == Expr::Kind::Un && cond->unOp == UnOp::LogNot)
-        return collectBounds(cond->lhs, !truth, idxRaw, indexExpr, value, out);
+        return collectBounds(cond->lhs, !truth, idxRaw, indexExpr, value, out, arch);
     if (cond->kind != Expr::Kind::Bin) return false;
     const BinOp op = cond->binOp;
     if (op == BinOp::And) {
         if (!truth) return false;  // !(a && b) is a disjunction: not splittable
-        return collectBounds(cond->lhs, true, idxRaw, indexExpr, value, out) &&
-               collectBounds(cond->rhs, true, idxRaw, indexExpr, value, out);
+        return collectBounds(cond->lhs, true, idxRaw, indexExpr, value, out, arch) &&
+               collectBounds(cond->rhs, true, idxRaw, indexExpr, value, out, arch);
     }
     if (op == BinOp::Or) {
         if (truth) return false;  // a || b being true is a disjunction
-        return collectBounds(cond->lhs, false, idxRaw, indexExpr, value, out) &&
-               collectBounds(cond->rhs, false, idxRaw, indexExpr, value, out);
+        return collectBounds(cond->lhs, false, idxRaw, indexExpr, value, out, arch) &&
+               collectBounds(cond->rhs, false, idxRaw, indexExpr, value, out, arch);
     }
     // `(cmp) == 0` / `(cmp) != 0` wrappers around a comparison.
     if ((op == BinOp::Eq || op == BinOp::Ne) &&

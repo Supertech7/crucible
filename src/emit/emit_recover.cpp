@@ -50,7 +50,12 @@ void speculativeSplitRegVersions(
 
 
 const CalleeTypes::Info* CalleeTypes::info(const ProgramView& elf, Addr addr) {
-    const ArchInfo& ai = this->arch ? *this->arch : rv32Arch();
+    // Prefer the injected arch; otherwise derive from the view so RV64
+    // images get 64-bit callee signatures (rv32Arch() only as the
+    // last-resort default for descriptor-less arch ids).
+    const ArchInfo* viewAi = archById(elf.arch());
+    const ArchInfo& ai = this->arch ? *this->arch
+                          : (viewAi ? *viewAi : rv32Arch());
     const auto it = infos.find(addr);
     if (it != infos.end()) return &it->second;
     if (!active.insert(addr).second) {

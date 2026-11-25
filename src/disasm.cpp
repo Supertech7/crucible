@@ -400,7 +400,12 @@ FnBuild buildFnRows(const ProgramView& elf, const ElfSymbol& sym) {
     // `multi` Stmt* keys stay valid — fn's vectors are not reallocated
     // before collectXrefs consumes the map.
     IndirectCallTargets multi;
-    resolveIndirectCallTargets(out.fn, elf, &multi);
+    // Thread the view's arch descriptor so RV64 images resolve call
+    // targets with 64-bit address masking (RV32 views resolve to
+    // rv32Arch() — identical to the previous default).
+    const dc::ArchInfo* viewAi = dc::archById(elf.arch());
+    const dc::ArchInfo& arch = viewAi ? *viewAi : dc::rv32Arch();
+    resolveIndirectCallTargets(out.fn, elf, &multi, arch);
     out.xrefs = collectXrefs(out.fn, multi);
     out.symSize = sym.size;
     out.state = FnBuild::State::kOk;

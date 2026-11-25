@@ -162,6 +162,9 @@ void forEachStrMatch(std::span<const uint8_t> data,
 }
 
 // Linear RV32C-aware instruction scan over `bytes` mapped at `base`.
+// RV32-ONLY by construction: inputs are dc::ElfFile (arch() == RV32
+// always) and the insn:/mn:/re: modes decode with the RV32 decodeInsn/
+// disasmText/insnName helpers; non-RV32 images have no CLI path here.
 // Feeds decodeInsn a 4-byte little-endian word when >=4 bytes remain (the
 // decoder itself recognizes RVC halfwords via the low two bits and sets
 // insn.length = 2), otherwise the trailing 2 bytes zero-extended. On

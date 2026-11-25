@@ -71,14 +71,15 @@ bool tryAffineSwitch(
     const int64_t m = (*maskSide)->imm;
     if (m < 1 || m > 15) return false;
     const int count = static_cast<int>(m) + 1;
-    const Addr base = static_cast<Addr>(static_cast<uint32_t>(baseE->imm));
+    const Addr base = maskAddr(static_cast<Addr>(baseE->imm), arch.addrBits);
 
     std::vector<std::pair<int64_t, Addr>> cases;
     std::vector<Addr> targets;
     for (int i = 0; i < count; ++i) {
-        // RV32 wrap: base+i*stride was uint32_t arithmetic.
+        // Address-width wrap: base+i*stride was machine-word arithmetic
+        // (32-bit on RV32, 64-bit on RV64).
         const Addr addr = maskAddr(base + static_cast<Addr>(i) * stride,
-                                   rv32Arch().addrBits);
+                                   arch.addrBits);
         if (!blockAt.count(addr)) return false;
         targets.push_back(addr);
         if (i < count - 1) cases.emplace_back(i, addr);
@@ -180,12 +181,17 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                 // of the 32-bit space must not wrap into a readable address.
                 const uint64_t entryAddr = static_cast<uint64_t>(td.base) +
                                            static_cast<uint64_t>(idxLo + i) * 4;
-                if (entryAddr > 0xFFFFFFFFull) return false;
+                // The slot address must fit the image's address space
+                // (32-bit tables reject entries past 4 GiB; RV64 allows
+                // the full 64-bit range).
+                if (arch.addrBits < 64 && (entryAddr >> arch.addrBits) != 0)
+                    return false;
                 const auto word = elf.readU32(entryAddr);
                 if (!word) return false;
-                // RV32 wrap: anchor+*word was uint32_t arithmetic.
+                // Address-width wrap: anchor+*word was machine-word
+                // arithmetic (32-bit on RV32, 64-bit on RV64).
                 tgts.push_back(td.offsetTable
-                    ? maskAddr(td.anchor + *word, rv32Arch().addrBits)
+                    ? maskAddr(td.anchor + *word, arch.addrBits)
                     : static_cast<Addr>(*word));
             }
 
@@ -263,7 +269,7 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
             if (guard) {
                 int64_t count = 0;
                 bool trueInRange = false;
-                if (parseSwitchBound(guard->term.cond, td.idx, count, trueInRange) &&
+                if (parseSwitchBound(guard->term.cond, td.idx, count, trueInRange, arch) &&
                     count >= 2 && count <= 1024) {
                     // The edge into this block is the in-range (table) path;
                     // the other edge of the guard is the default.
@@ -318,7 +324,7 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                 if (ok) {
                     for (const GuardStep& gs : guards) {
                         if (!collectBounds(gs.block->term.cond, gs.continueOnTaken,
-                                           td.idx, ri.expr, value, bounds)) {
+                                           td.idx, ri.expr, value, bounds, arch)) {
                             ok = false;
                             break;
                         }
