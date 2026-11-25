@@ -326,7 +326,7 @@ PairState pairMeet(PairState x, PairState y, const ArchInfo& arch = rv32Arch());
 
 bool pseudoPairMergeSafe(const Function& fn, uint32_t A, uint32_t B, const ArchInfo& arch = rv32Arch());
 
-ExprPtr foldConstDataLoad(const ExprPtr& e, const ElfFile& elf, int depth = 0,
+ExprPtr foldConstDataLoad(const ExprPtr& e, const ProgramView& elf, int depth = 0,
                           ObjectAccessWidths* widths = nullptr, const ArchInfo& arch = rv32Arch());
 
 inline constexpr uint32_t CSE_REG_BASE = 0x1000;
@@ -410,7 +410,7 @@ bool callTableMaskBound(const ExprPtr& e, int64_t& m, const ArchInfo& arch = rv3
 
 bool evalTableCallTargets(const ExprPtr& value, const CallTargetEnv& env,
                           const std::unordered_map<uint32_t, ExprPtr>& defs,
-                          const ElfFile& elf, CallTargetSet& out, const ArchInfo& arch = rv32Arch());
+                          const ProgramView& elf, CallTargetSet& out, const ArchInfo& arch = rv32Arch());
 
 bool trivialInlineShape(const Function& callee, std::set<uint32_t>& dsts, const ArchInfo& arch = rv32Arch());
 
@@ -480,7 +480,7 @@ bool slotRegionSafe(const Function& fn, const ConstDomInfo& dom, int runBlock,
                     size_t firstStmt, const std::vector<uint32_t>& dsts, const ArchInfo& arch = rv32Arch());
 
 void collectConstRegions(const Function& fn, const ConstDomInfo& dom,
-                         const ElfFile& elf, int bi,
+                         const ProgramView& elf, int bi,
                          std::vector<ConstCand>& elems,
                          std::vector<ConstInitRegion>& out, const ArchInfo& arch = rv32Arch());
 

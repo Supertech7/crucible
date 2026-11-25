@@ -3,7 +3,7 @@
 namespace dc {
 using namespace detail;
 
-void prepareCalls(Function& fn, const ElfFile& elf, const ArchInfo& arch) {
+void prepareCalls(Function& fn, const ProgramView& elf, const ArchInfo& arch) {
     annotateCallArgs(fn, arch);
     std::unordered_map<Addr, std::pair<int, int>> cache;
     refineCallArgCounts(fn, elf, cache, arch);

@@ -22,7 +22,7 @@ std::string hex(Addr value) {
 
 }  // namespace
 
-Addr functionEnd(const ElfFile& elf, const ElfSymbol& symbol) {
+Addr functionEnd(const ProgramView& elf, const ElfSymbol& symbol) {
     const Addr start = symbol.value;
     // RV32 wrap: start+size was uint32_t arithmetic before the Addr
     // migration — a crafted extent crossing 4 GiB wrapped (and failed the
@@ -42,7 +42,7 @@ Addr functionEnd(const ElfFile& elf, const ElfSymbol& symbol) {
     return end;
 }
 
-Result<Function> buildFunction(const ElfFile& elf, const ElfSymbol& symbol) {
+Result<Function> buildFunction(const ProgramView& elf, const ElfSymbol& symbol) {
     const Addr start = symbol.value;
     const Addr end = functionEnd(elf, symbol);
     if (start % 2 != 0) {
@@ -387,7 +387,7 @@ bool jumpTableOffset(const ExprPtr& e, Addr& anchor, Addr& tableBase) {
 // available to later, better-placed candidates.
 class Discovery {
 public:
-    explicit Discovery(const ElfFile& elf) : elf_(elf) {}
+    explicit Discovery(const ProgramView& elf) : elf_(elf) {}
 
     void addStart(Addr addr) {
         if (!elf_.isExecutableAddress(addr)) return;
@@ -578,7 +578,7 @@ private:
     // Direct calls with an immediate target outside every executable
     // section cannot occur in real code — their bytes are data that happened
     // to decode as a call.
-    static bool hasBadCall(const LiftedInsn& lifted, const ElfFile& elf) {
+    static bool hasBadCall(const LiftedInsn& lifted, const ProgramView& elf) {
         for (const auto& stmt : lifted.stmts) {
             if (stmt.kind == StmtKind::Call && stmt.callee &&
                 stmt.callee->kind == Expr::Kind::Imm &&
@@ -975,7 +975,7 @@ private:
     static constexpr long kTrialInsnBudget = 16384;  // insns claimed per trial
     static constexpr int kMaxEntryInsns = 64;        // entry block bound
 
-    const ElfFile& elf_;
+    const ProgramView& elf_;
     bool trialActive_ = false;
     bool trialAbort_ = false;
     long trialBudget_ = 0;
@@ -992,7 +992,7 @@ private:
 
 }  // namespace
 
-Result<std::vector<ElfSymbol>> discoverFunctions(const ElfFile& elf) {
+Result<std::vector<ElfSymbol>> discoverFunctions(const ProgramView& elf) {
     Discovery discovery(elf);
     discovery.addStart(elf.entry());
     discovery.drain();

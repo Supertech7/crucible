@@ -11,7 +11,7 @@ namespace detail {
 // emitFunction's body pass, and CalleeTypes::info so callers, prototypes,
 // and bodies all derive signatures from the same IR shape.
 void speculativeSplitRegVersions(
-    Function& fn, const ElfFile& elf,
+    Function& fn, const ProgramView& elf,
     const std::unordered_map<Addr, std::string>* callReturns,
     const std::unordered_map<Addr,
         std::unordered_map<uint32_t, std::string>>* callParams,
@@ -49,7 +49,7 @@ void speculativeSplitRegVersions(
 }
 
 
-const CalleeTypes::Info* CalleeTypes::info(const ElfFile& elf, Addr addr) {
+const CalleeTypes::Info* CalleeTypes::info(const ProgramView& elf, Addr addr) {
     const ArchInfo& ai = this->arch ? *this->arch : rv32Arch();
     const auto it = infos.find(addr);
     if (it != infos.end()) return &it->second;

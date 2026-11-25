@@ -4,7 +4,7 @@ namespace dc {
 using namespace detail;
 
 
-void resolveIndirectCallTargets(Function& fn, const ElfFile& elf,
+void resolveIndirectCallTargets(Function& fn, const ProgramView& elf,
                                 IndirectCallTargets* multiTargets, const ArchInfo& arch) {
     const int n = static_cast<int>(fn.blocks.size());
     if (n == 0) return;

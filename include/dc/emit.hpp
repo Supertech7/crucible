@@ -177,7 +177,7 @@ struct EmitDocument {
 };
 
 EmitDocument emitFunction(
-    Function& fn, const ElfFile& elf, bool structure = true,
+    Function& fn, const ProgramView& elf, bool structure = true,
     const std::unordered_map<Addr, std::string>* callReturns = nullptr,
     const std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>* callParams = nullptr,
     const TypeOverrides* typeOverrides = nullptr,
@@ -189,7 +189,7 @@ EmitDocument emitFunction(
     const FnLineMarks* lineMarks = nullptr,
     const ArchInfo& arch = rv32Arch(),
     const FnComments* comments = nullptr);
-EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, bool structure = true,
+EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& elf, bool structure = true,
                         const TypeOverrides* typeOverrides = nullptr,
                         const StructOverrides* structOverrides = nullptr,
                         const FnRegNames* regNames = nullptr,
@@ -204,7 +204,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, b
 // and trims the lifted argument lists to match. Run before simplifyFunction so
 // dead-assignment elimination sees the final arities, and before any signature
 // is printed so prototypes and definitions agree.
-void prepareCalls(Function& fn, const ElfFile& elf,
+void prepareCalls(Function& fn, const ProgramView& elf,
                  const ArchInfo& arch = rv32Arch());
 
 // Formatting helpers shared with the IR/CFG dumpers.

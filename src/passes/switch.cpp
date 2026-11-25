@@ -110,7 +110,7 @@ bool tryAffineSwitch(
 }
 
 
-void recoverSwitches(Function& fn, const ElfFile& elf, const ArchInfo& arch) {
+void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch) {
     std::unordered_map<Addr, int> blockAt;
     for (const auto& b : fn.blocks) blockAt[b.start] = b.id;
 

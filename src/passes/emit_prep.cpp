@@ -5,7 +5,7 @@ using namespace detail;
 
 
 void foldConstDataLoads(
-    Function& fn, const ElfFile& elf,
+    Function& fn, const ProgramView& elf,
     ObjectAccessWidths* widths, const ArchInfo& arch) {
     for (auto& block : fn.blocks) {
         for (auto& stmt : block.stmts) {

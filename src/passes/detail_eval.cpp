@@ -729,7 +729,7 @@ bool callTableMaskBound(const ExprPtr& e, int64_t& m, const ArchInfo& arch) {
 // would not over-approximate the runtime values.
 bool evalTableCallTargets(const ExprPtr& value, const CallTargetEnv& env,
                           const std::unordered_map<uint32_t, ExprPtr>& defs,
-                          const ElfFile& elf, CallTargetSet& out, const ArchInfo& arch) {
+                          const ProgramView& elf, CallTargetSet& out, const ArchInfo& arch) {
     // Inline same-block register defs so load chains split across assigns
     // (`t = *(...); u = anchor + t`) and register indices classify.
     const ExprPtr resolved = resolveRegExprs(value, defs);

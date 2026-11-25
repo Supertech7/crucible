@@ -97,7 +97,7 @@ std::string immText(int64_t value) {
 // load/store addresses is emitted as a scalar when every such access hits
 // the object's base with a single width equal to the object size.
 
-void scanAccessExpr(const ExprPtr& e, const ElfFile& elf,
+void scanAccessExpr(const ExprPtr& e, const ProgramView& elf,
                     ObjectAccessWidths& widths) {
     if (!e) return;
     if (e->kind == Expr::Kind::Load && e->lhs && !e->fpSize &&
@@ -115,7 +115,7 @@ void scanAccessExpr(const ExprPtr& e, const ElfFile& elf,
 }
 
 
-void scanAccessStmt(const Stmt& s, const ElfFile& elf,
+void scanAccessStmt(const Stmt& s, const ProgramView& elf,
                     ObjectAccessWidths& widths) {
     switch (s.kind) {
         case StmtKind::Assign:
@@ -139,7 +139,7 @@ void scanAccessStmt(const Stmt& s, const ElfFile& elf,
 }
 
 
-void scanAccessTerm(const Terminator& t, const ElfFile& elf,
+void scanAccessTerm(const Terminator& t, const ProgramView& elf,
                     ObjectAccessWidths& widths) {
     scanAccessExpr(t.cond, elf, widths);
     scanAccessExpr(t.targetExpr, elf, widths);
@@ -168,7 +168,7 @@ bool unsignedOnly(const ObjectAccessWidths& widths,
 
 
 ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
-                                  const ElfFile& elf,
+                                  const ProgramView& elf,
                                   const ObjectAccessWidths* preFold) {
     ObjectAccessWidths widths;
     // Loads folded to file bytes by foldConstDataLoads leave no trace in the
@@ -364,7 +364,7 @@ std::string exprPtrType(const ExprPtr& e, const TypeMap* types, int depth,
 // referenced strings like "hi"/"yo" still deserve a literal. Requires
 // the address to begin a run (previous byte non-printable or section
 // start) so interior pointers keep the hex form.
-std::string stringLiteralTextImpl(const ElfFile& elf, int64_t addr) {
+std::string stringLiteralTextImpl(const ProgramView& elf, int64_t addr) {
     if (addr < 0 || addr > 0xFFFFFFFFll) return {};
     const uint32_t a = static_cast<uint32_t>(addr);
     constexpr uint32_t kShfWrite = 0x1, kShfAlloc = 0x2,
@@ -420,7 +420,7 @@ std::string scalarType(const std::string& t) { return t; }
 // have vetoed candidacy only for a0 itself), so pointers collapse to
 // int32_t there. Mixed return registers collapse conservatively.
 std::string returnTypeName(const Function& fn, const TypeMap* types,
-                           bool returnsValue, const ElfFile* elf,
+                           bool returnsValue, const ProgramView* elf,
                            bool fpReturn, CalleeTypes* ct,
                            const ArchInfo& arch) {
     if (!returnsValue) return "void";
@@ -494,7 +494,7 @@ std::string returnTypeName(const Function& fn, const TypeMap* types,
 // retResult call to a direct callee proven to return float/double — the FP
 // result arrives in fa0 and is forwarded untouched. Any other exit shape
 // (explicit retVal, non-call tail, void/unknown/int callee) yields "".
-std::string fpForwardRetType(const Function& fn, const ElfFile& elf,
+std::string fpForwardRetType(const Function& fn, const ProgramView& elf,
                              CalleeTypes& ct) {
     bool saw = false;
     for (const auto& b : fn.blocks) {
@@ -518,7 +518,7 @@ std::string fpForwardRetType(const Function& fn, const ElfFile& elf,
 
 // Direct-call targets of fn mapped to their recovered return type names.
 std::unordered_map<Addr, std::string> callReturnsFor(
-    const Function& fn, const ElfFile& elf, CalleeTypes& calleeTypes) {
+    const Function& fn, const ProgramView& elf, CalleeTypes& calleeTypes) {
     std::unordered_map<Addr, std::string> out;
     for (const auto& block : fn.blocks) {
         for (const auto& stmt : block.stmts) {
@@ -539,7 +539,7 @@ std::unordered_map<Addr, std::string> callReturnsFor(
 // Direct-call targets of fn mapped to the callee's recovered parameter types
 // keyed by ABI register — feeds inferRegTypes' argument-type feedback.
 std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>
-callArgTypesFor(const Function& fn, const ElfFile& elf, CalleeTypes& calleeTypes) {
+callArgTypesFor(const Function& fn, const ProgramView& elf, CalleeTypes& calleeTypes) {
     std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>> out;
     std::unordered_set<Addr> blockStarts;
     for (const auto& b : fn.blocks) blockStarts.insert(b.start);

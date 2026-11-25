@@ -75,7 +75,7 @@
 // single-function paths and always run serially.
 
 #include "dc/db.hpp"
-#include "dc/elf.hpp"
+#include "dc/program_view.hpp"
 #include "dc/result.hpp"
 
 #include <atomic>
@@ -140,7 +140,7 @@ public:
     // been importFromImage'd first — seeds come from the ElfFile — but
     // image-derived rows (segments/symbols/entry_points) only exist when
     // the caller imported the image.
-    Result<AnalysisReport> analyze(const ElfFile& elf, ReprojDb& db,
+    Result<AnalysisReport> analyze(const ProgramView& elf, ReprojDb& db,
                                    const AnalysisOptions& opt = {});
 
     // Dependency-invalidator seed: clears addr's functions row, its Code
@@ -155,7 +155,7 @@ public:
     // elf.functions()/discoveredSymbols() by exact entry match, falling
     // back to a synthesized "sub_<hex>" seed when addr is executable.
     // Fails when addr is not an executable address and no symbol matches.
-    Result<void> reanalyzeFunction(const ElfFile& elf, ReprojDb& db,
+    Result<void> reanalyzeFunction(const ProgramView& elf, ReprojDb& db,
                                    Addr addr);
 
     // Asynchronous-cancel token: the next analyze()/reanalyzeFunction()

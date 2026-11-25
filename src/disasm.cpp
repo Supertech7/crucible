@@ -385,7 +385,7 @@ struct FnBuild {
 // Pure half of writeFunction: lift the function, resolve indirect-call
 // targets, extract xrefs. Reads only `elf` (const) and per-call state —
 // safe to run concurrently on worker threads; ReprojDb is never touched.
-FnBuild buildFnRows(const ElfFile& elf, const ElfSymbol& sym) {
+FnBuild buildFnRows(const ProgramView& elf, const ElfSymbol& sym) {
     FnBuild out;
     out.addr = sym.value;
     auto fnR = buildFunction(elf, sym);
@@ -453,7 +453,7 @@ Result<void> writeFnRows(ReprojDb& db, const FnBuild& b,
 // Serial build+write for the single-function paths (reanalyzeFunction)
 // and the analyze() jobs==0 loop. buildFunction failures are counted,
 // not propagated — one bad extent must not sink the whole run.
-Result<void> writeFunction(const ElfFile& elf, ReprojDb& db,
+Result<void> writeFunction(const ProgramView& elf, ReprojDb& db,
                            const ElfSymbol& sym, AnalysisReport& rep) {
     FnBuild b = buildFnRows(elf, sym);
     if (b.state != FnBuild::State::kOk) {
@@ -478,7 +478,7 @@ Result<void> writeFunction(const ElfFile& elf, ReprojDb& db,
 // and its result is discarded.
 class FnBuildPool {
 public:
-    explicit FnBuildPool(const ElfFile& elf, unsigned workers)
+    explicit FnBuildPool(const ProgramView& elf, unsigned workers)
         : elf_(elf) {
         threads_.reserve(workers);
         for (unsigned i = 0; i < workers; ++i)
@@ -551,7 +551,7 @@ private:
         }
     }
 
-    const ElfFile& elf_;
+    const ProgramView& elf_;
     std::vector<std::thread> threads_;
     std::mutex mu_;
     std::condition_variable cvWork_;
@@ -564,7 +564,7 @@ private:
 // Resolves the ElfSymbol to build for a seed address: exact function
 // symbol, then pre-registered discovered symbol, else a synthesized
 // size-0 seed (functionEnd derives the extent from section/symbols).
-ElfSymbol symForAddr(const ElfFile& elf, Addr addr, const std::string& name) {
+ElfSymbol symForAddr(const ProgramView& elf, Addr addr, const std::string& name) {
     for (const ElfSymbol* s : elf.functions()) {
         if (s->value == addr) return *s;
     }
@@ -588,7 +588,7 @@ void Analyzer::reset() {
     dirtySet_.clear();
 }
 
-Result<AnalysisReport> Analyzer::analyze(const ElfFile& elf, ReprojDb& db,
+Result<AnalysisReport> Analyzer::analyze(const ProgramView& elf, ReprojDb& db,
                                          const AnalysisOptions& opt) {
     AnalysisReport rep;
     cancelled_.store(false, std::memory_order_relaxed);
@@ -895,7 +895,7 @@ Result<void> Analyzer::markFunctionDirty(ReprojDb& db, Addr addr) {
     return Result<void>::success();
 }
 
-Result<void> Analyzer::reanalyzeFunction(const ElfFile& elf, ReprojDb& db,
+Result<void> Analyzer::reanalyzeFunction(const ProgramView& elf, ReprojDb& db,
                                          Addr addr) {
     // Resolve the build input: exact function-symbol match first, then
     // discovered symbols, then a synthesized seed for bare addresses.

@@ -5,6 +5,8 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace dc {
 namespace {
@@ -716,6 +718,314 @@ Result<BinaryExportInfo> BinaryImage::exportPatchedBinary(
     }
     info.bytesWritten = out.size();
     return Result<BinaryExportInfo>::success(std::move(info));
+}
+
+// ===================== ImageProgramView =====================
+//
+// The adapter eagerly converts the BinaryImage's unified records into
+// the Elf* structs ProgramView exchanges. SHF_*/SHT_* constants are
+// mirrored from elf.cpp (kept file-local there).
+
+namespace {
+
+constexpr uint32_t kShfWrite = 0x1;
+constexpr uint32_t kShfAlloc = 0x2;
+constexpr uint32_t kShfExecInstr = 0x4;
+constexpr uint32_t kShtProgbits = 1;
+constexpr uint32_t kShtNobits = 8;
+
+uint16_t read16le(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (p[1] << 8));
+}
+
+uint32_t read32le(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+}  // namespace
+
+ImageProgramView::ImageProgramView(const BinaryImage& image)
+    : image_(image) {
+    // ---- sections: Perm bits -> SHF_*/SHT_* records ----
+    sections_.reserve(image.sections.size());
+    for (const auto& s : image.sections) {
+        ElfSection e;
+        e.name = s.name;
+        e.addr = s.addr;
+        e.size = s.size;
+        e.offset = static_cast<uint32_t>(
+            std::min<uint64_t>(s.fileOffset,
+                               std::numeric_limits<uint32_t>::max()));
+        e.type = s.fileBacked ? kShtProgbits : kShtNobits;
+        uint32_t fl = 0;
+        // Allocated == occupies address space at load. elfSectionPerms()
+        // sets Perm::Read exactly for SHF_ALLOC, and every loader marks
+        // mapped (readable) sections Read — keying off Read alone keeps a
+        // hypothetical Nobits-only non-alloc section non-allocated.
+        if (hasPerm(s.perms, Perm::Read)) fl |= kShfAlloc;
+        if (hasPerm(s.perms, Perm::Write)) fl |= kShfWrite;
+        if (hasPerm(s.perms, Perm::Exec)) fl |= kShfExecInstr;
+        e.flags = fl;
+        sections_.push_back(std::move(e));
+    }
+
+    // ---- file-backed byte ranges for isReadOnlyData ----
+    fileRanges_.reserve(image.segments.size());
+    for (const auto& g : image.segments) {
+        if (g.filesz == 0) continue;
+        const uint64_t fb = std::min<uint64_t>(g.filesz, g.memsz);
+        if (fb == 0) continue;
+        const uint64_t end = g.vaddr + fb;
+        if (end < g.vaddr) continue;  // wrapped range: skip
+        fileRanges_.emplace_back(g.vaddr, end);
+    }
+    std::sort(fileRanges_.begin(), fileRanges_.end());
+    // Merge overlapping/adjacent extents.
+    size_t w = 0;
+    for (size_t i = 0; i < fileRanges_.size(); ++i) {
+        if (w != 0 && fileRanges_[i].first <= fileRanges_[w - 1].second) {
+            fileRanges_[w - 1].second =
+                std::max(fileRanges_[w - 1].second, fileRanges_[i].second);
+        } else {
+            fileRanges_[w++] = fileRanges_[i];
+        }
+    }
+    fileRanges_.resize(w);
+
+    // ---- symbols -> functions/objects/strings ----
+    std::unordered_set<Addr> seenFn;
+    std::unordered_set<Addr> seenObj;
+    // shndx = index of the first section containing the symbol (mirrors
+    // the section-index assignment cfg.cpp's discovery performs).
+    const auto shndxOf = [&](Addr v) -> uint16_t {
+        for (size_t i = 0; i < sections_.size(); ++i) {
+            const auto& s = sections_[i];
+            if (v >= s.addr && v - s.addr < s.size)
+                return static_cast<uint16_t>(i);
+        }
+        return 0;
+    };
+    for (const auto& is : image.symbols) {
+        switch (is.kind) {
+            case SymbolKind::Function: {
+                if (is.value == 0 || !seenFn.insert(is.value).second) break;
+                ElfSymbol s;
+                s.name = is.name;
+                s.value = is.value;
+                s.size = is.size;
+                s.info = 0x12;  // STB_GLOBAL | STT_FUNC
+                s.shndx = shndxOf(is.value);
+                functions_.push_back(std::move(s));
+                break;
+            }
+            case SymbolKind::Object: {
+                if (is.value == 0 || !seenObj.insert(is.value).second) break;
+                ElfSymbol s;
+                s.name = is.name;
+                s.value = is.value;
+                s.size = is.size;
+                s.info = 0x11;  // STB_GLOBAL | STT_OBJECT
+                s.shndx = shndxOf(is.value);
+                objects_.push_back(std::move(s));
+                break;
+            }
+            case SymbolKind::String:
+                strings_.push_back({is.value, is.demangled});
+                break;
+            case SymbolKind::External:
+            case SymbolKind::Label:
+                break;  // externals via imports below; labels dropped
+        }
+    }
+    std::sort(functions_.begin(), functions_.end(),
+              [](const ElfSymbol& a, const ElfSymbol& b) {
+                  if (a.value != b.value) return a.value < b.value;
+                  return a.size > b.size;
+              });
+    std::sort(objects_.begin(), objects_.end(),
+              [](const ElfSymbol& a, const ElfSymbol& b) {
+                  return a.value < b.value;
+              });
+    std::sort(strings_.begin(), strings_.end(),
+              [](const ElfString& a, const ElfString& b) {
+                  return a.addr < b.addr;
+              });
+    functionPtrs_.reserve(functions_.size());
+    for (const auto& s : functions_) functionPtrs_.push_back(&s);
+
+    // ---- externals: imports first (canonical order), then any
+    // kind==External entries in symbols[] not already listed (PE/Mach-O
+    // push imports to both; ELF64 to both as well). Dedup by name.
+    std::unordered_map<std::string, uint32_t> extIndex;
+    const auto addExternal = [&](const std::string& name) {
+        if (name.empty() || extIndex.count(name)) return;
+        extIndex.emplace(name, static_cast<uint32_t>(externals_.size()));
+        externals_.push_back({name, false});
+    };
+    for (const auto& is : image.imports)
+        if (is.kind == SymbolKind::External) addExternal(is.name);
+    for (const auto& is : image.symbols)
+        if (is.kind == SymbolKind::External) addExternal(is.name);
+
+    // `function` approximation: a symbol targeted by a JumpSlot relocation
+    // is call-shaped (mirrors ElfFile's JUMP_SLOT -> function rule).
+    {
+        std::unordered_set<std::string> fnNames;
+        for (const auto& r : image.relocations) {
+            if (r.kind == RelocKind::JumpSlot && !r.symbol.empty())
+                fnNames.insert(r.symbol);
+        }
+        for (auto& e : externals_) {
+            if (fnNames.count(e.name)) e.function = true;
+        }
+    }
+
+    // ---- externAt(): absolute-address relocation slots ----
+    for (const auto& r : image.relocations) {
+        if (r.symbol.empty()) continue;
+        if (r.kind != RelocKind::Absolute32 &&
+            r.kind != RelocKind::Absolute64 &&
+            r.kind != RelocKind::JumpSlot)
+            continue;
+        const auto it = extIndex.find(r.symbol);
+        if (it == extIndex.end()) continue;
+        // JUMP_SLOT carries no meaningful addend (S only) — mirror
+        // ElfFile::applyRelocations' zeroing.
+        const int32_t add =
+            r.kind == RelocKind::JumpSlot
+                ? 0
+                : static_cast<int32_t>(
+                      r.addend < std::numeric_limits<int32_t>::min()
+                          ? std::numeric_limits<int32_t>::min()
+                          : r.addend > std::numeric_limits<int32_t>::max()
+                                ? std::numeric_limits<int32_t>::max()
+                                : r.addend);
+        externSlots_[r.offset] = {it->second, add};  // last wins
+    }
+}
+
+std::optional<std::span<const uint8_t>> ImageProgramView::view(
+    Addr addr, size_t length) const {
+    return image_.view(addr, length);
+}
+
+std::optional<uint32_t> ImageProgramView::readU32(Addr addr) const {
+    auto bytes = view(addr, 4);
+    if (!bytes) return std::nullopt;
+    return read32le(bytes->data());
+}
+
+std::optional<uint16_t> ImageProgramView::readU16(Addr addr) const {
+    auto bytes = view(addr, 2);
+    if (!bytes) return std::nullopt;
+    return read16le(bytes->data());
+}
+
+bool ImageProgramView::isExecutableAddress(Addr addr) const {
+    // Same two-pass overlap preference as ElfFile: an exec section wins
+    // over a non-exec section listed first.
+    for (int pass = 0; pass < 2; ++pass) {
+        for (const auto& s : sections_) {
+            if (!(s.flags & kShfAlloc)) continue;
+            if (pass == 0 && !(s.flags & kShfExecInstr)) continue;
+            if (addr >= s.addr && addr - s.addr < s.size) return pass == 0;
+        }
+    }
+    return false;
+}
+
+Addr ImageProgramView::sectionEnd(Addr addr) const {
+    for (int pass = 0; pass < 2; ++pass) {
+        for (const auto& s : sections_) {
+            if (!(s.flags & kShfAlloc)) continue;
+            if (pass == 0 && !(s.flags & kShfExecInstr)) continue;
+            if (addr >= s.addr && addr - s.addr < s.size) {
+                // Saturating end (no ELF32 4 GiB clamp — this view also
+                // serves 64-bit images).
+                const uint64_t end =
+                    s.size > std::numeric_limits<uint64_t>::max() - s.addr
+                        ? std::numeric_limits<uint64_t>::max()
+                        : s.addr + s.size;
+                return static_cast<Addr>(end);
+            }
+        }
+    }
+    return 0;
+}
+
+bool ImageProgramView::rangeFileBacked(uint64_t begin, uint64_t end) const {
+    for (const auto& [lo, hi] : fileRanges_) {
+        if (lo > begin) break;  // sorted: no later range can cover begin
+        if (begin >= lo && end <= hi) return true;
+    }
+    return false;
+}
+
+bool ImageProgramView::isReadOnlyData(Addr addr, size_t length) const {
+    const uint64_t begin = addr;
+    if (length > std::numeric_limits<uint64_t>::max() - begin) return false;
+    const uint64_t end = begin + length;
+    bool covered = false;
+    for (const auto& s : sections_) {
+        if (s.type == kShtNobits || !(s.flags & kShfAlloc)) continue;
+        if (!(begin >= s.addr && end <= s.addr + s.size)) continue;
+        // Any writable or executable section covering the range makes the
+        // bytes mutable or code — same veto as ElfFile::isReadOnlyData.
+        if (s.flags & (kShfWrite | kShfExecInstr)) return false;
+        // The backing bytes must be real file image, not zero-fill.
+        if (!rangeFileBacked(begin, end)) continue;
+        covered = true;
+    }
+    return covered;
+}
+
+const ElfSymbol* ImageProgramView::functionAt(Addr addr) const {
+    for (const auto& s : functions_) {
+        if (s.value == addr) return &s;
+    }
+    for (const auto& s : functions_) {
+        if (s.size != 0 && addr > s.value && addr - s.value < s.size)
+            return &s;
+    }
+    return nullptr;
+}
+
+const ElfSymbol* ImageProgramView::objectAt(Addr addr) const {
+    for (const auto& s : objects_) {
+        if (s.value == addr) return &s;
+    }
+    for (const auto& s : objects_) {
+        if (s.size != 0 && addr > s.value && addr - s.value < s.size)
+            return &s;
+    }
+    return nullptr;
+}
+
+const ElfString* ImageProgramView::stringAt(Addr addr) const {
+    auto it = std::lower_bound(strings_.begin(), strings_.end(), addr,
+        [](const ElfString& s, Addr a) { return s.addr < a; });
+    if (it != strings_.end() && it->addr == addr) return &*it;
+    // Interior reference resolves to the containing string (same rule as
+    // ElfFile::stringAt).
+    if (it != strings_.begin()) {
+        const ElfString& prev = *(it - 1);
+        const uint64_t end = prev.addr + prev.text.size();
+        if (addr >= prev.addr && addr < end) return &prev;
+    }
+    return nullptr;
+}
+
+const ElfExternal* ImageProgramView::externAt(Addr addr,
+                                              int32_t* addend) const {
+    const auto it = externSlots_.find(addr);
+    if (it == externSlots_.end() ||
+        it->second.first >= externals_.size())
+        return nullptr;
+    if (addend) *addend = it->second.second;
+    return &externals_[it->second.first];
 }
 
 }  // namespace dc

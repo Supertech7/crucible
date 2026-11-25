@@ -40,16 +40,16 @@ void collectExprCsr(const ExprPtr& e, std::set<uint32_t>& out);
 void collectStmtCsr(const Stmt& s, std::set<uint32_t>& out);
 void collectFnCsr(const Function& fn, std::set<uint32_t>& out);
 std::string immText(int64_t value);
-void scanAccessExpr(const ExprPtr& e, const ElfFile& elf,
+void scanAccessExpr(const ExprPtr& e, const ProgramView& elf,
                     ObjectAccessWidths& widths);
-void scanAccessStmt(const Stmt& s, const ElfFile& elf,
+void scanAccessStmt(const Stmt& s, const ProgramView& elf,
                     ObjectAccessWidths& widths);
-void scanAccessTerm(const Terminator& t, const ElfFile& elf,
+void scanAccessTerm(const Terminator& t, const ProgramView& elf,
                     ObjectAccessWidths& widths);
 bool unsignedOnly(const ObjectAccessWidths& widths,
                   const std::vector<Addr>& addrs);
 ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
-                                  const ElfFile& elf,
+                                  const ProgramView& elf,
                                   const ObjectAccessWidths* preFold);
 void appendCStringBody(std::string& out, std::string_view text);
 // Post-pass over finished emitted C text (emit_doc.cpp): lexes it into
@@ -77,17 +77,17 @@ int ptrElemSize(const std::string& t);
 const char* ptrPointee(const std::string& t);
 std::string exprPtrType(const ExprPtr& e, const TypeMap* types, int depth = 0,
                         const ArchInfo& arch = rv32Arch());
-std::string stringLiteralTextImpl(const ElfFile& elf, int64_t addr);
+std::string stringLiteralTextImpl(const ProgramView& elf, int64_t addr);
 std::string scalarType(const std::string& t);
 
 struct CalleeTypes;
 // Forward declaration: defined after CalleeTypes below. Returns the FP
 // type ("double"/"float") when every function exit forwards an FP call
 // result (`return f(...)` to a float/double callee), else "".
-std::string fpForwardRetType(const Function& fn, const ElfFile& elf,
+std::string fpForwardRetType(const Function& fn, const ProgramView& elf,
                              CalleeTypes& ct);
 std::string returnTypeName(const Function& fn, const TypeMap* types,
-                           bool returnsValue, const ElfFile* elf = nullptr,
+                           bool returnsValue, const ProgramView* elf = nullptr,
                            bool fpReturn = false, CalleeTypes* ct = nullptr,
                            const ArchInfo& arch = rv32Arch());
 
@@ -117,30 +117,30 @@ struct CalleeTypes {
     // never become wrong.
     std::unordered_set<Addr> active;
 
-    const Info* info(const ElfFile& elf, Addr addr);
+    const Info* info(const ProgramView& elf, Addr addr);
     // Architecture descriptor for ABI queries inside info(); nullptr
     // resolves rv32Arch(). Set by emitters that carry an injected arch.
     const ArchInfo* arch = nullptr;
 
-    const std::vector<std::string>* get(const ElfFile& elf, Addr addr) {
+    const std::vector<std::string>* get(const ProgramView& elf, Addr addr) {
         return &info(elf, addr)->params;
     }
 
     // nullptr when the callee is unknown or returns void.
-    const std::string* retType(const ElfFile& elf, Addr addr) {
+    const std::string* retType(const ProgramView& elf, Addr addr) {
         const Info* callee = info(elf, addr);
         if (!callee->ok || !callee->returnsValue) return nullptr;
         return &callee->retType;
     }
 };
-std::string fpForwardRetType(const Function& fn, const ElfFile& elf,
+std::string fpForwardRetType(const Function& fn, const ProgramView& elf,
                              CalleeTypes& ct);
 std::unordered_map<Addr, std::string> callReturnsFor(
-    const Function& fn, const ElfFile& elf, CalleeTypes& calleeTypes);
+    const Function& fn, const ProgramView& elf, CalleeTypes& calleeTypes);
 std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>
-callArgTypesFor(const Function& fn, const ElfFile& elf, CalleeTypes& calleeTypes);
+callArgTypesFor(const Function& fn, const ProgramView& elf, CalleeTypes& calleeTypes);
 void speculativeSplitRegVersions(
-    Function& fn, const ElfFile& elf,
+    Function& fn, const ProgramView& elf,
     const std::unordered_map<Addr, std::string>* callReturns,
     const std::unordered_map<Addr,
         std::unordered_map<uint32_t, std::string>>* callParams,
@@ -408,7 +408,7 @@ std::string fpCvtToIntText(const std::string& arg, bool isUnsigned);
 
 class ExprPrinter {
 public:
-    explicit ExprPrinter(const TypeMap* types = nullptr, const ElfFile* elf = nullptr,
+    explicit ExprPrinter(const TypeMap* types = nullptr, const ProgramView* elf = nullptr,
                          const StructMap* structs = nullptr,
                          const ScalarObjectMap* scalarObjs = nullptr,
                          const RegNames* names = nullptr,
@@ -1569,7 +1569,7 @@ public:
 
 private:
     const TypeMap* types_ = nullptr;
-    const ElfFile* elf_ = nullptr;
+    const ProgramView* elf_ = nullptr;
     const StructMap* structs_ = nullptr;
     const ScalarObjectMap* scalarObjs_ = nullptr;
     const RegNames* names_ = nullptr;
@@ -1825,16 +1825,16 @@ private:
 
 std::string ptrObjRhs(const std::string& rhs, const std::string& ptrTy);
 std::string returnStmt(const Terminator& term, bool returnsValue,
-                       const TypeMap* types, const ElfFile* elf,
+                       const TypeMap* types, const ProgramView* elf,
                        const StructMap* structs = nullptr,
                        const ScalarObjectMap* scalarObjs = nullptr,
                        const RegNames* names = nullptr,
                        const FrameSlots* slots = nullptr,
                        bool fpReturn = false,
                        const ArchInfo& arch = rv32Arch());
-bool callReturnsValue(const ElfFile& elf, CalleeTypes* calleeTypes,
+bool callReturnsValue(const ProgramView& elf, CalleeTypes* calleeTypes,
                       const ExprPtr& callee);
-bool returnsViaCall(const BasicBlock& block, const ElfFile& elf,
+bool returnsViaCall(const BasicBlock& block, const ProgramView& elf,
                     CalleeTypes* calleeTypes);
 bool exprHasLoad(const ExprPtr& e);
 std::string paramList(const Signature& sig, const TypeMap* types = nullptr,
@@ -1845,14 +1845,14 @@ std::string signatureText(const Signature& sig, const TypeMap* types,
                           const SigOverride* o, const std::string& name,
                           const Function* fn = nullptr,
                           const RegNames* names = nullptr,
-                          const ElfFile* elf = nullptr,
+                          const ProgramView* elf = nullptr,
                           CalleeTypes* calleeTypes = nullptr,
                           const ArchInfo& arch = rv32Arch());
-std::string functionNameAt(const ElfFile& elf, Addr addr);
+std::string functionNameAt(const ProgramView& elf, Addr addr);
 std::string ptrObjRhs(const std::string& rhs, const std::string& ptrTy);
 bool constAddrOf(const ExprPtr& e, Addr& out, int depth = 0);
-const ElfExternal* externCalleeSym(const ElfFile& elf, const ExprPtr& callee);
-std::string callText(const ElfFile& elf, const ExprPtr& callee, int argCount,
+const ElfExternal* externCalleeSym(const ProgramView& elf, const ExprPtr& callee);
+std::string callText(const ProgramView& elf, const ExprPtr& callee, int argCount,
                      int fpArgCount,
                      const TypeMap* types = nullptr, CalleeTypes* calleeTypes = nullptr,
                      const std::vector<ExprPtr>* args = nullptr,
@@ -1861,7 +1861,7 @@ std::string callText(const ElfFile& elf, const ExprPtr& callee, int argCount,
                      const RegNames* names = nullptr,
                      const FrameSlots* slots = nullptr,
                      const ArchInfo& arch = rv32Arch());
-std::string retCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
+std::string retCallText(const ProgramView& elf, CalleeTypes* calleeTypes,
                         Addr target, int argCount, int fpArgCount,
                         const TypeMap* types,
                         const std::vector<ExprPtr>* args,
@@ -1870,7 +1870,7 @@ std::string retCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
                         const RegNames* names, const FrameSlots* slots,
                         bool fpReturn = false,
                         const ArchInfo& arch = rv32Arch());
-std::string condCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
+std::string condCallText(const ProgramView& elf, CalleeTypes* calleeTypes,
                          Addr target, int argCount, int fpArgCount,
                          const TypeMap* types,
                          const StructMap* structs,
@@ -1878,7 +1878,7 @@ std::string condCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
                          const RegNames* names, const FrameSlots* slots,
                          bool fpReturn = false,
                          const ArchInfo& arch = rv32Arch());
-bool voidTailCallNeedsA0(const Function& fn, const ElfFile& elf,
+bool voidTailCallNeedsA0(const Function& fn, const ProgramView& elf,
                          CalleeTypes* calleeTypes);
 std::string ptrObjAssignRhs(const ExprPtr& value, const std::string& rhs,
                             const TypeMap* types, uint32_t dst,
@@ -1893,7 +1893,7 @@ std::string ptrArithIntDstRhs(const ExprPtr& value, const std::string& rhs,
 // the single-hart reservation model documented in emitProgram.
 const char* atomicOpName(AtomicOp op);
 const char* atomicHelperName(AtomicOp op);
-std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types = nullptr,
+std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* types = nullptr,
                      CalleeTypes* calleeTypes = nullptr, const StructMap* structs = nullptr,
                      const ScalarObjectMap* scalarObjs = nullptr,
                      const RegNames* names = nullptr,
@@ -1905,14 +1905,14 @@ std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types 
 // recursive and mutually recursive calls terminate. Returns {int arity,
 // FP arity}: integer and FP argument registers form independent ABI
 // sequences, so a callee's params split into a-count and fa-count.
-void refineCallArgCounts(Function& fn, const ElfFile& elf,
+void refineCallArgCounts(Function& fn, const ProgramView& elf,
                          std::unordered_map<Addr, std::pair<int, int>>& cache,
                          const ArchInfo& arch = rv32Arch());
 std::pair<int, int> knownArities(
-    const ElfFile& elf, const ExprPtr& callee, int fbInt, int fbFp,
+    const ProgramView& elf, const ExprPtr& callee, int fbInt, int fbFp,
     std::unordered_map<Addr, std::pair<int, int>>& cache,
     const ArchInfo& arch = rv32Arch());
-void refineCallArgCounts(Function& fn, const ElfFile& elf,
+void refineCallArgCounts(Function& fn, const ProgramView& elf,
                          std::unordered_map<Addr, std::pair<int, int>>& cache,
                          const ArchInfo& arch);
 

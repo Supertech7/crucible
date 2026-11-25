@@ -1,6 +1,6 @@
 #pragma once
 
-#include "dc/elf.hpp"
+#include "dc/program_view.hpp"
 #include "dc/emit.hpp"
 #include "dc/ir.hpp"
 
@@ -102,7 +102,7 @@ using IndirectCallTargets =
 // executable addresses instead, the call is left indirect but — if
 // `multiTargets` is non-null — the full candidate set is recorded there.
 // Runs on the raw lifted IR, before prepareCalls/simplifyFunction.
-void resolveIndirectCallTargets(Function& fn, const ElfFile& elf,
+void resolveIndirectCallTargets(Function& fn, const ProgramView& elf,
                                 IndirectCallTargets* multiTargets = nullptr,
                                 const ArchInfo& arch = rv32Arch());
 
@@ -114,7 +114,7 @@ void resolveIndirectCallTargets(Function& fn, const ElfFile& elf,
 // records its access width there — the fold erases the access that object
 // typing would otherwise see.
 void foldConstDataLoads(
-    Function& fn, const ElfFile& elf,
+    Function& fn, const ProgramView& elf,
     ObjectAccessWidths* widths = nullptr,
     const ArchInfo& arch = rv32Arch());
 
@@ -147,7 +147,7 @@ void recoverFrame(Function& fn, const ArchInfo& arch = rv32Arch());
 // block leaders, and (when a guarding bounds check supplies a defensible
 // default) attaches switch metadata and wires the indirect CFG edges. Anything
 // doubtful is left as a computed goto. Idempotent; run after simplifyFunction.
-void recoverSwitches(Function& fn, const ElfFile& elf,
+void recoverSwitches(Function& fn, const ProgramView& elf,
                     const ArchInfo& arch = rv32Arch());
 
 // Downgrades a recovered two-target switch (one case + default) to a
@@ -328,7 +328,7 @@ struct ConstInitRegion {
 // before the Emitter is constructed. NOTE: emit.cpp/main.cpp wiring is
 // still required for the recovered regions to affect output.
 std::vector<ConstInitRegion> recoverConstInitRegions(const Function& fn,
-                                                     const ElfFile& elf,
+                                                     const ProgramView& elf,
                                                      const ArchInfo& arch = rv32Arch());
 
 // Detection plus removal: erases every covered statement from the IR and
@@ -337,7 +337,7 @@ std::vector<ConstInitRegion> recoverConstInitRegions(const Function& fn,
 // consumer will emit the recovered initializers, e.g. the emitter wiring
 // described above; otherwise the writes are lost from the output.
 std::vector<ConstInitRegion> applyConstInitRecovery(Function& fn,
-                                                   const ElfFile& elf,
+                                                   const ProgramView& elf,
                                                    const ArchInfo& arch = rv32Arch());
 
 }  // namespace dc

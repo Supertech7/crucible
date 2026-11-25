@@ -57,7 +57,7 @@ std::string fpCvtToIntText(const std::string& arg, bool isUnsigned) {
 
 // `return` statement text honoring a folded Terminator::retVal.
 std::string returnStmt(const Terminator& term, bool returnsValue,
-                       const TypeMap* types, const ElfFile* elf,
+                       const TypeMap* types, const ProgramView* elf,
                        const StructMap* structs,
                        const ScalarObjectMap* scalarObjs,
                        const RegNames* names,
@@ -91,7 +91,7 @@ std::string returnStmt(const Terminator& term, bool returnsValue,
 // A call to a callee proven void cannot appear in value position:
 // `return f()` / `a0 = f()` is a constraint violation when f returns void.
 // Unknown or indirect callees keep the optimistic value-returning form.
-bool callReturnsValue(const ElfFile& elf, CalleeTypes* calleeTypes,
+bool callReturnsValue(const ProgramView& elf, CalleeTypes* calleeTypes,
                       const ExprPtr& callee) {
     if (!callee || callee->kind != Expr::Kind::Imm || !calleeTypes) return true;
     const CalleeTypes::Info* info =
@@ -100,7 +100,7 @@ bool callReturnsValue(const ElfFile& elf, CalleeTypes* calleeTypes,
 }
 
 
-bool returnsViaCall(const BasicBlock& block, const ElfFile& elf,
+bool returnsViaCall(const BasicBlock& block, const ProgramView& elf,
                     CalleeTypes* calleeTypes) {
     return !block.stmts.empty() && block.stmts.back().retResult &&
            callReturnsValue(elf, calleeTypes, block.stmts.back().callee);
@@ -168,7 +168,7 @@ std::string signatureText(const Signature& sig, const TypeMap* types,
                           const SigOverride* o, const std::string& name,
                           const Function* fn,
                           const RegNames* names,
-                          const ElfFile* elf,
+                          const ProgramView* elf,
                           CalleeTypes* calleeTypes, const ArchInfo& arch) {
     const bool rv = o ? o->returnsValue : sig.returnsValue;
     std::string ret;
@@ -203,7 +203,7 @@ std::string signatureText(const Signature& sig, const TypeMap* types,
 }
 
 
-std::string functionNameAt(const ElfFile& elf, Addr addr) {
+std::string functionNameAt(const ProgramView& elf, Addr addr) {
     if (const ElfSymbol* sym = elf.functionAt(addr)) return sanitizeName(sym->name);
     return "sub_" + hexDigits(addr);
 }
@@ -249,7 +249,7 @@ bool constAddrOf(const ExprPtr& e, Addr& out, int depth) {
 // applied relocation tied to an undefined symbol — `*(T *)(slot)` where
 // slot is a GOT entry or relocated pointer word. Only function externs
 // qualify: calling a data object's address would not recompile.
-const ElfExternal* externCalleeSym(const ElfFile& elf, const ExprPtr& callee) {
+const ElfExternal* externCalleeSym(const ProgramView& elf, const ExprPtr& callee) {
     if (!callee || callee->kind != Expr::Kind::Load || callee->width != 4)
         return nullptr;
     Addr slot = 0;
@@ -263,7 +263,7 @@ const ElfExternal* externCalleeSym(const ElfFile& elf, const ExprPtr& callee) {
 }
 
 
-std::string callText(const ElfFile& elf, const ExprPtr& callee, int argCount,
+std::string callText(const ProgramView& elf, const ExprPtr& callee, int argCount,
                      int fpArgCount,
                      const TypeMap* types, CalleeTypes* calleeTypes,
                      const std::vector<ExprPtr>* args,
@@ -373,7 +373,7 @@ std::string callText(const ElfFile& elf, const ExprPtr& callee, int argCount,
 // Tail-position call to `target`: `return f(args)` normally, but a callee
 // proven void cannot be returned — emit `f(args); return a0;` instead (the
 // post-call a0 is unknowable, matching the clobber model).
-std::string retCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
+std::string retCallText(const ProgramView& elf, CalleeTypes* calleeTypes,
                         Addr target, int argCount, int fpArgCount,
                         const TypeMap* types,
                         const std::vector<ExprPtr>* args,
@@ -394,7 +394,7 @@ std::string retCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
 
 // Same for a conditional edge: yields the statement following `if (c) ` —
 // `return f(...);` or a braced `{ f(...); return a0; }` for void callees.
-std::string condCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
+std::string condCallText(const ProgramView& elf, CalleeTypes* calleeTypes,
                          Addr target, int argCount, int fpArgCount,
                          const TypeMap* types,
                          const StructMap* structs,
@@ -415,7 +415,7 @@ std::string condCallText(const ElfFile& elf, CalleeTypes* calleeTypes,
 // True when any tail-position call edge targets a proven-void callee —
 // those emit `f(); return a0;`, so a0 needs a declaration even when no
 // other statement touches it.
-bool voidTailCallNeedsA0(const Function& fn, const ElfFile& elf,
+bool voidTailCallNeedsA0(const Function& fn, const ProgramView& elf,
                          CalleeTypes* calleeTypes) {
     std::unordered_set<Addr> starts;
     for (const auto& b : fn.blocks) starts.insert(b.start);
@@ -511,7 +511,7 @@ const char* atomicHelperName(AtomicOp op) {
     return "dc_amo";
 }
 
-std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types,
+std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* types,
                      CalleeTypes* calleeTypes, const StructMap* structs,
                      const ScalarObjectMap* scalarObjs,
                      const RegNames* names,
@@ -745,7 +745,7 @@ std::string stmtText(const Stmt& stmt, const ElfFile& elf, const TypeMap* types,
 
 
 std::pair<int, int> knownArities(
-    const ElfFile& elf, const ExprPtr& callee, int fbInt, int fbFp,
+    const ProgramView& elf, const ExprPtr& callee, int fbInt, int fbFp,
     std::unordered_map<Addr, std::pair<int, int>>& cache,
     const ArchInfo& arch) {
     if (!callee || callee->kind != Expr::Kind::Imm) return {fbInt, fbFp};
@@ -783,7 +783,7 @@ std::pair<int, int> knownArities(
 }
 
 
-void refineCallArgCounts(Function& fn, const ElfFile& elf,
+void refineCallArgCounts(Function& fn, const ProgramView& elf,
                          std::unordered_map<Addr, std::pair<int, int>>& cache,
                          const ArchInfo& arch) {
     std::unordered_map<Addr, int> blockAt;

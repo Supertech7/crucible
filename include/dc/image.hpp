@@ -41,6 +41,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -422,6 +423,101 @@ private:
     int findSegment(Addr addr, size_t length, Perm need) const;
     // Shared patch write path: memcpy into segment storage + log entry.
     bool writeBytes(Addr addr, std::span<const uint8_t> bytes);
+};
+
+// ProgramView adapter over a BinaryImage (Phase-2 prerequisite): exposes
+// any loaded image — ELF64, PE, Mach-O, firmware, raw — through the
+// read-only byte/symbol surface the decompiler pipeline consumes
+// (buildFunction/discoverFunctions, the IR passes, emit, and the
+// dc_disasm Analyzer). Construct once per analysis run; conversion of
+// sections/symbols/strings/externals happens eagerly in the ctor, after
+// which every query is const and safe for concurrent calls (the Analyzer
+// fans builds out to worker threads).
+//
+// Fidelity notes vs ElfFile:
+//   * sections()/isExecutableAddress()/sectionEnd() reproduce the ELF
+//     SHF_ALLOC/WRITE/EXECINSTR semantics by mapping ImageSection perms
+//     back onto SHF_* flag bits (Read -> ALLOC, Write -> WRITE,
+//     Exec -> EXECINSTR; fileBacked -> SHT_PROGBITS else SHT_NOBITS).
+//   * view()/readU16()/readU32() delegate to BinaryImage's segment
+//     storage, which serves materialized (patched) bytes — the memsz
+//     zero-fill tail is visible where ElfFile::view would fail. Byte
+//     reads for code/data are identical.
+//   * isReadOnlyData() additionally requires the range to lie inside a
+//     segment's file-backed (filesz) extent, so zero-fill bytes can
+//     never fold as constants.
+//   * externals come from imports (kind External); `function` is set
+//     only for symbols referenced by a JumpSlot relocation — the
+//     STT_FUNC/JUMP_SLOT nuance of ElfFile is approximated. externAt()
+//     resolves absolute-address RelocEntry slots (Absolute32/64,
+//     JumpSlot); pltExternAt() always returns nullptr (no PLT model),
+//     and discoveredSymbols() is always empty (discovery results are
+//     ElfFile-side mutable state; Analyzer re-runs discovery on the
+//     view when functions() is empty).
+class ImageProgramView final : public ProgramView {
+public:
+    explicit ImageProgramView(const BinaryImage& image);
+
+    std::optional<std::span<const uint8_t>> view(
+        Addr addr, size_t length) const override;
+    std::optional<uint32_t> readU32(Addr addr) const override;
+    std::optional<uint16_t> readU16(Addr addr) const override;
+    bool isExecutableAddress(Addr addr) const override;
+    Addr sectionEnd(Addr addr) const override;
+    bool isReadOnlyData(Addr addr, size_t length) const override;
+    Addr entry() const override { return image_.entry(); }
+    uint64_t fingerprint() const override { return image_.fingerprint(); }
+
+    const std::vector<ElfSymbol>& symbols() const override {
+        return functions_;
+    }
+    std::vector<const ElfSymbol*> functions() const override {
+        return functionPtrs_;
+    }
+    const ElfSymbol* functionAt(Addr addr) const override;
+    const std::vector<ElfSymbol>& objects() const override {
+        return objects_;
+    }
+    const ElfSymbol* objectAt(Addr addr) const override;
+    const std::vector<ElfString>& strings() const override {
+        return strings_;
+    }
+    const ElfString* stringAt(Addr addr) const override;
+    const std::vector<ElfExternal>& externals() const override {
+        return externals_;
+    }
+    const ElfExternal* externAt(Addr addr,
+                                int32_t* addend = nullptr) const override;
+    const ElfExternal* pltExternAt(Addr /*addr*/) const override {
+        return nullptr;  // no PLT-stub model (see class comment)
+    }
+    const std::vector<ElfSymbol>& discoveredSymbols() const override {
+        return noDiscovered_;
+    }
+    const std::vector<ElfSection>& sections() const override {
+        return sections_;
+    }
+
+private:
+    const BinaryImage& image_;
+    std::vector<ElfSection> sections_;
+    std::vector<ElfSymbol> functions_;   // symbols() table (defined funcs)
+    std::vector<ElfSymbol> objects_;
+    std::vector<ElfString> strings_;
+    std::vector<ElfExternal> externals_;
+    std::vector<const ElfSymbol*> functionPtrs_;
+    // Always empty: discovered symbols are mutable ElfFile state; the
+    // ProgramView contract is read-only (see class comment).
+    std::vector<ElfSymbol> noDiscovered_;
+    // addr -> (externals_ index, addend): absolute-address relocation
+    // slots resolved through the recorded RelocEntry table.
+    std::unordered_map<Addr, std::pair<uint32_t, int32_t>> externSlots_;
+    // Merged [vaddr, vaddr+filesz) extents — the file-backed byte ranges
+    // isReadOnlyData() requires (segment zero-fill tails excluded).
+    std::vector<std::pair<Addr, Addr>> fileRanges_;
+
+    // True when [begin, end) is fully covered by fileRanges_.
+    bool rangeFileBacked(uint64_t begin, uint64_t end) const;
 };
 
 }  // namespace dc

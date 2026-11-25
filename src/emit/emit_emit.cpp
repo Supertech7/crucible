@@ -161,7 +161,7 @@ struct ConstInitPlan {
 // gates insnAddr provenance on this set so only genuinely address-derived
 // tokens (L_<hex> labels, sub_<hex>/str_<hex> names, `/* name @ 0x<addr> */`
 // comments) get tagged — a coincidental identifier never does.
-void collectEmitAddrs(const Function& fn, const ElfFile& elf,
+void collectEmitAddrs(const Function& fn, const ProgramView& elf,
                       std::unordered_set<Addr>& out) {
     if (fn.address) out.insert(fn.address);
     if (fn.decodeHaltPc) out.insert(fn.decodeHaltPc);
@@ -190,7 +190,7 @@ void collectEmitAddrs(const Function& fn, const ElfFile& elf,
 
 class Structurer {
 public:
-    Structurer(Function& fn, const ElfFile& elf, bool returnsValue,
+    Structurer(Function& fn, const ProgramView& elf, bool returnsValue,
                const TypeMap* types = nullptr, CalleeTypes* calleeTypes = nullptr,
                const StructMap* structs = nullptr,
                const ScalarObjectMap* scalarObjs = nullptr,
@@ -563,7 +563,7 @@ private:
     };
 
     Function& fn_;
-    const ElfFile& elf_;
+    const ProgramView& elf_;
     bool returnsValue_;
     const TypeMap* types_ = nullptr;
     CalleeTypes* calleeTypes_ = nullptr;
@@ -2361,7 +2361,7 @@ private:
 
 class Emitter {
 public:
-    Emitter(Function& fn, const ElfFile& elf, bool structure,
+    Emitter(Function& fn, const ProgramView& elf, bool structure,
             const std::unordered_map<Addr, std::string>* callReturns = nullptr,
             const std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>* callParams = nullptr,
             const TypeOverrides* typeOverrides = nullptr,
@@ -3158,7 +3158,7 @@ public:
 
 private:
     Function& fn_;
-    const ElfFile& elf_;
+    const ProgramView& elf_;
     bool structure_;
     const ArchInfo& arch_;
     Signature sig_;
@@ -3420,7 +3420,7 @@ private:
 
 }  // namespace
 
-EmitDocument emitFunction(Function& fn, const ElfFile& elf, bool structure,
+EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
                          const std::unordered_map<Addr, std::string>* callReturns,
                          const std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>* callParams,
                          const TypeOverrides* typeOverrides,
@@ -3456,7 +3456,7 @@ EmitDocument emitFunction(Function& fn, const ElfFile& elf, bool structure,
     return finalizeEmitDocument(emitter.emit(), addrs);
 }
 
-EmitDocument emitProgram(std::vector<Function>& functions, const ElfFile& elf, bool structure,
+EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& elf, bool structure,
                         const TypeOverrides* typeOverrides,
                         const StructOverrides* structOverrides,
                         const FnRegNames* regNames,

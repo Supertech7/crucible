@@ -157,6 +157,19 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_disasm_tests>")
 endif()
 
+# ProgramView/ImageProgramView parity tests (Phase-2 prerequisite): the
+# format-agnostic view must reproduce ElfFile pipeline results on the
+# sample.elf fixture — same gating as dc_disasm_tests.
+add_executable(dc_program_view_tests tests/program_view_tests.cpp)
+target_link_libraries(dc_program_view_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_program_view_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_program_view_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_program_view_tests>")
+endif()
+
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     set(DC_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/sample.elf")
@@ -166,6 +179,10 @@ if(Python3_Interpreter_FOUND)
 
     add_test(NAME dc_disasm_tests COMMAND dc_disasm_tests ${DC_FIXTURE})
     set_tests_properties(dc_disasm_tests PROPERTIES
+        FIXTURES_REQUIRED sample_elf)
+
+    add_test(NAME dc_program_view_tests COMMAND dc_program_view_tests ${DC_FIXTURE})
+    set_tests_properties(dc_program_view_tests PROPERTIES
         FIXTURES_REQUIRED sample_elf)
 
     add_test(NAME decompile_add COMMAND $<TARGET_FILE:riscv-decomp> --func add ${DC_FIXTURE})

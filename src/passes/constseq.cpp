@@ -5,7 +5,7 @@ using namespace detail;
 
 
 std::vector<ConstInitRegion> recoverConstInitRegions(const Function& fn,
-                                                     const ElfFile& elf, const ArchInfo& arch) {
+                                                     const ProgramView& elf, const ArchInfo& arch) {
     std::vector<ConstInitRegion> out;
     const int n = static_cast<int>(fn.blocks.size());
     if (n == 0) return out;
@@ -47,7 +47,7 @@ std::vector<ConstInitRegion> recoverConstInitRegions(const Function& fn,
 
 
 std::vector<ConstInitRegion> applyConstInitRecovery(Function& fn,
-                                                   const ElfFile& elf, const ArchInfo& arch) {
+                                                   const ProgramView& elf, const ArchInfo& arch) {
     std::vector<ConstInitRegion> regions = recoverConstInitRegions(fn, elf, arch);
     if (regions.empty()) return regions;
 

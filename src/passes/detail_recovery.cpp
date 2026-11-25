@@ -1012,7 +1012,7 @@ bool pseudoPairMergeSafe(const Function& fn, uint32_t A, uint32_t B, const ArchI
 // word load at a constant address folds to the file contents. Narrow loads
 // stay symbolic: byte accesses usually index strings or packed fields where
 // `*(uint8_t *)(&name)` is more informative than a bare number.
-ExprPtr foldConstDataLoad(const ExprPtr& e, const ElfFile& elf, int depth,
+ExprPtr foldConstDataLoad(const ExprPtr& e, const ProgramView& elf, int depth,
                           ObjectAccessWidths* widths, const ArchInfo& arch) {
     if (!e || depth > 16) return e;
     switch (e->kind) {

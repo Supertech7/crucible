@@ -649,7 +649,7 @@ bool slotRegionSafe(const Function& fn, const ConstDomInfo& dom, int runBlock,
 // exactly-tiling segments; each accepted segment becomes one
 // ConstInitRegion covering a contiguous statement range.
 void collectConstRegions(const Function& fn, const ConstDomInfo& dom,
-                         const ElfFile& elf, int bi,
+                         const ProgramView& elf, int bi,
                          std::vector<ConstCand>& elems,
                          std::vector<ConstInitRegion>& out, const ArchInfo& arch) {
     if (elems.empty()) return;
