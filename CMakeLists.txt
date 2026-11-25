@@ -58,6 +58,7 @@ add_library(dc
     src/gopcln.cpp
     src/rust.cpp
     src/retypes.cpp
+    src/sig.cpp
 )
 target_include_directories(dc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
@@ -1300,3 +1301,20 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_retypes_tests>")
 endif()
 add_test(NAME dc_retypes_tests COMMAND dc_retypes_tests)
+
+# Function-signature recognition tests (Phase 6 WS1 first slice):
+# normalized insn tokens per arch, export -> corpus -> match over a
+# StubView with hand-encoded RV32, mutation tolerance, binary+text
+# corpus round-trips and malformed-input hardening, option caps.
+# Links dc (src/sig.cpp) + dc_arch (rv32Backend). Self-contained block
+# appended at EOF to minimize merge friction.
+add_executable(dc_sig_tests tests/sig_tests.cpp)
+target_link_libraries(dc_sig_tests PRIVATE dc dc_arch)
+if(MINGW)
+    target_link_options(dc_sig_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_sig_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_sig_tests>")
+endif()
+add_test(NAME dc_sig_tests COMMAND dc_sig_tests)
