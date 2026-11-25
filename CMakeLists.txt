@@ -45,6 +45,7 @@ add_library(dc
     src/dwarf.cpp
     src/pdb.cpp
     src/ssa.cpp
+    src/ir_path_emu.cpp
     src/interp.cpp
     src/project.cpp
     src/mcp.cpp
@@ -1004,3 +1005,18 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_pdb_tests>")
 endif()
 add_test(NAME dc_pdb_tests COMMAND dc_pdb_tests)
+
+# IR path-emulator tests (dc_lang IrPathEmulator): guard-bounded table
+# indices, non-contiguous env-merged case sets, two-level tables, PIC
+# offset tables, and all-or-nothing reject cases. Self-contained block
+# appended at the end of the test section to minimize merge friction.
+add_executable(dc_ir_path_emu_tests tests/ir_path_emu_tests.cpp)
+target_link_libraries(dc_ir_path_emu_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_ir_path_emu_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_ir_path_emu_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_ir_path_emu_tests>")
+endif()
+add_test(NAME dc_ir_path_emu_tests COMMAND dc_ir_path_emu_tests)

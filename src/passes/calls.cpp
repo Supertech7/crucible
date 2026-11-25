@@ -1,4 +1,5 @@
 #include "passes_internal.hpp"
+#include "dc/ir_path_emu.hpp"
 
 namespace dc {
 using namespace detail;
@@ -119,6 +120,36 @@ void resolveIndirectCallTargets(Function& fn, const ProgramView& elf,
         }
     }
 
+    // IR path emulation (ir_path_emu.cpp): recovers indirect-call targets
+    // the value-set env cannot prove — guard-range-bounded table indices,
+    // two-level tables, and non-env index proofs — by slicing dominating
+    // CondJump guards and reading the table through the ProgramView. The
+    // engine is read-only and all-or-nothing per site (every slot must
+    // read and every target must be executable), so its results are
+    // strictly additive: they can only turn an unresolved indirect call
+    // into a proven singleton Imm or a verified multi-target set.
+    // `emuSites` must outlive the rewrite loop: emuByStmt keys Stmt
+    // pointers into it.
+    IrPathSites emuSites;
+    {
+        bool needEmu = false;
+        for (const auto& b : fn.blocks) {
+            for (const auto& s : b.stmts) {
+                if (s.kind == StmtKind::Call && s.callee &&
+                    s.callee->kind != Expr::Kind::Imm) {
+                    needEmu = true;
+                    break;
+                }
+            }
+            if (needEmu) break;
+        }
+        if (needEmu) emuSites = resolveIndirectTargets(fn, elf, arch);
+    }
+    std::unordered_map<const Stmt*, const IrPathSite*> emuByStmt;
+    for (const auto& site : emuSites)
+        if (site.kind == IrPathSite::Kind::Call && site.call)
+            emuByStmt[site.call] = &site;
+
     // Rewrite pass: replay each block's value-set env and fold provably
     // constant callees. The executable-address gate keeps data constants
     // (which a jalr could never legitimately target) out of the direct-call
@@ -131,16 +162,33 @@ void resolveIndirectCallTargets(Function& fn, const ProgramView& elf,
         std::unordered_map<uint32_t, ExprPtr> defs;
         for (auto& s : b.stmts) {
             if (s.kind == StmtKind::Call && s.callee &&
-                s.callee->kind == Expr::Kind::Reg) {
-                const auto ci = env.find(s.callee->reg);
-                if (ci != env.end() && !ci->second.empty()) {
-                    const CallTargetSet& vals = ci->second;
+                s.callee->kind != Expr::Kind::Imm) {
+                // Prefer the value-set env (Reg callees only); fall back
+                // to the path emulator's proven site targets.
+                CallTargetSet vals;
+                bool have = false;
+                if (s.callee->kind == Expr::Kind::Reg) {
+                    const auto ci = env.find(s.callee->reg);
+                    if (ci != env.end() && !ci->second.empty()) {
+                        vals = ci->second;
+                        have = true;
+                    }
+                }
+                if (!have) {
+                    const auto ei = emuByStmt.find(&s);
+                    if (ei != emuByStmt.end() && !ei->second->targets.empty()) {
+                        // Engine targets are already all-executable.
+                        vals = ei->second->targets;
+                        have = true;
+                    }
+                }
+                if (have) {
                     if (vals.size() == 1 && elf.isExecutableAddress(vals[0])) {
                         s.callee = Expr::makeImm(static_cast<int32_t>(vals[0]));
                     } else if (vals.size() > 1 && multiTargets) {
                         const bool allExec =
                             std::all_of(vals.begin(), vals.end(),
-                                        [&](uint32_t t) {
+                                        [&](Addr t) {
                                             return elf.isExecutableAddress(t);
                                         });
                         if (allExec) (*multiTargets)[&s] = vals;
