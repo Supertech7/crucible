@@ -15,6 +15,7 @@ add_library(dc
     src/pe.cpp
     src/macho.cpp
     src/riscv.cpp
+    src/riscv_asm.cpp
     src/cfg.cpp
     src/passes.cpp
     src/passes/detail_ssa.cpp

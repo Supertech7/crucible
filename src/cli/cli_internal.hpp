@@ -173,6 +173,8 @@ enum class DbOpKind : uint8_t {
     FunctionEnd,  // --db-function-end FILE ADDR END
     Xref,         // --db-xref FILE FROM TO [KIND]
     Type,         // --db-type FILE FUNC SIG
+    Asm,          // --db-asm FILE ADDR TEXT  (TEXT = asm insn/block)
+    PatchHex,     // --db-patch-hex FILE ADDR HEX
     Undo,         // --db-undo FILE [N]
     Redo,         // --db-redo FILE [N]
 };

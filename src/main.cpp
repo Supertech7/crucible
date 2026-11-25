@@ -110,6 +110,11 @@ void usage() {
                  "    --db-type FILE FUNC SIG          store a type signature\n"
                  "                    and dirty-mark the function's callers/\n"
                  "                    callees for the next analyze()\n"
+                 "    --db-asm FILE ADDR TEXT         assemble RV32 asm text\n"
+                 "                    (one insn or ;-separated block) and patch\n"
+                 "                    the bytes at ADDR; covering functions are\n"
+                 "                    dirty-marked for the next analyze()\n"
+                 "    --db-patch-hex FILE ADDR HEX    write raw hex bytes at ADDR\n"
                  "    --db-undo FILE [N] / --db-redo FILE [N]\n"
                  "                    undo/redo the last N transactions\n"
                  "                    Consecutive edits in one invocation are\n"
@@ -557,6 +562,20 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
                 exitCode = 2; return false;
             }
             dbOps.push_back({DbOpKind::Type, argv[++i],
+                             {argv[++i], argv[++i]}});
+        } else if (arg == "--db-asm") {
+            if (i + 3 >= argc) {
+                std::cerr << "error: --db-asm requires FILE ADDR TEXT\n";
+                exitCode = 2; return false;
+            }
+            dbOps.push_back({DbOpKind::Asm, argv[++i],
+                             {argv[++i], argv[++i]}});
+        } else if (arg == "--db-patch-hex") {
+            if (i + 3 >= argc) {
+                std::cerr << "error: --db-patch-hex requires FILE ADDR HEX\n";
+                exitCode = 2; return false;
+            }
+            dbOps.push_back({DbOpKind::PatchHex, argv[++i],
                              {argv[++i], argv[++i]}});
         } else if (arg == "--db-undo" || arg == "--db-redo") {
             const bool isUndo = arg == "--db-undo";

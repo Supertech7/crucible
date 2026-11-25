@@ -229,7 +229,36 @@ def main() -> int:
         check(bad5.returncode != 0 and b"different image" in bad5.stderr,
               "--db-decompile accepted a fingerprint-mismatched db")
 
-    print("reproj: build/info/idempotent/mismatch/edit/decompile checks OK")
+        # 8. --db-asm / --db-patch-hex: in-place byte edits. Assembled or
+        #    raw-hex bytes are patched into the stored image and the
+        #    covering functions are dirty-marked for the next
+        #    analyze(). Done last: the patch intentionally corrupts the
+        #    function's first insn.
+        a1 = run(args.decomp, "--db-asm", reproj, faddr, "nop")
+        check(a1.returncode == 0 and b"db: asm" in a1.stdout,
+              f"--db-asm failed: {a1.stderr.decode()}")
+        check(b"dirty-marked" in a1.stdout,
+              "--db-asm did not report dirty-marked functions")
+        a2 = run(args.decomp, "--db-asm", reproj, faddr,
+                 "addi ra, ra, 0; lw a0, 4(sp)")
+        check(a2.returncode == 0 and b"db: asm" in a2.stdout,
+              f"multi-insn --db-asm failed: {a2.stderr.decode()}")
+        p1 = run(args.decomp, "--db-patch-hex", reproj, faddr, "9301")
+        check(p1.returncode == 0 and b"db: patch-hex" in p1.stdout,
+              f"--db-patch-hex failed: {p1.stderr.decode()}")
+        p2 = run(args.decomp, "--db-patch-hex", reproj, faddr, "93 01 00")
+        check(p2.returncode == 0 and b"db: patch-hex" in p2.stdout,
+              f"spaced --db-patch-hex failed: {p2.stderr.decode()}")
+        bad6 = run(args.decomp, "--db-asm", reproj, faddr, "frob a0")
+        check(bad6.returncode != 0, "--db-asm accepted a bad mnemonic")
+        bad7 = run(args.decomp, "--db-patch-hex", reproj, faddr, "zz")
+        check(bad7.returncode != 0, "--db-patch-hex accepted bad hex")
+        bad8 = run(args.decomp, "--db-patch-hex", reproj, faddr, "0")
+        check(bad8.returncode != 0,
+              "--db-patch-hex accepted an odd-length hex string")
+
+    print("reproj: build/info/idempotent/mismatch/edit/decompile/asm "
+          "checks OK")
     return 0
 
 

@@ -25,6 +25,7 @@
 #include "dc/db.hpp"
 #include "dc/disasm.hpp"
 #include "dc/image.hpp"
+#include "dc/riscv_asm.hpp"
 
 #include <cstdlib>
 #include <map>
@@ -272,6 +273,36 @@ bool execDbOp(dc::ReprojDb& db, const DbOp& op) {
             if (!r) return bad(r.error);
             std::cout << "db: type " << op.args[0] << " = " << op.args[1]
                       << " (fn " << hexAddr(*r) << ")\n";
+            return true;
+        }
+        case DbOpKind::Asm:
+        case DbOpKind::PatchHex: {
+            Addr a = 0;
+            if (op.args.size() != 2 || !opAddr(op.args[0], a))
+                return bad(op.kind == DbOpKind::Asm
+                               ? "--db-asm expects ADDR TEXT"
+                               : "--db-patch-hex expects ADDR HEX");
+            // Assemble first (pure, no db state), then patch + dirty-mark
+            // inside the caller's "interactive edits" transaction.
+            auto bytes =
+                op.kind == DbOpKind::Asm
+                    ? dc::assembleBlock(op.args[1], a)
+                    : dc::assembleHexPatch(op.args[1]);
+            if (!bytes) return bad(bytes.error);
+            if (auto r = db.patchBytes(a, *bytes); !r) return bad(r.error);
+            // Byte patches leave item/function rows stale: dirty-mark the
+            // covering function(s) so the next analyze() rebuilds them
+            // (persisted dirty_functions set — see db.hpp).
+            auto dirty = db.markCodeDirty(a, a + bytes->size());
+            if (!dirty) return bad(dirty.error);
+            std::cout << "db: "
+                      << (op.kind == DbOpKind::Asm ? "asm " : "patch-hex ")
+                      << hexAddr(a) << " +" << bytes->size()
+                      << " byte(s)";
+            if (*dirty > 0)
+                std::cout << " (" << *dirty
+                          << " function(s) dirty-marked)";
+            std::cout << "\n";
             return true;
         }
         case DbOpKind::Undo:

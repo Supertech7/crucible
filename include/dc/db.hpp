@@ -298,6 +298,17 @@ public:
     // the patch row id. Fails when [addr, addr+len) is not fully covered
     // by stored segment bytes.
     Result<uint64_t> patchBytes(Addr addr, std::span<const uint8_t> bytes);
+    // Marks every function whose extent intersects [start, end) dirty for
+    // the next Analyzer::analyze(): appends the function entry addresses
+    // to the persisted "dirty_functions" meta set (the same mechanism
+    // retype() uses for signature-change propagation). This is the
+    // db-level counterpart of Analyzer::markFunctionDirty for callers
+    // that patch bytes without an ElfFile/Analyzer — byte patches do
+    // not change item/function rows, only the disassembly is stale.
+    // Functions with end == 0 (unanalyzed placeholders) are marked when
+    // their entry lies inside the range. Returns the number of function
+    // rows marked.
+    Result<uint64_t> markCodeDirty(Addr start, Addr end);
     Result<std::vector<BytePatch>> patches();
     // Reads [addr, addr+len) with all recorded patches applied.
     Result<std::optional<std::vector<uint8_t>>> readBytes(Addr addr,

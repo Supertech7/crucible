@@ -8,6 +8,7 @@
 #include "dc/passes.hpp"
 #include "dc/project.hpp"
 #include "dc/riscv.hpp"
+#include "dc/riscv_asm.hpp"
 #include "dc/ssa.hpp"
 
 #include <algorithm>
@@ -14004,6 +14005,462 @@ void testReSsaFreshSnapshot() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// In-place assembler (dc/riscv_asm.cpp): every emitted word must decode
+// cleanly through decodeInsn (RVC halfwords included) with the expected
+// fields. Operand convention: branches/jal take absolute target addresses
+// (offset = target - pc); lui/auipc take the imm20 field value (the
+// shifted multiple-of-0x1000 form is also accepted).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Assembles `text` at `pc` (default 0x1000, 4-aligned) and requires a
+// clean 4-byte result that decodes to `want` fields. wantRd/wantRs1/
+// wantRs2 == UINT32_MAX skips that field: decodeInsn echoes the raw
+// bit fields, so registers that are really immediate bits (U/J/B/S
+// type insns) decode to garbage there.
+void checkAsm4(const char* text, dc::InsnId wantId, uint32_t wantRd,
+               uint32_t wantRs1, uint32_t wantRs2, int32_t wantImm,
+               dc::Addr pc = 0x1000) {
+    auto bytes = dc::assembleInsn(text, pc);
+    if (!bytes) {
+        std::cerr << "asm failed for '" << text << "': " << bytes.error
+                  << "\n";
+        ++failures;
+        return;
+    }
+    if (bytes->size() != 4) {
+        std::cerr << "asm '" << text << "' emitted " << bytes->size()
+                  << " bytes, expected 4\n";
+        ++failures;
+        return;
+    }
+    const uint32_t w = static_cast<uint32_t>((*bytes)[0]) |
+                       (static_cast<uint32_t>((*bytes)[1]) << 8) |
+                       (static_cast<uint32_t>((*bytes)[2]) << 16) |
+                       (static_cast<uint32_t>((*bytes)[3]) << 24);
+    dc::Insn insn;
+    if (!dc::decodeInsn(pc, w, insn)) {
+        std::cerr << "assembled '" << text << "' -> " << std::hex << w
+                  << " does not decode: " << dc::insnName(insn.id) << "\n";
+        ++failures;
+        return;
+    }
+    bool ok = insn.id == wantId && insn.imm == wantImm;
+    if (wantRd != UINT32_MAX) ok = ok && insn.rd == wantRd;
+    if (wantRs1 != UINT32_MAX) ok = ok && insn.rs1 == wantRs1;
+    if (wantRs2 != UINT32_MAX) ok = ok && insn.rs2 == wantRs2;
+    if (!ok) {
+        std::cerr << "asm '" << text << "' decoded mismatch: id="
+                  << dc::insnName(insn.id) << " rd=" << insn.rd
+                  << " rs1=" << insn.rs1 << " rs2=" << insn.rs2
+                  << " imm=" << insn.imm << " (want id="
+                  << dc::insnName(wantId) << " rd=" << wantRd
+                  << " rs1=" << wantRs1 << " rs2=" << wantRs2
+                  << " imm=" << wantImm << ")\n";
+        ++failures;
+    }
+}
+
+// Assembles `text` at `pc` and requires a clean 2-byte (RVC) result whose
+// expanded decode has the expected id/imm/rd-ish fields.
+void checkAsm2(const char* text, dc::InsnId wantId, int32_t wantImm,
+               uint32_t wantRd = 0, dc::Addr pc = 0x1000) {
+    auto bytes = dc::assembleInsn(text, pc);
+    if (!bytes) {
+        std::cerr << "asm failed for '" << text << "': " << bytes.error
+                  << "\n";
+        ++failures;
+        return;
+    }
+    if (bytes->size() != 2) {
+        std::cerr << "asm '" << text << "' emitted " << bytes->size()
+                  << " bytes, expected 2 (RVC)\n";
+        ++failures;
+        return;
+    }
+    const uint32_t w = static_cast<uint32_t>((*bytes)[0]) |
+                       (static_cast<uint32_t>((*bytes)[1]) << 8);
+    dc::Insn insn;
+    if (!dc::decodeInsn(pc, w, insn)) {
+        std::cerr << "assembled '" << text << "' -> halfword " << std::hex
+                  << w << " does not decode\n";
+        ++failures;
+        return;
+    }
+    if (insn.length != 2) {
+        std::cerr << "asm '" << text << "' decoded as 4-byte insn\n";
+        ++failures;
+        return;
+    }
+    bool ok = insn.id == wantId;
+    if (wantImm != INT32_MIN) ok = ok && insn.imm == wantImm;
+    if (wantRd != UINT32_MAX) ok = ok && insn.rd == wantRd;
+    if (!ok) {
+        std::cerr << "asm '" << text << "' decoded mismatch: id="
+                  << dc::insnName(insn.id) << " rd=" << insn.rd
+                  << " rs1=" << insn.rs1 << " rs2=" << insn.rs2
+                  << " imm=" << insn.imm << "\n";
+        ++failures;
+    }
+}
+
+void checkAsmFail(const char* text, dc::Addr pc = 0x1000) {
+    auto bytes = dc::assembleInsn(text, pc);
+    if (bytes) {
+        std::cerr << "asm '" << text << "' unexpectedly succeeded ("
+                  << bytes->size() << " bytes)\n";
+        ++failures;
+    }
+}
+
+}  // namespace
+
+void testRiscvAsm() {
+    using namespace dc;
+    constexpr Addr P = 0x1000;
+
+    // ---- RV32I: U-type (rs1/rs2 fields are imm bits — skip them) ----
+    checkAsm4("lui t0, 0x12345", InsnId::Lui, rv::T0, UINT32_MAX,
+              UINT32_MAX, 0x12345000);
+    // Same word via the shifted (disasmText-canonical) operand form.
+    checkAsm4("lui t0, 305418240", InsnId::Lui, rv::T0, UINT32_MAX,
+              UINT32_MAX, 0x12345000);
+    checkAsm4("lui a0, -1", InsnId::Lui, rv::A0, UINT32_MAX, UINT32_MAX,
+              -0x1000);
+    checkAsm4("auipc sp, 0x10", InsnId::Auipc, rv::SP, UINT32_MAX,
+              UINT32_MAX, 0x10000);
+    checkAsm4("lui x31, 0x7ffff", InsnId::Lui, rv::T6, UINT32_MAX,
+              UINT32_MAX, 0x7ffff000);
+
+    // ---- RV32I: jal/jalr + pseudoinstructions ----
+    checkAsm4("jal ra, 0x1010", InsnId::Jal, rv::RA, UINT32_MAX,
+              UINT32_MAX, 0x10);
+    checkAsm4("jal t0, 0x1004", InsnId::Jal, rv::T0, UINT32_MAX,
+              UINT32_MAX, 4);
+    checkAsm4("jal 0x1008", InsnId::Jal, rv::RA, UINT32_MAX, UINT32_MAX,
+              8);  // rd defaults ra
+    checkAsm4("j 0x1008", InsnId::Jal, rv::X0, UINT32_MAX, UINT32_MAX, 8);
+    checkAsm4("call 0x1010", InsnId::Jal, rv::RA, UINT32_MAX, UINT32_MAX,
+              0x10);
+    checkAsm4("tail 0x1008", InsnId::Jal, rv::X0, UINT32_MAX, UINT32_MAX,
+              8);
+    checkAsm4("jalr ra, 0(t0)", InsnId::Jalr, rv::RA, rv::T0, UINT32_MAX,
+              0);
+    checkAsm4("jalr a0, -8(sp)", InsnId::Jalr, rv::A0, rv::SP, UINT32_MAX,
+              -8);
+    checkAsm4("jalr ra, ra", InsnId::Jalr, rv::RA, rv::RA, UINT32_MAX, 0);
+    checkAsm4("ret", InsnId::Jalr, rv::X0, rv::RA, UINT32_MAX, 0);
+    checkAsm4("jr t0", InsnId::Jalr, rv::X0, rv::T0, UINT32_MAX, 0);
+
+    // ---- RV32I: branches (absolute target operands; rd field is imm
+    // bits — skip it) ----
+    checkAsm4("beq a0, zero, 0x1008", InsnId::Beq, UINT32_MAX, rv::A0,
+              rv::X0, 8);
+    checkAsm4("bne a1, a2, 0xffc", InsnId::Bne, UINT32_MAX, rv::A1, rv::A2,
+              -4);
+    checkAsm4("blt t0, t1, 0x1000", InsnId::Blt, UINT32_MAX, rv::T0,
+              rv::T1, 0);
+    checkAsm4("bge s0, s1, 0x1ffc", InsnId::Bge, UINT32_MAX, rv::S0,
+              rv::S1, 0xffc);
+    checkAsm4("bltu a0, a1, 0x1400", InsnId::Bltu, UINT32_MAX, rv::A0,
+              rv::A1, 0x400);
+    checkAsm4("bgeu gp, tp, 0x800", InsnId::Bgeu, UINT32_MAX, rv::GP,
+              rv::TP, -0x800);
+
+    // ---- RV32I: loads/stores (rs2 is imm bits on loads, rd on stores) --
+    checkAsm4("lb a0, -1(t0)", InsnId::Lb, rv::A0, rv::T0, UINT32_MAX, -1);
+    checkAsm4("lh a1, 2(gp)", InsnId::Lh, rv::A1, rv::GP, UINT32_MAX, 2);
+    checkAsm4("lw ra, 12(sp)", InsnId::Lw, rv::RA, rv::SP, UINT32_MAX, 12);
+    checkAsm4("lbu a2, 0(t2)", InsnId::Lbu, rv::A2, rv::T2, UINT32_MAX, 0);
+    checkAsm4("lhu a3, 16(s1)", InsnId::Lhu, rv::A3, rv::S1, UINT32_MAX,
+              16);
+    checkAsm4("lw a0, (sp)", InsnId::Lw, rv::A0, rv::SP, UINT32_MAX, 0);
+    checkAsm4("sb a0, 1(t0)", InsnId::Sb, UINT32_MAX, rv::T0, rv::A0, 1);
+    checkAsm4("sh a1, -2(gp)", InsnId::Sh, UINT32_MAX, rv::GP, rv::A1, -2);
+    checkAsm4("sw ra, 12(sp)", InsnId::Sw, UINT32_MAX, rv::SP, rv::RA, 12);
+    // fp alias = s0 = x8.
+    checkAsm4("lw t0, 4(fp)", InsnId::Lw, rv::T0, rv::S0, UINT32_MAX, 4);
+
+    // ---- RV32I: OP-IMM (rs2 field is imm/shamt bits — skip it) ----
+    checkAsm4("addi a0, a1, -16", InsnId::Addi, rv::A0, rv::A1, UINT32_MAX,
+              -16);
+    checkAsm4("addi sp, sp, -32", InsnId::Addi, rv::SP, rv::SP, UINT32_MAX,
+              -32);
+    checkAsm4("slti a0, a1, 7", InsnId::Slti, rv::A0, rv::A1, UINT32_MAX,
+              7);
+    checkAsm4("sltiu a0, a1, -1", InsnId::Sltiu, rv::A0, rv::A1,
+              UINT32_MAX, -1);
+    checkAsm4("xori a0, a1, 0xff", InsnId::Xori, rv::A0, rv::A1,
+              UINT32_MAX, 0xff);
+    checkAsm4("ori a0, a1, 8", InsnId::Ori, rv::A0, rv::A1, UINT32_MAX, 8);
+    checkAsm4("andi a0, a1, 3", InsnId::Andi, rv::A0, rv::A1, UINT32_MAX,
+              3);
+    checkAsm4("slli a0, a1, 31", InsnId::Slli, rv::A0, rv::A1, UINT32_MAX,
+              31);
+    checkAsm4("srli a0, a1, 0", InsnId::Srli, rv::A0, rv::A1, UINT32_MAX,
+              0);
+    // srai's decoded imm carries funct7<<5 (decoder stores immI raw).
+    checkAsm4("srai a0, a1, 3", InsnId::Srai, rv::A0, rv::A1, UINT32_MAX,
+              0x403);
+
+    // ---- RV32I: OP ----
+    checkAsm4("add a0, a1, a2", InsnId::Add, rv::A0, rv::A1, rv::A2, 0);
+    checkAsm4("sub a0, a1, a2", InsnId::Sub, rv::A0, rv::A1, rv::A2, 0);
+    checkAsm4("sll a0, a1, a2", InsnId::Sll, rv::A0, rv::A1, rv::A2, 0);
+    checkAsm4("slt a0, a1, a2", InsnId::Slt, rv::A0, rv::A1, rv::A2, 0);
+    checkAsm4("sltu a0, a1, a2", InsnId::Sltu, rv::A0, rv::A1, rv::A2, 0);
+    checkAsm4("xor a0, a1, a2", InsnId::Xor, rv::A0, rv::A1, rv::A2, 0);
+    checkAsm4("srl a0, a1, a2", InsnId::Srl, rv::A0, rv::A1, rv::A2, 0);
+    checkAsm4("sra a0, a1, a2", InsnId::Sra, rv::A0, rv::A1, rv::A2, 0);
+    checkAsm4("or a0, a1, a2", InsnId::Or, rv::A0, rv::A1, rv::A2, 0);
+    checkAsm4("and a0, a1, a2", InsnId::And, rv::A0, rv::A1, rv::A2, 0);
+
+    // ---- RV32M ----
+    checkAsm4("mul a0, a1, a2", InsnId::Mul, rv::A0, rv::A1, rv::A2, 0);
+    checkAsm4("mulh a0, a1, a2", InsnId::Mulh, rv::A0, rv::A1, rv::A2, 0);
+    checkAsm4("mulhsu a0, a1, a2", InsnId::Mulhsu, rv::A0, rv::A1, rv::A2, 0);
+    checkAsm4("mulhu a0, a1, a2", InsnId::Mulhu, rv::A0, rv::A1, rv::A2, 0);
+    checkAsm4("div a0, a1, a2", InsnId::Div, rv::A0, rv::A1, rv::A2, 0);
+    checkAsm4("divu a0, a1, a2", InsnId::Divu, rv::A0, rv::A1, rv::A2, 0);
+    checkAsm4("rem a0, a1, a2", InsnId::Rem, rv::A0, rv::A1, rv::A2, 0);
+    checkAsm4("remu a0, a1, a2", InsnId::Remu, rv::A0, rv::A1, rv::A2, 0);
+
+    // ---- pseudoinstructions (rs2 is imm bits on I-type expansions) ----
+    checkAsm4("nop", InsnId::Addi, rv::X0, rv::X0, UINT32_MAX, 0);
+    checkAsm4("mv a0, a1", InsnId::Addi, rv::A0, rv::A1, UINT32_MAX, 0);
+    checkAsm4("neg a0, a1", InsnId::Sub, rv::A0, rv::X0, rv::A1, 0);
+    checkAsm4("not a0, a1", InsnId::Xori, rv::A0, rv::A1, UINT32_MAX, -1);
+    checkAsm4("seqz a0, a1", InsnId::Sltiu, rv::A0, rv::A1, UINT32_MAX, 1);
+    checkAsm4("snez a0, a1", InsnId::Sltu, rv::A0, rv::X0, rv::A1, 0);
+    checkAsm4("sltz a0, a1", InsnId::Slt, rv::A0, rv::A1, rv::X0, 0);
+    checkAsm4("sgtz a0, a1", InsnId::Slt, rv::A0, rv::X0, rv::A1, 0);
+
+    // li: small -> single addi; large/negative -> lui+addi pair.
+    {
+        auto small = assembleInsn("li a0, 42", P);
+        CHECK(small && small->size() == 4);
+        if (small) {
+            const uint32_t w = static_cast<uint32_t>((*small)[0]) |
+                               (static_cast<uint32_t>((*small)[1]) << 8) |
+                               (static_cast<uint32_t>((*small)[2]) << 16) |
+                               (static_cast<uint32_t>((*small)[3]) << 24);
+            Insn in;
+            CHECK(decodeInsn(P, w, in));
+            CHECK(in.id == InsnId::Addi && in.rd == rv::A0 && in.rs1 == rv::X0 &&
+                  in.imm == 42);
+        }
+        auto neg = assembleInsn("li a0, -1", P);
+        CHECK(neg && neg->size() == 4);
+        auto big = assembleInsn("li a0, 0x12345678", P);
+        CHECK(big && big->size() == 8);
+        if (big) {
+            // Decode both words: lui hi + addi lo reconstructs the value.
+            const uint32_t w0 = static_cast<uint32_t>((*big)[0]) |
+                                (static_cast<uint32_t>((*big)[1]) << 8) |
+                                (static_cast<uint32_t>((*big)[2]) << 16) |
+                                (static_cast<uint32_t>((*big)[3]) << 24);
+            const uint32_t w1 = static_cast<uint32_t>((*big)[4]) |
+                                (static_cast<uint32_t>((*big)[5]) << 8) |
+                                (static_cast<uint32_t>((*big)[6]) << 16) |
+                                (static_cast<uint32_t>((*big)[7]) << 24);
+            Insn i0, i1;
+            CHECK(decodeInsn(P, w0, i0));
+            CHECK(decodeInsn(P + 4, w1, i1));
+            CHECK(i0.id == InsnId::Lui && i0.rd == rv::A0);
+            CHECK(i1.id == InsnId::Addi && i1.rd == rv::A0 &&
+                  i1.rs1 == rv::A0);
+            const int32_t val = (i0.imm & ~0xfff) + i1.imm;
+            CHECK(val == 0x12345678);
+        }
+        auto min = assembleInsn("li t0, -2147483648", P);
+        CHECK(min && min->size() == 8);
+        auto umax = assembleInsn("li t0, 0xdeadbeef", P);
+        CHECK(umax && umax->size() == 8);  // 0xdeadbeef is negative as s32
+    }
+
+    // ---- Zicsr (rs2 is the immediate field for the *i forms) ----
+    checkAsm4("csrrw a0, mstatus, t0", InsnId::Csr, rv::A0, rv::T0,
+              UINT32_MAX, 0x300);
+    checkAsm4("csrrs a1, 0x304, a2", InsnId::Csr, rv::A1, rv::A2,
+              UINT32_MAX, 0x304);
+    checkAsm4("csrrc a0, cycle, zero", InsnId::Csr, rv::A0, rv::X0,
+              UINT32_MAX, 0xc00);
+    checkAsm4("csrrwi a0, mie, 3", InsnId::Csr, rv::A0, 3, UINT32_MAX,
+              0x304);
+    checkAsm4("csrrsi t0, satp, 1", InsnId::Csr, rv::T0, 1, UINT32_MAX,
+              0x180);
+    checkAsm4("csrrci a1, fflags, 0", InsnId::Csr, rv::A1, 0, UINT32_MAX,
+              0x001);
+
+    // ---- system (register fields hold funct12 bits — skip them) ----
+    checkAsm4("ecall", InsnId::Ecall, UINT32_MAX, UINT32_MAX, UINT32_MAX, 0);
+    checkAsm4("ebreak", InsnId::Ebreak, UINT32_MAX, UINT32_MAX,
+              UINT32_MAX, 0);
+    checkAsm4("mret", InsnId::Mret, UINT32_MAX, UINT32_MAX, UINT32_MAX, 0);
+    checkAsm4("sret", InsnId::Sret, UINT32_MAX, UINT32_MAX, UINT32_MAX, 0);
+    checkAsm4("uret", InsnId::Uret, UINT32_MAX, UINT32_MAX, UINT32_MAX, 0);
+    checkAsm4("wfi", InsnId::Wfi, UINT32_MAX, UINT32_MAX, UINT32_MAX, 0);
+    checkAsm4("fence.i", InsnId::FenceI, UINT32_MAX, UINT32_MAX,
+              UINT32_MAX, 0);
+    checkAsm4("pause", InsnId::Fence, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+              0);
+    checkAsm4("fence", InsnId::Fence, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+              0);
+    checkAsm4("sfence.vma a0, a1", InsnId::SfenceVma, UINT32_MAX, rv::A0,
+              rv::A1, 0);
+    checkAsm4("sfence.vma", InsnId::SfenceVma, UINT32_MAX, UINT32_MAX,
+              UINT32_MAX, 0);
+
+    // ---- RV32C compressed forms ----
+    checkAsm2("c.nop", InsnId::Addi, 0, rv::X0);
+    checkAsm2("c.addi a0, 5", InsnId::Addi, 5, rv::A0);
+    checkAsm2("c.addi a0, -32", InsnId::Addi, -32, rv::A0);
+    checkAsm2("c.li a0, 7", InsnId::Addi, 7, rv::A0);
+    checkAsm2("c.li t0, -1", InsnId::Addi, -1, rv::T0);
+    checkAsm2("c.lui a0, 1", InsnId::Lui, 0x1000, rv::A0);
+    checkAsm2("c.lui a0, -1", InsnId::Lui, -0x1000, rv::A0);
+    checkAsm2("c.addi16sp -16", InsnId::Addi, -16, rv::SP);
+    checkAsm2("c.addi16sp 496", InsnId::Addi, 496, rv::SP);
+    checkAsm2("c.addi4spn a0, 16", InsnId::Addi, 16, rv::A0);
+    checkAsm2("c.lw a0, 8(s0)", InsnId::Lw, 8, rv::A0);
+    checkAsm2("c.sw a0, 8(s0)", InsnId::Sw, 8, UINT32_MAX);
+    checkAsm2("c.slli a0, 3", InsnId::Slli, 3, rv::A0);
+    checkAsm2("c.srli s0, 4", InsnId::Srli, 4, rv::S0);
+    checkAsm2("c.srai s1, 2", InsnId::Srai, 0x402, rv::S1);
+    checkAsm2("c.andi s0, -1", InsnId::Andi, -1, rv::S0);
+    // c.sub/c.xor/c.or/c.and are intentionally unsupported: expandRvc
+    // rejects the quadrant-1 f3=100 bit12=1 space as RV64-only, so they
+    // could never round-trip through decodeInsn.
+    checkAsmFail("c.sub s0, s1");
+    checkAsmFail("c.xor s0, s1");
+    checkAsmFail("c.or s0, s1");
+    checkAsmFail("c.and s0, s1");
+    checkAsm2("c.j 0x1004", InsnId::Jal, 4, rv::X0);
+    checkAsm2("c.jal 0x1008", InsnId::Jal, 8, rv::RA);
+    checkAsm2("c.beqz s0, 0x1004", InsnId::Beq, 4, UINT32_MAX);
+    checkAsm2("c.bnez s1, 0x0ffc", InsnId::Bne, -4, UINT32_MAX);
+    checkAsm2("beqz s0, 0x1004", InsnId::Beq, 4, UINT32_MAX);   // alias
+    checkAsm2("bnez s1, 0x0ffc", InsnId::Bne, -4, UINT32_MAX);  // alias
+    checkAsm2("c.jr t0", InsnId::Jalr, 0, 0);
+    checkAsm2("c.jalr t0", InsnId::Jalr, 0, rv::RA);
+    checkAsm2("c.mv a0, a1", InsnId::Add, 0, rv::A0);
+    checkAsm2("c.add a0, a1", InsnId::Add, 0, rv::A0);
+    checkAsm2("c.ebreak", InsnId::Ebreak, INT32_MIN, UINT32_MAX);
+    checkAsm2("c.lwsp a0, 8", InsnId::Lw, 8, rv::A0);
+    checkAsm2("c.swsp a0, 8", InsnId::Sw, 8, UINT32_MAX);
+    checkAsm2("c.lwsp a0, 8(sp)", InsnId::Lw, 8, rv::A0);  // mem form
+
+    // RVC at a 2-mod-4 pc is legal (compressed alignment).
+    {
+        auto b = assembleInsn("c.addi a0, 1", 0x1002);
+        CHECK(b && b->size() == 2);
+    }
+
+    // ---- immediates at boundaries ----
+    checkAsm4("addi a0, a1, 2047", InsnId::Addi, rv::A0, rv::A1,
+              UINT32_MAX, 2047);
+    checkAsm4("addi a0, a1, -2048", InsnId::Addi, rv::A0, rv::A1,
+              UINT32_MAX, -2048);
+    checkAsmFail("addi a0, a1, 2048");
+    checkAsmFail("addi a0, a1, -2049");
+    checkAsm4("slli a0, a1, 31", InsnId::Slli, rv::A0, rv::A1, UINT32_MAX,
+              31);
+    checkAsmFail("slli a0, a1, 32");
+    // Field-form operand: 0x80000 is imm20 = -524288 -> loads -0x80000000.
+    checkAsm4("lui a0, -524288", InsnId::Lui, rv::A0, UINT32_MAX,
+              UINT32_MAX, -0x80000000);
+    // 0x100000 is the shifted form of field 0x100 -> loads 0x100000.
+    checkAsm4("lui a0, 0x100000", InsnId::Lui, rv::A0, UINT32_MAX,
+              UINT32_MAX, 0x100000);
+    checkAsmFail("lui a0, 0x80001000");  // shifted field overflows imm20
+    checkAsm4("beq a0, a1, 0x1ffc", InsnId::Beq, UINT32_MAX, rv::A0,
+              rv::A1, 0xffc);
+    checkAsmFail("beq a0, a1, 0x1001");  // odd target offset
+    checkAsmFail("beq a0, a1, 0x5000");  // beyond +-4094
+    checkAsm4("jal ra, 0x100000", InsnId::Jal, rv::RA, UINT32_MAX,
+              UINT32_MAX, 0xff000);
+    checkAsmFail("jal ra, 0x1ffffe");    // beyond +-1MiB
+
+    // ---- register aliases / numeric forms ----
+    checkAsm4("add x5, x6, x7", InsnId::Add, rv::T0, rv::T1, rv::T2, 0);
+    checkAsm4("add zero, ra, sp", InsnId::Add, rv::X0, rv::RA, rv::SP, 0);
+    checkAsm4("ADD A0, A1, A2", InsnId::Add, rv::A0, rv::A1, rv::A2, 0);
+
+    // ---- error cases ----
+    checkAsmFail("frob a0, a1");
+    checkAsmFail("add a0, a1");          // too few operands
+    checkAsmFail("add a0, a1, a2, a3");  // too many
+    checkAsmFail("lw a0, 4(bogus)");
+    checkAsmFail("lw a0, 4(sp");         // malformed mem operand
+    checkAsmFail("c.addi4spn a0, 3");    // not mult of 4
+    checkAsmFail("c.addi4spn t0, 16");   // rd' must be x8-x15 -> t0 ok? t0=x5 no
+    checkAsmFail("c.lw a0, 4(t0)");      // base must be x8-x15
+    checkAsmFail("c.li zero, 1");        // rd x0 reserved
+    checkAsmFail("c.jalr zero");         // rs1 x0 reserved
+    checkAsmFail("csrrw a0, nosuchcsr, t0");
+    checkAsmFail("addi a0, a1, 1", 0x1002);  // 4-byte insn at 2-mod-4 pc
+    checkAsmFail("");
+
+    // ---- assembleBlock: multi-line, sequential pc, comments ----
+    {
+        auto bytes = assembleBlock(
+            "nop; addi a0, zero, 1 # set a0\nlw a0, 0(sp)\n"
+            "beq a0, zero, 0x1010",
+            P);
+        CHECK(bytes && bytes->size() == 16);
+        if (bytes) {
+            // Fourth insn at pc=0x100c branches to 0x1010 -> imm 4.
+            const uint32_t w3 = static_cast<uint32_t>((*bytes)[12]) |
+                                (static_cast<uint32_t>((*bytes)[13]) << 8) |
+                                (static_cast<uint32_t>((*bytes)[14]) << 16) |
+                                (static_cast<uint32_t>((*bytes)[15]) << 24);
+            Insn in;
+            CHECK(decodeInsn(P + 12, w3, in));
+            CHECK(in.id == InsnId::Beq && in.imm == 4);
+        }
+        // Line-numbered error reporting.
+        auto bad = assembleBlock("nop\nnop\nfrob x, y", P);
+        CHECK(!bad);
+        if (!bad) CHECK(bad.error.find("line 3") != std::string::npos);
+        auto bad2 = assembleBlock("addi a0, a1, 9999", P);
+        CHECK(!bad2);
+    }
+
+    // ---- assembleHexPatch ----
+    {
+        auto h1 = assembleHexPatch("DE AD BE EF");
+        CHECK(h1 && h1->size() == 4 && (*h1)[0] == 0xde &&
+              (*h1)[1] == 0xad && (*h1)[2] == 0xbe && (*h1)[3] == 0xef);
+        auto h2 = assembleHexPatch("0xdeadbeef");
+        CHECK(h2 && h2->size() == 4 && (*h2)[0] == 0xde);
+        auto h3 = assembleHexPatch("0xDE 0xAD 0xBE 0xEF");
+        CHECK(h3 && h3->size() == 4);
+        auto h4 = assembleHexPatch("deadbeef");
+        CHECK(h4 && h4->size() == 4);
+        CHECK(!assembleHexPatch("abc"));       // odd digits
+        CHECK(!assembleHexPatch("zz"));        // bad chars
+        CHECK(!assembleHexPatch(""));          // empty
+        CHECK(!assembleHexPatch("   "));       // whitespace only
+    }
+
+    // ---- disasmText spot round-trip ----
+    {
+        auto b = assembleInsn("add a0, a1, a2", P);
+        CHECK(b && b->size() == 4);
+        if (b) {
+            const uint32_t w = static_cast<uint32_t>((*b)[0]) |
+                               (static_cast<uint32_t>((*b)[1]) << 8) |
+                               (static_cast<uint32_t>((*b)[2]) << 16) |
+                               (static_cast<uint32_t>((*b)[3]) << 24);
+            Insn in;
+            CHECK(decodeInsn(P, w, in));
+            CHECK(disasmText(in) == "add a0, a1, a2");
+        }
+    }
+}
+
 int main() {
     testDecode();
     testLift();
@@ -14121,6 +14578,7 @@ int main() {
     testParamRanking();
     testConstInitRecovery();
     testReSsaFreshSnapshot();
+    testRiscvAsm();
     failures += runStrippedTests();
     failures += runSwitchTests();
     failures += runDbTests();

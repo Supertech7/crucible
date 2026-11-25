@@ -2434,6 +2434,47 @@ Result<uint64_t> ReprojDb::patchBytes(Addr addr,
     });
 }
 
+Result<uint64_t> ReprojDb::markCodeDirty(Addr start, Addr end) {
+    return withTx(("mark dirty " + editHex(start)).c_str(),
+                  [&]() -> Result<uint64_t> {
+        if (end <= start) end = start + 1;
+        auto fns = functions();
+        if (!fns) return Result<uint64_t>::failure(fns.error);
+        // Function rows intersecting [start,end): known extents use
+        // [addr,endAddr); end==0 placeholders count when their entry is
+        // inside the range.
+        std::set<Addr> dirty;
+        for (const FunctionRow& f : *fns) {
+            if (f.end != 0) {
+                if (f.addr < end && f.end > start) dirty.insert(f.addr);
+            } else if (f.addr >= start && f.addr < end) {
+                dirty.insert(f.addr);
+            }
+        }
+        if (dirty.empty()) return Result<uint64_t>::success(0);
+
+        // Merge into the persisted dirty set (consumed by the next
+        // Analyzer::analyze — see disasm.cpp).
+        std::set<Addr> all;
+        {
+            auto cur = getMeta("dirty_functions");
+            if (!cur) return Result<uint64_t>::failure(cur.error);
+            if (cur->has_value()) {
+                for (Addr a : parseAddrList(**cur)) all.insert(a);
+            }
+        }
+        all.insert(dirty.begin(), dirty.end());
+        std::string joined;
+        for (Addr a : all) {
+            if (!joined.empty()) joined += ',';
+            joined += editHex(a);
+        }
+        if (auto m = setMeta("dirty_functions", joined); !m)
+            return Result<uint64_t>::failure(m.error);
+        return Result<uint64_t>::success(dirty.size());
+    });
+}
+
 Result<std::vector<BytePatch>> ReprojDb::patches() {
     // id order == insertion order, matching readBytes()' replay order —
     // required for overlapping patches at different addresses to
