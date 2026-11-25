@@ -171,7 +171,7 @@ int main() {
     CHECK(be64.registerFile().size() == 64);
     CHECK(be64.callingConventions().intArgRegs.size() == 8);
     CHECK(be64.callingConventions().retReg == dc::rv::A0);
-    CHECK(be64.canAssemble() == false);   // no RV64 assembler yet
+    CHECK(be64.canAssemble());   // RV64 assembler landed (rv64_asm.cpp)
 
     // Helper: decode a little-endian instruction image and check the
     // decoded fields. rs2/rd are only meaningful for the register-register

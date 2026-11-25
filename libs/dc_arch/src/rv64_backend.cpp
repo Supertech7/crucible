@@ -1,16 +1,17 @@
 // RV64 IArchBackend adapter (BUILD_PLAN Phase 2, RV64 backend).
 //
 // Delegates to the RV64 decoder/disassembler/lifter in this library
-// (rv64_decode.cpp / rv64_lift.cpp). No assembler yet — the RV32
-// assembler in src/riscv_asm.cpp is RV32-specific and an RV64 assembler
-// is a later slice, so canAssemble() stays false (the interface default
-// returns a clean "not supported" error).
+// (rv64_decode.cpp / rv64_lift.cpp) and to the RV64 assembler in
+// rv64_asm.cpp (the RV64 counterpart of the RV32 assembler in
+// src/riscv_asm.cpp).
 //
 // Supported ISA (see rv64_decode.cpp header for the full list):
 // RV64I/M/A(.w)/C/Zicsr + Zba/Zbb/Zbs/Zicond subsets. F/D/Q, .d atomics,
-// and XLEN-dependent bitmanip (Zbkb/Zbc/Zbkx/Zbp) are rejected at decode.
+// and XLEN-dependent bitmanip (Zbkb/Zbc/Zbkx/Zbp) are rejected at decode
+// (and refused by the assembler).
 
 #include "dc/arch_backend.hpp"
+#include "dc/rv64_asm.hpp"
 
 namespace dc {
 namespace {
@@ -60,6 +61,13 @@ public:
     }
 
     LiftedInsn lift(const Insn& insn) const override { return liftInsnRv64(insn); }
+
+    Result<std::vector<uint8_t>> assemble(std::string_view asmText,
+                                          Addr pc) const override {
+        return assembleBlockRv64(asmText, pc);
+    }
+
+    bool canAssemble() const override { return true; }
 };
 
 }  // namespace

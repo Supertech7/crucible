@@ -77,7 +77,8 @@ add_library(dc_arch STATIC
     libs/dc_arch/src/rv32_backend.cpp
     libs/dc_arch/src/rv64_backend.cpp
     libs/dc_arch/src/rv64_decode.cpp
-    libs/dc_arch/src/rv64_lift.cpp)
+    libs/dc_arch/src/rv64_lift.cpp
+    libs/dc_arch/src/rv64_asm.cpp)
 target_include_directories(dc_arch PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/dc_arch/include)
 target_link_libraries(dc_arch PUBLIC dc)
@@ -1078,3 +1079,19 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_archive_tests>")
 endif()
 add_test(NAME dc_archive_tests COMMAND dc_archive_tests)
+
+# RV64 assembler tests (dc_arch): field-exact decode round-trips for the
+# RV64I/M/A(.w)/C/Zicsr/Zba/Zbb/Zbs/Zicond coverage, li expansion cases,
+# shamt/imm12 boundaries, register aliases, pc-relative operands, and
+# error paths. Self-contained block appended at EOF to minimize merge
+# friction.
+add_executable(dc_rv64_asm_tests tests/rv64_asm_tests.cpp)
+target_link_libraries(dc_rv64_asm_tests PRIVATE dc_arch)
+if(MINGW)
+    target_link_options(dc_rv64_asm_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_rv64_asm_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_rv64_asm_tests>")
+endif()
+add_test(NAME dc_rv64_asm_tests COMMAND dc_rv64_asm_tests)
