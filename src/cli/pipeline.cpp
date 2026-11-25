@@ -455,10 +455,10 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     }
 
     if (searchPattern) {
-        SearchPattern pat;
-        std::string patError;
-        if (!parseSearchPattern(*searchPattern, pat, patError)) {
-            std::cerr << "error: --search: " << patError << "\n";
+        SearchSpec spec;
+        std::string specError;
+        if (!parseSearchSpec(*searchPattern, spec, specError)) {
+            std::cerr << "error: --search: " << specError << "\n";
             return 2;
         }
         if (searchSection) {
@@ -475,7 +475,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                 return 2;
             }
         }
-        runByteSearch(*elf, pat, searchSection);
+        runSearch(*elf, spec, searchSection);
         return 0;
     }
 
@@ -1435,6 +1435,27 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
     // and writes the patched binary; no ELF input needed.
     if (!opt.reprojExportDb.empty()) {
         return runReprojExport(opt.reprojExportDb, opt.reprojExportOut);
+    }
+
+    // --reproj-search FILE PAT [--search-range START END] is likewise
+    // standalone: it searches the .reproj's stored segment bytes; no ELF
+    // input needed. --search-range without it is a usage error.
+    if (!opt.reprojSearchPath.empty()) {
+        if (!opt.path.empty()) {
+            std::cerr << "error: --reproj-search does not take an ELF "
+                         "input file\n";
+            return 2;
+        }
+        if (!opt.dbOps.empty()) {
+            std::cerr << "error: --reproj-search cannot be combined with "
+                         "--db-* edit flags\n";
+            return 2;
+        }
+        return runReprojSearch(opt);
+    }
+    if (opt.searchRangeSet) {
+        std::cerr << "error: --search-range requires --reproj-search\n";
+        return 2;
     }
 
     // --db-decompile needs the ELF pipeline context, so it requires the

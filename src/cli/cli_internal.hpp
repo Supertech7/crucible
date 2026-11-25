@@ -32,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <regex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -89,22 +90,56 @@ const dc::ElfSymbol* resolveFunction(const std::vector<const dc::ElfSymbol*>& fu
                                      int& exitCode);
 
 // ---------------------------------------------------------------------------
-// --search: byte-pattern scan over allocated section bytes (search.cpp)
+// --search PATTERN: multi-kind scan (search.cpp)
 // ---------------------------------------------------------------------------
-// Pattern syntax: hex byte pairs, whitespace optional, '?' wildcards one
-// nibble — "de ad ?? be ef", "deadbeef", "d? ad" are all valid. Each byte
-// is exactly two characters; "??" wildcards the whole byte.
+// Pattern syntax — a `prefix:` scheme selects the kind; a spec with no
+// colon is the legacy masked hex byte pattern (backward compatible):
+//   (bare) / bytes:DE AD ?? EF   masked hex bytes ('?' wildcards a nibble)
+//   str:"hello" / str:hello      ASCII/UTF-8 substring over section bytes;
+//                                hits print quoted printable context
+//   imm:0x1234 / imm:-5 / imm:4660
+//                                decoded-insn immediate search: matches
+//                                when Insn::imm equals the operand OR the
+//                                operand's decimal/0x-hex rendering is a
+//                                standalone token in disasmText
+//   mn:add / mn:add*             decoded mnemonic: exact insnName match,
+//                                '*' suffix = prefix match (add* hits
+//                                add/addi/add.uw/...)
+//   re:<regex>                   std::regex (ECMAScript) over disasmText
+//                                of every decoded insn
+// imm:/mn:/re: linearly decode executable sections (SHF_EXECINSTR); on
+// decode failure the scan resyncs two bytes later, on success it advances
+// insn.length (2 for RVC, 4 otherwise). --search-in SEC restricts any
+// kind to one section; for insn kinds that section is decoded regardless
+// of its exec flag. Output is capped at 1000 hits + "... N more".
+
+enum class SearchKind : uint8_t { Bytes, Str, Imm, Mn, Re };
 
 struct SearchPattern {
     std::vector<uint8_t> value;  // pattern bits (wildcard nibbles read as 0)
     std::vector<uint8_t> mask;   // per-nibble significance (0xF = exact)
 };
 
+struct SearchSpec {
+    SearchKind kind = SearchKind::Bytes;
+    SearchPattern bytes;    // kind Bytes: masked value/mask nibbles
+    std::string text;       // kind Str: substring; kind Mn: mnemonic
+    bool mnPrefix = false;  // kind Mn: trailing '*' -> prefix match
+    int32_t imm = 0;        // kind Imm: parsed operand
+    std::regex re;          // kind Re: compiled pattern
+};
+
 bool parseSearchPattern(const std::string& spec, SearchPattern& out,
                         std::string& error);
+bool parseSearchSpec(const std::string& spec, SearchSpec& out,
+                     std::string& error);
+void runSearch(const dc::ElfFile& elf, const SearchSpec& spec,
+               const std::optional<std::string>& onlySection);
 
-void runByteSearch(const dc::ElfFile& elf, const SearchPattern& pat,
-                   const std::optional<std::string>& onlySection);
+struct CliOptions;  // fwd: defined below
+// --reproj-search FILE PAT: same SearchSpec kinds over a .reproj
+// database's stored segment bytes (standalone; no ELF input).
+int runReprojSearch(const CliOptions& opt);
 
 // ---------------------------------------------------------------------------
 // IR/CFG/disassembly dumps and list/stats output (output.cpp)
@@ -232,6 +267,15 @@ struct CliOptions {
     // --reproj-info FILE: standalone .reproj stats dump (no ELF needed).
     std::string reprojPath;
     std::string reprojInfoPath;
+    // --reproj-search FILE PAT: standalone .reproj search using the same
+    // pattern syntax as --search (search.cpp). --search-range START END
+    // optionally restricts hits to [START,END); valid only together with
+    // --reproj-search.
+    std::string reprojSearchPath;
+    std::string reprojSearchPattern;
+    std::string searchRangeStart;
+    std::string searchRangeEnd;
+    bool searchRangeSet = false;
     // --reproj-export DB OUT: standalone patched-binary export — loads
     // the .reproj, applies recorded byte patches onto the retained
     // source image, writes the binary to OUT. No ELF input needed.

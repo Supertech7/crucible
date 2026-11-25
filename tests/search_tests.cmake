@@ -18,3 +18,12 @@ add_test(NAME search_patterns
             --raw ${DC_SEARCH_RAW})
 set_tests_properties(search_patterns PROPERTIES
     FIXTURES_REQUIRED search_raw_bin)
+
+# --reproj-search FILE PAT: the same pattern syntax over a .reproj
+# database's stored segment bytes, plus --search-range filtering.
+add_test(NAME search_db
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_search_db.py
+            --decomp $<TARGET_FILE:riscv-decomp>
+            --elf ${DC_FIXTURE})
+set_tests_properties(search_db PROPERTIES
+    FIXTURES_REQUIRED sample_elf)

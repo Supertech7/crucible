@@ -95,6 +95,59 @@ def main() -> int:
         check(missing.returncode != 0,
               "--reproj-info on a missing file was accepted")
 
+        # 5b. --reproj-search FILE PAT: the --search pattern syntax over
+        #     the database's stored segment bytes (no ELF input).
+        s1 = run(args.decomp, "--reproj-search", reproj,
+                 "33 05 b5 00")
+        check(s1.returncode == 0,
+              f"--reproj-search bytes failed: {s1.stderr.decode()}")
+        check(b"0x00001000: 33 05 b5 00" in s1.stdout and b"[db]" in s1.stdout,
+              "--reproj-search bytes missed the .text hit:\n"
+              + s1.stdout.decode())
+        s2 = run(args.decomp, "--reproj-search", reproj, "mn:add")
+        check(s2.returncode == 0 and b"0x00001000: add a0, a0, a1" in s2.stdout,
+              "--reproj-search mn:add missed the add hit:\n"
+              + s2.stdout.decode())
+        check(b"addi" not in s2.stdout,
+              "--reproj-search mn:add (exact) matched addi")
+        s3 = run(args.decomp, "--reproj-search", reproj,
+                 "str:Decompile")
+        check(s3.returncode == 0 and b"0x00002020" in s3.stdout,
+              "--reproj-search str: missed the .rodata string")
+        s4 = run(args.decomp, "--reproj-search", reproj, "imm:2")
+        check(s4.returncode == 0 and b"0x00001040: addi a0, zero, 2" in s4.stdout,
+              "--reproj-search imm:2 missed the addi hit:\n"
+              + s4.stdout.decode())
+        s5 = run(args.decomp, "--reproj-search", reproj,
+                 r"re:lw \w+, \d+\(sp\)")
+        check(s5.returncode == 0 and b"0x0000104c: lw ra, 12(sp)" in s5.stdout,
+              "--reproj-search re: missed the lw(sp) hit")
+        # --search-range restricts hits to [START, END).
+        s6 = run(args.decomp, "--reproj-search", reproj, "mn:add",
+                 "--search-range", "0x1000", "0x1010")
+        check(s6.returncode == 0 and b"0x00001000" in s6.stdout
+              and b"0x00001024" not in s6.stdout,
+              "--search-range did not restrict --reproj-search hits")
+        s7 = run(args.decomp, "--reproj-search", reproj, "mn:add",
+                 "--search-range", "0x2000", "0x2100")
+        check(s7.returncode == 0 and not s7.stdout.strip(),
+              "--search-range over .rodata produced insn hits")
+        # Error paths: missing db, bad pattern, ELF positional rejected,
+        # --search-range without --reproj-search.
+        bads1 = run(args.decomp, "--reproj-search",
+                    os.path.join(td, "nope.reproj"), "mn:add")
+        check(bads1.returncode != 0,
+              "--reproj-search on a missing file was accepted")
+        bads2 = run(args.decomp, "--reproj-search", reproj, "re:[")
+        check(bads2.returncode == 2, "--reproj-search accepted a bad regex")
+        bads3 = run(args.decomp, args.elf, "--reproj-search", reproj,
+                    "mn:add")
+        check(bads3.returncode != 0,
+              "--reproj-search accepted an ELF positional input")
+        bads4 = run(args.decomp, "--search-range", "0x1000", "0x2000")
+        check(bads4.returncode != 0,
+              "--search-range without --reproj-search was accepted")
+
         # 6. Interactive edits (--db-*): comment+xref in ONE invocation
         #    commit as a single "interactive edits" transaction; --db-undo
         #    reverts both, --db-redo reapplies them.

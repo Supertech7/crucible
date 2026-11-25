@@ -40,9 +40,24 @@ void usage() {
                  "  --list            list function symbols and exit\n"
                  "  --list-objects    list STT_OBJECT data symbols and exit\n"
                  "  --list-strings    list discovered string literals and exit\n"
-                 "  --search PAT       scan section bytes for a hex pattern and exit\n"
-                 "                     (e.g. \"de ad ?? be ef\"; ??/?x/x? wildcard)\n"
+                 "  --search PAT       scan for a pattern and exit. PAT is a\n"
+                 "                     prefixed spec: bare hex or bytes:DE AD\n"
+                 "                     ?? EF (masked bytes, ??/?x/x? wildcards),\n"
+                 "                     str:\"text\" (substring over section bytes),\n"
+                 "                     imm:N (decoded immediate == N or printed\n"
+                 "                     in disasm operands), mn:NAME (exact mnemonic;\n"
+                 "                     mn:NAME* = prefix), re:REGEX (regex over\n"
+                 "                     disassembly text). imm:/mn:/re: decode\n"
+                 "                     executable sections (RVC-aware)\n"
                  "  --search-in SEC    restrict --search to one section\n"
+                 "  --reproj-search FILE PAT\n"
+                 "                     same --search patterns over a .reproj\n"
+                 "                     database's stored segment bytes (no ELF\n"
+                 "                     input needed; exec segments only for\n"
+                 "                     imm:/mn:/re:)\n"
+                 "  --search-range START END\n"
+                 "                     restrict --reproj-search hits to\n"
+                 "                     [START, END)\n"
                  "  --json            emit a JSON function inventory and exit\n"
                  "  --fid             print a per-function FNV-1a hash and exit\n"
                  "  --raw ADDR        treat input as a flat binary loaded at ADDR\n"
@@ -189,6 +204,11 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     std::string loadPath;
     std::string reprojPath;
     std::string reprojInfoPath;
+    std::string reprojSearchPath;
+    std::string reprojSearchPattern;
+    std::string searchRangeStart;
+    std::string searchRangeEnd;
+    bool searchRangeSet = false;
     std::string reprojExportDb;
     std::string reprojExportOut;
     std::string dbDecompilePath;
@@ -231,6 +251,26 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
             searchSection = argv[++i];
         } else if (arg.rfind("--search-in=", 0) == 0) {
             searchSection = arg.substr(12);
+        } else if (arg == "--search-range") {
+            if (i + 2 >= argc) {
+                std::cerr << "error: --search-range requires START and END\n";
+                exitCode = 2; return false;
+            }
+            searchRangeStart = argv[++i];
+            searchRangeEnd = argv[++i];
+            searchRangeSet = true;
+        } else if (arg.rfind("--search-range=", 0) == 0) {
+            searchRangeStart = arg.substr(15);
+            if (searchRangeStart.empty() || i + 1 >= argc) {
+                std::cerr << "error: --search-range requires START and END\n";
+                exitCode = 2; return false;
+            }
+            searchRangeEnd = argv[++i];
+            if (searchRangeEnd.empty()) {
+                std::cerr << "error: --search-range requires START and END\n";
+                exitCode = 2; return false;
+            }
+            searchRangeSet = true;
         } else if (arg == "--json") {
             jsonOut = true;
         } else if (arg == "--fid") {
@@ -463,6 +503,28 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
                 std::cerr << "error: --reproj-export requires DB and OUT paths\n";
                 exitCode = 2; return false;
             }
+        } else if (arg == "--reproj-search") {
+            if (i + 2 >= argc) {
+                std::cerr << "error: --reproj-search requires FILE and PATTERN\n";
+                exitCode = 2; return false;
+            }
+            reprojSearchPath = argv[++i];
+            reprojSearchPattern = argv[++i];
+            if (reprojSearchPath.empty() || reprojSearchPattern.empty()) {
+                std::cerr << "error: --reproj-search requires FILE and PATTERN\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg.rfind("--reproj-search=", 0) == 0) {
+            reprojSearchPath = arg.substr(16);
+            if (reprojSearchPath.empty() || i + 1 >= argc) {
+                std::cerr << "error: --reproj-search requires FILE and PATTERN\n";
+                exitCode = 2; return false;
+            }
+            reprojSearchPattern = argv[++i];
+            if (reprojSearchPattern.empty()) {
+                std::cerr << "error: --reproj-search requires FILE and PATTERN\n";
+                exitCode = 2; return false;
+            }
         } else if (arg == "--db-decompile") {
             if (i + 1 >= argc) {
                 std::cerr << "error: --db-decompile requires a file path\n";
@@ -683,6 +745,11 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.loadPath = loadPath;
     opt.reprojPath = reprojPath;
     opt.reprojInfoPath = reprojInfoPath;
+    opt.reprojSearchPath = reprojSearchPath;
+    opt.reprojSearchPattern = reprojSearchPattern;
+    opt.searchRangeStart = searchRangeStart;
+    opt.searchRangeEnd = searchRangeEnd;
+    opt.searchRangeSet = searchRangeSet;
     opt.reprojExportDb = reprojExportDb;
     opt.reprojExportOut = reprojExportOut;
     opt.dbDecompilePath = dbDecompilePath;

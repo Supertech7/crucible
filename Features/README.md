@@ -208,6 +208,11 @@ usage: riscv-decomp <elf32-riscv> [options]
   --list            list function symbols and exit
   --list-objects    list STT_OBJECT data symbols and exit
   --list-strings    list discovered string literals and exit
+  --search PAT      scan for a pattern: bare/bytes: hex (masked),
+                    str:TEXT, imm:N, mn:NAME[*], re:REGEX
+  --search-in SEC   restrict --search to one section
+  --reproj-search FILE PAT [--search-range START END]
+                    same patterns over a .reproj database
   --json            emit a JSON function inventory and exit
   --fid             print a per-function FNV-1a hash and exit
   --raw ADDR        treat input as a flat binary loaded at ADDR
@@ -249,6 +254,10 @@ usage: riscv-decomp <elf32-riscv> [options]
 | `--fid` | Print `name @ 0xADDR (N bytes) fid=0x...` per function — an FNV-1a-64 hash over the raw `.text` bytes, a coarse identifier for spotting known library code across builds (Ghidra Function ID analog; identical bytes hash identically on symbolized and stripped binaries). |
 | `--raw ADDR` | Treat the input as a flat binary (firmware/embedded blob) loaded at `ADDR` (`0x`-hex or decimal) instead of an ELF. The whole file becomes one executable ALLOC section; the entry point defaults to `ADDR`. No symbols exist, so function discovery runs exactly as for stripped ELFs (`sub_<hex>` names) — `--func`, `--all`, `--emulate`, `--dot`, etc. all work. Absolute references outside the image have no data behind them, so data folding and string recovery simply don't fire. |
 | `--xrefs` | Print each selected function's data references (Ghidra XREF analog): immediate addresses that resolve to a named `STT_OBJECT` (`name`, `name+off` for interiors) or a discovered string (`str_<hex>`). Collected right after simplification — before `foldConstDataLoads` erases the load addresses it consumes — so folded loads still report their object. Respects `--func`/`--all`/`--with-callees` selection; functions with none print `(no data refs)`. Code references are covered by `--list-callees`/`--dot`. |
+| `--search PAT` | Scan for a pattern and exit. `PAT` is a prefixed spec: bare hex or `bytes:` = masked byte pattern (`??`/`?x`/`x?` wildcards); `str:` = substring over section bytes; `imm:N` = decoded immediate (`Insn::imm == N` or `N` as a standalone token in disassembly text); `mn:NAME` = exact mnemonic (`mn:NAME*` = prefix); `re:` = `std::regex` over disassembly text. `imm:`/`mn:`/`re:` linearly decode executable sections with RV32C halfword stepping. Cap 1000 hits + `... N more`. |
+| `--search-in SEC` | Restrict `--search` to one section name. |
+| `--reproj-search FILE PAT` | Standalone `.reproj` search (no ELF input): the same `--search` pattern syntax over the database's stored segment bytes (`readBytes`, patches applied). Byte/string patterns scan all Ram segments; `imm:`/`mn:`/`re:` decode `Perm::Exec` segments as RV32. Hits are tagged `[db]` (segments carry no section names). |
+| `--search-range START END` | Restrict `--reproj-search` hits to `[START, END)`; requires `--reproj-search`. |
 | `--refs TARGET` | Inverse of `--xrefs`: list every function whose immediates resolve into `TARGET` — an object name (`msg`), a discovered string (`str_2040`), or an address inside either. Without `--func`/`--all` it scans the whole program (like `--list` modes); `--func` scopes it. Unknown targets are an error. `--xrefs` and `--refs` both imply whole-program selection when no `--func` is given. |
 | `--list-callees` | Print callee edges. Direct calls print `caller -> callee`; unresolvable indirect call sites print `caller -> ?indirect?` (provably constant targets resolve to real edges). With `--func NAME|ADDR` prints that function's callees; with `--all` prints every function's callees; with a single discovered function prints that function's callees. |
 | `--list-callers` | Print direct caller edges for the `--func NAME|ADDR` target. |

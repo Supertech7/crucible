@@ -96,6 +96,97 @@ def main():
                          r.stdout, re.M):
             fail("raw search missing .text hit:\n" + r.stdout)
 
+    # 8. bytes: prefix form is equivalent to the bare hex pattern.
+    r = run(args.decomp, ["--search", "bytes:33 05 ?? 00", args.elf])
+    if r.returncode != 0:
+        fail("bytes: search exited %d: %s" % (r.returncode, r.stderr.strip()))
+    if not re.search(r"^0x00001000: 33 05 b5 00 .*\[\.text\] add\b",
+                     r.stdout, re.M):
+        fail("bytes: search missing .text/add hit:\n" + r.stdout)
+
+    # 9. str: substring over section bytes — "Decompile" sits inside the
+    #    `msg` object at 0x2020; output quotes printable context.
+    r = run(args.decomp, ["--search", 'str:"Decompile"', args.elf])
+    if r.returncode != 0:
+        fail("str: search exited %d: %s" % (r.returncode, r.stderr.strip()))
+    if not re.search(r'^0x00002020: "Decompile me!" \[\.rodata\] msg',
+                     r.stdout, re.M):
+        fail("str: search missing .rodata/msg hit:\n" + r.stdout)
+    # str: without quotes works too; a missing substring exits 0 empty.
+    r = run(args.decomp, ["--search", "str:zzz_no_such_string", args.elf])
+    if r.returncode != 0 or r.stdout.strip():
+        fail("str: no-hit search unexpected output: rc=%d out=%r"
+             % (r.returncode, r.stdout.strip()))
+    # --search-in applies to str: as well.
+    r = run(args.decomp, ["--search", "str:Decompile",
+                          "--search-in", ".text", args.elf])
+    if r.returncode != 0 or r.stdout.strip():
+        fail("str: --search-in .text produced hits: %r" % r.stdout)
+
+    # 10. mn: exact mnemonic match — `add` hits `add` but NOT `addi`;
+    #     the `*` suffix enables prefix matching.
+    r = run(args.decomp, ["--search", "mn:add", args.elf])
+    if r.returncode != 0:
+        fail("mn: search exited %d: %s" % (r.returncode, r.stderr.strip()))
+    if not re.search(r"^0x00001000: add a0, a0, a1 \[\.text\] add\b",
+                     r.stdout, re.M):
+        fail("mn:add missing first add hit:\n" + r.stdout)
+    if re.search(r"^0x[0-9a-f]+: addi ", r.stdout, re.M):
+        fail("mn:add (exact) matched addi:\n" + r.stdout)
+    r = run(args.decomp, ["--search", "mn:add*", args.elf])
+    if r.returncode != 0:
+        fail("mn:* search exited %d: %s" % (r.returncode, r.stderr.strip()))
+    if not re.search(r"^0x00001018: addi t0, zero, 0 ", r.stdout, re.M):
+        fail("mn:add* missing addi hit:\n" + r.stdout)
+    # --search-in .rodata leaves no executable sections to decode.
+    r = run(args.decomp, ["--search", "mn:add", "--search-in", ".rodata",
+                          args.elf])
+    if r.returncode != 0 or r.stdout.strip():
+        fail("mn: --search-in .rodata produced hits: %r" % r.stdout)
+
+    # 11. imm: decoded immediate — decimal, negative, and 0x-hex forms.
+    #     imm:2 hits `addi a0, zero, 2` at main+8 (0x1040).
+    r = run(args.decomp, ["--search", "imm:2", args.elf])
+    if r.returncode != 0:
+        fail("imm: search exited %d: %s" % (r.returncode, r.stderr.strip()))
+    if not re.search(r"^0x00001040: addi a0, zero, 2 ", r.stdout, re.M):
+        fail("imm:2 missing addi hit:\n" + r.stdout)
+    # imm:-16 hits the RVC c_addi16sp at rvc (0x11b4) — proves the
+    # halfword-stepping decode path reports compressed insns.
+    r = run(args.decomp, ["--search", "imm:-16", args.elf])
+    if r.returncode != 0:
+        fail("imm:-16 exited %d: %s" % (r.returncode, r.stderr.strip()))
+    if not re.search(r"^0x000011b4: addi sp, sp, -16 ", r.stdout, re.M):
+        fail("imm:-16 missing RVC addi16sp hit:\n" + r.stdout)
+    # imm:0x30 == imm:48 decimal.
+    r = run(args.decomp, ["--search", "imm:0x30", args.elf])
+    if r.returncode != 0 or not r.stdout.strip():
+        fail("imm:0x30 produced no hits: rc=%d out=%r"
+             % (r.returncode, r.stdout.strip()))
+
+    # 12. re: regex over disassembly text.
+    r = run(args.decomp, ["--search", r"re:lw \w+, \d+\(sp\)", args.elf])
+    if r.returncode != 0:
+        fail("re: search exited %d: %s" % (r.returncode, r.stderr.strip()))
+    if not re.search(r"^0x0000104c: lw ra, 12\(sp\) ", r.stdout, re.M):
+        fail("re: search missing lw(sp) hit:\n" + r.stdout)
+    r = run(args.decomp, ["--search", r"re:^addi sp, sp, -16$", args.elf])
+    if r.returncode != 0:
+        fail("re: anchored search exited %d" % r.returncode)
+    if "0x00001038" not in r.stdout or "0x000011b4" not in r.stdout:
+        fail("re: anchored search missed 32/16-bit addi sp hits:\n"
+             + r.stdout)
+
+    # 13. New-syntax error cases: bad regex, unknown prefix, empty and
+    #     malformed operands — all exit 2 with 'error' on stderr.
+    for bad in ("re:[", "re:*(", "foo:bar", "str:", "mn:", "imm:",
+                "imm:xyz", "imm:1.5", "imm:99999999999", "bytes:zz",
+                "mn:**"):
+        r = run(args.decomp, ["--search", bad, args.elf])
+        if r.returncode != 2 or "error" not in r.stderr:
+            fail("pattern %r not rejected: rc=%d err=%r"
+                 % (bad, r.returncode, r.stderr.strip()))
+
     print("check_search: ok")
 
 
