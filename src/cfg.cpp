@@ -1,9 +1,11 @@
 #include "dc/cfg.hpp"
 
+#include "dc/arch_backend.hpp"
 #include "dc/riscv.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -20,14 +22,36 @@ std::string hex(Addr value) {
     return out.str();
 }
 
+// Decode/lift backend for a program view, or nullptr when the image's
+// architecture has no backend yet (backendFor covers RV32/RV64 today).
+const IArchBackend* viewBackend(const ProgramView& view) {
+    return backendFor(view.arch());
+}
+
+// Display name for diagnostics ("rv64", "x86", ...; "arch<N>" when the
+// id has no descriptor yet).
+std::string archLabel(ArchId id) {
+    if (const ArchInfo* ai = archById(id)) return ai->name;
+    return "arch" + std::to_string(static_cast<int>(id));
+}
+
+// Address-space width used for maskAddr() wrap arithmetic. Prefers the
+// arch descriptor; falls back to the historical RV32 width for ids with
+// no descriptor (they fail at decode before masking matters).
+uint8_t viewAddrBits(const ProgramView& view) {
+    if (const ArchInfo* ai = archById(view.arch())) return ai->addrBits;
+    return rv32Arch().addrBits;
+}
+
 }  // namespace
 
 Addr functionEnd(const ProgramView& elf, const ElfSymbol& symbol) {
     const Addr start = symbol.value;
-    // RV32 wrap: start+size was uint32_t arithmetic before the Addr
-    // migration — a crafted extent crossing 4 GiB wrapped (and failed the
-    // extent check in buildFunction).
-    Addr end = maskAddr(start + symbol.size, rv32Arch().addrBits);
+    // Mask the extent to the image's address width: RV32 wraps at 32
+    // bits (a crafted extent crossing 4 GiB wrapped and failed the
+    // extent check in buildFunction); RV64 passes through unchanged.
+    const uint8_t addrBits = viewAddrBits(elf);
+    Addr end = maskAddr(start + symbol.size, addrBits);
     if (symbol.size == 0) {
         end = elf.sectionEnd(start);
         for (const auto& s : elf.symbols()) {
@@ -43,6 +67,17 @@ Addr functionEnd(const ProgramView& elf, const ElfSymbol& symbol) {
 }
 
 Result<Function> buildFunction(const ProgramView& elf, const ElfSymbol& symbol) {
+    // Decode/lift/format all dispatch through the arch backend selected
+    // by the view's ProgramView::arch() (RV32 for ELF32, RV64 for ELF64,
+    // the loader's arch hint for raw images, ...).
+    const IArchBackend* backend = viewBackend(elf);
+    if (!backend) {
+        return Result<Function>::failure("unsupported architecture '" +
+                                         archLabel(elf.arch()) +
+                                         "' for function " + symbol.name +
+                                         " at " + hex(symbol.value));
+    }
+    const uint8_t addrBits = backend->archInfo().addrBits;
     const Addr start = symbol.value;
     const Addr end = functionEnd(elf, symbol);
     if (start % 2 != 0) {
@@ -63,23 +98,20 @@ Result<Function> buildFunction(const ProgramView& elf, const ElfSymbol& symbol) 
     decoded.reserve(std::min<size_t>(static_cast<size_t>((end - start) / 2),
                                      size_t{1} << 20));
 
-    // Instructions are 4 bytes, or 2 bytes when compressed (RVC); the low
-    // two bits of the first halfword distinguish them.
+    // Instructions are 4 bytes, or 2 bytes when compressed (RVC); the
+    // backend decides from the encoding itself. The fetch supplies up to
+    // 4 bytes and falls back to 2 so a compressed insn at a section or
+    // segment edge still decodes — the same reach the old readU16 /
+    // conditional readU32 pattern had.
     Addr haltPc = 0;  // first undecoded address, 0 = fully decoded
     for (Addr pc = start; pc + 2 <= end;) {
-        auto half = elf.readU16(pc);
-        if (!half) { haltPc = pc; break; }
-        uint32_t word = *half;
-        if ((*half & 3u) == 3u) {
-            // A 4-byte insn needs 4 bytes inside the function extent;
-            // otherwise the word would span into the next function.
-            if (pc + 4 > end) { haltPc = pc; break; }
-            auto full = elf.readU32(pc);
-            if (!full) { haltPc = pc; break; }
-            word = *full;
-        }
-        Insn insn;
-        if (auto dec = decodeInsn(pc, word, insn); !dec.ok) {
+        const size_t want =
+            std::min<size_t>(4, static_cast<size_t>(end - pc));
+        auto bytes = elf.view(pc, want);
+        if (!bytes) bytes = elf.view(pc, 2);
+        if (!bytes || bytes->size() < 2) { haltPc = pc; break; }
+        auto dec = backend->decode(*bytes, pc);
+        if (!dec.ok) {
             if (decoded.empty()) {
                 return Result<Function>::failure(dec.error);
             }
@@ -87,10 +119,10 @@ Result<Function> buildFunction(const ProgramView& elf, const ElfSymbol& symbol) 
             break;
         }
         index[pc] = decoded.size();
-        decoded.push_back(Decoded{insn, liftInsn(insn)});
-        // RV32 wrap: pc+length was uint32_t arithmetic (end <= 0xffffffff,
-        // so this can only matter for an insn at the very top of the space).
-        pc = maskAddr(pc + insn.length, rv32Arch().addrBits);
+        decoded.push_back(Decoded{dec->insn, backend->lift(dec->insn)});
+        // Wrap pc advance to the image's address width (RV32 wraps at
+        // 32 bits; RV64 is a no-op).
+        pc = maskAddr(pc + dec->insn.length, addrBits);
     }
 
     if (decoded.empty()) {
@@ -124,8 +156,7 @@ Result<Function> buildFunction(const ProgramView& elf, const ElfSymbol& symbol) 
         }
         if (term.kind == TermKind::Return || term.kind == TermKind::IndirectJump ||
             (hasIndirect && term.kind == TermKind::Jump)) {
-            const Addr fall = maskAddr(pc + item.insn.length,
-                                       rv32Arch().addrBits);
+            const Addr fall = maskAddr(pc + item.insn.length, addrBits);
             if (fall >= start && fall < end && index.count(fall)) leaders.insert(fall);
         }
     }
@@ -152,11 +183,10 @@ Result<Function> buildFunction(const ProgramView& elf, const ElfSymbol& symbol) 
             const Addr pc = decoded[i].insn.pc;
             if (pc >= nextLeader) break;
             block.stmts.insert(block.stmts.end(), decoded[i].lifted.stmts.begin(), decoded[i].lifted.stmts.end());
-            block.disasm.push_back(disasmText(decoded[i].insn));
+            block.disasm.push_back(backend->formatInsn(decoded[i].insn));
             block.term = decoded[i].lifted.term;
-            // RV32 wrap: pc+length was uint32_t arithmetic.
-            block.end = maskAddr(pc + decoded[i].insn.length,
-                                 rv32Arch().addrBits);
+            // Wrap block end to the image's address width.
+            block.end = maskAddr(pc + decoded[i].insn.length, addrBits);
             if (block.term.kind != TermKind::Fall) break;
         }
 
@@ -323,8 +353,9 @@ int64_t maxIndex(const ExprPtr& e, int depth = 0) {
 }
 
 // If `e` is `base + index` (either operand order) with a constant base and a
-// bounded index, return the highest address the jump can reach.
-bool jumpArmLimit(const ExprPtr& e, Addr& limit) {
+// bounded index, return the highest address the jump can reach. `base` is
+// masked to the image's address width (uint32_t truncation on RV32).
+bool jumpArmLimit(const ExprPtr& e, Addr& limit, uint8_t addrBits) {
     if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::Add) return false;
     const ExprPtr* baseE = nullptr;
     const ExprPtr* indexE = nullptr;
@@ -333,16 +364,22 @@ bool jumpArmLimit(const ExprPtr& e, Addr& limit) {
     else return false;
     const int64_t mx = maxIndex(*indexE);
     if (mx < 0) return false;
-    const uint64_t lim = static_cast<uint64_t>(static_cast<uint32_t>((*baseE)->imm)) +
-                         static_cast<uint64_t>(mx);
-    if (lim > 0xffffffffull) return false;
+    const uint64_t base =
+        maskAddr(static_cast<Addr>((*baseE)->imm), addrBits);
+    if (static_cast<uint64_t>(mx) >
+        std::numeric_limits<uint64_t>::max() - base) {
+        return false;
+    }
+    const uint64_t lim = base + static_cast<uint64_t>(mx);
+    // The sum must still fit the address space (RV32: <= 0xffffffff).
+    if (addrBits < 64 && (lim >> addrBits) != 0) return false;
     limit = static_cast<Addr>(lim);
     return true;
 }
 
 // If `e` is a word load from base + idx*4 (either operand order), return the
 // jump-table base address.
-bool jumpTableBase(const ExprPtr& e, Addr& base) {
+bool jumpTableBase(const ExprPtr& e, Addr& base, uint8_t addrBits) {
     if (!e || e->kind != Expr::Kind::Load || e->width != 4) return false;
     const ExprPtr addr = e->lhs;
     if (!addr || addr->kind != Expr::Kind::Bin || addr->binOp != BinOp::Add) return false;
@@ -352,7 +389,7 @@ bool jumpTableBase(const ExprPtr& e, Addr& base) {
     else return false;
     if (!scaled || scaled->kind != Expr::Kind::Bin || scaled->binOp != BinOp::Shl) return false;
     if (!scaled->rhs || scaled->rhs->kind != Expr::Kind::Imm || scaled->rhs->imm != 2) return false;
-    base = static_cast<Addr>(static_cast<uint32_t>(baseE->imm));
+    base = maskAddr(static_cast<Addr>(baseE->imm), addrBits);
     return true;
 }
 
@@ -360,15 +397,16 @@ bool jumpTableBase(const ExprPtr& e, Addr& base) {
 // `anchor + load(tableBase + idx*4)` where table entries are offsets from
 // `anchor` rather than absolute addresses. Returns the anchor and the
 // table base on match.
-bool jumpTableOffset(const ExprPtr& e, Addr& anchor, Addr& tableBase) {
+bool jumpTableOffset(const ExprPtr& e, Addr& anchor, Addr& tableBase,
+                     uint8_t addrBits) {
     if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::Add) return false;
     const ExprPtr* immE = nullptr;
     const ExprPtr* loadE = nullptr;
     if (e->lhs && e->lhs->kind == Expr::Kind::Imm) { immE = &e->lhs; loadE = &e->rhs; }
     else if (e->rhs && e->rhs->kind == Expr::Kind::Imm) { immE = &e->rhs; loadE = &e->lhs; }
     else return false;
-    if (!jumpTableBase(*loadE, tableBase)) return false;
-    anchor = static_cast<Addr>(static_cast<uint32_t>((*immE)->imm));
+    if (!jumpTableBase(*loadE, tableBase, addrBits)) return false;
+    anchor = maskAddr(static_cast<Addr>((*immE)->imm), addrBits);
     return true;
 }
 
@@ -387,7 +425,11 @@ bool jumpTableOffset(const ExprPtr& e, Addr& anchor, Addr& tableBase) {
 // available to later, better-placed candidates.
 class Discovery {
 public:
-    explicit Discovery(const ProgramView& elf) : elf_(elf) {}
+    explicit Discovery(const ProgramView& elf)
+        : elf_(elf),
+          backend_(viewBackend(elf)),
+          addrBits_(backend_ ? backend_->archInfo().addrBits
+                             : viewAddrBits(elf)) {}
 
     void addStart(Addr addr) {
         if (!elf_.isExecutableAddress(addr)) return;
@@ -412,14 +454,13 @@ public:
         for (const auto& s : elf_.sections()) {
             if (s.type == 8 || !(s.flags & 0x4) || s.size == 0) continue;  // NOBITS / non-exec
             Addr pc = s.addr;
-            // RV32 wrap: s.addr + s.size was uint32_t arithmetic before the
-            // Addr migration — crafted sections could wrap the sweep end.
-            const Addr end = maskAddr(s.addr + s.size, rv32Arch().addrBits);
+            // Wrap the sweep end to the image's address width (RV32
+            // wrapped at 32 bits on crafted section headers).
+            const Addr end = maskAddr(s.addr + s.size, addrBits_);
             while (pc + 2 <= end) {
                 const auto it = claimed_.find(pc);
                 if (it != claimed_.end()) {
-                    pc = maskAddr(pc + it->second.length,
-                                  rv32Arch().addrBits);
+                    pc = maskAddr(pc + it->second.length, addrBits_);
                     continue;
                 }
                 // Skip over the tail of a claimed instruction when the sweep
@@ -438,7 +479,7 @@ public:
                 // Skipping them also keeps a padding run from merging with
                 // the function that follows it.
                 if (isNopEquivalent(insn)) {
-                    pc = maskAddr(pc + insn.length, rv32Arch().addrBits);
+                    pc = maskAddr(pc + insn.length, addrBits_);
                     continue;
                 }
                 if (!trial(pc)) {
@@ -451,7 +492,7 @@ public:
                 const auto after = claimed_.find(pc);
                 pc = maskAddr(pc + (after != claimed_.end() ? after->second.length
                                                           : insn.length),
-                              rv32Arch().addrBits);
+                              addrBits_);
             }
         }
     }
@@ -481,10 +522,10 @@ public:
             sym.info = 0x12;  // STB_GLOBAL | STT_FUNC
             const auto& sections = elf_.sections();
             for (size_t k = 0; k < sections.size(); ++k) {
-                // RV32 wrap: addr + size was uint32_t arithmetic.
+                // Wrap the section-end comparison to the image's width.
                 if (addr >= sections[k].addr &&
                     addr < maskAddr(sections[k].addr + sections[k].size,
-                                    rv32Arch().addrBits)) {
+                                    addrBits_)) {
                     sym.shndx = static_cast<uint16_t>(k);
                     break;
                 }
@@ -517,22 +558,25 @@ private:
         Claim prior;
     };
 
-    // RVC-aware decode: read the halfword first, fetch the upper half only for
-    // 32-bit encodings, and advance by the decoded length (2 or 4).
+    // Backend decode: fetch up to 4 bytes (falling back to 2 so a
+    // compressed insn at a section/segment edge still decodes — the same
+    // reach the old readU16/readU32 pair had) and let the arch backend
+    // pick the encoding width. A decoded 4-byte insn may not run past
+    // the section end: the upper halfword could be unrelated data.
     bool decodeAt(Addr pc, Insn& insn) const {
-        const auto half = elf_.readU16(pc);
-        if (!half) return false;
-        uint32_t word = *half;
-        if ((*half & 3u) == 3u) {
-            // Never let a 4-byte decode run past the end of the section —
-            // the trailing halfword may be unrelated data.
+        if (!backend_) return false;
+        auto bytes = elf_.view(pc, 4);
+        if (!bytes) bytes = elf_.view(pc, 2);
+        if (!bytes || bytes->size() < 2) return false;
+        Insn decoded;
+        auto dec = backend_->decode(*bytes, pc);
+        if (!dec.ok) return false;
+        if (dec->insn.length == 4) {
             const Addr send = elf_.sectionEnd(pc);
             if (send <= pc || send - pc < 4) return false;
-            const auto full = elf_.readU32(pc);
-            if (!full) return false;
-            word = *full;
         }
-        return decodeInsn(pc, word, insn).ok;
+        insn = dec->insn;
+        return true;
     }
 
     // An address is internal to the function being traversed when it lies in
@@ -558,9 +602,8 @@ private:
         auto it = claimed_.upper_bound(addr);
         if (it == claimed_.begin()) return 0;
         --it;
-        // RV32 wrap: first+length was uint32_t arithmetic.
-        const Addr end = maskAddr(it->first + it->second.length,
-                                  rv32Arch().addrBits);
+        // Wrap the claim end to the image's address width.
+        const Addr end = maskAddr(it->first + it->second.length, addrBits_);
         return addr < end ? end : 0;
     }
 
@@ -570,21 +613,21 @@ private:
     // signature of alignment nops, c.nop, and hint encodings. Used both to
     // skip padding in the sweep and to score trial candidates for
     // data-likeness.
-    static bool isNopEquivalent(const Insn& insn) {
-        const LiftedInsn lifted = liftInsn(insn);
+    bool isNopEquivalent(const Insn& insn) const {
+        if (!backend_) return false;
+        const LiftedInsn lifted = backend_->lift(insn);
         return lifted.stmts.empty() && lifted.term.kind == TermKind::Fall;
     }
 
     // Direct calls with an immediate target outside every executable
     // section cannot occur in real code — their bytes are data that happened
     // to decode as a call.
-    static bool hasBadCall(const LiftedInsn& lifted, const ProgramView& elf) {
+    bool hasBadCall(const LiftedInsn& lifted) const {
         for (const auto& stmt : lifted.stmts) {
             if (stmt.kind == StmtKind::Call && stmt.callee &&
                 stmt.callee->kind == Expr::Kind::Imm &&
-                !elf.isExecutableAddress(
-                    maskAddr(static_cast<Addr>(stmt.callee->imm),
-                             rv32Arch().addrBits))) {
+                !elf_.isExecutableAddress(
+                    maskAddr(static_cast<Addr>(stmt.callee->imm), addrBits_))) {
                 return true;
             }
         }
@@ -619,7 +662,7 @@ private:
     void claimInsn(Addr pc, Addr owner, uint32_t length, const LiftedInsn& lifted) {
         claimFields(pc, owner, length, lifted.term.kind, lifted.term.target,
                     lifted.stmts.empty() && lifted.term.kind == TermKind::Fall,
-                    hasBadCall(lifted, elf_));
+                    hasBadCall(lifted));
     }
 
     void traverse(Addr start) {
@@ -638,9 +681,9 @@ private:
                 trialAbort_ = true;
                 return;
             }
-            // RV32 wrap: pc+length was uint32_t arithmetic.
-            const Addr fall = maskAddr(pc + insn.length, rv32Arch().addrBits);
-            const LiftedInsn lifted = liftInsn(insn);
+            // Wrap the fallthrough to the image's address width.
+            const Addr fall = maskAddr(pc + insn.length, addrBits_);
+            const LiftedInsn lifted = backend_->lift(insn);
             claimInsn(pc, start, insn.length, lifted);
             // Direct calls (jal ra / c.jal) mark their target as a new
             // function start, so the sweep cannot merge it into a neighbor.
@@ -648,7 +691,7 @@ private:
                 if (stmt.kind == StmtKind::Call && stmt.callee &&
                     stmt.callee->kind == Expr::Kind::Imm) {
                     addStart(maskAddr(static_cast<Addr>(stmt.callee->imm),
-                                      rv32Arch().addrBits));
+                                      addrBits_));
                 }
             }
             switch (lifted.term.kind) {
@@ -672,12 +715,12 @@ private:
                     // this function even though no static edge reaches them.
                     const ExprPtr target = resolveTarget(start, pc, lifted.term.targetExpr);
                     Addr base;
-                    if (jumpTableBase(target, base)) {
+                    if (jumpTableBase(target, base, addrBits_)) {
                         for (int64_t i = 0; i < 1024; ++i) {
-                            // RV32 wrap: base+i*4 was uint32_t arithmetic.
+                            // Wrap the table address to the image's width.
                             const auto w = elf_.readU32(maskAddr(
                                 base + static_cast<Addr>(i) * 4,
-                                rv32Arch().addrBits));
+                                addrBits_));
                             if (!w || !internal(*w, start)) break;
                             work.push_back(*w);
                         }
@@ -686,15 +729,15 @@ private:
                         // load(tableBase + idx*4); entries are offsets from
                         // the anchor rather than absolute addresses.
                         Addr anchor = 0, tableBase = 0;
-                        if (jumpTableOffset(target, anchor, tableBase)) {
+                        if (jumpTableOffset(target, anchor, tableBase,
+                                            addrBits_)) {
                             for (int64_t i = 0; i < 1024; ++i) {
                                 const auto w = elf_.readU32(maskAddr(
                                     tableBase + static_cast<Addr>(i) * 4,
-                                    rv32Arch().addrBits));
+                                    addrBits_));
                                 if (!w) break;
-                                // RV32 wrap: anchor+*w was uint32_t arithmetic.
-                                const Addr t = maskAddr(anchor + *w,
-                                                        rv32Arch().addrBits);
+                                // Wrap anchor+offset to the image's width.
+                                const Addr t = maskAddr(anchor + *w, addrBits_);
                                 if (!internal(t, start)) break;
                                 work.push_back(t);
                             }
@@ -723,7 +766,7 @@ private:
         for (Addr pc : pcs) {
             Insn insn;
             if (!decodeAt(pc, insn)) continue;
-            const LiftedInsn lifted = liftInsn(insn);
+            const LiftedInsn lifted = backend_->lift(insn);
             for (const auto& stmt : lifted.stmts) {
                 if (stmt.kind == StmtKind::Assign && stmt.dst != rv::X0)
                     defs[stmt.dst] = resolveExpr(stmt.value, defs);
@@ -745,12 +788,12 @@ private:
         for (int i = 0; i < 6 && pc + 2 <= end; ++i) {
             Insn insn;
             if (!decodeAt(pc, insn)) return false;
-            const LiftedInsn lifted = liftInsn(insn);
+            const LiftedInsn lifted = backend_->lift(insn);
             for (const auto& s : lifted.stmts)
                 if (s.kind == StmtKind::Store || s.kind == StmtKind::Call ||
                     s.kind == StmtKind::Syscall)
                     return false;  // memory effect: not a pure arm
-            pc = maskAddr(pc + insn.length, rv32Arch().addrBits);
+            pc = maskAddr(pc + insn.length, addrBits_);
             if (lifted.term.kind == TermKind::Return) return true;
         }
         return false;
@@ -763,7 +806,7 @@ private:
         // reach belong to this function; anything past the limit is a
         // separate function the sweep will claim on its own.
         Addr armLimit = 0;
-        const bool bounded = jumpArmLimit(target, armLimit);
+        const bool bounded = jumpArmLimit(target, armLimit, addrBits_);
         Addr pc = from;
         while (pc + 2 <= end) {
             if (bounded && pc > armLimit) break;
@@ -798,13 +841,13 @@ private:
                     trialAbort_ = true;
                     break;
                 }
-                const LiftedInsn lifted = liftInsn(insn);
+                const LiftedInsn lifted = backend_->lift(insn);
                 staged.push_back(Staged{pc, insn.length, lifted.term.kind,
                                         lifted.term.target,
                                         lifted.stmts.empty() &&
                                             lifted.term.kind == TermKind::Fall,
-                                        hasBadCall(lifted, elf_)});
-                pc = maskAddr(pc + insn.length, rv32Arch().addrBits);
+                                        hasBadCall(lifted)});
+                pc = maskAddr(pc + insn.length, addrBits_);
                 if (lifted.term.kind == TermKind::Return) { armEnded = true; break; }
                 if (!decodeAt(pc, insn)) break;
             }
@@ -924,8 +967,7 @@ private:
             const TrialInsn& last = *mine.back();
             if (last.term == TermKind::Fall) {
                 const Addr lastEnd = maskAddr(
-                    last.pc + claimed_.at(last.pc).length,
-                    rv32Arch().addrBits);
+                    last.pc + claimed_.at(last.pc).length, addrBits_);
                 const auto it = claimed_.find(lastEnd);
                 if ((it != claimed_.end() && it->second.owner != root) ||
                     starts_.count(lastEnd)) {
@@ -976,6 +1018,11 @@ private:
     static constexpr int kMaxEntryInsns = 64;        // entry block bound
 
     const ProgramView& elf_;
+    // Decode/lift backend for the view's arch (nullptr = unsupported;
+    // decodeAt then fails and discovery finds nothing) plus the address
+    // width used for all maskAddr() wrap arithmetic.
+    const IArchBackend* backend_ = nullptr;
+    uint8_t addrBits_ = 32;
     bool trialActive_ = false;
     bool trialAbort_ = false;
     long trialBudget_ = 0;
@@ -993,6 +1040,11 @@ private:
 }  // namespace
 
 Result<std::vector<ElfSymbol>> discoverFunctions(const ProgramView& elf) {
+    if (!viewBackend(elf)) {
+        return Result<std::vector<ElfSymbol>>::failure(
+            "unsupported architecture '" + archLabel(elf.arch()) +
+            "' for function discovery");
+    }
     Discovery discovery(elf);
     discovery.addStart(elf.entry());
     discovery.drain();

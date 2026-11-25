@@ -122,7 +122,9 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx) {
         // by traversal from the entry point plus a linear sweep of the
         // unclaimed executable bytes. Fall back to the bare entry point only
         // when discovery finds nothing at all.
-        discovered = dc::discoverFunctions(*elf).value;
+        if (auto disc = dc::discoverFunctions(*elf); disc) {
+            discovered = std::move(disc.value);
+        }
         if (!discovered.empty()) {
             for (const auto& sym : discovered) {
                 functions.push_back(&sym);

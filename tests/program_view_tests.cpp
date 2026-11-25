@@ -64,6 +64,8 @@ void testViewBasics(const ElfFile& elf, const BinaryImage& img,
                     const ImageProgramView& view) {
     // entry parity
     CHECK(view.entry() == elf.entry());
+    // arch parity (ELF32 -> RV32 on both sides)
+    CHECK(view.arch() == elf.arch());
 
     // sections: same count; addr/size/name agree per section. flags/type
     // are compared on the bits the pipeline consumes — Perm carries only

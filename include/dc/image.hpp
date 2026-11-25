@@ -466,6 +466,7 @@ public:
     Addr sectionEnd(Addr addr) const override;
     bool isReadOnlyData(Addr addr, size_t length) const override;
     Addr entry() const override { return image_.entry(); }
+    ArchId arch() const override { return image_.arch(); }
     uint64_t fingerprint() const override { return image_.fingerprint(); }
 
     const std::vector<ElfSymbol>& symbols() const override {

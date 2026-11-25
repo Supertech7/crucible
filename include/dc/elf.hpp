@@ -115,6 +115,9 @@ public:
     Addr sectionEnd(Addr addr) const override;
 
     Addr entry() const override { return entry_; }
+    // ElfFile only loads ELF32/EM_RISCV/little-endian images (see
+    // ElfFile::load), so the architecture is always RV32.
+    ArchId arch() const override { return ArchId::RV32; }
     Addr imageBase() const { return imageBase_; }
     uint32_t type() const { return type_; }
 

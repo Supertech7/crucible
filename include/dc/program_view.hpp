@@ -112,6 +112,11 @@ public:
     // ---- identity ----
     // Primary entry point; 0 when the image declares none.
     virtual Addr entry() const = 0;
+    // Target architecture (ArchId::RV32/RV64/... as set by the loader —
+    // BinaryImage::arch(), RV32 for ELF32). cfg.cpp resolves the
+    // decode/lift backend via backendFor(arch()); a view whose arch has
+    // no backend fails buildFunction/discoverFunctions cleanly.
+    virtual ArchId arch() const = 0;
     // Cheap image fingerprint for --save/--load sanity checks ("is this
     // the same binary?"). Heuristic, not cryptographic.
     virtual uint64_t fingerprint() const = 0;

@@ -82,6 +82,13 @@ target_include_directories(dc_arch PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/dc_arch/include)
 target_link_libraries(dc_arch PUBLIC dc)
 
+# cfg.cpp dispatches decode/lift/formatInsn through IArchBackend
+# (backendFor(view.arch())), so dc consumes dc_arch — while dc_arch's
+# RV32 adapter delegates back into dc's riscv.cpp/riscv_asm.cpp. The two
+# static libs are mutually dependent; CMake repeats them on consumer
+# link lines as needed (dc -> dc_arch -> dc resolves for exe/test links).
+target_link_libraries(dc PRIVATE dc_arch)
+
 if(MSVC)
     target_compile_options(dc PRIVATE /W4)
     target_compile_options(dc_arch PRIVATE /W4)
@@ -980,6 +987,21 @@ if(Python3_Interpreter_FOUND)
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/project_tests.cmake OPTIONAL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/reproj_tests.cmake OPTIONAL)
 endif()
+
+# RV64 end-to-end CFG-build tests: hand-built BinaryImage (arch=RV64)
+# through ImageProgramView -> buildFunction/discoverFunctions via the
+# IArchBackend dispatch, plus the unsupported-arch failure path.
+# No fixture required.
+add_executable(dc_rv64_cfg_tests tests/rv64_cfg_tests.cpp)
+target_link_libraries(dc_rv64_cfg_tests PRIVATE dc dc_arch)
+if(MINGW)
+    target_link_options(dc_rv64_cfg_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_rv64_cfg_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_rv64_cfg_tests>")
+endif()
+add_test(NAME dc_rv64_cfg_tests COMMAND dc_rv64_cfg_tests)
 
 # Symbol demangler tests (dc_lang demanglers): Itanium/MSVC/Rust coverage,
 # passthrough and hostile-input cases. Self-contained block appended at the
