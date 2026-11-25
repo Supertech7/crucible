@@ -1248,3 +1248,18 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_rulepool_tests>")
 endif()
 add_test(NAME dc_rulepool_tests COMMAND dc_rulepool_tests)
+
+# TraceDAG bad-edge selection tests: irreducible-CFG fixtures built
+# in-memory — structured remainder + minimal gotos vs flat goto soup,
+# plus a reducible-CFG no-regression pin. Self-contained block appended
+# at EOF to minimize merge friction.
+add_executable(dc_badedge_tests tests/badedge_tests.cpp)
+target_link_libraries(dc_badedge_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_badedge_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_badedge_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_badedge_tests>")
+endif()
+add_test(NAME dc_badedge_tests COMMAND dc_badedge_tests)

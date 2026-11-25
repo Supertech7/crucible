@@ -290,7 +290,18 @@ public:
         }
 
         rpo_ = rpoOf(rsucc_, fn_.entry);
-        idom_ = domOf(rpreds_, fn_.entry, rpo_);
+        // TraceDAG bad-edge selection runs before loop analysis: it picks
+        // the edges to cut so the remaining graph is reducible, and leaves
+        // the filtered adjacency in gsucc_/gpreds_ (plus a super-source at
+        // index n feeding the entry and any bad-edge target unreachable
+        // in the filtered graph — control re-enters through a goto, so
+        // those targets are genuine extra entries).
+        selectBadEdges();
+        // Dominance for loop detection runs on the filtered graph rooted
+        // at the super-source so regions only reachable via bad edges
+        // still get natural-loop analysis.
+        const int gn = static_cast<int>(fn_.blocks.size()) + 1;
+        idom_ = domOf(gpreds_, gn - 1, rpoOf(gsucc_, gn - 1));
 
         // Postdominators: dominators of the reversed graph rooted at the
         // virtual exit node.
@@ -681,6 +692,17 @@ private:
     // header cond) map to their loop's header id: they have no real label —
     // blockPos_ sits before `for (`, so a goto there would re-run init.
     std::unordered_map<int, int> clauseOwner_;
+    // TraceDAG-style bad-edge selection (see selectBadEdges): edges whose
+    // removal leaves a reducible remainder. Each bad edge emits as a plain
+    // `goto` (the target keeps its label via needLabel_/blockPos_) while
+    // the rest of the graph structures normally. Keys are (src<<32)|dst
+    // block ids. gsucc_/gpreds_ are the bad-edge-filtered adjacency plus a
+    // synthetic super-source at index n feeding the entry and any bad
+    // target unreachable in the filtered graph — used ONLY by
+    // findLoops/dominance; emission still follows rsucc_/rpreds_ (machine
+    // truth).
+    std::unordered_set<uint64_t> badEdges_;
+    std::vector<std::vector<int>> gsucc_, gpreds_;
     // Recovered constant-initializer regions (see ConstInitPlan): covered
     // statements are skipped and store-region payloads (memcpy lines) are
     // emitted at the run's first statement. Null when none were recovered.
@@ -807,10 +829,247 @@ private:
         return *exits.begin();
     }
 
+    // ------------------------------------------------------------------
+    // Irreducible-edge marking — a port of Ghidra's
+    // BlockGraph::findSpanningTree + findIrreducible (block.cc), which is
+    // Tarjan's reducibility test.
+    //
+    // A DFS spanning tree labels every edge tree or back (forward/cross
+    // edges are irrelevant to the test). Processing vertices in reverse
+    // preorder, each back edge u->h defines a "reachunder" region: the
+    // loop tail's ancestors that reach u without passing h. Walking that
+    // region backwards, any incoming edge whose source lies outside h's
+    // DFS subtree is an irreducible ENTRY edge — a second way into the
+    // cycle — and is marked. Marking a tree edge forces a spanning-tree
+    // rebuild; the fixpoint leaves a set of edges whose removal makes
+    // the remaining graph reducible. Emission then structures that
+    // remainder normally and prints each marked edge as a `goto`;
+    // correctness never depends on the choice — a bad edge is only ever
+    // a heuristic for WHERE to put gotos.
+    // ------------------------------------------------------------------
+    static uint64_t edgeKey(int u, int v) {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(u)) << 32) |
+               static_cast<uint32_t>(v);
+    }
+
+    bool edgeIsBad(int u, int v) const {
+        return badEdges_.find(edgeKey(u, v)) != badEdges_.end();
+    }
+
+    // Filtered adjacency for bad-edge analysis: rsucc_/rpreds_ minus `bad`,
+    // plus synthetic root `root` = block count whose successors are the
+    // entry plus every bad-edge target that is NOT reachable from the
+    // entry in the filtered graph. Control re-enters the remainder
+    // through gotos, so a target with no filtered path from the entry is
+    // a genuine extra entry and gets dominance analysis; a target still
+    // reachable through filtered edges must NOT get a root edge — that
+    // would give it a path bypassing its natural loop header and destroy
+    // the dominance the loop detection needs.
+    void buildFilteredAdj(const std::unordered_set<uint64_t>& bad,
+                          std::vector<std::vector<int>>& succ,
+                          std::vector<std::vector<int>>& pred,
+                          int& root) const {
+        const int n = static_cast<int>(fn_.blocks.size());
+        root = n;
+        succ.assign(n + 1, {});
+        pred.assign(n + 1, {});
+        for (int u = 0; u < n; ++u) {
+            for (int v : rsucc_[u]) {
+                if (v < 0 || v >= n || bad.count(edgeKey(u, v))) continue;
+                succ[u].push_back(v);
+                pred[v].push_back(u);
+            }
+        }
+        // Reachability from the entry in the filtered graph (root's succ
+        // list is still empty, so this is the real-node subgraph only).
+        std::vector<char> seen(n, 0);
+        std::vector<int> bfs{fn_.entry};
+        if (fn_.entry >= 0 && fn_.entry < n) seen[fn_.entry] = 1;
+        for (size_t q = 0; q < bfs.size(); ++q) {
+            for (int v : succ[bfs[q]]) {
+                if (v >= 0 && v < n && !seen[v]) {
+                    seen[v] = 1;
+                    bfs.push_back(v);
+                }
+            }
+        }
+        std::vector<int> entries{fn_.entry};
+        for (uint64_t k : bad) {
+            const int t = static_cast<int>(k & 0xffffffffull);
+            if (t >= 0 && t < n && !seen[t]) entries.push_back(t);
+        }
+        std::sort(entries.begin(), entries.end());
+        entries.erase(std::unique(entries.begin(), entries.end()),
+                      entries.end());
+        for (int e : entries) {
+            succ[root].push_back(e);
+            pred[e].push_back(root);
+        }
+    }
+
+    // findIrreducible (below) — see the comment block above
+    // selectBadEdges for the algorithm. The analysis adjacency is the
+    // full rsucc_/rpreds_ graph minus already-marked irreducible edges.
+    void selectBadEdges() {
+        badEdges_.clear();
+        const int n = static_cast<int>(fn_.blocks.size());
+        if (n < 4) {  // smallest irreducible cycle needs >= 4 blocks
+            int root;
+            buildFilteredAdj(badEdges_, gsucc_, gpreds_, root);
+            return;
+        }
+
+        // Edge flag bits, parallel to the per-node analysis succ lists.
+        constexpr uint8_t EF_TREE = 1, EF_BACK = 2, EF_IRRED = 4;
+        std::unordered_set<uint64_t> irred;
+        std::vector<int> pre(n), numdesc(n), copymap(n);
+        std::vector<char> done(n), mark(n);
+        std::vector<int> preorder;
+        preorder.reserve(n);
+        int rebuilds = 0;
+        bool needRebuild = true;
+
+        // Iterative find with path compression over copymap.
+        auto find = [&](int a) {
+            int r = a;
+            while (copymap[r] != r) r = copymap[r];
+            while (copymap[a] != a) {
+                const int p = copymap[a];
+                copymap[a] = r;
+                a = p;
+            }
+            return r;
+        };
+
+        while (needRebuild && rebuilds < 512) {
+            ++rebuilds;
+            needRebuild = false;
+
+            // --- findSpanningTree: DFS over the graph minus irreducible
+            // edges. Roots are blocks with no in-edges (entry visited
+            // last so it lands first in reverse postorder); unreachable
+            // leftovers are appended as extra roots. Only tree/back
+            // flags matter to findIrreducible. ---
+            std::vector<std::vector<int>> as(n), ap(n);
+            std::vector<std::unordered_map<int, uint8_t>> efl(n);
+            for (int u = 0; u < n; ++u) {
+                std::unordered_set<int> seen;
+                for (int v : rsucc_[u]) {
+                    if (v < 0 || v >= n || !seen.insert(v).second) continue;
+                    if (irred.count(edgeKey(u, v))) continue;
+                    as[u].push_back(v);
+                    ap[v].push_back(u);
+                }
+            }
+            std::fill(pre.begin(), pre.end(), -1);
+            std::fill(done.begin(), done.end(), static_cast<char>(0));
+            std::fill(mark.begin(), mark.end(), static_cast<char>(0));
+            for (int i = 0; i < n; ++i) {
+                copymap[i] = i;
+                numdesc[i] = 1;
+            }
+            for (auto& m : efl) m.clear();
+            preorder.clear();
+
+            std::vector<int> roots;
+            for (int i = 0; i < n; ++i)
+                if (ap[i].empty() && i != fn_.entry) roots.push_back(i);
+            if (ap[fn_.entry].empty()) roots.push_back(fn_.entry);
+
+            // Iterative DFS: stack of (node, next child slot).
+            std::vector<std::pair<int, size_t>> st;
+            auto dfs = [&](int s) {
+                pre[s] = static_cast<int>(preorder.size());
+                preorder.push_back(s);
+                st.emplace_back(s, 0);
+                while (!st.empty()) {
+                    const int u = st.back().first;
+                    size_t& ci = st.back().second;
+                    if (ci >= as[u].size()) {
+                        done[u] = 1;
+                        st.pop_back();
+                        if (!st.empty())
+                            numdesc[st.back().first] += numdesc[u];
+                        continue;
+                    }
+                    const int v = as[u][ci++];
+                    uint8_t& fl = efl[u][v];
+                    if (pre[v] == -1) {
+                        fl |= EF_TREE;
+                        pre[v] = static_cast<int>(preorder.size());
+                        preorder.push_back(v);
+                        st.emplace_back(v, 0);
+                    } else if (!done[v]) {
+                        fl |= EF_BACK;  // v is an ancestor on the stack
+                    }
+                    // forward/cross edges need no flag for the test
+                }
+            };
+            for (int r : roots) {
+                if (pre[r] == -1) dfs(r);
+            }
+            for (int i = 0; i < n; ++i) {
+                if (pre[i] == -1) dfs(i);  // extra root: dead region
+            }
+
+            // --- findIrreducible: reverse-preorder reachunder walk. ---
+            std::vector<int> reachunder;
+            reachunder.reserve(n);
+            for (int xi = static_cast<int>(preorder.size()) - 1; xi >= 0;
+                 --xi) {
+                const int x = preorder[xi];
+                reachunder.clear();
+                // Back edges INTO x: in-edges y->x flagged EF_BACK.
+                for (int y : ap[x]) {
+                    auto it = efl[y].find(x);
+                    if (it == efl[y].end() || !(it->second & EF_BACK))
+                        continue;
+                    if (y == x) continue;
+                    const int yr = find(y);
+                    if (!mark[yr]) {
+                        mark[yr] = 1;
+                        reachunder.push_back(yr);
+                    }
+                }
+                for (size_t q = 0; q < reachunder.size(); ++q) {
+                    const int t = reachunder[q];
+                    for (int y : ap[t]) {
+                        auto it = efl[y].find(t);
+                        if (it == efl[y].end() ||
+                            (it->second & EF_IRRED))
+                            continue;
+                        const int yp = find(y);
+                        // y' outside x's DFS subtree => irreducible entry.
+                        if (pre[x] > pre[yp] ||
+                            pre[x] + numdesc[x] <= pre[yp]) {
+                            it->second |= EF_IRRED;
+                            irred.insert(edgeKey(y, t));
+                            if (it->second & EF_TREE) needRebuild = true;
+                        } else if (!mark[yp] && yp != x) {
+                            mark[yp] = 1;
+                            reachunder.push_back(yp);
+                        }
+                    }
+                }
+                // Collapse reachunder into x (union-find rep = x).
+                for (int s : reachunder) {
+                    mark[s] = 0;
+                    copymap[s] = x;
+                }
+            }
+        }
+
+        for (uint64_t k : irred) badEdges_.insert(k);
+        int root;
+        buildFilteredAdj(badEdges_, gsucc_, gpreds_, root);
+    }
+
     void findLoops() {
         const int n = static_cast<int>(fn_.blocks.size());
+        const int root = n;  // gsucc_/gpreds_ carry a synthetic super-source
         for (int u = 0; u < n; ++u) {
-            for (int h : rsucc_[u]) {
+            for (int h : gsucc_[u]) {
+                if (h == root || h < 0 || h >= n) continue;
                 if (!dominates(h, u)) continue;  // backedge h <- u
                 std::set<int> body;
                 body.insert(h);
@@ -820,7 +1079,9 @@ private:
                     stack.pop_back();
                     if (body.count(x)) continue;
                     body.insert(x);
-                    for (int p : rpreds_[x]) stack.push_back(p);
+                    for (int p : gpreds_[x]) {
+                        if (p != root) stack.push_back(p);
+                    }
                 }
                 auto& L = loops_[h];
                 L.body.insert(body.begin(), body.end());
@@ -853,17 +1114,23 @@ private:
             // For-loop induction recovery: a pre-header block whose only
             // successor is the loop header (the init) plus a latch block that
             // jumps back to the header (the step) identify a `for` shape.
+            // Candidates come from the FILTERED preds (bad-edge sources
+            // into the header are goto entries, not pre-headers) but the
+            // single-successor check stays on the machine graph: folding
+            // p's statements into the for-init is only faithful when p has
+            // no other real successor.
             L.preHeader = -1;
             L.latch = -1;
-            for (int p : rpreds_[h]) {
-                if (L.body.count(p)) continue;  // inside the loop: not a pre-header
+            for (int p : gpreds_[h]) {
+                if (p == root || p < 0 || p >= n || L.body.count(p)) continue;
                 if (rsucc_[p].size() != 1 || rsucc_[p][0] != h) continue;
                 L.preHeader = p;
                 break;
             }
-            // Latch: body block with a back-edge to the header.
+            // Latch: body block with a (non-bad) back-edge to the header —
+            // a bad edge to h emits `goto`, never the for-step `continue`.
             for (int x : L.body) {
-                for (int s : rsucc_[x]) {
+                for (int s : gsucc_[x]) {
                     if (s == h) {
                         L.latch = x;
                         break;
@@ -1401,10 +1668,23 @@ private:
                     line(returnStmt(block.term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_, arch_));
                     return -1;
                 }
+                // Bad edge: emit `goto` and leave the target for the outer
+                // walk (it keeps its label through needLabel_/blockPos_).
+                // A stop-bound target is a region join, not a goto.
+                if (!stop.count(it->second) && edgeIsBad(cur, it->second)) {
+                    gotoLabel(it->second);
+                    return -1;
+                }
                 return advance(it->second, stop);
             }
-            case TermKind::Jump:
-                return advance(blockAt_.at(term.target), stop);
+            case TermKind::Jump: {
+                const int S = blockAt_.at(term.target);
+                if (!stop.count(S) && edgeIsBad(cur, S)) {
+                    gotoLabel(S);
+                    return -1;
+                }
+                return advance(S, stop);
+            }
             case TermKind::CondJump:
                 return emitCond(cur, stop);
         }
@@ -1535,7 +1815,14 @@ private:
                 continue;
             }
             r.set.insert(x);
-            for (int s : rsucc_[x]) stack.push_back(s);
+            for (int s : rsucc_[x]) {
+                // Bad edges are region boundaries: the target is reached
+                // by `goto`, not by structured fall-through, so it must
+                // not be dragged into the region (exitsOk whitelists the
+                // edge itself).
+                if (edgeIsBad(x, s)) continue;
+                stack.push_back(s);
+            }
         }
         return r;
     }
@@ -1544,6 +1831,9 @@ private:
         for (int x : r.set) {
             for (int s : rsucc_[x]) {
                 if (r.set.count(s) || s == J || stop.count(s)) continue;
+                // A bad edge exits the region as `goto L_<addr>` — the
+                // same shape as a sibling-loop exit, always expressible.
+                if (edgeIsBad(x, s)) continue;
                 if (!ctx_.empty()) {
                     const LoopCtx& L = ctx_.back();
                     if (s == L.header || s == L.exit) continue;
@@ -1726,6 +2016,23 @@ private:
                               term.argCount, term.fpArgCount, types_, structs_,
                               scalarObjs_, names_, slots_, fpReturn_, arch_));
             return advance(T, stop);
+        }
+
+        // Bad edges (TraceDAG selection): a bad successor is emitted as a
+        // `goto` while the good side continues structurally. A stop-bound
+        // target is a region join, not a goto — keep the normal path.
+        const bool badT = !stop.count(T) && edgeIsBad(cur, T);
+        const bool badF = !stop.count(F) && edgeIsBad(cur, F);
+        if (badT || badF) {
+            if (badT) line("if (" + cond + ") " + gotoTargetText(T));
+            if (badF) {
+                if (badT) {
+                    line(gotoTargetText(F));  // T already branched away
+                    return -1;
+                }
+                line("if (" + ncond + ") " + gotoTargetText(F));
+            }
+            return advance(badT ? F : T, stop);
         }
 
         // Guarded do-while absorption: `if (c) { do {...} while (c) } exit`
