@@ -1998,4 +1998,10 @@ ExprPtr negateCond(const ExprPtr& e);
 // emitFunction in src/emit/emit_emit.cpp. Not part of the public API.
 void recoverCompareSwitches(Function& fn, const ArchInfo& arch = rv32Arch());
 
+// IR path-emulation jump recovery: consumes resolveIndirectTargets Jump
+// sites (indexed slot->target pairs) into isSwitch terminators. Defined
+// in src/emit.cpp, called by emitFunction. Not part of the public API.
+void recoverIrPathSwitches(Function& fn, const ProgramView& elf,
+                           const ArchInfo& arch = rv32Arch());
+
 }  // namespace dc

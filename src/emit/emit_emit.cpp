@@ -3448,6 +3448,13 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
     // Last IR transform: idiom recovery emits raw Div nodes that any
     // later makeBin rebuild would canonicalize back into shifts.
     recoverArithIdioms(fn, arch);
+    // IR-path-emulation jump recovery: consumes resolveIndirectTargets
+    // Jump sites (indexed slot->target pairs) the table/compare
+    // recoveries cannot prove — non-contiguous env sets, guard-intersected
+    // ranges, PIC offset tables. Runs before compare-chain recovery so
+    // its simplifyFunction sweep cannot disturb freshly recovered
+    // compare switches.
+    recoverIrPathSwitches(fn, elf, arch);
     // Compare-chain switches run truly last: they rewrite CondJump chains
     // into the same isSwitch terminators jump-table recovery produces, and
     // nothing downstream may rebuild the removed compare blocks' edges.

@@ -1,5 +1,8 @@
 #include "emit/emit_internal.hpp"
 
+#include "dc/ir_path_emu.hpp"
+#include "passes/passes_internal.hpp"
+
 namespace dc {
 using namespace detail;
 
@@ -302,6 +305,296 @@ void recoverCompareSwitches(Function& fn, const ArchInfo& arch) {
         fn.entry = remap[fn.entry] >= 0 ? remap[fn.entry] : 0;
     }
     fn.blocks = std::move(kept);
+}
+
+namespace {
+
+// IR path-emulation switch recovery (ir_path_emu.cpp Jump sites).
+//
+// resolveIndirectTargets proves indirect-JUMP target sets the table and
+// compare recoveries cannot: non-contiguous env-merged index sets,
+// guard-intersected ranges on CFG shapes collectGuardChain rejects, PIC
+// offset tables needing the emu env, and computed gotos through
+// function-pointer tables. Sites carrying `indexed` slot->target pairs
+// are consumed here by rewriting the terminator into the same
+// IndirectJump+isSwitch shape recoverSwitches produces, so every
+// downstream path (structurer inline/arm bodies, flat termText, dense
+// enum recovery) applies unchanged.
+//
+// All-or-nothing is preserved end to end: the engine drops any site that
+// fails a proof, and this pass additionally rejects a site when
+//   * any proven target is not a basic-block leader of the function
+//     (the engine proves executability, not block membership),
+//   * the split index expression is not pure and block-fresh
+//     (switchIndexFresh over the whole dispatch block — the printed
+//     `switch (...)` must observe the same index value the table load
+//     used), or
+//   * a register inlined by resolveRegExprs is redefined between the
+//     table load and the terminator (defs[] holds LAST assigns; a reg
+//     reassigned after the load would print the wrong index).
+//
+// Case values: `indexed` keys are raw table-slot indices — values of the
+// classified index expression. splitSwitchIndex factors an affine
+// `value + delta`, so the emitted `switch (value)` keeps original
+// labels: case = uint32(slot) - uint32(delta), the same arithmetic
+// commitSwitch in passes/switch.cpp uses. Sparse proven sets are fine —
+// C case labels need not be contiguous, and `default:` (the modal
+// target, matching the autoDefault convention) covers every slot
+// aliased to it; the engine's must-fact guarantee means no other index
+// value can occur. Sites whose index cannot print as a pure block-fresh
+// expression — two-level tables (outer index is itself a Load), or
+// indices only provable through impure exprs — stay computed gotos.
+
+// True when `needle` occurs as a subexpression of `e` (structural
+// equality). Used to tell whether a substituted register's inlined def
+// feeds the table index versus only the post-load target arithmetic.
+bool exprHasSubexpr(const ExprPtr& e, const ExprPtr& needle, int depth = 0) {
+    if (!e || !needle || depth > 24) return false;
+    if (sameExpr(e, needle)) return true;
+    for (const auto& a : e->args)
+        if (exprHasSubexpr(a, needle, depth + 1)) return true;
+    return exprHasSubexpr(e->lhs, needle, depth + 1) ||
+           exprHasSubexpr(e->rhs, needle, depth + 1) ||
+           exprHasSubexpr(e->selElse, needle, depth + 1);
+}
+
+// True when `e` contains a word Load whose address matches the
+// `base + idx*4` table shape (either absolute or anchor-relative).
+bool exprHasTableLoad(const ExprPtr& e, const ArchInfo& arch, int depth = 0) {
+    if (!e || depth > 16) return false;
+    if (e->kind == Expr::Kind::Load) {
+        Addr base = 0;
+        ExprPtr idx;
+        if (matchTableAddr(e->lhs, base, idx, arch)) return true;
+    }
+    for (const auto& a : e->args)
+        if (exprHasTableLoad(a, arch, depth + 1)) return true;
+    return exprHasTableLoad(e->lhs, arch, depth + 1) ||
+           exprHasTableLoad(e->rhs, arch, depth + 1) ||
+           exprHasTableLoad(e->selElse, arch, depth + 1);
+}
+
+}  // namespace
+
+void recoverIrPathSwitches(Function& fn, const ProgramView& elf,
+                           const ArchInfo& arch) {
+    bool need = false;
+    for (const auto& b : fn.blocks) {
+        if (b.term.kind == TermKind::IndirectJump && !b.term.isSwitch &&
+            b.term.targetExpr) {
+            need = true;
+            break;
+        }
+    }
+    if (!need) return;
+    // One engine run per function: it builds the CFG/env/dominator
+    // analyses internally and returns every proven site at once.
+    const IrPathSites sites = resolveIndirectTargets(fn, elf, arch);
+    if (sites.empty()) return;
+
+    std::unordered_map<Addr, int> blockAt;
+    for (const auto& b : fn.blocks) blockAt[b.start] = b.id;
+
+    bool changed = false;
+    for (const IrPathSite& site : sites) {
+        // Only table-proven Jump sites carry slot->target pairs; the
+        // env value-set fallback yields bare target sets with no case
+        // labels, so it stays an indirect goto.
+        if (site.kind != IrPathSite::Kind::Jump || site.indexed.empty() ||
+            !site.block) {
+            continue;
+        }
+        // site.block points into fn.blocks (engine contract); verify
+        // before dereferencing — a stale or foreign pointer must not
+        // rewrite a terminator.
+        if (site.block < fn.blocks.data() ||
+            site.block >= fn.blocks.data() + fn.blocks.size()) {
+            continue;
+        }
+        // site.block is const but points into the mutable fn.blocks —
+        // recover via the index so the terminator rewrite is well-formed.
+        BasicBlock* blk =
+            &fn.blocks[static_cast<size_t>(site.block - fn.blocks.data())];
+        Terminator& term = blk->term;
+        if (term.kind != TermKind::IndirectJump || term.isSwitch ||
+            !term.targetExpr) {
+            continue;
+        }
+
+        // Rebuild the engine's reaching-defs map for this block: last
+        // Assign per register, with Call/Syscall clobbers erasing entries
+        // (mirrors PathEmu::applyStmt so the classified dispatch matches
+        // the one the engine proved). lastAssign keeps the stmt index of
+        // each surviving def for the positional guard below.
+        std::unordered_map<uint32_t, ExprPtr> defs;
+        std::unordered_map<uint32_t, int> lastAssign;
+        {
+            int si = 0;
+            for (const auto& s : blk->stmts) {
+                if (s.kind == StmtKind::Assign) {
+                    if (s.dst != arch.conv.zeroReg) {
+                        defs[s.dst] = s.value;
+                        lastAssign[s.dst] = si;
+                    }
+                } else if (s.kind == StmtKind::Call) {
+                    for (uint32_t r : arch.regs.intIds())
+                        if (isCallerSaved(r, arch)) {
+                            defs.erase(r);
+                            lastAssign.erase(r);
+                        }
+                } else if (s.kind == StmtKind::Syscall) {
+                    for (uint32_t r : arch.conv.intArgRegs) {
+                        defs.erase(r);
+                        lastAssign.erase(r);
+                    }
+                    for (uint32_t r : arch.conv.scratchRegs) {
+                        defs.erase(r);
+                        lastAssign.erase(r);
+                    }
+                }
+                ++si;
+            }
+        }
+
+        const ExprPtr resolved = resolveRegExprs(term.targetExpr, defs);
+        TableDispatch td;
+        if (!classifyTableTarget(resolved, td, arch)) continue;
+        ExprPtr value;
+        int64_t delta = 0;
+        splitSwitchIndex(td.idx, value, delta, arch);
+        if (!value) continue;
+        // The printed index must be pure and unmodified across the whole
+        // dispatch block: its terminator value must equal the index the
+        // table load consumed.
+        if (!switchIndexFresh(value, blk->stmts, 0, nullptr, 0, arch)) {
+            continue;
+        }
+
+        // Positional guard. defs[] holds each register's LAST assign, but
+        // the table load consumed its index at stmt kLoad. A substituted
+        // reg whose inlined def feeds td.idx must have lastAssign <= kLoad:
+        // a later def means the load observed an earlier value than the
+        // printed index would. Regs feeding only post-load arithmetic
+        // (the PIC anchor add, the loaded word itself) evaluate at the
+        // terminator and are unconstrained — they are never printed.
+        std::unordered_set<uint32_t> subst;
+        uint32_t loadReg = 0;
+        int loadCandidates = 0;
+        {
+            std::unordered_set<uint32_t> expanded;
+            std::unordered_set<const Expr*> seen;
+            std::vector<ExprPtr> wl{term.targetExpr};
+            while (!wl.empty()) {
+                const ExprPtr e = wl.back();
+                wl.pop_back();
+                if (!e || !seen.insert(e.get()).second) continue;
+                std::unordered_set<uint32_t> reads;
+                collectReads(e, reads);
+                for (uint32_t r : reads) {
+                    const auto it = defs.find(r);
+                    if (it == defs.end() ||
+                        sameExpr(it->second, Expr::makeReg(r))) {
+                        continue;
+                    }
+                    subst.insert(r);
+                    if (exprHasTableLoad(it->second, arch)) {
+                        ++loadCandidates;
+                        loadReg = r;
+                    }
+                    if (expanded.insert(r).second) wl.push_back(it->second);
+                }
+            }
+        }
+        if (loadCandidates > 1) continue;  // ambiguous load owner
+        const int kLoad =
+            loadReg != 0 ? lastAssign[loadReg]
+                         : static_cast<int>(blk->stmts.size());
+        bool positionalOk = kLoad >= 0;
+        for (uint32_t r : subst) {
+            if (!positionalOk) break;
+            if (lastAssign[r] <= kLoad) continue;
+            const auto it = defs.find(r);
+            if (it != defs.end() && exprHasSubexpr(td.idx, it->second)) {
+                positionalOk = false;
+            }
+        }
+        if (!positionalOk) continue;
+
+        // Every proven target must head a basic block of this function —
+        // the engine proves executability, not block membership, and a
+        // target outside the blocks would emit a dangling arm.
+        bool targetsOk = true;
+        for (const auto& [slot, tgt] : site.indexed) {
+            if (!blockAt.count(tgt)) {
+                targetsOk = false;
+                break;
+            }
+        }
+        if (!targetsOk) continue;
+
+        // Default arm: the modal target (same convention as the
+        // autoDefault path in recoverSwitches). Slots aliasing it are
+        // covered by `default:` instead of duplicate case labels.
+        Addr defAddr = 0;
+        {
+            std::unordered_map<Addr, int> freq;
+            int best = 0;
+            for (const auto& [slot, tgt] : site.indexed) {
+                const int n = ++freq[tgt];
+                if (n > best) {
+                    best = n;
+                    defAddr = tgt;
+                }
+            }
+        }
+        if (defAddr == 0) continue;
+
+        std::vector<std::pair<int64_t, Addr>> cases;
+        for (const auto& [slot, tgt] : site.indexed) {
+            if (tgt == defAddr) continue;
+            // Same wrap arithmetic as commitSwitch: slot - delta in
+            // uint32, reinterpreted as the int32 case label.
+            const uint32_t caseBits =
+                static_cast<uint32_t>(slot) - static_cast<uint32_t>(delta);
+            cases.emplace_back(
+                static_cast<int64_t>(static_cast<int32_t>(caseBits)), tgt);
+        }
+        if (cases.empty()) continue;
+
+        term.isSwitch = true;
+        term.switchIndex = value;
+        term.switchCases = std::move(cases);
+        term.switchDefault = defAddr;
+        // The table load that fed targetExpr is now dead; clearing the
+        // expr lets the simplify sweep below remove the load (it
+        // dereferences an absolute address and must not survive into
+        // recompiled output).
+        term.targetExpr.reset();
+        // Wire the indirect edges so structuring/emission reaches the
+        // arms, exactly like recoverSwitches' commit path.
+        {
+            std::unordered_set<Addr> tgts;
+            for (const auto& c : term.switchCases) tgts.insert(c.second);
+            tgts.insert(defAddr);
+            for (Addr a : tgts) {
+                const int id = blockAt[a];
+                if (std::find(blk->succ.begin(), blk->succ.end(), id) ==
+                    blk->succ.end()) {
+                    blk->succ.push_back(id);
+                }
+            }
+        }
+        fn.hasIndirectJump = true;
+        changed = true;
+    }
+
+    if (changed) {
+        // Sweep the now-dead table-load chains, then give two-target
+        // switches the same if/else downgrade recoverSwitches' output
+        // gets (both are idempotent).
+        simplifyFunction(fn, arch);
+        foldTwoArmSwitches(fn, arch);
+    }
 }
 
 std::string sanitizeName(std::string name) {
