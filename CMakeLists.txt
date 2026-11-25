@@ -49,6 +49,7 @@ add_library(dc
     src/mcp.cpp
     src/db.cpp
     src/disasm.cpp
+    src/demangle.cpp
 )
 target_include_directories(dc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
@@ -973,3 +974,17 @@ if(Python3_Interpreter_FOUND)
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/project_tests.cmake OPTIONAL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/reproj_tests.cmake OPTIONAL)
 endif()
+
+# Symbol demangler tests (dc_lang demanglers): Itanium/MSVC/Rust coverage,
+# passthrough and hostile-input cases. Self-contained block appended at the
+# end of the test section to minimize merge friction.
+add_executable(dc_demangle_tests tests/demangle_tests.cpp)
+target_link_libraries(dc_demangle_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_demangle_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_demangle_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_demangle_tests>")
+endif()
+add_test(NAME dc_demangle_tests COMMAND dc_demangle_tests)

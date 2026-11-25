@@ -17,6 +17,7 @@
 // {"__blob__":"<hex>"}. The parser accepts exactly that shape.
 
 #include "dc/db.hpp"
+#include "dc/demangle.hpp"
 
 #include "sqlite3.h"
 
@@ -3097,6 +3098,12 @@ Result<void> ReprojDb::importFromImage(const BinaryImage& img) {
                 s.name = v[i].name;
                 s.kind = v[i].kind;
                 s.demangled = v[i].demangled;
+                if (s.demangled.empty()) {
+                    // Populate the reserved field: keep it empty when the
+                    // name isn't a recognized mangled symbol.
+                    std::string d = dc::demangle(v[i].name);
+                    if (d != v[i].name) s.demangled = std::move(d);
+                }
                 s.size = v[i].size;
                 s.priority = SymbolPriority::Auto;
                 s.src = src;
