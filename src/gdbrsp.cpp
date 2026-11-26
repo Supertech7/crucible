@@ -189,6 +189,8 @@ GdbRspServer::GdbRspServer(GdbTransport& io, Emulator& emu)
 
 void GdbRspServer::reset(Addr entry, const std::vector<uint32_t>& args) {
     emu_.reset(entry, args);
+    lastEntry_ = entry;
+    lastArgs_ = args;
     started_ = true;
     lastStop_ = GdbStopReason::Entry;
     haveWatchHit_ = false;
@@ -345,7 +347,9 @@ bool GdbRspServer::readPacket(std::string& payload) {
     }
 }
 
-int GdbRspServer::serve(Addr entry, const std::vector<uint32_t>& args) {
+int GdbRspServer::serve(Addr entry, const std::vector<uint32_t>& args,
+                        const std::string& execFile) {
+    if (!execFile.empty()) execFile_ = execFile;
     reset(entry, args);
     std::string payload;
     for (;;) {
@@ -477,8 +481,8 @@ std::string GdbRspServer::cmdRegsRead() {
 }
 
 std::string GdbRspServer::cmdRegsWrite(const std::string& hex) {
-    // Same layout as `g`. The trailing pc word is accepted but ignored —
-    // Emulator has no pc setter (see header notes).
+    // Same layout as `g`: x0..x31 then pc. The trailing pc word is
+    // honored via Emulator::setPc.
     if (hex.size() < 264) return "E01";
     for (uint32_t i = 0; i < 32; ++i) {
         uint64_t v = 0;
@@ -487,6 +491,10 @@ std::string GdbRspServer::cmdRegsWrite(const std::string& hex) {
             return "E01";
         emu_.setReg(i, static_cast<uint32_t>(v));
     }
+    uint64_t pc = 0;
+    size_t end = 0;
+    if (!parseHex(hex, 256, end, pc, 8) || end != 264) return "E01";
+    emu_.setPc(pc);
     return "OK";
 }
 
@@ -514,11 +522,15 @@ std::string GdbRspServer::cmdRegWrite(const std::string& arg) {
     uint64_t n = 0;
     size_t end = 0;
     if (!parseHex(arg, 0, end, n) || end != eq) return "E01";
-    if (n == 32) return "E02";  // pc is read-only through this API
-    if (n >= 32) return "E01";
+    if (n >= 33) return "E01";
     uint64_t v = 0;
     if (!parseHex(arg, eq + 1, end, v) || end != arg.size()) return "E01";
-    emu_.setReg(static_cast<uint32_t>(n), static_cast<uint32_t>(v));
+    if (n == 32) {  // pc
+        emu_.setPc(v);
+    } else {
+        // n == 0 (x0): setReg masks it back to 0 — write is a no-op.
+        emu_.setReg(static_cast<uint32_t>(n), static_cast<uint32_t>(v));
+    }
     return "OK";
 }
 
@@ -586,17 +598,119 @@ std::string GdbRspServer::cmdMemWriteBin(const std::string& arg) {
     return "OK";
 }
 
+std::string GdbRspServer::resumeAt(Addr addr, bool step) {
+    emu_.setPc(addr);
+    return runTarget(step);
+}
+
 std::string GdbRspServer::cmdContinue(const std::string& arg, bool step) {
-    // c / s with optional trailing hex address. Address-qualified
-    // resume is unsupported (no pc setter) -> E02.
+    // c / s with optional trailing hex address (address-qualified
+    // resume: set pc, then run).
     if (!arg.empty()) {
-        uint64_t ignored = 0;
+        uint64_t addr = 0;
         size_t end = 0;
-        if (!parseHex(arg, 0, end, ignored) || end != arg.size())
+        if (!parseHex(arg, 0, end, addr) || end != arg.size())
             return "E01";
-        return "E02";
+        return resumeAt(addr, step);
     }
     return runTarget(step);
+}
+
+std::string GdbRspServer::cmdContinueSig(const std::string& arg,
+                                         bool step) {
+    // C<sig>[;addr] / S<sig>[;addr]: resume delivering a signal. The
+    // emulator has no signal-injection path — the signal is accepted
+    // and ignored; an optional ";<addr>" sets the resume pc.
+    const size_t semi = arg.find(';');
+    const std::string sigPart = arg.substr(0, semi);
+    if (sigPart.empty()) return "E01";
+    uint64_t sig = 0;
+    size_t end = 0;
+    if (!parseHex(sigPart, 0, end, sig) || end != sigPart.size())
+        return "E01";
+    (void)sig;
+    if (semi == std::string::npos) return runTarget(step);
+    uint64_t addr = 0;
+    if (!parseHex(arg, semi + 1, end, addr) || end != arg.size())
+        return "E01";
+    return resumeAt(addr, step);
+}
+
+// Decodes a hex string to bytes (pairs of hex digits); returns false on
+// odd length or non-hex input.
+static bool hexDecode(const std::string& hex, std::string& out) {
+    if (hex.size() % 2 != 0) return false;
+    out.clear();
+    out.reserve(hex.size() / 2);
+    for (size_t i = 0; i < hex.size(); i += 2) {
+        const int hi = hexVal(hex[i]);
+        const int lo = hexVal(hex[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out += static_cast<char>((hi << 4) | lo);
+    }
+    return true;
+}
+
+std::string GdbRspServer::cmdSetArgs(const std::string& arg) {
+    // A arglen,argnum,arg,... — repeating triples of hex fields:
+    // arglen = size of the decoded arg in bytes (per the RSP spec; some
+    // stubs report hex-char count — both are accepted leniently),
+    // argnum = argv[] index (0 is the program name), arg = hex bytes.
+    // Fields are comma-separated; the arg hex itself contains no commas.
+    hostArgs_.clear();
+    size_t pos = 0;
+    while (pos < arg.size()) {
+        const size_t c1 = arg.find(',', pos);
+        if (c1 == std::string::npos) return "E01";
+        const size_t c2 = arg.find(',', c1 + 1);
+        if (c2 == std::string::npos) return "E01";
+        const size_t c3 = arg.find(',', c2 + 1);
+        const std::string lenS = arg.substr(pos, c1 - pos);
+        const std::string numS = arg.substr(c1 + 1, c2 - c1 - 1);
+        const std::string argS =
+            c3 == std::string::npos ? arg.substr(c2 + 1)
+                                    : arg.substr(c2 + 1, c3 - c2 - 1);
+        uint64_t argLen = 0, argNum = 0;
+        size_t end = 0;
+        if (!parseHex(lenS, 0, end, argLen) || end != lenS.size())
+            return "E01";
+        if (!parseHex(numS, 0, end, argNum) || end != numS.size())
+            return "E01";
+        if (argNum > 0xffff || argLen > (1u << 20)) return "E01";
+        std::string decoded;
+        if (!hexDecode(argS, decoded)) return "E01";
+        // arglen sanity: accept it as byte count or hex-char count.
+        if (argLen != decoded.size() && argLen != argS.size())
+            return "E01";
+        if (static_cast<size_t>(argNum) >= hostArgs_.size())
+            hostArgs_.resize(static_cast<size_t>(argNum) + 1);
+        hostArgs_[static_cast<size_t>(argNum)] = decoded;
+        if (c3 == std::string::npos) break;
+        pos = c3 + 1;
+    }
+    return "OK";
+}
+
+std::string GdbRspServer::cmdVRun(const std::string& arg) {
+    // vRun;<filename>[;<argument>]... — `arg` is everything after
+    // "vRun;": hex-encoded fields separated by ';'. The stub cannot
+    // load a different ELF: an empty filename means "re-run the
+    // current program" (reset to the last entry/args, stopped at
+    // entry); a filename matching execFile_ is treated the same. Any
+    // other filename -> unsupported (empty reply). Trailing arguments
+    // are accepted but not applied (see header notes).
+    const size_t firstSep = arg.find(';');
+    const std::string fileHex =
+        firstSep == std::string::npos ? arg : arg.substr(0, firstSep);
+    std::string file;
+    if (!fileHex.empty() && !hexDecode(fileHex, file)) return "E01";
+    if (!file.empty() && file != execFile_) return "";
+    if (!started_) {
+        lastStop_ = GdbStopReason::Fault;
+        return stopReply();
+    }
+    reset(lastEntry_, lastArgs_);
+    return stopReply();
 }
 
 std::string GdbRspServer::cmdVCont(const std::string& arg) {
@@ -612,20 +726,37 @@ std::string GdbRspServer::cmdVCont(const std::string& arg) {
     char op = action.empty() ? '\0' : action[0];
     const std::string tail = action.size() > 1 ? action.substr(1) : "";
 
-    // Validate the optional argument: `c:addr`/`s:addr` are address-
-    // qualified resumes (unsupported -> E02); `C<sig>`/`S<sig>` carry a
-    // signal number we accept and ignore; bare `c`/`s` take nothing.
+    // Validate the optional argument: `c:addr`/`s:addr` are
+    // address-qualified resumes (set pc, then run);
+    // `C<sig>[:addr]`/`S<sig>[:addr]` carry a signal number we accept
+    // and ignore, plus an optional resume address; bare `c`/`s` take
+    // nothing.
     if (op == 'c' || op == 'C' || op == 's' || op == 'S') {
-        if (!tail.empty()) {
-            if (tail[0] == ':') return "E02";  // addr-qualified resume
-            if ((op == 'c' || op == 's') && !tail.empty()) return "E01";
-            uint64_t sig = 0;
-            size_t end = 0;
-            if ((op == 'C' || op == 'S') &&
-                (!parseHex(tail, 0, end, sig) || end != tail.size()))
+        const bool isStep = (op == 's' || op == 'S');
+        if (op == 'c' || op == 's') {
+            if (tail.empty()) return runTarget(isStep);
+            if (tail[0] != ':') return "E01";
+            uint64_t addr = 0;
+            size_t e = 0;
+            if (!parseHex(tail, 1, e, addr) || e != tail.size())
                 return "E01";
+            return resumeAt(addr, isStep);
         }
-        return runTarget(op == 's' || op == 'S');
+        // C/S: <sig> or <sig>:<addr>
+        if (tail.empty()) return "E01";
+        const size_t colon = tail.find(':');
+        uint64_t sig = 0;
+        size_t end = 0;
+        const std::string sigPart = tail.substr(0, colon);
+        if (!parseHex(sigPart, 0, end, sig) || end != sigPart.size())
+            return "E01";
+        (void)sig;
+        if (colon == std::string::npos) return runTarget(isStep);
+        uint64_t addr = 0;
+        size_t e2 = colon + 1;
+        if (!parseHex(tail, colon + 1, e2, addr) || e2 != tail.size())
+            return "E01";
+        return resumeAt(addr, isStep);
     }
     if (op == 't') {
         // "Stop" action — all-stop mode: the target is already stopped,
@@ -733,6 +864,12 @@ std::string GdbRspServer::cmdQXferRead(const std::string& p) {
     } else if (annex == "libraries" && obj == "read") {
         // No shared libraries: empty final chunk.
         return "l";
+    } else if (annex == "exec-file") {
+        // qXfer:exec-file:read — the ELF path as a plain (unescaped)
+        // string. Empty execFile_ -> annex unsupported.
+        if (execFile_.empty()) return "";
+        data = execFile_.data();
+        dlen = execFile_.size();
     } else {
         return "";  // unsupported annex/object
     }
@@ -860,6 +997,9 @@ std::string GdbRspServer::dispatch(const std::string& p) {
         case 'X': return cmdMemWriteBin(arg);
         case 'c': return cmdContinue(arg, false);
         case 's': return cmdContinue(arg, true);
+        case 'C': return cmdContinueSig(arg, false);
+        case 'S': return cmdContinueSig(arg, true);
+        case 'A': return cmdSetArgs(arg);
         case 'k':
             killed_ = true;
             return "OK";
@@ -876,7 +1016,7 @@ std::string GdbRspServer::dispatch(const std::string& p) {
             if (q == "qSupported" || q.rfind("qSupported:", 0) == 0) {
                 std::string r =
                     "PacketSize=1024;QStartNoAckMode+;swbreak+;"
-                    "hwbreak+;vContSupported+";
+                    "hwbreak+;vContSupported+;QPassSignals+";
                 if (traceCap_ != 0) {
                     // ReverseStep/ReverseContinue are the standard
                     // qSupported features for RSP reverse debugging;
@@ -889,6 +1029,16 @@ std::string GdbRspServer::dispatch(const std::string& p) {
             if (q == "QStartNoAckMode") {
                 noAckMode_ = true;
                 return "OK";
+            }
+            if (q.rfind("QPassSignals", 0) == 0) {
+                // Signal-passing filter: the stub never injects
+                // signals, so any list is accepted and ignored.
+                return "OK";
+            }
+            if (q == "qFatalSignals") {
+                // Signals our stop replies can report as fatal:
+                // SIGTRAP (T05) and SIGSEGV (T0b), comma-separated hex.
+                return "05,0b";
             }
             if (q == "qAttached") return "1";
             if (q == "qC") return "QC1";
@@ -905,6 +1055,7 @@ std::string GdbRspServer::dispatch(const std::string& p) {
         case 'v':
             if (p.rfind("vCont", 0) == 0 || p == "vMustReplyEmpty")
                 return cmdVCont(p);
+            if (p.rfind("vRun;", 0) == 0) return cmdVRun(p.substr(5));
             if (p == "vCtrlC") return cmdStop();  // interrupt -> stop reply
             if (p.rfind("vKill", 0) == 0) {
                 killed_ = true;

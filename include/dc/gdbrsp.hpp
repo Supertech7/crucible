@@ -14,15 +14,20 @@
 //                qC, qfThreadInfo/qsThreadInfo (single thread "1"),
 //                Hg/Hc thread selection (accepted, no-op).
 //   registers    g/G (x0-x31 + pc, 32-bit LE words — see note below),
-//                p/P single-register access.
+//                p/P single-register access including pc (reg 32 via
+//                Emulator::setPc), A argv[] setup, vRun re-run.
 //   memory       m/M/X byte-granular little-endian access.
-//   control      c/s continue/step, vCont?/vCont with c;C;s;S;t;r
-//                actions (r = range step), k/vKill kill, D detach,
-//                vCtrlC interrupt.
+//   control      c/s continue/step (incl. address-qualified resume),
+//                C/S continue/step with signal, vCont?/vCont with
+//                c;C;s;S;t;r actions (r = range step), k/vKill kill,
+//                D detach, vCtrlC interrupt, vRun restart.
 //   objects      qXfer:features:read (minimal RV32 target description
 //                XML — org.gnu.gdb.riscv.cpu, x0-x31 + pc),
 //                qXfer:threads:read, qXfer:libraries:read (empty),
-//                qThreadExtraInfo.
+//                qXfer:exec-file:read (path supplied via
+//                setExecFile()/serve() third arg), qThreadExtraInfo.
+//   signals      QPassSignals -> OK (no signal injection),
+//                qFatalSignals -> SIGTRAP/SIGSEGV list.
 //   reverse      bs/bc backward step/continue over the Emulator
 //                execution trace (time travel — see below).
 //   breakpoints  Z0/z0 + Z1/z1 -> a pc-match software breakpoint set
@@ -38,16 +43,18 @@
 // 33 little-endian 32-bit words — x0..x31 followed by pc. This matches
 // the RV32IMC ILP32 target; f-registers and CSRs are NOT included
 // (qXfer:features:read serves a minimal org.gnu.gdb.riscv.cpu-only
-// target description). `G`
-// accepts the pc word but discards it: Emulator exposes no pc setter
-// (see "Known limitations").
+// target description). `G` writes the pc word via Emulator::setPc and
+// `P` on reg 32 (pc) does the same; x0 writes are silently dropped by
+// setReg's zero-register masking.
 //
 // Known limitations (documented, not bugs):
-//   * No pc write: `G` ignores the trailing pc word, `P` on reg 32
-//     returns E02, and address-qualified continue/step
-//     (`c<addr>`, `s<addr>`, `vCont;*:addr`) return E02 because
-//     Emulator has no setPc hook. Workaround available to embedders:
-//     call GdbRspServer::reset(entry) — reset() is the only pc writer.
+//   * A pc write through P/G/c<addr>/vRun is not recorded in the
+//     execution trace — rewinding across a host-set pc is undefined
+//     (see Emulator::setPc note). Address-qualified continue/step is
+//     honored by setting pc then running.
+//   * `A`/`vRun` argv are parsed and stored for embedders
+//     (argv() accessor) but are NOT applied to the emulator — reset()
+//     args (a0..a7 values) remain the only way to pass arguments.
 //   * Breakpoints are pc-match checks, not traps: an instruction at a
 //     breakpoint address executes normally when stepped over (the
 //     server skips the check once at the resume pc, matching gdb's
@@ -166,9 +173,23 @@ public:
 
     // Blocking serve loop: reads packets until detach (D), kill (k),
     // transport EOF, or a fatal framing error. Resets the emulator
-    // first (equivalent to reset() then serve()). Returns 0 on clean
+    // first (equivalent to reset() then serve()). `execFile`, when
+    // non-empty, is served to GDB over qXfer:exec-file:read (same as
+    // calling setExecFile() before serve()). Returns 0 on clean
     // shutdown, 1 on transport failure.
-    int serve(Addr entry, const std::vector<uint32_t>& args = {});
+    int serve(Addr entry, const std::vector<uint32_t>& args = {},
+              const std::string& execFile = {});
+
+    // ELF path reported via qXfer:exec-file:read (e.g. opt.path in the
+    // CLI). Empty -> the annex answers as unsupported. Call before
+    // serve() or any time before the client queries it.
+    void setExecFile(const std::string& path) { execFile_ = path; }
+    const std::string& execFile() const { return execFile_; }
+
+    // argv[] strings received via `A` packets (index = argnum; argv[0]
+    // is the program name). Parsed and stored for embedders — they are
+    // NOT written into emulator registers automatically.
+    const std::vector<std::string>& argv() const { return hostArgs_; }
 
     // Processes one already-framed packet payload (no $/#/checksum)
     // and returns the reply payload. An empty return means "send the
@@ -225,13 +246,18 @@ private:
     std::string cmdStop();                                  // ?
     std::string cmdRegsRead();                              // g
     std::string cmdRegsWrite(const std::string& hex);       // G...
-    std::string cmdRegRead(const std::string& arg);         // pNN
+    std::string cmdRegRead(const std::string& arg);        // pNN
     std::string cmdRegWrite(const std::string& arg);        // PNN=VV
+    std::string cmdSetArgs(const std::string& arg);         // A...
     std::string cmdMemRead(const std::string& arg);         // m..
     std::string cmdMemWrite(const std::string& arg);        // M..
     std::string cmdMemWriteBin(const std::string& arg);     // X..
     std::string cmdContinue(const std::string& arg, bool step);
+    std::string cmdContinueSig(const std::string& arg, bool step);  // C/S
     std::string cmdVCont(const std::string& arg);
+    std::string cmdVRun(const std::string& arg);            // vRun;...
+    // Address-qualified resume: set pc then runTarget.
+    std::string resumeAt(Addr addr, bool step);
     // vCont;r<start>,<end> range stepping: step until pc leaves
     // [start, end) or another stop condition fires.
     std::string cmdVContRange(uint64_t start, uint64_t end);
@@ -268,6 +294,13 @@ private:
     bool stepOverMode_ = false;
     bool killed_ = false;
     bool detached_ = false;
+    // Last reset() parameters — reused by vRun (empty filename) to
+    // restart the same program.
+    Addr lastEntry_ = 0;
+    std::vector<uint32_t> lastArgs_;
+    // qXfer:exec-file:read payload + argv[] from A packets.
+    std::string execFile_;
+    std::vector<std::string> hostArgs_;
     // Reverse-debugging state: reverseOn_ latches once qSupported (or
     // a bs/bc packet) negotiates it; traceCap_ bounds the Emulator
     // trace started by ensureTrace() (0 = reverse disabled).

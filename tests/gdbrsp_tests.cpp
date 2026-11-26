@@ -266,18 +266,23 @@ void testRegs() {
 
     CHECK(f.srv.dispatch("P1=0000002a") == "OK");
     CHECK(f.emu.reg(1) == 0x2a);
-    CHECK(f.srv.dispatch("P20=00002000") == "E02");        // pc read-only
+    CHECK(f.srv.dispatch("P20=00001004") == "OK");        // pc write
+    CHECK(f.emu.pc() == 0x1004);
+    CHECK(f.srv.dispatch("P20=00001000") == "OK");        // restore
     CHECK(f.emu.pc() == 0x1000);
+    CHECK(f.srv.dispatch("P21=00000001") == "E01");       // out of range
+    CHECK(f.srv.dispatch("P0=00000001") == "OK");         // x0: no-op
+    CHECK(f.emu.reg(0) == 0);
 
-    // G: write all regs. Build 264-hex payload: x1=0x1234, rest 0,
-    // pc word set to garbage (must be ignored).
+    // G: write all regs. Build 264-hex payload: x1=0x1234, pc=0x1008.
     std::string gh(264, '0');
     gh.replace(8, 8, "00001234");       // x1
-    gh.replace(256, 8, "deadbeef");     // pc word — ignored
+    gh.replace(256, 8, "00001008");     // pc — honored via setPc
     CHECK(f.srv.dispatch("G" + gh) == "OK");
     CHECK(f.emu.reg(1) == 0x1234);
-    CHECK(f.emu.pc() == 0x1000);        // unchanged
+    CHECK(f.emu.pc() == 0x1008);
     CHECK(f.srv.dispatch("G1234") == "E01");  // too short
+    CHECK(f.srv.dispatch("P20=xyz") == "E01");  // bad hex value
 }
 
 void testMemory() {
@@ -393,10 +398,30 @@ void testVContAndErrors() {
     CHECK(f2.ok);
     CHECK(f2.srv.dispatch("vCont;s") == "T05thread:1;");
     CHECK(f2.emu.pc() == 0x1004);
-    CHECK(f2.srv.dispatch("vCont;c:1000") == "E02");   // addr resume
-    CHECK(f2.srv.dispatch("vCont;C02") == "W00");      // sig ignored
-    CHECK(f2.srv.dispatch("c1000") == "E02");          // c<addr>
-    CHECK(f2.srv.dispatch("sxyz") == "E01");
+    // Address-qualified resumes now set pc and run.
+    CHECK(f2.srv.dispatch("vCont;c:1000") == "W00");
+    CHECK(f2.srv.exited());
+    Fixture f3(textA(), "progA-vcont3");
+    CHECK(f3.ok);
+    CHECK(f3.srv.dispatch("vCont;s:1000") == "T05thread:1;");
+    CHECK(f3.emu.pc() == 0x1004);
+    CHECK(f3.srv.dispatch("c1000") == "W00");           // c<addr>
+    CHECK(f3.srv.exited());
+    Fixture f4(textA(), "progA-vcont4");
+    CHECK(f4.ok);
+    CHECK(f4.srv.dispatch("s1000") == "T05thread:1;");  // s<addr>
+    CHECK(f4.emu.pc() == 0x1004);
+    CHECK(f4.srv.dispatch("C02") == "W00");             // sig ignored
+    CHECK(f4.srv.exited());
+    Fixture f5(textA(), "progA-vcont5");
+    CHECK(f5.ok);
+    CHECK(f5.srv.dispatch("S0b;1010") == "T05thread:1;");// S<sig>;<addr>
+    CHECK(f5.emu.pc() == dc::kEmuHalt);
+    Fixture f6(textA(), "progA-vcont6");
+    CHECK(f6.ok);
+    CHECK(f6.srv.dispatch("vCont;C05:1004") == "W00");  // sig+addr resume
+    CHECK(f6.srv.exited());
+    CHECK(f5.srv.dispatch("sxyz") == "E01");
     CHECK(f2.srv.dispatch("Z9,1000,4") == "E01");      // bad bp type
     CHECK(f2.srv.dispatch("z0") == "E01");             // malformed
     CHECK(f2.srv.dispatch("vCont;rx") == "E01");       // bad range
@@ -472,9 +497,24 @@ void testQXfer() {
     CHECK(th == "l<threads><thread id=\"1\"/></threads>");
     // libraries annex: empty list.
     CHECK(f.srv.dispatch("qXfer:libraries:read:read:0,fff") == "l");
-    // exec-file / unknown annex -> unsupported (empty reply).
+    // exec-file annex: unsupported until setExecFile() supplies a path.
     CHECK(f.srv.dispatch("qXfer:exec-file:read:exec-file:0,fff") == "");
+    f.srv.setExecFile("progA.elf");
+    CHECK(f.srv.execFile() == "progA.elf");
+    CHECK(f.srv.dispatch("qXfer:exec-file:read:exec-file:0,fff") ==
+          "lprogA.elf");
+    // Chunked: window smaller than the path.
+    CHECK(f.srv.dispatch("qXfer:exec-file:read:exec-file:0,4") ==
+          "mprog");
+    CHECK(f.srv.dispatch("qXfer:exec-file:read:exec-file:4,a") ==
+          "lA.elf");
+    CHECK(f.srv.dispatch("qXfer:exec-file:read:exec-file:fff0,10") ==
+          "l");
     CHECK(f.srv.dispatch("qXfer:osdata:read:processes:0,fff") == "");
+    // Signal packets.
+    CHECK(f.srv.dispatch("QPassSignals:05;0b") == "OK");
+    CHECK(f.srv.dispatch("QPassSignals") == "OK");
+    CHECK(f.srv.dispatch("qFatalSignals") == "05,0b");
     // Malformed range -> E01.
     CHECK(f.srv.dispatch("qXfer:features:read:target.xml:xyz") == "E01");
     CHECK(f.srv.dispatch("qXfer:features:read") == "");
@@ -618,6 +658,45 @@ void testRewindTo() {
     CHECK(f.emu.steps() == 0);
 }
 
+void testArgsAndVRun() {
+    Fixture f(textA(), "progA-args");
+    CHECK(f.ok);
+    f.srv.setExecFile("progA.elf");
+    // A packet: (arglen,argnum,arghex) triples, all hex.
+    // argv[0]="prog" (4 bytes), argv[1]="hi there" (8 bytes).
+    CHECK(f.srv.dispatch("A4,0,70726f67,8,1,6869207468657265") == "OK");
+    CHECK(f.srv.argv().size() == 2);
+    CHECK(f.srv.argv()[0] == "prog");
+    CHECK(f.srv.argv()[1] == "hi there");
+    // Sparse argnum grows the vector; later A replaces the whole list.
+    CHECK(f.srv.dispatch("A1,3,41") == "OK");
+    CHECK(f.srv.argv().size() == 4);
+    CHECK(f.srv.argv()[3] == "A");
+    CHECK(f.srv.dispatch("A1,0,42") == "OK");
+    CHECK(f.srv.argv().size() == 1 && f.srv.argv()[0] == "B");
+    // Malformed variants.
+    CHECK(f.srv.dispatch("A1,0,zz") == "E01");     // bad hex
+    CHECK(f.srv.dispatch("A1,0") == "E01");        // missing field
+    CHECK(f.srv.dispatch("A") == "OK");            // empty -> clears
+    CHECK(f.srv.argv().empty());
+
+    // vRun: empty filename re-runs the last reset() target.
+    CHECK(f.srv.dispatch("c") == "W00");
+    CHECK(f.srv.exited());
+    CHECK(f.srv.dispatch("vRun;") == "T05thread:1;");
+    CHECK(!f.srv.exited());
+    CHECK(f.emu.pc() == 0x1000);
+    CHECK(f.srv.dispatch("c") == "W00");
+    // Filename matching execFile_ also re-runs; hex-encoded.
+    CHECK(f.srv.dispatch("vRun;70726f67412e656c66") == "T05thread:1;");
+    CHECK(f.emu.pc() == 0x1000);
+    // A different filename cannot be loaded -> unsupported.
+    CHECK(f.srv.dispatch("vRun;6f746865722e656c66") == "");
+    // Non-hex filename -> E01.
+    CHECK(f.srv.dispatch("vRun;zz") == "E01");
+    CHECK(f.srv.dispatch("vRun") == "");           // no ';' -> unsupported
+}
+
 void testKillDetach() {
     Fixture f(textA(), "progA-kill");
     CHECK(f.ok);
@@ -753,6 +832,7 @@ int main() {
     run("vcont", testVContAndErrors);
     run("vcontRange", testVContRangeAndStop);
     run("qXfer", testQXfer);
+    run("argsVRun", testArgsAndVRun);
     run("reverseStep", testReverseStep);
     run("reverseContinue", testReverseContinue);
     run("rewindTo", testRewindTo);

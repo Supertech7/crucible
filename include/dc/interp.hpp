@@ -308,6 +308,12 @@ public:
 
     // Machine state accessors for debugger views.
     Addr pc() const { return sim_.pc; }
+    // Minimal additive setter for debugger-driven pc writes (GDB RSP
+    // `P`/`G` packets, address-qualified resume, `vRun`). Direct writes
+    // bypass the trace machinery: while a trace is active a pc write is
+    // not a trace record, so rewind() semantics across it are
+    // undefined (same caveat as other host-side register pokes).
+    void setPc(Addr pc) { sim_.pc = pc; }
     uint64_t steps() const { return sim_.steps; }
     const Sim& sim() const { return sim_; }
 
