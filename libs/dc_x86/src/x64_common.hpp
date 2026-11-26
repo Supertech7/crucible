@@ -31,6 +31,8 @@ constexpr uint32_t kRcx = 2;
 constexpr uint32_t kRdx = 3;
 constexpr uint32_t kRsp = 5;
 constexpr uint32_t kRbp = 6;
+constexpr uint32_t kRsi = 7;
+constexpr uint32_t kRdi = 8;
 
 // Decode `bytes` at `pc` into IR via the lifter in x64_lift.cpp. On any
 // decode failure or unsupported encoding the result is an opaque
@@ -77,9 +79,14 @@ constexpr uint32_t kFlagZF = 0x601;
 constexpr uint32_t kFlagSF = 0x602;
 constexpr uint32_t kFlagOF = 0x603;
 constexpr uint32_t kFlagPF = 0x604;
+// Direction flag (DF): modeled lazily like the arithmetic flags so the
+// string ops (movs/stos/lods/scas/cmps) can express DF-dependent pointer
+// updates. cld/std assign it; popf restores it.
+constexpr uint32_t kFlagDF = 0x605;
 
 // Scratch pseudo-register used by multi-statement expansions that need a
-// temporary (xchg, pop r/m). 0x60F is clear of flags (0x600-0x604) and of
+// temporary (xchg, pop r/m, cmpxchg, xadd, rcl/rcr steps). 0x60F is clear
+// of flags (0x600-0x605) and of
 // every documented pseudo range.
 constexpr uint32_t kScratchReg = 0x60f;
 

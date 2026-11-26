@@ -217,19 +217,155 @@ int main() {
         CHECK(pc == 0xC000 + 1 + 3 + 4 + 1 + 1);
     }
 
+    // ---- expanded lifter coverage ------------------------------------
+    {
+        // Helpers local to this block: does the lift contain an Assign
+        // to `reg`, and does it contain any Store?
+        auto countAssigns = [](const LiftedInsn& l, uint32_t reg) {
+            int n = 0;
+            for (const auto& s : l.stmts)
+                if (s.kind == StmtKind::Assign && s.dst == reg) ++n;
+            return n;
+        };
+        auto hasStore = [](const LiftedInsn& l) {
+            for (const auto& s : l.stmts)
+                if (s.kind == dc::StmtKind::Store) return true;
+            return false;
+        };
+        auto lifted = [&](std::vector<uint8_t> bytes, Addr pc) {
+            DecodedInsn d = dec(be, bytes, pc);
+            LiftedInsn l = be.liftDecoded(d);
+            CHECK(!hasUnsupportedMarker(l));
+            return l;
+        };
+
+        // movsb (A4): store [rdi]<-[rsi] + rsi/rdi updates, Fall.
+        {
+            LiftedInsn l = lifted({0xA4}, 0x10000);
+            CHECK(l.term.kind == TermKind::Fall);
+            CHECK(hasStore(l));
+            CHECK(countAssigns(l, 7) >= 1);  // rsi
+            CHECK(countAssigns(l, 8) >= 1);  // rdi
+        }
+        // rep movsb (F3 A4): body + rcx-- + CondJump back to pc.
+        {
+            LiftedInsn l = lifted({0xF3, 0xA4}, 0x10010);
+            CHECK(l.term.kind == TermKind::CondJump);
+            CHECK(l.term.target == 0x10010);
+            CHECK(l.term.cond != nullptr);
+            CHECK(countAssigns(l, 2) >= 1);  // rcx
+        }
+        // repne scasb (F2 AE): flags + rdi + rcx + CondJump.
+        {
+            LiftedInsn l = lifted({0xF2, 0xAE}, 0x10020);
+            CHECK(l.term.kind == TermKind::CondJump);
+            CHECK(l.term.target == 0x10020);
+            CHECK(countAssigns(l, 0x601) >= 1);  // ZF pseudo
+        }
+        // stosd (AB), lodsq (48 AD), cmpsw (66 A7).
+        lifted({0xAB}, 0x10030);
+        lifted({0x48, 0xAD}, 0x10031);
+        lifted({0x66, 0xA7}, 0x10033);
+        // cld/std assign the DF pseudo (0x605).
+        {
+            LiftedInsn l = lifted({0xFC}, 0x10040);  // cld
+            CHECK(countAssigns(l, 0x605) == 1);
+            LiftedInsn l2 = lifted({0xFD}, 0x10041);  // std
+            CHECK(countAssigns(l2, 0x605) == 1);
+        }
+        // pushfq (9C) / popfq (9D).
+        {
+            LiftedInsn l = lifted({0x9C}, 0x10050);
+            CHECK(hasStore(l));
+            CHECK(countAssigns(l, 5) == 1);  // rsp -= 8
+            LiftedInsn l2 = lifted({0x9D}, 0x10051);
+            CHECK(countAssigns(l2, 0x600) == 1);  // CF restored
+            CHECK(countAssigns(l2, 5) == 1);      // rsp += 8
+        }
+        // bit scans.
+        lifted({0x0F, 0xBC, 0xC1}, 0x10060);        // bsf ecx,eax
+        lifted({0x0F, 0xBD, 0xC1}, 0x10063);        // bsr ecx,eax
+        lifted({0xF3, 0x0F, 0xBC, 0xC1}, 0x10066);  // tzcnt
+        lifted({0xF3, 0x0F, 0xBD, 0xC1}, 0x1006A);  // lzcnt
+        lifted({0xF3, 0x0F, 0xB8, 0xC1}, 0x1006E);  // popcnt
+        // bswap rax (48 0F C8) / bswap eax (0F C8).
+        lifted({0x48, 0x0F, 0xC8}, 0x10072);
+        lifted({0x0F, 0xC8}, 0x10075);
+        // xadd rax,rbx (48 0F C1 D8), cmpxchg rcx,rbx (48 0F B1 D9).
+        lifted({0x48, 0x0F, 0xC1, 0xD8}, 0x10078);
+        lifted({0x48, 0x0F, 0xB1, 0xD9}, 0x1007C);
+        // rotates: rol/ror eax,1 + imm + cl; rcl/rcr imm counts.
+        lifted({0xD1, 0xC0}, 0x10080);        // rol eax,1
+        lifted({0xD1, 0xC8}, 0x10082);        // ror eax,1
+        lifted({0xC1, 0xC0, 0x05}, 0x10084);  // rol eax,5
+        lifted({0xD3, 0xC8}, 0x10087);        // ror eax,cl
+        lifted({0xD1, 0xD0}, 0x10089);        // rcl eax,1
+        lifted({0xC1, 0xD0, 0x03}, 0x1008B);  // rcl eax,3
+        lifted({0xD1, 0xD8}, 0x1008E);        // rcr eax,1
+        // shld/shrd imm + cl forms.
+        lifted({0x0F, 0xA4, 0xC1, 0x05}, 0x10090);  // shld ecx,eax,5
+        lifted({0x0F, 0xAC, 0xC1, 0x03}, 0x10094);  // shrd ecx,eax,3
+        lifted({0x0F, 0xA5, 0xC1}, 0x10098);       // shld ecx,eax,cl
+        lifted({0x0F, 0xAD, 0xC1}, 0x1009B);       // shrd ecx,eax,cl
+        // mul/div/idiv.
+        {
+            LiftedInsn l = lifted({0x48, 0xF7, 0xE0}, 0x100A0);  // mul rax
+            CHECK(countAssigns(l, 1) == 1);   // rax
+            CHECK(countAssigns(l, 3) == 1);   // rdx
+            lifted({0xF7, 0xF1}, 0x100A3);    // div ecx
+            lifted({0x48, 0xF7, 0xF8}, 0x100A5);  // idiv rax
+        }
+        // bt/bts/btr/btc (reg + imm index forms).
+        lifted({0x0F, 0xA3, 0xC1}, 0x100B0);        // bt ecx,eax
+        lifted({0x0F, 0xAB, 0xC1}, 0x100B3);        // bts ecx,eax
+        lifted({0x0F, 0xB3, 0xC1}, 0x100B6);        // btr ecx,eax
+        lifted({0x0F, 0xBB, 0xC1}, 0x100B9);        // btc ecx,eax
+        lifted({0x0F, 0xBA, 0xE1, 0x05}, 0x100BC);// bt ecx,5
+        // SSE moves.
+        lifted({0x0F, 0x10, 0x00}, 0x100C0);        // movups xmm0,[rax]
+        lifted({0x0F, 0x11, 0x00}, 0x100C3);        // movups [rax],xmm0
+        lifted({0x66, 0x0F, 0x6F, 0xC1}, 0x100C6);// movdqa xmm0,xmm1
+        lifted({0x66, 0x0F, 0x7F, 0x00}, 0x100CA);// movdqa [rax],xmm0
+        lifted({0xF3, 0x0F, 0x10, 0xC1}, 0x100CE);// movss xmm0,xmm1
+        lifted({0xF3, 0x0F, 0x11, 0x00}, 0x100D2);// movss [rax],xmm0
+        lifted({0xF2, 0x0F, 0x10, 0xC1}, 0x100D6);// movsd xmm0,xmm1
+        lifted({0xF2, 0x0F, 0x11, 0x00}, 0x100DA);// movsd [rax],xmm0
+        lifted({0x66, 0x0F, 0x6E, 0xC1}, 0x100DE);// movd xmm0,ecx
+        lifted({0x66, 0x0F, 0x7E, 0xC1}, 0x100E2);// movd ecx,xmm0
+        lifted({0xF3, 0x0F, 0x7E, 0xC1}, 0x100E6);// movq xmm0,xmm1
+        lifted({0x66, 0x0F, 0x6E, 0xC0}, 0x100EA);// movq xmm0,rax
+        lifted({0x66, 0x0F, 0x7E, 0xC0}, 0x100EE);// movq rax,xmm0
+        lifted({0x66, 0x0F, 0xD6, 0xC1}, 0x100F2);// movq xmm1,xmm0
+        // shr rcx,cl (48 D3 E9): the implicit-CL count must be honored
+        // (regression: it used to lift as a count of 1). No marker, and
+        // rcx gets an Assign.
+        {
+            LiftedInsn l = lifted({0x48, 0xD3, 0xE9}, 0x10100);
+            CHECK(l.term.kind == TermKind::Fall);
+            CHECK(countAssigns(l, 2) >= 1);  // rcx
+        }
+        // movsd string op (A5) vs SSE movsd (F2 0F 10) — both covered.
+        lifted({0xA5}, 0x10110);
+        lifted({0xF2, 0x0F, 0x10, 0xC1}, 0x10111);
+    }
+
     // ---- unsupported / invalid ---------------------------------------
     {
-        // movaps xmm0, xmm1 (SSE) -> opaque marker + Fall.
-        DecodedInsn d = dec(be, {0x0F, 0x28, 0xC1}, 0xD000);
+        // cpuid (0F A2) -> opaque marker + Fall (still unmodeled).
+        DecodedInsn d = dec(be, {0x0F, 0xA2}, 0xD000);
         LiftedInsn l = be.liftDecoded(d);
         CHECK(hasUnsupportedMarker(l));
         CHECK(l.term.kind == TermKind::Fall);
+        // rdtsc (0F 31) -> opaque marker.
+        DecodedInsn rd = dec(be, {0x0F, 0x31}, 0xD001);
+        CHECK(hasUnsupportedMarker(be.liftDecoded(rd)));
         // syscall -> unsupported (no syscall-number model yet).
         DecodedInsn sc = dec(be, {0x0F, 0x05}, 0xD003);
         CHECK(hasUnsupportedMarker(be.liftDecoded(sc)));
-        // mul rax (F7 /4) -> unsupported.
-        DecodedInsn mu = dec(be, {0x48, 0xF7, 0xE0}, 0xD005);
-        CHECK(hasUnsupportedMarker(be.liftDecoded(mu)));
+        // rcl rax, cl (48 D3 D0) -> opaque (CL-count rotate-through-carry
+        // is not modeled).
+        DecodedInsn rc = dec(be, {0x48, 0xD3, 0xD0}, 0xD004);
+        CHECK(hasUnsupportedMarker(be.liftDecoded(rc)));
         // Truncated / invalid encodings.
         const uint8_t trunc1[1] = {0xFF};   // grp needs a ModRM byte
         const uint8_t trunc2[1] = {0x0F};   // two-byte opcode needs more
