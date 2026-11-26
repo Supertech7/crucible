@@ -1424,6 +1424,27 @@ if(Python3_Interpreter_FOUND)
         FIXTURES_REQUIRED sample_elf TIMEOUT 60)
 endif()
 
+# Binary-similarity (BSim-lite) tests (Phase 6 WS2 first slice):
+# feature extraction from lifted Function IR (normalized disasm tokens,
+# call targets, string refs), exact-hash pre-pass, anchor-seeded LCS
+# scoring, MatchDirection classification, ordering invariance, cross-arch
+# rejection, minTokens/anchorLen/maxResults caps, empty inputs.
+# src/bsim.cpp is compiled directly into this target (it is not yet part
+# of the dc library source list — kept out of the shared add_library
+# block to minimize merge friction for parallel agents). Links dc for
+# normalizeInsnText (sig.cpp) + the IR factories. Self-contained block
+# appended at EOF.
+add_executable(dc_bsim_tests tests/bsim_tests.cpp src/bsim.cpp)
+target_link_libraries(dc_bsim_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_bsim_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_bsim_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_bsim_tests>")
+endif()
+add_test(NAME dc_bsim_tests COMMAND dc_bsim_tests)
+
 # ---- Phase 4 GUI (apps/re-gui): optional Qt 6 desktop shell ----
 # Self-contained block appended at EOF to minimize merge friction.
 # OFF by default; when enabled the subdirectory locates Qt 6 QUIETly and
