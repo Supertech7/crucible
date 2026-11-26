@@ -238,8 +238,124 @@ int main() {
     expectDisasm(be, 0xAA0103E0, "mov x0, x1");       // orr x0, xzr, x1
     expectDisasm(be, 0xAA2103E0, "mvn x0, x1");       // orn x0, xzr, x1
 
+    // ---- scalar FP / SIMD load-store ----------------------------------------
+    // (encodings verified against capstone 5.0.7)
+    expectDisasm(be, 0xBD000020, "str s0, [x1]");
+    expectDisasm(be, 0xBD400020, "ldr s0, [x1]");
+    expectDisasm(be, 0xFD000020, "str d0, [x1]");
+    expectDisasm(be, 0xFD400020, "ldr d0, [x1]");
+    expectDisasm(be, 0xBD000420, "str s0, [x1, #4]");
+    expectDisasm(be, 0xFD400420, "ldr d0, [x1, #8]");
+    expectDisasm(be, 0xBC5FC020, "ldur s0, [x1, #-4]");
+    expectDisasm(be, 0xBC1FC420, "str s0, [x1], #-4");
+    expectDisasm(be, 0xFC408C20, "ldr d0, [x1, #8]!");
+    expectDisasm(be, 0xFD0003E0, "str d0, [sp]");
+    expectDisasm(be, 0x1C000020, "ldr s0, 0x1004");
+    expectDisasm(be, 0x5CFFFE01, "ldr d1, 0xfc0");
+    expectDisasm(be, 0xFC626820, "ldr d0, [x1, x2]");
+    expectDisasm(be, 0xBC224820, "str s0, [x1, w2, uxtw]");
+    expectDisasm(be, 0xBC62D820, "ldr s0, [x1, w2, sxtw #2]");
+    expectDisasm(be, 0x2C400440, "ldnp s0, s1, [x2]");
+    expectDisasm(be, 0x2DFE0440, "ldp s0, s1, [x2, #-16]!");
+    expectDisasm(be, 0x6C810440, "stp d0, d1, [x2], #16");
+    expectDisasm(be, 0x6D408440, "ldp d0, d1, [x2, #8]");
+
+    // ---- scalar FP data processing -------------------------------------------
+    expectDisasm(be, 0x9E660000, "fmov x0, d0");
+    expectDisasm(be, 0x9E670000, "fmov d0, x0");
+    expectDisasm(be, 0x1E260000, "fmov w0, s0");
+    expectDisasm(be, 0x1E270020, "fmov s0, w1");
+    expectDisasm(be, 0x1E204020, "fmov s0, s1");
+    expectDisasm(be, 0x1E604020, "fmov d0, d1");
+    expectDisasm(be, 0x1E2E1000, "fmov s0, #0x3f800000");
+    expectDisasm(be, 0x1E624020, "fcvt s0, d1");
+    expectDisasm(be, 0x1E22C020, "fcvt d0, s1");
+    expectDisasm(be, 0x1E20C020, "fabs s0, s1");
+    expectDisasm(be, 0x1E60C020, "fabs d0, d1");
+    expectDisasm(be, 0x1E21C020, "fsqrt s0, s1");
+    expectDisasm(be, 0x1E214020, "fneg s0, s1");
+    expectDisasm(be, 0x1E614020, "fneg d0, d1");
+    expectDisasm(be, 0x1E222820, "fadd s0, s1, s2");
+    expectDisasm(be, 0x1E220820, "fmul s0, s1, s2");
+    expectDisasm(be, 0x1E621820, "fdiv d0, d1, d2");
+    expectDisasm(be, 0x1E223820, "fsub s0, s1, s2");
+    expectDisasm(be, 0x1E224820, "fmax s0, s1, s2");
+    expectDisasm(be, 0x1E625820, "fmin d0, d1, d2");
+    expectDisasm(be, 0x1E222020, "fcmp s1, s2");
+    expectDisasm(be, 0x1E202028, "fcmp s1, #0.0");
+    expectDisasm(be, 0x1E622030, "fcmpe d1, d2");
+    expectDisasm(be, 0x1E220425, "fccmp s1, s2, #5, eq");
+    expectDisasm(be, 0x1E621435, "fccmpe d1, d2, #5, ne");
+    expectDisasm(be, 0x1E220C20, "fcsel s0, s1, s2, eq");
+    expectDisasm(be, 0x1E65BC83, "fcsel d3, d4, d5, lt");
+    expectDisasm(be, 0x1E220020, "scvtf s0, w1");
+    expectDisasm(be, 0x9E620020, "scvtf d0, x1");
+    expectDisasm(be, 0x1E230020, "ucvtf s0, w1");
+    expectDisasm(be, 0x1E380020, "fcvtzs w0, s1");
+    expectDisasm(be, 0x1E390020, "fcvtzu w0, s1");
+    expectDisasm(be, 0x1E200020, "fcvtns w0, s1");
+    expectDisasm(be, 0x9E700020, "fcvtms x0, d1");
+    expectDisasm(be, 0x1E240020, "fcvtas w0, s1");
+    expectDisasm(be, 0x9E650020, "fcvtau x0, d1");
+    expectDisasm(be, 0x9E380020, "fcvtzs x0, s1");
+
+    // ---- crc32 ---------------------------------------------------------------
+    expectDisasm(be, 0x1AC24020, "crc32b w0, w1, w2");
+    expectDisasm(be, 0x1AC24420, "crc32h w0, w1, w2");
+    expectDisasm(be, 0x1AC24820, "crc32w w0, w1, w2");
+    expectDisasm(be, 0x9AC24C20, "crc32x w0, w1, x2");
+    expectDisasm(be, 0x1AC25020, "crc32cb w0, w1, w2");
+    expectDisasm(be, 0x1AC25420, "crc32ch w0, w1, w2");
+    expectDisasm(be, 0x1AC25820, "crc32cw w0, w1, w2");
+    expectDisasm(be, 0x9AC25C20, "crc32cx w0, w1, x2");
+
+    // ---- long multiply --------------------------------------------------------
+    expectDisasm(be, 0x9B217C00, "smull x0, w0, w1");
+    expectDisasm(be, 0x9BA27C20, "umull x0, w1, w2");
+    expectDisasm(be, 0x9B210800, "smaddl x0, w0, w1, x2");
+    expectDisasm(be, 0x9BA51883, "umaddl x3, w4, w5, x6");
+    expectDisasm(be, 0x9B218800, "smsubl x0, w0, w1, x2");
+    expectDisasm(be, 0x9BA9A907, "umsubl x7, w8, w9, x10");
+    expectDisasm(be, 0x9B21FC00, "smnegl x0, w0, w1");
+    expectDisasm(be, 0x9BA7FCC5, "umnegl x5, w6, w7");
+
+    // ---- exclusive / ordered load-store ---------------------------------------
+    expectDisasm(be, 0x885F7C20, "ldxr w0, [x1]");
+    expectDisasm(be, 0x88017C60, "stxr w1, w0, [x3]");
+    expectDisasm(be, 0xC85FFC20, "ldaxr x0, [x1]");
+    expectDisasm(be, 0x8801FC60, "stlxr w1, w0, [x3]");
+    expectDisasm(be, 0x887F0860, "ldxp w0, w2, [x3]");
+    expectDisasm(be, 0x88210860, "stxp w1, w0, w2, [x3]");
+    expectDisasm(be, 0xC87F8860, "ldaxp x0, x2, [x3]");
+    expectDisasm(be, 0xC8218860, "stlxp w1, x0, x2, [x3]");
+    expectDisasm(be, 0xC8DFFC20, "ldar x0, [x1]");
+    expectDisasm(be, 0xC8DF7C20, "ldlar x0, [x1]");
+    expectDisasm(be, 0x889FFC20, "stlr w0, [x1]");
+    expectDisasm(be, 0x889F7C20, "stllr w0, [x1]");
+    expectDisasm(be, 0x085F7C20, "ldxrb w0, [x1]");
+
+    // ---- cas -------------------------------------------------------------------
+    expectDisasm(be, 0x88A07C61, "cas w0, w1, [x3]");
+    expectDisasm(be, 0xC8A07C61, "cas x0, x1, [x3]");
+    expectDisasm(be, 0x08A07C61, "casb w0, w1, [x3]");
+    expectDisasm(be, 0x48A07C61, "cash w0, w1, [x3]");
+    expectDisasm(be, 0x88A0FC61, "casl w0, w1, [x3]");
+    expectDisasm(be, 0x88E07C61, "casa w0, w1, [x3]");
+    expectDisasm(be, 0x88E0FC61, "casal w0, w1, [x3]");
+
+    // ---- LSE atomics -------------------------------------------------------------
+    expectDisasm(be, 0xB8290020, "ldadd w9, w0, [x1]");
+    expectDisasm(be, 0xB8A90020, "ldadda w9, w0, [x1]");
+    expectDisasm(be, 0xB8690020, "ldaddl w9, w0, [x1]");
+    expectDisasm(be, 0xB8E90020, "ldaddal w9, w0, [x1]");
+    expectDisasm(be, 0x38290020, "ldaddb w9, w0, [x1]");
+    expectDisasm(be, 0xB8298020, "swp w9, w0, [x1]");
+    expectDisasm(be, 0xF8298020, "swp x9, x0, [x1]");
+    expectDisasm(be, 0xF8294020, "ldsmax x9, x0, [x1]");
+
     // ---- unsupported / unallocated ------------------------------------------
-    expectDecodeFail(be, 0x1E602800);   // fadd d0, d0, d0 (FP/SIMD)
+    expectDecodeFail(be, 0x1E226800);   // fmaxnm s0, s0, s0 (no IR op)
+    expectDecodeFail(be, 0xADC00440);   // ldp q0, q1 (SIMD vector pair)
     expectDecodeFail(be, 0x00000000);   // udf/unallocated space
     expectDecodeFail(be, 0xFFFFFFFF);   // all-ones: unallocated
 
@@ -297,6 +413,109 @@ int main() {
             }
         }
         CHECK(sawN && sawZ && sawC && sawV);
+    }
+    {
+        // FP scalar load: assigns the v register (0x4000+n) with an
+        // FP-typed load (fpSize == access width).
+        DecodedInsn d = decWord(be, 0xBD400020);   // ldr s0, [x1]
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+        CHECK(l.stmts[0].value && l.stmts[0].value->fpSize == 4);
+    }
+    {
+        // FP scalar store: fpSize marks the FP-typed store.
+        DecodedInsn d = decWord(be, 0xFD000020);   // str d0, [x1]
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Store);
+        CHECK(l.stmts[0].fpSize == 8);
+    }
+    {
+        // fmov s0, w1 -> FMvWX unop into v0.
+        DecodedInsn d = decWord(be, 0x1E270020);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+        CHECK(l.stmts[0].value && l.stmts[0].value->kind == dc::Expr::Kind::Un &&
+              l.stmts[0].value->unOp == dc::UnOp::FMvWX);
+    }
+    {
+        // stxr: store + status=0 + opaque atomicity marker.
+        DecodedInsn d = decWord(be, 0x88017C60);   // stxr w1, w0, [x3]
+        LiftedInsn l = be.liftDecoded(d);
+        bool sawStore = false, sawStatus = false;
+        for (const auto& s : l.stmts) {
+            if (s.kind == StmtKind::Store) sawStore = true;
+            if (s.kind == StmtKind::Assign && s.dst == 2 &&
+                s.value && s.value->kind == dc::Expr::Kind::Imm &&
+                s.value->imm == 0) sawStatus = true;
+        }
+        CHECK(sawStore && sawStatus);
+        CHECK(hasSyscall(l, kScArmBase +
+            static_cast<uint32_t>(dc::arm64::Op::Exclusive) * 0x10000u));
+    }
+    {
+        // cas: Ws gets the loaded old value + opaque marker.
+        DecodedInsn d = decWord(be, 0x88A07C61);   // cas w0, w1, [x3]
+        LiftedInsn l = be.liftDecoded(d);
+        bool sawLoadAssign = false;
+        for (const auto& s : l.stmts) {
+            // cas w-size: old value is zext32(load) — accept any assign to Ws.
+            if (s.kind == StmtKind::Assign && s.dst == 1)
+                sawLoadAssign = true;
+        }
+        CHECK(sawLoadAssign);
+        CHECK(hasSyscall(l, kScArmBase +
+            static_cast<uint32_t>(dc::arm64::Op::Cas) * 0x10000u));
+    }
+    {
+        // ldadd: old value to w9, RMW store, opaque marker.
+        DecodedInsn d = decWord(be, 0xB8290020);   // ldadd w9, w0, [x1]
+        LiftedInsn l = be.liftDecoded(d);
+        bool sawAssign = false, sawStore = false;
+        for (const auto& s : l.stmts) {
+            if (s.kind == StmtKind::Assign && s.dst == 10) sawAssign = true;
+            if (s.kind == StmtKind::Store) sawStore = true;
+        }
+        CHECK(sawAssign && sawStore);
+        CHECK(hasSyscall(l, kScArmBase +
+            static_cast<uint32_t>(dc::arm64::Op::Atomic) * 0x10000u));
+    }
+    {
+        // smull: 64-bit product of sign-extended W operands into x0.
+        DecodedInsn d = decWord(be, 0x9B217C00);   // smull x0, w0, w1
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 1);
+    }
+    {
+        // crc32b: intrinsic with three args.
+        // crc32b w0, w1, w2 -> w0 = zext32(crc32(...)) — intrinsic is wrapped.
+        DecodedInsn d = decWord(be, 0x1AC24020);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 1);
+        const dc::Expr* v = l.stmts[0].value.get();
+        // zext32() = ZeroExt(Extract(e,0,32),64); peel both layers.
+        if (v && v->kind == dc::Expr::Kind::ZeroExt) v = v->lhs.get();
+        if (v && v->kind == dc::Expr::Kind::Extract) v = v->lhs.get();
+        CHECK(v && v->kind == dc::Expr::Kind::Intrinsic);
+    }
+    {
+        // fcmp writes all four NZCV flags.
+        DecodedInsn d = decWord(be, 0x1E222020);   // fcmp s1, s2
+        LiftedInsn l = be.liftDecoded(d);
+        int flagAssigns = 0;
+        for (const auto& s : l.stmts) {
+            if (s.kind == StmtKind::Assign && s.dst >= 0x600 && s.dst <= 0x603)
+                ++flagAssigns;
+        }
+        CHECK(flagAssigns == 4);
     }
 
     // ---- backendFor() self-registration --------------------------------------

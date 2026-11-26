@@ -48,6 +48,7 @@ namespace {
 enum IntrSel : uint32_t {
     kSelRbit = 0, kSelRev16 = 1, kSelRev32 = 2, kSelRev = 3,
     kSelClz = 4, kSelCls = 5, kSelRor = 6,
+    kSelA64Fabs = 7,   // scalar fabs (no FP bit-op in IR)
 };
 
 uint32_t sel(uint32_t sub, bool is64) { return (sub << 1) | (is64 ? 1u : 0u); }
@@ -486,7 +487,19 @@ LiftedInsn liftInsn(const Insn& in) {
                     Expr::makeBin(BinOp::Add, base(in.rn), imm(in.imm))));
             }
             const ExprPtr addrE = memAddr(in);
-            if (!prfm) {
+            if (in.isFp) {
+                // Scalar FP ldr/str s/d: fpSize marks the FP-typed access;
+                // destination/source is v register 0x4000+n (never xzr —
+                // field 31 is v31 here).
+                const uint32_t vreg = 0x4000u + in.rd;
+                if (in.isLoad) {
+                    out.stmts.push_back(Stmt::makeAssign(vreg,
+                        Expr::makeLoad(addrE, width, false, width)));
+                } else {
+                    out.stmts.push_back(Stmt::makeStore(
+                        addrE, Expr::makeReg(vreg), width, width));
+                }
+            } else if (!prfm) {
                 if (in.isLoad) {
                     // prfm handled above; loads:
                     ExprPtr v = Expr::makeLoad(addrE, width, in.signExt, 0);
@@ -523,7 +536,25 @@ LiftedInsn liftInsn(const Insn& in) {
             if (pm != PairMode::PostIndex && in.imm != 0)
                 addrE = Expr::makeBin(BinOp::Add, std::move(addrE), imm(in.imm));
             const uint32_t rt2id = in.rt2 == 31 ? 0u : in.rt2 + 1u;
-            if (in.isLoad) {
+            if (in.isFp) {
+                // FP pair: regs are v0..v31 (0x4000+n); field 31 = v31.
+                const uint32_t v1 = 0x4000u + in.rd;
+                const uint32_t v2 = 0x4000u + in.rt2;
+                if (in.isLoad) {
+                    ExprPtr a = Expr::makeLoad(addrE, width, false, width);
+                    ExprPtr b = Expr::makeLoad(
+                        Expr::makeBin(BinOp::Add, addrE, imm(width)),
+                        width, false, width);
+                    out.stmts.push_back(Stmt::makeAssign(v1, std::move(a)));
+                    out.stmts.push_back(Stmt::makeAssign(v2, std::move(b)));
+                } else {
+                    out.stmts.push_back(Stmt::makeStore(
+                        addrE, Expr::makeReg(v1), width, width));
+                    out.stmts.push_back(Stmt::makeStore(
+                        Expr::makeBin(BinOp::Add, addrE, imm(width)),
+                        Expr::makeReg(v2), width, width));
+                }
+            } else if (in.isLoad) {
                 ExprPtr v1 = Expr::makeLoad(addrE, width, in.signExt, 0);
                 ExprPtr a2 = Expr::makeBin(BinOp::Add, addrE, imm(width));
                 ExprPtr v2 = Expr::makeLoad(std::move(a2), width, in.signExt, 0);
@@ -687,6 +718,21 @@ LiftedInsn liftInsn(const Insn& in) {
             break;
         }
         case Op::DataProc2Src: {
+            if (in.aux >= 16) {
+                // CRC32 family (aux 16..23 = idx 0..7: b,h,w,x,cb,ch,cw,cx).
+                // acc = Wn (always 32-bit), data = Wm or Xm by variant.
+                // Result is a 32-bit Wd.
+                const uint32_t idx = in.aux - 16;
+                const ExprPtr acc = zext32(dreg(in.rn));
+                // idx 3 (crc32x) / 7 (crc32cx) take a 64-bit Xm operand.
+                const ExprPtr data = ((idx & 3) == 3)
+                    ? dreg(in.rm) : zext32(dreg(in.rm));
+                // Third arg packs the variant index for the emitter helper.
+                ExprPtr res = Expr::makeIntrinsic(kIntrinsicA64,
+                    {acc, data, imm((7u << 8) | idx)});
+                assign(in.rd, zext32(std::move(res)));
+                break;
+            }
             const ExprPtr a = opnd(in.rn), b = opnd(in.rm);
             ExprPtr res;
             switch (in.aux % 6) {
@@ -739,6 +785,346 @@ LiftedInsn liftInsn(const Insn& in) {
                     : Expr::makeBin(BinOp::Sub, opnd(in.rt2), std::move(prod));
             }
             assign(in.rd, wrap(std::move(res)));
+            break;
+        }
+        case Op::MulWide: {
+            // Long multiplies: 32x32 -> 64 into Xd (size==2, W sources);
+            // opc 0..7 = smull umull smaddl umaddl smsubl umsubl smnegl umnegl.
+            // Signedness alternates: even opc = signed.
+            const bool sgn = (in.opc & 1) == 0;
+            const ExprPtr a = sgn ? sext32(dreg(in.rn)) : zext32(dreg(in.rn));
+            const ExprPtr b = sgn ? sext32(dreg(in.rm)) : zext32(dreg(in.rm));
+            ExprPtr prod = Expr::makeBin(BinOp::Mul, a, b);
+            ExprPtr res;
+            const uint32_t k = in.opc & 7;
+            if (k <= 1) {
+                res = std::move(prod);
+            } else if (k <= 3) {
+                res = Expr::makeBin(BinOp::Add, std::move(prod), dreg(in.rt2));
+            } else if (k <= 5) {
+                res = Expr::makeBin(BinOp::Sub, dreg(in.rt2), std::move(prod));
+            } else {
+                res = Expr::makeUn(UnOp::Neg, std::move(prod));
+            }
+            assign(in.rd, std::move(res));   // is64: Xd, no wrap
+            break;
+        }
+
+        // ---- scalar FP --------------------------------------------------------
+        // v registers: id 0x4000+n, FP-valued (double in the emitter).
+        // Field 31 is v31 (never a zero register) in FP contexts.
+        case Op::FpMoveImm:
+            out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                Expr::makeFImm(in.imm, in.invert ? 8u : 4u)));
+            break;
+        case Op::FpArith: {
+            const bool isD = in.invert;
+            const ExprPtr a = Expr::makeReg(0x4000u + in.rn);
+            const ExprPtr b = Expr::makeReg(0x4000u + in.rm);
+            BinOp bop;
+            switch (in.opc & 7) {
+                case 0: bop = isD ? BinOp::FMulD : BinOp::FMulS; break;
+                case 1: bop = isD ? BinOp::FDivD : BinOp::FDivS; break;
+                case 2: bop = isD ? BinOp::FAddD : BinOp::FAddS; break;
+                case 3: bop = isD ? BinOp::FSubD : BinOp::FSubS; break;
+                case 4: bop = isD ? BinOp::FMaxD : BinOp::FMaxS; break;
+                default: bop = isD ? BinOp::FMinD : BinOp::FMinS; break;
+            }
+            out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                Expr::makeBin(bop, a, b)));
+            break;
+        }
+        case Op::FpUnary: {
+            const bool isD = in.invert;
+            const ExprPtr src = Expr::makeReg(0x4000u + in.rn);
+            ExprPtr res;
+            switch (in.opc) {
+                case 0:  // fmov s/d, s/d (register move)
+                    res = src;
+                    break;
+                case 1:  // fneg: (-0.0) - x — exact incl. zero signs; NaN
+                         // payload sign is implementation-defined.
+                    res = Expr::makeBin(isD ? BinOp::FSubD : BinOp::FSubS,
+                        Expr::makeFImm(isD ? (int64_t)0x8000000000000000ll
+                                         : (int64_t)0x80000000ll,
+                                       isD ? 8u : 4u),
+                        src);
+                    break;
+                case 2:  // fabs: no FP bit-op in IR -> intrinsic.
+                    res = Expr::makeIntrinsic(kIntrinsicA64,
+                        {src, imm(sel(kSelA64Fabs, isD))});
+                    break;
+                case 3:  // fsqrt
+                    res = Expr::makeUn(isD ? UnOp::FSqrtD : UnOp::FSqrtS, src);
+                    break;
+                case 4:  // fcvt s <- d
+                    res = Expr::makeUn(UnOp::FCvtSD, src);
+                    break;
+                default: // case 5: fcvt d <- s
+                    res = Expr::makeUn(UnOp::FCvtDS, src);
+                    break;
+            }
+            out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd, std::move(res)));
+            break;
+        }
+        case Op::FpCmp:
+        case Op::FpCondCmp: {
+            // fcmp/fcmpe and fccmp/fccmpe write NZCV. For fccmp the flags
+            // are selected by the condition (else branch = nzcv immediate).
+            const bool isD = in.invert;
+            BinOp lt = isD ? BinOp::FLtD : BinOp::FLtS;
+            BinOp eq = isD ? BinOp::FEqD : BinOp::FEqS;
+            const ExprPtr a = Expr::makeReg(0x4000u + in.rn);
+            ExprPtr b;
+            if (in.op == Op::FpCmp && in.isImm) {
+                b = Expr::makeFImm(0, isD ? 8u : 4u);   // +0.0
+            } else {
+                b = Expr::makeReg(0x4000u + in.rm);
+            }
+            // lt/gt/eq are int 0/1; unordered (NaN) = !(lt|gt|eq).
+            const ExprPtr l = Expr::makeBin(lt, a, b);
+            const ExprPtr g = Expr::makeBin(lt, b, a);
+            const ExprPtr e = Expr::makeBin(eq, a, b);
+            const ExprPtr any = Expr::makeBin(BinOp::Or,
+                Expr::makeBin(BinOp::Or, l, g), e);
+            const ExprPtr unord = Expr::makeBin(BinOp::Xor, any, one());
+            ExprPtr fN = l, fZ = e;
+            // fcmp C = "not less-than" (a>=b incl. equal) or unordered.
+            ExprPtr fC = Expr::makeBin(BinOp::Or,
+                Expr::makeBin(BinOp::Or, g, e), unord);
+            ExprPtr fV = unord;
+            if (in.op == Op::FpCondCmp) {
+                // fccmp: cond ? fcmp-flags : nzcv imm (N=3 Z=2 C=1 V=0).
+                const ExprPtr cnd = condExpr(in.cond);
+                const int64_t nz = in.imm;
+                const auto pick = [&](int bit, ExprPtr computed) {
+                    return Expr::makeSelect(cnd, std::move(computed),
+                                            imm((nz >> bit) & 1));
+                };
+                fN = pick(3, std::move(fN));
+                fZ = pick(2, std::move(fZ));
+                fC = pick(1, std::move(fC));
+                fV = pick(0, std::move(fV));
+            }
+            out.stmts.push_back(Stmt::makeAssign(kFlagN, std::move(fN)));
+            out.stmts.push_back(Stmt::makeAssign(kFlagZ, std::move(fZ)));
+            out.stmts.push_back(Stmt::makeAssign(kFlagC, std::move(fC)));
+            out.stmts.push_back(Stmt::makeAssign(kFlagV, std::move(fV)));
+            break;
+        }
+        case Op::FpCondSel:
+            out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                Expr::makeSelect(condExpr(in.cond),
+                    Expr::makeReg(0x4000u + in.rn),
+                    Expr::makeReg(0x4000u + in.rm))));
+            break;
+        case Op::FpCvt: {
+            const bool isD = in.invert;         // FP type: 0=S 1=D
+            const bool sf = in.is64;            // int side width
+            const uint32_t opc = in.opc;
+            const uint32_t rmode = in.aux;
+            if (opc == 6 || opc == 7) {
+                // fmov general (bit move): only equal widths decoded —
+                // sf==0: W<->S, sf==1: X<->D.
+                if (!sf) {
+                    if (opc == 7) {   // fmov s, w  (GP -> FP)
+                        out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                            Expr::makeUn(UnOp::FMvWX, zext32(dreg(in.rn)))));
+                    } else {          // fmov w, s  (FP -> GP)
+                        assign(in.rd, zext32(Expr::makeUn(UnOp::FMvXW,
+                            Expr::makeReg(0x4000u + in.rn))));
+                    }
+                } else {
+                    // 64-bit bit move via intrinsic (no IR node).
+                    const ExprPtr src = (opc == 7)
+                        ? dreg(in.rn) : Expr::makeReg(0x4000u + in.rn);
+                    // detail: kind=1 (mov64), bit9 toFp = (opc==7)
+                    const uint32_t detail = (1u << 8) | ((opc == 7 ? 1u : 0u) << 9);
+                    ExprPtr v = Expr::makeIntrinsic(kIntrinsicA64,
+                        {src, imm(detail)});
+                    if (opc == 7)
+                        out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd, v));
+                    else
+                        assign(in.rd, std::move(v));
+                }
+                break;
+            }
+            // Numeric conversions. Try the dedicated UnOps first; anything
+            // involving 64-bit ints, non-trunc rounding, or D<->int64 goes
+            // through the kIntrinsicA64 packed-detail helper.
+            const bool toFp = (opc == 2 || opc == 3);   // scvtf/ucvtf
+            const bool uns = (opc == 1 || opc == 3 || opc == 5);
+            // rounding: opc 0/1 -> rmode field; opc 2/3 -> nearest(0);
+            // opc 4/5 -> away(4).
+            const uint32_t rm = (opc <= 1) ? rmode : (opc <= 3 ? 0u : 4u);
+            ExprPtr res;
+            bool done = false;
+            if (toFp) {
+                // int -> FP. UnOps cover 32-bit int sources:
+                //   S dest: FCvtSW/SWU;  D dest: FCvtDW/DWVU (w->d).
+                if (!sf) {
+                    if (!isD) {
+                        res = Expr::makeUn(uns ? UnOp::FCvtSWU : UnOp::FCvtSW,
+                                           zext32(dreg(in.rn)));
+                    } else {
+                        res = Expr::makeUn(uns ? UnOp::FCvtDWU : UnOp::FCvtDW,
+                                           zext32(dreg(in.rn)));
+                    }
+                    done = true;
+                }
+            } else {
+                // FP -> int. UnOps cover 32-bit int dests at fcvtz only:
+                //   S src: FCvtWS/WUS;  D src: FCvtWD/WUD.
+                if (rm == 3 && !sf) {
+                    if (!isD) {
+                        res = Expr::makeUn(uns ? UnOp::FCvtWUS : UnOp::FCvtWS,
+                            Expr::makeReg(0x4000u + in.rn));
+                    } else {
+                        res = Expr::makeUn(uns ? UnOp::FCvtWUD : UnOp::FCvtWD,
+                            Expr::makeReg(0x4000u + in.rn));
+                    }
+                    done = true;
+                }
+            }
+            if (done) {
+                if (toFp) {
+                    out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                                                          std::move(res)));
+                } else {
+                    assign(in.rd, zext32(std::move(res)));
+                }
+            } else {
+                // Intrinsic fallback: detail packs the conversion spec.
+                //   [0] intIs64  [1] toFp  [2] uns  [3:5] rmode
+                //   [6:7] fpw(0=S,1=D)  [8] kind(0=cvt)  [9] movToFp
+                const uint32_t detail =
+                    (sf ? 1u : 0u) | (toFp ? 2u : 0u) | (uns ? 4u : 0u) |
+                    ((rm & 7u) << 3) | ((isD ? 1u : 0u) << 6);
+                const ExprPtr src = toFp
+                    ? opnd(in.rn) : Expr::makeReg(0x4000u + in.rn);
+                ExprPtr v = Expr::makeIntrinsic(kIntrinsicA64,
+                                                {src, imm(detail)});
+                if (toFp) {
+                    out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd, v));
+                } else {
+                    assign(in.rd, sf ? std::move(v) : zext32(std::move(v)));
+                }
+            }
+            break;
+        }
+
+        // ---- exclusive / atomic load-store ------------------------------------
+        case Op::Exclusive: {
+            const uint32_t width = accessWidth(in.size);
+            const ExprPtr addrE = base(in.rn);   // [xn] only — no offset
+            const bool is64v = (in.size == 3);
+            // Opaque marker: reservation/exclusivity is a side effect the IR
+            // cannot express; also prevents load/store forwarding across it.
+            const auto marker = [&] {
+                out.stmts.push_back(Stmt::makeSyscall(sysScNum(in)));
+            };
+            if (in.isLoad) {
+                auto ldst = [&](uint32_t rt, const ExprPtr& a) {
+                    ExprPtr v = Expr::makeLoad(a, width, false, 0);
+                    if (!is64v) v = zext32(std::move(v));
+                    if (rt != 31)
+                        out.stmts.push_back(Stmt::makeAssign(rt + 1, std::move(v)));
+                };
+                ldst(in.rd, addrE);
+                if (in.isPair) {
+                    ExprPtr a2 = Expr::makeBin(BinOp::Add, addrE, imm(width));
+                    ldst(in.rt2, a2);
+                }
+            } else {
+                auto st = [&](uint32_t rt, const ExprPtr& a) {
+                    ExprPtr v = is64v ? dreg(rt) : zext32(dreg(rt));
+                    out.stmts.push_back(Stmt::makeStore(a, std::move(v),
+                                                      width, 0));
+                };
+                st(in.rd, addrE);
+                if (in.isPair) {
+                    ExprPtr a2 = Expr::makeBin(BinOp::Add, addrE, imm(width));
+                    st(in.rt2, a2);
+                }
+                // Status register Rs (rm field): model success (0). Field 31
+                // = XZR/WZR -> dropped by assign().
+                assign(in.rm, imm(0));
+            }
+            marker();
+            break;
+        }
+        case Op::Cas: {
+            // cas/casl/casa/casal: Ws gets the old value; the conditional
+            // store is atomic — modeled by the load + opaque marker only.
+            const uint32_t width = accessWidth(in.size);
+            const bool is64v = (in.size == 3);
+            const ExprPtr addrE = base(in.rn);
+            ExprPtr old = Expr::makeLoad(addrE, width, false, 0);
+            if (!is64v) old = zext32(std::move(old));
+            assign(in.rm, std::move(old));   // Ws: compare + old-value dest
+            out.stmts.push_back(Stmt::makeSyscall(sysScNum(in)));
+            break;
+        }
+        case Op::Atomic: {
+            // LSE read-modify-write: Rs <- old, [Rn] <- f(old, Rt).
+            const uint32_t width = accessWidth(in.size);   // bytes
+            const uint32_t ebits = width * 8;
+            const bool is64v = (in.size == 3);
+            const ExprPtr addrE = base(in.rn);
+            ExprPtr old = Expr::makeLoad(addrE, width, false, 0);
+            // Operand Rt (rt2 field): W for size<3, X for size==3.
+            ExprPtr oper = is64v ? dreg(in.rt2) : zext32(dreg(in.rt2));
+            // Mask operands to the access width for sub-word forms.
+            const bool subw = (width < 8);
+            const uint64_t mask = subw ? ((uint64_t{1} << ebits) - 1) : ~uint64_t{0};
+            ExprPtr oldM = subw
+                ? Expr::makeBin(BinOp::And, old, imm(static_cast<int64_t>(mask)))
+                : old;
+            ExprPtr opM = subw
+                ? Expr::makeBin(BinOp::And, oper, imm(static_cast<int64_t>(mask)))
+                : oper;
+            // Signed-compare operands sign-extended to 64.
+            const auto toSigned = [&](const ExprPtr& e) -> ExprPtr {
+                if (width == 8) return e;
+                return Expr::makeSignExt(Expr::makeExtract(e, 0, ebits), 64);
+            };
+            ExprPtr nw;
+            switch (in.opc & 15) {
+                case 0:  // ldadd
+                    nw = Expr::makeBin(BinOp::Add, oldM, opM); break;
+                case 1:  // ldclr
+                    nw = Expr::makeBin(BinOp::And, oldM,
+                        Expr::makeUn(UnOp::BitNot, opM)); break;
+                case 2:  // ldeor
+                    nw = Expr::makeBin(BinOp::Xor, oldM, opM); break;
+                case 3:  // ldset / swp store the operand
+                case 8:
+                    nw = opM; break;
+                case 4:  // ldsmax
+                    nw = Expr::makeSelect(
+                        Expr::makeBin(BinOp::Gt,
+                            toSigned(opM), toSigned(oldM)), opM, oldM); break;
+                case 5:  // ldsmin
+                    nw = Expr::makeSelect(
+                        Expr::makeBin(BinOp::Lt,
+                            toSigned(opM), toSigned(oldM)), opM, oldM); break;
+                case 6:  // ldumax
+                    nw = Expr::makeSelect(
+                        Expr::makeBin(BinOp::GtU, opM, oldM), opM, oldM); break;
+                default: // case 7: ldumin
+                    nw = Expr::makeSelect(
+                        Expr::makeBin(BinOp::LtU, opM, oldM), opM, oldM); break;
+            }
+            if (subw)
+                nw = Expr::makeBin(BinOp::And, std::move(nw),
+                                   imm(static_cast<int64_t>(mask)));
+            // Rs (rd field) receives the old value.
+            ExprPtr oldOut = old;
+            if (!is64v) oldOut = zext32(std::move(oldOut));
+            assign(in.rd, std::move(oldOut));
+            out.stmts.push_back(Stmt::makeStore(addrE, std::move(nw), width, 0));
+            // Ordering (A/R bits) + atomicity: opaque marker.
+            out.stmts.push_back(Stmt::makeSyscall(sysScNum(in)));
             break;
         }
 

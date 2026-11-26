@@ -87,6 +87,8 @@ Result<void> decodeDpImm(Addr pc, uint32_t word, Insn& out);
 Result<void> decodeBranchSystem(Addr pc, uint32_t word, Insn& out);
 Result<void> decodeLoadStore(Addr pc, uint32_t word, Insn& out);
 Result<void> decodeDpReg(Addr pc, uint32_t word, Insn& out);
+Result<void> decodeFpLoadStore(Addr pc, uint32_t word, Insn& out);
+Result<void> decodeFpDataProc(Addr pc, uint32_t word, Insn& out);
 
 // ---------------------------------------------------------------------------
 // DecodeBitMasks (ARM ARM): expands the logical-immediate N:imms:immr
@@ -144,12 +146,13 @@ Result<void> decodeInsn(Addr pc, uint32_t word, Insn& out) {
     if (bits(word, 28, 26) == 0b100) return decodeDpImm(pc, word, out);
     if (bits(word, 28, 26) == 0b101) return decodeBranchSystem(pc, word, out);
     if (bit(word, 27) && !bit(word, 25)) {
-        if (bit(word, 26)) return failFp(pc);   // SIMD load/store slot
+        if (bit(word, 26)) return decodeFpLoadStore(pc, word, out);
         return decodeLoadStore(pc, word, out);
     }
     if (bit(word, 27) && !bit(word, 26) && bit(word, 25))
         return decodeDpReg(pc, word, out);
-    if (bit(word, 27) && bit(word, 26) && bit(word, 25)) return failFp(pc);
+    if (bit(word, 27) && bit(word, 26) && bit(word, 25))
+        return decodeFpDataProc(pc, word, out);
     // bit28 == 0 non-load/register space: SME/SVE/reserved.
     return unalloc(pc, word, "SME/SVE/reserved");
 }
@@ -381,7 +384,7 @@ Result<void> decodeLoadStore(Addr pc, uint32_t word, Insn& out) {
     const uint32_t b29_24 = bits(word, 29, 24);
 
     // Load/store pair: bits[29:25] == 10100.
-    if (bits(word, 29, 25) == 0b10100) {
+    if (bits(word, 29, 25) == 0b10100) {   // scalar integer pair (bit26==0)
         const uint32_t opc = bits(word, 31, 30);
         const uint32_t mode = bits(word, 24, 23);
         const bool L = bit(word, 22) != 0;
@@ -442,6 +445,58 @@ Result<void> decodeLoadStore(Addr pc, uint32_t word, Insn& out) {
         }
     };
 
+    // Load/store exclusive + CAS: bits[29:24] == 001000.
+    //   opc3 = bits[23:21]: 0=stxr 1=stxp 2=ldxr 3=ldxp 4=stlr/stllr
+    //   5=cas 6=ldar/ldlar 7=casa/casal; bit15 = ordering (o0).
+    if (b29_24 == 0b001000) {
+        const uint32_t opc3 = bits(word, 23, 21);
+        const uint32_t o0 = bit(word, 15);
+        const uint32_t rs = bits(word, 20, 16);    // status (store) / Ws (cas)
+        const uint32_t rt2x = bits(word, 14, 10);  // pair reg2 / must be 31
+        if (opc3 == 5 || opc3 == 7) {
+            // CAS family: Ws (compare+dest) = bits[20:16], Wt (new) = Rt.
+            if (rt2x != 31) return unalloc(pc, word, "cas");
+            out.op = Op::Cas;
+            out.size = static_cast<uint8_t>(size);
+            // aux: 0=cas 1=casl 2=casa 3=casal
+            out.aux = static_cast<uint8_t>((opc3 == 7 ? 2 : 0) + (o0 ? 1 : 0));
+            out.rm = rs;          // Ws: compare operand + old-value dest
+            out.rd = rt;          // Wt: new value
+            out.rn = rn;
+            return Result<void>::success();
+        }
+        uint8_t kind;
+        bool isLoad, isPair;
+        switch (opc3) {
+            case 0: kind = o0 ? 1 : 0; isLoad = false; isPair = false; break;  // stxr/stlxr
+            case 1: kind = o0 ? 9 : 8; isLoad = false; isPair = true;  break;  // stxp/stlxp
+            case 2: kind = o0 ? 5 : 4; isLoad = true;  isPair = false; break;  // ldxr/ldaxr
+            case 3: kind = o0 ? 11 : 10; isLoad = true; isPair = true; break;  // ldxp/ldaxp
+            case 4: kind = o0 ? 3 : 2; isLoad = false; isPair = false; break;  // stlr/stllr
+            case 6: kind = o0 ? 7 : 6; isLoad = true;  isPair = false; break;  // ldar/ldlar
+            default: return unalloc(pc, word, "exclusive");
+        }
+        // Single-register forms require the Rt2 field == 11111; loads
+        // additionally require the unused Rs field == 11111. Pair forms
+        // only exist for 32/64-bit (size >= 2).
+        if (!isPair && rt2x != 31) return unalloc(pc, word, "exclusive");
+        if (isPair && size < 2) return unalloc(pc, word, "exclusive pair");
+        if (isLoad && rs != 31) return unalloc(pc, word, "exclusive");
+        // stllr/stlr have no status register — Rs field must be 11111.
+        if ((kind == 2 || kind == 3) && rs != 31)
+            return unalloc(pc, word, "exclusive");
+        out.op = Op::Exclusive;
+        out.size = static_cast<uint8_t>(size);
+        out.aux = kind;
+        out.isLoad = isLoad;
+        out.isPair = isPair;
+        out.rd = rt;
+        out.rn = rn;
+        out.rm = rs;       // status reg (stores) — 31 for loads
+        out.rt2 = rt2x;    // second pair register
+        return Result<void>::success();
+    }
+
     if (b29_24 == 0b111001) {
         // Unsigned scaled immediate: imm12 << size.
         auto r = scalarOpc();
@@ -469,10 +524,26 @@ Result<void> decodeLoadStore(Addr pc, uint32_t word, Insn& out) {
             out.mode = kUnscaledModes[m];
             return Result<void>::success();
         }
-        // bit21 == 1: register offset vs atomic/exclusive space.
-        if (bits(word, 11, 10) != 0b10)
+        // bit21 == 1: register offset vs LSE atomic space.
+        if (bits(word, 11, 10) != 0b10) {
+            // LSE atomic RMW: opc = bits[15:12] (0..8 valid), bits[11:10]==00.
+            if (bits(word, 11, 10) == 0b00) {
+                const uint32_t aopc = bits(word, 15, 12);
+                if (aopc <= 8) {
+                    out.op = Op::Atomic;
+                    out.size = static_cast<uint8_t>(size);
+                    out.opc = static_cast<uint8_t>(aopc);  // 0..8 sub-op
+                    out.aux = static_cast<uint8_t>(
+                        (bit(word, 23) << 1) | bit(word, 22));  // A|R order
+                    out.rd = bits(word, 20, 16);   // Rs: old-value dest
+                    out.rt2 = rt;                  // Rt: operand value
+                    out.rn = rn;
+                    return Result<void>::success();
+                }
+            }
             return Result<void>::failure(
                 "atomic/exclusive load-store not supported at " + hex(pc));
+        }
         const uint32_t option = bits(word, 15, 13);
         const bool S = bit(word, 12) != 0;
         // 64-bit data allows options {2,3,6,7} (uxtw/lsl/sxtw/sxtx);
@@ -597,7 +668,24 @@ Result<void> decodeDpReg(Addr pc, uint32_t word, Insn& out) {
             }
             case 0b110: {  // 2-src (opc==00) vs 1-src (opc==10)
                 if (opc == 0b00) {
-                    switch (bits(word, 15, 10)) {
+                    const uint32_t f1510 = bits(word, 15, 10);
+                    // CRC32 family: bits[15:10] = 010000|sz<<2|isC<<1 ... the
+                    // six-bit field encodes {poly, width, sf-check}; values
+                    // 16..23 verified against capstone: idx 0..7 =
+                    // b,h,w,x,cb,ch,cw,cx.
+                    if (f1510 >= 16 && f1510 <= 23) {
+                        const uint32_t idx = f1510 - 16;
+                        // idx 0..7 = b,h,w,x,cb,ch,cw,cx; the X-source forms
+                        // are idx 3 (crc32x) and 7 (crc32cx) -> (idx&3)==3.
+                        const bool xsrc = ((idx & 3) == 3);
+                        // sf must match the operand width: W-source forms
+                        // have sf==0, X-source forms sf==1.
+                        if (sf != xsrc) return unalloc(pc, word, "crc32");
+                        out.op = Op::DataProc2Src;
+                        out.aux = static_cast<uint8_t>(f1510);
+                        return Result<void>::success();
+                    }
+                    switch (f1510) {
                         case 2:  out.op = Op::DataProc2Src; out.aux = 0; break;  // udiv
                         case 3:  out.op = Op::DataProc2Src; out.aux = 1; break;  // sdiv
                         case 8:  out.op = Op::DataProc2Src; out.aux = 2; break;  // lsl
@@ -628,17 +716,272 @@ Result<void> decodeDpReg(Addr pc, uint32_t word, Insn& out) {
     }
 
     if (b28_24 == 0b11011) {
-        // Multiply family: sf 0 0 11011 000 o0 Ra Rm Rn Rd (mul/madd/msub/mneg
-        // only; long multiplies and friends rejected).
-        if (opc != 0 || bits(word, 23, 21) != 0)
-            return unalloc(pc, word, "multiply");
-        out.op = Op::MulDiv;
-        out.opc = static_cast<uint8_t>(bit(word, 15));  // 0=madd/mul 1=msub/mneg
-        out.rt2 = bits(word, 14, 10);                    // Ra addend (31 = mul/mneg)
-        return Result<void>::success();
+        // Multiply family: sf 0 0 11011 000 o0 Ra Rm Rn Rd (mul/madd/msub/mneg)
+        // plus long multiplies smull/umull/smaddl/umaddl/smsubl/umsubl/
+        // smnegl/umnegl. smulh/umulh stay rejected (no 64x64->hi BinOp).
+        const uint32_t b2321 = bits(word, 23, 21);
+        if (opc != 0) return unalloc(pc, word, "multiply");
+        if (b2321 == 0) {
+            out.op = Op::MulDiv;
+            out.opc = static_cast<uint8_t>(bit(word, 15));  // 0=madd/mul 1=msub/mneg
+            out.rt2 = bits(word, 14, 10);                    // Ra addend (31 = mul/mneg)
+            return Result<void>::success();
+        }
+        // Long multiply: bits[23:21] = U:01 (001=smull-family, 101=umull),
+        // sf must be 1 (X dest, W sources).
+        if ((b2321 == 0b001 || b2321 == 0b101) && sf && bit(word, 22) == 0 &&
+            bit(word, 21) == 1) {
+            const uint32_t sub = bit(word, 15);
+            const uint32_t ra = bits(word, 14, 10);
+            // opc table: 0=smull 1=umull 2=smaddl 3=umaddl
+            //            4=smsubl 5=umsubl 6=smnegl 7=umnegl
+            uint32_t kind;
+            const bool neg = (sub != 0);
+            const bool acc = (ra != 31);
+            const bool uns = (b2321 == 0b101);
+            if (!neg && !acc) kind = uns ? 1 : 0;
+            else if (!neg && acc) kind = uns ? 3 : 2;
+            else if (neg && acc) kind = uns ? 5 : 4;
+            else kind = uns ? 7 : 6;
+            out.op = Op::MulWide;
+            out.is64 = true;                 // Xd destination
+            out.size = 2;                    // 32-bit (W) source operands
+            out.opc = static_cast<uint8_t>(kind);
+            out.rt2 = ra;                    // Ra addend (31 for neg forms)
+            return Result<void>::success();
+        }
+        return unalloc(pc, word, "multiply");
     }
 
     return unalloc(pc, word, "data-processing register");
+}
+
+// ---- SIMD&FP load/store (scalar S/D only; Q/H rejected) ---------------------
+// Reached with bit27=1, bit26=1, bit25=0. Two sub-spaces:
+//   pairs:  bits[29:25]==10110, opc=bits[31:30] (0=S,1=D,2=Q)
+//   scalar: size=bits[31:30], opc=bits[23:22] (S/D: 0/1, Q: 2/3)
+Result<void> decodeFpLoadStore(Addr pc, uint32_t word, Insn& out) {
+    out.isFp = true;
+    if (bits(word, 29, 25) == 0b10110) {
+        // FP load/store pair. opc: 0=S(4B) 1=D(8B) 2=Q(16B, rejected).
+        const uint32_t opc = bits(word, 31, 30);
+        if (opc == 2) return failFp(pc);
+        const uint32_t mode = bits(word, 24, 23);
+        const bool L = bit(word, 22) != 0;
+        const int32_t imm7 = sext(bits(word, 21, 15), 7);
+        const uint32_t width = (opc == 0) ? 4 : 8;
+        out.isPair = true;
+        out.op = Op::LoadStorePair;
+        out.mode = static_cast<uint8_t>(mode);
+        out.isLoad = L;
+        out.size = static_cast<uint8_t>(opc == 0 ? 2 : 3);  // log2 bytes
+        out.imm = static_cast<int64_t>(imm7) * width;
+        out.rd = bits(word, 4, 0);
+        out.rt2 = bits(word, 14, 10);
+        out.rn = bits(word, 9, 5);
+        return Result<void>::success();
+    }
+
+    // Literal load: bits[29:24]==011100, opc=bits[31:30] (0=S,1=D,2=Q),
+    // imm19 signed *4, Rt=bits[4:0]. Checked before the scalar path — the
+    // opc field lives in different bits here.
+    if (bits(word, 29, 24) == 0b011100) {
+        const uint32_t loc = bits(word, 31, 30);
+        if (loc == 2) return failFp(pc);          // Q literal: SIMD
+        if (loc == 3) return unalloc(pc, word, "FP literal");
+        out.op = Op::LoadStore;
+        out.isLoad = true;
+        out.isFp = true;
+        out.size = static_cast<uint8_t>(loc == 0 ? 2 : 3);  // log2 bytes
+        out.imm = static_cast<int64_t>(sext(bits(word, 23, 5), 19) << 2);
+        out.mode = static_cast<uint8_t>(AddrMode::Literal);
+        out.rd = bits(word, 4, 0);
+        return Result<void>::success();
+    }
+
+    // Scalar FP load/store.
+    const uint32_t sz = bits(word, 31, 30);
+    const uint32_t opc = bits(word, 23, 22);
+    // Valid combos: sz!=0 -> opc 0(store)/1(load); sz==0 (Q) -> opc 2/3.
+    if (sz == 0) {
+        if (opc < 2) return unalloc(pc, word, "FP load/store");
+    } else if (opc > 1) {
+        return unalloc(pc, word, "FP load/store");
+    }
+    const bool isLoad = (opc & 1) != 0;
+    // bytes log2: sz1->1(h) 2->2(s) 3->3(d); sz0->4(q). Only S/D lifted.
+    const uint32_t log2bytes = (sz == 0) ? 4 : sz;
+    if (log2bytes != 2 && log2bytes != 3) return failFp(pc);  // h/q rejected
+    out.op = Op::LoadStore;
+    out.isLoad = isLoad;
+    out.size = static_cast<uint8_t>(log2bytes);
+    out.rd = bits(word, 4, 0);
+    out.rn = bits(word, 9, 5);
+    const uint32_t b29_24 = bits(word, 29, 24);
+
+    if (b29_24 == 0b111101) {
+        // Unsigned scaled immediate: imm12 << log2bytes.
+        out.imm = static_cast<int64_t>(bits(word, 21, 10)) << log2bytes;
+        out.mode = static_cast<uint8_t>(AddrMode::UImm);
+        return Result<void>::success();
+    }
+    if (b29_24 == 0b111100) {
+        if (bit(word, 21) == 0) {
+            // Unscaled / post / pre index (modes 00/01/11); 10 unallocated.
+            const uint32_t m = bits(word, 11, 10);
+            if (m == 0b10) return unalloc(pc, word, "FP load/store");
+            static const uint8_t kModes[4] = {
+                static_cast<uint8_t>(AddrMode::Unscaled),
+                static_cast<uint8_t>(AddrMode::PostIndex),
+                0,
+                static_cast<uint8_t>(AddrMode::PreIndex),
+            };
+            out.mode = kModes[m];
+            out.imm = sext(bits(word, 20, 12), 9);
+            return Result<void>::success();
+        }
+        // Register offset: requires bits[11:10]==10, option/S in bits[15:10].
+        if (bits(word, 11, 10) != 0b10) return unalloc(pc, word, "FP load/store");
+        const uint32_t option = bits(word, 15, 13);
+        const bool S = bit(word, 12) != 0;
+        out.mode = static_cast<uint8_t>(AddrMode::RegOff);
+        out.rm = bits(word, 20, 16);
+        out.extType = static_cast<uint8_t>(option);
+        // FP register-offset only permits extend options 2,3,6,7
+        // (uxtw/sxtw/uxtx/sxtx); S scales by the access size.
+        if (!(option == 2 || option == 3 || option == 6 || option == 7))
+            return unalloc(pc, word, "FP register offset");
+        out.extAmt = static_cast<uint8_t>(S ? log2bytes : 0);
+        out.aux = S ? 1 : 0;
+        return Result<void>::success();
+    }
+    if (b29_24 == 0b011100) {
+        // Literal: opc determined the width via sz; imm19 signed *4.
+        out.imm = static_cast<int64_t>(sext(bits(word, 23, 5), 19) << 2);
+        out.mode = static_cast<uint8_t>(AddrMode::Literal);
+        return Result<void>::success();
+    }
+    return unalloc(pc, word, "FP load/store");
+}
+
+// ---- Scalar floating-point data processing ----------------------------------
+// Reached with bit27=1, bit26=1, bit25=1. Only the scalar
+// `M 0 S 11110 ftype 1 ...` space with ftype in {0=S,1=D} is lifted;
+// everything else stays rejected (packed SIMD, half-precision, bfloat).
+Result<void> decodeFpDataProc(Addr pc, uint32_t word, Insn& out) {
+    out.isFp = true;
+    if (bits(word, 28, 24) != 0b11110 || bit(word, 30) || !bit(word, 21))
+        return failFp(pc);
+    const uint32_t ftype = bits(word, 23, 22);
+    if (ftype > 1) return failFp(pc);   // 2/3 = half/reserved
+    out.invert = (ftype == 1);          // 0=S, 1=D
+    const bool sf = bit(word, 31) != 0;
+    const uint32_t op2 = bits(word, 15, 12);
+    const uint32_t low2 = bits(word, 11, 10);
+    out.rd = bits(word, 4, 0);
+    out.rn = bits(word, 9, 5);
+    out.rm = bits(word, 20, 16);
+
+    switch (low2) {
+        case 0: {
+            if (op2 == 0) {
+                // Conversions + fmov (general): opc=bits[18:16],
+                // rmode=bits[20:19]. ftype: 0=S 1=D; sf = int width.
+                const uint32_t opc = bits(word, 18, 16);
+                const uint32_t rmode = bits(word, 20, 19);
+                if (bit(word, 29)) return failFp(pc);
+                if (opc >= 2 && rmode != 0) return unalloc(pc, word, "fp cvt");
+                if (opc == 6 || opc == 7) {
+                    // fmov general: only equal-width pairs exist —
+                    // sf==0,ftype==0 (W<->S) or sf==1,ftype==1 (X<->D).
+                    if (sf != (ftype == 1)) return failFp(pc);
+                }
+                // Numeric conversions (opc 0..5): sf (int width) and ftype
+                // (FP width) are independent — all four combos are valid.
+                out.op = Op::FpCvt;
+                out.is64 = sf;
+                out.opc = static_cast<uint8_t>(opc);
+                out.aux = static_cast<uint8_t>(rmode);
+                return Result<void>::success();
+            }
+            if (op2 == 1) {
+                // fmov s/d, #imm8 — expanded at decode into out.imm bits.
+                if (sf || bits(word, 9, 5) != 0) return failFp(pc);
+                const uint32_t imm8 = bits(word, 20, 13);
+                const uint32_t sign = (imm8 >> 7) & 1;
+                const uint32_t e = (imm8 >> 4) & 7;
+                const uint32_t frac = imm8 & 0xf;
+                uint64_t bits64;
+                if (ftype == 0) {          // single: VFPExpandImm 32
+                    const uint32_t m = sign ? 0x80000000u : 0u;
+                    bits64 = m | (124u + ((e + 4) & 7)) << 23 | frac << 19;
+                } else {                   // double: exponent bias 1020
+                    bits64 = static_cast<uint64_t>(sign) << 63 |
+                             static_cast<uint64_t>(1020u + ((e + 4) & 7)) << 52 |
+                             static_cast<uint64_t>(frac) << 48;
+                }
+                out.op = Op::FpMoveImm;
+                out.imm = static_cast<int64_t>(bits64);
+                return Result<void>::success();
+            }
+            if (op2 == 2) {
+                // fcmp/fcmpe: bit4 = E, bit3 = zero-compare, bits[2:0]==0.
+                if (sf || bits(word, 2, 0) != 0) return failFp(pc);
+                out.op = Op::FpCmp;
+                out.isImm = bit(word, 3) != 0;   // compare vs +0.0
+                out.aux = bit(word, 4) ? 1 : 0;  // fcmpe raises on QNaN
+                return Result<void>::success();
+            }
+            if (op2 == 4) {
+                // Scalar misc A: opcode = bits[20:16], src = Rn.
+                // 0=fmov(reg) 1=fneg 2=fcvt(d->s when ftype==1).
+                if (sf) return failFp(pc);
+                const uint32_t o = bits(word, 20, 16);
+                if (o == 0) { out.op = Op::FpUnary; out.opc = 0; }
+                else if (o == 1) { out.op = Op::FpUnary; out.opc = 1; }
+                else if (o == 2 && ftype == 1) { out.op = Op::FpUnary; out.opc = 4; }
+                else return failFp(pc);
+                return Result<void>::success();
+            }
+            if (op2 == 12) {
+                // Scalar misc B (1-src): 0=fabs 1=fsqrt 2=fcvt(s->d).
+                if (sf) return failFp(pc);
+                const uint32_t o = bits(word, 20, 16);
+                if (o == 0) { out.op = Op::FpUnary; out.opc = 2; }
+                else if (o == 1) { out.op = Op::FpUnary; out.opc = 3; }
+                else if (o == 2 && ftype == 0) { out.op = Op::FpUnary; out.opc = 5; }
+                else return failFp(pc);
+                return Result<void>::success();
+            }
+            return failFp(pc);
+        }
+        case 1: {
+            // fccmp/fccmpe: cond=op2, nzcv=bits[3:0], E=bit4, Rm=bits[20:16].
+            if (sf) return failFp(pc);
+            out.op = Op::FpCondCmp;
+            out.cond = op2;
+            out.imm = bits(word, 3, 0);      // nzcv immediate
+            out.aux = bit(word, 4) ? 1 : 0;  // fccmpe
+            return Result<void>::success();
+        }
+        case 2: {
+            // Scalar 2-src arithmetic: opc=op2 (0=mul 1=div 2=add 3=sub
+            // 4=fmax 5=fmin; 6/7/8 = fmaxnm/fminnm/fnmul -> rejected).
+            if (sf || op2 > 5) return failFp(pc);
+            out.op = Op::FpArith;
+            out.opc = static_cast<uint8_t>(op2);
+            return Result<void>::success();
+        }
+        case 3: {
+            // fcsel: cond=op2, Rm=bits[20:16].
+            if (sf) return failFp(pc);
+            out.op = Op::FpCondSel;
+            out.cond = op2;
+            return Result<void>::success();
+        }
+        default:
+            return failFp(pc);
+    }
 }
 
 // ===========================================================================
@@ -818,6 +1161,20 @@ const char* kCselNames[4] = {"csel", "csinc", "csinv", "csneg"};
 const char* kMovwNames[4] = {"movn", "", "movz", "movk"};
 // Bitfield names by opc.
 const char* kBitfNames[4] = {"sbfm", "bfm", "ubfm", ""};
+
+// FP register name: vN printed as sN (isD=false) or dN (isD=true).
+// Field value 31 is still a real v register in FP contexts.
+std::string freg(uint32_t n, bool isD) {
+    return std::string(isD ? "d" : "s") + std::to_string(n);
+}
+// FP scalar load/store mnemonic: ldr/str s/d (unscaled -> ldur/stur).
+std::string fpLdstName(const Insn& in) {
+    if (in.mode == static_cast<uint8_t>(AddrMode::Unscaled))
+        return in.isLoad ? "ldur" : "stur";
+    return in.isLoad ? "ldr" : "str";
+}
+// Register-name prefix for FP-pair operands by access size (2=S,3=D).
+std::string fpPairReg(uint32_t n, uint32_t size) { return freg(n, size == 3); }
 
 // Sysreg name: s<op0>_<op1>_c<crn>_c<crm>_<op2> (capstone style).
 std::string sysregName(int64_t packed) {
@@ -1001,6 +1358,15 @@ std::string disasmText(const Insn& in) {
         case Op::Eret: o << "eret"; break;
         case Op::Drps: o << "drps"; break;
         case Op::LoadStore: {
+            if (in.isFp) {
+                const bool isD = (in.size == 3);
+                o << fpLdstName(in) << ' ' << freg(in.rd, isD);
+                if (in.mode == static_cast<uint8_t>(AddrMode::Literal))
+                    o << ", " << hex(in.pc + in.imm);
+                else
+                    o << ", " << memOperand(in);
+                break;
+            }
             const bool prfm = (in.opc == 3 && in.size == 3);
             const std::string name = ldstName(in);
             // Register operand for prfm is the prfop (rd field).
@@ -1017,6 +1383,11 @@ std::string disasmText(const Insn& in) {
             break;
         }
         case Op::LoadStorePair: {
+            if (in.isFp) {
+                o << pairName(in) << ' ' << fpPairReg(in.rd, in.size) << ", "
+                  << fpPairReg(in.rt2, in.size) << ", " << pairMem(in);
+                break;
+            }
             o << pairName(in) << ' ' << dreg(in.rd, in.is64) << ", "
               << dreg(in.rt2, in.is64) << ", " << pairMem(in);
             break;
@@ -1067,7 +1438,21 @@ std::string disasmText(const Insn& in) {
             break;
         }
         case Op::DataProc2Src:
-            o << kDp2Names[in.aux % 6] << ' ' << rd << ", " << rn << ", " << rm;
+            if (in.aux >= 16) {
+                // CRC32: idx 0..7 = b,h,w,x,cb,ch,cw,cx.
+                static const char* kCrc[8] = {
+                    "crc32b", "crc32h", "crc32w", "crc32x",
+                    "crc32cb", "crc32ch", "crc32cw", "crc32cx",
+                };
+                const uint32_t idx = in.aux - 16;
+                const bool xreg = ((idx & 3) == 3);
+                // Accumulator/dest are always W regs; only the data operand
+                // is X for the crc32x/crc32cx forms.
+                o << kCrc[idx] << ' ' << dreg(in.rd, false) << ", "
+                  << dreg(in.rn, false) << ", " << dreg(in.rm, xreg);
+            } else {
+                o << kDp2Names[in.aux % 6] << ' ' << rd << ", " << rn << ", " << rm;
+            }
             break;
         case Op::DataProc1Src:
             o << kDp1Names[in.aux % 6] << ' ' << rd << ", " << rn;
@@ -1079,6 +1464,146 @@ std::string disasmText(const Insn& in) {
             else
                 o << (isMul ? "mneg " : "msub ") << rd << ", " << rn << ", " << rm;
             if (!isMul) o << ", " << dreg(in.rt2, in.is64);
+            break;
+        }
+        case Op::MulWide: {
+            static const char* kNames[8] = {
+                "smull", "umull", "smaddl", "umaddl",
+                "smsubl", "umsubl", "smnegl", "umnegl",
+            };
+            o << kNames[in.opc & 7] << ' ' << rd << ", "
+              << dreg(in.rn, false) << ", " << dreg(in.rm, false);
+            if (in.rt2 != 31) o << ", " << dreg(in.rt2, true);
+            break;
+        }
+        case Op::FpCvt: {
+            const bool isD = in.invert;
+            const std::string frd = freg(in.rd, isD);
+            const std::string frn = freg(in.rn, isD);
+            const std::string wrd = dreg(in.rd, in.is64);
+            const std::string wrn = dreg(in.rn, in.is64);
+            if (in.opc == 6 || in.opc == 7) {
+                // fmov general: opc6 = FP->GP, opc7 = GP->FP.
+                if (in.opc == 6)
+                    o << "fmov " << wrd << ", " << frn;
+                else
+                    o << "fmov " << frd << ", " << wrn;
+                break;
+            }
+            // Numeric conversions: opc 0/1 = fcvtn/p/m/z s/u (FP->int),
+            // 2/3 = scvtf/ucvtf (int->FP), 4/5 = fcvtas/fcvtau (FP->int).
+            static const char kRm[4] = {'n', 'p', 'm', 'z'};
+            const uint32_t opc = in.opc;
+            const bool toFp = (opc == 2 || opc == 3);
+            std::string name;
+            if (opc <= 1) {
+                name = std::string("fcvt") + kRm[in.aux & 3] + (opc ? 'u' : 's');
+            } else if (opc <= 3) {
+                name = opc == 2 ? "scvtf" : "ucvtf";
+            } else {
+                name = std::string("fcvtas") ;
+                if (opc == 5) name = "fcvtau";
+            }
+            if (toFp)
+                o << name << ' ' << frd << ", " << wrn;
+            else
+                o << name << ' ' << wrd << ", " << frn;
+            break;
+        }
+        case Op::FpMoveImm:
+            o << "fmov " << freg(in.rd, in.invert) << ", #"
+              << hex64(static_cast<uint64_t>(in.imm));
+            break;
+        case Op::FpArith: {
+            static const char* kNames[6] = {"fmul", "fdiv", "fadd", "fsub", "fmax", "fmin"};
+            const bool isD = in.invert;
+            o << kNames[in.opc & 7] << ' ' << freg(in.rd, isD) << ", "
+              << freg(in.rn, isD) << ", " << freg(in.rm, isD);
+            break;
+        }
+        case Op::FpUnary: {
+            const bool isD = in.invert;
+            const std::string frd = freg(in.rd, isD);
+            const std::string frn = freg(in.rn, isD);
+            switch (in.opc) {
+                case 0: o << "fmov " << frd << ", " << frn; break;
+                case 1: o << "fneg " << frd << ", " << frn; break;
+                case 2: o << "fabs " << frd << ", " << frn; break;
+                case 3: o << "fsqrt " << frd << ", " << frn; break;
+                case 4: o << "fcvt " << freg(in.rd, false) << ", "
+                         << freg(in.rn, true); break;    // d -> s
+                case 5: o << "fcvt " << freg(in.rd, true) << ", "
+                         << freg(in.rn, false); break;   // s -> d
+                default: o << ".word " << std::hex << in.word; break;
+            }
+            break;
+        }
+        case Op::FpCmp: {
+            const bool isD = in.invert;
+            o << (in.aux ? "fcmpe " : "fcmp ") << freg(in.rn, isD) << ", ";
+            if (in.isImm) o << "#0.0";
+            else o << freg(in.rm, isD);
+            break;
+        }
+        case Op::FpCondCmp:
+            o << (in.aux ? "fccmpe " : "fccmp ") << freg(in.rn, in.invert) << ", "
+              << freg(in.rm, in.invert) << ", #" << in.imm << ", "
+              << kCondNames[in.cond & 15];
+            break;
+        case Op::FpCondSel:
+            o << "fcsel " << freg(in.rd, in.invert) << ", "
+              << freg(in.rn, in.invert) << ", " << freg(in.rm, in.invert)
+              << ", " << kCondNames[in.cond & 15];
+            break;
+        case Op::Exclusive: {
+            static const char* kNames[12] = {
+                "stxr", "stlxr", "stllr", "stlr",
+                "ldxr", "ldaxr", "ldlar", "ldar",
+                "stxp", "stlxp", "ldxp", "ldaxp",
+            };
+            const bool isD = (in.size == 3);
+            const char p = isD ? 'x' : 'w';
+            const char* suf = in.size == 0 ? "b" : in.size == 1 ? "h" : "";
+            const std::string mem = "[" + breg(in.rn) + "]";
+            o << kNames[in.aux & 15] << suf;
+            if (in.isLoad) {
+                o << ' ' << p << in.rd;
+                if (in.isPair) o << ", " << p << in.rt2;
+                o << ", " << mem;
+            } else if (in.aux == 2 || in.aux == 3) {
+                // stllr/stlr: no status register.
+                o << ' ' << p << in.rd << ", " << mem;
+            } else {
+                // Status register is always W (32-bit), even for 64-bit data.
+                o << " w" << in.rm << ", " << p << in.rd;
+                if (in.isPair) o << ", " << p << in.rt2;
+                o << ", " << mem;
+            }
+            break;
+        }
+        case Op::Cas: {
+            static const char* kNames[4] = {"cas", "casl", "casa", "casal"};
+            const bool is64 = (in.size == 3);
+            const char* suf = in.size == 0 ? "b" : in.size == 1 ? "h" : "";
+            o << kNames[in.aux & 3] << suf << ' '
+              << dreg(in.rm, !is64 ? false : true) << ", "
+              << dreg(in.rd, !is64 ? false : true) << ", [" << breg(in.rn) << "]";
+            break;
+        }
+        case Op::Atomic: {
+            static const char* kBase[9] = {
+                "ldadd", "ldclr", "ldeor", "ldset", "ldsmax",
+                "ldsmin", "ldumax", "ldumin", "swp",
+            };
+            const bool is64 = (in.size == 3);
+            const char* suf = in.size == 0 ? "b" : in.size == 1 ? "h" : "";
+            // aux = (A<<1)|R: suffix "" / "l" / "a" / "al".
+            const char* ord = (in.aux & 3) == 3 ? "al" :
+                              (in.aux & 3) == 1 ? "l" :
+                              (in.aux & 3) == 2 ? "a" : "";
+            o << kBase[in.opc & 15] << suf << ord << ' '
+              << dreg(in.rd, is64) << ", " << dreg(in.rt2, is64)
+              << ", [" << breg(in.rn) << "]";
             break;
         }
         case Op::Invalid:

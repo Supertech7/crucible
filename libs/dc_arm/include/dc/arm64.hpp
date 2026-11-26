@@ -64,9 +64,31 @@ enum class Op : uint16_t {
     LogicalShift,              // and/bic/orr/orn/eor/eon/ands/bics (shifted)
     CondSelect,                // csel/csinc/csinv/csneg
     CondCompare,               // ccmn/ccmp (register and immediate)
-    DataProc2Src,              // udiv/sdiv/lsl/lsr/asr/ror (register)
+    DataProc2Src,              // udiv/sdiv/lsl/lsr/asr/ror (register) + crc32*
     DataProc1Src,              // rbit/rev/rev16/rev32/clz/cls
     MulDiv,                    // mul/madd/msub/mneg
+    MulWide,                   // smull/umull/smaddl/umaddl/smsubl/umsubl/
+                              // smnegl/umnegl (32x32->64 into Xd)
+
+    // ---- Scalar floating-point / SIMD moves ----
+    // The FP/SIMD data-processing group decodes ONLY scalar single/double
+    // forms (ftype 0=S, 1=D); packed-vector (Q) and half-precision (H)
+    // encodings stay rejected. v registers are FP-valued (double in the
+    // emitter), matching the RV64 FP model — see arm64_lift.cpp.
+    FpCvt,                     // int<->fp conversions + fmov (general) bit moves
+    FpMoveImm,                 // fmov s/d, #imm (VFPExpandImm decoded to bits)
+    FpArith,                   // scalar 2-src: fmul/fdiv/fadd/fsub/fmax/fmin
+    FpUnary,                   // scalar misc: fmov(reg)/fneg/fabs/fsqrt/fcvt
+    FpCmp,                     // fcmp/fcmpe -> NZCV
+    FpCondCmp,                 // fccmp/fccmpe -> NZCV
+    FpCondSel,                 // fcsel
+
+    // ---- Exclusive / atomic load-store ----
+    Exclusive,                 // ldxr/stxr/ldaxr/stlxr/ldxp/stxp/ldaxp/stlxp/
+                              // ldar/ldlar/stlr/stllr (aux = kind)
+    Cas,                       // cas/casl/casa/casal b/h/w/x variants
+    Atomic,                    // LSE RMW: ldadd/ldclr/ldeor/ldset/ldsmax/
+                              // ldsmin/ldumax/ldumin/swp + A/R orderings
 };
 
 // Scalar load/store addressing modes (Insn::mode).
@@ -131,6 +153,10 @@ struct Insn {
 
     bool isLoad = false;       // LoadStore / LoadStorePair direction
     bool isPair = false;       // LoadStorePair marker
+    bool isFp = false;         // FP/SIMD load/store or FP data-processing:
+                             // register fields index v0..v31 (0x4000+),
+                             // `size` = log2 access bytes for ldst, and
+                             // `invert` carries the FP type (0=S, 1=D).
     bool signExt = false;      // sign-extending load / signed pair data
     bool setFlags = false;     // S-bit op (adds/subs/ands/logical N)
     bool isSub = false;        // subtract variant (op=1)
