@@ -278,7 +278,8 @@ bool expandCompressed(uint16_t h, uint32_t& w) {
 
 // One instruction. Returns 0 = continue, 1 = halted at the sentinel,
 // -1 = fault, -2 = step budget exceeded.
-int stepInsn(Sim& s, MemAccess& mem, uint64_t stepBudget) {
+int stepInsn(Sim& s, MemAccess& mem, uint64_t stepBudget, InsnInfo* info) {
+    if (info) *info = InsnInfo{};
     if (s.pc == kEmuHalt) return 1;
     if (s.pc & 1) return -1;  // RV32C requires halfword-aligned fetch
     if (++s.steps > stepBudget) return -2;
@@ -311,6 +312,15 @@ int stepInsn(Sim& s, MemAccess& mem, uint64_t stepBudget) {
                          static_cast<int32_t>(((w >> 12) & 0xff) << 12) |
                          static_cast<int32_t>(((w >> 20) & 1) << 11) |
                          static_cast<int32_t>(((w >> 21) & 0x3ff) << 1);
+
+    if (info) {
+        info->len = len;
+        // A "call" pushes a return address: jal/jalr with rd != x0.
+        // jal x0 and jalr x0,* are jumps/returns (the jalr x0, 0(rs1)
+        // idiom is `ret`), so stepOver treats them as single steps.
+        info->isCall = (op == 0x6f || (op == 0x67 && f3 == 0)) && rd != 0;
+        info->isRet = op == 0x67 && f3 == 0 && rd == 0 && immI == 0 && rs1 != 0;
+    }
 
     uint32_t* R = s.regs;
     const uint32_t a = R[rs1], b = R[rs2];
@@ -1010,6 +1020,7 @@ bool Emulator::read(Addr addr, uint32_t size, uint32_t& out) {
         }
         if (!found) return false;
     }
+    noteAccess(false, addr, size, out);
     return true;
 }
 
@@ -1038,13 +1049,103 @@ bool Emulator::write(Addr addr, uint32_t size, uint32_t val) {
             }
         }
     }
+    noteAccess(true, addr, size, val);
     return true;
 }
 
-Emulator::Result Emulator::run(Addr entry,
-                               const std::vector<uint32_t>& args,
-                               uint64_t stepBudget) {
-    Result res;
+// Records one completed in-instruction memory access for the access log
+// and watchpoints. sim_.pc still holds the executing instruction's pc
+// (stepInsn commits the next pc only after the insn completes), and
+// sim_.steps is the 1-based instruction counter.
+void Emulator::noteAccess(bool write, Addr addr, uint32_t size,
+                          uint32_t value) {
+    if (!inStep_) return;
+    // Heuristic fetch detection: instruction fetches read at the insn's
+    // own pc. A data read at that same address is misclassified — rare
+    // and documented on MemAccessEvent::fetch.
+    const bool fetch = !write && addr == sim_.pc;
+    if (accessLogCap_ != 0) {
+        accessLog_.push_back(
+            MemAccessEvent{sim_.steps, sim_.pc, write, fetch, addr, size,
+                           value});
+        while (accessLog_.size() > accessLogCap_)
+            accessLog_.pop_front();
+    }
+    if (watchpoints_.empty() || fetch) return;
+    const uint64_t begin = addr;
+    const uint64_t end = addr + size;
+    for (const auto& wp : watchpoints_) {
+        const bool dirMatch =
+            write ? wp.kind != WatchKind::Read : wp.kind != WatchKind::Write;
+        if (!dirMatch) continue;
+        if (begin < wp.addr + wp.size && end > wp.addr) {
+            watchHits_.push_back(
+                WatchHit{wp.addr, sim_.pc, write, addr, size, value});
+            if (watchHits_.size() > kMaxWatchHits)
+                watchHits_.pop_front();
+        }
+    }
+}
+
+int Emulator::step(uint64_t stepBudget) {
+    inStep_ = true;
+    const int rc = stepInsn(sim_, *this, stepBudget, &lastInsn_);
+    inStep_ = false;
+    return rc;
+}
+
+int Emulator::stepOver(uint64_t stepBudget) {
+    const Addr callPc = sim_.pc;
+    const int rc = step(stepBudget);
+    if (rc != 0 || !lastInsn_.isCall) return rc;
+    // Fall-through address of the call: pc after the call instruction.
+    const Addr retAddr = callPc + lastInsn_.len;
+    for (;;) {
+        if (sim_.pc == retAddr) return 0;
+        const int r = step(stepBudget);
+        if (r != 0) return r;
+    }
+}
+
+uint32_t Emulator::csr(uint32_t i) const { return csrRead(sim_, i); }
+
+void Emulator::setCsr(uint32_t i, uint32_t v) { csrWrite(sim_, i, v); }
+
+bool Emulator::readMem(Addr addr, uint32_t size, uint64_t& out) {
+    out = 0;
+    if (size == 0 || size > 8) return false;
+    for (uint32_t i = 0; i < size; ++i) {
+        uint32_t b = 0;
+        if (!read(addr + i, 1, b)) return false;
+        out |= static_cast<uint64_t>(b & 0xffu) << (8 * i);
+    }
+    return true;
+}
+
+bool Emulator::writeMem(Addr addr, uint32_t size, uint64_t val) {
+    if (size == 0 || size > 8) return false;
+    // Probe every byte first: all mapped regions are writable in this
+    // emulator, so a successful 1-byte read implies writability, and the
+    // probe keeps a store crossing a region edge from committing a
+    // partial write.
+    for (uint32_t i = 0; i < size; ++i) {
+        uint32_t probe = 0;
+        if (!read(addr + i, 1, probe)) return false;
+    }
+    for (uint32_t i = 0; i < size; ++i) {
+        if (!write(addr + i, 1, static_cast<uint32_t>(val >> (8 * i))))
+            return false;
+    }
+    return true;
+}
+
+bool Emulator::addWatchpoint(Addr addr, uint32_t size, WatchKind kind) {
+    if (size == 0) return false;
+    watchpoints_.push_back(Watchpoint{addr, size, kind});
+    return true;
+}
+
+void Emulator::reset(Addr entry, const std::vector<uint32_t>& args) {
     std::memset(sim_.regs, 0, sizeof(sim_.regs));
     std::memset(sim_.fregs, 0, sizeof(sim_.fregs));
     std::memset(sim_.csr, 0, sizeof(sim_.csr));
@@ -1055,8 +1156,18 @@ Emulator::Result Emulator::run(Addr entry,
     sim_.pc = entry;
     sim_.steps = 0;
     sim_.reservationAddr = Sim::kNoReservation;
+    accessLog_.clear();
+    watchHits_.clear();
+    lastInsn_ = InsnInfo{};
+}
+
+Emulator::Result Emulator::run(Addr entry,
+                               const std::vector<uint32_t>& args,
+                               uint64_t stepBudget) {
+    Result res;
+    reset(entry, args);
     for (;;) {
-        const int rc = stepInsn(sim_, *this, stepBudget);
+        const int rc = step(stepBudget);
         if (rc != 0) {
             res.ok = rc == 1;
             res.faulted = rc == -1;  // -2 is step-budget exhaustion, not a fault

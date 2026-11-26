@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include <string>
 #include <vector>
@@ -48,7 +49,53 @@ bool expandCompressed(uint16_t h, uint32_t& w);
 // Budget is tracked in Sim::steps; callers compare against their own
 // limit via stepBudgetExceeded().
 inline constexpr uint64_t kStepBudget = 10000000;
-int stepInsn(Sim& s, MemAccess& mem, uint64_t stepBudget = kStepBudget);
+
+// Optional per-instruction metadata reported by stepInsn when a non-null
+// InsnInfo is supplied (the default nullptr keeps existing callers
+// unchanged). On entry the struct is zeroed; fields are filled once the
+// instruction has been fetched and decoded — a fetch/decode fault leaves
+// len == 0.
+struct InsnInfo {
+    uint32_t len = 0;     // instruction length in bytes (2 or 4)
+    // jal/jalr with rd != x0 — pushes a return address. jal x0 and
+    // jalr x0,* are jumps/returns, not calls.
+    bool isCall = false;
+    bool isRet = false;   // jalr x0, 0(rs1) — the standard return idiom
+};
+int stepInsn(Sim& s, MemAccess& mem, uint64_t stepBudget = kStepBudget,
+             InsnInfo* info = nullptr);
+
+// ---- Debugger-grade stepping support (Phase 5 groundwork) ----
+
+// One memory access performed by the emulated CPU while an instruction
+// executes under Emulator::step/run/stepOver with access logging enabled.
+// Instruction-fetch reads are recorded too; `fetch` marks them so callers
+// can separate code reads from data reads. Fetch detection is a heuristic:
+// a data read whose address equals the instruction's own pc is also
+// flagged (architecturally rare — pc is not a GPR source).
+struct MemAccessEvent {
+    uint64_t step = 0;    // 1-based instruction counter (Sim::steps)
+    Addr pc = 0;          // pc of the executing instruction
+    bool write = false;
+    bool fetch = false;   // instruction fetch (read at the insn's pc)
+    Addr addr = 0;
+    uint32_t size = 0;
+    uint32_t value = 0;   // little-endian bytes stored or loaded
+};
+
+// Direction filter for Emulator::addWatchpoint.
+enum class WatchKind : uint8_t { Read = 1, Write = 2, ReadWrite = 3 };
+
+// A watchpoint hit: which watchpoint matched and the access that hit it.
+// Fetches never produce hits (code reads are not data watchpoints).
+struct WatchHit {
+    Addr watchAddr = 0;   // base address of the matched watchpoint
+    Addr pc = 0;          // pc of the accessing instruction
+    bool write = false;
+    Addr addr = 0;        // accessed address
+    uint32_t size = 0;
+    uint32_t value = 0;   // little-endian bytes stored or loaded
+};
 
 // Sentinel PC/RA value that halts execution (checked before fetch).
 inline constexpr Addr kEmuHalt = 0x7fff0000;
@@ -77,6 +124,78 @@ public:
     Result run(Addr entry, const std::vector<uint32_t>& args,
                uint64_t stepBudget = kStepBudget);
 
+    // Resets the machine and primes execution state exactly like run()
+    // does (regs/fregs/csr cleared, sp = stack top, ra = kEmuHalt, args in
+    // a0..a7, pc = entry, steps = 0). Also clears the access log and
+    // watchpoint hit FIFO; configured watchpoints and the access-log
+    // capacity are kept. Afterwards step()/stepOver() drive
+    // debugger-style single stepping; run() is reset() + a step loop.
+    void reset(Addr entry, const std::vector<uint32_t>& args = {});
+
+    // Executes exactly one instruction; return codes match stepInsn
+    // (0 continue, 1 halt, -1 fault, -2 budget, -3 syscall). Memory
+    // accesses performed are appended to the access log (when enabled)
+    // and checked against watchpoints. lastInsn() reports the decoded
+    // instruction metadata afterwards.
+    int step(uint64_t stepBudget = kStepBudget);
+
+    // Executes one instruction; when it is a call (InsnInfo::isCall —
+    // jal/jalr that writes a link register), keeps stepping until pc
+    // reaches the call's
+    // fall-through address — i.e. step-over-call. Returns 0 on success,
+    // otherwise the same codes as step(). Nested calls are followed
+    // implicitly; a callee that tail-calls away or never returns ends at
+    // the step budget (-2). Watchpoint hits do not stop stepOver — poll
+    // watchHits() between calls for watchpoint-aware stepping.
+    int stepOver(uint64_t stepBudget = kStepBudget);
+
+    // Register-file accessors for debugger views. GPR indices are masked
+    // to 5 bits; index 0 always reads 0. f-register accessors exchange raw
+    // IEEE bit patterns (FLEN=64 NaN boxing applies on writes through the
+    // emulated .s/.d insns, not here — callers store full-width patterns).
+    void setReg(uint32_t i, uint32_t v) { sim_.regs[i & 31] = v; sim_.regs[0] = 0; }
+    uint64_t freg(uint32_t i) const { return sim_.fregs[i & 31]; }
+    void setFreg(uint32_t i, uint64_t bits) { sim_.fregs[i & 31] = bits; }
+    // CSR access honors the synthesized counter CSRs (cycle/time/instret
+    // read as the step counter); writes go through csrWrite so counter
+    // CSR writes are ignored exactly as in emulated code.
+    uint32_t csr(uint32_t i) const;
+    void setCsr(uint32_t i, uint32_t v);
+
+    // Byte-granular little-endian memory helpers for debugger views
+    // (sizes 1..8). These run outside instruction execution: they are
+    // never recorded in the access log and never trigger watchpoints.
+    bool readMem(Addr addr, uint32_t size, uint64_t& out);
+    bool writeMem(Addr addr, uint32_t size, uint64_t val);
+
+    // Access log: a bounded FIFO of every memory access performed while an
+    // instruction executes under step()/run()/stepOver(). Capacity 0
+    // (default) disables recording; the oldest events drop off when full.
+    // Calls to read()/write() outside instruction execution (e.g. via
+    // readMem or a debugger's own inspection) are never recorded.
+    void setAccessLogCapacity(uint64_t capacity) { accessLogCap_ = capacity; }
+    uint64_t accessLogCapacity() const { return accessLogCap_; }
+    const std::deque<MemAccessEvent>& accessLog() const { return accessLog_; }
+    void clearAccessLog() { accessLog_.clear(); }
+
+    // Watchpoints: an access whose byte range intersects
+    // [addr, addr+size) and whose direction matches `kind` appends a
+    // WatchHit to a bounded FIFO (kMaxWatchHits entries). Instruction
+    // fetches never trigger hits. Watchpoints are checked only for
+    // accesses inside step()/run()/stepOver(), not external read/write.
+    bool addWatchpoint(Addr addr, uint32_t size, WatchKind kind);
+    void clearWatchpoints() { watchpoints_.clear(); }
+    const std::deque<WatchHit>& watchHits() const { return watchHits_; }
+    void clearWatchHits() { watchHits_.clear(); }
+
+    // Metadata of the most recently executed instruction (step/stepOver).
+    const InsnInfo& lastInsn() const { return lastInsn_; }
+
+    // Machine state accessors for debugger views.
+    Addr pc() const { return sim_.pc; }
+    uint64_t steps() const { return sim_.steps; }
+    const Sim& sim() const { return sim_; }
+
     // MemAccess
     bool read(Addr addr, uint32_t size, uint32_t& out) override;
     bool write(Addr addr, uint32_t size, uint32_t val) override;
@@ -88,9 +207,26 @@ private:
         Addr base = 0;
         std::vector<uint8_t> bytes;
     };
+    struct Watchpoint {
+        Addr addr = 0;
+        uint32_t size = 0;
+        WatchKind kind = WatchKind::Write;
+    };
     std::vector<Region> regions_;
     Addr stackTop_ = 0;
     Sim sim_;
+    // Debugger stepping state. inStep_ gates access-log/watchpoint
+    // recording so external MemAccess calls stay silent.
+    bool inStep_ = false;
+    InsnInfo lastInsn_{};
+    uint64_t accessLogCap_ = 0;
+    std::deque<MemAccessEvent> accessLog_;
+    std::vector<Watchpoint> watchpoints_;
+    std::deque<WatchHit> watchHits_;
+    static constexpr uint64_t kMaxWatchHits = 4096;
+    // Records one completed memory access (call only on success, and only
+    // meaningful while inStep_).
+    void noteAccess(bool write, Addr addr, uint32_t size, uint32_t value);
 };
 
 }  // namespace dc

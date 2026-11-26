@@ -1337,3 +1337,19 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_retypes_cli_tests>")
 endif()
 add_test(NAME dc_retypes_cli_tests COMMAND dc_retypes_cli_tests)
+
+# Emulator debugger-stepping tests (Phase 5 groundwork): InsnInfo
+# call/ret decode, Emulator::reset/step/stepOver, register/CSR/freg
+# accessors, wide readMem/writeMem, bounded memory access log, and
+# watchpoint hits over a synthetic ELF32 built in-test. Self-contained
+# block appended at EOF to minimize merge friction.
+add_executable(dc_interp_debug_tests tests/interp_debug_tests.cpp)
+target_link_libraries(dc_interp_debug_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_interp_debug_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_interp_debug_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_interp_debug_tests>")
+endif()
+add_test(NAME dc_interp_debug_tests COMMAND dc_interp_debug_tests)
