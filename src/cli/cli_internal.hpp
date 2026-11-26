@@ -205,6 +205,18 @@ size_t goPclnFunctions(const dc::GoPclnTab& tab,
                        std::vector<dc::ElfSymbol>& out,
                        const dc::ProgramView& view);
 
+// Go pclntab -> emitter source info (heuristics.cpp): for one built
+// Function covered by the table, records the entry file/line as a
+// SourceLoc (header `/* fn @ 0xADDR (file.go:line) */` comment) and
+// samples lineForPC at the function entry and every basic-block start
+// to build sorted FnLineMarks rows — the same shapes .debug_line rows
+// produce for DWARF, so the emitter's per-label `/* file:line */`
+// comments and EmitDocument::sources file/srcLine work unchanged.
+// Only fills map keys that are absent, so DWARF/project metadata keeps
+// precedence and repeated calls stay idempotent.
+void goPclnLineInfo(const dc::GoPclnTab& tab, const dc::Function& fn,
+                    dc::FnSourceLocs& sourceLocs, dc::FnLineMarks& lineMarks);
+
 // When `fp` indicates Rust, recover &str slices and return a ProgramView
 // decorator whose strings() table additionally contains them (so the
 // decompiler's string machinery — emitProgram's str_<addr> objects and

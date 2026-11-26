@@ -118,6 +118,10 @@ struct CalleeTypes {
     };
 
     std::unordered_map<Addr, Info> infos;
+    // Rust toolchain fingerprint forwarded to inferRegTypes so callee
+    // signatures name pointer-niche Option types exactly like the
+    // prototypes/bodies emitProgram produces (emit.hpp rustFp param).
+    const RustFingerprint* rustFp = nullptr;
     // User --type overrides, applied on top of the inferred signature so
     // callers, prototypes, and interprocedural feedback all agree.
     const TypeOverrides* overrides = nullptr;
@@ -154,7 +158,8 @@ void speculativeSplitRegVersions(
     const std::unordered_map<Addr, std::string>* callReturns,
     const std::unordered_map<Addr,
         std::unordered_map<uint32_t, std::string>>* callParams,
-    const ArchInfo& arch = rv32Arch());
+    const ArchInfo& arch = rv32Arch(),
+    const RustFingerprint* rustFp = nullptr);
 // CalleeTypes::info is defined in emit_recover.cpp; the member is declared
 // inside the CalleeTypes class above (out-of-class redeclaration is ill-formed).
 int precedenceOf(BinOp op);

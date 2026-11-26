@@ -15,7 +15,7 @@ void speculativeSplitRegVersions(
     const std::unordered_map<Addr, std::string>* callReturns,
     const std::unordered_map<Addr,
         std::unordered_map<uint32_t, std::string>>* callParams,
-    const ArchInfo& arch) {
+    const ArchInfo& arch, const RustFingerprint* rustFp) {
     const auto ptrCount = [](const std::unordered_map<uint32_t, std::string>& types) {
         size_t n = 0;
         for (const auto& kv : types)
@@ -23,13 +23,13 @@ void speculativeSplitRegVersions(
         return n;
     };
     std::unordered_set<uint32_t> blocked;
-    inferRegTypes(fn, callReturns, callParams, &blocked, arch);
+    inferRegTypes(fn, callReturns, callParams, &blocked, arch, rustFp);
     if (blocked.empty()) return;
-    const auto typesBefore = inferRegTypes(fn, callReturns, callParams, nullptr, arch);
+    const auto typesBefore = inferRegTypes(fn, callReturns, callParams, nullptr, arch, rustFp);
     const size_t before = ptrCount(typesBefore);
     Function split = fn;
     splitRegVersions(split, blocked, analyzeSignature(split, arch).fpReturn, arch);
-    const auto typesAfter = inferRegTypes(split, callReturns, callParams, nullptr, arch);
+    const auto typesAfter = inferRegTypes(split, callReturns, callParams, nullptr, arch, rustFp);
     const size_t after = ptrCount(typesAfter);
     bool keep = after > before;
     if (!keep && after == before) {
@@ -44,7 +44,7 @@ void speculativeSplitRegVersions(
     }
     if (keep) {
         fn = std::move(split);
-        coalescePseudoRegs(fn, callReturns, callParams, arch);
+        coalescePseudoRegs(fn, callReturns, callParams, arch, rustFp);
     }
 }
 
@@ -83,10 +83,10 @@ const CalleeTypes::Info* CalleeTypes::info(const ProgramView& elf, Addr addr) {
                 // which this same cache resolves recursively.
                 auto callReturns = callReturnsFor(*fn, elf, *this);
                 auto callParams = callArgTypesFor(*fn, elf, *this);
-                speculativeSplitRegVersions(*fn, elf, &callReturns, &callParams, ai);
+                speculativeSplitRegVersions(*fn, elf, &callReturns, &callParams, ai, rustFp);
                 const Signature sig = analyzeSignature(*fn, ai);
                 const auto types =
-                    inferRegTypes(*fn, &callReturns, &callParams, nullptr, ai);
+                    inferRegTypes(*fn, &callReturns, &callParams, nullptr, ai, rustFp);
                 result.ok = true;
                 result.returnsValue = sig.returnsValue;
                 result.variadic = sig.variadic;

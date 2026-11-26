@@ -624,6 +624,51 @@ size_t goPclnFunctions(const GoPclnTab& tab, std::vector<ElfSymbol>& out,
     return added;
 }
 
+void goPclnLineInfo(const GoPclnTab& tab, const Function& fn,
+                    FnSourceLocs& sourceLocs, FnLineMarks& lineMarks) {
+    const GoFuncInfo* gf = tab.functionAt(fn.address);
+    if (!gf || gf->entry != fn.address) return;
+    // Header source location: pclntab's pc->file/line at the entry PC,
+    // falling back to the functab record's entry file/startLine (the
+    // latter is absent before Go 1.20 and when line tables are missing).
+    if (!sourceLocs.count(fn.address)) {
+        const GoLineInfo li = tab.lineForPC(fn.address);
+        SourceLoc loc;
+        if (li.valid) {
+            loc.file = li.file;
+            loc.line = li.line;
+        } else if (!gf->file.empty()) {
+            loc.file = gf->file;
+            loc.line = gf->startLine;
+        }
+        if (!loc.file.empty()) sourceLocs[fn.address] = std::move(loc);
+    }
+    // Per-address line marks: the emitter resolves "last mark at or
+    // before" for label comments and per-statement SourceSpan file/line,
+    // so sampling at the entry and every basic-block start gives each
+    // emitted region the line of the nearest preceding pclntab row.
+    // Sorted + deduped: fn.blocks order is not address order.
+    if (lineMarks.count(fn.address)) return;
+    std::vector<Addr> pcs;
+    pcs.reserve(fn.blocks.size() + 1);
+    pcs.push_back(fn.address);
+    for (const BasicBlock& b : fn.blocks) pcs.push_back(b.start);
+    std::sort(pcs.begin(), pcs.end());
+    pcs.erase(std::unique(pcs.begin(), pcs.end()), pcs.end());
+    std::vector<LineMark> marks;
+    marks.reserve(pcs.size());
+    for (const Addr pc : pcs) {
+        const GoLineInfo li = tab.lineForPC(pc);
+        if (!li.valid || li.file.empty()) continue;
+        LineMark m;
+        m.addr = pc;
+        m.file = li.file;
+        m.line = li.line;
+        marks.push_back(std::move(m));
+    }
+    if (!marks.empty()) lineMarks[fn.address] = std::move(marks);
+}
+
 namespace {
 
 // ProgramView decorator that serves a merged string table: the inner

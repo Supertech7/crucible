@@ -2940,9 +2940,10 @@ public:
             const FnLineMarks* lineMarks = nullptr,
             const ArchInfo& arch = rv32Arch(),
             const FnComments* comments = nullptr,
-            const FnInlineMarks* inlineMarks = nullptr)
+            const FnInlineMarks* inlineMarks = nullptr,
+            const RustFingerprint* rustFp = nullptr)
         : fn_(fn), elf_(elf), structure_(structure), scalarObjs_(scalarObjs),
-          arch_(arch) {
+          arch_(arch), rustFp_(rustFp) {
         if (comments) {
             const auto cit = comments->find(fn_.address);
             if (cit != comments->end()) fnComments_ = &cit->second;
@@ -3018,7 +3019,7 @@ public:
                 }
             }
         }
-        types_ = inferRegTypes(fn_, callReturns, callParams, nullptr, arch_);
+        types_ = inferRegTypes(fn_, callReturns, callParams, nullptr, arch_, rustFp_);
         // Authoritative param types (--type / DWARF) also type the ABI
         // registers in the body: the signature already declares them, so
         // dereference forms and p[i] indexing must agree with it.
@@ -3781,6 +3782,9 @@ private:
     const SourceLoc* srcLoc_ = nullptr;
     const std::vector<LineMark>* lineMarks_ = nullptr;
     const std::vector<InlineMark>* inlineMarks_ = nullptr;
+    // Rust fingerprint forwarded to inferRegTypes (nullptr = no Rust
+    // evidence; keeps the integer/pointer lattice unchanged).
+    const RustFingerprint* rustFp_ = nullptr;
     const std::vector<std::string>* fnComments_ = nullptr;
     // Statement-level source marks in emit() output coordinates: structurer
     // marks rebased onto the function text plus flat-path marks recorded
@@ -4084,7 +4088,8 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
                          const FnLineMarks* lineMarks,
                          const ArchInfo& archIn,
                          const FnComments* comments,
-                         const FnInlineMarks* inlineMarks) {
+                         const FnInlineMarks* inlineMarks,
+                         const RustFingerprint* rustFp) {
     const ArchInfo& arch = emitViewArch(elf, archIn);
     foldTailCallArgs(fn, arch);
     splitLoopSteps(fn, arch);
@@ -4094,7 +4099,7 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
     // SSA-version splitting for dual-use registers — speculative: keep the
     // split only when it recovers more pointer types (idempotent — a fn
     // already split by emitProgram compares equal and is kept as-is).
-    speculativeSplitRegVersions(fn, elf, callReturns, callParams, arch);
+    speculativeSplitRegVersions(fn, elf, callReturns, callParams, arch, rustFp);
     // Last IR transform: idiom recovery emits raw Div nodes that any
     // later makeBin rebuild would canonicalize back into shifts.
     recoverArithIdioms(fn, arch);
@@ -4111,7 +4116,7 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
     recoverCompareSwitches(fn, arch);
     Emitter emitter(fn, elf, structure, callReturns, callParams, typeOverrides,
                     scalarObjects, structOverrides, regNames, frameSlots,
-                    sourceLocs, lineMarks, arch, comments, inlineMarks);
+                    sourceLocs, lineMarks, arch, comments, inlineMarks, rustFp);
     const std::string text = emitter.emit();
     std::unordered_set<Addr> addrs;
     collectEmitAddrs(fn, elf, addrs);
@@ -4128,7 +4133,8 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                         const ObjectAccessWidths* preFoldAccesses,
                         const ArchInfo& archIn,
                         const FnComments* comments,
-                        const FnInlineMarks* inlineMarks) {
+                        const FnInlineMarks* inlineMarks,
+                        const RustFingerprint* rustFp) {
     const ArchInfo& arch = emitViewArch(elf, archIn);
     std::string out;
     // Statement-source marks merged across functions: each emitFunction
@@ -4337,6 +4343,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     CalleeTypes callTypes;
     callTypes.overrides = typeOverrides;
     callTypes.arch = &arch;
+    callTypes.rustFp = rustFp;
     std::unordered_map<Addr, std::unordered_map<Addr, std::string>> fnCallReturns;
     std::unordered_map<Addr, std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>> fnCallParams;
     for (auto& fn : functions) {
@@ -4353,7 +4360,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     // prototypes and bodies agree.
     for (auto& fn : functions) {
         speculativeSplitRegVersions(fn, elf, &fnCallReturns[fn.address],
-                                    &fnCallParams[fn.address], arch);
+                                    &fnCallParams[fn.address], arch, rustFp);
     }
 
     for (auto& fn : functions) {
@@ -4361,7 +4368,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         // name at call sites; the stub body itself is not real code.
         if (elf.pltExternAt(fn.address)) continue;
         const Signature sig0 = analyzeSignature(fn, arch);
-        const auto types = inferRegTypes(fn, &fnCallReturns[fn.address], &fnCallParams[fn.address], nullptr, arch);
+        const auto types = inferRegTypes(fn, &fnCallReturns[fn.address], &fnCallParams[fn.address], nullptr, arch, rustFp);
         Signature sig = sig0;
         const SigOverride* ov = findOverride(typeOverrides, fn.address);
         const RegNames* fnNames = nullptr;
@@ -4594,7 +4601,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         EmitDocument fd = emitFunction(functions[i], elf, structure, &fnCallReturns[functions[i].address],
                             &fnCallParams[functions[i].address], typeOverrides, &scalarObjs,
                             structOverrides, regNames, frameSlots, sourceLocs, lineMarks,
-                            arch, comments, inlineMarks);
+                            arch, comments, inlineMarks, rustFp);
         const size_t fnBase = out.size();
         out += fd.text;
         for (SourceSpan& sp : fd.sources) {

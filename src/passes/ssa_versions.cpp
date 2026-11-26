@@ -344,7 +344,8 @@ void coalescePseudoRegs(
     Function& fn,
     const std::unordered_map<Addr, std::string>* callReturns,
     const std::unordered_map<Addr,
-        std::unordered_map<uint32_t, std::string>>* callParams, const ArchInfo& arch) {
+        std::unordered_map<uint32_t, std::string>>* callParams, const ArchInfo& arch,
+    const RustFingerprint* rustFp) {
     const int n = static_cast<int>(fn.blocks.size());
     if (n == 0) return;
 
@@ -370,7 +371,8 @@ void coalescePseudoRegs(
     }
     if (pseudo.size() < 2) return;
 
-    const auto types = inferRegTypes(fn, callReturns, callParams);
+    const auto types = inferRegTypes(fn, callReturns, callParams,
+                                     nullptr, arch, rustFp);
 
     // Pseudo-only liveness: block-level upward-exposed use/def, then a
     // backward fixpoint. Calls/syscalls define only architectural

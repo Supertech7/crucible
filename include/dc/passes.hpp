@@ -218,7 +218,8 @@ void coalescePseudoRegs(
     const std::unordered_map<Addr, std::string>* callReturns = nullptr,
     const std::unordered_map<Addr,
         std::unordered_map<uint32_t, std::string>>* callParams = nullptr,
-    const ArchInfo& arch = rv32Arch());
+    const ArchInfo& arch = rv32Arch(),
+    const RustFingerprint* rustFp = nullptr);
 
 // Arithmetic idiom recovery on the final IR (post-split/coalesce, just
 // before emission): `(x << k) + x` -> `x * (2^k+1)` and the signed

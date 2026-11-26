@@ -1209,6 +1209,34 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                 marks.push_back(std::move(m));
             }
         }
+        // Flat .debug_line coverage for functions whose DIE carried no
+        // clipped line slice (missing high_pc, declaration-only DIEs, or
+        // symbols with no DIE at all): DwarfInfo::lineRows still maps
+        // their addresses. Bounded by the decoded Function::size; the
+        // first row also seeds the header SourceLoc when the DIE had no
+        // decl_file/line. Existing per-function entries win.
+        for (const dc::Function& fn : built) {
+            if (fn.size == 0) continue;
+            const auto rows =
+                dwarf.linesForRange(fn.address, fn.address + fn.size);
+            if (rows.empty()) continue;
+            if (!sourceLocs.count(fn.address)) {
+                dc::SourceLoc loc;
+                loc.file = rows.front().file;
+                loc.line = rows.front().line;
+                if (!loc.file.empty()) sourceLocs[fn.address] = loc;
+            }
+            if (lineMarks.count(fn.address)) continue;
+            auto& marks = lineMarks[fn.address];
+            marks.reserve(rows.size());
+            for (const auto& row : rows) {
+                dc::LineMark m;
+                m.addr = row.addr;
+                m.file = row.file;
+                m.line = row.line;
+                marks.push_back(std::move(m));
+            }
+        }
         // DW_TAG_inlined_subroutine instances -> per-function InlineMark
         // lists for `/* inlined: name */` region annotations. The owner is
         // the enclosing subprogram's low_pc (DIE hierarchy is authoritative);
@@ -1319,6 +1347,18 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     ctx.metaDone = true;
     }
 
+    // Go pclntab -> file:line for the emitter: fills the same
+    // FnSourceLocs/FnLineMarks shapes DWARF/project metadata produced
+    // above (header `/* fn @ 0xADDR (file.go:line) */` comments, per-label
+    // `/* file.go:line */` marks, and EmitDocument::sources file/srcLine).
+    // Runs after the metadata merge so DWARF/--load entries win, is
+    // per-function idempotent (existing keys are skipped), and sits
+    // before --save so recovered Go line info persists into projects.
+    if (ctx.langInfo.go) {
+        for (const dc::Function& fn : built)
+            goPclnLineInfo(*ctx.langInfo.go, fn, sourceLocs, lineMarks);
+    }
+
     // --save FILE: serialize the final recovered metadata — post-merge
     // signature/struct/reg-name/frame-slot/source/line maps plus every
     // function and object symbol's current name (which captures --rename
@@ -1361,7 +1401,9 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         lineMarks.empty() ? nullptr : &lineMarks,
         preFoldAccesses.empty() ? nullptr : &preFoldAccesses,
         viewArch, dbComments.empty() ? nullptr : &dbComments,
-        inlineMarks.empty() ? nullptr : &inlineMarks);
+        inlineMarks.empty() ? nullptr : &inlineMarks,
+        ctx.langInfo.kind == LanguageInfo::Kind::Rust ? &ctx.langInfo.rust
+                                                    : nullptr);
     const std::string& output = outputDoc.text;
     if (stats) {
         const double elapsedMs = std::chrono::duration<double, std::milli>(

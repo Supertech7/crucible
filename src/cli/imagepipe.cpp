@@ -775,12 +775,27 @@ int runImagePipeline(const CliOptions& opt,
         dc::foldGuardedElseReturn(fn, arch);
     }
 
+    // Go pclntab -> file:line for the emitter (same FnSourceLocs/
+    // FnLineMarks shapes the ELF pipeline fills from DWARF; --image has
+    // no DWARF path, so the pclntab is the only source). Per-function
+    // idempotent; empty maps pass nullptr like the other optional maps.
+    dc::FnSourceLocs sourceLocs;
+    dc::FnLineMarks lineMarks;
+    if (lang.go) {
+        for (const dc::Function& fn : built)
+            goPclnLineInfo(*lang.go, fn, sourceLocs, lineMarks);
+    }
+
     const dc::EmitDocument outputDoc = dc::emitProgram(
         built, stringView, structure,
         typeOverrides.empty() ? nullptr : &typeOverrides,
         structOverrides.empty() ? nullptr : &structOverrides,
-        nullptr, nullptr, nullptr, nullptr,
-        preFoldAccesses.empty() ? nullptr : &preFoldAccesses, arch, nullptr);
+        nullptr, nullptr,
+        sourceLocs.empty() ? nullptr : &sourceLocs,
+        lineMarks.empty() ? nullptr : &lineMarks,
+        preFoldAccesses.empty() ? nullptr : &preFoldAccesses, arch, nullptr,
+        nullptr,
+        lang.kind == LanguageInfo::Kind::Rust ? &lang.rust : nullptr);
     const std::string& output = outputDoc.text;
     if (stats) {
         const double elapsedMs = std::chrono::duration<double, std::milli>(

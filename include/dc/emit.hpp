@@ -10,6 +10,11 @@
 
 namespace dc {
 
+// dc/rust.hpp — fingerprint result. Forward-declared so this header stays
+// light; emitFunction/emitProgram only pass the pointer through to
+// inferRegTypes, which reads `isRust`.
+struct RustFingerprint;
+
 // User-supplied signature override (--type FUNC=SIG), keyed by function
 // address. Fields left unset keep the inferred signature.
 struct SigOverride {
@@ -253,7 +258,11 @@ EmitDocument emitFunction(
     // images emit 64-bit types/address masking without an explicit arg.
     const ArchInfo& arch = rv32Arch(),
     const FnComments* comments = nullptr,
-    const FnInlineMarks* inlineMarks = nullptr);
+    const FnInlineMarks* inlineMarks = nullptr,
+    // Rust toolchain fingerprint (PipelineContext::langInfo.rust): when
+    // isRust, inferRegTypes names pointer-niche Option types. nullptr
+    // keeps the default integer/pointer lattice.
+    const RustFingerprint* rustFp = nullptr);
 EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& elf, bool structure = true,
                         const TypeOverrides* typeOverrides = nullptr,
                         const StructOverrides* structOverrides = nullptr,
@@ -265,7 +274,9 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                         // Same view-derived default as emitFunction.
                         const ArchInfo& arch = rv32Arch(),
                         const FnComments* comments = nullptr,
-                        const FnInlineMarks* inlineMarks = nullptr);
+                        const FnInlineMarks* inlineMarks = nullptr,
+                        // Same Rust-fingerprint passthrough as emitFunction.
+                        const RustFingerprint* rustFp = nullptr);
 
 // Finalizes call-site argument counts (heuristic pass + known callee signatures)
 // and trims the lifted argument lists to match. Run before simplifyFunction so
