@@ -1595,7 +1595,9 @@ endif()
 # mergeCorpora dedup/name-conflict resolution + text/binary emission.
 # Composes over sig.hpp's exportSignatureRange (added for the explicit
 # extent hint). Self-contained EOF block appended to minimize merge
-# friction; no CLI wiring yet (TODO(parent): --sig-build FILE flag).
+# friction; --sig-build FILE / --sig-build-binary are wired in
+# src/cli (heuristics.cpp runSigBuildExport, called from pipeline.cpp
+# and imagepipe.cpp).
 # ===========================================================================
 target_sources(dc PRIVATE src/sigdb.cpp)
 
@@ -1648,4 +1650,18 @@ if(Python3_Interpreter_FOUND)
                 --elf ${DC_FIXTURE})
     set_tests_properties(rpc_daemon PROPERTIES
         FIXTURES_REQUIRED sample_elf TIMEOUT 120)
+
+    # --sig-build FILE / --sig-build-binary CLI checks: export a corpus
+    # from sample.elf (text + binary), verify headers/entries, feed it
+    # back via --sig against stripped.elf (self-match -> score=1.00 and
+    # real names on sub_* fallbacks), and check the unwritable-path
+    # error. Needs both the sample.elf and stripped.elf fixtures.
+    add_test(NAME sigbuild_cli
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_sigbuild.py
+                --decomp $<TARGET_FILE:riscv-decomp>
+                --elf ${DC_FIXTURE})
+    set_tests_properties(sigbuild_cli PROPERTIES
+        FIXTURES_REQUIRED "sample_elf;stripped_elf" TIMEOUT 60)
 endif()
+

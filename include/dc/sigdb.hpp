@@ -25,8 +25,9 @@
 // preferSecond flips it). Output order is stable: corpus A's survivors
 // in order, then corpus B's.
 //
-// TODO(parent): --sig-build FILE flag — wire buildSignatures +
-// saveSigFile/saveSigTextFile into src/cli once the CLI agent lands.
+// CLI wiring: --sig-build FILE / --sig-build-binary (runSigBuildExport
+// in src/cli/heuristics.cpp, called from pipeline.cpp and imagepipe.cpp)
+// exports the view-driven corpus as "DCSG 1" text or binary "DCSG".
 
 #include "dc/program_view.hpp"
 #include "dc/result.hpp"

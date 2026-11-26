@@ -453,6 +453,24 @@ int runImagePipeline(const CliOptions& opt,
         sigMatches = std::move(matchRes.value);
     }
 
+    // ---- --sig-build FILE: corpus export over the same candidate set
+    // --sig matches — SigCandidateView exposes the CLI-local discovery
+    // list (ImageProgramView::discoveredSymbols() is always empty).
+    // Independent of --func/--all: a corpus covers every discovered
+    // function. Runs before the inventory early-returns and the --reproj
+    // dispatch below, so it composes with both.
+    {
+        std::unique_ptr<SigCandidateView> buildView;
+        const ProgramView* buildPv = &view;
+        if (!discovered.empty()) {
+            buildView =
+                std::make_unique<SigCandidateView>(view, discovered);
+            buildPv = buildView.get();
+        }
+        const int sigBuildRc = runSigBuildExport(opt, *buildPv);
+        if (sigBuildRc != 0) return sigBuildRc;
+    }
+
     // ---- inventory flags (same precedence as runPipeline) ----
     if (opt.list) {
         printList(functions);

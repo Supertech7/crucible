@@ -397,6 +397,17 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     }
     const dc::ProgramView& stringView = rustView ? *rustView : *elf;
 
+    // --sig-build FILE: export a signature corpus over the same candidate
+    // set --sig matches (ElfFile's functions() + registered discovered
+    // symbols, deduped by entry inside buildSignatures). Runs before the
+    // inventory early-returns so it composes with --list/--json/--func/
+    // --all/--reproj alike; --func does NOT narrow the corpus — a corpus
+    // covers every discovered function.
+    {
+        const int sigBuildRc = runSigBuildExport(opt, *elf);
+        if (sigBuildRc != 0) return sigBuildRc;
+    }
+
     if (list) {
         printList(functions);
         return 0;

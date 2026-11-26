@@ -189,6 +189,14 @@ void usage() {
                  "                    matches are reported on stderr and matched\n"
                  "                    names fill synthesized sub_*/entry fallbacks\n"
                  "                    only — symbol/DWARF/--load/--rename names win\n"
+                 "  --sig-build FILE    export a signature corpus for this image:\n"
+                 "                    every discovered function is exported through\n"
+                 "                    the same candidate set --sig matches against\n"
+                 "                    (independent of --func/--all — a corpus is a\n"
+                 "                    corpus). Written as hand-editable 'DCSG 1'\n"
+                 "                    text, re-importable via --sig FILE\n"
+                 "  --sig-build-binary  with --sig-build, write the binary 'DCSG'\n"
+                 "                    v1 corpus format instead of text\n"
                  "  --transitive      list reachable callees/callers instead of direct edges\n"
                  "  --func NAME|ADDR  decompile one function (name, 0xADDR, or decimal)\n"
                  "  --all             decompile every function symbol\n"
@@ -272,6 +280,8 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     double diffMinScore = 0.5;
     unsigned diffLimit = 256;
     std::string sigPath;
+    std::string sigBuildPath;
+    bool sigBuildBinary = false;
     std::string reprojPath;
     std::string reprojInfoPath;
     std::string reprojSearchPath;
@@ -636,6 +646,24 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
                 std::cerr << "error: --sig requires a file path\n";
                 exitCode = 2; return false;
             }
+        } else if (arg == "--sig-build") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --sig-build requires a file path\n";
+                exitCode = 2; return false;
+            }
+            sigBuildPath = argv[++i];
+            if (sigBuildPath.empty()) {
+                std::cerr << "error: --sig-build requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg.rfind("--sig-build=", 0) == 0) {
+            sigBuildPath = arg.substr(12);
+            if (sigBuildPath.empty()) {
+                std::cerr << "error: --sig-build requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg == "--sig-build-binary") {
+            sigBuildBinary = true;
         } else if (arg == "--reproj") {
             if (i + 1 >= argc) {
                 std::cerr << "error: --reproj requires a file path\n";
@@ -940,6 +968,8 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.diffMinScore = diffMinScore;
     opt.diffLimit = diffLimit;
     opt.sigPath = sigPath;
+    opt.sigBuildPath = sigBuildPath;
+    opt.sigBuildBinary = sigBuildBinary;
     opt.reprojPath = reprojPath;
     opt.reprojInfoPath = reprojInfoPath;
     opt.reprojSearchPath = reprojSearchPath;

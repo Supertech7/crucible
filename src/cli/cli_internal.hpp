@@ -400,6 +400,15 @@ struct CliOptions {
     // sub_*/entry fallbacks only — symbol/DWARF/--load/--rename names
     // always win. See heuristics.cpp / pipeline.cpp / imagepipe.cpp.
     std::string sigPath;
+    // --sig-build FILE: export a signature corpus built from the input's
+    // own functions via dc::buildSignatures (sigdb.hpp) over the same
+    // candidate set --sig matches against. Covers EVERY discovered
+    // function regardless of --func/--all (a corpus is a corpus).
+    // Written as hand-editable "DCSG 1" text by default;
+    // --sig-build-binary selects the binary "DCSG" v1 writer instead.
+    // See runSigBuildExport in heuristics.cpp.
+    std::string sigBuildPath;
+    bool sigBuildBinary = false;
     // --reproj FILE: build/refresh the .reproj project database for the
     // loaded image (import + auto-analysis; fingerprint-gated reopen).
     // --reproj-info FILE: standalone .reproj stats dump (no ELF needed).
@@ -596,6 +605,17 @@ bool parseSigOverride(const std::string& spec, SigOverride& out,
 
 bool loadSigCorpusFile(const std::string& path, dc::SigCorpus& out,
                        int& exitCode);
+// --sig-build FILE: export a signature corpus built from `view`'s own
+// functions — the view-driven buildSignatures() overload scans exactly
+// the candidate set matchSignatures() uses (functions() +
+// discoveredSymbols(), deduped by entry). Callers wrap the view in
+// SigCandidateView first when discovery results are CLI-local (the
+// --image stripped path). Writes "DCSG 1" text via saveSigTextFile, or
+// binary "DCSG" v1 via saveSigFile when opt.sigBuildBinary is set.
+// No-op (returns 0) when opt.sigBuildPath is empty. An unwritable path
+// or a corpus-build failure returns 1; zero exported signatures is a
+// stderr warning, not an error. Returns a process exit code.
+int runSigBuildExport(const CliOptions& opt, const dc::ProgramView& view);
 // "sig: FILE: N sigs (M for arch X)" — the corpus-load summary line.
 std::string sigCorpusSummary(const std::string& path,
                              const dc::SigCorpus& corpus, dc::ArchId arch);

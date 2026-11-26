@@ -1,5 +1,7 @@
 #include "cli_internal.hpp"
 
+#include "dc/sigdb.hpp"
+
 #include <cstdlib>
 #include <sstream>
 
@@ -872,6 +874,43 @@ bool loadSigCorpusFile(const std::string& path, dc::SigCorpus& out,
     }
     out = std::move(loaded.value);
     return true;
+}
+
+int runSigBuildExport(const CliOptions& opt, const dc::ProgramView& view) {
+    if (opt.sigBuildPath.empty()) return 0;
+    // View-driven overload: scans functions() + discoveredSymbols()
+    // deduped by entry — byte-for-byte the candidate set the --sig
+    // matcher sees, so a corpus built here self-matches at score 1.0.
+    dc::SigBuildOptions buildOpt;
+    dc::SigBuildStats stats;
+    auto built = dc::buildSignatures(view, buildOpt, &stats);
+    if (!built) {
+        std::cerr << "error: --sig-build " << opt.sigBuildPath << ": "
+                  << built.error << "\n";
+        return 1;
+    }
+    dc::SigCorpus& corpus = built.value;
+    const dc::Result<void> saved =
+        opt.sigBuildBinary
+            ? dc::saveSigFile(opt.sigBuildPath, corpus)
+            : dc::saveSigTextFile(opt.sigBuildPath, corpus);
+    if (!saved) {
+        std::cerr << "error: --sig-build " << opt.sigBuildPath << ": "
+                  << saved.error << "\n";
+        return 1;
+    }
+    std::cerr << "sig-build: " << opt.sigBuildPath << ": "
+              << corpus.sigs.size() << " sigs ("
+              << (opt.sigBuildBinary ? "binary" : "text") << ") ["
+              << stats.exported << " exported, " << stats.skipped
+              << " skipped, " << stats.failed << " failed]\n";
+    if (corpus.sigs.empty()) {
+        // Not fatal: the file is a valid (empty) corpus and the rest of
+        // the invocation proceeds normally.
+        std::cerr << "warning: --sig-build " << opt.sigBuildPath
+                  << ": no signatures produced\n";
+    }
+    return 0;
 }
 
 std::string sigCorpusSummary(const std::string& path,
