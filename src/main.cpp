@@ -95,6 +95,8 @@ void usage() {
                  "                    --emulate args still fill a0..a7). Single\n"
                  "                    client; exits on detach/kill/EOF. Connect\n"
                  "                    with: gdb -ex 'target remote :PORT'\n"
+                 "                    (the input path is reported over\n"
+                 "                    qXfer:exec-file:read)\n"
                  "  --trace FILE      with --emulate: record the run's\n"
                  "                    execution trace and write it as a\n"
                  "                    .retrace file (TraceMode::Full,\n"
@@ -1148,7 +1150,10 @@ int runGdbCli(CliOptions& opt, uint32_t port) {
         return 1;
     }
     dc::GdbRspServer server(*conn, *emu);
-    return server.serve(entry, opt.emuArgs);
+    // Third arg: the input ELF path is served to GDB over
+    // qXfer:exec-file:read so `info files`/solib bookkeeping see a real
+    // exec-file instead of an anonymous stub target.
+    return server.serve(entry, opt.emuArgs, opt.path);
 }
 
 }  // namespace clidetail

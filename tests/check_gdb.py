@@ -7,7 +7,8 @@ Covers:
   * a live session: `riscv-decomp --gdb 0 --func main <elf>` prints
     "gdb: listening on 127.0.0.1:PORT" on stderr, accepts one TCP
     client, answers a bare '?' with a T05 stop reply, answers a framed
-    'k' with OK, and exits 0 when the client detaches.
+    'k' with OK, exits 0 when the client detaches, and serves the input
+    ELF path over qXfer:exec-file:read.
 """
 
 import argparse
@@ -101,6 +102,16 @@ def main():
             reply = read_packet(sock)
             if not reply.startswith(b"T05"):
                 fail("expected T05 stop reply, got %r" % reply)
+
+            # qXfer:exec-file:read must report the input ELF path
+            # (wired via serve()'s third arg in runGdbCli). One chunk
+            # suffices: 'l' + payload on the last/only chunk.
+            sock.sendall(frame(b"qXfer:exec-file:read:exec-file:0,fff"))
+            reply = read_packet(sock)
+            want = ns.elf.encode("utf-8")
+            if not (reply.startswith(b"l") and reply[1:] == want):
+                fail("expected exec-file annex to return %r, got %r"
+                     % (want, reply))
 
             # Framed 'k' -> OK, then serve() exits and the process ends.
             sock.sendall(frame(b"k"))
