@@ -12,10 +12,12 @@
 //                '}' payload unescaping.
 //   handshake    qSupported, QStartNoAckMode, vMustReplyEmpty, qAttached,
 //                qC, qfThreadInfo/qsThreadInfo (single thread "1"),
-//                Hg/Hc thread selection (accepted, no-op).
+//                Hg/Hc thread selection (thread "1" and the wildcard
+//                ids 0/-1 accepted; other tids -> E01).
 //   registers    g/G (x0-x31 + pc, 32-bit LE words — see note below),
 //                p/P single-register access including pc (reg 32 via
-//                Emulator::setPc), A argv[] setup, vRun re-run.
+//                Emulator::setPc), A argv[] setup (see below),
+//                vRun re-run.
 //   memory       m/M/X byte-granular little-endian access.
 //   control      c/s continue/step (incl. address-qualified resume),
 //                C/S continue/step with signal, vCont?/vCont with
@@ -25,7 +27,9 @@
 //                XML — org.gnu.gdb.riscv.cpu, x0-x31 + pc),
 //                qXfer:threads:read, qXfer:libraries:read (empty),
 //                qXfer:exec-file:read (path supplied via
-//                setExecFile()/serve() third arg), qThreadExtraInfo.
+//                setExecFile()/serve() third arg), qXfer:memory-map:read
+//                (live region map from Emulator::regionCount et al),
+//                qThreadExtraInfo, qRcmd monitor commands (below).
 //   signals      QPassSignals -> OK (no signal injection),
 //                qFatalSignals -> SIGTRAP/SIGSEGV list.
 //   reverse      bs/bc backward step/continue over the Emulator
@@ -36,25 +40,45 @@
 //                way). Z2/Z3/Z4 -> Emulator watchpoints (write/read/
 //                access) mapped onto WatchKind.
 //   stops        T05 sigtrap replies with thread:1, W00 on clean halt
-//                (kEmuHalt), T0b on memory fault, watchpoint stop
-//                details exposed via lastWatchHit().
+//                (kEmuHalt), T0b on memory fault, watchpoint stops use
+//                the standard `watch:ADDR;` / `rwatch:ADDR;` /
+//                `awatch:ADDR;` stop-reply fields (key chosen from the
+//                matched Z2/Z3/Z4 watchpoint kind; see GDB manual,
+//                "Stop Reply Packets").
 //
 // Register-file width assumption: the `g`/`G`/`p`/`P` packets describe
 // 33 little-endian 32-bit words — x0..x31 followed by pc. This matches
 // the RV32IMC ILP32 target; f-registers and CSRs are NOT included
 // (qXfer:features:read serves a minimal org.gnu.gdb.riscv.cpu-only
-// target description). `G` writes the pc word via Emulator::setPc and
-// `P` on reg 32 (pc) does the same; x0 writes are silently dropped by
-// setReg's zero-register masking.
+// target description — extending g/G would break the 33-reg contract).
+// FPU/CSR access is provided out-of-band via qRcmd monitor commands
+// (`monitor freg N`, `monitor setfreg N V`, `monitor csr A`,
+// `monitor setcsr A V`, `monitor help` — see cmdQCmd). `G` writes the
+// pc word via Emulator::setPc and `P` on reg 32 (pc) does the same;
+// x0 writes are silently dropped by setReg's zero-register masking.
 //
 // Known limitations (documented, not bugs):
 //   * A pc write through P/G/c<addr>/vRun is not recorded in the
 //     execution trace — rewinding across a host-set pc is undefined
 //     (see Emulator::setPc note). Address-qualified continue/step is
 //     honored by setting pc then running.
-//   * `A`/`vRun` argv are parsed and stored for embedders
-//     (argv() accessor) but are NOT applied to the emulator — reset()
-//     args (a0..a7 values) remain the only way to pass arguments.
+//   * `A` argv strings ARE applied to the emulator: per the RSP spec
+//     each `A` packet sets ONE argv element (argnum = index), so
+//     packets accumulate — GDB sends one per argument. Once the target
+//     is started, the collected argv[] is laid out on the emulated
+//     stack in the standard initial-stack form
+//     ([argc][argv0..argvN-1][NULL][envp=NULL][AT_NULL]) just below the
+//     stack pointer, and the argument registers are set C-runtime
+//     style: a0 = argc, a1 = &argv[0], a2..a7 = 0, sp moved below the
+//     block. The layout is (re)applied lazily at the next run command
+//     (and eagerly when an `A`/`vRun` packet arrives while stopped),
+//     once per reset generation; `vRun` arguments are parsed the same
+//     way (argv[0] = the vRun filename when present). When no `A`/`vRun`
+//     string args exist, the numeric `args` of reset()/serve() keep
+//     filling a0..a7 as before. argv[] strings stored for embedders
+//     remain available via argv(). Stack writes go through
+//     Emulator::writeMem — they bypass the access log and watchpoints
+//     (and, like other host pokes, are not trace records).
 //   * Breakpoints are pc-match checks, not traps: an instruction at a
 //     breakpoint address executes normally when stepped over (the
 //     server skips the check once at the resume pc, matching gdb's
@@ -186,9 +210,11 @@ public:
     void setExecFile(const std::string& path) { execFile_ = path; }
     const std::string& execFile() const { return execFile_; }
 
-    // argv[] strings received via `A` packets (index = argnum; argv[0]
-    // is the program name). Parsed and stored for embedders — they are
-    // NOT written into emulator registers automatically.
+    // argv[] strings received via `A` packets or `vRun` arguments
+    // (index = argnum; argv[0] is the program name). Once the target
+    // is started they are laid out on the emulated stack and mapped to
+    // a0/a1 (see the header notes); this accessor exposes the parsed
+    // strings to embedders either way.
     const std::vector<std::string>& argv() const { return hostArgs_; }
 
     // Processes one already-framed packet payload (no $/#/checksum)
@@ -256,6 +282,17 @@ private:
     std::string cmdContinueSig(const std::string& arg, bool step);  // C/S
     std::string cmdVCont(const std::string& arg);
     std::string cmdVRun(const std::string& arg);            // vRun;...
+    // qRcmd,<hex> monitor command passthrough (f-reg/CSR access etc.).
+    std::string cmdQCmd(const std::string& hex);
+    // Lays out hostArgs_ on the emulated stack (argc/argv/envp/auxv)
+    // anchored at `anchor` (a stack address the block is built below)
+    // and points a0/a1/sp at it — see the header notes. Best-effort:
+    // returns false (regs untouched) when the stack cannot hold it.
+    bool applyArgv(Addr anchor);
+    // Applies the argv layout when needed: no-op when !started_,
+    // hostArgs_ is empty, or neither the generation nor the argv
+    // content changed since the last apply.
+    void maybeApplyArgv();
     // Address-qualified resume: set pc then runTarget.
     std::string resumeAt(Addr addr, bool step);
     // vCont;r<start>,<end> range stepping: step until pc leaves
@@ -264,6 +301,9 @@ private:
     // qXfer:<annex>:read:<obj>:<off>,<len> chunked object reads
     // (features/threads/libraries annexes).
     std::string cmdQXferRead(const std::string& p);
+    // Builds the qXfer:memory-map:read XML document from the
+    // emulator's mapped regions.
+    std::string buildMemoryMapXml() const;
     std::string cmdReverseStep();      // bs
     std::string cmdReverseContinue();  // bc
     std::string runTarget(bool singleStep);
@@ -278,6 +318,9 @@ private:
     std::string stopReply() const;
     bool bpHit(Addr pc) const;
     void syncWatchpoints();  // rebuild Emulator watchpoints from spec
+    // WatchKind of the Z2/Z3/Z4 spec that produced `hit` (used to pick
+    // the watch:/rwatch:/awatch: stop-reply field).
+    WatchKind watchKindForHit(const WatchHit& hit) const;
 
     GdbTransport& io_;
     Emulator& emu_;
@@ -291,6 +334,9 @@ private:
     GdbStopReason lastStop_ = GdbStopReason::None;
     bool haveWatchHit_ = false;
     WatchHit lastWatchHit_{};
+    // Kind of the watchpoint spec behind lastWatchHit_ — selects the
+    // watch:/rwatch:/awatch: stop-reply field.
+    WatchKind lastWatchKind_ = WatchKind::Write;
     bool stepOverMode_ = false;
     bool killed_ = false;
     bool detached_ = false;
@@ -298,9 +344,24 @@ private:
     // restart the same program.
     Addr lastEntry_ = 0;
     std::vector<uint32_t> lastArgs_;
-    // qXfer:exec-file:read payload + argv[] from A packets.
+    // qXfer:exec-file:read payload + argv[] from A packets/vRun args.
     std::string execFile_;
     std::vector<std::string> hostArgs_;
+    // argv layout bookkeeping: resetGen_ bumps on every reset()
+    // (new invocation); argvGen_ records the generation the stack
+    // argc/argv layout was last applied for. argvDirty_ is set whenever
+    // hostArgs_ changes (each `A` packet sets ONE element, so several
+    // packets arrive per invocation — the layout must be rebuilt for
+    // every one, not just the first of a generation).
+    uint64_t resetGen_ = 0;
+    uint64_t argvGen_ = ~0ull;
+    bool argvDirty_ = false;
+    // Stack address the argv block is anchored below — the sp captured
+    // at the first applyArgv of the current generation, so the
+    // per-`A`-packet re-applies rewrite the same slot instead of
+    // sinking sp once per packet (reg(2) is already our lowered sp by
+    // then and must not feed back into the anchor).
+    Addr argvAnchor_ = 0;
     // Reverse-debugging state: reverseOn_ latches once qSupported (or
     // a bs/bc packet) negotiates it; traceCap_ bounds the Emulator
     // trace started by ensureTrace() (0 = reverse disabled).

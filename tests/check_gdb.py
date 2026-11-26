@@ -113,6 +113,26 @@ def main():
                 fail("expected exec-file annex to return %r, got %r"
                      % (want, reply))
 
+            # qXfer:threads:read uses an EMPTY object name per spec.
+            sock.sendall(frame(b"qXfer:threads:read::0,fff"))
+            reply = read_packet(sock)
+            if reply != b'l<threads><thread id="1"/></threads>':
+                fail("expected threads annex reply, got %r" % reply)
+
+            # qXfer:memory-map:read reports the emulator regions.
+            sock.sendall(frame(b"qXfer:memory-map:read:memory-map:0,fff"))
+            reply = read_packet(sock)
+            if not (reply.startswith(b"l<?xml") and
+                    b"<memory-map>" in reply and
+                    b'type="ram"' in reply and b"start=\"0x" in reply):
+                fail("expected memory-map annex reply, got %r" % reply)
+
+            # qRcmd monitor passthrough: 'freg 0' -> 16 hex zeros.
+            sock.sendall(frame(b"qRcmd," + b"667265672030"))
+            reply = read_packet(sock)
+            if reply != b"30" * 16 + b"0a":
+                fail("expected freg reply, got %r" % reply)
+
             # Framed 'k' -> OK, then serve() exits and the process ends.
             sock.sendall(frame(b"k"))
             reply = read_packet(sock)

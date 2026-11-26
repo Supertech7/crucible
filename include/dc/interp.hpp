@@ -323,6 +323,15 @@ public:
 
     uint32_t reg(uint32_t i) const { return sim_.regs[i & 31]; }
 
+    // Debugger view: extents of the mapped memory regions, for protocol
+    // annexes that describe the address space (e.g. GDB RSP
+    // qXfer:memory-map:read). Regions are reported in creation order —
+    // ELF alloc sections first, the private stack last. Indices are
+    // valid for [0, regionCount()).
+    size_t regionCount() const { return regions_.size(); }
+    Addr regionBase(size_t i) const { return regions_[i].base; }
+    uint64_t regionSize(size_t i) const { return regions_[i].bytes.size(); }
+
 private:
     struct Region {
         Addr base = 0;

@@ -207,6 +207,33 @@ std::string roundTrip(dc::GdbTransport& t, const std::string& payload) {
     return readReply(t);
 }
 
+// Hex-encodes a string the way qRcmd/qThreadExtraInfo payloads are
+// carried on the wire.
+std::string toHex(const std::string& s) {
+    static const char* k = "0123456789abcdef";
+    std::string out;
+    for (const unsigned char c : s) {
+        out += k[c >> 4];
+        out += k[c & 15];
+    }
+    return out;
+}
+std::string fromHex(const std::string& hex) {
+    std::string out;
+    for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+        auto hv = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        const int hi = hv(hex[i]), lo = hv(hex[i + 1]);
+        if (hi < 0 || lo < 0) return {};
+        out += static_cast<char>((hi << 4) | lo);
+    }
+    return out;
+}
+
 // dispatch()-level fixture: no transport traffic happens for pure
 // command queries, so reads/writes are never invoked.
 struct NullTransport : dc::GdbTransport {
@@ -241,6 +268,9 @@ void testHandshakeAndThreads() {
     CHECK(f.srv.dispatch("qsThreadInfo") == "l");
     CHECK(f.srv.dispatch("Hg0") == "OK");
     CHECK(f.srv.dispatch("Hc-1") == "OK");
+    CHECK(f.srv.dispatch("Hg1") == "OK");    // the real thread id
+    CHECK(f.srv.dispatch("Hg2") == "E01");   // unknown thread
+    CHECK(f.srv.dispatch("Hg") == "E01");    // malformed
     CHECK(f.srv.dispatch("qOffsets") == "Text=0;Data=0;Bss=0");
     CHECK(f.srv.dispatch("qSymbol::") == "OK");
     CHECK(f.srv.dispatch("qFooBar") == "");       // unknown q -> empty
@@ -352,7 +382,8 @@ void testWatchpoints() {
     CHECK(f.ok);
     // Z2 = write watchpoint, addr 0x2000 len 4.
     CHECK(f.srv.dispatch("Z22000,4") == "OK");
-    CHECK(f.srv.dispatch("c") == "T05watch:2000:4;thread:1;");
+    // Standard watchpoint stop field: `watch:ADDR;` (single hex addr).
+    CHECK(f.srv.dispatch("c") == "T05watch:2000;thread:1;");
     CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Watchpoint);
     const dc::WatchHit* hit = f.srv.lastWatchHit();
     CHECK(hit != nullptr);
@@ -366,10 +397,17 @@ void testWatchpoints() {
     Fixture f2(textA(), "progA-wp2");
     CHECK(f2.ok);
     CHECK(f2.srv.dispatch("Z32000,4") == "OK");
-    CHECK(f2.srv.dispatch("c") == "T05watch:2000:4;thread:1;");
+    // Read watchpoint -> `rwatch:ADDR;` stop field.
+    CHECK(f2.srv.dispatch("c") == "T05rwatch:2000;thread:1;");
     const dc::WatchHit* hit2 = f2.srv.lastWatchHit();
     CHECK(hit2 != nullptr && !hit2->write && hit2->pc == 0x100c);
     CHECK(f2.srv.dispatch("z32000,4") == "OK");
+    // Access watchpoint Z4 fires on both the sw and the lw; the first
+    // hit is the write at 0x1008 -> `awatch:ADDR;`.
+    Fixture f3(textA(), "progA-wp3");
+    CHECK(f3.ok);
+    CHECK(f3.srv.dispatch("Z42000,4") == "OK");
+    CHECK(f3.srv.dispatch("c") == "T05awatch:2000;thread:1;");
 }
 
 void testStepOverMode() {
@@ -491,11 +529,13 @@ void testQXfer() {
     CHECK(c2.size() == 17 && c2[0] == 'm');
     // Offset past the end -> empty 'l' chunk.
     CHECK(f.srv.dispatch("qXfer:features:read:target.xml:fff0,10") == "l");
-    // threads annex.
-    const std::string th =
-        f.srv.dispatch("qXfer:threads:read:read:0,fff");
-    CHECK(th == "l<threads><thread id=\"1\"/></threads>");
-    // libraries annex: empty list.
+    // threads annex: GDB's real request uses an EMPTY object name.
+    CHECK(f.srv.dispatch("qXfer:threads:read::0,fff") ==
+          "l<threads><thread id=\"1\"/></threads>");
+    CHECK(f.srv.dispatch("qXfer:threads:read:read:0,fff") ==
+          "l<threads><thread id=\"1\"/></threads>");
+    // libraries annex: empty list (empty or "read" object).
+    CHECK(f.srv.dispatch("qXfer:libraries:read::0,fff") == "l");
     CHECK(f.srv.dispatch("qXfer:libraries:read:read:0,fff") == "l");
     // exec-file annex: unsupported until setExecFile() supplies a path.
     CHECK(f.srv.dispatch("qXfer:exec-file:read:exec-file:0,fff") == "");
@@ -510,6 +550,18 @@ void testQXfer() {
           "lA.elf");
     CHECK(f.srv.dispatch("qXfer:exec-file:read:exec-file:fff0,10") ==
           "l");
+    // "read"/empty object names are also accepted.
+    CHECK(f.srv.dispatch("qXfer:exec-file:read:read:0,fff") ==
+          "lprogA.elf");
+    // memory-map annex: ELF sections + private stack as <memory> elems.
+    const std::string mm =
+        f.srv.dispatch("qXfer:memory-map:read:memory-map:0,fff");
+    CHECK(mm.size() > 2 && mm[0] == 'l');
+    CHECK(mm.find("<memory-map>") != std::string::npos);
+    CHECK(mm.find("type=\"ram\"") != std::string::npos);
+    CHECK(mm.find("start=\"0x1000\"") != std::string::npos);   // .text
+    CHECK(mm.find("start=\"0x2000\"") != std::string::npos);   // .data
+    CHECK(mm.find("start=\"0x7ff00000\"") != std::string::npos);  // stack
     CHECK(f.srv.dispatch("qXfer:osdata:read:processes:0,fff") == "");
     // Signal packets.
     CHECK(f.srv.dispatch("QPassSignals:05;0b") == "OK");
@@ -519,7 +571,8 @@ void testQXfer() {
     CHECK(f.srv.dispatch("qXfer:features:read:target.xml:xyz") == "E01");
     CHECK(f.srv.dispatch("qXfer:features:read") == "");
     // Misc query additions.
-    CHECK(f.srv.dispatch("qThreadExtraInfo,1") == "OK");
+    CHECK(f.srv.dispatch("qThreadExtraInfo,1").size() == 56);  // hex str
+    CHECK(f.srv.dispatch("qThreadExtraInfo,1").substr(0, 8) == "72697363");
     // vCtrlC -> stop reply; vKill -> OK + killed.
     CHECK(f.srv.dispatch("vCtrlC") == "T05thread:1;");
     CHECK(f.srv.dispatch("vKill") == "OK");
@@ -604,13 +657,13 @@ void testReverseContinue() {
     CHECK(f2.ok);
     f2.srv.dispatch("qSupported");
     CHECK(f2.srv.dispatch("Z22000,4") == "OK");
-    CHECK(f2.srv.dispatch("c") == "T05watch:2000:4;thread:1;");
+    CHECK(f2.srv.dispatch("c") == "T05watch:2000;thread:1;");
     // Forward stop: sw executed, a0=42 stored at 0x2000.
     CHECK(f2.emu.pc() == 0x100c);
     CHECK(f2.emu.readMem(0x2000, 4, v));
     CHECK(v == 42);
     // bs undoes the sw: watch hit synthesized with oldValue = seed.
-    CHECK(f2.srv.dispatch("bs") == "T05watch:2000:4;thread:1;");
+    CHECK(f2.srv.dispatch("bs") == "T05watch:2000;thread:1;");
     CHECK(f2.srv.lastStopReason() == dc::GdbStopReason::Watchpoint);
     const dc::WatchHit* hit = f2.srv.lastWatchHit();
     CHECK(hit != nullptr);
@@ -626,7 +679,7 @@ void testReverseContinue() {
     CHECK(f3.ok);
     f3.srv.dispatch("qSupported");
     CHECK(f3.srv.dispatch("Z32000,4") == "OK");
-    CHECK(f3.srv.dispatch("c") == "T05watch:2000:4;thread:1;");  // lw hit
+    CHECK(f3.srv.dispatch("c") == "T05rwatch:2000;thread:1;");  // lw hit
     CHECK(f3.emu.pc() == 0x1010);
     // bs undoes the lw: no synthesized hit -> plain step stop.
     CHECK(f3.srv.dispatch("bs") == "T05thread:1;");
@@ -662,23 +715,65 @@ void testArgsAndVRun() {
     Fixture f(textA(), "progA-args");
     CHECK(f.ok);
     f.srv.setExecFile("progA.elf");
-    // A packet: (arglen,argnum,arghex) triples, all hex.
+    const uint32_t sp0 = f.emu.reg(2);
+    CHECK(sp0 != 0);
+    // A packets: (arglen,argnum,arghex) triples, all hex. Per the RSP
+    // spec each packet sets ONE argv element and packets accumulate —
+    // GDB sends one per argument.
     // argv[0]="prog" (4 bytes), argv[1]="hi there" (8 bytes).
-    CHECK(f.srv.dispatch("A4,0,70726f67,8,1,6869207468657265") == "OK");
-    CHECK(f.srv.argv().size() == 2);
+    CHECK(f.srv.dispatch("A4,0,70726f67") == "OK");
+    CHECK(f.srv.argv().size() == 1);
     CHECK(f.srv.argv()[0] == "prog");
+    CHECK(f.srv.dispatch("A8,1,6869207468657265") == "OK");
+    CHECK(f.srv.argv().size() == 2);
     CHECK(f.srv.argv()[1] == "hi there");
-    // Sparse argnum grows the vector; later A replaces the whole list.
+    // The collected argv was laid out on the stack and mapped to the
+    // argument registers: a0 = argc = 2, a1 = &argv[0], sp below the
+    // block, a2..a7 cleared.
+    CHECK(f.emu.reg(10) == 2);                    // a0 = argc
+    CHECK(f.emu.reg(11) != 0 && f.emu.reg(11) < sp0);  // a1 = argv ptr
+    CHECK(f.emu.reg(2) < sp0);                    // sp moved below block
+    CHECK(f.emu.reg(12) == 0 && f.emu.reg(17) == 0);  // a2..a7 = 0
+    // argv[0] pointer -> "prog\0", argv[1] -> "hi there\0", argv[2] NULL.
+    uint64_t p0 = 0, p1 = 0, p2 = 0, argc = 0;
+    CHECK(f.emu.readMem(f.emu.reg(11), 4, p0));
+    CHECK(f.emu.readMem(f.emu.reg(11) + 4, 4, p1));
+    CHECK(f.emu.readMem(f.emu.reg(11) + 8, 4, p2));
+    CHECK(f.emu.readMem(f.emu.reg(2), 4, argc));
+    CHECK(argc == 2);
+    CHECK(p2 == 0);
+    CHECK(p0 != 0 && p1 != 0);
+    char buf[16] = {};
+    uint64_t w = 0;
+    CHECK(f.emu.readMem(p0, 4, w));
+    std::memcpy(buf, &w, 4);
+    CHECK(std::string(buf) == "prog");
+    buf[0] = buf[1] = buf[2] = buf[3] = 0;
+    CHECK(f.emu.readMem(p1, 4, w));
+    std::memcpy(buf, &w, 4);
+    CHECK(std::string(buf) == "hi t");
+    CHECK(f.emu.readMem(p1 + 4, 4, w));
+    std::memcpy(buf + 4, &w, 4);
+    CHECK(std::string(buf) == "hi there");
+    // Sparse argnum grows the vector; entries ACCUMULATE across
+    // packets (holes become empty strings, counted in argc).
     CHECK(f.srv.dispatch("A1,3,41") == "OK");
     CHECK(f.srv.argv().size() == 4);
     CHECK(f.srv.argv()[3] == "A");
     CHECK(f.srv.dispatch("A1,0,42") == "OK");
-    CHECK(f.srv.argv().size() == 1 && f.srv.argv()[0] == "B");
-    // Malformed variants.
+    CHECK(f.srv.argv().size() == 4);       // accumulate, not replace
+    CHECK(f.srv.argv()[0] == "B");
+    CHECK(f.srv.argv()[3] == "A");
+    CHECK(f.emu.reg(10) == 4);              // argc includes the holes
+    // Malformed variants: rejected, stored argv untouched.
     CHECK(f.srv.dispatch("A1,0,zz") == "E01");     // bad hex
     CHECK(f.srv.dispatch("A1,0") == "E01");        // missing field
-    CHECK(f.srv.dispatch("A") == "OK");            // empty -> clears
+    CHECK(f.srv.argv()[0] == "B");
+    // Bare `A` clears the stored argv and zeroes a0/a1.
+    CHECK(f.srv.dispatch("A") == "OK");
     CHECK(f.srv.argv().empty());
+    CHECK(f.emu.reg(10) == 0);
+    CHECK(f.emu.reg(11) == 0);
 
     // vRun: empty filename re-runs the last reset() target.
     CHECK(f.srv.dispatch("c") == "W00");
@@ -687,14 +782,59 @@ void testArgsAndVRun() {
     CHECK(!f.srv.exited());
     CHECK(f.emu.pc() == 0x1000);
     CHECK(f.srv.dispatch("c") == "W00");
-    // Filename matching execFile_ also re-runs; hex-encoded.
+    // Filename matching execFile_ also re-runs; hex-encoded. The
+    // filename becomes argv[0] (argc=1) for this invocation.
     CHECK(f.srv.dispatch("vRun;70726f67412e656c66") == "T05thread:1;");
     CHECK(f.emu.pc() == 0x1000);
+    CHECK(f.srv.argv().size() == 1 && f.srv.argv()[0] == "progA.elf");
+    CHECK(f.emu.reg(10) == 1);              // argc = 1
+    // vRun with arguments: file;arg1;arg2 -> argv = {file, arg1, arg2}.
+    CHECK(f.srv.dispatch("vRun;70726f67412e656c66;61;62") ==
+          "T05thread:1;");
+    CHECK(f.srv.argv().size() == 3);
+    CHECK(f.srv.argv()[0] == "progA.elf");
+    CHECK(f.srv.argv()[1] == "a");
+    CHECK(f.srv.argv()[2] == "b");
+    CHECK(f.emu.reg(10) == 3);
     // A different filename cannot be loaded -> unsupported.
     CHECK(f.srv.dispatch("vRun;6f746865722e656c66") == "");
     // Non-hex filename -> E01.
     CHECK(f.srv.dispatch("vRun;zz") == "E01");
     CHECK(f.srv.dispatch("vRun") == "");           // no ';' -> unsupported
+}
+
+void testQCmd() {
+    Fixture f(textA(), "progA-qcmd");
+    CHECK(f.ok);
+    auto qcmd = [&](const std::string& cmd) {
+        return fromHex(f.srv.dispatch("qRcmd," + toHex(cmd)));
+    };
+    // help lists the command set.
+    const std::string help = qcmd("help");
+    CHECK(help.find("freg") != std::string::npos);
+    CHECK(help.find("setcsr") != std::string::npos);
+    // f-registers start cleared; setfreg writes raw 64-bit patterns.
+    CHECK(qcmd("freg 3") == "0000000000000000\n");
+    CHECK(qcmd("setfreg 3 0xdeadbeef12345678") ==
+          "deadbeef12345678\n");
+    CHECK(f.emu.freg(3) == 0xdeadbeef12345678ull);
+    CHECK(qcmd("freg 3") == "deadbeef12345678\n");
+    CHECK(qcmd("setfreg 3 0xdeadbeef") == "00000000deadbeef\n");
+    // CSRs: mstatus (0x300) is writable; cycle (0xc00) reads the step
+    // counter and ignores writes.
+    CHECK(qcmd("csr 0x300") == "00000000\n");
+    CHECK(qcmd("setcsr 0x300 0x1800") == "00001800\n");
+    CHECK(f.emu.csr(0x300) == 0x1800);
+    CHECK(qcmd("csr 0xc00") == "00000000\n");   // steps == 0 at entry
+    f.srv.dispatch("s");
+    CHECK(qcmd("csr 0xc00") == "00000001\n");   // one step executed
+    CHECK(qcmd("setcsr 0xc00 0x99") == "00000001\n");  // write ignored
+    // Errors: bad index/address, unknown command, bad packet hex.
+    CHECK(qcmd("freg 32").find("error:") == 0);
+    CHECK(qcmd("csr 0x1000").find("error:") == 0);
+    CHECK(qcmd("bogus").find("error:") == 0);
+    CHECK(f.srv.dispatch("qRcmd,zz") == "E01");   // bad hex payload
+    CHECK(f.srv.dispatch("qRcmd,") == "E01");     // empty command
 }
 
 void testKillDetach() {
@@ -833,6 +973,7 @@ int main() {
     run("vcontRange", testVContRangeAndStop);
     run("qXfer", testQXfer);
     run("argsVRun", testArgsAndVRun);
+    run("qcmd", testQCmd);
     run("reverseStep", testReverseStep);
     run("reverseContinue", testReverseContinue);
     run("rewindTo", testRewindTo);
