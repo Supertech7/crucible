@@ -198,7 +198,10 @@ void usage() {
                  "                    base. Prints addr/name/score rows.\n"
                  "                    --min-score S (0..1, default 0.5) sets the\n"
                  "                    match floor; --diff-limit N (default 256)\n"
-                 "                    caps features per side (largest by size)\n"
+                 "                    caps features per side (largest by size);\n"
+                 "                    --diff-json emits a machine-readable\n"
+                 "                    report (matches + coverage stats) on\n"
+                 "                    stdout instead of the text table\n"
                  "  --sig FILE         match functions against a signature corpus\n"
                  "                    (FLIRT-style; binary DCSG or 'DCSG 1' text):\n"
                  "                    matches are reported on stderr and matched\n"
@@ -300,6 +303,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     std::string diffPathB;
     double diffMinScore = 0.5;
     unsigned diffLimit = 256;
+    bool diffJson = false;
     std::string sigPath;
     std::string sigBuildPath;
     bool sigBuildBinary = false;
@@ -711,6 +715,8 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
                 exitCode = 2; return false;
             }
             diffLimit = static_cast<unsigned>(n);
+        } else if (arg == "--diff-json") {
+            diffJson = true;
         } else if (arg.rfind("--diff-limit=", 0) == 0) {
             const std::string spec = arg.substr(13);
             Addr n = 0;
@@ -1062,6 +1068,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.diffPathB = diffPathB;
     opt.diffMinScore = diffMinScore;
     opt.diffLimit = diffLimit;
+    opt.diffJson = diffJson;
     opt.sigPath = sigPath;
     opt.sigBuildPath = sigBuildPath;
     opt.sigBuildBinary = sigBuildBinary;

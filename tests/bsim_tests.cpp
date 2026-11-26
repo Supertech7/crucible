@@ -305,6 +305,47 @@ void testMinTokens() {
     }
 }
 
+// summarizeMatches aggregates coverage: distinct matched query/candidate
+// indices, exact count, best/mean score, and the 0.1-wide histogram.
+void testMatchStats() {
+    FuncFeature a = featOf(makeFn("alpha", 0x1000, bodyA()));
+    FuncFeature b = featOf(makeFn("beta", 0x2000, bodyMutant()));
+    FuncFeature c = featOf(makeFn("gamma", 0x3000, bodyB()));
+    FuncFeature d = featOf(makeFn("delta", 0x4000, bodyOther()));
+
+    std::vector<FuncFeature> qs = {a, b, d};
+    std::vector<FuncFeature> cs = {c};
+    auto ms = dc::matchFunctions(qs, cs);
+    dc::MatchStats st = dc::summarizeMatches(qs, cs, ms);
+
+    CHECK(st.queries == 3);
+    CHECK(st.candidates == 1);
+    CHECK(st.matchCount == ms.size());
+    CHECK(!ms.empty());
+    // alpha and beta both share gamma's token stream shapes; delta
+    // (bodyOther) never matches.
+    CHECK(st.matchedQueries == 2);
+    CHECK(st.queries - st.matchedQueries == 1);
+    CHECK(st.matchedCandidates == 1);
+    CHECK(st.candidates - st.matchedCandidates == 0);
+    // alpha's tokens equal gamma's -> one exact match at score 1.0.
+    CHECK(st.exactCount >= 1);
+    CHECK(st.bestScore == 1.0);
+    CHECK(st.meanScore > 0.0 && st.meanScore <= 1.0);
+    size_t histSum = 0;
+    for (size_t n : st.histogram) histSum += n;
+    CHECK(histSum == ms.size());
+    CHECK(st.histogram[9] >= 1);  // the score-1.0 exact match
+
+    // Empty inputs: all counters zero, no histogram entries.
+    dc::MatchStats empty = dc::summarizeMatches({}, {}, {});
+    CHECK(empty.queries == 0 && empty.candidates == 0);
+    CHECK(empty.matchCount == 0 && empty.matchedQueries == 0);
+    CHECK(empty.matchedCandidates == 0 && empty.exactCount == 0);
+    CHECK(empty.bestScore == 0.0 && empty.meanScore == 0.0);
+    for (size_t n : empty.histogram) CHECK(n == 0);
+}
+
 // maxResults caps output; score-desc ordering is deterministic.
 void testCaps() {
     FuncFeature q = featOf(makeFn("q", 0x1000, bodyA()));
@@ -332,6 +373,7 @@ int main() {
     testDirection();
     testCrossArch();
     testMinTokens();
+    testMatchStats();
     testCaps();
 
     if (failures == 0) {

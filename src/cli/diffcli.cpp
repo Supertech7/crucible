@@ -162,6 +162,95 @@ const char* directionName(dc::MatchDirection d) {
     }
 }
 
+// Minimal JSON string escaper for --diff-json (names/paths are arbitrary
+// symbol strings; control chars and quotes/backslashes must not break
+// the document).
+std::string jsonEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (const char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (static_cast<unsigned char>(c) < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof buf, "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out += c;
+                }
+        }
+    }
+    return out;
+}
+
+// One fixed-precision number for JSON (scores are already [0,1] doubles;
+// snprintf keeps them short and locale-free).
+std::string jsonNum(double v) {
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%.6f", v);
+    return buf;
+}
+
+// Machine-readable --diff report: one JSON object with per-side metadata,
+// the match rows, and MatchStats coverage. Addresses are hex strings so
+// 64-bit values survive JSON parsers intact.
+void printDiffJson(const CliOptions& opt, const DiffSide& a,
+                   const DiffSide& b, size_t limit,
+                   const std::vector<dc::FuncFeature>& featsA,
+                   const std::vector<dc::FuncFeature>& featsB,
+                   const std::vector<dc::Addr>& addrsA,
+                   const std::vector<dc::Addr>& addrsB,
+                   const std::vector<dc::Match>& matches) {
+    const dc::MatchStats st =
+        dc::summarizeMatches(featsA, featsB, matches);
+    std::cout << "{\n";
+    std::cout << "  \"tool\": \"riscv-decomp --diff\",\n";
+    std::cout << "  \"a\": {\"path\": \"" << jsonEscape(opt.diffPathA)
+              << "\", \"arch\": " << static_cast<int>(a.arch)
+              << ", \"functions\": " << featsA.size() << "},\n";
+    std::cout << "  \"b\": {\"path\": \"" << jsonEscape(opt.diffPathB)
+              << "\", \"arch\": " << static_cast<int>(b.arch)
+              << ", \"functions\": " << featsB.size() << "},\n";
+    std::cout << "  \"minScore\": " << jsonNum(opt.diffMinScore)
+              << ", \"limit\": " << limit << ",\n";
+    std::cout << "  \"matches\": [\n";
+    for (size_t i = 0; i < matches.size(); ++i) {
+        const dc::Match& m = matches[i];
+        const dc::FuncFeature& fa = featsA[m.queryIndex];
+        const dc::FuncFeature& fb = featsB[m.candidateIndex];
+        std::cout << "    {\"a\": \"" << hexAddr(addrsA[m.queryIndex])
+                  << "\", \"aname\": \"" << jsonEscape(fa.name)
+                  << "\", \"b\": \"" << hexAddr(addrsB[m.candidateIndex])
+                  << "\", \"bname\": \"" << jsonEscape(fb.name)
+                  << "\", \"score\": " << jsonNum(m.score)
+                  << ", \"recall\": " << jsonNum(m.recall)
+                  << ", \"coverage\": " << jsonNum(m.coverage)
+                  << ", \"direction\": \"" << directionName(m.direction)
+                  << "\", \"exact\": " << (m.exact ? "true" : "false")
+                  << "}" << (i + 1 < matches.size() ? "," : "") << "\n";
+    }
+    std::cout << "  ],\n";
+    std::cout << "  \"stats\": {\"queries\": " << st.queries
+              << ", \"candidates\": " << st.candidates
+              << ", \"matches\": " << st.matchCount
+              << ", \"matchedQueries\": " << st.matchedQueries
+              << ", \"unmatchedQueries\": " << (st.queries - st.matchedQueries)
+              << ", \"matchedCandidates\": " << st.matchedCandidates
+              << ", \"unmatchedCandidates\": " << (st.candidates - st.matchedCandidates)
+              << ", \"exact\": " << st.exactCount
+              << ", \"bestScore\": " << jsonNum(st.bestScore)
+              << ", \"meanScore\": " << jsonNum(st.meanScore)
+              << ", \"histogram\": [";
+    for (size_t i = 0; i < st.histogram.size(); ++i)
+        std::cout << st.histogram[i] << (i + 1 < st.histogram.size() ? "," : "");
+    std::cout << "]}\n}\n";
+}
+
 }  // namespace
 
 int runDiff(const CliOptions& opt) {
@@ -212,22 +301,34 @@ int runDiff(const CliOptions& opt) {
     mopt.minScore = opt.diffMinScore;
     const std::vector<dc::Match> matches =
         dc::matchFunctions(featsA, featsB, mopt);
+    const dc::MatchStats stats =
+        dc::summarizeMatches(featsA, featsB, matches);
 
-    for (const dc::Match& m : matches) {
-        const dc::FuncFeature& fa = featsA[m.queryIndex];
-        const dc::FuncFeature& fb = featsB[m.candidateIndex];
-        std::cout << hexAddr(addrsA[m.queryIndex]) << " " << fa.name
-                  << " <-> " << hexAddr(addrsB[m.candidateIndex]) << " "
-                  << fb.name << "  score=" << std::fixed
-                  << std::setprecision(3) << m.score
-                  << " dir=" << directionName(m.direction)
-                  << (m.exact ? " exact" : "") << "\n";
+    if (opt.diffJson) {
+        printDiffJson(opt, a, b, limit, featsA, featsB, addrsA, addrsB,
+                      matches);
+    } else {
+        for (const dc::Match& m : matches) {
+            const dc::FuncFeature& fa = featsA[m.queryIndex];
+            const dc::FuncFeature& fb = featsB[m.candidateIndex];
+            std::cout << hexAddr(addrsA[m.queryIndex]) << " " << fa.name
+                      << " <-> " << hexAddr(addrsB[m.candidateIndex]) << " "
+                      << fb.name << "  score=" << std::fixed
+                      << std::setprecision(3) << m.score
+                      << " dir=" << directionName(m.direction)
+                      << (m.exact ? " exact" : "") << "\n";
+        }
     }
     std::cerr << "diff: " << opt.diffPathA << " (" << featsA.size()
               << " features) <-> " << opt.diffPathB << " ("
               << featsB.size() << " features): " << matches.size()
               << " matches (min-score=" << opt.diffMinScore
-              << ", limit=" << limit << ")\n";
+              << ", limit=" << limit << ")"
+              << " [matched " << stats.matchedQueries << "/" << stats.queries
+              << " queries, " << stats.matchedCandidates << "/"
+              << stats.candidates << " candidates; exact=" << stats.exactCount
+              << ", best=" << std::fixed << std::setprecision(3)
+              << stats.bestScore << "]\n";
     return 0;
 }
 

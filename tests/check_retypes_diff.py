@@ -12,6 +12,7 @@ score=1.000 exact rows) and against stripped.elf (expect matches with
 sub_* names on the stripped side).
 """
 
+import json
 import struct
 import subprocess
 import sys
@@ -111,6 +112,43 @@ def main():
     # --min-score / --diff-limit parse + bound the report.
     run(decomp, ["--diff", str(elf), str(elf),
                  "--min-score", "0.9", "--diff-limit", "10"])
+
+    # --diff-json: machine-readable report with stats; self-match must be
+    # all exact score-1.0 pairs with full query coverage.
+    proc = run(decomp, ["--diff", str(elf), str(elf), "--diff-json"])
+    try:
+        doc = json.loads(proc.stdout)
+    except json.JSONDecodeError as e:
+        fail(f"--diff-json output is not valid JSON: {e}\n{proc.stdout}")
+    for key in ("a", "b", "matches", "stats"):
+        if key not in doc:
+            fail(f"--diff-json missing top-level key {key!r}")
+    matches = doc["matches"]
+    if not matches:
+        fail("--diff-json produced no matches")
+    # Identical inputs must yield exact-hash score=1.0 rows; LCS partials
+    # between merely-similar functions may also appear, so only require
+    # the exact rows exist (same rule as the text report check above).
+    if not any(m.get("exact") and m.get("score") == 1.0 for m in matches):
+        fail("--diff-json self-match produced no exact 1.0 rows")
+    stats = doc["stats"]
+    if stats.get("matches") != len(matches):
+        fail("--diff-json stats.matches != len(matches)")
+    if stats.get("matchedQueries", 0) > stats.get("queries", -1):
+        fail("--diff-json matchedQueries exceeds queries")
+    if (stats.get("unmatchedQueries") !=
+            stats.get("queries", 0) - stats.get("matchedQueries", 0)):
+        fail("--diff-json unmatchedQueries inconsistent")
+    if stats.get("exact", 0) > len(matches):
+        fail("--diff-json stats.exact exceeds match count")
+    if sum(stats.get("histogram", [])) != len(matches):
+        fail("--diff-json histogram does not sum to match count")
+    # --diff-json composes with --min-score: the floor must still apply.
+    proc = run(decomp, ["--diff", str(elf), str(elf),
+                        "--diff-json", "--min-score", "1.0"])
+    doc = json.loads(proc.stdout)
+    if any(m.get("score", 0) < 1.0 for m in doc["matches"]):
+        fail("--diff-json ignored --min-score")
     bad = subprocess.run([str(decomp), "--diff", str(elf)],
                          capture_output=True, text=True)
     if bad.returncode == 0:

@@ -409,6 +409,9 @@ struct CliOptions {
     std::string diffPathB;
     double diffMinScore = 0.5;
     unsigned diffLimit = 256;
+    // --diff-json: emit the --diff report as machine-readable JSON on
+    // stdout instead of the text table (see runDiff in diffcli.cpp).
+    bool diffJson = false;
     // --sig FILE: a FLIRT-style function-signature corpus (binary DCSG or
     // "DCSG 1" text, dc/sig.hpp). Matched names fill synthesized
     // sub_*/entry fallbacks only — symbol/DWARF/--load/--rename names

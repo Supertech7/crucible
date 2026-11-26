@@ -45,6 +45,7 @@
 
 #include "dc/arch.hpp"  // ArchId, Addr
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -145,5 +146,31 @@ std::vector<Match> matchFunctions(
     const std::vector<FuncFeature>& queries,
     const std::vector<FuncFeature>& candidates,
     const BsimMatchOptions& opt = {});
+
+// Aggregate statistics over a matchFunctions() result set — used by the
+// --diff report (and any other consumer) to summarize matched vs
+// unmatched coverage without re-walking the match vector. Pure function
+// of its arguments; does not re-run matching.
+struct MatchStats {
+    size_t queries = 0;             // queries.size()
+    size_t candidates = 0;          // candidates.size()
+    size_t matchCount = 0;          // matches.size()
+    // Distinct queryIndex / candidateIndex values appearing in matches
+    // (one function can appear in several matches).
+    size_t matchedQueries = 0;
+    size_t matchedCandidates = 0;
+    // matches.size() - matchedQueries / - matchedCandidates are the
+    // unmatched counts.
+    size_t exactCount = 0;          // matches flagged exact (hash pass)
+    double bestScore = 0.0;         // highest match score (0 if empty)
+    double meanScore = 0.0;         // arithmetic mean over matches
+    // Score histogram: histogram[i] counts matches with score in
+    // [i/10, (i+1)/10); index 9 also collects score == 1.0.
+    std::array<size_t, 10> histogram{};
+};
+
+MatchStats summarizeMatches(const std::vector<FuncFeature>& queries,
+                            const std::vector<FuncFeature>& candidates,
+                            const std::vector<Match>& matches);
 
 }  // namespace dc

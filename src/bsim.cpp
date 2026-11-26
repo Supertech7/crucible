@@ -421,4 +421,38 @@ std::vector<Match> matchFunctions(
     return matches;
 }
 
+// ---------------------------------------------------------------------------
+// Match statistics
+// ---------------------------------------------------------------------------
+
+MatchStats summarizeMatches(const std::vector<FuncFeature>& queries,
+                            const std::vector<FuncFeature>& candidates,
+                            const std::vector<Match>& matches) {
+    MatchStats s;
+    s.queries = queries.size();
+    s.candidates = candidates.size();
+    s.matchCount = matches.size();
+    if (matches.empty()) return s;
+
+    // Stamp arrays mark which feature indices appear in the match set;
+    // indices are already bounded by the caller's vectors.
+    std::vector<uint8_t> qSeen(queries.size(), 0);
+    std::vector<uint8_t> cSeen(candidates.size(), 0);
+    double sum = 0.0;
+    for (const Match& m : matches) {
+        if (m.queryIndex < qSeen.size()) qSeen[m.queryIndex] = 1;
+        if (m.candidateIndex < cSeen.size()) cSeen[m.candidateIndex] = 1;
+        if (m.exact) ++s.exactCount;
+        if (m.score > s.bestScore) s.bestScore = m.score;
+        sum += m.score;
+        size_t bin = static_cast<size_t>(m.score * 10.0);
+        if (bin > 9) bin = 9;
+        ++s.histogram[bin];
+    }
+    for (uint8_t v : qSeen) s.matchedQueries += v;
+    for (uint8_t v : cSeen) s.matchedCandidates += v;
+    s.meanScore = sum / static_cast<double>(matches.size());
+    return s;
+}
+
 }  // namespace dc
