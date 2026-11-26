@@ -1,0 +1,47 @@
+# apps/re-gui — optional Qt 6 desktop shell (BUILD_PLAN Phase 4 scaffold).
+#
+# This directory is only entered from the top-level CMakeLists when
+# DC_GUI=ON. Qt 6 is located QUIETly: a missing/unusable Qt installation
+# skips the target with a status message instead of failing the build.
+#
+# Requirements once enabled: Qt 6.5+ Widgets (6.8 LTS recommended), MSVC
+# or MinGW with a matching Qt kit. See README.md for setup.
+
+find_package(Qt6 6.5 COMPONENTS Widgets QUIET)
+if(NOT Qt6_FOUND)
+    message(STATUS
+        "apps/re-gui: Qt 6 Widgets not found — skipping GUI target "
+        "(install Qt 6 and re-run CMake to enable)")
+    return()
+endif()
+
+# Q_OBJECT macros in the view/controller headers need AUTOMOC; rcc/uic are
+# unused for now but enabled so later agents can drop in .ui/.qrc files.
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTOUIC ON)
+set(CMAKE_AUTORCC ON)
+
+add_executable(re-gui
+    src/main.cpp
+    src/MainWindow.cpp
+    src/WorkspaceController.cpp
+    src/DecompileView.cpp
+    src/CHeaderHighlighter.cpp
+    src/LinearDisasmView.cpp
+    src/FunctionListDock.cpp
+    src/StringsDock.cpp
+)
+
+# dc_x86/dc_arm are linked (not just dc) so their IArchBackend
+# self-registration static initializers run — backendFor() then covers
+# X64/AARCH64 images (PE/Mach-O) in addition to the built-in RV32/RV64.
+target_link_libraries(re-gui PRIVATE
+    dc
+    dc_x86
+    dc_arm
+    Qt6::Widgets)
+
+set_target_properties(re-gui PROPERTIES
+    WIN32_EXECUTABLE TRUE
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON)

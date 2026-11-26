@@ -1423,3 +1423,13 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(gdb_cli PROPERTIES
         FIXTURES_REQUIRED sample_elf TIMEOUT 60)
 endif()
+
+# ---- Phase 4 GUI (apps/re-gui): optional Qt 6 desktop shell ----
+# Self-contained block appended at EOF to minimize merge friction.
+# OFF by default; when enabled the subdirectory locates Qt 6 QUIETly and
+# skips itself cleanly when Qt is not installed, so neither the default
+# build nor ctest is affected. See apps/re-gui/README.md for setup.
+option(DC_GUI "Build the Qt 6 desktop GUI (apps/re-gui)" OFF)
+if(DC_GUI)
+    add_subdirectory(apps/re-gui)
+endif()
