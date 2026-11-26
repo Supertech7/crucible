@@ -3,6 +3,9 @@
 #include <QColor>
 #include <QFont>
 #include <QSet>
+#include <QVector>
+
+#include <algorithm>
 
 namespace {
 
@@ -31,7 +34,14 @@ bool isIdentChar(QChar c) {
 CHeaderHighlighter::CHeaderHighlighter(QTextDocument* parent)
     : QSyntaxHighlighter(parent) {}
 
+void CHeaderHighlighter::setTokenSpans(
+    const std::vector<dc::TokenSpan>& spans) {
+    spans_ = spans;
+}
+
 void CHeaderHighlighter::highlightBlock(const QString& text) {
+    if (!spans_.empty() && highlightSpanBlock(text)) return;
+
     QTextCharFormat fmtNormal;
     QTextCharFormat fmtKeyword;
     fmtKeyword.setForeground(QColor(0x56, 0x9c, 0xd6));   // steel blue
@@ -181,4 +191,126 @@ void CHeaderHighlighter::highlightBlock(const QString& text) {
     setCurrentBlockState(state == BlockComment ? BlockComment : Normal);
     // Preserve the line-comment state marker for clarity (unused today).
     Q_UNUSED(state);
+}
+
+bool CHeaderHighlighter::highlightSpanBlock(const QString& text) {
+    // Spans are sorted by (line, colStart); locate this block's line
+    // (1-based) via binary search on the line field.
+    const int line = currentBlock().blockNumber() + 1;
+    const auto& spans = spans_;
+    size_t lo = 0, hi = spans.size();
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (spans[mid].line < line) lo = mid + 1;
+        else hi = mid;
+    }
+    const size_t first = lo;
+    hi = spans.size();
+    lo = first;
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (spans[mid].line <= line) lo = mid + 1;
+        else hi = mid;
+    }
+    const size_t last = lo;
+    if (first == last) {
+        setCurrentBlockState(Normal);
+        return true;  // line has no tokens (blank line)
+    }
+
+    // Formats mirror the lexical palette so span and fallback modes look
+    // identical; Constant splits string vs numeric by the token text.
+    static const QTextCharFormat kKeyword = [] {
+        QTextCharFormat f;
+        f.setForeground(QColor(0x56, 0x9c, 0xd6));
+        f.setFontWeight(QFont::Bold);
+        return f;
+    }();
+    static const QTextCharFormat kType = [] {
+        QTextCharFormat f;
+        f.setForeground(QColor(0x4e, 0xc9, 0xb0));
+        return f;
+    }();
+    static const QTextCharFormat kFunction = [] {
+        QTextCharFormat f;
+        f.setForeground(QColor(0xd7, 0xba, 0x7d));
+        return f;
+    }();
+    static const QTextCharFormat kNumber = [] {
+        QTextCharFormat f;
+        f.setForeground(QColor(0xb5, 0xce, 0xa8));
+        return f;
+    }();
+    static const QTextCharFormat kString = [] {
+        QTextCharFormat f;
+        f.setForeground(QColor(0xce, 0x91, 0x78));
+        return f;
+    }();
+    static const QTextCharFormat kComment = [] {
+        QTextCharFormat f;
+        f.setForeground(QColor(0x6a, 0x99, 0x55));
+        f.setFontItalic(true);
+        return f;
+    }();
+
+    // Map UTF-8 byte columns (span colStart/colEnd) onto QString
+    // (UTF-16 code-unit) indices for this line. byteToChar[b] is the
+    // code-unit index of the character covering byte offset b; the final
+    // entry is the end sentinel for exclusive colEnd values.
+    QVector<int> byteToChar;
+    byteToChar.reserve(text.size() + 1);
+    const int n = text.size();
+    for (int i = 0; i < n;) {
+        int ulen = 1;
+        const ushort uc = text.at(i).unicode();
+        int step = 1;
+        if (uc < 0x80) {
+            ulen = 1;
+        } else if (uc < 0x800) {
+            ulen = 2;
+        } else if (uc >= 0xd800 && uc <= 0xdbff && i + 1 < n) {
+            const ushort lo = text.at(i + 1).unicode();
+            if (lo >= 0xdc00 && lo <= 0xdfff) { ulen = 4; step = 2; }
+            else ulen = 3;
+        } else {
+            ulen = 3;
+        }
+        for (int k = 0; k < ulen; ++k) byteToChar.append(i);
+        i += step;
+    }
+    byteToChar.append(n);  // sentinel: byte offset == utf8 length
+
+    for (size_t s = first; s < last; ++s) {
+        const dc::TokenSpan& sp = spans[s];
+        if (sp.kind == dc::TokenSpan::Kind::Text ||
+            sp.kind == dc::TokenSpan::Kind::Identifier ||
+            sp.kind == dc::TokenSpan::Kind::Punct) {
+            continue;  // default text colour
+        }
+        const int cb = byteToChar.size();
+        const int cs = std::clamp(sp.colStart, 0, cb - 1);
+        const int ce = std::clamp(sp.colEnd, 0, cb - 1);
+        const int start = byteToChar[cs];
+        const int end = byteToChar[ce];
+        if (end <= start) continue;
+
+        const QTextCharFormat* fmt = nullptr;
+        switch (sp.kind) {
+            case dc::TokenSpan::Kind::Keyword: fmt = &kKeyword; break;
+            case dc::TokenSpan::Kind::Type:    fmt = &kType;    break;
+            case dc::TokenSpan::Kind::Function: fmt = &kFunction; break;
+            case dc::TokenSpan::Kind::Comment: fmt = &kComment; break;
+            case dc::TokenSpan::Kind::Constant: {
+                // String/char literals print rust; numbers soft green.
+                const QChar c = text.at(start);
+                fmt = (c == QLatin1Char('"') || c == QLatin1Char('\''))
+                          ? &kString : &kNumber;
+                break;
+            }
+            default: break;
+        }
+        if (fmt) setFormat(start, end - start, *fmt);
+    }
+    setCurrentBlockState(Normal);
+    return true;
 }

@@ -13,6 +13,7 @@ class DecompileView;
 class LinearDisasmView;
 class FunctionListDock;
 class StringsDock;
+class XrefsDock;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -31,16 +32,22 @@ protected:
 private slots:
     void onOpenImage();
     void onFunctionActivated(dc::Addr addr);
+    void onStringActivated(dc::Addr addr);
+    void onXrefActivated(dc::Addr addr);
+    void onAnalysisFinished(bool ok, const QString& error);
     void onImageLoaded(const QString& path);
     void onImageLoadFailed(const QString& path, const QString& error);
 
 private:
     void buildUi();
     void populateFunctionList();
+    void refreshXrefs(dc::Addr addr);
 
     WorkspaceController* controller_;
     DecompileView* decompileView_;
     LinearDisasmView* disasmView_;
     FunctionListDock* functionsDock_;
     StringsDock* stringsDock_;
+    XrefsDock* xrefsDock_;
+    dc::Addr lastXrefAddr_ = 0;  // function the xrefs panel shows
 };

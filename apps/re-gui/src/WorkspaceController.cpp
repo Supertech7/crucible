@@ -4,13 +4,19 @@
 #include "dc/cfg.hpp"
 #include "dc/passes.hpp"
 
-#include <QDebug>
+#include <QMetaObject>
 
 #include <algorithm>
 #include <cstdio>
+#include <set>
+#include <thread>
+#include <tuple>
 
 WorkspaceController::WorkspaceController(QObject* parent) : QObject(parent) {}
-WorkspaceController::~WorkspaceController() = default;
+
+WorkspaceController::~WorkspaceController() {
+    stopAnalysis();
+}
 
 const dc::ArchInfo& WorkspaceController::archInfo() const {
     if (view_) {
@@ -24,6 +30,11 @@ dc::Addr WorkspaceController::entryPoint() const {
 }
 
 bool WorkspaceController::openImage(const QString& path, QString* error) {
+    // Stop any in-flight analysis of the previous image first: it reads
+    // view_, which is about to be replaced.
+    stopAnalysis();
+    analysisReady_ = false;
+
     elf_.reset();
     imageView_.reset();
     image_.reset();
@@ -55,8 +66,76 @@ bool WorkspaceController::openImage(const QString& path, QString* error) {
 
     imagePath_ = path;
     emit imageLoaded(path);
+    startAnalysis();
     return true;
 }
+
+// ---- background auto-analysis -------------------------------------------
+
+void WorkspaceController::startAnalysis() {
+    if (!view_) return;
+
+    // Fresh in-memory .reproj database; the Analyzer fills functions,
+    // items and the xref graph. Created here (GUI thread) so a schema
+    // failure surfaces synchronously instead of inside the worker.
+    auto opened = dc::ReprojDb::open(":memory:");
+    if (!opened) {
+        emit analysisFinished(false, QString::fromUtf8(opened.error.c_str()));
+        return;
+    }
+    db_ = std::make_unique<dc::ReprojDb>(std::move(opened.value));
+
+    analyzer_.reset();
+    const dc::ProgramView* view = view_;
+    dc::ReprojDb* db = db_.get();
+    const std::uint64_t gen = ++analysisGen_;
+    analysisThread_ = QThread::create([this, view, db, gen]() {
+        dc::AnalysisOptions opt;
+        // Parallel build half: bounded worker pool inside analyze();
+        // db writes stay serialized on this thread (see disasm.hpp).
+        const unsigned hw = std::thread::hardware_concurrency();
+        opt.jobs = std::min(8u, std::max(1u, hw));
+        auto rep = analyzer_.analyze(*view, *db, opt);
+        const bool ok = rep.has_value();
+        const QString err = ok ? QString()
+                               : QString::fromUtf8(rep.error.c_str());
+        // Queued delivery on the GUI thread: sets analysisReady_ and
+        // emits analysisFinished. The context object (this) drops the
+        // call if the controller is destroyed first.
+        QMetaObject::invokeMethod(
+            this,
+            [this, ok, err, gen]() {
+                if (gen != analysisGen_) return;  // superseded run
+                if (analysisThread_) {
+                    analysisThread_->wait();
+                    analysisThread_->deleteLater();
+                    analysisThread_ = nullptr;
+                }
+                if (ok) {
+                    analysisReady_ = true;
+                    emit analysisFinished(true, QString());
+                } else {
+                    emit analysisFinished(false, err);
+                }
+            },
+            Qt::QueuedConnection);
+    });
+    analysisThread_->start();
+}
+
+void WorkspaceController::stopAnalysis() {
+    ++analysisGen_;  // invalidate any in-flight delivery
+    if (analysisThread_) {
+        analyzer_.cancel();  // analyze() polls this between work items
+        analysisThread_->wait();
+        analysisThread_->deleteLater();
+        analysisThread_ = nullptr;
+    }
+    db_.reset();
+    analysisReady_ = false;
+}
+
+// ---- inventory -----------------------------------------------------------
 
 QList<WorkspaceController::FunctionInfo> WorkspaceController::functions() const {
     QList<FunctionInfo> out;
@@ -89,41 +168,31 @@ QList<QPair<dc::Addr, QString>> WorkspaceController::strings() const {
     return out;
 }
 
-QVector<WorkspaceController::DisasmLine> WorkspaceController::disassembleFunction(
-    dc::Addr addr) const {
-    QVector<DisasmLine> lines;
-    if (!view_) return lines;
+// ---- disassembly ---------------------------------------------------------
 
-    const dc::IArchBackend* backend = dc::backendFor(view_->arch());
-    if (!backend) return lines;  // arch has no decode backend yet
+// Shared linear-decode loop for disassembleFunction/disassembleRange.
+// Decodes [start, end) with the view's IArchBackend; undecodable bytes
+// resync by minInsnBytes and print as .byte lines. `guard` caps total
+// lines so a hostile extent cannot spin the UI.
+static QVector<WorkspaceController::DisasmLine> decodeRange(
+    const dc::ProgramView* view, const dc::ArchInfo& arch,
+    dc::Addr start, dc::Addr end, size_t maxLines) {
+    QVector<WorkspaceController::DisasmLine> lines;
+    const dc::IArchBackend* backend = dc::backendFor(view->arch());
+    if (!backend || end <= start) return lines;
 
-    // Extent: sized function symbol wins; otherwise bound by the
-    // containing section (matches buildFunction's size==0 fallback).
-    dc::Addr start = addr;
-    dc::Addr end = 0;
-    if (const dc::ElfSymbol* sym = view_->functionAt(addr)) {
-        start = sym->value;
-        if (sym->size != 0) end = start + sym->size;
-    }
-    if (end == 0 || end <= start) end = view_->sectionEnd(start);
-    if (end <= start) return lines;
-
-    const dc::ArchInfo& arch = archInfo();
     const size_t fetch = std::max<size_t>(backend->maxInsnBytes(), 1);
     dc::Addr pc = start;
-    // Decode halts are real (data in code, truncated tail); resync by the
-    // backend's minimum instruction size and cap total lines so a hostile
-    // extent cannot spin the UI.
     size_t guard = 0;
-    while (pc < end && guard++ < 200000) {
-        auto bytes = view_->view(pc, fetch);
+    while (pc < end && guard++ < maxLines) {
+        auto bytes = view->view(pc, fetch);
         if (!bytes || bytes->empty()) break;
         const size_t avail =
             std::min<size_t>(bytes->size(), static_cast<size_t>(end - pc));
         auto dec = backend->decode(
             std::span<const uint8_t>(bytes->data(), avail), pc);
 
-        DisasmLine line;
+        WorkspaceController::DisasmLine line;
         line.addr = pc;
         if (dec) {
             const size_t n = std::min<size_t>(dec->bytes.size(), avail);
@@ -144,62 +213,93 @@ QVector<WorkspaceController::DisasmLine> WorkspaceController::disassembleFunctio
             pc = dc::maskAddr(pc + static_cast<dc::Addr>(step), arch);
         } else {
             // Undecodable byte: show it as data and resync.
-            const size_t n = std::min<size_t>(avail, 4);
             line.bytes = QStringLiteral("(bad)");
             line.text = QStringLiteral(".byte 0x%1  ; %2")
                             .arg(pc, 0, 16)
                             .arg(QString::fromUtf8(dec.error.c_str()));
-            (void)n;
-            pc = dc::maskAddr(pc + static_cast<dc::Addr>(backend->minInsnBytes()), arch);
+            pc = dc::maskAddr(
+                pc + static_cast<dc::Addr>(backend->minInsnBytes()), arch);
         }
         lines.append(line);
     }
     return lines;
 }
 
-std::optional<dc::EmitDocument> WorkspaceController::decompileFunction(
-    dc::Addr addr, QString* error) const {
+QVector<WorkspaceController::DisasmLine> WorkspaceController::disassembleFunction(
+    dc::Addr addr) const {
+    if (!view_) return {};
+
+    // Extent: sized function symbol wins; otherwise bound by the
+    // containing section (matches buildFunction's size==0 fallback).
+    dc::Addr start = addr;
+    dc::Addr end = 0;
+    if (const dc::ElfSymbol* sym = view_->functionAt(addr)) {
+        start = sym->value;
+        if (sym->size != 0) end = start + sym->size;
+    }
+    if (end == 0 || end <= start) end = view_->sectionEnd(start);
+    if (end <= start) return {};
+
+    return decodeRange(view_, archInfo(), start, end, 200000);
+}
+
+QVector<WorkspaceController::DisasmLine> WorkspaceController::disassembleRange(
+    dc::Addr start, dc::Addr end, size_t maxLines) const {
+    if (!view_ || end <= start) return {};
+    return decodeRange(view_, archInfo(), start, end, maxLines);
+}
+
+// ---- decompile -----------------------------------------------------------
+
+bool WorkspaceController::functionSeed(dc::Addr addr, dc::ElfSymbol* sym,
+                                       QString* error) const {
     if (!view_) {
         if (error) *error = QStringLiteral("no image loaded");
-        return std::nullopt;
+        return false;
     }
 
-    // Resolve the buildFunction seed: exact function lookup first, then
-    // the function/symbol tables by entry address, then a synthesized
-    // sub_<addr> seed for executable addresses (mirrors Analyzer's
-    // reanalyzeFunction fallback).
-    dc::ElfSymbol sym;
+    // Exact function lookup first, then the function/symbol tables by
+    // entry address, then a synthesized sub_<addr> seed for executable
+    // addresses (mirrors Analyzer's reanalyzeFunction fallback).
     bool found = false;
     if (const dc::ElfSymbol* s = view_->functionAt(addr)) {
-        sym = *s;
+        *sym = *s;
         found = true;
     } else {
         for (const dc::ElfSymbol* s : view_->functions()) {
-            if (s->value == addr) { sym = *s; found = true; break; }
+            if (s->value == addr) { *sym = *s; found = true; break; }
         }
         if (!found) {
             for (const dc::ElfSymbol& s : view_->symbols()) {
-                if (s.value == addr) { sym = s; found = true; break; }
+                if (s.value == addr) { *sym = s; found = true; break; }
             }
         }
         if (!found) {
             for (const dc::ElfSymbol& s : view_->discoveredSymbols()) {
-                if (s.value == addr) { sym = s; found = true; break; }
+                if (s.value == addr) { *sym = s; found = true; break; }
             }
         }
-    }
-    if (!found) {
-        if (!view_->isExecutableAddress(addr)) {
-            if (error) *error = QStringLiteral("0x%1 is not an executable address")
-                                    .arg(addr, 0, 16);
-            return std::nullopt;
+        if (!found) {
+            if (!view_->isExecutableAddress(addr)) {
+                if (error)
+                    *error = QStringLiteral("0x%1 is not an executable address")
+                                 .arg(addr, 0, 16);
+                return false;
+            }
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "sub_%llx",
+                          static_cast<unsigned long long>(addr));
+            sym->name = buf;
+            sym->value = addr;
         }
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "sub_%llx",
-                      static_cast<unsigned long long>(addr));
-        sym.name = buf;
-        sym.value = addr;
     }
+    return true;
+}
+
+std::optional<dc::EmitDocument> WorkspaceController::decompileFunction(
+    dc::Addr addr, QString* error) const {
+    dc::ElfSymbol sym;
+    if (!functionSeed(addr, &sym, error)) return std::nullopt;
 
     // Same build sequence as cli/pipeline.cpp buildOne().
     const dc::ArchInfo& arch = archInfo();
@@ -222,4 +322,155 @@ std::optional<dc::EmitDocument> WorkspaceController::decompileFunction(
         /*frameSlots=*/nullptr, /*sourceLocs=*/nullptr,
         /*lineMarks=*/nullptr, arch);
     return doc;
+}
+
+// ---- xrefs ----------------------------------------------------------------
+
+QString WorkspaceController::labelFor(dc::Addr addr) const {
+    if (!view_ || addr == 0) return QStringLiteral("0x0");
+    if (const dc::ElfSymbol* s = view_->functionAt(addr)) {
+        if (!s->name.empty()) return QString::fromUtf8(s->name.c_str());
+        return QStringLiteral("sub_0x%1").arg(s->value, 0, 16);
+    }
+    // Exact-entry lookup across all symbol tables (functionAt may miss
+    // size-0 symbols that are not discovered-registered).
+    for (const dc::ElfSymbol* s : view_->functions()) {
+        if (s->value == addr)
+            return s->name.empty()
+                       ? QStringLiteral("sub_0x%1").arg(addr, 0, 16)
+                       : QString::fromUtf8(s->name.c_str());
+    }
+    for (const dc::ElfSymbol& s : view_->discoveredSymbols()) {
+        if (s.value == addr)
+            return s.name.empty()
+                       ? QStringLiteral("sub_0x%1").arg(addr, 0, 16)
+                       : QString::fromUtf8(s.name.c_str());
+    }
+    return QStringLiteral("0x%1").arg(addr, 0, 16);
+}
+
+namespace {
+
+const char* xrefKindName(uint8_t kind) {
+    switch (kind) {
+        case dc::kXrefCall:       return "call";
+        case dc::kXrefJump:       return "jump";
+        case dc::kXrefCondJump:   return "cond jump";
+        case dc::kXrefDataRead:   return "data read";
+        case dc::kXrefDataWrite:  return "data write";
+        case dc::kXrefDataOffset: return "data offset";
+        case dc::kXrefTailCall:   return "tail call";
+        default:                  return "xref";
+    }
+}
+
+}  // namespace
+
+QList<WorkspaceController::XrefRow>
+WorkspaceController::xrefsFor(dc::Addr addr) const {
+    QList<XrefRow> rows;
+    if (!view_) return rows;
+
+    dc::ElfSymbol sym;
+    QString err;
+    if (!functionSeed(addr, &sym, &err)) return rows;
+    const dc::Addr entry = sym.value;
+
+    // ---- callees: outgoing call edges from the lifted IR ----
+    // Mirrors cli/callgraph.cpp's collectCallTargets + disasm.cpp's
+    // collectXrefs call handling (raw lifted IR + resolved indirect
+    // targets; the db's xref table has no range query for "from inside
+    // [entry,end)", so the IR is the available source).
+    {
+        const dc::ArchInfo& arch = archInfo();
+        auto fn = dc::buildFunction(*view_, sym);
+        if (fn) {
+            dc::IndirectCallTargets multi;
+            dc::resolveIndirectCallTargets(*fn, *view_, &multi, arch);
+
+            std::set<dc::Addr> blockStarts;
+            for (const dc::BasicBlock& b : fn->blocks) blockStarts.insert(b.start);
+            const dc::Addr fnEnd = fn->address + fn->size;
+            auto inside = [&](dc::Addr a) {
+                return a >= fn->address && a < fnEnd;
+            };
+            std::set<std::tuple<dc::Addr, dc::Addr, std::string>> seen;
+            auto push = [&](dc::Addr from, dc::Addr to,
+                            const std::string& kind) {
+                if (to == 0 && kind != "call ?") return;
+                if (!seen.emplace(from, to, kind).second) return;
+                XrefRow r;
+                r.direction = QStringLiteral("callee");
+                r.kind = QString::fromStdString(kind);
+                r.from = from;
+                r.to = to;
+                r.fromText = labelFor(from);
+                r.toText = to == 0 ? QStringLiteral("?indirect?")
+                                   : labelFor(to);
+                r.jumpTo = to;
+                rows.append(r);
+            };
+
+            for (const dc::BasicBlock& block : fn->blocks) {
+                const dc::Addr blockFrom = block.term.insnAddr != 0
+                                               ? block.term.insnAddr
+                                               : block.start;
+                for (const dc::Stmt& stmt : block.stmts) {
+                    if (stmt.kind != dc::StmtKind::Call || !stmt.callee)
+                        continue;
+                    const dc::Addr from = stmt.insnAddr != 0
+                                              ? stmt.insnAddr
+                                              : block.start;
+                    if (stmt.callee->kind == dc::Expr::Kind::Imm) {
+                        push(from, static_cast<dc::Addr>(stmt.callee->imm),
+                             "call");
+                        continue;
+                    }
+                    const auto mi = multi.find(&stmt);
+                    if (mi == multi.end()) {
+                        push(from, 0, "call ?");
+                    } else {
+                        for (dc::Addr t : mi->second) push(from, t, "call");
+                    }
+                }
+                const dc::Terminator& term = block.term;
+                if (term.kind == dc::TermKind::TailCall) {
+                    push(blockFrom, term.target, "tail call");
+                } else if (term.kind == dc::TermKind::CondJump) {
+                    // An edge leaving the function extent is a conditional
+                    // tail call (same rule as collectCallTargets).
+                    if (!inside(term.target) &&
+                        !blockStarts.count(term.target))
+                        push(blockFrom, term.target, "tail call");
+                    if (!inside(term.fallthrough) &&
+                        !blockStarts.count(term.fallthrough))
+                        push(blockFrom, term.fallthrough, "tail call");
+                }
+            }
+        }
+    }
+
+    // ---- callers: xrefs recorded by the background Analyzer pass ----
+    // xrefsTo(entry) returns every edge targeting the function entry;
+    // `from` is the producing instruction inside the caller, resolved to
+    // its containing function for display.
+    if (db_ && analysisReady_) {
+        auto xr = db_->xrefsTo(entry);
+        if (xr) {
+            for (const dc::Xref& x : *xr) {
+                if (x.from == 0 && x.kind != dc::kXrefCall) continue;
+                XrefRow r;
+                r.direction = QStringLiteral("caller");
+                r.kind = QString::fromLatin1(xrefKindName(x.kind));
+                r.from = x.from;
+                r.to = x.to;
+                r.fromText = x.from == 0 ? QStringLiteral("?indirect?")
+                                         : labelFor(x.from);
+                r.toText = labelFor(x.to);
+                r.jumpTo = x.from;
+                rows.append(r);
+            }
+        }
+    }
+    return rows;
 }

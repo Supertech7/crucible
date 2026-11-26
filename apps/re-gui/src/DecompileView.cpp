@@ -9,17 +9,23 @@ DecompileView::DecompileView(QWidget* parent) : QTextEdit(parent) {
     setReadOnly(true);
     setLineWrapMode(QTextEdit::NoWrap);
     setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-    new CHeaderHighlighter(document());
+    highlighter_ = new CHeaderHighlighter(document());
 }
 
 void DecompileView::showDocument(const QString& title,
                                  const dc::EmitDocument& doc) {
     title_ = title;
+    // Install the emitter's token spans BEFORE the text lands so the
+    // highlighter's first pass is already span-driven; rehighlight()
+    // afterwards covers the queued reformat either way.
+    highlighter_->setTokenSpans(doc.spans);
     setPlainText(QString::fromUtf8(doc.text.c_str()));
+    highlighter_->rehighlight();
     document()->markContentsDirty(0, document()->characterCount());
 }
 
 void DecompileView::clearDocument() {
     title_.clear();
+    highlighter_->setTokenSpans({});
     clear();
 }

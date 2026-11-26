@@ -5,6 +5,7 @@
 #include "LinearDisasmView.hpp"
 #include "StringsDock.hpp"
 #include "WorkspaceController.hpp"
+#include "XrefsDock.hpp"
 
 #include "dc/arch.hpp"
 
@@ -30,6 +31,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             this, &MainWindow::onFunctionActivated);
     connect(disasmView_, &LinearDisasmView::addressActivated,
             this, &MainWindow::onFunctionActivated);
+    connect(stringsDock_, &StringsDock::stringActivated,
+            this, &MainWindow::onStringActivated);
+    connect(controller_, &WorkspaceController::analysisFinished,
+            this, &MainWindow::onAnalysisFinished);
 
     const QSettings settings(QStringLiteral("dc"), QStringLiteral("re-gui"));
     restoreGeometry(settings.value(QStringLiteral("geometry")).toByteArray());
@@ -50,9 +55,15 @@ void MainWindow::buildUi() {
     functionsDock_ = new FunctionListDock(this);
     addDockWidget(Qt::LeftDockWidgetArea, functionsDock_);
 
-    // Strings inventory (right).
+    // Strings inventory (right, top).
     stringsDock_ = new StringsDock(this);
     addDockWidget(Qt::RightDockWidgetArea, stringsDock_);
+
+    // Xrefs panel (right, below strings).
+    xrefsDock_ = new XrefsDock(this);
+    addDockWidget(Qt::RightDockWidgetArea, xrefsDock_);
+    connect(xrefsDock_, &XrefsDock::xrefActivated,
+            this, &MainWindow::onXrefActivated);
 
     // Linear disassembly (bottom) — the view itself is a QTableWidget,
     // so it needs a QDockWidget wrapper to live in a dock area.
@@ -94,6 +105,8 @@ void MainWindow::onOpenImage() {
 
 void MainWindow::onImageLoaded(const QString& path) {
     populateFunctionList();
+    lastXrefAddr_ = 0;
+    xrefsDock_->setNote(QStringLiteral("auto-analysis running…"));
 
     // Strings dock.
     QList<QPair<dc::Addr, QString>> strs = controller_->strings();
@@ -158,6 +171,56 @@ void MainWindow::onFunctionActivated(dc::Addr addr) {
                 .arg(addr, 0, 16)
                 .arg(error),
             10000);
+    }
+
+    refreshXrefs(addr);
+}
+
+void MainWindow::refreshXrefs(dc::Addr addr) {
+    lastXrefAddr_ = addr;
+    auto rows = controller_->xrefsFor(addr);
+    if (rows.isEmpty() && controller_->analysisRunning()) {
+        // Callees need the lifted IR; when even that fails (non-function
+        // address) the panel still shows the analysis status.
+        xrefsDock_->setNote(QStringLiteral("auto-analysis running…"));
+    } else if (rows.isEmpty() && !controller_->analysisReady()) {
+        xrefsDock_->setNote(QStringLiteral("no xrefs (analysis pending)"));
+    } else {
+        xrefsDock_->setRows(rows);
+    }
+}
+
+void MainWindow::onXrefActivated(dc::Addr addr) {
+    // Jump to the edge's far end: decompile + disassemble the function
+    // containing it (functionAt resolves interior addresses).
+    onFunctionActivated(addr);
+}
+
+void MainWindow::onStringActivated(dc::Addr addr) {
+    if (!controller_->hasImage() || addr == 0) return;
+    // Strings live in data sections — there is no function extent to
+    // decode, so show a bounded linear-decode window starting at the
+    // string address (mostly .byte lines for ASCII data, which at least
+    // exposes the raw bytes in the hex column).
+    disasmView_->setLines(
+        controller_->disassembleRange(addr, addr + 0x800, 256));
+    statusBar()->showMessage(
+        QStringLiteral("String at 0x%1 — linear decode window")
+            .arg(addr, 0, 16),
+        5000);
+}
+
+void MainWindow::onAnalysisFinished(bool ok, const QString& error) {
+    if (ok) {
+        statusBar()->showMessage(QStringLiteral("Auto-analysis complete"),
+                                 5000);
+        // Caller rows only exist once the db is populated — refresh the
+        // panel for whatever function is currently selected.
+        if (lastXrefAddr_ != 0) refreshXrefs(lastXrefAddr_);
+    } else {
+        statusBar()->showMessage(
+            QStringLiteral("Auto-analysis failed: %1").arg(error), 10000);
+        if (lastXrefAddr_ != 0) refreshXrefs(lastXrefAddr_);
     }
 }
 

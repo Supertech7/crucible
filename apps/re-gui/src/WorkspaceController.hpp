@@ -2,19 +2,24 @@
 
 // WorkspaceController — the Phase-4 engine/session seam (BUILD_PLAN
 // Phase 4, Workstream 1): the single object views talk to for image
-// loading, function/string inventory, disassembly text, and
-// decompilation. It wraps libdc in-process (ProgramView + the same
+// loading, function/string inventory, disassembly text, xref queries,
+// and decompilation. It wraps libdc in-process (ProgramView + the same
 // buildFunction/pass/emit pipeline the CLI uses) — never the CLI binary.
 //
-// Today the surface is pull-based (views call functions()/strings()/
-// decompileFunction() and read the results). Later slices add the
-// pub/sub notifications (CursorChanged, SymbolRenamed, TypeChanged,
-// FunctionInvalidated, BytesPatched, DebugStateChanged) and the
-// background worker pool with cancellation tokens described in the plan;
-// views should subscribe to controller signals rather than reaching into
-// dc:: types directly so that migration is localized here.
+// Pull API today (views call functions()/strings()/decompileFunction()/
+// xrefsFor() and read the results). The xref graph is powered by a
+// background Analyzer::analyze() pass into an in-memory ReprojDb that
+// runs on a worker thread after each successful openImage; views are
+// notified via analysisFinished. Later slices add the pub/sub
+// notifications (CursorChanged, SymbolRenamed, TypeChanged,
+// FunctionInvalidated, BytesPatched, DebugStateChanged) and a fuller
+// worker pool with cancellation tokens; views should subscribe to
+// controller signals rather than reaching into dc:: types directly so
+// that migration is localized here.
 
 #include "dc/arch.hpp"
+#include "dc/db.hpp"
+#include "dc/disasm.hpp"
 #include "dc/elf.hpp"
 #include "dc/emit.hpp"
 #include "dc/image.hpp"
@@ -25,6 +30,7 @@
 #include <QObject>
 #include <QPair>
 #include <QString>
+#include <QThread>
 #include <QVector>
 
 #include <cstdint>
@@ -49,6 +55,21 @@ public:
         QString text;    // formatted mnemonic + operands
     };
 
+    // One row of the xrefs panel. `direction` is "caller" for xrefs whose
+    // target is the queried function entry (someone references us) and
+    // "callee" for call edges originating inside the function extent.
+    // `jumpTo` is the address a double-click should navigate to (the
+    // caller's `from` site for callers, the callee target for callees).
+    struct XrefRow {
+        QString direction;
+        QString kind;      // "call", "tail call", "jump", ...
+        dc::Addr from = 0; // producing instruction address
+        dc::Addr to = 0;   // referenced address (0 = unresolved indirect)
+        QString fromText;  // resolved label for `from`
+        QString toText;    // resolved label for `to`
+        dc::Addr jumpTo = 0;
+    };
+
     explicit WorkspaceController(QObject* parent = nullptr);
     ~WorkspaceController() override;
 
@@ -65,7 +86,8 @@ public:
     // ImageProgramView (ELF64, PE/PE+, Mach-O, Intel HEX, S-record;
     // raw needs an explicit base and is not auto-detected). Emits
     // imageLoaded/imageLoadFailed; returns false with `error` filled on
-    // failure.
+    // failure. A successful load also kicks off background auto-analysis
+    // (see analysisFinished) which powers the xrefs panel.
     bool openImage(const QString& path, QString* error = nullptr);
 
     // ---- inventory (pull API; const, cheap) ----
@@ -80,6 +102,13 @@ public:
     // Empty when the arch has no backend or the extent is unreadable.
     QVector<DisasmLine> disassembleFunction(dc::Addr addr) const;
 
+    // Linear decode of an arbitrary [start, end) extent, capped at
+    // `maxLines` instructions — used for "jump to address" navigation
+    // into data (e.g. double-clicked strings), where no function extent
+    // exists. Same decode/resync rules as disassembleFunction.
+    QVector<DisasmLine> disassembleRange(dc::Addr start, dc::Addr end,
+                                         size_t maxLines = 512) const;
+
     // Runs the decompiler pipeline for the function at `addr` — the same
     // sequence cli/pipeline.cpp's buildOne() uses — and returns the
     // EmitDocument (text + token/source annotations). SYNCHRONOUS: runs
@@ -88,9 +117,27 @@ public:
     std::optional<dc::EmitDocument> decompileFunction(dc::Addr addr,
                                                       QString* error = nullptr) const;
 
+    // ---- xrefs ----
+    // True once the background Analyzer pass has populated the xref db
+    // for the current image (analysisFinished(true) has been delivered).
+    // Callee rows are available earlier — they come from the lifted IR,
+    // not the db.
+    bool analysisReady() const { return analysisReady_; }
+    bool analysisRunning() const { return analysisThread_ != nullptr; }
+
+    // Xrefs for the function containing `addr`: incoming call/jump edges
+    // recorded by the analyzer db ("caller" rows, needs analysisReady())
+    // plus outgoing call edges recovered from the function's lifted IR
+    // ("callee" rows, always available). Empty when no image is loaded.
+    QList<XrefRow> xrefsFor(dc::Addr addr) const;
+
 signals:
     void imageLoaded(const QString& path);
     void imageLoadFailed(const QString& path, const QString& error);
+    // Emitted on the GUI thread when the background analysis pass
+    // finishes (ok=false carries the failure text; a cancelled pass —
+    // caused by opening another image — is not reported).
+    void analysisFinished(bool ok, const QString& error);
 
 private:
     QString imagePath_;
@@ -107,4 +154,31 @@ private:
     // Arch descriptor for the passes (archById(view_->arch()), RV32
     // fallback for ids without a descriptor).
     const dc::ArchInfo& archInfo() const;
+
+    // Resolves the buildFunction seed for `addr` (functionAt, then the
+    // function/symbol/discovered tables by entry, then a synthesized
+    // sub_<addr> seed for executable addresses). Shared by
+    // decompileFunction and xrefsFor. Returns false with `error` filled.
+    bool functionSeed(dc::Addr addr, dc::ElfSymbol* sym,
+                      QString* error) const;
+
+    // Display name for an address: containing/entry function symbol,
+    // else "0x<hex>".
+    QString labelFor(dc::Addr addr) const;
+
+    // ---- background auto-analysis (xref db) ----
+    void startAnalysis();
+    void stopAnalysis();
+
+    // In-memory .reproj database the Analyzer fills on the worker
+    // thread; read on the GUI thread only after analysisReady_ is set
+    // (which happens in the queued analysisFinished delivery).
+    std::unique_ptr<dc::ReprojDb> db_;
+    dc::Analyzer analyzer_;
+    QThread* analysisThread_ = nullptr;
+    bool analysisReady_ = false;
+    // Bumped per analysis run; the queued analysisFinished delivery
+    // carries the generation it belongs to and drops itself when a newer
+    // run (or teardown) superseded it.
+    std::uint64_t analysisGen_ = 0;
 };
