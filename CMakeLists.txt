@@ -1590,6 +1590,26 @@ if(Python3_Interpreter_FOUND)
         FIXTURES_REQUIRED "sample_elf;stripped_elf" TIMEOUT 60)
 endif()
 
+# ===========================================================================
+# Signature corpus BUILDER (sigdb): buildSignatures over ProgramView +
+# mergeCorpora dedup/name-conflict resolution + text/binary emission.
+# Composes over sig.hpp's exportSignatureRange (added for the explicit
+# extent hint). Self-contained EOF block appended to minimize merge
+# friction; no CLI wiring yet (TODO(parent): --sig-build FILE flag).
+# ===========================================================================
+target_sources(dc PRIVATE src/sigdb.cpp)
+
+add_executable(dc_sigdb_tests tests/sigdb_tests.cpp)
+target_link_libraries(dc_sigdb_tests PRIVATE dc dc_arch)
+if(MINGW)
+    target_link_options(dc_sigdb_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_sigdb_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_sigdb_tests>")
+endif()
+add_test(NAME dc_sigdb_tests COMMAND dc_sigdb_tests)
+
 # PDB -> --image line-info tests (Phase 3): pdbSectionVa section-number
 # mapping and pdbLineInfo()'s contribution->module->C13-row ->
 # FnSourceLocs/FnLineMarks fill over the shared synthetic MSF/PDB

@@ -572,22 +572,26 @@ Result<std::vector<std::string>> extractSigTokens(
 // Public: export
 // ---------------------------------------------------------------------------
 
-Result<FuncSignature> exportSignature(
-    const ProgramView& view, Addr addr, std::string name,
+Result<FuncSignature> exportSignatureRange(
+    const ProgramView& view, Addr addr, Addr end, std::string name,
     const SigExtractOptions& opt) {
     const IArchBackend* backend = backendFor(view.arch());
     if (!backend)
         return Result<FuncSignature>::failure(
             "no arch backend for signature export");
 
-    Addr end = view.sectionEnd(addr);
-    if (const ElfSymbol* sym = view.functionAt(addr)) {
-        if (sym->size != 0 && addr + sym->size > addr) {
-            const Addr symEnd = addr + sym->size;
-            if (end == 0 || symEnd < end) end = symEnd;
+    if (end <= addr) {
+        // Derived-extent policy: symbol size when declared, else the
+        // containing section's end.
+        end = view.sectionEnd(addr);
+        if (const ElfSymbol* sym = view.functionAt(addr)) {
+            if (sym->size != 0 && addr + sym->size > addr) {
+                const Addr symEnd = addr + sym->size;
+                if (end == 0 || symEnd < end) end = symEnd;
+            }
         }
+        if (end <= addr) end = addr;  // extractSigTokens rejects end<=addr
     }
-    if (end <= addr) end = addr;  // extractSigTokens rejects end<=addr
 
     std::vector<std::string> raw;
     auto tokens = extractSigTokensImpl(view, *backend, addr, end,
@@ -648,13 +652,22 @@ Result<FuncSignature> exportSignature(
     }
     for (const std::string& t : sig.tokens) {
         const size_t bar = t.find('|');
-        const std::string_view m = t.substr(0, bar);
+        // NB: substr returns a temporary std::string — keep it as a
+        // string, NOT a string_view (dangling; observed as flaky
+        // kSigFeatCalls detection).
+        const std::string m = t.substr(0, bar);
         if (m == "jal" || m == "jalr" || m == "call" || m == "bl") {
             sig.features |= kSigFeatCalls;
             break;
         }
     }
     return Result<FuncSignature>::success(std::move(sig));
+}
+
+Result<FuncSignature> exportSignature(
+    const ProgramView& view, Addr addr, std::string name,
+    const SigExtractOptions& opt) {
+    return exportSignatureRange(view, addr, 0, std::move(name), opt);
 }
 
 // ---------------------------------------------------------------------------

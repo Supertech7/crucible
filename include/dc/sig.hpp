@@ -142,6 +142,14 @@ Result<FuncSignature> exportSignature(
     const ProgramView& view, Addr addr, std::string name = {},
     const SigExtractOptions& opt = {});
 
+// exportSignature with an explicit byte extent: `end` bounds decoding
+// directly (sigdb's SigBuildTarget::size hint). end <= addr falls back
+// to the same derived-extent policy as exportSignature, so callers can
+// pass 0/unknown uniformly.
+Result<FuncSignature> exportSignatureRange(
+    const ProgramView& view, Addr addr, Addr end, std::string name = {},
+    const SigExtractOptions& opt = {});
+
 // Stable arch tags for the text corpus: "rv32","rv64","x64","arm64",
 // "x86","arm","sleigh". archFromTag is the inverse (false on unknown).
 std::string archTag(ArchId arch);
