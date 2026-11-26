@@ -1,19 +1,68 @@
 # RISC-V Decompiler — VS Code Extension
 
-Thin client over the [`riscv-decomp`](../README.md) CLI. Decompiles RV32IMC/RVC
+Client over the [`riscv-decomp`](../README.md) CLI/daemon. Decompiles RV32IMC/RVC
 ELF binaries to pseudo-C without modifying the decompiler itself.
+
+## Architecture
+
+All operations go through a single `Backend` (extension.js) with a pluggable
+transport:
+
+1. **`riscv-decomp --rpc` daemon (preferred).** On first use the extension
+   probes `riscv-decomp --help` for a `--rpc` flag; if present it spawns one
+   persistent `riscv-decomp --rpc` process per workspace and speaks
+   newline-delimited JSON on stdio:
+
+   ```
+   -> {"id":1,"method":"decompile","params":{"elf":"...","func":"main"}}
+   <- {"id":1,"result":"..."}            // or {"id":1,"error":{"message":"..."}}
+   ```
+
+   Requests are correlated by `id`, every request times out
+   (`riscvDecomp.rpcTimeoutMs`, default 5 s), daemon exits reject pending
+   requests and trigger a respawn (max 3 consecutive failures, then permanent
+   CLI fallback). Methods: `inventory`, `decompile`, `disasm`, `xrefs`,
+   `callers`, `callees`, `emulate`, `rename`, `setType`. Text methods may
+   return a string or `{"text": "..."}`; `inventory` returns
+   `{"entry","functions":[...]}`.
+
+2. **Per-invocation CLI (fallback).** If `--rpc` is absent from `--help`, the
+   spawn fails, or the daemon dies repeatedly, the same methods map onto the
+   classic flags: `--json`, `--func`/`--with-callees`, `--dump-disasm`,
+   `--xrefs`, `--list-callers`, `--list-callees`, `--emulate`.
 
 ## Features
 
 - **Functions tree view** — every `*.elf` in the workspace, inventoried via
   `riscv-decomp --json` (name, address, size).
-- **Decompile** — pseudo-C in a side webview panel with C syntax highlighting.
-  Works on tree items (context menu) or via quick-pick from the command palette.
+- **Decompile** (`F5` / `Ctrl+F5`) — pseudo-C in a side webview panel with C
+  syntax highlighting. Known function names are clickable and navigate to
+  that function's decompilation.
+- **Disassemble** — `DISASM` block per function (asm highlighting); the CLI
+  fallback extracts the disassembly section from `--dump-disasm` output.
+- **Xrefs** — callers (`--list-callers`), callees (`--list-callees`) and data
+  references (`--xrefs`) in one panel; function names are clickable.
+- **Synchronized views** — Decompile/Disassembly/Xrefs are singleton panels
+  per kind; `RISC-V Decomp: Refresh Open Decompiler Views` re-fetches all
+  open panels for the last selected function.
+- **Decompile Symbol at Cursor** — resolves the word/selection under the
+  editor cursor (exact match, then unique substring) to a function.
 - **Decompile with Callees** — `--with-callees` expansion.
-- **Rename / Type Override** — `--rename OLD=NEW` and `--type FUNC=SIG`
-  overrides, persisted per-workspace and applied to every later invocation.
+- **Rename / Type Override** — workspace overrides passed as `--rename` /
+  `--type` on every invocation, persisted per-workspace. If
+  `riscvDecomp.dbFile` points to a `.reproj` database, edits are also pushed
+  via `--db-rename` / `--db-type` (best-effort; failures are logged, never
+  block the override). The rpc daemon `rename`/`setType` methods are tried
+  first when available.
 - **Emulate** — `--emulate FUNC a0 a1 ...` with results in a notification.
 - **Copy Pseudo-C** — copies the most recent decompilation to the clipboard.
+
+## Commands
+
+All commands live under the **RISC-V Decomp** category. Tree items expose
+Decompile / Decompile+Callees / Disassemble / Xrefs / Rename / Set Type /
+Emulate / Decompile-at-item in the context menu; the editor context menu has
+Decompile Symbol at Cursor, Disassemble and Xrefs.
 
 ## Setup
 
@@ -24,16 +73,40 @@ ELF binaries to pseudo-C without modifying the decompiler itself.
 3. If auto-detection fails, set `riscvDecomp.executable` in settings to the
    absolute path of `riscv-decomp.exe`.
 
-## Commands
+## Self-test (no VS Code, no real daemon)
 
-All commands live under the **RISC-V Decomp** category and on the Functions
-tree item context menu. `RISC-V Decomp: Refresh Functions` rescans the
-workspace for `.elf` files and re-inventories them.
+```
+cd vscode
+node selftest.js
+```
+
+`selftest.js` runs `extension.js` under plain Node (the `vscode` module is
+optional at load time) and exercises `DaemonClient`/`Backend` against
+`mock_rpc.js`, which emulates both `--rpc` (JSON-lines) and the CLI flags.
+Covers: spawn, request/response correlation, 5 s-class timeouts, RPC errors,
+daemon death → respawn → CLI fallback, and the pure CLI path.
+
+## Manual test steps
+
+1. `node --check extension.js && node selftest.js` — all tests pass.
+2. In VS Code: open a workspace with an `.elf`, run
+   `RISC-V Decomp: Refresh Functions`. Check the Output channel
+   "RISC-V Decomp" for `rpc daemon started` (when `--rpc` exists) or
+   `no --rpc flag; using CLI fallback`.
+3. `F5`/`Ctrl+F5` or the tree context menu → Decompile; click a highlighted
+   function name inside the panel to navigate.
+4. Disassemble / Xrefs from the same context menu; `Refresh Open Decompiler
+   Views` re-syncs open panels.
+5. Put the cursor on a function name in any editor and run
+   `Decompile Symbol at Cursor`.
+6. Rename / Set Type on a tree item; verify the next decompile reflects the
+   override. With `riscvDecomp.dbFile` set to a `.reproj`, check
+   `sqlite3 db '.tables'`/re-decompile to confirm the edit landed.
 
 ## Notes
 
-- The extension shells out to the CLI per operation — no in-process linking,
-  so it always reflects the current binary.
 - Overrides are stored in VS Code workspace state (not the `.dcproj` project
   format); use `--save`/`--load` on the CLI for portable project files.
 - `.elf` files inside `node_modules`/`.git` are ignored.
+- DAP debug integration is not yet wired; the decompiler exposes `--emulate`
+  for function-level execution and a GDB stub is a separate workstream.

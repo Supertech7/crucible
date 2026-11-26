@@ -1,0 +1,147 @@
+// selftest.js — exercise DaemonClient + Backend against mock_rpc.js.
+// Run:  node selftest.js        (from the vscode/ directory)
+// No vscode API or npm deps required.
+
+'use strict';
+const path = require('path');
+const cp = require('child_process');
+const { DaemonClient, Backend, cliArgs, extractDisasm } = require('./extension.js');
+
+const MOCK = path.join(__dirname, 'mock_rpc.js');
+let failures = 0;
+
+function check(name, cond, extra) {
+    if (cond) { console.log(`  ok   ${name}`); }
+    else { failures++; console.log(`  FAIL ${name}${extra ? ' — ' + extra : ''}`); }
+}
+
+function runProcess(cmd, args, timeoutMs) {
+    return new Promise((resolve, reject) => {
+        cp.execFile(cmd, args, { timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, windowsHide: true },
+            (err, stdout, stderr) => {
+                if (err) { err.stdout = stdout; err.stderr = stderr; reject(err); }
+                else resolve(stdout);
+            });
+    });
+}
+
+// cliRunner that invokes the mock in CLI mode: node mock_rpc.js <args>
+const cliRunner = (args, t) => runProcess(process.execPath, [MOCK, ...args], t);
+
+function makeBackend(extra) {
+    return new Backend(Object.assign({
+        resolveExe: async () => 'mock-riscv-decomp',
+        cliRunner,
+        getOverrides: () => ({ renames: { old: 'new' }, types: { add: 'int(void)' } }),
+        rpcTimeoutMs: () => 400,
+        cliTimeoutMs: () => 5000,
+        log: () => {},
+        onError: () => {}
+    }, extra || {}));
+}
+
+async function expectThrow(name, fn, code) {
+    try {
+        await fn();
+        check(name, false, 'expected throw');
+    } catch (e) {
+        check(name, e.code === code, `got code=${e.code} msg=${e.message}`);
+    }
+}
+
+async function main() {
+    console.log('== DaemonClient: spawn + request/response ==');
+    {
+        const d = new DaemonClient({
+            resolveExe: async () => 'x',
+            spawnSpec: { command: process.execPath, args: [MOCK, '--rpc'] },
+            timeoutMs: 400,
+            log: () => {}
+        });
+        check('ensure() starts daemon', await d.ensure() === true);
+        const r = await d.request('ping', {});
+        check('ping -> pong', r && r.pong === true);
+        const inv = await d.request('inventory', { elf: 'a.elf' });
+        check('inventory returns functions', Array.isArray(inv.functions) && inv.functions.length === 3);
+        const dec = await d.request('decompile', { elf: 'a.elf', func: 'main' });
+        check('decompile returns text', typeof dec === 'string' && dec.includes('main'));
+        await expectThrow('slow method times out', () => d.request('slow', {}, 200), 'TIMEOUT');
+        await expectThrow('unknown method -> RPC_ERROR', () => d.request('bogus', {}), 'RPC_ERROR');
+        d.kill();
+        await expectThrow('request after kill -> UNAVAILABLE', () => d.request('ping', {}), 'UNAVAILABLE');
+    }
+
+    console.log('== Backend: daemon path ==');
+    {
+        const b = makeBackend({ spawnSpec: { command: process.execPath, args: [MOCK, '--rpc'] } });
+        const inv = await b.call('inventory', { elf: 'x.elf' });
+        check('inventory via daemon', inv && inv.functions && inv.functions[0].name === 'add');
+        const dec = await b.call('decompile', { elf: 'x.elf', func: 'helper' });
+        check('decompile via daemon', typeof dec === 'string' && dec.includes('helper'));
+        const dsm = await b.call('disasm', { elf: 'x.elf', func: 'add' });
+        check('disasm via daemon extracts DISASM block', dsm.includes('DISASM add') && !dsm.includes('uint32_t add('));
+        const callers = await b.call('callers', { elf: 'x.elf', func: 'add' });
+        check('callers via daemon', callers.includes('main'));
+        const emu = await b.call('emulate', { elf: 'x.elf', func: 'add', args: ['1'] });
+        check('emulate via daemon', String(emu).includes('42'));
+        const rn = await b.call('rename', { elf: 'x.elf', old: 'a', new: 'b' });
+        check('rename via daemon ok', rn && rn.ok === true);
+        b.daemon.kill();
+    }
+
+    console.log('== Backend: CLI fallback path ==');
+    {
+        const b = makeBackend(); // no spawnSpec; resolveExe returns non-null,
+        // ensure() will try --help via runProcess(exe=['mock-riscv-decomp'])
+        // which fails -> still attempts spawn of 'mock-riscv-decomp' -> fails.
+        // To exercise pure CLI deterministically, force cli state:
+        b.daemon.state = 'cli';
+        const inv = await b.call('inventory', { elf: 'x.elf' });
+        check('inventory via CLI', inv && inv.functions && inv.functions.length === 3);
+        const dec = await b.call('decompile', { elf: 'x.elf', func: 'main', withCallees: true });
+        check('decompile via CLI', typeof dec === 'string' && dec.includes('main'));
+        const dsm = await b.call('disasm', { elf: 'x.elf', func: 'add' });
+        check('disasm via CLI strips pseudo-C', dsm.includes('DISASM add') && !dsm.includes('uint32_t add('));
+        const callers = await b.call('callers', { elf: 'x.elf', func: 'add' });
+        check('callers via CLI', callers.includes('main'));
+        const emu = await b.call('emulate', { elf: 'x.elf', func: 'add', args: [] });
+        check('emulate via CLI', String(emu).includes('42'));
+    }
+
+    console.log('== Backend: daemon death -> CLI fallback ==');
+    {
+        const b = makeBackend({ spawnSpec: { command: process.execPath, args: [MOCK, '--rpc'] } });
+        await b.call('inventory', { elf: 'x.elf' });
+        b.daemon.kill(); // pending none; state stays 'daemon' w/ failures=0
+        // next call: ensure() sees child==null, failures<3 -> respawns mock
+        const inv2 = await b.call('inventory', { elf: 'x.elf' });
+        check('respawn after kill works', inv2 && inv2.functions && inv2.functions.length === 3);
+        b.daemon.state = 'cli';
+        const inv3 = await b.call('inventory', { elf: 'x.elf' });
+        check('cli fallback after state=cli', inv3 && inv3.functions && inv3.functions.length === 3);
+        b.daemon.kill();
+    }
+
+    console.log('== helpers ==');
+    {
+        const args = cliArgs('decompile', { elf: 'e.elf', func: 'f', withCallees: true },
+            { renames: { a: 'b' }, types: { f: 'void()' } });
+        check('cliArgs decompose+overrides',
+            args.includes('--rename') && args.includes('a=b') && args.includes('--type') &&
+            args.includes('f=void()') && args.includes('--with-callees') && args.includes('--func') &&
+            args[args.length - 1] === 'e.elf');
+        const dsm = extractDisasm(disasmLike());
+        check('extractDisasm cuts pseudo-C', dsm.includes('DISASM') && !dsm.includes('uint32_t'));
+    }
+
+    console.log(failures === 0 ? '\nALL TESTS PASSED' : `\n${failures} TEST(S) FAILED`);
+    process.exit(failures === 0 ? 0 : 1);
+}
+
+function disasmLike() {
+    return 'DISASM add @ 0x1000 (64 bytes, 2 blocks)\n' +
+        '  block 0 [0x1000..0x1010]\n    1000: addi sp,sp,-16\n\n' +
+        '/* add @ 0x1000 */\nuint32_t add(uint32_t a) { return a; }\n';
+}
+
+main().catch((e) => { console.error('selftest crashed:', e); process.exit(2); });

@@ -14,7 +14,18 @@
   ],
   "activationEvents": [
     "onView:riscvDecomp.functions",
-    "onCommand:riscvDecomp.refresh"
+    "onCommand:riscvDecomp.refresh",
+    "onCommand:riscvDecomp.decompile",
+    "onCommand:riscvDecomp.decompileCallees",
+    "onCommand:riscvDecomp.disassemble",
+    "onCommand:riscvDecomp.xrefs",
+    "onCommand:riscvDecomp.navigate",
+    "onCommand:riscvDecomp.syncViews",
+    "onCommand:riscvDecomp.rename",
+    "onCommand:riscvDecomp.typeOverride",
+    "onCommand:riscvDecomp.emulate",
+    "onCommand:riscvDecomp.copyC",
+    "onCommand:riscvDecomp.clearOverrides"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -40,6 +51,10 @@
       { "command": "riscvDecomp.refresh", "title": "Refresh Functions", "category": "RISC-V Decomp", "icon": "$(refresh)" },
       { "command": "riscvDecomp.decompile", "title": "Decompile Function", "category": "RISC-V Decomp" },
       { "command": "riscvDecomp.decompileCallees", "title": "Decompile with Callees", "category": "RISC-V Decomp" },
+      { "command": "riscvDecomp.disassemble", "title": "Disassemble Function", "category": "RISC-V Decomp", "icon": "$(list-flat)" },
+      { "command": "riscvDecomp.xrefs", "title": "Show Xrefs (Callers/Callees/Refs)", "category": "RISC-V Decomp", "icon": "$(references)" },
+      { "command": "riscvDecomp.navigate", "title": "Decompile Symbol at Cursor", "category": "RISC-V Decomp" },
+      { "command": "riscvDecomp.syncViews", "title": "Refresh Open Decompiler Views", "category": "RISC-V Decomp" },
       { "command": "riscvDecomp.rename", "title": "Rename Function", "category": "RISC-V Decomp" },
       { "command": "riscvDecomp.typeOverride", "title": "Set Type Override", "category": "RISC-V Decomp" },
       { "command": "riscvDecomp.emulate", "title": "Emulate Function", "category": "RISC-V Decomp" },
@@ -53,11 +68,23 @@
       "view/item/context": [
         { "command": "riscvDecomp.decompile", "when": "view == riscvDecomp.functions && viewItem =~ /function/", "group": "inline" },
         { "command": "riscvDecomp.decompileCallees", "when": "view == riscvDecomp.functions && viewItem =~ /function/" },
+        { "command": "riscvDecomp.disassemble", "when": "view == riscvDecomp.functions && viewItem =~ /function/" },
+        { "command": "riscvDecomp.xrefs", "when": "view == riscvDecomp.functions && viewItem =~ /function/" },
+        { "command": "riscvDecomp.navigate", "when": "view == riscvDecomp.functions && viewItem =~ /function/", "group": "navigation" },
         { "command": "riscvDecomp.rename", "when": "view == riscvDecomp.functions && viewItem =~ /function/" },
         { "command": "riscvDecomp.typeOverride", "when": "view == riscvDecomp.functions && viewItem =~ /function/" },
         { "command": "riscvDecomp.emulate", "when": "view == riscvDecomp.functions && viewItem =~ /function/" }
+      ],
+      "editor/context": [
+        { "command": "riscvDecomp.navigate", "when": "editorTextFocus", "group": "navigation" },
+        { "command": "riscvDecomp.disassemble", "when": "editorTextFocus", "group": "1_riscv" },
+        { "command": "riscvDecomp.xrefs", "when": "editorTextFocus", "group": "1_riscv" }
       ]
     },
+    "keybindings": [
+      { "command": "riscvDecomp.decompile", "key": "ctrl+f5", "when": "editorTextFocus || view == riscvDecomp.functions" },
+      { "command": "riscvDecomp.decompile", "key": "f5", "when": "!inDebugMode" }
+    ],
     "configuration": {
       "title": "RISC-V Decompiler",
       "properties": {
@@ -69,7 +96,17 @@
         "riscvDecomp.timeoutMs": {
           "type": "number",
           "default": 120000,
-          "description": "Per-invocation timeout in milliseconds."
+          "description": "Per-invocation CLI timeout in milliseconds."
+        },
+        "riscvDecomp.rpcTimeoutMs": {
+          "type": "number",
+          "default": 5000,
+          "description": "Timeout for each request to the `riscv-decomp --rpc` daemon."
+        },
+        "riscvDecomp.dbFile": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to a .reproj database. When set, Rename/Set Type also push --db-rename/--db-type edits into it."
         }
       }
     }

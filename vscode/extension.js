@@ -1,32 +1,48 @@
 // riscv-decomp VS Code extension.
-// Thin client over the riscv-decomp CLI: discovers *.elf files in the
-// workspace, lists functions via `--json`, and renders pseudo-C in a
-// webview panel. Rename/type overrides are kept per-workspace in
-// workspaceState and passed as --rename/--type on every invocation.
+//
+// Phase 4.3: pluggable transport. All decompiler operations go through a
+// Backend that prefers a persistent `riscv-decomp --rpc` stdio daemon
+// (newline-delimited JSON: {id, method, params} -> {id, result|error}) and
+// transparently falls back to per-invocation CLI calls when the daemon is
+// unavailable (flag absent from --help, spawn failure, or repeated exits).
+//
+// Rename/type overrides are kept per-workspace in workspaceState and passed
+// as --rename/--type on every CLI invocation; when riscvDecomp.dbFile points
+// at a .reproj database the same edits are also pushed via --db-rename /
+// --db-type.
 
-const vscode = require('vscode');
+let vscode = null;
+try { vscode = require('vscode'); } catch (_) { /* plain-node selftest */ }
 const cp = require('child_process');
 const path = require('path');
 
 const VIEW_ID = 'riscvDecomp.functions';
 const TIMEOUT_FALLBACK = 120000;
+const RPC_TIMEOUT_DEFAULT = 5000;
+const MAX_DAEMON_FAILURES = 3;
 
-let output;
-let provider;
+let output = null;
+let provider = null;
 let exePath = null;
 let elfFiles = [];
 // elf fsPath -> { functions: [{name, addr, size}], overrides: {renames: {}, types: {}} }
 const bins = new Map();
-// panel -> last pseudo-C text is overkill; keep the most recent source.
 let lastCText = null;
+// kind ('decompile'|'disasm'|'xrefs') -> { panel, elf, func }
+const panels = {};
+let lastSel = null; // { elf, name, func } most recent selection, for view sync
+let backend = null;
+let providerContext = null;
 
 function log(msg) {
-    output.appendLine(`[${new Date().toLocaleTimeString()}] ${msg}`);
+    const line = `[${new Date().toLocaleTimeString()}] ${msg}`;
+    if (output) output.appendLine(line); else console.log(line);
 }
 
 // ---------- executable resolution ----------
 
 async function resolveExe() {
+    if (!vscode) return null;
     const cfg = vscode.workspace.getConfiguration('riscvDecomp').get('executable');
     if (cfg && cfg.trim()) return cfg.trim();
     if (exePath) return exePath;
@@ -72,7 +88,319 @@ function runProcess(cmd, args, timeoutMs) {
 }
 
 function timeoutMs() {
+    if (!vscode) return TIMEOUT_FALLBACK;
     return vscode.workspace.getConfiguration('riscvDecomp').get('timeoutMs') || TIMEOUT_FALLBACK;
+}
+
+function rpcTimeoutMs() {
+    if (!vscode) return RPC_TIMEOUT_DEFAULT;
+    return vscode.workspace.getConfiguration('riscvDecomp').get('rpcTimeoutMs') || RPC_TIMEOUT_DEFAULT;
+}
+
+function dbFilePath() {
+    if (!vscode) return '';
+    return (vscode.workspace.getConfiguration('riscvDecomp').get('dbFile') || '').trim();
+}
+
+// ---------- daemon client (pluggable transport) ----------
+
+function rpcError(code, message) {
+    const e = new Error(message);
+    e.code = code;
+    return e;
+}
+
+// Newline-delimited JSON-RPC-ish protocol over `riscv-decomp --rpc` stdio:
+//   -> {"id":N,"method":"decompile","params":{...}}
+//   <- {"id":N,"result": ...}  or  {"id":N,"error":{"message":"..."}}
+// result may be a string (text methods) or an object (e.g. inventory).
+class DaemonClient {
+    constructor(opts) {
+        this.resolveExe = opts.resolveExe;
+        this.spawnSpec = opts.spawnSpec || null; // {command, args} test hook
+        this.timeoutMs = opts.timeoutMs || RPC_TIMEOUT_DEFAULT;
+        this.onError = opts.onError || (() => {});
+        this.log = opts.log || (() => {});
+        this.child = null;
+        this.nextId = 1;
+        this.pending = new Map(); // id -> {resolve, reject, timer}
+        this.buf = '';
+        this.state = 'unknown';  // 'unknown' | 'daemon' | 'cli'
+        this.failures = 0;
+        this.helpChecked = false;
+    }
+
+    get available() { return this.state === 'daemon'; }
+
+    // Decide whether the daemon can be used; spawn it if so. Returns bool.
+    async ensure() {
+        if (this.state === 'cli') return false;
+        if (this.child) return true;
+        if (this.failures >= MAX_DAEMON_FAILURES) {
+            this.state = 'cli';
+            this.log('rpc daemon failed repeatedly; falling back to per-invocation CLI');
+            return false;
+        }
+        if (this.spawnSpec) return this._start();
+        if (!this.helpChecked) {
+            this.helpChecked = true;
+            try {
+                const exe = await this.resolveExe();
+                if (!exe) { this.state = 'cli'; return false; }
+                const out = await runProcess(exe, ['--help'], 8000);
+                if (!/(^|\s)--rpc(\s|$)/m.test(out)) {
+                    this.state = 'cli';
+                    this.log('riscv-decomp --help has no --rpc flag; using CLI fallback');
+                    return false;
+                }
+            } catch (e) {
+                this.log(`--help probe failed (${e.message}); will attempt --rpc spawn anyway`);
+            }
+        }
+        return this._start();
+    }
+
+    _start() {
+        const spec = this.spawnSpec;
+        let command, args;
+        if (spec) {
+            command = spec.command; args = spec.args;
+        } else {
+            // resolveExe is async; callers reach here only via ensure() which
+            // already probed it, but re-resolve defensively.
+            return this._startAsync();
+        }
+        return this._spawn(command, args);
+    }
+
+    async _startAsync() {
+        const exe = await this.resolveExe();
+        if (!exe) { this.state = 'cli'; return false; }
+        return this._spawn(exe, ['--rpc']);
+    }
+
+    _spawn(command, args) {
+        try {
+            const child = cp.spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+            this.child = child;
+            this.state = 'daemon';
+            this.buf = '';
+            child.stdout.setEncoding('utf8');
+            child.stdout.on('data', (d) => this._onData(d));
+            child.stderr.setEncoding('utf8');
+            child.stderr.on('data', (d) => this.log(`daemon stderr: ${String(d).trim()}`));
+            child.on('error', (e) => {
+                this.log(`daemon spawn error: ${e.message}`);
+                this._onExit();
+            });
+            child.on('exit', () => this._onExit());
+            this.log(`rpc daemon started: ${command} ${args.join(' ')}`);
+            return true;
+        } catch (e) {
+            this.failures++;
+            this.log(`daemon spawn failed: ${e.message}`);
+            return false;
+        }
+    }
+
+    _onData(chunk) {
+        this.buf += chunk;
+        let idx;
+        while ((idx = this.buf.indexOf('\n')) >= 0) {
+            const line = this.buf.slice(0, idx).trim();
+            this.buf = this.buf.slice(idx + 1);
+            if (line) this._handleLine(line);
+        }
+    }
+
+    _handleLine(line) {
+        let msg;
+        try { msg = JSON.parse(line); } catch (_) { this.log(`daemon: non-JSON line ignored: ${line.slice(0, 120)}`); return; }
+        if (msg.id === undefined || msg.id === null) { this.log(`daemon: response without id ignored`); return; }
+        const p = this.pending.get(msg.id);
+        if (!p) return; // timed-out or stale
+        this.pending.delete(msg.id);
+        clearTimeout(p.timer);
+        if (msg.error !== undefined && msg.error !== null) {
+            const emsg = typeof msg.error === 'string' ? msg.error : (msg.error.message || JSON.stringify(msg.error));
+            p.reject(rpcError('RPC_ERROR', emsg));
+        } else {
+            p.resolve(msg.result);
+        }
+    }
+
+    _onExit() {
+        const wasDaemon = this.state === 'daemon';
+        this.child = null;
+        this.buf = '';
+        for (const [, p] of this.pending) {
+            clearTimeout(p.timer);
+            p.reject(rpcError('UNAVAILABLE', 'rpc daemon exited'));
+        }
+        this.pending.clear();
+        if (wasDaemon) {
+            this.failures++;
+            this.log(`rpc daemon exited (failure ${this.failures}/${MAX_DAEMON_FAILURES})`);
+            if (this.failures >= MAX_DAEMON_FAILURES) this.state = 'cli';
+        }
+    }
+
+    // Send one request. Rejects with code UNAVAILABLE when no live daemon,
+    // TIMEOUT on timeout, RPC_ERROR on daemon-side error.
+    request(method, params, timeoutMs) {
+        timeoutMs = timeoutMs || this.timeoutMs;
+        return new Promise((resolve, reject) => {
+            const child = this.child;
+            if (!child || this.state !== 'daemon') {
+                reject(rpcError('UNAVAILABLE', 'rpc daemon not running'));
+                return;
+            }
+            const id = this.nextId++;
+            const timer = setTimeout(() => {
+                this.pending.delete(id);
+                reject(rpcError('TIMEOUT', `rpc ${method} timed out after ${timeoutMs}ms`));
+            }, timeoutMs);
+            this.pending.set(id, { resolve, reject, timer });
+            try {
+                child.stdin.write(JSON.stringify({ id, method, params: params || {} }) + '\n');
+            } catch (e) {
+                this.pending.delete(id);
+                clearTimeout(timer);
+                reject(rpcError('UNAVAILABLE', `rpc daemon write failed: ${e.message}`));
+            }
+        });
+    }
+
+    kill() {
+        if (this.child) {
+            try { this.child.kill(); } catch (_) { /* already gone */ }
+            this.child = null;
+        }
+        for (const [, p] of this.pending) {
+            clearTimeout(p.timer);
+            p.reject(rpcError('UNAVAILABLE', 'daemon shut down'));
+        }
+        this.pending.clear();
+    }
+}
+
+// ---------- backend: daemon-first, CLI fallback ----------
+
+// Maps an RPC method + params to CLI argv (without the exe).
+function cliArgs(method, p, overrides) {
+    const oargs = [];
+    for (const [oldName, newName] of Object.entries(overrides.renames || {}))
+        oargs.push('--rename', `${oldName}=${newName}`);
+    for (const [fn, sig] of Object.entries(overrides.types || {}))
+        oargs.push('--type', `${fn}=${sig}`);
+    switch (method) {
+        case 'inventory':
+            return ['--json', p.elf];
+        case 'decompile': {
+            const a = [...oargs];
+            if (p.withCallees) a.push('--with-callees');
+            a.push('--func', p.func, p.elf);
+            return a;
+        }
+        case 'disasm':
+            return [...oargs, '--dump-disasm', '--func', p.func, p.elf];
+        case 'xrefs': {
+            const a = [...oargs, '--xrefs'];
+            if (p.func) a.push('--func', p.func);
+            a.push(p.elf);
+            return a;
+        }
+        case 'callers':
+            return [...oargs, '--list-callers', '--func', p.func, p.elf];
+        case 'callees':
+            return [...oargs, '--list-callees', '--func', p.func, p.elf];
+        case 'emulate':
+            return [...oargs, '--emulate', p.func, ...(p.args || []), p.elf];
+        case 'rename':
+        case 'setType':
+            return null; // session edits — handled by applyOverride, not argv
+        default:
+            throw new Error(`unknown backend method: ${method}`);
+    }
+}
+
+// --dump-disasm prints the DISASM block, then the pseudo-C emission whose
+// per-function header starts with `/* name @ 0xADDR */`. Extract just the
+// disassembly section for the Disassembly view.
+function extractDisasm(text) {
+    const start = text.indexOf('DISASM ');
+    if (start < 0) return text;
+    const lines = text.slice(start).split('\n');
+    const out = [];
+    for (const l of lines) {
+        if (out.length && /^\s*\/\*/.test(l)) break; // start of pseudo-C
+        out.push(l);
+    }
+    const joined = out.join('\n').trimEnd();
+    return joined.split('\n').length >= 3 ? joined : text;
+}
+
+class Backend {
+    // opts: { resolveExe, spawnSpec?, cliRunner?, getOverrides(elf),
+    //         rpcTimeoutMs(), cliTimeoutMs(), log(), onError(msg) }
+    constructor(opts) {
+        this.opts = opts;
+        this.daemon = new DaemonClient({
+            resolveExe: opts.resolveExe,
+            spawnSpec: opts.spawnSpec || null,
+            timeoutMs: opts.rpcTimeoutMs ? opts.rpcTimeoutMs() : RPC_TIMEOUT_DEFAULT,
+            log: opts.log,
+            onError: opts.onError
+        });
+    }
+
+    async call(method, params) {
+        const exe = await this.opts.resolveExe();
+        if (!exe) throw new Error('riscv-decomp executable not found');
+        if (await this.daemon.ensure()) {
+            try {
+                const res = await this.daemon.request(method, params, this.opts.rpcTimeoutMs ? this.opts.rpcTimeoutMs() : undefined);
+                return this._normalize(method, res);
+            } catch (e) {
+                if (e.code === 'UNAVAILABLE') {
+                    this.opts.log(`rpc ${method} unavailable (${e.message}); using CLI`);
+                } else {
+                    throw e; // TIMEOUT / RPC_ERROR surface to the caller
+                }
+            }
+        }
+        return this._cli(method, params, exe);
+    }
+
+    async _cli(method, params, exe) {
+        const overrides = (this.opts.getOverrides && this.opts.getOverrides(params.elf)) || { renames: {}, types: {} };
+        const args = cliArgs(method, params, overrides);
+        if (args === null) return undefined; // session-only methods
+        const runner = this.opts.cliRunner || ((a, t) => runProcess(exe, a, t));
+        const out = await runner(args, this.opts.cliTimeoutMs ? this.opts.cliTimeoutMs() : timeoutMs());
+        if (method === 'disasm') return extractDisasm(out);
+        if (method === 'inventory') {
+            try { return JSON.parse(out); } catch (_) { return out; }
+        }
+        return out;
+    }
+
+    _normalize(method, res) {
+        if (method === 'inventory' && typeof res === 'string') {
+            try { return JSON.parse(res); } catch (_) { return res; }
+        }
+        if (method === 'disasm') {
+            const t = typeof res === 'string' ? res : (res && typeof res.text === 'string' ? res.text : null);
+            if (t !== null) return extractDisasm(t);
+            return res;
+        }
+        // Text methods may return {text}; structured methods (inventory,
+        // rename, setType, ...) return their object verbatim.
+        if (res && typeof res === 'object' && typeof res.text === 'string') {
+            return res.text;
+        }
+        return res;
+    }
 }
 
 // ---------- ELF / function inventory ----------
@@ -94,10 +422,11 @@ async function refreshInventory() {
         const bin = bins.get(elf) || { functions: [], overrides: { renames: {}, types: {} } };
         bins.set(elf, bin);
         try {
-            const out = await runProcess(exe, ['--json', elf], timeoutMs());
-            const inv = JSON.parse(out);
-            bin.functions = inv.functions || [];
-            bin.entry = inv.entry;
+            const inv = await backend.call('inventory', { elf });
+            const obj = typeof inv === 'string' ? JSON.parse(inv) : inv;
+            bin.functions = obj.functions || [];
+            bin.entry = obj.entry;
+            delete bin.error;
             log(`${path.basename(elf)}: ${bin.functions.length} functions`);
         } catch (e) {
             bin.functions = [];
@@ -108,28 +437,10 @@ async function refreshInventory() {
     provider?.refresh();
 }
 
-function overrideArgs(bin) {
-    const args = [];
-    for (const [oldName, newName] of Object.entries(bin.overrides.renames))
-        args.push('--rename', `${oldName}=${newName}`);
-    for (const [fn, sig] of Object.entries(bin.overrides.types))
-        args.push('--type', `${fn}=${sig}`);
-    return args;
-}
-
-async function decompileText(elf, funcName, withCallees) {
-    const exe = await resolveExe();
-    if (!exe) throw new Error('riscv-decomp executable not found');
-    const bin = bins.get(elf) || { overrides: { renames: {}, types: {} } };
-    const args = [...overrideArgs(bin)];
-    if (withCallees) args.push('--with-callees');
-    args.push('--func', funcName, elf);
-    return runProcess(exe, args, timeoutMs());
-}
-
 // ---------- tree provider ----------
 
-class FunctionItem extends vscode.TreeItem {
+// Defined conditionally so the module loads under plain node (selftest.js).
+const FunctionItem = vscode ? class FunctionItem extends vscode.TreeItem {
     constructor(label, elf, func, collapsible) {
         super(label, collapsible);
         this.elf = elf;
@@ -143,9 +454,9 @@ class FunctionItem extends vscode.TreeItem {
             this.iconPath = new vscode.ThemeIcon('file-binary');
         }
     }
-}
+} : class FunctionItem {};
 
-class FunctionsProvider {
+const FunctionsProvider = vscode ? class FunctionsProvider {
     constructor() { this._onDidChange = new vscode.EventEmitter(); this.onDidChangeTreeData = this._onDidChange.event; }
     refresh() { this._onDidChange.fire(); }
     getTreeItem(el) { return el; }
@@ -165,12 +476,16 @@ class FunctionsProvider {
         return bin.functions.map((f) => new FunctionItem(f.name, el.elf, f,
             vscode.TreeItemCollapsibleState.None));
     }
-}
+} : class FunctionsProvider {};
 
-// ---------- webview ----------
+// ---------- webview panels (decompile / disasm / xrefs, synchronized) ----------
 
 function escapeHtml(s) {
     return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function escapeRe(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function highlightC(src) {
@@ -184,48 +499,216 @@ function highlightC(src) {
     return s;
 }
 
-function showPseudoC(title, src) {
-    lastCText = src;
-    const panel = vscode.window.createWebviewPanel('riscvDecomp.c', title,
-        vscode.ViewColumn.Beside, { enableScripts: false });
-    panel.webview.html = `<!DOCTYPE html>
+function highlightAsm(src) {
+    let s = escapeHtml(src);
+    s = s.replace(/\b(0x[0-9a-fA-F]+)\b/g, '<span class="addr">$1</span>');
+    s = s.replace(/\b(x\d+|zero|ra|sp|gp|tp|t[0-6]|s[0-9]|a[0-7]|ft[0-9]|fs[0-9]|fa[0-7])\b/g,
+        '<span class="reg">$1</span>');
+    // mnemonic: first lowercase token on each line
+    s = s.replace(/^(\s*)([a-z][a-z0-9._]*)/gm, '$1<span class="mn">$2</span>');
+    return s;
+}
+
+// Wrap occurrences of known function names (text nodes only, never inside
+// tags) as clickable spans. Clicking posts {cmd:'open', name} to the panel.
+function linkifyFunctions(html, names) {
+    if (!names || !names.length) return html;
+    const uniq = [...new Set(names)].filter((n) => n && n.length >= 2).slice(0, 400);
+    if (!uniq.length) return html;
+    uniq.sort((a, b) => b.length - a.length);
+    const re = new RegExp(`\\b(${uniq.map(escapeRe).join('|')})\\b`, 'g');
+    return html.split(/(<[^>]+>)/).map((seg) =>
+        seg.startsWith('<') ? seg : seg.replace(re, '<span class="xfn" data-name="$1">$1</span>')
+    ).join('');
+}
+
+function knownFunctionNames(elf) {
+    const bin = bins.get(elf);
+    return bin && bin.functions ? bin.functions.map((f) => f.name) : [];
+}
+
+function panelHtml(kind, title, bodyHtml) {
+    const isAsm = kind === 'disasm';
+    return `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><style>
 body { font-family: 'Cascadia Code', Consolas, monospace; font-size: 13px; margin: 0; padding: 12px; }
+h2 { font-size: 13px; margin: 0 0 8px; color: var(--vscode-foreground); font-weight: 600; }
+h3 { font-size: 12px; margin: 14px 0 4px; color: var(--vscode-descriptionForeground); text-transform: uppercase; letter-spacing: .05em; }
 pre { margin: 0; white-space: pre-wrap; word-break: break-word; }
 .kw { color: #569cd6; font-weight: 600; }
 .str { color: #ce9178; }
 .com { color: #6a9955; font-style: italic; }
-</style></head><body><pre>${highlightC(src)}</pre></body></html>`;
+.mn { color: #dcdcaa; font-weight: 600; }
+.reg { color: #9cdcfe; }
+.addr { color: #b5cea8; }
+.xfn { color: #4fc1ff; cursor: pointer; text-decoration: underline dotted; }
+.xfn:hover { background: var(--vscode-list-hoverBackground); }
+</style></head><body>
+<h2>${escapeHtml(title)}</h2>
+${bodyHtml}
+<script>
+const vscode = acquireVsCodeApi();
+document.addEventListener('click', (e) => {
+  const el = e.target.closest('.xfn');
+  if (el) vscode.postMessage({ cmd: 'open', name: el.dataset.name });
+});
+</script>
+</body></html>`;
+}
+
+function codeBody(kind, src, elf) {
+    const highlighted = kind === 'disasm' ? highlightAsm(src) : highlightC(src);
+    return `<pre>${linkifyFunctions(highlighted, knownFunctionNames(elf))}</pre>`;
+}
+
+function textBody(src, elf) {
+    return `<pre>${linkifyFunctions(escapeHtml(src), knownFunctionNames(elf))}</pre>`;
+}
+
+// Show (or reuse) the singleton webview panel for `kind`. Panels of the
+// same kind update in place so Decompile/Disassembly/Xrefs stay in sync.
+function showPanel(kind, title, bodyHtml, elf, func) {
+    const st = panels[kind] || (panels[kind] = {});
+    st.elf = elf; st.func = func;
+    const html = panelHtml(kind, title, bodyHtml);
+    if (st.panel) {
+        st.panel.title = title;
+        st.panel.webview.html = html;
+        st.panel.reveal(vscode.ViewColumn.Beside);
+        return st.panel;
+    }
+    const panel = vscode.window.createWebviewPanel(`riscvDecomp.${kind}`, title,
+        vscode.ViewColumn.Beside, { enableScripts: true });
+    panel.webview.html = html;
+    panel.onDidDispose(() => { panels[kind].panel = null; });
+    panel.webview.onDidReceiveMessage(async (msg) => {
+        if (msg && msg.cmd === 'open' && msg.name && st.elf) {
+            try { await showDecompile({ elf: st.elf, name: msg.name, func: st.func }, false); } catch (e) {
+                vscode.window.showErrorMessage(`Open ${msg.name} failed: ${e.message}`);
+            }
+        }
+    });
+    st.panel = panel;
+    return panel;
+}
+
+async function showDecompile(sel, withCallees) {
+    const src = await backend.call('decompile', { elf: sel.elf, func: sel.name, withCallees: !!withCallees });
+    lastCText = src;
+    const title = `${sel.name}${withCallees ? ' + callees' : ''} — ${path.basename(sel.elf)}`;
+    showPanel('decompile', title, codeBody('decompile', src, sel.elf), sel.elf, sel.name);
+    lastSel = { elf: sel.elf, name: sel.name, func: sel.func };
 }
 
 // ---------- commands ----------
 
 async function pickFunction(item) {
-    if (item && item.func) return { elf: item.elf, name: item.func.name };
+    if (item && item.func) return { elf: item.elf, name: item.func.name, func: item.func };
     const entries = [];
     for (const elf of elfFiles) {
         const bin = bins.get(elf);
         if (!bin || !bin.functions) continue;
-        for (const f of bin.functions) entries.push({ elf, name: f.name, label: `${f.name}  (${path.basename(elf)})` });
+        for (const f of bin.functions) entries.push({ elf, name: f.name, func: f, label: `${f.name}  (${path.basename(elf)})` });
     }
     if (!entries.length) {
         vscode.window.showInformationMessage('No functions discovered. Open a workspace with .elf files and refresh.');
         return null;
     }
-    const pick = await vscode.window.showQuickPick(entries, { placeHolder: 'Select a function to decompile' });
-    return pick ? { elf: pick.elf, name: pick.name } : null;
+    const pick = await vscode.window.showQuickPick(entries, { placeHolder: 'Select a function' });
+    return pick ? { elf: pick.elf, name: pick.name, func: pick.func } : null;
 }
 
 async function decompile(item, withCallees) {
     const sel = await pickFunction(item);
     if (!sel) return;
     try {
-        const src = await decompileText(sel.elf, sel.name, withCallees);
-        showPseudoC(`${sel.name}${withCallees ? ' + callees' : ''} — ${path.basename(sel.elf)}`, src);
+        await showDecompile(sel, withCallees);
     } catch (e) {
         vscode.window.showErrorMessage(`Decompile failed: ${e.message}`);
         log(`decompile ${sel.name} failed: ${e.message}`);
     }
+}
+
+async function disassemble(item) {
+    const sel = await pickFunction(item);
+    if (!sel) return;
+    try {
+        const src = await backend.call('disasm', { elf: sel.elf, func: sel.name });
+        showPanel('disasm', `Disassembly: ${sel.name} — ${path.basename(sel.elf)}`,
+            codeBody('disasm', src, sel.elf), sel.elf, sel.name);
+        lastSel = { elf: sel.elf, name: sel.name, func: sel.func };
+    } catch (e) {
+        vscode.window.showErrorMessage(`Disassemble failed: ${e.message}`);
+        log(`disasm ${sel.name} failed: ${e.message}`);
+    }
+}
+
+async function xrefs(item) {
+    const sel = await pickFunction(item);
+    if (!sel) return;
+    try {
+        const [callers, callees, dataRefs] = await Promise.all([
+            backend.call('callers', { elf: sel.elf, func: sel.name }).catch((e) => `error: ${e.message}`),
+            backend.call('callees', { elf: sel.elf, func: sel.name }).catch((e) => `error: ${e.message}`),
+            backend.call('xrefs', { elf: sel.elf, func: sel.name }).catch((e) => `error: ${e.message}`),
+        ]);
+        const body =
+            `<h3>Callers</h3>${textBody(String(callers), sel.elf)}` +
+            `<h3>Callees</h3>${textBody(String(callees), sel.elf)}` +
+            `<h3>Data references</h3>${textBody(String(dataRefs), sel.elf)}`;
+        showPanel('xrefs', `Xrefs: ${sel.name} — ${path.basename(sel.elf)}`, body, sel.elf, sel.name);
+        lastSel = { elf: sel.elf, name: sel.name, func: sel.func };
+    } catch (e) {
+        vscode.window.showErrorMessage(`Xrefs failed: ${e.message}`);
+        log(`xrefs ${sel.name} failed: ${e.message}`);
+    }
+}
+
+// Decompile the function whose name is under the editor cursor/selection.
+async function navigateAtCursor() {
+    const ed = vscode.window.activeTextEditor;
+    if (!ed) { vscode.window.showInformationMessage('No active editor.'); return; }
+    const sel = ed.selection;
+    let word = '';
+    if (!sel.isEmpty) word = ed.document.getText(sel).trim();
+    if (!word) {
+        const pos = ed.selection.active;
+        const range = ed.document.getWordRangeAtPosition(pos);
+        word = range ? ed.document.getText(range) : '';
+    }
+    if (!word) { vscode.window.showInformationMessage('No symbol at cursor.'); return; }
+    // Exact match first, then unique substring across all binaries.
+    let found = null;
+    const candidates = [];
+    for (const elf of elfFiles) {
+        const bin = bins.get(elf);
+        if (!bin || !bin.functions) continue;
+        for (const f of bin.functions) {
+            if (f.name === word) { found = { elf, name: f.name, func: f }; break; }
+            if (f.name.includes(word)) candidates.push({ elf, name: f.name, func: f });
+        }
+        if (found) break;
+    }
+    if (!found && candidates.length === 1) found = candidates[0];
+    if (!found) {
+        if (candidates.length > 1) vscode.window.showWarningMessage(`"${word}" is ambiguous (${candidates.length} matches).`);
+        else vscode.window.showInformationMessage(`No function matching "${word}".`);
+        return;
+    }
+    try { await showDecompile(found, false); }
+    catch (e) { vscode.window.showErrorMessage(`Decompile failed: ${e.message}`); }
+}
+
+// Re-fetch whatever panels are open for the last selection (sync).
+async function syncViews() {
+    if (!lastSel) { vscode.window.showInformationMessage('No function selected yet.'); return; }
+    const sel = { elf: lastSel.elf, name: lastSel.name, func: lastSel.func };
+    const jobs = [];
+    if (panels.decompile?.panel) jobs.push(showDecompile(sel, false).catch((e) => log(`sync decompile: ${e.message}`)));
+    if (panels.disasm?.panel) jobs.push(disassemble({ func: sel.func, elf: sel.elf }).catch((e) => log(`sync disasm: ${e.message}`)));
+    if (panels.xrefs?.panel) jobs.push(xrefs({ func: sel.func, elf: sel.elf }).catch((e) => log(`sync xrefs: ${e.message}`)));
+    await Promise.all(jobs);
+    vscode.window.showInformationMessage('Decompiler views refreshed.');
 }
 
 async function promptOverride(kind) {
@@ -250,17 +733,43 @@ async function promptOverride(kind) {
     return { key: v.slice(0, i).trim(), val: v.slice(i + 1).trim() };
 }
 
+// Best-effort push of an edit into the .reproj database (riscvDecomp.dbFile).
+// Never blocks the workspace-override path; errors are logged only.
+async function pushDbEdit(method, params) {
+    const db = dbFilePath();
+    if (!db) return;
+    try {
+        const exe = await resolveExe();
+        if (!exe) return;
+        const args = [`--${method}`, db, ...(params.args || [])];
+        await runProcess(exe, args, timeoutMs());
+        log(`db ${method} ${params.args.join(' ')} -> ${db}`);
+    } catch (e) {
+        log(`db ${method} failed (override still applied): ${e.message}`);
+    }
+}
+
 async function setOverride(item, kind) {
     const sel = await pickFunction(item);
     if (!sel) return;
     const bin = bins.get(sel.elf) || { overrides: { renames: {}, types: {} } };
     bins.set(sel.elf, bin);
-    // Pre-fill the input with the current name for convenience
     const ov = await promptOverride(kind);
     if (!ov) return;
     const table = kind === 'rename' ? bin.overrides.renames : bin.overrides.types;
     table[ov.key] = ov.val;
     persistOverrides(sel.elf, bin.overrides);
+    // Daemon session edit (if the rpc daemon supports it) — best effort.
+    try {
+        await backend.call(kind === 'rename' ? 'rename' : 'setType',
+            { elf: sel.elf, old: ov.key, new: ov.val, func: ov.key, sig: ov.val });
+    } catch (e) { log(`${kind} daemon call failed (ignored): ${e.message}`); }
+    // Persistent .reproj edit when configured.
+    if (kind === 'rename' && sel.func && sel.func.addr) {
+        await pushDbEdit('db-rename', { args: [sel.func.addr, ov.val] });
+    } else if (kind === 'type') {
+        await pushDbEdit('db-type', { args: [ov.key, ov.val] });
+    }
     vscode.window.showInformationMessage(`${kind === 'rename' ? 'Renamed' : 'Type override'} ${ov.key} → ${ov.val} (applies to future decompiles)`);
     log(`${kind} ${ov.key}=${ov.val} on ${path.basename(sel.elf)}`);
 }
@@ -281,8 +790,6 @@ function loadOverrides() {
     }
 }
 
-let providerContext = null;
-
 async function emulate(item) {
     const sel = await pickFunction(item);
     if (!sel) return;
@@ -293,10 +800,8 @@ async function emulate(item) {
     if (raw === undefined) return;
     const args = raw.trim() ? raw.trim().split(/\s+/) : [];
     try {
-        const exe = await resolveExe();
-        const bin = bins.get(sel.elf) || { overrides: { renames: {}, types: {} } };
-        const out = await runProcess(exe, [...overrideArgs(bin), '--emulate', sel.name, ...args, sel.elf], timeoutMs());
-        vscode.window.showInformationMessage(`${sel.name}(${args.join(', ')}) → ${out.trim()}`);
+        const out = await backend.call('emulate', { elf: sel.elf, func: sel.name, args });
+        vscode.window.showInformationMessage(`${sel.name}(${args.join(', ')}) → ${String(out).trim()}`);
     } catch (e) {
         vscode.window.showErrorMessage(`Emulate failed: ${e.message}`);
     }
@@ -309,17 +814,32 @@ async function copyC() {
 }
 
 function activate(context) {
+    if (!vscode) throw new Error('vscode API unavailable — extension.js must run inside VS Code');
     providerContext = context;
     output = vscode.window.createOutputChannel('RISC-V Decomp');
     provider = new FunctionsProvider();
     context.subscriptions.push(vscode.window.registerTreeDataProvider(VIEW_ID, provider));
     context.subscriptions.push(output);
 
+    backend = new Backend({
+        resolveExe,
+        rpcTimeoutMs,
+        cliTimeoutMs: timeoutMs,
+        getOverrides: (elf) => (bins.get(elf) || {}).overrides || { renames: {}, types: {} },
+        log,
+        onError: (m) => log(`daemon: ${m}`)
+    });
+    context.subscriptions.push({ dispose: () => backend.daemon.kill() });
+
     const reg = (cmd, fn) => context.subscriptions.push(vscode.commands.registerCommand(cmd, fn));
 
     reg('riscvDecomp.refresh', async () => { await discoverElfs(); await refreshInventory(); });
     reg('riscvDecomp.decompile', (item) => decompile(item, false));
     reg('riscvDecomp.decompileCallees', (item) => decompile(item, true));
+    reg('riscvDecomp.disassemble', (item) => disassemble(item));
+    reg('riscvDecomp.xrefs', (item) => xrefs(item));
+    reg('riscvDecomp.navigate', (item) => (item && item.func) ? decompile(item, false) : navigateAtCursor());
+    reg('riscvDecomp.syncViews', () => syncViews());
     reg('riscvDecomp.rename', (item) => setOverride(item, 'rename'));
     reg('riscvDecomp.typeOverride', (item) => setOverride(item, 'type'));
     reg('riscvDecomp.emulate', (item) => emulate(item));
@@ -341,6 +861,10 @@ function activate(context) {
     })();
 }
 
-function deactivate() { }
+function deactivate() { if (backend) backend.daemon.kill(); }
 
-module.exports = { activate, deactivate };
+module.exports = {
+    activate, deactivate,
+    // exported for vscode/selftest.js (plain node, no vscode API)
+    DaemonClient, Backend, cliArgs, extractDisasm, linkifyFunctions, highlightC, highlightAsm
+};
