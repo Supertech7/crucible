@@ -47,6 +47,12 @@
 //     symbol names, so they go to imports[] only (unlike ELF/PE undefined
 //     symbols which also land in symbols[]). LC_ID_DYLIB is skipped: the
 //     image's own install name has no BinaryImage field.
+//   - LC_DYSYMTAB -> indirect symbol table: sections of type
+//     S_SYMBOL_STUBS / S_LAZY_SYMBOL_POINTERS carry a reserved1 index
+//     into the indirect table (u32 nlist indices) and a reserved2
+//     stride; each slot resolves to a symbol name surfaced as a
+//     Function (stub code) or Object (lazy-pointer slot) ImageSymbol
+//     at its address — the Mach-O analogue of ELF PLT/GOT naming.
 //   - LC_MAIN -> entryPoints[0] = __TEXT.vmaddr + entryoff (LC_MAIN's
 //     entryoff is relative to the __TEXT segment's file start, which
 //     coincides with its vmaddr whenever fileoff==0 — the universal case
@@ -57,7 +63,7 @@
 //     I386 -> X86, ARM -> ARM; unknown cputypes keep the RV32 default
 //     (ArchId has no "unknown").
 //
-// Deferred: LC_DYSYMTAB indirect symbol table, the dyld export trie
+// Deferred: the dyld export trie
 // (LC_DYLD_INFO/LC_DYLD_INFO_ONLY/LC_DYLD_EXPORTS_TRIE), chained
 // fixups (LC_DYLD_CHAINED_FIXUPS), LC_UNIXTHREAD entry state,
 // LC_ENCRYPTION_INFO/_64 (cryptid is a packed-binary flag with no
@@ -136,6 +142,8 @@ constexpr uint32_t kLcDyldChainedFixups = 0x34; // LC_DYLD_CHAINED_FIXUPS
 // Section flags: low byte is the type, high bits are attributes.
 constexpr uint32_t kSectTypeMask = 0x000000ff;
 constexpr uint32_t kSectZerofill = 0x1;                 // S_ZEROFILL
+constexpr uint32_t kSectLazySymbolPointers = 0x7;       // S_LAZY_SYMBOL_POINTERS
+constexpr uint32_t kSectSymbolStubs = 0x8;              // S_SYMBOL_STUBS
 constexpr uint32_t kSectGbZerofill = 0xc;               // S_GB_ZEROFILL
 constexpr uint32_t kSectThreadLocalZerofill = 0x12;     // S_THREAD_LOCAL_ZEROFILL
 constexpr uint32_t kSectAttrPureInstructions = 0x80000000;  // S_ATTR_PURE_INSTRUCTIONS
@@ -308,6 +316,22 @@ struct MachoCtx {
     uint64_t nsyms = 0;
     uint64_t stroff = 0;
     uint64_t strsize = 0;
+    // LC_DYSYMTAB indirect symbol table + the S_SYMBOL_STUBS /
+    // S_LAZY_SYMBOL_POINTERS sections that index into it.
+    bool haveDysymtab = false;
+    uint64_t indirectsymoff = 0;
+    uint64_t nindirectsyms = 0;
+    struct IndirectSect {
+        uint64_t addr = 0;        // section vmaddr
+        uint64_t size = 0;        // section size (bytes)
+        uint32_t firstIndirect = 0;  // section.reserved1
+        uint32_t stride = 0;         // section.reserved2 (stub/pointer size)
+        bool isStub = false;         // S_SYMBOL_STUBS vs lazy pointers
+    };
+    std::vector<IndirectSect> indirectSects;
+    // strx per nlist index, filled by parseSymtab so the indirect
+    // table can resolve names without re-walking the symtab.
+    std::vector<uint32_t> symStrx;
     bool haveEntry = false;
     uint64_t entryoff = 0;
 };
@@ -358,10 +382,25 @@ Result<void> parseSegment(MachoCtx& c, uint64_t cmdOff, uint32_t cmdsize) {
         auto ssize = ruField(c.d, c.le, is64, sOff + 36, sOff + 40);
         auto soffset = ru32(c.d, c.le, sOff + (is64 ? 48 : 40));
         auto sflags = ru32(c.d, c.le, sOff + (is64 ? 64 : 56));
-        if (!saddr || !ssize || !soffset || !sflags) {
+        // reserved1/reserved2 index the LC_DYSYMTAB indirect symbol
+        // table for S_SYMBOL_STUBS / S_LAZY_SYMBOL_POINTERS sections.
+        auto sres1 = ru32(c.d, c.le, sOff + (is64 ? 68 : 60));
+        auto sres2 = ru32(c.d, c.le, sOff + (is64 ? 72 : 64));
+        if (!saddr || !ssize || !soffset || !sflags || !sres1 || !sres2) {
             return Result<void>::failure("section fields out of bounds");
         }
         const uint32_t stype = *sflags & kSectTypeMask;
+        if ((stype == kSectSymbolStubs ||
+             stype == kSectLazySymbolPointers) &&
+            *sres2 != 0 && *ssize != 0) {
+            MachoCtx::IndirectSect isect;
+            isect.addr = *saddr;
+            isect.size = *ssize;
+            isect.firstIndirect = *sres1;
+            isect.stride = *sres2;
+            isect.isStub = stype == kSectSymbolStubs;
+            c.indirectSects.push_back(isect);
+        }
         const bool zerofill = stype == kSectZerofill ||
                               stype == kSectGbZerofill ||
                               stype == kSectThreadLocalZerofill;
@@ -451,6 +490,9 @@ Result<void> parseSymtab(MachoCtx& c) {
     if (!rangeInside(c.stroff, c.strsize, fsz)) {
         return Result<void>::failure("string table out of bounds");
     }
+    // strx per nlist index for the LC_DYSYMTAB indirect-table walk
+    // (nsyms is capped at kMaxSymtabEntries, so this is <= 4 MiB).
+    c.symStrx.assign(static_cast<size_t>(c.nsyms), 0);
 
     for (uint64_t i = 0; i < c.nsyms; ++i) {
         const uint64_t base = c.symoff + i * stride;
@@ -460,6 +502,7 @@ Result<void> parseSymtab(MachoCtx& c) {
         if (!strx || !nvalue) {
             return Result<void>::failure("nlist entry out of bounds");
         }
+        c.symStrx[static_cast<size_t>(i)] = *strx;
         if ((ntype & kNStab) != 0) continue;  // debug/symbol-table entries
         const std::string name = symName(c, *strx);
         if (name.empty()) continue;
@@ -488,6 +531,60 @@ Result<void> parseSymtab(MachoCtx& c) {
         // visible to other images, which is the closest analogue (the
         // authoritative export list is the deferred dyld export trie).
         if (ntype & kNExt) c.out->exports.push_back(std::move(is));
+    }
+    return Result<void>::success();
+}
+
+// Resolves LC_DYSYMTAB indirect symbols for the S_SYMBOL_STUBS /
+// S_LAZY_SYMBOL_POINTERS sections recorded by parseSegment: slot i of
+// a section maps through indirect[reserved1 + i] to an nlist index,
+// whose name labels the slot. Stubs become Function symbols at their
+// code address; lazy-pointer slots become Object symbols at the
+// pointer address — the Mach-O analogue of ELF PLT/GOT naming, so
+// consumers can resolve calls through stubs without a PLT model.
+// Requires LC_SYMTAB (names come from the string table); a missing or
+// out-of-bounds indirect table is skipped/fails like other table
+// walks. Called after parseSymtab so symStrx is populated.
+Result<void> parseIndirectSyms(MachoCtx& c) {
+    if (!c.haveDysymtab || c.indirectSects.empty() || !c.haveSymtab) {
+        return Result<void>::success();
+    }
+    if (c.nindirectsyms != 0 &&
+        !rangeInside(c.indirectsymoff, c.nindirectsyms * 4, c.fsz)) {
+        return Result<void>::failure(
+            "indirect symbol table out of bounds");
+    }
+    std::set<uint64_t> seen;
+    for (const auto& sec : c.indirectSects) {
+        if (sec.stride == 0) continue;
+        // Cap the walk: size/stride is attacker-controlled via the
+        // section header (bounded by segment vmsize, but stay cheap).
+        const uint64_t count =
+            std::min<uint64_t>(sec.size / sec.stride, 1ull << 16);
+        for (uint64_t i = 0; i < count; ++i) {
+            const uint64_t iidx =
+                static_cast<uint64_t>(sec.firstIndirect) + i;
+            if (iidx >= c.nindirectsyms) break;
+            auto symIdx = ru32(c.d, c.le,
+                               c.indirectsymoff + iidx * 4);
+            if (!symIdx || *symIdx >= c.nsyms) continue;
+            const std::string name =
+                symName(c, c.symStrx[static_cast<size_t>(*symIdx)]);
+            if (name.empty()) continue;
+            const uint64_t delta = i * sec.stride;
+            if (sec.addr >
+                std::numeric_limits<uint64_t>::max() - delta) {
+                break;
+            }
+            const uint64_t addr = sec.addr + delta;
+            if (!seen.insert(addr).second) continue;
+            ImageSymbol is;
+            is.name = name;
+            is.value = addr;
+            is.kind = sec.isStub ? SymbolKind::Function
+                                 : SymbolKind::Object;
+            c.out->symbols.push_back(std::move(is));
+        }
     }
     return Result<void>::success();
 }
@@ -651,16 +748,33 @@ Result<BinaryImage> parseThin(std::span<const uint8_t> d) {
                 // The image's own install name — no BinaryImage field
                 // records it; skipped.
                 break;
+            case kLcDysymtab: {
+                // dysymtab_command is 80 bytes; only the indirect
+                // symbol table fields (offsets 56/60) are consumed.
+                if (cmdsize < 64) {
+                    return Result<BinaryImage>::failure(
+                        "LC_DYSYMTAB command too small");
+                }
+                auto isymoff = ru32(d, le, cmdOff + 56);
+                auto nisyms = ru32(d, le, cmdOff + 60);
+                if (!isymoff || !nisyms) {
+                    return Result<BinaryImage>::failure(
+                        "LC_DYSYMTAB fields out of bounds");
+                }
+                c.haveDysymtab = true;
+                c.indirectsymoff = *isymoff;
+                c.nindirectsyms = *nisyms;
+                break;
+            }
             case kLcUnixthread:
-            case kLcDysymtab:
             case kLcDyldInfo:
             case kLcEncryptionInfo:
             case kLcEncryptionInfo64:
             case kLcDyldExportsTrie:
             case kLcDyldChainedFixups:
-                // Deferred (see file header): dysymtab indirect symbols,
-                // dyld export trie / chained fixups, encryption cryptid,
-                // and flavor-specific LC_UNIXTHREAD entry state.
+                // Deferred (see file header): dyld export trie /
+                // chained fixups, encryption cryptid, and
+                // flavor-specific LC_UNIXTHREAD entry state.
                 break;
             default:
                 // Unknown commands (incl. LC_FUNCTION_STARTS,
@@ -673,6 +787,8 @@ Result<BinaryImage> parseThin(std::span<const uint8_t> d) {
 
     auto symRes = parseSymtab(c);
     if (!symRes) return Result<BinaryImage>::failure(symRes.error);
+    auto indRes = parseIndirectSyms(c);
+    if (!indRes) return Result<BinaryImage>::failure(indRes.error);
 
     // ---- scalar properties ----
     out.setArch([&] {

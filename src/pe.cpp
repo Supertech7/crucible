@@ -31,6 +31,16 @@
 //     per-DLL thunk walk (ILT, falling back to IAT) -> ImageSymbol
 //     kind=External named "dll.func" (ordinals -> "dll.#N"), pushed to
 //     both imports and symbols like the ELF loader's UNDEF symbols.
+//     Each walked thunk also records a JumpSlot RelocEntry at the IAT
+//     slot address (imageBase + FirstThunk + i*thunkSize) so
+//     externAt()-style consumers can map slots back to the import —
+//     the ELF JUMP_SLOT analogue (slot bytes stay the file's ILT
+//     hint/name RVA; the loader overwrites them at load time).
+//   - Delay-imports (data directory 13): ImgDelayDescr array -> the
+//     same "dll.func" External + JumpSlot model via the INT (falling
+//     back to the delay-IAT). Best-effort: malformed descriptors or
+//     thunk tables stop the walk without failing the load (delay
+//     imports are auxiliary metadata); the bound-IAT form is ignored.
 //   - Exports (data directory 0): IMAGE_EXPORT_DIRECTORY -> name
 //     pointer, AddressOfFunctions/Names/Ordinals -> defined symbols in
 //     exports and symbols; kind=Function when the target RVA lands in
@@ -43,10 +53,12 @@
 //     what static analysis sees anyway.
 //   - Entry: AddressOfEntryPoint + ImageBase (skipped when 0).
 //
-// Deferred: delay-imports (dir 13), TLS (dir 9), load-config/SEH
+// Deferred: TLS (dir 9), load-config/SEH
 // pdata (dirs 10/3), Rich header, ARM64EC (machine 0xa641), reloc
-// application, IAT fixup of import slots (IAT contents stay the file
-// bytes). The CodeView RSDS record (dir 6) IS parsed — into
+// application. Bound imports need no special casing: when the ILT is
+// absent the IAT is walked instead and already-resolved thunk values
+// fail RVA translation exactly like any other malformed thunk. The
+// CodeView RSDS record (dir 6) IS parsed — into
 // BinaryImage::pdbPath/pdbGuid/pdbAge for PDB discovery; NB10 and
 // non-RSDS CodeView forms are skipped.
 //
@@ -95,6 +107,7 @@ constexpr size_t kDirExport = 0;
 constexpr size_t kDirImport = 1;
 constexpr size_t kDirReloc = 5;
 constexpr size_t kDirDebug = 6;
+constexpr size_t kDirDelayImport = 13;
 constexpr size_t kNumDirs = 16;
 
 // IMAGE_DEBUG_TYPE_CODEVIEW: the debug data is a CodeView record; the
@@ -378,21 +391,86 @@ const PeSection* sectionAtRva(const PeImage& img, uint64_t rva) {
     return nullptr;
 }
 
-// Parses the import directory (dir 1): descriptors -> DLL name +
-// ILT/IAT thunk walk -> "dll.func" External symbols.
-Result<void> parseImports(PeImage& img, BinaryImage& out) {
-    const auto [dirRva, dirSize] = img.dir(kDirImport);
-    if (dirRva == 0 || dirSize == 0) return Result<void>::success();
+// Walks one import thunk array (ILT or IAT) for `dll`: each nonzero
+// thunk yields a "dll.func" (or "dll.#N" for ordinal imports)
+// External symbol pushed to imports+symbols, deduplicated by `seen`.
+// When `iatRva` is nonzero a JumpSlot RelocEntry is also recorded per
+// slot at imageBase + iatRva + t*thunkSize — the ELF JUMP_SLOT
+// analogue, letting externAt()-style consumers map IAT slots back to
+// the import. thunkSize/oridnal flag derive from the optional-header
+// magic.
+Result<void> walkImportThunks(PeImage& img, uint64_t thunkRva,
+                              uint64_t iatRva, const std::string& dll,
+                              std::set<std::string>& seen,
+                              BinaryImage& out) {
     const bool is64 = img.opt.is64;
     const uint64_t thunkSize = is64 ? 8 : 4;
     const uint64_t ordFlag = is64 ? kOrdinalFlag64 : kOrdinalFlag32;
     const uint64_t ordMask = is64 ? kOrdinalMask64 : kOrdinalMask32;
+    for (uint64_t t = 0; t < kMaxDirEntries; ++t) {
+        const uint64_t entryRva =
+            static_cast<uint64_t>(thunkRva) + t * thunkSize;
+        uint8_t tb[8];
+        if (!img.readAtRva(entryRva, tb, thunkSize)) {
+            return Result<void>::failure(
+                "import thunk table truncated");
+        }
+        const uint64_t thunk = is64 ? read64(tb) : read32(tb);
+        if (thunk == 0) break;
+        std::string symName;
+        if (thunk & ordFlag) {
+            symName = dll + ".#" +
+                      std::to_string(thunk & ordMask);
+        } else {
+            // RVA of IMAGE_IMPORT_BY_NAME: u16 hint + name.
+            const uint64_t ibnRva = thunk & ~ordFlag;
+            auto ibnOff = img.rvaToOff(ibnRva);
+            if (!ibnOff || !rangeInside(*ibnOff + 2, 1, img.fsz)) {
+                return Result<void>::failure(
+                    "import name RVA out of bounds");
+            }
+            const std::string fn = cstringAt(img.d, *ibnOff + 2);
+            if (fn.empty()) {
+                return Result<void>::failure(
+                    "import function name unreadable");
+            }
+            symName = dll + "." + fn;
+        }
+        if (seen.insert(symName).second) {
+            ImageSymbol is;
+            is.name = symName;
+            is.kind = SymbolKind::External;
+            out.imports.push_back(is);
+            out.symbols.push_back(std::move(is));
+        }
+        if (iatRva != 0) {
+            const uint64_t slotRva =
+                static_cast<uint64_t>(iatRva) + t * thunkSize;
+            // Saturating guard: imageBase + slotRva must not wrap.
+            if (img.opt.imageBase <=
+                std::numeric_limits<uint64_t>::max() - slotRva) {
+                RelocEntry re;
+                re.offset = img.opt.imageBase + slotRva;
+                re.kind = RelocKind::JumpSlot;
+                re.symbol = symName;
+                out.relocations.push_back(std::move(re));
+            }
+        }
+    }
+    return Result<void>::success();
+}
+
+// Parses the import directory (dir 1): descriptors -> DLL name +
+// ILT/IAT thunk walk -> "dll.func" External symbols.
+Result<void> parseImports(PeImage& img, BinaryImage& out,
+                          std::set<std::string>& seen) {
+    const auto [dirRva, dirSize] = img.dir(kDirImport);
+    if (dirRva == 0 || dirSize == 0) return Result<void>::success();
 
     // IMAGE_IMPORT_DESCRIPTOR is 20 bytes; count bounded by dir size and
     // a hard cap. A truncated tail descriptor fails via readAtRva.
     const uint64_t maxDesc =
         std::min<uint64_t>(dirSize / 20, kMaxDirEntries);
-    std::set<std::string> seen;
     for (uint64_t i = 0; i < maxDesc; ++i) {
         const uint64_t descRva =
             static_cast<uint64_t>(dirRva) + i * 20;
@@ -422,44 +500,68 @@ Result<void> parseImports(PeImage& img, BinaryImage& out) {
         if (dll.empty()) {
             return Result<void>::failure("import DLL name unreadable");
         }
+        auto r = walkImportThunks(img, thunkRva, ftRva, dll, seen, out);
+        if (!r) return r;
+    }
+    return Result<void>::success();
+}
 
-        // Walk the thunk array (ILT preferred; IAT when ILT is absent).
-        for (uint64_t t = 0; t < kMaxDirEntries; ++t) {
-            const uint64_t entryRva =
-                static_cast<uint64_t>(thunkRva) + t * thunkSize;
-            uint8_t tb[8];
-            if (!img.readAtRva(entryRva, tb, thunkSize)) {
-                return Result<void>::failure(
-                    "import thunk table truncated");
+// Delay-load imports (data directory 13): ImgDelayDescr array -> the
+// same "dll.func" External + JumpSlot model as parseImports. The
+// descriptor's address fields are RVAs when grAttrs bit 0
+// (dlattrRva) is set and VAs otherwise; VA fields are rebased onto
+// RVAs by subtracting ImageBase when they fit. Best-effort: a
+// truncated/malformed descriptor or thunk table stops the walk and
+// returns success — delay imports are auxiliary metadata and must not
+// fail the whole load. pBoundIAT is ignored (bound delay imports
+// resolve through the same thunk walk).
+Result<void> parseDelayImports(PeImage& img, BinaryImage& out,
+                               std::set<std::string>& seen) {
+    const auto [dirRva, dirSize] = img.dir(kDirDelayImport);
+    if (dirRva == 0 || dirSize == 0) return Result<void>::success();
+    // ImgDelayDescr is 32 bytes.
+    const uint64_t maxDesc =
+        std::min<uint64_t>(dirSize / 32, kMaxDirEntries);
+    for (uint64_t i = 0; i < maxDesc; ++i) {
+        const uint64_t descRva =
+            static_cast<uint64_t>(dirRva) + i * 32;
+        uint8_t desc[32];
+        if (!img.readAtRva(descRva, desc, 32)) break;  // truncated tail
+        if (read32(desc + 4) == 0) break;  // szName == 0: terminator
+        const bool rvaFields = (read32(desc + 0) & 1) != 0;
+        // Field offsets: name@4, pIAT@12, pINT@16 (VAs rebased when
+        // dlattrRva is clear).
+        const auto field = [&](size_t off) -> uint64_t {
+            const uint32_t v = read32(desc + off);
+            if (rvaFields) return v;
+            // VA form: rebase onto RVA when the value sits at/above
+            // ImageBase; results that don't fit a u32 RVA are poisoned
+            // to u64-max so the caller skips the descriptor.
+            if (static_cast<uint64_t>(v) >= img.opt.imageBase) {
+                const uint64_t r =
+                    static_cast<uint64_t>(v) - img.opt.imageBase;
+                return r <= std::numeric_limits<uint32_t>::max()
+                           ? r
+                           : std::numeric_limits<uint64_t>::max();
             }
-            const uint64_t thunk = is64 ? read64(tb) : read32(tb);
-            if (thunk == 0) break;
-            std::string symName;
-            if (thunk & ordFlag) {
-                symName = dll + ".#" +
-                          std::to_string(thunk & ordMask);
-            } else {
-                // RVA of IMAGE_IMPORT_BY_NAME: u16 hint + name.
-                const uint64_t ibnRva = thunk & ~ordFlag;
-                auto ibnOff = img.rvaToOff(ibnRva);
-                if (!ibnOff || !rangeInside(*ibnOff + 2, 1, img.fsz)) {
-                    return Result<void>::failure(
-                        "import name RVA out of bounds");
-                }
-                const std::string fn = cstringAt(img.d, *ibnOff + 2);
-                if (fn.empty()) {
-                    return Result<void>::failure(
-                        "import function name unreadable");
-                }
-                symName = dll + "." + fn;
-            }
-            if (!seen.insert(symName).second) continue;
-            ImageSymbol is;
-            is.name = std::move(symName);
-            is.kind = SymbolKind::External;
-            out.imports.push_back(is);
-            out.symbols.push_back(std::move(is));
+            return v;
+        };
+        const uint64_t nameRva = field(4);
+        const uint64_t iatRva = field(12);
+        const uint64_t intRva = field(16);
+        const uint64_t thunkRva = intRva != 0 ? intRva : iatRva;
+        if (nameRva == 0 || thunkRva == 0 ||
+            nameRva == std::numeric_limits<uint64_t>::max() ||
+            thunkRva == std::numeric_limits<uint64_t>::max() ||
+            iatRva == std::numeric_limits<uint64_t>::max()) {
+            continue;
         }
+        auto nameOff = img.rvaToOff(nameRva);
+        if (!nameOff) continue;  // skip malformed descriptor
+        const std::string dll = cstringAt(img.d, *nameOff);
+        if (dll.empty()) continue;
+        auto r = walkImportThunks(img, thunkRva, iatRva, dll, seen, out);
+        if (!r) break;  // truncated thunk table: keep what we have
     }
     return Result<void>::success();
 }
@@ -814,8 +916,13 @@ Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
     }
 
     // ---- imports / exports / relocations ----
-    auto impRes = parseImports(img, out);
+    // `seen` dedups "dll.func" names across the regular and delay-import
+    // directories (a function imported both ways is listed once).
+    std::set<std::string> importNames;
+    auto impRes = parseImports(img, out, importNames);
     if (!impRes) return Result<BinaryImage>::failure(impRes.error);
+    auto dlRes = parseDelayImports(img, out, importNames);
+    if (!dlRes) return Result<BinaryImage>::failure(dlRes.error);
     auto expRes = parseExports(img, out);
     if (!expRes) return Result<BinaryImage>::failure(expRes.error);
     auto relRes = parseRelocs(img, out);

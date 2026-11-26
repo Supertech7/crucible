@@ -377,7 +377,10 @@ public:
     // Loads a PE32 (optional-header magic 0x10b) or PE32+ (0x20b) image:
     // sections -> segments/sections (ImageBase + RVA, MEM_* -> Perms,
     // uninitialized data -> Nobits zero-fill), import directory ->
-    // imports as "dll.func" External symbols, export directory ->
+    // imports as "dll.func" External symbols (each thunk also records
+    // a JumpSlot RelocEntry at its IAT slot so externAt() resolves
+    // them), delay-import directory -> the same model (best-effort),
+    // export directory ->
     // exports/symbols, base relocations -> relocations (recorded, NOT
     // applied — bytes stay at the preferred ImageBase),
     // AddressOfEntryPoint -> entryPoints, CodeView RSDS (dir 6) ->
@@ -385,7 +388,7 @@ public:
     // (i386->X86, x64->X64, ARM->ARM, ARM64->AARCH64; unknown machines
     // keep the RV32 default — ArchId has no "unknown"). PE images are
     // metadata for the db/disasm layers; the x86/x64 backend is Phase 2.
-    // Deferred: delay-imports, TLS, pdata/load-config, Rich header,
+    // Deferred: TLS, pdata/load-config, Rich header,
     // ARM64EC, reloc application.
     static Result<BinaryImage> loadPe(const std::string& path);
 
@@ -397,10 +400,11 @@ public:
     // segments/sections (initprot -> Perms, zerofill -> Nobits,
     // __PAGEZERO-style guard segments skipped), LC_SYMTAB ->
     // symbols/imports/exports (N_EXT defined -> exports), dylib load
-    // commands -> install-name imports, LC_MAIN -> entryPoints.
+    // commands -> install-name imports, LC_DYSYMTAB indirect symbols
+    // -> named stub/lazy-pointer symbols, LC_MAIN -> entryPoints.
     // arch() maps cputype (ARM64/ARM64_32->AARCH64, X86_64->X64,
     // I386->X86, ARM->ARM). Mach-O images are metadata for the db/disasm
-    // layers; no Mach-O backend exists yet. Deferred: dysymtab, dyld
+    // layers; no Mach-O backend exists yet. Deferred: dyld
     // export trie, chained fixups, LC_UNIXTHREAD, encryption info.
     static Result<BinaryImage> loadMachO(const std::string& path);
 
