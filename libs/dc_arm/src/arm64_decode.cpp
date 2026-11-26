@@ -47,7 +47,11 @@
 
 #include "dc/arm64.hpp"
 
+#include "arm64_common.hpp"
+#include "arm64_simd_tables.hpp"
+
 #include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <sstream>
 
@@ -92,6 +96,7 @@ Result<void> decodeLoadStore(Addr pc, uint32_t word, Insn& out);
 Result<void> decodeDpReg(Addr pc, uint32_t word, Insn& out);
 Result<void> decodeFpLoadStore(Addr pc, uint32_t word, Insn& out);
 Result<void> decodeFpDataProc(Addr pc, uint32_t word, Insn& out);
+Result<void> decodeAdvSimd(Addr pc, uint32_t word, Insn& out);
 
 // ---------------------------------------------------------------------------
 // DecodeBitMasks (ARM ARM): expands the logical-immediate N:imms:immr
@@ -148,6 +153,10 @@ Result<void> decodeInsn(Addr pc, uint32_t word, Insn& out) {
 
     if (bits(word, 28, 26) == 0b100) return decodeDpImm(pc, word, out);
     if (bits(word, 28, 26) == 0b101) return decodeBranchSystem(pc, word, out);
+    // 0 Q 001110 / 0 Q 001111: AArch64 AdvSIMD data processing.
+    if (!bit(word, 31) && bits(word, 28, 24) >= 0b01110 &&
+        bits(word, 28, 24) <= 0b01111)
+        return decodeAdvSimd(pc, word, out);
     if (bit(word, 27) && !bit(word, 25)) {
         if (bit(word, 26)) return decodeFpLoadStore(pc, word, out);
         return decodeLoadStore(pc, word, out);
@@ -1061,6 +1070,137 @@ Result<void> decodeFpDataProc(Addr pc, uint32_t word, Insn& out) {
 }
 
 // ===========================================================================
+// Advanced SIMD (NEON) data processing.
+//
+// Encoding space: 0 Q 001110 / 0 Q 001111 (bits[28:24]). Q=bit30 -> is64.
+// Three sub-groups by bits[24:21] region and bits[15:10]:
+//   01110: bit21=1,bit10=1 -> VecThreeSame ; bit21=1,bit10=0 -> VecMisc ;
+//          bit21=0            -> VecPermute
+//   01111: imm8=bits[23:16]; imm8>=8 -> VecShiftImm ; imm8<8 -> VecModImm ;
+//          bit10=0            -> VecIndexed (within shift/modimm space)
+// Mnemonic validity comes from the capstone-verified tables in
+// arm64_simd_tables.hpp; a reject-list drops FP16/dot-product/AES forms.
+// ===========================================================================
+namespace {
+
+bool simdReject(const char* mn) {
+    if (!mn || !*mn) return true;
+    static const char* const kRej[] = {
+        "sdot", "usdot", "udot", "smmla", "usmmla", "ummla",
+        "fcmla", "fcadd", "bfdot", "bfmmla", "bfmlalt", "bfmlalb",
+        "sha", "aes", "bcax", "eor3", "rax1", "xar", "sm3", "sm4",
+    };
+    for (const char* r : kRej)
+        if (std::strncmp(mn, r, std::strlen(r)) == 0) return true;
+    return false;
+}
+
+Result<void> failSimd(Addr pc, uint32_t word, const char* what) {
+    return unalloc(pc, word, what);
+}
+
+// ---- VecThreeSame (01110, b21=1, b10=1) -----------------------------------
+Result<void> decodeVecThreeSame(Addr pc, uint32_t word, Insn& out) {
+    const bool Q = bit(word, 30);
+    const uint32_t U = bit(word, 29);
+    const uint32_t sz = bits(word, 23, 22);
+    const uint32_t opc = bits(word, 15, 11);
+    const char* mn = kVecTSName[U][sz][opc];
+    if (simdReject(mn)) return failSimd(pc, word, "SIMD 3same");
+    out.op = Op::VecThreeSame;
+    out.isFp = true;
+    out.is64 = Q;                 // Q -> 128-bit vector
+    out.invert = U != 0;
+    out.size = static_cast<uint8_t>(sz);
+    out.opc = static_cast<uint8_t>(opc);
+    out.rd = bits(word, 4, 0);
+    out.rn = bits(word, 9, 5);
+    out.rm = bits(word, 20, 16);
+    return Result<void>::success();
+}
+
+// ---- VecMisc (01110, b21=1, b10=0) ----------------------------------------
+// bits[20:16] selects between fixed-op patterns (0,1,16,17) and the
+// long/narrow two-register ops (Rm = bits[20:16]). The capstone table at
+// b20:16==0 (kVecMiscB0) covers the fixed group; long ops are recognized
+// from (U,size,opc5) where the mnemonic is insensitive to Rm.
+Result<void> decodeVecMisc(Addr pc, uint32_t word, Insn& out) {
+    const bool Q = bit(word, 30);
+    const uint32_t U = bit(word, 29);
+    const uint32_t sz = bits(word, 23, 22);
+    const uint32_t opc = bits(word, 15, 11);
+    const uint32_t b16 = bits(word, 20, 16);
+    const char* mn = kVecMiscTab[U][sz][opc][b16];
+    if (simdReject(mn)) return failSimd(pc, word, "SIMD misc");
+    out.op = Op::VecMisc;
+    out.isFp = true;
+    out.is64 = Q;
+    out.invert = U != 0;
+    out.size = static_cast<uint8_t>(sz);
+    out.opc = static_cast<uint8_t>(opc);
+    out.rd = bits(word, 4, 0);
+    out.rn = bits(word, 9, 5);
+    out.rm = b16;                 // Rm for long ops; pattern bits otherwise
+    out.aux = static_cast<uint8_t>(b16);  // raw b20:16 for fixed-op decode
+    return Result<void>::success();
+}
+
+// ---- VecPermute / copy (01110, b21=0) --------------------------------------
+// op6 = bits[15:10]; sub-structure in arm64_simd_tables.hpp kVecPermName.
+Result<void> decodeVecPermute(Addr pc, uint32_t word, Insn& out) {
+    const bool Q = bit(word, 30);
+    const uint32_t U = bit(word, 29);
+    const uint32_t sz = bits(word, 23, 22);
+    const uint32_t op6 = bits(word, 15, 10);
+    const char* mn = kVecPermName[U][sz][op6];
+    if (simdReject(mn)) return failSimd(pc, word, "SIMD permute");
+    out.op = Op::VecPermute;
+    out.isFp = true;
+    out.is64 = Q;
+    out.invert = U != 0;
+    out.size = static_cast<uint8_t>(sz);
+    out.opc = static_cast<uint8_t>(op6);          // 6-bit op6
+    out.rd = bits(word, 4, 0);
+    out.rn = bits(word, 9, 5);
+    out.rm = bits(word, 20, 16);                  // Rm or imm5/index
+    out.rt2 = bits(word, 14, 10);                  // element/index imm
+    out.imm = bits(word, 14, 10);
+    return Result<void>::success();
+}
+
+}  // namespace
+
+// decodeAdvSimd is defined at arm64 scope (called by decodeInsn).
+Result<void> decodeAdvSimd(Addr pc, uint32_t word, Insn& out) {
+    const uint32_t top = bits(word, 28, 24);       // 01110 or 01111
+    if (top == 0b01110) {
+        const uint32_t b21 = bit(word, 21);
+        const uint32_t b10 = bit(word, 10);
+        if (b21 && b10) return decodeVecThreeSame(pc, word, out);
+        if (b21 && !b10) return decodeVecMisc(pc, word, out);
+        return decodeVecPermute(pc, word, out);
+    }
+    // 01111: split on imm8 = bits[23:16].
+    const uint32_t imm8 = bits(word, 23, 16);
+    const uint32_t b10 = bit(word, 10);
+    out.op = (b10 == 0) ? Op::VecIndexed
+             : (imm8 >= 8 ? Op::VecShiftImm : Op::VecModImm);
+    out.isFp = true;
+    out.is64 = bit(word, 30);
+    out.invert = bit(word, 29);
+    out.size = static_cast<uint8_t>(bits(word, 23, 22));
+    out.opc = static_cast<uint8_t>(bits(word, 15, 11));
+    out.rd = bits(word, 4, 0);
+    out.rn = bits(word, 9, 5);
+    out.rm = bits(word, 20, 16);
+    out.imm = static_cast<int64_t>(imm8);
+    out.imm2 = static_cast<int64_t>(bits(word, 15, 10));
+    out.rt2 = bits(word, 14, 10);
+    out.aux = static_cast<uint8_t>(bits(word, 21, 16) & 0x3f);
+    return Result<void>::success();
+}
+
+// ===========================================================================
 // Disassembly
 // ===========================================================================
 namespace {
@@ -1250,6 +1390,153 @@ const char* kBitfNames[4] = {"sbfm", "bfm", "ubfm", ""};
 // Field value 31 is still a real v register in FP contexts.
 std::string freg(uint32_t n, bool isD) {
     return std::string(isD ? "d" : "s") + std::to_string(n);
+}
+
+// ---- AdvSIMD disassembly --------------------------------------------------
+// v-register with arrangement suffix: "v3.16b".
+std::string varr(uint32_t n, const char* arr) {
+    return "v" + std::to_string(n) + "." + arr;
+}
+// FP-vector arrangement from (Q, ftype): ftype = sz&1 (0=S,1=D).
+std::string fpVecArr(bool Q, uint32_t sz) {
+    if (sz & 1) return Q ? "2d" : "1d";
+    return Q ? "4s" : "2s";
+}
+// Is a three-same mnemonic a floating-point op (needs fp arrangement)?
+bool tsIsFp(const char* mn) {
+    if (!mn || !*mn) return false;
+    switch (mn[0]) {
+        case 'f': case 'F': return true;
+        default: return false;
+    }
+}
+
+std::string vecDisasm(const Insn& in) {
+    std::ostringstream o;
+    const bool Q = in.is64;
+    const uint32_t U = in.invert ? 1u : 0u;
+    const uint32_t sz = in.size;
+    switch (in.op) {
+        case Op::VecThreeSame: {
+            const char* mn = kVecTSName[U][sz][in.opc];
+            const bool fp = tsIsFp(mn);
+            // Logical three-same ops (and/bic/orr/orn/eor/bsl/bit/bif) are
+            // always byte-wise regardless of the size field.
+            const bool logical = mn && (mn[0] == 'a' && mn[1] == 'n' ||
+                mn[0] == 'b' || mn[0] == 'o' || mn[0] == 'e');
+            const std::string a = fp ? fpVecArr(Q, sz)
+                : (logical ? (Q ? "16b" : "8b") : vecArrange(Q, sz));
+            o << mn << ' ' << varr(in.rd, a.c_str()) << ", "
+              << varr(in.rn, a.c_str()) << ", " << varr(in.rm, a.c_str());
+            break;
+        }
+        case Op::VecMisc: {
+            const char* mn = kVecMiscTab[U][sz][in.opc][in.aux];
+            // Long ops (b20:16 = Rm register) have identical name across the
+            // field; detect via kVecMiscLong.
+            const char* lng = kVecMiscLong[U][sz][in.opc];
+            const bool isLong = lng && *lng && mn == lng;
+            // Across-lane reductions write a scalar (b/h/s/d) dest.
+            std::string a = vecArrange(Q, sz);
+            bool scalarDst = false; char sc = 0;
+            if (mn && (std::strncmp(mn, "saddlv", 6) == 0 ||
+                       std::strncmp(mn, "uaddlv", 6) == 0 ||
+                       std::strncmp(mn, "smaxv", 5) == 0 ||
+                       std::strncmp(mn, "sminv", 5) == 0 ||
+                       std::strncmp(mn, "umaxv", 5) == 0 ||
+                       std::strncmp(mn, "uminv", 5) == 0 ||
+                       std::strncmp(mn, "addv", 4) == 0 ||
+                       std::strncmp(mn, "fmaxv", 5) == 0 ||
+                       std::strncmp(mn, "fminv", 5) == 0 ||
+                       std::strncmp(mn, "fmaxnmv", 7) == 0 ||
+                       std::strncmp(mn, "fminnmv", 7) == 0)) {
+                scalarDst = true;
+                sc = sz == 0 ? 'b' : sz == 1 ? 'h' : sz == 2 ? 's' : 'd';
+                if (mn[0] == 'f') sc = (sz & 1) ? 'd' : 's';
+            }
+            o << mn << ' ';
+            if (scalarDst) o << sc << in.rd;
+            else o << varr(in.rd, a.c_str());
+            o << ", ";
+            if (isLong) {
+                // two-source long op: vn.<wide>, vm.<narrow> [, vx.<narrow>]
+                // arrangement approximated by esize.
+                o << varr(in.rn, a.c_str());
+                if (!(mn && (std::strncmp(mn, "xtn", 3) == 0 ||
+                             std::strncmp(mn, "sqxtn", 5) == 0 ||
+                             std::strncmp(mn, "uqxtn", 5) == 0 ||
+                             std::strncmp(mn, "fcvtn", 5) == 0 ||
+                             std::strncmp(mn, "shll", 4) == 0)))
+                    o << ", " << varr(in.rm, a.c_str());
+            } else if (scalarDst) {
+                o << varr(in.rn, a.c_str());
+            } else {
+                o << varr(in.rn, a.c_str());
+            }
+            break;
+        }
+        case Op::VecPermute: {
+            const char* mn = kVecPermName[U][sz][in.opc];
+            const std::string a = vecArrange(Q, sz);
+            o << mn << ' ' << varr(in.rd, a.c_str()) << ", ";
+            // copy-group ops (dup/ins/mov/umov/smov) have different forms;
+            // print register operands generically.
+            if (mn && (std::strncmp(mn, "tbl", 3) == 0 ||
+                       std::strncmp(mn, "tbx", 3) == 0)) {
+                o << varr(in.rn, a.c_str()) << ", {"
+                  << varr(in.rm, a.c_str()) << "}, #" << in.imm;
+            } else if (mn && std::strncmp(mn, "ext", 3) == 0) {
+                o << varr(in.rn, a.c_str()) << ", " << varr(in.rm, a.c_str())
+                  << ", #" << in.imm;
+            } else if (mn && (std::strncmp(mn, "umov", 4) == 0 ||
+                              std::strncmp(mn, "smov", 4) == 0)) {
+                o << "w" << in.rd << ", " << varr(in.rn, a.c_str())
+                  << "[" << in.imm << "]";
+            } else if (mn && std::strncmp(mn, "dup", 3) == 0) {
+                o << varr(in.rn, a.c_str()) << "[" << in.imm << "]";
+            } else if (mn && std::strncmp(mn, "mov", 3) == 0) {
+                o << varr(in.rd, a.c_str()) << ", " << varr(in.rn, a.c_str())
+                  << "[" << in.imm << "]";
+            } else {
+                o << varr(in.rn, a.c_str()) << ", " << varr(in.rm, a.c_str());
+            }
+            break;
+        }
+        case Op::VecShiftImm: {
+            const char* mn = kVecShiftName[U][in.opc][sz];
+            // esize from imm8 = bits[23:16] lowest set bit.
+            const uint32_t imm8 = static_cast<uint32_t>(in.imm);
+            int esz = 8;
+            for (uint32_t t = imm8; t; t >>= 1) ++esz;   // approx
+            const char* arr = vecArrange(Q, sz);
+            o << mn << ' ' << varr(in.rd, arr) << ", " << varr(in.rn, arr)
+              << ", #" << in.imm2;
+            break;
+        }
+        case Op::VecModImm: {
+            const bool isFmov = (in.imm2 & 0xf) == 0xf;
+            const char* mn = isFmov ? "fmov" :
+                (in.invert ? "mvni" : "movi");
+            if (!in.invert && (in.imm2 & 0x7) != 0) mn = "orr"; // approx
+            o << mn << ' ' << varr(in.rd, vecArrange(Q, in.size))
+              << ", #" << in.imm;
+            break;
+        }
+        case Op::VecIndexed: {
+            o << ".inst " << std::hex << in.word;
+            break;
+        }
+        case Op::VecLdst: {
+            const char* mn = in.isLoad ? "ld1" : "st1";
+            o << mn << ' ' << varr(in.rd, "16b") << ", [" << breg(in.rn)
+              << (in.isLoad ? "]" : "], #" + std::to_string(in.imm));
+            break;
+        }
+        default:
+            o << ".word " << std::hex << in.word;
+            break;
+    }
+    return o.str();
 }
 // FP scalar load/store mnemonic: ldr/str s/d (unscaled -> ldur/stur).
 std::string fpLdstName(const Insn& in) {
@@ -1655,6 +1942,15 @@ std::string disasmText(const Insn& in) {
             o << "fcsel " << freg(in.rd, in.invert) << ", "
               << freg(in.rn, in.invert) << ", " << freg(in.rm, in.invert)
               << ", " << kCondNames[in.cond & 15];
+            break;
+        case Op::VecThreeSame:
+        case Op::VecMisc:
+        case Op::VecPermute:
+        case Op::VecShiftImm:
+        case Op::VecModImm:
+        case Op::VecIndexed:
+        case Op::VecLdst:
+            o << vecDisasm(in);
             break;
         case Op::Exclusive: {
             static const char* kNames[12] = {

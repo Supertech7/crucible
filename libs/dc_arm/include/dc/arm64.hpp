@@ -88,6 +88,25 @@ enum class Op : uint16_t {
     FpCondCmp,                 // fccmp/fccmpe -> NZCV
     FpCondSel,                 // fcsel
 
+    // ---- Advanced SIMD (packed vector) ----
+    // All vector ops set isFp (v registers) and is64 = Q (128-bit when
+    // set, 64-bit when clear). `size` carries the element-size code
+    // (0=B,1=H,2=S,3=D -> esize = 8<<size). `invert` carries the U/op
+    // bit. `opc` is the group sub-opcode; `imm`/`imm2`/`aux`/`mode` carry
+    // group-specific immediates (see arm64_decode.cpp per-Op comments).
+    // Vector registers are modeled as 128-bit bit-pattern values
+    // (Extract/Concat lanes, x86 SIMD model); scalar FP ops view the
+    // low 32/64 bits as float/double.
+    VecThreeSame,               // 01110 b21=1 b10=1: 3-register vector ops
+    VecMisc,                    // 01110 b21=1 b10=0: 2-reg misc, across
+                              // lanes, long/narrow (widen/narrow) ops
+    VecPermute,                 // 01110 b21=0: tbl/tbx/uzp/trn/zip/ext/
+                              // dup/ins/mov/umov/smov
+    VecShiftImm,                // 01111 imm8>=8: shift-by-immediate
+    VecModImm,                  // 01111 imm8<8: movi/mvni/orr/bic/fmov-imm
+    VecIndexed,                 // 01111 bit10=0: vector x indexed element
+    VecLdst,                    // 001100/001101: SIMD structure ldst
+
     // ---- Exclusive / atomic load-store ----
     Exclusive,                 // ldxr/stxr/ldaxr/stlxr/ldxp/stxp/ldaxp/stlxp/
                               // ldar/ldlar/stlr/stllr (aux = kind)

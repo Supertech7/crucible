@@ -438,6 +438,29 @@ int main() {
     expectDisasm(be, 0xF8298020, "swp x9, x0, [x1]");
     expectDisasm(be, 0xF8294020, "ldsmax x9, x0, [x1]");
 
+    // ---- Advanced SIMD (NEON) vector data processing --------------------------
+    // (encodings verified against capstone 5.0.7)
+    expectDisasm(be, 0x4E228420, "add v0.16b, v1.16b, v2.16b");
+    expectDisasm(be, 0x4EA58483, "add v3.4s, v4.4s, v5.4s");
+    expectDisasm(be, 0x4EE884E6, "add v6.2d, v7.2d, v8.2d");
+    expectDisasm(be, 0x6E228420, "sub v0.16b, v1.16b, v2.16b");
+    expectDisasm(be, 0x4E221C20, "and v0.16b, v1.16b, v2.16b");
+    expectDisasm(be, 0x4EA21C20, "orr v0.16b, v1.16b, v2.16b");
+    expectDisasm(be, 0x6E221C20, "eor v0.16b, v1.16b, v2.16b");
+    expectDisasm(be, 0x4EA29C20, "mul v0.4s, v1.4s, v2.4s");
+    expectDisasm(be, 0x4EA26420, "smax v0.4s, v1.4s, v2.4s");
+    expectDisasm(be, 0x4E623420, "cmgt v0.8h, v1.8h, v2.8h");
+    expectDisasm(be, 0x4E22D420, "fadd v0.4s, v1.4s, v2.4s");
+    expectDisasm(be, 0x0E22D420, "fadd v0.2s, v1.2s, v2.2s");
+    expectDisasm(be, 0x4E62D420, "fadd v0.2d, v1.2d, v2.2d");
+    expectDisasm(be, 0x4E22F420, "fmax v0.4s, v1.4s, v2.4s");
+    expectDisasm(be, 0x4E22CC20, "fmla v0.4s, v1.4s, v2.4s");
+    expectDisasm(be, 0x4E021820, "uzp1 v0.16b, v1.16b, v2.16b");
+    expectDisasm(be, 0x4E022820, "trn1 v0.16b, v1.16b, v2.16b");
+    expectDisasm(be, 0x4E853883, "zip1 v3.4s, v4.4s, v5.4s");
+    expectDisasm(be, 0x4EC25820, "uzp2 v0.2d, v1.2d, v2.2d");
+    expectDisasm(be, 0x6E020020, "ext v0.16b, v1.16b, v2.16b, #0");
+
     // ---- unsupported / unallocated ------------------------------------------
     expectDecodeFail(be, 0x1E226800);   // fmaxnm s0, s0, s0 (no IR op)
     expectDecodeFail(be, 0xADC00440);   // ldp q0, q1 (SIMD vector pair)
@@ -476,6 +499,22 @@ int main() {
         LiftedInsn l = be.liftDecoded(d);
         CHECK(l.stmts.size() == 1);
         CHECK(l.stmts[0].kind == StmtKind::Assign);
+    }
+    {
+        // AdvSIMD lane-wise add: assigns v0 (0x4000) a Concat-built value.
+        DecodedInsn d = decWord(be, 0x4E228420);   // add v0.16b, v1.16b, v2.16b
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // uzp1 (permute, no lane-wise form) -> intrinsic assign to v0.
+        DecodedInsn d = decWord(be, 0x4E021820);   // uzp1 v0.16b, v1.16b, v2.16b
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
     }
     {
         // svc -> opaque syscall marker, never dropped.

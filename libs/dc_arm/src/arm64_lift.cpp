@@ -36,8 +36,12 @@
 // negative — the bit pattern is preserved.
 
 #include "arm64_common.hpp"
+#include "arm64_simd_tables.hpp"
 
 #include "dc/arch.hpp"
+
+#include <string>
+#include <vector>
 
 namespace dc {
 namespace arm64 {
@@ -55,6 +59,253 @@ enum IntrSel : uint32_t {
 };
 
 uint32_t sel(uint32_t sub, bool is64) { return (sub << 1) | (is64 ? 1u : 0u); }
+
+// ---- AdvSIMD vector model -------------------------------------------------
+// v registers (0x4000+n) hold 128-bit bit-pattern values built from
+// Extract/Concat lanes (x86 SIMD model). Q (in.is64) selects 128 vs 64
+// bits; only the low (Q?128:64) bits are meaningful. Lane 0 is the least
+// significant element. Ops with no lane-wise IR expression emit a
+// kIntrinsicA64 call whose trailing Imm is vecSel(sub, esizeCode, Q, extra).
+
+ExprPtr vreg(uint32_t n) { return Expr::makeReg(0x4000u + n); }
+ExprPtr immE(int64_t v) { return Expr::makeImm(v); }
+// Element i (0 = least significant) of a vector value, `eb` bits wide.
+ExprPtr vLane(const ExprPtr& v, int i, int eb) {
+    return Expr::makeExtract(v, i * eb, eb);
+}
+// eb-bit zero lane.
+ExprPtr vZero(int eb) {
+    return Expr::makeZeroExt(Expr::makeImm(0), static_cast<uint32_t>(eb));
+}
+// Join per-lane exprs (element 0 first) into one vector value.
+ExprPtr vJoin(std::vector<ExprPtr> lanes) {
+    ExprPtr acc;
+    for (size_t i = lanes.size(); i-- > 0;) {
+        if (!acc) acc = std::move(lanes[i]);
+        else acc = Expr::makeConcat(std::move(acc), std::move(lanes[i]));
+    }
+    return acc ? acc : immE(0);
+}
+// all-ones mask of `eb` bits (for compare/select lanes).
+ExprPtr vOnes(int eb) {
+    return Expr::makeZeroExt(Expr::makeImm(-1ll), static_cast<uint32_t>(eb));
+}
+// Signed/unsigned lane compare -> 0/1, then select mask.
+ExprPtr vCmpLane(BinOp cop, const ExprPtr& a, const ExprPtr& b, int eb,
+                 bool wantMask) {
+    ExprPtr c = Expr::makeBin(cop, a, b);
+    if (!wantMask) return c;
+    return Expr::makeSelect(std::move(c), vOnes(eb), vZero(eb));
+}
+// Broadcast lane `idx` of `v` (eb bits) across `n` lanes.
+ExprPtr vDup(const ExprPtr& v, int idx, int eb, int n) {
+    ExprPtr lane = vLane(v, idx, eb);
+    std::vector<ExprPtr> ls;
+    for (int i = 0; i < n; ++i) ls.push_back(Expr::makeExtract(lane, 0, eb));
+    return vJoin(std::move(ls));
+}
+
+// Emit one vector intrinsic: args = source regs/values followed by the
+// packed vecSel() selector. Used for every op without a lane-wise IR form.
+void vIntr(LiftedInsn& out, uint32_t rd, std::vector<ExprPtr> args,
+           uint32_t sub, uint32_t eszCode, bool Q, uint32_t extra = 0) {
+    args.push_back(immE(vecSel(sub, eszCode, Q, extra)));
+    out.stmts.push_back(
+        Stmt::makeAssign(0x4000u + rd, Expr::makeIntrinsic(kIntrinsicA64,
+                                                         std::move(args))));
+}
+
+// Lane-wise three-same: returns true if handled without intrinsic.
+bool vecThreeSameLane(const Insn& in, LiftedInsn& out) {
+    const bool Q = in.is64;
+    const uint32_t U = in.invert ? 1u : 0u;
+    const uint32_t sz = in.size;
+    const uint32_t opc = in.opc;
+    const char* mn = kVecTSName[U][sz][opc];
+    if (!mn || !*mn) return false;
+    const int esz = 8 << sz;                    // element bits
+    const int lanes = vecLanes(Q, sz);
+    const ExprPtr va = vreg(in.rn), vb = vreg(in.rm);
+    auto lanesOf = [&](const ExprPtr& v) {
+        std::vector<ExprPtr> r;
+        for (int i = 0; i < lanes; ++i) r.push_back(vLane(v, i, esz));
+        return r;
+    };
+    std::vector<ExprPtr> la = lanesOf(va), lb = lanesOf(vb), lr;
+    BinOp bop = BinOp::Add;
+    bool isCmp = false; uint32_t copU = 0;      // 0 eq 1 ne 2 lt 3 le 4 gt 5 ge
+    bool logical = false; int lOp = 0;          // 0 and 1 orr 2 eor 3 bic-ish
+    bool fp = false; bool isD = false;
+    bool isMinMax = false; bool wantMax = false; bool wantS = true;
+    bool isMul = false, isMla = false, isMls = false;
+    // classify
+    std::string m(mn);
+    if (m == "add" || m == "sub" || m == "and" || m == "orr" || m == "eor" ||
+        m == "bic" || m == "orn") {
+        if (m == "add") bop = BinOp::Add;
+        else if (m == "sub") bop = BinOp::Sub;
+        else { logical = true;
+               lOp = m == "and" ? 0 : m == "orr" ? 1 : m == "eor" ? 2 :
+                    m == "bic" ? 3 : 4; }   // 4 = orn
+    } else if (m == "mul" || m == "pmul") { isMul = true; }
+    else if (m == "mla") { isMla = true; } else if (m == "mls") { isMls = true; }
+    else if (m == "cmgt" || m == "cmge" || m == "cmhi" || m == "cmhs" ||
+             m == "cmeq" || m == "cmtst") {
+        isCmp = true;
+        if (m == "cmgt") copU = 4; else if (m == "cmge") copU = 5;
+        else if (m == "cmhi") { copU = 6; } else if (m == "cmhs") { copU = 7; }
+        else if (m == "cmeq") copU = 0; else copU = 1;  // cmtst ~ ne-of-and
+        wantS = (U == 0);   // U=0 signed cmps, U=1 unsigned (approx)
+    }
+    else if (m == "smax" || m == "smin" || m == "umax" || m == "umin") {
+        isMinMax = true; wantMax = (m == "smax" || m == "umax");
+        wantS = (m == "smax" || m == "smin");
+    }
+    else if (m == "fadd" || m == "fsub" || m == "fmul" || m == "fdiv" ||
+             m == "fmax" || m == "fmin" || m == "fmaxnm" || m == "fminnm") {
+        fp = true; isD = (sz & 1) != 0;
+        if (!(Q || !isD)) return false;         // .1d invalid
+        if (isD && !Q) return false;
+    }
+    else if (m == "fmla" || m == "fmls") { fp = true; isD = (sz & 1) != 0;
+        if (isD && !Q) return false; }
+    else return false;                          // -> intrinsic fallback
+
+    // Logical three-same ops are byte-wise regardless of the size field.
+    if (logical) {
+        const int beb = 8;
+        const int bl = Q ? 16 : 8;
+        auto blanes = [&](const ExprPtr& v) {
+            std::vector<ExprPtr> r;
+            for (int i = 0; i < bl; ++i) r.push_back(vLane(v, i, beb));
+            return r;
+        };
+        la = blanes(va); lb = blanes(vb);
+        for (int i = 0; i < bl; ++i) {
+            ExprPtr a = la[i], b = lb[i], r;
+            if (lOp == 3 || lOp == 4) {
+                ExprPtr nb = Expr::makeUn(UnOp::BitNot, std::move(b));
+                r = Expr::makeBin(lOp == 3 ? BinOp::And : BinOp::Or, a,
+                                  std::move(nb));
+            } else {
+                r = Expr::makeBin(lOp == 0 ? BinOp::And : lOp == 1 ? BinOp::Or
+                         : BinOp::Xor, a, b);
+            }
+            lr.push_back(std::move(r));
+        }
+        out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                                             vJoin(std::move(lr))));
+        return true;
+    }
+
+    if (fp) {
+        const int fes = isD ? 64 : 32;
+        const int fl = (Q ? 128 : 64) / fes;
+        auto flanes = [&](const ExprPtr& v) {
+            std::vector<ExprPtr> r;
+            for (int i = 0; i < fl; ++i) r.push_back(vLane(v, i, fes));
+            return r;
+        };
+        std::vector<ExprPtr> x = flanes(va), y = flanes(vb), z;
+        BinOp fb = BinOp::FAddD;
+        if (m == "fadd") fb = isD ? BinOp::FAddD : BinOp::FAddS;
+        else if (m == "fsub") fb = isD ? BinOp::FSubD : BinOp::FSubS;
+        else if (m == "fmul") fb = isD ? BinOp::FMulD : BinOp::FMulS;
+        else if (m == "fdiv") fb = isD ? BinOp::FDivD : BinOp::FDivS;
+        else if (m == "fmax") fb = isD ? BinOp::FMaxD : BinOp::FMaxS;
+        else if (m == "fmin") fb = isD ? BinOp::FMinD : BinOp::FMinS;
+        else if (m == "fmaxnm" || m == "fminnm") fb = isD ? BinOp::FMaxD : BinOp::FMaxS; // approx
+        if (m == "fmla" || m == "fmls") {
+            // fmla/fmls accumulate into the destination vd (read old vd).
+            const ExprPtr vd = vreg(in.rd);
+            std::vector<ExprPtr> acc;
+            for (int i = 0; i < fl; ++i) acc.push_back(vLane(vd, i, fes));
+            for (int i = 0; i < fl; ++i) {
+                ExprPtr p = Expr::makeBin(isD ? BinOp::FMulD : BinOp::FMulS,
+                                          x[i], y[i]);
+                z.push_back(m == "fmla"
+                    ? Expr::makeBin(isD ? BinOp::FAddD : BinOp::FAddS, acc[i], p)
+                    : Expr::makeBin(isD ? BinOp::FSubD : BinOp::FSubS, acc[i], p));
+            }
+        } else {
+            for (int i = 0; i < fl; ++i)
+                z.push_back(Expr::makeBin(fb, x[i], y[i]));
+        }
+        out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                                             vJoin(std::move(z))));
+        return true;
+    }
+
+    for (int i = 0; i < lanes; ++i) {
+        ExprPtr a = la[i], b = lb[i], r;
+        if (logical) {
+            if (lOp == 3 || lOp == 4) {           // bic / orn: ~b
+                ExprPtr nb = Expr::makeUn(UnOp::BitNot, std::move(b));
+                r = Expr::makeBin(lOp == 3 ? BinOp::And : BinOp::Or,
+                                  a, std::move(nb));
+            } else {
+                r = Expr::makeBin(lOp == 0 ? BinOp::And : lOp == 1 ? BinOp::Or
+                         : BinOp::Xor, a, b);
+            }
+        } else if (isCmp) {
+            BinOp c = BinOp::Eq;
+            switch (copU) {
+                case 0: c = BinOp::Eq; break; case 1: c = BinOp::Ne; break;
+                case 4: c = BinOp::Gt; break; case 5: c = BinOp::Ge; break;
+                case 6: c = BinOp::GtU; break; case 7: c = BinOp::GeU; break;
+                default: c = BinOp::Ne; break;
+            }
+            if (copU == 1 && m == "cmtst") {
+                ExprPtr t = Expr::makeBin(BinOp::And, a, b);
+                r = Expr::makeSelect(Expr::makeBin(BinOp::Ne, t, vZero(esz)),
+                                     vOnes(esz), vZero(esz));
+            } else {
+                r = vCmpLane(c, a, b, esz, true);
+            }
+        } else if (isMinMax) {
+            // smax/smin/umax/umin: Select(a CMP b, a, b).
+            BinOp c = wantMax ? (wantS ? BinOp::Gt : BinOp::GtU)
+                              : (wantS ? BinOp::Lt : BinOp::LtU);
+            ExprPtr cond = Expr::makeBin(c, a, b);
+            r = Expr::makeSelect(cond, a, b);
+        } else if (isMul) {
+            r = Expr::makeBin(BinOp::Mul, a, b);
+        } else if (isMla || isMls) {
+            // mla/mls accumulate into vd (read old vd lane).
+            ExprPtr acc = vLane(vreg(in.rd), i, esz);
+            ExprPtr p = Expr::makeBin(BinOp::Mul, a, b);
+            r = isMla ? Expr::makeBin(BinOp::Add, acc, p)
+                      : Expr::makeBin(BinOp::Sub, acc, p);
+        } else {
+            r = Expr::makeBin(bop, a, b);
+        }
+        lr.push_back(std::move(r));
+    }
+    out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                                         vJoin(std::move(lr))));
+    return true;
+}
+
+// Generic vector lift: lane-wise where possible, else one intrinsic.
+void liftVec(const Insn& in, LiftedInsn& out) {
+    if (in.op == Op::VecThreeSame && vecThreeSameLane(in, out)) return;
+    // Fallback: emit a single intrinsic preserving the operation. Args are
+    // the raw source registers; the selector packs group+params.
+    std::vector<ExprPtr> args;
+    args.push_back(vreg(in.rn));
+    if (in.op != Op::VecMisc || in.rm != 0 || true) args.push_back(vreg(in.rm));
+    uint32_t sub = 0, extra = 0;
+    switch (in.op) {
+        case Op::VecThreeSame: sub = 100; break;
+        case Op::VecMisc:      sub = 101; extra = in.aux; break;
+        case Op::VecPermute:   sub = 102; extra = in.opc; break;
+        case Op::VecShiftImm:  sub = 103; extra = in.opc; break;
+        case Op::VecModImm:    sub = 104; extra = in.opc; break;
+        case Op::VecIndexed:   sub = 105; extra = in.opc; break;
+        default:               sub = 106; break;
+    }
+    vIntr(out, in.rd, std::move(args), sub, in.size, in.is64, extra);
+}
 
 }  // namespace
 
@@ -1167,6 +1418,20 @@ LiftedInsn liftInsn(const Insn& in) {
             out.stmts.push_back(Stmt::makeSyscall(sysScNum(in)));
             break;
         }
+
+        // ---- Advanced SIMD vector ops --------------------------------------
+        case Op::VecThreeSame:
+        case Op::VecMisc:
+        case Op::VecPermute:
+        case Op::VecShiftImm:
+        case Op::VecModImm:
+        case Op::VecIndexed:
+            liftVec(in, out);
+            break;
+        case Op::VecLdst:
+            // SIMD structure load/store: not yet lifted -> opaque marker.
+            out.stmts.push_back(Stmt::makeSyscall(arm64::kScArmBase));
+            break;
 
         case Op::Invalid:
         default:
