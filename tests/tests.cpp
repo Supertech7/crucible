@@ -4331,6 +4331,8 @@ void testBinaryImagePe() {
         put32(dd + 1 * 8 + 4, 40);
         put32(dd + 5 * 8, 0x2200);         // [5] reloc  -> .data+0x200
         put32(dd + 5 * 8 + 4, 14);
+        put32(dd + 13 * 8, 0x2300);        // [13] delay-import
+        put32(dd + 13 * 8 + 4, 32);
 
         // Section table @0x188 (2 x 40 bytes).
         const size_t st = 0x188;
@@ -4388,6 +4390,23 @@ void testBinaryImagePe() {
         put16(dataOff(0x2200) + 8, (10u << 12) | 0x10);  // DIR64
         put16(dataOff(0x2200) + 10, (3u << 12) | 0x08);  // HIGHLOW
         put16(dataOff(0x2200) + 12, (0u << 12) | 0x20);  // ABSOLUTE (skip)
+
+        // Delay-import descriptor @RVA 0x2300 (ImgDelayDescr, 32 bytes):
+        // grAttrs=1 (RVA fields), name -> "ntdll.dll", pINT -> 0x2350,
+        // pIAT -> 0x2360.
+        put32(dataOff(0x2300) + 0, 1);        // grAttrs: dlattrRva
+        put32(dataOff(0x2300) + 4, 0x2340);   // szName
+        put32(dataOff(0x2300) + 12, 0x2360);  // pIAT
+        put32(dataOff(0x2300) + 16, 0x2350);  // pINT
+        // INT @0x2350 / delay-IAT @0x2360: one thunk -> hint/name
+        // @0x2380, then 0.
+        put64(dataOff(0x2350), 0x2380);
+        put64(dataOff(0x2358), 0);
+        put64(dataOff(0x2360), 0x2380);
+        put64(dataOff(0x2368), 0);
+        putStr(dataOff(0x2340), "ntdll.dll");
+        put16(dataOff(0x2380), 0);            // hint
+        putStr(dataOff(0x2382), "NtDelayExecution");
 
         const char* path = "dc_test_pe64.exe";
         writeBin(path, b);
@@ -4455,28 +4474,50 @@ void testBinaryImagePe() {
         }
         CHECK(symMyfunc);
 
-        // Import: KERNEL32.dll!ExitProcess as "dll.func" External.
-        CHECK(img.imports.size() == 1);
-        if (!img.imports.empty()) {
-            CHECK(img.imports[0].name == "KERNEL32.dll.ExitProcess");
-            CHECK(img.imports[0].kind == dc::SymbolKind::External);
-            CHECK(img.imports[0].value == 0);
+        // Imports: KERNEL32.dll!ExitProcess (dir 1) and
+        // ntdll.dll!NtDelayExecution (dir 13 delay-import) as
+        // "dll.func" Externals; External symbols carry no address.
+        CHECK(img.imports.size() == 2);
+        bool impExit = false, impDelay = false;
+        for (const auto& s : img.imports) {
+            if (s.name == "KERNEL32.dll.ExitProcess" &&
+                s.kind == dc::SymbolKind::External && s.value == 0)
+                impExit = true;
+            if (s.name == "ntdll.dll.NtDelayExecution" &&
+                s.kind == dc::SymbolKind::External && s.value == 0)
+                impDelay = true;
         }
-        bool symImp = false;
+        CHECK(impExit);
+        CHECK(impDelay);
         for (const auto& s : img.symbols) {
             if (s.name == "KERNEL32.dll.ExitProcess" &&
-                s.kind == dc::SymbolKind::External) symImp = true;
+                s.kind == dc::SymbolKind::External)
+                impExit = true;  // also present in symbols[]
+            if (s.name == "ntdll.dll.NtDelayExecution" &&
+                s.kind == dc::SymbolKind::External)
+                impDelay = true;
         }
-        CHECK(symImp);
+        CHECK(impExit);
+        CHECK(impDelay);
 
-        // Relocations recorded, not applied: DIR64 + HIGHLOW kept,
+        // Relocations recorded, not applied. Import walks emit a
+        // JumpSlot per IAT slot first (imageBase + FirstThunk), then
+        // the base-relocation directory: DIR64 + HIGHLOW kept,
         // ABSOLUTE padding skipped; offsets are preferred-base VMAs.
-        CHECK(img.relocations.size() == 2);
-        if (img.relocations.size() == 2) {
-            CHECK(img.relocations[0].offset == 0x140002010ull);
-            CHECK(img.relocations[0].kind == dc::RelocKind::Absolute64);
-            CHECK(img.relocations[1].offset == 0x140002008ull);
-            CHECK(img.relocations[1].kind == dc::RelocKind::Absolute32);
+        CHECK(img.relocations.size() == 4);
+        if (img.relocations.size() == 4) {
+            CHECK(img.relocations[0].offset == 0x140002150ull);
+            CHECK(img.relocations[0].kind == dc::RelocKind::JumpSlot);
+            CHECK(img.relocations[0].symbol ==
+                  "KERNEL32.dll.ExitProcess");
+            CHECK(img.relocations[1].offset == 0x140002360ull);
+            CHECK(img.relocations[1].kind == dc::RelocKind::JumpSlot);
+            CHECK(img.relocations[1].symbol ==
+                  "ntdll.dll.NtDelayExecution");
+            CHECK(img.relocations[2].offset == 0x140002010ull);
+            CHECK(img.relocations[2].kind == dc::RelocKind::Absolute64);
+            CHECK(img.relocations[3].offset == 0x140002008ull);
+            CHECK(img.relocations[3].kind == dc::RelocKind::Absolute32);
         }
 
         // Dispatcher routes 'MZ' to the PE loader.
@@ -4543,6 +4584,22 @@ void testBinaryImagePe() {
             writeBin("dc_test_pe_bad.exe", b);
             CHECK(!dc::BinaryImage::loadPe("dc_test_pe_bad.exe")
                        .has_value());
+            std::remove("dc_test_pe_bad.exe");
+        }
+        // A wild delay-import directory RVA is skipped gracefully
+        // (best-effort metadata) — the load still succeeds with only
+        // the regular KERNEL32 import.
+        {
+            b = good;
+            put32(dd + 13 * 8, 0xfffff000u);
+            writeBin("dc_test_pe_bad.exe", b);
+            auto r = dc::BinaryImage::loadPe("dc_test_pe_bad.exe");
+            CHECK(r.has_value());
+            if (r) {
+                CHECK(r->imports.size() == 1);
+                CHECK(r->imports[0].name ==
+                      "KERNEL32.dll.ExitProcess");
+            }
             std::remove("dc_test_pe_bad.exe");
         }
         b = good;
@@ -4904,6 +4961,199 @@ void testBinaryImageMachO() {
         if (viaLoad) {
             CHECK(viaLoad->arch() == dc::ArchId::AARCH64);
             CHECK(viaLoad->entry() == 0x100000020ull);
+        }
+        std::remove(path);
+    }
+
+    // ---- thin Mach-O-64 LE with LC_DYSYMTAB indirect symbols ----
+    // __stubs (S_SYMBOL_STUBS) and __la_symbol_ptr
+    // (S_LAZY_SYMBOL_POINTERS) sections resolve through the indirect
+    // symbol table to nlist names: stubs -> Function symbols at their
+    // code addresses, lazy pointers -> Object symbols at the slot.
+    {
+        std::vector<uint8_t> b(0x600, 0);
+        const auto put32 = [&](size_t o, uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+        const auto put64 = [&](size_t o, uint64_t v) {
+            for (int i = 0; i < 8; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+
+        // mach_header_64 @0: LE64 magic, arm64, MH_EXECUTE, ncmds=4,
+        // sizeofcmds = 152 + 152 + 24 + 80 = 408.
+        b[0] = 0xcf; b[1] = 0xfa; b[2] = 0xed; b[3] = 0xfe;
+        put32(4, 0x0100000c);   // CPU_TYPE_ARM64
+        put32(8, 0);
+        put32(12, 2);          // MH_EXECUTE
+        put32(16, 4);          // ncmds
+        put32(20, 408);        // sizeofcmds
+        put32(24, 0);
+        put32(28, 0);
+
+        // LC_SEGMENT_64 __TEXT @0x20 (cmdsize 152, 1 section __stubs).
+        size_t c = 0x20;
+        put32(c + 0, 0x19);
+        put32(c + 4, 152);
+        std::memcpy(&b[c + 8], "__TEXT", 6);
+        put64(c + 24, 0x100000000ull);  // vmaddr
+        put64(c + 32, 0x100);           // vmsize
+        put64(c + 40, 0x200);           // fileoff
+        put64(c + 48, 0x40);            // filesize
+        put32(c + 56, 5);               // maxprot r-x
+        put32(c + 60, 5);               // initprot r-x
+        put32(c + 64, 1);               // nsects
+        put32(c + 68, 0);
+        // section_64 @c+72: __stubs, addr=base, size=16 (2 stubs of 8),
+        // offset=0x200, flags=S_SYMBOL_STUBS|S_ATTR_PURE_INSTRUCTIONS,
+        // reserved1=0 (first indirect index), reserved2=8 (stride).
+        size_t s = c + 72;
+        std::memcpy(&b[s], "__stubs", 7);
+        std::memcpy(&b[s + 16], "__TEXT", 6);
+        put64(s + 32, 0x100000000ull);
+        put64(s + 40, 16);
+        put32(s + 48, 0x200);
+        put32(s + 64, 0x80000008u);
+        put32(s + 68, 0);               // reserved1
+        put32(s + 72, 8);               // reserved2
+        put32(s + 76, 0);               // reserved3
+
+        // LC_SEGMENT_64 __DATA @0xB8 (cmdsize 152, 1 section
+        // __la_symbol_ptr).
+        c = 0xb8;
+        put32(c + 0, 0x19);
+        put32(c + 4, 152);
+        std::memcpy(&b[c + 8], "__DATA", 6);
+        put64(c + 24, 0x100001000ull);  // vmaddr
+        put64(c + 32, 0x100);           // vmsize
+        put64(c + 40, 0x300);           // fileoff
+        put64(c + 48, 0x40);            // filesize
+        put32(c + 56, 3);               // maxprot rw-
+        put32(c + 60, 3);               // initprot rw-
+        put32(c + 64, 1);               // nsects
+        put32(c + 68, 0);
+        // section_64 @c+72: __la_symbol_ptr, addr=0x100001000, size=8
+        // (one 8-byte pointer), offset=0x300, flags=S_LAZY_SYMBOL_
+        // POINTERS, reserved1=2, reserved2=8.
+        s = c + 72;
+        std::memcpy(&b[s], "__la_symbol_ptr", 16);
+        std::memcpy(&b[s + 16], "__DATA", 6);
+        put64(s + 32, 0x100001000ull);
+        put64(s + 40, 8);
+        put32(s + 48, 0x300);
+        put32(s + 64, 0x7u);
+        put32(s + 68, 2);               // reserved1
+        put32(s + 72, 8);               // reserved2
+        put32(s + 76, 0);               // reserved3
+
+        // LC_SYMTAB @0x150: symoff=0x400, nsyms=2, stroff=0x440,
+        // strsize=24.
+        c = 0x150;
+        put32(c + 0, 2);
+        put32(c + 4, 24);
+        put32(c + 8, 0x400);
+        put32(c + 12, 2);
+        put32(c + 16, 0x440);
+        put32(c + 20, 24);
+
+        // LC_DYSYMTAB @0x168 (cmdsize 80): only indirectsymoff@56 /
+        // nindirectsyms@60 matter.
+        c = 0x168;
+        put32(c + 0, 0xb);
+        put32(c + 4, 80);
+        put32(c + 56, 0x460);           // indirectsymoff
+        put32(c + 60, 3);               // nindirectsyms
+
+        // Segment bytes (content irrelevant — only addresses matter).
+        put32(0x200, 0xd503201f);          // nop
+        put64(0x300, 0);                   // lazy pointer slot
+
+        // Symtab @0x400: two nlist_64 records — both N_UNDF|N_EXT
+        // imports. strtab @0x440: "\0_printf\0_malloc\0"
+        //   -> _printf@1, _malloc@9.
+        const auto sym = [&](int i, uint32_t strx, uint8_t type,
+                             uint8_t sect, uint64_t val) {
+            const size_t o = 0x400 + i * 16;
+            put32(o, strx);
+            b[o + 4] = type;
+            b[o + 5] = sect;
+            put64(o + 8, val);
+        };
+        sym(0, 1, 0x01, 0, 0);           // _printf  N_UNDF|N_EXT
+        sym(1, 9, 0x01, 0, 0);           // _malloc  N_UNDF|N_EXT
+        const char st[] = "\0_printf\0_malloc\0";
+        std::memcpy(&b[0x440], st, sizeof(st));
+
+        // Indirect symbol table @0x460: u32 nlist indices.
+        //   stub0 -> sym0 (_printf), stub1 -> sym1 (_malloc),
+        //   lazy ptr -> sym1 (_malloc).
+        put32(0x460, 0);
+        put32(0x464, 1);
+        put32(0x468, 1);
+
+        const char* path = "dc_test_macho_dysym";
+        writeBin(path, b);
+        auto res = dc::BinaryImage::loadMachO(path);
+        CHECK(res.has_value());
+        if (!res) {
+            std::cerr << "testBinaryImageMachO dysymtab load failed: "
+                      << res.error << "\n";
+            std::remove(path);
+            return;
+        }
+        const dc::BinaryImage& img = *res;
+
+        CHECK(img.arch() == dc::ArchId::AARCH64);
+        CHECK(img.imageBase() == 0x100000000ull);
+
+        // Imports still come from the N_UNDF nlist entries.
+        CHECK(img.imports.size() == 2);
+        bool impPrintf = false, impMalloc = false;
+        for (const auto& s : img.imports) {
+            if (s.name == "_printf" &&
+                s.kind == dc::SymbolKind::External)
+                impPrintf = true;
+            if (s.name == "_malloc" &&
+                s.kind == dc::SymbolKind::External)
+                impMalloc = true;
+        }
+        CHECK(impPrintf);
+        CHECK(impMalloc);
+
+        // Indirect symbols: stub slots -> Function at code addresses,
+        // lazy-pointer slot -> Object at the pointer address.
+        bool stubPrintf = false, stubMalloc = false, ptrMalloc = false;
+        for (const auto& s : img.symbols) {
+            if (s.name == "_printf" &&
+                s.kind == dc::SymbolKind::Function &&
+                s.value == 0x100000000ull)
+                stubPrintf = true;
+            if (s.name == "_malloc" &&
+                s.kind == dc::SymbolKind::Function &&
+                s.value == 0x100000008ull)
+                stubMalloc = true;
+            if (s.name == "_malloc" &&
+                s.kind == dc::SymbolKind::Object &&
+                s.value == 0x100001000ull)
+                ptrMalloc = true;
+        }
+        CHECK(stubPrintf);
+        CHECK(stubMalloc);
+        CHECK(ptrMalloc);
+
+        // A wild indirectsymoff fails the load (same discipline as
+        // the other table walks).
+        {
+            auto bad = b;
+            const uint32_t wild = 0xfffff000u;
+            for (int i = 0; i < 4; ++i)
+                bad[0x168 + 56 + i] =
+                    static_cast<uint8_t>(wild >> (8 * i));
+            writeBin("dc_test_macho_bad", bad);
+            CHECK(!dc::BinaryImage::loadMachO("dc_test_macho_bad")
+                       .has_value());
+            std::remove("dc_test_macho_bad");
         }
         std::remove(path);
     }
@@ -9075,6 +9325,167 @@ void testStructurerCondChainOutsidePred() {
     CHECK(first != std::string::npos);
     CHECK(out.find("&&", first + 1) == std::string::npos);
     CHECK(out.find("a2 > 0") != std::string::npos);
+}
+
+namespace {
+
+// Shared builders for the else-if flattening tests: `elseIfGuard` makes
+// a statement-free CondJump block, `elseIfArm` a block assigning T0 and
+// jumping to the join.
+dc::BasicBlock elseIfGuard(int id, uint32_t addr, uint32_t reg,
+                           uint32_t tAddr, uint32_t fAddr, int tId, int fId) {
+    dc::BasicBlock b;
+    b.id = id; b.start = addr; b.end = addr + 4;
+    b.term.kind = dc::TermKind::CondJump;
+    b.term.cond = dc::Expr::makeBin(dc::BinOp::Gt, dc::Expr::makeReg(reg),
+                                    dc::Expr::makeImm(0));
+    b.term.target = tAddr; b.term.fallthrough = fAddr;
+    b.succ = {tId, fId};
+    return b;
+}
+
+dc::BasicBlock elseIfArm(int id, uint32_t addr, int64_t v, uint32_t jAddr,
+                         int jId) {
+    dc::BasicBlock b;
+    b.id = id; b.start = addr; b.end = addr + 8;
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::T0, dc::Expr::makeImm(v)));
+    b.term.kind = dc::TermKind::Jump; b.term.target = jAddr;
+    b.succ = {jId};
+    return b;
+}
+
+dc::BasicBlock elseIfRet(int id, uint32_t addr) {
+    dc::BasicBlock b;
+    b.id = id; b.start = addr; b.end = addr + 4;
+    b.term.kind = dc::TermKind::Return;
+    b.succ = {};
+    return b;
+}
+
+}  // namespace
+
+void testStructurerElseIf() {
+    // Else-if flattening: an else arm that is a lone `if` statement
+    // prints `} else if (...)` instead of `} else { if (...) ... }`.
+    // CFG: if (a0>0) t0=1 else if (a1>0) t0=2 else t0=3; join returns.
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    auto b0 = elseIfGuard(0, 0x1000, rv::A0, 0x1010, 0x1020, 1, 2);
+    auto b1 = elseIfArm(1, 0x1010, 1, 0x1050, 5);
+    auto b2 = elseIfGuard(2, 0x1020, rv::A1, 0x1030, 0x1040, 3, 4);
+    auto b3 = elseIfArm(3, 0x1030, 2, 0x1050, 5);
+    auto b4 = elseIfArm(4, 0x1040, 3, 0x1050, 5);
+    auto b5 = elseIfRet(5, 0x1050);
+    fn.blocks = {b0, b1, b2, b3, b4, b5};
+
+    const std::string out = emitFunction(fn, emptyElf);
+    CHECK(out.find("} else if (a1 > 0) {") != std::string::npos);
+    // The innermost else keeps its braces; exactly one else-if.
+    CHECK(out.find("} else {") != std::string::npos);
+    const size_t eii = out.find("} else if");
+    CHECK(eii != std::string::npos);
+    CHECK(out.find("} else if", eii + 1) == std::string::npos);
+}
+
+void testStructurerElseIfChain() {
+    // A three-link else-if chain collapses recursively: each level's
+    // else body is itself a lone (already flattened) if statement.
+    // if (a0) t0=1 else if (a1) t0=2 else if (a2) t0=3 else t0=4.
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    auto b0 = elseIfGuard(0, 0x1000, rv::A0, 0x1010, 0x1020, 1, 2);
+    auto b1 = elseIfArm(1, 0x1010, 1, 0x1070, 7);
+    auto b2 = elseIfGuard(2, 0x1020, rv::A1, 0x1030, 0x1040, 3, 4);
+    auto b3 = elseIfArm(3, 0x1030, 2, 0x1070, 7);
+    auto b4 = elseIfGuard(4, 0x1040, rv::A2, 0x1050, 0x1060, 5, 6);
+    auto b5 = elseIfArm(5, 0x1050, 3, 0x1070, 7);
+    auto b6 = elseIfArm(6, 0x1060, 4, 0x1070, 7);
+    auto b7 = elseIfRet(7, 0x1070);
+    fn.blocks = {b0, b1, b2, b3, b4, b5, b6, b7};
+
+    const std::string out = emitFunction(fn, emptyElf);
+    CHECK(out.find("} else if (a1 > 0) {") != std::string::npos);
+    CHECK(out.find("} else if (a2 > 0) {") != std::string::npos);
+    // Only the final else keeps braces.
+    size_t elseIf = 0;
+    int elseIfs = 0;
+    while ((elseIf = out.find("} else if", elseIf)) != std::string::npos) {
+        ++elseIfs;
+        ++elseIf;
+    }
+    CHECK(elseIfs == 2);
+    CHECK(out.find("} else {") != std::string::npos);
+}
+
+void testStructurerElseIfOutsidePred() {
+    // Negative control: an unreachable block also jumps into the middle
+    // of the else region (b3 has a second predecessor), so the else arm
+    // is not single-entry — flattening would strand that edge's label
+    // at the `} else if` seam. The nested `} else { if ... }` must stay.
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    auto b0 = elseIfGuard(0, 0x1000, rv::A0, 0x1010, 0x1020, 1, 2);
+    auto b1 = elseIfArm(1, 0x1010, 1, 0x1050, 5);
+    auto b2 = elseIfGuard(2, 0x1020, rv::A1, 0x1030, 0x1040, 3, 4);
+    auto b3 = elseIfArm(3, 0x1030, 2, 0x1050, 5);
+    auto b4 = elseIfArm(4, 0x1040, 3, 0x1050, 5);
+    auto b5 = elseIfRet(5, 0x1050);
+    // b6: unreachable extra predecessor of b3.
+    BasicBlock b6;
+    b6.id = 6; b6.start = 0x1060; b6.end = 0x1068;
+    b6.stmts.push_back(Stmt::makeAssign(rv::T1, Expr::makeImm(9)));
+    b6.term.kind = TermKind::Jump; b6.term.target = 0x1030;
+    b6.succ = {3};
+    fn.blocks = {b0, b1, b2, b3, b4, b5, b6};
+
+    const std::string out = emitFunction(fn, emptyElf);
+    CHECK(out.find("} else if") == std::string::npos);
+    CHECK(out.find("} else {") != std::string::npos);
+    CHECK(out.find("a1 > 0") != std::string::npos);
+}
+
+void testStructurerElseIfStmtPrefix() {
+    // An else body that emits a statement BEFORE its if is not a lone
+    // if statement — `} else t1 = 9; if (...)` would strand the
+    // statement outside the else, so the braced form must remain.
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    auto b0 = elseIfGuard(0, 0x1000, rv::A0, 0x1010, 0x1020, 1, 2);
+    auto b1 = elseIfArm(1, 0x1010, 1, 0x1050, 5);
+    // b2: statement then conditional — not flattenable.
+    BasicBlock b2;
+    b2.id = 2; b2.start = 0x1020; b2.end = 0x102c;
+    b2.stmts.push_back(Stmt::makeAssign(rv::T1, Expr::makeImm(9)));
+    b2.term.kind = TermKind::CondJump;
+    b2.term.cond = Expr::makeBin(BinOp::Gt, Expr::makeReg(rv::A1),
+                                 Expr::makeImm(0));
+    b2.term.target = 0x1030; b2.term.fallthrough = 0x1040;
+    b2.succ = {3, 4};
+    auto b3 = elseIfArm(3, 0x1030, 2, 0x1050, 5);
+    auto b4 = elseIfArm(4, 0x1040, 3, 0x1050, 5);
+    auto b5 = elseIfRet(5, 0x1050);
+    fn.blocks = {b0, b1, b2, b3, b4, b5};
+
+    const std::string out = emitFunction(fn, emptyElf);
+    CHECK(out.find("} else if") == std::string::npos);
+    CHECK(out.find("} else {") != std::string::npos);
+    CHECK(out.find("t1 = 9") != std::string::npos);
 }
 
 void testPtrObjAssignCast() {
@@ -15126,6 +15537,10 @@ int main() {
     testStructurerRedundantElse();
     testStructurerCondChain();
     testStructurerCondChainOutsidePred();
+    testStructurerElseIf();
+    testStructurerElseIfChain();
+    testStructurerElseIfOutsidePred();
+    testStructurerElseIfStmtPrefix();
     testRedundantLoadElim();
     testCoalescePseudoRegs();
     testAnnotateCallArgsIdempotent();

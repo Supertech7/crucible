@@ -257,6 +257,73 @@ void collectEmitAddrs(const Function& fn, const ProgramView& elf,
 }
 
 
+// True when emitted text `t` is exactly one `if` statement — the
+// precondition for else-if flattening (`} else { if (c) ... }` ->
+// `} else if (c) ...`). The emitter puts every statement on its own
+// line and braces on their own lines (`} else {` nets to zero on one
+// line), so tracking {} depth per line — outside string/char literals
+// and comments — decides: the first non-space text must be `if (`,
+// depth may never go negative, and the first line that returns depth
+// to 0 must be the last line of text. Anything else (sibling
+// statements, loops, labels, trailing comments) stays a braced else.
+bool isSingleIfStmt(const std::string& t) {
+    const size_t first = t.find_first_not_of(' ');
+    if (first == std::string::npos || t.compare(first, 4, "if (") != 0)
+        return false;
+    int depth = 0;
+    bool inBlockComment = false;
+    const size_t n = t.size();
+    size_t pos = 0;
+    while (pos < n) {
+        size_t e = t.find('\n', pos);
+        if (e == std::string::npos) e = n;
+        int delta = 0;
+        for (size_t i = pos; i < e; ++i) {
+            const char c = t[i];
+            if (inBlockComment) {
+                if (c == '*' && i + 1 < e && t[i + 1] == '/') {
+                    inBlockComment = false;
+                    ++i;
+                }
+                continue;
+            }
+            if (c == '/' && i + 1 < e && t[i + 1] == '/') break;  // line comment
+            if (c == '/' && i + 1 < e && t[i + 1] == '*') {
+                inBlockComment = true;
+                ++i;
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                const char q = c;
+                ++i;
+                while (i < e && t[i] != q) {
+                    if (t[i] == '\\') ++i;
+                    ++i;
+                }
+                continue;
+            }
+            if (c == '{') ++delta;
+            else if (c == '}') --delta;
+        }
+        depth += delta;
+        if (depth < 0) return false;
+        if (depth == 0) {
+            // The statement ends on this line — only whitespace may
+            // follow (the trailing newline emitSeq always appends).
+            for (size_t j = e; j < n; ++j) {
+                const char c = t[j];
+                if (c != '\n' && c != ' ' && c != '\t' && c != '\r')
+                    return false;
+            }
+            return true;
+        }
+        if (e == n) break;
+        pos = e + 1;
+    }
+    return false;
+}
+
+
 class Structurer {
 public:
     Structurer(Function& fn, const ProgramView& elf, bool returnsValue,
@@ -2055,6 +2122,103 @@ private:
         return advance(L.exit, stop, header.term.insnAddr);
     }
 
+    // Else-if flattening: `} else { if (c2) ... }` collapses to
+    // `} else if (c2) ...` when the else arm's whole region emits as a
+    // single `if` statement — the same flattening Ghidra's
+    // ConditionalJump else-if edge performs, and what a chain of
+    // statement-free guards naturally structures into. Probed
+    // transactionally like probeRet: F is emitted at the if's own
+    // depth behind a `} else ` prefix (the prefix supplies the
+    // then-arm's closing brace), isSingleIfStmt vets the emitted text,
+    // and every piece of emission state rolls back on failure so the
+    // braced `} else { ... }` path runs byte-identically.
+    //
+    // cur is the CondJump block owning the if/else; inner is the
+    // region stop set (stop + join).
+    bool emitElseIf(int cur, int F, const std::set<int>& inner) {
+        if (F < 0 || consumed_[F]) return false;
+        const std::string savedOut = out_;
+        const auto savedPos = blockPos_;
+        const auto savedNeed = needLabel_;
+        const auto savedConsumed = consumed_;
+        const auto savedMerged = guardMerged_;
+        const auto savedContPos = contLabelPos_;
+        const auto savedLoopLbl = needLoopLabel_;
+        const auto savedClause = clauseOwner_;
+        const auto savedCtx = ctx_;
+        const int savedDepth = depth_;
+        const size_t savedMarks = stmtMarks_.size();
+        const auto rollback = [&]() {
+            out_ = savedOut;
+            blockPos_ = savedPos;
+            needLabel_ = savedNeed;
+            consumed_ = savedConsumed;
+            guardMerged_ = savedMerged;
+            contLabelPos_ = savedContPos;
+            needLoopLabel_ = savedLoopLbl;
+            clauseOwner_ = savedClause;
+            ctx_ = savedCtx;
+            depth_ = savedDepth;
+            stmtMarks_.resize(savedMarks);
+        };
+
+        out_.append(static_cast<size_t>(depth_) * 2, ' ');
+        out_ += "} else ";
+        const size_t prefixEnd = out_.size();
+        const size_t indent = static_cast<size_t>(depth_) * 2;
+        emitSeq(F, inner);
+        const std::string text = out_.substr(prefixEnd);
+        bool ok = isSingleIfStmt(text);
+        if (ok) {
+            // The first emitted line must be the `if (` opener at this
+            // depth — its indent is the gap between `} else ` and `if`
+            // that gets erased below. Anything else means the probe did
+            // not produce the expected shape.
+            const size_t first = text.find_first_not_of(' ');
+            ok = first == indent && text.compare(first, 4, "if (") == 0;
+        }
+        if (ok) {
+            // Every block the probe consumed must be reachable only from
+            // inside the else region (or from `cur`/merged guards): an
+            // outside predecessor would need a label at the `} else if`
+            // seam — between `else` and `if` — which C cannot express.
+            // (Same closure rule as the ternary probeRet.)
+            std::unordered_set<int> region;
+            for (size_t bi = 0; bi < fn_.blocks.size(); ++bi)
+                if (consumed_[bi] && !savedConsumed[bi])
+                    region.insert(static_cast<int>(bi));
+            for (int rb : region) {
+                if (rb == F && needLabel_.count(rb)) { ok = false; break; }
+                for (int p : rpreds_[rb]) {
+                    if (p != cur && !guardMerged_.count(p) &&
+                        !region.count(p)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) break;
+            }
+        }
+        if (!ok) {
+            rollback();
+            return false;
+        }
+
+        // Success: erase the redundant indent between `} else ` and
+        // `if`, shifting every position recorded past the prefix left
+        // by `indent` bytes. blockPos_[F] sits exactly at prefixEnd —
+        // kept: a label there would land inside `else`, but the
+        // needLabel_/predecessor checks above guarantee none is needed.
+        out_.erase(prefixEnd, indent);
+        for (auto& [id, pos] : blockPos_)
+            if (pos > prefixEnd) pos -= indent;
+        for (auto& [h, pos] : contLabelPos_)
+            if (pos > prefixEnd) pos -= indent;
+        for (SourceSpan& m : stmtMarks_)
+            if (m.offset > prefixEnd) m.offset -= indent;
+        return true;
+    }
+
     int emitCond(int cur, const std::set<int>& stop) {
         const Terminator& term = fn_.blocks[cur].term;
         ExprPrinter printer(types_, &elf_, structs_, scalarObjs_, names_, slots_, arch_);
@@ -2450,6 +2614,11 @@ private:
                     depth_++;
                     emitSeq(T, inner);
                     depth_--;
+                    // Else-if flattening: a lone `if` statement as the
+                    // whole else body prints as `} else if (...)` —
+                    // recursively, so else-if chains collapse fully.
+                    if (emitElseIf(cur, F, inner))
+                        return advance(J, stop, term.insnAddr);
                     line("} else {");
                     depth_++;
                     emitSeq(F, inner);
