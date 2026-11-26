@@ -1318,3 +1318,22 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_sig_tests>")
 endif()
 add_test(NAME dc_sig_tests COMMAND dc_sig_tests)
+
+# --retypes CLI integration tests: archive -> --type vocabulary
+# (resolveTypeToken/buildRetypeVocab), parseSigOverride param TypeIds,
+# retypeStructOverride member mapping, and loadRetypesFile I/O.
+# Compiles the clidetail sources under test (callgraph.cpp + its
+# output.cpp printList dep) directly — self-contained EOF block.
+add_executable(dc_retypes_cli_tests tests/retypes_cli_tests.cpp
+    src/cli/callgraph.cpp src/cli/output.cpp)
+target_include_directories(dc_retypes_cli_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/cli)
+target_link_libraries(dc_retypes_cli_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_retypes_cli_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_retypes_cli_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_retypes_cli_tests>")
+endif()
+add_test(NAME dc_retypes_cli_tests COMMAND dc_retypes_cli_tests)

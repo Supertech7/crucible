@@ -150,6 +150,11 @@ void usage() {
                  "                    disassembly/xrefs.\n"
                  "  --type FUNC=SIG    override a function signature (repeatable);\n"
                  "                    SIG is [ret][(p0,p1,...)] e.g. uint32_t(uint32_t,int32_t *)\n"
+                 "  --retypes FILE     load a .retypes type archive: its typedef\n"
+                 "                    and struct/union/enum tag names become valid\n"
+                 "                    --type SIG types (with optional '*' suffixes),\n"
+                 "                    and aggregate-typed parameters gain member\n"
+                 "                    names in emitted struct accesses\n"
                  "  --transitive      list reachable callees/callers instead of direct edges\n"
                  "  --func NAME|ADDR  decompile one function (name, 0xADDR, or decimal)\n"
                  "  --all             decompile every function symbol\n"
@@ -214,6 +219,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     std::optional<std::string> refsTarget;
     std::string savePath;
     std::string loadPath;
+    std::string retypesPath;
     std::string reprojPath;
     std::string reprojInfoPath;
     std::string reprojSearchPath;
@@ -461,6 +467,22 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
             loadPath = arg.substr(7);
             if (loadPath.empty()) {
                 std::cerr << "error: --load requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg == "--retypes") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --retypes requires a file path\n";
+                exitCode = 2; return false;
+            }
+            retypesPath = argv[++i];
+            if (retypesPath.empty()) {
+                std::cerr << "error: --retypes requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg.rfind("--retypes=", 0) == 0) {
+            retypesPath = arg.substr(10);
+            if (retypesPath.empty()) {
+                std::cerr << "error: --retypes requires a file path\n";
                 exitCode = 2; return false;
             }
         } else if (arg == "--reproj") {
@@ -758,6 +780,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.refsTarget = refsTarget;
     opt.savePath = savePath;
     opt.loadPath = loadPath;
+    opt.retypesPath = retypesPath;
     opt.reprojPath = reprojPath;
     opt.reprojInfoPath = reprojInfoPath;
     opt.reprojSearchPath = reprojSearchPath;

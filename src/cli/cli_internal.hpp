@@ -19,6 +19,7 @@
 #include "dc/passes.hpp"
 #include "dc/pdb.hpp"
 #include "dc/project.hpp"
+#include "dc/retypes.hpp"
 #include "dc/riscv.hpp"
 #include "dc/rust.hpp"
 
@@ -339,6 +340,10 @@ struct CliOptions {
     std::optional<std::string> refsTarget;
     std::string savePath;
     std::string loadPath;
+    // --retypes FILE: a .retypes type archive whose typedef/tag names
+    // extend the --type SIG vocabulary and whose struct/union types can
+    // name parameter member accesses (see callgraph.cpp helpers).
+    std::string retypesPath;
     // --reproj FILE: build/refresh the .reproj project database for the
     // loaded image (import + auto-analysis; fingerprint-gated reopen).
     // --reproj-info FILE: standalone .reproj stats dump (no ELF needed).
@@ -392,6 +397,13 @@ struct PipelineContext {
     std::optional<dc::ProjectData> project;
     std::vector<std::pair<std::string, std::string>> externalRenames;
     dc::TypeOverrides typeOverrides;
+    // --retypes FILE: the parsed archive (when given) plus, per function
+    // address, the archive TypeId each --type parameter resolved to
+    // (parallel to that SigOverride's params; kInvalidTypeId = builtin).
+    // runPipeline turns aggregate-typed entries into StructOverrides
+    // after the DWARF/project merge so explicit --type wins.
+    std::optional<dc::RetypesArchive> retypes;
+    std::unordered_map<Addr, std::vector<dc::TypeId>> retypeParamTypes;
     // DWARF/project emission maps, merged once on first emit-path call.
     bool metaDone = false;
     dc::StructOverrides structOverrides;
@@ -461,10 +473,44 @@ Result<void> applyDbRenames(ReprojDb& db, ElfFile& elf,
 Result<void> mergeDbOverrides(ReprojDb& db, PipelineContext& ctx,
                               FnComments& comments);
 
-// SIG grammar parser shared by --type (pipeline.cpp) and --db-decompile
-// retype blobs (dbemit.cpp): `void` | TYPE | TYPE(p0,p1,...) | void(...).
+// --retypes FILE support (callgraph.cpp): load/parse a .retypes archive
+// (one-line stderr summary) and build the name vocabulary --type SIG
+// tokens resolve against.
+struct RetypeVocab {
+    const dc::RetypesArchive* archive = nullptr;
+    // Whitespace-stripped token -> canonical C spelling for SigOverride
+    // strings (typedef alias name, or "struct S"/"union U"/"enum E").
+    std::unordered_map<std::string, std::string> spellings;
+    // Whitespace-stripped token -> archive TypeId. Typedef names win
+    // bare-key collisions with tag names (C's separate namespaces);
+    // "structS"-style spellings (typeName minus the space) always reach
+    // the tag.
+    std::unordered_map<std::string, dc::TypeId> ids;
+};
+bool loadRetypesFile(const std::string& path, dc::RetypesArchive& out,
+                     int& exitCode);
+void buildRetypeVocab(const dc::RetypesArchive& arch, RetypeVocab& vocab);
+// Resolves one --type type token: builtin canonical names first, then
+// the archive vocabulary (optional trailing '*'s allowed, e.g. `Foo*`).
+// `tid` (optional) receives the archive TypeId of the base name.
+bool resolveTypeToken(const std::string& tok, const RetypeVocab* vocab,
+                      std::string& canon, dc::TypeId* tid = nullptr);
+// Peels typedef/pointer layers off `tid`; when it bottoms out in a
+// complete named struct/union, fills `out` with the tag name and member
+// names/offsets/bitfields in StructOverride shape (the same structure
+// DWARF param metadata produces). Returns false otherwise.
+bool retypeStructOverride(const dc::RetypesArchive& arch, dc::TypeId tid,
+                          dc::StructOverride& out);
+
+// SIG grammar parser shared by --type (pipeline.cpp/imagepipe.cpp) and
+// --db-decompile retype blobs (dbemit.cpp):
+// `void` | TYPE | TYPE(p0,p1,...) | void(...)`. When `vocab` is given,
+// TYPE tokens may also name types from a --retypes archive; `paramTypes`
+// (optional) then receives the archive TypeId each parameter resolved
+// to, parallel to `out.params` (kInvalidTypeId for builtin types).
 bool parseSigOverride(const std::string& spec, SigOverride& out,
-                      std::string& error);
+                      std::string& error, const RetypeVocab* vocab = nullptr,
+                      std::vector<dc::TypeId>* paramTypes = nullptr);
 // --image mode (imagepipe.cpp): standalone ProgramView pipeline for
 // non-ELF32 images. Bypasses PipelineContext entirely — ELF32-bound
 // features (DWARF, --load/--save, --emulate, --search, call-graph

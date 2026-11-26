@@ -208,5 +208,264 @@ const dc::ElfSymbol* resolveFunction(const std::vector<const dc::ElfSymbol*>& fu
     return nullptr;
 }
 
+// ---------------------------------------------------------------------------
+// --retypes FILE: .retypes archive loading and the --type SIG vocabulary
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Whitespace-stripped form used for vocabulary keys (same compaction the
+// builtin --type table applies).
+std::string compactTypeTok(const std::string& tok) {
+    std::string out;
+    out.reserve(tok.size());
+    for (char c : tok) {
+        if (c != ' ' && c != '\t') out += c;
+    }
+    return out;
+}
+
+// Byte width of a member's declared type when it is unambiguous; 0 means
+// "unknown / arch-dependent" (pointers, aggregates, unsized) and becomes
+// the wildcard StructMemberOverride::width the DWARF path also uses.
+int retypeMemberWidthBytes(const dc::TypeFactory& tf, dc::TypeId id) {
+    id = tf.resolve(id);
+    if (!tf.valid(id)) return 0;
+    const dc::TypeNode& n = tf.type(id);
+    switch (n.kind) {
+        case dc::TypeKind::Bool: return 1;
+        case dc::TypeKind::Int:
+            return (n.widthBits % 8 == 0) ? n.widthBits / 8 : 0;
+        case dc::TypeKind::Float: return 4;
+        case dc::TypeKind::Double: return 8;
+        default: return 0;
+    }
+}
+
+}  // namespace
+
+bool loadRetypesFile(const std::string& path, dc::RetypesArchive& out,
+                     int& exitCode) {
+    exitCode = 0;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        std::cerr << "error: --retypes: cannot open '" << path << "'\n";
+        exitCode = 1;
+        return false;
+    }
+    const std::string bytes((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+    auto parsed = dc::parseRetypes(bytes);
+    if (!parsed) {
+        std::cerr << "error: --retypes " << path << ": " << parsed.error
+                  << "\n";
+        exitCode = 1;
+        return false;
+    }
+    // Report what the archive carries. FuncProto records have no name or
+    // address binding, so they cannot be matched to functions — counted
+    // here for transparency but deliberately not applied.
+    size_t typedefs = 0, tags = 0, protos = 0;
+    const size_t recordCount = parsed->tf.count() - 1;
+    for (dc::TypeId id = 1; id < parsed->tf.count(); ++id) {
+        if (!parsed->tf.valid(id)) continue;
+        switch (parsed->tf.kind(id)) {
+            case dc::TypeKind::Typedef: ++typedefs; break;
+            case dc::TypeKind::Struct:
+            case dc::TypeKind::Union:
+            case dc::TypeKind::Enum: ++tags; break;
+            case dc::TypeKind::FuncProto: ++protos; break;
+            default: break;
+        }
+    }
+    out = std::move(parsed.value);
+    std::cerr << "retypes: " << path << ": "
+              << recordCount << " records, " << typedefs
+              << " typedefs, " << tags << " tags";
+    if (protos)
+        std::cerr << ", " << protos
+                  << " funcprotos (unapplied: archives carry no "
+                     "name/address binding)";
+    std::cerr << "\n";
+    return true;
+}
+
+void buildRetypeVocab(const dc::RetypesArchive& arch, RetypeVocab& vocab) {
+    vocab.archive = &arch;
+    vocab.spellings.clear();
+    vocab.ids.clear();
+    const auto& tf = arch.tf;
+    // Tags first: bare-name keys go in only when no typedef claims them
+    // later (typedef pass overwrites). The "structS" spelling form
+    // (typeName minus its space) is inserted for every tag so `struct S`
+    // and `S` tokens both reach the aggregate.
+    for (const auto& [name, id] : arch.tags) {
+        if (!tf.valid(id) || name.empty()) continue;
+        const std::string spelled = tf.typeName(id);  // "struct S" etc.
+        const std::string bare = compactTypeTok(name);
+        const std::string squashed = compactTypeTok(spelled);
+        vocab.spellings.emplace(bare, spelled);
+        vocab.spellings.emplace(squashed, spelled);
+        vocab.ids.emplace(bare, id);
+        vocab.ids.emplace(squashed, id);
+    }
+    for (const auto& [name, id] : arch.typedefs) {
+        if (!tf.valid(id) || name.empty()) continue;
+        const std::string key = compactTypeTok(name);
+        vocab.spellings[key] = tf.typeName(id);  // the alias name itself
+        vocab.ids[key] = id;                     // typedef wins collisions
+    }
+}
+
+bool resolveTypeToken(const std::string& tok, const RetypeVocab* vocab,
+                      std::string& canon, dc::TypeId* tid) {
+    if (tid) *tid = dc::kInvalidTypeId;
+    // Canonical type names accepted by --type (the emitter's own
+    // vocabulary). Builtin spellings win over archive names.
+    static const std::unordered_map<std::string, std::string> kTypes = {
+        {"int8_t", "int8_t"},       {"uint8_t", "uint8_t"},
+        {"int16_t", "int16_t"},     {"uint16_t", "uint16_t"},
+        {"int32_t", "int32_t"},     {"uint32_t", "uint32_t"},
+        {"int64_t", "int64_t"},     {"uint64_t", "uint64_t"},
+        {"int32_t*", "int32_t *"},  {"uint8_t*", "uint8_t *"},
+        {"uint16_t*", "uint16_t *"},
+        {"int64_t*", "int64_t *"},  {"uint64_t*", "uint64_t *"},
+    };
+    const std::string compact = compactTypeTok(tok);
+    const auto it = kTypes.find(compact);
+    if (it != kTypes.end()) {
+        canon = it->second;
+        return true;
+    }
+    if (!vocab) return false;
+    // Archive names may carry trailing '*'s (`Foo*`, `structS**`): strip
+    // them, resolve the base name, then re-append " *" per pointer.
+    std::string base = compact;
+    size_t stars = 0;
+    while (!base.empty() && base.back() == '*') {
+        base.pop_back();
+        ++stars;
+    }
+    if (base.empty()) return false;
+    const auto iit = vocab->ids.find(base);
+    if (iit == vocab->ids.end()) return false;
+    const auto sit = vocab->spellings.find(base);
+    if (sit == vocab->spellings.end()) return false;
+    canon = sit->second;
+    for (size_t i = 0; i < stars; ++i) canon += " *";
+    if (tid) *tid = iit->second;
+    return true;
+}
+
+// SIG grammar: `void` | TYPE | TYPE(p0,p1,...) | void(p0,...)
+// A bare TYPE overrides only the return type; the parenthesized list
+// replaces the whole parameter list (`()` means zero params). Shared
+// by --type (pipeline.cpp/imagepipe.cpp) and the --db-decompile retype
+// path (dbemit.cpp) — declared in cli_internal.hpp. TYPE tokens resolve
+// through resolveTypeToken: builtin canonical names plus, when `vocab`
+// is given, typedef/tag names from a --retypes archive.
+bool parseSigOverride(const std::string& spec, dc::SigOverride& out,
+                      std::string& error, const RetypeVocab* vocab,
+                      std::vector<dc::TypeId>* paramTypes) {
+    const size_t paren = spec.find('(');
+    std::string retTok;
+    std::string paramsPart;
+    bool hasParams = false;
+    if (paren == std::string::npos) {
+        retTok = trimSpaces(spec);
+    } else {
+        if (spec.back() != ')') {
+            error = "missing ')' in signature";
+            return false;
+        }
+        retTok = trimSpaces(spec.substr(0, paren));
+        paramsPart = spec.substr(paren + 1, spec.size() - paren - 2);
+        hasParams = true;
+    }
+    if (retTok == "void") {
+        out.returnsValue = false;
+    } else {
+        std::string canon;
+        if (!resolveTypeToken(retTok, vocab, canon)) {
+            error = "unknown return type '" + retTok + "'";
+            return false;
+        }
+        out.returnsValue = true;
+        out.hasRetType = true;
+        out.retType = canon;
+    }
+    if (hasParams) {
+        out.hasParams = true;
+        const std::string inner = trimSpaces(paramsPart);
+        if (!inner.empty()) {
+            size_t start = 0;
+            while (true) {
+                const size_t comma = paramsPart.find(',', start);
+                const std::string tok =
+                    trimSpaces(paramsPart.substr(start, comma == std::string::npos
+                                                       ? std::string::npos
+                                                       : comma - start));
+                std::string canon;
+                dc::TypeId ptid = dc::kInvalidTypeId;
+                if (!resolveTypeToken(tok, vocab, canon, &ptid)) {
+                    error = "unknown parameter type '" + tok + "'";
+                    return false;
+                }
+                out.params.push_back(canon);
+                if (paramTypes) paramTypes->push_back(ptid);
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+        }
+    }
+    return true;
+}
+
+bool retypeStructOverride(const dc::RetypesArchive& arch, dc::TypeId tid,
+                          dc::StructOverride& out) {
+    const dc::TypeFactory& tf = arch.tf;
+    // Peel typedef chains and pointer layers: `S`, `S*`, `MyAlias*`
+    // (typedef -> struct) all denote the same aggregate parameter.
+    dc::TypeId cur = tf.resolve(tid);
+    for (int hops = 0; hops < 16; ++hops) {
+        if (!tf.valid(cur)) return false;
+        if (tf.kind(cur) != dc::TypeKind::Ptr) break;
+        cur = tf.resolve(tf.type(cur).child);
+    }
+    if (!tf.valid(cur)) return false;
+    const dc::TypeNode& n = tf.type(cur);
+    if ((n.kind != dc::TypeKind::Struct && n.kind != dc::TypeKind::Union) ||
+        n.forwardDeclared || n.members.empty() || n.name.empty())
+        return false;
+    out.name = n.name;  // emitter sanitizeNames + prints `struct <name>`
+    std::unordered_set<std::string> memberNames;
+    for (const dc::StructMember& m : n.members) {
+        dc::StructMemberOverride mo;
+        std::string mn = sanitizeName(m.name);
+        const std::string base = mn;
+        for (int k = 2; !memberNames.insert(mn).second; ++k)
+            mn = base + "_" + std::to_string(k);
+        mo.name = mn;
+        mo.type = tf.typeName(m.type);
+        mo.width = retypeMemberWidthBytes(tf, m.type);
+        if (m.bitWidth > 0 && m.bitWidth <= 32 && m.offsetBits != kNoMemberOffset) {
+            // Bitfield: absolute bit offset like the DWARF path's
+            // DW_OP_bit_piece offsets; byte offset for container math.
+            mo.bitOffset = static_cast<int64_t>(m.offsetBits);
+            mo.bitSize = static_cast<int>(m.bitWidth);
+            mo.offset = static_cast<int64_t>(m.offsetBits / 8);
+        } else {
+            // Byte member: needs a byte-aligned explicit offset. Members
+            // without one (kNoMemberOffset) have no honest mapping onto
+            // observed access offsets — skip them rather than guess.
+            if (m.offsetBits == kNoMemberOffset || (m.offsetBits % 8) != 0)
+                continue;
+            mo.offset = static_cast<int64_t>(m.offsetBits / 8);
+        }
+        out.members.push_back(std::move(mo));
+    }
+    return !out.members.empty();
+}
+
 }  // namespace clidetail
 }  // namespace dc

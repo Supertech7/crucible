@@ -5,90 +5,6 @@
 namespace dc {
 namespace clidetail {
 
-namespace {
-
-// Canonical type names accepted by --type (the emitter's own vocabulary).
-bool canonicalType(const std::string& tok, std::string& canon) {
-    static const std::unordered_map<std::string, std::string> kTypes = {
-        {"int8_t", "int8_t"},       {"uint8_t", "uint8_t"},
-        {"int16_t", "int16_t"},     {"uint16_t", "uint16_t"},
-        {"int32_t", "int32_t"},     {"uint32_t", "uint32_t"},
-        {"int64_t", "int64_t"},     {"uint64_t", "uint64_t"},
-        {"int32_t*", "int32_t *"},  {"uint8_t*", "uint8_t *"},
-        {"uint16_t*", "uint16_t *"},
-        {"int64_t*", "int64_t *"},  {"uint64_t*", "uint64_t *"},
-    };
-    std::string compact;
-    for (char c : tok) {
-        if (c != ' ' && c != '\t') compact += c;
-    }
-    const auto it = kTypes.find(compact);
-    if (it == kTypes.end()) return false;
-    canon = it->second;
-    return true;
-}
-
-}  // namespace
-
-// SIG grammar: `void` | TYPE | TYPE(p0,p1,...) | void(p0,...)
-// A bare TYPE overrides only the return type; the parenthesized list
-// replaces the whole parameter list (`()` means zero params). Shared
-// with the --db-decompile retype path (dbemit.cpp) — declared in
-// cli_internal.hpp.
-bool parseSigOverride(const std::string& spec, dc::SigOverride& out,
-                      std::string& error) {
-    const size_t paren = spec.find('(');
-    std::string retTok;
-    std::string paramsPart;
-    bool hasParams = false;
-    if (paren == std::string::npos) {
-        retTok = trimSpaces(spec);
-    } else {
-        if (spec.back() != ')') {
-            error = "missing ')' in signature";
-            return false;
-        }
-        retTok = trimSpaces(spec.substr(0, paren));
-        paramsPart = spec.substr(paren + 1, spec.size() - paren - 2);
-        hasParams = true;
-    }
-    if (retTok == "void") {
-        out.returnsValue = false;
-    } else {
-        std::string canon;
-        if (!canonicalType(retTok, canon)) {
-            error = "unknown return type '" + retTok + "'";
-            return false;
-        }
-        out.returnsValue = true;
-        out.hasRetType = true;
-        out.retType = canon;
-    }
-    if (hasParams) {
-        out.hasParams = true;
-        const std::string inner = trimSpaces(paramsPart);
-        if (!inner.empty()) {
-            size_t start = 0;
-            while (true) {
-                const size_t comma = paramsPart.find(',', start);
-                const std::string tok =
-                    trimSpaces(paramsPart.substr(start, comma == std::string::npos
-                                                       ? std::string::npos
-                                                       : comma - start));
-                std::string canon;
-                if (!canonicalType(tok, canon)) {
-                    error = "unknown parameter type '" + tok + "'";
-                    return false;
-                }
-                out.params.push_back(canon);
-                if (comma == std::string::npos) break;
-                start = comma + 1;
-            }
-        }
-    }
-    return true;
-}
-
 int buildContext(const CliOptions& opt, PipelineContext& ctx) {
     // Persistent context members (see PipelineContext). `functions`
     // pointers reference elf/discovered/fallback - never reseat them.
@@ -335,6 +251,24 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx) {
     // symbols, --load project names, and --rename always take precedence.
     applyHeuristicNames(functions, discovered, *elf);
 
+    // --retypes FILE: parse the type archive once per context. Its
+    // typedef/tag names extend the --type SIG vocabulary below; params
+    // resolving to named aggregates also seed StructOverrides at
+    // emission time (runPipeline metaDone merge).
+    if (!opt.retypesPath.empty()) {
+        dc::RetypesArchive arch;
+        int retypesCode = 0;
+        if (!loadRetypesFile(opt.retypesPath, arch, retypesCode))
+            return retypesCode;
+        ctx.retypes.emplace(std::move(arch));
+    }
+    RetypeVocab retypeVocab;
+    const RetypeVocab* retypeVocabPtr = nullptr;
+    if (ctx.retypes) {
+        buildRetypeVocab(*ctx.retypes, retypeVocab);
+        retypeVocabPtr = &retypeVocab;
+    }
+
     // --type FUNC=SIG: FUNC resolves like --func (name or address); the
     // override is keyed by function address so it also reaches callees the
     // emitter analyzes through CalleeTypes.
@@ -353,12 +287,18 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx) {
             addr = containing->value;
         }
         dc::SigOverride override;
+        std::vector<dc::TypeId> paramTypes;
         std::string sigError;
-        if (!parseSigOverride(sigSpec, override, sigError)) {
+        if (!parseSigOverride(sigSpec, override, sigError, retypeVocabPtr,
+                              &paramTypes)) {
             std::cerr << "error: --type " << funcName << ": " << sigError << "\n";
             return 2;
         }
         typeOverrides[addr] = override;
+        // Remember which archive type each parameter named so runPipeline
+        // can turn aggregate ones into struct-member overrides.
+        if (override.hasParams && !paramTypes.empty())
+            ctx.retypeParamTypes[addr] = std::move(paramTypes);
     }
     return 0;
 }
@@ -1321,6 +1261,24 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             if (df.variadic) ov.variadic = true;
         }
     }
+    // --retypes-derived struct overrides: --type parameters that resolved
+    // to archive struct/union types name the member accesses the emitter
+    // observes (same StructOverride shape DWARF params produce). Applied
+    // after DWARF/project metadata so an explicit --type wins, and before
+    // --db-decompile so db edits still take precedence.
+    if (ctx.retypes && !ctx.retypeParamTypes.empty()) {
+        for (const auto& [addr, tids] : ctx.retypeParamTypes) {
+            const size_t nargs = std::min<size_t>(tids.size(), 8);
+            for (size_t i = 0; i < nargs; ++i) {
+                if (tids[i] == dc::kInvalidTypeId) continue;
+                dc::StructOverride so;
+                if (!retypeStructOverride(*ctx.retypes, tids[i], so))
+                    continue;
+                structOverrides[addr][dc::rv::A0 + static_cast<uint32_t>(i)] =
+                    std::move(so);
+            }
+        }
+    }
     // --db-decompile: db analyst edits merge LAST so they win over
     // DWARF/project/--type data for the functions they cover (explicit
     // analyst actions are the strongest signal). Renames already applied
@@ -1441,6 +1399,8 @@ static std::string contextKey(const CliOptions& opt) {
     contextKeyStamp(key, opt.path);
     contextKeyAdd(key, opt.loadPath);
     contextKeyStamp(key, opt.loadPath);
+    contextKeyAdd(key, opt.retypesPath);
+    contextKeyStamp(key, opt.retypesPath);
     for (const auto& [o, n] : opt.renames) {
         contextKeyAdd(key, o);
         contextKeyAdd(key, n);

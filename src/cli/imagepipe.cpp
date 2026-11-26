@@ -494,6 +494,25 @@ int runImagePipeline(const CliOptions& opt,
         return runReprojBuildImage(opt, img, view);
     }
 
+    // ---- --retypes FILE: parse the archive so --type SIG tokens can
+    // name its typedefs/tags; aggregate-typed params also produce
+    // StructOverrides (no DWARF/PDB struct metadata exists on this
+    // path, so --type-derived layouts apply unconditionally). ----
+    std::optional<dc::RetypesArchive> retypes;
+    RetypeVocab retypeVocab;
+    const RetypeVocab* retypeVocabPtr = nullptr;
+    if (!opt.retypesPath.empty()) {
+        dc::RetypesArchive arch;
+        int retypesCode = 0;
+        if (!loadRetypesFile(opt.retypesPath, arch, retypesCode))
+            return retypesCode;
+        retypes.emplace(std::move(arch));
+        buildRetypeVocab(*retypes, retypeVocab);
+        retypeVocabPtr = &retypeVocab;
+    }
+    dc::StructOverrides structOverrides;
+    std::unordered_map<Addr, std::vector<dc::TypeId>> retypeParamTypes;
+
     // ---- --type FUNC=SIG overrides (keyed by function address, same as
     // the ELF path) ----
     dc::TypeOverrides typeOverrides;
@@ -517,13 +536,34 @@ int runImagePipeline(const CliOptions& opt,
             addr = sym->value;
         }
         dc::SigOverride override;
+        std::vector<dc::TypeId> paramTypes;
         std::string sigError;
-        if (!parseSigOverride(sigSpec, override, sigError)) {
+        if (!parseSigOverride(sigSpec, override, sigError, retypeVocabPtr,
+                              &paramTypes)) {
             std::cerr << "error: --type " << funcName << ": " << sigError
                       << "\n";
             return 2;
         }
         typeOverrides[addr] = override;
+        if (override.hasParams && !paramTypes.empty())
+            retypeParamTypes[addr] = std::move(paramTypes);
+    }
+
+    // --retypes-derived struct overrides: --type params naming archive
+    // aggregates get member names/offsets for the emitter's recovered
+    // structs (same StructOverride shape the ELF path's DWARF merge
+    // produces). Register indices follow the image's calling conv.
+    if (retypes) {
+        for (const auto& [addr, tids] : retypeParamTypes) {
+            for (size_t i = 0; i < tids.size() &&
+                                i < arch.conv.intArgRegs.size(); ++i) {
+                if (tids[i] == dc::kInvalidTypeId) continue;
+                dc::StructOverride so;
+                if (!retypeStructOverride(*retypes, tids[i], so)) continue;
+                structOverrides[addr][arch.conv.intArgRegAt(
+                    static_cast<int>(i))] = std::move(so);
+            }
+        }
     }
 
     // ---- PDB signatures: fill SigOverride fields --type left unset ----
@@ -711,7 +751,8 @@ int runImagePipeline(const CliOptions& opt,
     const dc::EmitDocument outputDoc = dc::emitProgram(
         built, stringView, structure,
         typeOverrides.empty() ? nullptr : &typeOverrides,
-        nullptr, nullptr, nullptr, nullptr, nullptr,
+        structOverrides.empty() ? nullptr : &structOverrides,
+        nullptr, nullptr, nullptr, nullptr,
         preFoldAccesses.empty() ? nullptr : &preFoldAccesses, arch, nullptr);
     const std::string& output = outputDoc.text;
     if (stats) {
