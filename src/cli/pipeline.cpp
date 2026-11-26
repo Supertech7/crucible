@@ -1053,6 +1053,8 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     // DWARF debug info (-g binaries) supplies authoritative signatures and
     // aggregate layouts. Signatures apply field-wise only where --type did
     // not already set the same field, so explicit overrides always win.
+    dc::DwarfTypes emitTypes;
+    bool haveEmitTypes = false;
     if (!ctx.metaDone) {
     if (project) {
         // --load: the saved maps are already post-processed (sanitized,
@@ -1084,7 +1086,9 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         sourceLocs = project->sourceLocs;
         lineMarks = project->lineMarks;
     } else {
-        const dc::DwarfInfo dwarf = dc::parseDwarf(*elf);
+        dc::DwarfInfo dwarf = dc::parseDwarf(*elf);
+        emitTypes = std::move(dwarf.types);
+        haveEmitTypes = true;
         // Generated variable-namespace names a DWARF identifier must not
         // collide with: isGeneratedSymbolName (shared with --rename
         // target validation) covers CSE temps, frame-slot pseudo-regs,
@@ -1425,7 +1429,8 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         viewArch, dbComments.empty() ? nullptr : &dbComments,
         inlineMarks.empty() ? nullptr : &inlineMarks,
         ctx.langInfo.kind == LanguageInfo::Kind::Rust ? &ctx.langInfo.rust
-                                                    : nullptr);
+                                                    : nullptr,
+        haveEmitTypes ? &emitTypes : nullptr);
     const std::string& output = outputDoc.text;
     if (stats) {
         const double elapsedMs = std::chrono::duration<double, std::milli>(

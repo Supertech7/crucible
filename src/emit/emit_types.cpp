@@ -321,6 +321,60 @@ std::string typeName(const TypeMap* types, uint32_t reg,
 }
 
 
+// See emit_internal.hpp: canonicalizes a type spelling against the
+// DWARF aggregate lattice (DwarfTypes::byName). Returns the input
+// unchanged whenever the spelling does not name a known aggregate tag.
+std::string dwarfTypeSpelling(const DwarfTypes* dt,
+                              const std::string& spelling) {
+    if (!dt || spelling.empty()) return spelling;
+    std::string s = spelling;
+    const auto rtrim = [](std::string& x) {
+        while (!x.empty() &&
+               (x.back() == ' ' || x.back() == '\t' || x.back() == '\n' ||
+                x.back() == '\r'))
+            x.pop_back();
+    };
+    rtrim(s);
+    // Pointer suffix: `Point *`, `Point*`, `struct U **` all count.
+    int stars = 0;
+    while (!s.empty() && s.back() == '*') {
+        s.pop_back();
+        ++stars;
+        rtrim(s);
+    }
+    // Leading `struct `/`union `/`enum ` keyword or a bare tag name.
+    std::string name = s;
+    for (const char* kw : {"struct ", "union ", "enum "}) {
+        const size_t k = std::char_traits<char>::length(kw);
+        if (name.size() > k && name.compare(0, k, kw) == 0) {
+            name = name.substr(k);
+            break;
+        }
+    }
+    const auto ltrim = [](std::string& x) {
+        size_t i = 0;
+        while (i < x.size() &&
+               (x[i] == ' ' || x[i] == '\t' || x[i] == '\n' || x[i] == '\r'))
+            ++i;
+        x.erase(0, i);
+    };
+    ltrim(name);
+    rtrim(name);
+    if (name.empty()) return spelling;
+    const auto it = dt->byName.find(name);
+    if (it == dt->byName.end() || !dt->tf.valid(it->second))
+        return spelling;
+    // typeName yields the canonical `struct NAME`/`union NAME` spelling;
+    // re-append the pointer suffix in emitter style (` *`, ` **`).
+    std::string out = dt->tf.typeName(it->second);
+    if (stars > 0) {
+        out += ' ';
+        out.append(static_cast<size_t>(stars), '*');
+    }
+    return out;
+}
+
+
 bool isPtrType(const std::string& t) {
     return t == kPtrType || t == kBytePtrType || t == kShortPtrType ||
            t == kLongPtrType || t == "uint64_t *";

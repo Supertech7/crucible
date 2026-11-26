@@ -13016,6 +13016,93 @@ void testDwarfBitfieldEmit() {
     }
 }
 
+void testDwarfTypeNames() {
+    // DwarfTypes lattice -> emitted type spellings: override params and
+    // return types, frame-slot declarations, and aggregate member types
+    // that name a DWARF tag print the canonical `struct NAME`/`union
+    // NAME` spelling; unknown names and the nullptr path stay verbatim.
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    // Synthetic lattice (no DIE parsing needed): struct Point { int32_t
+    // x, y } and union U { int32_t i }.
+    dc::DwarfTypes dt;
+    const dc::TypeId i32 = dt.tf.getInt(32, true);
+    dt.byName["Point"] = dt.tf.getStruct(
+        "Point", {dc::StructMember{"x", i32, 0, 0},
+                  dc::StructMember{"y", i32, 32, 0}});
+    dt.byName["U"] = dt.tf.getUnion(
+        "U", {dc::StructMember{"i", i32, 0, 0}});
+
+    dc::Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    dc::BasicBlock b;
+    b.id = 0;
+    b.start = 0x1000;
+    b.end = 0x1008;
+    b.stmts.push_back(
+        dc::Stmt::makeAssign(dc::rv::A0, dc::Expr::makeImm(7)));
+    b.term.kind = dc::TermKind::Return;
+    b.term.retVal = dc::Expr::makeReg(dc::rv::A0);
+    fn.blocks.push_back(b);
+
+    dc::TypeOverrides ov;
+    dc::SigOverride so;
+    so.returnsValue = true;
+    so.hasRetType = true;
+    so.retType = "Point *";
+    so.hasParams = true;
+    so.params = {"Point *"};
+    ov[0x1000] = so;
+
+    // Frame slots: a union-typed scalar local and an aggregate local
+    // whose pointer member names the same struct.
+    dc::FnFrameSlots fs;
+    dc::FrameSlot u{-16, "u", "U", 4, false};
+    dc::FrameSlot bag{-24, "bag", "Point", 8, false, "Point", {}};
+    bag.structMembers = {
+        {"next", 0, 4, "Point *", -1, 0},
+        {"tag", 4, 4, "int32_t", -1, 0},
+    };
+    fs[0x1000] = {u, bag};
+
+    const std::string out = dc::emitFunction(
+        fn, emptyElf, true, nullptr, nullptr, &ov, nullptr, nullptr,
+        nullptr, &fs, nullptr, nullptr, dc::rv32Arch(), nullptr, nullptr,
+        nullptr, &dt);
+    CHECK(out.find("struct Point * f(struct Point * a0)") !=
+          std::string::npos);
+    CHECK(out.find("union U u;") != std::string::npos);
+    CHECK(out.find("struct Point bag;") != std::string::npos);
+    CHECK(out.find("struct Point * next;") != std::string::npos);
+    // The packed block-scope decl still prints the bare tag name.
+    CHECK(out.find("struct __attribute__((packed)) Point {") !=
+          std::string::npos);
+
+    // emitProgram: prototype and definition agree on the canonical
+    // spelling.
+    std::vector<dc::Function> fns = {fn};
+    const std::string prog = dc::emitProgram(
+        fns, emptyElf, true, &ov, nullptr, nullptr, &fs, nullptr,
+        nullptr, nullptr, dc::rv32Arch(), nullptr, nullptr, nullptr,
+        &dt).text;
+    CHECK(prog.find("struct Point * f(struct Point * a0);") !=
+          std::string::npos);
+    CHECK(prog.find("struct Point * f(struct Point * a0) {") !=
+          std::string::npos);
+
+    // nullptr lattice: spellings print verbatim (pre-change behavior).
+    const std::string plain = dc::emitFunction(
+        fn, emptyElf, true, nullptr, nullptr, &ov, nullptr, nullptr,
+        nullptr, &fs, nullptr, nullptr, dc::rv32Arch(), nullptr, nullptr,
+        nullptr, nullptr);
+    CHECK(plain.find("Point * f(Point * a0)") != std::string::npos);
+    CHECK(plain.find("U u;") != std::string::npos);
+    CHECK(plain.find("Point bag;") != std::string::npos);
+    CHECK(plain.find("Point * next;") != std::string::npos);
+}
+
 void testBitfieldExtended() {
     // Extended bitfield recovery: qualified load temps (a register defined
     // once by a container load, used both as an extract and as a plain
@@ -15061,6 +15148,7 @@ int main() {
     testFpAbi();
     testFpCallSignatures();
     testBitfieldRecovery();
+    testDwarfTypeNames();
     testBitfieldExtended();
     testFrameBitfieldRecovery();
     testIsaDecodeRegressions();

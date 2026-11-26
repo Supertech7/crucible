@@ -2941,9 +2941,10 @@ public:
             const ArchInfo& arch = rv32Arch(),
             const FnComments* comments = nullptr,
             const FnInlineMarks* inlineMarks = nullptr,
-            const RustFingerprint* rustFp = nullptr)
+            const RustFingerprint* rustFp = nullptr,
+            const DwarfTypes* dwarfTypes = nullptr)
         : fn_(fn), elf_(elf), structure_(structure), scalarObjs_(scalarObjs),
-          arch_(arch), rustFp_(rustFp) {
+          arch_(arch), rustFp_(rustFp), dwarfTypes_(dwarfTypes) {
         if (comments) {
             const auto cit = comments->find(fn_.address);
             if (cit != comments->end()) fnComments_ = &cit->second;
@@ -3026,8 +3027,12 @@ public:
         if (override_ && override_->hasParams) {
             for (size_t i = 0; i < override_->params.size() && i < 8; ++i)
                 if (!override_->params[i].empty())
+                    // Canonicalize named spellings (`Point *` ->
+                    // `struct Point *`) so body casts print the same
+                    // spelling the signature does.
                     types_[arch_.conv.intArgRegAt(static_cast<int>(i))] =
-                        override_->params[i];
+                        dwarfTypeSpelling(dwarfTypes_,
+                                          override_->params[i]);
         }
         // sret: a0 is the hidden struct-return pointer — the function
         // returns void and a0 prints as `sret` unless a DWARF name exists.
@@ -3368,7 +3373,8 @@ public:
             }
         }
         out += signatureText(sig_, &types_, override_, sanitizeName(fn_.name),
-                             &fn_, names_, &elf_, &calleeTypes_, arch_) + " {\n";
+                             &fn_, names_, &elf_, &calleeTypes_, arch_,
+                             dwarfTypes_) + " {\n";
 
         // Recovered aggregates: block-scope packed structs whose explicit
         // byte padding reproduces the machine field offsets exactly.
@@ -3405,7 +3411,9 @@ public:
                         const std::string fname =
                             f.name.empty() ? "f_" + std::to_string(f.offset)
                                            : f.name;
-                        out += "    " + f.ctype + " " + fname + ";\n";
+                        out += "    " +
+                               dwarfTypeSpelling(dwarfTypes_, f.ctype) + " " +
+                               fname + ";\n";
                         cursor = f.offset + f.width;
                     } else {
                         const BitfieldGroup& g = sd->bitfields[bi++];
@@ -3433,7 +3441,9 @@ public:
                             // type (signedness matters on read); synthesized
                             // members fall back to the container type.
                             const std::string mt =
-                                m.ctype.empty() ? bt : m.ctype;
+                                dwarfTypeSpelling(dwarfTypes_, m.ctype.empty()
+                                                                  ? bt
+                                                                  : m.ctype);
                             out += "    " + mt + " " + m.name + " : " +
                                    std::to_string(m.hi - m.lo + 1) + ";\n";
                             bitCur = m.hi + 1;
@@ -3463,8 +3473,10 @@ public:
                 if (m.off > cursor)
                     out += "    uint8_t _pad_" + std::to_string(cursor) + "[" +
                            std::to_string(m.off - cursor) + "];\n";
-                out += "    " + m.ctype + " " + m.name + ";\n";
-                cursor = m.off + frameFieldSize(m.ctype, arch_);
+                const std::string mct =
+                    dwarfTypeSpelling(dwarfTypes_, m.ctype);
+                out += "    " + mct + " " + m.name + ";\n";
+                cursor = m.off + frameFieldSize(mct, arch_);
             }
             out += "  };\n";
         }
@@ -3631,7 +3643,9 @@ public:
                             continue;
                         }
                         padBitsTo(m.bitOffset);
-                        std::string ft = bitfieldCtype(m.type, m.bitSize);
+                        std::string ft = bitfieldCtype(
+                            dwarfTypeSpelling(dwarfTypes_, m.type),
+                            m.bitSize);
                         if (ft.empty()) {
                             bitPad(m.bitSize);
                             continue;
@@ -3656,7 +3670,7 @@ public:
                     const int64_t mbit = m.offset * 8;
                     if (mbit < bitCur) continue;  // overlaps bitfield bits
                     padBitsTo(mbit);
-                    std::string ft = m.type;
+                    std::string ft = dwarfTypeSpelling(dwarfTypes_, m.type);
                     if (ft.empty())
                         ft = intTypeForWidth(m.width * 8);
                     out += "    " + ft + " " + m.name + ";\n";
@@ -3672,7 +3686,8 @@ public:
             bool any = false;
             for (const FrameSlot& s : *slots_) {
                 if (s.isParam) continue;
-                out += "  " + s.type + " " + s.name + ";\n";
+                out += "  " + dwarfTypeSpelling(dwarfTypes_, s.type) + " " +
+                       s.name + ";\n";
                 any = true;
             }
             if (any) out += "\n";
@@ -3785,6 +3800,10 @@ private:
     // Rust fingerprint forwarded to inferRegTypes (nullptr = no Rust
     // evidence; keeps the integer/pointer lattice unchanged).
     const RustFingerprint* rustFp_ = nullptr;
+    // DWARF aggregate lattice for type-spelling canonicalization
+    // (dwarfTypeSpelling); nullptr prints override/member spellings
+    // verbatim.
+    const DwarfTypes* dwarfTypes_ = nullptr;
     const std::vector<std::string>* fnComments_ = nullptr;
     // Statement-level source marks in emit() output coordinates: structurer
     // marks rebased onto the function text plus flat-path marks recorded
@@ -4089,7 +4108,8 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
                          const ArchInfo& archIn,
                          const FnComments* comments,
                          const FnInlineMarks* inlineMarks,
-                         const RustFingerprint* rustFp) {
+                         const RustFingerprint* rustFp,
+                         const DwarfTypes* dwarfTypes) {
     const ArchInfo& arch = emitViewArch(elf, archIn);
     foldTailCallArgs(fn, arch);
     splitLoopSteps(fn, arch);
@@ -4116,7 +4136,8 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
     recoverCompareSwitches(fn, arch);
     Emitter emitter(fn, elf, structure, callReturns, callParams, typeOverrides,
                     scalarObjects, structOverrides, regNames, frameSlots,
-                    sourceLocs, lineMarks, arch, comments, inlineMarks, rustFp);
+                    sourceLocs, lineMarks, arch, comments, inlineMarks, rustFp,
+                    dwarfTypes);
     const std::string text = emitter.emit();
     std::unordered_set<Addr> addrs;
     collectEmitAddrs(fn, elf, addrs);
@@ -4134,7 +4155,8 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                         const ArchInfo& archIn,
                         const FnComments* comments,
                         const FnInlineMarks* inlineMarks,
-                        const RustFingerprint* rustFp) {
+                        const RustFingerprint* rustFp,
+                        const DwarfTypes* dwarfTypes) {
     const ArchInfo& arch = emitViewArch(elf, archIn);
     std::string out;
     // Statement-source marks merged across functions: each emitFunction
@@ -4389,7 +4411,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         }
         out += signatureText(sig, &types, ov,
                              sanitizeName(fn.name), &fn, fnNames, &elf,
-                             &callTypes, arch) + ";\n";
+                             &callTypes, arch, dwarfTypes) + ";\n";
     }
 
     std::unordered_set<Addr> selected;
@@ -4452,7 +4474,11 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
             }
         }
 
-        std::string declaration = (returnsValue ? retType + " " : "void ") + name + "(";
+        std::string declaration =
+            (returnsValue
+                 ? dwarfTypeSpelling(dwarfTypes, retType) + " "
+                 : "void ") +
+            name + "(";
         if (arity < 0) {
             declaration += ");";
         } else if (arity == 0) {
@@ -4460,9 +4486,11 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         } else {
             for (int i = 0; i < arity && i < 16; ++i) {
                 if (i != 0) declaration += ", ";
-                const std::string pt = i < static_cast<int>(paramTypes.size())
-                                           ? paramTypes[i]
-                                           : std::string(wordIntType(arch));
+                const std::string pt = dwarfTypeSpelling(
+                    dwarfTypes,
+                    i < static_cast<int>(paramTypes.size())
+                        ? paramTypes[i]
+                        : std::string(wordIntType(arch)));
                 const uint32_t reg = i < static_cast<int>(paramRegs.size())
                                          ? paramRegs[i]
                                          : arch.conv.intArgRegAt(i);
@@ -4601,7 +4629,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         EmitDocument fd = emitFunction(functions[i], elf, structure, &fnCallReturns[functions[i].address],
                             &fnCallParams[functions[i].address], typeOverrides, &scalarObjs,
                             structOverrides, regNames, frameSlots, sourceLocs, lineMarks,
-                            arch, comments, inlineMarks, rustFp);
+                            arch, comments, inlineMarks, rustFp, dwarfTypes);
         const size_t fnBase = out.size();
         out += fd.text;
         for (SourceSpan& sp : fd.sources) {

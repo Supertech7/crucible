@@ -815,7 +815,8 @@ int runImagePipeline(const CliOptions& opt,
         lineMarks.empty() ? nullptr : &lineMarks,
         preFoldAccesses.empty() ? nullptr : &preFoldAccesses, arch, nullptr,
         nullptr,
-        lang.kind == LanguageInfo::Kind::Rust ? &lang.rust : nullptr);
+        lang.kind == LanguageInfo::Kind::Rust ? &lang.rust : nullptr,
+        nullptr);
     const std::string& output = outputDoc.text;
     if (stats) {
         const double elapsedMs = std::chrono::duration<double, std::milli>(

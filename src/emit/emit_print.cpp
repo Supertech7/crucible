@@ -168,11 +168,12 @@ std::string signatureText(const Signature& sig, const TypeMap* types,
                           const Function* fn,
                           const RegNames* names,
                           const ProgramView* elf,
-                          CalleeTypes* calleeTypes, const ArchInfo& arch) {
+                          CalleeTypes* calleeTypes, const ArchInfo& arch,
+                          const DwarfTypes* dwarfTypes) {
     const bool rv = o ? o->returnsValue : sig.returnsValue;
     std::string ret;
     if (o && o->hasRetType) {
-        ret = scalarType(o->retType);
+        ret = scalarType(dwarfTypeSpelling(dwarfTypes, o->retType));
     } else if (rv) {
         ret = fn ? returnTypeName(*fn, types, true, elf, sig.fpReturn,
                                   calleeTypes, arch)
@@ -185,7 +186,7 @@ std::string signatureText(const Signature& sig, const TypeMap* types,
         } else {
             for (size_t i = 0; i < o->params.size(); ++i) {
                 if (i != 0) params += ", ";
-                params += o->params[i] + " " +
+                params += dwarfTypeSpelling(dwarfTypes, o->params[i]) + " " +
                           nameOfReg(arch.conv.intArgRegAt(i), names, arch);
             }
             if (o->variadic) params += ", ...";

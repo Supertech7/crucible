@@ -14,6 +14,10 @@ namespace dc {
 // light; emitFunction/emitProgram only pass the pointer through to
 // inferRegTypes, which reads `isRust`.
 struct RustFingerprint;
+// dc/dwarf.hpp — DWARF aggregate type lattice (DwarfTypes::tf + byName).
+// Forward-declared for the same reason: the emitter only resolves type
+// spellings against it (dwarfTypeSpelling), never walks DIEs.
+struct DwarfTypes;
 
 // User-supplied signature override (--type FUNC=SIG), keyed by function
 // address. Fields left unset keep the inferred signature.
@@ -262,7 +266,12 @@ EmitDocument emitFunction(
     // Rust toolchain fingerprint (PipelineContext::langInfo.rust): when
     // isRust, inferRegTypes names pointer-niche Option types. nullptr
     // keeps the default integer/pointer lattice.
-    const RustFingerprint* rustFp = nullptr);
+    const RustFingerprint* rustFp = nullptr,
+    // DWARF aggregate lattice (DwarfInfo::types): type spellings that
+    // name a known tag (`Point *`, `struct Point`, `union U **`) print
+    // in canonical `struct Point *` form. nullptr keeps spellings
+    // verbatim — output is byte-identical to runs without DWARF types.
+    const DwarfTypes* dwarfTypes = nullptr);
 EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& elf, bool structure = true,
                         const TypeOverrides* typeOverrides = nullptr,
                         const StructOverrides* structOverrides = nullptr,
@@ -276,7 +285,9 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                         const FnComments* comments = nullptr,
                         const FnInlineMarks* inlineMarks = nullptr,
                         // Same Rust-fingerprint passthrough as emitFunction.
-                        const RustFingerprint* rustFp = nullptr);
+                        const RustFingerprint* rustFp = nullptr,
+                        // Same DWARF type-lattice passthrough as emitFunction.
+                        const DwarfTypes* dwarfTypes = nullptr);
 
 // Finalizes call-site argument counts (heuristic pass + known callee signatures)
 // and trims the lifted argument lists to match. Run before simplifyFunction so

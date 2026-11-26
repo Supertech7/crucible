@@ -10,6 +10,7 @@
 #include "dc/emit.hpp"
 
 #include "dc/cfg.hpp"
+#include "dc/dwarf.hpp"
 #include "dc/passes.hpp"
 
 #include <algorithm>
@@ -79,6 +80,16 @@ inline const char* kShortPtrType = "uint16_t *";
 inline const char* kLongPtrType = "int64_t *";
 std::string typeName(const TypeMap* types, uint32_t reg,
                      const ArchInfo& arch = rv32Arch());
+// Canonicalizes a type spelling against the DWARF aggregate lattice:
+// `NAME`, `NAME *`, `struct NAME`, `union NAME **` (NAME a tag in
+// DwarfTypes::byName) print as the TypeFactory spelling — `struct NAME`
+// or `union NAME` plus the pointer suffix in emitter style (` *`, ` **`).
+// Anything else (builtins, unknown names, arrays, empty input) returns
+// the spelling unchanged, so callers can apply it unconditionally.
+// Only aggregates are name-indexed; typedefs/enums interned into
+// DwarfTypes::tf keep whatever spelling the caller supplied.
+std::string dwarfTypeSpelling(const DwarfTypes* dt,
+                              const std::string& spelling);
 bool isPtrType(const std::string& t);
 int ptrElemSize(const std::string& t);
 
@@ -1921,7 +1932,8 @@ std::string signatureText(const Signature& sig, const TypeMap* types,
                           const RegNames* names = nullptr,
                           const ProgramView* elf = nullptr,
                           CalleeTypes* calleeTypes = nullptr,
-                          const ArchInfo& arch = rv32Arch());
+                          const ArchInfo& arch = rv32Arch(),
+                          const DwarfTypes* dwarfTypes = nullptr);
 std::string functionNameAt(const ProgramView& elf, Addr addr);
 std::string ptrObjRhs(const std::string& rhs, const std::string& ptrTy);
 bool constAddrOf(const ExprPtr& e, Addr& out, int depth = 0,
