@@ -1040,15 +1040,26 @@ bool Emulator::write(Addr addr, uint32_t size, uint32_t val) {
         }
         if (!found) return false;
     }
+    // When a traced instruction is executing (WritesOnly/Full), capture
+    // the pre-store bytes for the trace's undo log. Gated exactly like
+    // noteAccess so external writeMem() calls stay silent.
+    const bool collectOld =
+        inStep_ && traceOn_ && traceMode_ != TraceMode::PcOnly;
+    uint32_t oldVal = 0;
     for (uint32_t i = 0; i < size; ++i) {
         const Addr a = addr + i;
         for (auto& r : regions_) {
             if (a >= r.base && a < r.base + r.bytes.size()) {
+                if (collectOld)
+                    oldVal |= static_cast<uint32_t>(r.bytes[a - r.base])
+                              << (8 * i);
                 r.bytes[a - r.base] = static_cast<uint8_t>(val >> (8 * i));
                 break;
             }
         }
     }
+    if (collectOld)
+        pendingWrites_.push_back(MemWriteRecord{addr, size, val, oldVal});
     noteAccess(true, addr, size, val);
     return true;
 }
@@ -1088,10 +1099,133 @@ void Emulator::noteAccess(bool write, Addr addr, uint32_t size,
 }
 
 int Emulator::step(uint64_t stepBudget) {
+    // Trace hook: fetch the raw insn bytes up front (inStep_ is still
+    // false, so these reads stay out of the access log) and stage the
+    // per-step write collection. Full mode keeps up to 4 bytes; the
+    // record's insnLen (from lastInsn_) says how many are meaningful.
+    const bool wantTrace = traceOn_;
+    const Addr pcBefore = sim_.pc;
+    uint32_t insnRaw = 0;
+    if (wantTrace && traceMode_ == TraceMode::Full) {
+        for (uint32_t i = 0; i < 4; ++i) {
+            uint32_t b = 0;
+            if (!read(pcBefore + i, 1, b)) break;
+            insnRaw |= b << (8 * i);
+        }
+    }
+    if (wantTrace && traceMode_ != TraceMode::PcOnly) pendingWrites_.clear();
     inStep_ = true;
     const int rc = stepInsn(sim_, *this, stepBudget, &lastInsn_);
     inStep_ = false;
+    // rc == 1 is the pre-execution halt check (no Sim::steps increment,
+    // no state change) — recording it would duplicate the previous state.
+    if (wantTrace && rc != 1) recordStep(rc, pcBefore, insnRaw);
     return rc;
+}
+
+void Emulator::startTrace(TraceMode mode, uint64_t capacity) {
+    trace_.clear();
+    pendingWrites_.clear();
+    traceMode_ = mode;
+    traceCap_ = capacity;
+    traceOn_ = capacity != 0;
+    traceStartStep_ = sim_.steps;
+    traceBase_ = sim_;
+    csrNow_ = std::make_shared<TraceCsrImage>();
+    std::memcpy(csrNow_->v.data(), sim_.csr, sizeof(sim_.csr));
+}
+
+void Emulator::clearTrace() {
+    traceOn_ = false;
+    trace_.clear();
+    pendingWrites_.clear();
+    csrNow_.reset();
+}
+
+void Emulator::recordStep(int rc, Addr pcBefore, uint32_t insnRaw) {
+    TraceRecord r;
+    r.result = rc;
+    r.step = sim_.steps;
+    r.pc = pcBefore;
+    r.insnLen = lastInsn_.len;
+    if (traceMode_ == TraceMode::PcOnly) {
+        trace_.push_back(std::move(r));
+        while (trace_.size() > traceCap_) trace_.pop_front();
+        return;
+    }
+    if (traceMode_ == TraceMode::Full) r.insn = insnRaw;
+    r.writes = std::move(pendingWrites_);
+    pendingWrites_.clear();
+    std::memcpy(r.regs, sim_.regs, sizeof(r.regs));
+    std::memcpy(r.fregs, sim_.fregs, sizeof(r.fregs));
+    r.nextPc = sim_.pc;
+    r.steps = sim_.steps;
+    r.reservationAddr = sim_.reservationAddr;
+    // CSR file via copy-on-write: only allocate a new 16 KiB image when a
+    // CSR actually changed during this step.
+    if (std::memcmp(sim_.csr, csrNow_->v.data(), sizeof(sim_.csr)) != 0) {
+        auto img = std::make_shared<TraceCsrImage>();
+        std::memcpy(img->v.data(), sim_.csr, sizeof(sim_.csr));
+        csrNow_ = std::move(img);
+    }
+    r.csr = csrNow_;
+    trace_.push_back(std::move(r));
+    while (trace_.size() > traceCap_) trace_.pop_front();
+}
+
+void Emulator::patchMem(Addr addr, uint32_t size, uint32_t val) {
+    for (uint32_t i = 0; i < size; ++i) {
+        const Addr a = addr + i;
+        for (auto& r : regions_) {
+            if (a >= r.base && a < r.base + r.bytes.size()) {
+                r.bytes[a - r.base] = static_cast<uint8_t>(val >> (8 * i));
+                break;
+            }
+        }
+    }
+}
+
+bool Emulator::rewind(uint64_t nSteps) {
+    if (!traceOn_ || traceMode_ == TraceMode::PcOnly) return false;
+    if (nSteps == 0) return true;
+    const size_t sz = trace_.size();
+    if (nSteps > sz) return false;
+    if (nSteps == sz) {
+        // Rewind to the trace base is only valid while the ring still
+        // holds every record since startTrace — after wraparound the
+        // oldest retained record's predecessor state is gone.
+        if (trace_.front().step != traceStartStep_ + 1) return false;
+        for (auto it = trace_.rbegin(); it != trace_.rend(); ++it)
+            for (auto w = it->writes.rbegin(); w != it->writes.rend(); ++w)
+                patchMem(w->addr, w->size, w->oldValue);
+        sim_ = traceBase_;
+        trace_.clear();
+        pendingWrites_.clear();
+        csrNow_ = std::make_shared<TraceCsrImage>();
+        std::memcpy(csrNow_->v.data(), sim_.csr, sizeof(sim_.csr));
+        lastInsn_ = InsnInfo{};
+        return true;
+    }
+    const size_t keep = sz - static_cast<size_t>(nSteps);
+    // Undo the dropped tail's memory writes, most recent first, so each
+    // store sees the byte pattern that preceded it.
+    for (size_t i = sz; i-- > keep;) {
+        const TraceRecord& rec = trace_[i];
+        for (auto w = rec.writes.rbegin(); w != rec.writes.rend(); ++w)
+            patchMem(w->addr, w->size, w->oldValue);
+    }
+    const TraceRecord& tgt = trace_[keep - 1];
+    std::memcpy(sim_.regs, tgt.regs, sizeof(sim_.regs));
+    std::memcpy(sim_.fregs, tgt.fregs, sizeof(sim_.fregs));
+    sim_.pc = tgt.nextPc;
+    sim_.steps = tgt.step;
+    sim_.reservationAddr = tgt.reservationAddr;
+    std::memcpy(sim_.csr, tgt.csr->v.data(), sizeof(sim_.csr));
+    csrNow_ = tgt.csr;
+    while (trace_.size() > keep) trace_.pop_back();
+    pendingWrites_.clear();
+    lastInsn_ = InsnInfo{};
+    return true;
 }
 
 int Emulator::stepOver(uint64_t stepBudget) {
@@ -1159,6 +1293,9 @@ void Emulator::reset(Addr entry, const std::vector<uint32_t>& args) {
     accessLog_.clear();
     watchHits_.clear();
     lastInsn_ = InsnInfo{};
+    // A reset starts a new execution: old trace records' step numbering
+    // and base state no longer apply.
+    clearTrace();
 }
 
 Emulator::Result Emulator::run(Addr entry,

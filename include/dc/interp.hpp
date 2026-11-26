@@ -1,7 +1,9 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -100,6 +102,59 @@ struct WatchHit {
 // Sentinel PC/RA value that halts execution (checked before fetch).
 inline constexpr Addr kEmuHalt = 0x7fff0000;
 
+// ---- Execution trace + time-travel rewind (Phase 5 groundwork) ----
+
+// Detail level for Emulator::startTrace. All modes except PcOnly record
+// enough state for rewind(); PcOnly is a cheap coverage log with no
+// time-travel support.
+enum class TraceMode : uint8_t {
+    PcOnly = 0,      // step counter + pc (+ insn length) only; no rewind
+    WritesOnly = 1,  // + memory writes (old+new) and post-step reg/CSR state
+    Full = 2,        // + up to 4 raw fetched insn bytes
+};
+
+// One memory store performed by a traced instruction. `value` is the
+// little-endian bytes stored; `oldValue` is what the bytes held before the
+// store — the undo data rewind() uses to restore memory.
+struct MemWriteRecord {
+    Addr addr = 0;
+    uint32_t size = 0;      // 1..4 (MemAccess::write granularity)
+    uint32_t value = 0;
+    uint32_t oldValue = 0;
+};
+
+// Copy-on-write image of the 4096-entry CSR file. Trace records share one
+// image until a step actually modifies a CSR, so the 16 KiB cost is paid
+// once per CSR write instead of once per step.
+struct TraceCsrImage {
+    std::array<uint32_t, 4096> v{};
+};
+
+// One traced instruction (one step()/stepOver() increment of Sim::steps).
+// `pc`/`step` describe the instruction; the remaining fields are the
+// post-execution machine state needed by rewind(). Records are kept in a
+// bounded FIFO (see Emulator::startTrace): when the ring is full the
+// oldest record drops off, after which rewind() can no longer reach the
+// dropped prefix.
+struct TraceRecord {
+    int result = 0;         // step() return code (0 ok, <0 fault/budget/syscall)
+    uint64_t step = 0;      // Sim::steps after this instruction (1-based)
+    Addr pc = 0;            // pc of the executed instruction
+    uint32_t insnLen = 0;   // 0 on decode/fetch fault, else 2 or 4
+    uint32_t insn = 0;      // up to 4 fetched bytes LE (Full mode only)
+    // Memory stores committed by this instruction, in execution order
+    // (WritesOnly/Full; always empty in PcOnly).
+    std::vector<MemWriteRecord> writes;
+    // Post-step architectural state (WritesOnly/Full; zeroed in PcOnly).
+    // regs/fregs are full files; csr is a shared COW image.
+    uint32_t regs[32] = {};
+    uint64_t fregs[32] = {};
+    Addr nextPc = 0;                  // pc after the instruction
+    uint64_t steps = 0;               // == step (kept for symmetry)
+    uint64_t reservationAddr = Sim::kNoReservation;
+    std::shared_ptr<TraceCsrImage> csr;
+};
+
 // RV32IMC emulator over an ELF image: alloc sections become memory regions
 // (file bytes for PROGBITS, zeros for NOBITS), plus a private stack. Stores
 // to any mapped region succeed; unmapped accesses fault.
@@ -191,6 +246,39 @@ public:
     // Metadata of the most recently executed instruction (step/stepOver).
     const InsnInfo& lastInsn() const { return lastInsn_; }
 
+    // ---- Execution trace + rewind ----
+    //
+    // startTrace() begins recording one TraceRecord per executed
+    // instruction under step()/stepOver(). It captures the current Sim as
+    // the rewind base state, so call it AFTER reset() (reset() and run()
+    // discard any active trace — a new execution invalidates old step
+    // numbering). capacity bounds the record FIFO: when full, the oldest
+    // records drop off (wraparound policy — the trace always holds the
+    // most recent `capacity` steps). capacity 0 disables recording.
+    //
+    // rewind(nSteps) restores the machine to the state nSteps traced
+    // instructions ago: memory writes are undone via their recorded
+    // oldValue (applied in exact reverse order), registers/fregs/pc/
+    // steps/reservation/CSR come from the target record's post-step
+    // snapshot, and the undone tail of the trace is discarded so a
+    // subsequent step() re-records from the rewound point. Returns false
+    // (no state change) when tracing is off, the mode is PcOnly, nSteps
+    // is 0 is NOT an error (returns true), or nSteps exceeds the retained
+    // history — including rewinding to the trace base after the ring has
+    // wrapped. stepBack() is rewind(1).
+    //
+    // When tracing is off there is zero recording overhead: step() pays
+    // only a branch, and write() skips old-value capture.
+    void startTrace(TraceMode mode = TraceMode::Full,
+                    uint64_t capacity = 4096);
+    void clearTrace();
+    bool tracing() const { return traceOn_; }
+    TraceMode traceMode() const { return traceMode_; }
+    uint64_t traceCapacity() const { return traceCap_; }
+    const std::deque<TraceRecord>& trace() const { return trace_; }
+    bool rewind(uint64_t nSteps);
+    bool stepBack() { return rewind(1); }
+
     // Machine state accessors for debugger views.
     Addr pc() const { return sim_.pc; }
     uint64_t steps() const { return sim_.steps; }
@@ -224,9 +312,31 @@ private:
     std::vector<Watchpoint> watchpoints_;
     std::deque<WatchHit> watchHits_;
     static constexpr uint64_t kMaxWatchHits = 4096;
+    // Execution-trace state (see the public API block above). traceBase_
+    // is a full Sim snapshot taken at startTrace; traceStartStep_ is
+    // sim_.steps at that moment, used to detect whether the ring still
+    // reaches back to the base (rewind-to-base is only valid unwrapped).
+    TraceMode traceMode_ = TraceMode::PcOnly;
+    uint64_t traceCap_ = 0;
+    bool traceOn_ = false;
+    uint64_t traceStartStep_ = 0;
+    Sim traceBase_{};
+    std::deque<TraceRecord> trace_;
+    // Stores committed by the in-flight instruction, awaiting recordStep.
+    std::vector<MemWriteRecord> pendingWrites_;
+    // CSR COW image matching the most recently recorded post-step state.
+    std::shared_ptr<TraceCsrImage> csrNow_;
     // Records one completed memory access (call only on success, and only
     // meaningful while inStep_).
     void noteAccess(bool write, Addr addr, uint32_t size, uint32_t value);
+    // ---- Trace internals ----
+    // Captures the post-step state into a TraceRecord and enforces the
+    // ring capacity. Called from step() for every non-halt result.
+    void recordStep(int rc, Addr pcBefore, uint32_t insnRaw);
+    // Writes `size` (<=4) bytes directly into the regions, bypassing
+    // access-log/watchpoint/trace recording. Used only by rewind() to
+    // apply recorded oldValues.
+    void patchMem(Addr addr, uint32_t size, uint32_t val);
 };
 
 }  // namespace dc
