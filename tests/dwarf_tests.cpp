@@ -1782,9 +1782,14 @@ void testClassAndSpec() {
         CHECK(sInfo->baseClasses.size() == 1);
         if (!sInfo->baseClasses.empty())
             CHECK(sInfo->baseClasses[0] == "Base");
+        CHECK(sInfo->baseOffsets.size() == 1);
+        if (!sInfo->baseOffsets.empty())
+            CHECK(sInfo->baseOffsets[0] == 0);  // inheritance loc data1=0
         CHECK(sInfo->memberFunctions.size() == 1);
         if (!sInfo->memberFunctions.empty())
             CHECK(sInfo->memberFunctions[0] == "meth");
+        CHECK(sInfo->members.empty());  // S declares no data members
+        CHECK(sInfo->vtableMember.empty());
     }
     if (baseInfo) {
         CHECK(baseInfo->tag == 0x13);        // DW_TAG_structure_type
@@ -1909,6 +1914,328 @@ void testLineApi() {
     }
 }
 
+// ---- Phase 3: DwarfInfo::types (aggregate DIEs -> TypeFactory) ----------
+//
+// String pool for the type-lattice CU.
+struct TyStrs {
+    std::vector<uint8_t> b;
+    uint32_t cuC = 0, integer = 0, uinteger = 0, floating = 0;
+    uint32_t inner = 0, node = 0, u = 0, outer = 0, poly = 0;
+    uint32_t a = 0, bb = 0, next = 0, v = 0, i = 0, f = 0;
+    uint32_t x = 0, np = 0, y = 0, colorM = 0, arrM = 0, z = 0;
+    uint32_t vptr = 0, colorT = 0, red = 0;
+    TyStrs() {
+        auto add = [&](const char* str) {
+            const uint32_t off = static_cast<uint32_t>(b.size());
+            for (const char* p = str; *p; ++p)
+                b.push_back(static_cast<uint8_t>(*p));
+            b.push_back(0);
+            return off;
+        };
+        cuC = add("cu.c"); integer = add("int");
+        uinteger = add("unsigned int"); floating = add("float");
+        inner = add("Inner"); node = add("Node"); u = add("U");
+        outer = add("Outer"); poly = add("Poly");
+        a = add("a"); bb = add("b"); next = add("next"); v = add("v");
+        i = add("i"); f = add("f");
+        x = add("x"); np = add("np"); y = add("y");
+        colorM = add("color"); arrM = add("arr"); z = add("z");
+        vptr = add("_vptr$Poly"); colorT = add("Color"); red = add("RED");
+    }
+};
+
+// Abbrev table for the type-lattice CU (DWARF4):
+//   1 compile_unit(children)   2 base_type
+//   3 pointer_type(type)       4 array_type(children,type)
+//   5 subrange_type(count)     6 structure_type(children,name,size)
+//   7 union_type(children,name,size)
+//   8 class_type(children,name,size)
+//   9 member(name,type,loc)    10 member_bf(name,type,bit_size,bit_off)
+//  11 inheritance(type,loc)   12 enumeration_type(children,name,size)
+//  13 enumerator(name,const_value)
+std::vector<uint8_t> makeTypeAbbrev() {
+    Buf b;
+    b.uleb(1); b.uleb(0x11); b.u8(1);                    // compile_unit
+    pair(b, 0x03, 0x0e);                                 // name strp
+    pair(b, 0, 0);
+    b.uleb(2); b.uleb(0x24); b.u8(0);                    // base_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b);            // name, byte_size
+    pair(b, 0x3e, 0x0b);                                 // encoding
+    pair(b, 0, 0);
+    b.uleb(3); b.uleb(0x0f); b.u8(0);                    // pointer_type
+    pair(b, 0x49, 0x13);                                 // type ref4
+    pair(b, 0, 0);
+    b.uleb(4); b.uleb(0x01); b.u8(1);                    // array_type
+    pair(b, 0x49, 0x13);                                 // type ref4
+    pair(b, 0, 0);
+    b.uleb(5); b.uleb(0x21); b.u8(0);                    // subrange_type
+    pair(b, 0x37, 0x0b);                                 // count data1
+    pair(b, 0, 0);
+    b.uleb(6); b.uleb(0x13); b.u8(1);                    // structure_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b);            // name, byte_size
+    pair(b, 0, 0);
+    b.uleb(7); b.uleb(0x17); b.u8(1);                    // union_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b);
+    pair(b, 0, 0);
+    b.uleb(8); b.uleb(0x02); b.u8(1);                    // class_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b);
+    pair(b, 0, 0);
+    b.uleb(9); b.uleb(0x0d); b.u8(0);                    // member
+    pair(b, 0x03, 0x0e); pair(b, 0x49, 0x13);
+    pair(b, 0x38, 0x0b);                                 // data_member_location
+    pair(b, 0, 0);
+    b.uleb(10); b.uleb(0x0d); b.u8(0);                   // bitfield member
+    pair(b, 0x03, 0x0e); pair(b, 0x49, 0x13);
+    pair(b, 0x0d, 0x0b);                                 // bit_size data1
+    pair(b, 0x6b, 0x0b);                                 // data_bit_offset
+    pair(b, 0, 0);
+    b.uleb(11); b.uleb(0x1c); b.u8(0);                   // inheritance
+    pair(b, 0x49, 0x13); pair(b, 0x38, 0x0b);
+    pair(b, 0, 0);
+    b.uleb(12); b.uleb(0x04); b.u8(1);                   // enumeration_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b);
+    pair(b, 0, 0);
+    b.uleb(13); b.uleb(0x28); b.u8(0);                   // enumerator
+    pair(b, 0x03, 0x0e); pair(b, 0x1c, 0x0b);            // name, const_value
+    pair(b, 0, 0);
+    b.uleb(0);
+    return b.b;
+}
+
+// CU layout (RV32, ptr size 4):
+//   struct Inner { int a@0; int b@4 }                    size 8
+//   struct Node  { Node *next@0; int v@4 }               size 8 (recursive)
+//   union  U     { int i@0; float f@0 }                  size 4
+//   class  Outer : Inner { int x@8; Node *np@12;
+//                          unsigned y:3 @bit128; Color color@20;
+//                          int arr[4]@24 }               size 40
+//   class  Poly  { _vptr$Poly@0; int z@4 }               size 12 (pad tail)
+std::vector<uint8_t> makeTypeInfo(const TyStrs& ss) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0); b.u16(4); b.u32(0); b.u8(4);               // v4 header
+    b.uleb(1); b.u32(ss.cuC);                            // CU DIE
+    const size_t intDie = b.tell();
+    b.uleb(2); b.u32(ss.integer); b.u8(4); b.u8(5);      // int
+    const size_t uintDie = b.tell();
+    b.uleb(2); b.u32(ss.uinteger); b.u8(4); b.u8(7);     // unsigned int
+    const size_t floatDie = b.tell();
+    b.uleb(2); b.u32(ss.floating); b.u8(4); b.u8(4);     // float
+    const size_t pInnerDie = b.tell();                  // Inner*
+    b.uleb(3);
+    const size_t pInnerRef = b.tell(); b.u32(0);
+    const size_t pNodeDie = b.tell();                   // Node*
+    b.uleb(3);
+    const size_t pNodeRef = b.tell(); b.u32(0);
+    const size_t arrDie = b.tell();                     // int[4]
+    b.uleb(4);
+    const size_t arrTy = b.tell(); b.u32(0);
+    b.uleb(5); b.u8(4);                                  // count 4
+    b.u8(0);                                             // end array children
+    const size_t enumDie = b.tell();                    // enum Color
+    b.uleb(12); b.u32(ss.colorT); b.u8(4);
+    b.uleb(13); b.u32(ss.red); b.u8(0);                  // RED = 0
+    b.u8(0);                                             // end enum children
+    // struct Inner { int a@0; int b@4 }
+    const size_t innerDie = b.tell();
+    b.uleb(6); b.u32(ss.inner); b.u8(8);
+    b.uleb(9); b.u32(ss.a); b.u32(static_cast<uint32_t>(intDie)); b.u8(0);
+    b.uleb(9); b.u32(ss.bb); b.u32(static_cast<uint32_t>(intDie)); b.u8(4);
+    b.u8(0);                                             // end Inner children
+    // struct Node { Node *next@0; int v@4 }
+    const size_t nodeDie = b.tell();
+    b.uleb(6); b.u32(ss.node); b.u8(8);
+    b.uleb(9); b.u32(ss.next); b.u32(static_cast<uint32_t>(pNodeDie));
+    b.u8(0);
+    b.uleb(9); b.u32(ss.v); b.u32(static_cast<uint32_t>(intDie)); b.u8(4);
+    b.u8(0);                                             // end Node children
+    // union U { int i@0; float f@0 }
+    const size_t uDie = b.tell();
+    b.uleb(7); b.u32(ss.u); b.u8(4);
+    b.uleb(9); b.u32(ss.i); b.u32(static_cast<uint32_t>(intDie)); b.u8(0);
+    b.uleb(9); b.u32(ss.f); b.u32(static_cast<uint32_t>(floatDie)); b.u8(0);
+    b.u8(0);                                             // end U children
+    // class Outer : Inner { ... } size 40
+    const size_t outerDie = b.tell();
+    b.uleb(8); b.u32(ss.outer); b.u8(40);
+    b.uleb(11);
+    const size_t inhTy = b.tell(); b.u32(0);             // -> Inner
+    b.u8(0);                                             // base @0
+    b.uleb(9); b.u32(ss.x); b.u32(static_cast<uint32_t>(intDie)); b.u8(8);
+    b.uleb(9); b.u32(ss.np); b.u32(static_cast<uint32_t>(pNodeDie)); b.u8(12);
+    b.uleb(10); b.u32(ss.y);                            // unsigned y:3
+    b.u32(static_cast<uint32_t>(uintDie)); b.u8(3); b.u8(128);  // bit 128
+    b.uleb(9); b.u32(ss.colorM); b.u32(static_cast<uint32_t>(enumDie));
+    b.u8(20);
+    b.uleb(9); b.u32(ss.arrM); b.u32(static_cast<uint32_t>(arrDie)); b.u8(24);
+    b.u8(0);                                             // end Outer children
+    // class Poly { _vptr$Poly@0; int z@4 } size 12 (4-byte tail pad)
+    const size_t polyDie = b.tell();
+    b.uleb(8); b.u32(ss.poly); b.u8(12);
+    b.uleb(9); b.u32(ss.vptr); b.u32(static_cast<uint32_t>(pInnerDie));
+    b.u8(0);
+    b.uleb(9); b.u32(ss.z); b.u32(static_cast<uint32_t>(intDie)); b.u8(4);
+    b.u8(0);                                             // end Poly children
+    b.u8(0);                                             // end CU children
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    b.patch32(pInnerRef, static_cast<uint32_t>(innerDie));
+    b.patch32(pNodeRef, static_cast<uint32_t>(nodeDie));
+    b.patch32(arrTy, static_cast<uint32_t>(intDie));
+    b.patch32(inhTy, static_cast<uint32_t>(innerDie));
+    (void)uDie; (void)outerDie; (void)polyDie;
+    return b.b;
+}
+
+void testDwarfTypes() {
+    using namespace dc;
+    const TyStrs ss;
+    const auto abbrev = makeTypeAbbrev();
+    const auto info = makeTypeInfo(ss);
+    const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                            {}, {}, {}, {});
+    CHECK(di.ok);
+    // ClassInfo surface: five aggregates; Outer knows its base offset,
+    // members and bitfield; Poly exposes the vtable member name.
+    CHECK(di.classes.size() == 5);
+    const DwarfClassInfo* outer = nullptr;
+    const DwarfClassInfo* poly = nullptr;
+    const DwarfClassInfo* node = nullptr;
+    for (const auto& c : di.classes) {
+        if (c.name == "Outer") outer = &c;
+        if (c.name == "Poly") poly = &c;
+        if (c.name == "Node") node = &c;
+    }
+    CHECK(outer != nullptr);
+    CHECK(poly != nullptr);
+    CHECK(node != nullptr);
+    if (outer) {
+        CHECK(outer->byteSize == 40);
+        CHECK(outer->baseClasses.size() == 1);
+        CHECK(outer->baseClasses[0] == "Inner");
+        CHECK(outer->baseOffsets.size() == 1);
+        if (!outer->baseOffsets.empty()) CHECK(outer->baseOffsets[0] == 0);
+        CHECK(outer->members.size() == 5);
+        CHECK(outer->vtableMember.empty());
+        bool sawY = false;
+        for (const auto& m : outer->members) {
+            if (m.name == "y") {
+                sawY = true;
+                CHECK(m.bitOffset == 128);
+                CHECK(m.bitSize == 3);
+                CHECK(m.offset == 16);
+            }
+        }
+        CHECK(sawY);
+    }
+    if (poly) {
+        CHECK(poly->byteSize == 12);
+        CHECK(poly->vtableMember == "_vptr$Poly");
+        CHECK(poly->members.size() == 2);
+    }
+    if (node) CHECK(node->members.size() == 2);
+
+    // TypeFactory surface.
+    const TypeId* innerId = di.types.find("Inner");
+    const TypeId* outerId = di.types.find("Outer");
+    const TypeId* nodeId = di.types.find("Node");
+    const TypeId* uId = di.types.find("U");
+    const TypeId* polyId = di.types.find("Poly");
+    CHECK(innerId != nullptr);
+    CHECK(outerId != nullptr);
+    CHECK(nodeId != nullptr);
+    CHECK(uId != nullptr);
+    CHECK(polyId != nullptr);
+    // Enums are interned as member types but are not aggregates, so they
+    // do not appear in byName (verified through Outer's `color` member).
+    CHECK(di.types.find("Color") == nullptr);
+    if (!innerId || !outerId || !nodeId || !uId || !polyId) return;
+    const TypeFactory& tf = di.types.tf;
+    CHECK(tf.kind(*innerId) == TypeKind::Struct);
+    CHECK(tf.kind(*outerId) == TypeKind::Struct);
+    CHECK(tf.kind(*uId) == TypeKind::Union);
+    CHECK(tf.kind(*polyId) == TypeKind::Struct);
+    CHECK(!tf.type(*innerId).forwardDeclared);
+    CHECK(!tf.type(*outerId).forwardDeclared);
+    CHECK(!tf.type(*nodeId).forwardDeclared);
+
+    // Layouts on a 32-bit target.
+    CHECK(tf.sizeOf(*innerId, 32) == 8);
+    CHECK(tf.sizeOf(*nodeId, 32) == 8);
+    CHECK(tf.sizeOf(*uId, 32) == 4);
+    CHECK(tf.sizeOf(*outerId, 32) == 40);
+    CHECK(tf.sizeOf(*polyId, 32) == 12);   // includes _pad tail member
+
+    // Inner members.
+    const TypeNode& in = tf.type(*innerId);
+    CHECK(in.members.size() == 2);
+    if (in.members.size() == 2) {
+        CHECK(in.members[0].name == "a");
+        CHECK(in.members[0].offsetBits == 0);
+        CHECK(tf.type(in.members[0].type).kind == TypeKind::Int);
+        CHECK(in.members[1].name == "b");
+        CHECK(in.members[1].offsetBits == 32);
+    }
+
+    // Recursive Node: `next` is a pointer back at the completed Node.
+    const TypeNode& nd = tf.type(*nodeId);
+    CHECK(nd.members.size() == 2);
+    if (nd.members.size() == 2) {
+        CHECK(nd.members[0].name == "next");
+        CHECK(nd.members[0].offsetBits == 0);
+        const TypeId nt = nd.members[0].type;
+        CHECK(tf.kind(nt) == TypeKind::Ptr);
+        CHECK(tf.resolve(tf.type(nt).child) == *nodeId);
+        CHECK(nd.members[1].name == "v");
+        CHECK(nd.members[1].offsetBits == 32);
+    }
+
+    // Outer: base class as by-value member at offset 0, then real members.
+    const TypeNode& ou = tf.type(*outerId);
+    CHECK(ou.members.size() == 6);
+    if (ou.members.size() == 6) {
+        CHECK(ou.members[0].name == "Inner");
+        CHECK(ou.members[0].offsetBits == 0);
+        CHECK(tf.resolve(ou.members[0].type) == *innerId);
+        CHECK(ou.members[1].name == "x");
+        CHECK(ou.members[1].offsetBits == 64);
+        CHECK(tf.type(ou.members[1].type).kind == TypeKind::Int);
+        CHECK(ou.members[2].name == "np");
+        CHECK(ou.members[2].offsetBits == 96);
+        CHECK(tf.kind(ou.members[2].type) == TypeKind::Ptr);
+        CHECK(tf.resolve(tf.type(ou.members[2].type).child) == *nodeId);
+        CHECK(ou.members[3].name == "y");
+        CHECK(ou.members[3].offsetBits == 128);
+        CHECK(ou.members[3].bitWidth == 3);
+        CHECK(ou.members[4].name == "color");
+        CHECK(ou.members[4].offsetBits == 160);
+        CHECK(tf.kind(ou.members[4].type) == TypeKind::Enum);
+        CHECK(tf.type(ou.members[4].type).name == "Color");
+        CHECK(ou.members[5].name == "arr");
+        CHECK(ou.members[5].offsetBits == 192);
+        const TypeId at = ou.members[5].type;
+        CHECK(tf.kind(at) == TypeKind::Array);
+        CHECK(tf.type(at).arrayCount == 4);
+        CHECK(tf.type(tf.type(at).child).kind == TypeKind::Int);
+    }
+
+    // Poly: vptr pointer member + tail _pad covering byte_size 12.
+    const TypeNode& po = tf.type(*polyId);
+    CHECK(po.members.size() == 3);
+    if (po.members.size() == 3) {
+        CHECK(po.members[0].name == "_vptr$Poly");
+        CHECK(po.members[0].offsetBits == 0);
+        CHECK(tf.kind(po.members[0].type) == TypeKind::Ptr);
+        CHECK(po.members[1].name == "z");
+        CHECK(po.members[1].offsetBits == 32);
+        CHECK(po.members[2].name == "_pad");
+        CHECK(po.members[2].offsetBits == 64);
+        CHECK(po.members[2].bitWidth == 32);
+    }
+
+    // memberIndexAt sanity: bit offset 72 inside Outer hits "x" (index 1).
+    CHECK(tf.memberIndexAt(*outerId, 9 * 8, 32) == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -1926,6 +2253,7 @@ int main() {
     testClassAndSpec();
     testSplitDwarf();
     testLineApi();
+    testDwarfTypes();
     if (failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;

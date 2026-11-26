@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dc/elf.hpp"
+#include "dc/typefactory.hpp"
 
 #include <cstdint>
 #include <span>
@@ -151,7 +152,52 @@ struct DwarfClassInfo {
     uint64_t tag = 0;  // DW_TAG_* value (class/structure/union type)
     int64_t byteSize = -1;  // DW_AT_byte_size; -1 = unknown
     std::vector<std::string> baseClasses;      // resolved type names
+    // Parallel to baseClasses: the DW_AT_data_member_location byte
+    // offset of each base subobject (-1 when the DIE omits it). Multiple
+    // inheritance places later bases at nonzero offsets; offset 0 is the
+    // usual primary-base/first-base case.
+    std::vector<int64_t> baseOffsets;
     std::vector<std::string> memberFunctions;  // declared method names
+    // Data members recovered via the same walk as
+    // DwarfParam::structMembers (names, byte offsets, canonical type
+    // spellings, bitfield positions). Empty for declaration-only DIEs.
+    std::vector<DwarfMember> members;
+    // GCC/Clang emit the vtable pointer as an ordinary member named
+    // `_vptr$<Class>`; recorded here when present so consumers can treat
+    // it as the vtable slot rather than a user field.
+    std::string vtableMember;
+};
+
+// Phase-3 type lattice view of the aggregate DIEs: every named
+// struct/union/class DIE is interned into `tf` as a TypeFactory
+// Struct/Union with real member TypeIds (base types, pointers, arrays,
+// enums, typedefs, nested aggregates). `byName` maps the DWARF tag name
+// to its TypeId; names are NOT namespace-qualified, so same-named tags
+// from different namespaces/CUs collapse to the first definition
+// (identical layouts still intern to one record). Base classes appear as
+// by-value members at their DW_AT_data_member_location offset (offset 0
+// when absent — the primary-base approximation); the `_vptr$*` member
+// flows through as an ordinary pointer member. DW_AT_byte_size is
+// honored via a trailing `_pad` bitfield member when the declared size
+// exceeds the member span. Enums/typedefs reachable from member types
+// are interned too; member-function signatures are NOT modeled
+// (DwarfClassInfo::memberFunctions keeps the names only).
+//
+// This is the global (non-function-scoped) counterpart of the per-
+// parameter DwarfParam::structMembers path: consumers that want emitter
+// StructOverride layouts should convert DwarfClassInfo::members (or the
+// TypeFactory record via typeName/memberIndexAt) rather than re-walk
+// DWARF. There is currently no emit-side consumer of `types` — wiring it
+// into StructMap/StructOverrides is CLI-layer work.
+struct DwarfTypes {
+    TypeFactory tf;
+    // Tag name -> interned aggregate TypeId (Struct or Union).
+    std::unordered_map<std::string, TypeId> byName;
+
+    const TypeId* find(const std::string& name) const {
+        const auto it = byName.find(name);
+        return it == byName.end() ? nullptr : &it->second;
+    }
 };
 
 struct DwarfInfo {
@@ -162,6 +208,9 @@ struct DwarfInfo {
     std::vector<DwarfInlineSite> inlineSites;
     // Named aggregate type DIEs across all CUs, in DIE order.
     std::vector<DwarfClassInfo> classes;
+    // TypeFactory lattice over the same aggregate DIEs (see DwarfTypes).
+    // Empty when the binary carries no named aggregates.
+    DwarfTypes types;
     // Every .debug_line row across all CUs, sorted by address. Per-function
     // slices remain available as DwarfFunc::lines; this flat view backs the
     // lineForAddr/linesForRange queries for consumers that only have an

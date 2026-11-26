@@ -57,6 +57,9 @@ constexpr uint64_t kAttrDataMemberLocation = 0x38;
 constexpr uint64_t kAttrBitOffset = 0x0c;        // DWARF2-4: bits from MSB
 constexpr uint64_t kAttrBitSize = 0x0d;          // bitfield width in bits
 constexpr uint64_t kAttrDataBitOffset = 0x6b;    // DWARF5: absolute bit offset
+constexpr uint64_t kAttrLowerBound = 0x22;      // DW_TAG_subrange_type
+constexpr uint64_t kAttrUpperBound = 0x2f;      // DW_TAG_subrange_type
+constexpr uint64_t kAttrCount = 0x37;           // DW_TAG_subrange_type
 constexpr uint64_t kAttrLocation = 0x02;
 constexpr uint64_t kAttrStmtList = 0x10;
 constexpr uint64_t kAttrDeclFile = 0x3a;
@@ -940,6 +943,399 @@ int typeWidthBytes(const CuContext& cu, uint32_t off) {
             return static_cast<int>(it->second.u);
     }
     return 0;
+}
+
+// ---- Phase 3: aggregate DIEs -> TypeFactory lattice ------------------------
+//
+// DwarfInfo::types is built here while the CuContext (DIE table + children
+// map) is still live: DIE offsets are CU-relative and cannot be resolved
+// after parseDwarfSections returns. Two passes per CU:
+//
+//   1. Every named aggregate DIE gets a forward shell
+//      (getIncompleteStruct/getIncompleteUnion), interned by tag name in
+//      DwarfTypes::byName so same-named tags across CUs share one record
+//      and member references resolve to the shell before its definition
+//      completes (recursive types like `struct Node { Node *next; }`).
+//   2. Definition DIEs (DW_AT_byte_size present or member/inheritance
+//      children) are completed with real member TypeIds. DW_TAG_inheritance
+//      becomes a by-value member at its DW_AT_data_member_location (offset
+//      0 when absent — the primary-base approximation; virtual bases are
+//      not modeled). When DW_AT_byte_size exceeds the member span a
+//      trailing `_pad` bitfield member covers the tail so sizeOf() agrees
+//      with the declared size.
+
+struct DwarfTypeCtx {
+    const CuContext& cu;
+    TypeFactory& tf;
+    std::unordered_map<std::string, TypeId>& byName;  // cross-CU
+    std::unordered_map<uint32_t, TypeId> die2id;      // CU-local
+    int ptrBits = 32;
+
+    static bool isAggregateTag(uint64_t tag) {
+        return tag == kTagStructureType || tag == kTagUnionType ||
+               tag == kTagClassType;
+    }
+    bool isNamedAggregate(const Die& d) const {
+        return isAggregateTag(d.tag) &&
+               d.attrs.find(kAttrName) != d.attrs.end();
+    }
+
+    // DW_AT_type reference, falling back to the first child DIE for the
+    // qualifier/typedef forms that carry their referent there.
+    static uint32_t typeRefOrChild(const CuContext& cu, const Die& d) {
+        const uint32_t t = typeAttrRef(d);
+        if (t != 0xffffffffu) return t;
+        const uint32_t ci = firstChild(cu, d.offset, ~0ull);
+        return ci == 0xffffffffu ? 0xffffffffu : cu.dies[ci].offset;
+    }
+
+    // Forward shell for a named aggregate DIE, deduped by tag name across
+    // the whole DwarfInfo (names are not namespace-qualified).
+    TypeId shellFor(const Die& d) {
+        const std::string name = aggregateName(cu, d);
+        if (name.empty()) return kInvalidTypeId;
+        const auto it = byName.find(name);
+        if (it != byName.end()) {
+            die2id[d.offset] = it->second;
+            return it->second;
+        }
+        const TypeId id = d.tag == kTagUnionType
+                              ? tf.getIncompleteUnion(name)
+                              : tf.getIncompleteStruct(name);
+        if (!tf.valid(id)) return kInvalidTypeId;
+        byName.emplace(name, id);
+        die2id[d.offset] = id;
+        return id;
+    }
+
+    TypeId baseTypeId(const Die& d) {
+        const uint64_t size = attrU64(d, kAttrByteSize);
+        const uint64_t enc = attrU64(d, kAttrEncoding);
+        if (size == 0 || size > 16) return kInvalidTypeId;
+        const unsigned bits = static_cast<unsigned>(size * 8);
+        switch (enc) {
+            case kEncFloat:
+                if (size == 4) return tf.getFloat();
+                if (size == 8) return tf.getDouble();
+                if (size == 16) return tf.getLongDouble(128);
+                return kInvalidTypeId;
+            case kEncBoolean:
+                return size == 1 ? tf.getBool() : tf.getInt(bits, false);
+            case kEncSigned:
+            case kEncSignedChar:
+            case kEncChar:
+                return tf.getInt(bits, true);
+            case kEncUnsigned:
+            case kEncUnsignedChar:
+                return tf.getInt(bits, false);
+            default:
+                return kInvalidTypeId;  // address/decimal/UTF/etc.
+        }
+    }
+
+    // Element count of a DW_TAG_array_type from its first
+    // DW_TAG_subrange_type child: DW_AT_count, else
+    // DW_AT_upper_bound - DW_AT_lower_bound + 1; kUnknownArrayCount when
+    // the bound is dynamic (exprloc/block forms) or absent.
+    uint64_t arrayCount(const Die& d) const {
+        const auto cit = cu.children.find(d.offset);
+        if (cit == cu.children.end()) return kUnknownArrayCount;
+        for (uint32_t ci : cit->second) {
+            const Die& sd = cu.dies[ci];
+            if (sd.tag != kTagSubrangeType) continue;
+            const auto cnt = sd.attrs.find(kAttrCount);
+            if (cnt != sd.attrs.end() && cnt->second.kind == AttrKind::U64)
+                return cnt->second.u;
+            const auto ub = sd.attrs.find(kAttrUpperBound);
+            if (ub != sd.attrs.end() && ub->second.kind == AttrKind::U64) {
+                const uint64_t upper = ub->second.u;
+                const auto lb = sd.attrs.find(kAttrLowerBound);
+                const uint64_t lower =
+                    (lb != sd.attrs.end() &&
+                     lb->second.kind == AttrKind::U64)
+                        ? lb->second.u
+                        : 0;
+                if (upper == ~uint64_t{0} || upper < lower)
+                    return kUnknownArrayCount;
+                return upper - lower + 1;
+            }
+            return kUnknownArrayCount;
+        }
+        return kUnknownArrayCount;
+    }
+
+    TypeId enumTypeId(const Die& d, int depth,
+                      std::unordered_set<uint32_t>& visiting) {
+        TypeId underlying = kInvalidTypeId;
+        const uint32_t t = typeAttrRef(d);
+        if (t != 0xffffffffu)
+            underlying = typeOf(t, depth + 1, visiting);
+        if (!tf.valid(underlying)) {
+            // DWARF4 enums commonly carry byte_size+encoding instead of
+            // DW_AT_type; signed int is the safe default.
+            const uint64_t size = attrU64(d, kAttrByteSize);
+            if (size >= 1 && size <= 16)
+                underlying =
+                    tf.getInt(static_cast<unsigned>(size * 8), true);
+        }
+        if (!tf.valid(underlying)) underlying = tf.getInt(32, true);
+        const std::string nm = aggregateName(cu, d);
+        if (nm.empty()) return underlying;  // anonymous enum decays
+        return tf.getEnum(nm, underlying);
+    }
+
+    // DIE offset -> TypeId. Mirrors resolveType()'s coverage but produces
+    // lattice nodes; unresolvable leaves return kInvalidTypeId and the
+    // member collector substitutes width-preserving fallbacks.
+    TypeId typeOf(uint32_t off, int depth,
+                  std::unordered_set<uint32_t>& visiting) {
+        if (off == 0xffffffffu || depth > 24) return kInvalidTypeId;
+        if (!visiting.insert(off).second) return kInvalidTypeId;
+        struct Guard {
+            std::unordered_set<uint32_t>& s;
+            uint32_t k;
+            ~Guard() { s.erase(k); }
+        } guard{visiting, off};
+        const Die* d = dieAt(cu, off);
+        if (!d) return kInvalidTypeId;
+        switch (d->tag) {
+            case kTagTypedef: {
+                const uint32_t t = typeRefOrChild(cu, *d);
+                const TypeId target =
+                    t == 0xffffffffu ? kInvalidTypeId
+                                     : typeOf(t, depth + 1, visiting);
+                if (!tf.valid(target)) return kInvalidTypeId;
+                const std::string nm = aggregateName(cu, *d);
+                return nm.empty() ? target : tf.getTypedef(nm, target);
+            }
+            case kTagConstType:
+            case kTagVolatileType:
+            case kTagRestrictType: {
+                const uint32_t t = typeRefOrChild(cu, *d);
+                return t == 0xffffffffu
+                           ? kInvalidTypeId
+                           : typeOf(t, depth + 1, visiting);
+            }
+            case kTagBaseType:
+                return baseTypeId(*d);
+            case kTagPointerType:
+            case kTagReferenceType: {
+                const uint32_t t = typeAttrRef(*d);
+                TypeId elem = t == 0xffffffffu
+                                  ? tf.getVoid()
+                                  : typeOf(t, depth + 1, visiting);
+                // Pointer size is arch-determined regardless of pointee;
+                // an opaque pointee keeps sizeOf/alignOf honest.
+                if (!tf.valid(elem)) elem = tf.getOpaque("dw-pointee");
+                return tf.getPointer(elem);
+            }
+            case kTagArrayType: {
+                const uint32_t t = typeAttrRef(*d);
+                const TypeId elem =
+                    t == 0xffffffffu ? kInvalidTypeId
+                                     : typeOf(t, depth + 1, visiting);
+                if (!tf.valid(elem)) return kInvalidTypeId;
+                return tf.getArray(elem, arrayCount(*d));
+            }
+            case kTagEnumerationType:
+                return enumTypeId(*d, depth, visiting);
+            case kTagStructureType:
+            case kTagUnionType:
+            case kTagClassType:
+                if (isNamedAggregate(*d)) return shellFor(*d);
+                return unnamedAggregate(*d, depth, visiting);
+            default:
+                return kInvalidTypeId;
+        }
+    }
+
+    // Anonymous aggregate (no DW_AT_name): build its members inline and
+    // intern the resulting record — structural interning still dedupes
+    // identical layouts, but there is no tag name for byName.
+    TypeId unnamedAggregate(const Die& d, int depth,
+                            std::unordered_set<uint32_t>& visiting) {
+        std::vector<StructMember> mem;
+        uint64_t endBits = 0;
+        collectMembers(d, mem, endBits, depth, visiting);
+        return d.tag == kTagUnionType ? tf.getUnion("", std::move(mem))
+                                      : tf.getStruct("", std::move(mem));
+    }
+
+    // DW_TAG_member / DW_TAG_inheritance children of aggregate `agg` ->
+    // StructMember records with explicit bit offsets. `endBits` accumulates
+    // the highest occupied bit for the byte_size pad computation.
+    void collectMembers(const Die& agg, std::vector<StructMember>& out,
+                        uint64_t& endBits, int depth,
+                        std::unordered_set<uint32_t>& visiting) {
+        const auto cit = cu.children.find(agg.offset);
+        if (cit == cu.children.end()) return;
+        for (uint32_t ci : cit->second) {
+            const Die& md = cu.dies[ci];
+            if (md.tag == kTagMember) {
+                const auto nm = md.attrs.find(kAttrName);
+                if (nm == md.attrs.end()) continue;
+                const std::string mname = resolveStr(cu, nm->second);
+                if (mname.empty()) continue;
+                const auto loc = md.attrs.find(kAttrDataMemberLocation);
+                const auto mt = md.attrs.find(kAttrType);
+                const bool hasLoc =
+                    loc != md.attrs.end() && loc->second.kind == AttrKind::U64;
+                // DWARF5 bitfields carry no data_member_location at all.
+                if (!hasLoc && !md.attrs.count(kAttrDataBitOffset))
+                    continue;
+                const int64_t locBytes =
+                    hasLoc ? static_cast<int64_t>(loc->second.u) : -1;
+                const int64_t bitOff = memberBitOffset(
+                    cu, md,
+                    mt == md.attrs.end() ? nullptr : &mt->second, locBytes);
+                uint64_t offBits = 0;
+                uint32_t bitWidth = 0;
+                if (bitOff >= 0) {
+                    offBits = static_cast<uint64_t>(bitOff);
+                    bitWidth = static_cast<uint32_t>(
+                        md.attrs.at(kAttrBitSize).u);
+                    if (bitOff + static_cast<int64_t>(bitWidth) >
+                        (int64_t{1} << 23))
+                        continue;
+                } else {
+                    if (!hasLoc || loc->second.u > (uint64_t{1} << 20))
+                        continue;
+                    offBits = loc->second.u * 8;
+                }
+                TypeId mtype = kInvalidTypeId;
+                if (mt != md.attrs.end() && mt->second.kind == AttrKind::Ref)
+                    mtype = typeOf(static_cast<uint32_t>(mt->second.u),
+                                   depth + 1, visiting);
+                if (!tf.valid(mtype)) {
+                    // The type DAG can't express this member (function
+                    // pointer, subroutine, exotic form): keep the member
+                    // with a width-preserving stand-in so explicit offsets
+                    // and sizeOf() stay useful.
+                    const int w =
+                        mt != md.attrs.end() &&
+                                mt->second.kind == AttrKind::Ref
+                            ? typeWidthBytes(cu,
+                                             static_cast<uint32_t>(mt->second.u))
+                            : 0;
+                    mtype = w > 0 ? tf.getInt(static_cast<unsigned>(w) * 8,
+                                              true)
+                                  : tf.getOpaque("dw-member");
+                }
+                StructMember sm;
+                sm.name = std::move(mname);
+                sm.type = mtype;
+                sm.offsetBits = offBits;
+                sm.bitWidth = bitWidth;
+                const uint64_t span =
+                    bitWidth > 0 ? bitWidth
+                                 : static_cast<uint64_t>(tf.sizeOf(
+                                       mtype, ptrBits)) *
+                                       8;
+                if (offBits + span > endBits) endBits = offBits + span;
+                out.push_back(std::move(sm));
+                continue;
+            }
+            if (md.tag != kTagInheritance) continue;
+            // Base class subobject -> by-value member named after the base
+            // tag at its DW_AT_data_member_location (0 when absent).
+            const auto bt = md.attrs.find(kAttrType);
+            if (bt == md.attrs.end() || bt->second.kind != AttrKind::Ref)
+                continue;
+            const uint32_t bref = static_cast<uint32_t>(bt->second.u);
+            std::unordered_set<uint32_t> bvis;
+            const Die* bd = peelQualifiers(cu, bref, 0, bvis);
+            TypeId btype = kInvalidTypeId;
+            std::string bname;
+            if (bd && isAggregateTag(bd->tag)) {
+                btype = isNamedAggregate(*bd) ? shellFor(*bd)
+                                              : typeOf(bref, depth + 1,
+                                                       visiting);
+                bname = aggregateName(cu, *bd);
+            }
+            if (!tf.valid(btype)) continue;
+            if (bname.empty()) bname = "__base";
+            uint64_t offBits = 0;
+            const auto bloc = md.attrs.find(kAttrDataMemberLocation);
+            if (bloc != md.attrs.end() && bloc->second.kind == AttrKind::U64 &&
+                bloc->second.u <= (uint64_t{1} << 20))
+                offBits = bloc->second.u * 8;
+            StructMember sm;
+            sm.name = std::move(bname);
+            sm.type = btype;
+            sm.offsetBits = offBits;
+            const uint64_t span =
+                static_cast<uint64_t>(tf.sizeOf(btype, ptrBits)) * 8;
+            if (offBits + span > endBits) endBits = offBits + span;
+            out.push_back(std::move(sm));
+        }
+    }
+};
+
+// Builds DwarfInfo::types for one CU's aggregate DIEs. Called from
+// parseDwarfSections while `cu` is alive; aggregates referenced but defined
+// in a later CU still resolve through the shared byName map.
+void buildCuTypes(DwarfInfo& info, const CuContext& cu) {
+    DwarfTypeCtx ctx{cu, info.types.tf, info.types.byName, {},
+                     cu.addrSize * 8};
+    // Pass 1: forward shells for every named aggregate DIE.
+    for (const auto& d : cu.dies)
+        if (ctx.isNamedAggregate(d)) ctx.shellFor(d);
+    if (ctx.die2id.empty()) return;
+    // Pass 2: complete definition DIEs. Declaration-only DIEs
+    // (`struct S;`) carry neither byte_size nor member children and stay
+    // forward-declared.
+    for (const auto& d : cu.dies) {
+        if (!ctx.isNamedAggregate(d)) continue;
+        const auto bsIt = d.attrs.find(kAttrByteSize);
+        const bool hasSize = bsIt != d.attrs.end() &&
+                             bsIt->second.kind == AttrKind::U64;
+        bool hasMembers = false;
+        const auto cit = cu.children.find(d.offset);
+        if (cit != cu.children.end()) {
+            for (uint32_t ci : cit->second) {
+                const uint64_t t = cu.dies[ci].tag;
+                if (t == kTagMember || t == kTagInheritance) {
+                    hasMembers = true;
+                    break;
+                }
+            }
+        }
+        if (!hasSize && !hasMembers) continue;
+        const auto dit = ctx.die2id.find(d.offset);
+        if (dit == ctx.die2id.end()) continue;
+        const TypeId id = dit->second;
+        std::vector<StructMember> mem;
+        uint64_t endBits = 0;
+        std::unordered_set<uint32_t> visiting;
+        ctx.collectMembers(d, mem, endBits, 0, visiting);
+        // Honor DW_AT_byte_size: a trailing `_pad` bitfield member covers
+        // alignment/tail padding the member list doesn't reach, so
+        // sizeOf() reports the declared size.
+        if (hasSize && bsIt->second.u > 0 &&
+            bsIt->second.u <= (uint64_t{1} << 20) &&
+            bsIt->second.u * 8 > endBits &&
+            bsIt->second.u * 8 - endBits <= (uint64_t{1} << 23)) {
+            StructMember pad;
+            pad.name = "_pad";
+            pad.type = ctx.tf.getInt(8, true);
+            pad.offsetBits = endBits;
+            pad.bitWidth =
+                static_cast<uint32_t>(bsIt->second.u * 8 - endBits);
+            mem.push_back(std::move(pad));
+        }
+        const TypeId done = d.tag == kTagUnionType
+                                ? ctx.tf.completeUnion(id, std::move(mem))
+                                : ctx.tf.completeStruct(id, std::move(mem));
+        if (ctx.tf.valid(done)) {
+            // completeStruct may return a different canonical id when an
+            // identical complete type already exists.
+            const std::string nm = aggregateName(cu, d);
+            if (!nm.empty()) ctx.byName[nm] = done;
+            ctx.die2id[d.offset] = done;
+        }
+        // kInvalidTypeId (e.g. a crafted by-value containment cycle): the
+        // shell stays forward-declared — a usable, if incomplete, type.
+    }
 }
 
 // ---- location expressions & .debug_loclists --------------------------------
@@ -2430,10 +2826,12 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
         }
 
         // Named aggregate DIEs: class/struct/union metadata — byte size,
-        // base classes (DW_TAG_inheritance -> resolved type name), and
-        // member-function declaration names. Feeds future TypeFactory /
-        // struct-recovery consumers; per-parameter member layouts already
-        // flow through DwarfParam::structMembers.
+        // base classes (DW_TAG_inheritance -> resolved type name +
+        // subobject offset), data members, member-function declaration
+        // names, and the `_vptr$*` vtable slot. Feeds DwarfTypes (the
+        // TypeFactory lattice built below) and future struct-recovery
+        // consumers; per-parameter member layouts already flow through
+        // DwarfParam::structMembers.
         for (const auto& d : cu.dies) {
             if (d.tag != kTagClassType && d.tag != kTagStructureType &&
                 d.tag != kTagUnionType)
@@ -2467,8 +2865,23 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                                  bd->tag == kTagStructureType ||
                                  bd->tag == kTagUnionType)) {
                                 const std::string bn = aggregateName(cu, *bd);
-                                if (!bn.empty())
+                                if (!bn.empty()) {
                                     ci.baseClasses.push_back(bn);
+                                    // Base-subobject offset; -1 marks
+                                    // "not stated" (primary base at 0 is
+                                    // the documented approximation).
+                                    const auto bloc = cd2.attrs.find(
+                                        kAttrDataMemberLocation);
+                                    ci.baseOffsets.push_back(
+                                        bloc != cd2.attrs.end() &&
+                                                bloc->second.kind ==
+                                                    AttrKind::U64 &&
+                                                bloc->second.u <=
+                                                    (uint64_t{1} << 20)
+                                            ? static_cast<int64_t>(
+                                                  bloc->second.u)
+                                            : -1);
+                                }
                             }
                         }
                     } else if (cd2.tag == kTagSubprogram &&
@@ -2483,8 +2896,22 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                     }
                 }
             }
+            // Data members via the shared aggregate walk (same recovery
+            // depth as DwarfParam::structMembers), then pick out the
+            // compiler-emitted vtable pointer slot.
+            collectAggregateMembers(cu, d, ci.members);
+            for (const auto& m : ci.members) {
+                if (m.name.rfind("_vptr$", 0) == 0) {
+                    ci.vtableMember = m.name;
+                    break;
+                }
+            }
             info.classes.push_back(std::move(ci));
         }
+
+        // TypeFactory lattice over this CU's aggregate DIEs (must run
+        // while `cu` is alive — DIE offsets are CU-relative).
+        buildCuTypes(info, cu);
 
         // Accumulate this CU's line rows into the flat cross-CU table
         // (sorted once after the unit loop).
