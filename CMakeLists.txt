@@ -1798,3 +1798,68 @@ if(Python3_Interpreter_FOUND)
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_collab.py
             --re-collab $<TARGET_FILE:re-collab>)
 endif()
+
+# ===========================================================================
+# DWARF5 .debug_names function-naming e2e: a stripped fixture ELF gains
+# .debug_info/.debug_abbrev/.debug_str/.debug_names sections (synthesized by
+# tests/make_names_elf.py) naming one discovered function; the pipeline's
+# fallback-only rename must turn sub_1038 into "dwmain". Self-contained EOF
+# block appended to minimize merge friction.
+# ===========================================================================
+if(Python3_Interpreter_FOUND)
+    set(DC_NAMES_STRIPPED "${CMAKE_CURRENT_BINARY_DIR}/names_stripped.elf")
+    set(DC_NAMES_ELF "${CMAKE_CURRENT_BINARY_DIR}/names_dwmain.elf")
+
+    add_test(NAME make_names_stripped
+        COMMAND ${Python3_EXECUTABLE}
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/make_stripped.py"
+            "${DC_FIXTURE}" "${DC_NAMES_STRIPPED}")
+    set_tests_properties(make_names_stripped PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        FIXTURES_SETUP names_stripped_elf)
+
+    # main() @ 0x1038 in the fixture; the synthesized DWARF CU describes a
+    # subprogram DIE there named "dwmain".
+    add_test(NAME make_names_elf
+        COMMAND ${Python3_EXECUTABLE}
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/make_names_elf.py"
+            "${DC_NAMES_STRIPPED}" "${DC_NAMES_ELF}" 0x1038 dwmain 0x20)
+    set_tests_properties(make_names_elf PROPERTIES
+        FIXTURES_REQUIRED names_stripped_elf
+        FIXTURES_SETUP names_elf)
+
+    # The index resolves the name for the synthesized fallback: --list
+    # shows dwmain at 0x1038 where the stripped control shows sub_1038.
+    add_test(NAME names_list
+        COMMAND ${Python3_EXECUTABLE} -c [=[
+import subprocess, sys
+decomp, elf = sys.argv[1:3]
+r = subprocess.run([decomp, '--list', elf], capture_output=True, text=True)
+assert r.returncode == 0, r.stderr
+rows = {l.split()[2]: l.split()[0] for l in r.stdout.splitlines()}
+assert rows.get('dwmain') == '0x00001038', r.stdout
+assert 'sub_1038' not in rows, r.stdout
+print('debug_names: --list names sub_1038 -> dwmain')
+]=] "$<TARGET_FILE:riscv-decomp>" "${DC_NAMES_ELF}")
+    set_tests_properties(names_list PROPERTIES
+        FIXTURES_REQUIRED names_elf)
+
+    # --func resolves the DWARF name end-to-end; the stripped control
+    # (same ELF minus the debug sections) keeps the sub_<hex> fallback.
+    add_test(NAME names_func
+        COMMAND ${Python3_EXECUTABLE} -c [=[
+import subprocess, sys
+decomp, elf, stripped = sys.argv[1:4]
+def out(*args):
+    r = subprocess.run([decomp, *args], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+body = out('--func', 'dwmain', elf)
+assert 'dwmain @ 0x1038' in body, body
+ctl = out('--list', stripped)
+assert any(l.split()[2] == 'sub_1038' for l in ctl.splitlines()), ctl
+print('debug_names: --func dwmain ok; control stays sub_1038')
+]=] "$<TARGET_FILE:riscv-decomp>" "${DC_NAMES_ELF}" "${DC_NAMES_STRIPPED}")
+    set_tests_properties(names_func PROPERTIES
+        FIXTURES_REQUIRED "names_elf;names_stripped_elf")
+endif()

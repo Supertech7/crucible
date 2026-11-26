@@ -330,6 +330,11 @@ struct CuContext {
     uint64_t loclistsBase = 0;
     uint64_t rnglistsBase = 0;
     int version = 0;  // CU DWARF version — selects .debug_loclists vs .debug_loc
+    // Absolute .debug_info offset of this CU's header (unitStart). DIE
+    // offsets (Die::offset) are relative to it, so
+    // infoOffset + dieOffset is the section-absolute DIE offset that
+    // .debug_names DW_IDX_die_offset values resolve to.
+    uint64_t infoOffset = 0;
 };
 
 std::string strAt(std::span<const uint8_t> sec, uint32_t off) {
@@ -2662,6 +2667,7 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
         cu.addrSize = addrSize;
         cu.offsetSize = 4;  // dwarf32 only
         cu.version = version;
+        cu.infoOffset = static_cast<uint64_t>(unitStart);
 
         AbbrevTable abbrevs;
         if (!parseAbbrevTable(abbrevSec, abbrevOff, abbrevs)) {
@@ -3019,6 +3025,10 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                     });
                 f.lines.assign(rowLo, rowHi);
             }
+            // Tie the DIE's section-absolute .debug_info offset to this
+            // function's entry address so .debug_names hits can be
+            // resolved back to it (DwarfInfo::funcNames).
+            info.funcDieAddrs.try_emplace(cu.infoOffset + d.offset, f.lowPc);
             info.funcs[f.lowPc] = std::move(f);
         }
 
@@ -3280,6 +3290,29 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
     // The name index is independent of the CU walk — decode it last so
     // a malformed index can never disturb the DIE harvest above.
     if (!namesSec.empty()) parseDebugNames(namesSec, strSec, info);
+    // Resolve index hits back to harvested subprograms: each name-table
+    // spelling that lands on a funcDieAddrs DIE contributes a candidate
+    // name for that function's entry address. Declaration/abstract DIEs
+    // and non-subprogram tags simply miss the map; hits whose DIE was
+    // skipped by the harvest (no low_pc, inlined call-site copies)
+    // likewise produce no name — the advisory index can only fill gaps.
+    if (!info.nameIndex.empty() && !info.funcDieAddrs.empty()) {
+        for (const auto& [name, hits] : info.nameIndex) {
+            for (const DwarfNameHit& h : hits) {
+                const uint64_t dieKey = h.dieOffsetAbsolute
+                                            ? h.dieOffset
+                                            : h.cuOffset + h.dieOffset;
+                const auto it = info.funcDieAddrs.find(dieKey);
+                if (it == info.funcDieAddrs.end()) continue;
+                auto& cands = info.funcNames[it->second];
+                if (std::find(cands.begin(), cands.end(), name) ==
+                    cands.end())
+                    cands.push_back(name);
+            }
+        }
+        for (auto& [addr, cands] : info.funcNames)
+            std::sort(cands.begin(), cands.end());
+    }
     return info;
 }
 

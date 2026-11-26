@@ -2556,6 +2556,50 @@ void testDebugNamesMultiUnit() {
     checkNamesHit(di.lookupName("two")[0], 0x20, 0x22);
 }
 
+// .debug_names -> funcNames: index hits resolve through the harvested
+// subprogram DIE offsets to entry addresses. The makeInfo fixture's
+// subprogram DIE (abbrev code 2, "greet") sits at .debug_info offset
+// 0x1f in a v4 CU at offset 0; its low_pc is 0x2000. Spellings that hit
+// non-subprogram DIEs or unknown offsets produce no funcNames entry.
+void testDebugNamesFuncNames() {
+    using namespace dc;
+    NamesPool pool;
+    std::vector<NamesName> names;
+    names.push_back({"greet", {{1, {0, 0x1f}}}});        // index spelling
+    names.push_back({"_Z5greetv", {{1, {0, 0x1f}}}});    // linkage spelling
+    names.push_back({"typename", {{1, {0, 0x18}}}});    // base_type DIE
+    names.push_back({"cu_die", {{1, {0, 0x0b}}}});       // compile_unit DIE
+    names.push_back({"ghostfn", {{1, {0, 0x999}}}});     // no such DIE
+    for (const auto& n : names) pool.add(n.str);
+    const auto sec = makeDebugNames(pool, names, 5, {0});
+    const Strs ss;
+    const auto abbrev = makeAbbrev(0x17);
+    const auto info = makeInfo(4, 4, 0x17, ss, 0);
+    const DwarfInfo di = parseDwarfSections(info, abbrev, pool.sec, {},
+                                            {}, {}, {}, {}, {}, {}, sec);
+    CHECK(di.ok);
+    CHECK(di.hasDebugNames);
+    CHECK(di.funcs.count(0x2000));
+    const auto it = di.funcNames.find(0x2000);
+    CHECK(it != di.funcNames.end());
+    if (it != di.funcNames.end()) {
+        // Sorted spellings; both index forms of the same DIE appear.
+        CHECK(it->second.size() == 2);
+        CHECK(it->second[0] == "_Z5greetv");
+        CHECK(it->second[1] == "greet");
+    }
+    // Non-subprogram DIE hits and unresolvable offsets yield nothing.
+    CHECK(di.funcNames.size() == 1);
+
+    // Same fixture without the index: funcDieAddrs is populated by the
+    // DIE walk but funcNames stays empty (advisory index absent).
+    const DwarfInfo plain = parseDwarfSections(info, abbrev, pool.sec, {},
+                                               {}, {}, {}, {}, {}, {});
+    CHECK(plain.ok);
+    CHECK(!plain.funcDieAddrs.empty());
+    CHECK(plain.funcNames.empty());
+}
+
 // Malformed/truncated .debug_names inputs: never crash, partial results
 // where possible.
 void testDebugNamesMalformed() {
@@ -2682,6 +2726,7 @@ int main() {
     testDebugNames();
     testDebugNamesImplicitCu();
     testDebugNamesMultiUnit();
+    testDebugNamesFuncNames();
     testDebugNamesMalformed();
     if (failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", failures);

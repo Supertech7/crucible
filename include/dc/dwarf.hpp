@@ -248,12 +248,24 @@ struct DwarfInfo {
     // linkage spelling. Empty when no .debug_names section was supplied
     // or it failed to parse; `hasDebugNames` reports presence either way.
     //
-    // This index is currently consumed only through lookupName /
-    // lookupLinkageName: the DIE harvest above is a full .debug_info scan,
-    // so there is no internal lookup path it can shortcut yet — it is
-    // exposed for consumers (and future work) that want name -> DIE
-    // resolution without re-walking every compile unit.
+    // Consumers: lookupName / lookupLinkageName answer name -> DIE
+    // queries, while funcNames below is the DIE/entry-address -> name
+    // product the pipeline's function-naming pass consumes.
     std::unordered_map<std::string, std::vector<DwarfNameHit>> nameIndex;
+    // Absolute .debug_info offset of every harvested subprogram DIE ->
+    // its low_pc. Internal bookkeeping that lets .debug_names hits
+    // (cuOffset + dieOffset, or a section-absolute dieOffset) be tied
+    // back to the function they name; populated during the DIE walk,
+    // independent of whether a .debug_names section was supplied.
+    std::unordered_map<uint64_t, Addr> funcDieAddrs;
+    // Function entry address -> candidate name spellings recovered by
+    // resolving nameIndex hits through funcDieAddrs. Built once after
+    // the index decode; each address's spellings are sorted for
+    // determinism (index and linkage forms of the same entity both
+    // appear — spelling selection is the consumer's job). Empty when no
+    // .debug_names section was supplied, it failed to parse, or no
+    // index entry resolved to a harvested subprogram DIE.
+    std::unordered_map<Addr, std::vector<std::string>> funcNames;
     bool ok = false;  // at least one compile unit parsed
 
     // Last .debug_line row at or before `addr` (rows are address-sorted);

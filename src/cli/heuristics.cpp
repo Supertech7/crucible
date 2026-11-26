@@ -957,33 +957,28 @@ void printSigMatches(const std::string& path, const dc::SigCorpus& corpus,
     std::cerr << formatSigMatchReport(path, corpus, matches, arch);
 }
 
-size_t applySigFunctionNames(const dc::SigCorpus& corpus,
-                             const std::vector<dc::SigMatch>& matches,
-                             const std::vector<const dc::ElfSymbol*>& functions,
-                             std::vector<dc::ElfSymbol>& discovered,
-                             dc::ElfFile* elf) {
-    if (matches.empty()) return 0;
-    // addr -> corpus name; matches arrive score-sorted so the first entry
-    // per address is the best one.
-    std::unordered_map<Addr, std::string> wanted;
-    for (const dc::SigMatch& m : matches) {
-        if (m.sigIndex >= corpus.sigs.size()) continue;
-        const std::string& name = corpus.sigs[m.sigIndex].name;
-        if (name.empty()) continue;
-        // Same rule --rename/applyPdbFunctionNames enforce: a corpus name
-        // in the generated namespace (sub_*/str_*/tmp_*/...) is skipped.
-        if (isGeneratedSymbolName(name) ||
-            isGeneratedSymbolName(sanitizeName(name))) {
-            continue;
-        }
-        wanted.emplace(m.addr, name);
-    }
+namespace {
+
+// Shared tail of the synthesized-fallback rename passes (--sig corpus
+// names, DWARF .debug_names spellings): `wanted` maps a function entry
+// address to its new name. Only fallback spellings ("entry",
+// "sub_<hex>", "sub_<dec>") are upgraded — every explicit naming
+// channel wins. Names already present on any candidate stay taken, and
+// two addresses wanting the same name dedupe first-come. The mutable
+// local `discovered` copy is patched first (it backs the `functions`
+// pointers for stripped inputs on both paths), then the ELF tables
+// (symbols_/objects_/discovered_) when present so functionAt()/callers
+// agree, mirroring applyHeuristicNames. Returns renames applied.
+size_t renameFallbackFunctions(
+    const std::unordered_map<Addr, std::string>& wanted,
+    const std::vector<const dc::ElfSymbol*>& functions,
+    std::vector<dc::ElfSymbol>& discovered, dc::ElfFile* elf) {
     if (wanted.empty()) return 0;
 
-    // Names already present on any candidate stay taken — a corpus name
-    // that collides with a live symbol is skipped rather than emitted
-    // twice. `used` additionally dedupes two addresses matching the
-    // same signature (first/highest-score wins).
+    // Names already present on any candidate stay taken — a generated
+    // name that collides with a live symbol is skipped rather than
+    // emitted twice. `used` additionally dedupes two addresses wanting
+    // the same name (first wins).
     std::unordered_set<std::string> taken;
     const auto addTaken = [&](const std::string& n) {
         taken.insert(n);
@@ -1006,10 +1001,6 @@ size_t applySigFunctionNames(const dc::SigCorpus& corpus,
             taken.count(san)) {
             continue;
         }
-        // Patch the mutable local `discovered` copy first — it backs the
-        // `functions` pointers for stripped inputs on both paths — then
-        // the ELF tables (symbols_/objects_/discovered_) when present so
-        // functionAt()/callers agree, mirroring applyHeuristicNames.
         bool applied = false;
         for (auto& d : discovered) {
             if (d.value == sym->value) {
@@ -1024,6 +1015,73 @@ size_t applySigFunctionNames(const dc::SigCorpus& corpus,
         ++renamed;
     }
     return renamed;
+}
+
+// Chooses the emitted spelling for a .debug_names-named function:
+// producers index both the linkage (mangled) and index (demangled/
+// source) spellings of an entity, so `cands` (sorted) is scanned for
+// the most source-like one — a candidate that survives sanitizeName
+// unchanged and carries no Itanium/Rust mangling prefix ("_Z"/"_R").
+// When none qualifies, the sanitized form of the first usable candidate
+// is the fallback; "" means every candidate landed in the generated
+// namespace.
+std::string pickDwarfFuncName(const std::vector<std::string>& cands) {
+    std::string fallback;
+    for (const std::string& c : cands) {
+        const std::string san = sanitizeName(c);
+        if (san.empty() || isGeneratedSymbolName(c) ||
+            isGeneratedSymbolName(san))
+            continue;
+        if (fallback.empty()) fallback = san;
+        if (san == c && c.rfind("_Z", 0) != 0 && c.rfind("_R", 0) != 0)
+            return c;
+    }
+    return fallback;
+}
+
+}  // namespace
+
+size_t applySigFunctionNames(const dc::SigCorpus& corpus,
+                             const std::vector<dc::SigMatch>& matches,
+                             const std::vector<const dc::ElfSymbol*>& functions,
+                             std::vector<dc::ElfSymbol>& discovered,
+                             dc::ElfFile* elf) {
+    if (matches.empty()) return 0;
+    // addr -> corpus name; matches arrive score-sorted so the first entry
+    // per address is the best one.
+    std::unordered_map<Addr, std::string> wanted;
+    for (const dc::SigMatch& m : matches) {
+        if (m.sigIndex >= corpus.sigs.size()) continue;
+        const std::string& name = corpus.sigs[m.sigIndex].name;
+        if (name.empty()) continue;
+        // Same rule --rename/applyPdbFunctionNames enforce: a corpus name
+        // in the generated namespace (sub_*/str_*/tmp_*/...) is skipped.
+        if (isGeneratedSymbolName(name) ||
+            isGeneratedSymbolName(sanitizeName(name))) {
+            continue;
+        }
+        wanted.emplace(m.addr, name);
+    }
+    return renameFallbackFunctions(wanted, functions, discovered, elf);
+}
+
+// DWARF5 .debug_names -> synthesized-fallback function names. The
+// accelerator index is resolved to entry addresses inside dwarf.cpp
+// (DwarfInfo::funcNames); this pass only picks a spelling per address
+// and applies the shared fallback-only rename. Explicit names — symbol
+// table, --load project names, --rename, --db-* analyst renames —
+// always win because they are never fallback spellings.
+size_t applyDwarfFunctionNames(const dc::DwarfInfo& dwarf,
+                               const std::vector<const dc::ElfSymbol*>& functions,
+                               std::vector<dc::ElfSymbol>& discovered,
+                               dc::ElfFile* elf) {
+    if (dwarf.funcNames.empty()) return 0;
+    std::unordered_map<Addr, std::string> wanted;
+    for (const auto& [addr, cands] : dwarf.funcNames) {
+        const std::string name = pickDwarfFuncName(cands);
+        if (!name.empty()) wanted.emplace(addr, name);
+    }
+    return renameFallbackFunctions(wanted, functions, discovered, elf);
 }
 
 }  // namespace clidetail

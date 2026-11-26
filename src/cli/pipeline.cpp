@@ -239,6 +239,23 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx) {
         if (hit.external) externalRenames.emplace_back(oldName, newName);
     }
 
+    // DWARF5 .debug_names -> synthesized-fallback function names. The
+    // accelerator index resolves name spellings to harvested subprogram
+    // DIEs (DwarfInfo::funcNames); only sub_*/entry fallbacks are
+    // renamed, so symbols, --load project names, and --rename always
+    // win — the same precedence --sig and the heuristic passes follow,
+    // and it runs before them so real debug names beat corpus/sys_*
+    // guesses. The section probe keeps non-DWARF5 images free of the
+    // parse; the DwarfInfo is cached on the context so runPipeline's
+    // emission merge reuses it instead of re-walking .debug_info.
+    // Absent/malformed index: funcNames stays empty and nothing changes.
+    if (elf->sectionBytes(".debug_names") ||
+        elf->sectionBytes(".debug_names.dwo")) {
+        if (!ctx.dwarfInfo) ctx.dwarfInfo = dc::parseDwarf(*elf);
+        applyDwarfFunctionNames(*ctx.dwarfInfo, functions, discovered,
+                                &*elf);
+    }
+
     // --sig FILE: signature-corpus matching (dc/sig.hpp). Runs after
     // symbols/--load/--rename but BEFORE the heuristic naming passes so
     // corpus names beat sys_*/main guesses while every explicit naming
@@ -1216,7 +1233,11 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         sourceLocs = project->sourceLocs;
         lineMarks = project->lineMarks;
     } else {
-        dc::DwarfInfo dwarf = dc::parseDwarf(*elf);
+        // Reuse the DwarfInfo buildContext parsed for .debug_names naming
+        // when present; parse now otherwise. metaDone runs once per
+        // context, so moving `types` out below is safe.
+        if (!ctx.dwarfInfo) ctx.dwarfInfo = dc::parseDwarf(*elf);
+        dc::DwarfInfo& dwarf = *ctx.dwarfInfo;
         emitTypes = std::move(dwarf.types);
         haveEmitTypes = true;
         // Generated variable-namespace names a DWARF identifier must not

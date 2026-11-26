@@ -510,6 +510,12 @@ struct PipelineContext {
     std::optional<dc::SigCorpus> sigCorpus;
     std::vector<dc::SigMatch> sigMatches;
 
+    // DWARF parse shared between buildContext's .debug_names naming pass
+    // and runPipeline's emission-metadata merge (populated lazily: only
+    // when a .debug_names section exists, or on the first emit-path
+    // call). metaDone moves `types` out of it — nothing reads it after.
+    std::optional<dc::DwarfInfo> dwarfInfo;
+
     // Per-function build cache (the buildOne lambda in runPipeline): the
     // buildFunction -> recoverFrame pipeline output plus the per-function
     // imms and pre-fold object-access side tables, keyed by symbol identity
@@ -663,6 +669,18 @@ size_t applySigFunctionNames(const dc::SigCorpus& corpus,
                              const std::vector<const dc::ElfSymbol*>& functions,
                              std::vector<dc::ElfSymbol>& discovered,
                              dc::ElfFile* elf);
+
+// DWARF5 .debug_names -> synthesized-fallback function names
+// (heuristics.cpp). `dwarf` is the parseDwarf result for the loaded ELF;
+// DwarfInfo::funcNames already maps entry addresses to candidate name
+// spellings. Only "entry"/"sub_<hex>"/"sub_<dec>" fallbacks are
+// upgraded — symbols, --load project names, and --rename always win.
+// No-op when the index is absent or resolves nothing. Returns the
+// number of renames applied.
+size_t applyDwarfFunctionNames(const dc::DwarfInfo& dwarf,
+                               const std::vector<const dc::ElfSymbol*>& functions,
+                               std::vector<dc::ElfSymbol>& discovered,
+                               dc::ElfFile* elf);
 
 // ProgramView decorator exposing a CLI-local discovered-symbol list
 // through discoveredSymbols() — ImageProgramView's is always empty, so
