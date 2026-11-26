@@ -1245,6 +1245,28 @@ bool Emulator::rewindTo(Addr pc) {
     return false;
 }
 
+void Emulator::importTrace(std::deque<TraceRecord> records, TraceMode mode,
+                           uint64_t capacity, const Sim& baseState) {
+    trace_ = std::move(records);
+    // Enforce the ring bound the same way recordStep does.
+    while (capacity != 0 && trace_.size() > capacity) trace_.pop_front();
+    traceMode_ = mode;
+    traceCap_ = capacity;
+    traceOn_ = capacity != 0;
+    traceBase_ = baseState;
+    traceStartStep_ = baseState.steps;
+    pendingWrites_.clear();
+    // csrNow_ must match the live machine's CSR file so the next
+    // recordStep's COW comparison starts from the right image: prefer
+    // the newest record's image (the trace end state) when present.
+    if (!trace_.empty() && trace_.back().csr)
+        csrNow_ = trace_.back().csr;
+    else {
+        csrNow_ = std::make_shared<TraceCsrImage>();
+        std::memcpy(csrNow_->v.data(), sim_.csr, sizeof(sim_.csr));
+    }
+}
+
 int Emulator::stepOver(uint64_t stepBudget) {
     const Addr callPc = sim_.pc;
     const int rc = step(stepBudget);

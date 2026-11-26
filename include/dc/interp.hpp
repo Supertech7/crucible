@@ -289,6 +289,23 @@ public:
     // PcOnly, or the ring has wrapped past the needed history.
     bool rewindTo(Addr pc);
 
+    // Trace import (used by dc::replayTrace / .retrace files): installs
+    // a previously recorded trace ring so rewind()/stepBack()/rewindTo()
+    // operate on the loaded history. `baseState` must be the Sim
+    // snapshot captured when the trace started (see traceBaseState());
+    // it becomes the rewind-to-base target, so pass the real base when
+    // known — a default Sim makes base rewind restore zeros. The
+    // emulator's LIVE state is not modified: memory must already
+    // reflect the trace's final state (re-run the program) for
+    // rewind()'s write-undo to be correct. Importing while a trace is
+    // active replaces it; capacity 0 disables recording but keeps the
+    // ring queryable.
+    void importTrace(std::deque<TraceRecord> records, TraceMode mode,
+                     uint64_t capacity, const Sim& baseState);
+    // Sim snapshot captured by startTrace — the state rewind-to-base
+    // restores. Meaningful only while/after a trace was started.
+    const Sim& traceBaseState() const { return traceBase_; }
+
     // Machine state accessors for debugger views.
     Addr pc() const { return sim_.pc; }
     uint64_t steps() const { return sim_.steps; }

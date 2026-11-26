@@ -1666,6 +1666,26 @@ if(Python3_Interpreter_FOUND)
 endif()
 
 # ===========================================================================
+# .retrace trace-file serialization (Phase 5 time-travel trace store,
+# compact-binary slice): saveTrace/loadTrace/replayTrace over
+# Emulator::startTrace TraceRecord rings + Sim base snapshot, FNV-1a
+# integrity, fuzz-hardened parser. Self-contained EOF block; src/retrace.cpp
+# joins libdc here. TODO(parent): --trace FILE / --replay FILE CLI flags.
+# ===========================================================================
+target_sources(dc PRIVATE src/retrace.cpp)
+
+add_executable(dc_retrace_tests tests/retrace_tests.cpp)
+target_link_libraries(dc_retrace_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_retrace_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_retrace_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_retrace_tests>")
+endif()
+add_test(NAME dc_retrace_tests COMMAND dc_retrace_tests)
+
+# ===========================================================================
 # Phase 7 collaboration foundation: per-item op-log sync engine
 # (include/dc/collab.hpp + src/collab.cpp). Transport-agnostic
 # Operation/OpLog/SyncEngine with deterministic LWW conflict resolution
