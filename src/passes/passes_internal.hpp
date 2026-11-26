@@ -488,6 +488,15 @@ ExprPtr ruleRemSelf(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
 // `SignExt(x,b)`. Mixed sign/zero pairs and narrowing outers rejected.
 ExprPtr ruleExtCollapse(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
 
+// Bit-slice algebra over the IR v2 node kinds (Extract/Concat/ZeroExt/
+// SignExt); see the rule bodies in src/passes/arith.cpp for the exact
+// window/purity conditions each enforces.
+ExprPtr ruleSliceIdentity(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
+ExprPtr ruleExtMixed(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
+ExprPtr ruleExtractCompose(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
+ExprPtr ruleExtractExt(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
+ExprPtr ruleConcatExtract(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
+
 // Applies `pool` to every ExprPtr field of every statement and terminator
 // in `fn` (Assign.value, Store.addr/value, Call.callee/args; term.cond,
 // targetExpr, retVal, switchIndex, tailArgs). Expression positions only —

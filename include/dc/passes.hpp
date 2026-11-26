@@ -297,6 +297,17 @@ void foldConstCalls(std::vector<Function>& fns,
 //                 mixed pairs and narrowing outers rejected. No RV32
 //                 producer builds these nodes yet, so this cannot alter
 //                 current fixture output.
+//  NEW:       bit-slice algebra over the IR v2 kinds   [prio 55-59]
+//             slice_identity: ext/extract to the operand's own width
+//                 is the operand; ext_mixed:
+//                 SignExt(ZeroExt(x,a),b) -> ZeroExt(x,b) when the inner
+//                 top bit is provably 0 (x->bits < a); extract_compose:
+//                 Extract(Extract(x)) window composition; extract_ext:
+//                 Extract of an extension reads the unextended operand
+//                 (or 0 for a ZeroExt high window); concat_extract:
+//                 adjacent Extract halves of one source merge (pure x).
+//                 Like ext_collapse, no RV32 producer builds these node
+//                 kinds, so the family cannot alter fixture output.
 //  PENDING:   general arithmetic/boolean algebra beyond makeBin's
 //             construction-time canonicalization (De Morgan,
 //             reassociation), magic-inverse div/mod-by-constant
@@ -305,8 +316,8 @@ void foldConstCalls(std::vector<Function>& fns,
 //             dead-flag collapse (Flag nodes are not produced by the
 //             RV32 lifter yet, and "never consumed" is a use-count
 //             property a pure Expr->Expr rule cannot see),
-//             mixed/narrowing extension pairs and Extract/Concat
-//             algebra (no RV32 producers yet),
+//             narrowing extension pairs, non-adjacent Concat merges,
+//             and Intrinsic/Flag algebra (no RV32 producers yet),
 //             string/memory intrinsic recovery, and 64-bit split-pair
 //             recovery (separate slices). Condition simplification
 //             (x == 0 -> !x style) stays emitter-side: it changes

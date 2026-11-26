@@ -128,13 +128,18 @@ void testFuelBoundsRewrites() {
 
 void testDefaultPoolRules() {
     const RulePool& pool = dc::defaultRulePool();
-    CHECK(pool.rules().size() == 6);
+    CHECK(pool.rules().size() == 11);
     CHECK(pool.rules()[0].name == "mul_shift_add");
     CHECK(pool.rules()[1].name == "sub_divrem_pow2");
     CHECK(pool.rules()[2].name == "sar_div_pow2");
     CHECK(pool.rules()[3].name == "bool_factor");
     CHECK(pool.rules()[4].name == "rem_self");
     CHECK(pool.rules()[5].name == "ext_collapse");
+    CHECK(pool.rules()[6].name == "slice_identity");
+    CHECK(pool.rules()[7].name == "ext_mixed");
+    CHECK(pool.rules()[8].name == "extract_compose");
+    CHECK(pool.rules()[9].name == "extract_ext");
+    CHECK(pool.rules()[10].name == "concat_extract");
 }
 
 void testMulShiftAdd() {
@@ -346,10 +351,16 @@ void testExtCollapse() {
     ExprPtr e4 = Expr::makeZeroExt(Expr::makeZeroExt(byte, 64), 32);
     CHECK(dc::defaultRulePool().rewrite(e4, arch).get() == e4.get());
 
-    // Negative: mixed sign/zero pairs are not redundant — SignExt of a
-    // zero-extended value reads the inner top bit as data.
+    // Mixed pair, provable-zero sign bit: SignExt of a zero-extended
+    // value whose source is narrower than the inner target has a 0 top
+    // bit, so ext_mixed (prio 56) folds it to ZeroExt(byte,32).
     ExprPtr e5 = Expr::makeSignExt(Expr::makeZeroExt(byte, 16), 32);
-    CHECK(dc::defaultRulePool().rewrite(e5, arch).get() == e5.get());
+    ExprPtr out5 = dc::defaultRulePool().rewrite(e5, arch);
+    CHECK(out5->kind == Expr::Kind::ZeroExt);
+    CHECK(out5->bits == 32);
+    CHECK(dc::sameExpr(out5->lhs, byte));
+    // Mixed pair, sign bit is data: ZeroExt(SignExt(...)) stays folded
+    // only by nothing — ext_mixed handles the other direction only.
     ExprPtr e6 = Expr::makeZeroExt(Expr::makeSignExt(byte, 16), 32);
     CHECK(dc::defaultRulePool().rewrite(e6, arch).get() == e6.get());
 
@@ -361,6 +372,146 @@ void testExtCollapse() {
     // Negative: a single extension has no inner pair to collapse.
     ExprPtr e8 = Expr::makeZeroExt(byte, 32);
     CHECK(dc::defaultRulePool().rewrite(e8, arch).get() == e8.get());
+}
+
+void testSliceIdentity() {
+    const ExprPtr x = reg(26);  // bits = 32
+    // ZeroExt(x,32) / SignExt(x,32) / Extract(x,0,32) -> x.
+    ExprPtr e = Expr::makeZeroExt(x, 32);
+    CHECK(dc::defaultRulePool().rewrite(e, arch).get() == x.get());
+    ExprPtr e2 = Expr::makeSignExt(x, 32);
+    CHECK(dc::defaultRulePool().rewrite(e2, arch).get() == x.get());
+    ExprPtr e3 = Expr::makeExtract(x, 0, 32);
+    CHECK(dc::defaultRulePool().rewrite(e3, arch).get() == x.get());
+
+    // Negative: a real extension (8 -> 32) is not identity.
+    const ExprPtr byte = Expr::makeExtract(x, 0, 8);  // bits = 8
+    ExprPtr e4 = Expr::makeZeroExt(byte, 32);
+    CHECK(dc::defaultRulePool().rewrite(e4, arch).get() == e4.get());
+    // Negative: Extract with a nonzero offset keeps its window.
+    ExprPtr e5 = Expr::makeExtract(x, 4, 32);
+    CHECK(dc::defaultRulePool().rewrite(e5, arch).get() == e5.get());
+}
+
+void testExtMixed() {
+    const ExprPtr x = reg(27);
+    const ExprPtr byte = Expr::makeExtract(x, 0, 8);  // bits = 8
+    // SignExt(ZeroExt(byte,16),32) -> ZeroExt(byte,32): the inner top
+    // bit (15) is provably 0 since byte is only 8 bits wide.
+    ExprPtr e = Expr::makeSignExt(Expr::makeZeroExt(byte, 16), 32);
+    ExprPtr out = dc::defaultRulePool().rewrite(e, arch);
+    CHECK(out->kind == Expr::Kind::ZeroExt);
+    CHECK(out->bits == 32);
+    CHECK(dc::sameExpr(out->lhs, byte));
+    // Idempotent.
+    CHECK(dc::defaultRulePool().rewrite(out, arch).get() == out.get());
+
+    // Negative: unknown operand width (Bin nodes carry bits == 0).
+    ExprPtr wide = Expr::makeBin(BinOp::Add, x, imm(1));
+    CHECK(wide->bits == 0);
+    ExprPtr e2 = Expr::makeSignExt(Expr::makeZeroExt(wide, 16), 32);
+    CHECK(dc::defaultRulePool().rewrite(e2, arch).get() == e2.get());
+
+    // Negative: operand as wide as the inner target — the sign bit is
+    // data, not a provable 0. (Inner target 8 avoids slice_identity,
+    // which would fold ZeroExt(half,16) to half on its own.)
+    const ExprPtr half = Expr::makeExtract(x, 0, 16);  // bits = 16
+    ExprPtr e3 = Expr::makeSignExt(Expr::makeZeroExt(half, 8), 32);
+    CHECK(dc::defaultRulePool().rewrite(e3, arch).get() == e3.get());
+
+    // Negative: the other mixed direction is not a single extension.
+    ExprPtr e4 = Expr::makeZeroExt(Expr::makeSignExt(byte, 16), 32);
+    CHECK(dc::defaultRulePool().rewrite(e4, arch).get() == e4.get());
+}
+
+void testExtractCompose() {
+    const ExprPtr x = reg(28);
+    // Extract(Extract(x,8,16),4,8) -> Extract(x,12,8).
+    const ExprPtr inner = Expr::makeExtract(x, 8, 16);
+    ExprPtr e = Expr::makeExtract(inner, 4, 8);
+    ExprPtr out = dc::defaultRulePool().rewrite(e, arch);
+    CHECK(out->kind == Expr::Kind::Extract);
+    CHECK(out->loBit == 12);
+    CHECK(out->bits == 8);
+    CHECK(dc::sameExpr(out->lhs, x));
+    // Idempotent.
+    CHECK(dc::defaultRulePool().rewrite(out, arch).get() == out.get());
+
+    // Negative: outer window escapes the inner window (4 + 16 > 16? use
+    // lo2 = 12, w2 = 8 -> 20 > 16).
+    ExprPtr e2 = Expr::makeExtract(inner, 12, 8);
+    CHECK(dc::defaultRulePool().rewrite(e2, arch).get() == e2.get());
+
+    // Negative: inner operand is not an Extract.
+    ExprPtr e3 = Expr::makeExtract(Expr::makeZeroExt(x, 32), 0, 8);
+    // (this shape is extract_ext's job, not compose's — compose must not
+    // fire; extract_ext may legitimately rewrite it, so check the pool
+    // result is not a composed Extract-of-Extract)
+    ExprPtr out3 = dc::defaultRulePool().rewrite(e3, arch);
+    CHECK(!(out3->kind == Expr::Kind::Extract &&
+            out3->lhs && out3->lhs->kind == Expr::Kind::Extract));
+}
+
+void testExtractExt() {
+    const ExprPtr x = reg(29);
+    const ExprPtr byte = Expr::makeExtract(x, 0, 8);  // bits = 8
+    // Extract(ZeroExt(byte,32),0,8): window inside byte's width ->
+    // Extract(byte,0,8), which slice_identity then collapses to byte.
+    ExprPtr e = Expr::makeExtract(Expr::makeZeroExt(byte, 32), 0, 8);
+    ExprPtr out = dc::defaultRulePool().rewrite(e, arch);
+    CHECK(dc::sameExpr(out, byte));
+    // Idempotent.
+    CHECK(dc::defaultRulePool().rewrite(out, arch).get() == out.get());
+
+    // Same through SignExt.
+    ExprPtr e2 = Expr::makeExtract(Expr::makeSignExt(byte, 32), 0, 8);
+    ExprPtr out2 = dc::defaultRulePool().rewrite(e2, arch);
+    CHECK(dc::sameExpr(out2, byte));
+
+    // ZeroExt high window reads only zero-filled bits -> 0.
+    ExprPtr e3 = Expr::makeExtract(Expr::makeZeroExt(byte, 32), 16, 8);
+    ExprPtr out3 = dc::defaultRulePool().rewrite(e3, arch);
+    CHECK(out3->kind == Expr::Kind::Imm);
+    CHECK(out3->imm == 0);
+
+    // Negative: a window straddling the width boundary cannot fold.
+    ExprPtr e4 = Expr::makeExtract(Expr::makeZeroExt(byte, 32), 4, 8);
+    CHECK(dc::defaultRulePool().rewrite(e4, arch).get() == e4.get());
+
+    // Negative: SignExt high window holds sign replicas, not zeros.
+    ExprPtr e5 = Expr::makeExtract(Expr::makeSignExt(byte, 32), 16, 8);
+    CHECK(dc::defaultRulePool().rewrite(e5, arch).get() == e5.get());
+}
+
+void testConcatExtract() {
+    const ExprPtr x = reg(30);
+    // Concat(Extract(x,8,8), Extract(x,0,8)) -> Extract(x,0,16).
+    ExprPtr e = Expr::makeConcat(Expr::makeExtract(x, 8, 8),
+                                 Expr::makeExtract(x, 0, 8));
+    ExprPtr out = dc::defaultRulePool().rewrite(e, arch);
+    CHECK(out->kind == Expr::Kind::Extract);
+    CHECK(out->loBit == 0);
+    CHECK(out->bits == 16);
+    CHECK(dc::sameExpr(out->lhs, x));
+    // Idempotent.
+    CHECK(dc::defaultRulePool().rewrite(out, arch).get() == out.get());
+
+    // Negative: non-adjacent windows (gap at bits 8..16).
+    ExprPtr e2 = Expr::makeConcat(Expr::makeExtract(x, 16, 8),
+                                  Expr::makeExtract(x, 0, 8));
+    CHECK(dc::defaultRulePool().rewrite(e2, arch).get() == e2.get());
+
+    // Negative: different sources.
+    ExprPtr e3 = Expr::makeConcat(Expr::makeExtract(x, 8, 8),
+                                  Expr::makeExtract(reg(31), 0, 8));
+    CHECK(dc::defaultRulePool().rewrite(e3, arch).get() == e3.get());
+
+    // Negative: impure shared source — the concat reads it twice, the
+    // merged extract once.
+    const ExprPtr ld = Expr::makeLoad(reg(32), 4, true);
+    ExprPtr e4 = Expr::makeConcat(Expr::makeExtract(ld, 8, 8),
+                                  Expr::makeExtract(ld, 0, 8));
+    CHECK(dc::defaultRulePool().rewrite(e4, arch).get() == e4.get());
 }
 
 void testNestedRewrite() {
@@ -395,6 +546,11 @@ int main() {
     testBoolFactor();
     testRemSelf();
     testExtCollapse();
+    testSliceIdentity();
+    testExtMixed();
+    testExtractCompose();
+    testExtractExt();
+    testConcatExtract();
     testNestedRewrite();
     if (failures == 0) {
         std::puts("dc_rulepool_tests: all checks passed");

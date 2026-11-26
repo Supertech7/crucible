@@ -288,6 +288,104 @@ ExprPtr ruleExtCollapse(const ExprPtr& e, const ArchInfo& arch) {
                : Expr::makeSignExt(x, e->bits);
 }
 
+// ---------------------------------------------------------------------------
+// Bit-slice algebra over the IR v2 node kinds (Extract/Concat/ZeroExt/
+// SignExt). Like ext_collapse, no RV32 producer builds these nodes, so the
+// rules cannot alter current fixture output; they exist so future lifters
+// get canonical forms. Every fold preserves the operand's evaluation count
+// (concat_extract is the only deduplicating one and gates on isPure).
+// ---------------------------------------------------------------------------
+
+// `ZeroExt(x,to)` / `SignExt(x,to)` / `Extract(x,0,w)` where the target
+// width equals the operand's declared `bits` is the operand itself.
+ExprPtr ruleSliceIdentity(const ExprPtr& e, const ArchInfo& arch) {
+    (void)arch;
+    if (!e || e->bits == 0 || !e->lhs || e->lhs->bits == 0 ||
+        e->bits != e->lhs->bits)
+        return nullptr;
+    if (e->kind == Expr::Kind::ZeroExt || e->kind == Expr::Kind::SignExt)
+        return e->lhs;
+    if (e->kind == Expr::Kind::Extract && e->loBit == 0) return e->lhs;
+    return nullptr;
+}
+
+// `SignExt(ZeroExt(x,a),b)` with b >= a > x->bits  ==>  `ZeroExt(x,b)`.
+// A zero-extended value whose source is narrower than the inner target
+// has a 0 sign bit at position a-1, so the outer sign extension
+// replicates zeros — exactly a zero extension of x to b bits. The mixed
+// pair `ZeroExt(SignExt(x,a),b)` is NOT folded: the inner top bit is sign
+// data, and clearing it would need an And node, not a single extension.
+ExprPtr ruleExtMixed(const ExprPtr& e, const ArchInfo& arch) {
+    (void)arch;
+    if (!e || e->kind != Expr::Kind::SignExt || e->bits == 0) return nullptr;
+    const ExprPtr& inner = e->lhs;
+    if (!inner || inner->kind != Expr::Kind::ZeroExt || inner->bits == 0 ||
+        e->bits < inner->bits)
+        return nullptr;
+    const ExprPtr& x = inner->lhs;
+    if (!x || x->bits == 0 || x->bits >= inner->bits) return nullptr;
+    return Expr::makeZeroExt(x, e->bits);
+}
+
+// `Extract(Extract(x, lo1, w1), lo2, w2)`  ==>  `Extract(x, lo1+lo2, w2)`
+// when the outer window [lo2, lo2+w2) lies inside the inner window
+// (lo2 + w2 <= w1). Bit-slice composition is exact; x occurs once in both
+// forms so no purity requirement.
+ExprPtr ruleExtractCompose(const ExprPtr& e, const ArchInfo& arch) {
+    (void)arch;
+    if (!e || e->kind != Expr::Kind::Extract || e->bits == 0) return nullptr;
+    const ExprPtr& inner = e->lhs;
+    if (!inner || inner->kind != Expr::Kind::Extract || inner->bits == 0)
+        return nullptr;
+    if (static_cast<int>(e->loBit) + e->bits > inner->bits) return nullptr;
+    const int lo = inner->loBit + e->loBit;
+    if (lo > 0xffff) return nullptr;
+    return Expr::makeExtract(inner->lhs, lo, e->bits);
+}
+
+// `Extract(ZeroExt(x,to), lo, w)` / `Extract(SignExt(x,to), lo, w)`
+//   ==>  `Extract(x, lo, w)`   when the window [lo, lo+w) lies inside x's
+//   own width (lo + w <= x->bits <= to): the extended high bits — zeros
+//   for ZeroExt, sign replicas for SignExt — are never read. A ZeroExt
+//   window entirely above x->bits reads only zero-filled bits  ==>
+//   `0`. Mixed windows and SignExt high windows are rejected.
+ExprPtr ruleExtractExt(const ExprPtr& e, const ArchInfo& arch) {
+    (void)arch;
+    if (!e || e->kind != Expr::Kind::Extract || e->bits == 0) return nullptr;
+    const ExprPtr& ext = e->lhs;
+    if (!ext || (ext->kind != Expr::Kind::ZeroExt &&
+                 ext->kind != Expr::Kind::SignExt) || ext->bits == 0)
+        return nullptr;
+    const ExprPtr& x = ext->lhs;
+    if (!x || x->bits == 0 || x->bits > ext->bits) return nullptr;
+    if (static_cast<int>(e->loBit) + e->bits > ext->bits) return nullptr;
+    if (static_cast<int>(e->loBit) + e->bits <= x->bits)
+        return Expr::makeExtract(x, e->loBit, e->bits);
+    if (ext->kind == Expr::Kind::ZeroExt && e->loBit >= x->bits)
+        return Expr::makeImm(0);
+    return nullptr;
+}
+
+// `Concat(Extract(x, hiLo, whi), Extract(x, loLo, wlo))` with adjacent
+// windows on the same source (hiLo == loLo + wlo)  ==>  `Extract(x,
+// loLo, whi + wlo)`. The two reads of x collapse to one, so x must be
+// pure — the same convention as the other deduplicating rules.
+ExprPtr ruleConcatExtract(const ExprPtr& e, const ArchInfo& arch) {
+    (void)arch;
+    if (!e || e->kind != Expr::Kind::Concat) return nullptr;
+    const ExprPtr& hi = e->lhs;
+    const ExprPtr& lo = e->rhs;
+    if (!hi || !lo || hi->kind != Expr::Kind::Extract ||
+        lo->kind != Expr::Kind::Extract || hi->bits == 0 || lo->bits == 0)
+        return nullptr;
+    if (!hi->lhs || !sameExpr(hi->lhs, lo->lhs) || !isPure(hi->lhs))
+        return nullptr;
+    if (hi->loBit != lo->loBit + lo->bits) return nullptr;
+    const int w = hi->bits + lo->bits;
+    if (w > 0xffff) return nullptr;
+    return Expr::makeExtract(hi->lhs, lo->loBit, w);
+}
+
 void rewriteFunctionExprs(Function& fn, const RulePool& pool,
                           const ArchInfo& arch) {
     const auto rw = [&](ExprPtr& e) { e = pool.rewrite(e, arch); };
@@ -332,6 +430,13 @@ const RulePool& defaultRulePool() {
         p.addRule({"bool_factor", 30, ruleBoolFactor});
         p.addRule({"rem_self", 40, ruleRemSelf});
         p.addRule({"ext_collapse", 50, ruleExtCollapse});
+        // Bit-slice algebra (IR v2 kinds; no RV32 producers): identity
+        // ext/extract first so the composed rules see canonical operands.
+        p.addRule({"slice_identity", 55, ruleSliceIdentity});
+        p.addRule({"ext_mixed", 56, ruleExtMixed});
+        p.addRule({"extract_compose", 57, ruleExtractCompose});
+        p.addRule({"extract_ext", 58, ruleExtractExt});
+        p.addRule({"concat_extract", 59, ruleConcatExtract});
         return p;
     }();
     return pool;
