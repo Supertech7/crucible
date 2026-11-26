@@ -120,8 +120,35 @@ struct LexTok {
 
 }  // namespace
 
+}  // namespace detail
+
+// Last SourceSpan on `line` starting at or before `col`. Sources are kept
+// sorted by (line, colStart) — one statement per emitted line means the
+// greatest colStart <= col on that line is the covering statement.
+const SourceSpan* EmitDocument::sourceAt(int line, int col) const {
+    // Binary search for the last source with line <= `line`; then require
+    // an exact line match with colStart <= col.
+    size_t lo = 0, hi = sources.size();
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (sources[mid].line < line ||
+            (sources[mid].line == line && sources[mid].colStart <= col)) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == 0) return nullptr;
+    const SourceSpan& s = sources[lo - 1];
+    if (s.line != line || col < s.colStart) return nullptr;
+    return &s;
+}
+
+namespace detail {
+
 EmitDocument finalizeEmitDocument(std::string text,
-                                  const std::unordered_set<Addr>& knownAddrs) {
+                                  const std::unordered_set<Addr>& knownAddrs,
+                                  std::vector<SourceSpan> sources) {
     EmitDocument doc;
     doc.text = std::move(text);
     const std::string& s = doc.text;
@@ -288,6 +315,38 @@ EmitDocument finalizeEmitDocument(std::string text,
             if (s[pos] == '\n') { ++line; col = 0; }
             else ++col;
             ++pos;
+        }
+    }
+
+    // Resolve statement-source marks: each SourceSpan arrives with `offset`
+    // (byte position of the statement's first character) plus insnAddr and
+    // any already-resolved DWARF file/srcLine; derive line/colStart/colEnd
+    // here so callers never track emitted coordinates themselves.
+    // Offsets beyond the final text (e.g. statements trimmed by the void
+    // `return;` elision) are dropped.
+    if (!sources.empty()) {
+        std::stable_sort(sources.begin(), sources.end(),
+                         [](const SourceSpan& a, const SourceSpan& b) {
+                             return a.offset < b.offset;
+                         });
+        doc.sources.reserve(sources.size());
+        size_t spos = 0;
+        int sline = 1, scol = 0;
+        for (SourceSpan& sp : sources) {
+            if (sp.offset >= n) continue;
+            while (spos < sp.offset) {
+                if (s[spos] == '\n') { ++sline; scol = 0; }
+                else ++scol;
+                ++spos;
+            }
+            sp.line = sline;
+            sp.colStart = scol;
+            // The statement's first emitted line ends at the next '\n'
+            // (or EOF); colEnd is exclusive.
+            size_t e = sp.offset;
+            while (e < n && s[e] != '\n') ++e;
+            sp.colEnd = scol + static_cast<int>(e - sp.offset);
+            doc.sources.push_back(std::move(sp));
         }
     }
 

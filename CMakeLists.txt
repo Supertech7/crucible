@@ -1356,6 +1356,21 @@ if(MINGW)
 endif()
 add_test(NAME dc_interp_debug_tests COMMAND dc_interp_debug_tests)
 
+# EmitDocument::sources tests (Phase 3 DWARF leftover): per-statement
+# source-location mapping — insnAddr provenance, FnLineMarks file:line
+# resolution, structured + flat paths, emitProgram merge, no-DWARF path.
+# Self-contained block appended at EOF to minimize merge friction.
+add_executable(dc_emit_lines_tests tests/emit_lines_tests.cpp)
+target_link_libraries(dc_emit_lines_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_emit_lines_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_emit_lines_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_emit_lines_tests>")
+endif()
+add_test(NAME dc_emit_lines_tests COMMAND dc_emit_lines_tests)
+
 # GDB RSP server tests (Phase 5): $...#csum framing, ACK/NAK, RLE and
 # `}` unescape, command subset (handshake/regs/mem/breakpoints/
 # watchpoints/continue/kill/detach), and the in-memory GdbPipe

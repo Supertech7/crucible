@@ -189,6 +189,29 @@ struct TokenSpan {
     uint32_t typeId = 0;
 };
 
+// Source-location annotation for one emitted statement/terminator line.
+// Recorded while the emitter appends statement text: `offset` is the byte
+// offset of the statement's first character (after indentation) in
+// EmitDocument::text; `line`/`colStart`/`colEnd` are the derived 1-based
+// line and 0-based column span of that statement's FIRST emitted line
+// (colEnd exclusive). `insnAddr` is the machine instruction address the
+// statement was emitted from (0 marks are never recorded, so every entry
+// has nonzero insnAddr). `file`/`srcLine` carry the DWARF line-program
+// location covering insnAddr when FnLineMarks were supplied (file empty /
+// srcLine 0 = no coverage or no debug info). Multi-line statements mark
+// only their first line; structural lines (`}`, `case:`, declarations,
+// labels) are unannotated — labels keep their per-token insnAddr
+// provenance instead.
+struct SourceSpan {
+    size_t offset = 0;    // byte offset into EmitDocument::text
+    int line = 0;         // 1-based emitted line (filled by finalize)
+    int colStart = 0;     // 0-based column of first statement char
+    int colEnd = 0;       // exclusive; end of the first emitted line
+    Addr insnAddr = 0;    // machine address the statement came from
+    std::string file;     // DWARF source file ("" = unknown)
+    int srcLine = 0;      // DWARF source line (0 = unknown)
+};
+
 // Emitted C text plus its token-level annotation. `text` is exactly what the
 // emitter produced before — byte-identical to the historical std::string
 // return. The implicit conversion keeps string-typed call sites (tests,
@@ -196,8 +219,22 @@ struct TokenSpan {
 struct EmitDocument {
     std::string text;
     std::vector<TokenSpan> spans;
+    // Statement-level source mapping in emitted-text order (sorted by
+    // offset, hence by line/col). One entry per emitted statement or
+    // terminator line that had a nonzero Stmt/Terminator::insnAddr.
+    std::vector<SourceSpan> sources;
 
     operator const std::string&() const { return text; }
+
+    // Source annotation covering emitted position (line, col): the last
+    // SourceSpan starting at or before `col` on `line`, or nullptr when
+    // the position is not inside an annotated statement (structural
+    // lines, declarations, label lines, positions before the statement).
+    const SourceSpan* sourceAt(int line, int col) const;
+    // Convenience wrapper: the SourceSpan covering a token's start.
+    const SourceSpan* lineForToken(const TokenSpan& span) const {
+        return sourceAt(span.line, span.colStart);
+    }
 };
 
 EmitDocument emitFunction(

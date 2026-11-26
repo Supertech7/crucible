@@ -31,15 +31,23 @@ struct LoopRegion {
 };
 
 
-// Source comment for a goto-target label at machine address `addr`: the
-// file:line of the last line-program row at or before it ("" when absent).
-std::string lineCommentText(const std::vector<LineMark>* marks, Addr addr) {
-    if (!marks) return "";
+// Last line-program mark at or before `addr` (marks are address-sorted),
+// or nullptr. Shared by the label comments and the per-statement
+// SourceSpan file/srcLine resolution.
+const LineMark* findLineMark(const std::vector<LineMark>* marks, Addr addr) {
+    if (!marks) return nullptr;
     const LineMark* best = nullptr;
     for (const LineMark& m : *marks) {
         if (m.addr > addr) break;
         best = &m;
     }
+    return best;
+}
+
+// Source comment for a goto-target label at machine address `addr`: the
+// file:line of the last line-program row at or before it ("" when absent).
+std::string lineCommentText(const std::vector<LineMark>* marks, Addr addr) {
+    const LineMark* best = findLineMark(marks, addr);
     if (!best || best->file.empty()) return "";
     return " /* " + best->file + ":" + std::to_string(best->line) + " */";
 }
@@ -361,8 +369,22 @@ public:
         std::sort(inserts.begin(), inserts.end(),
                   [](const auto& a, const auto& b) { return a.first > b.first; });
         for (const auto& [pos, text] : inserts) out_.insert(pos, text);
+        // Statement-source marks were recorded in pre-insert coordinates;
+        // every inserted label line shifts the marks at or after its
+        // position right by the inserted length.
+        for (SourceSpan& m : stmtMarks_) {
+            size_t shift = 0;
+            for (const auto& [pos, text] : inserts)
+                if (pos <= m.offset) shift += text.size();
+            m.offset += shift;
+        }
         return out_;
     }
+
+    // Statement-level provenance marks recorded by line() while emitting
+    // (offsets are in the returned text's coordinates). Consumed by the
+    // Emitter, which rebases them onto the function text.
+    const std::vector<SourceSpan>& stmtMarks() const { return stmtMarks_; }
 
     // Plans decl-init -> for-init folding. A local whose entry-block first
     // def was folded into its declaration (`int32_t t1 = 1;`) may instead be
@@ -652,6 +674,9 @@ private:
     const FrameSlots* slots_ = nullptr;
     const std::vector<LineMark>* lineMarks_ = nullptr;
     const std::vector<InlineMark>* inlineMarks_ = nullptr;
+    // Per-statement source marks (byte offsets into out_, pre-insert
+    // coordinates until emit() retrofits labels). See stmtMarks().
+    std::vector<SourceSpan> stmtMarks_;
     bool fpReturn_ = false;
     int virtualExit_ = 0;
     std::unordered_map<Addr, int> blockAt_;
@@ -1141,11 +1166,42 @@ private:
         }
     }
 
-    void line(const std::string& s) {
+    // Emits one output line. `insnAddr` is the machine address the line's
+    // content was emitted from (Stmt/Terminator::insnAddr); nonzero values
+    // record a SourceSpan mark (with DWARF file:line resolved through
+    // lineMarks_ when available) for EmitDocument::sources.
+    void line(const std::string& s, Addr insnAddr = 0) {
         if (s.empty()) return;  // suppressed statements (e.g. spill self-assigns)
         out_.append(static_cast<size_t>(depth_) * 2, ' ');
+        const size_t off = out_.size();
         out_ += s;
         out_ += '\n';
+        if (insnAddr != 0) noteSource(off, insnAddr);
+    }
+
+    // Records a SourceSpan mark at byte `off` of out_ for machine address
+    // `insnAddr`, resolving the DWARF file:line through lineMarks_. Marks
+    // are appended in offset order (out_ only grows between erases, which
+    // dropMarksFrom keeps consistent).
+    void noteSource(size_t off, Addr insnAddr) {
+        SourceSpan sp;
+        sp.offset = off;
+        sp.insnAddr = insnAddr;
+        if (lineMarks_) {
+            if (const LineMark* lm = findLineMark(lineMarks_, insnAddr)) {
+                sp.file = lm->file;
+                sp.srcLine = lm->line;
+            }
+        }
+        stmtMarks_.push_back(std::move(sp));
+    }
+
+    // Drops marks inside text erased from the tail of out_ (the implied
+    // `continue;` removals). `pos` is the byte offset where the erased
+    // region began — marks are offset-ordered so only the tail can match.
+    void dropMarksFrom(size_t pos) {
+        while (!stmtMarks_.empty() && stmtMarks_.back().offset >= pos)
+            stmtMarks_.pop_back();
     }
 
     // ` /* inlined: name @ file:line */` suffix for a label at `addr`, or ""
@@ -1169,17 +1225,21 @@ private:
         const BasicBlock& block = fn_.blocks[blockId];
         for (size_t i = 0; i < block.stmts.size(); ++i) {
             if (cip_) {
+                // Payload lines implement the covered store run anchored
+                // at this statement — attribute them to its insnAddr.
                 if (const auto* pl = cip_->payload(blockId, i))
-                    for (const std::string& t : *pl) line(t);
+                    for (const std::string& t : *pl)
+                        line(t, block.stmts[i].insnAddr);
                 if (cip_->skips(blockId, i)) continue;
             }
             line(stmtText(block.stmts[i], elf_, types_, calleeTypes_, structs_,
-                          scalarObjs_, names_, slots_, arch_));
+                          scalarObjs_, names_, slots_, arch_),
+                 block.stmts[i].insnAddr);
         }
     }
 
-    void gotoLabel(int b) {
-        line(gotoTargetText(b));
+    void gotoLabel(int b, Addr insnAddr = 0) {
+        line(gotoTargetText(b), insnAddr);
     }
 
     bool regionClean(const std::set<int>& body, const std::set<int>& stop) const {
@@ -1212,7 +1272,8 @@ private:
                 if (forEmittable(h, L)) {
                     consumed_[cur] = true;
                     if (fn_.blocks[cur].succ.size() == 1) {
-                        return advance(fn_.blocks[cur].succ[0], stop);
+                        return advance(fn_.blocks[cur].succ[0], stop,
+                                       fn_.blocks[cur].term.insnAddr);
                     }
                     return -1;
                 }
@@ -1240,18 +1301,21 @@ private:
         switch (term.kind) {
             case TermKind::Return:
                 if (!returnsViaCall(block, elf_, calleeTypes_))
-                    line(returnStmt(term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_, arch_));
+                    line(returnStmt(term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_, arch_),
+                         term.insnAddr);
                 return -1;
             case TermKind::TailCall:
                 line(retCallText(elf_, calleeTypes_, term.target, term.argCount,
                                  term.fpArgCount, types_,
                                  term.tailArgs.empty() ? nullptr : &term.tailArgs,
-                                 structs_, scalarObjs_, names_, slots_, fpReturn_, arch_));
+                                 structs_, scalarObjs_, names_, slots_, fpReturn_, arch_),
+                     term.insnAddr);
                 return -1;
             case TermKind::IndirectJump: {
                 ExprPrinter printer(types_, &elf_, structs_, scalarObjs_, names_, slots_, arch_);
                 if (term.isSwitch) {
-                    line("switch (" + printer.print(term.switchIndex, 0) + ") {");
+                    line("switch (" + printer.print(term.switchIndex, 0) + ") {",
+                         term.insnAddr);
                     depth_++;
                     // Inline-case switch structuring (M7): emit each case body
                     // inline when it is a single block that nothing else needs
@@ -1605,7 +1669,8 @@ private:
                             depth_++;
                             const int r = emitSeq(body.id, bstop);
                             depth_--;
-                            if (r >= 0 && r == joinBlock) line("break;");
+                            if (r >= 0 && r == joinBlock)
+                                line("break;", term.insnAddr);
                             // r == -1 means every path returned or looped away.
                             continue;
                         }
@@ -1629,7 +1694,8 @@ private:
                         switch (cb.term.kind) {
                             case TermKind::Return:
                                 if (!returnsViaCall(cb, elf_, calleeTypes_))
-                                    line(returnStmt(cb.term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_, arch_));
+                                    line(returnStmt(cb.term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_, arch_),
+                                         cb.term.insnAddr);
                                 break;
                             case TermKind::TailCall:
                                 line(retCallText(elf_, calleeTypes_, cb.term.target,
@@ -1638,15 +1704,17 @@ private:
                                                      ? nullptr
                                                      : &cb.term.tailArgs,
                                                  structs_, scalarObjs_, names_,
-                                                 slots_, fpReturn_, arch_));
+                                                 slots_, fpReturn_, arch_),
+                                     cb.term.insnAddr);
                                 break;
                             case TermKind::Jump:
-                                line("break;");
+                                line("break;", cb.term.insnAddr);
                                 break;
                             case TermKind::Fall:
                                 break;  // verified fallthrough to next body/join
                             default:
-                                line("goto L_" + hexDigits(cb.start) + ";");
+                                line("goto L_" + hexDigits(cb.start) + ";",
+                                     cb.term.insnAddr);
                                 break;
                         }
                         depth_--;
@@ -1655,35 +1723,36 @@ private:
                     line("}");
                     // `break` exits to whatever is emitted next, so the join
                     // block must be emitted immediately after the switch.
-                    if (joinBlock != -1) return advance(joinBlock, stop);
+                    if (joinBlock != -1) return advance(joinBlock, stop, term.insnAddr);
                     return -1;
                 }
                 line("goto *((void *)(intptr_t)(" + printer.print(term.targetExpr, 0) +
-                     "));  /* indirect */");
+                     "));  /* indirect */", term.insnAddr);
                 return -1;
             }
             case TermKind::Fall: {
                 auto it = blockAt_.find(block.end);
                 if (it == blockAt_.end()) {
-                    line(returnStmt(block.term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_, arch_));
+                    line(returnStmt(block.term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_, arch_),
+                         term.insnAddr);
                     return -1;
                 }
                 // Bad edge: emit `goto` and leave the target for the outer
                 // walk (it keeps its label through needLabel_/blockPos_).
                 // A stop-bound target is a region join, not a goto.
                 if (!stop.count(it->second) && edgeIsBad(cur, it->second)) {
-                    gotoLabel(it->second);
+                    gotoLabel(it->second, term.insnAddr);
                     return -1;
                 }
-                return advance(it->second, stop);
+                return advance(it->second, stop, term.insnAddr);
             }
             case TermKind::Jump: {
                 const int S = blockAt_.at(term.target);
                 if (!stop.count(S) && edgeIsBad(cur, S)) {
-                    gotoLabel(S);
+                    gotoLabel(S, term.insnAddr);
                     return -1;
                 }
-                return advance(S, stop);
+                return advance(S, stop, term.insnAddr);
             }
             case TermKind::CondJump:
                 return emitCond(cur, stop);
@@ -1734,34 +1803,36 @@ private:
 
     // Move control to S: break/continue inside loops, silent stop at region
     // joins, goto for anything already emitted or outside the loop body.
-    int advance(int S, const std::set<int>& stop) {
+    // `edgeAddr` is the terminator address of the edge being taken — it
+    // annotates any break/continue/goto line this emits.
+    int advance(int S, const std::set<int>& stop, Addr edgeAddr = 0) {
         if (!ctx_.empty()) {
             const LoopCtx& L = ctx_.back();
             if (S == L.header || (L.latch != -1 && S == L.latch)) {
-                line("continue;");
+                line("continue;", edgeAddr);
                 return -1;
             }
             if (S == L.exit) {
-                line("break;");
+                line("break;", edgeAddr);
                 return -1;
             }
             if (outerLoopTarget(S)) {
                 for (size_t i = ctx_.size() - 1; i-- > 0;) {
                     const LoopCtx& O = ctx_[i];
                     if (S == O.header || (O.latch != -1 && S == O.latch)) {
-                        line(outerLoopGoto(static_cast<int>(i)));
+                        line(outerLoopGoto(static_cast<int>(i)), edgeAddr);
                         return -1;
                     }
                 }
             }
             if (!L.body->count(S)) {
-                gotoLabel(S);
+                gotoLabel(S, edgeAddr);
                 return -1;
             }
         }
         if (stop.count(S)) return S;
         if (consumed_[S]) {
-            gotoLabel(S);
+            gotoLabel(S, edgeAddr);
             return -1;
         }
         return emitSeq(S, stop);
@@ -1965,7 +2036,8 @@ private:
         blockPos_[h] = out_.size();
         ctx_.push_back({h, L.exit, &L.body, -1, &L.exits});
         ExprPrinter printer(types_, &elf_, structs_, scalarObjs_, names_, slots_, arch_);
-        line("while (" + printer.print(enterCond, 0) + ") {");
+        line("while (" + printer.print(enterCond, 0) + ") {",
+             header.term.insnAddr);
         depth_++;
         emitStmts(h);
         emitSeq(bodyNext, innerStop);
@@ -1974,12 +2046,13 @@ private:
         if (out_.size() >= tail.size() &&
             out_.compare(out_.size() - tail.size(), tail.size(), tail) == 0) {
             out_.erase(out_.size() - tail.size());
+            dropMarksFrom(out_.size());
         }
         emitContLabel(h);
         depth_--;
         line("}");
         ctx_.pop_back();
-        return advance(L.exit, stop);
+        return advance(L.exit, stop, header.term.insnAddr);
     }
 
     int emitCond(int cur, const std::set<int>& stop) {
@@ -1997,25 +2070,29 @@ private:
             line("if (" + cond + ") " +
                  condCallText(elf_, calleeTypes_, term.target, term.argCount,
                               term.fpArgCount, types_, structs_, scalarObjs_,
-                              names_, slots_, fpReturn_, arch_));
+                              names_, slots_, fpReturn_, arch_),
+                 term.insnAddr);
             line(retCallText(elf_, calleeTypes_, term.fallthrough,
                              term.argCount, term.fpArgCount, types_, nullptr,
-                             structs_, scalarObjs_, names_, slots_, fpReturn_, arch_));
+                             structs_, scalarObjs_, names_, slots_, fpReturn_, arch_),
+                 term.insnAddr);
             return -1;
         }
         if (T == -1) {
             line("if (" + cond + ") " +
                  condCallText(elf_, calleeTypes_, term.target, term.argCount,
                               term.fpArgCount, types_, structs_, scalarObjs_,
-                              names_, slots_, fpReturn_, arch_));
-            return advance(F, stop);
+                              names_, slots_, fpReturn_, arch_),
+                 term.insnAddr);
+            return advance(F, stop, term.insnAddr);
         }
         if (F == -1) {
             line("if (" + ncond + ") " +
                  condCallText(elf_, calleeTypes_, term.fallthrough,
                               term.argCount, term.fpArgCount, types_, structs_,
-                              scalarObjs_, names_, slots_, fpReturn_, arch_));
-            return advance(T, stop);
+                              scalarObjs_, names_, slots_, fpReturn_, arch_),
+                 term.insnAddr);
+            return advance(T, stop, term.insnAddr);
         }
 
         // Bad edges (TraceDAG selection): a bad successor is emitted as a
@@ -2024,15 +2101,15 @@ private:
         const bool badT = !stop.count(T) && edgeIsBad(cur, T);
         const bool badF = !stop.count(F) && edgeIsBad(cur, F);
         if (badT || badF) {
-            if (badT) line("if (" + cond + ") " + gotoTargetText(T));
+            if (badT) line("if (" + cond + ") " + gotoTargetText(T), term.insnAddr);
             if (badF) {
                 if (badT) {
-                    line(gotoTargetText(F));  // T already branched away
+                    line(gotoTargetText(F), term.insnAddr);  // T branched away
                     return -1;
                 }
-                line("if (" + ncond + ") " + gotoTargetText(F));
+                line("if (" + ncond + ") " + gotoTargetText(F), term.insnAddr);
             }
-            return advance(badT ? F : T, stop);
+            return advance(badT ? F : T, stop, term.insnAddr);
         }
 
         // Guarded do-while absorption: `if (c) { do {...} while (c) } exit`
@@ -2108,12 +2185,12 @@ private:
 
         // One-sided branches: break / continue / goto.
         if (isAction(T, stop)) {
-            line("if (" + cond + ") " + actionText(T));
-            return advance(F, stop);
+            line("if (" + cond + ") " + actionText(T), term.insnAddr);
+            return advance(F, stop, term.insnAddr);
         }
         if (isAction(F, stop)) {
-            line("if (" + ncond + ") " + actionText(F));
-            return advance(T, stop);
+            line("if (" + ncond + ") " + actionText(F), term.insnAddr);
+            return advance(T, stop, term.insnAddr);
         }
 
         // Continue-arm: inside a loop, one branch can be a self-contained
@@ -2148,20 +2225,20 @@ private:
                 return true;
             };
             if (contArm(T, F)) {
-                line("if (" + cond + ") {");
+                line("if (" + cond + ") {", term.insnAddr);
                 depth_++;
                 emitSeq(T, stop);
                 depth_--;
                 line("}");
-                return advance(F, stop);
+                return advance(F, stop, term.insnAddr);
             }
             if (contArm(F, T)) {
-                line("if (" + ncond + ") {");
+                line("if (" + ncond + ") {", term.insnAddr);
                 depth_++;
                 emitSeq(F, stop);
                 depth_--;
                 line("}");
-                return advance(T, stop);
+                return advance(T, stop, term.insnAddr);
             }
         }
 
@@ -2204,6 +2281,7 @@ private:
                 const auto savedNeed = needLabel_;
                 const auto savedConsumed = consumed_;
                 const auto savedMerged = guardMerged_;
+                const size_t savedMarks = stmtMarks_.size();
                 emitSeq(b, stop);
                 const std::string tail = out_.substr(savedOut.size());
                 const size_t nl = tail.find('\n');
@@ -2226,6 +2304,7 @@ private:
                     out_ = savedOut;
                     blockPos_ = savedPos;
                     needLabel_ = savedNeed;
+                    stmtMarks_.resize(savedMarks);
                     // Keep consumed_/guardMerged_ — the ternary covers every
                     // block the probe emitted.
                     return true;
@@ -2233,6 +2312,7 @@ private:
                 out_ = savedOut;
                 blockPos_ = savedPos;
                 needLabel_ = savedNeed;
+                stmtMarks_.resize(savedMarks);
                 consumed_ = savedConsumed;
                 guardMerged_ = savedMerged;
                 return false;
@@ -2251,6 +2331,7 @@ private:
             const auto savedNeed = needLabel_;
             const auto savedConsumed = consumed_;
             const auto savedMerged = guardMerged_;
+            const size_t savedMarks = stmtMarks_.size();
             const auto tt = armText(T);
             const auto ft = armText(F);
             if (tt && ft && *tt != *ft) {
@@ -2289,13 +2370,15 @@ private:
                     const auto arm = [](const std::string& s) {
                         return s.find('?') != std::string::npos ? "(" + s + ")" : s;
                     };
-                    line("return " + cond + " ? " + arm(*tt) + " : " + arm(*ft) + ";");
+                    line("return " + cond + " ? " + arm(*tt) + " : " + arm(*ft) + ";",
+                         term.insnAddr);
                     return -1;
                 }
             }
             out_ = savedOut;
             blockPos_ = savedPos;
             needLabel_ = savedNeed;
+            stmtMarks_.resize(savedMarks);
             consumed_ = savedConsumed;
             guardMerged_ = savedMerged;
             const Region thenR = reach(T, -1, stop, cur);
@@ -2305,7 +2388,7 @@ private:
                 // Both arms are sealed regions ending at the virtual exit —
                 // every path terminates explicitly, so the else is always
                 // redundant: `if (c) { ... return x; } <else body>`.
-                line("if (" + cond + ") {");
+                line("if (" + cond + ") {", term.insnAddr);
                 depth_++;
                 emitSeq(T, stop);
                 depth_--;
@@ -2320,13 +2403,13 @@ private:
                 exitsOk(thenR, J, stop) && exitsOk(elseR, J, stop)) {
                 const std::set<int> inner = stopPlus(stop, J);
                 if (T == J) {
-                    line("if (" + ncond + ") {");
+                    line("if (" + ncond + ") {", term.insnAddr);
                     depth_++;
                     emitSeq(F, inner);
                     depth_--;
                     line("}");
                 } else if (F == J) {
-                    line("if (" + cond + ") {");
+                    line("if (" + cond + ") {", term.insnAddr);
                     depth_++;
                     emitSeq(T, inner);
                     depth_--;
@@ -2346,24 +2429,24 @@ private:
                     const bool tJ = reachesJoin(thenR);
                     const bool fJ = reachesJoin(elseR);
                     if (!tJ) {
-                        line("if (" + cond + ") {");
+                        line("if (" + cond + ") {", term.insnAddr);
                         depth_++;
                         emitSeq(T, inner);
                         depth_--;
                         line("}");
                         emitSeq(F, inner);
-                        return advance(J, stop);
+                        return advance(J, stop, term.insnAddr);
                     }
                     if (!fJ) {
-                        line("if (" + ncond + ") {");
+                        line("if (" + ncond + ") {", term.insnAddr);
                         depth_++;
                         emitSeq(F, inner);
                         depth_--;
                         line("}");
                         emitSeq(T, inner);
-                        return advance(J, stop);
+                        return advance(J, stop, term.insnAddr);
                     }
-                    line("if (" + cond + ") {");
+                    line("if (" + cond + ") {", term.insnAddr);
                     depth_++;
                     emitSeq(T, inner);
                     depth_--;
@@ -2373,14 +2456,14 @@ private:
                     depth_--;
                     line("}");
                 }
-                return advance(J, stop);
+                return advance(J, stop, term.insnAddr);
             }
         }
 
         // Fallback: conditional goto; the fallthrough path continues here and
         // the target is emitted (with a label) by the outer walk.
-        line("if (" + cond + ") " + gotoTargetText(T));
-        return advance(F, stop);
+        line("if (" + cond + ") " + gotoTargetText(T), term.insnAddr);
+        return advance(F, stop, term.insnAddr);
     }
 
     // True when block b belongs to a loop nested inside L (a back-edge loop
@@ -2599,19 +2682,21 @@ private:
                 clauseOwner_[L.latch] = h;
                 clauseOwner_[h] = h;
                 ctx_.push_back({h, L.exit, &L.body, L.latch, &L.exits});
-                line("for (" + initText + "; " + forCond + "; " + stepText + ") {");
+                line("for (" + initText + "; " + forCond + "; " + stepText + ") {",
+                     header.term.insnAddr);
                 depth_++;
                 emitSeq(forBody, innerStop);
                 // A trailing `continue;` is implied by falling off the body.
                 const std::string tail = std::string(static_cast<size_t>(depth_) * 2, ' ') + "continue;\n";
                 if (out_.size() >= tail.size() && out_.compare(out_.size() - tail.size(), tail.size(), tail) == 0) {
                     out_.erase(out_.size() - tail.size());
+                    dropMarksFrom(out_.size());
                 }
                 emitContLabel(h);
                 depth_--;
                 line("}");
                 ctx_.pop_back();
-                return advance(L.exit, stop);
+                return advance(L.exit, stop, header.term.insnAddr);
             }
         }
 
@@ -2704,13 +2789,15 @@ private:
                         out_.compare(out_.size() - tail.size(), tail.size(),
                                      tail) == 0) {
                         out_.erase(out_.size() - tail.size());
+                        dropMarksFrom(out_.size());
                     }
                     emitContLabel(h);
                     depth_--;
                     line("} while (" +
-                         ExprPrinter{types_, &elf_, structs_, scalarObjs_, names_, slots_, arch_}.print(cont, 0) + ");");
+                         ExprPrinter{types_, &elf_, structs_, scalarObjs_, names_, slots_, arch_}.print(cont, 0) + ");",
+                         header.term.insnAddr);
                     ctx_.pop_back();
-                    return advance(L.exit, stop);
+                    return advance(L.exit, stop, header.term.insnAddr);
                 }
             }
         }
@@ -2796,7 +2883,8 @@ private:
                 blockPos_[X] = out_.size();
                 ctx_.push_back({h, L.exit, &L.body, -1, &L.exits});
                 ExprPrinter printer{types_, &elf_, structs_, scalarObjs_, names_, slots_, arch_};
-                line("while (" + printer.print(proceed, 0) + ") {");
+                line("while (" + printer.print(proceed, 0) + ") {",
+                     header.term.insnAddr);
                 depth_++;
                 emitSeq(B, innerStopX);
                 const std::string tail =
@@ -2804,25 +2892,28 @@ private:
                 if (out_.size() >= tail.size() &&
                     out_.compare(out_.size() - tail.size(), tail.size(), tail) == 0) {
                     out_.erase(out_.size() - tail.size());
+                    dropMarksFrom(out_.size());
                 }
                 emitContLabel(h);
                 depth_--;
                 line("}");
                 ctx_.pop_back();
-                return advance(L.exit, stop);
+                return advance(L.exit, stop, header.term.insnAddr);
             }
         }
 
         consumed_[h] = true;
         blockPos_[h] = out_.size();
         ctx_.push_back({h, L.exit, &L.body, -1, &L.exits});
-        line(clean ? "while (" + condText + ") {" : "while (1) {");
+        line(clean ? "while (" + condText + ") {" : "while (1) {",
+             header.term.insnAddr);
         depth_++;
         emitSeq(clean ? inside : h, innerStop);
         // A trailing top-level `continue;` is implied by falling off the body.
         const std::string tail = std::string(static_cast<size_t>(depth_) * 2, ' ') + "continue;\n";
         if (out_.size() >= tail.size() && out_.compare(out_.size() - tail.size(), tail.size(), tail) == 0) {
             out_.erase(out_.size() - tail.size());
+            dropMarksFrom(out_.size());
         }
         emitContLabel(h);
         depth_--;
@@ -2830,7 +2921,7 @@ private:
         ctx_.pop_back();
 
         if (L.exit == -1) return -1;
-        return advance(L.exit, stop);
+        return advance(L.exit, stop, header.term.insnAddr);
     }
 };
 
@@ -3591,7 +3682,16 @@ public:
         out += switchEnumDeclText(switchEnums_);
 
         if (structure_) {
-            out += structurer->emit();
+            const std::string body = structurer->emit();
+            const size_t bodyBase = out.size();
+            out += body;
+            // Rebase the structurer's statement marks (recorded against its
+            // own out_ buffer) onto the function text.
+            for (const SourceSpan& m : structurer->stmtMarks()) {
+                SourceSpan sp = m;
+                sp.offset += bodyBase;
+                stmtMarks_.push_back(std::move(sp));
+            }
         } else {
             for (size_t pos = 0; pos < order_.size(); ++pos) {
                 const int id = order_[pos];
@@ -3610,16 +3710,27 @@ public:
                 bool emitted = false;
                 for (size_t si = 0; si < block.stmts.size(); ++si) {
                     if (const auto* pl = constPlan_.payload(id, si))
-                        for (const std::string& t : *pl) out += "  " + t + "\n";
+                        for (const std::string& t : *pl) {
+                            const size_t off = out.size() + 2;
+                            out += "  " + t + "\n";
+                            noteSource(off, block.stmts[si].insnAddr);
+                        }
                     if (constPlan_.skips(id, si)) continue;
                     if (const std::string st = stmtText(block.stmts[si], elf_, &types_, &calleeTypes_, &structs_, scalarObjs_, names_, slots_, arch_);
-                        !st.empty())
+                        !st.empty()) {
+                        const size_t off = out.size() + 2;
                         out += "  " + st + "\n";
+                        noteSource(off, block.stmts[si].insnAddr);
+                    }
                     emitted = true;
                 }
                 const std::string term = termText(block, pos);
                 if (!term.empty()) {
+                    // termText lines carry a two-space indent; mark the
+                    // first content character of the first emitted line.
+                    const size_t off = out.size() + 2;
                     out += term;
+                    noteSource(off, block.term.insnAddr);
                     emitted = true;
                 }
                 if (!emitted) out += "  ;\n";
@@ -3650,6 +3761,10 @@ public:
         return out;
     }
 
+    // Statement-level provenance marks recorded during emit() (see
+    // stmtMarks_). Valid only after emit() has run.
+    const std::vector<SourceSpan>& stmtMarks() const { return stmtMarks_; }
+
 private:
     Function& fn_;
     const ProgramView& elf_;
@@ -3667,6 +3782,10 @@ private:
     const std::vector<LineMark>* lineMarks_ = nullptr;
     const std::vector<InlineMark>* inlineMarks_ = nullptr;
     const std::vector<std::string>* fnComments_ = nullptr;
+    // Statement-level source marks in emit() output coordinates: structurer
+    // marks rebased onto the function text plus flat-path marks recorded
+    // directly. Handed to finalizeEmitDocument as EmitDocument::sources.
+    std::vector<SourceSpan> stmtMarks_;
     // Heuristic frame aggregates (see recoverFrameStructs): packed struct
     // declarations plus the reg -> `var.f_<off>` print names merged into
     // names_ (ownNames_ owns the merged map names_ points at).
@@ -3685,6 +3804,22 @@ private:
     // Source comment for a goto-target label at machine address `addr`.
     std::string lineCommentFor(Addr addr) const {
         return lineCommentText(lineMarks_, addr);
+    }
+    // Records a SourceSpan mark at byte `off` of the function text for
+    // machine address `insnAddr`, resolving DWARF file:line through
+    // lineMarks_. No-op for unattributed (0) addresses.
+    void noteSource(size_t off, Addr insnAddr) {
+        if (insnAddr == 0) return;
+        SourceSpan sp;
+        sp.offset = off;
+        sp.insnAddr = insnAddr;
+        if (lineMarks_) {
+            if (const LineMark* lm = findLineMark(lineMarks_, insnAddr)) {
+                sp.file = lm->file;
+                sp.srcLine = lm->line;
+            }
+        }
+        stmtMarks_.push_back(std::move(sp));
     }
     // ` /* inlined: name @ file:line */` suffix for a label at `addr`.
     std::string inlineSuffixFor(Addr addr) const {
@@ -3977,9 +4112,10 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
     Emitter emitter(fn, elf, structure, callReturns, callParams, typeOverrides,
                     scalarObjects, structOverrides, regNames, frameSlots,
                     sourceLocs, lineMarks, arch, comments, inlineMarks);
+    const std::string text = emitter.emit();
     std::unordered_set<Addr> addrs;
     collectEmitAddrs(fn, elf, addrs);
-    return finalizeEmitDocument(emitter.emit(), addrs);
+    return finalizeEmitDocument(text, addrs, emitter.stmtMarks());
 }
 
 EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& elf, bool structure,
@@ -3995,6 +4131,10 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                         const FnInlineMarks* inlineMarks) {
     const ArchInfo& arch = emitViewArch(elf, archIn);
     std::string out;
+    // Statement-source marks merged across functions: each emitFunction
+    // document's SourceSpans are rebased onto the concatenated text before
+    // the program-wide finalize pass derives their line/col spans.
+    std::vector<SourceSpan> allSources;
     out += "/* Generated by riscv-decomp (" +
            std::string(arch.id == ArchId::RV32 ? "RV32I" : "RV64I") +
            "). Pseudocode, not guaranteed to recompile. */\n";
@@ -4451,15 +4591,21 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         // Skip PLT stubs bound to undefined symbols (see the prototype
         // loop): their calls print the extern name.
         if (elf.pltExternAt(functions[i].address)) continue;
-        out += emitFunction(functions[i], elf, structure, &fnCallReturns[functions[i].address],
+        EmitDocument fd = emitFunction(functions[i], elf, structure, &fnCallReturns[functions[i].address],
                             &fnCallParams[functions[i].address], typeOverrides, &scalarObjs,
                             structOverrides, regNames, frameSlots, sourceLocs, lineMarks,
-                            arch, comments, inlineMarks).text;
+                            arch, comments, inlineMarks);
+        const size_t fnBase = out.size();
+        out += fd.text;
+        for (SourceSpan& sp : fd.sources) {
+            sp.offset += fnBase;
+            allSources.push_back(std::move(sp));
+        }
         if (i + 1 < functions.size()) out += "\n";
     }
     std::unordered_set<Addr> addrs;
     for (const Function& fn : functions) collectEmitAddrs(fn, elf, addrs);
-    return finalizeEmitDocument(std::move(out), addrs);
+    return finalizeEmitDocument(std::move(out), addrs, std::move(allSources));
 }
 
 }  // namespace dc

@@ -58,8 +58,13 @@ void appendCStringBody(std::string& out, std::string_view text);
 // whose printed text honestly encodes a machine address (L_<hex> labels,
 // sub_<hex>/str_<hex> names, `/* name @ 0x<addr> */` comments). `knownAddrs`
 // gates the address resolution so coincidental identifiers never tag.
+// `sources` carries statement-level provenance marks recorded during
+// emission (byte `offset` into `text` + insnAddr + resolved DWARF
+// file/srcLine); finalize derives each mark's line/col span and drops
+// marks that fell outside the final text.
 EmitDocument finalizeEmitDocument(std::string text,
-                                  const std::unordered_set<Addr>& knownAddrs);
+                                  const std::unordered_set<Addr>& knownAddrs,
+                                  std::vector<SourceSpan> sources = {});
 std::string stringComment(const ElfString& str);
 std::string loadType(uint32_t width, bool signExt);
 
