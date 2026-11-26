@@ -22,26 +22,40 @@ dc_fuzz [--iterations N] [--max-len BYTES] [--seed S]
 - No corpus args → built-in synthetic seeds (minimal ELF32/ELF64, PE,
   Mach-O thin/fat, ar archive, PDB MSF 7.00, Go pclntab magics, SQLite header,
   Intel HEX/S-record, C-header text, .retrace TLV trace files, .retypes
-  "RTYP" archives, .reproj "DCPJ" project files, .reops JSON-lines op logs).
-- `tests/fuzz/corpus/` ships small real ELF seeds; add PE/Mach-O/PDB samples
+  "RTYP" archives, .reproj "DCPJ" project files, .reops JSON-lines op logs,
+  --rpc JSON-lines request frames).
+- `tests/fuzz/corpus/` ships small real ELF seeds plus `seed.reproj`, a real
+  .reproj SQLite database built by `riscv-decomp --reproj` (VACUUMed to
+  1024-byte pages so it fits `--max-len`); add PE/Mach-O/PDB samples
   there or pass extra paths. Files larger than `--max-len` are skipped as
   seeds (mutants stay bounded).
 - Every mutant is fed through: `BinaryImage::load` (ELF/PE/Mach-O/raw/IHex/
   SRec sniffing), `ElfFile::load` + `parseDwarf`, `PdbFile::load`,
   `ArchiveFile::parse`, `GoPclnTab::parse` (raw span and via ProgramView),
   `parseDwarfSections`, `parseCHeader`, `fingerprintRust` /
-  `recoverStringSlices`, `ReprojDb::open`, `loadTrace` (.retrace),
+  `recoverStringSlices`, `ReprojDb::open` + (on a valid db) the read
+  surface — tableCounts, meta, segments/items/functions/symbols/xrefs/
+  comments/bookmarks/patches scans, point queries, readBytes — plus a
+  bounded write surface (addComment/addBookmark/addXref/upsertSymbol/
+  setComment + undo/redo) that exercises transactions, undo logging and
+  delta replay, `loadTrace` (.retrace),
   `parseRetypes` (.retypes), `loadProject` (.reproj project file),
-  `SyncEngine::loadLog` (.reops sidecar), and — when a mutant still loads
+  `SyncEngine::loadLog` (.reops sidecar), `rpcHandleLine` (the --rpc
+  JSON-lines wire format from dc/rpcproto: JsonParser, param accessors,
+  result/error frame building, jsonDump round-trip — each mutant is split
+  on '\n' and every line dispatched through a stub method handler), and —
+  when a mutant still loads
   as ELF — `Emulator` + `GdbRspServer::dispatch`.
 - Structure-aware mutators: mutants that keep the `DCRTRACE` magic get
   their trailing FNV-1a checksum re-fixed so TLV mutations reach the
   section parser; additional ops poke TLV section id/length fields,
   splice JSON/C-header text tokens, and apply multi-byte field deltas.
-- Not yet covered: the RPC JSON-lines front-end (`src/cli/rpc.cpp` — its
-  JSON parser lives in the CLI executable, not libdc), DWARF consumed via
-  `ElfFile` beyond `parseDwarf`, and the `.reproj` SQLite *content*
-  (only `ReprojDb::open` is exercised, not queries against a valid db).
+- Not yet covered: the --rpc *method implementations* (`RpcServer::call`
+  in src/cli/rpc.cpp runs the real CLI pipeline — only reachable in the
+  riscv-decomp exe, so the fuzz stub covers the wire format but not
+  decompile/disasm/rename end-to-end), DWARF consumed via
+  `ElfFile` beyond `parseDwarf`, and deep `.reproj` content beyond the
+  exercised read/write surface above (import/export, --db-decompile).
 
 Each parse is wrapped in try/catch; parse *errors* are expected and ignored.
 Only hard crashes matter.

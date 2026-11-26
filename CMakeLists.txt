@@ -1863,3 +1863,12 @@ print('debug_names: --func dwmain ok; control stays sub_1038')
     set_tests_properties(names_func PROPERTIES
         FIXTURES_REQUIRED "names_elf;names_stripped_elf")
 endif()
+
+# ===========================================================================
+# rpcproto: JSON-lines RPC wire format extracted from src/cli/rpc.cpp into
+# libdc (include/dc/rpcproto.hpp + src/rpcproto.cpp) so the dc_fuzz harness
+# can exercise the --rpc parser/dispatch frame path. src/cli/rpc.cpp keeps
+# the method implementations and links against these primitives.
+# Self-contained EOF block appended to minimize merge friction.
+# ===========================================================================
+target_sources(dc PRIVATE src/rpcproto.cpp)

@@ -56,6 +56,7 @@
 #include "dc/project.hpp"
 #include "dc/retrace.hpp"
 #include "dc/retypes.hpp"
+#include "dc/rpcproto.hpp"
 #include "dc/rust.hpp"
 #include "dc/typefactory.hpp"
 
@@ -395,6 +396,27 @@ std::vector<std::vector<uint8_t>> syntheticSeeds() {
             "\"to\":\"0x2000\",\"xrefKind\":1}\n";
         addBytes(std::vector<uint8_t>(ops, ops + std::strlen(ops)));
     }
+    // ---- --rpc JSON-lines seeds (newline-delimited request frames) ----
+    // Exercises dc::rpcproto: JsonParser, param accessors, rpcHandleLine
+    // frame building (result + error paths), jsonDump round-trip.
+    {
+        const char* rpc =
+            "{\"id\":1,\"method\":\"ping\",\"params\":{}}\n"
+            "{\"id\":2,\"method\":\"inventory\",\"params\":{\"elf\":\"a.elf\"}}\n"
+            "{\"id\":3,\"method\":\"decompile\",\"params\":{\"elf\":\"a.elf\","
+            "\"func\":\"main\",\"withCallees\":true}}\n"
+            "{\"id\":4,\"method\":\"emulate\",\"params\":{\"elf\":\"a.elf\","
+            "\"func\":\"f\",\"args\":[1,\"x\",true,null,1e3]}}\n"
+            "{\"id\":5,\"method\":\"rename\",\"params\":{\"elf\":\"a.elf\","
+            "\"old\":\"main\",\"new\":\"entry\",\"dbFile\":\"x.reproj\"}}\n"
+            "{\"id\":6,\"method\":\"bogus\",\"params\":{}}\n"
+            "{\"id\":7,\"method\":\"inventory\",\"params\":{}}\n"
+            "{\"id\":8,\"params\":{}}\n"
+            "{\"id\":9007199254740993,\"method\":\"ping\"}\n"
+            "not json at all\n"
+            "{\"id\":9,\"method\":\"ping\",\"params\":{\"deep\":[[[[[]]]]]}}\n";
+        addBytes(std::vector<uint8_t>(rpc, rpc + std::strlen(rpc)));
+    }
     return seeds;
 }
 
@@ -652,10 +674,56 @@ struct Stats {
              parsedArchive = 0, parsedPcln = 0, parsedC = 0,
              parsedReproj = 0, gdbDispatches = 0,
              parsedTrace = 0, parsedProject = 0, parsedRetypes = 0,
-             parsedReops = 0;
+             parsedReops = 0, parsedRpc = 0;
 };
 
+// Stub --rpc method dispatcher for fuzzing the wire format (dc::rpcproto):
+// echoes extracted params back so rpcParam*/rpcRequestElf/rpcJsonScalar run
+// on attacker-controlled values, and throws RpcError on the same paths the
+// real RpcServer does (unknown method, missing elf, bad emulate args).
+Json rpcStubDispatch(const std::string& method, const Json& params) {
+    if (method == "ping") {
+        Json r = Json::objectV();
+        r.set("pong", Json::booleanV(true));
+        return r;
+    }
+    if (method != "inventory" && method != "decompile" &&
+        method != "disasm" && method != "xrefs" && method != "callers" &&
+        method != "callees" && method != "emulate" && method != "rename" &&
+        method != "setType") {
+        throw RpcError("unknown method '" + method + "'");
+    }
+    Json r = Json::objectV();
+    r.set("method", Json::stringV(method));
+    // Forces rpcRequestElf (throws RpcError when no binary is named).
+    r.set("elf", Json::stringV(rpcRequestElf(params, "")));
+    r.set("func", Json::stringV(rpcParamString(params, "func")));
+    r.set("dbFile", Json::stringV(rpcParamString(params, "dbFile")));
+    r.set("flag", Json::booleanV(rpcParamBool(params, "withCallees")));
+    if (method == "emulate") {
+        if (const Json* a = rpcParam(params, "args");
+            a && a->type == Json::Type::Arr) {
+            Json out = Json::arrayV();
+            for (const Json& v : a->arr) {
+                out.arr.push_back(Json::stringV(rpcJsonScalar(v)));
+            }
+            r.set("args", std::move(out));
+        }
+    }
+    if (method == "decompile" || method == "disasm" ||
+        method == "callers" || method == "callees") {
+        // The real server requires params.func for these.
+        if (rpcParamString(params, "func").empty())
+            throw RpcError(method + " requires params.func");
+    }
+    return r;
+}
+
 void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
+    const bool trace = std::getenv("FUZZ_TRACE") != nullptr;
+    auto mark = [&](const char* tag) {
+        if (trace) std::cerr << "  [" << tag << "]\n";
+    };
     const std::string tmpBin = "fuzz-tmp.bin";
     const std::string tmpDb = "fuzz-tmp.reproj";
 
@@ -666,6 +734,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
                 static_cast<std::streamsize>(buf.size()));
     }
 
+    mark("BinaryImage");
     // ---- BinaryImage::load: format sniffing + materialization ----
     try {
         Result<BinaryImage> img = BinaryImage::load(tmpBin);
@@ -677,6 +746,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
     } catch (...) {
     }
 
+    mark("ElfFile");
     // ---- ElfFile::load + DWARF + emulator/GDB surface ----
     try {
         Result<ElfFile> elf = ElfFile::load(tmpBin);
@@ -716,6 +786,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
     } catch (...) {
     }
 
+    mark("PDB 7.0 ");
     // ---- PDB 7.0 (MSF) ----
     try {
         Result<PdbFile> pdb = PdbFile::load(std::span<const uint8_t>(buf));
@@ -723,6 +794,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
     } catch (...) {
     }
 
+    mark("ar / COFF archive ----");
     // ---- ar / COFF archive ----
     try {
         Result<ArchiveFile> ar = ArchiveFile::parse(
@@ -731,6 +803,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
     } catch (...) {
     }
 
+    mark("Go pclntab ");
     // ---- Go pclntab (raw bytes) ----
     try {
         Result<GoPclnTab> tab =
@@ -739,6 +812,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
     } catch (...) {
     }
 
+    mark("DWARF sections ");
     // ---- DWARF sections (mutant bytes as .debug_info/.debug_abbrev/...) ----
     try {
         (void)parseDwarfSections(
@@ -748,6 +822,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
     } catch (...) {
     }
 
+    mark("C11 header parser ");
     // ---- C11 header parser (mutant bytes as "text") ----
     try {
         static TypeFactory tf;
@@ -763,6 +838,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
     } catch (...) {
     }
 
+    mark("Rust metadata heuristics + pclntab over ");
     // ---- Rust metadata heuristics + pclntab over ProgramView ----
     try {
         Result<BinaryImage> img = BinaryImage::load(tmpBin);
@@ -777,7 +853,13 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
     } catch (...) {
     }
 
-    // ---- .reproj database open (SQLite) ----
+    mark(".reproj database ");
+    // ---- .reproj database (SQLite via ReprojDb) ----
+    // open() runs pragmas + schema DDL + the meta version probe; when the
+    // mutant is a real database we also sweep the read surface (table
+    // scans, point queries, undo-stack probes) and a bounded set of
+    // analyst writes + undo/redo so loggedWrite/rowJson/applyDelta and the
+    // prepared-statement readers see attacker-influenced rows.
     try {
         {
             std::ofstream f(tmpDb, std::ios::binary | std::ios::trunc);
@@ -785,10 +867,62 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
                     static_cast<std::streamsize>(buf.size()));
         }
         Result<ReprojDb> db = ReprojDb::open(tmpDb);
-        if (db) st.parsedReproj++;
+        if (db) {
+            st.parsedReproj++;
+            // Derive probe addresses/strings from the mutant bytes.
+            uint64_t a = 0;
+            if (buf.size() >= 8) {
+                for (int i = 0; i < 8; i++) a |= uint64_t(buf[i]) << (8 * i);
+            }
+            const Addr probe = static_cast<Addr>(a);
+            std::string nm;
+            nm.reserve(32);
+            for (size_t i = 0; i < buf.size() && nm.size() < 32; i++) {
+                const uint8_t c = buf[i];
+                nm += (c >= 0x20 && c < 0x7F) ? char(c) : '_';
+            }
+            if (nm.empty()) nm = "fuzz";
+            (void)db->tableCounts();
+            (void)db->getMeta("schema_version");
+            (void)db->functions();
+            (void)db->symbols();
+            (void)db->items();
+            (void)db->segments();
+            (void)db->bookmarks();
+            (void)db->patches();
+            (void)db->canUndo();
+            (void)db->canRedo();
+            (void)db->undoName();
+            (void)db->redoName();
+            (void)db->getItem(probe);
+            (void)db->getFunction(probe);
+            (void)db->symbolsAt(probe);
+            (void)db->xrefsFrom(probe);
+            (void)db->xrefsTo(probe);
+            (void)db->commentsAt(probe);
+            (void)db->commentsInRange(0, ~uint64_t{0});
+            (void)db->itemsInRange(0, ~uint64_t{0});
+            (void)db->segmentBytes(1);
+            (void)db->readBytes(probe, 16);
+            // Bounded write surface: exercises transactions, undo logging
+            // (rowJson/rowToJson/applyJsonRow) and delta replay.
+            (void)db->addComment(probe, kCommentEol, nm);
+            (void)db->addBookmark(probe, nm);
+            (void)db->addXref(probe, probe + 4, kXrefCall);
+            Symbol sym;
+            sym.addr = probe;
+            sym.name = nm;
+            sym.kind = SymbolKind::Label;
+            (void)db->upsertSymbol(sym);
+            (void)db->setComment(probe, kCommentPre, nm);
+            (void)db->undo();
+            (void)db->redo();
+            (void)db->close();
+        }
     } catch (...) {
     }
 
+    mark(".retrace trace file ");
     // ---- .retrace trace file (TLV + FNV checksum; fuzz-hardened) ----
     // Mutations that keep the "DCRTRACE" magic get their checksum
     // re-fixed in mutate(), so these reach the TLV section parser.
@@ -798,6 +932,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
     } catch (...) {
     }
 
+    mark(".retypes type archive ");
     // ---- .retypes type archive ("RTYP" binary records) ----
     try {
         Result<RetypesArchive> rt = parseRetypes(buf);
@@ -805,6 +940,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
     } catch (...) {
     }
 
+    mark(".reproj project file ");
     // ---- .reproj project file ("DCPJ" versioned TLV sections) ----
     try {
         Result<ProjectData> pj = loadProject(tmpBin);
@@ -812,6 +948,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
     } catch (...) {
     }
 
+    mark(".reops collab sidecar ");
     // ---- .reops collab sidecar (JSON-lines op log) ----
     // SyncEngine::loadLog parses every line (two-phase: a corrupt line
     // fails the whole load) and records valid ops without applying.
@@ -822,8 +959,37 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
     } catch (...) {
     }
 
+    mark("--rpc JSON-lines wire format ");
+    // ---- --rpc JSON-lines wire format (dc::rpcproto) ----
+    // Each '\n'-separated line goes through rpcHandleLine with a stub
+    // dispatcher that exercises the param accessors; the whole buffer is
+    // also tried as a single line. Response frames are re-serialized via
+    // jsonDump so the emitter sees fuzzed values too.
+    try {
+        const std::string text(
+            reinterpret_cast<const char*>(buf.data()), buf.size());
+        size_t start = 0;
+        for (int i = 0; i < 64; ++i) {
+            const size_t nl = text.find('\n', start);
+            const std::string line =
+                (nl == std::string::npos)
+                    ? text.substr(start)
+                    : text.substr(start, nl - start);
+            start = (nl == std::string::npos) ? text.size() + 1 : nl + 1;
+            if (line.find_first_not_of(" \t\r") == std::string::npos)
+                continue;
+            Json resp = rpcHandleLine(line, rpcStubDispatch);
+            (void)jsonDump(resp);
+            st.parsedRpc++;
+            if (nl == std::string::npos) break;
+        }
+    } catch (...) {
+    }
+
     std::remove(tmpBin.c_str());
     std::remove(tmpDb.c_str());
+    std::remove((tmpDb + "-wal").c_str());
+    std::remove((tmpDb + "-shm").c_str());
 }
 
 // Preserve the current mutant so a hard crash leaves a repro file.
@@ -902,6 +1068,7 @@ int main(int argc, char** argv) {
                       << " proj=" << st.parsedProject
                       << " retypes=" << st.parsedRetypes
                       << " reops=" << st.parsedReops
+                      << " rpc=" << st.parsedRpc
                       << " gdb=" << st.gdbDispatches << "\n";
         }
     }

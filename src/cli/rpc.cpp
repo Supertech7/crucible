@@ -32,7 +32,8 @@
 
 #include "cli_internal.hpp"
 
-#include "dc/db.hpp"  // ReprojDb (rename/setType persistence)
+#include "dc/db.hpp"      // ReprojDb (rename/setType persistence)
+#include "dc/rpcproto.hpp"  // Json/JsonParser/jsonDump + frame builder
 
 #include <charconv>
 #include <cmath>
@@ -46,422 +47,11 @@ namespace dc {
 namespace clidetail {
 namespace {
 
-// ---------------------------------------------------------------------------
-// JSON value, parser, serializer (subset: null/bool/number/string/array/object)
-// ---------------------------------------------------------------------------
-
-struct Json {
-    enum class Type { Null, Bool, Num, Str, Arr, Obj };
-
-    Type type = Type::Null;
-    bool boolean = false;
-    double number = 0.0;
-    // Original literal text for numbers, preserved verbatim so large
-    // integer ids (>2^53) round-trip exactly through parse -> dump.
-    std::string numRaw;
-    std::string str;
-    std::vector<Json> arr;
-    std::vector<std::pair<std::string, Json>> obj;
-
-    static Json booleanV(bool b) {
-        Json j;
-        j.type = Type::Bool;
-        j.boolean = b;
-        return j;
-    }
-    static Json numberV(double n) {
-        Json j;
-        j.type = Type::Num;
-        j.number = n;
-        return j;
-    }
-    static Json stringV(std::string s) {
-        Json j;
-        j.type = Type::Str;
-        j.str = std::move(s);
-        return j;
-    }
-    static Json arrayV() {
-        Json j;
-        j.type = Type::Arr;
-        return j;
-    }
-    static Json objectV() {
-        Json j;
-        j.type = Type::Obj;
-        return j;
-    }
-
-    // Linear lookup is fine: request/response objects are small and flat.
-    const Json* find(const std::string& key) const {
-        if (type != Type::Obj) return nullptr;
-        for (const auto& [k, v] : obj) {
-            if (k == key) return &v;
-        }
-        return nullptr;
-    }
-    Json& set(const std::string& key, Json value) {
-        if (type != Type::Obj) {
-            *this = objectV();
-        }
-        for (auto& [k, v] : obj) {
-            if (k == key) {
-                v = std::move(value);
-                return v;
-            }
-        }
-        obj.emplace_back(key, std::move(value));
-        return obj.back().second;
-    }
-};
-
-class JsonParser {
-  public:
-    // Returns true on success; `out` holds the parsed value.
-    static bool parse(const std::string& text, Json& out) {
-        JsonParser p(text);
-        p.skipWs();
-        if (!p.value(out)) return false;
-        p.skipWs();
-        return p.pos_ == p.text_.size();
-    }
-
-  private:
-    explicit JsonParser(const std::string& text)
-        : text_(text), pos_(0), depth_(0) {}
-
-    const std::string& text_;
-    size_t pos_;
-    size_t depth_;
-
-    // Bounds recursion on attacker-controlled input.
-    static constexpr size_t kMaxDepth = 512;
-
-    void skipWs() {
-        while (pos_ < text_.size() &&
-               (text_[pos_] == ' ' || text_[pos_] == '\t' ||
-                text_[pos_] == '\n' || text_[pos_] == '\r')) {
-            ++pos_;
-        }
-    }
-    bool consume(char c) {
-        if (pos_ < text_.size() && text_[pos_] == c) {
-            ++pos_;
-            return true;
-        }
-        return false;
-    }
-    bool literal(const char* word) {
-        const size_t n = std::strlen(word);
-        if (text_.compare(pos_, n, word) == 0) {
-            pos_ += n;
-            return true;
-        }
-        return false;
-    }
-
-    bool value(Json& out) {
-        skipWs();
-        if (pos_ >= text_.size()) return false;
-        switch (text_[pos_]) {
-            case 'n':
-                if (!literal("null")) return false;
-                out = Json{};
-                return true;
-            case 't':
-                if (!literal("true")) return false;
-                out = Json::booleanV(true);
-                return true;
-            case 'f':
-                if (!literal("false")) return false;
-                out = Json::booleanV(false);
-                return true;
-            case '"':
-                return string(out);
-            case '[':
-            case '{': {
-                if (depth_ >= kMaxDepth) return false;
-                ++depth_;
-                const bool ok = text_[pos_] == '[' ? array(out) : object(out);
-                --depth_;
-                return ok;
-            }
-            default:
-                return number(out);
-        }
-    }
-
-    bool number(Json& out) {
-        // Strict JSON number grammar: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
-        const char* p = text_.data() + pos_;
-        const char* const end = text_.data() + text_.size();
-        auto digit = [&]() { return p < end && *p >= '0' && *p <= '9'; };
-        if (p < end && *p == '-') ++p;
-        if (p < end && *p == '0') {
-            ++p;
-        } else if (p < end && *p >= '1' && *p <= '9') {
-            while (digit()) ++p;
-        } else {
-            return false;
-        }
-        if (p < end && *p == '.') {
-            ++p;
-            if (!digit()) return false;
-            while (digit()) ++p;
-        }
-        if (p < end && (*p == 'e' || *p == 'E')) {
-            ++p;
-            if (p < end && (*p == '+' || *p == '-')) ++p;
-            if (!digit()) return false;
-            while (digit()) ++p;
-        }
-        char* strEnd = nullptr;
-        const double d = std::strtod(text_.data() + pos_, &strEnd);
-        if (strEnd != p || !std::isfinite(d)) return false;
-        out = Json::numberV(d);
-        out.numRaw.assign(text_.data() + pos_,
-                          static_cast<size_t>(p - (text_.data() + pos_)));
-        pos_ += static_cast<size_t>(p - (text_.data() + pos_));
-        return true;
-    }
-
-    // Decodes a \uXXXX escape into UTF-8, combining surrogate pairs.
-    static void appendUtf8(std::string& out, uint32_t cp) {
-        if (cp < 0x80) {
-            out += static_cast<char>(cp);
-        } else if (cp < 0x800) {
-            out += static_cast<char>(0xC0 | (cp >> 6));
-            out += static_cast<char>(0x80 | (cp & 0x3F));
-        } else if (cp < 0x10000) {
-            out += static_cast<char>(0xE0 | (cp >> 12));
-            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-            out += static_cast<char>(0x80 | (cp & 0x3F));
-        } else {
-            out += static_cast<char>(0xF0 | (cp >> 18));
-            out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-            out += static_cast<char>(0x80 | (cp & 0x3F));
-        }
-    }
-
-    bool hex4(uint32_t& cp) {
-        if (pos_ + 4 > text_.size()) return false;
-        cp = 0;
-        for (int i = 0; i < 4; ++i) {
-            const char c = text_[pos_++];
-            cp <<= 4;
-            if (c >= '0' && c <= '9') cp |= static_cast<uint32_t>(c - '0');
-            else if (c >= 'a' && c <= 'f') cp |= static_cast<uint32_t>(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') cp |= static_cast<uint32_t>(c - 'A' + 10);
-            else return false;
-        }
-        return true;
-    }
-
-    bool string(Json& out) {
-        if (!consume('"')) return false;
-        std::string s;
-        while (pos_ < text_.size()) {
-            const char c = text_[pos_++];
-            if (c == '"') {
-                out = Json::stringV(std::move(s));
-                return true;
-            }
-            if (c == '\\') {
-                if (pos_ >= text_.size()) return false;
-                const char e = text_[pos_++];
-                switch (e) {
-                    case '"': s += '"'; break;
-                    case '\\': s += '\\'; break;
-                    case '/': s += '/'; break;
-                    case 'b': s += '\b'; break;
-                    case 'f': s += '\f'; break;
-                    case 'n': s += '\n'; break;
-                    case 'r': s += '\r'; break;
-                    case 't': s += '\t'; break;
-                    case 'u': {
-                        uint32_t cp = 0;
-                        if (!hex4(cp)) return false;
-                        if (cp >= 0xD800 && cp <= 0xDBFF &&
-                            pos_ + 6 <= text_.size() &&
-                            text_[pos_] == '\\' && text_[pos_ + 1] == 'u') {
-                            pos_ += 2;
-                            uint32_t lo = 0;
-                            if (hex4(lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
-                                cp = 0x10000 + ((cp - 0xD800) << 10) +
-                                     (lo - 0xDC00);
-                            } else {
-                                cp = 0xFFFD;
-                            }
-                        } else if (cp >= 0xD800 && cp <= 0xDFFF) {
-                            cp = 0xFFFD;
-                        }
-                        appendUtf8(s, cp);
-                        break;
-                    }
-                    default:
-                        return false;
-                }
-            } else {
-                s += c;
-            }
-        }
-        return false;  // unterminated string
-    }
-
-    bool array(Json& out) {
-        if (!consume('[')) return false;
-        out = Json::arrayV();
-        skipWs();
-        if (consume(']')) return true;
-        while (true) {
-            Json elem;
-            if (!value(elem)) return false;
-            out.arr.push_back(std::move(elem));
-            skipWs();
-            if (consume(']')) return true;
-            if (!consume(',')) return false;
-        }
-    }
-
-    bool object(Json& out) {
-        if (!consume('{')) return false;
-        out = Json::objectV();
-        skipWs();
-        if (consume('}')) return true;
-        while (true) {
-            skipWs();
-            Json key;
-            if (!string(key)) return false;
-            skipWs();
-            if (!consume(':')) return false;
-            Json val;
-            if (!value(val)) return false;
-            out.obj.emplace_back(std::move(key.str), std::move(val));
-            skipWs();
-            if (consume('}')) return true;
-            if (!consume(',')) return false;
-        }
-    }
-};
-
-void jsonEscapeInto(std::string& out, const std::string& s) {
-    for (const unsigned char c : s) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    out += buf;
-                } else {
-                    out += static_cast<char>(c);
-                }
-        }
-    }
-}
-
-void jsonDumpInto(std::string& out, const Json& j) {
-    switch (j.type) {
-        case Json::Type::Null:
-            out += "null";
-            break;
-        case Json::Type::Bool:
-            out += j.boolean ? "true" : "false";
-            break;
-        case Json::Type::Num: {
-            if (!j.numRaw.empty()) {
-                out += j.numRaw;
-                break;
-            }
-            char buf[64];
-            const double ip = std::floor(j.number);
-            if (j.number == ip && std::abs(j.number) < 1e15) {
-                std::snprintf(buf, sizeof(buf), "%.0f", j.number);
-            } else {
-                std::snprintf(buf, sizeof(buf), "%.17g", j.number);
-            }
-            out += buf;
-            break;
-        }
-        case Json::Type::Str: {
-            out += '"';
-            jsonEscapeInto(out, j.str);
-            out += '"';
-            break;
-        }
-        case Json::Type::Arr:
-            out += '[';
-            for (size_t i = 0; i < j.arr.size(); ++i) {
-                if (i) out += ',';
-                jsonDumpInto(out, j.arr[i]);
-            }
-            out += ']';
-            break;
-        case Json::Type::Obj:
-            out += '{';
-            for (size_t i = 0; i < j.obj.size(); ++i) {
-                if (i) out += ',';
-                out += '"';
-                jsonEscapeInto(out, j.obj[i].first);
-                out += "\":";
-                jsonDumpInto(out, j.obj[i].second);
-            }
-            out += '}';
-            break;
-    }
-}
-
-std::string jsonDump(const Json& j) {
-    std::string out;
-    jsonDumpInto(out, j);
-    return out;
-}
-
-// ---------------------------------------------------------------------------
-// Request helpers
-// ---------------------------------------------------------------------------
-
-// Error thrown by handlers; caught per-request and turned into an
-// {"error":{"message":...}} frame.
-struct RpcError : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
-const Json* param(const Json& params, const char* key) {
-    return params.find(key);
-}
-
-std::string paramString(const Json& params, const char* key,
-                        const std::string& fallback = "") {
-    const Json* v = param(params, key);
-    if (!v || v->type != Json::Type::Str) return fallback;
-    return v->str;
-}
-
-bool paramBool(const Json& params, const char* key) {
-    const Json* v = param(params, key);
-    return v && v->type == Json::Type::Bool && v->boolean;
-}
-
-// The binary under operation. The extension sends `elf` (absolute path);
-// `path`/`file` are accepted as aliases, and a positional arg given at
-// spawn (--rpc <elf>) is the fallback.
-std::string requestElf(const Json& params, const std::string& fallback) {
-    for (const char* key : {"elf", "path", "file", "binary"}) {
-        const Json* v = param(params, key);
-        if (v && v->type == Json::Type::Str && !v->str.empty())
-            return v->str;
-    }
-    if (!fallback.empty()) return fallback;
-    throw RpcError("missing params.elf (no binary opened at spawn either)");
-}
+// The JSON value type, parser/serializer, request param helpers and the
+// per-line frame builder live in dc/rpcproto (include/dc/rpcproto.hpp,
+// src/rpcproto.cpp) so libdc consumers — including the dc_fuzz harness —
+// can exercise the wire format without linking the CLI. This file keeps
+// only the method implementations (ElfSession + RpcServer::call).
 
 // ---------------------------------------------------------------------------
 // Per-elf session: cached pipeline context + accumulated session edits
@@ -677,19 +267,6 @@ bool renameTargetExists(PipelineContext& ctx, const std::string& old) {
     return false;
 }
 
-// Stringify one JSON scalar for --emulate's numeric arg list.
-std::string jsonScalar(const Json& v) {
-    switch (v.type) {
-        case Json::Type::Str: return v.str;
-        case Json::Type::Num:
-            if (!v.numRaw.empty()) return v.numRaw;
-            return std::to_string(v.number);
-        case Json::Type::Bool: return v.boolean ? "true" : "false";
-        default:
-            throw RpcError("emulate args must be strings or numbers");
-    }
-}
-
 // Resolves a rename operand to an address for the .reproj write: numeric
 // operands pass through; names match functions, then objects, then
 // discovered symbols (externals have no address and return false).
@@ -767,7 +344,7 @@ struct RpcServer {
 
     // Remembers params.dbFile on the session when present.
     void noteDbFile(ElfSession& sess, const Json& params) {
-        const std::string db = paramString(params, "dbFile");
+        const std::string db = rpcParamString(params, "dbFile");
         if (!db.empty()) sess.dbFile = db;
     }
 
@@ -785,7 +362,7 @@ struct RpcServer {
         if (!kMethods.count(method)) {
             throw RpcError("unknown method '" + method + "'");
         }
-        const std::string elf = requestElf(params, defaultElf);
+        const std::string elf = rpcRequestElf(params, defaultElf);
         ElfSession& sess = sessionFor(elf);
         noteDbFile(sess, params);
 
@@ -802,10 +379,10 @@ struct RpcServer {
             return Json::stringV(trimSpaces(res.out));
         }
         if (method == "decompile") {
-            const std::string func = paramString(params, "func");
+            const std::string func = rpcParamString(params, "func");
             if (func.empty()) throw RpcError("decompile requires params.func");
             std::vector<std::string> tail;
-            if (paramBool(params, "withCallees")) tail.push_back("--with-callees");
+            if (rpcParamBool(params, "withCallees")) tail.push_back("--with-callees");
             tail.push_back("--func");
             tail.push_back(func);
             tail.push_back(elf);
@@ -813,7 +390,7 @@ struct RpcServer {
                 invokeChecked(sess, rawBase, std::move(tail)).out);
         }
         if (method == "disasm") {
-            const std::string func = paramString(params, "func");
+            const std::string func = rpcParamString(params, "func");
             if (func.empty()) throw RpcError("disasm requires params.func");
             return Json::stringV(invokeChecked(
                 sess, rawBase,
@@ -821,7 +398,7 @@ struct RpcServer {
         }
         if (method == "xrefs") {
             std::vector<std::string> tail{"--xrefs"};
-            const std::string func = paramString(params, "func");
+            const std::string func = rpcParamString(params, "func");
             if (!func.empty()) {
                 tail.push_back("--func");
                 tail.push_back(func);
@@ -831,27 +408,27 @@ struct RpcServer {
                 invokeChecked(sess, rawBase, std::move(tail)).out);
         }
         if (method == "callers") {
-            const std::string func = paramString(params, "func");
+            const std::string func = rpcParamString(params, "func");
             if (func.empty()) throw RpcError("callers requires params.func");
             return Json::stringV(invokeChecked(
                 sess, rawBase,
                 {"--list-callers", "--func", func, elf}).out);
         }
         if (method == "callees") {
-            const std::string func = paramString(params, "func");
+            const std::string func = rpcParamString(params, "func");
             if (func.empty()) throw RpcError("callees requires params.func");
             return Json::stringV(invokeChecked(
                 sess, rawBase,
                 {"--list-callees", "--func", func, elf}).out);
         }
         if (method == "emulate") {
-            const std::string func = paramString(params, "func");
+            const std::string func = rpcParamString(params, "func");
             if (func.empty()) throw RpcError("emulate requires params.func");
             std::vector<std::string> tail{"--emulate", func};
-            const Json* args = param(params, "args");
+            const Json* args = rpcParam(params, "args");
             if (args && args->type == Json::Type::Arr) {
                 for (const Json& a : args->arr) {
-                    tail.push_back(jsonScalar(a));
+                    tail.push_back(rpcJsonScalar(a));
                 }
             }
             tail.push_back(elf);
@@ -872,15 +449,15 @@ struct RpcServer {
                     const Json& params) {
         std::string key, val;
         if (isRename) {
-            key = paramString(params, "old");
-            val = paramString(params, "new");
-            if (key.empty()) key = paramString(params, "func");
-            if (val.empty()) val = paramString(params, "sig");
+            key = rpcParamString(params, "old");
+            val = rpcParamString(params, "new");
+            if (key.empty()) key = rpcParamString(params, "func");
+            if (val.empty()) val = rpcParamString(params, "sig");
         } else {
-            key = paramString(params, "func");
-            val = paramString(params, "sig");
-            if (key.empty()) key = paramString(params, "old");
-            if (val.empty()) val = paramString(params, "new");
+            key = rpcParamString(params, "func");
+            val = rpcParamString(params, "sig");
+            if (key.empty()) key = rpcParamString(params, "old");
+            if (val.empty()) val = rpcParamString(params, "new");
         }
         if (key.empty() || val.empty()) {
             throw RpcError(isRename
@@ -964,48 +541,13 @@ struct RpcServer {
     }
 };
 
-// Builds the response frame for one request line.
+// Builds the response frame for one request line (dc::rpcHandleLine does
+// the parse/dispatch/error-frame work; the handler is RpcServer::call).
 Json handleLine(const std::string& line, RpcServer& srv) {
-    Json req;
-    if (!JsonParser::parse(line, req) || req.type != Json::Type::Obj) {
-        Json resp = Json::objectV();
-        resp.set("id", Json{});
-        Json err = Json::objectV();
-        err.set("message", Json::stringV("parse error: not a JSON object"));
-        resp.set("error", std::move(err));
-        return resp;
-    }
-    Json resp = Json::objectV();
-    if (const Json* id = req.find("id")) {
-        resp.obj.emplace_back("id", *id);
-    } else {
-        resp.set("id", Json{});
-    }
-    try {
-        const Json* m = req.find("method");
-        if (!m || m->type != Json::Type::Str || m->str.empty()) {
-            throw RpcError("missing method");
-        }
-        const Json* p = req.find("params");
-        static const Json emptyParams = Json::objectV();
-        const Json& params =
-            (p && p->type == Json::Type::Obj) ? *p : emptyParams;
-        resp.set("result", srv.call(m->str, params));
-    } catch (const RpcError& e) {
-        Json err = Json::objectV();
-        err.set("message", Json::stringV(e.what()));
-        resp.set("error", std::move(err));
-    } catch (const std::exception& e) {
-        Json err = Json::objectV();
-        err.set("message", Json::stringV(std::string("internal error: ") +
-                                       e.what()));
-        resp.set("error", std::move(err));
-    } catch (...) {
-        Json err = Json::objectV();
-        err.set("message", Json::stringV("internal error"));
-        resp.set("error", std::move(err));
-    }
-    return resp;
+    return rpcHandleLine(
+        line, [&srv](const std::string& method, const Json& params) {
+            return srv.call(method, params);
+        });
 }
 
 }  // namespace
