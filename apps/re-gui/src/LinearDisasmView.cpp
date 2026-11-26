@@ -46,9 +46,9 @@ void LinearDisasmView::rebuild() {
         auto* addrItem = new QTableWidgetItem(
             QStringLiteral("0x%1").arg(line.addr, 0, 16));
         addrItem->setData(Qt::UserRole, QVariant::fromValue(line.addr));
-        addrItem->setForeground(QColor(0x9c, 0xd6));
+        addrItem->setForeground(QColor(0x9c, 0xd6, 0xff));
         auto* bytesItem = new QTableWidgetItem(line.bytes);
-        bytesItem->setForeground(QColor(0x6a, 0x99));
+        bytesItem->setForeground(QColor(0x6a, 0x99, 0x6a));
         auto* textItem = new QTableWidgetItem(line.text);
         setItem(r, 0, addrItem);
         setItem(r, 1, bytesItem);

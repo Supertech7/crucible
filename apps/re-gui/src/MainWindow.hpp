@@ -4,6 +4,8 @@
 // dock (left), Strings dock (right), Linear Disassembly dock (bottom).
 // Owns the WorkspaceController and wires view signals to it.
 
+#include "dc/arch.hpp"
+
 #include <QMainWindow>
 
 class WorkspaceController;

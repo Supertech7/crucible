@@ -54,9 +54,13 @@ void MainWindow::buildUi() {
     stringsDock_ = new StringsDock(this);
     addDockWidget(Qt::RightDockWidgetArea, stringsDock_);
 
-    // Linear disassembly (bottom).
+    // Linear disassembly (bottom) — the view itself is a QTableWidget,
+    // so it needs a QDockWidget wrapper to live in a dock area.
     disasmView_ = new LinearDisasmView(this);
-    addDockWidget(Qt::BottomDockWidgetArea, disasmView_);
+    auto* disasmDock = new QDockWidget(QStringLiteral("Disassembly"), this);
+    disasmDock->setObjectName(QStringLiteral("DisasmDock"));
+    disasmDock->setWidget(disasmView_);
+    addDockWidget(Qt::BottomDockWidgetArea, disasmDock);
 
     // Menu bar.
     QMenu* fileMenu = menuBar()->addMenu(QStringLiteral("&File"));
@@ -158,7 +162,7 @@ void MainWindow::onFunctionActivated(dc::Addr addr) {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
-    const QSettings settings(QStringLiteral("dc"), QStringLiteral("re-gui"));
+    QSettings settings(QStringLiteral("dc"), QStringLiteral("re-gui"));
     settings.setValue(QStringLiteral("geometry"), saveGeometry());
     settings.setValue(QStringLiteral("windowState"), saveState());
     QMainWindow::closeEvent(event);
