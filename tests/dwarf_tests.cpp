@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -2236,6 +2237,430 @@ void testDwarfTypes() {
     CHECK(tf.memberIndexAt(*outerId, 9 * 8, 32) == 1);
 }
 
+// ---- .debug_names accelerator index (DWARF5 §6.1) ------------------------
+//
+// Synthetic DWARF5 .debug_names sections in the final spec layout: a
+// counts header (comp/local-TU/foreign-TU counts, bucket_count, name_count,
+// abbrev_table_size, augmentation_string_size) followed by derived-offset
+// tables — CU offsets, local TU offsets, foreign TU signatures, buckets,
+// hashes, string offsets (.debug_str), entry offsets (entry-pool
+// relative), the abbrev table, and the entry pool. See the layout comment
+// in src/dwarf.cpp.
+//
+// The fixed abbrev table below mirrors what producers emit:
+//   1: CU(data4) + die(data4)        2: TU(data4) + die(data4)
+//   3: die(data4) only               4: CU(data4) + die(ref4)
+//   5: CU(data4) + die(ref_addr)     6: CU(data4) + die(sec_offset)
+//   7: CU(udata) + die(udata)        8: die(ref_addr) only
+//   9: CU(data4) + die(strx)         10: CU(data4) + die(data4) + parent(ref_udata)
+
+struct NamesAbbrevDef {
+    uint64_t code;
+    std::vector<std::pair<uint64_t, uint64_t>> attrs;  // (DW_IDX, form)
+};
+const NamesAbbrevDef kNamesAbbrevDefs[] = {
+    {1,  {{0x01, 0x06}, {0x03, 0x06}}},
+    {2,  {{0x02, 0x06}, {0x03, 0x06}}},
+    {3,  {{0x03, 0x06}}},
+    {4,  {{0x01, 0x06}, {0x03, 0x13}}},
+    {5,  {{0x01, 0x06}, {0x03, 0x10}}},
+    {6,  {{0x01, 0x06}, {0x03, 0x17}}},
+    {7,  {{0x01, 0x0f}, {0x03, 0x0f}}},
+    {8,  {{0x03, 0x10}}},
+    {9,  {{0x01, 0x06}, {0x03, 0x1a}}},
+    {10, {{0x01, 0x06}, {0x03, 0x06}, {0x04, 0x15}}},
+};
+
+const NamesAbbrevDef* namesAbbrev(uint64_t code) {
+    for (const auto& d : kNamesAbbrevDefs)
+        if (d.code == code) return &d;
+    return nullptr;
+}
+
+// .debug_str blob for the name index: string -> offset map plus bytes.
+struct NamesPool {
+    std::vector<uint8_t> sec;
+    std::unordered_map<std::string, uint32_t> offs;
+    uint32_t add(const std::string& s) {
+        const auto it = offs.find(s);
+        if (it != offs.end()) return it->second;
+        const uint32_t o = static_cast<uint32_t>(sec.size());
+        sec.insert(sec.end(), s.begin(), s.end());
+        sec.push_back(0);
+        offs.emplace(s, o);
+        return o;
+    }
+};
+
+// One entry-pool entry: abbrev code plus one raw value per abbrev attr
+// (in abbrev order). `vals` must match the abbrev's attribute count.
+struct NamesHit {
+    uint64_t code;
+    std::vector<uint64_t> vals;
+};
+struct NamesName {
+    std::string str;
+    std::vector<NamesHit> hits;  // entry-pool chain for this name
+};
+
+// Emits one attribute value in the given DW_FORM encoding (the forms used
+// by kNamesAbbrevDefs plus a few extras for malformed coverage).
+void emitNamesForm(Buf& b, uint64_t form, uint64_t v) {
+    switch (form) {
+        case 0x0b: b.u8(static_cast<uint8_t>(v)); break;      // data1
+        case 0x05: b.u16(static_cast<uint16_t>(v)); break;    // data2
+        case 0x07: case 0x14: b.u64(v); break;                // data8/ref8
+        case 0x0c: b.u8(static_cast<uint8_t>(v)); break;      // flag
+        case 0x19: break;                                     // flag_present
+        case 0x25: case 0x29: b.u8(static_cast<uint8_t>(v)); break;
+        case 0x26: case 0x2a: b.u16(static_cast<uint16_t>(v)); break;
+        case 0x27: case 0x2b:
+            b.u8(static_cast<uint8_t>(v)); b.u8(0); b.u8(0); break;
+        case 0x0f: case 0x15: case 0x1a: case 0x1b: case 0x22:
+        case 0x23:
+            b.uleb(v); break;                                 // udata/indexed
+        case 0x08: {                                          // string
+            for (char c : std::to_string(v)) b.u8(static_cast<uint8_t>(c));
+            b.u8(0);
+            break;
+        }
+        default:                                              // 4-byte forms
+            b.u32(static_cast<uint32_t>(v));
+            break;
+    }
+}
+
+// Builds the fixed abbrev table used by kNamesAbbrevDefs: (code, tag,
+// (idx,form)*, (0,0)) — no has-children byte, per the .debug_names spec.
+std::vector<uint8_t> makeNamesAbbrevSec() {
+    Buf b;
+    for (const auto& d : kNamesAbbrevDefs) {
+        b.uleb(d.code);
+        b.uleb(0x2e);  // DW_TAG_subprogram (tag value is informational here)
+        for (const auto& a : d.attrs) {
+            b.uleb(a.first);
+            b.uleb(a.second);
+        }
+        b.uleb(0);
+        b.uleb(0);
+    }
+    b.uleb(0);  // end of abbrev table
+    return b.b;
+}
+
+// Builds a .debug_names section. `cus`/`localTus` are the CU/TU offset
+// table entries (.debug_info offsets); `foreignTus` emits that many
+// 8-byte signatures (content irrelevant — the parser skips them).
+// `bucketCount` > 0 adds the bucket+hash arrays. `augSize` writes a
+// nonzero augmentation_string_size field (align4 bytes of payload).
+// String offsets are taken from `pool`; entry offsets are computed from
+// the emitted entry pool.
+std::vector<uint8_t> makeDebugNames(
+    const NamesPool& pool, const std::vector<NamesName>& names,
+    uint16_t version = 5, const std::vector<uint32_t>& cus = {0},
+    const std::vector<uint32_t>& localTus = {}, uint32_t foreignTus = 0,
+    uint32_t bucketCount = 0, uint32_t augSize = 0) {
+    const auto abbrevSec = makeNamesAbbrevSec();
+    const size_t abbrevSize = abbrevSec.size();
+
+    // Entry pool + per-name entry offsets (relative to pool start).
+    Buf poolBuf;
+    std::vector<uint32_t> entryRels(names.size());
+    for (size_t i = 0; i < names.size(); ++i) {
+        entryRels[i] = static_cast<uint32_t>(poolBuf.tell());
+        for (const NamesHit& h : names[i].hits) {
+            const NamesAbbrevDef* def = namesAbbrev(h.code);
+            if (!def || h.vals.size() != def->attrs.size()) continue;
+            poolBuf.uleb(h.code);
+            for (size_t k = 0; k < def->attrs.size(); ++k)
+                emitNamesForm(poolBuf, def->attrs[k].second, h.vals[k]);
+        }
+        poolBuf.uleb(0);  // end of this name's entry chain
+    }
+
+    // Layout sizes (dwarf32: offsetSize = 4).
+    const uint64_t augBytes = (static_cast<uint64_t>(augSize) + 3) & ~3ull;
+    const uint64_t cuBytes =
+        (cus.size() + localTus.size()) * 4 + foreignTus * 8;
+    const uint64_t bucketBytes = bucketCount * 4;
+    const uint64_t hashBytes = bucketCount != 0 ? names.size() * 4 : 0;
+    const uint64_t strOffsBytes = names.size() * 4;
+    const uint64_t entryOffsBytes = names.size() * 4;
+
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0);                                     // unit_length (patched)
+    b.u16(version);
+    b.u16(0);                                     // padding
+    b.u32(static_cast<uint32_t>(cus.size()));
+    b.u32(static_cast<uint32_t>(localTus.size()));
+    b.u32(foreignTus);
+    b.u32(bucketCount);
+    b.u32(static_cast<uint32_t>(names.size()));
+    b.u32(static_cast<uint32_t>(abbrevSize));
+    b.u32(augSize);
+    for (uint64_t i = 0; i < augBytes; ++i) b.u8(0);  // augmentation string
+    for (uint32_t c : cus) b.u32(c);
+    for (uint32_t t : localTus) b.u32(t);
+    for (uint32_t i = 0; i < foreignTus; ++i) b.u64(0x1122334455667788ull + i);
+    for (uint32_t i = 0; i < bucketCount; ++i) b.u32(0);   // buckets
+    if (bucketCount != 0)
+        for (size_t i = 0; i < names.size(); ++i) b.u32(0);  // hashes
+    for (const auto& n : names) b.u32(pool.offs.at(n.str));  // string offsets
+    for (uint32_t e : entryRels) b.u32(e);                    // entry offsets
+    for (uint8_t x : abbrevSec) b.u8(x);                      // abbrev table
+    for (uint8_t x : poolBuf.b) b.u8(x);                      // entry pool
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    return b.b;
+}
+
+void checkNamesHit(const dc::DwarfNameHit& h, uint64_t cu, uint64_t die,
+                   bool absolute = false) {
+    CHECK(h.cuOffset == cu);
+    CHECK(h.dieOffset == die);
+    CHECK(h.dieOffsetAbsolute == absolute);
+}
+
+// Basic index: two CUs, a local TU, a foreign TU, mixed abbrev forms,
+// chained entries, and names exercising every resolution rule.
+void testDebugNames() {
+    using namespace dc;
+    NamesPool pool;
+
+    std::vector<NamesName> names;
+    names.push_back({"greet", {{1, {1, 0x2e}}}});        // CU1 -> 0x80
+    names.push_back({"_Z5greetv", {{1, {0, 0x30}}}});    // linkage spelling
+    names.push_back({"who", {{1, {0, 0x10}}, {1, {1, 0x14}}}});  // chain
+    names.push_back({"localt", {{2, {0, 0x50}}}});       // local TU -> 0x100
+    names.push_back({"ftu", {{2, {1, 0x60}}}});          // foreign TU: skip
+    names.push_back({"ref4die", {{4, {0, 0x44}}}});      // die ref4 form
+    names.push_back({"absdie", {{5, {0, 0x1234}}}});     // ref_addr absolute
+    names.push_back({"secoff", {{6, {1, 0x55}}}});       // sec_offset absolute
+    names.push_back({"udata", {{7, {0, 0x66}}}});        // udata forms
+    names.push_back({"absonly", {{8, {0x9999}}}});       // abs, no CU attr
+    names.push_back({"strxdie", {{9, {0, 0x77}}}});      // strx form consumed
+    names.push_back({"withparent", {{10, {0, 0x88, 3}}}});  // + parent uleb
+    names.push_back({"spilled", {{3, {0x55}}}});         // no unit attr, 2 CUs
+    names.push_back({"ghost", {}});                      // empty chain: absent
+
+    // Register all strings in the pool.
+    for (const auto& n : names) pool.add(n.str);
+
+    const auto sec = makeDebugNames(
+        pool, names, 5, {0x40, 0x80}, {0x100}, 1, 4);
+
+    // Need a CU-bearing DwarfInfo: reuse the standard v4 fixture. The
+    // name-table strings live in pool.sec, which is passed as .debug_str
+    // (the DIE-side strings degrade to garbage — irrelevant here).
+    const Strs ss;
+    const auto abbrev = makeAbbrev(0x17);
+    const auto info = makeInfo(4, 4, 0x17, ss, 0);
+    const DwarfInfo di = parseDwarfSections(info, abbrev, pool.sec, {},
+                                            {}, {}, {}, {}, {}, {}, sec);
+    CHECK(di.ok);
+    CHECK(di.hasDebugNames);
+    // 14 name-table entries minus the unresolvable ones: "ftu" (foreign
+    // TU signature only), "absonly"/"spilled" (no unit attr with 2 CUs),
+    // "ghost" (empty entry chain).
+    CHECK(di.nameIndex.size() == 10);
+    CHECK(di.lookupName("greet").size() == 1);
+    {
+        const auto h = di.lookupName("greet");
+        checkNamesHit(h[0], 0x80, 0x2e);
+        // linkage spelling hits CU0's DIE.
+        const auto l = di.lookupLinkageName("_Z5greetv");
+        CHECK(l.size() == 1);
+        checkNamesHit(l[0], 0x40, 0x30);
+        // lookupName on the mangled spelling works too (same map).
+        const auto m = di.lookupName("_Z5greetv");
+        CHECK(m.size() == 1);
+        checkNamesHit(m[0], 0x40, 0x30);
+    }
+    CHECK(di.lookupName("who").size() == 2);
+    {
+        const auto h = di.lookupName("who");
+        checkNamesHit(h[0], 0x40, 0x10);
+        checkNamesHit(h[1], 0x80, 0x14);
+    }
+    CHECK(di.lookupName("localt").size() == 1);
+    checkNamesHit(di.lookupName("localt")[0], 0x100, 0x50);
+    CHECK(di.lookupName("ftu").empty());       // foreign TU unresolvable
+    CHECK(di.lookupName("ref4die").size() == 1);
+    checkNamesHit(di.lookupName("ref4die")[0], 0x40, 0x44);
+    CHECK(di.lookupName("absdie").size() == 1);
+    {
+        const auto h = di.lookupName("absdie");
+        CHECK(h[0].dieOffsetAbsolute);
+        CHECK(h[0].dieOffset == 0x1234);
+    }
+    CHECK(di.lookupName("secoff").size() == 1);
+    CHECK(di.lookupName("secoff")[0].dieOffsetAbsolute);
+    CHECK(di.lookupName("udata").size() == 1);
+    checkNamesHit(di.lookupName("udata")[0], 0x40, 0x66);
+    // "absonly": no CU/TU attr, 2 CUs -> implicit-CU rule doesn't apply.
+    CHECK(di.lookupName("absonly").empty());
+    CHECK(di.lookupName("strxdie").size() == 1);
+    checkNamesHit(di.lookupName("strxdie")[0], 0x40, 0x77);
+    CHECK(di.lookupName("withparent").size() == 1);
+    checkNamesHit(di.lookupName("withparent")[0], 0x40, 0x88);
+    CHECK(di.lookupName("spilled").empty());   // ambiguous unit
+    CHECK(di.lookupName("ghost").empty());     // empty entry chain
+    CHECK(di.lookupName("nonexistent").empty());
+}
+
+// Single-CU index: entries without a unit attribute implicitly refer to
+// CU 0; absolute die offsets still resolve.
+void testDebugNamesImplicitCu() {
+    using namespace dc;
+    NamesPool pool;
+    std::vector<NamesName> names;
+    names.push_back({"solo", {{3, {0x77}}}});          // die only
+    names.push_back({"soloabs", {{8, {0x4321}}}});    // abs die only
+    for (const auto& n : names) pool.add(n.str);
+    const auto sec = makeDebugNames(pool, names, 5, {0x40});
+    const Strs ss;
+    const auto abbrev = makeAbbrev(0x17);
+    const auto info = makeInfo(4, 4, 0x17, ss, 0);
+    const DwarfInfo di = parseDwarfSections(info, abbrev, pool.sec, {},
+                                            {}, {}, {}, {}, {}, {}, sec);
+    CHECK(di.hasDebugNames);
+    const auto s = di.lookupName("solo");
+    CHECK(s.size() == 1);
+    checkNamesHit(s[0], 0x40, 0x77);
+    const auto a = di.lookupName("soloabs");
+    CHECK(a.size() == 1);
+    CHECK(a[0].dieOffsetAbsolute);
+    CHECK(a[0].dieOffset == 0x4321);
+}
+
+// Augmentation string + multi-unit section: a nonzero augmentation size
+// must be skipped (align4), and concatenated index units all decode.
+void testDebugNamesMultiUnit() {
+    using namespace dc;
+    NamesPool pool;
+    std::vector<NamesName> n1{{"one", {{1, {0, 0x11}}}}};
+    std::vector<NamesName> n2{{"two", {{1, {0, 0x22}}}}};
+    pool.add("one");
+    pool.add("two");
+    auto sec1 = makeDebugNames(pool, n1, 5, {0x10}, {}, 0, 0, 5);  // augSize 5
+    auto sec2 = makeDebugNames(pool, n2, 5, {0x20});
+    sec1.insert(sec1.end(), sec2.begin(), sec2.end());
+    const Strs ss;
+    const auto abbrev = makeAbbrev(0x17);
+    const auto info = makeInfo(4, 4, 0x17, ss, 0);
+    const DwarfInfo di = parseDwarfSections(info, abbrev, pool.sec, {},
+                                            {}, {}, {}, {}, {}, {}, sec1);
+    CHECK(di.lookupName("one").size() == 1);
+    checkNamesHit(di.lookupName("one")[0], 0x10, 0x11);
+    CHECK(di.lookupName("two").size() == 1);
+    checkNamesHit(di.lookupName("two")[0], 0x20, 0x22);
+}
+
+// Malformed/truncated .debug_names inputs: never crash, partial results
+// where possible.
+void testDebugNamesMalformed() {
+    using namespace dc;
+    NamesPool pool;
+    std::vector<NamesName> names;
+    names.push_back({"alpha", {{1, {0, 0x11}}}});
+    names.push_back({"beta", {{1, {0, 0x22}}}});
+    for (const auto& n : names) pool.add(n.str);
+    const auto good = makeDebugNames(pool, names, 5, {0x40}, {}, 0, 4);
+
+    const Strs ss;
+    const auto abbrev = makeAbbrev(0x17);
+    const auto info = makeInfo(4, 4, 0x17, ss, 0);
+    auto parse = [&](const std::vector<uint8_t>& sec) {
+        return parseDwarfSections(info, abbrev, pool.sec, {},
+                                  {}, {}, {}, {}, {}, {}, sec);
+    };
+
+    {   // version != 5: index unit skipped, section still "present".
+        auto bad = good;
+        bad[4] = 4; bad[5] = 0;
+        const DwarfInfo di = parse(bad);
+        CHECK(di.hasDebugNames);
+        CHECK(di.nameIndex.empty());
+    }
+    {   // dwarf64 unit_length marker: whole section rejected.
+        auto bad = good;
+        bad[0] = 0xff; bad[1] = 0xff; bad[2] = 0xff; bad[3] = 0xff;
+        const DwarfInfo di = parse(bad);
+        CHECK(di.hasDebugNames);
+        CHECK(di.nameIndex.empty());
+    }
+    {   // unit_length larger than the section: rejected outright.
+        auto bad = good;
+        bad[0] = 0xff; bad[1] = 0xff; bad[2] = 0xff; bad[3] = 0x7f;
+        const DwarfInfo di = parse(bad);
+        CHECK(di.nameIndex.empty());
+    }
+    {   // Truncated mid-entry-pool: unit_length claims more than remains.
+        const auto trunc = std::vector<uint8_t>(good.begin(), good.end() - 3);
+        const DwarfInfo di = parse(trunc);
+        CHECK(di.nameIndex.empty());
+    }
+    {   // Inflated name_count pushes entriesBase past unitEnd: skipped.
+        auto bad = good;
+        bad[24] = 0xff; bad[25] = 0xff; bad[26] = 0xff; bad[27] = 0x7f;
+        const DwarfInfo di = parse(bad);
+        CHECK(di.nameIndex.empty());
+    }
+    {   // Inflated abbrev_table_size likewise.
+        auto bad = good;
+        bad[28] = 0xff; bad[29] = 0xff; bad[30] = 0xff; bad[31] = 0x7f;
+        const DwarfInfo di = parse(bad);
+        CHECK(di.nameIndex.empty());
+    }
+    {   // Out-of-range entry offset for "alpha" only: beta still resolves.
+        // Layout: header 36B + aug 0 + cu table 4B + buckets 16B +
+        // hashes 8B + strOffs 8B -> entryOffsBase = 72; entry offset for
+        // name 0 sits at 72.
+        auto bad = good;
+        bad[72] = 0xf0; bad[73] = 0xff; bad[74] = 0xff; bad[75] = 0x7f;
+        const DwarfInfo di = parse(bad);
+        CHECK(di.lookupName("alpha").empty());
+        CHECK(di.lookupName("beta").size() == 1);
+    }
+    {   // Bogus abbrev code in the entry pool: chain abandoned, name absent.
+        // Entry pool starts after: 36 + 4 + 16 + 8 + 8 + 8 + abbrevSize.
+        // abbrevSize = makeNamesAbbrevSec().size(); compute it directly.
+        const auto abbr = makeNamesAbbrevSec();
+        const size_t poolStart = 36 + 4 + 16 + 8 + 8 + 8 + abbr.size();
+        auto bad = good;
+        bad[poolStart] = 0x7f;  // abbrev code not in the table
+        const DwarfInfo di = parse(bad);
+        CHECK(di.lookupName("alpha").empty());
+        CHECK(di.lookupName("beta").size() == 1);
+    }
+    {   // Out-of-range string offset: name resolves to "" -> skipped.
+        // strOffsBase = 36 + 4 + 16 + 8 = 64; name 0's offset at 64.
+        auto bad = good;
+        bad[64] = 0xff; bad[65] = 0xff; bad[66] = 0xff; bad[67] = 0x7f;
+        const DwarfInfo di = parse(bad);
+        CHECK(di.lookupName("alpha").empty());
+        CHECK(di.lookupName("beta").size() == 1);
+    }
+    {   // Garbage bytes where the header should be.
+        const DwarfInfo di = parse(std::vector<uint8_t>(64, 0xa5));
+        CHECK(!di.hasDebugNames || di.nameIndex.empty());
+        CHECK(di.ok);  // DIE sections unaffected
+    }
+    {   // Empty section -> flag clear.
+        const DwarfInfo di = parse({});
+        CHECK(!di.hasDebugNames);
+        CHECK(di.nameIndex.empty());
+        CHECK(di.ok);
+    }
+    {   // Names section without DIE sections: flag set, index empty.
+        const DwarfInfo di = parseDwarfSections({}, {}, pool.sec, {},
+                                                {}, {}, {}, {}, {}, {}, good);
+        CHECK(di.hasDebugNames);
+        CHECK(di.nameIndex.empty());
+        CHECK(!di.ok);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2254,6 +2679,10 @@ int main() {
     testSplitDwarf();
     testLineApi();
     testDwarfTypes();
+    testDebugNames();
+    testDebugNamesImplicitCu();
+    testDebugNamesMultiUnit();
+    testDebugNamesMalformed();
     if (failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;

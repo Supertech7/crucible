@@ -2237,6 +2237,350 @@ std::vector<DwarfLineRow> parseLineRows(std::span<const uint8_t> sec,
     return rows;
 }
 
+// ---- .debug_names accelerator index (DWARF5 §6.1) ------------------------
+//
+// Only the final DWARF5 layout is supported (header version 5, dwarf32):
+// the header carries unit *counts*, and every table offset is derived from
+// them — the pre-standard draft layout with explicit
+// hash_table_offset/name_table_offset/abbrev_table_offset/
+// entry_pool_offset fields is rejected, as is dwarf64 (unit_length ==
+// 0xffffffff) and any non-5 version, matching the rest of this parser.
+//
+// Layout after the header (offsets computed, all section-absolute):
+//   CU offsets        comp_unit_count * offsetSize       (into .debug_info)
+//   local TU offsets  local_type_unit_count * offsetSize
+//   foreign TU sigs   foreign_type_unit_count * 8        (signatures only)
+//   buckets           bucket_count * 4   (1-based name index, 0 = empty)
+//   hashes            name_count * 4     (only when bucket_count > 0)
+//   string offsets    name_count * offsetSize  (.debug_str offsets)
+//   entry offsets     name_count * offsetSize  (relative to entry pool)
+//   abbrev table      abbrev_table_size bytes
+//   entry pool        ULEB abbrev code + attribute values per entry; code
+//                     0 terminates a name's chain. Abbrev entries are
+//                     (code, tag, (DW_IDX, form)*, (0,0)) — no has-children
+//                     byte and no implicit_const payload, unlike
+//                     .debug_abbrev.
+//
+// The bucket/hash arrays are a lookup accelerator only; this parser walks
+// every name-table entry directly, so a corrupt hash table cannot hide
+// names. Every read is bounds-checked against the index unit's unitEnd
+// through Reader::limit; truncated tables yield partial results.
+
+constexpr uint64_t kIdxCompileUnit = 0x01;  // DW_IDX_compile_unit
+constexpr uint64_t kIdxTypeUnit = 0x02;     // DW_IDX_type_unit
+constexpr uint64_t kIdxDieOffset = 0x03;    // DW_IDX_die_offset
+
+constexpr size_t kMaxNamesIndexUnits = 64;
+constexpr size_t kMaxNamesAbbrevs = size_t{1} << 16;
+constexpr size_t kMaxNameEntries = size_t{1} << 20;  // entry-pool entries decoded
+constexpr size_t kMaxNameChain = 4096;              // entries per name
+constexpr size_t kMaxNameHits = 4096;               // hits kept per name
+constexpr size_t kMaxNameTableNames = size_t{1} << 20;
+
+struct NamesAbbrev {
+    uint64_t tag = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> attrs;  // (DW_IDX_*, form)
+};
+using NamesAbbrevTable = std::unordered_map<uint64_t, NamesAbbrev>;
+
+// Parses the .debug_names abbreviations table over [pos, end): ULEB code,
+// ULEB tag, then (index, form) ULEB pairs terminated by (0,0). A code of
+// 0 ends the table; truncation keeps whatever parsed (entries referencing
+// missing codes simply fail later).
+void parseNamesAbbrevs(std::span<const uint8_t> sec, size_t pos, size_t end,
+                       NamesAbbrevTable& out) {
+    Reader r{sec};
+    r.pos = pos;
+    r.limit = end;  // never bleed into the entry pool on a missing (0,0)
+    size_t count = 0;
+    while (r.ok && r.pos < end && count < kMaxNamesAbbrevs) {
+        const uint64_t code = r.uleb();
+        if (!r.ok || code == 0) break;
+        NamesAbbrev a;
+        a.tag = r.uleb();
+        for (;;) {
+            const uint64_t idx = r.uleb();
+            const uint64_t form = r.uleb();
+            if (!r.ok) return;
+            if (idx == 0 && form == 0) break;
+            a.attrs.emplace_back(idx, form);
+        }
+        out[code] = std::move(a);
+        ++count;
+    }
+}
+
+// Reads one .debug_names index-attribute value, consuming exactly the
+// form's payload. `val` receives the little-endian payload for numeric
+// and reference forms; string/block payloads are only consumed (val = 0)
+// — the name index never needs their contents for DIE resolution.
+// Returns false for forms the index cannot legally carry
+// (DW_FORM_implicit_const has no abbrev payload here, DW_FORM_addr has no
+// address-size context) or that are unrecognized; the caller then
+// abandons that name's entry chain only.
+bool readNamesForm(Reader& r, uint64_t form, uint64_t& val, int depth = 0) {
+    val = 0;
+    if (depth > 8) return false;  // DW_FORM_indirect chain cap (SKILL #75)
+    switch (form) {
+        case kFormData1: val = r.u8(); return r.ok;
+        case kFormData2: val = r.u16(); return r.ok;
+        case kFormData4: val = r.u32(); return r.ok;
+        case kFormData8: val = r.u64(); return r.ok;
+        case kFormUdata: val = r.uleb(); return r.ok;
+        case kFormSdata: val = static_cast<uint64_t>(r.sleb()); return r.ok;
+        case kFormFlag: val = r.u8(); return r.ok;
+        case kFormFlagPresent: val = 1; return true;
+        case kFormString: r.cstr(); return r.ok;
+        case kFormBlock1: { const uint64_t n = r.u8(); r.skip(n); return r.ok; }
+        case kFormBlock2: { const uint64_t n = r.u16(); r.skip(n); return r.ok; }
+        case kFormBlock4: { const uint64_t n = r.u32(); r.skip(n); return r.ok; }
+        case kFormBlock:
+        case kFormExprloc: {
+            const uint64_t n = r.uleb();
+            r.skip(n);
+            return r.ok;
+        }
+        case kFormData16: r.skip(16); return r.ok;
+        // dwarf32 section offsets (4 bytes): strp/line_strp/sec_offset and
+        // the split-DWARF sup variants.
+        case kFormStrp:
+        case kFormLineStrp:
+        case kFormSecOffset:
+        case kFormStrpSup:
+        case kFormRefSup4:
+        case kFormRefAddr:
+            val = r.u32();
+            return r.ok;
+        case kFormRef1: val = r.u8(); return r.ok;
+        case kFormRef2: val = r.u16(); return r.ok;
+        case kFormRef4: val = r.u32(); return r.ok;
+        case kFormRef8: val = r.u64(); return r.ok;
+        case kFormRefSig8:
+        case kFormRefSup8: r.skip(8); return r.ok;
+        case kFormRefUdata: val = r.uleb(); return r.ok;
+        case kFormStrx:
+        case kFormAddrx:
+        case kFormLoclistx:
+        case kFormRnglistx: val = r.uleb(); return r.ok;
+        case kFormStrx1:
+        case kFormAddrx1: val = r.u8(); return r.ok;
+        case kFormStrx2:
+        case kFormAddrx2: val = r.u16(); return r.ok;
+        case kFormStrx3:
+        case kFormAddrx3:
+            val = static_cast<uint64_t>(r.u8()) |
+                  (static_cast<uint64_t>(r.u8()) << 8) |
+                  (static_cast<uint64_t>(r.u8()) << 16);
+            return r.ok;
+        case kFormStrx4:
+        case kFormAddrx4: val = r.u32(); return r.ok;
+        case kFormIndirect: {
+            const uint64_t realForm = r.uleb();
+            if (!r.ok) return false;
+            return readNamesForm(r, realForm, val, depth + 1);
+        }
+        default:
+            return false;
+    }
+}
+
+// Decodes every index unit in `sec` into info.nameIndex. `strSec` is
+// .debug_str — the name-table string offsets index it. Section presence
+// is reported through info.hasDebugNames (set by the caller); this
+// function only fills the index.
+void parseDebugNames(std::span<const uint8_t> sec,
+                     std::span<const uint8_t> strSec, DwarfInfo& info) {
+    size_t pos = 0;
+    size_t entriesDecoded = 0;
+    for (size_t unitIdx = 0;
+         unitIdx < kMaxNamesIndexUnits && pos + 4 <= sec.size() &&
+         entriesDecoded < kMaxNameEntries;
+         ++unitIdx) {
+        Reader r{sec};
+        r.pos = pos;
+        const uint32_t unitLength = r.u32();
+        // unit_length == 0 or 0xffffffff (dwarf64): unsupported.
+        if (!r.ok || unitLength == 0 || unitLength == 0xffffffffu ||
+            unitLength > sec.size() - pos - 4)
+            break;
+        const size_t unitEnd = pos + 4 + unitLength;
+        r.limit = unitEnd;
+        pos = unitEnd;  // next index unit starts here regardless of outcome
+        const uint16_t version = r.u16();
+        // Sequential reads into locals only (SKILL #27).
+        r.skip(2);  // padding
+        const uint32_t cuCount = r.u32();
+        const uint32_t tuLocal = r.u32();
+        const uint32_t tuForeign = r.u32();
+        const uint32_t bucketCount = r.u32();
+        const uint32_t nameCount = r.u32();
+        const uint32_t abbrevSize = r.u32();
+        const uint32_t augSize = r.u32();
+        if (!r.ok) continue;                 // truncated header
+        if (version != 5) continue;          // pre-standard layouts rejected
+        // augmentation_string_size is the unpadded length; the field
+        // occupies align4(size) bytes (possibly a NUL terminator + pad).
+        const uint64_t augBytes =
+            (static_cast<uint64_t>(augSize) + 3) & ~uint64_t{3};
+        if (!r.left(static_cast<size_t>(augBytes))) continue;
+        r.pos += static_cast<size_t>(augBytes);
+
+        // Derived table offsets (dwarf32: offsetSize = 4 everywhere).
+        const uint64_t p = r.pos;
+        const uint64_t cuBase = p;
+        const uint64_t bucketsBase =
+            cuBase + (static_cast<uint64_t>(cuCount) + tuLocal) * 4 +
+            static_cast<uint64_t>(tuForeign) * 8;
+        const uint64_t hashesBase =
+            bucketsBase + static_cast<uint64_t>(bucketCount) * 4;
+        const uint64_t strOffsBase =
+            hashesBase +
+            (bucketCount != 0 ? static_cast<uint64_t>(nameCount) * 4 : 0);
+        const uint64_t entryOffsBase =
+            strOffsBase + static_cast<uint64_t>(nameCount) * 4;
+        const uint64_t abbrevBase =
+            entryOffsBase + static_cast<uint64_t>(nameCount) * 4;
+        const uint64_t entriesBase = abbrevBase + abbrevSize;
+        // Monotonic layout: if the entry pool start fits the unit, every
+        // declared table does too. Otherwise the unit is malformed —
+        // skip it (partial earlier units keep their results).
+        if (entriesBase > unitEnd) continue;
+
+        // 4-byte little-endian read at an absolute section offset,
+        // bounded by this unit. Returns 0 out of range (offset 0 is a
+        // plausible .debug_info/CU-table value anyway).
+        const auto readU32 = [&](uint64_t at) -> uint64_t {
+            if (at > unitEnd || unitEnd - at < 4) return 0;
+            Reader rr{sec};
+            rr.pos = static_cast<size_t>(at);
+            rr.limit = unitEnd;
+            return rr.u32();
+        };
+
+        NamesAbbrevTable abbrevs;
+        parseNamesAbbrevs(sec, static_cast<size_t>(abbrevBase),
+                          static_cast<size_t>(entriesBase), abbrevs);
+
+        const uint64_t nNames =
+            std::min<uint64_t>(nameCount, kMaxNameTableNames);
+        for (uint64_t i = 0; i < nNames &&
+                            entriesDecoded < kMaxNameEntries;
+             ++i) {
+            const uint64_t strOff = readU32(strOffsBase + i * 4);
+            const uint64_t entryRel = readU32(entryOffsBase + i * 4);
+            if (strOff > 0xffffffffull) continue;
+            const std::string name =
+                strAt(strSec, static_cast<uint32_t>(strOff));
+            if (name.empty()) continue;
+            if (entryRel > static_cast<uint64_t>(unitEnd - entriesBase))
+                continue;
+
+            // Walk this name's entry-pool chain: each entry is a ULEB
+            // abbrev code followed by its attribute values; code 0 ends
+            // the chain. A malformed entry abandons only this name.
+            std::vector<DwarfNameHit> hits;
+            Reader er{sec};
+            er.pos = static_cast<size_t>(entriesBase + entryRel);
+            er.limit = unitEnd;
+            for (int guard = 0;
+                 er.ok && er.pos < unitEnd && guard < static_cast<int>(kMaxNameChain);
+                 ++guard) {
+                const uint64_t code = er.uleb();
+                if (!er.ok || code == 0) break;
+                const auto ait = abbrevs.find(code);
+                if (ait == abbrevs.end()) break;
+                uint64_t dieOff = ~uint64_t{0};
+                bool dieAbsolute = false;
+                uint64_t cuIdx = ~uint64_t{0};
+                uint64_t tuIdx = ~uint64_t{0};
+                bool bad = false;
+                for (const auto& [idx, form] : ait->second.attrs) {
+                    uint64_t v = 0;
+                    if (!readNamesForm(er, form, v)) { bad = true; break; }
+                    if (idx == kIdxDieOffset) {
+                        dieOff = v;
+                        // Section-absolute forms carry a .debug_info
+                        // offset, not a unit-relative one.
+                        dieAbsolute = form == kFormRefAddr ||
+                                      form == kFormSecOffset;
+                    } else if (idx == kIdxCompileUnit) {
+                        cuIdx = v;
+                    } else if (idx == kIdxTypeUnit) {
+                        tuIdx = v;
+                    }
+                }
+                if (bad || !er.ok) break;
+                if (dieOff == ~uint64_t{0}) continue;
+                ++entriesDecoded;
+                // Resolve the owning unit. DW_IDX_type_unit indexes the
+                // local-TU offsets first, then foreign-TU signatures —
+                // only local TUs have .debug_info offsets (foreign ones
+                // live in .dwo files we don't open). Without a TU
+                // attribute, DW_IDX_compile_unit indexes the CU list;
+                // when it is absent too, a single-CU index implicitly
+                // refers to CU 0 (per-CU .debug_names convention).
+                uint64_t unitByteOff = ~uint64_t{0};
+                if (tuIdx != ~uint64_t{0}) {
+                    if (tuIdx < tuLocal)
+                        unitByteOff =
+                            cuBase + (static_cast<uint64_t>(cuCount) + tuIdx) * 4;
+                } else {
+                    const uint64_t c =
+                        cuIdx != ~uint64_t{0}
+                            ? cuIdx
+                            : (cuCount == 1 ? uint64_t{0} : ~uint64_t{0});
+                    if (c != ~uint64_t{0} && c < cuCount)
+                        unitByteOff = cuBase + c * 4;
+                }
+                if (unitByteOff == ~uint64_t{0}) continue;
+                if (hits.size() >= kMaxNameHits) break;
+                DwarfNameHit h;
+                h.cuOffset = readU32(unitByteOff);
+                h.dieOffset = dieOff;
+                h.dieOffsetAbsolute = dieAbsolute;
+                hits.push_back(h);
+            }
+            if (hits.empty()) continue;
+            std::sort(hits.begin(), hits.end(),
+                      [](const DwarfNameHit& a, const DwarfNameHit& b) {
+                          return a.cuOffset != b.cuOffset
+                                     ? a.cuOffset < b.cuOffset
+                                     : a.dieOffset < b.dieOffset;
+                      });
+            hits.erase(std::unique(hits.begin(), hits.end(),
+                                   [](const DwarfNameHit& a,
+                                      const DwarfNameHit& b) {
+                                       return a.cuOffset == b.cuOffset &&
+                                              a.dieOffset == b.dieOffset &&
+                                              a.dieOffsetAbsolute ==
+                                                  b.dieOffsetAbsolute;
+                                   }),
+                       hits.end());
+            auto& slot = info.nameIndex[name];
+            slot.insert(slot.end(), hits.begin(), hits.end());
+        }
+    }
+    // Cross-unit duplicates (same name+hit emitted by two index units)
+    // collapse here; per-name vectors stay small.
+    for (auto& [name, hits] : info.nameIndex) {
+        (void)name;
+        std::sort(hits.begin(), hits.end(),
+                  [](const DwarfNameHit& a, const DwarfNameHit& b) {
+                      return a.cuOffset != b.cuOffset
+                                 ? a.cuOffset < b.cuOffset
+                                 : a.dieOffset < b.dieOffset;
+                  });
+        hits.erase(std::unique(hits.begin(), hits.end(),
+                               [](const DwarfNameHit& a, const DwarfNameHit& b) {
+                                   return a.cuOffset == b.cuOffset &&
+                                          a.dieOffset == b.dieOffset &&
+                                          a.dieOffsetAbsolute ==
+                                              b.dieOffsetAbsolute;
+                               }),
+                   hits.end());
+    }
+}
+
 }  // namespace
 
 DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
@@ -2248,8 +2592,13 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                              std::span<const uint8_t> addrSec,
                              std::span<const uint8_t> locSec,
                              std::span<const uint8_t> strOffsetsSec,
-                             std::span<const uint8_t> rnglistsSec) {
+                             std::span<const uint8_t> rnglistsSec,
+                             std::span<const uint8_t> namesSec) {
     DwarfInfo info;
+    // .debug_names presence is reported even when the DIE sections are
+    // absent (the index alone cannot produce hits without .debug_info,
+    // but hasDebugNames means "section supplied", not "index usable").
+    info.hasDebugNames = !namesSec.empty();
     if (infoSec.empty() || abbrevSec.empty()) return info;
 
     Reader r{infoSec};
@@ -2928,6 +3277,9 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
               [](const DwarfLineRow& a, const DwarfLineRow& b) {
                   return a.addr < b.addr;
               });
+    // The name index is independent of the CU walk — decode it last so
+    // a malformed index can never disturb the DIE harvest above.
+    if (!namesSec.empty()) parseDebugNames(namesSec, strSec, info);
     return info;
 }
 
@@ -2969,6 +3321,18 @@ std::vector<DwarfLineRow> DwarfInfo::linesForRange(Addr lo, Addr hi) const {
     return out;
 }
 
+std::vector<DwarfNameHit> DwarfInfo::lookupName(const std::string& name) const {
+    const auto it = nameIndex.find(name);
+    return it == nameIndex.end() ? std::vector<DwarfNameHit>{} : it->second;
+}
+
+std::vector<DwarfNameHit> DwarfInfo::lookupLinkageName(
+    const std::string& name) const {
+    // The index stores linkage and index spellings as separate,
+    // unmarked keys — a linkage-spelling query is the same exact match.
+    return lookupName(name);
+}
+
 DwarfInfo parseDwarf(const ElfFile& elf) {
     // Section lookup with split-DWARF fallback: when a producer emitted
     // .debug_*.dwo sections into the image (or the image IS a .dwo), the
@@ -2991,15 +3355,12 @@ DwarfInfo parseDwarf(const ElfFile& elf) {
     const auto addrSec = pick(".debug_addr");
     const auto strOffsetsSec = pick(".debug_str_offsets");
     const auto rnglistsSec = pick(".debug_rnglists");
-    DwarfInfo info = parseDwarfSections(
+    // pick() already falls back to the ".dwo"-suffixed name, covering
+    // .debug_names.dwo for split-DWARF images.
+    const auto namesSec = pick(".debug_names");
+    return parseDwarfSections(
         infoSec, abbrevSec, strSec, lineStrSec, lineSec, loclistsSec,
-        addrSec, locSec, strOffsetsSec, rnglistsSec);
-    // .debug_names is the DWARF5 accelerator index; recognized here so
-    // consumers can tell "index present" from "index parsed" — the index
-    // itself is not yet used for lookups.
-    info.hasDebugNames = elf.sectionBytes(".debug_names").has_value() ||
-                         elf.sectionBytes(".debug_names.dwo").has_value();
-    return info;
+        addrSec, locSec, strOffsetsSec, rnglistsSec, namesSec);
 }
 
 }  // namespace dc

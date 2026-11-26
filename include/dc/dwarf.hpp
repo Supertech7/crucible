@@ -200,6 +200,22 @@ struct DwarfTypes {
     }
 };
 
+// One DIE candidate recovered from the DWARF5 .debug_names accelerator
+// index. `cuOffset` is the .debug_info offset of the containing unit's
+// header (compile unit or local type unit); `dieOffset` is the DIE's
+// offset relative to that unit's start, header included — the same
+// convention as the parser's internal DIE offsets, so an absolute
+// .debug_info offset is `cuOffset + dieOffset`.
+struct DwarfNameHit {
+    uint64_t cuOffset = 0;
+    uint64_t dieOffset = 0;
+    // True when the entry's DW_IDX_die_offset used a section-absolute
+    // form (DW_FORM_ref_addr / DW_FORM_sec_offset, e.g. dsymutil output):
+    // `dieOffset` is then an absolute .debug_info offset and `cuOffset`
+    // is meaningless for locating the DIE.
+    bool dieOffsetAbsolute = false;
+};
+
 struct DwarfInfo {
     // Function signatures keyed by low_pc (== the function's entry address
     // for out-of-line definitions).
@@ -220,9 +236,24 @@ struct DwarfInfo {
     // the .dwo file names a full split-DWARF resolution would need. The
     // parser does not open them (see parseDwarf note).
     std::vector<std::string> dwoNames;
-    // True when the ELF carried a .debug_names section. The DWARF5 name
-    // index is recognized but not yet consumed for lookups.
+    // True when a .debug_names(.dwo) section was supplied to the parser.
+    // `nameIndex` below carries whatever could be decoded from it.
     bool hasDebugNames = false;
+    // Parsed .debug_names accelerator contents: every name-table string
+    // mapped to the candidate DIEs that name refers to. Producers emit
+    // both the linkage (mangled) and index (demangled/source) spellings
+    // of a C++/Rust entity as separate name-table entries — usually
+    // resolving to the same DIEs — so both forms appear as distinct keys
+    // and callers should prefer the index spelling, falling back to the
+    // linkage spelling. Empty when no .debug_names section was supplied
+    // or it failed to parse; `hasDebugNames` reports presence either way.
+    //
+    // This index is currently consumed only through lookupName /
+    // lookupLinkageName: the DIE harvest above is a full .debug_info scan,
+    // so there is no internal lookup path it can shortcut yet — it is
+    // exposed for consumers (and future work) that want name -> DIE
+    // resolution without re-walking every compile unit.
+    std::unordered_map<std::string, std::vector<DwarfNameHit>> nameIndex;
     bool ok = false;  // at least one compile unit parsed
 
     // Last .debug_line row at or before `addr` (rows are address-sorted);
@@ -231,6 +262,17 @@ struct DwarfInfo {
     // All rows in [lo, hi) — the same slice DwarfFunc::lines carries, for
     // consumers working from raw addresses.
     std::vector<DwarfLineRow> linesForRange(Addr lo, Addr hi) const;
+
+    // .debug_names lookups: exact string match against `nameIndex`.
+    // Returns every candidate DIE the name refers to (declaration and
+    // definition entries alike); an empty vector when the index is absent
+    // or has no such name. `lookupLinkageName` is the same lookup for
+    // callers holding a linkage (mangled) spelling — the table stores
+    // linkage and index spellings as separate keys and does not mark
+    // which is which, so both queries are plain exact matches; prefer the
+    // index (demangled) spelling for C++/Rust.
+    std::vector<DwarfNameHit> lookupName(const std::string& name) const;
+    std::vector<DwarfNameHit> lookupLinkageName(const std::string& name) const;
 };
 
 // Parses .debug_info/.debug_abbrev/.debug_str/.debug_line_str for
@@ -242,12 +284,14 @@ struct DwarfInfo {
 // tables: strx* via .debug_str_offsets (DW_AT_str_offsets_base), addrx*
 // via .debug_addr (DW_AT_addr_base), loclistx via .debug_loclists
 // (DW_AT_loclists_base), and rnglistx via .debug_rnglists
-// (DW_AT_rnglists_base). Split DWARF is partially supported: skeleton
+// (DW_AT_rnglists_base). `namesSec` is the DWARF5 .debug_names accelerator
+// index; when present it is decoded into DwarfInfo::nameIndex (see
+// lookupName). Split DWARF is partially supported: skeleton
 // (DW_UT_skeleton) and split (DW_UT_split_compile) units parse like compile
 // units, DW_AT_dwo_name references are collected into DwarfInfo::dwoNames,
-// and .debug_names presence is flagged — but .dwp package resolution and
-// cross-file .dwo lookup are not performed. Other unsupported forms
-// abandon the current compile unit only.
+// and .debug_names(.dwo) sections feed the name index — but .dwp package
+// resolution and cross-file .dwo lookup are not performed. Other
+// unsupported forms abandon the current compile unit only.
 DwarfInfo parseDwarf(const ElfFile& elf);
 
 // Span-based entry point (unit-testable without an ELF container).
@@ -260,6 +304,7 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                              std::span<const uint8_t> addrSec = {},
                              std::span<const uint8_t> locSec = {},
                              std::span<const uint8_t> strOffsetsSec = {},
-                             std::span<const uint8_t> rnglistsSec = {});
+                             std::span<const uint8_t> rnglistsSec = {},
+                             std::span<const uint8_t> namesSec = {});
 
 }  // namespace dc
