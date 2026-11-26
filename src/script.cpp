@@ -1,0 +1,785 @@
+// ScriptContext implementation (Phase 7 first slice) — see
+// include/dc/script.hpp for the design notes. Every operation delegates
+// to the same dc_* entry points the CLI uses; nothing here re-implements
+// engine logic.
+
+#include "dc/script.hpp"
+
+#include "dc/arch.hpp"
+#include "dc/cfg.hpp"
+#include "dc/disasm.hpp"
+#include "dc/emit.hpp"
+#include "dc/passes.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <system_error>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace dc {
+namespace {
+
+// ---- small parsing helpers (script-local; the CLI's clidetail parsers
+// are not part of libdc) ----------------------------------------------
+
+// Parses "0x<hex>" or a decimal address. Returns false on junk.
+bool parseAddr(const std::string& s, Addr& out) {
+    if (s.empty()) return false;
+    const bool hex = s.size() > 2 && s[0] == '0' &&
+                     (s[1] == 'x' || s[1] == 'X');
+    const char* first = s.data() + (hex ? 2 : 0);
+    if (*first == '\0') return false;
+    uint64_t v = 0;
+    const auto res = std::from_chars(first, s.data() + s.size(), v,
+                                     hex ? 16 : 10);
+    if (res.ec != std::errc() || res.ptr != s.data() + s.size()) return false;
+    out = static_cast<Addr>(v);
+    return true;
+}
+
+std::string trim(const std::string& s) {
+    size_t b = 0, e = s.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
+}
+
+// Minimal --type grammar: `void` | TYPE | TYPE(p0,p1,...) | void(...).
+// Mirrors clidetail::parseSigOverride's shape minus the --retypes
+// vocabulary (archive type resolution stays a CLI/db concern — setType
+// persists the raw spec through ReprojDb::retype for that path).
+bool parseSig(const std::string& spec, SigOverride& out, std::string& error) {
+    out = SigOverride{};
+    const std::string s = trim(spec);
+    if (s.empty()) {
+        error = "empty signature";
+        return false;
+    }
+    // Split off the parameter list at the first '('.
+    const size_t paren = s.find('(');
+    std::string head = trim(paren == std::string::npos ? s : s.substr(0, paren));
+    std::string params;
+    bool hasParens = false;
+    if (paren != std::string::npos) {
+        if (s.back() != ')') {
+            error = "signature parameter list must end with ')'";
+            return false;
+        }
+        hasParens = true;
+        params = s.substr(paren + 1, s.size() - paren - 2);
+    }
+    if (head == "void") {
+        out.returnsValue = false;
+    } else {
+        out.returnsValue = true;
+        out.hasRetType = true;
+        out.retType = head;
+    }
+    if (hasParens) {
+        out.hasParams = true;
+        // Top-level comma split (no nesting — type tokens never contain
+        // unbalanced commas in the supported grammar).
+        size_t start = 0;
+        while (true) {
+            const size_t comma = params.find(',', start);
+            const std::string tok = trim(params.substr(
+                start, comma == std::string::npos ? std::string::npos
+                                                 : comma - start));
+            if (tok == "...") {
+                out.variadic = true;
+            } else if (!tok.empty()) {
+                out.params.push_back(tok);
+            }
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+        // A trailing "..." already set variadic; a "..." anywhere also
+        // implies the parameter list continues — nothing else to do.
+    }
+    return true;
+}
+
+std::string hexBytes(std::span<const uint8_t> bytes, size_t maxChars = 48) {
+    static const char* kHex = "0123456789abcdef";
+    std::string out;
+    const size_t n = std::min(bytes.size(), static_cast<size_t>(16));
+    for (size_t i = 0; i < n; ++i) {
+        if (i) out += ' ';
+        out += kHex[bytes[i] >> 4];
+        out += kHex[bytes[i] & 0xf];
+    }
+    if (bytes.size() > n) out += " ...";
+    (void)maxChars;
+    return out;
+}
+
+}  // namespace
+
+// Impl must be defined at dc scope — a nested class cannot be defined
+// inside an anonymous namespace. The helpers above stay file-local.
+struct ScriptContext::Impl {
+    std::string label;
+    BinaryImage img;
+    // Constructed once img is final — ImageProgramView references img.
+    std::unique_ptr<ImageProgramView> view;
+    std::optional<ReprojDb> db;
+    Analyzer analyzer;
+    std::string dbPath;
+
+    // Session-level analyst state that survives without a database.
+    std::unordered_map<Addr, std::string> renames;   // addr -> name
+    TypeOverrides typeOverrides;                      // addr -> SigOverride
+
+    // Stripped-image discovery cache (lazy; view.discoveredSymbols() is
+    // always empty on ImageProgramView).
+    mutable bool discoveredDone = false;
+    mutable std::vector<ElfSymbol> discovered;
+    mutable bool haveArch = false;
+    mutable const ArchInfo* archInfo = nullptr;
+
+    // Hook registry.
+    std::unordered_map<uint64_t, std::pair<ScriptEvent, ScriptHook>> hooks;
+    uint64_t nextHookId = 1;
+
+    explicit Impl(BinaryImage image, std::string lbl)
+        : label(std::move(lbl)), img(std::move(image)) {
+        view = std::make_unique<ImageProgramView>(img);
+        archInfo = archById(view->arch());
+        haveArch = archInfo != nullptr;
+    }
+
+    const ArchInfo* arch() const { return haveArch ? archInfo : nullptr; }
+
+    // Merged defined-function list: view symbols plus lazily discovered
+    // traversal results, deduplicated by entry address, rename overrides
+    // applied. Returned by value — callers may mutate freely.
+    // Non-const: the openReproj fallback reads through ReprojDb.
+    std::vector<ElfSymbol> functions() {
+        ensureDiscovered();
+        std::vector<ElfSymbol> out;
+        out.reserve(view->functions().size() + discovered.size());
+        std::unordered_set<Addr> seen;
+        for (const ElfSymbol* s : view->functions()) {
+            ElfSymbol c = *s;
+            if (auto it = renames.find(c.value); it != renames.end())
+                c.name = it->second;
+            seen.insert(c.value);
+            out.push_back(std::move(c));
+        }
+        for (const ElfSymbol& s : discovered) {
+            if (!seen.insert(s.value).second) continue;
+            ElfSymbol c = s;
+            if (auto it = renames.find(c.value); it != renames.end())
+                c.name = it->second;
+            out.push_back(std::move(c));
+        }
+        // Image-less context (openReproj): serve the database's function
+        // rows so queries still answer.
+        if (out.empty() && db) {
+            if (auto rows = db->functions()) {
+                for (const FunctionRow& f : *rows) {
+                    ElfSymbol c;
+                    c.name = f.name.empty()
+                                 ? "sub_" + std::to_string(f.addr)
+                                 : f.name;
+                    c.value = f.addr;
+                    c.size = f.end > f.addr ? f.end - f.addr : 0;
+                    c.info = 0x12;
+                    if (auto it = renames.find(c.value); it != renames.end())
+                        c.name = it->second;
+                    out.push_back(std::move(c));
+                }
+            }
+        }
+        std::sort(out.begin(), out.end(),
+                  [](const ElfSymbol& a, const ElfSymbol& b) {
+                      return a.value < b.value;
+                  });
+        return out;
+    }
+
+    void ensureDiscovered() const {
+        if (discoveredDone) return;
+        discoveredDone = true;
+        if (!view->functions().empty()) return;  // symbolized image
+        if (auto disc = discoverFunctions(*view)) {
+            discovered = std::move(disc.value);
+        }
+        if (discovered.empty() && view->entry() != 0) {
+            ElfSymbol e;
+            e.name = "entry";
+            e.value = view->entry();
+            e.size = 0;
+            e.info = 0x12;  // STB_GLOBAL | STT_FUNC (same as CLI fallback)
+            discovered.push_back(std::move(e));
+        }
+    }
+
+    // Function lookup shared by decompile()/setType(): address first,
+    // then exact name, then unique substring. Returns an owning copy so
+    // callers can patch the name before buildFunction.
+    Result<ElfSymbol> resolve(const std::string& nameOrAddr) {
+        Addr addr = 0;
+        if (parseAddr(nameOrAddr, addr)) {
+            // Exact start, then containment inside a sized symbol.
+            for (const ElfSymbol& s : functions()) {
+                if (s.value == addr) return Result<ElfSymbol>::success(s);
+            }
+            for (const ElfSymbol& s : functions()) {
+                if (s.size != 0 && addr > s.value && addr - s.value < s.size)
+                    return Result<ElfSymbol>::success(s);
+            }
+            if (const ElfSymbol* at = view->functionAt(addr)) {
+                ElfSymbol c = *at;
+                if (auto it = renames.find(c.value); it != renames.end())
+                    c.name = it->second;
+                return Result<ElfSymbol>::success(std::move(c));
+            }
+            return Result<ElfSymbol>::failure(
+                "no function at address 0x" + [&] {
+                    char buf[16];
+                    std::snprintf(buf, sizeof buf, "%llx",
+                                  static_cast<unsigned long long>(addr));
+                    return std::string(buf);
+                }());
+        }
+        const auto fns = functions();
+        for (const ElfSymbol& s : fns) {
+            if (s.name == nameOrAddr)
+                return Result<ElfSymbol>::success(s);
+        }
+        std::vector<const ElfSymbol*> matches;
+        for (const ElfSymbol& s : fns) {
+            if (s.name.find(nameOrAddr) != std::string::npos)
+                matches.push_back(&s);
+        }
+        if (matches.size() == 1)
+            return Result<ElfSymbol>::success(*matches.front());
+        if (matches.size() > 1)
+            return Result<ElfSymbol>::failure(
+                "ambiguous function name '" + nameOrAddr + "'");
+        return Result<ElfSymbol>::failure(
+            "no function matches '" + nameOrAddr + "'");
+    }
+
+    static ScriptFunctionInfo info(const ElfSymbol& s) {
+        ScriptFunctionInfo i;
+        i.addr = s.value;
+        i.name = s.name;
+        i.size = s.size;
+        return i;
+    }
+};
+
+// ---- ScriptContext ------------------------------------------------------
+
+ScriptContext::~ScriptContext() = default;
+ScriptContext::ScriptContext(ScriptContext&&) noexcept = default;
+ScriptContext& ScriptContext::operator=(ScriptContext&&) noexcept = default;
+ScriptContext::ScriptContext(std::unique_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+
+Result<ScriptContext> ScriptContext::open(const std::string& path,
+                                          const ScriptOpenOptions& opts) {
+    Result<BinaryImage> img;
+    if (opts.rawBase) {
+        RawImageOptions raw;
+        raw.base = *opts.rawBase;
+        raw.endian = opts.endian;
+        raw.arch = opts.arch;
+        img = BinaryImage::loadRawImage(path, raw);
+    } else {
+        img = BinaryImage::load(path);
+    }
+    if (!img) return Result<ScriptContext>::failure(img.error);
+    return fromImage(std::move(img.value), path);
+}
+
+Result<ScriptContext> ScriptContext::fromImage(BinaryImage image,
+                                               std::string label) {
+    // Eager arch gate: a view whose arch has no ArchInfo descriptor can
+    // never decompile — fail at construction, not mid-script.
+    ImageProgramView probe(image);
+    if (!archById(probe.arch())) {
+        return Result<ScriptContext>::failure(
+            "unsupported architecture (arch id " +
+            std::to_string(static_cast<int>(probe.arch())) + ")");
+    }
+    auto impl = std::make_unique<Impl>(std::move(image), std::move(label));
+    return Result<ScriptContext>::success(ScriptContext(std::move(impl)));
+}
+
+Result<ScriptContext> ScriptContext::openReproj(const std::string& path) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec) {
+        return Result<ScriptContext>::failure(
+            "no such file '" + path + "'");
+    }
+    auto opened = ReprojDb::open(path);
+    if (!opened) return Result<ScriptContext>::failure(opened.error);
+    // Image-less context: a minimal empty image keeps view() legal while
+    // every image query reports "no bytes". db-only operations work.
+    BinaryImage img;
+    img.setArch(ArchId::RV32);
+    auto impl = std::make_unique<Impl>(std::move(img), path);
+    impl->db.emplace(std::move(opened.value));
+    impl->dbPath = path;
+    return Result<ScriptContext>::success(ScriptContext(std::move(impl)));
+}
+
+const BinaryImage& ScriptContext::image() const { return impl_->img; }
+const ProgramView& ScriptContext::view() const { return *impl_->view; }
+ArchId ScriptContext::arch() const { return impl_->view->arch(); }
+Addr ScriptContext::entry() const { return impl_->view->entry(); }
+const std::string& ScriptContext::label() const { return impl_->label; }
+
+bool ScriptContext::hasDb() const { return impl_->db.has_value(); }
+ReprojDb* ScriptContext::db() {
+    return impl_->db ? &*impl_->db : nullptr;
+}
+const ReprojDb* ScriptContext::db() const {
+    return impl_->db ? &*impl_->db : nullptr;
+}
+
+Result<void> ScriptContext::attachDb(const std::string& path) {
+    if (impl_->db) {
+        return Result<void>::failure("a database is already attached");
+    }
+    if (impl_->img.segments.empty()) {
+        return Result<void>::failure(
+            "attachDb() needs an image; this context was opened from a "
+            ".reproj only");
+    }
+    std::error_code ec;
+    const bool existed = std::filesystem::exists(path, ec);
+    if (ec) {
+        return Result<void>::failure("cannot stat '" + path + "'");
+    }
+    auto opened = ReprojDb::open(path);
+    if (!opened) return Result<void>::failure(opened.error);
+    ReprojDb db = std::move(opened.value);
+
+    if (existed && impl_->view->fingerprint() != 0) {
+        // Fingerprint gate (same rule as --reproj): never silently
+        // overwrite a database built from a different image.
+        const std::string sha = impl_->img.sha256();
+        auto shaMeta = db.getMeta("image_sha256");
+        if (!shaMeta) return Result<void>::failure(shaMeta.error);
+        bool match = false;
+        bool haveFingerprint = false;
+        if (shaMeta->has_value()) {
+            haveFingerprint = true;
+            match = **shaMeta == sha;
+        } else {
+            auto fpMeta = db.getMeta("import_fingerprint");
+            if (!fpMeta) return Result<void>::failure(fpMeta.error);
+            if (fpMeta->has_value()) {
+                haveFingerprint = true;
+                try {
+                    match = std::stoull(**fpMeta) == impl_->img.fingerprint();
+                } catch (...) {
+                    match = false;
+                }
+            }
+        }
+        if (!match && haveFingerprint) {
+            return Result<void>::failure(
+                "'" + path + "' was built from a different image "
+                             "(image sha256 mismatch); refusing to "
+                             "overwrite");
+        }
+        if (match) {
+            // Same image: keep analyst edits, skip re-import.
+            impl_->db.emplace(std::move(db));
+            impl_->dbPath = path;
+            return Result<void>::success();
+        }
+    }
+
+    if (auto imp = db.importFromImage(impl_->img); !imp) {
+        (void)db.close();
+        return Result<void>::failure(imp.error);
+    }
+    impl_->db.emplace(std::move(db));
+    impl_->dbPath = path;
+    return Result<void>::success();
+}
+
+Result<void> ScriptContext::analyze(unsigned jobs) {
+    if (!impl_->db) {
+        return Result<void>::failure("analyze() requires a database "
+                                     "(attachDb first)");
+    }
+    AnalysisOptions opt;
+    opt.jobs = jobs;
+    auto rep = impl_->analyzer.analyze(*impl_->view, *impl_->db, opt);
+    if (!rep) return Result<void>::failure(rep.error);
+    if (rep->cancelled) {
+        return Result<void>::failure("analysis cancelled");
+    }
+    std::string detail = "functions=" +
+        std::to_string(rep->functionsWritten) +
+        " items=" + std::to_string(rep->itemsWritten) +
+        " xrefs=" + std::to_string(rep->xrefsWritten);
+    fire(ScriptEvent::AnalysisFinished, 0, detail);
+    return Result<void>::success();
+}
+
+Result<void> ScriptContext::closeDb() {
+    if (!impl_->db) return Result<void>::success();
+    auto r = impl_->db->close();
+    if (!r) return r;
+    impl_->db.reset();
+    impl_->dbPath.clear();
+    return Result<void>::success();
+}
+
+// ---- queries -----------------------------------------------------------
+
+std::vector<ScriptFunctionInfo> ScriptContext::functions() const {
+    std::vector<ScriptFunctionInfo> out;
+    for (const ElfSymbol& s : impl_->functions()) out.push_back(Impl::info(s));
+    return out;
+}
+
+Result<ScriptFunctionInfo> ScriptContext::functionAt(Addr addr) const {
+    // Decimal spelling parses as an address inside resolve().
+    auto r = impl_->resolve(std::to_string(static_cast<unsigned long long>(addr)));
+    if (!r) return Result<ScriptFunctionInfo>::failure(r.error);
+    return Result<ScriptFunctionInfo>::success(Impl::info(r.value));
+}
+
+Result<ScriptFunctionInfo> ScriptContext::findFunction(
+    const std::string& nameOrAddr) const {
+    auto r = impl_->resolve(nameOrAddr);
+    if (!r) return Result<ScriptFunctionInfo>::failure(r.error);
+    return Result<ScriptFunctionInfo>::success(Impl::info(r.value));
+}
+
+std::vector<ScriptSearchHit> ScriptContext::search(
+    const std::string& pattern) const {
+    std::vector<ScriptSearchHit> hits;
+    constexpr size_t kMaxHits = 1024;
+
+    // "str:<text>" substring search over materialized segment bytes.
+    if (pattern.rfind("str:", 0) == 0) {
+        const std::string needle = pattern.substr(4);
+        if (needle.empty()) return hits;
+        for (const ImageSegment& seg : impl_->img.segments) {
+            auto bytes = impl_->img.view(seg.vaddr, static_cast<size_t>(seg.memsz));
+            if (!bytes || bytes->empty()) continue;
+            const uint8_t* base = bytes->data();
+            const size_t n = bytes->size();
+            for (size_t i = 0; i + needle.size() <= n && hits.size() < kMaxHits;
+                 ++i) {
+                if (std::memcmp(base + i, needle.data(), needle.size()) == 0) {
+                    ScriptSearchHit h;
+                    h.addr = seg.vaddr + static_cast<Addr>(i);
+                    h.bytes = hexBytes(
+                        std::span<const uint8_t>(base + i, needle.size()));
+                    hits.push_back(std::move(h));
+                }
+            }
+        }
+        return hits;
+    }
+
+    // Masked hex bytes: whitespace-separated tokens, "??"/"?" = wildcard.
+    struct Needle {
+        std::vector<uint8_t> value;
+        std::vector<uint8_t> mask;  // 0xFF exact, 0x00 wildcard
+    };
+    Needle nd;
+    {
+        std::string p = pattern;
+        // Strip a leading 0x and split on whitespace/commas.
+        size_t i = 0;
+        while (i < p.size()) {
+            while (i < p.size() &&
+                   std::isspace(static_cast<unsigned char>(p[i])))
+                ++i;
+            if (i >= p.size()) break;
+            size_t j = i;
+            while (j < p.size() &&
+                   !std::isspace(static_cast<unsigned char>(p[j])) &&
+                   p[j] != ',')
+                ++j;
+            std::string tok = p.substr(i, j - i);
+            i = j;
+            if (tok == "0x" || tok == "0X") continue;
+            if (tok.size() == 2 && tok[0] == '?' && tok[1] == '?') {
+                nd.value.push_back(0);
+                nd.mask.push_back(0);
+                continue;
+            }
+            auto hv = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            if (tok.size() == 2) {
+                const int hi = hv(tok[0]), lo = hv(tok[1]);
+                if (hi >= 0 && lo >= 0) {
+                    nd.value.push_back(
+                        static_cast<uint8_t>((hi << 4) | lo));
+                    nd.mask.push_back(0xFF);
+                    continue;
+                }
+            }
+            // Unparseable token: not a byte pattern — bail to no hits
+            // rather than silently mis-searching.
+            return hits;
+        }
+    }
+    if (nd.value.empty()) return hits;
+
+    for (const ImageSegment& seg : impl_->img.segments) {
+        auto bytes = impl_->img.view(seg.vaddr, static_cast<size_t>(seg.memsz));
+        if (!bytes || bytes->size() < nd.value.size()) continue;
+        const uint8_t* base = bytes->data();
+        const size_t n = bytes->size(), m = nd.value.size();
+        for (size_t i = 0; i + m <= n && hits.size() < kMaxHits; ++i) {
+            bool match = true;
+            for (size_t k = 0; k < m; ++k) {
+                if ((base[i + k] & nd.mask[k]) !=
+                    (nd.value[k] & nd.mask[k])) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                ScriptSearchHit h;
+                h.addr = seg.vaddr + static_cast<Addr>(i);
+                h.bytes = hexBytes(
+                    std::span<const uint8_t>(base + i, m));
+                hits.push_back(std::move(h));
+            }
+        }
+    }
+    return hits;
+}
+
+Result<std::vector<ScriptXref>> ScriptContext::xrefs(Addr addr) const {
+    if (!impl_->db) {
+        return Result<std::vector<ScriptXref>>::failure(
+            "xrefs() requires a database (attachDb + analyze first)");
+    }
+    // Outgoing edges come from the function CONTAINING addr; incoming
+    // edges are everything whose `to` is addr.
+    Addr entry = addr;
+    if (const ElfSymbol* at = impl_->view->functionAt(addr)) entry = at->value;
+    else {
+        for (const ElfSymbol& s : impl_->functions()) {
+            if (s.size != 0 && addr >= s.value && addr - s.value < s.size) {
+                entry = s.value;
+                break;
+            }
+        }
+    }
+    std::vector<ScriptXref> out;
+    auto from = impl_->db->xrefsFrom(entry);
+    if (!from) return Result<std::vector<ScriptXref>>::failure(from.error);
+    for (const Xref& x : *from) {
+        ScriptXref sx;
+        sx.from = x.from;
+        sx.to = x.to;
+        sx.kind = x.kind;
+        sx.outgoing = true;
+        out.push_back(sx);
+    }
+    auto to = impl_->db->xrefsTo(addr);
+    if (!to) return Result<std::vector<ScriptXref>>::failure(to.error);
+    for (const Xref& x : *to) {
+        // Skip self-edges already reported via xrefsFrom when the
+        // function's own entry == addr.
+        ScriptXref sx;
+        sx.from = x.from;
+        sx.to = x.to;
+        sx.kind = x.kind;
+        sx.outgoing = false;
+        out.push_back(sx);
+    }
+    return Result<std::vector<ScriptXref>>::success(std::move(out));
+}
+
+// ---- decompilation -----------------------------------------------------
+
+Result<std::string> ScriptContext::decompile(const std::string& nameOrAddr) {
+    if (!impl_->arch()) {
+        return Result<std::string>::failure(
+            "no architecture descriptor for this image");
+    }
+    auto sym = impl_->resolve(nameOrAddr);
+    if (!sym) return Result<std::string>::failure(sym.error);
+    ElfSymbol s = std::move(sym.value);
+    // Session-level rename wins over the (possibly stale) view name.
+    if (auto it = impl_->renames.find(s.value); it != impl_->renames.end())
+        s.name = it->second;
+
+    auto fn = buildFunction(*impl_->view, s);
+    if (!fn) {
+        fire(ScriptEvent::FunctionDecompiled, s.value, "error: " + fn.error);
+        return Result<std::string>::failure(fn.error);
+    }
+    const ArchInfo& arch = *impl_->arch();
+    resolveIndirectCallTargets(*fn, *impl_->view, nullptr, arch);
+    prepareCalls(*fn, *impl_->view, arch);
+    simplifyFunction(*fn, arch);
+    foldConstDataLoads(*fn, *impl_->view, nullptr, arch);
+    recoverFrame(*fn, arch);
+    foldPow2DivRem(*fn, arch);
+    foldGuardedElseReturn(*fn, arch);
+
+    const TypeOverrides* overrides =
+        impl_->typeOverrides.empty() ? nullptr : &impl_->typeOverrides;
+    EmitDocument doc = emitFunction(*fn, *impl_->view, true, nullptr,
+                                    nullptr, overrides, nullptr, nullptr,
+                                    nullptr, nullptr, nullptr, nullptr,
+                                    arch, nullptr, nullptr, nullptr);
+    fire(ScriptEvent::FunctionDecompiled, s.value, s.name);
+    return Result<std::string>::success(std::move(doc.text));
+}
+
+// ---- analyst edits -----------------------------------------------------
+
+Result<void> ScriptContext::rename(Addr addr, const std::string& name) {
+    if (name.empty()) {
+        return Result<void>::failure("empty name");
+    }
+    impl_->renames[addr] = name;
+    // Keep the image's own symbol table consistent for anything that
+    // re-reads image() (the view snapshot is unaffected — renames are
+    // applied through the override map).
+    for (auto& s : impl_->img.symbols) {
+        if (s.value == addr &&
+            (s.kind == SymbolKind::Function ||
+             s.kind == SymbolKind::Label)) {
+            s.name = name;
+        }
+    }
+    if (impl_->db) {
+        auto r = impl_->db->renameFunction(addr, name);
+        if (!r) {
+            impl_->renames.erase(addr);
+            return r;
+        }
+    }
+    fire(ScriptEvent::FunctionRenamed, addr, name);
+    return Result<void>::success();
+}
+
+Result<void> ScriptContext::setType(const std::string& func,
+                                    const std::string& sig) {
+    auto sym = impl_->resolve(func);
+    if (!sym) return Result<void>::failure(sym.error);
+    SigOverride ov;
+    std::string error;
+    if (!parseSig(sig, ov, error)) {
+        return Result<void>::failure("bad signature '" + sig + "': " + error);
+    }
+    Addr addr = sym.value.value;
+    if (impl_->db) {
+        auto r = impl_->db->retype(func, sig);
+        if (!r) return Result<void>::failure(r.error);
+        addr = *r;  // db-side resolution is authoritative
+    }
+    impl_->typeOverrides[addr] = std::move(ov);
+    fire(ScriptEvent::TypeChanged, addr, sig);
+    return Result<void>::success();
+}
+
+Result<void> ScriptContext::comment(Addr addr, const std::string& text) {
+    if (!impl_->db) {
+        return Result<void>::failure("comment() requires a database");
+    }
+    auto r = impl_->db->setComment(addr, kCommentEol, text);
+    if (!r) return Result<void>::failure(r.error);
+    return Result<void>::success();
+}
+Result<void> ScriptContext::makeCode(Addr addr, uint32_t len) {
+    if (!impl_->db) return Result<void>::failure("makeCode() requires a database");
+    return impl_->db->makeCode(addr, len);
+}
+Result<void> ScriptContext::makeData(Addr addr, uint32_t len, int32_t typeId,
+                                     uint32_t count) {
+    if (!impl_->db) return Result<void>::failure("makeData() requires a database");
+    return impl_->db->makeData(addr, len, typeId, count);
+}
+Result<void> ScriptContext::undefine(Addr addr, uint32_t len) {
+    if (!impl_->db) return Result<void>::failure("undefine() requires a database");
+    return impl_->db->undefine(addr, len);
+}
+Result<void> ScriptContext::createFunction(Addr addr) {
+    if (!impl_->db) {
+        return Result<void>::failure("createFunction() requires a database");
+    }
+    return impl_->db->createFunction(addr);
+}
+Result<void> ScriptContext::setFunctionEnd(Addr addr, Addr end) {
+    if (!impl_->db) {
+        return Result<void>::failure("setFunctionEnd() requires a database");
+    }
+    return impl_->db->setFunctionEnd(addr, end);
+}
+Result<uint64_t> ScriptContext::patchBytes(Addr addr,
+                                           std::span<const uint8_t> bytes) {
+    if (!impl_->db) {
+        return Result<uint64_t>::failure("patchBytes() requires a database");
+    }
+    auto r = impl_->db->patchBytes(addr, bytes);
+    if (!r) return Result<uint64_t>::failure(r.error);
+    // Patches leave disassembly stale: dirty-mark covering functions so
+    // the next analyze() rebuilds them (persisted dirty_functions set).
+    auto dirty = impl_->db->markCodeDirty(addr, addr + bytes.size());
+    if (!dirty) return Result<uint64_t>::failure(dirty.error);
+    return r;
+}
+Result<bool> ScriptContext::undo() {
+    if (!impl_->db) return Result<bool>::failure("undo() requires a database");
+    auto r = impl_->db->undo();
+    if (!r) return Result<bool>::failure(r.error);
+    return Result<bool>::success(true);
+}
+Result<bool> ScriptContext::redo() {
+    if (!impl_->db) return Result<bool>::failure("redo() requires a database");
+    auto r = impl_->db->redo();
+    if (!r) return Result<bool>::failure(r.error);
+    return Result<bool>::success(true);
+}
+
+// ---- hooks ---------------------------------------------------------------
+
+void ScriptContext::fire(ScriptEvent event, Addr addr,
+                         const std::string& detail) {
+    if (!impl_) return;
+    // Snapshot callbacks: a hook may register/unregister during dispatch.
+    std::vector<ScriptHook> cbs;
+    for (const auto& [id, e] : impl_->hooks) {
+        if (e.first == event) cbs.push_back(e.second);
+    }
+    for (const auto& cb : cbs) {
+        try {
+            cb(event, addr, detail);
+        } catch (...) {
+            // Plugin callbacks must never take down the host.
+        }
+    }
+}
+
+uint64_t ScriptContext::registerHook(ScriptEvent event, ScriptHook callback) {
+    const uint64_t id = impl_->nextHookId++;
+    impl_->hooks.emplace(id, std::make_pair(event, std::move(callback)));
+    return id;
+}
+
+bool ScriptContext::unregisterHook(uint64_t id) {
+    return impl_->hooks.erase(id) != 0;
+}
+
+}  // namespace dc

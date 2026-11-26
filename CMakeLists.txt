@@ -1454,3 +1454,81 @@ option(DC_GUI "Build the Qt 6 desktop GUI (apps/re-gui)" OFF)
 if(DC_GUI)
     add_subdirectory(apps/re-gui)
 endif()
+
+# ===========================================================================
+# Phase 7 first slice: scripting/plugin foundation
+# ===========================================================================
+# dc::ScriptContext (include/dc/script.hpp + src/script.cpp) is a thin
+# engine-facing facade: it owns a BinaryImage + ImageProgramView, an
+# optional ReprojDb, and an Analyzer, and delegates every operation to
+# the same dc_* APIs the CLI uses. No script VM or new dependency is
+# added to the default build — src/script.cpp compiles into libdc and
+# the C++ test below is the verification. The nanobind `dc` module in
+# bindings/python/ is OFF unless DC_BUILD_PYTHON is set.
+#
+# Self-contained block appended at EOF to minimize merge friction.
+target_sources(dc PRIVATE src/script.cpp)
+
+# ScriptContext tests: open/functions/decompile/rename/setType/search/
+# attachDb+analyze+xrefs/undo/openReproj/hook-channel coverage over the
+# shared sample.elf fixture (same gating as dc_disasm_tests).
+add_executable(dc_script_tests tests/script_tests.cpp)
+target_link_libraries(dc_script_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_script_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_script_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_script_tests>")
+endif()
+if(Python3_Interpreter_FOUND)
+    add_test(NAME dc_script_tests COMMAND dc_script_tests ${DC_FIXTURE})
+    set_tests_properties(dc_script_tests PROPERTIES
+        FIXTURES_REQUIRED sample_elf)
+endif()
+
+# Python bindings (nanobind): OFF by default. When enabled, requires
+# Python3 dev files plus nanobind — either an installed copy
+# (find_package(nanobind), e.g. `python -m nanobind --cmake_dir`) or a
+# FetchContent fetch (needs network at configure time). If either is
+# missing the option degrades to a STATUS message, never a hard error.
+option(DC_BUILD_PYTHON
+    "Build the nanobind 'dc' Python module (bindings/python)" OFF)
+if(DC_BUILD_PYTHON)
+    # nanobind's nanobind-config.cmake consumes Python::Module from the
+    # new-style `Python` package (find_package(Python ...)), which is a
+    # different target namespace than Python3::Module — find both.
+    find_package(Python3 COMPONENTS Interpreter Development.Module QUIET)
+    find_package(Python  COMPONENTS Interpreter Development.Module QUIET)
+    find_package(nanobind CONFIG QUIET)
+    set(DC_NB_OK FALSE)
+    if(NOT Python3_FOUND)
+        message(STATUS
+            "DC_BUILD_PYTHON: Python3 dev files not found; "
+            "python bindings disabled")
+    elseif(nanobind_FOUND)
+        set(DC_NB_OK TRUE)
+    else()
+        # nanobind ships no library target — FetchContent brings in its
+        # CMake package which defines nanobind_add_module().
+        include(FetchContent)
+        FetchContent_Declare(nanobind
+            GIT_REPOSITORY https://github.com/wjakob/nanobind.git
+            GIT_TAG v2.2.0)
+        FetchContent_MakeAvailable(nanobind)
+        if(COMMAND nanobind_add_module)
+            set(DC_NB_OK TRUE)
+        else()
+            message(STATUS
+                "DC_BUILD_PYTHON: nanobind unavailable; "
+                "python bindings disabled")
+        endif()
+    endif()
+    if(DC_NB_OK)
+        # Separate directory scope: bindings/python/CMakeLists.txt
+        # overrides CMAKE_IMPORT_LIBRARY_NAME locally (the default
+        # "<module>.lib" import lib would collide with libdc's dc.lib)
+        # and sets OUTPUT_NAME dc so the extension imports as `dc`.
+        add_subdirectory(bindings/python)
+    endif()
+endif()

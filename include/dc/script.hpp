@@ -1,0 +1,215 @@
+#pragma once
+
+// Scripting/plugin facade (Phase 7 first slice): a stable, host-side C++
+// surface that exposes the decompiler engine to external scripts and
+// plugins WITHOUT adding a Lua/Python dependency to libdc.
+//
+// ScriptContext owns a loaded BinaryImage + its ImageProgramView, an
+// optional ReprojDb project database (the "reproj handle" — all analyst
+// state: functions, symbols, xrefs, comments, patches, undo), and an
+// Analyzer. Every mutating operation is a thin delegate onto the same
+// dc_* APIs the CLI uses (ReprojDb::renameFunction/retype/patchBytes/
+// makeCode/..., Analyzer::analyze, buildFunction + the IR pass chain +
+// emitFunction), so behavior matches the command line by construction.
+//
+// Binding story: this header is the ABI a language binding wraps.
+// bindings/python/ (nanobind, gated behind DC_BUILD_PYTHON) is the first
+// consumer; a Lua binding would wrap the same class. No script VM lives
+// in core — registerHook() gives plugins a minimal in-process event
+// channel (function decompiled / renamed / analysis finished) until a
+// real plugin manager lands.
+//
+// Thread-safety: like ReprojDb, ScriptContext is NOT internally
+// synchronized. Callers serialize access (a future binding layer owns
+// the GIL marshaling).
+//
+// Lifetime: ImageProgramView holds a reference to the BinaryImage, so
+// ScriptContext is heap-stable only — it is movable (unique_ptr pimpl)
+// but the Impl is never relocated while views exist.
+
+#include "dc/db.hpp"
+#include "dc/image.hpp"
+#include "dc/result.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace dc {
+
+// Options for ScriptContext::open().
+struct ScriptOpenOptions {
+    // Load a flat binary at this base address instead of format-sniffing
+    // (mirrors --raw ADDR). Has no effect for openReproj().
+    std::optional<Addr> rawBase;
+    // Byte order for raw loads (mirrors BinaryImage::loadRawImage).
+    ImageEndian endian = ImageEndian::Little;
+    // Arch hint for raw loads.
+    ArchId arch = ArchId::RV32;
+};
+
+// One row of ScriptContext::functions().
+struct ScriptFunctionInfo {
+    Addr addr = 0;
+    std::string name;
+    uint64_t size = 0;   // symbol extent; 0 = unknown/unanalyzed
+};
+
+// One search hit from ScriptContext::search().
+struct ScriptSearchHit {
+    Addr addr = 0;
+    // Hex dump of the matched bytes plus a little context, for display.
+    std::string bytes;
+};
+
+// One xref edge touching an address (see ScriptContext::xrefs).
+struct ScriptXref {
+    Addr from = 0;    // instruction address that produced the reference
+    Addr to = 0;      // referenced address (0 = unresolved indirect call)
+    uint8_t kind = 0; // db.hpp kXref* constant
+    bool outgoing = false;  // true: from inside/near `addr`'s function;
+                            // false: another function references `addr`
+};
+
+// Events delivered to hooks registered via registerHook(). The detail
+// string carries a human-readable payload (function name for renames,
+// error text for failed decompiles, transaction stats for analysis).
+enum class ScriptEvent : uint8_t {
+    FunctionDecompiled = 0,  // decompile() finished (detail = fn name,
+                             // or "error: ..." on failure)
+    FunctionRenamed = 1,     // rename() committed (detail = new name)
+    AnalysisFinished = 2,    // analyze() completed (detail = report summary)
+    TypeChanged = 3,         // setType() committed (detail = signature)
+};
+
+// Hook payload: (event, subject address, detail string). Subject is the
+// function/symbol address the event concerns (0 when not addressable).
+using ScriptHook =
+    std::function<void(ScriptEvent event, Addr addr, const std::string& detail)>;
+
+class ScriptContext {
+public:
+    ScriptContext() = default;
+    ~ScriptContext();
+    ScriptContext(const ScriptContext&) = delete;
+    ScriptContext& operator=(const ScriptContext&) = delete;
+    ScriptContext(ScriptContext&&) noexcept;
+    ScriptContext& operator=(ScriptContext&&) noexcept;
+
+    // ---- construction -------------------------------------------------
+    // Loads `path` through BinaryImage::load() (ELF32/ELF64/PE/Mach-O/
+    // IHex/SRec sniffing) or, when opts.rawBase is set, as a flat raw
+    // image. The arch descriptor is resolved eagerly so unsupported
+    // architectures fail here rather than mid-analysis.
+    static Result<ScriptContext> open(const std::string& path,
+                                      const ScriptOpenOptions& opts = {});
+    // Wraps an already-loaded image (e.g. produced by a custom loader or
+    // ReprojDb::toImage()). `label` is informational (diagnostics only).
+    static Result<ScriptContext> fromImage(BinaryImage img,
+                                           std::string label = {});
+    // Opens an existing .reproj database WITHOUT an image. Only db-backed
+    // operations work (functions/xrefs/comments come from the database;
+    // decompile/search need image bytes and fail cleanly). This is the
+    // shape a "attach to project" plugin entry point takes.
+    static Result<ScriptContext> openReproj(const std::string& path);
+
+    // ---- image info ---------------------------------------------------
+    const BinaryImage& image() const;
+    const ProgramView& view() const;   // ImageProgramView over image()
+    ArchId arch() const;
+    Addr entry() const;
+    const std::string& label() const;
+
+    // ---- project database (.reproj) ----------------------------------
+    // True once attachDb()/openReproj() succeeded.
+    bool hasDb() const;
+    ReprojDb* db();            // nullptr without a database
+    const ReprojDb* db() const;
+    // Opens (creating if absent) a .reproj at `path`, importing the image
+    // on first use. Re-attaching to a database whose stored image
+    // fingerprint matches is a no-op import (analyst edits preserved);
+    // a fingerprint mismatch is an error — same rule as --reproj.
+    Result<void> attachDb(const std::string& path);
+    // Runs Analyzer::analyze() over the whole image into the database
+    // (requires hasDb()). `jobs` > 1 enables the analyzer's worker pool;
+    // output is identical either way. Fires AnalysisFinished on success.
+    Result<void> analyze(unsigned jobs = 0);
+    // Closes the database (flushes WAL). The context remains usable for
+    // image-only queries; a later attachDb() reopens.
+    Result<void> closeDb();
+
+    // ---- queries ------------------------------------------------------
+    // Defined function symbols (symbol table + discovered sweep on
+    // stripped images), sorted by address, with rename() overrides
+    // applied. Cheap; safe to call repeatedly.
+    std::vector<ScriptFunctionInfo> functions() const;
+    // Exact-start then containment lookup; falls back to unique
+    // substring name match. Fails when nothing matches.
+    Result<ScriptFunctionInfo> functionAt(Addr addr) const;
+    Result<ScriptFunctionInfo> findFunction(const std::string& nameOrAddr) const;
+
+    // Masked-hex byte search ("DE AD ?? EF", '?' wildcards a byte) or
+    // "str:<substring>" over the image's materialized segment bytes.
+    // Returns at most 1024 hits, address-ordered.
+    std::vector<ScriptSearchHit> search(const std::string& pattern) const;
+
+    // Xref edges touching `addr`: outgoing edges recorded from inside the
+    // function containing addr, plus incoming edges from anywhere.
+    // Requires a database (analysis populates the xref graph).
+    Result<std::vector<ScriptXref>> xrefs(Addr addr) const;
+
+    // ---- decompilation -----------------------------------------------
+    // Decompiles one function to C text. `nameOrAddr` resolves like
+    // findFunction (name, 0x-hex/decimal address, unique substring).
+    // Runs the same pass chain as the CLI (buildFunction ->
+    // resolveIndirectCallTargets -> prepareCalls -> simplifyFunction ->
+    // foldConstDataLoads -> recoverFrame -> emitFunction) with any
+    // setType() overrides for that function applied. Fires
+    // FunctionDecompiled on success.
+    Result<std::string> decompile(const std::string& nameOrAddr);
+
+    // ---- analyst edits (all require hasDb()) --------------------------
+    // rename(addr, name): db.renameFunction (User-priority symbol +
+    // functions.name) plus a session-level override so functions()/
+    // decompile() reflect it even before re-analysis. Fires
+    // FunctionRenamed.
+    Result<void> rename(Addr addr, const std::string& name);
+    // setType(func, sig): stores an emitter signature override for
+    // immediate decompile() AND persists it via ReprojDb::retype for the
+    // --db-decompile bridge. `sig` grammar mirrors --type:
+    //   void | TYPE | TYPE(p0,p1,...) | void(...)   ('...' = variadic)
+    // Fires TypeChanged.
+    Result<void> setType(const std::string& func, const std::string& sig);
+    Result<void> comment(Addr addr, const std::string& text);
+    Result<void> makeCode(Addr addr, uint32_t len);
+    Result<void> makeData(Addr addr, uint32_t len, int32_t typeId = -1,
+                          uint32_t count = 0);
+    Result<void> undefine(Addr addr, uint32_t len);
+    Result<void> createFunction(Addr addr);
+    Result<void> setFunctionEnd(Addr addr, Addr end);
+    Result<uint64_t> patchBytes(Addr addr,
+                                std::span<const uint8_t> bytes);
+    Result<bool> undo();
+    Result<bool> redo();
+
+    // ---- plugin hooks -------------------------------------------------
+    // Registers a callback fired (synchronously, on the calling thread)
+    // after the named engine event. Returns a hook id for unregisterHook.
+    // Callbacks must not throw — exceptions are swallowed. This is the
+    // minimal in-process channel; a real plugin VM (Lua/Python hosts)
+    // would marshal these across the binding boundary instead.
+    uint64_t registerHook(ScriptEvent event, ScriptHook callback);
+    bool unregisterHook(uint64_t id);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+
+    explicit ScriptContext(std::unique_ptr<Impl> impl);
+    void fire(ScriptEvent event, Addr addr, const std::string& detail);
+};
+
+}  // namespace dc
