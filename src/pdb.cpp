@@ -432,8 +432,44 @@ void PdbFile::parsePdbInfo(uint32_t index) {
     // Stream 4 (IPI) presence implies the ID stream exists; stream count
     // alone is a weak signal, so just report whether IPI is present.
     info_.hasIdStream = streams_.size() > 4;
-    // The VC110/VC140 feature signatures that follow the named-stream map
-    // are not decoded.
+    // The VC110/VC140 feature signatures that follow the named-stream
+    // map are not decoded.
+
+    // Named-stream map: u32 namesSize, names block of NUL-terminated
+    // names, then a map {u32 count, u32 mapBytes, u32 okWords,
+    // okWords*u32 bits, u32 delWords, delWords*u32 bits,
+    // count * {u32 nameOffset, u32 streamId}}. We only need "/names".
+    if (s.size() < 36) return;
+    const uint32_t namesSize = rd32(p + 28);
+    const size_t namesOff = 32;
+    if (namesSize == 0 || namesOff + namesSize > s.size()) return;
+    size_t mpos = namesOff + namesSize;
+    auto need = [&](size_t n) { return mpos + n <= s.size(); };
+    if (!need(12)) return;
+    const uint32_t count = rd32(s.data() + mpos);
+    /*mapBytes*/ (void)rd32(s.data() + mpos + 4);
+    const uint32_t okWords = rd32(s.data() + mpos + 8);
+    mpos += 12;
+    if (okWords > 0x100000 || !need(okWords * 4 + 4)) return;
+    mpos += okWords * 4;
+    const uint32_t delWords = rd32(s.data() + mpos);
+    mpos += 4;
+    if (delWords > 0x100000 || !need(delWords * 4)) return;
+    mpos += delWords * 4;
+    if (count > 0x10000 || count * 8 > s.size() - mpos) return;
+    const std::span<const uint8_t> namesBlk =
+        s.subspan(namesOff, namesSize);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t nameOff = rd32(s.data() + mpos);
+        const uint32_t streamId = rd32(s.data() + mpos + 4);
+        mpos += 8;
+        if (nameOff >= namesSize) continue;
+        const std::string nm = cstrAt(namesBlk, nameOff);
+        if (nm == "/names" && streamId < streams_.size()) {
+            namesStreamIndex_ = streamId;
+            break;
+        }
+    }
 }
 
 // ---------------------------------------------------------------- DBI ----
@@ -469,31 +505,33 @@ void PdbFile::parseDbi(uint32_t index) {
     if (expect > s.size()) return;  // inconsistent DBI: skip entirely
 
     // ---- module info substream ----
+    // Each record: 64-byte ModuleInfoHeader (Mod u32; embedded 28-byte
+    // section contribution; Flags u16; ModDiStream u16; SymBytes /
+    // C11Bytes / C13Bytes u32; NumFiles u16 + pad u16; FileNameOffs /
+    // SrcFileNameNI / PdbFilePathNI u32) followed by module-name and
+    // object-file-name NUL-terminated strings, 4-byte aligned.
+    constexpr size_t kModInfoHeader = 64;
     size_t off = 64;
     const size_t modiEnd = off + modiSize;
     if (modiEnd <= s.size()) {
         size_t pos = off;
         uint32_t ordinal = 0;
-        while (pos + 52 <= modiEnd && ordinal < 0x100000) {
+        while (pos + kModInfoHeader <= modiEnd && ordinal < 0x100000) {
             const uint8_t* rec = s.data() + pos;
-            // ModuleInfoHeader is 52 bytes: Mod u32, section contribution
-            // (16B), Flags u16, ModDiStream u16, SymBytes/C11/C13 u32,
-            // NumFiles u16, pad u16, FileNameOffs/SrcFileNameNI/
-            // PdbFilePathNI u32 — followed by module-name and obj-name
-            // NUL-terminated strings.
             PdbModule m;
             m.index = ordinal;
             m.modi = rd32(rec);
-            m.debugStream = rd16(rec + 22);
-            m.symbolBytes = rd32(rec + 24);
-            m.c13Bytes = rd32(rec + 32);
-            m.fileCount = rd16(rec + 36);
+            m.debugStream = rd16(rec + 34);
+            m.symbolBytes = rd32(rec + 36);
+            m.c11Bytes = rd32(rec + 40);
+            m.c13Bytes = rd32(rec + 44);
+            m.fileCount = rd16(rec + 48);
             // Names live inside the modi substream; bound string reads
             // to it so a malformed record can't bleed into the next
             // substream.
             const std::span<const uint8_t> recSpan =
                 s.subspan(pos, modiEnd - pos);
-            size_t sp = 52;
+            size_t sp = kModInfoHeader;
             size_t e = sp;
             m.name = cstrAt(recSpan, sp, &e);
             sp = e;
@@ -533,6 +571,11 @@ void PdbFile::parseDbi(uint32_t index) {
     }
     off += secConSize;
     off += secMapSize;
+
+    // ---- file info substream: module -> source file mapping ----
+    if (fileInfoSize != 0 && off + fileInfoSize <= s.size()) {
+        parseFileInfo(s, off, fileInfoSize);
+    }
     off += fileInfoSize;
     off += tsMapSize;
 
@@ -569,6 +612,65 @@ void PdbFile::parseDbi(uint32_t index) {
             sections_.push_back(std::move(sec));
         }
         if (!sections_.empty()) break;
+    }
+}
+
+// ------------------------------------------------------- file info ----
+
+// DBI FileInfo substream layout:
+//   u16 NumModules, u16 NumSourceFiles (unreliable — ignored)
+//   u16 ModIndices[NumModules]      (cumulative file-table offsets;
+//                                    treated as informational only)
+//   u16 ModFileCounts[NumModules]
+//   u32 FileNameOffsets[total]     total = sum(ModFileCounts)
+//   char Names[]                   NUL-terminated names; each
+//                                  FileNameOffsets[i] is a byte offset
+//                                  into this buffer.
+void PdbFile::parseFileInfo(std::span<const uint8_t> dbi, size_t off,
+                            size_t size) {
+    if (off + size > dbi.size() || size < 4) return;
+    const uint8_t* p = dbi.data() + off;
+    const uint16_t numModules = rd16(p);
+    /*numSourceFiles*/ (void)rd16(p + 2);
+    const size_t countsOff = 4 + static_cast<size_t>(numModules) * 2;
+    const size_t offsOff = countsOff + static_cast<size_t>(numModules) * 2;
+    if (offsOff > size) return;
+
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < numModules; ++i) {
+        total += rd16(p + countsOff + i * 2);
+    }
+    if (total > 0x100000 ||
+        offsOff + total * 4 > size) {
+        return;
+    }
+    const size_t namesOff = offsOff + static_cast<size_t>(total) * 4;
+    const std::span<const uint8_t> namesBlk =
+        dbi.subspan(off + namesOff, size - namesOff);
+
+    sourceFiles_.clear();
+    sourceFiles_.reserve(static_cast<size_t>(total));
+    for (uint64_t i = 0; i < total; ++i) {
+        const uint32_t nameOff = rd32(p + offsOff + i * 4);
+        sourceFiles_.push_back(
+            nameOff < namesBlk.size() ? cstrAt(namesBlk, nameOff)
+                                      : std::string());
+    }
+
+    moduleFileBegin_.assign(numModules, 0);
+    moduleFileCount_.assign(numModules, 0);
+    uint32_t run = 0;
+    for (uint32_t i = 0; i < numModules; ++i) {
+        const uint32_t cnt = rd16(p + countsOff + i * 2);
+        moduleFileBegin_[i] = run;
+        moduleFileCount_[i] = cnt;
+        run += cnt;
+    }
+    // Guard against counts that overrun the resolved name table.
+    if (run > sourceFiles_.size()) {
+        moduleFileBegin_.clear();
+        moduleFileCount_.clear();
+        sourceFiles_.clear();
     }
 }
 
@@ -1440,6 +1542,267 @@ void PdbFile::collectImageFunctions(
     // signatures; publics only fill VAs the procedure stream missed.
     for (const PdbSymbol& s : functions_) visit(s, true);
     for (const PdbSymbol& s : publics_) visit(s, false);
+}
+
+// ------------------------------------------------- source files ----
+
+uint32_t PdbFile::moduleFileBegin(uint32_t moduleIndex) const {
+    return moduleIndex < moduleFileBegin_.size()
+               ? moduleFileBegin_[moduleIndex]
+               : 0;
+}
+
+uint32_t PdbFile::moduleFileCount(uint32_t moduleIndex) const {
+    return moduleIndex < moduleFileCount_.size()
+               ? moduleFileCount_[moduleIndex]
+               : 0;
+}
+
+std::span<const std::string> PdbFile::moduleSourceFiles(
+    uint32_t moduleIndex) const {
+    if (moduleIndex >= moduleFileBegin_.size()) return {};
+    const uint32_t b = moduleFileBegin_[moduleIndex];
+    uint32_t c = moduleFileCount_[moduleIndex];
+    if (b >= sourceFiles_.size()) return {};
+    const size_t remaining = sourceFiles_.size() - b;
+    if (c > remaining) c = static_cast<uint32_t>(remaining);
+    return {sourceFiles_.data() + b, c};
+}
+
+// ------------------------------------------------------- line info ----
+
+namespace {
+
+// C13 debug-subsection kinds (DEBUG_S_*).
+constexpr uint32_t kDbgSubLines = 0xf2;         // line-number programs
+constexpr uint32_t kDbgSubFileChksums = 0xf4;   // file name/checksum table
+constexpr uint16_t kCvLinesHaveColumns = 0x1;   // flags bit in 0xf2 header
+
+// Line-number entry flag bits (CV C13):
+//   bits  0..23  start line
+//   bits 24..30  delta to end line (low 7 bits; high bits from start)
+//   bit  31      fStatement (1 = statement, 0 = expression range)
+// Compiler-generated debugger hints occupy the whole start-line field.
+constexpr uint32_t kLineMarkerNoStepOnto = 0xfeefee;
+constexpr uint32_t kLineMarkerNoStepInto = 0xf00f00;
+constexpr uint32_t kLineStatementFlag = 0x80000000u;
+constexpr uint32_t kLineStartMask = 0x00ffffffu;
+
+// "/names" string-table stream header: magic, hash version, names size;
+// NUL-terminated names follow the 12-byte header.
+constexpr uint32_t kNamesMagic1 = 0xEFEFEFFEu;
+constexpr uint32_t kNamesMagic2 = 0xEFFEEFFEu;
+constexpr size_t kNamesHeaderSize = 12;
+
+}  // namespace
+
+std::string PdbFile::nameTableString(uint32_t nameOffset) const {
+    if (namesStreamIndex_ == 0xffffffffu ||
+        namesStreamIndex_ >= streams_.size()) {
+        return {};
+    }
+    std::span<const uint8_t> st = streamData(namesStreamIndex_);
+    if (st.size() < kNamesHeaderSize + 4) return {};
+    const uint32_t magic = rd32(st.data());
+    if (magic != kNamesMagic1 && magic != kNamesMagic2) return {};
+    const uint32_t namesSize = rd32(st.data() + 8);
+    if (nameOffset >= namesSize ||
+        kNamesHeaderSize + namesSize > st.size()) {
+        return {};
+    }
+    return cstrAt(st.subspan(kNamesHeaderSize, namesSize), nameOffset);
+}
+
+// Decode the C13 line program of `moduleIndex` into `out`. Layout of a
+// module "modi" stream (ModDiStream):
+//   u32 signature (4 = C13)
+//   u8  symbols[SymBytes - 4]        (local symbol records; SymBytes
+//                                     includes the signature)
+//   u8  c11[C11Bytes]
+//   u8  c13[C13Bytes]                (debug subsections)
+//   u32 globalRefsSize + global refs
+void PdbFile::decodeModuleLines(uint32_t moduleIndex,
+                                PdbModuleLines& out) const {
+    if (moduleIndex >= modules_.size()) return;
+    const PdbModule& m = modules_[moduleIndex];
+    out.hasC13 = (m.c13Bytes != 0);
+    if (m.c13Bytes == 0 || m.debugStream == kInvalidStream ||
+        m.debugStream >= streams_.size()) {
+        return;
+    }
+    std::span<const uint8_t> s = streamData(m.debugStream);
+    if (s.size() < 8) return;
+    // The symbol region ends at SymBytes (signature included); the C13
+    // block follows the C11 block. SymBytes < 4 means no usable header —
+    // assume the signature still occupies 4 bytes.
+    const uint64_t symEnd = m.symbolBytes >= 4 ? m.symbolBytes : 4;
+    const uint64_t c13off = symEnd + m.c11Bytes;
+    const uint64_t c13end = c13off + m.c13Bytes;
+    if (c13off >= s.size() || c13end > s.size()) return;
+    const std::span<const uint8_t> c13 =
+        s.subspan(static_cast<size_t>(c13off),
+                  static_cast<size_t>(m.c13Bytes));
+
+    // Pass 1: walk debug subsections {u32 kind, u32 len, payload}.
+    std::span<const uint8_t> chk;  // 0xf4 FileChecksums payload
+    std::vector<std::span<const uint8_t>> lineSubs;
+    size_t pos = 0;
+    while (pos + 8 <= c13.size() && lineSubs.size() < 0x10000) {
+        const uint32_t kind = rd32(c13.data() + pos);
+        const uint32_t len = rd32(c13.data() + pos + 4);
+        const size_t p0 = pos + 8;
+        if (p0 + len > c13.size()) break;
+        if (kind == kDbgSubFileChksums) {
+            if (chk.empty()) chk = c13.subspan(p0, len);
+        } else if (kind == kDbgSubLines) {
+            lineSubs.push_back(c13.subspan(p0, len));
+        }
+        pos = p0 + len;
+    }
+    if (chk.empty() && lineSubs.empty()) return;
+
+    // Pass 2: FileChecksums entries {u32 nameOffset, u8 checksumSize,
+    // u8 checksumKind, checksum bytes} padded to a 4-byte boundary.
+    // nameOffset is a StringRef into the "/names" stream; entries are
+    // located by their byte offset inside this subsection.
+    std::unordered_map<uint32_t, int32_t> posToFile;
+    if (!chk.empty()) {
+        size_t fp = 0;
+        while (fp + 6 <= chk.size() && out.files.size() < 0x100000) {
+            const uint32_t nameOff = rd32(chk.data() + fp);
+            const uint8_t csize = chk[fp + 4];
+            const uint8_t ckind = chk[fp + 5];
+            const size_t e = fp + 6;
+            if (e + csize > chk.size()) break;
+            PdbLineFile f;
+            f.filePos = static_cast<uint32_t>(fp);
+            f.nameOffset = nameOff;
+            f.checksumKind = ckind;
+            f.checksum.assign(chk.begin() + e, chk.begin() + e + csize);
+            f.name = nameTableString(nameOff);
+            posToFile[static_cast<uint32_t>(fp)] =
+                static_cast<int32_t>(out.files.size());
+            out.files.push_back(std::move(f));
+            fp = align4(e + csize);
+        }
+    }
+
+    // Pass 3: Lines subsections. Each has a 12-byte header
+    // {u32 offset, u16 section, u16 flags, u32 codeSize} followed by
+    // blocks {u32 filePos, u32 numLines, u32 blockSize} each holding
+    // numLines 8-byte line entries {u32 offsetDelta, u32 lineFlags},
+    // then optional 4-byte column entries when CV_LINES_HAVE_COLUMNS.
+    for (const std::span<const uint8_t>& pl : lineSubs) {
+        if (pl.size() < 12) continue;
+        const uint32_t baseOff = rd32(pl.data());
+        const uint16_t baseSect = rd16(pl.data() + 4);
+        // pl[6..7] are CV_LINES_HAVE_COLUMNS flags; blockSize already
+        // accounts for any trailing column entries, so they are skipped.
+        const uint32_t codeSize = rd32(pl.data() + 8);
+        const uint64_t contribEnd =
+            std::min<uint64_t>(static_cast<uint64_t>(baseOff) + codeSize,
+                               0xffffffffull);
+        const size_t subBegin = out.lines.size();
+        size_t bp = 12;
+        while (bp + 12 <= pl.size() &&
+               out.lines.size() < 0x400000) {
+            const uint32_t filePos = rd32(pl.data() + bp);
+            const uint32_t numLines = rd32(pl.data() + bp + 4);
+            const uint32_t blockSize = rd32(pl.data() + bp + 8);
+            const size_t blockStart = bp;
+            bp += 12;
+            if (blockSize < 12 || blockStart + blockSize > pl.size() ||
+                numLines > 0x100000 ||
+                bp + static_cast<size_t>(numLines) * 8 > pl.size()) {
+                break;
+            }
+            auto fit = posToFile.find(filePos);
+            const int32_t fileIdx =
+                fit != posToFile.end() ? fit->second : -1;
+            for (uint32_t i = 0; i < numLines; ++i, bp += 8) {
+                const uint32_t doff = rd32(pl.data() + bp);
+                const uint32_t lflags = rd32(pl.data() + bp + 4);
+                const uint32_t startLine = lflags & kLineStartMask;
+                if (startLine == kLineMarkerNoStepOnto ||
+                    startLine == kLineMarkerNoStepInto) {
+                    continue;  // debugger hint, not a source line
+                }
+                const uint32_t deltaEnd = (lflags >> 24) & 0x7f;
+                const uint32_t highStart = startLine & ~0x7fu;
+                uint32_t endLine = highStart | deltaEnd;
+                if (endLine < startLine) endLine += 1u << 7;
+                PdbLineEntry e;
+                e.section = baseSect;
+                e.offset = baseOff + doff;
+                e.file = fileIdx;
+                e.startLine = startLine;
+                e.endLine = endLine;
+                e.statement = (lflags & kLineStatementFlag) != 0;
+                out.lines.push_back(e);
+            }
+            bp = blockStart + blockSize;
+        }
+        // Entries of this contribution: sort by offset and give each a
+        // range end (next entry's offset, or the contribution end).
+        std::sort(out.lines.begin() + static_cast<ptrdiff_t>(subBegin),
+                  out.lines.end(),
+                  [](const PdbLineEntry& a, const PdbLineEntry& b) {
+                      return a.offset < b.offset;
+                  });
+        for (size_t i = subBegin; i < out.lines.size(); ++i) {
+            out.lines[i].endOffset =
+                (i + 1 < out.lines.size())
+                    ? out.lines[i + 1].offset
+                    : static_cast<uint32_t>(contribEnd);
+        }
+    }
+
+    std::sort(out.lines.begin(), out.lines.end(),
+              [](const PdbLineEntry& a, const PdbLineEntry& b) {
+                  return a.section != b.section
+                             ? a.section < b.section
+                             : a.offset < b.offset;
+              });
+}
+
+const PdbModuleLines* PdbFile::moduleLines(uint32_t moduleIndex) const {
+    if (moduleIndex >= modules_.size()) return nullptr;
+    const PdbModule& m = modules_[moduleIndex];
+    if (m.c13Bytes == 0 || m.debugStream == kInvalidStream ||
+        m.debugStream >= streams_.size()) {
+        return nullptr;
+    }
+    auto it = lineCache_.find(moduleIndex);
+    if (it != lineCache_.end()) return &it->second;
+    PdbModuleLines info;
+    decodeModuleLines(moduleIndex, info);
+    return &lineCache_.emplace(moduleIndex, std::move(info))
+                .first->second;
+}
+
+const PdbLineEntry* PdbFile::lineForOffset(uint32_t moduleIndex,
+                                           uint16_t section,
+                                           uint32_t offset) const {
+    const PdbModuleLines* li = moduleLines(moduleIndex);
+    if (!li) return nullptr;
+    const std::vector<PdbLineEntry>& v = li->lines;
+    // Last entry with (section, offset) <= target.
+    size_t lo = 0, hi = v.size();
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        const PdbLineEntry& e = v[mid];
+        const bool before = e.section < section ||
+                            (e.section == section && e.offset <= offset);
+        if (before) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == 0) return nullptr;
+    const PdbLineEntry& e = v[lo - 1];
+    if (e.section != section || offset >= e.endOffset) return nullptr;
+    return &e;
 }
 
 Result<PdbFile> loadPdbForPe(const std::string& pePath,

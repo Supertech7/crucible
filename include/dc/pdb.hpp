@@ -27,6 +27,12 @@ namespace dc {
 //   - TPI stream (stream 2): best-effort type records (structs, unions,
 //     enums, pointers, arrays, functions, modifiers, arglists, bitfields)
 //     decoded into a PdbType tree.
+//   - DBI FileInfo substream: per-module source-file lists.
+//   - Per-module "modi" debug streams (ModDiStream): C13 line-info
+//     debug subsections (0xf2 line entries, 0xf4 file checksums)
+//     decoded into PdbModuleLines; file names resolve through the
+//     "/names" string-table stream referenced by the PDB info
+//     named-stream map.
 //
 // All integer fields are little-endian. Parsing is fully bounds-checked;
 // malformed or truncated input produces a Result error (container level)
@@ -49,16 +55,23 @@ struct PdbSection {
     uint32_t characteristics = 0;
 };
 
-// One module record from the DBI module-info substream.
+// One module record from the DBI module-info substream. The on-disk
+// record has a fixed 64-byte header (Mod u32, a full 28-byte embedded
+// section contribution, Flags/ModDiStream u16s, SymBytes/C11Bytes/
+// C13Bytes u32s, NumFiles u16 + pad, three u32 name-table indices)
+// followed by the module name and object-file name as NUL-terminated
+// strings, padded to a 4-byte boundary.
 struct PdbModule {
     uint32_t index = 0;            // 0-based ordinal in module list
     uint32_t modi = 0;             // module index field from the record
     std::string name;              // module name
     std::string objectFile;        // contributing object file path
-    uint16_t debugStream = 0;      // module debug info stream index
-    uint32_t symbolBytes = 0;
-    uint32_t c13Bytes = 0;
-    uint32_t fileCount = 0;
+    uint16_t debugStream = 0;      // module debug info ("modi") stream
+    uint32_t symbolBytes = 0;      // symbol-record bytes in debug stream
+                                   // (includes the 4-byte stream signature)
+    uint32_t c11Bytes = 0;         // C11 line-info bytes (legacy format)
+    uint32_t c13Bytes = 0;         // C13 line-info bytes
+    uint32_t fileCount = 0;        // NumFiles field (files in file-info)
 };
 
 // One section contribution from the DBI section-contribution substream.
@@ -191,6 +204,41 @@ struct PdbSignature {
     std::vector<std::string> params;
 };
 
+// ---- C13 line info (per-module "modi" debug stream) ----
+
+// One file entry from a module's C13 FileChecksums (0xf4) debug
+// subsection. `filePos` is the byte offset of this entry inside that
+// subsection — line entries reference files by exactly this value.
+struct PdbLineFile {
+    uint32_t filePos = 0;
+    uint32_t nameOffset = 0;   // offset into the PDB "/names" string table
+    std::string name;          // resolved name ("" when /names absent)
+    uint8_t checksumKind = 0;  // 0 none, 1 MD5, 2 SHA-1, 3 SHA-256
+    std::vector<uint8_t> checksum;
+};
+
+// One line entry from a C13 Lines (0xf2) debug subsection: maps a code
+// range in `section` to a source line. `offset`/`endOffset` are absolute
+// section offsets (the subsection's contribution base plus the entry
+// delta; `endOffset` is the next entry's offset or the contribution
+// end). `file` indexes PdbModuleLines::files (-1 when unresolved).
+struct PdbLineEntry {
+    uint16_t section = 0;      // 1-based section number
+    uint32_t offset = 0;
+    uint32_t endOffset = 0;
+    int32_t file = -1;
+    uint32_t startLine = 0;
+    uint32_t endLine = 0;
+    bool statement = false;    // fStatement flag (vs expression range)
+};
+
+// Decoded C13 line program for one module (its ModDiStream).
+struct PdbModuleLines {
+    bool hasC13 = false;                 // module carries a C13 block
+    std::vector<PdbLineFile> files;      // FileChecksums subsection entries
+    std::vector<PdbLineEntry> lines;     // sorted by (section, offset)
+};
+
 // Lightweight descriptor of one MSF stream.
 struct PdbStreamInfo {
     uint32_t index = 0;
@@ -246,6 +294,41 @@ public:
     // Convert section:offset to a file offset inside the PE image.
     std::optional<uint64_t> imageOffsetOf(uint16_t section,
                                         uint32_t offset) const;
+
+    // ---- source files & line info ----
+    // DBI FileInfo substream: the source files contributing to each
+    // module, as recorded at compile time. `sourceFiles()` is the flat
+    // name table; module `i`'s files are the span
+    // sourceFiles()[moduleFileBegin(i) .. +moduleFileBegin(i)+count).
+    // (The per-module file lists index this table positionally.)
+    const std::vector<std::string>& sourceFiles() const {
+        return sourceFiles_;
+    }
+    // Start index into sourceFiles() for module `moduleIndex`
+    // (0-based module ordinal); moduleFileCount() gives the length.
+    // Both return 0 for out-of-range modules or when the PDB has no
+    // FileInfo substream.
+    uint32_t moduleFileBegin(uint32_t moduleIndex) const;
+    uint32_t moduleFileCount(uint32_t moduleIndex) const;
+    // Convenience: the source-file names contributing to a module.
+    std::span<const std::string> moduleSourceFiles(
+        uint32_t moduleIndex) const;
+
+    // C13 line info decoded from a module's ModDiStream debug stream
+    // (signature + local symbols + C11 block + C13 block + global
+    // refs). Lazily decoded on first call and cached. Returns nullptr
+    // when `moduleIndex` is out of range or the module has no C13 line
+    // data; otherwise a PdbModuleLines whose `lines` are sorted by
+    // (section, offset) — use lineForOffset() for lookup.
+    const PdbModuleLines* moduleLines(uint32_t moduleIndex) const;
+    // Finds the line entry covering `offset` in 1-based `section` of
+    // `moduleIndex`'s line program: the last entry starting at or
+    // before `offset` whose range (offset..endOffset) contains it.
+    // Returns nullptr when the module has no line info or no entry
+    // covers the offset.
+    const PdbLineEntry* lineForOffset(uint32_t moduleIndex,
+                                      uint16_t section,
+                                      uint32_t offset) const;
 
     // Resolve a type reference (simple index or TPI index) to a short
     // human-readable spelling ("int", "char *", "MyStruct", ...). Depth-
@@ -320,6 +403,8 @@ private:
     void parseStreams();
     void parsePdbInfo(uint32_t index);
     void parseDbi(uint32_t index);
+    void parseFileInfo(std::span<const uint8_t> dbi, size_t off,
+                       size_t size);
     void parseSymbolStream(uint32_t index);
     void parseTpi(uint32_t index);
     void decodeFieldListMembers(uint32_t fieldListTi, int depth,
@@ -334,6 +419,24 @@ private:
     // Builds the PdbSignature for a procedure symbol, or disengaged
     // optional when its type index does not resolve to a function type.
     std::optional<PdbSignature> signatureOf(const PdbSymbol& sym) const;
+
+    // ---- line info ----
+    // Index of the "/names" string-table stream found in the PDB info
+    // named-stream map (0xffffffff when absent). File names referenced
+    // by C13 checksum entries and module name indices resolve through
+    // it.
+    uint32_t namesStreamIndex_ = 0xffffffffu;
+    // DBI FileInfo substream results (parallel to modules_ ordinals).
+    std::vector<std::string> sourceFiles_;
+    std::vector<uint32_t> moduleFileBegin_;
+    std::vector<uint32_t> moduleFileCount_;
+    // Lazily decoded C13 line programs keyed by module ordinal.
+    mutable std::unordered_map<uint32_t, PdbModuleLines> lineCache_;
+    // Resolves a "/names" string-table offset to its string ("" when
+    // the stream is absent or the offset is out of range).
+    std::string nameTableString(uint32_t nameOffset) const;
+    // Decodes the C13 line program of `moduleIndex` into `out`.
+    void decodeModuleLines(uint32_t moduleIndex, PdbModuleLines& out) const;
 };
 
 // Locate and load the PDB matching a PE image. Candidate paths come

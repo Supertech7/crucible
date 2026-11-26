@@ -81,7 +81,110 @@ Buf makePdbInfoStream() {
     b.u32(0x1234);     // signature
     b.u32(7);          // age
     for (uint8_t i = 0; i < 16; ++i) b.u8(i);  // GUID bytes 00..0f
+    // Named-stream map: names block + {count, mapBytes, okWords, ok
+    // bits, delWords, del bits, entries{nameOff, streamId}}.
+    // "/names" -> stream 7.
+    const char* nm = "/names";
+    b.u32(7);  // namesSize
+    for (const char* p = nm; *p; ++p) b.u8(static_cast<uint8_t>(*p));
+    b.u8(0);
+    b.u32(1);      // count
+    b.u32(8);      // entries byte size
+    b.u32(1);      // okWords
+    b.u32(1);      // ok bits
+    b.u32(0);      // delWords
+    b.u32(0);      // name offset in names block
+    b.u32(7);      // stream id
     return b;
+}
+
+// "/names" string-table stream: {magic, hashVersion, namesSize, names}.
+Buf makeNamesStream() {
+    Buf s;
+    s.u32(0xEFEFEFFE);
+    s.u32(1);  // hash version
+    const char* n1 = "C:\\src\\alpha.cpp";
+    const char* n2 = "C:\\src\\beta.h";
+    uint32_t nsz = 0;
+    for (const char* p = n1; *p; ++p) ++nsz;
+    ++nsz;
+    for (const char* p = n2; *p; ++p) ++nsz;
+    ++nsz;
+    s.u32(nsz);
+    for (const char* p = n1; *p; ++p) s.u8(static_cast<uint8_t>(*p));
+    s.u8(0);
+    for (const char* p = n2; *p; ++p) s.u8(static_cast<uint8_t>(*p));
+    s.u8(0);
+    return s;
+}
+
+// C13 line-info block: a FileChecksums (0xf4) subsection with two
+// entries (no checksum payload) and a Lines (0xf2) subsection with two
+// blocks covering section 1 offsets 0x100..0x130.
+Buf makeC13Block() {
+    Buf c;
+    // ---- 0xf4 FileChecksums ----
+    Buf f4;
+    f4.u32(0);   // entry0 @0: nameOffset 0 ("C:\\src\\alpha.cpp")
+    f4.u8(0);    // checksum size
+    f4.u8(0);    // checksum kind (none)
+    f4.u16(0);   // pad to 8
+    f4.u32(17);  // entry1 @8: nameOffset 17 ("C:\\src\\beta.h")
+    f4.u8(0);
+    f4.u8(0);
+    f4.u16(0);
+    c.u32(0xf4);
+    c.u32(static_cast<uint32_t>(f4.b.size()));
+    c.b.insert(c.b.end(), f4.b.begin(), f4.b.end());
+
+    // ---- 0xf2 Lines ----
+    Buf f2;
+    f2.u32(0x100);   // contribution base offset
+    f2.u16(1);       // section
+    f2.u16(0);       // flags (no columns)
+    f2.u32(0x30);    // code size -> contribution ends at 0x130
+    // block 1: filePos 0, 3 line entries
+    f2.u32(0);       // filePos -> files[0]
+    f2.u32(3);       // numLines
+    f2.u32(36);      // blockSize = 12 header + 3*8 entries
+    f2.u32(0x00);    f2.u32(0x85000005);  // +0x00  line 5  stmt
+    f2.u32(0x08);    f2.u32(0x8500000A);  // +0x08  line 10 stmt
+    f2.u32(0x20);    f2.u32(0x480000C8);  // +0x20  line 200 expr
+    // block 2: filePos 8, 1 line entry
+    f2.u32(8);       // filePos -> files[1]
+    f2.u32(1);
+    f2.u32(20);      // 12 + 8
+    f2.u32(0x28);    f2.u32(0x85000007);  // +0x28  line 7  stmt
+    c.u32(0xf2);
+    c.u32(static_cast<uint32_t>(f2.b.size()));
+    c.b.insert(c.b.end(), f2.b.begin(), f2.b.end());
+    return c;
+}
+
+// Module "modi" debug stream: u32 signature (4 = C13), no local
+// symbols (SymBytes = 4 covers just the signature), C13 block, then a
+// zero global-refs size.
+Buf makeModiStream() {
+    Buf s;
+    s.u32(4);
+    Buf c13 = makeC13Block();
+    s.b.insert(s.b.end(), c13.b.begin(), c13.b.end());
+    s.u32(0);  // global refs size
+    return s;
+}
+
+// DBI FileInfo substream: one module with two source files.
+Buf makeFileInfoSubstream() {
+    Buf f;
+    f.u16(1);   // NumModules
+    f.u16(2);   // NumSourceFiles (ignored; computed from counts)
+    f.u16(0);   // ModIndices[0]
+    f.u16(2);   // ModFileCounts[0]
+    f.u32(0);   // FileNameOffsets[0]
+    f.u32(6);   // FileNameOffsets[1]
+    f.str("a.cpp");
+    f.str("b.h");
+    return f;
 }
 
 // TPI stream: header (56B) + 9 type records, indices 0x1000..0x1008.
@@ -200,23 +303,34 @@ Buf makeTpiStream(uint32_t& recordBytesOut) {
     return s;
 }
 
-// DBI stream: header + 1 module + 1 section contribution + opt debug
-// header pointing stream 5 at DbgHeaderType::SectionHdr (index 5).
-Buf makeDbiStream(uint32_t symStreamIndex) {
+// DBI stream: header + 1 module (64-byte ModuleInfoHeader: Mod u32,
+// 28-byte embedded section contribution, Flags/ModDiStream u16,
+// SymBytes/C11Bytes/C13Bytes u32, NumFiles u16 + pad, three u32 name
+// indices, then module/obj name strings) + 1 section contribution +
+// FileInfo substream + opt debug header pointing stream 5 at
+// DbgHeaderType::SectionHdr (index 5).
+Buf makeDbiStream(uint32_t symStreamIndex, uint32_t modiStreamIndex,
+                  uint32_t c13Bytes) {
+    Buf fileInfo = makeFileInfoSubstream();
+
     Buf modi;
     modi.u32(0x1111);  // Mod
-    // embedded section contribution (16 bytes)
+    // embedded 28-byte section contribution (SC)
     modi.u16(1);       // ISect
     modi.u16(0);       // pad
     modi.u32(0);       // offset
     modi.u32(0x100);   // size
     modi.u32(0x60000020);  // characteristics
+    modi.u16(0);       // imod
+    modi.u16(0);       // pad
+    modi.u32(0);       // data crc
+    modi.u32(0);       // reloc crc
     modi.u16(0);       // flags
-    modi.u16(0xffff);  // module debug stream
-    modi.u32(0);       // sym bytes
-    modi.u32(0);       // C11 bytes
-    modi.u32(0);       // C13 bytes
-    modi.u16(1);       // num files
+    modi.u16(static_cast<uint16_t>(modiStreamIndex));  // ModDiStream
+    modi.u32(4);       // SymBytes (signature only)
+    modi.u32(0);       // C11Bytes
+    modi.u32(c13Bytes);  // C13Bytes
+    modi.u16(2);       // num files
     modi.u16(0);       // pad
     modi.u32(0);       // file name offs
     modi.u32(0);       // src file name NI
@@ -255,7 +369,7 @@ Buf makeDbiStream(uint32_t symStreamIndex) {
     h.u32(static_cast<uint32_t>(modi.b.size()));
     h.u32(static_cast<uint32_t>(seccon.b.size()));
     h.u32(0);                 // section map
-    h.u32(0);                 // file info
+    h.u32(static_cast<uint32_t>(fileInfo.b.size()));  // file info
     h.u32(0);                 // type server map
     h.u32(0);                 // mfc type server
     h.u32(static_cast<uint32_t>(optDbg.b.size()));
@@ -268,6 +382,7 @@ Buf makeDbiStream(uint32_t symStreamIndex) {
     s.b.insert(s.b.end(), h.b.begin(), h.b.end());
     s.b.insert(s.b.end(), modi.b.begin(), modi.b.end());
     s.b.insert(s.b.end(), seccon.b.begin(), seccon.b.end());
+    s.b.insert(s.b.end(), fileInfo.b.begin(), fileInfo.b.end());
     s.b.insert(s.b.end(), optDbg.b.begin(), optDbg.b.end());
     return s;
 }
@@ -333,20 +448,25 @@ Buf makeSectionHeaderStream() {
 
 // Assemble the streams into a complete MSF 7.0 file.
 // Layout: page0 superblock, page1 directory, page2 block map,
-// pages 3..7 streams 1..5 (stream 0 is empty).
+// pages 3..9 streams 1..7 (stream 0 is empty).
 std::vector<uint8_t> makePdb() {
     constexpr uint32_t kBlock = 512;
-    std::vector<std::vector<uint8_t>> streams(6);
+    std::vector<std::vector<uint8_t>> streams(8);
     streams[1] = makePdbInfoStream().b;
     uint32_t recBytes = 0;
     streams[2] = makeTpiStream(recBytes).b;
-    streams[3] = makeDbiStream(4).b;  // sym record stream = 4
+    Buf modiStream = makeModiStream();
+    streams[3] =
+        makeDbiStream(4, 6, static_cast<uint32_t>(modiStream.b.size() - 8))
+            .b;  // sym record stream = 4, modi stream = 6
     streams[4] = makeSymStream().b;
     streams[5] = makeSectionHeaderStream().b;
+    streams[6] = modiStream.b;
+    streams[7] = makeNamesStream().b;
 
     // Every stream is < 512 bytes -> one page each.
-    const uint32_t numPages = 8;
-    const uint32_t dirSize = 4 + 6 * 4 + 5 * 4;  // count + sizes + 5 page lists
+    const uint32_t numPages = 10;
+    const uint32_t dirSize = 4 + 8 * 4 + 7 * 4;  // count + sizes + 7 page lists
     const uint32_t blockMapAddr = 2;
     const uint32_t dirPage = 1;
 
@@ -372,7 +492,7 @@ std::vector<uint8_t> makePdb() {
     auto d32 = [&](size_t off, uint32_t v) {
         for (int i = 0; i < 4; ++i) dir[off + i] = static_cast<uint8_t>(v >> (8 * i));
     };
-    d32(0, 6);  // num streams
+    d32(0, 8);  // num streams
     size_t off = 4;
     for (size_t i = 0; i < streams.size(); ++i) {
         d32(off, static_cast<uint32_t>(streams[i].size()));
@@ -414,10 +534,10 @@ void testSynthetic() {
 
     // ---- container ----
     CHECK(pdb.blockSize() == 512);
-    CHECK(pdb.numStreams() == 6);
-    CHECK(pdb.streams()[1].size == 28);
+    CHECK(pdb.numStreams() == 8);
+    CHECK(pdb.streams()[1].size == pdb.streamData(1).size());
     CHECK(pdb.streamData(0).empty());
-    CHECK(pdb.streamData(1).size() == 28);
+    CHECK(pdb.streamData(1).size() >= 28);
 
     // ---- PDB info ----
     CHECK(pdb.info().version == 20191115);
@@ -433,8 +553,11 @@ void testSynthetic() {
         CHECK(m.index == 0);
         CHECK(m.name == "alpha.obj");
         CHECK(m.objectFile == "alpha.pdb");
-        CHECK(m.fileCount == 1);
-        CHECK(m.debugStream == 0xffff);
+        CHECK(m.fileCount == 2);
+        CHECK(m.debugStream == 6);
+        CHECK(m.symbolBytes == 4);
+        CHECK(m.c11Bytes == 0);
+        CHECK(m.c13Bytes != 0);
     }
 
     // ---- DBI: section contributions ----
@@ -545,6 +668,80 @@ void testSynthetic() {
     CHECK(pdb.typeName(0x1005).find("int32_t(") == 0);
     CHECK(pdb.simpleTypeName(0x40) == "float");
     CHECK(pdb.simpleTypeName(0x9999).empty());
+
+    // ---- DBI FileInfo: module -> source files ----
+    CHECK(pdb.sourceFiles().size() == 2);
+    if (pdb.sourceFiles().size() == 2) {
+        CHECK(pdb.sourceFiles()[0] == "a.cpp");
+        CHECK(pdb.sourceFiles()[1] == "b.h");
+    }
+    CHECK(pdb.moduleFileBegin(0) == 0);
+    CHECK(pdb.moduleFileCount(0) == 2);
+    CHECK(pdb.moduleFileBegin(9) == 0);
+    CHECK(pdb.moduleFileCount(9) == 0);
+    {
+        auto files = pdb.moduleSourceFiles(0);
+        CHECK(files.size() == 2);
+        if (files.size() == 2) {
+            CHECK(files[0] == "a.cpp");
+            CHECK(files[1] == "b.h");
+        }
+        CHECK(pdb.moduleSourceFiles(9).empty());
+    }
+
+    // ---- C13 line info ----
+    const dc::PdbModuleLines* ml = pdb.moduleLines(0);
+    CHECK(ml != nullptr);
+    if (ml) {
+        CHECK(ml->hasC13);
+        CHECK(ml->files.size() == 2);
+        if (ml->files.size() == 2) {
+            CHECK(ml->files[0].filePos == 0);
+            CHECK(ml->files[0].name == "C:\\src\\alpha.cpp");
+            CHECK(ml->files[1].filePos == 8);
+            CHECK(ml->files[1].name == "C:\\src\\beta.h");
+            CHECK(ml->files[0].checksumKind == 0);
+        }
+        CHECK(ml->lines.size() == 4);
+        if (ml->lines.size() == 4) {
+            // sorted by (section, offset)
+            CHECK(ml->lines[0].section == 1);
+            CHECK(ml->lines[0].offset == 0x100);
+            CHECK(ml->lines[0].endOffset == 0x108);
+            CHECK(ml->lines[0].file == 0);
+            CHECK(ml->lines[0].startLine == 5);
+            CHECK(ml->lines[0].endLine == 5);
+            CHECK(ml->lines[0].statement);
+            CHECK(ml->lines[1].offset == 0x108);
+            CHECK(ml->lines[1].startLine == 10);
+            CHECK(ml->lines[2].offset == 0x120);
+            CHECK(ml->lines[2].startLine == 200);
+            CHECK(ml->lines[2].endLine == 200);
+            CHECK(!ml->lines[2].statement);  // expression range
+            CHECK(ml->lines[3].offset == 0x128);
+            CHECK(ml->lines[3].file == 1);
+            CHECK(ml->lines[3].endOffset == 0x130);  // contribution end
+        }
+    }
+    CHECK(pdb.moduleLines(9) == nullptr);
+
+    // lineForOffset lookups
+    const dc::PdbLineEntry* le = pdb.lineForOffset(0, 1, 0x100);
+    CHECK(le != nullptr);
+    if (le) {
+        CHECK(le->startLine == 5);
+        CHECK(le->file == 0);
+    }
+    le = pdb.lineForOffset(0, 1, 0x110);  // inside entry at 0x108
+    CHECK(le != nullptr);
+    if (le) CHECK(le->startLine == 10);
+    le = pdb.lineForOffset(0, 1, 0x12f);  // inside last entry
+    CHECK(le != nullptr);
+    if (le) CHECK(le->file == 1);
+    CHECK(pdb.lineForOffset(0, 1, 0x130) == nullptr);  // past end
+    CHECK(pdb.lineForOffset(0, 1, 0x0ff) == nullptr);  // before first
+    CHECK(pdb.lineForOffset(0, 2, 0x100) == nullptr);  // no section 2
+    CHECK(pdb.lineForOffset(9, 1, 0x100) == nullptr);  // bad module
 }
 
 void testMalformed() {
@@ -652,12 +849,77 @@ void testRealPdb() {
     std::fprintf(stderr, "note: no real PDB found; skipping\n");
 }
 
+// Real-PDB line-info test: loads a PDB known to carry C13 line info and
+// verifies the decoded file/line mapping end-to-end. Skips silently
+// when the file is absent (e.g. non-VSBuildTools machines).
+void testRealPdbLines() {
+    static const char* kCandidates[] = {
+        "F:/VSBuildTools/VC/Tools/MSVC/14.52.37025/bin/Hostx86/x64/"
+        "clang_rt.asan_dbg_dynamic-x86_64.pdb",
+    };
+    for (const char* path : kCandidates) {
+        std::ifstream probe(path, std::ios::binary);
+        if (!probe) continue;
+        probe.close();
+        auto res = dc::PdbFile::load(path);
+        CHECK(res.ok);
+        if (!res.ok) {
+            std::fprintf(stderr, "line pdb load failed: %s\n",
+                         res.error.c_str());
+            continue;
+        }
+        const dc::PdbFile& pdb = res.value;
+        // DBI FileInfo: every module's file range must be in bounds.
+        uint32_t totalFiles = static_cast<uint32_t>(pdb.sourceFiles().size());
+        uint32_t modulesWithLines = 0;
+        for (uint32_t i = 0; i < pdb.modules().size(); ++i) {
+            const uint32_t b = pdb.moduleFileBegin(i);
+            const uint32_t c = pdb.moduleFileCount(i);
+            CHECK(b <= totalFiles);
+            CHECK(c <= totalFiles - b);
+            const dc::PdbModuleLines* ml = pdb.moduleLines(i);
+            if (!ml) continue;
+            CHECK(ml->hasC13);
+            ++modulesWithLines;
+            if (ml->files.empty()) continue;
+            // FileChecksums names come from the "/names" string table:
+            // they must resolve to real-looking paths.
+            size_t named = 0;
+            for (const auto& f : ml->files) {
+                if (!f.name.empty() && f.name.find('.') != std::string::npos) {
+                    ++named;
+                }
+            }
+            CHECK(named == ml->files.size());
+            // Lines reference valid file indices and sorted offsets.
+            for (const auto& l : ml->lines) {
+                CHECK(l.file >= -1);
+                CHECK(l.file < static_cast<int32_t>(ml->files.size()));
+                CHECK(l.startLine > 0);
+                CHECK(l.endOffset >= l.offset);
+            }
+            // At least one decoded address must map back to a line.
+            if (!ml->lines.empty()) {
+                const dc::PdbLineEntry& e = ml->lines.front();
+                const dc::PdbLineEntry* hit =
+                    pdb.lineForOffset(i, e.section, e.offset);
+                CHECK(hit == &e);
+            }
+            if (modulesWithLines >= 3) break;  // enough coverage
+        }
+        CHECK(modulesWithLines > 0);
+        return;
+    }
+    std::fprintf(stderr, "note: no C13 PDB found; skipping\n");
+}
+
 }  // namespace
 
 int main() {
     testSynthetic();
     testMalformed();
     testRealPdb();
+    testRealPdbLines();
     if (failures == 0) {
         std::printf("dc_pdb_tests: all checks passed\n");
         return 0;
