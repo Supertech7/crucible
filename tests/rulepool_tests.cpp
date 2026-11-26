@@ -128,12 +128,13 @@ void testFuelBoundsRewrites() {
 
 void testDefaultPoolRules() {
     const RulePool& pool = dc::defaultRulePool();
-    CHECK(pool.rules().size() == 5);
+    CHECK(pool.rules().size() == 6);
     CHECK(pool.rules()[0].name == "mul_shift_add");
     CHECK(pool.rules()[1].name == "sub_divrem_pow2");
     CHECK(pool.rules()[2].name == "sar_div_pow2");
     CHECK(pool.rules()[3].name == "bool_factor");
     CHECK(pool.rules()[4].name == "rem_self");
+    CHECK(pool.rules()[5].name == "ext_collapse");
 }
 
 void testMulShiftAdd() {
@@ -314,6 +315,54 @@ void testRemSelf() {
     CHECK(dc::defaultRulePool().rewrite(e5, arch).get() == e5.get());
 }
 
+void testExtCollapse() {
+    const ExprPtr x = reg(25);
+    const ExprPtr byte = Expr::makeExtract(x, 0, 8);  // bits = 8
+    // ZeroExt(ZeroExt(byte,16),32) -> ZeroExt(byte,32)
+    ExprPtr e = Expr::makeZeroExt(Expr::makeZeroExt(byte, 16), 32);
+    ExprPtr out = dc::defaultRulePool().rewrite(e, arch);
+    CHECK(out->kind == Expr::Kind::ZeroExt);
+    CHECK(out->bits == 32);
+    CHECK(dc::sameExpr(out->lhs, byte));
+    // Idempotent: the collapsed node is stable under the pool.
+    CHECK(dc::defaultRulePool().rewrite(out, arch).get() == out.get());
+
+    // SignExt(SignExt(byte,16),64) -> SignExt(byte,64)
+    ExprPtr e2 = Expr::makeSignExt(Expr::makeSignExt(byte, 16), 64);
+    ExprPtr out2 = dc::defaultRulePool().rewrite(e2, arch);
+    CHECK(out2->kind == Expr::Kind::SignExt);
+    CHECK(out2->bits == 64);
+    CHECK(dc::sameExpr(out2->lhs, byte));
+
+    // Triple nesting collapses bottom-up to the widest extension.
+    ExprPtr e3 = Expr::makeZeroExt(
+        Expr::makeZeroExt(Expr::makeZeroExt(byte, 16), 32), 64);
+    ExprPtr out3 = dc::defaultRulePool().rewrite(e3, arch);
+    CHECK(out3->kind == Expr::Kind::ZeroExt);
+    CHECK(out3->bits == 64);
+    CHECK(dc::sameExpr(out3->lhs, byte));
+
+    // Negative: a narrowing outer (64 -> 32) is not an extension.
+    ExprPtr e4 = Expr::makeZeroExt(Expr::makeZeroExt(byte, 64), 32);
+    CHECK(dc::defaultRulePool().rewrite(e4, arch).get() == e4.get());
+
+    // Negative: mixed sign/zero pairs are not redundant — SignExt of a
+    // zero-extended value reads the inner top bit as data.
+    ExprPtr e5 = Expr::makeSignExt(Expr::makeZeroExt(byte, 16), 32);
+    CHECK(dc::defaultRulePool().rewrite(e5, arch).get() == e5.get());
+    ExprPtr e6 = Expr::makeZeroExt(Expr::makeSignExt(byte, 16), 32);
+    CHECK(dc::defaultRulePool().rewrite(e6, arch).get() == e6.get());
+
+    // Negative: an operand wider than the inner target is not a pure
+    // extension (a 32-bit reg "extended to 16 bits" truncates).
+    ExprPtr e7 = Expr::makeZeroExt(Expr::makeZeroExt(x, 16), 32);
+    CHECK(dc::defaultRulePool().rewrite(e7, arch).get() == e7.get());
+
+    // Negative: a single extension has no inner pair to collapse.
+    ExprPtr e8 = Expr::makeZeroExt(byte, 32);
+    CHECK(dc::defaultRulePool().rewrite(e8, arch).get() == e8.get());
+}
+
 void testNestedRewrite() {
     // Rules must fire at every depth, not just the root: the mul_shift_add
     // pattern nested inside a larger expression rewrites bottom-up.
@@ -345,6 +394,7 @@ int main() {
     testSubDivRemPow2();
     testBoolFactor();
     testRemSelf();
+    testExtCollapse();
     testNestedRewrite();
     if (failures == 0) {
         std::puts("dc_rulepool_tests: all checks passed");

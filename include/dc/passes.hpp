@@ -291,6 +291,12 @@ void foldConstCalls(std::vector<Function>& fns,
 //             x % x / x %u x -> 0                [rem_self, prio 40]
 //                 (RV32M rem-by-zero yields the dividend; x == 0 makes
 //                 it 0 anyway — x / x is NOT folded, quotient is -1)
+//             ZeroExt/SignExt nesting collapse     [ext_collapse, prio 50]
+//                 ZeroExt(ZeroExt(x,a),b) /
+//                 SignExt(SignExt(x,a),b) -> single ext to b (b >= a);
+//                 mixed pairs and narrowing outers rejected. No RV32
+//                 producer builds these nodes yet, so this cannot alter
+//                 current fixture output.
 //  PENDING:   general arithmetic/boolean algebra beyond makeBin's
 //             construction-time canonicalization (De Morgan,
 //             reassociation), magic-inverse div/mod-by-constant
@@ -299,8 +305,8 @@ void foldConstCalls(std::vector<Function>& fns,
 //             dead-flag collapse (Flag nodes are not produced by the
 //             RV32 lifter yet, and "never consumed" is a use-count
 //             property a pure Expr->Expr rule cannot see),
-//             sub-register narrowing rewrites (Extract/Concat/
-//             ZeroExt/SignExt have no RV32 producers yet),
+//             mixed/narrowing extension pairs and Extract/Concat
+//             algebra (no RV32 producers yet),
 //             string/memory intrinsic recovery, and 64-bit split-pair
 //             recovery (separate slices). Condition simplification
 //             (x == 0 -> !x style) stays emitter-side: it changes

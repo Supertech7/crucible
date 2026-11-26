@@ -259,6 +259,35 @@ ExprPtr ruleRemSelf(const ExprPtr& e, const ArchInfo& arch) {
     return Expr::makeImm(0);
 }
 
+// Redundant extension pairs: `ZeroExt(ZeroExt(x, a), b)` and
+// `SignExt(SignExt(x, a), b)` with b >= a collapse to the single outer
+// extension `ZeroExt(x, b)` / `SignExt(x, b)`. Extending x to a bits and
+// then to b >= a bits extends x to b bits directly — the intermediate
+// width only re-replicates (zero or sign) bits the outer extension
+// reproduces anyway. NOT folded: mixed sign/zero pairs (SignExt of a
+// zero-extended value reads the inner top bit, which is data, not the
+// original sign) and narrowing outers (b < a is not an extension).
+// `bits` is the node's target width; a known operand width wider than the
+// inner target means the inner node is not a pure extension, so those
+// are rejected too. No RV32 producer builds these nodes yet, so the rule
+// cannot alter current fixture output.
+ExprPtr ruleExtCollapse(const ExprPtr& e, const ArchInfo& arch) {
+    (void)arch;
+    if (!e || (e->kind != Expr::Kind::ZeroExt &&
+               e->kind != Expr::Kind::SignExt))
+        return nullptr;
+    const ExprPtr& inner = e->lhs;
+    if (!inner || inner->kind != e->kind) return nullptr;
+    if (e->bits == 0 || inner->bits == 0 || e->bits < inner->bits)
+        return nullptr;
+    const ExprPtr& x = inner->lhs;
+    if (!x) return nullptr;
+    if (x->bits != 0 && x->bits > inner->bits) return nullptr;
+    return e->kind == Expr::Kind::ZeroExt
+               ? Expr::makeZeroExt(x, e->bits)
+               : Expr::makeSignExt(x, e->bits);
+}
+
 void rewriteFunctionExprs(Function& fn, const RulePool& pool,
                           const ArchInfo& arch) {
     const auto rw = [&](ExprPtr& e) { e = pool.rewrite(e, arch); };
@@ -302,6 +331,7 @@ const RulePool& defaultRulePool() {
         p.addRule({"sar_div_pow2", 20, ruleSarDivPow2ToDiv});
         p.addRule({"bool_factor", 30, ruleBoolFactor});
         p.addRule({"rem_self", 40, ruleRemSelf});
+        p.addRule({"ext_collapse", 50, ruleExtCollapse});
         return p;
     }();
     return pool;

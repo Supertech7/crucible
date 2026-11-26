@@ -483,6 +483,11 @@ ExprPtr ruleBoolFactor(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
 // which is 0 exactly when x == 0). Requires a pure operand.
 ExprPtr ruleRemSelf(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
 
+// Redundant extension pairs `ZeroExt(ZeroExt(x,a),b)` /
+// `SignExt(SignExt(x,a),b)` with b >= a  ==>  `ZeroExt(x,b)` /
+// `SignExt(x,b)`. Mixed sign/zero pairs and narrowing outers rejected.
+ExprPtr ruleExtCollapse(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
+
 // Applies `pool` to every ExprPtr field of every statement and terminator
 // in `fn` (Assign.value, Store.addr/value, Call.callee/args; term.cond,
 // targetExpr, retVal, switchIndex, tailArgs). Expression positions only —
