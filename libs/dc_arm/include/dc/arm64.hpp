@@ -76,9 +76,14 @@ enum class Op : uint16_t {
     // encodings stay rejected. v registers are FP-valued (double in the
     // emitter), matching the RV64 FP model — see arm64_lift.cpp.
     FpCvt,                     // int<->fp conversions + fmov (general) bit moves
+                              // + fixed-point fcvtzs/fcvtzu/scvtf/ucvtf
+                              // (imm2 = fbits, 1..64; 0 = integer form)
     FpMoveImm,                 // fmov s/d, #imm (VFPExpandImm decoded to bits)
     FpArith,                   // scalar 2-src: fmul/fdiv/fadd/fsub/fmax/fmin
     FpUnary,                   // scalar misc: fmov(reg)/fneg/fabs/fsqrt/fcvt
+                              // + fjcvtzs (opc 6) + frint* (opc 7..17)
+    FpFma,                     // scalar 3-src: fmadd/fmsub/fnmsub/fnmadd
+                              // (aux = fmaOp 0..3, rt2 = addend Ra)
     FpCmp,                     // fcmp/fcmpe -> NZCV
     FpCondCmp,                 // fccmp/fccmpe -> NZCV
     FpCondSel,                 // fcsel

@@ -25,9 +25,12 @@
 //   * Exception generation: SVC/HVC/SMC/BRK/HLT/DCPSn.
 //   * System: MRS/MSR (register + immediate forms), HINT (nop/yield/wfe/
 //     wfi/sev/sevl/hint #n), DMB/DSB/ISB/CLREX, DAIFSet/DAIFClr, ERET/DRPS.
-//   * FP/SIMD (the bit26==1 load/store slot and the scalar-FP/SIMD group)
-//     is REJECTED with a clean error — v1 is integer-only (the descriptor
-//     still declares v0..v31 for ABI completeness).
+//   * FP/SIMD (the bit26==1 load/store slot and the scalar-FP/SIMD group):
+//     scalar S/D forms only — conversions (integer + fixed-point),
+//     fmov, fmul/fdiv/fadd/fsub/fmax/fmin, fabs/fneg/fsqrt/fcvt,
+//     fjcvtzs, frint*, fmadd/fmsub/fnmsub/fnmadd, fcmp/fcmpe,
+//     fccmp/fccmpe, fcsel. Packed-vector (Q), half-precision (H),
+//     bfloat, and all AdvSIMD encodings stay rejected.
 //
 // Operand/syntax conventions (ARM ARM / GNU style):
 //   * Mnemonics are lowercase; operands in assembly order with `#` before
@@ -865,31 +868,92 @@ Result<void> decodeFpLoadStore(Addr pc, uint32_t word, Insn& out) {
 }
 
 // ---- Scalar floating-point data processing ----------------------------------
-// Reached with bit27=1, bit26=1, bit25=1. Only the scalar
-// `M 0 S 11110 ftype 1 ...` space with ftype in {0=S,1=D} is lifted;
-// everything else stays rejected (packed SIMD, half-precision, bfloat).
+// Reached with bit27=1, bit26=1, bit25=1. Two scalar sub-spaces are lifted:
+//   * `0 0 0 11111 ftype 1 Rm o0 Ra Rn Rd` — FP 3-source fused
+//     multiply-add (fmadd/fmsub/fnmsub/fnmadd); ftype 0=S, 1=D.
+//   * `M 0 S 11110 ftype 1 ...` — scalar single/double forms only
+//     (ftype 0=S, 1=D); packed-vector (Q) and half-precision (H)
+//     encodings stay rejected. Within the 11110 space, bit21==0 selects
+//     the fixed-point conversion group (scale = bits[15:10],
+//     fbits = 64 - scale).
 Result<void> decodeFpDataProc(Addr pc, uint32_t word, Insn& out) {
     out.isFp = true;
-    if (bits(word, 28, 24) != 0b11110 || bit(word, 30) || !bit(word, 21))
+
+    // ---- scalar 3-source: fmadd/fmsub/fnmsub/fnmadd -------------------------
+    // bits[31:29]==0, bits[28:24]==11111, ftype=bits[23:22] (0=S,1=D),
+    // o1=bit21 (negate product), o0=bit15 (subtract addend),
+    // Rm=bits[20:16], Ra=bits[14:10], Rn=bits[9:5], Rd=bits[4:0].
+    if (bits(word, 28, 24) == 0b11111) {
+        if (bits(word, 31, 29) != 0) return failFp(pc);
+        const uint32_t ftype = bits(word, 23, 22);
+        if (ftype > 1) return failFp(pc);   // 2/3 = reserved/half
+        const uint32_t o1 = bit(word, 21);  // negate product
+        const uint32_t o0 = bit(word, 15);  // subtract addend
+        out.op = Op::FpFma;
+        out.invert = (ftype == 1);          // 0=S, 1=D
+        // aux = ARM mnemonic index (o1<<1)|o0: 0=fmadd 1=fmsub 2=fnmadd
+        // 3=fnmsub. The lifter maps it to the IR fmaOp.
+        out.aux = static_cast<uint8_t>((o1 << 1) | o0);
+        out.rd = bits(word, 4, 0);
+        out.rn = bits(word, 9, 5);
+        out.rm = bits(word, 20, 16);
+        out.rt2 = bits(word, 14, 10);       // Ra addend
+        return Result<void>::success();
+    }
+
+    if (bits(word, 28, 24) != 0b11110 || bit(word, 30))
         return failFp(pc);
     const uint32_t ftype = bits(word, 23, 22);
     if (ftype > 1) return failFp(pc);   // 2/3 = half/reserved
     out.invert = (ftype == 1);          // 0=S, 1=D
     const bool sf = bit(word, 31) != 0;
-    const uint32_t op2 = bits(word, 15, 12);
-    const uint32_t low2 = bits(word, 11, 10);
     out.rd = bits(word, 4, 0);
     out.rn = bits(word, 9, 5);
     out.rm = bits(word, 20, 16);
 
+    // ---- fixed-point conversions -------------------------------------------
+    // `sf 0 0 11110 ftype 0 opcode rmode scale(6) Rn Rd` with bit29=0.
+    // scale = bits[15:10]; fbits = 64 - scale (1..64). Valid combos only:
+    //   opc 0/1 (fcvtzs/fcvtzu) with rmode==3
+    //   opc 2/3 (scvtf/ucvtf) with rmode==0
+    if (!bit(word, 21)) {
+        if (bit(word, 29)) return failFp(pc);
+        const uint32_t opc = bits(word, 18, 16);
+        const uint32_t rmode = bits(word, 20, 19);
+        const uint32_t scale = bits(word, 15, 10);
+        const bool ok = (opc <= 1 && rmode == 3) ||
+                        (opc >= 2 && opc <= 3 && rmode == 0);
+        // fbits = 64 - scale must fit the integer side: <=32 for W (sf=0).
+        if (!ok || opc > 3 || (!sf && scale < 32))
+            return unalloc(pc, word, "FP fixed-point");
+        out.op = Op::FpCvt;
+        out.is64 = sf;
+        out.opc = static_cast<uint8_t>(opc);
+        out.aux = static_cast<uint8_t>(rmode);
+        out.imm2 = 64 - static_cast<int64_t>(scale);   // fbits
+        return Result<void>::success();
+    }
+
+    const uint32_t op2 = bits(word, 15, 12);
+    const uint32_t low2 = bits(word, 11, 10);
+
     switch (low2) {
         case 0: {
             if (op2 == 0) {
-                // Conversions + fmov (general): opc=bits[18:16],
-                // rmode=bits[20:19]. ftype: 0=S 1=D; sf = int width.
+                // Conversions + fmov (general) + fjcvtzs:
+                // opc=bits[18:16], rmode=bits[20:19]. ftype: 0=S 1=D;
+                // sf = int width.
                 const uint32_t opc = bits(word, 18, 16);
                 const uint32_t rmode = bits(word, 20, 19);
                 if (bit(word, 29)) return failFp(pc);
+                // FJCVTZS: fixed encoding sf=0, ftype=D, bits[20:16]=11110
+                // (opc=6, rmode=3), bits[15:10]=0 — JavaScript double->int32.
+                if (opc == 6 && rmode == 3 && ftype == 1 && !sf &&
+                    bits(word, 15, 10) == 0) {
+                    out.op = Op::FpUnary;
+                    out.opc = 6;
+                    return Result<void>::success();
+                }
                 if (opc >= 2 && rmode != 0) return unalloc(pc, word, "fp cvt");
                 if (opc == 6 || opc == 7) {
                     // fmov general: only equal-width pairs exist —
@@ -934,22 +998,34 @@ Result<void> decodeFpDataProc(Addr pc, uint32_t word, Insn& out) {
             }
             if (op2 == 4) {
                 // Scalar misc A: opcode = bits[20:16], src = Rn.
-                // 0=fmov(reg) 1=fneg 2=fcvt(d->s when ftype==1).
+                // 0=fmov(reg) 1=fneg 2=fcvt(d->s when ftype==1)
+                // 4..9 = frintn/frintm/frinta/frintx/frint32z/frint64z.
                 if (sf) return failFp(pc);
                 const uint32_t o = bits(word, 20, 16);
                 if (o == 0) { out.op = Op::FpUnary; out.opc = 0; }
                 else if (o == 1) { out.op = Op::FpUnary; out.opc = 1; }
                 else if (o == 2 && ftype == 1) { out.op = Op::FpUnary; out.opc = 4; }
+                else if (o >= 4 && o <= 9) {
+                    // frint misc-A opcodes -> FpUnary opc 7..15 (see table).
+                    static const uint8_t kFrintA[6] = {7, 9, 11, 12, 14, 15};
+                    out.op = Op::FpUnary; out.opc = kFrintA[o - 4];
+                }
                 else return failFp(pc);
                 return Result<void>::success();
             }
             if (op2 == 12) {
-                // Scalar misc B (1-src): 0=fabs 1=fsqrt 2=fcvt(s->d).
+                // Scalar misc B (1-src): 0=fabs 1=fsqrt 2=fcvt(s->d)
+                // 4=frintp 5=frintz 7=frinti 8=frint32x 9=frint64x.
                 if (sf) return failFp(pc);
                 const uint32_t o = bits(word, 20, 16);
                 if (o == 0) { out.op = Op::FpUnary; out.opc = 2; }
                 else if (o == 1) { out.op = Op::FpUnary; out.opc = 3; }
                 else if (o == 2 && ftype == 0) { out.op = Op::FpUnary; out.opc = 5; }
+                else if (o == 4) { out.op = Op::FpUnary; out.opc = 8; }
+                else if (o == 5) { out.op = Op::FpUnary; out.opc = 10; }
+                else if (o == 7) { out.op = Op::FpUnary; out.opc = 13; }
+                else if (o == 8) { out.op = Op::FpUnary; out.opc = 16; }
+                else if (o == 9) { out.op = Op::FpUnary; out.opc = 17; }
                 else return failFp(pc);
                 return Result<void>::success();
             }
@@ -1155,6 +1231,14 @@ const char* addSubName(bool isSub, bool setFlags) {
 const char* kDp2Names[6] = {"udiv", "sdiv", "lsl", "lsr", "asr", "ror"};
 // DataProc1Src names by aux.
 const char* kDp1Names[6] = {"rbit", "rev16", "rev32", "rev", "clz", "cls"};
+// FpUnary names: opc 0..5 existing; 6=fjcvtzs; 7..17 = frint family.
+const char* kFpUnNames[18] = {
+    "", "", "", "", "", "", "fjcvtzs",
+    "frintn", "frintp", "frintm", "frintz", "frinta", "frintx", "frinti",
+    "frint32z", "frint64z", "frint32x", "frint64x",
+};
+// FP 3-source fused multiply-add names by aux ((o1<<1)|o0).
+const char* kFmaNames[4] = {"fmadd", "fmsub", "fnmadd", "fnmsub"};
 // CondSelect names by opc.
 const char* kCselNames[4] = {"csel", "csinc", "csinv", "csneg"};
 // MoveWide names by opc.
@@ -1508,6 +1592,8 @@ std::string disasmText(const Insn& in) {
                 o << name << ' ' << frd << ", " << wrn;
             else
                 o << name << ' ' << wrd << ", " << frn;
+            // Fixed-point forms carry ", #fbits" (imm2, 1..64).
+            if (in.imm2 != 0) o << ", #" << in.imm2;
             break;
         }
         case Op::FpMoveImm:
@@ -1525,6 +1611,16 @@ std::string disasmText(const Insn& in) {
             const bool isD = in.invert;
             const std::string frd = freg(in.rd, isD);
             const std::string frn = freg(in.rn, isD);
+            if (in.opc == 6) {
+                // fjcvtzs wd, dn — dest is a W GPR, source always D.
+                o << "fjcvtzs " << dreg(in.rd, false) << ", "
+                  << freg(in.rn, true);
+                break;
+            }
+            if (in.opc >= 7 && in.opc <= 17) {
+                o << kFpUnNames[in.opc] << ' ' << frd << ", " << frn;
+                break;
+            }
             switch (in.opc) {
                 case 0: o << "fmov " << frd << ", " << frn; break;
                 case 1: o << "fneg " << frd << ", " << frn; break;
@@ -1538,6 +1634,11 @@ std::string disasmText(const Insn& in) {
             }
             break;
         }
+        case Op::FpFma:
+            o << kFmaNames[in.aux & 3] << ' ' << freg(in.rd, in.invert) << ", "
+              << freg(in.rn, in.invert) << ", " << freg(in.rm, in.invert)
+              << ", " << freg(in.rt2, in.invert);
+            break;
         case Op::FpCmp: {
             const bool isD = in.invert;
             o << (in.aux ? "fcmpe " : "fcmp ") << freg(in.rn, isD) << ", ";

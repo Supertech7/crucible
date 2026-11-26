@@ -352,6 +352,38 @@ int main() {
     expectDisasm(be, 0x9E650020, "fcvtau x0, d1");
     expectDisasm(be, 0x9E380020, "fcvtzs x0, s1");
 
+    // ---- scalar FP fused multiply-add -----------------------------------------
+    expectDisasm(be, 0x1F020C20, "fmadd s0, s1, s2, s3");
+    expectDisasm(be, 0x1F028C20, "fmsub s0, s1, s2, s3");
+    expectDisasm(be, 0x1F220C20, "fnmadd s0, s1, s2, s3");
+    expectDisasm(be, 0x1F228C20, "fnmsub s0, s1, s2, s3");
+    expectDisasm(be, 0x1F420C20, "fmadd d0, d1, d2, d3");
+    expectDisasm(be, 0x1F428C20, "fmsub d0, d1, d2, d3");
+    expectDisasm(be, 0x1F620C20, "fnmadd d0, d1, d2, d3");
+    expectDisasm(be, 0x1F628C20, "fnmsub d0, d1, d2, d3");
+
+    // ---- scalar FP fixed-point conversions ------------------------------------
+    expectDisasm(be, 0x1E18F020, "fcvtzs w0, s1, #4");
+    expectDisasm(be, 0x9E59E020, "fcvtzu x0, d1, #8");
+    expectDisasm(be, 0x1E02F020, "scvtf s0, w1, #4");
+    expectDisasm(be, 0x9E43C020, "ucvtf d0, x1, #16");
+    expectDisasm(be, 0x9E18A020, "fcvtzs x0, s1, #24");
+
+    // ---- fjcvtzs / frint ---------------------------------------------------------
+    expectDisasm(be, 0x1E7E0020, "fjcvtzs w0, d1");
+    expectDisasm(be, 0x1E7E0141, "fjcvtzs w1, d10");
+    expectDisasm(be, 0x1E244020, "frintn s0, s1");
+    expectDisasm(be, 0x1E64C020, "frintp d0, d1");
+    expectDisasm(be, 0x1E25C020, "frintz s0, s1");
+    expectDisasm(be, 0x1E67C020, "frinti d0, d1");
+    expectDisasm(be, 0x1E254020, "frintm s0, s1");
+    expectDisasm(be, 0x1E274020, "frintx s0, s1");
+    expectDisasm(be, 0x1E264020, "frinta s0, s1");
+    expectDisasm(be, 0x1E284020, "frint32z s0, s1");
+    expectDisasm(be, 0x1E294020, "frint64z s0, s1");
+    expectDisasm(be, 0x1E28C020, "frint32x s0, s1");
+    expectDisasm(be, 0x1E29C020, "frint64x s0, s1");
+
     // ---- crc32 ---------------------------------------------------------------
     expectDisasm(be, 0x1AC24020, "crc32b w0, w1, w2");
     expectDisasm(be, 0x1AC24420, "crc32h w0, w1, w2");
@@ -570,6 +602,53 @@ int main() {
         }
         CHECK(flagAssigns == 4);
     }
+    {
+        // fmadd s0, s1, s2, s3 -> Fma expr into v0 (0x4000).
+        DecodedInsn d = decWord(be, 0x1F020C20);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+        const dc::Expr* v = l.stmts[0].value.get();
+        CHECK(v && v->kind == dc::Expr::Kind::Fma);
+        CHECK(v->fmaOp == 0);   // fmadd
+        CHECK(v->width == 4);
+    }
+    {
+        // fjcvtzs w0, d1 -> W0 = zext32(intrinsic); opaque intrinsic expr.
+        DecodedInsn d = decWord(be, 0x1E7E0020);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 1);
+        const dc::Expr* v = l.stmts[0].value.get();
+        // zext32() = ZeroExt(Extract(e,0,32),64); peel both layers.
+        if (v && v->kind == dc::Expr::Kind::ZeroExt) v = v->lhs.get();
+        if (v && v->kind == dc::Expr::Kind::Extract) v = v->lhs.get();
+        CHECK(v && v->kind == dc::Expr::Kind::Intrinsic);
+    }
+    {
+        // frintz d0, d1 -> v0 = intrinsic(frint).
+        DecodedInsn d = decWord(be, 0x1E65C020);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+        const dc::Expr* v = l.stmts[0].value.get();
+        CHECK(v && v->kind == dc::Expr::Kind::Intrinsic);
+    }
+    {
+        // fcvtzs w0, s1, #4 -> fixed-point intrinsic with 3 args.
+        DecodedInsn d = decWord(be, 0x1E18F020);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 1);
+        const dc::Expr* v = l.stmts[0].value.get();
+        if (v && v->kind == dc::Expr::Kind::ZeroExt) v = v->lhs.get();
+        if (v && v->kind == dc::Expr::Kind::Extract) v = v->lhs.get();
+        CHECK(v && v->kind == dc::Expr::Kind::Intrinsic);
+    }
 
     // ---- assembler -------------------------------------------------------------
     CHECK(be.canAssemble());
@@ -753,6 +832,28 @@ int main() {
         "fcvtpu x0, d1",
         "fcvtas w0, s1",
         "fcvtau x0, d1",
+        "fmadd s0, s1, s2, s3",
+        "fmsub d0, d1, d2, d3",
+        "fnmadd s0, s1, s2, s3",
+        "fnmsub d4, d5, d6, d7",
+        "fjcvtzs w0, d1",
+        "fjcvtzs w3, d9",
+        "frintn s0, s1",
+        "frintm s2, s3",
+        "frinta d0, d1",
+        "frintx s4, s5",
+        "frint32z s0, s1",
+        "frint64z d0, d1",
+        "frintp s2, s3",
+        "frintz d4, d5",
+        "frinti s0, s1",
+        "frint32x s2, s3",
+        "frint64x d0, d1",
+        "fcvtzs w0, s1, #4",
+        "fcvtzu x0, d1, #8",
+        "scvtf s0, w1, #4",
+        "ucvtf d0, x1, #16",
+        "fcvtzs x0, s1, #32",
         "nop",
         "yield",
         "wfe",

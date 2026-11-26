@@ -1729,13 +1729,26 @@ inline Result<std::vector<uint8_t>> encode(std::string_view text, Addr pc) {
             "scvtf", "ucvtf", "fcvtzs", "fcvtzu", "fcvtns", "fcvtnu",
             "fcvtms", "fcvtmu", "fcvtps", "fcvtpu", "fcvtas", "fcvtau",
         };
+        // frint family: mnemonic -> (misc group op2, opcode).
+        static const struct { const char* mn; uint32_t op2, opc; } kFrint[] = {
+            {"frintn", 4, 4},  {"frintm", 4, 5},  {"frinta", 4, 6},
+            {"frintx", 4, 7},  {"frint32z", 4, 8}, {"frint64z", 4, 9},
+            {"frintp", 12, 4}, {"frintz", 12, 5}, {"frinti", 12, 7},
+            {"frint32x", 12, 8}, {"frint64x", 12, 9},
+        };
+        const char* frintMn = nullptr;
+        uint32_t frintOp2 = 0, frintOpc = 0;
+        for (const auto& f : kFrint)
+            if (mn == f.mn) { frintMn = f.mn; frintOp2 = f.op2; frintOpc = f.opc; }
         bool isFpOp = (mn == "fmov" || mn == "fneg" || mn == "fabs" ||
                        mn == "fsqrt" || mn == "fcvt" || mn == "fcmp" ||
                        mn == "fcmpe" || mn == "fccmp" || mn == "fccmpe" ||
-                       mn == "fcsel");
+                       mn == "fcsel" || mn == "fjcvtzs" || frintMn != nullptr);
         if (!isFpOp) {
             for (auto* n : kFpArith) if (mn == n) { isFpOp = true; break; }
             for (auto* n : kFpCvt) if (mn == n) { isFpOp = true; break; }
+            if (mn == "fmadd" || mn == "fmsub" || mn == "fnmadd" ||
+                mn == "fnmsub") isFpOp = true;
         }
         if (isFpOp) {
             const uint32_t fpBase = 0x1e000000u | 0x200000u;
@@ -1913,9 +1926,64 @@ inline Result<std::vector<uint8_t>> encode(std::string_view text, Addr pc) {
                 return one(fpBase | (ftype << 22) | (static_cast<uint32_t>(cond) << 12) |
                            (0x3u << 10) | (mn2 << 16) | (nn << 5) | an);
             }
+            // Scalar fused multiply-add: fmadd/fmsub/fnmadd/fnmsub
+            // fd, fn, fm, fa — all same width (s or d).
+            if (mn == "fmadd" || mn == "fmsub" || mn == "fnmadd" ||
+                mn == "fnmsub") {
+                if (ops.size() != 4) return asmFail("bad operand count");
+                bool ad, nd, md, aad;
+                uint32_t an, nn, mn2, aan;
+                if (!fpReg(ops[0], ad, an, err)) return asmFail(err);
+                if (!fpReg(ops[1], nd, nn, err)) return asmFail(err);
+                if (!fpReg(ops[2], md, mn2, err)) return asmFail(err);
+                if (!fpReg(ops[3], aad, aan, err)) return asmFail(err);
+                if (ad != nd || nd != md || md != aad)
+                    return asmFail("operand width mismatch");
+                const uint32_t ftype = ad ? 1u : 0u;
+                // (o1,o0): fmadd=00 fmsub=01 fnmadd=10 fnmsub=11.
+                const uint32_t o1 = (mn == "fnmadd" || mn == "fnmsub") ? 1u : 0u;
+                const uint32_t o0 = (mn == "fmsub" || mn == "fnmsub") ? 1u : 0u;
+                return one(0x1f000000u | (ftype << 22) | (o1 << 21) |
+                           (mn2 << 16) | (o0 << 15) | (aan << 10) |
+                           (nn << 5) | an);
+            }
+            // fjcvtzs wd, dn — W dest, D source only.
+            if (mn == "fjcvtzs") {
+                if (ops.size() != 2) return asmFail("bad operand count");
+                Reg g;
+                if (!parseReg(ops[0], g) ||
+                    !(g.k == 'w' || g.k == 'y'))
+                    return asmFail("fjcvtzs needs a W destination");
+                bool fd; uint32_t fr;
+                if (!fpReg(ops[1], fd, fr, err) || !fd)
+                    return asmFail("fjcvtzs needs a D source");
+                return one(0x1e7e0000u | (fr << 5) |
+                           static_cast<uint32_t>(g.n));
+            }
+            // frint*: fd, fn — same width.
+            if (frintMn) {
+                if (ops.size() != 2) return asmFail("bad operand count");
+                bool ad, nd;
+                uint32_t an, nn;
+                if (!fpReg(ops[0], ad, an, err)) return asmFail(err);
+                if (!fpReg(ops[1], nd, nn, err)) return asmFail(err);
+                if (ad != nd) return asmFail("operand width mismatch");
+                const uint32_t ftype = ad ? 1u : 0u;
+                return one(fpBase | (ftype << 22) | (frintOp2 << 12) |
+                           (frintOpc << 16) | (nn << 5) | an);
+            }
             for (int i = 0; i < 12; ++i) {
                 if (mn != kFpCvt[i]) continue;
-                if (ops.size() != 2) return asmFail("bad operand count");
+                // Fixed-point forms take a third "#fbits" operand (1..64);
+                // only scvtf/ucvtf/fcvtzs/fcvtzu exist (i <= 3).
+                int64_t fbits = 0;
+                if (ops.size() == 3) {
+                    if (i > 3) return asmFail("no fixed-point form");
+                    if (!parseImm(ops[2], fbits) || fbits < 1 || fbits > 64)
+                        return asmFail("bad fixed-point scale");
+                } else if (ops.size() != 2) {
+                    return asmFail("bad operand count");
+                }
                 uint32_t opc, rmode;
                 if (i == 0) { opc = 2; rmode = 0; }
                 else if (i == 1) { opc = 3; rmode = 0; }
@@ -1930,7 +1998,16 @@ inline Result<std::vector<uint8_t>> encode(std::string_view text, Addr pc) {
                     opc = (i == 10) ? 4u : 5u;
                     rmode = 0;
                 }
+                if (fbits != 0) {
+                    // Fixed-point: bit21=0, scale = 64 - fbits at [15:10];
+                    // only fcvtzs/fcvtzu (rmode 3) and scvtf/ucvtf (rmode 0).
+                    if (i > 3) return asmFail("no fixed-point form");
+                    rmode = (i <= 1) ? 0u : 3u;
+                }
                 const bool toFp = (opc == 2 || opc == 3);
+                const uint32_t b21 = (fbits != 0) ? 0u : 0x200000u;
+                const uint32_t scale =
+                    (fbits != 0) ? static_cast<uint32_t>(64 - fbits) << 10 : 0u;
                 if (toFp) {
                     bool fd; uint32_t fr;
                     if (!fpReg(ops[0], fd, fr, err)) return asmFail(err);
@@ -1940,9 +2017,12 @@ inline Result<std::vector<uint8_t>> encode(std::string_view text, Addr pc) {
                           g.k == 'p'))
                         return asmFail("expected int register");
                     const bool i64 = (g.k == 'x' || g.k == 'z' || g.k == 'p');
-                    return one(fpBase | (static_cast<uint32_t>(i64) << 31) |
+                    if (fbits != 0 && !i64 && fbits > 32)
+                        return asmFail("fbits out of range for W");
+                    return one(0x1e000000u | b21 | (static_cast<uint32_t>(i64) << 31) |
                                ((fd ? 1u : 0u) << 22) | (opc << 16) |
-                               (rmode << 19) | (static_cast<uint32_t>(g.n) << 5) |
+                               (rmode << 19) | scale |
+                               (static_cast<uint32_t>(g.n) << 5) |
                                fr);
                 }
                 Reg g;
@@ -1953,9 +2033,11 @@ inline Result<std::vector<uint8_t>> encode(std::string_view text, Addr pc) {
                 bool fd; uint32_t fr;
                 if (!fpReg(ops[1], fd, fr, err)) return asmFail(err);
                 const bool i64 = (g.k == 'x' || g.k == 'z' || g.k == 'p');
-                return one(fpBase | (static_cast<uint32_t>(i64) << 31) |
+                if (fbits != 0 && !i64 && fbits > 32)
+                    return asmFail("fbits out of range for W");
+                return one(0x1e000000u | b21 | (static_cast<uint32_t>(i64) << 31) |
                            ((fd ? 1u : 0u) << 22) | (opc << 16) |
-                           (rmode << 19) | (fr << 5) |
+                           (rmode << 19) | scale | (fr << 5) |
                            static_cast<uint32_t>(g.n));
             }
             return asmFail("unhandled FP mnemonic");

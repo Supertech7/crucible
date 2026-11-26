@@ -49,6 +49,9 @@ enum IntrSel : uint32_t {
     kSelRbit = 0, kSelRev16 = 1, kSelRev32 = 2, kSelRev = 3,
     kSelClz = 4, kSelCls = 5, kSelRor = 6,
     kSelA64Fabs = 7,   // scalar fabs (no FP bit-op in IR)
+    // 8..18 = frint family (sub = 8 + variant 0..10)
+    kSelA64Frint = 8,
+    kSelA64Jcvtzs = 19,  // fjcvtzs w <- d
 };
 
 uint32_t sel(uint32_t sub, bool is64) { return (sub << 1) | (is64 ? 1u : 0u); }
@@ -837,6 +840,23 @@ LiftedInsn liftInsn(const Insn& in) {
         case Op::FpUnary: {
             const bool isD = in.invert;
             const ExprPtr src = Expr::makeReg(0x4000u + in.rn);
+            // fjcvtzs wd, dn: JS double->int32 (round-to-zero, saturating,
+            // NaN->0). No IR node -> intrinsic; result is a 32-bit int.
+            if (in.opc == 6) {
+                ExprPtr v = Expr::makeIntrinsic(kIntrinsicA64,
+                    {src, imm(sel(kSelA64Jcvtzs, true))});
+                assign(in.rd, zext32(std::move(v)));
+                break;
+            }
+            // frint* family (opc 7..17): FP rounding modes with no IR node
+            // -> intrinsic. Selector packs variant<<1 | isD.
+            if (in.opc >= 7 && in.opc <= 17) {
+                ExprPtr v = Expr::makeIntrinsic(kIntrinsicA64,
+                    {src, imm(sel(kSelA64Frint + (in.opc - 7), isD))});
+                out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                                                      std::move(v)));
+                break;
+            }
             ExprPtr res;
             switch (in.opc) {
                 case 0:  // fmov s/d, s/d (register move)
@@ -865,6 +885,20 @@ LiftedInsn liftInsn(const Insn& in) {
                     break;
             }
             out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd, std::move(res)));
+            break;
+        }
+        case Op::FpFma: {
+            // Scalar fused multiply-add: Rd = (Rn*Rm) +/- Ra.
+            // aux = ARM mnemonic index (o1<<1)|o0; map to the IR fmaOp
+            // (0=fmadd 1=fmsub 2=fnmsub 3=fnmadd):
+            //   fmadd(+p+a)->0  fmsub(-p+a)->2  fnmadd(-p-a)->3  fnmsub(p-a)->1
+            static const uint32_t kFmaOpMap[4] = {0, 2, 3, 1};
+            const bool isD = in.invert;
+            out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                Expr::makeFma(kFmaOpMap[in.aux & 3], isD ? 8u : 4u,
+                    Expr::makeReg(0x4000u + in.rn),
+                    Expr::makeReg(0x4000u + in.rm),
+                    Expr::makeReg(0x4000u + in.rt2))));
             break;
         }
         case Op::FpCmp:
@@ -950,8 +984,10 @@ LiftedInsn liftInsn(const Insn& in) {
                 break;
             }
             // Numeric conversions. Try the dedicated UnOps first; anything
-            // involving 64-bit ints, non-trunc rounding, or D<->int64 goes
-            // through the kIntrinsicA64 packed-detail helper.
+            // involving 64-bit ints, non-trunc rounding, fixed-point scale,
+            // or D<->int64 goes through the kIntrinsicA64 packed-detail
+            // helper. imm2 != 0 marks the fixed-point forms (fbits).
+            const bool fixed = (in.imm2 != 0);
             const bool toFp = (opc == 2 || opc == 3);   // scvtf/ucvtf
             const bool uns = (opc == 1 || opc == 3 || opc == 5);
             // rounding: opc 0/1 -> rmode field; opc 2/3 -> nearest(0);
@@ -959,7 +995,7 @@ LiftedInsn liftInsn(const Insn& in) {
             const uint32_t rm = (opc <= 1) ? rmode : (opc <= 3 ? 0u : 4u);
             ExprPtr res;
             bool done = false;
-            if (toFp) {
+            if (!fixed && toFp) {
                 // int -> FP. UnOps cover 32-bit int sources:
                 //   S dest: FCvtSW/SWU;  D dest: FCvtDW/DWVU (w->d).
                 if (!sf) {
@@ -972,7 +1008,7 @@ LiftedInsn liftInsn(const Insn& in) {
                     }
                     done = true;
                 }
-            } else {
+            } else if (!fixed) {
                 // FP -> int. UnOps cover 32-bit int dests at fcvtz only:
                 //   S src: FCvtWS/WUS;  D src: FCvtWD/WUD.
                 if (rm == 3 && !sf) {
@@ -997,13 +1033,17 @@ LiftedInsn liftInsn(const Insn& in) {
                 // Intrinsic fallback: detail packs the conversion spec.
                 //   [0] intIs64  [1] toFp  [2] uns  [3:5] rmode
                 //   [6:7] fpw(0=S,1=D)  [8] kind(0=cvt)  [9] movToFp
+                //   [10] fixed-point (imm2 = fbits carried as 3rd arg)
                 const uint32_t detail =
                     (sf ? 1u : 0u) | (toFp ? 2u : 0u) | (uns ? 4u : 0u) |
-                    ((rm & 7u) << 3) | ((isD ? 1u : 0u) << 6);
+                    ((rm & 7u) << 3) | ((isD ? 1u : 0u) << 6) |
+                    (fixed ? (1u << 10) : 0u);
                 const ExprPtr src = toFp
                     ? opnd(in.rn) : Expr::makeReg(0x4000u + in.rn);
+                std::vector<ExprPtr> iargs{src, imm(detail)};
+                if (fixed) iargs.push_back(imm(in.imm2));   // fbits
                 ExprPtr v = Expr::makeIntrinsic(kIntrinsicA64,
-                                                {src, imm(detail)});
+                                                std::move(iargs));
                 if (toFp) {
                     out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd, v));
                 } else {
