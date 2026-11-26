@@ -593,6 +593,17 @@ int runImagePipeline(const CliOptions& opt,
         }
     }
 
+    // --retypes-out FILE: export the type vocabulary in effect. The
+    // --image path has no DWARF lattice and PDB signatures are strings,
+    // not TypeIds — the --retypes archive's factory is the whole
+    // vocabulary (an empty header-only archive when --retypes is absent).
+    // --reproj returned earlier: its type store is opaque blobs.
+    if (!opt.retypesOutPath.empty()) {
+        const int rc = exportRetypesFile(
+            opt.retypesOutPath, retypes ? &*retypes : nullptr, nullptr);
+        if (rc != 0) return rc;
+    }
+
     // ---- PDB signatures: fill SigOverride fields --type left unset ----
     for (const auto& [addr, psig] : pdb.sigs) {
         if (typeOverrides.count(addr)) continue;  // explicit --type wins

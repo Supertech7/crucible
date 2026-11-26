@@ -1,0 +1,235 @@
+// --diff A B: binary-similarity report over the BSim-lite engine
+// (include/dc/bsim.hpp, src/bsim.cpp). Each operand loads through the
+// normal input paths — the ELF32 pipeline first (ElfFile::load /
+// --raw), falling back to the generic BinaryImage loader so ELF64/PE/
+// Mach-O/IHex/S-Record/raw operands work too; --image forces the
+// generic loader for BOTH sides (matching runImagePipeline's reduced
+// feature set).
+//
+// Per side: collect the function list (defined symbols, else Go
+// pclntab / traversal discovery, else the bare entry point — the same
+// fallback chain as buildContext/runImagePipeline), lift each selected
+// function with buildFunction(), and extract a FuncFeature via
+// featureFromFunction() (normalized disasm tokens + call/string refs).
+// The feature set is bounded to the --diff-limit largest functions by
+// symbol size so the run stays cheap on big images. matchFunctions()
+// output is already deterministic (score desc, then indices); the
+// report prints one row per match.
+//
+// Fidelity notes: features come from the RAW lifted IR (buildFunction
+// only — no simplify/recoverFrame passes), which is what bsim's token
+// model expects (bb.disasm is populated during CFG construction). The
+// decompile-time passes would fold/rewrite instructions and change the
+// token stream, so they are deliberately not run here.
+
+#include "cli_internal.hpp"
+
+#include "dc/arch_backend.hpp"  // x64Backend/arm64Backend self-registration
+#include "dc/bsim.hpp"
+#include "dc/image.hpp"
+
+namespace dc {
+namespace clidetail {
+namespace {
+
+struct DiffSide {
+    std::optional<dc::ElfFile> elf;
+    std::optional<dc::BinaryImage> img;
+    std::unique_ptr<dc::ImageProgramView> view;  // img mode only
+    dc::ElfSymbol fallback;                      // storage for entry-only
+    std::vector<dc::ElfSymbol> discovered;       // storage for stripped
+    const dc::ProgramView* pv = nullptr;
+    dc::ArchId arch = dc::ArchId::RV32;
+};
+
+// Loads one --diff operand. ELF32 inputs go through ElfFile (the normal
+// decompile path); on failure the generic BinaryImage dispatcher gets a
+// turn so non-ELF32 formats still work. forceImage (--image) skips the
+// ELF attempt entirely.
+int loadDiffSide(const CliOptions& opt, const std::string& path,
+                 bool forceImage, DiffSide& side) {
+    if (!forceImage) {
+        dc::Result<dc::ElfFile> elfRes =
+            opt.rawBase ? dc::ElfFile::loadRaw(path, *opt.rawBase)
+                        : dc::ElfFile::load(path);
+        if (elfRes) {
+            side.elf.emplace(std::move(elfRes.value));
+            side.pv = &*side.elf;
+            side.arch = side.elf->arch();
+            return 0;
+        }
+        // Not an ELF32 (or unreadable as one): fall through to the
+        // generic loader, which reports its own error if this also
+        // fails.
+    }
+    dc::Result<dc::BinaryImage> imgRes;
+    if (opt.rawBase) {
+        dc::RawImageOptions rawOpts;
+        rawOpts.base = *opt.rawBase;
+        imgRes = dc::BinaryImage::loadRawImage(path, rawOpts);
+    } else {
+        imgRes = dc::BinaryImage::load(path);
+    }
+    if (!imgRes) {
+        std::cerr << "error: --diff " << path << ": " << imgRes.error
+                  << "\n";
+        return 1;
+    }
+    side.img.emplace(std::move(imgRes.value));
+    // dc_x86/dc_arm self-register from static initializers; touch the
+    // singletons like runImagePipeline so those arches resolve through
+    // backendFor().
+    if (side.img->arch() == dc::ArchId::X64) (void)dc::x64Backend();
+    if (side.img->arch() == dc::ArchId::AARCH64) (void)dc::arm64Backend();
+    side.view = std::make_unique<dc::ImageProgramView>(*side.img);
+    side.pv = side.view.get();
+    side.arch = side.img->arch();
+    return 0;
+}
+
+// Function list for one side: defined symbols, else Go pclntab /
+// traversal discovery, else the bare entry point — the same fallback
+// chain as buildContext (ELF) / runImagePipeline (--image).
+void collectDiffFunctions(DiffSide& side,
+                          std::vector<const dc::ElfSymbol*>& out) {
+    out = side.pv->functions();
+    if (out.empty()) {
+        LanguageInfo lang = detectLanguage(*side.pv);
+        if (lang.go) goPclnFunctions(*lang.go, side.discovered, *side.pv);
+        if (side.discovered.empty()) {
+            if (auto disc = dc::discoverFunctions(*side.pv); disc) {
+                side.discovered = std::move(disc.value);
+            }
+        }
+        // Register discovered symbols on the ELF view so buildFunction's
+        // functionAt lookups (indirect-call resolution) see them —
+        // ImageProgramView has no mutable registration (its
+        // discoveredSymbols() is always empty by design).
+        if (side.elf) {
+            for (const auto& sym : side.discovered)
+                side.elf->addDiscoveredSymbol(sym);
+        }
+        for (const auto& sym : side.discovered) out.push_back(&sym);
+        if (out.empty()) {
+            side.fallback.name = "entry";
+            side.fallback.value = side.pv->entry();
+            side.fallback.size = 0;
+            out.push_back(&side.fallback);
+        }
+    }
+}
+
+// Lifts and features the largest `limit` functions (by symbol size,
+// ties by address — deterministic). Returns the FuncFeature vector;
+// `addrs` receives the parallel function addresses for the report.
+std::vector<dc::FuncFeature> extractDiffFeatures(
+    const DiffSide& side, const std::vector<const dc::ElfSymbol*>& syms,
+    size_t limit, std::vector<dc::Addr>& addrs) {
+    std::vector<const dc::ElfSymbol*> sel = syms;
+    std::stable_sort(sel.begin(), sel.end(),
+                     [](const dc::ElfSymbol* a, const dc::ElfSymbol* b) {
+                         if (a->size != b->size) return a->size > b->size;
+                         return a->value < b->value;
+                     });
+    if (sel.size() > limit) sel.resize(limit);
+
+    dc::BsimStrings strings;
+    strings.reserve(side.pv->strings().size());
+    for (const auto& s : side.pv->strings())
+        strings.emplace_back(s.addr, s.text);
+    dc::BsimExtractOptions xopt;
+    xopt.strings = &strings;
+
+    std::vector<dc::FuncFeature> feats;
+    feats.reserve(sel.size());
+    addrs.reserve(sel.size());
+    for (const dc::ElfSymbol* sym : sel) {
+        auto fn = dc::buildFunction(*side.pv, *sym);
+        if (!fn) continue;  // unbuildable extents just drop out
+        dc::FuncFeature f = dc::featureFromFunction(*fn, side.arch, xopt);
+        if (f.name.empty()) f.name = sym->name;
+        addrs.push_back(fn->address);
+        feats.push_back(std::move(f));
+    }
+    return feats;
+}
+
+const char* directionName(dc::MatchDirection d) {
+    switch (d) {
+        case dc::MatchDirection::kForward: return "forward";
+        case dc::MatchDirection::kReverse: return "reverse";
+        default: return "both";
+    }
+}
+
+}  // namespace
+
+int runDiff(const CliOptions& opt) {
+    if (opt.diffPathA.empty() || opt.diffPathB.empty()) {
+        std::cerr << "error: --diff requires two input files\n";
+        return 2;
+    }
+    if (!opt.path.empty()) {
+        std::cerr << "error: --diff takes its own A and B operands; "
+                     "no positional input file\n";
+        return 2;
+    }
+
+    DiffSide a, b;
+    if (const int rc = loadDiffSide(opt, opt.diffPathA, opt.imageMode, a))
+        return rc;
+    if (const int rc = loadDiffSide(opt, opt.diffPathB, opt.imageMode, b))
+        return rc;
+
+    std::vector<const dc::ElfSymbol*> symsA, symsB;
+    collectDiffFunctions(a, symsA);
+    collectDiffFunctions(b, symsB);
+    if (symsA.empty() || symsB.empty()) {
+        std::cerr << "error: --diff: no functions found\n";
+        return 1;
+    }
+
+    // --diff-limit 0 explicitly means "no cap" (default is 256).
+    const size_t limit =
+        opt.diffLimit == 0 ? static_cast<size_t>(-1) : opt.diffLimit;
+    std::vector<dc::Addr> addrsA, addrsB;
+    std::vector<dc::FuncFeature> featsA =
+        extractDiffFeatures(a, symsA, limit, addrsA);
+    std::vector<dc::FuncFeature> featsB =
+        extractDiffFeatures(b, symsB, limit, addrsB);
+    if (featsA.empty() || featsB.empty()) {
+        std::cerr << "error: --diff: no functions could be lifted\n";
+        return 1;
+    }
+
+    if (a.arch != b.arch) {
+        std::cerr << "diff: arch mismatch (" << static_cast<int>(a.arch)
+                  << " vs " << static_cast<int>(b.arch)
+                  << ") — cross-arch pairs are never matched\n";
+    }
+
+    dc::BsimMatchOptions mopt;
+    mopt.minScore = opt.diffMinScore;
+    const std::vector<dc::Match> matches =
+        dc::matchFunctions(featsA, featsB, mopt);
+
+    for (const dc::Match& m : matches) {
+        const dc::FuncFeature& fa = featsA[m.queryIndex];
+        const dc::FuncFeature& fb = featsB[m.candidateIndex];
+        std::cout << hexAddr(addrsA[m.queryIndex]) << " " << fa.name
+                  << " <-> " << hexAddr(addrsB[m.candidateIndex]) << " "
+                  << fb.name << "  score=" << std::fixed
+                  << std::setprecision(3) << m.score
+                  << " dir=" << directionName(m.direction)
+                  << (m.exact ? " exact" : "") << "\n";
+    }
+    std::cerr << "diff: " << opt.diffPathA << " (" << featsA.size()
+              << " features) <-> " << opt.diffPathB << " ("
+              << featsB.size() << " features): " << matches.size()
+              << " matches (min-score=" << opt.diffMinScore
+              << ", limit=" << limit << ")\n";
+    return 0;
+}
+
+}  // namespace clidetail
+}  // namespace dc

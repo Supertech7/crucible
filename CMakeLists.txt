@@ -1429,12 +1429,9 @@ endif()
 # call targets, string refs), exact-hash pre-pass, anchor-seeded LCS
 # scoring, MatchDirection classification, ordering invariance, cross-arch
 # rejection, minTokens/anchorLen/maxResults caps, empty inputs.
-# src/bsim.cpp is compiled directly into this target (it is not yet part
-# of the dc library source list — kept out of the shared add_library
-# block to minimize merge friction for parallel agents). Links dc for
-# normalizeInsnText (sig.cpp) + the IR factories. Self-contained block
-# appended at EOF.
-add_executable(dc_bsim_tests tests/bsim_tests.cpp src/bsim.cpp)
+# src/bsim.cpp now lives in libdc (promoted at EOF for the CLI --diff
+# consumer); this target links it transitively. Self-contained block.
+add_executable(dc_bsim_tests tests/bsim_tests.cpp)
 target_link_libraries(dc_bsim_tests PRIVATE dc)
 if(MINGW)
     target_link_options(dc_bsim_tests PRIVATE -static-libgcc -static-libstdc++)
@@ -1549,3 +1546,30 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_interp_trace_tests>")
 endif()
 add_test(NAME dc_interp_trace_tests COMMAND dc_interp_trace_tests)
+
+# ===========================================================================
+# CLI consumers of engine features: --retypes-out export + --diff (BSim)
+# ===========================================================================
+# src/bsim.cpp is promoted from the dc_bsim_tests-local compile into libdc
+# so the riscv-decomp --diff flag (src/cli/diffcli.cpp) and future consumers
+# link the engine. dc_bsim_tests above keeps passing — it resolves the same
+# symbols through libdc now.
+target_sources(dc PRIVATE src/bsim.cpp)
+
+# --diff A B: BSim-lite binary-similarity report (feature extraction over
+# buildFunction-lifted IR + matchFunctions). Self-contained EOF block.
+target_sources(riscv-decomp PRIVATE src/cli/diffcli.cpp)
+
+# --retypes-out round-trip + --diff BSim report CLI checks. Hand-encodes a
+# .retypes archive in-test (no fixture file needed), verifies export ->
+# re-import fidelity and self/stripped diff matches. Needs both the
+# sample.elf and stripped.elf fixtures.
+if(Python3_Interpreter_FOUND)
+    add_test(NAME retypes_diff_cli
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_retypes_diff.py
+                --decomp $<TARGET_FILE:riscv-decomp>
+                --elf ${DC_FIXTURE})
+    set_tests_properties(retypes_diff_cli PROPERTIES
+        FIXTURES_REQUIRED "sample_elf;stripped_elf" TIMEOUT 60)
+endif()

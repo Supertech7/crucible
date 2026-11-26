@@ -2,6 +2,8 @@
 
 #include "dc/gdbtcp.hpp"
 
+#include <cstdlib>  // std::strtod (--min-score)
+
 namespace dc {
 namespace clidetail {
 
@@ -166,6 +168,22 @@ void usage() {
                  "                    --type SIG types (with optional '*' suffixes),\n"
                  "                    and aggregate-typed parameters gain member\n"
                  "                    names in emitted struct accesses\n"
+                 "  --retypes-out FILE export the type vocabulary in effect\n"
+                 "                    (the --retypes archive plus DWARF-recovered\n"
+                 "                    types on ELF inputs) as a canonical\n"
+                 "                    .retypes archive; re-importable via\n"
+                 "                    --retypes. Runs with any decompile or\n"
+                 "                    inventory invocation\n"
+                 "  --diff A B       binary similarity report (BSim): matches\n"
+                 "                    functions between inputs A and B. Each\n"
+                 "                    side loads like the positional input —\n"
+                 "                    ELF32 first, generic --image formats as\n"
+                 "                    fallback; --image forces the generic\n"
+                 "                    loader for both, --raw sets the flat\n"
+                 "                    base. Prints addr/name/score rows.\n"
+                 "                    --min-score S (0..1, default 0.5) sets the\n"
+                 "                    match floor; --diff-limit N (default 256)\n"
+                 "                    caps features per side (largest by size)\n"
                  "  --sig FILE         match functions against a signature corpus\n"
                  "                    (FLIRT-style; binary DCSG or 'DCSG 1' text):\n"
                  "                    matches are reported on stderr and matched\n"
@@ -236,6 +254,11 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     std::string savePath;
     std::string loadPath;
     std::string retypesPath;
+    std::string retypesOutPath;
+    std::string diffPathA;
+    std::string diffPathB;
+    double diffMinScore = 0.5;
+    unsigned diffLimit = 256;
     std::string sigPath;
     std::string reprojPath;
     std::string reprojInfoPath;
@@ -502,6 +525,88 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
                 std::cerr << "error: --retypes requires a file path\n";
                 exitCode = 2; return false;
             }
+        } else if (arg == "--retypes-out") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --retypes-out requires a file path\n";
+                exitCode = 2; return false;
+            }
+            retypesOutPath = argv[++i];
+            if (retypesOutPath.empty()) {
+                std::cerr << "error: --retypes-out requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg.rfind("--retypes-out=", 0) == 0) {
+            retypesOutPath = arg.substr(14);
+            if (retypesOutPath.empty()) {
+                std::cerr << "error: --retypes-out requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg == "--diff") {
+            if (i + 2 >= argc) {
+                std::cerr << "error: --diff requires two input files\n";
+                exitCode = 2; return false;
+            }
+            diffPathA = argv[++i];
+            diffPathB = argv[++i];
+            if (diffPathA.empty() || diffPathB.empty()) {
+                std::cerr << "error: --diff requires two input files\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg.rfind("--diff=", 0) == 0) {
+            diffPathA = arg.substr(7);
+            if (diffPathA.empty() || i + 1 >= argc) {
+                std::cerr << "error: --diff requires two input files\n";
+                exitCode = 2; return false;
+            }
+            diffPathB = argv[++i];
+            if (diffPathB.empty()) {
+                std::cerr << "error: --diff requires two input files\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg == "--min-score") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --min-score requires a value (0..1)\n";
+                exitCode = 2; return false;
+            }
+            const std::string spec = argv[++i];
+            char* end = nullptr;
+            const double v = std::strtod(spec.c_str(), &end);
+            if (spec.empty() || end != spec.c_str() + spec.size() ||
+                !(v >= 0.0 && v <= 1.0)) {
+                std::cerr << "error: --min-score requires a value (0..1)\n";
+                exitCode = 2; return false;
+            }
+            diffMinScore = v;
+        } else if (arg.rfind("--min-score=", 0) == 0) {
+            const std::string spec = arg.substr(12);
+            char* end = nullptr;
+            const double v = std::strtod(spec.c_str(), &end);
+            if (spec.empty() || end != spec.c_str() + spec.size() ||
+                !(v >= 0.0 && v <= 1.0)) {
+                std::cerr << "error: --min-score requires a value (0..1)\n";
+                exitCode = 2; return false;
+            }
+            diffMinScore = v;
+        } else if (arg == "--diff-limit") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --diff-limit requires a count\n";
+                exitCode = 2; return false;
+            }
+            Addr n = 0;
+            const std::string spec = argv[++i];
+            if (!parseAddress(spec, n) || n > 4096) {
+                std::cerr << "error: --diff-limit must be between 1 and 4096\n";
+                exitCode = 2; return false;
+            }
+            diffLimit = static_cast<unsigned>(n);
+        } else if (arg.rfind("--diff-limit=", 0) == 0) {
+            const std::string spec = arg.substr(13);
+            Addr n = 0;
+            if (!parseAddress(spec, n) || n > 4096) {
+                std::cerr << "error: --diff-limit must be between 1 and 4096\n";
+                exitCode = 2; return false;
+            }
+            diffLimit = static_cast<unsigned>(n);
         } else if (arg == "--sig") {
             if (i + 1 >= argc) {
                 std::cerr << "error: --sig requires a file path\n";
@@ -814,6 +919,11 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.savePath = savePath;
     opt.loadPath = loadPath;
     opt.retypesPath = retypesPath;
+    opt.retypesOutPath = retypesOutPath;
+    opt.diffPathA = diffPathA;
+    opt.diffPathB = diffPathB;
+    opt.diffMinScore = diffMinScore;
+    opt.diffLimit = diffLimit;
     opt.sigPath = sigPath;
     opt.reprojPath = reprojPath;
     opt.reprojInfoPath = reprojInfoPath;

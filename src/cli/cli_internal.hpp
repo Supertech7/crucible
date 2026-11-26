@@ -357,6 +357,18 @@ struct CliOptions {
     // extend the --type SIG vocabulary and whose struct/union types can
     // name parameter member accesses (see callgraph.cpp helpers).
     std::string retypesPath;
+    // --retypes-out FILE: write the type vocabulary in effect back out
+    // as a canonical .retypes archive — the --retypes archive's factory
+    // merged with the DWARF type lattice on ELF inputs (see
+    // exportRetypesFile in callgraph.cpp).
+    std::string retypesOutPath;
+    // --diff A B: standalone BSim-lite function-similarity report between
+    // two inputs (see runDiff in diffcli.cpp). diffMinScore/diffLimit
+    // tune BsimMatchOptions / the per-side feature cap.
+    std::string diffPathA;
+    std::string diffPathB;
+    double diffMinScore = 0.5;
+    unsigned diffLimit = 256;
     // --sig FILE: a FLIRT-style function-signature corpus (binary DCSG or
     // "DCSG 1" text, dc/sig.hpp). Matched names fill synthesized
     // sub_*/entry fallbacks only — symbol/DWARF/--load/--rename names
@@ -514,6 +526,14 @@ struct RetypeVocab {
 };
 bool loadRetypesFile(const std::string& path, dc::RetypesArchive& out,
                      int& exitCode);
+// --retypes-out FILE: merge the --retypes archive's TypeFactory (when
+// given) and an optional DWARF type lattice into one factory and write
+// canonical .retypes bytes. `dwarfTypes` may be nullptr (non-DWARF
+// inputs); pass a DwarfTypes whose tf.count() > 1 to include it.
+// Returns a process exit code.
+int exportRetypesFile(const std::string& path,
+                      const dc::RetypesArchive* archive,
+                      const dc::DwarfTypes* dwarfTypes);
 void buildRetypeVocab(const dc::RetypesArchive& arch, RetypeVocab& vocab);
 // Resolves one --type type token: builtin canonical names first, then
 // the archive vocabulary (optional trailing '*'s allowed, e.g. `Foo*`).
@@ -672,6 +692,9 @@ int runReprojBuildImage(const CliOptions& opt, BinaryImage& img,
 int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                 const std::chrono::steady_clock::time_point started);
 int runCliParsed(CliOptions& opt, CliSessionCache* cache);
+// --diff A B (diffcli.cpp): standalone BSim function-similarity report.
+// Returns a process exit code.
+int runDiff(const CliOptions& opt);
 dc::Result<dc::CliCaptureResult> runCliInProcess(
         CliSessionCache& cache, const std::vector<std::string>& args);
 

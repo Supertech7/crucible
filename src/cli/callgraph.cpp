@@ -467,5 +467,196 @@ bool retypeStructOverride(const dc::RetypesArchive& arch, dc::TypeId tid,
     return !out.members.empty();
 }
 
+// ---------------------------------------------------------------------------
+// --retypes-out FILE: merged-vocabulary .retypes export
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Deep-copies every record of `src` into `dst` through the dst get*()
+// API. TypeIds are factory-local, so each src node is rebuilt and
+// re-interned; names ride on the TypeNode and survive the copy. This is
+// the only merge primitive available — TypeFactory has no bulk import —
+// so identical structures intern to shared dst records for free.
+struct TypeFactoryMerger {
+    const dc::TypeFactory& src;
+    dc::TypeFactory& dst;
+    std::vector<dc::TypeId> map;   // src id -> dst id
+    std::vector<uint8_t> state;    // 0 = new, 1 = shell open, 2 = done
+    bool ok = true;
+
+    TypeFactoryMerger(const dc::TypeFactory& s, dc::TypeFactory& d)
+        : src(s), dst(d), map(s.count(), dc::kInvalidTypeId),
+          state(s.count(), 0) {}
+
+    dc::TypeId ensure(dc::TypeId id, unsigned depth) {
+        if (!src.valid(id)) return dc::kInvalidTypeId;
+        if (state[id] != 0) return map[id];
+        if (depth > 512) { ok = false; return dc::kInvalidTypeId; }
+        const dc::TypeNode& n = src.type(id);
+        const bool agg = n.kind == dc::TypeKind::Struct ||
+                         n.kind == dc::TypeKind::Union;
+        if (agg) {
+            // Reserve the incomplete shell before member subtrees so
+            // recursive aggregates (struct Node { Node *next; }) merge
+            // exactly like they serialize/parse.
+            state[id] = 1;
+            map[id] = n.kind == dc::TypeKind::Struct
+                          ? dst.getIncompleteStruct(n.name)
+                          : dst.getIncompleteUnion(n.name);
+            if (!n.forwardDeclared && !n.members.empty()) {
+                std::vector<dc::StructMember> mem;
+                mem.reserve(n.members.size());
+                for (const dc::StructMember& m : n.members) {
+                    dc::StructMember dm;
+                    dm.name = m.name;
+                    dm.type = ensure(m.type, depth + 1);
+                    dm.offsetBits = m.offsetBits;
+                    dm.bitWidth = m.bitWidth;
+                    mem.push_back(std::move(dm));
+                }
+                const dc::TypeId done =
+                    n.kind == dc::TypeKind::Struct
+                        ? dst.completeStruct(map[id], std::move(mem))
+                        : dst.completeUnion(map[id], std::move(mem));
+                // complete* can return a different id when an identical
+                // complete record already exists; keep the better one.
+                if (dst.valid(done)) map[id] = done;
+            }
+        } else {
+            switch (n.kind) {
+                case dc::TypeKind::Void:     map[id] = dst.getVoid(); break;
+                case dc::TypeKind::Bool:     map[id] = dst.getBool(); break;
+                case dc::TypeKind::Int:
+                    map[id] = dst.getInt(n.widthBits, n.isSigned); break;
+                case dc::TypeKind::Float:    map[id] = dst.getFloat(); break;
+                case dc::TypeKind::Double:   map[id] = dst.getDouble(); break;
+                case dc::TypeKind::LongDouble:
+                    map[id] = dst.getLongDouble(n.widthBits); break;
+                case dc::TypeKind::Opaque:
+                    map[id] = dst.getOpaque(n.name); break;
+                case dc::TypeKind::Ptr:
+                    map[id] = dst.getPointer(ensure(n.child, depth + 1),
+                                             n.addrSpace);
+                    break;
+                case dc::TypeKind::Array:
+                    map[id] = dst.getArray(ensure(n.child, depth + 1),
+                                           n.arrayCount);
+                    break;
+                case dc::TypeKind::Enum:
+                    map[id] = dst.getEnum(n.name, ensure(n.child, depth + 1));
+                    break;
+                case dc::TypeKind::Typedef:
+                    map[id] = dst.getTypedef(n.name,
+                                             ensure(n.child, depth + 1));
+                    break;
+                case dc::TypeKind::FuncProto: {
+                    const dc::TypeId ret = ensure(n.ret, depth + 1);
+                    std::vector<dc::TypeId> params;
+                    params.reserve(n.params.size());
+                    for (dc::TypeId p : n.params)
+                        params.push_back(ensure(p, depth + 1));
+                    map[id] = dst.getFuncProto(ret, std::move(params),
+                                               n.callConv, n.variadic,
+                                               n.noreturn);
+                    break;
+                }
+                default:
+                    map[id] = dst.getOpaque(n.name);
+                    break;
+            }
+        }
+        state[id] = 2;
+        return map[id];
+    }
+};
+
+void mergeFactory(dc::TypeFactory& dst, const dc::TypeFactory& src,
+                  bool& ok) {
+    if (src.count() <= 1) return;  // sentinel only — nothing to merge
+    TypeFactoryMerger m(src, dst);
+    for (dc::TypeId id = 1; id < src.count(); ++id) m.ensure(id, 0);
+    ok = ok && m.ok;
+}
+
+}  // namespace
+
+// --retypes-out FILE: the vocabulary "in effect" is whatever the run
+// accumulated in TypeFactory form — the --retypes archive (typedefs,
+// tags, and every type its --type signatures named) plus, on the ELF
+// path, the DWARF aggregate/typedef/enum lattice (DwarfTypes::tf, whose
+// nodes carry the same names byName indexes). Both merge into one
+// factory and serialize canonically, so the output re-imports through
+// --retypes unchanged.
+//
+// Documented fidelity gaps (the export is a TypeFactory DAG snapshot,
+// not a lossless record of every CLI type channel):
+//   * SigOverride/StructOverride spellings that never became TypeIds
+//     (--type builtin types like uint32_t, DWARF per-parameter struct
+//     member tables, --db-decompile retype blobs, PDB signatures) are
+//     emitter-facing strings — only names that resolved into a factory
+//     record are exported.
+//   * --reproj's type store is opaque signature blobs (db.hpp "types"
+//     table), not a TypeFactory — there is nothing to export on that
+//     path, so --reproj returns before this runs.
+//   * FuncProto records export but carry no name/address binding, so a
+//     re-import cannot re-attach them to functions (same limitation
+//     loadRetypesFile already reports).
+int exportRetypesFile(const std::string& path,
+                      const dc::RetypesArchive* archive,
+                      const dc::DwarfTypes* dwarfTypes) {
+    dc::TypeFactory merged;
+    bool ok = true;
+    if (archive) mergeFactory(merged, archive->tf, ok);
+    if (dwarfTypes && dwarfTypes->tf.count() > 1)
+        mergeFactory(merged, dwarfTypes->tf, ok);
+    if (!ok) {
+        std::cerr << "error: --retypes-out " << path
+                  << ": type DAG too deep to merge\n";
+        return 1;
+    }
+    auto bytes = dc::serializeRetypes(merged);
+    if (!bytes) {
+        std::cerr << "error: --retypes-out " << path << ": "
+                  << bytes.error << "\n";
+        return 1;
+    }
+    std::ofstream out(path, std::ios::binary);
+    if (!out) {
+        std::cerr << "error: --retypes-out: cannot write '" << path << "'\n";
+        return 1;
+    }
+    out.write(reinterpret_cast<const char*>(bytes->data()),
+              static_cast<std::streamsize>(bytes->size()));
+    if (!out) {
+        std::cerr << "error: --retypes-out: failed to write '" << path
+                  << "'\n";
+        return 1;
+    }
+    // Same summary shape as loadRetypesFile so export/import logs pair up.
+    size_t typedefs = 0, tags = 0, protos = 0;
+    const size_t recordCount = merged.count() - 1;
+    for (dc::TypeId id = 1; id < merged.count(); ++id) {
+        if (!merged.valid(id)) continue;
+        switch (merged.kind(id)) {
+            case dc::TypeKind::Typedef: ++typedefs; break;
+            case dc::TypeKind::Struct:
+            case dc::TypeKind::Union:
+            case dc::TypeKind::Enum: ++tags; break;
+            case dc::TypeKind::FuncProto: ++protos; break;
+            default: break;
+        }
+    }
+    std::cerr << "retypes-out: " << path << ": " << recordCount
+              << " records, " << typedefs << " typedefs, " << tags
+              << " tags";
+    if (protos)
+        std::cerr << ", " << protos
+                  << " funcprotos (unapplied: archives carry no "
+                     "name/address binding)";
+    std::cerr << "\n";
+    return 0;
+}
+
 }  // namespace clidetail
 }  // namespace dc

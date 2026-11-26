@@ -722,6 +722,28 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         }
     }
 
+    // --retypes-out FILE: export the type vocabulary in effect back to a
+    // .retypes archive. Runs before function selection so inventory-only
+    // invocations still export. Sources: the --retypes archive
+    // (ctx.retypes) plus the DWARF type lattice — parsed here on demand
+    // (only when the flag is given) rather than reusing the metaDone
+    // merge's local, which is scoped inside the emit path and absent on
+    // --load/stripped runs. --reproj returned earlier: its type store is
+    // opaque signature blobs, not a TypeFactory (see exportRetypesFile's
+    // gap comment).
+    if (!opt.retypesOutPath.empty()) {
+        dc::DwarfTypes dwarfTypes;
+        {
+            dc::DwarfInfo dwarf = dc::parseDwarf(*elf);
+            dwarfTypes = std::move(dwarf.types);
+        }
+        const int rc = exportRetypesFile(
+            opt.retypesOutPath,
+            ctx.retypes ? &*ctx.retypes : nullptr,
+            dwarfTypes.tf.count() > 1 ? &dwarfTypes : nullptr);
+        if (rc != 0) return rc;
+    }
+
     std::vector<const dc::ElfSymbol*> selected;
     // --xrefs/--refs are whole-program queries: without an explicit --func
     // they scan every function rather than listing and exiting.
@@ -1634,6 +1656,17 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
             return 2;
         }
         return runDbEdits(opt);
+    }
+
+    // --diff A B is likewise standalone: both operands are flag
+    // arguments (runDiff loads each through the ELF/image paths), so no
+    // positional ELF input is needed or allowed.
+    if (!opt.diffPathA.empty() || !opt.diffPathB.empty()) {
+        if (!opt.path.empty()) {
+            std::cerr << "error: --diff does not take an ELF input file\n";
+            return 2;
+        }
+        return runDiff(opt);
     }
 
     if (opt.path.empty()) {
