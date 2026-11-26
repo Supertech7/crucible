@@ -1,0 +1,406 @@
+// Tests for the re-server collaboration TCP transport
+// (include/dc/collab_server.hpp + src/collab_server.cpp).
+// Standalone executable (own main), linked against libdc.
+//
+// Covers, all in-process over 127.0.0.1 ephemeral ports:
+//   * hello/welcome handshake + opsSince delta on connect
+//   * local submit -> push -> server merge -> broadcast -> peer db sync
+//   * pull() catch-up
+//   * same-function rename conflict -> deterministic LWW winner on
+//     server AND both clients
+//   * disconnect/reconnect delta sync (since watermark)
+//   * malformed JSON / oversize line / unknown op -> error frames,
+//     never a crash
+#include "dc/collab_server.hpp"
+#include "dc/db.hpp"
+#include "dc/gdbtcp.hpp"
+#include "dc/image.hpp"
+
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace dc;
+
+namespace {
+int failures = 0;
+#define CHECK(condition)                                                          \
+    do {                                                                          \
+        if (!(condition)) {                                                       \
+            std::cerr << __FILE__ << ':' << __LINE__ << ": check failed: "        \
+                      << #condition << "\n";                                      \
+            ++failures;                                                           \
+        }                                                                         \
+    } while (false)
+
+struct TempDir {
+    std::filesystem::path dir;
+    explicit TempDir(const char* tag) {
+        dir = std::filesystem::temp_directory_path() /
+              (std::string("dc_collab_srv_test_") + tag + "_" +
+               std::to_string(
+                   static_cast<unsigned long long>(
+                       std::chrono::steady_clock::now()
+                           .time_since_epoch()
+                           .count())));
+        std::filesystem::create_directories(dir);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    std::string file(const char* name) const {
+        return (dir / name).string();
+    }
+};
+
+// Same seeding recipe as tests/collab_tests.cpp: one RX segment
+// [0x1000,0x1100), functions f1@0x1000 and f2@0x2000.
+ReprojDb openSeededDb(const std::string& path) {
+    auto opened = ReprojDb::open(path);
+    if (!opened) {
+        std::cerr << "openSeededDb: " << opened.error << "\n";
+        return ReprojDb{};
+    }
+    ReprojDb db = std::move(opened.value);
+    ImageSegment seg;
+    seg.vaddr = 0x1000;
+    seg.memsz = 0x100;
+    seg.filesz = 0x100;
+    seg.perms = Perm::Read | Perm::Exec;
+    seg.space = AddrSpace::Ram;
+    std::vector<uint8_t> bytes(0x100, 0x11);
+    if (!db.addSegment(seg, bytes)) std::cerr << "addSegment failed\n";
+    FunctionRow f1{0x1000, "f1", 0x1010, 0, kFnFlagNone, {}};
+    FunctionRow f2{0x2000, "f2", 0x2010, 0, kFnFlagNone, {}};
+    if (!db.upsertFunction(f1) || !db.upsertFunction(f2))
+        std::cerr << "upsertFunction failed\n";
+    return db;
+}
+
+std::string fnName(ReprojDb& db, Addr addr) {
+    auto f = db.getFunction(addr);
+    if (!f || !f->has_value()) return "<none>";
+    return f->value().name;
+}
+
+// Polls `pred` until true or ~timeoutMs elapses (broadcasts are async).
+bool waitFor(const std::function<bool()>& pred, int timeoutMs = 8000) {
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeoutMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return pred();
+}
+
+// Connect helper: unwraps Result<unique_ptr<CollabClient>>.
+std::unique_ptr<CollabClient> connectClient(const std::string& author,
+                                            uint16_t port, ReprojDb* db,
+                                            uint64_t since = 0) {
+    auto r = CollabClient::connect(author, "127.0.0.1", port, db, since);
+    if (!r) {
+        std::cerr << "connectClient(" << author << "): " << r.error << "\n";
+        return nullptr;
+    }
+    return std::move(r.value);
+}
+
+// Reads one '\n'-terminated line from a raw conn; "" on EOF/error.
+std::string readRawLine(GdbTcpConn& conn) {
+    std::string out;
+    char b = 0;
+    uint8_t byte = 0;
+    while (conn.read(&byte, 1)) {
+        b = static_cast<char>(byte);
+        if (b == '\n') break;
+        out += b;
+        if (out.size() > (8u << 20)) break;  // safety
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+
+void testHelloSubmitBroadcastPull() {
+    TempDir td("sync");
+    ReprojDb dbS = openSeededDb(td.file("s.reproj"));
+    ReprojDb dbA = openSeededDb(td.file("a.reproj"));
+    ReprojDb dbB = openSeededDb(td.file("b.reproj"));
+    CollabServer server(std::move(dbS), "server");
+    auto started = server.start(0);
+    CHECK(started);
+    if (!started) return;
+
+    auto cA = connectClient("alice", *started, &dbA);
+    auto cB = connectClient("bob", *started, &dbB);
+    CHECK(cA && cB);
+    if (!cA || !cB) return;
+    CHECK(cA->connected() && cB->connected());
+    CHECK(cA->ping());
+
+    // A submits a rename: applied locally, pushed, acked, broadcast.
+    auto sub = cA->submit(Operation::renameFunction(0x1000, "alpha"));
+    CHECK(sub);
+    if (sub) CHECK(*sub >= 1);
+    {
+        std::lock_guard<std::mutex> lk(cA->mutex());
+        CHECK(std::string(fnName(dbA, 0x1000)) == "alpha");
+    }
+
+    // B's reader thread auto-merges the broadcast -> B's db converges.
+    CHECK(waitFor([&] {
+        std::lock_guard<std::mutex> lk(cB->mutex());
+        return std::string(fnName(dbB, 0x1000)) == "alpha";
+    }));
+
+    // Server engine saw it too.
+    {
+        std::lock_guard<std::mutex> lk(server.mutex());
+        const std::string key =
+            conflictKeyOf(Operation::renameFunction(0x1000, ""));
+        const Operation* live = server.engine().log().liveForKey(key);
+        CHECK(live && live->str == "alpha");
+    }
+
+    // B pulls explicitly: gets an ops frame (delta already merged, so
+    // opsSince(0) on the server still returns everything -> dedup).
+    auto pulled = cB->pull(0);
+    CHECK(pulled && *pulled >= 1);
+    {
+        std::lock_guard<std::mutex> lk(cB->mutex());
+        CHECK(cB->engine().opsSince(0).size() >= 1);
+    }
+
+    // B submits its own op -> A converges via broadcast.
+    CHECK(cB->submit(Operation::renameFunction(0x2000, "beta")));
+    CHECK(waitFor([&] {
+        std::lock_guard<std::mutex> lk(cA->mutex());
+        return std::string(fnName(dbA, 0x2000)) == "beta";
+    }));
+
+    CHECK(server.clientCount() >= 2);
+    cA->disconnect();
+    cB->disconnect();
+    CHECK(dbA.close());
+    CHECK(dbB.close());
+}
+
+void testConflictDeterministicWinner() {
+    TempDir td("conflict");
+    ReprojDb dbS = openSeededDb(td.file("s.reproj"));
+    ReprojDb dbA = openSeededDb(td.file("a.reproj"));
+    ReprojDb dbB = openSeededDb(td.file("b.reproj"));
+    CollabServer server(std::move(dbS), "server");
+    auto started = server.start(0);
+    CHECK(started);
+    if (!started) return;
+    auto cA = connectClient("alice", *started, &dbA);
+    auto cB = connectClient("bob", *started, &dbB);
+    CHECK(cA && cB);
+    if (!cA || !cB) return;
+
+    // Both rename the SAME function concurrently.
+    CHECK(cA->submit(Operation::renameFunction(0x1000, "name_a")));
+    CHECK(cB->submit(Operation::renameFunction(0x1000, "name_b")));
+
+    // Fetch both ops for the deterministic LWW prediction.
+    Operation opA, opB;
+    {
+        std::lock_guard<std::mutex> lk(cA->mutex());
+        opA = cA->engine().localOps().front();
+    }
+    {
+        std::lock_guard<std::mutex> lk(cB->mutex());
+        opB = cB->engine().localOps().front();
+    }
+    CHECK(!opA.opId.empty() && !opB.opId.empty());
+    const Operation& winner = opOutranks(opB, opA) ? opB : opA;
+    const std::string& winnerName =
+        winner.opId == opB.opId ? std::string("name_b")
+                                 : std::string("name_a");
+    const std::string key =
+        conflictKeyOf(Operation::renameFunction(0x1000, ""));
+
+    // Converge: both clients' logs hold both ops with the same live
+    // winner, and all three dbs show the winning name.
+    CHECK(waitFor([&] {
+        std::lock_guard<std::mutex> lkA(cA->mutex());
+        std::lock_guard<std::mutex> lkB(cB->mutex());
+        std::lock_guard<std::mutex> lkS(server.mutex());
+        const Operation* liveA = cA->engine().log().liveForKey(key);
+        const Operation* liveB = cB->engine().log().liveForKey(key);
+        const Operation* liveS = server.engine().log().liveForKey(key);
+        return liveA && liveB && liveS &&
+               liveA->opId == winner.opId &&
+               liveB->opId == winner.opId &&
+               liveS->opId == winner.opId &&
+               cA->engine().log().size() == 2 &&
+               cB->engine().log().size() == 2 &&
+               server.engine().log().size() == 2;
+    }));
+    {
+        std::lock_guard<std::mutex> lkA(cA->mutex());
+        std::lock_guard<std::mutex> lkB(cB->mutex());
+        CHECK(std::string(fnName(dbA, 0x1000)) == winnerName);
+        CHECK(std::string(fnName(dbB, 0x1000)) == winnerName);
+    }
+    {
+        std::lock_guard<std::mutex> lkS(server.mutex());
+        CHECK(std::string(fnName(server.db(), 0x1000)) == winnerName);
+    }
+    cA->disconnect();
+    cB->disconnect();
+    CHECK(dbA.close());
+    CHECK(dbB.close());
+}
+
+void testReconnectDeltaSync() {
+    TempDir td("reconnect");
+    ReprojDb dbS = openSeededDb(td.file("s.reproj"));
+    ReprojDb dbA = openSeededDb(td.file("a.reproj"));
+    ReprojDb dbC = openSeededDb(td.file("c.reproj"));
+    CollabServer server(std::move(dbS), "server");
+    auto started = server.start(0);
+    CHECK(started);
+    if (!started) return;
+    auto cA = connectClient("alice", *started, &dbA);
+    auto cC = connectClient("carol", *started, &dbC);
+    CHECK(cA && cC);
+    if (!cA || !cC) return;
+
+    // Baseline: one op synced to everyone.
+    CHECK(cA->submit(Operation::comment(0x1000, kCommentEol, "first")));
+    CHECK(waitFor([&] {
+        std::lock_guard<std::mutex> lk(cC->mutex());
+        return cC->engine().log().size() == 1;
+    }));
+    uint64_t since;
+    {
+        std::lock_guard<std::mutex> lk(server.mutex());
+        since = server.engine().log().maxSeq();
+    }
+    CHECK(since >= 1);
+
+    // Carol disconnects; alice submits two more ops while she's gone.
+    cC->disconnect();
+    CHECK(cA->submit(Operation::comment(0x1000, kCommentEol, "second")));
+    CHECK(cA->submit(Operation::renameFunction(0x2000, "gamma")));
+
+    // Reconnect with the old watermark: the welcome delta is exactly
+    // the two ops the server recorded while Carol was gone. The new
+    // client engine is fresh, so its log holds just those two ops.
+    auto cC2 = connectClient("carol", *started, &dbC, since);
+    CHECK(cC2);
+    if (!cC2) return;
+    {
+        std::lock_guard<std::mutex> lk(cC2->mutex());
+        CHECK(cC2->engine().log().size() == 2);
+        CHECK(cC2->engine().opsSince(0).size() == 2);
+    }
+    // And the db effects landed.
+    CHECK(waitFor([&] {
+        std::lock_guard<std::mutex> lk(cC2->mutex());
+        return std::string(fnName(dbC, 0x2000)) == "gamma";
+    }));
+    cA->disconnect();
+    cC2->disconnect();
+    CHECK(dbA.close());
+    CHECK(dbC.close());
+}
+
+void testMalformedAndOversizeFrames() {
+    TempDir td("fuzz");
+    ReprojDb dbS = openSeededDb(td.file("s.reproj"));
+    CollabServer server(std::move(dbS), "server");
+    auto started = server.start(0);
+    CHECK(started);
+    if (!started) return;
+
+    std::string err;
+    auto conn = GdbTcpConn::connect("127.0.0.1", *started, err);
+    CHECK(conn != nullptr);
+    if (!conn) return;
+
+    auto send = [&](const std::string& s) {
+        CHECK(conn->write(reinterpret_cast<const uint8_t*>(s.data()),
+                          s.size()));
+    };
+    auto expectError = [&](const char* needle) {
+        const std::string line = readRawLine(*conn);
+        CHECK(line.find("\"op\":\"error\"") != std::string::npos);
+        CHECK(line.find(needle) != std::string::npos);
+    };
+
+    // 1. Garbage line -> error frame, connection stays up.
+    send("this is not json\n");
+    expectError("malformed");
+
+    // 2. Valid hello -> welcome.
+    send("{\"op\":\"hello\",\"author\":\"raw\",\"since\":0}\n");
+    {
+        const std::string line = readRawLine(*conn);
+        CHECK(line.find("\"op\":\"welcome\"") != std::string::npos);
+    }
+
+    // 3. Unknown op -> error frame.
+    send("{\"op\":\"bogus\"}\n");
+    expectError("unknown op");
+
+    // 4. Deep nesting beyond the parser depth cap -> error, no crash.
+    {
+        std::string deep = "{\"op\":\"ping\",\"x\":";
+        deep.append(200, '[');
+        deep.append(200, ']');
+        deep += "}";
+        send(deep + "\n");
+        expectError("malformed");
+    }
+
+    // 5. Oversize line -> error frame then connection close.
+    {
+        std::string big(kCollabMaxLineBytes + 64, 'x');
+        big += "\n";
+        CHECK(conn->write(reinterpret_cast<const uint8_t*>(big.data()),
+                          big.size()));
+        const std::string line = readRawLine(*conn);
+        CHECK(line.find("too long") != std::string::npos);
+        // Server closes after the oversize error.
+        uint8_t byte = 0;
+        CHECK(!conn->read(&byte, 1));  // EOF/error
+    }
+
+    // Server still alive and serving.
+    auto cA = connectClient("alice", *started, nullptr);
+    CHECK(cA);
+    if (cA) {
+        CHECK(cA->ping());
+        cA->disconnect();
+    }
+    // Server dtor stops threads; db closes with it.
+}
+
+}  // namespace
+
+int main() {
+    testHelloSubmitBroadcastPull();
+    testConflictDeterministicWinner();
+    testReconnectDeltaSync();
+    testMalformedAndOversizeFrames();
+
+    if (failures == 0) {
+        std::printf("collab_server tests: all checks passed\n");
+        return 0;
+    }
+    std::fprintf(stderr, "collab_server tests: %d check(s) failed\n",
+                 failures);
+    return 1;
+}

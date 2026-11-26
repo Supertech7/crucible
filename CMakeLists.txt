@@ -1686,3 +1686,26 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_collab_tests>")
 endif()
 add_test(NAME dc_collab_tests COMMAND dc_collab_tests)
+
+# ===========================================================================
+# re-server: collaboration op-log TCP transport (include/dc/
+# collab_server.hpp + src/collab_server.cpp). Line-delimited JSON protocol
+# over SyncEngine: CollabServer owns a ReprojDb+SyncEngine and serves
+# hello/pull/push/ops/ping to bounded per-client threads; CollabClient
+# auto-merges broadcast ops. Plain TCP this slice; TLS is a later flag.
+# src/collab_server.cpp joins libdc here; the test is a standalone exe
+# doing in-process client/server sync over 127.0.0.1 ephemeral ports.
+# Self-contained EOF block appended to minimize merge friction.
+# ===========================================================================
+target_sources(dc PRIVATE src/collab_server.cpp)
+
+add_executable(dc_collab_server_tests tests/collab_server_tests.cpp)
+target_link_libraries(dc_collab_server_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_collab_server_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_collab_server_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_collab_server_tests>")
+endif()
+add_test(NAME dc_collab_server_tests COMMAND dc_collab_server_tests)
