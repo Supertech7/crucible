@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""End-to-end --gdb CLI checks for riscv-decomp.
+
+Covers:
+  * argument validation: missing/invalid --gdb port exits 2 before any
+    ELF load;
+  * a live session: `riscv-decomp --gdb 0 --func main <elf>` prints
+    "gdb: listening on 127.0.0.1:PORT" on stderr, accepts one TCP
+    client, answers a bare '?' with a T05 stop reply, answers a framed
+    'k' with OK, and exits 0 when the client detaches.
+"""
+
+import argparse
+import re
+import socket
+import subprocess
+import sys
+import time
+
+
+def fail(msg):
+    print("FAIL: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def expect_error(decomp, args, needle):
+    proc = subprocess.run([decomp] + args,
+                          stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE,
+                          timeout=30)
+    err = proc.stderr.decode("utf-8", "replace")
+    if proc.returncode == 0:
+        fail("expected nonzero exit for %r, got 0 (stderr=%r)"
+             % (args, err))
+    if needle not in err:
+        fail("expected %r in stderr for %r, got %r" % (needle, args, err))
+
+
+def frame(payload: bytes) -> bytes:
+    return b"$" + payload + b"#%02x" % (sum(payload) & 0xFF)
+
+
+def read_packet(sock, timeout=10.0):
+    """Read one $...#cs reply, skipping ACK/NAK/noise bytes."""
+    sock.settimeout(timeout)
+    # skip ACK/NAK/noise until '$'
+    while True:
+        chunk = sock.recv(1)
+        if not chunk:
+            raise RuntimeError("EOF waiting for packet start")
+        if chunk == b"$":
+            break
+    # collect until '#' + 2 hex
+    body = b""
+    while True:
+        chunk = sock.recv(1)
+        if not chunk:
+            raise RuntimeError("EOF inside packet")
+        if chunk == b"#":
+            cks = sock.recv(2)
+            if len(cks) != 2:
+                raise RuntimeError("EOF inside checksum")
+            break
+        body += chunk
+    return body
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--decomp", required=True)
+    ap.add_argument("--elf", required=True)
+    ns = ap.parse_args()
+
+    # --- argument validation (no ELF needed; fails before loading) ---
+    expect_error(ns.decomp, ["--gdb"], "requires a port")
+    expect_error(ns.decomp, ["--gdb", "abc", ns.elf],
+                 "requires a port")
+    expect_error(ns.decomp, ["--gdb", "99999", ns.elf],
+                 "requires a port")
+    expect_error(ns.decomp, ["--gdb", "0", "--mcp"],
+                 "cannot be combined with --mcp")
+
+    # --- live session on an ephemeral port ---
+    proc = subprocess.Popen(
+        [ns.decomp, "--gdb", "0", "--func", "main", ns.elf],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        # First stderr line must announce the bound port.
+        line = proc.stderr.readline().decode("utf-8", "replace").strip()
+        m = re.fullmatch(r"gdb: listening on 127\.0\.0\.1:(\d+)", line)
+        if not m:
+            fail("unexpected first stderr line: %r" % line)
+        port = int(m.group(1))
+        if not (0 < port <= 65535):
+            fail("bad ephemeral port %d" % port)
+
+        sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+        try:
+            # Bare '?' escape -> stop reply.
+            sock.sendall(b"?")
+            reply = read_packet(sock)
+            if not reply.startswith(b"T05"):
+                fail("expected T05 stop reply, got %r" % reply)
+
+            # Framed 'k' -> OK, then serve() exits and the process ends.
+            sock.sendall(frame(b"k"))
+            reply = read_packet(sock)
+            if reply != b"OK":
+                fail("expected OK to 'k', got %r" % reply)
+        finally:
+            sock.close()
+
+        rc = proc.wait(timeout=15)
+        if rc != 0:
+            err = proc.stderr.read().decode("utf-8", "replace")
+            fail("gdb session exit code %d (stderr=%r)" % (rc, err))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+    print("check_gdb: all checks passed")
+
+
+if __name__ == "__main__":
+    main()

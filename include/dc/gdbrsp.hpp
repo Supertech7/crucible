@@ -68,8 +68,8 @@ namespace dc {
 // Abstract full-duplex byte stream for RSP packets. Implementations
 // must provide blocking semantics: read() fills exactly n bytes or
 // returns false on EOF/error; write() pushes all n bytes or returns
-// false. A TCP socket wrapper is a future slice — tests and embedders
-// use GdbPipe::create() below.
+// false. TCP loopback transport lives in dc/gdbtcp.hpp (GdbTcpListener
+// + GdbTcpConn); GdbPipe::create() below covers tests/embedders.
 class GdbTransport {
 public:
     virtual ~GdbTransport() = default;

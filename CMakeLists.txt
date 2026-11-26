@@ -61,6 +61,7 @@ add_library(dc
     src/retypes.cpp
     src/sig.cpp
     src/gdbrsp.cpp
+    src/gdbtcp.cpp
 )
 target_include_directories(dc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
@@ -97,6 +98,11 @@ target_link_libraries(dc_arch PUBLIC dc)
 # static libs are mutually dependent; CMake repeats them on consumer
 # link lines as needed (dc -> dc_arch -> dc resolves for exe/test links).
 target_link_libraries(dc PRIVATE dc_arch)
+
+# src/gdbtcp.cpp: Winsock2 for the GDB RSP TCP transport on Windows.
+if(WIN32)
+    target_link_libraries(dc PRIVATE ws2_32)
+endif()
 
 # x86-64 backend (Phase 2): Zydis decoder/formatter (vendored
 # single-file amalgamation, MIT — see third_party/zydis/LICENSE) plus
@@ -1386,3 +1392,34 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_gdbrsp_tests>")
 endif()
 add_test(NAME dc_gdbrsp_tests COMMAND dc_gdbrsp_tests)
+
+# GDB TCP transport tests: GdbTcpListener/GdbTcpConn over a real
+# loopback socket (ephemeral port), bidirectional byte fidelity, EOF
+# propagation, and a full RSP session (serve() in a thread, framed
+# packets from the client) over the same synthetic ELF32 fixture as
+# gdbrsp_tests. Self-contained block appended at EOF.
+add_executable(dc_gdbtcp_tests tests/gdbtcp_tests.cpp)
+target_link_libraries(dc_gdbtcp_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_gdbtcp_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_gdbtcp_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_gdbtcp_tests>")
+endif()
+add_test(NAME dc_gdbtcp_tests COMMAND dc_gdbtcp_tests)
+
+# --gdb CLI tests (Python): argument-validation errors exit 2 before any
+# ELF load, and an end-to-end session spawns `riscv-decomp --gdb 0`,
+# reads the ephemeral port from stderr, speaks raw RSP ('?' stop reply,
+# 'k' kill) over a real loopback socket, and expects a clean exit.
+# Requires the sample_elf fixture like the other decompile tests.
+if(Python3_Interpreter_FOUND)
+    add_test(NAME gdb_cli
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_gdb.py
+                --decomp $<TARGET_FILE:riscv-decomp>
+                --elf "${DC_FIXTURE}")
+    set_tests_properties(gdb_cli PROPERTIES
+        FIXTURES_REQUIRED sample_elf TIMEOUT 60)
+endif()

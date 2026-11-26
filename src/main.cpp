@@ -1,5 +1,7 @@
 #include "cli/cli_internal.hpp"
 
+#include "dc/gdbtcp.hpp"
+
 namespace dc {
 namespace clidetail {
 
@@ -81,6 +83,15 @@ void usage() {
                  "  --emulate FUNC [ARG ...]\n"
                  "                    run FUNC in the RV32IMC interpreter;\n"
                  "                    up to 8 numeric args go to a0..a7\n"
+                 "  --gdb PORT        start a GDB Remote Serial Protocol server\n"
+                 "                    on 127.0.0.1:PORT (0 = ephemeral) instead of\n"
+                 "                    decompiling: the ELF loads exactly like\n"
+                 "                    --emulate and the emulator is primed at\n"
+                 "                    --emulate/--func's target (or the ELF entry\n"
+                 "                    point when neither is given; trailing\n"
+                 "                    --emulate args still fill a0..a7). Single\n"
+                 "                    client; exits on detach/kill/EOF. Connect\n"
+                 "                    with: gdb -ex 'target remote :PORT'\n"
                  "  --rename OLD=NEW   rename a symbol (repeatable)\n"
                  "  --save FILE        write a project file with all recovered\n"
                  "                    metadata (names, signatures, struct layouts)\n"
@@ -819,12 +830,144 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     return true;
 }
 
+// --gdb PORT mode: load the ELF through the normal context builder
+// (so --raw/--load/--rename/stripped discovery behave exactly like
+// --emulate), prime an Emulator at the resolved target, then serve GDB
+// RSP over a loopback TCP socket until the client detaches or dies.
+// Target resolution mirrors the --emulate path in runPipeline: a
+// numeric --emulate/--func operand is used verbatim, a name goes through
+// resolveFunction, and with neither flag the ELF entry point is used.
+// Runs in place of runCliParsed — decompile-only flags are ignored.
+int runGdbCli(CliOptions& opt, uint32_t port) {
+    if (opt.imageMode) {
+        std::cerr << "error: --gdb is not supported with --image "
+                     "(ELF32 RV32 path only)\n";
+        return 2;
+    }
+    if (opt.path.empty()) {
+        std::cerr << "error: --gdb requires an ELF input file\n";
+        return 2;
+    }
+
+    PipelineContext ctx;
+    const int rc = buildContext(opt, ctx);
+    if (rc != 0) return rc;
+    if (!ctx.elf) {
+        std::cerr << "error: --gdb: failed to load '" << opt.path << "'\n";
+        return 1;
+    }
+
+    // Target: --emulate's operand wins (it also owns emuArgs via
+    // collectEmuArgs), then --func, then the ELF entry point.
+    Addr entry = 0;
+    const std::string target =
+        !opt.emulateWanted.empty() ? opt.emulateWanted
+        : opt.funcSet && !opt.wanted.empty() ? opt.wanted
+                                             : std::string();
+    if (!target.empty()) {
+        if (Addr numeric = 0; parseAddress(target, numeric)) {
+            entry = numeric;
+        } else {
+            int code = 0;
+            const dc::ElfSymbol* sym =
+                resolveFunction(ctx.functions, *ctx.elf, target, code);
+            if (!sym) return code;
+            entry = sym->value;
+        }
+    } else {
+        entry = ctx.elf->entry();
+    }
+
+    auto emu = dc::Emulator::create(*ctx.elf);
+    if (!emu) {
+        std::cerr << "error: " << emu.error << "\n";
+        return 1;
+    }
+
+    dc::GdbTcpListener listener;
+    std::string err;
+    if (!listener.listen(static_cast<uint16_t>(port), err)) {
+        std::cerr << "error: gdb: " << err << "\n";
+        return 1;
+    }
+    std::fprintf(stderr, "gdb: listening on 127.0.0.1:%u\n",
+                 static_cast<unsigned>(listener.port()));
+
+    auto conn = listener.accept(err);
+    if (!conn) {
+        std::cerr << "error: gdb: " << err << "\n";
+        return 1;
+    }
+    dc::GdbRspServer server(*conn, *emu);
+    return server.serve(entry, opt.emuArgs);
+}
+
 }  // namespace clidetail
 }  // namespace dc
 
 using namespace dc::clidetail;
 
 int main(int argc, char** argv) {
+    // --gdb PORT is peeled off here rather than inside parseCliArgs:
+    // CliOptions (cli_internal.hpp) has no gdb field and runCliParsed
+    // (pipeline.cpp) owns the decompile dispatch, so the flag is
+    // stripped from argv up front and handled by runGdbCli below.
+    // Supports "--gdb PORT" and "--gdb=PORT".
+    uint32_t gdbPort = 0;
+    bool gdbMode = false;
+    {
+        std::vector<std::string> kept;
+        kept.reserve(static_cast<size_t>(argc));
+        kept.emplace_back(argv[0]);
+        for (int i = 1; i < argc; ++i) {
+            const std::string a = argv[i];
+            std::string portText;
+            bool isGdb = false;
+            if (a == "--gdb") {
+                if (i + 1 >= argc) {
+                    std::cerr << "error: --gdb requires a port\n";
+                    return 2;
+                }
+                portText = argv[++i];
+                isGdb = true;
+            } else if (a.rfind("--gdb=", 0) == 0) {
+                portText = a.substr(6);
+                isGdb = true;
+            }
+            if (isGdb) {
+                if (gdbMode) {
+                    std::cerr << "error: --gdb given more than once\n";
+                    return 2;
+                }
+                dc::Addr p = 0;
+                if (portText.empty() || !parseAddress(portText, p) ||
+                    p > 65535) {
+                    std::cerr << "error: --gdb requires a port (0-65535)\n";
+                    return 2;
+                }
+                gdbPort = static_cast<uint32_t>(p);
+                gdbMode = true;
+                continue;
+            }
+            kept.push_back(a);
+        }
+        if (gdbMode) {
+            std::vector<char*> pargv;
+            pargv.reserve(kept.size());
+            for (std::string& s : kept) pargv.push_back(s.data());
+            CliOptions opt;
+            int parseCode = 0;
+            if (!parseCliArgs(static_cast<int>(pargv.size()), pargv.data(),
+                              opt, parseCode))
+                return parseCode;
+            if (opt.mcpMode) {
+                std::cerr << "error: --gdb cannot be combined with --mcp\n";
+                return 2;
+            }
+            return runGdbCli(opt, gdbPort);
+        }
+    }
+
     CliOptions opt;
     int parseCode = 0;
     if (!parseCliArgs(argc, argv, opt, parseCode)) return parseCode;
