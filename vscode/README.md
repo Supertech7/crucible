@@ -53,9 +53,19 @@ transport:
   `riscvDecomp.dbFile` points to a `.reproj` database, edits are also pushed
   via `--db-rename` / `--db-type` (best-effort; failures are logged, never
   block the override). The rpc daemon `rename`/`setType` methods are tried
-  first when available.
+  first when available; `riscvDecomp.dbFile` is forwarded as `params.dbFile`
+  so the daemon persists the edit into the database itself, and the
+  separate CLI db push is skipped when the daemon reports success.
 - **Emulate** — `--emulate FUNC a0 a1 ...` with results in a notification.
 - **Copy Pseudo-C** — copies the most recent decompilation to the clipboard.
+- **Status bar** — a transport indicator shows whether calls go through the
+  `--rpc` daemon or the CLI fallback (click opens the output log), and when
+  `riscvDecomp.dbFile` is set a collab item shows the `.reops` op-log summary
+  (`re-collab info`: op/live/conflicted counts, warning icon on conflicts).
+- **Show Collaboration Op-Log Info** (`riscvDecomp.collabInfo`) — prints the
+  full `re-collab info` report for the configured `.reproj` to the output
+  channel. `re-collab` is located via `riscvDecomp.collabExecutable` or next
+  to the resolved `riscv-decomp` binary.
 
 ## Commands
 

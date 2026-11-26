@@ -25,7 +25,9 @@
     "onCommand:riscvDecomp.typeOverride",
     "onCommand:riscvDecomp.emulate",
     "onCommand:riscvDecomp.copyC",
-    "onCommand:riscvDecomp.clearOverrides"
+    "onCommand:riscvDecomp.clearOverrides",
+    "onCommand:riscvDecomp.collabInfo",
+    "onCommand:riscvDecomp.showLog"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -59,7 +61,9 @@
       { "command": "riscvDecomp.typeOverride", "title": "Set Type Override", "category": "RISC-V Decomp" },
       { "command": "riscvDecomp.emulate", "title": "Emulate Function", "category": "RISC-V Decomp" },
       { "command": "riscvDecomp.copyC", "title": "Copy Pseudo-C", "category": "RISC-V Decomp" },
-      { "command": "riscvDecomp.clearOverrides", "title": "Clear Overrides", "category": "RISC-V Decomp" }
+      { "command": "riscvDecomp.clearOverrides", "title": "Clear Overrides", "category": "RISC-V Decomp" },
+      { "command": "riscvDecomp.collabInfo", "title": "Show Collaboration Op-Log Info", "category": "RISC-V Decomp", "icon": "$(sync)" },
+      { "command": "riscvDecomp.showLog", "title": "Show Output Log", "category": "RISC-V Decomp", "icon": "$(output)" }
     ],
     "menus": {
       "view/title": [
@@ -106,7 +110,12 @@
         "riscvDecomp.dbFile": {
           "type": "string",
           "default": "",
-          "description": "Optional path to a .reproj database. When set, Rename/Set Type also push --db-rename/--db-type edits into it."
+          "description": "Optional path to a .reproj database. When set, Rename/Set Type also push --db-rename/--db-type edits into it, and a status-bar item shows the re-collab op-log summary."
+        },
+        "riscvDecomp.collabExecutable": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the re-collab executable used for the collaboration op-log status/info. Empty = look next to riscvDecomp.executable."
         }
       }
     }

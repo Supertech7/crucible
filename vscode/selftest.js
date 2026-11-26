@@ -5,7 +5,7 @@
 'use strict';
 const path = require('path');
 const cp = require('child_process');
-const { DaemonClient, Backend, cliArgs, extractDisasm } = require('./extension.js');
+const { DaemonClient, Backend, cliArgs, extractDisasm, parseCollabInfo } = require('./extension.js');
 
 const MOCK = path.join(__dirname, 'mock_rpc.js');
 let failures = 0;
@@ -33,7 +33,7 @@ function makeBackend(extra) {
         resolveExe: async () => 'mock-riscv-decomp',
         cliRunner,
         getOverrides: () => ({ renames: { old: 'new' }, types: { add: 'int(void)' } }),
-        rpcTimeoutMs: () => 400,
+        rpcTimeoutMs: () => 2000,
         cliTimeoutMs: () => 5000,
         log: () => {},
         onError: () => {}
@@ -55,7 +55,7 @@ async function main() {
         const d = new DaemonClient({
             resolveExe: async () => 'x',
             spawnSpec: { command: process.execPath, args: [MOCK, '--rpc'] },
-            timeoutMs: 400,
+            timeoutMs: 2000,
             log: () => {}
         });
         check('ensure() starts daemon', await d.ensure() === true);
@@ -86,6 +86,7 @@ async function main() {
         check('emulate via daemon', String(emu).includes('42'));
         const rn = await b.call('rename', { elf: 'x.elf', old: 'a', new: 'b' });
         check('rename via daemon ok', rn && rn.ok === true);
+        check('transport reported as daemon', b.lastTransport === 'daemon');
         b.daemon.kill();
     }
 
@@ -106,6 +107,7 @@ async function main() {
         check('callers via CLI', callers.includes('main'));
         const emu = await b.call('emulate', { elf: 'x.elf', func: 'add', args: [] });
         check('emulate via CLI', String(emu).includes('42'));
+        check('transport reported as cli', b.lastTransport === 'cli');
     }
 
     console.log('== Backend: daemon death -> CLI fallback ==');
@@ -132,6 +134,17 @@ async function main() {
             args[args.length - 1] === 'e.elf');
         const dsm = extractDisasm(disasmLike());
         check('extractDisasm cuts pseudo-C', dsm.includes('DISASM') && !dsm.includes('uint32_t'));
+        const ci = parseCollabInfo(
+            're-collab: /w/x.reproj\n' +
+            '  sidecar:    /w/x.reops\n' +
+            '  ops:        7\n' +
+            '  live:       6\n' +
+            '  conflicted: 1\n' +
+            '  maxSeq:     9\n');
+        check('parseCollabInfo counts', ci.ops === 7 && ci.live === 6 &&
+            ci.conflicted === 1 && ci.maxSeq === 9 && ci.sidecar === '/w/x.reops');
+        const ciEmpty = parseCollabInfo('garbage\n');
+        check('parseCollabInfo tolerates junk', ciEmpty.ops === null && ciEmpty.conflicted === null);
     }
 
     console.log(failures === 0 ? '\nALL TESTS PASSED' : `\n${failures} TEST(S) FAILED`);

@@ -102,6 +102,56 @@ function dbFilePath() {
     return (vscode.workspace.getConfiguration('riscvDecomp').get('dbFile') || '').trim();
 }
 
+// ---------- collaboration op-log (re-collab) ----------
+
+// Parse `re-collab info DB` stdout:
+//   re-collab: <db>
+//     sidecar:    <path>
+//     ops:        N
+//     live:       N
+//     conflicted: N
+//     maxSeq:     N
+// Pure function — exercised by selftest.js.
+function parseCollabInfo(text) {
+    const num = (k) => {
+        const m = String(text).match(new RegExp(`${k}:\\s*(\\d+)`));
+        return m ? parseInt(m[1], 10) : null;
+    };
+    const side = String(text).match(/sidecar:\s*(\S+)/);
+    return {
+        ops: num('ops'),
+        live: num('live'),
+        conflicted: num('conflicted'),
+        maxSeq: num('maxSeq'),
+        sidecar: side ? side[1] : ''
+    };
+}
+
+let collabExePath = null;
+let collabRefreshing = false;
+let lastCollabInfo = null;
+
+// Locate the re-collab binary: explicit riscvDecomp.collabExecutable first,
+// then next to the resolved riscv-decomp executable (same build dir).
+async function resolveCollabExe() {
+    if (!vscode) return null;
+    if (collabExePath) return collabExePath;
+    const cfg = vscode.workspace.getConfiguration('riscvDecomp').get('collabExecutable');
+    if (cfg && cfg.trim()) { collabExePath = cfg.trim(); return collabExePath; }
+    const exe = await resolveExe();
+    if (!exe) return null;
+    const dir = path.dirname(exe);
+    const fs = require('fs');
+    const names = process.platform === 'win32'
+        ? ['re-collab.exe', 're-collab']
+        : ['re-collab', 're-collab.exe'];
+    for (const n of names) {
+        const c = path.join(dir, n);
+        try { fs.accessSync(c, fs.constants.X_OK); collabExePath = c; return c; } catch (_) { /* next */ }
+    }
+    return null;
+}
+
 // ---------- daemon client (pluggable transport) ----------
 
 function rpcError(code, message) {
@@ -360,6 +410,8 @@ class Backend {
         if (await this.daemon.ensure()) {
             try {
                 const res = await this.daemon.request(method, params, this.opts.rpcTimeoutMs ? this.opts.rpcTimeoutMs() : undefined);
+                this.lastTransport = 'daemon';
+                if (this.opts.onTransport) this.opts.onTransport('daemon');
                 return this._normalize(method, res);
             } catch (e) {
                 if (e.code === 'UNAVAILABLE') {
@@ -369,6 +421,8 @@ class Backend {
                 }
             }
         }
+        this.lastTransport = 'cli';
+        if (this.opts.onTransport) this.opts.onTransport('cli');
         return this._cli(method, params, exe);
     }
 
@@ -760,16 +814,24 @@ async function setOverride(item, kind) {
     table[ov.key] = ov.val;
     persistOverrides(sel.elf, bin.overrides);
     // Daemon session edit (if the rpc daemon supports it) — best effort.
+    // dbFile is forwarded so the daemon can also persist the edit into the
+    // .reproj itself (it errors "session only" without one; that error is
+    // caught below and the CLI db push still runs).
+    let daemonEdit = false;
     try {
-        await backend.call(kind === 'rename' ? 'rename' : 'setType',
-            { elf: sel.elf, old: ov.key, new: ov.val, func: ov.key, sig: ov.val });
+        const res = await backend.call(kind === 'rename' ? 'rename' : 'setType',
+            { elf: sel.elf, old: ov.key, new: ov.val, func: ov.key, sig: ov.val,
+              dbFile: dbFilePath() || undefined });
+        daemonEdit = !!(res && typeof res === 'object' && res.ok);
     } catch (e) { log(`${kind} daemon call failed (ignored): ${e.message}`); }
-    // Persistent .reproj edit when configured.
-    if (kind === 'rename' && sel.func && sel.func.addr) {
+    // Persistent .reproj edit when configured — only needed on the CLI
+    // path; a successful daemon call already wrote it (params.dbFile).
+    if (!daemonEdit && kind === 'rename' && sel.func && sel.func.addr) {
         await pushDbEdit('db-rename', { args: [sel.func.addr, ov.val] });
-    } else if (kind === 'type') {
+    } else if (!daemonEdit && kind === 'type') {
         await pushDbEdit('db-type', { args: [ov.key, ov.val] });
     }
+    refreshCollabStatus();
     vscode.window.showInformationMessage(`${kind === 'rename' ? 'Renamed' : 'Type override'} ${ov.key} → ${ov.val} (applies to future decompiles)`);
     log(`${kind} ${ov.key}=${ov.val} on ${path.basename(sel.elf)}`);
 }
@@ -813,6 +875,85 @@ async function copyC() {
     vscode.window.showInformationMessage('Pseudo-C copied.');
 }
 
+// ---------- status bar: transport + collab op-log ----------
+
+let transportItem = null;
+let collabItem = null;
+
+function updateTransportStatus(transport) {
+    if (!transportItem) return;
+    if (transport === 'daemon') {
+        transportItem.text = '$(zap) decomp: rpc';
+        transportItem.tooltip = 'riscv-decomp: persistent --rpc daemon (JSON-lines stdio)';
+    } else {
+        transportItem.text = '$(terminal) decomp: cli';
+        transportItem.tooltip = 'riscv-decomp: per-invocation CLI fallback';
+    }
+}
+
+// Refresh the collab status-bar item from `re-collab info <dbFile>`.
+// Cheap enough to run on activate and after each edit; debounced via
+// collabRefreshing. Hides the item when no .reproj is configured.
+async function refreshCollabStatus() {
+    if (!collabItem) return;
+    const db = dbFilePath();
+    if (!db) { collabItem.hide(); lastCollabInfo = null; return; }
+    if (collabRefreshing) return;
+    collabRefreshing = true;
+    try {
+        const exe = await resolveCollabExe();
+        if (!exe) {
+            collabItem.text = '$(warning) collab: re-collab?';
+            collabItem.tooltip = `riscvDecomp.dbFile is set (${db}) but no re-collab binary was found. ` +
+                'Set riscvDecomp.collabExecutable or place re-collab next to riscv-decomp.';
+            collabItem.show();
+            return;
+        }
+        const out = await runProcess(exe, ['info', db], 15000);
+        const info = parseCollabInfo(out);
+        lastCollabInfo = { db, exe, text: out.trim(), info };
+        const conf = info.conflicted ? `, ${info.conflicted} conflicted` : '';
+        collabItem.text = info.conflicted
+            ? `$(warning) collab: ${info.ops ?? '?'} ops`
+            : `$(sync) collab: ${info.ops ?? '?'} ops`;
+        collabItem.tooltip = `re-collab op-log for ${path.basename(db)}: ` +
+            `${info.ops ?? '?'} ops (${info.live ?? '?'} live${conf}, maxSeq ${info.maxSeq ?? '?'})` +
+            '. Click for details.';
+        collabItem.show();
+    } catch (e) {
+        lastCollabInfo = { db, error: e.message };
+        collabItem.text = '$(warning) collab: ?';
+        collabItem.tooltip = `re-collab info failed for ${db}: ${e.message}`;
+        collabItem.show();
+    } finally {
+        collabRefreshing = false;
+    }
+}
+
+// "RISC-V Decomp: Show Collaboration Info" — full `re-collab info` output.
+async function showCollabInfo() {
+    const db = dbFilePath();
+    if (!db) {
+        vscode.window.showInformationMessage('Set riscvDecomp.dbFile to a .reproj database to view collab op-log info.');
+        return;
+    }
+    const exe = await resolveCollabExe();
+    if (!exe) {
+        vscode.window.showWarningMessage('re-collab executable not found. Set riscvDecomp.collabExecutable.');
+        return;
+    }
+    try {
+        const out = await runProcess(exe, ['info', db], 15000);
+        output.appendLine(out.trim());
+        output.show(true);
+        const info = parseCollabInfo(out);
+        vscode.window.showInformationMessage(
+            `Collab op-log: ${info.ops ?? '?'} ops, ${info.conflicted ?? '?'} conflicted (maxSeq ${info.maxSeq ?? '?'})`);
+    } catch (e) {
+        vscode.window.showErrorMessage(`re-collab info failed: ${e.message}`);
+    }
+}
+
 function activate(context) {
     if (!vscode) throw new Error('vscode API unavailable — extension.js must run inside VS Code');
     providerContext = context;
@@ -821,13 +962,25 @@ function activate(context) {
     context.subscriptions.push(vscode.window.registerTreeDataProvider(VIEW_ID, provider));
     context.subscriptions.push(output);
 
+    // Status bar: which transport is live + collab op-log summary.
+    transportItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 20);
+    transportItem.text = '$(sync) decomp: …';
+    transportItem.tooltip = 'riscv-decomp transport (click to open the RISC-V Decomp output channel)';
+    transportItem.command = 'riscvDecomp.showLog';
+    transportItem.show();
+    context.subscriptions.push(transportItem);
+    collabItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 19);
+    collabItem.command = 'riscvDecomp.collabInfo';
+    context.subscriptions.push(collabItem);
+
     backend = new Backend({
         resolveExe,
         rpcTimeoutMs,
         cliTimeoutMs: timeoutMs,
         getOverrides: (elf) => (bins.get(elf) || {}).overrides || { renames: {}, types: {} },
         log,
-        onError: (m) => log(`daemon: ${m}`)
+        onError: (m) => log(`daemon: ${m}`),
+        onTransport: updateTransportStatus
     });
     context.subscriptions.push({ dispose: () => backend.daemon.kill() });
 
@@ -844,6 +997,8 @@ function activate(context) {
     reg('riscvDecomp.typeOverride', (item) => setOverride(item, 'type'));
     reg('riscvDecomp.emulate', (item) => emulate(item));
     reg('riscvDecomp.copyC', () => copyC());
+    reg('riscvDecomp.showLog', () => output.show(true));
+    reg('riscvDecomp.collabInfo', () => showCollabInfo());
     reg('riscvDecomp.clearOverrides', async () => {
         const yes = await vscode.window.showWarningMessage('Clear all rename/type overrides?', { modal: true }, 'Clear');
         if (yes !== 'Clear') return;
@@ -858,6 +1013,7 @@ function activate(context) {
         loadOverrides();
         if (elfFiles.length) await refreshInventory();
         else log('no .elf files in workspace');
+        refreshCollabStatus();
     })();
 }
 
@@ -866,5 +1022,6 @@ function deactivate() { if (backend) backend.daemon.kill(); }
 module.exports = {
     activate, deactivate,
     // exported for vscode/selftest.js (plain node, no vscode API)
-    DaemonClient, Backend, cliArgs, extractDisasm, linkifyFunctions, highlightC, highlightAsm
+    DaemonClient, Backend, cliArgs, extractDisasm, linkifyFunctions, highlightC, highlightAsm,
+    parseCollabInfo
 };
