@@ -21,7 +21,8 @@ dc_fuzz [--iterations N] [--max-len BYTES] [--seed S]
 
 - No corpus args → built-in synthetic seeds (minimal ELF32/ELF64, PE,
   Mach-O thin/fat, ar archive, PDB MSF 7.00, Go pclntab magics, SQLite header,
-  Intel HEX/S-record, C-header text).
+  Intel HEX/S-record, C-header text, .retrace TLV trace files, .retypes
+  "RTYP" archives, .reproj "DCPJ" project files, .reops JSON-lines op logs).
 - `tests/fuzz/corpus/` ships small real ELF seeds; add PE/Mach-O/PDB samples
   there or pass extra paths. Files larger than `--max-len` are skipped as
   seeds (mutants stay bounded).
@@ -29,8 +30,18 @@ dc_fuzz [--iterations N] [--max-len BYTES] [--seed S]
   SRec sniffing), `ElfFile::load` + `parseDwarf`, `PdbFile::load`,
   `ArchiveFile::parse`, `GoPclnTab::parse` (raw span and via ProgramView),
   `parseDwarfSections`, `parseCHeader`, `fingerprintRust` /
-  `recoverStringSlices`, `ReprojDb::open`, and — when a mutant still loads
+  `recoverStringSlices`, `ReprojDb::open`, `loadTrace` (.retrace),
+  `parseRetypes` (.retypes), `loadProject` (.reproj project file),
+  `SyncEngine::loadLog` (.reops sidecar), and — when a mutant still loads
   as ELF — `Emulator` + `GdbRspServer::dispatch`.
+- Structure-aware mutators: mutants that keep the `DCRTRACE` magic get
+  their trailing FNV-1a checksum re-fixed so TLV mutations reach the
+  section parser; additional ops poke TLV section id/length fields,
+  splice JSON/C-header text tokens, and apply multi-byte field deltas.
+- Not yet covered: the RPC JSON-lines front-end (`src/cli/rpc.cpp` — its
+  JSON parser lives in the CLI executable, not libdc), DWARF consumed via
+  `ElfFile` beyond `parseDwarf`, and the `.reproj` SQLite *content*
+  (only `ReprojDb::open` is exercised, not queries against a valid db).
 
 Each parse is wrapped in try/catch; parse *errors* are expected and ignored.
 Only hard crashes matter.

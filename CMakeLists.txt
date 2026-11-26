@@ -1749,6 +1749,31 @@ endif()
 
 
 # ===========================================================================
+# Optional sanitizer build for the fuzz harness (dc_fuzz). OFF by default so
+# the normal build is untouched; enable in a dedicated build dir:
+#   cmake -B build-fuzz -G Ninja -DDC_FUZZ_SANITIZE=ON <other options>
+# Instruments libdc + dc_fuzz with ASan/UBSan (GCC/Clang) or /fsanitize=address
+# (MSVC — no UBSan equivalent). Parsers live in libdc, so instrumenting only
+# dc_fuzz would miss in-library UB; this option covers both.
+# ===========================================================================
+option(DC_FUZZ_SANITIZE "Build dc_fuzz + libdc with ASan/UBSan" OFF)
+if(DC_FUZZ_SANITIZE)
+    if(MSVC)
+        target_compile_options(dc PRIVATE /fsanitize=address)
+        target_link_options(dc PRIVATE /fsanitize=address)
+        target_compile_options(dc_fuzz PRIVATE /fsanitize=address)
+        target_link_options(dc_fuzz PRIVATE /fsanitize=address)
+    else()
+        target_compile_options(dc PRIVATE
+            -fsanitize=address,undefined -fno-omit-frame-pointer -g)
+        target_link_options(dc PRIVATE -fsanitize=address,undefined)
+        target_compile_options(dc_fuzz PRIVATE
+            -fsanitize=address,undefined -fno-omit-frame-pointer -g)
+        target_link_options(dc_fuzz PRIVATE -fsanitize=address,undefined)
+    endif()
+endif()
+
+# ===========================================================================
 # re-collab: standalone CLI front-end for the Phase 7 collaboration op-log
 # engine (include/dc/collab.hpp) and re-server transport
 # (include/dc/collab_server.hpp). Subcommands: edit/export/import/info

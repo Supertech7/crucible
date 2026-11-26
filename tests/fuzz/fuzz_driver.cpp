@@ -18,6 +18,11 @@
 //   fingerprintRust /         Rust metadata heuristics over ProgramView
 //   recoverStringSlices
 //   ReprojDb::open(path)      .reproj SQLite database open
+//   loadTrace(path)           .retrace TLV trace file (checksum re-fixed
+//                             by the mutator so TLV mutations get deep)
+//   parseRetypes(bytes)       .retypes binary type archive ("RTYP")
+//   loadProject(path)         .reproj project file ("DCPJ" TLV sections)
+//   SyncEngine::loadLog(path) .reops JSON-lines collab op log
 //
 // Crash policy: the parsers are total functions — any exception is
 // swallowed (parse errors are expected). A hard crash (SEGV/OOM/abort)
@@ -39,6 +44,7 @@
 
 #include "dc/archive.hpp"
 #include "dc/cheader.hpp"
+#include "dc/collab.hpp"
 #include "dc/db.hpp"
 #include "dc/dwarf.hpp"
 #include "dc/elf.hpp"
@@ -47,6 +53,9 @@
 #include "dc/image.hpp"
 #include "dc/interp.hpp"
 #include "dc/pdb.hpp"
+#include "dc/project.hpp"
+#include "dc/retrace.hpp"
+#include "dc/retypes.hpp"
 #include "dc/rust.hpp"
 #include "dc/typefactory.hpp"
 
@@ -273,6 +282,119 @@ std::vector<std::vector<uint8_t>> syntheticSeeds() {
         const char* sr = "S0030000FC\nS1130000285F245F2212226A000424290008237C2A\nS9030000FC\n";
         addBytes(std::vector<uint8_t>(sr, sr + std::strlen(sr)));
     }
+    // ---- .retrace seeds (TLV trace files; see include/dc/retrace.hpp) ----
+    // Helper: magic + version + 48-byte v1 header + TLV `body` + trailing
+    // FNV-1a checksum, so seeds parse deep (mutations re-fix the checksum
+    // — see mutate()). recordCount is patched before checksumming.
+    auto retraceSeed = [](const std::vector<uint8_t>& body, uint64_t recordCount) {
+        std::vector<uint8_t> f;
+        f.reserve(body.size() + 80);
+        auto u32 = [&](uint32_t v) {
+            for (int i = 0; i < 4; i++) f.push_back(static_cast<uint8_t>(v >> (8 * i)));
+        };
+        auto u64 = [&](uint64_t v) {
+            for (int i = 0; i < 8; i++) f.push_back(static_cast<uint8_t>(v >> (8 * i)));
+        };
+        f.insert(f.end(), {'D', 'C', 'R', 'T', 'R', 'A', 'C', 'E'});
+        u32(1);      // version
+        u32(48);     // headerLen (v1 fixed part)
+        u32(0);      // archId (unknown)
+        u32(0);      // traceMode
+        u64(recordCount);
+        u64(0);      // capacity
+        u64(0);      // baseSteps
+        u64(0);      // entryPc
+        u32(0);      // hasBaseState
+        u32(0);      // reserved
+        f.insert(f.end(), body.begin(), body.end());
+        uint32_t h = 0x811c9dc5u;
+        for (uint8_t c : f) { h ^= c; h *= 0x01000193u; }
+        u32(h);
+        return f;
+    };
+    // Minimal valid .retrace: empty record section only.
+    {
+        std::vector<uint8_t> body;
+        auto u32 = [&](uint32_t v) {
+            for (int i = 0; i < 4; i++) body.push_back(static_cast<uint8_t>(v >> (8 * i)));
+        };
+        auto u64 = [&](uint64_t v) {
+            for (int i = 0; i < 8; i++) body.push_back(static_cast<uint8_t>(v >> (8 * i)));
+        };
+        u32(3); u64(0);  // section 3 = records, empty payload
+        addBytes(retraceSeed(body, 0));
+    }
+    // .retrace with one fixed-size record + comment section.
+    {
+        std::vector<uint8_t> body;
+        auto u32 = [&](uint32_t v) {
+            for (int i = 0; i < 4; i++) body.push_back(static_cast<uint8_t>(v >> (8 * i)));
+        };
+        auto u64 = [&](uint64_t v) {
+            for (int i = 0; i < 8; i++) body.push_back(static_cast<uint8_t>(v >> (8 * i)));
+        };
+        // One record = kRecordFixed (444: fixed fields incl. writeCount
+        // and csrIndex) + nw*20 write recs. nw=0 -> exactly 444 bytes:
+        // 436 through fregs, u32 writeCount=0, u32 csrIndex=kCsrNone.
+        const size_t payload = 444;
+        u32(3); u64(payload);            // records section
+        body.resize(body.size() + payload, 0);
+        // writes count = 0, csrIndex = kCsrNone at the tail.
+        body[body.size() - 4] = 0xFF; body[body.size() - 3] = 0xFF;
+        body[body.size() - 2] = 0xFF; body[body.size() - 1] = 0xFF;
+        // comment section: id 4, len = 4 + strlen, u32 len + bytes.
+        const char* cmt = "fuzz seed";
+        u32(4); u64(4 + std::strlen(cmt));
+        u32(static_cast<uint32_t>(std::strlen(cmt)));
+        body.insert(body.end(), cmt, cmt + std::strlen(cmt));
+        addBytes(retraceSeed(body, 1));
+    }
+    // ---- .retypes seeds ("RTYP" binary type archive) ----
+    {
+        // Empty archive: magic + version 1 + count 0 + reserved 0.
+        addBytes({'R', 'T', 'Y', 'P', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+        // One Int record: kind=Int(2), sign=1, widthBits=32.
+        addBytes({'R', 'T', 'Y', 'P', 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+                  2, 1, 0x20, 0x00});
+        // One Void record.
+        addBytes({'R', 'T', 'Y', 'P', 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0});
+    }
+    // ---- .reproj project-file seeds ("DCPJ" TLV sections) ----
+    {
+        // Bare header: magic + version 4, no sections.
+        addBytes({'D', 'C', 'P', 'J', 4, 0, 0, 0});
+        // Symbols section (tag 1): count=1, addr=0x1000, name="main".
+        std::vector<uint8_t> p = {'D', 'C', 'P', 'J', 4, 0, 0, 0};
+        auto u32 = [&](uint32_t v) {
+            for (int i = 0; i < 4; i++) p.push_back(static_cast<uint8_t>(v >> (8 * i)));
+        };
+        u32(1);            // section tag: symbols
+        u32(1);            // count
+        u32(0x1000);       // addr
+        u32(4);            // name length
+        p.insert(p.end(), {'m', 'a', 'i', 'n'});
+        u32(8);            // section tag: elf fingerprint
+        u32(1);            // count
+        for (int i = 0; i < 8; i++) p.push_back(0xA5);  // u64 fingerprint
+        addBytes(p);
+    }
+    // ---- .reops collab sidecar seeds (JSON-lines op log) ----
+    {
+        const char* ops =
+            "{\"v\":1,\"opId\":\"op-1\",\"author\":\"fuzz\",\"lamport\":1,"
+            "\"ts\":0,\"seq\":1,\"kind\":\"renameFunction\",\"addr\":\"0x1000\","
+            "\"str\":\"foo\"}\n"
+            "{\"v\":1,\"opId\":\"op-2\",\"author\":\"fuzz\",\"lamport\":2,"
+            "\"ts\":0,\"seq\":2,\"kind\":\"patchBytes\",\"addr\":\"0x2000\","
+            "\"bytes\":\"90909090\",\"len\":4}\n"
+            "{\"v\":1,\"opId\":\"op-3\",\"author\":\"fuzz\",\"lamport\":3,"
+            "\"ts\":0,\"seq\":3,\"kind\":\"comment\",\"addr\":\"0x3000\","
+            "\"str\":\"note\"}\n"
+            "{\"v\":1,\"opId\":\"op-4\",\"author\":\"fuzz\",\"lamport\":4,"
+            "\"ts\":0,\"seq\":4,\"kind\":\"addXref\",\"from\":\"0x1000\","
+            "\"to\":\"0x2000\",\"xrefKind\":1}\n";
+        addBytes(std::vector<uint8_t>(ops, ops + std::strlen(ops)));
+    }
     return seeds;
 }
 
@@ -301,8 +423,10 @@ const char* kMagics[] = {
     "\xCA\xFE\xBA\xBE", "\xBE\xBA\xFE\xCA",
     "Microsoft C/C++ MSF 7.00\r\n\x1A" "DS",
     "SQLite format 3\0",
+    "DCRTRACE", "RTYP", "DCPJ",
 };
-constexpr size_t kMagicLens[] = {4, 2, 4, 8, 8, 4, 4, 4, 4, 4, 4, 4, 28, 16};
+constexpr size_t kMagicLens[] = {4, 2, 4, 8, 8, 4, 4, 4, 4, 4, 4, 4, 28, 16,
+                                 8, 4, 4};
 
 // Go pclntab magics as raw LE bytes.
 const uint8_t kGoMagics[][4] = {
@@ -311,12 +435,29 @@ const uint8_t kGoMagics[][4] = {
     {0xFB, 0xFF, 0xFF, 0xFF},  // BE variant space covered by byte writes
 };
 
+// Text-format tokens spliced into mutants: JSON keys/braces for the
+// .reops lines + C-header tokens for parseCHeader.
+const char* kTextTokens[] = {
+    "{\"v\":1,\"opId\":\"x\",\"author\":\"y\",\"kind\":\"",
+    "\"kind\":\"renameFunction\"", "\"kind\":\"patchBytes\"",
+    "\"bytes\":\"", "\",\"addr\":\"0x", "0xFFFFFFFFFFFFFFFF",
+    "\\uD800", "e+999999", "NaN", "null", "true",
+    "struct ", "typedef ", "union ", "enum ", "#include <",
+    "unsigned long long", "...", ";", "{", "}", "[", "]",
+};
+
+// TLV-ish block: u32 section id + u64 length + small payload, for the
+// sectioned formats (.retrace/.reproj/.retypes all use count/len fields).
+const uint32_t kSecIds[] = {0, 1, 2, 3, 4, 5, 8, 9, 0xFFFFFFFFu};
+const uint64_t kSecLens[] = {0, 1, 4, 8, 12, 16, 64, 256,
+                             0x1000, 0xFFFFFFFFFFFFFFFFull};
+
 std::vector<uint8_t> mutate(const std::vector<uint8_t>& seed, Rng& rng,
                             size_t maxLen) {
     std::vector<uint8_t> b = seed;
-    const int ops = 1 + static_cast<int>(rng.below(6));
+    const int ops = 1 + static_cast<int>(rng.below(7));
     for (int i = 0; i < ops; i++) {
-        const int op = static_cast<int>(rng.below(14));
+        const int op = static_cast<int>(rng.below(18));
         switch (op) {
         case 0: {  // set random byte
             if (b.empty()) break;
@@ -428,8 +569,78 @@ std::vector<uint8_t> mutate(const std::vector<uint8_t>& seed, Rng& rng,
             c = static_cast<uint8_t>(c + static_cast<int8_t>(rng.u32()));
             break;
         }
+        case 14: {  // multi-byte field delta (u16/u32/u64 LE or BE)
+            const int w = 2 << static_cast<int>(rng.below(3));  // 2,4,8
+            if (b.size() < static_cast<size_t>(w)) break;
+            const size_t off = rng.below(b.size() - w + 1);
+            const bool le = rng.chance(0.5);
+            uint64_t v = 0;
+            if (le) {
+                for (int k = 0; k < w; k++) v |= uint64_t(b[off + k]) << (8 * k);
+            } else {
+                for (int k = 0; k < w; k++) v = (v << 8) | b[off + k];
+            }
+            const int64_t d = static_cast<int64_t>(rng.below(1023)) - 511;
+            v = static_cast<uint64_t>(static_cast<int64_t>(v) + d);
+            for (int k = 0; k < w; k++) {
+                const int shift = le ? 8 * k : 8 * (w - 1 - k);
+                b[off + k] = static_cast<uint8_t>(v >> shift);
+            }
+            break;
+        }
+        case 15: {  // splice a text token (JSON/C-header keywords)
+            const char* tok = kTextTokens[rng.below(
+                sizeof(kTextTokens) / sizeof(kTextTokens[0]))];
+            const size_t tlen = std::strlen(tok);
+            const size_t off = rng.below(b.size() + 1);
+            if (off + tlen > maxLen) break;
+            b.insert(b.begin() + static_cast<long>(off), tok, tok + tlen);
+            break;
+        }
+        case 16: {  // poke a TLV section header in a .retrace mutant
+            // Layout: 8B magic + u32 ver + u32 headerLen + 48B header,
+            // first section header (u32 id + u64 len) at offset 64.
+            if (b.size() < 76 ||
+                std::memcmp(b.data(), "DCRTRACE", 8) != 0)
+                break;
+            putLE(b, 64, kSecIds[rng.below(
+                sizeof(kSecIds) / sizeof(kSecIds[0]))], 4);
+            putLE(b, 68, kSecLens[rng.below(
+                sizeof(kSecLens) / sizeof(kSecLens[0]))], 8);
+            break;
+        }
+        case 17: {  // insert a TLV-ish block (u32 id + u64 len + payload)
+            if (b.size() >= maxLen) break;
+            const size_t off = rng.below(b.size() + 1);
+            const uint64_t len = kSecLens[rng.below(6)];  // small lens only
+            const uint32_t id = kSecIds[rng.below(
+                sizeof(kSecIds) / sizeof(kSecIds[0]))];
+            if (off + 12 + len > maxLen) break;
+            std::vector<uint8_t> blk(12 + static_cast<size_t>(len));
+            for (int k = 0; k < 4; k++) blk[k] = uint8_t(id >> (8 * k));
+            for (int k = 0; k < 8; k++)
+                blk[4 + k] = uint8_t(len >> (8 * k));
+            for (size_t k = 12; k < blk.size(); k++)
+                blk[k] = static_cast<uint8_t>(rng.u32());
+            b.insert(b.begin() + static_cast<long>(off), blk.begin(), blk.end());
+            break;
+        }
         }
         if (b.size() > maxLen) b.resize(maxLen);
+    }
+    // .retrace carries a trailing FNV-1a checksum over all preceding
+    // bytes; re-fix it so TLV/header mutations reach the section parser
+    // instead of dying at the checksum gate.
+    if (b.size() >= 20 &&
+        std::memcmp(b.data(), "DCRTRACE", 8) == 0) {
+        uint32_t h = 0x811c9dc5u;
+        for (size_t i = 0; i + 4 < b.size(); i++) {
+            h ^= b[i];
+            h *= 0x01000193u;
+        }
+        const size_t off = b.size() - 4;
+        for (int i = 0; i < 4; i++)
+            b[off + i] = static_cast<uint8_t>(h >> (8 * i));
     }
     return b;
 }
@@ -439,7 +650,9 @@ std::vector<uint8_t> mutate(const std::vector<uint8_t>& seed, Rng& rng,
 struct Stats {
     uint64_t parsedImage = 0, parsedElf = 0, parsedPdb = 0,
              parsedArchive = 0, parsedPcln = 0, parsedC = 0,
-             parsedReproj = 0, gdbDispatches = 0;
+             parsedReproj = 0, gdbDispatches = 0,
+             parsedTrace = 0, parsedProject = 0, parsedRetypes = 0,
+             parsedReops = 0;
 };
 
 void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
@@ -576,6 +789,39 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
     } catch (...) {
     }
 
+    // ---- .retrace trace file (TLV + FNV checksum; fuzz-hardened) ----
+    // Mutations that keep the "DCRTRACE" magic get their checksum
+    // re-fixed in mutate(), so these reach the TLV section parser.
+    try {
+        Result<TraceData> tr = loadTrace(tmpBin);
+        if (tr) st.parsedTrace++;
+    } catch (...) {
+    }
+
+    // ---- .retypes type archive ("RTYP" binary records) ----
+    try {
+        Result<RetypesArchive> rt = parseRetypes(buf);
+        if (rt) st.parsedRetypes++;
+    } catch (...) {
+    }
+
+    // ---- .reproj project file ("DCPJ" versioned TLV sections) ----
+    try {
+        Result<ProjectData> pj = loadProject(tmpBin);
+        if (pj) st.parsedProject++;
+    } catch (...) {
+    }
+
+    // ---- .reops collab sidecar (JSON-lines op log) ----
+    // SyncEngine::loadLog parses every line (two-phase: a corrupt line
+    // fails the whole load) and records valid ops without applying.
+    try {
+        SyncEngine eng("fuzz");
+        Result<size_t> n = eng.loadLog(tmpBin);
+        if (n) st.parsedReops++;
+    } catch (...) {
+    }
+
     std::remove(tmpBin.c_str());
     std::remove(tmpDb.c_str());
 }
@@ -652,6 +898,10 @@ int main(int argc, char** argv) {
                       << " img=" << st.parsedImage << " elf=" << st.parsedElf
                       << " pdb=" << st.parsedPdb << " ar=" << st.parsedArchive
                       << " pcln=" << st.parsedPcln << " reprot=" << st.parsedReproj
+                      << " trace=" << st.parsedTrace
+                      << " proj=" << st.parsedProject
+                      << " retypes=" << st.parsedRetypes
+                      << " reops=" << st.parsedReops
                       << " gdb=" << st.gdbDispatches << "\n";
         }
     }
