@@ -1560,6 +1560,22 @@ target_sources(dc PRIVATE src/bsim.cpp)
 # buildFunction-lifted IR + matchFunctions). Self-contained EOF block.
 target_sources(riscv-decomp PRIVATE src/cli/diffcli.cpp)
 
+# ---------------------------------------------------------------------------
+# Fuzz harness (BUILD_PLAN §411: "parser crashes are P0 defects").
+# Standalone mutation fuzzer over the untrusted-input parsers
+# (BinaryImage/ELF/PE/Mach-O sniffing, DWARF, PDB, ar, pclntab, C-header,
+# RSP dispatch, .reproj). Manual/CI tool — NOT part of the default test
+# suite; a short smoke run is registered as dc_fuzz_smoke.
+# ---------------------------------------------------------------------------
+add_executable(dc_fuzz tests/fuzz/fuzz_driver.cpp)
+target_link_libraries(dc_fuzz PRIVATE dc)
+if(MSVC)
+    target_compile_options(dc_fuzz PRIVATE /W3 /utf-8)
+endif()
+add_test(NAME dc_fuzz_smoke
+    COMMAND dc_fuzz --iterations 200 --seed 1 --max-len 65536)
+set_tests_properties(dc_fuzz_smoke PROPERTIES TIMEOUT 120)
+
 # --retypes-out round-trip + --diff BSim report CLI checks. Hand-encodes a
 # .retypes archive in-test (no fixture file needed), verifies export ->
 # re-import fidelity and self/stripped diff matches. Needs both the
