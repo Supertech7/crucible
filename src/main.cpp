@@ -155,6 +155,11 @@ void usage() {
                  "                    --type SIG types (with optional '*' suffixes),\n"
                  "                    and aggregate-typed parameters gain member\n"
                  "                    names in emitted struct accesses\n"
+                 "  --sig FILE         match functions against a signature corpus\n"
+                 "                    (FLIRT-style; binary DCSG or 'DCSG 1' text):\n"
+                 "                    matches are reported on stderr and matched\n"
+                 "                    names fill synthesized sub_*/entry fallbacks\n"
+                 "                    only — symbol/DWARF/--load/--rename names win\n"
                  "  --transitive      list reachable callees/callers instead of direct edges\n"
                  "  --func NAME|ADDR  decompile one function (name, 0xADDR, or decimal)\n"
                  "  --all             decompile every function symbol\n"
@@ -220,6 +225,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     std::string savePath;
     std::string loadPath;
     std::string retypesPath;
+    std::string sigPath;
     std::string reprojPath;
     std::string reprojInfoPath;
     std::string reprojSearchPath;
@@ -483,6 +489,22 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
             retypesPath = arg.substr(10);
             if (retypesPath.empty()) {
                 std::cerr << "error: --retypes requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg == "--sig") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --sig requires a file path\n";
+                exitCode = 2; return false;
+            }
+            sigPath = argv[++i];
+            if (sigPath.empty()) {
+                std::cerr << "error: --sig requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg.rfind("--sig=", 0) == 0) {
+            sigPath = arg.substr(6);
+            if (sigPath.empty()) {
+                std::cerr << "error: --sig requires a file path\n";
                 exitCode = 2; return false;
             }
         } else if (arg == "--reproj") {
@@ -781,6 +803,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.savePath = savePath;
     opt.loadPath = loadPath;
     opt.retypesPath = retypesPath;
+    opt.sigPath = sigPath;
     opt.reprojPath = reprojPath;
     opt.reprojInfoPath = reprojInfoPath;
     opt.reprojSearchPath = reprojSearchPath;

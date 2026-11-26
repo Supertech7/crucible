@@ -1,5 +1,8 @@
 #include "cli_internal.hpp"
 
+#include <cstdlib>
+#include <sstream>
+
 namespace dc {
 namespace clidetail {
 
@@ -755,6 +758,188 @@ std::unique_ptr<ProgramView> rustAugmentedView(
     }
     if (extra.empty()) return nullptr;
     return std::make_unique<RustStringView>(view, std::move(extra));
+}
+
+// ---------------------------------------------------------------------------
+// --sig FILE: signature-corpus matching report + fallback-name upgrade
+// ---------------------------------------------------------------------------
+// dc::loadSigFile auto-detects the binary ("DCSG" magic) and text
+// ("DCSG 1" header) corpus formats; matchSignatures() does the anchored
+// LCS scan. This section is the CLI glue: load errors, the deferred
+// stderr report (printed LAST by the pipeline entries, next to the
+// pdb/language hints), and the fallback-only rename pass.
+
+namespace {
+
+// Full-width lowercase hex — hexAddr()/hexPlain() truncate to u32 and
+// are RV32-only, so --image x64 matches need their own formatter.
+std::string sigHexAddr(Addr addr) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "0x%08llx",
+                  static_cast<unsigned long long>(addr));
+    return buf;
+}
+
+// Parses `rest` as a non-negative integer in the given base; false on
+// empty/invalid/trailing junk. Used to recognize "sub_<N>" fallbacks in
+// both encodings (hex from cfg.cpp/discovery, decimal from elf.cpp's
+// unnamed symtab entries).
+bool parseSubTail(const std::string& rest, int base, unsigned long long& out) {
+    if (rest.empty()) return false;
+    for (char c : rest) {
+        const bool ok = base == 16
+            ? std::isxdigit(static_cast<unsigned char>(c)) != 0
+            : (c >= '0' && c <= '9');
+        if (!ok) return false;
+    }
+    out = std::strtoull(rest.c_str(), nullptr, base);
+    return true;
+}
+
+}  // namespace
+
+// True when `name` is one of the synthesized fallback spellings for
+// `addr`: "entry" (bare entry fallback), "sub_<hex>" (cfg.cpp/discovery
+// — also the disasm.cpp %llx form), or "sub_<dec>" (elf.cpp unnamed
+// symtab entries, cfg.cpp:180). Anything else is an explicit name and
+// always wins over a signature match — the same precedence rule
+// applyPdbFunctionNames uses. Defined at namespace scope (declared in
+// cli_internal.hpp) so the --reproj path can apply the same
+// fallback-only gate to database symbol names.
+bool isSigFallbackName(const std::string& name, Addr addr) {
+    if (name == "entry") return true;
+    if (name.rfind("sub_", 0) != 0) return false;
+    const std::string rest = name.substr(4);
+    unsigned long long v = 0;
+    if (parseSubTail(rest, 16, v) && v == addr) return true;
+    if (parseSubTail(rest, 10, v) && v == addr) return true;
+    return false;
+}
+
+bool loadSigCorpusFile(const std::string& path, dc::SigCorpus& out,
+                       int& exitCode) {
+    exitCode = 0;
+    auto loaded = dc::loadSigFile(path);
+    if (!loaded) {
+        std::cerr << "error: --sig " << path << ": " << loaded.error << "\n";
+        exitCode = 1;
+        return false;
+    }
+    out = std::move(loaded.value);
+    return true;
+}
+
+std::string sigCorpusSummary(const std::string& path,
+                             const dc::SigCorpus& corpus, dc::ArchId arch) {
+    size_t forArch = 0;
+    for (const dc::FuncSignature& s : corpus.sigs) {
+        if (s.arch == arch) ++forArch;
+    }
+    std::ostringstream oss;
+    oss << "sig: " << path << ": " << corpus.sigs.size() << " sigs ("
+        << forArch << " for arch " << dc::archTag(arch) << ")";
+    return oss.str();
+}
+
+std::string formatSigMatchLine(const dc::SigCorpus& corpus,
+                               const dc::SigMatch& match) {
+    const std::string& name =
+        match.sigIndex < corpus.sigs.size()
+            ? corpus.sigs[match.sigIndex].name
+            : std::string("?");
+    char score[32];
+    std::snprintf(score, sizeof(score), "%.2f", match.score);
+    std::ostringstream oss;
+    oss << "sig: " << name << " @ " << sigHexAddr(match.addr)
+        << " score=" << score;
+    return oss.str();
+}
+
+std::string formatSigMatchReport(const std::string& path,
+                                 const dc::SigCorpus& corpus,
+                                 const std::vector<dc::SigMatch>& matches,
+                                 dc::ArchId arch) {
+    std::ostringstream oss;
+    oss << sigCorpusSummary(path, corpus, arch) << "\n";
+    for (const dc::SigMatch& m : matches) {
+        oss << formatSigMatchLine(corpus, m) << "\n";
+    }
+    return oss.str();
+}
+
+void printSigMatches(const std::string& path, const dc::SigCorpus& corpus,
+                     const std::vector<dc::SigMatch>& matches,
+                     dc::ArchId arch) {
+    std::cerr << formatSigMatchReport(path, corpus, matches, arch);
+}
+
+size_t applySigFunctionNames(const dc::SigCorpus& corpus,
+                             const std::vector<dc::SigMatch>& matches,
+                             const std::vector<const dc::ElfSymbol*>& functions,
+                             std::vector<dc::ElfSymbol>& discovered,
+                             dc::ElfFile* elf) {
+    if (matches.empty()) return 0;
+    // addr -> corpus name; matches arrive score-sorted so the first entry
+    // per address is the best one.
+    std::unordered_map<Addr, std::string> wanted;
+    for (const dc::SigMatch& m : matches) {
+        if (m.sigIndex >= corpus.sigs.size()) continue;
+        const std::string& name = corpus.sigs[m.sigIndex].name;
+        if (name.empty()) continue;
+        // Same rule --rename/applyPdbFunctionNames enforce: a corpus name
+        // in the generated namespace (sub_*/str_*/tmp_*/...) is skipped.
+        if (isGeneratedSymbolName(name) ||
+            isGeneratedSymbolName(sanitizeName(name))) {
+            continue;
+        }
+        wanted.emplace(m.addr, name);
+    }
+    if (wanted.empty()) return 0;
+
+    // Names already present on any candidate stay taken — a corpus name
+    // that collides with a live symbol is skipped rather than emitted
+    // twice. `used` additionally dedupes two addresses matching the
+    // same signature (first/highest-score wins).
+    std::unordered_set<std::string> taken;
+    const auto addTaken = [&](const std::string& n) {
+        taken.insert(n);
+        taken.insert(sanitizeName(n));
+    };
+    for (const dc::ElfSymbol* s : functions) {
+        if (s) addTaken(s->name);
+    }
+    for (const dc::ElfSymbol& s : discovered) addTaken(s.name);
+    std::unordered_set<std::string> used;
+
+    size_t renamed = 0;
+    for (const dc::ElfSymbol* sym : functions) {
+        if (!sym || !isSigFallbackName(sym->name, sym->value)) continue;
+        const auto it = wanted.find(sym->value);
+        if (it == wanted.end()) continue;
+        const std::string& name = it->second;
+        const std::string san = sanitizeName(name);
+        if (used.count(name) || used.count(san) || taken.count(name) ||
+            taken.count(san)) {
+            continue;
+        }
+        // Patch the mutable local `discovered` copy first — it backs the
+        // `functions` pointers for stripped inputs on both paths — then
+        // the ELF tables (symbols_/objects_/discovered_) when present so
+        // functionAt()/callers agree, mirroring applyHeuristicNames.
+        bool applied = false;
+        for (auto& d : discovered) {
+            if (d.value == sym->value) {
+                d.name = name;
+                applied = true;
+            }
+        }
+        if (elf && elf->renameSymbolAt(sym->value, name)) applied = true;
+        if (!applied) continue;
+        used.insert(name);
+        used.insert(san);
+        ++renamed;
+    }
+    return renamed;
 }
 
 }  // namespace clidetail

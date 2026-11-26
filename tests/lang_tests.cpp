@@ -426,6 +426,154 @@ void testRustAugmentedViewNoSlices() {
     CHECK(dc::clidetail::rustAugmentedView(v, fp) == nullptr);
 }
 
+// ------------------------------------------------------------------
+// --sig FILE CLI glue: corpus summary/match report formatting,
+// fallback-name recognition, and the discovered-vector rename pass.
+// ------------------------------------------------------------------
+
+void testSigReportFormatting() {
+    using namespace dc::clidetail;
+    dc::SigCorpus corpus;
+    dc::FuncSignature s1;
+    s1.name = "memcpy";
+    s1.arch = dc::ArchId::RV32;
+    s1.tokens = {"mv|r64,r64", "ret"};
+    dc::FuncSignature s2;
+    s2.name = "x64_only";
+    s2.arch = dc::ArchId::X64;
+    s2.tokens = {"push|r64", "pop|r64"};
+    corpus.sigs = {s1, s2};
+
+    CHECK(sigCorpusSummary("c.sig", corpus, dc::ArchId::RV32) ==
+          "sig: c.sig: 2 sigs (1 for arch rv32)");
+    CHECK(sigCorpusSummary("c.sig", corpus, dc::ArchId::X64) ==
+          "sig: c.sig: 2 sigs (1 for arch x64)");
+
+    dc::SigMatch m;
+    m.sigIndex = 0;
+    m.addr = 0x4010;
+    m.score = 0.8666;
+    CHECK(formatSigMatchLine(corpus, m) ==
+          "sig: memcpy @ 0x00004010 score=0.87");
+    // Out-of-range sigIndex degrades to "?" rather than crashing.
+    dc::SigMatch bad;
+    bad.sigIndex = 99;
+    bad.addr = 0x20;
+    bad.score = 1.0;
+    CHECK(formatSigMatchLine(corpus, bad) ==
+          "sig: ? @ 0x00000020 score=1.00");
+
+    std::vector<dc::SigMatch> matches{m};
+    const std::string report =
+        formatSigMatchReport("c.sig", corpus, matches, dc::ArchId::RV32);
+    CHECK(report.find("sig: c.sig: 2 sigs (1 for arch rv32)\n") == 0);
+    CHECK(report.find("sig: memcpy @ 0x00004010 score=0.87\n") !=
+          std::string::npos);
+    // Empty match list still yields the corpus summary line.
+    CHECK(formatSigMatchReport("c.sig", corpus, {}, dc::ArchId::RV32) ==
+          "sig: c.sig: 2 sigs (1 for arch rv32)\n");
+}
+
+void testSigFallbackNames() {
+    using namespace dc::clidetail;
+    // "entry" and both sub_ spellings at the right address qualify.
+    CHECK(isSigFallbackName("entry", 0x1000));
+    CHECK(isSigFallbackName("sub_1000", 0x1000));   // hex == dec here
+    CHECK(isSigFallbackName("sub_1a2b", 0x1a2b));   // hex form
+    CHECK(isSigFallbackName("sub_6699", 0x1a2b));   // dec form of 0x1a2b
+    // Wrong address, real names, and near-misses do not.
+    CHECK(!isSigFallbackName("sub_1000", 0x2000));
+    CHECK(!isSigFallbackName("sub_1a2b", 0x1000));
+    CHECK(!isSigFallbackName("memcpy", 0x1000));
+    CHECK(!isSigFallbackName("sub_", 0x1000));
+    CHECK(!isSigFallbackName("sub_xyz", 0x1000));
+    CHECK(!isSigFallbackName("entry_", 0x1000));
+    CHECK(!isSigFallbackName("myentry", 0x1000));
+}
+
+void testApplySigFunctionNames() {
+    using namespace dc::clidetail;
+    dc::SigCorpus corpus;
+    dc::FuncSignature s;
+    s.name = "matched_fn";
+    s.arch = dc::ArchId::RV32;
+    corpus.sigs = {s};
+
+    // Two discovered fallbacks + one real-named function.
+    std::vector<dc::ElfSymbol> discovered(3);
+    discovered[0].name = "sub_1000";
+    discovered[0].value = 0x1000;
+    discovered[1].name = "sub_2000";
+    discovered[1].value = 0x2000;
+    discovered[2].name = "real_name";
+    discovered[2].value = 0x3000;
+    std::vector<const dc::ElfSymbol*> functions;
+    for (auto& d : discovered) functions.push_back(&d);
+
+    std::vector<dc::SigMatch> matches;
+    dc::SigMatch m1;
+    m1.sigIndex = 0;
+    m1.addr = 0x1000;
+    m1.score = 0.9;
+    matches.push_back(m1);
+    dc::SigMatch m2;
+    m2.sigIndex = 0;
+    m2.addr = 0x2000;
+    m2.score = 0.8;
+    matches.push_back(m2);
+    dc::SigMatch m3;
+    m3.sigIndex = 0;
+    m3.addr = 0x3000;  // matches a NON-fallback name: report only
+    m3.score = 0.7;
+    matches.push_back(m3);
+
+    // Same sig name at two addresses: first (highest score) wins, the
+    // second keeps its fallback name rather than emitting a duplicate.
+    const size_t renamed =
+        applySigFunctionNames(corpus, matches, functions, discovered,
+                              nullptr);
+    CHECK(renamed == 1);
+    CHECK(discovered[0].name == "matched_fn");
+    CHECK(discovered[1].name == "sub_2000");
+    CHECK(discovered[2].name == "real_name");
+
+    // A corpus name in the generated namespace is never applied.
+    dc::SigCorpus bad;
+    dc::FuncSignature g;
+    g.name = "sub_dead";
+    g.arch = dc::ArchId::RV32;
+    bad.sigs = {g};
+    std::vector<dc::ElfSymbol> d2(1);
+    d2[0].name = "sub_4000";
+    d2[0].value = 0x4000;
+    std::vector<const dc::ElfSymbol*> f2{&d2[0]};
+    dc::SigMatch gm;
+    gm.sigIndex = 0;
+    gm.addr = 0x4000;
+    gm.score = 0.9;
+    CHECK(applySigFunctionNames(bad, {gm}, f2, d2, nullptr) == 0);
+    CHECK(d2[0].name == "sub_4000");
+
+    // A corpus name already carried by another function stays taken.
+    dc::SigCorpus clash;
+    dc::FuncSignature c;
+    c.name = "taken_name";
+    c.arch = dc::ArchId::RV32;
+    clash.sigs = {c};
+    std::vector<dc::ElfSymbol> d3(2);
+    d3[0].name = "taken_name";
+    d3[0].value = 0x5000;
+    d3[1].name = "sub_6000";
+    d3[1].value = 0x6000;
+    std::vector<const dc::ElfSymbol*> f3{&d3[0], &d3[1]};
+    dc::SigMatch cm;
+    cm.sigIndex = 0;
+    cm.addr = 0x6000;
+    cm.score = 0.9;
+    CHECK(applySigFunctionNames(clash, {cm}, f3, d3, nullptr) == 0);
+    CHECK(d3[1].name == "sub_6000");
+}
+
 }  // namespace
 
 int main() {
@@ -436,6 +584,9 @@ int main() {
     testGoPclnFunctions();
     testRustAugmentedView();
     testRustAugmentedViewNoSlices();
+    testSigReportFormatting();
+    testSigFallbackNames();
+    testApplySigFunctionNames();
 
     if (failures == 0) {
         std::printf("lang tests: all checks passed\n");

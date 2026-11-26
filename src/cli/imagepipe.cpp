@@ -427,6 +427,32 @@ int runImagePipeline(const CliOptions& opt,
         return 1;
     }
 
+    // ---- --sig FILE: signature-corpus matching + fallback-name upgrade.
+    // Runs after --rename (phase B) and applyPdbFunctionNames so every
+    // explicit naming channel keeps precedence; applySigFunctionNames
+    // only touches synthesized sub_*/entry fallbacks. ImageProgramView's
+    // discoveredSymbols() is always empty, so SigCandidateView exposes
+    // the CLI-local discovery list to matchSignatures. --reproj defers
+    // to reprojBuildCore (Sig-priority names inside the database).
+    std::optional<dc::SigCorpus> sigCorpus;
+    std::vector<dc::SigMatch> sigMatches;
+    if (!opt.sigPath.empty() && opt.reprojPath.empty()) {
+        dc::SigCorpus corpus;
+        int sigCode = 0;
+        if (!loadSigCorpusFile(opt.sigPath, corpus, sigCode)) return sigCode;
+        SigCandidateView sigView(view, discovered);
+        auto matchRes = dc::matchSignatures(sigView, corpus);
+        if (!matchRes) {
+            std::cerr << "error: --sig " << opt.sigPath << ": "
+                      << matchRes.error << "\n";
+            return 1;
+        }
+        applySigFunctionNames(corpus, matchRes.value, functions, discovered,
+                              nullptr);
+        sigCorpus = std::move(corpus);
+        sigMatches = std::move(matchRes.value);
+    }
+
     // ---- inventory flags (same precedence as runPipeline) ----
     if (opt.list) {
         printList(functions);
@@ -491,7 +517,8 @@ int runImagePipeline(const CliOptions& opt,
     // ---- --reproj FILE: Analyzer consumes ProgramView directly; the
     // already-loaded BinaryImage supplies import + fingerprinting. ----
     if (!opt.reprojPath.empty()) {
-        return runReprojBuildImage(opt, img, view);
+        return runReprojBuildImage(
+            opt, img, view, discovered.empty() ? nullptr : &discovered);
     }
 
     // ---- --retypes FILE: parse the archive so --type SIG tokens can
@@ -774,8 +801,12 @@ int runImagePipeline(const CliOptions& opt,
             return 1;
         }
     }
-    // PDB + language hints last, on stderr — same ordering rationale as
-    // runPipeline (stdout stays pure C; MCP capture stays identical).
+    // --sig + PDB + language hints last, on stderr — same ordering
+    // rationale as runPipeline (stdout stays pure C; MCP capture stays
+    // identical).
+    if (sigCorpus) {
+        printSigMatches(opt.sigPath, *sigCorpus, sigMatches, view.arch());
+    }
     if (!pdbHint.empty()) std::cerr << pdbHint << "\n";
     std::cerr << lang.hint << "\n";
     return failures == 0 ? 0 : 1;

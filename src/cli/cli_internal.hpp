@@ -22,6 +22,7 @@
 #include "dc/retypes.hpp"
 #include "dc/riscv.hpp"
 #include "dc/rust.hpp"
+#include "dc/sig.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -344,6 +345,11 @@ struct CliOptions {
     // extend the --type SIG vocabulary and whose struct/union types can
     // name parameter member accesses (see callgraph.cpp helpers).
     std::string retypesPath;
+    // --sig FILE: a FLIRT-style function-signature corpus (binary DCSG or
+    // "DCSG 1" text, dc/sig.hpp). Matched names fill synthesized
+    // sub_*/entry fallbacks only — symbol/DWARF/--load/--rename names
+    // always win. See heuristics.cpp / pipeline.cpp / imagepipe.cpp.
+    std::string sigPath;
     // --reproj FILE: build/refresh the .reproj project database for the
     // loaded image (import + auto-analysis; fingerprint-gated reopen).
     // --reproj-info FILE: standalone .reproj stats dump (no ELF needed).
@@ -422,6 +428,13 @@ struct PipelineContext {
     // reprojBuildCore / imagepipe for the `language:` hint, pclntab
     // function seeding, and Rust string recovery.
     LanguageInfo langInfo;
+
+    // --sig FILE results (heuristics.cpp): corpus + matches computed once
+    // in buildContext (skipped when --reproj handles --sig itself) and
+    // reported by runPipeline next to the language hint. Empty unless
+    // opt.sigPath was given and the corpus loaded.
+    std::optional<dc::SigCorpus> sigCorpus;
+    std::vector<dc::SigMatch> sigMatches;
 
     // Per-function build cache (the buildOne lambda in runPipeline): the
     // buildFunction -> recoverFrame pipeline output plus the per-function
@@ -511,6 +524,128 @@ bool retypeStructOverride(const dc::RetypesArchive& arch, dc::TypeId tid,
 bool parseSigOverride(const std::string& spec, SigOverride& out,
                       std::string& error, const RetypeVocab* vocab = nullptr,
                       std::vector<dc::TypeId>* paramTypes = nullptr);
+
+// ---------------------------------------------------------------------------
+// --sig FILE: FLIRT-style signature-corpus matching (heuristics.cpp).
+// loadSigCorpusFile wraps dc::loadSigFile (binary DCSG + text auto-detect)
+// with CLI error reporting. Matching runs once per pipeline context; the
+// `sig: FILE: N sigs (M for arch X)` summary and per-match
+// `sig: name @ 0xADDR score=0.NN` lines are printed LAST on stderr by the
+// pipeline entries (same ordering rule as the pdb/language hints) so
+// stdout — and the in-process MCP capture — stays byte-identical.
+// ---------------------------------------------------------------------------
+
+bool loadSigCorpusFile(const std::string& path, dc::SigCorpus& out,
+                       int& exitCode);
+// "sig: FILE: N sigs (M for arch X)" — the corpus-load summary line.
+std::string sigCorpusSummary(const std::string& path,
+                             const dc::SigCorpus& corpus, dc::ArchId arch);
+// One "sig: <corpus-name> @ 0x<addr> score=<0..1>" line per match.
+std::string formatSigMatchLine(const dc::SigCorpus& corpus,
+                               const dc::SigMatch& match);
+// Summary + match lines joined by '\n' (no trailing newline).
+std::string formatSigMatchReport(const std::string& path,
+                                 const dc::SigCorpus& corpus,
+                                 const std::vector<dc::SigMatch>& matches,
+                                 dc::ArchId arch);
+void printSigMatches(const std::string& path, const dc::SigCorpus& corpus,
+                     const std::vector<dc::SigMatch>& matches,
+                     dc::ArchId arch);
+// True for the synthesized fallback spellings ("entry", "sub_<hex>",
+// "sub_<dec>") — shared by applySigFunctionNames and the --reproj db
+// rename gate.
+bool isSigFallbackName(const std::string& name, dc::Addr addr);
+
+// Renames fallback-named functions ("sub_<hex>"/"sub_<dec>"/"entry") to
+// their best-scoring corpus name. `functions` is the pipeline's function
+// pointer list (symbol-table + discovered + fallback); `discovered` is
+// the mutable local storage backing stripped-binary entries and is
+// patched in place; `elf` (nullable — the --image path has none) also
+// receives renameSymbolAt so ELF symbol-table copies agree. Only the
+// first (highest-score) match per address applies, generated-namespace
+// names are skipped, and a name already carried by another candidate is
+// not reused. Returns the number of renames applied.
+size_t applySigFunctionNames(const dc::SigCorpus& corpus,
+                             const std::vector<dc::SigMatch>& matches,
+                             const std::vector<const dc::ElfSymbol*>& functions,
+                             std::vector<dc::ElfSymbol>& discovered,
+                             dc::ElfFile* elf);
+
+// ProgramView decorator exposing a CLI-local discovered-symbol list
+// through discoveredSymbols() — ImageProgramView's is always empty, so
+// --image stripped inputs need this for matchSignatures() to see their
+// discovery results. Every other query forwards to the inner view;
+// `discovered` must outlive the decorator.
+class SigCandidateView final : public dc::ProgramView {
+public:
+    SigCandidateView(const dc::ProgramView& inner,
+                     const std::vector<dc::ElfSymbol>& discovered)
+        : inner_(inner), discovered_(discovered) {}
+    std::optional<std::span<const uint8_t>> view(
+        dc::Addr addr, size_t length) const override {
+        return inner_.view(addr, length);
+    }
+    std::optional<uint32_t> readU32(dc::Addr addr) const override {
+        return inner_.readU32(addr);
+    }
+    std::optional<uint16_t> readU16(dc::Addr addr) const override {
+        return inner_.readU16(addr);
+    }
+    bool isExecutableAddress(dc::Addr addr) const override {
+        return inner_.isExecutableAddress(addr);
+    }
+    dc::Addr sectionEnd(dc::Addr addr) const override {
+        return inner_.sectionEnd(addr);
+    }
+    bool isReadOnlyData(dc::Addr addr, size_t length) const override {
+        return inner_.isReadOnlyData(addr, length);
+    }
+    dc::Addr entry() const override { return inner_.entry(); }
+    dc::ArchId arch() const override { return inner_.arch(); }
+    uint64_t fingerprint() const override { return inner_.fingerprint(); }
+    const std::vector<dc::ElfSymbol>& symbols() const override {
+        return inner_.symbols();
+    }
+    std::vector<const dc::ElfSymbol*> functions() const override {
+        return inner_.functions();
+    }
+    const dc::ElfSymbol* functionAt(dc::Addr addr) const override {
+        return inner_.functionAt(addr);
+    }
+    const std::vector<dc::ElfSymbol>& objects() const override {
+        return inner_.objects();
+    }
+    const dc::ElfSymbol* objectAt(dc::Addr addr) const override {
+        return inner_.objectAt(addr);
+    }
+    const std::vector<dc::ElfString>& strings() const override {
+        return inner_.strings();
+    }
+    const dc::ElfString* stringAt(dc::Addr addr) const override {
+        return inner_.stringAt(addr);
+    }
+    const std::vector<dc::ElfExternal>& externals() const override {
+        return inner_.externals();
+    }
+    const dc::ElfExternal* externAt(dc::Addr addr,
+                                    int32_t* addend = nullptr) const override {
+        return inner_.externAt(addr, addend);
+    }
+    const dc::ElfExternal* pltExternAt(dc::Addr addr) const override {
+        return inner_.pltExternAt(addr);
+    }
+    const std::vector<dc::ElfSymbol>& discoveredSymbols() const override {
+        return discovered_;
+    }
+    const std::vector<dc::ElfSection>& sections() const override {
+        return inner_.sections();
+    }
+
+private:
+    const dc::ProgramView& inner_;
+    const std::vector<dc::ElfSymbol>& discovered_;
+};
+
 // --image mode (imagepipe.cpp): standalone ProgramView pipeline for
 // non-ELF32 images. Bypasses PipelineContext entirely — ELF32-bound
 // features (DWARF, --load/--save, --emulate, --search, call-graph
@@ -520,7 +655,8 @@ int runImagePipeline(const CliOptions& opt,
 // .reproj build for an already-loaded BinaryImage + ProgramView pair
 // (reproj.cpp); shares runReprojBuild's fingerprint-gated core.
 int runReprojBuildImage(const CliOptions& opt, BinaryImage& img,
-                        const ProgramView& view);
+                        const ProgramView& view,
+                        const std::vector<ElfSymbol>* discovered = nullptr);
 int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                 const std::chrono::steady_clock::time_point started);
 int runCliParsed(CliOptions& opt, CliSessionCache* cache);

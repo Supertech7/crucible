@@ -494,14 +494,58 @@ int runReprojInfo(const std::string& path) {
     return printTableCounts(db);
 }
 
+// Applies --sig matches to a freshly analyzed database: only functions
+// whose strongest symbol name is still a synthesized fallback
+// (sub_*/entry) receive the corpus name, upserted at Sig priority so
+// User/Debug analyst names always win and even Auto (real symbol) names
+// are never touched — the fallback gate excludes them first.
+// functions.name is updated only when it is itself a fallback spelling,
+// keeping the row consistent with the symbol table.
+void applySigNamesToDb(dc::ReprojDb& db, const dc::SigCorpus& corpus,
+                       const std::vector<dc::SigMatch>& matches) {
+    std::unordered_set<std::string> used;
+    for (const dc::SigMatch& m : matches) {
+        if (m.sigIndex >= corpus.sigs.size()) continue;
+        const std::string& name = corpus.sigs[m.sigIndex].name;
+        if (name.empty() ||
+            isGeneratedSymbolName(name) ||
+            isGeneratedSymbolName(sanitizeName(name))) {
+            continue;
+        }
+        if (!used.insert(name).second) continue;  // same sig, second addr
+        auto syms = db.symbolsAt(m.addr);
+        if (!syms || syms->empty()) continue;
+        const dc::Symbol& top = syms->front();  // strongest priority first
+        if (!isSigFallbackName(top.name, m.addr)) continue;
+        dc::Symbol sym;
+        sym.addr = m.addr;
+        sym.name = name;
+        sym.kind = dc::SymbolKind::Function;
+        sym.size = top.size;
+        sym.priority = dc::SymbolPriority::Sig;
+        sym.src = top.src;
+        sym.ord = top.ord;
+        if (!db.upsertSymbol(sym)) continue;
+        auto fn = db.getFunction(m.addr);
+        if (fn && fn->has_value() &&
+            isSigFallbackName((*fn)->name, m.addr)) {
+            (*fn)->name = name;
+            (void)db.upsertFunction(**fn);
+        }
+    }
+}
+
 // Shared --reproj core: fingerprint gate -> import (skipped on match) ->
 // Analyzer pass (skipped when functions already exist). `img` must carry
 // its source bytes/format already (ELF path sets them from the file;
 // image path keeps the loader-retained ones). `view` is the
 // ProgramView the Analyzer lifts through — ElfFile for ELF inputs,
-// ImageProgramView for --image inputs.
+// ImageProgramView for --image inputs. `discovered` carries the
+// CLI-local discovery list for --image stripped inputs (the view's
+// discoveredSymbols() is empty there); nullptr elsewhere.
 int reprojBuildCore(const CliOptions& opt, const dc::BinaryImage& img,
-                    const dc::ProgramView& view, const std::string& path) {
+                    const dc::ProgramView& view, const std::string& path,
+                    const std::vector<ElfSymbol>* discovered) {
     const std::string sha = img.sha256();
     const uint64_t fp = img.fingerprint();
 
@@ -525,6 +569,36 @@ int reprojBuildCore(const CliOptions& opt, const dc::BinaryImage& img,
     // Rust string-slice recovery inside the Analyzer below.
     const LanguageInfo lang = detectLanguage(view);
     std::cout << "reproj: " << lang.hint << "\n";
+
+    // --sig FILE: match the corpus against the same candidate set the
+    // Analyzer sees (view functions + discovered symbols — via
+    // SigCandidateView for --image stripped inputs whose discovery list
+    // is CLI-local). The report prints on stderr at the end; names are
+    // applied ONLY when this invocation runs the analysis — an
+    // already-analyzed database may hold analyst renames, so it is left
+    // untouched (use --db-rename for explicit edits there).
+    dc::SigCorpus sigCorpus;
+    std::vector<dc::SigMatch> sigMatches;
+    const bool sigRequested = !opt.sigPath.empty();
+    if (sigRequested) {
+        int sigCode = 0;
+        if (!loadSigCorpusFile(opt.sigPath, sigCorpus, sigCode))
+            return sigCode;
+        std::unique_ptr<SigCandidateView> sigView;
+        const ProgramView* matchView = &view;
+        if (discovered && !discovered->empty()) {
+            sigView =
+                std::make_unique<SigCandidateView>(view, *discovered);
+            matchView = sigView.get();
+        }
+        auto matchRes = dc::matchSignatures(*matchView, sigCorpus);
+        if (!matchRes) {
+            std::cerr << "error: --sig " << opt.sigPath << ": "
+                      << matchRes.error << "\n";
+            return 1;
+        }
+        sigMatches = std::move(matchRes.value);
+    }
 
     bool skipImport = false;
     bool skipAnalysis = false;
@@ -640,8 +714,15 @@ int reprojBuildCore(const CliOptions& opt, const dc::BinaryImage& img,
         for (const std::string& e : rep->errors) {
             std::cerr << "  warning: analysis: " << e << "\n";
         }
+        // --sig names land only on a database this invocation just
+        // analyzed (see the sigRequested comment above).
+        if (sigRequested) applySigNamesToDb(db, sigCorpus, sigMatches);
     }
-    return printTableCounts(db);
+    const int rc = printTableCounts(db);
+    if (sigRequested) {
+        printSigMatches(opt.sigPath, sigCorpus, sigMatches, view.arch());
+    }
+    return rc;
 }
 
 int runReprojBuild(const CliOptions& opt, PipelineContext& ctx) {
@@ -660,11 +741,12 @@ int runReprojBuild(const CliOptions& opt, PipelineContext& ctx) {
     if (auto bytes = readFileBytes(opt.path)) {
         img.setSourceBytes(std::move(*bytes));
     }
-    return reprojBuildCore(opt, img, *elf, path);
+    return reprojBuildCore(opt, img, *elf, path, nullptr);
 }
 
 int runReprojBuildImage(const CliOptions& opt, dc::BinaryImage& img,
-                        const dc::ProgramView& view) {
+                        const dc::ProgramView& view,
+                        const std::vector<ElfSymbol>* discovered) {
     // Loaders already retain source bytes + a format tag (elf64/pe/macho/
     // ihex/srec/raw); top up best-effort for hand-built/older images so
     // --reproj-export still has something to overlay.
@@ -676,7 +758,7 @@ int runReprojBuildImage(const CliOptions& opt, dc::BinaryImage& img,
     if (img.sourceFormat().empty() && opt.rawBase) {
         img.setSourceFormat("raw");
     }
-    return reprojBuildCore(opt, img, view, opt.reprojPath);
+    return reprojBuildCore(opt, img, view, opt.reprojPath, discovered);
 }
 
 }  // namespace clidetail

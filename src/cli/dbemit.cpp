@@ -133,17 +133,37 @@ Result<void> applyDbRenames(ReprojDb& db, ElfFile& elf,
                             std::vector<ElfSymbol>& discovered) {
     auto syms = db.symbols();
     if (!syms) return Result<void>::failure(syms.error);
+    // Only analyst-edit rows apply: User-priority rows are explicit
+    // renames; Sig-priority rows are --sig corpus matches (both beat the
+    // image-imported Auto names, which are skipped entirely — they would
+    // only re-apply ELF names and could clobber a same-run --rename).
+    // Debug rows stay unapplied, matching prior behavior. symbols() is
+    // ordered (addr, priority, ord, id), so the first row seen per
+    // (addr, priority) is the effective one; a stronger priority always
+    // replaces a weaker pick and equal priority keeps the later row
+    // (same last-wins order the old per-row loop had).
+    struct RenamePick {
+        SymbolPriority priority;
+        std::string name;
+    };
+    std::unordered_map<Addr, RenamePick> best;
     for (const Symbol& s : *syms) {
-        // Only User-priority rows are analyst edits; image-imported
-        // symbols would only re-apply ELF names (and could clobber a
-        // same-run --rename, which db edits are allowed to override but
-        // imports are not).
-        if (s.priority != SymbolPriority::User) continue;
-        elf.renameSymbolAt(s.addr, s.name);
+        if (s.priority != SymbolPriority::User &&
+            s.priority != SymbolPriority::Sig) {
+            continue;
+        }
+        const auto it = best.find(s.addr);
+        if (it == best.end() ||
+            s.priority <= it->second.priority) {
+            best[s.addr] = {s.priority, s.name};
+        }
+    }
+    for (const auto& [addr, pick] : best) {
+        elf.renameSymbolAt(addr, pick.name);
         // The local `discovered` vector backs `functions` pointers for
         // stripped binaries (same patching --load performs).
         for (auto& sym : discovered) {
-            if (sym.value == s.addr) sym.name = s.name;
+            if (sym.value == addr) sym.name = pick.name;
         }
     }
     return Result<void>::success();
