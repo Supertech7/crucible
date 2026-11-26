@@ -6,6 +6,7 @@
 
 #include "dc/arch_backend.hpp"
 #include "dc/arm64.hpp"
+#include "dc/arm64_asm.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -85,6 +86,58 @@ bool hasSyscall(const LiftedInsn& l, uint32_t num) {
         if (s.kind == StmtKind::Syscall && s.syscallNum == num) return true;
     }
     return false;
+}
+
+// Assemble `text` at kPc via the backend; returns the word (0 on failure).
+uint32_t asmWord(const dc::IArchBackend& be, const char* text) {
+    auto r = be.assemble(text, kPc);
+    if (!r.ok || r.value.size() != 4) {
+        std::fprintf(stderr, "  assemble failed for '%s': %s\n", text,
+                     r.ok ? "bad byte count" : r.error.c_str());
+        ++failures;
+        return 0;
+    }
+    uint32_t w = 0;
+    for (int i = 0; i < 4; ++i)
+        w |= static_cast<uint32_t>(r.value[i]) << (8 * i);
+    return w;
+}
+
+// Assemble -> decode -> disassemble -> re-assemble must reproduce the word.
+void expectAsmRoundTrip(const dc::IArchBackend& be, const char* text) {
+    const uint32_t w1 = asmWord(be, text);
+    if (w1 == 0) return;
+    DecodedInsn d = decWord(be, w1);
+    if (d.bytes.empty()) {
+        std::fprintf(stderr, "  assembled word 0x%08x does not decode\n", w1);
+        return;
+    }
+    const std::string dis = be.formatDecoded(d);
+    const uint32_t w2 = asmWord(be, dis.c_str());
+    if (w1 != w2) {
+        std::fprintf(stderr, "  round-trip mismatch for '%s' -> '%s': "
+                     "0x%08x != 0x%08x\n", text, dis.c_str(), w1, w2);
+        ++failures;
+    }
+}
+
+void expectAsmWord(const dc::IArchBackend& be, const char* text,
+                   uint32_t want) {
+    const uint32_t got = asmWord(be, text);
+    if (got != want) {
+        std::fprintf(stderr, "  assemble '%s': got 0x%08x, want 0x%08x\n",
+                     text, got, want);
+        ++failures;
+    }
+}
+
+void expectAsmFail(const dc::IArchBackend& be, const char* text) {
+    auto r = be.assemble(text, kPc);
+    if (r.ok) {
+        std::fprintf(stderr, "  assemble '%s': expected failure, got ok\n",
+                     text);
+        ++failures;
+    }
 }
 
 }  // namespace
@@ -517,6 +570,252 @@ int main() {
         }
         CHECK(flagAssigns == 4);
     }
+
+    // ---- assembler -------------------------------------------------------------
+    CHECK(be.canAssemble());
+
+    // Known encodings (cross-checked).
+    expectAsmWord(be, "mov x0, #0", 0xD2800000u);
+    expectAsmWord(be, "ret", 0xD65F03C0u);
+    expectAsmWord(be, "nop", 0xD503201Fu);
+    expectAsmWord(be, "movz x0, #0x1234", 0xD2824680u);
+    expectAsmWord(be, "add x0, x1, x2", 0x8B020020u);
+    expectAsmWord(be, "ldr x0, [x1]", 0xF9400020u);
+    expectAsmWord(be, "str w0, [sp, #-4]!", 0xB81FCFE0u);
+    expectAsmWord(be, "b #8", 0x14000002u);
+    expectAsmWord(be, "bl #0x100", 0x94000040u);
+    expectAsmWord(be, "b.eq #4", 0x54000020u);
+    expectAsmWord(be, "cbz x0, #8", 0xB4000040u);
+    expectAsmWord(be, "tbz w0, #3, #8", 0x36180040u);
+    expectAsmWord(be, "adr x0, #8", 0x10000040u);
+    expectAsmWord(be, "svc #0", 0xD4000001u);
+    expectAsmWord(be, "stp x29, x30, [sp, #-16]!", 0xA9BF7BFDu);
+    expectAsmWord(be, "ldp x0, x1, [sp], #16", 0xA8C107E0u);
+    expectAsmWord(be, "fmov s0, w1", 0x1E270020u);
+    expectAsmWord(be, "fadd s0, s1, s2", 0x1E222820u);
+    expectAsmWord(be, "fcmp s1, s2", 0x1E222020u);
+    expectAsmWord(be, "smull x0, w0, w1", 0x9B217C00u);
+    expectAsmWord(be, "crc32b w0, w1, w2", 0x1AC24020u);
+
+    // Assemble -> decode -> disasm -> re-assemble round-trips.
+    static const char* const kAsmCases[] = {
+        "mov x0, #0",
+        "mov x1, #0x1234",
+        "mov x2, #-1",
+        "movz x3, #0xabcd, lsl #16",
+        "movk x4, #0x55",
+        "mov x5, x6",
+        "mov w7, w8, lsl #5",
+        "mvn x9, x10",
+        "neg x11, x12",
+        "add x0, x1, x2",
+        "add x0, x1, x2, lsl #3",
+        "add x0, x1, w2, uxtw #2",
+        "adds w3, w4, #42",
+        "sub sp, sp, #16",
+        "cmp x0, #7",
+        "cmn w1, w2",
+        "and x0, x1, x2",
+        "and x0, x1, #0xff",
+        "orr x0, x1, #0xff00",
+        "eor w0, w1, w2, lsr #4",
+        "tst x0, x1",
+        "bic x0, x1, x2",
+        "lsl x0, x1, #5",
+        "lsr x0, x1, #5",
+        "asr x0, x1, #5",
+        "lsl x0, x1, x2",
+        "lsr w0, w1, w2",
+        "asr x0, x1, x2",
+        "ror x0, x1, #13",
+        "ror x0, x1, x2",
+        "extr x0, x1, x2, #7",
+        "ubfx x0, x1, #4, #8",
+        "sbfx x0, x1, #4, #8",
+        "bfi x0, x1, #4, #8",
+        "ubfm x0, x1, #4, #20",
+        "sbfm x0, x1, #4, #20",
+        "bfm x0, x1, #4, #20",
+        "sxtb x0, x1",
+        "sxth x0, x1",
+        "sxtw x0, x1",
+        "csel x0, x1, x2, eq",
+        "csinc x0, x1, x2, ne",
+        "csinv x0, x1, x2, hs",
+        "csneg x0, x1, x2, lo",
+        "ccmp x0, x1, #5, eq",
+        "ccmn w0, #3, #10, ne",
+        "adc x0, x1, x2",
+        "sbc x0, x1, x2",
+        "adcs x0, x1, x2",
+        "sbcs x0, x1, x2",
+        "udiv x0, x1, x2",
+        "sdiv x0, x1, x2",
+        "rbit x0, x1",
+        "rev x0, x1",
+        "rev16 w0, w1",
+        "rev32 x0, x1",
+        "clz x0, x1",
+        "cls x0, x1",
+        "mul x0, x1, x2",
+        "madd x0, x1, x2, x3",
+        "msub x0, x1, x2, x3",
+        "mneg x0, x1, x2",
+        "smull x0, w1, w2",
+        "umull x0, w1, w2",
+        "smaddl x0, w1, w2, x3",
+        "umsubl x0, w1, w2, x3",
+        "smnegl x0, w1, w2",
+        "crc32b w0, w1, w2",
+        "crc32h w0, w1, w2",
+        "crc32w w0, w1, w2",
+        "crc32x w0, w1, x2",
+        "crc32cb w0, w1, w2",
+        "crc32cx w0, w1, x2",
+        "b #0x40",
+        "bl #0x40",
+        "b.eq #0x40",
+        "b.ne #0x40",
+        "cbz x0, #0x40",
+        "cbnz w0, #0x40",
+        "tbz x0, #5, #0x40",
+        "tbnz w0, #5, #0x40",
+        "br x30",
+        "blr x30",
+        "ret",
+        "ret x0",
+        "adr x0, #0x20",
+        "adrp x0, #0x1000",
+        "ldr x0, #0x20",
+        "ldr w0, [x1]",
+        "ldr x0, [x1, #8]",
+        "ldr x0, [x1, #-8]",
+        "str x0, [x1, #8]",
+        "ldur x0, [x1, #-8]",
+        "stur x0, [x1, #-8]",
+        "ldrb w0, [x1]",
+        "ldrh w0, [x1]",
+        "strb w0, [x1, #3]",
+        "strh w0, [x1, #2]",
+        "ldrsb x0, [x1]",
+        "ldrsb w0, [x1]",
+        "ldrsh x0, [x1]",
+        "ldrsw x0, [x1]",
+        "ldr x0, [x1], #8",
+        "ldr x0, [x1, #8]!",
+        "ldr x0, [x1, x2]",
+        "ldr x0, [x1, w2, uxtw]",
+        "ldr x0, [x1, x2, lsl #3]",
+        "ldp x0, x1, [sp, #-16]!",
+        "ldp x0, x1, [sp], #16",
+        "stp x0, x1, [sp]",
+        "ldnp w0, w1, [x2]",
+        "stnp x0, x1, [x2, #16]",
+        "ldpsw x0, x1, [x2]",
+        "ldr s0, [x1]",
+        "ldr d0, [x1, #8]",
+        "str s0, [x1]",
+        "str d0, [x1]",
+        "ldur s0, [x1, #-4]",
+        "ldr s0, [x1], #4",
+        "fmov s0, s1",
+        "fmov d0, d1",
+        "fmov s0, w1",
+        "fmov d0, x1",
+        "fmov w0, s1",
+        "fmov x0, d1",
+        "fmov s0, #0x3f800000",
+        "fneg s0, s1",
+        "fabs d0, d1",
+        "fsqrt s0, s1",
+        "fcvt s0, d1",
+        "fcvt d0, s1",
+        "fadd s0, s1, s2",
+        "fsub d0, d1, d2",
+        "fmul s0, s1, s2",
+        "fdiv d0, d1, d2",
+        "fmax s0, s1, s2",
+        "fmin d0, d1, d2",
+        "fcmp s0, s1",
+        "fcmp d0, #0.0",
+        "fcmpe s0, s1",
+        "fccmp s0, s1, #4, eq",
+        "fccmpe d0, d1, #4, ne",
+        "fcsel s0, s1, s2, eq",
+        "scvtf s0, w1",
+        "scvtf d0, x1",
+        "ucvtf s0, w1",
+        "fcvtzs w0, s1",
+        "fcvtzu x0, d1",
+        "fcvtns w0, s1",
+        "fcvtms x0, d1",
+        "fcvtps w0, s1",
+        "fcvtpu x0, d1",
+        "fcvtas w0, s1",
+        "fcvtau x0, d1",
+        "nop",
+        "yield",
+        "wfe",
+        "sev",
+        "dsb sy",
+        "dmb sy",
+        "isb",
+        "clrex",
+        "msr daifset, #2",
+        "msr daifclr, #2",
+        "eret",
+        "drps",
+        "svc #0",
+        "hvc #1",
+        "smc #2",
+        "brk #3",
+        "hlt #4",
+        "dcps1",
+        "dcps2",
+        "dcps3",
+        "mrs x0, s3_0_c4_c2_0",
+        "msr s3_3_c4_c2_0, x0",
+    };
+    for (const char* t : kAsmCases) expectAsmRoundTrip(be, t);
+
+    // Multi-line block assembly.
+    {
+        auto r = dc::arm64::assembleBlockArm64(
+            "mov x0, #1\nadd x0, x0, #1 // bump", kPc);
+        CHECK(r.ok);
+        if (r.ok) {
+            CHECK(r.value.size() == 8);
+            if (r.value.size() == 8) {
+                const uint32_t w0 = static_cast<uint32_t>(r.value[0]) |
+                    (static_cast<uint32_t>(r.value[1]) << 8) |
+                    (static_cast<uint32_t>(r.value[2]) << 16) |
+                    (static_cast<uint32_t>(r.value[3]) << 24);
+                const uint32_t w1 = static_cast<uint32_t>(r.value[4]) |
+                    (static_cast<uint32_t>(r.value[5]) << 8) |
+                    (static_cast<uint32_t>(r.value[6]) << 16) |
+                    (static_cast<uint32_t>(r.value[7]) << 24);
+                CHECK(w0 == 0xD2800020u);   // mov x0, #1
+                CHECK(w1 == 0x91000400u);   // add x0, x0, #1
+            }
+        }
+    }
+    {
+        // Block errors report the line number.
+        auto r = dc::arm64::assembleBlockArm64("nop\nbogus insn", kPc);
+        CHECK(!r.ok);
+        if (!r.ok)
+            CHECK(r.error.find("line 2") != std::string::npos);
+    }
+
+    // Bad input must fail cleanly.
+    expectAsmFail(be, "bogus");
+    expectAsmFail(be, "add x0, x1");
+    expectAsmFail(be, "add x0, x1, x2, x3, x4");
+    expectAsmFail(be, "mov x0, #0x123456789abcdef0");  // not a bitmask/lane
+    expectAsmFail(be, "ldr x0, [x1, #0x100000]");       // out of range
+    expectAsmFail(be, "b #0x10000000");                // out of range
+    expectAsmFail(be, "fmov q0, q1");                  // quad rejected
+    expectAsmFail(be, "");
 
     // ---- backendFor() self-registration --------------------------------------
     CHECK(dc::backendFor(dc::ArchId::AARCH64) == &be);

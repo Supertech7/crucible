@@ -1,0 +1,2025 @@
+#pragma once
+
+// In-place AArch64 (A64) assembler for the dc_arm backend.
+//
+// API mirrors the RV64 assembler (dc/rv64_asm.hpp): assembleInsnArm64
+// encodes ONE instruction line, assembleBlockArm64 lays out a multi-line
+// block consecutively from `pc`. Arm64Backend::assemble/canAssemble
+// delegate here.
+//
+// Operand conventions match the disassembler's output (arm64_decode.cpp)
+// so assemble -> decode -> formatInsn round-trips:
+//   * Branches (b/bl/b.cond/cbz/cbnz/tbz/tbnz) and PC-relative loads
+//     (ldr literal) take an ABSOLUTE TARGET ADDRESS; `#imm` is also
+//     accepted and treated as a byte offset from `pc`.
+//   * adr/adrp take an absolute target address (adrp requires the
+//     pc-page-relative delta to be a multiple of 4096).
+//   * Memory operands: [xn], [xn, #imm], [xn, #imm]!, [xn], #imm,
+//     [xn, xm{, ext #amt}] for scalar; the same bracket forms for pairs.
+//     Literal loads take a bare address operand instead of brackets.
+//   * '#' prefixed immediates are accepted everywhere an immediate is
+//     expected (with or without the '#'). NOTE: unlike the RISC-V
+//     assembler, '#' is NOT a comment character here — A64 uses it for
+//     immediates. ';' separates block lines and '//' starts a comment.
+//
+// Coverage = the encodings arm64_decode.cpp accepts for the integer +
+// branch + load/store + scalar-FP move subset. Anything else fails with
+// a clean Result::error; every emitted word is decodable.
+
+#include "dc/arch_backend.hpp"
+#include "dc/arm64.hpp"
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace dc {
+namespace arm64 {
+
+// Assembles ONE A64 instruction. `pc` is the address the instruction
+// will occupy (required for PC-relative operands). Returns the 4 emitted
+// bytes little-endian. `text` must be a single line.
+Result<std::vector<uint8_t>> assembleInsnArm64(std::string_view text,
+                                                Addr pc);
+
+// Assembles a multi-line block: lines separated by '\n' or ';', '//' and
+// blank content skipped. Instructions are laid out consecutively from
+// `pc` (each emitted insn advances pc by 4, so pc-relative operands in
+// later lines resolve correctly). Errors report "line N".
+Result<std::vector<uint8_t>> assembleBlockArm64(std::string_view text,
+                                                 Addr pc);
+
+namespace asm_detail {
+
+// ---------------------------------------------------------------------------
+// Small parsing helpers
+// ---------------------------------------------------------------------------
+
+inline std::string_view trim(std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' ||
+                          s.front() == '\r' || s.front() == '\n'))
+        s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' ||
+                          s.back() == '\r' || s.back() == '\n'))
+        s.remove_suffix(1);
+    return s;
+}
+
+inline std::string lower(std::string_view s) {
+    std::string r(s);
+    for (char& c : r)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return r;
+}
+
+inline Result<std::vector<uint8_t>> asmFail(const std::string& m) {
+    return Result<std::vector<uint8_t>>::failure("arm64 asm: " + m);
+}
+inline Result<std::vector<uint8_t>> asmFailAt(const std::string& m, int line) {
+    return Result<std::vector<uint8_t>>::failure(
+        "arm64 asm line " + std::to_string(line) + ": " + m);
+}
+
+// True if the last non-space character before position `pos` is `c`.
+inline bool prevNonSpaceIs(std::string_view s, size_t pos, char c) {
+    while (pos > 0) {
+        --pos;
+        if (s[pos] == ' ' || s[pos] == '\t') continue;
+        return s[pos] == c;
+    }
+    return false;
+}
+
+// Split operand text on commas, ignoring commas inside [ ] and the
+// post-index comma that follows a closing ']' (e.g. "[x0], #8").
+inline std::vector<std::string> splitOps(std::string_view s) {
+    std::vector<std::string> out;
+    int depth = 0;
+    size_t start = 0;
+    for (size_t i = 0; i <= s.size(); ++i) {
+        if (i == s.size() || (s[i] == ',' && depth == 0 &&
+                              !prevNonSpaceIs(s, i, ']'))) {
+            out.push_back(std::string(trim(s.substr(start, i - start))));
+            start = i + 1;
+        } else if (s[i] == '[') {
+            ++depth;
+        } else if (s[i] == ']') {
+            --depth;
+        }
+    }
+    return out;
+}
+
+// Integer immediate: optional leading '#', sign, 0x-hex or decimal.
+// Full 64-bit range accepted (wraps into int64_t).
+inline bool parseImm(std::string_view s0, int64_t& out) {
+    std::string_view s = trim(s0);
+    if (!s.empty() && s.front() == '#') s.remove_prefix(1);
+    s = trim(s);
+    if (s.empty()) return false;
+    bool neg = false;
+    if (s.front() == '-') { neg = true; s.remove_prefix(1); }
+    else if (s.front() == '+') { s.remove_prefix(1); }
+    if (s.empty()) return false;
+    int base = 10;
+    if (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        base = 16;
+        s.remove_prefix(2);
+    }
+    if (s.empty()) return false;
+    uint64_t v = 0;
+    for (char c : s) {
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (base == 16 && c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (base == 16 && c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else return false;
+        if (d >= base) return false;
+        if (v > (UINT64_MAX - static_cast<uint64_t>(d)) /
+                    static_cast<uint64_t>(base))
+            return false;
+        v = v * static_cast<uint64_t>(base) + static_cast<uint64_t>(d);
+    }
+    if (neg) v = 0 - v;
+    out = static_cast<int64_t>(v);
+    return true;
+}
+
+// Shift/extend spec operand: "name" or "name #amt" (space separated, as
+// printed by the disassembler). Returns name lowercased; amt = 0 if the
+// amount is absent.
+inline bool parseSpec(const std::string& s0, std::string& name,
+                      int64_t& amt) {
+    std::string t = std::string(trim(s0));
+    const size_t p = t.find_last_of(" \t");
+    if (p == std::string::npos) {
+        name = lower(t);
+        amt = 0;
+        return !name.empty();
+    }
+    name = lower(trim(t.substr(0, p)));
+    return !name.empty() && parseImm(t.substr(p + 1), amt);
+}
+
+// Register token. k: 'w' (32-bit int), 'x' (64-bit int), 's'/'d'/'q' (FP
+// scalar), 'p' (sp), 'z' (xzr), 'y' (wzr). n is the architectural field
+// 0..31 (31 for sp/zr).
+struct Reg {
+    int n = -1;
+    char k = 0;
+};
+
+inline bool parseReg(std::string_view s0, Reg& r) {
+    std::string_view s = trim(s0);
+    if (s == "sp") { r.n = 31; r.k = 'p'; return true; }
+    if (s.size() < 2) return false;
+    char c = s[0];
+    std::string_view rest = s.substr(1);
+    if (c == 's' || c == 'd' || c == 'q') {
+        int64_t v;
+        if (!parseImm(rest, v) || v < 0 || v > 31) return false;
+        r.n = static_cast<int>(v);
+        r.k = c;
+        return true;
+    }
+    if (c == 'w' || c == 'x') {
+        if (c == 'x' && rest == "sp") { r.n = 31; r.k = 'p'; return true; }
+        if (rest == "zr") { r.n = 31; r.k = (c == 'x') ? 'z' : 'y'; return true; }
+        int64_t v;
+        if (!parseImm(rest, v) || v < 0 || v > 30) return false;
+        r.n = static_cast<int>(v);
+        r.k = c;
+        return true;
+    }
+    return false;
+}
+
+// Data-processing register operand (field 31 = xzr/wzr). `ctx64` may pin
+// the expected width (-1 = infer from the token).
+inline bool dpReg(std::string_view s, int ctx64, bool& is64, uint32_t& field,
+                  std::string& err) {
+    Reg r;
+    if (!parseReg(s, r)) {
+        err = "bad register '" + std::string(s) + "'";
+        return false;
+    }
+    switch (r.k) {
+        case 'w': is64 = false; break;
+        case 'x': is64 = true; break;
+        case 'z': is64 = true; break;
+        case 'y': is64 = false; break;
+        case 'p':
+            err = "sp is not valid in a data-processing operand";
+            return false;
+        default:
+            err = "expected a general-purpose register, got '" +
+                  std::string(s) + "'";
+            return false;
+    }
+    if (ctx64 >= 0 && static_cast<int>(is64) != ctx64) {
+        err = std::string("register width mismatch for '") + std::string(s) +
+              "'";
+        return false;
+    }
+    field = static_cast<uint32_t>(r.n);
+    return true;
+}
+
+// Register operand for add/sub-immediate: field 31 = sp (64-bit) / wzr
+// (32-bit). Accepts x/w/sp/xzr/wzr.
+inline bool immReg(std::string_view s, bool& is64, uint32_t& field,
+                   std::string& err) {
+    Reg r;
+    if (!parseReg(s, r)) {
+        err = "bad register '" + std::string(s) + "'";
+        return false;
+    }
+    switch (r.k) {
+        case 'w': is64 = false; break;
+        case 'x': is64 = true; break;
+        case 'z': is64 = true; break;
+        case 'y': is64 = false; break;
+        case 'p': is64 = true; break;
+        default:
+            err = "expected a general-purpose register, got '" +
+                  std::string(s) + "'";
+            return false;
+    }
+    field = static_cast<uint32_t>(r.n);
+    return true;
+}
+
+// Base register for memory operands: always 64-bit, field 31 = sp.
+inline bool baseReg(std::string_view s, uint32_t& field, std::string& err) {
+    Reg r;
+    if (!parseReg(s, r) || (r.k != 'x' && r.k != 'p')) {
+        err = "bad base register '" + std::string(s) + "'";
+        return false;
+    }
+    field = static_cast<uint32_t>(r.n);
+    return true;
+}
+
+// FP scalar register sN/dN -> field n; isD selects s vs d.
+inline bool fpReg(std::string_view s, bool& isD, uint32_t& field,
+                  std::string& err) {
+    Reg r;
+    if (!parseReg(s, r) || (r.k != 's' && r.k != 'd')) {
+        err = "expected an s/d register, got '" + std::string(s) + "'";
+        return false;
+    }
+    isD = (r.k == 'd');
+    field = static_cast<uint32_t>(r.n);
+    return true;
+}
+
+// Parse a PC-relative target operand: '#imm' = byte offset, otherwise an
+// absolute address. Returns the signed byte offset from pc.
+inline bool pcRelOff(std::string_view s, Addr pc, int64_t& off,
+                     std::string& err) {
+    std::string_view t = trim(s);
+    if (!t.empty() && t.front() == '#') {
+        int64_t v;
+        if (!parseImm(t, v)) {
+            err = "bad pc-relative offset '" + std::string(s) + "'";
+            return false;
+        }
+        off = v;
+        return true;
+    }
+    int64_t v;
+    if (!parseImm(t, v)) {
+        err = "bad branch target '" + std::string(s) + "'";
+        return false;
+    }
+    off = v - static_cast<int64_t>(pc);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Encoding helpers
+// ---------------------------------------------------------------------------
+
+inline void emit32(std::vector<uint8_t>& out, uint32_t w) {
+    out.push_back(static_cast<uint8_t>(w));
+    out.push_back(static_cast<uint8_t>(w >> 8));
+    out.push_back(static_cast<uint8_t>(w >> 16));
+    out.push_back(static_cast<uint8_t>(w >> 24));
+}
+inline bool inRange(int64_t v, int64_t lo, int64_t hi) {
+    return v >= lo && v <= hi;
+}
+inline Result<std::vector<uint8_t>> one(uint32_t w) {
+    std::vector<uint8_t> out;
+    emit32(out, w);
+    return Result<std::vector<uint8_t>>::success(std::move(out));
+}
+
+// DecodeBitMasks (same algorithm as arm64_decode.cpp) — duplicated here so
+// the assembler can invert logical immediates.
+inline bool decodeBitMasksL(bool is64, uint32_t immN, uint32_t imms,
+                            uint32_t immr, uint64_t& mask) {
+    if (!is64 && immN != 0) return false;
+    const uint32_t f = (immN << 6) | (~imms & 0x3f);
+    int len = -1;
+    for (int i = 6; i >= 0; --i)
+        if (f & (1u << i)) { len = i; break; }
+    if (len < 1) return false;
+    const uint32_t levels = (1u << len) - 1;
+    const uint32_t S = imms & levels;
+    const uint32_t R = immr & levels;
+    const uint32_t esize = 1u << len;
+    if (S + 1 == esize) return false;
+    const uint32_t rot = R % esize;
+    uint64_t welem = (uint64_t{1} << (S + 1)) - 1;
+    const uint64_t emask = esize == 64 ? ~uint64_t{0} : ((uint64_t{1} << esize) - 1);
+    welem &= emask;
+    uint64_t telem;
+    if (rot == 0) telem = welem;
+    else telem = ((welem >> rot) | (welem << (esize - rot))) & emask;
+    mask = 0;
+    for (uint32_t pos = 0; pos < (is64 ? 64u : 32u); pos += esize)
+        mask |= telem << pos;
+    if (!is64) mask &= 0xffffffffull;
+    return true;
+}
+
+// Inverse of decodeBitMasksL: find (immN, immr, imms) producing `mask`.
+inline bool encodeBitMask(uint64_t mask, bool is64, uint32_t& immN,
+                          uint32_t& immr, uint32_t& imms) {
+    const uint32_t nMax = is64 ? 2u : 1u;
+    for (uint32_t n = 0; n < nMax; ++n)
+        for (uint32_t s = 0; s < 64; ++s)
+            for (uint32_t r = 0; r < 64; ++r) {
+                uint64_t m = 0;
+                if (decodeBitMasksL(is64, n, s, r, m) && m == mask) {
+                    immN = n; immr = r; imms = s;
+                    return true;
+                }
+            }
+    return false;
+}
+
+inline const char* const kCondNames[16] = {
+    "eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc",
+    "hi", "ls", "ge", "lt", "gt", "le", "al", "nv",
+};
+inline int condOf(std::string_view s) {
+    for (int i = 0; i < 16; ++i)
+        if (s == kCondNames[i]) return i;
+    return -1;
+}
+inline const char* const kShiftNames[4] = {"lsl", "lsr", "asr", "ror"};
+inline int shiftOf(std::string_view s) {
+    for (int i = 0; i < 4; ++i)
+        if (s == kShiftNames[i]) return i;
+    return -1;
+}
+inline const char* const kExtNames[8] = {
+    "uxtb", "uxth", "uxtw", "uxtx", "sxtb", "sxth", "sxtw", "sxtx",
+};
+inline int extOf(std::string_view s) {
+    for (int i = 0; i < 8; ++i)
+        if (s == kExtNames[i]) return i;
+    if (s == "lsl") return 3;   // lsl == uxtx in extend contexts
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Memory operand parsing
+// ---------------------------------------------------------------------------
+
+struct MemOp {
+    uint32_t rn = 0;        // base register field
+    bool post = false;      // [xn], #imm
+    bool pre = false;       // [xn, #imm]!
+    bool hasImm = false;    // immediate present
+    int64_t imm = 0;
+    bool regOff = false;    // [xn, xm, ext]
+    uint32_t rm = 0;
+    int ext = -1;           // extend type, -1 = default
+    int extAmt = 0;
+    bool idx64 = false;     // index register is X (uxtx/sxtx)
+};
+
+// Parses "[ ... ]" plus optional trailing ", #imm" (post-index) or "!".
+inline bool parseMem(std::string_view s0, MemOp& m, std::string& err) {
+    std::string_view s = trim(s0);
+    if (s.empty() || s.front() != '[') {
+        err = "expected '[' memory operand, got '" + std::string(s0) + "'";
+        return false;
+    }
+    size_t close = s.find(']');
+    if (close == std::string_view::npos) {
+        err = "unterminated '[' in memory operand";
+        return false;
+    }
+    std::string_view inside = trim(s.substr(1, close - 1));
+    std::string_view tail = trim(s.substr(close + 1));
+    if (tail == "!") {
+        m.pre = true;
+    } else if (!tail.empty()) {
+        if (tail.front() == ',') {
+            int64_t v;
+            if (!parseImm(tail.substr(1), v)) {
+                err = "bad post-index immediate '" + std::string(tail) + "'";
+                return false;
+            }
+            m.post = true;
+            m.imm = v;
+            m.hasImm = true;
+        } else {
+            err = "unexpected text after ']' in '" + std::string(s0) + "'";
+            return false;
+        }
+    }
+    auto parts = splitOps(inside);
+    if (parts.empty() || parts[0].empty()) {
+        err = "empty memory operand";
+        return false;
+    }
+    if (!baseReg(parts[0], m.rn, err)) return false;
+    if (parts.size() == 1) return true;
+    if (parts.size() == 2) {
+        if (parts[1].front() == '#') {
+            int64_t v;
+            if (!parseImm(parts[1], v)) {
+                err = "bad memory immediate '" + parts[1] + "'";
+                return false;
+            }
+            m.imm = v;
+            m.hasImm = true;
+            return true;
+        }
+        // Bare index register -> register offset, default extend by width.
+        Reg r;
+        if (!parseReg(parts[1], r) || (r.k != 'w' && r.k != 'x')) {
+            err = "bad index register '" + parts[1] + "'";
+            return false;
+        }
+        m.regOff = true;
+        m.rm = static_cast<uint32_t>(r.n);
+        m.idx64 = (r.k == 'x');
+        m.ext = m.idx64 ? 3 : 2;    // uxtx / uxtw
+        return true;
+    }
+    if (parts.size() == 3) {
+        Reg r;
+        if (!parseReg(parts[1], r) || (r.k != 'w' && r.k != 'x')) {
+            err = "bad index register '" + parts[1] + "'";
+            return false;
+        }
+        m.regOff = true;
+        m.rm = static_cast<uint32_t>(r.n);
+        std::string ename;
+        int64_t eamt = 0;
+        if (!parseSpec(parts[2], ename, eamt)) {
+            err = "bad extend '" + parts[2] + "'";
+            return false;
+        }
+        int e = extOf(ename);
+        if (e < 0) {
+            err = "bad extend '" + parts[2] + "'";
+            return false;
+        }
+        m.ext = e;
+        m.idx64 = (e == 3 || e == 7);
+        if (eamt < 0 || eamt > 4) {
+            err = "bad extend amount '" + parts[2] + "'";
+            return false;
+        }
+        m.extAmt = static_cast<int>(eamt);
+        return true;
+    }
+    err = "too many memory operands in '" + std::string(s0) + "'";
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Scalar load/store spec + encoder
+// ---------------------------------------------------------------------------
+
+// mode: 0 = unsigned scaled imm (ldr/str family), 1 = unscaled imm9
+// (ldur/stur family), 2 = unprivileged (ldtr/sttr family).
+struct LdStSpec {
+    bool isLoad;
+    int size;        // 0=B 1=H 2=W 3=X (log2 access bytes for FP too)
+    int opc;         // encoding bits[23:22]
+    bool prfm;
+    int mode;
+};
+
+inline bool ldstSpec(const std::string& mn, bool dest64, LdStSpec& sp) {
+    auto set = [&](bool l, int sz, int opc, int md, bool pf = false) {
+        sp.isLoad = l; sp.size = sz; sp.opc = opc; sp.mode = md; sp.prfm = pf;
+        return true;
+    };
+    const int U = 0, S = 1, P = 2;
+    if (mn == "str")  return set(false, dest64 ? 3 : 2, 0, U);
+    if (mn == "stur") return set(false, dest64 ? 3 : 2, 0, S);
+    if (mn == "sttr") return set(false, dest64 ? 3 : 2, 0, P);
+    if (mn == "ldr")  return set(true,  dest64 ? 3 : 2, 1, U);
+    if (mn == "ldur") return set(true,  dest64 ? 3 : 2, 1, S);
+    if (mn == "ldtr") return set(true,  dest64 ? 3 : 2, 1, P);
+    if (mn == "strb")  return set(false, 0, 0, U);
+    if (mn == "sturb") return set(false, 0, 0, S);
+    if (mn == "sttrb") return set(false, 0, 0, P);
+    if (mn == "strh")  return set(false, 1, 0, U);
+    if (mn == "sturh") return set(false, 1, 0, S);
+    if (mn == "sttrh") return set(false, 1, 0, P);
+    if (mn == "ldrb")  return set(true, 0, 1, U);
+    if (mn == "ldurb") return set(true, 0, 1, S);
+    if (mn == "ldtrb") return set(true, 0, 1, P);
+    if (mn == "ldrh")  return set(true, 1, 1, U);
+    if (mn == "ldurh") return set(true, 1, 1, S);
+    if (mn == "ldtrh") return set(true, 1, 1, P);
+    if (mn == "ldrsb") {
+        int md = (mn == "ldursb") ? S : (mn == "ldtrsb") ? P : U;
+        return set(true, 0, dest64 ? 2 : 3, md);
+    }
+    if (mn == "ldrsh") {
+        int md = (mn == "ldursh") ? S : (mn == "ldtrsh") ? P : U;
+        return set(true, 1, dest64 ? 2 : 3, md);
+    }
+    if (mn == "ldrsw" || mn == "ldursw" || mn == "ldtrsw") {
+        if (!dest64) return false;
+        int md = (mn == "ldursw") ? S : (mn == "ldtrsw") ? P : U;
+        return set(true, 2, 2, md);
+    }
+    if (mn == "prfm")  return set(true, 3, 2, U, true);
+    if (mn == "prfum") return set(true, 3, 2, S, true);
+    return false;
+}
+
+// FP scalar load/store spec: size 2=S 3=D, opc 0=str 1=ldr.
+inline void fpLdstSpec(bool isLoad, bool isD, LdStSpec& sp, int mode) {
+    sp.isLoad = isLoad;
+    sp.size = isD ? 3 : 2;
+    sp.opc = isLoad ? 1 : 0;
+    sp.prfm = false;
+    sp.mode = mode;
+}
+
+// Emit scalar load/store.
+//   mem == nullptr  -> PC-relative literal (litOff = byte offset)
+//   mem->regOff     -> register-offset addressing
+//   mem->post/pre   -> post/pre-index writeback
+//   otherwise       -> unsigned scaled imm (mode U) or unscaled/unpriv
+//                      imm9 depending on `forceMode` (spec.mode).
+inline Result<std::vector<uint8_t>> emitScalarLdSt(
+    const LdStSpec& sp, const MemOp* mem, uint32_t rt, int64_t litOff,
+    bool isFp, uint32_t ftype) {
+    const uint32_t size = static_cast<uint32_t>(sp.size);
+    const uint32_t opc = static_cast<uint32_t>(sp.opc);
+    const uint32_t base = isFp ? 0x3c000000u : 0x38000000u;
+    const uint32_t uimmBase = isFp ? 0x3d000000u : 0x39000000u;
+    uint32_t w;
+
+    if (mem == nullptr) {
+        // Literal load.
+        uint32_t loc;
+        if (isFp) loc = (ftype == 1) ? 1u : 0u;
+        else if (sp.prfm) loc = 3u;
+        else if (!sp.isLoad) return asmFail("store has no literal form");
+        else if (sp.opc == 2 && sp.size == 2) loc = 2u;   // ldrsw
+        else loc = (sp.size == 3) ? 1u : 0u;
+        if ((litOff & 3) != 0 ||
+            !inRange(litOff >> 2, -(1 << 18), (1 << 18) - 1))
+            return asmFail("literal offset out of range (4-aligned, +/-1MB)");
+        w = (loc << 30) | (isFp ? 0x1c000000u : 0x18000000u) |
+            (((static_cast<uint32_t>(litOff >> 2)) & 0x7ffffu) << 5) | rt;
+        return one(w);
+    }
+
+    if (mem->regOff) {
+        if (isFp) {
+            // FP register offset: only options 2,3,6,7 (uxtw/uxtx/sxtw/sxtx).
+            if (!(mem->ext == 2 || mem->ext == 3 || mem->ext == 6 ||
+                  mem->ext == 7))
+                return asmFail("bad FP register-offset extend");
+            if (mem->extAmt > static_cast<int>(ftype))
+                return asmFail("FP register-offset shift too large");
+            const uint32_t S = (mem->extAmt != 0) ? 1u : 0u;
+            // For FP the shift amount is encoded via the S bit + the
+            // option field carries the extend; amount = log2(size) when
+            // S=1? Decoder: extAmt = S ? log2bytes : 0 — so the printed
+            // shift is always the access size. Only S=1 with matching
+            // amount is encodable; require extAmt == ftype when S.
+            if (S && mem->extAmt != static_cast<int>(ftype))
+                return asmFail("FP register-offset shift must equal "
+                               "log2(access size)");
+            w = (size << 30) | 0x3c000000u | (opc << 22) | (1u << 21) |
+                (mem->rm << 16) | (static_cast<uint32_t>(mem->ext) << 13) |
+                (S << 12) | (0x2u << 10) | (mem->rn << 5) | rt;
+            return one(w);
+        }
+        int opt = mem->ext;
+        if (opt < 0) opt = mem->idx64 ? 3 : 2;
+        // 64-bit data allows options {2,3,6,7}; sub-word allows all 8.
+        if (size == 3 && !(opt == 2 || opt == 3 || opt == 6 || opt == 7))
+            return asmFail("register-offset extend not valid for 64-bit "
+                           "data");
+        const uint32_t S = (mem->extAmt != 0) ? 1u : 0u;
+        // Decoder derives the printed shift from S (always log2(size));
+        // bits[11:10] must be 0b10 for the register-offset form.
+        if (S && mem->extAmt != static_cast<int>(size))
+            return asmFail("register-offset shift must equal log2(size)");
+        w = (size << 30) | 0x38000000u | (opc << 22) | (1u << 21) |
+            (mem->rm << 16) | (static_cast<uint32_t>(opt) << 13) |
+            (S << 12) | (0x2u << 10) | (mem->rn << 5) | rt;
+        return one(w);
+    }
+
+    if (mem->post || mem->pre) {
+        if (isFp && sp.mode == 2)
+            return asmFail("unprivileged has no post/pre-index form");
+        if (!inRange(mem->imm, -256, 255))
+            return asmFail("post/pre-index offset out of range (-256..255)");
+        const uint32_t mode = mem->post ? 1u : 3u;
+        const uint32_t m2 = isFp ? mode : mode;   // same encoding both
+        (void)m2;
+        w = (size << 30) | base | (opc << 22) |
+            (static_cast<uint32_t>(mem->imm & 0x1ff) << 12) |
+            (mem->rn << 5) | rt | (mode << 10);
+        return one(w);
+    }
+
+    // Unscaled / unprivileged immediate (imm9).
+    if (sp.mode == 1 || sp.mode == 2) {
+        if (isFp && sp.mode == 2)
+            return asmFail("unprivileged (ldtr/sttr) not valid for FP");
+        if (!inRange(mem->imm, -256, 255))
+            return asmFail("unscaled/unprivileged offset out of range "
+                           "(-256..255)");
+        const uint32_t mode = (sp.mode == 2) ? 2u : 0u;
+        w = (size << 30) | base | (opc << 22) |
+            (static_cast<uint32_t>(mem->imm & 0x1ff) << 12) |
+            (mem->rn << 5) | rt | (mode << 10);
+        return one(w);
+    }
+
+    // Unsigned scaled immediate: imm12 = byteoffset >> scale.
+    const int scale = isFp ? static_cast<int>(ftype) : sp.size;
+    const int64_t memImm = mem->hasImm ? mem->imm : 0;
+    if (memImm < 0 || (memImm & ((1 << scale) - 1)) != 0 ||
+        (memImm >> scale) > 4095) {
+        // Fall back to unscaled imm9 when the mnemonic family allows it
+        // and the offset fits — keeps `ldr x0, [x1, #-8]` usable (decodes
+        // back as ldur/stur).
+        if (inRange(memImm, -256, 255) && sp.mode == 0) {
+            w = (size << 30) | base | (opc << 22) |
+                (static_cast<uint32_t>(memImm & 0x1ff) << 12) |
+                (mem->rn << 5) | rt;
+            return one(w);
+        }
+        return asmFail("unsigned-offset out of range or unaligned "
+                       "(must be a multiple of access size, 0..scale*4095)");
+    }
+    const uint32_t imm12 = static_cast<uint32_t>(memImm >> scale);
+    w = (size << 30) | uimmBase | (opc << 22) | (imm12 << 10) |
+        (mem->rn << 5) | rt;
+    return one(w);
+}
+
+// ---------------------------------------------------------------------------
+// Pair load/store encoder
+// ---------------------------------------------------------------------------
+
+// mn: stp/ldp/stnp/ldnp/ldpsw or FP pair (isFp). For int pairs the
+// register width selects opc (w->0, x->2, ldpsw->1).
+inline Result<std::vector<uint8_t>> emitPair(
+    const std::string& mn, uint32_t rt, uint32_t rt2, const MemOp& mem,
+    bool isFp, bool isD, bool is64pair) {
+    uint32_t opc;
+    bool isLoad;
+    int scale;      // log2(access bytes)
+    uint32_t L;
+    if (isFp) {
+        opc = isD ? 1u : 0u;
+        scale = isD ? 3 : 2;
+        isLoad = (mn[0] == 'l');
+    } else {
+        isLoad = (mn[0] == 'l');
+        if (mn == "ldpsw") { opc = 1; scale = 2; }
+        else if (is64pair) { opc = 2; scale = 3; }
+        else { opc = 0; scale = 2; }
+    }
+    L = isLoad ? 1u : 0u;
+    // NoAlloc pairs (stnp/ldnp) use mode 0 and do not write back.
+    const bool noalloc = (mn == "stnp" || mn == "ldnp");
+    int mode;
+    if (noalloc) {
+        if (mem.post || mem.pre)
+            return asmFail("non-temporal pair has no writeback form");
+        mode = 0;
+    } else {
+        mode = mem.pre ? 3 : (mem.post ? 1 : 2);
+    }
+    const int64_t pairImm = mem.imm;
+    const int64_t scaleBytes = int64_t{1} << scale;
+    if (pairImm % scaleBytes != 0)
+        return asmFail("pair offset must be a multiple of access size");
+    const int64_t imm7 = pairImm / scaleBytes;
+    if (!inRange(imm7, -64, 63))
+        return asmFail("pair offset out of range (-512..504 bytes)");
+    const uint32_t base = isFp ? 0x2c000000u : 0x28000000u;
+    const uint32_t w = (opc << 30) | base | (static_cast<uint32_t>(mode) << 23) |
+                       (L << 22) | ((static_cast<uint32_t>(imm7) & 0x7f) << 15) |
+                       (rt2 << 10) | (mem.rn << 5) | rt;
+    return one(w);
+}
+
+// ---------------------------------------------------------------------------
+// Main per-instruction encoder
+// ---------------------------------------------------------------------------
+
+inline Result<std::vector<uint8_t>> encode(std::string_view text, Addr pc) {
+    std::string s = lower(text);
+    // mnemonic = up to first whitespace
+    size_t sp = s.find_first_of(" \t");
+    std::string mn = (sp == std::string::npos) ? s : s.substr(0, sp);
+    std::string rest = (sp == std::string::npos)
+        ? std::string()
+        : std::string(trim(s.substr(sp + 1)));
+    auto ops = rest.empty() ? std::vector<std::string>{} : splitOps(rest);
+    std::string err;
+
+    // ---- system / hints / exceptions (no register operands) ---------------
+    static const struct { const char* n; uint32_t w; } kNoOps[] = {
+        {"eret", 0xd69f03e0u}, {"drps", 0xd6bf03e0u},
+    };
+    for (auto& e : kNoOps)
+        if (mn == e.n) {
+            if (!ops.empty()) return asmFail(std::string(e.n) + " takes no operands");
+            return one(e.w);
+        }
+    if (mn == "nop" || mn == "yield" || mn == "wfe" || mn == "wfi" ||
+        mn == "sev" || mn == "sevl") {
+        static const char* names[] = {"nop", "yield", "wfe", "wfi", "sev", "sevl"};
+        int n = -1;
+        for (int i = 0; i < 6; ++i) if (mn == names[i]) n = i;
+        if (!ops.empty()) return asmFail("hint takes no operands");
+        return one(0xd503201fu | (static_cast<uint32_t>(n) << 5));
+    }
+    if (mn == "hint") {
+        int64_t n = 0;
+        if (ops.empty()) n = 0;
+        else if (ops.size() == 1 && parseImm(ops[0], n) && n >= 0 && n <= 127) {}
+        else return asmFail("hint needs '#imm' in 0..127");
+        return one(0xd503201fu | ((n & 7) << 5) | (((n >> 3) & 0xf) << 8));
+    }
+    if (mn == "dsb" || mn == "dmb" || mn == "isb" || mn == "clrex") {
+        int64_t opt = 15;
+        if (!ops.empty()) {
+            if (ops[0] == "sy") opt = 15;
+            else if (!parseImm(ops[0], opt) || opt < 0 || opt > 15)
+                return asmFail("bad barrier option");
+        }
+        uint32_t op2;
+        if (mn == "dsb") op2 = 4;
+        else if (mn == "dmb") op2 = 5;
+        else if (mn == "isb") op2 = 6;
+        else op2 = 2;
+        return one(0xd503301fu | (static_cast<uint32_t>(opt) << 8) |
+                   (op2 << 5));
+    }
+    if (mn == "msr" && ops.size() == 2 &&
+        (ops[0] == "daifset" || ops[0] == "daifclr")) {
+        int64_t imm;
+        if (!parseImm(ops[1], imm) || imm < 0 || imm > 15)
+            return asmFail("bad daif mask");
+        const uint32_t op2 = (ops[0] == "daifset") ? 6u : 7u;
+        return one(0xd503401fu | (static_cast<uint32_t>(imm) << 8) | (op2 << 5));
+    }
+    if (mn == "svc" || mn == "hvc" || mn == "smc" || mn == "brk" ||
+        mn == "hlt") {
+        int64_t imm = 0;
+        if (!ops.empty() && !(ops.size() == 1 && parseImm(ops[0], imm)))
+            return asmFail(std::string(mn) + " needs optional '#imm16'");
+        if (!inRange(imm, 0, 65535)) return asmFail("imm16 out of range");
+        uint32_t base;
+        if (mn == "svc") base = 0xd4000001u;
+        else if (mn == "hvc") base = 0xd4000002u;
+        else if (mn == "smc") base = 0xd4000003u;
+        else if (mn == "brk") base = 0xd4200000u;
+        else base = 0xd4400000u;
+        return one(base | (static_cast<uint32_t>(imm) << 5));
+    }
+    if (mn.size() == 5 && mn.compare(0, 4, "dcps") == 0 &&
+        mn[4] >= '1' && mn[4] <= '3') {
+        if (!ops.empty()) return asmFail("dcps takes no operands");
+        const uint32_t rt = static_cast<uint32_t>(mn[4] - '0');
+        return one(0xd4a00000u | rt);
+    }
+    // mrs/msr with explicit sysreg name s<op0>_<op1>_c<crn>_c<crm>_<op2>.
+    if (mn == "mrs" || mn == "msr") {
+        if (ops.size() != 2) return asmFail("mrs/msr need 2 operands");
+        bool isMrs = (mn == "mrs");
+        std::string sys = isMrs ? ops[1] : ops[0];
+        std::string reg = isMrs ? ops[0] : ops[1];
+        // parse sA_B_cC_cD_E
+        uint32_t op0, op1, crn, crm, op2;
+        if (sscanf_s(sys.c_str(), "s%u_%u_c%u_c%u_%u", &op0, &op1, &crn, &crm,
+                     &op2) != 5 || op0 > 3 || op1 > 7 || crn > 15 || crm > 15 ||
+            op2 > 7)
+            return asmFail("bad sysreg name '" + sys + "'");
+        bool is64; uint32_t rf;
+        if (!dpReg(reg, -1, is64, rf, err)) return asmFail(err);
+        const uint32_t w = 0xd5000000u | (isMrs ? 0x200000u : 0u) |
+                           (op0 << 19) | (op1 << 16) | (crn << 12) |
+                           (crm << 8) | (op2 << 5) | rf;
+        return one(w);
+    }
+
+    // ---- adr / adrp ---------------------------------------------------------
+    if (mn == "adr" || mn == "adrp") {
+        if (ops.size() != 2) return asmFail("adr/adrp need reg + target");
+        bool is64; uint32_t rd;
+        if (!immReg(ops[0], is64, rd, err) || !is64 || rd > 30)
+            return asmFail("adr/adrp destination must be x0..x30");
+        int64_t off;
+        if (!pcRelOff(ops[1], pc, off, err)) return asmFail(err);
+        int64_t imm;
+        if (mn == "adr") {
+            // adr's immediate field is the byte offset itself.
+            imm = off;
+            if (!inRange(imm, -(1 << 20), (1 << 20) - 1))
+                return asmFail("adr offset out of range (+/-1MB)");
+        } else {
+            // pcRelOff yields a byte offset; recover the absolute target.
+            const int64_t absTarget = static_cast<int64_t>(pc) + off;
+            const int64_t page = static_cast<int64_t>(pc & ~uint64_t{0xfff});
+            const int64_t delta = absTarget - page;
+            if ((delta & 0xfff) != 0)
+                return asmFail("adrp target not page-aligned relative to pc");
+            imm = delta >> 12;
+            if (!inRange(imm, -(1 << 20), (1 << 20) - 1))
+                return asmFail("adrp offset out of range (+/-4GB)");
+        }
+        const uint32_t u = static_cast<uint32_t>(imm);
+        const uint32_t w = (mn == "adr" ? 0x10000000u : 0x90000000u) |
+                           ((u & 3u) << 29) | (((u >> 2) & 0x7ffffu) << 5) | rd;
+        return one(w);
+    }
+
+    // ---- branches -----------------------------------------------------------
+    if (mn == "b" || mn == "bl") {
+        if (ops.size() != 1) return asmFail("b/bl need a target");
+        int64_t off;
+        if (!pcRelOff(ops[0], pc, off, err)) return asmFail(err);
+        if ((off & 3) != 0 || !inRange(off >> 2, -(1 << 25), (1 << 25) - 1))
+            return asmFail("branch offset out of range (+/-128MB, 4-aligned)");
+        const uint32_t imm26 = static_cast<uint32_t>(off >> 2) & 0x3ffffffu;
+        return one((mn == "b" ? 0x14000000u : 0x94000000u) | imm26);
+    }
+    if (mn.size() > 2 && mn[0] == 'b' && mn[1] == '.') {
+        const int cond = condOf(mn.substr(2));
+        if (cond < 0) return asmFail("unknown condition '" + mn.substr(2) + "'");
+        if (ops.size() != 1) return asmFail("b.cond needs a target");
+        int64_t off;
+        if (!pcRelOff(ops[0], pc, off, err)) return asmFail(err);
+        if ((off & 3) != 0 || !inRange(off >> 2, -(1 << 18), (1 << 18) - 1))
+            return asmFail("b.cond offset out of range (+/-1MB)");
+        const uint32_t imm19 = (static_cast<uint32_t>(off >> 2) & 0x7ffffu) << 5;
+        return one(0x54000000u | imm19 | static_cast<uint32_t>(cond));
+    }
+    if (mn == "cbz" || mn == "cbnz") {
+        if (ops.size() != 2) return asmFail("cbz/cbnz need reg + target");
+        bool is64; uint32_t rt;
+        if (!dpReg(ops[0], -1, is64, rt, err)) return asmFail(err);
+        int64_t off;
+        if (!pcRelOff(ops[1], pc, off, err)) return asmFail(err);
+        if ((off & 3) != 0 || !inRange(off >> 2, -(1 << 18), (1 << 18) - 1))
+            return asmFail("cbz/cbnz offset out of range (+/-1MB)");
+        const uint32_t imm19 = (static_cast<uint32_t>(off >> 2) & 0x7ffffu) << 5;
+        return one((is64 ? 0xB4000000u : 0x34000000u) |
+                   ((mn == "cbnz" ? 1u : 0u) << 24) | imm19 | rt);
+    }
+    if (mn == "tbz" || mn == "tbnz") {
+        if (ops.size() != 3) return asmFail("tbz/tbnz need reg + bit + target");
+        bool is64; uint32_t rt;
+        if (!dpReg(ops[0], -1, is64, rt, err)) return asmFail(err);
+        int64_t bit, off;
+        if (!parseImm(ops[1], bit) || bit < 0 || bit > (is64 ? 63 : 31))
+            return asmFail("bad test bit");
+        if (!pcRelOff(ops[2], pc, off, err)) return asmFail(err);
+        if ((off & 3) != 0 || !inRange(off >> 2, -(1 << 14), (1 << 14) - 1))
+            return asmFail("tbz/tbnz offset out of range (+/-32KB)");
+        const uint32_t imm14 = (static_cast<uint32_t>(off >> 2) & 0x3fffu) << 5;
+        const uint32_t b5 = (static_cast<uint32_t>(bit) >> 5) & 1u;
+        const uint32_t b40 = static_cast<uint32_t>(bit) & 0x1fu;
+        return one((b5 << 31) | 0x36000000u | ((mn == "tbnz" ? 1u : 0u) << 24) |
+                   (b40 << 19) | imm14 | rt);
+    }
+    if (mn == "br" || mn == "blr") {
+        if (ops.size() != 1) return asmFail("br/blr need a register");
+        Reg r;
+        if (!parseReg(ops[0], r) || (r.k != 'x' && r.k != 'p'))
+            return asmFail("br/blr need an x register");
+        return one((mn == "br" ? 0xd61f0000u : 0xd63f0000u) |
+                   (static_cast<uint32_t>(r.n) << 5));
+    }
+    if (mn == "ret") {
+        uint32_t rn = 30;
+        if (!ops.empty()) {
+            Reg r;
+            if (!parseReg(ops[0], r) || (r.k != 'x' && r.k != 'p'))
+                return asmFail("ret needs an x register");
+            rn = static_cast<uint32_t>(r.n);
+        }
+        return one(0xd65f0000u | (rn << 5));
+    }
+
+    // ---- add/sub (immediate / shifted / extended) + cmp/cmn/neg -----------
+    if (mn == "add" || mn == "sub" || mn == "adds" || mn == "subs" ||
+        mn == "cmp" || mn == "cmn" || mn == "neg") {
+        const bool alias = (mn == "cmp" || mn == "cmn");
+        const bool isNeg = (mn == "neg");
+        // Operand layout: [rd, rn, src (, spec)] or alias [rn, src (, spec)];
+        // neg: [rd, rm (, spec)].
+        const size_t minOps = isNeg ? 2 : (alias ? 2 : 3);
+        if (ops.size() < minOps || ops.size() > minOps + 1)
+            return asmFail("bad operand count");
+        const size_t srcIdx = isNeg ? 1 : (alias ? 1 : 2);
+        const size_t specIdx = srcIdx + 1;
+        bool rd64 = false, rn64 = false, rm64 = false;
+        uint32_t rd = 0, rn = 0, rm = 0;
+        if (!isNeg && !alias) {
+            if (!immReg(ops[0], rd64, rd, err)) return asmFail(err);
+        } else if (alias) {
+            rd = 31;
+        } else {   // neg: rd is a normal DP register (xzr allowed)
+            if (!dpReg(ops[0], -1, rd64, rd, err)) return asmFail(err);
+        }
+        const size_t rnIdx = alias ? 0 : 1;
+        if (isNeg) {
+            rn = 31; rn64 = rd64;   // sub rd, xzr, rm
+        } else {
+            if (!immReg(ops[rnIdx], rn64, rn, err)) return asmFail(err);
+        }
+        if (!alias && !isNeg && rd64 != rn64)
+            return asmFail("operand width mismatch");
+        if (alias || isNeg) rd64 = rn64;
+
+        // Is the source operand an immediate?
+        const std::string& srcTok = ops[srcIdx];
+        const char sc = srcTok.empty() ? 0 : srcTok[0];
+        const bool srcIsImm =
+            sc == '#' || (sc >= '0' && sc <= '9') || sc == '-' || sc == '+';
+        const bool isSub = (mn == "sub" || mn == "subs" || mn == "cmp" ||
+                            isNeg);
+        const bool setF = (mn == "adds" || mn == "subs" || mn == "cmp" ||
+                           mn == "cmn" || alias);
+
+        if (srcIsImm) {
+            // Immediate form: optional "lsl #12" spec.
+            bool sh = false;
+            if (ops.size() > specIdx) {
+                std::string snm;
+                int64_t samt = 0;
+                if (!parseSpec(ops[specIdx], snm, samt) || snm != "lsl" ||
+                    samt != 12)
+                    return asmFail("expected 'lsl #12' after immediate");
+                sh = true;
+            }
+            int64_t imm;
+            if (!parseImm(srcTok, imm)) return asmFail("bad immediate");
+            uint32_t imm12;
+            if (sh) {
+                if (imm < 0 || (imm & 0xfff) != 0 || (imm >> 12) > 4095)
+                    return asmFail("shifted immediate out of range");
+                imm12 = static_cast<uint32_t>(imm >> 12);
+            } else {
+                if (imm < 0 || imm > 4095)
+                    return asmFail("immediate out of range (0..4095, or "
+                                   "multiple of 4096 with 'lsl #12')");
+                imm12 = static_cast<uint32_t>(imm);
+            }
+            const uint32_t w = (rd64 ? 0x80000000u : 0u) |
+                               (isSub ? 0x40000000u : 0u) |
+                               (setF ? 0x20000000u : 0u) | 0x11000000u |
+                               (sh ? 0x400000u : 0u) | (imm12 << 10) |
+                               (rn << 5) | rd;
+            return one(w);
+        }
+
+        // Register form: shifted (bit21=0) or extended (bit21=1). The
+        // source may be W even with an X destination (extended forms).
+        if (!dpReg(srcTok, -1, rm64, rm, err))
+            return asmFail(err);
+        int specKind = 0;    // 0 = none, 1 = shift, 2 = extend
+        int specVal = 0, specAmt = 0;
+        if (ops.size() > specIdx) {
+            std::string snm;
+            int64_t samt = 0;
+            if (!parseSpec(ops[specIdx], snm, samt))
+                return asmFail("bad shift/extend spec");
+            const int sh = shiftOf(snm);
+            const int ex = (snm == "lsl" || snm == "lsr" || snm == "asr" ||
+                            snm == "ror") ? -1 : extOf(snm);
+            if (sh >= 0) {
+                if (sh == 3) return asmFail("ror not valid for add/sub");
+                specKind = 1; specVal = sh;
+            } else if (ex >= 0) {
+                specKind = 2; specVal = ex;
+            } else {
+                return asmFail("bad shift/extend '" + snm + "'");
+            }
+            if (samt < 0 || samt > 63)
+                return asmFail("bad shift/extend amount");
+            specAmt = static_cast<int>(samt);
+        } else {
+            // No spec: W source -> extended uxtw; X source -> shifted lsl#0.
+            Reg r;
+            if (parseReg(srcTok, r) && (r.k == 'w' || r.k == 'y') && rd64) {
+                specKind = 2; specVal = 2;   // uxtw
+            }
+        }
+        if (specKind == 2) {
+            // Index width must match the extend type (w-ext <-> W,
+            // x-ext <-> X), mirroring the disassembler's operand print.
+            const bool wExt = (specVal == 2 || specVal == 6);
+            if (wExt == rm64)
+                return asmFail("extend type does not match index "
+                               "register width");
+            if (specAmt > 4) return asmFail("extend amount out of range (0..4)");
+            const uint32_t w = (rd64 ? 0x80000000u : 0u) |
+                               (isSub ? 0x40000000u : 0u) |
+                               (setF ? 0x20000000u : 0u) | 0x0b000000u |
+                               (1u << 21) | (rm << 16) |
+                               (static_cast<uint32_t>(specVal) << 13) |
+                               (static_cast<uint32_t>(specAmt) << 10) |
+                               (rn << 5) | rd;
+            return one(w);
+        }
+        // Shifted register (default lsl #0): source width must match.
+        if (rm64 != rd64) return asmFail("operand width mismatch");
+        const int sh = (specKind == 1) ? specVal : 0;
+        const int amt = (specKind == 1) ? specAmt : 0;
+        const int maxAmt = rd64 ? 63 : 31;
+        if (amt > maxAmt) return asmFail("shift amount out of range");
+        const uint32_t w = (rd64 ? 0x80000000u : 0u) |
+                           (isSub ? 0x40000000u : 0u) |
+                           (setF ? 0x20000000u : 0u) | 0x0b000000u |
+                           (static_cast<uint32_t>(sh) << 22) | (rm << 16) |
+                           (static_cast<uint32_t>(amt) << 10) |
+                           (rn << 5) | rd;
+        return one(w);
+    }
+
+    // ---- mov / movz / movn / movk -------------------------------------------
+    if (mn == "mov" || mn == "movz" || mn == "movn" || mn == "movk") {
+        if (ops.size() < 2 || ops.size() > 3)
+            return asmFail("bad operand count");
+        bool d64 = false;
+        uint32_t rd;
+        if (!dpReg(ops[0], -1, d64, rd, err)) return asmFail(err);
+        const std::string& srcTok = ops[1];
+        const char sc = srcTok.empty() ? 0 : srcTok[0];
+        const bool srcIsImm =
+            sc == '#' || (sc >= '0' && sc <= '9') || sc == '-' || sc == '+';
+
+        if (mn == "mov" && !srcIsImm) {
+            // mov rd, rm (, shift) -> orr rd, xzr, rm
+            bool t64; uint32_t rm;
+            if (!dpReg(srcTok, static_cast<int>(d64), t64, rm, err))
+                return asmFail(err);
+            int sh = 0, amt = 0;
+            if (ops.size() == 3) {
+                std::string snm;
+                int64_t samt = 0;
+                if (!parseSpec(ops[2], snm, samt))
+                    return asmFail("bad shift spec");
+                sh = shiftOf(snm);
+                if (sh < 0 || samt < 0 || samt > (d64 ? 63 : 31))
+                    return asmFail("bad shift amount");
+                amt = static_cast<int>(samt);
+            }
+            return one((d64 ? 0x80000000u : 0u) | (1u << 29) | 0x0a000000u |
+                       (static_cast<uint32_t>(sh) << 22) | (rm << 16) |
+                       (static_cast<uint32_t>(amt) << 10) | (31u << 5) | rd);
+        }
+        if (!srcIsImm)
+            return asmFail("mov wide needs an immediate");
+
+        int64_t imm;
+        if (!parseImm(srcTok, imm)) return asmFail("bad immediate");
+        const uint64_t wmask = d64 ? ~uint64_t{0} : 0xffffffffull;
+        const uint64_t uimm = static_cast<uint64_t>(imm) & wmask;
+
+        // Optional ", lsl #s" spec (ops[2]) — wide-move shift, multiple
+        // of 16 in 0..48.
+        int lslAmt = -1;
+        if (ops.size() == 3) {
+            std::string snm;
+            int64_t samt = 0;
+            if (!parseSpec(ops[2], snm, samt) || snm != "lsl")
+                return asmFail("expected 'lsl #n' after operand");
+            if (samt < 0 || samt > 48 || (samt & 15) != 0)
+                return asmFail("bad lsl amount (multiple of 16, 0..48)");
+            lslAmt = static_cast<int>(samt);
+        }
+
+        if (mn == "mov" && lslAmt < 0) {
+            // Plain mov #imm: prefer a single movz/movn lane (canonical
+            // encoding), then a bitmask-orr for replicated patterns.
+            const int maxShift = d64 ? 48 : 16;
+            for (int sh = 0; sh <= maxShift; sh += 16) {
+                const uint64_t laneMask = uint64_t{0xffff} << sh;
+                if ((uimm & ~laneMask & wmask) == 0) {
+                    const uint32_t imm16 =
+                        static_cast<uint32_t>((uimm >> sh) & 0xffff);
+                    return one((d64 ? 0x80000000u : 0u) | (2u << 29) |
+                               0x12800000u | (static_cast<uint32_t>(sh / 16) << 21) |
+                               (imm16 << 5) | rd);
+                }
+            }
+            const uint64_t inv = (~uimm) & wmask;
+            for (int sh = 0; sh <= maxShift; sh += 16) {
+                const uint64_t laneMask = uint64_t{0xffff} << sh;
+                if ((inv & ~laneMask & wmask) == 0) {
+                    const uint32_t imm16 =
+                        static_cast<uint32_t>((inv >> sh) & 0xffff);
+                    return one((d64 ? 0x80000000u : 0u) | (0u << 29) |
+                               0x12800000u | (static_cast<uint32_t>(sh / 16) << 21) |
+                               (imm16 << 5) | rd);
+                }
+            }
+            uint32_t N, immr, imms;
+            if (encodeBitMask(uimm, d64, N, immr, imms))
+                return one((d64 ? 0x80000000u : 0u) | (1u << 29) |
+                           0x12000000u | (N << 22) | (immr << 16) |
+                           (imms << 10) | (31u << 5) | rd);
+            return asmFail("mov immediate needs multiple instructions "
+                           "(use movz/movk sequence)");
+        }
+
+        // movz/movn/movk (and `mov rd, #imm16, lsl #s`, which aliases
+        // movz/movn): the immediate operand is the 16-bit lane value.
+        int shift = lslAmt;
+        if (shift < 0) shift = 0;
+        const int maxShift = d64 ? 48 : 16;
+        if (shift > maxShift || (shift & 15) != 0)
+            return asmFail("lsl shift out of range for register width");
+        if (mn == "mov" && lslAmt >= 0) {
+            // `mov rd, #v, lsl #s`: accept either the lane value (fits in
+            // 16 bits -> movz) or a full value that is a single lane.
+            const uint64_t want = static_cast<uint64_t>(imm) & wmask;
+            const uint64_t lane = uint64_t{0xffff} << shift;
+            uint32_t v; uint32_t opc;
+            if ((want & ~lane & wmask) == 0) {
+                opc = 2; v = static_cast<uint32_t>((want >> shift) & 0xffff);
+            } else if (imm >= 0 && imm <= 0xffff) {
+                opc = 2; v = static_cast<uint32_t>(imm);
+            } else {
+                const uint64_t inv = (~want) & wmask;
+                const uint64_t ilane = uint64_t{0xffff} << shift;
+                if ((inv & ~ilane & wmask) == 0) {
+                    opc = 0; v = static_cast<uint32_t>((inv >> shift) & 0xffff);
+                } else return asmFail("mov immediate out of range");
+            }
+            return one((d64 ? 0x80000000u : 0u) | (opc << 29) | 0x12800000u |
+                       (static_cast<uint32_t>(shift / 16) << 21) |
+                       (v << 5) | rd);
+        }
+        uint64_t v = static_cast<uint64_t>(imm) & 0xffff;
+        uint32_t opc;
+        if (mn == "movz") opc = 2;
+        else if (mn == "movn") opc = 0;
+        else opc = 3;   // movk
+        if (mn != "movk" &&
+            (static_cast<uint64_t>(imm) & ~uint64_t{0xffff}) != 0)
+            return asmFail("movz/movn immediate must fit in 16 bits");
+        return one((d64 ? 0x80000000u : 0u) | (opc << 29) | 0x12800000u |
+                   (static_cast<uint32_t>(shift / 16) << 21) |
+                   (static_cast<uint32_t>(v & 0xffff) << 5) | rd);
+    }
+
+    // ---- logical (and/bic/orr/orn/eor/eon/ands/bics/tst) ---------------------
+    if (mn == "and" || mn == "bic" || mn == "orr" || mn == "orn" ||
+        mn == "eor" || mn == "eon" || mn == "ands" || mn == "bics" ||
+        mn == "tst") {
+        static const struct { const char* n; uint32_t o, i; } tab[] = {
+            {"and", 0, 0}, {"bic", 0, 1}, {"orr", 1, 0}, {"orn", 1, 1},
+            {"eor", 2, 0}, {"eon", 2, 1}, {"ands", 3, 0}, {"bics", 3, 1},
+            {"tst", 3, 0},
+        };
+        uint32_t opc = 0, inv = 0;
+        bool found = false;
+        for (auto& t : tab)
+            if (mn == t.n) { opc = t.o; inv = t.i; found = true; }
+        if (!found) return asmFail("internal");
+        const bool isTst = (mn == "tst");
+        const size_t minOps = isTst ? 2 : 3;
+        if (ops.size() < minOps || ops.size() > minOps + 1)
+            return asmFail("bad operand count");
+        bool d64 = false;
+        uint32_t rd = isTst ? 31 : 0, rn = 0, rm = 0;
+        if (!isTst && !dpReg(ops[0], -1, d64, rd, err)) return asmFail(err);
+        const size_t rnIdx = isTst ? 0 : 1;
+        const size_t srcIdx = isTst ? 1 : 2;
+        const size_t specIdx = srcIdx + 1;
+        bool n64 = false;
+        if (!dpReg(ops[rnIdx], -1, n64, rn, err)) return asmFail(err);
+        if (!isTst && d64 != n64) return asmFail("operand width mismatch");
+        if (isTst) d64 = n64;
+        const std::string& srcTok = ops[srcIdx];
+        const char sc = srcTok.empty() ? 0 : srcTok[0];
+        const bool srcIsImm =
+            sc == '#' || (sc >= '0' && sc <= '9') || sc == '-' || sc == '+';
+
+        if (srcIsImm) {
+            if (inv) return asmFail("no inverted logical-immediate form");
+            int64_t imm;
+            if (!parseImm(srcTok, imm)) return asmFail("bad immediate");
+            const uint64_t wmask = d64 ? ~uint64_t{0} : 0xffffffffull;
+            const uint64_t mask = static_cast<uint64_t>(imm) & wmask;
+            uint32_t N, immr, imms;
+            if (!encodeBitMask(mask, d64, N, immr, imms))
+                return asmFail("immediate is not a valid logical bitmask");
+            return one((d64 ? 0x80000000u : 0u) | (opc << 29) |
+                       0x12000000u | (N << 22) | (immr << 16) | (imms << 10) |
+                       (rn << 5) | rd);
+        }
+
+        // Register (shifted) form.
+        bool r64;
+        if (!dpReg(srcTok, static_cast<int>(d64), r64, rm, err))
+            return asmFail(err);
+        if (r64 != d64) return asmFail("operand width mismatch");
+        int sh = 0, amt = 0;
+        if (ops.size() > specIdx) {
+            std::string snm;
+            int64_t samt = 0;
+            if (!parseSpec(ops[specIdx], snm, samt))
+                return asmFail("bad shift spec");
+            sh = shiftOf(snm);
+            if (sh < 0 || samt < 0 || samt > (d64 ? 63 : 31))
+                return asmFail("bad shift amount");
+            amt = static_cast<int>(samt);
+        }
+        return one((d64 ? 0x80000000u : 0u) | (opc << 29) | 0x0a000000u |
+                   (static_cast<uint32_t>(sh) << 22) | (inv << 21) |
+                   (rm << 16) | (static_cast<uint32_t>(amt) << 10) |
+                   (rn << 5) | rd);
+    }
+
+    // ---- mvn (orn rd, xzr, rm) -------------------------------------------------
+    if (mn == "mvn") {
+        if (ops.size() < 2 || ops.size() > 3) return asmFail("bad mvn");
+        bool d64 = false, t64;
+        uint32_t rd, rm;
+        if (!dpReg(ops[0], -1, d64, rd, err)) return asmFail(err);
+        if (!dpReg(ops[1], static_cast<int>(d64), t64, rm, err))
+            return asmFail(err);
+        int sh = 0, amt = 0;
+        if (ops.size() == 3) {
+            std::string snm;
+            int64_t samt = 0;
+            if (!parseSpec(ops[2], snm, samt))
+                return asmFail("bad shift spec");
+            sh = shiftOf(snm);
+            if (sh < 0 || samt < 0 || samt > (d64 ? 63 : 31))
+                return asmFail("bad shift amount");
+            amt = static_cast<int>(samt);
+        }
+        return one((d64 ? 0x80000000u : 0u) | (1u << 29) | 0x0a000000u |
+                   (static_cast<uint32_t>(sh) << 22) | (1u << 21) |
+                   (rm << 16) | (static_cast<uint32_t>(amt) << 10) |
+                   (31u << 5) | rd);
+    }
+
+    // ---- bitfield: ubfm/sbfm/bfm + aliases ------------------------------------
+    if (mn == "ubfm" || mn == "sbfm" || mn == "bfm" || mn == "ubfx" ||
+        mn == "sbfx" || mn == "bfi" || mn == "lsl" || mn == "lsr" ||
+        mn == "asr" || mn == "sxtb" || mn == "sxth" || mn == "sxtw") {
+        // Forms:
+        //   ubfm/sbfm/bfm rd, rn, #immr, #imms
+        //   ubfx/sbfx/bfi   rd, rn, #lsb, #width
+        //   lsl/lsr/asr     rd, rn, #n
+        //   sxtb/sxth/sxtw rd, rn
+        bool d64 = false;
+        uint32_t rd = 0, rn = 0;
+        int opc;    // 0=sbfm 1=bfm 2=ubfm
+        int64_t immr = 0, imms = 0;
+        const int width = 0;   // set after regs parsed
+        if (mn == "ubfm" || mn == "sbfm" || mn == "bfm") {
+            if (ops.size() != 4) return asmFail("bitfield needs 4 operands");
+            opc = (mn == "sbfm") ? 0 : (mn == "bfm") ? 1 : 2;
+            if (!dpReg(ops[0], -1, d64, rd, err)) return asmFail(err);
+            bool t64;
+            if (!dpReg(ops[1], static_cast<int>(d64), t64, rn, err))
+                return asmFail(err);
+            if (!parseImm(ops[2], immr) || !parseImm(ops[3], imms))
+                return asmFail("bad bitfield immediates");
+        } else {
+            if (!dpReg(ops[0], -1, d64, rd, err)) return asmFail(err);
+            if (ops.size() < 2) return asmFail("bad operand count");
+            bool t64;
+            if (!dpReg(ops[1], static_cast<int>(d64), t64, rn, err))
+                return asmFail(err);
+            const int w = d64 ? 64 : 32;
+            if (mn == "sxtb" || mn == "sxth" || mn == "sxtw") {
+                if (ops.size() != 2) return asmFail("bad sxt operand count");
+                opc = 0; immr = 0;
+                imms = (mn == "sxtb") ? 7 : (mn == "sxth") ? 15 : 31;
+                if (mn == "sxtw" && !d64)
+                    return asmFail("sxtw needs a 64-bit destination");
+            } else if (mn == "ubfx" || mn == "sbfx" || mn == "bfi") {
+                if (ops.size() != 4) return asmFail("bad operand count");
+                int64_t lsb, wid;
+                if (!parseImm(ops[2], lsb) || !parseImm(ops[3], wid))
+                    return asmFail("bad extract immediates");
+                if (lsb < 0 || wid < 1 || lsb + wid > w)
+                    return asmFail("extract field out of range");
+                opc = (mn == "ubfx") ? 2 : (mn == "sbfx") ? 0 : 1;
+                immr = lsb; imms = lsb + wid - 1;
+            } else {   // lsl/lsr/asr
+                if (ops.size() != 3) return asmFail("bad operand count");
+                // Register form -> DataProc2Src (lsl=8 lsr=9 asr=10).
+                Reg rr;
+                if (parseReg(ops[2], rr) &&
+                    (rr.k == 'w' || rr.k == 'x' || rr.k == 'y' || rr.k == 'z' ||
+                     rr.k == 'p')) {
+                    const uint32_t f1510 = (mn == "lsl") ? 8u
+                                         : (mn == "lsr") ? 9u : 10u;
+                    return one((d64 ? 0x80000000u : 0u) | 0x1ac00000u |
+                               (static_cast<uint32_t>(rr.n) << 16) |
+                               (f1510 << 10) | (rn << 5) | rd);
+                }
+                int64_t n;
+                if (!parseImm(ops[2], n)) return asmFail("bad shift amount");
+                if (n < 0 || n >= w) return asmFail("shift amount out of range");
+                if (mn == "lsl") { opc = 2; immr = 0; imms = w - 1 - n; }
+                else if (mn == "lsr") { opc = 2; immr = n; imms = w - 1; }
+                else { opc = 0; immr = n; imms = w - 1; }
+            }
+        }
+        const int w = d64 ? 64 : 32;
+        (void)width;
+        if (immr < 0 || imms < 0 || immr >= w || imms >= w)
+            return asmFail("bitfield immediates out of range");
+        // N bit: for ubfm/sbfm it is imms bit5 (element-size marker, 0 for
+        // all valid 32-bit imms); for bfm it tracks sf (matches the
+        // capstone-verified bfi encoding 0xB3483C20).
+        const uint32_t N = (opc == 1) ? (d64 ? 1u : 0u)
+                                    : ((imms >= 32) ? 1u : 0u);
+        return one((d64 ? 0x80000000u : 0u) | (static_cast<uint32_t>(opc) << 29) |
+                   0x13000000u | (N << 22) | (static_cast<uint32_t>(immr) << 16) |
+                   (static_cast<uint32_t>(imms) << 10) | (rn << 5) | rd);
+    }
+
+    // ---- extr / ror -------------------------------------------------------------
+    if (mn == "extr" || mn == "ror") {
+        if (mn == "ror" && ops.size() == 3) {
+            // Register form -> DataProc2Src ror (f1510 = 11); immediate
+            // form -> EXTR alias handled below.
+            Reg rr;
+            if (parseReg(ops[2], rr) &&
+                (rr.k == 'w' || rr.k == 'x' || rr.k == 'y' || rr.k == 'z' ||
+                 rr.k == 'p')) {
+                bool d64 = false;
+                uint32_t rd, rn;
+                if (!dpReg(ops[0], -1, d64, rd, err)) return asmFail(err);
+                bool t64;
+                if (!dpReg(ops[1], static_cast<int>(d64), t64, rn, err))
+                    return asmFail(err);
+                return one((d64 ? 0x80000000u : 0u) | 0x1ac00000u |
+                           (static_cast<uint32_t>(rr.n) << 16) |
+                           (11u << 10) | (rn << 5) | rd);
+            }
+        }
+        if (mn == "ror") {
+            // ror rd, rn, #n -> extr rd, rn, rn, #n
+            if (ops.size() != 3) return asmFail("ror needs 3 operands");
+            bool d64 = false;
+            uint32_t rd, rn;
+            if (!dpReg(ops[0], -1, d64, rd, err)) return asmFail(err);
+            bool t64;
+            if (!dpReg(ops[1], static_cast<int>(d64), t64, rn, err))
+                return asmFail(err);
+            int64_t n;
+            if (!parseImm(ops[2], n)) return asmFail("bad ror amount");
+            const int w = d64 ? 64 : 32;
+            if (n < 0 || n >= w) return asmFail("ror amount out of range");
+            return one((d64 ? 0x80000000u : 0u) | 0x13800000u |
+                       (d64 ? 0x400000u : 0u) | (rn << 16) |
+                       (static_cast<uint32_t>(n) << 10) | (rn << 5) | rd);
+        }
+        if (mn == "extr") {
+            if (ops.size() != 4) return asmFail("extr needs 4 operands");
+            bool d64 = false;
+            uint32_t rd, rn, rm;
+            if (!dpReg(ops[0], -1, d64, rd, err)) return asmFail(err);
+            bool t64;
+            if (!dpReg(ops[1], static_cast<int>(d64), t64, rn, err))
+                return asmFail(err);
+            if (!dpReg(ops[2], static_cast<int>(d64), t64, rm, err))
+                return asmFail(err);
+            int64_t lsb;
+            if (!parseImm(ops[3], lsb)) return asmFail("bad extract amount");
+            const int w = d64 ? 64 : 32;
+            if (lsb < 0 || lsb >= w)
+                return asmFail("extract amount out of range");
+            return one((d64 ? 0x80000000u : 0u) | 0x13800000u |
+                       (d64 ? 0x400000u : 0u) | (rm << 16) |
+                       (static_cast<uint32_t>(lsb) << 10) | (rn << 5) | rd);
+        }
+    }
+
+    // ---- conditional select ------------------------------------------------------
+    if (mn == "csel" || mn == "csinc" || mn == "csinv" || mn == "csneg") {
+        if (ops.size() != 4) return asmFail("bad operand count");
+        uint32_t opc;
+        if (mn == "csel") opc = 0;
+        else if (mn == "csinc") opc = 1;
+        else if (mn == "csinv") opc = 2;
+        else opc = 3;
+        const uint32_t op = (opc >> 1) & 1, op2 = opc & 1;
+        bool d64 = false;
+        uint32_t rd, rn, rm;
+        if (!dpReg(ops[0], -1, d64, rd, err)) return asmFail(err);
+        bool t64;
+        if (!dpReg(ops[1], static_cast<int>(d64), t64, rn, err))
+            return asmFail(err);
+        if (!dpReg(ops[2], static_cast<int>(d64), t64, rm, err))
+            return asmFail(err);
+        const int cond = condOf(lower(trim(ops[3])));
+        if (cond < 0) return asmFail("bad condition");
+        return one((d64 ? 0x80000000u : 0u) | (op << 30) | 0x1a800000u |
+                   (rm << 16) | (static_cast<uint32_t>(cond) << 12) |
+                   (op2 << 10) | (rn << 5) | rd);
+    }
+
+    // ---- conditional compare -----------------------------------------------------
+    if (mn == "ccmp" || mn == "ccmn") {
+        if (ops.size() != 4) return asmFail("bad operand count");
+        bool d64 = false;
+        uint32_t rn = 0, rm = 0;
+        if (!dpReg(ops[0], -1, d64, rn, err)) return asmFail(err);
+        const std::string& srcTok = ops[1];
+        const char sc = srcTok.empty() ? 0 : srcTok[0];
+        const bool srcIsImm =
+            sc == '#' || (sc >= '0' && sc <= '9') || sc == '-' || sc == '+';
+        uint32_t val;
+        bool isImm;
+        if (srcIsImm) {
+            int64_t v;
+            if (!parseImm(srcTok, v) || v < 0 || v > 31)
+                return asmFail("ccmp immediate must be 0..31");
+            val = static_cast<uint32_t>(v);
+            isImm = true;
+        } else {
+            bool t64;
+            if (!dpReg(srcTok, static_cast<int>(d64), t64, rm, err))
+                return asmFail(err);
+            val = rm;
+            isImm = false;
+        }
+        int64_t nzcv;
+        if (!parseImm(ops[2], nzcv) || nzcv < 0 || nzcv > 15)
+            return asmFail("bad nzcv");
+        const int cond = condOf(lower(trim(ops[3])));
+        if (cond < 0) return asmFail("bad condition");
+        const bool isSub = (mn == "ccmp");
+        return one((d64 ? 0x80000000u : 0u) | (isSub ? 0x40000000u : 0u) |
+                   0x20000000u | 0x1a400000u | (isImm ? 0x800u : 0u) |
+                   (static_cast<uint32_t>(cond) << 12) | (val << 16) |
+                   (static_cast<uint32_t>(nzcv)) | (rn << 5));
+    }
+
+    // ---- adc/sbc family -----------------------------------------------------------
+    if (mn == "adc" || mn == "adcs" || mn == "sbc" || mn == "sbcs") {
+        if (ops.size() != 3) return asmFail("bad operand count");
+        bool d64 = false;
+        uint32_t rd, rn, rm;
+        if (!dpReg(ops[0], -1, d64, rd, err)) return asmFail(err);
+        bool t64;
+        if (!dpReg(ops[1], static_cast<int>(d64), t64, rn, err))
+            return asmFail(err);
+        if (!dpReg(ops[2], static_cast<int>(d64), t64, rm, err))
+            return asmFail(err);
+        const bool isSub = (mn == "sbc" || mn == "sbcs");
+        const bool setF = (mn == "adcs" || mn == "sbcs");
+        return one((d64 ? 0x80000000u : 0u) | (isSub ? 0x40000000u : 0u) |
+                   (setF ? 0x20000000u : 0u) | 0x1a000000u |
+                   (rm << 16) | (rn << 5) | rd);
+    }
+
+    // ---- data-processing 2-src: udiv/sdiv/lsl/lsr/asr/ror + crc32 --------------
+    if (mn == "udiv" || mn == "sdiv" || mn == "lsl" || mn == "lsr" ||
+        mn == "asr" || mn == "crc32b" || mn == "crc32h" || mn == "crc32w" ||
+        mn == "crc32x" || mn == "crc32cb" || mn == "crc32ch" ||
+        mn == "crc32cw" || mn == "crc32cx") {
+        if (ops.size() != 3) return asmFail("bad operand count");
+        uint32_t f1510;
+        bool crc = false;
+        int crcIdx = -1;
+        if (mn == "udiv") f1510 = 2;
+        else if (mn == "sdiv") f1510 = 3;
+        else if (mn == "lsl") f1510 = 8;
+        else if (mn == "lsr") f1510 = 9;
+        else if (mn == "asr") f1510 = 10;
+        else {
+            crc = true;
+            static const char* names[8] = {"crc32b", "crc32h", "crc32w",
+                                           "crc32x", "crc32cb", "crc32ch",
+                                           "crc32cw", "crc32cx"};
+            for (int i = 0; i < 8; ++i)
+                if (mn == names[i]) crcIdx = i;
+            f1510 = static_cast<uint32_t>(16 + crcIdx);
+        }
+        uint32_t rd = 0, rn = 0, rm = 0;
+        bool d64 = false;
+        bool t64;
+        if (crc) {
+            const bool xsrc = ((crcIdx & 3) == 3);
+            // rd/rn are W registers; rm is X for x/cx, W otherwise.
+            bool rd64b, rn64b, rm64b;
+            uint32_t rd2, rn2, rm2;
+            if (!dpReg(ops[0], 0, rd64b, rd2, err)) return asmFail(err);
+            if (!dpReg(ops[1], 0, rn64b, rn2, err)) return asmFail(err);
+            if (!dpReg(ops[2], xsrc ? 1 : 0, rm64b, rm2, err))
+                return asmFail(err);
+            rd = rd2; rn = rn2; rm = rm2; d64 = xsrc;
+        } else {
+            if (!dpReg(ops[0], -1, d64, rd, err)) return asmFail(err);
+            if (!dpReg(ops[1], static_cast<int>(d64), t64, rn, err))
+                return asmFail(err);
+            if (!dpReg(ops[2], static_cast<int>(d64), t64, rm, err))
+                return asmFail(err);
+        }
+        return one((d64 ? 0x80000000u : 0u) | 0x1ac00000u | (rm << 16) |
+                   (f1510 << 10) | (rn << 5) | rd);
+    }
+
+    // ---- data-processing 1-src -----------------------------------------------------
+    if (mn == "rbit" || mn == "rev16" || mn == "rev32" || mn == "rev" ||
+        mn == "clz" || mn == "cls") {
+        if (ops.size() != 2) return asmFail("bad operand count");
+        bool d64 = false;
+        uint32_t rd, rn;
+        if (!dpReg(ops[0], -1, d64, rd, err)) return asmFail(err);
+        bool t64;
+        if (!dpReg(ops[1], static_cast<int>(d64), t64, rn, err))
+            return asmFail(err);
+        uint32_t code;
+        if (mn == "rbit") code = 0;
+        else if (mn == "rev16") code = 1;
+        else if (mn == "rev32") code = 2;
+        else if (mn == "rev") code = 3;
+        else if (mn == "clz") code = 4;
+        else code = 5;
+        return one((d64 ? 0x80000000u : 0u) | 0x5ac00000u |
+                   (code << 10) | (rn << 5) | rd);
+    }
+
+    // ---- multiply --------------------------------------------------------------------
+    if (mn == "mul" || mn == "madd" || mn == "msub" || mn == "mneg") {
+        const bool needRa = (mn == "madd" || mn == "msub");
+        if (ops.size() != (needRa ? 4 : 3)) return asmFail("bad operand count");
+        bool d64 = false;
+        uint32_t rd, rn, rm, ra = 31;
+        if (!dpReg(ops[0], -1, d64, rd, err)) return asmFail(err);
+        bool t64;
+        if (!dpReg(ops[1], static_cast<int>(d64), t64, rn, err))
+            return asmFail(err);
+        if (!dpReg(ops[2], static_cast<int>(d64), t64, rm, err))
+            return asmFail(err);
+        if (needRa) {
+            if (!dpReg(ops[3], static_cast<int>(d64), t64, ra, err))
+                return asmFail(err);
+        }
+        const uint32_t o0 = (mn == "msub" || mn == "mneg") ? 1u : 0u;
+        return one((d64 ? 0x80000000u : 0u) | 0x1b000000u | (o0 << 15) |
+                   (ra << 10) | (rm << 16) | (rn << 5) | rd);
+    }
+
+    // ---- long multiply ----------------------------------------------------------------
+    if (mn == "smull" || mn == "umull" || mn == "smaddl" || mn == "umaddl" ||
+        mn == "smsubl" || mn == "umsubl" || mn == "smnegl" || mn == "umnegl") {
+        const bool hasRa = (mn == "smaddl" || mn == "umaddl" ||
+                            mn == "smsubl" || mn == "umsubl");
+        if (ops.size() != (hasRa ? 4 : 3)) return asmFail("bad operand count");
+        bool d64, t64;
+        uint32_t rd, rn, rm, ra = 31;
+        if (!dpReg(ops[0], 1, d64, rd, err)) return asmFail(err);   // Xd
+        if (!dpReg(ops[1], 0, t64, rn, err)) return asmFail(err);   // Wn
+        if (!dpReg(ops[2], 0, t64, rm, err)) return asmFail(err);   // Wm
+        if (hasRa && !dpReg(ops[3], 1, t64, ra, err)) return asmFail(err);
+        const bool uns = (mn[0] == 'u');
+        const bool neg = (mn == "smsubl" || mn == "umsubl" ||
+                          mn == "smnegl" || mn == "umnegl");
+        return one(0x9b200000u | (uns ? 0x800000u : 0u) | (neg ? 0x8000u : 0u) |
+                   (ra << 10) | (rm << 16) | (rn << 5) | rd);
+    }
+
+    // ---- scalar load/store -------------------------------------------------------
+    {
+        static const char* const kLdSt[] = {
+            "ldr", "str", "ldur", "stur", "ldtr", "sttr",
+            "ldrb", "strb", "ldurb", "sturb", "ldtrb", "sttrb",
+            "ldrh", "strh", "ldurh", "sturh", "ldtrh", "sttrh",
+            "ldrsb", "ldursb", "ldtrsb", "ldrsh", "ldursh", "ldtrsh",
+            "ldrsw", "ldursw", "ldtrsw", "prfm",
+        };
+        bool isLdSt = false;
+        for (auto* n : kLdSt) if (mn == n) { isLdSt = true; break; }
+        if (isLdSt) {
+            if (ops.size() != 2) return asmFail("load/store needs 2 operands");
+            // FP path: destination is an s/d register.
+            Reg r0;
+            if (parseReg(ops[0], r0) && (r0.k == 's' || r0.k == 'd')) {
+                if (mn != "ldr" && mn != "str" && mn != "ldur" &&
+                    mn != "stur")
+                    return asmFail("FP load/store only via ldr/str/ldur/stur");
+                const bool isD = (r0.k == 'd');
+                LdStSpec lspec;
+                const int fmode =
+                    (mn == "ldur" || mn == "stur") ? 1 : 0;
+                fpLdstSpec(mn[0] == 'l', isD, lspec, fmode);
+                const std::string& memTok = ops[1];
+                if (!memTok.empty() && memTok.front() != '[') {
+                    int64_t litOff;
+                    if (!pcRelOff(memTok, pc, litOff, err))
+                        return asmFail(err);
+                    return emitScalarLdSt(lspec, nullptr,
+                                          static_cast<uint32_t>(r0.n), litOff,
+                                          true, isD ? 3u : 2u);
+                }
+                MemOp mem;
+                if (!parseMem(memTok, mem, err)) return asmFail(err);
+                return emitScalarLdSt(lspec, &mem, static_cast<uint32_t>(r0.n),
+                                      0, true, isD ? 3u : 2u);
+            }
+            LdStSpec lspec;
+            bool dest64 = false;
+            uint32_t rt = 0;
+            bool prf = (mn == "prfm");
+            if (prf) {
+                static const char* const kPrf[6] = {
+                    "pldl1keep", "pldl1strm", "pldl2keep",
+                    "pldl2strm", "pldl3keep", "pldl3strm",
+                };
+                int64_t pv = -1;
+                for (int i = 0; i < 6; ++i)
+                    if (ops[0] == kPrf[i]) pv = i;
+                if (pv < 0 && !parseImm(ops[0], pv))
+                    return asmFail("bad prfop");
+                if (pv < 0 || pv > 31) return asmFail("prfop out of range");
+                rt = static_cast<uint32_t>(pv);
+            } else {
+                bool is64r;
+                if (!dpReg(ops[0], -1, is64r, rt, err)) return asmFail(err);
+                dest64 = is64r;
+            }
+            if (!ldstSpec(mn, prf ? true : dest64, lspec))
+                return asmFail("unsupported load/store mnemonic");
+            const std::string& memTok = ops[1];
+            if (!memTok.empty() && memTok.front() != '[') {
+                int64_t litOff;
+                if (!pcRelOff(memTok, pc, litOff, err)) return asmFail(err);
+                if (!lspec.isLoad) return asmFail("store has no literal form");
+                return emitScalarLdSt(lspec, nullptr, rt, litOff, false, 0);
+            }
+            MemOp mem;
+            if (!parseMem(memTok, mem, err)) return asmFail(err);
+            return emitScalarLdSt(lspec, &mem, rt, 0, false, 0);
+        }
+    }
+
+    // ---- load/store pair -------------------------------------------------------------
+    if (mn == "ldp" || mn == "stp" || mn == "ldnp" || mn == "stnp" ||
+        mn == "ldpsw") {
+        if (ops.size() != 3) return asmFail("pair needs 3 operands");
+        Reg r0, r1;
+        if (!parseReg(ops[0], r0) || !parseReg(ops[1], r1))
+            return asmFail("bad pair register");
+        MemOp mem;
+        if (!parseMem(ops[2], mem, err)) return asmFail(err);
+        if (r0.k == 's' || r0.k == 'd') {
+            if (r1.k != r0.k) return asmFail("pair registers must match");
+            return emitPair(mn, static_cast<uint32_t>(r0.n),
+                            static_cast<uint32_t>(r1.n), mem, true,
+                            r0.k == 'd', false);
+        }
+        if (mn == "ldpsw") {
+            if (r0.k != 'x' || r1.k != 'x')
+                return asmFail("ldpsw needs x registers");
+            return emitPair(mn, static_cast<uint32_t>(r0.n),
+                            static_cast<uint32_t>(r1.n), mem, false,
+                            false, true);
+        }
+        if ((r0.k == 'w') != (r1.k == 'w') || r0.k == 'p' || r0.k == 'z' ||
+            r0.k == 'y' || r1.k == 'p' || r1.k == 'z' || r1.k == 'y')
+            return asmFail("pair registers must be matching w/x");
+        const bool is64p = (r0.k == 'x');
+        return emitPair(mn, static_cast<uint32_t>(r0.n),
+                        static_cast<uint32_t>(r1.n), mem, false,
+                        false, is64p);
+    }
+
+    // ---- scalar FP data processing -----------------------------------------------------
+    {
+        static const char* const kFpArith[] = {
+            "fmul", "fdiv", "fadd", "fsub", "fmax", "fmin",
+        };
+        static const char* const kFpCvt[] = {
+            "scvtf", "ucvtf", "fcvtzs", "fcvtzu", "fcvtns", "fcvtnu",
+            "fcvtms", "fcvtmu", "fcvtps", "fcvtpu", "fcvtas", "fcvtau",
+        };
+        bool isFpOp = (mn == "fmov" || mn == "fneg" || mn == "fabs" ||
+                       mn == "fsqrt" || mn == "fcvt" || mn == "fcmp" ||
+                       mn == "fcmpe" || mn == "fccmp" || mn == "fccmpe" ||
+                       mn == "fcsel");
+        if (!isFpOp) {
+            for (auto* n : kFpArith) if (mn == n) { isFpOp = true; break; }
+            for (auto* n : kFpCvt) if (mn == n) { isFpOp = true; break; }
+        }
+        if (isFpOp) {
+            const uint32_t fpBase = 0x1e000000u | 0x200000u;
+            if (mn == "fmov") {
+                if (ops.size() != 2) return asmFail("fmov needs 2 operands");
+                Reg a, b;
+                if (!parseReg(ops[0], a))
+                    return asmFail("bad fmov operand");
+                const bool bIsReg = parseReg(ops[1], b);
+                if (!bIsReg && (a.k != 's' && a.k != 'd')) {
+                    // fmov w/x, s/d only — integer dest needs a reg source.
+                    return asmFail("bad fmov operand");
+                }
+                if (a.k == 's' || a.k == 'd') {
+                    const bool isD = (a.k == 'd');
+                    const uint32_t ftype = isD ? 1u : 0u;
+                    if (bIsReg) {
+                        if (b.k == 's' || b.k == 'd') {
+                            if ((b.k == 'd') != isD)
+                                return asmFail("fmov needs matching widths "
+                                               "(use fcvt)");
+                            return one(fpBase | (ftype << 22) | (4u << 12) |
+                                       (static_cast<uint32_t>(b.n) << 5) |
+                                       static_cast<uint32_t>(a.n));
+                        }
+                        if (b.k == 'w' || b.k == 'x' || b.k == 'y' ||
+                            b.k == 'z' || b.k == 'p') {
+                            const bool i64 =
+                                (b.k == 'x' || b.k == 'z' || b.k == 'p');
+                            if (static_cast<int>(i64) !=
+                                static_cast<int>(isD))
+                                return asmFail("fmov width mismatch "
+                                               "(w<->s, x<->d only)");
+                            return one(fpBase |
+                                       (static_cast<uint32_t>(i64) << 31) |
+                                       (ftype << 22) | (7u << 16) |
+                                       (static_cast<uint32_t>(b.n) << 5) |
+                                       static_cast<uint32_t>(a.n));
+                        }
+                        return asmFail("bad fmov operand");
+                    }
+                    int64_t imm;
+                    if (!parseImm(ops[1], imm))
+                        return asmFail("bad fmov immediate");
+                    const uint64_t want = static_cast<uint64_t>(imm);
+                    for (uint32_t i = 0; i < 256; ++i) {
+                        const uint32_t sign = (i >> 7) & 1;
+                        const uint32_t e = (i >> 4) & 7;
+                        const uint32_t frac = i & 0xf;
+                        uint64_t bits64;
+                        if (ftype == 0) {
+                            bits64 =
+                                (static_cast<uint64_t>(sign) << 31) |
+                                (static_cast<uint64_t>(
+                                     124u + ((e + 4) & 7)) << 23) |
+                                (static_cast<uint64_t>(frac) << 19);
+                            if ((bits64 & 0xffffffffull) !=
+                                (want & 0xffffffffull))
+                                continue;
+                        } else {
+                            bits64 =
+                                (static_cast<uint64_t>(sign) << 63) |
+                                (static_cast<uint64_t>(
+                                     1020u + ((e + 4) & 7)) << 52) |
+                                (static_cast<uint64_t>(frac) << 48);
+                            if (bits64 != want) continue;
+                        }
+                        return one(fpBase | (ftype << 22) | (1u << 12) |
+                                   (i << 13) |
+                                   static_cast<uint32_t>(a.n));
+                    }
+                    return asmFail("fmov immediate not encodable");
+                }
+                if (bIsReg &&
+                    (b.k == 's' || b.k == 'd') &&
+                    (a.k == 'w' || a.k == 'x' || a.k == 'y' || a.k == 'z' ||
+                     a.k == 'p')) {
+                    const bool i64 = (a.k == 'x' || a.k == 'z' || a.k == 'p');
+                    const bool isD = (b.k == 'd');
+                    if (static_cast<int>(i64) != static_cast<int>(isD))
+                        return asmFail("fmov width mismatch (w<->s, x<->d)");
+                    return one(fpBase | (static_cast<uint32_t>(i64) << 31) |
+                               ((isD ? 1u : 0u) << 22) | (6u << 16) |
+                               (static_cast<uint32_t>(b.n) << 5) |
+                               static_cast<uint32_t>(a.n));
+                }
+                return asmFail("bad fmov operands");
+            }
+            if (mn == "fneg" || mn == "fabs" || mn == "fsqrt" ||
+                mn == "fcvt") {
+                if (ops.size() != 2) return asmFail("bad operand count");
+                bool ad, bd;
+                uint32_t an, bn;
+                if (!fpReg(ops[0], ad, an, err)) return asmFail(err);
+                if (!fpReg(ops[1], bd, bn, err)) return asmFail(err);
+                uint32_t op2, opc;
+                uint32_t ftype = ad ? 1u : 0u;
+                if (mn == "fneg") { op2 = 4; opc = 1; }
+                else if (mn == "fabs") { op2 = 12; opc = 0; }
+                else if (mn == "fsqrt") { op2 = 12; opc = 1; }
+                else {
+                    if (ad == bd) return asmFail("fcvt needs s<->d");
+                    if (!ad) { op2 = 4; opc = 2; ftype = 1; }   // d -> s
+                    else { op2 = 12; opc = 2; ftype = 0; }      // s -> d
+                }
+                if (mn != "fcvt" && ad != bd)
+                    return asmFail("operand width mismatch");
+                return one(fpBase | (ftype << 22) | (op2 << 12) |
+                           (opc << 16) | (bn << 5) | an);
+            }
+            for (int i = 0; i < 6; ++i) {
+                if (mn == kFpArith[i]) {
+                    if (ops.size() != 3) return asmFail("bad operand count");
+                    bool ad, nd, md;
+                    uint32_t an, nn, mn2;
+                    if (!fpReg(ops[0], ad, an, err)) return asmFail(err);
+                    if (!fpReg(ops[1], nd, nn, err)) return asmFail(err);
+                    if (!fpReg(ops[2], md, mn2, err)) return asmFail(err);
+                    if (ad != nd || nd != md)
+                        return asmFail("operand width mismatch");
+                    const uint32_t ftype = ad ? 1u : 0u;
+                    return one(fpBase | (ftype << 22) |
+                               (static_cast<uint32_t>(i) << 12) |
+                               (0x2u << 10) | (mn2 << 16) | (nn << 5) | an);
+                }
+            }
+            if (mn == "fcmp" || mn == "fcmpe") {
+                if (ops.size() != 2) return asmFail("bad operand count");
+                bool nd, md;
+                uint32_t nn, mn2 = 0;
+                if (!fpReg(ops[0], nd, nn, err)) return asmFail(err);
+                const std::string& t = ops[1];
+                bool isZero = (t == "#0.0" || t == "0.0" || t == "#0" ||
+                               t == "0");
+                if (!isZero) {
+                    if (!fpReg(t, md, mn2, err)) return asmFail(err);
+                    if (nd != md) return asmFail("operand width mismatch");
+                }
+                const uint32_t ftype = nd ? 1u : 0u;
+                const uint32_t E = (mn == "fcmpe") ? 1u : 0u;
+                return one(fpBase | (ftype << 22) | (2u << 12) |
+                           (mn2 << 16) | (nn << 5) | (E << 4) |
+                           (isZero ? 8u : 0u));
+            }
+            if (mn == "fccmp" || mn == "fccmpe") {
+                if (ops.size() != 4) return asmFail("bad operand count");
+                bool nd, md;
+                uint32_t nn, mn2;
+                if (!fpReg(ops[0], nd, nn, err)) return asmFail(err);
+                if (!fpReg(ops[1], md, mn2, err)) return asmFail(err);
+                if (nd != md) return asmFail("operand width mismatch");
+                int64_t nzcv;
+                if (!parseImm(ops[2], nzcv) || nzcv < 0 || nzcv > 15)
+                    return asmFail("bad nzcv");
+                const int cond = condOf(lower(trim(ops[3])));
+                if (cond < 0) return asmFail("bad condition");
+                const uint32_t ftype = nd ? 1u : 0u;
+                const uint32_t E = (mn == "fccmpe") ? 1u : 0u;
+                return one(fpBase | (ftype << 22) | (static_cast<uint32_t>(cond) << 12) |
+                           (0x1u << 10) | (mn2 << 16) | (nn << 5) |
+                           (static_cast<uint32_t>(nzcv)) | (E << 4));
+            }
+            if (mn == "fcsel") {
+                if (ops.size() != 4) return asmFail("bad operand count");
+                bool ad, nd, md;
+                uint32_t an, nn, mn2;
+                if (!fpReg(ops[0], ad, an, err)) return asmFail(err);
+                if (!fpReg(ops[1], nd, nn, err)) return asmFail(err);
+                if (!fpReg(ops[2], md, mn2, err)) return asmFail(err);
+                if (ad != nd || nd != md)
+                    return asmFail("operand width mismatch");
+                const int cond = condOf(lower(trim(ops[3])));
+                if (cond < 0) return asmFail("bad condition");
+                const uint32_t ftype = ad ? 1u : 0u;
+                return one(fpBase | (ftype << 22) | (static_cast<uint32_t>(cond) << 12) |
+                           (0x3u << 10) | (mn2 << 16) | (nn << 5) | an);
+            }
+            for (int i = 0; i < 12; ++i) {
+                if (mn != kFpCvt[i]) continue;
+                if (ops.size() != 2) return asmFail("bad operand count");
+                uint32_t opc, rmode;
+                if (i == 0) { opc = 2; rmode = 0; }
+                else if (i == 1) { opc = 3; rmode = 0; }
+                else if (i <= 9) {
+                    // fcvt{z,n,m,p}{s,u}: idx 0..7 = z,n,m,p x s,u.
+                    // rmode = {z:3,n:0,m:2,p:1}; opc 0=s 1=u.
+                    static const uint32_t rm_[4] = {3, 0, 2, 1};
+                    const int idx = i - 2;
+                    rmode = rm_[idx >> 1];
+                    opc = (idx & 1) ? 1u : 0u;
+                } else {
+                    opc = (i == 10) ? 4u : 5u;
+                    rmode = 0;
+                }
+                const bool toFp = (opc == 2 || opc == 3);
+                if (toFp) {
+                    bool fd; uint32_t fr;
+                    if (!fpReg(ops[0], fd, fr, err)) return asmFail(err);
+                    Reg g;
+                    if (!parseReg(ops[1], g) ||
+                        !(g.k == 'w' || g.k == 'x' || g.k == 'y' || g.k == 'z' ||
+                          g.k == 'p'))
+                        return asmFail("expected int register");
+                    const bool i64 = (g.k == 'x' || g.k == 'z' || g.k == 'p');
+                    return one(fpBase | (static_cast<uint32_t>(i64) << 31) |
+                               ((fd ? 1u : 0u) << 22) | (opc << 16) |
+                               (rmode << 19) | (static_cast<uint32_t>(g.n) << 5) |
+                               fr);
+                }
+                Reg g;
+                if (!parseReg(ops[0], g) ||
+                    !(g.k == 'w' || g.k == 'x' || g.k == 'y' || g.k == 'z' ||
+                      g.k == 'p'))
+                    return asmFail("expected int register");
+                bool fd; uint32_t fr;
+                if (!fpReg(ops[1], fd, fr, err)) return asmFail(err);
+                const bool i64 = (g.k == 'x' || g.k == 'z' || g.k == 'p');
+                return one(fpBase | (static_cast<uint32_t>(i64) << 31) |
+                           ((fd ? 1u : 0u) << 22) | (opc << 16) |
+                           (rmode << 19) | (fr << 5) |
+                           static_cast<uint32_t>(g.n));
+            }
+            return asmFail("unhandled FP mnemonic");
+        }
+    }
+
+    return asmFail("unknown mnemonic '" + mn + "'");
+}
+
+}  // namespace asm_detail
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+inline Result<std::vector<uint8_t>> assembleInsnArm64(std::string_view text,
+                                                       Addr pc) {
+    std::string s = std::string(text);
+    const auto cpos = s.find("//");
+    if (cpos != std::string::npos) s.resize(cpos);
+    s = std::string(asm_detail::trim(s));
+    if (s.empty()) return asm_detail::asmFail("empty instruction");
+    if (s.find('\n') != std::string::npos || s.find(';') != std::string::npos)
+        return asm_detail::asmFail("assembleInsnArm64 takes a single line "
+                                   "(use assembleBlockArm64 for blocks)");
+    return asm_detail::encode(s, pc);
+}
+
+inline Result<std::vector<uint8_t>> assembleBlockArm64(std::string_view text,
+                                                        Addr pc) {
+    std::vector<uint8_t> out;
+    Addr cur = pc;
+    int line = 0;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t end = text.find('\n', pos);
+        if (end == std::string_view::npos) end = text.size();
+        std::string_view raw = text.substr(pos, end - pos);
+        // Split on ';' as well.
+        size_t p = 0;
+        while (p <= raw.size()) {
+            size_t e = raw.find(';', p);
+            if (e == std::string_view::npos) e = raw.size();
+            std::string chunk = std::string(raw.substr(p, e - p));
+            const auto cpos = chunk.find("//");
+            if (cpos != std::string::npos) chunk.resize(cpos);
+            chunk = std::string(asm_detail::trim(chunk));
+            ++line;
+            if (!chunk.empty()) {
+                auto r = assembleInsnArm64(chunk, cur);
+                if (!r.ok)
+                    return asm_detail::asmFailAt(r.error, line);
+                out.insert(out.end(), r.value.begin(), r.value.end());
+                cur += 4;
+            }
+            if (e == raw.size()) break;
+            p = e + 1;
+        }
+        if (end == text.size()) break;
+        pos = end + 1;
+        if (pos > text.size()) break;
+    }
+    return Result<std::vector<uint8_t>>::success(std::move(out));
+}
+
+}  // namespace arm64
+}  // namespace dc

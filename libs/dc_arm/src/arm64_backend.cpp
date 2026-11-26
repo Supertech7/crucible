@@ -21,6 +21,7 @@
 
 #include "dc/arch_backend.hpp"
 #include "dc/arm64.hpp"
+#include "dc/arm64_asm.hpp"
 
 #include "arm64_common.hpp"   // kScArmBase (same-directory src header)
 
@@ -93,7 +94,12 @@ public:
         return lift(decoded.insn);
     }
 
-    // assemble() inherits the default "not supported".
+    Result<std::vector<uint8_t>> assemble(std::string_view text,
+                                          Addr pc) const override {
+        return arm64::assembleInsnArm64(text, pc);
+    }
+
+    bool canAssemble() const override { return true; }
 };
 
 }  // namespace
