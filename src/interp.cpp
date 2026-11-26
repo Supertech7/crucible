@@ -1228,6 +1228,23 @@ bool Emulator::rewind(uint64_t nSteps) {
     return true;
 }
 
+bool Emulator::rewindTo(Addr pc) {
+    if (!traceOn_ || traceMode_ == TraceMode::PcOnly) return false;
+    const size_t sz = trace_.size();
+    // Most recent record executed at `pc`: undoing the sz - j newest
+    // records leaves the post-state of record j-1, whose nextPc is
+    // exactly record[j].pc (contiguous execution). j == 0 delegates to
+    // the rewind-to-base path inside rewind(sz).
+    for (size_t j = sz; j-- > 0;) {
+        if (trace_[j].pc == pc) return rewind(sz - j);
+    }
+    // No retained record ran at `pc`; the trace base is the deepest
+    // reachable point (rewind(sz) itself enforces the no-wraparound
+    // rule and the empty-trace no-op).
+    if (pc == traceBase_.pc) return rewind(sz);
+    return false;
+}
+
 int Emulator::stepOver(uint64_t stepBudget) {
     const Addr callPc = sim_.pc;
     const int rc = step(stepBudget);

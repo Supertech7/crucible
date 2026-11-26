@@ -17,6 +17,8 @@
 //                p/P single-register access.
 //   memory       m/M/X byte-granular little-endian access.
 //   control      c/s continue/step, vCont?/vCont;c;s, k kill, D detach.
+//   reverse      bs/bc backward step/continue over the Emulator
+//                execution trace (time travel — see below).
 //   breakpoints  Z0/z0 + Z1/z1 -> a pc-match software breakpoint set
 //                (checked before every step; the interpreter cannot
 //                trap, so "hardware" breakpoints are emulated the same
@@ -49,6 +51,40 @@
 //   * Watchpoints do not interrupt Emulator::step mid-instruction;
 //     they are detected between steps (fine-grained enough for the
 //     interpreter, which is not preemptible anyway).
+//
+// Reverse debugging (time travel): RSP has no vCont reverse action —
+// the standard mechanism (used by gdbserver/rr/QEMU record-replay and
+// documented in the GDB manual's "bc"/"bs" packets) is: qSupported
+// advertises `ReverseStep+;ReverseContinue+`, then GDB's
+// reverse-stepi/reverse-nexti/reverse-continue send the `bs`/`bc`
+// packets and expect ordinary stop replies.
+//   * Negotiating qSupported (with a nonzero trace capacity) starts a
+//     WritesOnly Emulator trace automatically — rewind needs the
+//     per-step post-state and write old-values; Full's insn bytes are
+//     not required. Set the capacity with setTraceCapacity() BEFORE
+//     qSupported/reset or the first reverse command; default 64K
+//     records. reset() restarts the trace, so rewind history does not
+//     survive a reset (same as gdb's record-btrace bound to a run).
+//   * `bs` = Emulator::rewind(1): lands on the undone instruction's pc
+//     in its pre-execution state. `bc` = rewind(1) repeated until a
+//     breakpoint pc, a write-watchpoint restore, or the trace base.
+//     Trace-base exhaustion (or bs/bc with no usable history) replies
+//     `T05replaylog:begin;thread:1;` — the standard "start of replay
+//     log" stop (GDB manual, Stop Reply Packets).
+//   * Watchpoints in reverse: rewind() restores each store's oldValue
+//     via patchMem, bypassing noteAccess, so hits are synthesized
+//     server-side from the undone record's writes. Only WRITE
+//     watchpoints can fire (reads leave no undo data); the reported
+//     WatchHit::value is the RESTORED old value, and WatchHit::pc is
+//     the undone instruction's pc. `bs` reports a watch hit like a
+//     forward `s` does; `bc` stops on it like `c`.
+//   * Limitations: register/memory writes issued through G/P/M/X while
+//     stopped are not trace records — rewinding past them restores
+//     traced state only (they are lost). Reverse continue cannot stop
+//     on fault/syscall/halt boundaries (those are not "locations" in
+//     the trace); it stops at breakpoints, write-watch restores, or
+//     the log begin. GDB's reverse-nexti is implemented client-side
+//     via repeated bs/bc, so it works without extra packets.
 
 #include "dc/interp.hpp"
 
@@ -101,6 +137,7 @@ enum class GdbStopReason : uint8_t {
     Breakpoint,   // pc matched a Z0/Z1 breakpoint
     Watchpoint,   // Emulator watchpoint hit during a step
     Exit,         // pc reached kEmuHalt (clean return)
+    ReplayEnd,    // reverse execution hit the trace base (replaylog:begin)
     Fault,        // Emulator memory/encoding fault (rc -1)
     Syscall,      // ecall/ebreak reached (rc -3)
     Budget,       // step budget exhausted (rc -2)
@@ -138,6 +175,20 @@ public:
     void setStepOverMode(bool on) { stepOverMode_ = on; }
     bool stepOverMode() const { return stepOverMode_; }
 
+    // Reverse-debugging trace capacity (Emulator::startTrace bound, in
+    // records). Negotiating qSupported starts a WritesOnly trace with
+    // this capacity; 0 disables the ReverseStep/ReverseContinue
+    // advertisement (a stray bs/bc then finds no trace and reports
+    // replaylog:begin). Call before qSupported or
+    // the first reverse command — changing it later only affects a
+    // trace that has not been started yet.
+    void setTraceCapacity(uint64_t capacity) { traceCap_ = capacity; }
+    uint64_t traceCapacity() const { return traceCap_; }
+    // True once qSupported negotiated reverse debugging (or a reverse
+    // command forced it): the emulator is recording a rewind-capable
+    // trace.
+    bool reverseEnabled() const { return reverseOn_; }
+
     // Debugger-side state for hosts/tests.
     GdbStopReason lastStopReason() const { return lastStop_; }
     bool exited() const { return lastStop_ == GdbStopReason::Exit; }
@@ -174,7 +225,16 @@ private:
     std::string cmdMemWriteBin(const std::string& arg);     // X..
     std::string cmdContinue(const std::string& arg, bool step);
     std::string cmdVCont(const std::string& arg);
+    std::string cmdReverseStep();      // bs
+    std::string cmdReverseContinue();  // bc
     std::string runTarget(bool singleStep);
+    // Starts (or keeps) the WritesOnly rewind trace used by bs/bc.
+    void ensureTrace();
+    // One backward step: emu_.rewind(1) plus server-side synthesis of
+    // write-watchpoint hits from the undone record's stores (rewind
+    // bypasses Emulator::noteAccess). Sets lastWatchHit_/haveWatchHit_
+    // on a hit. Returns false when the trace cannot go further back.
+    bool reverseStepOnce();
 
     std::string stopReply() const;
     bool bpHit(Addr pc) const;
@@ -195,6 +255,11 @@ private:
     bool stepOverMode_ = false;
     bool killed_ = false;
     bool detached_ = false;
+    // Reverse-debugging state: reverseOn_ latches once qSupported (or
+    // a bs/bc packet) negotiates it; traceCap_ bounds the Emulator
+    // trace started by ensureTrace() (0 = reverse disabled).
+    bool reverseOn_ = false;
+    uint64_t traceCap_ = 65536;
 
     // Z0/Z1 software breakpoints (pc match).
     std::vector<Addr> breakpoints_;

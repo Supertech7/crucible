@@ -401,6 +401,138 @@ void testVContAndErrors() {
     CHECK(f2.srv.dispatch("z0") == "E01");             // malformed
 }
 
+void testReverseStep() {
+    Fixture f(textA(), "progA-rev");
+    CHECK(f.ok);
+    // qSupported negotiates reverse debugging and starts the trace.
+    const std::string sup = f.srv.dispatch("qSupported");
+    CHECK(sup.find("ReverseStep+") != std::string::npos);
+    CHECK(sup.find("ReverseContinue+") != std::string::npos);
+    CHECK(f.srv.reverseEnabled());
+    CHECK(f.emu.tracing());
+    CHECK(f.emu.traceMode() == dc::TraceMode::WritesOnly);
+    // Malformed/unknown reverse-ish packets.
+    CHECK(f.srv.dispatch("b") == "");
+    CHECK(f.srv.dispatch("bsx") == "");
+    CHECK(f.srv.dispatch("bc ") == "");
+    // Run to exit, then walk back one instruction at a time.
+    CHECK(f.srv.dispatch("c") == "W00");
+    CHECK(f.emu.pc() == dc::kEmuHalt);
+    // bs undoes jalr@0x1010 -> pc back at the ret insn, pre-state.
+    CHECK(f.srv.dispatch("bs") == "T05thread:1;");
+    CHECK(f.emu.pc() == 0x1010);
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Step);
+    CHECK(f.emu.reg(10) == 42);  // a0 survives (addi still "executed")
+    // bs undoes lw@0x100c.
+    CHECK(f.srv.dispatch("bs") == "T05thread:1;");
+    CHECK(f.emu.pc() == 0x100c);
+    // bs undoes sw@0x1008 -> the store is reverted to seed bytes.
+    CHECK(f.srv.dispatch("bs") == "T05thread:1;");
+    CHECK(f.emu.pc() == 0x1008);
+    uint64_t v = 0;
+    CHECK(f.emu.readMem(0x2000, 4, v));
+    CHECK(v == 0x14131211u);  // data16(0x11) seed, sw undone
+    CHECK(f.emu.reg(11) == 0x2000);  // a1 still live
+    // bs undoes lui@0x1004 -> a1 cleared.
+    CHECK(f.srv.dispatch("bs") == "T05thread:1;");
+    CHECK(f.emu.pc() == 0x1004);
+    CHECK(f.emu.reg(11) == 0);
+    // bs undoes addi@0x1000 -> back at the entry state.
+    CHECK(f.srv.dispatch("bs") == "T05thread:1;");
+    CHECK(f.emu.pc() == 0x1000);
+    CHECK(f.emu.steps() == 0);
+    CHECK(f.emu.reg(10) == 0);
+    // One more bs runs off the beginning of the replay log.
+    CHECK(f.srv.dispatch("bs") == "T05replaylog:begin;thread:1;");
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::ReplayEnd);
+    // Forward stepping from the base re-records the trace.
+    CHECK(f.srv.dispatch("s") == "T05thread:1;");
+    CHECK(f.emu.pc() == 0x1004);
+    CHECK(f.emu.tracing());
+}
+
+void testReverseContinue() {
+    // Breakpoint: bc rewinds until the bp pc in pre-instruction state.
+    Fixture f(textA(), "progA-bc");
+    CHECK(f.ok);
+    f.srv.dispatch("qSupported");
+    CHECK(f.srv.dispatch("Z01008,1") == "OK");  // bp at the sw
+    CHECK(f.srv.dispatch("c") == "T05thread:1;");
+    CHECK(f.emu.pc() == 0x1008);
+    CHECK(f.srv.dispatch("s") == "T05thread:1;");  // execute sw -> 0x100c
+    CHECK(f.srv.dispatch("c") == "W00");
+    // bc: undo jalr, lw, then stop at bp 0x1008 (sw undone -> seed mem).
+    CHECK(f.srv.dispatch("bc") == "T05thread:1;");
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Breakpoint);
+    CHECK(f.emu.pc() == 0x1008);
+    uint64_t v = 0;
+    CHECK(f.emu.readMem(0x2000, 4, v));
+    CHECK(v == 0x14131211u);
+    // bc again runs off the log begin.
+    CHECK(f.srv.dispatch("bc") == "T05replaylog:begin;thread:1;");
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::ReplayEnd);
+    CHECK(f.emu.pc() == 0x1000);
+    CHECK(f.emu.steps() == 0);
+
+    // Write watchpoint: bc/bs report the RESTORED old value.
+    Fixture f2(textA(), "progA-bcwp");
+    CHECK(f2.ok);
+    f2.srv.dispatch("qSupported");
+    CHECK(f2.srv.dispatch("Z22000,4") == "OK");
+    CHECK(f2.srv.dispatch("c") == "T05watch:2000:4;thread:1;");
+    // Forward stop: sw executed, a0=42 stored at 0x2000.
+    CHECK(f2.emu.pc() == 0x100c);
+    CHECK(f2.emu.readMem(0x2000, 4, v));
+    CHECK(v == 42);
+    // bs undoes the sw: watch hit synthesized with oldValue = seed.
+    CHECK(f2.srv.dispatch("bs") == "T05watch:2000:4;thread:1;");
+    CHECK(f2.srv.lastStopReason() == dc::GdbStopReason::Watchpoint);
+    const dc::WatchHit* hit = f2.srv.lastWatchHit();
+    CHECK(hit != nullptr);
+    CHECK(hit->watchAddr == 0x2000);
+    CHECK(hit->write);
+    CHECK(hit->pc == 0x1008);
+    CHECK(hit->value == 0x14131211u);  // restored OLD value, not 42
+    CHECK(f2.emu.pc() == 0x1008);
+    CHECK(f2.emu.readMem(0x2000, 4, v));
+    CHECK(v == 0x14131211u);
+    // Read watchpoints cannot fire in reverse (no undo data for reads).
+    Fixture f3(textA(), "progA-bcrw");
+    CHECK(f3.ok);
+    f3.srv.dispatch("qSupported");
+    CHECK(f3.srv.dispatch("Z32000,4") == "OK");
+    CHECK(f3.srv.dispatch("c") == "T05watch:2000:4;thread:1;");  // lw hit
+    CHECK(f3.emu.pc() == 0x1010);
+    // bs undoes the lw: no synthesized hit -> plain step stop.
+    CHECK(f3.srv.dispatch("bs") == "T05thread:1;");
+    CHECK(f3.srv.lastStopReason() == dc::GdbStopReason::Step);
+    CHECK(f3.emu.pc() == 0x100c);
+}
+
+void testRewindTo() {
+    Fixture f(textA(), "progA-rwto");
+    CHECK(f.ok);
+    f.srv.dispatch("qSupported");
+    CHECK(f.srv.dispatch("c") == "W00");
+    // rewindTo lands in the pre-instruction state at the pc: undoing
+    // jalr/lw/sw leaves pc=0x1008 with a0/a1 set and seed memory.
+    CHECK(f.emu.rewindTo(0x1008));
+    CHECK(f.emu.pc() == 0x1008);
+    CHECK(f.emu.steps() == 2);
+    CHECK(f.emu.reg(10) == 42);
+    CHECK(f.emu.reg(11) == 0x2000);
+    uint64_t v = 0;
+    CHECK(f.emu.readMem(0x2000, 4, v));
+    CHECK(v == 0x14131211u);
+    // No record ran at 0x9999 -> false, state untouched.
+    CHECK(!f.emu.rewindTo(0x9999));
+    CHECK(f.emu.pc() == 0x1008);
+    // Trace base pc rewinds fully.
+    CHECK(f.emu.rewindTo(0x1000));
+    CHECK(f.emu.pc() == 0x1000);
+    CHECK(f.emu.steps() == 0);
+}
+
 void testKillDetach() {
     Fixture f(textA(), "progA-kill");
     CHECK(f.ok);
@@ -534,6 +666,9 @@ int main() {
     run("watchpoints", testWatchpoints);
     run("stepOver", testStepOverMode);
     run("vcont", testVContAndErrors);
+    run("reverseStep", testReverseStep);
+    run("reverseContinue", testReverseContinue);
+    run("rewindTo", testRewindTo);
     run("killdetach", testKillDetach);
     run("pipeServe", testPipeServe);
     run("pipeMalformed", testPipeMalformedAndEscapes);

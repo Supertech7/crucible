@@ -144,6 +144,7 @@ void GdbRspServer::reset(Addr entry, const std::vector<uint32_t>& args) {
     detached_ = false;
     // Breakpoints and watchpoint specs intentionally survive reset —
     // they are host configuration, not machine state.
+    if (reverseOn_) ensureTrace();  // reset() dropped the trace
 }
 
 bool GdbRspServer::hasBreakpoint(Addr addr) const {
@@ -322,6 +323,11 @@ std::string GdbRspServer::stopReply() const {
                        ";thread:1;";
             }
             return "T05thread:1;";
+        case GdbStopReason::ReplayEnd:
+            // Standard "start of replay log" stop (GDB manual, Stop
+            // Reply Packets): reverse execution ran off the oldest
+            // retained trace record.
+            return "T05replaylog:begin;thread:1;";
         case GdbStopReason::None:
         case GdbStopReason::Entry:
         case GdbStopReason::Step:
@@ -572,6 +578,97 @@ std::string GdbRspServer::cmdVCont(const std::string& arg) {
 }
 
 // ---------------------------------------------------------------------------
+// Reverse execution (bs/bc over the Emulator trace)
+// ---------------------------------------------------------------------------
+
+void GdbRspServer::ensureTrace() {
+    reverseOn_ = true;
+    if (traceCap_ == 0) return;
+    // Keep an existing rewind-capable trace (it may already hold
+    // history); only (re)start when tracing is off or in PcOnly mode.
+    if (emu_.tracing() && emu_.traceMode() != TraceMode::PcOnly &&
+        emu_.traceCapacity() == traceCap_)
+        return;
+    emu_.startTrace(TraceMode::WritesOnly, traceCap_);
+}
+
+// Rewinds exactly one traced instruction and synthesizes write-
+// watchpoint hits from the undone record's stores: Emulator::rewind
+// restores memory via patchMem, which bypasses noteAccess, so the
+// server checks the popped record's writes against the configured
+// watchpoint specs itself. The reported hit value is the RESTORED
+// oldValue (what the watched bytes held before the undone store).
+bool GdbRspServer::reverseStepOnce() {
+    if (!emu_.tracing() || emu_.traceMode() == TraceMode::PcOnly)
+        return false;
+    const auto& tr = emu_.trace();
+    if (tr.empty()) return false;
+    const TraceRecord undone = tr.back();  // copy: rewind() pops it
+    if (!emu_.rewind(1)) return false;
+    haveWatchHit_ = false;
+    for (const auto& w : undone.writes) {
+        const uint64_t wb = w.addr;
+        const uint64_t we = wb + w.size;
+        for (const auto& spec : watchSpecs_) {
+            if (spec.kind == WatchKind::Read) continue;  // no undo data
+            const uint64_t sb = spec.addr;
+            const uint64_t se = sb + spec.size;
+            if (wb < se && we > sb) {
+                lastWatchHit_ = WatchHit{spec.addr, undone.pc, true,
+                                         w.addr, w.size, w.oldValue};
+                haveWatchHit_ = true;
+            }
+        }
+    }
+    return true;
+}
+
+std::string GdbRspServer::cmdReverseStep() {
+    // bs — backward single step (RSP "bs" packet, no parameters).
+    if (!started_) {
+        lastStop_ = GdbStopReason::Fault;
+        return stopReply();
+    }
+    ensureTrace();
+    emu_.clearWatchHits();
+    haveWatchHit_ = false;
+    if (!reverseStepOnce()) {
+        lastStop_ = GdbStopReason::ReplayEnd;
+        return stopReply();
+    }
+    lastStop_ = haveWatchHit_ ? GdbStopReason::Watchpoint
+                              : GdbStopReason::Step;
+    return stopReply();
+}
+
+std::string GdbRspServer::cmdReverseContinue() {
+    // bc — backward continue: rewind until a breakpoint/watchpoint or
+    // the trace base. Deliberately NOT guarded by exited(): rewinding
+    // from kEmuHalt is the primary time-travel use case.
+    if (!started_) {
+        lastStop_ = GdbStopReason::Fault;
+        return stopReply();
+    }
+    ensureTrace();
+    emu_.clearWatchHits();
+    haveWatchHit_ = false;
+    for (;;) {
+        if (!reverseStepOnce()) {
+            lastStop_ = GdbStopReason::ReplayEnd;
+            return stopReply();
+        }
+        if (haveWatchHit_) {
+            lastStop_ = GdbStopReason::Watchpoint;
+            return stopReply();
+        }
+        if (bpHit(emu_.pc())) {
+            lastStop_ = GdbStopReason::Breakpoint;
+            return stopReply();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Dispatch
 // ---------------------------------------------------------------------------
 
@@ -605,8 +702,17 @@ std::string GdbRspServer::dispatch(const std::string& p) {
         case 'Q': {
             const std::string q = p;  // keep full payload for matching
             if (q == "qSupported" || q.rfind("qSupported:", 0) == 0) {
-                return "PacketSize=1024;QStartNoAckMode+;swbreak+;"
-                       "hwbreak+;vContSupported+";
+                std::string r =
+                    "PacketSize=1024;QStartNoAckMode+;swbreak+;"
+                    "hwbreak+;vContSupported+";
+                if (traceCap_ != 0) {
+                    // ReverseStep/ReverseContinue are the standard
+                    // qSupported features for RSP reverse debugging;
+                    // GDB then drives us with bs/bc packets.
+                    r += ";ReverseStep+;ReverseContinue+";
+                    ensureTrace();
+                }
+                return r;
             }
             if (q == "QStartNoAckMode") {
                 noAckMode_ = true;
@@ -625,6 +731,10 @@ std::string GdbRspServer::dispatch(const std::string& p) {
             if (p.rfind("vCont", 0) == 0 || p == "vMustReplyEmpty")
                 return cmdVCont(p);
             return "";  // other v* packets -> unsupported
+        case 'b':  // bs/bc — backward step/continue (reverse debugging)
+            if (p == "bs") return cmdReverseStep();
+            if (p == "bc") return cmdReverseContinue();
+            return "";
         case 'Z':
         case 'z': {
             // Z<type>,<addr>,<aux>: type 0/1 = breakpoints (aux is the

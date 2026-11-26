@@ -278,6 +278,16 @@ public:
     const std::deque<TraceRecord>& trace() const { return trace_; }
     bool rewind(uint64_t nSteps);
     bool stepBack() { return rewind(1); }
+    // rewindTo(pc) is a targeted rewind: it finds the most recent
+    // retained TraceRecord whose instruction pc == `pc` and rewinds to
+    // just before that instruction executed — afterwards pc() == `pc`
+    // and regs/fregs/memory/CSR reflect the pre-instruction state (the
+    // same post-state rewind() produces for that point). When no
+    // retained record ran at `pc` but `pc` equals the trace base pc,
+    // it rewinds to the base; otherwise it returns false (no state
+    // change). Returns false too when tracing is off, the mode is
+    // PcOnly, or the ring has wrapped past the needed history.
+    bool rewindTo(Addr pc);
 
     // Machine state accessors for debugger views.
     Addr pc() const { return sim_.pc; }
