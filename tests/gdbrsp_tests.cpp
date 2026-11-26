@@ -245,7 +245,7 @@ void testHandshakeAndThreads() {
     CHECK(f.srv.dispatch("qSymbol::") == "OK");
     CHECK(f.srv.dispatch("qFooBar") == "");       // unknown q -> empty
     CHECK(f.srv.dispatch("vMustReplyEmpty") == "");
-    CHECK(f.srv.dispatch("vCont?") == "vCont;c;s");
+    CHECK(f.srv.dispatch("vCont?") == "vCont;c;C;s;S;t;r");
 }
 
 void testRegs() {
@@ -399,6 +399,91 @@ void testVContAndErrors() {
     CHECK(f2.srv.dispatch("sxyz") == "E01");
     CHECK(f2.srv.dispatch("Z9,1000,4") == "E01");      // bad bp type
     CHECK(f2.srv.dispatch("z0") == "E01");             // malformed
+    CHECK(f2.srv.dispatch("vCont;rx") == "E01");       // bad range
+    CHECK(f2.srv.dispatch("vCont;t1") == "E01");       // t takes no arg
+}
+
+void testVContRangeAndStop() {
+    // Program A pcs: 0x1000,0x1004,0x1008,0x100c,0x1010 then halt.
+    Fixture f(textA(), "progA-range");
+    CHECK(f.ok);
+    // Range [0x1000,0x100c): steps 0x1000->0x1004->0x1008->0x100c, stops
+    // when pc reaches the exclusive end.
+    CHECK(f.srv.dispatch("vCont;r1000,100c") == "T05thread:1;");
+    CHECK(f.emu.pc() == 0x100c);
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Continue);
+    // Empty range degenerates to a single step.
+    CHECK(f.srv.dispatch("vCont;r100c,100c") == "T05thread:1;");
+    CHECK(f.emu.pc() == 0x1010);
+    // Range [0x1010,0x2000): the ret lands on kEmuHalt which is out of
+    // range -> plain stop; the NEXT run command reports W00.
+    CHECK(f.srv.dispatch("vCont;r1010,2000") == "T05thread:1;");
+    CHECK(f.emu.pc() == dc::kEmuHalt);
+    CHECK(f.srv.dispatch("c") == "W00");
+    CHECK(f.srv.exited());
+
+    // 't' action: stop reply without running.
+    Fixture f2(textA(), "progA-vct");
+    CHECK(f2.ok);
+    CHECK(f2.srv.dispatch("vCont;t") == "T05thread:1;");
+    CHECK(f2.emu.pc() == 0x1000);
+    CHECK(f2.srv.dispatch("vCont;c;1") == "W00");  // thread-id suffix ok
+    CHECK(f2.srv.exited());
+
+    // Breakpoint inside the range still stops the range step.
+    Fixture f3(textA(), "progA-rangebp");
+    CHECK(f3.ok);
+    CHECK(f3.srv.dispatch("Z01004,1") == "OK");
+    CHECK(f3.srv.dispatch("vCont;r1000,1010") == "T05thread:1;");
+    CHECK(f3.srv.lastStopReason() == dc::GdbStopReason::Breakpoint);
+    CHECK(f3.emu.pc() == 0x1004);
+}
+
+void testQXfer() {
+    Fixture f(textA(), "progA-xfer");
+    CHECK(f.ok);
+    // features annex: whole XML fits in one chunk -> 'l' reply.
+    const std::string xml =
+        f.srv.dispatch("qXfer:features:read:target.xml:0,fff");
+    CHECK(xml.size() > 2 && xml[0] == 'l');
+    CHECK(xml.find("riscv:rv32") != std::string::npos);
+    CHECK(xml.find("org.gnu.gdb.riscv.cpu") != std::string::npos);
+    CHECK(xml.find("name=\"pc\"") != std::string::npos);
+    CHECK(xml.find("name=\"a0\"") != std::string::npos);
+    CHECK(xml.find("name=\"zero\"") != std::string::npos);
+    // 33 registers declared.
+    size_t regCount = 0;
+    for (size_t pos = 0; (pos = xml.find("<reg ", pos)) != std::string::npos;
+         ++pos)
+        ++regCount;
+    CHECK(regCount == 33);
+    // Chunked read: small window -> 'm' then 'l'.
+    const std::string c1 =
+        f.srv.dispatch("qXfer:features:read:target.xml:0,10");
+    CHECK(c1.size() == 17 && c1[0] == 'm');  // 'm' + 16 bytes
+    const std::string c2 =
+        f.srv.dispatch("qXfer:features:read:target.xml:10,10");
+    CHECK(c2.size() == 17 && c2[0] == 'm');
+    // Offset past the end -> empty 'l' chunk.
+    CHECK(f.srv.dispatch("qXfer:features:read:target.xml:fff0,10") == "l");
+    // threads annex.
+    const std::string th =
+        f.srv.dispatch("qXfer:threads:read:read:0,fff");
+    CHECK(th == "l<threads><thread id=\"1\"/></threads>");
+    // libraries annex: empty list.
+    CHECK(f.srv.dispatch("qXfer:libraries:read:read:0,fff") == "l");
+    // exec-file / unknown annex -> unsupported (empty reply).
+    CHECK(f.srv.dispatch("qXfer:exec-file:read:exec-file:0,fff") == "");
+    CHECK(f.srv.dispatch("qXfer:osdata:read:processes:0,fff") == "");
+    // Malformed range -> E01.
+    CHECK(f.srv.dispatch("qXfer:features:read:target.xml:xyz") == "E01");
+    CHECK(f.srv.dispatch("qXfer:features:read") == "");
+    // Misc query additions.
+    CHECK(f.srv.dispatch("qThreadExtraInfo,1") == "OK");
+    // vCtrlC -> stop reply; vKill -> OK + killed.
+    CHECK(f.srv.dispatch("vCtrlC") == "T05thread:1;");
+    CHECK(f.srv.dispatch("vKill") == "OK");
+    CHECK(f.srv.killed());
 }
 
 void testReverseStep() {
@@ -666,6 +751,8 @@ int main() {
     run("watchpoints", testWatchpoints);
     run("stepOver", testStepOverMode);
     run("vcont", testVContAndErrors);
+    run("vcontRange", testVContRangeAndStop);
+    run("qXfer", testQXfer);
     run("reverseStep", testReverseStep);
     run("reverseContinue", testReverseContinue);
     run("rewindTo", testRewindTo);

@@ -16,7 +16,13 @@
 //   registers    g/G (x0-x31 + pc, 32-bit LE words — see note below),
 //                p/P single-register access.
 //   memory       m/M/X byte-granular little-endian access.
-//   control      c/s continue/step, vCont?/vCont;c;s, k kill, D detach.
+//   control      c/s continue/step, vCont?/vCont with c;C;s;S;t;r
+//                actions (r = range step), k/vKill kill, D detach,
+//                vCtrlC interrupt.
+//   objects      qXfer:features:read (minimal RV32 target description
+//                XML — org.gnu.gdb.riscv.cpu, x0-x31 + pc),
+//                qXfer:threads:read, qXfer:libraries:read (empty),
+//                qThreadExtraInfo.
 //   reverse      bs/bc backward step/continue over the Emulator
 //                execution trace (time travel — see below).
 //   breakpoints  Z0/z0 + Z1/z1 -> a pc-match software breakpoint set
@@ -30,8 +36,9 @@
 //
 // Register-file width assumption: the `g`/`G`/`p`/`P` packets describe
 // 33 little-endian 32-bit words — x0..x31 followed by pc. This matches
-// the RV32IMC ILP32 target; f-registers and CSRs are NOT included (a
-// target description / qXfer:features:read is future work). `G`
+// the RV32IMC ILP32 target; f-registers and CSRs are NOT included
+// (qXfer:features:read serves a minimal org.gnu.gdb.riscv.cpu-only
+// target description). `G`
 // accepts the pc word but discards it: Emulator exposes no pc setter
 // (see "Known limitations").
 //
@@ -225,6 +232,12 @@ private:
     std::string cmdMemWriteBin(const std::string& arg);     // X..
     std::string cmdContinue(const std::string& arg, bool step);
     std::string cmdVCont(const std::string& arg);
+    // vCont;r<start>,<end> range stepping: step until pc leaves
+    // [start, end) or another stop condition fires.
+    std::string cmdVContRange(uint64_t start, uint64_t end);
+    // qXfer:<annex>:read:<obj>:<off>,<len> chunked object reads
+    // (features/threads/libraries annexes).
+    std::string cmdQXferRead(const std::string& p);
     std::string cmdReverseStep();      // bs
     std::string cmdReverseContinue();  // bc
     std::string runTarget(bool singleStep);

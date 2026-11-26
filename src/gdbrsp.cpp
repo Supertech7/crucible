@@ -69,6 +69,58 @@ bool parseAddrLen(const std::string& s, Addr& addr, uint64_t& len) {
     return end2 == s.size();
 }
 
+// ---- target description -----------------------------------------------------
+
+// Minimal RV32 target description served over qXfer:features:read.
+// The org.gnu.gdb.riscv.cpu feature is the required one (GDB manual,
+// "RISC-V Features"): registers x0..x31 + pc in the g/G/p/P wire order
+// (ABI names; position n < 32 is xN, pc is regnum 32). No FPU/CSR/
+// vector features — the emulator does not expose them.
+const char kTargetXml[] =
+    "<?xml version=\"1.0\"?>"
+    "<!DOCTYPE target SYSTEM \"gdb-target.dtd\">"
+    "<target version=\"1.0\">"
+    "<architecture>riscv:rv32</architecture>"
+    "<feature name=\"org.gnu.gdb.riscv.cpu\">"
+    "<reg name=\"zero\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"ra\" bitsize=\"32\" type=\"code_ptr\"/>"
+    "<reg name=\"sp\" bitsize=\"32\" type=\"data_ptr\"/>"
+    "<reg name=\"gp\" bitsize=\"32\" type=\"data_ptr\"/>"
+    "<reg name=\"tp\" bitsize=\"32\" type=\"data_ptr\"/>"
+    "<reg name=\"t0\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"t1\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"t2\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"fp\" bitsize=\"32\" type=\"data_ptr\"/>"
+    "<reg name=\"s1\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"a0\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"a1\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"a2\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"a3\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"a4\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"a5\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"a6\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"a7\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"s2\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"s3\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"s4\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"s5\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"s6\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"s7\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"s8\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"s9\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"s10\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"s11\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"t3\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"t4\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"t5\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"t6\" bitsize=\"32\" type=\"int\"/>"
+    "<reg name=\"pc\" bitsize=\"32\" type=\"code_ptr\"/>"
+    "</feature></target>";
+
+// Single-threaded thread list for qXfer:threads:read.
+const char kThreadsXml[] =
+    "<threads><thread id=\"1\"/></threads>";
+
 // ---- in-memory pipe transport ----------------------------------------------
 
 struct PipeState {
@@ -548,11 +600,12 @@ std::string GdbRspServer::cmdContinue(const std::string& arg, bool step) {
 }
 
 std::string GdbRspServer::cmdVCont(const std::string& arg) {
-    if (arg == "vCont?") return "vCont;c;s";
+    if (arg == "vCont?") return "vCont;c;C;s;S;t;r";
     if (arg == "vMustReplyEmpty") return "";
     if (arg.rfind("vCont;", 0) != 0) return "E01";
-    // Actions are ';'-separated: c, C<sig>, s, S<sig>. Single-threaded
-    // stub: only the first action is meaningful; extras are ignored.
+    // Actions are ';'-separated: c, C<sig>, s, S<sig>, t, r<start>,<end>.
+    // Single-threaded stub: only the first action is meaningful; extras
+    // (including thread ids) are ignored.
     const std::string rest = arg.substr(6);
     const size_t semi = rest.find(';');
     const std::string action = rest.substr(0, semi);
@@ -574,7 +627,126 @@ std::string GdbRspServer::cmdVCont(const std::string& arg) {
         }
         return runTarget(op == 's' || op == 'S');
     }
+    if (op == 't') {
+        // "Stop" action — all-stop mode: the target is already stopped,
+        // so this is just a stop-reply request.
+        return tail.empty() ? stopReply() : "E01";
+    }
+    if (op == 'r') {
+        // Range step: r<start>,<end> (hex). Empty range == single step.
+        uint64_t start = 0, end = 0;
+        if (!parseAddrLen(tail, start, end)) return "E01";
+        return cmdVContRange(start, end);
+    }
     return "E01";
+}
+
+// vCont;r<start>,<end> — range stepping (GDB uses it for nexti-style
+// stepping). Step once, then keep stepping while the pc stays inside
+// [start, end); a stop reply is sent when the pc leaves the range or
+// any other stop condition (breakpoint, watchpoint, halt, fault,
+// budget) fires. start == end degenerates to a single step.
+std::string GdbRspServer::cmdVContRange(uint64_t start, uint64_t end) {
+    if (!started_) {
+        lastStop_ = GdbStopReason::Fault;
+        return stopReply();
+    }
+    if (exited()) {
+        lastStop_ = GdbStopReason::Exit;
+        return stopReply();
+    }
+    const Addr resumePc = emu_.pc();
+    bool firstIter = true;
+    emu_.clearWatchHits();
+    haveWatchHit_ = false;
+    for (;;) {
+        const Addr pc = emu_.pc();
+        if (!(firstIter && pc == resumePc) && bpHit(pc)) {
+            lastStop_ = GdbStopReason::Breakpoint;
+            return stopReply();
+        }
+        firstIter = false;
+        const int rc = emu_.step();
+        if (!emu_.watchHits().empty()) {
+            lastWatchHit_ = emu_.watchHits().back();
+            haveWatchHit_ = true;
+            lastStop_ = GdbStopReason::Watchpoint;
+            return stopReply();
+        }
+        if (rc == 1) {
+            lastStop_ = GdbStopReason::Exit;
+        } else if (rc == -1) {
+            lastStop_ = GdbStopReason::Fault;
+        } else if (rc == -3) {
+            lastStop_ = GdbStopReason::Syscall;
+        } else if (rc == -2) {
+            lastStop_ = GdbStopReason::Budget;
+        } else if (rc == 0) {
+            const Addr npc = emu_.pc();
+            if (npc < start || npc >= end) {
+                lastStop_ = GdbStopReason::Continue;
+                return stopReply();
+            }
+            continue;
+        } else {
+            lastStop_ = GdbStopReason::Budget;
+        }
+        return stopReply();
+    }
+}
+
+// qXfer:<annex>:read:<obj>:<off>,<len> — object transfer reads.
+// Supported annexes: features (target description XML), threads
+// (single-thread XML), libraries (empty list). exec-file and anything
+// else returns an empty reply (annex unsupported). Replies are
+// chunked: 'm' + data when more remains, 'l' + data on the last chunk.
+std::string GdbRspServer::cmdQXferRead(const std::string& p) {
+    // p starts with "qXfer:" (or "QXfer:" — treat both the same).
+    const size_t annexStart = 6;
+    const size_t readPos = p.find(":read:", annexStart);
+    if (readPos == std::string::npos) return "";
+    const std::string annex = p.substr(annexStart, readPos - annexStart);
+    const std::string spec = p.substr(readPos + 6);
+    const size_t colon = spec.rfind(':');
+    if (colon == std::string::npos) return "E01";
+    const std::string range = spec.substr(colon + 1);
+    const size_t comma = range.find(',');
+    if (comma == std::string::npos) return "E01";
+    uint64_t off = 0, len = 0;
+    size_t end = 0;
+    if (!parseHex(range, 0, end, off) || end != comma) return "E01";
+    size_t end2 = comma + 1;
+    if (!parseHex(range, comma + 1, end2, len) || end2 != range.size())
+        return "E01";
+
+    const char* data = nullptr;
+    size_t dlen = 0;
+    const std::string obj = spec.substr(0, colon);
+    if (annex == "features") {
+        // Any object name is accepted (gdb asks for "target.xml"); the
+        // stub has exactly one target description.
+        data = kTargetXml;
+        dlen = sizeof(kTargetXml) - 1;
+    } else if (annex == "threads" && obj == "read") {
+        data = kThreadsXml;
+        dlen = sizeof(kThreadsXml) - 1;
+    } else if (annex == "libraries" && obj == "read") {
+        // No shared libraries: empty final chunk.
+        return "l";
+    } else {
+        return "";  // unsupported annex/object
+    }
+
+    if (off >= dlen) return "l";  // offset past end: empty last chunk
+    const size_t avail = dlen - static_cast<size_t>(off);
+    const size_t n =
+        len == 0 ? avail : std::min<size_t>(avail, static_cast<size_t>(len));
+    const bool last = (off + n) >= dlen;
+    std::string r;
+    r.reserve(n + 1);
+    r += last ? 'l' : 'm';
+    r.append(data + off, n);
+    return r;
 }
 
 // ---------------------------------------------------------------------------
@@ -724,12 +896,20 @@ std::string GdbRspServer::dispatch(const std::string& p) {
             if (q == "qsThreadInfo") return "l";
             if (q == "qOffsets") return "Text=0;Data=0;Bss=0";
             if (q == "qSymbol::") return "OK";
-            if (q.rfind("qXfer:features:read", 0) == 0) return "";
+            if (q.rfind("qXfer:", 0) == 0 ||
+                q.rfind("QXfer:", 0) == 0)
+                return cmdQXferRead(p);
+            if (q.rfind("qThreadExtraInfo,", 0) == 0) return "OK";
             return "";  // unknown query -> empty reply (unsupported)
         }
         case 'v':
             if (p.rfind("vCont", 0) == 0 || p == "vMustReplyEmpty")
                 return cmdVCont(p);
+            if (p == "vCtrlC") return cmdStop();  // interrupt -> stop reply
+            if (p.rfind("vKill", 0) == 0) {
+                killed_ = true;
+                return "OK";
+            }
             return "";  // other v* packets -> unsupported
         case 'b':  // bs/bc — backward step/continue (reverse debugging)
             if (p == "bs") return cmdReverseStep();
