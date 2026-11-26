@@ -1,5 +1,7 @@
 #include "passes_internal.hpp"
 
+#include "dc/rust.hpp"
+
 namespace dc {
 using namespace detail;
 
@@ -7,7 +9,8 @@ using namespace detail;
 std::unordered_map<uint32_t, std::string> inferRegTypes(
     const Function& fn, const std::unordered_map<Addr, std::string>* callReturns,
     const std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>* callParams,
-    std::unordered_set<uint32_t>* ptrBlocked, const ArchInfo& arch) {
+    std::unordered_set<uint32_t>* ptrBlocked, const ArchInfo& arch,
+    const RustFingerprint* rustFp) {
     std::unordered_map<uint32_t, UseInfo> uses;
     std::unordered_map<uint32_t, std::vector<ExprPtr>> assignDefs;
     // Return-terminator value exprs are pseudo-defs of a0 (`return expr` is
@@ -1095,6 +1098,11 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         else if (effMask[r] == (1u << 4)) ptrName = "int32_t *";
         out[r] = ptrCand[r] ? ptrName : scalarName(ty[r], arch);
     }
+    // Rust niche-enum naming (Phase 3 WS5): gated strictly on the toolchain
+    // fingerprint — nullptr or a non-Rust image leaves `out` untouched, so
+    // non-Rust output stays byte-identical.
+    if (rustFp && rustFp->isRust)
+        applyRustEnumNames(fn, out, arch);
     // Registers that *wanted* pointer candidacy — they have address uses —
     // but lost it to a vetoing non-pointer read. These are the dual-use
     // registers a version-splitting pass can recover.

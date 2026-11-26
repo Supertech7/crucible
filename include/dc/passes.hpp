@@ -12,6 +12,10 @@
 
 namespace dc {
 
+// dc/rust.hpp — fingerprint result. Forward-declared so this header stays
+// light; inferRegTypes only reads `isRust` through the pointer.
+struct RustFingerprint;
+
 // Ghidra-paramid-inspired classification of how each ABI argument
 // register's *incoming* (function-entry) value is used. Computed by a
 // forward may-analysis over the register IR: a register "holds the param
@@ -171,11 +175,22 @@ void foldTwoArmSwitches(Function& fn, const ArchInfo& arch = rv32Arch());
 // recovered parameter types keyed by ABI register (a0..a7); an argument that
 // is a bare Reg read contributes the callee param's type as a candidate for
 // that register (uint32_t params pull unsigned-ness back through wrappers).
+// rustFp optionally carries the dc::fingerprintRust() result for the image
+// being analyzed: when non-null and isRust, a post-pass
+// (src/passes/rust_types.cpp) rewrites pointer-typed registers that are
+// tested against null into rustc niche-layout names — "Option<&T>" for the
+// Option<&T>/NonNull/Box/fn pointer-niche family and "Option<bool>" for a
+// byte tested against the niche value 2 — consuming dc::rustEnumLayouts().
+// This is heuristic naming only (raw *const T null checks look identical);
+// nullptr or isRust==false leaves the map byte-identical. Consumers that
+// fingerprint the binary (PipelineContext::langInfo.rust) should pass it
+// here; emit/coalesce call sites are wired by their owners.
 std::unordered_map<uint32_t, std::string> inferRegTypes(
     const Function& fn, const std::unordered_map<Addr, std::string>* callReturns = nullptr,
     const std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>* callParams = nullptr,
     std::unordered_set<uint32_t>* ptrBlocked = nullptr,
-    const ArchInfo& arch = rv32Arch());
+    const ArchInfo& arch = rv32Arch(),
+    const RustFingerprint* rustFp = nullptr);
 
 // SSA-version splitting for dual-use registers: `blocked` is the set of
 // architectural registers that lost pointer candidacy despite address uses

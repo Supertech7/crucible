@@ -7,6 +7,7 @@
 #include "dc/ir.hpp"
 #include "dc/passes.hpp"
 #include "dc/project.hpp"
+#include "dc/rust.hpp"
 #include "dc/riscv.hpp"
 #include "dc/riscv_asm.hpp"
 #include "dc/ssa.hpp"
@@ -1800,6 +1801,128 @@ void testInferRegTypes() {
         internal.blocks[1].end = 0x1004;
         types = inferRegTypes(internal, nullptr, &params);
         CHECK(types.at(rv::A0) == "int32_t");
+    }
+}
+
+void testInferRegTypesRustNiche() {
+    // Rust niche-enum naming (Phase 3 WS5): inferRegTypes' optional
+    // RustFingerprint hook renames null-tested pointer registers to the
+    // Option<&T> niche-layout spelling and byte registers tested against
+    // niche value 2 to Option<bool>. A null or non-Rust fingerprint
+    // leaves the map byte-identical.
+    using namespace dc;
+    const ArchInfo& a64 = rv64Arch();
+    RustFingerprint rust;
+    rust.isRust = true;
+    RustFingerprint notRust;  // isRust == false
+
+    const auto oneBlock = [](std::string name, std::vector<Stmt> stmts) {
+        Function fn;
+        fn.name = std::move(name);
+        fn.address = 0x1000;
+        fn.blocks.push_back(BasicBlock{});
+        fn.blocks[0].id = 0;
+        fn.blocks[0].start = 0x1000;
+        fn.blocks[0].end = 0x1000 + 4 * static_cast<uint32_t>(stmts.size() + 1);
+        fn.blocks[0].stmts = std::move(stmts);
+        fn.blocks[0].term.kind = TermKind::Return;
+        return fn;
+    };
+
+    // Option<&T> shape: pointer param a1 dereferenced once (keeps it
+    // pointer-typed) and null-tested by an internal CondJump — the
+    // `opt != 0` is_none() check.
+    const auto optFn = [&]() {
+        Function fn;
+        fn.name = "opt";
+        fn.address = 0x1000;
+        BasicBlock b0;
+        b0.id = 0;
+        b0.start = 0x1000;
+        b0.end = 0x1004;
+        b0.stmts.push_back(Stmt::makeAssign(rv::T0,
+            Expr::makeLoad(Expr::makeReg(rv::A1), 8, true)));
+        b0.term.kind = TermKind::CondJump;
+        b0.term.cond = Expr::makeBin(BinOp::Ne, Expr::makeReg(rv::A1),
+                                     Expr::makeImm(0));
+        b0.term.target = 0x2000;
+        b0.term.fallthrough = 0x3000;
+        b0.succ = {1, 2};
+        BasicBlock b1;
+        b1.id = 1;
+        b1.start = 0x2000;
+        b1.end = 0x2004;
+        b1.term.kind = TermKind::Return;
+        BasicBlock b2;
+        b2.id = 2;
+        b2.start = 0x3000;
+        b2.end = 0x3004;
+        b2.term.kind = TermKind::Return;
+        fn.blocks = {b0, b1, b2};
+        return fn;
+    };
+
+    {
+        const auto plain = inferRegTypes(optFn(), nullptr, nullptr, nullptr, a64);
+        CHECK(plain.at(rv::A1) == "int64_t *");
+        // No fingerprint -> identical to plain.
+        const auto noFp = inferRegTypes(optFn(), nullptr, nullptr, nullptr, a64,
+                                        nullptr);
+        CHECK(noFp.at(rv::A1) == "int64_t *");
+        // Non-Rust fingerprint -> identical.
+        const auto notRustFp = inferRegTypes(optFn(), nullptr, nullptr, nullptr,
+                                             a64, &notRust);
+        CHECK(notRustFp.at(rv::A1) == "int64_t *");
+        // Rust fingerprint -> Option<&T> niche name.
+        const auto rustFp = inferRegTypes(optFn(), nullptr, nullptr, nullptr,
+                                          a64, &rust);
+        CHECK(rustFp.at(rv::A1) == "Option<&int64_t>");
+        // The deref temp keeps its scalar type — only the niche-tested
+        // pointer register is renamed.
+        CHECK(rustFp.at(rv::T0) == "int64_t");
+    }
+    // Same shape on RV32: the published Option<&T> layout is 8 bytes and
+    // does not fit a 4-byte pointer, so no rename fires.
+    {
+        const auto t32 = inferRegTypes(optFn(), nullptr, nullptr, nullptr,
+                                       rv32Arch(), &rust);
+        CHECK(t32.at(rv::A1) == "int32_t *");
+    }
+    // Pointer tested against a nonzero constant is not a niche check.
+    {
+        auto fn = optFn();
+        fn.blocks[0].term.cond = Expr::makeBin(BinOp::Ne,
+            Expr::makeReg(rv::A1), Expr::makeImm(8));
+        const auto types = inferRegTypes(fn, nullptr, nullptr, nullptr, a64,
+                                         &rust);
+        CHECK(types.at(rv::A1) == "int64_t *");
+    }
+    // Option<bool>: a byte register compared against niche value 2.
+    {
+        auto fn = oneBlock("b", {
+            Stmt::makeAssign(rv::T0,
+                Expr::makeLoad(Expr::makeReg(rv::A1), 1, false)),
+            Stmt::makeAssign(rv::T1,
+                Expr::makeBin(BinOp::Ne, Expr::makeReg(rv::T0),
+                              Expr::makeImm(2))),
+            Stmt::makeAssign(rv::A0, Expr::makeReg(rv::T0)),
+        });
+        const auto plain = inferRegTypes(fn, nullptr, nullptr, nullptr, a64);
+        CHECK(plain.at(rv::T0) == "uint8_t");
+        const auto rustFp = inferRegTypes(fn, nullptr, nullptr, nullptr, a64,
+                                          &rust);
+        CHECK(rustFp.at(rv::T0) == "Option<bool>");
+        // Niche value other than 2 (or a wider int) does not rename.
+        auto fn2 = oneBlock("b2", {
+            Stmt::makeAssign(rv::T0,
+                Expr::makeLoad(Expr::makeReg(rv::A1), 1, false)),
+            Stmt::makeAssign(rv::T1,
+                Expr::makeBin(BinOp::Ne, Expr::makeReg(rv::T0),
+                              Expr::makeImm(3))),
+        });
+        const auto still = inferRegTypes(fn2, nullptr, nullptr, nullptr, a64,
+                                         &rust);
+        CHECK(still.at(rv::T0) == "uint8_t");
     }
 }
 
@@ -14850,6 +14973,7 @@ int main() {
     testCrossBlockStoreLoadForwarding();
     testAbiReadWriteModels();
     testInferRegTypes();
+    testInferRegTypesRustNiche();
     testWordTypeNames64();
     testDeadCallResults();
     testEmitForLoop();

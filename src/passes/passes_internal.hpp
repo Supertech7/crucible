@@ -373,6 +373,16 @@ ExprPtr xcseRewrite(const ExprPtr& e, const XcseAvail& avail,
 
 uint32_t nextFreeTmpReg(const Function& fn, const ArchInfo& arch = rv32Arch());
 
+// Rust niche-enum naming (src/passes/rust_types.cpp): rewrites entries of
+// `types` (an inferRegTypes result) in place. Pointer-typed registers
+// tested against null become "Option<&<pointee>>" (the shared
+// Option<&T>/NonNull/Box/fn niche layout from dc::rustEnumLayouts());
+// int8_t/uint8_t registers tested against niche value 2 become
+// "Option<bool>". Called only when the binary fingerprinted as Rust.
+void applyRustEnumNames(const Function& fn,
+                        std::unordered_map<uint32_t, std::string>& types,
+                        const ArchInfo& arch = rv32Arch());
+
 bool evalConst(const ExprPtr& e, const std::unordered_map<uint32_t, uint32_t>& env,
                uint32_t& out, const ArchInfo& arch = rv32Arch());
 
