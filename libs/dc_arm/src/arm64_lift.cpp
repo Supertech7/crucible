@@ -36,7 +36,7 @@
 // negative — the bit pattern is preserved.
 
 #include "arm64_common.hpp"
-#include "arm64_simd_tables.hpp"
+#include "dc/arm64_simd_tables.hpp"
 
 #include "dc/arch.hpp"
 
@@ -90,6 +90,12 @@ ExprPtr vJoin(std::vector<ExprPtr> lanes) {
 ExprPtr vOnes(int eb) {
     return Expr::makeZeroExt(Expr::makeImm(-1ll), static_cast<uint32_t>(eb));
 }
+// `eb`-bit constant (zero-extended so lane ops keep lane width).
+ExprPtr vImm(uint64_t v, int eb) {
+    if (eb >= 64) return immE(static_cast<int64_t>(v));
+    return Expr::makeZeroExt(immE(static_cast<int64_t>(v)),
+                             static_cast<uint32_t>(eb));
+}
 // Signed/unsigned lane compare -> 0/1, then select mask.
 ExprPtr vCmpLane(BinOp cop, const ExprPtr& a, const ExprPtr& b, int eb,
                  bool wantMask) {
@@ -113,6 +119,137 @@ void vIntr(LiftedInsn& out, uint32_t rd, std::vector<ExprPtr> args,
     out.stmts.push_back(
         Stmt::makeAssign(0x4000u + rd, Expr::makeIntrinsic(kIntrinsicA64,
                                                          std::move(args))));
+}
+
+// ---- AdvSIMD structure load/store -----------------------------------------
+// Lane-wise modeling: elements are `eszBits`-wide lanes; a register holds
+// vecLanes(Q,esz) of them (64-bit container when Q=0). Multi-register
+// forms touch registers (rd+i) mod 32, matching the architecture.
+//   aux bit0 = interleaved, bit1 = single structure, bit2 = broadcast,
+//   bit3 = post-index immediate; mode = UImm or PostIndex.
+void liftVecLdst(const Insn& in, LiftedInsn& out) {
+    const bool Q = in.is64;
+    const uint32_t esz = in.size;
+    const int eszBits = 8 << esz;
+    const int eb = eszBits / 8;                 // element bytes
+    const uint32_t nreg = in.opc;
+    const bool inter = (in.aux & 1) != 0;
+    const bool single = (in.aux & 2) != 0;
+    const bool bcast = (in.aux & 4) != 0;
+    const bool postImm = (in.aux & 8) != 0;
+    const bool wb =
+        (in.mode == static_cast<uint8_t>(AddrMode::PostIndex));
+    const int lanes = vecLanes(Q, esz);
+    const int vecBytes = Q ? 16 : 8;
+
+    const ExprPtr addrE = Expr::makeReg(in.rn == 31 ? 33u : in.rn + 1u);
+    const auto addrAt = [&](int64_t off) -> ExprPtr {
+        if (off == 0) return addrE;
+        return Expr::makeBin(BinOp::Add, addrE, immE(off));
+    };
+    const auto vregAt = [&](uint32_t i) {
+        return Expr::makeReg(0x4000u + ((in.rd + i) & 31));
+    };
+    // Load `bytes` (8 or 16) little-endian into a vector value.
+    const auto loadVec = [&](const ExprPtr& a, int bytes) -> ExprPtr {
+        if (bytes == 8) return Expr::makeLoad(a, 8, false, 0);
+        ExprPtr lo = Expr::makeLoad(a, 8, false, 0);
+        ExprPtr hi = Expr::makeLoad(
+            Expr::makeBin(BinOp::Add, a, immE(8)), 8, false, 0);
+        return Expr::makeConcat(std::move(hi), std::move(lo));
+    };
+    const auto storeVec = [&](const ExprPtr& a, const ExprPtr& v,
+                              int bytes) {
+        out.stmts.push_back(Stmt::makeStore(
+            a, Expr::makeExtract(v, 0, 64), 8, 0));
+        if (bytes == 16) {
+            out.stmts.push_back(Stmt::makeStore(
+                Expr::makeBin(BinOp::Add, a, immE(8)),
+                Expr::makeExtract(v, 64, 64), 8, 0));
+        }
+    };
+
+    if (in.isLoad) {
+        if (bcast) {
+            // Each register = one esize element broadcast to all lanes.
+            for (uint32_t i = 0; i < nreg; ++i) {
+                ExprPtr e = Expr::makeLoad(addrAt(i * eb), eb, false, 0);
+                std::vector<ExprPtr> ls;
+                for (int j = 0; j < lanes; ++j) ls.push_back(e);
+                out.stmts.push_back(Stmt::makeAssign(
+                    0x4000u + ((in.rd + i) & 31), vJoin(std::move(ls))));
+            }
+        } else if (single) {
+            // Lane `imm2` of each register gets one element; other lanes
+            // preserved (the load only writes the specified lane bits).
+            const int lane = static_cast<int>(in.imm2);
+            const int total = Q ? 128 : 64;
+            for (uint32_t i = 0; i < nreg; ++i) {
+                ExprPtr e = Expr::makeLoad(addrAt(i * eb), eb, false, 0);
+                const ExprPtr old = vregAt(i);
+                ExprPtr res = std::move(e);   // eszBits wide
+                const int hiBit = (lane + 1) * eszBits;
+                if (hiBit < total) {
+                    ExprPtr hi = Expr::makeExtract(
+                        old, hiBit, total - hiBit);
+                    res = Expr::makeConcat(std::move(hi), std::move(res));
+                }
+                if (lane > 0) {
+                    ExprPtr lo = Expr::makeExtract(old, 0, lane * eszBits);
+                    res = Expr::makeConcat(std::move(res), std::move(lo));
+                }
+                out.stmts.push_back(Stmt::makeAssign(
+                    0x4000u + ((in.rd + i) & 31), std::move(res)));
+            }
+        } else if (inter) {
+            // Interleaved: register i lane j <- element (j*nreg + i).
+            for (uint32_t i = 0; i < nreg; ++i) {
+                std::vector<ExprPtr> ls;
+                for (int j = 0; j < lanes; ++j) {
+                    ls.push_back(Expr::makeLoad(
+                        addrAt(static_cast<int64_t>(j * nreg + i) * eb),
+                        eb, false, 0));
+                }
+                out.stmts.push_back(Stmt::makeAssign(
+                    0x4000u + ((in.rd + i) & 31), vJoin(std::move(ls))));
+            }
+        } else {
+            // Contiguous: each register is a vecBytes block.
+            for (uint32_t i = 0; i < nreg; ++i) {
+                out.stmts.push_back(Stmt::makeAssign(
+                    0x4000u + ((in.rd + i) & 31),
+                    loadVec(addrAt(i * vecBytes), vecBytes)));
+            }
+        }
+    } else {
+        if (single) {
+            const int lane = static_cast<int>(in.imm2);
+            for (uint32_t i = 0; i < nreg; ++i) {
+                out.stmts.push_back(Stmt::makeStore(
+                    addrAt(i * eb), vLane(vregAt(i), lane, eszBits), eb, 0));
+            }
+        } else if (inter) {
+            for (uint32_t i = 0; i < nreg; ++i) {
+                for (int j = 0; j < lanes; ++j) {
+                    out.stmts.push_back(Stmt::makeStore(
+                        addrAt(static_cast<int64_t>(j * nreg + i) * eb),
+                        vLane(vregAt(i), j, eszBits), eb, 0));
+                }
+            }
+        } else {
+            for (uint32_t i = 0; i < nreg; ++i)
+                storeVec(addrAt(i * vecBytes), vregAt(i), vecBytes);
+        }
+    }
+
+    // Post-index writeback: base += imm (byte count) or Xm.
+    if (wb) {
+        ExprPtr delta = postImm ? immE(in.imm)
+                                : Expr::makeReg(in.rm + 1u);
+        out.stmts.push_back(Stmt::makeAssign(
+            in.rn == 31 ? 33u : in.rn + 1u,
+            Expr::makeBin(BinOp::Add, addrE, std::move(delta))));
+    }
 }
 
 // Lane-wise three-same: returns true if handled without intrinsic.
@@ -286,9 +423,300 @@ bool vecThreeSameLane(const Insn& in, LiftedInsn& out) {
     return true;
 }
 
+// ---- Lane-wise '01111' group lifts ----------------------------------------
+// VecModImm: movi/mvni/orr/bic/fmov/movi-d all compute a per-lane constant,
+// so they lower to splat (or old-dst OP constant) with no intrinsic.
+bool vecModImmLane(const Insn& in, LiftedInsn& out) {
+    const bool Q = in.is64;
+    const uint32_t U = in.invert ? 1u : 0u;
+    const uint32_t cmode = in.opc;
+    const bool msl = (in.aux & 2) != 0;
+    const uint64_t byte = static_cast<uint64_t>(in.imm) & 0xff;
+    const uint32_t esz = in.size;               // 0=b 1=h 2=s 3=d/2d
+    const int eb = 8 << esz;
+
+    // Per-lane constant C (eb bits).
+    uint64_t C = 0;
+    if (cmode == 15) {
+        // fmov: VFPExpandImm-style expansion to fp16/fp32/fp64 bits.
+        const uint32_t b = static_cast<uint32_t>(byte & 0xff);
+        const uint32_t sign = (b >> 7) & 1;
+        const uint32_t e = (b >> 4) & 7;
+        const uint32_t f = b & 15;
+        const uint32_t em1 = (e + 4) & 7;        // exp - (bias-3)
+        if (esz == 1)      // fp16: bias 15, 10-bit frac
+            C = (uint64_t(sign) << 15) |
+                (uint64_t(12 + em1) << 10) | (uint64_t(f) << 6);
+        else if (esz == 2) // fp32
+            C = (uint64_t(sign) << 31) |
+                (uint64_t(124 + em1) << 23) | (uint64_t(f) << 19);
+        else               // fp64: bias 1023, 52-bit frac
+            C = (uint64_t(sign) << 63) |
+                (uint64_t(1020 + em1) << 52) | (uint64_t(f) << 48);
+    } else if (U && cmode == 14) {
+        // movi d / movi .2d: bit j of the byte -> byte j of the lane = 0xff.
+        for (uint32_t j = 0; j < 8; ++j)
+            if ((byte >> j) & 1) C |= 0xffull << (8 * j);
+    } else {
+        const uint64_t sh = static_cast<uint64_t>(in.imm2);
+        if (msl) {
+            // (byte << s) | low-s-ones, s = 8 or 16.
+            C = (byte << sh) | ((1ull << sh) - 1);
+        } else {
+            C = byte << sh;
+        }
+        C &= (eb >= 64) ? ~0ull : ((1ull << eb) - 1);
+    }
+
+    // Mnemonic class (same rules as vecDisasm).
+    std::string mn;
+    if (cmode == 15) mn = "fmov";
+    else if (cmode == 14) mn = "movi";
+    else if (cmode >= 12) mn = U ? "mvni" : "movi";
+    else if (cmode & 1) mn = U ? "bic" : "orr";
+    else mn = U ? "mvni" : "movi";
+
+    const bool scalarD = (U && cmode == 14 && !Q);
+    const int lanes = scalarD ? 1 : vecLanes(Q, esz);
+    const uint64_t laneMask =
+        (eb >= 64) ? ~0ull : ((1ull << eb) - 1);
+    const ExprPtr immC = vImm(C & laneMask, eb);
+    const ExprPtr vd = vreg(in.rd);
+    std::vector<ExprPtr> lr;
+    for (int i = 0; i < lanes; ++i) {
+        ExprPtr r;
+        if (mn == "orr") {
+            r = Expr::makeBin(BinOp::Or, vLane(vd, i, eb), immC);
+        } else if (mn == "bic") {
+            ExprPtr nc = vImm((~C) & laneMask, eb);
+            r = Expr::makeBin(BinOp::And, vLane(vd, i, eb), std::move(nc));
+        } else if (mn == "mvni" || mn == "fmov" || mn == "movi") {
+            r = immC;
+            if (mn == "mvni") {
+                const uint64_t ncv = (~C) & laneMask;
+                r = vImm(ncv, eb);
+            }
+        } else {
+            return false;
+        }
+        lr.push_back(std::move(r));
+    }
+    ExprPtr res = vJoin(std::move(lr));
+    if (scalarD) {
+        // 64-bit result in the low half of the 128-bit register.
+        res = Expr::makeConcat(Expr::makeZeroExt(Expr::makeImm(0), 64),
+                               std::move(res));
+    }
+    out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd, std::move(res)));
+    return true;
+}
+
+// VecShiftImm: plain/accumulating/rounding/insert shifts and the widening
+// (long) forms. Saturating (sq*/uq*), narrowing (opc 16..19) and the
+// int<->fp converts stay on the intrinsic path.
+bool vecShiftImmLane(const Insn& in, LiftedInsn& out) {
+    const bool Q = in.is64;
+    const uint32_t U = in.invert ? 1u : 0u;
+    const uint32_t op5 = in.opc;
+    const uint32_t ec = in.size;
+    const char* mn = kVecShiftImmName[U][op5][ec];
+    if (!mn || !*mn) return false;
+    const int eb = 8 << ec;
+    const uint32_t sh = static_cast<uint32_t>(in.imm2);
+    std::string m(mn);
+    if (op5 >= 16 && op5 <= 19) return false;           // narrow: intrinsic
+    if (op5 == 28 || op5 == 31) return false;           // cvt: intrinsic
+    if (m.rfind("sq", 0) == 0 || m.rfind("uq", 0) == 0) return false;
+
+    const ExprPtr vd = vreg(in.rd);
+    const ExprPtr vn = vreg(in.rn);
+
+    if (op5 == 20) {
+        // sshll/ushll: dst = 2*eb lanes widened from src eb lanes; Q=1
+        // (the "2" form) reads the upper half of the source register.
+        const int n = 64 / eb;                          // dst lane count
+        const int deb = eb * 2;
+        const bool sgn = (U == 0);
+        const ExprPtr shE = vImm(sh, deb);
+        std::vector<ExprPtr> lr;
+        const int base = Q ? n : 0;
+        for (int i = 0; i < n; ++i) {
+            ExprPtr a = vLane(vn, base + i, eb);
+            a = sgn ? Expr::makeSignExt(std::move(a), deb)
+                   : Expr::makeZeroExt(std::move(a), deb);
+            lr.push_back(Expr::makeBin(BinOp::Shl, std::move(a), shE));
+        }
+        out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                                             vJoin(std::move(lr))));
+        return true;
+    }
+
+    // Same-size ops: lanes of eb bits.
+    //   signed right: sshr ssra srshr srsra ; unsigned right: ushr usra
+    //   urshr ursra sri ; left: shl sqshl* sqshlu uqshl* ; insert: sli.
+    const bool isLeft = (m == "shl" || m == "sli");
+    const bool isInsert = (m == "sli" || m == "sri");
+    const bool isRound = (m.find("rshr") != std::string::npos ||
+                          m.find("rsra") != std::string::npos);
+    const bool isSignedR = (U == 0);      // U=0 group is the signed one
+    const bool isAcc = (m.size() >= 2 && m.compare(m.size() - 2, 2, "ra") == 0);
+    const int lanes = vecLanes(Q, ec);
+    const ExprPtr shE = vImm(sh, eb);
+    const ExprPtr half = isRound ? vImm(uint64_t(1) << (sh - 1), eb)
+                                 : ExprPtr{};
+    const uint64_t laneMask =
+        (eb >= 64) ? ~0ull : ((1ull << eb) - 1);
+    const uint64_t keepMask =
+        (m == "sli") ? ((sh >= 64) ? ~0ull : ((1ull << sh) - 1))
+                     : ~((sh >= 64) ? ~0ull : ((1ull << sh) - 1));
+    const ExprPtr keepC = vImm(keepMask & laneMask, eb);
+    std::vector<ExprPtr> lr;
+    for (int i = 0; i < lanes; ++i) {
+        ExprPtr a = vLane(vn, i, eb);
+        if (isRound) a = Expr::makeBin(BinOp::Add, std::move(a), half);
+        ExprPtr r;
+        if (isLeft) {
+            r = Expr::makeBin(BinOp::Shl, std::move(a), shE);
+        } else {
+            r = Expr::makeBin(isSignedR ? BinOp::Sar : BinOp::Shr,
+                              std::move(a), shE);
+        }
+        if (isInsert) {
+            r = Expr::makeBin(BinOp::Or, std::move(r),
+                Expr::makeBin(BinOp::And, vLane(vd, i, eb), keepC));
+        } else if (isAcc) {
+            r = Expr::makeBin(BinOp::Add, std::move(r), vLane(vd, i, eb));
+        }
+        lr.push_back(std::move(r));
+    }
+    out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                                         vJoin(std::move(lr))));
+    return true;
+}
+
+// VecIndexed: same-size mul/mla/mls and FP fmla/fmls/fmul/fmulx at .s/.d,
+// plus the non-saturating integer widening ops (smlal/umlal/smlsl/umlsl/
+// smull/umull). FP widening (needs half->single) and all saturating/dot
+// forms stay on the intrinsic path.
+bool vecIndexedLane(const Insn& in, LiftedInsn& out) {
+    const bool Q = in.is64;
+    const uint32_t U = in.invert ? 1u : 0u;
+    const uint32_t op5 = in.opc;
+    const uint32_t isz = in.size;
+    const char* mn = kVecIdxName[U][op5][isz];
+    if (!mn || !*mn) return false;
+    std::string m(mn);
+    const uint32_t idx = static_cast<uint32_t>(in.imm2);
+    const ExprPtr vm = vreg(in.rm);
+    const ExprPtr vd = vreg(in.rd);
+    const ExprPtr vn = vreg(in.rn);
+
+    // Integer widening group: dst always 128-bit; sources narrow by Q.
+    static const char* const kWiden[] = {
+        "smlal", "umlal", "smlsl", "umlsl", "smull", "umull",
+    };
+    bool widen = false;
+    for (const char* w : kWiden) if (m == w) widen = true;
+    if (widen) {
+        if (isz < 1 || isz > 2) return false;           // .h/.s sources only
+        // isz 1 -> src .h dst .4s; isz 2 -> src .s dst .2d.
+        const int seb = 16 << (isz - 1);               // 16 or 32
+        const int deb = seb * 2;                       // 32 or 64
+        const int n = 128 / deb;                       // 4 or 2
+        const bool sgn = (m[0] == 's');
+        const bool acc = (m.find("al") != std::string::npos ||
+                          m.find("sl") != std::string::npos);
+        const bool sub = (m.find("sl") != std::string::npos &&
+                          m.find("al") == std::string::npos);
+        const int base = Q ? n : 0;                    // "2" forms: upper half
+        // Broadcast indexed narrow element to dst width.
+        ExprPtr be = vLane(vm, idx, seb);
+        be = sgn ? Expr::makeSignExt(std::move(be), deb)
+                 : Expr::makeZeroExt(std::move(be), deb);
+        std::vector<ExprPtr> lr;
+        for (int i = 0; i < n; ++i) {
+            ExprPtr a = vLane(vn, base + i, seb);
+            a = sgn ? Expr::makeSignExt(std::move(a), deb)
+                   : Expr::makeZeroExt(std::move(a), deb);
+            ExprPtr p = Expr::makeBin(BinOp::Mul, std::move(a), be);
+            ExprPtr r;
+            if (acc) {
+                r = Expr::makeBin(sub ? BinOp::Sub : BinOp::Add,
+                                  vLane(vd, i, deb), std::move(p));
+            } else {
+                r = std::move(p);
+            }
+            lr.push_back(std::move(r));
+        }
+        out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                                             vJoin(std::move(lr))));
+        return true;
+    }
+
+    // FP indexed (.s/.d only; .h forms need half-precision -> intrinsic).
+    if (isz < 2) return false;
+    const int fes = 32 << (isz - 2);                  // 32 or 64
+    static const char* const kFpIdx[] = {"fmla", "fmls", "fmul", "fmulx"};
+    bool fp = false;
+    for (const char* f : kFpIdx) if (m == f) fp = true;
+    if (fp) {
+        const int fl = vecLanes(Q, isz);
+        const bool isD = (isz == 3);
+        const BinOp mul = isD ? BinOp::FMulD : BinOp::FMulS;
+        const BinOp add = isD ? BinOp::FAddD : BinOp::FAddS;
+        const BinOp sub = isD ? BinOp::FSubD : BinOp::FSubS;
+        // Indexed element broadcast to dst width.
+        ExprPtr be = vLane(vm, idx, fes);
+        std::vector<ExprPtr> lr;
+        for (int i = 0; i < fl; ++i) {
+            ExprPtr a = vLane(vn, i, fes);
+            ExprPtr p = Expr::makeBin(mul, std::move(a), be);
+            ExprPtr r;
+            if (m == "fmul" || m == "fmulx") {
+                r = std::move(p);   // fmulx ~ fmul (NaN behaviour differs)
+            } else if (m == "fmla") {
+                r = Expr::makeBin(add, vLane(vd, i, fes), std::move(p));
+            } else {
+                r = Expr::makeBin(sub, vLane(vd, i, fes), std::move(p));
+            }
+            lr.push_back(std::move(r));
+        }
+        out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                                             vJoin(std::move(lr))));
+        return true;
+    }
+
+    // Integer same-size: mul / mla / mls at .h/.s.
+    if (m == "mul" || m == "mla" || m == "mls") {
+        const int eb = 8 << isz;
+        const int lanes = vecLanes(Q, isz);
+        const ExprPtr be = vLane(vm, idx, eb);
+        std::vector<ExprPtr> lr;
+        for (int i = 0; i < lanes; ++i) {
+            ExprPtr p = Expr::makeBin(BinOp::Mul, vLane(vn, i, eb), be);
+            ExprPtr r;
+            if (m == "mul") r = std::move(p);
+            else if (m == "mla")
+                r = Expr::makeBin(BinOp::Add, vLane(vd, i, eb),
+                                  std::move(p));
+            else
+                r = Expr::makeBin(BinOp::Sub, vLane(vd, i, eb),
+                                  std::move(p));
+            lr.push_back(std::move(r));
+        }
+        out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                                             vJoin(std::move(lr))));
+        return true;
+    }
+    return false;
+}
+
 // Generic vector lift: lane-wise where possible, else one intrinsic.
 void liftVec(const Insn& in, LiftedInsn& out) {
     if (in.op == Op::VecThreeSame && vecThreeSameLane(in, out)) return;
+    if (in.op == Op::VecModImm && vecModImmLane(in, out)) return;
+    if (in.op == Op::VecShiftImm && vecShiftImmLane(in, out)) return;
+    if (in.op == Op::VecIndexed && vecIndexedLane(in, out)) return;
     // Fallback: emit a single intrinsic preserving the operation. Args are
     // the raw source registers; the selector packs group+params.
     std::vector<ExprPtr> args;
@@ -1429,8 +1857,7 @@ LiftedInsn liftInsn(const Insn& in) {
             liftVec(in, out);
             break;
         case Op::VecLdst:
-            // SIMD structure load/store: not yet lifted -> opaque marker.
-            out.stmts.push_back(Stmt::makeSyscall(arm64::kScArmBase));
+            liftVecLdst(in, out);
             break;
 
         case Op::Invalid:

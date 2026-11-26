@@ -28,8 +28,12 @@
 
 #include "dc/arch_backend.hpp"
 #include "dc/arm64.hpp"
+#include "dc/arm64_simd_tables.hpp"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -734,6 +738,492 @@ inline Result<std::vector<uint8_t>> emitPair(
 // Main per-instruction encoder
 // ---------------------------------------------------------------------------
 
+// ---- AdvSIMD '01111' space (VecModImm / VecShiftImm / VecIndexed) ---------
+// Operand-shape gate: only claims instructions whose first operand is a
+// vector arrangement ("vN.<lanes><b|h|s|d>") — or "dN" for the scalar
+// "movi d" form — so scalar orr/bic/fmov/mul/mla forms fall through.
+
+struct VArr {
+    uint32_t n = 0;    // register 0..31
+    uint32_t lanes = 0;
+    uint32_t esz = 0;  // 0=b 1=h 2=s 3=d
+    uint32_t Q = 0;    // 128-bit arrangement
+    uint32_t bits = 0; // total vector bits (may be 32 for fmlal src "2h")
+};
+
+// Parse "vN.<lanes><b|h|s|d>" e.g. v0.16b, v3.4s, v1.2d, v3.2h.
+inline bool parseVArr(std::string_view s0, VArr& a) {
+    std::string s = lower(trim(s0));
+    if (s.size() < 5 || s[0] != 'v') return false;
+    const size_t dot = s.find('.');
+    if (dot == std::string::npos) return false;
+    int64_t rn;
+    if (!parseImm(s.substr(1, dot - 1), rn) || rn < 0 || rn > 31)
+        return false;
+    std::string_view t = s.substr(dot + 1);
+    size_t i = 0;
+    while (i < t.size() && t[i] >= '0' && t[i] <= '9') ++i;
+    if (i == 0 || i + 1 != t.size()) return false;
+    int64_t lanes;
+    {
+        std::string ds(t.substr(0, i));
+        if (!parseImm(ds, lanes) || lanes <= 0) return false;
+    }
+    uint32_t esz;
+    switch (t[i]) {
+        case 'b': esz = 0; break;
+        case 'h': esz = 1; break;
+        case 's': esz = 2; break;
+        case 'd': esz = 3; break;
+        default: return false;
+    }
+    const uint32_t eb = 8u << esz;
+    const uint32_t bits = static_cast<uint32_t>(lanes) * eb;
+    // 32-bit arrangements only occur as the fp-widening indexed source
+    // ("2h"); everything else the disassembler prints is 64 or 128-bit.
+    if (bits != 32 && bits != 64 && bits != 128) return false;
+    a.n = static_cast<uint32_t>(rn);
+    a.lanes = static_cast<uint32_t>(lanes);
+    a.esz = esz;
+    a.bits = bits;
+    a.Q = (bits == 128) ? 1u : 0u;
+    return true;
+}
+
+// Indexed element operand "vN.<e>[i]" (e in b/h/s/d).
+struct VIdxOp {
+    uint32_t n = 0;
+    char e = 0;
+    int64_t idx = -1;
+};
+inline bool parseVIdx(std::string_view s0, VIdxOp& o) {
+    std::string s = lower(trim(s0));
+    const size_t lb = s.find('[');
+    if (lb == std::string::npos || s.empty() || s.back() != ']')
+        return false;
+    const size_t dot = s.rfind('.', lb);
+    if (dot == std::string::npos || dot + 2 != lb) return false;
+    const char e = s[dot + 1];
+    if (e != 'b' && e != 'h' && e != 's' && e != 'd') return false;
+    int64_t rn;
+    if (!parseImm(s.substr(1, dot - 1), rn) || rn < 0 || rn > 31)
+        return false;
+    int64_t idx;
+    if (!parseImm(s.substr(lb + 1, s.size() - lb - 2), idx) || idx < 0)
+        return false;
+    o.n = static_cast<uint32_t>(rn);
+    o.e = e;
+    o.idx = idx;
+    return true;
+}
+
+// Scalar "dN" (movi d immediate form).
+inline bool parseDReg(std::string_view s0, uint32_t& n) {
+    std::string s = lower(trim(s0));
+    if (s.size() < 2 || s[0] != 'd') return false;
+    int64_t v;
+    if (!parseImm(s.substr(1), v) || v < 0 || v > 31) return false;
+    n = static_cast<uint32_t>(v);
+    return true;
+}
+
+// VFPExpandImm inverse: find the imm8 whose expansion equals `d`.
+inline bool fmovImm8(double d, uint32_t& byte) {
+    for (uint32_t b = 0; b < 256; ++b) {
+        const uint32_t sign = (b >> 7) & 1;
+        const uint32_t e = (b >> 4) & 7;
+        const uint32_t exp8 = 124u + ((e + 4) & 7);
+        const uint32_t frac = (b & 15) << 19;
+        const uint32_t bits = (sign << 31) | (exp8 << 23) | frac;
+        float f;
+        std::memcpy(&f, &bits, sizeof(f));
+        double df = f;
+        double diff = df - d;
+        if (diff < 0) diff = -diff;
+        const double tol = 1e-6 * (1.0 + (d < 0 ? -d : d));
+        if (diff <= tol) { byte = b; return true; }
+    }
+    return false;
+}
+
+// Names rejected by the decoder (dot-product / FP16 / crypto forms stay
+// unallocated); mirrors simdReject() in arm64_decode.cpp.
+inline bool vecAsmReject(const char* mn) {
+    if (!mn || !*mn) return true;
+    static const char* const kRej[] = {
+        "sdot", "usdot", "udot", "smmla", "usmmla", "ummla",
+        "fcmla", "fcadd", "bfdot", "bfmmla", "bfmlalt", "bfmlalb",
+        "sha", "aes", "bcax", "eor3", "rax1", "xar", "sm3", "sm4",
+        "sudot",
+    };
+    for (const char* r : kRej)
+        if (std::strncmp(mn, r, std::strlen(r)) == 0) return true;
+    return false;
+}
+
+// True when `name` is one of the indexed widening mnemonics (dst wider
+// than src: smlal/smull families).
+inline bool vecIdxIsWiden(const std::string& n) {
+    static const char* const kW[] = {
+        "smlal", "sqdmlal", "umlal", "smlsl", "sqdmlsl", "umlsl",
+        "smull", "sqdmull", "umull",
+    };
+    for (const char* w : kW) if (n == w) return true;
+    return false;
+}
+// FP widening indexed forms (fmlal/fmlsl + their "2" variants are literal
+// table names).
+inline bool vecIdxIsFpWiden(const std::string& n) {
+    return n == "fmlal" || n == "fmlsl" || n == "fmlal2" ||
+           n == "fmlsl2";
+}
+
+inline bool vecNameIn(const char* const tab[2][32][4], const std::string& mn,
+                      uint32_t& U, uint32_t& op5, uint32_t& sz) {
+    for (uint32_t u = 0; u < 2; ++u)
+        for (uint32_t o = 0; o < 32; ++o)
+            for (uint32_t s = 0; s < 4; ++s) {
+                const char* n = tab[u][o][s];
+                if (n && n[0] && mn == n) {
+                    U = u; op5 = o; sz = s;
+                    return true;
+                }
+            }
+    return false;
+}
+
+// Attempt to encode an AdvSIMD '01111' instruction. Sets `handled` when
+// the mnemonic+operands belong to this space (result may still be a
+// failure); leaves handled=false so the caller can try other forms.
+inline Result<std::vector<uint8_t>> vecSimdAsm(
+    const std::string& mn, const std::vector<std::string>& ops,
+    bool& handled) {
+    handled = false;
+    if (ops.empty()) return asmFail("missing operands");
+
+    VArr dst;
+    bool dstIsArr = parseVArr(ops[0], dst);
+    if (dstIsArr && dst.bits == 32) dstIsArr = false;  // no 32-bit dst forms
+    uint32_t dScalar = 0;
+    const bool dstIsD = (mn == "movi") && parseDReg(ops[0], dScalar);
+    if (!dstIsArr && !dstIsD) {
+        // movi/mvni/orr/bic have no scalar-register forms here; other
+        // mnemonics only claim vector-arrangement first operands.
+        if (mn == "movi" || mn == "mvni")
+            return asmFail("bad vector operand '" + ops[0] + "'");
+        return Result<std::vector<uint8_t>>();
+    }
+
+    const uint32_t dstQ = dstIsArr ? dst.Q : 0;
+    const uint32_t dstEsz = dstIsArr ? dst.esz : 3;
+
+    // ---- VecModImm: movi/mvni/orr/bic/fmov -------------------------------
+    if (mn == "movi" || mn == "mvni" || mn == "orr" || mn == "bic" ||
+        mn == "fmov") {
+        handled = true;
+        if (mn == "fmov") {
+            // fmov vD.<arr>, #fpimm  (cmode=15)
+            if (!dstIsArr) return asmFail("fmov needs a vector destination");
+            if (ops.size() != 2) return asmFail("fmov needs 2 operands");
+            if (dst.esz == 0) return asmFail("no .b fmov form");
+            if (dst.esz == 3 && !dst.Q)
+                return asmFail("fmov .d needs .2d arrangement");
+            std::string num = ops[1];
+            if (!num.empty() && num[0] == '#') num.erase(0, 1);
+            char* endp = nullptr;
+            const double d = std::strtod(num.c_str(), &endp);
+            if (endp == num.c_str() || *endp != '\0')
+                return asmFail("bad fmov immediate '" + ops[1] + "'");
+            uint32_t byte;
+            if (!fmovImm8(d, byte))
+                return asmFail("immediate not encodable as fmov imm8");
+            const uint32_t U = (dst.esz == 3) ? 1u : 0u;
+            const uint32_t b11 = (dst.esz == 1) ? 1u : 0u;
+            return one(0x0f000000u | (dstQ << 30) | (U << 29) |
+                       (static_cast<uint32_t>(byte >> 5) << 16) |
+                       (15u << 12) | (b11 << 11) | (1u << 10) |
+                       (static_cast<uint32_t>(byte & 31) << 5) | dst.n);
+        }
+        // movi/mvni/orr/bic (and scalar movi d)
+        if (mn == "orr" || mn == "bic") {
+            if (!dstIsArr) return asmFail(mn + " needs a vector destination");
+        }
+        // 64-bit modified immediate ("movi dN" scalar / "movi vN.2d"):
+        // bit j of imm8 -> byte j of the lane pattern = 0xff.
+        const bool bitmaskForm =
+            dstIsD || (dstIsArr && dstEsz == 3);
+        if (bitmaskForm) {
+            if (mn != "movi") return asmFail("only 'movi' on .d/.2d");
+            if (dstIsArr && !dst.Q)
+                return asmFail("movi .d needs .2d arrangement");
+            if (ops.size() != 2) return asmFail("movi d needs 2 operands");
+            int64_t iv;
+            if (!parseImm(ops[1], iv))
+                return asmFail("bad movi immediate '" + ops[1] + "'");
+            const uint64_t v = static_cast<uint64_t>(iv);
+            uint32_t byte = 0;
+            for (uint32_t j = 0; j < 8; ++j) {
+                const uint32_t bj = static_cast<uint32_t>((v >> (8 * j)) & 0xff);
+                if (bj == 0xff) byte |= 1u << j;
+                else if (bj != 0)
+                    return asmFail("movi d immediate must be a "
+                                   "0xff-byte bitmask");
+            }
+            return one(0x0f000000u | (dstQ << 30) | (1u << 29) | // U=1
+                       (static_cast<uint32_t>(byte >> 5) << 16) |
+                       (14u << 12) | (1u << 10) |
+                       (static_cast<uint32_t>(byte & 31) << 5) |
+                       (dstIsD ? dScalar : dst.n));
+        }
+        if (ops.size() < 2 || ops.size() > 3)
+            return asmFail(mn + " needs 2-3 operands");
+        int64_t iv;
+        if (!parseImm(ops[1], iv) || iv < 0 || iv > 255)
+            return asmFail("bad modified-immediate byte '" + ops[1] + "'");
+        const uint32_t byte = static_cast<uint32_t>(iv);
+        // Optional "lsl #n" / "msl #n" modifier.
+        std::string mod;
+        int64_t mamt = 0;
+        if (ops.size() == 3 &&
+            (!parseSpec(ops[2], mod, mamt) ||
+             (mod != "lsl" && mod != "msl")))
+            return asmFail("bad shift modifier '" + ops[2] + "'");
+        const bool isLogic = (mn == "orr" || mn == "bic");
+        const uint32_t flag = isLogic ? 1u : 0u;
+        uint32_t U = 0, cmode = 0;
+        bool msl = false;
+        if (mn == "fmov") { /* handled above */ }
+        if (mod == "msl") {
+            if (!(mamt == 8 || mamt == 16) || dstEsz != 2 || isLogic)
+                return asmFail("msl only on .s movi/mvni #8/#16");
+            cmode = (mamt == 8) ? 12u : 13u;
+            U = (mn == "mvni") ? 1u : 0u;
+            msl = true;
+        } else {
+            const int64_t sh = mamt;
+            if (mod.empty() && ops.size() == 3)
+                return asmFail("bad shift modifier '" + ops[2] + "'");
+            if (dstEsz == 2) {           // .s: lsl 0/8/16/24
+                if (sh != 0 && sh != 8 && sh != 16 && sh != 24)
+                    return asmFail("bad .s lsl amount");
+                cmode = static_cast<uint32_t>((sh >> 3) * 2) + flag;
+                U = isLogic ? (mn == "bic" ? 1u : 0u)
+                            : (mn == "mvni" ? 1u : 0u);
+            } else if (dstEsz == 1) {    // .h: lsl 0/8
+                if (sh != 0 && sh != 8)
+                    return asmFail("bad .h lsl amount");
+                cmode = 8u + (sh ? 2u : 0u) + flag;
+                U = isLogic ? (mn == "bic" ? 1u : 0u)
+                            : (mn == "mvni" ? 1u : 0u);
+            } else {                     // .b (esz0) / .d (esz3): movi only
+                if (mn != "movi" || sh != 0 || isLogic)
+                    return asmFail("only 'movi' on .b/.d immediate");
+                cmode = 14;
+                U = (dstEsz == 3) ? 1u : 0u;
+                if (dstEsz == 3 && !dst.Q)
+                    return asmFail("movi .d needs .2d arrangement");
+            }
+        }
+        if (cmode == 14 && dstEsz == 0 && mn != "movi")
+            return asmFail("only 'movi' on .b");
+        return one(0x0f000000u | (dstQ << 30) | (U << 29) |
+                   (static_cast<uint32_t>(byte >> 5) << 16) |
+                   (cmode << 12) | (1u << 10) |
+                   (static_cast<uint32_t>(byte & 31) << 5) | dst.n);
+    }
+
+    // ---- VecShiftImm -----------------------------------------------------
+    {
+        uint32_t U = 0, op5 = 0, ec = 0;
+        std::string base = mn;
+        bool had2 = false;
+        if (!base.empty() && base.back() == '2') {
+            // Narrow/long Q=1 forms print a trailing '2' (op5 16..20).
+            had2 = true;
+            base.pop_back();
+        }
+        bool inTable = false;
+        for (uint32_t u = 0; u < 2 && !inTable; ++u)
+            for (uint32_t o = 0; o < 32 && !inTable; ++o)
+                for (uint32_t e = 0; e < 4; ++e) {
+                    const char* nname = kVecShiftImmName[u][o][e];
+                    if (nname && nname[0] && base == nname) {
+                        inTable = true; U = u; op5 = o; ec = e;
+                    }
+                }
+        if (ops.size() == 3 && dstIsArr) {
+            // Try every (U,op5,ec) whose name matches `base`; validate the
+            // arrangement pair and shift amount per opcode group.
+            VArr src;
+            int64_t sh = 0;
+            if (parseVArr(ops[1], src) && src.bits != 32 &&
+                parseImm(ops[2], sh)) {
+                for (uint32_t u = 0; u < 2; ++u)
+                for (uint32_t o = 0; o < 32; ++o)
+                for (uint32_t e = 0; e < 4; ++e) {
+                    const char* nname = kVecShiftImmName[u][o][e];
+                    if (!nname || !nname[0] || base != nname) continue;
+                    if (vecAsmReject(nname)) continue;
+                    const bool narrow = (o >= 16 && o <= 19);
+                    const bool lng = (o == 20);
+                    uint32_t Qw;
+                    if (narrow) {
+                        // dst = vecArrange(Q, e); src = vecArrange(true,e+1)
+                        if (dst.esz != e || src.esz != e + 1 || src.Q != 1)
+                            continue;
+                        Qw = dst.Q;
+                    } else if (lng) {
+                        // dst = vecArrange(true, e+1); src = vecArrange(Q,e)
+                        if (src.esz != e || dst.esz != e + 1 || dst.Q != 1)
+                            continue;
+                        Qw = src.Q;
+                    } else {
+                        // same-size: identical arrangements.
+                        if (dst.esz != e || src.esz != e ||
+                            dst.Q != src.Q || dst.lanes != src.lanes)
+                            continue;
+                        Qw = dst.Q;
+                        if (e == 3 && !Qw) continue;   // no .d Q=0
+                    }
+                    // Disasm appends '2' iff Q==1 on narrow (16..19)/long(20).
+                    const bool need2 = (narrow || lng) && Qw;
+                    if (had2 != need2) continue;
+                    const uint32_t E = 8u << e;
+                    const bool left =
+                        (o == 10 || o == 12 || o == 14 || o == 20);
+                    int64_t v;
+                    if (left) v = static_cast<int64_t>(E) + sh;
+                    else v = static_cast<int64_t>(2 * E) - sh;
+                    if (v < 8 || v > 127) continue;
+                    // esize must be the highest power of two <= v.
+                    uint32_t ec2 = 0;
+                    for (uint32_t t = static_cast<uint32_t>(v);
+                         t >= 16; t >>= 1) ++ec2;
+                    if (ec2 != e) continue;
+                    handled = true;
+                    return one((Qw << 30) | (u << 29) | 0x0f000000u |
+                               (static_cast<uint32_t>(v) << 16) |
+                               (o << 11) | (1u << 10) |
+                               (src.n << 5) | dst.n);
+                }
+            }
+        }
+        // If the mnemonic is a shiftimm name but operands are wrong, still
+        // claim it (better error than "unknown mnemonic").
+        if (inTable) {
+            handled = true;
+            return asmFail("bad VecShiftImm operands for '" + mn + "'");
+        }
+    }
+
+    // ---- VecIndexed ------------------------------------------------------
+    {
+        std::string base = mn;
+        bool stripped2 = false;
+        if (base.size() > 2 && base.back() == '2') {
+            // int-widen Q=1 forms print a trailing '2' (smlal2 etc.);
+            // literal table names (fmlal2/fmlsl2) match exactly first.
+            uint32_t tu, to, ts;
+            if (!vecNameIn(kVecIdxName, base, tu, to, ts)) {
+                base.pop_back();
+                stripped2 = true;
+            }
+        }
+        if (ops.size() == 3 && dstIsArr) {
+            VArr src;
+            VIdxOp idx;
+            if (parseVArr(ops[1], src) && parseVIdx(ops[2], idx)) {
+                for (uint32_t u = 0; u < 2; ++u)
+                for (uint32_t o = 0; o < 32; ++o)
+                for (uint32_t s = 0; s < 4; ++s) {
+                    const char* nname = kVecIdxName[u][o][s];
+                    if (!nname || !nname[0] || base != nname) continue;
+                    if (vecAsmReject(nname)) continue;
+                    const std::string nm(nname);
+                    // Expected element letter + index packing by sz.
+                    char wantElem;
+                    uint32_t Qw = 0;
+                    const bool fpW = vecIdxIsFpWiden(nm);
+                    if (!fpW && src.bits == 32) continue;
+                    if (vecIdxIsWiden(nm)) {
+                        // dst = vecArrange(true, sz+1); src = vecArrange(Q,sz)
+                        if (s < 1 || s > 2 || dst.esz != s + 1 ||
+                            dst.Q != 1 || src.esz != s)
+                            continue;
+                        Qw = src.Q;
+                        wantElem = (s == 1) ? 'h' : 's';
+                    } else if (fpW) {
+                        // fmlal/fmlsl(s z=2): dst .2s/.4s, src "2h"/"4h".
+                        if (s != 2 || dst.esz != 2) continue;
+                        Qw = dst.Q;
+                        if (src.esz != 1 || src.Q != 0 ||
+                            src.lanes != (Qw ? 4u : 2u))
+                            continue;
+                        wantElem = 'h';
+                    } else {
+                        // same-size: dst == src arrangement.
+                        const uint32_t ea = (s == 3) ? 3u : (s == 2 ? 2u : 1u);
+                        if (dst.esz != ea || src.esz != ea ||
+                            dst.Q != src.Q || dst.lanes != src.lanes)
+                            continue;
+                        Qw = dst.Q;
+                        wantElem = "hsd"[ea - 1];
+                    }
+                    // The '2' suffix is required iff this is an int-widen
+                    // op with Q==1 (wide source arrangement).
+                    if (stripped2 != (vecIdxIsWiden(nm) && Qw != 0))
+                        continue;
+                    if (idx.e != wantElem) continue;
+                    // Index/Vm packing mirrors decodeAdvSimd.
+                    uint32_t hb, L, M, rm4;
+                    if (s == 3) {
+                        if (idx.idx < 0 || idx.idx > 1) continue;
+                        hb = static_cast<uint32_t>(idx.idx);
+                        if ((o & 1) != hb) continue;
+                        if (idx.n > 31) continue;
+                        M = (idx.n >> 4) & 1; rm4 = idx.n & 15;
+                        L = 0;
+                    } else if (s == 2) {
+                        if (idx.idx < 0 || idx.idx > 3) continue;
+                        hb = static_cast<uint32_t>(idx.idx >> 1);
+                        if ((o & 1) != hb) continue;
+                        if (idx.n > 31) continue;
+                        L = static_cast<uint32_t>(idx.idx & 1);
+                        M = (idx.n >> 4) & 1; rm4 = idx.n & 15;
+                    } else {  // s 0/1 -> .h
+                        if (idx.idx < 0 || idx.idx > 7) continue;
+                        hb = static_cast<uint32_t>(idx.idx >> 2);
+                        if ((o & 1) != hb) continue;
+                        if (idx.n > 15) continue;
+                        L = static_cast<uint32_t>((idx.idx >> 1) & 1);
+                        M = static_cast<uint32_t>(idx.idx & 1);
+                        rm4 = idx.n;
+                    }
+                    handled = true;
+                    return one((Qw << 30) | (u << 29) | 0x0f000000u |
+                               (static_cast<uint32_t>(s) << 22) |
+                               (static_cast<uint32_t>(L) << 21) |
+                               (static_cast<uint32_t>(M) << 20) |
+                               (rm4 << 16) | (o << 11) |
+                               (src.n << 5) | dst.n);
+                }
+            }
+        }
+        // Recognized indexed mnemonic with bad operands -> claim + error.
+        {
+            std::string probe = base;
+            uint32_t tu, to, ts;
+            if (vecNameIn(kVecIdxName, probe, tu, to, ts) ||
+                vecNameIn(kVecIdxName, mn, tu, to, ts)) {
+                handled = true;
+                return asmFail("bad VecIndexed operands for '" + mn + "'");
+            }
+        }
+    }
+
+    return Result<std::vector<uint8_t>>();
+}
+
 inline Result<std::vector<uint8_t>> encode(std::string_view text, Addr pc) {
     std::string s = lower(text);
     // mnemonic = up to first whitespace
@@ -744,6 +1234,13 @@ inline Result<std::vector<uint8_t>> encode(std::string_view text, Addr pc) {
         : std::string(trim(s.substr(sp + 1)));
     auto ops = rest.empty() ? std::vector<std::string>{} : splitOps(rest);
     std::string err;
+
+    // ---- AdvSIMD '01111': modified/shift/indexed immediates --------------
+    {
+        bool vecHandled = false;
+        auto vr = vecSimdAsm(mn, ops, vecHandled);
+        if (vecHandled) return vr;
+    }
 
     // ---- system / hints / exceptions (no register operands) ---------------
     static const struct { const char* n; uint32_t w; } kNoOps[] = {

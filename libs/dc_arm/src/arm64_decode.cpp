@@ -48,7 +48,7 @@
 #include "dc/arm64.hpp"
 
 #include "arm64_common.hpp"
-#include "arm64_simd_tables.hpp"
+#include "dc/arm64_simd_tables.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -97,6 +97,7 @@ Result<void> decodeDpReg(Addr pc, uint32_t word, Insn& out);
 Result<void> decodeFpLoadStore(Addr pc, uint32_t word, Insn& out);
 Result<void> decodeFpDataProc(Addr pc, uint32_t word, Insn& out);
 Result<void> decodeAdvSimd(Addr pc, uint32_t word, Insn& out);
+Result<void> decodeVecLdst(Addr pc, uint32_t word, Insn& out);
 
 // ---------------------------------------------------------------------------
 // DecodeBitMasks (ARM ARM): expands the logical-immediate N:imms:immr
@@ -774,6 +775,12 @@ Result<void> decodeDpReg(Addr pc, uint32_t word, Insn& out) {
 //   scalar: size=bits[31:30], opc=bits[23:22] (S/D: 0/1, Q: 2/3)
 Result<void> decodeFpLoadStore(Addr pc, uint32_t word, Insn& out) {
     out.isFp = true;
+    // AdvSIMD structure load/store: 0 Q 001100 (multiple structures) /
+    // 001101 (single structure + broadcast), bit31 == 0.
+    if (!bit(word, 31) &&
+        (bits(word, 29, 24) == 0b001100 ||
+         bits(word, 29, 24) == 0b001101))
+        return decodeVecLdst(pc, word, out);
     if (bits(word, 29, 25) == 0b10110) {
         // FP load/store pair. opc: 0=S(4B) 1=D(8B) 2=Q(16B, rejected).
         const uint32_t opc = bits(word, 31, 30);
@@ -1089,6 +1096,7 @@ bool simdReject(const char* mn) {
         "sdot", "usdot", "udot", "smmla", "usmmla", "ummla",
         "fcmla", "fcadd", "bfdot", "bfmmla", "bfmlalt", "bfmlalb",
         "sha", "aes", "bcax", "eor3", "rax1", "xar", "sm3", "sm4",
+        "sudot",
     };
     for (const char* r : kRej)
         if (std::strncmp(mn, r, std::strlen(r)) == 0) return true;
@@ -1170,6 +1178,132 @@ Result<void> decodeVecPermute(Addr pc, uint32_t word, Insn& out) {
 
 }  // namespace
 
+// ---- AdvSIMD structure load/store -----------------------------------------
+// Encoding: 0 Q 001100 (multiple structures) / 001101 (single structure +
+// broadcast). Fields:
+//   Q = bit30 (128- vs 64-bit vector), L = bit22 (load vs store),
+//   wb = bit23 (post-index writeback), R = bit21 (register-count doubling),
+//   rm = bits[20:16] (post-index Xm, or 11111 = immediate byte count;
+//   must be 0 without writeback), rn = bits[9:5] base, rt = bits[4:0]
+//   first register (registers wrap mod 32).
+//   multiple structures: opc4 = bits[15:12] selects the structure
+//     count/interleave, size = bits[11:10] element size.
+//   single structure: opcode = bits[15:13] (0/1=.b, 2/3=.h, 4/5=.s/.d,
+//     6/7=broadcast), S = bit12 and size = bits[11:10] form the lane index
+//     (index = Q*lanesPer64 + low bits; see ARM ARM "LD1 (single
+//     structure)" assembler-symbol table).
+// Insn packing: opc = register count (1..4); size = element-size code;
+//   imm2 = lane index (single structure); imm = post-index byte count;
+//   aux bit0 = interleaved, bit1 = single structure, bit2 = broadcast,
+//   bit3 = post-index immediate. mode = UImm ([xn]) or PostIndex.
+Result<void> decodeVecLdst(Addr pc, uint32_t word, Insn& out) {
+    const bool Q = bit(word, 30);
+    const bool L = bit(word, 22);
+    const bool wb = bit(word, 23);
+    const bool R = bit(word, 21);
+    const uint32_t rm = bits(word, 20, 16);
+    const bool single = bit(word, 24);
+    const uint32_t opc4 = bits(word, 15, 12);
+    const uint32_t sz2 = bits(word, 11, 10);
+    const uint32_t opc3 = bits(word, 15, 13);
+    const uint32_t S = bit(word, 12);
+
+    if (!wb && rm != 0)
+        return unalloc(pc, word, "SIMD load/store");
+
+    out.op = Op::VecLdst;
+    out.isFp = true;
+    out.is64 = Q;
+    out.isLoad = L;
+    out.rd = bits(word, 4, 0);
+    out.rn = bits(word, 9, 5);
+    out.rm = rm;
+    out.mode = static_cast<uint8_t>(
+        wb ? AddrMode::PostIndex : AddrMode::UImm);
+    out.aux = 0;
+
+    if (!single) {
+        // Multiple structures: R must be 0.
+        if (R) return unalloc(pc, word, "SIMD load/store");
+        uint32_t nreg;
+        bool inter;
+        switch (opc4) {
+            case 0x0: nreg = 4; inter = true;  break;   // ld4/st4
+            case 0x2: nreg = 4; inter = false; break;   // ld1/st1 x4
+            case 0x4: nreg = 3; inter = true;  break;   // ld3/st3
+            case 0x6: nreg = 3; inter = false; break;   // ld1/st1 x3
+            case 0x7: nreg = 1; inter = false; break;   // ld1/st1
+            case 0x8: nreg = 2; inter = true;  break;   // ld2/st2
+            case 0xA: nreg = 2; inter = false; break;   // ld1/st1 x2
+            default: return unalloc(pc, word, "SIMD load/store");
+        }
+        out.size = static_cast<uint8_t>(sz2);
+        out.opc = static_cast<uint8_t>(nreg);
+        if (inter) out.aux |= 1;
+        if (wb && rm == 31) {
+            out.aux |= 8;
+            // Post-index immediate = total bytes transferred.
+            out.imm = static_cast<int64_t>(nreg) * (Q ? 16 : 8);
+        }
+        return Result<void>::success();
+    }
+
+    // Single structure space.
+    const uint32_t nregBase = (opc3 & 1) ? 3u : 1u;
+    const uint32_t nreg = R ? nregBase + 1 : nregBase;
+
+    if (opc3 >= 6) {
+        // Broadcast (ld1r-ld4r): opc4 0xC -> 1/2 regs, 0xE -> 3/4 regs
+        // (bit12 must be 0); element size = sz2; loads only.
+        if (opc4 != 0xC && opc4 != 0xE)
+            return unalloc(pc, word, "SIMD broadcast");
+        if (!L) return unalloc(pc, word, "SIMD broadcast");
+        out.size = static_cast<uint8_t>(sz2);
+        out.opc = static_cast<uint8_t>((opc4 == 0xC ? 1u : 3u) +
+                                       (R ? 1u : 0u));
+        out.aux = 4;
+        if (wb && rm == 31) {
+            out.aux |= 8;
+            out.imm = static_cast<int64_t>(out.opc) * (int64_t{1} << sz2);
+        }
+        return Result<void>::success();
+    }
+
+    // Structure forms: element size + lane index from opc3/S/size/Q.
+    uint32_t esz;
+    uint32_t lane = 0;
+    const uint32_t grp = opc3 >> 1;   // 0=.b 1=.h 2=.s/.d
+    if (grp == 0) {          // .b: index = Q*8 + S*4 + size
+        esz = 0;
+        lane = (Q ? 8u : 0u) + (S << 2) + sz2;
+    } else if (grp == 1) {   // .h: bit10 must be 0; index = Q*4 + S*2 + bit11
+        if (bit(word, 10)) return unalloc(pc, word, "SIMD load/store");
+        esz = 1;
+        lane = (Q ? 4u : 0u) + (S << 1) + bit(word, 11);
+    } else {                 // .s/.d
+        if (bit(word, 11)) return unalloc(pc, word, "SIMD load/store");
+        if (bit(word, 10)) {
+            // size==01 -> .d, requires S==0; index = Q.
+            if (S) return unalloc(pc, word, "SIMD load/store");
+            esz = 3;
+            lane = Q ? 1u : 0u;
+        } else {
+            // size==00 -> .s; index = Q*2 + S.
+            esz = 2;
+            lane = (Q ? 2u : 0u) + S;
+        }
+    }
+    out.size = static_cast<uint8_t>(esz);
+    out.opc = static_cast<uint8_t>(nreg);
+    out.imm2 = static_cast<int64_t>(lane);
+    out.aux = 2;             // single structure
+    if (wb && rm == 31) {
+        out.aux |= 8;
+        out.imm = static_cast<int64_t>(nreg) * (int64_t{1} << esz);
+    }
+    return Result<void>::success();
+}
+
 // decodeAdvSimd is defined at arm64 scope (called by decodeInsn).
 Result<void> decodeAdvSimd(Addr pc, uint32_t word, Insn& out) {
     const uint32_t top = bits(word, 28, 24);       // 01110 or 01111
@@ -1180,23 +1314,116 @@ Result<void> decodeAdvSimd(Addr pc, uint32_t word, Insn& out) {
         if (b21 && !b10) return decodeVecMisc(pc, word, out);
         return decodeVecPermute(pc, word, out);
     }
-    // 01111: split on imm8 = bits[23:16].
+    // 01111: bit10=0 -> VecIndexed (element-indexed multiply/accumulate).
+    //        bit10=1 && bit23=1 -> unallocated.
+    //        bit10=1 && imm8<8   -> VecModImm (modified immediate).
+    //        bit10=1 && imm8>=8  -> VecShiftImm (immh:immb shift).
     const uint32_t imm8 = bits(word, 23, 16);
     const uint32_t b10 = bit(word, 10);
-    out.op = (b10 == 0) ? Op::VecIndexed
-             : (imm8 >= 8 ? Op::VecShiftImm : Op::VecModImm);
+    const uint32_t U = bit(word, 29);
+    const bool Q = bit(word, 30);
     out.isFp = true;
-    out.is64 = bit(word, 30);
-    out.invert = bit(word, 29);
-    out.size = static_cast<uint8_t>(bits(word, 23, 22));
-    out.opc = static_cast<uint8_t>(bits(word, 15, 11));
+    out.is64 = Q;
+    out.invert = U != 0;
     out.rd = bits(word, 4, 0);
     out.rn = bits(word, 9, 5);
-    out.rm = bits(word, 20, 16);
     out.imm = static_cast<int64_t>(imm8);
     out.imm2 = static_cast<int64_t>(bits(word, 15, 10));
     out.rt2 = bits(word, 14, 10);
     out.aux = static_cast<uint8_t>(bits(word, 21, 16) & 0x3f);
+    out.opc = static_cast<uint8_t>(bits(word, 15, 11));
+    out.size = static_cast<uint8_t>(bits(word, 23, 22));
+
+    if (b10 == 0) {
+        // ---- VecIndexed -------------------------------------------------
+        const uint32_t sz = bits(word, 23, 22);
+        const uint32_t op5 = bits(word, 15, 11);
+        const char* mn = kVecIdxName[U][op5][sz];
+        if (simdReject(mn)) return failSimd(pc, word, "SIMD indexed");
+        if (sz == 3) {
+            if (!Q) return failSimd(pc, word, "SIMD indexed .d");
+            if (bit(word, 21)) return failSimd(pc, word, "SIMD indexed .d");
+        }
+        out.op = Op::VecIndexed;
+        out.size = static_cast<uint8_t>(sz);
+        out.opc = static_cast<uint8_t>(op5);
+        // Index and Vm decode: index high bit is opcode<0> (bit11); the
+        // remaining index bits and Vm width depend on element size.
+        //   .h (sz 0/1): index = {op5<0>, L, M} (0..7), Vm = bits[19:16].
+        //   .s (sz 2)  : index = {op5<0>, L}    (0..3), Vm = {M, bits[19:16]}.
+        //   .d (sz 3)  : index = {op5<0>}       (0..1), Vm = {M, bits[19:16]},
+        //                L (bit21) must be 0.
+        const uint32_t hb = op5 & 1;
+        const uint32_t L = bit(word, 21), M = bit(word, 20);
+        const uint32_t rm4 = bits(word, 19, 16);
+        uint32_t index, vm;
+        if (sz == 3) {
+            index = hb; vm = (M << 4) | rm4;
+        } else if (sz == 2) {
+            index = (hb << 1) | L; vm = (M << 4) | rm4;
+        } else {
+            index = (hb << 2) | (L << 1) | M; vm = rm4;
+        }
+        out.rm = vm;
+        out.imm2 = static_cast<int64_t>(index);
+        return Result<void>::success();
+    }
+
+    if (bit(word, 23)) return failSimd(pc, word, "SIMD 01111");
+
+    if (imm8 < 8) {
+        // ---- VecModImm ---------------------------------------------------
+        // imm8 (bits[23:16]) < 8 leaves only 3 immediate bits; the byte
+        // immediate is imm8:abc = (imm8 << 5) | bits[9:5].
+        const uint32_t cmode = bits(word, 15, 12);
+        const uint32_t b11 = bit(word, 11);
+        if (b11 && cmode != 15) return failSimd(pc, word, "SIMD modimm");
+        // cmode==15 is fmov (U==1 requires Q==1 -> .2d, b11 must be 0).
+        // cmode==14,U==1,Q==0 is the scalar "movi d" form (disasm handles).
+        if (U && cmode == 15 && (!Q || b11)) return failSimd(pc, word, "SIMD fmov");
+        const bool msl = (cmode == 12 || cmode == 13);
+        uint32_t shift = 0;
+        if (cmode <= 7)      shift = ((cmode >> 1) & 3) * 8;      // lsl 0/8/16/24
+        else if (cmode <= 11) shift = ((cmode >> 1) & 1) * 8;     // lsl 0/8
+        else if (cmode == 12) shift = 8;                          // msl 8
+        else if (cmode == 13) shift = 16;                         // msl 16
+        // Element-size code stored in size: .b=0 .h=1 .s=2 .d=3.
+        uint32_t esz;
+        if (cmode <= 7 || cmode == 12 || cmode == 13) esz = 2;    // .s
+        else if (cmode <= 11) esz = 1;                            // .h
+        else if (cmode == 14) esz = U ? 3 : 0;                    // .2d/d or .b
+        else esz = b11 ? 1 : (U ? 3 : 2);                         // fmov .h/.s/.2d
+        out.op = Op::VecModImm;
+        out.opc = static_cast<uint8_t>(cmode);
+        out.aux = static_cast<uint8_t>(b11 | (msl ? 2 : 0));
+        out.size = static_cast<uint8_t>(esz);
+        out.imm = static_cast<int64_t>((imm8 << 5) | bits(word, 9, 5));
+        out.imm2 = static_cast<int64_t>(shift);
+        return Result<void>::success();
+    }
+
+    // ---- VecShiftImm -----------------------------------------------------
+    // immh:immb = bits[22:16] (= imm8 since bit23==0); esize is the highest
+    // power of two <= v; shift = 2*esize - v (range 1..esize).
+    const uint32_t v = imm8;
+    uint32_t ec = 0;
+    for (uint32_t t = v; t >= 16; t >>= 1) ++ec;   // 8..15->0, 16..31->1, ...
+    const uint32_t esize = 8u << ec;
+    const uint32_t op5 = bits(word, 15, 11);
+    // Left-shift/insert and widening ops (shl, sqshl, sqshlu, uqshl, sli,
+    // sshll, ushll) print shift = v - esize; right-shift/narrow/cvt ops
+    // print 2*esize - v.
+    const bool leftShift = (op5 == 10 || op5 == 12 || op5 == 14 || op5 == 20);
+    const uint32_t shift = leftShift ? (v - esize) : (2 * esize - v);
+    const char* mn = kVecShiftImmName[U][op5][ec];
+    if (simdReject(mn)) return failSimd(pc, word, "SIMD shiftimm");
+    if (ec == 3 && !Q) return failSimd(pc, word, "SIMD shiftimm .d");
+    out.op = Op::VecShiftImm;
+    out.size = static_cast<uint8_t>(ec);
+    out.opc = static_cast<uint8_t>(op5);
+    out.imm = static_cast<int64_t>(v);
+    out.imm2 = static_cast<int64_t>(shift);
+    out.rm = 0;
     return Result<void>::success();
 }
 
@@ -1411,6 +1638,48 @@ bool tsIsFp(const char* mn) {
     }
 }
 
+// Small immediate in capstone style: #d for v<10 else #0x.. (shift amounts).
+std::string smallImm(int64_t v) {
+    if (v >= 0 && v < 10) return "#" + std::to_string(v);
+    std::ostringstream o;
+    o << "#0x" << std::hex << v;
+    return o.str();
+}
+
+// VFPExpandImm: 8-bit modified FP immediate -> single-precision bits.
+// sign=imm8<7>; exp = 124 + ((imm8<6:4>+4)&7); frac = imm8<3:0> << 19.
+uint32_t vfpExpandImm(uint32_t b) {
+    const uint32_t sign = (b >> 7) & 1;
+    const uint32_t e = (b >> 4) & 7;
+    const uint32_t exp8 = 124 + ((e + 4) & 7);
+    const uint32_t frac = (b & 15) << 19;
+    return (sign << 31) | (exp8 << 23) | frac;
+}
+
+// fmov vector-immediate operand text ("#2.00000000" style).
+std::string fmovImmStr(uint64_t byte) {
+    const uint32_t bits = vfpExpandImm(static_cast<uint32_t>(byte & 0xff));
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.8f", static_cast<double>(f));
+    return buf;
+}
+
+// MOVI D / MOVI .2D immediate: each set bit j of the imm byte sets byte j
+// of the 64-bit lane pattern to 0xff. Printed as "#0x" + hex padded to 14
+// digits (capstone style); zero prints as 16 bare digits.
+std::string moviDImmStr(uint64_t byte) {
+    uint64_t v = 0;
+    for (uint32_t j = 0; j < 8; ++j)
+        if ((byte >> j) & 1) v |= 0xffull << (8 * j);
+    if (v == 0) return "#0000000000000000";
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "#0x%014llx",
+                  static_cast<unsigned long long>(v));
+    return buf;
+}
+
 std::string vecDisasm(const Insn& in) {
     std::ostringstream o;
     const bool Q = in.is64;
@@ -1503,33 +1772,129 @@ std::string vecDisasm(const Insn& in) {
             break;
         }
         case Op::VecShiftImm: {
-            const char* mn = kVecShiftName[U][in.opc][sz];
-            // esize from imm8 = bits[23:16] lowest set bit.
-            const uint32_t imm8 = static_cast<uint32_t>(in.imm);
-            int esz = 8;
-            for (uint32_t t = imm8; t; t >>= 1) ++esz;   // approx
-            const char* arr = vecArrange(Q, sz);
-            o << mn << ' ' << varr(in.rd, arr) << ", " << varr(in.rn, arr)
-              << ", #" << in.imm2;
+            const char* mn = kVecShiftImmName[U][in.opc][in.size];
+            std::string mns(mn);
+            // Q=1 appends "2" for narrow (opc 16..19) and long (opc 20).
+            if (Q && in.opc >= 16 && in.opc <= 20) mns += "2";
+            const uint32_t ec = in.size;
+            std::string da, sa;
+            if (in.opc >= 16 && in.opc <= 19) {
+                // narrow: dst = esize ec, src = double-width (128-bit).
+                da = vecArrange(Q, ec);
+                sa = vecArrange(true, ec + 1);
+            } else if (in.opc == 20) {
+                // long: dst = double-width (128-bit), src = esize ec.
+                da = vecArrange(true, ec + 1);
+                sa = vecArrange(Q, ec);
+            } else {
+                da = sa = vecArrange(Q, ec);
+            }
+            o << mns << ' ' << varr(in.rd, da.c_str()) << ", "
+              << varr(in.rn, sa.c_str()) << ", " << smallImm(in.imm2);
             break;
         }
         case Op::VecModImm: {
-            const bool isFmov = (in.imm2 & 0xf) == 0xf;
-            const char* mn = isFmov ? "fmov" :
-                (in.invert ? "mvni" : "movi");
-            if (!in.invert && (in.imm2 & 0x7) != 0) mn = "orr"; // approx
+            const uint32_t cmode = in.opc;
+            const bool msl = (in.aux & 2) != 0;
+            const uint64_t byte = static_cast<uint64_t>(in.imm) & 0xff;
+            if (cmode == 15) {
+                // fmov vector immediate: VFPExpandImm of the byte.
+                o << "fmov " << varr(in.rd, vecArrange(Q, in.size))
+                  << ", #" << fmovImmStr(byte);
+                break;
+            }
+            std::string mn;
+            if (cmode == 14) mn = "movi";                    // .b / .2d / d
+            else if (cmode >= 12) mn = U ? "mvni" : "movi";   // msl group
+            else if (cmode & 1) mn = U ? "bic" : "orr";
+            else mn = U ? "mvni" : "movi";
+            const std::string immS = byte < 10
+                ? "#" + std::to_string(byte)
+                : "#0x" + ([&]{ std::ostringstream t; t << std::hex << byte; return t.str(); })();
+            if (U && cmode == 14) {
+                // 64-bit modified immediate: bit j of the byte -> byte j
+                // of each lane is 0xff (movi d scalar / movi .2d vector).
+                const std::string immD = moviDImmStr(byte);
+                if (!Q) {
+                    o << "movi d" << in.rd << ", " << immD;
+                } else {
+                    o << "movi " << varr(in.rd, vecArrange(Q, in.size))
+                      << ", " << immD;
+                }
+                break;
+            }
             o << mn << ' ' << varr(in.rd, vecArrange(Q, in.size))
-              << ", #" << in.imm;
+              << ", " << immS;
+            if (msl) o << ", msl #" << in.imm2;
+            else if (in.imm2) o << ", lsl #" << in.imm2;
             break;
         }
         case Op::VecIndexed: {
-            o << ".inst " << std::hex << in.word;
+            const uint32_t op5 = in.opc;
+            const uint32_t isz = in.size;
+            const char* mn = kVecIdxName[U][op5][isz];
+            std::string mns(mn);
+            static const char* const kIntWiden[] = {
+                "smlal","sqdmlal","umlal","smlsl","sqdmlsl","umlsl",
+                "smull","sqdmull","umull",
+            };
+            static const char* const kFpWiden[] = {
+                "fmlal","fmlal2","fmlsl","fmlsl2",
+            };
+            bool intWiden = false, fpWiden = false;
+            for (const char* w : kIntWiden) if (mns == w) intWiden = true;
+            for (const char* w : kFpWiden) if (mns == w) fpWiden = true;
+            if (intWiden && Q) mns += "2";
+            const uint32_t esz = (isz == 3) ? 3 : (isz == 2 ? 2 : 1); // .h/.s/.d
+            std::string da, na;
+            char elem;
+            if (intWiden) {
+                // dst always 128-bit wide; sources narrow by Q.
+                da = (isz == 1) ? "4s" : "2d";
+                na = vecArrange(Q, isz);
+                elem = (isz == 1) ? 'h' : 's';
+            } else if (fpWiden) {
+                // fmlal/fmlsl: dst .2s/.4s, src .2h/.4h (lane-matched).
+                da = vecArrange(Q, 2);
+                na = Q ? "4h" : "2h";
+                elem = 'h';
+            } else {
+                da = na = vecArrange(Q, esz);
+                elem = "hsd"[esz - 1];
+            }
+            o << mns << ' ' << varr(in.rd, da.c_str()) << ", "
+              << varr(in.rn, na.c_str()) << ", v" << in.rm << '.' << elem
+              << '[' << in.imm2 << ']';
             break;
         }
         case Op::VecLdst: {
-            const char* mn = in.isLoad ? "ld1" : "st1";
-            o << mn << ' ' << varr(in.rd, "16b") << ", [" << breg(in.rn)
-              << (in.isLoad ? "]" : "], #" + std::to_string(in.imm));
+            const uint32_t nreg = in.opc;
+            const bool bcast = (in.aux & 4) != 0;
+            const bool single = (in.aux & 2) != 0;
+            const bool inter = (in.aux & 1) != 0;
+            // Mnemonic digit: contiguous multi-register always ld1/st1;
+            // interleaved/single use the register count; broadcast appends r.
+            std::string mn = std::string(in.isLoad ? "ld" : "st");
+            if (bcast) mn += std::to_string(nreg) + "r";
+            else if (single || inter) mn += std::to_string(nreg);
+            else mn += "1";
+            const std::string arr = vecArrange(in.is64, in.size);
+            static const char kElem[] = {'b', 'h', 's', 'd'};
+            o << mn << " {";
+            for (uint32_t i = 0; i < nreg; ++i) {
+                if (i) o << ", ";
+                const uint32_t v = (in.rd + i) & 31;   // regs wrap mod 32
+                if (single) o << "v" << v << "." << kElem[in.size & 3];
+                else o << "v" << v << "." << arr;
+            }
+            o << "}";
+            if (single) o << "[" << in.imm2 << "]";
+            o << ", [" << breg(in.rn) << "]";
+            if (in.mode == static_cast<uint8_t>(AddrMode::PostIndex)) {
+                o << ", ";
+                if (in.aux & 8) o << "#" << in.imm;
+                else o << "x" << in.rm;
+            }
             break;
         }
         default:

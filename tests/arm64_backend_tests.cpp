@@ -461,11 +461,384 @@ int main() {
     expectDisasm(be, 0x4EC25820, "uzp2 v0.2d, v1.2d, v2.2d");
     expectDisasm(be, 0x6E020020, "ext v0.16b, v1.16b, v2.16b, #0");
 
+    // ---- AdvSIMD structure load/store (encodings vs capstone 5.0.7) ---------
+    // multiple structures, contiguous
+    expectDisasm(be, 0x4C007000, "st1 {v0.16b}, [x0]");
+    expectDisasm(be, 0x0C007000, "st1 {v0.8b}, [x0]");
+    expectDisasm(be, 0x4C407000, "ld1 {v0.16b}, [x0]");
+    expectDisasm(be, 0x0C407000, "ld1 {v0.8b}, [x0]");
+    expectDisasm(be, 0x4CDF7000, "ld1 {v0.16b}, [x0], #16");
+    expectDisasm(be, 0x4C9F7000, "st1 {v0.16b}, [x0], #16");
+    expectDisasm(be, 0x4C9E7000, "st1 {v0.16b}, [x0], x30");
+    expectDisasm(be, 0x4CC02000,
+                 "ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [x0], x0");
+    // multiple structures, interleaved
+    expectDisasm(be, 0x4CDF0000,
+                 "ld4 {v0.16b, v1.16b, v2.16b, v3.16b}, [x0], #64");
+    expectDisasm(be, 0x4C9F0000,
+                 "st4 {v0.16b, v1.16b, v2.16b, v3.16b}, [x0], #64");
+    expectDisasm(be, 0x4CDF4000,
+                 "ld3 {v0.16b, v1.16b, v2.16b}, [x0], #48");
+    expectDisasm(be, 0x4CDF8000, "ld2 {v0.16b, v1.16b}, [x0], #32");
+    expectDisasm(be, 0x0CDF0000,
+                 "ld4 {v0.8b, v1.8b, v2.8b, v3.8b}, [x0], #32");
+    // multiple structures, contiguous multi-register
+    expectDisasm(be, 0x4CDF2000,
+                 "ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [x0], #64");
+    expectDisasm(be, 0x4CDF6000,
+                 "ld1 {v0.16b, v1.16b, v2.16b}, [x0], #48");
+    expectDisasm(be, 0x4CDFA000, "ld1 {v0.16b, v1.16b}, [x0], #32");
+    // single structure, lane-indexed
+    expectDisasm(be, 0x4D000000, "st1 {v0.b}[8], [x0]");
+    expectDisasm(be, 0x4D400000, "ld1 {v0.b}[8], [x0]");
+    expectDisasm(be, 0x4D402000, "ld3 {v0.b, v1.b, v2.b}[8], [x0]");
+    expectDisasm(be, 0x4D602000, "ld4 {v0.b, v1.b, v2.b, v3.b}[8], [x0]");
+    expectDisasm(be, 0x4D200000, "st2 {v0.b, v1.b}[8], [x0]");
+    expectDisasm(be, 0x4D405000, "ld1 {v0.h}[6], [x0]");
+    expectDisasm(be, 0x4D009000, "st1 {v0.s}[3], [x0]");
+    expectDisasm(be, 0x4D40A000, "ld3 {v0.s, v1.s, v2.s}[2], [x0]");
+    expectDisasm(be, 0x4D9F3000, "st3 {v0.b, v1.b, v2.b}[12], [x0], #3");
+    expectDisasm(be, 0x4D9F7000, "st3 {v0.h, v1.h, v2.h}[6], [x0], #6");
+    expectDisasm(be, 0x4DFF7000,
+                 "ld4 {v0.h, v1.h, v2.h, v3.h}[6], [x0], #8");
+    expectDisasm(be, 0x4DFF3000,
+                 "ld4 {v0.b, v1.b, v2.b, v3.b}[12], [x0], #4");
+    expectDisasm(be, 0x4DC00000, "ld1 {v0.b}[8], [x0], x0");
+    expectDisasm(be, 0x4DE06000,
+                 "ld4 {v0.h, v1.h, v2.h, v3.h}[4], [x0], x0");
+    expectDisasm(be, 0x0D407000, "ld3 {v0.h, v1.h, v2.h}[2], [x0]");
+    // broadcast (replicate) loads
+    expectDisasm(be, 0x0D40C000, "ld1r {v0.8b}, [x0]");
+    expectDisasm(be, 0x4D40C000, "ld1r {v0.16b}, [x0]");
+    expectDisasm(be, 0x0D60C000, "ld2r {v0.8b, v1.8b}, [x0]");
+    expectDisasm(be, 0x4D60C000, "ld2r {v0.16b, v1.16b}, [x0]");
+    expectDisasm(be, 0x4D40E000,
+                 "ld3r {v0.16b, v1.16b, v2.16b}, [x0]");
+    expectDisasm(be, 0x0DC0C000, "ld1r {v0.8b}, [x0], x0");
+    expectDisasm(be, 0x0D40C400, "ld1r {v0.4h}, [x0]");
+    expectDisasm(be, 0x0DDC0000, "ld1 {v0.b}[0], [x0], x28");
+
+    // ---- AdvSIMD 01111 space: VecIndexed / VecShiftImm / VecModImm -------
+    // Encodings + expected text generated against capstone (shape-deduped).
+    expectDisasm(be, 0x0F001067, "fmla v7.4h, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x0F005067, "fmls v7.4h, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x0F009067, "fmul v7.4h, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x0F402067, "smlal v7.4s, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x0F403067, "sqdmlal v7.4s, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x0F406067, "smlsl v7.4s, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x0F407067, "sqdmlsl v7.4s, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x0F408067, "mul v7.4h, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x0F40A067, "smull v7.4s, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x0F40B067, "sqdmull v7.4s, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x0F40C067, "sqdmulh v7.4h, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x0F40D067, "sqrdmulh v7.4h, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x0F800067, "fmlal v7.2s, v3.2h, v0.h[0]");
+    expectDisasm(be, 0x0F801067, "fmla v7.2s, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x0F802067, "smlal v7.2d, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x0F803067, "sqdmlal v7.2d, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x0F804067, "fmlsl v7.2s, v3.2h, v0.h[0]");
+    expectDisasm(be, 0x0F805067, "fmls v7.2s, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x0F806067, "smlsl v7.2d, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x0F807067, "sqdmlsl v7.2d, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x0F808067, "mul v7.2s, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x0F809067, "fmul v7.2s, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x0F80A067, "smull v7.2d, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x0F80B067, "sqdmull v7.2d, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x0F80C067, "sqdmulh v7.2s, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x0F80D067, "sqrdmulh v7.2s, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x0F0004A7, "movi v7.2s, #5");
+    expectDisasm(be, 0x0F0014A7, "orr v7.2s, #5");
+    expectDisasm(be, 0x0F0084A7, "movi v7.4h, #5");
+    expectDisasm(be, 0x0F0094A7, "orr v7.4h, #5");
+    expectDisasm(be, 0x0F00E4A7, "movi v7.8b, #5");
+    expectDisasm(be, 0x0F00F4A7, "fmov v7.2s, #2.62500000");
+    expectDisasm(be, 0x0F00FCA7, "fmov v7.4h, #2.62500000");
+    expectDisasm(be, 0x0F0804A7, "sshr v7.8b, v5.8b, #8");
+    expectDisasm(be, 0x0F0814A7, "ssra v7.8b, v5.8b, #8");
+    expectDisasm(be, 0x0F0824A7, "srshr v7.8b, v5.8b, #8");
+    expectDisasm(be, 0x0F0834A7, "srsra v7.8b, v5.8b, #8");
+    expectDisasm(be, 0x0F0854A7, "shl v7.8b, v5.8b, #0");
+    expectDisasm(be, 0x0F0874A7, "sqshl v7.8b, v5.8b, #0");
+    expectDisasm(be, 0x0F0884A7, "shrn v7.8b, v5.8h, #8");
+    expectDisasm(be, 0x0F088CA7, "rshrn v7.8b, v5.8h, #8");
+    expectDisasm(be, 0x0F0894A7, "sqshrn v7.8b, v5.8h, #8");
+    expectDisasm(be, 0x0F089CA7, "sqrshrn v7.8b, v5.8h, #8");
+    expectDisasm(be, 0x0F08A4A7, "sshll v7.8h, v5.8b, #0");
+    expectDisasm(be, 0x0F1004A7, "sshr v7.4h, v5.4h, #0x10");
+    expectDisasm(be, 0x0F1014A7, "ssra v7.4h, v5.4h, #0x10");
+    expectDisasm(be, 0x0F1024A7, "srshr v7.4h, v5.4h, #0x10");
+    expectDisasm(be, 0x0F1034A7, "srsra v7.4h, v5.4h, #0x10");
+    expectDisasm(be, 0x0F1054A7, "shl v7.4h, v5.4h, #0");
+    expectDisasm(be, 0x0F1074A7, "sqshl v7.4h, v5.4h, #0");
+    expectDisasm(be, 0x0F1084A7, "shrn v7.4h, v5.4s, #0x10");
+    expectDisasm(be, 0x0F108CA7, "rshrn v7.4h, v5.4s, #0x10");
+    expectDisasm(be, 0x0F1094A7, "sqshrn v7.4h, v5.4s, #0x10");
+    expectDisasm(be, 0x0F109CA7, "sqrshrn v7.4h, v5.4s, #0x10");
+    expectDisasm(be, 0x0F10A4A7, "sshll v7.4s, v5.4h, #0");
+    expectDisasm(be, 0x0F10E4A7, "scvtf v7.4h, v5.4h, #0x10");
+    expectDisasm(be, 0x0F10FCA7, "fcvtzs v7.4h, v5.4h, #0x10");
+    expectDisasm(be, 0x0F2004A7, "sshr v7.2s, v5.2s, #0x20");
+    expectDisasm(be, 0x0F2014A7, "ssra v7.2s, v5.2s, #0x20");
+    expectDisasm(be, 0x0F2024A7, "srshr v7.2s, v5.2s, #0x20");
+    expectDisasm(be, 0x0F2034A7, "srsra v7.2s, v5.2s, #0x20");
+    expectDisasm(be, 0x0F2054A7, "shl v7.2s, v5.2s, #0");
+    expectDisasm(be, 0x0F2074A7, "sqshl v7.2s, v5.2s, #0");
+    expectDisasm(be, 0x0F2084A7, "shrn v7.2s, v5.2d, #0x20");
+    expectDisasm(be, 0x0F208CA7, "rshrn v7.2s, v5.2d, #0x20");
+    expectDisasm(be, 0x0F2094A7, "sqshrn v7.2s, v5.2d, #0x20");
+    expectDisasm(be, 0x0F209CA7, "sqrshrn v7.2s, v5.2d, #0x20");
+    expectDisasm(be, 0x0F20A4A7, "sshll v7.2d, v5.2s, #0");
+    expectDisasm(be, 0x0F20E4A7, "scvtf v7.2s, v5.2s, #0x20");
+    expectDisasm(be, 0x0F20FCA7, "fcvtzs v7.2s, v5.2s, #0x20");
+    expectDisasm(be, 0x2F009067, "fmulx v7.4h, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x2F400067, "mla v7.4h, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x2F402067, "umlal v7.4s, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x2F404067, "mls v7.4h, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x2F406067, "umlsl v7.4s, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x2F40A067, "umull v7.4s, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x2F40D067, "sqrdmlah v7.4h, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x2F40F067, "sqrdmlsh v7.4h, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x2F800067, "mla v7.2s, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x2F802067, "umlal v7.2d, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x2F804067, "mls v7.2s, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x2F806067, "umlsl v7.2d, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x2F808067, "fmlal2 v7.2s, v3.2h, v0.h[0]");
+    expectDisasm(be, 0x2F809067, "fmulx v7.2s, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x2F80A067, "umull v7.2d, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x2F80C067, "fmlsl2 v7.2s, v3.2h, v0.h[0]");
+    expectDisasm(be, 0x2F80D067, "sqrdmlah v7.2s, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x2F80F067, "sqrdmlsh v7.2s, v3.2s, v0.s[0]");
+    expectDisasm(be, 0x2F0004A7, "mvni v7.2s, #5");
+    expectDisasm(be, 0x2F0014A7, "bic v7.2s, #5");
+    expectDisasm(be, 0x2F0084A7, "mvni v7.4h, #5");
+    expectDisasm(be, 0x2F0094A7, "bic v7.4h, #5");
+    expectDisasm(be, 0x2F00E4A7, "movi d7, #0x00000000ff00ff");
+    expectDisasm(be, 0x2F0804A7, "ushr v7.8b, v5.8b, #8");
+    expectDisasm(be, 0x2F0814A7, "usra v7.8b, v5.8b, #8");
+    expectDisasm(be, 0x2F0824A7, "urshr v7.8b, v5.8b, #8");
+    expectDisasm(be, 0x2F0834A7, "ursra v7.8b, v5.8b, #8");
+    expectDisasm(be, 0x2F0844A7, "sri v7.8b, v5.8b, #8");
+    expectDisasm(be, 0x2F0854A7, "sli v7.8b, v5.8b, #0");
+    expectDisasm(be, 0x2F0864A7, "sqshlu v7.8b, v5.8b, #0");
+    expectDisasm(be, 0x2F0874A7, "uqshl v7.8b, v5.8b, #0");
+    expectDisasm(be, 0x2F0884A7, "sqshrun v7.8b, v5.8h, #8");
+    expectDisasm(be, 0x2F088CA7, "sqrshrun v7.8b, v5.8h, #8");
+    expectDisasm(be, 0x2F0894A7, "uqshrn v7.8b, v5.8h, #8");
+    expectDisasm(be, 0x2F089CA7, "uqrshrn v7.8b, v5.8h, #8");
+    expectDisasm(be, 0x2F08A4A7, "ushll v7.8h, v5.8b, #0");
+    expectDisasm(be, 0x2F1004A7, "ushr v7.4h, v5.4h, #0x10");
+    expectDisasm(be, 0x2F1014A7, "usra v7.4h, v5.4h, #0x10");
+    expectDisasm(be, 0x2F1024A7, "urshr v7.4h, v5.4h, #0x10");
+    expectDisasm(be, 0x2F1034A7, "ursra v7.4h, v5.4h, #0x10");
+    expectDisasm(be, 0x2F1044A7, "sri v7.4h, v5.4h, #0x10");
+    expectDisasm(be, 0x2F1054A7, "sli v7.4h, v5.4h, #0");
+    expectDisasm(be, 0x2F1064A7, "sqshlu v7.4h, v5.4h, #0");
+    expectDisasm(be, 0x2F1074A7, "uqshl v7.4h, v5.4h, #0");
+    expectDisasm(be, 0x2F1084A7, "sqshrun v7.4h, v5.4s, #0x10");
+    expectDisasm(be, 0x2F108CA7, "sqrshrun v7.4h, v5.4s, #0x10");
+    expectDisasm(be, 0x2F1094A7, "uqshrn v7.4h, v5.4s, #0x10");
+    expectDisasm(be, 0x2F109CA7, "uqrshrn v7.4h, v5.4s, #0x10");
+    expectDisasm(be, 0x2F10A4A7, "ushll v7.4s, v5.4h, #0");
+    expectDisasm(be, 0x2F10E4A7, "ucvtf v7.4h, v5.4h, #0x10");
+    expectDisasm(be, 0x2F10FCA7, "fcvtzu v7.4h, v5.4h, #0x10");
+    expectDisasm(be, 0x2F2004A7, "ushr v7.2s, v5.2s, #0x20");
+    expectDisasm(be, 0x2F2014A7, "usra v7.2s, v5.2s, #0x20");
+    expectDisasm(be, 0x2F2024A7, "urshr v7.2s, v5.2s, #0x20");
+    expectDisasm(be, 0x2F2034A7, "ursra v7.2s, v5.2s, #0x20");
+    expectDisasm(be, 0x2F2044A7, "sri v7.2s, v5.2s, #0x20");
+    expectDisasm(be, 0x2F2054A7, "sli v7.2s, v5.2s, #0");
+    expectDisasm(be, 0x2F2064A7, "sqshlu v7.2s, v5.2s, #0");
+    expectDisasm(be, 0x2F2074A7, "uqshl v7.2s, v5.2s, #0");
+    expectDisasm(be, 0x2F2084A7, "sqshrun v7.2s, v5.2d, #0x20");
+    expectDisasm(be, 0x2F208CA7, "sqrshrun v7.2s, v5.2d, #0x20");
+    expectDisasm(be, 0x2F2094A7, "uqshrn v7.2s, v5.2d, #0x20");
+    expectDisasm(be, 0x2F209CA7, "uqrshrn v7.2s, v5.2d, #0x20");
+    expectDisasm(be, 0x2F20A4A7, "ushll v7.2d, v5.2s, #0");
+    expectDisasm(be, 0x2F20E4A7, "ucvtf v7.2s, v5.2s, #0x20");
+    expectDisasm(be, 0x2F20FCA7, "fcvtzu v7.2s, v5.2s, #0x20");
+    expectDisasm(be, 0x4F001067, "fmla v7.8h, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x4F005067, "fmls v7.8h, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x4F009067, "fmul v7.8h, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x4F402067, "smlal2 v7.4s, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x4F403067, "sqdmlal2 v7.4s, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x4F406067, "smlsl2 v7.4s, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x4F407067, "sqdmlsl2 v7.4s, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x4F408067, "mul v7.8h, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x4F40A067, "smull2 v7.4s, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x4F40B067, "sqdmull2 v7.4s, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x4F40C067, "sqdmulh v7.8h, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x4F40D067, "sqrdmulh v7.8h, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x4F800067, "fmlal v7.4s, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x4F801067, "fmla v7.4s, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x4F802067, "smlal2 v7.2d, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x4F803067, "sqdmlal2 v7.2d, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x4F804067, "fmlsl v7.4s, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x4F805067, "fmls v7.4s, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x4F806067, "smlsl2 v7.2d, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x4F807067, "sqdmlsl2 v7.2d, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x4F808067, "mul v7.4s, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x4F809067, "fmul v7.4s, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x4F80A067, "smull2 v7.2d, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x4F80B067, "sqdmull2 v7.2d, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x4F80C067, "sqdmulh v7.4s, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x4F80D067, "sqrdmulh v7.4s, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x4FC01067, "fmla v7.2d, v3.2d, v0.d[0]");
+    expectDisasm(be, 0x4FC05067, "fmls v7.2d, v3.2d, v0.d[0]");
+    expectDisasm(be, 0x4FC09067, "fmul v7.2d, v3.2d, v0.d[0]");
+    expectDisasm(be, 0x4F0004A7, "movi v7.4s, #5");
+    expectDisasm(be, 0x4F0014A7, "orr v7.4s, #5");
+    expectDisasm(be, 0x4F0084A7, "movi v7.8h, #5");
+    expectDisasm(be, 0x4F0094A7, "orr v7.8h, #5");
+    expectDisasm(be, 0x4F00E4A7, "movi v7.16b, #5");
+    expectDisasm(be, 0x4F00F4A7, "fmov v7.4s, #2.62500000");
+    expectDisasm(be, 0x4F00FCA7, "fmov v7.8h, #2.62500000");
+    expectDisasm(be, 0x4F0804A7, "sshr v7.16b, v5.16b, #8");
+    expectDisasm(be, 0x4F0814A7, "ssra v7.16b, v5.16b, #8");
+    expectDisasm(be, 0x4F0824A7, "srshr v7.16b, v5.16b, #8");
+    expectDisasm(be, 0x4F0834A7, "srsra v7.16b, v5.16b, #8");
+    expectDisasm(be, 0x4F0854A7, "shl v7.16b, v5.16b, #0");
+    expectDisasm(be, 0x4F0874A7, "sqshl v7.16b, v5.16b, #0");
+    expectDisasm(be, 0x4F0884A7, "shrn2 v7.16b, v5.8h, #8");
+    expectDisasm(be, 0x4F088CA7, "rshrn2 v7.16b, v5.8h, #8");
+    expectDisasm(be, 0x4F0894A7, "sqshrn2 v7.16b, v5.8h, #8");
+    expectDisasm(be, 0x4F089CA7, "sqrshrn2 v7.16b, v5.8h, #8");
+    expectDisasm(be, 0x4F08A4A7, "sshll2 v7.8h, v5.16b, #0");
+    expectDisasm(be, 0x4F1004A7, "sshr v7.8h, v5.8h, #0x10");
+    expectDisasm(be, 0x4F1014A7, "ssra v7.8h, v5.8h, #0x10");
+    expectDisasm(be, 0x4F1024A7, "srshr v7.8h, v5.8h, #0x10");
+    expectDisasm(be, 0x4F1034A7, "srsra v7.8h, v5.8h, #0x10");
+    expectDisasm(be, 0x4F1054A7, "shl v7.8h, v5.8h, #0");
+    expectDisasm(be, 0x4F1074A7, "sqshl v7.8h, v5.8h, #0");
+    expectDisasm(be, 0x4F1084A7, "shrn2 v7.8h, v5.4s, #0x10");
+    expectDisasm(be, 0x4F108CA7, "rshrn2 v7.8h, v5.4s, #0x10");
+    expectDisasm(be, 0x4F1094A7, "sqshrn2 v7.8h, v5.4s, #0x10");
+    expectDisasm(be, 0x4F109CA7, "sqrshrn2 v7.8h, v5.4s, #0x10");
+    expectDisasm(be, 0x4F10A4A7, "sshll2 v7.4s, v5.8h, #0");
+    expectDisasm(be, 0x4F10E4A7, "scvtf v7.8h, v5.8h, #0x10");
+    expectDisasm(be, 0x4F10FCA7, "fcvtzs v7.8h, v5.8h, #0x10");
+    expectDisasm(be, 0x4F2004A7, "sshr v7.4s, v5.4s, #0x20");
+    expectDisasm(be, 0x4F2014A7, "ssra v7.4s, v5.4s, #0x20");
+    expectDisasm(be, 0x4F2024A7, "srshr v7.4s, v5.4s, #0x20");
+    expectDisasm(be, 0x4F2034A7, "srsra v7.4s, v5.4s, #0x20");
+    expectDisasm(be, 0x4F2054A7, "shl v7.4s, v5.4s, #0");
+    expectDisasm(be, 0x4F2074A7, "sqshl v7.4s, v5.4s, #0");
+    expectDisasm(be, 0x4F2084A7, "shrn2 v7.4s, v5.2d, #0x20");
+    expectDisasm(be, 0x4F208CA7, "rshrn2 v7.4s, v5.2d, #0x20");
+    expectDisasm(be, 0x4F2094A7, "sqshrn2 v7.4s, v5.2d, #0x20");
+    expectDisasm(be, 0x4F209CA7, "sqrshrn2 v7.4s, v5.2d, #0x20");
+    expectDisasm(be, 0x4F20A4A7, "sshll2 v7.2d, v5.4s, #0");
+    expectDisasm(be, 0x4F20E4A7, "scvtf v7.4s, v5.4s, #0x20");
+    expectDisasm(be, 0x4F20FCA7, "fcvtzs v7.4s, v5.4s, #0x20");
+    expectDisasm(be, 0x4F4004A7, "sshr v7.2d, v5.2d, #0x40");
+    expectDisasm(be, 0x4F4014A7, "ssra v7.2d, v5.2d, #0x40");
+    expectDisasm(be, 0x4F4024A7, "srshr v7.2d, v5.2d, #0x40");
+    expectDisasm(be, 0x4F4034A7, "srsra v7.2d, v5.2d, #0x40");
+    expectDisasm(be, 0x4F4054A7, "shl v7.2d, v5.2d, #0");
+    expectDisasm(be, 0x4F4074A7, "sqshl v7.2d, v5.2d, #0");
+    expectDisasm(be, 0x4F40E4A7, "scvtf v7.2d, v5.2d, #0x40");
+    expectDisasm(be, 0x4F40FCA7, "fcvtzs v7.2d, v5.2d, #0x40");
+    expectDisasm(be, 0x6F009067, "fmulx v7.8h, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x6F400067, "mla v7.8h, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x6F402067, "umlal2 v7.4s, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x6F404067, "mls v7.8h, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x6F406067, "umlsl2 v7.4s, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x6F40A067, "umull2 v7.4s, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x6F40D067, "sqrdmlah v7.8h, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x6F40F067, "sqrdmlsh v7.8h, v3.8h, v0.h[0]");
+    expectDisasm(be, 0x6F800067, "mla v7.4s, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x6F802067, "umlal2 v7.2d, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x6F804067, "mls v7.4s, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x6F806067, "umlsl2 v7.2d, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x6F808067, "fmlal2 v7.4s, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x6F809067, "fmulx v7.4s, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x6F80A067, "umull2 v7.2d, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x6F80C067, "fmlsl2 v7.4s, v3.4h, v0.h[0]");
+    expectDisasm(be, 0x6F80D067, "sqrdmlah v7.4s, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x6F80F067, "sqrdmlsh v7.4s, v3.4s, v0.s[0]");
+    expectDisasm(be, 0x6FC09067, "fmulx v7.2d, v3.2d, v0.d[0]");
+    expectDisasm(be, 0x6F0004A7, "mvni v7.4s, #5");
+    expectDisasm(be, 0x6F0014A7, "bic v7.4s, #5");
+    expectDisasm(be, 0x6F0084A7, "mvni v7.8h, #5");
+    expectDisasm(be, 0x6F0094A7, "bic v7.8h, #5");
+    expectDisasm(be, 0x6F00E4A7, "movi v7.2d, #0x00000000ff00ff");
+    expectDisasm(be, 0x6F00F4A7, "fmov v7.2d, #2.62500000");
+    expectDisasm(be, 0x6F0804A7, "ushr v7.16b, v5.16b, #8");
+    expectDisasm(be, 0x6F0814A7, "usra v7.16b, v5.16b, #8");
+    expectDisasm(be, 0x6F0824A7, "urshr v7.16b, v5.16b, #8");
+    expectDisasm(be, 0x6F0834A7, "ursra v7.16b, v5.16b, #8");
+    expectDisasm(be, 0x6F0844A7, "sri v7.16b, v5.16b, #8");
+    expectDisasm(be, 0x6F0854A7, "sli v7.16b, v5.16b, #0");
+    expectDisasm(be, 0x6F0864A7, "sqshlu v7.16b, v5.16b, #0");
+    expectDisasm(be, 0x6F0874A7, "uqshl v7.16b, v5.16b, #0");
+    expectDisasm(be, 0x6F0884A7, "sqshrun2 v7.16b, v5.8h, #8");
+    expectDisasm(be, 0x6F088CA7, "sqrshrun2 v7.16b, v5.8h, #8");
+    expectDisasm(be, 0x6F0894A7, "uqshrn2 v7.16b, v5.8h, #8");
+    expectDisasm(be, 0x6F089CA7, "uqrshrn2 v7.16b, v5.8h, #8");
+    expectDisasm(be, 0x6F08A4A7, "ushll2 v7.8h, v5.16b, #0");
+    expectDisasm(be, 0x6F1004A7, "ushr v7.8h, v5.8h, #0x10");
+    expectDisasm(be, 0x6F1014A7, "usra v7.8h, v5.8h, #0x10");
+    expectDisasm(be, 0x6F1024A7, "urshr v7.8h, v5.8h, #0x10");
+    expectDisasm(be, 0x6F1034A7, "ursra v7.8h, v5.8h, #0x10");
+    expectDisasm(be, 0x6F1044A7, "sri v7.8h, v5.8h, #0x10");
+    expectDisasm(be, 0x6F1054A7, "sli v7.8h, v5.8h, #0");
+    expectDisasm(be, 0x6F1064A7, "sqshlu v7.8h, v5.8h, #0");
+    expectDisasm(be, 0x6F1074A7, "uqshl v7.8h, v5.8h, #0");
+    expectDisasm(be, 0x6F1084A7, "sqshrun2 v7.8h, v5.4s, #0x10");
+    expectDisasm(be, 0x6F108CA7, "sqrshrun2 v7.8h, v5.4s, #0x10");
+    expectDisasm(be, 0x6F1094A7, "uqshrn2 v7.8h, v5.4s, #0x10");
+    expectDisasm(be, 0x6F109CA7, "uqrshrn2 v7.8h, v5.4s, #0x10");
+    expectDisasm(be, 0x6F10A4A7, "ushll2 v7.4s, v5.8h, #0");
+    expectDisasm(be, 0x6F10E4A7, "ucvtf v7.8h, v5.8h, #0x10");
+    expectDisasm(be, 0x6F10FCA7, "fcvtzu v7.8h, v5.8h, #0x10");
+    expectDisasm(be, 0x6F2004A7, "ushr v7.4s, v5.4s, #0x20");
+    expectDisasm(be, 0x6F2014A7, "usra v7.4s, v5.4s, #0x20");
+    expectDisasm(be, 0x6F2024A7, "urshr v7.4s, v5.4s, #0x20");
+    expectDisasm(be, 0x6F2034A7, "ursra v7.4s, v5.4s, #0x20");
+    expectDisasm(be, 0x6F2044A7, "sri v7.4s, v5.4s, #0x20");
+    expectDisasm(be, 0x6F2054A7, "sli v7.4s, v5.4s, #0");
+    expectDisasm(be, 0x6F2064A7, "sqshlu v7.4s, v5.4s, #0");
+    expectDisasm(be, 0x6F2074A7, "uqshl v7.4s, v5.4s, #0");
+    expectDisasm(be, 0x6F2084A7, "sqshrun2 v7.4s, v5.2d, #0x20");
+    expectDisasm(be, 0x6F208CA7, "sqrshrun2 v7.4s, v5.2d, #0x20");
+    expectDisasm(be, 0x6F2094A7, "uqshrn2 v7.4s, v5.2d, #0x20");
+    expectDisasm(be, 0x6F209CA7, "uqrshrn2 v7.4s, v5.2d, #0x20");
+    expectDisasm(be, 0x6F20A4A7, "ushll2 v7.2d, v5.4s, #0");
+    expectDisasm(be, 0x6F20E4A7, "ucvtf v7.4s, v5.4s, #0x20");
+    expectDisasm(be, 0x6F20FCA7, "fcvtzu v7.4s, v5.4s, #0x20");
+    expectDisasm(be, 0x6F4004A7, "ushr v7.2d, v5.2d, #0x40");
+    expectDisasm(be, 0x6F4014A7, "usra v7.2d, v5.2d, #0x40");
+    expectDisasm(be, 0x6F4024A7, "urshr v7.2d, v5.2d, #0x40");
+    expectDisasm(be, 0x6F4034A7, "ursra v7.2d, v5.2d, #0x40");
+    expectDisasm(be, 0x6F4044A7, "sri v7.2d, v5.2d, #0x40");
+    expectDisasm(be, 0x6F4054A7, "sli v7.2d, v5.2d, #0");
+    expectDisasm(be, 0x6F4064A7, "sqshlu v7.2d, v5.2d, #0");
+    expectDisasm(be, 0x6F4074A7, "uqshl v7.2d, v5.2d, #0");
+    expectDisasm(be, 0x6F40E4A7, "ucvtf v7.2d, v5.2d, #0x40");
+    expectDisasm(be, 0x6F40FCA7, "fcvtzu v7.2d, v5.2d, #0x40");
+
     // ---- unsupported / unallocated ------------------------------------------
+    // AdvSIMD indexed dot-product ops: decoded encodings are known-valid but
+    // have no IR op yet -> rejected like the other crypto/dot mnemonics.
+    expectDecodeFail(be, 0x0F80E067);   // sdot v7.2s, v3.8b, v0.4b[0]
+    expectDecodeFail(be, 0x0F80F067);   // usdot v7.2s, v3.8b, v0.4b[0]
+    expectDecodeFail(be, 0x2F80E067);   // udot v7.2s, v3.8b, v0.4b[0]
+    expectDecodeFail(be, 0x0F00F067);   // sudot v7.2s, v3.8b, v0.4b[0]
+    expectDecodeFail(be, 0x0F40F067);   // bfdot v7.2s, v3.4h, v0.2h[0]
+    expectDecodeFail(be, 0x0FC0F067);   // bfmlalb v7.4s, v3.8h, v0.h[0]
+    expectDecodeFail(be, 0x4FC0F067);   // bfmlalt v7.4s, v3.8h, v0.h[0]
     expectDecodeFail(be, 0x1E226800);   // fmaxnm s0, s0, s0 (no IR op)
     expectDecodeFail(be, 0xADC00440);   // ldp q0, q1 (SIMD vector pair)
     expectDecodeFail(be, 0x00000000);   // udf/unallocated space
     expectDecodeFail(be, 0xFFFFFFFF);   // all-ones: unallocated
+    // SIMD load/store: invalid encodings rejected
+    expectDecodeFail(be, 0x4C417000);   // rm != 0 without writeback
+    expectDecodeFail(be, 0x4CE07000);   // R=1 in multiple-structure space
+    expectDecodeFail(be, 0x4CA07000);   // ditto (bit21 set, imm8=0xa0)
+    expectDecodeFail(be, 0x4D80C000);   // broadcast forms are loads only
+    expectDecodeFail(be, 0x4D00E000);   // broadcast opc4=0xF unallocated
+    expectDecodeFail(be, 0x4D009400);   // .d lane index requires S==0
+    expectDecodeFail(be, 0x4D00A800);   // .s/.d: size<1> must be 0
+    expectDecodeFail(be, 0x4D5F7000);   // rm=31 without writeback
 
     // ---- lift smoke ----------------------------------------------------------
     {
@@ -511,6 +884,93 @@ int main() {
     {
         // uzp1 (permute, no lane-wise form) -> intrinsic assign to v0.
         DecodedInsn d = decWord(be, 0x4E021820);   // uzp1 v0.16b, v1.16b, v2.16b
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // movi v0.16b -> lane-wise splat (Assign of Concat/Imm tree, no
+        // intrinsic call).
+        DecodedInsn d = decWord(be, 0x4F00E400);   // movi v0.16b, #0
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // sshr v0.16b, v1.16b, #8 -> lane-wise Sar assigns.
+        DecodedInsn d = decWord(be, 0x4F080420);   // sshr v0.16b, v1.16b, #8
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // sqshl (saturating) stays on the intrinsic path.
+        DecodedInsn d = decWord(be, 0x4F087420);   // sqshl v0.16b, v1.16b, #0
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+    }
+    {
+        // fmla v0.4s, v1.4s, v2.s[1] -> lane-wise FP mul+add.
+        DecodedInsn d = decWord(be, 0x4F811020);   // fmla v0.4s, v1.4s, v1.s[0]
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // smlal v0.4s, v1.4h, v2.h[0] -> lane-wise widening multiply.
+        DecodedInsn d = decWord(be, 0x0F422020);   // smlal v0.4s, v1.4h, v2.h[0]
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // ld1 {v0.16b}, [x0], #16: vector load + base writeback.
+        DecodedInsn d = decWord(be, 0x4CDF7000);
+        LiftedInsn l = be.liftDecoded(d);
+        bool sawV0 = false, sawX0 = false;
+        for (const auto& s : l.stmts) {
+            if (s.kind == StmtKind::Assign && s.dst == 0x4000) sawV0 = true;
+            if (s.kind == StmtKind::Assign && s.dst == 1) sawX0 = true;
+        }
+        CHECK(sawV0 && sawX0);
+    }
+    {
+        // st1 {v0.16b}, [x0]: one 16-byte store (two 8-byte halves).
+        DecodedInsn d = decWord(be, 0x4C007000);
+        LiftedInsn l = be.liftDecoded(d);
+        int stores = 0;
+        for (const auto& s : l.stmts)
+            if (s.kind == StmtKind::Store) ++stores;
+        CHECK(stores == 2);
+    }
+    {
+        // ld4 interleaved .16b: four register assigns, lane-wise loads.
+        DecodedInsn d = decWord(be, 0x4CDF0000);
+        LiftedInsn l = be.liftDecoded(d);
+        bool v[4] = {};
+        for (const auto& s : l.stmts)
+            if (s.kind == StmtKind::Assign && s.dst >= 0x4000 &&
+                s.dst <= 0x4003) v[s.dst - 0x4000] = true;
+        CHECK(v[0] && v[1] && v[2] && v[3]);
+    }
+    {
+        // ld1r broadcast: assign v0 a replicated value.
+        DecodedInsn d = decWord(be, 0x4D40C000);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // ld1 {v0.b}[8], [x0]: lane insert preserving other lanes ->
+        // assign to v0 containing Concat nodes.
+        DecodedInsn d = decWord(be, 0x4D400000);
         LiftedInsn l = be.liftDecoded(d);
         CHECK(l.stmts.size() == 1);
         CHECK(l.stmts[0].kind == StmtKind::Assign);
@@ -715,6 +1175,75 @@ int main() {
     expectAsmWord(be, "smull x0, w0, w1", 0x9B217C00u);
     expectAsmWord(be, "crc32b w0, w1, w2", 0x1AC24020u);
 
+    // AdvSIMD '01111' assembler: words verified against capstone 5.0.7.
+    // VecModImm.
+    expectAsmWord(be, "movi v7.2s, #5", 0x0F0004A7u);
+    expectAsmWord(be, "orr v7.2s, #5", 0x0F0014A7u);
+    expectAsmWord(be, "movi v7.4h, #5", 0x0F0084A7u);
+    expectAsmWord(be, "orr v7.4h, #5", 0x0F0094A7u);
+    expectAsmWord(be, "movi v7.8b, #5", 0x0F00E4A7u);
+    expectAsmWord(be, "fmov v7.2s, #2.625", 0x0F00F4A7u);
+    expectAsmWord(be, "fmov v7.4h, #2.625", 0x0F00FCA7u);
+    expectAsmWord(be, "mvni v7.2s, #5", 0x2F0004A7u);
+    // VecShiftImm.
+    expectAsmWord(be, "sshr v7.8b, v5.8b, #8", 0x0F0804A7u);
+    expectAsmWord(be, "ssra v7.8b, v5.8b, #8", 0x0F0814A7u);
+    expectAsmWord(be, "srshr v7.8b, v5.8b, #8", 0x0F0824A7u);
+    expectAsmWord(be, "srsra v7.8b, v5.8b, #8", 0x0F0834A7u);
+    expectAsmWord(be, "shl v7.8b, v5.8b, #0", 0x0F0854A7u);
+    expectAsmWord(be, "sqshl v7.8b, v5.8b, #0", 0x0F0874A7u);
+    expectAsmWord(be, "shrn v7.8b, v5.8h, #8", 0x0F0884A7u);
+    expectAsmWord(be, "rshrn v7.8b, v5.8h, #8", 0x0F088CA7u);
+    expectAsmWord(be, "sqshrn v7.8b, v5.8h, #8", 0x0F0894A7u);
+    expectAsmWord(be, "sqrshrn v7.8b, v5.8h, #8", 0x0F089CA7u);
+    expectAsmWord(be, "sshll v7.8h, v5.8b, #0", 0x0F08A4A7u);
+    expectAsmWord(be, "sshr v7.4h, v5.4h, #16", 0x0F1004A7u);
+    expectAsmWord(be, "shrn v7.4h, v5.4s, #16", 0x0F1084A7u);
+    expectAsmWord(be, "scvtf v7.4h, v5.4h, #16", 0x0F10E4A7u);
+    expectAsmWord(be, "fcvtzs v7.4h, v5.4h, #16", 0x0F10FCA7u);
+    expectAsmWord(be, "sshr v7.2s, v5.2s, #32", 0x0F2004A7u);
+    expectAsmWord(be, "sshll v7.2d, v5.2s, #0", 0x0F20A4A7u);
+    expectAsmWord(be, "scvtf v7.2s, v5.2s, #32", 0x0F20E4A7u);
+    // VecIndexed.
+    expectAsmWord(be, "fmla v7.4h, v3.4h, v0.h[0]", 0x0F001067u);
+    expectAsmWord(be, "fmls v7.4h, v3.4h, v0.h[0]", 0x0F005067u);
+    expectAsmWord(be, "fmul v7.4h, v3.4h, v0.h[0]", 0x0F009067u);
+    expectAsmWord(be, "smlal v7.4s, v3.4h, v0.h[0]", 0x0F402067u);
+    expectAsmWord(be, "sqdmlal v7.4s, v3.4h, v0.h[0]", 0x0F403067u);
+    expectAsmWord(be, "smlsl v7.4s, v3.4h, v0.h[0]", 0x0F406067u);
+    expectAsmWord(be, "mul v7.4h, v3.4h, v0.h[0]", 0x0F408067u);
+    expectAsmWord(be, "smull v7.4s, v3.4h, v0.h[0]", 0x0F40A067u);
+    expectAsmWord(be, "sqdmull v7.4s, v3.4h, v0.h[0]", 0x0F40B067u);
+    expectAsmWord(be, "sqdmulh v7.4h, v3.4h, v0.h[0]", 0x0F40C067u);
+    expectAsmWord(be, "sqrdmulh v7.4h, v3.4h, v0.h[0]", 0x0F40D067u);
+    expectAsmWord(be, "fmlal v7.2s, v3.2h, v0.h[0]", 0x0F800067u);
+    expectAsmWord(be, "fmla v7.2s, v3.2s, v0.s[0]", 0x0F801067u);
+    expectAsmWord(be, "smlal v7.2d, v3.2s, v0.s[0]", 0x0F802067u);
+    expectAsmWord(be, "fmlsl v7.2s, v3.2h, v0.h[0]", 0x0F804067u);
+    expectAsmWord(be, "fmls v7.2s, v3.2s, v0.s[0]", 0x0F805067u);
+    expectAsmWord(be, "smlsl v7.2d, v3.2s, v0.s[0]", 0x0F806067u);
+    expectAsmWord(be, "mul v7.2s, v3.2s, v0.s[0]", 0x0F808067u);
+    expectAsmWord(be, "fmul v7.2s, v3.2s, v0.s[0]", 0x0F809067u);
+    expectAsmWord(be, "smull v7.2d, v3.2s, v0.s[0]", 0x0F80A067u);
+    expectAsmWord(be, "fmulx v7.4h, v3.4h, v0.h[0]", 0x2F009067u);
+    expectAsmWord(be, "mla v7.4h, v3.4h, v0.h[0]", 0x2F400067u);
+    expectAsmWord(be, "umlal v7.4s, v3.4h, v0.h[0]", 0x2F402067u);
+    expectAsmWord(be, "mls v7.4h, v3.4h, v0.h[0]", 0x2F404067u);
+    expectAsmWord(be, "umlsl v7.4s, v3.4h, v0.h[0]", 0x2F406067u);
+    expectAsmWord(be, "umull v7.4s, v3.4h, v0.h[0]", 0x2F40A067u);
+    expectAsmWord(be, "sqrdmlah v7.4h, v3.4h, v0.h[0]", 0x2F40D067u);
+    expectAsmWord(be, "sqrdmlsh v7.4h, v3.4h, v0.h[0]", 0x2F40F067u);
+    expectAsmWord(be, "mla v7.2s, v3.2s, v0.s[0]", 0x2F800067u);
+    expectAsmWord(be, "umlal v7.2d, v3.2s, v0.s[0]", 0x2F802067u);
+    expectAsmWord(be, "mls v7.2s, v3.2s, v0.s[0]", 0x2F804067u);
+    expectAsmWord(be, "umlsl v7.2d, v3.2s, v0.s[0]", 0x2F806067u);
+    expectAsmWord(be, "fmlal2 v7.2s, v3.2h, v0.h[0]", 0x2F808067u);
+    expectAsmWord(be, "fmulx v7.2s, v3.2s, v0.s[0]", 0x2F809067u);
+    expectAsmWord(be, "umull v7.2d, v3.2s, v0.s[0]", 0x2F80A067u);
+    expectAsmWord(be, "fmlsl2 v7.2s, v3.2h, v0.h[0]", 0x2F80C067u);
+    expectAsmWord(be, "sqrdmlah v7.2s, v3.2s, v0.s[0]", 0x2F80D067u);
+    expectAsmWord(be, "sqrdmlsh v7.2s, v3.2s, v0.s[0]", 0x2F80F067u);
+
     // Assemble -> decode -> disasm -> re-assemble round-trips.
     static const char* const kAsmCases[] = {
         "mov x0, #0",
@@ -915,6 +1444,50 @@ int main() {
         "dcps3",
         "mrs x0, s3_0_c4_c2_0",
         "msr s3_3_c4_c2_0, x0",
+        // AdvSIMD '01111' round-trips (disasm text re-assembles).
+        "movi v0.16b, #0x25",
+        "mvni v0.8h, #0x12, lsl #8",
+        "orr v1.4s, #0x45, lsl #24",
+        "bic v2.2s, #0x80, lsl #16",
+        "movi v3.4s, #0x7f, msl #8",
+        "mvni v4.2s, #0x01, msl #16",
+        "movi v5.2d, #0x0000ff000000ff00",
+        "movi d6, #0x000000000000ff00",
+        "fmov v7.4s, #1.50000000",
+        "fmov v8.8h, #-2.00000000",
+        "fmov v9.2d, #4.00000000",
+        "sshr v0.16b, v1.16b, #3",
+        "ushr v2.8h, v3.8h, #9",
+        "ssra v4.4s, v5.4s, #17",
+        "sri v6.2d, v7.2d, #33",
+        "sli v8.16b, v9.16b, #5",
+        "sqshl v10.8h, v11.8h, #7",
+        "uqshl v12.4s, v13.4s, #11",
+        "shl v14.2d, v15.2d, #63",
+        "shrn v16.8b, v17.8h, #4",
+        "rshrn2 v18.8h, v19.4s, #9",
+        "sqshrun v20.4h, v21.4s, #2",
+        "sshll v22.8h, v23.8b, #0",
+        "ushll2 v24.4s, v25.8h, #6",
+        "scvtf v26.4h, v27.4h, #8",
+        "fcvtzu v28.2s, v29.2s, #20",
+        "fmla v0.4h, v1.4h, v2.h[3]",
+        "fmls v3.8h, v4.8h, v5.h[7]",
+        "fmul v6.2s, v7.2s, v8.s[2]",
+        "fmulx v9.4s, v10.4s, v11.s[1]",
+        "mul v12.4h, v13.4h, v14.h[5]",
+        "mla v15.8h, v16.8h, v14.h[2]",
+        "mls v18.2s, v19.2s, v20.s[3]",
+        "sqdmulh v21.8h, v22.8h, v13.h[0]",
+        "sqrdmlah v24.4s, v25.4s, v26.s[2]",
+        "smlal v27.4s, v28.4h, v9.h[6]",
+        "smlal2 v30.4s, v31.8h, v0.h[1]",
+        "umlal v1.2d, v2.2s, v3.s[3]",
+        "smull2 v4.2d, v5.4s, v6.s[0]",
+        "sqdmull v7.4s, v8.4h, v9.h[4]",
+        "fmlal v10.2s, v11.2h, v12.h[2]",
+        "fmlsl2 v13.4s, v14.4h, v15.h[3]",
+        "fmla v16.2d, v17.2d, v18.d[1]",
     };
     for (const char* t : kAsmCases) expectAsmRoundTrip(be, t);
 
@@ -956,6 +1529,27 @@ int main() {
     expectAsmFail(be, "b #0x10000000");                // out of range
     expectAsmFail(be, "fmov q0, q1");                  // quad rejected
     expectAsmFail(be, "");
+    // AdvSIMD '01111' rejects.
+    expectAsmFail(be, "movi v0.4s, #300");             // imm > 255
+    expectAsmFail(be, "movi v0.4s, #5, lsl #4");       // bad shift
+    expectAsmFail(be, "mvni v0.16b, #5");              // no .b mvni
+    expectAsmFail(be, "orr v0.2d, #5");                // no .d orr form
+    expectAsmFail(be, "movi v0.1d, #0");               // .d needs .2d
+    expectAsmFail(be, "fmov v0.16b, #1.0");            // no .b fmov
+    expectAsmFail(be, "fmov v0.4s, #1.1");             // not imm8-encodable
+    expectAsmFail(be, "sshr v0.8b, v1.8b, #9");        // shift > esize
+    expectAsmFail(be, "shl v0.8b, v1.8h, #1");         // mismatched arr
+    expectAsmFail(be, "shrn v0.8b, v1.8b, #4");        // narrow needs wide src
+    expectAsmFail(be, "sshll v0.8h, v1.8h, #0");       // long needs narrow src
+    expectAsmFail(be, "fmla v0.4s, v1.4s, v2.s[4]");   // .s index max 3
+    expectAsmFail(be, "fmla v0.4h, v1.4h, v2.h[8]");   // .h index max 7
+    expectAsmFail(be, "fmla v0.2d, v1.2d, v2.d[2]");   // .d index max 1
+    expectAsmFail(be, "fmla v0.4h, v1.4h, v16.h[0]");  // vm > 15 for .h
+    expectAsmFail(be, "mul v0.4s, v1.4s, v2.h[0]");    // wrong elem letter
+    expectAsmFail(be, "smlal v0.4s, v1.8h, v2.h[0]");  // widen needs '2' suffix
+    expectAsmFail(be, "smlal2 v0.4s, v1.4h, v2.h[0]"); // '2' needs wide src
+    expectAsmFail(be, "sdot v0.4s, v1.4s, v2.s[0]");   // decoder rejects sdot
+    expectAsmFail(be, "fcmla v0.4h, v1.4h, v2.h[0]");  // decoder rejects fcmla
 
     // ---- backendFor() self-registration --------------------------------------
     CHECK(dc::backendFor(dc::ArchId::AARCH64) == &be);

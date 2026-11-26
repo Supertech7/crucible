@@ -422,5 +422,156 @@ static const char* const kVecMiscLong[2][4][32] = {
  },
 };
 
+// shift-imm (01111, bit10=1, immh:immb = bits[22:16] != 0):
+// kVecShiftImmName[U][opc5][esize 0=b,1=h,2=s,3=d] -> mnemonic
+// ("" = unallocated for that element size). The esize is the element size
+// being shifted (destination size for narrow ops, source size for long
+// ops). Q=1 appends "2" for narrow (opc 16..19) and long (opc 20) groups.
+static const char* const kVecShiftImmName[2][32][4] = {
+  { /* U=0, opc5 = bits[15:11] */
+    {"sshr","sshr","sshr","sshr"},   // 0
+    {"","","",""},                  // 1
+    {"ssra","ssra","ssra","ssra"},  // 2
+    {"","","",""},                  // 3
+    {"srshr","srshr","srshr","srshr"}, // 4
+    {"","","",""},                  // 5
+    {"srsra","srsra","srsra","srsra"}, // 6
+    {"","","",""},                  // 7
+    {"","","",""},                  // 8
+    {"","","",""},                  // 9
+    {"shl","shl","shl","shl"},       // 10
+    {"","","",""},                  // 11
+    {"","","",""},                  // 12
+    {"","","",""},                  // 13
+    {"sqshl","sqshl","sqshl","sqshl"}, // 14
+    {"","","",""},                  // 15
+    {"shrn","shrn","shrn",""},      // 16
+    {"rshrn","rshrn","rshrn",""},   // 17
+    {"sqshrn","sqshrn","sqshrn",""},// 18
+    {"sqrshrn","sqrshrn","sqrshrn",""}, // 19
+    {"sshll","sshll","sshll",""},    // 20
+    {"","","",""},                  // 21
+    {"","","",""},                  // 22
+    {"","","",""},                  // 23
+    {"","","",""},                  // 24
+    {"","","",""},                  // 25
+    {"","","",""},                  // 26
+    {"","","",""},                  // 27
+    {"","scvtf","scvtf","scvtf"},    // 28
+    {"","","",""},                  // 29
+    {"","","",""},                  // 30
+    {"","fcvtzs","fcvtzs","fcvtzs"}, // 31
+  },
+  { /* U=1 */
+    {"ushr","ushr","ushr","ushr"},   // 0
+    {"","","",""},                  // 1
+    {"usra","usra","usra","usra"},  // 2
+    {"","","",""},                  // 3
+    {"urshr","urshr","urshr","urshr"}, // 4
+    {"","","",""},                  // 5
+    {"ursra","ursra","ursra","ursra"}, // 6
+    {"","","",""},                  // 7
+    {"sri","sri","sri","sri"},       // 8
+    {"","","",""},                  // 9
+    {"sli","sli","sli","sli"},       // 10
+    {"","","",""},                  // 11
+    {"sqshlu","sqshlu","sqshlu","sqshlu"}, // 12
+    {"","","",""},                  // 13
+    {"uqshl","uqshl","uqshl","uqshl"}, // 14
+    {"","","",""},                  // 15
+    {"sqshrun","sqshrun","sqshrun",""}, // 16
+    {"sqrshrun","sqrshrun","sqrshrun",""}, // 17
+    {"uqshrn","uqshrn","uqshrn",""}, // 18
+    {"uqrshrn","uqrshrn","uqrshrn",""}, // 19
+    {"ushll","ushll","ushll",""},    // 20
+    {"","","",""},                  // 21
+    {"","","",""},                  // 22
+    {"","","",""},                  // 23
+    {"","","",""},                  // 24
+    {"","","",""},                  // 25
+    {"","","",""},                  // 26
+    {"","","",""},                  // 27
+    {"","ucvtf","ucvtf","ucvtf"},    // 28
+    {"","","",""},                  // 29
+    {"","","",""},                  // 30
+    {"","fcvtzu","fcvtzu","fcvtzu"}, // 31
+  },
+};
+
+// indexed element (01111, bit10=0):
+// kVecIdxName[U][opc5][size] -> mnemonic ("" = unallocated).
+// size = bits[23:22]: 0/1 select .h forms (FP vs integer/widen source),
+// 2 = .s, 3 = .d. Q appends "2" for the integer widening group.
+static const char* const kVecIdxName[2][32][4] = {
+  {
+    {"","","fmlal",""},
+    {"","","fmlal",""},
+    {"fmla","","fmla","fmla"},
+    {"fmla","","fmla","fmla"},
+    {"","smlal","smlal",""},
+    {"","smlal","smlal",""},
+    {"","sqdmlal","sqdmlal",""},
+    {"","sqdmlal","sqdmlal",""},
+    {"","","fmlsl",""},
+    {"","","fmlsl",""},
+    {"fmls","","fmls","fmls"},
+    {"fmls","","fmls","fmls"},
+    {"","smlsl","smlsl",""},
+    {"","smlsl","smlsl",""},
+    {"","sqdmlsl","sqdmlsl",""},
+    {"","sqdmlsl","sqdmlsl",""},
+    {"","mul","mul",""},
+    {"","mul","mul",""},
+    {"fmul","","fmul","fmul"},
+    {"fmul","","fmul","fmul"},
+    {"","smull","smull",""},
+    {"","smull","smull",""},
+    {"","sqdmull","sqdmull",""},
+    {"","sqdmull","sqdmull",""},
+    {"","sqdmulh","sqdmulh",""},
+    {"","sqdmulh","sqdmulh",""},
+    {"","sqrdmulh","sqrdmulh",""},
+    {"","sqrdmulh","sqrdmulh",""},
+    {"","","sdot",""},
+    {"","","sdot",""},
+    {"sudot","bfdot","usdot","bfmlalt"},
+    {"sudot","bfdot","usdot","bfmlalt"},
+  },
+  {
+    {"","mla","mla",""},
+    {"","mla","mla",""},
+    {"","fcmla","fcmla",""},
+    {"","fcmla","fcmla",""},
+    {"","umlal","umlal",""},
+    {"","umlal","umlal",""},
+    {"","fcmla","fcmla",""},
+    {"","fcmla","fcmla",""},
+    {"","mls","mls",""},
+    {"","mls","mls",""},
+    {"","fcmla","fcmla",""},
+    {"","fcmla","fcmla",""},
+    {"","umlsl","umlsl",""},
+    {"","umlsl","umlsl",""},
+    {"","fcmla","fcmla",""},
+    {"","fcmla","fcmla",""},
+    {"","","fmlal2",""},
+    {"","","fmlal2",""},
+    {"fmulx","","fmulx","fmulx"},
+    {"fmulx","","fmulx","fmulx"},
+    {"","umull","umull",""},
+    {"","umull","umull",""},
+    {"","","",""},
+    {"","","",""},
+    {"","","fmlsl2",""},
+    {"","","fmlsl2",""},
+    {"","sqrdmlah","sqrdmlah",""},
+    {"","sqrdmlah","sqrdmlah",""},
+    {"","","udot",""},
+    {"","","udot",""},
+    {"","sqrdmlsh","sqrdmlsh",""},
+    {"","sqrdmlsh","sqrdmlsh",""},
+  },
+};
+
 }  // namespace arm64
 }  // namespace dc
