@@ -1665,3 +1665,24 @@ if(Python3_Interpreter_FOUND)
         FIXTURES_REQUIRED "sample_elf;stripped_elf" TIMEOUT 60)
 endif()
 
+# ===========================================================================
+# Phase 7 collaboration foundation: per-item op-log sync engine
+# (include/dc/collab.hpp + src/collab.cpp). Transport-agnostic
+# Operation/OpLog/SyncEngine with deterministic LWW conflict resolution
+# and .reops JSON-lines sidecar sync next to the .reproj (socket/HTTP
+# transport deferred to the re-server slice). src/collab.cpp joins libdc
+# here; the test below is a standalone executable. Self-contained EOF
+# block appended to minimize merge friction.
+# ===========================================================================
+target_sources(dc PRIVATE src/collab.cpp)
+
+add_executable(dc_collab_tests tests/collab_tests.cpp)
+target_link_libraries(dc_collab_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_collab_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_collab_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_collab_tests>")
+endif()
+add_test(NAME dc_collab_tests COMMAND dc_collab_tests)
