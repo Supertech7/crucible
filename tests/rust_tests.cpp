@@ -9,6 +9,9 @@
 
 #include "dc/rust.hpp"
 #include "dc/image.hpp"
+#include "dc/arch.hpp"
+#include "dc/ir.hpp"
+#include "dc/passes.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -517,6 +520,199 @@ void testEnumLayouts() {
     CHECK(dc::rustEnumLayout("Option<NonZeroU64>") != nullptr);
     CHECK(dc::rustEnumLayout("Option<bool>") != nullptr);
     CHECK(dc::rustEnumLayout("No Such Type") == nullptr);
+
+    // Result<T,E> niche variants: the general T-niche rule plus the
+    // concrete special cases. Sizes are 0 (type-dependent) except the
+    // bool/bool one-byte layouts.
+    const dc::RustEnumLayout* resT =
+        dc::rustEnumLayout("Result<T, E> (T has niche, E doesn't)");
+    CHECK(resT != nullptr);
+    if (resT) CHECK(resT->size == 0);  // type-dependent
+    CHECK(dc::rustEnumLayout("Result<T, E> (E has niche, T doesn't)") !=
+          nullptr);
+    const dc::RustEnumLayout* resBB =
+        dc::rustEnumLayout("Result<bool, bool>");
+    CHECK(resBB != nullptr);
+    if (resBB) {
+        CHECK(resBB->size == 1);
+        CHECK(std::string(resBB->nicheKind) == "invalid-value");
+    }
+    const dc::RustEnumLayout* resB0 =
+        dc::rustEnumLayout("Result<bool, ()>");
+    CHECK(resB0 != nullptr);
+    if (resB0) CHECK(resB0->size == 1);
+    CHECK(dc::rustEnumLayout("Result<T, E> (neither has niche)") != nullptr);
+
+    // Multi-variant niche-enum shapes.
+    const dc::RustEnumLayout* boolNiche =
+        dc::rustEnumLayout("enum { .., bool, .. } (bool niche)");
+    CHECK(boolNiche != nullptr);
+    if (boolNiche) CHECK(boolNiche->size == 1);
+    const dc::RustEnumLayout* charNiche =
+        dc::rustEnumLayout("enum { .., char, .. } (char niche)");
+    CHECK(charNiche != nullptr);
+    if (charNiche) CHECK(charNiche->size == 4);
+}
+
+// ------------------------------------------------------------------
+// Niche-enum register naming through inferRegTypes (the pass consumes
+// dc::rustEnumLayouts via applyRustEnumNames; gated on isRust).
+// ------------------------------------------------------------------
+namespace {
+
+dc::Function oneBlockFn(const char* name, std::vector<dc::Stmt> stmts) {
+    dc::Function fn;
+    fn.name = name;
+    fn.address = 0x1000;
+    dc::BasicBlock b;
+    b.id = 0;
+    b.start = 0x1000;
+    b.end = 0x1000 + 4 * static_cast<uint32_t>(stmts.size() + 1);
+    b.stmts = std::move(stmts);
+    b.term.kind = dc::TermKind::Return;
+    fn.blocks.push_back(std::move(b));
+    return fn;
+}
+
+}  // namespace
+
+void testNicheEnumNaming() {
+    using namespace dc;
+    const ArchInfo& a64 = rv64Arch();
+    RustFingerprint rust;
+    rust.isRust = true;
+    RustFingerprint notRust;
+
+    // Byte register loaded unsigned (uint8_t) and Eq/Ne-tested against
+    // niche tags. T0 keeps its scalar type; only the niche-tested reg
+    // is renamed.
+    // Scratch dst regs for the compare results (avoids ABI arg regs).
+    static const uint32_t kTmp[] = {rv::T1, rv::T2, rv::S0, rv::S1,
+                                    rv::T3, rv::T4};
+    const auto byteFn = [](std::initializer_list<int64_t> cmps) {
+        std::vector<Stmt> stmts;
+        stmts.push_back(Stmt::makeAssign(rv::T0,
+            Expr::makeLoad(Expr::makeReg(rv::A1), 1, false)));
+        size_t ti = 0;
+        for (int64_t c : cmps) {
+            stmts.push_back(Stmt::makeAssign(kTmp[ti++],
+                Expr::makeBin(BinOp::Ne, Expr::makeReg(rv::T0),
+                              Expr::makeImm(c))));
+        }
+        return oneBlockFn("byte", std::move(stmts));
+    };
+
+    // Canonical Option<bool>: only niche tag 2.
+    {
+        auto types = inferRegTypes(byteFn({2}), nullptr, nullptr, nullptr,
+                                   a64, &rust);
+        CHECK(types.at(rv::T0) == "Option<bool>");
+        // Payload-range compares (0/1) are not tags.
+        auto types2 = inferRegTypes(byteFn({0, 1, 2}), nullptr, nullptr,
+                                    nullptr, a64, &rust);
+        CHECK(types2.at(rv::T0) == "Option<bool>");
+    }
+    // A lone non-2 tag is too weak — stays scalar (also pins the
+    // conservative rule against plain-integer compares).
+    {
+        auto types = inferRegTypes(byteFn({3}), nullptr, nullptr, nullptr,
+                                   a64, &rust);
+        CHECK(types.at(rv::T0) == "uint8_t");
+        auto types2 = inferRegTypes(byteFn({200}), nullptr, nullptr,
+                                    nullptr, a64, &rust);
+        CHECK(types2.at(rv::T0) == "uint8_t");
+    }
+    // Two or more distinct tags >= 2 -> multi-variant niche enum.
+    {
+        auto types = inferRegTypes(byteFn({2, 3}), nullptr, nullptr,
+                                   nullptr, a64, &rust);
+        CHECK(types.at(rv::T0) == "enum (bool niche)");
+        auto types2 = inferRegTypes(byteFn({2, 3, 4, 5}), nullptr, nullptr,
+                                    nullptr, a64, &rust);
+        CHECK(types2.at(rv::T0) == "enum (bool niche)");
+        // Non-adjacent tags still prove >2 states.
+        auto types3 = inferRegTypes(byteFn({3, 7}), nullptr, nullptr,
+                                    nullptr, a64, &rust);
+        CHECK(types3.at(rv::T0) == "enum (bool niche)");
+        // Duplicate tests of the same tag do not count twice.
+        auto types4 = inferRegTypes(byteFn({2, 2, 3}), nullptr, nullptr,
+                                    nullptr, a64, &rust);
+        CHECK(types4.at(rv::T0) == "enum (bool niche)");
+    }
+    // No Rust fingerprint -> scalar names preserved.
+    {
+        auto plain = inferRegTypes(byteFn({2, 3}), nullptr, nullptr,
+                                   nullptr, a64);
+        CHECK(plain.at(rv::T0) == "uint8_t");
+        auto notRustT = inferRegTypes(byteFn({2, 3}), nullptr, nullptr,
+                                      nullptr, a64, &notRust);
+        CHECK(notRustT.at(rv::T0) == "uint8_t");
+    }
+    // Signed byte: -2 is byte 0xFE (254); {2,-2} -> two tags -> enum.
+    {
+        std::vector<Stmt> stmts;
+        stmts.push_back(Stmt::makeAssign(rv::T0,
+            Expr::makeLoad(Expr::makeReg(rv::A1), 1, true)));
+        stmts.push_back(Stmt::makeAssign(rv::T1,
+            Expr::makeBin(BinOp::Ne, Expr::makeReg(rv::T0),
+                          Expr::makeImm(2))));
+        stmts.push_back(Stmt::makeAssign(rv::T2,
+            Expr::makeBin(BinOp::Ne, Expr::makeReg(rv::T0),
+                          Expr::makeImm(-2))));
+        auto fn = oneBlockFn("sbyte", std::move(stmts));
+        // Canonical scalar name before Rust naming, then the enum name.
+        const auto plain = inferRegTypes(fn, nullptr, nullptr, nullptr,
+                                         a64);
+        auto types = inferRegTypes(fn, nullptr, nullptr, nullptr, a64,
+                                   &rust);
+        CHECK(plain.at(rv::T0) == "int8_t");
+        CHECK(types.at(rv::T0) == "enum (bool niche)");
+    }
+
+    // char niche: 4-byte register tested against invalid-char tags.
+    // rustc's niche interval starts at 0x110000.
+    const auto charFn = [](std::initializer_list<int64_t> cmps) {
+        std::vector<Stmt> stmts;
+        stmts.push_back(Stmt::makeAssign(rv::T0,
+            Expr::makeLoad(Expr::makeReg(rv::A1), 4, false)));
+        size_t ti = 0;
+        for (int64_t c : cmps) {
+            stmts.push_back(Stmt::makeAssign(kTmp[ti++],
+                Expr::makeBin(BinOp::Ne, Expr::makeReg(rv::T0),
+                              Expr::makeImm(c))));
+        }
+        return oneBlockFn("chr", std::move(stmts));
+    };
+    {
+        // Only tag 0x110000 -> canonical Option<char>.
+        auto types = inferRegTypes(charFn({0x110000}), nullptr, nullptr,
+                                   nullptr, a64, &rust);
+        CHECK(types.at(rv::T0) == "Option<char>");
+        // Payload-range compares alongside don't affect it.
+        auto types2 = inferRegTypes(charFn({0x41, 0x110000}), nullptr,
+                                    nullptr, nullptr, a64, &rust);
+        CHECK(types2.at(rv::T0) == "Option<char>");
+        // Two distinct tags -> char-niche enum.
+        auto types3 = inferRegTypes(charFn({0x110000, 0x110001}),
+                                    nullptr, nullptr, nullptr, a64,
+                                    &rust);
+        CHECK(types3.at(rv::T0) == "enum (char niche)");
+        // A lone non-canonical tag is too weak.
+        auto types4 = inferRegTypes(charFn({0x110001}), nullptr, nullptr,
+                                    nullptr, a64, &rust);
+        CHECK(types4.at(rv::T0) != "Option<char>");
+        CHECK(types4.at(rv::T0) != "enum (char niche)");
+        // Negative immediates are never niche evidence.
+        auto types5 = inferRegTypes(charFn({-1, -2}), nullptr, nullptr,
+                                    nullptr, a64, &rust);
+        CHECK(types5.at(rv::T0) != "Option<char>");
+        CHECK(types5.at(rv::T0) != "enum (char niche)");
+        // Far-out values outside the plausible tag window are ignored.
+        auto types6 = inferRegTypes(charFn({0x110000, 0x7FFFFFFF}),
+                                    nullptr, nullptr, nullptr, a64,
+                                    &rust);
+        CHECK(types6.at(rv::T0) == "Option<char>");
+    }
 }
 
 // Real-binary smoke test: runs only when a binary path is supplied as
@@ -565,6 +761,7 @@ int main(int argc, char** argv) {
     testStringSlices32Bit();
     testMalformed();
     testEnumLayouts();
+    testNicheEnumNaming();
 
     if (argc > 1) {
         testRealBinary(argv[1]);

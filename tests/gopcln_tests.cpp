@@ -646,6 +646,289 @@ void testProgramViewLocate() {
     }
 }
 
+// ------------------------------------------------------------------
+// Go build ID + .go.buildinfo fixtures.
+// ------------------------------------------------------------------
+
+// modinfo payload: sentinel-framed tab-separated records (path/mod/
+// dep/build), exactly what the linker embeds between the 16-byte
+// sentinels. Ends with '\n' so the framing check (mod[len-17]=='\n')
+// holds after the trailing sentinel is appended.
+std::string makeModInfo() {
+    static const char kStart[16] = {
+        '\x30', '\x77', '\xaf', '\x0c', '\x92', '\x74', '\x08', '\x02',
+        '\x41', '\xe1', '\xc1', '\x07', '\xe6', '\xd6', '\x18', '\xe6'};
+    static const char kEnd[16] = {
+        '\xf9', '\x32', '\x43', '\x31', '\x86', '\x18', '\x20', '\x72',
+        '\x00', '\x82', '\x42', '\x10', '\x41', '\x16', '\xd8', '\xf2'};
+    std::string inner;
+    inner += "path\texample.com/mymod/cmd/tool\n";
+    inner += "mod\texample.com/mymod\tv1.2.3\n";
+    inner += "dep\tgithub.com/foo/bar\tv1.4.2\th1:abc123=\n";
+    inner += "dep\tgolang.org/x/sys\tv0.13.0\n";
+    inner += "build\t-buildmode=exe\n";
+    inner += "build\t-compiler=gc\n";
+    inner += "build\tCGO_ENABLED=0\n";
+    inner += "build\tGOARCH=amd64\n";
+    inner += "build\tGOOS=linux\n";
+    inner += "build\tvcs.revision=0123abcd4567\n";
+    inner += "build\tvcs.time=2024-01-02T03:04:05Z\n";
+    inner += "build\tvcs.modified=false\n";
+    inner += "build\t-ldflags=\"-s -w\"\n";  // quoted value -> unquoted
+    return std::string(kStart, 16) + inner + std::string(kEnd, 16);
+}
+
+void putUvarint(Buf& b, uint64_t v) {
+    do {
+        uint8_t x = static_cast<uint8_t>(v & 0x7F);
+        v >>= 7;
+        if (v) x |= 0x80;
+        b.u8(x);
+    } while (v);
+}
+void putBytes(Buf& b, const std::string& s) {
+    for (char c : s) b.u8(static_cast<uint8_t>(c));
+}
+
+// Inline-form (Go 1.18+) buildinfo blob: magic + 32B header +
+// uvarint-length-prefixed vers and mod strings. `padBefore` bytes of
+// leading padding let callers place the magic at a chosen alignment.
+std::vector<uint8_t> makeBuildInfoInline(const std::string& vers,
+                                         const std::string& mod,
+                                         size_t padBefore = 0) {
+    Buf b;
+    b.zeros(padBefore);
+    static const uint8_t magic[14] = {0xFF, 'G', 'o', ' ', 'b', 'u',
+                                      'i', 'l', 'd', 'i', 'n', 'f', ':'};
+    b.bytes({magic[0], magic[1], magic[2], magic[3], magic[4], magic[5],
+             magic[6], magic[7], magic[8], magic[9], magic[10], magic[11],
+             magic[12], magic[13]});
+    b.u8(8);  // ptrSize (unused by inline form but always written)
+    b.u8(2);  // flags: little-endian | inline form
+    b.zeros(16);  // bytes 16..31 of the 32-byte header
+    putUvarint(b, vers.size());
+    putBytes(b, vers);
+    putUvarint(b, mod.size());
+    putBytes(b, mod);
+    return b.b;
+}
+
+// Pointer-form (pre-Go1.18) buildinfo blob placed inside a flat StubView
+// memory image. `blobAddr` is where the magic lands; the Go string
+// headers + data for vers/mod are appended after the blob and the
+// header's versPtr/modPtr fields are patched to point at them.
+struct PtrFormFixture {
+    StubView v;
+    dc::Addr blobAddr = 0;
+    dc::Addr versData = 0;
+    dc::Addr modData = 0;
+};
+
+PtrFormFixture makeBuildInfoPtrForm() {
+    PtrFormFixture f;
+    f.v.base = 0x10000;
+    // Layout: blob at +0 (magic must be 16-aligned -> base is), then
+    // vers/mod Go-string headers and data after it.
+    Buf b;
+    static const uint8_t magic[14] = {0xFF, 'G', 'o', ' ', 'b', 'u',
+                                      'i', 'l', 'd', 'i', 'n', 'f', ':'};
+    b.bytes({magic[0], magic[1], magic[2], magic[3], magic[4], magic[5],
+             magic[6], magic[7], magic[8], magic[9], magic[10], magic[11],
+             magic[12], magic[13]});
+    b.u8(8);  // ptrSize
+    b.u8(0);  // flags: little-endian | pointer form
+    const size_t versPtrOff = b.b.size();  // 16
+    b.zeros(8);  // versPtr placeholder
+    const size_t modPtrOff = b.b.size();   // 24
+    b.zeros(8);  // modPtr placeholder
+    // Go string headers + data, appended right after the 32B header.
+    const std::string vers = "go1.16.15";
+    const std::string mod = makeModInfo();
+    const dc::Addr hdrVers = f.v.base + b.b.size();  // == base+32
+    // vers header: {data ptr, len}
+    b.zeros(16);
+    const dc::Addr versDataAddr = f.v.base + b.b.size();
+    poke64(b.b, b.b.size() - 16, versDataAddr);
+    poke64(b.b, b.b.size() - 8, vers.size());
+    putBytes(b, vers);
+    const dc::Addr modHdrAddr = f.v.base + b.b.size();
+    const dc::Addr modDataAddr = modHdrAddr + 16;
+    b.zeros(16);
+    poke64(b.b, b.b.size() - 16, modDataAddr);
+    poke64(b.b, b.b.size() - 8, mod.size());
+    putBytes(b, mod);
+    // patch the header pointers (LE u64)
+    poke64(b.b, versPtrOff, hdrVers);
+    poke64(b.b, modPtrOff, modHdrAddr);
+    f.v.mem = b.b;
+    f.blobAddr = f.v.base;
+    f.versData = versDataAddr;
+    f.modData = modDataAddr;
+    f.v.secs = {mkSec(".go.buildinfo", f.v.base, f.v.mem.size())};
+    return f;
+}
+
+// ELF .note.go.buildid note section: {namesz,descsz,type}=LE u32s,
+// name "Go\0\0" (namesz 4), desc = build ID bytes, all 4-byte aligned.
+std::vector<uint8_t> makeBuildIDNote(const std::string& id) {
+    Buf b;
+    auto w32 = [&](uint32_t v) { b.u32(v); };
+    w32(4);                    // namesz
+    w32(static_cast<uint32_t>(id.size()));  // descsz
+    w32(4);                    // type = NT_GO_BUILDID
+    b.bytes({'G', 'o', 0, 0}); // name (padded to 4)
+    putBytes(b, id);
+    while (b.b.size() % 4) b.u8(0);  // desc pad to 4
+    // A sibling note that must be skipped (GOPKGLIST type 1).
+    w32(4);
+    w32(3);
+    w32(1);
+    b.bytes({'G', 'o', 0, 0});
+    b.bytes({'a', 'b', 'c'});
+    b.u8(0);  // pad to 4
+    return b.b;
+}
+
+void testBuildInfoInline() {
+    StubView v;
+    v.base = 0x10000;
+    // .go.buildinfo at base+0x100 (16-aligned addr), note section too.
+    auto blob = makeBuildInfoInline("go1.24.1", makeModInfo());
+    auto note = makeBuildIDNote(
+        "abcd1234/efgh5678/ijkl9012/mnop3456");
+    v.mem.assign(0x400, 0);
+    std::memcpy(v.mem.data() + 0x100, blob.data(), blob.size());
+    std::memcpy(v.mem.data() + 0x300, note.data(), note.size());
+    v.secs = {mkSec(".text", v.base, 0x100),
+              mkSec(".go.buildinfo", v.base + 0x100, blob.size()),
+              mkSec(".note.go.buildid", v.base + 0x300, note.size())};
+    auto bi = dc::parseGoBuildInfo(v);
+    CHECK(bi.found);
+    CHECK(bi.goVersion == "go1.24.1");
+    CHECK(bi.addr == v.base + 0x100);
+    CHECK(bi.buildID == "abcd1234/efgh5678/ijkl9012/mnop3456");
+    CHECK(bi.modulePath == "example.com/mymod");
+    CHECK(bi.moduleVersion == "v1.2.3");
+    CHECK(bi.deps.size() == 2);
+    if (bi.deps.size() == 2) {
+        CHECK(bi.deps[0].path == "github.com/foo/bar");
+        CHECK(bi.deps[0].version == "v1.4.2");
+        CHECK(bi.deps[1].path == "golang.org/x/sys");
+    }
+    CHECK(bi.settings.size() == 9);
+    const std::string* cgo = bi.setting("CGO_ENABLED");
+    CHECK(cgo != nullptr && *cgo == "0");
+    const std::string* goos = bi.setting("GOOS");
+    CHECK(goos != nullptr && *goos == "linux");
+    const std::string* ld = bi.setting("-ldflags");
+    CHECK(ld != nullptr && *ld == "-s -w");  // quoted -> unquoted
+    CHECK(bi.setting("no.such.key") == nullptr);
+}
+
+void testBuildInfoPointerForm() {
+    auto f = makeBuildInfoPtrForm();
+    auto bi = dc::parseGoBuildInfo(f.v);
+    CHECK(bi.found);
+    CHECK(bi.goVersion == "go1.16.15");
+    CHECK(bi.modulePath == "example.com/mymod");
+    CHECK(bi.moduleVersion == "v1.2.3");
+    const std::string* cgo = bi.setting("CGO_ENABLED");
+    CHECK(cgo != nullptr && *cgo == "0");
+    CHECK(bi.deps.size() == 2);
+    // No build ID note/marker in this fixture.
+    CHECK(bi.buildID.empty());
+}
+
+void testBuildIDMarker() {
+    // Mach-O/PE form: `\xff Go build ID: "<id>"\n \xff` in .text, plus
+    // a `go:buildid` symbol variant.
+    StubView v;
+    v.base = 0x20000;
+    const std::string id = "AAAABBBB/CCCCDDDD/EEEEFFFF/GGGGHHHH";
+    // marker[0] is 0xFF; build the byte string explicitly.
+    std::vector<uint8_t> m;
+    m.push_back(0xFF);
+    const char* rest = " Go build ID: \"";
+    for (const char* p = rest; *p; ++p) m.push_back((uint8_t)*p);
+    for (char c : id) m.push_back((uint8_t)c);
+    m.push_back('"');
+    m.push_back('\n');
+    m.push_back(' ');
+    m.push_back(0xFF);
+    v.mem.assign(0x400, 0);
+    std::memcpy(v.mem.data() + 0x40, m.data(), m.size());
+    v.secs = {mkSec(".text", v.base, v.mem.size())};
+    auto bi = dc::parseGoBuildInfo(v);
+    CHECK(bi.buildID == id);
+    CHECK(!bi.found);  // no buildinfo blob
+
+    // go:buildid symbol pointing at the marker.
+    StubView v2;
+    v2.base = 0x30000;
+    v2.mem.assign(0x400, 0);
+    std::memcpy(v2.mem.data() + 0x80, m.data(), m.size());
+    v2.secs = {mkSec(".text", v2.base, v2.mem.size())};
+    dc::ElfSymbol sym;
+    sym.name = "go:buildid";
+    sym.value = v2.base + 0x80;
+    v2.syms.push_back(sym);
+    auto bi2 = dc::parseGoBuildInfo(v2);
+    CHECK(bi2.buildID == id);
+}
+
+void testBuildInfoNegative() {
+    {
+        StubView v;  // empty
+        auto bi = dc::parseGoBuildInfo(v);
+        CHECK(!bi.found);
+        CHECK(bi.buildID.empty());
+        CHECK(bi.goVersion.empty());
+        CHECK(bi.settings.empty());
+    }
+    {
+        // Magic present but NOT 16-aligned -> must not parse.
+        StubView v;
+        v.base = 0x40000;
+        auto blob = makeBuildInfoInline("go1.20.0", makeModInfo(), 8);
+        v.mem = blob;
+        v.secs = {mkSec(".go.buildinfo", v.base, blob.size())};
+        auto bi = dc::parseGoBuildInfo(v);
+        CHECK(!bi.found);
+    }
+    {
+        // Aligned magic but corrupt header (bad ptrSize) -> no parse.
+        StubView v;
+        v.base = 0x50000;
+        auto blob = makeBuildInfoInline("go1.20.0", "x", 0);
+        blob[14] = 3;  // invalid ptrSize
+        v.mem = blob;
+        v.secs = {mkSec(".go.buildinfo", v.base, blob.size())};
+        auto bi = dc::parseGoBuildInfo(v);
+        CHECK(!bi.found);
+    }
+    {
+        // Truncated blob -> clean failure, no crash.
+        StubView v;
+        v.base = 0x60000;
+        auto blob = makeBuildInfoInline("go1.20.0", makeModInfo(), 0);
+        blob.resize(40);
+        v.mem = blob;
+        v.secs = {mkSec(".go.buildinfo", v.base, blob.size())};
+        auto bi = dc::parseGoBuildInfo(v);
+        CHECK(!bi.found);
+    }
+    {
+        // Non-Go image: random bytes -> nothing found.
+        StubView v;
+        v.base = 0x70000;
+        v.mem.assign(0x200, 0x41);
+        v.secs = {mkSec(".data", v.base, v.mem.size())};
+        auto bi = dc::parseGoBuildInfo(v);
+        CHECK(!bi.found);
+        CHECK(bi.buildID.empty());
+    }
+}
+
 // Real-Go-binary smoke test: runs only when a binary is supplied as
 // argv[1] or exists at a well-known location. Skips silently otherwise
 // (same convention as pdb_tests' real-PDB probe).
@@ -692,6 +975,10 @@ int main(int argc, char** argv) {
     testGo12();
     testMalformed();
     testProgramViewLocate();
+    testBuildInfoInline();
+    testBuildInfoPointerForm();
+    testBuildIDMarker();
+    testBuildInfoNegative();
 
     if (argc > 1) {
         testRealGoBinary(argv[1]);

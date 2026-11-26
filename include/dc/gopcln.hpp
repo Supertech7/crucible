@@ -32,6 +32,12 @@
 //   3. Fallback: byte-scan every section for a valid pcHeader magic.
 // Deferred (later slices): runtime.moduledata type recovery, Go ABI
 // register calling convention, slice/string {ptr,len} rendering.
+//
+// Build metadata (see the bottom of this header): parseGoBuildInfo()
+// recovers the linker build ID (.note.go.buildid note on ELF,
+// `go:buildid` marker on Mach-O/PE) and the "\xff Go buildinf:" blob
+// (toolchain version, main module, dep modules, `build` settings) that
+// every Go binary embeds independently of the pclntab.
 
 #include "dc/program_view.hpp"
 #include "dc/result.hpp"
@@ -166,5 +172,82 @@ private:
         return version_ == GoPclnVersion::Go12 ? blob_ : pctab_;
     }
 };
+
+// ---------------- Go build ID / build settings ----------------
+//
+// Every Go binary carries two extra metadata blobs besides the pclntab:
+//
+//   1. The Go build ID — a content hash string ("actionID/actionID/
+//      contentID/contentID", ~20-char url-safe-base64 fields joined by
+//      '/'). Storage is format-dependent:
+//        * ELF: .note.go.buildid SHT_NOTE section — ELF notes with
+//          owner "Go", type NT_GO_BUILDID=4, desc = the ID bytes.
+//          Sibling notes (GOPKGLIST=1, GOABIHASH=2, GODEPS=3) share
+//          the section and are skipped.
+//        * Mach-O/PE: the marker `\xff Go build ID: "<id>"\n \xff`
+//          placed at the start of the text segment (symbol
+//          `go:buildid` when the symbol table survives).
+//
+//   2. The buildinfo blob — magic `\xff Go buildinf:` (14 bytes) at a
+//      16-byte-aligned address, then a 32-byte header: ptrSize,
+//      flags (bit0 endianness for the pointer form, bit1 selects the
+//      inline form), and for the pre-Go1.18 pointer form two
+//      pointer-sized fields pointing at Go-string headers. The inline
+//      form (Go 1.18+) stores the version and modinfo strings
+//      immediately after the header as uvarint-length-prefixed bytes.
+//      Location: ELF .go.buildinfo section, Mach-O __go_buildinfo;
+//      elsewhere (PE puts it in the first writable data section) we
+//      fall back to a magic scan of allocated sections — the same
+//      strategy debug/buildinfo's searchMagic uses.
+//
+// The modinfo string is framed by 16-byte sentinels and holds
+// tab-separated records: `path`, `mod` (main module), `dep`
+// (dependency modules), and `build\tkey=value` settings
+// (-buildmode, -compiler, CGO_ENABLED, GOOS/GOARCH, vcs.*).
+//
+// All parsing is data-only and bounds-checked; absent metadata yields
+// found==false / empty fields, never an error.
+//
+// CLI wiring note: LanguageInfo/detectLanguage (src/cli, out of scope
+// for this module) should call parseGoBuildInfo() once when the
+// pclntab parse succeeds and fold goVersion/settings into the
+// `language:` hint — that is the only consumer-facing hookup needed.
+
+// One `build\tkey=value` record from the modinfo string. Values are
+// Go-unquoted when they were emitted as string literals.
+struct GoBuildSetting {
+    std::string key;
+    std::string value;
+};
+
+// One `dep\tpath\tversion[\tsum]` module record.
+struct GoModuleDep {
+    std::string path;
+    std::string version;
+    std::string sum;  // "" when absent
+};
+
+struct GoBuildInfo {
+    // A buildinfo blob was located and its version string decoded.
+    // goVersion is empty (and found false) when no blob exists.
+    bool found = false;
+    Addr addr = 0;             // address of the "\xff Go buildinf:" magic
+    // Linker build ID; "" when no note/marker was found (stripped or
+    // non-Go image).
+    std::string buildID;
+    std::string goVersion;     // toolchain version, e.g. "go1.24.0"
+    // Main module (`mod` record); both empty for non-module builds.
+    std::string modulePath;
+    std::string moduleVersion;
+    std::vector<GoModuleDep> deps;
+    std::vector<GoBuildSetting> settings;
+
+    // First setting with `key`, or nullptr.
+    const std::string* setting(const std::string& key) const;
+};
+
+// Locate and parse the build ID note/marker and the .go.buildinfo
+// blob inside a loaded image. Never fails: missing pieces stay empty.
+GoBuildInfo parseGoBuildInfo(const ProgramView& view);
 
 }  // namespace dc

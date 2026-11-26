@@ -493,12 +493,46 @@ const std::vector<RustEnumLayout> kEnumLayouts = {
     {"Option<char>", 4, 4, "invalid-value", "payload",
      "char valid range excludes >0x10FFFF and surrogates; an invalid "
      "scalar selects None"},
-    // --- composites / negatives ---
+    // --- Result<T,E> niche variants ---
+    // The first entry is the general rule; the rest spell out common
+    // special cases. Note the observational caveat: a
+    // two-variant enum with a single niche value (pointer or bool) is
+    // byte-for-byte indistinguishable from the matching Option at the
+    // register level — naming passes must treat "Option" as canonical.
     {"Result<T, E> (T has niche, E doesn't)", 0, 0,
      "non-null-pointer", "payload",
      "when exactly one of T/E carries a niche the Result reuses it: "
      "same size as the niche-carrying payload, niche value selects "
-     "the other variant. size/align are type-dependent (0 = varies)."},
+     "the other variant (Err). size/align are type-dependent "
+     "(0 = varies)."},
+    {"Result<T, E> (E has niche, T doesn't)", 0, 0,
+     "non-null-pointer", "payload",
+     "mirror of the T-niche rule: the niche value selects the "
+     "niche-free variant (Ok). Same size/align caveat (0 = varies)."},
+    {"Result<bool, ()>", 1, 1, "invalid-value", "payload",
+     "Ok(bool) occupies {0,1}; niche value 2 selects Err(()) — the "
+     "same one-byte shape as Option<bool>"},
+    {"Result<bool, bool>", 1, 1, "invalid-value", "payload",
+     "Ok(bool) occupies {0,1}; Err(false)=2 and Err(true)=3 — three "
+     "encoded states in one byte (niche values nest)"},
+    {"Result<T, E> (neither has niche)", 0, 0, "none", "tag",
+     "no payload niche to reuse; rustc falls back to an explicit "
+     "discriminant — size/align are type-dependent (0 = varies)"},
+    // --- multi-variant enums on a value niche ---
+    // A niche field with many invalid values (bool: 254, char: ~4G)
+    // tags every non-niche variant, so >2 variants fit in the payload
+    // width. These entries describe the SHAPE; the concrete variant
+    // count/types are type-dependent.
+    {"enum { .., bool, .. } (bool niche)", 1, 1, "invalid-value",
+     "payload",
+     "one variant carries bool ({0,1}); variants 2..N take niche "
+     "values 2,3,... — up to 255 encoded states in one byte"},
+    {"enum { .., char, .. } (char niche)", 4, 4, "invalid-value",
+     "payload",
+     "one variant carries char; invalid scalar values tag the other "
+     "variants — rustc's niche interval starts at 0x110000, so "
+     "Option<char> encodes None as exactly 0x110000"},
+    // --- composites / negatives ---
     {"Option<Option<&T>>", 16, 8, "none", "tag",
      "inner Option consumed the pointer niche; outer needs an "
      "explicit discriminant"},
