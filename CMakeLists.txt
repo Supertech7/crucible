@@ -1632,3 +1632,20 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_pdbpipe_tests>")
 endif()
 add_test(NAME dc_pdbpipe_tests COMMAND dc_pdbpipe_tests)
+
+# ===========================================================================
+# --rpc headless daemon (VS Code extension transport): newline-delimited
+# JSON {id,method,params} -> {id,result|error} on stdio. Self-contained EOF
+# block; src/cli/rpc.cpp is part of the riscv-decomp executable.
+# ===========================================================================
+target_sources(riscv-decomp PRIVATE src/cli/rpc.cpp)
+
+if(Python3_Interpreter_FOUND)
+    add_test(NAME rpc_daemon
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_rpc.py
+                --decomp $<TARGET_FILE:riscv-decomp>
+                --elf ${DC_FIXTURE})
+    set_tests_properties(rpc_daemon PROPERTIES
+        FIXTURES_REQUIRED sample_elf TIMEOUT 120)
+endif()

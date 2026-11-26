@@ -429,6 +429,7 @@ struct CliOptions {
     // no ELF input. See reproj.cpp / parseCliArgs.
     std::vector<DbOp> dbOps;
     bool mcpMode = false;
+    bool rpcMode = false;
     unsigned jobs = 0;
     int maxDepth = -1;
 };
@@ -718,6 +719,10 @@ int runReprojBuildImage(const CliOptions& opt, BinaryImage& img,
 int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                 const std::chrono::steady_clock::time_point started);
 int runCliParsed(CliOptions& opt, CliSessionCache* cache);
+// --rpc headless daemon (rpc.cpp): newline-delimited {id,method,params}
+// JSON on stdin/stdout for the VS Code extension. opt.path (optional
+// positional) is the default elf; opt.rawBase applies to every call.
+int runRpcServer(const CliOptions& opt);
 // --diff A B (diffcli.cpp): standalone BSim function-similarity report.
 // Returns a process exit code.
 int runDiff(const CliOptions& opt);

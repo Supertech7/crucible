@@ -207,6 +207,18 @@ void usage() {
                  "  --mcp             run as an MCP server (JSON-RPC 2.0 over\n"
                  "                    stdin/stdout); the input path becomes the\n"
                  "                    default target for tool calls\n"
+                 "  --rpc             run as a headless daemon for the VS Code\n"
+                 "                    extension: newline-delimited JSON requests\n"
+                 "                    {\"id\":N,\"method\":M,\"params\":{...}} on\n"
+                 "                    stdin, {\"id\":N,\"result\":...} or\n"
+                 "                    {\"id\":N,\"error\":{\"message\":...}} on\n"
+                 "                    stdout. Methods: inventory, decompile,\n"
+                 "                    disasm, xrefs, callers, callees, emulate,\n"
+                 "                    rename, setType. params.elf selects the\n"
+                 "                    binary per call (an optional positional\n"
+                 "                    path is the default); params.dbFile names\n"
+                 "                    a .reproj database for rename/setType\n"
+                 "                    (--reproj FILE at spawn is the default db)\n"
                  "  -h, --help        show this help\n";
 }
 
@@ -272,6 +284,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     std::string dbDecompilePath;
     std::vector<DbOp> dbOps;
     bool mcpMode = false;
+    bool rpcMode = false;
 
     bool dumpDisasmFlag = false;
     for (int i = 1; i < argc; ++i) {
@@ -826,6 +839,8 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
             dbOps.push_back(std::move(op));
         } else if (arg == "--mcp") {
             mcpMode = true;
+        } else if (arg == "--rpc") {
+            rpcMode = true;
         } else if (arg == "--output") {
             if (i + 1 >= argc) {
                 std::cerr << "error: --output requires an argument\n";
@@ -937,6 +952,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.dbDecompilePath = dbDecompilePath;
     opt.dbOps = std::move(dbOps);
     opt.mcpMode = mcpMode;
+    opt.rpcMode = rpcMode;
     return true;
 }
 
@@ -1070,8 +1086,8 @@ int main(int argc, char** argv) {
             if (!parseCliArgs(static_cast<int>(pargv.size()), pargv.data(),
                               opt, parseCode))
                 return parseCode;
-            if (opt.mcpMode) {
-                std::cerr << "error: --gdb cannot be combined with --mcp\n";
+            if (opt.mcpMode || opt.rpcMode) {
+                std::cerr << "error: --gdb cannot be combined with --mcp/--rpc\n";
                 return 2;
             }
             return runGdbCli(opt, gdbPort);
@@ -1095,6 +1111,14 @@ int main(int argc, char** argv) {
             [cache](const std::vector<std::string>& a) {
                 return runCliInProcess(*cache, a);
             });
+    }
+
+    // --rpc: VS Code extension daemon — newline-delimited JSON on
+    // stdin/stdout. Takes over before any pipeline work; the optional
+    // positional path becomes the default binary for calls that omit
+    // params.elf, and --raw applies to every session.
+    if (opt.rpcMode) {
+        return runRpcServer(opt);
     }
 
     return runCliParsed(opt, nullptr);
