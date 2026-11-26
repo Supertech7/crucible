@@ -72,7 +72,8 @@ void usage() {
                  "                    with --raw ADDR. Only RV32/RV64 images have\n"
                  "                    a decompile backend today — other arches\n"
                  "                    fail cleanly. Unsupported with --image:\n"
-                 "                    --load/--save/--emulate/--search/--search-in/\n"
+                 "                    --load/--save/--emulate/--trace/--replay/\n"
+                 "                    --rewind/--search/--search-in/\n"
                  "                    --xrefs/--refs/--list-callees/--list-callers/\n"
                  "                    --path/--dot/--transitive/--db-decompile\n"
                  "                    (ELF32-only features)\n"
@@ -94,6 +95,18 @@ void usage() {
                  "                    --emulate args still fill a0..a7). Single\n"
                  "                    client; exits on detach/kill/EOF. Connect\n"
                  "                    with: gdb -ex 'target remote :PORT'\n"
+                 "  --trace FILE      with --emulate: record the run's\n"
+                 "                    execution trace and write it as a\n"
+                 "                    .retrace file (TraceMode::Full,\n"
+                 "                    4096-record ring)\n"
+                 "  --replay FILE     with --emulate: load a .retrace,\n"
+                 "                    re-run the target to its end state,\n"
+                 "                    install the trace ring, and print a\n"
+                 "                    summary (records/capacity/baseSteps/\n"
+                 "                    entryPc). --rewind N then steps back\n"
+                 "                    N records printing pc/steps;\n"
+                 "                    --rewind-to ADDR rewinds to the most\n"
+                 "                    recent record at ADDR\n"
                  "  --rename OLD=NEW   rename a symbol (repeatable)\n"
                  "  --save FILE        write a project file with all recovered\n"
                  "                    metadata (names, signatures, struct layouts)\n"
@@ -275,6 +288,12 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     std::string loadPath;
     std::string retypesPath;
     std::string retypesOutPath;
+    std::string tracePath;
+    std::string replayPath;
+    uint64_t rewindSteps = 0;
+    bool rewindSet = false;
+    Addr rewindToAddr = 0;
+    bool rewindToSet = false;
     std::string diffPathA;
     std::string diffPathB;
     double diffMinScore = 0.5;
@@ -564,6 +583,74 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
                 std::cerr << "error: --retypes-out requires a file path\n";
                 exitCode = 2; return false;
             }
+        } else if (arg == "--trace") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --trace requires a file path\n";
+                exitCode = 2; return false;
+            }
+            tracePath = argv[++i];
+            if (tracePath.empty()) {
+                std::cerr << "error: --trace requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg.rfind("--trace=", 0) == 0) {
+            tracePath = arg.substr(8);
+            if (tracePath.empty()) {
+                std::cerr << "error: --trace requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg == "--replay") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --replay requires a file path\n";
+                exitCode = 2; return false;
+            }
+            replayPath = argv[++i];
+            if (replayPath.empty()) {
+                std::cerr << "error: --replay requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg.rfind("--replay=", 0) == 0) {
+            replayPath = arg.substr(9);
+            if (replayPath.empty()) {
+                std::cerr << "error: --replay requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg == "--rewind") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --rewind requires a record count\n";
+                exitCode = 2; return false;
+            }
+            Addr n = 0;
+            if (!parseAddress(argv[++i], n)) {
+                std::cerr << "error: --rewind requires a record count\n";
+                exitCode = 2; return false;
+            }
+            rewindSteps = n;
+            rewindSet = true;
+        } else if (arg.rfind("--rewind=", 0) == 0) {
+            Addr n = 0;
+            if (!parseAddress(arg.substr(9), n)) {
+                std::cerr << "error: --rewind requires a record count\n";
+                exitCode = 2; return false;
+            }
+            rewindSteps = n;
+            rewindSet = true;
+        } else if (arg == "--rewind-to") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --rewind-to requires an address\n";
+                exitCode = 2; return false;
+            }
+            if (!parseAddress(argv[++i], rewindToAddr)) {
+                std::cerr << "error: --rewind-to requires an address\n";
+                exitCode = 2; return false;
+            }
+            rewindToSet = true;
+        } else if (arg.rfind("--rewind-to=", 0) == 0) {
+            if (!parseAddress(arg.substr(12), rewindToAddr)) {
+                std::cerr << "error: --rewind-to requires an address\n";
+                exitCode = 2; return false;
+            }
+            rewindToSet = true;
         } else if (arg == "--diff") {
             if (i + 2 >= argc) {
                 std::cerr << "error: --diff requires two input files\n";
@@ -963,6 +1050,12 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.loadPath = loadPath;
     opt.retypesPath = retypesPath;
     opt.retypesOutPath = retypesOutPath;
+    opt.tracePath = tracePath;
+    opt.replayPath = replayPath;
+    opt.rewindSteps = rewindSteps;
+    opt.rewindSet = rewindSet;
+    opt.rewindToAddr = rewindToAddr;
+    opt.rewindToSet = rewindToSet;
     opt.diffPathA = diffPathA;
     opt.diffPathB = diffPathB;
     opt.diffMinScore = diffMinScore;

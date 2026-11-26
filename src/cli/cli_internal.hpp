@@ -19,6 +19,7 @@
 #include "dc/passes.hpp"
 #include "dc/pdb.hpp"
 #include "dc/project.hpp"
+#include "dc/retrace.hpp"
 #include "dc/retypes.hpp"
 #include "dc/riscv.hpp"
 #include "dc/rust.hpp"
@@ -388,6 +389,19 @@ struct CliOptions {
     // merged with the DWARF type lattice on ELF inputs (see
     // exportRetypesFile in callgraph.cpp).
     std::string retypesOutPath;
+    // --trace FILE: during --emulate, record an execution trace and write
+    // it as a .retrace file (dc/retrace.hpp saveTrace). --replay FILE:
+    // load a .retrace, re-run the --emulate target to its end state on a
+    // fresh emulator, then install the trace ring via replayTrace so
+    // rewind()/stepBack()/rewindTo() inspect the loaded history.
+    // --rewind N / --rewind-to ADDR are post-replay inspection demos
+    // (valid only with --replay). All four require --emulate FUNC.
+    std::string tracePath;
+    std::string replayPath;
+    uint64_t rewindSteps = 0;
+    bool rewindSet = false;
+    Addr rewindToAddr = 0;
+    bool rewindToSet = false;
     // --diff A B: standalone BSim-lite function-similarity report between
     // two inputs (see runDiff in diffcli.cpp). diffMinScore/diffLimit
     // tune BsimMatchOptions / the per-side feature cap.

@@ -59,6 +59,12 @@ int rejectUnsupportedImageFlags(const CliOptions& opt) {
         return bad("--save", "project files are bound to the ELF32 pipeline");
     if (!opt.emulateWanted.empty())
         return bad("--emulate", "the interpreter consumes ElfFile (RV32 ELF)");
+    if (!opt.tracePath.empty())
+        return bad("--trace", "requires --emulate on the ELF32 path");
+    if (!opt.replayPath.empty())
+        return bad("--replay", "requires --emulate on the ELF32 path");
+    if (opt.rewindSet || opt.rewindToSet)
+        return bad("--rewind/--rewind-to", "requires --replay on the ELF32 path");
     if (opt.searchPattern)
         return bad("--search", "runSearch consumes ElfFile");
     if (opt.searchSection)

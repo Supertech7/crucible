@@ -1729,3 +1729,20 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_collab_server_tests>")
 endif()
 add_test(NAME dc_collab_server_tests COMMAND dc_collab_server_tests)
+
+# ===========================================================================
+# --trace/--replay .retrace CLI checks (tests/check_trace.py): argument
+# validation, --emulate + --trace writing a loadable DCRTRACE file, and
+# --replay printing the trace summary plus --rewind/--rewind-to
+# demonstrations on the imported ring. Requires the sample_elf fixture.
+# Self-contained EOF block appended to minimize merge friction.
+# ===========================================================================
+if(Python3_Interpreter_FOUND)
+    add_test(NAME trace_cli
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_trace.py
+                --decomp $<TARGET_FILE:riscv-decomp>
+                --elf "${DC_FIXTURE}")
+    set_tests_properties(trace_cli PROPERTIES
+        FIXTURES_REQUIRED sample_elf TIMEOUT 120)
+endif()

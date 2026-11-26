@@ -515,6 +515,125 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             std::cerr << "error: " << emu.error << "\n";
             return 1;
         }
+
+        // --trace FILE: record the run under startTrace(Full) and save the
+        // ring as a .retrace. Emulator::run() cannot be used — reset()
+        // clears any active trace — so the step loop is driven manually
+        // with the same halt/fault/syscall/budget mapping as run().
+        if (!opt.tracePath.empty()) {
+            emu->reset(entry, emuArgs);
+            emu->startTrace(dc::TraceMode::Full, 4096);
+            dc::Emulator::Result res;
+            for (;;) {
+                const int rc = emu->step(dc::kStepBudget);
+                if (rc != 0) {
+                    res.ok = rc == 1;
+                    res.faulted = rc == -1;
+                    res.syscall = rc == -3;
+                    res.a0 = emu->reg(10);
+                    res.pc = emu->pc();
+                    res.steps = emu->steps();
+                    break;
+                }
+            }
+            const auto saved = dc::saveTrace(opt.tracePath, *emu);
+            if (!saved) {
+                std::cerr << "error: --trace " << opt.tracePath << ": "
+                          << saved.error << "\n";
+                return 1;
+            }
+            std::cout << "trace: wrote " << emu->trace().size()
+                      << " records to " << opt.tracePath << "\n";
+            if (res.ok) {
+                std::cout << "a0 = 0x" << std::hex << std::setw(8)
+                          << std::setfill('0') << res.a0 << std::dec
+                          << std::setfill(' ') << "\n";
+                return 0;
+            }
+            if (res.syscall) {
+                std::cerr << "error: emulation stopped at ecall/ebreak "
+                          << "at pc=0x" << std::hex << res.pc << std::dec
+                          << " after " << res.steps << " steps\n";
+                return 1;
+            }
+            std::cerr << "error: emulation "
+                      << (res.faulted ? "faulted" : "exceeded step budget")
+                      << " at pc=0x" << std::hex << res.pc << std::dec
+                      << " after " << res.steps << " steps\n";
+            return 1;
+        }
+
+        // --replay FILE: run the target to its end state on this fresh
+        // emulator (the live memory must match the trace's final state
+        // for rewind()'s write-undo), then loadTrace + replayTrace
+        // install the saved ring. Prints a summary and, when asked,
+        // demonstrates rewind()/rewindTo() on the loaded history.
+        if (!opt.replayPath.empty()) {
+            const auto res = emu->run(entry, emuArgs);
+            auto td = dc::loadTrace(opt.replayPath);
+            if (!td) {
+                std::cerr << "error: --replay " << opt.replayPath << ": "
+                          << td.error << "\n";
+                return 1;
+            }
+            const auto rep = dc::replayTrace(*emu, td.value);
+            if (!rep) {
+                std::cerr << "error: --replay " << opt.replayPath << ": "
+                          << rep.error << "\n";
+                return 1;
+            }
+            if (res.ok) {
+                std::cout << "a0 = 0x" << std::hex << std::setw(8)
+                          << std::setfill('0') << res.a0 << std::dec
+                          << std::setfill(' ') << "\n";
+            } else {
+                std::cerr << "error: emulation "
+                          << (res.syscall ? "stopped at ecall/ebreak"
+                              : res.faulted ? "faulted"
+                                            : "exceeded step budget")
+                          << " at pc=0x" << std::hex << res.pc << std::dec
+                          << " after " << res.steps << " steps\n";
+            }
+            const auto& m = td->meta;
+            static const char* kModeNames[] = {"PcOnly", "WritesOnly",
+                                               "Full"};
+            const char* modeName =
+                m.traceMode < 3 ? kModeNames[m.traceMode] : "?";
+            std::cout << "trace: " << m.recordCount << " records"
+                      << ", capacity " << m.capacity
+                      << ", mode " << modeName
+                      << ", baseSteps " << m.baseSteps
+                      << ", entryPc 0x" << std::hex << std::setw(8)
+                      << std::setfill('0') << m.entryPc << std::dec
+                      << std::setfill(' ')
+                      << ", baseState " << (m.hasBaseState ? "yes" : "no")
+                      << "\n";
+            if (!m.comment.empty())
+                std::cout << "trace: comment: " << m.comment << "\n";
+            int rc = 0;
+            if (opt.rewindSet) {
+                const bool ok = emu->rewind(opt.rewindSteps);
+                std::cout << "rewind: " << opt.rewindSteps << " -> "
+                          << (ok ? "ok" : "failed") << " pc=0x"
+                          << std::hex << std::setw(8) << std::setfill('0')
+                          << emu->pc() << " steps=" << std::dec
+                          << emu->steps() << std::setfill(' ') << "\n";
+                if (!ok) rc = 1;
+            }
+            if (opt.rewindToSet) {
+                const bool ok = emu->rewindTo(opt.rewindToAddr);
+                std::cout << "rewind-to: 0x" << std::hex << std::setw(8)
+                          << std::setfill('0') << opt.rewindToAddr << std::dec
+                          << std::setfill(' ') << " -> "
+                          << (ok ? "ok" : "failed") << " pc=0x"
+                          << std::hex << std::setw(8) << std::setfill('0')
+                          << emu->pc() << " steps=" << std::dec
+                          << emu->steps() << std::setfill(' ') << "\n";
+                if (!ok) rc = 1;
+            }
+            return rc;
+        }
+
         const auto res = emu->run(entry, emuArgs);
         if (res.ok) {
             std::cout << "a0 = 0x" << std::hex << std::setw(8) << std::setfill('0')
@@ -1719,6 +1838,28 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
     if ((jobsSet && jobsArg.empty()) || (depthSet && depthArg.empty()) ||
         (funcSet && wanted.empty())) {
         std::cerr << "error: flag argument must not be empty\n";
+        return 2;
+    }
+
+    // --trace/--replay/--rewind/--rewind-to all operate inside the
+    // --emulate execution path in runPipeline (the RV32 Emulator is
+    // ElfFile-bound, so --image rejects them separately). They need an
+    // explicit emulation target: there is no "trace the decompile" mode.
+    if (!opt.tracePath.empty() && !opt.replayPath.empty()) {
+        std::cerr << "error: --trace cannot be combined with --replay\n";
+        return 2;
+    }
+    if (opt.rewindSet && opt.rewindToSet) {
+        std::cerr << "error: --rewind cannot be combined with --rewind-to\n";
+        return 2;
+    }
+    if ((opt.rewindSet || opt.rewindToSet) && opt.replayPath.empty()) {
+        std::cerr << "error: --rewind/--rewind-to require --replay\n";
+        return 2;
+    }
+    if ((!opt.tracePath.empty() || !opt.replayPath.empty()) &&
+        opt.emulateWanted.empty()) {
+        std::cerr << "error: --trace/--replay requires --emulate FUNC\n";
         return 2;
     }
 
