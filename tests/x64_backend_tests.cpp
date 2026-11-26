@@ -235,6 +235,12 @@ int main() {
         auto lifted = [&](std::vector<uint8_t> bytes, Addr pc) {
             DecodedInsn d = dec(be, bytes, pc);
             LiftedInsn l = be.liftDecoded(d);
+            if (hasUnsupportedMarker(l)) {
+                std::fprintf(stderr, "  unsupported marker at 0x%llx bytes:",
+                             static_cast<unsigned long long>(pc));
+                for (uint8_t b : bytes) std::fprintf(stderr, " %02x", b);
+                std::fprintf(stderr, "\n");
+            }
             CHECK(!hasUnsupportedMarker(l));
             return l;
         };
@@ -347,14 +353,111 @@ int main() {
         // movsd string op (A5) vs SSE movsd (F2 0F 10) — both covered.
         lifted({0xA5}, 0x10110);
         lifted({0xF2, 0x0F, 0x10, 0xC1}, 0x10111);
+
+        // ---- SSE/AVX scalar FP (round 2) --------------------------
+        lifted({0xF3, 0x0F, 0x58, 0xC1}, 0x10200); // addss xmm0,xmm1
+        lifted({0xF2, 0x0F, 0x58, 0xC1}, 0x10204); // addsd xmm0,xmm1
+        lifted({0xF3, 0x0F, 0x5D, 0xC1}, 0x10208); // minss xmm0,xmm1
+        lifted({0xF2, 0x0F, 0x5F, 0xC1}, 0x1020C); // maxsd xmm0,xmm1
+        lifted({0xF3, 0x0F, 0x51, 0xC1}, 0x10210); // sqrtss xmm0,xmm1
+        lifted({0xC5, 0xFA, 0x58, 0xC2}, 0x10214); // vaddss xmm0,xmm0,xmm2
+        lifted({0xC5, 0xFB, 0x58, 0xC2}, 0x10218); // vaddsd xmm0,xmm0,xmm2
+        lifted({0xC5, 0xF8, 0x10, 0xC1}, 0x1021C); // vmovups xmm0,xmm1
+        // FP compares write ZF/PF/CF (and OF/SF for comiss*).
+        {
+            LiftedInsn l = lifted({0x0F, 0x2E, 0xC1}, 0x10220); // ucomiss
+            CHECK(!hasUnsupportedMarker(l));
+            CHECK(countAssigns(l, 0x601) >= 1);  // ZF
+            CHECK(countAssigns(l, 0x600) >= 1);  // CF
+            CHECK(countAssigns(l, 0x604) >= 1);  // PF
+        }
+        {
+            LiftedInsn l = lifted({0x66, 0x0F, 0x2F, 0xC1}, 0x10224); // comisd
+            CHECK(!hasUnsupportedMarker(l));
+            CHECK(countAssigns(l, 0x603) >= 1);  // OF cleared
+            CHECK(countAssigns(l, 0x602) >= 1);  // SF cleared
+        }
+        // int <-> FP conversions.
+        lifted({0xF3, 0x0F, 0x2A, 0xC1}, 0x10230);       // cvtsi2ss xmm0,ecx
+        lifted({0xF3, 0x0F, 0x2D, 0xC1}, 0x10234);       // cvtss2si eax,xmm1
+        lifted({0xF2, 0x48, 0x0F, 0x2C, 0xC1}, 0x10238); // cvttsd2si rax,xmm1
+        // packed integer ALU (incl. SSE4.1 q forms).
+        lifted({0x66, 0x0F, 0xFC, 0xC1}, 0x10240);       // paddb xmm0,xmm1
+        lifted({0x66, 0x0F, 0xFB, 0xC1}, 0x10244);       // psubq xmm0,xmm1
+        lifted({0x66, 0x0F, 0x74, 0xC1}, 0x10248);       // pcmpeqb
+        lifted({0x66, 0x0F, 0x38, 0x29, 0xC1}, 0x1024C); // pcmpeqq
+        lifted({0x66, 0x0F, 0x65, 0xC1}, 0x10250);       // pcmpgtw
+        lifted({0x66, 0x0F, 0x38, 0x37, 0xC1}, 0x10254); // pcmpgtq
+        lifted({0xC5, 0xF1, 0xFC, 0xC2}, 0x10258);       // vpaddb xmm0,xmm1,xmm2
+        lifted({0xC5, 0xF1, 0x76, 0xC2}, 0x1025C);       // vpcmpeqd
+        // packed shifts (imm + register count, byte shifts).
+        lifted({0x66, 0x0F, 0x71, 0xF0, 0x05}, 0x10260); // psllw xmm0,5
+        lifted({0x66, 0x0F, 0xE1, 0xC1}, 0x10266);       // psraw xmm0,xmm1
+        lifted({0x66, 0x0F, 0x73, 0xD8, 0x04}, 0x1026A); // psrldq xmm0,4
+        lifted({0xC5, 0xE9, 0x71, 0xD0, 0x05}, 0x1026F); // vpsrlw xmm2,xmm0,5
+        // unpack + shuffle.
+        lifted({0x66, 0x0F, 0x60, 0xC1}, 0x10274);       // punpcklbw
+        lifted({0x66, 0x0F, 0x6D, 0xC1}, 0x10278);       // punpckhqdq
+        lifted({0x66, 0x0F, 0x70, 0xC1, 0x1B}, 0x1027C); // pshufd
+        lifted({0xC5, 0xF9, 0x70, 0xC1, 0x1B}, 0x10281); // vpshufd
+        lifted({0x0F, 0xC6, 0xC1, 0x1B}, 0x10286);       // shufps
+        lifted({0x66, 0x0F, 0xC6, 0xC1, 0x01}, 0x1028A); // shufpd
+        lifted({0x0F, 0x12, 0xC1}, 0x1028F);             // movhlps
+        lifted({0x0F, 0x16, 0xC1}, 0x10292);             // movlhps
+        // extract / insert.
+        lifted({0x66, 0x0F, 0x3A, 0x17, 0xC1, 0x02}, 0x10295); // extractps
+        lifted({0x66, 0x0F, 0x3A, 0x16, 0xC1, 0x01}, 0x1029B); // pextrd
+        lifted({0x66, 0x48, 0x0F, 0x3A, 0x16, 0xC1, 0x01},
+               0x102A1);                                        // pextrq rax
+        lifted({0x66, 0x0F, 0x3A, 0x21, 0xC1, 0x10}, 0x102A7); // insertps
+        lifted({0x66, 0x0F, 0x3A, 0x22, 0xC1, 0x02}, 0x102AD); // pinsrd
+        lifted({0x66, 0x48, 0x0F, 0x3A, 0x22, 0xC1, 0x01},
+               0x102B3);                                        // pinsrq
+        lifted({0x66, 0x0F, 0xC4, 0xC0, 0x03}, 0x102B8); // pinsrw xmm0,eax,3
+        lifted({0x66, 0x0F, 0xC5, 0xC8, 0x02}, 0x102BD); // pextrw ecx,xmm0,2
+        // pmovmskb.
+        lifted({0x66, 0x0F, 0xD7, 0xC1}, 0x102B9);       // pmovmskb eax,xmm1
+        // packed FP arithmetic + bitwise logic.
+        lifted({0x0F, 0x58, 0xC1}, 0x102BD);             // addps
+        lifted({0x66, 0x0F, 0x58, 0xC1}, 0x102C0);       // addpd
+        lifted({0x0F, 0x54, 0xC1}, 0x102C3);             // andps
+        lifted({0x0F, 0x57, 0xC1}, 0x102C6);             // xorps
+        lifted({0xC5, 0xF0, 0x58, 0xC2}, 0x102C9);       // vaddps xmm0,xmm1,xmm2
+        // integer gaps: movbe / crc32 / rdpid / xgetbv / cmpxchg16b /
+        // movnti.
+        lifted({0x0F, 0x38, 0xF0, 0x03}, 0x102CD);       // movbe eax,[rbx]
+        lifted({0x0F, 0x38, 0xF1, 0x03}, 0x102D1);       // movbe [rbx],eax
+        lifted({0xF2, 0x0F, 0x38, 0xF0, 0xC1}, 0x102D5); // crc32 eax,cl
+        lifted({0xF2, 0x0F, 0x38, 0xF1, 0xC1}, 0x102DA); // crc32 eax,ecx
+        lifted({0xF2, 0x48, 0x0F, 0x38, 0xF1, 0xC1},
+               0x102DF);                                 // crc32 rax,rcx
+        lifted({0xF3, 0x0F, 0xC7, 0xF8}, 0x102E5);       // rdpid rax
+        lifted({0x0F, 0x01, 0xD0}, 0x102E9);             // xgetbv
+        lifted({0x48, 0x0F, 0xC7, 0x0B}, 0x102EC);       // cmpxchg16b [rbx]
+        lifted({0x0F, 0xC3, 0x03}, 0x102F0);             // movnti [rbx],eax
+        // cpuid -> opaque clobbers of eax..edx (no marker).
+        {
+            LiftedInsn l = lifted({0x0F, 0xA2}, 0x102F4);
+            CHECK(!hasUnsupportedMarker(l));
+            CHECK(countAssigns(l, 1) >= 1);  // rax
+            CHECK(countAssigns(l, 4) >= 1);  // rbx
+            CHECK(countAssigns(l, 2) >= 1);  // rcx
+            CHECK(countAssigns(l, 3) >= 1);  // rdx
+        }
+        // hint/fence insns are nops (no marker).
+        lifted({0x0F, 0xAE, 0xE8}, 0x102F8);             // lfence
+        lifted({0xC5, 0xF8, 0x77}, 0x102FB);             // vzeroupper
+        lifted({0x0F, 0x0D, 0x00}, 0x102FE);             // prefetch [rax]
     }
 
     // ---- unsupported / invalid ---------------------------------------
     {
-        // cpuid (0F A2) -> opaque marker + Fall (still unmodeled).
+        // cpuid (0F A2) -> opaque clobber assigns for eax..edx (covered
+        // in the expanded-coverage block below); it must NOT produce
+        // the unsupported marker anymore.
         DecodedInsn d = dec(be, {0x0F, 0xA2}, 0xD000);
         LiftedInsn l = be.liftDecoded(d);
-        CHECK(hasUnsupportedMarker(l));
+        CHECK(!hasUnsupportedMarker(l));
         CHECK(l.term.kind == TermKind::Fall);
         // rdtsc (0F 31) -> opaque marker.
         DecodedInsn rd = dec(be, {0x0F, 0x31}, 0xD001);

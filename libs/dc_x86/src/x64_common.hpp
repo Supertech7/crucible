@@ -33,6 +33,7 @@ constexpr uint32_t kRsp = 5;
 constexpr uint32_t kRbp = 6;
 constexpr uint32_t kRsi = 7;
 constexpr uint32_t kRdi = 8;
+constexpr uint32_t kRbx = 4;
 
 // Decode `bytes` at `pc` into IR via the lifter in x64_lift.cpp. On any
 // decode failure or unsupported encoding the result is an opaque
