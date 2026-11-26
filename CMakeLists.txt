@@ -30,6 +30,7 @@ add_library(dc
     src/passes/frame.cpp
     src/passes/switch.cpp
     src/passes/type_inference.cpp
+    src/passes/rust_types.cpp
     src/passes/ssa_versions.cpp
     src/passes/emit_prep.cpp
     src/passes/cse.cpp
@@ -59,6 +60,7 @@ add_library(dc
     src/rust.cpp
     src/retypes.cpp
     src/sig.cpp
+    src/gdbrsp.cpp
 )
 target_include_directories(dc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
@@ -1353,3 +1355,19 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_interp_debug_tests>")
 endif()
 add_test(NAME dc_interp_debug_tests COMMAND dc_interp_debug_tests)
+
+# GDB RSP server tests (Phase 5): $...#csum framing, ACK/NAK, RLE and
+# `}` unescape, command subset (handshake/regs/mem/breakpoints/
+# watchpoints/continue/kill/detach), and the in-memory GdbPipe
+# transport over a synthetic ELF32 built in-test. Self-contained block
+# appended at EOF to minimize merge friction.
+add_executable(dc_gdbrsp_tests tests/gdbrsp_tests.cpp)
+target_link_libraries(dc_gdbrsp_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_gdbrsp_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_gdbrsp_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_gdbrsp_tests>")
+endif()
+add_test(NAME dc_gdbrsp_tests COMMAND dc_gdbrsp_tests)

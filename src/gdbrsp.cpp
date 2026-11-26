@@ -1,0 +1,687 @@
+// GDB Remote Serial Protocol (RSP) server — see include/dc/gdbrsp.hpp
+// for the protocol scope, register-width assumptions, and documented
+// limitations. Single-threaded, all-stop mode over an abstract
+// GdbTransport byte stream.
+//
+// Packet framing recap (implemented in readPacket/sendPacket):
+//   host->stub : $<payload>#<2 hex csum>   stub->host : same, plus
+//   '+'/'-' ack/nak flow control in both directions, bare '?' (status
+//   request), '!' (extended mode -> OK), Ctrl-C 0x03 (interrupt ->
+//   stop reply). Payloads may use `*c n` run-length encoding and `}`
+//   (0x7d) escapes — both are decoded after checksum verification.
+//   Our replies are always sent uncompressed; generated payloads never
+//   contain '$', '#', '}', or '*'.
+
+#include "dc/gdbrsp.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+
+namespace dc {
+namespace {
+
+// ---- small helpers ---------------------------------------------------------
+
+bool isHex(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+           (c >= 'A' && c <= 'F');
+}
+int hexVal(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+std::string hexLower(uint64_t v) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%llx",
+                  static_cast<unsigned long long>(v));
+    return buf;
+}
+// Parses a hex number starting at pos; advances `end` past it.
+bool parseHex(const std::string& s, size_t pos, size_t& end,
+              uint64_t& out, size_t maxDigits = 16) {
+    size_t i = pos;
+    uint64_t v = 0;
+    size_t n = 0;
+    while (i < s.size() && n < maxDigits && isHex(s[i])) {
+        v = (v << 4) | static_cast<uint64_t>(hexVal(s[i]));
+        ++i;
+        ++n;
+    }
+    if (n == 0) return false;
+    out = v;
+    end = i;
+    return true;
+}
+// "addr,len" with addr/len in hex, both fields required, nothing after.
+bool parseAddrLen(const std::string& s, Addr& addr, uint64_t& len) {
+    size_t end = 0;
+    if (!parseHex(s, 0, end, addr)) return false;
+    if (end >= s.size() || s[end] != ',') return false;
+    size_t end2 = end + 1;
+    if (!parseHex(s, end + 1, end2, len)) return false;
+    return end2 == s.size();
+}
+
+// ---- in-memory pipe transport ----------------------------------------------
+
+struct PipeState {
+    std::mutex mu;
+    std::condition_variable cv[2];
+    std::deque<uint8_t> buf[2];
+    bool closed[2] = {false, false};
+};
+
+class PipeEnd : public GdbTransport {
+public:
+    PipeEnd(std::shared_ptr<PipeState> st, int idx)
+        : st_(std::move(st)), idx_(idx) {}
+    bool read(uint8_t* buf, size_t n) override {
+        std::unique_lock<std::mutex> lk(st_->mu);
+        auto& q = st_->buf[idx_];
+        // buf[idx_] is fed by the peer end (1-idx_); EOF is signaled by
+        // the peer's closed flag.
+        st_->cv[idx_].wait(lk, [&] {
+            return !q.empty() || st_->closed[1 - idx_];
+        });
+        size_t got = 0;
+        while (got < n && !q.empty()) {
+            buf[got++] = q.front();
+            q.pop_front();
+        }
+        if (got < n) return false;  // peer closed mid-read
+        return true;
+    }
+    bool write(const uint8_t* buf, size_t n) override {
+        {
+            std::lock_guard<std::mutex> lk(st_->mu);
+            if (st_->closed[1 - idx_]) return false;
+            auto& q = st_->buf[1 - idx_];
+            q.insert(q.end(), buf, buf + n);
+        }
+        st_->cv[1 - idx_].notify_all();
+        return true;
+    }
+    ~PipeEnd() override {
+        {
+            std::lock_guard<std::mutex> lk(st_->mu);
+            st_->closed[idx_] = true;
+        }
+        st_->cv[1 - idx_].notify_all();
+    }
+private:
+    std::shared_ptr<PipeState> st_;
+    int idx_;
+};
+
+}  // namespace
+
+GdbPipe GdbPipe::create() {
+    auto st = std::make_shared<PipeState>();
+    return GdbPipe{std::make_unique<PipeEnd>(st, 0),
+                   std::make_unique<PipeEnd>(st, 1)};
+}
+
+// ---------------------------------------------------------------------------
+// GdbRspServer
+// ---------------------------------------------------------------------------
+
+GdbRspServer::GdbRspServer(GdbTransport& io, Emulator& emu)
+    : io_(io), emu_(emu) {}
+
+void GdbRspServer::reset(Addr entry, const std::vector<uint32_t>& args) {
+    emu_.reset(entry, args);
+    started_ = true;
+    lastStop_ = GdbStopReason::Entry;
+    haveWatchHit_ = false;
+    killed_ = false;
+    detached_ = false;
+    // Breakpoints and watchpoint specs intentionally survive reset —
+    // they are host configuration, not machine state.
+}
+
+bool GdbRspServer::hasBreakpoint(Addr addr) const {
+    return std::find(breakpoints_.begin(), breakpoints_.end(), addr) !=
+           breakpoints_.end();
+}
+
+bool GdbRspServer::bpHit(Addr pc) const { return hasBreakpoint(pc); }
+
+void GdbRspServer::syncWatchpoints() {
+    // Emulator has no per-watchpoint removal, so any change rebuilds
+    // the whole set. Watch hits already recorded stay in the FIFO —
+    // runTarget() clears it before each run anyway.
+    emu_.clearWatchpoints();
+    for (const auto& w : watchSpecs_)
+        emu_.addWatchpoint(w.addr, w.size, w.kind);
+}
+
+// ---------------------------------------------------------------------------
+// Framing
+// ---------------------------------------------------------------------------
+
+uint8_t GdbRspServer::payloadChecksum(const std::string& raw) {
+    uint32_t sum = 0;
+    for (const unsigned char c : raw) sum += c;
+    return static_cast<uint8_t>(sum & 0xff);
+}
+
+std::string GdbRspServer::decodePayload(const std::string& raw) {
+    // Single pass: `}` escapes and `*` RLE markers are recognized only
+    // in unescaped position, so an escaped '}' or '*' can't be
+    // misinterpreted. RLE expands `*c n` to c repeated n+1 times.
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size();) {
+        const char c = raw[i];
+        if (c == '}' && i + 1 < raw.size()) {
+            out += static_cast<char>(raw[i + 1] ^ 0x20);
+            i += 2;
+        } else if (c == '*' && i + 2 < raw.size()) {
+            const char ch = raw[i + 1];
+            const unsigned count = static_cast<unsigned char>(raw[i + 2]);
+            out.append(count + 1, ch);
+            i += 3;
+        } else {
+            out += c;
+            ++i;
+        }
+    }
+    return out;
+}
+
+void GdbRspServer::sendPacket(const std::string& payload) {
+    // Replies are plain (no RLE): all binary fields are hex-encoded and
+    // payloads never contain '$', '#', '}', or '*'.
+    char sumBuf[3];
+    const uint8_t sum = payloadChecksum(payload);
+    sumBuf[0] = "0123456789abcdef"[sum >> 4];
+    sumBuf[1] = "0123456789abcdef"[sum & 15];
+    sumBuf[2] = '\0';
+
+    std::string frame;
+    frame.reserve(payload.size() + 5);
+    frame += '$';
+    frame += payload;
+    frame += '#';
+    frame += sumBuf;
+    lastTx_ = payload;
+    io_.write(reinterpret_cast<const uint8_t*>(frame.data()), frame.size());
+}
+
+// Reads until one complete, checksum-valid packet arrives. ACKs for
+// our packets ('+'), NAKs ('-' -> resend lastTx_), bare '?'/'!'/Ctrl-C
+// escapes, and noise bytes are all handled inline; only the decoded
+// payload is returned. Returns false on transport EOF/fatal error.
+bool GdbRspServer::readPacket(std::string& payload) {
+    uint8_t b = 0;
+    for (;;) {
+        // ---- wait for a packet start (or an escape) ----
+        bool gotDollar = false;
+        for (;;) {
+            if (!io_.read(&b, 1)) return false;
+            switch (b) {
+                case '+':
+                    continue;  // ACK for a packet we sent
+                case '-':
+                    if (!lastTx_.empty()) sendPacket(lastTx_);
+                    continue;
+                case '?':
+                    sendPacket(stopReply());
+                    continue;
+                case '!':
+                    sendPacket("OK");  // extended mode
+                    continue;
+                case 0x03:
+                    sendPacket(stopReply());  // Ctrl-C interrupt
+                    continue;
+                case '$':
+                    gotDollar = true;
+                    break;
+                default:
+                    continue;  // stray noise byte
+            }
+            if (gotDollar) break;
+        }
+
+        // ---- collect packet body until '#' ----
+        std::string raw;
+        raw.reserve(64);
+        bool terminated = false;
+        while (io_.read(&b, 1)) {
+            if (b == '#') {
+                terminated = true;
+                break;
+            }
+            if (b == '$') {
+                // Peer restarted mid-packet; drop what we have.
+                raw.clear();
+                continue;
+            }
+            if (raw.size() > (1u << 20)) return false;  // runaway packet
+            raw += static_cast<char>(b);
+        }
+        if (!terminated) return false;
+
+        uint8_t c0 = 0, c1 = 0;
+        if (!io_.read(&c0, 1) || !io_.read(&c1, 1)) return false;
+        const int hi = hexVal(static_cast<char>(c0));
+        const int lo = hexVal(static_cast<char>(c1));
+        if (hi < 0 || lo < 0 ||
+            ((hi << 4) | lo) != payloadChecksum(raw)) {
+            // Bad checksum (or non-hex digits): NAK and wait for the
+            // peer's retransmission.
+            const char nak = '-';
+            io_.write(reinterpret_cast<const uint8_t*>(&nak), 1);
+            continue;
+        }
+
+        // Valid packet: ACK unless the peer negotiated no-ack mode.
+        if (!noAckMode_) {
+            const char ack = '+';
+            io_.write(reinterpret_cast<const uint8_t*>(&ack), 1);
+        }
+        payload = decodePayload(raw);
+        return true;
+    }
+}
+
+int GdbRspServer::serve(Addr entry, const std::vector<uint32_t>& args) {
+    reset(entry, args);
+    std::string payload;
+    for (;;) {
+        if (!readPacket(payload)) return 1;  // EOF / transport error
+        const std::string reply = dispatch(payload);
+        sendPacket(reply);
+        if (killed_ || detached_) return 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stop replies
+// ---------------------------------------------------------------------------
+
+std::string GdbRspServer::stopReply() const {
+    switch (lastStop_) {
+        case GdbStopReason::Exit:
+            return "W00";  // clean exit (pc reached kEmuHalt)
+        case GdbStopReason::Fault:
+            return "T0bthread:1;";  // SIGSEGV
+        case GdbStopReason::Watchpoint:
+            if (haveWatchHit_) {
+                // Non-standard but informative fields; gdb ignores
+                // unknown T-reply keys.
+                return "T05watch:" + hexLower(lastWatchHit_.watchAddr) +
+                       ":" + hexLower(lastWatchHit_.size) +
+                       ";thread:1;";
+            }
+            return "T05thread:1;";
+        case GdbStopReason::None:
+        case GdbStopReason::Entry:
+        case GdbStopReason::Step:
+        case GdbStopReason::Continue:
+        case GdbStopReason::Breakpoint:
+        case GdbStopReason::Syscall:
+        case GdbStopReason::Budget:
+        default:
+            return "T05thread:1;";  // SIGTRAP
+    }
+}
+
+// Runs the target until a stop condition. `singleStep` executes exactly
+// one instruction (or one stepOver when stepOverMode_ is set); the
+// continue path loops until breakpoint/watchpoint/halt/fault/budget.
+// Returns the stop reply payload.
+std::string GdbRspServer::runTarget(bool singleStep) {
+    if (!started_) {
+        // dispatch()-only use without reset(): start at pc 0 is almost
+        // certainly a fault — report it rather than looping forever.
+        lastStop_ = GdbStopReason::Fault;
+        return stopReply();
+    }
+    if (exited()) {
+        // Already at kEmuHalt: further run commands report exit again.
+        lastStop_ = GdbStopReason::Exit;
+        return stopReply();
+    }
+
+    // Breakpoint-at-resume-pc handling: the target is already "stopped"
+    // on that pc, so skip the bp check once (gdb's step-over-bp).
+    const Addr resumePc = emu_.pc();
+    bool firstIter = true;
+
+    emu_.clearWatchHits();
+    haveWatchHit_ = false;
+
+    for (;;) {
+        if (!(firstIter && emu_.pc() == resumePc) && bpHit(emu_.pc())) {
+            lastStop_ = GdbStopReason::Breakpoint;
+            return stopReply();
+        }
+        firstIter = false;
+
+        const int rc =
+            singleStep
+                ? (stepOverMode_ ? emu_.stepOver() : emu_.step())
+                : emu_.step();
+
+        if (!emu_.watchHits().empty()) {
+            lastWatchHit_ = emu_.watchHits().back();
+            haveWatchHit_ = true;
+            lastStop_ = GdbStopReason::Watchpoint;
+            return stopReply();
+        }
+        if (rc == 0) {
+            if (singleStep) {
+                lastStop_ = GdbStopReason::Step;
+                return stopReply();
+            }
+            continue;
+        }
+        if (rc == 1) {
+            lastStop_ = GdbStopReason::Exit;
+        } else if (rc == -1) {
+            lastStop_ = GdbStopReason::Fault;
+        } else if (rc == -3) {
+            lastStop_ = GdbStopReason::Syscall;
+        } else {  // -2 budget, or any unexpected code
+            lastStop_ = GdbStopReason::Budget;
+        }
+        return stopReply();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command handlers
+// ---------------------------------------------------------------------------
+
+std::string GdbRspServer::cmdStop() { return stopReply(); }
+
+std::string GdbRspServer::cmdRegsRead() {
+    // 33 little-endian 32-bit words: x0..x31 then pc (264 hex chars).
+    std::string out;
+    out.reserve(264);
+    for (uint32_t i = 0; i < 32; ++i) {
+        char buf[9];
+        std::snprintf(buf, sizeof(buf), "%08x", emu_.reg(i));
+        out += buf;
+    }
+    char buf[9];
+    std::snprintf(buf, sizeof(buf), "%08x", static_cast<uint32_t>(emu_.pc()));
+    out += buf;
+    return out;
+}
+
+std::string GdbRspServer::cmdRegsWrite(const std::string& hex) {
+    // Same layout as `g`. The trailing pc word is accepted but ignored —
+    // Emulator has no pc setter (see header notes).
+    if (hex.size() < 264) return "E01";
+    for (uint32_t i = 0; i < 32; ++i) {
+        uint64_t v = 0;
+        size_t end = 0;
+        if (!parseHex(hex, i * 8, end, v, 8) || end != i * 8 + 8)
+            return "E01";
+        emu_.setReg(i, static_cast<uint32_t>(v));
+    }
+    return "OK";
+}
+
+std::string GdbRspServer::cmdRegRead(const std::string& arg) {
+    uint64_t n = 0;
+    size_t end = 0;
+    if (!parseHex(arg, 0, end, n) || end != arg.size()) return "E01";
+    uint32_t v;
+    if (n < 32) {
+        v = emu_.reg(static_cast<uint32_t>(n));
+    } else if (n == 32) {
+        v = static_cast<uint32_t>(emu_.pc());
+    } else {
+        return "E01";
+    }
+    char buf[9];
+    std::snprintf(buf, sizeof(buf), "%08x", v);
+    return buf;
+}
+
+std::string GdbRspServer::cmdRegWrite(const std::string& arg) {
+    // P<regnum>=<hexvalue>
+    const size_t eq = arg.find('=');
+    if (eq == std::string::npos) return "E01";
+    uint64_t n = 0;
+    size_t end = 0;
+    if (!parseHex(arg, 0, end, n) || end != eq) return "E01";
+    if (n == 32) return "E02";  // pc is read-only through this API
+    if (n >= 32) return "E01";
+    uint64_t v = 0;
+    if (!parseHex(arg, eq + 1, end, v) || end != arg.size()) return "E01";
+    emu_.setReg(static_cast<uint32_t>(n), static_cast<uint32_t>(v));
+    return "OK";
+}
+
+std::string GdbRspServer::cmdMemRead(const std::string& arg) {
+    Addr addr = 0;
+    uint64_t len = 0;
+    if (!parseAddrLen(arg, addr, len)) return "E01";
+    // Cap reply size: 2*len hex chars must stay reasonable.
+    if (len == 0 || len > (1u << 20)) return "E01";
+    static const char* k = "0123456789abcdef";
+    std::string out;
+    out.reserve(len * 2);
+    for (uint64_t off = 0; off < len;) {
+        const uint32_t n =
+            static_cast<uint32_t>(std::min<uint64_t>(len - off, 8));
+        uint64_t v = 0;
+        if (!emu_.readMem(addr + off, n, v)) return "E01";
+        for (uint32_t i = 0; i < n; ++i) {
+            out += k[(v >> (8 * i + 4)) & 0xf];
+            out += k[(v >> (8 * i)) & 0xf];
+        }
+        off += n;
+    }
+    return out;
+}
+
+std::string GdbRspServer::cmdMemWrite(const std::string& arg) {
+    // M<addr>,<len>:<hexdata>
+    Addr addr = 0;
+    uint64_t len = 0;
+    size_t colon = arg.find(':');
+    if (colon == std::string::npos) return "E01";
+    if (!parseAddrLen(arg.substr(0, colon), addr, len)) return "E01";
+    if (len == 0 || len > (1u << 20)) return "E01";
+    const std::string& hex = arg.substr(colon + 1);
+    if (hex.size() != len * 2) return "E01";
+    for (uint64_t i = 0; i < len; ++i) {
+        const int hi = hexVal(hex[2 * i]);
+        const int lo = hexVal(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) return "E01";
+        if (!emu_.writeMem(addr + i, 1,
+                           static_cast<uint64_t>((hi << 4) | lo)))
+            return "E01";
+    }
+    return "OK";
+}
+
+std::string GdbRspServer::cmdMemWriteBin(const std::string& arg) {
+    // X<addr>,<len>:<binary> — `}` escapes and RLE were already decoded
+    // by the packet layer.
+    Addr addr = 0;
+    uint64_t len = 0;
+    size_t colon = arg.find(':');
+    if (colon == std::string::npos) return "E01";
+    if (!parseAddrLen(arg.substr(0, colon), addr, len)) return "E01";
+    if (len == 0 || len > (1u << 20)) return "E01";
+    const std::string data = arg.substr(colon + 1);
+    if (data.size() != len) return "E01";
+    for (uint64_t i = 0; i < len; ++i) {
+        if (!emu_.writeMem(addr + i, 1,
+                           static_cast<uint64_t>(
+                               static_cast<uint8_t>(data[i]))))
+            return "E01";
+    }
+    return "OK";
+}
+
+std::string GdbRspServer::cmdContinue(const std::string& arg, bool step) {
+    // c / s with optional trailing hex address. Address-qualified
+    // resume is unsupported (no pc setter) -> E02.
+    if (!arg.empty()) {
+        uint64_t ignored = 0;
+        size_t end = 0;
+        if (!parseHex(arg, 0, end, ignored) || end != arg.size())
+            return "E01";
+        return "E02";
+    }
+    return runTarget(step);
+}
+
+std::string GdbRspServer::cmdVCont(const std::string& arg) {
+    if (arg == "vCont?") return "vCont;c;s";
+    if (arg == "vMustReplyEmpty") return "";
+    if (arg.rfind("vCont;", 0) != 0) return "E01";
+    // Actions are ';'-separated: c, C<sig>, s, S<sig>. Single-threaded
+    // stub: only the first action is meaningful; extras are ignored.
+    const std::string rest = arg.substr(6);
+    const size_t semi = rest.find(';');
+    const std::string action = rest.substr(0, semi);
+    char op = action.empty() ? '\0' : action[0];
+    const std::string tail = action.size() > 1 ? action.substr(1) : "";
+
+    // Validate the optional argument: `c:addr`/`s:addr` are address-
+    // qualified resumes (unsupported -> E02); `C<sig>`/`S<sig>` carry a
+    // signal number we accept and ignore; bare `c`/`s` take nothing.
+    if (op == 'c' || op == 'C' || op == 's' || op == 'S') {
+        if (!tail.empty()) {
+            if (tail[0] == ':') return "E02";  // addr-qualified resume
+            if ((op == 'c' || op == 's') && !tail.empty()) return "E01";
+            uint64_t sig = 0;
+            size_t end = 0;
+            if ((op == 'C' || op == 'S') &&
+                (!parseHex(tail, 0, end, sig) || end != tail.size()))
+                return "E01";
+        }
+        return runTarget(op == 's' || op == 'S');
+    }
+    return "E01";
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+std::string GdbRspServer::dispatch(const std::string& p) {
+    if (p.empty()) return "";  // empty packet -> empty reply
+    const char c = p[0];
+    const std::string arg = p.size() > 1 ? p.substr(1) : "";
+
+    switch (c) {
+        case '?': return cmdStop();
+        case 'g': return arg.empty() ? cmdRegsRead() : "E01";
+        case 'G': return cmdRegsWrite(arg);
+        case 'p': return cmdRegRead(arg);
+        case 'P': return cmdRegWrite(arg);
+        case 'm': return cmdMemRead(arg);
+        case 'M': return cmdMemWrite(arg);
+        case 'X': return cmdMemWriteBin(arg);
+        case 'c': return cmdContinue(arg, false);
+        case 's': return cmdContinue(arg, true);
+        case 'k':
+            killed_ = true;
+            return "OK";
+        case 'D':
+            detached_ = true;
+            return "OK";
+        case 'H':  // Hg/Hc thread selection — single-threaded no-op
+            return "OK";
+        case 'T':  // stop-reply packet from host — ignore
+            return "";
+        case 'q':
+        case 'Q': {
+            const std::string q = p;  // keep full payload for matching
+            if (q == "qSupported" || q.rfind("qSupported:", 0) == 0) {
+                return "PacketSize=1024;QStartNoAckMode+;swbreak+;"
+                       "hwbreak+;vContSupported+";
+            }
+            if (q == "QStartNoAckMode") {
+                noAckMode_ = true;
+                return "OK";
+            }
+            if (q == "qAttached") return "1";
+            if (q == "qC") return "QC1";
+            if (q == "qfThreadInfo") return "m1";
+            if (q == "qsThreadInfo") return "l";
+            if (q == "qOffsets") return "Text=0;Data=0;Bss=0";
+            if (q == "qSymbol::") return "OK";
+            if (q.rfind("qXfer:features:read", 0) == 0) return "";
+            return "";  // unknown query -> empty reply (unsupported)
+        }
+        case 'v':
+            if (p.rfind("vCont", 0) == 0 || p == "vMustReplyEmpty")
+                return cmdVCont(p);
+            return "";  // other v* packets -> unsupported
+        case 'Z':
+        case 'z': {
+            // Z<type>,<addr>,<aux>: type 0/1 = breakpoints (aux is the
+            // bp kind — ignored, both map to the pc-match set),
+            // type 2/3/4 = write/read/access watchpoints where aux is
+            // the watched region length in bytes.
+            const char typeCh = p.size() > 1 ? p[1] : '\0';
+            const std::string rest = p.size() > 2 ? p.substr(2) : "";
+            Addr addr = 0;
+            uint64_t aux = 0;
+            const size_t comma = rest.find(',');
+            if (comma == std::string::npos) return "E01";
+            size_t end = 0;
+            if (!parseHex(rest, 0, end, addr) || end != comma) return "E01";
+            size_t end2 = comma + 1;
+            if (!parseHex(rest, comma + 1, end2, aux) ||
+                end2 != rest.size())
+                return "E01";
+            const bool isSet = (c == 'Z');
+            if (typeCh == '0' || typeCh == '1') {
+                if (isSet) {
+                    if (!hasBreakpoint(addr)) breakpoints_.push_back(addr);
+                } else {
+                    auto it = std::find(breakpoints_.begin(),
+                                        breakpoints_.end(), addr);
+                    if (it != breakpoints_.end()) breakpoints_.erase(it);
+                }
+                return "OK";
+            }
+            if (typeCh == '2' || typeCh == '3' || typeCh == '4') {
+                if (aux == 0 || aux > 0x10000) return "E01";
+                WatchKind wk = WatchKind::ReadWrite;
+                if (typeCh == '2') wk = WatchKind::Write;
+                if (typeCh == '3') wk = WatchKind::Read;
+                auto match = [&](const WatchSpec& w) {
+                    return w.addr == addr &&
+                           w.size == static_cast<uint32_t>(aux) &&
+                           w.kind == wk;
+                };
+                if (isSet) {
+                    if (std::none_of(watchSpecs_.begin(), watchSpecs_.end(),
+                                     match))
+                        watchSpecs_.push_back(
+                            WatchSpec{addr, static_cast<uint32_t>(aux), wk});
+                } else {
+                    auto it = std::find_if(
+                        watchSpecs_.begin(), watchSpecs_.end(), match);
+                    if (it != watchSpecs_.end()) watchSpecs_.erase(it);
+                }
+                syncWatchpoints();
+                return "OK";
+            }
+            return "E01";  // unsupported bp type
+        }
+        default:
+            return "";  // unknown command -> empty reply (unsupported)
+    }
+}
+
+}  // namespace dc

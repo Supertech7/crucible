@@ -1,0 +1,547 @@
+// GDB RSP server tests (BUILD_PLAN Phase 5): packet framing
+// ($...#csum, ACK/NAK, escapes, RLE, `}` unescape), the command subset
+// (handshake, regs, memory, breakpoints/watchpoints, continue/step,
+// kill/detach), and the in-memory GdbPipe transport — all over the
+// synthetic ELF32 fixture pattern from interp_debug_tests.cpp.
+
+#include "dc/gdbrsp.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+int failures = 0;
+
+#define CHECK(cond)                                                        \
+    do {                                                                   \
+        if (!(cond)) {                                                     \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__,   \
+                         #cond);                                           \
+            ++failures;                                                    \
+        }                                                                  \
+    } while (0)
+
+// ---- synthetic ELF32 fixture (same layout as interp_debug_tests) ---------
+
+void put16(std::vector<uint8_t>& b, size_t off, uint16_t v) {
+    b[off] = static_cast<uint8_t>(v);
+    b[off + 1] = static_cast<uint8_t>(v >> 8);
+}
+void put32(std::vector<uint8_t>& b, size_t off, uint32_t v) {
+    for (int i = 0; i < 4; ++i) b[off + i] = static_cast<uint8_t>(v >> (8 * i));
+}
+
+uint32_t I(uint32_t imm, uint32_t rs1, uint32_t f3, uint32_t rd, uint32_t op) {
+    return ((imm & 0xfffu) << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op;
+}
+uint32_t U(uint32_t imm20, uint32_t rd, uint32_t op) {
+    return (imm20 << 12) | (rd << 7) | op;
+}
+uint32_t S(uint32_t imm, uint32_t rs2, uint32_t rs1, uint32_t f3) {
+    return (((imm >> 5) & 0x7f) << 25) | (rs2 << 20) | (rs1 << 15) |
+           (f3 << 12) | ((imm & 31) << 7) | 0x23;
+}
+uint32_t J(int32_t imm, uint32_t rd) {
+    const uint32_t u = static_cast<uint32_t>(imm) & 0x1fffff;
+    return (((u >> 20) & 1) << 31) | (((u >> 1) & 0x3ff) << 21) |
+           (((u >> 11) & 1) << 20) | (((u >> 12) & 0xff) << 12) |
+           (rd << 7) | 0x6f;
+}
+constexpr uint32_t ADDI = 0x13, LUI = 0x37, JALR = 0x67, LW = 0x03;
+
+void putInsn(std::vector<uint8_t>& text, uint32_t w) {
+    for (int i = 0; i < 4; ++i)
+        text.push_back(static_cast<uint8_t>(w >> (8 * i)));
+}
+
+std::vector<uint8_t> makeElf(const std::vector<uint8_t>& text,
+                             const std::vector<uint8_t>& data) {
+    const uint32_t textOff = 52;
+    const uint32_t dataOff = textOff + static_cast<uint32_t>(text.size());
+    const char shstr[] = "\0.text\0.data\0.shstrtab\0";
+    const uint32_t strOff = dataOff + static_cast<uint32_t>(data.size());
+    const uint32_t shoff = strOff + sizeof(shstr) - 1;
+    const uint32_t total = shoff + 4 * 40;
+
+    std::vector<uint8_t> f(total, 0);
+    f[0] = 0x7f; f[1] = 'E'; f[2] = 'L'; f[3] = 'F';
+    f[4] = 1; f[5] = 1; f[6] = 1;
+    put16(f, 16, 2);      // ET_EXEC
+    put16(f, 18, 243);    // EM_RISCV
+    put32(f, 20, 1);
+    put32(f, 24, 0x1000); // e_entry
+    put32(f, 32, shoff);
+    put16(f, 40, 52);
+    put16(f, 46, 40);
+    put16(f, 48, 4);
+    put16(f, 50, 3);
+    std::memcpy(f.data() + textOff, text.data(), text.size());
+    std::memcpy(f.data() + dataOff, data.data(), data.size());
+    std::memcpy(f.data() + strOff, shstr, sizeof(shstr) - 1);
+    const auto sh = [&](int i, uint32_t name, uint32_t type, uint32_t flags,
+                        uint32_t addr, uint32_t off, uint32_t size) {
+        const size_t p = shoff + i * 40;
+        put32(f, p + 0, name);
+        put32(f, p + 4, type);
+        put32(f, p + 8, flags);
+        put32(f, p + 12, addr);
+        put32(f, p + 16, off);
+        put32(f, p + 20, size);
+    };
+    sh(1, 1, 1, 0x6, 0x1000, textOff, static_cast<uint32_t>(text.size()));
+    sh(2, 7, 1, 0x3, 0x2000, dataOff, static_cast<uint32_t>(data.size()));
+    sh(3, 13, 3, 0, 0, strOff, sizeof(shstr) - 1);
+    return f;
+}
+
+// Program A (entry 0x1000): store/load through .data, then ret.
+//   0x1000: addi a0, x0, 42
+//   0x1004: lui  a1, 0x2          ; a1 = 0x2000
+//   0x1008: sw   a0, 0(a1)
+//   0x100c: lw   a2, 0(a1)
+//   0x1010: jalr x0, 0(ra)        ; ret -> ra = halt
+std::vector<uint8_t> textA() {
+    std::vector<uint8_t> t;
+    putInsn(t, I(42, 0, 0, 10, ADDI));
+    putInsn(t, U(0x2, 11, LUI));
+    putInsn(t, S(0, 10, 11, 2));
+    putInsn(t, I(0, 11, 2, 12, LW));
+    putInsn(t, I(0, 1, 0, 0, JALR));
+    return t;
+}
+
+// Program B (entry 0x1000): jal to callee at 0x1010 which returns.
+//   0x1000: jal ra, +0x10   (ra = 0x1004)
+//   0x1004: addi a0, x0, 1
+//   0x1008: jalr x0, 0(ra)
+//   0x100c: (pad)
+//   0x1010: addi a0, x0, 7
+//   0x1014: jalr x0, 0(ra)
+std::vector<uint8_t> textB() {
+    std::vector<uint8_t> t;
+    putInsn(t, J(0x10, 1));
+    putInsn(t, I(1, 0, 0, 10, ADDI));
+    putInsn(t, I(0, 1, 0, 0, JALR));
+    putInsn(t, I(0, 0, 0, 0, ADDI));
+    putInsn(t, I(7, 0, 0, 10, ADDI));
+    putInsn(t, I(0, 1, 0, 0, JALR));
+    return t;
+}
+
+std::vector<uint8_t> data16(uint32_t seed) {
+    std::vector<uint8_t> d(16);
+    for (int i = 0; i < 16; ++i) d[i] = static_cast<uint8_t>(seed + i);
+    return d;
+}
+
+bool loadEmu(const std::vector<uint8_t>& elfBytes, dc::Emulator& emuOut,
+             const char* tag) {
+    const char* path = "gdbrsp_fixture.elf";
+    FILE* fp = std::fopen(path, "wb");
+    if (!fp) return false;
+    const bool wrote =
+        std::fwrite(elfBytes.data(), 1, elfBytes.size(), fp) == elfBytes.size();
+    std::fclose(fp);
+    if (!wrote) return false;
+    auto elfR = dc::ElfFile::load(path);
+    std::remove(path);
+    if (!elfR) {
+        std::fprintf(stderr, "ElfFile::load failed (%s): %s\n", tag,
+                     elfR.error.c_str());
+        ++failures;
+        return false;
+    }
+    auto emuR = dc::Emulator::create(*elfR);
+    if (!emuR) {
+        std::fprintf(stderr, "Emulator::create failed (%s): %s\n", tag,
+                     emuR.error.c_str());
+        ++failures;
+        return false;
+    }
+    emuOut = std::move(*emuR);
+    return true;
+}
+
+// ---- RSP framing helpers ----------------------------------------------------
+
+std::string framePacket(const std::string& payload) {
+    uint32_t sum = 0;
+    for (const unsigned char c : payload) sum += c;
+    char buf[3];
+    std::snprintf(buf, sizeof(buf), "%02x", sum & 0xff);
+    return "$" + payload + "#" + buf;
+}
+
+// Reads one framed reply: skips ACK/NAK and noise bytes until '$', then
+// collects until '#' + 2 hex digits (checksum not verified here).
+std::string readReply(dc::GdbTransport& t) {
+    std::string out;
+    uint8_t b = 0;
+    for (;;) {
+        if (!t.read(&b, 1)) return {};
+        if (b == '$') break;
+    }
+    for (;;) {
+        if (!t.read(&b, 1)) return {};
+        if (b == '#') {
+            uint8_t c0 = 0, c1 = 0;
+            if (!t.read(&c0, 1) || !t.read(&c1, 1)) return {};
+            break;
+        }
+        out += static_cast<char>(b);
+    }
+    return out;
+}
+
+void sendRaw(dc::GdbTransport& t, const std::string& s) {
+    t.write(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+}
+
+std::string roundTrip(dc::GdbTransport& t, const std::string& payload) {
+    sendRaw(t, framePacket(payload));
+    return readReply(t);
+}
+
+// dispatch()-level fixture: no transport traffic happens for pure
+// command queries, so reads/writes are never invoked.
+struct NullTransport : dc::GdbTransport {
+    bool read(uint8_t*, size_t) override { return false; }
+    bool write(const uint8_t*, size_t) override { return true; }
+};
+
+// Convenience: emulator + server + null transport for dispatch tests.
+struct Fixture {
+    NullTransport io;
+    dc::Emulator emu;
+    dc::GdbRspServer srv{io, emu};
+    bool ok = false;
+    explicit Fixture(const std::vector<uint8_t>& text, const char* tag) {
+        ok = loadEmu(makeElf(text, data16(0x11)), emu, tag);
+        if (ok) srv.reset(0x1000);
+    }
+};
+
+// ---- tests ------------------------------------------------------------------
+
+void testHandshakeAndThreads() {
+    Fixture f(textA(), "progA-handshake");
+    CHECK(f.ok);
+    CHECK(f.srv.dispatch("?") == "T05thread:1;");
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Entry);
+    CHECK(f.srv.dispatch("qSupported").find("PacketSize=") == 0);
+    CHECK(f.srv.dispatch("QStartNoAckMode") == "OK");
+    CHECK(f.srv.dispatch("qAttached") == "1");
+    CHECK(f.srv.dispatch("qC") == "QC1");
+    CHECK(f.srv.dispatch("qfThreadInfo") == "m1");
+    CHECK(f.srv.dispatch("qsThreadInfo") == "l");
+    CHECK(f.srv.dispatch("Hg0") == "OK");
+    CHECK(f.srv.dispatch("Hc-1") == "OK");
+    CHECK(f.srv.dispatch("qOffsets") == "Text=0;Data=0;Bss=0");
+    CHECK(f.srv.dispatch("qSymbol::") == "OK");
+    CHECK(f.srv.dispatch("qFooBar") == "");       // unknown q -> empty
+    CHECK(f.srv.dispatch("vMustReplyEmpty") == "");
+    CHECK(f.srv.dispatch("vCont?") == "vCont;c;s");
+}
+
+void testRegs() {
+    Fixture f(textA(), "progA-regs");
+    CHECK(f.ok);
+    // `g`: 33 x 8 hex chars = 264. x0 = 0, ra = kEmuHalt, pc = 0x1000.
+    const std::string g = f.srv.dispatch("g");
+    CHECK(g.size() == 264);
+    CHECK(g.substr(0, 8) == "00000000");                    // x0
+    CHECK(g.substr(8, 8) == "7fff0000");                    // x1 = ra = kEmuHalt
+    CHECK(g.substr(8 * 10, 8) == "00000000");               // a0
+    CHECK(g.substr(8 * 32, 8) == "00001000");               // pc = 0x1000
+
+    CHECK(f.srv.dispatch("p1") == "7fff0000");             // ra
+    CHECK(f.srv.dispatch("pA") == "00000000");             // a0
+    CHECK(f.srv.dispatch("p20") == "00001000");            // pc (reg 32)
+    CHECK(f.srv.dispatch("p21") == "E01");                 // out of range
+
+    CHECK(f.srv.dispatch("P1=0000002a") == "OK");
+    CHECK(f.emu.reg(1) == 0x2a);
+    CHECK(f.srv.dispatch("P20=00002000") == "E02");        // pc read-only
+    CHECK(f.emu.pc() == 0x1000);
+
+    // G: write all regs. Build 264-hex payload: x1=0x1234, rest 0,
+    // pc word set to garbage (must be ignored).
+    std::string gh(264, '0');
+    gh.replace(8, 8, "00001234");       // x1
+    gh.replace(256, 8, "deadbeef");     // pc word — ignored
+    CHECK(f.srv.dispatch("G" + gh) == "OK");
+    CHECK(f.emu.reg(1) == 0x1234);
+    CHECK(f.emu.pc() == 0x1000);        // unchanged
+    CHECK(f.srv.dispatch("G1234") == "E01");  // too short
+}
+
+void testMemory() {
+    Fixture f(textA(), "progA-mem");
+    CHECK(f.ok);
+    f.srv.dispatch("M2000,4:aabbccdd");
+    CHECK(f.srv.dispatch("m2000,4") == "aabbccdd");
+    // Unaligned multi-byte read spanning the 8-byte readMem chunks:
+    // bytes 0x2001..0x2004 = bb cc dd 15 (0x15 = data seed at +4).
+    CHECK(f.srv.dispatch("m2001,4") == "bbccdd15");
+    // .data seed at 0x2004.. is 0x15..0x18? data16(0x11): bytes 0x11..0x20.
+    // After M write of 4 bytes at 0x2000, 0x2004 = 0x15.
+    CHECK(f.srv.dispatch("m2004,1") == "15");
+    // X binary write: byte 0x05 must be `}`-escaped on the wire — but
+    // dispatch() takes the DECODED payload, so pass raw 0x05 directly.
+    CHECK(f.srv.dispatch(std::string("X2005,1:") +
+                         std::string(1, static_cast<char>(0x05))) == "OK");
+    CHECK(f.srv.dispatch("m2005,1") == "05");
+    // Errors.
+    CHECK(f.srv.dispatch("m3000,4") == "E01");   // unmapped
+    CHECK(f.srv.dispatch("m2000") == "E01");     // malformed
+    CHECK(f.srv.dispatch("M2000,4:aabb") == "E01");  // short data
+    CHECK(f.srv.dispatch("M3000,1:00") == "E01");    // unmapped write
+}
+
+void testStepAndContinue() {
+    Fixture f(textA(), "progA-run");
+    CHECK(f.ok);
+    // Single steps through the 5-insn program.
+    CHECK(f.srv.dispatch("s") == "T05thread:1;");
+    CHECK(f.emu.pc() == 0x1004);
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Step);
+    CHECK(f.srv.dispatch("s") == "T05thread:1;");
+    CHECK(f.srv.dispatch("s") == "T05thread:1;");
+    CHECK(f.srv.dispatch("s") == "T05thread:1;");
+    CHECK(f.srv.dispatch("s") == "T05thread:1;");  // ret -> kEmuHalt
+    CHECK(f.emu.pc() == dc::kEmuHalt);
+    CHECK(f.srv.dispatch("s") == "W00");           // halt reported
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Exit);
+    CHECK(f.srv.exited());
+}
+
+void testBreakpoints() {
+    Fixture f(textA(), "progA-bp");
+    CHECK(f.ok);
+    CHECK(f.srv.dispatch("Z01008,1") == "OK");   // sw bp kind=hw? ignored
+    CHECK(f.srv.hasBreakpoint(0x1008));
+    CHECK(f.srv.breakpointCount() == 1);
+    // Continue: executes 0x1000, 0x1004 then stops at 0x1008.
+    CHECK(f.srv.dispatch("c") == "T05thread:1;");
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Breakpoint);
+    CHECK(f.emu.pc() == 0x1008);
+    // `?` reports the same stop.
+    CHECK(f.srv.dispatch("?") == "T05thread:1;");
+    // Step over the breakpoint (executes the sw), then continue to exit.
+    CHECK(f.srv.dispatch("s") == "T05thread:1;");
+    CHECK(f.emu.pc() == 0x100c);
+    CHECK(f.srv.dispatch("c") == "W00");
+    CHECK(f.srv.exited());
+    // Remove and re-check.
+    CHECK(f.srv.dispatch("z01008,1") == "OK");
+    CHECK(!f.srv.hasBreakpoint(0x1008));
+}
+
+void testWatchpoints() {
+    Fixture f(textA(), "progA-wp");
+    CHECK(f.ok);
+    // Z2 = write watchpoint, addr 0x2000 len 4.
+    CHECK(f.srv.dispatch("Z22000,4") == "OK");
+    CHECK(f.srv.dispatch("c") == "T05watch:2000:4;thread:1;");
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Watchpoint);
+    const dc::WatchHit* hit = f.srv.lastWatchHit();
+    CHECK(hit != nullptr);
+    CHECK(hit->watchAddr == 0x2000);
+    CHECK(hit->write);
+    CHECK(hit->pc == 0x1008);
+    // Continue past it: lw at 0x100c is a READ — Z2 shouldn't refire,
+    // program exits.
+    CHECK(f.srv.dispatch("c") == "W00");
+    // Read watchpoint Z3 would have fired on the lw.
+    Fixture f2(textA(), "progA-wp2");
+    CHECK(f2.ok);
+    CHECK(f2.srv.dispatch("Z32000,4") == "OK");
+    CHECK(f2.srv.dispatch("c") == "T05watch:2000:4;thread:1;");
+    const dc::WatchHit* hit2 = f2.srv.lastWatchHit();
+    CHECK(hit2 != nullptr && !hit2->write && hit2->pc == 0x100c);
+    CHECK(f2.srv.dispatch("z32000,4") == "OK");
+}
+
+void testStepOverMode() {
+    Fixture f(textB(), "progB-over");
+    CHECK(f.ok);
+    f.srv.setStepOverMode(true);
+    // `s` on the jal at 0x1000 runs the whole call: lands at 0x1004.
+    CHECK(f.srv.dispatch("s") == "T05thread:1;");
+    CHECK(f.emu.pc() == 0x1004);
+    CHECK(f.emu.reg(10) == 7);
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Step);
+    // Without stepOverMode, `s` is a single instruction.
+    Fixture f2(textB(), "progB-step");
+    CHECK(f2.ok);
+    CHECK(f2.srv.dispatch("s") == "T05thread:1;");
+    CHECK(f2.emu.pc() == 0x1010);  // stepped INTO the callee
+}
+
+void testVContAndErrors() {
+    Fixture f(textA(), "progA-vcont");
+    CHECK(f.ok);
+    CHECK(f.srv.dispatch("vCont;c") == "W00");
+    CHECK(f.srv.exited());
+
+    Fixture f2(textA(), "progA-vcont2");
+    CHECK(f2.ok);
+    CHECK(f2.srv.dispatch("vCont;s") == "T05thread:1;");
+    CHECK(f2.emu.pc() == 0x1004);
+    CHECK(f2.srv.dispatch("vCont;c:1000") == "E02");   // addr resume
+    CHECK(f2.srv.dispatch("vCont;C02") == "W00");      // sig ignored
+    CHECK(f2.srv.dispatch("c1000") == "E02");          // c<addr>
+    CHECK(f2.srv.dispatch("sxyz") == "E01");
+    CHECK(f2.srv.dispatch("Z9,1000,4") == "E01");      // bad bp type
+    CHECK(f2.srv.dispatch("z0") == "E01");             // malformed
+}
+
+void testKillDetach() {
+    Fixture f(textA(), "progA-kill");
+    CHECK(f.ok);
+    CHECK(f.srv.dispatch("k") == "OK");
+    CHECK(f.srv.killed());
+    Fixture f2(textA(), "progA-detach");
+    CHECK(f2.ok);
+    CHECK(f2.srv.dispatch("D") == "OK");
+    CHECK(f2.srv.detached());
+}
+
+// ---- transport-level tests ---------------------------------------------------
+
+void testPipeServe() {
+    dc::Emulator emu;
+    CHECK(loadEmu(makeElf(textA(), data16(0x11)), emu, "progA-pipe"));
+    auto pipe = dc::GdbPipe::create();
+    dc::GdbRspServer srv(*pipe.target, emu);
+    int rc = -1;
+    std::thread th([&] { rc = srv.serve(0x1000); });
+
+    dc::GdbTransport& c = *pipe.client;
+    // '?' status at entry.
+    CHECK(roundTrip(c, "?") == "T05thread:1;");
+    // Handshake + thread queries.
+    CHECK(roundTrip(c, "qSupported").find("PacketSize=") == 0);
+    CHECK(roundTrip(c, "qfThreadInfo") == "m1");
+    // Breakpoint at the sw, then continue -> bp stop.
+    CHECK(roundTrip(c, "Z01008,1") == "OK");
+    CHECK(roundTrip(c, "c") == "T05thread:1;");
+    CHECK(srv.lastStopReason() == dc::GdbStopReason::Breakpoint);
+    // g: pc should be 0x1008 -> last 8 hex chars.
+    const std::string g = roundTrip(c, "g");
+    CHECK(g.size() == 264);
+    CHECK(g.substr(256) == "00001008");
+    // Memory read/write round trip.
+    CHECK(roundTrip(c, "m2000,4") == "11121314");  // data16(0x11) seed
+    CHECK(roundTrip(c, "M2000,2:dead") == "OK");
+    CHECK(roundTrip(c, "m2000,2") == "dead");
+    // Continue to exit.
+    CHECK(roundTrip(c, "c") == "W00");
+    CHECK(srv.exited());
+    // Detach ends serve().
+    CHECK(roundTrip(c, "D") == "OK");
+    th.join();
+    CHECK(rc == 0);
+}
+
+void testPipeMalformedAndEscapes() {
+    dc::Emulator emu;
+    CHECK(loadEmu(makeElf(textA(), data16(0x11)), emu, "progA-mal"));
+    auto pipe = dc::GdbPipe::create();
+    dc::GdbRspServer srv(*pipe.target, emu);
+    std::thread th([&] { srv.serve(0x1000); });
+    dc::GdbTransport& c = *pipe.client;
+
+    // Bare escapes: '!' -> OK packet, '?' -> stop reply, Ctrl-C -> stop.
+    sendRaw(c, "!");
+    CHECK(readReply(c) == "OK");
+    sendRaw(c, "?");
+    CHECK(readReply(c) == "T05thread:1;");
+    sendRaw(c, std::string(1, '\x03'));
+    CHECK(readReply(c) == "T05thread:1;");
+
+    // Bad checksum -> '-' NAK, then the corrected packet is answered.
+    sendRaw(c, "$g#00");  // wrong csum for 'g' (real is 0x67)
+    uint8_t nak = 0;
+    CHECK(c.read(&nak, 1) && nak == '-');
+    CHECK(roundTrip(c, "g").size() == 264);
+
+    // `}` escape inside X binary data: payload byte 0x05 arrives as
+    // `}` + (0x05 ^ 0x20) = `}` + '%'.
+    // X2004,1:}<05^20>  -> writes 0x05 at 0x2004.
+    std::string body = "X2004,1:}";
+    body += static_cast<char>(0x05 ^ 0x20);
+    CHECK(roundTrip(c, body) == "OK");
+    CHECK(roundTrip(c, "m2004,1") == "05");
+
+    // RLE: `m2000,4` encoded as m2 + `*0\x02` + ,4 ('0' x3).
+    std::string rle = "m2*0";
+    rle += static_cast<char>(2);
+    rle += ",4";
+    CHECK(roundTrip(c, rle) == "11121314");
+
+    // Noise bytes before a packet are ignored.
+    sendRaw(c, "\x00\x01\x02" + framePacket("qC"));
+    CHECK(readReply(c) == "QC1");
+
+    CHECK(roundTrip(c, "D") == "OK");
+    th.join();
+}
+
+void testPipeKillAndEof() {
+    // 'k' ends serve() with OK.
+    {
+        dc::Emulator emu;
+        CHECK(loadEmu(makeElf(textA(), data16(0)), emu, "progA-killpipe"));
+        auto pipe = dc::GdbPipe::create();
+        dc::GdbRspServer srv(*pipe.target, emu);
+        std::thread th([&] { srv.serve(0x1000); });
+        CHECK(roundTrip(*pipe.client, "k") == "OK");
+        th.join();
+        CHECK(srv.killed());
+    }
+    // Transport EOF ends serve() with rc 1.
+    {
+        dc::Emulator emu;
+        CHECK(loadEmu(makeElf(textA(), data16(0)), emu, "progA-eof"));
+        auto pipe = dc::GdbPipe::create();
+        dc::GdbRspServer srv(*pipe.target, emu);
+        int rc = -1;
+        std::thread th([&] { rc = srv.serve(0x1000); });
+        pipe.client.reset();  // close -> target read fails
+        th.join();
+        CHECK(rc == 1);
+    }
+}
+
+}  // namespace
+
+int main() {
+    auto run = [](const char* name, void (*fn)()) {
+        std::fprintf(stderr, "-- %s\n", name);
+        fn();
+    };
+    run("handshake", testHandshakeAndThreads);
+    run("regs", testRegs);
+    run("memory", testMemory);
+    run("step", testStepAndContinue);
+    run("breakpoints", testBreakpoints);
+    run("watchpoints", testWatchpoints);
+    run("stepOver", testStepOverMode);
+    run("vcont", testVContAndErrors);
+    run("killdetach", testKillDetach);
+    run("pipeServe", testPipeServe);
+    run("pipeMalformed", testPipeMalformedAndEscapes);
+    run("pipeKillEof", testPipeKillAndEof);
+    if (failures == 0) {
+        std::printf("gdbrsp_tests: all checks passed\n");
+        return 0;
+    }
+    std::fprintf(stderr, "gdbrsp_tests: %d failure(s)\n", failures);
+    return 1;
+}
