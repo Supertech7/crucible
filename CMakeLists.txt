@@ -1746,3 +1746,30 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(trace_cli PROPERTIES
         FIXTURES_REQUIRED sample_elf TIMEOUT 120)
 endif()
+
+
+# ===========================================================================
+# re-collab: standalone CLI front-end for the Phase 7 collaboration op-log
+# engine (include/dc/collab.hpp) and re-server transport
+# (include/dc/collab_server.hpp). Subcommands: edit/export/import/info
+# (.reproj <-> .reops sidecar sync through SyncEngine) plus serve/sync
+# (CollabServer/CollabClient over TCP). Links libdc only; own main() so
+# src/main.cpp and the shared riscv-decomp target stay untouched.
+# Self-contained EOF block appended to minimize merge friction.
+# ===========================================================================
+add_executable(re-collab apps/re-collab/main.cpp)
+target_link_libraries(re-collab PRIVATE dc)
+if(MINGW)
+    target_link_options(re-collab PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET re-collab POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:re-collab>")
+endif()
+
+if(Python3_Interpreter_FOUND)
+    add_test(NAME collab_cli_check
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_collab.py
+            --re-collab $<TARGET_FILE:re-collab>)
+endif()
