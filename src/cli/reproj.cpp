@@ -24,6 +24,7 @@
 
 #include "cli_internal.hpp"
 
+#include "dc/collab.hpp"
 #include "dc/db.hpp"
 #include "dc/disasm.hpp"
 #include "dc/image.hpp"
@@ -144,8 +145,11 @@ bool opLen(const std::string& s, uint32_t& out) {
 
 // Executes one non-undo edit op against an open db. Prints a one-line
 // confirmation on success; returns false (error already reported) on
-// failure.
-bool execDbOp(dc::ReprojDb& db, const DbOp& op) {
+// failure. On success `rec` (when non-null) receives the collab
+// Operation mirroring the edit, for .reops op-log recording — left
+// untouched for edits with no OpKind (comment delete).
+bool execDbOp(dc::ReprojDb& db, const DbOp& op,
+              std::optional<dc::Operation>& rec) {
     const std::string& tag = op.file;
     auto bad = [&](const std::string& msg) {
         std::cerr << "error: " << tag << ": " << msg << "\n";
@@ -158,6 +162,7 @@ bool execDbOp(dc::ReprojDb& db, const DbOp& op) {
                 return bad("--db-rename expects ADDR NAME");
             if (auto r = db.renameFunction(a, op.args[1]); !r)
                 return bad(r.error);
+            rec = dc::Operation::renameFunction(a, op.args[1]);
             std::cout << "db: renamed " << hexAddr(a) << " -> "
                       << op.args[1] << "\n";
             return true;
@@ -177,6 +182,8 @@ bool execDbOp(dc::ReprojDb& db, const DbOp& op) {
             if (auto r = db.setComment(a, static_cast<uint8_t>(kind), *text);
                 !r)
                 return bad(r.error);
+            rec = dc::Operation::comment(a, static_cast<uint8_t>(kind),
+                                         *text);
             std::cout << "db: comment " << hexAddr(a) << " ["
                       << (*text) << "]\n";
             return true;
@@ -209,6 +216,7 @@ bool execDbOp(dc::ReprojDb& db, const DbOp& op) {
                 !opAddr(op.args[0], a) || !opLen(op.args[1], len))
                 return bad("expects ADDR LEN");
             Result<void> r = Result<void>::success();
+            int32_t recTypeId = -1;
             if (op.kind == DbOpKind::MakeCode) {
                 r = db.makeCode(a, len);
             } else if (op.kind == DbOpKind::MakeData) {
@@ -220,10 +228,17 @@ bool execDbOp(dc::ReprojDb& db, const DbOp& op) {
                     typeId = static_cast<int32_t>(tv);
                 }
                 r = db.makeData(a, len, typeId, 0);
+                recTypeId = typeId;
             } else {
                 r = db.undefine(a, len);
             }
             if (!r) return bad(r.error);
+            if (op.kind == DbOpKind::MakeCode)
+                rec = dc::Operation::makeCode(a, len);
+            else if (op.kind == DbOpKind::MakeData)
+                rec = dc::Operation::makeData(a, len, recTypeId, 0);
+            else
+                rec = dc::Operation::undefine(a, len);
             const char* what = op.kind == DbOpKind::MakeCode ? "code"
                                 : op.kind == DbOpKind::MakeData ? "data"
                                                                  : "unexplored";
@@ -236,6 +251,7 @@ bool execDbOp(dc::ReprojDb& db, const DbOp& op) {
             if (op.args.size() != 1 || !opAddr(op.args[0], a))
                 return bad("--db-new-function expects ADDR");
             if (auto r = db.createFunction(a); !r) return bad(r.error);
+            rec = dc::Operation::createFunction(a);
             std::cout << "db: function " << hexAddr(a) << "\n";
             return true;
         }
@@ -245,6 +261,7 @@ bool execDbOp(dc::ReprojDb& db, const DbOp& op) {
                 !opAddr(op.args[1], e))
                 return bad("--db-function-end expects ADDR END");
             if (auto r = db.setFunctionEnd(a, e); !r) return bad(r.error);
+            rec = dc::Operation::setFunctionEnd(a, e);
             std::cout << "db: function " << hexAddr(a) << " end "
                       << hexAddr(e) << "\n";
             return true;
@@ -264,6 +281,8 @@ bool execDbOp(dc::ReprojDb& db, const DbOp& op) {
                                           static_cast<uint8_t>(kind));
                 !r)
                 return bad(r.error);
+            rec = dc::Operation::addXref(from, to,
+                                         static_cast<uint8_t>(kind));
             std::cout << "db: xref " << hexAddr(from) << " -> "
                       << hexAddr(to) << "\n";
             return true;
@@ -273,6 +292,14 @@ bool execDbOp(dc::ReprojDb& db, const DbOp& op) {
                 return bad("--db-type expects FUNC SIG");
             auto r = db.retype(op.args[0], op.args[1]);
             if (!r) return bad(r.error);
+            // Addr-targeted when FUNC parses as an address (conflict key
+            // stays address-based like re-collab --kind type --addr);
+            // name-targeted otherwise.
+            Addr ta = 0;
+            if (opAddr(op.args[0], ta))
+                rec = dc::Operation::setTypeAt(ta, op.args[1]);
+            else
+                rec = dc::Operation::setType(op.args[0], op.args[1]);
             std::cout << "db: type " << op.args[0] << " = " << op.args[1]
                       << " (fn " << hexAddr(*r) << ")\n";
             return true;
@@ -292,6 +319,7 @@ bool execDbOp(dc::ReprojDb& db, const DbOp& op) {
                     : dc::assembleHexPatch(op.args[1]);
             if (!bytes) return bad(bytes.error);
             if (auto r = db.patchBytes(a, *bytes); !r) return bad(r.error);
+            rec = dc::Operation::patchBytes(a, *bytes);
             // Byte patches leave item/function rows stale: dirty-mark the
             // covering function(s) so the next analyze() rebuilds them
             // (persisted dirty_functions set — see db.hpp).
@@ -318,10 +346,39 @@ bool execDbOp(dc::ReprojDb& db, const DbOp& op) {
 
 }  // namespace
 
+// Phase 7 collab bridge (declared in cli_internal.hpp): appends
+// already-applied .reproj edits to the <db>.reops sidecar. The engine
+// is record-only (db == nullptr) — submit() still assigns opId/author/
+// lamport/seq, resolves conflicts against the loaded sidecar log, and
+// marks losers conflicted, but never touches the database (the direct
+// ReprojDb mutation already happened). An absent sidecar starts an
+// empty log; a corrupt one fails cleanly.
+Result<void> recordDbOpsToReops(const std::string& dbPath,
+                                const std::vector<dc::Operation>& ops,
+                                const std::string& author) {
+    if (ops.empty()) return Result<void>::success();
+    dc::SyncEngine eng(author, nullptr);
+    eng.setSidecar(dc::SyncEngine::sidecarPathFor(dbPath));
+    std::error_code ec;
+    if (std::filesystem::exists(eng.sidecar(), ec) && !ec) {
+        auto loaded = eng.loadSidecar();
+        if (!loaded) return Result<void>::failure(loaded.error);
+    }
+    for (const dc::Operation& op : ops) {
+        auto seq = eng.submit(op);
+        if (!seq) return Result<void>::failure(seq.error);
+    }
+    return eng.saveSidecar();
+}
+
 int runDbEdits(const CliOptions& opt) {
     struct DbSlot {
         std::unique_ptr<dc::ReprojDb> db;
         bool txOpen = false;
+        // Collab ops mirrored from successful edits, recorded into the
+        // .reops sidecar only after the "interactive edits" transaction
+        // commits (a rollback must not leave phantom ops in the log).
+        std::vector<dc::Operation> ops;
     };
     std::map<std::string, DbSlot> slots;
 
@@ -415,10 +472,12 @@ int runDbEdits(const CliOptions& opt) {
             }
             continue;
         }
-        if (!ensureTx(*slot) || !execDbOp(*slot->db, op)) {
+        std::optional<dc::Operation> rec;
+        if (!ensureTx(*slot) || !execDbOp(*slot->db, op, rec)) {
             rollbackAll();
             return 1;
         }
+        if (rec) slot->ops.push_back(std::move(*rec));
     }
     // Flush every pending edit transaction.
     for (auto& [file, slot] : slots) {
@@ -426,6 +485,16 @@ int runDbEdits(const CliOptions& opt) {
             rollbackAll();
             return 1;
         }
+    }
+    // Mirror the committed edits into each db's .reops op-log sidecar so
+    // re-collab/re-server sync sees CLI --db-* edits. Best-effort: a
+    // sidecar failure warns but does not fail the committed edits.
+    for (auto& [file, slot] : slots) {
+        if (slot.ops.empty()) continue;
+        auto rec = recordDbOpsToReops(file, slot.ops, "riscv-decomp");
+        if (!rec)
+            std::cerr << "warning: " << file << ": op-log: " << rec.error
+                      << "\n";
     }
     for (auto& [file, slot] : slots) {
         if (auto r = slot.db->close(); !r) {

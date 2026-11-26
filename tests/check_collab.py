@@ -13,8 +13,13 @@ databases:
   4. `serve` + `sync` exercise the re-server TCP transport: a client
      catches up from the server and pushes its local ops.
 
-No ELF fixture is needed: comment/rename/make-data ops apply cleanly to
-freshly created (empty) .reproj databases.
+When --decomp/--elf are also given (the collab_daemon_cli test), a
+final section drives the riscv-decomp side of the story: an --rpc
+daemon rename/setType and --db-* CLI edits against .reproj databases
+must land in the .reops sidecar (re-collab info/export/import).
+
+No ELF fixture is needed for sections 1-7: comment/rename/make-data ops
+apply cleanly to freshly created (empty) .reproj databases.
 """
 
 import argparse
@@ -69,6 +74,11 @@ def live_key(op: dict):
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--re-collab", required=True)
+    parser.add_argument("--decomp", default=None,
+                        help="riscv-decomp binary (enables daemon/CLI "
+                             "op-log checks)")
+    parser.add_argument("--elf", default=None,
+                        help="fixture ELF for the --rpc daemon checks")
     args = parser.parse_args()
     rc = args.re_collab
 
@@ -240,6 +250,107 @@ def main() -> int:
         check(bad.returncode != 0, "missing --addr accepted")
         bad = run(rc, "import", b_db, os.path.join(td, "nonexistent.reops"))
         check(bad.returncode != 0, "missing .reops file accepted")
+
+    # -- 8. daemon/CLI db edits land in the .reops op-log ----------------
+    # --rpc rename/setType and --db-* edits bypass ReprojDb's op-log
+    # unless mirrored; verify they show up for re-collab info/export/
+    # import. Requires --decomp (+ --elf for the daemon's symbol lookups).
+    if args.decomp:
+        with tempfile.TemporaryDirectory() as td:
+            elf = args.elf
+
+            # --rpc daemon: rename + setType persisted via params.dbFile.
+            rpc_db = os.path.join(td, "daemon.reproj")
+            if elf:
+                b = subprocess.run(
+                    [args.decomp, elf, "--reproj", rpc_db],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True)
+                check(b.returncode == 0,
+                      "--reproj fixture build failed: " + b.stderr)
+
+                proc = subprocess.Popen(
+                    [args.decomp, "--rpc"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True)
+
+                def rpc(i, method, params):
+                    proc.stdin.write(json.dumps(
+                        {"id": i, "method": method, "params": params})
+                        + "\n")
+                    proc.stdin.flush()
+                    line = proc.stdout.readline()
+                    check(line, "daemon closed stdout")
+                    return json.loads(line)
+
+                try:
+                    r = rpc(1, "rename", {"elf": elf, "old": "max",
+                                          "new": "rpcmax",
+                                          "dbFile": rpc_db})
+                    check("error" not in r and r.get("result", {})
+                          .get("db") is True,
+                          f"rpc rename failed: {r}")
+                    r = rpc(2, "setType", {"elf": elf, "func": "tail",
+                                           "sig": "int32_t(int32_t)",
+                                           "dbFile": rpc_db})
+                    check("error" not in r and r.get("result", {})
+                          .get("db") is True,
+                          f"rpc setType failed: {r}")
+                finally:
+                    proc.stdin.close()
+                    proc.wait(timeout=30)
+
+                info_d = must(rc, "info", rpc_db)
+                check("ops:        2" in info_d,
+                      f"daemon db log != 2 ops:\n{info_d}")
+
+                # export/import carry the daemon-recorded ops.
+                d_ops_path = os.path.join(td, "daemon.reops")
+                must(rc, "export", rpc_db, d_ops_path)
+                kinds = {op.get("kind") for op in read_ops(d_ops_path)}
+                check({"renameFunction", "setType"} <= kinds,
+                      f"daemon ops missing from export: {kinds}")
+
+                peer_db = os.path.join(td, "peer.reproj")
+                b = subprocess.run(
+                    [args.decomp, elf, "--reproj", peer_db],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True)
+                check(b.returncode == 0,
+                      "--reproj peer build failed: " + b.stderr)
+                imp = must(rc, "import", peer_db, d_ops_path)
+                check("imported 2 op(s)" in imp,
+                      f"daemon delta not imported: {imp}")
+                info_p = must(rc, "info", peer_db)
+                check("ops:        2" in info_p,
+                      f"peer log != 2 ops after import:\n{info_p}")
+
+            # CLI --db-* edits (no daemon): seed a db, then rename +
+            # comment in one batched invocation.
+            cli_db = os.path.join(td, "cli.reproj")
+            must(rc, "edit", cli_db, "--kind", "comment", "--addr",
+                 "0x1000", "--text", "seed", "--author", "cli")
+            b = subprocess.run(
+                [args.decomp, "--db-rename", cli_db, "0x1000",
+                 "cli_renamed", "--db-comment", cli_db, "0x1000",
+                 "cli note"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            check(b.returncode == 0,
+                  f"--db-* edits failed ({b.returncode}):\n"
+                  f"{b.stdout}\n{b.stderr}")
+            info_c = must(rc, "info", cli_db)
+            check("ops:        3" in info_c,
+                  f"cli db log != 3 ops:\n{info_c}")
+            c_ops_path = os.path.join(td, "cli.reops")
+            must(rc, "export", cli_db, c_ops_path)
+            cops = read_ops(c_ops_path)
+            cli_ops = [op for op in cops
+                       if op.get("author") == "riscv-decomp"]
+            check(len(cli_ops) == 2,
+                  f"expected 2 riscv-decomp ops, got {cli_ops}")
+            check({op.get("kind") for op in cli_ops} ==
+                  {"renameFunction", "comment"},
+                  f"unexpected cli op kinds: {cli_ops}")
 
     print("collab cli: all checks passed")
     return 0

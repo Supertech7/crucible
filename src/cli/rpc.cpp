@@ -32,6 +32,7 @@
 
 #include "cli_internal.hpp"
 
+#include "dc/collab.hpp"  // Operation (op-log recording)
 #include "dc/db.hpp"      // ReprojDb (rename/setType persistence)
 #include "dc/rpcproto.hpp"  // Json/JsonParser/jsonDump + frame builder
 
@@ -294,8 +295,25 @@ bool resolveEditAddr(PipelineContext& ctx, const std::string& key,
     return false;
 }
 
+// Parses a db address operand (0x-hex or decimal) — same rule as the
+// rename branch below. Returns false on malformed input.
+bool parseDbAddr(const std::string& target, Addr& addr) {
+    const bool hex = target.size() > 2 && target[0] == '0' &&
+                     (target[1] == 'x' || target[1] == 'X');
+    char* endp = nullptr;
+    const unsigned long long v = std::strtoull(
+        target.c_str() + (hex ? 2 : 0), &endp, hex ? 16 : 10);
+    if (endp == target.c_str() + (hex ? 2 : 0) ||
+        (endp && *endp != '\0'))
+        return false;
+    addr = static_cast<Addr>(v);
+    return true;
+}
+
 // Applies the db half of a rename/setType. `target` is the db operand
-// (hex address for rename, function name/addr for retype).
+// (hex address for rename, function name/addr for retype). On success
+// the edit is also mirrored into the <db>.reops op-log sidecar (Phase 7
+// collab) so re-collab/re-server sync sees daemon edits.
 void persistDbEdit(const std::string& dbFile, bool isRename,
                    const std::string& target, const std::string& value) {
     std::error_code ec;
@@ -305,25 +323,31 @@ void persistDbEdit(const std::string& dbFile, bool isRename,
     auto opened = dc::ReprojDb::open(dbFile);
     if (!opened) throw RpcError(opened.error);
     dc::ReprojDb db = std::move(opened.value);
+    dc::Operation op;
     if (isRename) {
         Addr addr = 0;
-        // opAddr-equivalent: hex or decimal.
-        const bool hex = target.size() > 2 && target[0] == '0' &&
-                         (target[1] == 'x' || target[1] == 'X');
-        char* endp = nullptr;
-        const unsigned long long v = std::strtoull(
-            target.c_str() + (hex ? 2 : 0), &endp, hex ? 16 : 10);
-        if (endp == target.c_str() + (hex ? 2 : 0) ||
-            (endp && *endp != '\0'))
+        if (!parseDbAddr(target, addr))
             throw RpcError("rename: could not resolve address '" + target +
                            "'");
-        addr = static_cast<Addr>(v);
         if (auto r = db.renameFunction(addr, value); !r)
             throw RpcError(r.error);
+        op = dc::Operation::renameFunction(addr, value);
     } else {
         if (auto r = db.retype(target, value); !r) throw RpcError(r.error);
+        // Addr-keyed when the operand parses as an address (rpc always
+        // sends hex); name-targeted otherwise — same conflict keys
+        // re-collab --kind type produces.
+        Addr taddr = 0;
+        op = parseDbAddr(target, taddr)
+                 ? dc::Operation::setTypeAt(taddr, value)
+                 : dc::Operation::setType(target, value);
     }
     if (auto r = db.close(); !r) throw RpcError(r.error);
+    // Op-log sidecar write is best-effort: the db edit already landed,
+    // so a sidecar failure is a stderr diagnostic, not an error frame.
+    auto rec = recordDbOpsToReops(dbFile, {op}, "riscv-decomp-rpc");
+    if (!rec)
+        std::fprintf(stderr, "rpc: op-log: %s\n", rec.error.c_str());
 }
 
 // ---------------------------------------------------------------------------

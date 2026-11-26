@@ -49,6 +49,7 @@
 namespace dc {
 class BinaryImage;  // fwd: image.hpp (runImagePipeline/runReprojBuildImage args)
 class ReprojDb;  // fwd: db.hpp (fns below only name the type)
+struct Operation;  // fwd: collab.hpp (recordDbOpsToReops arg)
 namespace clidetail {
 
 // ---------------------------------------------------------------------------
@@ -557,6 +558,17 @@ int runReprojExport(const std::string& dbPath, const std::string& outPath);
 // --db-* interactive edit batch (standalone; no ELF). Returns process
 // exit code.
 int runDbEdits(const CliOptions& opt);
+
+// Phase 7 collab op-log bridge (reproj.cpp): appends already-applied
+// .reproj edits to the <db>.reops sidecar through a record-only
+// SyncEngine (db == nullptr — the ReprojDb mutation already happened,
+// so the engine must not re-apply it). Shared by --db-* edits and the
+// --rpc daemon's persistDbEdit so daemon/CLI edits become visible to
+// re-collab/re-server sync. Best-effort: callers warn on error; the
+// db edit itself is never failed by this.
+Result<void> recordDbOpsToReops(const std::string& dbPath,
+                                const std::vector<dc::Operation>& ops,
+                                const std::string& author);
 
 // --db-decompile bridge (dbemit.cpp): opens the .reproj (fingerprint-
 // checked against the loaded ELF), applies User-priority symbol renames

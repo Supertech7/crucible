@@ -1872,3 +1872,23 @@ endif()
 # Self-contained EOF block appended to minimize merge friction.
 # ===========================================================================
 target_sources(dc PRIVATE src/rpcproto.cpp)
+
+# ===========================================================================
+# Collab op-log coverage for daemon/CLI db edits (Phase 7 follow-up):
+# check_collab.py gains optional --decomp/--elf args that drive an --rpc
+# rename/setType and --db-* CLI edits into .reproj databases and verify the
+# .reops sidecar picks them up (re-collab info/export/import). Runs the
+# same script as collab_cli_check plus the daemon/CLI section; requires
+# the sample_elf fixture, riscv-decomp, and re-collab.
+# Self-contained EOF block appended to minimize merge friction.
+# ===========================================================================
+if(Python3_Interpreter_FOUND)
+    add_test(NAME collab_daemon_cli
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_collab.py
+            --re-collab $<TARGET_FILE:re-collab>
+            --decomp $<TARGET_FILE:riscv-decomp>
+            --elf ${DC_FIXTURE})
+    set_tests_properties(collab_daemon_cli PROPERTIES
+        FIXTURES_REQUIRED sample_elf TIMEOUT 180)
+endif()
