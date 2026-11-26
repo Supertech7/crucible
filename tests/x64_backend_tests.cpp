@@ -538,6 +538,147 @@ int main() {
         lifted({0x0F, 0xC7, 0x08}, 0x1048B);             // cmpxchg8b [rax]
     }
 
+    // ---- round-4 coverage: x87 FPU + misc ---------------------------
+    {
+        auto lifted = [&](std::vector<uint8_t> bytes, Addr pc) {
+            DecodedInsn d = dec(be, bytes, pc);
+            LiftedInsn l = be.liftDecoded(d);
+            if (hasUnsupportedMarker(l)) {
+                std::fprintf(stderr, "  unsupported marker at 0x%llx bytes:",
+                             static_cast<unsigned long long>(pc));
+                for (uint8_t b : bytes) std::fprintf(stderr, " %02x", b);
+                std::fprintf(stderr, "\n");
+            }
+            CHECK(!hasUnsupportedMarker(l));
+            return l;
+        };
+        auto hasStore = [](const LiftedInsn& l) {
+            for (const auto& s : l.stmts)
+                if (s.kind == dc::StmtKind::Store) return true;
+            return false;
+        };
+
+        // x87 loads/stores.
+        lifted({0xD9, 0x00}, 0x11000);                     // fld dword [rax]
+        lifted({0xDD, 0x00}, 0x11002);                     // fld qword [rax]
+        lifted({0xD9, 0x18}, 0x11004);                     // fstp dword [rax]
+        lifted({0xDD, 0x18}, 0x11006);                     // fstp qword [rax]
+        // fstp tbyte [rax] (DB 38) stays opaque: m80 is unmodeled
+        // (checked in the marker block below).
+        lifted({0xDB, 0x00}, 0x1100A);                     // fild dword [rax]
+        lifted({0xDF, 0x28}, 0x1100C);                     // fild qword [rax]
+        lifted({0xDB, 0x1B}, 0x1100E);                     // fistp dword [rbx]
+        lifted({0xDF, 0x3B}, 0x11010);                     // fistp qword [rbx]
+        lifted({0xD9, 0xC0}, 0x11012);                     // fld st0
+        lifted({0xD9, 0xC1}, 0x11014);                     // fld st1
+        // x87 arithmetic (register + memory forms, P forms).
+        lifted({0xD8, 0xC1}, 0x11016);                     // fadd st0, st1
+        lifted({0xDC, 0xC1}, 0x11018);                     // fadd st1, st0
+        lifted({0xDE, 0xC1}, 0x1101A);                     // faddp st1, st0
+        lifted({0xD8, 0xE1}, 0x1101C);                     // fsub st0, st1
+        lifted({0xDE, 0xE9}, 0x1101E);                     // fsubp st1, st0
+        lifted({0xDE, 0xF9}, 0x11020);                     // fdivp st1, st0
+        lifted({0xDC, 0x0B}, 0x11022);                     // fmul qword [rbx]
+        lifted({0xDC, 0x33}, 0x11024);                     // fdiv qword [rbx]
+        lifted({0xDE, 0xC9}, 0x11026);                     // fmulp st1, st0
+        lifted({0xDE, 0xD9}, 0x11028);                     // fcompp
+        lifted({0xDF, 0xF1}, 0x1102A);                     // fcomip st1
+        lifted({0xDB, 0xE9}, 0x1102C);                     // fucomi st1
+        lifted({0xDF, 0xE9}, 0x1102E);                     // fucomip st1
+        lifted({0xD8, 0xD1}, 0x11030);                     // fcom st1
+        lifted({0xDD, 0xE1}, 0x11032);                     // fucom st1
+        lifted({0xDA, 0xC1}, 0x11034);                     // fcmovb st1
+        lifted({0xDA, 0xC9}, 0x11036);                     // fcmove st1
+        lifted({0xD9, 0xC9}, 0x11038);                     // fxch st1
+        // x87 unary / transcendental (intrinsic-backed).
+        lifted({0xD9, 0xE0}, 0x1103A);                     // fchs
+        lifted({0xD9, 0xE1}, 0x1103C);                     // fabs
+        lifted({0xD9, 0xFA}, 0x1103E);                     // fsqrt
+        lifted({0xD9, 0xFE}, 0x11040);                     // fsin
+        lifted({0xD9, 0xFF}, 0x11042);                     // fcos
+        lifted({0xD9, 0xF0}, 0x11044);                     // f2xm1
+        lifted({0xD9, 0xF2}, 0x11046);                     // fptan
+        lifted({0xD9, 0xF3}, 0x11048);                     // fpatan
+        lifted({0xD9, 0xF1}, 0x1104A);                     // fyl2x
+        lifted({0xD9, 0xF9}, 0x1104C);                     // fyl2xp1
+        lifted({0xD9, 0xF8}, 0x1104E);                     // fprem
+        lifted({0xD9, 0xF5}, 0x11050);                     // fprem1
+        lifted({0xD9, 0xFD}, 0x11052);                     // fscale
+        // x87 constants / top / status word / misc.
+        lifted({0xD9, 0xE8}, 0x11054);                     // fld1
+        lifted({0xD9, 0xEB}, 0x11056);                     // fldpi
+        lifted({0xD9, 0xEE}, 0x11058);                     // fldz
+        lifted({0xD9, 0xF7}, 0x1105A);                     // fincstp
+        lifted({0xD9, 0xF6}, 0x1105C);                     // fdecstp
+        lifted({0xDB, 0xE3}, 0x1105E);                     // fninit
+        lifted({0xDF, 0xE0}, 0x11060);                     // fnstsw ax
+        lifted({0xDD, 0x38}, 0x11062);                     // fnstsw [rax]
+        lifted({0xD9, 0x38}, 0x11064);                     // fnstcw [rax]
+        lifted({0xD9, 0x28}, 0x11066);                     // fldcw [rax]
+        lifted({0xDD, 0xC1}, 0x11068);                     // ffree st1
+        lifted({0xDF, 0xC1}, 0x1106A);                     // ffreep st1
+        lifted({0x9B}, 0x1106C);                           // fwait
+        // fst qword [rax] has a Store; fstp st(i) pops.
+        CHECK(hasStore(lifted({0xDD, 0x10}, 0x11070)));    // fst qword [rax]
+        CHECK(hasStore(lifted({0xD9, 0x10}, 0x11072)));    // fst dword [rax]
+
+        // ADX carry chain (Zydis does not decode ADOX in this build —
+        // the lifter still has the case for completeness).
+        lifted({0x66, 0x0F, 0x38, 0xF6, 0xC3}, 0x11100);   // adcx rax, rbx
+        // Timestamp.
+        lifted({0x0F, 0x31}, 0x1110A);                     // rdtsc
+        lifted({0x0F, 0x01, 0xF9}, 0x1110C);               // rdtscp
+        // Random.
+        lifted({0x66, 0x0F, 0xC7, 0xF0}, 0x1110F);         // rdrand ax? see note
+        lifted({0x66, 0x0F, 0xC7, 0xF8}, 0x11114);         // rdseed rax
+        // Far loads: only the offset lands in the GPR.
+        lifted({0x0F, 0xB4, 0x03}, 0x11119);               // lfs eax, [rbx]
+        lifted({0x0F, 0xB5, 0x03}, 0x1111C);               // lgs eax, [rbx]
+        lifted({0x0F, 0xB2, 0x03}, 0x1111F);               // lss eax, [rbx]
+        // Flag <-> AH and xlat.
+        lifted({0x9E}, 0x11122);                           // sahf
+        lifted({0x9F}, 0x11123);                           // lahf
+        lifted({0xD7}, 0x11124);                           // xlat
+        // Cache ops as nops.
+        lifted({0x0F, 0x01, 0x38}, 0x11125);               // invlpg [rax]
+        lifted({0x0F, 0x09}, 0x11128);                     // wbinvd
+        lifted({0x0F, 0x08}, 0x1112A);                     // invd
+        // Still-unsupported x87 env family -> marker expected.
+        for (const auto& bytes : std::vector<std::vector<uint8_t>>{
+                 {0xD9, 0x30},          // fnstenv [rax]
+                 {0xD9, 0x20},          // fldenv [rax]
+                 {0x0F, 0xAE, 0x00},    // fxsave [rax]
+                 {0x0F, 0xAE, 0x08},    // fxrstor [rax]
+                 {0xDF, 0x30},          // fbstp [rax]
+                 {0xDF, 0x20},          // fbld [rax]
+                 {0xD9, 0xE5},          // fxam
+                 {0xD9, 0xF4},          // fxtract
+                 {0xD9, 0xFB},          // fsincos
+                 {0xDB, 0x38},          // fstp tbyte [rax] (m80 unmodeled)
+                 // VEX.256/ymm and EVEX/AVX-512 forms: the IR has no
+                 // YMM/ZMM state and the extra k-mask operand breaks
+                 // every operand-count check — all must stay opaque.
+                 {0xC5, 0xFC, 0x58, 0xC2},        // vaddps ymm0,ymm0,ymm2
+                 {0x62, 0xF1, 0x79, 0x08, 0xFE, 0xC2},  // vpaddd zmm{k0}
+                 {0x62, 0xF1, 0x7D, 0x08, 0xFE, 0xC2},  // vpaddd xmm{k0} (EVEX)
+                 {0x62, 0xF1, 0x7D, 0x08, 0x6F, 0x02},  // vmovdqa32 xmm{k0},[rdx]
+             }) {
+            DecodedInsn d = dec(be, bytes, 0x11200);
+            CHECK(hasUnsupportedMarker(be.liftDecoded(d)));
+        }
+        // Trap/syscall family -> marker expected.
+        for (const auto& bytes : std::vector<std::vector<uint8_t>>{
+                 {0x0F, 0x05},          // syscall
+                 {0xCD, 0x03},          // int 3
+                 {0xF1},                // int1
+                 {0xF4},                // hlt
+                 {0x0F, 0x0B},          // ud2
+             }) {
+            DecodedInsn d = dec(be, bytes, 0x11300);
+            CHECK(hasUnsupportedMarker(be.liftDecoded(d)));
+        }
+    }
+
     // ---- unsupported / invalid ---------------------------------------
     {
         // cpuid (0F A2) -> opaque clobber assigns for eax..edx (covered
@@ -547,9 +688,11 @@ int main() {
         LiftedInsn l = be.liftDecoded(d);
         CHECK(!hasUnsupportedMarker(l));
         CHECK(l.term.kind == TermKind::Fall);
-        // rdtsc (0F 31) -> opaque marker.
+        // rdtsc (0F 31) -> opaque value writes rax/rdx + opaque CF (covered
+        // in the expanded-coverage block below); it must NOT produce the
+        // unsupported marker anymore.
         DecodedInsn rd = dec(be, {0x0F, 0x31}, 0xD001);
-        CHECK(hasUnsupportedMarker(be.liftDecoded(rd)));
+        CHECK(!hasUnsupportedMarker(be.liftDecoded(rd)));
         // syscall -> unsupported (no syscall-number model yet).
         DecodedInsn sc = dec(be, {0x0F, 0x05}, 0xD003);
         CHECK(hasUnsupportedMarker(be.liftDecoded(sc)));

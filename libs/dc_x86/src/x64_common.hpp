@@ -91,6 +91,25 @@ constexpr uint32_t kFlagDF = 0x605;
 // every documented pseudo range.
 constexpr uint32_t kScratchReg = 0x60f;
 
+// x87 FPU model (lifter round 4). The x87 register stack is an 8-deep
+// rotating file: kX87Top holds the physical slot index (0..7) of logical
+// st(0), and kX87PhysBase+0..7 hold the eight physical slots, each a
+// 64-bit IEEE-754 double bit pattern. kX87Tmp0/kX87Tmp1 are scratch
+// slots for two-register updates (fxch); kX87FSW holds the x87 status
+// word image written by the fcom/fucom/ficom family — only the C0..C3
+// condition bits (FSW bits 8/10/14) are modeled, everything else reads 0
+// (fnstsw ORs the live TOP field in at store time). The 80-bit extended
+// format, FCW/FIP/FDP, tag word and exception state are NOT modeled —
+// see the precision/rounding notes in x64_lift.cpp.
+// Ids sit in 0x611..0x61C so their low 6 bits (17..28) stay clear of
+// every architectural register id (GPRs 1..16) for the 0x2000+
+// SSA-split encoding.
+constexpr uint32_t kX87Top = 0x611;
+constexpr uint32_t kX87Tmp0 = 0x612;
+constexpr uint32_t kX87Tmp1 = 0x613;
+constexpr uint32_t kX87PhysBase = 0x614;  // physical slots +0..+7
+constexpr uint32_t kX87FSW = 0x61c;
+
 // Syscall pseudo-number marking an instruction the v1 lifter does not
 // model. Syscall statements are opaque side effects: passes never delete
 // them, so an unsupported insn can never silently vanish from the IR.

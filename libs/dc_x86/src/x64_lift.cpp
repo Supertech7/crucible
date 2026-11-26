@@ -43,9 +43,24 @@
 //   movbe, crc32 (intrinsic), movnti (as store)
 //   rdpid (opaque intrinsic), cpuid/xgetbv (opaque clobbers),
 //     cmpxchg16b (select-modeled 128-bit exchange)
+//   x87 FPU: fld/fst/fstp/fist/fistp/fisttp/fild (m16/32/64),
+//     fadd..fdivr + faddp..fdivrp + fiadd..fidivr, fcom/fucom/
+//     fcomp/fucomp/fcompp/fucompp/ficom/ficomp (-> FSW pseudo),
+//     fcomi/fucomi/fcomip/fucomip (-> EFLAGS), fcmov* (cond on FSW),
+//     fxch, fchs/fabs/fsqrt, fsin/fcos/f2xm1/fptan/fpatan/fyl2x/
+//     fyl2xp1/fprem/fprem1/fscale (intrinsic), fincstp/fdecstp/
+//     fninit, fnstsw/fnstcw, ffree/ffreep, fld1/z/pi/l2e/l2t/lg2.
+//     Stack = 8 phys pseudo-slots + lazy TOP (double precision only —
+//     see X87 section); fldcw/fnclex/fnop/fwait nops; fnstenv/fxsave/
+//     fxrstor/fldenv/fnsave/frstor/fbld/fbstp/fxam/fsincos opaque.
+//   adcx/adox (single-flag carry add), rdtsc/rdtscp, rdrand/rdseed
+//     (opaque value + opaque CF), lfs/lgs/lss (offset only; selector
+//     ignored), sahf/lahf, xlat, invlpg/invd/wbinvd (nops),
+//     syscall/sysenter/int3/into/hlt/ud* (opaque marker)
 //   fences/prefetch/clflush/emms/vzeroupper/vzeroall -> nops
 //
-// Still opaque: x87/MMX arithmetic, pshufb and most other packed
+// Still opaque: MMX arithmetic, fsincos/fxam/fbld/fbstp and the
+// x87 env save/restore family, pshufb and most other packed
 // shuffles, pack/unpack saturation ops, pmaddwd etc., horizontal
 // ops, gather/scatter, all VEX.256/ymm and AVX-512/EVEX forms (the
 // IR has no YMM/ZMM state), xsave family, monitor/mwait, ...
@@ -154,6 +169,10 @@ constexpr uint32_t kIntrinsicCrc32 = 14;      // (oldDst, src, imm w) -> crc
 // args; emit/passes treat unknown intrinsics opaquely).
 constexpr uint32_t kIntrinsicPdep = 15;       // (src, mask) -> deposited bits
 constexpr uint32_t kIntrinsicPext = 16;       // (src, mask) -> extracted bits
+// dc_x86-local ids for round-4 helpers (x87 transcendentals have no IR
+// node; emit/passes treat unknown intrinsics opaquely).
+constexpr uint32_t kIntrinsicX87Fn = 17;      // (subop, st0, st1) -> f64
+constexpr uint32_t kIntrinsicF64ToI64RN = 18; // f64 bits -> i64 (RN)
 
 uint64_t maskFor(int w) {
     return w >= 64 ? ~uint64_t{0} : ((uint64_t{1} << w) - 1);
@@ -2911,7 +2930,8 @@ struct Lifter {
                                static_cast<int>(imm8 & idxMask), eb);
         if (dOp->type == ZYDIS_OPERAND_TYPE_MEMORY) {
             // pextrb stores a byte; pextrd a dword; pextrq a qword.
-            return writeMem(*dOp, std::move(val), eb / 8);
+            // writeMem takes the width in BITS.
+            return writeMem(*dOp, std::move(val), eb);
         }
         if (dOp->type != ZYDIS_OPERAND_TYPE_REGISTER ||
             isHighByteReg(dOp->reg.value)) {
@@ -3319,6 +3339,825 @@ struct Lifter {
                                             std::move(storeV), 8));
         assign(kRax, Expr::makeSelect(eq, ra, lo));
         assign(kRdx, Expr::makeSelect(eq, rd, hi));
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // x87 FPU — rotating 8-slot stack on pseudo registers
+    // ------------------------------------------------------------------
+    // Model: kX87Top = physical index (0..7) of logical st(0); phys
+    // slots kX87PhysBase+0..7 each hold a 64-bit IEEE-double bit
+    // pattern. Logical st(i) lives at phys[(top+i) mod 8]; reads are
+    // 8-way Select muxes, writes are per-slot Selects. Single-slot
+    // writes need no operand snapshot: assigns run in slot order and
+    // only the selected slot changes value, so the selected assign
+    // still sees all pre-instruction values (untaken Select arms are
+    // dead). Two-slot updates (fxch) snapshot through kX87Tmp0/1.
+    //
+    // PRECISION: x87 computes in 80-bit extended precision; this model
+    // keeps only double precision. fld m32 widens exactly (FCvtDS),
+    // fild widens exactly, fst/fstp m32 round double->single, and every
+    // arithmetic/transcendental result is a double — low mantissa bits
+    // beyond 53 can differ from hardware. Rounding of fist/fistp/fst
+    // assumes the reset FCW (round-to-nearest); fldcw is a nop because
+    // FCW is unmodeled. m80 (tbyte) loads/stores are rejected.
+    //
+    // STATE NOT MODELED: FCW (fldcw nop, fnstcw stores Opaque), FIP/FDP,
+    // tag word (ffree/ffreep degrade to nop/pop), exception flags
+    // (fnclex nop). fnstsw stores the C0..C3 image in bits 8/10/14 plus
+    // the live TOP in bits 11..13; ES/B/exception bits read 0.
+    // fnstenv/fxsave/fxrstor/fldenv/fnsave/frstor/fbstp/fbld/fxam/
+    // fsincos stay opaque (unsupported marker).
+
+    static bool isStReg(const ZydisDecodedOperand& op) {
+        return op.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+               op.reg.value >= ZYDIS_REGISTER_ST0 &&
+               op.reg.value <= ZYDIS_REGISTER_ST7;
+    }
+    static int stIdx(const ZydisDecodedOperand& op) {
+        return static_cast<int>(op.reg.value - ZYDIS_REGISTER_ST0);
+    }
+    // ST register operands in operand order (x87status/x87control and
+    // rflags pseudo operands are not ST-class and are skipped).
+    std::vector<const ZydisDecodedOperand*> stOperands() const {
+        std::vector<const ZydisDecodedOperand*> r;
+        for (int k = 0; k < nops; ++k)
+            if (isStReg(ops[k])) r.push_back(&ops[k]);
+        return r;
+    }
+    // First explicit (vis==EXPLICIT) memory operand, or nullptr.
+    const ZydisDecodedOperand* explicitMem() const {
+        for (int k = 0; k < nops; ++k)
+            if (ops[k].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                ops[k].visibility == ZYDIS_OPERAND_VISIBILITY_EXPLICIT)
+                return &ops[k];
+        return nullptr;
+    }
+
+    // Physical offset expr of logical st(i): (TOP + i) mod 8.
+    ExprPtr x87Off(int i) const {
+        ExprPtr t = regE(kX87Top);
+        if (i == 0) return t;
+        return maskTo(Expr::makeBin(BinOp::Add, std::move(t), imm(i)), 3);
+    }
+    // 8-way read mux over the physical slots.
+    ExprPtr readStOff(const ExprPtr& off) const {
+        ExprPtr acc = regE(kX87PhysBase + 7);
+        for (int k = 6; k >= 0; --k) {
+            acc = Expr::makeSelect(
+                Expr::makeBin(BinOp::Eq, off, imm(k)),
+                regE(kX87PhysBase + static_cast<uint32_t>(k)),
+                std::move(acc));
+        }
+        return acc;
+    }
+    ExprPtr readSt(int i) const { return readStOff(x87Off(i)); }
+    // Write `val` into the slot selected by `off` (see header note on
+    // ordering — no snapshot needed for single-slot writes).
+    void writeStOff(const ExprPtr& off, const ExprPtr& val) {
+        for (int k = 0; k < 8; ++k) {
+            assign(kX87PhysBase + static_cast<uint32_t>(k),
+                   Expr::makeSelect(
+                       Expr::makeBin(BinOp::Eq, off, imm(k)),
+                       val,
+                       regE(kX87PhysBase + static_cast<uint32_t>(k))));
+        }
+    }
+    void writeSt(int i, const ExprPtr& val) { writeStOff(x87Off(i), val); }
+    // TOP <- (TOP + delta) mod 8, delta in {-2,-1,1}.
+    void x87TopAdd(int delta) {
+        const int64_t d = delta < 0
+                              ? static_cast<int64_t>(delta + 8)
+                              : static_cast<int64_t>(delta);
+        assign(kX87Top,
+               maskTo(Expr::makeBin(BinOp::Add, regE(kX87Top), imm(d)), 3));
+    }
+    // Push: TOP <- TOP-1, then write st(0). Phys writes precede the TOP
+    // assign so the offset expr sees the OLD top.
+    void x87Push(const ExprPtr& val) {
+        ExprPtr nt = maskTo(
+            Expr::makeBin(BinOp::Add, regE(kX87Top), imm(7)), 3);
+        writeStOff(nt, val);
+        assign(kX87Top, std::move(nt));
+    }
+    void x87Pop() { x87TopAdd(-1); }
+    void x87Pop2() { x87TopAdd(-2); }
+
+    // Memory operand -> 64-bit double bit pattern (fld m32/m64). m80
+    // and other widths return nullptr.
+    ExprPtr x87MemDouble(const ZydisDecodedOperand& m) const {
+        const int w = operandWidthBits(m);
+        ExprPtr p = readOpPattern(m, w);
+        if (!p) return nullptr;
+        if (w == 64) return p;
+        if (w == 32) return Expr::makeUn(UnOp::FCvtDS, std::move(p));
+        return nullptr;
+    }
+    // Integer memory operand (m16/m32/m64, signed) -> double bits
+    // (fild/fi*/ficmp sources).
+    ExprPtr x87MemIntToDouble(const ZydisDecodedOperand& m) const {
+        const int w = operandWidthBits(m);
+        ExprPtr iv = readOpPattern(m, w);
+        if (!iv) return nullptr;
+        if (w == 16)
+            return Expr::makeUn(UnOp::FCvtDW, sextTo(std::move(iv), 32));
+        if (w == 32)
+            return Expr::makeUn(UnOp::FCvtDW, std::move(iv));
+        if (w == 64)
+            return Expr::makeIntrinsic(kIntrinsicI64ToF64, {std::move(iv)});
+        return nullptr;
+    }
+
+    // C0/C2/C3 condition codes for an FP compare a vs b (a is the
+    // st(0)-side operand). Mirrors liftSseFpCmp's unordered mapping.
+    struct X87Cond {
+        ExprPtr c0, c2, c3;
+    };
+    static X87Cond x87CondBits(const ExprPtr& a, const ExprPtr& b) {
+        const BinOp lt = BinOp::FLtD;
+        const BinOp eq = BinOp::FEqD;
+        ExprPtr l = Expr::makeBin(lt, a, b);
+        ExprPtr g = Expr::makeBin(lt, b, a);
+        ExprPtr e = Expr::makeBin(eq, a, b);
+        ExprPtr unord = logNot(logOr(logOr(l, g), e));
+        return {logOr(l, unord), unord, logOr(e, unord)};
+    }
+    // fcom/fucom family -> FSW image (C0->bit8, C2->bit10, C3->bit14;
+    // C1 stays 0). kX87FSW holds ONLY this image; fnstsw adds TOP.
+    void x87WriteFSW(const X87Cond& c) {
+        ExprPtr byte = logOr(
+            c.c0,
+            logOr(Expr::makeBin(BinOp::Shl, c.c2, imm(2)),
+                  Expr::makeBin(BinOp::Shl, c.c3, imm(6))));
+        assign(kX87FSW, Expr::makeBin(BinOp::Shl, byte, imm(8)));
+    }
+    // fcomi/fucomi family -> EFLAGS CF=C0, PF=C2, ZF=C3.
+    void x87WriteEflags(const X87Cond& c) {
+        assignFlag(kFlagCF, c.c0);
+        assignFlag(kFlagPF, c.c2);
+        assignFlag(kFlagZF, c.c3);
+    }
+
+    bool x87PushConst(int64_t bits) {
+        x87Push(imm(bits));
+        return true;
+    }
+
+    // fld m32/m64, fld st(i), fld1/z/pi/l2e/l2t/lg2.
+    bool liftX87Fld(ZydisMnemonic m) {
+        if (const ZydisDecodedOperand* mem = explicitMem()) {
+            ExprPtr v = x87MemDouble(*mem);
+            if (!v) return false;
+            x87Push(std::move(v));
+            return true;
+        }
+        // fld st(i): the explicit ST operand is the source (the hidden
+        // st0 operand marks the push destination).
+        for (const auto& op : stOperands()) {
+            if (op->visibility == ZYDIS_OPERAND_VISIBILITY_EXPLICIT) {
+                x87Push(readSt(stIdx(*op)));
+                return true;
+            }
+        }
+        // Constants (no explicit operands).
+        switch (m) {
+            case ZYDIS_MNEMONIC_FLD1:
+                return x87PushConst(0x3FF0000000000000LL);
+            case ZYDIS_MNEMONIC_FLDZ:
+                return x87PushConst(0);
+            case ZYDIS_MNEMONIC_FLDPI:
+                return x87PushConst(0x400921FB54442D18LL);
+            case ZYDIS_MNEMONIC_FLDL2E:
+                return x87PushConst(0x3FF71547652B82FELL);
+            case ZYDIS_MNEMONIC_FLDL2T:
+                return x87PushConst(0x400A934F0979A371LL);
+            case ZYDIS_MNEMONIC_FLDLG2:
+                return x87PushConst(0x3FD34413509F79FFLL);
+            default:
+                return false;
+        }
+    }
+
+    // fild m16/m32/m64.
+    bool liftX87Fild() {
+        const ZydisDecodedOperand* mem = explicitMem();
+        if (!mem) return false;
+        ExprPtr v = x87MemIntToDouble(*mem);
+        if (!v) return false;
+        x87Push(std::move(v));
+        return true;
+    }
+
+    // fst/fstp: m32/m64 store, or st(i) copy (+pop for fstp).
+    bool liftX87Fst(ZydisMnemonic m) {
+        const bool pop = (m == ZYDIS_MNEMONIC_FSTP ||
+                          m == ZYDIS_MNEMONIC_FSTPNCE);
+        if (const ZydisDecodedOperand* mem = explicitMem()) {
+            const int w = operandWidthBits(*mem);
+            ExprPtr st0 = readSt(0);
+            if (!st0) return false;
+            ExprPtr v;
+            if (w == 64) {
+                v = std::move(st0);
+            } else if (w == 32) {
+                v = Expr::makeUn(UnOp::FCvtSD, std::move(st0));
+            } else {
+                return false;  // m80 stays opaque
+            }
+            if (!writeMem(*mem, std::move(v), w)) {
+                return false;
+            }
+            if (pop) x87Pop();
+            return true;
+        }
+        // fst/fstp st(i): copy st(0) into st(i) using PRE-POP indexing.
+        for (const auto& op : stOperands()) {
+            if (op->visibility == ZYDIS_OPERAND_VISIBILITY_EXPLICIT) {
+                writeSt(stIdx(*op), readSt(0));
+                if (pop) x87Pop();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // fist/fistp/fisttp m16/m32/m64: st(0) -> integer store (+pop).
+    bool liftX87Fist(ZydisMnemonic m) {
+        const bool pop = (m != ZYDIS_MNEMONIC_FIST);
+        const bool trunc = (m == ZYDIS_MNEMONIC_FISTTP);
+        const ZydisDecodedOperand* mem = explicitMem();
+        if (!mem) return false;
+        const int w = operandWidthBits(*mem);
+        if (w != 16 && w != 32 && w != 64) return false;
+        ExprPtr fv = readSt(0);
+        ExprPtr iv;
+        if (w == 64) {
+            iv = trunc
+                     ? Expr::makeIntrinsic(kIntrinsicCvttF64I64,
+                                           {std::move(fv)})
+                     : Expr::makeIntrinsic(kIntrinsicF64ToI64RN,
+                                           {std::move(fv)});
+        } else {
+            // m16/m32 go through the i32 path; m16 keeps the low half
+            // (the integer-indefinite edge reads 0 instead of 0x8000 —
+            // documented).
+            iv = fpToIntExpr(std::move(fv), 64, 32, trunc);
+            if (w == 16) iv = maskTo(std::move(iv), 16);
+        }
+        if (!writeMem(*mem, std::move(iv), w)) {
+            return false;
+        }
+        if (pop) x87Pop();
+        return true;
+    }
+
+    // fadd/fsub/fsubr/fmul/fdiv/fdivr (+P pop forms) and the fi*
+    // integer-source variants. dst is the FIRST st operand (or st0 for
+    // mem sources); R-variants swap the operands.
+    bool liftX87Arith(ZydisMnemonic m) {
+        int bop = 0;  // 0=add 1=sub 2=mul 3=div; R flag swaps operands
+        bool pop = false;
+        bool intSrc = false;
+        switch (m) {
+            case ZYDIS_MNEMONIC_FADD: case ZYDIS_MNEMONIC_FADDP:
+                bop = 0; pop = (m == ZYDIS_MNEMONIC_FADDP); break;
+            case ZYDIS_MNEMONIC_FSUB: case ZYDIS_MNEMONIC_FSUBP:
+                bop = 1; pop = (m == ZYDIS_MNEMONIC_FSUBP); break;
+            case ZYDIS_MNEMONIC_FSUBR: case ZYDIS_MNEMONIC_FSUBRP:
+                bop = 1; pop = (m == ZYDIS_MNEMONIC_FSUBRP); break;
+            case ZYDIS_MNEMONIC_FMUL: case ZYDIS_MNEMONIC_FMULP:
+                bop = 2; pop = (m == ZYDIS_MNEMONIC_FMULP); break;
+            case ZYDIS_MNEMONIC_FDIV: case ZYDIS_MNEMONIC_FDIVP:
+                bop = 3; pop = (m == ZYDIS_MNEMONIC_FDIVP); break;
+            case ZYDIS_MNEMONIC_FDIVR: case ZYDIS_MNEMONIC_FDIVRP:
+                bop = 3; pop = (m == ZYDIS_MNEMONIC_FDIVRP); break;
+            case ZYDIS_MNEMONIC_FIADD: bop = 0; intSrc = true; break;
+            case ZYDIS_MNEMONIC_FISUB: bop = 1; intSrc = true; break;
+            case ZYDIS_MNEMONIC_FISUBR: bop = 1; intSrc = true; break;
+            case ZYDIS_MNEMONIC_FIMUL: bop = 2; intSrc = true; break;
+            case ZYDIS_MNEMONIC_FIDIV: bop = 3; intSrc = true; break;
+            case ZYDIS_MNEMONIC_FIDIVR: bop = 3; intSrc = true; break;
+            default: return false;
+        }
+        const bool rev = (m == ZYDIS_MNEMONIC_FSUBR ||
+                          m == ZYDIS_MNEMONIC_FSUBRP ||
+                          m == ZYDIS_MNEMONIC_FDIVR ||
+                          m == ZYDIS_MNEMONIC_FDIVRP ||
+                          m == ZYDIS_MNEMONIC_FISUBR ||
+                          m == ZYDIS_MNEMONIC_FIDIVR);
+        int di = 0, si = -1;
+        ExprPtr src;
+        if (const ZydisDecodedOperand* mem = explicitMem()) {
+            // mem source always targets st(0).
+            src = intSrc ? x87MemIntToDouble(*mem)
+                         : x87MemDouble(*mem);
+            if (!src) return false;
+        } else {
+            auto st = stOperands();
+            if (st.size() != 2) return false;
+            di = stIdx(*st[0]);
+            si = stIdx(*st[1]);
+            ExprPtr a = readSt(di);
+            ExprPtr b = readSt(si);
+            if (!a || !b) return false;
+            const BinOp op =
+                bop == 0 ? BinOp::FAddD
+                : bop == 1 ? BinOp::FSubD
+                : bop == 2 ? BinOp::FMulD
+                           : BinOp::FDivD;
+            ExprPtr res = rev ? Expr::makeBin(op, std::move(b),
+                                              std::move(a))
+                              : Expr::makeBin(op, std::move(a),
+                                              std::move(b));
+            writeSt(di, std::move(res));
+            if (pop) x87Pop();
+            return true;
+        }
+        // mem-source path: dst is always st(0).
+        ExprPtr a = readSt(0);
+        if (!a) return false;
+        const BinOp op =
+            bop == 0 ? BinOp::FAddD
+            : bop == 1 ? BinOp::FSubD
+            : bop == 2 ? BinOp::FMulD
+                       : BinOp::FDivD;
+        ExprPtr res = rev ? Expr::makeBin(op, std::move(src),
+                                          std::move(a))
+                          : Expr::makeBin(op, std::move(a),
+                                          std::move(src));
+        writeSt(0, std::move(res));
+        if (pop) x87Pop();
+        return true;
+    }
+
+    // fcom/fucom/fcomp/fucomp (+ficom/ficomp int variants) and the
+    // fcompp/fucompp double-pop forms -> FSW C-bits.
+    bool liftX87Fcom(ZydisMnemonic m) {
+        bool pop2 = (m == ZYDIS_MNEMONIC_FCOMPP ||
+                     m == ZYDIS_MNEMONIC_FUCOMPP);
+        const bool pop1 = !pop2 &&
+            (m == ZYDIS_MNEMONIC_FCOMP || m == ZYDIS_MNEMONIC_FUCOMP ||
+             m == ZYDIS_MNEMONIC_FICOMP);
+        const bool intSrc = (m == ZYDIS_MNEMONIC_FICOM ||
+                             m == ZYDIS_MNEMONIC_FICOMP);
+        // Zydis has no FICOM/FICOMP register forms — mem only — but
+        // accept an ST operand defensively via the shared path.
+        ExprPtr b;
+        if (const ZydisDecodedOperand* mem = explicitMem()) {
+            b = intSrc ? x87MemIntToDouble(*mem) : x87MemDouble(*mem);
+            if (!b) return false;
+        } else {
+            // comparand = first explicit ST operand; fcompp/fucompp
+            // have none and compare st(0) vs st(1).
+            int ci = pop2 ? 1 : -1;
+            for (const auto& op : stOperands()) {
+                if (op->visibility == ZYDIS_OPERAND_VISIBILITY_EXPLICIT) {
+                    ci = stIdx(*op);
+                    break;
+                }
+            }
+            if (ci < 0) return false;
+            b = readSt(ci);
+            if (!b) return false;
+        }
+        ExprPtr a = readSt(0);
+        if (!a) return false;
+        x87WriteFSW(x87CondBits(a, b));
+        if (pop2) x87Pop2();
+        else if (pop1) x87Pop();
+        return true;
+    }
+
+    // fcomi/fucomi/fcomip/fucomip -> EFLAGS CF/ZF/PF.
+    bool liftX87Fcomi(ZydisMnemonic m) {
+        const bool pop = (m == ZYDIS_MNEMONIC_FCOMIP ||
+                          m == ZYDIS_MNEMONIC_FUCOMIP);
+        auto st = stOperands();
+        if (st.size() != 2) return false;
+        // Operand order is [st(0), st(i)]: compare st0 against st(i).
+        ExprPtr a = readSt(stIdx(*st[0]));
+        ExprPtr b = readSt(stIdx(*st[1]));
+        if (!a || !b) return false;
+        x87WriteEflags(x87CondBits(a, b));
+        if (pop) x87Pop();
+        return true;
+    }
+
+    // fcmovb/be/u/ne/nb/nbe/nu/e st(i): conditional st(0) <- st(i).
+    bool liftX87Fcmov(ZydisMnemonic m) {
+        auto st = stOperands();
+        if (st.size() != 2) return false;
+        const int di = stIdx(*st[0]);
+        const int si = stIdx(*st[1]);
+        // Condition bits live in kX87FSW at FSW positions 8/10/14.
+        const ExprPtr fsw = regE(kX87FSW);
+        const ExprPtr c0 = Expr::makeExtract(fsw, 8, 1);
+        const ExprPtr c2 = Expr::makeExtract(fsw, 10, 1);
+        const ExprPtr c3 = Expr::makeExtract(fsw, 14, 1);
+        const ExprPtr nC2 = logNot(c2);
+        ExprPtr cond;
+        switch (m) {
+            case ZYDIS_MNEMONIC_FCMOVB:   cond = c0; break;
+            case ZYDIS_MNEMONIC_FCMOVBE:  cond = logOr(c0, c3); break;
+            case ZYDIS_MNEMONIC_FCMOVU:   cond = c2; break;
+            case ZYDIS_MNEMONIC_FCMOVNE:  cond = logOr(logNot(c3), c2); break;
+            case ZYDIS_MNEMONIC_FCMOVNB:  cond = logNot(c0); break;
+            case ZYDIS_MNEMONIC_FCMOVNBE: cond = logAnd(logNot(c0), logNot(c3)); break;
+            case ZYDIS_MNEMONIC_FCMOVNU:  cond = nC2; break;
+            case ZYDIS_MNEMONIC_FCMOVE:   cond = logAnd(c3, nC2); break;
+            default: return false;
+        }
+        ExprPtr cur = readSt(di);
+        ExprPtr src = readSt(si);
+        if (!cur || !src) return false;
+        writeSt(di, Expr::makeSelect(std::move(cond), std::move(src),
+                                     std::move(cur)));
+        return true;
+    }
+
+    // fxch st(i): swap st(0) and st(i) through the scratch pair.
+    bool liftX87Fxch() {
+        int i = -1;
+        for (const auto& op : stOperands()) {
+            if (op->visibility == ZYDIS_OPERAND_VISIBILITY_EXPLICIT) {
+                i = stIdx(*op);
+                break;
+            }
+        }
+        if (i < 0) return false;
+        ExprPtr v0 = readSt(0);
+        ExprPtr vi = readSt(i);
+        if (!v0 || !vi) return false;
+        assign(kX87Tmp0, std::move(v0));
+        assign(kX87Tmp1, std::move(vi));
+        writeSt(0, regE(kX87Tmp0));
+        writeSt(i, regE(kX87Tmp1));
+        return true;
+    }
+
+    // Unary/transcendental st(0) ops. fsqrt uses the exact IR node;
+    // fchs/fabs are bit-exact; the rest go through kIntrinsicX87Fn.
+    bool liftX87Unary(ZydisMnemonic m) {
+        ExprPtr v = readSt(0);
+        if (!v) return false;
+        switch (m) {
+            case ZYDIS_MNEMONIC_FCHS:
+                writeSt(0, Expr::makeBin(BinOp::Xor, std::move(v),
+                                         imm(INT64_C(0x8000000000000000))));
+                return true;
+            case ZYDIS_MNEMONIC_FABS:
+                writeSt(0, Expr::makeBin(BinOp::And, std::move(v),
+                                         imm(INT64_C(0x7FFFFFFFFFFFFFFF))));
+                return true;
+            case ZYDIS_MNEMONIC_FSQRT:
+                writeSt(0, Expr::makeUn(UnOp::FSqrtD, std::move(v)));
+                return true;
+            case ZYDIS_MNEMONIC_FSIN: case ZYDIS_MNEMONIC_F2XM1:
+            case ZYDIS_MNEMONIC_FCOS: {
+                const uint32_t sub = m == ZYDIS_MNEMONIC_FSIN  ? 1
+                                     : m == ZYDIS_MNEMONIC_F2XM1 ? 7 : 2;
+                writeSt(0, Expr::makeIntrinsic(
+                                kIntrinsicX87Fn,
+                                {imm(sub), std::move(v), imm(0)}));
+                return true;
+            }
+            case ZYDIS_MNEMONIC_FPREM: case ZYDIS_MNEMONIC_FPREM1:
+            case ZYDIS_MNEMONIC_FSCALE: {
+                const uint32_t sub = m == ZYDIS_MNEMONIC_FPREM  ? 4
+                                     : m == ZYDIS_MNEMONIC_FPREM1 ? 5 : 3;
+                ExprPtr s1 = readSt(1);
+                if (!s1) return false;
+                writeSt(0, Expr::makeIntrinsic(
+                                kIntrinsicX87Fn,
+                                {imm(sub), std::move(v), std::move(s1)}));
+                return true;
+            }
+            case ZYDIS_MNEMONIC_FPTAN: {
+                // st(0) <- tan(st0); push 1.0. The push writes the NEW
+                // top slot, leaving tan in st(1).
+                ExprPtr t = Expr::makeIntrinsic(
+                    kIntrinsicX87Fn, {imm(8), std::move(v), imm(0)});
+                writeSt(0, t);
+                x87Push(imm(INT64_C(0x3FF0000000000000)));
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
+    // fyl2x/fyl2xp1/fpatan: st(1) <- f(st1, st0), then pop.
+    bool liftX87BinaryPop(ZydisMnemonic m) {
+        const uint32_t sub = m == ZYDIS_MNEMONIC_FYL2X    ? 6
+                             : m == ZYDIS_MNEMONIC_FYL2XP1 ? 10 : 9;
+        ExprPtr v0 = readSt(0);
+        ExprPtr v1 = readSt(1);
+        if (!v0 || !v1) return false;
+        writeSt(1, Expr::makeIntrinsic(kIntrinsicX87Fn,
+                                       {imm(sub), std::move(v0),
+                                        std::move(v1)}));
+        x87Pop();
+        return true;
+    }
+
+    // fincstp/fdecstp: TOP +/- 1. fninit: TOP <- 0, FSW <- 0.
+    bool liftX87Top(ZydisMnemonic m) {
+        if (m == ZYDIS_MNEMONIC_FINCSTP) { x87TopAdd(1); return true; }
+        if (m == ZYDIS_MNEMONIC_FDECSTP) { x87TopAdd(-1); return true; }
+        if (m == ZYDIS_MNEMONIC_FNINIT) {
+            assign(kX87Top, imm(0));
+            assign(kX87FSW, imm(0));
+            return true;
+        }
+        return false;
+    }
+
+    // fnstsw ax / fnstsw m16: store the FSW image with the live TOP
+    // field (FSW bits 11..13) OR-ed in; other bits read 0.
+    bool liftX87Fnstsw() {
+        ExprPtr fsw = Expr::makeBin(
+            BinOp::Or, regE(kX87FSW),
+            Expr::makeBin(BinOp::Shl, regE(kX87Top), imm(11)));
+        if (const ZydisDecodedOperand* mem = explicitMem()) {
+            if (operandWidthBits(*mem) != 16) return false;
+            return writeMem(*mem, std::move(fsw), 16);
+        }
+        // fnstsw ax (or r16): writeGpr preserves the upper bits.
+        for (int k = 0; k < nops; ++k) {
+            if (ops[k].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                ops[k].visibility == ZYDIS_OPERAND_VISIBILITY_IMPLICIT) {
+                const uint32_t id = gprId(ops[k].reg.value);
+                if (id == 0 || isHighByteReg(ops[k].reg.value))
+                    return false;
+                writeGpr(id, std::move(fsw), 16);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // fnstcw m16: the control word is unmodeled — store an Opaque
+    // value so the store stays visible without inventing bits.
+    bool liftX87Fnstcw() {
+        const ZydisDecodedOperand* mem = explicitMem();
+        if (!mem || operandWidthBits(*mem) != 16) return false;
+        ExprPtr a = addrExpr(*mem);
+        if (!a) return false;
+        out.stmts.push_back(Stmt::makeStore(std::move(a),
+                                            Expr::makeOpaque(), 2));
+        return true;
+    }
+
+    // ffreep st(i): tag word is unmodeled; the only modeled effect is
+    // the pop (ffreep pops st(0) after marking st(i) empty). ffree is
+    // therefore a nop.
+    bool liftX87Ffree(ZydisMnemonic m) {
+        if (m == ZYDIS_MNEMONIC_FFREEP) { x87Pop(); return true; }
+        return m == ZYDIS_MNEMONIC_FFREE;
+    }
+
+    bool liftX87(ZydisMnemonic m) {
+        switch (m) {
+            case ZYDIS_MNEMONIC_FLD:
+            case ZYDIS_MNEMONIC_FLD1:
+            case ZYDIS_MNEMONIC_FLDZ:
+            case ZYDIS_MNEMONIC_FLDPI:
+            case ZYDIS_MNEMONIC_FLDL2E:
+            case ZYDIS_MNEMONIC_FLDL2T:
+            case ZYDIS_MNEMONIC_FLDLG2:
+                return liftX87Fld(m);
+            case ZYDIS_MNEMONIC_FILD:
+                return liftX87Fild();
+            case ZYDIS_MNEMONIC_FST:
+            case ZYDIS_MNEMONIC_FSTP:
+            case ZYDIS_MNEMONIC_FSTPNCE:
+                return liftX87Fst(m);
+            case ZYDIS_MNEMONIC_FIST:
+            case ZYDIS_MNEMONIC_FISTP:
+            case ZYDIS_MNEMONIC_FISTTP:
+                return liftX87Fist(m);
+            case ZYDIS_MNEMONIC_FADD:
+            case ZYDIS_MNEMONIC_FADDP:
+            case ZYDIS_MNEMONIC_FSUB:
+            case ZYDIS_MNEMONIC_FSUBP:
+            case ZYDIS_MNEMONIC_FSUBR:
+            case ZYDIS_MNEMONIC_FSUBRP:
+            case ZYDIS_MNEMONIC_FMUL:
+            case ZYDIS_MNEMONIC_FMULP:
+            case ZYDIS_MNEMONIC_FDIV:
+            case ZYDIS_MNEMONIC_FDIVP:
+            case ZYDIS_MNEMONIC_FDIVR:
+            case ZYDIS_MNEMONIC_FDIVRP:
+            case ZYDIS_MNEMONIC_FIADD:
+            case ZYDIS_MNEMONIC_FISUB:
+            case ZYDIS_MNEMONIC_FISUBR:
+            case ZYDIS_MNEMONIC_FIMUL:
+            case ZYDIS_MNEMONIC_FIDIV:
+            case ZYDIS_MNEMONIC_FIDIVR:
+                return liftX87Arith(m);
+            case ZYDIS_MNEMONIC_FCOM:
+            case ZYDIS_MNEMONIC_FUCOM:
+            case ZYDIS_MNEMONIC_FCOMP:
+            case ZYDIS_MNEMONIC_FUCOMP:
+            case ZYDIS_MNEMONIC_FCOMPP:
+            case ZYDIS_MNEMONIC_FUCOMPP:
+            case ZYDIS_MNEMONIC_FICOM:
+            case ZYDIS_MNEMONIC_FICOMP:
+                return liftX87Fcom(m);
+            case ZYDIS_MNEMONIC_FCOMI:
+            case ZYDIS_MNEMONIC_FUCOMI:
+            case ZYDIS_MNEMONIC_FCOMIP:
+            case ZYDIS_MNEMONIC_FUCOMIP:
+                return liftX87Fcomi(m);
+            case ZYDIS_MNEMONIC_FCMOVB:
+            case ZYDIS_MNEMONIC_FCMOVBE:
+            case ZYDIS_MNEMONIC_FCMOVU:
+            case ZYDIS_MNEMONIC_FCMOVNE:
+            case ZYDIS_MNEMONIC_FCMOVNB:
+            case ZYDIS_MNEMONIC_FCMOVNBE:
+            case ZYDIS_MNEMONIC_FCMOVNU:
+            case ZYDIS_MNEMONIC_FCMOVE:
+                return liftX87Fcmov(m);
+            case ZYDIS_MNEMONIC_FXCH:
+                return liftX87Fxch();
+            case ZYDIS_MNEMONIC_FCHS:
+            case ZYDIS_MNEMONIC_FABS:
+            case ZYDIS_MNEMONIC_FSQRT:
+            case ZYDIS_MNEMONIC_FSIN:
+            case ZYDIS_MNEMONIC_F2XM1:
+            case ZYDIS_MNEMONIC_FCOS:
+            case ZYDIS_MNEMONIC_FPREM:
+            case ZYDIS_MNEMONIC_FPREM1:
+            case ZYDIS_MNEMONIC_FSCALE:
+            case ZYDIS_MNEMONIC_FPTAN:
+                return liftX87Unary(m);
+            case ZYDIS_MNEMONIC_FYL2X:
+            case ZYDIS_MNEMONIC_FYL2XP1:
+            case ZYDIS_MNEMONIC_FPATAN:
+                return liftX87BinaryPop(m);
+            case ZYDIS_MNEMONIC_FINCSTP:
+            case ZYDIS_MNEMONIC_FDECSTP:
+            case ZYDIS_MNEMONIC_FNINIT:
+                return liftX87Top(m);
+            case ZYDIS_MNEMONIC_FNSTSW:
+                return liftX87Fnstsw();
+            case ZYDIS_MNEMONIC_FNSTCW:
+                return liftX87Fnstcw();
+            case ZYDIS_MNEMONIC_FFREE:
+            case ZYDIS_MNEMONIC_FFREEP:
+                return liftX87Ffree(m);
+            default:
+                return false;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // ADCX/ADOX — carry-chain add: adcx reads/writes CF only, adox
+    // reads/writes OF only; all other flags preserved.
+    // ------------------------------------------------------------------
+    bool liftAdcxAdoX(ZydisMnemonic m) {
+        if (vis.size() != 2) return false;
+        const ZydisDecodedOperand& d = *vis[0];
+        const ZydisDecodedOperand& s = *vis[1];
+        const int w = widthOf(d);
+        if (w != 32 && w != 64) return false;
+        if (!canWriteDst(d)) return false;
+        ExprPtr pA = readOpPattern(d, w);
+        ExprPtr pB = readOpPattern(s, w);
+        if (!pA || !pB) return false;
+        const bool useCF = (m == ZYDIS_MNEMONIC_ADCX);
+        // Snapshot the carry-in BEFORE the flag write (same
+        // double-emit hazard as adc/sbb).
+        assign(kScratchReg, flagVal(useCF ? kFlagCF : kFlagOF));
+        const ExprPtr cin = regE(kScratchReg);
+        ExprPtr sum = Expr::makeBin(BinOp::Add, pA, pB);
+        ExprPtr resZ = maskTo(Expr::makeBin(BinOp::Add, std::move(sum),
+                                            cin),
+                              w);
+        if (w >= 64) {
+            if (useCF) {
+                ExprPtr cf = Expr::makeFlag(FlagOp::CarryAdd, pA, pB);
+                const ExprPtr edge = Expr::makeBin(
+                    BinOp::Eq,
+                    Expr::makeBin(BinOp::Add, pA, pB), imm(-1));
+                cf = logOr(std::move(cf), logAnd(std::move(edge), cin));
+                assignFlag(kFlagCF, std::move(cf));
+            } else {
+                // OF ignores the carry-in (same documented corner as
+                // adc/sbb at 64 bits).
+                assignFlag(kFlagOF, Expr::makeFlag(FlagOp::OverflowAdd,
+                                                    pA, pB));
+            }
+        } else {
+            const uint64_t mask = maskFor(w);
+            const ExprPtr aS = signedView(pA, w);
+            const ExprPtr bS = signedView(pB, w);
+            const ExprPtr resS = sextTo(resZ, 64);
+            const ExprPtr t = Expr::makeBin(BinOp::Add, pA, pB);
+            const ExprPtr carry1 = Expr::makeBin(
+                BinOp::GtU, t, imm(static_cast<int64_t>(mask)));
+            const ExprPtr edge =
+                Expr::makeBin(BinOp::Eq, t, imm(static_cast<int64_t>(mask)));
+            if (useCF) {
+                assignFlag(kFlagCF,
+                           logOr(std::move(carry1),
+                                 logAnd(std::move(edge), cin)));
+            } else {
+                const ExprPtr sumS = Expr::makeBin(
+                    BinOp::Add, aS, Expr::makeBin(BinOp::Add, bS, cin));
+                assignFlag(kFlagOF,
+                           Expr::makeBin(BinOp::Ne, std::move(sumS),
+                                         resS));
+            }
+        }
+        return writeDst(d, std::move(resZ), w);
+    }
+
+    // ------------------------------------------------------------------
+    // rdtsc/rdtscp/rdrand/rdseed — opaque values, no IR state
+    // ------------------------------------------------------------------
+    bool liftRdt(bool hasTscAux) {
+        // edx:eax <- counter; rdrand/rdseed have no ecx output.
+        writeGpr(kRax, Expr::makeOpaque(), 32);
+        writeGpr(kRdx, Expr::makeOpaque(), 32);
+        if (hasTscAux) writeGpr(kRcx, Expr::makeOpaque(), 32);
+        return true;
+    }
+
+    bool liftRand(bool isSeed) {
+        if (vis.size() != 1) return false;
+        const ZydisDecodedOperand& d = *vis[0];
+        if (d.type != ZYDIS_OPERAND_TYPE_REGISTER ||
+            isHighByteReg(d.reg.value)) {
+            return false;
+        }
+        const uint32_t id = gprId(d.reg.value);
+        if (id == 0) return false;
+        const int w = widthOf(d);
+        if (w != 16 && w != 32 && w != 64) return false;
+        // Random bits have no architectural source: opaque value.
+        // CF reports success/failure — also opaque (documented).
+        writeGpr(id, Expr::makeOpaque(), w);
+        assignFlag(kFlagCF, Expr::makeOpaque());
+        (void)isSeed;
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // lfs/lgs/lss — far pointer load: model the GPR offset only; the
+    // segment selector write is ignored (consistent with the
+    // segment-override policy).
+    // ------------------------------------------------------------------
+    bool liftFarLoad() {
+        if (vis.size() != 2) return false;
+        const ZydisDecodedOperand& d = *vis[0];
+        const ZydisDecodedOperand& m = *vis[1];
+        if (d.type != ZYDIS_OPERAND_TYPE_REGISTER ||
+            m.type != ZYDIS_OPERAND_TYPE_MEMORY ||
+            m.mem.type != ZYDIS_MEMOP_TYPE_MEM) {
+            return false;
+        }
+        const int w = widthOf(d);
+        if (w != 32 && w != 64) return false;
+        ExprPtr a = addrExpr(m);
+        if (!a) return false;
+        // The far pointer is offset(4|8) + selector(2); only the
+        // offset reaches a GPR.
+        ExprPtr off = Expr::makeLoad(std::move(a),
+                                     static_cast<uint32_t>(w / 8), false);
+        writeGpr(gprId(d.reg.value), std::move(off), w);
+        return true;
+    }
+
+    // sahf: AH -> SF/ZF/PF/CF (AF untracked). lahf: flags -> AH.
+    bool liftFlagByteH(ZydisMnemonic m) {
+        if (m == ZYDIS_MNEMONIC_SAHF) {
+            // AH = rax[15:8]; CF=AH0, PF=AH2, ZF=AH6, SF=AH7.
+            assignFlag(kFlagCF, Expr::makeExtract(regE(kRax), 8, 1));
+            assignFlag(kFlagPF, Expr::makeExtract(regE(kRax), 10, 1));
+            assignFlag(kFlagZF, Expr::makeExtract(regE(kRax), 14, 1));
+            assignFlag(kFlagSF, Expr::makeExtract(regE(kRax), 15, 1));
+            return true;
+        }
+        // lahf: AH = SF:ZF:0:AF:0:PF:1:CF (AF reads 0, bit1 always 1).
+        const auto shlF = [](uint32_t f, int b) {
+            return Expr::makeBin(BinOp::Shl, Expr::makeReg(f), imm(b));
+        };
+        ExprPtr ah = imm(2);  // bit 1
+        ah = logOr(std::move(ah), shlF(kFlagCF, 0));
+        ah = logOr(std::move(ah), shlF(kFlagPF, 2));
+        ah = logOr(std::move(ah), shlF(kFlagZF, 6));
+        ah = logOr(std::move(ah), shlF(kFlagSF, 7));
+        writeGprBits(kRax, 8, 8, std::move(ah));
+        return true;
+    }
+
+    // xlat(b): al = [rbx + al] (DS segment ignored).
+    bool liftXlat() {
+        ExprPtr al = Expr::makeExtract(regE(kRax), 0, 8);
+        ExprPtr a = Expr::makeBin(BinOp::Add, regE(kRbx), std::move(al));
+        ExprPtr v = Expr::makeLoad(std::move(a), 1, false);
+        writeGprBits(kRax, 0, 8, std::move(v));
         return true;
     }
 
@@ -4894,6 +5733,144 @@ struct Lifter {
             case ZYDIS_MNEMONIC_CVTTPD2DQ:
             case ZYDIS_MNEMONIC_VCVTTPD2DQ:
                 ok = liftSseCvtPack(m);
+                break;
+            // ---- x87 FPU ----
+            case ZYDIS_MNEMONIC_FLD:
+            case ZYDIS_MNEMONIC_FLD1:
+            case ZYDIS_MNEMONIC_FLDZ:
+            case ZYDIS_MNEMONIC_FLDPI:
+            case ZYDIS_MNEMONIC_FLDL2E:
+            case ZYDIS_MNEMONIC_FLDL2T:
+            case ZYDIS_MNEMONIC_FLDLG2:
+            case ZYDIS_MNEMONIC_FILD:
+            case ZYDIS_MNEMONIC_FST:
+            case ZYDIS_MNEMONIC_FSTP:
+            case ZYDIS_MNEMONIC_FSTPNCE:
+            case ZYDIS_MNEMONIC_FIST:
+            case ZYDIS_MNEMONIC_FISTP:
+            case ZYDIS_MNEMONIC_FISTTP:
+            case ZYDIS_MNEMONIC_FADD:
+            case ZYDIS_MNEMONIC_FADDP:
+            case ZYDIS_MNEMONIC_FSUB:
+            case ZYDIS_MNEMONIC_FSUBP:
+            case ZYDIS_MNEMONIC_FSUBR:
+            case ZYDIS_MNEMONIC_FSUBRP:
+            case ZYDIS_MNEMONIC_FMUL:
+            case ZYDIS_MNEMONIC_FMULP:
+            case ZYDIS_MNEMONIC_FDIV:
+            case ZYDIS_MNEMONIC_FDIVP:
+            case ZYDIS_MNEMONIC_FDIVR:
+            case ZYDIS_MNEMONIC_FDIVRP:
+            case ZYDIS_MNEMONIC_FIADD:
+            case ZYDIS_MNEMONIC_FISUB:
+            case ZYDIS_MNEMONIC_FISUBR:
+            case ZYDIS_MNEMONIC_FIMUL:
+            case ZYDIS_MNEMONIC_FIDIV:
+            case ZYDIS_MNEMONIC_FIDIVR:
+            case ZYDIS_MNEMONIC_FCOM:
+            case ZYDIS_MNEMONIC_FUCOM:
+            case ZYDIS_MNEMONIC_FCOMP:
+            case ZYDIS_MNEMONIC_FUCOMP:
+            case ZYDIS_MNEMONIC_FCOMPP:
+            case ZYDIS_MNEMONIC_FUCOMPP:
+            case ZYDIS_MNEMONIC_FICOM:
+            case ZYDIS_MNEMONIC_FICOMP:
+            case ZYDIS_MNEMONIC_FCOMI:
+            case ZYDIS_MNEMONIC_FUCOMI:
+            case ZYDIS_MNEMONIC_FCOMIP:
+            case ZYDIS_MNEMONIC_FUCOMIP:
+            case ZYDIS_MNEMONIC_FCMOVB:
+            case ZYDIS_MNEMONIC_FCMOVBE:
+            case ZYDIS_MNEMONIC_FCMOVU:
+            case ZYDIS_MNEMONIC_FCMOVNE:
+            case ZYDIS_MNEMONIC_FCMOVNB:
+            case ZYDIS_MNEMONIC_FCMOVNBE:
+            case ZYDIS_MNEMONIC_FCMOVNU:
+            case ZYDIS_MNEMONIC_FCMOVE:
+            case ZYDIS_MNEMONIC_FXCH:
+            case ZYDIS_MNEMONIC_FCHS:
+            case ZYDIS_MNEMONIC_FABS:
+            case ZYDIS_MNEMONIC_FSQRT:
+            case ZYDIS_MNEMONIC_FSIN:
+            case ZYDIS_MNEMONIC_F2XM1:
+            case ZYDIS_MNEMONIC_FCOS:
+            case ZYDIS_MNEMONIC_FPREM:
+            case ZYDIS_MNEMONIC_FPREM1:
+            case ZYDIS_MNEMONIC_FSCALE:
+            case ZYDIS_MNEMONIC_FPTAN:
+            case ZYDIS_MNEMONIC_FYL2X:
+            case ZYDIS_MNEMONIC_FYL2XP1:
+            case ZYDIS_MNEMONIC_FPATAN:
+            case ZYDIS_MNEMONIC_FINCSTP:
+            case ZYDIS_MNEMONIC_FDECSTP:
+            case ZYDIS_MNEMONIC_FNINIT:
+            case ZYDIS_MNEMONIC_FNSTSW:
+            case ZYDIS_MNEMONIC_FNSTCW:
+            case ZYDIS_MNEMONIC_FFREE:
+            case ZYDIS_MNEMONIC_FFREEP:
+                ok = liftX87(m);
+                break;
+            // x87 forms with no register-visible effect under the
+            // model: fldcw (FCW unmodeled), fnclex (exception flags
+            // unmodeled), fnop/fwait, fdisi/feni 8087 nops.
+            case ZYDIS_MNEMONIC_FLDCW:
+            case ZYDIS_MNEMONIC_FNCLEX:
+            case ZYDIS_MNEMONIC_FNOP:
+            case ZYDIS_MNEMONIC_FWAIT:
+            case ZYDIS_MNEMONIC_FDISI8087_NOP:
+            case ZYDIS_MNEMONIC_FENI8087_NOP:
+                ok = true;
+                break;
+            // ---- ADX carry chains ----
+            case ZYDIS_MNEMONIC_ADCX:
+            case ZYDIS_MNEMONIC_ADOX:
+                ok = liftAdcxAdoX(m);
+                break;
+            // ---- timestamp / random ----
+            case ZYDIS_MNEMONIC_RDTSC:
+            case ZYDIS_MNEMONIC_RDTSCP:
+                ok = liftRdt(m == ZYDIS_MNEMONIC_RDTSCP);
+                break;
+            case ZYDIS_MNEMONIC_RDRAND:
+            case ZYDIS_MNEMONIC_RDSEED:
+                ok = liftRand(m == ZYDIS_MNEMONIC_RDSEED);
+                break;
+            // ---- far loads / flag<->ah / xlat ----
+            case ZYDIS_MNEMONIC_LFS:
+            case ZYDIS_MNEMONIC_LGS:
+            case ZYDIS_MNEMONIC_LSS:
+                ok = liftFarLoad();
+                break;
+            case ZYDIS_MNEMONIC_SAHF:
+            case ZYDIS_MNEMONIC_LAHF:
+                ok = liftFlagByteH(m);
+                break;
+            case ZYDIS_MNEMONIC_XLAT:
+                ok = liftXlat();
+                break;
+            // Cache/TLB ops with no register-visible effect (same
+            // policy as clflush/prefetch).
+            case ZYDIS_MNEMONIC_INVLPG:
+            case ZYDIS_MNEMONIC_INVLPGA:
+            case ZYDIS_MNEMONIC_INVLPGB:
+            case ZYDIS_MNEMONIC_WBINVD:
+            case ZYDIS_MNEMONIC_INVD:
+                ok = true;
+                break;
+            // Trap/syscall opcodes: no register-level IR semantics —
+            // fall through to the opaque marker like every other
+            // unsupported instruction.
+            case ZYDIS_MNEMONIC_SYSCALL:
+            case ZYDIS_MNEMONIC_SYSENTER:
+            case ZYDIS_MNEMONIC_SYSEXIT:
+            case ZYDIS_MNEMONIC_SYSRET:
+            case ZYDIS_MNEMONIC_INT:
+            case ZYDIS_MNEMONIC_INT1:
+            case ZYDIS_MNEMONIC_INT3:
+            case ZYDIS_MNEMONIC_INTO:
+            case ZYDIS_MNEMONIC_HLT:
+            case ZYDIS_MNEMONIC_UD1:
+            case ZYDIS_MNEMONIC_UD2:
                 break;
             case ZYDIS_MNEMONIC_MOVNTI:
                 ok = liftMov();
