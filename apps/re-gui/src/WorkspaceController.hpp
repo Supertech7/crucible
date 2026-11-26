@@ -26,6 +26,7 @@
 #include "dc/program_view.hpp"
 #include "dc/result.hpp"
 
+#include <QByteArray>
 #include <QList>
 #include <QObject>
 #include <QPair>
@@ -130,6 +131,52 @@ public:
     // plus outgoing call edges recovered from the function's lifted IR
     // ("callee" rows, always available). Empty when no image is loaded.
     QList<XrefRow> xrefsFor(dc::Addr addr) const;
+
+    // ---- raw bytes / CFG (hex + CFG views) ----
+    // Bytes at `addr` through ProgramView::view, accumulated in chunks
+    // so a window crossing an unmapped gap returns the backed prefix
+    // (possibly empty). `length` is capped at 1 MiB.
+    QByteArray readBytes(dc::Addr addr, quint64 length) const;
+
+    // End of the allocated section containing `addr` (0 when unmapped).
+    dc::Addr sectionEnd(dc::Addr addr) const;
+
+    // One basic block of cfgForFunction. Internal blocks keep the
+    // Function::blocks order; `insnCount` is the lifted disassembly
+    // line count (0 for synthesized external nodes, flagged by
+    // `external`). `term` is a short terminator label ("ret", "jump",
+    // "cond", "indirect", "tail call", "fall").
+    struct CfgBlock {
+        dc::Addr start = 0;
+        dc::Addr end = 0;
+        int insnCount = 0;
+        bool external = false;
+        QString term;
+    };
+
+    // Directed edge between block indices; `kind` is "fall", "branch",
+    // "jump", or "call".
+    struct CfgEdge {
+        int from = -1;
+        int to = -1;
+        QString kind;
+    };
+
+    struct CfgGraph {
+        QString name;
+        dc::Addr entry = 0;   // start address of the entry block
+        bool ok = false;
+        QString error;
+        QVector<CfgBlock> blocks;
+        QVector<CfgEdge> edges;
+    };
+
+    // CFG of the function containing `addr`, built with the same
+    // buildFunction pipeline as decompileFunction (no IR passes — this
+    // is the raw lifted structure). Direct call and tail-call targets
+    // outside the function extent become extra blocks flagged
+    // external=true. Runs synchronously on the calling thread.
+    CfgGraph cfgForFunction(dc::Addr addr) const;
 
 signals:
     void imageLoaded(const QString& path);

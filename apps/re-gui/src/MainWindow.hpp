@@ -11,6 +11,8 @@
 class WorkspaceController;
 class DecompileView;
 class LinearDisasmView;
+class HexView;
+class CfgView;
 class FunctionListDock;
 class StringsDock;
 class XrefsDock;
@@ -34,6 +36,7 @@ private slots:
     void onFunctionActivated(dc::Addr addr);
     void onStringActivated(dc::Addr addr);
     void onXrefActivated(dc::Addr addr);
+    void onCfgBlockActivated(dc::Addr start, dc::Addr end);
     void onAnalysisFinished(bool ok, const QString& error);
     void onImageLoaded(const QString& path);
     void onImageLoadFailed(const QString& path, const QString& error);
@@ -46,6 +49,8 @@ private:
     WorkspaceController* controller_;
     DecompileView* decompileView_;
     LinearDisasmView* disasmView_;
+    HexView* hexView_;
+    CfgView* cfgView_;
     FunctionListDock* functionsDock_;
     StringsDock* stringsDock_;
     XrefsDock* xrefsDock_;

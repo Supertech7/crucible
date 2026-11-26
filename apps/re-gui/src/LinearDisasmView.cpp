@@ -19,6 +19,11 @@ LinearDisasmView::LinearDisasmView(QWidget* parent) : QTableWidget(parent) {
     setSelectionMode(QAbstractItemView::SingleSelection);
     setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     setAlternatingRowColors(true);
+
+    connect(this, &QTableWidget::currentCellChanged, this,
+            [this](int, int, int, int) {
+                emit addressChanged(currentAddress());
+            });
 }
 
 void LinearDisasmView::setLines(

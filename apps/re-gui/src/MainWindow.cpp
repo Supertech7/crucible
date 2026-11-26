@@ -1,7 +1,9 @@
 #include "MainWindow.hpp"
 
 #include "DecompileView.hpp"
+#include "CfgView.hpp"
 #include "FunctionListDock.hpp"
+#include "HexView.hpp"
 #include "LinearDisasmView.hpp"
 #include "StringsDock.hpp"
 #include "WorkspaceController.hpp"
@@ -33,6 +35,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             this, &MainWindow::onFunctionActivated);
     connect(stringsDock_, &StringsDock::stringActivated,
             this, &MainWindow::onStringActivated);
+    connect(disasmView_, &LinearDisasmView::addressChanged,
+            hexView_, &HexView::followAddress);
+    connect(hexView_, &HexView::addressActivated,
+            this, &MainWindow::onFunctionActivated);
+    connect(cfgView_, &CfgView::blockActivated,
+            this, &MainWindow::onCfgBlockActivated);
     connect(controller_, &WorkspaceController::analysisFinished,
             this, &MainWindow::onAnalysisFinished);
 
@@ -73,6 +81,26 @@ void MainWindow::buildUi() {
     disasmDock->setWidget(disasmView_);
     addDockWidget(Qt::BottomDockWidgetArea, disasmDock);
 
+    // Hex dump (bottom, tabbed with disassembly — both are
+    // address-driven views of the same bytes).
+    hexView_ = new HexView(this);
+    hexView_->setController(controller_);
+    auto* hexDock = new QDockWidget(QStringLiteral("Hex"), this);
+    hexDock->setObjectName(QStringLiteral("HexDock"));
+    hexDock->setWidget(hexView_);
+    addDockWidget(Qt::BottomDockWidgetArea, hexDock);
+    tabifyDockWidget(disasmDock, hexDock);
+
+    // CFG view (right, tabbed with xrefs — both describe the selected
+    // function). Built lazily per activation via buildFunction.
+    cfgView_ = new CfgView(this);
+    cfgView_->setController(controller_);
+    auto* cfgDock = new QDockWidget(QStringLiteral("Control Flow"), this);
+    cfgDock->setObjectName(QStringLiteral("CfgDock"));
+    cfgDock->setWidget(cfgView_);
+    addDockWidget(Qt::RightDockWidgetArea, cfgDock);
+    tabifyDockWidget(xrefsDock_, cfgDock);
+
     // Menu bar.
     QMenu* fileMenu = menuBar()->addMenu(QStringLiteral("&File"));
     QAction* openAct = fileMenu->addAction(QStringLiteral("&Open…"));
@@ -104,6 +132,8 @@ void MainWindow::onOpenImage() {
 }
 
 void MainWindow::onImageLoaded(const QString& path) {
+    hexView_->clearView();
+    cfgView_->clearGraph();
     populateFunctionList();
     lastXrefAddr_ = 0;
     xrefsDock_->setNote(QStringLiteral("auto-analysis running…"));
@@ -154,6 +184,11 @@ void MainWindow::onFunctionActivated(dc::Addr addr) {
     // Disassembly view first (cheap), then the synchronous decompile.
     disasmView_->setLines(controller_->disassembleFunction(addr));
 
+    // Address-driven side views: hex follows the function entry, CFG
+    // rebuilds from buildFunction (raw lifted blocks, no IR passes).
+    hexView_->followAddress(addr);
+    cfgView_->setFunction(addr);
+
     QString error;
     auto doc = controller_->decompileFunction(addr, &error);
     if (doc) {
@@ -194,6 +229,21 @@ void MainWindow::onXrefActivated(dc::Addr addr) {
     // Jump to the edge's far end: decompile + disassemble the function
     // containing it (functionAt resolves interior addresses).
     onFunctionActivated(addr);
+}
+
+void MainWindow::onCfgBlockActivated(dc::Addr start, dc::Addr end) {
+    if (!controller_->hasImage() || start == 0) return;
+    // Show just this block's extent in the disassembly dock — a block
+    // is not a function, so no decompile/xref refresh here.
+    const dc::Addr blockEnd = end != 0 ? end : start + 0x100;
+    disasmView_->setLines(
+        controller_->disassembleRange(start, blockEnd, 512));
+    hexView_->followAddress(start);
+    statusBar()->showMessage(
+        QStringLiteral("Block 0x%1 – 0x%2")
+            .arg(start, 0, 16)
+            .arg(blockEnd, 0, 16),
+        4000);
 }
 
 void MainWindow::onStringActivated(dc::Addr addr) {

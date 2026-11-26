@@ -25,6 +25,9 @@ public:
 
 signals:
     void addressActivated(dc::Addr addr);
+    // Emitted when the selected row changes (0 when the selection is
+    // empty) — lets the hex view follow the cursor.
+    void addressChanged(dc::Addr addr);
 
 protected:
     void mouseDoubleClickEvent(QMouseEvent* event) override;

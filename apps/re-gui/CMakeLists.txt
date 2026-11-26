@@ -49,3 +49,7 @@ set_target_properties(re-gui PROPERTIES
 # Xrefs panel (split out after the initial scaffold; appended to keep
 # the shared file diff minimal).
 target_sources(re-gui PRIVATE src/XrefsDock.cpp)
+
+# Hex dump + CFG graph views (WorkspaceController gained readBytes /
+# sectionEnd / cfgForFunction accessors for them).
+target_sources(re-gui PRIVATE src/HexView.cpp src/CfgView.cpp)

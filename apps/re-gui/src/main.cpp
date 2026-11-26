@@ -89,6 +89,23 @@ int selfTest(int argc, char** argv, const QString& path,
                             .toUtf8()
                             .constData());
         }
+
+        // Raw-byte + CFG accessors backing the hex/CFG docks.
+        const QByteArray bytes = controller.readBytes(target, 16);
+        std::printf("selftest: readBytes -> %d bytes at 0x%llx\n",
+                    static_cast<int>(bytes.size()),
+                    static_cast<unsigned long long>(target));
+        if (bytes.isEmpty()) ++failures;
+
+        const auto cfg = controller.cfgForFunction(target);
+        std::printf("selftest: cfg ok=%d blocks=%lld edges=%lld "
+                    "entry=0x%llx err=%s\n",
+                    cfg.ok ? 1 : 0,
+                    static_cast<long long>(cfg.blocks.size()),
+                    static_cast<long long>(cfg.edges.size()),
+                    static_cast<unsigned long long>(cfg.entry),
+                    cfg.error.toUtf8().constData());
+        if (doc && (!cfg.ok || cfg.blocks.isEmpty())) ++failures;
     } else {
         std::fprintf(stderr, "selftest: no functions found\n");
         ++failures;

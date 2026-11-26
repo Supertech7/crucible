@@ -8,9 +8,11 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <map>
 #include <set>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 
 WorkspaceController::WorkspaceController(QObject* parent) : QObject(parent) {}
 
@@ -473,4 +475,168 @@ WorkspaceController::xrefsFor(dc::Addr addr) const {
         }
     }
     return rows;
+}
+
+// ---- raw bytes / CFG -------------------------------------------------------
+
+QByteArray WorkspaceController::readBytes(dc::Addr addr,
+                                          quint64 length) const {
+    QByteArray out;
+    if (!view_ || length == 0) return out;
+    length = std::min<quint64>(length, 1u << 20);
+
+    // Chunked accumulation: ProgramView::view requires the whole range
+    // to be backed, so a window straddling an unmapped gap returns the
+    // backed prefix instead of nothing.
+    dc::Addr cur = addr;
+    quint64 left = length;
+    while (left != 0) {
+        const size_t chunk = static_cast<size_t>(std::min<quint64>(left, 0x400));
+        auto span = view_->view(cur, chunk);
+        if (!span || span->empty()) break;
+        const size_t n = std::min<size_t>(span->size(), chunk);
+        out.append(reinterpret_cast<const char*>(span->data()),
+                   static_cast<int>(n));
+        cur = dc::maskAddr(cur + static_cast<dc::Addr>(n), archInfo());
+        left -= n;
+        if (n < chunk) break;  // partial backing at a boundary
+    }
+    return out;
+}
+
+dc::Addr WorkspaceController::sectionEnd(dc::Addr addr) const {
+    return view_ ? view_->sectionEnd(addr) : 0;
+}
+
+namespace {
+
+const char* blockTermName(dc::TermKind kind) {
+    switch (kind) {
+        case dc::TermKind::Fall:         return "fall";
+        case dc::TermKind::Jump:         return "jump";
+        case dc::TermKind::CondJump:     return "cond";
+        case dc::TermKind::Return:       return "ret";
+        case dc::TermKind::IndirectJump: return "indirect";
+        case dc::TermKind::TailCall:     return "tail call";
+    }
+    return "?";
+}
+
+}  // namespace
+
+WorkspaceController::CfgGraph WorkspaceController::cfgForFunction(
+    dc::Addr addr) const {
+    CfgGraph g;
+    dc::ElfSymbol sym;
+    QString err;
+    if (!functionSeed(addr, &sym, &err)) {
+        g.error = err;
+        return g;
+    }
+
+    // Raw lifted CFG only — no IR passes (unlike decompileFunction),
+    // so this stays cheap enough to run on every function activation.
+    auto fn = dc::buildFunction(*view_, sym);
+    if (!fn) {
+        g.error = QString::fromUtf8(fn.error.c_str());
+        return g;
+    }
+
+    g.name = QString::fromStdString(fn->name);
+    g.entry = fn->address;
+    g.ok = true;
+
+    const int n = static_cast<int>(fn->blocks.size());
+    g.blocks.reserve(n);
+
+    // Block-start lookup for internal edge targets.
+    std::unordered_map<dc::Addr, int> blockAt;
+    for (int i = 0; i < n; ++i) blockAt[fn->blocks[i].start] = i;
+
+    // External call/tail-call targets become leaf pseudo-blocks so the
+    // view can draw call edges leaving the function.
+    std::map<dc::Addr, int> externalAt;
+    const auto externalNode = [&](dc::Addr target) -> int {
+        auto it = externalAt.find(target);
+        if (it != externalAt.end()) return it->second;
+        CfgBlock b;
+        b.start = target;
+        b.external = true;
+        b.term = QStringLiteral("external");
+        const int idx = static_cast<int>(g.blocks.size());
+        g.blocks.append(b);
+        externalAt[target] = idx;
+        return idx;
+    };
+
+    const dc::Addr fnEnd = fn->address + fn->size;
+    const auto inside = [&](dc::Addr a) {
+        return a >= fn->address && a < fnEnd;
+    };
+
+    // Edge dedupe on (from, to, kind).
+    std::set<std::tuple<int, int, std::string>> seen;
+    const auto addEdge = [&](int from, int to, const char* kind) {
+        if (from < 0 || to < 0 || from == to) return;
+        if (!seen.emplace(from, to, kind).second) return;
+        g.edges.append({from, to, QString::fromLatin1(kind)});
+    };
+
+    for (int i = 0; i < n; ++i) {
+        const dc::BasicBlock& b = fn->blocks[i];
+        CfgBlock cb;
+        cb.start = b.start;
+        cb.end = b.end;
+        cb.insnCount = static_cast<int>(b.disasm.size());
+        cb.term = QString::fromLatin1(blockTermName(b.term.kind));
+        g.blocks.append(cb);
+    }
+
+    for (int i = 0; i < n; ++i) {
+        const dc::BasicBlock& b = fn->blocks[i];
+        const auto edgeTo = [&](dc::Addr target, const char* kind) {
+            auto it = blockAt.find(target);
+            if (it != blockAt.end()) {
+                addEdge(i, it->second, kind);
+            } else {
+                addEdge(i, externalNode(target), kind);
+            }
+        };
+
+        switch (b.term.kind) {
+            case dc::TermKind::Fall:
+                if (blockAt.count(b.end)) addEdge(i, blockAt[b.end], "fall");
+                break;
+            case dc::TermKind::Jump:
+                edgeTo(b.term.target, "jump");
+                break;
+            case dc::TermKind::CondJump:
+                edgeTo(b.term.target, "branch");
+                edgeTo(b.term.fallthrough, "fall");
+                break;
+            case dc::TermKind::TailCall:
+                edgeTo(b.term.target, "call");
+                break;
+            case dc::TermKind::Return:
+            case dc::TermKind::IndirectJump:
+                break;  // no static successors
+        }
+
+        // Direct calls are Stmts, not terminators: surface them as call
+        // edges (internal target when it is a block start, external
+        // pseudo-node otherwise). Same Imm-callee rule as xrefsFor.
+        for (const dc::Stmt& stmt : b.stmts) {
+            if (stmt.kind != dc::StmtKind::Call || !stmt.callee) continue;
+            if (stmt.callee->kind != dc::Expr::Kind::Imm) continue;
+            const dc::Addr target =
+                static_cast<dc::Addr>(stmt.callee->imm);
+            if (target == 0) continue;
+            if (inside(target) && blockAt.count(target)) {
+                addEdge(i, blockAt[target], "call");
+            } else {
+                addEdge(i, externalNode(target), "call");
+            }
+        }
+    }
+    return g;
 }
