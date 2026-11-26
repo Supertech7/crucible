@@ -243,6 +243,11 @@ struct PdbImageInfo {
     std::unordered_map<Addr, std::string> names;
     // VA -> canonical signature from LF_PROCEDURE types.
     std::unordered_map<Addr, dc::PdbSignature> sigs;
+    // Retained PdbFile for C13 line-info consumption once the function
+    // list is built (peSections already installed by loadPdbForPe;
+    // moduleLines/lineForOffset decode lazily). Disengaged for non-PE
+    // images and missing PDBs.
+    std::optional<dc::PdbFile> pdbFile;
 };
 
 // Discovers and parses the PDB for a loaded PE BinaryImage. `pePath` is
@@ -257,6 +262,27 @@ PdbImageInfo loadImagePdb(const dc::BinaryImage& img,
 // touched, and PDB names in the generated namespace are skipped.
 void applyPdbFunctionNames(const PdbImageInfo& info,
                            std::vector<dc::ElfSymbol>& discovered);
+
+// 1-based PE section number -> VA of that section's start in `img`
+// (BinaryImage::sections preserves PE section-table order — the same
+// order loadImagePdb feeds to PdbFile::setPeSections). nullopt when the
+// section number is out of range. Shared by pdbLineInfo's
+// section:offset -> VA mapping.
+std::optional<dc::Addr> pdbSectionVa(const dc::BinaryImage& img,
+                                     uint16_t section);
+
+// PDB C13 line info -> emitter source maps for one built Function
+// (pdbpipe.cpp): finds the DBI section contributions overlapping
+// [fn.address, fn.address+fn.size), decodes each contributing module's
+// line program, and records every line row whose section:offset maps
+// inside the function range as FnLineMarks (address-sorted, deduped).
+// The first row also seeds FnSourceLocs for the header comment when
+// absent — same shapes .debug_line rows / the Go pclntab produce.
+// Existing map entries win, so DWARF/project/Go metadata keeps
+// precedence and repeated calls stay idempotent.
+void pdbLineInfo(const dc::PdbFile& pdb, const dc::BinaryImage& img,
+                 const dc::Function& fn,
+                 dc::FnSourceLocs& sourceLocs, dc::FnLineMarks& lineMarks);
 
 // ---------------------------------------------------------------------------
 // CLI options, pipeline context, and session glue

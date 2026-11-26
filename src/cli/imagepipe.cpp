@@ -796,6 +796,15 @@ int runImagePipeline(const CliOptions& opt,
         for (const dc::Function& fn : built)
             goPclnLineInfo(*lang.go, fn, sourceLocs, lineMarks);
     }
+    // PDB C13 line info -> same FnSourceLocs/FnLineMarks shapes (PE
+    // images with a discovered PDB only; pdbFile stays disengaged for
+    // every other format/missing file). Runs after the Go pclntab pass
+    // so Go-attributed functions keep precedence — both fill only
+    // absent map keys.
+    if (pdb.pdbFile) {
+        for (const dc::Function& fn : built)
+            pdbLineInfo(*pdb.pdbFile, img, fn, sourceLocs, lineMarks);
+    }
 
     const dc::EmitDocument outputDoc = dc::emitProgram(
         built, stringView, structure,

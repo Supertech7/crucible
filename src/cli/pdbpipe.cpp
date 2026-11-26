@@ -12,13 +12,15 @@
 // same field-wise merge the DWARF/project path uses in runPipeline.
 //
 // Known gaps (documented, not bugs):
-//   * PDB line info (per-module C13 debug streams + the DBI file-info
-//     substream) is not decoded by PdbFile, so FnSourceLocs/FnLineMarks
-//     stay empty — no file:line comments for PE inputs.
-//   * DBI section contributions map address ranges to modules, but a
-//     module's *source* file requires the undecoded file-info stream;
-//     contributions are exposed via PdbFile::contributions() for future
-//     consumers.
+//   * PDB line info IS consumed: loadImagePdb retains the PdbFile in
+//     PdbImageInfo::pdbFile and pdbLineInfo() maps each built Function's
+//     VA range through DBI section contributions + C13 line programs
+//     into FnSourceLocs/FnLineMarks (same shapes DWARF/Go produce).
+//     Functions whose addresses no section contribution covers (or a
+//     PDB without a section-contribution substream) get no line marks.
+//   * DBI section contributions are the only address->module map line
+//     info has; pdbLineInfo() relies on them, so functions outside all
+//     contributions (hand-written asm, gaps) get no file:line marks.
 //   * TPI types have no TypeFactory/StructOverrides consumer in the
 //     image pipeline (StructOverrides is keyed per-function-parameter-
 //     register from DWARF); only function signatures are consumed, via
@@ -95,6 +97,9 @@ PdbImageInfo loadImagePdb(const BinaryImage& img, const std::string& pePath) {
     info.modules = pdb.modules().size();
     info.types = pdb.types().size();
     pdb.collectImageFunctions(img.imageBase(), info.names, info.sigs);
+    // Retain the file for pdbLineInfo(): the function list is not known
+    // yet at this point, and moduleLines() decodes lazily per module.
+    info.pdbFile = std::move(pdb);
     return info;
 }
 
@@ -112,6 +117,94 @@ void applyPdbFunctionNames(const PdbImageInfo& info,
             continue;
         }
         s.name = it->second;
+    }
+}
+
+std::optional<Addr> pdbSectionVa(const BinaryImage& img, uint16_t section) {
+    if (section == 0 || section > img.sections.size()) return std::nullopt;
+    // PE loader pushes one ImageSection per section-table entry, in
+    // order — index section-1 is the 1-based PDB section number.
+    return img.sections[section - 1].addr;
+}
+
+void pdbLineInfo(const PdbFile& pdb, const BinaryImage& img,
+                 const Function& fn,
+                 FnSourceLocs& sourceLocs, FnLineMarks& lineMarks) {
+    if (fn.size == 0) return;
+    const Addr fnEnd = fn.address + fn.size;
+    if (fnEnd < fn.address) return;  // wrapped extent: nothing sane to map
+
+    // Candidate modules: DBI section contributions whose VA range
+    // overlaps the function. Contribution offsets are section-relative
+    // (RVA space); adding the section's image VA yields absolute
+    // addresses — the same base rvaOf() computes for symbols.
+    std::vector<uint32_t> modules;
+    {
+        std::unordered_set<uint32_t> seen;
+        for (const PdbSectionContribution& c : pdb.contributions()) {
+            if (c.size == 0) continue;
+            const std::optional<Addr> base = pdbSectionVa(img, c.section);
+            if (!base) continue;
+            const Addr lo = *base + c.offset;
+            const Addr hi = lo + c.size;
+            if (hi < lo) continue;                    // overflow
+            if (fn.address >= hi || fnEnd <= lo) continue;
+            if (seen.insert(c.module).second) modules.push_back(c.module);
+        }
+    }
+    if (modules.empty()) return;
+
+    // Every C13 line row of a contributing module whose section:offset
+    // lands inside the function range becomes a LineMark. Rows are
+    // per-range in PDB (offset..endOffset -> startLine..endLine); the
+    // emitter's "last mark at or before" lookup needs only the row
+    // start, exactly like .debug_line address rows.
+    std::vector<LineMark> marks;
+    for (const uint32_t mod : modules) {
+        const PdbModuleLines* ml = pdb.moduleLines(mod);
+        if (!ml) continue;
+        for (const PdbLineEntry& e : ml->lines) {
+            const std::optional<Addr> base = pdbSectionVa(img, e.section);
+            if (!base) continue;
+            const Addr va = *base + e.offset;
+            if (va < fn.address || va >= fnEnd) continue;
+            if (e.file < 0 ||
+                e.file >= static_cast<int32_t>(ml->files.size())) {
+                continue;
+            }
+            const std::string& file = ml->files[e.file].name;
+            if (file.empty()) continue;
+            LineMark m;
+            m.addr = va;
+            m.file = file;
+            m.line = static_cast<int>(e.startLine);
+            marks.push_back(std::move(m));
+        }
+    }
+    if (marks.empty()) return;
+    // Rows from several modules/sections interleave arbitrarily;
+    // emitter lookups require address-sorted marks. Stable sort keeps
+    // the first writer on duplicate addresses.
+    std::stable_sort(marks.begin(), marks.end(),
+                     [](const LineMark& a, const LineMark& b) {
+                         return a.addr < b.addr;
+                     });
+    marks.erase(std::unique(marks.begin(), marks.end(),
+                            [](const LineMark& a, const LineMark& b) {
+                                return a.addr == b.addr;
+                            }),
+                marks.end());
+
+    // Header `/* fn @ 0xADDR (file:line) */`: first row's location,
+    // only when no earlier metadata channel already supplied one.
+    if (!sourceLocs.count(fn.address)) {
+        SourceLoc loc;
+        loc.file = marks.front().file;
+        loc.line = marks.front().line;
+        sourceLocs[fn.address] = std::move(loc);
+    }
+    if (!lineMarks.count(fn.address)) {
+        lineMarks[fn.address] = std::move(marks);
     }
 }
 

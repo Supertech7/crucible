@@ -1589,3 +1589,26 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(retypes_diff_cli PROPERTIES
         FIXTURES_REQUIRED "sample_elf;stripped_elf" TIMEOUT 60)
 endif()
+
+# PDB -> --image line-info tests (Phase 3): pdbSectionVa section-number
+# mapping and pdbLineInfo()'s contribution->module->C13-row ->
+# FnSourceLocs/FnLineMarks fill over the shared synthetic MSF/PDB
+# fixture (tests/pdb_fixture.hpp, also used by dc_pdb_tests). Compiles
+# the clidetail sources under test (pdbpipe.cpp + its
+# heuristics/callgraph/output helper deps, same recipe as dc_lang_tests)
+# directly into this executable. Self-contained EOF block.
+add_executable(dc_pdbpipe_tests tests/pdbpipe_tests.cpp
+    src/cli/pdbpipe.cpp src/cli/heuristics.cpp src/cli/callgraph.cpp
+    src/cli/output.cpp)
+target_include_directories(dc_pdbpipe_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/cli
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_link_libraries(dc_pdbpipe_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_pdbpipe_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_pdbpipe_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_pdbpipe_tests>")
+endif()
+add_test(NAME dc_pdbpipe_tests COMMAND dc_pdbpipe_tests)
