@@ -70,6 +70,13 @@ bool isHighByteReg(ZydisRegister reg);
 // non-XMM or xmm16+ registers.
 uint32_t xmmId(ZydisRegister reg);
 
+// Map an MMX register (MM0..MM7) to its IR id. MMX registers are NOT
+// separate state: architecturally they alias the physical x87
+// registers, so mmN maps onto the same pseudo id as x87 phys slot N
+// (kX87PhysBase+N, each a 64-bit pattern — exactly the MMX width).
+// Returns 0 for non-MM registers.
+uint32_t mmId(ZydisRegister reg);
+
 // Logical operand width in bits. Prefers the decoded operand's `size`
 // field; falls back to the register width for register operands.
 int operandWidthBits(const ZydisDecodedOperand& op);

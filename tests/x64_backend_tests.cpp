@@ -643,12 +643,25 @@ int main() {
         lifted({0x0F, 0x01, 0x38}, 0x11125);               // invlpg [rax]
         lifted({0x0F, 0x09}, 0x11128);                     // wbinvd
         lifted({0x0F, 0x08}, 0x1112A);                     // invd
-        // Still-unsupported x87 env family -> marker expected.
+        // x87 environment save/restore (round 5): all modeled — the
+        // env image stores the live FSW/TOP and the ST slots carry the
+        // modeled 64-bit double patterns; loads read them back.
+        CHECK(hasStore(lifted({0xD9, 0x30}, 0x11080)));   // fnstenv [rax]
+        CHECK(hasStore(lifted({0xDD, 0x30}, 0x11082)));   // fnsave [rax]
+        CHECK(hasStore(lifted({0x0F, 0xAE, 0x00}, 0x11084))); // fxsave [rax]
+        lifted({0xD9, 0x28}, 0x11088);                    // fldenv [rax]
+        lifted({0xDD, 0x20}, 0x1108A);                    // frstor [rax]
+        {
+            LiftedInsn l = lifted({0x0F, 0xAE, 0x08}, 0x1108C); // fxrstor
+            CHECK(!hasUnsupportedMarker(l));
+        }
+        // 66h-prefixed 16-bit env layouts.
+        CHECK(hasStore(lifted({0x66, 0xD9, 0x30}, 0x11090))); // fnstenv m14
+        CHECK(hasStore(lifted({0x66, 0xDD, 0x30}, 0x11093))); // fnsave m94
+        lifted({0x66, 0xD9, 0x28}, 0x11096);              // fldenv m14
+        lifted({0x66, 0xDD, 0x20}, 0x11099);              // frstor m94
+        // Still-unsupported x87 forms -> marker expected.
         for (const auto& bytes : std::vector<std::vector<uint8_t>>{
-                 {0xD9, 0x30},          // fnstenv [rax]
-                 {0xD9, 0x20},          // fldenv [rax]
-                 {0x0F, 0xAE, 0x00},    // fxsave [rax]
-                 {0x0F, 0xAE, 0x08},    // fxrstor [rax]
                  {0xDF, 0x30},          // fbstp [rax]
                  {0xDF, 0x20},          // fbld [rax]
                  {0xD9, 0xE5},          // fxam
@@ -676,6 +689,105 @@ int main() {
              }) {
             DecodedInsn d = dec(be, bytes, 0x11300);
             CHECK(hasUnsupportedMarker(be.liftDecoded(d)));
+        }
+    }
+
+    // ---- round 5: MMX + env-save family + audit quick wins ---------
+    {
+        auto lifted = [&](std::vector<uint8_t> bytes, Addr pc) {
+            DecodedInsn d = dec(be, bytes, pc);
+            LiftedInsn l = be.liftDecoded(d);
+            if (hasUnsupportedMarker(l)) {
+                std::fprintf(stderr, "  unsupported marker at 0x%llx bytes:",
+                             static_cast<unsigned long long>(pc));
+                for (uint8_t b : bytes) std::fprintf(stderr, " %02x", b);
+                std::fprintf(stderr, "\n");
+            }
+            CHECK(!hasUnsupportedMarker(l));
+            return l;
+        };
+        auto hasStore = [](const LiftedInsn& l) {
+            for (const auto& s : l.stmts)
+                if (s.kind == dc::StmtKind::Store) return true;
+            return false;
+        };
+
+        // MMX moves (0F 6E/7E/6F/7F without prefixes are the mm forms;
+        // mm regs alias the x87 phys slots).
+        lifted({0x0F, 0x6E, 0xC0}, 0x12000);   // movd mm0, eax
+        lifted({0x0F, 0x7E, 0xC0}, 0x12003);   // movd eax, mm0
+        lifted({0x0F, 0x6F, 0xC1}, 0x12006);   // movq mm0, mm1
+        lifted({0x0F, 0x6F, 0x00}, 0x12009);   // movq mm0, [rax]
+        lifted({0x0F, 0x7F, 0x08}, 0x1200C);   // movq [rax], mm1
+        lifted({0x0F, 0xE7, 0x08}, 0x1200F);   // movntq [rax], mm1
+        CHECK(hasStore(lifted({0x0F, 0xE7, 0x08}, 0x12012)));
+        // MMX packed integer ALU (mm, mm/m64 forms).
+        lifted({0x0F, 0xFC, 0xC1}, 0x12015);   // paddb mm0, mm1
+        lifted({0x0F, 0xFA, 0xC1}, 0x12018);   // psubd mm0, mm1
+        lifted({0x0F, 0xDC, 0xC1}, 0x1201B);   // paddusb mm0, mm1
+        lifted({0x0F, 0xE9, 0xC1}, 0x1201E);   // psubsw mm0, mm1
+        lifted({0x0F, 0xED, 0xC1}, 0x12021);   // paddsw mm0, mm1
+        lifted({0x0F, 0x74, 0xC1}, 0x120C5);   // pcmpeqb mm0, mm1
+        lifted({0x0F, 0x64, 0xC1}, 0x12024);   // pcmpgtb mm0, mm1
+        // MMX bitwise logic + multiplies.
+        lifted({0x0F, 0xDB, 0xC1}, 0x12027);   // pand mm0, mm1
+        lifted({0x0F, 0xEB, 0xC1}, 0x1202A);   // por mm0, mm1
+        lifted({0x0F, 0xEF, 0xC1}, 0x1202D);   // pxor mm0, mm1
+        lifted({0x0F, 0xDF, 0xC1}, 0x12030);   // pandn mm0, mm1
+        lifted({0x0F, 0xD5, 0xC1}, 0x12033);   // pmullw mm0, mm1
+        lifted({0x0F, 0xE5, 0xC1}, 0x12036);   // pmulhw mm0, mm1
+        lifted({0x0F, 0xE4, 0xC1}, 0x12039);   // pmulhuw mm0, mm1
+        lifted({0x0F, 0xF4, 0xC1}, 0x1203C);   // pmuludq mm0, mm1
+        lifted({0x0F, 0xF5, 0xC1}, 0x1203F);   // pmaddwd mm0, mm1
+        // MMX shifts (imm + register count forms). 0F 71/72 group:
+        // /2=psrl*, /4=psra*, /6=psll*.
+        lifted({0x0F, 0x71, 0xF0, 0x05}, 0x12042); // psllw mm0, 5
+        lifted({0x0F, 0x71, 0xD0, 0x03}, 0x12046); // psrlw mm0, 3
+        lifted({0x0F, 0x71, 0xE0, 0x01}, 0x1204A); // psraw mm0, 1
+        lifted({0x0F, 0x72, 0xE0, 0x02}, 0x1204E); // psrad mm0, 2
+        lifted({0x0F, 0xD1, 0xC1}, 0x12052);   // psllw mm0, mm1
+        lifted({0x0F, 0xE1, 0xC1}, 0x12055);   // psraw mm0, mm1
+        lifted({0x0F, 0xD1, 0x00}, 0x12058);   // psllw mm0, [rax]
+        // MMX unpack / pack / shuffle / misc.
+        lifted({0x0F, 0x60, 0xC1}, 0x1205B);   // punpcklbw mm0, mm1
+        lifted({0x0F, 0x68, 0xC1}, 0x1205E);   // punpckhbw mm0, mm1
+        lifted({0x0F, 0x62, 0xC1}, 0x12061);   // punpckldq mm0, mm1
+        lifted({0x0F, 0x63, 0xC1}, 0x12064);   // packsswb mm0, mm1
+        lifted({0x0F, 0x6B, 0xC1}, 0x12067);   // packssdw mm0, mm1
+        lifted({0x0F, 0x67, 0xC1}, 0x1206A);   // packuswb mm0, mm1
+        lifted({0x0F, 0x70, 0xC1, 0x1B}, 0x1206D); // pshufw mm0, mm1, 1b
+        lifted({0x0F, 0x70, 0x08, 0xE4}, 0x12071); // pshufw mm1, [rax], e4
+        lifted({0x0F, 0xF6, 0xC1}, 0x12075);   // psadbw mm0, mm1
+        lifted({0x0F, 0xE0, 0xC1}, 0x12078);   // pavgb mm0, mm1
+        lifted({0x0F, 0xE3, 0xC1}, 0x1207B);   // pavgw mm0, mm1
+        lifted({0x0F, 0xDE, 0xC1}, 0x1207E);   // pmaxub mm0, mm1
+        lifted({0x0F, 0xDA, 0xC1}, 0x12081);   // pminub mm0, mm1
+        lifted({0x0F, 0xEE, 0xC1}, 0x12084);   // pmaxsw mm0, mm1
+        lifted({0x0F, 0xEA, 0xC1}, 0x12087);   // pminsw mm0, mm1
+        // MMX extract/insert/maskmov/emms.
+        lifted({0x0F, 0xC5, 0xC0, 0x02}, 0x1208A); // pextrw eax, mm0, 2
+        lifted({0x0F, 0xC4, 0xC0, 0x03}, 0x1208E); // pinsrw mm0, eax, 3
+        lifted({0x0F, 0xD7, 0xC0}, 0x12092);   // pmovmskb eax, mm0
+        {
+            LiftedInsn l = lifted({0x0F, 0xF7, 0xC1}, 0x12095); // maskmovq
+            CHECK(hasStore(l));
+        }
+        lifted({0x0F, 0x77}, 0x12098);         // emms
+        // VEX-encoded logic/mul on xmm still fine through the same
+        // handlers (regression: they must not reject xmm).
+        lifted({0xC5, 0xF9, 0xDB, 0xC1}, 0x1209A); // vpand xmm0,xmm0,xmm1
+        lifted({0xC5, 0xF9, 0xE5, 0xC1}, 0x1209E); // vpmulhw xmm0,xmm0,xmm1
+        lifted({0xC5, 0xF9, 0xD5, 0xC1}, 0x120A2); // vpmullw xmm0,xmm0,xmm1
+        // Audit quick wins.
+        lifted({0x0F, 0x01, 0xC8}, 0x120A7);   // monitor
+        lifted({0x0F, 0x01, 0xC9}, 0x120AA);   // mwait
+        lifted({0x0F, 0x1C, 0x00}, 0x120AD);   // cldemote [rax]
+        lifted({0x0F, 0xAE, 0x38}, 0x120B0);   // pcommit [rax]
+        CHECK(hasStore(lifted({0x0F, 0x38, 0xF9, 0x08}, 0x120B3))); // movdiri
+        CHECK(hasStore(lifted({0x66, 0x0F, 0x38, 0xF8, 0x03}, 0x120B7))); // movdir64b
+        {
+            LiftedInsn l = lifted({0x0F, 0x01, 0xFD}, 0x120BB); // rdpru eax,ecx
+            CHECK(!hasUnsupportedMarker(l));
         }
     }
 

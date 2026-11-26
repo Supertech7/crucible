@@ -76,6 +76,14 @@ uint32_t xmmId(ZydisRegister reg) {
     return 0x4000u + static_cast<uint32_t>(reg - ZYDIS_REGISTER_XMM0);
 }
 
+uint32_t mmId(ZydisRegister reg) {
+    // MM0..MM7 alias the x87 physical slots (see x64_common.hpp): the
+    // ids are kX87PhysBase+0..7, never 0.
+    if (reg < ZYDIS_REGISTER_MM0 || reg > ZYDIS_REGISTER_MM7) return 0;
+    return kX87PhysBase +
+           static_cast<uint32_t>(reg - ZYDIS_REGISTER_MM0);
+}
+
 int operandWidthBits(const ZydisDecodedOperand& op) {
     if (op.size != 0) return static_cast<int>(op.size);
     if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
