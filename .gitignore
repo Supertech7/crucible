@@ -3,3 +3,4 @@ build-msvc/
 *.user
 .vs/
 CMakeUserPresets.json
+dist/
