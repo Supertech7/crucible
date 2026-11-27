@@ -124,6 +124,10 @@ inline std::vector<std::string> splitOps(std::string_view s) {
                     while (k > 0 && (s[k - 1] == ' ' || s[k - 1] == '\t')) --k;
                     if (k > 0 && s[k - 1] == '.') kind = 'e';
                 }
+                // "{v0.b}[8]" lane index after a brace list is also an
+                // element index, not a memory bracket — otherwise the
+                // following comma would merge into a post-index tail.
+                if (kind == 'm' && j >= 1 && s[j - 1] == '}') kind = 'e';
             }
             kinds.push_back(kind);
         } else if (c == ']' || c == '}') {
@@ -1925,6 +1929,241 @@ inline Result<std::vector<uint8_t>> vecSimd10Asm(
     return Result<std::vector<uint8_t>>();
 }
 
+// ---- AdvSIMD structure load/store assembler -------------------------------
+// ld1..ld4 / st1..st4 (multiple + single structure) and ld1r..ld4r.
+// Operand shapes mirror the disassembler (arm64_decode.cpp vecDisasm):
+//   ld1 {v0.16b}, [x0]                          contiguous multi-register
+//   ld1 {v0.16b, v1.16b, v2.16b}, [x0], #48     contiguous xN (still "ld1")
+//   ld2 {v0.16b, v1.16b}, [x0], x3              interleaved
+//   ld1 {v0.b}[8], [x0]                         single structure (lane idx)
+//   ld3 {v0.h, v1.h, v2.h}[6], [x0], #6         single structure xN
+//   ld1r {v0.16b}, [x0], #16                    broadcast replicate
+// Post-index: "[xn], #bytes" (Rm=11111; imm must equal the total bytes
+// transferred) or "[xn], xM" (register post-index). No pre-index form.
+inline Result<std::vector<uint8_t>> vecLdstAsm(
+    const std::string& mn0, const std::vector<std::string>& ops,
+    bool& handled) {
+    handled = false;
+    const std::string mn = lower(mn0);
+    // Claim only the AdvSIMD structure ld/st mnemonic shapes.
+    if (mn.size() < 3 || mn.size() > 4 ||
+        (mn[0] != 'l' && mn[0] != 's') ||
+        (mn[1] != 'd' && mn[1] != 't') ||
+        mn[2] < '1' || mn[2] > '4')
+        return Result<std::vector<uint8_t>>();
+    if (mn.size() == 4 && mn[3] != 'r')
+        return Result<std::vector<uint8_t>>();   // e.g. "ld1x": not ours
+    handled = true;
+    const bool isLoad = (mn[0] == 'l');
+    const uint32_t digit = static_cast<uint32_t>(mn[2] - '0');
+    const bool bcast = (mn.size() == 4);
+    auto fail = [&](const std::string& m) {
+        return asmFail("bad '" + mn + "' operands: " + m);
+    };
+    if (bcast && !isLoad) return fail("broadcast forms are loads only");
+    if (ops.size() != 2)
+        return fail("expected '{v...}, [xn]...' operands");
+
+    // ---- register list: "{v0.16b, ...}" optionally followed by "[lane]" --
+    const std::string o0 = std::string(trim(ops[0]));
+    if (o0.size() < 2 || o0.front() != '{')
+        return fail("register list must be '{...}'");
+    const size_t rb = o0.find('}');
+    if (rb == std::string::npos)
+        return fail("unterminated '{'");
+    const std::string inner = o0.substr(1, rb - 1);
+    const std::string tail = std::string(trim(o0.substr(rb + 1)));
+    int64_t laneIdx = -1;
+    if (!tail.empty()) {
+        if (tail.size() < 2 || tail.front() != '[' || tail.back() != ']')
+            return fail("unexpected text after '}'");
+        std::string lv = tail.substr(1, tail.size() - 2);
+        if (!parseImm(lv, laneIdx) || laneIdx < 0 || laneIdx > 15)
+            return fail("bad lane index '" + lv + "'");
+    }
+    struct LElem {
+        uint32_t n = 0;
+        bool arr = false;      // true = "vN.<lanes><e>", false = "vN.<e>"
+        VArr a;
+        char e = 0;
+    };
+    std::vector<LElem> els;
+    for (const auto& ep0 : splitOps(inner)) {
+        const std::string ep = std::string(trim(ep0));
+        if (ep.size() < 3 || ep[0] != 'v')
+            return fail("bad register '" + ep + "'");
+        const size_t dot = ep.find('.');
+        if (dot == std::string::npos || dot + 2 > ep.size())
+            return fail("bad register '" + ep + "'");
+        int64_t rn;
+        if (!parseImm(ep.substr(1, dot - 1), rn) || rn < 0 || rn > 31)
+            return fail("bad register '" + ep + "'");
+        LElem le;
+        le.n = static_cast<uint32_t>(rn);
+        const std::string rest = ep.substr(dot + 1);
+        if (rest.size() == 1 &&
+            (rest[0] == 'b' || rest[0] == 'h' || rest[0] == 's' ||
+             rest[0] == 'd')) {
+            le.e = rest[0];
+        } else {
+            VArr va;
+            if (!parseVArr(ep, va) || va.bits == 32)
+                return fail("bad arrangement '" + ep + "'");
+            le.arr = true;
+            le.a = va;
+        }
+        els.push_back(le);
+    }
+    if (els.empty()) return fail("empty register list");
+    // Structure registers are consecutive from the first (mod 32).
+    for (size_t i = 0; i < els.size(); ++i)
+        if (els[i].n != ((els[0].n + i) & 31))
+            return fail("registers must be consecutive");
+    const uint32_t rt = els[0].n;
+
+    bool anyArr = false, anyElem = false;
+    for (const auto& le : els) (le.arr ? anyArr : anyElem) = true;
+    if (anyArr && anyElem)
+        return fail("mixed arrangement/element registers");
+
+    // ---- memory operand: "[xn]" with optional ", #imm" / ", xM" tail -----
+    const std::string m = std::string(trim(ops[1]));
+    if (m.size() < 2 || m.front() != '[')
+        return fail("expected '[' memory operand");
+    const size_t close = m.find(']');
+    if (close == std::string::npos)
+        return fail("unterminated '['");
+    std::string merr;
+    uint32_t rn = 0;
+    if (!baseReg(trim(m.substr(1, close - 1)), rn, merr))
+        return fail(merr);
+    std::string mtail = std::string(trim(m.substr(close + 1)));
+    bool wb = false, postIsImm = false;
+    int64_t postImm = 0;
+    uint32_t postReg = 0;
+    if (!mtail.empty()) {
+        if (mtail.front() != ',')
+            return fail("unexpected text after ']'");
+        std::string pv = std::string(trim(mtail.substr(1)));
+        if (!pv.empty() && pv.front() == '#') {
+            if (!parseImm(pv, postImm))
+                return fail("bad post-index immediate '" + pv + "'");
+            postIsImm = true;
+        } else {
+            uint32_t is64 = 0, pr = 0;
+            if (!parseGpr(pv, is64, pr) || !is64 || pr > 30)
+                return fail("bad post-index register '" + pv + "'");
+            postReg = pr;
+        }
+        wb = true;
+    }
+
+    // ---- classify + encode ----------------------------------------------
+    const uint32_t count = static_cast<uint32_t>(els.size());
+    uint32_t Q = 0, esz = 0;         // element size code / arrangement Q
+    uint32_t opc4 = 0;               // multi-structure bits[15:12]
+    uint32_t opc3 = 0, S = 0, sz2 = 0, R = 0;
+    int64_t totalBytes = 0;
+    bool single = false;
+
+    if (anyArr) {
+        // Multi-structure contiguous/interleaved, or broadcast.
+        const std::string want = varrText(els[0].a);
+        for (const auto& le : els)
+            if (!le.arr || varrText(le.a) != want)
+                return fail("registers must share one arrangement");
+        esz = els[0].a.esz;
+        Q = els[0].a.Q;
+        if (bcast) {
+            if (count != digit)
+                return fail("register count does not match mnemonic");
+            opc3 = (count <= 2) ? 6u : 7u;
+            R = (count == 2 || count == 4) ? 1u : 0u;
+            totalBytes = static_cast<int64_t>(count) << esz;
+        } else {
+            if (laneIdx >= 0)
+                return fail("lane index only on single-structure forms");
+            if (digit == 1) {
+                // Contiguous: always prints "ld1"/"st1"; opc4 by count.
+                if (count < 1 || count > 4)
+                    return fail("contiguous forms take 1-4 registers");
+                opc4 = (count == 1) ? 7u : (count == 2) ? 0xAu
+                       : (count == 3) ? 6u : 2u;
+            } else {
+                // Interleaved: mnemonic digit == register count.
+                if (count != digit)
+                    return fail("register count does not match mnemonic");
+                opc4 = (digit == 2) ? 8u : (digit == 3) ? 4u : 0u;
+            }
+            totalBytes = static_cast<int64_t>(count) * (Q ? 16 : 8);
+        }
+    } else {
+        // Single structure: "vN.<e>" registers + "[lane]" index.
+        single = true;
+        if (count != digit)
+            return fail("register count does not match mnemonic");
+        if (laneIdx < 0) return fail("missing lane index");
+        const char e = els[0].e;
+        for (const auto& le : els)
+            if (le.arr || le.e != e)
+                return fail("registers must share one element size");
+        uint32_t grp;
+        const int64_t lane = laneIdx;
+        if (e == 'b') {
+            if (lane > 15) return fail("lane index out of range");
+            grp = 0; Q = (lane >= 8) ? 1u : 0u;
+            const uint32_t r = static_cast<uint32_t>(lane) & 7u;
+            S = (r >> 2) & 1u; sz2 = r & 3u;
+            esz = 0;
+        } else if (e == 'h') {
+            if (lane > 7) return fail("lane index out of range");
+            grp = 1; Q = static_cast<uint32_t>(lane) >> 2;
+            const uint32_t r = static_cast<uint32_t>(lane) & 3u;
+            S = (r >> 1) & 1u; sz2 = (r & 1u) << 1;   // bit10 must be 0
+            esz = 1;
+        } else if (e == 's') {
+            if (lane > 3) return fail("lane index out of range");
+            grp = 2; Q = static_cast<uint32_t>(lane) >> 1;
+            S = static_cast<uint32_t>(lane) & 1u; sz2 = 0;
+            esz = 2;
+        } else {                                   // 'd'
+            if (lane > 1) return fail("lane index out of range");
+            grp = 2; Q = static_cast<uint32_t>(lane);
+            S = 0; sz2 = 1;                        // bit10 set, bit11 clear
+            esz = 3;
+        }
+        opc3 = (grp << 1) | ((count >= 3) ? 1u : 0u);
+        R = (count == 2 || count == 4) ? 1u : 0u;
+        totalBytes = static_cast<int64_t>(count) << esz;
+    }
+
+    // Post-index: immediate must equal the total bytes transferred.
+    uint32_t rm = 0;
+    if (wb) {
+        if (postIsImm) {
+            if (postImm != totalBytes)
+                return fail("post-index immediate must be " +
+                            std::to_string(totalBytes));
+            rm = 31;
+        } else {
+            rm = postReg;
+        }
+    }
+
+    uint32_t w = (bcast || single) ? 0x0d000000u : 0x0c000000u;
+    w |= (Q << 30) | (static_cast<uint32_t>(isLoad) << 22) |
+         (static_cast<uint32_t>(wb) << 23) | (R << 21) | (rm << 16) |
+         (rn << 5) | rt;
+    if (bcast) {
+        w |= (opc3 << 13) | (esz << 10);           // S=0, size=esz
+    } else if (single) {
+        w |= (opc3 << 13) | (S << 12) | (sz2 << 10);
+    } else {
+        w |= (opc4 << 12) | (esz << 10);           // R stays 0
+    }
+    return one(w);
+}
+
 inline Result<std::vector<uint8_t>> encode(std::string_view text, Addr pc) {
     std::string s = lower(text);
     // mnemonic = up to first whitespace
@@ -1952,6 +2191,13 @@ inline Result<std::vector<uint8_t>> encode(std::string_view text, Addr pc) {
         bool vecHandled = false;
         auto vr = vecSimdAsm(mn, ops, vecHandled);
         if (vecHandled) return vr;
+    }
+
+    // ---- AdvSIMD structure load/store: ld1..ld4/st1..st4, ld1r..ld4r -----
+    {
+        bool ldstHandled = false;
+        auto vr = vecLdstAsm(mn, ops, ldstHandled);
+        if (ldstHandled) return vr;
     }
 
     // ---- system / hints / exceptions (no register operands) ---------------

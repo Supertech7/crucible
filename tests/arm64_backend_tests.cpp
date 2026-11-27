@@ -1750,8 +1750,66 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
         CHECK(l.stmts[0].dst == 0x4000);
     }
     {
-        // uzp1 (permute, no lane-wise form) -> intrinsic assign to v0.
+        // uzp1 (lane-wise tier 2) -> Concat-built assign to v0.
         DecodedInsn d = decWord(be, 0x4E021820);   // uzp1 v0.16b, v1.16b, v2.16b
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // sqadd v0.16b, v1.16b, v2.16b -> lane-wise saturating select.
+        DecodedInsn d = decWord(be, 0x4E220C20);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+        CHECK(l.stmts[0].value &&
+              l.stmts[0].value->kind == dc::Expr::Kind::Concat);
+    }
+    {
+        // uqsub v0.8h, v1.8h, v2.8h -> lane-wise saturating select.
+        DecodedInsn d = decWord(be, 0x6E622C20);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // addp v0.16b, v1.16b, v2.16b -> lane-wise pairwise sums.
+        DecodedInsn d = decWord(be, 0x4E22BC20);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // saddlp v0.8h, v1.16b -> pairwise widening add.
+        DecodedInsn d = decWord(be, 0x4E202820);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // uadalp v0.4s, v1.8h -> pairwise widening accumulate.
+        DecodedInsn d = decWord(be, 0x6E606820);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // trn2 v0.8h, v1.8h, v2.8h -> lane-wise permutation.
+        DecodedInsn d = decWord(be, 0x4E426820);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // zip2 v0.16b, v1.16b, v2.16b -> lane-wise permutation.
+        DecodedInsn d = decWord(be, 0x4E027820);
         LiftedInsn l = be.liftDecoded(d);
         CHECK(l.stmts.size() == 1);
         CHECK(l.stmts[0].kind == StmtKind::Assign);
@@ -2112,6 +2170,78 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
     expectAsmWord(be, "sqrdmlah v7.2s, v3.2s, v0.s[0]", 0x2F80D067u);
     expectAsmWord(be, "sqrdmlsh v7.2s, v3.2s, v0.s[0]", 0x2F80F067u);
 
+    // ---- AdvSIMD structure load/store assembler (capstone-verified) ------
+    // multiple structures, contiguous
+    expectAsmWord(be, "st1 {v0.16b}, [x0]", 0x4C007000u);
+    expectAsmWord(be, "st1 {v0.8b}, [x0]", 0x0C007000u);
+    expectAsmWord(be, "ld1 {v0.16b}, [x0]", 0x4C407000u);
+    expectAsmWord(be, "ld1 {v0.8b}, [x0]", 0x0C407000u);
+    expectAsmWord(be, "ld1 {v0.16b}, [x0], #16", 0x4CDF7000u);
+    expectAsmWord(be, "st1 {v0.16b}, [x0], #16", 0x4C9F7000u);
+    expectAsmWord(be, "st1 {v0.16b}, [x0], x30", 0x4C9E7000u);
+    expectAsmWord(be, "ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [x0], x0",
+                  0x4CC02000u);
+    expectAsmWord(be, "ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [x0], #64",
+                  0x4CDF2000u);
+    expectAsmWord(be, "ld1 {v0.16b, v1.16b, v2.16b}, [x0], #48",
+                  0x4CDF6000u);
+    expectAsmWord(be, "ld1 {v0.16b, v1.16b}, [x0], #32", 0x4CDFA000u);
+    // multiple structures, interleaved
+    expectAsmWord(be, "ld4 {v0.16b, v1.16b, v2.16b, v3.16b}, [x0], #64",
+                  0x4CDF0000u);
+    expectAsmWord(be, "st4 {v0.16b, v1.16b, v2.16b, v3.16b}, [x0], #64",
+                  0x4C9F0000u);
+    expectAsmWord(be, "ld3 {v0.16b, v1.16b, v2.16b}, [x0], #48",
+                  0x4CDF4000u);
+    expectAsmWord(be, "ld2 {v0.16b, v1.16b}, [x0], #32", 0x4CDF8000u);
+    expectAsmWord(be, "ld4 {v0.8b, v1.8b, v2.8b, v3.8b}, [x0], #32",
+                  0x0CDF0000u);
+    // single structure, lane-indexed
+    expectAsmWord(be, "st1 {v0.b}[8], [x0]", 0x4D000000u);
+    expectAsmWord(be, "ld1 {v0.b}[8], [x0]", 0x4D400000u);
+    expectAsmWord(be, "ld3 {v0.b, v1.b, v2.b}[8], [x0]", 0x4D402000u);
+    expectAsmWord(be, "ld4 {v0.b, v1.b, v2.b, v3.b}[8], [x0]",
+                  0x4D602000u);
+    expectAsmWord(be, "st2 {v0.b, v1.b}[8], [x0]", 0x4D200000u);
+    expectAsmWord(be, "ld1 {v0.h}[6], [x0]", 0x4D405000u);
+    expectAsmWord(be, "st1 {v0.s}[3], [x0]", 0x4D009000u);
+    expectAsmWord(be, "ld3 {v0.s, v1.s, v2.s}[2], [x0]", 0x4D40A000u);
+    expectAsmWord(be, "st3 {v0.b, v1.b, v2.b}[12], [x0], #3", 0x4D9F3000u);
+    expectAsmWord(be, "st3 {v0.h, v1.h, v2.h}[6], [x0], #6", 0x4D9F7000u);
+    expectAsmWord(be, "ld4 {v0.h, v1.h, v2.h, v3.h}[6], [x0], #8",
+                  0x4DFF7000u);
+    expectAsmWord(be, "ld4 {v0.b, v1.b, v2.b, v3.b}[12], [x0], #4",
+                  0x4DFF3000u);
+    expectAsmWord(be, "ld1 {v0.b}[8], [x0], x0", 0x4DC00000u);
+    expectAsmWord(be, "ld4 {v0.h, v1.h, v2.h, v3.h}[4], [x0], x0",
+                  0x4DE06000u);
+    expectAsmWord(be, "ld3 {v0.h, v1.h, v2.h}[2], [x0]", 0x0D407000u);
+    // broadcast (replicate) loads
+    expectAsmWord(be, "ld1r {v0.8b}, [x0]", 0x0D40C000u);
+    expectAsmWord(be, "ld1r {v0.16b}, [x0]", 0x4D40C000u);
+    expectAsmWord(be, "ld2r {v0.8b, v1.8b}, [x0]", 0x0D60C000u);
+    expectAsmWord(be, "ld2r {v0.16b, v1.16b}, [x0]", 0x4D60C000u);
+    expectAsmWord(be, "ld3r {v0.16b, v1.16b, v2.16b}, [x0]", 0x4D40E000u);
+    expectAsmWord(be, "ld1r {v0.8b}, [x0], x0", 0x0DC0C000u);
+    expectAsmWord(be, "ld1r {v0.4h}, [x0]", 0x0D40C400u);
+    expectAsmWord(be, "ld1 {v0.b}[0], [x0], x28", 0x0DDC0000u);
+    // saturating / pairwise / permute three-same + misc (capstone 5.0.7)
+    expectAsmWord(be, "sqadd v0.16b, v1.16b, v2.16b", 0x4E220C20u);
+    expectAsmWord(be, "sqadd v0.4s, v1.4s, v2.4s", 0x4EA20C20u);
+    expectAsmWord(be, "uqadd v0.8h, v1.8h, v2.8h", 0x6E620C20u);
+    expectAsmWord(be, "sqsub v0.16b, v1.16b, v2.16b", 0x4E222C20u);
+    expectAsmWord(be, "uqsub v0.8h, v1.8h, v2.8h", 0x6E622C20u);
+    expectAsmWord(be, "addp v0.16b, v1.16b, v2.16b", 0x4E22BC20u);
+    expectAsmWord(be, "addp v0.4s, v1.4s, v2.4s", 0x4EA2BC20u);
+    expectAsmWord(be, "saddlp v0.8h, v1.16b", 0x4E202820u);
+    expectAsmWord(be, "uaddlp v0.4s, v1.8h", 0x6E602820u);
+    expectAsmWord(be, "sadalp v0.8h, v1.16b", 0x4E206820u);
+    expectAsmWord(be, "uadalp v0.4s, v1.8h", 0x6E606820u);
+    expectAsmWord(be, "saddlp v0.4h, v1.8b", 0x0E202820u);
+    expectAsmWord(be, "uzp2 v0.4s, v1.4s, v2.4s", 0x4E825820u);
+    expectAsmWord(be, "trn2 v0.8h, v1.8h, v2.8h", 0x4E426820u);
+    expectAsmWord(be, "zip2 v0.16b, v1.16b, v2.16b", 0x4E027820u);
+
     // Assemble -> decode -> disasm -> re-assemble round-trips.
     static const char* const kAsmCases[] = {
         "mov x0, #0",
@@ -2356,6 +2486,55 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
         "fmlal v10.2s, v11.2h, v12.h[2]",
         "fmlsl2 v13.4s, v14.4h, v15.h[3]",
         "fmla v16.2d, v17.2d, v18.d[1]",
+        // AdvSIMD structure load/store round-trips (disasm text re-assembles).
+        "st1 {v0.16b}, [x0]",
+        "ld1 {v0.8b}, [x0]",
+        "ld1 {v0.16b}, [x0], #16",
+        "st1 {v0.16b}, [x0], x30",
+        "ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [x0], x0",
+        "ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [x0], #64",
+        "ld4 {v0.16b, v1.16b, v2.16b, v3.16b}, [x0], #64",
+        "st4 {v0.16b, v1.16b, v2.16b, v3.16b}, [x0], #64",
+        "ld3 {v0.16b, v1.16b, v2.16b}, [x0], #48",
+        "ld2 {v0.16b, v1.16b}, [x0], #32",
+        "ld4 {v0.8b, v1.8b, v2.8b, v3.8b}, [x0], #32",
+        "st1 {v0.b}[8], [x0]",
+        "ld1 {v0.b}[8], [x0]",
+        "ld3 {v0.b, v1.b, v2.b}[8], [x0]",
+        "ld4 {v0.b, v1.b, v2.b, v3.b}[8], [x0]",
+        "st2 {v0.b, v1.b}[8], [x0]",
+        "ld1 {v0.h}[6], [x0]",
+        "st1 {v0.s}[3], [x0]",
+        "ld3 {v0.s, v1.s, v2.s}[2], [x0]",
+        "st3 {v0.b, v1.b, v2.b}[12], [x0], #3",
+        "st3 {v0.h, v1.h, v2.h}[6], [x0], #6",
+        "ld4 {v0.h, v1.h, v2.h, v3.h}[6], [x0], #8",
+        "ld4 {v0.b, v1.b, v2.b, v3.b}[12], [x0], #4",
+        "ld1 {v0.b}[8], [x0], x0",
+        "ld4 {v0.h, v1.h, v2.h, v3.h}[4], [x0], x0",
+        "ld3 {v0.h, v1.h, v2.h}[2], [x0]",
+        "ld1r {v0.8b}, [x0]",
+        "ld1r {v0.16b}, [x0]",
+        "ld2r {v0.8b, v1.8b}, [x0]",
+        "ld2r {v0.16b, v1.16b}, [x0]",
+        "ld3r {v0.16b, v1.16b, v2.16b}, [x0]",
+        "ld1r {v0.8b}, [x0], x0",
+        "ld1r {v0.4h}, [x0]",
+        "ld1 {v0.b}[0], [x0], x28",
+        "sqadd v0.16b, v1.16b, v2.16b",
+        "uqadd v0.8h, v1.8h, v2.8h",
+        "sqsub v0.16b, v1.16b, v2.16b",
+        "uqsub v0.8h, v1.8h, v2.8h",
+        "addp v0.16b, v1.16b, v2.16b",
+        "addp v0.4s, v1.4s, v2.4s",
+        "saddlp v0.8h, v1.16b",
+        "uaddlp v0.4s, v1.8h",
+        "sadalp v0.8h, v1.16b",
+        "uadalp v0.4s, v1.8h",
+        "saddlp v0.4h, v1.8b",
+        "uzp2 v0.4s, v1.4s, v2.4s",
+        "trn2 v0.8h, v1.8h, v2.8h",
+        "zip2 v0.16b, v1.16b, v2.16b",
     };
     for (const char* t : kAsmCases) expectAsmRoundTrip(be, t);
 

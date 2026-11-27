@@ -275,10 +275,18 @@ bool vecThreeSameLane(const Insn& in, LiftedInsn& out) {
     bool fp = false; bool isD = false;
     bool isMinMax = false; bool wantMax = false; bool wantS = true;
     bool isMul = false, isMla = false, isMls = false;
+    bool isSat = false, satAdd = true, satSgn = true;  // sq*/uq* add/sub
+    bool isPairwise = false;                            // addp
     // classify
     std::string m(mn);
-    if (m == "add" || m == "sub" || m == "and" || m == "orr" || m == "eor" ||
-        m == "bic" || m == "orn") {
+    if (m == "sqadd" || m == "uqadd" || m == "sqsub" || m == "uqsub") {
+        isSat = true;
+        satAdd = (m == "sqadd" || m == "uqadd");
+        satSgn = (m == "sqadd" || m == "sqsub");
+    } else if (m == "addp") {
+        isPairwise = true;
+    } else if (m == "add" || m == "sub" || m == "and" || m == "orr" ||
+               m == "eor" || m == "bic" || m == "orn") {
         if (m == "add") bop = BinOp::Add;
         else if (m == "sub") bop = BinOp::Sub;
         else { logical = true;
@@ -373,6 +381,23 @@ bool vecThreeSameLane(const Insn& in, LiftedInsn& out) {
         return true;
     }
 
+    if (isPairwise) {
+        // addp: dst = pairwise sums of Vn (low half) then Vm (high half).
+        const int half = lanes / 2;
+        std::vector<ExprPtr> pr;
+        for (int i = 0; i < lanes; ++i) {
+            const bool hi = (i >= half);
+            const int base = hi ? 2 * (i - half) : 2 * i;
+            const ExprPtr& src = hi ? vb : va;
+            pr.push_back(Expr::makeBin(
+                BinOp::Add, vLane(src, base, esz),
+                vLane(src, base + 1, esz)));
+        }
+        out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                                             vJoin(std::move(pr))));
+        return true;
+    }
+
     for (int i = 0; i < lanes; ++i) {
         ExprPtr a = la[i], b = lb[i], r;
         if (logical) {
@@ -407,6 +432,33 @@ bool vecThreeSameLane(const Insn& in, LiftedInsn& out) {
             r = Expr::makeSelect(cond, a, b);
         } else if (isMul) {
             r = Expr::makeBin(BinOp::Mul, a, b);
+        } else if (isSat) {
+            // sqadd/uqadd/sqsub/uqsub: wrapped lane op selected against the
+            // saturation bound by the carry/overflow flag of the same op.
+            ExprPtr sum = Expr::makeBin(satAdd ? BinOp::Add : BinOp::Sub,
+                                        a, b);
+            const uint64_t laneMask =
+                (esz >= 64) ? ~0ull : ((1ull << esz) - 1);
+            if (satSgn) {
+                ExprPtr ovf = Expr::makeFlag(
+                    satAdd ? FlagOp::OverflowAdd : FlagOp::OverflowSub,
+                    a, b);
+                // On overflow the result is MIN/MAX by the sign of `a`
+                // (overflow requires operands of like sign for add, and
+                // the differing-sign case for sub).
+                ExprPtr neg = Expr::makeBin(BinOp::Lt, a, vZero(esz));
+                const uint64_t sMin = uint64_t{1} << (esz - 1);
+                ExprPtr sat = Expr::makeSelect(
+                    std::move(neg), vImm(sMin, esz),
+                    vImm(sMin - 1, esz));
+                r = Expr::makeSelect(std::move(ovf), std::move(sat),
+                                     std::move(sum));
+            } else {
+                ExprPtr cf = Expr::makeFlag(
+                    satAdd ? FlagOp::CarryAdd : FlagOp::CarrySub, a, b);
+                r = Expr::makeSelect(std::move(cf),
+                                     vImm(laneMask, esz), std::move(sum));
+            }
         } else if (isMla || isMls) {
             // mla/mls accumulate into vd (read old vd lane).
             ExprPtr acc = vLane(vreg(in.rd), i, esz);
@@ -711,12 +763,98 @@ bool vecIndexedLane(const Insn& in, LiftedInsn& out) {
     return false;
 }
 
+// VecMisc pairwise long ops: saddlp/uaddlp (widening pairwise add) and
+// sadalp/uadalp (same, accumulating into vd). dst lanes are one element
+// size wider with half the source count; 's' sign-extends, 'u' zero-
+// extends each source element before the pairwise add.
+bool vecMiscLane(const Insn& in, LiftedInsn& out) {
+    const bool Q = in.is64;
+    const uint32_t U = in.invert ? 1u : 0u;
+    const uint32_t sz = in.size;
+    const char* mn = kVecMiscTab[U][sz][in.opc][in.aux];
+    if (!mn || !*mn) return false;
+    std::string m(mn);
+    if (m.size() > 1 && m.back() == '2' && m != "rev32") m.pop_back();
+    bool acc = false, sgn;
+    if (m == "saddlp") sgn = true;
+    else if (m == "uaddlp") sgn = false;
+    else if (m == "sadalp") { sgn = true; acc = true; }
+    else if (m == "uadalp") { sgn = false; acc = true; }
+    else return false;
+    if (sz >= 3) return false;      // .d sources have no wider dst form
+    const int seb = 8 << sz;        // source element bits
+    const int deb = seb * 2;        // destination element bits
+    const int nsrc = vecLanes(Q, sz);
+    const int ndst = nsrc / 2;
+    const ExprPtr vn = vreg(in.rn);
+    const auto wide = [&](int idx) -> ExprPtr {
+        ExprPtr e = vLane(vn, idx, seb);
+        return sgn ? Expr::makeSignExt(std::move(e), deb)
+                   : Expr::makeZeroExt(std::move(e), deb);
+    };
+    std::vector<ExprPtr> lr;
+    for (int i = 0; i < ndst; ++i) {
+        ExprPtr s = Expr::makeBin(BinOp::Add, wide(2 * i), wide(2 * i + 1));
+        if (acc) s = Expr::makeBin(BinOp::Add, vLane(vreg(in.rd), i, deb),
+                                   std::move(s));
+        lr.push_back(std::move(s));
+    }
+    out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                                         vJoin(std::move(lr))));
+    return true;
+}
+
+// VecPermute lane-wise: uzp1/uzp2/trn1/trn2/zip1/zip2 are pure lane
+// permutations (element size = size field, Q selects 64/128-bit).
+// tbl/tbx/ext/copy forms stay on the intrinsic path.
+bool vecPermuteLane(const Insn& in, LiftedInsn& out) {
+    const bool Q = in.is64;
+    const uint32_t U = in.invert ? 1u : 0u;
+    const uint32_t sz = in.size;
+    const char* mn = kVecPermName[U][sz][in.opc];
+    if (!mn || !*mn) return false;
+    std::string m(mn);
+    if (m != "uzp1" && m != "uzp2" && m != "trn1" && m != "trn2" &&
+        m != "zip1" && m != "zip2")
+        return false;
+    const int eb = 8 << sz;
+    const int n = vecLanes(Q, sz);
+    const int half = n / 2;
+    const ExprPtr va = vreg(in.rn), vb = vreg(in.rm);
+    std::vector<ExprPtr> lr(n);
+    for (int i = 0; i < n; ++i) {
+        int src = -1;   // element index into va/vb
+        bool useB = false;
+        if (m == "zip1") {
+            if (i % 2 == 0) { src = i / 2; }        // dst[2i] = a[i]
+            else { src = i / 2; useB = true; }     // dst[2i+1] = b[i]
+        } else if (m == "zip2") {
+            if (i % 2 == 0) { src = half + i / 2; }
+            else { src = half + i / 2; useB = true; }
+        } else if (m == "uzp1" || m == "uzp2") {
+            const int off = (m == "uzp1") ? 0 : 1;
+            if (i < half) src = 2 * i + off;
+            else { src = 2 * (i - half) + off; useB = true; }
+        } else {                                     // trn1 / trn2
+            // dst[2i] = src1[i], dst[2i+1] = src1[half+i]; trn2 uses vb.
+            src = (i % 2 == 0) ? i / 2 : half + i / 2;
+            useB = (m == "trn2");
+        }
+        lr[i] = vLane(useB ? vb : va, src, eb);
+    }
+    out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                                         vJoin(std::move(lr))));
+    return true;
+}
+
 // Generic vector lift: lane-wise where possible, else one intrinsic.
 void liftVec(const Insn& in, LiftedInsn& out) {
     if (in.op == Op::VecThreeSame && vecThreeSameLane(in, out)) return;
     if (in.op == Op::VecModImm && vecModImmLane(in, out)) return;
     if (in.op == Op::VecShiftImm && vecShiftImmLane(in, out)) return;
     if (in.op == Op::VecIndexed && vecIndexedLane(in, out)) return;
+    if (in.op == Op::VecMisc && vecMiscLane(in, out)) return;
+    if (in.op == Op::VecPermute && vecPermuteLane(in, out)) return;
     // Fallback: emit a single intrinsic preserving the operation. Args are
     // the raw source registers; the selector packs group+params.
     std::vector<ExprPtr> args;
