@@ -4699,6 +4699,213 @@ void testBinaryImagePe() {
         if (res) CHECK(res->arch() == dc::ArchId::RV32);
         std::remove(path);
     }
+
+    // ---- PE32+ fixture: TLS callbacks, bound imports, forwarded
+    // export, ordinal + bound-IAT import thunks ----
+    // Same skeleton as the main fixture: .text RX @RVA 0x1000 (raw
+    // 0x200 @0x200), .data RW @RVA 0x2000 (raw 0x400 @0x400, vsize
+    // 0x500 so RVA 0x23C0 stays file-backed). All directories live in
+    // .data:
+    //   [0] export @0x2000 size 0x100: "fwd" -> funcs[0]=0x20C0 which
+    //       points inside the export dir at "NTDLL.RtlFoo" (forward).
+    //   [1] import @0x2100 size 0x140: desc0 has OFT=0 -> bound IAT of
+    //       absolute VAs (skipped, not fatal); desc1 ILT/IAT with an
+    //       ordinal thunk and a hint/name thunk for KERNEL32.dll.
+    //   [9] TLS @0x2300 size 40: AddressOfCallBacks -> VA array @0x23C0
+    //       (exec .text callback + .data callback + NUL).
+    //   [11] bound @0x2340 size 16: one descriptor naming "BINDTEST.dll".
+    {
+        std::vector<uint8_t> b(0x800, 0);
+        const auto put16 = [&](size_t o, uint16_t v) {
+            b[o] = static_cast<uint8_t>(v);
+            b[o + 1] = static_cast<uint8_t>(v >> 8);
+        };
+        const auto put32 = [&](size_t o, uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+        const auto put64 = [&](size_t o, uint64_t v) {
+            for (int i = 0; i < 8; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+        const auto putStr = [&](size_t o, const char* s) {
+            for (size_t i = 0; s[i]; ++i)
+                b[o + i] = static_cast<uint8_t>(s[i]);
+            b[o + std::strlen(s)] = 0;
+        };
+
+        b[0] = 'M'; b[1] = 'Z';
+        put32(0x3c, 0x80);
+        b[0x80] = 'P'; b[0x81] = 'E'; b[0x82] = 0; b[0x83] = 0;
+        put16(0x84, 0x8664);
+        put16(0x86, 2);
+        put16(0x94, 0xF0);
+        put16(0x96, 0x0002);
+        const size_t oh = 0x98;
+        put16(oh + 0, 0x20b);
+        put32(oh + 16, 0x1000);
+        put64(oh + 24, 0x140000000ull);
+        put32(oh + 32, 0x1000);
+        put32(oh + 36, 0x200);
+        put32(oh + 56, 0x3000);
+        put32(oh + 60, 0x200);
+        put32(oh + 108, 16);
+        const size_t dd = oh + 112;
+        put32(dd + 0 * 8, 0x2000);   // [0] export
+        put32(dd + 0 * 8 + 4, 0x100);
+        put32(dd + 1 * 8, 0x2100);   // [1] import
+        put32(dd + 1 * 8 + 4, 0x140);
+        put32(dd + 9 * 8, 0x2300);   // [9] TLS
+        put32(dd + 9 * 8 + 4, 40);
+        put32(dd + 11 * 8, 0x2340);  // [11] bound imports
+        put32(dd + 11 * 8 + 4, 16);
+
+        const size_t st = 0x188;
+        std::memcpy(&b[st], ".text", 6);
+        put32(st + 8, 0x10);
+        put32(st + 12, 0x1000);
+        put32(st + 16, 0x200);
+        put32(st + 20, 0x200);
+        put32(st + 36, 0x60000020);
+        std::memcpy(&b[st + 40], ".data", 6);
+        put32(st + 40 + 8, 0x500);   // VirtualSize covers to RVA 0x2500
+        put32(st + 40 + 12, 0x2000);
+        put32(st + 40 + 16, 0x400);
+        put32(st + 40 + 20, 0x400);
+        put32(st + 40 + 36, 0xC0000040);
+        b[0x200] = 0xC3;
+
+        // .data raw @0x400 == RVA 0x2000.
+        const auto dataOff = [](uint32_t rva) {
+            return 0x400 + (rva - 0x2000);
+        };
+        // Export dir @0x2000 (dirSize 0x100 covers the forward string
+        // at 0x20C0).
+        put32(dataOff(0x2000) + 12, 0x2090);  // Name -> "fwdtest.dll"
+        put32(dataOff(0x2000) + 16, 1);
+        put32(dataOff(0x2000) + 20, 1);
+        put32(dataOff(0x2000) + 24, 1);
+        put32(dataOff(0x2000) + 28, 0x2070);  // AddressOfFunctions
+        put32(dataOff(0x2000) + 32, 0x2074);  // AddressOfNames
+        put32(dataOff(0x2000) + 36, 0x2078);  // AddressOfNameOrdinals
+        put32(dataOff(0x2070), 0x20C0);       // funcs[0] -> forwarder str
+        put32(dataOff(0x2074), 0x2088);       // names[0] -> "fwd"
+        put16(dataOff(0x2078), 0);
+        putStr(dataOff(0x2088), "fwd");
+        putStr(dataOff(0x2090), "fwdtest.dll");
+        putStr(dataOff(0x20C0), "NTDLL.RtlFoo");
+
+        // Import dir @0x2100: desc0 = bound IAT (OFT=0, IAT of absolute
+        // VAs -> skipped gracefully); desc1 = KERNEL32 with ordinal +
+        // hint/name thunks.
+        // desc0 @0x2100: OFT=0, Name=0x2140, FT=0x2180.
+        put32(dataOff(0x2100) + 12, 0x2140);
+        put32(dataOff(0x2100) + 16, 0x2180);
+        put64(dataOff(0x2180), 0x00007ff800001234ull);
+        put64(dataOff(0x2188), 0x00007ff800005678ull);
+        put64(dataOff(0x2190), 0);
+        putStr(dataOff(0x2140), "OLE32.dll");
+        // desc1 @0x2114: OFT=0x21A0, Name=0x2160, FT=0x21C0.
+        put32(dataOff(0x2114) + 0, 0x21A0);
+        put32(dataOff(0x2114) + 12, 0x2160);
+        put32(dataOff(0x2114) + 16, 0x21C0);
+        // ILT @0x21A0: ordinal 5, hint/name @0x2200, terminator.
+        put64(dataOff(0x21A0), 0x8000000000000005ull);
+        put64(dataOff(0x21A8), 0x2200);
+        put64(dataOff(0x21B0), 0);
+        put64(dataOff(0x21C0), 0x8000000000000005ull);
+        put64(dataOff(0x21C8), 0x2200);
+        put64(dataOff(0x21D0), 0);
+        putStr(dataOff(0x2160), "KERNEL32.dll");
+        put16(dataOff(0x2200), 0);
+        putStr(dataOff(0x2202), "ExitProcess");
+
+        // TLS dir @0x2300 (IMAGE_TLS_DIRECTORY64, 40 bytes): only
+        // AddressOfCallBacks @+24 matters -> VA 0x1400023C0 (RVA
+        // 0x23C0). Callback array: exec .text VA, .data VA, NUL.
+        put64(dataOff(0x2300) + 24, 0x1400023C0ull);
+        put64(dataOff(0x23C0), 0x140001000ull);
+        put64(dataOff(0x23C8), 0x140002100ull);
+        put64(dataOff(0x23D0), 0);
+
+        // Bound-import dir @0x2340: {TimeDateStamp, NameOff=0x10,
+        // NumFwd=0} then zero terminator; name at dirRva+0x10=0x2350.
+        put32(dataOff(0x2340) + 0, 0x11223344u);
+        put16(dataOff(0x2340) + 4, 0x10);
+        put16(dataOff(0x2340) + 6, 0);
+        putStr(dataOff(0x2350), "BINDTEST.dll");
+
+        const char* path = "dc_test_pe_tls.exe";
+        writeBin(path, b);
+        auto res = dc::BinaryImage::loadPe(path);
+        CHECK(res.has_value());
+        if (!res) {
+            std::cerr << "testBinaryImagePe tls/bound load failed: "
+                      << res.error << "\n";
+            std::remove(path);
+            return;
+        }
+        const dc::BinaryImage& img = *res;
+
+        // Forwarded export: "fwd" is External (no local address) and
+        // the forwarder target appears as an External import.
+        bool fwdExp = false;
+        for (const auto& s : img.exports) {
+            if (s.name == "fwd" &&
+                s.kind == dc::SymbolKind::External && s.value == 0)
+                fwdExp = true;
+        }
+        CHECK(fwdExp);
+        bool fwdImp = false;
+        for (const auto& s : img.imports) {
+            if (s.name == "NTDLL.RtlFoo" &&
+                s.kind == dc::SymbolKind::External)
+                fwdImp = true;
+        }
+        CHECK(fwdImp);
+
+        // Imports: ordinal + named KERNEL32 thunks; the bound OLE32
+        // IAT produced no "dll.func" symbols; bound dir added the
+        // bare "BINDTEST.dll" dependency name (imports[] only).
+        bool impOrd = false, impExit = false, impOle = false,
+             impBind = false, bindInSymbols = false;
+        for (const auto& s : img.imports) {
+            if (s.name == "KERNEL32.dll.#5" &&
+                s.kind == dc::SymbolKind::External)
+                impOrd = true;
+            if (s.name == "KERNEL32.dll.ExitProcess" &&
+                s.kind == dc::SymbolKind::External)
+                impExit = true;
+            if (s.name.find("OLE32.dll.") == 0) impOle = true;
+            if (s.name == "BINDTEST.dll" &&
+                s.kind == dc::SymbolKind::External)
+                impBind = true;
+        }
+        CHECK(impOrd);
+        CHECK(impExit);
+        CHECK(!impOle);
+        CHECK(impBind);
+        for (const auto& s : img.symbols) {
+            if (s.name == "BINDTEST.dll") bindInSymbols = true;
+        }
+        CHECK(!bindInSymbols);
+
+        // TLS callbacks: .text VA -> Function, .data VA -> Object.
+        bool cbFn = false, cbObj = false;
+        for (const auto& s : img.symbols) {
+            if (s.name == ".tls_callback.0" &&
+                s.kind == dc::SymbolKind::Function &&
+                s.value == 0x140001000ull)
+                cbFn = true;
+            if (s.name == ".tls_callback.1" &&
+                s.kind == dc::SymbolKind::Object &&
+                s.value == 0x140002100ull)
+                cbObj = true;
+        }
+        CHECK(cbFn);
+        CHECK(cbObj);
+        std::remove(path);
+    }
 }
 
 void testBinaryImageMachO() {
@@ -5278,6 +5485,368 @@ void testBinaryImageMachO() {
         auto v = res->view(0x100000000ull, 1);
         CHECK(v.has_value());
         if (v) CHECK((*v)[0] == 0xa5);
+        std::remove(path);
+    }
+
+    // ---- thin Mach-O-64 LE: LC_DYLD_INFO_ONLY bind/rebase streams,
+    // export trie, LC_FUNCTION_STARTS, LC_SUB_FRAMEWORK ----
+    // Layout: header(0x20) | cmds(0x1A0) -> 0x1C0 | __TEXT file
+    // 0x200-0x2FF | __DATA file 0x300-0x3FF | dyld payloads 0x400+.
+    // No LC_SYMTAB: all names come from the dyld metadata.
+    {
+        std::vector<uint8_t> b(0x600, 0);
+        const auto put16 = [&](size_t o, uint16_t v) {
+            b[o] = static_cast<uint8_t>(v);
+            b[o + 1] = static_cast<uint8_t>(v >> 8);
+        };
+        const auto put32 = [&](size_t o, uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+        const auto put64 = [&](size_t o, uint64_t v) {
+            for (int i = 0; i < 8; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+        const auto putStr = [&](size_t o, const char* s) {
+            for (size_t i = 0; s[i]; ++i)
+                b[o + i] = static_cast<uint8_t>(s[i]);
+            b[o + std::strlen(s)] = 0;
+        };
+
+        // mach_header_64 @0: LE64 magic, arm64, MH_EXECUTE, ncmds=5,
+        // sizeofcmds = seg64(152) + seg64(152) + dyld_info(48) +
+        // funcstarts(16) + subframework(72) = 440 = 0x1B8.
+        b[0] = 0xcf; b[1] = 0xfa; b[2] = 0xed; b[3] = 0xfe;
+        put32(4, 0x0100000c);   // CPU_TYPE_ARM64
+        put32(8, 0);
+        put32(12, 2);          // MH_EXECUTE
+        put32(16, 5);          // ncmds
+        put32(20, 440);        // sizeofcmds
+        put32(24, 0);
+        put32(28, 0);
+
+        // LC_SEGMENT_64 __TEXT @0x20 (cmdsize 152, 1 section __text).
+        size_t c = 0x20;
+        put32(c + 0, 0x19);
+        put32(c + 4, 152);
+        std::memcpy(&b[c + 8], "__TEXT", 6);
+        put64(c + 24, 0x100000000ull);
+        put64(c + 32, 0x100);
+        put64(c + 40, 0x200);
+        put64(c + 48, 0x100);
+        put32(c + 56, 5);
+        put32(c + 60, 5);
+        put32(c + 64, 1);
+        put32(c + 68, 0);
+        size_t s = c + 72;
+        std::memcpy(&b[s], "__text", 6);
+        std::memcpy(&b[s + 16], "__TEXT", 6);
+        put64(s + 32, 0x100000000ull);
+        put64(s + 40, 0x40);
+        put32(s + 48, 0x200);
+        put32(s + 64, 0x80000000u);
+
+        // LC_SEGMENT_64 __DATA @0xB8 (cmdsize 152, 1 section __data).
+        c = 0xb8;
+        put32(c + 0, 0x19);
+        put32(c + 4, 152);
+        std::memcpy(&b[c + 8], "__DATA", 6);
+        put64(c + 24, 0x100001000ull);
+        put64(c + 32, 0x100);
+        put64(c + 40, 0x300);
+        put64(c + 48, 0x100);
+        put32(c + 56, 3);
+        put32(c + 60, 3);
+        put32(c + 64, 1);
+        put32(c + 68, 0);
+        s = c + 72;
+        std::memcpy(&b[s], "__data", 6);
+        std::memcpy(&b[s + 16], "__DATA", 6);
+        put64(s + 32, 0x100001000ull);
+        put64(s + 40, 0x40);
+        put32(s + 48, 0x300);
+        put32(s + 64, 0);
+
+        // LC_DYLD_INFO_ONLY @0x150 (cmd = 0x80000022 -> masked 0x22,
+        // cmdsize 48). Fields: rebase@0x420/4, bind@0x400/24,
+        // weak/lazy absent, export trie@0x440/38.
+        c = 0x150;
+        put32(c + 0, 0x80000022u);
+        put32(c + 4, 48);
+        put32(c + 8, 0x420);    // rebase_off
+        put32(c + 12, 4);       // rebase_size
+        put32(c + 16, 0x400);   // bind_off
+        put32(c + 24, 0);       // weak_bind_off
+        put32(c + 32, 0);       // lazy_bind_off
+        put32(c + 40, 0x440);   // export_off
+        put32(c + 44, 38);      // export_size
+        put32(c + 20, 24);      // bind_size (written out of order)
+
+        // LC_FUNCTION_STARTS @0x180 (linkedit_data_command, cmdsize 16):
+        // dataoff=0x480, datasize=2.
+        c = 0x180;
+        put32(c + 0, 0x26);
+        put32(c + 4, 16);
+        put32(c + 8, 0x480);
+        put32(c + 12, 2);
+
+        // LC_SUB_FRAMEWORK @0x190 (dylib_command, cmdsize 72): name
+        // offset 24 -> "@rpath/LibSub.framework/Versions/A/LibSub".
+        c = 0x190;
+        put32(c + 0, 0x12);
+        put32(c + 4, 72);
+        put32(c + 8, 24);
+        putStr(c + 24, "@rpath/LibSub.framework/Versions/A/LibSub");
+
+        // Segment bytes.
+        b[0x200] = 0xd503201f;  // nop
+
+        // Bind stream @0x400 (24 bytes):
+        //   SET_SEGMENT_AND_OFFSET_ULEB seg=1 off=0x40
+        //   SET_SYMBOL "_printf" ; DO_BIND          -> 0x100001040
+        //   SET_SYMBOL "_malloc" ; DO_BIND_ADD_ADDR_ULEB +8 -> 0x100001048
+        //   DONE
+        {
+            const uint8_t bs[] = {
+                0x71, 0x40,
+                0x40, '_', 'p', 'r', 'i', 'n', 't', 'f', 0,
+                0x90,
+                0x40, '_', 'm', 'a', 'l', 'l', 'o', 'c', 0,
+                0xa0, 0x08,
+                0x00};
+            std::memcpy(&b[0x400], bs, sizeof(bs));
+        }
+        // Rebase stream @0x420 (4 bytes): SET_SEGMENT_AND_OFFSET_ULEB
+        // seg=0 off=0x10 ; DO_REBASE_IMM_TIMES imm=1 (2 sites at
+        // 0x100000010/0x100000018) ; DONE.
+        {
+            const uint8_t rs[] = {0x70, 0x10, 0x91, 0x00};
+            std::memcpy(&b[0x420], rs, sizeof(rs));
+        }
+        // Export trie @0x440 (38 bytes): root -> "_main" (regular,
+        // addr offset 0) and "_reexp" (REEXPORT ordinal 1, name
+        // "LibSys._real").
+        {
+            const uint8_t tr[] = {
+                0x00, 0x02,                          // root: term 0, 2 kids
+                '_', 'm', 'a', 'i', 'n', 0, 0x11,     // edge "_main" -> 17
+                '_', 'r', 'e', 'e', 'x', 'p', 0, 0x15,// edge "_reexp" -> 21
+                // node @17 "_main": termSize=2, flags=0, addr=0, kids=0
+                0x02, 0x00, 0x00, 0x00,
+                // node @21 "_reexp": termSize=15, flags=8, ord=1,
+                // "LibSys._real\0", kids=0
+                0x0f, 0x08, 0x01,
+                'L', 'i', 'b', 'S', 'y', 's', '.', '_',
+                'r', 'e', 'a', 'l', 0,
+                0x00};
+            std::memcpy(&b[0x440], tr, sizeof(tr));
+        }
+        // Function starts @0x480: deltas 0x20, 0x10 -> fn_...020,
+        // fn_...030 (offsets from __TEXT vmaddr).
+        b[0x480] = 0x20;
+        b[0x481] = 0x10;
+
+        const char* path = "dc_test_macho_dyld";
+        writeBin(path, b);
+        auto res = dc::BinaryImage::loadMachO(path);
+        CHECK(res.has_value());
+        if (!res) {
+            std::cerr << "testBinaryImageMachO dyld load failed: "
+                      << res.error << "\n";
+            std::remove(path);
+            return;
+        }
+        const dc::BinaryImage& img = *res;
+
+        CHECK(img.arch() == dc::ArchId::AARCH64);
+        CHECK(img.imageBase() == 0x100000000ull);
+
+        // Bind opcodes -> External imports + JumpSlot relocations.
+        bool impPrintf = false, impMalloc = false, impSub = false;
+        for (const auto& s : img.imports) {
+            if (s.name == "_printf" &&
+                s.kind == dc::SymbolKind::External)
+                impPrintf = true;
+            if (s.name == "_malloc" &&
+                s.kind == dc::SymbolKind::External)
+                impMalloc = true;
+            if (s.name == "@rpath/LibSub.framework/Versions/A/LibSub" &&
+                s.kind == dc::SymbolKind::External)
+                impSub = true;
+        }
+        CHECK(impPrintf);
+        CHECK(impMalloc);
+        CHECK(impSub);
+
+        // Relocations: 2 bind JumpSlots + 2 rebase Absolute64.
+        bool jsPrintf = false, jsMalloc = false;
+        uint32_t abs64 = 0;
+        for (const auto& r : img.relocations) {
+            if (r.kind == dc::RelocKind::JumpSlot &&
+                r.offset == 0x100001040ull && r.symbol == "_printf")
+                jsPrintf = true;
+            if (r.kind == dc::RelocKind::JumpSlot &&
+                r.offset == 0x100001048ull && r.symbol == "_malloc")
+                jsMalloc = true;
+            if (r.kind == dc::RelocKind::Absolute64) ++abs64;
+        }
+        CHECK(jsPrintf);
+        CHECK(jsMalloc);
+        CHECK(abs64 == 2);
+
+        // Export trie: "_main" Function at image base; the reexport
+        // surfaces under the imported name as an External export.
+        bool expMain = false, expRe = false;
+        for (const auto& s : img.exports) {
+            if (s.name == "_main" &&
+                s.kind == dc::SymbolKind::Function &&
+                s.value == 0x100000000ull)
+                expMain = true;
+            if (s.name == "LibSys._real" &&
+                s.kind == dc::SymbolKind::External)
+                expRe = true;
+        }
+        CHECK(expMain);
+        CHECK(expRe);
+
+        // Function starts -> Label symbols at __TEXT+delta addresses.
+        bool fs1 = false, fs2 = false;
+        for (const auto& s : img.symbols) {
+            if (s.name == "fn_100000020" &&
+                s.kind == dc::SymbolKind::Label &&
+                s.value == 0x100000020ull)
+                fs1 = true;
+            if (s.name == "fn_100000030" &&
+                s.kind == dc::SymbolKind::Label &&
+                s.value == 0x100000030ull)
+                fs2 = true;
+        }
+        CHECK(fs1);
+        CHECK(fs2);
+        std::remove(path);
+    }
+
+    // ---- thin Mach-O-64 LE: LC_DYLD_CHAINED_FIXUPS ----
+    // One __TEXT segment (vmaddr 0x100000000, fileoff 0x200,
+    // filesize 0x100) + the fixups blob @0x400: imports table names
+    // "_printf"; one page chain holds a bind entry (ordinal 0, next=2)
+    // then a rebase entry (target 0x100000100).
+    {
+        std::vector<uint8_t> b(0x600, 0);
+        const auto put16 = [&](size_t o, uint16_t v) {
+            b[o] = static_cast<uint8_t>(v);
+            b[o + 1] = static_cast<uint8_t>(v >> 8);
+        };
+        const auto put32 = [&](size_t o, uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+        const auto put64 = [&](size_t o, uint64_t v) {
+            for (int i = 0; i < 8; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+
+        // mach_header_64: ncmds=2, sizeofcmds=152+16=168.
+        b[0] = 0xcf; b[1] = 0xfa; b[2] = 0xed; b[3] = 0xfe;
+        put32(4, 0x01000007);   // CPU_TYPE_X86_64
+        put32(8, 0);
+        put32(12, 2);
+        put32(16, 2);
+        put32(20, 168);
+        put32(24, 0);
+        put32(28, 0);
+
+        // LC_SEGMENT_64 __TEXT @0x20 (cmdsize 72, nsects=0).
+        size_t c = 0x20;
+        put32(c + 0, 0x19);
+        put32(c + 4, 72);
+        std::memcpy(&b[c + 8], "__TEXT", 6);
+        put64(c + 24, 0x100000000ull);
+        put64(c + 32, 0x100);
+        put64(c + 40, 0x200);
+        put64(c + 48, 0x100);
+        put32(c + 56, 5);
+        put32(c + 60, 5);
+        put32(c + 64, 0);
+        put32(c + 68, 0);
+
+        // LC_DYLD_CHAINED_FIXUPS @0x68 (linkedit_data_command,
+        // cmd = 0x80000034, cmdsize 16): dataoff=0x400, datasize=77
+        // (symbols pool's trailing NUL sits at blob offset 76).
+        c = 0x68;
+        put32(c + 0, 0x80000034u);
+        put32(c + 4, 16);
+        put32(c + 8, 0x400);
+        put32(c + 12, 77);
+
+        // Fixups blob @0x400 (76 bytes):
+        //   header: version=0, starts=32, imports=64, symbols=68,
+        //           count=1, fmt=1, symfmt=0.
+        put32(0x400 + 0, 0);
+        put32(0x400 + 4, 32);
+        put32(0x400 + 8, 64);
+        put32(0x400 + 12, 68);
+        put32(0x400 + 16, 1);
+        put32(0x400 + 20, 1);
+        put32(0x400 + 24, 0);
+        // starts_in_image @0x420: seg_count=1, seg_info_offset=8.
+        put32(0x420, 1);
+        put32(0x424, 8);
+        // starts_in_segment @0x428: size=24, page_size=0x1000,
+        // ptr_format=2, segment_offset=0x100000000, max_valid=0,
+        // page_count=1, page_start=0x40.
+        put32(0x428, 24);
+        put16(0x42c, 0x1000);
+        put16(0x42e, 2);
+        put64(0x430, 0x100000000ull);
+        put32(0x438, 0);
+        put16(0x43c, 1);
+        put16(0x43e, 0x40);
+        // imports @0x440: w0 = lib_ordinal 1 | name_offset 1 << 9.
+        put32(0x440, 1 | (1u << 9));
+        // symbols pool @0x444: "\0_printf\0".
+        const char ps[] = "\0_printf\0";
+        std::memcpy(&b[0x444], ps, sizeof(ps));
+
+        // Chain slots (segment file offset 0x200 + chainPos):
+        //   @0x240 chainPos 0x40: bind, ordinal 0, next=2 ->
+        //     0x100000040 JumpSlot "_printf".
+        //   @0x248 chainPos 0x48: rebase target 0x100000100, next=0.
+        put64(0x240, (1ull << 63) | (2ull << 51));
+        put64(0x248, 0x100000100ull);
+
+        const char* path = "dc_test_macho_chain";
+        writeBin(path, b);
+        auto res = dc::BinaryImage::loadMachO(path);
+        CHECK(res.has_value());
+        if (!res) {
+            std::cerr << "testBinaryImageMachO chained load failed: "
+                      << res.error << "\n";
+            std::remove(path);
+            return;
+        }
+        const dc::BinaryImage& img = *res;
+
+        CHECK(img.arch() == dc::ArchId::X64);
+        bool impPrintf = false;
+        for (const auto& s : img.imports) {
+            if (s.name == "_printf" &&
+                s.kind == dc::SymbolKind::External)
+                impPrintf = true;
+        }
+        CHECK(impPrintf);
+        bool js = false, reb = false;
+        for (const auto& r : img.relocations) {
+            if (r.kind == dc::RelocKind::JumpSlot &&
+                r.offset == 0x100000040ull && r.symbol == "_printf")
+                js = true;
+            if (r.kind == dc::RelocKind::Absolute64 &&
+                r.offset == 0x100000048ull &&
+                r.target == 0x100000100ull)
+                reb = true;
+        }
+        CHECK(js);
+        CHECK(reb);
         std::remove(path);
     }
 

@@ -41,10 +41,25 @@
 //     back to the delay-IAT). Best-effort: malformed descriptors or
 //     thunk tables stop the walk without failing the load (delay
 //     imports are auxiliary metadata); the bound-IAT form is ignored.
+//   - TLS (data directory 9): IMAGE_TLS_DIRECTORY -> AddressOfCallBacks
+//     array -> one Function/Object ImageSymbol per callback VA
+//     (".tls_callback.N"), skipped when the VA does not rebase into the
+//     image. The raw-data/index fields carry no BinaryImage analogue.
+//   - Bound imports (data directory 11): IMAGE_BOUND_IMPORT_DESCRIPTOR
+//     array -> per-DLL External import named by the module string
+//     (imports[] only — bound IAT slots hold resolved VAs, not
+//     "dll.func" names). Best-effort like delay imports: a truncated or
+//     malformed table stops the walk without failing the load. The
+//     regular import walk also tolerates already-resolved IAT thunk
+//     values (bound imports leave no ILT): untranslatable hint/name
+//     RVAs are skipped rather than failing the load.
 //   - Exports (data directory 0): IMAGE_EXPORT_DIRECTORY -> name
 //     pointer, AddressOfFunctions/Names/Ordinals -> defined symbols in
 //     exports and symbols; kind=Function when the target RVA lands in
-//     an executable section, else Object.
+//     an executable section, else Object. Forwarded exports (function
+//     RVA pointing back inside the export directory at an ASCII
+//     "DLL.Func" string) surface as an External export plus an External
+//     "DLL.Func" import — the function lives in another image.
 //   - Relocations (data directory 5): IMAGE_BASE_RELOCATION blocks ->
 //     RelocEntry records (offset = image VMA of the fixup word;
 //     HIGHLOW -> Absolute32, DIR64 -> Absolute64, everything else ->
@@ -53,12 +68,14 @@
 //     what static analysis sees anyway.
 //   - Entry: AddressOfEntryPoint + ImageBase (skipped when 0).
 //
-// Deferred: TLS (dir 9), load-config/SEH
+// Deferred: load-config/SEH
 // pdata (dirs 10/3), Rich header, ARM64EC (machine 0xa641), reloc
-// application. Bound imports need no special casing: when the ILT is
-// absent the IAT is walked instead and already-resolved thunk values
-// fail RVA translation exactly like any other malformed thunk. The
-// CodeView RSDS record (dir 6) IS parsed — into
+// application. The certificate table (dir 4) is never dereferenced —
+// its WIN_CERTIFICATE blob is opaque to us, so it cannot crash the
+// loader. Bound imports need no special casing in the thunk walk: when
+// the ILT is absent the IAT is walked instead and already-resolved
+// thunk values fail RVA translation and are skipped (see
+// walkImportThunks). The CodeView RSDS record (dir 6) IS parsed — into
 // BinaryImage::pdbPath/pdbGuid/pdbAge for PDB discovery; NB10 and
 // non-RSDS CodeView forms are skipped.
 //
@@ -107,6 +124,8 @@ constexpr size_t kDirExport = 0;
 constexpr size_t kDirImport = 1;
 constexpr size_t kDirReloc = 5;
 constexpr size_t kDirDebug = 6;
+constexpr size_t kDirTls = 9;
+constexpr size_t kDirBoundImport = 11;
 constexpr size_t kDirDelayImport = 13;
 constexpr size_t kNumDirs = 16;
 
@@ -132,6 +151,7 @@ constexpr uint64_t kMaxImageBytes = 1ull << 30;   // 1 GiB of segment storage
 constexpr uint64_t kMaxFileBytes = 1ull << 30;    // 1 GiB input file
 constexpr uint64_t kMaxRelocEntries = 1ull << 22; // ~4M fixup records
 constexpr uint64_t kMaxDirEntries = 1ull << 16;   // import/export walk caps
+constexpr uint64_t kMaxTlsCallbacks = 256;        // TLS callback array cap
 constexpr size_t kMaxName = 4096;
 
 uint16_t read16(const uint8_t* p) {
@@ -425,15 +445,16 @@ Result<void> walkImportThunks(PeImage& img, uint64_t thunkRva,
             // RVA of IMAGE_IMPORT_BY_NAME: u16 hint + name.
             const uint64_t ibnRva = thunk & ~ordFlag;
             auto ibnOff = img.rvaToOff(ibnRva);
+            // Untranslatable thunk targets are skipped rather than
+            // fatal: bound-import images carry an IAT of already-
+            // resolved absolute VAs (no ILT), and their hint/name RVAs
+            // do not map back into this image. The DLL name is still
+            // recovered by parseBoundImports.
             if (!ibnOff || !rangeInside(*ibnOff + 2, 1, img.fsz)) {
-                return Result<void>::failure(
-                    "import name RVA out of bounds");
+                continue;
             }
             const std::string fn = cstringAt(img.d, *ibnOff + 2);
-            if (fn.empty()) {
-                return Result<void>::failure(
-                    "import function name unreadable");
-            }
+            if (fn.empty()) continue;
             symName = dll + "." + fn;
         }
         if (seen.insert(symName).second) {
@@ -474,17 +495,21 @@ Result<void> parseImports(PeImage& img, BinaryImage& out,
     for (uint64_t i = 0; i < maxDesc; ++i) {
         const uint64_t descRva =
             static_cast<uint64_t>(dirRva) + i * 20;
-        // All-zero descriptor terminates the array.
-        uint8_t head[4];
-        if (!img.readAtRva(descRva, head, 4)) {
-            return Result<void>::failure(
-                "import descriptor table truncated");
-        }
-        if (read32(head) == 0) break;  // OriginalFirstThunk == 0
         uint8_t desc[20];
         if (!img.readAtRva(descRva, desc, 20)) {
             return Result<void>::failure("import descriptor out of bounds");
         }
+        // All-zero descriptor terminates the array. (Checking only
+        // OriginalFirstThunk would wrongly stop on bound-import
+        // descriptors, which carry OFT=0 with a live FirstThunk.)
+        bool allZero = true;
+        for (uint8_t b : desc) {
+            if (b != 0) {
+                allZero = false;
+                break;
+            }
+        }
+        if (allZero) break;
         const uint32_t nameRva = read32(desc + 12);
         const uint32_t oftRva = read32(desc + 0);
         const uint32_t ftRva = read32(desc + 16);
@@ -566,6 +591,121 @@ Result<void> parseDelayImports(PeImage& img, BinaryImage& out,
     return Result<void>::success();
 }
 
+// Bound imports (data directory 11): IMAGE_BOUND_IMPORT_DESCRIPTOR
+// array (8 bytes each: TimeDateStamp u32, OffsetModuleName u16,
+// NumberOfModuleForwarderRefs u16) -> one External import per DLL
+// module name. Offsets are relative to the start of the bound-import
+// directory blob. Best-effort like delay imports: a truncated tail or
+// out-of-bounds name stops/skips rather than failing the load — the
+// forwarder-ref table and bound IAT contents carry no extra
+// BinaryImage-representable detail (the IAT holds resolved VAs).
+Result<void> parseBoundImports(PeImage& img, BinaryImage& out,
+                               std::set<std::string>& seen) {
+    const auto [dirRva, dirSize] = img.dir(kDirBoundImport);
+    if (dirRva == 0 || dirSize == 0) return Result<void>::success();
+    const uint64_t maxDesc =
+        std::min<uint64_t>(dirSize / 8, kMaxDirEntries);
+    for (uint64_t i = 0; i < maxDesc; ++i) {
+        const uint64_t descRva =
+            static_cast<uint64_t>(dirRva) + i * 8;
+        uint8_t desc[8];
+        if (!img.readAtRva(descRva, desc, 8)) break;  // truncated tail
+        if (read32(desc) == 0 && read16(desc + 4) == 0 &&
+            read16(desc + 6) == 0) {
+            break;  // all-zero descriptor terminates the array
+        }
+        const uint32_t nameOff = read16(desc + 4);
+        if (nameOff == 0) continue;
+        const uint64_t nameRva =
+            static_cast<uint64_t>(dirRva) + nameOff;
+        auto nameOffFile = img.rvaToOff(nameRva);
+        if (!nameOffFile) continue;
+        const std::string dll = cstringAt(img.d, *nameOffFile);
+        if (dll.empty()) continue;
+        // Library dependency name (not a "dll.func" symbol): imports[]
+        // only, matching the Mach-O install-name convention. Dedup by
+        // the same set used for "dll.func" names — a bare DLL name can
+        // never collide with a dotted symbol name.
+        if (seen.insert(dll).second) {
+            ImageSymbol is;
+            is.name = dll;
+            is.kind = SymbolKind::External;
+            out.imports.push_back(std::move(is));
+        }
+    }
+    return Result<void>::success();
+}
+
+// TLS directory (data directory 9): IMAGE_TLS_DIRECTORY32/64 ->
+// AddressOfCallBacks (a VA array of callback entry points, NUL
+// terminated). Each callback becomes a ".tls_callback.N" symbol —
+// Function when its VA rebases into an executable section, else
+// Object. Best-effort: an absent/untranslatable callback array or a
+// callback outside the image range is skipped, never fatal (TLS is
+// auxiliary metadata, like delay imports).
+Result<void> parseTls(PeImage& img, BinaryImage& out) {
+    const auto [dirRva, dirSize] = img.dir(kDirTls);
+    if (dirRva == 0 || dirSize == 0) return Result<void>::success();
+    // Directory is 24 bytes (PE32) or 40 bytes (PE32+); AddressOf
+    // CallBacks sits at offset 12 (u32 VA) / 24 (u64 VA).
+    const bool is64 = img.opt.is64;
+    const uint64_t minSize = is64 ? 40 : 24;
+    if (dirSize < minSize) {
+        return Result<void>::failure("truncated TLS directory");
+    }
+    uint8_t td[40];
+    if (!img.readAtRva(dirRva, td, minSize)) {
+        return Result<void>::failure("TLS directory out of bounds");
+    }
+    // AddressOfCallBacks is a VA; rebase to RVA when it sits at/above
+    // ImageBase (the usual case for on-disk images).
+    const uint64_t cbFieldVa =
+        is64 ? read64(td + 24) : read32(td + 12);
+    if (cbFieldVa == 0) return Result<void>::success();
+    uint64_t cbArrayRva = 0;
+    if (cbFieldVa >= img.opt.imageBase) {
+        const uint64_t r = cbFieldVa - img.opt.imageBase;
+        if (r <= std::numeric_limits<uint32_t>::max()) cbArrayRva = r;
+    } else {
+        // Some producers store the field already as an RVA.
+        if (cbFieldVa <= std::numeric_limits<uint32_t>::max()) {
+            cbArrayRva = cbFieldVa;
+        }
+    }
+    if (cbArrayRva == 0) return Result<void>::success();
+
+    const uint64_t ptrSize = is64 ? 8 : 4;
+    std::set<uint64_t> seenAddrs;
+    for (uint64_t i = 0; i < kMaxTlsCallbacks; ++i) {
+        const uint64_t slotRva = cbArrayRva + i * ptrSize;
+        uint8_t pb[8];
+        if (!img.readAtRva(slotRva, pb, ptrSize)) break;  // truncated
+        const uint64_t cbVa = is64 ? read64(pb) : read32(pb);
+        if (cbVa == 0) break;  // NUL terminates the callback array
+        if (!seenAddrs.insert(cbVa).second) continue;
+        // The callback value is an absolute VA; validate it rebases
+        // into the image before recording it.
+        if (cbVa < img.opt.imageBase ||
+            cbVa - img.opt.imageBase >
+                std::numeric_limits<uint32_t>::max()) {
+            continue;
+        }
+        const uint64_t cbRva = cbVa - img.opt.imageBase;
+        SymbolKind kind = SymbolKind::Object;
+        if (const PeSection* s = sectionAtRva(img, cbRva)) {
+            if (s->characteristics & kScnMemExecute) {
+                kind = SymbolKind::Function;
+            }
+        }
+        ImageSymbol is;
+        is.name = ".tls_callback." + std::to_string(i);
+        is.value = cbVa;
+        is.kind = kind;
+        out.symbols.push_back(std::move(is));
+    }
+    return Result<void>::success();
+}
+
 // Parses the export directory (dir 0) -> defined symbols.
 Result<void> parseExports(PeImage& img, BinaryImage& out) {
     const auto [dirRva, dirSize] = img.dir(kDirExport);
@@ -616,6 +756,36 @@ Result<void> parseExports(PeImage& img, BinaryImage& out) {
         if (!funcRva) {
             return Result<void>::failure(
                 "export function table truncated");
+        }
+        // Forwarded export: the "function RVA" points back inside the
+        // export directory at an ASCII "DLL.Func" forwarder string —
+        // the real implementation lives in another image. Surface it
+        // as an External export (no local address) plus an External
+        // "DLL.Func" import, matching the "dll.func" naming used for
+        // regular imports.
+        const uint64_t dirLo = dirRva;
+        const uint64_t dirHi =
+            static_cast<uint64_t>(dirRva) + dirSize;
+        if (*funcRva >= dirLo && *funcRva < dirHi) {
+            auto fwdOff = img.rvaToOff(*funcRva);
+            const std::string fwd =
+                fwdOff ? cstringAt(img.d, *fwdOff) : std::string{};
+            if (seen.insert(name).second) {
+                ImageSymbol is;
+                is.name = name;
+                is.value = 0;
+                is.kind = SymbolKind::External;
+                out.symbols.push_back(is);
+                out.exports.push_back(std::move(is));
+            }
+            if (!fwd.empty() && fwd.find('.') != std::string::npos) {
+                ImageSymbol fi;
+                fi.name = fwd;
+                fi.kind = SymbolKind::External;
+                out.imports.push_back(fi);
+                out.symbols.push_back(std::move(fi));
+            }
+            continue;
         }
         const uint64_t vaddr = img.opt.imageBase + *funcRva;
         // Function when the target lands in an executable section.
@@ -925,6 +1095,10 @@ Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
     if (!dlRes) return Result<BinaryImage>::failure(dlRes.error);
     auto expRes = parseExports(img, out);
     if (!expRes) return Result<BinaryImage>::failure(expRes.error);
+    auto boundRes = parseBoundImports(img, out, importNames);
+    if (!boundRes) return Result<BinaryImage>::failure(boundRes.error);
+    auto tlsRes = parseTls(img, out);
+    if (!tlsRes) return Result<BinaryImage>::failure(tlsRes.error);
     auto relRes = parseRelocs(img, out);
     if (!relRes) return Result<BinaryImage>::failure(relRes.error);
     auto dbgRes = parseDebugDir(img, out);

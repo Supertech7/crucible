@@ -53,6 +53,35 @@
 //     stride; each slot resolves to a symbol name surfaced as a
 //     Function (stub code) or Object (lazy-pointer slot) ImageSymbol
 //     at its address — the Mach-O analogue of ELF PLT/GOT naming.
+//   - LC_DYLD_INFO / LC_DYLD_INFO_ONLY (same masked cmd 0x22): the
+//     dyld_info_command offset/size pairs locate rebase/bind/
+//     weak_bind/lazy_bind opcode streams and the export trie in
+//     __LINKEDIT. Bind-family opcodes decode to External "_sym"
+//     imports plus a RelocEntry per pointer slot (JumpSlot for
+//     POINTER binds, Absolute32/PCRelative32 for the text types;
+//     rebase opcodes record Absolute64 sites with the addend-derived
+//     target). The export trie walks to defined symbols/exports
+//     (address = imageBase + trie offset; REEXPORT terminals become
+//     External exports named by the imported string). Stripped
+//     binaries that dropped LC_SYMTAB still get real import/export
+//     names from this path.
+//   - LC_DYLD_CHAINED_FIXUPS (linkedit_data_command): the
+//     dyld_chained_fixups_header blob carries an imports table
+//     (lib ordinal + weak bit + name offset into the symbols pool) —
+//     every entry becomes an External import — and per-segment page
+//     chains. Chains are walked for pointer_format
+//     DYLD_CHAINED_PTR_64 (2): bind entries emit a JumpSlot
+//     RelocEntry naming the import, rebase entries an Absolute64
+//     RelocEntry with the preferred-VA target. Other pointer formats
+//     (arm64e auth variants, 32-bit) still yield import NAMES from
+//     the imports table but their chains are not walked.
+//   - LC_FUNCTION_STARTS (linkedit_data_command): ULEB128 delta
+//     stream of function-entry offsets from the __TEXT vmaddr ->
+//     "fn_<hex>" Label symbols so consumers can enumerate function
+//     boundaries on stripped images.
+//   - LC_SUB_FRAMEWORK/LC_SUB_UMBRELLA/LC_SUB_CLIENT/LC_SUB_LIBRARY:
+//     dylib_command layout -> imports entries like LC_LOAD_DYLIB
+//     (sub-framework dependencies).
 //   - LC_MAIN -> entryPoints[0] = __TEXT.vmaddr + entryoff (LC_MAIN's
 //     entryoff is relative to the __TEXT segment's file start, which
 //     coincides with its vmaddr whenever fileoff==0 — the universal case
@@ -63,13 +92,14 @@
 //     I386 -> X86, ARM -> ARM; unknown cputypes keep the RV32 default
 //     (ArchId has no "unknown").
 //
-// Deferred: the dyld export trie
-// (LC_DYLD_INFO/LC_DYLD_INFO_ONLY/LC_DYLD_EXPORTS_TRIE), chained
-// fixups (LC_DYLD_CHAINED_FIXUPS), LC_UNIXTHREAD entry state,
+// Deferred: LC_UNIXTHREAD entry state,
 // LC_ENCRYPTION_INFO/_64 (cryptid is a packed-binary flag with no
-// BinaryImage field — skipped), function starts / data-in-code, code
-// signature, LC_ROUTINES. Unknown commands are skipped via cmdsize for
-// forward compatibility.
+// BinaryImage field — skipped), LC_DATA_IN_CODE entries, the
+// LC_DYLD_INFO rebase/bind streams' lib-ordinal -> install-name
+// resolution (symbols are recorded unprefixed, matching symtab
+// naming), chained-fixup pointer formats other than
+// DYLD_CHAINED_PTR_64, code signature, LC_ROUTINES. Unknown commands
+// are skipped via cmdsize for forward compatibility.
 //
 // Robustness: every file offset/size is bounds-checked (hostile-input
 // discipline per plan §5.2); malformed input yields a Result failure,
@@ -79,7 +109,9 @@
 #include "dc/image.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -138,6 +170,13 @@ constexpr uint32_t kLcMain = 0x28;              // LC_MAIN
 constexpr uint32_t kLcEncryptionInfo64 = 0x2c;  // LC_ENCRYPTION_INFO_64
 constexpr uint32_t kLcDyldExportsTrie = 0x33;   // LC_DYLD_EXPORTS_TRIE
 constexpr uint32_t kLcDyldChainedFixups = 0x34; // LC_DYLD_CHAINED_FIXUPS
+constexpr uint32_t kLcSubFramework = 0x12;      // LC_SUB_FRAMEWORK
+constexpr uint32_t kLcSubUmbrella = 0x13;       // LC_SUB_UMBRELLA
+constexpr uint32_t kLcSubClient = 0x14;         // LC_SUB_CLIENT
+constexpr uint32_t kLcSubLibrary = 0x15;        // LC_SUB_LIBRARY
+constexpr uint32_t kLcFunctionStarts = 0x26;    // LC_FUNCTION_STARTS
+constexpr uint32_t kLcDataInCode = 0x29;        // LC_DATA_IN_CODE
+constexpr uint32_t kLcBuildVersion = 0x32;      // LC_BUILD_VERSION
 
 // Section flags: low byte is the type, high bits are attributes.
 constexpr uint32_t kSectTypeMask = 0x000000ff;
@@ -309,6 +348,40 @@ struct MachoCtx {
     bool haveText = false;
     Addr minVaddr = std::numeric_limits<Addr>::max();
     uint64_t totalImageBytes = 0;
+    // Segment table in LC_SEGMENT command order: vmaddr for every
+    // segment (bind opcodes index segments by ordinal, __PAGEZERO
+    // included) plus {vmaddr, fileoff, filesize} for file-backed
+    // segments (chained-fixup chain walks map vmaddr -> file offset).
+    std::vector<uint64_t> segVmaddrs;
+    struct SegMap {
+        uint64_t vmaddr = 0;
+        uint64_t fileoff = 0;
+        uint64_t filesize = 0;
+    };
+    std::vector<SegMap> segMaps;
+    // Dylib install names in command order (LC_LOAD_*/LC_REEXPORT_*/
+    // LC_SUB_*), for export-trie REEXPORT ordinal resolution.
+    std::vector<std::string> dylibNames;
+    // External (undefined) symbol names already emitted by
+    // LC_SYMTAB, so dyld-info/chained-fixup decoders don't duplicate.
+    std::set<std::string> importedNames;
+    // LC_DYLD_INFO(_ONLY) payload: file offset/size pairs for the
+    // rebase/bind/weak_bind/lazy_bind streams and the export trie.
+    bool haveDyldInfo = false;
+    uint64_t rebaseOff = 0, rebaseSize = 0;
+    uint64_t bindOff = 0, bindSize = 0;
+    uint64_t weakOff = 0, weakSize = 0;
+    uint64_t lazyOff = 0, lazySize = 0;
+    uint64_t exportOff = 0, exportSize = 0;
+    // LC_DYLD_EXPORTS_TRIE payload (linkedit_data_command).
+    bool haveExportTrie = false;
+    uint64_t exportTrieOff = 0, exportTrieSize = 0;
+    // LC_DYLD_CHAINED_FIXUPS payload (linkedit_data_command).
+    bool haveChainedFixups = false;
+    uint64_t chainOff = 0, chainSize = 0;
+    // LC_FUNCTION_STARTS payload (linkedit_data_command).
+    bool haveFuncStarts = false;
+    uint64_t funcStartsOff = 0, funcStartsSize = 0;
 
     // Deferred command payloads.
     bool haveSymtab = false;
@@ -373,6 +446,16 @@ Result<void> parseSegment(MachoCtx& c, uint64_t cmdOff, uint32_t cmdsize) {
     }
     (void)maxprot;  // maxprot is the ceiling; initprot is load-time state.
     const Perm segPerms = vmProtToPerm(*initprot);
+    // Bind opcodes index segments by LC_SEGMENT ordinal (guard
+    // segments included); chained-fixup starts match by vmaddr.
+    c.segVmaddrs.push_back(*vmaddr);
+    if (*filesize != 0) {
+        MachoCtx::SegMap sm;
+        sm.vmaddr = *vmaddr;
+        sm.fileoff = *fileoff;
+        sm.filesize = *filesize;
+        c.segMaps.push_back(sm);
+    }
 
     // ---- sections (metadata only; bytes ride in the segment) ----
     for (uint64_t i = 0; i < nsects; ++i) {
@@ -509,6 +592,7 @@ Result<void> parseSymtab(MachoCtx& c) {
         const uint8_t typeField = static_cast<uint8_t>(ntype & kNType);
         if (typeField == kNUndefined || typeField == kNPbud) {
             // Undefined (or prebound-undefined): an import.
+            c.importedNames.insert(name);
             ImageSymbol is;
             is.name = name;
             is.kind = SymbolKind::External;
@@ -607,6 +691,574 @@ Result<std::string> dylibName(const MachoCtx& c, uint64_t cmdOff,
         return Result<std::string>::failure("dylib install name unreadable");
     }
     return Result<std::string>::success(name);
+}
+
+// ---- dyld_info opcode streams / export trie / chained fixups ----
+// All offsets below are FILE offsets into c.d (dyld_info/linkedit
+// payloads live in __LINKEDIT). Little-endian only: every platform
+// that emits these commands is LE; BE thin images skip the decoders.
+
+// Reads a ULEB128 at *pp (advancing it), bounded by `end`. Returns
+// false on truncation/overflow.
+bool readUleb(const uint8_t** pp,
+              const uint8_t* end, uint64_t* out) {
+    uint64_t v = 0;
+    int shift = 0;
+    while (*pp < end && shift < 64) {
+        const uint8_t b = **pp;
+        ++(*pp);
+        v |= static_cast<uint64_t>(b & 0x7f) << shift;
+        if ((b & 0x80) == 0) {
+            *out = v;
+            return true;
+        }
+        shift += 7;
+    }
+    return false;
+}
+
+// SLEB128 counterpart of readUleb.
+bool readSleb(const uint8_t** pp,
+              const uint8_t* end, int64_t* out) {
+    uint64_t v = 0;
+    int shift = 0;
+    uint8_t b = 0;
+    while (*pp < end && shift < 70) {
+        b = **pp;
+        ++(*pp);
+        v |= static_cast<uint64_t>(b & 0x7f) << shift;
+        shift += 7;
+        if ((b & 0x80) == 0) break;
+    }
+    if (shift >= 70 || (*pp == end && (b & 0x80) != 0)) return false;
+    if (shift < 64 && (b & 0x40)) {
+        v |= (~static_cast<uint64_t>(0)) << shift;
+    }
+    *out = static_cast<int64_t>(v);
+    return true;
+}
+
+// NUL-terminated string inside [p, end); advances p past the NUL.
+// Empty/unbounded strings return false.
+bool readCStr(const uint8_t** pp,
+              const uint8_t* end, std::string* out) {
+    const uint8_t* p = *pp;
+    const uint8_t* nul = p;
+    while (nul < end && *nul != 0) ++nul;
+    if (nul == end || nul - p > static_cast<std::ptrdiff_t>(kMaxName)) {
+        return false;
+    }
+    *out = std::string(reinterpret_cast<const char*>(p), nul - p);
+    *pp = nul + 1;
+    return true;
+}
+
+// Records one bound/rebased pointer slot: an External "_sym" import
+// (deduped against LC_SYMTAB names) plus a RelocEntry. `kind` comes
+// from the bind type immediate; rebase sites pass Absolute64 with the
+// resolved target already in `target`.
+void emitDyldBind(MachoCtx& c, uint64_t addr, const std::string& name,
+                  RelocKind kind, uint64_t target) {
+    if (name.empty()) return;
+    if (c.importedNames.insert(name).second) {
+        ImageSymbol is;
+        is.name = name;
+        is.kind = SymbolKind::External;
+        c.out->imports.push_back(is);
+        c.out->symbols.push_back(std::move(is));
+    }
+    RelocEntry re;
+    re.offset = addr;
+    re.kind = kind;
+    re.target = target;
+    re.symbol = name;
+    c.out->relocations.push_back(std::move(re));
+}
+
+// Decodes one dyld bind/rebase opcode stream ([off, off+size) file
+// bytes). `isRebase` selects the rebase opcode set (addresses only,
+// no symbol names); otherwise bind/weak_bind/lazy_bind (symbol names
+// via SET_SYMBOL_TRAILING_FLAGS_IMM). Best-effort: malformed streams
+// stop decoding — they are auxiliary metadata and must not fail the
+// load. Emits External imports + RelocEntry records.
+void parseBindStream(MachoCtx& c, uint64_t off, uint64_t size,
+                     bool isRebase) {
+    if (off == 0 || size == 0 || !c.le) return;
+    if (!rangeInside(off, size, c.fsz)) return;
+    const uint8_t* p = c.d.data() + off;
+    const uint8_t* const end = p + size;
+    const uint64_t ptrSize = c.is64 ? 8 : 4;
+
+    uint64_t segIndex = 0;
+    uint64_t segOffset = 0;
+    uint64_t addend = 0;
+    int typeImm = 1;  // BIND_TYPE_POINTER default
+    std::string symName;
+    uint64_t ops = 0;
+    const uint64_t kMaxOps = size * 4 + 64;  // generous opcode cap
+
+    // Emits the pending bind at the current (segIndex, segOffset).
+    const auto doBind = [&]() {
+        if (segIndex >= c.segVmaddrs.size()) return;
+        const uint64_t base = c.segVmaddrs[segIndex];
+        if (base > std::numeric_limits<uint64_t>::max() - segOffset) {
+            return;
+        }
+        const uint64_t addr = base + segOffset;
+        if (isRebase) {
+            // Rebase: pointer at `addr` gets slid by the load bias;
+            // the in-file value already holds target = base+offset+
+            // addend at the preferred base.
+            if (addend > std::numeric_limits<uint64_t>::max() - addr) {
+                return;
+            }
+            RelocEntry re;
+            re.offset = addr;
+            re.kind = RelocKind::Absolute64;
+            re.target = addr + addend;
+            c.out->relocations.push_back(std::move(re));
+            return;
+        }
+        RelocKind kind = RelocKind::JumpSlot;
+        switch (typeImm) {
+            case 2: kind = RelocKind::Absolute32; break;
+            case 3: kind = RelocKind::PCRelative32; break;
+            default: kind = RelocKind::JumpSlot; break;
+        }
+        emitDyldBind(c, addr, symName, kind, 0);
+    };
+
+    while (p < end && ops++ < kMaxOps) {
+        const uint8_t op = *p++;
+        const uint32_t imm = op & 0x0f;
+        uint64_t u = 0;
+        int64_t s = 0;
+        switch (op & 0xf0) {
+            case 0x00:  // BIND_OPCODE_DONE
+                return;
+            case 0x10:  // SET_DYLIB_ORDINAL_IMM (bind only; ignored)
+            case 0x30:  // SET_DYLIB_SPECIAL_IMM
+            case 0x50:  // SET_TYPE_IMM
+                if (!isRebase && (op & 0xf0) == 0x50) typeImm = imm;
+                break;
+            case 0x20:  // SET_DYLIB_ORDINAL_ULEB
+                if (!readUleb(&p, end, &u)) return;
+                break;
+            case 0x40: {  // SET_SYMBOL_TRAILING_FLAGS_IMM
+                if (isRebase) return;  // rebase streams have no names
+                std::string nm;
+                if (!readCStr(&p, end, &nm)) return;
+                symName = std::move(nm);
+                break;
+            }
+            case 0x60:  // SET_ADDEND_SLEB
+                if (!readSleb(&p, end, &s)) return;
+                addend = static_cast<uint64_t>(s);
+                break;
+            case 0x70:  // SET_SEGMENT_AND_OFFSET_ULEB
+                if (!readUleb(&p, end, &u)) return;
+                segIndex = imm;
+                segOffset = u;
+                break;
+            case 0x80:  // ADD_ADDR_ULEB
+                if (!readUleb(&p, end, &u)) return;
+                segOffset += u;
+                break;
+            case 0x90:  // DO_BIND / DO_REBASE_IMM_TIMES immediate part
+                if (isRebase) {
+                    // DO_REBASE_IMM_TIMES: imm+1 rebase sites, each
+                    // advancing segOffset by ptrSize.
+                    for (uint32_t i = 0; i <= imm; ++i) {
+                        doBind();
+                        segOffset += ptrSize;
+                    }
+                } else {
+                    doBind();
+                    segOffset += ptrSize;
+                }
+                break;
+            case 0xa0: {  // DO_BIND_ADD_ADDR_ULEB / DO_REBASE_ADD_ADDR_ULEB
+                if (!readUleb(&p, end, &u)) return;
+                doBind();
+                segOffset += ptrSize + u;
+                break;
+            }
+            case 0xb0: {  // DO_BIND_ADD_ADDR_IMM_SCALED
+                if (isRebase) return;  // rebase has no scaled variant
+                doBind();
+                segOffset += ptrSize + static_cast<uint64_t>(imm) * ptrSize;
+                break;
+            }
+            case 0xc0: {  // *_ULEB_TIMES_SKIPPING_ULEB
+                uint64_t count = 0, skip = 0;
+                if (!readUleb(&p, end, &count) ||
+                    !readUleb(&p, end, &skip)) {
+                    return;
+                }
+                if (count > (1ull << 20)) return;  // hostile cap
+                for (uint64_t i = 0; i < count; ++i) {
+                    doBind();
+                    segOffset += ptrSize;
+                    if (i + 1 < count) segOffset += skip;
+                }
+                break;
+            }
+            default:
+                return;  // unknown opcode: stop the stream
+        }
+    }
+}
+
+// Export-trie node walk. `trieOff`/`trieSize` are file offsets of the
+// trie blob. Iterative DFS with a visited-node cap; every edge label
+// concatenates into the symbol name. Terminal payloads are bounded by
+// their own terminalSize so unknown trailing flag fields (e.g. the
+// newer function-variant ULEB) are ignored safely.
+void parseExportTrie(MachoCtx& c, uint64_t trieOff, uint64_t trieSize) {
+    if (trieOff == 0 || trieSize == 0 || !c.le) return;
+    if (!rangeInside(trieOff, trieSize, c.fsz)) return;
+    const uint8_t* const base = c.d.data() + trieOff;
+    const uint8_t* const end = base + trieSize;
+
+    struct Item {
+        uint64_t node;       // node offset from trie start
+        std::string prefix;  // accumulated edge labels
+    };
+    std::vector<Item> stack;
+    stack.push_back({0, {}});
+    std::set<uint64_t> visited;
+    std::set<std::string> seenNames;
+    uint64_t nodes = 0;
+    const uint64_t kMaxTrieNodes = 1ull << 16;
+
+    const auto baseAddr = c.minVaddr == std::numeric_limits<Addr>::max()
+                              ? uint64_t{0}
+                              : static_cast<uint64_t>(c.minVaddr);
+
+    while (!stack.empty() && nodes++ < kMaxTrieNodes) {
+        Item it = std::move(stack.back());
+        stack.pop_back();
+        if (it.node >= trieSize || !visited.insert(it.node).second) {
+            continue;
+        }
+        const uint8_t* p = base + it.node;
+        const uint8_t* const nodeEnd = end;
+        uint64_t termSize = 0;
+        if (!readUleb(&p, nodeEnd, &termSize)) continue;
+        std::string symName = it.prefix;
+        if (termSize != 0) {
+            // Terminal payload occupies [p, p+termSize).
+            const uint8_t* const payEnd =
+                p + std::min<uint64_t>(termSize,
+                                       static_cast<uint64_t>(end - p));
+            uint64_t flags = 0, value = 0;
+            if (!readUleb(&p, payEnd, &flags)) continue;
+            const bool reexport = (flags & 0x08) != 0;
+            const uint64_t kind = flags & 0x03;
+            if (reexport) {
+                // value = dylib ordinal; then a NUL-terminated
+                // imported name (empty -> same as the export name).
+                if (!readUleb(&p, payEnd, &value)) continue;
+                std::string impName;
+                if (!readCStr(&p, payEnd, &impName)) {
+                    impName.clear();
+                }
+                const std::string& en =
+                    impName.empty() ? symName : impName;
+                if (!en.empty() && seenNames.insert(en).second) {
+                    // Re-export: this image exports a symbol whose
+                    // implementation lives in another dylib. Record
+                    // as an External export (no local address).
+                    ImageSymbol is;
+                    is.name = en;
+                    is.kind = SymbolKind::External;
+                    c.out->symbols.push_back(is);
+                    c.out->exports.push_back(std::move(is));
+                }
+            } else {
+                if (!readUleb(&p, payEnd, &value)) continue;
+                // STUB_AND_RESOLVER (0x10) adds a resolver ULEB; the
+                // terminalSize bound already covers it — just skip
+                // remaining payload bytes.
+                if (!symName.empty() && seenNames.insert(symName).second) {
+                    uint64_t addr = 0;
+                    if (kind == 2) {
+                        addr = value;  // ABSOLUTE: value is the address
+                    } else {
+                        addr = baseAddr + value;  // offset from image base
+                    }
+                    SymbolKind sk = SymbolKind::Object;
+                    if (kind != 2) {
+                        if (const ImageSection* s =
+                                c.out->sectionAt(addr)) {
+                            if (hasPerm(s->perms, Perm::Exec)) {
+                                sk = SymbolKind::Function;
+                            }
+                        }
+                    }
+                    ImageSymbol is;
+                    is.name = symName;
+                    is.value = addr;
+                    is.kind = sk;
+                    c.out->symbols.push_back(is);
+                    c.out->exports.push_back(std::move(is));
+                }
+            }
+            p = base + it.node;  // children follow the terminal payload
+            if (!readUleb(&p, nodeEnd, &termSize)) continue;
+            p += termSize;  // skip the payload bytes we parsed
+        }
+        if (p >= nodeEnd) continue;
+        const uint32_t childCount = *p++;
+        for (uint32_t i = 0; i < childCount && p < nodeEnd; ++i) {
+            std::string edge;
+            if (!readCStr(&p, nodeEnd, &edge)) break;
+            uint64_t childOff = 0;
+            if (!readUleb(&p, nodeEnd, &childOff)) break;
+            // childOff is relative to the trie start; 0 is malformed.
+            if (childOff == 0 || childOff >= trieSize) continue;
+            if (symName.size() + edge.size() > kMaxName) continue;
+            stack.push_back({childOff, symName + edge});
+        }
+    }
+}
+
+// Runs the dyld_info_command decoders: rebase/bind/weak_bind/
+// lazy_bind opcode streams plus the export trie (export_off may also
+// come from LC_DYLD_EXPORTS_TRIE when the info command is absent).
+void parseDyldInfo(MachoCtx& c) {
+    if (!c.le) return;
+    if (c.haveDyldInfo) {
+        parseBindStream(c, c.rebaseOff, c.rebaseSize, true);
+        parseBindStream(c, c.bindOff, c.bindSize, false);
+        parseBindStream(c, c.weakOff, c.weakSize, false);
+        parseBindStream(c, c.lazyOff, c.lazySize, false);
+    }
+    const uint64_t tOff = c.haveDyldInfo && c.exportOff != 0
+                              ? c.exportOff
+                              : c.exportTrieOff;
+    const uint64_t tSize = c.haveDyldInfo && c.exportOff != 0
+                               ? c.exportSize
+                               : c.exportTrieSize;
+    parseExportTrie(c, tOff, tSize);
+}
+
+// LC_DYLD_CHAINED_FIXUPS: dyld_chained_fixups_header (7 u32s, all LE)
+// -> imports table (names into the symbols pool -> External imports)
+// + starts_in_image -> per-segment page chains. Only
+// DYLD_CHAINED_PTR_64 (pointer_format 2) chains are walked; other
+// formats still contribute import names.
+void parseChainedFixups(MachoCtx& c) {
+    if (!c.haveChainedFixups || !c.le) return;
+    const uint64_t off = c.chainOff, size = c.chainSize;
+    if (!rangeInside(off, size, c.fsz)) return;
+    const uint8_t* const blob = c.d.data() + off;
+    const uint64_t blobLen = size;
+    auto bu32 = [&](uint64_t o, uint32_t* v) -> bool {
+        if (!rangeInside(o, 4, blobLen)) return false;
+        *v = static_cast<uint32_t>(blob[o]) |
+             (static_cast<uint32_t>(blob[o + 1]) << 8) |
+             (static_cast<uint32_t>(blob[o + 2]) << 16) |
+             (static_cast<uint32_t>(blob[o + 3]) << 24);
+        return true;
+    };
+    auto bu64 = [&](uint64_t o, uint64_t* v) -> bool {
+        if (!rangeInside(o, 8, blobLen)) return false;
+        uint64_t r = 0;
+        for (int i = 0; i < 8; ++i)
+            r |= static_cast<uint64_t>(blob[o + i]) << (8 * i);
+        *v = r;
+        return true;
+    };
+    uint32_t version = 0, startsOff = 0, importsOff = 0, symbolsOff = 0;
+    uint32_t importsCount = 0, importsFormat = 0, symbolsFormat = 0;
+    if (!bu32(0, &version) || version != 0 ||
+        !bu32(4, &startsOff) || !bu32(8, &importsOff) ||
+        !bu32(12, &symbolsOff) || !bu32(16, &importsCount) ||
+        !bu32(20, &importsFormat) || !bu32(24, &symbolsFormat)) {
+        return;
+    }
+    if (importsCount > (1u << 20)) return;
+
+    // ---- imports table -> External symbols ----
+    // Formats: 1 = dyld_chained_import (4B: lib:8, weak:1, name:23),
+    // 2 = + s32 addend (8B), 3 = + s64 addend (16B).
+    uint32_t impStride = 0;
+    switch (importsFormat) {
+        case 1: impStride = 4; break;
+        case 2: impStride = 8; break;
+        case 3: impStride = 16; break;
+        default: return;  // unknown format: nothing decodable
+    }
+    struct ChainedImport {
+        std::string name;
+        int32_t libOrdinal = 0;
+    };
+    std::vector<ChainedImport> imports;
+    imports.reserve(importsCount);
+    if (symbolsFormat == 0) {  // 1 = zlib-compressed pool: skip names
+        for (uint32_t i = 0; i < importsCount; ++i) {
+            const uint64_t e = importsOff +
+                               static_cast<uint64_t>(i) * impStride;
+            uint32_t w0 = 0;
+            if (!bu32(e, &w0)) break;
+            const int32_t libOrd = static_cast<int32_t>(w0 & 0xff);
+            const uint32_t nameOff = (w0 >> 9) & 0x7fffff;
+            ChainedImport ci;
+            ci.libOrdinal = libOrd;
+            // name_offset is relative to the symbols pool.
+            const uint64_t noff = symbolsOff + nameOff;
+            if (rangeInside(noff, 1, blobLen)) {
+                const uint8_t* np = blob + noff;
+                const uint8_t* ne = blob + blobLen;
+                std::string nm;
+                if (readCStr(&np, ne, &nm)) ci.name = std::move(nm);
+            }
+            imports.push_back(std::move(ci));
+        }
+    }
+    // Emit External imports for every named entry (dedup against
+    // symtab/dyld-info names via importedNames).
+    for (const auto& ci : imports) {
+        if (ci.name.empty()) continue;
+        if (c.importedNames.insert(ci.name).second) {
+            ImageSymbol is;
+            is.name = ci.name;
+            is.kind = SymbolKind::External;
+            c.out->imports.push_back(is);
+            c.out->symbols.push_back(std::move(is));
+        }
+    }
+
+    // ---- starts_in_image -> page chains ----
+    // {u32 seg_count; u32 seg_info_offset[seg_count]} — offsets are
+    // relative to the starts_in_image struct start.
+    uint32_t segCount = 0;
+    if (!bu32(startsOff, &segCount) || segCount > 64) return;
+    if (!rangeInside(startsOff, 4 +
+                                 static_cast<uint64_t>(segCount) * 4,
+                     blobLen)) {
+        return;
+    }
+    for (uint32_t si = 0; si < segCount; ++si) {
+        uint32_t infoOff = 0;
+        if (!bu32(startsOff + 4 + si * 4, &infoOff) || infoOff == 0) {
+            continue;
+        }
+        const uint64_t sOff = startsOff + infoOff;
+        uint32_t segSize = 0;
+        uint16_t pageSize = 0, ptrFormat = 0;
+        uint64_t segOffset = 0;
+        uint32_t maxValid = 0;
+        uint16_t pageCount = 0;
+        if (!bu32(sOff, &segSize) ||
+            !rangeInside(sOff + 4, 2, blobLen) ||
+            !rangeInside(sOff + 6, 2, blobLen) ||
+            !bu64(sOff + 8, &segOffset) ||
+            !bu32(sOff + 16, &maxValid) ||
+            !rangeInside(sOff + 20, 2, blobLen)) {
+            continue;
+        }
+        pageSize = static_cast<uint16_t>(blob[sOff + 4]) |
+                   (static_cast<uint16_t>(blob[sOff + 5]) << 8);
+        ptrFormat = static_cast<uint16_t>(blob[sOff + 6]) |
+                    (static_cast<uint16_t>(blob[sOff + 7]) << 8);
+        pageCount = static_cast<uint16_t>(blob[sOff + 20]) |
+                    (static_cast<uint16_t>(blob[sOff + 21]) << 8);
+        if (pageSize == 0 || pageCount == 0 ||
+            pageCount > 4096) {
+            continue;
+        }
+        (void)segSize;
+        (void)maxValid;  // 32-bit-OS clamp; irrelevant on 64-bit hosts
+        if (ptrFormat != 2) continue;  // only DYLD_CHAINED_PTR_64 walked
+        // Map segment_offset (vmaddr) to a file-backed segment.
+        const MachoCtx::SegMap* seg = nullptr;
+        for (const auto& m : c.segMaps) {
+            if (m.vmaddr == segOffset) {
+                seg = &m;
+                break;
+            }
+        }
+        if (!seg) continue;
+        const uint64_t pageStartsOff = sOff + 22;
+        if (!rangeInside(pageStartsOff,
+                         static_cast<uint64_t>(pageCount) * 2,
+                         blobLen)) {
+            continue;
+        }
+        for (uint32_t pg = 0; pg < pageCount; ++pg) {
+            const uint64_t psOff = pageStartsOff + pg * 2;
+            const uint16_t ps = static_cast<uint16_t>(blob[psOff]) |
+                                (static_cast<uint16_t>(blob[psOff + 1])
+                                 << 8);
+            if (ps == 0xffff) continue;        // DYLD_CHAINED_PTR_START_NONE
+            if ((ps & 0x8000) != 0) continue;   // multi-start: not walked
+            uint64_t chainPos =
+                static_cast<uint64_t>(pg) * pageSize + ps;
+            // Walk the chain: each 8-byte slot's `next` field is a
+            // 4-byte-stride offset to the following fixup.
+            for (uint32_t hops = 0; hops < 8192; ++hops) {
+                if (chainPos + 8 > seg->filesize) break;
+                const uint64_t foff = seg->fileoff + chainPos;
+                if (!rangeInside(foff, 8, c.fsz)) break;
+                uint64_t v = 0;
+                for (int i = 0; i < 8; ++i)
+                    v |= static_cast<uint64_t>(c.d[foff + i])
+                         << (8 * i);
+                const uint64_t addr = seg->vmaddr + chainPos;
+                const uint64_t next = (v >> 51) & 0xfff;
+                if ((v >> 63) != 0) {
+                    // Bind: low 24 bits index the imports table.
+                    const uint32_t ord =
+                        static_cast<uint32_t>(v & 0xffffff);
+                    if (ord < imports.size() &&
+                        !imports[ord].name.empty()) {
+                        emitDyldBind(c, addr, imports[ord].name,
+                                     RelocKind::JumpSlot, 0);
+                    }
+                } else {
+                    // Rebase: bits[0:36) target | bits[36:44) high8.
+                    const uint64_t target =
+                        (v & 0xfffffffffull) |
+                        (((v >> 36) & 0xff) << 36);
+                    RelocEntry re;
+                    re.offset = addr;
+                    re.kind = RelocKind::Absolute64;
+                    re.target = target;
+                    c.out->relocations.push_back(std::move(re));
+                }
+                if (next == 0) break;
+                chainPos += next * 4;
+            }
+        }
+    }
+}
+
+// LC_FUNCTION_STARTS: ULEB128 delta stream of function-entry offsets
+// relative to the __TEXT vmaddr -> "fn_<hex>" Label symbols.
+void parseFunctionStarts(MachoCtx& c) {
+    if (!c.haveFuncStarts || !c.le || !c.haveText) return;
+    const uint64_t off = c.funcStartsOff, size = c.funcStartsSize;
+    if (!rangeInside(off, size, c.fsz) || size == 0) return;
+    const uint8_t* p = c.d.data() + off;
+    const uint8_t* const end = p + size;
+    uint64_t addr = c.textVmaddr;
+    uint64_t count = 0;
+    const uint64_t kMaxFuncs = 1ull << 20;
+    while (p < end && count++ < kMaxFuncs) {
+        uint64_t delta = 0;
+        if (!readUleb(&p, end, &delta)) break;
+        addr += delta;
+        char name[32];
+        std::snprintf(name, sizeof(name), "fn_%llx",
+                      static_cast<unsigned long long>(addr));
+        ImageSymbol is;
+        is.name = name;
+        is.value = addr;
+        is.kind = SymbolKind::Label;
+        c.out->symbols.push_back(std::move(is));
+    }
 }
 
 // Parses one thin Mach-O image (header + load commands). `d` must start
@@ -727,7 +1379,11 @@ Result<BinaryImage> parseThin(std::span<const uint8_t> d) {
             case kLcLoadWeakDylib:
             case kLcReexportDylib:
             case kLcLazyLoadDylib:
-            case kLcLoadUpwardDylib: {
+            case kLcLoadUpwardDylib:
+            case kLcSubFramework:
+            case kLcSubUmbrella:
+            case kLcSubClient:
+            case kLcSubLibrary: {
                 if (cmdsize < 24) {
                     return Result<BinaryImage>::failure(
                         "dylib command too small");
@@ -736,11 +1392,61 @@ Result<BinaryImage> parseThin(std::span<const uint8_t> d) {
                 if (!nameRes) {
                     return Result<BinaryImage>::failure(nameRes.error);
                 }
+                c.dylibNames.push_back(nameRes.value);
                 if (seenDylibs.insert(nameRes.value).second) {
                     ImageSymbol is;
                     is.name = std::move(nameRes.value);
                     is.kind = SymbolKind::External;
                     out.imports.push_back(std::move(is));
+                }
+                break;
+            }
+            case kLcDyldInfo: {
+                // dyld_info_command: 10 u32 offset/size pairs after
+                // cmd/cmdsize — rebase, bind, weak_bind, lazy_bind,
+                // export (file offsets into __LINKEDIT).
+                if (cmdsize < 48) {
+                    return Result<BinaryImage>::failure(
+                        "LC_DYLD_INFO command too small");
+                }
+                auto rd = [&](uint64_t o) {
+                    auto v = ru32(d, le, cmdOff + o);
+                    return v ? *v : 0u;
+                };
+                c.haveDyldInfo = true;
+                c.rebaseOff = rd(8);   c.rebaseSize = rd(12);
+                c.bindOff = rd(16);    c.bindSize = rd(20);
+                c.weakOff = rd(24);    c.weakSize = rd(28);
+                c.lazyOff = rd(32);    c.lazySize = rd(36);
+                c.exportOff = rd(40);  c.exportSize = rd(44);
+                break;
+            }
+            case kLcDyldExportsTrie:
+            case kLcDyldChainedFixups:
+            case kLcFunctionStarts: {
+                // linkedit_data_command: dataoff@8, datasize@12.
+                if (cmdsize < 16) {
+                    return Result<BinaryImage>::failure(
+                        "linkedit_data command too small");
+                }
+                auto dataoff = ru32(d, le, cmdOff + 8);
+                auto datasize = ru32(d, le, cmdOff + 12);
+                if (!dataoff || !datasize) {
+                    return Result<BinaryImage>::failure(
+                        "linkedit_data fields out of bounds");
+                }
+                if (cmd == kLcDyldExportsTrie) {
+                    c.haveExportTrie = true;
+                    c.exportTrieOff = *dataoff;
+                    c.exportTrieSize = *datasize;
+                } else if (cmd == kLcDyldChainedFixups) {
+                    c.haveChainedFixups = true;
+                    c.chainOff = *dataoff;
+                    c.chainSize = *datasize;
+                } else {
+                    c.haveFuncStarts = true;
+                    c.funcStartsOff = *dataoff;
+                    c.funcStartsSize = *datasize;
                 }
                 break;
             }
@@ -767,19 +1473,21 @@ Result<BinaryImage> parseThin(std::span<const uint8_t> d) {
                 break;
             }
             case kLcUnixthread:
-            case kLcDyldInfo:
             case kLcEncryptionInfo:
             case kLcEncryptionInfo64:
-            case kLcDyldExportsTrie:
-            case kLcDyldChainedFixups:
-                // Deferred (see file header): dyld export trie /
-                // chained fixups, encryption cryptid, and
-                // flavor-specific LC_UNIXTHREAD entry state.
+            case kLcDataInCode:
+            case kLcBuildVersion:
+                // Deferred (see file header): flavor-specific
+                // LC_UNIXTHREAD entry state, encryption cryptid (no
+                // BinaryImage field), LC_DATA_IN_CODE entries, and
+                // LC_BUILD_VERSION/VERSION_MIN_* platform version
+                // stamps (no BinaryImage field).
                 break;
             default:
-                // Unknown commands (incl. LC_FUNCTION_STARTS,
-                // LC_DATA_IN_CODE, LC_CODE_SIGNATURE, LC_ROUTINES, ...)
-                // are skipped by cmdsize for forward compatibility.
+                // Unknown commands (incl. LC_CODE_SIGNATURE,
+                // LC_ROUTINES, LC_VERSION_MIN_*, LC_RPATH, LC_UUID,
+                // LC_TWOLEVEL_HINTS, ...) are skipped by cmdsize for
+                // forward compatibility.
                 break;
         }
         cmdOff += cmdsize;
@@ -789,6 +1497,11 @@ Result<BinaryImage> parseThin(std::span<const uint8_t> d) {
     if (!symRes) return Result<BinaryImage>::failure(symRes.error);
     auto indRes = parseIndirectSyms(c);
     if (!indRes) return Result<BinaryImage>::failure(indRes.error);
+    // dyld metadata decoders run after the symtab so importedNames
+    // dedup works; they are all best-effort (no Result failure).
+    parseDyldInfo(c);
+    parseChainedFixups(c);
+    parseFunctionStarts(c);
 
     // ---- scalar properties ----
     out.setArch([&] {

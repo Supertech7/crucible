@@ -384,11 +384,14 @@ public:
     // exports/symbols, base relocations -> relocations (recorded, NOT
     // applied — bytes stay at the preferred ImageBase),
     // AddressOfEntryPoint -> entryPoints, CodeView RSDS (dir 6) ->
-    // pdbPath/pdbGuid/pdbAge. arch() maps the COFF machine
+    // pdbPath/pdbGuid/pdbAge, TLS directory (dir 9) -> ".tls_callback.N"
+    // symbols, bound-import directory (dir 11) -> per-DLL External
+    // imports, forwarded exports -> External export + "DLL.Func"
+    // import. arch() maps the COFF machine
     // (i386->X86, x64->X64, ARM->ARM, ARM64->AARCH64; unknown machines
     // keep the RV32 default — ArchId has no "unknown"). PE images are
     // metadata for the db/disasm layers; the x86/x64 backend is Phase 2.
-    // Deferred: TLS, pdata/load-config, Rich header,
+    // Deferred: load-config/pdata, Rich header,
     // ARM64EC, reloc application.
     static Result<BinaryImage> loadPe(const std::string& path);
 
@@ -400,12 +403,18 @@ public:
     // segments/sections (initprot -> Perms, zerofill -> Nobits,
     // __PAGEZERO-style guard segments skipped), LC_SYMTAB ->
     // symbols/imports/exports (N_EXT defined -> exports), dylib load
-    // commands -> install-name imports, LC_DYSYMTAB indirect symbols
-    // -> named stub/lazy-pointer symbols, LC_MAIN -> entryPoints.
+    // commands -> install-name imports (incl. LC_SUB_* variants),
+    // LC_DYSYMTAB indirect symbols -> named stub/lazy-pointer symbols,
+    // LC_DYLD_INFO(_ONLY) bind/rebase/lazy streams -> External imports
+    // + RelocEntries and the export trie -> exports/symbols,
+    // LC_DYLD_CHAINED_FIXUPS imports table + DYLD_CHAINED_PTR_64 chains
+    // -> imports + fixup relocations, LC_FUNCTION_STARTS -> "fn_<hex>"
+    // Label symbols, LC_MAIN -> entryPoints.
     // arch() maps cputype (ARM64/ARM64_32->AARCH64, X86_64->X64,
     // I386->X86, ARM->ARM). Mach-O images are metadata for the db/disasm
-    // layers; no Mach-O backend exists yet. Deferred: dyld
-    // export trie, chained fixups, LC_UNIXTHREAD, encryption info.
+    // layers; no Mach-O backend exists yet. Deferred: LC_UNIXTHREAD,
+    // encryption info, LC_DATA_IN_CODE, non-PTR_64 chained-fixup
+    // formats.
     static Result<BinaryImage> loadMachO(const std::string& path);
 
     // Format-sniffing dispatcher: ELF magic -> EI_CLASS 1 (ElfFile+fromElf)
