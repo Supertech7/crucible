@@ -438,12 +438,121 @@ int GdbRspServer::serve(Addr entry, const std::vector<uint32_t>& args,
 // Stop replies
 // ---------------------------------------------------------------------------
 
+// Classifies the Emulator::step() fault (rc -1) that produced the
+// current Fault stop into an RSP signal number (hex field of the T
+// stop reply): SIGSEGV 0xb for bad memory accesses/fetches, SIGILL
+// 0x4 for illegal or reserved encodings. The emulator exposes no
+// fault kind/address, so this is a heuristic built from two facts
+// step() leaves behind: on a fault pc still points at the faulting
+// instruction, and InsnInfo::len is 0 only when the fault happened
+// before the instruction decoded (misaligned pc, fetch failure, or a
+// reserved compressed halfword). For decoded instructions the raw
+// encoding is re-fetched and its major opcode checked: opcodes that
+// cannot touch memory (ALU/branch/jump/system/OP-FP) faulting means
+// a bad encoding -> SIGILL; load/store/AMO/FP-memory opcodes get
+// SIGSEGV (an illegal field combo inside them is misclassified —
+// documented limitation; the emulator does not say which check
+// failed). Div-by-zero never faults (RV32 semantics yield sentinel
+// results), so SIGFPE cannot occur.
+uint8_t GdbRspServer::faultSignal() const {
+    constexpr uint8_t kSigIll = 0x4;
+    constexpr uint8_t kSigSegv = 0xb;
+    const Addr pc = emu_.pc();
+    const uint32_t ilen = emu_.lastInsn().len;
+    if (ilen == 0) {
+        // Fetch/decode-stage fault.
+        if (pc & 1) return kSigSegv;  // misaligned fetch: access fault
+        uint64_t hw = 0;
+        if (!emu_.readMem(pc, 2, hw)) return kSigSegv;  // fetch fault
+        if ((hw & 3) != 3) {
+            // Compressed halfword: a reserved encoding is SIGILL; a
+            // successful expand cannot have faulted at this stage.
+            uint32_t w = 0;
+            return expandCompressed(static_cast<uint16_t>(hw), w)
+                       ? kSigSegv
+                       : kSigIll;
+        }
+        uint64_t w64 = 0;
+        if (!emu_.readMem(pc, 4, w64)) return kSigSegv;  // 4B fetch fault
+        return kSigIll;  // unreachable; conservative
+    }
+    // Decoded instruction faulted: recover the encoding to classify.
+    uint32_t w = 0;
+    if (ilen == 2) {
+        uint64_t hw = 0;
+        if (!emu_.readMem(pc, 2, hw) ||
+            !expandCompressed(static_cast<uint16_t>(hw), w))
+            return kSigSegv;
+    } else {
+        uint64_t w64 = 0;
+        if (!emu_.readMem(pc, 4, w64)) return kSigSegv;
+        w = static_cast<uint32_t>(w64);
+    }
+    switch (w & 0x7f) {
+        // Loads/stores/AMO/FP loads+stores: a fault here is a bad data
+        // access in the overwhelmingly common case.
+        case 0x03: case 0x23: case 0x2f: case 0x07: case 0x27:
+        case 0x43: case 0x47: case 0x4b: case 0x4f:
+            return kSigSegv;
+        // Everything else that can appear in decoded form — ALU,
+        // branches, jumps, SYSTEM, OP-FP, and unknown opcodes —
+        // cannot fault on memory, so -1 means an illegal encoding.
+        default:
+            return kSigIll;
+    }
+}
+
+// 'F' packet from the host — F<sig><addr>[;<reg>=<val>...]. The F
+// packet is normally a stub->host fault-reply variant carrying
+// register values; GDB never sends it, but scripted hosts/tests may.
+// Tolerant best-effort handling: the leading hex blob (signal+fault
+// address packed as one hex run) is validated but not interpreted —
+// the emulator exposes no siginfo channel — and each ';'-separated
+// field is applied as a P-style register write "regnum=value"
+// (hex; regnum < 33, 32 = pc). Reply OK on success, E01 on malformed
+// input. We still EMIT T stop replies (universally supported).
+std::string GdbRspServer::cmdFaultReply(const std::string& arg) {
+    if (arg.empty()) return "E01";
+    size_t pos = 0;
+    while (pos < arg.size() && isHex(arg[pos])) ++pos;  // sig+addr blob
+    while (pos < arg.size()) {
+        if (arg[pos] != ';') return "E01";
+        const size_t fieldStart = pos + 1;
+        const size_t eq = arg.find('=', fieldStart);
+        const size_t semi = arg.find(';', fieldStart);
+        const size_t fieldEnd =
+            semi == std::string::npos ? arg.size() : semi;
+        if (eq == std::string::npos || eq >= fieldEnd) return "E01";
+        uint64_t reg = 0, val = 0;
+        size_t end = 0;
+        if (!parseHex(arg, fieldStart, end, reg) || end != eq)
+            return "E01";
+        if (!parseHex(arg, eq + 1, end, val) || end != fieldEnd)
+            return "E01";
+        if (reg >= 33) return "E01";
+        if (reg == 32) {
+            emu_.setPc(val);
+        } else {
+            emu_.setReg(static_cast<uint32_t>(reg),
+                        static_cast<uint32_t>(val));
+        }
+        if (semi == std::string::npos) break;
+        pos = semi;
+    }
+    return "OK";
+}
+
 std::string GdbRspServer::stopReply() const {
     switch (lastStop_) {
         case GdbStopReason::Exit:
             return "W00";  // clean exit (pc reached kEmuHalt)
-        case GdbStopReason::Fault:
-            return "T0bthread:1;";  // SIGSEGV
+        case GdbStopReason::Fault: {
+            // Signal-classified fault reply: 'T' + lowercase-hex signal
+            // + thread field (RSP stop-reply packet; there is no
+            // standard field for a fault address, so none is sent).
+            return std::string("T") + hexLower(faultSignal()) +
+                   "thread:1;";
+        }
         case GdbStopReason::Watchpoint:
             if (haveWatchHit_) {
                 // Standard watchpoint stop reason (GDB manual, "Stop
@@ -649,14 +758,18 @@ std::string GdbRspServer::cmdMemWrite(const std::string& arg) {
     if (len == 0 || len > (1u << 20)) return "E01";
     const std::string& hex = arg.substr(colon + 1);
     if (hex.size() != len * 2) return "E01";
+    // Decode to bytes first (a bad hex digit must not leave a partial
+    // write), then commit in <=8-byte Emulator::writeMem chunks — each
+    // chunk is atomic across a region edge.
+    std::string bytes(static_cast<size_t>(len), '\0');
     for (uint64_t i = 0; i < len; ++i) {
         const int hi = hexVal(hex[2 * i]);
         const int lo = hexVal(hex[2 * i + 1]);
         if (hi < 0 || lo < 0) return "E01";
-        if (!emu_.writeMem(addr + i, 1,
-                           static_cast<uint64_t>((hi << 4) | lo)))
-            return "E01";
+        bytes[static_cast<size_t>(i)] =
+            static_cast<char>((hi << 4) | lo);
     }
+    if (!putMemBytes(emu_, addr, bytes.data(), bytes.size())) return "E01";
     return "OK";
 }
 
@@ -671,12 +784,9 @@ std::string GdbRspServer::cmdMemWriteBin(const std::string& arg) {
     if (len == 0 || len > (1u << 20)) return "E01";
     const std::string data = arg.substr(colon + 1);
     if (data.size() != len) return "E01";
-    for (uint64_t i = 0; i < len; ++i) {
-        if (!emu_.writeMem(addr + i, 1,
-                           static_cast<uint64_t>(
-                               static_cast<uint8_t>(data[i]))))
-            return "E01";
-    }
+    // Same <=8-byte chunked commit as M: atomic per chunk, no partial
+    // store inside a chunk.
+    if (!putMemBytes(emu_, addr, data.data(), data.size())) return "E01";
     return "OK";
 }
 
@@ -1570,6 +1680,8 @@ std::string GdbRspServer::dispatch(const std::string& p) {
         }
         case 'T':  // stop-reply packet from host — ignore
             return "";
+        case 'F':  // fault-reply packet (reg writes applied, best-effort)
+            return cmdFaultReply(arg);
         case 'q':
         case 'Q': {
             const std::string q = p;  // keep full payload for matching
@@ -1598,8 +1710,9 @@ std::string GdbRspServer::dispatch(const std::string& p) {
             }
             if (q == "qFatalSignals") {
                 // Signals our stop replies can report as fatal:
-                // SIGTRAP (T05) and SIGSEGV (T0b), comma-separated hex.
-                return "05,0b";
+                // SIGILL (T04), SIGTRAP (T05), SIGSEGV (Tb),
+                // comma-separated hex.
+                return "04,05,0b";
             }
             if (q == "qAttached") return "1";
             if (q == "qC") return "QC1";

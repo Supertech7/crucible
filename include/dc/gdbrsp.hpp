@@ -18,7 +18,11 @@
 //                p/P single-register access including pc (reg 32 via
 //                Emulator::setPc), A argv[] setup (see below),
 //                vRun re-run.
-//   memory       m/M/X byte-granular little-endian access.
+//   memory       m/M/X byte-granular little-endian access. M/X writes
+//                commit in <=8-byte chunks so each Emulator::writeMem
+//                is atomic across a region edge (a failing chunk
+//                still leaves earlier chunks committed — same partial-
+//                write semantics as before, just coarser-grained).
 //   control      c/s continue/step (incl. address-qualified resume),
 //                C/S continue/step with signal, vCont?/vCont with
 //                c;C;s;S;t;r actions (r = range step), k/vKill kill,
@@ -34,7 +38,22 @@
 //                applyArgv; empty until argv is applied),
 //                qThreadExtraInfo, qRcmd monitor commands (below).
 //   signals      QPassSignals -> OK (no signal injection),
-//                qFatalSignals -> SIGTRAP/SIGSEGV list.
+//                qFatalSignals -> SIGILL/SIGTRAP/SIGSEGV list.
+//                'F' fault-reply packets from the host are parsed
+//                best-effort (leading sig/addr blob ignored; any
+//                ';'-separated regnum=value fields applied like P
+//                writes -> OK). We still EMIT T stop replies.
+//   faults        Emulator rc -1 stops are classified by faultSignal()
+//                into signal-specific T replies: SIGSEGV (Tb) for
+//                fetch/data memory faults, SIGILL (T4) for illegal or
+//                reserved encodings, SIGTRAP (T05) for breakpoints,
+//                watchpoints, syscalls (ecall/ebreak, rc -3), and
+//                step-budget exhaustion (rc -2). Classification is a
+//                heuristic (see faultSignal in gdbrsp.cpp): the
+//                emulator exposes no fault kind/address, so an
+//                illegal field inside a load/store/AMO opcode still
+//                reports SIGSEGV, and div-by-zero never faults
+//                (RV32 sentinel semantics — SIGFPE cannot occur).
 //   reverse      bs/bc backward step/continue over the Emulator
 //                execution trace (time travel — see below).
 //   breakpoints  Z0/z0 + Z1/z1 -> a pc-match software breakpoint set
@@ -42,8 +61,9 @@
 //                trap, so "hardware" breakpoints are emulated the same
 //                way). Z2/Z3/Z4 -> Emulator watchpoints (write/read/
 //                access) mapped onto WatchKind.
-//   stops        T05 sigtrap replies with thread:1, W00 on clean halt
-//                (kEmuHalt), T0b on memory fault, watchpoint stops use
+//   stops        signal-specific T replies with thread:1 (T05
+//                sigtrap, T04 sigill, Tb sigsegv — see faults above),
+//                W00 on clean halt (kEmuHalt), watchpoint stops use
 //                the standard `watch:ADDR;` / `rwatch:ADDR;` /
 //                `awatch:ADDR;` stop-reply fields (key chosen from the
 //                matched Z2/Z3/Z4 watchpoint kind; see GDB manual,
@@ -284,6 +304,7 @@ private:
     std::string cmdRegsWrite(const std::string& hex);       // G...
     std::string cmdRegRead(const std::string& arg);        // pNN
     std::string cmdRegWrite(const std::string& arg);        // PNN=VV
+    std::string cmdFaultReply(const std::string& arg);      // F<sig><addr>[;regs]
     std::string cmdSetArgs(const std::string& arg);         // A...
     std::string cmdMemRead(const std::string& arg);         // m..
     std::string cmdMemWrite(const std::string& arg);        // M..
@@ -342,6 +363,9 @@ private:
     bool reverseStepOnce();
 
     std::string stopReply() const;
+    // RSP signal number (hex) for the current Fault stop — see the
+    // faults note in the header docs for the classification rules.
+    uint8_t faultSignal() const;
     bool bpHit(Addr pc) const;
     void syncWatchpoints();  // rebuild Emulator watchpoints from spec
     // WatchKind of the Z2/Z3/Z4 spec that produced `hit` (used to pick

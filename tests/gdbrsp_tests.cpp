@@ -396,6 +396,19 @@ void testMemory() {
     CHECK(f.srv.dispatch("m2000") == "E01");     // malformed
     CHECK(f.srv.dispatch("M2000,4:aabb") == "E01");  // short data
     CHECK(f.srv.dispatch("M3000,1:00") == "E01");    // unmapped write
+    // Chunked writes are atomic per <=8-byte Emulator::writeMem chunk:
+    // .data spans 0x2000..0x200f, so a 4-byte write at 0x200e crosses
+    // the region edge and fails without committing anything.
+    CHECK(f.srv.dispatch("M200e,4:aabbccdd") == "E01");
+    CHECK(f.srv.dispatch("m200e,2") == "1f20");  // seed bytes intact
+    // A write fully inside the region but >8 bytes exercises the
+    // multi-chunk path (0x2000..0x2007, then 0x2008..0x200b). Lengths
+    // are hex on the wire: 'c' = 12 bytes.
+    CHECK(f.srv.dispatch("M2000,c:000102030405060708090a0b") == "OK");
+    CHECK(f.srv.dispatch("m2008,4") == "08090a0b");
+    // X binary write crossing the same edge also fails cleanly.
+    CHECK(f.srv.dispatch(std::string("X200e,4:") +
+                         std::string("\xaa\xbb\xcc\xdd", 4)) == "E01");
 }
 
 void testStepAndContinue() {
@@ -435,6 +448,21 @@ void testBreakpoints() {
     // Remove and re-check.
     CHECK(f.srv.dispatch("z01008,1") == "OK");
     CHECK(!f.srv.hasBreakpoint(0x1008));
+
+    // Z0 (software) and Z1 (hardware) exec breakpoints both map onto
+    // the same pc-match set.
+    Fixture fz(textA(), "progA-z01");
+    CHECK(fz.ok);
+    CHECK(fz.srv.dispatch("Z01004,1") == "OK");
+    CHECK(fz.srv.dispatch("Z1100c,1") == "OK");
+    CHECK(fz.srv.breakpointCount() == 2);
+    CHECK(fz.srv.dispatch("c") == "T05thread:1;");  // stops at 0x1004
+    CHECK(fz.emu.pc() == 0x1004);
+    CHECK(fz.srv.dispatch("c") == "T05thread:1;");  // steps over, hits 0x100c
+    CHECK(fz.emu.pc() == 0x100c);
+    CHECK(fz.srv.dispatch("z01004,1") == "OK");
+    CHECK(fz.srv.dispatch("z1100c,1") == "OK");
+    CHECK(fz.srv.breakpointCount() == 0);
 }
 
 void testWatchpoints() {
@@ -638,7 +666,7 @@ void testQXfer() {
     // Signal packets.
     CHECK(f.srv.dispatch("QPassSignals:05;0b") == "OK");
     CHECK(f.srv.dispatch("QPassSignals") == "OK");
-    CHECK(f.srv.dispatch("qFatalSignals") == "05,0b");
+    CHECK(f.srv.dispatch("qFatalSignals") == "04,05,0b");
     // Malformed range -> E01.
     CHECK(f.srv.dispatch("qXfer:features:read:target.xml:xyz") == "E01");
     CHECK(f.srv.dispatch("qXfer:features:read") == "");
@@ -994,6 +1022,55 @@ void testQCmd() {
     CHECK(f.srv.dispatch("qRcmd,") == "E01");     // empty command
 }
 
+void testFaults() {
+    // SIGSEGV (Tb): fetch fault — pc set to an unmapped address.
+    Fixture f(textA(), "progA-fault-fetch");
+    CHECK(f.ok);
+    CHECK(f.srv.dispatch("P20=00003000") == "OK");  // pc = unmapped
+    CHECK(f.srv.dispatch("s") == "Tbthread:1;");
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Fault);
+    CHECK(f.srv.dispatch("?") == "Tbthread:1;");   // '?' re-reports it
+
+    // SIGSEGV (Tb): data fault — lw a2,0(a1) at 0x100c with a1 unmapped.
+    Fixture f2(textA(), "progA-fault-data");
+    CHECK(f2.ok);
+    CHECK(f2.srv.dispatch("P20=0000100c") == "OK");  // pc -> the lw
+    CHECK(f2.srv.dispatch("P11=00003000") == "OK");  // a1 = unmapped
+    CHECK(f2.srv.dispatch("s") == "Tbthread:1;");
+    CHECK(f2.srv.lastStopReason() == dc::GdbStopReason::Fault);
+
+    // SIGILL (T4): reserved 32-bit encoding 0xffffffff at the entry.
+    Fixture f3(textA(), "progA-fault-ill32");
+    CHECK(f3.ok);
+    CHECK(f3.srv.dispatch(std::string("X1000,4:") +
+                          std::string("\xff\xff\xff\xff", 4)) == "OK");
+    CHECK(f3.srv.dispatch("s") == "T4thread:1;");
+    CHECK(f3.srv.lastStopReason() == dc::GdbStopReason::Fault);
+    CHECK(f3.srv.dispatch("?") == "T4thread:1;");
+
+    // SIGILL (T4): reserved compressed halfword 0x0000 (c.unimp).
+    Fixture f4(textA(), "progA-fault-cill");
+    CHECK(f4.ok);
+    CHECK(f4.srv.dispatch(std::string("X1000,2:") +
+                          std::string("\x00\x00", 2)) == "OK");
+    CHECK(f4.srv.dispatch("s") == "T4thread:1;");
+    CHECK(f4.srv.lastStopReason() == dc::GdbStopReason::Fault);
+
+    // 'F' fault-reply packet: the sig/addr head is accepted and any
+    // ';'-separated regnum=value fields are applied like P writes.
+    Fixture f5(textA(), "progA-freply");
+    CHECK(f5.ok);
+    CHECK(f5.srv.dispatch("F4b0;A=0000002a;20=00001004") == "OK");
+    CHECK(f5.emu.reg(10) == 0x2a);   // a0
+    CHECK(f5.emu.pc() == 0x1004);    // pc (reg 32)
+    CHECK(f5.srv.dispatch("F4b0") == "OK");        // sig/addr only
+    CHECK(f5.srv.dispatch("F") == "E01");          // empty -> error
+    CHECK(f5.srv.dispatch("F4b0;A=zz") == "E01");  // bad hex value
+    CHECK(f5.srv.dispatch("F4b0;21=00000001") == "E01");  // reg >= 33
+    CHECK(f5.srv.dispatch("F4b0;A") == "E01");     // no '='
+    CHECK(f5.srv.dispatch("Fzz") == "E01");        // non-hex head junk
+}
+
 void testKillDetach() {
     Fixture f(textA(), "progA-kill");
     CHECK(f.ok);
@@ -1135,6 +1212,7 @@ int main() {
     run("reverseStep", testReverseStep);
     run("reverseContinue", testReverseContinue);
     run("rewindTo", testRewindTo);
+    run("faults", testFaults);
     run("killdetach", testKillDetach);
     run("pipeServe", testPipeServe);
     run("pipeMalformed", testPipeMalformedAndEscapes);

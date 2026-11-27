@@ -152,6 +152,47 @@ def main():
             if reply != b"30" * 16 + b"0a":
                 fail("expected freg reply, got %r" % reply)
 
+            # Z0 software breakpoint one instruction past the entry pc:
+            # a bp AT the resume pc is always stepped over once (gdb's
+            # step-over-breakpoint behavior), so the bp must sit at a
+            # pc reached after >=1 step. The first insn of main is a
+            # 4-byte insn unless its low halfword bits [1:0] != 3
+            # (RV32C); fall back to +2 in that case.
+            sock.sendall(frame(b"p20"))
+            reply = read_packet(sock)
+            if len(reply) != 8:
+                fail("expected pc read reply, got %r" % reply)
+            entry_pc = int(reply, 16)
+            sock.sendall(frame(b"m%x,2" % entry_pc))
+            reply = read_packet(sock)
+            if len(reply) != 4:
+                fail("expected insn halfword read, got %r" % reply)
+            hw = int(reply, 16)
+            next_pc = entry_pc + (4 if (hw & 3) == 3 else 2)
+            sock.sendall(frame(b"Z0%x,1" % next_pc))
+            reply = read_packet(sock)
+            if reply != b"OK":
+                fail("expected OK to Z0, got %r" % reply)
+            sock.sendall(frame(b"c"))
+            reply = read_packet(sock)
+            if not reply.startswith(b"T05"):
+                fail("expected breakpoint stop reply, got %r" % reply)
+            # The stop pc should be the breakpoint address.
+            sock.sendall(frame(b"p20"))
+            reply = read_packet(sock)
+            if len(reply) != 8 or int(reply, 16) != next_pc:
+                fail("expected stop at bp pc %#x, got %r"
+                     % (next_pc, reply))
+            sock.sendall(frame(b"z0%x,1" % next_pc))
+            reply = read_packet(sock)
+            if reply != b"OK":
+                fail("expected OK to z0, got %r" % reply)
+            sock.sendall(frame(b"c"))
+            reply = read_packet(sock)
+            if reply != b"W00" and not reply.startswith(b"T05"):
+                fail("expected W00/syscall stop after bp removal, got %r"
+                     % reply)
+
             # Framed 'k' -> OK, then serve() exits and the process ends.
             sock.sendall(frame(b"k"))
             reply = read_packet(sock)
