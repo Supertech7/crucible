@@ -2968,6 +2968,33 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
         CHECK(liftAsm("ret x30").term.kind == TermKind::Return);
     }
     {
+        // ret/br/blr xzr: field 31 is the zero register (target 0),
+        // NOT x30 — ARM pseudocode reads X[n] which is 0 for n==31.
+        // Caught by arm64_exec_difftest case_00107 (unicorn faults at
+        // pc=0; we used to return to x30). Raw words: the assembler
+        // doesn't accept xzr as a branch operand, so encode directly
+        // (base | rn=31 << 5).
+        const auto liftWord = [&](uint32_t w) -> LiftedInsn {
+            return be.liftDecoded(decWord(be, w));
+        };
+        const uint32_t zr = 31u << 5;
+        LiftedInsn l = liftWord(0xd65f0000u | zr);   // ret xzr
+        CHECK(l.term.kind == TermKind::IndirectJump);
+        CHECK(l.term.targetExpr &&
+              l.term.targetExpr->kind == dc::Expr::Kind::Imm &&
+              l.term.targetExpr->imm == 0);
+        l = liftWord(0xd61f0000u | zr);              // br xzr
+        CHECK(l.term.kind == TermKind::IndirectJump);
+        CHECK(l.term.targetExpr &&
+              l.term.targetExpr->kind == dc::Expr::Kind::Imm &&
+              l.term.targetExpr->imm == 0);
+        l = liftWord(0xd63f0000u | zr);              // blr xzr
+        CHECK(l.term.kind == TermKind::IndirectJump);
+        CHECK(l.term.targetExpr &&
+              l.term.targetExpr->kind == dc::Expr::Kind::Imm &&
+              l.term.targetExpr->imm == 0);
+    }
+    {
         // Post-index ldr accesses the OLD base: the load address is the
         // bare base register; imm feeds only the writeback.
         LiftedInsn l = liftAsm("ldr x0, [x1], #8");

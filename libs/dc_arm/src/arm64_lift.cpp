@@ -1121,9 +1121,12 @@ LiftedInsn liftInsn(const Insn& in) {
     const auto base = [&](uint32_t n) -> ExprPtr {
         return Expr::makeReg(n == 31 ? 33u : n + 1u);
     };
-    // Branch-register read: field 31 = x30/lr (id 31).
+    // Branch-register read: field 31 = xzr -> literal 0. BR/BLR/RET
+    // take <Xn> only (no SP operand), and ARM pseudocode reads X[n]
+    // which yields the zero register for n == 31 — verified against
+    // Unicorn (ret xzr faults fetching pc=0, not x30).
     const auto breg = [&](uint32_t n) -> ExprPtr {
-        return Expr::makeReg(n == 31 ? 31u : n + 1u);
+        return n == 31 ? imm(0) : Expr::makeReg(n + 1u);
     };
 
     const auto flagReg = [](uint32_t id) { return Expr::makeReg(id); };
@@ -1520,13 +1523,14 @@ LiftedInsn liftInsn(const Insn& in) {
             }
             break;
         case Op::Ret:
-            if (in.rn == 30 || in.rn == 31) {
-                // ret / ret x30: field 31 encodes x30 (lr) for RET.
+            if (in.rn == 30) {
+                // ret / ret x30: the link-register return.
                 out.term.kind = TermKind::Return;
             } else {
                 // ret xN (N != lr): an indirect branch — TermKind::Return
                 // always targets x30 in the interpreter, so carry the
-                // actual target register like br does.
+                // actual target register like br does. rn==31 is xzr
+                // (breg yields literal 0), NOT x30.
                 out.term.kind = TermKind::IndirectJump;
                 out.term.targetExpr = breg(in.rn);
             }
