@@ -73,6 +73,11 @@
 //     vpmulhrsw/pmulhrsw (s16 mul-high with rounding + s16 sat),
 //     vcvtps2pd/vcvtdq2pd/vcvtpd2ps/vcvtpd2dq/vcvttpd2dq ymm forms
 //     (per-128-lane in-lane conversions).
+//   AVX2 gather: vpgatherdd/dq/qd/qq, vgatherdps/dpd/qps/qpd
+//     (VEX.128 + VEX.256) — per-lane Select(maskMSB, Load(addr_i),
+//     oldLane) merged by Concat; see liftGather for the documented
+//     approximations (masked-off lanes still carry a Load node).
+//     Scatter has no VEX encoding (AVX-512 EVEX-only, rejected).
 //     ymmN state = xmmN (low 128, id 0x4000+N) + pseudo kYmmHiBase+N
 //     (high 128) — see YMM STATE below. VEX.128 writes zero the ymm
 //     upper half (post-pass in run()); legacy SSE preserves it.
@@ -80,8 +85,9 @@
 // Still opaque: most MMX arithmetic, fsincos/fxam/fbld/fbstp and the
 // x87 env save/restore family, most other packed shuffles/minmax/
 // extends/packs, remaining horizontal ops (XOP phadd variants),
-// gather/scatter, all AVX-512/EVEX
-// forms (rejected up front via ZYDIS_ATTRIB_HAS_EVEX/MVEX), xsave
+// gather-prefetch hints (vgatherpf*/vscatterpf*), all AVX-512/EVEX
+// forms (rejected up front via ZYDIS_ATTRIB_HAS_EVEX/MVEX — this
+// includes every scatter, which has no VEX encoding), xsave
 // family, monitor/mwait, ...
 //
 // FLAGS MODEL (lazy EFLAGS): ALU ops assign pseudo-registers
@@ -6313,6 +6319,179 @@ struct Lifter {
         }
     }
 
+    // AVX2 gathers: VPGATHERDD/DQ/QD/QQ and VGATHERDPS/DPD/QPS/QPD
+    // (VEX.128 and VEX.256 forms). vis = [dst xmm/ymm, VSIB mem,
+    // mask xmm/ymm]. The VSIB index register (mem.mem.index) is a
+    // vector register holding one index element per lane; mem.size is
+    // the gathered element size in bits (32 or 64). The first letter
+    // of the mnemonic suffix is the INDEX width: D* gathers use
+    // dword (32-bit, sign-extended) indices, Q* gathers use qword
+    // (64-bit) indices. The mask operand's per-element MSB is the
+    // writemask: masked-off lanes keep the old destination value.
+    //
+    // The IR has no predicated/masked load, so each lane is modeled
+    // as   Select(maskMSB_i, Load(base + sext(idx_i)*scale + disp),
+    //             oldLane_i)
+    // and the lanes are re-concatenated into the destination. Two
+    // documented approximations: (a) the Load node is present for
+    // every lane including masked-off ones — the IR cannot express
+    // "load only when masked", so a masked-off lane still carries a
+    // (dead under the Select) memory reference; (b) gather fault
+    // suppression is not modeled. Scatter has no VEX encoding at all
+    // (VPSCATTER*/VSCATTER* are AVX-512 EVEX-only and rejected up
+    // front), and the VGATHERPF*/VSCATTERPF* prefetch hints stay
+    // opaque, so gathers are the only gather/scatter class to lift.
+    bool liftGather(ZydisMnemonic m) {
+        if (vis.size() != 3) return false;
+        const ZydisDecodedOperand& d = *vis[0];
+        const ZydisDecodedOperand& mem = *vis[1];
+        const ZydisDecodedOperand& maskOp = *vis[2];
+        if (mem.type != ZYDIS_OPERAND_TYPE_MEMORY ||
+            mem.mem.type != ZYDIS_MEMOP_TYPE_VSIB) {
+            return false;
+        }
+        if (!isXmmReg(d) && !isYmmReg(d)) return false;
+        if (!isXmmReg(maskOp) && !isYmmReg(maskOp)) return false;
+
+        // Gathered element size = mem operand size (bits): 32
+        // (dword/single) or 64 (qword/double).
+        const int elemBits = operandWidthBits(mem);
+        if (elemBits != 32 && elemBits != 64) return false;
+        const uint32_t elemBytes = static_cast<uint32_t>(elemBits / 8);
+
+        // Index element width: Q* mnemonics carry qword indices,
+        // everything else dword indices.
+        const bool idx64 =
+            (m == ZYDIS_MNEMONIC_VPGATHERQD ||
+             m == ZYDIS_MNEMONIC_VPGATHERQQ ||
+             m == ZYDIS_MNEMONIC_VGATHERQPS ||
+             m == ZYDIS_MNEMONIC_VGATHERQPD);
+        const int idxBits = idx64 ? 64 : 32;
+
+        // Lane count from the architectural destination width
+        // (operandWidthBits yields 64 for the xmm-container QPS
+        // forms, 128/256 otherwise).
+        const int dstBits = operandWidthBits(d);
+        if (dstBits <= 0 || dstBits % elemBits != 0) return false;
+        const int lanes = dstBits / elemBits;
+        if (lanes < 2 || lanes > 8 || lanes * idxBits > 256) return false;
+
+        // VSIB index vector: xmm or ymm register (never memory).
+        const ZydisRegister idxReg = mem.mem.index;
+        ExprPtr idxV;
+        if (ymmIndex(idxReg) >= 0) {
+            const int n = ymmIndex(idxReg);
+            idxV = Expr::makeConcat(
+                regE(kYmmHiBase + n),
+                regE(xmmId(static_cast<ZydisRegister>(
+                    ZYDIS_REGISTER_XMM0 + n))));
+        } else if (xmmId(idxReg) != 0) {
+            idxV = regE(xmmId(idxReg));
+        } else {
+            return false;
+        }
+
+        ExprPtr dstOld = readVec(d);
+        ExprPtr maskV = readVec(maskOp);
+        if (!dstOld || !maskV) return false;
+
+        // Shared address base: GPR (or RIP-relative pc+length).
+        ExprPtr baseAddr;
+        bool haveBase = false;
+        const ZydisRegister base = mem.mem.base;
+        if (base == ZYDIS_REGISTER_RIP || base == ZYDIS_REGISTER_EIP) {
+            baseAddr = imm(static_cast<int64_t>(pc + insn.length));
+            haveBase = true;
+        } else if (base != ZYDIS_REGISTER_NONE) {
+            const uint32_t id = gprId(base);
+            if (id == 0) return false;
+            baseAddr = regE(id);
+            haveBase = true;
+        }
+        const int64_t disp = mem.mem.disp.has_displacement
+                                 ? mem.mem.disp.value
+                                 : 0;
+        const uint32_t scale = mem.mem.scale == 0 ? 1 : mem.mem.scale;
+
+        // Rebuild the destination lane-by-lane, high lane first so
+        // Concat(hi, lo) nesting yields the natural bit order.
+        ExprPtr acc;
+        for (int i = lanes - 1; i >= 0; --i) {
+            // Index element i, sign-extended to 64 bits for dword
+            // indices (VSIB indices are signed offsets).
+            ExprPtr idxLane =
+                Expr::makeExtract(idxV, i * idxBits, idxBits);
+            if (idxBits == 32)
+                idxLane = Expr::makeSignExt(std::move(idxLane), 64);
+            if (scale != 1)
+                idxLane = Expr::makeBin(BinOp::Mul, imm(scale),
+                                        std::move(idxLane));
+            ExprPtr a = haveBase
+                            ? Expr::makeBin(BinOp::Add, baseAddr,
+                                            std::move(idxLane))
+                            : std::move(idxLane);
+            if (disp != 0 || !haveBase) {
+                a = Expr::makeBin(BinOp::Add, std::move(a), imm(disp));
+            }
+            ExprPtr load =
+                Expr::makeLoad(std::move(a), elemBytes, false);
+            // Writemask = MSB of mask element i.
+            ExprPtr mbit = Expr::makeExtract(
+                maskV, i * elemBits + elemBits - 1, 1);
+            ExprPtr oldLane =
+                Expr::makeExtract(dstOld, i * elemBits, elemBits);
+            ExprPtr lane = Expr::makeSelect(std::move(mbit),
+                                            std::move(load),
+                                            std::move(oldLane));
+            acc = (i == lanes - 1)
+                      ? std::move(lane)
+                      : Expr::makeConcat(std::move(acc), std::move(lane));
+        }
+
+        // The gathered field is dstBits wide; when the architectural
+        // container is wider (the xmm forms of the QD/QPS gathers,
+        // where qword indices feed narrower data) the upper bits are
+        // architecturally ZEROED, not preserved.
+        const int containerBits = isYmmReg(d) ? 256 : kSimdBits;
+        ExprPtr result = std::move(acc);
+        if (containerBits > dstBits)
+            result = Expr::makeZeroExt(std::move(result), containerBits);
+        assignVec(d, std::move(result));
+
+        // Mask writeback: the writemask operand is read-write — every
+        // gathered element's mask bit (the element MSB) is cleared.
+        // Mask bits that were already 0 stay 0, so the gathered field
+        // ends with all element MSBs zero; the rest of each mask
+        // element is preserved. Bits above the gathered field follow
+        // the same zeroing rule as the destination.
+        ExprPtr mMask;  // constant: 1 at each gathered element's MSB
+        for (int chunk = dstBits / 64 - 1; chunk >= 0; --chunk) {
+            uint64_t v = 0;
+            for (int i = 0; i < lanes; ++i) {
+                const int b = i * elemBits + elemBits - 1;
+                if (b >= chunk * 64 && b < chunk * 64 + 64)
+                    v |= uint64_t{1} << (b - chunk * 64);
+            }
+            ExprPtr part = imm(static_cast<int64_t>(v));
+            mMask = mMask ? Expr::makeConcat(std::move(mMask),
+                                             std::move(part))
+                          : std::move(part);
+        }
+        ExprPtr maskField =
+            (dstBits == containerBits)
+                ? maskV
+                : Expr::makeExtract(maskV, 0, dstBits);
+        ExprPtr cleared = Expr::makeBin(
+            BinOp::And, std::move(maskField),
+            Expr::makeUn(UnOp::BitNot, std::move(mMask)));
+        ExprPtr maskNew = cleared;
+        if (containerBits > dstBits)
+            maskNew = Expr::makeZeroExt(std::move(maskNew),
+                                        containerBits);
+        assignVec(maskOp, std::move(maskNew));
+        return true;
+    }
+
     // VPERMD/VPERMPS (AVX2 index-vector permutes, ymm-only, global
     // across the whole 256-bit register) and VPERMPD/VPERMQ (ymm-only
     // imm8 forms; their vector-index forms are EVEX-only and rejected
@@ -6574,7 +6753,7 @@ struct Lifter {
     LiftedInsn run() {
         // AVX-512 (EVEX) and KNC (MVEX) encodings are out of scope for the
         // VEX.128/VEX.256 lifter — reject them up front so masked forms,
-        // zmm regs and gather/scatter stay opaque.
+        // zmm regs, scatters and gather-prefetch hints stay opaque.
         if ((insn.attributes & (ZYDIS_ATTRIB_HAS_EVEX |
                                 ZYDIS_ATTRIB_HAS_MVEX)) != 0) {
             out.stmts.push_back(Stmt::makeSyscall(kUnsupportedSyscall));
@@ -7073,6 +7252,18 @@ struct Lifter {
             case ZYDIS_MNEMONIC_VMOVMSKPS:
             case ZYDIS_MNEMONIC_VMOVMSKPD:
                 ok = liftMovmsk(m);
+                break;
+            // ---- AVX2 gather (per-lane masked loads; scatter is
+            // AVX-512-only and already rejected via EVEX) ----
+            case ZYDIS_MNEMONIC_VPGATHERDD:
+            case ZYDIS_MNEMONIC_VPGATHERDQ:
+            case ZYDIS_MNEMONIC_VPGATHERQD:
+            case ZYDIS_MNEMONIC_VPGATHERQQ:
+            case ZYDIS_MNEMONIC_VGATHERDPS:
+            case ZYDIS_MNEMONIC_VGATHERDPD:
+            case ZYDIS_MNEMONIC_VGATHERQPS:
+            case ZYDIS_MNEMONIC_VGATHERQPD:
+                ok = liftGather(m);
                 break;
             // ---- packed FP ----
             case ZYDIS_MNEMONIC_ADDPS:

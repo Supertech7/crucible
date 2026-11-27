@@ -968,6 +968,129 @@ int main() {
         lifted({0xC5, 0xFD, 0xE6, 0xC1}, 0x131BE);         // vcvttpd2dq xmm0,ymm1
     }
 
+    // ---- AVX2 gather/scatter ---------------------------------------
+    {
+        // Gathers lift lane-wise: per-lane Select(maskMSB,
+        // Load(base + sext(idx)*scale + disp), oldLane) re-concatenated
+        // into the destination, plus the mask-register writeback.
+        // Encodings: VEX.66.0F38 map, modrm.reg=dst(xmm2/ymm2),
+        // vvvv=mask(xmm3/ymm3), SIB=[rax + xmm1/ymm1 * 1].
+        // (VEX has NO scatter encoding — VPSCATTER*/VSCATTER* are
+        // AVX-512 EVEX-only and stay rejected; see the EVEX block.)
+        auto lifted = [&](std::vector<uint8_t> bytes, Addr pc) {
+            DecodedInsn d = dec(be, bytes, pc);
+            LiftedInsn l = be.liftDecoded(d);
+            if (hasUnsupportedMarker(l)) {
+                std::fprintf(stderr, "  unsupported marker at 0x%llx bytes:",
+                             static_cast<unsigned long long>(pc));
+                for (uint8_t b : bytes) std::fprintf(stderr, " %02x", b);
+                std::fprintf(stderr, "\n");
+            }
+            CHECK(!hasUnsupportedMarker(l));
+            return l;
+        };
+        auto hasAssign = [](const LiftedInsn& l, uint32_t dst) {
+            for (const auto& s : l.stmts)
+                if (s.kind == StmtKind::Assign && s.dst == dst) return true;
+            return false;
+        };
+        auto hasSelect = [](const LiftedInsn& l) {
+            for (const auto& s : l.stmts) {
+                if (s.kind != StmtKind::Assign || !s.value) continue;
+                // walk the expr tree for a Select node
+                std::vector<dc::ExprPtr> stack{s.value};
+                while (!stack.empty()) {
+                    dc::ExprPtr e = stack.back();
+                    stack.pop_back();
+                    if (!e) continue;
+                    if (e->kind == dc::Expr::Kind::Select) return true;
+                    if (e->lhs) stack.push_back(e->lhs);
+                    if (e->rhs) stack.push_back(e->rhs);
+                    if (e->selElse) stack.push_back(e->selElse);
+                    for (const auto& a : e->args) stack.push_back(a);
+                }
+            }
+            return false;
+        };
+        auto hasLoad = [](const LiftedInsn& l) {
+            for (const auto& s : l.stmts) {
+                if (s.kind != StmtKind::Assign || !s.value) continue;
+                std::vector<dc::ExprPtr> stack{s.value};
+                while (!stack.empty()) {
+                    dc::ExprPtr e = stack.back();
+                    stack.pop_back();
+                    if (!e) continue;
+                    if (e->kind == dc::Expr::Kind::Load) return true;
+                    if (e->lhs) stack.push_back(e->lhs);
+                    if (e->rhs) stack.push_back(e->rhs);
+                    if (e->selElse) stack.push_back(e->selElse);
+                    for (const auto& a : e->args) stack.push_back(a);
+                }
+            }
+            return false;
+        };
+        constexpr uint32_t kXmm2 = 0x4002;   // dst reg id
+        constexpr uint32_t kXmm3 = 0x4003;   // mask reg id
+        constexpr uint32_t kYmm2Xmm = 0x4002;
+        constexpr uint32_t kYmm2Hi = 0x620 + 2;
+        constexpr uint32_t kYmm3Xmm = 0x4003;
+        constexpr uint32_t kYmm3Hi = 0x620 + 3;
+
+        // ---- VEX.128 (xmm dst, xmm index, xmm mask) ----
+        {
+            // vpgatherdd xmm2, [rax+xmm1], xmm3 — 4 dword lanes.
+            LiftedInsn l = lifted({0xC4, 0xE2, 0x61, 0x90, 0x14, 0x08},
+                                  0x14000);
+            CHECK(hasAssign(l, kXmm2));
+            CHECK(hasAssign(l, kXmm3));   // mask writeback
+            CHECK(hasSelect(l));
+            CHECK(hasLoad(l));
+        }
+        lifted({0xC4, 0xE2, 0xE1, 0x90, 0x14, 0x08}, 0x14010); // vpgatherdq xmm
+        lifted({0xC4, 0xE2, 0x61, 0x91, 0x14, 0x08}, 0x14020); // vpgatherqd xmm
+        lifted({0xC4, 0xE2, 0xE1, 0x91, 0x14, 0x08}, 0x14030); // vpgatherqq xmm
+        lifted({0xC4, 0xE2, 0x61, 0x92, 0x14, 0x08}, 0x14040); // vgatherdps xmm
+        lifted({0xC4, 0xE2, 0xE1, 0x92, 0x14, 0x08}, 0x14050); // vgatherdpd xmm
+        lifted({0xC4, 0xE2, 0x61, 0x93, 0x14, 0x08}, 0x14060); // vgatherqps xmm
+        lifted({0xC4, 0xE2, 0xE1, 0x93, 0x14, 0x08}, 0x14070); // vgatherqpd xmm
+
+        // ---- VEX.256 (ymm dst where applicable) ----
+        {
+            // vpgatherdd ymm2, [rax+ymm1], ymm3 — 8 dword lanes.
+            LiftedInsn l = lifted({0xC4, 0xE2, 0x65, 0x90, 0x14, 0x08},
+                                  0x14100);
+            CHECK(hasAssign(l, kYmm2Xmm));
+            CHECK(hasAssign(l, kYmm2Hi));
+            CHECK(hasAssign(l, kYmm3Xmm));
+            CHECK(hasAssign(l, kYmm3Hi));
+            CHECK(hasSelect(l));
+            CHECK(hasLoad(l));
+        }
+        lifted({0xC4, 0xE2, 0xE5, 0x90, 0x14, 0x08}, 0x14110); // vpgatherdq ymm
+        // vpgatherqd ymm-index form: xmm dst, ymm index, xmm mask.
+        {
+            LiftedInsn l = lifted({0xC4, 0xE2, 0x65, 0x91, 0x14, 0x08},
+                                  0x14120);
+            CHECK(hasAssign(l, kXmm2));
+            CHECK(hasAssign(l, kXmm3));
+            // xmm-container result: the dst/mask assigns target the
+            // xmm ids only; the kYmmHiBase+2 assign that may appear
+            // is the generic VEX xmm-dst upper-ymm zeroing, not a
+            // 256-bit gather result.
+        }
+        lifted({0xC4, 0xE2, 0xE5, 0x91, 0x14, 0x08}, 0x14130); // vpgatherqq ymm
+        lifted({0xC4, 0xE2, 0x65, 0x92, 0x14, 0x08}, 0x14140); // vgatherdps ymm
+        lifted({0xC4, 0xE2, 0xE5, 0x92, 0x14, 0x08}, 0x14150); // vgatherdpd ymm
+        // vgatherqps ymm-index form: xmm dst (4 floats), ymm index.
+        {
+            LiftedInsn l = lifted({0xC4, 0xE2, 0x65, 0x93, 0x14, 0x08},
+                                  0x14160);
+            CHECK(hasAssign(l, kXmm2));
+            CHECK(hasAssign(l, kXmm3));
+        }
+        lifted({0xC4, 0xE2, 0xE5, 0x93, 0x14, 0x08}, 0x14170); // vgatherqpd ymm
+    }
+
     // ---- unsupported / invalid ---------------------------------------
     {
         // cpuid (0F A2) -> opaque clobber assigns for eax..edx (covered
