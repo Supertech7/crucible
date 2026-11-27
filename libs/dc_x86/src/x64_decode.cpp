@@ -76,6 +76,13 @@ uint32_t xmmId(ZydisRegister reg) {
     return 0x4000u + static_cast<uint32_t>(reg - ZYDIS_REGISTER_XMM0);
 }
 
+int ymmIndex(ZydisRegister reg) {
+    // YMM0..YMM15 are contiguous in the Zydis enum; only the low 16 are
+    // reachable in 64-bit mode (ymm16+ needs EVEX, which stays rejected).
+    if (reg < ZYDIS_REGISTER_YMM0 || reg > ZYDIS_REGISTER_YMM15) return -1;
+    return static_cast<int>(reg - ZYDIS_REGISTER_YMM0);
+}
+
 uint32_t mmId(ZydisRegister reg) {
     // MM0..MM7 alias the x87 physical slots (see x64_common.hpp): the
     // ids are kX87PhysBase+0..7, never 0.

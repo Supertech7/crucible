@@ -77,6 +77,24 @@ uint32_t xmmId(ZydisRegister reg);
 // Returns 0 for non-MM registers.
 uint32_t mmId(ZydisRegister reg);
 
+// YMM register state (VEX.256 / AVX). The IR has no >128-bit register
+// values, so each architectural ymmN is split across TWO pseudo regs:
+//   bits [127:0]   -> the architectural XMM id 0x4000+N (xmmId space —
+//                     reads of the low half are just xmmN reads);
+//   bits [255:128] -> kYmmHiBase+N (0x620..0x62F), a dc_x86-internal
+//                     pseudo-register NOT in ArchInfo::regs, same
+//                     convention as the flag/x87 pseudos above.
+// A ymm operand reads as Concat(hi, xmm); a ymm write emits two Assigns
+// (xmm = low 128, hi = high 128). VEX.128 writes to xmmN must also
+// clear hi (the lifter appends `hiN = 0` for every VEX xmm-destination
+// write — see the post-pass in Lifter::run); legacy SSE writes preserve
+// the upper half (no extra assign). vzeroupper zeroes all hi regs;
+// vzeroall zeroes xmm+hi. ymmIndex() maps Zydis YMM regs to 0..15.
+constexpr uint32_t kYmmHiBase = 0x620;
+constexpr uint32_t kYmmHiCount = 16;
+// Returns the ymm lane index 0..15 for YMM0..YMM15, -1 otherwise.
+int ymmIndex(ZydisRegister reg);
+
 // Logical operand width in bits. Prefers the decoded operand's `size`
 // field; falls back to the register width for register operands.
 int operandWidthBits(const ZydisDecodedOperand& op);

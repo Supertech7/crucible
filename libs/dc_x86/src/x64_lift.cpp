@@ -58,13 +58,23 @@
 //     (opaque value + opaque CF), lfs/lgs/lss (offset only; selector
 //     ignored), sahf/lahf, xlat, invlpg/invd/wbinvd (nops),
 //     syscall/sysenter/int3/into/hlt/ud* (opaque marker)
-//   fences/prefetch/clflush/emms/vzeroupper/vzeroall -> nops
+//   fences/prefetch/clflush/emms -> nops
+//
+//   VEX.256/ymm: vmov* packed moves, vpxor/vpor/vpand/vpandn,
+//     vpadd/psub/pcmpeq/pcmpgt (+saturating) b/w/d/q, vpsll/psrl/psra
+//     w/d/q + vpsllq/vpsrlq imm+reg counts, vpslldq/vpsrldq,
+//     vpunpck*, vpshufd/vpshuflw/vpshufhw/vpshufb/vpalignr (per-128-lane),
+//     vshufps/vshufpd, packed FP vaddps/pd..vmaxps/pd + and/or/xor/andn
+//     ps/pd, vpbroadcastss/sd/b/w/d/q/i128, vzeroupper/vzeroall.
+//     ymmN state = xmmN (low 128, id 0x4000+N) + pseudo kYmmHiBase+N
+//     (high 128) — see YMM STATE below. VEX.128 writes zero the ymm
+//     upper half (post-pass in run()); legacy SSE preserves it.
 //
 // Still opaque: MMX arithmetic, fsincos/fxam/fbld/fbstp and the
-// x87 env save/restore family, pshufb and most other packed
-// shuffles, pack/unpack saturation ops, pmaddwd etc., horizontal
-// ops, gather/scatter, all VEX.256/ymm and AVX-512/EVEX forms (the
-// IR has no YMM/ZMM state), xsave family, monitor/mwait, ...
+// x87 env save/restore family, most other packed shuffles/minmax/
+// extends/packs, horizontal ops, gather/scatter, all AVX-512/EVEX
+// forms (rejected up front via ZYDIS_ATTRIB_HAS_EVEX/MVEX), xsave
+// family, monitor/mwait, ...
 //
 // FLAGS MODEL (lazy EFLAGS): ALU ops assign pseudo-registers
 // kFlagCF/ZF/SF/OF/PF (0x600..0x604) BEFORE the destination write so the
@@ -2006,23 +2016,37 @@ struct Lifter {
         return op.type == ZYDIS_OPERAND_TYPE_REGISTER &&
                mmId(op.reg.value) != 0;
     }
+    // YMM register operand (YMM0..YMM15, VEX.256 only). A ymmN reads as
+    // Concat(kYmmHiBase+N, xmmN) — 256 bits split across the xmm id and
+    // its high-half pseudo (see kYmmHiBase in x64_common.hpp).
+    static bool isYmmReg(const ZydisDecodedOperand& op) {
+        return op.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+               ymmIndex(op.reg.value) >= 0;
+    }
     // Packed-register width in bits for an operand: mm -> 64, xmm ->
-    // 128, anything else -> 0. For memory operands the decoded size
-    // decides (m64 vs m128).
+    // 128, ymm -> 256, anything else -> 0. For memory operands the
+    // decoded size decides (m64/m128/m256).
     static int vecBitsOf(const ZydisDecodedOperand& op) {
         if (isMmReg(op)) return 64;
         if (isXmmReg(op)) return kSimdBits;
+        if (isYmmReg(op)) return 256;
         if (op.type == ZYDIS_OPERAND_TYPE_MEMORY &&
             op.mem.type == ZYDIS_MEMOP_TYPE_MEM) {
             const int w = operandWidthBits(op);
-            if (w == 64 || w == kSimdBits) return w;
+            if (w == 64 || w == kSimdBits || w == 256) return w;
         }
         return 0;
     }
-    // Width-agnostic packed read: mm reg / xmm reg / m64 / m128.
+    // Width-agnostic packed read: mm reg / xmm reg / ymm reg / m64 /
+    // m128 / m256. ymm reads concat the hi pseudo over the xmm id.
     ExprPtr readVec(const ZydisDecodedOperand& op) const {
         if (isMmReg(op)) return regE(mmId(op.reg.value));
         if (isXmmReg(op)) return regE(xmmId(op.reg.value));
+        if (isYmmReg(op)) {
+            const int n = ymmIndex(op.reg.value);
+            return Expr::makeConcat(regE(kYmmHiBase + n),
+                                    regE(xmmId(static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0 + n))));
+        }
         const int w = vecBitsOf(op);
         if (w != 0) {
             ExprPtr a = addrExpr(op);
@@ -2032,10 +2056,17 @@ struct Lifter {
         }
         return nullptr;
     }
-    // Write a packed value into an mm/xmm register destination.
+    // Write a packed value into an mm/xmm/ymm register destination.
+    // ymm writes split the value: xmmN <- bits [0,128), hiN <- [128,256).
     void assignVec(const ZydisDecodedOperand& op, ExprPtr val) {
         if (isMmReg(op)) {
             assign(mmId(op.reg.value), std::move(val));
+        } else if (isYmmReg(op)) {
+            const int n = ymmIndex(op.reg.value);
+            assign(xmmId(static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0 + n)),
+                   Expr::makeExtract(val, 0, kSimdBits));
+            assign(kYmmHiBase + n,
+                   Expr::makeExtract(std::move(val), kSimdBits, kSimdBits));
         } else {
             assign(xmmId(op.reg.value), std::move(val));
         }
@@ -2126,7 +2157,23 @@ struct Lifter {
             case ZYDIS_MNEMONIC_VMOVAPS:
             case ZYDIS_MNEMONIC_VMOVAPD:
             case ZYDIS_MNEMONIC_VMOVDQA:
-            case ZYDIS_MNEMONIC_VMOVDQU: {
+            case ZYDIS_MNEMONIC_VMOVDQU:
+            case ZYDIS_MNEMONIC_VMOVNTDQ:
+            case ZYDIS_MNEMONIC_VMOVNTDQA:
+            case ZYDIS_MNEMONIC_VMOVNTPD:
+            case ZYDIS_MNEMONIC_VMOVNTPS: {
+                // VEX.256 (ymm/m256) packed moves: whole-register copy.
+                if (isYmmReg(d) || isYmmReg(s) || vecBitsOf(d) == 256 ||
+                    vecBitsOf(s) == 256) {
+                    if (vecBitsOf(s) != 256) return false;
+                    ExprPtr v = readVec(s);
+                    if (!v) return false;
+                    if (d.type == ZYDIS_OPERAND_TYPE_MEMORY)
+                        return writeMem(d, std::move(v), 256);
+                    if (!isYmmReg(d)) return false;
+                    assignVec(d, std::move(v));
+                    return true;
+                }
                 ExprPtr v = readXmm128(s);
                 if (!v) return false;
                 return writeXmm128(d, std::move(v));
@@ -2241,15 +2288,20 @@ struct Lifter {
     // ------------------------------------------------------------------
     // SSE/AVX helpers — 128-bit lane modeling
     // ------------------------------------------------------------------
-    // XMM registers hold one 128-bit value. Packed ops are expressed
+    // XMM registers hold one 128-bit value; YMM registers are the
+    // xmm id plus the kYmmHiBase pseudo for bits [255:128] (see
+    // kYmmHiBase in x64_common.hpp). Packed ops are expressed
     // lane-wise via Extract/Concat over eb-bit elements; scalar (ss/sd)
     // ops touch the low element and merge the rest exactly like
     // liftXmmMove: legacy forms preserve the destination's upper bits,
-    // VEX forms merge them from the src1 operand. VEX.256/ymm operands
-    // are rejected (the IR register file has no YMM state), so AVX's
-    // upper-lane zeroing is a non-issue here — vzeroupper/vzeroall are
-    // therefore plain nops. x87, MMX, AVX-512 and EVEX masked forms
-    // remain opaque.
+    // VEX forms merge them from the src1 operand. VEX.128 writes to an
+    // xmm destination additionally clear the ymm upper half — the
+    // post-pass at the end of run() appends `hiN = 0` for every xmm
+    // Assign produced by a VEX-encoded instruction (ymm writes already
+    // emit their own hi assign, which the post-pass detects and skips).
+    // Legacy SSE writes never touch the upper half. x87, MMX, AVX-512
+    // and EVEX masked forms remain opaque (EVEX/MVEX are rejected up
+    // front on insn.attributes).
 
     // 128-bit packed read: xmm register or m128 memory operand. YMM
     // registers and every other operand kind are rejected.
@@ -2647,11 +2699,11 @@ struct Lifter {
         }
         const ZydisDecodedOperand *d, *a, *b;
         if (!simdBinOps(d, a, b)) return false;
-        if (!isVecReg(*d)) return false;
+        if (!isVecReg(*d) && !isYmmReg(*d)) return false;
         // MMX has no 64-bit-lane packed ops (paddq/psubq/pcmpeqq/
         // pcmpgtq are xmm-only encodings).
         if (isMmReg(*d) && eb == 64) return false;
-        const int vbits = isMmReg(*d) ? 64 : kSimdBits;
+        const int vbits = vecBitsOf(*d);
         ExprPtr va = readVec(*a);
         ExprPtr vb = readVec(*b);
         if (!va || !vb) return false;
@@ -2745,8 +2797,8 @@ struct Lifter {
         const ZydisDecodedOperand* dataOp =
             vis.size() == 3 ? vis[1] : vis[0];
         const ZydisDecodedOperand* cntOp = vis.back();
-        if (!isVecReg(*dOp)) return false;
-        const int vbits = isMmReg(*dOp) ? 64 : kSimdBits;
+        if (!isVecReg(*dOp) && !isYmmReg(*dOp)) return false;
+        const int vbits = vecBitsOf(*dOp);
         ExprPtr vd = readVec(*dataOp);
         if (!vd) return false;
         const int lanes = vbits / eb;
@@ -2805,6 +2857,79 @@ struct Lifter {
         return true;
     }
 
+    // ------------------------------------------------------------------
+    // vpsllv*/vpsrlv*/vpsrav* — AVX2 per-lane variable shifts. VEX only:
+    // [dst, src1, src2] where src2 supplies one count per lane (same
+    // width as the data). A count > eb-1 yields zero for the logical
+    // shifts; for psravd it yields the sign bit replicated.
+    // ------------------------------------------------------------------
+    bool liftSimdVarShift(ZydisMnemonic m) {
+        int eb = 0;
+        int dir = 0;
+        bool sra = false;
+        switch (m) {
+            case ZYDIS_MNEMONIC_VPSLLVD: eb = 32; dir = 0; break;
+            case ZYDIS_MNEMONIC_VPSLLVQ: eb = 64; dir = 0; break;
+            case ZYDIS_MNEMONIC_VPSRLVD: eb = 32; dir = 1; break;
+            case ZYDIS_MNEMONIC_VPSRLVQ: eb = 64; dir = 1; break;
+            case ZYDIS_MNEMONIC_VPSRAVD: eb = 32; dir = 1; sra = true; break;
+            default:
+                return false;
+        }
+        if (vis.size() != 3) return false;
+        const ZydisDecodedOperand* dOp = vis[0];
+        const ZydisDecodedOperand* dataOp = vis[1];
+        const ZydisDecodedOperand* cntOp = vis[2];
+        if (!isXmmReg(*dOp) && !isYmmReg(*dOp)) return false;
+        const int vbits = vecBitsOf(*dOp);
+        ExprPtr vd = readVec(*dataOp);
+        ExprPtr vc = readVec(*cntOp);
+        if (!vd || !vc || vecBitsOf(*cntOp) != vbits) return false;
+        const int lanes = vbits / eb;
+        const int ebM1 = eb - 1;
+        std::vector<ExprPtr> laneVec;
+        laneVec.reserve(static_cast<size_t>(lanes));
+        for (int i = 0; i < lanes; ++i) {
+            ExprPtr x = simdLane(vd, i, eb);
+            ExprPtr c = simdLane(vc, i, eb);
+            // c is eb bits; compare as unsigned against eb-1.
+            ExprPtr over =
+                Expr::makeBin(BinOp::GtU, c, imm(static_cast<int64_t>(eb - 1)));
+            ExprPtr cm = Expr::makeBin(BinOp::And, c, imm(ebM1));
+            ExprPtr sh;
+            if (dir == 0) {
+                sh = maskTo(Expr::makeBin(BinOp::Shl, x, cm), eb);
+            } else if (!sra) {
+                sh = maskTo(Expr::makeBin(BinOp::Shr, x, cm), eb);
+            } else {
+                sh = maskTo(Expr::makeBin(
+                                BinOp::Sar, Expr::makeSignExt(x, 64), cm),
+                            eb);
+            }
+            // over -> 0 for logical; for sra the HW result is the sign
+            // bit replicated across the lane (sar by >= eb-1).
+            ExprPtr ov;
+            if (!sra) {
+                ov = simdZero(eb);
+            } else {
+                // count > eb-1 on psravd yields the sign bit replicated
+                // across the lane: (0 - sign) is 0 or -1, i.e. all
+                // zeros or all ones in the lane.
+                ExprPtr sign = Expr::makeExtract(x, eb - 1, 1);
+                ov = maskTo(
+                    Expr::makeBin(BinOp::Sub, imm(0),
+                                  Expr::makeZeroExt(sign, 64)),
+                    eb);
+            }
+            laneVec.push_back(maskTo(
+                Expr::makeSelect(std::move(over), std::move(ov),
+                                 std::move(sh)),
+                eb));
+        }
+        assignVec(*dOp, simdJoin(std::move(laneVec)));
+        return true;
+    }
+
     // pslldq/psrldq: byte-granular 128-bit shifts (imm8 count only).
     bool liftSimdByteShift(ZydisMnemonic m) {
         const bool isShl =
@@ -2818,27 +2943,41 @@ struct Lifter {
             vis.size() == 3 ? vis[1] : vis[0];
         const ZydisDecodedOperand* cntOp = vis.back();
         if (cntOp->type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
-        if (!isXmmReg(*dOp)) return false;
-        ExprPtr vd = readSimd128(*dataOp);
-        if (!vd) return false;
+        if (!isXmmReg(*dOp) && !isYmmReg(*dOp)) return false;
+        const int vbits = vecBitsOf(*dOp);
+        ExprPtr vd = readVec(*dataOp);
+        if (!vd || vecBitsOf(*dataOp) != vbits) return false;
         const uint64_t bytes = cntOp->imm.value.u & 0xFF;
-        ExprPtr res;
-        if (bytes >= 16) {
-            res = simdZero(128);
-        } else {
-            const int k = static_cast<int>(bytes) * 8;  // bit shift
-            if (isShl) {
-                // result[127:k] = v[127-k:0]; low k bits zero.
-                res = Expr::makeConcat(
-                    Expr::makeExtract(vd, 0, kSimdBits - k), simdZero(k));
+        // pslldq/psrldq are per-128-bit-lane shifts: ymm shifts each
+        // 128-bit lane independently (count >= 16 zeroes that lane).
+        std::vector<ExprPtr> laneVec;
+        for (int l = 0; l < vbits / kSimdBits; ++l) {
+            ExprPtr src = vbits == kSimdBits
+                              ? vd
+                              : Expr::makeExtract(vd, l * kSimdBits,
+                                                  kSimdBits);
+            ExprPtr res;
+            if (bytes == 0) {
+                res = std::move(src);  // count 0: dst = src
+            } else if (bytes >= 16) {
+                res = simdZero(kSimdBits);
             } else {
-                // result[127-k:0] = v[127:k]; high k bits zero.
-                res = Expr::makeConcat(simdZero(k),
-                                       Expr::makeExtract(vd, k,
-                                                         kSimdBits - k));
+                const int k = static_cast<int>(bytes) * 8;
+                if (isShl) {
+                    res = Expr::makeConcat(
+                        Expr::makeExtract(src, 0, kSimdBits - k),
+                        simdZero(k));
+                } else {
+                    res = Expr::makeConcat(
+                        simdZero(k),
+                        Expr::makeExtract(src, k, kSimdBits - k));
+                }
             }
+            laneVec.push_back(std::move(res));
         }
-        assign(xmmId(dOp->reg.value), std::move(res));
+        assignVec(*dOp,
+                  laneVec.size() == 1 ? std::move(laneVec[0])
+                                      : simdJoin(std::move(laneVec)));
         return true;
     }
 
@@ -2872,21 +3011,30 @@ struct Lifter {
         }
         const ZydisDecodedOperand *d, *a, *b;
         if (!simdBinOps(d, a, b)) return false;
-        if (!isVecReg(*d)) return false;
+        if (!isVecReg(*d) && !isYmmReg(*d)) return false;
         // MMX has no qdq unpack form.
         if (isMmReg(*d) && eb == 64) return false;
-        const int vbits = isMmReg(*d) ? 64 : kSimdBits;
+        const int vbits = vecBitsOf(*d);
         ExprPtr va = readVec(*a);
         ExprPtr vb = readVec(*b);
         if (!va || !vb) return false;
-        const int lanes = vbits / eb;
-        const int half = lanes / 2;
+        // Unpack is per-lane: mm is one 64-bit lane, xmm one 128-bit
+        // lane, ymm two independent 128-bit lanes (the high variant
+        // selects the upper half of EACH lane, not of the whole reg).
+        const int laneBits = isMmReg(*d) ? 64 : kSimdBits;
+        const int laneElems = laneBits / eb;
+        const int half = laneElems / 2;
         const int off = hi ? half : 0;
+        const int nlanes = vbits / laneBits;
         std::vector<ExprPtr> laneVec;
-        laneVec.reserve(static_cast<size_t>(lanes));
-        for (int i = 0; i < half; ++i) {
-            laneVec.push_back(simdLane(va, off + i, eb));
-            laneVec.push_back(simdLane(vb, off + i, eb));
+        laneVec.reserve(static_cast<size_t>(nlanes * laneElems));
+        for (int l = 0; l < nlanes; ++l) {
+            for (int i = 0; i < half; ++i) {
+                laneVec.push_back(
+                    simdLane(va, l * laneElems + off + i, eb));
+                laneVec.push_back(
+                    simdLane(vb, l * laneElems + off + i, eb));
+            }
         }
         assignVec(*d, simdJoin(std::move(laneVec)));
         return true;
@@ -2903,26 +3051,30 @@ struct Lifter {
         const ZydisDecodedOperand* dOp = vis[0];
         const ZydisDecodedOperand* immOp = vis.back();
         if (immOp->type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
-        if (!isXmmReg(*dOp)) return false;
+        if (!isXmmReg(*dOp) && !isYmmReg(*dOp)) return false;
+        const int vbits = vecBitsOf(*dOp);
+        const int nlanes = vbits / kSimdBits;  // 128-bit shuffle lanes
         const uint64_t imm8 = immOp->imm.value.u & 0xFF;
         const bool vex = (vis.size() == 4);
-        const uint32_t did = xmmId(dOp->reg.value);
 
-        // pshufd: dst[i] = src[imm8[2i+1:2i]] for i in 0..3.
+        // pshufd: per 128-bit lane, dst dword i = src lane dword
+        // imm8[2i+1:2i].
         if (m == ZYDIS_MNEMONIC_PSHUFD ||
             m == ZYDIS_MNEMONIC_VPSHUFD) {
             if (vis.size() != 3) return false;
-            ExprPtr vs = readSimd128(*vis[1]);
+            ExprPtr vs = readVec(*vis[1]);
             if (!vs) return false;
             std::vector<ExprPtr> laneVec;
-            for (int i = 0; i < 4; ++i)
-                laneVec.push_back(simdLane(vs, (imm8 >> (2 * i)) & 3, 32));
-            assign(did, simdJoin(std::move(laneVec)));
+            for (int l = 0; l < nlanes; ++l)
+                for (int i = 0; i < 4; ++i)
+                    laneVec.push_back(simdLane(
+                        vs, l * 4 + ((imm8 >> (2 * i)) & 3), 32));
+            assignVec(*dOp, simdJoin(std::move(laneVec)));
             return true;
         }
 
-        // pshuflw/pshufhw: one quadword shuffled from src, the other
-        // merged from dst (legacy) or src1 (VEX).
+        // pshuflw/pshufhw: per 128-bit lane, one quadword shuffled from
+        // src, the other merged from dst (legacy) or src1 (VEX).
         const bool isLw =
             (m == ZYDIS_MNEMONIC_PSHUFLW || m == ZYDIS_MNEMONIC_VPSHUFLW);
         const bool isHw =
@@ -2930,24 +3082,29 @@ struct Lifter {
         if (isLw || isHw) {
             const ZydisDecodedOperand* mergeOp = vex ? vis[1] : vis[0];
             const ZydisDecodedOperand* srcOp = vis[vis.size() - 2];
-            ExprPtr vm = readSimd128(*mergeOp);
-            ExprPtr vs = readSimd128(*srcOp);
+            ExprPtr vm = readVec(*mergeOp);
+            ExprPtr vs = readVec(*srcOp);
             if (!vm || !vs) return false;
-            std::vector<ExprPtr> laneVec(8);
-            for (int i = 0; i < 8; ++i) laneVec[i] = simdLane(vm, i, 16);
-            for (int i = 0; i < 4; ++i) {
-                const int sel = static_cast<int>((imm8 >> (2 * i)) & 3);
-                if (isLw) {
-                    laneVec[i] = simdLane(vs, sel, 16);
-                } else {
-                    laneVec[4 + i] = simdLane(vs, 4 + sel, 16);
+            std::vector<ExprPtr> laneVec(vbits / 16);
+            for (int i = 0; i < vbits / 16; ++i)
+                laneVec[i] = simdLane(vm, i, 16);
+            for (int l = 0; l < nlanes; ++l) {
+                for (int i = 0; i < 4; ++i) {
+                    const int sel = static_cast<int>((imm8 >> (2 * i)) & 3);
+                    if (isLw) {
+                        laneVec[l * 8 + i] = simdLane(vs, l * 8 + sel, 16);
+                    } else {
+                        laneVec[l * 8 + 4 + i] =
+                            simdLane(vs, l * 8 + 4 + sel, 16);
+                    }
                 }
             }
-            assign(did, simdJoin(std::move(laneVec)));
+            assignVec(*dOp, simdJoin(std::move(laneVec)));
             return true;
         }
 
-        // shufps/shufpd: two sources, imm8 selects elements.
+        // shufps/shufpd: two sources, imm8 selects elements — per
+        // 128-bit lane for ymm.
         const bool isPd =
             (m == ZYDIS_MNEMONIC_SHUFPD || m == ZYDIS_MNEMONIC_VSHUFPD);
         const bool isPs =
@@ -2955,22 +3112,33 @@ struct Lifter {
         if (!isPd && !isPs) return false;
         const ZydisDecodedOperand* aOp = vex ? vis[1] : vis[0];
         const ZydisDecodedOperand* bOp = vex ? vis[2] : vis[1];
-        ExprPtr va = readSimd128(*aOp);
-        ExprPtr vb = readSimd128(*bOp);
+        ExprPtr va = readVec(*aOp);
+        ExprPtr vb = readVec(*bOp);
         if (!va || !vb) return false;
         std::vector<ExprPtr> laneVec;
         if (isPs) {
-            // dst[0]=a[imm0], dst[1]=a[imm1], dst[2]=b[imm2], dst[3]=b[imm3]
-            laneVec.push_back(simdLane(va, imm8 & 3, 32));
-            laneVec.push_back(simdLane(va, (imm8 >> 2) & 3, 32));
-            laneVec.push_back(simdLane(vb, (imm8 >> 4) & 3, 32));
-            laneVec.push_back(simdLane(vb, (imm8 >> 6) & 3, 32));
+            // per lane: dst[0]=a[imm0], dst[1]=a[imm1],
+            //           dst[2]=b[imm2], dst[3]=b[imm3] (dwords)
+            for (int l = 0; l < nlanes; ++l) {
+                laneVec.push_back(
+                    simdLane(va, l * 4 + (imm8 & 3), 32));
+                laneVec.push_back(
+                    simdLane(va, l * 4 + ((imm8 >> 2) & 3), 32));
+                laneVec.push_back(
+                    simdLane(vb, l * 4 + ((imm8 >> 4) & 3), 32));
+                laneVec.push_back(
+                    simdLane(vb, l * 4 + ((imm8 >> 6) & 3), 32));
+            }
         } else {
-            // dst.lo = a[imm8[0]], dst.hi = b[imm8[1]] (qword select)
-            laneVec.push_back(simdLane(va, imm8 & 1, 64));
-            laneVec.push_back(simdLane(vb, (imm8 >> 1) & 1, 64));
+            // per lane: dst.lo = a[imm8[0]], dst.hi = b[imm8[1]]
+            for (int l = 0; l < nlanes; ++l) {
+                laneVec.push_back(
+                    simdLane(va, l * 2 + (imm8 & 1), 64));
+                laneVec.push_back(
+                    simdLane(vb, l * 2 + ((imm8 >> 1) & 1), 64));
+            }
         }
-        assign(did, simdJoin(std::move(laneVec)));
+        assignVec(*dOp, simdJoin(std::move(laneVec)));
         return true;
     }
 
@@ -3045,13 +3213,13 @@ struct Lifter {
         uint64_t idxMask = 0;
         switch (m) {
             case ZYDIS_MNEMONIC_PEXTRB: case ZYDIS_MNEMONIC_VPEXTRB:
-                eb = 8; idxMask = 0xF; break;
+                eb = 8; idxMask = srcBits == 256 ? 0x1F : 0xF; break;
             case ZYDIS_MNEMONIC_PEXTRW: case ZYDIS_MNEMONIC_VPEXTRW:
-                eb = 16; idxMask = 0x7; break;
+                eb = 16; idxMask = srcBits == 256 ? 0xF : 0x7; break;
             case ZYDIS_MNEMONIC_PEXTRD: case ZYDIS_MNEMONIC_VPEXTRD:
-                eb = 32; idxMask = 0x3; break;
+                eb = 32; idxMask = srcBits == 256 ? 0x7 : 0x3; break;
             case ZYDIS_MNEMONIC_PEXTRQ: case ZYDIS_MNEMONIC_VPEXTRQ:
-                eb = 64; idxMask = 0x1; break;
+                eb = 64; idxMask = srcBits == 256 ? 0x3 : 0x1; break;
             default:
                 return false;
         }
@@ -3089,15 +3257,18 @@ struct Lifter {
         int eb = 0;
         uint64_t idxMask = 0;
         if (!isInsertPs) {
+            // Lane-index field widens with the destination width
+            // (ymm has twice the lanes of xmm).
+            const bool wide = !vis.empty() && isYmmReg(*vis[0]);
             switch (m) {
                 case ZYDIS_MNEMONIC_PINSRW: case ZYDIS_MNEMONIC_VPINSRW:
-                    eb = 16; idxMask = 0x7; break;
+                    eb = 16; idxMask = wide ? 0xF : 0x7; break;
                 case ZYDIS_MNEMONIC_PINSRB: case ZYDIS_MNEMONIC_VPINSRB:
-                    eb = 8; idxMask = 0xF; break;
+                    eb = 8; idxMask = wide ? 0x1F : 0xF; break;
                 case ZYDIS_MNEMONIC_PINSRD: case ZYDIS_MNEMONIC_VPINSRD:
-                    eb = 32; idxMask = 0x3; break;
+                    eb = 32; idxMask = wide ? 0x7 : 0x3; break;
                 case ZYDIS_MNEMONIC_PINSRQ: case ZYDIS_MNEMONIC_VPINSRQ:
-                    eb = 64; idxMask = 0x1; break;
+                    eb = 64; idxMask = wide ? 0x3 : 0x1; break;
                 default:
                     return false;
             }
@@ -3110,8 +3281,8 @@ struct Lifter {
         const ZydisDecodedOperand* immOp = vis.back();
         if (immOp->type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
         // Only pinsrw has an MMX (mm) form; the xmm-only inserts reject
-        // mm destinations outright.
-        if (!isVecReg(*dOp) ||
+        // mm destinations outright. YMM destinations take the VEX forms.
+        if ((!isVecReg(*dOp) && !isYmmReg(*dOp)) ||
             (isMmReg(*dOp) && m != ZYDIS_MNEMONIC_PINSRW)) {
             return false;
         }
@@ -3230,11 +3401,11 @@ struct Lifter {
         }
         const ZydisDecodedOperand *d, *a, *b;
         if (!simdBinOps(d, a, b)) return false;
-        if (!isXmmReg(*d)) return false;
-        ExprPtr va = readSimd128(*a);
-        ExprPtr vb = readSimd128(*b);
+        if (!isXmmReg(*d) && !isYmmReg(*d)) return false;
+        ExprPtr va = readVec(*a);
+        ExprPtr vb = readVec(*b);
         if (!va || !vb) return false;
-        const uint32_t did = xmmId(d->reg.value);
+        const int vbits = vecBitsOf(*d);
         ExprPtr res;
         if (mode == 3) {
             // Whole-register bitwise logic (operands are raw bits).
@@ -3248,7 +3419,7 @@ struct Lifter {
                     break;
             }
         } else {
-            const int lanes = kSimdBits / eb;
+            const int lanes = vbits / eb;
             std::vector<ExprPtr> laneVec;
             laneVec.reserve(static_cast<size_t>(lanes));
             for (int i = 0; i < lanes; ++i) {
@@ -3277,7 +3448,66 @@ struct Lifter {
             }
             res = simdJoin(std::move(laneVec));
         }
-        assign(did, std::move(res));
+        assignVec(*d, std::move(res));
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Broadcasts: vbroadcastss/sd, vpbroadcastb/w/d/q, vbroadcasti128.
+    // dst is xmm or ymm; the source element (low bits of an xmm reg or
+    // an m8/m16/m32/m64 operand) is replicated across every lane.
+    // ------------------------------------------------------------------
+    bool liftSimdBroadcast(ZydisMnemonic m) {
+        if (vis.size() != 2) return false;
+        const ZydisDecodedOperand* dOp = vis[0];
+        const ZydisDecodedOperand* sOp = vis[1];
+        if (!isXmmReg(*dOp) && !isYmmReg(*dOp)) return false;
+        const int vbits = vecBitsOf(*dOp);
+        int eb = 0;  // element width in bits; 0 = 128-bit lane copy
+        switch (m) {
+            case ZYDIS_MNEMONIC_VBROADCASTSS:
+            case ZYDIS_MNEMONIC_VPBROADCASTD:
+                eb = 32; break;
+            case ZYDIS_MNEMONIC_VBROADCASTSD:
+            case ZYDIS_MNEMONIC_VPBROADCASTQ:
+                eb = 64; break;
+            case ZYDIS_MNEMONIC_VPBROADCASTW:
+                eb = 16; break;
+            case ZYDIS_MNEMONIC_VPBROADCASTB:
+                eb = 8; break;
+            case ZYDIS_MNEMONIC_VBROADCASTI128:
+                eb = 0; break;
+            default:
+                return false;
+        }
+        if (eb == 0) {
+            // vbroadcasti128: both 128-bit lanes <- src xmm/m128.
+            ExprPtr v = readSimd128(*sOp);
+            if (!v) return false;
+            ExprPtr res = Expr::makeConcat(v, v);
+            assignVec(*dOp, std::move(res));
+            return true;
+        }
+        // Source: low `eb` bits of an xmm register or an m{eb} memory
+        // operand (vbroadcastss/sd also accept m32/m64).
+        ExprPtr elem;
+        if (isXmmReg(*sOp)) {
+            elem = Expr::makeExtract(regE(xmmId(sOp->reg.value)), 0, eb);
+        } else if (sOp->type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                   sOp->mem.type == ZYDIS_MEMOP_TYPE_MEM &&
+                   operandWidthBits(*sOp) == eb) {
+            ExprPtr a = addrExpr(*sOp);
+            if (!a) return false;
+            elem = Expr::makeLoad(std::move(a),
+                                  static_cast<uint32_t>(eb / 8), false);
+        } else {
+            return false;
+        }
+        const int lanes = vbits / eb;
+        std::vector<ExprPtr> laneVec;
+        laneVec.reserve(static_cast<size_t>(lanes));
+        for (int i = 0; i < lanes; ++i) laneVec.push_back(elem);
+        assignVec(*dOp, simdJoin(std::move(laneVec)));
         return true;
     }
 
@@ -3293,10 +3523,12 @@ struct Lifter {
         const ZydisDecodedOperand& d = *vis[0];
         const ZydisDecodedOperand& s = *vis[1];
         // MMX form: pmovmskb r32, mm — 8 sign bits instead of 16.
+        // YMM form (VEX only): 32 sign bits into a 32-bit GPR.
         const bool mmSrc = isMmReg(s);
+        const bool ymmSrc = isYmmReg(s);
         if (d.type != ZYDIS_OPERAND_TYPE_REGISTER ||
             isHighByteReg(d.reg.value) ||
-            (!isXmmReg(s) && !mmSrc)) {
+            (!isXmmReg(s) && !mmSrc && !ymmSrc)) {
             return false;
         }
         const uint32_t id = gprId(d.reg.value);
@@ -3304,8 +3536,10 @@ struct Lifter {
         const int dw = widthOf(d);
         if (dw != 32 && dw != 64) return false;
         ExprPtr v = mmSrc ? regE(mmId(s.reg.value))
-                          : regE(xmmId(s.reg.value));
-        const int nbytes = mmSrc ? 8 : 16;
+                          : (ymmSrc ? readVec(s)
+                                    : regE(xmmId(s.reg.value)));
+        if (!v) return false;
+        const int nbytes = mmSrc ? 8 : (ymmSrc ? 32 : 16);
         // bit i of the result = bit 7 of byte i.
         ExprPtr acc = imm(0);
         for (int i = 0; i < nbytes; ++i) {
@@ -4989,10 +5223,10 @@ struct Lifter {
         }
         const ZydisDecodedOperand *d, *a, *b;
         if (!simdDataOps(d, a, b)) return false;
-        if (!isVecReg(*d)) return false;
+        if (!isVecReg(*d) && !isYmmReg(*d)) return false;
         // MMX has no 32-bit-lane min/max/avg forms.
         if (isMmReg(*d) && eb == 32) return false;
-        const int vbits = isMmReg(*d) ? 64 : kSimdBits;
+        const int vbits = vecBitsOf(*d);
         ExprPtr va = readVec(*a);
         ExprPtr vb = readVec(*b);
         if (!va || !vb) return false;
@@ -5073,8 +5307,9 @@ struct Lifter {
         if (vis.size() != 2) return false;
         const ZydisDecodedOperand& d = *vis[0];
         const ZydisDecodedOperand& s = *vis[1];
-        if (!isXmmReg(d)) return false;
-        const int lanes = kSimdBits / dstW;
+        if (!isXmmReg(d) && !isYmmReg(d)) return false;
+        const int vbits = vecBitsOf(d);
+        const int lanes = vbits / dstW;
         const int srcBits = lanes * srcW;
         const int srcBytes = srcBits / 8;
         ExprPtr vs = readSimdLow(s, srcBytes);
@@ -5085,7 +5320,7 @@ struct Lifter {
             ExprPtr x = simdLane(vs, i, srcW);
             laneVec.push_back(sign ? sextTo(x, dstW) : zextTo(x, dstW));
         }
-        assign(xmmId(d.reg.value), simdJoin(std::move(laneVec)));
+        assignVec(d, simdJoin(std::move(laneVec)));
         return true;
     }
 
@@ -5113,30 +5348,33 @@ struct Lifter {
         }
         const ZydisDecodedOperand *d, *a, *b;
         if (!simdDataOps(d, a, b)) return false;
-        if (!isVecReg(*d)) return false;
+        if (!isVecReg(*d) && !isYmmReg(*d)) return false;
         // packusdw is SSE4.1-only (no MMX form).
         if (isMmReg(*d) && m == ZYDIS_MNEMONIC_PACKUSDW) return false;
         ExprPtr va = readVec(*a);
         ExprPtr vb = readVec(*b);
         if (!va || !vb) return false;
-        const int srcBits = isMmReg(*d) ? 64 : kSimdBits;
-        // Every pack* form reads ALL srcW lanes of each source operand
-        // (e.g. packsswb: 8 words + 8 words -> 16 bytes for xmm, 4+4
-        // -> 8 for mm) and writes the concatenation src1-lanes then
-        // src2-lanes.
-        const int perSrc = srcBits / srcW;
+        const int vbits = vecBitsOf(*d);
+        const int laneBits = isMmReg(*d) ? 64 : kSimdBits;
+        // Each 128-bit lane of the result packs that lane's srcW
+        // elements of src1 then src2 (e.g. packsswb: 8 words + 8 words
+        // -> 16 bytes per lane; 4+4 -> 8 for mm).
+        const int perSrc = laneBits / srcW;
         std::vector<ExprPtr> laneVec;
-        laneVec.reserve(static_cast<size_t>(perSrc * 2));
-        for (int half = 0; half < 2; ++half) {
-            const ExprPtr& v = half == 0 ? va : vb;
-            for (int i = 0; i < perSrc; ++i) {
-                ExprPtr x = simdLane(v, i, srcW);
-                // Source lanes are always SIGNED integers (packusdw
-                // saturates signed dwords into unsigned words).
-                ExprPtr xs = sextTo(x, 64);
-                ExprPtr r = sign ? satSigned64(xs, dstW)
-                                 : satUnsigned64(xs, dstW);
-                laneVec.push_back(std::move(r));
+        laneVec.reserve(static_cast<size_t>(vbits / dstW));
+        for (int l = 0; l < vbits / laneBits; ++l) {
+            for (int half = 0; half < 2; ++half) {
+                const ExprPtr& v = half == 0 ? va : vb;
+                for (int i = 0; i < perSrc; ++i) {
+                    ExprPtr x = simdLane(v, l * (laneBits / srcW) + i,
+                                         srcW);
+                    // Source lanes are always SIGNED integers (packusdw
+                    // saturates signed dwords into unsigned words).
+                    ExprPtr xs = sextTo(x, 64);
+                    ExprPtr r = sign ? satSigned64(xs, dstW)
+                                     : satUnsigned64(xs, dstW);
+                    laneVec.push_back(std::move(r));
+                }
             }
         }
         assignVec(*d, simdJoin(std::move(laneVec)));
@@ -5152,7 +5390,7 @@ struct Lifter {
         // Legacy [dst, src, (mask=old dst)]; VEX [dst, mask, src].
         if (vis.size() != 2 && vis.size() != 3) return false;
         const ZydisDecodedOperand* dOp = vis[0];
-        if (!isXmmReg(*dOp)) return false;
+        if (!isXmmReg(*dOp) && !isYmmReg(*dOp)) return false;
         const ZydisDecodedOperand* maskOp;
         const ZydisDecodedOperand* srcOp;
         if (isVex) {
@@ -5162,12 +5400,16 @@ struct Lifter {
             maskOp = vis[0];  // legacy: mask is the old destination
             srcOp = vis[1];
         }
-        ExprPtr vm = readSimd128(*maskOp);
-        ExprPtr vs = readSimd128(*srcOp);
+        ExprPtr vm = readVec(*maskOp);
+        ExprPtr vs = readVec(*srcOp);
         if (!vm || !vs) return false;
+        const int vbits = vecBitsOf(*dOp);
         std::vector<ExprPtr> laneVec;
-        laneVec.reserve(16);
-        for (int i = 0; i < 16; ++i) {
+        laneVec.reserve(static_cast<size_t>(vbits / 8));
+        // Byte shuffle is per 128-bit lane: dst byte i uses mask byte i
+        // and selects within ITS OWN lane's 16 src bytes.
+        for (int i = 0; i < vbits / 8; ++i) {
+            const int lane = i / 16;
             ExprPtr mb = simdLane(vm, i, 8);
             // idx = mb[3:0]; mask high bit set -> 0. The variable byte
             // select is a 16-way chain of Eq selects (no dynamic
@@ -5177,14 +5419,14 @@ struct Lifter {
             for (int j = 15; j >= 0; --j) {
                 sel = Expr::makeSelect(
                     Expr::makeBin(BinOp::Eq, idx, maskTo(imm(j), 8)),
-                    simdLane(vs, j, 8), std::move(sel));
+                    simdLane(vs, lane * 16 + j, 8), std::move(sel));
             }
             ExprPtr r = Expr::makeSelect(
                 isZero(Expr::makeExtract(mb, 7, 1)), std::move(sel),
                 simdZero(8));
             laneVec.push_back(std::move(r));
         }
-        assign(xmmId(dOp->reg.value), simdJoin(std::move(laneVec)));
+        assignVec(*dOp, simdJoin(std::move(laneVec)));
         return true;
     }
 
@@ -5199,7 +5441,7 @@ struct Lifter {
         const ZydisDecodedOperand* dOp = vis[0];
         const ZydisDecodedOperand* immOp = vis.back();
         if (immOp->type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
-        if (!isXmmReg(*dOp)) return false;
+        if (!isXmmReg(*dOp) && !isYmmReg(*dOp)) return false;
         const ZydisDecodedOperand* hiOp;
         const ZydisDecodedOperand* loOp;
         if (isVex) {
@@ -5209,27 +5451,41 @@ struct Lifter {
             hiOp = vis[0];  // old dst is the HIGH half
             loOp = vis[1];
         }
-        ExprPtr vh = readSimd128(*hiOp);
-        ExprPtr vl = readSimd128(*loOp);
+        ExprPtr vh = readVec(*hiOp);
+        ExprPtr vl = readVec(*loOp);
         if (!vh || !vl) return false;
+        const int vbits = vecBitsOf(*dOp);
         const uint64_t immB = immOp->imm.value.u & 0xFF;
-        ExprPtr res;
-        if (immB >= 32) {
-            res = simdZero(128);
-        } else {
-            // concat = hi:lo (256 bits); result = bits [immB*8,
-            // immB*8+128) — for immB > 16 the tail reads zeros.
-            ExprPtr cat = Expr::makeConcat(std::move(vh), std::move(vl));
-            const int avail = (32 - static_cast<int>(immB)) * 8;
-            const int bitOff = static_cast<int>(immB) * 8;
-            if (avail >= 128) {
-                res = Expr::makeExtract(cat, bitOff, 128);
+        std::vector<ExprPtr> laneVec;
+        laneVec.reserve(static_cast<size_t>(vbits / kSimdBits));
+        // Byte-granular concat shift is per 128-bit lane: each lane
+        // concatenates its own hi:lo halves.
+        for (int l = 0; l < vbits / kSimdBits; ++l) {
+            ExprPtr res;
+            if (immB >= 32) {
+                res = simdZero(kSimdBits);
             } else {
-                res = Expr::makeZeroExt(
-                    Expr::makeExtract(cat, bitOff, avail), 128);
+                // concat = hi_lane:lo_lane (256 bits); result = bits
+                // [immB*8, immB*8+128) — for immB > 16 the tail reads
+                // zeros.
+                ExprPtr cat = Expr::makeConcat(
+                    Expr::makeExtract(vh, l * kSimdBits, kSimdBits),
+                    Expr::makeExtract(vl, l * kSimdBits, kSimdBits));
+                const int avail =
+                    (32 - static_cast<int>(immB)) * 8;
+                const int bitOff = static_cast<int>(immB) * 8;
+                if (avail >= kSimdBits) {
+                    res = Expr::makeExtract(cat, bitOff, kSimdBits);
+                } else {
+                    res = Expr::makeZeroExt(
+                        Expr::makeExtract(cat, bitOff, avail), kSimdBits);
+                }
             }
+            laneVec.push_back(std::move(res));
         }
-        assign(xmmId(dOp->reg.value), std::move(res));
+        assignVec(*dOp,
+                  laneVec.size() == 1 ? std::move(laneVec[0])
+                                      : simdJoin(std::move(laneVec)));
         return true;
     }
 
@@ -5242,8 +5498,8 @@ struct Lifter {
         }
         const ZydisDecodedOperand *d, *a, *b;
         if (!simdDataOps(d, a, b)) return false;
-        ExprPtr va = readSimd128(*a);
-        ExprPtr vb = readSimd128(*b);
+        ExprPtr va = readVec(*a);
+        ExprPtr vb = readVec(*b);
         if (!va || !vb) return false;
         ExprPtr both = Expr::makeBin(BinOp::And, va, vb);
         ExprPtr notA = Expr::makeUn(UnOp::BitNot, va);
@@ -5294,49 +5550,63 @@ struct Lifter {
         }
         const ZydisDecodedOperand *d, *a, *b;
         if (!simdDataOps(d, a, b)) return false;
-        if (!isVecReg(*d)) return false;
+        if (!isVecReg(*d) && !isYmmReg(*d)) return false;
         const bool isMm = isMmReg(*d);
-        const int vbits = isMm ? 64 : kSimdBits;
+        const int vbits = vecBitsOf(*d);
         ExprPtr va = readVec(*a);
         ExprPtr vb = readVec(*b);
         if (!va || !vb) return false;
-        // Byte-pair absolute-difference sums: bytes 0..(vbits/16)-1 of
-        // each half. For xmm the two u16 sums land at bits[15:0] and
-        // [79:64]; for mm they land at bits[15:0] and [63:48].
-        const int halfBytes = vbits / 16;
-        ExprPtr acc0 = imm(0);
-        ExprPtr acc1 = imm(0);
-        for (int i = 0; i < halfBytes; ++i) {
-            ExprPtr x = zextTo(simdLane(va, i, 8), 64);
-            ExprPtr y = zextTo(simdLane(vb, i, 8), 64);
-            ExprPtr gt = Expr::makeBin(BinOp::GtU, x, y);
-            ExprPtr diff = Expr::makeSelect(
-                std::move(gt), Expr::makeBin(BinOp::Sub, x, y),
-                Expr::makeBin(BinOp::Sub, y, x));
-            acc0 = Expr::makeBin(BinOp::Add, std::move(acc0), diff);
-            ExprPtr x2 = zextTo(simdLane(va, i + halfBytes, 8), 64);
-            ExprPtr y2 = zextTo(simdLane(vb, i + halfBytes, 8), 64);
-            ExprPtr gt2 = Expr::makeBin(BinOp::GtU, x2, y2);
-            ExprPtr diff2 = Expr::makeSelect(
-                std::move(gt2), Expr::makeBin(BinOp::Sub, x2, y2),
-                Expr::makeBin(BinOp::Sub, y2, x2));
-            acc1 = Expr::makeBin(BinOp::Add, std::move(acc1), diff2);
+        // Byte-pair absolute-difference sums, PER 128-bit lane: each
+        // lane's bytes 0..7 sum into the lane's low u16, bytes 8..15
+        // into bits [79:64] of that lane. For mm the two sums land at
+        // bits[15:0] and [63:48].
+        const int laneBits = isMm ? 64 : kSimdBits;
+        const int halfBytes = laneBits / 16;
+        std::vector<ExprPtr> laneVec;
+        laneVec.reserve(static_cast<size_t>(vbits / laneBits));
+        for (int l = 0; l < vbits / laneBits; ++l) {
+            const int base = l * (laneBits / 8);
+            ExprPtr acc0 = imm(0);
+            ExprPtr acc1 = imm(0);
+            for (int i = 0; i < halfBytes; ++i) {
+                ExprPtr x = zextTo(simdLane(va, base + i, 8), 64);
+                ExprPtr y = zextTo(simdLane(vb, base + i, 8), 64);
+                ExprPtr gt = Expr::makeBin(BinOp::GtU, x, y);
+                ExprPtr diff = Expr::makeSelect(
+                    std::move(gt), Expr::makeBin(BinOp::Sub, x, y),
+                    Expr::makeBin(BinOp::Sub, y, x));
+                acc0 = Expr::makeBin(BinOp::Add, std::move(acc0), diff);
+                ExprPtr x2 =
+                    zextTo(simdLane(va, base + i + halfBytes, 8), 64);
+                ExprPtr y2 =
+                    zextTo(simdLane(vb, base + i + halfBytes, 8), 64);
+                ExprPtr gt2 = Expr::makeBin(BinOp::GtU, x2, y2);
+                ExprPtr diff2 = Expr::makeSelect(
+                    std::move(gt2), Expr::makeBin(BinOp::Sub, x2, y2),
+                    Expr::makeBin(BinOp::Sub, y2, x2));
+                acc1 = Expr::makeBin(BinOp::Add, std::move(acc1), diff2);
+            }
+            ExprPtr s0 = maskTo(std::move(acc0), 16);
+            ExprPtr s1 = maskTo(std::move(acc1), 16);
+            if (isMm) {
+                // 64-bit lane: s1 at bits[63:48], s0 at bits[15:0].
+                ExprPtr hi = Expr::makeConcat(std::move(s1), simdZero(48));
+                laneVec.push_back(Expr::makeBin(
+                    BinOp::Or, std::move(hi), zextTo(std::move(s0), 64)));
+            } else {
+                // 128-bit lane: lo64 = [zeros48 | s0],
+                // hi64 = [s1 | z48].
+                ExprPtr lo64 = Expr::makeConcat(simdZero(48),
+                                                 std::move(s0));
+                ExprPtr hi64 = Expr::makeConcat(std::move(s1),
+                                                 simdZero(48));
+                laneVec.push_back(
+                    Expr::makeConcat(std::move(hi64), std::move(lo64)));
+            }
         }
-        ExprPtr s0 = maskTo(std::move(acc0), 16);
-        ExprPtr s1 = maskTo(std::move(acc1), 16);
-        ExprPtr res;
-        if (isMm) {
-            // 64-bit result: s1 at bits[63:48], s0 at bits[15:0].
-            ExprPtr hi = Expr::makeConcat(std::move(s1), simdZero(48));
-            res = Expr::makeBin(BinOp::Or, std::move(hi),
-                                zextTo(std::move(s0), 64));
-        } else {
-            // 128-bit result: lo64 = [zeros48 | s0], hi64 = [s1 | z48].
-            ExprPtr lo64 = Expr::makeConcat(simdZero(48), std::move(s0));
-            ExprPtr hi64 = Expr::makeConcat(std::move(s1), simdZero(48));
-            res = Expr::makeConcat(std::move(hi64), std::move(lo64));
-        }
-        assignVec(*d, std::move(res));
+        assignVec(*d,
+                  laneVec.size() == 1 ? std::move(laneVec[0])
+                                      : simdJoin(std::move(laneVec)));
         return true;
     }
 
@@ -5389,8 +5659,10 @@ struct Lifter {
         if (vis.size() != 2) return false;
         const ZydisDecodedOperand& d = *vis[0];
         const ZydisDecodedOperand& s = *vis[1];
-        if (!isXmmReg(d)) return false;
+        const bool dYmm = isYmmReg(d);
+        if (!isXmmReg(d) && !dYmm) return false;
         const uint32_t did = xmmId(d.reg.value);
+        const int vbits = dYmm ? 256 : kSimdBits;
 
         // Helper: read `bits` low bits of src as one expr.
         auto readLow = [&](const ZydisDecodedOperand& op,
@@ -5410,22 +5682,31 @@ struct Lifter {
             }
             return nullptr;
         };
+        // YMM source read for the uniform ps<->dq forms.
+        auto readSrc = [&](int bits) -> ExprPtr {
+            if (dYmm) return readVec(s);
+            return readLow(s, bits);
+        };
 
         switch (m) {
-            // i32x4 -> f32x4
+            // i32xN -> f32xN (N = 4 xmm / 8 ymm)
             case ZYDIS_MNEMONIC_CVTDQ2PS:
             case ZYDIS_MNEMONIC_VCVTDQ2PS: {
-                ExprPtr vs = readLow(s, 128);
+                ExprPtr vs = readSrc(vbits);
                 if (!vs) return false;
                 std::vector<ExprPtr> lv;
-                for (int i = 0; i < 4; ++i) {
+                for (int i = 0; i < vbits / 32; ++i) {
                     lv.push_back(Expr::makeUn(
                         UnOp::FCvtSW, simdLane(vs, i, 32)));
                 }
-                assign(did, simdJoin(std::move(lv)));
+                if (dYmm) {
+                    assignVec(d, simdJoin(std::move(lv)));
+                } else {
+                    assign(did, simdJoin(std::move(lv)));
+                }
                 return true;
             }
-            // f32x4 -> i32x4 (rounded / truncating)
+            // f32xN -> i32xN (rounded / truncating)
             case ZYDIS_MNEMONIC_CVTPS2DQ:
             case ZYDIS_MNEMONIC_VCVTPS2DQ:
             case ZYDIS_MNEMONIC_CVTTPS2DQ:
@@ -5433,19 +5714,25 @@ struct Lifter {
                 const bool trunc =
                     (m == ZYDIS_MNEMONIC_CVTTPS2DQ ||
                      m == ZYDIS_MNEMONIC_VCVTTPS2DQ);
-                ExprPtr vs = readLow(s, 128);
+                ExprPtr vs = readSrc(vbits);
                 if (!vs) return false;
                 std::vector<ExprPtr> lv;
-                for (int i = 0; i < 4; ++i) {
+                for (int i = 0; i < vbits / 32; ++i) {
                     lv.push_back(fpToIntExpr(simdLane(vs, i, 32), 32, 32,
                                              trunc));
                 }
-                assign(did, simdJoin(std::move(lv)));
+                if (dYmm) {
+                    assignVec(d, simdJoin(std::move(lv)));
+                } else {
+                    assign(did, simdJoin(std::move(lv)));
+                }
                 return true;
             }
-            // f32x2 (low qword) -> f64x2 (full 128)
+            // The pd<->ps forms keep their per-128-lane shapes; ymm
+            // forms of these stay unsupported (rare in practice).
             case ZYDIS_MNEMONIC_CVTPS2PD:
             case ZYDIS_MNEMONIC_VCVTPS2PD: {
+                if (dYmm) return false;
                 ExprPtr vs = readLow(s, 64);
                 if (!vs) return false;
                 ExprPtr r0 = Expr::makeUn(UnOp::FCvtDS,
@@ -5459,6 +5746,7 @@ struct Lifter {
             // f64x2 (low qword) -> f32x2 in low 64, upper 64 zero
             case ZYDIS_MNEMONIC_CVTPD2PS:
             case ZYDIS_MNEMONIC_VCVTPD2PS: {
+                if (dYmm) return false;
                 ExprPtr vs = readLow(s, 64);
                 if (!vs) return false;
                 ExprPtr r0 = Expr::makeUn(UnOp::FCvtSD,
@@ -5474,6 +5762,7 @@ struct Lifter {
             // i32x2 (low qword) -> f64x2 (full 128)
             case ZYDIS_MNEMONIC_CVTDQ2PD:
             case ZYDIS_MNEMONIC_VCVTDQ2PD: {
+                if (dYmm) return false;
                 ExprPtr vs = readLow(s, 64);
                 if (!vs) return false;
                 ExprPtr r0 = Expr::makeUn(UnOp::FCvtDW,
@@ -5489,6 +5778,7 @@ struct Lifter {
             case ZYDIS_MNEMONIC_VCVTPD2DQ:
             case ZYDIS_MNEMONIC_CVTTPD2DQ:
             case ZYDIS_MNEMONIC_VCVTTPD2DQ: {
+                if (dYmm) return false;
                 const bool trunc =
                     (m == ZYDIS_MNEMONIC_CVTTPD2DQ ||
                      m == ZYDIS_MNEMONIC_VCVTTPD2DQ);
@@ -5551,12 +5841,12 @@ struct Lifter {
             dOp = d; aOp = a; bOp = b;
         }
         // Only pmaddwd has an MMX (mm) form; pabs*/psign*/pmaddubsw are
-        // xmm-only.
-        if (!isVecReg(*dOp) ||
+        // xmm-only (plus ymm via VEX).
+        if ((!isVecReg(*dOp) && !isYmmReg(*dOp)) ||
             (isMmReg(*dOp) && kind != 2)) {
             return false;
         }
-        const int vbits = isMmReg(*dOp) ? 64 : kSimdBits;
+        const int vbits = vecBitsOf(*dOp);
         ExprPtr va = readVec(*aOp);
         ExprPtr vb = bOp ? readVec(*bOp) : nullptr;
         if (!va) return false;
@@ -5608,7 +5898,7 @@ struct Lifter {
         } else {
             // pmaddubsw: u8 x s8 pairs -> s16 saturate.
             if (!vb) return false;
-            for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < vbits / 16; ++i) {
                 ExprPtr a0 = zextTo(simdLane(va, 2 * i, 8), 64);
                 ExprPtr a1 = zextTo(simdLane(va, 2 * i + 1, 8), 64);
                 ExprPtr b0 = sextTo(simdLane(vb, 2 * i, 8), 64);
@@ -5645,7 +5935,7 @@ struct Lifter {
         }
         const ZydisDecodedOperand *d, *a, *b;
         if (!simdBinOps(d, a, b)) return false;
-        if (!isVecReg(*d)) return false;
+        if (!isVecReg(*d) && !isYmmReg(*d)) return false;
         ExprPtr va = readVec(*a);
         ExprPtr vb = readVec(*b);
         if (!va || !vb) return false;
@@ -5691,8 +5981,8 @@ struct Lifter {
         }
         const ZydisDecodedOperand *d, *a, *b;
         if (!simdBinOps(d, a, b)) return false;
-        if (!isVecReg(*d)) return false;
-        const int vbits = isMmReg(*d) ? 64 : kSimdBits;
+        if (!isVecReg(*d) && !isYmmReg(*d)) return false;
+        const int vbits = vecBitsOf(*d);
         ExprPtr va = readVec(*a);
         ExprPtr vb = readVec(*b);
         if (!va || !vb) return false;
@@ -5778,6 +6068,14 @@ struct Lifter {
     // ------------------------------------------------------------------
     // ------------------------------------------------------------------
     LiftedInsn run() {
+        // AVX-512 (EVEX) and KNC (MVEX) encodings are out of scope for the
+        // VEX.128/VEX.256 lifter — reject them up front so masked forms,
+        // zmm regs and gather/scatter stay opaque.
+        if ((insn.attributes & (ZYDIS_ATTRIB_HAS_EVEX |
+                                ZYDIS_ATTRIB_HAS_MVEX)) != 0) {
+            out.stmts.push_back(Stmt::makeSyscall(kUnsupportedSyscall));
+            return std::move(out);
+        }
         bool ok = false;
         const ZydisMnemonic m = insn.mnemonic;
         switch (m) {
@@ -5988,6 +6286,10 @@ struct Lifter {
             case ZYDIS_MNEMONIC_VMOVDQU:
             case ZYDIS_MNEMONIC_VMOVD:
             case ZYDIS_MNEMONIC_VMOVQ:
+            case ZYDIS_MNEMONIC_VMOVNTDQ:
+            case ZYDIS_MNEMONIC_VMOVNTDQA:
+            case ZYDIS_MNEMONIC_VMOVNTPD:
+            case ZYDIS_MNEMONIC_VMOVNTPS:
                 ok = liftXmmMove(m);
                 break;
             // ---- SSE/AVX scalar FP ----
@@ -6153,6 +6455,14 @@ struct Lifter {
                          ? liftSimdByteShift(m)
                          : liftSimdShift(m);
                 break;
+            // ---- AVX2 per-lane variable shifts ----
+            case ZYDIS_MNEMONIC_VPSLLVD:
+            case ZYDIS_MNEMONIC_VPSLLVQ:
+            case ZYDIS_MNEMONIC_VPSRLVD:
+            case ZYDIS_MNEMONIC_VPSRLVQ:
+            case ZYDIS_MNEMONIC_VPSRAVD:
+                ok = liftSimdVarShift(m);
+                break;
             // ---- punpck* ----
             case ZYDIS_MNEMONIC_PUNPCKLBW:
             case ZYDIS_MNEMONIC_PUNPCKLWD:
@@ -6262,6 +6572,16 @@ struct Lifter {
             case ZYDIS_MNEMONIC_VXORPS:
             case ZYDIS_MNEMONIC_VXORPD:
                 ok = liftSimdFp(m);
+                break;
+            // ---- broadcasts (VEX.128/.256) ----
+            case ZYDIS_MNEMONIC_VBROADCASTSS:
+            case ZYDIS_MNEMONIC_VBROADCASTSD:
+            case ZYDIS_MNEMONIC_VBROADCASTI128:
+            case ZYDIS_MNEMONIC_VPBROADCASTB:
+            case ZYDIS_MNEMONIC_VPBROADCASTW:
+            case ZYDIS_MNEMONIC_VPBROADCASTD:
+            case ZYDIS_MNEMONIC_VPBROADCASTQ:
+                ok = liftSimdBroadcast(m);
                 break;
             // ---- pmovmskb ----
             case ZYDIS_MNEMONIC_PMOVMSKB:
@@ -6620,8 +6940,22 @@ struct Lifter {
             case ZYDIS_MNEMONIC_PREFETCHIT0:
             case ZYDIS_MNEMONIC_PREFETCHIT1:
             case ZYDIS_MNEMONIC_EMMS:
+                ok = true;
+                break;
             case ZYDIS_MNEMONIC_VZEROUPPER:
-            case ZYDIS_MNEMONIC_VZEROALL:
+            case ZYDIS_MNEMONIC_VZEROALL: {
+                // vzeroupper clears bits [255:128] of every ymm (the
+                // xmm low halves survive); vzeroall clears the full
+                // 256 bits — i.e. xmmN and hiN for all N.
+                const bool all = (m == ZYDIS_MNEMONIC_VZEROALL);
+                for (int i = 0; i < 16; ++i) {
+                    if (all)
+                        assign(0x4000u + static_cast<uint32_t>(i), imm(0));
+                    assign(kYmmHiBase + i, imm(0));
+                }
+                ok = true;
+                break;
+            }
             // monitor/mwait set up and wait on the monitor line — no
             // architectural register or memory state a decompiler can
             // observe; cldemote/pcommit are cache hints.
@@ -6636,6 +6970,29 @@ struct Lifter {
                 else if (isCmov(m)) ok = liftCmov(m);
                 else if (isSetcc(m)) ok = liftSetcc(m);
                 break;
+        }
+        // VEX.128 semantics: a VEX-encoded instruction that writes an
+        // xmm destination zeroes bits [255:128] of the corresponding
+        // ymm (unlike legacy SSE, which preserves them). YMM writes
+        // already emitted their own hi-half assigns, so only add the
+        // zero for xmm ids whose hi pseudo was not written here.
+        if (ok && (insn.attributes & ZYDIS_ATTRIB_HAS_VEX) != 0) {
+            std::vector<uint32_t> xmmDsts;
+            uint32_t hiMask = 0;
+            for (const Stmt& s : out.stmts) {
+                if (s.kind != StmtKind::Assign) continue;
+                if (s.dst >= kYmmHiBase &&
+                    s.dst < kYmmHiBase + kYmmHiCount) {
+                    hiMask |= uint32_t{1} << (s.dst - kYmmHiBase);
+                } else if (s.dst >= 0x4000 && s.dst < 0x4000 + 16) {
+                    xmmDsts.push_back(s.dst);
+                }
+            }
+            for (uint32_t id : xmmDsts) {
+                const int n = static_cast<int>(id - 0x4000);
+                if (!((hiMask >> n) & 1))
+                    assign(kYmmHiBase + n, imm(0));
+            }
         }
         if (!ok) {
             // Opaque side-effect marker: passes never delete it, so an

@@ -668,10 +668,9 @@ int main() {
                  {0xD9, 0xF4},          // fxtract
                  {0xD9, 0xFB},          // fsincos
                  {0xDB, 0x38},          // fstp tbyte [rax] (m80 unmodeled)
-                 // VEX.256/ymm and EVEX/AVX-512 forms: the IR has no
-                 // YMM/ZMM state and the extra k-mask operand breaks
-                 // every operand-count check — all must stay opaque.
-                 {0xC5, 0xFC, 0x58, 0xC2},        // vaddps ymm0,ymm0,ymm2
+                 // EVEX/AVX-512 forms: masked/zmm encodings stay
+                 // opaque — the IR has no ZMM state and the extra
+                 // k-mask operand breaks every operand-count check.
                  {0x62, 0xF1, 0x79, 0x08, 0xFE, 0xC2},  // vpaddd zmm{k0}
                  {0x62, 0xF1, 0x7D, 0x08, 0xFE, 0xC2},  // vpaddd xmm{k0} (EVEX)
                  {0x62, 0xF1, 0x7D, 0x08, 0x6F, 0x02},  // vmovdqa32 xmm{k0},[rdx]
@@ -789,6 +788,114 @@ int main() {
             LiftedInsn l = lifted({0x0F, 0x01, 0xFD}, 0x120BB); // rdpru eax,ecx
             CHECK(!hasUnsupportedMarker(l));
         }
+    }
+
+    // ---- VEX.256 / YMM support --------------------------------------
+    {
+        auto lifted = [&](std::vector<uint8_t> bytes, Addr pc) {
+            DecodedInsn d = dec(be, bytes, pc);
+            LiftedInsn l = be.liftDecoded(d);
+            if (hasUnsupportedMarker(l)) {
+                std::fprintf(stderr, "  unsupported marker at 0x%llx bytes:",
+                             static_cast<unsigned long long>(pc));
+                for (uint8_t b : bytes) std::fprintf(stderr, " %02x", b);
+                std::fprintf(stderr, "\n");
+            }
+            CHECK(!hasUnsupportedMarker(l));
+            return l;
+        };
+        auto hasAssign = [](const LiftedInsn& l, uint32_t dst) {
+            for (const auto& s : l.stmts)
+                if (s.kind == StmtKind::Assign && s.dst == dst) return true;
+            return false;
+        };
+        // YMM register state = xmm id 0x4000+N (low) + pseudo 0x620+N
+        // (high half). A ymm write must produce BOTH assigns.
+        constexpr uint32_t kXmm0 = 0x4000;
+        constexpr uint32_t kYmm0Hi = 0x620;
+        {
+            LiftedInsn l = lifted({0xC5, 0xFD, 0x6F, 0xC1}, 0x13000); // vmovdqa ymm0,ymm1
+            CHECK(hasAssign(l, kXmm0));
+            CHECK(hasAssign(l, kYmm0Hi));
+        }
+        lifted({0xC5, 0xFC, 0x58, 0xC2}, 0x13004);   // vaddps ymm0,ymm0,ymm2
+        lifted({0xC5, 0xFD, 0x58, 0xC1}, 0x13008);   // vaddpd ymm0,ymm0,ymm1
+        lifted({0xC5, 0xFD, 0x5C, 0xC1}, 0x1300C);   // vsubpd
+        lifted({0xC5, 0xFD, 0x59, 0xC1}, 0x13010);   // vmulpd
+        lifted({0xC5, 0xFD, 0x5E, 0xC1}, 0x13014);   // vdivpd
+        lifted({0xC5, 0xFD, 0x5F, 0xC1}, 0x13018);   // vmaxpd
+        lifted({0xC5, 0xFD, 0x51, 0xC1}, 0x1301C);   // vsqrtpd ymm0,ymm1
+        lifted({0xC5, 0xFD, 0x54, 0xC1}, 0x13020);   // vandpd
+        lifted({0xC5, 0xFD, 0x56, 0xC1}, 0x13024);   // vorpd
+        lifted({0xC5, 0xFD, 0xEF, 0xC0}, 0x13028);   // vpxor ymm0,ymm0,ymm0
+        lifted({0xC5, 0xFD, 0xEB, 0xC0}, 0x1302C);   // vpor
+        lifted({0xC5, 0xFD, 0xDB, 0xC0}, 0x13030);   // vpand
+        lifted({0xC5, 0xFD, 0xDF, 0xC0}, 0x13034);   // vpandn
+        // Integer ALU + compares.
+        lifted({0xC5, 0xFD, 0xFC, 0xC1}, 0x13038);   // vpaddb
+        lifted({0xC5, 0xFD, 0xD4, 0xC1}, 0x1303C);   // vpaddq
+        lifted({0xC5, 0xFD, 0xF8, 0xC1}, 0x13040);   // vpsubb
+        lifted({0xC5, 0xFD, 0x74, 0xC1}, 0x13044);   // vpcmpeqb
+        lifted({0xC5, 0xFD, 0x64, 0xC1}, 0x13048);   // vpcmpgtb
+        // Shifts (imm + variable).
+        lifted({0xC5, 0xFD, 0x71, 0xF0, 0x05}, 0x1304C); // vpsllw ymm0,ymm0,5
+        lifted({0xC5, 0xFD, 0x73, 0xD0, 0x03}, 0x13051); // vpsrlq ymm0,ymm0,3
+        lifted({0xC4, 0xE2, 0x7D, 0x47, 0xC1}, 0x13056); // vpsllvd ymm0,ymm0,ymm1
+        lifted({0xC4, 0xE2, 0x7D, 0x46, 0xC1}, 0x1305B); // vpsravd
+        lifted({0xC4, 0xE2, 0x7D, 0x45, 0xC1}, 0x13060); // vpsrlvd
+        // Unpack / pack / shuffle.
+        lifted({0xC5, 0xFD, 0x6C, 0xC1}, 0x13065);   // vpunpcklqdq
+        lifted({0xC5, 0xFD, 0x68, 0xC1}, 0x13069);   // vpunpckhbw
+        lifted({0xC5, 0xFD, 0x63, 0xC1}, 0x1306D);   // vpacksswb
+        lifted({0xC5, 0xFD, 0x67, 0xC1}, 0x13071);   // vpackuswb
+        lifted({0xC5, 0xFD, 0x70, 0xC1, 0x1B}, 0x13075); // vpshufd ymm0,ymm1,1b
+        lifted({0xC5, 0xFF, 0x70, 0xC9, 0x1B}, 0x1307B); // vpshuflw ymm1,ymm1,1b
+        lifted({0xC5, 0xFE, 0x70, 0xC9, 0x1B}, 0x13080); // vpshufhw ymm1,ymm1,1b
+        lifted({0xC4, 0xE3, 0x7D, 0x0F, 0xC1, 0x08}, 0x13085); // vpalignr ymm0,ymm0,ymm1,8
+        lifted({0xC4, 0xE2, 0x7D, 0x08, 0xC1}, 0x1308C); // vpsignb ymm0,ymm0,ymm1
+        // pshufb ymm (VEX.66.0F38.W0 00 /r ib).
+        lifted({0xC4, 0xE2, 0x75, 0x00, 0xC2, 0x1B}, 0x13090); // vpshufb ymm0,ymm1,ymm2,1b
+        // Broadcasts.
+        lifted({0xC4, 0xE2, 0x7D, 0x78, 0xC0}, 0x13097); // vpbroadcastb ymm0,xmm0
+        lifted({0xC4, 0xE2, 0x7D, 0x58, 0xC0}, 0x1309C); // vpbroadcastd ymm0,xmm0
+        lifted({0xC4, 0xE2, 0x79, 0x18, 0xC0}, 0x130A1); // vbroadcastss xmm0,xmm0
+        lifted({0xC4, 0xE2, 0x7D, 0x19, 0xC0}, 0x130A6); // vbroadcastsd ymm0,xmm0
+        // vzeroupper / vzeroall: clear the ymm hi pseudos.
+        {
+            LiftedInsn l = lifted({0xC5, 0xF8, 0x77}, 0x130A0); // vzeroupper
+            CHECK(hasAssign(l, kYmm0Hi));
+            CHECK(hasAssign(l, 0x620 + 15));
+            CHECK(!hasAssign(l, kXmm0));  // low halves survive
+        }
+        {
+            LiftedInsn l = lifted({0xC5, 0xFC, 0x77}, 0x130A3); // vzeroall
+            CHECK(hasAssign(l, kYmm0Hi));
+            CHECK(hasAssign(l, kXmm0));
+        }
+        // VEX.128 xmm write must zero the corresponding ymm hi half:
+        // vpaddd xmm0,xmm0,xmm1 (C5 F1 FE C1 is VEX.128? verify below).
+        {
+            LiftedInsn l = lifted({0xC5, 0xF9, 0xFE, 0xC1}, 0x130A6); // vpaddd xmm0,xmm0,xmm1
+            CHECK(hasAssign(l, kXmm0));
+            CHECK(hasAssign(l, kYmm0Hi));   // hi := 0
+        }
+        // Legacy SSE write preserves the upper half: paddd xmm0,xmm1
+        // (66 0F FE C1) must NOT write the hi pseudo.
+        {
+            LiftedInsn l = lifted({0x66, 0x0F, 0xFE, 0xC1}, 0x130AA);
+            CHECK(hasAssign(l, kXmm0));
+            CHECK(!hasAssign(l, kYmm0Hi));
+        }
+        // m256 memory move: vmovdqu ymm0, [rax] / vmovdqu [rax], ymm0.
+        lifted({0xC5, 0xFE, 0x6F, 0x00}, 0x130AE);   // vmovdqu ymm0,[rax]
+        lifted({0xC5, 0xFE, 0x7F, 0x00}, 0x130B2);   // vmovdqu [rax],ymm0
+        lifted({0xC5, 0xFC, 0x10, 0x00}, 0x130B6);   // vmovups ymm0,[rax]
+        lifted({0xC5, 0xFC, 0x11, 0x00}, 0x130BA);   // vmovups [rax],ymm0
+        // pmovmskb ymm -> 32-bit GPR.
+        lifted({0xC5, 0xFD, 0xD7, 0xC0}, 0x130BE); // vpmovmskb eax,ymm0
+        // vinsertps / vextractps xmm forms unchanged.
+        lifted({0xC4, 0xE3, 0x79, 0x21, 0xC1, 0x08}, 0x130C3); // vinsertps xmm0,xmm0,xmm1,8
+        lifted({0xC4, 0xE3, 0x79, 0x17, 0xC1, 0x08}, 0x130C9); // vextractps ecx,xmm0,8
     }
 
     // ---- unsupported / invalid ---------------------------------------
