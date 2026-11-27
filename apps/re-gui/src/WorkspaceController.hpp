@@ -157,11 +157,13 @@ public:
     };
 
     // Directed edge between block indices; `kind` is "fall", "branch",
-    // "jump", or "call".
+    // "jump", or "call". `label` is the short terminator disassembly
+    // text for branch/jump edges when it fits, else a copy of `kind`.
     struct CfgEdge {
         int from = -1;
         int to = -1;
         QString kind;
+        QString label;
     };
 
     struct CfgGraph {

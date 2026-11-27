@@ -1,6 +1,11 @@
 #include "MainWindow.hpp"
 #include "WorkspaceController.hpp"
 
+#include "CfgView.hpp"
+#include "FunctionListDock.hpp"
+#include "LinearDisasmView.hpp"
+#include "StringsDock.hpp"
+
 #include <QApplication>
 #include <QCoreApplication>
 #include <QEventLoop>
@@ -70,9 +75,57 @@ int selfTest(int argc, char** argv, const QString& path,
     if (!analysisOk) ++failures;
 
     const auto funcs = controller.functions();
+    const auto strs = controller.strings();
     std::printf("selftest: %lld functions, %lld strings\n",
                 static_cast<long long>(funcs.size()),
-                static_cast<long long>(controller.strings().size()));
+                static_cast<long long>(strs.size()));
+
+    // Inventory sanity for the Functions panel: addresses must be
+    // strictly increasing (populateFunctionList relies on the sort).
+    if (!funcs.isEmpty()) {
+        bool sortedOk = true;
+        for (int i = 1; i < funcs.size(); ++i) {
+            if (funcs[i].addr <= funcs[i - 1].addr) {
+                sortedOk = false;
+                break;
+            }
+        }
+        std::printf("selftest: functions sorted=%d first=0x%llx\n",
+                    sortedOk ? 1 : 0,
+                    static_cast<unsigned long long>(funcs.first().addr));
+        if (!sortedOk) ++failures;
+    }
+
+    // Strings panel spot check: the first all-printable-ASCII string's
+    // bytes at its address must match its text (validates both the
+    // inventory and the readBytes path the hex view follows).
+    {
+        int checked = 0;
+        for (const auto& [saddr, stext] : strs) {
+            bool printable = stext.size() >= 4;
+            for (const QChar c : stext) {
+                if (c.unicode() < 0x20 || c.unicode() > 0x7e) {
+                    printable = false;
+                    break;
+                }
+            }
+            if (!printable) continue;
+            const QByteArray raw = controller.readBytes(
+                saddr, qMin<quint64>(stext.toUtf8().size(), 256));
+            const QByteArray want = stext.toUtf8().left(raw.size());
+            ++checked;
+            std::printf("selftest: string spot-check 0x%llx \"%s\" -> %d "
+                        "bytes match=%d\n",
+                        static_cast<unsigned long long>(saddr),
+                        stext.left(32).toUtf8().constData(),
+                        static_cast<int>(raw.size()),
+                        (!raw.isEmpty() && raw == want) ? 1 : 0);
+            if (raw.isEmpty() || raw != want) ++failures;
+            break;  // one deterministic spot check is enough
+        }
+        if (checked == 0)
+            std::printf("selftest: no printable strings to spot-check\n");
+    }
 
     // Decompile + xrefs for the entry point (or first function).
     dc::Addr target = xrefAddr != 0 ? xrefAddr : controller.entryPoint();
@@ -190,6 +243,36 @@ int selfTest(int argc, char** argv, const QString& path,
                         static_cast<unsigned long long>(cfg.entry),
                         cfg.error.toUtf8().constData());
             if (doc && (!cfg.ok || cfg.blocks.isEmpty())) ++failures;
+
+            // CFG panel polish invariants: every edge carries a
+            // caption, and external pseudo-nodes are capped at 8
+            // individuals + at most one "+N more" aggregate.
+            if (cfg.ok) {
+                bool labelsOk = true;
+                int rich = 0;
+                for (const auto& e : cfg.edges) {
+                    if (e.label.isEmpty()) {
+                        labelsOk = false;
+                    } else if (e.label != e.kind) {
+                        ++rich;
+                    }
+                }
+                int extNodes = 0, aggNodes = 0;
+                for (const auto& b : cfg.blocks) {
+                    if (!b.external) continue;
+                    if (b.start == 0) ++aggNodes;
+                    else ++extNodes;
+                }
+                // Aggregate exists only when exactly 8 externals were
+                // kept and the rest folded in.
+                const bool capOk = extNodes <= 8 && aggNodes <= 1 &&
+                                   !(aggNodes == 1 && extNodes != 8);
+                std::printf("selftest: cfg labels ok=%d rich=%d "
+                            "externals=%d aggregate=%d cap-ok=%d\n",
+                            labelsOk ? 1 : 0, rich, extNodes, aggNodes,
+                            capOk ? 1 : 0);
+                if (!labelsOk || !capOk) ++failures;
+            }
         }
 
         if (!waitFor([&] { return gotDisasm; }, 60000)) {
@@ -219,14 +302,120 @@ int selfTest(int argc, char** argv, const QString& path,
     return failures;
 }
 
+// Widget-level smoke path: `re-gui --selftest-gui <binary>` drives the
+// real MainWindow (needs a QPA — run with QT_QPA_PLATFORM=offscreen).
+// Verifies the panels deterministically: dock row counts vs the
+// controller inventories, filter boxes, string-activation navigation,
+// and the function-activation path through to the async CFG view.
+// Exit code is the number of failed checks, same as --selftest.
+int selfTestGui(int argc, char** argv, const QString& path) {
+    // GUI-subsystem exe: stdout may be a fully-buffered pipe, and a
+    // late crash would lose the whole report — unbuffer up front.
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    QApplication app(argc, argv);
+    MainWindow window;
+
+    int failures = 0;
+    if (!window.openImage(path) || !window.controller()->hasImage()) {
+        std::fprintf(stderr, "selftest-gui: load failed: %s\n",
+                     path.toUtf8().constData());
+        return 1;
+    }
+    std::printf("selftest-gui: loaded %s\n", path.toUtf8().constData());
+
+    WorkspaceController* ctl = window.controller();
+    auto* funcsDock = window.findChild<FunctionListDock*>();
+    auto* strsDock = window.findChild<StringsDock*>();
+    auto* cfgView = window.findChild<CfgView*>();
+    auto* disasm = window.findChild<LinearDisasmView*>();
+    if (!funcsDock || !strsDock || !cfgView || !disasm) {
+        std::fprintf(stderr, "selftest-gui: dock widgets not found\n");
+        return 1;
+    }
+
+    const auto funcs = ctl->functions();
+    const auto strs = ctl->strings();
+
+    // ---- inventory counts ----
+    std::printf("selftest-gui: functions dock %d/%lld, strings dock "
+                "%d/%lld\n",
+                funcsDock->count(),
+                static_cast<long long>(funcs.size()), strsDock->rowCount(),
+                static_cast<long long>(strs.size()));
+    if (funcsDock->count() != funcs.size()) ++failures;
+    if (strsDock->rowCount() != strs.size()) ++failures;
+
+    // ---- filter boxes ----
+    funcsDock->setFilterText(QStringLiteral("zzz_no_such_function_zzz"));
+    if (funcsDock->visibleCount() != 0) ++failures;
+    funcsDock->setFilterText(QString());
+    if (funcsDock->visibleCount() != funcsDock->count()) ++failures;
+    if (!strs.isEmpty()) {
+        strsDock->setFilterText(QStringLiteral("zzz_no_such_string_zzz"));
+        if (strsDock->visibleRowCount() != 0) ++failures;
+        strsDock->setFilterText(QString());
+        if (strsDock->visibleRowCount() != strsDock->rowCount())
+            ++failures;
+    }
+    std::printf("selftest-gui: filters ok\n");
+
+    // ---- string activation -> disassembly window (synchronous) ----
+    if (!strs.isEmpty()) {
+        const dc::Addr saddr = strs.first().first;
+        const int before = disasm->rowCount();
+        strsDock->stringActivated(saddr);  // direct-connection emit
+        std::printf("selftest-gui: string 0x%llx activated, disasm rows "
+                    "%d -> %d\n",
+                    static_cast<unsigned long long>(saddr), before,
+                    disasm->rowCount());
+        if (disasm->rowCount() == 0) ++failures;
+    } else {
+        std::printf("selftest-gui: no strings, skipping string nav\n");
+    }
+
+    // ---- function activation -> async disasm + CFG ----
+    // Emit the dock signal directly (same path as a row click); the
+    // slot clears both views synchronously then queues worker queries,
+    // so nodeCount/rowCount only go positive when fresh results land.
+    if (!funcs.isEmpty()) {
+        const dc::Addr target =
+            funcs.size() > 1 ? funcs[1].addr : funcs.first().addr;
+        funcsDock->functionActivated(target);
+        const bool ok = waitFor(
+            [&] { return disasm->rowCount() > 0 &&
+                         cfgView->nodeCount() > 0; },
+            60000);
+        std::printf("selftest-gui: function 0x%llx -> disasm rows=%d "
+                    "cfg nodes=%d edges=%d rich-labels=%d (%s)\n",
+                    static_cast<unsigned long long>(target),
+                    disasm->rowCount(), cfgView->nodeCount(),
+                    cfgView->edgeCount(), cfgView->richLabelCount(),
+                    ok ? "ok" : "TIMEOUT");
+        if (!ok) ++failures;
+    } else {
+        std::fprintf(stderr, "selftest-gui: no functions found\n");
+        ++failures;
+    }
+
+    std::printf("selftest-gui: %s (%d failures)\n",
+                failures == 0 ? "PASS" : "FAIL", failures);
+    return failures;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    // Hidden smoke-test entry: no widgets, exits when done.
+    // Hidden smoke-test entries: no visible window required for
+    // --selftest; --selftest-gui instantiates MainWindow and needs a
+    // QPA (QT_QPA_PLATFORM=offscreen).
     if (argc >= 3 && QString::fromLocal8Bit(argv[1]) ==
                         QLatin1String("--selftest")) {
         return selfTest(argc, argv, QString::fromLocal8Bit(argv[2]),
                         argc >= 4 ? std::strtoull(argv[3], nullptr, 0) : 0);
+    }
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) ==
+                        QLatin1String("--selftest-gui")) {
+        return selfTestGui(argc, argv, QString::fromLocal8Bit(argv[2]));
     }
 
     QApplication app(argc, argv);

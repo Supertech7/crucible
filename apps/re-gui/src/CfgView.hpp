@@ -9,9 +9,16 @@
 //
 // Layout: longest-path layering (Sugiyama-lite). DFS finds back edges
 // (cycles), which are excluded from the layering topo-sort; ranks then
-// propagate entry→sink. Columns are centered vertically. This is a
-// scaffold — no crossing minimization, no edge labels, straight or
-// simple curved edge lines with arrowheads.
+// propagate entry→sink. Columns are centered vertically. Crossing
+// reduction is intentionally skipped — node order inside a column is
+// by block address only (documented scaffold limitation; a barycenter/
+// median sweep would slot in between the topo-sort and geometry pass).
+// Edges carry a caption (short terminator disassembly text for
+// branch/jump edges, else the edge kind), drawn at the path midpoint.
+// Functions with >8 distinct external callees get a single "+N more"
+// aggregate pseudo-node (start==0) instead of one leaf per target —
+// the cap is applied in WorkspaceController::cfgForFunction so the
+// headless selftest sees the same graph.
 //
 // Click a node to ask the host to disassemble that block's extent.
 
@@ -40,6 +47,13 @@ public:
     void setFunction(dc::Addr addr);
     void clearGraph();
 
+    // Layout statistics of the last buildGraph() (0 when empty/cleared).
+    // Exposed for the --selftest-gui smoke path.
+    int nodeCount() const { return nodeRange_.size(); }
+    int edgeCount() const { return edgeCount_; }
+    // Edges whose caption is terminator text rather than the bare kind.
+    int richLabelCount() const { return richLabelCount_; }
+
 signals:
     // Click on a node: the block's [start, end) extent (end==0 for
     // external pseudo-nodes).
@@ -62,4 +76,6 @@ private:
 
     // Node index -> [start, end); rebuilt with the graph.
     QVector<QPair<dc::Addr, dc::Addr>> nodeRange_;
+    int edgeCount_ = 0;
+    int richLabelCount_ = 0;
 };

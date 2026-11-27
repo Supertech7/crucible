@@ -283,6 +283,7 @@ void MainWindow::onStringActivated(dc::Addr addr) {
     // exposes the raw bytes in the hex column).
     disasmView_->setLines(
         controller_->disassembleRange(addr, addr + 0x800, 256));
+    hexView_->followAddress(addr);
     statusBar()->showMessage(
         QStringLiteral("String at 0x%1 — linear decode window")
             .arg(addr, 0, 16),

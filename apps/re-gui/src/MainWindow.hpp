@@ -33,6 +33,9 @@ public:
     // status-bar message) on failure.
     bool openImage(const QString& path);
 
+    // The session controller (read-only access for tests/tools).
+    WorkspaceController* controller() const { return controller_; }
+
 protected:
     void closeEvent(QCloseEvent* event) override;
 

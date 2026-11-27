@@ -74,6 +74,8 @@ void CfgView::setController(WorkspaceController* controller) {
 void CfgView::clearGraph() {
     funcAddr_ = 0;
     nodeRange_.clear();
+    edgeCount_ = 0;
+    richLabelCount_ = 0;
     scene_->clear();
     showMessage(QStringLiteral("No function selected"));
 }
@@ -89,6 +91,8 @@ void CfgView::setFunction(dc::Addr addr) {
     // and inside the controller's latest-request tag).
     scene_->clear();
     nodeRange_.clear();
+    edgeCount_ = 0;
+    richLabelCount_ = 0;
     showMessage(QStringLiteral("Building CFG…"));
     controller_->requestCfg(addr);
 }
@@ -100,6 +104,8 @@ void CfgView::onCfgFinished(dc::Addr addr,
     if (!g.ok) {
         scene_->clear();
         nodeRange_.clear();
+        edgeCount_ = 0;
+        richLabelCount_ = 0;
         showMessage(QStringLiteral("CFG unavailable: %1").arg(g.error));
         return;
     }
@@ -117,12 +123,17 @@ void CfgView::showMessage(const QString& text) {
 void CfgView::buildGraph(const WorkspaceController::CfgGraph& g) {
     scene_->clear();
     nodeRange_.clear();
+    edgeCount_ = 0;
+    richLabelCount_ = 0;
 
     const int n = g.blocks.size();
     if (n == 0) {
         showMessage(QStringLiteral("Empty CFG"));
         return;
     }
+    edgeCount_ = g.edges.size();
+    for (const auto& e : g.edges)
+        if (!e.label.isEmpty() && e.label != e.kind) ++richLabelCount_;
     nodeRange_.reserve(n);
     for (const auto& b : g.blocks)
         nodeRange_.append({b.start, b.end});
@@ -283,6 +294,23 @@ void CfgView::buildGraph(const WorkspaceController::CfgGraph& g) {
         edge->setZValue(0);
         scene_->addItem(edge);
         makeArrow(tip, arrowDir, edge);  // child of the edge item
+
+        // Edge caption at the path midpoint (child of the edge item,
+        // so it inherits the edge's scene transform = identity).
+        // "fall" edges stay unlabeled — the default successor needs no
+        // caption and labeling them doubles the text clutter.
+        if (!e.label.isEmpty() && e.label != QLatin1String("fall")) {
+            auto* lbl = new QGraphicsSimpleTextItem(e.label, edge);
+            QFont lf =
+                QFontDatabase::systemFont(QFontDatabase::FixedFont);
+            lf.setPointSizeF(lf.pointSizeF() * 0.8);
+            lbl->setFont(lf);
+            lbl->setBrush(col);
+            const QPointF mid = path.pointAtPercent(0.5);
+            const QRectF lb = lbl->boundingRect();
+            lbl->setPos(mid.x() - lb.width() / 2.0 - lb.x(),
+                        mid.y() - lb.height() / 2.0 - lb.y());
+        }
     }
 
     // ---- nodes ----
@@ -306,8 +334,12 @@ void CfgView::buildGraph(const WorkspaceController::CfgGraph& g) {
         box->setPos(r.topLeft());
         group->addToGroup(box);
 
+        // The "+N more" aggregate (start==0, external) gets a text
+        // header instead of a bogus 0x0 address.
+        const bool aggregate = blk.external && blk.start == 0;
         auto* addrItem = new QGraphicsSimpleTextItem(
-            QStringLiteral("0x%1").arg(blk.start, 0, 16));
+            aggregate ? QStringLiteral("external")
+                      : QStringLiteral("0x%1").arg(blk.start, 0, 16));
         addrItem->setBrush(QColor(0x1a, 0x1a, 0x1a));
         addrItem->setFont(mono);
         addrItem->setPos(r.left() + 8, r.top() + 7);
@@ -315,7 +347,7 @@ void CfgView::buildGraph(const WorkspaceController::CfgGraph& g) {
 
         QString sub;
         if (blk.external) {
-            sub = QStringLiteral("call target");
+            sub = aggregate ? blk.term : QStringLiteral("call target");
         } else {
             sub = QStringLiteral("%1 insn%2 · %3")
                       .arg(blk.insnCount)
@@ -328,10 +360,13 @@ void CfgView::buildGraph(const WorkspaceController::CfgGraph& g) {
         subItem->setPos(r.left() + 8, r.top() + 30);
         group->addToGroup(subItem);
 
-        group->setToolTip(QStringLiteral("0x%1 – 0x%2  (%3)")
-                              .arg(blk.start, 0, 16)
-                              .arg(blk.end, 0, 16)
-                              .arg(g.name));
+        group->setToolTip(aggregate
+                              ? QStringLiteral("%1 external call target(s) — %2")
+                                    .arg(blk.term, g.name)
+                              : QStringLiteral("0x%1 – 0x%2  (%3)")
+                                    .arg(blk.start, 0, 16)
+                                    .arg(blk.end, 0, 16)
+                                    .arg(g.name));
         group->setZValue(1);
         // UserRole stores node index + 1 (0 = "no node" for edges and
         // placeholder text, whose data() is invalid anyway).

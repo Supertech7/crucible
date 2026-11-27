@@ -16,6 +16,7 @@
 #include <thread>
 #include <tuple>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -639,12 +640,15 @@ WorkspaceController::CfgGraph WorkspaceController::cfgForFunction(
         return a >= fn->address && a < fnEnd;
     };
 
-    // Edge dedupe on (from, to, kind).
+    // Edge dedupe on (from, to, kind). `label` is the edge caption the
+    // view draws: terminator disassembly text for control-flow edges
+    // when it is short enough, otherwise the edge kind.
     std::set<std::tuple<int, int, std::string>> seen;
-    const auto addEdge = [&](int from, int to, const char* kind) {
+    const auto addEdge = [&](int from, int to, const char* kind,
+                             const QString& label = QString()) {
         if (from < 0 || to < 0 || from == to) return;
         if (!seen.emplace(from, to, kind).second) return;
-        g.edges.append({from, to, QString::fromLatin1(kind)});
+        g.edges.append({from, to, QString::fromLatin1(kind), label});
     };
 
     for (int i = 0; i < n; ++i) {
@@ -659,28 +663,46 @@ WorkspaceController::CfgGraph WorkspaceController::cfgForFunction(
 
     for (int i = 0; i < n; ++i) {
         const dc::BasicBlock& b = fn->blocks[i];
-        const auto edgeTo = [&](dc::Addr target, const char* kind) {
+
+        // Terminator caption: the last disasm line of a non-Fall block
+        // is the branch/jump/call instruction itself. Use it as the
+        // edge label when short; long forms fall back to the kind.
+        QString termLabel;
+        if (b.term.kind != dc::TermKind::Fall && !b.disasm.empty()) {
+            const std::string& t = b.disasm.back();
+            if (t.size() <= 48) termLabel = QString::fromStdString(t);
+        }
+        const auto caption = [&](const char* kind) {
+            return termLabel.isEmpty() ? QString::fromLatin1(kind)
+                                       : termLabel;
+        };
+
+        const auto edgeTo = [&](dc::Addr target, const char* kind,
+                                const QString& label = QString()) {
             auto it = blockAt.find(target);
             if (it != blockAt.end()) {
-                addEdge(i, it->second, kind);
+                addEdge(i, it->second, kind, label);
             } else {
-                addEdge(i, externalNode(target), kind);
+                addEdge(i, externalNode(target), kind, label);
             }
         };
 
         switch (b.term.kind) {
             case dc::TermKind::Fall:
-                if (blockAt.count(b.end)) addEdge(i, blockAt[b.end], "fall");
+                if (blockAt.count(b.end))
+                    addEdge(i, blockAt[b.end], "fall",
+                            QStringLiteral("fall"));
                 break;
             case dc::TermKind::Jump:
-                edgeTo(b.term.target, "jump");
+                edgeTo(b.term.target, "jump", caption("jump"));
                 break;
             case dc::TermKind::CondJump:
-                edgeTo(b.term.target, "branch");
-                edgeTo(b.term.fallthrough, "fall");
+                edgeTo(b.term.target, "branch", caption("branch"));
+                edgeTo(b.term.fallthrough, "fall",
+                       QStringLiteral("fall"));
                 break;
             case dc::TermKind::TailCall:
-                edgeTo(b.term.target, "call");
+                edgeTo(b.term.target, "call", caption("call"));
                 break;
             case dc::TermKind::Return:
             case dc::TermKind::IndirectJump:
@@ -697,10 +719,63 @@ WorkspaceController::CfgGraph WorkspaceController::cfgForFunction(
                 static_cast<dc::Addr>(stmt.callee->imm);
             if (target == 0) continue;
             if (inside(target) && blockAt.count(target)) {
-                addEdge(i, blockAt[target], "call");
+                addEdge(i, blockAt[target], "call",
+                        QStringLiteral("call"));
             } else {
-                addEdge(i, externalNode(target), "call");
+                addEdge(i, externalNode(target), "call",
+                        QStringLiteral("call"));
             }
+        }
+    }
+
+    // ---- cap external pseudo-nodes ----
+    // Functions with many distinct callees would sprout one leaf per
+    // target and drown the layout. Keep the 8 most-referenced external
+    // targets as individual nodes and fold the rest into a single
+    // "+N more" aggregate (start==0 marks it; it is not clickable).
+    {
+        std::vector<int> ext;
+        for (int i = 0; i < static_cast<int>(g.blocks.size()); ++i)
+            if (g.blocks[i].external) ext.push_back(i);
+        if (ext.size() > 8) {
+            std::map<int, int> refs;
+            for (const auto& e : g.edges) {
+                if (e.to >= 0 && e.to < static_cast<int>(g.blocks.size()) &&
+                    g.blocks[e.to].external)
+                    ++refs[e.to];
+            }
+            std::sort(ext.begin(), ext.end(), [&](int a, int b) {
+                const int ra = refs[a], rb = refs[b];
+                if (ra != rb) return ra > rb;
+                return g.blocks[a].start < g.blocks[b].start;
+            });
+            std::vector<char> hidden(g.blocks.size(), 0);
+            int hiddenCount = 0;
+            for (size_t i = 8; i < ext.size(); ++i) {
+                hidden[ext[i]] = 1;
+                ++hiddenCount;
+            }
+            const int agg = static_cast<int>(g.blocks.size());
+            CfgBlock ab;
+            ab.external = true;
+            ab.term = QStringLiteral("+%1 more").arg(hiddenCount);
+            g.blocks.append(ab);
+
+            // Remap edges pointing at hidden externals onto the
+            // aggregate and re-dedupe (merging can create parallels).
+            std::set<std::tuple<int, int, QString>> seen2;
+            QVector<CfgEdge> edges2;
+            edges2.reserve(g.edges.size());
+            for (const CfgEdge& e : g.edges) {
+                CfgEdge r = e;
+                if (r.to >= 0 && r.to < static_cast<int>(hidden.size()) &&
+                    hidden[r.to])
+                    r.to = agg;
+                if (r.from < 0 || r.to < 0 || r.from == r.to) continue;
+                if (!seen2.emplace(r.from, r.to, r.kind).second) continue;
+                edges2.append(r);
+            }
+            g.edges = edges2;
         }
     }
     return g;
