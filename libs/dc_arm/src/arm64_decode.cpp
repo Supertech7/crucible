@@ -714,7 +714,11 @@ Result<void> decodeDpReg(Addr pc, uint32_t word, Insn& out) {
                         case 0: out.op = Op::DataProc1Src; out.aux = 0; break;  // rbit
                         case 1: out.op = Op::DataProc1Src; out.aux = 1; break;  // rev16
                         case 2: out.op = Op::DataProc1Src; out.aux = 2; break;  // rev32
-                        case 3: out.op = Op::DataProc1Src; out.aux = 3; break;  // rev
+                        case 3:
+                            // rev (64-bit byte reverse) requires sf=1;
+                            // sf=0 is unallocated (Unicorn: UC_ERR_EXCEPTION).
+                            if (!sf) return unalloc(pc, word, "rev");
+                            out.op = Op::DataProc1Src; out.aux = 3; break;
                         case 4: out.op = Op::DataProc1Src; out.aux = 4; break;  // clz
                         case 5: out.op = Op::DataProc1Src; out.aux = 5; break;  // cls
                         default: return unalloc(pc, word, "data-processing 1-src");

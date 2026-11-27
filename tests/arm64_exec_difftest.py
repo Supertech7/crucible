@@ -30,44 +30,20 @@ Deliberately excluded (documented Arm64Emu gaps or oracle mismatches):
   * add/sub (immediate|extended) with rn==31 or (S==0) rd==31 — those
     fields are SP in hardware but ZR in the lifter.
   * smulh/umulh — rejected by arm64::decodeInsn (fault vs Unicorn ALU).
-  * pre-index load/store, post-index scalar load/store, and all
-    writeback pair modes — pre-index and pair writeback run the base
-    assign before the access (fault leaves base updated; hw rolls back),
-    and scalar post-index computes the access address as base+imm instead
-    of the old base (verified: every post-index ldr diverges).
   * W-form csel/csinc/csinv/csneg — the lifter never applies wrap() to
     CondSelect results, leaving garbage in bits[63:32].
-  * extr — the lifter concatenates Rm:Rn but hardware uses Rn:Rm
-    (Rn is the high half); verified against Unicorn
-    (extr w3,w20,w10,#0x11).
-  * bfm — for immr<=imms the lifter applies a BFI formula but real BFM
-    is a rotate-insert (verified: bfm w,#4,#5 -> aaaa5557 vs aaaa5545).
   * 64-bit bitfield with N=0 — Unicorn's decoder rejects the narrow
     sxt*/ubfx aliases (UC_ERR_EXCEPTION); only N=1 is generated for sf=1.
-  * W-form flag-setting SUB (shifted/extended register) — emitFlags
-    computes the borrow as GeU(a, b) on the UNWRAPPED operand, so the
-    carry is wrong once the shifted/extended value exceeds 32 bits.
-    W-form ADD is fine (carry detected via the wrapped result); W-form
-    SUB-immediate is fine (imm < 2^24 always); all X-forms are fine.
-  * adcs/sbcs with S=1 — emitFlags ignores carry-in for the V flag
-    ("approx" in the lifter), so overflow is wrong.
-  * flag-setting ops where rd aliases rn/rm — the lifter emits
-    assign(rd) BEFORE the flag stmts and the flag exprs re-read the
-    operand registers, so aliased flags compute on the updated value.
-    rd==31 (cmp/cmn/tst) is safe; rd is drawn non-aliasing otherwise.
   * register-offset load/store with UXTB/UXTH/SXTB/SXTH index extends —
     Unicorn doesn't implement them (UC_ERR_EXCEPTION); only
     UXTW/UXTX/SXTW/SXTX are generated.
-  * loads (scalar and pair) with Rt/Rt2 == 31 — the lifter's assign()
-    drops the whole stmt, skipping the memory access and its faults.
-  * pair loads with rt==rt2 (lifter leaves the second value, Unicorn
-    keeps the first) or rt==rn (the second half's address re-reads the
-    base after assign(rd) overwrote it).
   * ldpsw (pair opc==1) — Unicorn raises UC_ERR_EXCEPTION on it.
-  * rev w (sf=0, dp1src opc=3) — unallocated; Unicorn UC_ERR_EXCEPTION.
-    cls (opc=5) excluded: Unicorn returns w-1 for all-zero/all-one
+  * cls (opc=5) excluded: Unicorn returns w-1 for all-zero/all-one
     operands vs the lifter's correct w.
-  * ret with rn != 30 — TermKind::Return always jumps to x30.
+  * Self-modifying code: a store into the exec window leaves Unicorn's
+    cached translations stale (it does not invalidate TBs on data
+    writes), so post-store fetches run old bytes. Such cases are
+    detected via a mem-write hook and skipped.
   * cond == 15 (nv) on b.cond and the csel family — edge encoding the
     engines disagree on.
 
@@ -110,6 +86,7 @@ try:
     UC_ERR_EXCEPTION = _uc.UC_ERR_EXCEPTION
     UC_PROT_READ = _uc.UC_PROT_READ
     UC_PROT_WRITE = _uc.UC_PROT_WRITE
+    UC_HOOK_MEM_WRITE = _uc.UC_HOOK_MEM_WRITE
     HAVE_UNICORN = True
 except Exception:  # noqa: BLE001 - any import problem => skip
     HAVE_UNICORN = False
@@ -401,41 +378,17 @@ def rr(rng):
     return rng.randrange(31)   # x0..x30
 
 
-def rd_flag(rng, *banned):
-    """Rd for a flag-setting op. The lifter emits assign(rd) BEFORE the
-    flag stmts, and the flag exprs re-read the operand registers — so
-    rd aliasing rn/rm makes flags compute on the already-updated value
-    (verified: subs x12,x7,x12,lsl#35 -> N flag wrong). rd==31 is safe
-    (the assign is dropped, e.g. cmp/cmn)."""
-    if rng.random() < 0.15:
-        return 31
-    while True:
-        r = rr(rng)
-        if r not in banned:
-            return r
-
-
 def gen_bitfield(rng, sf):
-    """Only lifter-safe forms (immr <= imms). Unicorn's decoder rejects
-    every 64-bit bitfield with N=0 (the narrow sxt*/ubfx aliases raise
-    UC_ERR_EXCEPTION — probed), so sf=1 always emits N=1; sf=0 requires
-    N=0 and imms<32."""
-    # opc 1 (bfm) excluded: for immr<=imms the lifter applies a BFI
-    # formula, but real BFM is a rotate-insert — verified vs Unicorn
-    # (bfm w,#4,#5 -> aaaa5557 vs lifter aaaa5545). They only agree at
-    # immr==0, too rare to keep.
-    opc = rng.choice([0, 0, 0, 0, 2, 2, 2, 2])   # sbfm/ubfm only
+    """All immr/imms combos lift correctly now: BFM is a dst-preserving
+    rotate-insert and SBFM/UBFM rotate the wrapped field — both verified
+    vs Unicorn. sf=1 emits N=1 (N=0 sf=1 forms are the 32->64 alias
+    space Unicorn rejects); sf=0 requires N=0 and imms,immr<32."""
+    opc = rng.choice([0, 1, 1, 2, 2])   # sbfm/bfm/ubfm
     if sf:
-        # N=1: wide (imms==63) or narrow — both accepted by Unicorn.
-        if rng.random() < 0.5:
-            imms = 63
-        else:
-            imms = rng.randrange(0, 63)
-        immr = rng.randrange(0, imms + 1)
-        return ('w', bitfield(1, opc, 1, immr, imms, rr(rng), rr(rng)))
-    imms = rng.randrange(0, 32)
-    immr = rng.randrange(0, imms + 1)
-    return ('w', bitfield(0, opc, 0, immr, imms, rr(rng), rr(rng)))
+        return ('w', bitfield(1, opc, 1, rng.randrange(0, 64),
+                              rng.randrange(0, 64), rr(rng), rr(rng)))
+    return ('w', bitfield(0, opc, 0, rng.randrange(0, 32),
+                          rng.randrange(0, 32), rr(rng), rr(rng)))
 
 
 def gen_ls(rng):
@@ -454,23 +407,20 @@ def gen_ls(rng):
         opc = 1
     rn = 31 if rng.random() < 0.15 else rr(rng)   # field31 = SP (correct)
     rt = rr(rng)
-    # rt=31 (ZR): fine for stores (writes zero), but for LOADS the
-    # lifter's assign() drops the entire stmt — the memory access is
-    # skipped, so a would-be fault never happens (verified vs Unicorn).
-    if rng.random() < 0.08 and opc == 0:
+    # rt=31 (ZR) is fine for both stores (writes zero) and loads: the
+    # lifter stages the access into a scratch reg so faults still happen.
+    if rng.random() < 0.08:
         rt = 31
     mode = rng.random()
     if mode < 0.50:
         imm12 = rng.choice([rng.randrange(0, 64), rng.randrange(0, 4096)])
         return ('w', ls_uimm(size, opc, imm12, rn, rt))
     if mode < 0.68:
-        # m: 0=ldur/stur, 2=unpriv ldtr/sttr. m=1 (post-index) excluded:
-        # the lifter's memAddr() adds imm to the access address for
-        # PostIndex (should access the OLD base; imm only feeds the
-        # writeback) — verified: every post-index ldr diverges.
-        # m=3 (pre-index) excluded: writeback stmt runs before the
-        # access and survives a fault.
-        m = rng.choice([0, 0, 2])
+        # All four unscaled modes: m=0 unscaled, 1 post-index (accesses
+        # the OLD base), 2 unpriv, 3 pre-index. Writeback runs after the
+        # access so a fault leaves the base unchanged (hw rollback), and
+        # rt==rn writeback uses a base snapshot — all verified vs Unicorn.
+        m = rng.choice([0, 0, 1, 2, 3])
         return ('w', ls_unscaled(size, opc, rng.randrange(-256, 256),
                                  m, rn, rt))
     if mode < 0.84:
@@ -481,10 +431,10 @@ def gen_ls(rng):
         option = rng.choice([2, 3, 6, 7])
         return ('w', ls_regoff(size, opc, rr(rng), option,
                                rng.randrange(2), rn, rt))
-    # literal load: loc 0=w 1=x 2=ldrsw (always a load -> rt!=31)
+    # Literal load: loc 0=w 1=x 2=ldrsw (always a load -> rt!=31)
     loc = {0: 0, 1: 0, 2: 2, 3: 1}[size]
-    if rt == 31:
-        rt = rr(rng)
+    if rt == 31 and rng.random() < 0.5:
+        rt = rr(rng)   # half the time keep ZR (lifter stages the access)
     return ('lit', loc, rt)
 
 
@@ -497,26 +447,18 @@ def gen_pair(rng):
     # opc==1 (ldpsw) excluded entirely: Unicorn raises
     # UC_ERR_EXCEPTION on it (probed) while the lifter executes it.
     L = rng.randrange(2)
-    # modes 0 (signed offset) and 2 (no-allocate offset) only — writeback
-    # modes have the same fault-rollback gap as scalar pre-index.
-    mode = rng.choice([0, 0, 2, 2, 2])
+    # All four modes now: 0/2 are offset (no writeback), 1 post-index and
+    # 3 pre-index — writeback runs after the access (fault rolls back the
+    # base like hw) and rt/rt2==rn uses a base snapshot.
+    mode = rng.choice([0, 0, 1, 2, 2, 3])
     imm7 = rng.randrange(-64, 64)
     rn = 31 if rng.random() < 0.15 else rr(rng)
     rt = rr(rng)
     rt2 = rr(rng)
-    if L:
-        # Pair LOADS: a 31 register field makes the lifter drop that
-        # half's load stmt entirely (access skipped -> missed faults).
-        # rt==rt2 also diverges: the lifter's sequential assigns leave
-        # the SECOND value in the register, Unicorn keeps the FIRST
-        # (verified: ldp x3,x3 -> unicorn x3 = [base], lifter = [base+8]).
-        # rt==rn diverges too: the second half's address expr re-reads
-        # rn AFTER assign(rd) overwrote it (verified: ldnp x18,x11,
-        # [x18,#-0x158] -> lifter faults on a wild second address).
-        # (rt2==rn is safe: its load evaluates before its own assign.)
-        while rt == 31 or rt2 == 31 or rt == rt2 or rt == rn:
-            rt, rt2 = rr(rng), rr(rng)
-    # (stores may use 31: both halves still store zero correctly)
+    # rt/rt2 may be 31 (ZR): the lifter stages the load into a scratch
+    # reg so the access (and its faults) still happen. rt==rt2 keeps the
+    # FIRST loaded value and rt/rt2==rn uses a base snapshot — all
+    # verified vs Unicorn.
     return ('w', lspair(opc, mode, L, imm7, rt2, rn, rt))
 
 
@@ -549,45 +491,44 @@ def gen_ctl(rng):
                               'rt': rr(rng)})
     if kind < 0.93:
         return ('ctl', 'br', {'blr': rng.random() < 0.4, 'rn': rr(rng)})
-    # ret x30 only: TermKind::Return always jumps to x30 in the
-    # interpreter, ignoring the rn field (ret x8 verified divergent).
-    return ('ctl', 'ret', {'rn': 30})
+    # ret xN for any N: rn==30/31 -> x30 (TermKind::Return), other
+    # registers lift as IndirectJump carrying the real target.
+    return ('ctl', 'ret', {'rn': rng.randrange(32)})
 
 
 def gen_insn(rng):
     r = rng.random()
     if r < 0.12:
-        # add/sub immediate; rn!=31 (SP read gap); rd!=31 unless S==1
-        # (cmp/cmn discard is safe, SP write is not).
+        # add/sub immediate; rn!=31 (SP read gap); S==0 rd!=31 (SP write
+        # gap). Flag stmts now precede assign(rd), so rd may alias rn.
         sf, op, S = rng.randrange(2), rng.randrange(2), rng.randrange(2)
         sh = rng.randrange(2)
         imm12 = rng.choice([rng.randrange(0, 64), rng.randrange(0, 4096)])
         rn = rr(rng)
-        rd = rd_flag(rng, rn) if S == 1 else rng.randrange(30)
+        rd = (31 if rng.random() < 0.15 else rr(rng)) if S == 1 \
+            else rr(rng)
         return ('w', addsub_imm(sf, op, S, sh, imm12, rn, rd))
     if r < 0.22:
         sf = rng.randrange(2)
         op = rng.randrange(2)
-        # W-form SUB with S=1 excluded: emitFlags computes borrow as
-        # GeU(a, b) on the UNWRAPPED shifted operand — once the shift
-        # pushes b past 2^32 the carry is always 0 (verified:
-        # subs w4,w21,w17,lsl#24 -> C differs). W-form ADD is fine
-        # (carry detected via LtU(wrapped_res, a)); X-form is fine.
-        S = (rng.randrange(2) if sf or op == 0 else 0)
+        # W-form SUB with S=1 works now: emitFlags normalizes operands
+        # to the w-bit container before GeU/LtU compares.
+        S = rng.randrange(2)
         rm, rn = rr(rng), rr(rng)
-        rd = rd_flag(rng, rn, rm) if S else rr(rng)
+        rd = (31 if rng.random() < 0.15 else rr(rng)) if S else rr(rng)
         return ('w', addsub_shift(sf, op, S,
                                   rng.choice([0, 0, 1, 2]),
                                   rng.randrange(0, 64 if sf else 32),
                                   rm, rn, rd))
     if r < 0.27:
-        # Same W+S gap for the extended operand (sxt*/uxt*<<n can
-        # exceed 32 bits); W ADD and all X-forms unaffected.
+        # Same for the extended operand; rn/rd field 31 stays excluded
+        # for S==0 (SP), rd==31 is ZR/cmp when S==1.
         sf = rng.randrange(2)
         op = rng.randrange(2)
-        S = (rng.randrange(2) if sf or op == 0 else 0)
+        S = rng.randrange(2)
         rm, rn = rr(rng), rng.randrange(30)
-        rd = rd_flag(rng, rn, rm) if S else rng.randrange(30)
+        rd = (31 if rng.random() < 0.15 else rr(rng)) if S \
+            else rng.randrange(30)
         return ('w', addsub_ext(sf, op, S, rm,
                                 rng.randrange(8), rng.randrange(5),
                                 rn, rd))
@@ -595,8 +536,8 @@ def gen_insn(rng):
         sf = rng.randrange(2)
         opc = rng.randrange(4)
         rm, rn = rr(rng), rr(rng)
-        # ands/bics (opc==3) set flags -> rd must not alias rn/rm.
-        rd = rd_flag(rng, rn, rm) if opc == 3 else rr(rng)
+        rd = (31 if rng.random() < 0.15 else rr(rng)) if opc == 3 \
+            else rr(rng)
         return ('w', logical_shift(sf, opc, rng.randrange(2),
                                    rng.choice([0, 0, 1, 2]),
                                    rng.randrange(0, 64 if sf else 32),
@@ -605,8 +546,8 @@ def gen_insn(rng):
         sf = rng.randrange(2)
         opc = rng.randrange(4)
         rn = rr(rng)
-        # ands (opc==3) sets flags -> rd must not alias rn.
-        rd = rd_flag(rng, rn) if opc == 3 else rr(rng)
+        rd = (31 if rng.random() < 0.15 else rr(rng)) if opc == 3 \
+            else rr(rng)
         N, immr, imms = rng.choice(_LOGIMMS[sf])
         return ('w', logical_imm(sf, opc, N, immr, imms, rn, rd))
     if r < 0.43:
@@ -635,6 +576,12 @@ def gen_insn(rng):
         # operands (cls w(0)=31, cls x(0)=63) vs the lifter's correct w.
         opc = rng.choice([0, 1, 4] + ([2] if sf == 0 else [3]))
         return ('w', dp1src(sf, opc, rr(rng), rr(rng)))
+    if r < 0.63:
+        # extr — the lifter now uses {Rn:Rm} concat order (Rn high half),
+        # verified vs Unicorn.
+        sf = rng.randrange(2)
+        return ('w', extr(sf, rng.randrange(64 if sf else 32),
+                          rr(rng), rr(rng), rr(rng)))
     if r < 0.65:
         if rng.random() < 0.75:
             return ('w', muldiv(rng.randrange(2), rng.randrange(2),
@@ -643,13 +590,15 @@ def gen_insn(rng):
         return ('w', mulwide(rng.randrange(2), rng.randrange(2),
                              rng.choice([31, rng.randrange(31)]),
                              rr(rng), rr(rng), rr(rng)))
-    if r < 0.68:
-        # S=1 (adcs/sbcs) excluded: emitFlags ignores carry-in for the V
-        # flag ("approx" in the lifter), so overflow is wrong whenever
-        # the carry chain matters (verified: adcs w16 -> V differs).
-        return ('w', addsub_carry(rng.randrange(2), rng.randrange(2), 0,
-                                  rr(rng), rr(rng), rr(rng)))
-    if r < 0.72:
+    if r < 0.70:
+        # adcs/sbcs with S=1 work now: flag stmts precede assign(rd),
+        # carry-in is snapshotted, and emitFlags' formulas were verified
+        # exact vs Unicorn (~16k cases, W and X).
+        return ('w', addsub_carry(rng.randrange(2), rng.randrange(2),
+                                  rng.randrange(2), rr(rng), rr(rng),
+                                  (31 if rng.random() < 0.15
+                                   else rr(rng))))
+    if r < 0.74:
         # X-form only: the lifter's CondSelect never applies wrap(), so
         # W-form results keep garbage in bits[63:32] (verified vs
         # Unicorn: csneg w10 produced 0xffffffff_bfffe8b4).
@@ -948,6 +897,11 @@ def main():
             print('MISSING libdc result for %s' % name)
             failures += 1
             continue
+        if uni.get('smc'):
+            # Store hit the exec window: Unicorn's cached translations
+            # are stale, so its post-store execution is unreliable.
+            # Skip rather than compare against the wrong oracle.
+            continue
         checked += 1
         diffs = compare(name, ours, uni)
         if diffs:
@@ -982,6 +936,20 @@ def run_unicorn(xregs, sp, code, step_limit, pattern):
         b'\xff' * (EXEC_SIZE - CODE_OFF - len(code))
     uc.mem_write(MEM_BASE, bytes(img[:EXEC_SIZE]))
     uc.mem_write(MEM_BASE + EXEC_SIZE, bytes(img[EXEC_SIZE:]))
+    # Self-modifying-code taint: Unicorn translates basic blocks once and
+    # does NOT invalidate them on data writes — and ctl_remove_cache
+    # cannot help when the store and the overwritten fetch are in the
+    # SAME tb (the tb runs to completion on stale translations). A store
+    # into the exec window therefore makes Unicorn's post-store execution
+    # unreliable vs libdc's fresh per-insn fetch. Flag the case so it is
+    # skipped rather than reported as a bogus divergence.
+    smc = {'hit': False}
+
+    def _wr_hook(uc_, access, address, size, value, user):
+        if MEM_BASE <= address < MEM_BASE + EXEC_SIZE:
+            smc['hit'] = True
+
+    uc.hook_add(UC_HOOK_MEM_WRITE, _wr_hook)
     for i in range(30):
         uc.reg_write(xreg(i), xregs[i])
     uc.reg_write(UC_ARM64_REG_X30, HALT_ADDR)
@@ -1016,6 +984,7 @@ def run_unicorn(xregs, sp, code, step_limit, pattern):
         'pc': uc.reg_read(UC_ARM64_REG_PC) & MASK64,
         'regs': x + [uc.reg_read(UC_ARM64_REG_SP) & MASK64, flags],
         'memhash': fnv1a(mem),
+        'smc': smc['hit'],
     }
 
 

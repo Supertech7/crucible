@@ -2942,6 +2942,223 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
         }
     }
 
+    // ---- lifter regression tests (verified against Unicorn) --------------
+    // Each block pins one bug found by tests/arm64_exec_difftest.py.
+
+    const auto liftAsm = [&](const char* text) -> LiftedInsn {
+        const uint32_t w = asmWord(be, text);
+        return be.liftDecoded(decWord(be, w));
+    };
+    const auto isFlagDst = [](uint32_t d) {
+        return d >= 0x600 && d <= 0x603;   // kFlagN..kFlagV
+    };
+
+    {
+        // ret xN (N != lr): an indirect branch carrying the real target,
+        // not TermKind::Return (which always targets x30).
+        LiftedInsn l = liftAsm("ret x8");
+        CHECK(l.term.kind == TermKind::IndirectJump);
+        CHECK(l.term.targetExpr &&
+              l.term.targetExpr->kind == dc::Expr::Kind::Reg);
+        CHECK(l.term.targetExpr->reg == 9);   // x8 -> id 9
+    }
+    {
+        // ret / ret x30 still lift to Return.
+        CHECK(liftAsm("ret").term.kind == TermKind::Return);
+        CHECK(liftAsm("ret x30").term.kind == TermKind::Return);
+    }
+    {
+        // Post-index ldr accesses the OLD base: the load address is the
+        // bare base register; imm feeds only the writeback.
+        LiftedInsn l = liftAsm("ldr x0, [x1], #8");
+        CHECK(l.stmts.size() == 2);
+        if (l.stmts.size() == 2) {
+            CHECK(l.stmts[0].kind == StmtKind::Assign);
+            CHECK(l.stmts[0].dst == 1);   // x0
+            CHECK(l.stmts[0].value &&
+                  l.stmts[0].value->kind == dc::Expr::Kind::Load);
+            if (l.stmts[0].value)
+                CHECK(l.stmts[0].value->lhs &&
+                      l.stmts[0].value->lhs->kind == dc::Expr::Kind::Reg &&
+                      l.stmts[0].value->lhs->reg == 2);   // x1, no +8
+            CHECK(l.stmts[1].kind == StmtKind::Assign);
+            CHECK(l.stmts[1].dst == 2);   // writeback x1
+        }
+    }
+    {
+        // Pre-index ldr: access runs BEFORE the writeback assign so a
+        // fault leaves the base unchanged (hw rollback).
+        LiftedInsn l = liftAsm("ldr x0, [x1, #8]!");
+        CHECK(l.stmts.size() == 2);
+        if (l.stmts.size() == 2) {
+            CHECK(l.stmts[0].kind == StmtKind::Assign && l.stmts[0].dst == 1);
+            CHECK(l.stmts[0].value &&
+                  l.stmts[0].value->kind == dc::Expr::Kind::Load);
+            CHECK(l.stmts[1].kind == StmtKind::Assign && l.stmts[1].dst == 2);
+        }
+    }
+    {
+        // Post-index load with rt==rn: the base is snapshotted into a
+        // scratch reg first; writeback = old_base + imm.
+        LiftedInsn l = liftAsm("ldr x3, [x3], #8");
+        CHECK(l.stmts.size() == 3);
+        if (l.stmts.size() == 3) {
+            CHECK(l.stmts[0].kind == StmtKind::Assign &&
+                  l.stmts[0].dst == 0x1000);          // kArmTmp
+            // The load still addresses the OLD base via Reg(4); the
+            // snapshot only feeds the writeback (stmt[2]).
+            CHECK(l.stmts[1].kind == StmtKind::Assign &&
+                  l.stmts[1].dst == 4 &&              // x3
+                  l.stmts[1].value &&
+                  l.stmts[1].value->kind == dc::Expr::Kind::Load &&
+                  l.stmts[1].value->lhs &&
+                  l.stmts[1].value->lhs->kind == dc::Expr::Kind::Reg &&
+                  l.stmts[1].value->lhs->reg == 4);
+            CHECK(l.stmts[2].kind == StmtKind::Assign &&
+                  l.stmts[2].dst == 4 &&
+                  l.stmts[2].value &&
+                  l.stmts[2].value->kind == dc::Expr::Kind::Bin &&
+                  l.stmts[2].value->binOp == dc::BinOp::Add &&
+                  l.stmts[2].value->lhs &&
+                  l.stmts[2].value->lhs->kind == dc::Expr::Kind::Reg &&
+                  l.stmts[2].value->lhs->reg == 0x1000);
+        }
+    }
+    {
+        // ldr xzr still executes the access: staged into kArmTmp2
+        // (0x1001) instead of dropping the stmt.
+        LiftedInsn l = liftAsm("ldr xzr, [x1]");
+        CHECK(l.stmts.size() == 1);
+        if (!l.stmts.empty())
+            CHECK(l.stmts[0].kind == StmtKind::Assign &&
+                  l.stmts[0].dst == 0x1001 &&
+                  l.stmts[0].value &&
+                  l.stmts[0].value->kind == dc::Expr::Kind::Load);
+    }
+    {
+        // ldp rt==rt2: the rt2 (second/upper-address) half is emitted
+        // FIRST so the register keeps the FIRST loaded value.
+        LiftedInsn l = liftAsm("ldp x5, x5, [x6]");
+        CHECK(l.stmts.size() == 2);
+        if (l.stmts.size() == 2) {
+            CHECK(l.stmts[0].kind == StmtKind::Assign &&
+                  l.stmts[0].dst == 6);
+            CHECK(l.stmts[1].kind == StmtKind::Assign &&
+                  l.stmts[1].dst == 6);
+            // stmts[0] loads from base+8 (the rt2 half).
+            CHECK(l.stmts[0].value &&
+                  l.stmts[0].value->kind == dc::Expr::Kind::Load &&
+                  l.stmts[0].value->lhs &&
+                  l.stmts[0].value->lhs->kind == dc::Expr::Kind::Bin);
+        }
+    }
+    {
+        // ldp with rt==rn: base snapshotted; both loads use the snapshot.
+        LiftedInsn l = liftAsm("ldp x3, x4, [x3], #16");
+        bool sawSnap = false, sawOldBaseLoad = false;
+        for (const auto& s : l.stmts) {
+            if (s.kind == StmtKind::Assign && s.dst == 0x1000) sawSnap = true;
+            if (s.value && s.value->kind == dc::Expr::Kind::Load &&
+                dc::exprReadsReg(s.value->lhs, 0x1000))
+                sawOldBaseLoad = true;
+        }
+        CHECK(sawSnap && sawOldBaseLoad);
+    }
+    {
+        // bfm is a dst-preserving rotate-insert: the result expr reads
+        // BOTH the destination (old value) and the source register.
+        LiftedInsn l = liftAsm("bfm w0, w1, #4, #5");
+        CHECK(l.stmts.size() == 1);
+        if (!l.stmts.empty()) {
+            CHECK(l.stmts[0].dst == 1);
+            // W-form result is wrapped: ZeroExt(Extract(or,0,32)).
+            const dc::ExprPtr& v = l.stmts[0].value;
+            const dc::ExprPtr orE =
+                (v && v->kind == dc::Expr::Kind::ZeroExt && v->lhs &&
+                 v->lhs->kind == dc::Expr::Kind::Extract)
+                    ? v->lhs->lhs : v;
+            CHECK(orE && orE->kind == dc::Expr::Kind::Bin &&
+                  orE->binOp == dc::BinOp::Or);
+            CHECK(dc::exprReadsReg(orE, 1));  // x0 (dst, preserved bits)
+            CHECK(dc::exprReadsReg(orE, 2));  // w1 (src)
+        }
+    }
+    {
+        // extr w0, w1, w2, #3: concat is {Rn:Rm} with Rn the HIGH half —
+        // result = rm>>3 | rn<<(32-3), zero-extended for the W form.
+        LiftedInsn l = liftAsm("extr w0, w1, w2, #3");
+        CHECK(l.stmts.size() == 1);
+        if (!l.stmts.empty() && l.stmts[0].value) {
+            const dc::ExprPtr& v = l.stmts[0].value;
+            CHECK(v->kind == dc::Expr::Kind::ZeroExt);
+            // zext32 wraps the Or in an Extract: ZeroExt(Extract(or,0,32)).
+            const dc::ExprPtr orE =
+                (v->lhs && v->lhs->kind == dc::Expr::Kind::Extract)
+                    ? v->lhs->lhs : dc::ExprPtr{};
+            CHECK(orE && orE->kind == dc::Expr::Kind::Bin &&
+                  orE->binOp == dc::BinOp::Or);
+            if (orE && orE->kind == dc::Expr::Kind::Bin) {
+                const dc::ExprPtr& lo = orE->lhs;   // rm >> lsb
+                const dc::ExprPtr& hi = orE->rhs;   // rn << (w-lsb)
+                CHECK(lo && lo->kind == dc::Expr::Kind::Bin &&
+                      lo->binOp == dc::BinOp::Shr);
+                CHECK(hi && hi->kind == dc::Expr::Kind::Bin &&
+                      hi->binOp == dc::BinOp::Shl);
+                if (lo && lo->rhs)
+                    CHECK(lo->rhs->kind == dc::Expr::Kind::Imm &&
+                          lo->rhs->imm == 3);
+                if (hi && hi->rhs)
+                    CHECK(hi->rhs->kind == dc::Expr::Kind::Imm &&
+                          hi->rhs->imm == 29);
+                // rm=w2 (id 3) feeds the shift-right; rn=w1 (id 2) the
+                // shift-left — the operand order the old lifter swapped.
+                CHECK(dc::exprReadsReg(lo, 3));
+                CHECK(!dc::exprReadsReg(lo, 2));
+                CHECK(dc::exprReadsReg(hi, 2));
+                CHECK(!dc::exprReadsReg(hi, 3));
+            } else {
+                CHECK(false);
+            }
+        }
+    }
+    {
+        // Flag stmts precede the result assign so flag exprs see the
+        // PRE-instruction operand values even when rd aliases rn/rm.
+        LiftedInsn l = liftAsm("subs w3, w1, w2, lsl #24");
+        int lastFlag = -1, firstDst = -1;
+        for (size_t i = 0; i < l.stmts.size(); ++i) {
+            if (isFlagDst(l.stmts[i].dst)) lastFlag = static_cast<int>(i);
+            if (l.stmts[i].dst == 4 && firstDst < 0)   // w3 -> id 4
+                firstDst = static_cast<int>(i);
+        }
+        CHECK(lastFlag >= 0 && firstDst > lastFlag);
+    }
+    {
+        // adcs with S=1: the carry-in is snapshotted into kArmTmp before
+        // the flag assigns overwrite kFlagC.
+        LiftedInsn l = liftAsm("adcs x0, x1, x2");
+        bool sawCin = false;
+        for (const auto& s : l.stmts) {
+            if (s.kind == StmtKind::Assign && s.dst == 0x1000 &&
+                s.value && s.value->kind == dc::Expr::Kind::Reg &&
+                s.value->reg == 0x602)   // kFlagC
+                sawCin = true;
+        }
+        CHECK(sawCin);
+    }
+    {
+        // ccmp: the condition is evaluated into kArmTmp BEFORE the flag
+        // assigns so it sees the OLD flags.
+        LiftedInsn l = liftAsm("ccmp x0, x1, #4, eq");
+        bool sawCondSnap = false;
+        for (const auto& s : l.stmts) {
+            if (s.kind == StmtKind::Assign && s.dst == 0x1000 &&
+                s.value && s.value->kind == dc::Expr::Kind::Reg)
+                sawCondSnap = true;
+        }
+        CHECK(sawCondSnap);
+    }
+
     // ---- backendFor() self-registration --------------------------------------
     CHECK(dc::backendFor(dc::ArchId::AARCH64) == &be);
 

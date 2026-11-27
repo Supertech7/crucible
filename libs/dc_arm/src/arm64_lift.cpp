@@ -1080,6 +1080,13 @@ void liftVec(const Insn& in, LiftedInsn& out) {
 
 }  // namespace
 
+// Scratch pseudo-registers in the CSE-temp range (0x1000+, same range
+// rv64_lift.cpp uses for kCsrTmp). Staged within a single lifted insn
+// so later stmts can read a value captured before an earlier assign
+// clobbered the architectural register.
+constexpr uint32_t kArmTmp = 0x1000;    // base-address snapshot
+constexpr uint32_t kArmTmp2 = 0x1001;   // discarded load destination
+
 LiftedInsn liftInsn(const Insn& in) {
     LiftedInsn out;
 
@@ -1175,12 +1182,21 @@ LiftedInsn liftInsn(const Insn& in) {
         out.stmts.push_back(Stmt::makeAssign(
             kFlagZ, Expr::makeBin(BinOp::Eq, res, zero())));
 
+        // Operands in w-bit container form. W-form shifted/extended
+        // paths can hand us 64-bit exprs (sext32 for asr/sxtw); flag
+        // compares must see the architected w-bit values or GeU/LtU
+        // see the sign-extension garbage (verified vs Unicorn:
+        // subs w4,w21,w17,lsl#24 carry was always 0).
+        const ExprPtr aw = in.is64 ? a : zext32(a);
+        const ExprPtr bw = in.is64 ? b : zext32(b);
         ExprPtr C, V;
-        const ExprPtr sa = Expr::makeExtract(a, sb, 1);
-        const ExprPtr sb_ = Expr::makeExtract(b, sb, 1);
+        const ExprPtr sa = Expr::makeExtract(aw, sb, 1);
+        const ExprPtr sb_ = Expr::makeExtract(bw, sb, 1);
         const ExprPtr sr = Expr::makeExtract(res, sb, 1);
         if (!isSub) {
-            // V = (sa == sb) && (sr != sa)
+            // V = (sa == sb) && (sr != sa). Carry-in does NOT enter the
+            // sign comparison — verified vs Unicorn over ~16k adcs/sbcs
+            // cases (W and X, edge patterns included): 0 mismatches.
             V = Expr::makeBin(BinOp::And,
                 Expr::makeBin(BinOp::Eq, sa, sb_),
                 Expr::makeBin(BinOp::Ne, sr, sa));
@@ -1189,14 +1205,14 @@ LiftedInsn liftInsn(const Insn& in) {
                 // resNoC is the WRAPPED a+b; res is the wrapped total.
                 const ExprPtr ab = resNoC ? resNoC : res;
                 C = Expr::makeBin(BinOp::Or,
-                    Expr::makeBin(BinOp::LtU, ab, a),
+                    Expr::makeBin(BinOp::LtU, ab, aw),
                     Expr::makeBin(BinOp::LtU, res, ab));
             } else {
                 // Plain add: carry-out iff res <u a.
-                C = Expr::makeBin(BinOp::LtU, res, a);
+                C = Expr::makeBin(BinOp::LtU, res, aw);
             }
         } else {
-            // V = (sa != sb) && (sr != sa)  (carry-in ignored — approx)
+            // V = (sa != sb) && (sr != sa)  (carry-in ignored — verified)
             V = Expr::makeBin(BinOp::And,
                 Expr::makeBin(BinOp::Ne, sa, sb_),
                 Expr::makeBin(BinOp::Ne, sr, sa));
@@ -1204,17 +1220,17 @@ LiftedInsn liftInsn(const Insn& in) {
                 // a - b - (1-cin): borrow = (a<b) | (a>=b && (a-b) <u (1-cin)).
                 const ExprPtr notCin = Expr::makeBin(
                     BinOp::Sub, one(), *carryIn);
-                const ExprPtr b1 = Expr::makeBin(BinOp::LtU, a, b);
-                const ExprPtr diffRaw = Expr::makeBin(BinOp::Sub, a, b);
+                const ExprPtr b1 = Expr::makeBin(BinOp::LtU, aw, bw);
+                const ExprPtr diffRaw = Expr::makeBin(BinOp::Sub, aw, bw);
                 const ExprPtr diff = in.is64 ? diffRaw : zext32(diffRaw);
                 const ExprPtr b2 = Expr::makeBin(BinOp::And,
-                    Expr::makeBin(BinOp::GeU, a, b),
+                    Expr::makeBin(BinOp::GeU, aw, bw),
                     Expr::makeBin(BinOp::LtU, diff, notCin));
                 const ExprPtr borrow = Expr::makeBin(BinOp::Or, b1, b2);
                 C = Expr::makeBin(BinOp::Xor, borrow, one());
             } else {
                 // Plain sub: carry = NOT borrow = a >=u b.
-                C = Expr::makeBin(BinOp::GeU, a, b);
+                C = Expr::makeBin(BinOp::GeU, aw, bw);
             }
         }
         out.stmts.push_back(Stmt::makeAssign(kFlagC, std::move(C)));
@@ -1272,13 +1288,16 @@ LiftedInsn liftInsn(const Insn& in) {
             case AddrMode::UImm:
             case AddrMode::Unscaled:
             case AddrMode::Unpriv:
-            case AddrMode::PostIndex:
             case AddrMode::PreIndex: {
                 ExprPtr a = base(m.rn);
                 if (m.imm != 0)
                     a = Expr::makeBin(BinOp::Add, std::move(a), imm(m.imm));
                 return a;
             }
+            case AddrMode::PostIndex:
+                // Post-index accesses the OLD base; imm only feeds the
+                // writeback emitted after the access.
+                return base(m.rn);
         }
         return imm(0);
     };
@@ -1305,9 +1324,12 @@ LiftedInsn liftInsn(const Insn& in) {
             ExprPtr res = in.isSub ? Expr::makeBin(BinOp::Sub, a, b)
                                    : Expr::makeBin(BinOp::Add, a, b);
             const ExprPtr wres = wrap(std::move(res));
-            assign(in.rd, wres);
+            // Flags BEFORE the rd assign: flag exprs re-read the operand
+            // registers, so rd aliasing rn/rm must not corrupt them
+            // (verified vs Unicorn: subs x12,x7,x12,lsl#35 -> N flag).
             if (in.setFlags)
                 emitFlags(in.isSub, a, b, wres, nullptr, ExprPtr{});
+            assign(in.rd, wres);
             break;
         }
         case Op::LogicalImm: {
@@ -1322,8 +1344,8 @@ LiftedInsn liftInsn(const Insn& in) {
             }
             ExprPtr res = Expr::makeBin(bop, a, b);
             const ExprPtr wres = wrap(std::move(res));
-            assign(in.rd, wres);
             if (in.opc == 3) emitLogicalFlags(wres);
+            assign(in.rd, wres);
             break;
         }
         case Op::MoveWide: {
@@ -1355,61 +1377,86 @@ LiftedInsn liftInsn(const Insn& in) {
             const int64_t immr = in.imm, imms = in.imm2;
             const ExprPtr src = opnd(in.rn);
             ExprPtr res;
-            bool opaque = false;
-            if (immr <= imms) {
-                const int64_t fwidth = imms - immr + 1;
-                ExprPtr field = Expr::makeExtract(src, static_cast<int>(immr),
-                                                  static_cast<int>(fwidth));
-                switch (in.opc) {
-                    case 0:  // sbfm: sign-extend field
-                        res = Expr::makeSignExt(std::move(field), in.is64 ? 64 : 32);
-                        break;
-                    case 2:  // ubfm: zero-extend field
-                        res = std::move(field);
-                        break;
-                    default: {  // bfm: insert src[0:fwidth) at immr
-                        const uint64_t fmask = fwidth >= 64
-                            ? ~uint64_t{0}
-                            : (((uint64_t{1} << fwidth) - 1) << immr);
-                        const uint64_t kmask = ~fmask;
-                        ExprPtr keep = Expr::makeBin(BinOp::And, dreg(in.rd),
-                                                     imm(static_cast<int64_t>(kmask)));
-                        ExprPtr ins = Expr::makeBin(BinOp::Shl,
-                            Expr::makeZeroExt(Expr::makeExtract(src, 0,
-                                static_cast<int>(fwidth)), 64), imm(immr));
-                        res = Expr::makeBin(BinOp::Or, std::move(keep), std::move(ins));
-                        break;
-                    }
+            if (in.opc == 1) {
+                // BFM: dst-preserving rotate-insert (verified vs Unicorn).
+                //   ror = ROR_w(src, immr)
+                //   imms >= immr: dst<imms-immr:0>            = ror<imms-immr:0>
+                //   imms <  immr: dst<w-immr+imms:w-immr>     = ror<w-immr+imms:w-immr>
+                ExprPtr ror;
+                if (immr == 0) {
+                    ror = src;
+                } else if (in.is64) {
+                    ror = Expr::makeBin(BinOp::Or,
+                        Expr::makeBin(BinOp::Shr, src, imm(immr)),
+                        Expr::makeBin(BinOp::Shl, src, imm(64 - immr)));
+                } else {
+                    ror = zext32(Expr::makeBin(BinOp::Or,
+                        Expr::makeBin(BinOp::Shr, src, imm(immr)),
+                        Expr::makeBin(BinOp::Shl, src, imm(32 - immr))));
                 }
-                (void)width;
+                uint64_t dmask;
+                if (imms >= immr) {
+                    const uint64_t fw =
+                        static_cast<uint64_t>(imms - immr + 1);
+                    dmask = fw >= 64 ? ~uint64_t{0}
+                                     : ((uint64_t{1} << fw) - 1);
+                } else {
+                    const uint64_t fw = static_cast<uint64_t>(imms + 1);
+                    const uint64_t fm = fw >= 64 ? ~uint64_t{0}
+                                                 : ((uint64_t{1} << fw) - 1);
+                    dmask = fm << (width - immr);
+                }
+                res = Expr::makeBin(BinOp::Or,
+                    Expr::makeBin(BinOp::And, opnd(in.rd),
+                                  imm(static_cast<int64_t>(~dmask))),
+                    Expr::makeBin(BinOp::And, std::move(ror),
+                                  imm(static_cast<int64_t>(dmask))));
             } else {
-                // immr > imms: wrapped bitfield forms — not modeled.
-                opaque = true;
+                // SBFM/UBFM: extract a field and sign/zero extend it.
+                //   imms >= immr: field = src<imms:immr> -> result bits[0+)
+                //   imms <  immr: field = src<imms:0>  -> << (w-immr)
+                //     (rotate/LSL aliases; verified vs Unicorn)
+                ExprPtr field;
+                ExprPtr sh;
+                if (imms >= immr) {
+                    field = Expr::makeExtract(
+                        src, static_cast<int>(immr),
+                        static_cast<int>(imms - immr + 1));
+                } else {
+                    field = Expr::makeExtract(src, 0,
+                                              static_cast<int>(imms + 1));
+                    sh = imm(width - immr);
+                }
+                if (in.opc == 0)   // sbfm: sign-extend the field
+                    field = Expr::makeSignExt(std::move(field),
+                                              in.is64 ? 64 : 32);
+                res = sh ? Expr::makeBin(BinOp::Shl, std::move(field),
+                                         std::move(sh))
+                         : std::move(field);
             }
-            if (opaque) {
-                assign(in.rd, Expr::makeOpaque());
-            } else {
-                assign(in.rd, wrap(std::move(res)));
-            }
+            assign(in.rd, wrap(std::move(res)));
             break;
         }
         case Op::Extract: {
-            // extr rd, rn, rm, #lsb — concat(rm:rn) >> lsb, low w bits.
+            // extr rd, rn, rm, #lsb — the concat is {Rn:Rm} with Rn the
+            // HIGH half (verified vs Unicorn: extr w3,w20,w10,#0x11
+            // produced rm>>lsb | rn<<(w-lsb)); result = low w bits of
+            // concat >> lsb = rm>>lsb | rn<<(w-lsb).
             const int64_t lsb = in.imm;
             const uint32_t ww = in.is64 ? 64u : 32u;
             ExprPtr res;
             if (lsb == 0) {
-                res = opnd(in.rn);
+                res = opnd(in.rm);
             } else {
-                const ExprPtr a = opnd(in.rn), b = opnd(in.rm);
+                const ExprPtr lo = opnd(in.rm), hi = opnd(in.rn);
                 if (in.is64) {
                     res = Expr::makeBin(BinOp::Or,
-                        Expr::makeBin(BinOp::Shr, a, imm(lsb)),
-                        Expr::makeBin(BinOp::Shl, b, imm(ww - lsb)));
+                        Expr::makeBin(BinOp::Shr, lo, imm(lsb)),
+                        Expr::makeBin(BinOp::Shl, hi, imm(ww - lsb)));
                 } else {
                     res = zext32(Expr::makeBin(BinOp::Or,
-                        Expr::makeBin(BinOp::Shr, a, imm(lsb)),
-                        Expr::makeBin(BinOp::Shl, b, imm(ww - lsb))));
+                        Expr::makeBin(BinOp::Shr, lo, imm(lsb)),
+                        Expr::makeBin(BinOp::Shl, hi, imm(ww - lsb))));
                 }
             }
             assign(in.rd, res);
@@ -1473,7 +1520,16 @@ LiftedInsn liftInsn(const Insn& in) {
             }
             break;
         case Op::Ret:
-            out.term.kind = TermKind::Return;
+            if (in.rn == 30 || in.rn == 31) {
+                // ret / ret x30: field 31 encodes x30 (lr) for RET.
+                out.term.kind = TermKind::Return;
+            } else {
+                // ret xN (N != lr): an indirect branch — TermKind::Return
+                // always targets x30 in the interpreter, so carry the
+                // actual target register like br does.
+                out.term.kind = TermKind::IndirectJump;
+                out.term.targetExpr = breg(in.rn);
+            }
             break;
 
         // Exception/system: opaque side-effect markers.
@@ -1503,14 +1559,18 @@ LiftedInsn liftInsn(const Insn& in) {
             const bool prfm = (in.opc == 3 && in.size == 3);
             const uint32_t width = accessWidth(in.size);
             const AddrMode mode = static_cast<AddrMode>(in.mode);
-            const bool wbPre = (mode == AddrMode::PreIndex);
-            const bool wbPost = (mode == AddrMode::PostIndex);
-            // Pre-index: base += imm before the access.
-            if (wbPre && in.imm != 0) {
+            const bool wb = (mode == AddrMode::PreIndex ||
+                             mode == AddrMode::PostIndex);
+            // Writeback (pre AND post) runs AFTER the access: on a fault
+            // the base stays unchanged, matching hardware rollback.
+            // When a GPR load's destination aliases the base register
+            // (rt==rn) the loaded value would corrupt the writeback —
+            // snapshot the old base first (writeback still wins, matching
+            // Unicorn: ldr x3,[x3],#8 -> x3 = old_base + 8).
+            const bool needSnap = wb && in.isLoad && in.rd == in.rn;
+            if (needSnap)
                 out.stmts.push_back(Stmt::makeAssign(
-                    in.rn == 31 ? 33u : in.rn + 1u,
-                    Expr::makeBin(BinOp::Add, base(in.rn), imm(in.imm))));
-            }
+                    kArmTmp, base(in.rn)));
             const ExprPtr addrE = memAddr(in);
             if (in.isFp) {
                 // Scalar FP ldr/str s/d: fpSize marks the FP-typed access;
@@ -1526,41 +1586,53 @@ LiftedInsn liftInsn(const Insn& in) {
                 }
             } else if (!prfm) {
                 if (in.isLoad) {
-                    // prfm handled above; loads:
                     ExprPtr v = Expr::makeLoad(addrE, width, in.signExt, 0);
                     // W-dest loads (incl. sign-ext-W) zero-extend low32.
                     if (!in.is64) v = zext32(std::move(v));
-                    assign(in.rd, std::move(v));
+                    // rd==31 (xzr): the load still executes — it can
+                    // fault — so stage it into a scratch register
+                    // instead of dropping the whole stmt.
+                    out.stmts.push_back(Stmt::makeAssign(
+                        in.rd == 31 ? kArmTmp2 : in.rd + 1,
+                        std::move(v)));
                 } else {
                     out.stmts.push_back(Stmt::makeStore(
                         addrE, dreg(in.rd), width, 0));
                 }
             }
-            // Post-index: base += imm after the access.
-            if (wbPost && in.imm != 0) {
+            // Writeback: base = old_base + imm (post-index) or the same
+            // value pre-index already used for the access.
+            if (wb && in.imm != 0) {
+                ExprPtr nb = needSnap ? Expr::makeReg(kArmTmp)
+                                      : base(in.rn);
                 out.stmts.push_back(Stmt::makeAssign(
                     in.rn == 31 ? 33u : in.rn + 1u,
-                    Expr::makeBin(BinOp::Add, base(in.rn), imm(in.imm))));
+                    Expr::makeBin(BinOp::Add, std::move(nb), imm(in.imm))));
             }
             break;
         }
         case Op::LoadStorePair: {
             const PairMode pm = static_cast<PairMode>(in.mode);
             const uint32_t width = accessWidth(in.size);   // per-register
-            const bool wbPre = (pm == PairMode::PreIndex);
-            const bool wbPost = (pm == PairMode::PostIndex);
-            // Pair byte offset is already scaled in imm (imm7 * access).
-            if (wbPre && in.imm != 0) {
-                out.stmts.push_back(Stmt::makeAssign(
-                    in.rn == 31 ? 33u : in.rn + 1u,
-                    Expr::makeBin(BinOp::Add, base(in.rn), imm(in.imm))));
-            }
-            // Effective address: base + imm (Offset/NoAlloc) or base
-            // (PostIndex uses old base).
-            ExprPtr addrE = base(in.rn);
+            const bool wb = (pm == PairMode::PreIndex ||
+                             pm == PairMode::PostIndex);
+            // GPR pair loads can clobber the base register (rt or rt2
+            // == rn): the SECOND half's address and any writeback must
+            // still use the OLD base — snapshot it first (verified vs
+            // Unicorn: ldnp x18,x11,[x18,#-0x158] faulted on a wild
+            // second address before this fix).
+            const bool needSnap = in.isLoad && !in.isFp &&
+                (in.rd == in.rn || in.rt2 == in.rn);
+            ExprPtr addrE = needSnap ? Expr::makeReg(kArmTmp)
+                                     : base(in.rn);
+            if (needSnap)
+                out.stmts.push_back(Stmt::makeAssign(kArmTmp, base(in.rn)));
+            // Effective address: base + imm (Offset/NoAlloc/PreIndex —
+            // writeback runs after the access so rn is still old here);
+            // PostIndex accesses the OLD base (imm feeds writeback only).
             if (pm != PairMode::PostIndex && in.imm != 0)
-                addrE = Expr::makeBin(BinOp::Add, std::move(addrE), imm(in.imm));
-            const uint32_t rt2id = in.rt2 == 31 ? 0u : in.rt2 + 1u;
+                addrE = Expr::makeBin(BinOp::Add, std::move(addrE),
+                                      imm(in.imm));
             if (in.isFp) {
                 // FP pair: regs are v0..v31 (0x4000+n); field 31 = v31.
                 const uint32_t v1 = 0x4000u + in.rd;
@@ -1570,8 +1642,10 @@ LiftedInsn liftInsn(const Insn& in) {
                     ExprPtr b = Expr::makeLoad(
                         Expr::makeBin(BinOp::Add, addrE, imm(width)),
                         width, false, width);
-                    out.stmts.push_back(Stmt::makeAssign(v1, std::move(a)));
+                    // Emit the second half FIRST so a rt==rt2 pair keeps
+                    // the FIRST (lower-address) value, matching hw.
                     out.stmts.push_back(Stmt::makeAssign(v2, std::move(b)));
+                    out.stmts.push_back(Stmt::makeAssign(v1, std::move(a)));
                 } else {
                     out.stmts.push_back(Stmt::makeStore(
                         addrE, Expr::makeReg(v1), width, width));
@@ -1584,9 +1658,15 @@ LiftedInsn liftInsn(const Insn& in) {
                 ExprPtr a2 = Expr::makeBin(BinOp::Add, addrE, imm(width));
                 ExprPtr v2 = Expr::makeLoad(std::move(a2), width, in.signExt, 0);
                 if (!in.is64) { v1 = zext32(std::move(v1)); v2 = zext32(std::move(v2)); }
-                assign(in.rd, std::move(v1));
-                if (in.rt2 != 31)
-                    out.stmts.push_back(Stmt::makeAssign(rt2id, std::move(v2)));
+                // rt/rt2 == 31 (xzr): the load still executes (it can
+                // fault) — stage it into a scratch register.
+                const uint32_t d1 = in.rd == 31 ? kArmTmp2 : in.rd + 1;
+                const uint32_t d2 = in.rt2 == 31 ? kArmTmp2 : in.rt2 + 1;
+                // Emit the rt2 half FIRST: when rt==rt2 the register keeps
+                // the FIRST (lower-address) loaded value, matching hw
+                // (verified vs Unicorn: ldp x5,x5 -> x5 = [base]).
+                out.stmts.push_back(Stmt::makeAssign(d2, std::move(v2)));
+                out.stmts.push_back(Stmt::makeAssign(d1, std::move(v1)));
             } else {
                 out.stmts.push_back(Stmt::makeStore(addrE, dreg(in.rd), width, 0));
                 ExprPtr a2 = Expr::makeBin(BinOp::Add, addrE, imm(width));
@@ -1594,10 +1674,13 @@ LiftedInsn liftInsn(const Insn& in) {
                     std::move(a2), in.rt2 == 31 ? imm(0) : Expr::makeReg(in.rt2 + 1),
                     width, 0));
             }
-            if (wbPost && in.imm != 0) {
+            // Writeback after the access (both pre and post index).
+            if (wb && in.imm != 0) {
+                ExprPtr nb = needSnap ? Expr::makeReg(kArmTmp)
+                                      : base(in.rn);
                 out.stmts.push_back(Stmt::makeAssign(
                     in.rn == 31 ? 33u : in.rn + 1u,
-                    Expr::makeBin(BinOp::Add, base(in.rn), imm(in.imm))));
+                    Expr::makeBin(BinOp::Add, std::move(nb), imm(in.imm))));
             }
             break;
         }
@@ -1622,8 +1705,8 @@ LiftedInsn liftInsn(const Insn& in) {
             ExprPtr res = in.isSub ? Expr::makeBin(BinOp::Sub, a, b)
                                    : Expr::makeBin(BinOp::Add, a, b);
             const ExprPtr wres = wrap(std::move(res));
-            assign(in.rd, wres);
             if (in.setFlags) emitFlags(in.isSub, a, b, wres, nullptr, ExprPtr{});
+            assign(in.rd, wres);
             break;
         }
         case Op::AddSubExt: {
@@ -1634,14 +1717,20 @@ LiftedInsn liftInsn(const Insn& in) {
             ExprPtr res = in.isSub ? Expr::makeBin(BinOp::Sub, a, b)
                                    : Expr::makeBin(BinOp::Add, a, b);
             const ExprPtr wres = wrap(std::move(res));
-            assign(in.rd, wres);
             if (in.setFlags) emitFlags(in.isSub, a, b, wres, nullptr, ExprPtr{});
+            assign(in.rd, wres);
             break;
         }
         case Op::AddSubCarry: {
             // cin = C flag (0/1); adc: a+b+cin; sbc: a-b-(1-cin).
-            const ExprPtr cin = flagReg(kFlagC);
             const ExprPtr a = opnd(in.rn), b = opnd(in.rm);
+            ExprPtr cin = flagReg(kFlagC);
+            if (in.setFlags) {
+                // The flag assigns overwrite kFlagC before assign(rd)
+                // evaluates — snapshot the carry-in into a scratch reg.
+                out.stmts.push_back(Stmt::makeAssign(kArmTmp, cin));
+                cin = Expr::makeReg(kArmTmp);
+            }
             ExprPtr res;
             if (!in.isSub) {
                 res = Expr::makeBin(BinOp::Add,
@@ -1652,16 +1741,18 @@ LiftedInsn liftInsn(const Insn& in) {
                         Expr::makeBin(BinOp::Sub, a, b), notCin);
             }
             const ExprPtr wres = wrap(std::move(res));
-            assign(in.rd, wres);
             if (in.setFlags) {
                 // Pass carryIn so emitFlags uses the chain; resNoC is the
-                // plain a+/-b result for the carry/borrow split.
+                // plain a+/-b result for the carry/borrow split. Flags go
+                // BEFORE assign(rd): the cin read of kFlagC and the a/b
+                // operand reads must see pre-instruction state.
                 ExprPtr resNoC = in.isSub
                     ? Expr::makeBin(BinOp::Sub, a, b)
                     : Expr::makeBin(BinOp::Add, a, b);
                 if (!in.is64) resNoC = zext32(std::move(resNoC));
                 emitFlags(in.isSub, a, b, wres, &cin, resNoC);
             }
+            assign(in.rd, wres);
             break;
         }
         case Op::LogicalShift: {
@@ -1688,8 +1779,8 @@ LiftedInsn liftInsn(const Insn& in) {
             if (inv) b = Expr::makeUn(UnOp::BitNot, std::move(b));
             ExprPtr res = Expr::makeBin(bop, opnd(in.rn), std::move(b));
             const ExprPtr wres = wrap(std::move(res));
-            assign(in.rd, wres);
             if (opc == 3) emitLogicalFlags(wres);
+            assign(in.rd, wres);
             break;
         }
         case Op::CondSelect: {
@@ -1712,7 +1803,13 @@ LiftedInsn liftInsn(const Insn& in) {
             ExprPtr res = in.isSub ? Expr::makeBin(BinOp::Sub, a, b)
                                    : Expr::makeBin(BinOp::Add, a, b);
             const ExprPtr wres = wrap(std::move(res));
-            const ExprPtr cnd = condExpr(in.cond);
+            // The condition reads the OLD NZCV flags, but the four flag
+            // assigns below overwrite them one by one — snapshot the
+            // condition result first (verified hazard: ccmp ... ,mi
+            // would read the just-written N flag).
+            out.stmts.push_back(Stmt::makeAssign(
+                kArmTmp, condExpr(in.cond)));
+            const ExprPtr cnd = Expr::makeReg(kArmTmp);
             const int64_t nz = in.imm;   // nzcv bits[3:0]: N=3 Z=2 C=1 V=0
             const auto pick = [&](int bit, ExprPtr computed) {
                 // cnd is copied (shared_ptr) — pick runs 4 times.
