@@ -1970,6 +1970,37 @@ add_test(NAME dc_fuzz_smoke_corpus_deep
 set_tests_properties(dc_fuzz_smoke_corpus_deep PROPERTIES TIMEOUT 120)
 
 # ===========================================================================
+# RV32 execution differential test (Features/SLEIGH_DECISION.md oracle):
+# tests/rv32_exec_difftest.py generates random RV32IMC programs, runs them
+# under BOTH Unicorn Engine (UC_ARCH_RISCV/UC_MODE_RISCV32 — the external
+# semantic oracle) and the libdc interpreter via the tests/rv32_emu_run
+# helper (src/interp.cpp stepInsn over a flat memory image), then compares
+# outcome class, pc, the GPR file, and an FNV-1a memory hash. The Python
+# side exits 77 when the unicorn module or the helper binary is missing, so
+# the test skips cleanly on machines without the oracle. Self-contained EOF
+# block appended to minimize merge friction.
+# ===========================================================================
+add_executable(dc_rv32_emu_run tests/rv32_emu_run.cpp)
+target_link_libraries(dc_rv32_emu_run PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_rv32_emu_run PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_rv32_emu_run POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_rv32_emu_run>")
+endif()
+
+if(Python3_Interpreter_FOUND)
+    add_test(NAME rv32_exec_difftest
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/rv32_exec_difftest.py
+            --emu $<TARGET_FILE:dc_rv32_emu_run>
+            --cases 300 --seed 12648430)
+    set_tests_properties(rv32_exec_difftest PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 120)
+endif()
+
+# ===========================================================================
 # AArch64 execution engine (Arm64Emu): decode -> arm64::liftInsn ->
 # interpret. Lives in its own library because `dc` cannot depend on
 # dc_arm (dc_arm -> dc_arch -> dc). Links dc_arm transitively for
