@@ -18,6 +18,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -290,6 +291,58 @@ void testIrV2Nodes() {
     CHECK(Expr::makeFma(0, 4, Expr::makeReg(dc::rv::F0),
                         Expr::makeReg(dc::rv::fpRegAt(1)),
                         Expr::makeReg(dc::rv::fpRegAt(2)))->bits == 32);
+}
+
+// Expr::intern's process-wide hash-cons table must index LIVE exprs
+// without owning them. A strong-ref table retains every expression ever
+// built — unbounded growth on long fuzz runs / large binaries. Verify:
+//  (a) live exprs still hash-cons to one canonical object (pointer
+//      identity feeds sameExpr's fast path and CSE);
+//  (b) an expr whose last ExprPtr drops is actually freed — observable
+//      via a weak_ptr probe expiring (a strong-ref arena would pin it);
+//  (c) after enough distinct exprs to trigger the arena's dead-entry
+//      sweeps, live exprs remain canonical and dead ones stay reclaimed.
+void testExprInternReclaimsDead() {
+    using dc::BinOp;
+    using dc::Expr;
+
+    // (a) canonical identity while the expr is alive.
+    auto keep = Expr::makeBin(BinOp::Add, Expr::makeReg(dc::rv::A0),
+                              Expr::makeImm(0x51A7));
+    auto again = Expr::makeBin(BinOp::Add, Expr::makeReg(dc::rv::A0),
+                               Expr::makeImm(0x51A7));
+    CHECK(again.get() == keep.get());
+
+    // (b) dead exprs are reclaimed, not pinned by the arena.
+    std::weak_ptr<const Expr> probe;
+    {
+        auto dead = Expr::makeBin(BinOp::Sub, Expr::makeReg(dc::rv::A1),
+                                  Expr::makeImm(0x6D00ED));
+        probe = dead;
+    }
+    CHECK(probe.expired());
+
+    // (c) stress past the per-shard sweep threshold (~4096 buckets x 64
+    // shards), dropping every expr. Exercises sweepExprShard and the
+    // lazy expired-entry probe path.
+    for (int i = 0; i < 400000; ++i) {
+        auto tmp = Expr::makeBin(BinOp::Add, Expr::makeReg(dc::rv::A0),
+                                 Expr::makeImm(0x100000 + i));
+        (void)tmp;
+    }
+    // `keep` was interned before the sweeps; it must still be canonical.
+    auto keepAgain = Expr::makeBin(BinOp::Add, Expr::makeReg(dc::rv::A0),
+                                   Expr::makeImm(0x51A7));
+    CHECK(keepAgain.get() == keep.get());
+
+    // And an expr dropped after the sweeps is still reclaimed.
+    std::weak_ptr<const Expr> probe2;
+    {
+        auto dead2 = Expr::makeBin(BinOp::Xor, Expr::makeReg(dc::rv::A2),
+                                   Expr::makeImm(0xBEEF01));
+        probe2 = dead2;
+    }
+    CHECK(probe2.expired());
 }
 
 void testRv32Wrap() {
@@ -16055,6 +16108,7 @@ int main() {
     testInsnAddr();
     testExpressions();
     testIrV2Nodes();
+    testExprInternReclaimsDead();
     testRv32Wrap();
     testRv32DivRem();
     testMulHigh();

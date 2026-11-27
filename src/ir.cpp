@@ -611,11 +611,17 @@ int64_t fmaBits(uint32_t fmaOp, uint32_t width, int64_t a, int64_t b,
 //   across passes that only see ExprPtr, not the owning Function) and kept
 //   consistent across Function copies that share ExprPtrs. A process-wide
 //   table needs no plumbing: any structurally identical expression anywhere
-//   shares one canonical object. Cost: canonical exprs live for the process
-//   lifetime (the table holds one ref each). For the test-suite/CLI scale
-//   this is bounded by the number of distinct expressions ever built and is
-//   an accepted trade-off; a per-function arena can replace this later
-//   without changing the ExprPtr API.
+//   shares one canonical object.
+// - The table holds WEAK refs, not strong ones. A strong-ref table retains
+//   every expression ever built for the process lifetime — unbounded growth
+//   on long fuzz runs and large binaries (flagged as fuzz state-dependence
+//   debt). With weak_ptr the arena indexes only LIVE exprs: any holder of
+//   an ExprPtr keeps the entry valid, so re-interning a structurally
+//   identical expr still returns the same canonical object (pointer
+//   identity is preserved for everything observable). Once the last
+//   ExprPtr drops, the entry expires and the Expr is freed; periodic
+//   sweeps reclaim the dead slots (see intern()). Expired entries are also
+//   dropped lazily whenever their bucket is probed.
 // - Hash keys on the CHILD POINTER VALUES, not their contents. Every child
 //   reachable through the factories/intern() is itself canonical, so
 //   child.get() is a perfect O(1) fingerprint: equal children => equal
@@ -636,15 +642,47 @@ int64_t fmaBits(uint32_t fmaOp, uint32_t width, int64_t a, int64_t b,
 namespace {
 
 constexpr size_t kExprArenaShards = 64;
+// Per-shard bucket count that triggers a dead-entry sweep on the next
+// intern(). ~256k entries process-wide before the first sweep; afterwards
+// the threshold doubles past the measured live count (see sweepAt), so
+// sweep cost stays amortized O(1) even with a huge live set.
+constexpr size_t kExprArenaSweepAt = 4096;
 
 struct ExprArena {
     struct Shard {
         std::mutex mu;
-        // hash -> candidate canonical exprs (usually size 0 or 1)
-        std::unordered_map<uint64_t, std::vector<ExprPtr>> buckets;
+        // hash -> candidate canonical exprs (usually size 0 or 1).
+        // weak_ptr: the arena must index exprs, not own them — see the
+        // design notes above.
+        std::unordered_map<uint64_t, std::vector<std::weak_ptr<const Expr>>>
+            buckets;
+        // Sweep when buckets.size() reaches this; reset to ~2x the
+        // post-sweep live count so sweeps don't run on every intern when
+        // the live set legitimately exceeds the threshold.
+        size_t sweepAt = kExprArenaSweepAt;
     };
     std::array<Shard, kExprArenaShards> shards;
 };
+
+// Drop expired weak entries; erase buckets left empty. Caller holds the
+// shard mutex. Afterwards sweepAt is raised to ~2x the surviving bucket
+// count so the next sweep only fires after the map has (roughly) doubled.
+void sweepExprShard(ExprArena::Shard& shard) {
+    for (auto it = shard.buckets.begin(); it != shard.buckets.end();) {
+        auto& v = it->second;
+        v.erase(std::remove_if(v.begin(), v.end(),
+                              [](const std::weak_ptr<const Expr>& w) {
+                                  return w.expired();
+                              }),
+                v.end());
+        if (v.empty()) {
+            it = shard.buckets.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    shard.sweepAt = shard.buckets.size() * 2 + 64;
+}
 
 ExprArena& exprArena() {
     static ExprArena arena;
@@ -834,9 +872,20 @@ ExprPtr Expr::intern(Expr e) {
     const uint64_t h = exprHash(e);
     auto& shard = exprArena().shards[h & (kExprArenaShards - 1)];
     std::lock_guard<std::mutex> lock(shard.mu);
+    if (shard.buckets.size() >= shard.sweepAt) sweepExprShard(shard);
     auto& bucket = shard.buckets[h];
-    for (const ExprPtr& cand : bucket) {
+    // Probe the bucket, dropping expired weak entries in place. A live
+    // candidate that compares equal is still the canonical object — the
+    // weak lock succeeds for every expr anyone still references.
+    for (size_t i = 0; i < bucket.size();) {
+        ExprPtr cand = bucket[i].lock();
+        if (!cand) {
+            bucket[i] = bucket.back();
+            bucket.pop_back();
+            continue;
+        }
         if (exprFieldsEqual(*cand, e)) return cand;
+        ++i;
     }
     auto stored = std::make_shared<Expr>(std::move(e));
     bucket.push_back(stored);
