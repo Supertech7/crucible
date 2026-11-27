@@ -82,12 +82,26 @@
 //     (high 128) — see YMM STATE below. VEX.128 writes zero the ymm
 //     upper half (post-pass in run()); legacy SSE preserves it.
 //
+//   AVX-512/EVEX (128/256/512): the integer/FP ALU subset
+//     (vpand*/vpor*/vpxor*/vpandn*, vpadd*/vpsub* incl. saturating,
+//     vpmul*/vpmulh*, vadd*/vsub*/vmul*/vdiv*/vmin*/vmax* ps/pd),
+//     vmovdqu*/vmovdqa* moves, k-destination compares
+//     (vpcmpeq*/vpcmpgt*), imm and variable packed shifts
+//     (vpsll*/vpsrl*/vpsra* w/d/q), kmov*, embedded broadcast
+//     ({1toN}) memory operands, and {k}/{k}{z} writemasking.
+//     zmmN state = xmmN + kYmmHiBase+N + kZmmHi2Base+N +
+//     kZmmHi3Base+N (four 128-bit chunks); k0..k7 masks are
+//     kMaskBase+0..7. Writes zero every chunk above the vector
+//     length (EVEX zeroes to MAXVL=512). Only lanes 0..15 are
+//     modeled — xmm16+/ymm16+/zmm16+ stay opaque.
+//
 // Still opaque: most MMX arithmetic, fsincos/fxam/fbld/fbstp and the
 // x87 env save/restore family, most other packed shuffles/minmax/
 // extends/packs, remaining horizontal ops (XOP phadd variants),
-// gather-prefetch hints (vgatherpf*/vscatterpf*), all AVX-512/EVEX
-// forms (rejected up front via ZYDIS_ATTRIB_HAS_EVEX/MVEX — this
-// includes every scatter, which has no VEX encoding), xsave
+// gather-prefetch hints (vgatherpf*/vscatterpf*), every scatter and
+// all other EVEX forms outside the whitelist above (compress/expand
+// control masks, {sae}/{rn-*} rounding, masked stores, gathers,
+// permutes, converts, ...) plus all MVEX/KNC encodings, xsave
 // family, monitor/mwait, ...
 //
 // FLAGS MODEL (lazy EFLAGS): ALU ops assign pseudo-registers
@@ -6749,13 +6763,932 @@ struct Lifter {
     }
 
     // ------------------------------------------------------------------
+    // AVX-512 / EVEX
+    // ------------------------------------------------------------------
+    // zmmN state = four 128-bit chunks: the architectural xmm id
+    // 0x4000+N (bits [127:0]), kYmmHiBase+N (bits [255:128]),
+    // kZmmHi2Base+N (bits [383:256]) and kZmmHi3Base+N (bits [511:384])
+    // — see x64_common.hpp. k0..k7 writemask registers are 64-bit
+    // pseudos kMaskBase+0..7. Only lanes 0..15 are modeled: xmm16+,
+    // ymm16+ and zmm16+ operands stay opaque, as do sae/{rn-*}
+    // rounding, control-mask (compress/expand) forms, masked stores,
+    // gathers/scatters and every mnemonic outside the whitelist in
+    // liftEvex().
+    //
+    // Masking: {k} merge keeps the old destination element, {k}{z}
+    // zeroes it — applied per element inside evexApplyMask as
+    //   Select(kbit_i, newLane_i, oldLane_i | 0).
+    // The embedded mask operand Zydis reports as a K register (always
+    // vis index 1 for the whitelisted forms) is removed from `vis` by
+    // stripEvexMaskOperand() before dispatch. Embedded broadcast
+    // ({1toN}) memory operands are expanded by readEvex. Register
+    // writes go through writeEvex, which zeros every 128-bit chunk
+    // above the instruction vector length (EVEX zeroes to MAXVL=512,
+    // unlike VEX's 256-bit ceiling).
+
+    static bool isKOp(const ZydisDecodedOperand& op) {
+        return op.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+               kMaskId(op.reg.value) != 0;
+    }
+    static bool isZmmOp(const ZydisDecodedOperand& op) {
+        return op.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+               zmmIndex(op.reg.value) >= 0;
+    }
+
+    // Lane index (0..15) and container width (128/256/512) for an EVEX
+    // vector register operand; -1/0 when `op` is not a modeled xmm,
+    // ymm or zmm register (xmm16+/ymm16+/zmm16+ included).
+    static int evexRegLane(const ZydisDecodedOperand& op, int& contBits) {
+        contBits = 0;
+        if (op.type != ZYDIS_OPERAND_TYPE_REGISTER) return -1;
+        if (isXmmReg(op)) {
+            contBits = kSimdBits;
+            return static_cast<int>(op.reg.value - ZYDIS_REGISTER_XMM0);
+        }
+        if (isYmmReg(op)) {
+            contBits = 256;
+            return ymmIndex(op.reg.value);
+        }
+        if (isZmmOp(op)) {
+            contBits = 512;
+            return zmmIndex(op.reg.value);
+        }
+        return -1;
+    }
+
+    // Read a full xmm/ymm/zmm register as one concatenated value:
+    // xmm id + hi pseudos, Concat(hi3, Concat(hi2, Concat(hi1, xmm))).
+    ExprPtr readVecReg(int lane, int contBits) const {
+        ExprPtr v = regE(0x4000u + static_cast<uint32_t>(lane));
+        if (contBits >= 256)
+            v = Expr::makeConcat(regE(kYmmHiBase + lane), std::move(v));
+        if (contBits >= 512) {
+            v = Expr::makeConcat(regE(kZmmHi2Base + lane), std::move(v));
+            v = Expr::makeConcat(regE(kZmmHi3Base + lane), std::move(v));
+        }
+        return v;
+    }
+
+    // Replicate an eb-bit element across `total` bits.
+    static ExprPtr evexSplat(const ExprPtr& e, int eb, int total) {
+        if (total <= eb) return e;
+        const int half = total / 2;
+        ExprPtr hi = evexSplat(e, eb, half);
+        ExprPtr lo = evexSplat(e, eb, half);
+        return Expr::makeConcat(std::move(hi), std::move(lo));
+    }
+
+    // EVEX operand read at container width `vl` (128/256/512).
+    // `hasBcast` is insn.avx.broadcast.mode != INVALID: a memory
+    // operand then supplies ONE element (operandWidthBits = element
+    // size in bits) replicated across the vector.
+    ExprPtr readEvex(const ZydisDecodedOperand& op, int vl,
+                     bool hasBcast) const {
+        int cont = 0;
+        const int lane = evexRegLane(op, cont);
+        if (lane >= 0) {
+            return cont == vl ? readVecReg(lane, cont) : nullptr;
+        }
+        if (op.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+            op.mem.type == ZYDIS_MEMOP_TYPE_MEM) {
+            ExprPtr a = addrExpr(op);
+            if (!a) return nullptr;
+            if (hasBcast) {
+                const int eb = operandWidthBits(op);
+                if (eb <= 0 || eb > vl || vl % eb != 0 || eb % 8 != 0)
+                    return nullptr;
+                ExprPtr e = Expr::makeLoad(
+                    std::move(a), static_cast<uint32_t>(eb / 8), false);
+                return evexSplat(e, eb, vl);
+            }
+            if (operandWidthBits(op) != vl) return nullptr;
+            return Expr::makeLoad(std::move(a),
+                                  static_cast<uint32_t>(vl / 8), false);
+        }
+        return nullptr;
+    }
+
+    // Write a vl-bit value into an EVEX vector destination. Register
+    // writes split across the four 128-bit chunks and zero every chunk
+    // above VL; memory writes store vl bits (masked stores are rejected
+    // by the callers).
+    void writeEvex(const ZydisDecodedOperand& op, const ExprPtr& val,
+                   int vl) {
+        if (op.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+            writeMem(op, val, vl);
+            return;
+        }
+        int cont = 0;
+        const int lane = evexRegLane(op, cont);
+        if (lane < 0 || cont != vl) return;
+        assign(0x4000u + static_cast<uint32_t>(lane),
+               Expr::makeExtract(val, 0, kSimdBits));
+        if (vl >= 256) {
+            assign(kYmmHiBase + lane,
+                   Expr::makeExtract(val, kSimdBits, kSimdBits));
+        } else {
+            assign(kYmmHiBase + lane, imm(0));
+        }
+        if (vl >= 384) {  // vl == 512
+            assign(kZmmHi2Base + lane,
+                   Expr::makeExtract(val, 2 * kSimdBits, kSimdBits));
+            assign(kZmmHi3Base + lane,
+                   Expr::makeExtract(val, 3 * kSimdBits, kSimdBits));
+        } else {
+            assign(kZmmHi2Base + lane, imm(0));
+            assign(kZmmHi3Base + lane, imm(0));
+        }
+    }
+
+    // Per-element writemask application: element i of the vl-bit result
+    // `val` is kept when k-mask bit i is set, else the old destination
+    // element (merge) or zero ({z}). `maskId` is the kMaskBase pseudo.
+    ExprPtr evexApplyMask(const ZydisDecodedOperand& dst,
+                          const ExprPtr& val, int vl, int eb,
+                          uint32_t maskId, bool zeroing) const {
+        int cont = 0;
+        const int lane = evexRegLane(dst, cont);
+        if (lane < 0 || cont != vl || vl % eb != 0) return nullptr;
+        const ExprPtr old = readVecReg(lane, cont);
+        const ExprPtr kv = regE(maskId);
+        const int n = vl / eb;
+        std::vector<ExprPtr> lanes;
+        lanes.reserve(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            ExprPtr m = Expr::makeExtract(kv, i, 1);
+            ExprPtr nw = simdLane(val, i, eb);
+            ExprPtr keep = zeroing ? simdZero(eb)
+                                   : simdLane(old, i, eb);
+            lanes.push_back(Expr::makeSelect(std::move(m),
+                                             std::move(nw),
+                                             std::move(keep)));
+        }
+        return simdJoin(std::move(lanes));
+    }
+
+    // Strip the embedded writemask operand Zydis materializes as a K
+    // register for every EVEX instruction. It is always a READ operand
+    // at vis index > 0 (index 1 for the whitelisted forms); a leading
+    // K-register destination (k-destination compares, kmov) is kept.
+    void stripEvexMaskOperand() {
+        std::vector<const ZydisDecodedOperand*> kept;
+        kept.reserve(vis.size());
+        for (size_t i = 0; i < vis.size(); ++i) {
+            if (i != 0 && isKOp(*vis[i])) continue;
+            kept.push_back(vis[i]);
+        }
+        vis = std::move(kept);
+    }
+
+    // Lane-wise ALU kinds for the EVEX integer/FP subset.
+    enum EvexAluKind : int {
+        kEvAnd, kEvAndNot, kEvOr, kEvXor,  // bitwise (int D/Q, FP ps/pd)
+        kEvAdd, kEvSub,                     // integer wrap
+        kEvSatAddS, kEvSatAddU, kEvSatSubS, kEvSatSubU,
+        kEvMulLo, kEvMulHiS, kEvMulHiU,
+        kEvFAdd, kEvFSub, kEvFMul, kEvFDiv,
+        kEvFMin, kEvFMax,
+    };
+
+    // eb is the data/mask element width in bits. For the bitwise kinds
+    // eb doubles as the writemask granularity (32 for *d/ps, 64 for
+    // *q/pd) — the lane op itself is element-size agnostic.
+    static bool evexAluInfo(ZydisMnemonic m, int& eb,
+                            EvexAluKind& kind) {
+        switch (m) {
+            // ---- bitwise logic ----
+            case ZYDIS_MNEMONIC_VPANDD: case ZYDIS_MNEMONIC_VANDPS:
+                eb = 32; kind = kEvAnd; return true;
+            case ZYDIS_MNEMONIC_VPANDQ: case ZYDIS_MNEMONIC_VANDPD:
+                eb = 64; kind = kEvAnd; return true;
+            case ZYDIS_MNEMONIC_VPANDND: case ZYDIS_MNEMONIC_VANDNPS:
+                eb = 32; kind = kEvAndNot; return true;
+            case ZYDIS_MNEMONIC_VPANDNQ: case ZYDIS_MNEMONIC_VANDNPD:
+                eb = 64; kind = kEvAndNot; return true;
+            case ZYDIS_MNEMONIC_VPORD: case ZYDIS_MNEMONIC_VORPS:
+                eb = 32; kind = kEvOr; return true;
+            case ZYDIS_MNEMONIC_VPORQ: case ZYDIS_MNEMONIC_VORPD:
+                eb = 64; kind = kEvOr; return true;
+            case ZYDIS_MNEMONIC_VPXORD: case ZYDIS_MNEMONIC_VXORPS:
+                eb = 32; kind = kEvXor; return true;
+            case ZYDIS_MNEMONIC_VPXORQ: case ZYDIS_MNEMONIC_VXORPD:
+                eb = 64; kind = kEvXor; return true;
+            // ---- integer add/sub ----
+            case ZYDIS_MNEMONIC_VPADDB: eb = 8; kind = kEvAdd; return true;
+            case ZYDIS_MNEMONIC_VPADDW: eb = 16; kind = kEvAdd; return true;
+            case ZYDIS_MNEMONIC_VPADDD: eb = 32; kind = kEvAdd; return true;
+            case ZYDIS_MNEMONIC_VPADDQ: eb = 64; kind = kEvAdd; return true;
+            case ZYDIS_MNEMONIC_VPSUBB: eb = 8; kind = kEvSub; return true;
+            case ZYDIS_MNEMONIC_VPSUBW: eb = 16; kind = kEvSub; return true;
+            case ZYDIS_MNEMONIC_VPSUBD: eb = 32; kind = kEvSub; return true;
+            case ZYDIS_MNEMONIC_VPSUBQ: eb = 64; kind = kEvSub; return true;
+            // ---- saturating add/sub ----
+            case ZYDIS_MNEMONIC_VPADDSB: eb = 8; kind = kEvSatAddS; return true;
+            case ZYDIS_MNEMONIC_VPADDSW: eb = 16; kind = kEvSatAddS; return true;
+            case ZYDIS_MNEMONIC_VPADDUSB: eb = 8; kind = kEvSatAddU; return true;
+            case ZYDIS_MNEMONIC_VPADDUSW: eb = 16; kind = kEvSatAddU; return true;
+            case ZYDIS_MNEMONIC_VPSUBSB: eb = 8; kind = kEvSatSubS; return true;
+            case ZYDIS_MNEMONIC_VPSUBSW: eb = 16; kind = kEvSatSubS; return true;
+            case ZYDIS_MNEMONIC_VPSUBUSB: eb = 8; kind = kEvSatSubU; return true;
+            case ZYDIS_MNEMONIC_VPSUBUSW: eb = 16; kind = kEvSatSubU; return true;
+            // ---- multiplies ----
+            case ZYDIS_MNEMONIC_VPMULLW: eb = 16; kind = kEvMulLo; return true;
+            case ZYDIS_MNEMONIC_VPMULLD: eb = 32; kind = kEvMulLo; return true;
+            case ZYDIS_MNEMONIC_VPMULLQ: eb = 64; kind = kEvMulLo; return true;
+            case ZYDIS_MNEMONIC_VPMULHW: eb = 16; kind = kEvMulHiS; return true;
+            case ZYDIS_MNEMONIC_VPMULHUW: eb = 16; kind = kEvMulHiU; return true;
+            // ---- packed FP arith/min/max ----
+            case ZYDIS_MNEMONIC_VADDPS: eb = 32; kind = kEvFAdd; return true;
+            case ZYDIS_MNEMONIC_VADDPD: eb = 64; kind = kEvFAdd; return true;
+            case ZYDIS_MNEMONIC_VSUBPS: eb = 32; kind = kEvFSub; return true;
+            case ZYDIS_MNEMONIC_VSUBPD: eb = 64; kind = kEvFSub; return true;
+            case ZYDIS_MNEMONIC_VMULPS: eb = 32; kind = kEvFMul; return true;
+            case ZYDIS_MNEMONIC_VMULPD: eb = 64; kind = kEvFMul; return true;
+            case ZYDIS_MNEMONIC_VDIVPS: eb = 32; kind = kEvFDiv; return true;
+            case ZYDIS_MNEMONIC_VDIVPD: eb = 64; kind = kEvFDiv; return true;
+            case ZYDIS_MNEMONIC_VMINPS: eb = 32; kind = kEvFMin; return true;
+            case ZYDIS_MNEMONIC_VMINPD: eb = 64; kind = kEvFMin; return true;
+            case ZYDIS_MNEMONIC_VMAXPS: eb = 32; kind = kEvFMax; return true;
+            case ZYDIS_MNEMONIC_VMAXPD: eb = 64; kind = kEvFMax; return true;
+            default:
+                return false;
+        }
+    }
+
+    // One eb-bit lane of an ALU op. x/y are the eb-bit element patterns.
+    static ExprPtr evexLane(EvexAluKind kind, int eb, ExprPtr x,
+                            ExprPtr y) {
+        switch (kind) {
+            case kEvAnd:
+                return maskTo(Expr::makeBin(BinOp::And, x, y), eb);
+            case kEvAndNot:
+                return maskTo(Expr::makeBin(
+                                   BinOp::And,
+                                   Expr::makeUn(UnOp::BitNot, x), y),
+                               eb);
+            case kEvOr:
+                return maskTo(Expr::makeBin(BinOp::Or, x, y), eb);
+            case kEvXor:
+                return maskTo(Expr::makeBin(BinOp::Xor, x, y), eb);
+            case kEvAdd:
+                return maskTo(Expr::makeBin(BinOp::Add, x, y), eb);
+            case kEvSub:
+                return maskTo(Expr::makeBin(BinOp::Sub, x, y), eb);
+            case kEvSatAddS: case kEvSatAddU:
+            case kEvSatSubS: case kEvSatSubU: {
+                const bool isAdd =
+                    (kind == kEvSatAddS || kind == kEvSatAddU);
+                const bool isSigned =
+                    (kind == kEvSatAddS || kind == kEvSatSubS);
+                // Widen lanes to the 64-bit domain for the saturating
+                // compare (sat ops only exist at eb 8/16).
+                ExprPtr xs = isSigned ? Expr::makeSignExt(x, 64)
+                                      : Expr::makeZeroExt(x, 64);
+                ExprPtr ys = isSigned ? Expr::makeSignExt(y, 64)
+                                      : Expr::makeZeroExt(y, 64);
+                ExprPtr t = isAdd ? Expr::makeBin(BinOp::Add, xs, ys)
+                                  : Expr::makeBin(BinOp::Sub, xs, ys);
+                return isSigned ? satSigned64(std::move(t), eb)
+                                : satUnsigned64(std::move(t), eb);
+            }
+            case kEvMulLo:
+                if (eb == 64)
+                    return Expr::makeBin(BinOp::Mul, x, y);
+                // Low eb bits of the product: extension choice is
+                // irrelevant for the wrapped low word.
+                return maskTo(Expr::makeBin(
+                                  BinOp::Mul, Expr::makeZeroExt(x, 64),
+                                  Expr::makeZeroExt(y, 64)), eb);
+            case kEvMulHiS:
+                // eb == 16: bits [31:16] of the signed 32-bit product.
+                return Expr::makeExtract(
+                    Expr::makeBin(BinOp::Mul, Expr::makeSignExt(x, 64),
+                                  Expr::makeSignExt(y, 64)), 16, 16);
+            case kEvMulHiU:
+                return Expr::makeExtract(
+                    Expr::makeBin(BinOp::Mul, Expr::makeZeroExt(x, 64),
+                                  Expr::makeZeroExt(y, 64)), 16, 16);
+            case kEvFAdd:
+                return Expr::makeBin(eb == 32 ? BinOp::FAddS
+                                              : BinOp::FAddD, x, y);
+            case kEvFSub:
+                return Expr::makeBin(eb == 32 ? BinOp::FSubS
+                                              : BinOp::FSubD, x, y);
+            case kEvFMul:
+                return Expr::makeBin(eb == 32 ? BinOp::FMulS
+                                              : BinOp::FMulD, x, y);
+            case kEvFDiv:
+                return Expr::makeBin(eb == 32 ? BinOp::FDivS
+                                              : BinOp::FDivD, x, y);
+            case kEvFMin: case kEvFMax: {
+                // x86 min/max return the SECOND operand when unordered
+                // or equal — same Select shape as liftSseFpScalar.
+                const BinOp lt = eb == 32 ? BinOp::FLtS : BinOp::FLtD;
+                ExprPtr cond = kind == kEvFMax
+                                   ? Expr::makeBin(lt, y, x)
+                                   : Expr::makeBin(lt, x, y);
+                return Expr::makeSelect(std::move(cond), std::move(x),
+                                        std::move(y));
+            }
+        }
+        return nullptr;
+    }
+
+    // Three-operand packed ALU (integer + FP): [dst, src1, src2] after
+    // the mask operand was stripped. dst is always a register; src2
+    // may be a (possibly broadcast) memory operand.
+    bool liftEvexAlu(uint32_t maskId, bool maskZero, bool hasBcast) {
+        int eb = 0;
+        EvexAluKind kind;
+        if (!evexAluInfo(insn.mnemonic, eb, kind)) return false;
+        if (vis.size() != 3) return false;
+        const ZydisDecodedOperand& d = *vis[0];
+        int cont = 0;
+        if (evexRegLane(d, cont) < 0) return false;
+        const int vl = operandWidthBits(d);
+        if (vl != cont || vl % eb != 0) return false;
+        ExprPtr va = readEvex(*vis[1], vl, hasBcast);
+        ExprPtr vb = readEvex(*vis[2], vl, hasBcast);
+        if (!va || !vb) return false;
+        const int lanes = vl / eb;
+        std::vector<ExprPtr> laneVec;
+        laneVec.reserve(static_cast<size_t>(lanes));
+        for (int i = 0; i < lanes; ++i) {
+            laneVec.push_back(evexLane(kind, eb, simdLane(va, i, eb),
+                                       simdLane(vb, i, eb)));
+        }
+        ExprPtr val = simdJoin(std::move(laneVec));
+        if (maskId != 0) {
+            val = evexApplyMask(d, val, vl, eb, maskId, maskZero);
+            if (!val) return false;
+        }
+        writeEvex(d, val, vl);
+        return true;
+    }
+
+    // EVEX packed moves: VMOVDQU8/16/32/64 and VMOVDQA32/64 — plain
+    // copies/loads/stores at 128/256/512 bits. Masked loads merge or
+    // zero per element; masked STORES are rejected (the IR Store is
+    // all-or-nothing). A {1toN} broadcast memory source replicates one
+    // element across the vector.
+    bool liftEvexMove(uint32_t maskId, bool maskZero, bool hasBcast) {
+        int eb = 0;
+        switch (insn.mnemonic) {
+            case ZYDIS_MNEMONIC_VMOVDQU8: eb = 8; break;
+            case ZYDIS_MNEMONIC_VMOVDQU16: eb = 16; break;
+            case ZYDIS_MNEMONIC_VMOVDQU32:
+            case ZYDIS_MNEMONIC_VMOVDQA32: eb = 32; break;
+            case ZYDIS_MNEMONIC_VMOVDQU64:
+            case ZYDIS_MNEMONIC_VMOVDQA64: eb = 64; break;
+            default: return false;
+        }
+        if (vis.size() != 2) return false;
+        const ZydisDecodedOperand& d = *vis[0];
+        const ZydisDecodedOperand& s = *vis[1];
+        // Masked stores cannot be expressed — keep them opaque.
+        if (maskId != 0 && d.type == ZYDIS_OPERAND_TYPE_MEMORY)
+            return false;
+        int vl = 0;
+        int contD = 0, contS = 0;
+        const bool dReg = evexRegLane(d, contD) >= 0;
+        const bool sReg = evexRegLane(s, contS) >= 0;
+        if (dReg) {
+            vl = operandWidthBits(d);
+            if (vl != contD) return false;
+        } else if (d.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                   d.mem.type == ZYDIS_MEMOP_TYPE_MEM) {
+            vl = operandWidthBits(d);
+            if (vl != 128 && vl != 256 && vl != 512) return false;
+        } else {
+            return false;
+        }
+        if (sReg) {
+            if (contS != vl) return false;
+        } else if (s.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                   s.mem.type == ZYDIS_MEMOP_TYPE_MEM) {
+            if (operandWidthBits(s) != vl) return false;
+        } else {
+            return false;
+        }
+        ExprPtr val = readEvex(s, vl, hasBcast);
+        if (!val) return false;
+        if (maskId != 0) {
+            // Masked load (dst is a register — stores rejected above).
+            val = evexApplyMask(d, val, vl, eb, maskId, maskZero);
+            if (!val) return false;
+        }
+        writeEvex(d, val, vl);
+        return true;
+    }
+
+    // k-destination compares: VPCMPEQB/W/D/Q and VPCMPGTB/W/D/Q write a
+    // writemask (one bit per element) instead of a vector. vis =
+    // [k-dst, src1, src2]; src2 may be a (possibly broadcast) memory
+    // operand. The EVEX writemask, when present, selects which
+    // destination BITS are updated (merge keeps the old bit, {z}
+    // zeroes it).
+    bool liftEvexKCompare(uint32_t maskId, bool maskZero,
+                          bool hasBcast) {
+        int eb = 0;
+        bool isEq = false;
+        switch (insn.mnemonic) {
+            case ZYDIS_MNEMONIC_VPCMPEQB: eb = 8; isEq = true; break;
+            case ZYDIS_MNEMONIC_VPCMPEQW: eb = 16; isEq = true; break;
+            case ZYDIS_MNEMONIC_VPCMPEQD: eb = 32; isEq = true; break;
+            case ZYDIS_MNEMONIC_VPCMPEQQ: eb = 64; isEq = true; break;
+            case ZYDIS_MNEMONIC_VPCMPGTB: eb = 8; break;
+            case ZYDIS_MNEMONIC_VPCMPGTW: eb = 16; break;
+            case ZYDIS_MNEMONIC_VPCMPGTD: eb = 32; break;
+            case ZYDIS_MNEMONIC_VPCMPGTQ: eb = 64; break;
+            default: return false;
+        }
+        if (vis.size() != 3) return false;
+        const ZydisRegister kdst = vis[0]->reg.value;
+        const uint32_t kid = kMaskId(kdst);
+        if (kid == 0 || vis[0]->type != ZYDIS_OPERAND_TYPE_REGISTER)
+            return false;
+        const int vl = operandWidthBits(*vis[1]);
+        if (vl != 128 && vl != 256 && vl != 512) return false;
+        ExprPtr va = readEvex(*vis[1], vl, hasBcast);
+        ExprPtr vb = readEvex(*vis[2], vl, hasBcast);
+        if (!va || !vb) return false;
+        const int n = vl / eb;
+        if (n > 64) return false;
+        const ExprPtr oldK = regE(kid);
+        const ExprPtr maskV = maskId != 0 ? regE(maskId) : ExprPtr{};
+        ExprPtr acc = imm(0);
+        for (int i = 0; i < n; ++i) {
+            ExprPtr x = simdLane(va, i, eb);
+            ExprPtr y = simdLane(vb, i, eb);
+            ExprPtr cmp;
+            if (isEq) {
+                cmp = Expr::makeSelect(Expr::makeBin(BinOp::Eq, x, y),
+                                       imm(1), imm(0));
+            } else {
+                ExprPtr xs = eb >= 64 ? x : Expr::makeSignExt(x, 64);
+                ExprPtr ys = eb >= 64 ? y : Expr::makeSignExt(y, 64);
+                cmp = Expr::makeSelect(Expr::makeBin(BinOp::Gt, xs, ys),
+                                       imm(1), imm(0));
+            }
+            if (maskId != 0) {
+                ExprPtr m = Expr::makeExtract(maskV, i, 1);
+                ExprPtr keep = maskZero
+                                   ? imm(0)
+                                   : Expr::makeZeroExt(
+                                         Expr::makeExtract(oldK, i, 1), 64);
+                cmp = Expr::makeSelect(std::move(m), std::move(cmp),
+                                       std::move(keep));
+            }
+            acc = Expr::makeBin(
+                BinOp::Or, std::move(acc),
+                Expr::makeBin(BinOp::Shl, std::move(cmp), imm(i)));
+        }
+        if (maskId == 0 && maskZero) {
+            // unreachable: maskZero implies maskId != 0
+        } else if (maskId == 0) {
+            // Unmasked: bits [63:n] of the k destination are zeroed.
+        } else if (!maskZero && n < 64) {
+            // Merge keeps the old bits above the element field.
+            const uint64_t hi = ~((uint64_t{1} << n) - 1);
+            acc = Expr::makeBin(
+                BinOp::Or, std::move(acc),
+                Expr::makeBin(
+                    BinOp::And, oldK,
+                    imm(static_cast<int64_t>(hi))));
+        }
+        assign(kid, std::move(acc));
+        return true;
+    }
+
+    // Packed shifts under EVEX: VPSLLW/D/Q, VPSRLW/D/Q, VPSRAW/D,
+    // VPSRAQ — [dst, src, count] where count is an imm8 or an xmm/m128
+    // operand whose low qword is the (uniform) count, same model as
+    // the VEX liftSimdShift. src may be a (possibly broadcast) memory
+    // operand.
+    bool liftEvexShiftImm(uint32_t maskId, bool maskZero,
+                          bool hasBcast) {
+        int eb = 0;
+        int dir = 0;
+        bool sra = false;
+        switch (insn.mnemonic) {
+            case ZYDIS_MNEMONIC_VPSLLW: eb = 16; dir = 0; break;
+            case ZYDIS_MNEMONIC_VPSLLD: eb = 32; dir = 0; break;
+            case ZYDIS_MNEMONIC_VPSLLQ: eb = 64; dir = 0; break;
+            case ZYDIS_MNEMONIC_VPSRLW: eb = 16; dir = 1; break;
+            case ZYDIS_MNEMONIC_VPSRLD: eb = 32; dir = 1; break;
+            case ZYDIS_MNEMONIC_VPSRLQ: eb = 64; dir = 1; break;
+            case ZYDIS_MNEMONIC_VPSRAW: eb = 16; dir = 1; sra = true; break;
+            case ZYDIS_MNEMONIC_VPSRAD: eb = 32; dir = 1; sra = true; break;
+            case ZYDIS_MNEMONIC_VPSRAQ: eb = 64; dir = 1; sra = true; break;
+            default: return false;
+        }
+        if (vis.size() != 3) return false;
+        const ZydisDecodedOperand& d = *vis[0];
+        int cont = 0;
+        if (evexRegLane(d, cont) < 0) return false;
+        const int vl = operandWidthBits(d);
+        if (vl != cont || vl % eb != 0) return false;
+        ExprPtr vd = readEvex(*vis[1], vl, hasBcast);
+        if (!vd) return false;
+        const int lanes = vl / eb;
+        const int ebM1 = eb - 1;
+        // Count: imm8 (uniform) or the low qword of an xmm/m128 operand.
+        ExprPtr cntE;
+        uint64_t immC = 0;
+        const bool isImm =
+            vis[2]->type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
+        if (isImm) {
+            immC = vis[2]->imm.value.u & 0xFF;
+        } else {
+            ExprPtr vc = readEvex(*vis[2], kSimdBits, false);
+            if (!vc) return false;
+            cntE = Expr::makeExtract(std::move(vc), 0, 64);
+        }
+        std::vector<ExprPtr> laneVec;
+        laneVec.reserve(static_cast<size_t>(lanes));
+        for (int i = 0; i < lanes; ++i) {
+            ExprPtr x = simdLane(vd, i, eb);
+            ExprPtr r;
+            if (isImm) {
+                if (immC == 0) {
+                    r = x;
+                } else if (immC >= static_cast<uint64_t>(eb)) {
+                    r = sra ? maskTo(Expr::makeBin(
+                                          BinOp::Sub, imm(0),
+                                          Expr::makeZeroExt(
+                                              Expr::makeExtract(x, eb - 1,
+                                                                1),
+                                              64)),
+                                  eb)
+                            : simdZero(eb);
+                } else if (dir == 0) {
+                    r = maskTo(
+                        Expr::makeBin(BinOp::Shl, x, imm(immC)), eb);
+                } else if (!sra) {
+                    r = maskTo(
+                        Expr::makeBin(BinOp::Shr, x, imm(immC)), eb);
+                } else {
+                    ExprPtr xs =
+                        eb >= 64 ? x : Expr::makeSignExt(x, 64);
+                    r = maskTo(
+                        Expr::makeBin(BinOp::Sar, xs, imm(immC)), eb);
+                }
+            } else {
+                // Register count: > eb-1 yields zero (logical) or the
+                // sign bit replicated (sra); otherwise shift by cnt&eb-1.
+                ExprPtr over = Expr::makeBin(
+                    BinOp::GtU, cntE, imm(static_cast<int64_t>(eb - 1)));
+                ExprPtr cm = Expr::makeBin(BinOp::And, cntE, imm(ebM1));
+                ExprPtr sh;
+                if (dir == 0) {
+                    sh = maskTo(Expr::makeBin(BinOp::Shl, x, cm), eb);
+                } else if (!sra) {
+                    sh = maskTo(Expr::makeBin(BinOp::Shr, x, cm), eb);
+                } else {
+                    ExprPtr xs =
+                        eb >= 64 ? x : Expr::makeSignExt(x, 64);
+                    sh = maskTo(Expr::makeBin(BinOp::Sar, xs, cm), eb);
+                }
+                ExprPtr ov;
+                if (!sra) {
+                    ov = simdZero(eb);
+                } else {
+                    ov = maskTo(
+                        Expr::makeBin(
+                            BinOp::Sub, imm(0),
+                            Expr::makeZeroExt(
+                                Expr::makeExtract(x, eb - 1, 1), 64)),
+                        eb);
+                }
+                r = maskTo(Expr::makeSelect(std::move(over),
+                                            std::move(ov),
+                                            std::move(sh)), eb);
+            }
+            laneVec.push_back(std::move(r));
+        }
+        ExprPtr val = simdJoin(std::move(laneVec));
+        if (maskId != 0) {
+            val = evexApplyMask(d, val, vl, eb, maskId, maskZero);
+            if (!val) return false;
+        }
+        writeEvex(d, val, vl);
+        return true;
+    }
+
+    // Per-lane variable-count shifts under EVEX: VPSLLV*/VPSRLV*/
+    // VPSRAV* — [dst, src, count]. The count vector has the same
+    // element width as the data (word/dword/qword forms).
+    bool liftEvexShiftVar(uint32_t maskId, bool maskZero,
+                          bool hasBcast) {
+        int eb = 0;
+        int dir = 0;
+        bool sra = false;
+        switch (insn.mnemonic) {
+            case ZYDIS_MNEMONIC_VPSLLVW: eb = 16; dir = 0; break;
+            case ZYDIS_MNEMONIC_VPSLLVD: eb = 32; dir = 0; break;
+            case ZYDIS_MNEMONIC_VPSLLVQ: eb = 64; dir = 0; break;
+            case ZYDIS_MNEMONIC_VPSRLVW: eb = 16; dir = 1; break;
+            case ZYDIS_MNEMONIC_VPSRLVD: eb = 32; dir = 1; break;
+            case ZYDIS_MNEMONIC_VPSRLVQ: eb = 64; dir = 1; break;
+            case ZYDIS_MNEMONIC_VPSRAVW: eb = 16; dir = 1; sra = true; break;
+            case ZYDIS_MNEMONIC_VPSRAVD: eb = 32; dir = 1; sra = true; break;
+            case ZYDIS_MNEMONIC_VPSRAVQ: eb = 64; dir = 1; sra = true; break;
+            default: return false;
+        }
+        if (vis.size() != 3) return false;
+        const ZydisDecodedOperand& d = *vis[0];
+        int cont = 0;
+        if (evexRegLane(d, cont) < 0) return false;
+        const int vl = operandWidthBits(d);
+        if (vl != cont || vl % eb != 0) return false;
+        ExprPtr vd = readEvex(*vis[1], vl, hasBcast);
+        ExprPtr vc = readEvex(*vis[2], vl, hasBcast);
+        if (!vd || !vc) return false;
+        const int lanes = vl / eb;
+        const int ebM1 = eb - 1;
+        std::vector<ExprPtr> laneVec;
+        laneVec.reserve(static_cast<size_t>(lanes));
+        for (int i = 0; i < lanes; ++i) {
+            ExprPtr x = simdLane(vd, i, eb);
+            ExprPtr c = simdLane(vc, i, eb);
+            ExprPtr over = Expr::makeBin(
+                BinOp::GtU, c, imm(static_cast<int64_t>(eb - 1)));
+            ExprPtr cm = Expr::makeBin(BinOp::And, c, imm(ebM1));
+            ExprPtr sh;
+            if (dir == 0) {
+                sh = maskTo(Expr::makeBin(BinOp::Shl, x, cm), eb);
+            } else if (!sra) {
+                sh = maskTo(Expr::makeBin(BinOp::Shr, x, cm), eb);
+            } else {
+                ExprPtr xs = eb >= 64 ? x : Expr::makeSignExt(x, 64);
+                sh = maskTo(Expr::makeBin(BinOp::Sar, xs, cm), eb);
+            }
+            ExprPtr ov;
+            if (!sra) {
+                ov = simdZero(eb);
+            } else {
+                ExprPtr sign = Expr::makeExtract(x, eb - 1, 1);
+                ov = maskTo(Expr::makeBin(
+                                BinOp::Sub, imm(0),
+                                Expr::makeZeroExt(sign, 64)), eb);
+            }
+            laneVec.push_back(maskTo(Expr::makeSelect(
+                                         std::move(over), std::move(ov),
+                                         std::move(sh)), eb));
+        }
+        ExprPtr val = simdJoin(std::move(laneVec));
+        if (maskId != 0) {
+            val = evexApplyMask(d, val, vl, eb, maskId, maskZero);
+            if (!val) return false;
+        }
+        writeEvex(d, val, vl);
+        return true;
+    }
+
+    // kmov: move between a k register and a GPR/memory operand.
+    // Width comes from the mnemonic suffix (b=8, w=16, d=32, q=64).
+    // Works for both the VEX encodings (kmovb/w) and EVEX (kmovd/q).
+    bool liftKmov(ZydisMnemonic m) {
+        int w = 0;
+        switch (m) {
+            case ZYDIS_MNEMONIC_KMOVB: w = 8; break;
+            case ZYDIS_MNEMONIC_KMOVW: w = 16; break;
+            case ZYDIS_MNEMONIC_KMOVD: w = 32; break;
+            case ZYDIS_MNEMONIC_KMOVQ: w = 64; break;
+            case ZYDIS_MNEMONIC_KMOV:
+                w = vis.size() == 2 ? operandWidthBits(*vis[1]) : 0;
+                break;
+            default: return false;
+        }
+        if (w != 8 && w != 16 && w != 32 && w != 64) return false;
+        if (vis.size() != 2) return false;
+        const ZydisDecodedOperand& d = *vis[0];
+        const ZydisDecodedOperand& s = *vis[1];
+        if (isKOp(d)) {
+            // k <- gpr/mem/k
+            const uint32_t kid = kMaskId(d.reg.value);
+            ExprPtr v;
+            if (isKOp(s)) {
+                v = regE(kMaskId(s.reg.value));
+            } else {
+                v = readOpPattern(s, w);
+            }
+            if (!v) return false;
+            // Narrow kmov forms zero the upper bits of the k register.
+            assign(kid, zextTo(maskTo(std::move(v), w), 64));
+            return true;
+        }
+        if (isKOp(s)) {
+            // gpr/mem <- k
+            const uint32_t kid = kMaskId(s.reg.value);
+            ExprPtr kv = Expr::makeExtract(regE(kid), 0, w);
+            if (d.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                const uint32_t id = gprId(d.reg.value);
+                if (id == 0 || isHighByteReg(d.reg.value)) return false;
+                const int dw = widthOf(d);
+                if (dw != 32 && dw != 64) return false;
+                // GPR destination is zero-extended to its width.
+                writeGpr(id, zextTo(std::move(kv), dw), dw);
+                return true;
+            }
+            if (d.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                d.mem.type == ZYDIS_MEMOP_TYPE_MEM) {
+                return writeMem(d, std::move(kv), w);
+            }
+            return false;
+        }
+        return false;
+    }
+
+    // k-logic mnemonic -> (width, kind): 0=and 1=or 2=xor 3=xnor
+    // 4=andn 5=not. Shared by liftKLogic and the EVEX dispatcher.
+    static bool kLogicInfo(ZydisMnemonic m, int& w, int& kind) {
+        kind = -1;
+        switch (m) {
+            case ZYDIS_MNEMONIC_KANDB: w = 8; kind = 0; break;
+            case ZYDIS_MNEMONIC_KANDW: w = 16; kind = 0; break;
+            case ZYDIS_MNEMONIC_KANDD: w = 32; kind = 0; break;
+            case ZYDIS_MNEMONIC_KANDQ:
+            case ZYDIS_MNEMONIC_KAND: w = 64; kind = 0; break;
+            case ZYDIS_MNEMONIC_KORB: w = 8; kind = 1; break;
+            case ZYDIS_MNEMONIC_KORW: w = 16; kind = 1; break;
+            case ZYDIS_MNEMONIC_KORD: w = 32; kind = 1; break;
+            case ZYDIS_MNEMONIC_KORQ:
+            case ZYDIS_MNEMONIC_KOR: w = 64; kind = 1; break;
+            case ZYDIS_MNEMONIC_KXORB: w = 8; kind = 2; break;
+            case ZYDIS_MNEMONIC_KXORW: w = 16; kind = 2; break;
+            case ZYDIS_MNEMONIC_KXORD: w = 32; kind = 2; break;
+            case ZYDIS_MNEMONIC_KXORQ:
+            case ZYDIS_MNEMONIC_KXOR: w = 64; kind = 2; break;
+            case ZYDIS_MNEMONIC_KXNORB: w = 8; kind = 3; break;
+            case ZYDIS_MNEMONIC_KXNORW: w = 16; kind = 3; break;
+            case ZYDIS_MNEMONIC_KXNORD: w = 32; kind = 3; break;
+            case ZYDIS_MNEMONIC_KXNORQ: w = 64; kind = 3; break;
+            case ZYDIS_MNEMONIC_KANDNB: w = 8; kind = 4; break;
+            case ZYDIS_MNEMONIC_KANDNW: w = 16; kind = 4; break;
+            case ZYDIS_MNEMONIC_KANDND: w = 32; kind = 4; break;
+            case ZYDIS_MNEMONIC_KANDNQ:
+            case ZYDIS_MNEMONIC_KANDNR:
+            case ZYDIS_MNEMONIC_KANDN: w = 64; kind = 4; break;
+            case ZYDIS_MNEMONIC_KNOTB: w = 8; kind = 5; break;
+            case ZYDIS_MNEMONIC_KNOTW: w = 16; kind = 5; break;
+            case ZYDIS_MNEMONIC_KNOTD: w = 32; kind = 5; break;
+            case ZYDIS_MNEMONIC_KNOTQ:
+            case ZYDIS_MNEMONIC_KNOT: w = 64; kind = 5; break;
+            default: return false;
+        }
+        return true;
+    }
+
+    static bool isKLogicMnemonic(ZydisMnemonic m) {
+        int w = 0, kind = -1;
+        return kLogicInfo(m, w, kind);
+    }
+
+    // k-register logic ops: KAND*/KOR*/KXOR*/KXNOR*/KANDN*/KNOT* in
+    // b/w/d/q forms. All operands are k registers (VEX-encoded — these
+    // never carry an EVEX mask operand). The w-bit result is zero-
+    // extended into the 64-bit k pseudo, matching kmov's treatment.
+    bool liftKLogic(ZydisMnemonic m) {
+        int w = 0;
+        int kind = -1;
+        if (!kLogicInfo(m, w, kind)) return false;
+        const size_t want = kind == 5 ? 2 : 3;
+        if (vis.size() != want) return false;
+        if (!isKOp(*vis[0])) return false;
+        const uint32_t d = kMaskId(vis[0]->reg.value);
+        for (size_t i = 1; i < vis.size(); ++i)
+            if (!isKOp(*vis[i])) return false;
+        ExprPtr a = regE(kMaskId(vis[1]->reg.value));
+        ExprPtr r;
+        switch (kind) {
+            case 0:
+                r = Expr::makeBin(BinOp::And, a,
+                                  regE(kMaskId(vis[2]->reg.value)));
+                break;
+            case 1:
+                r = Expr::makeBin(BinOp::Or, a,
+                                  regE(kMaskId(vis[2]->reg.value)));
+                break;
+            case 2:
+                r = Expr::makeBin(BinOp::Xor, a,
+                                  regE(kMaskId(vis[2]->reg.value)));
+                break;
+            case 3:
+                r = Expr::makeUn(
+                    UnOp::BitNot,
+                    Expr::makeBin(BinOp::Xor, a,
+                                  regE(kMaskId(vis[2]->reg.value))));
+                break;
+            case 4:
+                r = Expr::makeBin(
+                    BinOp::And,
+                    Expr::makeUn(UnOp::BitNot, a),
+                    regE(kMaskId(vis[2]->reg.value)));
+                break;
+            default:  // 5: knot
+                r = Expr::makeUn(UnOp::BitNot, a);
+                break;
+        }
+        assign(d, zextTo(maskTo(std::move(r), w), 64));
+        return true;
+    }
+
+    // EVEX entry point: validates the encoding features the subset
+    // cannot express, strips nothing (already done by the caller) and
+    // dispatches on the mnemonic whitelist.
+    bool liftEvex() {
+        const ZydisMnemonic m = insn.mnemonic;
+        // Embedded rounding / SAE are not modeled.
+        if (insn.avx.has_sae ||
+            insn.avx.rounding.mode != ZYDIS_ROUNDING_MODE_INVALID)
+            return false;
+        uint32_t maskId = 0;
+        bool maskZero = false;
+        switch (insn.avx.mask.mode) {
+            case ZYDIS_MASK_MODE_DISABLED:
+                break;
+            case ZYDIS_MASK_MODE_MERGING:
+                break;
+            case ZYDIS_MASK_MODE_ZEROING:
+                maskZero = true;
+                break;
+            default:
+                // CONTROL / CONTROL_ZEROING (compress/expand) stay
+                // opaque — they are element selectors, not writemasks.
+                return false;
+        }
+        if (insn.avx.mask.mode != ZYDIS_MASK_MODE_DISABLED) {
+            maskId = kMaskId(insn.avx.mask.reg);
+            if (maskId == 0) return false;
+        }
+        const bool hasBcast =
+            insn.avx.broadcast.mode != ZYDIS_BROADCAST_MODE_INVALID;
+
+        switch (m) {
+            case ZYDIS_MNEMONIC_KMOV:
+            case ZYDIS_MNEMONIC_KMOVB:
+            case ZYDIS_MNEMONIC_KMOVW:
+            case ZYDIS_MNEMONIC_KMOVD:
+            case ZYDIS_MNEMONIC_KMOVQ:
+                return liftKmov(m);
+            case ZYDIS_MNEMONIC_VMOVDQU8:
+            case ZYDIS_MNEMONIC_VMOVDQU16:
+            case ZYDIS_MNEMONIC_VMOVDQU32:
+            case ZYDIS_MNEMONIC_VMOVDQU64:
+            case ZYDIS_MNEMONIC_VMOVDQA32:
+            case ZYDIS_MNEMONIC_VMOVDQA64:
+                return liftEvexMove(maskId, maskZero, hasBcast);
+            case ZYDIS_MNEMONIC_VPCMPEQB:
+            case ZYDIS_MNEMONIC_VPCMPEQW:
+            case ZYDIS_MNEMONIC_VPCMPEQD:
+            case ZYDIS_MNEMONIC_VPCMPEQQ:
+            case ZYDIS_MNEMONIC_VPCMPGTB:
+            case ZYDIS_MNEMONIC_VPCMPGTW:
+            case ZYDIS_MNEMONIC_VPCMPGTD:
+            case ZYDIS_MNEMONIC_VPCMPGTQ:
+                return liftEvexKCompare(maskId, maskZero, hasBcast);
+            case ZYDIS_MNEMONIC_VPSLLW:
+            case ZYDIS_MNEMONIC_VPSLLD:
+            case ZYDIS_MNEMONIC_VPSLLQ:
+            case ZYDIS_MNEMONIC_VPSRLW:
+            case ZYDIS_MNEMONIC_VPSRLD:
+            case ZYDIS_MNEMONIC_VPSRLQ:
+            case ZYDIS_MNEMONIC_VPSRAW:
+            case ZYDIS_MNEMONIC_VPSRAD:
+            case ZYDIS_MNEMONIC_VPSRAQ:
+                return liftEvexShiftImm(maskId, maskZero, hasBcast);
+            case ZYDIS_MNEMONIC_VPSLLVW:
+            case ZYDIS_MNEMONIC_VPSLLVD:
+            case ZYDIS_MNEMONIC_VPSLLVQ:
+            case ZYDIS_MNEMONIC_VPSRLVW:
+            case ZYDIS_MNEMONIC_VPSRLVD:
+            case ZYDIS_MNEMONIC_VPSRLVQ:
+            case ZYDIS_MNEMONIC_VPSRAVW:
+            case ZYDIS_MNEMONIC_VPSRAVD:
+            case ZYDIS_MNEMONIC_VPSRAVQ:
+                return liftEvexShiftVar(maskId, maskZero, hasBcast);
+            default:
+                if (isKLogicMnemonic(m)) return liftKLogic(m);
+                return liftEvexAlu(maskId, maskZero, hasBcast);
+        }
+    }
+
+    // ------------------------------------------------------------------
     // ------------------------------------------------------------------
     LiftedInsn run() {
-        // AVX-512 (EVEX) and KNC (MVEX) encodings are out of scope for the
-        // VEX.128/VEX.256 lifter — reject them up front so masked forms,
-        // zmm regs, scatters and gather-prefetch hints stay opaque.
-        if ((insn.attributes & (ZYDIS_ATTRIB_HAS_EVEX |
-                                ZYDIS_ATTRIB_HAS_MVEX)) != 0) {
+        // KNC (MVEX) encodings stay opaque — only AVX-512 EVEX is
+        // modeled (see the AVX-512 section above).
+        if ((insn.attributes & ZYDIS_ATTRIB_HAS_MVEX) != 0) {
+            out.stmts.push_back(Stmt::makeSyscall(kUnsupportedSyscall));
+            return std::move(out);
+        }
+        if ((insn.attributes & ZYDIS_ATTRIB_HAS_EVEX) != 0) {
+            // Zydis materializes the embedded writemask as an explicit
+            // K-register operand; remove it so the whitelisted forms
+            // see the architectural [dst, src1, src2] layout.
+            stripEvexMaskOperand();
+            if (liftEvex()) return std::move(out);
             out.stmts.push_back(Stmt::makeSyscall(kUnsupportedSyscall));
             return std::move(out);
         }
@@ -7695,6 +8628,49 @@ struct Lifter {
                 ok = true;
                 break;
             }
+            // k-register moves and logic (VEX-encoded AVX-512 mask
+            // register ops): kmov* and kand*/kor*/kxor*/kxnor*/kandn*/
+            // knot* in b/w/d/q forms.
+            case ZYDIS_MNEMONIC_KMOV:
+            case ZYDIS_MNEMONIC_KMOVB:
+            case ZYDIS_MNEMONIC_KMOVW:
+            case ZYDIS_MNEMONIC_KMOVD:
+            case ZYDIS_MNEMONIC_KMOVQ:
+                ok = liftKmov(m);
+                break;
+            case ZYDIS_MNEMONIC_KAND:
+            case ZYDIS_MNEMONIC_KANDB:
+            case ZYDIS_MNEMONIC_KANDW:
+            case ZYDIS_MNEMONIC_KANDD:
+            case ZYDIS_MNEMONIC_KANDQ:
+            case ZYDIS_MNEMONIC_KOR:
+            case ZYDIS_MNEMONIC_KORB:
+            case ZYDIS_MNEMONIC_KORW:
+            case ZYDIS_MNEMONIC_KORD:
+            case ZYDIS_MNEMONIC_KORQ:
+            case ZYDIS_MNEMONIC_KXOR:
+            case ZYDIS_MNEMONIC_KXORB:
+            case ZYDIS_MNEMONIC_KXORW:
+            case ZYDIS_MNEMONIC_KXORD:
+            case ZYDIS_MNEMONIC_KXORQ:
+            case ZYDIS_MNEMONIC_KXNOR:
+            case ZYDIS_MNEMONIC_KXNORB:
+            case ZYDIS_MNEMONIC_KXNORW:
+            case ZYDIS_MNEMONIC_KXNORD:
+            case ZYDIS_MNEMONIC_KXNORQ:
+            case ZYDIS_MNEMONIC_KANDN:
+            case ZYDIS_MNEMONIC_KANDNB:
+            case ZYDIS_MNEMONIC_KANDNW:
+            case ZYDIS_MNEMONIC_KANDND:
+            case ZYDIS_MNEMONIC_KANDNQ:
+            case ZYDIS_MNEMONIC_KANDNR:
+            case ZYDIS_MNEMONIC_KNOT:
+            case ZYDIS_MNEMONIC_KNOTB:
+            case ZYDIS_MNEMONIC_KNOTW:
+            case ZYDIS_MNEMONIC_KNOTD:
+            case ZYDIS_MNEMONIC_KNOTQ:
+                ok = liftKLogic(m);
+                break;
             // monitor/mwait set up and wait on the monitor line — no
             // architectural register or memory state a decompiler can
             // observe; cldemote/pcommit are cache hints.

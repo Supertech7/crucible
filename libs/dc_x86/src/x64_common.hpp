@@ -95,6 +95,33 @@ constexpr uint32_t kYmmHiCount = 16;
 // Returns the ymm lane index 0..15 for YMM0..YMM15, -1 otherwise.
 int ymmIndex(ZydisRegister reg);
 
+// ZMM register state (EVEX.512 / AVX-512). Same pseudo-register split
+// as ymm, extended to four 128-bit chunks per architectural zmmN:
+//   bits [127:0]   -> the architectural XMM id 0x4000+N
+//   bits [255:128] -> kYmmHiBase+N
+//   bits [383:256] -> kZmmHi2Base+N  (0x630..0x63F)
+//   bits [511:384] -> kZmmHi3Base+N  (0x640..0x64F)
+// A zmm operand reads as Concat(hi3, Concat(hi2, Concat(hi1, xmm)));
+// a zmm write emits four Assigns (and zeros every chunk above the
+// instruction's vector length — EVEX zeroes to MAXVL=512, unlike VEX's
+// 256-bit ceiling). Only lanes 0..15 are modeled: xmm16+/ymm16+/zmm16+
+// operands make the instruction opaque. zmmIndex() maps Zydis ZMM regs
+// to 0..15.
+constexpr uint32_t kZmmHi2Base = 0x630;
+constexpr uint32_t kZmmHi3Base = 0x640;
+constexpr uint32_t kZmmHiCount = 16;
+// Returns the zmm lane index 0..15 for ZMM0..ZMM15, -1 otherwise
+// (ZMM16..31 are out of the modeled state and stay opaque).
+int zmmIndex(ZydisRegister reg);
+
+// Opmask registers k0..k7 (AVX-512 writemasks). Each is a 64-bit
+// pseudo-register kMaskBase+0..7 (0x650..0x657); only the low bits used
+// by the widest mask (64 elements for zmm byte ops) are meaningful.
+// kmov writes them; EVEX mask consumption reads them. kMaskId() maps
+// Zydis K regs to the pseudo id, 0 for non-K registers.
+constexpr uint32_t kMaskBase = 0x650;
+uint32_t kMaskId(ZydisRegister reg);
+
 // Logical operand width in bits. Prefers the decoded operand's `size`
 // field; falls back to the register width for register operands.
 int operandWidthBits(const ZydisDecodedOperand& op);

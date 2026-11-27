@@ -83,6 +83,19 @@ int ymmIndex(ZydisRegister reg) {
     return static_cast<int>(reg - ZYDIS_REGISTER_YMM0);
 }
 
+int zmmIndex(ZydisRegister reg) {
+    // ZMM0..ZMM31 are contiguous; the lifter models only lanes 0..15
+    // (zmm16+ has no pseudo-register state — see kZmmHi2Base).
+    if (reg < ZYDIS_REGISTER_ZMM0 || reg > ZYDIS_REGISTER_ZMM15) return -1;
+    return static_cast<int>(reg - ZYDIS_REGISTER_ZMM0);
+}
+
+uint32_t kMaskId(ZydisRegister reg) {
+    if (reg < ZYDIS_REGISTER_K0 || reg > ZYDIS_REGISTER_K7) return 0;
+    return kMaskBase +
+           static_cast<uint32_t>(reg - ZYDIS_REGISTER_K0);
+}
+
 uint32_t mmId(ZydisRegister reg) {
     // MM0..MM7 alias the x87 physical slots (see x64_common.hpp): the
     // ids are kX87PhysBase+0..7, never 0.

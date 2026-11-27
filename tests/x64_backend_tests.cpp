@@ -668,12 +668,14 @@ int main() {
                  {0xD9, 0xF4},          // fxtract
                  {0xD9, 0xFB},          // fsincos
                  {0xDB, 0x38},          // fstp tbyte [rax] (m80 unmodeled)
-                 // EVEX/AVX-512 forms: masked/zmm encodings stay
-                 // opaque — the IR has no ZMM state and the extra
-                 // k-mask operand breaks every operand-count check.
-                 {0x62, 0xF1, 0x79, 0x08, 0xFE, 0xC2},  // vpaddd zmm{k0}
-                 {0x62, 0xF1, 0x7D, 0x08, 0xFE, 0xC2},  // vpaddd xmm{k0} (EVEX)
-                 {0x62, 0xF1, 0x7D, 0x08, 0x6F, 0x02},  // vmovdqa32 xmm{k0},[rdx]
+                 // EVEX/AVX-512 forms outside the lifted subset stay
+                 // opaque: masked stores, zmm16+/xmm16+ lanes,
+                 // permutes/compress and control-mask encodings.
+                 {0x62, 0xF1, 0xFE, 0x49, 0x7F, 0x00},  // vmovdqu64 [rax]{k1},z0
+                 {0x62, 0xE1, 0x75, 0x48, 0xDB, 0xC2},  // vpandd zmm16,zmm1,zmm2
+                 {0x62, 0xE1, 0x75, 0x08, 0xEF, 0xCA},  // vpxord xmm17,xmm1,xmm2
+                 {0x62, 0xF2, 0x75, 0x48, 0x36, 0xC2},  // vpermd zmm0,zmm1,zmm2
+                 {0x62, 0xF2, 0x7D, 0x49, 0x8B, 0xC8},  // vpcompressd zmm0{k1},zmm1
              }) {
             DecodedInsn d = dec(be, bytes, 0x11200);
             CHECK(hasUnsupportedMarker(be.liftDecoded(d)));
@@ -1089,6 +1091,280 @@ int main() {
             CHECK(hasAssign(l, kXmm3));
         }
         lifted({0xC4, 0xE2, 0xE5, 0x93, 0x14, 0x08}, 0x14170); // vgatherqpd ymm
+    }
+
+    // ---- AVX-512 / EVEX ------------------------------------------------
+    {
+        // Same lifted()/hasAssign()/hasSelect()/hasLoad()/hasStore()
+        // helpers as the blocks above; EVEX encodings were produced
+        // with ZydisEncoder and verified through ZydisDecoder.
+        auto lifted = [&](std::vector<uint8_t> bytes, Addr pc) {
+            DecodedInsn d = dec(be, bytes, pc);
+            LiftedInsn l = be.liftDecoded(d);
+            if (hasUnsupportedMarker(l)) {
+                std::fprintf(stderr, "  unsupported marker at 0x%llx bytes:",
+                             static_cast<unsigned long long>(pc));
+                for (uint8_t b : bytes) std::fprintf(stderr, " %02x", b);
+                std::fprintf(stderr, "\n");
+            }
+            CHECK(!hasUnsupportedMarker(l));
+            return l;
+        };
+        auto hasAssign = [](const LiftedInsn& l, uint32_t dst) {
+            for (const auto& s : l.stmts)
+                if (s.kind == StmtKind::Assign && s.dst == dst) return true;
+            return false;
+        };
+        auto hasSelect = [](const LiftedInsn& l) {
+            for (const auto& s : l.stmts) {
+                if (s.kind != StmtKind::Assign || !s.value) continue;
+                std::vector<dc::ExprPtr> stack{s.value};
+                while (!stack.empty()) {
+                    dc::ExprPtr e = stack.back();
+                    stack.pop_back();
+                    if (!e) continue;
+                    if (e->kind == dc::Expr::Kind::Select) return true;
+                    if (e->lhs) stack.push_back(e->lhs);
+                    if (e->rhs) stack.push_back(e->rhs);
+                    if (e->selElse) stack.push_back(e->selElse);
+                    for (const auto& a : e->args) stack.push_back(a);
+                }
+            }
+            return false;
+        };
+        auto hasLoad = [](const LiftedInsn& l) {
+            for (const auto& s : l.stmts) {
+                if (s.kind != StmtKind::Assign || !s.value) continue;
+                std::vector<dc::ExprPtr> stack{s.value};
+                while (!stack.empty()) {
+                    dc::ExprPtr e = stack.back();
+                    stack.pop_back();
+                    if (!e) continue;
+                    if (e->kind == dc::Expr::Kind::Load) return true;
+                    if (e->lhs) stack.push_back(e->lhs);
+                    if (e->rhs) stack.push_back(e->rhs);
+                    if (e->selElse) stack.push_back(e->selElse);
+                    for (const auto& a : e->args) stack.push_back(a);
+                }
+            }
+            return false;
+        };
+        auto hasStore = [](const LiftedInsn& l) {
+            for (const auto& s : l.stmts)
+                if (s.kind == StmtKind::Store) return true;
+            return false;
+        };
+
+        // Pseudo-register ids: xmmN = 0x4000+N, ymm hi = 0x620+N,
+        // zmm hi2 = 0x630+N, zmm hi3 = 0x640+N, kN = 0x650+N.
+        constexpr uint32_t kXmm0 = 0x4000, kXmm1 = 0x4001, kXmm2 = 0x4002;
+        constexpr uint32_t kYmm0Hi = 0x620, kYmm1Hi = 0x621;
+        constexpr uint32_t kZmm0Hi2 = 0x630, kZmm1Hi2 = 0x631;
+        constexpr uint32_t kZmm0Hi3 = 0x640, kZmm1Hi3 = 0x641;
+        constexpr uint32_t kK0 = 0x650, kK1 = 0x651, kK3 = 0x653;
+
+        // ---- integer ALU, unmasked zmm/ymm/xmm ---------------------
+        {
+            // vpandd zmm0, zmm1, zmm2 — four 128-bit chunks assigned.
+            LiftedInsn l = lifted({0x62, 0xF1, 0x75, 0x48, 0xDB, 0xC2},
+                                  0x15000);
+            CHECK(hasAssign(l, kXmm0));
+            CHECK(hasAssign(l, kYmm0Hi));
+            CHECK(hasAssign(l, kZmm0Hi2));
+            CHECK(hasAssign(l, kZmm0Hi3));
+        }
+        lifted({0x62, 0xF1, 0x75, 0x48, 0xFC, 0xC2}, 0x15010); // vpaddb z0,z1,z2
+        lifted({0x62, 0xF1, 0xF5, 0x48, 0xD4, 0xC2}, 0x15020); // vpaddq z0,z1,z2
+        lifted({0x62, 0xF1, 0x75, 0x48, 0xE8, 0xC2}, 0x15030); // vpsubsb z0,z1,z2
+        lifted({0x62, 0xF1, 0x75, 0x48, 0xDC, 0xC2}, 0x15040); // vpaddusb z0,z1,z2
+        lifted({0x62, 0xF1, 0x75, 0x48, 0xD5, 0xC2}, 0x15050); // vpmullw z0,z1,z2
+        lifted({0x62, 0xF2, 0x75, 0x48, 0x40, 0xC2}, 0x15060); // vpmulld z0,z1,z2
+        lifted({0x62, 0xF2, 0xF5, 0x48, 0x40, 0xC2}, 0x15070); // vpmullq z0,z1,z2
+        lifted({0x62, 0xF1, 0x75, 0x48, 0xDF, 0xC2}, 0x15080); // vpandnd z0,z1,z2
+        // logic ops at ymm/xmm widths.
+        lifted({0x62, 0xF1, 0x75, 0x28, 0xEB, 0xC2}, 0x15090); // vpord ymm0,ymm1,ymm2
+        lifted({0x62, 0xF1, 0xF5, 0x08, 0xEF, 0xC2}, 0x150A0); // vpxorq xmm0,xmm1,xmm2
+
+        // ---- FP ALU -------------------------------------------------
+        lifted({0x62, 0xF1, 0x74, 0x48, 0x58, 0xC2}, 0x15100); // vaddps z0,z1,z2
+        lifted({0x62, 0xF1, 0xF5, 0x48, 0x58, 0xC2}, 0x15110); // vaddpd z0,z1,z2
+        lifted({0x62, 0xF1, 0x74, 0x48, 0x5C, 0xC2}, 0x15120); // vsubps z0,z1,z2
+        lifted({0x62, 0xF1, 0x74, 0x48, 0x59, 0xC2}, 0x15130); // vmulps z0,z1,z2
+        lifted({0x62, 0xF1, 0xF5, 0x48, 0x59, 0xC2}, 0x15140); // vmulpd z0,z1,z2
+        lifted({0x62, 0xF1, 0x74, 0x48, 0x5E, 0xC2}, 0x15150); // vdivps z0,z1,z2
+        lifted({0x62, 0xF1, 0x74, 0x48, 0x5D, 0xC2}, 0x15160); // vminps z0,z1,z2
+        lifted({0x62, 0xF1, 0xF5, 0x48, 0x5F, 0xC2}, 0x15170); // vmaxpd z0,z1,z2
+        lifted({0x62, 0xF1, 0x74, 0x48, 0x54, 0xC2}, 0x15180); // vandps z0,z1,z2
+        lifted({0x62, 0xF1, 0x74, 0x48, 0x57, 0xC2}, 0x15190); // vxorps z0,z1,z2
+        lifted({0x62, 0xF1, 0x74, 0x48, 0x56, 0xC2}, 0x151A0); // vorps z0,z1,z2
+        lifted({0x62, 0xF1, 0x74, 0x48, 0x55, 0xC2}, 0x151B0); // vandnps z0,z1,z2
+        // ymm/xmm FP forms.
+        lifted({0x62, 0xF1, 0x74, 0x28, 0x58, 0xC2}, 0x151C0); // vaddps ymm0,ymm1,ymm2
+        lifted({0x62, 0xF1, 0xF5, 0x08, 0x58, 0xC2}, 0x151D0); // vaddpd xmm0,xmm1,xmm2
+        lifted({0x62, 0xF1, 0x74, 0x28, 0x59, 0xC2}, 0x151E0); // vmulps ymm0,ymm1,ymm2
+
+        // ---- masked forms --------------------------------------------
+        {
+            // vpaddd ymm0{k4}, ymm1, ymm2 — merging mask -> Select.
+            LiftedInsn l = lifted({0x62, 0xF1, 0x75, 0x2C, 0xFE, 0xC2},
+                                  0x15200);
+            CHECK(hasAssign(l, kXmm0));
+            CHECK(hasAssign(l, kYmm0Hi));
+            CHECK(hasSelect(l));
+        }
+        {
+            // vpxord zmm0{k1}{z}, zmm0, zmm0 — zeroing mask -> Select.
+            LiftedInsn l = lifted({0x62, 0xF1, 0x7D, 0xC9, 0xEF, 0xC0},
+                                  0x15210);
+            CHECK(hasSelect(l));
+            CHECK(hasAssign(l, kXmm0));
+            CHECK(hasAssign(l, kZmm0Hi3));
+        }
+        {
+            // vpxord xmm0{k1}, xmm0, xmm0 — 128-bit masked merge.
+            LiftedInsn l = lifted({0x62, 0xF1, 0x7D, 0x09, 0xEF, 0xC0},
+                                  0x15220);
+            CHECK(hasSelect(l));
+            CHECK(hasAssign(l, kXmm0));
+        }
+        {
+            // vpxord ymm0{k2}{z}, ymm0, ymm0 — 256-bit zeroing.
+            LiftedInsn l = lifted({0x62, 0xF1, 0x7D, 0xAA, 0xEF, 0xC0},
+                                  0x15230);
+            CHECK(hasSelect(l));
+        }
+        {
+            // vpandd xmm0{k3}, xmm14, xmm2 — masked xmm ALU.
+            LiftedInsn l = lifted({0x62, 0xF1, 0x0D, 0x0B, 0xDB, 0xC2},
+                                  0x15240);
+            CHECK(hasSelect(l));
+            CHECK(hasAssign(l, kXmm0));
+        }
+        lifted({0x62, 0xF1, 0x74, 0xC9, 0x58, 0xC2}, 0x15250); // vaddps z{k1}{z}
+        lifted({0x62, 0xF1, 0x74, 0x29, 0x58, 0xC2}, 0x15260); // vaddps ymm{k1}
+        lifted({0x62, 0xF1, 0x74, 0x09, 0x58, 0xC2}, 0x15270); // vaddps xmm{k1}
+        lifted({0x62, 0xF1, 0xF5, 0x8D, 0xFB, 0xC2}, 0x15280); // vpsubq xmm{k5}{z}
+        lifted({0x62, 0xF1, 0x74, 0xAE, 0x59, 0xC2}, 0x15290); // vmulps ymm{k6}{z}
+
+        // ---- k-destination compares ----------------------------------
+        {
+            // vpcmpeqd k0, zmm1, zmm2 — writes k0 (0x650).
+            LiftedInsn l = lifted({0x62, 0xF1, 0x75, 0x48, 0x76, 0xC2},
+                                  0x15300);
+            CHECK(hasAssign(l, kK0));
+        }
+        lifted({0x62, 0xF1, 0x75, 0x48, 0x74, 0xC2}, 0x15310); // vpcmpeqb k0,z1,z2
+        lifted({0x62, 0xF1, 0x75, 0x48, 0x75, 0xC2}, 0x15320); // vpcmpeqw k0,z1,z2
+        lifted({0x62, 0xF2, 0xF5, 0x48, 0x29, 0xC2}, 0x15330); // vpcmpeqq k0,z1,z2
+        lifted({0x62, 0xF1, 0x75, 0x48, 0x64, 0xC2}, 0x15340); // vpcmpgtb k0,z1,z2
+        lifted({0x62, 0xF1, 0x75, 0x48, 0x65, 0xC2}, 0x15350); // vpcmpgtw k0,z1,z2
+        lifted({0x62, 0xF2, 0xF5, 0x48, 0x37, 0xC2}, 0x15360); // vpcmpgtq k0,z1,z2
+        {
+            // vpcmpeqd k0{k1}{z}, zmm14, zmm2 — masked k compare.
+            LiftedInsn l = lifted({0x62, 0xF1, 0x0D, 0x49, 0x76, 0xC2},
+                                  0x15370);
+            CHECK(hasAssign(l, kK0));
+            CHECK(hasSelect(l));
+        }
+        {
+            // vpcmpgtd k3{k2}, zmm1, zmm2 — masked compare into k3.
+            LiftedInsn l = lifted({0x62, 0xF1, 0x75, 0x4A, 0x66, 0xDA},
+                                  0x15380);
+            CHECK(hasAssign(l, kK3));
+        }
+
+        // ---- shifts ---------------------------------------------------
+        lifted({0x62, 0xF1, 0x7D, 0x48, 0x71, 0xF0, 0x05}, 0x15400); // vpsllw z0,z0,5
+        lifted({0x62, 0xF1, 0x7D, 0x48, 0x71, 0xD0, 0x05}, 0x15410); // vpsrlw z0,z0,5
+        lifted({0x62, 0xF1, 0x7D, 0x48, 0x71, 0xE0, 0x05}, 0x15420); // vpsraw z0,z0,5
+        lifted({0x62, 0xF1, 0x7D, 0x48, 0x72, 0xF0, 0x05}, 0x15430); // vpslld z0,z0,5
+        lifted({0x62, 0xF1, 0x7D, 0x48, 0x72, 0xD0, 0x05}, 0x15440); // vpsrld z0,z0,5
+        lifted({0x62, 0xF1, 0x7D, 0x48, 0x72, 0xE0, 0x05}, 0x15450); // vpsrad z0,z0,5
+        lifted({0x62, 0xF1, 0xFD, 0x48, 0x73, 0xF0, 0x05}, 0x15460); // vpsllq z0,z0,5
+        lifted({0x62, 0xF1, 0xFD, 0x48, 0x73, 0xD0, 0x05}, 0x15470); // vpsrlq z0,z0,5
+        lifted({0x62, 0xF1, 0xFD, 0x48, 0x72, 0xE0, 0x05}, 0x15480); // vpsraq z0,z0,5
+        lifted({0x62, 0xF1, 0x7D, 0x49, 0x71, 0xF0, 0x05}, 0x15490); // vpsllw z{k1},z0,5
+        lifted({0x62, 0xF1, 0x7D, 0x28, 0x71, 0xF0, 0x05}, 0x154A0); // vpsllw ymm0,ymm0,5
+        lifted({0x62, 0xF1, 0x7D, 0x08, 0x71, 0xE0, 0x03}, 0x154B0); // vpsraw xmm0,xmm0,3
+        // xmm/m128 count forms.
+        lifted({0x62, 0xF1, 0x7D, 0x48, 0xF1, 0xC2}, 0x154C0); // vpsllw z0,z0,xmm2
+        lifted({0x62, 0xF1, 0xFD, 0x48, 0xD3, 0xC2}, 0x154D0); // vpsrlq z0,z0,xmm2
+        lifted({0x62, 0xF1, 0x7D, 0x4A, 0xE2, 0xC2}, 0x154E0); // vpsrad z{k2},z0,xmm2
+        // variable-count forms.
+        lifted({0x62, 0xF2, 0xF5, 0x48, 0x12, 0xC2}, 0x154F0); // vpsllvw z0,z1,z2
+        lifted({0x62, 0xF2, 0x75, 0x48, 0x47, 0xC2}, 0x15500); // vpsllvd z0,z1,z2
+        lifted({0x62, 0xF2, 0xF5, 0x48, 0x47, 0xC2}, 0x15510); // vpsllvq z0,z1,z2
+        lifted({0x62, 0xF2, 0xF5, 0x48, 0x10, 0xC2}, 0x15520); // vpsrlvw z0,z1,z2
+        lifted({0x62, 0xF2, 0x75, 0x48, 0x45, 0xC2}, 0x15530); // vpsrlvd z0,z1,z2
+        lifted({0x62, 0xF2, 0xF5, 0x48, 0x45, 0xC2}, 0x15540); // vpsrlvq z0,z1,z2
+        lifted({0x62, 0xF2, 0xF5, 0x48, 0x11, 0xC2}, 0x15550); // vpsravw z0,z1,z2
+        lifted({0x62, 0xF2, 0x75, 0x48, 0x46, 0xC2}, 0x15560); // vpsravd z0,z1,z2
+        lifted({0x62, 0xF2, 0xF5, 0x48, 0x46, 0xC2}, 0x15570); // vpsravq z0,z1,z2
+        lifted({0x62, 0xF2, 0x75, 0x28, 0x47, 0xC2}, 0x15580); // vpsllvd ymm0,ymm1,ymm2
+        lifted({0x62, 0xF2, 0x75, 0x08, 0x47, 0xC2}, 0x15590); // vpsllvd xmm0,xmm1,xmm2
+        {
+            // vpsravd z0{k7}{z}, z1, z2 — masked variable shift.
+            LiftedInsn l = lifted({0x62, 0xF2, 0x75, 0xCF, 0x46, 0xC2},
+                                  0x155A0);
+            CHECK(hasSelect(l));
+            CHECK(hasAssign(l, kXmm0));
+        }
+
+        // ---- moves -----------------------------------------------------
+        lifted({0x62, 0xF1, 0x7D, 0x48, 0x6F, 0xC1}, 0x15600); // vmovdqa32 z0,z1
+        lifted({0x62, 0xF1, 0xFD, 0x48, 0x6F, 0xC1}, 0x15610); // vmovdqa64 z0,z1
+        lifted({0x62, 0xF1, 0x7F, 0x48, 0x6F, 0xC1}, 0x15620); // vmovdqu8 z0,z1
+        lifted({0x62, 0xF1, 0xFF, 0x48, 0x6F, 0xC1}, 0x15630); // vmovdqu16 z0,z1
+        lifted({0x62, 0xF1, 0x7E, 0x48, 0x6F, 0xC1}, 0x15640); // vmovdqu32 z0,z1
+        lifted({0x62, 0xF1, 0xFE, 0x48, 0x6F, 0xC1}, 0x15650); // vmovdqu64 z0,z1
+        {
+            // vmovdqu64 z0, [rax] — 512-bit load -> 4 chunk assigns.
+            LiftedInsn l = lifted({0x62, 0xF1, 0xFE, 0x48, 0x6F, 0x00},
+                                  0x15660);
+            CHECK(hasLoad(l));
+            CHECK(hasAssign(l, kXmm0));
+            CHECK(hasAssign(l, kZmm0Hi3));
+        }
+        lifted({0x62, 0xF1, 0xFE, 0x48, 0x7F, 0x00}, 0x15670); // vmovdqu64 [rax],z0
+        {
+            // vmovdqu64 z0{k1}{z}, [rax] — masked load -> Select.
+            LiftedInsn l = lifted({0x62, 0xF1, 0xFE, 0xC9, 0x6F, 0x00},
+                                  0x15680);
+            CHECK(hasLoad(l));
+            CHECK(hasSelect(l));
+        }
+        lifted({0x62, 0xF1, 0x7E, 0x08, 0x6F, 0x00}, 0x15690); // vmovdqu32 xmm0,[rax]
+        lifted({0x62, 0xF1, 0xFE, 0x28, 0x6F, 0x00}, 0x156A0); // vmovdqu64 ymm0,[rax]
+        lifted({0x62, 0xF1, 0x7E, 0x49, 0x6F, 0xC1}, 0x156B0); // vmovdqu32 z0{k1},z1
+        lifted({0x62, 0xF1, 0x7D, 0x0A, 0x6F, 0xC1}, 0x156C0); // vmovdqa32 xmm0{k2},xmm1
+
+        // ---- embedded broadcast memory operands ------------------------
+        {
+            // vpaddd z0, z1, [rax]{1to16} — broadcast dword load.
+            LiftedInsn l = lifted({0x62, 0xF1, 0x75, 0x58, 0xFE, 0x00},
+                                  0x15700);
+            CHECK(hasLoad(l));
+            CHECK(hasAssign(l, kZmm0Hi3));
+        }
+        lifted({0x62, 0xF1, 0x74, 0x58, 0x58, 0x00}, 0x15710); // vaddps z0,z1,[rax]{1to16}
+        lifted({0x62, 0xF1, 0xF5, 0x38, 0xD4, 0x00}, 0x15720); // vpaddq ymm0,ymm1,[rax]{1to4}
+
+        // ---- kmov / k-logic (VEX-encoded) ------------------------------
+        {
+            // kmovd k1, eax / kmovd eax, k1 / kmovq k2, rax.
+            LiftedInsn l = lifted({0xC5, 0xFB, 0x92, 0xC8}, 0x15800);
+            CHECK(hasAssign(l, kK1));   // k1 = 0x651
+            lifted({0xC5, 0xFB, 0x93, 0xC1}, 0x15810);              // kmovd eax,k1
+            lifted({0xC4, 0xE1, 0xFB, 0x92, 0xD0}, 0x15820);          // kmovq k2,rax
+            lifted({0xC4, 0xE1, 0xFB, 0x93, 0xC2}, 0x15830);          // kmovq rax,k2
+        }
+        lifted({0xC4, 0xE1, 0xED, 0x41, 0xCB}, 0x15840); // kandd k1,k2,k3
+        lifted({0xC4, 0xE1, 0xD4, 0x45, 0xE6}, 0x15850); // korq k4,k5,k6
+        lifted({0xC4, 0xE1, 0xFD, 0x47, 0xF9}, 0x15860); // kxord k7,k0,k1
+        lifted({0xC4, 0xE1, 0xED, 0x46, 0xCB}, 0x15870); // kxnord k1,k2,k3
+        lifted({0xC4, 0xE1, 0xD5, 0x42, 0xE6}, 0x15880); // kandnd k4,k5,k6
+        lifted({0xC4, 0xE1, 0xF9, 0x44, 0xD3}, 0x15890); // knotd k2,k3
+        lifted({0xC5, 0xED, 0x41, 0xCB}, 0x158A0);       // kandb k1,k2,k3
     }
 
     // ---- unsupported / invalid ---------------------------------------
