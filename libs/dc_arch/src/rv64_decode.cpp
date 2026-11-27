@@ -159,6 +159,19 @@ Result<void> expandRvcRv64(Addr pc, uint16_t hw, uint32_t& out) {
             return Result<void>::success();
         }
         // f3 == 3 / 7: c.ld / c.sd (RV64-only; the RV32 c.flw/c.fsw slots).
+        // f3 == 4 is RESERVED in RV64C. Unicorn executes the whole
+        // funct3=100 quadrant-0 space as a nop (verified empirically —
+        // no GPR/memory effects, no faults), so expand it to c.nop to
+        // keep the RV64 execution difftest's oracle consistent. (The
+        // previous fallthrough misdecoded it as c.sd — a real store
+        // Unicorn never performs.)
+        if (f3 == 4) {
+            out = encI(0, 0, 0, 0, 0x13);  // addi x0, x0, 0 == c.nop
+            return Result<void>::success();
+        }
+        if (f3 != 3 && f3 != 7) {
+            return fail("reserved quadrant-0 encoding");
+        }
         // uimm[5:3] = inst[12:10], uimm[7:6] = inst[6:5]; scaled by 8,
         // byte offset range 0..248.
         const uint32_t imm = (bits(12, 10) << 3) | (bits(6, 5) << 6);

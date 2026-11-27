@@ -2098,3 +2098,38 @@ if(Python3_Interpreter_FOUND)
                 --cli-build ${CMAKE_BINARY_DIR}
         COMMENT "Assembling dist/ package")
 endif()
+
+# ===========================================================================
+# RV64 execution differential test: tests/rv64_exec_difftest.py generates
+# random RV64IMAC programs (Zba/Zbb/Zbs/Zicond, FP, .d atomics, Zicsr and
+# privileged SYSTEM forms excluded — Unicorn RISCV64 lacks the first four
+# groups, verified empirically), runs them under BOTH Unicorn Engine
+# (UC_ARCH_RISCV/UC_MODE_RISCV64 — the external semantic oracle) and an
+# RV64 interpreter inside tests/rv64_emu_run.cpp (fetch ->
+# dc::rv64Backend().decode -> liftDecoded -> interpret raw IR v2 over a
+# flat memory image; libdc ships no RV64 execution engine — src/interp.cpp
+# stepInsn is RV32-only), then compares outcome class, pc, the 64-bit GPR
+# file, and an FNV-1a memory hash. The Python side exits 77 when the
+# unicorn module or the helper binary is missing, so the test skips
+# cleanly on machines without the oracle. Self-contained EOF block
+# appended to minimize merge friction.
+# ===========================================================================
+add_executable(dc_rv64_emu_run tests/rv64_emu_run.cpp)
+target_link_libraries(dc_rv64_emu_run PRIVATE dc dc_arch)
+if(MINGW)
+    target_link_options(dc_rv64_emu_run PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_rv64_emu_run POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_rv64_emu_run>")
+endif()
+
+if(Python3_Interpreter_FOUND)
+    add_test(NAME rv64_exec_difftest
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/rv64_exec_difftest.py
+            --emu $<TARGET_FILE:dc_rv64_emu_run>
+            --cases 300 --seed 12648433)
+    set_tests_properties(rv64_exec_difftest PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 120)
+endif()
