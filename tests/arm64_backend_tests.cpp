@@ -2881,6 +2881,67 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
     expectAsmFail(be, "sdot v0.4s, v1.4s, v2.s[0]");   // decoder rejects sdot
     expectAsmFail(be, "fcmla v0.4h, v1.4h, v2.h[0]");  // decoder rejects fcmla
 
+    // ---- VecThreeSame compare-lane regression (fuzz-found crash) ----------
+    // dc_fuzz --iterations 2304 --seed 1 (FUZZ_DECODE_ARCH=arm64) segfaulted
+    // inside vecThreeSameLane's compare dispatch: the copU switch was lowered
+    // by MSVC /O2 to an unchecked jump table whose index was loaded with a
+    // QWORD read of a stack slot only ever written as a DWORD — the upper
+    // dword picked up stale bytes from previous liftInsn frames and became
+    // a wild table index. The lifter now selects the BinOp at classify time
+    // (no switch). Sweep every (U,Q,sz,opc) three-same encoding through
+    // decode+format+lift, then replay an interleaved logical/cmp sequence
+    // so spill-slot reuse across calls is exercised like the fuzz stream.
+    {
+        unsigned lifted = 0;
+        for (uint32_t U = 0; U < 2; ++U)
+            for (uint32_t Q = 0; Q < 2; ++Q)
+                for (uint32_t sz = 0; sz < 4; ++sz)
+                    for (uint32_t opc = 0; opc < 32; ++opc) {
+                        // 0 Q 001110 1 sz 2 Rm 1 opc 5 1 Rn Rd ; rm=2 rn=1 rd=0
+                        const uint32_t w =
+                            0x0E000000u | 0x00200000u | 0x400u |
+                            (Q << 30) | (U << 29) | (sz << 22) |
+                            (2u << 16) | (opc << 11) | (1u << 5);
+                        auto d = be.decode(bytesOf(w), kPc);
+                        if (!d.ok) continue;
+                        (void)be.formatDecoded(*d);
+                        LiftedInsn l = be.liftDecoded(*d);
+                        CHECK(!l.stmts.empty());
+                        ++lifted;
+                    }
+        CHECK(lifted > 0);
+    }
+    {
+        // Interleaved replay: 'and' (logical three-same) spills a stack
+        // pointer through the same frame slot the compare path uses;
+        // alternating it with every cmp three-same form must stay safe.
+        const uint32_t andW = 0x4E221C20u;   // and v0.16b, v1.16b, v2.16b
+        const uint32_t cmpWs[] = {
+            0x4E223420u,  // cmgt  v0.16b, v1.16b, v2.16b  (U0 sz0 opc6)
+            0x4E623420u,  // cmgt  v0.8h,  v1.8h,  v2.8h   (U0 sz1 opc6)
+            0x4EA23420u,  // cmgt  v0.4s,  v1.4s,  v2.4s   (U0 sz2 opc6)
+            0x4EE28C20u,  // cmgt  v0.2d,  v1.2d,  v2.2d   (U0 sz3 opc17)
+            0x6E623420u,  // cmhi  v0.8h,  v1.8h,  v2.8h   (U1 sz1 opc6)
+            0x4E623C20u,  // cmge  v0.8h,  v1.8h,  v2.8h   (U0 sz1 opc7)
+            0x6E623C20u,  // cmhs  v0.8h,  v1.8h,  v2.8h   (U1 sz1 opc7)
+            0x4E628C20u,  // cmtst v0.8h,  v1.8h,  v2.8h   (U0 sz1 opc17)
+            0x6E628C20u,  // cmeq  v0.8h,  v1.8h,  v2.8h   (U1 sz1 opc17)
+            0x4EE29C20u,  // cmeq  v0.2d,  v1.2d,  v2.2d   (U0 sz3 opc19)
+            0x6EE28C20u,  // cmge  v0.2d,  v1.2d,  v2.2d   (U1 sz3 opc17)
+        };
+        for (int rep = 0; rep < 128; ++rep) {
+            for (uint32_t w : cmpWs) {
+                auto d = be.decode(bytesOf(w), kPc);
+                if (!d.ok) continue;
+                (void)be.formatDecoded(*d);
+                (void)be.liftDecoded(*d);
+            }
+            auto d = be.decode(bytesOf(andW), kPc);
+            CHECK(d.ok);
+            (void)be.liftDecoded(*d);
+        }
+    }
+
     // ---- backendFor() self-registration --------------------------------------
     CHECK(dc::backendFor(dc::ArchId::AARCH64) == &be);
 

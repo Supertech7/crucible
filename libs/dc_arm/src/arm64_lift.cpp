@@ -270,7 +270,12 @@ bool vecThreeSameLane(const Insn& in, LiftedInsn& out) {
     };
     std::vector<ExprPtr> la = lanesOf(va), lb = lanesOf(vb), lr;
     BinOp bop = BinOp::Add;
-    bool isCmp = false; uint32_t copU = 0;      // 0 eq 1 ne 2 lt 3 le 4 gt 5 ge
+    // Compare predicate chosen directly at classify time (was a copU code +
+    // switch: MSVC /O2 lowered that switch to an unchecked jump table whose
+    // index was loaded with a QWORD stack load — the slot's upper dword was
+    // never written on the dword-store paths and picked up stale stack data
+    // from prior liftInsn frames, producing a wild jump-table index).
+    bool isCmp = false; BinOp cop = BinOp::Eq; bool isCmtst = false;
     bool logical = false; int lOp = 0;          // 0 and 1 orr 2 eor 3 bic-ish
     bool fp = false; bool isD = false;
     bool isMinMax = false; bool wantMax = false; bool wantS = true;
@@ -297,9 +302,12 @@ bool vecThreeSameLane(const Insn& in, LiftedInsn& out) {
     else if (m == "cmgt" || m == "cmge" || m == "cmhi" || m == "cmhs" ||
              m == "cmeq" || m == "cmtst") {
         isCmp = true;
-        if (m == "cmgt") copU = 4; else if (m == "cmge") copU = 5;
-        else if (m == "cmhi") { copU = 6; } else if (m == "cmhs") { copU = 7; }
-        else if (m == "cmeq") copU = 0; else copU = 1;  // cmtst ~ ne-of-and
+        if (m == "cmgt") cop = BinOp::Gt;
+        else if (m == "cmge") cop = BinOp::Ge;
+        else if (m == "cmhi") cop = BinOp::GtU;
+        else if (m == "cmhs") cop = BinOp::GeU;
+        else if (m == "cmeq") cop = BinOp::Eq;
+        else { cop = BinOp::Ne; isCmtst = true; }  // cmtst ~ ne-of-and
         wantS = (U == 0);   // U=0 signed cmps, U=1 unsigned (approx)
     }
     else if (m == "smax" || m == "smin" || m == "umax" || m == "umin") {
@@ -410,19 +418,12 @@ bool vecThreeSameLane(const Insn& in, LiftedInsn& out) {
                          : BinOp::Xor, a, b);
             }
         } else if (isCmp) {
-            BinOp c = BinOp::Eq;
-            switch (copU) {
-                case 0: c = BinOp::Eq; break; case 1: c = BinOp::Ne; break;
-                case 4: c = BinOp::Gt; break; case 5: c = BinOp::Ge; break;
-                case 6: c = BinOp::GtU; break; case 7: c = BinOp::GeU; break;
-                default: c = BinOp::Ne; break;
-            }
-            if (copU == 1 && m == "cmtst") {
+            if (isCmtst) {
                 ExprPtr t = Expr::makeBin(BinOp::And, a, b);
                 r = Expr::makeSelect(Expr::makeBin(BinOp::Ne, t, vZero(esz)),
                                      vOnes(esz), vZero(esz));
             } else {
-                r = vCmpLane(c, a, b, esz, true);
+                r = vCmpLane(cop, a, b, esz, true);
             }
         } else if (isMinMax) {
             // smax/smin/umax/umin: Select(a CMP b, a, b).
