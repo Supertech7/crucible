@@ -42,6 +42,7 @@
 // every supported container magic are used, so the harness is useful
 // out of the box.
 
+#include "dc/arch_backend.hpp"
 #include "dc/archive.hpp"
 #include "dc/cheader.hpp"
 #include "dc/collab.hpp"
@@ -417,6 +418,268 @@ std::vector<std::vector<uint8_t>> syntheticSeeds() {
             "{\"id\":9,\"method\":\"ping\",\"params\":{\"deep\":[[[[[]]]]]}}\n";
         addBytes(std::vector<uint8_t>(rpc, rpc + std::strlen(rpc)));
     }
+    // ---- PE32+ with a real import directory ----
+    // One ".rdata" section (RVA 0x1000 == file off 0x200) carrying an
+    // IMAGE_IMPORT_DESCRIPTOR for KERNEL32.dll!ExitProcess plus the
+    // ILT/IAT thunk arrays and IMAGE_IMPORT_BY_NAME — exercises
+    // pe.cpp parseImports/walkImportThunks and JumpSlot reloc emission
+    // through BinaryImage::load. Data directory 1 (import) -> RVA 0x1000.
+    {
+        std::vector<uint8_t> p(0x600, 0);
+        p[0] = 'M'; p[1] = 'Z';
+        auto p16 = [&](size_t o, uint16_t v) {
+            p[o] = v & 0xFF; p[o + 1] = (v >> 8) & 0xFF;
+        };
+        auto p32 = [&](size_t o, uint32_t v) {
+            for (int i = 0; i < 4; i++) p[o + i] = (v >> (8 * i)) & 0xFF;
+        };
+        auto p64 = [&](size_t o, uint64_t v) {
+            for (int i = 0; i < 8; i++) p[o + i] = (v >> (8 * i)) & 0xFF;
+        };
+        p32(0x3C, 0x80);                    // e_lfanew
+        const size_t pe = 0x80;
+        p[pe] = 'P'; p[pe + 1] = 'E'; p[pe + 2] = 0; p[pe + 3] = 0;
+        p16(pe + 4, 0x8664);                // Machine AMD64
+        p16(pe + 6, 1);                     // NumberOfSections
+        p16(pe + 20, 0xF0);                 // SizeOfOptionalHeader
+        p16(pe + 22, 0x22);                 // Characteristics
+        const size_t opt = pe + 24;         // 0x98
+        p16(opt + 0, 0x20B);                // PE32+ magic
+        p32(opt + 16, 0x1000);              // AddressOfEntryPoint
+        p64(opt + 24, 0x400000);            // ImageBase
+        p32(opt + 32, 0x1000);              // SectionAlignment
+        p32(opt + 36, 0x200);               // FileAlignment
+        p32(opt + 60, 0x200);               // SizeOfHeaders
+        p32(opt + 108, 16);                 // NumberOfRvaAndSizes
+        // Data directory[1] (import) at opt+112+8 = 0x110.
+        p32(opt + 112 + 8 + 0, 0x1000);     // RVA
+        p32(opt + 112 + 8 + 4, 40);         // size: 2 descriptors
+        // Section header at opt+0xF0 = 0x188 (40 bytes).
+        const size_t sh = opt + 0xF0;
+        const char* sname = ".rdata";
+        for (int i = 0; i < 6; i++) p[sh + i] = sname[i];
+        p32(sh + 8, 0x200);                 // VirtualSize
+        p32(sh + 12, 0x1000);               // VirtualAddress (RVA)
+        p32(sh + 16, 0x200);                // SizeOfRawData
+        p32(sh + 20, 0x200);                // PointerToRawData
+        p32(sh + 36, 0x40000040);           // MEM_READ|MEM_WRITE|INIT_DATA
+        // Raw section data at file off 0x200 == RVA 0x1000.
+        const size_t raw = 0x200;
+        auto rva2off = [&](uint32_t rva) { return raw + (rva - 0x1000); };
+        // IMAGE_IMPORT_DESCRIPTOR @RVA 0x1000 (20 bytes), then a
+        // 20-byte all-zero terminator descriptor.
+        p32(rva2off(0x1000) + 0, 0x1060);   // OriginalFirstThunk (ILT)
+        p32(rva2off(0x1000) + 12, 0x1040);  // Name (DLL)
+        p32(rva2off(0x1000) + 16, 0x1070);  // FirstThunk (IAT)
+        // IMAGE_IMPORT_BY_NAME @RVA 0x1030: u16 hint + "ExitProcess".
+        p[rva2off(0x1030) + 0] = 0; p[rva2off(0x1030) + 1] = 0;
+        const char* fn = "ExitProcess";
+        for (size_t i = 0; i <= std::strlen(fn); i++)
+            p[rva2off(0x1030) + 2 + i] = fn[i];
+        // "KERNEL32.dll" @RVA 0x1040.
+        const char* dll = "KERNEL32.dll";
+        for (size_t i = 0; i <= std::strlen(dll); i++)
+            p[rva2off(0x1040) + i] = dll[i];
+        // ILT @RVA 0x1060 and IAT @RVA 0x1070: one u64 thunk -> 0x1030
+        // each, then a zero terminator.
+        p64(rva2off(0x1060), 0x1030);
+        p64(rva2off(0x1070), 0x1030);
+        addBytes(p);
+    }
+    // ---- Mach-O 64 (arm64) with real load commands ----
+    // MH_MAGIC_64 header + LC_SEGMENT_64(__TEXT,__text) + LC_SYMTAB +
+    // LC_LOAD_DYLIB — exercises macho.cpp's load-command walk, nlist_64
+    // symbol parse, and dylib import naming.
+    {
+        std::vector<uint8_t> m(0x400, 0);
+        auto m32 = [&](size_t o, uint32_t v) {
+            for (int i = 0; i < 4; i++) m[o + i] = (v >> (8 * i)) & 0xFF;
+        };
+        auto m64 = [&](size_t o, uint64_t v) {
+            for (int i = 0; i < 8; i++) m[o + i] = (v >> (8 * i)) & 0xFF;
+        };
+        // mach_header_64 (32 bytes), little-endian.
+        m[0] = 0xCF; m[1] = 0xFA; m[2] = 0xED; m[3] = 0xFE;
+        m32(4, 0x0100000C);               // CPU_TYPE_ARM64
+        m32(8, 0);                        // cpusubtype
+        m32(12, 2);                       // MH_EXECUTE
+        m32(16, 3);                       // ncmds
+        m32(20, 152 + 24 + 56);           // sizeofcmds
+        m32(24, 0);                       // flags
+        m32(28, 0);                       // reserved
+        size_t o = 32;
+        // LC_SEGMENT_64 (cmdsize 72 + 80*1 section).
+        m32(o + 0, 0x19);                 // LC_SEGMENT_64
+        m32(o + 4, 152);
+        const char* seg = "__TEXT";
+        for (int i = 0; i < 6; i++) m[o + 8 + i] = seg[i];
+        m64(o + 24, 0);                   // vmaddr
+        m64(o + 32, 0x1000);              // vmsize
+        m64(o + 40, 0);                   // fileoff
+        m64(o + 48, 0x400);               // filesize
+        m32(o + 56, 7);                   // maxprot
+        m32(o + 60, 5);                   // initprot
+        m32(o + 64, 1);                   // nsects
+        m32(o + 68, 0);                   // flags
+        // section_64 @ o+72.
+        const char* sn = "__text";
+        for (int i = 0; i < 6; i++) m[o + 72 + i] = sn[i];
+        const char* sg = "__TEXT";
+        for (int i = 0; i < 6; i++) m[o + 80 + i] = sg[i];
+        m64(o + 96, 0);                   // addr
+        m64(o + 104, 0x100);              // size
+        m32(o + 112, 0x200);              // offset
+        m32(o + 116, 4);                  // align
+        m32(o + 120, 0);                  // reloff
+        m32(o + 124, 0);                  // nreloc
+        m32(o + 128, 0);                  // flags
+        m32(o + 132, 0);                  // reserved1
+        m32(o + 136, 0);                  // reserved2
+        m32(o + 140, 0);                  // reserved3
+        o += 152;
+        // LC_SYMTAB: one nlist_64 "_main" at file off 0x300.
+        m32(o + 0, 0x2);                  // LC_SYMTAB
+        m32(o + 4, 24);
+        m32(o + 8, 0x300);                // symoff
+        m32(o + 12, 1);                   // nsyms
+        m32(o + 16, 0x320);               // stroff
+        m32(o + 20, 16);                  // strsize
+        o += 24;
+        // LC_LOAD_DYLIB: "/usr/lib/libSystem.B.dylib".
+        m32(o + 0, 0xC);                  // LC_LOAD_DYLIB
+        m32(o + 4, 56);
+        m32(o + 8, 24);                   // name offset
+        const char* lib = "/usr/lib/libSystem.B.dylib";
+        for (size_t i = 0; i <= std::strlen(lib); i++)
+            m[o + 24 + i] = lib[i];
+        o += 56;
+        // nlist_64 @0x300: strx=1 ("_main"), type=N_SECT|N_EXT, sect=1,
+        // value=0.
+        m32(0x300, 1);                    // n_strx
+        m[0x304] = 0x0F;                  // N_SECT|N_EXT|N_PEXT
+        m[0x305] = 1;                     // n_sect
+        m[0x306] = 0; m[0x307] = 0;       // n_desc
+        m64(0x308, 0);                    // n_value
+        // string table @0x320: "\0_main\0..."
+        const char* st = "\0_main\0";
+        for (size_t i = 0; i < std::strlen(st) + 1; i++)
+            m[0x320 + i] = st[i];
+        addBytes(m);
+    }
+    // ---- DWARF4 seed: one buffer that is simultaneously a valid
+    // .debug_info unit, .debug_abbrev table, and .debug_line program —
+    // parseDwarfSections is fed the same span for all sections, so the
+    // seed uses SHARED offsets: unit header's abbrev_offset and the CU
+    // DIE's DW_AT_stmt_list index into the same buffer. Mutations that
+    // preserve the three sub-structures reach deep into the DIE walk
+    // and line-program interpreter.
+    {
+        std::vector<uint8_t> d(0x100, 0);
+        auto u8 = [&](size_t o, uint8_t v) { d[o] = v; };
+        auto u16 = [&](size_t o, uint16_t v) {
+            d[o] = v & 0xFF; d[o + 1] = (v >> 8) & 0xFF;
+        };
+        auto u32 = [&](size_t o, uint32_t v) {
+            for (int i = 0; i < 4; i++) d[o + i] = (v >> (8 * i)) & 0xFF;
+        };
+        auto u64 = [&](size_t o, uint64_t v) {
+            for (int i = 0; i < 8; i++) d[o + i] = (v >> (8 * i)) & 0xFF;
+        };
+        size_t o = 0;
+        // .debug_info @0: unit_length covers version..end of unit.
+        // Header: version=4, abbrev_offset=0x48, addr_size=8.
+        u32(o + 0, 0);                      // unit_length (patched below)
+        u16(o + 4, 4);                     // DWARF version
+        u32(o + 6, 0x48);                  // abbrev_offset -> 0x48
+        u8(o + 10, 8);                     // addr_size
+        o += 11;
+        // CU DIE (abbrev code 1, HAS children): attrs in abbrev order —
+        //   DW_AT_name      FORM_string      "main.c"
+        //   DW_AT_stmt_list FORM_sec_offset  0x88
+        //   DW_AT_low_pc    FORM_addr        0x1000
+        //   DW_AT_high_pc   FORM_addr        0x1010
+        u8(o++, 0x01);                     // abbrev code (uleb)
+        const char* nm = "main.c";
+        for (size_t i = 0; i <= std::strlen(nm); i++) d[o++] = nm[i];
+        u32(o, 0x88); o += 4;               // stmt_list -> line @0x88
+        u64(o, 0x1000); o += 8;             // low_pc
+        u64(o, 0x1010); o += 8;             // high_pc
+        // Child DIE (abbrev code 2 = DW_TAG_subprogram, no children):
+        //   DW_AT_name      FORM_string  "main"
+        //   DW_AT_low_pc    FORM_addr    0x1000
+        //   DW_AT_high_pc   FORM_addr    0x1010
+        //   DW_AT_decl_file FORM_data1   1
+        //   DW_AT_decl_line FORM_data1   7
+        u8(o++, 0x02);                     // abbrev code
+        const char* fnm = "main";
+        for (size_t i = 0; i <= std::strlen(fnm); i++) d[o++] = fnm[i];
+        u64(o, 0x1000); o += 8;
+        u64(o, 0x1010); o += 8;
+        u8(o++, 1);                        // decl_file -> "main.c"
+        u8(o++, 7);                        // decl_line
+        u8(o++, 0x00);                     // end of CU children list
+        u8(o++, 0x00);                     // top-level terminator
+        // unit_length = bytes after the length field = o - 4.
+        u32(0, static_cast<uint32_t>(o - 4));
+        // .debug_abbrev @0x48: code 1 = DW_TAG_compile_unit WITH children,
+        // code 2 = DW_TAG_subprogram, then code 0.
+        o = 0x48;
+        u8(o++, 0x01);                      // abbrev code 1
+        u8(o++, 0x11);                      // DW_TAG_compile_unit
+        u8(o++, 0x01);                      // children: yes
+        u8(o++, 0x03); u8(o++, 0x08);       // DW_AT_name / FORM_string
+        u8(o++, 0x10); u8(o++, 0x17);       // DW_AT_stmt_list / FORM_sec_offset
+        u8(o++, 0x11); u8(o++, 0x01);       // DW_AT_low_pc / FORM_addr
+        u8(o++, 0x12); u8(o++, 0x01);       // DW_AT_high_pc / FORM_addr
+        u8(o++, 0x00); u8(o++, 0x00);       // attr terminator
+        u8(o++, 0x02);                      // abbrev code 2
+        u8(o++, 0x2E);                      // DW_TAG_subprogram
+        u8(o++, 0x00);                      // no children
+        u8(o++, 0x03); u8(o++, 0x08);       // DW_AT_name / FORM_string
+        u8(o++, 0x11); u8(o++, 0x01);       // DW_AT_low_pc / FORM_addr
+        u8(o++, 0x12); u8(o++, 0x01);       // DW_AT_high_pc / FORM_addr
+        u8(o++, 0x3A); u8(o++, 0x0B);       // DW_AT_decl_file / FORM_data1
+        u8(o++, 0x3B); u8(o++, 0x0B);       // DW_AT_decl_line / FORM_data1
+        u8(o++, 0x00); u8(o++, 0x00);       // attr terminator
+        u8(o++, 0x00);                      // abbrev table terminator
+        // .debug_line @0x88: DWARF4 line unit — header then a tiny
+        // program (set_address 0x1000, copy, end_sequence).
+        o = 0x88;
+        const size_t lineStart = o;
+        u32(o + 0, 0);                      // unit_length (patched below)
+        u16(o + 4, 4);                      // version
+        const size_t hdrLenOff = o + 6;
+        o += 10;                            // skip unit_length+version+header_length
+        // header proper (counts toward header_length):
+        u8(o++, 1);                         // minimum_instruction_length
+        u8(o++, 1);                         // maximum_operations_per_instruction
+        u8(o++, 1);                         // default_is_stmt
+        u8(o++, 0xFB);                      // line_base (-5)
+        u8(o++, 14);                        // line_range
+        u8(o++, 13);                        // opcode_base
+        // standard_opcode_lengths[12]
+        static const uint8_t sol[12] = {0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1};
+        for (uint8_t b : sol) u8(o++, b);
+        // include_directories: empty terminator only.
+        u8(o++, 0);
+        // file_names: "main.c", dir=0, time=0, size=0, then terminator.
+        const char* lf = "main.c";
+        for (size_t i = 0; i <= std::strlen(lf); i++) d[o++] = lf[i];
+        u8(o++, 0); u8(o++, 0); u8(o++, 0); // dir idx, mtime, size (uleb)
+        u8(o++, 0);                         // file table terminator
+        // program: header_length counts bytes from after the
+        // header_length field to the first program byte.
+        const size_t progStart = o;
+        const size_t hdrLen = progStart - (lineStart + 10);
+        u32(hdrLenOff, static_cast<uint32_t>(hdrLen));
+        // DW_LNE_set_address 0x1000 (extended opcode, 8-byte addr).
+        u8(o++, 0x00); u8(o++, 0x09); u8(o++, 0x02);
+        u64(o, 0x1000); o += 8;
+        u8(o++, 0x01);                      // DW_LNS_copy -> row @0x1000
+        u8(o++, 0x00); u8(o++, 0x01); u8(o++, 0x01);  // end_sequence
+        u32(lineStart, static_cast<uint32_t>(o - lineStart - 4));
+        addBytes(d);
+    }
     return seeds;
 }
 
@@ -447,8 +710,17 @@ const char* kMagics[] = {
     "SQLite format 3\0",
     "DCRTRACE", "RTYP", "DCPJ",
 };
-constexpr size_t kMagicLens[] = {4, 2, 4, 8, 8, 4, 4, 4, 4, 4, 4, 4, 28, 16,
+// Lengths must parallel kMagics exactly (16 entries). A previous
+// revision carried a stray extra 4 here, shifting every length after
+// index 10 — "DCRTRACE" was read with len 16 and "SQLite format 3\0"
+// with len 28, overflowing the string literals in memcpy (ASan:
+// global-buffer-overflow in mutate()).
+constexpr size_t kMagicLens[] = {4, 2, 4, 8, 8, 4, 4, 4, 4, 4, 4, 28, 16,
                                  8, 4, 4};
+static_assert(
+    sizeof(kMagics) / sizeof(kMagics[0]) ==
+        sizeof(kMagicLens) / sizeof(kMagicLens[0]),
+    "kMagics/kMagicLens length mismatch");
 
 // Go pclntab magics as raw LE bytes.
 const uint8_t kGoMagics[][4] = {
@@ -479,7 +751,7 @@ std::vector<uint8_t> mutate(const std::vector<uint8_t>& seed, Rng& rng,
     std::vector<uint8_t> b = seed;
     const int ops = 1 + static_cast<int>(rng.below(7));
     for (int i = 0; i < ops; i++) {
-        const int op = static_cast<int>(rng.below(18));
+        const int op = static_cast<int>(rng.below(21));
         switch (op) {
         case 0: {  // set random byte
             if (b.empty()) break;
@@ -647,6 +919,94 @@ std::vector<uint8_t> mutate(const std::vector<uint8_t>& seed, Rng& rng,
             b.insert(b.begin() + static_cast<long>(off), blk.begin(), blk.end());
             break;
         }
+        case 18: {  // ELF-aware poke: header offset/count fields
+            if (b.size() < 52 || b[0] != 0x7F || b[1] != 'E' ||
+                b[2] != 'L' || b[3] != 'F') break;
+            const bool is64 = b[4] == 2;
+            const bool be = b.size() > 5 && b[5] == 2;
+            // Fields: e_phoff, e_shoff (addr-width) then the five u16
+            // table descriptors (phentsize, phnum, shentsize, shnum,
+            // shstrndx). 32/64-bit layouts differ.
+            static const size_t kOff64[7] = {32, 40, 54, 56, 58, 60, 62};
+            static const size_t kOff32[7] = {28, 32, 42, 44, 46, 48, 50};
+            const int fi = static_cast<int>(rng.below(7));
+            const size_t off = is64 ? kOff64[fi] : kOff32[fi];
+            const int w = fi < 2 ? (is64 ? 8 : 4) : 2;
+            if (off + static_cast<size_t>(w) > b.size()) break;
+            const uint64_t v = kInteresting64[rng.below(
+                sizeof(kInteresting64) / sizeof(kInteresting64[0]))];
+            if (be) putBE(b, off, v, w);
+            else putLE(b, off, v, w);
+            break;
+        }
+        case 19: {  // PE-aware poke: COFF/optional-header fields
+            if (b.size() < 0x40 || b[0] != 'M' || b[1] != 'Z') break;
+            uint32_t lf = 0;
+            for (int i = 0; i < 4; i++)
+                lf |= uint32_t(b[0x3C + i]) << (8 * i);
+            if (lf > b.size() || lf + 24 > b.size() ||
+                b[lf] != 'P' || b[lf + 1] != 'E') break;
+            const size_t opt = lf + 24;
+            const int what = static_cast<int>(rng.below(10));
+            auto w16 = [&](size_t o, uint16_t v) {
+                if (o + 2 <= b.size()) {
+                    b[o] = v & 0xFF; b[o + 1] = (v >> 8) & 0xFF;
+                }
+            };
+            auto w32 = [&](size_t o, uint32_t v) {
+                for (int i = 0; i < 4 && o + i < b.size(); i++)
+                    b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+            };
+            const uint32_t v = static_cast<uint32_t>(kInteresting64[rng.below(
+                sizeof(kInteresting64) / sizeof(kInteresting64[0]))]);
+            switch (what) {
+            case 0: w16(lf + 4, static_cast<uint16_t>(v)); break;   // Machine
+            case 1: w16(lf + 6, static_cast<uint16_t>(v)); break;   // NumSections
+            case 2: w16(lf + 20, static_cast<uint16_t>(v)); break;  // SizeOptHdr
+            case 3: w16(lf + 22, static_cast<uint16_t>(v)); break;  // Charact.
+            case 4: w16(opt + 0, static_cast<uint16_t>(v)); break;  // opt magic
+            case 5: w32(opt + 16, v); break;                        // entry RVA
+            case 6: w32(opt + 60, v); break;                        // SizeOfHeaders
+            case 7: {  // NumberOfRvaAndSizes (PE32 +96 / PE32+ +108)
+                const bool is64 = opt + 0 < b.size() &&
+                                  b[opt] == 0x0B && b[opt + 1] == 0x20;
+                w32(opt + (is64 ? 108 : 92), v);
+                break;
+            }
+            case 8:
+            case 9: {  // a data-directory RVA or size entry
+                const bool is64 = opt + 0 < b.size() &&
+                                  b[opt] == 0x0B && b[opt + 1] == 0x20;
+                const size_t db = opt + (is64 ? 112 : 96);
+                const size_t e = db + rng.below(16) * 8 +
+                                 (what == 9 ? 4 : 0);
+                if (e + 4 <= b.size()) w32(e, v);
+                break;
+            }
+            }
+            break;
+        }
+        case 20: {  // Mach-O-aware poke: ncmds/sizeofcmds + first cmd
+            if (b.size() < 40) break;
+            // Thin magics only: 0xCE/0xCF lead byte = little-endian file,
+            // 0xFE lead = big-endian (CIGAM); fat headers start CA/BE.
+            const bool le = b[0] == 0xCE || b[0] == 0xCF;
+            if (!le && b[0] != 0xFE) break;
+            const bool is64 = b[0] == 0xCF ||
+                              (b[0] == 0xFE && b[3] == 0xCF);
+            // Fields: ncmds@16, sizeofcmds@20 (always u32), then the
+            // first load command's cmd@hdrSize and cmdsize@+4.
+            const size_t hdrSize = is64 ? 32 : 28;
+            static const size_t kRel[4] = {16, 20, 0, 4};
+            const int fi = static_cast<int>(rng.below(4));
+            const size_t off = fi < 2 ? kRel[fi] : hdrSize + kRel[fi];
+            if (off + 4 > b.size()) break;
+            const uint64_t v = kInteresting64[rng.below(
+                sizeof(kInteresting64) / sizeof(kInteresting64[0]))];
+            if (le) putLE(b, off, v, 4);
+            else putBE(b, off, v, 4);
+            break;
+        }
         }
         if (b.size() > maxLen) b.resize(maxLen);
     }
@@ -674,7 +1034,8 @@ struct Stats {
              parsedArchive = 0, parsedPcln = 0, parsedC = 0,
              parsedReproj = 0, gdbDispatches = 0,
              parsedTrace = 0, parsedProject = 0, parsedRetypes = 0,
-             parsedReops = 0, parsedRpc = 0;
+             parsedReops = 0, parsedRpc = 0, insnsDecoded = 0,
+             retypesRoundTrips = 0;
 };
 
 // Stub --rpc method dispatcher for fuzzing the wire format (dc::rpcproto):
@@ -814,11 +1175,25 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
 
     mark("DWARF sections ");
     // ---- DWARF sections (mutant bytes as .debug_info/.debug_abbrev/...) ----
+    // Call 1 feeds the whole mutant as every section (shared-offset
+    // seeds rely on this). Call 2 partitions the buffer into four
+    // quarters so info/abbrev/str/line live in independent offset
+    // domains — mutations then explore both layouts.
     try {
         (void)parseDwarfSections(
             std::span<const uint8_t>(buf), std::span<const uint8_t>(buf),
             std::span<const uint8_t>(buf), std::span<const uint8_t>(buf),
             std::span<const uint8_t>(buf));
+        if (buf.size() >= 64) {
+            const size_t q = buf.size() / 4;
+            auto part = [&](size_t i) {
+                return std::span<const uint8_t>(
+                    buf.data() + i * q,
+                    (i == 3) ? buf.size() - i * q : q);
+            };
+            (void)parseDwarfSections(part(0), part(1), part(2), part(2),
+                                     part(3));
+        }
     } catch (...) {
     }
 
@@ -934,9 +1309,69 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
 
     mark(".retypes type archive ");
     // ---- .retypes type archive ("RTYP" binary records) ----
+    // On a successful parse, serialize the rebuilt TypeFactory back to
+    // canonical bytes and re-parse: the serialize->parse->serialize
+    // fixpoint claim plus materialization of fuzz-influenced records.
     try {
         Result<RetypesArchive> rt = parseRetypes(buf);
-        if (rt) st.parsedRetypes++;
+        if (rt) {
+            st.parsedRetypes++;
+            Result<std::vector<uint8_t>> ser = serializeRetypes(rt->tf);
+            if (ser) {
+                Result<RetypesArchive> rt2 = parseRetypes(*ser);
+                if (rt2) st.retypesRoundTrips++;
+            }
+        }
+    } catch (...) {
+    }
+
+    // Optional bisection knobs: FUZZ_NO_DECODE skips the multi-arch
+    // decode/format/lift block, FUZZ_DECODE_ARCH=<id> limits it to one
+    // backend (rv32|rv64|x64|arm64). For crash isolation only.
+    mark("arch decode/format/lift ");
+    // ---- IArchBackend decode -> formatDecoded -> liftDecoded ----
+    // Streams the mutant bytes through every linked backend (RV32, RV64,
+    // x86-64, AArch64): decode consumes insn-length bytes per step, so
+    // truncated/garbage tails exercise the short-read and undecodable
+    // paths. Capped per backend to keep the harness fast.
+    try {
+        const IArchBackend* all[] = {
+            &rv32Backend(), &rv64Backend(), &x64Backend(), &arm64Backend()};
+        const char* only = std::getenv("FUZZ_DECODE_ARCH");
+        std::vector<const IArchBackend*> kBackends;
+        for (const IArchBackend* be : all) {
+            if (!only || std::strcmp(only, be->archInfo().name.c_str()) == 0)
+                kBackends.push_back(be);
+        }
+        if (std::getenv("FUZZ_NO_DECODE") != nullptr) kBackends.clear();
+        auto runStream = [&](std::span<const uint8_t> bytes, Addr base) {
+            for (const IArchBackend* be : kBackends) {
+                std::span<const uint8_t> rest = bytes;
+                Addr pc = base;
+                for (int n = 0; n < 24 &&
+                                rest.size() >= be->minInsnBytes(); ++n) {
+                    Result<DecodedInsn> d = be->decode(rest, pc);
+                    if (!d) break;
+                    const size_t used = d->bytes.size();
+                    if (used == 0 || used > rest.size() ||
+                        used > be->maxInsnBytes()) break;
+                    (void)be->formatDecoded(*d);
+                    (void)be->liftDecoded(*d);
+                    st.insnsDecoded++;
+                    rest = rest.subspan(used);
+                    pc += used;
+                }
+            }
+        };
+        runStream(std::span<const uint8_t>(buf), 0x10000);
+        // A second pass from a mutant-derived offset diversifies the
+        // byte alignment each ISA sees.
+        if (buf.size() > 96) {
+            const size_t off = 16 + (buf[0] % (buf.size() - 80));
+            runStream(std::span<const uint8_t>(buf.data() + off,
+                                               buf.size() - off),
+                      0x20000 + off);
+        }
     } catch (...) {
     }
 
@@ -1069,6 +1504,8 @@ int main(int argc, char** argv) {
                       << " retypes=" << st.parsedRetypes
                       << " reops=" << st.parsedReops
                       << " rpc=" << st.parsedRpc
+                      << " insns=" << st.insnsDecoded
+                      << " rtrt=" << st.retypesRoundTrips
                       << " gdb=" << st.gdbDispatches << "\n";
         }
     }

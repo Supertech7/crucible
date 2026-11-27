@@ -1892,3 +1892,56 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(collab_daemon_cli PROPERTIES
         FIXTURES_REQUIRED sample_elf TIMEOUT 180)
 endif()
+
+# ===========================================================================
+# dc_fuzz coverage extension: multi-arch decode/format/lift target.
+# tests/fuzz/fuzz_driver.cpp now streams mutant bytes through the
+# IArchBackend decode -> formatDecoded -> liftDecoded pipeline for all
+# four backends (RV32/RV64 via dc_arch, x86-64 via dc_x86, AArch64 via
+# dc_arm) plus ELF/PE/Mach-O/DWARF-aware mutators and a .retypes
+# serialize->parse round-trip. dc_fuzz previously linked only `dc`,
+# which does not pull in dc_x86/dc_arm objects, so the x64/arm64
+# backends would be unavailable symbols. Self-contained EOF block
+# appended to minimize merge friction; no existing lines modified.
+# ===========================================================================
+target_link_libraries(dc_fuzz PRIVATE dc_x86 dc_arm)
+
+# ===========================================================================
+# Sanitizer coverage for the dc_fuzz decode target: the existing
+# DC_FUZZ_SANITIZE block instruments only `dc` + `dc_fuzz`, but the new
+# decode/format/lift path executes inside dc_arch/dc_x86/dc_arm objects,
+# which would escape instrumentation. Instrument those backend libs too
+# when the option is enabled (no-op otherwise). Self-contained EOF block.
+# ===========================================================================
+if(DC_FUZZ_SANITIZE)
+    if(MSVC)
+        target_compile_options(dc_arch PRIVATE /fsanitize=address)
+        target_compile_options(dc_x86 PRIVATE /fsanitize=address)
+        target_compile_options(dc_arm PRIVATE /fsanitize=address)
+        target_link_options(dc_x86 PRIVATE /fsanitize=address)
+        target_link_options(dc_arm PRIVATE /fsanitize=address)
+    else()
+        target_compile_options(dc_arch PRIVATE
+            -fsanitize=address,undefined -fno-omit-frame-pointer -g)
+        target_compile_options(dc_x86 PRIVATE
+            -fsanitize=address,undefined -fno-omit-frame-pointer -g)
+        target_compile_options(dc_arm PRIVATE
+            -fsanitize=address,undefined -fno-omit-frame-pointer -g)
+        target_link_options(dc_x86 PRIVATE -fsanitize=address,undefined)
+        target_link_options(dc_arm PRIVATE -fsanitize=address,undefined)
+    endif()
+endif()
+
+# ===========================================================================
+# dc_fuzz deeper smoke: the stock dc_fuzz_smoke runs only 200 iterations
+# over the built-in synthetic seeds (~5 s). This companion test runs the
+# same harness over the on-disk corpus (tests/fuzz/corpus: real/sample
+# ELFs, .reproj, plus the hand-crafted PE-import/Mach-O/DWARF seeds) for
+# 1200 iterations at a bounded mutant size — measured ~80 s on a dev
+# box, inside the 120 s timeout. Append-only; the original smoke test
+# is untouched.
+# ===========================================================================
+add_test(NAME dc_fuzz_smoke_corpus
+    COMMAND dc_fuzz --iterations 1200 --seed 7 --max-len 65536
+            --corpus-dir ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus)
+set_tests_properties(dc_fuzz_smoke_corpus PROPERTIES TIMEOUT 120)
