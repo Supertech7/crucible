@@ -573,5 +573,37 @@ static const char* const kVecIdxName[2][32][4] = {
   },
 };
 
+// ---- '01110' shared helpers ------------------------------------------------
+// The AdvSIMD copy ops (dup/ins/mov/umov/smov) pack the element size and
+// lane index into imm5 = bits[20:16]: element size is 8 << ctz(imm5)
+// (b/h/s/d) and the index is imm5 >> (eszCode + 1). imm5 == 0 or with all
+// low-4 bits clear (.q / .x forms) is unallocated.
+inline bool vecImm5Elem(uint32_t imm5, uint32_t& eszCode, uint32_t& index) {
+    if (imm5 == 0 || (imm5 & 0xf) == 0) return false;
+    uint32_t tz = 0;
+    while (!((imm5 >> tz) & 1)) ++tz;      // ctz, 0..3 here
+    eszCode = tz;
+    index = imm5 >> (tz + 1);
+    return true;
+}
+
+// Element letter for an esize code (0=b 1=h 2=s 3=d).
+inline char vecElemChar(uint32_t eszCode) {
+    return "bhsd"[eszCode & 3];
+}
+
+// True for floating-point mnemonics in the SIMD tables.
+inline bool vecNameIsFp(const char* mn) {
+    return mn && mn[0] == 'f';
+}
+
+// FP arrangement for the '01110' ThreeSame/Misc groups: the size field's
+// low bit selects double (sz odd -> .2d, Q must be 1) vs single
+// (sz even -> .2s/.4s). Returns "" when the Q==0 .1d form is invalid.
+inline const char* vecFpArr(bool Q, uint32_t sz) {
+    if (sz & 1) return Q ? "2d" : "";
+    return Q ? "4s" : "2s";
+}
+
 }  // namespace arm64
 }  // namespace dc

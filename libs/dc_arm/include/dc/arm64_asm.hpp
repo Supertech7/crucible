@@ -95,21 +95,42 @@ inline bool prevNonSpaceIs(std::string_view s, size_t pos, char c) {
     return false;
 }
 
-// Split operand text on commas, ignoring commas inside [ ] and the
-// post-index comma that follows a closing ']' (e.g. "[x0], #8").
+// Split operand text on commas, ignoring commas inside [ ] / { } and the
+// post-index comma that follows a closing memory ']' (e.g. "[x0], #8").
+// Element indices "vN.e[i]" DO allow a following comma to split, so we track
+// whether each '[' was an element index (".<bhsd>[" ) or a memory bracket.
 inline std::vector<std::string> splitOps(std::string_view s) {
     std::vector<std::string> out;
-    int depth = 0;
+    std::vector<char> kinds;   // 'm'=memory/other, 'e'=element index
     size_t start = 0;
+    bool lastCloseElem = false;  // bracket closed at depth 0 was element
     for (size_t i = 0; i <= s.size(); ++i) {
-        if (i == s.size() || (s[i] == ',' && depth == 0 &&
-                              !prevNonSpaceIs(s, i, ']'))) {
+        const char c = (i < s.size()) ? s[i] : ',';
+        if (i == s.size() || (c == ',' && kinds.empty() &&
+                              !(prevNonSpaceIs(s, i, ']') && !lastCloseElem))) {
             out.push_back(std::string(trim(s.substr(start, i - start))));
             start = i + 1;
-        } else if (s[i] == '[') {
-            ++depth;
-        } else if (s[i] == ']') {
-            --depth;
+            continue;
+        }
+        if (c == '[' || c == '{') {
+            char kind = 'm';
+            if (c == '[') {
+                // element index iff preceded by ".<b|h|s|d>"
+                size_t j = i;
+                while (j > 0 && (s[j - 1] == ' ' || s[j - 1] == '\t')) --j;
+                if (j >= 1 && (s[j - 1] == 'b' || s[j - 1] == 'h' ||
+                               s[j - 1] == 's' || s[j - 1] == 'd')) {
+                    size_t k = j - 1;
+                    while (k > 0 && (s[k - 1] == ' ' || s[k - 1] == '\t')) --k;
+                    if (k > 0 && s[k - 1] == '.') kind = 'e';
+                }
+            }
+            kinds.push_back(kind);
+        } else if (c == ']' || c == '}') {
+            if (!kinds.empty()) {
+                if (kinds.size() == 1) lastCloseElem = (kinds[0] == 'e');
+                kinds.pop_back();
+            }
         }
     }
     return out;
@@ -1224,6 +1245,686 @@ inline Result<std::vector<uint8_t>> vecSimdAsm(
     return Result<std::vector<uint8_t>>();
 }
 
+// ---- AdvSIMD '01110' space (VecThreeSame / VecMisc / VecPermute) ---------
+// Arrangement helpers mirroring vecArrange()/fpVecArr() in the decoder.
+inline const char* vArrName(uint32_t Q, uint32_t esz) {
+    static const char* const kQ[4] = {"16b", "8h", "4s", "2d"};
+    static const char* const kN[4] = {"8b", "4h", "2s", "1d"};
+    return (Q ? kQ : kN)[esz & 3];
+}
+// Match a parsed arrangement against element size + Q (64/128-bit forms).
+inline bool varrMatch(const VArr& a, uint32_t esz, uint32_t Q) {
+    return a.esz == esz && a.Q == Q &&
+           a.bits == (Q ? 128u : 64u);
+}
+// Arrangement string "<lanes><bhsd>" from a parsed VArr.
+inline std::string varrText(const VArr& a) {
+    return std::to_string(a.lanes) + "bhsd"[a.esz & 3];
+}
+// Parse a GPR operand "wN"/"xN" -> (is64, num).
+inline bool parseGpr(std::string_view s0, uint32_t& is64, uint32_t& n) {
+    std::string s = lower(trim(s0));
+    if (s.size() < 2) return false;
+    if (s[0] == 'w') is64 = 0;
+    else if (s[0] == 'x') is64 = 1;
+    else return false;
+    int64_t v;
+    if (!parseImm(s.substr(1), v) || v < 0 || v > 31) return false;
+    n = static_cast<uint32_t>(v);
+    return true;
+}
+// Reverse name lookup over a [2][4][32] mnemonic table.
+inline bool vecFindTS(const std::string& mn, uint32_t& U, uint32_t& sz,
+                      uint32_t& opc) {
+    for (uint32_t u = 0; u < 2; ++u)
+        for (uint32_t s = 0; s < 4; ++s)
+            for (uint32_t o = 0; o < 32; ++o) {
+                const char* n = kVecTSName[u][s][o];
+                if (n && n[0] && mn == n) { U = u; sz = s; opc = o; return true; }
+            }
+    return false;
+}
+inline bool vecFindPerm(const std::string& mn, uint32_t& U, uint32_t& sz,
+                        uint32_t& op6) {
+    for (uint32_t u = 0; u < 2; ++u)
+        for (uint32_t s = 0; s < 4; ++s)
+            for (uint32_t o = 0; o < 64; ++o) {
+                const char* n = kVecPermName[u][s][o];
+                if (n && n[0] && mn == n) { U = u; sz = s; op6 = o; return true; }
+            }
+    return false;
+}
+// Misc reverse lookup: returns U,sz,opc and the b16 slot.
+inline bool vecFindMisc(const std::string& mn, uint32_t& U, uint32_t& sz,
+                        uint32_t& opc, uint32_t& b16) {
+    for (uint32_t u = 0; u < 2; ++u)
+        for (uint32_t s = 0; s < 4; ++s)
+            for (uint32_t o = 0; o < 32; ++o)
+                for (uint32_t b = 0; b < 32; ++b) {
+                    const char* n = kVecMiscTab[u][s][o][b];
+                    if (n && n[0] && mn == n) {
+                        U = u; sz = s; opc = o; b16 = b; return true;
+                    }
+                }
+    return false;
+}
+// Does the misc (U,sz,opc) row treat bits[20:16] as Rm (pure register row)?
+// Mirrors miscRegRow() in the decoder: all of slots 0..2 share one name.
+inline bool miscRowIsReg(uint32_t U, uint32_t sz, uint32_t opc) {
+    const char* const* row = kVecMiscTab[U][sz][opc];
+    return row[0] && row[1] && row[2] && *row[0] && *row[1] && *row[2] &&
+           std::strcmp(row[0], row[1]) == 0 &&
+           std::strcmp(row[0], row[2]) == 0;
+}
+// Strip a trailing Q-suffix '2' (never for rev32).
+inline std::string vecStrip2(std::string m) {
+    if (m.size() > 1 && m.back() == '2' && m != "rev32") m.pop_back();
+    return m;
+}
+// Is this a Misc across-lane reduction (scalar dest)?
+inline bool miscReduceNameA(const std::string& mn) {
+    static const char* const kR[] = {
+        "saddlv", "uaddlv", "smaxv", "sminv", "umaxv", "uminv", "addv",
+        "fmaxv", "fminv", "fmaxnmv", "fminnmv",
+    };
+    for (const char* r : kR) if (mn == r) return true;
+    return false;
+}
+// FP-ness for misc/permute mnemonics (incl. converts not starting 'f').
+inline bool miscFpName(const std::string& mn) {
+    return mn[0] == 'f' || mn == "scvtf" || mn == "ucvtf" ||
+           mn == "urecpe";
+}
+// Scalar dest letter for a misc reduction.
+inline char miscReduceScalarA(const std::string& mn, uint32_t U,
+                              uint32_t sz) {
+    if (mn[0] == 'f') return U ? 's' : 'h';
+    if (mn.size() >= 5 && mn.compare(0, 5, "saddl") == 0)  // *addlv wider
+        return "bhsd"[(sz + 1) & 3];
+    return "bhsd"[sz & 3];
+}
+// FP arrangement for threesame/misc (fp64 needs Q; "" = invalid).
+inline const char* fpArrA(bool Q, uint32_t sz) {
+    if (sz & 1) return Q ? "2d" : "";
+    return Q ? "4s" : "2s";
+}
+
+// Attempt to encode an AdvSIMD '01110' instruction.
+inline Result<std::vector<uint8_t>> vecSimd10Asm(
+    const std::string& mn0, const std::vector<std::string>& ops,
+    bool& handled) {
+    handled = false;
+    if (ops.empty()) return Result<std::vector<uint8_t>>();
+    const std::string mn = lower(mn0);
+    if (vecAsmReject(mn.c_str())) return Result<std::vector<uint8_t>>();
+
+    // Operand-shape gate: '01110' ops never take a leading scalar GPR
+    // destination except smov/umov/mov-ins (handled below).
+    VArr d0, s0, s1;
+    VIdxOp didx, sidx;
+    const bool o0arr = parseVArr(ops[0], d0);
+    const bool o0idx = parseVIdx(ops[0], didx);
+    uint32_t g64 = 0, gn = 0;
+    const bool o0gpr = parseGpr(ops[0], g64, gn);
+
+    // '01111' indexed forms are "vd.T, vn.T, vm.e[i]" -- three operands whose
+    // last is an element index. Those belong to vecSimdAsm, not here.
+    {
+        VArr t1, t2;
+        VIdxOp tidx;
+        if (ops.size() == 3 && o0arr && parseVArr(ops[1], t1) &&
+            parseVIdx(ops[2], tidx))
+            return Result<std::vector<uint8_t>>();
+    }
+
+    // ---- VecPermute copy / 2-register forms (U sz = 00) ------------------
+    // dup vd.T, vn.e[i] | dup vd.T, wN/xN | mov vd.e[i], wN/xN |
+    // mov vd.e[i], vn.e[j] | smov/umov wN/xN, vn.e[i] | ext vd,vn,vm,#i
+    // imm5 = bits[20:16]; op6 = bits[15:10]; Rn = bits[9:5]; Rd = bits[4:0].
+    {
+        const bool isCopy = (mn == "dup" || mn == "mov" || mn == "smov" ||
+                             mn == "umov" || mn == "ext");
+        // Only claim when an operand is actually vector-shaped; otherwise a
+        // scalar mnemonic that shares the name (e.g. `mov x0, x1`) must fall
+        // through to the scalar assembler.
+        VIdxOp g1idx; VArr g1arr;
+        const bool g1vec = ops.size() >= 2 &&
+            (parseVIdx(ops[1], g1idx) || parseVArr(ops[1], g1arr));
+        const bool copyPlausible =
+            o0arr || o0idx || (o0gpr && ops.size() >= 2 &&
+                               parseVIdx(ops[1], g1idx));
+        if (isCopy && copyPlausible) {
+            // imm5 for element (esz,idx): lowest set bit = esz, rest = idx.
+            auto imm5Of = [](char e, int64_t idx) -> int64_t {
+                const uint32_t es = e == 'b' ? 0 : e == 'h' ? 1 :
+                    e == 's' ? 2 : 3;
+                return static_cast<int64_t>(((idx & 0x1f) << (es + 1)) |
+                                            (1u << es));
+            };
+            auto eszOf = [](char e) -> uint32_t {
+                return e == 'b' ? 0 : e == 'h' ? 1 : e == 's' ? 2 : 3;
+            };
+            bool anyName = false;
+            for (uint32_t u = 0; u < 2 && !handled; ++u)
+            for (uint32_t s = 0; s < 4 && !handled; ++s) {
+                if (s != 0) continue;   // copy/ext only exist at sz==0
+                for (uint32_t o6 = 0; o6 < 64 && !handled; ++o6) {
+                    const char* pn = kVecPermName[u][s][o6];
+                    if (!pn || !pn[0]) continue;
+                    // "mov wN, vn.s[i]" / "mov xN, vn.d[i]" are umov aliases.
+                    const bool nameMatch =
+                        (mn == pn) ||
+                        (mn == "mov" && o6 == 15 &&
+                         std::strcmp(pn, "umov") == 0);
+                    if (!nameMatch) continue;
+                    if (vecAsmReject(pn)) continue;
+                    anyName = true;
+                    uint32_t w = 0;
+                    bool ok = false;
+                    const bool isExt = (u == 1 && (o6 & 1) == 0);
+                    const bool isIns = (u == 1 && (o6 & 1));
+                    if (isExt) {
+                        // ext vd.T, vn.T, vm.T, #idx ; idx = op6>>1 <= 15
+                        if (ops.size() == 4 && o0arr &&
+                            parseVArr(ops[1], s0) && parseVArr(ops[2], s1)) {
+                            int64_t iv;
+                            const uint32_t Q = d0.Q;
+                            if (parseImm(ops[3], iv) && iv >= 0 && iv <= 15 &&
+                                iv == static_cast<int64_t>(o6 >> 1) &&
+                                varrMatch(d0, 0, Q) && varrMatch(s0, 0, Q) &&
+                                varrMatch(s1, 0, Q)) {
+                                w = (Q << 30) | (1u << 29) | 0x0e000000u |
+                                    (s1.n << 16) | (o6 << 10) | (s0.n << 5) |
+                                    d0.n;
+                                ok = true;
+                            }
+                        }
+                    } else if (isIns) {
+                        // mov vd.e[i], vn.e[j] : imm5=dst elem, src idx=op6>>2.
+                        // op6 = (srcIdx<<2)|3 (low bits are constant).
+                        if (ops.size() == 2 && o0idx && parseVIdx(ops[1], sidx) &&
+                            didx.e == sidx.e) {
+                            const int64_t im = imm5Of(didx.e, didx.idx);
+                            const uint32_t es = eszOf(didx.e);
+                            const uint32_t wantO6 =
+                                (static_cast<uint32_t>(sidx.idx) << 2) | 1u;
+                            if (im > 0 && im <= 31 && wantO6 < 64 &&
+                                o6 == wantO6) {
+                                w = (1u << 30) | (1u << 29) | 0x0e000000u |
+                                    (static_cast<uint32_t>(im) << 16) |
+                                    (o6 << 10) | (sidx.n << 5) | didx.n;
+                                ok = true;
+                            }
+                        }
+                    } else if (u == 0) {
+                        // U=0 sz=0: op6 1=dup elem, 3=dup gen, 7=mov gpr->elem,
+                        // 11=smov, 15=umov.
+                        if (o6 == 1) {           // dup vd.T, vn.e[i]
+                            if (ops.size() == 2 && o0arr &&
+                                parseVIdx(ops[1], sidx)) {
+                                const int64_t im = imm5Of(sidx.e, sidx.idx);
+                                const uint32_t es = eszOf(sidx.e);
+                                const uint32_t Q = d0.Q;
+                                if (im > 0 && im <= 31 &&
+                                    (es != 3 || Q) && varrMatch(d0, es, Q)) {
+                                    w = (Q << 30) | 0x0e000000u |
+                                        (static_cast<uint32_t>(im) << 16) |
+                                        (o6 << 10) | (sidx.n << 5) | d0.n;
+                                    ok = true;
+                                }
+                            }
+                        } else if (o6 == 3) {    // dup vd.T, wN/xN
+                            uint32_t gg = 0, gi = 0;
+                            if (ops.size() == 2 && o0arr &&
+                                parseGpr(ops[1], gg, gi)) {
+                                const uint32_t es = d0.esz;
+                                const uint32_t Q = d0.Q;
+                                const int64_t im = 1ll << es;  // index 0
+                                if (im <= 31 && (es != 3 || Q) &&
+                                    gg == (es == 3 ? 1u : 0u) &&
+                                    varrMatch(d0, es, Q)) {
+                                    w = (Q << 30) | 0x0e000000u |
+                                        (static_cast<uint32_t>(im) << 16) |
+                                        (o6 << 10) | (gi << 5) | d0.n;
+                                    ok = true;
+                                }
+                            }
+                        } else if (o6 == 7) {    // mov vd.e[i], wN/xN
+                            uint32_t gg = 0, gi = 0;
+                            if (ops.size() == 2 && o0idx &&
+                                parseGpr(ops[1], gg, gi)) {
+                                const int64_t im = imm5Of(didx.e, didx.idx);
+                                const uint32_t es = eszOf(didx.e);
+                                // .d element needs the Q=1 encoding (forced).
+                                if (im > 0 && im <= 31 &&
+                                    gg == (es == 3 ? 1u : 0u)) {
+                                    w = (1u << 30) | 0x0e000000u |
+                                        (static_cast<uint32_t>(im) << 16) |
+                                        (o6 << 10) | (gi << 5) | didx.n;
+                                    ok = true;
+                                }
+                            }
+                        } else if (o6 == 11 || o6 == 15) {
+                            // smov/umov: GPR dst, vector src element.
+                            // g64/gn come from the ops[0] parse at top.
+                            if (ops.size() == 2 && o0gpr &&
+                                parseVIdx(ops[1], sidx)) {
+                                const int64_t im = imm5Of(sidx.e, sidx.idx);
+                                const uint32_t es = eszOf(sidx.e);
+                                const uint32_t Q =
+                                    (o6 == 11) ? g64 : (es == 3 ? 1u : 0u);
+                                const bool good =
+                                    im > 0 && im <= 31 &&
+                                    (o6 == 15 ? ((es == 3) == (g64 != 0) &&
+                                                  ((es == 3) == (Q != 0)))
+                                              : (es != 3 && g64 == Q));
+                                if (good) {
+                                    w = (Q << 30) | 0x0e000000u |
+                                        (static_cast<uint32_t>(im) << 16) |
+                                        (o6 << 10) | (sidx.n << 5) | gn;
+                                    ok = true;
+                                }
+                            }
+                        }
+                    }
+                    if (ok) {
+                        handled = true;
+                        return one(w);
+                    }
+                }
+            }
+            if (!handled && anyName)
+                return asmFail("bad '" + mn + "' operands");
+        }
+    }
+
+    // ---- VecPermute 3-register forms (tbl/tbx/uzp/trn/zip/FP) ------------
+    if (ops.size() >= 3) {
+        // tbl/tbx vd.T, {vn.T, ...}, vm.T
+        if ((mn == "tbl" || mn == "tbx") && ops.size() == 3) {
+            // ops[1] is "{vN.T, vN+1.T, ...}" -- parse brace list manually.
+            std::string br = lower(trim(ops[1]));
+            if (br.size() >= 2 && br.front() == '{' && br.back() == '}') {
+                br = br.substr(1, br.size() - 2);
+                auto parts = splitOps(br);
+                if (!parts.empty() && parts.size() <= 4) {
+                    VArr first, idxv;
+                    if (parseVArr(parts[0], first) &&
+                        parseVArr(ops[2], idxv)) {
+                        // all table regs consecutive from first.n, .16b
+                        bool okc = true;
+                        for (size_t i = 1; i < parts.size(); ++i) {
+                            VArr t;
+                            if (!parseVArr(parts[i], t) ||
+                                t.n != ((first.n + i) & 31) ||
+                                varrText(t) != "16b") { okc = false; break; }
+                        }
+                        // Table regs are always printed .16b; dst + index reg
+                        // share the Q-selected byte arrangement.
+                        const uint32_t Q = d0.Q;
+                        if (okc && varrText(first) == "16b" &&
+                            varrMatch(d0, 0, Q) && varrMatch(idxv, 0, Q)) {
+                            const uint32_t nreg =
+                                static_cast<uint32_t>(parts.size());
+                            // Find op6 whose name matches and encodes nreg.
+                            for (uint32_t o6 = 0; o6 < 64; ++o6) {
+                                const char* tn = kVecPermName[0][0][o6];
+                                if (!tn || !tn[0] || mn != tn) continue;
+                                if ((o6 >> 3) + 1 != nreg) continue;
+                                handled = true;
+                                return one((Q << 30) | 0x0e000000u |
+                                           (idxv.n << 16) | (o6 << 10) |
+                                           (first.n << 5) | d0.n);
+                            }
+                            handled = true;
+                            return asmFail("bad tbl/tbx register count");
+                        }
+                    }
+                }
+            }
+            if (mn == "tbl" || mn == "tbx") {
+                handled = true;
+                return asmFail("bad tbl/tbx operands");
+            }
+        }
+        // 3-register permute: uzp/trn/zip + FP forms.
+        if (ops.size() == 3 && o0arr && parseVArr(ops[1], s0) &&
+            parseVArr(ops[2], s1)) {
+            for (uint32_t u = 0; u < 2 && !handled; ++u)
+            for (uint32_t s = 0; s < 4 && !handled; ++s)
+            for (uint32_t o6 = 0; o6 < 64 && !handled; ++o6) {
+                const char* pn = kVecPermName[u][s][o6];
+                if (!pn || !pn[0] || mn != pn) continue;
+                if (vecAsmReject(pn)) continue;
+                const bool isPerm3 =
+                    (mn == "uzp1" || mn == "uzp2" || mn == "trn1" ||
+                     mn == "trn2" || mn == "zip1" || mn == "zip2" ||
+                     mn[0] == 'f');
+                if (!isPerm3) continue;
+                // Determine arrangement: fp permute -> .4h/.8h; int -> vecArrange(Q,sz).
+                uint32_t Q;
+                uint32_t es;
+                if (mn[0] == 'f') { es = 1; Q = d0.Q; }
+                else { es = s; Q = d0.Q; }
+                if (s == 3 && !Q && mn[0] != 'f') continue;
+                if (!varrMatch(d0, es, Q) || !varrMatch(s0, es, Q) ||
+                    !varrMatch(s1, es, Q))
+                    continue;
+                // For int permute sz must equal element size; fp sz is 1/3.
+                if (mn[0] != 'f' && d0.esz != s) continue;
+                handled = true;
+                return one((Q << 30) | (u << 29) | 0x0e000000u |
+                           (s << 22) | (s1.n << 16) | (o6 << 10) |
+                           (s0.n << 5) | d0.n);
+            }
+        }
+    }
+
+    // ---- VecThreeSame -----------------------------------------------------
+    if (ops.size() == 3 && o0arr && parseVArr(ops[1], s0) &&
+        parseVArr(ops[2], s1)) {
+        for (uint32_t u = 0; u < 2 && !handled; ++u)
+        for (uint32_t s = 0; s < 4 && !handled; ++s)
+        for (uint32_t o = 0; o < 32 && !handled; ++o) {
+            const char* tn = kVecTSName[u][s][o];
+            if (!tn || !tn[0] || mn != tn) continue;
+            if (vecAsmReject(tn)) continue;
+            const bool fp = tn[0] == 'f';
+            const bool fmlal = (mn == "fmlal" || mn == "fmlal2" ||
+                                mn == "fmlsl" || mn == "fmlsl2");
+            const bool logical = !fp &&
+                ((tn[0] == 'a' && tn[1] == 'n') || tn[0] == 'b' ||
+                 tn[0] == 'o' || tn[0] == 'e');
+            const uint32_t Q = d0.Q;
+            // Destination arrangement.
+            uint32_t daEsz;
+            if (fmlal) daEsz = 2;
+            else if (fp) daEsz = (s & 1) ? 3 : 2;
+            else if (logical) daEsz = 0;
+            else daEsz = s;
+            if (s == 3 && !Q) continue;
+            if (fp && (s & 1) && !Q) continue;
+            if (!varrMatch(d0, daEsz, Q)) continue;
+            // Source arrangement.
+            if (fmlal) {
+                // srcs .2h/.4h (fp16 widen): esz1, lanes 2/4, bits 32/64.
+                const uint32_t wantL = Q ? 4u : 2u;
+                const uint32_t wantB = Q ? 64u : 32u;
+                if (s0.esz != 1 || s1.esz != 1 || s0.lanes != wantL ||
+                    s1.lanes != wantL || s0.bits != wantB ||
+                    s1.bits != wantB)
+                    continue;
+            } else {
+                if (!varrMatch(s0, daEsz, Q) || !varrMatch(s1, daEsz, Q))
+                    continue;
+                if (logical && (s0.lanes != d0.lanes ||
+                                s1.lanes != d0.lanes))
+                    continue;
+            }
+            handled = true;
+            return one((Q << 30) | (u << 29) | 0x0e000000u | (1u << 21) |
+                       (1u << 10) | (s << 22) | (o << 11) | (s1.n << 16) |
+                       (s0.n << 5) | d0.n);
+        }
+        if (mn.size() && handled == false) {
+            // Recognized threesame mnemonic with bad operands.
+            uint32_t tu, ts2, to;
+            if (vecFindTS(mn, tu, ts2, to)) {
+                handled = true;
+                return asmFail("bad VecThreeSame operands for '" + mn + "'");
+            }
+        }
+    }
+
+    // ---- VecMisc ---------------------------------------------------------
+    // Only engage when an operand is vector-shaped; scalar mnemonics that
+    // share a name (fneg/fabs/scvtf/fcvt*/rbit/rev*/clz/...) must fall
+    // through to the scalar assembler.
+    {
+        VArr mchk;
+        const bool miscPlausible =
+            o0arr || (ops.size() >= 2 && parseVArr(ops[1], mchk));
+        // Strip Q-suffix for base-name matching (rev32 exempt).
+        std::string base = vecStrip2(mn);
+        // Try every (U,sz,opc,b16) with matching table name.
+        for (uint32_t u = 0; u < 2 && !handled; ++u)
+        for (uint32_t s = 0; s < 4 && !handled; ++s)
+        for (uint32_t o = 0; o < 32 && !handled; ++o)
+        for (uint32_t b = 0; b < 32 && !handled; ++b) {
+            const char* vn = kVecMiscTab[u][s][o][b];
+            if (!vn || !vn[0]) continue;
+            if (vecStrip2(vn) != base) continue;
+            if (vecAsmReject(vn)) continue;
+            const bool isReg = miscRowIsReg(u, s, o);
+            const bool reduce = miscReduceNameA(base);
+            // Q-suffix: table name has '2'; required iff Q==1 for the
+            // long/narrow/fpconv forms (not for rev32).
+            const bool nameHas2 = vn[std::strlen(vn) - 1] == '2';
+            // Determine operand count/shape.
+            if (reduce) {
+                // scalar dst + vector src
+                if (ops.size() != 2) continue;
+                uint32_t rn;
+                char sc;
+                // parse scalar dest "h0"/"s0"/etc or wN? reductions print
+                // bare letter+num e.g. "h0","s3","b1","d2".
+                {
+                    std::string d = lower(trim(ops[0]));
+                    if (d.size() < 2) continue;
+                    sc = d[0];
+                    int64_t v;
+                    if (!parseImm(d.substr(1), v) || v < 0 || v > 31)
+                        continue;
+                    rn = static_cast<uint32_t>(v);
+                    (void)rn;
+                }
+                VArr src;
+                if (!parseVArr(ops[1], src)) continue;
+                // expected scalar letter + src arrangement.
+                char wantSc;
+                uint32_t wantEs;
+                if (base[0] == 'f') {
+                    wantSc = u ? 's' : 'h';
+                    wantEs = u ? 2 : 1;
+                } else {
+                    wantSc = "bhsd"[(s + 1) & 3];
+                    wantEs = s;
+                }
+                // int *addlv wider handled by wantSc above only for addlv;
+                // recompute properly:
+                if (base[0] != 'f' &&
+                    (base == "saddlv" || base == "uaddlv"))
+                    wantSc = "bhsd"[(s + 1) & 3];
+                else if (base[0] != 'f')
+                    wantSc = "bhsd"[s & 3];
+                if (sc != wantSc) continue;
+                const uint32_t Q = src.Q;
+                if (s == 3) continue;
+                if (base[0] != 'f' && s == 2 && !Q) continue;
+                if (base[0] == 'f' && (s & 1)) continue;
+                if (base[0] == 'f' && u && !Q) continue;
+                if (!varrMatch(src, wantEs, Q)) continue;
+                handled = true;
+                return one((Q << 30) | (u << 29) | 0x0e000000u | (1u << 21) |
+                           (s << 22) | (b << 16) | (o << 11) |
+                           (src.n << 5) | gn /*dst*/);
+            }
+            // Non-reduction forms.
+            if (isReg) {
+                // 3-register long/narrow op.
+                if (ops.size() != 3 || !o0arr || !parseVArr(ops[1], s0) ||
+                    !parseVArr(ops[2], s1))
+                    continue;
+                const bool narrow = base.size() >= 2 &&
+                    base.compare(base.size() - 2, 2, "hn") == 0;
+                const bool widenW = base == "saddw" || base == "ssubw" ||
+                    base == "uaddw" || base == "usubw";
+                // Mirror vecDisasm reg-row arrangements exactly:
+                //  narrow (*hn):      dst vecArrange(Q,sz); srcs vecArrange(1,sz+1)
+                //  widenW (*addw):    dst+vn vecArrange(1,sz+1); vm vecArrange(Q,sz)
+                //  other long:        dst vecArrange(1,sz+1); srcs vecArrange(Q,sz)
+                // The encoding Q is the Q of the Q-selected (narrow) operand.
+                uint32_t Qenc;
+                if (narrow) {
+                    Qenc = d0.Q;
+                    if (!varrMatch(d0, s, Qenc) ||
+                        !varrMatch(s0, s + 1, 1) || !varrMatch(s1, s + 1, 1))
+                        continue;
+                } else if (widenW) {
+                    Qenc = s1.Q;   // narrow operand vm selects Q
+                    if (!varrMatch(d0, s + 1, 1) ||
+                        !varrMatch(s0, s + 1, 1) ||
+                        !varrMatch(s1, s, Qenc))
+                        continue;
+                } else {
+                    Qenc = s0.Q;   // both srcs share the Q-selected width
+                    if (s1.Q != Qenc) continue;
+                    if (!varrMatch(d0, s + 1, 1) ||
+                        !varrMatch(s0, s, Qenc) || !varrMatch(s1, s, Qenc))
+                        continue;
+                }
+                if (s == 3 && !Qenc) continue;
+                // Trailing '2' is printed iff the table name has one AND the
+                // encoding Q==1 (e.g. saddl2/saddw2; pairwise saddlp has none).
+                if (nameHas2 && mn != "rev32" &&
+                    ((mn.size() > 1 && mn.back() == '2') != (Qenc != 0)))
+                    continue;
+                handled = true;
+                return one((Qenc << 30) | (u << 29) | 0x0e000000u |
+                           (1u << 21) | (s << 22) | (s1.n << 16) |
+                           (o << 11) | (s0.n << 5) | d0.n);
+            }
+            // Fixed-op rows: 2 operands (+ optional #0/#imm).
+            const int form =
+                (base == "saddlp" || base == "uaddlp" || base == "sadalp" ||
+                 base == "uadalp") ? 1 :
+                (base == "xtn" || base == "sqxtn" || base == "uqxtn" ||
+                 base == "sqxtun" || base == "fcvtn" || base == "bfcvtn" ||
+                 base == "fcvtxn") ? 2 :
+                (base == "fcvtl") ? 3 :
+                (base == "shll") ? 4 :
+                (base == "cmgt" || base == "cmge" || base == "cmlt" ||
+                 base == "cmle" || base == "cmeq" || base == "fcmgt" ||
+                 base == "fcmge" || base == "fcmle" || base == "fcmeq" ||
+                 base == "fcmlt") ? 6 : 0;
+            if (form == 6) {
+                // cmp-with-zero: vd.T, vn.T, #0 / #0.0
+                if (ops.size() != 3 || !o0arr || !parseVArr(ops[1], s0))
+                    continue;
+                int64_t iv;
+                if (!parseImm(ops[2], iv)) continue;
+                const bool fp = base[0] == 'f';
+                const uint32_t Q = d0.Q;
+                const uint32_t es = fp ? ((s & 1) ? 3 : 2) : s;
+                if (s == 3 && !Q) continue;
+                if (fp && (s & 1) && !Q) continue;
+                if (!varrMatch(d0, es, Q) || !varrMatch(s0, es, Q))
+                    continue;
+                if (iv != 0) continue;
+                handled = true;
+                return one((Q << 30) | (u << 29) | 0x0e000000u | (1u << 21) |
+                           (s << 22) | (b << 16) | (o << 11) | (s0.n << 5) |
+                           d0.n);
+            }
+            if (form == 4) {
+                // shll vd.T, vn.T, #imm
+                if (ops.size() != 3 || !o0arr || !parseVArr(ops[1], s0))
+                    continue;
+                int64_t iv;
+                if (!parseImm(ops[2], iv)) continue;
+                const uint32_t Q = s0.Q;
+                const uint32_t wantImm = 8u << s;
+                if (static_cast<uint32_t>(iv) != wantImm) continue;
+                if (s == 3) continue;
+                if (!varrMatch(d0, s + 1, 1) || !varrMatch(s0, s, Q))
+                    continue;
+                handled = true;
+                return one((Q << 30) | (u << 29) | 0x0e000000u | (1u << 21) |
+                           (s << 22) | (b << 16) | (o << 11) | (s0.n << 5) |
+                           d0.n);
+            }
+            // 2-operand forms (unary, pairwise, narrow, widen).
+            if (ops.size() != 2 || !o0arr || !parseVArr(ops[1], s0))
+                continue;
+            const uint32_t Q = d0.Q;
+            if (s == 3 && !Q) continue;
+            uint32_t de, se;
+            bool wideDst = false;   // dst always 128-bit
+            if (form == 1) { de = s + 1; se = s; }
+            else if (form == 2) {
+                if (base[0] == 'f' || base == "bfcvtn") {
+                    if (s == 1) { de = 2; se = 3; }
+                    else { de = 1; se = 2; }
+                } else { de = s; se = s + 1; }
+            }
+            else if (form == 3) {
+                if (s > 1) continue;   // fcvtl: only fp16->fp32 / fp32->fp64
+                de = s + 2; se = s + 1; wideDst = true;
+            }
+            else {
+                // unary: fp -> fp arrangement; rbit -> bytes; else vecArrange.
+                if (miscFpName(base)) {
+                    de = se = (s & 1) ? 3 : 2;
+                    if ((s & 1) && !Q) continue;
+                } else if (base == "rbit") {
+                    de = se = 0;
+                } else {
+                    de = se = s;
+                }
+            }
+            // Encoding Q: for forms whose dst is always 128-bit wide
+            // (fcvtl form3, and xtn-family form2 src is wide) the Q bit is
+            // selected by the Q-selected (narrow) operand.
+            uint32_t Qemit = Q;
+            uint32_t dQ = Q, sQf = Q;
+            if (form == 3) { Qemit = s0.Q; dQ = 1; sQf = Qemit; }
+            else if (form == 2) { dQ = Q; sQf = 1; }
+            else if (wideDst) { dQ = 1; }
+            // '2' suffix iff the table name has one AND Q==1 (pairwise
+            // saddlp-family names carry no '2' and accept both Q values).
+            if (form >= 1 && form <= 4 && nameHas2 && mn != "rev32") {
+                const bool inHas2 = mn.size() > 1 && mn.back() == '2';
+                if (inHas2 != (Qemit != 0)) continue;
+            }
+            if (!varrMatch(d0, de, dQ)) continue;
+            if (!varrMatch(s0, se, sQf)) continue;
+            handled = true;
+            return one((Qemit << 30) | (u << 29) | 0x0e000000u | (1u << 21) |
+                       (s << 22) | (b << 16) | (o << 11) | (s0.n << 5) |
+                       d0.n);
+        }
+        // Recognized misc mnemonic with bad operands -> claim + error, but
+        // only when the operands looked vector-shaped (else it's a scalar
+        // mnemonic sharing the name -> let the scalar assembler have it).
+        // Also skip when this is really a '01111' shift-immediate convert
+        // ("scvtf vD.T, vN.T, #shift") -- that belongs to vecSimdAsm.
+        bool shiftImmForm = false;
+        if (miscPlausible && ops.size() >= 3) {
+            int64_t imm;
+            uint32_t tu, to, ts;
+            if (parseImm(ops.back(), imm) &&
+                (vecNameIn(kVecShiftImmName, base, tu, to, ts) ||
+                 vecNameIn(kVecShiftImmName, mn, tu, to, ts)))
+                shiftImmForm = true;
+        }
+        // An indexed operand ("vN.e[i]") means this is a '01111' form, not
+        // misc -- never claim it here.
+        bool hasIdx = false;
+        for (const auto& op : ops)
+            if (op.find('[') != std::string::npos) hasIdx = true;
+        if (miscPlausible && !shiftImmForm && !hasIdx) {
+            uint32_t tu, ts2, to, tb;
+            if (vecFindMisc(base, tu, ts2, to, tb) ||
+                vecFindMisc(mn, tu, ts2, to, tb)) {
+                handled = true;
+                return asmFail("bad VecMisc operands for '" + mn + "'");
+            }
+        }
+    }
+
+    return Result<std::vector<uint8_t>>();
+}
+
 inline Result<std::vector<uint8_t>> encode(std::string_view text, Addr pc) {
     std::string s = lower(text);
     // mnemonic = up to first whitespace
@@ -1234,6 +1935,17 @@ inline Result<std::vector<uint8_t>> encode(std::string_view text, Addr pc) {
         : std::string(trim(s.substr(sp + 1)));
     auto ops = rest.empty() ? std::vector<std::string>{} : splitOps(rest);
     std::string err;
+
+    // ---- AdvSIMD '01110': three-same / misc / permute --------------------
+    // Runs BEFORE '01111': indexed forms ("..., vN.e[i]") fail the plain
+    // VArr operand checks here and fall through to vecSimdAsm, while the
+    // non-indexed long/narrow mnemonics (smlal/smull/scvtf/...) are claimed
+    // here instead of being stolen by the indexed-name fallback there.
+    {
+        bool vec10Handled = false;
+        auto vr = vecSimd10Asm(mn, ops, vec10Handled);
+        if (vec10Handled) return vr;
+    }
 
     // ---- AdvSIMD '01111': modified/shift/indexed immediates --------------
     {

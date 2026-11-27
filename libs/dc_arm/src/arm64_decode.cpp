@@ -1107,6 +1107,61 @@ Result<void> failSimd(Addr pc, uint32_t word, const char* what) {
     return unalloc(pc, word, what);
 }
 
+// True for the Misc across-lane reduction mnemonics (scalar dest).
+bool miscReduceName(const char* mn) {
+    if (!mn) return false;
+    static const char* const kR[] = {
+        "saddlv", "uaddlv", "smaxv", "sminv", "umaxv", "uminv", "addv",
+        "fmaxv", "fminv", "fmaxnmv", "fminnmv",
+    };
+    for (const char* r : kR)
+        if (std::strcmp(mn, r) == 0) return true;
+    return false;
+}
+
+// '01110' element-size validity shared by ThreeSame/Misc/Permute:
+//  - sz==3 is .1d/.2d: only Q==1 is allocatable for non-fp16 forms.
+//  - fp64 (odd size field on fp mnemonics) requires Q==1.
+//  - Misc reductions need >= 2 source elements of the wide kind: sz==2
+//    requires Q==1 (.4s), and there is no .2d reduction.
+//  - FP reductions are fp16 (U==0, any Q) or fp32 (U==1, Q==1) at even sz.
+bool vecSizeOk(uint32_t op, bool Q, uint32_t U, uint32_t sz,
+               const char* mn) {
+    const bool isPerm = op == static_cast<uint32_t>(Op::VecPermute);
+    bool isFp = mn && mn[0] == 'f';
+    if (mn && (std::strcmp(mn, "scvtf") == 0 ||
+               std::strcmp(mn, "ucvtf") == 0 ||
+               std::strcmp(mn, "urecpe") == 0))
+        isFp = true;
+    if (isPerm) {
+        // Permute fp forms are fp16 .4h/.8h at sz 1/3 (Q selects count);
+        // integer permute at sz==3 needs Q==1 (.2d).
+        if (sz == 3 && !Q && !isFp) return false;
+        return true;
+    }
+    if (sz == 3 && !Q) return false;                 // .1d unallocated
+    if (isFp && (sz & 1) && !Q) {
+        // fp64 needs Q -- except the FP narrow/widen converts which have
+        // their own size rules and are valid at Q==0.
+        std::string b(mn);
+        if (b.size() > 1 && b.back() == '2' && b != "rev32") b.pop_back();
+        if (!(b == "fcvtn" || b == "bfcvtn" || b == "fcvtxn" ||
+              b == "fcvtl"))
+            return false;
+    }
+    if (op == static_cast<uint32_t>(Op::VecMisc) && miscReduceName(mn)) {
+        if (mn[0] == 'f') {
+            // FP reductions: even sz only; U==1 (fp32) requires Q==1.
+            if (sz & 1) return false;
+            if (U && !Q) return false;
+        } else {
+            if (sz >= 3) return false;
+            if (sz == 2 && !Q) return false;
+        }
+    }
+    return true;
+}
+
 // ---- VecThreeSame (01110, b21=1, b10=1) -----------------------------------
 Result<void> decodeVecThreeSame(Addr pc, uint32_t word, Insn& out) {
     const bool Q = bit(word, 30);
@@ -1115,6 +1170,8 @@ Result<void> decodeVecThreeSame(Addr pc, uint32_t word, Insn& out) {
     const uint32_t opc = bits(word, 15, 11);
     const char* mn = kVecTSName[U][sz][opc];
     if (simdReject(mn)) return failSimd(pc, word, "SIMD 3same");
+    if (!vecSizeOk(static_cast<uint32_t>(Op::VecThreeSame), Q, U, sz, mn))
+        return failSimd(pc, word, "SIMD 3same");
     out.op = Op::VecThreeSame;
     out.isFp = true;
     out.is64 = Q;                 // Q -> 128-bit vector
@@ -1140,6 +1197,8 @@ Result<void> decodeVecMisc(Addr pc, uint32_t word, Insn& out) {
     const uint32_t b16 = bits(word, 20, 16);
     const char* mn = kVecMiscTab[U][sz][opc][b16];
     if (simdReject(mn)) return failSimd(pc, word, "SIMD misc");
+    if (!vecSizeOk(static_cast<uint32_t>(Op::VecMisc), Q, U, sz, mn))
+        return failSimd(pc, word, "SIMD misc");
     out.op = Op::VecMisc;
     out.isFp = true;
     out.is64 = Q;
@@ -1162,6 +1221,32 @@ Result<void> decodeVecPermute(Addr pc, uint32_t word, Insn& out) {
     const uint32_t op6 = bits(word, 15, 10);
     const char* mn = kVecPermName[U][sz][op6];
     if (simdReject(mn)) return failSimd(pc, word, "SIMD permute");
+    if (!vecSizeOk(static_cast<uint32_t>(Op::VecPermute), Q, U, sz, mn))
+        return failSimd(pc, word, "SIMD permute");
+    const uint32_t imm5 = bits(word, 20, 16);
+    // Copy-group operand constraints (dup/ins/mov/umov/smov/ext).
+    if (U == 0 && sz == 0 &&
+        (op6 == 1 || op6 == 3 || op6 == 7 || op6 == 11 || op6 == 15)) {
+        uint32_t esz = 0, idx = 0;
+        if (!vecImm5Elem(imm5, esz, idx))
+            return failSimd(pc, word, "SIMD permute");
+        if (esz == 3 && !Q && op6 != 15)  // .d element needs Q==1
+            return failSimd(pc, word, "SIMD permute");
+        if (op6 == 7 && !Q)               // mov GPR->elem is Q==1 only
+            return failSimd(pc, word, "SIMD permute");
+        if (op6 == 11 && esz == 3)        // smov has no .d form
+            return failSimd(pc, word, "SIMD permute");
+        if (op6 == 15 && ((esz == 3) != Q))  // umov: Q0 b/h/s, Q1 d only
+            return failSimd(pc, word, "SIMD permute");
+    }
+    if (U == 1 && sz == 0) {
+        if ((op6 & 1) == 0) {             // ext: index = op6>>1 <= 15
+            if ((op6 >> 1) > 15)
+                return failSimd(pc, word, "SIMD permute");
+        } else if (!Q) {                  // ins/mov vector is Q==1 only
+            return failSimd(pc, word, "SIMD permute");
+        }
+    }
     out.op = Op::VecPermute;
     out.isFp = true;
     out.is64 = Q;
@@ -1680,6 +1765,68 @@ std::string moviDImmStr(uint64_t byte) {
     return buf;
 }
 
+// '01110' Misc row test: bits[20:16] is a register (Rm) iff every slot of
+// the row resolves to the same nonempty mnemonic (checked on slots 0..2).
+bool miscRegRow(uint32_t U, uint32_t sz, uint32_t opc, const char* mn) {
+    if (!mn || !*mn) return false;
+    const char* const* row = kVecMiscTab[U][sz][opc];
+    return row[0] && row[1] && row[2] && *row[0] && *row[1] && *row[2] &&
+           std::strcmp(row[0], row[1]) == 0 &&
+           std::strcmp(row[0], row[2]) == 0 &&
+           std::strcmp(row[0], mn) == 0;
+}
+
+// True for the Misc across-lane reduction mnemonics (scalar dest).
+bool miscIsReduce(const char* mn) {
+    if (!mn) return false;
+    static const char* const kR[] = {
+        "saddlv", "uaddlv", "smaxv", "sminv", "umaxv", "uminv", "addv",
+        "fmaxv", "fminv", "fmaxnmv", "fminnmv",
+    };
+    for (const char* r : kR)
+        if (std::strcmp(mn, r) == 0) return true;
+    return false;
+}
+// Scalar destination letter for a reduction (b/h/s/d or fp h/s).
+char miscReduceScalar(const char* mn, uint32_t U, uint32_t sz) {
+    if (mn[0] == 'f') {
+        // FP reductions: U==0 -> fp16 scalar h, U==1 -> fp32 scalar s.
+        (void)sz;
+        return U ? 's' : 'h';
+    }
+    if (mn[0] == 's' && mn[1] == 'a' && mn[2] == 'd' && mn[3] == 'd' &&
+        mn[4] == 'l')  // *addlv: result one element size wider.
+        return "bhsd"[(sz + 1) & 3];
+    return "bhsd"[sz & 3];
+}
+// Source arrangement for a reduction.
+std::string miscReduceSrc(const char* mn, bool Q, uint32_t U, uint32_t sz) {
+    if (mn[0] == 'f') {
+        // fp16 (.4h/.8h) for U==0, fp32 (.2s/.4s) for U==1.
+        return vecArrange(Q, U ? 2 : 1);
+    }
+    return vecArrange(Q, sz);
+}
+// Misc fixed-op (b16 = opcode) name classification for operand shape.
+// Returns: 0 = unary/binary vector (rd,rn), 1 = pairwise accumulate
+// (rd,rn wide/narrow pair), 2 = narrow (dst narrow, src wide),
+// 3 = widen (dst wide, src narrow), 4 = shll (rd,rn,#imm),
+// 5 = reduction, 6 = cmp-with-zero.
+int miscForm(const std::string& m) {
+    if (m == "saddlp" || m == "uaddlp" || m == "sadalp" || m == "uadalp")
+        return 1;
+    if (m == "xtn" || m == "sqxtn" || m == "uqxtn" || m == "sqxtun" ||
+        m == "fcvtn" || m == "bfcvtn" || m == "fcvtxn")
+        return 2;
+    if (m == "fcvtl" || m == "fcvtl2") return 3;
+    if (m == "shll" || m == "shll2") return 4;
+    if (m == "cmgt" || m == "cmge" || m == "cmlt" || m == "cmle" ||
+        m == "cmeq" || m == "fcmgt" || m == "fcmge" || m == "fcmle" ||
+        m == "fcmeq" || m == "fcmlt")
+        return 6;
+    return 0;
+}
+
 std::string vecDisasm(const Insn& in) {
     std::ostringstream o;
     const bool Q = in.is64;
@@ -1689,86 +1836,227 @@ std::string vecDisasm(const Insn& in) {
         case Op::VecThreeSame: {
             const char* mn = kVecTSName[U][sz][in.opc];
             const bool fp = tsIsFp(mn);
-            // Logical three-same ops (and/bic/orr/orn/eor/bsl/bit/bif) are
-            // always byte-wise regardless of the size field.
-            const bool logical = mn && (mn[0] == 'a' && mn[1] == 'n' ||
-                mn[0] == 'b' || mn[0] == 'o' || mn[0] == 'e');
-            const std::string a = fp ? fpVecArr(Q, sz)
-                : (logical ? (Q ? "16b" : "8b") : vecArrange(Q, sz));
-            o << mn << ' ' << varr(in.rd, a.c_str()) << ", "
-              << varr(in.rn, a.c_str()) << ", " << varr(in.rm, a.c_str());
+            std::string da, sa;
+            if (mn && (std::strcmp(mn, "fmlal") == 0 ||
+                       std::strcmp(mn, "fmlal2") == 0 ||
+                       std::strcmp(mn, "fmlsl") == 0 ||
+                       std::strcmp(mn, "fmlsl2") == 0)) {
+                // fp16 widening multiply-accumulate: dst .2s/.4s,
+                // srcs .2h/.4h.
+                da = vecArrange(Q, 2);
+                sa = Q ? "4h" : "2h";
+            } else if (fp) {
+                da = sa = fpVecArr(Q, sz);
+            } else {
+                // Logical three-same ops are always byte-wise.
+                const bool logical = mn && (mn[0] == 'a' && mn[1] == 'n' ||
+                    mn[0] == 'b' || mn[0] == 'o' || mn[0] == 'e');
+                da = sa = logical ? (Q ? "16b" : "8b") : vecArrange(Q, sz);
+            }
+            o << mn << ' ' << varr(in.rd, da.c_str()) << ", "
+              << varr(in.rn, sa.c_str()) << ", " << varr(in.rm, sa.c_str());
             break;
         }
         case Op::VecMisc: {
             const char* mn = kVecMiscTab[U][sz][in.opc][in.aux];
-            // Long ops (b20:16 = Rm register) have identical name across the
-            // field; detect via kVecMiscLong.
-            const char* lng = kVecMiscLong[U][sz][in.opc];
-            const bool isLong = lng && *lng && mn == lng;
-            // Across-lane reductions write a scalar (b/h/s/d) dest.
-            std::string a = vecArrange(Q, sz);
-            bool scalarDst = false; char sc = 0;
-            if (mn && (std::strncmp(mn, "saddlv", 6) == 0 ||
-                       std::strncmp(mn, "uaddlv", 6) == 0 ||
-                       std::strncmp(mn, "smaxv", 5) == 0 ||
-                       std::strncmp(mn, "sminv", 5) == 0 ||
-                       std::strncmp(mn, "umaxv", 5) == 0 ||
-                       std::strncmp(mn, "uminv", 5) == 0 ||
-                       std::strncmp(mn, "addv", 4) == 0 ||
-                       std::strncmp(mn, "fmaxv", 5) == 0 ||
-                       std::strncmp(mn, "fminv", 5) == 0 ||
-                       std::strncmp(mn, "fmaxnmv", 7) == 0 ||
-                       std::strncmp(mn, "fminnmv", 7) == 0)) {
-                scalarDst = true;
-                sc = sz == 0 ? 'b' : sz == 1 ? 'h' : sz == 2 ? 's' : 'd';
-                if (mn[0] == 'f') sc = (sz & 1) ? 'd' : 's';
+            const bool isReg = miscRegRow(U, sz, in.opc, mn);
+            std::string mns(mn);
+            // Q=1 forms carry a '2' suffix in the table; Q=0 drops it.
+            if (!Q && mns.size() > 1 && mns.back() == '2' && mns != "rev32")
+                mns.pop_back();
+            // Classification base: strip the Q-suffix '2' (rev32's '2' is
+            // part of the name, not a suffix).
+            std::string base = mns;
+            if (base.size() > 1 && base.back() == '2' && base != "rev32")
+                base.pop_back();
+            if (miscIsReduce(mn)) {
+                // Across-lane reduction -> scalar dest.
+                const std::string sa = miscReduceSrc(mn, Q, U, sz);
+                o << mn << ' ' << miscReduceScalar(mn, U, sz) << in.rd << ", "
+                  << varr(in.rn, sa.c_str());
+                break;
             }
-            o << mn << ' ';
-            if (scalarDst) o << sc << in.rd;
-            else o << varr(in.rd, a.c_str());
-            o << ", ";
-            if (isLong) {
-                // two-source long op: vn.<wide>, vm.<narrow> [, vx.<narrow>]
-                // arrangement approximated by esize.
-                o << varr(in.rn, a.c_str());
-                if (!(mn && (std::strncmp(mn, "xtn", 3) == 0 ||
-                             std::strncmp(mn, "sqxtn", 5) == 0 ||
-                             std::strncmp(mn, "uqxtn", 5) == 0 ||
-                             std::strncmp(mn, "fcvtn", 5) == 0 ||
-                             std::strncmp(mn, "shll", 4) == 0)))
-                    o << ", " << varr(in.rm, a.c_str());
-            } else if (scalarDst) {
-                o << varr(in.rn, a.c_str());
+            if (isReg) {
+                // Three-register long/narrow op; bits[20:16] = Rm.
+                const bool narrow = base.size() >= 2 &&
+                    base.compare(base.size() - 2, 2, "hn") == 0;
+                const bool widenW = base == "saddw" || base == "ssubw" ||
+                    base == "uaddw" || base == "usubw";
+                std::string da, na, ma;
+                if (narrow) {
+                    // addhn/subhn/raddhn/rsubhn: dst narrow (Q-selected),
+                    // srcs always the full-width wide arrangement.
+                    da = vecArrange(Q, sz);
+                    na = ma = vecArrange(true, sz + 1);
+                } else if (widenW) {
+                    // saddw etc: wide addend always full width, narrow
+                    // operand is Q-selected.
+                    da = na = vecArrange(true, sz + 1);
+                    ma = vecArrange(Q, sz);
+                } else {
+                    // Widening/narrowing long ops: dst always 128-bit wide,
+                    // srcs Q-selected narrow.
+                    da = vecArrange(true, sz + 1);
+                    na = ma = vecArrange(Q, sz);
+                }
+                o << mns << ' ' << varr(in.rd, da.c_str()) << ", "
+                  << varr(in.rn, na.c_str()) << ", "
+                  << varr(in.rm, ma.c_str());
+                break;
+            }
+            // Fixed-op row: two vector operands (b16 = opcode).
+            const int form = miscForm(base);
+            std::string da, sa;
+            if (form == 1) {
+                // saddlp/uaddlp/sadalp/uadalp: dst one element size wider
+                // with Q-selected lanes, src same element size.
+                da = vecArrange(Q, sz + 1);
+                sa = vecArrange(Q, sz);
+            } else if (form == 2) {
+                // xtn-family int narrow: dst vecArrange(Q,sz),
+                // src vecArrange(true,sz+1); fp narrow uses fp sizes.
+                if (base[0] == 'f' || base == "bfcvtn") {
+                    // fcvtn/fcvtxn/bfcvtn: sz1 fp64->fp32, else fp32->fp16.
+                    if (sz == 1) {
+                        da = vecArrange(Q, 2);
+                        sa = vecArrange(true, 3);
+                    } else {
+                        da = vecArrange(Q, 1);
+                        sa = vecArrange(true, 2);
+                    }
+                } else {
+                    da = vecArrange(Q, sz);
+                    sa = vecArrange(true, sz + 1);
+                }
+            } else if (form == 3) {
+                // fcvtl: fp16->fp32 (sz0) / fp32->fp64 (sz1); dst 128-bit.
+                da = vecArrange(true, sz + 2);
+                sa = vecArrange(Q, sz + 1);
+            } else if (form == 4) {
+                // shll: widen with immediate shift.
+                da = vecArrange(true, sz + 1);
+                sa = vecArrange(Q, sz);
+                o << mns << ' ' << varr(in.rd, da.c_str()) << ", "
+                  << varr(in.rn, sa.c_str()) << ", "
+                  << smallImm(static_cast<int64_t>(8u << sz));
+                break;
             } else {
-                o << varr(in.rn, a.c_str());
+                // Unary / compare-with-zero / misc fixed.
+                // FP-ness: 'f' prefix plus the int<->fp converts
+                // scvtf/ucvtf and urecpe which do not start with 'f'.
+                const bool fpname = mn[0] == 'f' ||
+                    std::strcmp(mn, "scvtf") == 0 ||
+                    std::strcmp(mn, "ucvtf") == 0 ||
+                    std::strcmp(mn, "urecpe") == 0;
+                if (fpname || form == 6) {
+                    da = sa = fpname ? fpVecArr(Q, sz) : vecArrange(Q, sz);
+                } else if (base == "rbit") {
+                    // rbit is always byte-wise.
+                    da = sa = vecArrange(Q, 0);
+                } else {
+                    da = sa = vecArrange(Q, sz);
+                }
+            }
+            o << mns << ' ' << varr(in.rd, da.c_str()) << ", "
+              << varr(in.rn, sa.c_str());
+            if (form == 6) {
+                o << (mn[0] == 'f' ? ", #0.0" : ", #0");
             }
             break;
         }
         case Op::VecPermute: {
             const char* mn = kVecPermName[U][sz][in.opc];
-            const std::string a = vecArrange(Q, sz);
-            o << mn << ' ' << varr(in.rd, a.c_str()) << ", ";
-            // copy-group ops (dup/ins/mov/umov/smov) have different forms;
-            // print register operands generically.
-            if (mn && (std::strncmp(mn, "tbl", 3) == 0 ||
-                       std::strncmp(mn, "tbx", 3) == 0)) {
-                o << varr(in.rn, a.c_str()) << ", {"
-                  << varr(in.rm, a.c_str()) << "}, #" << in.imm;
-            } else if (mn && std::strncmp(mn, "ext", 3) == 0) {
-                o << varr(in.rn, a.c_str()) << ", " << varr(in.rm, a.c_str())
-                  << ", #" << in.imm;
-            } else if (mn && (std::strncmp(mn, "umov", 4) == 0 ||
-                              std::strncmp(mn, "smov", 4) == 0)) {
-                o << "w" << in.rd << ", " << varr(in.rn, a.c_str())
-                  << "[" << in.imm << "]";
-            } else if (mn && std::strncmp(mn, "dup", 3) == 0) {
-                o << varr(in.rn, a.c_str()) << "[" << in.imm << "]";
-            } else if (mn && std::strncmp(mn, "mov", 3) == 0) {
-                o << varr(in.rd, a.c_str()) << ", " << varr(in.rn, a.c_str())
-                  << "[" << in.imm << "]";
-            } else {
-                o << varr(in.rn, a.c_str()) << ", " << varr(in.rm, a.c_str());
+            const uint32_t op6 = in.opc;
+            // tbl/tbx: op6[5:3]=count-1, op6[2]=tbx; index = imm5 field
+            // (bits[20:16] = in.rm), table regs consecutive from rn.
+            if (mn && (std::strcmp(mn, "tbl") == 0 ||
+                       std::strcmp(mn, "tbx") == 0)) {
+                const uint32_t nreg = (op6 >> 3) + 1;
+                // Table registers are always printed .16b; the index and
+                // dest use the Q-selected arrangement.
+                const std::string a = vecArrange(Q, 0);
+                o << mn << ' ' << varr(in.rd, a.c_str()) << ", {";
+                for (uint32_t i = 0; i < nreg; ++i) {
+                    if (i) o << ", ";
+                    o << varr((in.rn + i) & 31, "16b");
+                }
+                o << "}, " << varr(in.rm, a.c_str());
+                break;
             }
+            // ext: U=1 sz=0 even op6; index = op6>>1.
+            if (mn && std::strcmp(mn, "ext") == 0) {
+                const std::string a = vecArrange(Q, 0);
+                o << "ext " << varr(in.rd, a.c_str()) << ", "
+                  << varr(in.rn, a.c_str()) << ", " << varr(in.rm, a.c_str())
+                  << ", " << smallImm(static_cast<int64_t>(op6 >> 1));
+                break;
+            }
+            // ins/mov vector<-vector: U=1 sz=0 odd op6 (Q=1 only).
+            // imm5 = dst element (esz:index); src index = op6>>2.
+            if (mn && std::strcmp(mn, "mov") == 0 && U == 1 && sz == 0) {
+                uint32_t esz = 0, idx = 0;
+                if (vecImm5Elem(in.rm, esz, idx)) {
+                    const char eb = "bhsd"[esz & 3];
+                    const uint32_t sidx = op6 >> 2;
+                    o << "mov v" << in.rd << '.' << eb << '[' << idx
+                      << "], v" << in.rn << '.' << eb << '[' << sidx << ']';
+                } else {
+                    o << mn << " v" << in.rd << ", v" << in.rn;
+                }
+                break;
+            }
+            // dup element / general, mov GPR->elem, smov, umov: U=0 sz=0.
+            if (U == 0 && sz == 0 &&
+                (std::strcmp(mn, "dup") == 0 || std::strcmp(mn, "mov") == 0 ||
+                 std::strcmp(mn, "smov") == 0 ||
+                 std::strcmp(mn, "umov") == 0)) {
+                uint32_t esz = 0, idx = 0;
+                const bool ok5 = vecImm5Elem(in.rm, esz, idx);
+                const char eb = ok5 ? "bhsd"[esz & 3] : 'b';
+                if (std::strcmp(mn, "dup") == 0 && op6 == 1 && ok5) {
+                    // dup vd.T, vn.e[i]
+                    o << "dup " << varr(in.rd, vecArrange(Q, esz))
+                      << ", v" << in.rn << '.' << eb << '[' << idx << ']';
+                } else if (std::strcmp(mn, "dup") == 0 && op6 == 3 && ok5) {
+                    // dup vd.T, wN/xN (general register broadcast):
+                    // b/h/s use Wn, d uses Xn.
+                    o << "dup " << varr(in.rd, vecArrange(Q, esz))
+                      << ", " << (esz == 3 ? 'x' : 'w') << in.rn;
+                } else if (std::strcmp(mn, "mov") == 0 && op6 == 7 && ok5) {
+                    // mov vd.e[i], wN/xN
+                    o << "mov v" << in.rd << '.' << eb << '[' << idx
+                      << "], " << (esz == 3 ? 'x' : 'w') << in.rn;
+                } else if (std::strcmp(mn, "smov") == 0 && ok5) {
+                    // smov wN/xN, vn.e[i]  (GPR dest = rd)
+                    o << "smov " << (Q ? 'x' : 'w') << in.rd << ", v"
+                      << in.rn << '.' << eb << '[' << idx << ']';
+                } else if (std::strcmp(mn, "umov") == 0 && ok5) {
+                    // umov: b/h -> umov w, s -> mov w .s, d -> mov x .d
+                    if (esz == 3) {
+                        o << "mov x" << in.rd << ", v" << in.rn << ".d["
+                          << idx << ']';
+                    } else if (esz == 2) {
+                        o << "mov w" << in.rd << ", v" << in.rn << ".s["
+                          << idx << ']';
+                    } else {
+                        o << "umov w" << in.rd << ", v" << in.rn << '.'
+                          << eb << '[' << idx << ']';
+                    }
+                } else {
+                    o << mn << " v" << in.rd << ", v" << in.rn;
+                }
+                break;
+            }
+            // uzp/trn/zip and FP permute: three vector regs.
+            std::string a;
+            if (mn && mn[0] == 'f') {
+                // FP permute forms are fp16 arrangements .4h/.8h.
+                a = vecArrange(Q, 1);
+            } else {
+                a = vecArrange(Q, sz);
+            }
+            o << mn << ' ' << varr(in.rd, a.c_str()) << ", "
+              << varr(in.rn, a.c_str()) << ", " << varr(in.rm, a.c_str());
             break;
         }
         case Op::VecShiftImm: {
