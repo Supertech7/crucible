@@ -63,6 +63,14 @@ CfgView::CfgView(QWidget* parent) : QGraphicsView(parent) {
     showMessage(QStringLiteral("No function selected"));
 }
 
+void CfgView::setController(WorkspaceController* controller) {
+    controller_ = controller;
+    if (controller_) {
+        connect(controller_, &WorkspaceController::cfgFinished, this,
+                &CfgView::onCfgFinished);
+    }
+}
+
 void CfgView::clearGraph() {
     funcAddr_ = 0;
     nodeRange_.clear();
@@ -76,7 +84,19 @@ void CfgView::setFunction(dc::Addr addr) {
         clearGraph();
         return;
     }
-    const auto g = controller_->cfgForFunction(addr);
+    // Async buildFunction on the controller's worker pool; the result
+    // is applied in onCfgFinished (stale responses are dropped there
+    // and inside the controller's latest-request tag).
+    scene_->clear();
+    nodeRange_.clear();
+    showMessage(QStringLiteral("Building CFG…"));
+    controller_->requestCfg(addr);
+}
+
+void CfgView::onCfgFinished(dc::Addr addr,
+                            const WorkspaceController::CfgGraph& g) {
+    // Stale: a newer setFunction (or clearGraph) superseded this query.
+    if (addr != funcAddr_) return;
     if (!g.ok) {
         scene_->clear();
         nodeRange_.clear();
