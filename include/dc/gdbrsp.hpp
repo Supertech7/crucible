@@ -28,7 +28,10 @@
 //                qXfer:threads:read, qXfer:libraries:read (empty),
 //                qXfer:exec-file:read (path supplied via
 //                setExecFile()/serve() third arg), qXfer:memory-map:read
-//                (live region map from Emulator::regionCount et al),
+//                (live region map from Emulator::regionCount et al —
+//                SHF_WRITE-less regions are reported type="rom"),
+//                qXfer:auxv:read (raw ELF32 auxv pairs laid down by
+//                applyArgv; empty until argv is applied),
 //                qThreadExtraInfo, qRcmd monitor commands (below).
 //   signals      QPassSignals -> OK (no signal injection),
 //                qFatalSignals -> SIGTRAP/SIGSEGV list.
@@ -67,10 +70,17 @@
 //     packets accumulate — GDB sends one per argument. Once the target
 //     is started, the collected argv[] is laid out on the emulated
 //     stack in the standard initial-stack form
-//     ([argc][argv0..argvN-1][NULL][envp=NULL][AT_NULL]) just below the
-//     stack pointer, and the argument registers are set C-runtime
+//     ([argc][argv0..argvN-1][NULL][envp=NULL][auxv pairs][AT_NULL]
+//     [16B AT_RANDOM block]) just below the stack pointer, and the
+//     argument registers are set C-runtime
 //     style: a0 = argc, a1 = &argv[0], a2..a7 = 0, sp moved below the
-//     block. The layout is (re)applied lazily at the next run command
+//     block. The auxv pairs are the ELF32 auxiliary vector:
+//     AT_PHDR/AT_PHENT/AT_PHNUM (from the loaded ELF's program
+//     headers, re-parsed from execFile_ — see ensureElfInfo),
+//     AT_PAGESZ (4096),
+//     AT_ENTRY (e_entry), AT_RANDOM (points at a 16-byte block written
+//     on the stack), AT_NULL. The same pairs are served raw over
+//     qXfer:auxv:read (see below). The layout is (re)applied lazily at the next run command
 //     (and eagerly when an `A`/`vRun` packet arrives while stopped),
 //     once per reset generation; `vRun` arguments are parsed the same
 //     way (argv[0] = the vRun filename when present). When no `A`/`vRun`
@@ -301,9 +311,25 @@ private:
     // qXfer:<annex>:read:<obj>:<off>,<len> chunked object reads
     // (features/threads/libraries annexes).
     std::string cmdQXferRead(const std::string& p);
-    // Builds the qXfer:memory-map:read XML document from the
-    // emulator's mapped regions.
+    // qXfer:memory-map:read annex payload: one <memory> element per
+    // emulator region. The memory-map DTD has no permission
+    // attributes (only type ram|rom|flash), so ELF SHF_WRITE maps to
+    // type="rom" vs "ram"; exec permissions are not representable.
+    // Region->section matching uses the lazily loaded ELF image
+    // (ensureElfInfo); regions with no matching section (the private
+    // stack, or an unloadable/missing exec-file) report "ram".
     std::string buildMemoryMapXml() const;
+    // Lazily loads execFile_ once per path change and extracts the
+    // ELF-derived annex data (auxv phdr fields, section SHF flags).
+    // A missing/unloadable exec-file leaves elfInfo_.loaded == false
+    // and all lookups degrade to zeros/"ram".
+    void ensureElfInfo() const;
+    // qXfer:auxv:read chunk: serves auxvPairs_ as RAW binary
+    // little-endian u32 (type,value) pairs — the annex is NOT XML.
+    // Bytes that are framing-significant on the wire ($ # } *) are
+    // '}'-escaped. Empty reply payload 'l' when no argv layout (and
+    // hence no auxv) has been applied yet.
+    std::string cmdAuxvRead(uint64_t off, uint64_t len);
     std::string cmdReverseStep();      // bs
     std::string cmdReverseContinue();  // bc
     std::string runTarget(bool singleStep);
@@ -347,6 +373,25 @@ private:
     // qXfer:exec-file:read payload + argv[] from A packets/vRun args.
     std::string execFile_;
     std::vector<std::string> hostArgs_;
+    // Flat ELF32 auxv pairs (a_type,a_val u32s, AT_NULL-terminated)
+    // last written to the emulated stack by applyArgv — the payload
+    // served by qXfer:auxv:read. Empty until the first argv layout.
+    std::vector<uint32_t> auxvPairs_;
+    // ELF-derived annex data, extracted from execFile_ by
+    // ensureElfInfo() (see above). Cached per execFile_ path.
+    struct ElfAnnexInfo {
+        bool loaded = false;   // execFile_ parsed successfully
+        Addr entry = 0;        // e_entry (AT_ENTRY fallback: lastEntry_)
+        Addr phdr = 0;         // vaddr of program header table (AT_PHDR)
+        uint32_t phnum = 0;    // e_phnum (AT_PHNUM)
+        uint32_t phent = 0;    // e_phentsize (AT_PHENT; sizeof Elf32_Phdr)
+        // (section vaddr -> SHF_* flags) for SHF_ALLOC sections, used
+        // to classify emulator regions in the memory-map annex.
+        std::vector<std::pair<Addr, uint32_t>> sectionFlags;
+    };
+    mutable std::string elfInfoPath_;
+    mutable bool elfInfoTried_ = false;
+    mutable ElfAnnexInfo elfInfo_{};
     // argv layout bookkeeping: resetGen_ bumps on every reset()
     // (new invocation); argvGen_ records the generation the stack
     // argc/argv layout was last applied for. argvDirty_ is set whenever

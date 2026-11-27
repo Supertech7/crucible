@@ -95,6 +95,40 @@ bool parseAddrLen(const std::string& s, Addr& addr, uint64_t& len) {
     return end2 == s.size();
 }
 
+// ---- ELF-derived annex data (auxv phdr fields, memory-map perms) ---------
+//
+// The emulator exposes only region base/size, not ELF permissions or
+// program-header metadata, so the server re-reads those facts from the
+// exec-file image itself (ensureElfInfo). SHF_*/PT_* values match the
+// ELF32 spec (program_view.hpp documents the SHF_* bit values).
+constexpr uint32_t kPT_LOAD = 1;
+constexpr uint32_t kSHF_WRITE = 0x1;
+constexpr uint32_t kSHF_ALLOC = 0x2;
+
+// Maps an ELF file offset to its load-time virtual address through the
+// PT_LOAD segments — the inverse of ElfFile::view()'s segment fallback.
+// Used to read ELF header fields (e_phoff/e_phentsize/e_phnum) that sit
+// at file offsets no section names.
+std::optional<Addr> fileOffsetToVaddr(const ElfFile& elf, uint64_t foff) {
+    for (const auto& seg : elf.segments()) {
+        if (seg.type != kPT_LOAD) continue;
+        if (foff >= seg.offset && foff < seg.offset + seg.filesz)
+            return seg.vaddr + static_cast<Addr>(foff - seg.offset);
+    }
+    return std::nullopt;
+}
+
+// Reads an ELF32 header field (u16/u32) located at file offset `foff`
+// via the PT_LOAD vaddr mapping; nullopt when not covered by a loaded
+// segment (e.g. header-less synthetic images).
+template <typename ReadFn>
+auto elfHeaderField(const ElfFile& elf, uint64_t foff, ReadFn read)
+    -> decltype(read(elf, Addr{0})) {
+    auto v = fileOffsetToVaddr(elf, foff);
+    if (!v) return decltype(read(elf, Addr{0})){std::nullopt};
+    return read(elf, *v);
+}
+
 // ---- target description -----------------------------------------------------
 
 // Minimal RV32 target description served over qXfer:features:read.
@@ -223,6 +257,7 @@ void GdbRspServer::reset(Addr entry, const std::vector<uint32_t>& args) {
     haveWatchHit_ = false;
     killed_ = false;
     detached_ = false;
+    auxvPairs_.clear();  // stack (and its auxv) is gone after reset
     // Breakpoints and watchpoint specs intentionally survive reset —
     // they are host configuration, not machine state.
     if (reverseOn_) ensureTrace();  // reset() dropped the trace
@@ -713,6 +748,7 @@ std::string GdbRspServer::cmdSetArgs(const std::string& arg) {
     // previously applied layout does not linger.
     if (arg.empty()) {
         hostArgs_.clear();
+        auxvPairs_.clear();
         argvGen_ = resetGen_;  // nothing left to (re)apply
         argvDirty_ = false;
         if (started_) {
@@ -765,7 +801,9 @@ std::string GdbRspServer::cmdSetArgs(const std::string& arg) {
 // Writes hostArgs_ onto the emulated stack in the standard
 // initial-process-image form and points the argument registers at it:
 //
-//   low -> [argc][argv0..argvN-1][NULL][envp=NULL][AT_NULL(0,0)] <- sp
+//   low -> [argc][argv0..argvN-1][NULL][envp=NULL]
+//          [auxv: AT_PHDR/PHENT/PHNUM/PAGESZ/ENTRY/RANDOM/NULL pairs]
+//          [16B AT_RANDOM block] <- sp
 //   high-> [arg strings, each NUL-terminated]
 //
 // The block is built just below the current sp (which reset() primes
@@ -778,11 +816,30 @@ std::string GdbRspServer::cmdSetArgs(const std::string& arg) {
 // writeMem aborts with the registers untouched.
 bool GdbRspServer::applyArgv(Addr anchor) {
     const size_t n = hostArgs_.size();
-    // String bytes (each + NUL) plus the pointer header
-    // (argc + argv[] + NULL + envp-NULL + auxv pair = n + 5 words).
+    // ELF-derived auxv values (program headers, entry). Without a
+    // loadable exec-file the phdr fields degrade to 0 and AT_ENTRY
+    // falls back to the reset entry — both are honest "unknown"
+    // values a Linux auxv consumer tolerates.
+    ensureElfInfo();
+    const uint32_t entry =
+        elfInfo_.loaded ? static_cast<uint32_t>(elfInfo_.entry)
+                        : static_cast<uint32_t>(lastEntry_);
+
+    // ELF32 auxv pairs (a_type, a_val — 8 bytes each). AT_RANDOM gets
+    // the address of the 16-byte random block appended after the pairs;
+    // the block contents are a deterministic splitmix64 stream seeded
+    // by the stack address (the emulator has no entropy source; the
+    // kernel only requires 16 unpredictable-looking bytes).
+    static constexpr uint32_t kAuxvPairs = 7;  // incl. AT_NULL
+    const uint32_t pagesz = 0x1000;
+    // Pointer header: argc + argv[] + argv-NULL + envp-NULL + auxv.
+    const uint64_t hdrWords = 1 + n + 1 + 1 + 2 * kAuxvPairs;
+    // 16-byte AT_RANDOM block after the words, 16-aligned.
+    const uint64_t rndOff = (hdrWords * 4 + 15) & ~15ull;
+    const uint64_t hdrBytes = rndOff + 16;
+    // String bytes (each + NUL) plus the pointer header.
     uint64_t strBytes = 0;
     for (const auto& s : hostArgs_) strBytes += s.size() + 1;
-    const uint64_t hdrBytes = (n + 5) * 4;
     if (strBytes + hdrBytes > (1ull << 20)) return false;  // absurd argv
 
     uint64_t cursor = anchor & ~15ull;  // anchor, 16-aligned
@@ -806,9 +863,11 @@ bool GdbRspServer::applyArgv(Addr anchor) {
     if (cursor < hdrBytes) return false;
     cursor -= hdrBytes;
     const uint32_t base = static_cast<uint32_t>(cursor);
+    const uint32_t randomAddr = base + static_cast<uint32_t>(rndOff);
 
     // Pass 3: write everything. Strings first (NUL included), then the
-    // header words. Any failure aborts before registers are touched.
+    // header words and the AT_RANDOM block. Any failure aborts before
+    // registers are touched.
     for (const auto& e : strs) {
         const std::string& s = *e.s;
         if (!s.empty() &&
@@ -816,6 +875,22 @@ bool GdbRspServer::applyArgv(Addr anchor) {
             return false;
         if (!emu_.writeMem(e.addr + s.size(), 1, 0)) return false;
     }
+    // Deterministic 16 "random" bytes: splitmix64 over the block's
+    // own address (stable across re-applies at the same anchor).
+    uint64_t rng = (static_cast<uint64_t>(randomAddr) ^ 0x9e3779b97f4a7c15ull) +
+                   emu_.steps();
+    uint8_t rnd[16];
+    for (int i = 0; i < 16; i += 8) {
+        rng += 0x9e3779b97f4a7c15ull;
+        uint64_t z = rng;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+        z ^= z >> 31;
+        for (int j = 0; j < 8; ++j)
+            rnd[i + j] = static_cast<uint8_t>(z >> (8 * j));
+    }
+    if (!putMemBytes(emu_, randomAddr, rnd, sizeof(rnd))) return false;
+
     uint32_t w = 0;
     auto put32 = [&](uint32_t off, uint32_t val) {
         if (w != 0) return;  // sticky failure
@@ -826,9 +901,22 @@ bool GdbRspServer::applyArgv(Addr anchor) {
         put32(static_cast<uint32_t>(4 + i * 4), strs[i].addr);
     put32(static_cast<uint32_t>(4 + n * 4), 0);      // argv NULL
     put32(static_cast<uint32_t>(8 + n * 4), 0);      // envp NULL
-    put32(static_cast<uint32_t>(12 + n * 4), 0);     // auxv AT_NULL type
-    put32(static_cast<uint32_t>(16 + n * 4), 0);     // auxv AT_NULL value
+    // auxv pairs start after argc+argv+NULL+envp-NULL.
+    const uint32_t aux[2 * kAuxvPairs] = {
+        3,  static_cast<uint32_t>(elfInfo_.phdr),  // AT_PHDR
+        4,  elfInfo_.phent,                      // AT_PHENT
+        5,  elfInfo_.phnum,                      // AT_PHNUM
+        6,  pagesz,                              // AT_PAGESZ
+        9,  entry,                               // AT_ENTRY
+        25, randomAddr,   // AT_RANDOM
+        0,  0,            // AT_NULL
+    };
+    for (uint32_t i = 0; i < 2 * kAuxvPairs; ++i)
+        put32(static_cast<uint32_t>(12 + n * 4 + i * 4), aux[i]);
     if (w != 0) return false;
+
+    // Remember the pairs for qXfer:auxv:read (raw binary annex).
+    auxvPairs_.assign(aux, aux + 2 * kAuxvPairs);
 
     emu_.setReg(2, base);          // sp -> argc
     emu_.setReg(10, static_cast<uint32_t>(n));   // a0 = argc
@@ -1073,6 +1161,10 @@ std::string GdbRspServer::cmdQXferRead(const std::string& p) {
         dynData = buildMemoryMapXml();
         data = dynData.data();
         dlen = dynData.size();
+    } else if (annex == "auxv" && (obj.empty() || obj == "read")) {
+        // qXfer:auxv:read — RAW binary auxv pairs (not XML); binary
+        // data needs its own escaping path, handled in cmdAuxvRead.
+        return cmdAuxvRead(off, len);
     } else {
         return "";  // unsupported annex/object
     }
@@ -1089,21 +1181,134 @@ std::string GdbRspServer::cmdQXferRead(const std::string& p) {
     return r;
 }
 
+// qXfer:auxv:read payload — the raw ELF32 auxiliary vector as
+// little-endian u32 (a_type, a_val) pairs, exactly as laid down on the
+// emulated stack by applyArgv (AT_NULL-terminated). Per the RSP
+// read-aux-vector-packet spec the annex carries uninterpreted binary
+// data — NOT XML — and the object name must be empty. Binary bytes
+// that are framing-significant on the wire ('$' '#' '}' '*') are
+// '}'-escaped (decoder XORs the next byte with 0x20); all other bytes
+// pass through raw. Empty auxvPairs_ (no argv layout applied yet)
+// answers 'l' — an empty final chunk.
+std::string GdbRspServer::cmdAuxvRead(uint64_t off, uint64_t len) {
+    std::string raw;
+    raw.reserve(auxvPairs_.size() * 4);
+    for (const uint32_t v : auxvPairs_) {
+        raw += static_cast<char>(v & 0xff);
+        raw += static_cast<char>((v >> 8) & 0xff);
+        raw += static_cast<char>((v >> 16) & 0xff);
+        raw += static_cast<char>((v >> 24) & 0xff);
+    }
+    if (off >= raw.size()) return "l";
+    const size_t avail = raw.size() - static_cast<size_t>(off);
+    const size_t n =
+        len == 0 ? avail : std::min<size_t>(avail, static_cast<size_t>(len));
+    const bool last = (off + n) >= raw.size();
+    std::string r;
+    r.reserve(n * 2 + 1);
+    r += last ? 'l' : 'm';
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char c =
+            static_cast<unsigned char>(raw[static_cast<size_t>(off) + i]);
+        if (c == '$' || c == '#' || c == '}' || c == '*') {
+            r += '}';
+            r += static_cast<char>(c ^ 0x20);
+        } else {
+            r += static_cast<char>(c);
+        }
+    }
+    return r;
+}
+
+// Loads execFile_ (once per path) and extracts what the protocol
+// annexes need from the ELF image: e_entry, the program-header table
+// location/count/entry-size for the auxv vector, and per-section SHF
+// flags for memory-map rom/ram classification. The ELF header fields
+// e_phoff/e_phentsize/e_phnum live at file offsets 28/42/44 and are
+// read through the PT_LOAD vaddr mapping (elfHeaderField). Images
+// without program headers (synthetic fixtures, --raw binaries) leave
+// phdr/phnum/phent at 0.
+void GdbRspServer::ensureElfInfo() const {
+    if (elfInfoTried_ && elfInfoPath_ == execFile_) return;
+    elfInfoTried_ = true;
+    elfInfoPath_ = execFile_;
+    elfInfo_ = ElfAnnexInfo{};
+    if (execFile_.empty()) return;
+    auto elfR = ElfFile::load(execFile_);
+    if (!elfR) return;
+    const ElfFile& elf = *elfR;
+    elfInfo_.loaded = true;
+    elfInfo_.entry = elf.entry();
+    auto phoff = elfHeaderField(elf, 28,
+                                [](const ElfFile& e, Addr a) {
+                                    return e.readU32(a);
+                                });
+    if (phoff && *phoff != 0) {
+        uint32_t phnum = 0;
+        uint32_t phent = 0;
+        if (auto n = elfHeaderField(elf, 44,
+                                    [](const ElfFile& e, Addr a) {
+                                        return e.readU16(a);
+                                    }))
+            phnum = *n;
+        if (auto pe = elfHeaderField(elf, 42,
+                                     [](const ElfFile& e, Addr a) {
+                                         return e.readU16(a);
+                                     }))
+            phent = *pe;
+        if (phnum == 0)
+            phnum = static_cast<uint32_t>(elf.segments().size());
+        if (phnum != 0) {
+            if (auto pv = fileOffsetToVaddr(elf, *phoff)) {
+                elfInfo_.phdr = *pv;
+                elfInfo_.phnum = phnum;
+                // Elf32_Phdr is 32 bytes; honor e_phentsize when it is
+                // larger (the loader already required >= 32).
+                elfInfo_.phent = phent >= 32 ? phent : 32;
+            }
+        }
+    }
+    for (const auto& s : elf.sections()) {
+        if (!(s.flags & kSHF_ALLOC)) continue;
+        elfInfo_.sectionFlags.emplace_back(s.addr, s.flags);
+    }
+}
+
 // qXfer:memory-map:read payload — one <memory> element per emulator
-// region. The emulator does not track permissions, so every region is
-// reported as type="ram" (GDB uses the map for `info proc mappings`
-// and address-space display; section-vs-stack distinction is not
-// available through the public Emulator API).
+// region. The memory-map DTD (gdb-memory-map.dtd) has no permission
+// attributes — only type ram|rom|flash — so ELF SHF_WRITE maps to
+// type="rom" (read-only) vs "ram" (writable); exec permissions are not
+// representable. Regions are matched to ELF sections by base address
+// (ensureElfInfo); unmatched regions — the private stack, or anything
+// when the exec-file is unavailable — report "ram". The interpreter
+// itself does not enforce the flags: write() succeeds on any mapped
+// region regardless.
 std::string GdbRspServer::buildMemoryMapXml() const {
+    ensureElfInfo();
     std::string xml =
         "<?xml version=\"1.0\"?>"
         "<!DOCTYPE memory-map SYSTEM \"gdb-target.dtd\">"
         "<memory-map>";
     char buf[80];
     for (size_t i = 0; i < emu_.regionCount(); ++i) {
+        const Addr base = emu_.regionBase(i);
+        uint32_t shf = 0;
+        bool matched = false;
+        for (const auto& [saddr, sflags] : elfInfo_.sectionFlags) {
+            if (saddr == base) {
+                shf = sflags;
+                matched = true;
+                break;
+            }
+        }
+        // SHF_WRITE = 0x1: writable sections and unmatched regions
+        // (stack) are ram; read-only alloc sections are rom.
+        const char* type =
+            (matched && !(shf & kSHF_WRITE)) ? "rom" : "ram";
         std::snprintf(buf, sizeof(buf),
-                      "<memory type=\"ram\" start=\"0x%llx\" length=\"0x%llx\"/>",
-                      static_cast<unsigned long long>(emu_.regionBase(i)),
+                      "<memory type=\"%s\" start=\"0x%llx\" length=\"0x%llx\"/>",
+                      type,
+                      static_cast<unsigned long long>(base),
                       static_cast<unsigned long long>(emu_.regionSize(i)));
         xml += buf;
     }
@@ -1371,7 +1576,8 @@ std::string GdbRspServer::dispatch(const std::string& p) {
             if (q == "qSupported" || q.rfind("qSupported:", 0) == 0) {
                 std::string r =
                     "PacketSize=1024;QStartNoAckMode+;swbreak+;"
-                    "hwbreak+;vContSupported+;QPassSignals+";
+                    "hwbreak+;vContSupported+;QPassSignals+;"
+                    "qXfer:auxv:read+;qXfer:memory-map:read+";
                 if (traceCap_ != 0) {
                     // ReverseStep/ReverseContinue are the standard
                     // qSupported features for RSP reverse debugging;
@@ -1399,7 +1605,16 @@ std::string GdbRspServer::dispatch(const std::string& p) {
             if (q == "qC") return "QC1";
             if (q == "qfThreadInfo") return "m1";
             if (q == "qsThreadInfo") return "l";
-            if (q == "qOffsets") return "Text=0;Data=0;Bss=0";
+            if (q == "qOffsets") {
+                // qOffsets reports the RELOCATION DELTA applied to the
+                // downloaded image (GDB adds it to link-time section
+                // addresses; nonzero values would corrupt symbol
+                // resolution). The emulator maps every ELF section at
+                // its link-time vaddr — zero relocation — so 0 is the
+                // genuinely correct answer for every image this stub
+                // can load.
+                return "Text=0;Data=0;Bss=0";
+            }
             if (q == "qSymbol::") return "OK";
             if (q.rfind("qXfer:", 0) == 0 ||
                 q.rfind("QXfer:", 0) == 0)

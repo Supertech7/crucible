@@ -119,6 +119,25 @@ def main():
             if reply != b'l<threads><thread id="1"/></threads>':
                 fail("expected threads annex reply, got %r" % reply)
 
+            # qOffsets reports relocation deltas; the emulator maps the
+            # ELF at link-time addresses, so all offsets are zero.
+            sock.sendall(frame(b"qOffsets"))
+            reply = read_packet(sock)
+            if reply != b"Text=0;Data=0;Bss=0":
+                fail("expected zero qOffsets, got %r" % reply)
+
+            # An `A` argv packet lays out argc/argv/envp/auxv on the
+            # stack; qXfer:auxv:read then serves the raw auxv pairs
+            # ('l' + binary payload, possibly '}'-escaped).
+            sock.sendall(frame(b"A4,0,70726f67"))  # argv[0] = "prog"
+            reply = read_packet(sock)
+            if reply != b"OK":
+                fail("expected OK to 'A' packet, got %r" % reply)
+            sock.sendall(frame(b"qXfer:auxv:read::0,fff"))
+            reply = read_packet(sock)
+            if not (reply[:1] in (b"l", b"m") and len(reply) > 1):
+                fail("expected auxv annex payload, got %r" % reply)
+
             # qXfer:memory-map:read reports the emulator regions.
             sock.sendall(frame(b"qXfer:memory-map:read:memory-map:0,fff"))
             reply = read_packet(sock)

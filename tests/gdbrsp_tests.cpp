@@ -60,8 +60,14 @@ void putInsn(std::vector<uint8_t>& text, uint32_t w) {
 }
 
 std::vector<uint8_t> makeElf(const std::vector<uint8_t>& text,
-                             const std::vector<uint8_t>& data) {
-    const uint32_t textOff = 52;
+                             const std::vector<uint8_t>& data,
+                             bool withPhdrs = false) {
+    // With program headers: e_phoff=52, three Elf32_Phdrs (32 bytes
+    // each) sit between the ELF header and .text. PT_LOAD #0 maps the
+    // header+phdr region at vaddr 0x800 so AT_PHDR resolves to
+    // 0x800 + 52 = 0x834; #1/.text -> 0x1000; #2/.data -> 0x2000.
+    const uint32_t phnum = withPhdrs ? 3 : 0;
+    const uint32_t textOff = 52 + phnum * 32;
     const uint32_t dataOff = textOff + static_cast<uint32_t>(text.size());
     const char shstr[] = "\0.text\0.data\0.shstrtab\0";
     const uint32_t strOff = dataOff + static_cast<uint32_t>(data.size());
@@ -75,11 +81,34 @@ std::vector<uint8_t> makeElf(const std::vector<uint8_t>& text,
     put16(f, 18, 243);    // EM_RISCV
     put32(f, 20, 1);
     put32(f, 24, 0x1000); // e_entry
+    if (withPhdrs) {
+        put32(f, 28, 52);      // e_phoff
+        put16(f, 42, 32);      // e_phentsize = sizeof(Elf32_Phdr)
+        put16(f, 44, 3);       // e_phnum
+    }
     put32(f, 32, shoff);
     put16(f, 40, 52);
     put16(f, 46, 40);
     put16(f, 48, 4);
     put16(f, 50, 3);
+    if (withPhdrs) {
+        const auto ph = [&](int i, uint32_t type, uint32_t off,
+                            uint32_t vaddr, uint32_t filesz,
+                            uint32_t flags) {
+            const size_t p = 52 + i * 32;
+            put32(f, p + 0, type);
+            put32(f, p + 4, off);
+            put32(f, p + 8, vaddr);
+            put32(f, p + 16, filesz);   // p_filesz
+            put32(f, p + 20, filesz);   // p_memsz
+            put32(f, p + 24, flags);    // p_flags
+        };
+        ph(0, 1, 0, 0x800, textOff, 4);              // R: hdr+phdrs
+        ph(1, 1, textOff, 0x1000,
+           static_cast<uint32_t>(text.size()), 5);   // R+X: .text
+        ph(2, 1, dataOff, 0x2000,
+           static_cast<uint32_t>(data.size()), 6);   // RW: .data
+    }
     std::memcpy(f.data() + textOff, text.data(), text.size());
     std::memcpy(f.data() + dataOff, data.data(), data.size());
     std::memcpy(f.data() + strOff, shstr, sizeof(shstr) - 1);
@@ -139,15 +168,21 @@ std::vector<uint8_t> data16(uint32_t seed) {
     return d;
 }
 
+// Writes bytes to `path` (used to give the server a loadable
+// exec-file for ELF-derived annexes). Returns false on IO error.
+bool writeFile(const char* path, const std::vector<uint8_t>& bytes) {
+    FILE* fp = std::fopen(path, "wb");
+    if (!fp) return false;
+    const bool ok =
+        std::fwrite(bytes.data(), 1, bytes.size(), fp) == bytes.size();
+    std::fclose(fp);
+    return ok;
+}
+
 bool loadEmu(const std::vector<uint8_t>& elfBytes, dc::Emulator& emuOut,
              const char* tag) {
     const char* path = "gdbrsp_fixture.elf";
-    FILE* fp = std::fopen(path, "wb");
-    if (!fp) return false;
-    const bool wrote =
-        std::fwrite(elfBytes.data(), 1, elfBytes.size(), fp) == elfBytes.size();
-    std::fclose(fp);
-    if (!wrote) return false;
+    if (!writeFile(path, elfBytes)) return false;
     auto elfR = dc::ElfFile::load(path);
     std::remove(path);
     if (!elfR) {
@@ -218,6 +253,28 @@ std::string toHex(const std::string& s) {
     }
     return out;
 }
+// Decodes '}' escapes in an RSP payload (inverse of the server's
+// cmdAuxvRead escaping; RLE '*c n' never appears in our replies).
+std::string unescapeRsp(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '}' && i + 1 < s.size()) {
+            out += static_cast<char>(s[i + 1] ^ 0x20);
+            ++i;
+        } else {
+            out += s[i];
+        }
+    }
+    return out;
+}
+
+// Reads a little-endian u32 at `addr` via emu.readMem; 0 on failure.
+uint32_t readU32(dc::Emulator& emu, uint32_t addr) {
+    uint64_t v = 0;
+    if (!emu.readMem(addr, 4, v)) return 0;
+    return static_cast<uint32_t>(v);
+}
+
 std::string fromHex(const std::string& hex) {
     std::string out;
     for (size_t i = 0; i + 1 < hex.size(); i += 2) {
@@ -260,7 +317,10 @@ void testHandshakeAndThreads() {
     CHECK(f.ok);
     CHECK(f.srv.dispatch("?") == "T05thread:1;");
     CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Entry);
-    CHECK(f.srv.dispatch("qSupported").find("PacketSize=") == 0);
+    const std::string sup = f.srv.dispatch("qSupported");
+    CHECK(sup.find("PacketSize=") == 0);
+    CHECK(sup.find("qXfer:auxv:read+") != std::string::npos);
+    CHECK(sup.find("qXfer:memory-map:read+") != std::string::npos);
     CHECK(f.srv.dispatch("QStartNoAckMode") == "OK");
     CHECK(f.srv.dispatch("qAttached") == "1");
     CHECK(f.srv.dispatch("qC") == "QC1");
@@ -534,6 +594,9 @@ void testQXfer() {
           "l<threads><thread id=\"1\"/></threads>");
     CHECK(f.srv.dispatch("qXfer:threads:read:read:0,fff") ==
           "l<threads><thread id=\"1\"/></threads>");
+    // qXfer:auxv:read before any argv layout: empty object ('l').
+    CHECK(f.srv.dispatch("qXfer:auxv:read::0,fff") == "l");
+    CHECK(f.srv.dispatch("qXfer:auxv:read:read:0,fff") == "l");
     // libraries annex: empty list (empty or "read" object).
     CHECK(f.srv.dispatch("qXfer:libraries:read::0,fff") == "l");
     CHECK(f.srv.dispatch("qXfer:libraries:read:read:0,fff") == "l");
@@ -554,11 +617,20 @@ void testQXfer() {
     CHECK(f.srv.dispatch("qXfer:exec-file:read:read:0,fff") ==
           "lprogA.elf");
     // memory-map annex: ELF sections + private stack as <memory> elems.
+    // Point execFile_ at a REAL file so the server can re-parse the
+    // ELF for SHF_WRITE classification (rom vs ram).
+    const char* mmElf = "gdbrsp_mm_fixture.elf";
+    CHECK(writeFile(mmElf, makeElf(textA(), data16(0x11))));
+    f.srv.setExecFile(mmElf);
     const std::string mm =
         f.srv.dispatch("qXfer:memory-map:read:memory-map:0,fff");
+    std::remove(mmElf);
     CHECK(mm.size() > 2 && mm[0] == 'l');
     CHECK(mm.find("<memory-map>") != std::string::npos);
     CHECK(mm.find("type=\"ram\"") != std::string::npos);
+    // .text has SHF_ALLOC|SHF_EXECINSTR but no SHF_WRITE -> rom;
+    // .data (SHF_WRITE) and the private stack stay ram.
+    CHECK(mm.find("type=\"rom\"") != std::string::npos);
     CHECK(mm.find("start=\"0x1000\"") != std::string::npos);   // .text
     CHECK(mm.find("start=\"0x2000\"") != std::string::npos);   // .data
     CHECK(mm.find("start=\"0x7ff00000\"") != std::string::npos);  // stack
@@ -755,6 +827,48 @@ void testArgsAndVRun() {
     CHECK(f.emu.readMem(p1 + 4, 4, w));
     std::memcpy(buf + 4, &w, 4);
     CHECK(std::string(buf) == "hi there");
+    // auxv on the stack: pairs begin right after
+    // [argc][argv0..1][NULL][envp NULL] — a1 = base+4, so auxv is at
+    // a1 + 8 + 4*argc bytes. ELF32 pairs are (type,value) u32s:
+    // AT_PHDR(3), AT_PHENT(4), AT_PHNUM(5), AT_PAGESZ(6),
+    // AT_ENTRY(9), AT_RANDOM(25), AT_NULL(0). The fixture ELF has no
+    // program headers, so PHDR/PHENT/PHNUM are 0; entry is 0x1000.
+    const uint32_t auxv = f.emu.reg(11) + 8 + 4 * 2;
+    CHECK(readU32(f.emu, auxv + 0) == 3);    // AT_PHDR
+    CHECK(readU32(f.emu, auxv + 4) == 0);    //   = 0 (no phdrs)
+    CHECK(readU32(f.emu, auxv + 8) == 4);    // AT_PHENT
+    CHECK(readU32(f.emu, auxv + 16) == 5);   // AT_PHNUM
+    CHECK(readU32(f.emu, auxv + 24) == 6);   // AT_PAGESZ
+    CHECK(readU32(f.emu, auxv + 28) == 0x1000);
+    CHECK(readU32(f.emu, auxv + 32) == 9);   // AT_ENTRY
+    CHECK(readU32(f.emu, auxv + 36) == 0x1000);
+    CHECK(readU32(f.emu, auxv + 40) == 25);  // AT_RANDOM
+    const uint32_t rndAddr = readU32(f.emu, auxv + 44);
+    CHECK(rndAddr != 0 && (rndAddr & 15) == 0);
+    CHECK(readU32(f.emu, auxv + 48) == 0);   // AT_NULL
+    CHECK(readU32(f.emu, auxv + 52) == 0);
+    // AT_RANDOM points at a readable 16-byte block on the stack.
+    CHECK(f.emu.readMem(rndAddr, 4, w));
+    CHECK(f.emu.readMem(rndAddr + 12, 4, w));
+    // qXfer:auxv:read serves the same pairs as raw binary ('l' + 56
+    // bytes; '}'-escaped framing bytes decoded by unescapeRsp).
+    {
+        const std::string av = unescapeRsp(
+            f.srv.dispatch("qXfer:auxv:read::0,fff"));
+        CHECK(av.size() == 57 && av[0] == 'l');
+        CHECK(av.substr(1, 8) ==
+              std::string("\x03\x00\x00\x00\x00\x00\x00\x00", 8));
+        CHECK(av.substr(1 + 24, 8) ==
+              std::string("\x06\x00\x00\x00\x00\x10\x00\x00", 8));
+        CHECK(av.substr(1 + 48, 8) == std::string(8, '\0'));
+        // Chunked read honors 'm'/'l' boundaries (offsets are bytes).
+        const std::string c1 =
+            f.srv.dispatch("qXfer:auxv:read::0,10");
+        CHECK(c1.size() >= 11 && c1[0] == 'm');
+        CHECK(unescapeRsp(c1.substr(1)) ==
+              unescapeRsp(av.substr(1, 16)));
+        CHECK(f.srv.dispatch("qXfer:auxv:read::fff0,10") == "l");
+    }
     // Sparse argnum grows the vector; entries ACCUMULATE across
     // packets (holes become empty strings, counted in argc).
     CHECK(f.srv.dispatch("A1,3,41") == "OK");
@@ -769,11 +883,13 @@ void testArgsAndVRun() {
     CHECK(f.srv.dispatch("A1,0,zz") == "E01");     // bad hex
     CHECK(f.srv.dispatch("A1,0") == "E01");        // missing field
     CHECK(f.srv.argv()[0] == "B");
-    // Bare `A` clears the stored argv and zeroes a0/a1.
+    // Bare `A` clears the stored argv and zeroes a0/a1 — and drops the
+    // auxv annex payload with it.
     CHECK(f.srv.dispatch("A") == "OK");
     CHECK(f.srv.argv().empty());
     CHECK(f.emu.reg(10) == 0);
     CHECK(f.emu.reg(11) == 0);
+    CHECK(f.srv.dispatch("qXfer:auxv:read::0,fff") == "l");
 
     // vRun: empty filename re-runs the last reset() target.
     CHECK(f.srv.dispatch("c") == "W00");
@@ -801,6 +917,47 @@ void testArgsAndVRun() {
     // Non-hex filename -> E01.
     CHECK(f.srv.dispatch("vRun;zz") == "E01");
     CHECK(f.srv.dispatch("vRun") == "");           // no ';' -> unsupported
+}
+
+void testAuxvPhdr() {
+    // Fixture WITH program headers served as a real exec-file: the
+    // server must resolve AT_PHDR to the phdr table's vaddr
+    // (0x800 + e_phoff 52 = 0x834), PHENT=32, PHNUM=3 — and AT_ENTRY
+    // to e_entry 0x1000 — both on the stack and in the annex.
+    const auto elfBytes = makeElf(textA(), data16(0x11), true);
+    const char* elfPath = "gdbrsp_phdr_fixture.elf";
+    CHECK(writeFile(elfPath, elfBytes));
+    dc::Emulator emu;
+    CHECK(loadEmu(elfBytes, emu, "progA-phdr"));
+    NullTransport io;
+    dc::GdbRspServer srv(io, emu);
+    srv.reset(0x1000);
+    srv.setExecFile(elfPath);
+    CHECK(srv.dispatch("A4,0,70726f67") == "OK");   // argv[0]="prog"
+    const uint32_t auxv = emu.reg(11) + 8 + 4;      // argc == 1
+    CHECK(readU32(emu, auxv + 0) == 3);    // AT_PHDR
+    CHECK(readU32(emu, auxv + 4) == 0x834);
+    CHECK(readU32(emu, auxv + 8) == 4);    // AT_PHENT
+    CHECK(readU32(emu, auxv + 12) == 32);
+    CHECK(readU32(emu, auxv + 16) == 5);   // AT_PHNUM
+    CHECK(readU32(emu, auxv + 20) == 3);
+    CHECK(readU32(emu, auxv + 24) == 6);   // AT_PAGESZ
+    CHECK(readU32(emu, auxv + 28) == 0x1000);
+    CHECK(readU32(emu, auxv + 32) == 9);   // AT_ENTRY
+    CHECK(readU32(emu, auxv + 36) == 0x1000);
+    CHECK(readU32(emu, auxv + 40) == 25);  // AT_RANDOM
+    // The annex carries the same first pair: type 3, value 0x834.
+    const std::string av = unescapeRsp(
+        srv.dispatch("qXfer:auxv:read::0,fff"));
+    CHECK(av.size() == 57 && av[0] == 'l');
+    CHECK(av[1] == '\x03');
+    const uint32_t phdrVal =
+        static_cast<unsigned char>(av[5]) |
+        (static_cast<unsigned char>(av[6]) << 8) |
+        (static_cast<unsigned char>(av[7]) << 16) |
+        (static_cast<unsigned char>(av[8]) << 24);
+    CHECK(phdrVal == 0x834);
+    std::remove(elfPath);
 }
 
 void testQCmd() {
@@ -973,6 +1130,7 @@ int main() {
     run("vcontRange", testVContRangeAndStop);
     run("qXfer", testQXfer);
     run("argsVRun", testArgsAndVRun);
+    run("auxvPhdr", testAuxvPhdr);
     run("qcmd", testQCmd);
     run("reverseStep", testReverseStep);
     run("reverseContinue", testReverseContinue);
