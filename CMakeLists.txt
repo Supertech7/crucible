@@ -2044,3 +2044,36 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_x64_interp_tests>")
 endif()
 add_test(NAME dc_x64_interp_tests COMMAND dc_x64_interp_tests)
+
+# ===========================================================================
+# AArch64 execution differential test: tests/arm64_exec_difftest.py generates
+# random A64 programs restricted to the subset both engines implement
+# identically (integer ALU, branches, GPR load/store, movz/movk/movn,
+# adr, csel, mul/div, exclusive-free), runs them under BOTH Unicorn Engine
+# (UC_ARCH_ARM64/UC_MODE_ARM — the external semantic oracle) and the
+# Arm64Emu interpreter via the tests/arm64_emu_run helper, then compares
+# outcome class, pc, the x0..x30+sp register file, NZCV flags, and an
+# FNV-1a memory hash. The Python side exits 77 when the unicorn module or
+# the helper binary is missing, so the test skips cleanly on machines
+# without the oracle. Self-contained EOF block appended to minimize merge
+# friction.
+# ===========================================================================
+add_executable(dc_arm_emu_run tests/arm64_emu_run.cpp)
+target_link_libraries(dc_arm_emu_run PRIVATE dc_arm_emu)
+if(MINGW)
+    target_link_options(dc_arm_emu_run PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_arm_emu_run POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_arm_emu_run>")
+endif()
+
+if(Python3_Interpreter_FOUND)
+    add_test(NAME arm64_exec_difftest
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/arm64_exec_difftest.py
+            --emu $<TARGET_FILE:dc_arm_emu_run>
+            --cases 300 --seed 12648431)
+    set_tests_properties(arm64_exec_difftest PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 120)
+endif()

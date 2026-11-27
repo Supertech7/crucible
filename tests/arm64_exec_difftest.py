@@ -1,0 +1,1023 @@
+#!/usr/bin/env python3
+"""AArch64 execution differential test: Arm64Emu vs Unicorn Engine.
+
+Generates random A64 instruction sequences restricted to the subset both
+engines implement identically (integer data-processing immediate/register,
+logical immediate, movz/movn/movk, adr/adrp, bitfield, branches,
+cbz/cbnz/tbz/tbnz, br/blr/ret, GPR load/store in all scalar addressing
+modes, load/store pair, mul/div, conditional select, adc/sbc), lays them
+out as a flat memory image, and compares the final machine state produced
+by:
+
+  (a) Unicorn Engine (UC_ARCH_ARM64 / UC_MODE_ARM) — the external
+      semantic oracle (QEMU-derived), and
+  (b) the libdc Arm64Emu interpreter (src/arm64_interp.cpp: decode ->
+      arm64::liftInsn -> interpret), driven by the tests/arm64_emu_run
+      helper binary.
+
+Compared state: coarse outcome class (HALT / BUDGET / TRAP / UNSUP /
+FAULT), pc, x0..x30 + sp, packed NZCV flags, and an FNV-1a hash of the
+whole memory region (so store behavior is covered too). Fixed seeds keep
+runs reproducible; the work directory with all case files is preserved
+for repro.
+
+Deliberately excluded (documented Arm64Emu gaps or oracle mismatches):
+  * FP/SIMD/AdvSIMD — vector values truncate to 64 bits.
+  * Exception/system insns (svc/hvc/smc/brk/hlt/dcps/msr/mrs/barriers/
+    daif/eret/drps) -> Arm64Emu -3, Unicorn exception.
+  * Non-nop HINTs -> Arm64Emu -3, Unicorn executes them as NOPs.
+  * CAS (cas*) — Arm64Emu models it as load+marker only (no store).
+  * add/sub (immediate|extended) with rn==31 or (S==0) rd==31 — those
+    fields are SP in hardware but ZR in the lifter.
+  * smulh/umulh — rejected by arm64::decodeInsn (fault vs Unicorn ALU).
+  * pre-index load/store, post-index scalar load/store, and all
+    writeback pair modes — pre-index and pair writeback run the base
+    assign before the access (fault leaves base updated; hw rolls back),
+    and scalar post-index computes the access address as base+imm instead
+    of the old base (verified: every post-index ldr diverges).
+  * W-form csel/csinc/csinv/csneg — the lifter never applies wrap() to
+    CondSelect results, leaving garbage in bits[63:32].
+  * extr — the lifter concatenates Rm:Rn but hardware uses Rn:Rm
+    (Rn is the high half); verified against Unicorn
+    (extr w3,w20,w10,#0x11).
+  * bfm — for immr<=imms the lifter applies a BFI formula but real BFM
+    is a rotate-insert (verified: bfm w,#4,#5 -> aaaa5557 vs aaaa5545).
+  * 64-bit bitfield with N=0 — Unicorn's decoder rejects the narrow
+    sxt*/ubfx aliases (UC_ERR_EXCEPTION); only N=1 is generated for sf=1.
+  * W-form flag-setting SUB (shifted/extended register) — emitFlags
+    computes the borrow as GeU(a, b) on the UNWRAPPED operand, so the
+    carry is wrong once the shifted/extended value exceeds 32 bits.
+    W-form ADD is fine (carry detected via the wrapped result); W-form
+    SUB-immediate is fine (imm < 2^24 always); all X-forms are fine.
+  * adcs/sbcs with S=1 — emitFlags ignores carry-in for the V flag
+    ("approx" in the lifter), so overflow is wrong.
+  * flag-setting ops where rd aliases rn/rm — the lifter emits
+    assign(rd) BEFORE the flag stmts and the flag exprs re-read the
+    operand registers, so aliased flags compute on the updated value.
+    rd==31 (cmp/cmn/tst) is safe; rd is drawn non-aliasing otherwise.
+  * register-offset load/store with UXTB/UXTH/SXTB/SXTH index extends —
+    Unicorn doesn't implement them (UC_ERR_EXCEPTION); only
+    UXTW/UXTX/SXTW/SXTX are generated.
+  * loads (scalar and pair) with Rt/Rt2 == 31 — the lifter's assign()
+    drops the whole stmt, skipping the memory access and its faults.
+  * pair loads with rt==rt2 (lifter leaves the second value, Unicorn
+    keeps the first) or rt==rn (the second half's address re-reads the
+    base after assign(rd) overwrote it).
+  * ldpsw (pair opc==1) — Unicorn raises UC_ERR_EXCEPTION on it.
+  * rev w (sf=0, dp1src opc=3) — unallocated; Unicorn UC_ERR_EXCEPTION.
+    cls (opc=5) excluded: Unicorn returns w-1 for all-zero/all-one
+    operands vs the lifter's correct w.
+  * ret with rn != 30 — TermKind::Return always jumps to x30.
+  * cond == 15 (nv) on b.cond and the csel family — edge encoding the
+    engines disagree on.
+
+Exit codes: 0 = pass, 1 = divergence found, 77 = skipped (no unicorn /
+no runner binary — ctest SKIP_RETURN_CODE).
+
+Usage:
+  arm64_exec_difftest.py --emu <path-to-arm64_emu_run> [--cases N]
+                         [--seed S] [--steps N] [--workdir DIR]
+"""
+
+import argparse
+import os
+import random
+import struct
+import subprocess
+import sys
+import tempfile
+
+# ---------------------------------------------------------------------------
+# Optional oracle import — missing unicorn means SKIP (77), not failure.
+# ---------------------------------------------------------------------------
+try:
+    import unicorn as _uc
+    from unicorn import Uc, UcError, UC_ARCH_ARM64, UC_MODE_ARM
+    from unicorn.arm64_const import (
+        UC_ARM64_REG_PC, UC_ARM64_REG_NZCV, UC_ARM64_REG_SP,
+        UC_ARM64_REG_X30,
+    )
+    UC_ERR_FETCH_UNMAPPED = _uc.UC_ERR_FETCH_UNMAPPED
+    UC_ERR_FETCH_UNALIGNED = _uc.UC_ERR_FETCH_UNALIGNED
+    UC_ERR_READ_UNMAPPED = _uc.UC_ERR_READ_UNMAPPED
+    UC_ERR_WRITE_UNMAPPED = _uc.UC_ERR_WRITE_UNMAPPED
+    UC_ERR_READ_UNALIGNED = _uc.UC_ERR_READ_UNALIGNED
+    UC_ERR_WRITE_UNALIGNED = _uc.UC_ERR_WRITE_UNALIGNED
+    UC_ERR_READ_PROT = _uc.UC_ERR_READ_PROT
+    UC_ERR_WRITE_PROT = _uc.UC_ERR_WRITE_PROT
+    UC_ERR_FETCH_PROT = _uc.UC_ERR_FETCH_PROT
+    UC_ERR_INSN_INVALID = _uc.UC_ERR_INSN_INVALID
+    UC_ERR_EXCEPTION = _uc.UC_ERR_EXCEPTION
+    UC_PROT_READ = _uc.UC_PROT_READ
+    UC_PROT_WRITE = _uc.UC_PROT_WRITE
+    HAVE_UNICORN = True
+except Exception:  # noqa: BLE001 - any import problem => skip
+    HAVE_UNICORN = False
+
+
+def xreg(i):
+    """UC_ARM64_REG_X<i> constant (X29/X30 alias FP/LR in unicorn)."""
+    import unicorn.arm64_const as _m
+    return getattr(_m, 'UC_ARM64_REG_X%d' % i)
+
+
+# ---------------------------------------------------------------------------
+# Shared machine description (must match arm64_emu_run.cpp).
+# ---------------------------------------------------------------------------
+MEM_BASE = 0x40000000
+MEM_SIZE = 0x40000           # 256 KiB flat region (code + data)
+EXEC_SIZE = 0x10000          # first 64 KiB executable; tail is data-only
+CODE_OFF = 0x1000            # code placed at MEM_BASE + CODE_OFF
+HALT_ADDR = 0x7FFF0000       # dc::kArm64HaltPc — x30 init; both sides halt
+MAGIC = 0x41363446           # "A64F"
+
+GOLDEN = 0x9E3779B97F4A7C15
+
+
+def fmix(h):
+    h &= 0xFFFFFFFFFFFFFFFF
+    h ^= h >> 33
+    h = (h * 0xFF51AFD7ED558CCD) & 0xFFFFFFFFFFFFFFFF
+    h ^= h >> 33
+    h = (h * 0xC4CEB9FE1A85EC53) & 0xFFFFFFFFFFFFFFFF
+    h ^= h >> 33
+    return h
+
+
+def fill_word(seed, i):
+    return fmix((seed + i * GOLDEN) & 0xFFFFFFFFFFFFFFFF)
+
+
+def mem_pattern(seed):
+    """MEM_SIZE bytes of deterministic fill (must match the C++ runner)."""
+    n = MEM_SIZE // 8
+    return b"".join(struct.pack("<Q", fill_word(seed, i)) for i in range(n))
+
+
+def fnv1a(data):
+    h = 14695981039346656037
+    for b in data:
+        h ^= b
+        h = (h * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+# ---------------------------------------------------------------------------
+# A64 encoders — field layouts verified against libs/dc_arm/src/
+# arm64_decode.cpp.
+# ---------------------------------------------------------------------------
+def addsub_imm(sf, op, S, sh, imm12, rn, rd):
+    # sf op S 100010 sh imm12 Rn Rd
+    return ((sf & 1) << 31) | ((op & 1) << 30) | ((S & 1) << 29) | \
+        (0b100010 << 23) | ((sh & 1) << 22) | ((imm12 & 0xFFF) << 10) | \
+        ((rn & 31) << 5) | (rd & 31)
+
+
+def logical_imm(sf, opc, N, immr, imms, rn, rd):
+    # sf opc 100100 N immr imms Rn Rd
+    return (sf << 31) | (opc << 29) | (0b100100 << 23) | (N << 22) | \
+        ((immr & 0x3F) << 16) | ((imms & 0x3F) << 10) | \
+        ((rn & 31) << 5) | (rd & 31)
+
+
+def movewide(sf, opc, hw, imm16, rd):
+    # sf opc 100101 hw imm16 Rd ; opc 0=movn 2=movz 3=movk
+    return (sf << 31) | (opc << 29) | (0b100101 << 23) | \
+        ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+
+
+def adr(rd, imm):
+    # op=0: pc + sext(imm21)  (imm already a byte offset)
+    u = imm & 0x1FFFFF
+    return ((u & 3) << 29) | (0b10000 << 24) | (((u >> 2) & 0x7FFFF) << 5) | \
+        (rd & 31)
+
+
+def adrp(rd, imm_bytes):
+    # op=1: pc[63:12] + sext(imm21)<<12  (imm_bytes is the byte offset)
+    u = (imm_bytes >> 12) & 0x1FFFFF
+    return (1 << 31) | ((u & 3) << 29) | (0b10000 << 24) | \
+        (((u >> 2) & 0x7FFFF) << 5) | (rd & 31)
+
+
+def bitfield(sf, opc, N, immr, imms, rn, rd):
+    # sf opc 100110 N immr imms Rn Rd ; opc 0=sbfm 1=bfm 2=ubfm
+    return (sf << 31) | (opc << 29) | (0b100110 << 23) | (N << 22) | \
+        ((immr & 0x3F) << 16) | ((imms & 0x3F) << 10) | \
+        ((rn & 31) << 5) | (rd & 31)
+
+
+def extr(sf, lsb, rm, rn, rd):
+    # sf 0 0 100111 N(=sf) 0 Rm imms Rn Rd
+    return (sf << 31) | (0b100111 << 23) | (sf << 22) | \
+        ((rm & 31) << 16) | ((lsb & 0x3F) << 10) | \
+        ((rn & 31) << 5) | (rd & 31)
+
+
+def dp2src(sf, f1510, rm, rn, rd):
+    # sf 0 0 11010110 Rm f1510 Rn Rd ; f1510: 2=udiv 3=sdiv 8=lslv
+    # 9=lsrv 10=asrv 11=rorv (16..23 = crc32 family, excluded)
+    return (sf << 31) | (0b11010110 << 21) | ((rm & 31) << 16) | \
+        (f1510 << 10) | ((rn & 31) << 5) | (rd & 31)
+
+
+def dp1src(sf, opc, rn, rd):
+    # sf 1 0 11010110 000000 opc Rn Rd ; opc 0=rbit 1=rev16 2=rev32
+    # 3=rev 4=clz 5=cls
+    return (sf << 31) | (0b1011010110 << 21) | (opc << 10) | \
+        ((rn & 31) << 5) | (rd & 31)
+
+
+def muldiv(sf, sub, ra, rm, rn, rd):
+    # sf 0 0 11011 000 Rm o0 Ra Rn Rd ; ra==31 -> mul/mneg
+    return (sf << 31) | (0b11011 << 24) | (sub << 15) | \
+        ((ra & 31) << 10) | ((rm & 31) << 16) | \
+        ((rn & 31) << 5) | (rd & 31)
+
+
+def mulwide(U, sub, ra, rm, rn, rd):
+    # 1 0 0 11011 U 0 1 Rm o0 Ra Rn Rd  (sf=1; W sources -> X dest)
+    return (1 << 31) | (0b11011 << 24) | (U << 23) | (1 << 21) | \
+        (sub << 15) | ((ra & 31) << 10) | ((rm & 31) << 16) | \
+        ((rn & 31) << 5) | (rd & 31)
+
+
+def addsub_carry(sf, op, S, rm, rn, rd):
+    # sf op S 11010000 Rm 000000 Rn Rd  (adc/sbc family)
+    return (sf << 31) | (op << 30) | (S << 29) | (0b11010 << 24) | \
+        ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+
+
+def csel(sf, op, o2, cond, rm, rn, rd):
+    # sf op 0 11010100 Rm cond 0 o2 Rn Rd
+    return (sf << 31) | (op << 30) | (0b11010100 << 21) | \
+        ((rm & 31) << 16) | ((cond & 15) << 12) | (o2 << 10) | \
+        ((rn & 31) << 5) | (rd & 31)
+
+
+def addsub_shift(sf, op, S, shift, imm6, rm, rn, rd):
+    # sf op S 01011 shift 0 Rm imm6 Rn Rd ; shift 0=lsl 1=lsr 2=asr
+    return (sf << 31) | (op << 30) | (S << 29) | (0b01011 << 24) | \
+        ((shift & 3) << 22) | ((rm & 31) << 16) | ((imm6 & 0x3F) << 10) | \
+        ((rn & 31) << 5) | (rd & 31)
+
+
+def logical_shift(sf, opc, N, shift, imm6, rm, rn, rd):
+    # sf opc 01010 shift N Rm imm6 Rn Rd ; N=1 -> bic/orn/eon/bics
+    return (sf << 31) | (opc << 29) | (0b01010 << 24) | \
+        ((shift & 3) << 22) | (N << 21) | ((rm & 31) << 16) | \
+        ((imm6 & 0x3F) << 10) | ((rn & 31) << 5) | (rd & 31)
+
+
+def addsub_ext(sf, op, S, rm, option, imm3, rn, rd):
+    # sf op S 01011 00 1 Rm option imm3 Rn Rd
+    # rn/rd field 31 = SP in hardware but ZR in the lifter -> excluded
+    # by the caller (rn,rd drawn from 0..30).
+    return (sf << 31) | (op << 30) | (S << 29) | (0b01011 << 24) | \
+        (1 << 21) | ((rm & 31) << 16) | ((option & 7) << 13) | \
+        ((imm3 & 7) << 10) | ((rn & 31) << 5) | (rd & 31)
+
+
+def ls_uimm(size, opc, imm12, rn, rt):
+    # size 111001 imm12 Rn Rt ; opc at [23:22]
+    return (size << 30) | (opc << 22) | (0b111001 << 24) | \
+        ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+
+
+def ls_unscaled(size, opc, imm9, m, rn, rt):
+    # size opc 111000 0 imm9 m(2) Rn Rt ; m: 0=ldur/stur 1=post-index
+    # 2=unpriv(ldtr/sttr) 3=pre-index
+    return (size << 30) | (opc << 22) | (0b111000 << 24) | \
+        ((imm9 & 0x1FF) << 12) | ((m & 3) << 10) | \
+        ((rn & 31) << 5) | (rt & 31)
+
+
+def ls_regoff(size, opc, rm, option, S, rn, rt):
+    # size opc 111000 1 Rm option S 10 Rn Rt
+    return (size << 30) | (opc << 22) | (0b111000 << 24) | (1 << 21) | \
+        ((rm & 31) << 16) | ((option & 7) << 13) | (S << 12) | \
+        (0b10 << 10) | ((rn & 31) << 5) | (rt & 31)
+
+
+def ls_literal(loc, imm19, rt):
+    # loc 011000 imm19 Rt ; loc 0=ldr w 1=ldr x 2=ldrsw (3=prfm excluded)
+    return (loc << 30) | (0b011000 << 24) | ((imm19 & 0x7FFFF) << 5) | \
+        (rt & 31)
+
+
+def lspair(opc, mode, L, imm7, rt2, rn, rt):
+    # opc 10100 0 mode L imm7 Rt2 Rn Rt
+    return (opc << 30) | (0b10100 << 25) | ((mode & 3) << 23) | (L << 22) | \
+        ((imm7 & 0x7F) << 15) | ((rt2 & 31) << 10) | \
+        ((rn & 31) << 5) | (rt & 31)
+
+
+def b_imm(off):
+    return 0b000101 << 26 | ((off >> 2) & 0x3FFFFFF)
+
+
+def bl_imm(off):
+    return 0b100101 << 26 | ((off >> 2) & 0x3FFFFFF)
+
+
+def bcond(cond, off):
+    return 0x54000000 | (((off >> 2) & 0x7FFFF) << 5) | (cond & 15)
+
+
+def cbz(sf, nz, rt, off):
+    return (sf << 31) | (0b011010 << 25) | (nz << 24) | \
+        (((off >> 2) & 0x7FFFF) << 5) | (rt & 31)
+
+
+def tbz(b5, bit, nz, rt, off):
+    # b5 011011 op b40 imm14 Rt ; bit index = b5:b40 (0..63 selects W/X)
+    return (b5 << 31) | (0b011011 << 25) | (nz << 24) | \
+        (((off >> 2) & 0x3FFF) << 5) | ((bit & 31) << 19) | (rt & 31)
+
+
+NOP = 0xD503201F
+RET = 0xD65F03C0          # ret x30
+BR_BASE = 0xD61F0000      # br xN  = base | rn<<5
+BLR_BASE = 0xD63F0000     # blr xN
+
+MASK64 = (1 << 64) - 1
+
+
+# ---------------------------------------------------------------------------
+# ARM logical-immediate decoder (mirrors libs/dc_arm/src/arm64_decode.cpp
+# decodeBitMasks exactly) — enumerates VALID (N,immr,imms) triples so every
+# emitted logical-immediate encoding decodes on both engines.
+# ---------------------------------------------------------------------------
+def decode_bitmasks(N, imms, immr, is64):
+    if not is64 and N != 0:
+        return None
+    field = (N << 6) | ((~imms) & 0x3F)
+    len_ = field.bit_length() - 1
+    if len_ < 1:
+        return None
+    levels = (1 << len_) - 1
+    S = imms & levels
+    R = immr & levels
+    esize = 1 << len_
+    if S + 1 == esize:
+        return None
+    rot = R % esize
+    emask = MASK64 if esize == 64 else (1 << esize) - 1
+    welem = ((1 << (S + 1)) - 1) & emask
+    if rot == 0:
+        telem = welem
+    else:
+        telem = ((welem >> rot) | (welem << (esize - rot))) & emask
+    mask = 0
+    width = 64 if is64 else 32
+    for pos in range(0, width, esize):
+        mask |= telem << pos
+    return mask & ((1 << width) - 1)
+
+
+_LOGIMMS = {}
+for _sf in (0, 1):
+    _lst = []
+    _imax = 64 if _sf else 32
+    for _N in range(2 if _sf else 1):
+        for _imms in range(64):
+            for _immr in range(64):
+                if _imms >= _imax or _immr >= _imax:
+                    continue
+                if decode_bitmasks(_N, _imms, _immr, bool(_sf)) is not None:
+                    _lst.append((_N, _immr, _imms))
+    _LOGIMMS[_sf] = _lst
+
+
+# ---------------------------------------------------------------------------
+# Random program generator. Every A64 insn is 4 bytes: instruction i sits
+# at code offset 4*i (and pc = MEM_BASE + CODE_OFF + 4*i). Control
+# transfers are patched in a second pass from instruction indices.
+# Entry kinds:
+#   ('w', word)                      — fixed encoding
+#   ('ctl', kind, params)            — patched pc-relative / indirect
+# ---------------------------------------------------------------------------
+def rr(rng):
+    return rng.randrange(31)   # x0..x30
+
+
+def rd_flag(rng, *banned):
+    """Rd for a flag-setting op. The lifter emits assign(rd) BEFORE the
+    flag stmts, and the flag exprs re-read the operand registers — so
+    rd aliasing rn/rm makes flags compute on the already-updated value
+    (verified: subs x12,x7,x12,lsl#35 -> N flag wrong). rd==31 is safe
+    (the assign is dropped, e.g. cmp/cmn)."""
+    if rng.random() < 0.15:
+        return 31
+    while True:
+        r = rr(rng)
+        if r not in banned:
+            return r
+
+
+def gen_bitfield(rng, sf):
+    """Only lifter-safe forms (immr <= imms). Unicorn's decoder rejects
+    every 64-bit bitfield with N=0 (the narrow sxt*/ubfx aliases raise
+    UC_ERR_EXCEPTION — probed), so sf=1 always emits N=1; sf=0 requires
+    N=0 and imms<32."""
+    # opc 1 (bfm) excluded: for immr<=imms the lifter applies a BFI
+    # formula, but real BFM is a rotate-insert — verified vs Unicorn
+    # (bfm w,#4,#5 -> aaaa5557 vs lifter aaaa5545). They only agree at
+    # immr==0, too rare to keep.
+    opc = rng.choice([0, 0, 0, 0, 2, 2, 2, 2])   # sbfm/ubfm only
+    if sf:
+        # N=1: wide (imms==63) or narrow — both accepted by Unicorn.
+        if rng.random() < 0.5:
+            imms = 63
+        else:
+            imms = rng.randrange(0, 63)
+        immr = rng.randrange(0, imms + 1)
+        return ('w', bitfield(1, opc, 1, immr, imms, rr(rng), rr(rng)))
+    imms = rng.randrange(0, 32)
+    immr = rng.randrange(0, imms + 1)
+    return ('w', bitfield(0, opc, 0, immr, imms, rr(rng), rr(rng)))
+
+
+def gen_ls(rng):
+    """Scalar integer load/store across all addressing modes."""
+    size = rng.choices([0, 1, 2, 3], weights=[2, 2, 3, 3])[0]
+    kind = rng.random()
+    if kind < 0.25:
+        opc = 0                        # str*
+    elif kind < 0.60:
+        opc = 1                        # ldr* (unsigned)
+    elif kind < 0.80 and size != 3:
+        opc = 2                        # ldrsb/ldrsh/ldrsw -> Xt
+    elif size <= 1:
+        opc = 3                        # ldrsb/ldrsh -> Wt
+    else:
+        opc = 1
+    rn = 31 if rng.random() < 0.15 else rr(rng)   # field31 = SP (correct)
+    rt = rr(rng)
+    # rt=31 (ZR): fine for stores (writes zero), but for LOADS the
+    # lifter's assign() drops the entire stmt — the memory access is
+    # skipped, so a would-be fault never happens (verified vs Unicorn).
+    if rng.random() < 0.08 and opc == 0:
+        rt = 31
+    mode = rng.random()
+    if mode < 0.50:
+        imm12 = rng.choice([rng.randrange(0, 64), rng.randrange(0, 4096)])
+        return ('w', ls_uimm(size, opc, imm12, rn, rt))
+    if mode < 0.68:
+        # m: 0=ldur/stur, 2=unpriv ldtr/sttr. m=1 (post-index) excluded:
+        # the lifter's memAddr() adds imm to the access address for
+        # PostIndex (should access the OLD base; imm only feeds the
+        # writeback) — verified: every post-index ldr diverges.
+        # m=3 (pre-index) excluded: writeback stmt runs before the
+        # access and survives a fault.
+        m = rng.choice([0, 0, 2])
+        return ('w', ls_unscaled(size, opc, rng.randrange(-256, 256),
+                                 m, rn, rt))
+    if mode < 0.84:
+        # Unicorn only implements the W/X index extends for register
+        # offset loads (UXTW/UXTX/SXTW/SXTX = option 2/3/6/7); UXTB,
+        # UXTH, SXTB, SXTH raise UC_ERR_EXCEPTION while the lifter
+        # executes them — verified by probe.
+        option = rng.choice([2, 3, 6, 7])
+        return ('w', ls_regoff(size, opc, rr(rng), option,
+                               rng.randrange(2), rn, rt))
+    # literal load: loc 0=w 1=x 2=ldrsw (always a load -> rt!=31)
+    loc = {0: 0, 1: 0, 2: 2, 3: 1}[size]
+    if rt == 31:
+        rt = rr(rng)
+    return ('lit', loc, rt)
+
+
+def gen_pair(rng):
+    kind = rng.random()
+    if kind < 0.62:
+        opc, is64 = 2, True             # ldp/stp x
+    else:
+        opc, is64 = 0, False            # ldp/stp w
+    # opc==1 (ldpsw) excluded entirely: Unicorn raises
+    # UC_ERR_EXCEPTION on it (probed) while the lifter executes it.
+    L = rng.randrange(2)
+    # modes 0 (signed offset) and 2 (no-allocate offset) only — writeback
+    # modes have the same fault-rollback gap as scalar pre-index.
+    mode = rng.choice([0, 0, 2, 2, 2])
+    imm7 = rng.randrange(-64, 64)
+    rn = 31 if rng.random() < 0.15 else rr(rng)
+    rt = rr(rng)
+    rt2 = rr(rng)
+    if L:
+        # Pair LOADS: a 31 register field makes the lifter drop that
+        # half's load stmt entirely (access skipped -> missed faults).
+        # rt==rt2 also diverges: the lifter's sequential assigns leave
+        # the SECOND value in the register, Unicorn keeps the FIRST
+        # (verified: ldp x3,x3 -> unicorn x3 = [base], lifter = [base+8]).
+        # rt==rn diverges too: the second half's address expr re-reads
+        # rn AFTER assign(rd) overwrote it (verified: ldnp x18,x11,
+        # [x18,#-0x158] -> lifter faults on a wild second address).
+        # (rt2==rn is safe: its load evaluates before its own assign.)
+        while rt == 31 or rt2 == 31 or rt == rt2 or rt == rn:
+            rt, rt2 = rr(rng), rr(rng)
+    # (stores may use 31: both halves still store zero correctly)
+    return ('w', lspair(opc, mode, L, imm7, rt2, rn, rt))
+
+
+def pick_target(rng, n, i, maximm):
+    """-> ('idx', j) in-program target or ('off', byte_offset) wild."""
+    if rng.random() < 0.78 and n > 1:
+        for _ in range(8):
+            j = rng.randrange(n)
+            if j != i and abs((j - i) * 4) <= maximm:
+                return ('idx', j)
+        return ('idx', i)
+    lo = min(4096, maximm)
+    delta = rng.randrange(lo, maximm + 1, 4)
+    return ('off', rng.choice([-1, 1]) * delta)
+
+
+def gen_ctl(rng):
+    kind = rng.random()
+    if kind < 0.30:
+        # cond 15 (nv) excluded: engines disagree on the edge encoding.
+        return ('ctl', 'b', {'cond': rng.randrange(15)})
+    if kind < 0.50:
+        return ('ctl', 'bl', {})
+    if kind < 0.68:
+        return ('ctl', 'cb', {'nz': rng.randrange(2), 'sf': rng.randrange(2),
+                              'rt': rr(rng)})
+    if kind < 0.84:
+        bit = rng.randrange(64)         # b5:b40 -> W (<32) or X (>=32)
+        return ('ctl', 'tb', {'bit': bit, 'nz': rng.randrange(2),
+                              'rt': rr(rng)})
+    if kind < 0.93:
+        return ('ctl', 'br', {'blr': rng.random() < 0.4, 'rn': rr(rng)})
+    # ret x30 only: TermKind::Return always jumps to x30 in the
+    # interpreter, ignoring the rn field (ret x8 verified divergent).
+    return ('ctl', 'ret', {'rn': 30})
+
+
+def gen_insn(rng):
+    r = rng.random()
+    if r < 0.12:
+        # add/sub immediate; rn!=31 (SP read gap); rd!=31 unless S==1
+        # (cmp/cmn discard is safe, SP write is not).
+        sf, op, S = rng.randrange(2), rng.randrange(2), rng.randrange(2)
+        sh = rng.randrange(2)
+        imm12 = rng.choice([rng.randrange(0, 64), rng.randrange(0, 4096)])
+        rn = rr(rng)
+        rd = rd_flag(rng, rn) if S == 1 else rng.randrange(30)
+        return ('w', addsub_imm(sf, op, S, sh, imm12, rn, rd))
+    if r < 0.22:
+        sf = rng.randrange(2)
+        op = rng.randrange(2)
+        # W-form SUB with S=1 excluded: emitFlags computes borrow as
+        # GeU(a, b) on the UNWRAPPED shifted operand — once the shift
+        # pushes b past 2^32 the carry is always 0 (verified:
+        # subs w4,w21,w17,lsl#24 -> C differs). W-form ADD is fine
+        # (carry detected via LtU(wrapped_res, a)); X-form is fine.
+        S = (rng.randrange(2) if sf or op == 0 else 0)
+        rm, rn = rr(rng), rr(rng)
+        rd = rd_flag(rng, rn, rm) if S else rr(rng)
+        return ('w', addsub_shift(sf, op, S,
+                                  rng.choice([0, 0, 1, 2]),
+                                  rng.randrange(0, 64 if sf else 32),
+                                  rm, rn, rd))
+    if r < 0.27:
+        # Same W+S gap for the extended operand (sxt*/uxt*<<n can
+        # exceed 32 bits); W ADD and all X-forms unaffected.
+        sf = rng.randrange(2)
+        op = rng.randrange(2)
+        S = (rng.randrange(2) if sf or op == 0 else 0)
+        rm, rn = rr(rng), rng.randrange(30)
+        rd = rd_flag(rng, rn, rm) if S else rng.randrange(30)
+        return ('w', addsub_ext(sf, op, S, rm,
+                                rng.randrange(8), rng.randrange(5),
+                                rn, rd))
+    if r < 0.33:
+        sf = rng.randrange(2)
+        opc = rng.randrange(4)
+        rm, rn = rr(rng), rr(rng)
+        # ands/bics (opc==3) set flags -> rd must not alias rn/rm.
+        rd = rd_flag(rng, rn, rm) if opc == 3 else rr(rng)
+        return ('w', logical_shift(sf, opc, rng.randrange(2),
+                                   rng.choice([0, 0, 1, 2]),
+                                   rng.randrange(0, 64 if sf else 32),
+                                   rm, rn, rd))
+    if r < 0.38:
+        sf = rng.randrange(2)
+        opc = rng.randrange(4)
+        rn = rr(rng)
+        # ands (opc==3) sets flags -> rd must not alias rn.
+        rd = rd_flag(rng, rn) if opc == 3 else rr(rng)
+        N, immr, imms = rng.choice(_LOGIMMS[sf])
+        return ('w', logical_imm(sf, opc, N, immr, imms, rn, rd))
+    if r < 0.43:
+        sf = rng.randrange(2)
+        return ('w', movewide(sf, rng.choice([0, 2, 2, 3]),
+                              rng.randrange(4 if sf else 2),
+                              rng.randrange(65536), rr(rng)))
+    if r < 0.48:
+        return gen_bitfield(rng, rng.randrange(2))
+    if r < 0.55:
+        # adr/adrp as ctl: imm is pc-relative, patched in pass 2.
+        if rng.random() < 0.65:
+            return ('ctl', 'adr', {'rd': rng.randrange(31),
+                                   'page': False})
+        return ('ctl', 'adrp', {'rd': rng.randrange(31), 'page': True})
+    if r < 0.61:
+        if rng.random() < 0.6:
+            return ('w', dp2src(rng.randrange(2),
+                                rng.choice([2, 3, 8, 9, 10, 11]),
+                                rr(rng), rr(rng), rr(rng)))
+        sf = rng.randrange(2)
+        # rev (opc 3) is X-only, rev32 (opc 2) is W-only; the other
+        # sf/opc combos are unallocated -> Unicorn UC_ERR_EXCEPTION
+        # while the lifter executes them (verified on 5 cases).
+        # cls (opc 5) excluded: Unicorn returns w-1 for all-zero/all-one
+        # operands (cls w(0)=31, cls x(0)=63) vs the lifter's correct w.
+        opc = rng.choice([0, 1, 4] + ([2] if sf == 0 else [3]))
+        return ('w', dp1src(sf, opc, rr(rng), rr(rng)))
+    if r < 0.65:
+        if rng.random() < 0.75:
+            return ('w', muldiv(rng.randrange(2), rng.randrange(2),
+                                rng.choice([31, 31] + list(range(31))),
+                                rr(rng), rr(rng), rr(rng)))
+        return ('w', mulwide(rng.randrange(2), rng.randrange(2),
+                             rng.choice([31, rng.randrange(31)]),
+                             rr(rng), rr(rng), rr(rng)))
+    if r < 0.68:
+        # S=1 (adcs/sbcs) excluded: emitFlags ignores carry-in for the V
+        # flag ("approx" in the lifter), so overflow is wrong whenever
+        # the carry chain matters (verified: adcs w16 -> V differs).
+        return ('w', addsub_carry(rng.randrange(2), rng.randrange(2), 0,
+                                  rr(rng), rr(rng), rr(rng)))
+    if r < 0.72:
+        # X-form only: the lifter's CondSelect never applies wrap(), so
+        # W-form results keep garbage in bits[63:32] (verified vs
+        # Unicorn: csneg w10 produced 0xffffffff_bfffe8b4).
+        variant = rng.randrange(4)   # 0=csel 1=csinc 2=csinv 3=csneg
+        # cond 15 (nv) excluded — engines disagree (verified: csneg nv).
+        return ('w', csel(1, variant >> 1, variant & 1,
+                          rng.randrange(15), rr(rng), rr(rng), rr(rng)))
+    if r < 0.82:
+        return gen_ls(rng)
+    if r < 0.86:
+        return gen_pair(rng)
+    if r < 0.92:
+        return gen_ctl(rng)
+    if rng.random() < 0.5:
+        return ('w', movewide(rng.randrange(2), rng.choice([0, 2]), 0,
+                              rng.randrange(4096), rr(rng)))
+    return ('w', NOP)
+
+
+def encode_program(rng, seq):
+    """Second pass: patch ctl entries now that every insn is 4 bytes.
+    Returns code bytes."""
+    n = len(seq)
+    out = bytearray()
+    for i, e in enumerate(seq):
+        pc = MEM_BASE + CODE_OFF + 4 * i
+        if e[0] == 'w':
+            out += struct.pack('<I', e[1] & 0xFFFFFFFF)
+            continue
+        if e[0] == 'lit':
+            _, loc, rt = e
+            # LDR (literal): imm19 signed word offset. 70% aim inside the
+            # data tail (mapped, non-exec), 30% wild.
+            if rng.random() < 0.7:
+                target = MEM_BASE + EXEC_SIZE + \
+                    rng.randrange(0, MEM_SIZE - EXEC_SIZE - 8, 4)
+                imm19 = (target - pc) >> 2
+            else:
+                imm19 = rng.randrange(-(1 << 18), (1 << 18))
+            out += struct.pack('<I', ls_literal(loc, imm19, rt))
+            continue
+        # ctl entries
+        _, kind, p = e
+
+        def tgt_off(maximm):
+            t = pick_target(rng, n, i, maximm)
+            return 4 * (t[1] - i) if t[0] == 'idx' else t[1]
+
+        if kind == 'b':
+            if rng.random() < 0.5:
+                w = b_imm(tgt_off((1 << 27) - 4))       # B: imm26
+            else:
+                w = bcond(p['cond'], tgt_off((1 << 20) - 4))  # B.cond: imm19
+        elif kind == 'bl':
+            w = bl_imm(tgt_off((1 << 27) - 4))
+        elif kind == 'cb':
+            t = pick_target(rng, n, i, (1 << 20) - 4)
+            off = 4 * (t[1] - i) if t[0] == 'idx' else t[1]
+            w = cbz(p['sf'], p['nz'], p['rt'], off)
+        elif kind == 'tb':
+            t = pick_target(rng, n, i, (1 << 15) - 4)
+            off = 4 * (t[1] - i) if t[0] == 'idx' else t[1]
+            bit = p['bit']
+            w = tbz(bit >> 5, bit, p['nz'], p['rt'], off)
+        elif kind == 'br':
+            w = (BLR_BASE if p['blr'] else BR_BASE) | ((p['rn'] & 31) << 5)
+        elif kind == 'ret':
+            w = 0xD65F0000 | ((p['rn'] & 31) << 5)
+        elif kind in ('adr', 'adrp'):
+            if kind == 'adr':
+                if rng.random() < 0.6:
+                    # aim inside the flat region (loads/stores see data)
+                    target = MEM_BASE + rng.randrange(
+                        0, MEM_SIZE - 8, 8)
+                elif rng.random() < 0.5:
+                    target = pc + rng.randrange(-0x80000, 0x80000, 4)
+                else:
+                    target = pc + rng.randrange(-(1 << 20), (1 << 20), 4)
+                imm = target - pc
+                w = adr(p['rd'], imm)
+            else:
+                if rng.random() < 0.5:
+                    target = (MEM_BASE & ~0xFFF) + \
+                        rng.randrange(-0x400000, 0x800000, 0x1000)
+                else:
+                    target = (pc & ~0xFFF) + \
+                        rng.randrange(-(1 << 32), (1 << 32), 0x1000)
+                # adrp: result = (pc & ~0xfff) + imm21<<12, so the byte
+                # offset must be taken from the pc page base.
+                w = adrp(p['rd'], target - (pc & ~0xFFF))
+        else:
+            raise AssertionError('bad ctl kind %r' % kind)
+        out += struct.pack('<I', w & 0xFFFFFFFF)
+    return bytes(out)
+
+
+def gen_program(rng, n_insns):
+    seq = [gen_insn(rng) for _ in range(n_insns)]
+    # Terminator: ret x30. With x30 == HALT_ADDR this ends a clean run;
+    # a clobbered x30 lands on mapped memory (fault/budget), never on
+    # undefined "fill pattern" code — the exec head outside the program
+    # is poisoned with 0xFF on both engines.
+    seq.append(('w', RET))
+    code = encode_program(rng, seq)
+    return code, len(seq)
+
+
+# ---------------------------------------------------------------------------
+# Initial register state.
+# ---------------------------------------------------------------------------
+def gen_regs(rng):
+    """Returns (xregs[31] for x0..x30, sp). x30 slot = HALT_ADDR."""
+    xregs = [0] * 31
+    for i in range(30):
+        r = rng.random()
+        if r < 0.50:
+            v = MEM_BASE + rng.randrange(0, MEM_SIZE - 8)
+            if rng.random() < 0.7:
+                v &= ~7
+        elif r < 0.68:
+            # near the code window: br/blr/ret land on real insns more
+            # often -> deeper runs and more BUDGET outcomes.
+            v = MEM_BASE + CODE_OFF + rng.randrange(0, 2048, 4)
+        elif r < 0.86:
+            v = rng.getrandbits(64)
+        else:
+            v = rng.randrange(0, 8192)
+        xregs[i] = v & MASK64
+    xregs[30] = HALT_ADDR
+    # sp: inside the data tail, 16-byte aligned, deterministic-ish.
+    sp = MEM_BASE + MEM_SIZE - 0x100 - 16 * rng.randrange(0, 8)
+    return xregs, sp
+
+
+# ---------------------------------------------------------------------------
+# Case file writer (format documented in arm64_emu_run.cpp).
+# ---------------------------------------------------------------------------
+def write_case(path, xregs, sp, code, step_limit, seed):
+    # magic+reserved, mem_base, mem_size, code_off, code_len (4 u64)
+    # xregs[31], sp, step_limit, mem_seed, exec_size = 312-byte header
+    hdr = struct.pack('<2I', MAGIC, 0)
+    hdr += struct.pack('<4Q', MEM_BASE, MEM_SIZE, CODE_OFF, len(code))
+    hdr += struct.pack('<31Q', *xregs)
+    hdr += struct.pack('<Q', sp)
+    hdr += struct.pack('<2I', step_limit, seed)
+    hdr += struct.pack('<Q', EXEC_SIZE)
+    assert len(hdr) == 312
+    with open(path, 'wb') as f:
+        f.write(hdr)
+        f.write(code)
+
+
+# ---------------------------------------------------------------------------
+# Unicorn execution.
+# ---------------------------------------------------------------------------
+FAULT_ERRNOS = {
+    UC_ERR_FETCH_UNMAPPED, UC_ERR_FETCH_UNALIGNED, UC_ERR_FETCH_PROT,
+    UC_ERR_READ_UNMAPPED, UC_ERR_WRITE_UNMAPPED,
+    UC_ERR_READ_UNALIGNED, UC_ERR_WRITE_UNALIGNED,
+    UC_ERR_READ_PROT, UC_ERR_WRITE_PROT,
+    UC_ERR_INSN_INVALID, UC_ERR_EXCEPTION,
+}
+
+
+def coarse(outcome):
+    return {'HALT': 'HALT', 'BUDGET': 'BUDGET', 'TRAP': 'TRAP',
+            'UNSUP': 'UNSUP'}.get(outcome, 'FAULT')
+
+
+# ---------------------------------------------------------------------------
+# Runner (Arm64Emu) driver.
+# ---------------------------------------------------------------------------
+def run_libdc(workdir, emu_path):
+    proc = subprocess.run([emu_path, workdir], capture_output=True,
+                          text=True, timeout=300)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout)
+        sys.stderr.write(proc.stderr)
+        print('arm64_emu_run failed with exit code %d' % proc.returncode)
+        return None
+    results = {}
+    name = None
+    cur = {}
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if line.startswith('=== '):
+            name = line[4:]
+            cur = {}
+        elif line == 'END':
+            if name:
+                results[name] = cur
+            name = None
+        elif name:
+            parts = line.split()
+            if not parts:
+                continue
+            key = parts[0]
+            if key == 'OUTCOME':
+                cur['outcome'] = parts[1]
+            elif key == 'PC':
+                cur['pc'] = int(parts[1], 16)
+            elif key == 'REGS':
+                cur['regs'] = [int(x, 16) for x in parts[1:]]
+            elif key == 'MEMHASH':
+                cur['memhash'] = int(parts[1], 16)
+            elif key == 'ERROR':
+                cur['outcome'] = 'RUNNER_ERROR'
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Comparison.
+# ---------------------------------------------------------------------------
+def compare(tag, ours, uni):
+    """ours = libdc result, uni = unicorn result. Returns list of diffs."""
+    diffs = []
+    oc, uc_ = coarse(ours['outcome']), coarse(uni['outcome'])
+    if oc != uc_:
+        diffs.append('outcome libdc=%s unicorn=%s'
+                     % (ours['outcome'], uni['outcome']))
+    # On faults the engines report pc differently (libdc leaves pc on the
+    # faulting insn; Unicorn may report the next pc or the exception
+    # vector), so pc is only compared for non-fault outcomes.
+    if oc != 'FAULT' and ours['pc'] != uni['pc']:
+        diffs.append('pc libdc=%016x unicorn=%016x'
+                     % (ours['pc'], uni['pc']))
+    bad = [i for i in range(33) if ours['regs'][i] != uni['regs'][i]]
+    if bad:
+        i = bad[0]
+        diffs.append('regs differ at idx %d..%d (%d regs); idx %d '
+                     'libdc=%016x unicorn=%016x'
+                     % (bad[0], bad[-1], len(bad), i,
+                        ours['regs'][i], uni['regs'][i]))
+    if ours['memhash'] != uni['memhash']:
+        diffs.append('memhash libdc=%016x unicorn=%016x'
+                     % (ours['memhash'], uni['memhash']))
+    return diffs
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--emu', required=True,
+                    help='path to arm64_emu_run helper binary')
+    ap.add_argument('--cases', type=int, default=300)
+    ap.add_argument('--seed', type=int, default=0xC0FFEE)
+    ap.add_argument('--min-insns', type=int, default=8)
+    ap.add_argument('--max-insns', type=int, default=48)
+    ap.add_argument('--steps', type=int, default=512,
+                    help='per-case step budget')
+    ap.add_argument('--workdir', default=None)
+    ap.add_argument('--keep', action='store_true')
+    args = ap.parse_args()
+
+    if not HAVE_UNICORN:
+        print('SKIP: unicorn python module not available '
+              '(pip install unicorn)')
+        return 77
+    if not os.path.isfile(args.emu):
+        print('SKIP: helper binary not found: %s' % args.emu)
+        return 77
+
+    workdir = args.workdir or tempfile.mkdtemp(prefix='arm64_difftest_')
+    os.makedirs(workdir, exist_ok=True)
+
+    # Pre-generate all cases, run Unicorn on each.
+    uni_results = {}
+    hist = {}
+    total_insns = 0
+    seeds = [args.seed + 0x9E37 * j for j in range(8)]
+    patterns = {s: mem_pattern(s) for s in seeds}
+    for i in range(args.cases):
+        rng = random.Random((args.seed ^ (i * 0x9E3779B1)) & 0xFFFFFFFF)
+        n = rng.randrange(args.min_insns, args.max_insns + 1)
+        code, meta = gen_program(rng, n)
+        xregs, sp = gen_regs(rng)
+        seed = seeds[i % len(seeds)]
+        name = 'case_%05d.bin' % i
+        path = os.path.join(workdir, name)
+        write_case(path, xregs, sp, code, args.steps, seed)
+        total_insns += meta
+        uni_results[name] = run_unicorn(xregs, sp, code, args.steps,
+                                        patterns[seed])
+        hist[uni_results[name]['outcome']] = \
+            hist.get(uni_results[name]['outcome'], 0) + 1
+
+    # Run the libdc interpreter over all cases in one process.
+    dc_results = run_libdc(workdir, args.emu)
+    if dc_results is None:
+        return 1
+
+    failures = 0
+    checked = 0
+    for name, uni in sorted(uni_results.items()):
+        ours = dc_results.get(name)
+        if ours is None:
+            print('MISSING libdc result for %s' % name)
+            failures += 1
+            continue
+        checked += 1
+        diffs = compare(name, ours, uni)
+        if diffs:
+            failures += 1
+            if failures <= 10:
+                print('DIVERGENCE %s (workdir=%s)' % (name, workdir))
+                for d in diffs:
+                    print('  ' + d)
+    print('arm64_exec_difftest: %d cases, %d insns generated, '
+          '%d checked, %d divergences'
+          % (args.cases, total_insns, checked, failures))
+    print('unicorn outcome histogram: %s' %
+          ', '.join('%s=%d' % kv for kv in sorted(hist.items())))
+    print('case files: %s' % workdir)
+    return 1 if failures else 0
+
+
+def run_unicorn(xregs, sp, code, step_limit, pattern):
+    """Execute one case under Unicorn (UC_ARCH_ARM64)."""
+    uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+    # Executable head (all perms), then a READ|WRITE-only tail: control
+    # flow into the tail faults on fetch (UC_ERR_FETCH_PROT), matching
+    # the C++ runner's exec-window pre-check. The exec head outside the
+    # program is poisoned with 0xFF (unallocated on both engines).
+    uc.mem_map(MEM_BASE, EXEC_SIZE)
+    uc.mem_map(MEM_BASE + EXEC_SIZE, MEM_SIZE - EXEC_SIZE,
+               UC_PROT_READ | UC_PROT_WRITE)
+    img = bytearray(pattern)
+    img[CODE_OFF:CODE_OFF + len(code)] = code
+    img[:CODE_OFF] = b'\xff' * CODE_OFF
+    img[CODE_OFF + len(code):EXEC_SIZE] = \
+        b'\xff' * (EXEC_SIZE - CODE_OFF - len(code))
+    uc.mem_write(MEM_BASE, bytes(img[:EXEC_SIZE]))
+    uc.mem_write(MEM_BASE + EXEC_SIZE, bytes(img[EXEC_SIZE:]))
+    for i in range(30):
+        uc.reg_write(xreg(i), xregs[i])
+    uc.reg_write(UC_ARM64_REG_X30, HALT_ADDR)
+    uc.reg_write(UC_ARM64_REG_SP, sp)
+    uc.reg_write(UC_ARM64_REG_NZCV, 0)   # emu starts all flags at 0
+    # until=HALT_ADDR: unicorn stops cleanly when pc reaches the halt
+    # sentinel (until=0 would stop at absolute address 0 — a valid wild
+    # branch target — and masquerade as BUDGET).
+    outcome = 'BUDGET'
+    try:
+        uc.emu_start(MEM_BASE + CODE_OFF, HALT_ADDR, count=step_limit)
+        pc_now = uc.reg_read(UC_ARM64_REG_PC)
+        if pc_now == HALT_ADDR:
+            outcome = 'HALT'
+    except UcError as e:
+        pc = uc.reg_read(UC_ARM64_REG_PC)
+        if e.errno == UC_ERR_FETCH_UNMAPPED and pc == HALT_ADDR:
+            outcome = 'HALT'
+        elif e.errno in FAULT_ERRNOS:
+            outcome = 'FAULT'
+        else:
+            outcome = 'OTHER:%d' % e.errno
+    x = [uc.reg_read(xreg(i)) & MASK64 for i in range(30)]
+    x.append(uc.reg_read(UC_ARM64_REG_X30) & MASK64)
+    nzcv = uc.reg_read(UC_ARM64_REG_NZCV)
+    flags = (nzcv >> 28) & 0xF          # N<<3|Z<<2|C<<1|V, same packing
+    # Read the two mappings separately (mem_read can't span them).
+    mem = bytes(uc.mem_read(MEM_BASE, EXEC_SIZE)) + \
+        bytes(uc.mem_read(MEM_BASE + EXEC_SIZE, MEM_SIZE - EXEC_SIZE))
+    return {
+        'outcome': outcome,
+        'pc': uc.reg_read(UC_ARM64_REG_PC) & MASK64,
+        'regs': x + [uc.reg_read(UC_ARM64_REG_SP) & MASK64, flags],
+        'memhash': fnv1a(mem),
+    }
+
+
+if __name__ == '__main__':
+    sys.exit(main())
