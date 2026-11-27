@@ -79,47 +79,56 @@ uint32_t mmId(ZydisRegister reg);
 
 // YMM register state (VEX.256 / AVX). The IR has no >128-bit register
 // values, so each architectural ymmN is split across TWO pseudo regs:
-//   bits [127:0]   -> the architectural XMM id 0x4000+N (xmmId space —
-//                     reads of the low half are just xmmN reads);
-//   bits [255:128] -> kYmmHiBase+N (0x620..0x62F), a dc_x86-internal
-//                     pseudo-register NOT in ArchInfo::regs, same
-//                     convention as the flag/x87 pseudos above.
+//   bits [127:0]   -> the architectural XMM id 0x4000+N for N<16, or
+//                     kXmmExtBase+N-16 for N>=16 (xmm16+ has no
+//                     architectural reg-file slot — see below);
+//   bits [255:128] -> kYmmHiBase+N (0x620..0x63F for N=0..31), a
+//                     dc_x86-internal pseudo-register NOT in
+//                     ArchInfo::regs, same convention as the flag/x87
+//                     pseudos above.
 // A ymm operand reads as Concat(hi, xmm); a ymm write emits two Assigns
 // (xmm = low 128, hi = high 128). VEX.128 writes to xmmN must also
 // clear hi (the lifter appends `hiN = 0` for every VEX xmm-destination
 // write — see the post-pass in Lifter::run); legacy SSE writes preserve
 // the upper half (no extra assign). vzeroupper zeroes all hi regs;
-// vzeroall zeroes xmm+hi. ymmIndex() maps Zydis YMM regs to 0..15.
+// vzeroall zeroes xmm+hi. ymmIndex() maps Zydis YMM regs to 0..31
+// (YMM16+ only occur in EVEX/MVEX encodings — VEX tops out at ymm15).
 constexpr uint32_t kYmmHiBase = 0x620;
-constexpr uint32_t kYmmHiCount = 16;
-// Returns the ymm lane index 0..15 for YMM0..YMM15, -1 otherwise.
+constexpr uint32_t kYmmHiCount = 32;
+// Low 128 bits of xmm16..xmm31. The architectural register file
+// (x64Arch(), src/arch.cpp) declares only xmm0..15 as isFp entries, so
+// the extended lanes live in this internal pseudo range — reachable
+// exclusively through EVEX operands (VEX/legacy encodings cannot name
+// xmm16+). Ids 0x688..0x697 for lanes 16..31.
+constexpr uint32_t kXmmExtBase = 0x688;
+constexpr uint32_t kXmmExtCount = 16;
+// Returns the ymm lane index 0..31 for YMM0..YMM31, -1 otherwise.
 int ymmIndex(ZydisRegister reg);
 
 // ZMM register state (EVEX.512 / AVX-512). Same pseudo-register split
 // as ymm, extended to four 128-bit chunks per architectural zmmN:
-//   bits [127:0]   -> the architectural XMM id 0x4000+N
+//   bits [127:0]   -> the architectural XMM id 0x4000+N (N<16) or
+//                     kXmmExtBase+N-16 (N>=16)
 //   bits [255:128] -> kYmmHiBase+N
-//   bits [383:256] -> kZmmHi2Base+N  (0x630..0x63F)
-//   bits [511:384] -> kZmmHi3Base+N  (0x640..0x64F)
+//   bits [383:256] -> kZmmHi2Base+N  (0x640..0x65F)
+//   bits [511:384] -> kZmmHi3Base+N  (0x660..0x67F)
 // A zmm operand reads as Concat(hi3, Concat(hi2, Concat(hi1, xmm)));
 // a zmm write emits four Assigns (and zeros every chunk above the
 // instruction's vector length — EVEX zeroes to MAXVL=512, unlike VEX's
-// 256-bit ceiling). Only lanes 0..15 are modeled: xmm16+/ymm16+/zmm16+
-// operands make the instruction opaque. zmmIndex() maps Zydis ZMM regs
-// to 0..15.
-constexpr uint32_t kZmmHi2Base = 0x630;
-constexpr uint32_t kZmmHi3Base = 0x640;
-constexpr uint32_t kZmmHiCount = 16;
-// Returns the zmm lane index 0..15 for ZMM0..ZMM15, -1 otherwise
-// (ZMM16..31 are out of the modeled state and stay opaque).
+// 256-bit ceiling). All 32 lanes (zmm0..zmm31) are modeled.
+// zmmIndex() maps Zydis ZMM regs to 0..31.
+constexpr uint32_t kZmmHi2Base = 0x640;
+constexpr uint32_t kZmmHi3Base = 0x660;
+constexpr uint32_t kZmmHiCount = 32;
+// Returns the zmm lane index 0..31 for ZMM0..ZMM31, -1 otherwise.
 int zmmIndex(ZydisRegister reg);
 
 // Opmask registers k0..k7 (AVX-512 writemasks). Each is a 64-bit
-// pseudo-register kMaskBase+0..7 (0x650..0x657); only the low bits used
+// pseudo-register kMaskBase+0..7 (0x680..0x687); only the low bits used
 // by the widest mask (64 elements for zmm byte ops) are meaningful.
 // kmov writes them; EVEX mask consumption reads them. kMaskId() maps
 // Zydis K regs to the pseudo id, 0 for non-K registers.
-constexpr uint32_t kMaskBase = 0x650;
+constexpr uint32_t kMaskBase = 0x680;
 uint32_t kMaskId(ZydisRegister reg);
 
 // Logical operand width in bits. Prefers the decoded operand's `size`

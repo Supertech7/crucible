@@ -77,16 +77,18 @@ uint32_t xmmId(ZydisRegister reg) {
 }
 
 int ymmIndex(ZydisRegister reg) {
-    // YMM0..YMM15 are contiguous in the Zydis enum; only the low 16 are
-    // reachable in 64-bit mode (ymm16+ needs EVEX, which stays rejected).
-    if (reg < ZYDIS_REGISTER_YMM0 || reg > ZYDIS_REGISTER_YMM15) return -1;
+    // YMM0..YMM31 are contiguous in the Zydis enum. VEX encodings top
+    // out at ymm15; ymm16+ only appear under EVEX/MVEX (MVEX stays
+    // rejected, EVEX models all 32 lanes).
+    if (reg < ZYDIS_REGISTER_YMM0 || reg > ZYDIS_REGISTER_YMM31) return -1;
     return static_cast<int>(reg - ZYDIS_REGISTER_YMM0);
 }
 
 int zmmIndex(ZydisRegister reg) {
-    // ZMM0..ZMM31 are contiguous; the lifter models only lanes 0..15
-    // (zmm16+ has no pseudo-register state — see kZmmHi2Base).
-    if (reg < ZYDIS_REGISTER_ZMM0 || reg > ZYDIS_REGISTER_ZMM15) return -1;
+    // ZMM0..ZMM31 are contiguous; all 32 lanes are modeled (the
+    // extended lanes live in the kYmmHi*/kZmmHi*/kXmmExt* pseudo
+    // ranges — see kZmmHi2Base in x64_common.hpp).
+    if (reg < ZYDIS_REGISTER_ZMM0 || reg > ZYDIS_REGISTER_ZMM31) return -1;
     return static_cast<int>(reg - ZYDIS_REGISTER_ZMM0);
 }
 

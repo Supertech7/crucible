@@ -669,13 +669,17 @@ int main() {
                  {0xD9, 0xFB},          // fsincos
                  {0xDB, 0x38},          // fstp tbyte [rax] (m80 unmodeled)
                  // EVEX/AVX-512 forms outside the lifted subset stay
-                 // opaque: masked stores, zmm16+/xmm16+ lanes,
-                 // permutes/compress and control-mask encodings.
+                 // opaque: masked stores and scatters (per-lane
+                 // conditional stores — Stmt::Store is unconditional),
+                 // non-default embedded rounding, permutes and the
+                 // gather/scatter-prefetch hints.
                  {0x62, 0xF1, 0xFE, 0x49, 0x7F, 0x00},  // vmovdqu64 [rax]{k1},z0
-                 {0x62, 0xE1, 0x75, 0x48, 0xDB, 0xC2},  // vpandd zmm16,zmm1,zmm2
-                 {0x62, 0xE1, 0x75, 0x08, 0xEF, 0xCA},  // vpxord xmm17,xmm1,xmm2
+                 {0x62, 0xF1, 0x7E, 0x49, 0x7F, 0x00},  // vmovdqu32 [rax]{k1},z0
+                 {0x62, 0xF2, 0x7D, 0x49, 0xA0, 0x04, 0x90},  // vpscatterdd [rax+zmm2*4]{k1},z0
                  {0x62, 0xF2, 0x75, 0x48, 0x36, 0xC2},  // vpermd zmm0,zmm1,zmm2
-                 {0x62, 0xF2, 0x7D, 0x49, 0x8B, 0xC8},  // vpcompressd zmm0{k1},zmm1
+                 {0x62, 0xF1, 0x74, 0x39, 0x58, 0xC2},  // vaddps z0{k1},z1,z2 {rd-sae}
+                 {0x62, 0xF1, 0x74, 0x59, 0x58, 0xC2},  // vaddps z0{k1},z1,z2 {ru-sae}
+                 {0x62, 0xF1, 0x74, 0x79, 0x58, 0xC2},  // vaddps z0{k1},z1,z2 {rz-sae}
              }) {
             DecodedInsn d = dec(be, bytes, 0x11200);
             CHECK(hasUnsupportedMarker(be.liftDecoded(d)));
@@ -1156,12 +1160,12 @@ int main() {
         };
 
         // Pseudo-register ids: xmmN = 0x4000+N, ymm hi = 0x620+N,
-        // zmm hi2 = 0x630+N, zmm hi3 = 0x640+N, kN = 0x650+N.
+        // zmm hi2 = 0x640+N, zmm hi3 = 0x660+N, kN = 0x680+N.
         constexpr uint32_t kXmm0 = 0x4000, kXmm1 = 0x4001, kXmm2 = 0x4002;
         constexpr uint32_t kYmm0Hi = 0x620, kYmm1Hi = 0x621;
-        constexpr uint32_t kZmm0Hi2 = 0x630, kZmm1Hi2 = 0x631;
-        constexpr uint32_t kZmm0Hi3 = 0x640, kZmm1Hi3 = 0x641;
-        constexpr uint32_t kK0 = 0x650, kK1 = 0x651, kK3 = 0x653;
+        constexpr uint32_t kZmm0Hi2 = 0x640, kZmm1Hi2 = 0x641;
+        constexpr uint32_t kZmm0Hi3 = 0x660, kZmm1Hi3 = 0x661;
+        constexpr uint32_t kK0 = 0x680, kK1 = 0x681, kK3 = 0x683;
 
         // ---- integer ALU, unmasked zmm/ymm/xmm ---------------------
         {
@@ -1248,7 +1252,7 @@ int main() {
 
         // ---- k-destination compares ----------------------------------
         {
-            // vpcmpeqd k0, zmm1, zmm2 — writes k0 (0x650).
+            // vpcmpeqd k0, zmm1, zmm2 — writes k0 (0x680).
             LiftedInsn l = lifted({0x62, 0xF1, 0x75, 0x48, 0x76, 0xC2},
                                   0x15300);
             CHECK(hasAssign(l, kK0));
@@ -1353,7 +1357,7 @@ int main() {
         {
             // kmovd k1, eax / kmovd eax, k1 / kmovq k2, rax.
             LiftedInsn l = lifted({0xC5, 0xFB, 0x92, 0xC8}, 0x15800);
-            CHECK(hasAssign(l, kK1));   // k1 = 0x651
+            CHECK(hasAssign(l, kK1));   // k1 = 0x681
             lifted({0xC5, 0xFB, 0x93, 0xC1}, 0x15810);              // kmovd eax,k1
             lifted({0xC4, 0xE1, 0xFB, 0x92, 0xD0}, 0x15820);          // kmovq k2,rax
             lifted({0xC4, 0xE1, 0xFB, 0x93, 0xC2}, 0x15830);          // kmovq rax,k2
@@ -1365,6 +1369,120 @@ int main() {
         lifted({0xC4, 0xE1, 0xD5, 0x42, 0xE6}, 0x15880); // kandnd k4,k5,k6
         lifted({0xC4, 0xE1, 0xF9, 0x44, 0xD3}, 0x15890); // knotd k2,k3
         lifted({0xC5, 0xED, 0x41, 0xCB}, 0x158A0);       // kandb k1,k2,k3
+
+        // ---- extended lanes 16..31 (EVEX-only) ----------------------
+        // xmm16+ low chunks live in the kXmmExtBase pseudo range
+        // (0x688..0x697); the hi chunks index the same 32-entry
+        // kYmmHiBase/kZmmHi2Base/kZmmHi3Base arrays as lanes 0..15.
+        constexpr uint32_t kXmm16Lo = 0x688, kXmm17Lo = 0x689;
+        constexpr uint32_t kXmm31Lo = 0x697, kYmm20Lo = 0x68C;
+        constexpr uint32_t kYmm16Hi = 0x630, kYmm20Hi = 0x634;
+        constexpr uint32_t kYmm31Hi = 0x63F;
+        constexpr uint32_t kZmm16Hi2 = 0x650, kZmm31Hi2 = 0x65F;
+        constexpr uint32_t kZmm16Hi3 = 0x670, kZmm31Hi3 = 0x67F;
+        {
+            // vpandd zmm16, zmm1, zmm2 — all four chunks assigned.
+            LiftedInsn l = lifted({0x62, 0xE1, 0x75, 0x48, 0xDB, 0xC2},
+                                  0x15900);
+            CHECK(hasAssign(l, kXmm16Lo));
+            CHECK(hasAssign(l, kYmm16Hi));
+            CHECK(hasAssign(l, kZmm16Hi2));
+            CHECK(hasAssign(l, kZmm16Hi3));
+        }
+        {
+            // vpaddd ymm20{k3}, ymm1, ymm2 — masked merge on lane 20.
+            LiftedInsn l = lifted({0x62, 0xE1, 0x75, 0x2B, 0xFE, 0xE2},
+                                  0x15910);
+            CHECK(hasAssign(l, kYmm20Lo));
+            CHECK(hasAssign(l, kYmm20Hi));
+            CHECK(hasSelect(l));
+        }
+        {
+            // vmovdqu64 zmm31{k7}, zmm30 — masked move on lane 31.
+            LiftedInsn l = lifted({0x62, 0x01, 0xFE, 0x4F, 0x6F, 0xFE},
+                                  0x15920);
+            CHECK(hasAssign(l, kXmm31Lo));
+            CHECK(hasAssign(l, kYmm31Hi));
+            CHECK(hasAssign(l, kZmm31Hi2));
+            CHECK(hasAssign(l, kZmm31Hi3));
+            CHECK(hasSelect(l));
+        }
+        {
+            // vmovdqu32 xmm16{k1}, xmm1 — 128-bit masked move, lane 16.
+            LiftedInsn l = lifted({0x62, 0xE1, 0x7E, 0x09, 0x6F, 0xC1},
+                                  0x15930);
+            CHECK(hasAssign(l, kXmm16Lo));
+            CHECK(hasSelect(l));
+        }
+        {
+            // vpexpandd zmm16{k1}, zmm17 — compress/expand on lane 16.
+            LiftedInsn l = lifted({0x62, 0xA2, 0x7D, 0x49, 0x89, 0xC1},
+                                  0x15940);
+            CHECK(hasAssign(l, kXmm16Lo));
+            CHECK(hasAssign(l, kZmm16Hi3));
+            CHECK(hasSelect(l));
+        }
+        lifted({0x62, 0xE1, 0x75, 0x08, 0xEF, 0xCA}, 0x15950); // vpxord xmm17,xmm1,xmm2
+
+        // ---- vpcompressd/q + vpexpandd/q ------------------------------
+        // Control-mask lane compress/expand: per-lane Select trees
+        // over CPop rank expressions (see liftEvexCompressExpand).
+        {
+            // vpcompressd zmm0{k1}, zmm2 — merging control mask.
+            LiftedInsn l = lifted({0x62, 0xF2, 0x7D, 0x49, 0x8B, 0xD0},
+                                  0x15A00);
+            CHECK(hasAssign(l, kXmm0));
+            CHECK(hasAssign(l, kZmm0Hi3));
+            CHECK(hasSelect(l));
+        }
+        {
+            // vpcompressd zmm0{k1}{z}, zmm2 — zeroing control mask.
+            LiftedInsn l = lifted({0x62, 0xF2, 0x7D, 0xC9, 0x8B, 0xD0},
+                                  0x15A10);
+            CHECK(hasSelect(l));
+            CHECK(hasAssign(l, kXmm0));
+        }
+        lifted({0x62, 0xF2, 0x7D, 0x49, 0x89, 0xC2}, 0x15A20); // vpexpandd zmm0{k1},zmm2
+        lifted({0x62, 0xD2, 0x7D, 0x2D, 0x89, 0xF9}, 0x15A30); // vpexpandd ymm7{k5},ymm9
+        lifted({0x62, 0xF2, 0x7D, 0x8A, 0x89, 0xDC}, 0x15A40); // vpexpandd xmm3{k2}{z},xmm4
+        lifted({0x62, 0xF2, 0xFD, 0x2A, 0x8B, 0xE3}, 0x15A50); // vpcompressq ymm3{k2},ymm4
+        lifted({0x62, 0x72, 0xFD, 0x4E, 0x8B, 0xC1}, 0x15A60); // vpcompressq zmm1{k6},zmm0
+        lifted({0x62, 0xF2, 0xFD, 0xCC, 0x89, 0xD5}, 0x15A70); // vpexpandq zmm2{k4}{z},zmm5
+        lifted({0x62, 0xD2, 0xFD, 0x2F, 0x89, 0xC7}, 0x15A80); // vpexpandq ymm0{k7},ymm15
+        lifted({0x62, 0x02, 0xFD, 0x8F, 0x8B, 0xF7}, 0x15A90); // vpcompressq xmm31{k7}{z},xmm30
+        lifted({0x62, 0x52, 0x7D, 0x09, 0x8B, 0xDA}, 0x15AA0); // vpcompressd xmm10{k1},xmm11
+
+        // ---- EVEX gathers (masked per-lane loads) --------------------
+        {
+            // vpgatherdd zmm0{k1}, [rax+zmm2*4] — 16 dword lanes.
+            LiftedInsn l = lifted({0x62, 0xF2, 0x7D, 0x49, 0x90, 0x04, 0x90},
+                                  0x15B00);
+            CHECK(hasLoad(l));
+            CHECK(hasSelect(l));
+            CHECK(hasAssign(l, kXmm0));
+            CHECK(hasAssign(l, kZmm0Hi3));
+        }
+        lifted({0x62, 0xF2, 0x7D, 0x2D, 0x92, 0x04, 0x90}, 0x15B10); // vgatherdps ymm0{k5},[rax+ymm2*4]
+        lifted({0x62, 0xF2, 0x7D, 0x09, 0x90, 0x04, 0x90}, 0x15B20); // vpgatherdd xmm0{k1},[rax+xmm2*4]
+        lifted({0x62, 0xF2, 0xFD, 0x49, 0x91, 0x04, 0xD0}, 0x15B30); // vpgatherqq zmm0{k1},[rax+zmm2*8]
+        lifted({0x62, 0xF2, 0xFD, 0x0A, 0x91, 0x04, 0xF9}, 0x15B40); // vpgatherqq xmm0{k2},[rcx+xmm7*8]
+        lifted({0x62, 0xF2, 0xFD, 0x09, 0x92, 0x04, 0xD0}, 0x15B50); // vgatherdpd xmm0{k1},[rax+xmm2*8]
+        lifted({0x62, 0xF2, 0xFD, 0x29, 0x93, 0x04, 0xD0}, 0x15B60); // vgatherqpd ymm0{k1},[rax+ymm2*8]
+        lifted({0x62, 0xF2, 0x7D, 0x4B, 0x92, 0x04, 0x90}, 0x15B70); // vgatherdps zmm0{k3},[rax+zmm2*4]
+
+        // ---- embedded rounding ---------------------------------------
+        {
+            // vaddps z0{k1}, z1, z2 {rn-sae} — RN is the architectural
+            // default and sae suppresses only FP exceptions (unmodeled
+            // in the IR), so this lifts like the plain masked form.
+            LiftedInsn l = lifted({0x62, 0xF1, 0x74, 0x19, 0x58, 0xC2},
+                                  0x15C00);
+            CHECK(hasSelect(l));
+            CHECK(hasAssign(l, kXmm0));
+        }
+        // {rd-sae}/{ru-sae}/{rz-sae} stay opaque — the IR has no
+        // rounding-mode operand (the marker block at ~0x11200 covers
+        // all three).
     }
 
     // ---- unsupported / invalid ---------------------------------------

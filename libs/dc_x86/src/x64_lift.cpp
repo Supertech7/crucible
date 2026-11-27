@@ -92,16 +92,24 @@
 //     zmmN state = xmmN + kYmmHiBase+N + kZmmHi2Base+N +
 //     kZmmHi3Base+N (four 128-bit chunks); k0..k7 masks are
 //     kMaskBase+0..7. Writes zero every chunk above the vector
-//     length (EVEX zeroes to MAXVL=512). Only lanes 0..15 are
-//     modeled — xmm16+/ymm16+/zmm16+ stay opaque.
+//     length (EVEX zeroes to MAXVL=512). All 32 lanes are modeled —
+//     xmm16+/ymm16+/zmm16+ live in the kXmmExtBase/kYmmHiBase/
+//     kZmmHi* pseudo ranges extended to 32 entries.
+//     Also lifted: vpcompressd/q + vpexpandd/q (control-mask lane
+//     compress/expand) and the VPGATHER*/VGATHER* gathers (per-lane
+//     Select(mask, Load, oldLane) like the VEX gathers). {sae} and
+//     {rn-sae} forms lift as their plain counterparts (the IR has no
+//     rounding-mode or FP-exception state; {rd/ru/rz-sae} stay
+//     opaque).
 //
 // Still opaque: most MMX arithmetic, fsincos/fxam/fbld/fbstp and the
 // x87 env save/restore family, most other packed shuffles/minmax/
 // extends/packs, remaining horizontal ops (XOP phadd variants),
 // gather-prefetch hints (vgatherpf*/vscatterpf*), every scatter and
-// all other EVEX forms outside the whitelist above (compress/expand
-// control masks, {sae}/{rn-*} rounding, masked stores, gathers,
-// permutes, converts, ...) plus all MVEX/KNC encodings, xsave
+// masked store (per-lane conditional memory writes — Stmt::Store is
+// unconditional), non-default embedded rounding ({rd/ru/rz-sae}),
+// permutes/converts and all other EVEX forms outside the whitelist
+// above, plus all MVEX/KNC encodings, xsave
 // family, monitor/mwait, ...
 //
 // FLAGS MODEL (lazy EFLAGS): ALU ops assign pseudo-registers
@@ -6765,19 +6773,25 @@ struct Lifter {
     // ------------------------------------------------------------------
     // AVX-512 / EVEX
     // ------------------------------------------------------------------
-    // zmmN state = four 128-bit chunks: the architectural xmm id
-    // 0x4000+N (bits [127:0]), kYmmHiBase+N (bits [255:128]),
-    // kZmmHi2Base+N (bits [383:256]) and kZmmHi3Base+N (bits [511:384])
-    // — see x64_common.hpp. k0..k7 writemask registers are 64-bit
-    // pseudos kMaskBase+0..7. Only lanes 0..15 are modeled: xmm16+,
-    // ymm16+ and zmm16+ operands stay opaque, as do sae/{rn-*}
-    // rounding, control-mask (compress/expand) forms, masked stores,
-    // gathers/scatters and every mnemonic outside the whitelist in
-    // liftEvex().
+    // zmmN state = four 128-bit chunks: the low chunk id
+    // (xmmChunkId — architectural 0x4000+N for N<16, kXmmExtBase for
+    // N>=16), kYmmHiBase+N (bits [255:128]), kZmmHi2Base+N (bits
+    // [383:256]) and kZmmHi3Base+N (bits [511:384]) — see
+    // x64_common.hpp. k0..k7 writemask registers are 64-bit pseudos
+    // kMaskBase+0..7. All 32 lanes (xmm/ymm/zmm 0..31) are modeled.
+    // Still opaque: masked stores (the IR Store is all-or-nothing —
+    // a masked-off element must not be written at all, which no Stmt
+    // form can express), scatters (per-lane conditional stores, same
+    // limitation), {rd-sae}/{ru-sae}/{rz-sae} embedded rounding (the IR
+    // has no rounding-mode operand — see liftEvex), every mnemonic
+    // outside the whitelist, and all MVEX/KNC encodings.
     //
     // Masking: {k} merge keeps the old destination element, {k}{z}
     // zeroes it — applied per element inside evexApplyMask as
     //   Select(kbit_i, newLane_i, oldLane_i | 0).
+    // {sae} and {rn-sae} need no modeling: the IR's FP ops already
+    // compute with the architectural default rounding (round-to-
+    // nearest-even) and no FP exception state exists to suppress.
     // The embedded mask operand Zydis reports as a K register (always
     // vis index 1 for the whitelisted forms) is removed from `vis` by
     // stripEvexMaskOperand() before dispatch. Embedded broadcast
@@ -6795,13 +6809,26 @@ struct Lifter {
                zmmIndex(op.reg.value) >= 0;
     }
 
-    // Lane index (0..15) and container width (128/256/512) for an EVEX
+    // Pseudo id of the low 128-bit chunk of vector lane `lane` (0..31):
+    // lanes 0..15 use the architectural xmm ids 0x4000+N; lanes 16..31
+    // (EVEX-only) use the internal kXmmExtBase range since the register
+    // file declares only xmm0..15.
+    static uint32_t xmmChunkId(int lane) {
+        return lane < 16 ? 0x4000u + static_cast<uint32_t>(lane)
+                         : kXmmExtBase +
+                               static_cast<uint32_t>(lane - 16);
+    }
+
+    // Lane index (0..31) and container width (128/256/512) for an EVEX
     // vector register operand; -1/0 when `op` is not a modeled xmm,
-    // ymm or zmm register (xmm16+/ymm16+/zmm16+ included).
+    // ymm or zmm register.
     static int evexRegLane(const ZydisDecodedOperand& op, int& contBits) {
         contBits = 0;
         if (op.type != ZYDIS_OPERAND_TYPE_REGISTER) return -1;
-        if (isXmmReg(op)) {
+        // xmm0..xmm31 are contiguous in the Zydis enum. xmmId() only
+        // covers 0..15 (architectural ids), so test the raw range here.
+        if (op.reg.value >= ZYDIS_REGISTER_XMM0 &&
+            op.reg.value <= ZYDIS_REGISTER_XMM31) {
             contBits = kSimdBits;
             return static_cast<int>(op.reg.value - ZYDIS_REGISTER_XMM0);
         }
@@ -6817,9 +6844,9 @@ struct Lifter {
     }
 
     // Read a full xmm/ymm/zmm register as one concatenated value:
-    // xmm id + hi pseudos, Concat(hi3, Concat(hi2, Concat(hi1, xmm))).
+    // low chunk + hi pseudos, Concat(hi3, Concat(hi2, Concat(hi1, xmm))).
     ExprPtr readVecReg(int lane, int contBits) const {
-        ExprPtr v = regE(0x4000u + static_cast<uint32_t>(lane));
+        ExprPtr v = regE(xmmChunkId(lane));
         if (contBits >= 256)
             v = Expr::makeConcat(regE(kYmmHiBase + lane), std::move(v));
         if (contBits >= 512) {
@@ -6881,7 +6908,7 @@ struct Lifter {
         int cont = 0;
         const int lane = evexRegLane(op, cont);
         if (lane < 0 || cont != vl) return;
-        assign(0x4000u + static_cast<uint32_t>(lane),
+        assign(xmmChunkId(lane),
                Expr::makeExtract(val, 0, kSimdBits));
         if (vl >= 256) {
             assign(kYmmHiBase + lane,
@@ -7594,14 +7621,260 @@ struct Lifter {
         return true;
     }
 
+    // Read any xmm/ymm/zmm register (lanes 0..31) as one concatenated
+    // value — used for VSIB index vectors, which are not part of `vis`.
+    ExprPtr readEvexVectorReg(ZydisRegister r) const {
+        int lane = -1;
+        int cont = 0;
+        if (r >= ZYDIS_REGISTER_XMM0 && r <= ZYDIS_REGISTER_XMM31) {
+            lane = static_cast<int>(r - ZYDIS_REGISTER_XMM0);
+            cont = kSimdBits;
+        } else if (r >= ZYDIS_REGISTER_YMM0 &&
+                   r <= ZYDIS_REGISTER_YMM31) {
+            lane = static_cast<int>(r - ZYDIS_REGISTER_YMM0);
+            cont = 256;
+        } else if (r >= ZYDIS_REGISTER_ZMM0 &&
+                   r <= ZYDIS_REGISTER_ZMM31) {
+            lane = static_cast<int>(r - ZYDIS_REGISTER_ZMM0);
+            cont = 512;
+        }
+        if (lane < 0) return nullptr;
+        return readVecReg(lane, cont);
+    }
+
+    // VPCOMPRESSD/Q and VPEXPANDD/Q — lane compress/expand under the
+    // EVEX writemask used as a CONTROL mask: bit i of k selects source
+    // element i. vis = [dst, src] after the mask operand was stripped
+    // (src may be a memory operand; broadcast is not valid here).
+    //
+    //   expand: dst[i] = k[i] ? src[rank_i] : keep_i, where
+    //           rank_i = popcount(k & ((1<<i)-1)) — the number of set
+    //           mask bits below i.
+    //   compress: dst[i] = src[j] for the unique j with k[j] &&
+    //           rank_j == i (i.e. j is the i-th set bit), for i <
+    //           popcount(k); keep_i otherwise.
+    //   keep_i = old dst element (MERGING) or 0 ({z}).
+    //
+    // rank_j is computed once per source element (n CPop nodes) and
+    // reused for every destination element; the variable source index
+    // is resolved by a Select chain over constant Extract lanes (the
+    // IR has no variable-bit Extract and >64-bit shifts are avoided).
+    bool liftEvexCompressExpand(ZydisMnemonic m, uint32_t maskId,
+                                bool maskZero, bool hasBcast) {
+        int eb = 0;
+        bool expand = false;
+        switch (m) {
+            case ZYDIS_MNEMONIC_VPCOMPRESSD: eb = 32; break;
+            case ZYDIS_MNEMONIC_VPCOMPRESSQ: eb = 64; break;
+            case ZYDIS_MNEMONIC_VPEXPANDD: eb = 32; expand = true; break;
+            case ZYDIS_MNEMONIC_VPEXPANDQ: eb = 64; expand = true; break;
+            default: return false;
+        }
+        // The control mask is architecturally mandatory.
+        if (hasBcast || maskId == 0 || vis.size() != 2) return false;
+        const ZydisDecodedOperand& d = *vis[0];
+        int cont = 0;
+        const int lane = evexRegLane(d, cont);
+        if (lane < 0) return false;
+        const int vl = operandWidthBits(d);
+        if (vl != cont || vl % eb != 0) return false;
+        ExprPtr vs = readEvex(*vis[1], vl, false);
+        if (!vs) return false;
+        const int n = vl / eb;
+        const ExprPtr kv = regE(maskId);
+        const ExprPtr old = readVecReg(lane, cont);
+
+        // rank[j] = popcount of mask bits strictly below element j.
+        std::vector<ExprPtr> rank;
+        rank.reserve(static_cast<size_t>(n));
+        for (int j = 0; j < n; ++j) {
+            if (j == 0) {
+                rank.push_back(imm(0));
+            } else {
+                rank.push_back(Expr::makeUn(
+                    UnOp::CPop,
+                    Expr::makeBin(BinOp::And, kv,
+                                  imm((int64_t{1} << j) - 1))));
+            }
+        }
+
+        // src element whose rank equals `r` (r is an Expr in [0,n)).
+        auto srcAtRank = [&](const ExprPtr& r) {
+            ExprPtr acc;
+            for (int j = n - 1; j >= 0; --j) {
+                ExprPtr lane_j = simdLane(vs, j, eb);
+                if (!acc) {
+                    acc = std::move(lane_j);
+                } else {
+                    acc = Expr::makeSelect(
+                        Expr::makeBin(BinOp::Eq, r,
+                                      imm(static_cast<int64_t>(j))),
+                        std::move(lane_j), std::move(acc));
+                }
+            }
+            return acc;
+        };
+
+        std::vector<ExprPtr> laneVec;
+        laneVec.reserve(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            ExprPtr keep = maskZero ? simdZero(eb)
+                                    : simdLane(old, i, eb);
+            ExprPtr val;
+            if (expand) {
+                // dst[i] written iff k[i]; reads src[rank_i].
+                ExprPtr srcAt = srcAtRank(rank[i]);
+                val = Expr::makeSelect(
+                    Expr::makeExtract(kv, i, 1), std::move(srcAt),
+                    std::move(keep));
+            } else {
+                // dst[i] = src[j] where j is the i-th set bit:
+                // k[j] && rank_j == i. Exactly one j matches when
+                // i < popcount(k); otherwise `keep` survives.
+                ExprPtr acc = std::move(keep);
+                for (int j = n - 1; j >= 0; --j) {
+                    ExprPtr sel = Expr::makeBin(
+                        BinOp::And, Expr::makeExtract(kv, j, 1),
+                        Expr::makeBin(BinOp::Eq, rank[j],
+                                      imm(static_cast<int64_t>(i))));
+                    acc = Expr::makeSelect(
+                        std::move(sel), simdLane(vs, j, eb),
+                        std::move(acc));
+                }
+                val = std::move(acc);
+            }
+            laneVec.push_back(maskTo(std::move(val), eb));
+        }
+        writeEvex(d, simdJoin(std::move(laneVec)), vl);
+        return true;
+    }
+
+    // EVEX gathers: VPGATHERDD/DQ/QD/QQ and VGATHERDPS/DPD/QPS/QPD.
+    // vis = [dst, VSIB mem] after the writemask operand was stripped.
+    // Same lane model as the VEX liftGather — per lane
+    //   Select(kbit_i, Load(base + sext(idx_i)*scale + disp), keep_i)
+    // — but the mask is a k register (element-granular bit i, not the
+    // VEX vector-mask MSB) and there is NO mask writeback. keep_i is
+    // the old destination element (merge) or zero ({z}); EVEX gathers
+    // architecturally only encode the merging form. As with the VEX
+    // gathers, masked-off lanes still carry a (dead under the Select)
+    // Load node — the IR cannot express predicated loads.
+    //
+    // Scatter (VPSCATTER*/VSCATTER*) is intentionally absent: each
+    // lane is a conditional store and Stmt::Store is unconditional —
+    // there is no per-lane store masking in the IR.
+    bool liftEvexGather(uint32_t maskId, bool maskZero,
+                        bool hasBcast) {
+        const ZydisMnemonic m = insn.mnemonic;
+        // Index element width: Q* gathers carry qword indices,
+        // everything else dword indices (same rule as liftGather).
+        const bool idx64 =
+            (m == ZYDIS_MNEMONIC_VPGATHERQD ||
+             m == ZYDIS_MNEMONIC_VPGATHERQQ ||
+             m == ZYDIS_MNEMONIC_VGATHERQPS ||
+             m == ZYDIS_MNEMONIC_VGATHERQPD);
+        const int idxBits = idx64 ? 64 : 32;
+        if (hasBcast || maskId == 0 || vis.size() != 2) return false;
+        const ZydisDecodedOperand& d = *vis[0];
+        const ZydisDecodedOperand& mem = *vis[1];
+        if (mem.type != ZYDIS_OPERAND_TYPE_MEMORY ||
+            mem.mem.type != ZYDIS_MEMOP_TYPE_VSIB) {
+            return false;
+        }
+        const int dataBits = operandWidthBits(mem);
+        if (dataBits != 32 && dataBits != 64) return false;
+        const uint32_t elemBytes = static_cast<uint32_t>(dataBits / 8);
+        int cont = 0;
+        const int lane = evexRegLane(d, cont);
+        if (lane < 0) return false;
+        const int vl = operandWidthBits(d);
+        if (vl != cont || vl % dataBits != 0) return false;
+        const int lanes = vl / dataBits;
+
+        // VSIB index vector (register only — never memory).
+        ExprPtr idxV = readEvexVectorReg(mem.mem.index);
+        if (!idxV) return false;
+        int idxCont = 0;
+        {
+            // Container width of the index register.
+            const ZydisRegister r = mem.mem.index;
+            if (r >= ZYDIS_REGISTER_ZMM0 && r <= ZYDIS_REGISTER_ZMM31)
+                idxCont = 512;
+            else if (r >= ZYDIS_REGISTER_YMM0 &&
+                     r <= ZYDIS_REGISTER_YMM31)
+                idxCont = 256;
+            else
+                idxCont = kSimdBits;
+        }
+        // Every lane needs one index element; forms whose index vector
+        // is too narrow for the lane count (e.g. the xmm forms of the
+        // Q-index gathers, where qword indices would not fit) stay
+        // opaque.
+        if (lanes * idxBits > idxCont) return false;
+
+        ExprPtr dstOld = readVecReg(lane, cont);
+        const ExprPtr kv = regE(maskId);
+
+        ExprPtr baseAddr;
+        bool haveBase = false;
+        const ZydisRegister base = mem.mem.base;
+        if (base == ZYDIS_REGISTER_RIP || base == ZYDIS_REGISTER_EIP) {
+            baseAddr = imm(static_cast<int64_t>(pc + insn.length));
+            haveBase = true;
+        } else if (base != ZYDIS_REGISTER_NONE) {
+            const uint32_t id = gprId(base);
+            if (id == 0) return false;
+            baseAddr = regE(id);
+            haveBase = true;
+        }
+        const int64_t disp = mem.mem.disp.has_displacement
+                                 ? mem.mem.disp.value
+                                 : 0;
+        const uint32_t scale = mem.mem.scale == 0 ? 1 : mem.mem.scale;
+
+        std::vector<ExprPtr> laneVec;
+        laneVec.reserve(static_cast<size_t>(lanes));
+        for (int i = 0; i < lanes; ++i) {
+            ExprPtr idxLane =
+                Expr::makeExtract(idxV, i * idxBits, idxBits);
+            if (idxBits == 32)
+                idxLane = Expr::makeSignExt(std::move(idxLane), 64);
+            if (scale != 1)
+                idxLane = Expr::makeBin(BinOp::Mul, imm(scale),
+                                        std::move(idxLane));
+            ExprPtr a = haveBase
+                            ? Expr::makeBin(BinOp::Add, baseAddr,
+                                            std::move(idxLane))
+                            : std::move(idxLane);
+            if (disp != 0 || !haveBase) {
+                a = Expr::makeBin(BinOp::Add, std::move(a), imm(disp));
+            }
+            ExprPtr load =
+                Expr::makeLoad(std::move(a), elemBytes, false);
+            ExprPtr mbit = Expr::makeExtract(kv, i, 1);
+            ExprPtr keep = maskZero
+                               ? simdZero(dataBits)
+                               : simdLane(dstOld, i, dataBits);
+            laneVec.push_back(Expr::makeSelect(
+                std::move(mbit), std::move(load), std::move(keep)));
+        }
+        writeEvex(d, simdJoin(std::move(laneVec)), vl);
+        return true;
+    }
+
     // EVEX entry point: validates the encoding features the subset
     // cannot express, strips nothing (already done by the caller) and
     // dispatches on the mnemonic whitelist.
     bool liftEvex() {
         const ZydisMnemonic m = insn.mnemonic;
-        // Embedded rounding / SAE are not modeled.
-        if (insn.avx.has_sae ||
-            insn.avx.rounding.mode != ZYDIS_ROUNDING_MODE_INVALID)
+        // Embedded rounding: {sae} alone and {rn-sae} need no modeling —
+        // the IR's FP ops already use the architectural default
+        // (round-to-nearest-even) and there is no FP exception state to
+        // suppress. Explicit non-default rounding ({rd-sae}, {ru-sae},
+        // {rz-sae}) stays opaque: BinOp/UnOp carry no rounding-mode
+        // operand.
+        if (insn.avx.rounding.mode != ZYDIS_ROUNDING_MODE_INVALID &&
+            insn.avx.rounding.mode != ZYDIS_ROUNDING_MODE_RN)
             return false;
         uint32_t maskId = 0;
         bool maskZero = false;
@@ -7668,6 +7941,25 @@ struct Lifter {
             case ZYDIS_MNEMONIC_VPSRAVD:
             case ZYDIS_MNEMONIC_VPSRAVQ:
                 return liftEvexShiftVar(maskId, maskZero, hasBcast);
+            case ZYDIS_MNEMONIC_VPCOMPRESSD:
+            case ZYDIS_MNEMONIC_VPCOMPRESSQ:
+            case ZYDIS_MNEMONIC_VPEXPANDD:
+            case ZYDIS_MNEMONIC_VPEXPANDQ:
+                return liftEvexCompressExpand(m, maskId, maskZero,
+                                              hasBcast);
+            case ZYDIS_MNEMONIC_VPGATHERDD:
+            case ZYDIS_MNEMONIC_VPGATHERDQ:
+            case ZYDIS_MNEMONIC_VPGATHERQD:
+            case ZYDIS_MNEMONIC_VPGATHERQQ:
+            case ZYDIS_MNEMONIC_VGATHERDPS:
+            case ZYDIS_MNEMONIC_VGATHERDPD:
+            case ZYDIS_MNEMONIC_VGATHERQPS:
+            case ZYDIS_MNEMONIC_VGATHERQPD:
+                return liftEvexGather(maskId, maskZero, hasBcast);
+            // VPSCATTER*/VSCATTER* and the masked-store forms of
+            // vmovdqu*/vmovdqa* fall through to the opaque marker —
+            // per-lane conditional stores are not expressible (see
+            // liftEvexMove / liftEvexGather comments).
             default:
                 if (isKLogicMnemonic(m)) return liftKLogic(m);
                 return liftEvexAlu(maskId, maskZero, hasBcast);
@@ -8618,11 +8910,21 @@ struct Lifter {
             case ZYDIS_MNEMONIC_VZEROALL: {
                 // vzeroupper clears bits [255:128] of every ymm (the
                 // xmm low halves survive); vzeroall clears the full
-                // 256 bits — i.e. xmmN and hiN for all N.
+                // 256 bits — i.e. xmmN and hiN for all N. EVEX can
+                // reach lanes 16..31 (whose low chunks live in the
+                // kXmmExtBase pseudo range), so both loops cover all
+                // 32 architectural lanes.
                 const bool all = (m == ZYDIS_MNEMONIC_VZEROALL);
-                for (int i = 0; i < 16; ++i) {
-                    if (all)
-                        assign(0x4000u + static_cast<uint32_t>(i), imm(0));
+                for (int i = 0; i < kYmmHiCount; ++i) {
+                    if (all) {
+                        if (i < 16)
+                            assign(0x4000u + static_cast<uint32_t>(i),
+                                   imm(0));
+                        else
+                            assign(kXmmExtBase +
+                                       static_cast<uint32_t>(i - 16),
+                                   imm(0));
+                    }
                     assign(kYmmHiBase + i, imm(0));
                 }
                 ok = true;
