@@ -1,6 +1,7 @@
 #include "MainWindow.hpp"
 
 #include "DecompileView.hpp"
+#include "CompareView.hpp"
 #include "CfgView.hpp"
 #include "FunctionListDock.hpp"
 #include "HexView.hpp"
@@ -111,6 +112,16 @@ void MainWindow::buildUi() {
     addDockWidget(Qt::RightDockWidgetArea, cfgDock);
     tabifyDockWidget(xrefsDock_, cfgDock);
 
+    // Compare dock (right, tabbed with xrefs/CFG): side-by-side or
+    // unified line diff of two decompilations.
+    compareView_ = new CompareView(this);
+    compareView_->setController(controller_);
+    compareDock_ = new QDockWidget(QStringLiteral("Compare"), this);
+    compareDock_->setObjectName(QStringLiteral("CompareDock"));
+    compareDock_->setWidget(compareView_);
+    addDockWidget(Qt::RightDockWidgetArea, compareDock_);
+    tabifyDockWidget(cfgDock, compareDock_);
+
     // Menu bar.
     QMenu* fileMenu = menuBar()->addMenu(QStringLiteral("&File"));
     QAction* openAct = fileMenu->addAction(QStringLiteral("&Open…"));
@@ -137,6 +148,12 @@ void MainWindow::buildUi() {
         viewMenu->addAction(QStringLiteral("Export &CFG…"));
     connect(exportCfgAct, &QAction::triggered, this,
             &MainWindow::onExportCfg);
+    QAction* compareAct =
+        viewMenu->addAction(QStringLiteral("&Compare Function…"));
+    // Ctrl+Shift+C: plain Ctrl+C stays copy-to-clipboard in the editors.
+    compareAct->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_C));
+    connect(compareAct, &QAction::triggered, this,
+            &MainWindow::onCompareFunction);
 
     statusBar()->showMessage(QStringLiteral("No image loaded — File → Open"));
 }
@@ -161,6 +178,7 @@ void MainWindow::onOpenImage() {
 void MainWindow::onImageLoaded(const QString& path) {
     hexView_->clearView();
     cfgView_->clearGraph();
+    compareView_->clearComparison();
     populateFunctionList();
     lastXrefAddr_ = 0;
     xrefsDock_->setNote(QStringLiteral("auto-analysis running…"));
@@ -363,6 +381,73 @@ bool MainWindow::renameFunctionAt(dc::Addr addr, const QString& name) {
         QStringLiteral("Renamed function at 0x%1 -> %2")
             .arg(addr, 0, 16)
             .arg(name.trimmed()),
+        5000);
+    return true;
+}
+
+void MainWindow::onCompareFunction() {
+    if (!controller_->hasImage() || activeAddr_ == 0) {
+        statusBar()->showMessage(
+            QStringLiteral("Compare needs an active function"), 5000);
+        return;
+    }
+    bool ok = false;
+    const QString text = QInputDialog::getText(
+        this, QStringLiteral("Compare Function"),
+        QStringLiteral("Compare function at 0x%1 with "
+                       "(address 0x… or function name):")
+            .arg(activeAddr_, 0, 16),
+        QLineEdit::Normal, QString(), &ok);
+    if (!ok) return;
+    const dc::Addr other = resolveFunctionRef(text);
+    if (other == 0) {
+        statusBar()->showMessage(
+            QStringLiteral("Cannot resolve '%1' to a function")
+                .arg(text.trimmed()),
+            8000);
+        return;
+    }
+    compareFunctions(activeAddr_, other);
+}
+
+dc::Addr MainWindow::resolveFunctionRef(const QString& text) const {
+    const QString t = text.trimmed();
+    if (t.isEmpty() || !controller_->hasImage()) return 0;
+
+    // Hex address first (0x… prefix or bare hex digits).
+    QString digits = t;
+    if (digits.startsWith(QLatin1String("0x")) ||
+        digits.startsWith(QLatin1String("0X")))
+        digits = digits.mid(2);
+    bool ok = false;
+    const qulonglong v = digits.toULongLong(&ok, 16);
+    if (ok && v != 0) return v;
+
+    // Exact function-name match, then unique substring match.
+    const auto funcs = controller_->functions();
+    for (const auto& f : funcs) {
+        if (f.name == t) return f.addr;
+    }
+    dc::Addr found = 0;
+    int hits = 0;
+    for (const auto& f : funcs) {
+        if (f.name.contains(t, Qt::CaseInsensitive)) {
+            found = f.addr;
+            ++hits;
+        }
+    }
+    return hits == 1 ? found : 0;
+}
+
+bool MainWindow::compareFunctions(dc::Addr a, dc::Addr b) {
+    if (!controller_->hasImage() || a == 0 || b == 0) return false;
+    compareView_->compare(a, b);
+    compareDock_->raise();
+    compareDock_->show();
+    statusBar()->showMessage(
+        QStringLiteral("Comparing 0x%1 vs 0x%2…")
+            .arg(a, 0, 16)
+            .arg(b, 0, 16),
         5000);
     return true;
 }

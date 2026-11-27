@@ -1013,6 +1013,36 @@ quint64 WorkspaceController::requestDisasmFunction(dc::Addr addr) {
     return id;
 }
 
+quint64 WorkspaceController::requestCompare(dc::Addr a, dc::Addr b) {
+    if (!view_) return 0;
+    const quint64 id = ++nextQueryId_;
+    const quint64 gen = queryGen_;
+    lastCompareReq_ = id;
+    queryPool_.start(new QueryJob(
+        [this, a, b, id, gen]() {
+            std::optional<dc::EmitDocument> docA, docB;
+            QString errA, errB;
+            {
+                QReadLocker locker(&queryLock_);
+                // Sequential on purpose: one worker holds the read
+                // lock for both decompiles, so a compare never needs
+                // two pool slots and stays ordered.
+                docA = decompileFunction(a, &errA);
+                docB = decompileFunction(b, &errB);
+            }
+            QMetaObject::invokeMethod(
+                this,
+                [this, a, b, id, gen, docA = std::move(docA),
+                 docB = std::move(docB), errA = std::move(errA),
+                 errB = std::move(errB)]() mutable {
+                    if (gen != queryGen_ || id != lastCompareReq_) return;
+                    emit compareFinished(a, b, docA, docB, errA, errB);
+                },
+                Qt::QueuedConnection);
+        }));
+    return id;
+}
+
 quint64 WorkspaceController::requestBytes(dc::Addr addr,
                                           quint64 length) {
     if (!view_ || length == 0) return 0;

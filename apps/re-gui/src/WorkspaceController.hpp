@@ -205,6 +205,12 @@ public:
     quint64 requestDisasmFunction(dc::Addr addr);
     quint64 requestBytes(dc::Addr addr, quint64 length);
 
+    // Paired decompile for the Compare view: runs decompileFunction()
+    // for both `a` and `b` on ONE worker (sequentially — keeps the
+    // queryLock_ read hold to a single job and bounds pool pressure).
+    // Supersede-on-new-request semantics like the other tagged kinds.
+    quint64 requestCompare(dc::Addr a, dc::Addr b);
+
     // ---- renames (session-scoped edits) ----
     // Renames the function containing `addr` (interior addresses are
     // resolved to the function entry). For ELF32 images backed by
@@ -262,6 +268,13 @@ signals:
                         const QVector<DisasmLine>& lines);
     void bytesFinished(quint64 requestId, dc::Addr addr,
                        const QByteArray& bytes);
+    // compareFinished carries both sides independently: either doc may
+    // be empty (with its own error text) when that side failed to
+    // decompile while the other succeeded.
+    void compareFinished(dc::Addr a, dc::Addr b,
+                         const std::optional<dc::EmitDocument>& docA,
+                         const std::optional<dc::EmitDocument>& docB,
+                         const QString& errorA, const QString& errorB);
     // Emitted after a successful renameFunction(), on the GUI thread.
     // `addr` is the resolved function entry.
     void functionRenamed(dc::Addr addr, const QString& name);
@@ -338,4 +351,5 @@ private:
     quint64 lastXrefsReq_ = 0;
     quint64 lastCfgReq_ = 0;
     quint64 lastDisasmReq_ = 0;
+    quint64 lastCompareReq_ = 0;
 };

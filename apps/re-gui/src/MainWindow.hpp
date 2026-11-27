@@ -15,12 +15,14 @@
 
 #include <optional>
 class DecompileView;
+class CompareView;
 class LinearDisasmView;
 class HexView;
 class CfgView;
 class FunctionListDock;
 class StringsDock;
 class XrefsDock;
+class QDockWidget;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -42,6 +44,13 @@ public:
     // menu; --selftest-gui drives it directly (no QInputDialog).
     // Returns false with a status-bar message on failure.
     bool renameFunctionAt(dc::Addr addr, const QString& name);
+
+    // Prompt-less compare: queues a paired decompile of `a` vs `b`
+    // into the Compare dock (side-by-side / unified line diff). The
+    // code path behind View → Compare Function…; --selftest-gui
+    // drives it directly (no QInputDialog). Returns false when no
+    // image is loaded or either address is 0.
+    bool compareFunctions(dc::Addr a, dc::Addr b);
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -67,6 +76,7 @@ private slots:
     void onXrefsFinished(dc::Addr addr,
                          const QList<WorkspaceController::XrefRow>& rows);
     void onExportCfg();
+    void onCompareFunction();
     void onRenameFunction();
     void onRenameFunctionAt(dc::Addr addr);
 
@@ -74,9 +84,15 @@ private:
     void buildUi();
     void populateFunctionList();
     void refreshXrefs(dc::Addr addr);
+    // Resolves user input for Compare Function…: hex address (0x… or
+    // plain hex) wins, then exact function-name match, then a unique
+    // substring match. Returns 0 when nothing resolves.
+    dc::Addr resolveFunctionRef(const QString& text) const;
 
     WorkspaceController* controller_;
     DecompileView* decompileView_;
+    CompareView* compareView_;
+    QDockWidget* compareDock_ = nullptr;
     LinearDisasmView* disasmView_;
     HexView* hexView_;
     CfgView* cfgView_;

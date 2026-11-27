@@ -53,3 +53,7 @@ target_sources(re-gui PRIVATE src/XrefsDock.cpp)
 # Hex dump + CFG graph views (WorkspaceController gained readBytes /
 # sectionEnd / cfgForFunction accessors for them).
 target_sources(re-gui PRIVATE src/HexView.cpp src/CfgView.cpp)
+
+# Compare dock: paired decompile + line diff (WorkspaceController gained
+# requestCompare/compareFinished for it).
+target_sources(re-gui PRIVATE src/CompareView.cpp)

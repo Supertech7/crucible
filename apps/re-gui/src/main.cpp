@@ -2,11 +2,13 @@
 #include "WorkspaceController.hpp"
 
 #include "CfgView.hpp"
+#include "CompareView.hpp"
 #include "FunctionListDock.hpp"
 #include "LinearDisasmView.hpp"
 #include "StringsDock.hpp"
 
 #include <QApplication>
+#include <QComboBox>
 #include <QCoreApplication>
 #include <QDir>
 #include <QEventLoop>
@@ -423,6 +425,116 @@ int selfTest(int argc, char** argv, const QString& path,
             ++failures;
     }
 
+    // ---- compare (paired decompile + line diff) ----
+    // Pure-helper checks first: diffRows alignment invariants and
+    // unifiedDiff context folding, independent of the loaded image.
+    {
+        const auto sameRows = CompareView::diffRows(
+            QStringLiteral("a\nb\nc"), QStringLiteral("a\nb\nc"));
+        const auto chgRows = CompareView::diffRows(
+            QStringLiteral("a\nb\nc\nd"), QStringLiteral("a\nx\nc"));
+        int sameDiff = 0, chgDiff = 0;
+        for (const auto& r : sameRows)
+            if (r.kind != CompareView::DiffRow::Same) ++sameDiff;
+        for (const auto& r : chgRows)
+            if (r.kind != CompareView::DiffRow::Same) ++chgDiff;
+        const QString ud = CompareView::unifiedDiff(
+            QStringLiteral("a\nb\nc\nd"), QStringLiteral("a\nx\nc"));
+        // Expect: Same(a), Changed(b->x), Same(c), OnlyA(d).
+        const bool helperOk =
+            sameRows.size() == 3 && sameDiff == 0 && chgRows.size() == 4 &&
+            chgDiff == 2 &&
+            chgRows[1].kind == CompareView::DiffRow::Changed &&
+            chgRows[1].left == QLatin1String("b") &&
+            chgRows[1].right == QLatin1String("x") &&
+            chgRows[3].kind == CompareView::DiffRow::OnlyA &&
+            ud.contains(QLatin1String("- b")) &&
+            ud.contains(QLatin1String("+ x")) &&
+            ud.contains(QLatin1String("- d"));
+        std::printf("selftest: diff helpers same=%d chg-rows=%lld "
+                    "chg-diff=%d unified-ok=%d\n",
+                    sameDiff == 0 ? 1 : 0,
+                    static_cast<long long>(chgRows.size()), chgDiff,
+                    helperOk ? 1 : 0);
+        if (!helperOk) ++failures;
+    }
+
+    // Image-backed compare: requestCompare(target, other) must deliver
+    // both EmitDocuments; the aligned rows must reconstruct each side's
+    // text exactly (invariant holds regardless of how similar the two
+    // functions' output is).
+    if (target != 0) {
+        dc::Addr other = 0;
+        for (const auto& f : funcs) {
+            if (f.addr != target) {
+                other = f.addr;
+                break;
+            }
+        }
+        const dc::Addr cmpB = other != 0 ? other : target;
+        bool gotCmp = false;
+        std::optional<dc::EmitDocument> cdocA, cdocB;
+        QString cerrA, cerrB;
+        QObject::connect(
+            &controller, &WorkspaceController::compareFinished,
+            &controller,
+            [&](dc::Addr a, dc::Addr b,
+                const std::optional<dc::EmitDocument>& dA,
+                const std::optional<dc::EmitDocument>& dB,
+                const QString& eA, const QString& eB) {
+                if (a == target && b == cmpB) {
+                    cdocA = dA;
+                    cdocB = dB;
+                    cerrA = eA;
+                    cerrB = eB;
+                    gotCmp = true;
+                }
+            });
+        controller.requestCompare(target, cmpB);
+        if (!waitFor([&] { return gotCmp; }, 180000)) {
+            std::fprintf(stderr, "selftest: compare timeout\n");
+            ++failures;
+        } else if (!cdocA || !cdocB) {
+            std::fprintf(stderr,
+                         "selftest: compare decompile failed: %s / %s\n",
+                         cerrA.toUtf8().constData(),
+                         cerrB.toUtf8().constData());
+            ++failures;
+        } else {
+            const QString ta =
+                QString::fromUtf8(cdocA->text.c_str());
+            const QString tb =
+                QString::fromUtf8(cdocB->text.c_str());
+            const auto rows = CompareView::diffRows(ta, tb);
+            QStringList ra, rb;
+            int diff = 0;
+            for (const auto& r : rows) {
+                if (r.kind != CompareView::DiffRow::Same) ++diff;
+                if (r.kind != CompareView::DiffRow::OnlyB)
+                    ra.append(r.left);
+                if (r.kind != CompareView::DiffRow::OnlyA)
+                    rb.append(r.right);
+            }
+            const bool reconOk =
+                ra.join(QLatin1Char('\n')) == ta &&
+                rb.join(QLatin1Char('\n')) == tb;
+            std::printf("selftest: compare 0x%llx vs 0x%llx -> %lld "
+                        "rows, %d differing, reconstruct-ok=%d\n",
+                        static_cast<unsigned long long>(target),
+                        static_cast<unsigned long long>(cmpB),
+                        static_cast<long long>(rows.size()), diff,
+                        reconOk ? 1 : 0);
+            if (!reconOk || rows.isEmpty()) ++failures;
+            if (cmpB == target && diff != 0) {
+                std::fprintf(stderr,
+                             "selftest: identical compare has %d "
+                             "differing rows\n",
+                             diff);
+                ++failures;
+            }
+        }
+    }
+
     // Synthetic crossing fixture — independent of the loaded image.
     // Columns [A] [B C] [D E] with edges A->B, A->C, B->E, C->D:
     // address order puts D above E (1 crossing); the median sweep must
@@ -635,6 +747,65 @@ int selfTestGui(int argc, char** argv, const QString& path) {
                     rejected ? 1 : 0, applied ? 1 : 0, invOk ? 1 : 0,
                     dockOk ? 1 : 0);
         if (!rejected || !applied || !invOk || !dockOk) ++failures;
+    }
+
+    // ---- compare dock ----
+    // Drives MainWindow::compareFunctions (the same path as View →
+    // Compare Function…): two distinct functions must produce a
+    // populated side-by-side diff; comparing a function with itself
+    // must yield zero differing rows. compareSerial() distinguishes
+    // fresh deliveries from the previous comparison's rows.
+    auto* cmpView = window.findChild<CompareView*>();
+    if (!cmpView) {
+        std::fprintf(stderr, "selftest-gui: compare view not found\n");
+        ++failures;
+    } else if (funcs.size() < 2) {
+        std::printf("selftest-gui: <2 functions, skipping compare\n");
+    } else {
+        const dc::Addr ca = funcs[0].addr;
+        const dc::Addr cb = funcs[1].addr;
+        const quint64 s0 = cmpView->compareSerial();
+        const bool issued = window.compareFunctions(ca, cb);
+        const bool ok = waitFor(
+            [&] {
+                return cmpView->compareSerial() != s0 &&
+                       cmpView->rowCount() > 0;
+            },
+            180000);
+        const bool shapeOk =
+            cmpView->leftLines().size() == cmpView->rowCount() &&
+            cmpView->rightLines().size() == cmpView->rowCount() &&
+            cmpView->addrA() == ca && cmpView->addrB() == cb &&
+            !cmpView->titleA().isEmpty() && !cmpView->titleB().isEmpty();
+        std::printf("selftest-gui: compare 0x%llx vs 0x%llx -> rows=%d "
+                    "differing=%d titles-ok=%d (%s)\n",
+                    static_cast<unsigned long long>(ca),
+                    static_cast<unsigned long long>(cb),
+                    cmpView->rowCount(), cmpView->differingRowCount(),
+                    shapeOk ? 1 : 0, ok ? "ok" : "TIMEOUT");
+        if (!issued || !ok || !shapeOk) ++failures;
+
+        // Identical pair: every row must be Same.
+        const quint64 s1 = cmpView->compareSerial();
+        window.compareFunctions(ca, ca);
+        const bool okSame = waitFor(
+            [&] {
+                return cmpView->compareSerial() != s1 &&
+                       cmpView->rowCount() > 0;
+            },
+            180000);
+        const bool sameOk = okSame && cmpView->differingRowCount() == 0;
+        std::printf("selftest-gui: compare self -> rows=%d differing=%d "
+                    "(%s)\n",
+                    cmpView->rowCount(), cmpView->differingRowCount(),
+                    sameOk ? "ok" : "FAIL");
+        if (!sameOk) ++failures;
+
+        // Unified mode renders the same rows folded with context —
+        // switching the combo must not change the diff bookkeeping.
+        cmpView->findChild<QComboBox*>()->setCurrentIndex(1);
+        if (cmpView->rowCount() != cmpView->leftLines().size())
+            ++failures;
     }
 
     std::printf("selftest-gui: %s (%d failures)\n",
