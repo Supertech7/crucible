@@ -1,0 +1,270 @@
+// AArch64 execution-engine tests (Arm64Emu, lifted-IR interpreter).
+// Programs are assembled in-place with the dc_arm assembler
+// (dc/arm64_asm.hpp) and executed against mapped code/data/stack
+// regions. Self-contained CHECK harness like the other backend tests.
+
+#include "dc/arm64_asm.hpp"
+#include "dc/arm64_interp.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+
+int failures = 0;
+
+#define CHECK(condition)                                                          \
+    do {                                                                          \
+        if (!(condition)) {                                                       \
+            std::fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__,           \
+                         __LINE__, #condition);                                   \
+            ++failures;                                                           \
+        }                                                                         \
+    } while (false)
+
+using dc::Addr;
+using dc::Arm64Emu;
+
+constexpr Addr kCode = 0x10000;
+constexpr Addr kData = 0x10800;
+constexpr Addr kStack = 0x30000;
+constexpr size_t kStackSize = 0x1000;
+
+// Assembles `text` at `pc`; CHECKs success and returns the bytes.
+std::vector<uint8_t> assembleOrDie(const char* text, Addr pc) {
+    auto r = dc::arm64::assembleBlockArm64(text, pc);
+    if (!r) {
+        std::fprintf(stderr, "assemble failed: %s\n", r.error.c_str());
+        ++failures;
+        return {};
+    }
+    return r.value;
+}
+
+Arm64Emu makeMachine(const std::vector<uint8_t>& code, Addr codeAddr) {
+    Arm64Emu emu;
+    CHECK(emu.map(codeAddr, code.data(), code.size()));
+    CHECK(emu.mapZero(kData, 0x100));
+    CHECK(emu.mapStack(kStack, kStackSize));
+    return emu;
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: integer ALU + flag-setting cmp + b.cond + adr + str/ldr + bl/ret
+// call + ret-to-halt. Exercises the full step() path.
+// ---------------------------------------------------------------------------
+void testAluBranchCall() {
+    // Layout (each insn 4 bytes; branch operands are #byte-offsets):
+    //  0x10000 movz x0, #0x1234
+    //  0x10004 movk x0, #0x5678, lsl #16     x0 = 0x56781234
+    //  0x10008 add  x1, x0, #5              x1 = 0x56781239
+    //  0x1000c sub  x2, x1, x0              x2 = 5
+    //  0x10010 cmp  x2, #5                  Z=1
+    //  0x10014 b.eq #8                       -> 0x1001c (skip next)
+    //  0x10018 mov  x3, #9                   (skipped)
+    //  0x1001c mov  x4, #0x55
+    //  0x10020 adr  x5, 0x10800
+    //  0x10024 str  x0, [x5]
+    //  0x10028 ldr  x6, [x5]
+    //  0x1002c str  w2, [x5, #8]
+    //  0x10030 bl   #0x10                    -> 0x10040, x30 = 0x10034
+    //  0x10034 add  x8, x0, #1               (x0 = callee result)
+    //  0x10038 movz x30, #0x7fff, lsl #16    x30 = halt sentinel
+    //  0x1003c ret                           -> halt
+    //  0x10040 add  x0, x0, #7               callee
+    //  0x10044 ret                           -> 0x10034
+    const char* text =
+        "movz x0, #0x1234;"
+        "movk x0, #0x5678, lsl #16;"
+        "add x1, x0, #5;"
+        "sub x2, x1, x0;"
+        "cmp x2, #5;"
+        "b.eq #8;"
+        "mov x3, #9;"
+        "mov x4, #0x55;"
+        "adr x5, 0x10800;"
+        "str x0, [x5];"
+        "ldr x6, [x5];"
+        "str w2, [x5, #8];"
+        "bl #0x10;"
+        "add x8, x0, #1;"
+        "movz x30, #0x7fff, lsl #16;"
+        "ret;"
+        "add x0, x0, #7;"
+        "ret";
+    const auto code = assembleOrDie(text, kCode);
+    CHECK(!code.empty());
+    if (code.empty()) return;
+
+    Arm64Emu emu = makeMachine(code, kCode);
+    const auto res = emu.run(kCode);
+    CHECK(res.ok);
+    CHECK(!res.faulted && !res.unsupported && !res.syscall);
+    if (!res.ok) {
+        std::fprintf(stderr, "run failed: pc=%llx steps=%llu err=%s\n",
+                     (unsigned long long)res.pc,
+                     (unsigned long long)res.steps,
+                     emu.lastError().c_str());
+        return;
+    }
+    // Executed insns: idx 0-5, 7-12 (skip idx6), 16,17, 13,14,15 = 17.
+    CHECK(res.steps == 17);
+    CHECK(emu.x(0) == 0x5678123bull);   // 0x56781234 + 7 (callee)
+    CHECK(emu.x(1) == 0x56781239ull);
+    CHECK(emu.x(2) == 5);
+    CHECK(emu.x(3) == 0);               // skipped mov never ran
+    CHECK(emu.x(4) == 0x55);
+    CHECK(emu.x(5) == kData);
+    CHECK(emu.x(6) == 0x56781234ull);   // ldr round-trip
+    CHECK(emu.x(8) == 0x5678123cull);   // x0+1 after call
+    CHECK(emu.flagZ() == 1);            // cmp x2,#5 -> equal
+    CHECK(emu.flagN() == 0);
+    // Data memory: [kData] = x0 pre-call value, [kData+8] = w2 = 5.
+    uint64_t v = 0;
+    CHECK(emu.read(kData, 8, v));
+    CHECK(v == 0x56781234ull);
+    CHECK(emu.read(kData + 8, 4, v));
+    CHECK(v == 5);
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: cbz/cbnz + movn + stack sp-relative str/ldr + ret halt.
+// ---------------------------------------------------------------------------
+void testBranchesStack() {
+    //  0x20000 movz x0, #0
+    //  0x20004 cbnz x0, #8      x0==0 -> fall through to 0x20008
+    //  0x20008 movz x1, #7
+    //  0x2000c cbz  x0, #8      taken -> 0x20014
+    //  0x20010 movz x2, #9      (skipped)
+    //  0x20014 movn x3, #0       x3 = ~0
+    //  0x20018 str  x3, [sp]
+    //  0x2001c ldr  x4, [sp]
+    //  0x20020 movz x30, #0x7fff, lsl #16
+    //  0x20024 ret
+    const char* text =
+        "movz x0, #0;"
+        "cbnz x0, #8;"
+        "movz x1, #7;"
+        "cbz x0, #8;"
+        "movz x2, #9;"
+        "movn x3, #0;"
+        "str x3, [sp];"
+        "ldr x4, [sp];"
+        "movz x30, #0x7fff, lsl #16;"
+        "ret";
+    const auto code = assembleOrDie(text, 0x20000);
+    CHECK(!code.empty());
+    if (code.empty()) return;
+
+    Arm64Emu emu = makeMachine(code, 0x20000);
+    const auto res = emu.run(0x20000);
+    CHECK(res.ok);
+    if (!res.ok) {
+        std::fprintf(stderr, "run2 failed: pc=%llx steps=%llu err=%s\n",
+                     (unsigned long long)res.pc,
+                     (unsigned long long)res.steps,
+                     emu.lastError().c_str());
+        return;
+    }
+    CHECK(res.steps == 9);   // 10 slots minus the skipped insn
+    CHECK(emu.x(0) == 0);
+    CHECK(emu.x(1) == 7);
+    CHECK(emu.x(2) == 0);    // skipped
+    CHECK(emu.x(3) == ~uint64_t{0});
+    CHECK(emu.x(4) == ~uint64_t{0});
+    // sp was primed to stackTop (base+size-16).
+    CHECK(emu.sp() == kStack + kStackSize - 16);
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: args in x0..x7 + W-form zero-extension + sign-extended load.
+// ---------------------------------------------------------------------------
+void testArgsAndWForms() {
+    //  0x21000 add  x9, x0, x1        ; args
+    //  0x21004 add  w10, w9, #1       ; W result zero-extends
+    //  0x21008 ldr  x11, [x5]? -- need a pointer; use adr
+    // Simpler: compute, store via sp, ldrsw-style sign check via ldrsb.
+    //  0x21000 add  x9, x0, x1
+    //  0x21004 add  w10, w9, #1
+    //  0x21008 str  w10, [sp]
+    //  0x2100c ldrsb x11, [sp]        ; sign-extend low byte
+    //  0x21010 movz x30, #0x7fff, lsl #16
+    //  0x21014 ret
+    const char* text =
+        "add x9, x0, x1;"
+        "add w10, w9, #1;"
+        "str w10, [sp];"
+        "ldrsb x11, [sp];"
+        "movz x30, #0x7fff, lsl #16;"
+        "ret";
+    const auto code = assembleOrDie(text, 0x21000);
+    CHECK(!code.empty());
+    if (code.empty()) return;
+
+    Arm64Emu emu = makeMachine(code, 0x21000);
+    // args: x0 = 100, x1 = 200 -> x9 = 300, w10 = 301 (0x12d).
+    // ldrsb of low byte 0x2d = 45 (positive).
+    const auto res = emu.run(0x21000, {100, 200});
+    CHECK(res.ok);
+    if (!res.ok) {
+        std::fprintf(stderr, "run3 failed: pc=%llx err=%s\n",
+                     (unsigned long long)res.pc, emu.lastError().c_str());
+        return;
+    }
+    CHECK(emu.x(9) == 300);
+    CHECK(emu.x(10) == 301);
+    CHECK(emu.x(11) == 45);
+    CHECK(res.x0 == 100);   // x0 preserved (args aren't clobbered)
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: fault / syscall / unsupported paths.
+// ---------------------------------------------------------------------------
+void testStopConditions() {
+    // svc -> -3 (syscall/exception), not a fault.
+    {
+        const auto code = assembleOrDie("svc #0", 0x22000);
+        CHECK(!code.empty());
+        Arm64Emu emu = makeMachine(code, 0x22000);
+        const auto res = emu.run(0x22000);
+        CHECK(res.syscall);
+        CHECK(!res.ok && !res.faulted && !res.unsupported);
+    }
+    // Fetch from unmapped memory -> fault.
+    {
+        const auto code = assembleOrDie("nop", 0x22000);
+        CHECK(!code.empty());
+        Arm64Emu emu = makeMachine(code, 0x22000);
+        emu.mapZero(0x23000, 0x100);
+        const auto res = emu.run(0x24000);   // unmapped pc
+        CHECK(res.faulted);
+        CHECK(!res.ok);
+    }
+    // Unsupported IR (mrs -> opaque assign path hits syscall first ->
+    // -3; an Opaque-free unsupported is a vector intrinsic — instead
+    // verify an undecodable word faults at decode).
+    {
+        Arm64Emu emu;
+        const uint32_t bad = 0xffffffffu;   // unallocated encoding
+        CHECK(emu.map(0x25000, &bad, 4));
+        const auto res = emu.run(0x25000);
+        CHECK(res.faulted);
+    }
+}
+
+}  // namespace
+
+int main() {
+    testAluBranchCall();
+    testBranchesStack();
+    testArgsAndWForms();
+    testStopConditions();
+    if (failures == 0) {
+        std::printf("arm64_interp_tests: all checks passed\n");
+        return 0;
+    }
+    std::printf("arm64_interp_tests: %d check(s) failed\n", failures);
+    return 1;
+}

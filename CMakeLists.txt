@@ -1968,3 +1968,26 @@ add_test(NAME dc_fuzz_smoke_corpus_deep
     COMMAND dc_fuzz --iterations 500 --seed 11 --max-len 65536
             --corpus-dir ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus)
 set_tests_properties(dc_fuzz_smoke_corpus_deep PROPERTIES TIMEOUT 120)
+
+# ===========================================================================
+# AArch64 execution engine (Arm64Emu): decode -> arm64::liftInsn ->
+# interpret. Lives in its own library because `dc` cannot depend on
+# dc_arm (dc_arm -> dc_arch -> dc). Links dc_arm transitively for
+# decodeInsn/liftInsn plus dc::fp helpers via dc.
+# ===========================================================================
+add_library(dc_arm_emu STATIC src/arm64_interp.cpp)
+target_include_directories(dc_arm_emu PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/dc_arm/include)
+target_link_libraries(dc_arm_emu PUBLIC dc_arm)
+
+add_executable(dc_arm_interp_tests tests/arm64_interp_tests.cpp)
+target_link_libraries(dc_arm_interp_tests PRIVATE dc_arm_emu)
+if(MINGW)
+    target_link_options(dc_arm_interp_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_arm_interp_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_arm_interp_tests>")
+endif()
+add_test(NAME dc_arm_interp_tests COMMAND dc_arm_interp_tests)
