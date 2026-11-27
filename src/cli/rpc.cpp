@@ -6,8 +6,31 @@
 //   <- {"id":N,"result": ...}   or   {"id":N,"error":{"message":"..."}}
 //
 // Methods: inventory, decompile, disasm, xrefs, callers, callees, emulate,
-// rename, setType (plus ping). Text methods return a JSON string; inventory
-// returns {"entry","functions":[...]}; rename/setType return {"ok":true,...}.
+// rename, setType (plus ping) and the read-only query surface:
+// search, objects, strings, fid, refs, path, dot, saveProject, and the
+// session-scoped loadProject. Text methods return a JSON string;
+// inventory returns {"entry","functions":[...]}; rename/setType return
+// {"ok":true,...}; loadProject/saveProject return {"ok":true,...}.
+//
+//   search     {elf, pattern, section?}   --search PAT [--search-in SEC]
+//   objects    {elf}                      --list-objects
+//   strings    {elf}                      --list-strings
+//   fid        {elf}                      --fid (per-function FNV-1a)
+//   refs       {elf, target, func?}        --refs TARGET
+//   path       {elf, from, to}            --path FROM TO
+//   dot        {elf}                      --dot (Graphviz call graph)
+//   loadProject{elf, path}                session --load FILE ("" clears)
+//   saveProject{elf, file, func?}         --func X|--all --save FILE
+//
+// Param extensions on existing methods:
+//   decompile  {elf, func?, all?, withCallees?, dumpIr?, dumpCfg?,
+//               noStructure?, depth?}   (func required unless all)
+//   disasm     {elf, func, all?}
+//   callers    {elf, func, transitive?, depth?}
+//   callees    {elf, func?, all?, transitive?, depth?}
+//   emulate    {elf, func, args?, trace?, replay?, rewind?, rewindTo?}
+//               (trace/replay are .retrace paths; rewind/rewindTo are
+//               post-replay inspections — same flags as the CLI)
 //
 // Transport rules: stdout carries ONLY protocol frames — every pipeline
 // diagnostic (the language hint, progress, warnings) is captured per call
@@ -68,6 +91,10 @@ struct ElfSession {
     // .reproj database for rename/setType persistence (params.dbFile or a
     // remembered earlier value).
     std::string dbFile;
+    // Session-scoped --load project file (loadProject method), replayed
+    // like --rename/--type on every subsequent call for this elf. Empty
+    // means no project overlay.
+    std::string loadPath;
 };
 
 // streambuf merging nothing — captures one stream's text. Same role as
@@ -163,6 +190,10 @@ std::vector<std::string> sessionArgs(const ElfSession& sess,
         args.push_back("--raw");
         args.push_back(buf);
     }
+    if (!sess.loadPath.empty()) {
+        args.push_back("--load");
+        args.push_back(sess.loadPath);
+    }
     for (const auto& [oldName, newName] : sess.renames) {
         args.push_back("--rename");
         args.push_back(oldName + "=" + newName);
@@ -192,6 +223,43 @@ CliOut invokeChecked(ElfSession& sess, std::optional<Addr> rawBase,
         throw RpcError(msg);
     }
     return res;
+}
+
+// Optional scalar param -> one CLI token (--depth N, --rewind N,
+// --rewind-to ADDR, emulate args already use rpcJsonScalar directly).
+// Absent -> "". Arrays/objects raise RpcError via rpcJsonScalar.
+std::string rpcOptScalar(const Json& params, const char* key) {
+    const Json* v = rpcParam(params, key);
+    if (!v) return "";
+    return rpcJsonScalar(*v);
+}
+
+// Appends "--flag VALUE" for an optional scalar param (skipped when the
+// param is absent or empty).
+void pushOptFlag(std::vector<std::string>& tail, const char* flag,
+                 const std::string& value) {
+    if (value.empty()) return;
+    tail.push_back(flag);
+    tail.push_back(value);
+}
+
+// Shared --func/--all selector tail for the decompile-family methods:
+// pushes "--all" when params.all, else "--func FUNC" when params.func is
+// non-empty. Returns true when a selector was emitted.
+bool pushSelector(std::vector<std::string>& tail, const Json& params,
+                  bool& all, std::string& func) {
+    func = rpcParamString(params, "func");
+    all = rpcParamBool(params, "all");
+    if (all) {
+        tail.push_back("--all");
+        return true;
+    }
+    if (!func.empty()) {
+        tail.push_back("--func");
+        tail.push_back(func);
+        return true;
+    }
+    return false;
 }
 
 // Ensures the session's pipeline context is current for the recorded
@@ -382,7 +450,9 @@ struct RpcServer {
         // names the real problem.
         static const std::unordered_set<std::string> kMethods = {
             "inventory", "decompile", "disasm", "xrefs", "callers",
-            "callees", "emulate", "rename", "setType"};
+            "callees", "emulate", "rename", "setType",
+            "search", "objects", "strings", "fid", "refs", "path",
+            "dot", "loadProject", "saveProject"};
         if (!kMethods.count(method)) {
             throw RpcError("unknown method '" + method + "'");
         }
@@ -403,22 +473,38 @@ struct RpcServer {
             return Json::stringV(trimSpaces(res.out));
         }
         if (method == "decompile") {
-            const std::string func = rpcParamString(params, "func");
-            if (func.empty()) throw RpcError("decompile requires params.func");
             std::vector<std::string> tail;
-            if (rpcParamBool(params, "withCallees")) tail.push_back("--with-callees");
-            tail.push_back("--func");
-            tail.push_back(func);
+            bool all = false;
+            std::string func;
+            const bool haveSelector = pushSelector(tail, params, all, func);
+            if (!haveSelector) {
+                throw RpcError(
+                    "decompile requires params.func (or params.all)");
+            }
+            if (rpcParamBool(params, "withCallees"))
+                tail.push_back("--with-callees");
+            if (rpcParamBool(params, "dumpIr")) tail.push_back("--dump-ir");
+            if (rpcParamBool(params, "dumpCfg")) tail.push_back("--dump-cfg");
+            if (rpcParamBool(params, "dumpDisasm"))
+                tail.push_back("--dump-disasm");
+            if (rpcParamBool(params, "noStructure"))
+                tail.push_back("--no-structure");
+            pushOptFlag(tail, "--depth", rpcOptScalar(params, "depth"));
             tail.push_back(elf);
             return Json::stringV(
                 invokeChecked(sess, rawBase, std::move(tail)).out);
         }
         if (method == "disasm") {
-            const std::string func = rpcParamString(params, "func");
-            if (func.empty()) throw RpcError("disasm requires params.func");
-            return Json::stringV(invokeChecked(
-                sess, rawBase,
-                {"--dump-disasm", "--func", func, elf}).out);
+            std::vector<std::string> tail{"--dump-disasm"};
+            bool all = false;
+            std::string func;
+            const bool haveSelector = pushSelector(tail, params, all, func);
+            if (!haveSelector) {
+                throw RpcError("disasm requires params.func (or params.all)");
+            }
+            tail.push_back(elf);
+            return Json::stringV(
+                invokeChecked(sess, rawBase, std::move(tail)).out);
         }
         if (method == "xrefs") {
             std::vector<std::string> tail{"--xrefs"};
@@ -434,21 +520,45 @@ struct RpcServer {
         if (method == "callers") {
             const std::string func = rpcParamString(params, "func");
             if (func.empty()) throw RpcError("callers requires params.func");
-            return Json::stringV(invokeChecked(
-                sess, rawBase,
-                {"--list-callers", "--func", func, elf}).out);
+            std::vector<std::string> tail{"--list-callers", "--func", func};
+            if (rpcParamBool(params, "transitive"))
+                tail.push_back("--transitive");
+            pushOptFlag(tail, "--depth", rpcOptScalar(params, "depth"));
+            tail.push_back(elf);
+            return Json::stringV(
+                invokeChecked(sess, rawBase, std::move(tail)).out);
         }
         if (method == "callees") {
-            const std::string func = rpcParamString(params, "func");
-            if (func.empty()) throw RpcError("callees requires params.func");
-            return Json::stringV(invokeChecked(
-                sess, rawBase,
-                {"--list-callees", "--func", func, elf}).out);
+            std::vector<std::string> tail{"--list-callees"};
+            bool all = false;
+            std::string func;
+            if (!pushSelector(tail, params, all, func)) {
+                throw RpcError(
+                    "callees requires params.func (or params.all)");
+            }
+            if (rpcParamBool(params, "transitive"))
+                tail.push_back("--transitive");
+            pushOptFlag(tail, "--depth", rpcOptScalar(params, "depth"));
+            tail.push_back(elf);
+            return Json::stringV(
+                invokeChecked(sess, rawBase, std::move(tail)).out);
         }
         if (method == "emulate") {
             const std::string func = rpcParamString(params, "func");
             if (func.empty()) throw RpcError("emulate requires params.func");
-            std::vector<std::string> tail{"--emulate", func};
+            // --trace/--replay/--rewind* are --emulate modifiers; they go
+            // BEFORE --emulate so the trailing emu args keep their
+            // "immediately after FUNC" position in argv.
+            std::vector<std::string> tail;
+            const std::string trace = rpcParamString(params, "trace");
+            const std::string replay = rpcParamString(params, "replay");
+            pushOptFlag(tail, "--trace", trace);
+            pushOptFlag(tail, "--replay", replay);
+            pushOptFlag(tail, "--rewind", rpcOptScalar(params, "rewind"));
+            pushOptFlag(tail, "--rewind-to",
+                        rpcOptScalar(params, "rewindTo"));
+            tail.push_back("--emulate");
+            tail.push_back(func);
             const Json* args = rpcParam(params, "args");
             if (args && args->type == Json::Type::Arr) {
                 for (const Json& a : args->arr) {
@@ -458,6 +568,116 @@ struct RpcServer {
             tail.push_back(elf);
             return Json::stringV(
                 invokeChecked(sess, rawBase, std::move(tail)).out);
+        }
+        // --search PATTERN [--search-in SECTION]: masked bytes / str: /
+        // imm: / mn: / re: specs (see --search in usage()).
+        if (method == "search") {
+            const std::string pattern = rpcParamString(params, "pattern");
+            if (pattern.empty())
+                throw RpcError("search requires params.pattern");
+            std::vector<std::string> tail{"--search", pattern};
+            const std::string section = rpcParamString(params, "section");
+            if (!section.empty()) {
+                tail.push_back("--search-in");
+                tail.push_back(section);
+            }
+            tail.push_back(elf);
+            return Json::stringV(
+                invokeChecked(sess, rawBase, std::move(tail)).out);
+        }
+        // Inventory companions: data symbols, string literals, FNV-1a
+        // function ids, incoming data refs, call path, DOT graph.
+        if (method == "objects") {
+            return Json::stringV(invokeChecked(
+                sess, rawBase, {"--list-objects", elf}).out);
+        }
+        if (method == "strings") {
+            return Json::stringV(invokeChecked(
+                sess, rawBase, {"--list-strings", elf}).out);
+        }
+        if (method == "fid") {
+            return Json::stringV(
+                invokeChecked(sess, rawBase, {"--fid", elf}).out);
+        }
+        if (method == "refs") {
+            const std::string target = rpcParamString(params, "target");
+            if (target.empty())
+                throw RpcError("refs requires params.target");
+            std::vector<std::string> tail{"--refs", target};
+            const std::string func = rpcParamString(params, "func");
+            if (!func.empty()) {
+                tail.push_back("--func");
+                tail.push_back(func);
+            }
+            tail.push_back(elf);
+            return Json::stringV(
+                invokeChecked(sess, rawBase, std::move(tail)).out);
+        }
+        if (method == "path") {
+            const std::string from = rpcParamString(params, "from");
+            const std::string to = rpcParamString(params, "to");
+            if (from.empty() || to.empty()) {
+                throw RpcError("path requires params.from and params.to");
+            }
+            return Json::stringV(invokeChecked(
+                sess, rawBase, {"--path", from, to, elf}).out);
+        }
+        if (method == "dot") {
+            return Json::stringV(
+                invokeChecked(sess, rawBase, {"--dot", elf}).out);
+        }
+        // loadProject {elf, path}: session-scoped --load FILE replayed on
+        // every later call for this elf (MCP load_project parity). An
+        // empty/missing path clears the overlay. Validated eagerly: the
+        // context is rebuilt now so a bad project file errors on THIS
+        // call instead of poisoning every later one.
+        if (method == "loadProject") {
+            const Json* pv = rpcParam(params, "path");
+            if (!pv || pv->type != Json::Type::Str) {
+                throw RpcError("loadProject requires params.path");
+            }
+            const std::string path = pv->str;
+            const std::string prev = sess.loadPath;
+            sess.loadPath = path;
+            if (!path.empty()) {
+                try {
+                    ensureContext(sess, elf, rawBase);
+                } catch (...) {
+                    sess.loadPath = prev;  // don't poison later calls
+                    throw;
+                }
+            }
+            Json r = Json::objectV();
+            r.set("ok", Json::booleanV(true));
+            r.set("session", Json::booleanV(true));
+            r.set("loaded", Json::booleanV(!path.empty()));
+            if (!path.empty()) r.set("file", Json::stringV(path));
+            return r;
+        }
+        // saveProject {elf, file, func?}: --save runs at the end of a
+        // decompile pass, so pick --func or fall back to --all (same rule
+        // as the MCP save_project tool).
+        if (method == "saveProject") {
+            const std::string file = rpcParamString(params, "file");
+            if (file.empty())
+                throw RpcError("saveProject requires params.file");
+            std::vector<std::string> tail;
+            bool all = false;
+            std::string func;
+            if (!pushSelector(tail, params, all, func)) {
+                tail.push_back("--all");  // --save needs a decompile pass
+            }
+            tail.push_back("--save");
+            tail.push_back(file);
+            tail.push_back(elf);
+            // Nonzero exit (unwritable path, decompile failure) throws.
+            invokeChecked(sess, rawBase, std::move(tail));
+            Json r = Json::objectV();
+            r.set("ok", Json::booleanV(true));
+            r.set("file", Json::stringV(file));
+            // --save is silent on success; report only the confirmation
+            // fields (the emitted pseudo-C stays out of the frame).
+            return r;
         }
         if (method == "rename" || method == "setType") {
             return editMethod(method == "rename", sess, elf, params);
