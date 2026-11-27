@@ -71,6 +71,16 @@ enum class UnOp {
     // CSR's current value (impure — CSRs are mutable state), CsrAddr marks
     // a CSR store target (used only as a Store address).
     CsrRead, CsrAddr,
+    // NEON half/bfloat16 <-> single conversions (appended; isFpUnOp covers
+    // them via the second range). Same first-letter = destination naming:
+    //   FCvtSH: fp16  -> fp32   (fcvt.s.h)
+    //   FCvtHS: fp32  -> fp16   (fcvt.h.s)
+    //   FCvtSB: bf16  -> fp32   (fcvt.s.b)
+    //   FCvtBS: fp32  -> bf16   (fcvt.b.s, BFCVTN)
+    //   FCvtTO: fp64  -> fp32, round-to-odd narrow (FCVTXN)
+    // Narrow results that are fp16/bf16 have no FImm width, so the
+    // constant folder only folds the ops whose result is fp32/fp64.
+    FCvtSH, FCvtHS, FCvtSB, FCvtBS, FCvtTO,
 };
 
 bool isFpUnOp(UnOp op);

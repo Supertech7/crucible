@@ -255,6 +255,83 @@ ExprPtr evalFpBin(BinOp op, const ExprPtr& lhs, const ExprPtr& rhs) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// fp16 / bf16 <-> fp32 and round-to-odd narrowing bit conversions. All take
+// and return raw IEEE bit patterns; conversions to fp32 are exact, narrows
+// use round-to-nearest-even (fcvt.h.s/fcvt.b.s) or round-to-odd (FCVTXN).
+// ---------------------------------------------------------------------------
+
+// IEEE binary16 -> binary32 bits (exact, including subnormals/NaN).
+uint32_t halfToFloatBits(uint32_t h) {
+    const uint32_t sign = (h & 0x8000u) << 16;
+    const uint32_t e = (h >> 10) & 0x1fu;
+    const uint32_t f = h & 0x3ffu;
+    if (e == 0) {
+        if (f == 0) return sign;                    // +-0
+        // Subnormal: value = f * 2^-24; normalize into a float.
+        const int p = 31 - std::countl_zero(f);     // msb index, 0..9
+        const uint32_t mant = (f - (1u << p)) << (23 - p);
+        return sign | (static_cast<uint32_t>(p + 103) << 23) | mant;
+    }
+    if (e == 31) {                                 // inf / nan
+        return sign | 0x7f800000u |
+               (f ? 0x00400000u | (f << 13) : 0u);
+    }
+    return sign | ((e + 112u) << 23) | (f << 13);
+}
+
+// bfloat16 -> binary32 bits (exact: the bf16 pattern is the fp32 top half).
+uint32_t bf16ToFloatBits(uint32_t b) { return b << 16; }
+
+// IEEE binary64 -> binary32 bits, roundTiesToOdd (FCVTXN): truncate toward
+// zero, then force the result significand odd when any bits were dropped.
+uint32_t doubleToFloatBitsRto(uint64_t u) {
+    const uint32_t sign = static_cast<uint32_t>((u >> 32) & 0x80000000ull);
+    const uint32_t expD = static_cast<uint32_t>((u >> 52) & 0x7ffu);
+    const uint64_t fracD = u & 0xfffffffffffffull;
+    if (expD == 0x7ffu) {                            // inf / nan
+        return sign | (fracD ? 0x7fc00000u : 0x7f800000u);
+    }
+    const int unb = expD ? static_cast<int>(expD) - 1023 : -1022;
+    const uint64_t sig = fracD | (expD ? 0x10000000000000ull : 0ull);
+    const int eF = unb + 127;                        // float exp field
+    if (eF >= 255) return sign | 0x7f800000u;        // overflow -> inf
+    if (eF <= 0) {
+        // Float subnormal/zero: frac = rto(value * 2^149)
+        //                    = rto(sig * 2^(unb + 97)).
+        const int shift = -unb - 97;                 // >= 30 for unb <= -127
+        uint32_t frac = 0;
+        if (shift < 64) {
+            const uint64_t kept = sig >> shift;
+            const uint64_t dropped = sig & ((1ull << shift) - 1ull);
+            frac = static_cast<uint32_t>(kept) |
+                   (dropped ? 1u : 0u);
+        }
+        if (frac >= 0x800000u) return sign | 0x00800000u;  // min normal
+        return sign | frac;
+    }
+    // Normal: keep the top 24 significand bits, rto on the dropped 29.
+    const uint64_t keptRaw = sig >> 29;
+    const uint64_t dropped = sig & 0x1fffffffull;
+    // Overflow: values >= maxfloat + halfulp round to inf. In unb==127
+    // (eF==254) terms that threshold is sig >= 2^53 - 2^28; below it an
+    // inexact top significand still yields maxfloat (already odd).
+    if (eF == 254 && sig >= (1ull << 53) - (1ull << 28))
+        return sign | 0x7f800000u;
+    const uint64_t kept = keptRaw | (dropped ? 1ull : 0ull);
+    return sign | (static_cast<uint32_t>(eF) << 23) |
+           static_cast<uint32_t>(kept & 0x7fffffull);
+}
+
+// Raw fp16/bf16 bits carried by an Imm (or a width-2 FImm) operand.
+std::optional<uint32_t> narrowFpBits(const ExprPtr& operand) {
+    if (operand->kind == Expr::Kind::Imm)
+        return static_cast<uint32_t>(operand->imm) & 0xffffu;
+    if (operand->kind == Expr::Kind::FImm && operand->width == 2)
+        return static_cast<uint32_t>(operand->imm) & 0xffffu;
+    return std::nullopt;
+}
+
 // Evaluate an FP Un op. `operand` is an FImm for FP-source ops (sqrt, class,
 // fmv.x.w) and an Imm for int-source ops (fmv.w.x, fcvt.s.w, ...).
 ExprPtr evalFpUn(UnOp op, const ExprPtr& operand) {
@@ -341,6 +418,28 @@ ExprPtr evalFpUn(UnOp op, const ExprPtr& operand) {
             }
             return Expr::makeFImm(fp::doubleToBits(d, 8), 8);
         }
+        case UnOp::FCvtSH: case UnOp::FCvtSB: {
+            // fp16/bf16 -> fp32: exact. The 16-bit source travels as an Imm
+            // (or width-2 FImm) bit pattern; result is a width-4 FImm.
+            const auto bits = narrowFpBits(operand);
+            if (!bits) return nullptr;
+            const uint32_t f = op == UnOp::FCvtSH ? halfToFloatBits(*bits)
+                                                  : bf16ToFloatBits(*bits);
+            return Expr::makeFImm(f, 4);
+        }
+        case UnOp::FCvtTO: {
+            // fp64 -> fp32 round-to-odd (FCVTXN). Folds only for an FImm
+            // double operand; the fp32->fp16 form has no FImm result width.
+            if (operand->kind != Expr::Kind::FImm || operand->width != 8)
+                return nullptr;
+            const uint32_t f = doubleToFloatBitsRto(
+                static_cast<uint64_t>(operand->imm));
+            return Expr::makeFImm(f, 4);
+        }
+        case UnOp::FCvtHS: case UnOp::FCvtBS:
+            // fp32 -> fp16/bf16: the narrow result has no FImm width, so
+            // these never fold — the Un node is kept for the emitter.
+            return nullptr;
         default:
             return nullptr;
     }
@@ -352,7 +451,8 @@ bool isFpBinOp(BinOp op) {
     return op >= BinOp::FAddS && op <= BinOp::FLeD;
 }
 bool isFpUnOp(UnOp op) {
-    return op >= UnOp::FSqrtS && op <= UnOp::FCvtDWU;
+    return (op >= UnOp::FSqrtS && op <= UnOp::FCvtDWU) ||
+           (op >= UnOp::FCvtSH && op <= UnOp::FCvtTO);
 }
 uint32_t fpBinWidth(BinOp op) { return op <= BinOp::FLeS ? 4u : 8u; }
 bool isFpSingle(BinOp op) { return op >= BinOp::FAddS && op <= BinOp::FLeS; }

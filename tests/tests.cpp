@@ -11765,6 +11765,35 @@ void testFp() {
         CHECK(e->kind == dc::Expr::Kind::FImm);
         CHECK(static_cast<uint32_t>(e->imm) == 0x3fc00000u);
     }
+    // fcvt.s.h: fp16 1.0 (0x3c00) -> float 1.0 (0x3f800000); subnormal
+    // fp16 0x0001 (2^-24) -> float 0x33800000.
+    e = dc::Expr::makeUn(dc::UnOp::FCvtSH, dc::Expr::makeImm(0x3c00));
+    CHECK(e->kind == dc::Expr::Kind::FImm);
+    CHECK(static_cast<uint32_t>(e->imm) == 0x3f800000u);
+    e = dc::Expr::makeUn(dc::UnOp::FCvtSH, dc::Expr::makeImm(0x0001));
+    CHECK(e->kind == dc::Expr::Kind::FImm);
+    CHECK(static_cast<uint32_t>(e->imm) == 0x33800000u);
+    // fcvt.s.b: bf16 1.0 (0x3f80) -> float 1.0 (0x3f800000).
+    e = dc::Expr::makeUn(dc::UnOp::FCvtSB, dc::Expr::makeImm(0x3f80));
+    CHECK(e->kind == dc::Expr::Kind::FImm);
+    CHECK(static_cast<uint32_t>(e->imm) == 0x3f800000u);
+    // fcvt.h.s / fcvt.b.s: fp16/bf16 results have no FImm width -> no fold.
+    e = dc::Expr::makeUn(dc::UnOp::FCvtHS, fimm(0x3f800000));
+    CHECK(e->kind == dc::Expr::Kind::Un && e->unOp == dc::UnOp::FCvtHS);
+    e = dc::Expr::makeUn(dc::UnOp::FCvtBS, fimm(0x3f800000));
+    CHECK(e->kind == dc::Expr::Kind::Un && e->unOp == dc::UnOp::FCvtBS);
+    // fcvtxn: double 1.5 -> float 1.5 (exact); double 1.0+2^-40 ->
+    // round-to-odd float 0x3f800001 (truncated mantissa forced odd).
+    {
+        auto d = dc::Expr::makeFImm(0x3ff8000000000000ll, 8);
+        e = dc::Expr::makeUn(dc::UnOp::FCvtTO, d);
+        CHECK(e->kind == dc::Expr::Kind::FImm);
+        CHECK(static_cast<uint32_t>(e->imm) == 0x3fc00000u);
+        auto d2 = dc::Expr::makeFImm(0x3ff0000000001000ll, 8);
+        e = dc::Expr::makeUn(dc::UnOp::FCvtTO, d2);
+        CHECK(e->kind == dc::Expr::Kind::FImm);
+        CHECK(static_cast<uint32_t>(e->imm) == 0x3f800001u);
+    }
     // fmadd.s 2*3+4 = 10.0f (0x41200000)
     e = dc::Expr::makeFma(0, 4, fimm(0x40000000), fimm(0x40400000), fimm(0x40800000));
     CHECK(e->kind == dc::Expr::Kind::FImm);

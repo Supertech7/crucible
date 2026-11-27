@@ -58,6 +58,18 @@ DecodedInsn decWord(const dc::IArchBackend& be, uint32_t w) {
     return std::move(d.value);
 }
 
+// True when `e` or any descendant is a Un node with `op`.
+bool exprHasUnOp(const dc::ExprPtr& e, dc::UnOp op) {
+    if (!e) return false;
+    if (e->kind == dc::Expr::Kind::Un && e->unOp == op) return true;
+    if (exprHasUnOp(e->lhs, op) || exprHasUnOp(e->rhs, op) ||
+        exprHasUnOp(e->selElse, op))
+        return true;
+    for (const auto& a : e->args)
+        if (exprHasUnOp(a, op)) return true;
+    return false;
+}
+
 void expectDisasm(const dc::IArchBackend& be, uint32_t w,
                   const std::string& want) {
     DecodedInsn d = decWord(be, w);
@@ -2226,24 +2238,78 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
         CHECK(l.stmts[0].dst == 0x4000);
     }
     {
-        // fcvtn v0.4h, v1.4s (fp32->fp16): no IR convert -> intrinsic.
+        // fcvtn v0.4h, v1.4s (fp32->fp16): FCvtHS per lane.
         DecodedInsn d = decWord(be, 0x0E216820);
         LiftedInsn l = be.liftDecoded(d);
         CHECK(l.stmts.size() == 1);
         CHECK(l.stmts[0].kind == StmtKind::Assign);
         CHECK(l.stmts[0].dst == 0x4000);
         CHECK(l.stmts[0].value &&
-              l.stmts[0].value->kind == dc::Expr::Kind::Intrinsic);
+              l.stmts[0].value->kind == dc::Expr::Kind::Concat);
+        CHECK(exprHasUnOp(l.stmts[0].value, dc::UnOp::FCvtHS));
     }
     {
-        // bfcvtn2 v0.8h, v1.4s (bf16->fp16): stays intrinsic.
+        // fcvtn2 v0.8h, v1.4s (fp32->fp16 upper dst half).
+        DecodedInsn d = decWord(be, 0x4E216820);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+        CHECK(exprHasUnOp(l.stmts[0].value, dc::UnOp::FCvtHS));
+    }
+    {
+        // fcvtl v0.4s, v1.4h (fp16->fp32): FCvtSH per lane.
+        DecodedInsn d = decWord(be, 0x0E217820);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+        CHECK(exprHasUnOp(l.stmts[0].value, dc::UnOp::FCvtSH));
+    }
+    {
+        // fcvtl2 v0.4s, v1.8h (fp16->fp32 upper src half).
+        DecodedInsn d = decWord(be, 0x4E217820);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+        CHECK(exprHasUnOp(l.stmts[0].value, dc::UnOp::FCvtSH));
+    }
+    {
+        // bfcvtn v0.4h, v1.4s (fp32->bf16): FCvtBS per lane.
+        DecodedInsn d = decWord(be, 0x0EA16820);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+        CHECK(exprHasUnOp(l.stmts[0].value, dc::UnOp::FCvtBS));
+    }
+    {
+        // bfcvtn2 v0.8h, v1.4s (fp32->bf16 upper dst half).
         DecodedInsn d = decWord(be, 0x4EA16820);
         LiftedInsn l = be.liftDecoded(d);
         CHECK(l.stmts.size() == 1);
         CHECK(l.stmts[0].kind == StmtKind::Assign);
         CHECK(l.stmts[0].dst == 0x4000);
-        CHECK(l.stmts[0].value &&
-              l.stmts[0].value->kind == dc::Expr::Kind::Intrinsic);
+        CHECK(exprHasUnOp(l.stmts[0].value, dc::UnOp::FCvtBS));
+    }
+    {
+        // fcvtxn v0.2s, v1.2d (fp64->fp32 round-to-odd): FCvtTO per lane.
+        DecodedInsn d = decWord(be, 0x2E616820);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+        CHECK(exprHasUnOp(l.stmts[0].value, dc::UnOp::FCvtTO));
+    }
+    {
+        // fcvtxn2 v0.4s, v1.2d (round-to-odd upper dst half).
+        DecodedInsn d = decWord(be, 0x6E616820);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+        CHECK(exprHasUnOp(l.stmts[0].value, dc::UnOp::FCvtTO));
     }
 
     // ---- assembler -------------------------------------------------------------

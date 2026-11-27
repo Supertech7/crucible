@@ -784,6 +784,24 @@ public:
                             break;
                         case UnOp::FCvtSD: text = "((float)(" + arg + "))"; break;
                         case UnOp::FCvtDS: text = "(" + arg + ")"; break;
+                        // fp16/bf16 <-> fp32 and round-to-odd narrows: the
+                        // operand is a raw bit pattern (vector lane), so the
+                        // helpers take/return bit patterns, not floats.
+                        case UnOp::FCvtSH:
+                            text = "dc_f16_to_f32_bits((uint32_t)(" + arg + "))";
+                            break;
+                        case UnOp::FCvtHS:
+                            text = "dc_f32_to_f16_bits((uint32_t)(" + arg + "))";
+                            break;
+                        case UnOp::FCvtSB:
+                            text = "dc_bf16_to_f32_bits((uint32_t)(" + arg + "))";
+                            break;
+                        case UnOp::FCvtBS:
+                            text = "dc_f32_to_bf16_bits((uint32_t)(" + arg + "))";
+                            break;
+                        case UnOp::FCvtTO:
+                            text = "dc_f64_to_f32_rto_bits((uint64_t)(" + arg + "))";
+                            break;
                         default: text = arg; break;
                     }
                     precedence = 100;

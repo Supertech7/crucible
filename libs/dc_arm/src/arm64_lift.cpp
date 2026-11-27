@@ -776,32 +776,52 @@ bool vecMiscLane(const Insn& in, LiftedInsn& out) {
     std::string m(mn);
     if (m.size() > 1 && m.back() == '2' && m != "rev32") m.pop_back();
 
-    // fcvtl/fcvtl2 (fp32 -> fp64) and fcvtn/fcvtn2 (fp64 -> fp32) at sz==1
-    // map onto the existing FCvtDS/FCvtSD convert ops lane-wise. The '2'
-    // (Q=1) forms read/write the second half: fcvtl2 converts src lanes
-    // 2..3 of .4s into the full .2d dst; fcvtn2 converts src .2d lanes 0..1
-    // into dst lanes 2..3 of .4s, preserving the low half. fp16 forms
-    // (sz==0), fcvtxn (round-to-odd) and bfcvtn (bf16) stay intrinsic —
-    // the IR has no half-precision or bf16 convert.
-    if (m == "fcvtl" || m == "fcvtn") {
-        if (sz != 1) return false;
+    // fcvtl/fcvtl2 (widen) and fcvtn/fcvtn2/bfcvtn/bfcvtn2/fcvtxn/fcvtxn2
+    // (narrow) map onto the FCvt* UnOps lane-wise. The '2' (Q=1) forms
+    // read/write the second half: fcvtl2 converts the upper source lanes
+    // into the full dst; fcvtn2-family convert into the upper dst lanes,
+    // preserving the low half.
+    //   fcvtl:  sz0 fp16->fp32 (.4h/.8h -> .4s), sz1 fp32->fp64 (.2s/.4s -> .2d)
+    //   fcvtn:  sz0 fp32->fp16 (.4s -> .4h/.8h), sz1 fp64->fp32 (.2d -> .2s/.4s)
+    //   bfcvtn: sz2 fp32->bf16 (.4s -> .4h/.8h) only
+    //   fcvtxn: sz1 fp64->fp32 round-to-odd (.2d -> .2s/.4s) only
+    if (m == "fcvtl" || m == "fcvtn" || m == "bfcvtn" || m == "fcvtxn") {
         const ExprPtr vn = vreg(in.rn);
         std::vector<ExprPtr> lr;
         if (m == "fcvtl") {
-            const int base = Q ? 2 : 0;
-            for (int i = 0; i < 2; ++i)
-                lr.push_back(Expr::makeUn(UnOp::FCvtDS,
-                                          vLane(vn, base + i, 32)));
+            if (sz > 1) return false;
+            const UnOp cop = sz == 0 ? UnOp::FCvtSH : UnOp::FCvtDS;
+            const int seb = sz == 0 ? 16 : 32;    // src element bits
+            const int nconv = sz == 0 ? 4 : 2;    // dst lane count (.4s/.2d)
+            const int base = Q ? nconv : 0;       // fcvtl2: upper src half
+            for (int i = 0; i < nconv; ++i)
+                lr.push_back(Expr::makeUn(cop, vLane(vn, base + i, seb)));
         } else {
-            const int dl = Q ? 4 : 2;
-            const int start = Q ? 2 : 0;
+            // Narrow forms: dst keeps its low lanes, upper lanes convert.
+            UnOp cop;
+            int seb, deb, nconv;
+            if (m == "fcvtn") {
+                if (sz > 1) return false;
+                seb = sz == 0 ? 32 : 64;
+                deb = sz == 0 ? 16 : 32;
+                cop = sz == 0 ? UnOp::FCvtHS : UnOp::FCvtSD;
+            } else if (m == "bfcvtn") {
+                if (sz != 2) return false;
+                seb = 32; deb = 16; cop = UnOp::FCvtBS;
+            } else {  // fcvtxn
+                if (sz != 1) return false;
+                seb = 64; deb = 32; cop = UnOp::FCvtTO;
+            }
+            nconv = seb == 64 ? 2 : 4;             // src lanes consumed
+            const int dl = deb == 16 ? (Q ? 8 : 4) : (Q ? 4 : 2);
+            const int start = Q ? nconv : 0;
             const ExprPtr vd = vreg(in.rd);
             for (int j = 0; j < dl; ++j) {
-                if (j >= start && j < start + 2)
-                    lr.push_back(Expr::makeUn(UnOp::FCvtSD,
-                                              vLane(vn, j - start, 64)));
+                if (j >= start && j < start + nconv)
+                    lr.push_back(Expr::makeUn(cop,
+                                              vLane(vn, j - start, seb)));
                 else
-                    lr.push_back(vLane(vd, j, 32));
+                    lr.push_back(vLane(vd, j, deb));
             }
         }
         out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,

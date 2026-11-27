@@ -4435,7 +4435,57 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                "uint64_t e=(u>>52)&0x7ff,fr=u&0xfffffffffffffull;int s=(int)(u>>63);"
                "if(e==0x7ff){if(fr)return (fr&0x8000000000000ull)?512:256;return s?1:128;}"
                "if(e==0){if(!fr)return s?8:16;return s?4:32;}"
-               "return s?2:64;}\n\n";
+               "return s?2:64;}\n";
+        // fp16/bf16 <-> fp32 and round-to-odd narrows (IR UnOps FCvtSH/HS/
+        // SB/BS/TO). Helpers take and return raw bit patterns — vector lanes
+        // carry bits, not host floats.
+        out += "static inline uint32_t dc_f16_to_f32_bits(uint32_t h){"
+               "uint32_t s=(h&0x8000u)<<16,e=(h>>10)&31u,f=h&1023u;"
+               "if(e==0){if(!f)return s;int p=0;uint32_t m=f;"
+               "while(m>>=1)++p;return s|((uint32_t)(p+103)<<23)|"
+               "((f-(1u<<p))<<(23-p));}"
+               "if(e==31)return s|0x7f800000u|(f?0x00400000u|(f<<13):0u);"
+               "return s|((e+112u)<<23)|(f<<13);}\n";
+        out += "static inline uint32_t dc_f32_to_f16_bits(uint32_t u){"
+               "uint32_t s=(u>>16)&0x8000u,e=(u>>23)&0xffu,f=u&0x7fffffu;"
+               "if(e==0xffu)return s|(f?0x7e00u:0x7c00u);"
+               "if(e==0)return s;"
+               "int eh=(int)e-127+15;"
+               "if(eh>=31)return s|0x7c00u;"
+               "uint32_t mant=f|0x800000u;"
+               "if(eh<=0){int sh=14-eh;uint32_t kept=0;"
+               "if(sh<=24){kept=mant>>sh;uint32_t rem=mant&((1u<<sh)-1u),"
+               "hf=1u<<(sh-1);if(rem>hf||(rem==hf&&(kept&1u)))++kept;}"
+               "if(kept>=0x400u)return s|0x0400u;return s|kept;}"
+               "uint32_t top=mant>>13,rem=mant&0x1fffu;"
+               "if(rem>0x1000u||(rem==0x1000u&&(top&1u)))++top;"
+               "if(top==0x800u){top=0;++eh;}"
+               "if(eh>=31)return s|0x7c00u;"
+               "return s|((uint32_t)eh<<10)|(top&0x3ffu);}\n";
+        out += "static inline uint32_t dc_bf16_to_f32_bits(uint32_t b){return b<<16;}\n";
+        out += "static inline uint32_t dc_f32_to_bf16_bits(uint32_t u){"
+               "if((u&0x7f800000u)==0x7f800000u){uint32_t s=(u>>16)&0x8000u;"
+               "return s|((u&0x7fffffu)?0x7fc0u:0x7f80u);}"
+               "uint32_t kept=u>>16,rem=u&0xffffu;"
+               "if(rem>0x8000u||(rem==0x8000u&&(kept&1u)))return kept+1;"
+               "return kept;}\n";
+        out += "static inline uint32_t dc_f64_to_f32_rto_bits(uint64_t u){"
+               "uint32_t s=(uint32_t)((u>>32)&0x80000000ull);"
+               "uint32_t e=(uint32_t)((u>>52)&0x7ffu);"
+               "uint64_t fr=u&0xfffffffffffffull;"
+               "if(e==0x7ffu)return s|(fr?0x7fc00000u:0x7f800000u);"
+               "int unb=e?(int)e-1023:-1022;"
+               "uint64_t sig=fr|(e?0x10000000000000ull:0ull);"
+               "int eF=unb+127;"
+               "if(eF>=255)return s|0x7f800000u;"
+               "if(eF<=0){int sh=-unb-97;uint32_t frac=0;"
+               "if(sh<64){uint64_t kp=sig>>sh,dg=sig&((1ull<<sh)-1ull);"
+               "frac=(uint32_t)kp|(dg?1u:0u);}"
+               "if(frac>=0x800000u)return s|0x00800000u;return s|frac;}"
+               "uint64_t kr=sig>>29,dg=sig&0x1fffffffull;"
+               "if(eF==254&&sig>=(1ull<<53)-(1ull<<28))return s|0x7f800000u;"
+               "uint64_t kp=kr|(dg?1ull:0ull);"
+               "return s|((uint32_t)eF<<23)|(uint32_t)(kp&0x7fffffull);}\n\n";
     }
 
     // RV32A helpers, emitted only when some function uses atomics.
