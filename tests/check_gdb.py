@@ -155,9 +155,8 @@ def main():
             # Z0 software breakpoint one instruction past the entry pc:
             # a bp AT the resume pc is always stepped over once (gdb's
             # step-over-breakpoint behavior), so the bp must sit at a
-            # pc reached after >=1 step. The first insn of main is a
-            # 4-byte insn unless its low halfword bits [1:0] != 3
-            # (RV32C); fall back to +2 in that case.
+            # pc reached after >=1 step. RV32C insns have low halfword
+            # bits [1:0] == 0b11 (2 bytes); everything else is 4 bytes.
             sock.sendall(frame(b"p20"))
             reply = read_packet(sock)
             if len(reply) != 8:
@@ -167,7 +166,11 @@ def main():
             reply = read_packet(sock)
             if len(reply) != 4:
                 fail("expected insn halfword read, got %r" % reply)
-            hw = int(reply, 16)
+            # 'm' returns bytes in address order; decode the halfword
+            # little-endian so bits [1:0] are the insn's low bits.
+            # RV32: bits[1:0]==0b11 means a 32-bit insn (4 bytes);
+            # 00/01/10 are RVC compressed insns (2 bytes).
+            hw = int.from_bytes(bytes.fromhex(reply), "little")
             next_pc = entry_pc + (4 if (hw & 3) == 3 else 2)
             sock.sendall(frame(b"Z0%x,1" % next_pc))
             reply = read_packet(sock)
