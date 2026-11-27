@@ -10,10 +10,11 @@
 //   framing      $...#csum packets, +/- ACK/NAK flow control, bare
 //                '?'/'!'/Ctrl-C escapes, run-length encoding decode,
 //                '}' payload unescaping.
-//   handshake    qSupported, QStartNoAckMode, vMustReplyEmpty, qAttached,
-//                qC, qfThreadInfo/qsThreadInfo (single thread "1"),
-//                Hg/Hc thread selection (thread "1" and the wildcard
-//                ids 0/-1 accepted; other tids -> E01).
+//   handshake    qSupported (incl. no-resumed+), QStartNoAckMode,
+//                QDisableRandomization (no-op: no ASLR), vMustReplyEmpty,
+//                qAttached, qC, qfThreadInfo/qsThreadInfo (single thread
+//                "1"), Hg/Hc thread selection (thread "1" and the
+//                wildcard ids 0/-1 accepted; other tids -> E01).
 //   registers    g/G (x0-x31 + pc, 32-bit LE words — see note below),
 //                p/P single-register access including pc (reg 32 via
 //                Emulator::setPc), A argv[] setup (see below),
@@ -23,9 +24,18 @@
 //                is atomic across a region edge (a failing chunk
 //                still leaves earlier chunks committed — same partial-
 //                write semantics as before, just coarser-grained).
+//                writeMem refuses bytes outside WRITABLE regions:
+//                SHF_WRITE sections and the private stack accept
+//                debugger pokes; read-only sections (.text/.rodata —
+//                the regions the memory-map annex reports as rom)
+//                answer E01. Emulated stores via Emulator::write are
+//                deliberately NOT gated (the interpreter stays
+//                permissive on instruction execution).
 //   control      c/s continue/step (incl. address-qualified resume),
 //                C/S continue/step with signal, vCont?/vCont with
-//                c;C;s;S;t;r actions (r = range step), k/vKill kill,
+//                c;C;s;S;t;r actions (r = range step; an optional
+//                per-action ":<tid>" qualifier for tids 1/0/-1 is
+//                accepted and ignored), k/vKill kill,
 //                D detach, vCtrlC interrupt, vRun restart.
 //   objects      qXfer:features:read (minimal RV32 target description
 //                XML — org.gnu.gdb.riscv.cpu, x0-x31 + pc),
@@ -36,7 +46,8 @@
 //                SHF_WRITE-less regions are reported type="rom"),
 //                qXfer:auxv:read (raw ELF32 auxv pairs laid down by
 //                applyArgv; empty until argv is applied),
-//                qThreadExtraInfo, qRcmd monitor commands (below).
+//                qThreadExtraInfo (tid-checked: only "1"/"0"/"-1"),
+//                qRcmd monitor commands (below).
 //   signals      QPassSignals -> OK (no signal injection),
 //                qFatalSignals -> SIGILL/SIGTRAP/SIGSEGV list.
 //                'F' fault-reply packets from the host are parsed

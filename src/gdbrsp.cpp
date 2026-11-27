@@ -1109,7 +1109,19 @@ std::string GdbRspServer::cmdVCont(const std::string& arg) {
     // (including thread ids) are ignored.
     const std::string rest = arg.substr(6);
     const size_t semi = rest.find(';');
-    const std::string action = rest.substr(0, semi);
+    std::string action = rest.substr(0, semi);
+    // Optional per-action thread qualifier "<action>[:arg]:<tid>" —
+    // multi-threaded stubs qualify each vCont action with the target
+    // thread id. Single-threaded here: accept (and ignore) the
+    // canonical ids "1" plus the wildcard selectors "0"/"-1"; any
+    // other tid is left in place so the arg parser rejects it (E01).
+    {
+        const size_t c = action.rfind(':');
+        if (c != std::string::npos && c != 0) {
+            const std::string t = action.substr(c + 1);
+            if (t == "1" || t == "0" || t == "-1") action.resize(c);
+        }
+    }
     char op = action.empty() ? '\0' : action[0];
     const std::string tail = action.size() > 1 ? action.substr(1) : "";
 
@@ -1390,9 +1402,11 @@ void GdbRspServer::ensureElfInfo() const {
 // type="rom" (read-only) vs "ram" (writable); exec permissions are not
 // representable. Regions are matched to ELF sections by base address
 // (ensureElfInfo); unmatched regions — the private stack, or anything
-// when the exec-file is unavailable — report "ram". The interpreter
-// itself does not enforce the flags: write() succeeds on any mapped
-// region regardless.
+// when the exec-file is unavailable — report "ram". The same SHF_WRITE
+// fact gates Emulator::writeMem: M/X debugger writes into a "rom"
+// region fail with E01 (emulated stores via Emulator::write stay
+// permissive — the interpreter deliberately does not enforce page
+// perms on instruction execution).
 std::string GdbRspServer::buildMemoryMapXml() const {
     ensureElfInfo();
     std::string xml =
@@ -1689,7 +1703,8 @@ std::string GdbRspServer::dispatch(const std::string& p) {
                 std::string r =
                     "PacketSize=1024;QStartNoAckMode+;swbreak+;"
                     "hwbreak+;vContSupported+;QPassSignals+;"
-                    "qXfer:auxv:read+;qXfer:memory-map:read+";
+                    "qXfer:auxv:read+;qXfer:memory-map:read+;"
+                    "no-resumed+";
                 if (traceCap_ != 0) {
                     // ReverseStep/ReverseContinue are the standard
                     // qSupported features for RSP reverse debugging;
@@ -1701,6 +1716,12 @@ std::string GdbRspServer::dispatch(const std::string& p) {
             }
             if (q == "QStartNoAckMode") {
                 noAckMode_ = true;
+                return "OK";
+            }
+            if (q == "QDisableRandomization") {
+                // The emulator has no ASLR/relro randomization to
+                // disable: the ELF is always mapped at its link-time
+                // addresses (see qOffsets). Honest no-op.
                 return "OK";
             }
             if (q.rfind("QPassSignals", 0) == 0) {
@@ -1736,8 +1757,14 @@ std::string GdbRspServer::dispatch(const std::string& p) {
                 return cmdQCmd(q.substr(6));
             if (q.rfind("qThreadExtraInfo,", 0) == 0) {
                 // Reply is a hex-encoded string (thread description),
-                // not a status token.
-                return hexEncode("riscv-decomp emulated thread");
+                // not a status token. Only the real thread id "1" (and
+                // the wildcard selectors "0"/"-1" GDB uses when no
+                // thread is selected) get an answer — other tids are
+                // unknown threads.
+                const std::string tid = q.substr(17);
+                if (tid == "1" || tid == "0" || tid == "-1")
+                    return hexEncode("riscv-decomp emulated thread");
+                return "";
             }
             return "";  // unknown query -> empty reply (unsupported)
         }

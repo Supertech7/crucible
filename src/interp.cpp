@@ -10,6 +10,7 @@ namespace dc {
 namespace {
 
 constexpr uint32_t SHF_ALLOC = 0x2;
+constexpr uint32_t SHF_WRITE = 0x1;
 constexpr uint32_t SHT_NOBITS = 8;
 constexpr uint32_t STACK_BASE = 0x7ff00000;
 constexpr uint32_t STACK_SIZE = 0x10000;
@@ -981,6 +982,7 @@ dc::Result<Emulator> Emulator::create(const ElfFile& elf) {
         totalBytes += s.size;
         Emulator::Region r;
         r.base = s.addr;
+        r.writable = (s.flags & SHF_WRITE) != 0;
         r.bytes.assign(s.size, 0);
         if (s.type != SHT_NOBITS) {
             if (auto bytes = elf.view(s.addr, s.size); bytes &&
@@ -1297,13 +1299,22 @@ bool Emulator::readMem(Addr addr, uint32_t size, uint64_t& out) {
 
 bool Emulator::writeMem(Addr addr, uint32_t size, uint64_t val) {
     if (size == 0 || size > 8) return false;
-    // Probe every byte first: all mapped regions are writable in this
-    // emulator, so a successful 1-byte read implies writability, and the
-    // probe keeps a store crossing a region edge from committing a
-    // partial write.
+    // Probe every byte first: each must land in a WRITABLE region
+    // (SHF_WRITE sections plus the private stack — see Region::
+    // writable). The probe keeps a store crossing a region edge or a
+    // read-only section from committing a partial write. Emulated
+    // stores via write() are deliberately unaffected.
+    if (static_cast<uint64_t>(addr) + size > 0x100000000ull) return false;
     for (uint32_t i = 0; i < size; ++i) {
-        uint32_t probe = 0;
-        if (!read(addr + i, 1, probe)) return false;
+        const Addr a = addr + i;
+        bool ok = false;
+        for (const auto& r : regions_) {
+            if (r.writable && a >= r.base && a < r.base + r.bytes.size()) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok) return false;
     }
     for (uint32_t i = 0; i < size; ++i) {
         if (!write(addr + i, 1, static_cast<uint32_t>(val >> (8 * i))))

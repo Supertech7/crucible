@@ -126,6 +126,22 @@ def main():
             if reply != b"Text=0;Data=0;Bss=0":
                 fail("expected zero qOffsets, got %r" % reply)
 
+            # vCont capability query + ASLR-disable no-op.
+            sock.sendall(frame(b"vCont?"))
+            reply = read_packet(sock)
+            if reply != b"vCont;c;C;s;S;t;r":
+                fail("expected vCont action list, got %r" % reply)
+            sock.sendall(frame(b"QDisableRandomization"))
+            reply = read_packet(sock)
+            if reply != b"OK":
+                fail("expected OK to QDisableRandomization, got %r" % reply)
+
+            # vCont single-step still yields an ordinary stop reply.
+            sock.sendall(frame(b"vCont;s"))
+            reply = read_packet(sock)
+            if not reply.startswith(b"T05"):
+                fail("expected vCont step stop reply, got %r" % reply)
+
             # An `A` argv packet lays out argc/argv/envp/auxv on the
             # stack; qXfer:auxv:read then serves the raw auxv pairs
             # ('l' + binary payload, possibly '}'-escaped).

@@ -321,7 +321,9 @@ void testHandshakeAndThreads() {
     CHECK(sup.find("PacketSize=") == 0);
     CHECK(sup.find("qXfer:auxv:read+") != std::string::npos);
     CHECK(sup.find("qXfer:memory-map:read+") != std::string::npos);
+    CHECK(sup.find("no-resumed+") != std::string::npos);
     CHECK(f.srv.dispatch("QStartNoAckMode") == "OK");
+    CHECK(f.srv.dispatch("QDisableRandomization") == "OK");
     CHECK(f.srv.dispatch("qAttached") == "1");
     CHECK(f.srv.dispatch("qC") == "QC1");
     CHECK(f.srv.dispatch("qfThreadInfo") == "m1");
@@ -409,6 +411,22 @@ void testMemory() {
     // X binary write crossing the same edge also fails cleanly.
     CHECK(f.srv.dispatch(std::string("X200e,4:") +
                          std::string("\xaa\xbb\xcc\xdd", 4)) == "E01");
+    // Region permissions: .text (SHF_ALLOC|SHF_EXECINSTR, no SHF_WRITE)
+    // is read-only — debugger pokes fail while reads still work; the
+    // private stack and .data (SHF_WRITE) accept writes.
+    CHECK(!f.emu.regionWritable(0));   // .text @ 0x1000
+    CHECK(f.emu.regionWritable(1));    // .data @ 0x2000
+    CHECK(f.emu.regionWritable(2));    // stack @ 0x7ff00000
+    CHECK(f.srv.dispatch("m1000,4").size() == 8);   // reads unaffected
+    CHECK(f.srv.dispatch("M1000,4:aabbccdd") == "E01");  // rom write
+    CHECK(f.srv.dispatch(std::string("X1000,4:") +
+                         std::string("\xaa\xbb\xcc\xdd", 4)) == "E01");
+    // .text bytes unchanged by the refused pokes (addi a0,x0,42 =
+    // 0x02a00513 -> LE "1305a002").
+    CHECK(f.srv.dispatch("m1000,4") == "1305a002");
+    // Stack is writable.
+    CHECK(f.srv.dispatch("M7ff0fff0,4:aabbccdd") == "OK");
+    CHECK(f.srv.dispatch("m7ff0fff0,4") == "aabbccdd");
 }
 
 void testStepAndContinue() {
@@ -552,6 +570,26 @@ void testVContAndErrors() {
     CHECK(f2.srv.dispatch("z0") == "E01");             // malformed
     CHECK(f2.srv.dispatch("vCont;rx") == "E01");       // bad range
     CHECK(f2.srv.dispatch("vCont;t1") == "E01");       // t takes no arg
+
+    // vCont per-action thread qualifiers: ":<tid>" for tids 1/0/-1 is
+    // accepted and ignored (single-thread stub); other tids -> E01.
+    Fixture f7(textA(), "progA-vcont7");
+    CHECK(f7.ok);
+    CHECK(f7.srv.dispatch("vCont;c:1000:1") == "W00");
+    CHECK(f7.srv.exited());
+    Fixture f8(textA(), "progA-vcont8");
+    CHECK(f8.ok);
+    CHECK(f8.srv.dispatch("vCont;s:1000:-1") == "T05thread:1;");
+    CHECK(f8.emu.pc() == 0x1004);
+    Fixture f9(textA(), "progA-vcont9");
+    CHECK(f9.ok);
+    CHECK(f9.srv.dispatch("vCont;C05:1004:1") == "W00");
+    CHECK(f9.srv.exited());
+    Fixture f10(textA(), "progA-vcont10");
+    CHECK(f10.ok);
+    CHECK(f10.srv.dispatch("vCont;c:1000:2") == "E01");   // bad tid
+    CHECK(f10.srv.dispatch("vCont;r1000,100c:1") == "T05thread:1;");
+    CHECK(f10.emu.pc() == 0x100c);
 }
 
 void testVContRangeAndStop() {
@@ -673,6 +711,9 @@ void testQXfer() {
     // Misc query additions.
     CHECK(f.srv.dispatch("qThreadExtraInfo,1").size() == 56);  // hex str
     CHECK(f.srv.dispatch("qThreadExtraInfo,1").substr(0, 8) == "72697363");
+    CHECK(f.srv.dispatch("qThreadExtraInfo,0") ==
+          f.srv.dispatch("qThreadExtraInfo,1"));   // wildcard tid ok
+    CHECK(f.srv.dispatch("qThreadExtraInfo,2") == "");  // unknown tid
     // vCtrlC -> stop reply; vKill -> OK + killed.
     CHECK(f.srv.dispatch("vCtrlC") == "T05thread:1;");
     CHECK(f.srv.dispatch("vKill") == "OK");
@@ -1039,11 +1080,14 @@ void testFaults() {
     CHECK(f2.srv.dispatch("s") == "Tbthread:1;");
     CHECK(f2.srv.lastStopReason() == dc::GdbStopReason::Fault);
 
-    // SIGILL (T4): reserved 32-bit encoding 0xffffffff at the entry.
+    // SIGILL (T4): reserved 32-bit encoding 0xffffffff. The bytes are
+    // planted in WRITABLE .data (debugger pokes into read-only .text
+    // are refused — see testMemory) and pc is aimed there.
     Fixture f3(textA(), "progA-fault-ill32");
     CHECK(f3.ok);
-    CHECK(f3.srv.dispatch(std::string("X1000,4:") +
+    CHECK(f3.srv.dispatch(std::string("X2000,4:") +
                           std::string("\xff\xff\xff\xff", 4)) == "OK");
+    CHECK(f3.srv.dispatch("P20=00002000") == "OK");  // pc -> the bad insn
     CHECK(f3.srv.dispatch("s") == "T4thread:1;");
     CHECK(f3.srv.lastStopReason() == dc::GdbStopReason::Fault);
     CHECK(f3.srv.dispatch("?") == "T4thread:1;");
@@ -1051,8 +1095,9 @@ void testFaults() {
     // SIGILL (T4): reserved compressed halfword 0x0000 (c.unimp).
     Fixture f4(textA(), "progA-fault-cill");
     CHECK(f4.ok);
-    CHECK(f4.srv.dispatch(std::string("X1000,2:") +
+    CHECK(f4.srv.dispatch(std::string("X2000,2:") +
                           std::string("\x00\x00", 2)) == "OK");
+    CHECK(f4.srv.dispatch("P20=00002000") == "OK");
     CHECK(f4.srv.dispatch("s") == "T4thread:1;");
     CHECK(f4.srv.lastStopReason() == dc::GdbStopReason::Fault);
 

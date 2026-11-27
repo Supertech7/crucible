@@ -220,6 +220,10 @@ public:
     // Byte-granular little-endian memory helpers for debugger views
     // (sizes 1..8). These run outside instruction execution: they are
     // never recorded in the access log and never trigger watchpoints.
+    // readMem requires every byte to be mapped; writeMem additionally
+    // requires every byte to land in a writable region (see Region::
+    // writable — SHF_WRITE sections and the stack; read-only sections
+    // refuse debugger pokes while emulated stores remain permissive).
     bool readMem(Addr addr, uint32_t size, uint64_t& out);
     bool writeMem(Addr addr, uint32_t size, uint64_t val);
 
@@ -331,11 +335,22 @@ public:
     size_t regionCount() const { return regions_.size(); }
     Addr regionBase(size_t i) const { return regions_[i].base; }
     uint64_t regionSize(size_t i) const { return regions_[i].bytes.size(); }
+    // Whether debugger-side writes (writeMem) may target this region.
+    bool regionWritable(size_t i) const { return regions_[i].writable; }
 
 private:
     struct Region {
         Addr base = 0;
         std::vector<uint8_t> bytes;
+        // SHF_WRITE-derived writability (set by create() from the ELF
+        // section flags; the private stack is always writable). Gates
+        // only Emulator::writeMem — debugger pokes via GDB RSP M/X and
+        // similar host-side writes refuse non-writable regions
+        // (read-only .text/.rodata report failure, matching what a
+        // memory-map annex advertises as rom). Emulated stores through
+        // write() stay permissive: the interpreter deliberately does
+        // not fault on writes to mapped read-only regions.
+        bool writable = true;
     };
     struct Watchpoint {
         Addr addr = 0;
