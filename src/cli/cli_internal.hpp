@@ -59,6 +59,10 @@ namespace clidetail {
 std::string hexAddr(Addr addr);
 std::string hexPlain(Addr addr);
 bool parseAddress(const std::string& text, Addr& value);
+// Parses an --arch operand ("rv32"/"rv64"/"x86"/"x64"/"x86-64"/"arm"/
+// "arm64"/"aarch64", case-insensitive) into an ArchId. Returns false on
+// unknown names. Defined in imagepipe.cpp.
+bool parseArchHint(const std::string& name, ArchId& out);
 std::string trimSpaces(const std::string& s);
 
 // ---------------------------------------------------------------------------
@@ -369,10 +373,17 @@ struct CliOptions {
     std::string pathFrom;
     std::string pathTo;
     std::string emulateWanted;
-    std::vector<uint32_t> emuArgs;
+    // Full-width emulate args: the ELF32 path truncates to u32 when it
+    // primes Emulator::run/reset (RV32 ABI), while the --image engines
+    // (Arm64Emu/X64Emu) consume the full 64-bit values per AAPCS64/SysV.
+    std::vector<Addr> emuArgs;
     std::vector<std::pair<std::string, std::string>> renames;
     std::vector<std::pair<std::string, std::string>> typeSpecs;
     std::optional<Addr> rawBase;
+    // --arch NAME: architecture hint recorded on --image --raw flat
+    // binaries (RawImageOptions::arch). Container formats (ELF/PE/
+    // Mach-O) carry their own arch metadata and ignore the hint.
+    std::optional<ArchId> archHint;
     // --image: treat the positional input as a generic binary image
     // (ELF64/PE/Mach-O/IHex/SRec via BinaryImage) decompiled through
     // ImageProgramView instead of the ELF32-only ElfFile pipeline.

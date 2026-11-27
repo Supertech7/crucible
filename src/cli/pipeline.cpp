@@ -380,7 +380,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     const std::optional<std::string>& searchPattern = opt.searchPattern;
     const std::optional<std::string>& searchSection = opt.searchSection;
     const std::string& emulateWanted = opt.emulateWanted;
-    const std::vector<uint32_t>& emuArgs = opt.emuArgs;
+    const std::vector<Addr>& emuArgs = opt.emuArgs;
     const bool listCallees = opt.listCallees;
     const bool listCallers = opt.listCallers;
     const bool dotOut = opt.dotOut;
@@ -532,13 +532,17 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             std::cerr << "error: " << emu.error << "\n";
             return 1;
         }
+        // emuArgs are full-width Addr on the CLI; the RV32 ABI takes u32.
+        std::vector<uint32_t> emuArgs32;
+        emuArgs32.reserve(emuArgs.size());
+        for (Addr a : emuArgs) emuArgs32.push_back(static_cast<uint32_t>(a));
 
         // --trace FILE: record the run under startTrace(Full) and save the
         // ring as a .retrace. Emulator::run() cannot be used — reset()
         // clears any active trace — so the step loop is driven manually
         // with the same halt/fault/syscall/budget mapping as run().
         if (!opt.tracePath.empty()) {
-            emu->reset(entry, emuArgs);
+            emu->reset(entry, emuArgs32);
             emu->startTrace(dc::TraceMode::Full, 4096);
             dc::Emulator::Result res;
             for (;;) {
@@ -586,7 +590,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         // install the saved ring. Prints a summary and, when asked,
         // demonstrates rewind()/rewindTo() on the loaded history.
         if (!opt.replayPath.empty()) {
-            const auto res = emu->run(entry, emuArgs);
+            const auto res = emu->run(entry, emuArgs32);
             auto td = dc::loadTrace(opt.replayPath);
             if (!td) {
                 std::cerr << "error: --replay " << opt.replayPath << ": "
@@ -651,7 +655,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             return rc;
         }
 
-        const auto res = emu->run(entry, emuArgs);
+        const auto res = emu->run(entry, emuArgs32);
         if (res.ok) {
             std::cout << "a0 = 0x" << std::hex << std::setw(8) << std::setfill('0')
                       << res.a0 << std::dec << "\n";

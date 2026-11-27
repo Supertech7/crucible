@@ -12,11 +12,19 @@
 //   * DWARF / PDB metadata (parseDwarf is ELF32-only; --load/--save
 //     project files are fingerprint-bound to the ELF pipeline) —
 //     rejected at entry.
-//   * --emulate (the RV32 interpreter consumes ElfFile), --search and
-//     the call-graph queries (--list-callees/--list-callers/--path/--dot/
-//     --transitive — buildCallGraph/describeDataRef/runSearch take
-//     ElfFile&), --xrefs/--refs, --db-decompile (db renames apply through
+//   * --trace/--replay/--rewind (the .retrace format is bound to the
+//     RV32 Emulator's trace ring), --search and the call-graph queries
+//     (--list-callees/--list-callers/--path/--dot/--transitive —
+//     buildCallGraph/describeDataRef/runSearch take ElfFile&),
+//     --xrefs/--refs, --db-decompile (db renames apply through
 //     ElfFile::renameSymbolAt) — all rejected at entry.
+//   * --emulate IS supported for arches with an execution engine:
+//     AArch64 and x86-64 images run Arm64Emu/X64Emu over the
+//     materialized segments plus a private stack; RV32 ELF/raw inputs
+//     reuse the ELF32 Emulator through a side ElfFile load. --gdb stays
+//     RV32-only: GdbRspServer (src/gdbrsp.cpp) is built around
+//     Emulator's RV32 register file/RSP target description, and wrapping
+//     Arm64Emu/X64Emu would require an invasive gdbrsp refactor.
 //
 // Supported: --func/--all/--with-callees/--depth/--jobs/--progress/
 // --stats/--output/--no-structure/--dump-ir/--dump-cfg/--dump-disasm,
@@ -34,9 +42,12 @@
 #include "cli_internal.hpp"
 
 #include "dc/arch_backend.hpp"
+#include "dc/arm64_interp.hpp"
 #include "dc/image.hpp"
+#include "dc/x64_interp.hpp"
 
 #include <atomic>
+#include <cctype>
 #include <fstream>
 #include <thread>
 
@@ -57,12 +68,16 @@ int rejectUnsupportedImageFlags(const CliOptions& opt) {
         return bad("--load", "project files are bound to the ELF32 pipeline");
     if (!opt.savePath.empty())
         return bad("--save", "project files are bound to the ELF32 pipeline");
-    if (!opt.emulateWanted.empty())
-        return bad("--emulate", "the interpreter consumes ElfFile (RV32 ELF)");
+    // --emulate is NOT rejected here: it is dispatched per-architecture
+    // after the image loads (Arm64Emu/X64Emu for AArch64/x86-64, the
+    // ELF32 Emulator for RV32 ELF/raw inputs; other arches get a clean
+    // error in runImageEmulate).
     if (!opt.tracePath.empty())
-        return bad("--trace", "requires --emulate on the ELF32 path");
+        return bad("--trace", "requires --emulate on the ELF32 path "
+                               "(the image engines have no trace API)");
     if (!opt.replayPath.empty())
-        return bad("--replay", "requires --emulate on the ELF32 path");
+        return bad("--replay", "requires --emulate on the ELF32 path "
+                              "(the image engines have no retrace API)");
     if (opt.rewindSet || opt.rewindToSet)
         return bad("--rewind/--rewind-to", "requires --replay on the ELF32 path");
     if (opt.searchPattern)
@@ -301,7 +316,193 @@ const ElfSymbol* resolveImageFunction(
     return nullptr;
 }
 
+// ---------------------------------------------------------------------------
+// --emulate on --image inputs.
+//
+// AArch64 and x86-64 images run Arm64Emu/X64Emu (src/arm64_interp.cpp,
+// src/x64_interp.cpp) directly over the image's materialized segments
+// plus a private stack region. RV32 ELF/raw inputs reuse the ELF32
+// Emulator through a side ElfFile load (the same object the non-image
+// path builds). Other arches have no engine and fail cleanly.
+//
+// Both new engines take flat mapped regions — BinaryImage's segment
+// storage IS the flat memory image, so no ELF-specific fixup is needed
+// (loaders already relocated what they support). Args are full-width
+// Addr values primed per AAPCS64 (x0..x7) / SysV (rdi,rsi,rdx,rcx,r8,r9).
+// ---------------------------------------------------------------------------
+
+// Maps every materialized segment of `img` into `emu` (Arm64Emu/X64Emu
+// share the map(base, data, size) shape). Mirrors Emulator::create's
+// caps: 64 MiB per region, 512 MiB total; oversized regions are skipped
+// so a crafted image cannot OOM the emulator.
+template <typename Emu>
+bool mapImageSegmentsForEmu(const BinaryImage& img, Emu& emu) {
+    uint64_t totalBytes = 0;
+    constexpr uint64_t kMaxRegionBytes = 64ull << 20;
+    constexpr uint64_t kMaxTotalBytes = 512ull << 20;
+    for (const auto& seg : img.segments) {
+        if (seg.memsz == 0) continue;
+        if (seg.memsz > kMaxRegionBytes ||
+            totalBytes + seg.memsz > kMaxTotalBytes)
+            continue;
+        auto bytes = img.view(seg.vaddr, static_cast<size_t>(seg.memsz));
+        if (!bytes) return false;  // materialized segment unreadable
+        if (!emu.map(seg.vaddr, bytes->data(), bytes->size())) return false;
+        totalBytes += seg.memsz;
+    }
+    return true;
+}
+
+// Maps a private 1 MiB stack. mapStack() rejects overlaps with image
+// segments, so walk candidate bases (high addresses first — typical
+// image load bases are far below) until one sticks.
+template <typename Emu>
+bool mapEmuStackRegion(Emu& emu) {
+    static constexpr Addr kBases[] = {
+        0x7f000000, 0x60000000, 0x50000000, 0x40000000, 0x30000000,
+        0x20000000, 0x10000000, 0x08000000};
+    for (const Addr base : kBases) {
+        if (emu.mapStack(base, 0x100000)) return true;
+    }
+    return false;
+}
+
+// Shared tail for the Arm64Emu/X64Emu runs: prints the architectural
+// return register on halt (16 hex digits — these are 64-bit engines,
+// unlike the RV32 a0 line's 8) and maps every stop class to the same
+// stderr wording family runPipeline uses. The engines' step() codes
+// surface honestly: -3 (syscall/exception/system insn) and -4
+// (unsupported IR/intrinsic) both name the pc plus lastError().
+int reportImageEmuResult(bool ok, bool faulted, bool unsupported,
+                         bool sys, Addr pc, uint64_t steps,
+                         const std::string& lastError, uint64_t ret,
+                         const char* regName) {
+    if (ok) {
+        std::cout << regName << " = 0x" << std::hex << std::setw(16)
+                  << std::setfill('0') << ret << std::dec
+                  << std::setfill(' ') << "\n";
+        return 0;
+    }
+    const char* what = unsupported ? "hit an unsupported instruction"
+                  : sys           ? "stopped at a system/exception instruction"
+                  : faulted       ? "faulted"
+                                  : "exceeded step budget";
+    std::cerr << "error: emulation " << what << " at pc=0x" << std::hex
+              << pc << std::dec << " after " << steps << " steps";
+    if (!lastError.empty()) std::cerr << ": " << lastError;
+    std::cerr << "\n";
+    return 1;
+}
+
+// Runs --emulateWanted on an --image input. `functions`/`discovered`
+// are the same candidate set the decompile selection uses, so symbol
+// and discovered (stripped) names resolve identically.
+int runImageEmulate(const CliOptions& opt, const BinaryImage& img,
+                    const ProgramView& view,
+                    const std::vector<const ElfSymbol*>& functions,
+                    const std::vector<ElfSymbol>& discovered,
+                    const ArchInfo& arch) {
+    // Target resolution mirrors runPipeline: a numeric operand is used
+    // verbatim (any address is runnable), a name goes through the image
+    // function tables.
+    Addr entry = 0;
+    if (Addr numeric = 0; parseAddress(opt.emulateWanted, numeric)) {
+        entry = numeric;
+    } else {
+        int code = 0;
+        const ElfSymbol* sym =
+            resolveImageFunction(view, functions, discovered,
+                                 opt.emulateWanted, code);
+        if (!sym) return code;
+        entry = sym->value;
+    }
+
+    if (img.arch() == ArchId::AARCH64) {
+        dc::Arm64Emu emu;
+        if (!mapImageSegmentsForEmu(img, emu) || !mapEmuStackRegion(emu)) {
+            std::cerr << "error: --emulate: failed to map image memory\n";
+            return 1;
+        }
+        const auto res = emu.run(entry, opt.emuArgs);
+        return reportImageEmuResult(res.ok, res.faulted, res.unsupported,
+                                    res.syscall, res.pc, res.steps,
+                                    emu.lastError(), res.x0, "x0");
+    }
+    if (img.arch() == ArchId::X64) {
+        dc::X64Emu emu;
+        if (!mapImageSegmentsForEmu(img, emu) || !mapEmuStackRegion(emu)) {
+            std::cerr << "error: --emulate: failed to map image memory\n";
+            return 1;
+        }
+        const auto res = emu.run(entry, opt.emuArgs);
+        return reportImageEmuResult(res.ok, res.faulted, res.unsupported,
+                                    res.syscall, res.pc, res.steps,
+                                    emu.lastError(), res.rax, "rax");
+    }
+    if (img.arch() == ArchId::RV32) {
+        // RV32: the ELF32 Emulator consumes ElfFile, so reload the input
+        // through it (ELF32 via --image, or --raw flat binaries). IHex/
+        // S-Record inputs also report arch RV32 but are not ELF — the
+        // load below fails cleanly for them.
+        dc::Result<dc::ElfFile> elfRes =
+            opt.rawBase ? dc::ElfFile::loadRaw(opt.path, *opt.rawBase)
+                        : dc::ElfFile::load(opt.path);
+        if (!elfRes) {
+            std::cerr << "error: --emulate: " << elfRes.error << "\n";
+            return 1;
+        }
+        auto emu = dc::Emulator::create(elfRes.value);
+        if (!emu) {
+            std::cerr << "error: " << emu.error << "\n";
+            return 1;
+        }
+        std::vector<uint32_t> args32;
+        args32.reserve(opt.emuArgs.size());
+        for (Addr a : opt.emuArgs)
+            args32.push_back(static_cast<uint32_t>(a));
+        const auto res = emu->run(entry, args32);
+        if (res.ok) {
+            std::cout << "a0 = 0x" << std::hex << std::setw(8)
+                      << std::setfill('0') << res.a0 << std::dec
+                      << std::setfill(' ') << "\n";
+            return 0;
+        }
+        if (res.syscall) {
+            std::cerr << "error: emulation stopped at ecall/ebreak "
+                      << "at pc=0x" << std::hex << res.pc << std::dec
+                      << " after " << res.steps << " steps\n";
+            return 1;
+        }
+        std::cerr << "error: emulation "
+                  << (res.faulted ? "faulted" : "exceeded step budget")
+                  << " at pc=0x" << std::hex << res.pc << std::dec
+                  << " after " << res.steps << " steps\n";
+        return 1;
+    }
+    std::cerr << "error: --emulate: no execution engine for architecture '"
+              << arch.name << "' on the --image path (supported: rv32 "
+                 "ELF/raw, aarch64, x86-64)\n";
+    return 1;
+}
+
 }  // namespace
+
+// Parses an --arch NAME operand (see cli_internal.hpp). Defined outside
+// the anonymous namespace so main.cpp can validate the flag at parse
+// time.
+bool parseArchHint(const std::string& name, ArchId& out) {
+    std::string n = name;
+    for (char& c : n)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (n == "rv32") out = ArchId::RV32;
+    else if (n == "rv64") out = ArchId::RV64;
+    else if (n == "x86") out = ArchId::X86;
+    else if (n == "x64" || n == "x86-64" || n == "x86_64") out = ArchId::X64;
+    else if (n == "arm") out = ArchId::ARM;
+    else if (n == "arm64" || n == "aarch64") out = ArchId::AARCH64;
+    else return false;
+    return true;
+}
 
 int runImagePipeline(const CliOptions& opt,
                      const std::chrono::steady_clock::time_point started) {
@@ -314,6 +515,7 @@ int runImagePipeline(const CliOptions& opt,
     if (opt.rawBase) {
         RawImageOptions rawOpts;
         rawOpts.base = *opt.rawBase;
+        if (opt.archHint) rawOpts.arch = *opt.archHint;
         imgRes = BinaryImage::loadRawImage(opt.path, rawOpts);
     } else {
         imgRes = BinaryImage::load(opt.path);
@@ -536,6 +738,15 @@ int runImagePipeline(const CliOptions& opt,
             std::cout << "\"\n";
         }
         return 0;
+    }
+
+    // ---- --emulate: run the image under an execution engine. AArch64
+    // and x86-64 images run Arm64Emu/X64Emu over the materialized
+    // segments; RV32 ELF/raw inputs reuse the ELF32 Emulator via a side
+    // ElfFile load; other arches fail cleanly. Runs after the inventory
+    // flags (same precedence as runPipeline) and before --reproj.
+    if (!opt.emulateWanted.empty()) {
+        return runImageEmulate(opt, img, view, functions, discovered, arch);
     }
 
     // ---- --reproj FILE: Analyzer consumes ProgramView directly; the

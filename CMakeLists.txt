@@ -166,7 +166,11 @@ add_executable(riscv-decomp
 # dc_arm for AArch64 Mach-O/PE images: each backend self-registers with
 # backendFor() from a static initializer (imagepipe.cpp touches the
 # backend singletons to force the static-lib objects to be pulled).
-target_link_libraries(riscv-decomp PRIVATE dc dc_x86 dc_arm)
+# dc_arm_emu/dc_x64_emu provide the Arm64Emu/X64Emu execution engines
+# behind --image --emulate (defined later in this file; CMake resolves
+# target names at generate time).
+target_link_libraries(riscv-decomp PRIVATE dc dc_x86 dc_arm dc_arm_emu
+                                        dc_x64_emu)
 
 if(MINGW)
     # Keep the tools self-contained when built with the MinGW toolchain.
@@ -1046,6 +1050,7 @@ if(Python3_Interpreter_FOUND)
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/project_tests.cmake OPTIONAL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/reproj_tests.cmake OPTIONAL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/image_tests.cmake OPTIONAL)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/tests/emulate_image_tests.cmake OPTIONAL)
 endif()
 
 # RV64 end-to-end CFG-build tests: hand-built BinaryImage (arch=RV64)

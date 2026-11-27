@@ -71,12 +71,19 @@ void usage() {
                  "                    instead of the ELF32-only path; combines\n"
                  "                    with --raw ADDR. Only RV32/RV64 images have\n"
                  "                    a decompile backend today — other arches\n"
-                 "                    fail cleanly. Unsupported with --image:\n"
-                 "                    --load/--save/--emulate/--trace/--replay/\n"
+                 "                    fail cleanly. --emulate runs AArch64 and\n"
+                 "                    x86-64 images (Arm64Emu/X64Emu) and\n"
+                 "                    RV32 ELF/raw inputs; other arches are\n"
+                 "                    rejected. Unsupported with --image:\n"
+                 "                    --load/--save/--trace/--replay/\n"
                  "                    --rewind/--search/--search-in/\n"
                  "                    --xrefs/--refs/--list-callees/--list-callers/\n"
                  "                    --path/--dot/--transitive/--db-decompile\n"
                  "                    (ELF32-only features)\n"
+                 "  --arch NAME       with --image --raw: architecture of the\n"
+                 "                    flat binary (rv32|rv64|x86|x64|arm|\n"
+                 "                    aarch64; default rv32). Container\n"
+                 "                    formats carry their own arch\n"
                  "  --xrefs           list data references (objects/strings) per function\n"
                  "  --refs TARGET     list functions referencing TARGET (name or address)\n"
                  "  --list-callees    list callee edges (--func/--all)\n"
@@ -84,12 +91,16 @@ void usage() {
                  "  --path FROM TO    print a call path between two functions\n"
                  "  --dot             export the call graph as Graphviz DOT\n"
                  "  --emulate FUNC [ARG ...]\n"
-                 "                    run FUNC in the RV32IMC interpreter;\n"
-                 "                    up to 8 numeric args go to a0..a7\n"
+                 "                    run FUNC in the target's interpreter\n"
+                 "                    (RV32IMC on ELF inputs; Arm64Emu on\n"
+                 "                    AArch64 --image inputs, X64Emu on\n"
+                 "                    x86-64 --image inputs); up to 8\n"
+                 "                    numeric args go to the ABI argument\n"
+                 "                    registers (a0..a7 / x0..x7 / rdi..)\n"
                  "  --gdb PORT        start a GDB Remote Serial Protocol server\n"
                  "                    on 127.0.0.1:PORT (0 = ephemeral) instead of\n"
                  "                    decompiling: the ELF loads exactly like\n"
-                 "                    --emulate and the emulator is primed at\n"
+                 "                    --emulate and the RV32 emulator is primed at\n"
                  "                    --emulate/--func's target (or the ELF entry\n"
                  "                    point when neither is given; trailing\n"
                  "                    --emulate args still fill a0..a7). Single\n"
@@ -278,7 +289,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     std::string pathFrom;
     std::string pathTo;
     std::string emulateWanted;
-    std::vector<uint32_t> emuArgs;
+    std::vector<Addr> emuArgs;
     bool collectEmuArgs = false;
     std::vector<std::pair<std::string, std::string>> renames;
     // --save. Externals have no address, so symbolNames cannot capture
@@ -287,6 +298,8 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     std::vector<std::pair<std::string, std::string>> typeSpecs;
     std::optional<Addr> rawBase;
     bool imageMode = false;
+    std::string archName;
+    bool archSet = false;
     bool xrefsOut = false;
     std::optional<std::string> refsTarget;
     std::string savePath;
@@ -401,6 +414,16 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
             rawBase = base;
         } else if (arg == "--image") {
             imageMode = true;
+        } else if (arg == "--arch") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --arch requires an architecture name\n";
+                exitCode = 2; return false;
+            }
+            archName = argv[++i];
+            archSet = true;
+        } else if (arg.rfind("--arch=", 0) == 0) {
+            archName = arg.substr(6);
+            archSet = true;
         } else if (arg == "--xrefs") {
             xrefsOut = true;
         } else if (arg == "--refs") {
@@ -996,7 +1019,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
         } else if (collectEmuArgs) {
             Addr value = 0;
             if (emuArgs.size() < 8 && parseAddress(arg, value)) {
-                emuArgs.push_back(static_cast<uint32_t>(value));
+                emuArgs.push_back(value);
             } else if (path.empty() && !parseAddress(arg, value)) {
                 // Non-numeric token (or 8 args already collected): the
                 // input path, not another argument.
@@ -1052,6 +1075,15 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.typeSpecs = typeSpecs;
     opt.rawBase = rawBase;
     opt.imageMode = imageMode;
+    if (archSet) {
+        dc::ArchId archId;
+        if (archName.empty() || !parseArchHint(archName, archId)) {
+            std::cerr << "error: --arch must be one of: rv32, rv64, x86, "
+                         "x64, arm, aarch64\n";
+            exitCode = 2; return false;
+        }
+        opt.archHint = archId;
+    }
     opt.xrefsOut = xrefsOut;
     opt.refsTarget = refsTarget;
     opt.savePath = savePath;
@@ -1160,7 +1192,12 @@ int runGdbCli(CliOptions& opt, uint32_t port) {
     // Third arg: the input ELF path is served to GDB over
     // qXfer:exec-file:read so `info files`/solib bookkeeping see a real
     // exec-file instead of an anonymous stub target.
-    return server.serve(entry, opt.emuArgs, opt.path);
+    // GdbRspServer::serve takes RV32-width args; truncate the full-width
+    // emuArgs (only the low 32 bits reach a0..a7 anyway).
+    std::vector<uint32_t> gdbArgs;
+    gdbArgs.reserve(opt.emuArgs.size());
+    for (Addr a : opt.emuArgs) gdbArgs.push_back(static_cast<uint32_t>(a));
+    return server.serve(entry, gdbArgs, opt.path);
 }
 
 }  // namespace clidetail

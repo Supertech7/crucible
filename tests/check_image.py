@@ -132,13 +132,23 @@ def main() -> int:
           f"--image --raw failed: {d.stderr.decode()}")
 
     # 11. Unsupported-flag rejection matrix (all must fail, nonzero rc).
-    for extra in (["--emulate", "add"], ["--load", "x.reproj"],
+    #     --emulate is NOT in this list: it is supported per-arch
+    #     (AArch64/x86-64 engines, RV32 via ElfFile) — see
+    #     emulate_image_checks. On the RV64 fixture it must still fail,
+    #     but with the engine-missing error rather than the flag matrix.
+    for extra in (["--load", "x.reproj"],
                   ["--save", "x.reproj"], ["--search", "add"],
                   ["--xrefs"], ["--list-callees"], ["--dot"],
                   ["--db-decompile", "x.reproj"]):
         d = run(args.decomp, "--image", *extra, rv64)
         check(d.returncode != 0 and b"--image does not support" in d.stderr,
               f"--image {extra[0]} was not rejected: rc={d.returncode}")
+
+    # 11b. --emulate on an arch with no engine (RV64) fails cleanly.
+    d = run(args.decomp, "--image", "--emulate", "add", rv64)
+    check(d.returncode != 0 and b"no execution engine" in d.stderr,
+          f"--image --emulate on rv64 not rejected: rc={d.returncode} "
+          f"err={d.stderr.decode()}")
 
     # 12. Missing file fails cleanly.
     d = run(args.decomp, "--image", os.path.join(
