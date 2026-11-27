@@ -14,8 +14,10 @@
 #include <QAction>
 #include <QCloseEvent>
 #include <QFileDialog>
+#include <QInputDialog>
 #include <QKeySequence>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QMenuBar>
 #include <QSettings>
@@ -31,6 +33,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             this, &MainWindow::onImageLoadFailed);
     connect(functionsDock_, &FunctionListDock::functionActivated,
             this, &MainWindow::onFunctionActivated);
+    connect(functionsDock_, &FunctionListDock::renameRequested,
+            this, &MainWindow::onRenameFunctionAt);
     connect(disasmView_, &LinearDisasmView::addressActivated,
             this, &MainWindow::onFunctionActivated);
     connect(stringsDock_, &StringsDock::stringActivated,
@@ -116,6 +120,16 @@ void MainWindow::buildUi() {
     QAction* exitAct = fileMenu->addAction(QStringLiteral("E&xit"));
     exitAct->setShortcut(QKeySequence::Quit);
     connect(exitAct, &QAction::triggered, this, [this] { close(); });
+
+    // Edit menu: session rename of the active function (F2, the
+    // IDA/Ghidra convention). The Functions dock's context menu reaches
+    // the same slot via renameRequested.
+    QMenu* editMenu = menuBar()->addMenu(QStringLiteral("&Edit"));
+    QAction* renameAct =
+        editMenu->addAction(QStringLiteral("&Rename Function…"));
+    renameAct->setShortcut(QKeySequence(Qt::Key_F2));
+    connect(renameAct, &QAction::triggered, this,
+            &MainWindow::onRenameFunction);
 
     // View menu: graph export for the CFG dock's current function.
     QMenu* viewMenu = menuBar()->addMenu(QStringLiteral("&View"));
@@ -295,6 +309,62 @@ void MainWindow::onStringActivated(dc::Addr addr) {
         QStringLiteral("String at 0x%1 — linear decode window")
             .arg(addr, 0, 16),
         5000);
+}
+
+void MainWindow::onRenameFunction() { onRenameFunctionAt(activeAddr_); }
+
+void MainWindow::onRenameFunctionAt(dc::Addr addr) {
+    if (!controller_->hasImage() || addr == 0) return;
+
+    // Prefill with the current display name when `addr` is a listed
+    // function entry (interior addresses just show the address).
+    QString current = QStringLiteral("sub_0x%1").arg(addr, 0, 16);
+    for (const auto& f : controller_->functions()) {
+        if (f.addr == addr) {
+            current = f.name;
+            break;
+        }
+    }
+
+    bool ok = false;
+    const QString name = QInputDialog::getText(
+        this, QStringLiteral("Rename Function"),
+        QStringLiteral("New name for function at 0x%1:")
+            .arg(addr, 0, 16),
+        QLineEdit::Normal, current, &ok);
+    if (!ok) return;
+    renameFunctionAt(addr, name);
+}
+
+bool MainWindow::renameFunctionAt(dc::Addr addr, const QString& name) {
+    if (!controller_->hasImage() || addr == 0) return false;
+    QString error;
+    if (!controller_->renameFunction(addr, name, &error)) {
+        statusBar()->showMessage(
+            QStringLiteral("Rename failed: %1").arg(error), 8000);
+        return false;
+    }
+
+    // Refresh everything derived from symbol names: the inventory
+    // always; the side views only when the renamed function is the one
+    // they are showing (queries re-issue under activeAddr_ so the
+    // stale-address guards accept the fresh results — renaming a
+    // different function must not supersede the active decompile).
+    populateFunctionList();
+    const dc::Addr renamedEntry = controller_->functionEntryFor(addr);
+    const dc::Addr activeEntry = controller_->functionEntryFor(activeAddr_);
+    if (renamedEntry != 0 && renamedEntry == activeEntry) {
+        controller_->requestDisasmFunction(activeAddr_);
+        controller_->requestDecompile(activeAddr_);
+        cfgView_->setFunction(activeAddr_);
+        refreshXrefs(activeAddr_);
+    }
+    statusBar()->showMessage(
+        QStringLiteral("Renamed function at 0x%1 -> %2")
+            .arg(addr, 0, 16)
+            .arg(name.trimmed()),
+        5000);
+    return true;
 }
 
 void MainWindow::onExportCfg() {

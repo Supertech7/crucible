@@ -1,6 +1,7 @@
 #include "FunctionListDock.hpp"
 
 #include <QLineEdit>
+#include <QMenu>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -30,6 +31,21 @@ FunctionListDock::FunctionListDock(QWidget* parent)
     connect(list_, &QListWidget::itemClicked, this,
             [this](QListWidgetItem* item) {
         emit functionActivated(item->data(Qt::UserRole).value<dc::Addr>());
+    });
+    // Context menu: rename is the only row action today; the dock just
+    // reports which function was picked.
+    list_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(list_, &QListWidget::customContextMenuRequested, this,
+            [this](const QPoint& pos) {
+        QListWidgetItem* item = list_->itemAt(pos);
+        if (!item) return;
+        QMenu menu(this);
+        QAction* renameAct =
+            menu.addAction(QStringLiteral("Rename Function…"));
+        if (menu.exec(list_->viewport()->mapToGlobal(pos)) == renameAct) {
+            emit renameRequested(
+                item->data(Qt::UserRole).value<dc::Addr>());
+        }
     });
 }
 

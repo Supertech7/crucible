@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 
 class WorkspaceController : public QObject {
     Q_OBJECT
@@ -204,6 +205,43 @@ public:
     quint64 requestDisasmFunction(dc::Addr addr);
     quint64 requestBytes(dc::Addr addr, quint64 length);
 
+    // ---- renames (session-scoped edits) ----
+    // Renames the function containing `addr` (interior addresses are
+    // resolved to the function entry). For ELF32 images backed by
+    // ElfFile this mutates the symbol tables via ElfFile::renameSymbolAt
+    // — the same path the CLI's --rename uses — so the new name flows
+    // into functions()/labelFor()/CFG names AND the next decompile
+    // (emit reads the view's symbol tables). A synthesized sub_<addr>
+    // target with no symbol row gets a discovered symbol instead.
+    //
+    // For non-ElfFile views (ELF64/PE/Mach-O via ImageProgramView,
+    // which is deliberately read-only) the rename is kept in a session
+    // override map: functions()/labelFor()/CFG names reflect it, but
+    // decompile/disassembly text keeps the original symbol spelling.
+    //
+    // The in-memory analysis ReprojDb (db_) also gets renameFunction
+    // when populated — it is ":memory:"-backed, so there is no .reproj
+    // file and therefore no .reops op-log sidecar to record into
+    // (recordDbOpsToRepros lives in src/cli, unreachable from this
+    // target). Renames are session-scoped: they die with the image.
+    // Returns false with `error` filled on invalid input or when no
+    // image is loaded.
+    bool renameFunction(dc::Addr addr, const QString& name,
+                        QString* error = nullptr);
+    // Cheap name sanity check shared by the GUI prompt and selftests:
+    // non-empty after trimming, no whitespace/control characters.
+    static bool isValidSymbolName(const QString& name);
+    // Resolves `addr` to its function entry: symbol/discovered-table
+    // hits return the symbol value, other executable addresses return
+    // `addr` itself (the synthesized sub_<addr> case), everything else
+    // returns 0. Cheap — symbol-table lookups only, no lifting.
+    dc::Addr functionEntryFor(dc::Addr addr) const;
+    // True when the active view exposes mutable symbol tables
+    // (ElfFile / ELF32): renameFunction edits flow into decompile
+    // output. False for ImageProgramView-backed images (ELF64/PE/
+    // Mach-O), where renames are session display overrides only.
+    bool hasMutableSymbols() const;
+
 signals:
     void imageLoaded(const QString& path);
     void imageLoadFailed(const QString& path, const QString& error);
@@ -224,6 +262,9 @@ signals:
                         const QVector<DisasmLine>& lines);
     void bytesFinished(quint64 requestId, dc::Addr addr,
                        const QByteArray& bytes);
+    // Emitted after a successful renameFunction(), on the GUI thread.
+    // `addr` is the resolved function entry.
+    void functionRenamed(dc::Addr addr, const QString& name);
 
 private:
     QString imagePath_;
@@ -249,8 +290,19 @@ private:
                       QString* error) const;
 
     // Display name for an address: containing/entry function symbol,
-    // else "0x<hex>".
+    // else "0x<hex>". Session rename overrides win over symbol tables.
     QString labelFor(dc::Addr addr) const;
+
+    // ---- session rename overrides ----
+    // Only populated for views with no mutation API (non-ElfFile
+    // images); ElfFile renames go straight into the symbol tables.
+    // Keyed by function entry address. When both locks are held
+    // (renameFunction), queryLock_ is taken first — never the reverse —
+    // so worker threads holding the query read lock can still resolve
+    // names while a rename waits for the write side.
+    QString overrideName(dc::Addr addr) const;
+    mutable QReadWriteLock namesLock_;
+    std::unordered_map<dc::Addr, std::string> nameOverrides_;
 
     // ---- background auto-analysis (xref db) ----
     void startAnalysis();

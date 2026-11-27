@@ -36,6 +36,13 @@ public:
     // The session controller (read-only access for tests/tools).
     WorkspaceController* controller() const { return controller_; }
 
+    // Prompt-less rename: applies WorkspaceController::renameFunction
+    // for `addr` and refreshes the docks/views. This is the code path
+    // behind Edit → Rename Function… and the Functions dock context
+    // menu; --selftest-gui drives it directly (no QInputDialog).
+    // Returns false with a status-bar message on failure.
+    bool renameFunctionAt(dc::Addr addr, const QString& name);
+
 protected:
     void closeEvent(QCloseEvent* event) override;
 
@@ -60,6 +67,8 @@ private slots:
     void onXrefsFinished(dc::Addr addr,
                          const QList<WorkspaceController::XrefRow>& rows);
     void onExportCfg();
+    void onRenameFunction();
+    void onRenameFunctionAt(dc::Addr addr);
 
 private:
     void buildUi();

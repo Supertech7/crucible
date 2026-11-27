@@ -2,6 +2,7 @@
 
 #include "dc/arch_backend.hpp"
 #include "dc/cfg.hpp"
+#include "dc/elf.hpp"
 #include "dc/passes.hpp"
 
 #include <QMetaObject>
@@ -116,6 +117,11 @@ bool WorkspaceController::openImage(const QString& path, QString* error) {
         imageView_ = std::move(newImageView);
         view_ = newView;
         imagePath_ = path;
+        // Session rename overrides are per-image.
+        {
+            QWriteLocker nlocker(&namesLock_);
+            nameOverrides_.clear();
+        }
     }
 
     emit imageLoaded(path);
@@ -209,10 +215,17 @@ QList<WorkspaceController::FunctionInfo> WorkspaceController::functions() const 
     QList<FunctionInfo> out;
     if (!view_) return out;
 
+    // One read-lock acquisition for the whole inventory: overrides are
+    // sparse, but per-row locking would still be wasteful.
+    QReadLocker nlocker(&namesLock_);
+
     const auto add = [&](const dc::ElfSymbol& s) {
         FunctionInfo fi;
         fi.addr = s.value;
         fi.name = QString::fromUtf8(s.name.c_str());
+        if (auto it = nameOverrides_.find(fi.addr);
+            it != nameOverrides_.end())
+            fi.name = QString::fromUtf8(it->second.c_str());
         if (fi.name.isEmpty()) {
             fi.name = QStringLiteral("sub_0x%1").arg(fi.addr, 0, 16);
         }
@@ -394,27 +407,140 @@ std::optional<dc::EmitDocument> WorkspaceController::decompileFunction(
 
 // ---- xrefs ----------------------------------------------------------------
 
+QString WorkspaceController::overrideName(dc::Addr addr) const {
+    QReadLocker locker(&namesLock_);
+    const auto it = nameOverrides_.find(addr);
+    return it == nameOverrides_.end()
+               ? QString()
+               : QString::fromUtf8(it->second.c_str());
+}
+
 QString WorkspaceController::labelFor(dc::Addr addr) const {
     if (!view_ || addr == 0) return QStringLiteral("0x0");
+
+    // Resolve the display base name plus the function entry the
+    // session overrides are keyed by. functionAt covers exact-start,
+    // containing-symbol, and discovered-symbol lookups.
+    dc::Addr entry = 0;
+    QString base;
+    const auto pick = [&](const dc::ElfSymbol& s) {
+        entry = s.value;
+        base = s.name.empty()
+                   ? QStringLiteral("sub_0x%1").arg(s.value, 0, 16)
+                   : QString::fromUtf8(s.name.c_str());
+    };
     if (const dc::ElfSymbol* s = view_->functionAt(addr)) {
-        if (!s->name.empty()) return QString::fromUtf8(s->name.c_str());
-        return QStringLiteral("sub_0x%1").arg(s->value, 0, 16);
+        pick(*s);
+    } else {
+        // Exact-entry lookup across the function/discovered tables
+        // (functionAt may miss size-0 symbols).
+        for (const dc::ElfSymbol* s : view_->functions()) {
+            if (s->value == addr) { pick(*s); break; }
+        }
+        if (base.isEmpty()) {
+            for (const dc::ElfSymbol& s : view_->discoveredSymbols()) {
+                if (s.value == addr) { pick(s); break; }
+            }
+        }
     }
-    // Exact-entry lookup across all symbol tables (functionAt may miss
-    // size-0 symbols that are not discovered-registered).
-    for (const dc::ElfSymbol* s : view_->functions()) {
-        if (s->value == addr)
-            return s->name.empty()
-                       ? QStringLiteral("sub_0x%1").arg(addr, 0, 16)
-                       : QString::fromUtf8(s->name.c_str());
+
+    if (base.isEmpty()) {
+        // No symbol row at all: an override may still name it.
+        const QString o = overrideName(addr);
+        return o.isEmpty() ? QStringLiteral("0x%1").arg(addr, 0, 16) : o;
     }
-    for (const dc::ElfSymbol& s : view_->discoveredSymbols()) {
-        if (s.value == addr)
-            return s.name.empty()
-                       ? QStringLiteral("sub_0x%1").arg(addr, 0, 16)
-                       : QString::fromUtf8(s.name.c_str());
+    const QString o = overrideName(entry);
+    return o.isEmpty() ? base : o;
+}
+
+// ---- renames ---------------------------------------------------------------
+
+bool WorkspaceController::isValidSymbolName(const QString& name) {
+    const QString t = name.trimmed();
+    if (t.isEmpty()) return false;
+    for (const QChar c : t) {
+        const char16_t u = c.unicode();
+        if (u <= 0x20 || u == 0x7f) return false;
     }
-    return QStringLiteral("0x%1").arg(addr, 0, 16);
+    return true;
+}
+
+dc::Addr WorkspaceController::functionEntryFor(dc::Addr addr) const {
+    if (!view_ || addr == 0) return 0;
+    dc::ElfSymbol sym;
+    QString err;
+    return functionSeed(addr, &sym, &err) ? sym.value : 0;
+}
+
+bool WorkspaceController::hasMutableSymbols() const {
+    return view_ != nullptr &&
+           dynamic_cast<dc::ElfFile*>(view_) != nullptr;
+}
+
+bool WorkspaceController::renameFunction(dc::Addr addr, const QString& name,
+                                         QString* error) {
+    if (!view_) {
+        if (error) *error = QStringLiteral("no image loaded");
+        return false;
+    }
+    const QString trimmed = name.trimmed();
+    if (!isValidSymbolName(trimmed)) {
+        if (error)
+            *error = QStringLiteral(
+                "invalid symbol name (empty or contains whitespace)");
+        return false;
+    }
+    const std::string utf8 = trimmed.toUtf8().toStdString();
+
+    // Resolve interior addresses to the function entry — symbol tables
+    // and the override map are keyed by entry.
+    dc::Addr entry = addr;
+    dc::ElfSymbol sym;
+    QString seedErr;
+    if (functionSeed(addr, &sym, &seedErr)) entry = sym.value;
+
+    bool renamed = false;
+    {
+        // Write side of queryLock_: workers read view_/db_ under the
+        // read lock, so the symbol-table mutation and the db rename
+        // must exclude in-flight queries.
+        QWriteLocker locker(&queryLock_);
+        if (dc::ElfFile* elf = dynamic_cast<dc::ElfFile*>(view_)) {
+            renamed = elf->renameSymbolAt(entry, utf8);
+            if (!renamed && elf->isExecutableAddress(entry)) {
+                // No symbol row at the entry (e.g. a synthesized
+                // sub_<addr> seed the user is naming for the first
+                // time): register a discovered symbol so the name
+                // flows into functionAt()/emission the same way
+                // Analyzer discoveries do.
+                dc::ElfSymbol d;
+                d.name = utf8;
+                d.value = entry;
+                d.info = 0x12;  // STB_GLOBAL | STT_FUNC
+                elf->addDiscoveredSymbol(d);
+                renamed = true;
+            }
+        }
+        if (db_ && analysisReady_) {
+            // Best-effort consistency for the in-memory analysis db.
+            // It is ":memory:"-backed — there is no .reproj file and
+            // no .reops sidecar to record into (recordDbOpsToRepros is
+            // in src/cli, not linked here), so the rename is
+            // session-scoped and lost when the image closes.
+            (void)db_->renameFunction(entry, utf8);
+        }
+    }
+    if (!renamed) {
+        // ImageProgramView (ELF64/PE/Mach-O) has no mutation API:
+        // session override keeps inventory/xref/CFG labels honest;
+        // pseudo-C and disassembly text keep the file's spelling.
+        QWriteLocker nlocker(&namesLock_);
+        nameOverrides_[entry] = utf8;
+        renamed = true;
+    }
+
+    emit functionRenamed(entry, trimmed);
+    return true;
 }
 
 namespace {
@@ -609,6 +735,8 @@ WorkspaceController::CfgGraph WorkspaceController::cfgForFunction(
     }
 
     g.name = QString::fromStdString(fn->name);
+    if (const QString o = overrideName(fn->address); !o.isEmpty())
+        g.name = o;
     g.entry = fn->address;
     g.ok = true;
 

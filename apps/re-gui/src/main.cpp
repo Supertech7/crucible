@@ -331,6 +331,98 @@ int selfTest(int argc, char** argv, const QString& path,
         ++failures;
     }
 
+    // ---- rename (session-scoped symbol edit) ----
+    // Exercises WorkspaceController::renameFunction end-to-end: name
+    // validation, the symbol-table mutation (ElfFile) or session
+    // override (other views), and the inventory reflection in
+    // functions(). The decompile/xref queries above ran pre-rename; a
+    // GUI refresh would re-issue them.
+    if (target != 0) {
+        const QString probe = QStringLiteral("zz_selftest_rename");
+        QString rerr;
+        const bool validOk =
+            WorkspaceController::isValidSymbolName(probe) &&
+            WorkspaceController::isValidSymbolName(
+                QStringLiteral("  spaced  "));
+        const bool invalidRejected =
+            !WorkspaceController::isValidSymbolName(QString()) &&
+            !WorkspaceController::isValidSymbolName(
+                QStringLiteral("has space")) &&
+            !WorkspaceController::isValidSymbolName(
+                QStringLiteral("tab\tname"));
+        const bool renamed =
+            controller.renameFunction(target, probe, &rerr);
+        const dc::Addr entry = controller.functionEntryFor(target);
+        bool inventoryOk = false;
+        if (renamed && entry != 0) {
+            for (const auto& f : controller.functions()) {
+                if (f.addr == entry && f.name == probe) {
+                    inventoryOk = true;
+                    break;
+                }
+            }
+        }
+        const bool badNameRejected = !controller.renameFunction(
+            target, QStringLiteral("bad name"), &rerr);
+
+        // Propagation check on mutable views (ElfFile/ELF32): emit
+        // reads the symbol tables, so a fresh decompile must contain
+        // the new name. Read-only views (ELF64/PE/Mach-O) keep the
+        // file spelling by design — the check is vacuous there.
+        bool emitOk = true;
+        if (renamed && controller.hasMutableSymbols()) {
+            // The earlier query stage connected decompileFinished
+            // lambdas that captured stack locals now out of scope;
+            // drop every controller->controller connection before
+            // re-issuing the query.
+            QObject::disconnect(&controller, nullptr, &controller,
+                                nullptr);
+            std::optional<dc::EmitDocument> rdoc;
+            QString rderr;
+            bool gotRenameDoc = false;
+            QObject::connect(
+                &controller, &WorkspaceController::decompileFinished,
+                &controller,
+                [&](dc::Addr a,
+                    const std::optional<dc::EmitDocument>& d,
+                    const QString& e) {
+                    if (a == target) {
+                        rdoc = d;
+                        rderr = e;
+                        gotRenameDoc = true;
+                    }
+                });
+            controller.requestDecompile(target);
+            if (!waitFor([&] { return gotRenameDoc; }, 120000)) {
+                std::fprintf(stderr,
+                             "selftest: rename decompile timeout\n");
+                ++failures;
+                emitOk = false;
+            } else {
+                emitOk = rdoc &&
+                         rdoc->text.find(probe.toUtf8().constData()) !=
+                             std::string::npos;
+                if (rdoc && !emitOk) {
+                    std::fprintf(stderr,
+                                 "selftest: rename emit missing name; "
+                                 "doc:\n%.400s\n",
+                                 rdoc->text.c_str());
+                }
+                if (!emitOk) ++failures;
+            }
+        }
+        std::printf("selftest: rename valid=%d invalid-rejected=%d "
+                    "applied=%d inventory=%d bad-name-rejected=%d "
+                    "emit-name=%d err=%s\n",
+                    validOk ? 1 : 0, invalidRejected ? 1 : 0,
+                    renamed ? 1 : 0, inventoryOk ? 1 : 0,
+                    badNameRejected ? 1 : 0, emitOk ? 1 : 0,
+                    rerr.toUtf8().constData());
+        if (!validOk || !invalidRejected || !renamed || !inventoryOk ||
+            !badNameRejected || !emitOk)
+            ++failures;
+    }
+
     // Synthetic crossing fixture — independent of the loaded image.
     // Columns [A] [B C] [D E] with edges A->B, A->C, B->E, C->D:
     // address order puts D above E (1 crossing); the median sweep must
@@ -506,6 +598,43 @@ int selfTestGui(int argc, char** argv, const QString& path) {
     } else {
         std::fprintf(stderr, "selftest-gui: no functions found\n");
         ++failures;
+    }
+
+    // ---- rename smoke ----
+    // Drives the same prompt-less path as Edit → Rename Function… /
+    // the Functions dock context menu (QInputDialog cannot be driven
+    // offscreen). Verifies rejection of a bad name, the controller
+    // mutation, the repopulated dock inventory (via the filter box),
+    // and — when the renamed function is the active one — that the
+    // side views re-query without corrupting state.
+    if (!funcs.isEmpty()) {
+        const dc::Addr rtarget =
+            funcs.size() > 1 ? funcs[1].addr : funcs.first().addr;
+        const QString probe = QStringLiteral("zz_gui_rename_probe");
+        QString rerr;
+        const bool rejected = !ctl->renameFunction(
+            rtarget, QStringLiteral("bad name"), &rerr);
+        const bool applied = window.renameFunctionAt(rtarget, probe);
+        const dc::Addr rentry = ctl->functionEntryFor(rtarget);
+        bool invOk = false;
+        for (const auto& f : ctl->functions()) {
+            if (f.addr == rentry && f.name == probe) {
+                invOk = true;
+                break;
+            }
+        }
+        // renameFunctionAt -> populateFunctionList rebuilt the dock;
+        // filtering by the unique probe name must leave exactly one
+        // visible row.
+        funcsDock->setFilterText(probe);
+        const int vis = funcsDock->visibleCount();
+        funcsDock->setFilterText(QString());
+        const bool dockOk = vis == 1;
+        std::printf("selftest-gui: rename rejected=%d applied=%d "
+                    "inventory=%d dock-visible=%d\n",
+                    rejected ? 1 : 0, applied ? 1 : 0, invOk ? 1 : 0,
+                    dockOk ? 1 : 0);
+        if (!rejected || !applied || !invOk || !dockOk) ++failures;
     }
 
     std::printf("selftest-gui: %s (%d failures)\n",
