@@ -2133,3 +2133,38 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(rv64_exec_difftest PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
+
+# ===========================================================================
+# x86-64 execution differential test: tests/x64_exec_difftest.py generates
+# random x86-64 programs restricted to the subset both engines implement
+# identically (integer mov/ALU/shift/rotate/bit-op, push/pop, near
+# call/ret/jmp/jcc/loop/jrcxz, cmov/setcc, xchg, inc/dec/neg/not,
+# bit-scan, bswap, xadd/cmpxchg, bt*, shld/shrd, movzx/movsx/movsxd, lea,
+# movbe/crc32, cbw-family, a small SSE2 subset), runs them under BOTH
+# Unicorn Engine (UC_ARCH_X86/UC_MODE_64 — the external semantic oracle)
+# and the X64Emu interpreter via the tests/x64_emu_run helper, then
+# compares outcome class, pc, the rax..r15 GPR file, the six modeled
+# EFLAGS bits (mask 0xCC5), and an FNV-1a memory hash. The Python side
+# exits 77 when the unicorn module or the helper binary is missing, so
+# the test skips cleanly on machines without the oracle. Self-contained
+# EOF block appended to minimize merge friction.
+# ===========================================================================
+add_executable(dc_x64_emu_run tests/x64_emu_run.cpp)
+target_link_libraries(dc_x64_emu_run PRIVATE dc_x64_emu)
+if(MINGW)
+    target_link_options(dc_x64_emu_run PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_x64_emu_run POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_x64_emu_run>")
+endif()
+
+if(Python3_Interpreter_FOUND)
+    add_test(NAME x64_exec_difftest
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/x64_exec_difftest.py
+            --emu $<TARGET_FILE:dc_x64_emu_run>
+            --cases 300 --seed 12648432)
+    set_tests_properties(x64_exec_difftest PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 120)
+endif()
