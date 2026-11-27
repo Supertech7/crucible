@@ -103,6 +103,7 @@ void collectStmtAccesses(const Stmt& stmt, AccessTable& acc,
             if (!stmt.atomic || stmt.atomicOp != AtomicOp::Lr)
                 noteConstAccess(stmt.addr, acc, true, stmt.width, arch);
             collectExprAccesses(stmt.value, acc, 0, arch);
+            collectExprAccesses(stmt.mask, acc, 0, arch);
             break;
         case StmtKind::Call:
             collectExprAccesses(stmt.callee, acc, 0, arch);

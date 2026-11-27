@@ -462,7 +462,7 @@ void scanBitfieldStmt(const Stmt& stmt, StructMap& structs,
         }
         case StmtKind::Store: {
             bool consumed = false;
-            if (!stmt.atomic && !stmt.fpSize && stmt.width >= 1 &&
+            if (!stmt.atomic && !stmt.mask && !stmt.fpSize && stmt.width >= 1 &&
                 stmt.width <= 4 &&
                 !(stmt.addr && stmt.addr->kind == Expr::Kind::Un &&
                   stmt.addr->unOp == UnOp::CsrAddr)) {
@@ -516,6 +516,7 @@ void scanBitfieldStmt(const Stmt& stmt, StructMap& structs,
                 }
                 scanBitfieldExpr(stmt.addr, structs, scan, temps, slots, 0, arch);
                 scanBitfieldExpr(stmt.value, structs, scan, temps, slots, 0, arch);
+                scanBitfieldExpr(stmt.mask, structs, scan, temps, slots, 0, arch);
             }
             break;
         }
@@ -583,6 +584,7 @@ void collectStmtRegUsePos(const Stmt& stmt, int block, int stmtIdx,
         case StmtKind::Store:
             collectRegUsePos(stmt.addr, block, stmtIdx, reg, out);
             collectRegUsePos(stmt.value, block, stmtIdx, reg, out);
+            collectRegUsePos(stmt.mask, block, stmtIdx, reg, out);
             break;
         case StmtKind::Call:
             collectRegUsePos(stmt.callee, block, stmtIdx, reg, out);
@@ -653,7 +655,7 @@ bool stmtExposesTemp(const Stmt& stmt, uint32_t reg,
         case StmtKind::Assign:
             return exprExposesTemp(stmt.value, reg, lookup);
         case StmtKind::Store: {
-            if (!stmt.atomic && !stmt.fpSize && stmt.width >= 1 &&
+            if (!stmt.atomic && !stmt.mask && !stmt.fpSize && stmt.width >= 1 &&
                 stmt.width <= 4 &&
                 !(stmt.addr && stmt.addr->kind == Expr::Kind::Un &&
                   stmt.addr->unOp == UnOp::CsrAddr) &&

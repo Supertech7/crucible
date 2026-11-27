@@ -112,6 +112,7 @@ void collectFnConstTests(const Function& fn, const ArchInfo& arch,
                 case StmtKind::Store:
                     collectConstTests(s.addr, arch, tests);
                     collectConstTests(s.value, arch, tests);
+                    collectConstTests(s.mask, arch, tests);
                     break;
                 case StmtKind::Call:
                     collectConstTests(s.callee, arch, tests);

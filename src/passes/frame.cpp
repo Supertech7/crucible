@@ -256,6 +256,15 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
                     }
                     break;
                 case StmtKind::Store: {
+                    if (stmt.mask) {
+                        // Per-lane conditional store: it neither proves a
+                        // slot width nor may be promoted to a slot assign.
+                        if (!checkExpr(stmt.addr, false) ||
+                            !checkExpr(stmt.value, false) ||
+                            !checkExpr(stmt.mask, false))
+                            ok = false;
+                        break;
+                    }
                     int64_t off;
                     const int m = matchAddr(stmt.addr, stmt.width, off);
                     if (m == 1) {
@@ -395,6 +404,9 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
             if (stmt.kind == StmtKind::Store) {
                 int64_t off;
                 bool promoted = false;
+                // Masked stores are per-lane conditional writes: they can
+                // never become an unconditional slot-register assign.
+                if (!stmt.mask) {
                 for (const auto& [r, fo] : validFp) {
                     if (fpOffsetOf(stmt.addr, r, fo, off, arch) &&
                         promotable(off, stmt.width)) {
@@ -414,9 +426,11 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
                     kept.push_back(std::move(promoted_));
                     promoted = true;
                 }
+                }
                 if (promoted) continue;
                 stmt.addr = rewrite(stmt.addr, cur);
                 stmt.value = rewrite(stmt.value, cur);
+                stmt.mask = rewrite(stmt.mask, cur);
             } else if (stmt.kind == StmtKind::Assign) {
                 stmt.value = rewrite(stmt.value, cur);
             } else if (stmt.kind == StmtKind::Call) {
@@ -473,7 +487,8 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
                     }
                 } else if (stmt.kind == StmtKind::Store) {
                     if (exprReadsReg(stmt.addr, S) || exprReadsReg(stmt.addr, Ru) ||
-                        exprReadsReg(stmt.value, S) || exprReadsReg(stmt.value, Ru)) {
+                        exprReadsReg(stmt.value, S) || exprReadsReg(stmt.value, Ru) ||
+                        exprReadsReg(stmt.mask, S) || exprReadsReg(stmt.mask, Ru)) {
                         closed = false;
                     }
                 } else if (stmt.kind == StmtKind::Call) {

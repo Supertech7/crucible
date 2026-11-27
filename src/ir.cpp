@@ -1782,6 +1782,7 @@ void collectStmtReads(const Stmt& stmt, std::unordered_set<uint32_t>& reads) {
         case StmtKind::Store:
             collectReads(stmt.addr, reads);
             collectReads(stmt.value, reads);
+            collectReads(stmt.mask, reads);
             break;
         case StmtKind::Call:
             collectReads(stmt.callee, reads);
@@ -1959,6 +1960,7 @@ void collectStmtImms(const Stmt& stmt, std::unordered_set<Addr>& imms) {
         case StmtKind::Store:
             collectExprImms(stmt.addr, imms);
             collectExprImms(stmt.value, imms);
+            collectExprImms(stmt.mask, imms);
             break;
         case StmtKind::Call:
             collectExprImms(stmt.callee, imms);
@@ -2155,6 +2157,18 @@ Stmt Stmt::makeAtomicStore(ExprPtr addr, ExprPtr value, AtomicOp op) {
     s.width = 4;
     s.atomic = true;
     s.atomicOp = op;
+    return s;
+}
+
+Stmt Stmt::makeMaskedStore(ExprPtr addr, ExprPtr value, uint32_t width,
+                           ExprPtr mask, uint32_t maskElemBytes) {
+    Stmt s;
+    s.kind = StmtKind::Store;
+    s.addr = std::move(addr);
+    s.value = std::move(value);
+    s.width = width;
+    s.mask = std::move(mask);
+    s.maskElemBytes = maskElemBytes;
     return s;
 }
 

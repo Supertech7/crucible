@@ -110,6 +110,7 @@ uint32_t nextFreeTmpReg(const Function& fn, const ArchInfo& arch) {
                 case StmtKind::Store:
                     noteExpr(s.addr);
                     noteExpr(s.value);
+                    noteExpr(s.mask);
                     break;
                 case StmtKind::Call:
                     noteExpr(s.callee);
@@ -493,7 +494,7 @@ bool classifyConstStore(const Stmt& s, ConstCand& c, const ArchInfo& arch) {
         c.dst = s.dst;
         return true;
     }
-    if (s.kind == StmtKind::Store && !s.atomic && s.fpSize == 0 && s.addr &&
+    if (s.kind == StmtKind::Store && !s.atomic && !s.mask && s.fpSize == 0 && s.addr &&
         s.value && (s.width == 1 || s.width == 2 || s.width == 4)) {
         uint32_t v;
         if (!constInitValue(s.value, v, arch)) return false;

@@ -111,6 +111,7 @@ void countStmtUses(const Stmt& stmt, int block, int stmtIdx, const SsaForm& ssa,
         case StmtKind::Store:
             countVersionUses(stmt.addr, block, stmtIdx, ssa, counts, unresolved, clobberReads);
             countVersionUses(stmt.value, block, stmtIdx, ssa, counts, unresolved, clobberReads);
+            countVersionUses(stmt.mask, block, stmtIdx, ssa, counts, unresolved, clobberReads);
             break;
         case StmtKind::Call: {
             countVersionUses(stmt.callee, block, stmtIdx, ssa, counts, unresolved, clobberReads);
@@ -457,8 +458,15 @@ void transferStoreFacts(const BasicBlock& block, std::vector<MemFact>& facts, co
                 killFactReads(facts, stmt.dst, arch);
                 break;
             case StmtKind::Store:
-                applyStoreFact(facts, stmt.addr, stmt.value, stmt.width,
-                               stmt.fpSize, !stmt.atomic, arch);
+                if (stmt.mask) {
+                    // Masked store: which bytes are written is
+                    // data-dependent, so no fact survives — a later load
+                    // may observe either the old or the new lane value.
+                    facts.clear();
+                } else {
+                    applyStoreFact(facts, stmt.addr, stmt.value, stmt.width,
+                                   stmt.fpSize, !stmt.atomic, arch);
+                }
                 break;
             case StmtKind::Call:
             case StmtKind::Syscall:
@@ -539,8 +547,13 @@ void forwardStoresAcrossBlocks(Function& fn, const ArchInfo& arch) {
                 case StmtKind::Store:
                     stmt.addr = forwardLoadsWithFacts(stmt.addr, facts);
                     stmt.value = forwardLoadsWithFacts(stmt.value, facts);
-                    applyStoreFact(facts, stmt.addr, stmt.value, stmt.width,
-                                   stmt.fpSize, !stmt.atomic, arch);
+                    stmt.mask = forwardLoadsWithFacts(stmt.mask, facts);
+                    if (stmt.mask) {
+                        facts.clear();
+                    } else {
+                        applyStoreFact(facts, stmt.addr, stmt.value, stmt.width,
+                                       stmt.fpSize, !stmt.atomic, arch);
+                    }
                     break;
                 case StmtKind::Call:
                     stmt.callee = forwardLoadsWithFacts(stmt.callee, facts);
@@ -671,7 +684,8 @@ bool detectVarArgs(const Function& fn, const ArchInfo& arch) {
                     break;
                 case StmtKind::Store:
                     // Raw register-save-area store: `sw aN, off(base)`.
-                    if (!s.fpSize && s.width == 4 && s.addr) {
+                    // Masked stores (x86 scatter lanes) never match.
+                    if (!s.mask && !s.fpSize && s.width == 4 && s.addr) {
                         int idx;
                         if (argIdxOf(s.value, idx)) {
                             for (uint32_t base : saveBases) {
@@ -837,6 +851,7 @@ bool detectVarArgs(const Function& fn, const ArchInfo& arch) {
                     checkAddr(s.addr);
                     walkExpr(s.addr);
                     walkExpr(s.value);
+                    walkExpr(s.mask);
                     break;
                 case StmtKind::Call:
                     walkExpr(s.callee);
@@ -1035,6 +1050,7 @@ void stmtUseContexts(const Stmt& s, std::unordered_set<uint32_t>& addr,
                 addr.insert(va.begin(), va.end());
                 valueReadsOf(s.value, esc, arch);
             }
+            if (s.mask) valueReadsOf(s.mask, esc, arch);
             break;
         case StmtKind::Call:
             if (s.callee) {

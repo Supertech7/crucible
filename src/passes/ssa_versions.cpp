@@ -399,6 +399,7 @@ void coalescePseudoRegs(
                 case StmtKind::Store:
                     blockReads(s.addr);
                     blockReads(s.value);
+                    blockReads(s.mask);
                     break;
                 case StmtKind::Call:
                     blockReads(s.callee);

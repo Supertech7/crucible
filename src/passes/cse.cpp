@@ -79,6 +79,7 @@ void eliminateCrossBlockCse(Function& fn, const ArchInfo& arch) {
                 }
                 case StmtKind::Store:
                     stmt.value = xcseRewrite(stmt.value, avail, cand);
+                    stmt.mask = xcseRewrite(stmt.mask, avail, cand);
                     break;
                 case StmtKind::Call:
                     for (auto& arg : stmt.args) arg = xcseRewrite(arg, avail, cand);

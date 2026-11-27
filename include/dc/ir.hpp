@@ -398,6 +398,21 @@ struct Stmt {
     // CSE'd as ordinary loads/stores.
     bool atomic = false;
     AtomicOp atomicOp = AtomicOp::Lr;
+    // Store only: per-lane writemask predicate (AVX-512 {k} masked stores
+    // and scatter lanes lifted by the x86-64 lifter). nullptr =
+    // unconditional store — every pre-existing form. When set, `mask` is
+    // a bitmask expression: bit i gates lane i of the access, where lane
+    // i covers bytes [i*maskElemBytes, (i+1)*maskElemBytes) of the
+    // `width`-byte region starting at `addr` and value bits
+    // [i*maskElemBytes*8, ...). A lane whose mask bit is 0 leaves memory
+    // unchanged. `maskElemBytes` is the lane stride in bytes (a power of
+    // two dividing `width`); maskElemBytes == width means a single-lane
+    // predicate (scatter lanes: `mask` is then just a 0/1 expression).
+    // Masked stores are side effects like atomic stores: passes never
+    // eliminate, forward, CSE, or merge them, and emulators that cannot
+    // honor the mask must reject them (see Arm64Emu::execStmt).
+    ExprPtr mask;
+    uint32_t maskElemBytes = 0;
 
     // Call
     ExprPtr callee;
@@ -430,6 +445,12 @@ struct Stmt {
     // RV32A atomic RMW (width is always 4 on RV32). `value` is the rs2
     // operand — nullptr for lr.w, which has no rs2.
     static Stmt makeAtomicStore(ExprPtr addr, ExprPtr value, AtomicOp op);
+    // Per-lane predicated store (see the `mask` field comment).
+    // `maskElemBytes` is the lane stride in bytes; it must be a nonzero
+    // divisor of `width` (pass `width` itself for a single-lane
+    // predicate).
+    static Stmt makeMaskedStore(ExprPtr addr, ExprPtr value, uint32_t width,
+                                ExprPtr mask, uint32_t maskElemBytes);
     static Stmt makeCall(ExprPtr callee, std::vector<ExprPtr> args);
     static Stmt makeSyscall(uint32_t number);
 };

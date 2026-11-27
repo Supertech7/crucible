@@ -3426,7 +3426,7 @@ public:
                         shapeOk = false;
                         break;
                     }
-                } else if (s.kind != StmtKind::Store || s.atomic ||
+                } else if (s.kind != StmtKind::Store || s.atomic || s.mask ||
                            s.fpSize != 0) {
                     shapeOk = false;
                     break;

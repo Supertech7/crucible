@@ -398,6 +398,7 @@ void rewriteFunctionExprs(Function& fn, const RulePool& pool,
                 case StmtKind::Store:
                     rw(s.addr);
                     rw(s.value);
+                    rw(s.mask);
                     break;
                 case StmtKind::Call:
                     rw(s.callee);
@@ -638,6 +639,7 @@ void recoverArithIdioms(Function& fn, const ArchInfo& arch) {
                 case StmtKind::Store:
                     stmt.addr = rw(stmt.addr, i);
                     stmt.value = rw(stmt.value, i);
+                    stmt.mask = rw(stmt.mask, i);
                     break;
                 case StmtKind::Call:
                     stmt.callee = rw(stmt.callee, i);
@@ -714,6 +716,7 @@ void recoverArithIdioms(Function& fn, const ArchInfo& arch) {
                 case StmtKind::Store:
                     collectReads(s.addr, live);
                     collectReads(s.value, live);
+                    collectReads(s.mask, live);
                     break;
                 case StmtKind::Call:
                 case StmtKind::Syscall: {
@@ -749,6 +752,7 @@ void foldPow2DivRem(Function& fn, const ArchInfo& arch) {
                 case StmtKind::Store:
                     s.addr = foldDivRemExpr(s.addr, defs, i, block.stmts, 0, arch);
                     s.value = foldDivRemExpr(s.value, defs, i, block.stmts, 0, arch);
+                    s.mask = foldDivRemExpr(s.mask, defs, i, block.stmts, 0, arch);
                     break;
                 case StmtKind::Call:
                     s.callee = foldDivRemExpr(s.callee, defs, i, block.stmts, 0, arch);

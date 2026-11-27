@@ -250,7 +250,7 @@ int countRegReads(const ExprPtr& e, uint32_t r, const ArchInfo& arch) {
 int countStmtRegReads(const Stmt& stmt, uint32_t r, const ArchInfo& arch) {
     switch (stmt.kind) {
         case StmtKind::Assign: return countRegReads(stmt.value, r, arch);
-        case StmtKind::Store: return countRegReads(stmt.addr, r, arch) + countRegReads(stmt.value, r, arch);
+        case StmtKind::Store: return countRegReads(stmt.addr, r, arch) + countRegReads(stmt.value, r, arch) + countRegReads(stmt.mask, r, arch);
         case StmtKind::Call: {
             int n = countRegReads(stmt.callee, r, arch);
             for (const auto& a : stmt.args) n += countRegReads(a, r, arch);
@@ -313,6 +313,7 @@ void replaceStmtRegRead(Stmt& stmt, uint32_t r, const ExprPtr& repl, const ArchI
         case StmtKind::Store:
             stmt.addr = replaceRegReads(stmt.addr, r, repl, arch);
             stmt.value = replaceRegReads(stmt.value, r, repl, arch);
+            stmt.mask = replaceRegReads(stmt.mask, r, repl, arch);
             break;
         case StmtKind::Call:
             stmt.callee = replaceRegReads(stmt.callee, r, repl, arch);

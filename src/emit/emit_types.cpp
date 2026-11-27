@@ -131,6 +131,7 @@ void scanAccessStmt(const Stmt& s, const ProgramView& elf,
             }
             scanAccessExpr(s.addr, elf, widths, arch);
             scanAccessExpr(s.value, elf, widths, arch);
+            scanAccessExpr(s.mask, elf, widths, arch);
             break;
         case StmtKind::Call:
             scanAccessExpr(s.callee, elf, widths, arch);

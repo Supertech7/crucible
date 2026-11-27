@@ -374,6 +374,10 @@ bool Arm64Emu::execStmt(const Stmt& s, const arm64::Insn& insn, Addr pc) {
             return true;
         }
         case StmtKind::Store: {
+            // Per-lane masked stores (x86 AVX-512) are not modeled: the
+            // ARM64 lifter never produces them, but refuse rather than
+            // execute an unconditional write if one ever appears.
+            if (s.mask) return false;
             uint64_t addr = 0, val = 0;
             if (!evalExpr(s.addr, addr)) return false;
             if (!evalExpr(s.value, val)) return false;

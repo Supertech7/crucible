@@ -611,6 +611,8 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
             } else if (stmt.kind == StmtKind::Store) {
                 scanCmp(stmt.value);   // stmt.addr is address context
                 scanArithTree(stmt.value);
+                scanCmp(stmt.mask);
+                scanArithTree(stmt.mask);
             } else if (stmt.kind == StmtKind::Call) {
                 scanCmp(stmt.callee);
                 for (const auto& arg : stmt.args) {

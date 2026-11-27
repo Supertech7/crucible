@@ -77,7 +77,8 @@
 //     (VEX.128 + VEX.256) — per-lane Select(maskMSB, Load(addr_i),
 //     oldLane) merged by Concat; see liftGather for the documented
 //     approximations (masked-off lanes still carry a Load node).
-//     Scatter has no VEX encoding (AVX-512 EVEX-only, rejected).
+//     Scatter has no VEX encoding (AVX-512 EVEX-only; lifted under
+//     EVEX below).
 //     ymmN state = xmmN (low 128, id 0x4000+N) + pseudo kYmmHiBase+N
 //     (high 128) — see YMM STATE below. VEX.128 writes zero the ymm
 //     upper half (post-pass in run()); legacy SSE preserves it.
@@ -89,7 +90,9 @@
 //     (vpcmpeq*/vpcmpgt*), imm and variable packed shifts
 //     (vpsll*/vpsrl*/vpsra* w/d/q), kmov*, embedded broadcast
 //     ({1toN}) memory operands, and {k}/{k}{z} writemasking.
-//     zmmN state = xmmN + kYmmHiBase+N + kZmmHi2Base+N +
+//     Masked stores (vmovdqu*/vmovdqa* [mem]{k}) and scatters
+//     (vpscatter*/vscatter*) lift through Stmt::mask per-lane store
+//     predicates. zmmN state = xmmN + kYmmHiBase+N + kZmmHi2Base+N +
 //     kZmmHi3Base+N (four 128-bit chunks); k0..k7 masks are
 //     kMaskBase+0..7. Writes zero every chunk above the vector
 //     length (EVEX zeroes to MAXVL=512). All 32 lanes are modeled —
@@ -105,11 +108,9 @@
 // Still opaque: most MMX arithmetic, fsincos/fxam/fbld/fbstp and the
 // x87 env save/restore family, most other packed shuffles/minmax/
 // extends/packs, remaining horizontal ops (XOP phadd variants),
-// gather-prefetch hints (vgatherpf*/vscatterpf*), every scatter and
-// masked store (per-lane conditional memory writes — Stmt::Store is
-// unconditional), non-default embedded rounding ({rd/ru/rz-sae}),
-// permutes/converts and all other EVEX forms outside the whitelist
-// above, plus all MVEX/KNC encodings, xsave
+// gather-prefetch hints (vgatherpf*/vscatterpf*), non-default embedded
+// rounding ({rd/ru/rz-sae}), permutes/converts and all other EVEX forms
+// outside the whitelist above, plus all MVEX/KNC encodings, xsave
 // family, monitor/mwait, ...
 //
 // FLAGS MODEL (lazy EFLAGS): ALU ops assign pseudo-registers
@@ -6779,12 +6780,12 @@ struct Lifter {
     // [383:256]) and kZmmHi3Base+N (bits [511:384]) — see
     // x64_common.hpp. k0..k7 writemask registers are 64-bit pseudos
     // kMaskBase+0..7. All 32 lanes (xmm/ymm/zmm 0..31) are modeled.
-    // Still opaque: masked stores (the IR Store is all-or-nothing —
-    // a masked-off element must not be written at all, which no Stmt
-    // form can express), scatters (per-lane conditional stores, same
-    // limitation), {rd-sae}/{ru-sae}/{rz-sae} embedded rounding (the IR
-    // has no rounding-mode operand — see liftEvex), every mnemonic
-    // outside the whitelist, and all MVEX/KNC encodings.
+    // Masked STORES are lifted through Stmt::mask (per-lane predicate,
+    // see liftEvexMove) and scatters as one masked Store per lane (see
+    // liftEvexScatter). Still opaque: {rd-sae}/{ru-sae}/{rz-sae}
+    // embedded rounding (the IR has no rounding-mode operand — see
+    // liftEvex), every mnemonic outside the whitelist, and all
+    // MVEX/KNC encodings.
     //
     // Masking: {k} merge keeps the old destination element, {k}{z}
     // zeroes it — applied per element inside evexApplyMask as
@@ -7155,9 +7156,9 @@ struct Lifter {
 
     // EVEX packed moves: VMOVDQU8/16/32/64 and VMOVDQA32/64 — plain
     // copies/loads/stores at 128/256/512 bits. Masked loads merge or
-    // zero per element; masked STORES are rejected (the IR Store is
-    // all-or-nothing). A {1toN} broadcast memory source replicates one
-    // element across the vector.
+    // zero per element; masked STORES emit one Stmt::Store carrying the
+    // k-register as a per-lane predicate (see Stmt::mask). A {1toN}
+    // broadcast memory source replicates one element across the vector.
     bool liftEvexMove(uint32_t maskId, bool maskZero, bool hasBcast) {
         int eb = 0;
         switch (insn.mnemonic) {
@@ -7172,9 +7173,6 @@ struct Lifter {
         if (vis.size() != 2) return false;
         const ZydisDecodedOperand& d = *vis[0];
         const ZydisDecodedOperand& s = *vis[1];
-        // Masked stores cannot be expressed — keep them opaque.
-        if (maskId != 0 && d.type == ZYDIS_OPERAND_TYPE_MEMORY)
-            return false;
         int vl = 0;
         int contD = 0, contS = 0;
         const bool dReg = evexRegLane(d, contD) >= 0;
@@ -7199,8 +7197,23 @@ struct Lifter {
         }
         ExprPtr val = readEvex(s, vl, hasBcast);
         if (!val) return false;
+        if (maskId != 0 &&
+            d.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+            d.mem.type == ZYDIS_MEMOP_TYPE_MEM) {
+            // Masked store: one Store whose `mask` predicate gates each
+            // eb-bit element lane. The {z} flag is meaningless for stores
+            // (masked-off lanes keep memory either way), so maskZero is
+            // ignored here.
+            ExprPtr a = addrExpr(d);
+            if (!a) return false;
+            out.stmts.push_back(Stmt::makeMaskedStore(
+                std::move(a), std::move(val),
+                static_cast<uint32_t>(vl / 8), regE(maskId),
+                static_cast<uint32_t>(eb / 8)));
+            return true;
+        }
         if (maskId != 0) {
-            // Masked load (dst is a register — stores rejected above).
+            // Masked load (dst is a register — stores handled above).
             val = evexApplyMask(d, val, vl, eb, maskId, maskZero);
             if (!val) return false;
         }
@@ -7760,9 +7773,8 @@ struct Lifter {
     // gathers, masked-off lanes still carry a (dead under the Select)
     // Load node — the IR cannot express predicated loads.
     //
-    // Scatter (VPSCATTER*/VSCATTER*) is intentionally absent: each
-    // lane is a conditional store and Stmt::Store is unconditional —
-    // there is no per-lane store masking in the IR.
+    // Scatter (VPSCATTER*/VSCATTER*) lives in liftEvexScatter below:
+    // each lane is a conditional store expressed via Stmt::mask.
     bool liftEvexGather(uint32_t maskId, bool maskZero,
                         bool hasBcast) {
         const ZydisMnemonic m = insn.mnemonic;
@@ -7862,6 +7874,129 @@ struct Lifter {
         return true;
     }
 
+    // EVEX scatters: VPSCATTERDD/DQ/QD/QQ and VSCATTERDPS/DPD/QPS/QPD.
+    // vis = [VSIB mem, src vec] after the writemask operand was stripped
+    // (the memory destination comes first in Intel order). Each lane i
+    // stores dataBits of the source vector to
+    // base + sext(idx_i)*scale + disp, predicated on k-mask bit i. The
+    // IR Store carries a single address, so a scatter lifts to one
+    // masked Stmt::Store per lane (Stmt::mask = the lane's 0/1
+    // predicate). {z} is meaningless for stores and ignored; an
+    // unmasked scatter (maskId == 0) emits unconditional lane stores.
+    // The index-vector width rule matches liftEvexGather: forms whose
+    // index vector is too narrow for the lane count stay opaque.
+    bool liftEvexScatter(uint32_t maskId, bool maskZero,
+                         bool hasBcast) {
+        // {z} is meaningless for stores: masked-off lanes keep memory.
+        (void)maskZero;
+        const ZydisMnemonic m = insn.mnemonic;
+        // Index element width: *QD/*QQ/*QPS/*QPD carry qword indices,
+        // everything else dword indices (same rule as liftGather).
+        const bool idx64 =
+            (m == ZYDIS_MNEMONIC_VPSCATTERQD ||
+             m == ZYDIS_MNEMONIC_VPSCATTERQQ ||
+             m == ZYDIS_MNEMONIC_VSCATTERQPS ||
+             m == ZYDIS_MNEMONIC_VSCATTERQPD);
+        const int idxBits = idx64 ? 64 : 32;
+        // Data element width: the *DQ/*QQ/*DPD/*QPD forms store qwords.
+        const bool data64 =
+            (m == ZYDIS_MNEMONIC_VPSCATTERDQ ||
+             m == ZYDIS_MNEMONIC_VPSCATTERQQ ||
+             m == ZYDIS_MNEMONIC_VSCATTERDPD ||
+             m == ZYDIS_MNEMONIC_VSCATTERQPD);
+        const int dataBits = data64 ? 64 : 32;
+        if (hasBcast || vis.size() != 2) return false;
+        // Locate the VSIB memory operand and the source vector operand
+        // without assuming their order.
+        const ZydisDecodedOperand* memOp = nullptr;
+        const ZydisDecodedOperand* srcOp = nullptr;
+        for (const ZydisDecodedOperand* o : vis) {
+            if (o->type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                o->mem.type == ZYDIS_MEMOP_TYPE_VSIB) {
+                memOp = o;
+            } else {
+                srcOp = o;
+            }
+        }
+        if (!memOp || !srcOp) return false;
+        const ZydisDecodedOperand& mem = *memOp;
+        const ZydisDecodedOperand& s = *srcOp;
+        int cont = 0;
+        const int lane = evexRegLane(s, cont);
+        if (lane < 0) return false;
+        const int vl = operandWidthBits(s);
+        if (vl != cont || vl % dataBits != 0) return false;
+        const int lanes = vl / dataBits;
+
+        // VSIB index vector (register only — never memory).
+        ExprPtr idxV = readEvexVectorReg(mem.mem.index);
+        if (!idxV) return false;
+        int idxCont = 0;
+        {
+            const ZydisRegister r = mem.mem.index;
+            if (r >= ZYDIS_REGISTER_ZMM0 && r <= ZYDIS_REGISTER_ZMM31)
+                idxCont = 512;
+            else if (r >= ZYDIS_REGISTER_YMM0 &&
+                     r <= ZYDIS_REGISTER_YMM31)
+                idxCont = 256;
+            else
+                idxCont = kSimdBits;
+        }
+        if (lanes * idxBits > idxCont) return false;
+
+        ExprPtr srcV = readVecReg(lane, cont);
+        const ExprPtr kv = maskId != 0 ? regE(maskId) : ExprPtr{};
+
+        ExprPtr baseAddr;
+        bool haveBase = false;
+        const ZydisRegister base = mem.mem.base;
+        if (base == ZYDIS_REGISTER_RIP || base == ZYDIS_REGISTER_EIP) {
+            baseAddr = imm(static_cast<int64_t>(pc + insn.length));
+            haveBase = true;
+        } else if (base != ZYDIS_REGISTER_NONE) {
+            const uint32_t id = gprId(base);
+            if (id == 0) return false;
+            baseAddr = regE(id);
+            haveBase = true;
+        }
+        const int64_t disp = mem.mem.disp.has_displacement
+                                 ? mem.mem.disp.value
+                                 : 0;
+        const uint32_t scale = mem.mem.scale == 0 ? 1 : mem.mem.scale;
+        const uint32_t elemBytes = static_cast<uint32_t>(dataBits / 8);
+
+        for (int i = 0; i < lanes; ++i) {
+            ExprPtr idxLane =
+                Expr::makeExtract(idxV, i * idxBits, idxBits);
+            if (idxBits == 32)
+                idxLane = Expr::makeSignExt(std::move(idxLane), 64);
+            if (scale != 1)
+                idxLane = Expr::makeBin(BinOp::Mul, imm(scale),
+                                        std::move(idxLane));
+            ExprPtr a = haveBase
+                            ? Expr::makeBin(BinOp::Add, baseAddr,
+                                            std::move(idxLane))
+                            : std::move(idxLane);
+            if (disp != 0 || !haveBase) {
+                a = Expr::makeBin(BinOp::Add, std::move(a), imm(disp));
+            }
+            ExprPtr laneVal = simdLane(srcV, i, dataBits);
+            ExprPtr laneMask;
+            if (maskId != 0) {
+                // 0/1 predicate for k-mask bit i, built from Bin ops so
+                // SSA substitution/CSE see through it:
+                //   i == 0: kv & 1        else: (kv >> i) & 1
+                ExprPtr b = i == 0 ? kv
+                                   : Expr::makeBin(BinOp::Shr, kv, imm(i));
+                laneMask = Expr::makeBin(BinOp::And, std::move(b), imm(1));
+            }
+            out.stmts.push_back(Stmt::makeMaskedStore(
+                std::move(a), std::move(laneVal), elemBytes,
+                std::move(laneMask), elemBytes));
+        }
+        return true;
+    }
+
     // EVEX entry point: validates the encoding features the subset
     // cannot express, strips nothing (already done by the caller) and
     // dispatches on the mnemonic whitelist.
@@ -7956,10 +8091,15 @@ struct Lifter {
             case ZYDIS_MNEMONIC_VGATHERQPS:
             case ZYDIS_MNEMONIC_VGATHERQPD:
                 return liftEvexGather(maskId, maskZero, hasBcast);
-            // VPSCATTER*/VSCATTER* and the masked-store forms of
-            // vmovdqu*/vmovdqa* fall through to the opaque marker —
-            // per-lane conditional stores are not expressible (see
-            // liftEvexMove / liftEvexGather comments).
+            case ZYDIS_MNEMONIC_VPSCATTERDD:
+            case ZYDIS_MNEMONIC_VPSCATTERDQ:
+            case ZYDIS_MNEMONIC_VPSCATTERQD:
+            case ZYDIS_MNEMONIC_VPSCATTERQQ:
+            case ZYDIS_MNEMONIC_VSCATTERDPS:
+            case ZYDIS_MNEMONIC_VSCATTERDPD:
+            case ZYDIS_MNEMONIC_VSCATTERQPS:
+            case ZYDIS_MNEMONIC_VSCATTERQPD:
+                return liftEvexScatter(maskId, maskZero, hasBcast);
             default:
                 if (isKLogicMnemonic(m)) return liftKLogic(m);
                 return liftEvexAlu(maskId, maskZero, hasBcast);

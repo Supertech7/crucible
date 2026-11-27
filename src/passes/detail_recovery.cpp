@@ -932,6 +932,7 @@ void scanStmtUses(const Stmt& stmt, std::unordered_map<uint32_t, UseInfo>& uses,
         case StmtKind::Store:
             scanAddrRoot(stmt.addr, uses, static_cast<int>(stmt.width), arch);
             scanExprUses(stmt.value, false, uses);
+            scanExprUses(stmt.mask, false, uses);
             break;
         case StmtKind::Call:
             scanExprUses(stmt.callee, false, uses);

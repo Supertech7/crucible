@@ -73,8 +73,15 @@ static void ssaPropagateSweep(Function& fn, const ArchInfo& arch) {
                 case StmtKind::Store:
                     stmt.addr = forwardLoads(substituteSsa(stmt.addr, block.id, i, ssa, &useCounts, &memBarriers));
                     stmt.value = forwardLoads(substituteSsa(stmt.value, block.id, i, ssa, &useCounts, &memBarriers));
-                    applyStoreFact(mem, stmt.addr, stmt.value, stmt.width,
-                                   stmt.fpSize, !stmt.atomic, arch);
+                    stmt.mask = forwardLoads(substituteSsa(stmt.mask, block.id, i, ssa, &useCounts, &memBarriers));
+                    if (stmt.mask) {
+                        // Per-lane conditional write: which bytes change is
+                        // data-dependent, so no forwarding fact survives.
+                        mem.clear();
+                    } else {
+                        applyStoreFact(mem, stmt.addr, stmt.value, stmt.width,
+                                       stmt.fpSize, !stmt.atomic, arch);
+                    }
                     kept.push_back(std::move(stmt));
                     break;
                 case StmtKind::Call:
@@ -246,11 +253,15 @@ static void simplifyFunctionOnce(Function& fn, const ArchInfo& arch) {
             for (int i = static_cast<int>(block.stmts.size()) - 1; i >= 0; --i) {
                 const Stmt& stmt = block.stmts[i];
                 if (stmt.kind == StmtKind::Store) {
-                    if (stmt.atomic) {
+                    if (stmt.atomic || stmt.mask) {
                         // Atomics observe memory (and sc.w/AMOs write it):
                         // never dead, never a cover for earlier stores, and
                         // their read keeps earlier stores alive — so the
-                        // cover set must not survive them.
+                        // cover set must not survive them. Masked stores
+                        // are likewise never eliminated (the mask may be
+                        // all-zero at runtime, but that is not provable
+                        // here) and never cover earlier stores (a masked-off
+                        // lane leaves the old bytes in place).
                         coverAddrs.clear();
                         coverWidths.clear();
                         continue;
@@ -844,6 +855,7 @@ void markCallResults(Function& fn, const ArchInfo& arch) {
                 case StmtKind::Store:
                     addReads(stmt.addr, use[i]);
                     addReads(stmt.value, use[i]);
+                    addReads(stmt.mask, use[i]);
                     break;
                 case StmtKind::Call:
                     addReads(stmt.callee, use[i]);
@@ -938,6 +950,7 @@ void markCallResults(Function& fn, const ArchInfo& arch) {
                 case StmtKind::Store:
                     addReads(stmt.addr, live);
                     addReads(stmt.value, live);
+                    addReads(stmt.mask, live);
                     break;
                 case StmtKind::Syscall:
                     if (stmt.syscallNum <= 1) {

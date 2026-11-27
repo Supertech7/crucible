@@ -611,6 +611,45 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                     call += ", " + printer.print(stmt.value, 0);
                 return call + "); /* " + atomicOpName(stmt.atomicOp) + " */";
             }
+            // Per-lane predicated store (x86-64 AVX-512 {k} stores and
+            // scatter lanes): lane i writes only when bit i of `mask` is
+            // set. There is no single C statement for this, so emit one
+            // guarded lane store per element — lane i covers
+            // maskElemBytes bytes at addr + i*maskElemBytes and takes
+            // value bits [i*maskElemBytes*8, +maskElemBytes*8).
+            if (stmt.mask) {
+                const uint32_t eb =
+                    stmt.maskElemBytes ? stmt.maskElemBytes : stmt.width;
+                if (eb == 0 || stmt.width % eb != 0 ||
+                    stmt.width / eb > 64 || eb > 8) {
+                    return "/* masked store: unsupported lane geometry */ ;";
+                }
+                const uint64_t lanes = stmt.width / eb;
+                const int ebits = static_cast<int>(eb) * 8;
+                const std::string saddr =
+                    stmt.addr && stmt.addr->kind == Expr::Kind::Imm
+                        ? immText(stmt.addr->imm)
+                        : printer.print(stmt.addr, 0);
+                const std::string mtxt = printer.print(stmt.mask, 0);
+                std::string out;
+                for (uint64_t i = 0; i < lanes; ++i) {
+                    if (i != 0) out += "\n";
+                    out += "if (((" + mtxt + ") >> " + std::to_string(i) +
+                           ") & 1) *(" + loadType(eb, false) + " *)" +
+                           "((intptr_t)(" + saddr + ") + " +
+                           std::to_string(i * static_cast<uint64_t>(eb)) +
+                           ") = ";
+                    ExprPtr lane =
+                        (ebits >= 64 || lanes == 1)
+                            ? stmt.value
+                            : Expr::makeExtract(
+                                  stmt.value,
+                                  static_cast<int>(i * static_cast<uint64_t>(ebits)),
+                                  ebits);
+                    out += printer.print(lane, 0) + ";";
+                }
+                return out;
+            }
             // Zicsr CSR write: `csr_<name> = value;`
             if (stmt.addr && stmt.addr->kind == Expr::Kind::Un &&
                 stmt.addr->unOp == UnOp::CsrAddr) {
@@ -887,6 +926,12 @@ std::string formatStmt(const Stmt& stmt, const ArchInfo& arch) {
                        (stmt.atomicOp == AtomicOp::Lr
                             ? ""
                             : ", " + printer.print(stmt.value, 0));
+            }
+            if (stmt.mask) {
+                return "masked_store(" + printer.print(stmt.mask, 0) + ", " +
+                       std::to_string(stmt.maskElemBytes) + "B, " +
+                       printer.print(stmt.addr, 0) + ", " +
+                       printer.print(stmt.value, 0) + ")";
             }
             if (stmt.addr && stmt.addr->kind == Expr::Kind::Un &&
                 stmt.addr->unOp == UnOp::CsrAddr) {

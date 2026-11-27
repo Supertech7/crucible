@@ -669,13 +669,10 @@ int main() {
                  {0xD9, 0xFB},          // fsincos
                  {0xDB, 0x38},          // fstp tbyte [rax] (m80 unmodeled)
                  // EVEX/AVX-512 forms outside the lifted subset stay
-                 // opaque: masked stores and scatters (per-lane
-                 // conditional stores — Stmt::Store is unconditional),
-                 // non-default embedded rounding, permutes and the
-                 // gather/scatter-prefetch hints.
-                 {0x62, 0xF1, 0xFE, 0x49, 0x7F, 0x00},  // vmovdqu64 [rax]{k1},z0
-                 {0x62, 0xF1, 0x7E, 0x49, 0x7F, 0x00},  // vmovdqu32 [rax]{k1},z0
-                 {0x62, 0xF2, 0x7D, 0x49, 0xA0, 0x04, 0x90},  // vpscatterdd [rax+zmm2*4]{k1},z0
+                 // opaque: non-default embedded rounding, permutes and
+                 // the gather/scatter-prefetch hints. Masked stores and
+                 // scatters lift to per-lane predicated Stores (see the
+                 // EVEX block above).
                  {0x62, 0xF2, 0x75, 0x48, 0x36, 0xC2},  // vpermd zmm0,zmm1,zmm2
                  {0x62, 0xF1, 0x74, 0x39, 0x58, 0xC2},  // vaddps z0{k1},z1,z2 {rd-sae}
                  {0x62, 0xF1, 0x74, 0x59, 0x58, 0xC2},  // vaddps z0{k1},z1,z2 {ru-sae}
@@ -1469,6 +1466,100 @@ int main() {
         lifted({0x62, 0xF2, 0xFD, 0x09, 0x92, 0x04, 0xD0}, 0x15B50); // vgatherdpd xmm0{k1},[rax+xmm2*8]
         lifted({0x62, 0xF2, 0xFD, 0x29, 0x93, 0x04, 0xD0}, 0x15B60); // vgatherqpd ymm0{k1},[rax+ymm2*8]
         lifted({0x62, 0xF2, 0x7D, 0x4B, 0x92, 0x04, 0x90}, 0x15B70); // vgatherdps zmm0{k3},[rax+zmm2*4]
+
+        // ---- EVEX masked stores (per-lane predicated Stores) --------
+        {
+            auto countStores = [](const LiftedInsn& l) {
+                int n = 0;
+                for (const auto& s : l.stmts)
+                    if (s.kind == StmtKind::Store) ++n;
+                return n;
+            };
+            auto allStoresMasked = [](const LiftedInsn& l) {
+                for (const auto& s : l.stmts)
+                    if (s.kind == StmtKind::Store && !s.mask) return false;
+                return true;
+            };
+            // vmovdqu64 [rax]{k1}, zmm0 — 8 qword lanes, mask = k1.
+            {
+                LiftedInsn l = lifted({0x62, 0xF1, 0xFE, 0x49, 0x7F, 0x00},
+                                      0x15B80);
+                CHECK(countStores(l) == 1);
+                CHECK(allStoresMasked(l));
+            }
+            // vmovdqu64 [rax+0x40]{k1}, zmm0 — same with disp8.
+            CHECK(allStoresMasked(lifted(
+                {0x62, 0xF1, 0xFE, 0x49, 0x7F, 0x40, 0x01}, 0x15B90)));
+            // vmovdqu64 [rcx]{k2}, ymm3 — 4 lanes, mask = k2.
+            CHECK(allStoresMasked(lifted(
+                {0x62, 0xF1, 0xFE, 0x2A, 0x7F, 0x19}, 0x15BA0)));
+            // vmovdqu32 [rax]{k3}, xmm0 — 4 dword lanes, mask = k3.
+            CHECK(allStoresMasked(lifted(
+                {0x62, 0xF1, 0x7E, 0x0B, 0x7F, 0x00}, 0x15BB0)));
+            // vmovdqa64 [rax]{k1}, zmm0 / vmovdqa32 [rax]{k1}, xmm0.
+            CHECK(allStoresMasked(lifted(
+                {0x62, 0xF1, 0xFD, 0x49, 0x7F, 0x00}, 0x15BC0)));
+            CHECK(allStoresMasked(lifted(
+                {0x62, 0xF1, 0x7D, 0x09, 0x7F, 0x00}, 0x15BD0)));
+            // vmovdqu8 [rax]{k1}, zmm0 — 64 byte lanes.
+            CHECK(allStoresMasked(lifted(
+                {0x62, 0xF1, 0x7F, 0x49, 0x7F, 0x00}, 0x15BE0)));
+        }
+
+        // ---- EVEX scatters (one masked Store per lane) ---------------
+        {
+            auto countStores = [](const LiftedInsn& l) {
+                int n = 0;
+                for (const auto& s : l.stmts)
+                    if (s.kind == StmtKind::Store) ++n;
+                return n;
+            };
+            auto allStoresMasked = [](const LiftedInsn& l) {
+                for (const auto& s : l.stmts)
+                    if (s.kind == StmtKind::Store && !s.mask) return false;
+                return true;
+            };
+            // vpscatterdd zmm0{k1}, [rax+zmm2*4] — 16 dword lanes.
+            {
+                LiftedInsn l = lifted({0x62, 0xF2, 0x7D, 0x49, 0xA0, 0x04, 0x90},
+                                      0x15C10);
+                CHECK(countStores(l) == 16);
+                CHECK(allStoresMasked(l));
+            }
+            // vpscatterdd [rax+zmm2*4+disp8]{k1}, zmm0 — compressed disp.
+            CHECK(allStoresMasked(lifted(
+                {0x62, 0xF2, 0x7D, 0x49, 0xA0, 0x44, 0x90, 0x40}, 0x15C20)));
+            // vpscatterdd ymm0{k1}, [rax+ymm2*4] — 8 lanes.
+            CHECK(countStores(lifted(
+                {0x62, 0xF2, 0x7D, 0x29, 0xA0, 0x04, 0x90}, 0x15C30)) == 8);
+            // vpscatterdd xmm0{k1}, [rax+xmm2*4] — 4 lanes.
+            CHECK(countStores(lifted(
+                {0x62, 0xF2, 0x7D, 0x09, 0xA0, 0x04, 0x90}, 0x15C40)) == 4);
+            // Integer scatters, qword variants (index/data width rules):
+            // vpscatterdq zmm (dword idx, qword data) -> 8 lanes.
+            CHECK(countStores(lifted(
+                {0x62, 0xF2, 0xFD, 0x49, 0xA0, 0x04, 0x90}, 0x15C50)) == 8);
+            // vpscatterqd zmm (qword idx, dword data).
+            CHECK(allStoresMasked(lifted(
+                {0x62, 0xF2, 0x7D, 0x49, 0xA1, 0x04, 0x90}, 0x15C60)));
+            // vpscatterqq zmm (qword idx, qword data) -> 8 lanes.
+            CHECK(countStores(lifted(
+                {0x62, 0xF2, 0xFD, 0x49, 0xA1, 0x04, 0x90}, 0x15C70)) == 8);
+            // FP scatters: vscatterdps/vscatterdpd/vscatterqps/vscatterqpd.
+            CHECK(allStoresMasked(lifted(
+                {0x62, 0xF2, 0x7D, 0x49, 0xA2, 0x04, 0x90}, 0x15C80))); // dps
+            CHECK(allStoresMasked(lifted(
+                {0x62, 0xF2, 0xFD, 0x49, 0xA2, 0x04, 0x90}, 0x15C90))); // dpd
+            CHECK(allStoresMasked(lifted(
+                {0x62, 0xF2, 0x7D, 0x49, 0xA3, 0x04, 0x90}, 0x15CA0))); // qps
+            CHECK(allStoresMasked(lifted(
+                {0x62, 0xF2, 0xFD, 0x49, 0xA3, 0x04, 0x90}, 0x15CB0))); // qpd
+            // ymm/xmm forms of the FP scatters.
+            CHECK(countStores(lifted(
+                {0x62, 0xF2, 0x7D, 0x29, 0xA2, 0x04, 0x90}, 0x15CC0)) == 8);
+            CHECK(countStores(lifted(
+                {0x62, 0xF2, 0x7D, 0x09, 0xA2, 0x04, 0x90}, 0x15CD0)) == 4);
+        }
 
         // ---- embedded rounding ---------------------------------------
         {

@@ -16,6 +16,7 @@ void foldConstDataLoads(
                 case StmtKind::Store:
                     stmt.addr = foldConstDataLoad(stmt.addr, elf, 0, widths, arch);
                     stmt.value = foldConstDataLoad(stmt.value, elf, 0, widths, arch);
+                    stmt.mask = foldConstDataLoad(stmt.mask, elf, 0, widths, arch);
                     break;
                 case StmtKind::Call:
                     stmt.callee = foldConstDataLoad(stmt.callee, elf, 0, widths, arch);
