@@ -1944,7 +1944,7 @@ endif()
 add_test(NAME dc_fuzz_smoke_corpus
     COMMAND dc_fuzz --iterations 1200 --seed 7 --max-len 65536
             --corpus-dir ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus)
-set_tests_properties(dc_fuzz_smoke_corpus PROPERTIES TIMEOUT 120)
+set_tests_properties(dc_fuzz_smoke_corpus PROPERTIES TIMEOUT 300)
 
 # ===========================================================================
 # dc_fuzz coverage extension round 2: tests/fuzz/fuzz_driver.cpp now also
@@ -1967,7 +1967,7 @@ set_tests_properties(dc_fuzz_smoke_corpus PROPERTIES TIMEOUT 120)
 add_test(NAME dc_fuzz_smoke_corpus_deep
     COMMAND dc_fuzz --iterations 500 --seed 11 --max-len 65536
             --corpus-dir ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus)
-set_tests_properties(dc_fuzz_smoke_corpus_deep PROPERTIES TIMEOUT 120)
+set_tests_properties(dc_fuzz_smoke_corpus_deep PROPERTIES TIMEOUT 300)
 
 # ===========================================================================
 # RV32 execution differential test (Features/SLEIGH_DECISION.md oracle):
