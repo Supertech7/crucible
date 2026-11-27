@@ -265,6 +265,72 @@ struct DwarfRangeList {
     std::vector<DwarfRangeEntry> entries;
 };
 
+// ---- location-expression evaluation types ---------------------------------
+//
+// Semantic counterpart of formatLocExpr (declared at the end of this
+// header): evalLocExpr interprets the common DW_OP_* location forms into a
+// concrete DwarfLocValue — a register, a frame-base/CFA/register-relative
+// slot, a constant, an absolute address, implicit bytes, or a
+// DW_OP_piece/bit_piece composite — or reports DwarfLocKind::Unknown for
+// unsupported opcodes, malformed streams, and forms that need runtime
+// state (derefs, TLS, calls). Range selection over a decoded
+// DwarfLocList picks the DW_LLE entry covering an address or range —
+// DW_LLE_default_location entries (end == ~0) are the fallback — and
+// evalLocListAt combines selection + evaluation in one call. This is the
+// per-address consumer backing for the variable-location recovery the
+// locLists/rngLists tables were exposed for; DwarfFunc::locals remains
+// the whole-function path fed by collectLocSlots inside the parser.
+
+// What an evaluated location expression denotes.
+enum class DwarfLocKind : uint8_t {
+    Unknown = 0,  // unsupported/malformed/runtime-dependent form
+    Register,     // DW_OP_reg*/regx: value resides in register `reg`
+    FrameSlot,    // DW_OP_fbreg(+offset): value at frameBase + `offset`
+    CfaSlot,      // DW_OP_call_frame_cfa(+offset): value at CFA + `offset`
+    RegSlot,      // DW_OP_breg*/bregx: value at register `reg` + `offset`
+    Constant,     // lit*/const*/constx: literal `value`
+    Address,      // DW_OP_addr/addrx/GNU_encoded_addr: absolute `value`
+    Implicit,     // DW_OP_implicit_value: compile-time bytes in `bytes`
+    Pieces,       // DW_OP_piece/bit_piece composite: `pieces` list
+};
+
+// One DW_OP_piece/DW_OP_bit_piece component of a composite location.
+// Mirrors the DwarfLocValue payload fields (DWARF does not nest piece
+// operators); `sizeBits` is the piece width in bits and `bitOffset` the
+// DW_OP_bit_piece bit offset inside the piece (0 for DW_OP_piece).
+struct DwarfLocPiece {
+    DwarfLocKind kind = DwarfLocKind::Unknown;
+    int reg = -1;
+    int64_t offset = 0;
+    uint64_t value = 0;
+    std::vector<uint8_t> bytes;  // Implicit payload
+    uint64_t sizeBits = 0;
+    uint64_t bitOffset = 0;
+};
+
+// The result of evaluating one DWARF location expression.
+struct DwarfLocValue {
+    DwarfLocKind kind = DwarfLocKind::Unknown;
+    int reg = -1;             // Register / RegSlot register number
+    int64_t offset = 0;       // FrameSlot / CfaSlot / RegSlot displacement
+    uint64_t value = 0;       // Constant / Address payload
+    bool stackValue = false;  // DW_OP_stack_value: a value, not a location
+    bool entryValue = false;  // DW_OP_(GNU_)entry_value: at function entry
+    std::vector<uint8_t> bytes;        // Implicit payload
+    std::vector<DwarfLocPiece> pieces; // Pieces composite parts
+};
+
+// Inputs evalLocExpr needs beyond the expression bytes: the producing
+// CU's address/offset sizes (DW_OP_addr/DW_OP_call_ref operand widths) and
+// the CU's .debug_addr contribution ALREADY rebased to DW_AT_addr_base —
+// the same slice DIE-attribute addrx resolution uses (empty when absent;
+// addrx/constx/GNU_addr_index then evaluate to Unknown).
+struct DwarfLocEvalCtx {
+    int addrSize = 8;
+    int offsetSize = 8;
+    std::span<const uint8_t> debugAddr;
+};
+
 struct DwarfInfo {
     // Function signatures keyed by low_pc (== the function's entry address
     // for out-of-line definitions).
@@ -360,6 +426,11 @@ struct DwarfInfo {
     // nullptr when no parsed list starts there.
     const DwarfLocList* locListAt(uint64_t offset) const;
     const DwarfRangeList* rngListAt(uint64_t offset) const;
+    // Convenience: evaluates the location list at `offset` for code
+    // address `addr` (see evalLocListAt). Declared here because the
+    // free-function forms below are defined after this struct.
+    DwarfLocValue locValueAt(uint64_t offset, uint64_t addr,
+                             const DwarfLocEvalCtx& ctx = {}) const;
 
     // .debug_names lookups: exact string match against `nameIndex`.
     // Returns every candidate DIE the name refers to (declaration and
@@ -423,5 +494,49 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
 // (DW_OP_addr/call_ref operand widths); the defaults assume dwarf64.
 std::string formatLocExpr(std::span<const uint8_t> expr,
                           int addrSize = 8, int offsetSize = 8);
+
+// ---- location-expression evaluation ---------------------------------------
+// (DwarfLocKind/DwarfLocPiece/DwarfLocValue/DwarfLocEvalCtx are declared
+// next to DwarfLocList above, before DwarfInfo, which references them.)
+//
+// Evaluates one location-expression byte stream (a DwarfLocEntry's `expr`
+// or a DW_FORM_exprloc payload). Returns kind == Unknown for empty,
+// truncated, or unsupported expressions — never a partial guess. Stack
+// manipulation (dup/drop/pick/swap/rot), constant folding for
+// lit*/const*/addr/constx plus arithmetic on constants and slot
+// displacements (DW_OP_plus_uconst & friends), DW_OP_stack_value,
+// DW_OP_implicit_value, and bounded DW_OP_(GNU_)entry_value recursion are
+// supported; derefs, TLS, object addresses, calls, and the DIE-typed ops
+// (deref_type/xderef_type) evaluate to Unknown — their type/DIE context
+// is unavailable here. const_type/regval_type/convert/reinterpret consume
+// their operands and keep the underlying value.
+DwarfLocValue evalLocExpr(std::span<const uint8_t> expr,
+                          const DwarfLocEvalCtx& ctx = {});
+
+// Loclist entry selection: entries are scanned in list order and the
+// first whose [begin,end) contains the address wins (DWARF lists are
+// non-overlapping, so order only matters for malformed input). The
+// DW_LLE_default_location sentinel (end == ~0) never wins a range match —
+// it is returned only when no explicit range covers the address. Empty or
+// inverted ranges are skipped. Returns nullptr when nothing applies.
+const DwarfLocEntry* locEntryForAddr(const DwarfLocList& list,
+                                     uint64_t addr);
+
+// Range selection: prefers the entry whose [begin,end) contains the whole
+// [lo,hi) window; when none does, falls back to locEntryForAddr(lo) (and
+// hence the default-location entry). Pass hi <= lo to query a single
+// point. Returns nullptr when nothing applies.
+const DwarfLocEntry* locEntryForRange(const DwarfLocList& list,
+                                      uint64_t lo, uint64_t hi);
+
+// Selection + evaluation in one call: the DwarfLocValue of the entry
+// covering `addr`, or kind == Unknown when no entry applies or the
+// expression fails to evaluate.
+DwarfLocValue evalLocListAt(const DwarfLocList& list, uint64_t addr,
+                            const DwarfLocEvalCtx& ctx = {});
+
+// Convenience on DwarfInfo (declared in the struct above): locValueAt is
+// evalLocListAt(*locListAt(offset), addr, ctx); Unknown when the offset
+// names no decoded list.
 
 }  // namespace dc

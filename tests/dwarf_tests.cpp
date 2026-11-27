@@ -3108,6 +3108,212 @@ void testListsMalformed() {
     }
 }
 
+// ---- location-expression evaluation + loclist range selection ----------
+//
+// evalLocExpr interprets DW_OP_* bytecode into DwarfLocValue; the
+// locEntryFor*/evalLocListAt helpers pick the covering DW_LLE entry
+// (default_location = end ~0 is the fallback) and evaluate it.
+
+// Evaluates a brace-init expr with default (dwarf64) widths.
+dc::DwarfLocValue ev(std::initializer_list<uint8_t> bytes) {
+    return dc::evalLocExpr(std::vector<uint8_t>(bytes));
+}
+
+void testEvalLocExpr() {
+    using namespace dc;
+    // Empty / unknown / truncated / ambiguous streams -> Unknown.
+    CHECK(ev({}).kind == DwarfLocKind::Unknown);
+    CHECK(ev({0xff}).kind == DwarfLocKind::Unknown);
+    CHECK(ev({0x91}).kind == DwarfLocKind::Unknown);        // fbreg, no sleb
+    CHECK(ev({0x53, 0x54}).kind == DwarfLocKind::Unknown);  // two bare regs
+    CHECK(ev({0x93, 0x04}).kind == DwarfLocKind::Unknown);  // piece, empty
+    CHECK(ev({0x53, 0x93, 0x04, 0x54}).kind ==
+          DwarfLocKind::Unknown);  // trailing un-pieced location
+    CHECK(ev({0x53, 0x06}).kind == DwarfLocKind::Unknown);  // deref
+    CHECK(ev({0x53, 0x28, 0x00, 0x00}).kind ==
+          DwarfLocKind::Unknown);  // skip: control flow
+
+    // Frame slots: fbreg sleb, cfa, and displacement arithmetic.
+    {
+        const DwarfLocValue v = ev({0x91, 0x64});  // fbreg -28
+        CHECK(v.kind == DwarfLocKind::FrameSlot && v.offset == -28);
+        const DwarfLocValue sv = ev({0x91, 0x64, 0x9f});
+        CHECK(sv.kind == DwarfLocKind::FrameSlot && sv.offset == -28 &&
+              sv.stackValue);
+        const DwarfLocValue c = ev({0x9c});  // call_frame_cfa
+        CHECK(c.kind == DwarfLocKind::CfaSlot && c.offset == 0);
+        const DwarfLocValue cp = ev({0x9c, 0x23, 0x10});  // cfa +16
+        CHECK(cp.kind == DwarfLocKind::CfaSlot && cp.offset == 16);
+        const DwarfLocValue fp = ev({0x91, 0x64, 0x23, 0x04});  // -28+4
+        CHECK(fp.kind == DwarfLocKind::FrameSlot && fp.offset == -24);
+    }
+
+    // Registers: regN, regx, bregN, bregx.
+    {
+        const DwarfLocValue r = ev({0x53});
+        CHECK(r.kind == DwarfLocKind::Register && r.reg == 3);
+        const DwarfLocValue rx = ev({0x90, 0x05});
+        CHECK(rx.kind == DwarfLocKind::Register && rx.reg == 5);
+        const DwarfLocValue b = ev({0x70, 0x70});  // breg0 -16
+        CHECK(b.kind == DwarfLocKind::RegSlot && b.reg == 0 &&
+              b.offset == -16);
+        const DwarfLocValue bx = ev({0x92, 0x05, 0x64});  // bregx 5,-28
+        CHECK(bx.kind == DwarfLocKind::RegSlot && bx.reg == 5 &&
+              bx.offset == -28);
+    }
+
+    // Constants: lit/const family, signed forms, folding.
+    {
+        CHECK(ev({0x35}).kind == DwarfLocKind::Constant &&
+              ev({0x35}).value == 5);
+        CHECK(ev({0x08, 0x2a}).value == 42);
+        CHECK(ev({0x11, 0x7f}).value == ~uint64_t{0});  // consts -1
+        // const1u 3 + const1u 4 -> 7; 5 < 6 -> 1.
+        CHECK(ev({0x08, 0x03, 0x08, 0x04, 0x22}).value == 7);
+        CHECK(ev({0x35, 0x36, 0x2e}).value == 1);  // lt
+        // Stack ops: dup + plus folds 5+5.
+        CHECK(ev({0x35, 0x12, 0x22}).value == 10);
+    }
+
+    // Addresses: DW_OP_addr (addrSize=4), addrx/constx via debugAddr,
+    // GNU_encoded_addr, GNU_addr_index.
+    {
+        const DwarfLocEvalCtx c4{4, 4, {}};
+        const DwarfLocValue a = evalLocExpr(
+            std::vector<uint8_t>{0x03, 0x00, 0x20, 0x00, 0x00}, c4);
+        CHECK(a.kind == DwarfLocKind::Address && a.value == 0x2000);
+        // .debug_addr contribution: index0 -> 0x1000, index1 -> 0x2010
+        // (two 4-byte entries).
+        const std::vector<uint8_t> tbl = {0x00, 0x10, 0x00, 0x00,
+                                          0x10, 0x20, 0x00, 0x00};
+        const DwarfLocEvalCtx ct{4, 4, tbl};
+        const DwarfLocValue ax = evalLocExpr(
+            std::vector<uint8_t>{0xa1, 0x01}, ct);
+        CHECK(ax.kind == DwarfLocKind::Address && ax.value == 0x2010);
+        const DwarfLocValue cx = evalLocExpr(
+            std::vector<uint8_t>{0xa2, 0x00}, ct);
+        CHECK(cx.kind == DwarfLocKind::Constant && cx.value == 0x1000);
+        const DwarfLocValue gx = evalLocExpr(
+            std::vector<uint8_t>{0xfb, 0x01}, ct);
+        CHECK(gx.kind == DwarfLocKind::Address && gx.value == 0x2010);
+        // Out-of-range index / missing table -> Unknown, not address 0.
+        CHECK(evalLocExpr(std::vector<uint8_t>{0xa1, 0x09}, c4).kind ==
+              DwarfLocKind::Unknown);
+        CHECK(evalLocExpr(std::vector<uint8_t>{0xa1, 0x00}, c4).kind ==
+              DwarfLocKind::Unknown);
+        // GNU_encoded_addr: fmt uleb + addrSize-byte address.
+        const DwarfLocValue ge = evalLocExpr(
+            std::vector<uint8_t>{0xf1, 0x00, 0x34, 0x12, 0x00, 0x00}, c4);
+        CHECK(ge.kind == DwarfLocKind::Address && ge.value == 0x1234);
+    }
+
+    // Implicit bytes and entry_value.
+    {
+        const DwarfLocValue im = ev({0x9e, 0x02, 0xde, 0xad});
+        CHECK(im.kind == DwarfLocKind::Implicit &&
+              im.bytes == std::vector<uint8_t>({0xde, 0xad}));
+        const DwarfLocValue ent = ev({0xa3, 0x01, 0x53});
+        CHECK(ent.kind == DwarfLocKind::Register && ent.reg == 3 &&
+              ent.entryValue);
+        const DwarfLocValue gent = ev({0xf3, 0x03, 0x91, 0x64, 0x9f});
+        CHECK(gent.kind == DwarfLocKind::FrameSlot && gent.offset == -28 &&
+              gent.entryValue);
+    }
+
+    // Piece composition: reg3[0:4) + fbreg-28[0:4); bit_piece offsets.
+    {
+        const DwarfLocValue p =
+            ev({0x53, 0x93, 0x04, 0x91, 0x64, 0x93, 0x04});
+        CHECK(p.kind == DwarfLocKind::Pieces && p.pieces.size() == 2);
+        if (p.kind == DwarfLocKind::Pieces && p.pieces.size() == 2) {
+            CHECK(p.pieces[0].kind == DwarfLocKind::Register &&
+                  p.pieces[0].reg == 3 && p.pieces[0].sizeBits == 32);
+            CHECK(p.pieces[1].kind == DwarfLocKind::FrameSlot &&
+                  p.pieces[1].offset == -28 &&
+                  p.pieces[1].sizeBits == 32);
+        }
+        const DwarfLocValue bp = ev({0x53, 0x9d, 0x08, 0x04});
+        CHECK(bp.kind == DwarfLocKind::Pieces && bp.pieces.size() == 1);
+        if (bp.kind == DwarfLocKind::Pieces && !bp.pieces.empty()) {
+            CHECK(bp.pieces[0].sizeBits == 8 &&
+                  bp.pieces[0].bitOffset == 4);
+        }
+    }
+}
+
+// locEntryForAddr/ForRange/evalLocListAt over a hand-built DwarfLocList:
+// two ranged entries, one empty (inverted) range, one default_location.
+void testLocEntrySelection() {
+    using namespace dc;
+    auto E = [](std::initializer_list<uint8_t> b) {
+        return std::vector<uint8_t>(b);
+    };
+    DwarfLocList l;
+    l.offset = 0;
+    l.version = 5;
+    l.entries.push_back({0x1000, 0x1010, E({0x91, 0x70})});  // fbreg -16
+    l.entries.push_back({0x1010, 0x1020, E({0x53})});       // reg3
+    l.entries.push_back({0x2000, 0x2000, E({0x91, 0x60})});  // empty: skip
+    l.entries.push_back({0, ~uint64_t{0}, E({0x91, 0x58})});  // fbreg -40
+
+    // Point queries: first containing range wins; end is exclusive.
+    CHECK(locEntryForAddr(l, 0x1000) == &l.entries[0]);
+    CHECK(locEntryForAddr(l, 0x100f) == &l.entries[0]);
+    CHECK(locEntryForAddr(l, 0x1010) == &l.entries[1]);
+    CHECK(locEntryForAddr(l, 0x101f) == &l.entries[1]);
+    CHECK(locEntryForAddr(l, 0x1020) == &l.entries[3]);  // default
+    CHECK(locEntryForAddr(l, 0x0000) == &l.entries[3]);  // default
+    CHECK(locEntryForAddr(l, 0x2000) == &l.entries[3]);  // empty skipped
+
+    // Range queries: whole-window containment, else point fallback.
+    CHECK(locEntryForRange(l, 0x1000, 0x1010) == &l.entries[0]);
+    CHECK(locEntryForRange(l, 0x1010, 0x1020) == &l.entries[1]);
+    CHECK(locEntryForRange(l, 0x1008, 0x1018) == &l.entries[0]);
+    CHECK(locEntryForRange(l, 0x5000, 0x6000) == &l.entries[3]);
+
+    // Evaluation through the selection helpers.
+    CHECK(evalLocListAt(l, 0x1004, {}).kind == DwarfLocKind::FrameSlot);
+    const DwarfLocValue dv = evalLocListAt(l, 0x5000, {});
+    CHECK(dv.kind == DwarfLocKind::FrameSlot && dv.offset == -40);
+    const DwarfLocValue rv = evalLocListAt(l, 0x1015, {});
+    CHECK(rv.kind == DwarfLocKind::Register && rv.reg == 3);
+
+    // A list with no applicable entry yields Unknown.
+    DwarfLocList none;
+    none.entries.push_back({0x1000, 0x1010, E({0x53})});
+    CHECK(evalLocListAt(none, 0x2000, {}).kind ==
+          DwarfLocKind::Unknown);
+}
+
+// End-to-end: the .debug_loclists fixture decoded by parseDwarfSections
+// feeds DwarfInfo::locValueAt — per-address locations for the `spilled`
+// variable's loclistx-referenced list.
+void testLocValueAt() {
+    using namespace dc;
+    const Strs ss;
+    const auto loclists = makeLoclists();
+    const auto addr = makeAddrBare();
+    const auto abbrev = makeLoclistxAbbrev(true);
+    const auto info = makeLoclistxInfo(true, 0, ss);
+    const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                            {}, loclists, addr, {});
+    CHECK(di.ok);
+    const DwarfLocEvalCtx ctx{4, 4, {}};
+    // List at section offset 16 (see makeLoclists): entries decode to
+    // fbreg -16/-20/-24/-28/-32/-36 plus a default fbreg -40.
+    const DwarfLocValue v1 = di.locValueAt(16, 0x2002, ctx);
+    CHECK(v1.kind == DwarfLocKind::FrameSlot && v1.offset == -16);
+    const DwarfLocValue v2 = di.locValueAt(16, 0x2014, ctx);
+    CHECK(v2.kind == DwarfLocKind::FrameSlot && v2.offset == -24);
+    const DwarfLocValue v3 = di.locValueAt(16, 0x200a, ctx);
+    CHECK(v3.kind == DwarfLocKind::FrameSlot && v3.offset == -36);
+    const DwarfLocValue v4 = di.locValueAt(16, 0x2050, ctx);
+    CHECK(v4.kind == DwarfLocKind::FrameSlot && v4.offset == -40);
+    // Unknown list offset -> Unknown.
+    CHECK(di.locValueAt(999, 0x2000, ctx).kind ==
+          DwarfLocKind::Unknown);
+}
+
 }  // namespace
 
 int main() {
@@ -3138,6 +3344,9 @@ int main() {
     testRngListsExposed();
     testLocSectionExposed();
     testListsMalformed();
+    testEvalLocExpr();
+    testLocEntrySelection();
+    testLocValueAt();
     if (failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;

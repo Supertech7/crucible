@@ -83,14 +83,6 @@ constexpr uint64_t kEncSignedChar = 0x06;
 constexpr uint64_t kEncUnsigned = 0x07;
 constexpr uint64_t kEncUnsignedChar = 0x08;
 
-// DWARF expression opcodes we interpret for DW_AT_location.
-constexpr uint8_t kOpFbreg = 0x91;
-constexpr uint8_t kOpCallFrameCfa = 0x9c;
-constexpr uint8_t kOpStackValue = 0x9f;
-constexpr uint8_t kOpRegx = 0x90;      // DW_OP_regx: uleb register number
-constexpr uint8_t kOpPiece = 0x93;     // composites: unsupported
-constexpr uint8_t kOpBitPiece = 0x94;
-
 // Forms.
 constexpr uint64_t kFormAddr = 0x01;
 constexpr uint64_t kFormBlock2 = 0x03;
@@ -1354,35 +1346,33 @@ struct LocSlot {
 };
 
 // Parses one location expression (an exprloc/block payload or a single
-// loclists entry's expression). Accepts DW_OP_fbreg, DW_OP_call_frame_cfa,
-// and DW_OP_reg0-31/DW_OP_regx, optionally followed by DW_OP_stack_value.
-// Piece composites, derefs, arithmetic, and entry values stay unsupported.
-LocSlot parseLocExpr(std::span<const uint8_t> expr) {
+// loclists entry's expression) by delegating to evalLocExpr: fbreg/cfa
+// slots and architectural registers map to LocSlot; every other evaluated
+// kind (constants, addresses, breg register+offset, composites, derefs,
+// entry values) stays unsupported here. The evaluator is strictly more
+// permissive than the old single-opcode parse — e.g. it now accepts
+// DW_OP_fbreg/DW_OP_call_frame_cfa followed by DW_OP_plus_uconst — but
+// still rejects anything that isn't a plain slot/register description.
+LocSlot parseLocExpr(std::span<const uint8_t> expr, const CuContext& cu) {
     LocSlot out;
-    if (expr.empty()) return out;
-    Reader r{expr};
-    const uint8_t op = r.u8();
-    if (!r.ok) return out;
-    if (op == kOpFbreg) {
-        out.fbreg = r.sleb();
-        out.kind = r.ok ? 1 : 0;
-    } else if (op == kOpCallFrameCfa) {
-        out.fbreg = 0;
+    const DwarfLocEvalCtx ctx{cu.addrSize, cu.offsetSize, cu.debugAddr};
+    const DwarfLocValue v = evalLocExpr(expr, ctx);
+    // DW_OP_entry_value describes the location at function entry, not at
+    // the current PC — never safe as a whole-function slot.
+    if (v.entryValue) return out;
+    if (v.kind == DwarfLocKind::FrameSlot ||
+        v.kind == DwarfLocKind::CfaSlot) {
+        // CfaSlot keeps the historical approximation that CFA == frame
+        // base (the parser has no CFI here); the displacement carries
+        // over so cfa+plus_uconst forms still yield a slot.
+        out.fbreg = v.offset;
         out.kind = 1;
-    } else if (op >= 0x50 && op <= 0x6f) {
-        out.reg = op - 0x50;
-        out.kind = 2;
-    } else if (op == kOpRegx) {
-        const uint64_t n = r.uleb();
-        if (!r.ok || n > 31) return out;
-        out.reg = static_cast<int>(n);
+    } else if (v.kind == DwarfLocKind::Register && v.reg >= 0 &&
+               v.reg < 32) {
+        out.reg = v.reg;
         out.kind = 2;
     }
-    if (out.kind == 0) return out;
-    // Only a trailing DW_OP_stack_value may follow the location itself.
-    if (r.pos == expr.size()) return out;
-    if (r.pos + 1 == expr.size() && expr[r.pos] == kOpStackValue) return out;
-    return {};
+    return out;
 }
 
 // One .debug_loclists entry: the [begin,end) PC range plus the location
@@ -1893,7 +1883,7 @@ void collectLocSlots(const CuContext& cu, const AttrVal& loc,
         std::unordered_map<int, std::vector<std::pair<uint64_t, uint64_t>>> regIv;
         for (const LocEnt& e : ents) {
             if (e.end <= fnBegin || e.begin >= fnEnd) continue;
-            const LocSlot s = parseLocExpr(e.expr);
+            const LocSlot s = parseLocExpr(e.expr, cu);
             if (s.kind == 1) {
                 out.push_back({1, s.fbreg, -1});
             } else if (s.kind == 2 && s.reg > 0 && s.reg < 32) {
@@ -1922,7 +1912,7 @@ void collectLocSlots(const CuContext& cu, const AttrVal& loc,
         return;
     }
     if (loc.bytes.empty()) return;
-    const LocSlot s = parseLocExpr(loc.bytes);
+    const LocSlot s = parseLocExpr(loc.bytes, cu);
     if (s.kind == 1) {
         out.push_back({1, s.fbreg, -1});
     } else if (s.kind == 2 && allowReg && s.reg > 0 && s.reg < 32) {
@@ -3993,6 +3983,733 @@ std::string locExprString(std::span<const uint8_t> expr, int addrSize,
 std::string formatLocExpr(std::span<const uint8_t> expr, int addrSize,
                           int offsetSize) {
     return locExprString(expr, addrSize, offsetSize, 0);
+}
+
+namespace {
+
+// ---- location-expression evaluation ---------------------------------------
+//
+// Stack-machine evaluation of DW_OP_* location expressions. Operand
+// decoding mirrors locExprString above (same opcode table, same operand
+// widths) so the two never disagree about where an expression ends.
+
+// One operand-stack entry: `u` carries a constant/address payload or a
+// register number, `s` the fbreg/breg/cfa displacement, `bytes` an
+// implicit_value payload.
+struct LocEvalEnt {
+    enum class Kind : uint8_t {
+        Unknown, Const, Addr, Reg, Fbreg, Breg, Cfa, Implicit
+    } k = Kind::Unknown;
+    uint64_t u = 0;
+    int64_t s = 0;
+    bool isValue = false;    // DW_OP_stack_value applied to this entry
+    bool entryVal = false;   // produced under DW_OP_(GNU_)entry_value
+    std::vector<uint8_t> bytes;
+};
+
+LocEvalEnt locMkEnt(LocEvalEnt::Kind k, uint64_t u = 0, int64_t s = 0) {
+    LocEvalEnt e;
+    e.k = k;
+    e.u = u;
+    e.s = s;
+    return e;
+}
+
+bool locEntIsSlot(const LocEvalEnt& e) {
+    return e.k == LocEvalEnt::Kind::Fbreg ||
+           e.k == LocEvalEnt::Kind::Breg ||
+           e.k == LocEvalEnt::Kind::Cfa;
+}
+
+// Folds a binary arithmetic/logical/comparison op (op is the DW_OP_*
+// byte). Constants fold fully — comparisons yield 0/1 — and a slot entry
+// combined with a numeric constant adjusts its displacement (the
+// DW_OP_plus_uconst idiom generalised to plus/minus). Everything else
+// yields Unknown; the caller has already consumed the operands.
+LocEvalEnt locFoldBin(uint8_t op, const LocEvalEnt& a,
+                      const LocEvalEnt& b) {
+    LocEvalEnt r;
+    const bool aNum = a.k == LocEvalEnt::Kind::Const ||
+                      a.k == LocEvalEnt::Kind::Addr;
+    const bool bNum = b.k == LocEvalEnt::Kind::Const ||
+                      b.k == LocEvalEnt::Kind::Addr;
+    if (aNum && bNum) {
+        const uint64_t ux = a.u, uy = b.u;
+        const int64_t x = static_cast<int64_t>(ux);
+        const int64_t y = static_cast<int64_t>(uy);
+        switch (op) {
+            case 0x22: r.u = ux + uy; break;                  // plus
+            case 0x1c: r.u = ux - uy; break;                  // minus
+            case 0x1e: r.u = ux * uy; break;                  // mul
+            case 0x1b:                                        // div
+                if (uy == 0 || (x == INT64_MIN && y == -1))
+                    return r;
+                r.u = static_cast<uint64_t>(x / y);
+                break;
+            case 0x1d:                                        // mod
+                if (uy == 0 || (x == INT64_MIN && y == -1))
+                    return r;
+                r.u = static_cast<uint64_t>(x % y);
+                break;
+            case 0x1a: r.u = ux & uy; break;                  // and
+            case 0x21: r.u = ux | uy; break;                  // or
+            case 0x27: r.u = ux ^ uy; break;                  // xor
+            case 0x24: r.u = ux << (uy & 63); break;          // shl
+            case 0x25: r.u = ux >> (uy & 63); break;          // shr
+            case 0x26:                                        // shra
+                r.u = static_cast<uint64_t>(x >> (uy & 63));
+                break;
+            case 0x2a: r.u = (x == y); break;                 // eq
+            case 0x2b: r.u = (x >= y); break;                 // ge
+            case 0x2c: r.u = (x > y); break;                  // gt
+            case 0x2d: r.u = (x <= y); break;                 // le
+            case 0x2e: r.u = (x < y); break;                  // lt
+            case 0x2f: r.u = (x != y); break;                 // ne
+            default: return r;
+        }
+        // Comparisons always yield a plain constant; arithmetic keeps
+        // the address-ness of its operands.
+        r.k = (op >= 0x2a && op <= 0x2f)
+                  ? LocEvalEnt::Kind::Const
+                  : (a.k == LocEvalEnt::Kind::Addr ||
+                             b.k == LocEvalEnt::Kind::Addr
+                         ? LocEvalEnt::Kind::Addr
+                         : LocEvalEnt::Kind::Const);
+        return r;
+    }
+    // Slot +/- numeric constant: adjust the displacement.
+    if (op == 0x22 || op == 0x1c) {
+        const int64_t delta =
+            op == 0x22 ? static_cast<int64_t>(b.u)
+                       : -static_cast<int64_t>(b.u);
+        if (locEntIsSlot(a) && bNum) {
+            r = a;
+            r.s += delta;
+            return r;
+        }
+        if (op == 0x22 && locEntIsSlot(b) && aNum) {
+            r = b;
+            r.s += static_cast<int64_t>(a.u);
+            return r;
+        }
+    }
+    return r;  // stays Unknown
+}
+
+// Folds a unary op (abs/neg/not) on a constant/address entry.
+LocEvalEnt locFoldUn(uint8_t op, const LocEvalEnt& a) {
+    LocEvalEnt r;
+    if (a.k == LocEvalEnt::Kind::Const || a.k == LocEvalEnt::Kind::Addr) {
+        const uint64_t x = a.u;
+        switch (op) {
+            case 0x19:  // abs: negate when the sign bit is set (wraps for
+                        // INT64_MIN, matching two's-complement abs)
+                r.u = x <= 0x7fffffffffffffffull ? x : uint64_t{0} - x;
+                break;
+            case 0x1f: r.u = uint64_t{0} - x; break;   // neg
+            case 0x20: r.u = ~x; break;                 // not
+            default: return r;
+        }
+        r.k = a.k;
+        return r;
+    }
+    return r;
+}
+
+// Converts an evaluated DwarfLocValue back to a stack entry — used for
+// DW_OP_(GNU_)entry_value, whose length-prefixed sub-expression yields a
+// finished value rather than live stack entries. Composite (Pieces) and
+// Unknown results degrade to an Unknown entry; the entryVal flag still
+// propagates so the outer result stays marked.
+LocEvalEnt locEntFromValue(const DwarfLocValue& v) {
+    LocEvalEnt e;
+    e.isValue = v.stackValue;
+    e.entryVal = v.entryValue;
+    switch (v.kind) {
+        case DwarfLocKind::Constant:
+            e.k = LocEvalEnt::Kind::Const;
+            e.u = v.value;
+            break;
+        case DwarfLocKind::Address:
+            e.k = LocEvalEnt::Kind::Addr;
+            e.u = v.value;
+            break;
+        case DwarfLocKind::Register:
+            if (v.reg >= 0) {
+                e.k = LocEvalEnt::Kind::Reg;
+                e.u = static_cast<uint64_t>(v.reg);
+            }
+            break;
+        case DwarfLocKind::FrameSlot:
+            e.k = LocEvalEnt::Kind::Fbreg;
+            e.s = v.offset;
+            break;
+        case DwarfLocKind::CfaSlot:
+            e.k = LocEvalEnt::Kind::Cfa;
+            e.s = v.offset;
+            break;
+        case DwarfLocKind::RegSlot:
+            if (v.reg >= 0) {
+                e.k = LocEvalEnt::Kind::Breg;
+                e.u = static_cast<uint64_t>(v.reg);
+                e.s = v.offset;
+            }
+            break;
+        case DwarfLocKind::Implicit:
+            e.k = LocEvalEnt::Kind::Implicit;
+            e.bytes = v.bytes;
+            break;
+        default:
+            break;
+    }
+    return e;
+}
+
+// Stack entry -> finished DwarfLocValue (non-composite path).
+DwarfLocValue locValueFromEnt(const LocEvalEnt& e) {
+    DwarfLocValue v;
+    v.stackValue = e.isValue;
+    v.entryValue = e.entryVal;
+    switch (e.k) {
+        case LocEvalEnt::Kind::Const:
+            v.kind = DwarfLocKind::Constant;
+            v.value = e.u;
+            break;
+        case LocEvalEnt::Kind::Addr:
+            v.kind = DwarfLocKind::Address;
+            v.value = e.u;
+            break;
+        case LocEvalEnt::Kind::Reg:
+            if (e.u <= 0x7fffffffull) {
+                v.kind = DwarfLocKind::Register;
+                v.reg = static_cast<int>(e.u);
+            }
+            break;
+        case LocEvalEnt::Kind::Fbreg:
+            v.kind = DwarfLocKind::FrameSlot;
+            v.offset = e.s;
+            break;
+        case LocEvalEnt::Kind::Breg:
+            if (e.u <= 0x7fffffffull) {
+                v.kind = DwarfLocKind::RegSlot;
+                v.reg = static_cast<int>(e.u);
+                v.offset = e.s;
+            }
+            break;
+        case LocEvalEnt::Kind::Cfa:
+            v.kind = DwarfLocKind::CfaSlot;
+            v.offset = e.s;
+            break;
+        case LocEvalEnt::Kind::Implicit:
+            v.kind = DwarfLocKind::Implicit;
+            v.bytes = e.bytes;
+            break;
+        default:
+            break;
+    }
+    return v;
+}
+
+// Stack entry -> DwarfLocPiece (composite path).
+DwarfLocPiece locPieceFromEnt(const LocEvalEnt& e, uint64_t sizeBits,
+                              uint64_t bitOffset) {
+    DwarfLocPiece p;
+    p.sizeBits = sizeBits;
+    p.bitOffset = bitOffset;
+    switch (e.k) {
+        case LocEvalEnt::Kind::Const:
+            p.kind = DwarfLocKind::Constant;
+            p.value = e.u;
+            break;
+        case LocEvalEnt::Kind::Addr:
+            p.kind = DwarfLocKind::Address;
+            p.value = e.u;
+            break;
+        case LocEvalEnt::Kind::Reg:
+            if (e.u <= 0x7fffffffull) {
+                p.kind = DwarfLocKind::Register;
+                p.reg = static_cast<int>(e.u);
+            }
+            break;
+        case LocEvalEnt::Kind::Fbreg:
+            p.kind = DwarfLocKind::FrameSlot;
+            p.offset = e.s;
+            break;
+        case LocEvalEnt::Kind::Breg:
+            if (e.u <= 0x7fffffffull) {
+                p.kind = DwarfLocKind::RegSlot;
+                p.reg = static_cast<int>(e.u);
+                p.offset = e.s;
+            }
+            break;
+        case LocEvalEnt::Kind::Cfa:
+            p.kind = DwarfLocKind::CfaSlot;
+            p.offset = e.s;
+            break;
+        case LocEvalEnt::Kind::Implicit:
+            p.kind = DwarfLocKind::Implicit;
+            p.bytes = e.bytes;
+            break;
+        default:
+            break;
+    }
+    return p;
+}
+
+// DW_OP_addrx/constx/GNU_addr_index share one operand: a ULEB index into
+// the CU's .debug_addr contribution. Out-of-range or absent tables yield
+// an Unknown entry rather than a fabricated address 0.
+LocEvalEnt locAddrIndexEnt(std::span<const uint8_t> debugAddr,
+                           int addrSize, uint64_t index, bool isConst) {
+    if (addrSize <= 0 || debugAddr.empty() ||
+        index >= static_cast<uint64_t>(debugAddr.size() / addrSize))
+        return locMkEnt(LocEvalEnt::Kind::Unknown);
+    const uint64_t a = addrTableAt(debugAddr, index, addrSize);
+    return locMkEnt(isConst ? LocEvalEnt::Kind::Const
+                            : LocEvalEnt::Kind::Addr,
+                    a);
+}
+
+// Recursive worker: `depth` bounds DW_OP_(GNU_)entry_value nesting
+// (4, matching locExprString's display cap).
+DwarfLocValue evalLocExprImpl(std::span<const uint8_t> expr,
+                              const DwarfLocEvalCtx& ctx, unsigned depth) {
+    DwarfLocValue out;
+    if (expr.empty() || depth > 4) return out;
+    Reader r{expr};
+    std::vector<LocEvalEnt> st;
+    struct PieceAcc {
+        LocEvalEnt loc;
+        uint64_t sizeBits = 0;
+        uint64_t bitOffset = 0;
+    };
+    std::vector<PieceAcc> pcs;
+    const auto push = [&](LocEvalEnt e) { st.push_back(std::move(e)); };
+    const auto pushConst = [&](uint64_t v) {
+        push(locMkEnt(LocEvalEnt::Kind::Const, v));
+    };
+    while (r.ok && r.pos < r.d.size()) {
+        const uint8_t op = r.u8();
+        if (!r.ok) break;
+        // Register/literal families: fixed mnemonic, no operands (breg
+        // carries a sleb and is handled in the switch below).
+        if (op >= 0x30 && op <= 0x4f) {  // DW_OP_lit0-31
+            pushConst(static_cast<uint64_t>(op - 0x30));
+            continue;
+        }
+        if (op >= 0x50 && op <= 0x6f) {  // DW_OP_reg0-31
+            push(locMkEnt(LocEvalEnt::Kind::Reg,
+                          static_cast<uint64_t>(op - 0x50)));
+            continue;
+        }
+        if (op >= 0x70 && op <= 0x8f) {  // DW_OP_breg0-31 + sleb
+            const int64_t off = r.sleb();
+            if (r.ok)
+                push(locMkEnt(LocEvalEnt::Kind::Breg,
+                              static_cast<uint64_t>(op - 0x70), off));
+            continue;
+        }
+        switch (op) {
+            // ---- stack manipulation ----
+            case 0x12:  // DW_OP_dup
+                if (st.empty()) return out;
+                push(st.back());
+                continue;
+            case 0x13:  // DW_OP_drop
+                if (st.empty()) return out;
+                st.pop_back();
+                continue;
+            case 0x14:  // DW_OP_over
+                if (st.size() < 2) return out;
+                push(st[st.size() - 2]);
+                continue;
+            case 0x15: {  // DW_OP_pick: uleb depth from top (0 = top)
+                const uint64_t n = r.uleb();
+                if (!r.ok) continue;
+                if (n >= st.size()) return out;
+                push(st[st.size() - 1 - static_cast<size_t>(n)]);
+                continue;
+            }
+            case 0x16:  // DW_OP_swap
+                if (st.size() < 2) return out;
+                std::swap(st[st.size() - 1], st[st.size() - 2]);
+                continue;
+            case 0x17:  // DW_OP_rot: third-from-top becomes top
+                if (st.size() < 3) return out;
+                {
+                    const size_t n = st.size();
+                    const LocEvalEnt t = st[n - 3];
+                    st[n - 3] = st[n - 2];
+                    st[n - 2] = st[n - 1];
+                    st[n - 1] = t;
+                }
+                continue;
+            case 0x96:  // DW_OP_nop
+                continue;
+            case 0x9f:  // DW_OP_stack_value: top entry describes a value
+                if (st.empty()) return out;
+                st.back().isValue = true;
+                continue;
+            case 0xf0:  // DW_OP_GNU_uninit: optimized-out value
+                push(locMkEnt(LocEvalEnt::Kind::Unknown));
+                continue;
+
+            // ---- constants / addresses ----
+            case 0x03: {  // DW_OP_addr
+                const uint64_t a = readRawAddr(r, ctx.addrSize);
+                push(locMkEnt(LocEvalEnt::Kind::Addr, a));
+                continue;
+            }
+            case 0x08: pushConst(r.u8()); continue;                    // const1u
+            case 0x09:  // const1s
+                pushConst(static_cast<uint64_t>(
+                    static_cast<int64_t>(static_cast<int8_t>(r.u8()))));
+                continue;
+            case 0x0a: pushConst(r.u16()); continue;                   // const2u
+            case 0x0b:  // const2s
+                pushConst(static_cast<uint64_t>(
+                    static_cast<int64_t>(static_cast<int16_t>(r.u16()))));
+                continue;
+            case 0x0c: pushConst(r.u32()); continue;                   // const4u
+            case 0x0d:  // const4s
+                pushConst(static_cast<uint64_t>(
+                    static_cast<int64_t>(static_cast<int32_t>(r.u32()))));
+                continue;
+            case 0x0e: pushConst(r.u64()); continue;                   // const8u
+            case 0x0f: pushConst(r.u64()); continue;                   // const8s
+            case 0x10: pushConst(r.uleb()); continue;                  // constu
+            case 0x11: pushConst(static_cast<uint64_t>(r.sleb())); continue;  // consts
+            case 0xa1: {  // DW_OP_addrx
+                const uint64_t idx = r.uleb();
+                if (r.ok)
+                    push(locAddrIndexEnt(ctx.debugAddr, ctx.addrSize,
+                                         idx, false));
+                continue;
+            }
+            case 0xa2: {  // DW_OP_constx (indexes .debug_addr too)
+                const uint64_t idx = r.uleb();
+                if (r.ok)
+                    push(locAddrIndexEnt(ctx.debugAddr, ctx.addrSize,
+                                         idx, true));
+                continue;
+            }
+            case 0xfb: {  // DW_OP_GNU_addr_index
+                const uint64_t idx = r.uleb();
+                if (r.ok)
+                    push(locAddrIndexEnt(ctx.debugAddr, ctx.addrSize,
+                                         idx, false));
+                continue;
+            }
+            case 0xfc:  // DW_OP_GNU_const_index: constant table unsupported
+                (void)r.sleb();
+                push(locMkEnt(LocEvalEnt::Kind::Unknown));
+                continue;
+            case 0xf1: {  // DW_OP_GNU_encoded_addr: fmt + address
+                const uint64_t fmtv = r.uleb();
+                const uint64_t a = readRawAddr(r, ctx.addrSize);
+                (void)fmtv;  // width approximated by addrSize, as in
+                             // formatLocExpr
+                push(locMkEnt(LocEvalEnt::Kind::Addr, a));
+                continue;
+            }
+
+            // ---- registers / slots ----
+            case 0x90: {  // DW_OP_regx
+                const uint64_t n = r.uleb();
+                if (r.ok) push(locMkEnt(LocEvalEnt::Kind::Reg, n));
+                continue;
+            }
+            case 0x91: {  // DW_OP_fbreg + sleb
+                const int64_t off = r.sleb();
+                if (r.ok)
+                    push(locMkEnt(LocEvalEnt::Kind::Fbreg, 0, off));
+                continue;
+            }
+            case 0x92: {  // DW_OP_bregx: uleb reg + sleb offset
+                const uint64_t reg = r.uleb();
+                const int64_t off = r.sleb();
+                if (r.ok)
+                    push(locMkEnt(LocEvalEnt::Kind::Breg, reg, off));
+                continue;
+            }
+            case 0x9c:  // DW_OP_call_frame_cfa
+                push(locMkEnt(LocEvalEnt::Kind::Cfa));
+                continue;
+
+            // ---- composite pieces ----
+            case 0x93: {  // DW_OP_piece: uleb size in bytes
+                const uint64_t n = r.uleb();
+                if (!r.ok || st.empty()) return out;
+                LocEvalEnt e = st.back();
+                st.pop_back();
+                pcs.push_back({std::move(e),
+                               n > ~uint64_t{0} / 8 ? ~uint64_t{0} : n * 8,
+                               0});
+                continue;
+            }
+            case 0x9d: {  // DW_OP_bit_piece: uleb size + uleb offset (bits)
+                const uint64_t sz = r.uleb();
+                const uint64_t off = r.uleb();
+                if (!r.ok || st.empty()) return out;
+                LocEvalEnt e = st.back();
+                st.pop_back();
+                pcs.push_back({std::move(e), sz, off});
+                continue;
+            }
+
+            // ---- implicit / entry values ----
+            case 0x9e: {  // DW_OP_implicit_value: uleb len + bytes
+                const uint64_t n = r.uleb();
+                if (!r.ok || n > r.d.size() - r.pos) return out;
+                LocEvalEnt e = locMkEnt(LocEvalEnt::Kind::Implicit);
+                e.bytes.assign(r.d.begin() + static_cast<ptrdiff_t>(r.pos),
+                               r.d.begin() +
+                                   static_cast<ptrdiff_t>(r.pos + n));
+                r.pos += n;
+                push(std::move(e));
+                continue;
+            }
+            case 0xa3:   // DW_OP_entry_value (DWARF5)
+            case 0xf3: {  // DW_OP_GNU_entry_value
+                const uint64_t n = r.uleb();
+                if (!r.ok || n > r.d.size() - r.pos) return out;
+                const auto sub = r.take(static_cast<size_t>(n));
+                const DwarfLocValue inner =
+                    evalLocExprImpl(sub, ctx, depth + 1);
+                LocEvalEnt e = locEntFromValue(inner);
+                e.entryVal = true;
+                push(std::move(e));
+                continue;
+            }
+
+            // ---- type-qualified ops: operands consumed, result Unknown ----
+            case 0xa0:  // DW_OP_implicit_pointer: offsetSize-byte ref
+                (void)readRawAddr(r, ctx.offsetSize);
+                push(locMkEnt(LocEvalEnt::Kind::Unknown));
+                continue;
+            case 0xf2:  // DW_OP_GNU_implicit_pointer: ref + sleb offset
+                (void)readRawAddr(r, ctx.offsetSize);
+                (void)r.sleb();
+                push(locMkEnt(LocEvalEnt::Kind::Unknown));
+                continue;
+            case 0xa4:  // DW_OP_const_type: DIE ref; constant unchanged
+            case 0xf4:  // DW_OP_GNU_const_type
+                (void)readRawAddr(r, ctx.offsetSize);
+                continue;
+            case 0xa5:  // DW_OP_regval_type: DIE ref; reg holds a value
+            case 0xf5: {  // DW_OP_GNU_regval_type
+                (void)readRawAddr(r, ctx.offsetSize);
+                if (st.empty()) return out;
+                st.back().isValue = true;
+                continue;
+            }
+            case 0xa6:  // DW_OP_deref_type: DIE ref; memory read -> Unknown
+            case 0xf6: {  // DW_OP_GNU_deref_type
+                (void)readRawAddr(r, ctx.offsetSize);
+                if (st.size() < 1) return out;
+                st.pop_back();
+                push(locMkEnt(LocEvalEnt::Kind::Unknown));
+                continue;
+            }
+            case 0xa7: {  // DW_OP_xderef_type: DIE ref + uleb offset
+                (void)readRawAddr(r, ctx.offsetSize);
+                (void)r.uleb();
+                if (st.size() < 2) return out;
+                st.pop_back();
+                st.pop_back();
+                push(locMkEnt(LocEvalEnt::Kind::Unknown));
+                continue;
+            }
+            case 0xa8:  // DW_OP_convert
+            case 0xf7:  // DW_OP_GNU_convert
+            case 0xa9:  // DW_OP_reinterpret
+            case 0xf8:  // DW_OP_GNU_reinterpret
+                (void)r.uleb();
+                continue;
+            case 0xfa:  // DW_OP_GNU_parameter_ref
+                (void)r.uleb();
+                push(locMkEnt(LocEvalEnt::Kind::Unknown));
+                continue;
+
+            // ---- arithmetic / comparisons (constant-folded) ----
+            case 0x19:   // DW_OP_abs
+            case 0x1f:   // DW_OP_neg
+            case 0x20: {  // DW_OP_not
+                if (st.empty()) return out;
+                const LocEvalEnt a = st.back();
+                st.pop_back();
+                push(locFoldUn(op, a));
+                continue;
+            }
+            case 0x1a:   // DW_OP_and
+            case 0x1b:   // DW_OP_div
+            case 0x1c:   // DW_OP_minus
+            case 0x1d:   // DW_OP_mod
+            case 0x1e:   // DW_OP_mul
+            case 0x21:   // DW_OP_or
+            case 0x22:   // DW_OP_plus
+            case 0x24:   // DW_OP_shl
+            case 0x25:   // DW_OP_shr
+            case 0x26:   // DW_OP_shra
+            case 0x27:   // DW_OP_xor
+            case 0x2a:   // DW_OP_eq
+            case 0x2b:   // DW_OP_ge
+            case 0x2c:   // DW_OP_gt
+            case 0x2d:   // DW_OP_le
+            case 0x2e:   // DW_OP_lt
+            case 0x2f: {  // DW_OP_ne
+                if (st.size() < 2) return out;
+                const LocEvalEnt b = st.back();
+                st.pop_back();
+                const LocEvalEnt a = st.back();
+                st.pop_back();
+                push(locFoldBin(op, a, b));
+                continue;
+            }
+            case 0x23: {  // DW_OP_plus_uconst: uleb added to top entry
+                const uint64_t n = r.uleb();
+                if (!r.ok) continue;
+                if (st.empty()) return out;
+                LocEvalEnt& e = st.back();
+                if (e.k == LocEvalEnt::Kind::Const ||
+                    e.k == LocEvalEnt::Kind::Addr) {
+                    e.u += n;
+                } else if (locEntIsSlot(e)) {
+                    e.s += static_cast<int64_t>(n);
+                }
+                continue;
+            }
+            case 0x28:   // DW_OP_skip / 0x29 DW_OP_bra: PC-relative
+            case 0x29:   // control flow has no meaning here -> Unknown
+                return out;
+
+            // ---- dereferences: memory reads stay Unknown ----
+            case 0x06: {  // DW_OP_deref
+                if (st.empty()) return out;
+                st.pop_back();
+                push(locMkEnt(LocEvalEnt::Kind::Unknown));
+                continue;
+            }
+            case 0x18: {  // DW_OP_xderef: two operands
+                if (st.size() < 2) return out;
+                st.pop_back();
+                st.pop_back();
+                push(locMkEnt(LocEvalEnt::Kind::Unknown));
+                continue;
+            }
+            case 0x94: {  // DW_OP_deref_size: u8 size
+                (void)r.u8();
+                if (st.empty()) return out;
+                st.pop_back();
+                push(locMkEnt(LocEvalEnt::Kind::Unknown));
+                continue;
+            }
+            case 0x95: {  // DW_OP_xderef_size: u8 size, two operands
+                (void)r.u8();
+                if (st.size() < 2) return out;
+                st.pop_back();
+                st.pop_back();
+                push(locMkEnt(LocEvalEnt::Kind::Unknown));
+                continue;
+            }
+
+            // ---- TLS / object addresses / calls: runtime-dependent ----
+            case 0x97:  // DW_OP_push_object_address
+                push(locMkEnt(LocEvalEnt::Kind::Unknown));
+                continue;
+            case 0x9b:   // DW_OP_form_tls_address: pops an address
+            case 0xe0: {  // DW_OP_GNU_push_tls_address
+                if (op == 0x9b) {
+                    if (st.empty()) return out;
+                    st.pop_back();
+                }
+                push(locMkEnt(LocEvalEnt::Kind::Unknown));
+                continue;
+            }
+            case 0x98:  // DW_OP_call2
+                (void)r.u16();
+                push(locMkEnt(LocEvalEnt::Kind::Unknown));
+                continue;
+            case 0x99:  // DW_OP_call4
+                (void)r.u32();
+                push(locMkEnt(LocEvalEnt::Kind::Unknown));
+                continue;
+            case 0x9a:  // DW_OP_call_ref: offsetSize-byte reference
+                (void)readRawAddr(r, ctx.offsetSize);
+                push(locMkEnt(LocEvalEnt::Kind::Unknown));
+                continue;
+
+            default:
+                break;
+        }
+        // The switch above handles every op via `continue`; reaching here
+        // means the default case ran — an unknown opcode ends evaluation.
+        return out;
+    }
+    if (!r.ok) return out;
+    if (!pcs.empty()) {
+        // Composite: every pushed location must have been consumed by a
+        // piece op — a trailing bare location is malformed.
+        if (!st.empty()) return out;
+        out.kind = DwarfLocKind::Pieces;
+        out.pieces.reserve(pcs.size());
+        for (const PieceAcc& p : pcs)
+            out.pieces.push_back(
+                locPieceFromEnt(p.loc, p.sizeBits, p.bitOffset));
+        out.stackValue = pcs.back().loc.isValue;
+        out.entryValue = pcs.back().loc.entryVal;
+        return out;
+    }
+    if (st.size() != 1) return out;
+    return locValueFromEnt(st.back());
+}
+
+}  // namespace
+
+DwarfLocValue evalLocExpr(std::span<const uint8_t> expr,
+                          const DwarfLocEvalCtx& ctx) {
+    return evalLocExprImpl(expr, ctx, 0);
+}
+
+const DwarfLocEntry* locEntryForAddr(const DwarfLocList& list,
+                                     uint64_t addr) {
+    const DwarfLocEntry* fallback = nullptr;
+    for (const DwarfLocEntry& e : list.entries) {
+        if (e.end == ~uint64_t{0}) {  // DW_LLE_default_location
+            if (!fallback) fallback = &e;
+            continue;
+        }
+        if (e.begin >= e.end) continue;  // empty/inverted range
+        if (addr >= e.begin && addr < e.end) return &e;
+    }
+    return fallback;
+}
+
+const DwarfLocEntry* locEntryForRange(const DwarfLocList& list,
+                                      uint64_t lo, uint64_t hi) {
+    // Whole-window containment first: a variable live across [lo,hi) needs
+    // the entry spanning all of it, not merely one covering `lo`.
+    if (hi > lo) {
+        for (const DwarfLocEntry& e : list.entries) {
+            if (e.end == ~uint64_t{0} || e.begin >= e.end) continue;
+            if (e.begin <= lo && hi <= e.end) return &e;
+        }
+    }
+    return locEntryForAddr(list, lo);
+}
+
+DwarfLocValue evalLocListAt(const DwarfLocList& list, uint64_t addr,
+                            const DwarfLocEvalCtx& ctx) {
+    const DwarfLocEntry* e = locEntryForAddr(list, addr);
+    if (!e) return DwarfLocValue{};
+    return evalLocExpr(e->expr, ctx);
+}
+
+DwarfLocValue DwarfInfo::locValueAt(uint64_t offset, uint64_t addr,
+                                    const DwarfLocEvalCtx& ctx) const {
+    const DwarfLocList* l = locListAt(offset);
+    if (!l) return DwarfLocValue{};
+    return evalLocListAt(*l, addr, ctx);
 }
 
 DwarfInfo parseDwarf(const ElfFile& elf) {
