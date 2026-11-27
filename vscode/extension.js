@@ -898,6 +898,9 @@ async function refreshCollabStatus() {
     if (!collabItem) return;
     const db = dbFilePath();
     if (!db) { collabItem.hide(); lastCollabInfo = null; return; }
+    // Keep an open Collab Ops panel in sync — it reads the .reops
+    // sidecar directly and does not need the re-collab binary.
+    refreshCollabOpsPanel();
     if (collabRefreshing) return;
     collabRefreshing = true;
     try {
@@ -954,6 +957,215 @@ async function showCollabInfo() {
     }
 }
 
+// ---------- collaboration op-log: .reops sidecar view + sync ----------
+
+// Mirror of SyncEngine::sidecarPathFor (src/collab.cpp): "x.reproj" ->
+// "x.reops"; anything else gets ".reops" appended.
+function sidecarPathFor(dbPath) {
+    return dbPath.endsWith('.reproj')
+        ? dbPath.slice(0, dbPath.length - '.reproj'.length) + '.reops'
+        : dbPath + '.reops';
+}
+
+// Parse the .reops JSON-lines sidecar (operationToJson in src/collab.cpp).
+// Tolerant: blank lines are skipped, malformed lines counted in badLines.
+// Returns { ops, badLines }; ops are {seq, kind, author, addr, str, target,
+// conflicted, ts} in file order.
+function parseReops(text) {
+    const ops = [];
+    let badLines = 0;
+    for (const line of String(text).split(/\r?\n/)) {
+        const t = line.trim();
+        if (!t) continue;
+        try {
+            const j = JSON.parse(t);
+            if (!j || typeof j !== 'object' || Array.isArray(j)) { badLines++; continue; }
+            ops.push({
+                seq: typeof j.seq === 'number' ? j.seq : null,
+                kind: typeof j.kind === 'string' ? j.kind : '?',
+                author: typeof j.author === 'string' ? j.author : '?',
+                addr: typeof j.addr === 'string' ? j.addr : '',
+                str: typeof j.str === 'string' ? j.str : '',
+                target: typeof j.target === 'string' ? j.target : '',
+                conflicted: j.conflicted === true,
+                ts: typeof j.ts === 'number' ? j.ts : null
+            });
+        } catch (_) { badLines++; }
+    }
+    return { ops, badLines };
+}
+
+// One-line summary of an op for the ops panel.
+function describeOp(op) {
+    const bits = [`#${op.seq === null ? '?' : op.seq}`, op.kind];
+    if (op.addr) bits.push(op.addr);
+    const what = op.str || op.target;
+    if (what) bits.push(what);
+    bits.push(`by ${op.author}`);
+    if (op.conflicted) bits.push('(conflicted — lost its key)');
+    return bits.join(' ');
+}
+
+// Reads + renders the .reops sidecar for `db`. Returns
+// { sidecar, title, body, stats } or null when the sidecar is unreadable.
+function collabOpsHtml(db) {
+    const sidecar = sidecarPathFor(db);
+    const fs = require('fs');
+    let text;
+    try {
+        text = fs.readFileSync(sidecar, 'utf8');
+    } catch (_) {
+        return null;
+    }
+    const { ops, badLines } = parseReops(text);
+    const conflicted = ops.filter((o) => o.conflicted).length;
+    const live = ops.length - conflicted;
+    const rows = ops.slice().reverse().map((o) =>
+        `<tr class="${o.conflicted ? 'conf' : ''}">` +
+        `<td>#${o.seq === null ? '?' : o.seq}</td>` +
+        `<td>${escapeHtml(o.kind)}</td>` +
+        `<td>${escapeHtml(o.addr)}</td>` +
+        `<td>${escapeHtml(o.str || o.target)}</td>` +
+        `<td>${escapeHtml(o.author)}</td>` +
+        `<td>${o.conflicted ? 'conflicted' : 'live'}</td></tr>`
+    ).join('\n');
+    const body =
+        `<style>table{border-collapse:collapse;font-size:12px}` +
+        `td,th{border:1px solid var(--vscode-panel-border,#444);padding:2px 8px;text-align:left}` +
+        `tr.conf td{opacity:.55;text-decoration:line-through}` +
+        `th{color:var(--vscode-descriptionForeground)}</style>` +
+        `<p>${ops.length} op(s): ${live} live, ${conflicted} conflicted` +
+        `${badLines ? `, ${badLines} unparseable line(s)` : ''} — ` +
+        `${escapeHtml(path.basename(sidecar))}</p>` +
+        `<table><tr><th>seq</th><th>kind</th><th>addr</th><th>payload</th>` +
+        `<th>author</th><th>state</th></tr>\n${rows}</table>`;
+    return {
+        sidecar,
+        title: `Collab Ops: ${path.basename(db)} — ${sidecar}`,
+        body,
+        stats: { ops: ops.length, live, conflicted, badLines }
+    };
+}
+
+// Re-render an already-open collabops panel in place (no focus steal).
+// Called from refreshCollabStatus so edits/syncs stay visible.
+function refreshCollabOpsPanel() {
+    const st = panels.collabops;
+    const db = dbFilePath();
+    if (!st || !st.panel || !db) return;
+    const html = collabOpsHtml(db);
+    if (!html) return; // no sidecar yet — leave the stale view alone
+    st.panel.title = html.title;
+    st.panel.webview.html = panelHtml('collabops', html.title, html.body);
+    lastCollabInfo = Object.assign({ db, sidecar: html.sidecar }, html.stats);
+}
+
+// "RISC-V Decomp: Show Collaboration Ops" — renders the .reops op log
+// (live vs conflicted ops, per-author) in a webview panel. Reads the
+// sidecar file directly; no re-collab round-trip needed for the view.
+async function showCollabOps() {
+    const db = dbFilePath();
+    if (!db) {
+        vscode.window.showInformationMessage('Set riscvDecomp.dbFile to a .reproj database to view collaboration ops.');
+        return;
+    }
+    const sidecar = sidecarPathFor(db);
+    const html = collabOpsHtml(db);
+    if (!html) {
+        vscode.window.showInformationMessage(
+            `No op-log sidecar yet (${path.basename(sidecar)}). ` +
+            'Rename/Set Type edits recorded via --db-*/the rpc daemon will create it.');
+        return;
+    }
+    showPanel('collabops', html.title, html.body, null, null);
+    lastCollabInfo = Object.assign({ db, sidecar: html.sidecar }, html.stats);
+}
+
+// Run a re-collab subcommand against riscvDecomp.dbFile; refresh the
+// status-bar summary afterwards. Returns true on success.
+async function runCollabCmd(sub, args, label) {
+    const db = dbFilePath();
+    if (!db) {
+        vscode.window.showInformationMessage('Set riscvDecomp.dbFile to a .reproj database first.');
+        return false;
+    }
+    const exe = await resolveCollabExe();
+    if (!exe) {
+        vscode.window.showWarningMessage('re-collab executable not found. Set riscvDecomp.collabExecutable.');
+        return false;
+    }
+    try {
+        const out = await runProcess(exe, [sub, db, ...args], 120000);
+        log(`re-collab ${sub} ${args.join(' ')} -> ${db}: ${out.trim()}`);
+        vscode.window.showInformationMessage(`Collab ${label}: ${out.trim().split(/\r?\n/).pop()}`);
+        refreshCollabStatus();
+        return true;
+    } catch (e) {
+        vscode.window.showErrorMessage(`re-collab ${sub} failed: ${e.message}`);
+        return false;
+    }
+}
+
+// "RISC-V Decomp: Export Collab Ops" — write the db's op log to a
+// .reops delta file for sharing (re-collab export DB OUT [--since N]).
+async function collabExport() {
+    const db = dbFilePath();
+    if (!db) {
+        vscode.window.showInformationMessage('Set riscvDecomp.dbFile to a .reproj database first.');
+        return;
+    }
+    const base = db.replace(/\.reproj$/i, '');
+    const uri = await vscode.window.showSaveDialog({
+        defaultUri: vscode.Uri.file(`${base}.export.reops`),
+        filters: { 're-collab delta': ['reops'], 'All files': ['*'] },
+        saveLabel: 'Export Op-Log Delta'
+    });
+    if (!uri) return;
+    const since = await vscode.window.showInputBox({
+        prompt: 'Export ops with seq > N (blank = full log)',
+        placeHolder: '0',
+        validateInput: (s) => (!s.trim() || /^\d+$/.test(s.trim())) ? null : 'Expected a non-negative integer'
+    });
+    if (since === undefined) return;
+    const args = [uri.fsPath];
+    if (since.trim()) args.push('--since', since.trim());
+    await runCollabCmd('export', args, 'export');
+}
+
+// "RISC-V Decomp: Import Collab Ops" — merge a remote .reops delta into
+// the configured db (re-collab import DB IN; LWW conflicts resolved).
+async function collabImport() {
+    const uris = await vscode.window.showOpenDialog({
+        canSelectMany: false,
+        filters: { 're-collab delta': ['reops', 'json', 'txt'], 'All files': ['*'] },
+        openLabel: 'Import Op-Log Delta'
+    });
+    if (!uris || !uris.length) return;
+    await runCollabCmd('import', [uris[0].fsPath], 'import');
+    // Imported ops may have changed conflict state — refresh the view too.
+    if (panels.collabops?.panel) showCollabOps();
+}
+
+// "RISC-V Decomp: Sync Collab Ops" — push local sidecar ops to a
+// re-server and pull the merged log back (re-collab sync DB --host --port).
+async function collabSync() {
+    const host = await vscode.window.showInputBox({
+        prompt: 're-server host',
+        value: '127.0.0.1',
+        validateInput: (s) => (s.trim() ? null : 'Host required')
+    });
+    if (host === undefined || !host.trim()) return;
+    const port = await vscode.window.showInputBox({
+        prompt: 're-server port',
+        placeHolder: 'e.g. 47000',
+        validateInput: (s) => (/^\d+$/.test(s.trim()) && +s.trim() > 0 && +s.trim() <= 65535)
+            ? null : 'Port must be 1-65535'
+    });
+    if (port === undefined || !/^\d+$/.test(port.trim())) return;
+    await runCollabCmd('sync', ['--host', host.trim(), '--port', port.trim()], 'sync');
+    if (panels.collabops?.panel) showCollabOps();
+}
+
 function activate(context) {
     if (!vscode) throw new Error('vscode API unavailable — extension.js must run inside VS Code');
     providerContext = context;
@@ -999,6 +1211,10 @@ function activate(context) {
     reg('riscvDecomp.copyC', () => copyC());
     reg('riscvDecomp.showLog', () => output.show(true));
     reg('riscvDecomp.collabInfo', () => showCollabInfo());
+    reg('riscvDecomp.collabOps', () => showCollabOps());
+    reg('riscvDecomp.collabExport', () => collabExport());
+    reg('riscvDecomp.collabImport', () => collabImport());
+    reg('riscvDecomp.collabSync', () => collabSync());
     reg('riscvDecomp.clearOverrides', async () => {
         const yes = await vscode.window.showWarningMessage('Clear all rename/type overrides?', { modal: true }, 'Clear');
         if (yes !== 'Clear') return;
@@ -1023,5 +1239,5 @@ module.exports = {
     activate, deactivate,
     // exported for vscode/selftest.js (plain node, no vscode API)
     DaemonClient, Backend, cliArgs, extractDisasm, linkifyFunctions, highlightC, highlightAsm,
-    parseCollabInfo
+    parseCollabInfo, parseReops, describeOp, sidecarPathFor
 };

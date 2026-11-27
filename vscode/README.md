@@ -66,6 +66,17 @@ transport:
   full `re-collab info` report for the configured `.reproj` to the output
   channel. `re-collab` is located via `riscvDecomp.collabExecutable` or next
   to the resolved `riscv-decomp` binary.
+- **Show Collaboration Ops** (`riscvDecomp.collabOps`) — renders the
+  `.reops` JSON-lines sidecar (same `<db>.reops` path convention as
+  `SyncEngine::sidecarPathFor`) as a table: seq, kind, address, payload,
+  author, and live/conflicted state (conflicted ops are struck through).
+  The panel re-renders in place whenever the collab status refreshes, so
+  edits and syncs stay visible without stealing focus.
+- **Export / Import / Sync Collaboration Ops** (`riscvDecomp.collabExport`,
+  `collabImport`, `collabSync`) — thin wrappers over `re-collab export`,
+  `import` and `sync` (re-server push/pull with LWW conflict resolution).
+  Export offers a save dialog plus an optional `--since N` catch-up seq;
+  sync prompts for host/port. All refresh the status-bar op counts.
 
 ## Commands
 

@@ -5,7 +5,8 @@
 'use strict';
 const path = require('path');
 const cp = require('child_process');
-const { DaemonClient, Backend, cliArgs, extractDisasm, parseCollabInfo } = require('./extension.js');
+const { DaemonClient, Backend, cliArgs, extractDisasm, parseCollabInfo,
+        parseReops, describeOp, sidecarPathFor } = require('./extension.js');
 
 const MOCK = path.join(__dirname, 'mock_rpc.js');
 let failures = 0;
@@ -145,6 +146,32 @@ async function main() {
             ci.conflicted === 1 && ci.maxSeq === 9 && ci.sidecar === '/w/x.reops');
         const ciEmpty = parseCollabInfo('garbage\n');
         check('parseCollabInfo tolerates junk', ciEmpty.ops === null && ciEmpty.conflicted === null);
+        // .reops sidecar parsing (src/collab.cpp operationToJson shape)
+        check('sidecarPathFor .reproj',
+            sidecarPathFor('/w/x.reproj') === '/w/x.reops');
+        check('sidecarPathFor non-.reproj',
+            sidecarPathFor('/w/x.db') === '/w/x.db.reops');
+        const reops = parseReops(
+            '{"v":1,"opId":"a","author":"me","seq":1,"kind":"renameFunction",' +
+            '"addr":"0x1000","str":"new_name","ts":5}\n' +
+            '{"v":1,"opId":"b","author":"you","seq":2,"kind":"setType",' +
+            '"addr":"0x2000","target":"0x2000","str":"int(void)","conflicted":true}\n' +
+            '\nnot json\n' +
+            '[1,2,3]\n');
+        check('parseReops op count', reops.ops.length === 2);
+        check('parseReops bad lines', reops.badLines === 2);
+        check('parseReops fields',
+            reops.ops[0].kind === 'renameFunction' && reops.ops[0].seq === 1 &&
+            reops.ops[0].str === 'new_name' && !reops.ops[0].conflicted);
+        check('parseReops conflicted',
+            reops.ops[1].conflicted === true && reops.ops[1].author === 'you');
+        const desc = describeOp(reops.ops[1]);
+        check('describeOp summary',
+            desc.includes('#2') && desc.includes('setType') &&
+            desc.includes('0x2000') && desc.includes('conflicted') &&
+            desc.includes('by you'));
+        const reopsEmpty = parseReops('');
+        check('parseReops empty', reopsEmpty.ops.length === 0 && reopsEmpty.badLines === 0);
     }
 
     console.log(failures === 0 ? '\nALL TESTS PASSED' : `\n${failures} TEST(S) FAILED`);

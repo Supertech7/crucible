@@ -27,6 +27,10 @@
     "onCommand:riscvDecomp.copyC",
     "onCommand:riscvDecomp.clearOverrides",
     "onCommand:riscvDecomp.collabInfo",
+    "onCommand:riscvDecomp.collabOps",
+    "onCommand:riscvDecomp.collabExport",
+    "onCommand:riscvDecomp.collabImport",
+    "onCommand:riscvDecomp.collabSync",
     "onCommand:riscvDecomp.showLog"
   ],
   "main": "./extension.js",
@@ -63,6 +67,10 @@
       { "command": "riscvDecomp.copyC", "title": "Copy Pseudo-C", "category": "RISC-V Decomp" },
       { "command": "riscvDecomp.clearOverrides", "title": "Clear Overrides", "category": "RISC-V Decomp" },
       { "command": "riscvDecomp.collabInfo", "title": "Show Collaboration Op-Log Info", "category": "RISC-V Decomp", "icon": "$(sync)" },
+      { "command": "riscvDecomp.collabOps", "title": "Show Collaboration Ops", "category": "RISC-V Decomp", "icon": "$(list-unordered)" },
+      { "command": "riscvDecomp.collabExport", "title": "Export Collaboration Ops", "category": "RISC-V Decomp", "icon": "$(cloud-upload)" },
+      { "command": "riscvDecomp.collabImport", "title": "Import Collaboration Ops", "category": "RISC-V Decomp", "icon": "$(cloud-download)" },
+      { "command": "riscvDecomp.collabSync", "title": "Sync Collaboration Ops", "category": "RISC-V Decomp", "icon": "$(sync)" },
       { "command": "riscvDecomp.showLog", "title": "Show Output Log", "category": "RISC-V Decomp", "icon": "$(output)" }
     ],
     "menus": {
