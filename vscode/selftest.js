@@ -6,7 +6,8 @@
 const path = require('path');
 const cp = require('child_process');
 const { DaemonClient, Backend, cliArgs, extractDisasm, parseCollabInfo,
-        parseReops, describeOp, sidecarPathFor, findFunction, formatEmulateRun } = require('./extension.js');
+        parseReops, describeOp, sidecarPathFor, findFunction, formatEmulateRun,
+        parseAddrNum, findFuncByRef, lookupFromInventory } = require('./extension.js');
 
 const MOCK = path.join(__dirname, 'mock_rpc.js');
 let failures = 0;
@@ -108,6 +109,19 @@ async function main() {
         check('callers via CLI', callers.includes('main'));
         const emu = await b.call('emulate', { elf: 'x.elf', func: 'add', args: [] });
         check('emulate via CLI', String(emu).includes('42'));
+        // lookup/locate resolve client-side from --json inventory (CLI
+        // path has no file/line — those are daemon-only DWARF fields).
+        const lk = await b.call('lookup', { elf: 'x.elf', name: 'add' });
+        check('lookup via CLI', lk && lk.name === 'add' && lk.addr === '0x1000' &&
+            lk.size === 64, JSON.stringify(lk));
+        const lks = await b.call('lookup', { elf: 'x.elf', name: 'hel' });
+        check('lookup unique substring via CLI', lks && lks.name === 'helper',
+            JSON.stringify(lks));
+        const lc = await b.call('locate', { elf: 'x.elf', addr: '0x1050' });
+        check('locate interior via CLI', lc && lc.name === 'main' &&
+            lc.offset === 0x1050 - 0x1040, JSON.stringify(lc));
+        await expectThrow('lookup bogus via CLI', () =>
+            b.call('lookup', { elf: 'x.elf', name: 'nosuchfunc' }), undefined);
         check('transport reported as cli', b.lastTransport === 'cli');
     }
 
@@ -194,6 +208,25 @@ async function main() {
         // findFunction tolerates plain-object maps too
         const fo = findFunction('sub', elfList, Object.fromEntries(binMap));
         check('findFunction plain-object map', fo.sel && fo.sel.elf === 'b.elf');
+        // lookup/locate pure helpers (CLI-transport fallback resolvers)
+        check('parseAddrNum hex', parseAddrNum('0x1040') === 0x1040);
+        check('parseAddrNum dec', parseAddrNum('4096') === 4096);
+        check('parseAddrNum junk', isNaN(parseAddrNum('main')));
+        const invObj = { entry: '0x1000', functions: [
+            { name: 'add', addr: '0x1000', size: 64 },
+            { name: 'main', addr: '0x1040', size: 128 }] };
+        const lu = lookupFromInventory(invObj, 'lookup', { name: 'add' });
+        check('lookupFromInventory lookup', lu && lu.name === 'add' &&
+            lu.addr === '0x1000' && lu.size === 64);
+        const luA = lookupFromInventory(invObj, 'lookup', { name: '0x1050' });
+        check('lookupFromInventory addr->container', luA && luA.name === 'main');
+        const lo = lookupFromInventory(invObj, 'locate', { addr: '0x1050' });
+        check('lookupFromInventory locate', lo && lo.name === 'main' &&
+            lo.offset === 16 && lo.addr === '0x1040');
+        check('lookupFromInventory miss',
+            lookupFromInventory(invObj, 'lookup', { name: 'zzz' }) === null &&
+            lookupFromInventory(invObj, 'locate', { addr: '0x1' }) === null);
+        check('findFuncByRef ambiguous', findFuncByRef(invObj.functions, 'a') === null);
         check('formatEmulateRun with args',
             formatEmulateRun('add', ['1', '2'], '3\n') === 'add(1, 2) => 3');
         check('formatEmulateRun no args',

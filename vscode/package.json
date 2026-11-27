@@ -20,6 +20,7 @@
     "onCommand:riscvDecomp.disassemble",
     "onCommand:riscvDecomp.xrefs",
     "onCommand:riscvDecomp.navigate",
+    "onCommand:riscvDecomp.gotoDefinition",
     "onCommand:riscvDecomp.renameSymbol",
     "onCommand:riscvDecomp.syncViews",
     "onCommand:riscvDecomp.rename",
@@ -61,6 +62,7 @@
       { "command": "riscvDecomp.disassemble", "title": "Disassemble Function", "category": "RISC-V Decomp", "icon": "$(list-flat)" },
       { "command": "riscvDecomp.xrefs", "title": "Show Xrefs (Callers/Callees/Refs)", "category": "RISC-V Decomp", "icon": "$(references)" },
       { "command": "riscvDecomp.navigate", "title": "Decompile Symbol at Cursor", "category": "RISC-V Decomp" },
+      { "command": "riscvDecomp.gotoDefinition", "title": "Go to Definition (Decompiler)", "category": "RISC-V Decomp" },
       { "command": "riscvDecomp.renameSymbol", "title": "Rename Symbol at Cursor", "category": "RISC-V Decomp" },
       { "command": "riscvDecomp.syncViews", "title": "Refresh Open Decompiler Views", "category": "RISC-V Decomp" },
       { "command": "riscvDecomp.rename", "title": "Rename Function", "category": "RISC-V Decomp" },
@@ -91,6 +93,7 @@
       ],
       "editor/context": [
         { "command": "riscvDecomp.navigate", "when": "editorTextFocus", "group": "navigation" },
+        { "command": "riscvDecomp.gotoDefinition", "when": "editorTextFocus", "group": "navigation@2" },
         { "command": "riscvDecomp.renameSymbol", "when": "editorTextFocus", "group": "navigation" },
         { "command": "riscvDecomp.disassemble", "when": "editorTextFocus", "group": "1_riscv" },
         { "command": "riscvDecomp.xrefs", "when": "editorTextFocus", "group": "1_riscv" }

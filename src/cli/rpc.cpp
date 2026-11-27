@@ -12,6 +12,14 @@
 // inventory returns {"entry","functions":[...]}; rename/setType return
 // {"ok":true,...}; loadProject/saveProject return {"ok":true,...}.
 //
+// Navigation methods (structured results for goto-definition):
+//   lookup {elf, name}   name-or-address -> {name,addr,size[,file,line]}
+//   locate {elf, addr}   address -> {name,addr,offset,size[,file,line]}
+// `name` accepts a function name (exact, then unique substring — the
+// resolveFuncTarget rule) or a numeric address (0x-hex/decimal) naming
+// the containing function. file/line come from the merged project/
+// DWARF source maps when available and are omitted otherwise.
+//
 //   search     {elf, pattern, section?}   --search PAT [--search-in SEC]
 //   objects    {elf}                      --list-objects
 //   strings    {elf}                      --list-strings
@@ -273,6 +281,128 @@ void ensureContext(ElfSession& sess, const std::string& elf,
 }
 
 // ---------------------------------------------------------------------------
+// lookup / locate: navigation queries (name/address -> function + source loc)
+// ---------------------------------------------------------------------------
+
+// Lazily parses DWARF once per context for source locations. The pipeline
+// only fills ctx.dwarfInfo when .debug_names exists or an emit-path call
+// ran; navigation queries want line info regardless, so parse on demand
+// (parseDwarf early-outs cheaply when .debug_info is absent).
+const dc::DwarfInfo* ensureDwarf(PipelineContext& ctx) {
+    if (!ctx.dwarfInfo && ctx.elf &&
+        (ctx.elf->sectionBytes(".debug_info") ||
+         ctx.elf->sectionBytes(".debug_info.dwo"))) {
+        ctx.dwarfInfo = dc::parseDwarf(*ctx.elf);
+    }
+    return ctx.dwarfInfo ? &*ctx.dwarfInfo : nullptr;
+}
+
+// First ctx.functions entry covering `addr`: exact entry match wins,
+// then the (single-pass) interior match over [value, value+size). Falls
+// back to elf->functionAt so renamed discovered symbols and the bare
+// entry fallback still resolve.
+const dc::ElfSymbol* functionCovering(PipelineContext& ctx, Addr addr) {
+    const dc::ElfSymbol* interior = nullptr;
+    for (const dc::ElfSymbol* s : ctx.functions) {
+        if (s->value == addr) return s;
+        if (s->size != 0 && addr > s->value &&
+            static_cast<uint64_t>(addr) <
+                static_cast<uint64_t>(s->value) + s->size) {
+            interior = s;
+        }
+    }
+    if (interior) return interior;
+    return ctx.elf ? ctx.elf->functionAt(addr) : nullptr;
+}
+
+// Best-effort {file,line} for `addr` inside function `fn` (fn may be
+// nullptr for a bare address). Sources, in order: the merged
+// project/DWARF per-function decl loc (ctx.sourceLocs, populated by
+// --load or a prior decompile's metaDone merge), per-address line marks
+// (ctx.lineMarks — instruction-level precision after a decompile), then
+// a lazily-parsed DWARF line row / subprogram decl. Empty file = no
+// source info; callers omit the fields.
+void sourceLocFor(PipelineContext& ctx, const dc::ElfSymbol* fn, Addr addr,
+                  std::string& file, int& line) {
+    file.clear();
+    line = 0;
+    const Addr key = fn ? fn->value : addr;
+    auto sit = ctx.sourceLocs.find(key);
+    if (sit != ctx.sourceLocs.end() && !sit->second.file.empty()) {
+        file = sit->second.file;
+        line = sit->second.line;
+    }
+    if (file.empty()) {
+        auto lit = ctx.lineMarks.find(key);
+        if (lit != ctx.lineMarks.end()) {
+            const dc::LineMark* best = nullptr;
+            for (const dc::LineMark& m : lit->second) {
+                if (m.addr == 0 || m.addr > addr) break;
+                best = &m;
+            }
+            if (best && !best->file.empty()) {
+                file = best->file;
+                line = best->line;
+            }
+        }
+    }
+    if (!file.empty()) return;
+    const dc::DwarfInfo* d = ensureDwarf(ctx);
+    if (!d || !d->ok) return;
+    // Function-entry lookups prefer the subprogram decl location;
+    // interior addresses prefer the covering line-program row.
+    const bool atEntry = fn && addr == fn->value;
+    auto tryDecl = [&]() {
+        if (!fn) return;
+        auto df = d->funcs.find(fn->value);
+        if (df != d->funcs.end() && !df->second.srcFile.empty()) {
+            file = df->second.srcFile;
+            line = df->second.srcLine;
+        }
+    };
+    auto tryRow = [&]() {
+        if (const dc::DwarfLineRow* row = d->lineForAddr(addr)) {
+            if (!row->file.empty()) {
+                file = row->file;
+                line = row->line;
+            }
+        }
+    };
+    if (atEntry) {
+        tryDecl();
+        if (file.empty()) tryRow();
+    } else {
+        tryRow();
+        if (file.empty()) tryDecl();
+    }
+}
+
+// Shared result builder for lookup/locate: {name, addr, size[, file, line]}
+// (+ offset for locate, added by the caller).
+Json functionJson(PipelineContext& ctx, const dc::ElfSymbol* fn, Addr addr,
+                  bool withOffset) {
+    Json r = Json::objectV();
+    r.set("name", Json::stringV(fn->name));
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "0x%08x",
+                  static_cast<uint32_t>(fn->value));
+    r.set("addr", Json::stringV(buf));
+    r.set("size", Json::numberV(static_cast<double>(fn->size)));
+    if (withOffset) {
+        r.set("offset",
+              Json::numberV(static_cast<double>(addr - fn->value)));
+    }
+    std::string file;
+    int line = 0;
+    sourceLocFor(ctx, fn, addr, file, line);
+    if (!file.empty()) {
+        r.set("file", Json::stringV(file));
+        r.set("line", Json::numberV(static_cast<double>(line)));
+    }
+    return r;
+}
+
+// ---------------------------------------------------------------------------
 // rename / setType: session edit + optional .reproj persistence
 // ---------------------------------------------------------------------------
 
@@ -452,7 +582,7 @@ struct RpcServer {
             "inventory", "decompile", "disasm", "xrefs", "callers",
             "callees", "emulate", "rename", "setType",
             "search", "objects", "strings", "fid", "refs", "path",
-            "dot", "loadProject", "saveProject"};
+            "dot", "loadProject", "saveProject", "lookup", "locate"};
         if (!kMethods.count(method)) {
             throw RpcError("unknown method '" + method + "'");
         }
@@ -625,6 +755,47 @@ struct RpcServer {
         if (method == "dot") {
             return Json::stringV(
                 invokeChecked(sess, rawBase, {"--dot", elf}).out);
+        }
+        // lookup {elf, name}: name-or-address -> structured function
+        // record for goto-definition. `name` resolves like setType's
+        // operand (exact, then unique substring) and also accepts a
+        // numeric address naming the containing function.
+        if (method == "lookup") {
+            const std::string name = rpcParamString(params, "name");
+            if (name.empty())
+                throw RpcError("lookup requires params.name");
+            ensureContext(sess, elf, rawBase);
+            PipelineContext& ctx = *sess.cache.ctx;
+            Addr addr = 0;
+            if (!resolveFuncTarget(ctx, name, addr)) {
+                throw RpcError("lookup: no function matches '" + name +
+                               "'");
+            }
+            const dc::ElfSymbol* fn = functionCovering(ctx, addr);
+            if (!fn) {
+                throw RpcError("lookup: no function covers '" + name +
+                               "'");
+            }
+            return functionJson(ctx, fn, fn->value, false);
+        }
+        // locate {elf, addr}: address -> containing function + offset +
+        // source location. The inverse direction of lookup, for
+        // address->source navigation (e.g. clicking a disasm address).
+        if (method == "locate") {
+            const std::string text = rpcParamString(params, "addr");
+            if (text.empty())
+                throw RpcError("locate requires params.addr");
+            Addr addr = 0;
+            if (!parseAddress(text, addr)) {
+                throw RpcError("locate: bad address '" + text + "'");
+            }
+            ensureContext(sess, elf, rawBase);
+            PipelineContext& ctx = *sess.cache.ctx;
+            const dc::ElfSymbol* fn = functionCovering(ctx, addr);
+            if (!fn) {
+                throw RpcError("locate: no function covers " + text);
+            }
+            return functionJson(ctx, fn, addr, true);
         }
         // loadProject {elf, path}: session-scoped --load FILE replayed on
         // every later call for this elf (MCP load_project parity). An

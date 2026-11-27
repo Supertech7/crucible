@@ -114,6 +114,47 @@ def main():
     if not isinstance(em, str) or "0x00000005" not in em:
         fail("emulate(add 2 3) unexpected: %r" % (em,))
 
+    # lookup/locate -> structured navigation records (goto-definition).
+    # Runs before the session renames below, so "add" still resolves.
+    inv_by_name = {f["name"]: f for f in inv["functions"]}
+    lk = ok(40, "lookup", {"elf": elf, "name": "add"})
+    if not isinstance(lk, dict):
+        fail("lookup result not an object: %r" % (lk,))
+    if lk.get("name") != "add" or lk.get("addr") != inv_by_name["add"]["addr"] \
+            or lk.get("size") != inv_by_name["add"]["size"]:
+        fail("lookup(add) mismatch vs inventory: %r" % (lk,))
+    # Numeric operand resolves to the containing function.
+    lk2 = ok(41, "lookup", {"elf": elf, "name": inv_by_name["add"]["addr"]})
+    if not isinstance(lk2, dict) or lk2.get("name") != "add":
+        fail("lookup(addr) did not resolve to add: %r" % (lk2,))
+    # locate -> containing function + offset for an interior address.
+    add_addr = int(inv_by_name["add"]["addr"], 16)
+    add_size = inv_by_name["add"]["size"]
+    interior = add_addr + min(4, max(1, add_size - 1))
+    lc = ok(42, "locate", {"elf": elf, "addr": "0x%08x" % interior})
+    if not isinstance(lc, dict) or lc.get("name") != "add":
+        fail("locate(interior) wrong function: %r" % (lc,))
+    if lc.get("addr") != inv_by_name["add"]["addr"]:
+        fail("locate addr is not the function entry: %r" % (lc,))
+    if lc.get("offset") != interior - add_addr:
+        fail("locate offset wrong: %r (want %d)" % (lc, interior - add_addr))
+    # Error frames: missing params, unresolvable name, bad/uncovered addr.
+    r = rpc(43, "lookup", {"elf": elf})
+    if "error" not in r or "name" not in r["error"].get("message", ""):
+        fail("lookup without name did not error: %r" % (r,))
+    r = rpc(44, "lookup", {"elf": elf, "name": "no_such_fn_xyz"})
+    if "error" not in r:
+        fail("lookup bogus name did not error: %r" % (r,))
+    r = rpc(45, "locate", {"elf": elf})
+    if "error" not in r or "addr" not in r["error"].get("message", ""):
+        fail("locate without addr did not error: %r" % (r,))
+    r = rpc(46, "locate", {"elf": elf, "addr": "not_an_addr"})
+    if "error" not in r:
+        fail("locate bad addr did not error: %r" % (r,))
+    r = rpc(47, "locate", {"elf": elf, "addr": "0xffffffff"})
+    if "error" not in r:
+        fail("locate uncovered addr did not error: %r" % (r,))
+
     # saveProject/loadProject: --save project file + session --load
     # overlay. This block runs BEFORE the session renames below on
     # purpose: a project saved now records the ORIGINAL symbol names, so

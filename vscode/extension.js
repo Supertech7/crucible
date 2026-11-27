@@ -369,6 +369,11 @@ function cliArgs(method, p, overrides) {
         case 'rename':
         case 'setType':
             return null; // session edits — handled by applyOverride, not argv
+        case 'lookup':
+        case 'locate':
+            // No dedicated CLI flag: resolved client-side from --json
+            // inventory output in Backend._cli (lookupFromInventory).
+            return ['--json', p.elf];
         default:
             throw new Error(`unknown backend method: ${method}`);
     }
@@ -388,6 +393,70 @@ function extractDisasm(text) {
     }
     const joined = out.join('\n').trimEnd();
     return joined.split('\n').length >= 3 ? joined : text;
+}
+
+// ---------- lookup/locate: CLI-transport fallback resolvers ----------
+// The daemon's `lookup`/`locate` methods return structured
+// {name,addr,size[,offset,file,line]}; the CLI has no equivalent flag, so
+// the CLI path resolves the same request against `--json` inventory
+// output (no file/line — those need DWARF, daemon-only). Pure functions,
+// exercised by selftest.js.
+
+// "0x..." hex or decimal -> number; anything else -> NaN.
+function parseAddrNum(s) {
+    if (typeof s === 'number') return s;
+    const t = String(s == null ? '' : s).trim();
+    if (!/^(0x[0-9a-fA-F]+|\d+)$/.test(t)) return NaN;
+    return parseInt(t, t.toLowerCase().startsWith('0x') ? 16 : 10);
+}
+
+// functions:[{name,addr,size}] + a name-or-address ref -> the function
+// record, or null. Address refs match the entry first, then the
+// containing [addr, addr+size) range; name refs match exactly, then a
+// unique substring (same rule as the daemon's resolveFuncTarget).
+function findFuncByRef(functions, ref) {
+    const fns = functions || [];
+    const num = parseAddrNum(ref);
+    if (isFinite(num)) {
+        for (const f of fns) {
+            if (parseAddrNum(f.addr) === num) return f;
+        }
+        for (const f of fns) {
+            const a = parseAddrNum(f.addr);
+            const sz = f.size || 0;
+            if (a <= num && num < a + sz) return f;
+        }
+        return null;
+    }
+    const exact = fns.find((f) => f.name === ref);
+    if (exact) return exact;
+    const subs = fns.filter((f) => f.name.includes(ref));
+    return subs.length === 1 ? subs[0] : null;
+}
+
+// Resolve a `lookup` ({name|func|addr}) or `locate` ({addr}) request
+// against an inventory object ({entry, functions:[...]}). Returns the
+// daemon-shaped result minus DWARF file/line, or null on no match.
+function lookupFromInventory(inv, method, p) {
+    const fns = (inv && inv.functions) || [];
+    if (method === 'locate') {
+        const num = parseAddrNum(p && p.addr);
+        if (!isFinite(num)) return null;
+        for (const f of fns) {
+            const a = parseAddrNum(f.addr);
+            const sz = f.size || 0;
+            if (a === num || (sz > 0 && num > a && num < a + sz)) {
+                return { name: f.name, addr: f.addr, size: f.size,
+                         offset: num - a };
+            }
+        }
+        return null;
+    }
+    const ref = p && (p.name || p.func || p.addr);
+    if (ref === undefined || ref === null || ref === '') return null;
+    const f = findFuncByRef(fns, ref);
+    if (!f) return null;
+    return { name: f.name, addr: f.addr, size: f.size };
 }
 
 class Backend {
@@ -432,6 +501,16 @@ class Backend {
         if (args === null) return undefined; // session-only methods
         const runner = this.opts.cliRunner || ((a, t) => runProcess(exe, a, t));
         const out = await runner(args, this.opts.cliTimeoutMs ? this.opts.cliTimeoutMs() : timeoutMs());
+        if (method === 'lookup' || method === 'locate') {
+            let inv = null;
+            try { inv = JSON.parse(out); } catch (_) { /* fall through */ }
+            const r = lookupFromInventory(inv, method, params);
+            if (!r) {
+                throw new Error(`${method}: no function matches ` +
+                    JSON.stringify(method === 'locate' ? params.addr : (params.name || params.func)));
+            }
+            return r;
+        }
         if (method === 'disasm') return extractDisasm(out);
         if (method === 'inventory') {
             try { return JSON.parse(out); } catch (_) { return out; }
@@ -653,7 +732,11 @@ window.addEventListener('message', (ev) => {
 });
 document.addEventListener('click', (e) => {
   const el = e.target.closest('.xfn');
-  if (el) vscode.postMessage({ cmd: 'open', name: el.dataset.name });
+  if (!el) return;
+  // Ctrl/Cmd+click = goto-definition (resolve addr/source loc via the
+  // daemon's lookup method); plain click = open the decompile panel.
+  vscode.postMessage({ cmd: (e.ctrlKey || e.metaKey) ? 'goto' : 'open',
+                       name: el.dataset.name });
 });
 </script>
 </body></html>`;
@@ -720,6 +803,9 @@ function showPanel(kind, title, bodyHtml, elf, func) {
             try { await showDecompile({ elf: st.elf, name: msg.name, func: st.func }, false); } catch (e) {
                 vscode.window.showErrorMessage(`Open ${msg.name} failed: ${e.message}`);
             }
+        } else if (msg && msg.cmd === 'goto' && msg.name && st.elf) {
+            gotoDefinition(st.elf, msg.name).catch((e) =>
+                vscode.window.showErrorMessage(`Go to ${msg.name} failed: ${e.message}`));
         } else if (msg && msg.cmd === 'hover' && msg.name && st.elf) {
             hoverPreview(st.panel, st.elf, msg.name);
         }
@@ -849,6 +935,112 @@ async function navigateAtCursor() {
     if (!r || !r.sel) { reportNoSymbol(word, r); return; }
     try { await showDecompile(r.sel, false); }
     catch (e) { vscode.window.showErrorMessage(`Decompile failed: ${e.message}`); }
+}
+
+// Open a DWARF/project source location reported by the daemon's lookup
+// method. `file` may be absolute or relative (to the ELF's directory or
+// a compilation dir we don't know); tries the literal path, ELF-dir
+// relatives, then a workspace basename search. Returns true when an
+// editor was shown.
+async function openSourceLoc(elf, file, line) {
+    if (!vscode || !file) return false;
+    const fs = require('fs');
+    const ln = Math.max(1, (line | 0) || 1);
+    const pos = () => new vscode.Position(ln - 1, 0);
+    const tries = [file];
+    if (!path.isAbsolute(file)) {
+        const dir = path.dirname(elf || '');
+        if (dir) {
+            tries.push(path.join(dir, file));
+            tries.push(path.join(dir, path.basename(file)));
+        }
+    }
+    const seen = new Set();
+    for (const p of tries) {
+        if (!p || seen.has(p)) continue;
+        seen.add(p);
+        try {
+            if (!fs.existsSync(p)) continue;
+            const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(p));
+            await vscode.window.showTextDocument(doc,
+                { selection: new vscode.Range(pos(), pos()) });
+            return true;
+        } catch (_) { /* try the next candidate */ }
+    }
+    try {
+        const hits = await vscode.workspace.findFiles(
+            `**/${path.basename(file)}`, '**/{node_modules,.git}/**');
+        if (hits.length) {
+            const doc = await vscode.workspace.openTextDocument(hits[0]);
+            await vscode.window.showTextDocument(doc,
+                { selection: new vscode.Range(pos(), pos()) });
+            return true;
+        }
+    } catch (_) { /* no workspace match */ }
+    return false;
+}
+
+// Goto-definition for a function name/addr within `elf`: ask the daemon's
+// `lookup` method for the resolved address and (when DWARF/project info
+// exists) a source file:line; jump to the source when available,
+// otherwise fall back to opening the decompile panel. Works on both
+// transports — the CLI path resolves through inventory (no file/line).
+async function gotoDefinition(elf, name) {
+    let loc = null;
+    try {
+        loc = await backend.call('lookup', { elf, name });
+    } catch (e) {
+        log(`lookup ${name} @ ${path.basename(elf)}: ${e.message}`);
+    }
+    // Match the resolved record back to the local inventory so the
+    // decompile-panel fallback has the func row.
+    const bin = bins.get(elf);
+    const funcs = (bin && bin.functions) || [];
+    const addrNum = loc ? parseAddrNum(loc.addr) : NaN;
+    let f = null;
+    if (loc) {
+        if (loc.name) f = funcs.find((x) => x.name === loc.name) || null;
+        if (!f && isFinite(addrNum)) {
+            f = funcs.find((x) => parseAddrNum(x.addr) === addrNum) || null;
+        }
+    }
+    if (!f) {
+        const r = findFunction(name, [elf], bins);
+        if (r && r.sel) f = r.sel.func;
+    }
+    // Source jump wins when the daemon reported a location.
+    if (loc && loc.file && await openSourceLoc(elf, loc.file, loc.line)) {
+        return;
+    }
+    const fname = (loc && loc.name) || (f && f.name) || name;
+    if (f || loc) {
+        try {
+            await showDecompile({ elf, name: fname, func: f || undefined }, false);
+        } catch (e) {
+            vscode.window.showErrorMessage(`Open ${fname} failed: ${e.message}`);
+        }
+        return;
+    }
+    // Nothing resolved in this elf — try every discovered binary.
+    const r = findFunction(name, elfFiles, bins);
+    if (r && r.sel) {
+        try { await showDecompile(r.sel, false); }
+        catch (e) { vscode.window.showErrorMessage(`Decompile failed: ${e.message}`); }
+    } else {
+        reportNoSymbol(name, r);
+    }
+}
+
+// "Go to Definition" on the editor symbol under the cursor — same
+// resolution as navigateAtCursor but jumps to source when the daemon
+// reports a DWARF/project location.
+async function gotoDefinitionAtCursor() {
+    const word = wordAtCursor();
+    if (word === null) { vscode.window.showInformationMessage('No active editor.'); return; }
+    if (!word) { vscode.window.showInformationMessage('No symbol at cursor.'); return; }
+    const r = findFunction(word, elfFiles, bins);
+    if (!r || !r.sel) { reportNoSymbol(word, r); return; }
+    await gotoDefinition(r.sel.elf, word);
 }
 
 // Rename the function named by the word under the cursor. Resolves the
@@ -1376,6 +1568,7 @@ function activate(context) {
     reg('riscvDecomp.disassemble', (item) => disassemble(item));
     reg('riscvDecomp.xrefs', (item) => xrefs(item));
     reg('riscvDecomp.navigate', (item) => (item && item.func) ? decompile(item, false) : navigateAtCursor());
+    reg('riscvDecomp.gotoDefinition', () => gotoDefinitionAtCursor());
     reg('riscvDecomp.renameSymbol', () => renameAtCursor());
     reg('riscvDecomp.syncViews', () => syncViews());
     reg('riscvDecomp.rename', (item) => setOverride(item, 'rename'));
@@ -1414,5 +1607,5 @@ module.exports = {
     // exported for vscode/selftest.js (plain node, no vscode API)
     DaemonClient, Backend, cliArgs, extractDisasm, linkifyFunctions, highlightC, highlightAsm,
     parseCollabInfo, parseReops, describeOp, sidecarPathFor,
-    findFunction, formatEmulateRun
+    findFunction, formatEmulateRun, parseAddrNum, findFuncByRef, lookupFromInventory
 };
