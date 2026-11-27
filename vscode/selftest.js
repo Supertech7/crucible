@@ -6,7 +6,7 @@
 const path = require('path');
 const cp = require('child_process');
 const { DaemonClient, Backend, cliArgs, extractDisasm, parseCollabInfo,
-        parseReops, describeOp, sidecarPathFor } = require('./extension.js');
+        parseReops, describeOp, sidecarPathFor, findFunction, formatEmulateRun } = require('./extension.js');
 
 const MOCK = path.join(__dirname, 'mock_rpc.js');
 let failures = 0;
@@ -172,6 +172,32 @@ async function main() {
             desc.includes('by you'));
         const reopsEmpty = parseReops('');
         check('parseReops empty', reopsEmpty.ops.length === 0 && reopsEmpty.badLines === 0);
+        // findFunction: exact > unique-substring > ambiguous > no match
+        const elfList = ['a.elf', 'b.elf'];
+        const binMap = new Map([
+            ['a.elf', { functions: [
+                { name: 'add', addr: '0x1000', size: 4 },
+                { name: 'main', addr: '0x1040', size: 8 },
+                { name: 'addr_helper', addr: '0x10c0', size: 4 }] }],
+            ['b.elf', { functions: [
+                { name: 'sub', addr: '0x2000', size: 4 },
+                { name: 'domain', addr: '0x2040', size: 8 }] }]
+        ]);
+        const fx = findFunction('add', elfList, binMap);
+        check('findFunction exact', fx.sel && fx.sel.elf === 'a.elf' && fx.sel.name === 'add');
+        const fs = findFunction('addr', elfList, binMap);
+        check('findFunction unique substring', fs.sel && fs.sel.name === 'addr_helper');
+        const fd = findFunction('in', elfList, binMap);
+        check('findFunction ambiguous', fd.ambiguous === 2, JSON.stringify(fd));
+        const fn = findFunction('nosuch', elfList, binMap);
+        check('findFunction no match', fn === null);
+        // findFunction tolerates plain-object maps too
+        const fo = findFunction('sub', elfList, Object.fromEntries(binMap));
+        check('findFunction plain-object map', fo.sel && fo.sel.elf === 'b.elf');
+        check('formatEmulateRun with args',
+            formatEmulateRun('add', ['1', '2'], '3\n') === 'add(1, 2) => 3');
+        check('formatEmulateRun no args',
+            formatEmulateRun('main', [], 'done') === 'main((no args)) => done');
     }
 
     console.log(failures === 0 ? '\nALL TESTS PASSED' : `\n${failures} TEST(S) FAILED`);

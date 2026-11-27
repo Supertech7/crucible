@@ -37,7 +37,8 @@ transport:
   `riscv-decomp --json` (name, address, size).
 - **Decompile** (`F5` / `Ctrl+F5`) — pseudo-C in a side webview panel with C
   syntax highlighting. Known function names are clickable and navigate to
-  that function's decompilation.
+  that function's decompilation; hovering one shows a cached decompile
+  preview tooltip (`riscvDecomp.hoverPreview`, default on).
 - **Disassemble** — `DISASM` block per function (asm highlighting); the CLI
   fallback extracts the disassembly section from `--dump-disasm` output.
 - **Xrefs** — callers (`--list-callers`), callees (`--list-callees`) and data
@@ -47,6 +48,9 @@ transport:
   open panels for the last selected function.
 - **Decompile Symbol at Cursor** — resolves the word/selection under the
   editor cursor (exact match, then unique substring) to a function.
+- **Rename Symbol at Cursor** — same symbol resolution, then prompts for
+  the new name only and applies the standard rename override (workspace
+  state + daemon `rename` + optional `.reproj` push).
 - **Decompile with Callees** — `--with-callees` expansion.
 - **Rename / Type Override** — workspace overrides passed as `--rename` /
   `--type` on every invocation, persisted per-workspace. If
@@ -56,10 +60,13 @@ transport:
   first when available; `riscvDecomp.dbFile` is forwarded as `params.dbFile`
   so the daemon persists the edit into the database itself, and the
   separate CLI db push is skipped when the daemon reports success.
-- **Emulate** — `--emulate FUNC a0 a1 ...` with results in a notification.
+- **Emulate** — `--emulate FUNC a0 a1 ...`; results accumulate (newest
+  first, last 20 runs) in a dedicated Emulate panel.
 - **Copy Pseudo-C** — copies the most recent decompilation to the clipboard.
 - **Status bar** — a transport indicator shows whether calls go through the
-  `--rpc` daemon or the CLI fallback (click opens the output log), and when
+  `--rpc` daemon or the CLI fallback (click opens the output log), a function
+  counter shows the total discovered functions across all ELFs (click
+  refreshes), and when
   `riscvDecomp.dbFile` is set a collab item shows the `.reops` op-log summary
   (`re-collab info`: op/live/conflicted counts, warning icon on conflicts).
 - **Show Collaboration Op-Log Info** (`riscvDecomp.collabInfo`) — prints the
@@ -83,7 +90,7 @@ transport:
 All commands live under the **RISC-V Decomp** category. Tree items expose
 Decompile / Decompile+Callees / Disassemble / Xrefs / Rename / Set Type /
 Emulate / Decompile-at-item in the context menu; the editor context menu has
-Decompile Symbol at Cursor, Disassemble and Xrefs.
+Decompile Symbol at Cursor, Rename Symbol at Cursor, Disassemble and Xrefs.
 
 ## Setup
 

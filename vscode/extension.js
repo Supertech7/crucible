@@ -489,6 +489,8 @@ async function refreshInventory() {
         }
     }
     provider?.refresh();
+    hoverCache.clear();
+    updateFunctionStatus();
 }
 
 // ---------- tree provider ----------
@@ -597,11 +599,58 @@ pre { margin: 0; white-space: pre-wrap; word-break: break-word; }
 .addr { color: #b5cea8; }
 .xfn { color: #4fc1ff; cursor: pointer; text-decoration: underline dotted; }
 .xfn:hover { background: var(--vscode-list-hoverBackground); }
+.tip { position: fixed; z-index: 9999; display: none; max-width: 560px; max-height: 320px;
+       overflow: auto; padding: 8px 10px; border-radius: 4px; white-space: pre-wrap;
+       word-break: break-word; font-size: 12px; line-height: 1.4;
+       background: var(--vscode-editorHoverWidget-background, #252526);
+       color: var(--vscode-editorHoverWidget-foreground, #cccccc);
+       border: 1px solid var(--vscode-editorHoverWidget-border, #454545); }
+.tip .kw { color: #569cd6; font-weight: 600; }
+.tip .str { color: #ce9178; }
+.tip .com { color: #6a9955; font-style: italic; }
+.tip .addr { color: #b5cea8; }
 </style></head><body>
 <h2>${escapeHtml(title)}</h2>
 ${bodyHtml}
 <script>
 const vscode = acquireVsCodeApi();
+let tipEl = null, tipName = null, tipTimer = null, mx = 0, my = 0;
+function hideTip() { if (tipEl) tipEl.style.display = 'none'; tipName = null; }
+function placeTip() {
+  if (!tipEl) return;
+  tipEl.style.left = Math.min(mx + 14, Math.max(4, window.innerWidth - tipEl.offsetWidth - 8)) + 'px';
+  tipEl.style.top = Math.min(my + 14, Math.max(4, window.innerHeight - tipEl.offsetHeight - 8)) + 'px';
+}
+function showTip(html) {
+  if (!tipEl) { tipEl = document.createElement('div'); tipEl.className = 'tip'; document.body.appendChild(tipEl); }
+  tipEl.innerHTML = html;
+  tipEl.style.display = 'block';
+  placeTip();
+}
+document.addEventListener('mousemove', (e) => { mx = e.clientX; my = e.clientY; placeTip(); });
+document.addEventListener('mouseover', (e) => {
+  const el = e.target.closest('.xfn');
+  if (el) {
+    const n = el.dataset.name;
+    if (n !== tipName) {
+      tipName = n;
+      clearTimeout(tipTimer);
+      tipTimer = setTimeout(() => vscode.postMessage({ cmd: 'hover', name: n }), 300);
+    }
+  } else if (tipEl && tipEl.style.display !== 'none' && !(e.target.closest && e.target.closest('.tip'))) {
+    hideTip();
+  }
+});
+document.addEventListener('mouseout', (e) => {
+  const el = e.target.closest('.xfn');
+  if (el && !(e.relatedTarget && el.contains(e.relatedTarget))) {
+    tipName = null; hideTip(); clearTimeout(tipTimer);
+  }
+});
+window.addEventListener('message', (ev) => {
+  const m = ev.data;
+  if (m && m.type === 'tip' && m.name === tipName) showTip(m.html);
+});
 document.addEventListener('click', (e) => {
   const el = e.target.closest('.xfn');
   if (el) vscode.postMessage({ cmd: 'open', name: el.dataset.name });
@@ -617,6 +666,37 @@ function codeBody(kind, src, elf) {
 
 function textBody(src, elf) {
     return `<pre>${linkifyFunctions(escapeHtml(src), knownFunctionNames(elf))}</pre>`;
+}
+
+// Decompile-preview hover for webview panels: hovering a linked function
+// name (.xfn) posts {cmd:'hover'}; we decompile it (cached per elf+name)
+// and post back highlighted HTML shown as a tooltip inside the panel.
+const hoverCache = new Map(); // `${elf}${name}` -> html
+const HOVER_MAX_CHARS = 6000;
+
+function hoverPreviewEnabled() {
+    return !!vscode.workspace.getConfiguration('riscvDecomp').get('hoverPreview');
+}
+
+async function hoverPreview(panel, elf, name) {
+    if (!hoverPreviewEnabled()) return;
+    const key = `${elf}${name}`;
+    let html = hoverCache.get(key);
+    if (html === undefined) {
+        try {
+            const src = String(await backend.call('decompile', { elf, func: name }));
+            const truncated = src.length > HOVER_MAX_CHARS;
+            const body = truncated ? src.slice(0, HOVER_MAX_CHARS) : src;
+            html = `<pre style="margin:0">${highlightC(body)}` +
+                (truncated ? '\n<span class="com">… (truncated — click to open full view)</span>' : '') +
+                '</pre>';
+        } catch (e) {
+            html = `<i>decompile failed: ${escapeHtml(e.message)}</i>`;
+        }
+        if (hoverCache.size > 200) hoverCache.clear();
+        hoverCache.set(key, html);
+    }
+    try { panel.webview.postMessage({ type: 'tip', name, html }); } catch (_) { /* panel gone */ }
 }
 
 // Show (or reuse) the singleton webview panel for `kind`. Panels of the
@@ -640,6 +720,8 @@ function showPanel(kind, title, bodyHtml, elf, func) {
             try { await showDecompile({ elf: st.elf, name: msg.name, func: st.func }, false); } catch (e) {
                 vscode.window.showErrorMessage(`Open ${msg.name} failed: ${e.message}`);
             }
+        } else if (msg && msg.cmd === 'hover' && msg.name && st.elf) {
+            hoverPreview(st.panel, st.elf, msg.name);
         }
     });
     st.panel = panel;
@@ -718,24 +800,27 @@ async function xrefs(item) {
     }
 }
 
-// Decompile the function whose name is under the editor cursor/selection.
-async function navigateAtCursor() {
+// Word/selection under the editor cursor. Returns '' when there is an
+// editor but no symbol, null when there is no active editor.
+function wordAtCursor() {
     const ed = vscode.window.activeTextEditor;
-    if (!ed) { vscode.window.showInformationMessage('No active editor.'); return; }
+    if (!ed) return null;
     const sel = ed.selection;
-    let word = '';
-    if (!sel.isEmpty) word = ed.document.getText(sel).trim();
-    if (!word) {
-        const pos = ed.selection.active;
-        const range = ed.document.getWordRangeAtPosition(pos);
-        word = range ? ed.document.getText(range) : '';
-    }
-    if (!word) { vscode.window.showInformationMessage('No symbol at cursor.'); return; }
-    // Exact match first, then unique substring across all binaries.
+    if (!sel.isEmpty) return ed.document.getText(sel).trim();
+    const range = ed.document.getWordRangeAtPosition(sel.active);
+    return range ? ed.document.getText(range) : '';
+}
+
+// Resolve a symbol name to a function across all discovered binaries.
+// Exact match wins; otherwise a unique substring match. Returns
+// { sel } | { ambiguous: n } | null, where sel is {elf,name,func} —
+// the same shape pickFunction returns. Pure w.r.t. its arguments so
+// selftest.js can exercise it without the vscode API.
+function findFunction(word, elfList, binMap) {
     let found = null;
     const candidates = [];
-    for (const elf of elfFiles) {
-        const bin = bins.get(elf);
+    for (const elf of elfList) {
+        const bin = binMap.get ? binMap.get(elf) : binMap[elf];
         if (!bin || !bin.functions) continue;
         for (const f of bin.functions) {
             if (f.name === word) { found = { elf, name: f.name, func: f }; break; }
@@ -743,14 +828,53 @@ async function navigateAtCursor() {
         }
         if (found) break;
     }
-    if (!found && candidates.length === 1) found = candidates[0];
-    if (!found) {
-        if (candidates.length > 1) vscode.window.showWarningMessage(`"${word}" is ambiguous (${candidates.length} matches).`);
-        else vscode.window.showInformationMessage(`No function matching "${word}".`);
-        return;
-    }
-    try { await showDecompile(found, false); }
+    if (found) return { sel: found };
+    if (candidates.length === 1) return { sel: candidates[0] };
+    if (candidates.length > 1) return { ambiguous: candidates.length };
+    return null;
+}
+
+// Report a failed findFunction-style resolution to the user.
+function reportNoSymbol(word, r) {
+    if (r && r.ambiguous) vscode.window.showWarningMessage(`"${word}" is ambiguous (${r.ambiguous} matches).`);
+    else vscode.window.showInformationMessage(`No function matching "${word}".`);
+}
+
+// Decompile the function whose name is under the editor cursor/selection.
+async function navigateAtCursor() {
+    const word = wordAtCursor();
+    if (word === null) { vscode.window.showInformationMessage('No active editor.'); return; }
+    if (!word) { vscode.window.showInformationMessage('No symbol at cursor.'); return; }
+    const r = findFunction(word, elfFiles, bins);
+    if (!r || !r.sel) { reportNoSymbol(word, r); return; }
+    try { await showDecompile(r.sel, false); }
     catch (e) { vscode.window.showErrorMessage(`Decompile failed: ${e.message}`); }
+}
+
+// Rename the function named by the word under the cursor. Resolves the
+// symbol exactly like Decompile Symbol at Cursor, then prompts for the
+// new name only (no OLD=NEW syntax) and applies the same per-workspace
+// override path as the tree Rename command.
+async function renameAtCursor() {
+    const word = wordAtCursor();
+    if (word === null) { vscode.window.showInformationMessage('No active editor.'); return; }
+    if (!word) { vscode.window.showInformationMessage('No symbol at cursor.'); return; }
+    const r = findFunction(word, elfFiles, bins);
+    if (!r || !r.sel) { reportNoSymbol(word, r); return; }
+    const sel = r.sel;
+    const cur = ((bins.get(sel.elf) || {}).overrides || {}).renames || {};
+    const shown = cur[sel.name] || sel.name;
+    const nv = await vscode.window.showInputBox({
+        prompt: `Rename ${sel.name}`,
+        value: shown === sel.name ? '' : shown,
+        placeHolder: sel.name,
+        validateInput: (s) => /^[A-Za-z_][A-Za-z0-9_.$]*$/.test(s.trim())
+            ? null : 'Expected a C identifier'
+    });
+    if (nv === undefined) return;
+    const val = nv.trim();
+    if (!val || val === shown) return;
+    await applyOverride(sel, 'rename', { key: sel.name, val });
 }
 
 // Re-fetch whatever panels are open for the last selection (sync).
@@ -806,10 +930,19 @@ async function pushDbEdit(method, params) {
 async function setOverride(item, kind) {
     const sel = await pickFunction(item);
     if (!sel) return;
-    const bin = bins.get(sel.elf) || { overrides: { renames: {}, types: {} } };
-    bins.set(sel.elf, bin);
     const ov = await promptOverride(kind);
     if (!ov) return;
+    await applyOverride(sel, kind, ov);
+}
+
+// Apply a resolved {key,val} override for `sel` ({elf,name,func}) —
+// shared by the tree commands (setOverride) and cursor-driven flows
+// (renameAtCursor). Persists to workspaceState, pushes the daemon
+// rename/setType edit, and mirrors into the .reproj db when configured.
+async function applyOverride(sel, kind, ov) {
+    const bin = bins.get(sel.elf) || { overrides: { renames: {}, types: {} } };
+    bins.set(sel.elf, bin);
+    hoverCache.clear(); // decompile output changes with overrides
     const table = kind === 'rename' ? bin.overrides.renames : bin.overrides.types;
     table[ov.key] = ov.val;
     persistOverrides(sel.elf, bin.overrides);
@@ -852,6 +985,16 @@ function loadOverrides() {
     }
 }
 
+// Newest-first run history for the Emulate panel (capped).
+const emulateRuns = [];
+const EMULATE_MAX_RUNS = 20;
+
+// Render one emulate run as a line for the panel. Pure — selftest.js.
+function formatEmulateRun(name, args, out) {
+    const argStr = args && args.length ? args.join(', ') : '(no args)';
+    return `${name}(${argStr}) => ${String(out).trim()}`;
+}
+
 async function emulate(item) {
     const sel = await pickFunction(item);
     if (!sel) return;
@@ -863,7 +1006,10 @@ async function emulate(item) {
     const args = raw.trim() ? raw.trim().split(/\s+/) : [];
     try {
         const out = await backend.call('emulate', { elf: sel.elf, func: sel.name, args });
-        vscode.window.showInformationMessage(`${sel.name}(${args.join(', ')}) → ${String(out).trim()}`);
+        emulateRuns.unshift(formatEmulateRun(sel.name, args, out));
+        if (emulateRuns.length > EMULATE_MAX_RUNS) emulateRuns.length = EMULATE_MAX_RUNS;
+        const body = `<pre>${escapeHtml(emulateRuns.join('\n'))}</pre>`;
+        showPanel('emulate', `Emulate — ${path.basename(sel.elf)}`, body, sel.elf, sel.name);
     } catch (e) {
         vscode.window.showErrorMessage(`Emulate failed: ${e.message}`);
     }
@@ -879,6 +1025,26 @@ async function copyC() {
 
 let transportItem = null;
 let collabItem = null;
+let funcItem = null;
+
+// Status-bar function count across all discovered ELFs. Refreshed after
+// every inventory pass; click re-runs Refresh Functions.
+function updateFunctionStatus() {
+    if (!funcItem) return;
+    let n = 0, elfs = 0;
+    for (const elf of elfFiles) {
+        const bin = bins.get(elf);
+        if (bin && Array.isArray(bin.functions) && bin.functions.length) {
+            n += bin.functions.length;
+            elfs++;
+        }
+    }
+    funcItem.text = n ? `$(symbol-function) decomp: ${n} fn${n === 1 ? '' : 's'}` : '$(symbol-function) decomp: —';
+    funcItem.tooltip = n
+        ? `${n} function(s) across ${elfs} ELF file(s). Click to refresh.`
+        : 'No functions discovered yet. Click to refresh.';
+    funcItem.show();
+}
 
 function updateTransportStatus(transport) {
     if (!transportItem) return;
@@ -1184,6 +1350,12 @@ function activate(context) {
     collabItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 19);
     collabItem.command = 'riscvDecomp.collabInfo';
     context.subscriptions.push(collabItem);
+    funcItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 18);
+    funcItem.command = 'riscvDecomp.refresh';
+    funcItem.text = '$(symbol-function) decomp: …';
+    funcItem.tooltip = 'Discovered function count (click to refresh)';
+    funcItem.show();
+    context.subscriptions.push(funcItem);
 
     backend = new Backend({
         resolveExe,
@@ -1204,6 +1376,7 @@ function activate(context) {
     reg('riscvDecomp.disassemble', (item) => disassemble(item));
     reg('riscvDecomp.xrefs', (item) => xrefs(item));
     reg('riscvDecomp.navigate', (item) => (item && item.func) ? decompile(item, false) : navigateAtCursor());
+    reg('riscvDecomp.renameSymbol', () => renameAtCursor());
     reg('riscvDecomp.syncViews', () => syncViews());
     reg('riscvDecomp.rename', (item) => setOverride(item, 'rename'));
     reg('riscvDecomp.typeOverride', (item) => setOverride(item, 'type'));
@@ -1220,6 +1393,7 @@ function activate(context) {
         if (yes !== 'Clear') return;
         for (const bin of bins.values()) bin.overrides = { renames: {}, types: {} };
         await providerContext.workspaceState.update('overrides', {});
+        hoverCache.clear();
         vscode.window.showInformationMessage('Overrides cleared.');
     });
 
@@ -1239,5 +1413,6 @@ module.exports = {
     activate, deactivate,
     // exported for vscode/selftest.js (plain node, no vscode API)
     DaemonClient, Backend, cliArgs, extractDisasm, linkifyFunctions, highlightC, highlightAsm,
-    parseCollabInfo, parseReops, describeOp, sidecarPathFor
+    parseCollabInfo, parseReops, describeOp, sidecarPathFor,
+    findFunction, formatEmulateRun
 };

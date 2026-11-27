@@ -20,6 +20,7 @@
     "onCommand:riscvDecomp.disassemble",
     "onCommand:riscvDecomp.xrefs",
     "onCommand:riscvDecomp.navigate",
+    "onCommand:riscvDecomp.renameSymbol",
     "onCommand:riscvDecomp.syncViews",
     "onCommand:riscvDecomp.rename",
     "onCommand:riscvDecomp.typeOverride",
@@ -60,6 +61,7 @@
       { "command": "riscvDecomp.disassemble", "title": "Disassemble Function", "category": "RISC-V Decomp", "icon": "$(list-flat)" },
       { "command": "riscvDecomp.xrefs", "title": "Show Xrefs (Callers/Callees/Refs)", "category": "RISC-V Decomp", "icon": "$(references)" },
       { "command": "riscvDecomp.navigate", "title": "Decompile Symbol at Cursor", "category": "RISC-V Decomp" },
+      { "command": "riscvDecomp.renameSymbol", "title": "Rename Symbol at Cursor", "category": "RISC-V Decomp" },
       { "command": "riscvDecomp.syncViews", "title": "Refresh Open Decompiler Views", "category": "RISC-V Decomp" },
       { "command": "riscvDecomp.rename", "title": "Rename Function", "category": "RISC-V Decomp" },
       { "command": "riscvDecomp.typeOverride", "title": "Set Type Override", "category": "RISC-V Decomp" },
@@ -89,6 +91,7 @@
       ],
       "editor/context": [
         { "command": "riscvDecomp.navigate", "when": "editorTextFocus", "group": "navigation" },
+        { "command": "riscvDecomp.renameSymbol", "when": "editorTextFocus", "group": "navigation" },
         { "command": "riscvDecomp.disassemble", "when": "editorTextFocus", "group": "1_riscv" },
         { "command": "riscvDecomp.xrefs", "when": "editorTextFocus", "group": "1_riscv" }
       ]
@@ -119,6 +122,11 @@
           "type": "string",
           "default": "",
           "description": "Optional path to a .reproj database. When set, Rename/Set Type also push --db-rename/--db-type edits into it, and a status-bar item shows the re-collab op-log summary."
+        },
+        "riscvDecomp.hoverPreview": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a decompiled pseudo-C preview when hovering a linked function name inside Decompile/Disassembly/Xrefs panels."
         },
         "riscvDecomp.collabExecutable": {
           "type": "string",
