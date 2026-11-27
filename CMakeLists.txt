@@ -2077,3 +2077,19 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(arm64_exec_difftest PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
+
+# ===========================================================================
+# dist packaging: tools/build_dist.py assembles dist/ (cli + gui + docs)
+# from the configured build tree(s). Run `ninja dist` or
+# `cmake --build build-msvc --target dist`. The GUI payload comes from a
+# sibling build-gui dir (Qt deployment already applied there); override with
+# --gui-build if it lives elsewhere.
+# ===========================================================================
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_custom_target(dist
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/build_dist.py
+                --cli-build ${CMAKE_BINARY_DIR}
+        COMMENT "Assembling dist/ package")
+endif()
