@@ -3,10 +3,12 @@
 
 #include "CfgView.hpp"
 #include "CompareView.hpp"
+#include "DecompileView.hpp"
 #include "FunctionListDock.hpp"
 #include "LinearDisasmView.hpp"
 #include "StringsDock.hpp"
 
+#include <QAction>
 #include <QApplication>
 #include <QComboBox>
 #include <QCoreApplication>
@@ -16,8 +18,10 @@
 #include <QFileInfo>
 #include <QTimer>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 namespace {
 
@@ -535,6 +539,73 @@ int selfTest(int argc, char** argv, const QString& path,
         }
     }
 
+    // ---- decompile options ----
+    // WorkspaceController::DecompileOptions backs the GUI's Decompile
+    // menu; every flag gates a real pipeline step (emitFunction's
+    // `structure` arg = CLI --no-structure's inverse; the rest are the
+    // buildOne() passes). Verify the get/set round-trip, then flip each
+    // option alone across the largest functions and count how many
+    // emitted texts change — proof the toggles reach the emitter.
+    if (!funcs.isEmpty()) {
+        const auto base = controller.decompileOptions();
+        bool rtOk = base.structure && base.resolveIndirect &&
+                    base.foldConstData && base.recoverFrame;
+        auto alt = base;
+        alt.structure = !alt.structure;
+        alt.resolveIndirect = !alt.resolveIndirect;
+        alt.foldConstData = !alt.foldConstData;
+        alt.recoverFrame = !alt.recoverFrame;
+        controller.setDecompileOptions(alt);
+        const auto got = controller.decompileOptions();
+        rtOk = rtOk && got.structure == alt.structure &&
+               got.resolveIndirect == alt.resolveIndirect &&
+               got.foldConstData == alt.foldConstData &&
+               got.recoverFrame == alt.recoverFrame;
+        controller.setDecompileOptions(base);
+
+        // Probe set: up to 6 largest functions (most likely to exercise
+        // frames, branches and constant data loads).
+        std::vector<WorkspaceController::FunctionInfo> bySize;
+        bySize.reserve(funcs.size());
+        for (const auto& f : funcs) bySize.push_back(f);
+        std::sort(bySize.begin(), bySize.end(),
+                  [](const auto& a, const auto& b) {
+                      return a.size > b.size;
+                  });
+        int diffs[4] = {0, 0, 0, 0};
+        int probesOk = 0;
+        const size_t nProbes = std::min<size_t>(bySize.size(), 6);
+        for (size_t i = 0; i < nProbes; ++i) {
+            const dc::Addr pa = bySize[i].addr;
+            QString perr;
+            auto d0 = controller.decompileFunction(pa, &perr);
+            if (!d0) continue;
+            ++probesOk;
+            const std::string baseText = d0->text;
+            for (int k = 0; k < 4; ++k) {
+                auto opt = base;
+                switch (k) {
+                    case 0: opt.structure = !opt.structure; break;
+                    case 1: opt.resolveIndirect = !opt.resolveIndirect; break;
+                    case 2: opt.foldConstData = !opt.foldConstData; break;
+                    case 3: opt.recoverFrame = !opt.recoverFrame; break;
+                }
+                controller.setDecompileOptions(opt);
+                auto d1 = controller.decompileFunction(pa, &perr);
+                controller.setDecompileOptions(base);
+                if (d1 && d1->text != baseText) ++diffs[k];
+            }
+        }
+        controller.setDecompileOptions(base);  // defensive restore
+        const int totalDiffs = diffs[0] + diffs[1] + diffs[2] + diffs[3];
+        std::printf("selftest: decompile options rt-ok=%d probes=%d "
+                    "diffs structure=%d indirect=%d constdata=%d "
+                    "frame=%d\n",
+                    rtOk ? 1 : 0, probesOk, diffs[0], diffs[1],
+                    diffs[2], diffs[3]);
+        if (!rtOk || probesOk == 0 || totalDiffs == 0) ++failures;
+    }
+
     // Synthetic crossing fixture — independent of the loaded image.
     // Columns [A] [B C] [D E] with edges A->B, A->C, B->E, C->D:
     // address order puts D above E (1 crossing); the median sweep must
@@ -805,6 +876,77 @@ int selfTestGui(int argc, char** argv, const QString& path) {
         // switching the combo must not change the diff bookkeeping.
         cmpView->findChild<QComboBox*>()->setCurrentIndex(1);
         if (cmpView->rowCount() != cmpView->leftLines().size())
+            ++failures;
+    }
+
+    // ---- decompile options menu ----
+    // The Decompile menu's checkable actions drive
+    // WorkspaceController::DecompileOptions through
+    // MainWindow::setDecompileOptions: toggling must update the
+    // controller, flip the action state, resync on programmatic
+    // changes, and re-issue the active function's async decompile
+    // (DecompileView::documentSerial bump). The output-diff proof for
+    // each flag lives in --selftest; here we verify the menu plumbing
+    // and that the central view actually refreshes.
+    {
+        auto* decompView = window.findChild<DecompileView*>();
+        QAction* structAct = window.decompileOptionAction(
+            QStringLiteral("decompOptStructure"));
+        QAction* frameAct = window.decompileOptionAction(
+            QStringLiteral("decompOptRecoverFrame"));
+        const bool foundOk =
+            decompView && structAct && frameAct &&
+            structAct->isCheckable() && structAct->isChecked() &&
+            frameAct->isCheckable() && frameAct->isChecked();
+        bool toggledOk = false, refreshOk = false, resyncOk = false;
+        if (foundOk && !funcs.isEmpty()) {
+            // Let the activation-time decompile land first so s0/textBefore
+            // describe a settled document, not an in-flight one.
+            waitFor([&] { return !decompView->toPlainText().isEmpty(); },
+                    120000);
+            const quint64 s0 = decompView->documentSerial();
+            const QString textBefore = decompView->toPlainText();
+            structAct->trigger();  // flips checked + emits triggered
+            const auto opt = ctl->decompileOptions();
+            toggledOk = !opt.structure && !structAct->isChecked() &&
+                        opt.resolveIndirect && opt.foldConstData &&
+                        opt.recoverFrame;
+            refreshOk = waitFor(
+                [&] {
+                    return decompView->documentSerial() != s0 &&
+                           !decompView->toPlainText().isEmpty();
+                },
+                120000);
+            // Capture the flat-emission text before restoring defaults —
+            // informational only (a branch-free function legitimately
+            // produces identical output; plumbing is what we assert).
+            const QString flatText = decompView->toPlainText();
+            // Programmatic path: restoring defaults must flip the
+            // action back on (menu/controller resync).
+            WorkspaceController::DecompileOptions def;
+            const bool applied = window.setDecompileOptions(def);
+            resyncOk = applied && structAct->isChecked() &&
+                      ctl->decompileOptions().structure;
+            const bool restored = waitFor(
+                [&] {
+                    return decompView->documentSerial() != s0 + 2 &&
+                           !decompView->toPlainText().isEmpty();
+                },
+                120000);
+            resyncOk = resyncOk && restored;
+            std::printf("selftest-gui: decompile options found=%d "
+                        "toggled=%d refresh=%d resync=%d "
+                        "text-changed=%d\n",
+                        foundOk ? 1 : 0, toggledOk ? 1 : 0,
+                        refreshOk ? 1 : 0, resyncOk ? 1 : 0,
+                        (textBefore != flatText) ? 1 : 0);
+        } else {
+            std::printf("selftest-gui: decompile options skipped "
+                        "(found=%d funcs=%lld)\n",
+                        foundOk ? 1 : 0,
+                        static_cast<long long>(funcs.size()));
+        }
+        if (!foundOk || !toggledOk || !refreshOk || !resyncOk)
             ++failures;
     }
 

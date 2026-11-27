@@ -36,6 +36,7 @@
 #include <QThreadPool>
 #include <QVector>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -115,11 +116,33 @@ public:
 
     // Runs the decompiler pipeline for the function at `addr` — the same
     // sequence cli/pipeline.cpp's buildOne() uses — and returns the
-    // EmitDocument (text + token/source annotations). SYNCHRONOUS: runs
-    // on the calling (GUI) thread; move behind a worker before large
-    // images. `error` receives the build/emit failure text.
+    // EmitDocument (text + token/source annotations). Runs on a worker
+    // thread via requestDecompile(); the synchronous entry point is kept
+    // for selftests and small queries. `error` receives the build/emit
+    // failure text. Honors decompileOptions() — the session toggles the
+    // GUI's Decompile menu exposes.
     std::optional<dc::EmitDocument> decompileFunction(dc::Addr addr,
                                                       QString* error = nullptr) const;
+
+    // ---- decompile options ----
+    // Session-scoped toggles for the per-function decompile pipeline.
+    // Every flag maps onto a real step of the CLI pipeline
+    // (src/cli/pipeline.cpp buildOne()/runPipeline()): `structure` is the
+    // --no-structure flag's inverse (structured if/else+loops vs flat
+    // label/goto emission), and the pass flags gate the corresponding
+    // dc:: passes decompileFunction() runs. Defaults reproduce the CLI's
+    // default output exactly. Read on worker threads (atomic bitmask);
+    // setDecompileOptions() is called on the GUI thread when an option
+    // changes — callers re-issue requestDecompile()/requestCompare() so
+    // views refresh (the usual supersede-on-new-request drop applies).
+    struct DecompileOptions {
+        bool structure = true;        // emitFunction's structured mode
+        bool resolveIndirect = true;  // resolveIndirectCallTargets pass
+        bool foldConstData = true;    // foldConstDataLoads pass
+        bool recoverFrame = true;     // recoverFrame pass
+    };
+    DecompileOptions decompileOptions() const;
+    void setDecompileOptions(const DecompileOptions& options);
 
     // ---- xrefs ----
     // True once the background Analyzer pass has populated the xref db
@@ -352,4 +375,10 @@ private:
     quint64 lastCfgReq_ = 0;
     quint64 lastDisasmReq_ = 0;
     quint64 lastCompareReq_ = 0;
+
+    // Packed DecompileOptions bitmask (see the anonymous-namespace flag
+    // constants in WorkspaceController.cpp). Atomic because query workers
+    // read it while the GUI thread may rewrite it via
+    // setDecompileOptions().
+    std::atomic<std::uint32_t> decompileFlags_;
 };

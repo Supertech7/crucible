@@ -16,6 +16,7 @@
 #include <optional>
 class DecompileView;
 class CompareView;
+class QAction;
 class LinearDisasmView;
 class HexView;
 class CfgView;
@@ -52,6 +53,21 @@ public:
     // image is loaded or either address is 0.
     bool compareFunctions(dc::Addr a, dc::Addr b);
 
+    // Prompt-less decompile-options path — the same code the Decompile
+    // menu's checkable actions run. Applies `opt` to the controller and
+    // refreshes the views that embed decompiled text (central view is
+    // re-decompiled; a populated compare dock re-issues its pair).
+    // Returns false with a status-bar message when no image is loaded.
+    bool setDecompileOptions(
+        const WorkspaceController::DecompileOptions& opt);
+    WorkspaceController::DecompileOptions decompileOptions() const {
+        return controller_->decompileOptions();
+    }
+    // Selftest/tooling hook: the checkable Decompile-menu action for
+    // `key` ("structure", "resolveIndirect", "foldConstData",
+    // "recoverFrame"), or nullptr.
+    QAction* decompileOptionAction(const QString& key) const;
+
 protected:
     void closeEvent(QCloseEvent* event) override;
 
@@ -77,6 +93,8 @@ private slots:
                          const QList<WorkspaceController::XrefRow>& rows);
     void onExportCfg();
     void onCompareFunction();
+    void onDecompileOptionToggled();
+    void syncDecompileOptionActions();
     void onRenameFunction();
     void onRenameFunctionAt(dc::Addr addr);
 
@@ -101,4 +119,11 @@ private:
     XrefsDock* xrefsDock_;
     dc::Addr lastXrefAddr_ = 0;  // function the xrefs panel shows
     dc::Addr activeAddr_ = 0;    // function the async query slots reflect
+
+    // Decompile-menu checkable actions (see buildUi). Object names:
+    // decompOpt<Structure|ResolveIndirect|FoldConstData|RecoverFrame>.
+    QAction* decompileStructuredAct_ = nullptr;
+    QAction* decompileResolveIndirectAct_ = nullptr;
+    QAction* decompileFoldConstDataAct_ = nullptr;
+    QAction* decompileRecoverFrameAct_ = nullptr;
 };

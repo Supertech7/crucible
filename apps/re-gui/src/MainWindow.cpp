@@ -142,6 +142,38 @@ void MainWindow::buildUi() {
     connect(renameAct, &QAction::triggered, this,
             &MainWindow::onRenameFunction);
 
+    // Decompile menu: session toggles for the per-function pipeline —
+    // the same options WorkspaceController::DecompileOptions carries.
+    // All default on, matching the CLI's default output. Toggling an
+    // action re-applies the option set and re-decompiles the active
+    // function (superseded async results drop on delivery).
+    QMenu* decompMenu = menuBar()->addMenu(QStringLiteral("&Decompile"));
+    const auto addOption =
+        [&](const QString& text, const char* key, QAction** slot) {
+            QAction* act = decompMenu->addAction(text);
+            act->setObjectName(QString::fromLatin1(key));
+            act->setCheckable(true);
+            act->setChecked(true);
+            *slot = act;
+            connect(act, &QAction::triggered, this,
+                    &MainWindow::onDecompileOptionToggled);
+        };
+    addOption(QStringLiteral("&Structured output (if/else, loops)"),
+              "decompOptStructure", &decompileStructuredAct_);
+    addOption(QStringLiteral("&Resolve indirect calls"),
+              "decompOptResolveIndirect", &decompileResolveIndirectAct_);
+    addOption(QStringLiteral("Fold constant &data loads"),
+              "decompOptFoldConstData", &decompileFoldConstDataAct_);
+    addOption(QStringLiteral("Recover stack &frames"),
+              "decompOptRecoverFrame", &decompileRecoverFrameAct_);
+    decompMenu->addSeparator();
+    QAction* decompResetAct =
+        decompMenu->addAction(QStringLiteral("Reset to &Defaults"));
+    connect(decompResetAct, &QAction::triggered, this, [this] {
+        WorkspaceController::DecompileOptions opt;
+        setDecompileOptions(opt);
+    });
+
     // View menu: graph export for the CFG dock's current function.
     QMenu* viewMenu = menuBar()->addMenu(QStringLiteral("&View"));
     QAction* exportCfgAct =
@@ -449,6 +481,61 @@ bool MainWindow::compareFunctions(dc::Addr a, dc::Addr b) {
             .arg(a, 0, 16)
             .arg(b, 0, 16),
         5000);
+    return true;
+}
+
+void MainWindow::onDecompileOptionToggled() {
+    WorkspaceController::DecompileOptions opt =
+        controller_->decompileOptions();
+    opt.structure = decompileStructuredAct_->isChecked();
+    opt.resolveIndirect = decompileResolveIndirectAct_->isChecked();
+    opt.foldConstData = decompileFoldConstDataAct_->isChecked();
+    opt.recoverFrame = decompileRecoverFrameAct_->isChecked();
+    setDecompileOptions(opt);
+}
+
+void MainWindow::syncDecompileOptionActions() {
+    const WorkspaceController::DecompileOptions opt =
+        controller_->decompileOptions();
+    // setChecked only — no triggered emission, so this cannot recurse
+    // through onDecompileOptionToggled.
+    decompileStructuredAct_->setChecked(opt.structure);
+    decompileResolveIndirectAct_->setChecked(opt.resolveIndirect);
+    decompileFoldConstDataAct_->setChecked(opt.foldConstData);
+    decompileRecoverFrameAct_->setChecked(opt.recoverFrame);
+}
+
+QAction* MainWindow::decompileOptionAction(const QString& key) const {
+    for (QAction* act : findChildren<QAction*>()) {
+        if (act->objectName() == key) return act;
+    }
+    return nullptr;
+}
+
+bool MainWindow::setDecompileOptions(
+    const WorkspaceController::DecompileOptions& opt) {
+    if (!controller_->hasImage()) {
+        statusBar()->showMessage(
+            QStringLiteral("Decompile options need a loaded image"), 5000);
+        return false;
+    }
+    controller_->setDecompileOptions(opt);
+    syncDecompileOptionActions();
+
+    // Refresh the views that embed decompiled text. The central view
+    // clears and re-issues its async decompile (same pattern as
+    // onFunctionActivated); disassembly/xrefs/CFG are unaffected —
+    // they never run the decompile pipeline. A populated compare dock
+    // re-issues its paired request so its diff reflects the options.
+    decompileView_->clearDocument();
+    if (activeAddr_ != 0) controller_->requestDecompile(activeAddr_);
+    if (compareView_ && compareView_->hasComparison()) {
+        compareView_->compare(compareView_->addrA(),
+                              compareView_->addrB());
+    }
+    statusBar()->showMessage(
+        QStringLiteral("Decompile options applied — re-decompiling"),
+        4000);
     return true;
 }
 

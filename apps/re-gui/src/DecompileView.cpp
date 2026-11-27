@@ -15,6 +15,7 @@ DecompileView::DecompileView(QWidget* parent) : QTextEdit(parent) {
 void DecompileView::showDocument(const QString& title,
                                  const dc::EmitDocument& doc) {
     title_ = title;
+    ++docSerial_;
     // Install the emitter's token spans BEFORE the text lands so the
     // highlighter's first pass is already span-driven; rehighlight()
     // afterwards covers the queued reformat either way.
@@ -26,6 +27,7 @@ void DecompileView::showDocument(const QString& title,
 
 void DecompileView::clearDocument() {
     title_.clear();
+    ++docSerial_;
     highlighter_->setTokenSpans({});
     clear();
 }

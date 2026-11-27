@@ -31,7 +31,44 @@ struct QueryJob : QRunnable {
 
 }  // namespace
 
-WorkspaceController::WorkspaceController(QObject* parent) : QObject(parent) {
+// ---- decompile options ----------------------------------------------------
+//
+// DecompileOptions packs into this bitmask so worker threads can read it
+// with a single atomic load. The defaults reproduce the CLI pipeline's
+// output (all steps on, structured emission).
+namespace {
+constexpr std::uint32_t kOptStructure = 1u << 0;
+constexpr std::uint32_t kOptResolveIndirect = 1u << 1;
+constexpr std::uint32_t kOptFoldConstData = 1u << 2;
+constexpr std::uint32_t kOptRecoverFrame = 1u << 3;
+constexpr std::uint32_t kOptAll = kOptStructure | kOptResolveIndirect |
+                                 kOptFoldConstData | kOptRecoverFrame;
+}  // namespace
+
+WorkspaceController::DecompileOptions
+WorkspaceController::decompileOptions() const {
+    DecompileOptions opt;
+    const std::uint32_t f =
+        decompileFlags_.load(std::memory_order_relaxed);
+    opt.structure = (f & kOptStructure) != 0;
+    opt.resolveIndirect = (f & kOptResolveIndirect) != 0;
+    opt.foldConstData = (f & kOptFoldConstData) != 0;
+    opt.recoverFrame = (f & kOptRecoverFrame) != 0;
+    return opt;
+}
+
+void WorkspaceController::setDecompileOptions(
+    const DecompileOptions& options) {
+    std::uint32_t f = 0;
+    if (options.structure) f |= kOptStructure;
+    if (options.resolveIndirect) f |= kOptResolveIndirect;
+    if (options.foldConstData) f |= kOptFoldConstData;
+    if (options.recoverFrame) f |= kOptRecoverFrame;
+    decompileFlags_.store(f, std::memory_order_relaxed);
+}
+
+WorkspaceController::WorkspaceController(QObject* parent) : QObject(parent),
+    decompileFlags_(kOptAll) {
     // Bound the pool: decompile/CFG jobs are heavyweight, and
     // superseded requests are dropped on delivery anyway, so there is
     // no benefit in running one per core.
@@ -382,21 +419,28 @@ std::optional<dc::EmitDocument> WorkspaceController::decompileFunction(
     dc::ElfSymbol sym;
     if (!functionSeed(addr, &sym, error)) return std::nullopt;
 
-    // Same build sequence as cli/pipeline.cpp buildOne().
+    // Same build sequence as cli/pipeline.cpp buildOne(), gated by the
+    // session DecompileOptions (each flag maps to a real pipeline step;
+    // defaults reproduce the CLI output). The flags are read once so a
+    // mid-flight setDecompileOptions() cannot tear the pass sequence.
+    const std::uint32_t flags =
+        decompileFlags_.load(std::memory_order_relaxed);
     const dc::ArchInfo& arch = archInfo();
     auto fn = dc::buildFunction(*view_, sym);
     if (!fn) {
         if (error) *error = QString::fromUtf8(fn.error.c_str());
         return std::nullopt;
     }
-    dc::resolveIndirectCallTargets(*fn, *view_, nullptr, arch);
+    if (flags & kOptResolveIndirect)
+        dc::resolveIndirectCallTargets(*fn, *view_, nullptr, arch);
     dc::prepareCalls(*fn, *view_, arch);
     dc::simplifyFunction(*fn, arch);
-    dc::foldConstDataLoads(*fn, *view_, nullptr, arch);
-    dc::recoverFrame(*fn, arch);
+    if (flags & kOptFoldConstData)
+        dc::foldConstDataLoads(*fn, *view_, nullptr, arch);
+    if (flags & kOptRecoverFrame) dc::recoverFrame(*fn, arch);
 
     dc::EmitDocument doc = dc::emitFunction(
-        *fn, *view_, /*structure=*/true,
+        *fn, *view_, (flags & kOptStructure) != 0,
         /*callReturns=*/nullptr, /*callParams=*/nullptr,
         /*typeOverrides=*/nullptr, /*scalarObjects=*/nullptr,
         /*structOverrides=*/nullptr, /*regNames=*/nullptr,

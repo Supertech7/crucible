@@ -25,8 +25,13 @@ public:
     void clearDocument();
 
     QString currentTitle() const { return title_; }
+    // Bumped on every showDocument()/clearDocument() — lets selftests
+    // wait for a *fresh* decompile after an option change instead of
+    // matching the previous document's text.
+    quint64 documentSerial() const { return docSerial_; }
 
 private:
     QString title_;
+    quint64 docSerial_ = 0;
     class CHeaderHighlighter* highlighter_ = nullptr;
 };
