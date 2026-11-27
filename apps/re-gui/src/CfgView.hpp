@@ -9,10 +9,11 @@
 //
 // Layout: longest-path layering (Sugiyama-lite). DFS finds back edges
 // (cycles), which are excluded from the layering topo-sort; ranks then
-// propagate entry→sink. Columns are centered vertically. Crossing
-// reduction is intentionally skipped — node order inside a column is
-// by block address only (documented scaffold limitation; a barycenter/
-// median sweep would slot in between the topo-sort and geometry pass).
+// propagate entry→sink. Columns are then reordered by a deterministic
+// median sweep (alternating down/up passes over adjacent columns,
+// neighbors' median row as the sort key) to reduce edge crossings —
+// edges spanning more than one column and self/back-edge constraints
+// are approximated, not modeled with virtual nodes.
 // Edges carry a caption (short terminator disassembly text for
 // branch/jump edges, else the edge kind), drawn at the path midpoint.
 // Functions with >8 distinct external callees get a single "+N more"
@@ -53,6 +54,26 @@ public:
     int edgeCount() const { return edgeCount_; }
     // Edges whose caption is terminator text rather than the bare kind.
     int richLabelCount() const { return richLabelCount_; }
+    // Forward-edge crossings of the last layout (0 when none/cleared).
+    int crossingCount() const { return crossingCount_; }
+
+    // ---- export ----
+    // Writes the last built graph to `path`; the format is chosen by
+    // the suffix: ".png" renders the scene to a raster image (white
+    // background, 2x scale), ".dot"/".gv" writes Graphviz DOT text.
+    // Returns false with `error` filled when there is no graph, the
+    // suffix is unknown, or the file can't be written.
+    bool exportToFile(const QString& path, QString* error = nullptr) const;
+    // DOT serialization of the graph currently shown (empty when none).
+    QString dotSource() const;
+    // Static variants usable without a widget instance — the headless
+    // --selftest calls these directly on the CfgGraph it already has.
+    // dotSourceForGraph recomputes the same deterministic layout
+    // buildGraph() uses; crossingStats returns {address-order
+    // crossings, minimized crossings} for the median sweep.
+    static QString dotSourceForGraph(const WorkspaceController::CfgGraph& g);
+    static QPair<int, int> crossingStats(
+        const WorkspaceController::CfgGraph& g);
 
 signals:
     // Click on a node: the block's [start, end) extent (end==0 for
@@ -69,13 +90,19 @@ private slots:
 private:
     void showMessage(const QString& text);
     void buildGraph(const WorkspaceController::CfgGraph& g);
+    bool exportPng(const QString& path, QString* error) const;
 
     WorkspaceController* controller_ = nullptr;
     QGraphicsScene* scene_ = nullptr;
     dc::Addr funcAddr_ = 0;
 
+    // Last successfully built graph (kept for DOT export; the scene
+    // items are the rendered form used for PNG).
+    WorkspaceController::CfgGraph graph_;
+
     // Node index -> [start, end); rebuilt with the graph.
     QVector<QPair<dc::Addr, dc::Addr>> nodeRange_;
     int edgeCount_ = 0;
     int richLabelCount_ = 0;
+    int crossingCount_ = 0;
 };

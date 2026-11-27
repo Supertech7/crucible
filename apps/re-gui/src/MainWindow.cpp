@@ -117,6 +117,13 @@ void MainWindow::buildUi() {
     exitAct->setShortcut(QKeySequence::Quit);
     connect(exitAct, &QAction::triggered, this, [this] { close(); });
 
+    // View menu: graph export for the CFG dock's current function.
+    QMenu* viewMenu = menuBar()->addMenu(QStringLiteral("&View"));
+    QAction* exportCfgAct =
+        viewMenu->addAction(QStringLiteral("Export &CFG…"));
+    connect(exportCfgAct, &QAction::triggered, this,
+            &MainWindow::onExportCfg);
+
     statusBar()->showMessage(QStringLiteral("No image loaded — File → Open"));
 }
 
@@ -288,6 +295,22 @@ void MainWindow::onStringActivated(dc::Addr addr) {
         QStringLiteral("String at 0x%1 — linear decode window")
             .arg(addr, 0, 16),
         5000);
+}
+
+void MainWindow::onExportCfg() {
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("Export CFG"), QString(),
+        QStringLiteral("PNG image (*.png);;Graphviz DOT (*.dot *.gv);;"
+                       "All files (*)"));
+    if (path.isEmpty()) return;
+    QString error;
+    if (cfgView_->exportToFile(path, &error)) {
+        statusBar()->showMessage(
+            QStringLiteral("CFG exported to %1").arg(path), 5000);
+    } else {
+        statusBar()->showMessage(
+            QStringLiteral("CFG export failed: %1").arg(error), 10000);
+    }
 }
 
 void MainWindow::onAnalysisFinished(bool ok, const QString& error) {

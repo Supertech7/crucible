@@ -59,6 +59,7 @@ private slots:
         const QVector<WorkspaceController::DisasmLine>& lines);
     void onXrefsFinished(dc::Addr addr,
                          const QList<WorkspaceController::XrefRow>& rows);
+    void onExportCfg();
 
 private:
     void buildUi();

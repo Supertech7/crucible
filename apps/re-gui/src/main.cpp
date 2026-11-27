@@ -8,7 +8,10 @@
 
 #include <QApplication>
 #include <QCoreApplication>
+#include <QDir>
 #include <QEventLoop>
+#include <QFile>
+#include <QFileInfo>
 #include <QTimer>
 
 #include <cstdio>
@@ -272,6 +275,34 @@ int selfTest(int argc, char** argv, const QString& path,
                             labelsOk ? 1 : 0, rich, extNodes, aggNodes,
                             capOk ? 1 : 0);
                 if (!labelsOk || !capOk) ++failures;
+
+                // CFG export (headless): the static helpers run the
+                // same layout buildGraph() uses — DOT text must carry
+                // the graph structure, and the median sweep must not
+                // increase the forward-edge crossing count.
+                const QString dot = CfgView::dotSourceForGraph(cfg);
+                const auto crossings = CfgView::crossingStats(cfg);
+                const QString dotPath = QDir::temp().filePath(
+                    QStringLiteral("re-gui-selftest-%1.dot")
+                        .arg(QCoreApplication::applicationPid()));
+                QFile dotFile(dotPath);
+                const bool wrote =
+                    dotFile.open(QIODevice::WriteOnly | QIODevice::Text) &&
+                    dotFile.write(dot.toUtf8()) == dot.size();
+                dotFile.close();
+                const bool dotOk =
+                    !dot.isEmpty() && wrote &&
+                    dot.contains(QLatin1String("digraph")) &&
+                    dot.contains(QLatin1String("label=")) &&
+                    QFileInfo(dotPath).size() > 0;
+                const bool crossOk =
+                    crossings.first < 0 || crossings.second <= crossings.first;
+                std::printf("selftest: cfg export dot-ok=%d "
+                            "crossings %d -> %d\n",
+                            dotOk ? 1 : 0, crossings.first,
+                            crossings.second);
+                if (!dotOk || !crossOk) ++failures;
+                QFile::remove(dotPath);
             }
         }
 
@@ -298,6 +329,44 @@ int selfTest(int argc, char** argv, const QString& path,
     } else {
         std::fprintf(stderr, "selftest: no functions found\n");
         ++failures;
+    }
+
+    // Synthetic crossing fixture — independent of the loaded image.
+    // Columns [A] [B C] [D E] with edges A->B, A->C, B->E, C->D:
+    // address order puts D above E (1 crossing); the median sweep must
+    // reorder column 2 to E,D (0 crossings).
+    {
+        WorkspaceController::CfgGraph synth;
+        synth.ok = true;
+        synth.name = QStringLiteral("synthetic");
+        synth.entry = 0x1000;
+        const quint64 starts[] = {0x1000, 0x1010, 0x1020, 0x1030, 0x1040};
+        for (const quint64 s : starts) {
+            WorkspaceController::CfgBlock b;
+            b.start = s;
+            b.end = s + 0x10;
+            b.insnCount = 2;
+            b.term = QStringLiteral("jump");
+            synth.blocks.append(b);
+        }
+        const int edges[][2] = {{0, 1}, {0, 2}, {1, 4}, {2, 3}};
+        for (const auto& e : edges) {
+            WorkspaceController::CfgEdge ce;
+            ce.from = e[0];
+            ce.to = e[1];
+            ce.kind = QStringLiteral("jump");
+            ce.label = QStringLiteral("jump");
+            synth.edges.append(ce);
+        }
+        const auto sc = CfgView::crossingStats(synth);
+        const QString sdot = CfgView::dotSourceForGraph(synth);
+        const bool synthOk = sc.first == 1 && sc.second == 0 &&
+                             sdot.contains(QLatin1String("digraph")) &&
+                             sdot.contains(QLatin1String("n4"));
+        std::printf("selftest: synthetic cfg crossings %d -> %d "
+                    "dot-ok=%d\n",
+                    sc.first, sc.second, synthOk ? 1 : 0);
+        if (!synthOk) ++failures;
     }
     return failures;
 }
@@ -386,12 +455,54 @@ int selfTestGui(int argc, char** argv, const QString& path) {
                          cfgView->nodeCount() > 0; },
             60000);
         std::printf("selftest-gui: function 0x%llx -> disasm rows=%d "
-                    "cfg nodes=%d edges=%d rich-labels=%d (%s)\n",
+                    "cfg nodes=%d edges=%d rich-labels=%d crossings=%d "
+                    "(%s)\n",
                     static_cast<unsigned long long>(target),
                     disasm->rowCount(), cfgView->nodeCount(),
                     cfgView->edgeCount(), cfgView->richLabelCount(),
-                    ok ? "ok" : "TIMEOUT");
+                    cfgView->crossingCount(), ok ? "ok" : "TIMEOUT");
         if (!ok) ++failures;
+
+        // CFG export smoke: .dot must be Graphviz text, .png a real
+        // PNG (magic bytes + non-trivial size).
+        if (cfgView->nodeCount() > 0) {
+            const QString base = QDir::temp().filePath(
+                QStringLiteral("re-gui-selftest-gui-%1")
+                    .arg(QCoreApplication::applicationPid()));
+            QString exErr;
+            const bool dotWrote =
+                cfgView->exportToFile(base + QStringLiteral(".dot"), &exErr);
+            const bool pngWrote =
+                cfgView->exportToFile(base + QStringLiteral(".png"), &exErr);
+            QFile df(base + QStringLiteral(".dot"));
+            const QByteArray dotData =
+                df.open(QIODevice::ReadOnly) ? df.readAll() : QByteArray();
+            df.close();
+            QFile pf(base + QStringLiteral(".png"));
+            const QByteArray pngHead =
+                pf.open(QIODevice::ReadOnly) ? pf.read(8) : QByteArray();
+            pf.close();
+            const bool dotOk =
+                dotWrote && dotData.contains("digraph") &&
+                dotData.contains("label=");
+            const bool pngOk =
+                pngWrote && pngHead == QByteArray("\x89PNG\r\n\x1a\n") &&
+                QFileInfo(base + QStringLiteral(".png")).size() > 1000;
+            std::printf("selftest-gui: cfg export dot-ok=%d png-ok=%d "
+                        "(%s)\n",
+                        dotOk ? 1 : 0, pngOk ? 1 : 0,
+                        exErr.toUtf8().constData());
+            if (!dotOk || !pngOk) ++failures;
+            // RE_GUI_KEEP_EXPORT=1 leaves the artifacts for inspection.
+            if (qEnvironmentVariableIsEmpty("RE_GUI_KEEP_EXPORT")) {
+                QFile::remove(base + QStringLiteral(".dot"));
+                QFile::remove(base + QStringLiteral(".png"));
+            } else {
+                std::printf("selftest-gui: kept %s.dot / %s.png\n",
+                            base.toUtf8().constData(),
+                            base.toUtf8().constData());
+            }
+        }
     } else {
         std::fprintf(stderr, "selftest-gui: no functions found\n");
         ++failures;
