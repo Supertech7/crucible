@@ -5,10 +5,15 @@
 // Owns the WorkspaceController and wires view signals to it.
 
 #include "dc/arch.hpp"
+#include "dc/emit.hpp"
+
+#include "WorkspaceController.hpp"
 
 #include <QMainWindow>
+#include <QList>
+#include <QVector>
 
-class WorkspaceController;
+#include <optional>
 class DecompileView;
 class LinearDisasmView;
 class HexView;
@@ -40,6 +45,17 @@ private slots:
     void onAnalysisFinished(bool ok, const QString& error);
     void onImageLoaded(const QString& path);
     void onImageLoadFailed(const QString& path, const QString& error);
+    // Async query completions from WorkspaceController (see
+    // request*()). Each drops results whose addr is no longer the
+    // active selection.
+    void onDecompileFinished(
+        dc::Addr addr, const std::optional<dc::EmitDocument>& doc,
+        const QString& error);
+    void onDisasmFinished(
+        dc::Addr addr,
+        const QVector<WorkspaceController::DisasmLine>& lines);
+    void onXrefsFinished(dc::Addr addr,
+                         const QList<WorkspaceController::XrefRow>& rows);
 
 private:
     void buildUi();
@@ -55,4 +71,5 @@ private:
     StringsDock* stringsDock_;
     XrefsDock* xrefsDock_;
     dc::Addr lastXrefAddr_ = 0;  // function the xrefs panel shows
+    dc::Addr activeAddr_ = 0;    // function the async query slots reflect
 };

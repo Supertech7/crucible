@@ -5,19 +5,46 @@
 #include "dc/passes.hpp"
 
 #include <QMetaObject>
+#include <QReadWriteLock>
+#include <QRunnable>
 
 #include <algorithm>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <set>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
 
-WorkspaceController::WorkspaceController(QObject* parent) : QObject(parent) {}
+namespace {
+
+// QRunnable adapter for controller query jobs (autoDelete is on by
+// default, so the pool frees each job after run()).
+struct QueryJob : QRunnable {
+    std::function<void()> fn;
+    explicit QueryJob(std::function<void()> f) : fn(std::move(f)) {}
+    void run() override { fn(); }
+};
+
+}  // namespace
+
+WorkspaceController::WorkspaceController(QObject* parent) : QObject(parent) {
+    // Bound the pool: decompile/CFG jobs are heavyweight, and
+    // superseded requests are dropped on delivery anyway, so there is
+    // no benefit in running one per core.
+    queryPool_.setMaxThreadCount(4);
+}
 
 WorkspaceController::~WorkspaceController() {
     stopAnalysis();
+    // Drain the query pool before members are torn down: in-flight jobs
+    // capture `this` and read view_/db_, so they must all be finished
+    // (or dequeued) while the object is still alive. Their trailing
+    // QMetaObject::invokeMethod deliveries are context-guarded and are
+    // simply dropped during ~QObject.
+    queryPool_.clear();
+    queryPool_.waitForDone();
 }
 
 const dc::ArchInfo& WorkspaceController::archInfo() const {
@@ -35,38 +62,61 @@ bool WorkspaceController::openImage(const QString& path, QString* error) {
     // Stop any in-flight analysis of the previous image first: it reads
     // view_, which is about to be replaced.
     stopAnalysis();
-    analysisReady_ = false;
 
-    elf_.reset();
-    imageView_.reset();
-    image_.reset();
-    view_ = nullptr;
-    imagePath_.clear();
+    const std::string ps = path.toUtf8().toStdString();
 
-    const std::string p = path.toUtf8().toStdString();
+    // Load into locals first so the (potentially slow) file I/O does
+    // not hold queryLock_ and queries against the current image can
+    // keep running until the swap below. Locals are declared in
+    // ownership order: imageView_ borrows *newImage_, so it is
+    // destroyed first on the failure path.
+    std::unique_ptr<dc::ElfFile> newElf;
+    std::unique_ptr<dc::BinaryImage> newImage;
+    std::unique_ptr<dc::ImageProgramView> newImageView;
+    dc::ProgramView* newView = nullptr;
+    QString loadError;
 
     // Preferred path: ElfFile — the decompiler's native ELF32 loader.
     // (ELF64/PE/Mach-O fail here and fall through to BinaryImage.)
-    if (auto elf = dc::ElfFile::load(p)) {
-        elf_ = std::make_unique<dc::ElfFile>(std::move(*elf));
-        view_ = elf_.get();
+    if (auto elf = dc::ElfFile::load(ps)) {
+        newElf = std::make_unique<dc::ElfFile>(std::move(*elf));
+        newView = newElf.get();
     } else {
         // Format-agnostic fallback: ELF64, PE/PE+, Mach-O, Intel HEX,
         // S-record (bare raw binaries are not auto-detected — they need
         // an explicit base via BinaryImage::loadRawImage).
-        auto img = dc::BinaryImage::load(p);
+        auto img = dc::BinaryImage::load(ps);
         if (!img) {
-            const QString msg = QString::fromUtf8(img.error.c_str());
-            if (error) *error = msg;
-            emit imageLoadFailed(path, msg);
-            return false;
+            loadError = QString::fromUtf8(img.error.c_str());
+        } else {
+            newImage = std::make_unique<dc::BinaryImage>(std::move(*img));
+            newImageView =
+                std::make_unique<dc::ImageProgramView>(*newImage);
+            newView = newImageView.get();
         }
-        image_ = std::make_unique<dc::BinaryImage>(std::move(*img));
-        imageView_ = std::make_unique<dc::ImageProgramView>(*image_);
-        view_ = imageView_.get();
     }
 
-    imagePath_ = path;
+    if (!newView) {
+        if (error) *error = loadError;
+        emit imageLoadFailed(path, loadError);
+        return false;
+    }
+
+    // Swap image state under the write lock: waits for in-flight query
+    // jobs (they hold the read side) so view_/db_ are never freed under
+    // a running query. The generation bump + pool clear drop results
+    // computed against the previous image.
+    {
+        QWriteLocker locker(&queryLock_);
+        ++queryGen_;
+        queryPool_.clear();
+        elf_ = std::move(newElf);
+        image_ = std::move(newImage);
+        imageView_ = std::move(newImageView);
+        view_ = newView;
+        imagePath_ = path;
+    }
+
     emit imageLoaded(path);
     startAnalysis();
     return true;
@@ -85,7 +135,12 @@ void WorkspaceController::startAnalysis() {
         emit analysisFinished(false, QString::fromUtf8(opened.error.c_str()));
         return;
     }
-    db_ = std::make_unique<dc::ReprojDb>(std::move(opened.value));
+    auto newDb = std::make_unique<dc::ReprojDb>(std::move(opened.value));
+    // Write side: xrefsFor reads the db_ pointer under the read lock.
+    {
+        QWriteLocker locker(&queryLock_);
+        db_ = std::move(newDb);
+    }
 
     analyzer_.reset();
     const dc::ProgramView* view = view_;
@@ -114,7 +169,12 @@ void WorkspaceController::startAnalysis() {
                     analysisThread_ = nullptr;
                 }
                 if (ok) {
-                    analysisReady_ = true;
+                    // Write side: query workers read analysisReady_/db_
+                    // under the read lock, so the flip must exclude them.
+                    {
+                        QWriteLocker locker(&queryLock_);
+                        analysisReady_ = true;
+                    }
                     emit analysisFinished(true, QString());
                 } else {
                     emit analysisFinished(false, err);
@@ -133,8 +193,13 @@ void WorkspaceController::stopAnalysis() {
         analysisThread_->deleteLater();
         analysisThread_ = nullptr;
     }
-    db_.reset();
-    analysisReady_ = false;
+    // Write side: query workers read db_/analysisReady_ under the read
+    // lock (xrefsFor), so dropping them must exclude in-flight queries.
+    {
+        QWriteLocker locker(&queryLock_);
+        db_.reset();
+        analysisReady_ = false;
+    }
 }
 
 // ---- inventory -----------------------------------------------------------
@@ -639,4 +704,133 @@ WorkspaceController::CfgGraph WorkspaceController::cfgForFunction(
         }
     }
     return g;
+}
+
+// ---- async queries --------------------------------------------------------
+//
+// Each request*() snapshots the request generation, tags the request as
+// the newest of its kind, and runs the matching synchronous query on
+// queryPool_ under the read side of queryLock_. The result is delivered
+// back on the GUI thread via a queued QMetaObject::invokeMethod (same
+// pattern as the analysis pass above); the delivery lambda re-checks
+// the generation and the latest-request tag so superseded or
+// cross-image results are dropped before any signal is emitted.
+
+quint64 WorkspaceController::requestDecompile(dc::Addr addr) {
+    if (!view_) return 0;
+    const quint64 id = ++nextQueryId_;
+    const quint64 gen = queryGen_;
+    lastDecompileReq_ = id;
+    queryPool_.start(new QueryJob(
+        [this, addr, id, gen]() {
+            std::optional<dc::EmitDocument> doc;
+            QString err;
+            {
+                QReadLocker locker(&queryLock_);
+                doc = decompileFunction(addr, &err);
+            }
+            QMetaObject::invokeMethod(
+                this,
+                [this, addr, id, gen, doc = std::move(doc),
+                 err = std::move(err)]() mutable {
+                    if (gen != queryGen_ || id != lastDecompileReq_) return;
+                    emit decompileFinished(addr, doc, err);
+                },
+                Qt::QueuedConnection);
+        }));
+    return id;
+}
+
+quint64 WorkspaceController::requestXrefs(dc::Addr addr) {
+    if (!view_) return 0;
+    const quint64 id = ++nextQueryId_;
+    const quint64 gen = queryGen_;
+    lastXrefsReq_ = id;
+    queryPool_.start(new QueryJob(
+        [this, addr, id, gen]() {
+            QList<XrefRow> rows;
+            {
+                QReadLocker locker(&queryLock_);
+                rows = xrefsFor(addr);
+            }
+            QMetaObject::invokeMethod(
+                this,
+                [this, addr, id, gen, rows = std::move(rows)]() mutable {
+                    if (gen != queryGen_ || id != lastXrefsReq_) return;
+                    emit xrefsFinished(addr, rows);
+                },
+                Qt::QueuedConnection);
+        }));
+    return id;
+}
+
+quint64 WorkspaceController::requestCfg(dc::Addr addr) {
+    if (!view_) return 0;
+    const quint64 id = ++nextQueryId_;
+    const quint64 gen = queryGen_;
+    lastCfgReq_ = id;
+    queryPool_.start(new QueryJob(
+        [this, addr, id, gen]() {
+            CfgGraph g;
+            {
+                QReadLocker locker(&queryLock_);
+                g = cfgForFunction(addr);
+            }
+            QMetaObject::invokeMethod(
+                this,
+                [this, addr, id, gen, g = std::move(g)]() mutable {
+                    if (gen != queryGen_ || id != lastCfgReq_) return;
+                    emit cfgFinished(addr, g);
+                },
+                Qt::QueuedConnection);
+        }));
+    return id;
+}
+
+quint64 WorkspaceController::requestDisasmFunction(dc::Addr addr) {
+    if (!view_) return 0;
+    const quint64 id = ++nextQueryId_;
+    const quint64 gen = queryGen_;
+    lastDisasmReq_ = id;
+    queryPool_.start(new QueryJob(
+        [this, addr, id, gen]() {
+            QVector<DisasmLine> lines;
+            {
+                QReadLocker locker(&queryLock_);
+                lines = disassembleFunction(addr);
+            }
+            QMetaObject::invokeMethod(
+                this,
+                [this, addr, id, gen, lines = std::move(lines)]() mutable {
+                    if (gen != queryGen_ || id != lastDisasmReq_) return;
+                    emit disasmFinished(addr, lines);
+                },
+                Qt::QueuedConnection);
+        }));
+    return id;
+}
+
+quint64 WorkspaceController::requestBytes(dc::Addr addr,
+                                          quint64 length) {
+    if (!view_ || length == 0) return 0;
+    const quint64 id = ++nextQueryId_;
+    const quint64 gen = queryGen_;
+    // No latest-request tag: byte pages are consumed sequentially by
+    // HexView, which matches completions by id.
+    queryPool_.start(new QueryJob(
+        [this, addr, length, id, gen]() {
+            QByteArray bytes;
+            {
+                QReadLocker locker(&queryLock_);
+                bytes = readBytes(addr, length);
+            }
+            QMetaObject::invokeMethod(
+                this,
+                [this, addr, id, gen, bytes = std::move(bytes)]() mutable {
+                    if (gen != queryGen_) return;
+                    emit bytesFinished(id, addr, bytes);
+                },
+                Qt::QueuedConnection);
+        }));
+    return id;
 }

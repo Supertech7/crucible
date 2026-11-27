@@ -11,11 +11,30 @@
 
 namespace {
 
+// Process the event loop until `pred()` is true or `timeoutMs` elapses.
+// Async WorkspaceController queries deliver their results through
+// queued signals, so selftest waits on flags set by those deliveries.
+template <typename Pred>
+bool waitFor(Pred&& pred, int timeoutMs) {
+    QEventLoop loop;
+    QTimer poll;
+    poll.setInterval(5);
+    QObject::connect(&poll, &QTimer::timeout, &loop,
+                     [&] {
+                         if (pred()) loop.quit();
+                     });
+    QTimer::singleShot(timeoutMs, &loop, [&] { loop.quit(); });
+    poll.start();
+    loop.exec();
+    return pred();
+}
+
 // Headless smoke path: `re-gui --selftest <binary>` runs the same
 // WorkspaceController pipeline the docks use — load, auto-analysis,
-// decompile, xrefs — without instantiating any widgets. Prints a compact
-// report to stdout; exit code is the number of failed checks (0 = pass).
-// Useful for CI/offscreen smoke tests where the GUI cannot be driven.
+// then the async decompile/disasm/xrefs/CFG/bytes queries — without
+// instantiating any widgets. Prints a compact report to stdout; exit
+// code is the number of failed checks (0 = pass). Useful for
+// CI/offscreen smoke tests where the GUI cannot be driven.
 int selfTest(int argc, char** argv, const QString& path,
              dc::Addr xrefAddr = 0) {
     QCoreApplication app(argc, argv);
@@ -59,9 +78,73 @@ int selfTest(int argc, char** argv, const QString& path,
     dc::Addr target = xrefAddr != 0 ? xrefAddr : controller.entryPoint();
     if (target == 0 && !funcs.isEmpty()) target = funcs.first().addr;
     if (target != 0) {
+        // Issue all async queries up front (they run on the controller's
+        // worker pool), then wait for each delivery with a timeout.
+        bool gotDoc = false, gotXrefs = false, gotCfg = false;
+        bool gotDisasm = false, gotBytes = false;
+        std::optional<dc::EmitDocument> doc;
         QString derr;
-        auto doc = controller.decompileFunction(target, &derr);
-        if (doc) {
+        QList<WorkspaceController::XrefRow> xrefs;
+        WorkspaceController::CfgGraph cfg;
+        QVector<WorkspaceController::DisasmLine> disasm;
+        QByteArray bytes;
+
+        QObject::connect(
+            &controller, &WorkspaceController::decompileFinished, &controller,
+            [&](dc::Addr a, const std::optional<dc::EmitDocument>& d,
+                const QString& e) {
+                if (a == target) {
+                    doc = d;
+                    derr = e;
+                    gotDoc = true;
+                }
+            });
+        QObject::connect(
+            &controller, &WorkspaceController::xrefsFinished, &controller,
+            [&](dc::Addr a, const QList<WorkspaceController::XrefRow>& r) {
+                if (a == target) {
+                    xrefs = r;
+                    gotXrefs = true;
+                }
+            });
+        QObject::connect(
+            &controller, &WorkspaceController::cfgFinished, &controller,
+            [&](dc::Addr a, const WorkspaceController::CfgGraph& g) {
+                if (a == target) {
+                    cfg = g;
+                    gotCfg = true;
+                }
+            });
+        QObject::connect(
+            &controller, &WorkspaceController::disasmFinished, &controller,
+            [&](dc::Addr a,
+                const QVector<WorkspaceController::DisasmLine>& l) {
+                if (a == target) {
+                    disasm = l;
+                    gotDisasm = true;
+                }
+            });
+        const quint64 bytesReq = controller.requestBytes(target, 16);
+        QObject::connect(
+            &controller, &WorkspaceController::bytesFinished, &controller,
+            [&](quint64 id, dc::Addr, const QByteArray& b) {
+                if (id == bytesReq) {
+                    bytes = b;
+                    gotBytes = true;
+                }
+            });
+
+        controller.requestDecompile(target);
+        controller.requestXrefs(target);
+        controller.requestCfg(target);
+        controller.requestDisasmFunction(target);
+
+        // Deterministic waits: each flag is set by the queued delivery
+        // on this (the GUI) thread's event loop.
+        if (!waitFor([&] { return gotDoc; }, 120000)) {
+            std::fprintf(stderr, "selftest: decompile timeout\n");
+            ++failures;
+        } else if (doc) {
             std::printf("selftest: decompiled 0x%llx: %zu bytes C, "
                         "%zu token spans, %zu sources\n",
                         static_cast<unsigned long long>(target),
@@ -74,38 +157,61 @@ int selfTest(int argc, char** argv, const QString& path,
             ++failures;
         }
 
-        const auto xrefs = controller.xrefsFor(target);
-        std::printf("selftest: %lld xref rows for 0x%llx\n",
-                    static_cast<long long>(xrefs.size()),
-                    static_cast<unsigned long long>(target));
-        for (const auto& x : xrefs) {
-            std::printf("  %-6s %-10s 0x%llx -> 0x%llx  (%s)\n",
-                        x.direction.toUtf8().constData(),
-                        x.kind.toUtf8().constData(),
-                        static_cast<unsigned long long>(x.from),
-                        static_cast<unsigned long long>(x.to),
-                        (x.direction == QLatin1String("caller")
-                             ? x.fromText : x.toText)
-                            .toUtf8()
-                            .constData());
+        if (!waitFor([&] { return gotXrefs; }, 60000)) {
+            std::fprintf(stderr, "selftest: xrefs timeout\n");
+            ++failures;
+        } else {
+            std::printf("selftest: %lld xref rows for 0x%llx\n",
+                        static_cast<long long>(xrefs.size()),
+                        static_cast<unsigned long long>(target));
+            for (const auto& x : xrefs) {
+                std::printf("  %-6s %-10s 0x%llx -> 0x%llx  (%s)\n",
+                            x.direction.toUtf8().constData(),
+                            x.kind.toUtf8().constData(),
+                            static_cast<unsigned long long>(x.from),
+                            static_cast<unsigned long long>(x.to),
+                            (x.direction == QLatin1String("caller")
+                                 ? x.fromText
+                                 : x.toText)
+                                .toUtf8()
+                                .constData());
+            }
         }
 
-        // Raw-byte + CFG accessors backing the hex/CFG docks.
-        const QByteArray bytes = controller.readBytes(target, 16);
-        std::printf("selftest: readBytes -> %d bytes at 0x%llx\n",
-                    static_cast<int>(bytes.size()),
-                    static_cast<unsigned long long>(target));
-        if (bytes.isEmpty()) ++failures;
+        if (!waitFor([&] { return gotCfg; }, 60000)) {
+            std::fprintf(stderr, "selftest: cfg timeout\n");
+            ++failures;
+        } else {
+            std::printf("selftest: cfg ok=%d blocks=%lld edges=%lld "
+                        "entry=0x%llx err=%s\n",
+                        cfg.ok ? 1 : 0,
+                        static_cast<long long>(cfg.blocks.size()),
+                        static_cast<long long>(cfg.edges.size()),
+                        static_cast<unsigned long long>(cfg.entry),
+                        cfg.error.toUtf8().constData());
+            if (doc && (!cfg.ok || cfg.blocks.isEmpty())) ++failures;
+        }
 
-        const auto cfg = controller.cfgForFunction(target);
-        std::printf("selftest: cfg ok=%d blocks=%lld edges=%lld "
-                    "entry=0x%llx err=%s\n",
-                    cfg.ok ? 1 : 0,
-                    static_cast<long long>(cfg.blocks.size()),
-                    static_cast<long long>(cfg.edges.size()),
-                    static_cast<unsigned long long>(cfg.entry),
-                    cfg.error.toUtf8().constData());
-        if (doc && (!cfg.ok || cfg.blocks.isEmpty())) ++failures;
+        if (!waitFor([&] { return gotDisasm; }, 60000)) {
+            std::fprintf(stderr, "selftest: disasm timeout\n");
+            ++failures;
+        } else {
+            std::printf("selftest: disasm -> %lld lines for 0x%llx\n",
+                        static_cast<long long>(disasm.size()),
+                        static_cast<unsigned long long>(target));
+            if (disasm.isEmpty()) ++failures;
+        }
+
+        if (bytesReq == 0 ||
+            !waitFor([&] { return gotBytes; }, 30000)) {
+            std::fprintf(stderr, "selftest: readBytes timeout\n");
+            ++failures;
+        } else {
+            std::printf("selftest: readBytes -> %d bytes at 0x%llx\n",
+                        static_cast<int>(bytes.size()),
+                        static_cast<unsigned long long>(target));
+            if (bytes.isEmpty()) ++failures;
+        }
     } else {
         std::fprintf(stderr, "selftest: no functions found\n");
         ++failures;

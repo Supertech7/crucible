@@ -43,6 +43,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             this, &MainWindow::onCfgBlockActivated);
     connect(controller_, &WorkspaceController::analysisFinished,
             this, &MainWindow::onAnalysisFinished);
+    connect(controller_, &WorkspaceController::decompileFinished,
+            this, &MainWindow::onDecompileFinished);
+    connect(controller_, &WorkspaceController::disasmFinished,
+            this, &MainWindow::onDisasmFinished);
+    connect(controller_, &WorkspaceController::xrefsFinished,
+            this, &MainWindow::onXrefsFinished);
 
     const QSettings settings(QStringLiteral("dc"), QStringLiteral("re-gui"));
     restoreGeometry(settings.value(QStringLiteral("geometry")).toByteArray());
@@ -180,17 +186,29 @@ void MainWindow::onImageLoadFailed(const QString& path,
 
 void MainWindow::onFunctionActivated(dc::Addr addr) {
     if (!controller_->hasImage() || addr == 0) return;
+    activeAddr_ = addr;
 
-    // Disassembly view first (cheap), then the synchronous decompile.
-    disasmView_->setLines(controller_->disassembleFunction(addr));
+    // All heavyweight queries run on the controller's worker pool;
+    // results land in the *Finished slots which drop stale addrs.
+    // Disassembly first (clears the previous listing), then the async
+    // decompile/xref/CFG requests.
+    disasmView_->clearLines();
+    decompileView_->clearDocument();
+    controller_->requestDisasmFunction(addr);
 
     // Address-driven side views: hex follows the function entry, CFG
     // rebuilds from buildFunction (raw lifted blocks, no IR passes).
     hexView_->followAddress(addr);
     cfgView_->setFunction(addr);
 
-    QString error;
-    auto doc = controller_->decompileFunction(addr, &error);
+    controller_->requestDecompile(addr);
+    refreshXrefs(addr);
+}
+
+void MainWindow::onDecompileFinished(
+    dc::Addr addr, const std::optional<dc::EmitDocument>& doc,
+    const QString& error) {
+    if (addr != activeAddr_) return;  // stale: newer activation won
     if (doc) {
         decompileView_->showDocument(
             QStringLiteral("0x%1").arg(addr, 0, 16), *doc);
@@ -207,13 +225,24 @@ void MainWindow::onFunctionActivated(dc::Addr addr) {
                 .arg(error),
             10000);
     }
+}
 
-    refreshXrefs(addr);
+void MainWindow::onDisasmFinished(
+    dc::Addr addr,
+    const QVector<WorkspaceController::DisasmLine>& lines) {
+    if (addr != activeAddr_) return;
+    disasmView_->setLines(lines);
 }
 
 void MainWindow::refreshXrefs(dc::Addr addr) {
     lastXrefAddr_ = addr;
-    auto rows = controller_->xrefsFor(addr);
+    xrefsDock_->setNote(QStringLiteral("loading xrefs…"));
+    controller_->requestXrefs(addr);
+}
+
+void MainWindow::onXrefsFinished(
+    dc::Addr addr, const QList<WorkspaceController::XrefRow>& rows) {
+    if (addr != lastXrefAddr_) return;  // stale
     if (rows.isEmpty() && controller_->analysisRunning()) {
         // Callees need the lifted IR; when even that fails (non-function
         // address) the panel still shows the analysis status.

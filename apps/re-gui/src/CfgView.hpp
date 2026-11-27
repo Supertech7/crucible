@@ -31,12 +31,12 @@ class CfgView : public QGraphicsView {
 public:
     explicit CfgView(QWidget* parent = nullptr);
 
-    void setController(WorkspaceController* controller) {
-        controller_ = controller;
-    }
+    void setController(WorkspaceController* controller);
 
     // Rebuild the graph for the function containing `addr` (0 clears).
-    // Synchronous buildFunction — same cost class as decompileFunction.
+    // The buildFunction query runs on the controller's worker pool;
+    // the result arrives via cfgFinished and is dropped when `addr`
+    // is no longer the requested function.
     void setFunction(dc::Addr addr);
     void clearGraph();
 
@@ -47,6 +47,10 @@ signals:
 
 protected:
     void mousePressEvent(QMouseEvent* event) override;
+
+private slots:
+    void onCfgFinished(dc::Addr addr,
+                       const WorkspaceController::CfgGraph& g);
 
 private:
     void showMessage(const QString& text);

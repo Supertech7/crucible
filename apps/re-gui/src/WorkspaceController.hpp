@@ -30,8 +30,10 @@
 #include <QList>
 #include <QObject>
 #include <QPair>
+#include <QReadWriteLock>
 #include <QString>
 #include <QThread>
+#include <QThreadPool>
 #include <QVector>
 
 #include <cstdint>
@@ -178,6 +180,28 @@ public:
     // external=true. Runs synchronously on the calling thread.
     CfgGraph cfgForFunction(dc::Addr addr) const;
 
+    // ---- async queries (worker pool; results on the GUI thread) ----
+    // Each request*() queues the equivalent synchronous query above on
+    // queryPool_ and returns a request id (>0; 0 = no image / rejected).
+    // Results are delivered through the matching *Finished signal with
+    // the request's `addr` so receivers can drop stale responses.
+    //
+    // Stale handling: requests of the same kind supersede each other —
+    // only the most recently issued request's result is emitted (older
+    // in-flight results are discarded inside the controller). byte-page
+    // requests are the exception: every completion is delivered tagged
+    // by id, because HexView consumes them as sequential page fills.
+    //
+    // Thread safety: workers hold queryLock_ for reading while running
+    // the query; openImage()/stopAnalysis() take the write side, so an
+    // image swap can never free view_/db_ out from under a running
+    // query (it waits for in-flight queries to finish first).
+    quint64 requestDecompile(dc::Addr addr);
+    quint64 requestXrefs(dc::Addr addr);
+    quint64 requestCfg(dc::Addr addr);
+    quint64 requestDisasmFunction(dc::Addr addr);
+    quint64 requestBytes(dc::Addr addr, quint64 length);
+
 signals:
     void imageLoaded(const QString& path);
     void imageLoadFailed(const QString& path, const QString& error);
@@ -185,6 +209,19 @@ signals:
     // finishes (ok=false carries the failure text; a cancelled pass —
     // caused by opening another image — is not reported).
     void analysisFinished(bool ok, const QString& error);
+
+    // Async query completions (see request*() above). All are emitted
+    // on the GUI thread; only the newest request of each kind produces
+    // a signal except bytesFinished, which carries its request id.
+    void decompileFinished(dc::Addr addr,
+                           const std::optional<dc::EmitDocument>& doc,
+                           const QString& error);
+    void xrefsFinished(dc::Addr addr, const QList<XrefRow>& rows);
+    void cfgFinished(dc::Addr addr, const CfgGraph& graph);
+    void disasmFinished(dc::Addr addr,
+                        const QVector<DisasmLine>& lines);
+    void bytesFinished(quint64 requestId, dc::Addr addr,
+                       const QByteArray& bytes);
 
 private:
     QString imagePath_;
@@ -228,4 +265,23 @@ private:
     // carries the generation it belongs to and drops itself when a newer
     // run (or teardown) superseded it.
     std::uint64_t analysisGen_ = 0;
+
+    // ---- async query pool ----
+    // Read side is taken by worker threads for the duration of each
+    // query; the write side is taken by openImage()/stopAnalysis() (and
+    // briefly when analysisReady_ flips) so image/db state is never
+    // mutated under an in-flight read.
+    QReadWriteLock queryLock_;
+    QThreadPool queryPool_;
+    // Bumped under the write lock on every image swap; results computed
+    // against an older generation are dropped before delivery.
+    quint64 queryGen_ = 0;
+    // Monotonic request ids plus the latest-request tag per
+    // supersede-on-new-request kind (bytes requests are not tagged —
+    // receivers match them by id).
+    quint64 nextQueryId_ = 0;
+    quint64 lastDecompileReq_ = 0;
+    quint64 lastXrefsReq_ = 0;
+    quint64 lastCfgReq_ = 0;
+    quint64 lastDisasmReq_ = 0;
 };
