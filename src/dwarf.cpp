@@ -2586,6 +2586,77 @@ void parseDebugNames(std::span<const uint8_t> sec,
     }
 }
 
+// ---- .debug_aranges ---------------------------------------------------------
+//
+// Section layout (version 2 since DWARF3 and still 2 in DWARF5): a series
+// of length-prefixed contributions, each:
+//   unit_length u32 | version u16 | debug_info_offset offset_size(4, dwarf32)
+//   address_size u8 | segment_selector_size u8 | tuples...
+// Each tuple is (address, length) — both address_size bytes — and an
+// all-zero pair terminates the set. debug_info_offset points at the
+// compile unit's header (its unit_length field) in .debug_info, matching
+// the cu.infoOffset convention used for cuNames/funcDieAddrs keys.
+// Malformed contributions are skipped by unit length; the section is an
+// advisory index, so a bad unit never disturbs DIE parsing.
+constexpr size_t kMaxArangeEntries = size_t{1} << 20;
+
+void parseAranges(std::span<const uint8_t> sec, DwarfInfo& info) {
+    if (sec.empty()) return;
+    Reader r{sec};
+    while (r.ok && r.pos + 4 <= r.d.size() &&
+           info.aranges.size() < kMaxArangeEntries) {
+        const size_t unitStart = r.pos;
+        const uint32_t unitLength = r.u32();
+        // unit_length == 0 is alignment padding between contributions
+        // (producers pad to the tuple alignment with zero bytes); skip
+        // the 4 length bytes and resync on the next contribution. A
+        // dwarf64 length (0xffffffff) cannot be walked — stop.
+        if (!r.ok) break;
+        if (unitLength == 0) continue;
+        if (unitLength == 0xffffffffu) break;
+        const size_t unitEnd = unitStart + 4 + unitLength;
+        if (unitEnd > r.d.size()) break;
+        r.limit = unitEnd;
+        const uint16_t version = r.u16();
+        const uint32_t cuOff = r.u32();  // debug_info_offset (dwarf32 = 4B)
+        const uint8_t addrSize = r.u8();
+        r.u8();  // segment_selector_size (unused: entries carry no segment)
+        if (!r.ok) break;
+        if (version < 2 || version > 5 ||
+            (addrSize != 2 && addrSize != 4 && addrSize != 8) ||
+            unitEnd <= r.pos) {
+            r.pos = unitEnd;
+            r.limit = r.d.size();
+            continue;
+        }
+        for (;;) {
+            // A truncated final tuple fails the bounded read; the
+            // contribution then ends without its terminator.
+            const uint64_t begin = readRawAddr(r, addrSize);
+            const uint64_t len = readRawAddr(r, addrSize);
+            if (!r.ok || r.pos > unitEnd) {
+                r.pos = unitEnd;
+                r.ok = true;
+                break;
+            }
+            if (begin == 0 && len == 0) break;  // set terminator
+            // Zero-length entries carry no coverage; addr+len wrap or
+            // empty-after-truncation ranges are dropped.
+            if (len != 0 && len <= ~uint64_t{0} - begin &&
+                info.aranges.size() < kMaxArangeEntries)
+                info.aranges.push_back({begin, begin + len, cuOff});
+            if (r.pos >= unitEnd) break;
+        }
+        r.pos = unitEnd;
+        r.limit = r.d.size();
+        r.ok = true;
+    }
+    std::sort(info.aranges.begin(), info.aranges.end(),
+              [](const DwarfArange& a, const DwarfArange& b) {
+                  return a.begin < b.begin;
+              });
+}
+
 }  // namespace
 
 DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
@@ -2598,7 +2669,8 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                              std::span<const uint8_t> locSec,
                              std::span<const uint8_t> strOffsetsSec,
                              std::span<const uint8_t> rnglistsSec,
-                             std::span<const uint8_t> namesSec) {
+                             std::span<const uint8_t> namesSec,
+                             std::span<const uint8_t> arangesSec) {
     DwarfInfo info;
     // .debug_names presence is reported even when the DIE sections are
     // absent (the index alone cannot produce hits without .debug_info,
@@ -2725,6 +2797,19 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
         // downstream resolution for the unit.
         if (cu.dies.front().tag != kTagCompileUnit)
             continue;
+
+        // .debug_aranges maps code addresses back to this CU's header
+        // offset; keep the CU DIE's DW_AT_name (primary source file) so
+        // addr -> CU -> file attribution works even for functions whose
+        // subprogram DIEs were never harvested.
+        {
+            const auto cn = cu.dies.front().attrs.find(kAttrName);
+            if (cn != cu.dies.front().attrs.end()) {
+                const std::string cuName = resolveStr(cu, cn->second);
+                if (!cuName.empty())
+                    info.cuNames[cu.infoOffset] = cuName;
+            }
+        }
 
         // The CU DIE's DW_AT_stmt_list offsets into .debug_line; its file
         // table resolves DW_AT_decl_file indices to source names.
@@ -3290,6 +3375,12 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
     // The name index is independent of the CU walk — decode it last so
     // a malformed index can never disturb the DIE harvest above.
     if (!namesSec.empty()) parseDebugNames(namesSec, strSec, info);
+    // .debug_aranges is likewise independent of the CU walk; decode it
+    // last for the same reason — a malformed section can never disturb
+    // the DIE harvest above. (Requires the DIE sections: the early
+    // return above skips it when infoSec/abbrevSec are absent, which is
+    // fine — aranges without .debug_info has no CU names to resolve.)
+    if (!arangesSec.empty()) parseAranges(arangesSec, info);
     // Resolve index hits back to harvested subprograms: each name-table
     // spelling that lands on a funcDieAddrs DIE contributes a candidate
     // name for that function's entry address. Declaration/abstract DIEs
@@ -3354,6 +3445,31 @@ std::vector<DwarfLineRow> DwarfInfo::linesForRange(Addr lo, Addr hi) const {
     return out;
 }
 
+const DwarfArange* DwarfInfo::arangeForAddr(Addr addr) const {
+    if (aranges.empty()) return nullptr;
+    // aranges are sorted by begin. The candidate is the last range with
+    // begin <= addr; producers do not emit overlapping ranges, but scan
+    // a bounded window backwards so a straddling earlier range still
+    // resolves.
+    const auto it = std::upper_bound(
+        aranges.begin(), aranges.end(), addr,
+        [](Addr a, const DwarfArange& r) { return a < r.begin; });
+    size_t scanned = 0;
+    for (auto jt = it; jt != aranges.begin() && scanned < 256;) {
+        --jt;
+        ++scanned;
+        if (addr >= jt->begin && addr < jt->end) return &*jt;
+    }
+    return nullptr;
+}
+
+const std::string* DwarfInfo::cuNameForAddr(Addr addr) const {
+    const DwarfArange* r = arangeForAddr(addr);
+    if (!r) return nullptr;
+    const auto it = cuNames.find(r->cuOffset);
+    return it == cuNames.end() ? nullptr : &it->second;
+}
+
 std::vector<DwarfNameHit> DwarfInfo::lookupName(const std::string& name) const {
     const auto it = nameIndex.find(name);
     return it == nameIndex.end() ? std::vector<DwarfNameHit>{} : it->second;
@@ -3388,12 +3504,13 @@ DwarfInfo parseDwarf(const ElfFile& elf) {
     const auto addrSec = pick(".debug_addr");
     const auto strOffsetsSec = pick(".debug_str_offsets");
     const auto rnglistsSec = pick(".debug_rnglists");
+    const auto arangesSec = pick(".debug_aranges");
     // pick() already falls back to the ".dwo"-suffixed name, covering
     // .debug_names.dwo for split-DWARF images.
     const auto namesSec = pick(".debug_names");
     return parseDwarfSections(
         infoSec, abbrevSec, strSec, lineStrSec, lineSec, loclistsSec,
-        addrSec, locSec, strOffsetsSec, rnglistsSec, namesSec);
+        addrSec, locSec, strOffsetsSec, rnglistsSec, namesSec, arangesSec);
 }
 
 }  // namespace dc

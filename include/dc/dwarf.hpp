@@ -216,6 +216,17 @@ struct DwarfNameHit {
     bool dieOffsetAbsolute = false;
 };
 
+// One .debug_aranges tuple: the [begin, end) machine-address window of a
+// set of entries belonging to one compile unit. `cuOffset` is the offset
+// of that compile unit's header (its unit_length field) inside
+// .debug_info — the same convention as DwarfInfo::cuNames keys and the
+// cuOffset+DIE-offset addressing .debug_names hits use.
+struct DwarfArange {
+    Addr begin = 0;
+    Addr end = 0;           // exclusive
+    uint64_t cuOffset = 0;
+};
+
 struct DwarfInfo {
     // Function signatures keyed by low_pc (== the function's entry address
     // for out-of-line definitions).
@@ -258,6 +269,16 @@ struct DwarfInfo {
     // back to the function they name; populated during the DIE walk,
     // independent of whether a .debug_names section was supplied.
     std::unordered_map<uint64_t, Addr> funcDieAddrs;
+    // .debug_aranges coverage, sorted by begin: address windows mapped to
+    // the owning compile unit's .debug_info header offset. Populated when
+    // a .debug_aranges section is supplied to the parser; lets consumers
+    // attribute addresses — including functions whose subprogram DIEs were
+    // never harvested — to a CU even without .debug_names.
+    std::vector<DwarfArange> aranges;
+    // Compile-unit header offset (.debug_info) -> the CU DIE's DW_AT_name
+    // (primary source file name), recorded during the DIE walk. Keys match
+    // DwarfArange::cuOffset; only non-empty names are stored.
+    std::unordered_map<uint64_t, std::string> cuNames;
     // Function entry address -> candidate name spellings recovered by
     // resolving nameIndex hits through funcDieAddrs. Built once after
     // the index decode; each address's spellings are sorted for
@@ -274,6 +295,14 @@ struct DwarfInfo {
     // All rows in [lo, hi) — the same slice DwarfFunc::lines carries, for
     // consumers working from raw addresses.
     std::vector<DwarfLineRow> linesForRange(Addr lo, Addr hi) const;
+
+    // The .debug_aranges entry containing `addr`, or nullptr when no
+    // range covers it (or no .debug_aranges section was parsed).
+    const DwarfArange* arangeForAddr(Addr addr) const;
+    // CU source-file name covering `addr`: resolves arangeForAddr's
+    // cuOffset through cuNames. nullptr when the address is outside every
+    // arange, the CU offset is unknown, or the CU DIE has no DW_AT_name.
+    const std::string* cuNameForAddr(Addr addr) const;
 
     // .debug_names lookups: exact string match against `nameIndex`.
     // Returns every candidate DIE the name refers to (declaration and
@@ -307,6 +336,9 @@ struct DwarfInfo {
 DwarfInfo parseDwarf(const ElfFile& elf);
 
 // Span-based entry point (unit-testable without an ELF container).
+// `arangesSec` is the .debug_aranges address->CU index; when present its
+// tuples decode into DwarfInfo::aranges and each CU DIE's DW_AT_name into
+// DwarfInfo::cuNames (see arangeForAddr/cuNameForAddr).
 DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                              std::span<const uint8_t> abbrevSec,
                              std::span<const uint8_t> strSec,
@@ -317,6 +349,7 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                              std::span<const uint8_t> locSec = {},
                              std::span<const uint8_t> strOffsetsSec = {},
                              std::span<const uint8_t> rnglistsSec = {},
-                             std::span<const uint8_t> namesSec = {});
+                             std::span<const uint8_t> namesSec = {},
+                             std::span<const uint8_t> arangesSec = {});
 
 }  // namespace dc

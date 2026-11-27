@@ -1391,12 +1391,30 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         // symbols with no DIE at all): DwarfInfo::lineRows still maps
         // their addresses. Bounded by the decoded Function::size; the
         // first row also seeds the header SourceLoc when the DIE had no
-        // decl_file/line. Existing per-function entries win.
+        // decl_file/line. Functions with no covering line rows fall back
+        // to .debug_aranges CU attribution (source file, line 0). Existing
+        // per-function entries win.
         for (const dc::Function& fn : built) {
             if (fn.size == 0) continue;
             const auto rows =
                 dwarf.linesForRange(fn.address, fn.address + fn.size);
-            if (rows.empty()) continue;
+            if (rows.empty()) {
+                // .debug_aranges fallback: the function's address still
+                // maps to a compile unit even when no line rows (or no
+                // harvested subprogram DIE) cover it — attribute the
+                // CU's source file at line 0 so the header prints
+                // `(file.c)` instead of nothing.
+                if (!sourceLocs.count(fn.address)) {
+                    if (const std::string* cuName =
+                            dwarf.cuNameForAddr(fn.address);
+                        cuName && !cuName->empty()) {
+                        dc::SourceLoc loc;
+                        loc.file = *cuName;
+                        sourceLocs[fn.address] = std::move(loc);
+                    }
+                }
+                continue;
+            }
             if (!sourceLocs.count(fn.address)) {
                 dc::SourceLoc loc;
                 loc.file = rows.front().file;

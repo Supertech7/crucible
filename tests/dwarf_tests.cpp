@@ -10,6 +10,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -2705,6 +2706,198 @@ void testDebugNamesMalformed() {
     }
 }
 
+// ---- .debug_aranges (DWARF3+ version-2 layout) ------------------------------
+//
+// Hand-encoded .debug_aranges contributions: unit_length, version,
+// debug_info_offset, address_size, segment_selector_size, then
+// (address,length) tuples of address_size bytes each, zero-pair
+// terminated. `tuples` are (addr,len) pairs under one header.
+std::vector<uint8_t> makeAranges(uint16_t version, uint32_t cuOff,
+                                 uint8_t addrSize,
+                                 const std::vector<std::pair<uint64_t, uint64_t>>& tuples) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0);                                     // unit_length (patched)
+    b.u16(version);
+    b.u32(cuOff);                                 // debug_info_offset
+    b.u8(addrSize);
+    b.u8(0);                                      // segment_selector_size
+    auto raw = [&](uint64_t v) {
+        if (addrSize == 8) b.u64(v);
+        else if (addrSize == 4) b.u32(static_cast<uint32_t>(v));
+        else if (addrSize == 2) b.u16(static_cast<uint16_t>(v));
+        else for (int i = 0; i < addrSize; ++i)
+            b.u8(static_cast<uint8_t>(v >> (8 * i)));
+    };
+    for (const auto& t : tuples) {
+        raw(t.first);
+        raw(t.second);
+    }
+    raw(0); raw(0);                               // set terminator
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    return b.b;
+}
+
+void testAranges() {
+    using namespace dc;
+    Strs ss;
+    const auto abbrev = makeAbbrev(0x17);
+    const auto info = makeInfo(4, 4, 0x17, ss, 0);
+    // Two contributions: CU 0 (the makeInfo unit at .debug_info offset 0)
+    // covers [0x1000,0x1010) and greet's body [0x2000,0x2020); a second
+    // contribution points at a CU offset with no harvested DIEs.
+    auto ar = makeAranges(2, 0, 4, {{0x1000, 0x10}, {0x2000, 0x20}});
+    const auto ar2 = makeAranges(2, 0xdead, 4, {{0x9000, 0x40}});
+    ar.insert(ar.end(), ar2.begin(), ar2.end());
+    const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                            {}, {}, {}, {}, {}, {}, {}, ar);
+    CHECK(di.ok);
+    CHECK(di.aranges.size() == 3);
+    if (di.aranges.size() == 3) {
+        // Sorted by begin.
+        CHECK(di.aranges[0].begin == 0x1000);
+        CHECK(di.aranges[0].end == 0x1010);
+        CHECK(di.aranges[0].cuOffset == 0);
+        CHECK(di.aranges[1].begin == 0x2000);
+        CHECK(di.aranges[1].end == 0x2020);
+        CHECK(di.aranges[1].cuOffset == 0);
+        CHECK(di.aranges[2].begin == 0x9000);
+        CHECK(di.aranges[2].end == 0x9040);
+        CHECK(di.aranges[2].cuOffset == 0xdead);
+    }
+    const DwarfArange* r = di.arangeForAddr(0x2005);
+    CHECK(r != nullptr);
+    if (r) CHECK(r->cuOffset == 0);
+    CHECK(di.arangeForAddr(0x1010) == nullptr);   // end is exclusive
+    CHECK(di.arangeForAddr(0x9005) != nullptr);
+    CHECK(di.arangeForAddr(0x5000) == nullptr);
+    CHECK(di.arangeForAddr(0) == nullptr);
+    // CU-name resolution through the DIE walk's DW_AT_name capture.
+    const std::string* nm = di.cuNameForAddr(0x2005);
+    CHECK(nm != nullptr);
+    if (nm) CHECK(*nm == "test.c");
+    CHECK(di.cuNames.count(0) == 1);
+    if (di.cuNames.count(0)) CHECK(di.cuNames.at(0) == "test.c");
+    // A range pointing at a CU offset with no DIEs resolves the arange
+    // but no name.
+    CHECK(di.cuNameForAddr(0x9005) == nullptr);
+    CHECK(di.cuNameForAddr(0x5000) == nullptr);
+    // Absent section: lookups stay empty.
+    const DwarfInfo plain = parseDwarfSections(info, abbrev, ss.b, {},
+                                               {}, {}, {}, {}, {}, {}, {});
+    CHECK(plain.aranges.empty());
+    CHECK(plain.arangeForAddr(0x2000) == nullptr);
+    CHECK(plain.cuNameForAddr(0x2000) == nullptr);
+}
+
+void testArangesMalformed() {
+    using namespace dc;
+    Strs ss;
+    const auto abbrev = makeAbbrev(0x17);
+    const auto info = makeInfo(4, 4, 0x17, ss, 0);
+    auto parse = [&](const std::vector<uint8_t>& ar) {
+        return parseDwarfSections(info, abbrev, ss.b, {},
+                                  {}, {}, {}, {}, {}, {}, {}, ar);
+    };
+    // Truncated mid-tuple: unit_length claims bytes past the section
+    // end, so the contribution is skipped wholesale.
+    {
+        auto ar = makeAranges(2, 0, 4, {{0x1000, 0x10}, {0x2000, 0x20}});
+        ar.resize(ar.size() - 3);
+        const DwarfInfo di = parse(ar);
+        CHECK(di.ok);
+        CHECK(di.aranges.empty());
+    }
+    // Truncated header (< 8 bytes past unit_length).
+    {
+        auto ar = makeAranges(2, 0, 4, {{0x1000, 0x10}});
+        ar.resize(6);
+        const DwarfInfo di = parse(ar);
+        CHECK(di.ok);
+        CHECK(di.aranges.empty());
+    }
+    // Bad version: contribution skipped, later valid unit still parses.
+    {
+        auto ar = makeAranges(99, 0, 4, {{0x1000, 0x10}});
+        const auto good = makeAranges(2, 0, 4, {{0x2000, 0x20}});
+        ar.insert(ar.end(), good.begin(), good.end());
+        const DwarfInfo di = parse(ar);
+        CHECK(di.ok);
+        CHECK(di.aranges.size() == 1);
+        if (di.aranges.size() == 1) {
+            CHECK(di.aranges[0].begin == 0x2000);
+            CHECK(di.aranges[0].end == 0x2020);
+        }
+    }
+    // Unsupported address size: unit skipped.
+    {
+        auto ar = makeAranges(2, 0, 3, {{0x1000, 0x10}});
+        const DwarfInfo di = parse(ar);
+        CHECK(di.ok);
+        CHECK(di.aranges.empty());
+    }
+    // Zero-length (non-terminator) tuples are dropped; a lone terminator
+    // yields no ranges.
+    {
+        const DwarfInfo di = parse(makeAranges(2, 0, 4, {}));
+        CHECK(di.ok);
+        CHECK(di.aranges.empty());
+        const DwarfInfo di2 =
+            parse(makeAranges(2, 0, 4, {{0x1000, 0}}));
+        CHECK(di2.ok);
+        CHECK(di2.aranges.empty());
+    }
+    // Zero padding between contributions resyncs on the next header.
+    {
+        auto ar = makeAranges(2, 0, 4, {{0x1000, 0x10}});
+        for (int i = 0; i < 8; ++i) ar.push_back(0);
+        const auto good = makeAranges(2, 0, 4, {{0x2000, 0x20}});
+        ar.insert(ar.end(), good.begin(), good.end());
+        const DwarfInfo di = parse(ar);
+        CHECK(di.ok);
+        CHECK(di.aranges.size() == 2);
+    }
+    // Garbage length field stops the walk without disturbing DIEs.
+    {
+        std::vector<uint8_t> ar(64, 0xa5);
+        const DwarfInfo di = parse(ar);
+        CHECK(di.ok);
+        CHECK(di.aranges.empty());
+        CHECK(di.funcs.count(0x2000) == 1);
+    }
+    // No terminator before unit_end: bounded read ends the unit cleanly.
+    {
+        Buf b;
+        const size_t lenAt = b.tell();
+        b.u32(0);
+        b.u16(2); b.u32(0); b.u8(4); b.u8(0);
+        b.u32(0x1000); b.u32(0x10);   // one tuple, no terminator
+        // Pad the contribution to its declared length.
+        b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+        const DwarfInfo di = parse(b.b);
+        CHECK(di.ok);
+        CHECK(di.aranges.size() == 1);
+        if (di.aranges.size() == 1) {
+            CHECK(di.aranges[0].begin == 0x1000);
+            CHECK(di.aranges[0].end == 0x1010);
+        }
+    }
+    // addrSize 8 tuples parse as 64-bit addresses.
+    {
+        auto ar = makeAranges(2, 0, 8, {{0x100000000ull, 0x20}});
+        const DwarfInfo di = parse(ar);
+        CHECK(di.ok);
+        CHECK(di.aranges.size() == 1);
+        if (di.aranges.size() == 1) {
+            CHECK(di.aranges[0].begin == 0x100000000ull);
+            CHECK(di.aranges[0].end == 0x100000020ull);
+        }
+        const DwarfArange* r = di.arangeForAddr(0x100000005ull);
+        CHECK(r != nullptr);
+        CHECK(di.cuNameForAddr(0x100000005ull) != nullptr);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2728,6 +2921,8 @@ int main() {
     testDebugNamesMultiUnit();
     testDebugNamesFuncNames();
     testDebugNamesMalformed();
+    testAranges();
+    testArangesMalformed();
     if (failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;
