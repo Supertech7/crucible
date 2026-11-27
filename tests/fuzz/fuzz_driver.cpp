@@ -90,6 +90,13 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp.lib")
+#endif
+
 namespace fs = std::filesystem;
 using namespace dc;
 
@@ -2103,6 +2110,55 @@ uint64_t fnv1a(const std::vector<uint8_t>& b) {
     return h;
 }
 
+#if defined(_WIN32)
+// Last-resort crash reporter: prints the faulting address plus a
+// symbolized stack so fuzz crashes are diagnosable without a debugger.
+// Installed only when FUZZ_CRASHTRACE is set (keeps normal runs quiet).
+LONG WINAPI fuzzCrashHandler(EXCEPTION_POINTERS* ep) {
+    std::fprintf(stderr,
+                 "\n*** CRASH code=0x%08lx addr=%p base=%p rva=0x%llx "
+                 "info0=%p info1=%p ***\n",
+                 ep->ExceptionRecord->ExceptionCode,
+                 ep->ExceptionRecord->ExceptionAddress,
+                 GetModuleHandleW(nullptr),
+                 (unsigned long long)(
+                     reinterpret_cast<uintptr_t>(
+                         ep->ExceptionRecord->ExceptionAddress) -
+                     reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))),
+                 ep->ExceptionRecord->NumberParameters > 0
+                     ? reinterpret_cast<void*>(ep->ExceptionRecord
+                                                   ->ExceptionInformation[0])
+                     : nullptr,
+                 ep->ExceptionRecord->NumberParameters > 1
+                     ? reinterpret_cast<void*>(ep->ExceptionRecord
+                                                   ->ExceptionInformation[1])
+                     : nullptr);
+    void* frames[64];
+    const USHORT n = CaptureStackBackTrace(0, 64, frames, nullptr);
+    HANDLE proc = GetCurrentProcess();
+    SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_DEFERRED_LOADS |
+                  SYMOPT_UNDNAME);
+    if (SymInitialize(proc, nullptr, TRUE)) {
+        for (USHORT i = 0; i < n; ++i) {
+            char store[sizeof(SYMBOL_INFO) + 512];
+            auto* si = reinterpret_cast<SYMBOL_INFO*>(store);
+            si->SizeOfStruct = sizeof(SYMBOL_INFO);
+            si->MaxNameLen = 512;
+            DWORD64 disp = 0;
+            if (SymFromAddr(proc, reinterpret_cast<DWORD64>(frames[i]),
+                            &disp, si)) {
+                std::fprintf(stderr, "  #%02u %s+0x%llx\n", i, si->Name,
+                             (unsigned long long)disp);
+            } else {
+                std::fprintf(stderr, "  #%02u %p\n", i, frames[i]);
+            }
+        }
+        SymCleanup(proc);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
 void usage(const char* argv0) {
     std::cerr
         << "usage: " << argv0
@@ -2116,6 +2172,11 @@ void usage(const char* argv0) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+    if (std::getenv("FUZZ_CRASHTRACE") != nullptr) {
+        SetUnhandledExceptionFilter(fuzzCrashHandler);
+    }
+#endif
     uint64_t iterations = 10000;
     size_t maxLen = 1u << 20;
     uint64_t seed = 0xC0FFEE;
@@ -2151,9 +2212,24 @@ int main(int argc, char** argv) {
 
     Rng rng(seed);
     Stats st;
+    // FUZZ_FEED=<file>: bypass mutation and feed the exact bytes through
+    // feedAll once per iteration (repro mode for a preserved mutant).
+    std::vector<uint8_t> fed;
+    if (const char* feed = std::getenv("FUZZ_FEED")) {
+        std::ifstream ff(feed, std::ios::binary);
+        fed.assign(std::istreambuf_iterator<char>(ff),
+                   std::istreambuf_iterator<char>());
+        iterations = 1;
+        std::cerr << "FUZZ_FEED: " << fed.size() << " bytes\n";
+    }
     for (uint64_t it = 0; it < iterations; it++) {
-        const auto& s = corpus[static_cast<size_t>(rng.below(corpus.size()))];
-        std::vector<uint8_t> buf = mutate(s, rng, maxLen);
+        std::vector<uint8_t> buf;
+        if (!fed.empty() || std::getenv("FUZZ_FEED")) {
+            buf = fed;
+        } else {
+            const auto& s = corpus[static_cast<size_t>(rng.below(corpus.size()))];
+            buf = mutate(s, rng, maxLen);
+        }
         saveCurrent(buf);
         feedAll(buf, st);
         if ((it & 0xFF) == 0xFF || it + 1 == iterations) {
