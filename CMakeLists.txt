@@ -2022,3 +2022,25 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_arm_interp_tests>")
 endif()
 add_test(NAME dc_arm_interp_tests COMMAND dc_arm_interp_tests)
+
+# ===========================================================================
+# x86-64 execution engine (X64Emu): decode -> x64Backend().liftDecoded ->
+# interpret. Lives in its own library because `dc` cannot depend on
+# dc_x86 (dc_x86 -> dc_arch -> dc). Links dc_x86 for the backend and dc
+# for the fp helpers.
+# ===========================================================================
+add_library(dc_x64_emu STATIC src/x64_interp.cpp)
+target_include_directories(dc_x64_emu PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(dc_x64_emu PUBLIC dc_x86)
+
+add_executable(dc_x64_interp_tests tests/x64_interp_tests.cpp)
+target_link_libraries(dc_x64_interp_tests PRIVATE dc_x64_emu)
+if(MINGW)
+    target_link_options(dc_x64_interp_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_x64_interp_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_x64_interp_tests>")
+endif()
+add_test(NAME dc_x64_interp_tests COMMAND dc_x64_interp_tests)
