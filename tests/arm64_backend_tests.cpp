@@ -2075,6 +2075,177 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
         CHECK(v && v->kind == dc::Expr::Kind::Intrinsic);
     }
 
+    // ---- AdvSIMD permute/copy + fp convert lane-wise lifts ------------------
+    {
+        // tbl v3.8b, {v5.16b}, v9.8b -> per-byte Select tree -> Concat.
+        DecodedInsn d = decWord(be, 0x0E0900A3);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4003);
+        CHECK(l.stmts[0].value &&
+              l.stmts[0].value->kind == dc::Expr::Kind::Concat);
+    }
+    {
+        // tbx v3.16b, {v5.16b, v6.16b}, v9.16b -> lane-wise (at budget).
+        DecodedInsn d = decWord(be, 0x4E0930A3);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4003);
+        CHECK(l.stmts[0].value &&
+              l.stmts[0].value->kind == dc::Expr::Kind::Concat);
+    }
+    {
+        // tbl v3.16b, {v5..v8.16b}, v9.16b: 16 lanes x 64 table bytes
+        // exceeds the Select budget -> stays an intrinsic.
+        DecodedInsn d = decWord(be, 0x4E0960A3);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4003);
+        CHECK(l.stmts[0].value &&
+              l.stmts[0].value->kind == dc::Expr::Kind::Intrinsic);
+    }
+    {
+        // ext v0.16b, v1.16b, v3.16b, #5 -> Concat+Extract.
+        DecodedInsn d = decWord(be, 0x6E032820);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+        CHECK(l.stmts[0].value &&
+              l.stmts[0].value->kind == dc::Expr::Kind::Extract);
+    }
+    {
+        // dup v0.8b, v1.b[4] -> broadcast lane.
+        DecodedInsn d = decWord(be, 0x0E090420);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // dup v0.16b, w1 -> GPR broadcast.
+        DecodedInsn d = decWord(be, 0x4E090C20);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // dup v0.2d, x1 -> 64-bit GPR broadcast.
+        DecodedInsn d = decWord(be, 0x4E180C20);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // mov v0.b[4], w1 -> element insert preserving lanes.
+        DecodedInsn d = decWord(be, 0x4E091C20);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // mov v0.h[0], v1.h[1] -> vector element insert.
+        DecodedInsn d = decWord(be, 0x6E021420);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // smov w0, v1.b[4] -> sign-extended extract into GPR x0 (id 1).
+        DecodedInsn d = decWord(be, 0x0E092C20);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 1);
+        CHECK(l.stmts[0].value &&
+              l.stmts[0].value->kind == dc::Expr::Kind::ZeroExt);
+    }
+    {
+        // smov x3, v5.b[4] -> sign-extended extract into GPR x3 (id 4).
+        DecodedInsn d = decWord(be, 0x4E092CA3);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 4);
+    }
+    {
+        // umov w3, v5.b[4] -> zero-extended extract into GPR x3 (id 4).
+        DecodedInsn d = decWord(be, 0x0E093CA3);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 4);
+    }
+    {
+        // mov w0, v1.s[0] (umov alias) -> GPR x0.
+        DecodedInsn d = decWord(be, 0x0E043C20);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 1);
+    }
+    {
+        // fcvtl v0.2d, v1.2s -> FCvtDS per lane.
+        DecodedInsn d = decWord(be, 0x0E617820);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+        CHECK(l.stmts[0].value &&
+              l.stmts[0].value->kind == dc::Expr::Kind::Concat);
+    }
+    {
+        // fcvtl2 v0.2d, v1.4s -> upper-half source lanes.
+        DecodedInsn d = decWord(be, 0x4E617820);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // fcvtn v0.2s, v1.2d -> FCvtSD per lane.
+        DecodedInsn d = decWord(be, 0x0E616820);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // fcvtn2 v0.4s, v1.2d -> upper-half dst lanes, low half preserved.
+        DecodedInsn d = decWord(be, 0x4E616820);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+    }
+    {
+        // fcvtn v0.4h, v1.4s (fp32->fp16): no IR convert -> intrinsic.
+        DecodedInsn d = decWord(be, 0x0E216820);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+        CHECK(l.stmts[0].value &&
+              l.stmts[0].value->kind == dc::Expr::Kind::Intrinsic);
+    }
+    {
+        // bfcvtn2 v0.8h, v1.4s (bf16->fp16): stays intrinsic.
+        DecodedInsn d = decWord(be, 0x4EA16820);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(l.stmts.size() == 1);
+        CHECK(l.stmts[0].kind == StmtKind::Assign);
+        CHECK(l.stmts[0].dst == 0x4000);
+        CHECK(l.stmts[0].value &&
+              l.stmts[0].value->kind == dc::Expr::Kind::Intrinsic);
+    }
+
     // ---- assembler -------------------------------------------------------------
     CHECK(be.canAssemble());
 
@@ -2535,6 +2706,52 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
         "uzp2 v0.4s, v1.4s, v2.4s",
         "trn2 v0.8h, v1.8h, v2.8h",
         "zip2 v0.16b, v1.16b, v2.16b",
+        // AdvSIMD permute/copy lane-wise forms (tbl/tbx/ext/dup/ins/mov/
+        // smov/umov/fcvtl/fcvtn).
+        "tbl v3.8b, {v5.16b}, v9.8b",
+        "tbl v3.16b, {v5.16b}, v9.16b",
+        "tbl v3.8b, {v5.16b, v6.16b}, v9.8b",
+        "tbl v3.16b, {v5.16b, v6.16b, v7.16b}, v9.16b",
+        "tbx v3.8b, {v5.16b}, v9.8b",
+        "tbx v3.16b, {v5.16b, v6.16b, v7.16b, v8.16b}, v9.16b",
+        "ext v0.8b, v1.8b, v3.8b, #5",
+        "ext v0.16b, v1.16b, v3.16b, #5",
+        "dup v0.8b, v1.b[4]",
+        "dup v0.16b, v1.b[8]",
+        "dup v0.8h, v1.h[2]",
+        "dup v0.4s, v1.s[1]",
+        "dup v0.2d, v1.d[1]",
+        "dup v0.8b, w1",
+        "dup v0.4h, w1",
+        "dup v0.2s, w1",
+        "dup v0.16b, w1",
+        "dup v0.2d, x1",
+        "mov v0.b[4], w1",
+        "mov v0.h[0], w1",
+        "mov v0.s[0], w1",
+        "mov v0.d[0], x1",
+        "mov v0.b[0], w1",
+        "mov v0.h[0], v1.h[1]",
+        "mov v0.h[0], v1.h[4]",
+        "mov v0.s[2], v1.s[3]",
+        "mov v0.d[1], v1.d[0]",
+        "smov w0, v1.b[4]",
+        "smov x0, v1.s[0]",
+        "umov w0, v1.b[4]",
+        "umov w0, v1.h[2]",
+        "mov w0, v1.s[0]",
+        "mov x0, v1.d[1]",
+        "fcvtl v0.4s, v1.4h",
+        "fcvtl2 v0.4s, v1.8h",
+        "fcvtl v0.2d, v1.2s",
+        "fcvtl2 v0.2d, v1.4s",
+        "fcvtn v0.4h, v1.4s",
+        "fcvtn2 v0.8h, v1.4s",
+        "fcvtn v0.2s, v1.2d",
+        "fcvtn2 v0.4s, v1.2d",
+        "fcvtxn v0.2s, v1.2d",
+        "bfcvtn v0.4h, v1.4s",
+        "bfcvtn2 v0.8h, v1.4s",
     };
     for (const char* t : kAsmCases) expectAsmRoundTrip(be, t);
 

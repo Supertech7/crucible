@@ -775,6 +775,40 @@ bool vecMiscLane(const Insn& in, LiftedInsn& out) {
     if (!mn || !*mn) return false;
     std::string m(mn);
     if (m.size() > 1 && m.back() == '2' && m != "rev32") m.pop_back();
+
+    // fcvtl/fcvtl2 (fp32 -> fp64) and fcvtn/fcvtn2 (fp64 -> fp32) at sz==1
+    // map onto the existing FCvtDS/FCvtSD convert ops lane-wise. The '2'
+    // (Q=1) forms read/write the second half: fcvtl2 converts src lanes
+    // 2..3 of .4s into the full .2d dst; fcvtn2 converts src .2d lanes 0..1
+    // into dst lanes 2..3 of .4s, preserving the low half. fp16 forms
+    // (sz==0), fcvtxn (round-to-odd) and bfcvtn (bf16) stay intrinsic —
+    // the IR has no half-precision or bf16 convert.
+    if (m == "fcvtl" || m == "fcvtn") {
+        if (sz != 1) return false;
+        const ExprPtr vn = vreg(in.rn);
+        std::vector<ExprPtr> lr;
+        if (m == "fcvtl") {
+            const int base = Q ? 2 : 0;
+            for (int i = 0; i < 2; ++i)
+                lr.push_back(Expr::makeUn(UnOp::FCvtDS,
+                                          vLane(vn, base + i, 32)));
+        } else {
+            const int dl = Q ? 4 : 2;
+            const int start = Q ? 2 : 0;
+            const ExprPtr vd = vreg(in.rd);
+            for (int j = 0; j < dl; ++j) {
+                if (j >= start && j < start + 2)
+                    lr.push_back(Expr::makeUn(UnOp::FCvtSD,
+                                              vLane(vn, j - start, 64)));
+                else
+                    lr.push_back(vLane(vd, j, 32));
+            }
+        }
+        out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                                             vJoin(std::move(lr))));
+        return true;
+    }
+
     bool acc = false, sgn;
     if (m == "saddlp") sgn = true;
     else if (m == "uaddlp") sgn = false;
@@ -806,7 +840,10 @@ bool vecMiscLane(const Insn& in, LiftedInsn& out) {
 
 // VecPermute lane-wise: uzp1/uzp2/trn1/trn2/zip1/zip2 are pure lane
 // permutations (element size = size field, Q selects 64/128-bit).
-// tbl/tbx/ext/copy forms stay on the intrinsic path.
+// tbl/tbx are byte-table permutes modeled as per-byte Select chains over
+// Extracts of the consecutive table registers; ext is a Concat+Extract
+// window over the {vm:vn} register pair; dup/ins/mov element forms and
+// smov/umov extracts are lane inserts/extracts with immediate indices.
 bool vecPermuteLane(const Insn& in, LiftedInsn& out) {
     const bool Q = in.is64;
     const uint32_t U = in.invert ? 1u : 0u;
@@ -814,6 +851,141 @@ bool vecPermuteLane(const Insn& in, LiftedInsn& out) {
     const char* mn = kVecPermName[U][sz][in.opc];
     if (!mn || !*mn) return false;
     std::string m(mn);
+    const uint32_t op6 = in.opc;
+
+    // ---- tbl/tbx ---------------------------------------------------------
+    // nreg = op6[5:3]+1 consecutive table registers starting at rn (each
+    // `bytes` wide; the index vector is rm). An index byte below the table
+    // length selects that table byte; tbl yields 0 and tbx keeps the old
+    // destination byte otherwise. Modeled as one nested Select per output
+    // byte over byte Extracts; bounded by kTblSelectBudget total selects —
+    // larger tables (Q=1 with 3-4 table regs) stay on the intrinsic path.
+    if (m == "tbl" || m == "tbx") {
+        constexpr int kTblSelectBudget = 512;
+        const uint32_t nreg = (op6 >> 3) + 1;
+        const int bytes = Q ? 16 : 8;
+        const int tableLen = static_cast<int>(nreg) * bytes;
+        if (bytes * tableLen > kTblSelectBudget) return false;
+        const bool isTbx = (m == "tbx");
+        const ExprPtr idxV = vreg(in.rm);
+        const ExprPtr oldVd = vreg(in.rd);
+        std::vector<ExprPtr> lr;
+        for (int j = 0; j < bytes; ++j) {
+            const ExprPtr idx = vLane(idxV, j, 8);
+            ExprPtr acc = isTbx ? vLane(oldVd, j, 8) : vZero(8);
+            for (int k = tableLen; k-- > 0;) {
+                const ExprPtr tb =
+                    vLane(vreg((in.rn + (k / bytes)) & 31), k % bytes, 8);
+                acc = Expr::makeSelect(
+                    Expr::makeBin(BinOp::Eq, idx, vImm(k, 8)),
+                    std::move(tb), std::move(acc));
+            }
+            lr.push_back(std::move(acc));
+        }
+        out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                                             vJoin(std::move(lr))));
+        return true;
+    }
+
+    // ---- ext -------------------------------------------------------------
+    // ext vd.T, vn.T, vm.T, #lsb: the `width`-bit window starting at byte
+    // lsb of the 2*width-bit pair {vm:vn} (vm is the high half).
+    if (m == "ext") {
+        const int lsb = static_cast<int>(op6 >> 1);
+        const int width = Q ? 128 : 64;
+        auto half = [&](uint32_t r) -> ExprPtr {
+            ExprPtr v = vreg(r);
+            return width == 128 ? v : Expr::makeExtract(v, 0, 64);
+        };
+        ExprPtr pair = Expr::makeConcat(half(in.rm), half(in.rn));
+        out.stmts.push_back(Stmt::makeAssign(
+            0x4000u + in.rd,
+            Expr::makeExtract(std::move(pair), lsb * 8, width)));
+        return true;
+    }
+
+    // ---- dup / ins(mov) / mov / smov / umov element forms ----------------
+    // imm5 (in.rm) packs esz:index via vecImm5Elem; the ins source index is
+    // op6>>2. Register indices are immediate-only here — there is no
+    // register-indexed element form in this encoding space.
+    const bool isCopyU0 = (U == 0 && sz == 0 &&
+        (m == "dup" || m == "mov" || m == "smov" || m == "umov"));
+    const bool isInsU1 = (U == 1 && sz == 0 && (op6 & 1) && m == "mov");
+    if (isCopyU0 || isInsU1) {
+        uint32_t esz = 0, idx = 0;
+        if (!vecImm5Elem(in.rm, esz, idx)) return false;
+        const int eb = 8 << esz;
+        const int slanes = vecLanes(true, esz);    // full 128-bit view
+        const int dl = vecLanes(Q, esz);           // destination lanes
+        const ExprPtr vd = vreg(in.rd);
+        const ExprPtr vn = vreg(in.rn);
+        // 64-bit GPR value for wN/xN operands (field 31 = wzr/xzr -> 0).
+        const auto gpr64 = [&]() -> ExprPtr {
+            if (in.rn == 31) return immE(0);
+            ExprPtr r = Expr::makeReg(in.rn + 1);
+            return esz == 3 ? r
+                            : Expr::makeZeroExt(
+                                  Expr::makeExtract(std::move(r), 0, 32), 64);
+        };
+        if (isInsU1) {
+            // mov vd.e[i], vn.e[j]: dst element idx <- src element op6>>2.
+            const uint32_t sidx = op6 >> 2;
+            if (sidx >= static_cast<uint32_t>(slanes)) return false;
+            std::vector<ExprPtr> lr;
+            for (int j = 0; j < dl; ++j)
+                lr.push_back(j == static_cast<int>(idx)
+                                 ? vLane(vn, sidx, eb)
+                                 : vLane(vd, j, eb));
+            out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                                                 vJoin(std::move(lr))));
+            return true;
+        }
+        if (m == "dup" && op6 == 1) {
+            // dup vd.T, vn.e[i]: broadcast source element idx.
+            out.stmts.push_back(Stmt::makeAssign(
+                0x4000u + in.rd, vDup(vn, idx, eb, dl)));
+            return true;
+        }
+        if (m == "dup" && op6 == 3) {
+            // dup vd.T, wN/xN: general-register broadcast.
+            ExprPtr lane = Expr::makeExtract(gpr64(), 0, eb);
+            std::vector<ExprPtr> lr(dl, lane);
+            out.stmts.push_back(Stmt::makeAssign(
+                0x4000u + in.rd, vJoin(std::move(lr))));
+            return true;
+        }
+        if (m == "mov" && op6 == 7) {
+            // mov vd.e[i], wN/xN: element insert, other lanes preserved.
+            ExprPtr lane = Expr::makeExtract(gpr64(), 0, eb);
+            std::vector<ExprPtr> lr;
+            for (int j = 0; j < dl; ++j)
+                lr.push_back(j == static_cast<int>(idx)
+                                 ? Expr::makeExtract(lane, 0, eb)
+                                 : vLane(vd, j, eb));
+            out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                                                 vJoin(std::move(lr))));
+            return true;
+        }
+        if (m == "smov" || m == "umov") {
+            // GPR extract: rd is a W (Q=0/esz<3) or X register. rd==31 is
+            // wzr/xzr — the write is dropped.
+            if (in.rd == 31) return true;
+            const ExprPtr lane = vLane(vn, idx, eb);
+            ExprPtr val;
+            if (m == "smov") {
+                // Sign-extend to the destination width (w for Q=0).
+                val = Expr::makeSignExt(lane, Q ? 64 : 32);
+                if (!Q) val = Expr::makeZeroExt(std::move(val), 64);
+            } else {
+                // umov/mov: w for b/h/s, x for d; zero-extended.
+                val = (esz == 3) ? lane : Expr::makeZeroExt(lane, 64);
+            }
+            out.stmts.push_back(Stmt::makeAssign(in.rd + 1, std::move(val)));
+            return true;
+        }
+        return false;
+    }
+
     if (m != "uzp1" && m != "uzp2" && m != "trn1" && m != "trn2" &&
         m != "zip1" && m != "zip2")
         return false;
@@ -859,7 +1031,19 @@ void liftVec(const Insn& in, LiftedInsn& out) {
     // the raw source registers; the selector packs group+params.
     std::vector<ExprPtr> args;
     args.push_back(vreg(in.rn));
-    if (in.op != Op::VecMisc || in.rm != 0 || true) args.push_back(vreg(in.rm));
+    if (in.op == Op::VecPermute) {
+        const char* pmn = kVecPermName[in.invert ? 1u : 0u][in.size][in.opc];
+        const std::string pm(pmn ? pmn : "");
+        if (pm == "tbl" || pm == "tbx") {
+            // tbl/tbx read nreg consecutive table registers from rn plus
+            // the rm index vector — pass them all so the intrinsic keeps
+            // the full source set.
+            const uint32_t nreg = (in.opc >> 3) + 1;
+            for (uint32_t i = 1; i < nreg; ++i)
+                args.push_back(vreg((in.rn + i) & 31));
+        }
+    }
+    args.push_back(vreg(in.rm));
     uint32_t sub = 0, extra = 0;
     switch (in.op) {
         case Op::VecThreeSame: sub = 100; break;
