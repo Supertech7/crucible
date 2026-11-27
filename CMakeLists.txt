@@ -1945,3 +1945,26 @@ add_test(NAME dc_fuzz_smoke_corpus
     COMMAND dc_fuzz --iterations 1200 --seed 7 --max-len 65536
             --corpus-dir ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus)
 set_tests_properties(dc_fuzz_smoke_corpus PROPERTIES TIMEOUT 120)
+
+# ===========================================================================
+# dc_fuzz coverage extension round 2: tests/fuzz/fuzz_driver.cpp now also
+# streams mutants through the .sig signature-corpus loaders + sigdb
+# build/match/merge paths, the dc::script ScriptContext facade (bounded
+# decompile, attachDb fingerprint gate, sampled openReproj), deeper
+# PDB/Go-pclntab/archive member-table queries, an 11-section DWARF
+# partition (loclists/addr/loc/strOffsets/rnglists/debug_names slots),
+# and structure-aware mutators for ar member headers, .sig records,
+# Go pcHeader words, ELF section headers, SQLite .reproj header fields,
+# and DWARF unit lengths. Corpus grew to 43 seeds (valid GNU/thin ar
+# archives, text+binary .sig corpora, a fully-parsing Go 1.20 pclntab).
+# Measured 20-119 s for 500-1200 corpus iterations on a dev box (very
+# wide AV/IO jitter; image-loading mutants pay extra sig/script
+# passes), so this deeper pass runs 500 iterations with a different
+# seed — a different mutant stream over the same corpus, comfortably
+# inside the 120 s timeout. Append-only EOF block; existing tests
+# untouched.
+# ===========================================================================
+add_test(NAME dc_fuzz_smoke_corpus_deep
+    COMMAND dc_fuzz --iterations 500 --seed 11 --max-len 65536
+            --corpus-dir ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus)
+set_tests_properties(dc_fuzz_smoke_corpus_deep PROPERTIES TIMEOUT 120)

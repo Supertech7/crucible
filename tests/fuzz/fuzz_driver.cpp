@@ -17,12 +17,24 @@
 //   parseCHeader(...)         C11 header parser on mutant "text"
 //   fingerprintRust /         Rust metadata heuristics over ProgramView
 //   recoverStringSlices
-//   ReprojDb::open(path)      .reproj SQLite database open
+//   ReprojDb::open(path)      .reproj SQLite database open + read/write
+//                             query sweep
 //   loadTrace(path)           .retrace TLV trace file (checksum re-fixed
 //                             by the mutator so TLV mutations get deep)
 //   parseRetypes(bytes)       .retypes binary type archive ("RTYP")
 //   loadProject(path)         .reproj project file ("DCPJ" TLV sections)
 //   SyncEngine::loadLog(path) .reops JSON-lines collab op log
+//   parseSigText/loadSigFile  .sig signature corpus (text + binary "DCSG")
+//                             plus sigCorpusToText/saveSigFile round-trips,
+//                             mergeCorpora, matchSignatures and
+//                             buildSignatures over loaded images
+//   ScriptContext::open /     dc::script facade: image open + symbol
+//   openReproj(path)          queries, attachDb fingerprint gate, one
+//                             bounded decompile, image-less reproj ctx
+//   GoPclnTab queries         functionAt/functionContaining/lineForPC
+//   ArchiveFile members       memberBytes/memberPath sweep on parse hits
+//   PdbFile read surface      streams/modules/C13 lines/types/typeName/
+//                             collectImageFunctions on parse hits
 //
 // Crash policy: the parsers are total functions — any exception is
 // swallowed (parse errors are expected). A hard crash (SEGV/OOM/abort)
@@ -59,6 +71,9 @@
 #include "dc/retypes.hpp"
 #include "dc/rpcproto.hpp"
 #include "dc/rust.hpp"
+#include "dc/script.hpp"
+#include "dc/sig.hpp"
+#include "dc/sigdb.hpp"
 #include "dc/typefactory.hpp"
 
 #include <algorithm>
@@ -72,6 +87,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -248,11 +264,54 @@ std::vector<std::vector<uint8_t>> syntheticSeeds() {
         d.resize(d.size() + 1024, 0);  // page size + stream dir room
         addBytes(d);
     }
-    // Go pclntab magics (LE u32 at offset 0).
+    // Go pclntab magics (LE u32 at offset 0). quantum@6=1 and ptrSize@7=8
+    // are set so the header passes the first sanity gate — previously
+    // both were 0 and every seed died at "bad pc quantum".
     for (uint32_t m : {0xFFFFFFFBu, 0xFFFFFFFAu, 0xFFFFFFF0u, 0xFFFFFFF1u}) {
         std::vector<uint8_t> g(64, 0);
         g[0] = m & 0xFF; g[1] = (m >> 8) & 0xFF;
         g[2] = (m >> 16) & 0xFF; g[3] = (m >> 24) & 0xFF;
+        g[6] = 1;   // minLC / pc quantum
+        g[7] = 8;   // ptrSize
+        addBytes(g);
+    }
+    // Go 1.20+ pclntab that fully parses: one function "f" @ textStart.
+    // pcHeader: magic(4) pad(2) minLC ptrSize, then 8 ptr-sized words
+    // (nfunc,nfiles,textStart,funcnameOff,cuOff,filetabOff,pctabOff,
+    // pclnOff). Table offsets must satisfy funcname<=cu<=filetab<=pctab
+    // <=pcln<=size; functab lives at pclnOff with 4-byte entry fields.
+    {
+        std::vector<uint8_t> g(0x100, 0);
+        auto gu64 = [&](size_t o, uint64_t v) {
+            for (int i = 0; i < 8; i++) g[o + i] = uint8_t(v >> (8 * i));
+        };
+        auto gu32 = [&](size_t o, uint32_t v) {
+            for (int i = 0; i < 4; i++) g[o + i] = uint8_t(v >> (8 * i));
+        };
+        g[0] = 0xF1; g[1] = 0xFF; g[2] = 0xFF; g[3] = 0xFF;  // go1.20 magic
+        g[6] = 1; g[7] = 8;
+        gu64(8, 1);        // nfunc
+        gu64(16, 1);       // nfiles
+        gu64(24, 0x1000);  // textStart
+        gu64(32, 0x48);    // funcnameOff
+        gu64(40, 0x4A);    // cuOff
+        gu64(48, 0x4A);    // filetabOff (empty)
+        gu64(56, 0x4A);    // pctabOff  (empty)
+        gu64(64, 0x80);    // pclnOff -> functab
+        // funcnametab @0x48: "f\0".
+        g[0x48] = 'f'; g[0x49] = 0;
+        // functab @0x80 (fsz=4): [entryOff=0, funcoff=0x20], terminator
+        // entryOff=0x10 -> _func @ pclnOff+0x20 = 0xA0.
+        gu32(0x80, 0);      // entry field (textStart + 0)
+        gu32(0x84, 0x20);   // funcoff relative to pclnOff
+        gu32(0x88, 0x10);   // terminator entry -> end = 0x1010
+        // _func @0xA0 (Go120, >=44 bytes): entryOff u32 then 8 u32
+        // fields (nameOff,args,deferret,pcsp,pcfile,pcln,npcdata,
+        // cuOffset) + startLine/funcID/flag/nfuncdata tail.
+        gu32(0xA0, 0);      // entryOff
+        gu32(0xA4, 0);      // nameOff -> funcnametab[0] = "f"
+        // rest already zero (args/deferret/pcsp/pcfile/pcln/npcdata/
+        // cuOffset/startLine/funcID/flag/nfuncdata)
         addBytes(g);
     }
     // DWARF-ish: just marker bytes the section parser will chew on.
@@ -680,6 +739,94 @@ std::vector<std::vector<uint8_t>> syntheticSeeds() {
         u32(lineStart, static_cast<uint32_t>(o - lineStart - 4));
         addBytes(d);
     }
+    // ---- GNU ar archive seeds (real member tables) ----
+    // Member header: name[16] mtime[12] uid[6] gid[6] mode[8] size[10]
+    // fmag="`\n"; data padded to even. Covers "//" long-name table,
+    // "/<off>" name references, and plain members so ArchiveFile::parse
+    // succeeds and memberBytes()/memberPath() get exercised.
+    auto arHeader = [](const std::string& name, uint64_t size) {
+        std::string h(60, ' ');
+        auto put = [&](size_t off, size_t len, const std::string& v) {
+            for (size_t i = 0; i < v.size() && i < len; i++)
+                h[off + i] = v[i];
+        };
+        put(0, 16, name);
+        put(16, 12, "0");
+        put(28, 6, "0");
+        put(34, 6, "0");
+        put(40, 8, "100644");
+        std::string sz = std::to_string(size);
+        put(48, 10, sz);
+        h[58] = '`'; h[59] = '\n';
+        return h;
+    };
+    {
+        // SysV archive: "//" string table ("longname.o/\n") + member "/0"
+        // referencing it + plain member "plain.o/" with 16 payload bytes.
+        std::vector<uint8_t> a = {'!', '<', 'a', 'r', 'c', 'h', '\n'};
+        const std::string names = "longname.o/\n";
+        const std::string p0 = "ABCDEFGH";                 // 8 bytes
+        const std::string p1(16, 'x');                     // 16 bytes
+        auto emit = [&](const std::string& hdr,
+                        const std::string& data) {
+            a.insert(a.end(), hdr.begin(), hdr.end());
+            a.insert(a.end(), data.begin(), data.end());
+            if (data.size() & 1) a.push_back('\n');  // even pad
+        };
+        emit(arHeader("//", names.size()), names);
+        emit(arHeader("/0", p0.size()), p0);
+        emit(arHeader("plain.o/", p1.size()), p1);
+        addBytes(a);
+    }
+    {
+        // Thin archive: member headers only; payload lives in a file the
+        // member name resolves to (memberBytes/memberPath error paths).
+        std::vector<uint8_t> a = {'!', '<', 't', 'h', 'i', 'n', '\n'};
+        const std::string nm = "thinmember.o";
+        const std::string th = arHeader(nm, 4);
+        a.insert(a.end(), th.begin(), th.end());
+        addBytes(a);
+    }
+    // ---- .sig signature corpus seeds (text "DCSG 1" + binary "DCSG") ----
+    {
+        const char* sig =
+            "DCSG 1\n"
+            "# comment line\n"
+            "sig rv64 7 main add|r64,r64 i5|0x10 mv|r64,r64 ret|\n"
+            "sig x64 3 other push|r64 pop|r64 call|t nop|\n"
+            "sig arm64 0 leafcb stp|m64,m64,m64 ldr|x,i ret|\n";
+        addBytes(std::vector<uint8_t>(sig, sig + std::strlen(sig)));
+    }
+    {
+        // Binary corpus: "DCSG" + u32 version + u32 count + records
+        // (arch u8, features u32, nameLen u16, name, ntok u32,
+        //  ntok x (u16 len + bytes)). Two records: RV64 + X64.
+        std::vector<uint8_t> s = {'D', 'C', 'S', 'G'};
+        auto u32 = [&](uint32_t v) {
+            for (int i = 0; i < 4; i++) s.push_back(uint8_t(v >> (8 * i)));
+        };
+        auto u16 = [&](uint16_t v) {
+            s.push_back(v & 0xFF); s.push_back((v >> 8) & 0xFF);
+        };
+        u32(1);   // version
+        u32(2);   // count
+        auto rec = [&](uint8_t arch, const char* name,
+                       std::initializer_list<const char*> toks) {
+            s.push_back(arch);
+            u32(3);                    // features
+            u16(static_cast<uint16_t>(std::strlen(name)));
+            s.insert(s.end(), name, name + std::strlen(name));
+            u32(static_cast<uint32_t>(toks.size()));
+            for (const char* t : toks) {
+                u16(static_cast<uint16_t>(std::strlen(t)));
+                s.insert(s.end(), t, t + std::strlen(t));
+            }
+        };
+        rec(1 /*RV64*/, "main", {"add|r64,r64", "i5|0x10", "mv|r64,r64",
+                                 "ret|"});
+        rec(3 /*X64*/, "other", {"push|r64", "pop|r64", "call|t", "nop|"});
+        addBytes(s);
+    }
     return seeds;
 }
 
@@ -708,15 +855,15 @@ const char* kMagics[] = {
     "\xCA\xFE\xBA\xBE", "\xBE\xBA\xFE\xCA",
     "Microsoft C/C++ MSF 7.00\r\n\x1A" "DS",
     "SQLite format 3\0",
-    "DCRTRACE", "RTYP", "DCPJ",
+    "DCRTRACE", "RTYP", "DCPJ", "DCSG",
 };
-// Lengths must parallel kMagics exactly (16 entries). A previous
+// Lengths must parallel kMagics exactly (17 entries). A previous
 // revision carried a stray extra 4 here, shifting every length after
 // index 10 — "DCRTRACE" was read with len 16 and "SQLite format 3\0"
 // with len 28, overflowing the string literals in memcpy (ASan:
 // global-buffer-overflow in mutate()).
 constexpr size_t kMagicLens[] = {4, 2, 4, 8, 8, 4, 4, 4, 4, 4, 4, 28, 16,
-                                 8, 4, 4};
+                                 8, 4, 4, 4};
 static_assert(
     sizeof(kMagics) / sizeof(kMagics[0]) ==
         sizeof(kMagicLens) / sizeof(kMagicLens[0]),
@@ -738,6 +885,8 @@ const char* kTextTokens[] = {
     "\\uD800", "e+999999", "NaN", "null", "true",
     "struct ", "typedef ", "union ", "enum ", "#include <",
     "unsigned long long", "...", ";", "{", "}", "[", "]",
+    "DCSG 1\n", "sig rv64 ", "sig x64 ", "sig arm64 ",
+    "add|r64,r64", "ret|", "call|t",
 };
 
 // TLV-ish block: u32 section id + u64 length + small payload, for the
@@ -751,7 +900,7 @@ std::vector<uint8_t> mutate(const std::vector<uint8_t>& seed, Rng& rng,
     std::vector<uint8_t> b = seed;
     const int ops = 1 + static_cast<int>(rng.below(7));
     for (int i = 0; i < ops; i++) {
-        const int op = static_cast<int>(rng.below(21));
+        const int op = static_cast<int>(rng.below(27));
         switch (op) {
         case 0: {  // set random byte
             if (b.empty()) break;
@@ -1007,6 +1156,241 @@ std::vector<uint8_t> mutate(const std::vector<uint8_t>& seed, Rng& rng,
             else putBE(b, off, v, 4);
             break;
         }
+        case 21: {  // ar-aware poke: member header fields
+            // "!<arch>\n"/"!<thin>\n" + 60-byte member headers:
+            // name[16] mtime[12] uid[6] gid[6] mode[8] size[10] "`\n".
+            // Walk headers (bounded), then poke name/size/fmag of one.
+            if (b.size() < 68 ||
+                (std::memcmp(b.data(), "!<arch>\n", 8) != 0 &&
+                 std::memcmp(b.data(), "!<thin>\n", 8) != 0))
+                break;
+            const bool thin = b[2] == 't';
+            std::vector<size_t> hdrs;
+            size_t pos = 8;
+            for (int k = 0; k < 24 && pos + 60 <= b.size(); k++) {
+                if (b[pos + 58] != '`' || b[pos + 59] != '\n') break;
+                hdrs.push_back(pos);
+                if (thin) { pos += 60; continue; }
+                // size[10] is ASCII decimal; parse conservatively.
+                uint64_t sz = 0;
+                bool digits = false;
+                for (int i = 0; i < 10; i++) {
+                    const uint8_t c = b[pos + 48 + i];
+                    if (c >= '0' && c <= '9') {
+                        sz = sz * 10 + (c - '0');
+                        digits = true;
+                    } else if (c != ' ' && !(i == 0 && c == '\t')) {
+                        break;  // junk -> stop the walk here
+                    }
+                }
+                if (!digits) break;
+                pos += 60 + sz + (sz & 1);
+            }
+            if (hdrs.empty()) break;
+            const size_t h = hdrs[rng.below(hdrs.size())];
+            const int what = static_cast<int>(rng.below(6));
+            if (what <= 2) {  // name field -> ar-special names
+                static const char* kArNames[] = {
+                    "//", "/", "/0", "/12", "#1/16", "/SYM64/",
+                    "__.SYMDEF", "__.SYMDEF SORTED", "/ZZZZZZZZZZ",
+                };
+                const char* nm = kArNames[rng.below(9)];
+                const size_t nl = std::strlen(nm);
+                for (size_t i = 0; i < 16 && h + i < b.size(); i++)
+                    b[h + i] = (i < nl) ? uint8_t(nm[i]) : uint8_t(' ');
+            } else if (what == 3 || what == 4) {  // size field ASCII
+                const uint64_t v = kInteresting64[rng.below(
+                    sizeof(kInteresting64) / sizeof(kInteresting64[0]))];
+                char sz[16];
+                std::snprintf(sz, sizeof(sz), "%llu",
+                              static_cast<unsigned long long>(v));
+                for (int i = 0; i < 10 && h + 48 + i < b.size(); i++)
+                    b[h + 48 + i] =
+                        (i < static_cast<int>(std::strlen(sz)))
+                            ? uint8_t(sz[i])
+                            : uint8_t(' ');
+            } else {  // fmag or a middle numeric field
+                if (what == 5) {
+                    b[h + 58] = static_cast<uint8_t>(rng.u32());
+                    b[h + 59] = static_cast<uint8_t>(rng.u32());
+                } else {
+                    // mtime/uid/gid/mode: poke with digits or junk.
+                    const size_t fo = 16 + rng.below(4) * 6;
+                    for (int i = 0; i < 6 && h + fo + i < b.size(); i++)
+                        b[h + fo + i] =
+                            static_cast<uint8_t>('0' + rng.below(10));
+                }
+            }
+            break;
+        }
+        case 22: {  // sig-aware poke: .sig corpus fields
+            // Binary "DCSG"+u32ver: count@8, then per-record
+            // arch@12, features@13, nameLen@17, name, ntok, tokens.
+            // Text form starts "DCSG 1"/"DCSG\n" — generic ops cover it.
+            if (b.size() < 13 || std::memcmp(b.data(), "DCSG", 4) != 0)
+                break;
+            const bool bin = b[4] == 1 && b[5] == 0 && b[6] == 0 &&
+                             b[7] == 0;
+            if (bin) {
+                const int what = static_cast<int>(rng.below(4));
+                if (what == 0) {
+                    putLE(b, 8, kInteresting64[rng.below(
+                        sizeof(kInteresting64) /
+                        sizeof(kInteresting64[0]))], 4);
+                } else {
+                    // Poke inside the first record: arch byte, features
+                    // u32, or nameLen u16 at fixed offsets 12/13/17.
+                    static const size_t kOff[3] = {12, 13, 17};
+                    const size_t o = kOff[what - 1];
+                    const int w = what == 1 ? 4 : (what == 3 ? 2 : 1);
+                    if (o + w <= b.size()) {
+                        const uint64_t v = kInteresting64[rng.below(
+                            sizeof(kInteresting64) /
+                            sizeof(kInteresting64[0]))];
+                        putLE(b, o, v, w);
+                    }
+                }
+            } else {
+                // Text-ish: splice a sig line fragment near offset 0.
+                static const char* kSigTok[] = {
+                    "sig rv64 0 ", "sig x64 1 ", "DCSG 1\n",
+                    "add|r64,r64 ", "ret|\n", " 0x",
+                };
+                const char* t = kSigTok[rng.below(6)];
+                const size_t tl = std::strlen(t);
+                const size_t off = rng.below(std::min<size_t>(b.size(), 64));
+                if (off + tl <= b.size() + 64 && off + tl <= maxLen) {
+                    if (off + tl > b.size()) b.resize(off + tl, ' ');
+                    std::memcpy(b.data() + off, t, tl);
+                }
+            }
+            break;
+        }
+        case 23: {  // Go pclntab-aware poke: pcHeader fields
+            // magic(4) pad(2)==0 minLC@6 ptrSize@7 then ptr-sized words:
+            // ver118/120: nfunc,nfiles,textStart,funcnameOff,cuOff,
+            // filetabOff,pctabOff,pclnOff; ver116: same minus textStart;
+            // ver12: nfunc then functab.
+            if (b.size() < 16) break;
+            const bool leMagic =
+                (b[0] == 0xFB && b[1] == 0xFF && b[2] == 0xFF &&
+                 b[3] == 0xFF) ||
+                (b[0] == 0xFA && b[1] == 0xFF && b[2] == 0xFF &&
+                 b[3] == 0xFF) ||
+                (b[0] == 0xF0 && b[1] == 0xFF && b[2] == 0xFF &&
+                 b[3] == 0xFF) ||
+                (b[0] == 0xF1 && b[1] == 0xFF && b[2] == 0xFF &&
+                 b[3] == 0xFF);
+            const bool beMagic =
+                (b[0] == 0xFF && b[1] == 0xFF && b[2] == 0xFF &&
+                 (b[3] == 0xFB || b[3] == 0xFA || b[3] == 0xF0 ||
+                  b[3] == 0xF1));
+            if (!leMagic && !beMagic) break;
+            if (b[4] != 0 || b[5] != 0) break;
+            const int what = static_cast<int>(rng.below(4));
+            if (what == 0) {  // minLC / ptrSize bytes
+                b[6] = static_cast<uint8_t>(1u << rng.below(3));  // 1,2,4
+                b[7] = rng.chance(0.5) ? 4 : 8;
+            } else {          // one header word at 8 + i*ptrSize
+                const int psz = b[7] == 4 ? 4 : 8;
+                const int wi = static_cast<int>(rng.below(8));
+                const size_t off = 8 + static_cast<size_t>(wi) * psz;
+                const int w = psz;
+                if (off + w <= b.size()) {
+                    const uint64_t v = kInteresting64[rng.below(
+                        sizeof(kInteresting64) /
+                        sizeof(kInteresting64[0]))];
+                    if (beMagic) putBE(b, off, v, w);
+                    else putLE(b, off, v, w);
+                }
+            }
+            break;
+        }
+        case 24: {  // ELF section-header poke (sh_name/type/offset/size)
+            // parseDwarf(elf) finds sections by NAME through shstrtab;
+            // mutating sh_name offsets and sh_type explores that lookup.
+            if (b.size() < 64 || b[0] != 0x7F || b[1] != 'E' ||
+                b[2] != 'L' || b[3] != 'F') break;
+            const bool is64 = b[4] == 2;
+            const bool be = b.size() > 5 && b[5] == 2;
+            auto rd = [&](size_t o, int w) -> uint64_t {
+                uint64_t v = 0;
+                if (be) {
+                    for (int i = 0; i < w && o + i < b.size(); i++)
+                        v = (v << 8) | b[o + i];
+                } else {
+                    for (int i = 0; i < w && o + i < b.size(); i++)
+                        v |= uint64_t(b[o + i]) << (8 * i);
+                }
+                return v;
+            };
+            const size_t shoffOff = is64 ? 40 : 32;
+            const int shoffW = is64 ? 8 : 4;
+            const size_t shnumOff = is64 ? 60 : 48;
+            const size_t shentsOff = is64 ? 58 : 46;
+            const uint64_t shoff = rd(shoffOff, shoffW);
+            const uint64_t shents = rd(shentsOff, 2);
+            const uint64_t shnum = rd(shnumOff, 2);
+            if (shoff == 0 || shents < 40 || shents > 256 ||
+                shnum == 0 || shnum > 4096) break;
+            const uint64_t si = rng.below(static_cast<size_t>(shnum));
+            const uint64_t sh = shoff + si * shents;
+            if (sh + 16 > b.size()) break;
+            // Field: sh_name@0(u32), sh_type@4(u32), or sh_offset/
+            // sh_size (addr-width at +24/+32 for ELF64, +16/+20 ELF32).
+            const int what = static_cast<int>(rng.below(5));
+            size_t fo = 0;
+            int w = 4;
+            if (what <= 1) { fo = what * 4; w = 4; }
+            else {
+                static const size_t kOff64[3] = {24, 32, 40};  // offset,size,addr
+                static const size_t kOff32[3] = {16, 20, 24};
+                fo = (is64 ? kOff64 : kOff32)[what - 2];
+                w = is64 ? 8 : 4;
+            }
+            if (sh + fo + w > b.size()) break;
+            const uint64_t v = kInteresting64[rng.below(
+                sizeof(kInteresting64) / sizeof(kInteresting64[0]))];
+            if (be) putBE(b, sh + fo, v, w);
+            else putLE(b, sh + fo, v, w);
+            break;
+        }
+        case 25: {  // SQLite-aware poke: .reproj header fields (BE)
+            // "SQLite format 3\0" header: multibyte fields are
+            // BIG-endian (page size@16 u16, counters/cookies u32).
+            if (b.size() < 100 ||
+                std::memcmp(b.data(), "SQLite format 3\0", 16) != 0)
+                break;
+            // (offset, width) pairs into the 100-byte header.
+            static const size_t kSqOff[] = {
+                16, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 92,
+            };
+            static const int kSqW[] = {
+                2, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+            };
+            const int fi = static_cast<int>(rng.below(14));
+            const size_t o = kSqOff[fi];
+            const int w = kSqW[fi];
+            if (o + w > b.size()) break;
+            const uint64_t v = kInteresting64[rng.below(
+                sizeof(kInteresting64) / sizeof(kInteresting64[0]))];
+            putBE(b, o, v, w);
+            break;
+        }
+        case 26: {  // DWARF-section-content poke for shared-offset seeds
+            // The dwarf4_shared seed overlays .debug_info/.debug_abbrev/
+            // .debug_line in one buffer; poke the unit_length fields at
+            // the known offsets (0x00 info, 0x48 abbrev start is data,
+            // 0x88 line) plus generic u32s in the first 0xA0 bytes so
+            // length/offset fields get interesting values in BOTH the
+            // shared and quartered parseDwarfSections layouts.
+            if (b.size() < 0x90) break;
+            const size_t o = rng.below(0x90 - 4);
+            const uint64_t v = kInteresting64[rng.below(
+                sizeof(kInteresting64) / sizeof(kInteresting64[0]))];
+            putLE(b, o, v, 4);
+            break;
+        }
         }
         if (b.size() > maxLen) b.resize(maxLen);
     }
@@ -1035,7 +1419,9 @@ struct Stats {
              parsedReproj = 0, gdbDispatches = 0,
              parsedTrace = 0, parsedProject = 0, parsedRetypes = 0,
              parsedReops = 0, parsedRpc = 0, insnsDecoded = 0,
-             retypesRoundTrips = 0;
+             retypesRoundTrips = 0, parsedSig = 0, sigRoundTrips = 0,
+             sigMatches = 0, sigBuilt = 0, parsedScript = 0,
+             scriptDb = 0;
 };
 
 // Stub --rpc method dispatcher for fuzzing the wire format (dc::rpcproto):
@@ -1087,12 +1473,68 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
     };
     const std::string tmpBin = "fuzz-tmp.bin";
     const std::string tmpDb = "fuzz-tmp.reproj";
+    const std::string tmpSig = "fuzz-tmp.sig";
+    const std::string tmpSig2 = "fuzz-tmp2.sig";
 
-    // Write the mutant once; path-based loaders share it.
+    // Write the mutant once; path-based loaders share it. The .sig
+    // copy is only materialized when the mutant carries the "DCSG"
+    // magic — loadSigFile cannot succeed otherwise, and skipping the
+    // extra file write keeps per-iteration IO (and AV-scan jitter) down.
+    const bool maybeSig = buf.size() >= 4 &&
+                          std::memcmp(buf.data(), "DCSG", 4) == 0;
     {
         std::ofstream f(tmpBin, std::ios::binary | std::ios::trunc);
         f.write(reinterpret_cast<const char*>(buf.data()),
                 static_cast<std::streamsize>(buf.size()));
+        if (maybeSig) {
+            std::ofstream fs(tmpSig, std::ios::binary | std::ios::trunc);
+            fs.write(reinterpret_cast<const char*>(buf.data()),
+                     static_cast<std::streamsize>(buf.size()));
+        }
+    }
+
+    // ---- .sig signature corpus (parsed BEFORE the image block so a
+    // surviving corpus can drive matchSignatures/buildSignatures below).
+    // Covers the text ("DCSG 1"/bare "DCSG") and binary ("DCSG"+u32ver)
+    // loaders, sigCorpusToText serialization, saveSigFile->loadSigFile
+    // round-trips, and mergeCorpora dedup/conflict resolution.
+    std::optional<SigCorpus> sigs;
+    const bool noSig = std::getenv("FUZZ_NO_SIG") != nullptr;
+    mark(".sig corpus ");
+    try {
+      if (!noSig) {
+        std::string_view sigText(
+            reinterpret_cast<const char*>(buf.data()), buf.size());
+        if (auto t = parseSigText(sigText)) {
+            st.parsedSig++;
+            sigs = std::move(t.value);
+            // Text serialize->parse round-trip.
+            const std::string canon = sigCorpusToText(*sigs);
+            if (auto t2 = parseSigText(canon)) {
+                st.sigRoundTrips++;
+                SigMergeOptions mo;
+                mo.minTokens = 0;
+                (void)mergeCorpora(*sigs, *t2, mo);
+            }
+        }
+        // loadSigFile auto-detects binary vs text on the same bytes.
+        if (maybeSig) {
+            if (auto lf = loadSigFile(tmpSig)) {
+                st.parsedSig++;
+                if (!sigs) sigs = lf.value;
+                if (auto sv = saveSigFile(tmpSig2, *sigs)) {
+                    (void)sv;
+                    if (auto lf2 = loadSigFile(tmpSig2)) {
+                        st.sigRoundTrips++;
+                        SigMergeOptions mo;
+                        mo.minTokens = 0;
+                        (void)mergeCorpora(*sigs, *lf2, mo);
+                    }
+                }
+            }
+        }
+      }
+    } catch (...) {
     }
 
     mark("BinaryImage");
@@ -1103,6 +1545,44 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
             st.parsedImage++;
             ImageProgramView view(*img);
             (void)view;
+            // Go build-info recovery over the loaded view (ELF notes /
+            // Mach-O & PE build-id markers / pclntab-adjacent blobs).
+            (void)parseGoBuildInfo(view);
+            // Signature matching against the fuzzed corpus — bounded so
+            // mutant images with huge symbol tables stay fast.
+            if (!noSig && sigs && !sigs->sigs.empty() &&
+                sigs->sigs.size() <= 32) {
+                SigMatchOptions mo;
+                mo.maxFunctions = 16;
+                mo.maxInsns = 128;
+                mo.maxResults = 16;
+                if (auto m = matchSignatures(view, *sigs, mo)) {
+                    st.sigMatches += m->size();
+                }
+            }
+            // sigdb: export a signature corpus from the mutant image
+            // itself, then merge + serialize->parse round-trip.
+            // Bounded hard: exportSignatureRange decodes+formats up to
+            // maxInsns per candidate, and this runs on EVERY mutant
+            // that loads as an image — keep the caps small so the
+            // corpus smoke stays inside its timeout.
+            if (!noSig) {
+                SigBuildOptions bo;
+                bo.maxFunctions = 4;
+                bo.maxInsns = 48;
+                SigBuildStats bs;
+                if (auto built = buildSignatures(view, bo, &bs)) {
+                    st.sigBuilt++;
+                    if (sigs) {
+                        SigMergeOptions mm;
+                        mm.minTokens = 0;
+                        (void)mergeCorpora(*built, *sigs, mm);
+                    }
+                    if (auto t = parseSigText(sigCorpusToText(*built))) {
+                        st.sigRoundTrips++;
+                    }
+                }
+            }
         }
     } catch (...) {
     }
@@ -1149,50 +1629,150 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
 
     mark("PDB 7.0 ");
     // ---- PDB 7.0 (MSF) ----
+    // On a successful container parse, sweep the lazily-decoded read
+    // surface: stream directory, DBI modules/contributions/FileInfo,
+    // symbol streams (publics/functions/data), TPI types + typeName,
+    // C13 module line programs (moduleLines/lineForOffset), PE-section
+    // RVA mapping, and collectImageFunctions signature extraction.
     try {
         Result<PdbFile> pdb = PdbFile::load(std::span<const uint8_t>(buf));
-        if (pdb) st.parsedPdb++;
+        if (pdb) {
+            st.parsedPdb++;
+            const auto& streams = pdb->streams();
+            for (size_t i = 0; i < streams.size() && i < 24; ++i) {
+                (void)pdb->streamData(static_cast<uint32_t>(i));
+            }
+            const auto& mods = pdb->modules();
+            const size_t nMod = std::min<size_t>(mods.size(), 8);
+            for (size_t i = 0; i < nMod; ++i) {
+                (void)pdb->moduleFileBegin(static_cast<uint32_t>(i));
+                (void)pdb->moduleFileCount(static_cast<uint32_t>(i));
+                (void)pdb->moduleSourceFiles(static_cast<uint32_t>(i));
+                // Lazily decodes the module's C13 line program.
+                if (const PdbModuleLines* ml =
+                        pdb->moduleLines(static_cast<uint32_t>(i))) {
+                    if (!ml->lines.empty()) {
+                        const PdbLineEntry& e = ml->lines.front();
+                        (void)pdb->lineForOffset(
+                            static_cast<uint32_t>(i), e.section,
+                            e.offset);
+                    }
+                }
+            }
+            (void)pdb->sourceFiles();
+            for (const PdbSectionContribution& c : pdb->contributions()) {
+                (void)pdb->rvaOf(c.section, c.offset);
+                (void)pdb->imageOffsetOf(c.section, c.offset);
+            }
+            for (const PdbSymbol& s : pdb->publics()) {
+                (void)PdbFile::identName(s.name);
+            }
+            for (const PdbSymbol& s : pdb->functions()) {
+                (void)PdbFile::identName(s.name);
+            }
+            const auto& types = pdb->types();
+            const size_t nTy = std::min<size_t>(types.size(), 16);
+            for (size_t i = 0; i < nTy; ++i) {
+                (void)pdb->typeName(static_cast<uint32_t>(i));
+            }
+            // Derived probe indices exercise out-of-range type lookups.
+            uint32_t ti = 0;
+            if (buf.size() >= 4) {
+                for (int i = 0; i < 4; i++) ti |= uint32_t(buf[i]) << (8 * i);
+            }
+            (void)pdb->typeName(ti);
+            (void)pdb->typeName(ti + 0x1000, 8);
+            // collectImageFunctions: signature extraction over publics.
+            std::unordered_map<uint64_t, std::string> fnames;
+            std::unordered_map<uint64_t, PdbSignature> fsigs;
+            pdb->collectImageFunctions(0x400000, fnames, fsigs);
+        }
     } catch (...) {
     }
 
     mark("ar / COFF archive ----");
     // ---- ar / COFF archive ----
+    // On a successful member-table parse, sweep memberBytes() (bounded)
+    // and memberPath() for thin members — exercises BSD "#1/" names,
+    // "//" string-table refs, symbol-table flags, and thin-path
+    // resolution against the archive's directory.
     try {
         Result<ArchiveFile> ar = ArchiveFile::parse(
             std::vector<uint8_t>(buf.begin(), buf.end()), tmpBin);
-        if (ar) st.parsedArchive++;
+        if (ar) {
+            st.parsedArchive++;
+            const auto& mem = ar->members();
+            const size_t nMem = std::min<size_t>(mem.size(), 16);
+            for (size_t i = 0; i < nMem; ++i) {
+                (void)ar->memberBytes(i);
+                if (mem[i].thin) (void)ar->memberPath(mem[i]);
+            }
+        }
     } catch (...) {
     }
 
     mark("Go pclntab ");
     // ---- Go pclntab (raw bytes) ----
+    // On a successful decode, exercise the retained-region query API:
+    // functionAt/functionContaining binary searches, lineForPC over
+    // pcfile/pcln pc-value tables, and metadata accessors.
     try {
         Result<GoPclnTab> tab =
             GoPclnTab::parse(std::span<const uint8_t>(buf), std::nullopt);
-        if (tab) st.parsedPcln++;
+        if (tab) {
+            st.parsedPcln++;
+            const auto& fns = tab->functions();
+            const size_t nFn = std::min<size_t>(fns.size(), 8);
+            for (size_t i = 0; i < nFn; ++i) {
+                (void)tab->functionAt(fns[i].entry);
+                (void)tab->functionContaining(fns[i].entry);
+                (void)tab->lineForPC(fns[i].entry);
+                if (fns[i].end > fns[i].entry)
+                    (void)tab->lineForPC(fns[i].end - 1);
+            }
+            if (!fns.empty()) {
+                (void)tab->functionAt(fns.back().entry + 1);
+                (void)tab->lineForPC(fns.back().entry + 1);
+            }
+            (void)tab->version();
+            (void)tab->quantum();
+            (void)tab->ptrSize();
+            (void)tab->textStart();
+            (void)tab->nfunc();
+            (void)tab->nfiles();
+            (void)tab->bigEndian();
+        }
     } catch (...) {
     }
 
     mark("DWARF sections ");
     // ---- DWARF sections (mutant bytes as .debug_info/.debug_abbrev/...) ----
     // Call 1 feeds the whole mutant as every section (shared-offset
-    // seeds rely on this). Call 2 partitions the buffer into four
-    // quarters so info/abbrev/str/line live in independent offset
-    // domains — mutations then explore both layouts.
+    // seeds rely on this). Call 2 partitions the buffer into 11 slices
+    // so every accepted section slot lives in an independent offset
+    // domain — mutations then explore both layouts.
     try {
         (void)parseDwarfSections(
             std::span<const uint8_t>(buf), std::span<const uint8_t>(buf),
             std::span<const uint8_t>(buf), std::span<const uint8_t>(buf),
             std::span<const uint8_t>(buf));
-        if (buf.size() >= 64) {
-            const size_t q = buf.size() / 4;
+        // Call 2 partitions the buffer into 11 slices so EVERY section
+        // slot the parser accepts gets independent offset domains:
+        // info/abbrev/str/lineStr/line plus the DWARF5 contribution
+        // tables (loclists/addr/loc/strOffsets/rnglists) and the
+        // .debug_names accelerator index — strx*/addrx*/loclistx*/
+        // rnglistx* forms and the name-index lookup path all see
+        // mutant-controlled bytes now.
+        if (buf.size() >= 128) {
+            const size_t q = buf.size() / 11;
             auto part = [&](size_t i) {
                 return std::span<const uint8_t>(
                     buf.data() + i * q,
-                    (i == 3) ? buf.size() - i * q : q);
+                    (i == 10) ? buf.size() - i * q : q);
             };
-            (void)parseDwarfSections(part(0), part(1), part(2), part(2),
-                                     part(3));
+            (void)parseDwarfSections(part(0), part(1), part(2), part(3),
+                                     part(4), part(5), part(6), part(7),
+                                     part(8), part(9), part(10));
         }
     } catch (...) {
     }
@@ -1394,6 +1974,87 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
     } catch (...) {
     }
 
+    mark("script engine ");
+    // ---- dc::script ScriptContext facade (include/dc/script.hpp) ----
+    // There is no --script file format; the untrusted surface is the
+    // image/db the context opens. open() = BinaryImage::load + arch
+    // gate; queries exercise symbol resolution, search, attachDb's
+    // fingerprint gate, xrefs, and ONE bounded decompile (smallest
+    // known function <= 4 KiB) so the pass chain sees mutant bytes
+    // without unbounded runtime. openReproj() gives the image-less
+    // ReprojDb-backed context over the same mutant bytes.
+    const bool noScript = std::getenv("FUZZ_NO_SCRIPT") != nullptr;
+    try {
+        if (!noScript) {
+        if (auto ctx = ScriptContext::open(tmpBin)) {
+            st.parsedScript++;
+            // Symbol-driven queries (functions/functionAt/findFunction/
+            // decompile) all funnel into Impl::resolve -> functions() ->
+            // ensureDiscovered(), which runs a full discoverFunctions
+            // CFG traversal on STRIPPED images — unbounded on mutants.
+            // Gate them on the image carrying a symbol table; the
+            // cheap queries (search/xrefs/attachDb) still run always.
+            // The gate mirrors ImageProgramView::functions() — only
+            // kind==Function symbols with a nonzero value land in
+            // functionPtrs_ (Labels are dropped there), so
+            // ensureDiscovered() takes its early-out instead of
+            // running discoverFunctions on mutant garbage.
+            const bool hasSyms = std::any_of(
+                ctx->image().symbols.begin(), ctx->image().symbols.end(),
+                [](const ImageSymbol& s) {
+                    return s.kind == SymbolKind::Function && s.value != 0;
+                });
+            std::vector<ScriptFunctionInfo> fns;
+            if (hasSyms) {
+                fns = ctx->functions();
+                const size_t nf = std::min<size_t>(fns.size(), 8);
+                for (size_t i = 0; i < nf; ++i) {
+                    (void)ctx->functionAt(fns[i].addr);
+                }
+                (void)ctx->findFunction("main");
+            }
+            (void)ctx->search("str:main");
+            // attachDb: exercises the image_sha256 fingerprint gate and
+            // the db-open path against the same mutant as a database.
+            // Each attempt is a full ReprojDb::open (sqlite open+DDL),
+            // so sample on ~1/2 of mutants that reach this point.
+            if ((buf.empty() || (buf[0] & 1) == 0)) {
+                (void)ctx->attachDb(tmpDb);
+            }
+            if (ctx->hasDb()) {
+                st.scriptDb++;
+                (void)ctx->xrefs(Addr{0});
+                if (hasSyms) {
+                    // Bounded decompile: smallest nonzero-sized function.
+                    uint64_t best = ~uint64_t{0};
+                    std::string bestName;
+                    for (const ScriptFunctionInfo& fi : fns) {
+                        if (fi.size != 0 && fi.size < best) {
+                            best = fi.size;
+                            bestName = fi.name;
+                        }
+                    }
+                    if (!bestName.empty() && best <= 0x1000) {
+                        (void)ctx->decompile(bestName);
+                    }
+                }
+            }
+        }
+        // openReproj() runs a full ReprojDb::open (sqlite open + schema
+        // DDL) — the .reproj block above already pays that cost once per
+        // mutant, so sample this path on ~1/8 of mutants (first byte)
+        // to keep the smoke test inside its time budget.
+        if (!buf.empty() && (buf[0] & 7) == 0) {
+            if (auto rc = ScriptContext::openReproj(tmpDb)) {
+                st.scriptDb++;
+                (void)rc->functions();
+                (void)rc->findFunction("main");
+            }
+        }
+        }
+    } catch (...) {
+    }
+
     mark("--rpc JSON-lines wire format ");
     // ---- --rpc JSON-lines wire format (dc::rpcproto) ----
     // Each '\n'-separated line goes through rpcHandleLine with a stub
@@ -1423,6 +2084,8 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
 
     std::remove(tmpBin.c_str());
     std::remove(tmpDb.c_str());
+    std::remove(tmpSig.c_str());
+    std::remove(tmpSig2.c_str());
     std::remove((tmpDb + "-wal").c_str());
     std::remove((tmpDb + "-shm").c_str());
 }
@@ -1506,6 +2169,12 @@ int main(int argc, char** argv) {
                       << " rpc=" << st.parsedRpc
                       << " insns=" << st.insnsDecoded
                       << " rtrt=" << st.retypesRoundTrips
+                      << " sig=" << st.parsedSig
+                      << " sigrt=" << st.sigRoundTrips
+                      << " sigm=" << st.sigMatches
+                      << " sigb=" << st.sigBuilt
+                      << " script=" << st.parsedScript
+                      << " sdb=" << st.scriptDb
                       << " gdb=" << st.gdbDispatches << "\n";
         }
     }
