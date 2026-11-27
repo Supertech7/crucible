@@ -1677,13 +1677,111 @@ std::vector<RngEnt> parseRngEntries(std::span<const uint8_t> sec, size_t pos,
     return out;
 }
 
+// Reads the dwarf32 contribution header at `hdr` of a .debug_{loc,rng}lists
+// section: unitEnd (one past the contribution), the contribution's
+// address_size, and offset_entry_count. Returns false for truncated
+// headers, non-v5 contributions, implausible address sizes, or dwarf64
+// lengths (0xffffffff) this parser doesn't frame.
+bool listsHeaderInfo(std::span<const uint8_t> sec, size_t hdr,
+                     size_t& unitEnd, int& addrSize, uint64_t& count) {
+    if (hdr > sec.size() || sec.size() - hdr < 16) return false;
+    uint32_t len = 0;
+    for (int i = 0; i < 4; ++i)
+        len |= static_cast<uint32_t>(sec[hdr + i]) << (8 * i);
+    if (len == 0 || len == 0xffffffffu) return false;
+    unitEnd = hdr + 4 + static_cast<size_t>(len);
+    if (unitEnd > sec.size() || unitEnd <= hdr + 12) return false;
+    const uint16_t ver = static_cast<uint16_t>(sec[hdr + 4]) |
+                         static_cast<uint16_t>(sec[hdr + 5] << 8);
+    if (ver != 5) return false;
+    addrSize = sec[hdr + 6];
+    if (addrSize < 1 || addrSize > 8) return false;
+    // segment_selector_size (hdr+7) is ignored — always 0 in practice.
+    count = 0;
+    for (int i = 0; i < 4; ++i)
+        count |= static_cast<uint64_t>(sec[hdr + 8 + i]) << (8 * i);
+    return true;
+}
+
+// Records a decoded location list into DwarfInfo::locLists, deduplicated
+// by section offset — the same list is reachable both through the
+// contribution's offset table and through DIE attributes.
+void recordLocList(DwarfInfo& info, uint64_t offset, uint64_t version,
+                   const std::vector<LocEnt>& ents) {
+    if (info.locListAt(offset)) return;
+    DwarfLocList l;
+    l.offset = offset;
+    l.version = version;
+    l.entries.reserve(ents.size());
+    for (const LocEnt& e : ents)
+        l.entries.push_back({e.begin, e.end, e.expr});
+    info.locLists.push_back(std::move(l));
+}
+
+void recordRngList(DwarfInfo& info, uint64_t offset,
+                   const std::vector<RngEnt>& ents) {
+    if (info.rngListAt(offset)) return;
+    DwarfRangeList l;
+    l.offset = offset;
+    l.entries.reserve(ents.size());
+    for (const RngEnt& e : ents) l.entries.push_back({e.begin, e.end});
+    info.rngLists.push_back(std::move(l));
+}
+
+// Enumerates every list in one CU's .debug_{loc,rng}lists contribution:
+// `listsBase` is the CU's DW_AT_*lists_base (the first offset-table
+// entry); when absent the lone-leading-contribution fallback (base = 12)
+// is used, matching listIndexPos. Each offset-table entry resolves to a
+// list start; the list is decoded with the contribution's own
+// address_size and appended to `info` (deduped by section offset).
+// `cuBase` seeds offset_pair entries — the CU DIE's DW_AT_low_pc.
+void recordListsContribution(DwarfInfo& info, std::span<const uint8_t> sec,
+                             uint64_t listsBase, int offsetSize, bool isLoc,
+                             std::span<const uint8_t> addrSec,
+                             uint64_t cuBase) {
+    const size_t npos = static_cast<size_t>(-1);
+    uint64_t base = listsBase;
+    if (base == 0) {
+        size_t ue = 0;
+        int as = 0;
+        uint64_t cnt = 0;
+        if (!listsHeaderInfo(sec, 0, ue, as, cnt) || cnt == 0) return;
+        base = 12;
+    }
+    if (base < 12 || base >= sec.size()) return;
+    size_t unitEnd = 0;
+    int addrSize = 0;
+    uint64_t count = 0;
+    if (!listsHeaderInfo(sec, static_cast<size_t>(base) - 12, unitEnd,
+                         addrSize, count))
+        return;
+    for (uint64_t i = 0; i < count; ++i) {
+        const size_t pos = listIndexPos(sec, base, i, offsetSize);
+        // Bound the list to its contribution so a missing end_of_list
+        // can't bleed into the next contribution's tables.
+        if (pos == npos || pos >= unitEnd) continue;
+        const auto sub = sec.subspan(pos, unitEnd - pos);
+        if (isLoc) {
+            const auto ents = parseLocEntries(sub, 0, addrSize, addrSec,
+                                              cuBase);
+            recordLocList(info, pos, 5, ents);
+        } else {
+            const auto ents = parseRngEntries(sub, 0, addrSize, addrSec,
+                                              cuBase);
+            recordRngList(info, pos, ents);
+        }
+    }
+}
+
 // Resolves a DW_AT_ranges attribute to its .debug_rnglists entry list.
 // DW_FORM_rnglistx is a ULEB index into the CU's offset table
 // (DW_AT_rnglists_base); DW_FORM_sec_offset is a section-absolute offset
 // (the rnglist class, like loclist). Only DWARF5 CUs qualify —
 // .debug_rnglists is a v5 section, and pre-v5 DW_AT_ranges address the
-// unplumbed .debug_ranges section instead.
-std::vector<RngEnt> resolveRanges(const CuContext& cu, const AttrVal& v) {
+// unplumbed .debug_ranges section instead. When `listsOut` is non-null
+// the resolved list is recorded into DwarfInfo::rngLists.
+std::vector<RngEnt> resolveRanges(const CuContext& cu, const AttrVal& v,
+                                  DwarfInfo* listsOut = nullptr) {
     std::vector<RngEnt> out;
     if (cu.version < 5 || cu.rnglists.empty()) return out;
     const size_t npos = static_cast<size_t>(-1);
@@ -1703,8 +1801,10 @@ std::vector<RngEnt> resolveRanges(const CuContext& cu, const AttrVal& v) {
             clo->second.kind == AttrKind::U64)
             cuBase = clo->second.u;
     }
-    return parseRngEntries(cu.rnglists, pos, cu.addrSize, cu.debugAddr,
-                           cuBase);
+    const std::vector<RngEnt> ents =
+        parseRngEntries(cu.rnglists, pos, cu.addrSize, cu.debugAddr, cuBase);
+    if (listsOut) recordRngList(*listsOut, pos, ents);
+    return ents;
 }
 
 // A candidate slot harvested from a DW_AT_location: fbreg slots are always
@@ -1721,10 +1821,14 @@ struct LocCand {
 // [fnBegin, fnEnd). `allowReg` permits register candidates from plain
 // exprloc locations — callers restrict that to variables whose DIE sits
 // directly under the subprogram (whole-function scope); loclist register
-// entries must cover >=90% of the function range regardless.
+// entries must cover >=90% of the function range regardless. When
+// `listsOut` is non-null the resolved location list is recorded into
+// DwarfInfo::locLists (sec_offset lists outside the offset tables and
+// every DIE-referenced .debug_loc list are only reachable this way).
 void collectLocSlots(const CuContext& cu, const AttrVal& loc,
                      uint64_t fnBegin, uint64_t fnEnd, bool allowReg,
-                     std::vector<LocCand>& out) {
+                     std::vector<LocCand>& out,
+                     DwarfInfo* listsOut = nullptr) {
     // DWARF <= 3 encodes loclist offsets as data4/data8; DWARF4+ uses
     // sec_offset (a byte offset into .debug_loc for v<=4, into
     // .debug_loclists for v5). DWARF5 additionally offers
@@ -1771,13 +1875,18 @@ void collectLocSlots(const CuContext& cu, const AttrVal& loc,
                     // anchors the offset table used by loclistx).
                     pos = static_cast<size_t>(loc.u);
                 }
-                if (pos != npos)
+                if (pos != npos) {
                     ents = parseLocEntries(cu.loclists, pos, cu.addrSize,
                                            cu.debugAddr, cuBaseAddr);
+                    if (listsOut)
+                        recordLocList(*listsOut, pos, cu.version, ents);
+                }
             }
         } else if (isLocOffset && !cu.loc.empty()) {
             ents = parseLocEntries4(cu.loc, static_cast<size_t>(loc.u),
                                     cu.addrSize, cuBaseAddr);
+            if (listsOut)
+                recordLocList(*listsOut, loc.u, cu.version, ents);
         }
         // Register candidates: merge each register's covered ranges, then
         // accept only when the union covers ~the whole function.
@@ -2867,6 +2976,30 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                 cu.rnglistsBase = rb->second.u;
         }
 
+        // Expose the raw location/range lists on DwarfInfo: enumerate
+        // each CU's .debug_{loc,rng}lists contribution through its offset
+        // table so every list — not only DIE-referenced ones — is
+        // decoded. offset_pair entries are relative to the CU's base
+        // address (the CU DIE's DW_AT_low_pc, 0 when absent). .debug_loc
+        // has no contribution framing; its lists are recorded as DIEs
+        // reference them in collectLocSlots below.
+        {
+            uint64_t cuBaseAddr = 0;
+            const auto& cd0 = cu.dies.front();
+            const auto clo0 = cd0.attrs.find(kAttrLowPc);
+            if (clo0 != cd0.attrs.end() &&
+                clo0->second.kind == AttrKind::U64)
+                cuBaseAddr = clo0->second.u;
+            if (!loclistsSec.empty())
+                recordListsContribution(info, loclistsSec, cu.loclistsBase,
+                                        cu.offsetSize, true, addrSec,
+                                        cuBaseAddr);
+            if (!rnglistsSec.empty())
+                recordListsContribution(info, rnglistsSec, cu.rnglistsBase,
+                                        cu.offsetSize, false, addrSec,
+                                        cuBaseAddr);
+        }
+
         // Extract subprograms.
         for (const auto& d : cu.dies) {
             if (d.tag != kTagSubprogram) continue;
@@ -2896,7 +3029,7 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                 const auto rg = d.attrs.find(kAttrRanges);
                 if (rg != d.attrs.end()) {
                     const std::vector<RngEnt> rs =
-                        resolveRanges(cu, rg->second);
+                        resolveRanges(cu, rg->second, &info);
                     if (rs.size() == 1 && rs[0].end > rs[0].begin) {
                         fnLo = rs[0].begin;
                         rngEnd = rs[0].end;
@@ -2973,7 +3106,7 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                         std::vector<LocCand> pc;
                         collectLocSlots(cu, ploc->second, f.lowPc,
                                         f.hasHighPc ? f.highPc : ~0ull,
-                                        false, pc);
+                                        false, pc, &info);
                         for (const LocCand& c : pc) {
                             if (c.kind != 1) continue;
                             DwarfLocal lv;
@@ -3075,7 +3208,8 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                     }
                     std::vector<LocCand> cands;
                     collectLocSlots(cu, loc->second, f.lowPc, fnEnd,
-                                    wholeFunctionScope(cu, vd.offset), cands);
+                                    wholeFunctionScope(cu, vd.offset), cands,
+                                    &info);
                     for (const LocCand& c : cands) {
                         if (c.kind == 2 && !base.structName.empty())
                             continue;  // registers can't carry aggregates
@@ -3143,7 +3277,8 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
             }
             const auto rg = d.attrs.find(kAttrRanges);
             if (rg != d.attrs.end()) {
-                for (const RngEnt& e : resolveRanges(cu, rg->second)) {
+                for (const RngEnt& e :
+                     resolveRanges(cu, rg->second, &info)) {
                     // Keep only wholly in-range, non-empty, u32-sized spans;
                     // cap the count so a hostile rnglist cannot balloon the
                     // record (real inline sites have a handful of ranges).
@@ -3404,6 +3539,16 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
         for (auto& [addr, cands] : info.funcNames)
             std::sort(cands.begin(), cands.end());
     }
+    // Deterministic ordering for the exposed list tables (CUs append in
+    // .debug_info order; offsets within a contribution are ascending).
+    std::sort(info.locLists.begin(), info.locLists.end(),
+              [](const DwarfLocList& a, const DwarfLocList& b) {
+                  return a.offset < b.offset;
+              });
+    std::sort(info.rngLists.begin(), info.rngLists.end(),
+              [](const DwarfRangeList& a, const DwarfRangeList& b) {
+                  return a.offset < b.offset;
+              });
     return info;
 }
 
@@ -3470,6 +3615,18 @@ const std::string* DwarfInfo::cuNameForAddr(Addr addr) const {
     return it == cuNames.end() ? nullptr : &it->second;
 }
 
+const DwarfLocList* DwarfInfo::locListAt(uint64_t offset) const {
+    for (const DwarfLocList& l : locLists)
+        if (l.offset == offset) return &l;
+    return nullptr;
+}
+
+const DwarfRangeList* DwarfInfo::rngListAt(uint64_t offset) const {
+    for (const DwarfRangeList& l : rngLists)
+        if (l.offset == offset) return &l;
+    return nullptr;
+}
+
 std::vector<DwarfNameHit> DwarfInfo::lookupName(const std::string& name) const {
     const auto it = nameIndex.find(name);
     return it == nameIndex.end() ? std::vector<DwarfNameHit>{} : it->second;
@@ -3480,6 +3637,362 @@ std::vector<DwarfNameHit> DwarfInfo::lookupLinkageName(
     // The index stores linkage and index spellings as separate,
     // unmarked keys — a linkage-spelling query is the same exact match.
     return lookupName(name);
+}
+
+namespace {
+
+// Decodes one location-expression bytecode stream into a "; "-separated
+// DW_OP_* listing. `depth` bounds entry_value recursion (a crafted
+// self-referential nesting is impossible — operands are length-prefixed
+// byte spans — but the cap keeps the output bounded regardless).
+std::string locExprString(std::span<const uint8_t> expr, int addrSize,
+                          int offsetSize, int depth) {
+    std::string out;
+    if (expr.empty() || depth > 4) return out;
+    Reader r{expr};
+    auto emit = [&](const std::string& s) {
+        if (!out.empty()) out += "; ";
+        out += s;
+    };
+    auto hex = [](uint64_t v) {
+        char b[17];
+        std::snprintf(b, sizeof b, "0x%llx",
+                      static_cast<unsigned long long>(v));
+        return std::string(b);
+    };
+    auto emitOp = [&](const std::string& name, const std::string& arg = {}) {
+        emit(arg.empty() ? std::string(name)
+                         : std::string(name) + " " + arg);
+    };
+    while (r.ok && r.pos < r.d.size()) {
+        const uint8_t op = r.u8();
+        if (!r.ok) break;
+        // Register/literal families: fixed mnemonic + number, no operands.
+        if (op >= 0x30 && op <= 0x4f) {  // DW_OP_lit0-31
+            emit("DW_OP_lit" + std::to_string(op - 0x30));
+            continue;
+        }
+        if (op >= 0x50 && op <= 0x6f) {  // DW_OP_reg0-31
+            emit("DW_OP_reg" + std::to_string(op - 0x50));
+            continue;
+        }
+        if (op >= 0x70 && op <= 0x8f) {  // DW_OP_breg0-31 + sleb
+            const int64_t off = r.sleb();
+            if (r.ok)
+                emitOp("DW_OP_breg" + std::to_string(op - 0x70),
+                       std::to_string(off));
+            continue;
+        }
+        switch (op) {
+            // No-operand ops: emit the mnemonic and move on.
+            case 0x06: emit("DW_OP_deref"); continue;
+            case 0x12: emit("DW_OP_dup"); continue;
+            case 0x13: emit("DW_OP_drop"); continue;
+            case 0x14: emit("DW_OP_over"); continue;
+            case 0x16: emit("DW_OP_swap"); continue;
+            case 0x17: emit("DW_OP_rot"); continue;
+            case 0x18: emit("DW_OP_xderef"); continue;
+            case 0x19: emit("DW_OP_abs"); continue;
+            case 0x1a: emit("DW_OP_and"); continue;
+            case 0x1b: emit("DW_OP_div"); continue;
+            case 0x1c: emit("DW_OP_minus"); continue;
+            case 0x1d: emit("DW_OP_mod"); continue;
+            case 0x1e: emit("DW_OP_mul"); continue;
+            case 0x1f: emit("DW_OP_neg"); continue;
+            case 0x20: emit("DW_OP_not"); continue;
+            case 0x21: emit("DW_OP_or"); continue;
+            case 0x22: emit("DW_OP_plus"); continue;
+            case 0x24: emit("DW_OP_shl"); continue;
+            case 0x25: emit("DW_OP_shr"); continue;
+            case 0x26: emit("DW_OP_shra"); continue;
+            case 0x27: emit("DW_OP_xor"); continue;
+            case 0x2a: emit("DW_OP_eq"); continue;
+            case 0x2b: emit("DW_OP_ge"); continue;
+            case 0x2c: emit("DW_OP_gt"); continue;
+            case 0x2d: emit("DW_OP_le"); continue;
+            case 0x2e: emit("DW_OP_lt"); continue;
+            case 0x2f: emit("DW_OP_ne"); continue;
+            case 0x96: emit("DW_OP_nop"); continue;
+            case 0x97: emit("DW_OP_push_object_address"); continue;
+            case 0x9b: emit("DW_OP_form_tls_address"); continue;
+            case 0x9c: emit("DW_OP_call_frame_cfa"); continue;
+            case 0x9f: emit("DW_OP_stack_value"); continue;
+            case 0xe0: emit("DW_OP_GNU_push_tls_address"); continue;
+            case 0xf0: emit("DW_OP_GNU_uninit"); continue;
+            // Fixed-width / variable-width operands.
+            case 0x03: {  // DW_OP_addr
+                const uint64_t a = readRawAddr(r, addrSize);
+                if (r.ok) emitOp("DW_OP_addr", hex(a));
+                continue;
+            }
+            case 0x08: {  // DW_OP_const1u
+                const uint64_t v = r.u8();
+                if (r.ok) emitOp("DW_OP_const1u", std::to_string(v));
+                continue;
+            }
+            case 0x09: {  // DW_OP_const1s
+                const int v = static_cast<int8_t>(r.u8());
+                if (r.ok) emitOp("DW_OP_const1s", std::to_string(v));
+                continue;
+            }
+            case 0x0a: {  // DW_OP_const2u
+                const uint64_t v = r.u16();
+                if (r.ok) emitOp("DW_OP_const2u", std::to_string(v));
+                continue;
+            }
+            case 0x0b: {  // DW_OP_const2s
+                const int v = static_cast<int16_t>(r.u16());
+                if (r.ok) emitOp("DW_OP_const2s", std::to_string(v));
+                continue;
+            }
+            case 0x0c: {  // DW_OP_const4u
+                const uint64_t v = r.u32();
+                if (r.ok) emitOp("DW_OP_const4u", std::to_string(v));
+                continue;
+            }
+            case 0x0d: {  // DW_OP_const4s
+                const int64_t v = static_cast<int32_t>(r.u32());
+                if (r.ok) emitOp("DW_OP_const4s", std::to_string(v));
+                continue;
+            }
+            case 0x0e: {  // DW_OP_const8u
+                const uint64_t v = r.u64();
+                if (r.ok) emitOp("DW_OP_const8u", hex(v));
+                continue;
+            }
+            case 0x0f: {  // DW_OP_const8s
+                const int64_t v = static_cast<int64_t>(r.u64());
+                if (r.ok) emitOp("DW_OP_const8s", std::to_string(v));
+                continue;
+            }
+            case 0x10: {  // DW_OP_constu
+                const uint64_t v = r.uleb();
+                if (r.ok) emitOp("DW_OP_constu", std::to_string(v));
+                continue;
+            }
+            case 0x11: {  // DW_OP_consts
+                const int64_t v = r.sleb();
+                if (r.ok) emitOp("DW_OP_consts", std::to_string(v));
+                continue;
+            }
+            case 0x15: {  // DW_OP_pick
+                const uint64_t v = r.uleb();
+                if (r.ok) emitOp("DW_OP_pick", std::to_string(v));
+                continue;
+            }
+            case 0x23: {  // DW_OP_plus_uconst
+                const uint64_t v = r.uleb();
+                if (r.ok) emitOp("DW_OP_plus_uconst", std::to_string(v));
+                continue;
+            }
+            case 0x28: {  // DW_OP_skip (signed 2-byte PC offset)
+                const int v = static_cast<int16_t>(r.u16());
+                if (r.ok) emitOp("DW_OP_skip", std::to_string(v));
+                continue;
+            }
+            case 0x29: {  // DW_OP_bra
+                const int v = static_cast<int16_t>(r.u16());
+                if (r.ok) emitOp("DW_OP_bra", std::to_string(v));
+                continue;
+            }
+            case 0x90: {  // DW_OP_regx
+                const uint64_t v = r.uleb();
+                if (r.ok) emitOp("DW_OP_regx", std::to_string(v));
+                continue;
+            }
+            case 0x91: {  // DW_OP_fbreg
+                const int64_t v = r.sleb();
+                if (r.ok) emitOp("DW_OP_fbreg", std::to_string(v));
+                continue;
+            }
+            case 0x92: {  // DW_OP_bregx: uleb reg + sleb offset
+                const uint64_t reg = r.uleb();
+                const int64_t off = r.sleb();
+                if (r.ok)
+                    emitOp("DW_OP_bregx", std::to_string(reg) + ", " +
+                                             std::to_string(off));
+                continue;
+            }
+            case 0x93: {  // DW_OP_piece
+                const uint64_t v = r.uleb();
+                if (r.ok) emitOp("DW_OP_piece", std::to_string(v));
+                continue;
+            }
+            case 0x94: {  // DW_OP_deref_size
+                const uint64_t v = r.u8();
+                if (r.ok) emitOp("DW_OP_deref_size", std::to_string(v));
+                continue;
+            }
+            case 0x95: {  // DW_OP_xderef_size
+                const uint64_t v = r.u8();
+                if (r.ok) emitOp("DW_OP_xderef_size", std::to_string(v));
+                continue;
+            }
+            case 0x98: {  // DW_OP_call2
+                const uint64_t v = r.u16();
+                if (r.ok) emitOp("DW_OP_call2", hex(v));
+                continue;
+            }
+            case 0x99: {  // DW_OP_call4
+                const uint64_t v = r.u32();
+                if (r.ok) emitOp("DW_OP_call4", hex(v));
+                continue;
+            }
+            case 0x9a: {  // DW_OP_call_ref (offsetSize-byte reference)
+                const uint64_t v = readRawAddr(r, offsetSize);
+                if (r.ok) emitOp("DW_OP_call_ref", hex(v));
+                continue;
+            }
+            case 0x9d: {  // DW_OP_bit_piece: size + offset (both uleb)
+                const uint64_t sz = r.uleb();
+                const uint64_t off = r.uleb();
+                if (r.ok)
+                    emitOp("DW_OP_bit_piece", std::to_string(sz) + ", " +
+                                               std::to_string(off));
+                continue;
+            }
+            case 0x9e: {  // DW_OP_implicit_value: uleb len + bytes
+                const uint64_t n = r.uleb();
+                if (r.ok && n <= r.d.size() - r.pos) {
+                    const auto bytes = r.take(static_cast<size_t>(n));
+                    std::string hx;
+                    for (const uint8_t by : bytes) {
+                        char hb[3];
+                        std::snprintf(hb, sizeof hb, "%02x", by);
+                        hx += hb;
+                    }
+                    emitOp("DW_OP_implicit_value", hx);
+                } else {
+                    r.ok = false;
+                }
+                continue;
+            }
+            case 0xa0:  // DW_OP_implicit_pointer: offsetSize-byte reference
+            case 0xf2: {  // DW_OP_GNU_implicit_pointer: ref + sleb offset
+                const uint64_t ref = readRawAddr(r, offsetSize);
+                if (op == 0xa0) {
+                    if (r.ok) emitOp("DW_OP_implicit_pointer", hex(ref));
+                } else {
+                    const int64_t off = r.sleb();
+                    if (r.ok)
+                        emitOp("DW_OP_GNU_implicit_pointer",
+                               hex(ref) + ", " + std::to_string(off));
+                }
+                continue;
+            }
+            case 0xa1: {  // DW_OP_addrx
+                const uint64_t v = r.uleb();
+                if (r.ok) emitOp("DW_OP_addrx", std::to_string(v));
+                continue;
+            }
+            case 0xa2: {  // DW_OP_constx
+                const uint64_t v = r.uleb();
+                if (r.ok) emitOp("DW_OP_constx", std::to_string(v));
+                continue;
+            }
+            case 0xa3:  // DW_OP_entry_value (DWARF5)
+            case 0xf3: {  // DW_OP_GNU_entry_value
+                const uint64_t n = r.uleb();
+                if (r.ok && n <= r.d.size() - r.pos) {
+                    const auto sub = r.take(static_cast<size_t>(n));
+                    const std::string inner =
+                        locExprString(sub, addrSize, offsetSize, depth + 1);
+                    emit(std::string(op == 0xa3 ? "DW_OP_entry_value"
+                                                 : "DW_OP_GNU_entry_value") +
+                         "(" + inner + ")");
+                } else {
+                    r.ok = false;
+                }
+                continue;
+            }
+            case 0xa4:  // DW_OP_const_type: offsetSize-byte DIE reference
+            case 0xa5:  // DW_OP_regval_type
+            case 0xa6:  // DW_OP_deref_type
+            case 0xf4:  // DW_OP_GNU_const_type
+            case 0xf5:  // DW_OP_GNU_regval_type
+            case 0xf6: {  // DW_OP_GNU_deref_type
+                const uint64_t ref = readRawAddr(r, offsetSize);
+                if (r.ok) {
+                    const char* nm =
+                        op == 0xa4 || op == 0xf4 ? "const_type"
+                        : op == 0xa5 || op == 0xf5 ? "regval_type"
+                                                   : "deref_type";
+                    emitOp((op >= 0xf0 ? "DW_OP_GNU_" : "DW_OP_") +
+                               std::string(nm),
+                           hex(ref));
+                }
+                continue;
+            }
+            case 0xa7: {  // DW_OP_xderef_type: DIE ref + uleb offset
+                const uint64_t ref = readRawAddr(r, offsetSize);
+                const uint64_t off = r.uleb();
+                if (r.ok)
+                    emitOp("DW_OP_xderef_type",
+                           hex(ref) + ", " + std::to_string(off));
+                continue;
+            }
+            case 0xa8:  // DW_OP_convert
+            case 0xf7: {  // DW_OP_GNU_convert
+                const uint64_t v = r.uleb();
+                if (r.ok)
+                    emitOp(op == 0xa8 ? "DW_OP_convert"
+                                      : "DW_OP_GNU_convert",
+                           std::to_string(v));
+                continue;
+            }
+            case 0xa9:  // DW_OP_reinterpret
+            case 0xf8: {  // DW_OP_GNU_reinterpret
+                const uint64_t v = r.uleb();
+                if (r.ok)
+                    emitOp(op == 0xa9 ? "DW_OP_reinterpret"
+                                      : "DW_OP_GNU_reinterpret",
+                           std::to_string(v));
+                continue;
+            }
+            case 0xf1: {  // DW_OP_GNU_encoded_addr: uleb fmt + address
+                // The address width follows the encoding's format bits;
+                // addrSize is the best available approximation.
+                const uint64_t fmtv = r.uleb();
+                const uint64_t a = readRawAddr(r, addrSize);
+                if (r.ok)
+                    emitOp("DW_OP_GNU_encoded_addr",
+                           std::to_string(fmtv) + ", " + hex(a));
+                continue;
+            }
+            case 0xfa: {  // DW_OP_GNU_parameter_ref
+                const uint64_t v = r.uleb();
+                if (r.ok)
+                    emitOp("DW_OP_GNU_parameter_ref", std::to_string(v));
+                continue;
+            }
+            case 0xfb: {  // DW_OP_GNU_addr_index
+                const uint64_t v = r.uleb();
+                if (r.ok) emitOp("DW_OP_GNU_addr_index", std::to_string(v));
+                continue;
+            }
+            case 0xfc: {  // DW_OP_GNU_const_index (sleb)
+                const int64_t v = r.sleb();
+                if (r.ok) emitOp("DW_OP_GNU_const_index", std::to_string(v));
+                continue;
+            }
+            default: {
+                // Unknown opcode: operand width is unknowable, so the
+                // listing ends here.
+                char nb[16];
+                std::snprintf(nb, sizeof nb, "DW_OP_0x%02x", op);
+                emit(nb);
+                return out;
+            }
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+std::string formatLocExpr(std::span<const uint8_t> expr, int addrSize,
+                          int offsetSize) {
+    return locExprString(expr, addrSize, offsetSize, 0);
 }
 
 DwarfInfo parseDwarf(const ElfFile& elf) {

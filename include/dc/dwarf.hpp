@@ -227,6 +227,44 @@ struct DwarfArange {
     uint64_t cuOffset = 0;
 };
 
+// One location-list entry: a [begin,end) PC range plus the raw location
+// expression bytes. `end == ~0` marks a default-location entry
+// (DW_LLE_default_location in .debug_loclists; .debug_loc has no
+// equivalent form). begin/end are absolute addresses — base-address
+// selection entries have already been applied.
+struct DwarfLocEntry {
+    uint64_t begin = 0;
+    uint64_t end = 0;
+    std::vector<uint8_t> expr;
+};
+
+// One decoded location list: the LLE stream at `offset` inside
+// .debug_loclists (DWARF5) or .debug_loc (DWARF<=4). `offset` is the
+// section offset of the first entry byte — the same value a
+// DW_FORM_sec_offset DW_AT_location carries; `version` is the DWARF
+// version of the compile unit that referenced the list (2-4 for
+// .debug_loc, 5 for .debug_loclists). Expression bytes stay raw —
+// render them with formatLocExpr.
+struct DwarfLocList {
+    uint64_t offset = 0;
+    uint64_t version = 0;
+    std::vector<DwarfLocEntry> entries;
+};
+
+// One range-list entry: a [begin,end) PC range. Range lists never carry
+// location expressions, so there is no default-location form.
+struct DwarfRangeEntry {
+    uint64_t begin = 0;
+    uint64_t end = 0;
+};
+
+// One decoded range list at `offset` inside .debug_rnglists — the same
+// section-offset convention as DwarfLocList.
+struct DwarfRangeList {
+    uint64_t offset = 0;
+    std::vector<DwarfRangeEntry> entries;
+};
+
 struct DwarfInfo {
     // Function signatures keyed by low_pc (== the function's entry address
     // for out-of-line definitions).
@@ -287,6 +325,19 @@ struct DwarfInfo {
     // .debug_names section was supplied, it failed to parse, or no
     // index entry resolved to a harvested subprogram DIE.
     std::unordered_map<Addr, std::vector<std::string>> funcNames;
+    // Decoded location lists and range lists reachable from the parsed
+    // CUs, sorted by section offset. .debug_loclists/.debug_rnglists
+    // contributions are enumerated through each CU's offset table
+    // (DW_AT_loclists_base / DW_AT_rnglists_base, or the
+    // lone-leading-contribution fallback); sec_offset-referenced lists
+    // outside the tables and every DIE-referenced .debug_loc list are
+    // added during the DIE walk. Entries carry resolved absolute
+    // begin/end addresses and raw expression bytes (see
+    // formatLocExpr). There is currently no emit-side consumer of these
+    // tables — they back future variable-location recovery and
+    // diagnostics.
+    std::vector<DwarfLocList> locLists;
+    std::vector<DwarfRangeList> rngLists;
     bool ok = false;  // at least one compile unit parsed
 
     // Last .debug_line row at or before `addr` (rows are address-sorted);
@@ -303,6 +354,12 @@ struct DwarfInfo {
     // cuOffset through cuNames. nullptr when the address is outside every
     // arange, the CU offset is unknown, or the CU DIE has no DW_AT_name.
     const std::string* cuNameForAddr(Addr addr) const;
+
+    // The decoded location/range list starting at section offset `offset`
+    // (.debug_loclists/.debug_loc and .debug_rnglists respectively), or
+    // nullptr when no parsed list starts there.
+    const DwarfLocList* locListAt(uint64_t offset) const;
+    const DwarfRangeList* rngListAt(uint64_t offset) const;
 
     // .debug_names lookups: exact string match against `nameIndex`.
     // Returns every candidate DIE the name refers to (declaration and
@@ -351,5 +408,20 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                              std::span<const uint8_t> rnglistsSec = {},
                              std::span<const uint8_t> namesSec = {},
                              std::span<const uint8_t> arangesSec = {});
+
+// Renders a DWARF location-expression bytecode stream (a DwarfLocEntry's
+// `expr`, or a DW_FORM_exprloc payload) as a readable "; "-separated
+// listing of DW_OP_* mnemonics with their operands, e.g.
+// "DW_OP_fbreg -28; DW_OP_stack_value". Decodes the common location ops:
+// lit*/reg*/breg*/regx/fbreg/bregx/cfa/lit/const*/piece/bit_piece/
+// stack_value/implicit_value/entry_value (DWARF5 0xa3 and GNU 0xf3) plus
+// the GNU const_type/regval_type/deref_type/convert/reinterpret family;
+// arithmetic, control-flow, and call ops are also named but their
+// operands are consumed only well enough to keep the listing aligned.
+// Unknown or truncated opcodes emit "DW_OP_0xNN" and end the listing.
+// `addrSize`/`offsetSize` should match the producing CU's header fields
+// (DW_OP_addr/call_ref operand widths); the defaults assume dwarf64.
+std::string formatLocExpr(std::span<const uint8_t> expr,
+                          int addrSize = 8, int offsetSize = 8);
 
 }  // namespace dc

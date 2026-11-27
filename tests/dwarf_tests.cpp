@@ -2898,6 +2898,216 @@ void testArangesMalformed() {
     }
 }
 
+// ---- exposed location/range lists + expression disassembly --------------
+
+// formatLocExpr: common ops decode to readable listings; entry_value
+// recurses; unknown opcodes and truncation degrade gracefully.
+void testLocExprFormat() {
+    using namespace dc;
+    auto F = [](std::initializer_list<uint8_t> bytes) {
+        return formatLocExpr(std::vector<uint8_t>(bytes), 4, 4);
+    };
+    CHECK(F({}) == "");
+    CHECK(F({0x91, 0x64}) == "DW_OP_fbreg -28");
+    CHECK(F({0x91, 0x64, 0x9f}) == "DW_OP_fbreg -28; DW_OP_stack_value");
+    CHECK(F({0x53}) == "DW_OP_reg3");
+    CHECK(F({0x35}) == "DW_OP_lit5");
+    CHECK(F({0x90, 0x05}) == "DW_OP_regx 5");
+    CHECK(F({0x70, 0x70}) == "DW_OP_breg0 -16");
+    CHECK(F({0x92, 0x05, 0x64}) == "DW_OP_bregx 5, -28");
+    CHECK(F({0x9c}) == "DW_OP_call_frame_cfa");
+    CHECK(F({0x9f}) == "DW_OP_stack_value");
+    CHECK(F({0x93, 0x04}) == "DW_OP_piece 4");
+    CHECK(F({0x08, 0x2a}) == "DW_OP_const1u 42");
+    CHECK(F({0x9e, 0x02, 0xde, 0xad}) == "DW_OP_implicit_value dead");
+    // DW_OP_addr with addrSize=4.
+    CHECK(formatLocExpr(std::vector<uint8_t>{0x03, 0x00, 0x20, 0x00, 0x00},
+                        4, 4) == "DW_OP_addr 0x2000");
+    // DWARF5 entry_value and the GNU spelling recurse into the sub-expr.
+    CHECK(F({0xa3, 0x03, 0x53, 0x93, 0x04}) ==
+          "DW_OP_entry_value(DW_OP_reg3; DW_OP_piece 4)");
+    CHECK(F({0xf3, 0x03, 0x53, 0x93, 0x04}) ==
+          "DW_OP_GNU_entry_value(DW_OP_reg3; DW_OP_piece 4)");
+    // Unknown opcode ends the listing; truncated operand yields nothing.
+    CHECK(F({0xff}) == "DW_OP_0xff");
+    CHECK(F({0x91}) == "");
+    CHECK(F({0x53, 0x91}) == "DW_OP_reg3");
+}
+
+// DwarfInfo::locLists exposes the decoded .debug_loclists contribution:
+// the offset-table list at section offset 16 with all seven LLE entries,
+// deduplicated against the DIE-referenced copy.
+void testLocListsExposed() {
+    using namespace dc;
+    const Strs ss;
+    const auto loclists = makeLoclists();
+    const auto addr = makeAddrBare();
+    const auto abbrev = makeLoclistxAbbrev(true);
+    const auto info = makeLoclistxInfo(true, 0, ss);
+    const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                            {}, loclists, addr, {});
+    CHECK(di.ok);
+    CHECK(di.locLists.size() == 1);
+    CHECK(di.rngLists.empty());
+    const DwarfLocList* l = di.locListAt(16);
+    CHECK(l != nullptr);
+    CHECK(di.locListAt(0) == nullptr);
+    if (!l) return;
+    CHECK(l->version == 5);
+    CHECK(l->entries.size() == 7);
+    if (l->entries.size() != 7) return;
+    // offset_pair entries resolve against the CU base (0x1000) + the
+    // LLE_base_address(0x1000) selection: [0x2000,0x2004) etc.
+    CHECK(l->entries[0].begin == 0x2000 && l->entries[0].end == 0x2004);
+    CHECK(formatLocExpr(l->entries[0].expr, 4, 4) == "DW_OP_fbreg -16");
+    CHECK(l->entries[2].begin == 0x2010 && l->entries[2].end == 0x2018);
+    CHECK(formatLocExpr(l->entries[2].expr, 4, 4) == "DW_OP_fbreg -24");
+    // start_length: absolute begin + uleb length.
+    CHECK(l->entries[5].begin == 0x2008 && l->entries[5].end == 0x200c);
+    // default_location: whole-scope sentinel end.
+    CHECK(l->entries[6].end == ~uint64_t{0});
+    CHECK(formatLocExpr(l->entries[6].expr, 4, 4) == "DW_OP_fbreg -40");
+}
+
+// DwarfInfo::rngLists exposes every list in the CU's .debug_rnglists
+// contribution — including lists no DIE references — through the
+// offset table, plus sec_offset-referenced strays.
+void testRngListsExposed() {
+    using namespace dc;
+    const Strs ss;
+    const auto rnglists = makeRnglists();
+    const auto abbrev = makeRangesAbbrev(true, 0x23);
+    const auto info = makeRangesInfo(ss, true, 0x23, 0);
+    const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                            {}, {}, {}, {}, {},
+                                            rnglists);
+    CHECK(di.ok);
+    CHECK(di.rngLists.size() == 2);
+    CHECK(di.locLists.empty());
+    const DwarfRangeList* l0 = di.rngListAt(20);
+    const DwarfRangeList* l1 = di.rngListAt(30);
+    CHECK(l0 != nullptr);
+    CHECK(l1 != nullptr);
+    CHECK(di.rngListAt(0) == nullptr);
+    if (l0 && l1) {
+        CHECK(l0->entries.size() == 1);
+        CHECK(l0->entries[0].begin == 0x2000 &&
+              l0->entries[0].end == 0x2010);
+        CHECK(l1->entries.size() == 1);
+        CHECK(l1->entries[0].begin == 0x2010 &&
+              l1->entries[0].end == 0x2020);
+    }
+    // A disjoint multi-range list is still exposed even though no
+    // DwarfFunc window can represent it.
+    const auto multi = makeRnglistsMulti();
+    const DwarfInfo di2 = parseDwarfSections(info, abbrev, ss.b, {},
+                                             {}, {}, {}, {}, {}, multi);
+    CHECK(di2.ok);
+    CHECK(di2.funcs.empty());
+    CHECK(di2.rngLists.size() == 1);
+    const DwarfRangeList* ml = di2.rngListAt(16);
+    CHECK(ml != nullptr);
+    if (ml) {
+        CHECK(ml->entries.size() == 2);
+        CHECK(ml->entries[0].begin == 0x2000 &&
+              ml->entries[0].end == 0x2010);
+        CHECK(ml->entries[1].begin == 0x2018 &&
+              ml->entries[1].end == 0x2020);
+    }
+}
+
+// DWARF<=4 .debug_loc has no contribution framing: lists are recorded as
+// DIEs reference them, tagged with the CU's DWARF version.
+void testLocSectionExposed() {
+    using namespace dc;
+    const Strs ss;
+    const auto abbrev = makeAbbrev(0x17);
+    const auto info = makeInfo(4, 4, 0x17, ss, 0);
+    const auto loc = makeLoc(4);
+    const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                            {}, {}, {}, loc);
+    CHECK(di.ok);
+    CHECK(di.locLists.size() == 1);
+    const DwarfLocList* l = di.locListAt(0);
+    CHECK(l != nullptr);
+    if (!l) return;
+    CHECK(l->version == 4);
+    CHECK(l->entries.size() == 1);
+    if (l->entries.empty()) return;
+    CHECK(l->entries[0].begin == 0x2000 && l->entries[0].end == 0x2020);
+    CHECK(formatLocExpr(l->entries[0].expr, 4, 4) == "DW_OP_fbreg -24");
+}
+
+// Malformed list sections degrade to "no lists", never a crash or a
+// failed parse: bad contribution headers, out-of-range table entries,
+// truncated .debug_loc streams.
+void testListsMalformed() {
+    using namespace dc;
+    const Strs ss;
+    const auto loclists = makeLoclists();
+    const auto addr = makeAddrBare();
+    const auto abbrev = makeLoclistxAbbrev(true);
+    const auto info = makeLoclistxInfo(true, 0, ss);
+
+    // Truncated contribution header (<16 bytes): no framing at all.
+    {
+        const auto trunc = std::vector<uint8_t>(loclists.begin(),
+                                                loclists.begin() + 8);
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                {}, trunc, addr, {});
+        CHECK(di.ok);
+        CHECK(di.locLists.empty());
+    }
+    // offset_entry_count = 0: the offset table is empty, so neither the
+    // contribution enumeration nor loclistx resolution finds a list.
+    // (A corrupt version field is NOT rejected here: listIndexPos treats
+    // an unreadable header count as unbounded and still resolves — the
+    // same leniency the DIE walk always had.)
+    {
+        auto bad = loclists;
+        bad[8] = 0; bad[9] = 0; bad[10] = 0; bad[11] = 0;
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                {}, bad, addr, {});
+        CHECK(di.ok);
+        CHECK(di.locLists.empty());
+    }
+    // Offset table entry pointing past the contribution: skipped.
+    {
+        auto bad = loclists;
+        // offset[0] sits at byte 12; point it far beyond the section.
+        bad[12] = 0xff; bad[13] = 0xff; bad[14] = 0xff; bad[15] = 0x7f;
+        const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                                {}, bad, addr, {});
+        CHECK(di.ok);
+        CHECK(di.locLists.empty());
+    }
+    // Truncated .debug_loc mid-entry: the list decodes to zero entries.
+    {
+        const auto abbrev4 = makeAbbrev(0x17);
+        const auto info4 = makeInfo(4, 4, 0x17, ss, 0);
+        const auto loc = makeLoc(4);
+        const auto trunc = std::vector<uint8_t>(loc.begin(), loc.begin() + 6);
+        const DwarfInfo di = parseDwarfSections(info4, abbrev4, ss.b, {},
+                                                {}, {}, {}, trunc);
+        CHECK(di.ok);
+        const DwarfLocList* l = di.locListAt(0);
+        CHECK(l == nullptr || l->entries.empty());
+    }
+    // Truncated .debug_rnglists: no range lists survive.
+    {
+        const auto rnglists = makeRnglists();
+        const auto trunc = std::vector<uint8_t>(rnglists.begin(),
+                                                rnglists.begin() + 10);
+        const auto abbrevR = makeRangesAbbrev(true, 0x23);
+        const auto infoR = makeRangesInfo(ss, true, 0x23, 0);
+        const DwarfInfo di = parseDwarfSections(infoR, abbrevR, ss.b, {},
+                                                {}, {}, {}, {}, {},
+                                                trunc);
+        CHECK(di.ok);
+        CHECK(di.rngLists.empty());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2923,6 +3133,11 @@ int main() {
     testDebugNamesMalformed();
     testAranges();
     testArangesMalformed();
+    testLocExprFormat();
+    testLocListsExposed();
+    testRngListsExposed();
+    testLocSectionExposed();
+    testListsMalformed();
     if (failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;
