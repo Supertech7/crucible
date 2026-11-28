@@ -7,6 +7,7 @@
 // GdbTransport later without touching this file.
 //
 // Targets: any GdbEmu adapter — Rv32GdbEmu (dc::Emulator, RV32IMC),
+// Rv64GdbEmu (dc::Rv64Emu, RV64IMAC+Zb*/Zicond subset),
 // Arm64GdbEmu (dc::Arm64Emu), X64GdbEmu (dc::X64Emu). The register
 // file layout, g/G/p/P widths, and qXfer:features target description
 // are all driven by the adapter's regDesc() table, so each arch serves
@@ -90,6 +91,9 @@
 // Register-file layouts are per-arch (adapter regDesc() tables):
 //   RV32     33 x 32-bit words — x0..x31 then pc (ILP32; f-regs/CSRs
 //            stay out-of-band via qRcmd monitor commands — see below).
+//   RV64     33 x 64-bit regs — the GDB RISC-V ABI names (zero ra sp
+//            gp tp t0..t2 fp s1 a0..a7 s2..s11 t3..t6) then pc
+//            (LP64; f-regs/CSRs are not modeled).
 //   AArch64  34 regs — x0..x30, sp, pc (64-bit) then pstate (32-bit,
 //            NZCV only; see Arm64GdbEmu).
 //   x86-64   the standard gdb i386.core+i386.sse+i387 layout — 16 GPRs,
@@ -134,10 +138,11 @@
 //     step-over-breakpoint behavior). Uniform across all three archs.
 //   * Watchpoints (Z2/Z3/Z4) are RV32-only (the image emus have no
 //     memory-access hooks); reverse debugging (bs/bc,
-//     ReverseStep+/ReverseContinue+) works on all three engines —
-//     Arm64Emu/X64Emu keep a per-step delta undo trace (see
-//     arm64_interp.hpp/x64_interp.hpp). Reverse watch-hit synthesis
-//     stays RV32-only since the 64-bit targets have no watchpoints.
+//     ReverseStep+/ReverseContinue+) works on the RV32, AArch64 and
+//     x86-64 engines — Arm64Emu/X64Emu keep a per-step delta undo
+//     trace (see arm64_interp.hpp/x64_interp.hpp). RV64 has neither
+//     watchpoints nor a trace ring yet. Reverse watch-hit synthesis
+//     stays RV32-only since the other targets have no watchpoints.
 //   * stepOver (dc::Emulator::stepOver) is available via
 //     setStepOverMode() on the RV32 target for hosts that want
 //     call-step-over semantics; on the 64-bit targets stepOver()
@@ -227,11 +232,12 @@ struct GdbPipe {
 // same packet engine drives any supported execution engine. Concrete
 // adapters:
 //   Rv32GdbEmu    — wraps dc::Emulator (RV32IMC; lives in gdbrsp.cpp)
+//   Rv64GdbEmu    — wraps dc::Rv64Emu (include/dc/riscv64_interp.hpp)
 //   Arm64GdbEmu   — wraps dc::Arm64Emu (include/dc/arm64_interp.hpp)
 //   X64GdbEmu     — wraps dc::X64Emu   (include/dc/x64_interp.hpp)
 // The 64-bit adapters live in the dc_gdbemu library (src/gdbemu_adapters.cpp)
-// because dc itself cannot link dc_arm_emu/dc_x64_emu (they depend on dc
-// through dc_arch — a static-lib cycle).
+// because dc itself cannot link dc_arm_emu/dc_x64_emu/dc_rv64_emu (they
+// depend on dc through dc_arch — a static-lib cycle).
 //
 // Register model: each adapter publishes a flat, ordered register table
 // (regDesc()) that IS the g/G/p/P wire layout and the qXfer:features:read
@@ -240,7 +246,7 @@ struct GdbPipe {
 // still listed (so GDB's fixed layout stays intact) but report zero and
 // accept-and-discard writes (regWrite returns true).
 
-enum class GdbEmuArch : uint8_t { RV32 = 0, AARCH64 = 1, X64 = 2 };
+enum class GdbEmuArch : uint8_t { RV32 = 0, AARCH64 = 1, X64 = 2, RV64 = 3 };
 
 // One wire register. `feature` names the qXfer:features group the reg
 // belongs to (consecutive regs sharing a feature name form one <feature>
@@ -458,11 +464,13 @@ private:
 };
 
 // 64-bit adapters — declared here, defined in src/gdbemu_adapters.cpp
-// (lib dc_gdbemu) because they wrap dc::Arm64Emu/dc::X64Emu, which live
-// in dc_arm_emu/dc_x64_emu — libraries dc itself cannot link (they
-// reach back into dc through dc_arch/dc_x86, a static-lib cycle).
+// (lib dc_gdbemu) because they wrap dc::Arm64Emu/dc::X64Emu/dc::Rv64Emu,
+// which live in dc_arm_emu/dc_x64_emu/dc_rv64_emu — libraries dc itself
+// cannot link (they reach back into dc through dc_arch/dc_x86, a
+// static-lib cycle).
 class Arm64Emu;
 class X64Emu;
+class Rv64Emu;
 
 // AArch64 adapter over dc::Arm64Emu. Wire layout: the 34-register
 // org.gnu.gdb.aarch64 set — x0..x30, sp, pc (64-bit) then pstate
@@ -499,6 +507,38 @@ public:
     bool rewind(uint64_t nSteps) override;
 private:
     Arm64Emu& emu_;
+    int lastRc_ = 0;  // rc of the most recent step() (fault classify)
+};
+
+// RV64 adapter over dc::Rv64Emu. Wire layout: the 33-register GDB
+// RISC-V LP64 set — zero ra sp gp tp t0 t1 t2 fp s1 a0..a7 s2..s11
+// t3..t6 pc, all 64-bit (feature org.gnu.gdb.riscv.cpu; the engine
+// models no FPU/CSR state). Register indices match the architectural
+// x numbers, so idx i < 32 is xN and idx 32 is pc. Watchpoints and
+// reverse debugging are unsupported (the engine has no access hooks
+// or trace ring).
+class Rv64GdbEmu final : public GdbEmu {
+public:
+    explicit Rv64GdbEmu(Rv64Emu& emu) : emu_(emu) {}
+    GdbEmuArch arch() const override { return GdbEmuArch::RV64; }
+    const char* gdbArchName() const override { return "riscv:rv64"; }
+    const std::vector<GdbRegDesc>& regDesc() const override;
+    bool regRead(int idx, uint8_t* out, size_t nbytes) const override;
+    bool regWrite(int idx, const uint8_t* in, size_t nbytes) override;
+    Addr pc() const override;
+    void setPc(Addr pc) override;
+    uint64_t steps() const override;
+    void reset(Addr entry, const std::vector<uint64_t>& args) override;
+    bool readMem(Addr addr, uint32_t size, uint64_t& out) const override;
+    bool writeMem(Addr addr, uint32_t size, uint64_t val) override;
+    size_t regionCount() const override;
+    Addr regionBase(size_t i) const override;
+    uint64_t regionSize(size_t i) const override;
+    bool regionWritable(size_t i) const override;
+    int step() override;
+    uint8_t faultSignal() const override;
+private:
+    Rv64Emu& emu_;
     int lastRc_ = 0;  // rc of the most recent step() (fault classify)
 };
 

@@ -5,8 +5,7 @@ Writes tiny flat raw blobs (hand-encoded instructions — no cross
 assembler needed) and drives them through the Arm64Emu/X64Emu engines
 via `riscv-decomp --image --raw ADDR --arch NAME --emulate TARGET ARGS`.
 Also covers the RV32-via-ElfFile leg (--image --raw without --arch),
-the per-arch engine-missing rejection, and the halt/fault/syscall
-error paths.
+the RV64 engine leg, and the halt/fault/syscall error paths.
 """
 
 import argparse
@@ -123,6 +122,32 @@ def main() -> int:
                   f"{arch} unmapped fetch not faulted: "
                   f"rc={d.returncode} err={d.stderr.decode()!r}")
 
+        # RV64 blob @0x1000: add a0, a1, a2 ; ret
+        #   add (OP, funct7=0, f3=0, rd=10, rs1=11, rs2=12) = 0x00C58533
+        #   ret = jalr x0, 0(ra) = 0x00008067
+        rv64 = os.path.join(td, "rv64.bin")
+        w32(rv64, [0x00C58533, 0x00008067])
+
+        # RV64 ecall blob: 0x00000073 -> engine stop class -3.
+        rv64ec = os.path.join(td, "rv64ec.bin")
+        w32(rv64ec, [0x00000073])
+
+        # 6b. RV64 legs: happy path (a0 = a1 + a2 = 40 + 2 = 42) and
+        #     ecall -> system/exception stop.
+        d = run(args.decomp, "--image", "--raw", "0x1000",
+                "--arch", "rv64", "--emulate", "0x1000", "1", "40", "2",
+                rv64)
+        check(d.returncode == 0
+              and b"a0 = 0x000000000000002a" in d.stdout,
+              f"rv64 emulate failed: rc={d.returncode} "
+              f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
+        d = run(args.decomp, "--image", "--raw", "0x1000",
+                "--arch", "rv64", "--emulate", "0x1000", rv64ec)
+        check(d.returncode != 0 and b"system/exception" in d.stderr
+              and b"pc=0x1000" in d.stderr,
+              f"rv64 ecall not reported cleanly: rc={d.returncode} "
+              f"err={d.stderr.decode()!r}")
+
         # 7. RV32 leg: --image --raw defaults to arch rv32 and reuses
         #    the ELF32 Emulator (raw.bin .text at 0x1000; sum_to(10)=55).
         d = run(args.decomp, "--image", "--raw", "0x1000",
@@ -131,23 +156,15 @@ def main() -> int:
               f"rv32 --image --raw emulate failed: rc={d.returncode} "
               f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
 
-        # 8. Arch with no engine (--arch rv64 raw blob) -> clean error.
-        rv64 = os.path.join(td, "rv64.bin")
-        wbytes(rv64, b"\x93\x00\x00\x00")  # contents irrelevant
-        d = run(args.decomp, "--image", "--raw", "0x1000",
-                "--arch", "rv64", "--emulate", "0x1000", rv64)
-        check(d.returncode != 0 and b"no execution engine" in d.stderr,
-              f"rv64 emulate not rejected: rc={d.returncode} "
-              f"err={d.stderr.decode()!r}")
-
-        # 9. Bogus --arch name -> usage error.
+        # 8. Bogus --arch name -> usage error.
         d = run(args.decomp, "--image", "--raw", "0x1000",
                 "--arch", "mips", "--emulate", "0x1000", rv64)
         check(d.returncode == 2 and b"--arch" in d.stderr,
               f"bad --arch accepted: rc={d.returncode} "
               f"err={d.stderr.decode()!r}")
 
-    print("emulate_image: aarch64/x64/rv32 emulate + stop-class checks OK")
+    print("emulate_image: aarch64/x64/rv64/rv32 emulate + stop-class "
+          "checks OK")
     return 0
 
 

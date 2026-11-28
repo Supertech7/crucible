@@ -13,10 +13,14 @@ GdbEmu adapters (src/gdbemu_adapters.cpp) supply the register layouts:
             rsp r8..r15, rip, eflags, cs..gs, st0..7 + fctrl block,
             xmm0..15, mxcsr (532-byte g blob -> 1064 hex chars;
             rip = reg 16 -> "p10", eflags = reg 17 -> "p11").
+  RV64    — org.gnu.gdb.riscv.cpu LP64 set, 33 regs: zero ra sp gp tp
+            t0 t1 t2 s0 s1 a0..a7 s2..s11 t3..t6 pc, all 64-bit
+            (264-byte g blob -> 528 hex chars; pc = reg 32 -> "p20",
+            a0 = reg 10 -> "pA").
 
-Both fixtures enter at `caller` (a tail `b add` / `jmp add`), so the
-breakpoint leg decodes the entry instruction's branch target and sets
-Z0 there — the first pc reached after the resume-pc step-over.
+All fixtures enter at `caller` (a tail `b add` / `jmp add` / `jal x0`),
+so the breakpoint leg decodes the entry instruction's branch target and
+sets Z0 there — the first pc reached after the resume-pc step-over.
 """
 
 import argparse
@@ -90,6 +94,22 @@ def x64_branch_target(entry: int, insn_hex: str) -> int:
     return entry + 5 + rel
 
 
+def rv64_branch_target(entry: int, insn_hex: str) -> int:
+    """Decode an RV64 `jal` (opcode 0x6f) target; else entry+4."""
+    raw = bytes.fromhex(insn_hex)
+    if len(raw) < 4:
+        return entry + 4
+    w = int.from_bytes(raw[:4], "little")
+    if (w & 0x7F) != 0x6F:
+        return entry + 4
+    # JAL imm[20|10:1|11|19:12] = inst[31|30:21|20|19:12], <<1.
+    imm = (((w >> 31) & 1) << 20) | (((w >> 12) & 0xFF) << 12) | \
+          (((w >> 20) & 1) << 11) | (((w >> 21) & 0x3FF) << 1)
+    if imm & (1 << 20):
+        imm -= 1 << 21
+    return entry + imm
+
+
 ARCHES = {
     "aarch64": {
         # x0 (idx 0), pstate (idx 33); pc = idx 32 -> "p20".
@@ -119,6 +139,22 @@ ARCHES = {
         "regs": [
             ("p0", "P0", 8, 0x1122334455667788),   # rax
             ("p11", "P11", 4, 0x00000041),         # eflags CF|ZF
+        ],
+    },
+    "rv64": {
+        # a0 (idx 10 -> "pA"), s0/fp (idx 8 -> "p8"); pc = idx 32 -> "p20".
+        "blob_hex": 528,
+        "pc_pkt": "p20",
+        "pc_write_pkt": "P20",
+        "mem_len": 4,
+        "branch": rv64_branch_target,
+        # `add a0, a1, a2` @ target is a single 4-byte insn; the bp
+        # lands on `ret`.
+        "lead_len": 4,
+        "marker": "riscv",
+        "regs": [
+            ("pA", "PA", 8, 0x1122334455667788),   # a0
+            ("p8", "P8", 8, 0x8877665544332211),   # s0/fp
         ],
     },
 }
@@ -214,7 +250,8 @@ def run_leg(decomp: str, elf: str, name: str, cfg) -> None:
                 if reply[:1] in (b"l", b"m") else ""
             # The reply may be chunked ('m' continuation); a single
             # chunk at offset 0 suffices for the arch marker.
-            marker = "aarch64" if name == "aarch64" else "i386"
+            marker = cfg.get("marker") or \
+                ("aarch64" if name == "aarch64" else "i386")
             if marker not in xml:
                 fail("[%s] expected %r in target XML, got %r"
                      % (name, marker, reply[:120]))
@@ -322,10 +359,12 @@ def main():
     ap.add_argument("--decomp", required=True)
     ap.add_argument("--a64elf", required=True)
     ap.add_argument("--x64elf", required=True)
+    ap.add_argument("--rv64elf", required=True)
     ns = ap.parse_args()
 
     run_leg(ns.decomp, ns.a64elf, "aarch64", ARCHES["aarch64"])
     run_leg(ns.decomp, ns.x64elf, "x64", ARCHES["x64"])
+    run_leg(ns.decomp, ns.rv64elf, "rv64", ARCHES["rv64"])
     print("check_gdb_image: all checks passed")
 
 

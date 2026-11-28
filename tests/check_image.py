@@ -145,9 +145,8 @@ def main() -> int:
 
     # 11. Unsupported-flag rejection matrix (all must fail, nonzero rc).
     #     --emulate is NOT in this list: it is supported per-arch
-    #     (AArch64/x86-64 engines, RV32 via ElfFile) — see
-    #     emulate_image_checks. On the RV64 fixture it must still fail,
-    #     but with the engine-missing error rather than the flag matrix.
+    #     (AArch64/x86-64/RV64 engines, RV32 via ElfFile) — see
+    #     emulate_image_checks and the RV64 leg below.
     for extra in (["--load", "x.reproj"],
                   ["--save", "x.reproj"], ["--search", "add"],
                   ["--xrefs"], ["--list-callees"], ["--dot"],
@@ -156,11 +155,15 @@ def main() -> int:
         check(d.returncode != 0 and b"--image does not support" in d.stderr,
               f"--image {extra[0]} was not rejected: rc={d.returncode}")
 
-    # 11b. --emulate on an arch with no engine (RV64) fails cleanly.
-    d = run(args.decomp, "--image", "--emulate", "add", rv64)
-    check(d.returncode != 0 and b"no execution engine" in d.stderr,
-          f"--image --emulate on rv64 not rejected: rc={d.returncode} "
-          f"err={d.stderr.decode()}")
+    # 11b. --emulate on RV64 runs Rv64Emu: `add` is add a0,a1,a2; ret
+    #      reaches the ra halt sentinel. Args land a0..a2, so
+    #      0 40 2 -> a0 = a1 + a2 = 42.
+    d = run(args.decomp, "--image", "--emulate", "add", "0", "40", "2",
+            rv64)
+    check(d.returncode == 0
+          and b"a0 = 0x000000000000002a" in d.stdout,
+          f"--image --emulate on rv64 failed: rc={d.returncode} "
+          f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
 
     # 11c. AArch64 ELF64: EM_AARCH64 (183) loads, arch-selects the dc_arm
     #      backend, decompiles, and runs under Arm64Emu.
@@ -352,7 +355,7 @@ def main() -> int:
     check(d.returncode != 0, "--image on a missing file was accepted")
 
     print("image: rv64/aarch64/x64-elf64/elf32-parity/raw/rename/type/"
-          "reproj/reject/pe-pdata/dwarf-elf64/pe-loadcfg/"
+          "reproj/reject/rv64-emulate/pe-pdata/dwarf-elf64/pe-loadcfg/"
           "macho-funcstarts checks OK")
     return 0
 

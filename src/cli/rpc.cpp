@@ -41,7 +41,8 @@
 //               post-replay inspections — same flags as the CLI)
 //
 // Live emulation sessions (all arches --image --emulate supports —
-// rv32 ELF/raw, aarch64, x86-64 — behind the GdbEmu adapter interface):
+// rv32 ELF/raw, rv64, aarch64, x86-64 — behind the GdbEmu adapter
+// interface):
 //   emuOpen    {elf, func?|addr?|entry?, args?, rawBase?, arch?}
 //   emuStep    {elf, n?}          step n insns (default 1)
 //   emuRun     {elf, maxSteps?}   run to halt/fault/syscall/unsupported
@@ -82,6 +83,7 @@
 #include "dc/db.hpp"            // ReprojDb (rename/setType persistence)
 #include "dc/gdbrsp.hpp"        // GdbEmu adapters (uniform emu session API)
 #include "dc/image.hpp"         // BinaryImage (arch detect + segments)
+#include "dc/riscv64_interp.hpp"  // Rv64Emu (--image --emulate engine)
 #include "dc/rpcproto.hpp"      // Json/JsonParser/jsonDump + frame builder
 #include "dc/x64_interp.hpp"    // X64Emu (--image --emulate engine)
 
@@ -145,11 +147,12 @@ namespace {
 // ElfFile because dc::Emulator consumes ElfFile, not flat segments.
 
 struct EmuSession {
-    std::string arch;                     // "rv32" | "aarch64" | "x86-64"
+    std::string arch;                     // "rv32" | "rv64" | "aarch64" | "x86-64"
     std::unique_ptr<GdbEmu> view;         // adapter over one engine below
     std::unique_ptr<Emulator> rv32;
     std::unique_ptr<Arm64Emu> arm64;
     std::unique_ptr<X64Emu> x64;
+    std::unique_ptr<Rv64Emu> rv64;
     Addr entry = 0;                       // entry used by the last reset
     // Args primed by the last reset (emuOpen's args param); emuReset
     // reuses them unless params.args is present.
@@ -180,11 +183,12 @@ struct ElfSession {
     std::string loadPath;
 };
 
-// The concrete engines' lastError() (Arm64Emu/X64Emu); the RV32 Emulator
-// exposes none, so rv32 sessions report "".
+// The concrete engines' lastError() (Arm64Emu/X64Emu/Rv64Emu); the
+// RV32 Emulator exposes none, so rv32 sessions report "".
 std::string emuEngineError(const EmuSession& s) {
     if (s.arm64) return s.arm64->lastError();
     if (s.x64) return s.x64->lastError();
+    if (s.rv64) return s.rv64->lastError();
     return "";
 }
 
@@ -372,9 +376,12 @@ Json emuOpenImageEmu(ElfSession& sess, const std::string& elf,
     if constexpr (std::is_same_v<Emu, Arm64Emu>) {
         s->arm64 = std::move(emu);
         s->view.reset(new Arm64GdbEmu(*s->arm64));
-    } else {
+    } else if constexpr (std::is_same_v<Emu, X64Emu>) {
         s->x64 = std::move(emu);
         s->view.reset(new X64GdbEmu(*s->x64));
+    } else {
+        s->rv64 = std::move(emu);
+        s->view.reset(new Rv64GdbEmu(*s->rv64));
     }
     s->arch = archName;
     std::vector<std::pair<std::string, Addr>> symbols;
@@ -456,10 +463,14 @@ Json emuOpenMethod(ElfSession& sess, const std::string& elf,
         return emuOpenImageEmu<X64Emu>(
             sess, elf, params, img, "x86-64", imageEntry);
     }
+    if (archId == ArchId::RV64) {
+        return emuOpenImageEmu<Rv64Emu>(
+            sess, elf, params, img, "rv64", imageEntry);
+    }
     const ArchInfo* ai = archById(archId);
     throw RpcError("emuOpen: no execution engine for architecture '" +
                    (ai ? ai->name : std::to_string(static_cast<int>(archId))) +
-                   "' (supported: rv32 ELF/raw, aarch64, x86-64)");
+                   "' (supported: rv32 ELF/raw, rv64, aarch64, x86-64)");
 }
 
 const char* emuStopName(int rc) {
@@ -483,8 +494,9 @@ Json emuStatusJson(EmuSession& s, int rc) {
     r.set("steps", Json::numberV(static_cast<double>(s.view->steps())));
     r.set("halted", Json::booleanV(rc == 1));
     if (rc == 1) {
-        // Architectural return register per engine (a0/x0/rax).
-        const char* rn = s.arch == "rv32" ? "a0"
+        // Architectural return register per engine (a0/x0/rax; RV64
+        // shares the RISC-V a0 convention with RV32).
+        const char* rn = (s.arch == "rv32" || s.arch == "rv64") ? "a0"
                        : s.arch == "aarch64" ? "x0" : "rax";
         const auto& descs = s.view->regDesc();
         for (size_t i = 0; i < descs.size(); ++i) {

@@ -6,6 +6,7 @@
 
 #include "dc/gdbrsp.hpp"
 #include "dc/arm64_interp.hpp"
+#include "dc/riscv64_interp.hpp"
 #include "dc/x64_interp.hpp"
 
 #include <cstdint>
@@ -1466,6 +1467,74 @@ void testX64Reverse() {
     CHECK(f.emu.reg(1) == 0);            // inc undone
 }
 
+// RV64 program at 0x1000: addi a0, zero, 42 ; ret (ra = halt sentinel).
+//   addi x10, x0, 42 -> (42<<20)|(10<<7)|0x13 = 0x02A00513
+//   ret = jalr x0, 0(ra) = 0x00008067
+struct Rv64Fixture {
+    NullTransport io;
+    dc::Rv64Emu emu;
+    dc::Rv64GdbEmu rad{emu};
+    dc::GdbRspServer srv{io, rad};
+    bool ok = false;
+    Rv64Fixture() {
+        const uint32_t insns[2] = {0x02A00513u, 0x00008067u};
+        uint8_t code[8];
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 4; ++j)
+                code[i * 4 + j] =
+                    static_cast<uint8_t>(insns[i] >> (8 * j));
+        ok = emu.map(0x1000, code, sizeof(code)) &&
+             emu.mapStack(0x70000000, 0x100000);
+        if (ok) srv.reset(0x1000, {});
+    }
+};
+
+void testRv64Stub() {
+    Rv64Fixture f;
+    CHECK(f.ok);
+    CHECK(f.srv.dispatch("?") == "T05thread:1;");
+
+    // g: 33 regs x 8B = 264B = 528 hex chars.
+    const std::string g = f.srv.dispatch("g");
+    CHECK(g.size() == 528);
+    CHECK(g.substr(0, 16) == "0000000000000000");        // zero (x0)
+    CHECK(g.substr(1 * 16, 16) ==
+          "0000ff7f00000000");                           // ra = halt pc
+    CHECK(g.substr(2 * 16, 16) != "0000000000000000");   // sp primed
+    CHECK(g.substr(32 * 16, 16) == "0010000000000000");  // pc = 0x1000
+
+    // p/P single-reg access (64-bit LE fields). Reg indices match the
+    // architectural x numbers: a0 = reg 10 -> "pA".
+    CHECK(f.srv.dispatch("p0") == "0000000000000000");
+    CHECK(f.srv.dispatch("pA") == "0000000000000000");   // a0
+    CHECK(f.srv.dispatch("p20") == "0010000000000000");  // pc (reg 32)
+    CHECK(f.srv.dispatch("p21") == "E01");               // out of range
+    CHECK(f.srv.dispatch("PA=2a00000000000000") == "OK");
+    CHECK(f.srv.dispatch("pA") == "2a00000000000000");
+    // x0 writes are architecturally dropped.
+    CHECK(f.srv.dispatch("P0=2a00000000000000") == "OK");
+    CHECK(f.srv.dispatch("p0") == "0000000000000000");
+
+    // Target XML generated from regDesc(): riscv:rv64 + ABI names.
+    const std::string xml = f.srv.dispatch("qXfer:features:read::0,fff");
+    CHECK(xml.size() > 1);
+    CHECK(xml.find("riscv:rv64") != std::string::npos);
+    CHECK(xml.find("a0") != std::string::npos);
+    CHECK(xml.find("org.gnu.gdb.riscv.cpu") != std::string::npos);
+
+    // No watchpoints, no reverse trace on this engine.
+    CHECK(f.srv.dispatch("Z2000,4") == "");
+    CHECK(f.srv.dispatch("bs") == "");
+    const std::string sup = f.srv.dispatch("qSupported");
+    CHECK(sup.find("ReverseStep+") == std::string::npos);
+
+    // Step addi -> a0 = 42; continue through ret -> halt.
+    CHECK(f.srv.dispatch("s") == "T05thread:1;");
+    CHECK(f.srv.dispatch("pA") == "2a00000000000000");
+    CHECK(f.srv.dispatch("c") == "W00");
+    CHECK(f.srv.exited());
+}
+
 void testArm64Argv() {
     Arm64Fixture f;
     CHECK(f.ok);
@@ -1518,6 +1587,7 @@ int main() {
     run("arm64Reverse", testArm64Reverse);
     run("x64Reverse", testX64Reverse);
     run("arm64Argv", testArm64Argv);
+    run("rv64Stub", testRv64Stub);
     if (failures == 0) {
         std::printf("gdbrsp_tests: all checks passed\n");
         return 0;

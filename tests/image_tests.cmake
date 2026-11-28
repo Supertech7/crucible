@@ -70,13 +70,14 @@ set_tests_properties(image_checks PROPERTIES
 
 # --gdb --image live RSP checks for the 64-bit stubs: the same packet
 # battery as gdb_cli (handshake/annexes/vCont/g-blob/p-P round-trips/
-# Z0 breakpoint) against the AArch64 and x86-64 ELF64 fixtures, whose
-# arch is auto-detected from e_machine.
+# Z0 breakpoint) against the AArch64, x86-64, and RV64 ELF64 fixtures,
+# whose arch is auto-detected from e_machine/ELFCLASS.
 add_test(NAME gdb_image_cli
     COMMAND ${Python3_EXECUTABLE}
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_gdb_image.py"
             --decomp $<TARGET_FILE:riscv-decomp>
             --a64elf "${DC_A64_ELF}"
-            --x64elf "${DC_X64_ELF}")
+            --x64elf "${DC_X64_ELF}"
+            --rv64elf "${DC_RV64_ELF}")
 set_tests_properties(gdb_image_cli PROPERTIES
-    FIXTURES_REQUIRED "aarch64_elf;x64_elf" TIMEOUT 90)
+    FIXTURES_REQUIRED "aarch64_elf;x64_elf;rv64_elf" TIMEOUT 90)

@@ -20,9 +20,16 @@
 //       model x87 state: reads return 0, writes are accepted and
 //       discarded;
 //     org.gnu.gdb.i386.sse: xmm0..xmm15 (128-bit vec128), mxcsr.
+//
+//   RV64 — the GDB RISC-V LP64 set, 33 regs in org.gnu.gdb.riscv.cpu:
+//     zero ra sp gp tp t0 t1 t2 s0 s1 a0..a7 s2..s11 t3..t6 pc, all
+//     64-bit. Indices match the architectural x numbers (idx i < 32 is
+//     xN; idx 32 is pc), so no permutation table is needed. The engine
+//     models no FPU/CSR state — no fpu/csr features are served.
 
 #include "dc/gdbrsp.hpp"
 #include "dc/arm64_interp.hpp"
+#include "dc/riscv64_interp.hpp"
 #include "dc/x64_interp.hpp"
 
 #include <cstdio>
@@ -179,6 +186,109 @@ uint64_t Arm64GdbEmu::traceCapacity() const {
     return emu_.traceCapacity();
 }
 bool Arm64GdbEmu::rewind(uint64_t nSteps) { return emu_.rewind(nSteps); }
+
+// ---------------------------------------------------------------------------
+// Rv64GdbEmu
+// ---------------------------------------------------------------------------
+
+const std::vector<GdbRegDesc>& Rv64GdbEmu::regDesc() const {
+    static const std::vector<GdbRegDesc> kRegs = [] {
+        // GDB RISC-V ABI names in architectural x0..x31 order, then pc.
+        // Type assignments mirror the RV32 table (ra code_ptr, the
+        // pointer-ish regs data_ptr, everything else int).
+        static const struct {
+            const char* name;
+            const char* type;
+        } kNames[33] = {
+            {"zero", "int"},       {"ra", "code_ptr"},
+            {"sp", "data_ptr"},    {"gp", "data_ptr"},
+            {"tp", "data_ptr"},    {"t0", "int"},
+            {"t1", "int"},         {"t2", "int"},
+            {"s0", "data_ptr"},    {"s1", "int"},
+            {"a0", "int"},         {"a1", "int"},
+            {"a2", "int"},         {"a3", "int"},
+            {"a4", "int"},         {"a5", "int"},
+            {"a6", "int"},         {"a7", "int"},
+            {"s2", "int"},         {"s3", "int"},
+            {"s4", "int"},         {"s5", "int"},
+            {"s6", "int"},         {"s7", "int"},
+            {"s8", "int"},         {"s9", "int"},
+            {"s10", "int"},        {"s11", "int"},
+            {"t3", "int"},         {"t4", "int"},
+            {"t5", "int"},         {"t6", "int"},
+            {"pc", "code_ptr"},
+        };
+        std::vector<GdbRegDesc> v;
+        v.reserve(33);
+        for (const auto& r : kNames)
+            v.push_back({r.name, 64, r.type, "org.gnu.gdb.riscv.cpu"});
+        return v;
+    }();
+    return kRegs;
+}
+
+bool Rv64GdbEmu::regRead(int idx, uint8_t* out, size_t nbytes) const {
+    if (idx < 0 || idx > 32 || nbytes > 8) return false;
+    const uint64_t v = idx < 32 ? emu_.reg(static_cast<uint32_t>(idx))
+                                : emu_.pc();
+    emitRegBytes(out, nbytes, v);
+    return true;
+}
+
+bool Rv64GdbEmu::regWrite(int idx, const uint8_t* in, size_t nbytes) {
+    if (idx < 0 || idx > 32 || nbytes > 8) return false;
+    const uint64_t v = getLe(in, nbytes);
+    if (idx == 32) {
+        emu_.setPc(v);
+    } else {
+        // idx == 0 (x0): Rv64Emu::setReg drops the write — no-op.
+        emu_.setReg(static_cast<uint32_t>(idx), v);
+    }
+    return true;
+}
+
+Addr Rv64GdbEmu::pc() const { return emu_.pc(); }
+void Rv64GdbEmu::setPc(Addr pc) { emu_.setPc(pc); }
+uint64_t Rv64GdbEmu::steps() const { return emu_.steps(); }
+
+void Rv64GdbEmu::reset(Addr entry, const std::vector<uint64_t>& args) {
+    emu_.reset(entry, args);
+}
+
+bool Rv64GdbEmu::readMem(Addr addr, uint32_t size, uint64_t& out) const {
+    return emu_.read(addr, size, out);
+}
+bool Rv64GdbEmu::writeMem(Addr addr, uint32_t size, uint64_t val) {
+    return emu_.write(addr, size, val);
+}
+
+size_t Rv64GdbEmu::regionCount() const { return emu_.regions().size(); }
+Addr Rv64GdbEmu::regionBase(size_t i) const {
+    return emu_.regions()[i].base;
+}
+uint64_t Rv64GdbEmu::regionSize(size_t i) const {
+    return emu_.regions()[i].bytes.size();
+}
+bool Rv64GdbEmu::regionWritable(size_t) const { return true; }
+
+int Rv64GdbEmu::step() {
+    lastRc_ = emu_.step();
+    return lastRc_;
+}
+
+uint8_t Rv64GdbEmu::faultSignal() const {
+    // Decode rejections and unsupported IR both mean the instruction
+    // cannot execute -> SIGILL; fetch/data-memory faults -> SIGSEGV.
+    // (Syscall stops never reach faultSignal — the server classifies
+    // rc -3 itself.)
+    switch (emu_.lastFaultKind()) {
+        case Rv64FaultKind::Decode:
+        case Rv64FaultKind::Unsupported:
+            return 0x4;   // SIGILL
+        default:
+            return 0xb;   // SIGSEGV
+    }
+}
 
 // ---------------------------------------------------------------------------
 // X64GdbEmu

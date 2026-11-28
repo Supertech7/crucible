@@ -962,11 +962,14 @@ std::string GdbRspServer::cmdSetArgs(const std::string& arg) {
         auxvBytes_.clear();
         argvGen_ = resetGen_;  // nothing left to (re)apply
         argvDirty_ = false;
-        if (started_ && emu_.arch() == GdbEmuArch::RV32) {
-            // RV32 convention only: a0/a1 carried argc/argv. The
-            // 64-bit targets keep argc on the stack ([sp]/[rsp]) —
-            // clearing argv storage there would mean rewriting the
-            // laid-out block, which the next applyArgv does anyway.
+        if (started_ &&
+            (emu_.arch() == GdbEmuArch::RV32 ||
+             emu_.arch() == GdbEmuArch::RV64)) {
+            // RISC-V convention only (RV32 AND RV64): a0/a1 carried
+            // argc/argv. The other 64-bit targets keep argc on the
+            // stack ([sp]/[rsp]) — clearing argv storage there would
+            // mean rewriting the laid-out block, which the next
+            // applyArgv does anyway.
             const int a0 = regIndexByName("a0");
             const int a1 = regIndexByName("a1");
             if (a0 >= 0) emu_.setRegValue(a0, 0);
@@ -1027,23 +1030,28 @@ std::string GdbRspServer::cmdSetArgs(const std::string& arg) {
 // then the pointer header below them, and sp is moved to the header
 // so subsequent pushes can never overwrite argv. Pointer width and
 // auxv pair size follow the target (4-byte words / 8-byte pairs on
-// RV32, 8-byte words / 16-byte pairs on AArch64/x86-64).
+// RV32, 8-byte words / 16-byte pairs on RV64/AArch64/x86-64).
 //
 // Register effects per arch (Linux initial-process conventions):
-//   RV32     a0 = argc, a1 = &argv[0], a2..a7 = 0, sp -> block.
+//   RV32/RV64 a0 = argc, a1 = &argv[0], a2..a7 = 0, sp -> block
+//            (the RISC-V psABI passes argc/argv in registers on BOTH
+//            ILP32 and LP64 — same convention, wider words).
 //   AArch64  sp -> block only (the arm64 kernel zeroes the arg regs;
 //            _start reads argc/argv from [sp]).
 //   x86-64   rsp -> block only (SysV _start reads [rsp] = argc).
 //
-// auxv contents: RV32 serves the ELF32 pairs AT_PHDR/PHENT/PHNUM
-// (from ensureElfInfo's ELF32 re-parse)/PAGESZ/ENTRY/RANDOM/NULL.
-// The 64-bit targets omit the phdr trio — ensureElfInfo only parses
-// ELF32, so those values would be fabricated; PAGESZ/ENTRY/RANDOM/
-// NULL are still emitted. Best-effort: any failed writeMem aborts
-// with the registers untouched.
+// auxv contents: RISC-V serves the AT_PHDR/PHENT/PHNUM pairs
+// (ELF32-derived via ensureElfInfo — the ELF64 case reports 0 since
+// only the ELF32 parser is wired)/PAGESZ/ENTRY/RANDOM/NULL.
+// The other 64-bit targets omit the phdr trio — ensureElfInfo only
+// parses ELF32, so those values would be fabricated; PAGESZ/ENTRY/
+// RANDOM/NULL are still emitted. Best-effort: any failed writeMem
+// aborts with the registers untouched.
 bool GdbRspServer::applyArgv(Addr anchor) {
     const size_t n = hostArgs_.size();
     const bool is32 = (emu_.arch() == GdbEmuArch::RV32);
+    const bool isRv =
+        (emu_.arch() == GdbEmuArch::RV32 || emu_.arch() == GdbEmuArch::RV64);
     const uint32_t word = is32 ? 4u : 8u;  // pointer/word size
     // ELF-derived auxv values (program headers, entry). Without a
     // loadable exec-file the phdr fields degrade to 0 and AT_ENTRY
@@ -1063,7 +1071,7 @@ bool GdbRspServer::applyArgv(Addr anchor) {
     };
     std::vector<AuxPair> pairs;
     pairs.reserve(7);
-    if (is32) {
+    if (isRv) {
         pairs.push_back({3, elfInfo_.phdr});   // AT_PHDR
         pairs.push_back({4, elfInfo_.phent});  // AT_PHENT
         pairs.push_back({5, elfInfo_.phnum});  // AT_PHNUM
@@ -1166,7 +1174,7 @@ bool GdbRspServer::applyArgv(Addr anchor) {
         const int idx = regIndexByName(name);
         if (idx >= 0) emu_.setRegValue(idx, v);
     };
-    if (is32) {
+    if (isRv) {
         setRegByName("sp", base);                 // sp -> argc
         setRegByName("a0", static_cast<uint64_t>(n));   // argc
         setRegByName("a1", base + word);           // &argv[0]
