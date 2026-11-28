@@ -35,6 +35,9 @@ signals:
     // Right-click → "Rename Function…" on a row; the host owns the
     // prompt and the actual rename (WorkspaceController::renameFunction).
     void renameRequested(dc::Addr addr);
+    // Right-click → "Set Signature…"; the host owns the prompt and the
+    // actual override (WorkspaceController::setSignatureOverride).
+    void signatureRequested(dc::Addr addr);
 
 private:
     void applyFilter();

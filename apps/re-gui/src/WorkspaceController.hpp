@@ -304,6 +304,32 @@ public:
     // Mach-O), where renames are session display overrides only.
     bool hasMutableSymbols() const;
 
+    // ---- signature overrides (session-scoped --type edits) ----
+    // Sets or clears the emitter signature override for the function
+    // containing `addr` — the same dc::SigOverride the CLI's --type
+    // flag and .reproj project files carry. Grammar mirrors
+    // src/script.cpp parseSig: `void` | TYPE | TYPE(p0,p1,...) |
+    // void(p0,...); a `...` token inside the list marks variadic. An
+    // empty spec or `auto` clears the override. Interior addresses
+    // resolve to the function entry; type tokens print verbatim (the
+    // emitter's own spelling rules apply, e.g. `void *`, `struct S`).
+    //
+    // Overrides live in a session map keyed by entry address and feed
+    // emitFunction()'s typeOverrides argument inside decompileFunction()
+    // — so they apply to EVERY view backend (unlike renames, which need
+    // mutable symbol tables to reach decompile output) and flow into
+    // the central view, compare pairs, and batch export. Session-scoped:
+    // lost when the image closes. Returns false with `error` filled on
+    // invalid spec or when no image is loaded.
+    bool setSignatureOverride(dc::Addr addr, const QString& spec,
+                              QString* error = nullptr);
+    // Canonical spelling of the active override for `addr` ("" when
+    // none) — dialog prefill/status text. Interior addresses resolve
+    // to the function entry.
+    QString signatureOverrideFor(dc::Addr addr) const;
+    // True when `addr`'s function carries an override.
+    bool hasSignatureOverride(dc::Addr addr) const;
+
 signals:
     void imageLoaded(const QString& path);
     void imageLoadFailed(const QString& path, const QString& error);
@@ -380,6 +406,12 @@ private:
     QString overrideName(dc::Addr addr) const;
     mutable QReadWriteLock namesLock_;
     std::unordered_map<dc::Addr, std::string> nameOverrides_;
+    // Session signature overrides keyed by function entry (see
+    // setSignatureOverride). Same namesLock_ guard; readers copy the
+    // (tiny) map under the read side rather than holding the lock
+    // across a whole emit, so GUI-thread inventory calls never stall
+    // behind a decompile.
+    dc::TypeOverrides sigOverrides_;
 
     // ---- background auto-analysis (xref db) ----
     void startAnalysis();

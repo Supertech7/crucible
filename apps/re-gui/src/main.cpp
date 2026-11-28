@@ -521,6 +521,57 @@ int selfTest(int argc, char** argv, const QString& path,
             ++failures;
     }
 
+    // ---- signature overrides (session --type edits) ----
+    // Exercises WorkspaceController::setSignatureOverride end-to-end:
+    // spec rejection, the session map round-trip, and — the point of
+    // the feature — emitFunction honoring the override inside
+    // decompileFunction output. Unlike renames this works on every
+    // view backend (the map feeds emitFunction directly).
+    if (target != 0) {
+        QString serr;
+        const bool badSigRejected =
+            !controller.setSignatureOverride(
+                target, QStringLiteral("int32_t(unclosed"), &serr) &&
+            !controller.setSignatureOverride(
+                target, QStringLiteral("int32_t(a,,b)"), &serr) &&
+            !controller.setSignatureOverride(
+                target, QStringLiteral("(a)"), &serr);
+        const dc::Addr sentry = controller.functionEntryFor(target);
+        const bool sigSet = controller.setSignatureOverride(
+            target, QStringLiteral("uint64_t(uint64_t, uint64_t)"),
+            &serr);
+        bool sigEmit = false;
+        if (sigSet && sentry != 0) {
+            QString derr;
+            auto sdoc = controller.decompileFunction(sentry, &derr);
+            sigEmit = sdoc &&
+                      sdoc->text.find("uint64_t") != std::string::npos;
+            if (!sigEmit) {
+                std::fprintf(stderr,
+                             "selftest: signature emit missing override; "
+                             "doc head:\n%.300s\nerr=%s\n",
+                             sdoc ? sdoc->text.substr(0, 300).c_str()
+                                  : "<none>",
+                             derr.toUtf8().constData());
+            }
+        }
+        const bool sigStored =
+            sigSet && controller.hasSignatureOverride(target) &&
+            controller.signatureOverrideFor(target) ==
+                QStringLiteral("uint64_t(uint64_t, uint64_t)");
+        const bool sigCleared =
+            controller.setSignatureOverride(target, QString(), &serr) &&
+            !controller.hasSignatureOverride(target);
+        std::printf("selftest: signature bad-rejected=%d set=%d "
+                    "stored=%d emit=%d cleared=%d err=%s\n",
+                    badSigRejected ? 1 : 0, sigSet ? 1 : 0,
+                    sigStored ? 1 : 0, sigEmit ? 1 : 0,
+                    sigCleared ? 1 : 0, serr.toUtf8().constData());
+        if (!badSigRejected || !sigSet || !sigStored || !sigEmit ||
+            !sigCleared)
+            ++failures;
+    }
+
     // ---- compare (paired decompile + line diff) ----
     // Pure-helper checks first: diffRows alignment invariants and
     // unifiedDiff context folding, independent of the loaded image.
@@ -975,6 +1026,95 @@ int selfTestGui(int argc, char** argv, const QString& path) {
                     rejected ? 1 : 0, applied ? 1 : 0, invOk ? 1 : 0,
                     dockOk ? 1 : 0);
         if (!rejected || !applied || !invOk || !dockOk) ++failures;
+    }
+
+    // ---- signature override ----
+    // Drives MainWindow::setSignatureAt — the prompt-less path behind
+    // Edit → Set Function Signature… and the Functions dock context
+    // menu (QInputDialog cannot be driven offscreen). Verifies spec
+    // rejection, the controller round-trip (hasSignatureOverride /
+    // signatureOverrideFor), the emitted-signature change in the
+    // central decompile view, and clearing back to the original text.
+    if (!funcs.isEmpty()) {
+        auto* dv = window.findChild<DecompileView*>();
+        const dc::Addr starget = funcs[0].addr;
+        const dc::Addr sentry = ctl->functionEntryFor(starget);
+        // Activate the target so its decompile doc is on screen; the
+        // menu action findChild check covers the Edit-menu plumbing.
+        QAction* sigMenuAct = window.findChild<QAction*>(
+            QStringLiteral("setFunctionSignature"));
+        const bool menuOk = sigMenuAct != nullptr;
+        const bool badRejected =
+            !window.setSignatureAt(starget,
+                                   QStringLiteral("int32_t(unclosed"));
+        // Activate the target so its decompile doc is on screen. The
+        // title check ("0x<hex>") pins the wait to THIS function's doc —
+        // a still-in-flight decompile of the previously active function
+        // is superseded by the new request and can never showDocument.
+        const QString wantTitle =
+            QStringLiteral("0x%1").arg(starget, 0, 16);
+        const quint64 sAct = dv ? dv->documentSerial() : 0;
+        funcsDock->functionActivated(starget);
+        if (dv) {
+            waitFor([&] {
+                return dv->documentSerial() != sAct &&
+                       dv->currentTitle() == wantTitle &&
+                       !dv->toPlainText().isEmpty();
+            }, 120000);
+        }
+        const QString baseText = dv ? dv->toPlainText() : QString();
+
+        const bool applied = window.setSignatureAt(
+            starget, QStringLiteral("uint64_t(uint64_t, uint64_t)"));
+        const bool stored =
+            ctl->hasSignatureOverride(starget) &&
+            ctl->signatureOverrideFor(starget) ==
+                QStringLiteral("uint64_t(uint64_t, uint64_t)");
+        // setSignatureAt re-issues the active function's decompile —
+        // wait for the fresh document, then check the emitted
+        // signature carries the override types verbatim.
+        bool emitOk = false;
+        if (applied && dv && sentry != 0) {
+            const quint64 s0 = dv->documentSerial();
+            const bool landed = waitFor(
+                [&] {
+                    return dv->documentSerial() != s0 &&
+                           dv->currentTitle() == wantTitle &&
+                           !dv->toPlainText().isEmpty();
+                },
+                120000);
+            const QString text = dv->toPlainText();
+            emitOk = landed && text.contains(QStringLiteral("uint64_t")) &&
+                     text != baseText;
+        }
+        // Clear the override: output must return to the pre-override
+        // text (decompile is deterministic for a fixed image/options).
+        bool clearedOk = false;
+        if (applied) {
+            const bool cleared = window.setSignatureAt(starget, QString());
+            const bool gone = !ctl->hasSignatureOverride(starget);
+            if (cleared && gone && dv) {
+                const quint64 s1 = dv->documentSerial();
+                clearedOk = waitFor(
+                    [&] {
+                        return dv->documentSerial() != s1 &&
+                               dv->currentTitle() == wantTitle &&
+                               !dv->toPlainText().isEmpty();
+                    },
+                    120000) &&
+                            dv->toPlainText() == baseText;
+            } else {
+                clearedOk = cleared && gone;
+            }
+        }
+        std::printf("selftest-gui: signature menu=%d bad-rejected=%d "
+                    "applied=%d stored=%d emit=%d cleared=%d\n",
+                    menuOk ? 1 : 0, badRejected ? 1 : 0,
+                    applied ? 1 : 0, stored ? 1 : 0, emitOk ? 1 : 0,
+                    clearedOk ? 1 : 0);
+        if (!menuOk || !badRejected || !applied || !stored || !emitOk ||
+            !clearedOk)
+            ++failures;
     }
 
     // ---- compare dock ----

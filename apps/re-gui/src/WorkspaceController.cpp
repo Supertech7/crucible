@@ -8,6 +8,7 @@
 #include <QMetaObject>
 #include <QReadWriteLock>
 #include <QRunnable>
+#include <QStringList>
 
 #include <algorithm>
 #include <cstdio>
@@ -154,10 +155,12 @@ bool WorkspaceController::openImage(const QString& path, QString* error) {
         imageView_ = std::move(newImageView);
         view_ = newView;
         imagePath_ = path;
-        // Session rename overrides are per-image.
+        // Session rename overrides and signature overrides are
+        // per-image.
         {
             QWriteLocker nlocker(&namesLock_);
             nameOverrides_.clear();
+            sigOverrides_.clear();
         }
     }
 
@@ -439,10 +442,23 @@ std::optional<dc::EmitDocument> WorkspaceController::decompileFunction(
         dc::foldConstDataLoads(*fn, *view_, nullptr, arch);
     if (flags & kOptRecoverFrame) dc::recoverFrame(*fn, arch);
 
+    // Signature overrides are keyed by entry address and read by the
+    // emitter for this function AND as callee types, so hand emitFunction
+    // the whole map. Copy under a brief read hold — the map is tiny and
+    // holding namesLock_ across the emit would stall GUI-thread
+    // inventory calls (functions() takes the same lock).
+    dc::TypeOverrides sigCopy;
+    {
+        QReadLocker nlocker(&namesLock_);
+        sigCopy = sigOverrides_;
+    }
+    const dc::TypeOverrides* overrides =
+        sigCopy.empty() ? nullptr : &sigCopy;
+
     dc::EmitDocument doc = dc::emitFunction(
         *fn, *view_, (flags & kOptStructure) != 0,
         /*callReturns=*/nullptr, /*callParams=*/nullptr,
-        /*typeOverrides=*/nullptr, /*scalarObjects=*/nullptr,
+        overrides, /*scalarObjects=*/nullptr,
         /*structOverrides=*/nullptr, /*regNames=*/nullptr,
         /*frameSlots=*/nullptr, /*sourceLocs=*/nullptr,
         /*lineMarks=*/nullptr, arch);
@@ -636,6 +652,146 @@ bool WorkspaceController::renameFunction(dc::Addr addr, const QString& name,
 
     emit functionRenamed(entry, trimmed);
     return true;
+}
+
+// ---- signature overrides --------------------------------------------------
+//
+// Grammar mirrors src/script.cpp parseSig (the ReprojDb setType path):
+// `void` | TYPE | TYPE(p0,p1,...) | void(p0,...). Unlike the CLI's
+// --type there is no --retypes vocabulary here — type tokens are stored
+// and printed verbatim, so users can spell `struct S *`, `int`, etc.
+// The extra validation below only rejects tokens that could never emit
+// balanced C (empty tokens, stray parens).
+
+namespace {
+
+bool badTypeToken(const QString& tok) {
+    return tok.contains(QLatin1Char('(')) ||
+           tok.contains(QLatin1Char(')'));
+}
+
+bool parseSignatureSpec(const QString& spec, dc::SigOverride& out,
+                        QString& error) {
+    out = dc::SigOverride{};
+    const QString s = spec.trimmed();
+    if (s.isEmpty()) {
+        error = QStringLiteral("empty signature");
+        return false;
+    }
+    const int paren = s.indexOf(QLatin1Char('('));
+    const QString head =
+        (paren < 0 ? s : s.left(paren)).trimmed();
+    QString params;
+    bool hasParens = false;
+    if (paren >= 0) {
+        if (!s.endsWith(QLatin1Char(')'))) {
+            error = QStringLiteral(
+                "signature parameter list must end with ')'");
+            return false;
+        }
+        hasParens = true;
+        params = s.mid(paren + 1, s.size() - paren - 2);
+    }
+    if (head.isEmpty() || badTypeToken(head)) {
+        error = QStringLiteral("invalid return type '%1'").arg(head);
+        return false;
+    }
+    if (head == QLatin1String("void")) {
+        out.returnsValue = false;
+    } else {
+        out.returnsValue = true;
+        out.hasRetType = true;
+        out.retType = head.toUtf8().toStdString();
+    }
+    if (hasParens) {
+        out.hasParams = true;
+        // Top-level comma split — type tokens never contain commas.
+        const QStringList parts = params.split(QLatin1Char(','));
+        for (QString tok : parts) {
+            tok = tok.trimmed();
+            if (tok == QLatin1String("...")) {
+                out.variadic = true;
+                continue;
+            }
+            if (tok.isEmpty() || badTypeToken(tok)) {
+                error = QStringLiteral("invalid parameter type '%1'")
+                            .arg(tok);
+                return false;
+            }
+            out.params.push_back(tok.toUtf8().toStdString());
+        }
+    }
+    return true;
+}
+
+// Inverse of parseSignatureSpec for dialog prefill/status text.
+QString formatSignatureOverride(const dc::SigOverride& ov) {
+    QString head;
+    if (!ov.returnsValue) {
+        head = QStringLiteral("void");
+    } else if (ov.hasRetType) {
+        head = QString::fromUtf8(ov.retType.c_str());
+    } else {
+        head = QStringLiteral("auto");  // unreachable from our parser
+    }
+    if (!ov.hasParams) return head;
+    QStringList ps;
+    ps.reserve(static_cast<int>(ov.params.size()) + 1);
+    for (const std::string& p : ov.params)
+        ps.append(QString::fromUtf8(p.c_str()));
+    if (ov.variadic) ps.append(QStringLiteral("..."));
+    return head + QStringLiteral("(") + ps.join(QStringLiteral(", ")) +
+           QStringLiteral(")");
+}
+
+}  // namespace
+
+bool WorkspaceController::setSignatureOverride(dc::Addr addr,
+                                               const QString& spec,
+                                               QString* error) {
+    if (!view_) {
+        if (error) *error = QStringLiteral("no image loaded");
+        return false;
+    }
+    // Resolve interior addresses to the function entry — the map and
+    // the emitter's findOverride are both keyed by entry.
+    const dc::Addr entry = functionEntryFor(addr);
+    if (entry == 0) {
+        if (error)
+            *error = QStringLiteral("0x%1 is not a function")
+                         .arg(addr, 0, 16);
+        return false;
+    }
+
+    const QString s = spec.trimmed();
+    QWriteLocker nlocker(&namesLock_);
+    if (s.isEmpty() ||
+        s.compare(QLatin1String("auto"), Qt::CaseInsensitive) == 0) {
+        sigOverrides_.erase(entry);
+        return true;
+    }
+    dc::SigOverride ov;
+    QString perr;
+    if (!parseSignatureSpec(s, ov, perr)) {
+        if (error) *error = perr;
+        return false;
+    }
+    sigOverrides_[entry] = ov;
+    return true;
+}
+
+QString WorkspaceController::signatureOverrideFor(dc::Addr addr) const {
+    const dc::Addr entry = functionEntryFor(addr);
+    if (entry == 0) return QString();
+    QReadLocker nlocker(&namesLock_);
+    const auto it = sigOverrides_.find(entry);
+    return it == sigOverrides_.end()
+               ? QString()
+               : formatSignatureOverride(it->second);
+}
+
+bool WorkspaceController::hasSignatureOverride(dc::Addr addr) const {
+    return !signatureOverrideFor(addr).isEmpty();
 }
 
 namespace {

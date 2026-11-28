@@ -40,6 +40,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             this, &MainWindow::onFunctionActivated);
     connect(functionsDock_, &FunctionListDock::renameRequested,
             this, &MainWindow::onRenameFunctionAt);
+    connect(functionsDock_, &FunctionListDock::signatureRequested,
+            this, &MainWindow::onSetSignatureAt);
     connect(disasmView_, &LinearDisasmView::addressActivated,
             this, &MainWindow::onFunctionActivated);
     connect(stringsDock_, &StringsDock::stringActivated,
@@ -168,6 +170,14 @@ void MainWindow::buildUi() {
     renameAct->setShortcut(QKeySequence(Qt::Key_F2));
     connect(renameAct, &QAction::triggered, this,
             &MainWindow::onRenameFunction);
+    // Signature override: the session --type equivalent — the new
+    // signature flows into decompiled C (unlike renames, it works on
+    // every image backend). No default shortcut: F2 stays rename.
+    QAction* sigAct =
+        editMenu->addAction(QStringLiteral("Set Function &Signature…"));
+    sigAct->setObjectName(QStringLiteral("setFunctionSignature"));
+    connect(sigAct, &QAction::triggered, this,
+            &MainWindow::onSetSignature);
     // Find bar over the central decompile view (Ctrl+F — the view also
     // catches the shortcut itself when it has focus).
     QAction* findAct =
@@ -513,6 +523,73 @@ bool MainWindow::renameFunctionAt(dc::Addr addr, const QString& name) {
         QStringLiteral("Renamed function at 0x%1 -> %2")
             .arg(addr, 0, 16)
             .arg(name.trimmed()),
+        5000);
+    return true;
+}
+
+void MainWindow::onSetSignature() { onSetSignatureAt(activeAddr_); }
+
+void MainWindow::onSetSignatureAt(dc::Addr addr) {
+    if (!controller_->hasImage() || addr == 0) {
+        statusBar()->showMessage(
+            QStringLiteral("Set signature needs a loaded image"), 5000);
+        return;
+    }
+    const dc::Addr entry = controller_->functionEntryFor(addr);
+    if (entry == 0) {
+        statusBar()->showMessage(
+            QStringLiteral("Set signature: 0x%1 is not a function")
+                .arg(addr, 0, 16),
+            5000);
+        return;
+    }
+    bool ok = false;
+    const QString spec = QInputDialog::getText(
+        this, QStringLiteral("Set Function Signature"),
+        QStringLiteral("Signature for function at 0x%1\n"
+                       "(void | TYPE | TYPE(param, …) | void(…); "
+                       "empty or 'auto' clears):")
+            .arg(entry, 0, 16),
+        QLineEdit::Normal, controller_->signatureOverrideFor(entry),
+        &ok);
+    if (!ok) return;
+    setSignatureAt(entry, spec);
+}
+
+bool MainWindow::setSignatureAt(dc::Addr addr, const QString& spec) {
+    if (!controller_->hasImage() || addr == 0) return false;
+    QString error;
+    if (!controller_->setSignatureOverride(addr, spec, &error)) {
+        statusBar()->showMessage(
+            QStringLiteral("Signature rejected: %1").arg(error), 8000);
+        return false;
+    }
+    const dc::Addr entry = controller_->functionEntryFor(addr);
+    const QString s = spec.trimmed();
+    const bool cleared =
+        s.isEmpty() ||
+        s.compare(QLatin1String("auto"), Qt::CaseInsensitive) == 0;
+
+    // Refresh the views that embed decompiled text. Only the central
+    // view and a populated compare pair show signatures — disassembly,
+    // hex, CFG and xrefs are unaffected (same scope as the Decompile
+    // options refresh). Re-issue under activeAddr_ so the stale-address
+    // guards accept the fresh result.
+    decompileView_->clearDocument();
+    const dc::Addr activeEntry = controller_->functionEntryFor(activeAddr_);
+    if (entry != 0 && entry == activeEntry && activeAddr_ != 0)
+        controller_->requestDecompile(activeAddr_);
+    if (compareView_ && compareView_->hasComparison()) {
+        compareView_->compare(compareView_->addrA(),
+                              compareView_->addrB());
+    }
+    statusBar()->showMessage(
+        cleared
+            ? QStringLiteral("Signature override cleared for 0x%1")
+                  .arg(entry, 0, 16)
+            : QStringLiteral("Signature set for 0x%1: %2")
+                  .arg(entry, 0, 16)
+                  .arg(s),
         5000);
     return true;
 }

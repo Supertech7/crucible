@@ -53,6 +53,16 @@ public:
     // image is loaded or either address is 0.
     bool compareFunctions(dc::Addr a, dc::Addr b);
 
+    // Prompt-less signature override — the same code path as Edit →
+    // Set Function Signature… and the Functions dock context menu.
+    // `spec` uses the --type grammar (`void` | TYPE | TYPE(params);
+    // empty/`auto` clears). Applies
+    // WorkspaceController::setSignatureOverride and re-decompiles the
+    // affected views. --selftest-gui drives it directly (no
+    // QInputDialog). Returns false with a status-bar message on
+    // invalid spec or when no image is loaded.
+    bool setSignatureAt(dc::Addr addr, const QString& spec);
+
     // Prompt-less decompile-options path — the same code the Decompile
     // menu's checkable actions run. Applies `opt` to the controller and
     // refreshes the views that embed decompiled text (central view is
@@ -114,6 +124,10 @@ private slots:
     void syncDecompileOptionActions();
     void onRenameFunction();
     void onRenameFunctionAt(dc::Addr addr);
+    // Edit → Set Function Signature… (active function) and the
+    // Functions-dock context-menu variant (explicit row address).
+    void onSetSignature();
+    void onSetSignatureAt(dc::Addr addr);
     // Decompile → Export All Decompilation… (File dialog, then the
     // prompt-less exportAllDecompilation() path) and the async
     // completions it drives.

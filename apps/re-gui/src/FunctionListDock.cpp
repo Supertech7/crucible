@@ -32,19 +32,25 @@ FunctionListDock::FunctionListDock(QWidget* parent)
             [this](QListWidgetItem* item) {
         emit functionActivated(item->data(Qt::UserRole).value<dc::Addr>());
     });
-    // Context menu: rename is the only row action today; the dock just
-    // reports which function was picked.
+    // Context menu: rename/signature are the row actions; the dock
+    // just reports which function was picked.
     list_->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(list_, &QListWidget::customContextMenuRequested, this,
             [this](const QPoint& pos) {
         QListWidgetItem* item = list_->itemAt(pos);
         if (!item) return;
+        const dc::Addr addr =
+            item->data(Qt::UserRole).value<dc::Addr>();
         QMenu menu(this);
         QAction* renameAct =
             menu.addAction(QStringLiteral("Rename Function…"));
-        if (menu.exec(list_->viewport()->mapToGlobal(pos)) == renameAct) {
-            emit renameRequested(
-                item->data(Qt::UserRole).value<dc::Addr>());
+        QAction* sigAct =
+            menu.addAction(QStringLiteral("Set Signature…"));
+        QAction* picked = menu.exec(list_->viewport()->mapToGlobal(pos));
+        if (picked == renameAct) {
+            emit renameRequested(addr);
+        } else if (picked == sigAct) {
+            emit signatureRequested(addr);
         }
     });
 }
