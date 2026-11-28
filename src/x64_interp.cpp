@@ -504,6 +504,15 @@ uint64_t cvttFpToInt(double d, bool toI64) {
 // Memory
 // ---------------------------------------------------------------------------
 
+// Unicorn's physical address space is 52 bits
+// (TARGET_PHYS_ADDR_SPACE_BITS in its i386 cpu-param.h): every memory
+// access — load, store, fetch — is effectively truncated to the low
+// 52 bits, so an effective address >= 2^52 wraps into the low range
+// instead of faulting (verified vs Unicorn 2.1.4: `mov rax,[rbx]` with
+// rbx = 2^52 + mapped_addr reads the mapped bytes). Mask the base
+// address once per access; the access itself is then contiguous.
+constexpr Addr kPhysAddrMask = 0x000FFFFFFFFFFFFFull;
+
 bool X64Emu::map(Addr base, const void* data, size_t size) {
     if (size == 0) return false;
     for (const auto& r : regions_) {
@@ -528,6 +537,7 @@ bool X64Emu::mapStack(Addr base, size_t size) {
 bool X64Emu::memRead(Addr addr, uint32_t size, uint64_t& out) const {
     out = 0;
     if (size == 0 || size > 8) return false;
+    addr &= kPhysAddrMask;
     for (uint32_t i = 0; i < size; ++i) {
         const Addr a = addr + i;
         bool found = false;
@@ -550,6 +560,7 @@ bool X64Emu::read(Addr addr, uint32_t size, uint64_t& out) const {
 
 bool X64Emu::memWrite(Addr addr, uint32_t size, uint64_t val) {
     if (size == 0 || size > 8) return false;
+    addr &= kPhysAddrMask;
     // Validate the whole range before committing: a store crossing an
     // unmapped byte leaves nothing.
     for (uint32_t i = 0; i < size; ++i) {
@@ -612,6 +623,7 @@ bool X64Emu::readBits(Addr addr, uint32_t nbytes, Bits& out) const {
 
 bool X64Emu::writeBits(Addr addr, const Bits& val, uint32_t nbytes) {
     if (nbytes == 0 || nbytes > 64) return false;
+    addr &= kPhysAddrMask;
     // Validate the whole range before committing (same rule as
     // memWrite): a store crossing an unmapped byte leaves nothing.
     for (uint32_t i = 0; i < nbytes; ++i) {

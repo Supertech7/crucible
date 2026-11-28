@@ -4,7 +4,8 @@
 Generates random x86-64 programs restricted to the subset both engines
 implement identically (integer mov/ALU/shl, push/pop, near
 call/ret/jmp/jcc, cmov/setcc, xchg, inc/dec/neg/not, bswap,
-movzx/movsx, lea, movbe, cbw-family, sahf, mul/imul/div/idiv,
+movzx/movsx, lea, movbe, moffs mov (A0-A3), cbw-family, sahf,
+mul/imul/div/idiv,
 bt-family, shld/shrd, cmpxchg/xadd, crc32, bit-scan ops
 (bsf/bsr/tzcnt/lzcnt/popcnt),
 a small SSE2 integer/move subset), lays them out as a flat memory
@@ -58,16 +59,22 @@ generator works around them):
     overflow) is now modeled by the emu's div intrinsics — the fault
     is atomic (no quotient/remainder writes commit) and both engines
     report FAULT, so mutual-fault prefix comparison applies.
-  * movbe register-direct form (mod=11) — the lifter reports INSN
-    (decode fault) and Unicorn faults too (verified: both FAULT, so
-    the case would compare clean — kept excluded only because it
-    exercises nothing); only memory<->register forms are generated.
-  * bt/bts/btr/btc with a REGISTER index on a MEMORY dst — the
-    lifter reports UNSUP/TRAP while Unicorn performs the access
-    (the bit string can extend past the operand into adjacent
-    memory); only register-dst reg-index and imm-index forms are
-    generated. Imm indices >= operand width ARE generated for
-    register dst (they wrap mod w — verified fixed).
+  * movbe register-direct form (mod=11) is #UD on real hardware —
+    both engines fault (dc decode rejects, Unicorn
+    UC_ERR_INSN_INVALID) with identical fault-prefix state. Generated
+    at low rate as mutual-fault coverage; memory<->register forms
+    carry the semantic coverage.
+  * bt/bts/btr/btc — ALL dst/index forms generated, including a
+    register index on a memory dst. That form's semantics are the
+    tricky ones (verified vs Unicorn/QEMU translate.c do_btx): the
+    index register is a SIGNED bit offset into a bit string anchored
+    at the effective address, so the accessed operand-sized window
+    sits at EA + ((idx sext-to-64 >> log2 w) << log2(w/8)) — rounded
+    down to operand-size multiples and able to reach before/after
+    the operand — the CF/bit index is idx & (w-1) after sign-extension
+    from w (w<64), and the final access address is truncated to the
+    52-bit physical address space. Imm indices wrap mod w for BOTH
+    dst kinds (reg and mem) — generated as any imm8.
   * Non-canonical effective addresses (>=2**47) — dc faults while
     Unicorn's TCG path truncates the address to 48 bits, so a wild
     [reg] access can fault on dc yet succeed on Unicorn (verified:
@@ -640,34 +647,42 @@ def gen_shld_shrd(rng):
 
 
 def gen_bitop(rng):
-    """bt/bts/btr/btc — reg dst any index; mem dst only imm index < w.
-    VERIFIED vs Unicorn: imm index >= operand width now wraps mod w
-    correctly for REGISTER dst at every width (`bt eax,0x24`,
-    `bts ecx,0x25`, `bt rax,0x24` all pass). For MEMORY dst the index
-    must stay < w (the lifter rejects larger — the bit string would
-    extend into adjacent memory). Register-index forms are register-
-    dst only: a reg index on a memory dst makes the lifter report
-    UNSUP/TRAP while Unicorn performs the access (verified)."""
+    """bt/bts/btr/btc — all dst/index forms now generated.
+    VERIFIED vs Unicorn (QEMU do_btx): a REGISTER index on a MEMORY
+    dst is a SIGNED bit offset into the bit string anchored at the
+    EA — the accessed operand-sized window sits at
+    EA + ((idx_sext_w >> log2(w)) << log2(w/8)) and can reach before
+    or after the operand (the old "adjacent memory" TRAP is lifted).
+    The window-base address then wraps mod 2^52 like every Unicorn
+    access (emu masks to the 52-bit phys space). Imm index wraps mod
+    w for BOTH register and memory dst (the 0F BA form never adjusts
+    the address). For memory-dst register index the index register is
+    biased to interesting bit offsets via a prepended mov r64,imm64
+    (mov touches no flags)."""
     op = rng.choice(['bt', 'bts', 'btr', 'btc'])
     base_op = {'bt': 0xA3, 'bts': 0xAB, 'btr': 0xB3, 'btc': 0xBB}[op]
     grp = {'bt': 4, 'bts': 5, 'btr': 6, 'btc': 7}[op]
     w = rng.choice([64, 32, 32, 16])
     if rng.random() < 0.5:
-        # reg index: 0F A3 /r — rm=dst, regf=index reg (reg dst only)
-        d = R(rng.randrange(16))
+        # reg index: 0F A3 /r — rm=dst, regf=index reg
         idx = rng.randrange(16)
-        return enc_rm(b'', b'\x0f' + bytes([base_op]), d, idx, w=w)
-    # imm index: 0F BA /grp ib — any imm8 for register dst (wraps mod
-    # w), restricted to < w for memory dst.
-    if rng.random() < 0.5:
-        d = R(rng.randrange(16))
-        iv = rng.randrange(0, 256)
-    else:
-        d = rm_or_mem(rng, w, mem_prob=0.7)
+        d = rm_or_mem(rng, w, mem_prob=0.55)
         if d[0] == 'r':
-            iv = rng.randrange(0, 256)
-        else:
-            iv = rng.randrange(0, w)
+            return enc_rm(b'', b'\x0f' + bytes([base_op]), d, idx, w=w)
+        # Memory dst: seed the index register with an interesting bit
+        # offset (small +/- window reach, mid-range, or wild) so the
+        # window-adjust path is actually exercised.
+        off = rng.choice([rng.randrange(-600, 600),
+                          rng.randrange(-70000, 70000),
+                          rng.getrandbits(rng.choice([16, 32, 64]))])
+        pre = enc_ri(b'', 0xB8, idx, _u64(off & 0xFFFFFFFFFFFFFFFF),
+                     w=64)
+        return pre + enc_rm(b'', b'\x0f' + bytes([base_op]), d, idx,
+                            w=w)
+    # imm index: 0F BA /grp ib — any imm8 wraps mod w on both dst
+    # kinds (verified vs Unicorn at every width).
+    d = rm_or_mem(rng, w, mem_prob=0.7)
+    iv = rng.randrange(0, 256)
     return enc_rm(b'', b'\x0f\xba', d, grp, _u8(iv), w=w)
 
 
@@ -788,9 +803,19 @@ def gen_bswap(rng):
 
 def gen_movbe(rng):
     """movbe r, r/m (0F 38 F0) or movbe r/m, r (0F 38 F1) — no flags.
-    The register-direct form (mod=11) makes the lifter report INSN —
-    verified at every width — so one side is always a memory operand."""
+    The register-direct form (mod=11) is #UD on real hardware:
+    verified both engines fault (dc decode rejects, Unicorn
+    UC_ERR_INSN_INVALID) with identical fault-prefix state, so it is
+    generated occasionally as mutual-fault coverage; memory<->register
+    forms carry the semantic coverage."""
     w = rng.choice([64, 32, 16])
+    if rng.random() < 0.12:
+        # mod=11: both engines fault — prefix state still compared.
+        # F0: regf=dst, rm=src ; F1: regf=src, rm=dst.
+        dst, src = rng.randrange(16), rng.randrange(16)
+        if rng.random() < 0.5:
+            return enc_rm(b'', b'\x0f\x38\xf0', R(src), dst, w=w)
+        return enc_rm(b'', b'\x0f\x38\xf1', R(dst), src, w=w)
     if rng.random() < 0.5:
         d = rng.randrange(16)
         s = mem_for(rng)
@@ -798,6 +823,42 @@ def gen_movbe(rng):
     d = mem_for(rng)
     s = rng.randrange(16)
     return enc_rm(b'', b'\x0f\x38\xf1', d, s, w=w)
+
+
+def gen_moffs(rng):
+    """mov r, moffs64 (A0/A1) and mov moffs64, r (A2/A3) — absolute
+    64-bit address in long mode, accumulator register implied by the
+    opcode (AL/AX/EAX/RAX). The moffs address is a raw u64: biased
+    toward the mapped window for coverage, sometimes wild for fault
+    parity. Zydis marks the opcode-embedded register IMPLICIT; the
+    lifter recovers the operand pair from the raw operand list."""
+    w = rng.choice([64, 64, 32, 16, 8])
+    store = rng.random() < 0.5
+    if rng.random() < 0.55:
+        # mapped-ish absolute address. Stores avoid the exec head:
+        # a store into it trips the Unicorn SMC re-execution artifact
+        # (the case is then skipped, wasting the draw).
+        r = rng.random()
+        if r < 0.45:
+            addr = MEM_BASE + rng.randrange(0, MEM_SIZE - 8)
+        elif r < 0.7:
+            addr = MEM_BASE + EXEC_SIZE + \
+                rng.randrange(0, MEM_SIZE - EXEC_SIZE - 8)
+        elif r < 0.85 and not store:
+            addr = MEM_BASE + CODE_OFF + rng.randrange(0, 4096)
+        else:
+            addr = rng.getrandbits(64)
+    else:
+        addr = rng.getrandbits(64)
+    moffs = _u64(addr)
+    if w == 8:
+        return (b'\xa2' if store else b'\xa0') + moffs
+    pre = b''
+    if w == 16:
+        pre = b'\x66'
+    elif w == 64:
+        pre = b'\x48'
+    return pre + bytes([0xA3 if store else 0xA1]) + moffs
 
 
 def gen_extend_misc(rng):
@@ -1045,7 +1106,7 @@ def gen_insn(rng, quirky):
     if r < 0.80:
         return gen_push_pop(rng)
     if r < 0.855:
-        return gen_movext(rng)
+        return gen_moffs(rng) if rng.random() < 0.10 else gen_movext(rng)
     if r < 0.895:
         return gen_cmov_setcc(rng)
     if r < 0.92:

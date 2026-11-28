@@ -961,15 +961,34 @@ struct Lifter {
     }
 
     bool liftMov() {
-        if (vis.size() != 2) return false;
-        const ZydisDecodedOperand& d = *vis[0];
-        const ZydisDecodedOperand& s = *vis[1];
-        const int w = widthOf(d);
+        // The moffs forms (A0..A3) encode the register in the opcode,
+        // so Zydis marks it IMPLICIT and only the absolute memory
+        // operand EXPLICIT — vis then holds a single operand. Recover
+        // the dst/src pair from the raw operand list for that case
+        // (operand order is still architectural dst, src).
+        const ZydisDecodedOperand *d, *s;
+        if (vis.size() == 2) {
+            d = vis[0];
+            s = vis[1];
+        } else if (vis.size() == 1 && nops == 2 &&
+                   ops[0].visibility != ZYDIS_OPERAND_VISIBILITY_EXPLICIT &&
+                   ops[1].visibility == ZYDIS_OPERAND_VISIBILITY_EXPLICIT) {
+            d = &ops[0];
+            s = &ops[1];
+        } else if (vis.size() == 1 && nops == 2 &&
+                   ops[0].visibility == ZYDIS_OPERAND_VISIBILITY_EXPLICIT &&
+                   ops[1].visibility != ZYDIS_OPERAND_VISIBILITY_EXPLICIT) {
+            d = &ops[0];
+            s = &ops[1];
+        } else {
+            return false;
+        }
+        const int w = widthOf(*d);
         if (w == 0) return false;
         // mov overwrites dst — no read of the old value, no flags.
-        ExprPtr pB = readOpPattern(s, w);
+        ExprPtr pB = readOpPattern(*s, w);
         if (!pB) return false;
-        return writeDst(d, std::move(pB), w);
+        return writeDst(*d, std::move(pB), w);
     }
 
     // movzx / movsx / movsxd: dst = extend(src at srcW bits).
@@ -2411,28 +2430,76 @@ struct Lifter {
               d.mem.type == ZYDIS_MEMOP_TYPE_MEM)) {
             return false;
         }
-        ExprPtr pA = readOpPattern(d, w);
-        if (!pA) return false;
-
-        // Bit index in [0, w): immediate (must be < w for a memory dst —
-        // register dst wraps mod w) or a register (mod w for reg dst;
-        // reg index on a memory dst is rejected since the bit string can
-        // extend into adjacent memory).
+        ExprPtr pA;
         ExprPtr idx;
-        if (s.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-            const uint64_t iv = s.imm.value.u;
-            if (!dstIsReg && iv >= static_cast<uint64_t>(w)) return false;
-            idx = imm(static_cast<int64_t>(iv % static_cast<uint64_t>(w)));
-        } else if (s.type == ZYDIS_OPERAND_TYPE_REGISTER) {
-            if (!dstIsReg || isHighByteReg(s.reg.value)) return false;
+        // memStoreAddr, when set, is the ADJUSTED effective address a
+        // memory-destination writeback must use (register bit index on
+        // a memory dst — see below).
+        ExprPtr memStoreAddr;
+
+        if (!dstIsReg &&
+            s.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            d.mem.type == ZYDIS_MEMOP_TYPE_MEM) {
+            // bt/bts/btr/btc r/m, r with a MEMORY destination: the
+            // register is a SIGNED bit offset into the bit string
+            // anchored at the operand's effective address (verified
+            // vs Unicorn/QEMU translate.c do_btx). The accessed
+            // operand-sized window sits at
+            //   EA + ((idx_sext_w >> log2(w)) << log2(w/8))
+            // i.e. the offset is rounded down to a multiple of the
+            // operand size, so the window may lie before OR after the
+            // operand ("bit string extends into adjacent memory").
+            // The index value is the low w bits of the 64-bit index
+            // register sign-extended from w (gen_exts(ot)); w == 64
+            // keeps the full register. The final access address is
+            // truncated to the 52-bit physical address space by the
+            // emu (Unicorn TARGET_PHYS_ADDR_SPACE_BITS), matching the
+            // oracle's wrap.
+            if (isHighByteReg(s.reg.value)) return false;
             const uint32_t sid = gprId(s.reg.value);
             if (sid == 0) return false;
-            const int sw = operandWidthBits(s);
-            if (sw <= 0 || sw > 64) return false;
-            ExprPtr pi = readGprPattern(sid, sw);
-            idx = Expr::makeBin(BinOp::And, zextTo(pi, 64), imm(w - 1));
+            if (w != 16 && w != 32 && w != 64) return false;
+            ExprPtr t1 = readGprPattern(sid, w);
+            if (w < 64) t1 = Expr::makeSignExt(std::move(t1), 64);
+            const int lg = w == 64 ? 6 : w == 32 ? 5 : 4;  // log2(w)
+            ExprPtr byteOff = Expr::makeBin(
+                BinOp::Shl,
+                Expr::makeBin(BinOp::Sar, t1, imm(lg)),
+                imm(lg - 3));
+            ExprPtr a0 = addrExpr(d);
+            if (!a0) return false;
+            a0 = Expr::makeBin(BinOp::Add, std::move(a0),
+                               std::move(byteOff));
+            memStoreAddr = a0;
+            pA = Expr::makeLoad(memStoreAddr,
+                                static_cast<uint32_t>(w / 8), false);
+            if (!pA) return false;
+            idx = Expr::makeBin(BinOp::And, t1, imm(w - 1));
         } else {
-            return false;
+            pA = readOpPattern(d, w);
+            if (!pA) return false;
+
+            // Bit index in [0, w): immediate or register, both masked
+            // mod w — for an IMMEDIATE the mask applies to register
+            // AND memory destinations alike (the imm form never
+            // adjusts the address), and a register index is mod w
+            // only for a register destination.
+            if (s.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                const uint64_t iv = s.imm.value.u;
+                idx = imm(static_cast<int64_t>(
+                    iv % static_cast<uint64_t>(w)));
+            } else if (s.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                if (!dstIsReg || isHighByteReg(s.reg.value)) return false;
+                const uint32_t sid = gprId(s.reg.value);
+                if (sid == 0) return false;
+                const int sw = operandWidthBits(s);
+                if (sw <= 0 || sw > 64) return false;
+                ExprPtr pi = readGprPattern(sid, sw);
+                idx = Expr::makeBin(BinOp::And, zextTo(pi, 64),
+                                    imm(w - 1));
+            } else {
+                return false;
+            }
         }
 
         // CF = the addressed bit of the PRE-write value; other flags are
@@ -2465,7 +2532,16 @@ struct Lifter {
         } else {  // BTC
             nv = Expr::makeBin(BinOp::Xor, pA, mask);
         }
-        return writeDst(d, maskTo(std::move(nv), w), w);
+        const ExprPtr val = maskTo(std::move(nv), w);
+        if (memStoreAddr) {
+            // Memory dst with a register bit index: the writeback goes
+            // to the adjusted window base, not the plain EA.
+            out.stmts.push_back(
+                Stmt::makeStore(std::move(memStoreAddr), val,
+                                static_cast<uint32_t>(w / 8)));
+            return true;
+        }
+        return writeDst(d, std::move(val), w);
     }
 
     // ------------------------------------------------------------------
