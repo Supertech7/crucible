@@ -68,6 +68,15 @@ public:
     // "recoverFrame"), or nullptr.
     QAction* decompileOptionAction(const QString& key) const;
 
+    // Prompt-less batch export — the same code path as Decompile →
+    // Export All Decompilation… minus the QFileDialog. Queues
+    // WorkspaceController::requestDecompileAll() and writes the
+    // concatenated document to `path` when it completes (status-bar
+    // progress while it runs). Returns false with a status-bar message
+    // when no image is loaded, the path is empty, or an export is
+    // already in flight.
+    bool exportAllDecompilation(const QString& path);
+
 protected:
     void closeEvent(QCloseEvent* event) override;
 
@@ -97,6 +106,14 @@ private slots:
     void syncDecompileOptionActions();
     void onRenameFunction();
     void onRenameFunctionAt(dc::Addr addr);
+    // Decompile → Export All Decompilation… (File dialog, then the
+    // prompt-less exportAllDecompilation() path) and the async
+    // completions it drives.
+    void onExportAllDecompile();
+    void onExportAllProgress(int done, int total);
+    void onExportAllFinished(bool ok, const QString& text,
+                             const QString& error, int exported,
+                             int failed);
 
 private:
     void buildUi();
@@ -126,4 +143,11 @@ private:
     QAction* decompileResolveIndirectAct_ = nullptr;
     QAction* decompileFoldConstDataAct_ = nullptr;
     QAction* decompileRecoverFrameAct_ = nullptr;
+    // Decompile → Export All Decompilation… (objectName
+    // "exportAllDecompile"); disabled while a batch export runs.
+    QAction* exportAllAct_ = nullptr;
+    // Save path the in-flight exportAllDecompilation() will write to,
+    // plus the reentrancy guard.
+    QString pendingExportPath_;
+    bool exportAllRunning_ = false;
 };

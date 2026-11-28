@@ -234,6 +234,27 @@ public:
     // Supersede-on-new-request semantics like the other tagged kinds.
     quint64 requestCompare(dc::Addr a, dc::Addr b);
 
+    // Batch export ("decompile everything"): walks the function
+    // inventory and runs decompileFunction() — honoring decompileOptions()
+    // — for every entry on ONE worker job. The inventory is snapshotted
+    // on the calling (GUI) thread; each function's decompile holds the
+    // queryLock_ read side only for its own duration, so an image swap
+    // can interleave between functions (the generation tag then aborts
+    // the export and drops its deliveries, same as other queries).
+    // Per-function EmitDocument texts are concatenated verbatim — each
+    // keeps its own `/* name @ 0xADDR */` header comment — under a
+    // one-line banner naming the source image. Functions that fail are
+    // replaced by a `/* name @ 0xADDR: decompile failed — ... */`
+    // comment so the document stays compilable-shaped.
+    //
+    // Progress is reported per finished function through
+    // exportAllProgress; the concatenated document arrives once via
+    // exportAllFinished. Supersede-on-new-request: only the newest
+    // request's completion is delivered (older jobs keep running but
+    // their results are dropped). Returns 0 with no image / empty
+    // inventory.
+    quint64 requestDecompileAll();
+
     // ---- renames (session-scoped edits) ----
     // Renames the function containing `addr` (interior addresses are
     // resolved to the function entry). For ELF32 images backed by
@@ -298,6 +319,14 @@ signals:
                          const std::optional<dc::EmitDocument>& docA,
                          const std::optional<dc::EmitDocument>& docB,
                          const QString& errorA, const QString& errorB);
+    // Batch-export progress/completion (see requestDecompileAll()).
+    // exportAllProgress fires once per finished function;
+    // exportAllFinished carries the whole concatenated document (empty
+    // when ok=false) plus the exported/failed tallies. `error` summarizes
+    // the first per-function failure when `failed` > 0.
+    void exportAllProgress(int done, int total);
+    void exportAllFinished(bool ok, const QString& text,
+                           const QString& error, int exported, int failed);
     // Emitted after a successful renameFunction(), on the GUI thread.
     // `addr` is the resolved function entry.
     void functionRenamed(dc::Addr addr, const QString& name);
@@ -375,6 +404,7 @@ private:
     quint64 lastCfgReq_ = 0;
     quint64 lastDisasmReq_ = 0;
     quint64 lastCompareReq_ = 0;
+    quint64 lastExportReq_ = 0;
 
     // Packed DecompileOptions bitmask (see the anonymous-namespace flag
     // constants in WorkspaceController.cpp). Atomic because query workers

@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 #include <vector>
 
 namespace {
@@ -606,6 +607,71 @@ int selfTest(int argc, char** argv, const QString& path,
         if (!rtOk || probesOk == 0 || totalDiffs == 0) ++failures;
     }
 
+    // ---- decompile-all export ----
+    // requestDecompileAll() walks the whole inventory on one worker
+    // job and concatenates each function's EmitDocument verbatim. The
+    // delivered document must carry the banner plus exactly one
+    // `/* name @ 0xADDR */` header per successfully exported function,
+    // the exported+failed tallies must add up to the deduped
+    // inventory size, and progress must have been reported.
+    if (!funcs.isEmpty()) {
+        bool gotAll = false, gotProg = false;
+        bool allOk = false;
+        QString allText, allErr;
+        int allExported = -1, allFailed = -1;
+        int progDone = -1, progTotal = -1;
+        QObject::connect(
+            &controller, &WorkspaceController::exportAllProgress,
+            &controller,
+            [&](int d, int t) {
+                gotProg = true;
+                progDone = d;
+                progTotal = t;
+            });
+        QObject::connect(
+            &controller, &WorkspaceController::exportAllFinished,
+            &controller,
+            [&](bool ok, const QString& text, const QString& e, int ex,
+                int fl) {
+                allOk = ok;
+                allText = text;
+                allErr = e;
+                allExported = ex;
+                allFailed = fl;
+                gotAll = true;
+            });
+        const quint64 req = controller.requestDecompileAll();
+        if (req == 0 || !waitFor([&] { return gotAll; }, 600000)) {
+            std::fprintf(stderr, "selftest: export-all timeout\n");
+            ++failures;
+        } else {
+            // Every inventory entry leaves exactly one " @ 0x" marker:
+            // exported functions via their `/* name @ 0x<hex> */` header
+            // comment, failures via the `/* name @ 0x<hex>: decompile
+            // failed` placeholder — so the marker count must equal
+            // exported+failed.
+            const int markers = allText.count(QLatin1String(" @ 0x"));
+            std::set<dc::Addr> uniqSet;
+            for (const auto& f : funcs) uniqSet.insert(f.addr);
+            const int uniqFuncs = static_cast<int>(uniqSet.size());
+            const bool shapeOk =
+                allOk && allExported > 0 && allFailed >= 0 &&
+                allExported + allFailed == uniqFuncs &&
+                markers == allExported + allFailed &&
+                allText.contains(
+                    QStringLiteral("decompiled by re-gui")) &&
+                gotProg && progTotal == uniqFuncs &&
+                progDone == progTotal;
+            std::printf("selftest: export-all ok=%d exported=%d "
+                        "failed=%d headers=%d uniq=%d progress=%d/%d "
+                        "err=%s\n",
+                        allOk ? 1 : 0, allExported, allFailed, markers,
+                        uniqFuncs, progDone, progTotal,
+                        allErr.toUtf8().constData());
+            if (!shapeOk) ++failures;
+        }
+    }
+
     // Synthetic crossing fixture — independent of the loaded image.
     // Columns [A] [B C] [D E] with edges A->B, A->C, B->E, C->D:
     // address order puts D above E (1 crossing); the median sweep must
@@ -948,6 +1014,64 @@ int selfTestGui(int argc, char** argv, const QString& path) {
         }
         if (!foundOk || !toggledOk || !refreshOk || !resyncOk)
             ++failures;
+    }
+
+    // ---- decompile-all export ----
+    // Drives MainWindow::exportAllDecompilation — the prompt-less path
+    // behind Decompile → Export All Decompilation… (the QFileDialog
+    // cannot be driven offscreen). Verifies the menu action exists, the
+    // batch request starts, and the finished document is written to
+    // the chosen path with one `/* name @ 0xADDR */` marker per
+    // inventory function (exported or failed-placeholder alike).
+    {
+        QAction* exportAct = window.findChild<QAction*>(
+            QStringLiteral("exportAllDecompile"));
+        const bool actOk = exportAct != nullptr;
+        int exportedCount = -1;
+        QObject::connect(
+            ctl, &WorkspaceController::exportAllFinished, &window,
+            [&](bool ok, const QString&, const QString&, int ex, int) {
+                if (ok) exportedCount = ex;
+            });
+        const QString outPath = QDir::temp().filePath(
+            QStringLiteral("re-gui-selftest-gui-export-%1.c")
+                .arg(QCoreApplication::applicationPid()));
+        QFile::remove(outPath);
+        const bool started =
+            actOk && window.exportAllDecompilation(outPath);
+        bool fileOk = false;
+        int markers = 0;
+        qint64 fileSize = 0;
+        if (started) {
+            const bool wrote = waitFor(
+                [&] { return QFileInfo(outPath).size() > 0; }, 600000);
+            if (wrote) {
+                QFile f(outPath);
+                const QByteArray data =
+                    f.open(QIODevice::ReadOnly) ? f.readAll()
+                                                : QByteArray();
+                f.close();
+                fileSize = data.size();
+                const QString text = QString::fromUtf8(data);
+                markers = text.count(QLatin1String(" @ 0x"));
+                std::set<dc::Addr> uniqSet;
+                for (const auto& f : funcs) uniqSet.insert(f.addr);
+                fileOk =
+                    exportedCount > 0 &&
+                    markers == static_cast<int>(uniqSet.size()) &&
+                    text.contains(
+                        QStringLiteral("decompiled by re-gui"));
+            }
+        }
+        std::printf("selftest-gui: export-all action=%d started=%d "
+                    "exported=%d markers=%d bytes=%lld file-ok=%d\n",
+                    actOk ? 1 : 0, started ? 1 : 0, exportedCount,
+                    markers, static_cast<long long>(fileSize),
+                    fileOk ? 1 : 0);
+        if (!actOk || !started || !fileOk) ++failures;
+        // RE_GUI_KEEP_EXPORT=1 leaves the artifact for inspection.
+        if (qEnvironmentVariableIsEmpty("RE_GUI_KEEP_EXPORT"))
+            QFile::remove(outPath);
     }
 
     std::printf("selftest-gui: %s (%d failures)\n",

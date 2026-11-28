@@ -14,7 +14,9 @@
 
 #include <QAction>
 #include <QCloseEvent>
+#include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QInputDialog>
 #include <QKeySequence>
 #include <QLabel>
@@ -54,6 +56,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             this, &MainWindow::onDisasmFinished);
     connect(controller_, &WorkspaceController::xrefsFinished,
             this, &MainWindow::onXrefsFinished);
+    connect(controller_, &WorkspaceController::exportAllProgress,
+            this, &MainWindow::onExportAllProgress);
+    connect(controller_, &WorkspaceController::exportAllFinished,
+            this, &MainWindow::onExportAllFinished);
 
     const QSettings settings(QStringLiteral("dc"), QStringLiteral("re-gui"));
     restoreGeometry(settings.value(QStringLiteral("geometry")).toByteArray());
@@ -166,6 +172,15 @@ void MainWindow::buildUi() {
               "decompOptFoldConstData", &decompileFoldConstDataAct_);
     addOption(QStringLiteral("Recover stack &frames"),
               "decompOptRecoverFrame", &decompileRecoverFrameAct_);
+    decompMenu->addSeparator();
+    // Batch export: decompile every inventory function (honoring the
+    // option toggles above) into one concatenated .c document. Runs on
+    // the controller's worker pool with status-bar progress.
+    exportAllAct_ =
+        decompMenu->addAction(QStringLiteral("Export &All Decompilation…"));
+    exportAllAct_->setObjectName(QStringLiteral("exportAllDecompile"));
+    connect(exportAllAct_, &QAction::triggered, this,
+            &MainWindow::onExportAllDecompile);
     decompMenu->addSeparator();
     QAction* decompResetAct =
         decompMenu->addAction(QStringLiteral("Reset to &Defaults"));
@@ -553,6 +568,94 @@ void MainWindow::onExportCfg() {
         statusBar()->showMessage(
             QStringLiteral("CFG export failed: %1").arg(error), 10000);
     }
+}
+
+void MainWindow::onExportAllDecompile() {
+    if (!controller_->hasImage()) {
+        statusBar()->showMessage(
+            QStringLiteral("Export needs a loaded image"), 5000);
+        return;
+    }
+    const QString suggested =
+        QFileInfo(controller_->imagePath()).completeBaseName() +
+        QStringLiteral(".c");
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("Export all decompilation"), suggested,
+        QStringLiteral("C source (*.c);;All files (*)"));
+    if (path.isEmpty()) return;
+    exportAllDecompilation(path);
+}
+
+bool MainWindow::exportAllDecompilation(const QString& path) {
+    if (!controller_->hasImage() || path.isEmpty()) {
+        statusBar()->showMessage(
+            QStringLiteral("Export needs a loaded image"), 5000);
+        return false;
+    }
+    if (exportAllRunning_) {
+        statusBar()->showMessage(
+            QStringLiteral("A decompile-all export is already running"),
+            5000);
+        return false;
+    }
+    const quint64 id = controller_->requestDecompileAll();
+    if (id == 0) {
+        statusBar()->showMessage(
+            QStringLiteral("No functions to export"), 5000);
+        return false;
+    }
+    pendingExportPath_ = path;
+    exportAllRunning_ = true;
+    if (exportAllAct_) exportAllAct_->setEnabled(false);
+    statusBar()->showMessage(
+        QStringLiteral("Decompiling all functions for export…"), 5000);
+    return true;
+}
+
+void MainWindow::onExportAllProgress(int done, int total) {
+    if (!exportAllRunning_) return;
+    statusBar()->showMessage(
+        QStringLiteral("Decompiling all functions: %1/%2")
+            .arg(done)
+            .arg(total));
+}
+
+void MainWindow::onExportAllFinished(bool ok, const QString& text,
+                                     const QString& error, int exported,
+                                     int failed) {
+    if (!exportAllRunning_) return;  // stale/superseded delivery
+    exportAllRunning_ = false;
+    if (exportAllAct_) exportAllAct_->setEnabled(true);
+    const QString path = pendingExportPath_;
+    pendingExportPath_.clear();
+
+    if (!ok) {
+        statusBar()->showMessage(
+            QStringLiteral("Export failed: %1").arg(error), 10000);
+        return;
+    }
+    QFile out(path);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        statusBar()->showMessage(
+            QStringLiteral("Export failed: cannot write %1").arg(path),
+            10000);
+        return;
+    }
+    const QByteArray bytes = text.toUtf8();
+    const bool wrote = out.write(bytes) == bytes.size();
+    out.close();
+    if (!wrote) {
+        statusBar()->showMessage(
+            QStringLiteral("Export failed: write error on %1").arg(path),
+            10000);
+        return;
+    }
+    statusBar()->showMessage(
+        QStringLiteral("Exported %1 functions (%2 failed) to %3")
+            .arg(exported)
+            .arg(failed)
+            .arg(path),
+        failed ? 10000 : 8000);
 }
 
 void MainWindow::onAnalysisFinished(bool ok, const QString& error) {

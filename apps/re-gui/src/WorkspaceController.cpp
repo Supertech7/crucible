@@ -1087,6 +1087,105 @@ quint64 WorkspaceController::requestCompare(dc::Addr a, dc::Addr b) {
     return id;
 }
 
+quint64 WorkspaceController::requestDecompileAll() {
+    if (!view_) return 0;
+
+    // Snapshot the inventory here on the GUI thread: view_ is stable
+    // (openImage runs on this thread too), so the worker never has to
+    // touch it outside a queryLock_ read hold. Dedup by entry address —
+    // a symbol row and a discovered row can share one.
+    QList<FunctionInfo> funcs = functions();
+    {
+        std::set<dc::Addr> seen;
+        QList<FunctionInfo> uniq;
+        uniq.reserve(funcs.size());
+        for (const FunctionInfo& f : funcs) {
+            if (seen.insert(f.addr).second) uniq.append(f);
+        }
+        funcs = std::move(uniq);
+    }
+    if (funcs.isEmpty()) return 0;
+
+    const quint64 id = ++nextQueryId_;
+    const quint64 gen = queryGen_;
+    lastExportReq_ = id;
+    const QString imageName = imagePath_;
+    const int total = static_cast<int>(funcs.size());
+
+    queryPool_.start(new QueryJob(
+        [this, funcs = std::move(funcs), id, gen, imageName,
+         total]() mutable {
+            QString out;
+            out += QStringLiteral(
+                       "/* decompiled by re-gui from %1 — %2 functions */\n\n")
+                       .arg(imageName)
+                       .arg(total);
+            int done = 0;
+            int exported = 0;
+            int failed = 0;
+            QString firstErr;
+            for (const FunctionInfo& f : funcs) {
+                std::optional<dc::EmitDocument> doc;
+                QString err;
+                {
+                    // One function at a time: the read hold covers only
+                    // this decompile, so openImage's write side can
+                    // interleave between functions.
+                    QReadLocker locker(&queryLock_);
+                    doc = decompileFunction(f.addr, &err);
+                }
+                if (doc) {
+                    ++exported;
+                    out += QString::fromStdString(doc->text);
+                    if (!out.endsWith(QLatin1Char('\n')))
+                        out += QLatin1Char('\n');
+                    out += QLatin1Char('\n');
+                } else {
+                    ++failed;
+                    if (firstErr.isEmpty()) firstErr = err;
+                    out += QStringLiteral(
+                               "/* %1 @ 0x%2: decompile failed — %3 */\n\n")
+                               .arg(f.name)
+                               .arg(f.addr, 0, 16)
+                               .arg(err);
+                }
+                ++done;
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, id, gen, done, total]() {
+                        if (gen != queryGen_ || id != lastExportReq_) return;
+                        emit exportAllProgress(done, total);
+                    },
+                    Qt::QueuedConnection);
+                // Abort promptly on image swap: a short read-lock probe
+                // observes the generation without waiting behind the
+                // next (potentially long) decompile.
+                {
+                    QReadLocker locker(&queryLock_);
+                    if (gen != queryGen_) return;
+                }
+            }
+            QMetaObject::invokeMethod(
+                this,
+                [this, id, gen, out = std::move(out), exported, failed,
+                 total, firstErr = std::move(firstErr)]() mutable {
+                    if (gen != queryGen_ || id != lastExportReq_) return;
+                    const QString err =
+                        failed
+                            ? QStringLiteral("%1 of %2 functions failed "
+                                             "(first: %3)")
+                                  .arg(failed)
+                                  .arg(total)
+                                  .arg(firstErr)
+                            : QString();
+                    emit exportAllFinished(true, out, err, exported,
+                                           failed);
+                },
+                Qt::QueuedConnection);
+        }));
+    return id;
+}
+
 quint64 WorkspaceController::requestBytes(dc::Addr addr,
                                           quint64 length) {
     if (!view_ || length == 0) return 0;
