@@ -1562,6 +1562,7 @@ add_test(NAME dc_interp_trace_tests COMMAND dc_interp_trace_tests)
 # link the engine. dc_bsim_tests above keeps passing — it resolves the same
 # symbols through libdc now.
 target_sources(dc PRIVATE src/bsim.cpp)
+target_sources(dc PRIVATE src/bsim_index.cpp)
 
 # --diff A B: BSim-lite binary-similarity report (feature extraction over
 # buildFunction-lifted IR + matchFunctions). Self-contained EOF block.

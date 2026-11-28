@@ -159,6 +159,25 @@ def main():
     doc = json.loads(proc.stdout)
     if any(m.get("score", 0) < 1.0 for m in doc["matches"]):
         fail("--diff-json ignored --min-score")
+    # --diff-lsh: LSH-indexed candidate retrieval with identical pair
+    # scoring — self-match must still produce exact score=1.000 rows
+    # (identical feature sets share every band, plus the exact-hash
+    # pre-pass covers degenerate features).
+    proc = run(decomp, ["--diff", str(elf), str(elf), "--diff-lsh"])
+    rows = [l for l in proc.stdout.splitlines() if " <-> " in l]
+    if not any("score=1.000" in r and "exact" in r for r in rows):
+        fail("--diff-lsh self-match produced no exact 1.000 rows")
+    proc = run(decomp, ["--diff", str(elf), str(elf),
+                        "--diff-lsh", "--diff-json"])
+    doc = json.loads(proc.stdout)
+    if doc.get("engine") != "lsh":
+        fail("--diff-json did not report engine=lsh under --diff-lsh")
+    if not any(m.get("exact") and m.get("score") == 1.0
+               for m in doc["matches"]):
+        fail("--diff-lsh json self-match produced no exact rows")
+    if doc.get("misses"):
+        fail("--diff-lsh self-match reported misses")
+
     bad = subprocess.run([str(decomp), "--diff", str(elf)],
                          capture_output=True, text=True)
     if bad.returncode == 0:

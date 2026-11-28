@@ -460,6 +460,57 @@ std::vector<Match> matchFunctions(
 }
 
 // ---------------------------------------------------------------------------
+// Pairwise scoring (index-driven matching, --diff-lsh)
+// ---------------------------------------------------------------------------
+
+bool scoreFunctionPair(const FuncFeature& q, const FuncFeature& c,
+                       const BsimMatchOptions& opt, Match& out) {
+    out = Match{};
+    if (q.arch != c.arch) return false;
+
+    // Exact-hash shortcut — identical policy to matchFunctions pass 1:
+    // hash equality is necessary but not sufficient, so the token
+    // streams themselves must compare equal. Bypasses minTokens.
+    if (opt.useExactHash && q.exactHash == c.exactHash &&
+        q.tokens == c.tokens) {
+        out.score = 1.0;
+        out.recall = 1.0;
+        out.coverage = 1.0;
+        out.direction = MatchDirection::kBoth;
+        out.exact = true;
+        return true;
+    }
+
+    // Same effective lengths and token cap as matchFunctions pass 2.
+    const size_t qn = std::min(q.tokens.size(), kMaxLcsTokens);
+    const size_t cn = std::min(c.tokens.size(), kMaxLcsTokens);
+    if (qn == 0 || cn == 0) return false;
+    if (opt.minTokens != 0 &&
+        (qn < opt.minTokens || cn < opt.minTokens))
+        return false;
+
+    std::vector<uint64_t> qt, ct;
+    qt.reserve(qn);
+    ct.reserve(cn);
+    for (size_t i = 0; i < qn; ++i) qt.push_back(hashToken(q.tokens[i]));
+    for (size_t i = 0; i < cn; ++i) ct.push_back(hashToken(c.tokens[i]));
+
+    const size_t lcs = lcsLen(qt, ct);
+    if (lcs == 0) return false;
+
+    const double recall = static_cast<double>(lcs) / static_cast<double>(qn);
+    const double coverage =
+        static_cast<double>(lcs) / static_cast<double>(cn);
+    out.score = 2.0 * static_cast<double>(lcs) /
+                static_cast<double>(qn + cn);
+    out.recall = recall;
+    out.coverage = coverage;
+    out.direction = classifyDirection(recall, coverage, opt.minScore);
+    out.exact = false;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Match statistics
 // ---------------------------------------------------------------------------
 

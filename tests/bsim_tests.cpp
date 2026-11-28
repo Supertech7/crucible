@@ -7,6 +7,7 @@
 // needed. See CMakeLists.txt EOF block.
 
 #include "dc/bsim.hpp"
+#include "dc/bsim_index.hpp"
 
 #include "dc/ir.hpp"
 
@@ -431,6 +432,106 @@ void testCaps() {
         CHECK(ms[i - 1].score >= ms[i].score);
 }
 
+// BsimIndex: MinHash/LSH top-K retrieval over FuncFeature-derived
+// feature sets — identical streams score 1.0, mutants outrank unrelated
+// bodies, remove() drops entries, and queries are deterministic.
+void testBsimIndex() {
+    dc::BsimIndex idx;
+    idx.insertFunc(10, featOf(makeFn("alpha", 0x1000, bodyA())));
+    idx.insertFunc(20, featOf(makeFn("beta", 0x2000, bodyB())));   // same tokens
+    idx.insertFunc(30, featOf(makeFn("gamma", 0x3000, bodyMutant())));
+    idx.insertFunc(40, featOf(makeFn("delta", 0x4000, bodyOther())));
+    CHECK(idx.size() == 4);
+
+    // Query with a feature set that was never inserted (same shapes).
+    // LSH recall is probabilistic for non-identical sets, but identical
+    // feature sets share every band key, so the two identical-token
+    // entries are guaranteed candidates at score 1.0.
+    FuncFeature q = featOf(makeFn("query", 0x9000, bodyA()));
+    auto hits = idx.queryFunc(q, 4);
+    CHECK(hits.size() >= 2);
+    if (hits.size() < 2) return;
+    CHECK(hits[0].score == 1.0);
+    CHECK(hits[0].id == 10);
+    CHECK(hits[1].score == 1.0);
+    CHECK(hits[1].id == 20);
+    // Any further hits are score-ordered; the unrelated body can only
+    // appear with a low score.
+    for (size_t i = 2; i < hits.size(); ++i) {
+        CHECK(hits[i - 1].score >= hits[i].score);
+        if (hits[i].id == 40) CHECK(hits[i].score < 0.6);
+    }
+
+    // Sorted by (score desc, id asc) and deterministic across calls.
+    for (size_t i = 1; i < hits.size(); ++i) {
+        CHECK(hits[i - 1].score > hits[i].score ||
+              (hits[i - 1].score == hits[i].score &&
+               hits[i - 1].id < hits[i].id));
+    }
+    auto again = idx.queryFunc(q, 4);
+    CHECK(again.size() == hits.size());
+    for (size_t i = 0; i < hits.size(); ++i) {
+        CHECK(again[i].id == hits[i].id);
+        CHECK(again[i].score == hits[i].score);
+    }
+
+    // remove() drops the entry from future queries.
+    CHECK(idx.remove(20));
+    CHECK(idx.size() == 3);
+    auto after = idx.queryFunc(q, 4);
+    for (const dc::BsimHit& h : after) CHECK(h.id != 20);
+    CHECK(!idx.remove(999));
+
+    // Empty inputs never produce hits.
+    CHECK(idx.query({}, 4).empty());
+    dc::Function emptyFn;
+    emptyFn.name = "empty";
+    CHECK(idx.queryFunc(featOf(emptyFn), 4).empty());
+}
+
+// scoreFunctionPair: the pairwise verification half of index-driven
+// matching — identical streams score exact 1.0, mutants score high
+// non-exact, cross-arch/below-floor pairs are rejected, and sub-floor
+// scores are still returned for closest-miss reporting.
+void testScoreFunctionPair() {
+    FuncFeature qa = featOf(makeFn("qa", 0x1000, bodyA()));
+    FuncFeature qb = featOf(makeFn("qb", 0x2000, bodyB()));    // same tokens
+    FuncFeature qc = featOf(makeFn("qc", 0x3000, bodyMutant()));
+    FuncFeature qd = featOf(makeFn("qd", 0x4000, bodyOther()));
+    FuncFeature qx = featOf(makeFn("qx", 0x5000, bodyA()), ArchId::X64);
+
+    dc::BsimMatchOptions opt;  // defaults: minScore 0.5, minTokens 3
+    dc::Match m;
+
+    CHECK(dc::scoreFunctionPair(qa, qb, opt, m));
+    CHECK(m.exact);
+    CHECK(m.score == 1.0 && m.recall == 1.0 && m.coverage == 1.0);
+    CHECK(m.direction == MatchDirection::kBoth);
+
+    CHECK(dc::scoreFunctionPair(qa, qc, opt, m));
+    CHECK(!m.exact);
+    CHECK(m.score > 0.7 && m.score < 1.0);
+
+    // Unrelated logic: either incomparable (lcs 0) or far below floor.
+    if (dc::scoreFunctionPair(qa, qd, opt, m)) CHECK(m.score < 0.5);
+
+    // Cross-arch pairs are never comparable.
+    CHECK(!dc::scoreFunctionPair(qa, qx, opt, m));
+
+    // minTokens floor blocks short non-identical pairs (exact bypasses).
+    FuncFeature two = featOf(makeFn("two", 0x6000, {"add a0, a1, a2", "ret"}));
+    FuncFeature twoMut =
+        featOf(makeFn("twom", 0x7000, {"sub a0, a1, a2", "ret"}));
+    CHECK(!dc::scoreFunctionPair(two, twoMut, opt, m));
+
+    // A lowered floor lets the same pair score (and stay sub-1.0).
+    dc::BsimMatchOptions loose;
+    loose.minTokens = 1;
+    loose.anchorLen = 1;
+    CHECK(dc::scoreFunctionPair(two, twoMut, loose, m));
+    CHECK(!m.exact && m.score < 1.0);
+}
+
 }  // namespace
 
 int main() {
@@ -446,6 +547,8 @@ int main() {
     testMatchStats();
     testMisses();
     testCaps();
+    testBsimIndex();
+    testScoreFunctionPair();
 
     if (failures == 0) {
         std::printf("bsim tests: all checks passed\n");

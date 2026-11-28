@@ -424,6 +424,12 @@ struct CliOptions {
     // --diff-json: emit the --diff report as machine-readable JSON on
     // stdout instead of the text table (see runDiff in diffcli.cpp).
     bool diffJson = false;
+    // --diff-lsh: generate match candidates through BsimIndex
+    // (MinHash/LSH band retrieval) instead of matchFunctions' exhaustive
+    // anchor index, then verify each pair with scoreFunctionPair — the
+    // same LCS/Dice scoring. Faster on large feature sets; may miss
+    // pairs that share no LSH band (identical streams always match).
+    bool diffLsh = false;
     // --sig FILE: a FLIRT-style function-signature corpus (binary DCSG or
     // "DCSG 1" text, dc/sig.hpp). Matched names fill synthesized
     // sub_*/entry fallbacks only — symbol/DWARF/--load/--rename names

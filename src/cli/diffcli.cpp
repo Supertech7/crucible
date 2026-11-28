@@ -26,7 +26,11 @@
 
 #include "dc/arch_backend.hpp"  // x64Backend/arm64Backend self-registration
 #include "dc/bsim.hpp"
+#include "dc/bsim_index.hpp"
 #include "dc/image.hpp"
+
+#include <algorithm>
+#include <unordered_map>
 
 namespace dc {
 namespace clidetail {
@@ -154,6 +158,110 @@ std::vector<dc::FuncFeature> extractDiffFeatures(
     return feats;
 }
 
+// --diff-lsh matching: BsimIndex (MinHash/LSH) over the candidate
+// features generates candidate pairs; each is verified with
+// scoreFunctionPair — the same LCS/Dice model matchFunctions uses, so
+// emitted Match rows are identical in shape. Identical feature sets
+// share every LSH band, so exact matches are never lost; pairs sharing
+// no band are never verified — that recall trade-off is the point of
+// the flag (sub-second candidate retrieval on large images). Output
+// ordering/capping/misses mirror matchFunctions' contract.
+std::vector<dc::Match> diffLshMatches(
+    const std::vector<dc::FuncFeature>& queries,
+    const std::vector<dc::FuncFeature>& candidates,
+    const dc::BsimMatchOptions& opt, std::vector<dc::Match>* misses) {
+    std::vector<dc::Match> matches;
+
+    // Exact-hash pre-pass — identical policy to matchFunctions pass 1.
+    // Runs before LSH retrieval so degenerate features (empty or tiny
+    // token streams the index never bands) still pair at score 1.0, and
+    // so identical pairs are emitted exactly once (the LSH loop below
+    // skips scoreFunctionPair results flagged exact).
+    if (opt.useExactHash) {
+        std::unordered_map<uint64_t, std::vector<size_t>> byHash;
+        byHash.reserve(candidates.size() * 2);
+        for (size_t j = 0; j < candidates.size(); ++j)
+            byHash[candidates[j].exactHash].push_back(j);
+        for (size_t i = 0; i < queries.size(); ++i) {
+            auto it = byHash.find(queries[i].exactHash);
+            if (it == byHash.end()) continue;
+            for (size_t j : it->second) {
+                if (candidates[j].arch != queries[i].arch) continue;
+                if (candidates[j].tokens != queries[i].tokens) continue;
+                dc::Match m;
+                m.queryIndex = i;
+                m.candidateIndex = j;
+                m.score = 1.0;
+                m.recall = 1.0;
+                m.coverage = 1.0;
+                m.direction = dc::MatchDirection::kBoth;
+                m.exact = true;
+                matches.push_back(std::move(m));
+            }
+        }
+    }
+
+    dc::BsimIndex idx;
+    for (size_t j = 0; j < candidates.size(); ++j)
+        idx.insertFunc(static_cast<uint64_t>(j), candidates[j]);
+
+    std::vector<dc::Match> qMiss(queries.size());
+    std::vector<uint8_t> hasMiss(queries.size(), 0);
+    unsigned verifications = 0;
+    for (size_t i = 0; i < queries.size(); ++i) {
+        // k = candidates.size() retrieves every band-sharing entry
+        // (each id appears once); hits arrive MinHash-score ordered, so
+        // the verification budget spends itself on the best candidates
+        // first when the posting union overflows maxCandidates.
+        const auto hits = idx.queryFunc(queries[i], candidates.size());
+        for (const dc::BsimHit& h : hits) {
+            if (verifications >= opt.maxVerifications) break;
+            ++verifications;
+            const size_t j = static_cast<size_t>(h.id);
+            if (j >= candidates.size()) continue;
+            dc::Match m;
+            if (!dc::scoreFunctionPair(queries[i], candidates[j], opt, m))
+                continue;
+            if (m.exact) continue;  // already emitted by the pre-pass
+            m.queryIndex = i;
+            m.candidateIndex = j;
+            if (m.score < opt.minScore) {
+                dc::Match& mm = qMiss[i];
+                if (!hasMiss[i] || m.score > mm.score ||
+                    (m.score == mm.score && j < mm.candidateIndex)) {
+                    mm = m;
+                    hasMiss[i] = 1;
+                }
+                continue;
+            }
+            matches.push_back(std::move(m));
+        }
+        if (verifications >= opt.maxVerifications) break;
+    }
+
+    std::sort(matches.begin(), matches.end(),
+              [](const dc::Match& a, const dc::Match& b) {
+                  if (a.score != b.score) return a.score > b.score;
+                  if (a.queryIndex != b.queryIndex)
+                      return a.queryIndex < b.queryIndex;
+                  return a.candidateIndex < b.candidateIndex;
+              });
+    if (matches.size() > opt.maxResults) matches.resize(opt.maxResults);
+
+    if (misses) {
+        misses->clear();
+        misses->reserve(queries.size());
+        for (size_t i = 0; i < queries.size(); ++i)
+            if (hasMiss[i]) misses->push_back(std::move(qMiss[i]));
+        std::sort(misses->begin(), misses->end(),
+                  [](const dc::Match& a, const dc::Match& b) {
+                      if (a.score != b.score) return a.score > b.score;
+                      return a.queryIndex < b.queryIndex;
+                  });
+    }
+    return matches;
+}
+
 const char* directionName(dc::MatchDirection d) {
     switch (d) {
         case dc::MatchDirection::kForward: return "forward";
@@ -237,7 +345,9 @@ void printDiffJson(const CliOptions& opt, const DiffSide& a,
               << "\", \"arch\": " << static_cast<int>(b.arch)
               << ", \"functions\": " << featsB.size() << "},\n";
     std::cout << "  \"minScore\": " << jsonNum(opt.diffMinScore)
-              << ", \"limit\": " << limit << ",\n";
+              << ", \"limit\": " << limit
+              << ", \"engine\": \"" << (opt.diffLsh ? "lsh" : "anchors")
+              << "\",\n";
     std::cout << "  \"matches\": [\n";
     for (size_t i = 0; i < matches.size(); ++i) {
         const dc::Match& m = matches[i];
@@ -353,8 +463,12 @@ int runDiff(const CliOptions& opt) {
     dc::BsimMatchOptions mopt;
     mopt.minScore = opt.diffMinScore;
     std::vector<dc::Match> misses;
+    // --diff-lsh swaps the exhaustive anchor-index candidate generation
+    // for BsimIndex band retrieval; pair scoring is identical either
+    // way (scoreFunctionPair mirrors matchFunctions' verification).
     const std::vector<dc::Match> matches =
-        dc::matchFunctions(featsA, featsB, mopt, &misses);
+        opt.diffLsh ? diffLshMatches(featsA, featsB, mopt, &misses)
+                    : dc::matchFunctions(featsA, featsB, mopt, &misses);
     const dc::MatchStats stats =
         dc::summarizeMatches(featsA, featsB, matches);
 
@@ -375,7 +489,9 @@ int runDiff(const CliOptions& opt) {
     }
     std::cerr << "diff: " << opt.diffPathA << " (" << featsA.size()
               << " features) <-> " << opt.diffPathB << " ("
-              << featsB.size() << " features): " << matches.size()
+              << featsB.size() << " features)"
+              << (opt.diffLsh ? " [lsh]" : "")
+              << ": " << matches.size()
               << " matches (min-score=" << opt.diffMinScore
               << ", limit=" << limit << ")"
               << " [matched " << stats.matchedQueries << "/" << stats.queries

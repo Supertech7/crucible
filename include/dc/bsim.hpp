@@ -157,6 +157,22 @@ std::vector<Match> matchFunctions(
     const BsimMatchOptions& opt = {},
     std::vector<Match>* misses = nullptr);
 
+// Scores ONE query/candidate pair with the same model matchFunctions
+// uses: the exact-hash shortcut (identical token streams -> score 1.0,
+// exact=true, bypassing minTokens) and otherwise the anchor-pass-2
+// verification — token hashes capped at kMaxLcsTokens, the minTokens
+// floor, LCS length, Dice score, recall/coverage, and direction
+// classified against opt.minScore. Returns false when the pair is not
+// comparable (arch mismatch, below the token floor, or lcs == 0).
+// On success `out` carries score/recall/coverage/direction/exact but
+// NOT queryIndex/candidateIndex (the caller owns pair identity) — and
+// the score may be below opt.minScore; filtering is the caller's job
+// (closest-miss reporting needs the sub-threshold scores). This is the
+// verification half of an index-driven matcher: BsimIndex
+// (bsim_index.hpp) supplies candidate pairs, this supplies the score.
+bool scoreFunctionPair(const FuncFeature& q, const FuncFeature& c,
+                       const BsimMatchOptions& opt, Match& out);
+
 // Aggregate statistics over a matchFunctions() result set — used by the
 // --diff report (and any other consumer) to summarize matched vs
 // unmatched coverage without re-walking the match vector. Pure function
