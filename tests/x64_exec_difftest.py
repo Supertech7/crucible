@@ -1479,16 +1479,14 @@ def main():
             failures += 1
             continue
         checked += 1
-        if ours.get('smc') or uni.get('smc'):
-            # Self-modifying code: dc reports whether a store touched
-            # the exec head (SMC line); Unicorn's residual TB-restart
+        if uni.get('smc'):
+            # Self-modifying code: Unicorn's residual TB-restart
             # double-execution shows up as a duplicated pc. The
             # per-insn TB flush in run_unicorn makes Unicorn's side
-            # correct, but dc's own re-decode of self-modified bytes
-            # is the least-verified oracle path (a real dc divergence
-            # was observed on such a case: C1 /n r/m,imm8 rotates skip
-            # the unmapped-EA fault entirely), so dc-flagged cases stay
-            # conservatively skipped.
+            # correct; dc's own re-decode of self-modified bytes is
+            # now verified too (the C1-rotate unmapped-EA skip found
+            # here was fixed in the lifter), so only Unicorn-flagged
+            # cases stay skipped.
             smc_skipped += 1
             continue
         if coarse(ours.get('outcome', '')) == 'FAULT' and \

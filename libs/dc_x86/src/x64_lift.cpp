@@ -1954,7 +1954,16 @@ struct Lifter {
         uint64_t cntVal;
         ExprPtr cntExpr;
         countInfo(cntIsConst, cntVal, cntExpr, cntMask);
-        if (cntIsConst && cntVal == 0) return true;  // no-op, flags kept
+        // Masked count of 0 leaves dst and ALL flags unchanged. A
+        // register dst needs no code at all, but a MEMORY r/m operand
+        // is still read (and written back unchanged) — the CPU faults
+        // on a bad EA even when the rotate amount is 0 (verified vs
+        // Unicorn: `rcl dword [bad],0x20` on w32 faults; same fix as
+        // the shift path below).
+        if (cntIsConst && cntVal == 0) {
+            if (d.type != ZYDIS_OPERAND_TYPE_MEMORY) return true;
+            return writeDst(d, std::move(pA), w);
+        }
 
         ExprPtr cntM = cntIsConst ? imm(static_cast<int64_t>(cntVal))
                                   : cntExpr;
@@ -2021,19 +2030,26 @@ struct Lifter {
         uint64_t cntVal;
         ExprPtr cntExpr;
         countInfo(cntIsConst, cntVal, cntExpr, cntMask);
-        if (cntVal == 0 && cntIsConst) return true;
+        // Snapshot the operand once up front: needed by every path
+        // below, and a masked-to-0 count on a MEMORY dst still performs
+        // the read+write-back (bad EA must fault — verified vs
+        // Unicorn on `rcl dword [bad],0x20`).
+        ExprPtr pA = readOpPattern(d, w);
+        if (!pA) return false;
+        if (cntVal == 0 && cntIsConst) {
+            if (d.type != ZYDIS_OPERAND_TYPE_MEMORY) return true;
+            return writeDst(d, std::move(pA), w);
+        }
         const bool isRcl = (m == ZYDIS_MNEMONIC_RCL);
         if (!cntIsConst) {
             // CL-count rcl/rcr: the {CF:v} pair is a (w+1)-bit state and
             // each step is a rotate-by-1 of that state, so a masked
             // count c is a single rotate by c mod (w+1). Build it
             // directly instead of unrolling (the count is data-
-            // dependent). The operand is snapshotted into the scratch
-            // pseudo first so a memory dst is loaded exactly once
-            // (pre-insn image) rather than per unrolled step.
+            // dependent). The operand (already read once up front) is
+            // snapshotted into the scratch pseudo so a memory dst is
+            // loaded exactly once (pre-insn image).
             const int W = w + 1;
-            ExprPtr pA = readOpPattern(d, w);
-            if (!pA) return false;
             assign(kScratchReg, std::move(pA));
             // Snapshot the incoming CF as well: `S` is re-evaluated by
             // the OF and writeDst stmts, which run AFTER the CF assign
@@ -2085,9 +2101,8 @@ struct Lifter {
         // re-read by the Load nodes embedded in `lastV` (the rotated
         // value must come from the pre-insn memory image). For a
         // register dst this also pins the pre-insn value explicitly
-        // instead of relying on gprShadow_.
-        ExprPtr pA = readOpPattern(d, w);
-        if (!pA) return false;
+        // instead of relying on gprShadow_. (pA was read once up front —
+        // see the masked-count-0 path above.)
         assign(kScratchReg, std::move(pA));
         assign(kScratchReg2, flagVal(kFlagCF));
         // Bounded unroll threading both the value AND the carry through
@@ -2162,7 +2177,13 @@ struct Lifter {
         uint64_t cntVal;
         ExprPtr cntExpr;
         countInfo(cntIsConst, cntVal, cntExpr, cntMask);
-        if (cntIsConst && cntVal == 0) return true;  // no-op
+        // Masked count of 0 leaves dst and ALL flags unchanged. A
+        // MEMORY dst is still read and written back — a bad EA must
+        // fault (same contract as the shift/rotate paths).
+        if (cntIsConst && cntVal == 0) {
+            if (d.type != ZYDIS_OPERAND_TYPE_MEMORY) return true;
+            return writeDst(d, std::move(pD), w);
+        }
 
         ExprPtr cntM = cntIsConst ? imm(static_cast<int64_t>(cntVal))
                                   : cntExpr;
