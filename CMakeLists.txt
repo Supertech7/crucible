@@ -166,11 +166,11 @@ add_executable(riscv-decomp
 # dc_arm for AArch64 Mach-O/PE images: each backend self-registers with
 # backendFor() from a static initializer (imagepipe.cpp touches the
 # backend singletons to force the static-lib objects to be pulled).
-# dc_arm_emu/dc_x64_emu provide the Arm64Emu/X64Emu execution engines
-# behind --image --emulate (defined later in this file; CMake resolves
-# target names at generate time).
+# dc_arm_emu/dc_x64_emu/dc_rv64_emu provide the Arm64Emu/X64Emu/Rv64Emu
+# execution engines behind --image --emulate/--gdb (defined later in this
+# file; CMake resolves target names at generate time).
 target_link_libraries(riscv-decomp PRIVATE dc dc_x86 dc_arm dc_arm_emu
-                                        dc_x64_emu dc_gdbemu)
+                                        dc_x64_emu dc_rv64_emu dc_gdbemu)
 
 if(MINGW)
     # Keep the tools self-contained when built with the MinGW toolchain.
@@ -1680,7 +1680,9 @@ endif()
 target_sources(dc PRIVATE src/retrace.cpp)
 
 add_executable(dc_retrace_tests tests/retrace_tests.cpp)
-target_link_libraries(dc_retrace_tests PRIVATE dc)
+# dc_gdbemu adds the Arm64Emu/X64Emu .retrace round-trip coverage
+# (src/retrace64.cpp); it PUBLIC-links dc_arm_emu/dc_x64_emu.
+target_link_libraries(dc_retrace_tests PRIVATE dc dc_gdbemu)
 if(MINGW)
     target_link_options(dc_retrace_tests PRIVATE -static-libgcc -static-libstdc++)
     get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
@@ -2180,7 +2182,7 @@ endif()
 add_library(dc_gdbemu STATIC src/gdbemu_adapters.cpp)
 target_include_directories(dc_gdbemu PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(dc_gdbemu PUBLIC dc_arm_emu dc_x64_emu)
+target_link_libraries(dc_gdbemu PUBLIC dc_arm_emu dc_x64_emu dc_rv64_emu)
 
 # ===========================================================================
 # dc_fuzz coverage extension round 3: tests/fuzz/fuzz_driver.cpp now also
@@ -2220,3 +2222,29 @@ if(DC_FUZZ_SANITIZE)
         target_link_options(dc_gdbemu PRIVATE -fsanitize=address,undefined)
     endif()
 endif()
+
+# ===========================================================================
+# .retrace import/export for the 64-bit engines (Arm64Emu/X64Emu):
+# src/retrace64.cpp converts the engines' delta undo traces to/from the
+# arch-generic section-5 payload in src/retrace.cpp (lib dc) and installs
+# them via Arm64Emu/X64Emu::importTrace. Lives in dc_gdbemu for the same
+# static-lib-cycle reason as gdbemu_adapters.cpp. Self-contained EOF
+# block; existing lines untouched.
+# ===========================================================================
+target_sources(dc_gdbemu PRIVATE src/retrace64.cpp)
+
+# ===========================================================================
+# RV64 execution engine (Rv64Emu): fetch -> rv64Backend().decode ->
+# liftDecoded -> interpret (src/riscv64_interp.cpp). Own library for the
+# same static-lib-cycle reason as dc_arm_emu/dc_x64_emu: it consumes the
+# dc_arch rv64 backend, which reaches back into dc. Its semantic core is
+# shared with the tests/rv64_emu_run.cpp difftest oracle (which keeps its
+# own copy on purpose). dc_gdbemu PUBLIC-links it above so Rv64GdbEmu and
+# the --image/--gdb CLI consumers get the transitive dc_arch/dc chain.
+# Self-contained EOF block; existing lines untouched.
+# ===========================================================================
+add_library(dc_rv64_emu STATIC src/riscv64_interp.cpp)
+target_include_directories(dc_rv64_emu PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/dc_arch/include)
+target_link_libraries(dc_rv64_emu PUBLIC dc_arch)

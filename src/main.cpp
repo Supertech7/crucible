@@ -3,6 +3,7 @@
 #include "dc/arm64_interp.hpp"
 #include "dc/gdbtcp.hpp"
 #include "dc/image.hpp"
+#include "dc/riscv64_interp.hpp"
 #include "dc/x64_interp.hpp"
 
 #include <cstdlib>  // std::strtod (--min-score)
@@ -112,12 +113,15 @@ void usage() {
                  "                    with --raw ADDR. Decompile backends exist\n"
                  "                    for RV32/RV64, AArch64 and x86-64 images;\n"
                  "                    other arches fail cleanly. --emulate runs\n"
-                 "                    AArch64 and x86-64 images (Arm64Emu/\n"
-                 "                    X64Emu) and RV32 ELF/raw inputs; other\n"
-                 "                    arches are rejected. Unsupported with\n"
-                 "                    --image:\n"
-                 "                    --load/--save/--trace/--replay/\n"
-                 "                    --rewind/--search/--search-in/\n"
+                 "                    AArch64, x86-64 and RV64 images\n"
+                 "                    (Arm64Emu/X64Emu/Rv64Emu) and RV32\n"
+                 "                    ELF/raw inputs; other\n"
+                 "                    arches are rejected. --trace/--replay/\n"
+                 "                    --rewind work with --emulate on\n"
+                 "                    AArch64 and x86-64 images only.\n"
+                 "                    Unsupported with --image:\n"
+                 "                    --load/--save/\n"
+                 "                    --search/--search-in/\n"
                  "                    --xrefs/--refs/--list-callees/--list-callers/\n"
                  "                    --path/--dot/--transitive/--db-decompile\n"
                  "                    (ELF32-only features)\n"
@@ -135,7 +139,8 @@ void usage() {
                  "                    run FUNC in the target's interpreter\n"
                  "                    (RV32IMC on ELF inputs; Arm64Emu on\n"
                  "                    AArch64 --image inputs, X64Emu on\n"
-                 "                    x86-64 --image inputs); up to 8\n"
+                 "                    x86-64 --image inputs, Rv64Emu on\n"
+                 "                    RV64 --image inputs); up to 8\n"
                  "                    numeric args go to the ABI argument\n"
                  "                    registers (a0..a7 / x0..x7 / rdi..)\n"
                  "  --gdb PORT        start a GDB Remote Serial Protocol server\n"
@@ -1169,9 +1174,10 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
 //     --rename/stripped discovery behave exactly like --emulate), an
 //     RV32 dc::Emulator, Rv32GdbEmu.
 //   * --image: the generic BinaryImage loader; arch dispatch picks
-//     Arm64Emu+Arm64GdbEmu (AArch64), X64Emu+X64GdbEmu (x86-64), or a
-//     side ElfFile->Emulator for RV32 ELF/raw inputs (same as
-//     runImageEmulate). Other arches have no engine and fail cleanly.
+//     Arm64Emu+Arm64GdbEmu (AArch64), X64Emu+X64GdbEmu (x86-64),
+//     Rv64Emu+Rv64GdbEmu (RV64), or a side ElfFile->Emulator for RV32
+//     ELF/raw inputs (same as runImageEmulate). Other arches have no
+//     engine and fail cleanly.
 //
 // Target resolution: a numeric --emulate/--func operand is used
 // verbatim; on the ELF32 path a name goes through resolveFunction,
@@ -1197,6 +1203,7 @@ int runGdbCli(CliOptions& opt, uint32_t port) {
     std::unique_ptr<dc::Emulator> rvEmu;
     std::unique_ptr<dc::Arm64Emu> a64Emu;
     std::unique_ptr<dc::X64Emu> x64Emu;
+    std::unique_ptr<dc::Rv64Emu> rv64Emu;
     std::unique_ptr<dc::GdbEmu> gdbEmu;
     dc::Addr entry = 0;
 
@@ -1251,6 +1258,16 @@ int runGdbCli(CliOptions& opt, uint32_t port) {
             gdbEmu = std::make_unique<dc::X64GdbEmu>(*x64Emu);
             break;
         }
+        case dc::ArchId::RV64: {
+            rv64Emu = std::make_unique<dc::Rv64Emu>();
+            if (!gdbMapImageSegments(img, *rv64Emu) ||
+                !gdbMapEmuStack(*rv64Emu)) {
+                std::cerr << "error: --gdb: failed to map image memory\n";
+                return 1;
+            }
+            gdbEmu = std::make_unique<dc::Rv64GdbEmu>(*rv64Emu);
+            break;
+        }
         case dc::ArchId::RV32: {
             // RV32 --image: the GDB stub's RV32 engine is the ELF32
             // Emulator, so reload through ElfFile exactly like
@@ -1276,7 +1293,7 @@ int runGdbCli(CliOptions& opt, uint32_t port) {
             std::cerr << "error: --gdb --image: no GDB stub support for "
                          "arch "
                       << static_cast<int>(img.arch()) << " (AArch64, "
-                         "x86-64, and RV32 are supported)\n";
+                         "x86-64, RV64, and RV32 are supported)\n";
             return 2;
         }
     } else {

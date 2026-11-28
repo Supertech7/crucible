@@ -16,18 +16,23 @@
 //     (arch-generic register mapping included). --load/--save project
 //     files remain rejected — they are fingerprint-bound to the ELF
 //     pipeline.
-//   * --trace/--replay/--rewind (the .retrace format is bound to the
-//     RV32 Emulator's trace ring), --search and the call-graph queries
+//   * --trace/--replay/--rewind (.retrace files) work with --emulate on
+//     AArch64 and x86-64 images: the engines' delta undo traces
+//     serialize through the arch-generic section-5 payload
+//     (src/retrace64.cpp). RV32/RV64 --image inputs reject them — the
+//     ELF32 retrace path is ElfFile-bound and Rv64Emu has no retrace
+//     glue. --search and the call-graph queries
 //     (--list-callees/--list-callers/--path/--dot/--transitive —
 //     buildCallGraph/describeDataRef/runSearch take ElfFile&),
 //     --xrefs/--refs, --db-decompile (db renames apply through
 //     ElfFile::renameSymbolAt) — all rejected at entry.
 //   * --emulate IS supported for arches with an execution engine:
 //     AArch64 and x86-64 images run Arm64Emu/X64Emu over the
-//     materialized segments plus a private stack; RV32 ELF/raw inputs
-//     reuse the ELF32 Emulator through a side ElfFile load. --gdb is
-//     supported for all three arches: GdbRspServer is generic over the
-//     GdbEmu interface (src/gdbrsp.cpp) with per-arch adapters in
+//     materialized segments plus a private stack; RV64 images run
+//     Rv64Emu the same way; RV32 ELF/raw inputs reuse the ELF32
+//     Emulator through a side ElfFile load. --gdb is supported for all
+//     four arches: GdbRspServer is generic over the GdbEmu interface
+//     (src/gdbrsp.cpp) with per-arch adapters in
 //     src/gdbemu_adapters.cpp.
 //
 // Supported: --func/--all/--with-callees/--depth/--jobs/--progress/
@@ -48,6 +53,7 @@
 #include "dc/arch_backend.hpp"
 #include "dc/arm64_interp.hpp"
 #include "dc/image.hpp"
+#include "dc/riscv64_interp.hpp"
 #include "dc/x64_interp.hpp"
 
 #include <atomic>
@@ -73,17 +79,14 @@ int rejectUnsupportedImageFlags(const CliOptions& opt) {
     if (!opt.savePath.empty())
         return bad("--save", "project files are bound to the ELF32 pipeline");
     // --emulate is NOT rejected here: it is dispatched per-architecture
-    // after the image loads (Arm64Emu/X64Emu for AArch64/x86-64, the
-    // ELF32 Emulator for RV32 ELF/raw inputs; other arches get a clean
-    // error in runImageEmulate).
-    if (!opt.tracePath.empty())
-        return bad("--trace", "requires --emulate on the ELF32 path "
-                               "(the image engines have no trace API)");
-    if (!opt.replayPath.empty())
-        return bad("--replay", "requires --emulate on the ELF32 path "
-                              "(the image engines have no retrace API)");
-    if (opt.rewindSet || opt.rewindToSet)
-        return bad("--rewind/--rewind-to", "requires --replay on the ELF32 path");
+    // after the image loads (Arm64Emu/X64Emu/Rv64Emu for
+    // AArch64/x86-64/RV64, the ELF32 Emulator for RV32 ELF/raw inputs;
+    // other arches get a clean error in runImageEmulate).
+    // --trace/--replay/--rewind are NOT rejected here either: they are
+    // --emulate modifiers handled per-arch in runImageEmulate
+    // (AArch64/x86-64 supported via the section-5 retrace payload;
+    // RV32/RV64 --image branches reject them). runCliParsed already
+    // enforces --emulate presence and flag mutual exclusion.
     if (opt.searchPattern)
         return bad("--search", "runSearch consumes ElfFile");
     if (opt.searchSection)
@@ -325,9 +328,10 @@ const ElfSymbol* resolveImageFunction(
 //
 // AArch64 and x86-64 images run Arm64Emu/X64Emu (src/arm64_interp.cpp,
 // src/x64_interp.cpp) directly over the image's materialized segments
-// plus a private stack region. RV32 ELF/raw inputs reuse the ELF32
-// Emulator through a side ElfFile load (the same object the non-image
-// path builds). Other arches have no engine and fail cleanly.
+// plus a private stack region; RV64 images run Rv64Emu
+// (src/riscv64_interp.cpp) the same way. RV32 ELF/raw inputs reuse the
+// ELF32 Emulator through a side ElfFile load (the same object the
+// non-image path builds). Other arches have no engine and fail cleanly.
 //
 // Both new engines take flat mapped regions — BinaryImage's segment
 // storage IS the flat memory image, so no ELF-specific fixup is needed
@@ -398,6 +402,149 @@ int reportImageEmuResult(bool ok, bool faulted, bool unsupported,
     return 1;
 }
 
+// ---------------------------------------------------------------------------
+// --trace/--replay/--rewind on --image --emulate (AArch64/x86-64).
+//
+// Mirrors the RV32 --emulate block in runPipeline (pipeline.cpp) but
+// over the 64-bit engines' delta traces: --trace records the run under
+// startTrace and saves the ring via dc::saveTrace (section-5 .retrace);
+// --replay re-runs the target to its end state (the live memory must
+// match the trace's final state for rewind()'s write-undo), loads the
+// file via loadArchTrace, installs the ring via replayTrace, prints a
+// summary, and demonstrates --rewind/--rewind-to on the loaded history.
+// ---------------------------------------------------------------------------
+
+// Stop classification shared by the traced-run and replay-prep paths:
+// the engines' step() codes map exactly like Arm64Emu::run/
+// X64Emu::run's Result flags (1 halt, -3 syscall/exception, -4
+// unsupported, -1/-2 fault/budget).
+struct ImageEmuStop {
+    bool ok = false;
+    bool faulted = false;
+    bool unsupported = false;
+    bool sys = false;
+    Addr pc = 0;
+    uint64_t steps = 0;
+    uint64_t ret = 0;   // architectural return register (x0/rax = id 1)
+};
+
+template <typename Emu>
+ImageEmuStop imageEmuStopFromRun(const typename Emu::Result& res,
+                                 const Emu& emu) {
+    ImageEmuStop s;
+    s.ok = res.ok;
+    s.faulted = res.faulted;
+    s.unsupported = res.unsupported;
+    s.sys = res.syscall;
+    s.pc = res.pc;
+    s.steps = res.steps;
+    s.ret = emu.reg(1);
+    return s;
+}
+
+template <typename Emu>
+ImageEmuStop imageEmuStepAll(Emu& emu) {
+    for (;;) {
+        const int rc = emu.step();
+        if (rc == 0) continue;
+        ImageEmuStop s;
+        s.ok = rc == 1;
+        s.sys = rc == -3;
+        s.unsupported = rc == -4;
+        s.faulted = !(s.ok || s.sys || s.unsupported);
+        s.pc = emu.pc();
+        s.steps = emu.steps();
+        s.ret = emu.reg(1);
+        return s;
+    }
+}
+
+// Runs the --trace/--replay modifiers for one 64-bit engine. Returns
+// -1 when neither flag is set (caller falls through to the plain
+// emu.run() path); otherwise the process exit code.
+template <typename Emu>
+int runImageEmulateTrace(const CliOptions& opt, Emu& emu, Addr entry,
+                         const char* retReg) {
+    if (opt.tracePath.empty() && opt.replayPath.empty()) return -1;
+
+    if (!opt.tracePath.empty()) {
+        // Same shape as runPipeline's --trace block: reset + startTrace
+        // + manual step loop (run() would clear the trace), then save.
+        emu.reset(entry, opt.emuArgs);
+        emu.startTrace(4096);
+        const ImageEmuStop stop = imageEmuStepAll(emu);
+        const auto saved = dc::saveTrace(opt.tracePath, emu);
+        if (!saved) {
+            std::cerr << "error: --trace " << opt.tracePath << ": "
+                      << saved.error << "\n";
+            return 1;
+        }
+        std::cout << "trace: wrote " << emu.traceSize() << " records to "
+                  << opt.tracePath << "\n";
+        return reportImageEmuResult(stop.ok, stop.faulted, stop.unsupported,
+                                    stop.sys, stop.pc, stop.steps,
+                                    emu.lastError(), stop.ret, retReg);
+    }
+
+    // --replay FILE: run to the end state first (rewind's write-undo
+    // assumes live memory == trace end state), then install the ring.
+    const auto res = emu.run(entry, opt.emuArgs);
+    auto td = dc::loadArchTrace(opt.replayPath);
+    if (!td) {
+        std::cerr << "error: --replay " << opt.replayPath << ": "
+                  << td.error << "\n";
+        return 1;
+    }
+    const auto rep = dc::replayTrace(emu, td.value);
+    if (!rep) {
+        std::cerr << "error: --replay " << opt.replayPath << ": "
+                  << rep.error << "\n";
+        return 1;
+    }
+    // Print the run result for context (its exit code is NOT used —
+    // same as runPipeline: a faulted replay-prep run still replays).
+    const ImageEmuStop stop = imageEmuStopFromRun(res, emu);
+    (void)reportImageEmuResult(stop.ok, stop.faulted, stop.unsupported,
+                               stop.sys, stop.pc, stop.steps,
+                               emu.lastError(), stop.ret, retReg);
+    const auto& m = td->meta;
+    static const char* kModeNames[] = {"PcOnly", "WritesOnly", "Full"};
+    const char* modeName =
+        m.traceMode < 3 ? kModeNames[m.traceMode] : "?";
+    std::cout << "trace: " << m.recordCount << " records"
+              << ", capacity " << m.capacity
+              << ", mode " << modeName
+              << ", baseSteps " << m.baseSteps
+              << ", entryPc 0x" << std::hex << std::setw(16)
+              << std::setfill('0') << m.entryPc << std::dec
+              << std::setfill(' ')
+              << ", baseState " << (m.hasBaseState ? "yes" : "no")
+              << "\n";
+    if (!m.comment.empty())
+        std::cout << "trace: comment: " << m.comment << "\n";
+    int rc = 0;
+    if (opt.rewindSet) {
+        const bool ok = emu.rewind(opt.rewindSteps);
+        std::cout << "rewind: " << opt.rewindSteps << " -> "
+                  << (ok ? "ok" : "failed") << " pc=0x" << std::hex
+                  << std::setw(16) << std::setfill('0') << emu.pc()
+                  << " steps=" << std::dec << emu.steps()
+                  << std::setfill(' ') << "\n";
+        if (!ok) rc = 1;
+    }
+    if (opt.rewindToSet) {
+        const bool ok = emu.rewindTo(opt.rewindToAddr);
+        std::cout << "rewind-to: 0x" << std::hex << std::setw(16)
+                  << std::setfill('0') << opt.rewindToAddr << std::dec
+                  << std::setfill(' ') << " -> " << (ok ? "ok" : "failed")
+                  << " pc=0x" << std::hex << std::setw(16)
+                  << std::setfill('0') << emu.pc() << " steps=" << std::dec
+                  << emu.steps() << std::setfill(' ') << "\n";
+        if (!ok) rc = 1;
+    }
+    return rc;
+}
+
 // Runs --emulateWanted on an --image input. `functions`/`discovered`
 // are the same candidate set the decompile selection uses, so symbol
 // and discovered (stripped) names resolve identically.
@@ -427,6 +574,8 @@ int runImageEmulate(const CliOptions& opt, const BinaryImage& img,
             std::cerr << "error: --emulate: failed to map image memory\n";
             return 1;
         }
+        if (int rc = runImageEmulateTrace(opt, emu, entry, "x0"); rc >= 0)
+            return rc;
         const auto res = emu.run(entry, opt.emuArgs);
         return reportImageEmuResult(res.ok, res.faulted, res.unsupported,
                                     res.syscall, res.pc, res.steps,
@@ -438,12 +587,42 @@ int runImageEmulate(const CliOptions& opt, const BinaryImage& img,
             std::cerr << "error: --emulate: failed to map image memory\n";
             return 1;
         }
+        if (int rc = runImageEmulateTrace(opt, emu, entry, "rax"); rc >= 0)
+            return rc;
         const auto res = emu.run(entry, opt.emuArgs);
         return reportImageEmuResult(res.ok, res.faulted, res.unsupported,
                                     res.syscall, res.pc, res.steps,
                                     emu.lastError(), res.rax, "rax");
     }
+    if (img.arch() == ArchId::RV64) {
+        if (!opt.tracePath.empty() || !opt.replayPath.empty() ||
+            opt.rewindSet || opt.rewindToSet) {
+            std::cerr << "error: --trace/--replay/--rewind: the rv64 --image "
+                         "engine has no retrace support\n";
+            return 2;
+        }
+        dc::Rv64Emu emu;
+        if (!mapImageSegmentsForEmu(img, emu) || !mapEmuStackRegion(emu)) {
+            std::cerr << "error: --emulate: failed to map image memory\n";
+            return 1;
+        }
+        const auto res = emu.run(entry, opt.emuArgs);
+        return reportImageEmuResult(res.ok, res.faulted, res.unsupported,
+                                    res.syscall, res.pc, res.steps,
+                                    emu.lastError(), res.a0, "a0");
+    }
     if (img.arch() == ArchId::RV32) {
+        // The RV32 --image path reuses the ELF32 Emulator whose retrace
+        // API is bound to ElfFile inside runPipeline (pipeline.cpp) —
+        // it is not reachable from here, so reject rather than silently
+        // dropping the flags.
+        if (!opt.tracePath.empty() || !opt.replayPath.empty() ||
+            opt.rewindSet || opt.rewindToSet) {
+            std::cerr << "error: --trace/--replay/--rewind: the rv32 --image "
+                         "path has no retrace support (use the non-image "
+                         "ELF32 --emulate path)\n";
+            return 2;
+        }
         // RV32: the ELF32 Emulator consumes ElfFile, so reload the input
         // through it (ELF32 via --image, or --raw flat binaries). IHex/
         // S-Record inputs also report arch RV32 but are not ELF — the
@@ -485,7 +664,7 @@ int runImageEmulate(const CliOptions& opt, const BinaryImage& img,
     }
     std::cerr << "error: --emulate: no execution engine for architecture '"
               << arch.name << "' on the --image path (supported: rv32 "
-                 "ELF/raw, aarch64, x86-64)\n";
+                 "ELF/raw, rv64, aarch64, x86-64)\n";
     return 1;
 }
 
@@ -854,11 +1033,12 @@ int runImagePipeline(const CliOptions& opt,
         return 0;
     }
 
-    // ---- --emulate: run the image under an execution engine. AArch64
-    // and x86-64 images run Arm64Emu/X64Emu over the materialized
-    // segments; RV32 ELF/raw inputs reuse the ELF32 Emulator via a side
-    // ElfFile load; other arches fail cleanly. Runs after the inventory
-    // flags (same precedence as runPipeline) and before --reproj.
+    // ---- --emulate: run the image under an execution engine. AArch64,
+    // x86-64 and RV64 images run Arm64Emu/X64Emu/Rv64Emu over the
+    // materialized segments; RV32 ELF/raw inputs reuse the ELF32
+    // Emulator via a side ElfFile load; other arches fail cleanly.
+    // Runs after the inventory flags (same precedence as runPipeline)
+    // and before --reproj.
     if (!opt.emulateWanted.empty()) {
         return runImageEmulate(opt, img, view, functions, discovered, arch);
     }
