@@ -177,7 +177,10 @@ def main():
             reply = read_packet(sock)
             if len(reply) != 8:
                 fail("expected pc read reply, got %r" % reply)
-            entry_pc = int(reply, 16)
+            # 'p' returns the register's bytes in target (LE) order —
+            # decode the hex as a little-endian byte string.
+            entry_pc = int.from_bytes(bytes.fromhex(reply.decode()),
+                                      "little")
             sock.sendall(frame(b"m%x,2" % entry_pc))
             reply = read_packet(sock)
             if len(reply) != 4:
@@ -199,7 +202,10 @@ def main():
             # The stop pc should be the breakpoint address.
             sock.sendall(frame(b"p20"))
             reply = read_packet(sock)
-            if len(reply) != 8 or int(reply, 16) != next_pc:
+            stop_pc = int.from_bytes(bytes.fromhex(reply.decode()),
+                                     "little") \
+                if len(reply) == 8 else -1
+            if stop_pc != next_pc:
                 fail("expected stop at bp pc %#x, got %r"
                      % (next_pc, reply))
             sock.sendall(frame(b"z0%x,1" % next_pc))

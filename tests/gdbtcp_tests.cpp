@@ -261,8 +261,9 @@ void testRspOverTcp() {
     CHECK(sup.find("PacketSize=") != std::string::npos);
     const std::string regs = roundTrip(*client, "g");
     CHECK(regs.size() == 264);  // 33 LE 32-bit words
-    // pc word (last 8 hex) should be 0x1000 at entry stop.
-    CHECK(regs.substr(256) == "00001000");
+    // pc word (last 8 hex) should be 0x1000 at entry stop, encoded
+    // little-endian per the RSP register-block convention.
+    CHECK(regs.substr(256) == "00100000");
 
     // Memory read of the first instruction word at 0x1000.
     const std::string mem = roundTrip(*client, "m1000,4");
