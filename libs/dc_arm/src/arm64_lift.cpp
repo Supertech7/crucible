@@ -1116,6 +1116,26 @@ LiftedInsn liftInsn(const Insn& in) {
         if (field != 31)
             out.stmts.push_back(Stmt::makeAssign(field + 1, std::move(value)));
     };
+    // SP-context operand read for add/sub (immediate|extended): field 31
+    // reads SP (id 33), not XZR. W-form uses the low 32 bits of SP
+    // (verified vs Unicorn: add w0, sp, #8 -> low32(SP)+8).
+    const auto spOpnd = [&](uint32_t n) -> ExprPtr {
+        ExprPtr e = n == 31 ? Expr::makeReg(33u) : dreg(n);
+        return in.is64 ? e : zext32(e);
+    };
+    // Destination write for add/sub (immediate|extended): field 31 writes
+    // SP when S==0 and is dropped (ZR, i.e. cmp/cmn) when S==1. The SP
+    // value is the wrapped result — sf=0 zero-extends into SP
+    // (verified vs Unicorn: 32-bit add sp,sp,#8 clears SP[63:32]).
+    const auto assignAddSub = [&](uint32_t field, ExprPtr value) {
+        if (field != 31) {
+            out.stmts.push_back(Stmt::makeAssign(field + 1,
+                                                 std::move(value)));
+        } else if (!in.setFlags) {
+            out.stmts.push_back(Stmt::makeAssign(33u,
+                                                 wrap(std::move(value))));
+        }
+    };
     const auto imm = [](int64_t v) { return Expr::makeImm(v); };
     // Base register (SP-context): field 31 = sp (id 33).
     const auto base = [&](uint32_t n) -> ExprPtr {
@@ -1158,8 +1178,8 @@ LiftedInsn liftInsn(const Insn& in) {
                                           Expr::makeBin(BinOp::Eq, N, V));  // gt
             case 13: return Expr::makeBin(BinOp::Or, Z,
                                           Expr::makeBin(BinOp::Ne, N, V));  // le
-            case 14: return one();                     // al
-            default: return zero();                    // nv
+            case 14: case 15: return one();         // al / nv(=al in A64)
+            default: return zero();
         }
     };
 
@@ -1322,7 +1342,8 @@ LiftedInsn liftInsn(const Insn& in) {
 
         // ---- DP immediate ----------------------------------------------------
         case Op::AddSubImm: {
-            const ExprPtr a = opnd(in.rn);
+            // rn field 31 = SP (not XZR); rd field 31 = SP when S==0.
+            const ExprPtr a = spOpnd(in.rn);
             const ExprPtr b = imm(in.imm);
             ExprPtr res = in.isSub ? Expr::makeBin(BinOp::Sub, a, b)
                                    : Expr::makeBin(BinOp::Add, a, b);
@@ -1332,7 +1353,7 @@ LiftedInsn liftInsn(const Insn& in) {
             // (verified vs Unicorn: subs x12,x7,x12,lsl#35 -> N flag).
             if (in.setFlags)
                 emitFlags(in.isSub, a, b, wres, nullptr, ExprPtr{});
-            assign(in.rd, wres);
+            assignAddSub(in.rd, wres);
             break;
         }
         case Op::LogicalImm: {
@@ -1717,12 +1738,13 @@ LiftedInsn liftInsn(const Insn& in) {
             const bool idx64 = in.is64 &&
                                (in.extType == 3 || in.extType == 7);
             ExprPtr b = extendOp(in.rm, in.extType, in.extAmt, idx64);
-            const ExprPtr a = opnd(in.rn);
+            // rn field 31 = SP (not XZR); rd field 31 = SP when S==0.
+            const ExprPtr a = spOpnd(in.rn);
             ExprPtr res = in.isSub ? Expr::makeBin(BinOp::Sub, a, b)
                                    : Expr::makeBin(BinOp::Add, a, b);
             const ExprPtr wres = wrap(std::move(res));
             if (in.setFlags) emitFlags(in.isSub, a, b, wres, nullptr, ExprPtr{});
-            assign(in.rd, wres);
+            assignAddSub(in.rd, wres);
             break;
         }
         case Op::AddSubCarry: {
@@ -1796,7 +1818,11 @@ LiftedInsn liftInsn(const Insn& in) {
                 case 3: b = Expr::makeUn(UnOp::Neg, std::move(b)); break;            // csneg
                 default: break;
             }
-            assign(in.rd, Expr::makeSelect(condExpr(in.cond), std::move(a), std::move(b)));
+            // W-form must wrap: the select operands are zext32'd but the
+            // csinv/csneg transforms set high bits — wrap keeps bits[63:32]
+            // clean (verified vs Unicorn: csneg w10 left garbage before).
+            assign(in.rd, wrap(Expr::makeSelect(condExpr(in.cond),
+                                                std::move(a), std::move(b))));
             break;
         }
         case Op::CondCompare: {
@@ -1889,6 +1915,21 @@ LiftedInsn liftInsn(const Insn& in) {
             break;
         }
         case Op::DataProc1Src: {
+            if ((in.aux % 6) == 5) {
+                // cls: the interp's clsN returns w for an all-zero operand
+                // but hw gives w-1 (CLS of 0/!0 = width-1; verified vs
+                // Unicorn: cls w0,wzr -> 31, cls x0,xzr -> 63). Patch the
+                // operand-equal-zero case with a select.
+                const ExprPtr a = opnd(in.rn);
+                const uint64_t width = in.is64 ? 64 : 32;
+                ExprPtr r = Expr::makeIntrinsic(kIntrinsicA64,
+                    {a, imm(sel(kSelCls, in.is64))});
+                r = Expr::makeSelect(Expr::makeBin(BinOp::Eq, a, zero()),
+                                     imm(static_cast<int64_t>(width - 1)),
+                                     std::move(r));
+                assign(in.rd, std::move(r));
+                break;
+            }
             static const uint32_t kSub[6] = {
                 kSelRbit, kSelRev16, kSelRev32, kSelRev, kSelClz, kSelCls,
             };
@@ -1933,6 +1974,16 @@ LiftedInsn liftInsn(const Insn& in) {
                 res = Expr::makeUn(UnOp::Neg, std::move(prod));
             }
             assign(in.rd, std::move(res));   // is64: Xd, no wrap
+            break;
+        }
+        case Op::MulHi: {
+            // smulh/umulh: high 64 bits of the signed/unsigned 64x64
+            // product. BinOp::MulH/MulHU are the XLEN high-half nodes —
+            // 64-bit on this arch (arm64_interp mulhiSS/mulhiUU).
+            const ExprPtr res = Expr::makeBin(
+                in.invert ? BinOp::MulHU : BinOp::MulH,
+                dreg(in.rn), dreg(in.rm));
+            assign(in.rd, std::move(res));
             break;
         }
 

@@ -2370,7 +2370,10 @@ inline Result<std::vector<uint8_t>> encode(std::string_view text, Addr pc) {
     if (mn == "br" || mn == "blr") {
         if (ops.size() != 1) return asmFail("br/blr need a register");
         Reg r;
-        if (!parseReg(ops[0], r) || (r.k != 'x' && r.k != 'p'))
+        // 'z' = xzr: field 31 reads as the zero register (branch to 0),
+        // matching the lifter's breg() — 'p' (sp) shares the same field.
+        if (!parseReg(ops[0], r) ||
+            (r.k != 'x' && r.k != 'p' && r.k != 'z'))
             return asmFail("br/blr need an x register");
         return one((mn == "br" ? 0xd61f0000u : 0xd63f0000u) |
                    (static_cast<uint32_t>(r.n) << 5));
@@ -2379,7 +2382,8 @@ inline Result<std::vector<uint8_t>> encode(std::string_view text, Addr pc) {
         uint32_t rn = 30;
         if (!ops.empty()) {
             Reg r;
-            if (!parseReg(ops[0], r) || (r.k != 'x' && r.k != 'p'))
+            if (!parseReg(ops[0], r) ||
+                (r.k != 'x' && r.k != 'p' && r.k != 'z'))
                 return asmFail("ret needs an x register");
             rn = static_cast<uint32_t>(r.n);
         }
@@ -3068,6 +3072,20 @@ inline Result<std::vector<uint8_t>> encode(std::string_view text, Addr pc) {
                           mn == "smnegl" || mn == "umnegl");
         return one(0x9b200000u | (uns ? 0x800000u : 0u) | (neg ? 0x8000u : 0u) |
                    (ra << 10) | (rm << 16) | (rn << 5) | rd);
+    }
+
+    // ---- multiply high (64x64 -> hi64) -----------------------------------------
+    if (mn == "smulh" || mn == "umulh") {
+        if (ops.size() != 3) return asmFail("bad operand count");
+        bool d64, t64;
+        uint32_t rd, rn, rm;
+        if (!dpReg(ops[0], 1, d64, rd, err)) return asmFail(err);   // Xd
+        if (!dpReg(ops[1], 1, t64, rn, err)) return asmFail(err);   // Xn
+        if (!dpReg(ops[2], 1, t64, rm, err)) return asmFail(err);   // Xm
+        // bits[14:10] (Ra field) are ignored by the processor; the
+        // canonical encoding assembles them as 11111 (LLVM fixMulHigh).
+        return one(0x9b407c00u | (mn[0] == 'u' ? 0x800000u : 0u) |
+                   (rm << 16) | (rn << 5) | rd);
     }
 
     // ---- scalar load/store -------------------------------------------------------

@@ -228,7 +228,10 @@ int main() {
     expectDisasm(be, 0x36280080, "tbz w0, #5, 0x1010");
     expectDisasm(be, 0xB7280080, "tbnz x0, #37, 0x1010");
     expectDisasm(be, 0xD61F0000, "br x0");
+    expectDisasm(be, 0xD61F03E0, "br xzr");
     expectDisasm(be, 0xD63F0020, "blr x1");
+    expectDisasm(be, 0xD63F03E0, "blr xzr");
+    expectDisasm(be, 0xD65F03E0, "ret xzr");
     expectDisasm(be, 0xD65F03C0, "ret");
 
     // ---- loads / stores ----------------------------------------------------
@@ -298,6 +301,8 @@ int main() {
     expectDisasm(be, 0x9B020C20, "madd x0, x1, x2, x3");
     expectDisasm(be, 0x9B028C20, "msub x0, x1, x2, x3");
     expectDisasm(be, 0x9B02FC20, "mneg x0, x1, x2");
+    expectDisasm(be, 0x9B427C20, "smulh x0, x1, x2");
+    expectDisasm(be, 0x9BC27C20, "umulh x0, x1, x2");
 
     // ---- mov aliases ---------------------------------------------------------
     expectDisasm(be, 0xAA0103E0, "mov x0, x1");       // orr x0, xzr, x1
@@ -1708,6 +1713,8 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
     expectDecodeFail(be, 0x4FC0F067);   // bfmlalt v7.4s, v3.8h, v0.h[0]
     expectDecodeFail(be, 0x1E226800);   // fmaxnm s0, s0, s0 (no IR op)
     expectDecodeFail(be, 0xADC00440);   // ldp q0, q1 (SIMD vector pair)
+    expectDecodeFail(be, 0x68553FE7);   // ldnpsw: LDPSW has no non-temporal
+                                       // form (opc==1 && mode==0 unallocated)
     expectDecodeFail(be, 0x00000000);   // udf/unallocated space
     expectDecodeFail(be, 0xFFFFFFFF);   // all-ones: unallocated
     // SIMD load/store: invalid encodings rejected
@@ -2336,6 +2343,11 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
     expectAsmWord(be, "fadd s0, s1, s2", 0x1E222820u);
     expectAsmWord(be, "fcmp s1, s2", 0x1E222020u);
     expectAsmWord(be, "smull x0, w0, w1", 0x9B217C00u);
+    expectAsmWord(be, "smulh x0, x1, x2", 0x9B427C20u);
+    expectAsmWord(be, "umulh x0, x1, x2", 0x9BC27C20u);
+    expectAsmWord(be, "br xzr", 0xD61F03E0u);
+    expectAsmWord(be, "blr xzr", 0xD63F03E0u);
+    expectAsmWord(be, "ret xzr", 0xD65F03E0u);
     expectAsmWord(be, "crc32b w0, w1, w2", 0x1AC24020u);
 
     // AdvSIMD '01111' assembler: words verified against capstone 5.0.7.
@@ -2971,9 +2983,8 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
         // ret/br/blr xzr: field 31 is the zero register (target 0),
         // NOT x30 — ARM pseudocode reads X[n] which is 0 for n==31.
         // Caught by arm64_exec_difftest case_00107 (unicorn faults at
-        // pc=0; we used to return to x30). Raw words: the assembler
-        // doesn't accept xzr as a branch operand, so encode directly
-        // (base | rn=31 << 5).
+        // pc=0; we used to return to x30). Raw words: field 31 << 5
+        // encodes the zero register (the assembler also accepts xzr).
         const auto liftWord = [&](uint32_t w) -> LiftedInsn {
             return be.liftDecoded(decWord(be, w));
         };

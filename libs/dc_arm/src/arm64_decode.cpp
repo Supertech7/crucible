@@ -415,7 +415,10 @@ Result<void> decodeLoadStore(Addr pc, uint32_t word, Insn& out) {
         } else if (opc == 2) {    // 64-bit pair (x regs), scale 8
             out.is64 = true; out.size = 3;
             out.imm = static_cast<int64_t>(imm7) * 8;
-        } else if (opc == 1 && L) {  // LDPSW: x regs, sxtw data, scale 4
+        } else if (opc == 1 && L && mode != 0) {  // LDPSW: x regs,
+            // sxtw data, scale 4. mode==0 would be LDNPSW, which does
+            // not exist — unallocated (Unicorn UC_ERR_EXCEPTION, capstone
+            // rejects; verified on the difftest corpus).
             out.is64 = true; out.size = 2; out.signExt = true;
             out.imm = static_cast<int64_t>(imm7) * 4;
         } else {
@@ -735,7 +738,8 @@ Result<void> decodeDpReg(Addr pc, uint32_t word, Insn& out) {
     if (b28_24 == 0b11011) {
         // Multiply family: sf 0 0 11011 000 o0 Ra Rm Rn Rd (mul/madd/msub/mneg)
         // plus long multiplies smull/umull/smaddl/umaddl/smsubl/umsubl/
-        // smnegl/umnegl. smulh/umulh stay rejected (no 64x64->hi BinOp).
+        // smnegl/umnegl and the high-half smulh/umulh (Op::MulHi ->
+        // BinOp::MulH/MulHU).
         const uint32_t b2321 = bits(word, 23, 21);
         if (opc != 0) return unalloc(pc, word, "multiply");
         if (b2321 == 0) {
@@ -765,6 +769,17 @@ Result<void> decodeDpReg(Addr pc, uint32_t word, Insn& out) {
             out.size = 2;                    // 32-bit (W) source operands
             out.opc = static_cast<uint8_t>(kind);
             out.rt2 = ra;                    // Ra addend (31 for neg forms)
+            return Result<void>::success();
+        }
+        // SMULH/UMULH: sf 0011011 U 10 Rm 0xxxxx Rn Rd — bits[23:21]=U10,
+        // bit15=0, X operands -> high 64 of the 64x64 product. bits[14:10]
+        // are the (ignored) Ra field — LLVM assembles them as 11111 but the
+        // processor ignores them (verified vs capstone + unicorn: every
+        // bits[14:10] value executes as smulh/umulh). sf==0 unallocated.
+        if ((b2321 == 0b010 || b2321 == 0b110) && sf && !bit(word, 15)) {
+            out.op = Op::MulHi;
+            out.is64 = true;
+            out.invert = (b2321 == 0b110);   // 1 = umulh (unsigned)
             return Result<void>::success();
         }
         return unalloc(pc, word, "multiply");
@@ -1541,6 +1556,12 @@ std::string dreg(uint32_t n, bool is64) {
 // Base register name: always 64-bit; field 31 = sp.
 std::string breg(uint32_t n) {
     if (n == 31) return "sp";
+    return "x" + std::to_string(n);
+}
+// Branch-target register: field 31 reads XZR (target 0), never SP —
+// BR/BLR/RET have no SP operand form.
+std::string treg(uint32_t n) {
+    if (n == 31) return "xzr";
     return "x" + std::to_string(n);
 }
 // Address register for literal loads: field 31 = xzr (no sp form).
@@ -2343,11 +2364,11 @@ std::string disasmText(const Insn& in) {
             break;
         case Op::Br:
         case Op::Blr:
-            o << (in.op == Op::Br ? "br " : "blr ") << breg(in.rn);
+            o << (in.op == Op::Br ? "br " : "blr ") << treg(in.rn);
             break;
         case Op::Ret:
             if (in.rn == 30) o << "ret";
-            else o << "ret " << breg(in.rn);
+            else o << "ret " << treg(in.rn);
             break;
         case Op::Svc: case Op::Hvc: case Op::Smc:
             o << (in.op == Op::Svc ? "svc" : in.op == Op::Hvc ? "hvc" : "smc")
@@ -2504,6 +2525,10 @@ std::string disasmText(const Insn& in) {
             if (in.rt2 != 31) o << ", " << dreg(in.rt2, true);
             break;
         }
+        case Op::MulHi:
+            o << (in.invert ? "umulh " : "smulh ") << rd << ", "
+              << rn << ", " << rm;
+            break;
         case Op::FpCvt: {
             const bool isD = in.invert;
             const std::string frd = freg(in.rd, isD);

@@ -69,6 +69,7 @@ enum class Op : uint16_t {
     MulDiv,                    // mul/madd/msub/mneg
     MulWide,                   // smull/umull/smaddl/umaddl/smsubl/umsubl/
                               // smnegl/umnegl (32x32->64 into Xd)
+    MulHi,                     // smulh/umulh (64x64 -> high 64; invert=unsigned)
 
     // ---- Scalar floating-point / SIMD moves ----
     // The FP/SIMD data-processing group decodes ONLY scalar single/double
