@@ -1317,12 +1317,15 @@ void testArm64Stub() {
     CHECK(xml.find("x0") != std::string::npos);
     CHECK(xml.find("pstate") != std::string::npos);
 
-    // Unsupported-on-64-bit packets decline cleanly.
+    // Unsupported-on-64-bit packets decline cleanly. bs/bc ARE
+    // supported (Arm64Emu delta trace) but with no history yet they
+    // report the start of the replay log.
     CHECK(f.srv.dispatch("Z2000,4") == "");   // watchpoints: RV32 only
-    CHECK(f.srv.dispatch("bs") == "");        // reverse: RV32 only
+    CHECK(f.srv.dispatch("bs") == "T05replaylog:begin;thread:1;");
     CHECK(f.srv.dispatch("qRcmd,zz") == "E01");
     const std::string sup = f.srv.dispatch("qSupported");
-    CHECK(sup.find("ReverseStep") == std::string::npos);
+    CHECK(sup.find("ReverseStep+") != std::string::npos);
+    CHECK(sup.find("ReverseContinue+") != std::string::npos);
 
     // Step the movz, then continue through ret -> halt.
     CHECK(f.srv.dispatch("s") == "T05thread:1;");
@@ -1363,7 +1366,8 @@ void testX64Stub() {
     CHECK(xml.find("xmm0") != std::string::npos);
 
     CHECK(f.srv.dispatch("Z2000,4") == "");
-    CHECK(f.srv.dispatch("bs") == "");
+    // bs is supported (X64Emu delta trace); empty history -> replaylog.
+    CHECK(f.srv.dispatch("bs") == "T05replaylog:begin;thread:1;");
 
     // Step xor eax,eax -> ZF=1 in eflags (reg 17).
     CHECK(f.srv.dispatch("s") == "T05thread:1;");
@@ -1373,6 +1377,93 @@ void testX64Stub() {
     CHECK(f.srv.dispatch("c") == "W00");
     CHECK(f.srv.dispatch("p0") == "0100000000000000");  // rax = 1
     CHECK(f.srv.exited());
+}
+
+// bs/bc over the Arm64Emu delta trace: run to exit, walk back one
+// insn at a time, verify regs/mem/pc/steps, then bc to a breakpoint.
+void testArm64Reverse() {
+    Arm64Fixture f;
+    CHECK(f.ok);
+    const std::string sup = f.srv.dispatch("qSupported");
+    CHECK(sup.find("ReverseStep+") != std::string::npos);
+    CHECK(sup.find("ReverseContinue+") != std::string::npos);
+    CHECK(f.srv.reverseEnabled());
+    CHECK(f.emu.tracing());
+    CHECK(f.emu.traceCapacity() == 65536);
+    CHECK(f.srv.dispatch("c") == "W00");
+    CHECK(f.emu.pc() == dc::kArm64HaltPc);
+    CHECK(f.emu.steps() == 2);
+
+    // bs undoes ret -> pc at the ret insn (0x1004), x0 keeps 42.
+    CHECK(f.srv.dispatch("bs") == "T05thread:1;");
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Step);
+    CHECK(f.emu.pc() == 0x1004);
+    CHECK(f.emu.x(0) == 42);
+    // bs undoes movz -> entry state.
+    CHECK(f.srv.dispatch("bs") == "T05thread:1;");
+    CHECK(f.emu.pc() == 0x1000);
+    CHECK(f.emu.x(0) == 0);
+    CHECK(f.emu.steps() == 0);
+    // One more bs runs off the beginning of the replay log.
+    CHECK(f.srv.dispatch("bs") == "T05replaylog:begin;thread:1;");
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::ReplayEnd);
+
+    // Forward re-records the trace; bc stops at a breakpoint.
+    CHECK(f.srv.dispatch("s") == "T05thread:1;");   // movz -> 0x1004
+    CHECK(f.srv.dispatch("s") == "T05thread:1;");   // ret  -> halt pc
+    CHECK(f.srv.dispatch("c") == "W00");
+    CHECK(f.srv.dispatch("Z01004,1") == "OK");      // bp at the ret insn
+    // bc: undo ret -> pc 0x1004 hits the bp in pre-ret state.
+    CHECK(f.srv.dispatch("bc") == "T05thread:1;");
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Breakpoint);
+    CHECK(f.emu.pc() == 0x1004);
+    CHECK(f.emu.x(0) == 42);
+    CHECK(f.emu.steps() == 1);
+    // bc again runs off the log begin.
+    CHECK(f.srv.dispatch("bc") == "T05replaylog:begin;thread:1;");
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::ReplayEnd);
+    CHECK(f.emu.pc() == 0x1000);
+    CHECK(f.emu.steps() == 0);
+}
+
+// bs/bc over the X64Emu delta trace (xor/inc/ret fixture).
+void testX64Reverse() {
+    X64Fixture f;
+    CHECK(f.ok);
+    const std::string sup = f.srv.dispatch("qSupported");
+    CHECK(sup.find("ReverseStep+") != std::string::npos);
+    CHECK(f.srv.reverseEnabled());
+    CHECK(f.emu.tracing());
+    CHECK(f.srv.dispatch("c") == "W00");
+    CHECK(f.emu.pc() == dc::kX64HaltPc);
+    CHECK(f.emu.steps() == 3);
+
+    // bs undoes ret -> rip at ret (0x1005); rsp restored by the undo.
+    CHECK(f.srv.dispatch("bs") == "T05thread:1;");
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Step);
+    CHECK(f.emu.pc() == 0x1005);
+    CHECK(f.emu.reg(1) == 1);            // rax
+    // bs undoes inc -> rax = 0.
+    CHECK(f.srv.dispatch("bs") == "T05thread:1;");
+    CHECK(f.emu.pc() == 0x1002);
+    CHECK(f.emu.reg(1) == 0);
+    // bs undoes xor -> entry state, eflags back to 0.
+    CHECK(f.srv.dispatch("bs") == "T05thread:1;");
+    CHECK(f.emu.pc() == 0x1000);
+    CHECK(f.emu.steps() == 0);
+    CHECK(f.srv.dispatch("p11") == "00000000");   // eflags reg 17
+    CHECK(f.srv.dispatch("bs") == "T05replaylog:begin;thread:1;");
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::ReplayEnd);
+
+    // bc to a breakpoint at the inc insn.
+    CHECK(f.srv.dispatch("s") == "T05thread:1;");   // xor -> 0x1002
+    CHECK(f.srv.dispatch("s") == "T05thread:1;");   // inc -> 0x1005
+    CHECK(f.srv.dispatch("c") == "W00");
+    CHECK(f.srv.dispatch("Z01002,1") == "OK");
+    CHECK(f.srv.dispatch("bc") == "T05thread:1;");
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Breakpoint);
+    CHECK(f.emu.pc() == 0x1002);
+    CHECK(f.emu.reg(1) == 0);            // inc undone
 }
 
 void testArm64Argv() {
@@ -1424,6 +1515,8 @@ int main() {
     run("pipeKillEof", testPipeKillAndEof);
     run("arm64Stub", testArm64Stub);
     run("x64Stub", testX64Stub);
+    run("arm64Reverse", testArm64Reverse);
+    run("x64Reverse", testX64Reverse);
     run("arm64Argv", testArm64Argv);
     if (failures == 0) {
         std::printf("gdbrsp_tests: all checks passed\n");

@@ -663,6 +663,116 @@ void testFixedBugs() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Test: execution trace + rewind — step forward, stepBack/rewind(n)/
+// rewindTo restoring GPRs, EFLAGS pseudo-regs, an xmm register, memory
+// stores, rip and steps. rdi is primed with kData via reset args.
+// Layout (bytes):
+//  0x10000 31 C0          xor eax, eax        rax=0, ZF=1
+//  0x10002 48 FF C0       inc rax             rax=1
+//  0x10005 66 0F 6E C0    movd xmm0, eax      xmm0 = 1
+//  0x10009 48 89 07       mov [rdi], rax      [kData] = 1
+//  0x1000C 48 83 C0 2A    add rax, 0x2a       rax=0x2b
+//  0x10010 C3             ret                 -> halt sentinel
+// ---------------------------------------------------------------------------
+void testTraceRewind() {
+    const std::vector<uint8_t> code = {
+        0x31, 0xC0,
+        0x48, 0xFF, 0xC0,
+        0x66, 0x0F, 0x6E, 0xC0,
+        0x48, 0x89, 0x07,
+        0x48, 0x83, 0xC0, 0x2A,
+        0xC3,
+    };
+    X64Emu emu = makeMachine(code, kCode);
+    CHECK(!emu.tracing());
+    CHECK(!emu.rewind(1));          // no trace -> false
+    // rdi = kData (SysV arg0) so the store has a target. reset()
+    // clears any trace, so startTrace comes after it.
+    emu.reset(kCode, {kData});
+    emu.startTrace(16);
+    CHECK(emu.tracing());
+    CHECK(emu.traceCapacity() == 16);
+
+    for (int i = 0; i < 6; ++i) CHECK(emu.step() == 0);
+    CHECK(emu.step() == 1);         // halt sentinel
+    CHECK(emu.pc() == dc::kX64HaltPc);
+    CHECK(emu.steps() == 6);
+    CHECK(emu.traceSize() == 6);
+    CHECK(emu.reg(1) == 0x2b);                    // rax
+    CHECK(emu.regWide(0x4000)[0] == 1);           // xmm0 low
+    uint64_t v = 0;
+    CHECK(emu.read(kData, 8, v));
+    CHECK(v == 1);
+
+    // stepBack undoes ret (rsp restore + rip) -> pc at ret.
+    CHECK(emu.stepBack());
+    CHECK(emu.pc() == 0x10010);
+    CHECK(emu.steps() == 5);
+    CHECK(emu.reg(1) == 0x2b);
+    // Undo add -> rax back to 1, flags restored.
+    CHECK(emu.stepBack());
+    CHECK(emu.pc() == 0x1000C);
+    CHECK(emu.reg(1) == 1);
+    // Undo mov [rdi],rax -> memory restored to zero bytes.
+    CHECK(emu.stepBack());
+    CHECK(emu.pc() == 0x10009);
+    CHECK(emu.read(kData, 8, v));
+    CHECK(v == 0);
+    CHECK(emu.reg(1) == 1);
+    // Undo movd -> xmm0 cleared.
+    CHECK(emu.stepBack());
+    CHECK(emu.pc() == 0x10005);
+    CHECK(emu.regWide(0x4000)[0] == 0);
+    // Undo inc -> rax = 0.
+    CHECK(emu.stepBack());
+    CHECK(emu.pc() == 0x10002);
+    CHECK(emu.reg(1) == 0);
+    // Undo xor -> entry state (regs were all zero anyway).
+    CHECK(emu.stepBack());
+    CHECK(emu.pc() == kCode);
+    CHECK(emu.steps() == 0);
+    CHECK(emu.traceSize() == 0);
+    CHECK(!emu.rewind(1));
+    CHECK(!emu.rewind(99));
+
+    // Re-run forward; rewindTo lands in pre-instruction state.
+    for (int i = 0; i < 4; ++i) CHECK(emu.step() == 0);   // through store
+    CHECK(emu.pc() == 0x1000C);
+    CHECK(emu.read(kData, 8, v));
+    CHECK(v == 1);
+    CHECK(emu.rewindTo(0x10009));
+    CHECK(emu.pc() == 0x10009);
+    CHECK(emu.steps() == 3);             // 3 insns completed before it
+    CHECK(emu.read(kData, 8, v));
+    CHECK(v == 0);                        // store undone
+    CHECK(emu.reg(1) == 1);
+    CHECK(!emu.rewindTo(0x9999));
+    CHECK(emu.pc() == 0x10009);
+    CHECK(emu.rewindTo(kCode));           // trace base
+    CHECK(emu.pc() == kCode);
+    CHECK(emu.steps() == 0);
+
+    // Ring wraparound: capacity 2 keeps the newest records only; the
+    // retained ring is still fully undoable (delta records are
+    // self-contained) but cannot reach the dropped prefix.
+    X64Emu emu2 = makeMachine(code, kCode);
+    emu2.reset(kCode, {kData});
+    emu2.startTrace(2);
+    for (int i = 0; i < 4; ++i) CHECK(emu2.step() == 0);
+    CHECK(emu2.traceSize() == 2);
+    // Retained records: movd (pc 0x10005) + store (pc 0x10009).
+    CHECK(emu2.rewind(2));
+    CHECK(emu2.pc() == 0x10005);
+    CHECK(emu2.steps() == 2);
+    CHECK(emu2.reg(1) == 1);           // inc's record dropped; rax=1
+                                      // is the correct pre-movd value
+    CHECK(emu2.regWide(0x4000)[0] == 0);   // movd undone -> xmm0 = 0
+    CHECK(emu2.read(kData, 8, v));
+    CHECK(v == 0);                     // store undone
+    CHECK(!emu2.rewind(1));            // empty trace now
+}
+
 }  // namespace
 
 int main() {
@@ -673,6 +783,7 @@ int main() {
     testDiv();
     testStopConditions();
     testFixedBugs();
+    testTraceRewind();
     if (failures == 0) {
         std::printf("x64_interp_tests: all checks passed\n");
         return 0;

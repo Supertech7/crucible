@@ -81,6 +81,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -92,6 +93,44 @@ inline constexpr uint64_t kX64StepBudget = 10000000;
 // Sentinel return address that halts run()/step() (pushed onto the
 // stack by reset(); checked before fetch like kArm64HaltPc).
 inline constexpr Addr kX64HaltPc = 0x000000007fff0000ull;
+
+// ---- Trace record types (see X64Emu::startTrace below) ----
+
+// One memory store committed by a traced instruction: `old` holds the
+// pre-store bytes, little-endian across up to 8 words (writeBits moves
+// up to 64 bytes per call — zmm stores).
+struct X64MemWriteRecord {
+    Addr addr = 0;
+    uint32_t size = 0;                    // bytes (1..64)
+    std::array<uint64_t, 8> old{};        // pre-store bytes, LE
+};
+
+// Pre-instruction value of one register written during a traced step.
+// `id` is the IR register id (GPRs 1..16, flags 0x600.., vector chunks
+// 0x4000.., k-masks, x87 — anything setRegVal accepts); oldW/oldNbits
+// reproduce the exact stored X64Emu::Bits (an absent register records
+// the canonical zero value with nbits = regWidth(id), which reads
+// identically — X64Emu::Bits is nested, so the record stores its
+// fields rather than the type).
+struct X64RegRecord {
+    uint32_t id = 0;
+    uint32_t oldNbits = 0;
+    std::array<uint64_t, 8> oldW{};
+};
+
+// One traced instruction. `pc`/`step` are the PRE-instruction values
+// (rewind restores exactly these); `nextPc` is the post-step pc kept
+// for inspection. `result` mirrors step()'s return code — faulted and
+// syscall steps are recorded too (their partial writes are undone on
+// rewind, matching Emulator::recordStep).
+struct X64TraceRecord {
+    int result = 0;
+    uint64_t step = 0;        // steps_ before this instruction
+    Addr pc = 0;              // pc of the executed instruction
+    Addr nextPc = 0;          // pc after the instruction
+    std::vector<X64MemWriteRecord> writes;
+    std::vector<X64RegRecord> regs;
+};
 
 class X64Emu {
 public:
@@ -186,6 +225,47 @@ public:
     //   -4  unsupported IR node or intrinsic (see file header)
     int step(uint64_t stepBudget = kX64StepBudget);
 
+    // ---- Execution trace + rewind (bs/bc support) ----
+    //
+    // Same delta design as Arm64Emu::startTrace (see
+    // include/dc/arm64_interp.hpp): each X64TraceRecord holds the
+    // pre-step values of only the registers the instruction wrote
+    // (first write wins within a step — every architectural write
+    // funnels through setRegVal) plus every memory store's pre-store
+    // bytes (writeBits moves up to 64B per call). Records stay small
+    // and rewind() costs O(touched state) per undone instruction.
+    //
+    // startTrace(capacity) begins recording one record per step();
+    // call it AFTER reset() (reset() and run() discard any active
+    // trace). capacity bounds the FIFO: when full the oldest records
+    // drop off. capacity 0 disables recording. rewind(nSteps) undoes
+    // the nSteps most recent traced instructions — stores revert to
+    // their recorded old bytes and every touched register (GPRs,
+    // EFLAGS pseudo-regs, xmm/ymm/zmm chunks, k-masks, x87 slots)
+    // returns to its pre-instruction value. pc()/steps() land at the
+    // undone instruction's start. Because every record carries
+    // absolute pre-instruction deltas, the whole retained ring is
+    // always undoable — rewinding past the oldest retained record
+    // (dropped history) is what fails. rewindTo(pc) rewinds to just
+    // before the most recent retained instruction at `pc` (or the
+    // trace base when the ring is unwrapped).
+    //
+    // Coverage/limits: every register id setRegVal accepts is traced,
+    // including the 512-bit zmm chunks. gprShadow_ is per-instruction
+    // scratch rebuilt by every step — not traced. haltPc_/stackTop_
+    // are host configuration (see Arm64Emu). Host-side reg()/write()
+    // pokes while stopped are not trace records. There is no
+    // .retrace import/export for this engine.
+    void startTrace(uint64_t capacity = 4096);
+    void clearTrace();
+    bool tracing() const { return traceOn_; }
+    uint64_t traceCapacity() const { return traceCap_; }
+    uint64_t traceSize() const { return trace_.size(); }
+    const std::deque<X64TraceRecord>& trace() const { return trace_; }
+    bool rewind(uint64_t nSteps);
+    bool stepBack() { return rewind(1); }
+    bool rewindTo(Addr pc);
+
     // Register values are bit vectors of up to 512 bits (zmm): eight
     // little-endian 64-bit words plus the meaningful width in bits.
     // Values are kept masked to `nbits` by every producer. Public so
@@ -253,6 +333,36 @@ private:
     // dec-then-branch needs the post-write value there) and rebuilt on
     // every step().
     std::unordered_map<uint32_t, Bits> gprShadow_;
+    // ---- Trace internals (see the public API block above) ----
+    // step() sets inStep_ around stepExec() so writeBits/memWrite/
+    // setRegVal record undo data only for emulated accesses — host
+    // pokes stay silent.
+    bool inStep_ = false;
+    bool traceOn_ = false;
+    uint64_t traceCap_ = 0;
+    // steps_/pc at startTrace — the rewind-to-base validity check and
+    // the rewindTo() base target.
+    uint64_t traceStartSteps_ = 0;
+    Addr traceStartPc_ = 0;
+    std::deque<X64TraceRecord> trace_;
+    // Undo data staged by the in-flight instruction.
+    std::vector<X64MemWriteRecord> pendingWrites_;
+    std::vector<X64RegRecord> pendingRegs_;
+    // Records the pre-write value of `id` once per traced step.
+    void noteRegOld(uint32_t id);
+    // Captures the staged deltas into a record and enforces the ring
+    // capacity. Called from step() for every rc != 1.
+    void recordStep(int rc, Addr pcBefore, uint64_t stepsBefore);
+    // Reverts one record's writes (reverse order) and register deltas,
+    // then restores pc_/steps_ to the record's pre-instruction values.
+    void undoRecord(const X64TraceRecord& r);
+    // Writes `nbytes` (<=64) old bytes directly into the regions,
+    // bypassing trace hooks. Used only by undoRecord().
+    void restoreMem(Addr addr, uint32_t nbytes,
+                    const std::array<uint64_t, 8>& old);
+    // Inner step body (fetch/decode/lift/execute); wrapped by step()
+    // which adds the trace hooks.
+    int stepExec(uint64_t stepBudget);
 };
 
 }  // namespace dc

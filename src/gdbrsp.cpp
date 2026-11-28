@@ -1798,11 +1798,22 @@ void GdbRspServer::ensureTrace() {
 bool GdbRspServer::reverseStepOnce() {
     if (!emu_.tracing() || emu_.traceMode() == TraceMode::PcOnly)
         return false;
-    const auto& tr = emu_.trace();
-    if (tr.empty()) return false;
-    const TraceRecord undone = tr.back();  // copy: rewind() pops it
+    // Watch-hit synthesis reads the undone record's stores — only the
+    // RV32 adapter exposes its trace ring (and only it supports
+    // watchpoints). The 64-bit engines keep their own delta traces
+    // behind rewind(); with no watchpoint specs there is nothing to
+    // synthesize, so the record access is skipped entirely.
+    TraceRecord undone;
+    bool haveUndone = false;
+    if (emu_.watchpointsSupported()) {
+        const auto& tr = emu_.trace();
+        if (tr.empty()) return false;
+        undone = tr.back();  // copy: rewind() pops it
+        haveUndone = true;
+    }
     if (!emu_.rewind(1)) return false;
     haveWatchHit_ = false;
+    if (!haveUndone) return true;
     for (const auto& w : undone.writes) {
         const uint64_t wb = w.addr;
         const uint64_t we = wb + w.size;

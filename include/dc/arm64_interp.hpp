@@ -58,6 +58,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -69,6 +70,41 @@ inline constexpr uint64_t kArm64StepBudget = 10000000;
 // Sentinel link-register value that halts run()/step() (checked before
 // fetch). Distinct from the RV32 kEmuHalt only by namespace.
 inline constexpr Addr kArm64HaltPc = 0x000000007fff0000ull;
+
+// ---- Trace record types (see Arm64Emu::startTrace above) ----
+
+// One memory store committed by a traced instruction: `old` holds the
+// pre-store bytes, little-endian, in the low `size` bytes (size <= 8 —
+// memWrite's granularity).
+struct Arm64MemWriteRecord {
+    Addr addr = 0;
+    uint32_t size = 0;
+    uint64_t old = 0;
+};
+
+// Pre-instruction value of one register written during a traced step.
+// `id` is the IR register id: 1..33 for the regs_ file (x0..x30=1..31,
+// sp=33, NZCV=0x600..0x603, ...) or 0x4000..0x401F for v registers
+// (oldLo/oldHi carry the full 128 bits; ignored for regs_ ids).
+struct Arm64RegRecord {
+    uint32_t id = 0;
+    uint64_t oldLo = 0;
+    uint64_t oldHi = 0;
+};
+
+// One traced instruction. `pc`/`steps` are the PRE-instruction values
+// (rewind restores exactly these); `nextPc` is the post-step pc kept
+// for inspection. `result` mirrors step()'s return code — faulted and
+// syscall steps are recorded too (their partial writes are undone on
+// rewind, matching Emulator::recordStep).
+struct Arm64TraceRecord {
+    int result = 0;
+    uint64_t step = 0;        // steps_ before this instruction
+    Addr pc = 0;              // pc of the executed instruction
+    Addr nextPc = 0;          // pc after the instruction
+    std::vector<Arm64MemWriteRecord> writes;
+    std::vector<Arm64RegRecord> regs;
+};
 
 class Arm64Emu {
 public:
@@ -160,6 +196,48 @@ public:
     //   -4  unsupported IR node or intrinsic (see file header)
     int step(uint64_t stepBudget = kArm64StepBudget);
 
+    // ---- Execution trace + rewind (bs/bc support) ----
+    //
+    // Unlike the RV32 Emulator's post-step full-state snapshots, this
+    // engine records DELTAS: each Arm64TraceRecord holds the pre-step
+    // values of only the registers the instruction wrote (first write
+    // wins within a step) plus every memory store's pre-store bytes.
+    // Records are therefore small (a typical ALU insn touches 1-2
+    // regs, 0 stores) and rewind() applies the undos newest-first —
+    // O(touched state) per undone instruction instead of O(full file).
+    //
+    // startTrace(capacity) begins recording one record per step();
+    // call it AFTER reset() (reset() and run() discard any active
+    // trace). capacity bounds the FIFO: when full the oldest records
+    // drop off. capacity 0 disables recording. rewind(nSteps) undoes
+    // the nSteps most recent traced instructions — memory stores are
+    // reverted to their recorded old bytes (reverse order) and every
+    // touched register returns to its pre-instruction value, leaving
+    // pc()/steps() at the undone instruction's start. Because every
+    // record carries absolute pre-instruction deltas, the whole
+    // retained ring is always undoable — rewinding past the oldest
+    // retained record (dropped history) is what fails. rewindTo(pc)
+    // rewinds to just before the most recent retained instruction
+    // executed at `pc` (or the trace base when `pc` is the startTrace
+    // pc and the ring is unwrapped); returns false when unreachable.
+    //
+    // Coverage/limits: architectural GPRs (x0..x30), sp, the NZCV
+    // pseudo-registers, and the full 128-bit v0..v31 file are traced.
+    // haltPc_/stackTop_ are host configuration, not per-step state —
+    // setHaltPc()/mapStack() changes mid-trace are not undone (same
+    // caveat as Emulator::setPc register pokes). Host-side reg()/write()
+    // pokes while stopped are likewise not trace records. There is no
+    // .retrace import/export for this engine.
+    void startTrace(uint64_t capacity = 4096);
+    void clearTrace();
+    bool tracing() const { return traceOn_; }
+    uint64_t traceCapacity() const { return traceCap_; }
+    uint64_t traceSize() const { return trace_.size(); }
+    const std::deque<Arm64TraceRecord>& trace() const { return trace_; }
+    bool rewind(uint64_t nSteps);
+    bool stepBack() { return rewind(1); }
+    bool rewindTo(Addr pc);
+
 private:
     // Evaluates one Expr to a 64-bit value. Returns false and fills
     // lastError_ on unsupported nodes (Opaque/Ssa/vector intrinsics/...)
@@ -211,6 +289,34 @@ private:
     // Per-step call state: a Stmt::Call writes x30=pc+4 and jumps.
     bool callPending_ = false;
     Addr callTarget_ = 0;
+    // ---- Trace internals (see the public API block above) ----
+    // step() sets inStep_ around stepExec() so memWrite/setReg record
+    // undo data only for emulated accesses — host pokes stay silent.
+    bool inStep_ = false;
+    bool traceOn_ = false;
+    uint64_t traceCap_ = 0;
+    // steps_/pc at startTrace — the rewind-to-base validity check and
+    // the rewindTo() base target (the ring may have wrapped past them).
+    uint64_t traceStartSteps_ = 0;
+    Addr traceStartPc_ = 0;
+    std::deque<Arm64TraceRecord> trace_;
+    // Undo data staged by the in-flight instruction.
+    std::vector<Arm64MemWriteRecord> pendingWrites_;
+    std::vector<Arm64RegRecord> pendingRegs_;
+    // Records the pre-write value of `id` once per traced step.
+    void noteRegOld(uint32_t id);
+    // Captures the post-step deltas into a record and enforces the
+    // ring capacity. Called from step() for every rc != 1.
+    void recordStep(int rc, Addr pcBefore, uint64_t stepsBefore);
+    // Reverts one record's writes (reverse order) and register deltas,
+    // then restores pc_/steps_ to the record's pre-instruction values.
+    void undoRecord(const Arm64TraceRecord& r);
+    // Writes `size` (<=8) bytes directly into the regions, bypassing
+    // trace hooks. Used only by undoRecord().
+    void restoreMem(Addr addr, uint32_t size, uint64_t old);
+    // Inner step body (fetch/decode/lift/execute); wrapped by step()
+    // which adds the trace hooks.
+    int stepExec(uint64_t stepBudget);
 };
 
 }  // namespace dc

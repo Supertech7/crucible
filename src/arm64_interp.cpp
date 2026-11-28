@@ -213,16 +213,26 @@ bool Arm64Emu::memWrite(Addr addr, uint32_t size, uint64_t val) {
         }
         if (!found) return false;
     }
+    // When a traced instruction is executing, capture the pre-store
+    // bytes for the trace's undo log. Gated on inStep_ so external
+    // write() calls (debugger pokes) stay silent.
+    const bool collectOld = inStep_ && traceOn_;
+    uint64_t oldVal = 0;
     for (uint32_t i = 0; i < size; ++i) {
         const Addr a = addr + i;
         for (auto& r : regions_) {
             if (a >= r.base && a < r.base + r.bytes.size()) {
+                if (collectOld)
+                    oldVal |= static_cast<uint64_t>(r.bytes[a - r.base])
+                              << (8 * i);
                 r.bytes[a - r.base] =
                     static_cast<uint8_t>(val >> (8 * i));
                 break;
             }
         }
     }
+    if (collectOld)
+        pendingWrites_.push_back(Arm64MemWriteRecord{addr, size, oldVal});
     return true;
 }
 
@@ -243,6 +253,7 @@ uint64_t Arm64Emu::reg(uint32_t id) const {
 
 void Arm64Emu::setReg(uint32_t id, uint64_t v) {
     if (id == 32) return;     // xzr writes are dropped
+    noteRegOld(id);
     if (id >= 0x4000 && id < 0x4020) {
         // Scalar view of a v register: upper 64 bits zeroed, matching
         // AArch64 scalar SIMD&FP write semantics.
@@ -265,6 +276,9 @@ void Arm64Emu::reset(Addr entry, const std::vector<uint64_t>& args) {
     if (stackTop_ != 0) setReg(33, stackTop_);    // sp
     for (size_t i = 0; i < args.size() && i < 8; ++i)
         setReg(static_cast<uint32_t>(i) + 1, args[i]);   // x0..x7
+    // A reset starts a new execution: old trace records' step numbering
+    // and base state no longer apply.
+    clearTrace();
 }
 
 Arm64Emu::Result Arm64Emu::run(Addr entry,
@@ -289,6 +303,24 @@ Arm64Emu::Result Arm64Emu::run(Addr entry,
 }
 
 int Arm64Emu::step(uint64_t stepBudget) {
+    // Trace hook: stage per-step undo collection. inStep_ gates the
+    // memWrite/setReg hooks so host pokes stay silent. rc == 1 is the
+    // pre-execution halt check (no state change) — not recorded.
+    const bool wantTrace = traceOn_;
+    const Addr pcBefore = pc_;
+    const uint64_t stepsBefore = steps_;
+    if (wantTrace) {
+        pendingWrites_.clear();
+        pendingRegs_.clear();
+    }
+    inStep_ = true;
+    const int rc = stepExec(stepBudget);
+    inStep_ = false;
+    if (wantTrace && rc != 1) recordStep(rc, pcBefore, stepsBefore);
+    return rc;
+}
+
+int Arm64Emu::stepExec(uint64_t stepBudget) {
     if (pc_ == haltPc_) return 1;
     if (steps_ >= stepBudget) return -2;
 
@@ -488,6 +520,8 @@ bool Arm64Emu::execStmt(const Stmt& s, const arm64::Insn& insn, Addr pc) {
                     if (keep <= 64) w[1] = 0;
                 }
                 w[2] = w[3] = 0;
+                // Vector writes bypass setReg — record undo data here.
+                noteRegOld(s.dst);
                 vregs_[s.dst - 0x4000][0] = w[0];
                 vregs_[s.dst - 0x4000][1] = w[1];
                 return true;
@@ -3487,6 +3521,130 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
     }
 
     lastError_ = "arm64 emu: unsupported vector op group";
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Execution trace + rewind (see the public API block in the header)
+// ---------------------------------------------------------------------------
+
+void Arm64Emu::startTrace(uint64_t capacity) {
+    trace_.clear();
+    pendingWrites_.clear();
+    pendingRegs_.clear();
+    traceCap_ = capacity;
+    traceOn_ = capacity != 0;
+    traceStartSteps_ = steps_;
+    traceStartPc_ = pc_;
+}
+
+void Arm64Emu::clearTrace() {
+    traceOn_ = false;
+    trace_.clear();
+    pendingWrites_.clear();
+    pendingRegs_.clear();
+}
+
+// Records the pre-write value of register `id` once per traced step.
+// Cheap early-out: two branches when tracing is off.
+void Arm64Emu::noteRegOld(uint32_t id) {
+    if (!inStep_ || !traceOn_) return;
+    for (const auto& r : pendingRegs_)
+        if (r.id == id) return;   // first (oldest) value already staged
+    Arm64RegRecord rec;
+    rec.id = id;
+    if (id >= 0x4000 && id < 0x4020) {
+        const uint32_t i = id - 0x4000;
+        rec.oldLo = vregs_[i][0];
+        rec.oldHi = vregs_[i][1];
+    } else {
+        const auto it = regs_.find(id);
+        rec.oldLo = it == regs_.end() ? 0 : it->second;
+    }
+    pendingRegs_.push_back(rec);
+}
+
+void Arm64Emu::recordStep(int rc, Addr pcBefore, uint64_t stepsBefore) {
+    Arm64TraceRecord r;
+    r.result = rc;
+    r.step = stepsBefore;
+    r.pc = pcBefore;
+    r.nextPc = pc_;
+    r.writes = std::move(pendingWrites_);
+    r.regs = std::move(pendingRegs_);
+    pendingWrites_.clear();
+    pendingRegs_.clear();
+    trace_.push_back(std::move(r));
+    while (trace_.size() > traceCap_) trace_.pop_front();
+}
+
+void Arm64Emu::restoreMem(Addr addr, uint32_t size, uint64_t old) {
+    for (uint32_t i = 0; i < size; ++i) {
+        const Addr a = addr + i;
+        for (auto& r : regions_) {
+            if (a >= r.base && a < r.base + r.bytes.size()) {
+                r.bytes[a - r.base] = static_cast<uint8_t>(old >> (8 * i));
+                break;
+            }
+        }
+    }
+}
+
+// Reverts one record: stores oldest-write-first undo (reverse commit
+// order), then register deltas, then pc_/steps_ to pre-instruction
+// values. Each reg id appears at most once per record (noteRegOld
+// dedups), so intra-record reg order is irrelevant.
+void Arm64Emu::undoRecord(const Arm64TraceRecord& r) {
+    for (auto w = r.writes.rbegin(); w != r.writes.rend(); ++w)
+        restoreMem(w->addr, w->size, w->old);
+    for (const auto& g : r.regs) {
+        if (g.id >= 0x4000 && g.id < 0x4020) {
+            vregs_[g.id - 0x4000][0] = g.oldLo;
+            vregs_[g.id - 0x4000][1] = g.oldHi;
+        } else {
+            regs_[g.id] = g.oldLo;
+        }
+    }
+    pc_ = r.pc;
+    steps_ = r.step;
+}
+
+bool Arm64Emu::rewind(uint64_t nSteps) {
+    if (!traceOn_) return false;
+    if (nSteps == 0) return true;
+    const size_t sz = trace_.size();
+    if (nSteps > sz) return false;
+    // Every record carries absolute pre-instruction deltas (captured
+    // live at execution time), so the oldest retained record is always
+    // correctly undoable — unlike the RV32 post-state snapshots, no
+    // base snapshot is needed. Rewinding the whole ring lands at the
+    // pre-state of the oldest retained record; reaching FURTHER back
+    // (dropped history / the trace base after wraparound) is what
+    // nSteps > sz rejects.
+    const size_t keep = sz - static_cast<size_t>(nSteps);
+    // Undo the dropped tail, most recent record first; the oldest
+    // undone record's pre-values are the final restored state.
+    for (size_t i = sz; i-- > keep;) undoRecord(trace_[i]);
+    while (trace_.size() > keep) trace_.pop_back();
+    pendingWrites_.clear();
+    pendingRegs_.clear();
+    return true;
+}
+
+bool Arm64Emu::rewindTo(Addr pc) {
+    if (!traceOn_) return false;
+    const size_t sz = trace_.size();
+    if (sz == 0) return pc == traceStartPc_;   // already at base
+    // Most recent record executed at `pc`: undoing the sz - j newest
+    // records leaves the pre-state of record j — pc == `pc`.
+    for (size_t j = sz; j-- > 0;) {
+        if (trace_[j].pc == pc) return rewind(sz - j);
+    }
+    // No retained record ran at `pc`; the trace base is the deepest
+    // reachable point and only while the ring still reaches back to
+    // startTrace (unwrapped).
+    if (pc == traceStartPc_ && trace_.front().step == traceStartSteps_)
+        return rewind(sz);
     return false;
 }
 

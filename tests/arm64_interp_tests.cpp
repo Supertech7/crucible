@@ -450,6 +450,124 @@ void testNeonFp() {
     CHECK(emu.vlo(9) == f3 && emu.vhi(9) == f3);
 }
 
+// ---------------------------------------------------------------------------
+// Test 7: execution trace + rewind — step forward, stepBack/rewind(n)/
+// rewindTo restoring GPRs, the v-register file, memory stores, pc and
+// steps. Layout (each insn 4 bytes):
+//  0x10000 movz x0, #0x1234
+//  0x10004 movk x0, #0x5678, lsl #16   x0 = 0x56781234
+//  0x10008 add  x1, x0, #5
+//  0x1000c adr  x2, 0x10800
+//  0x10010 str  x0, [x2]               mem[kData] = x0
+//  0x10014 mov  x3, #7
+//  0x10018 movi v4.16b, #0x5a
+//  0x1001c movz x30, #0x7fff, lsl #16  x30 = halt sentinel
+//  0x10020 ret                         -> halt
+// ---------------------------------------------------------------------------
+void testTraceRewind() {
+    const char* text =
+        "movz x0, #0x1234;"
+        "movk x0, #0x5678, lsl #16;"
+        "add x1, x0, #5;"
+        "adr x2, 0x10800;"
+        "str x0, [x2];"
+        "mov x3, #7;"
+        "movi v4.16b, #0x5a;"
+        "movz x30, #0x7fff, lsl #16;"
+        "ret";
+    const auto code = assembleOrDie(text, kCode);
+    if (code.empty()) return;
+    Arm64Emu emu = makeMachine(code, kCode);
+    emu.reset(kCode, {});
+    CHECK(!emu.tracing());
+    CHECK(!emu.rewind(1));          // no trace -> false
+    emu.startTrace(16);
+    CHECK(emu.tracing());
+    CHECK(emu.traceCapacity() == 16);
+
+    for (int i = 0; i < 9; ++i) CHECK(emu.step() == 0);
+    CHECK(emu.step() == 1);         // halt sentinel
+    CHECK(emu.pc() == dc::kArm64HaltPc);
+    CHECK(emu.steps() == 9);
+    CHECK(emu.traceSize() == 9);
+    uint64_t v = 0;
+    CHECK(emu.read(kData, 8, v));
+    CHECK(v == 0x56781234ull);
+    CHECK(emu.vlo(4) == 0x5a5a5a5a5a5a5a5aull);
+    CHECK(emu.vhi(4) == 0x5a5a5a5a5a5a5a5aull);
+
+    // stepBack undoes ret (no architectural writes) -> pc at ret.
+    CHECK(emu.stepBack());
+    CHECK(emu.pc() == 0x10020);
+    CHECK(emu.steps() == 8);
+    // Undo movz x30 -> x30 back to the reset-primed sentinel (same
+    // value here, but the delta path still runs).
+    CHECK(emu.stepBack());
+    CHECK(emu.pc() == 0x1001c);
+    CHECK(emu.x(30) == dc::kArm64HaltPc);
+    // Undo movi -> full 128-bit v4 cleared.
+    CHECK(emu.stepBack());
+    CHECK(emu.pc() == 0x10018);
+    CHECK(emu.vlo(4) == 0 && emu.vhi(4) == 0);
+    // Undo mov x3.
+    CHECK(emu.stepBack());
+    CHECK(emu.pc() == 0x10014);
+    CHECK(emu.x(3) == 0);
+    // Undo str -> memory restored to the zero-filled pre-store bytes.
+    CHECK(emu.stepBack());
+    CHECK(emu.pc() == 0x10010);
+    CHECK(emu.read(kData, 8, v));
+    CHECK(v == 0);
+    CHECK(emu.x(0) == 0x56781234ull);   // str wrote no regs
+
+    // rewind(4) undoes adr/add/movk/movz -> trace base.
+    CHECK(emu.rewind(4));
+    CHECK(emu.pc() == kCode);
+    CHECK(emu.steps() == 0);
+    CHECK(emu.x(0) == 0 && emu.x(1) == 0 && emu.x(2) == 0);
+    CHECK(emu.traceSize() == 0);
+    CHECK(!emu.rewind(1));              // empty trace
+    CHECK(!emu.rewind(99));
+
+    // Re-run forward; the new trace re-records from the base.
+    for (int i = 0; i < 5; ++i) CHECK(emu.step() == 0);   // through str
+    CHECK(emu.pc() == 0x10014);
+    CHECK(emu.read(kData, 8, v));
+    CHECK(v == 0x56781234ull);
+
+    // rewindTo lands in the pre-instruction state at the pc.
+    CHECK(emu.rewindTo(0x10010));
+    CHECK(emu.pc() == 0x10010);
+    CHECK(emu.steps() == 4);
+    CHECK(emu.read(kData, 8, v));
+    CHECK(v == 0);                        // str undone
+    CHECK(emu.x(0) == 0x56781234ull);
+    CHECK(!emu.rewindTo(0x9999));         // unreachable
+    CHECK(emu.pc() == 0x10010);
+    CHECK(emu.rewindTo(kCode));           // trace base
+    CHECK(emu.pc() == kCode);
+    CHECK(emu.steps() == 0);
+
+    // Ring wraparound: capacity 2 keeps only the newest records. The
+    // delta records are self-contained, so the whole retained ring is
+    // still undoable — it just cannot reach past the oldest record.
+    Arm64Emu emu2 = makeMachine(code, kCode);
+    emu2.reset(kCode, {});
+    emu2.startTrace(2);
+    for (int i = 0; i < 4; ++i) CHECK(emu2.step() == 0);
+    CHECK(emu2.traceSize() == 2);
+    CHECK(emu2.rewind(2));                // undoes add+adr (retained)
+    CHECK(emu2.pc() == 0x10008);
+    CHECK(emu2.steps() == 2);
+    CHECK(emu2.x(1) == 0 && emu2.x(2) == 0);
+    CHECK(emu2.x(0) == 0x56781234ull);   // movz/movk dropped but x0
+                                         // was never re-written — the
+                                         // live value IS the pre-add
+                                         // value, so it survives.
+    CHECK(!emu2.rewind(1));               // empty trace now
+    CHECK(!emu2.rewind(3));
+}
+
 }  // namespace
 
 int main() {
@@ -459,6 +577,7 @@ int main() {
     testStopConditions();
     testNeon();
     testNeonFp();
+    testTraceRewind();
     if (failures == 0) {
         std::printf("arm64_interp_tests: all checks passed\n");
         return 0;

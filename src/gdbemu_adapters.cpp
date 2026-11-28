@@ -162,6 +162,24 @@ uint8_t Arm64GdbEmu::faultSignal() const {
     return classifyFault(lastRc_, emu_.lastError());
 }
 
+// ---- Reverse execution (bs/bc over Arm64Emu's delta trace) ----
+// The engine trace is always rewind-capable (delta undo records);
+// TraceMode::PcOnly maps to capacity 0 (recording off) since the
+// engine has no coverage-only mode. traceMode() reports WritesOnly
+// whenever a rewind-capable trace is live so ensureTrace() keeps it.
+
+void Arm64GdbEmu::startTrace(TraceMode mode, uint64_t capacity) {
+    emu_.startTrace(mode == TraceMode::PcOnly ? 0 : capacity);
+}
+bool Arm64GdbEmu::tracing() const { return emu_.tracing(); }
+TraceMode Arm64GdbEmu::traceMode() const {
+    return emu_.tracing() ? TraceMode::WritesOnly : TraceMode::PcOnly;
+}
+uint64_t Arm64GdbEmu::traceCapacity() const {
+    return emu_.traceCapacity();
+}
+bool Arm64GdbEmu::rewind(uint64_t nSteps) { return emu_.rewind(nSteps); }
+
 // ---------------------------------------------------------------------------
 // X64GdbEmu
 // ---------------------------------------------------------------------------
@@ -337,5 +355,21 @@ int X64GdbEmu::step() {
 uint8_t X64GdbEmu::faultSignal() const {
     return classifyFault(lastRc_, emu_.lastError());
 }
+
+// ---- Reverse execution (bs/bc over X64Emu's delta trace) ----
+// Same mapping as Arm64GdbEmu: the engine trace is always
+// rewind-capable; PcOnly maps to capacity 0.
+
+void X64GdbEmu::startTrace(TraceMode mode, uint64_t capacity) {
+    emu_.startTrace(mode == TraceMode::PcOnly ? 0 : capacity);
+}
+bool X64GdbEmu::tracing() const { return emu_.tracing(); }
+TraceMode X64GdbEmu::traceMode() const {
+    return emu_.tracing() ? TraceMode::WritesOnly : TraceMode::PcOnly;
+}
+uint64_t X64GdbEmu::traceCapacity() const {
+    return emu_.traceCapacity();
+}
+bool X64GdbEmu::rewind(uint64_t nSteps) { return emu_.rewind(nSteps); }
 
 }  // namespace dc

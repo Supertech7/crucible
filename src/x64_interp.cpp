@@ -561,16 +561,26 @@ bool X64Emu::memWrite(Addr addr, uint32_t size, uint64_t val) {
         }
         if (!found) return false;
     }
+    // When a traced instruction is executing, capture the pre-store
+    // bytes for the trace's undo log. Gated on inStep_ so external
+    // write() calls (debugger pokes) and reset()'s sentinel plant
+    // stay silent.
+    const bool collectOld = inStep_ && traceOn_;
+    std::array<uint64_t, 8> old{};
     for (uint32_t i = 0; i < size; ++i) {
         const Addr a = addr + i;
         for (auto& r : regions_) {
             if (a >= r.base && a < r.base + r.bytes.size()) {
+                if (collectOld)
+                    old[i / 8] |= static_cast<uint64_t>(r.bytes[a - r.base])
+                                 << (8 * (i % 8));
                 r.bytes[a - r.base] =
                     static_cast<uint8_t>(val >> (8 * i));
                 break;
             }
         }
     }
+    if (collectOld) pendingWrites_.push_back(X64MemWriteRecord{addr, size, old});
     return true;
 }
 
@@ -606,17 +616,25 @@ bool X64Emu::writeBits(Addr addr, const Bits& val, uint32_t nbytes) {
         }
         if (!found) return false;
     }
+    // Same undo-log capture as memWrite (gated on inStep_).
+    const bool collectOld = inStep_ && traceOn_;
+    std::array<uint64_t, 8> old{};
     for (uint32_t i = 0; i < nbytes; ++i) {
         const uint8_t byte =
             static_cast<uint8_t>(val.w[i / 8] >> (8 * (i % 8)));
         const Addr a = addr + i;
         for (auto& r : regions_) {
             if (a >= r.base && a < r.base + r.bytes.size()) {
+                if (collectOld)
+                    old[i / 8] |= static_cast<uint64_t>(r.bytes[a - r.base])
+                                 << (8 * (i % 8));
                 r.bytes[a - r.base] = byte;
                 break;
             }
         }
     }
+    if (collectOld)
+        pendingWrites_.push_back(X64MemWriteRecord{addr, nbytes, old});
     return true;
 }
 
@@ -651,6 +669,7 @@ Bits X64Emu::shadowedReg(uint32_t id) const {
 }
 
 void X64Emu::setRegVal(uint32_t id, const Bits& v) {
+    noteRegOld(id);   // trace undo hook; no-op outside traced steps
     const uint32_t w = regWidth(id);
     Bits r;
     if (v.nbits > w) {
@@ -705,6 +724,9 @@ void X64Emu::reset(Addr entry, const std::vector<uint64_t>& args) {
         setReg(5, sp);
         (void)memWrite(sp, 8, haltPc_);
     }
+    // A reset starts a new execution: old trace records' step numbering
+    // and base state no longer apply.
+    clearTrace();
 }
 
 X64Emu::Result X64Emu::run(Addr entry,
@@ -729,6 +751,25 @@ X64Emu::Result X64Emu::run(Addr entry,
 }
 
 int X64Emu::step(uint64_t stepBudget) {
+    // Trace hook: stage per-step undo collection. inStep_ gates the
+    // writeBits/memWrite/setRegVal hooks so host pokes stay silent.
+    // rc == 1 is the pre-execution halt check (no state change) — not
+    // recorded.
+    const bool wantTrace = traceOn_;
+    const Addr pcBefore = pc_;
+    const uint64_t stepsBefore = steps_;
+    if (wantTrace) {
+        pendingWrites_.clear();
+        pendingRegs_.clear();
+    }
+    inStep_ = true;
+    const int rc = stepExec(stepBudget);
+    inStep_ = false;
+    if (wantTrace && rc != 1) recordStep(rc, pcBefore, stepsBefore);
+    return rc;
+}
+
+int X64Emu::stepExec(uint64_t stepBudget) {
     if (pc_ == haltPc_) return 1;
     if (steps_ >= stepBudget) return -2;
 
@@ -1623,6 +1664,131 @@ bool X64Emu::evalIntrinsic(const ExprPtr& e, Bits& out, int depth) {
             lastError_ = "x64 emu: unknown intrinsic id";
             return false;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Execution trace + rewind (see the public API block in the header)
+// ---------------------------------------------------------------------------
+
+void X64Emu::startTrace(uint64_t capacity) {
+    trace_.clear();
+    pendingWrites_.clear();
+    pendingRegs_.clear();
+    traceCap_ = capacity;
+    traceOn_ = capacity != 0;
+    traceStartSteps_ = steps_;
+    traceStartPc_ = pc_;
+}
+
+void X64Emu::clearTrace() {
+    traceOn_ = false;
+    trace_.clear();
+    pendingWrites_.clear();
+    pendingRegs_.clear();
+}
+
+// Records the pre-write value of register `id` once per traced step.
+// Cheap early-out: two branches when tracing is off. An absent
+// register records the canonical zero Bits (nbits = regWidth(id)),
+// which regVal() returns for absent ids — restoring it is identical.
+void X64Emu::noteRegOld(uint32_t id) {
+    if (!inStep_ || !traceOn_) return;
+    for (const auto& r : pendingRegs_)
+        if (r.id == id) return;   // first (oldest) value already staged
+    X64RegRecord rec;
+    rec.id = id;
+    const auto it = regs_.find(id);
+    if (it != regs_.end()) {
+        rec.oldNbits = it->second.nbits;
+        rec.oldW = it->second.w;
+    } else {
+        rec.oldNbits = regWidth(id);
+    }
+    pendingRegs_.push_back(rec);
+}
+
+void X64Emu::recordStep(int rc, Addr pcBefore, uint64_t stepsBefore) {
+    X64TraceRecord r;
+    r.result = rc;
+    r.step = stepsBefore;
+    r.pc = pcBefore;
+    r.nextPc = pc_;
+    r.writes = std::move(pendingWrites_);
+    r.regs = std::move(pendingRegs_);
+    pendingWrites_.clear();
+    pendingRegs_.clear();
+    trace_.push_back(std::move(r));
+    while (trace_.size() > traceCap_) trace_.pop_front();
+}
+
+void X64Emu::restoreMem(Addr addr, uint32_t nbytes,
+                        const std::array<uint64_t, 8>& old) {
+    for (uint32_t i = 0; i < nbytes; ++i) {
+        const Addr a = addr + i;
+        for (auto& r : regions_) {
+            if (a >= r.base && a < r.base + r.bytes.size()) {
+                r.bytes[a - r.base] =
+                    static_cast<uint8_t>(old[i / 8] >> (8 * (i % 8)));
+                break;
+            }
+        }
+    }
+}
+
+// Reverts one record: stores in reverse commit order, then register
+// deltas, then pc_/steps_ to pre-instruction values. Each reg id
+// appears at most once per record (noteRegOld dedups), so intra-record
+// reg order is irrelevant. gprShadow_ is per-step scratch rebuilt by
+// the next step() — cleared here so a faulted step's stale snapshot
+// cannot leak into a rewound execution.
+void X64Emu::undoRecord(const X64TraceRecord& r) {
+    for (auto w = r.writes.rbegin(); w != r.writes.rend(); ++w)
+        restoreMem(w->addr, w->size, w->old);
+    for (const auto& g : r.regs) {
+        Bits b;
+        b.nbits = g.oldNbits;
+        b.w = g.oldW;
+        regs_[g.id] = b;
+    }
+    gprShadow_.clear();
+    pc_ = r.pc;
+    steps_ = r.step;
+}
+
+bool X64Emu::rewind(uint64_t nSteps) {
+    if (!traceOn_) return false;
+    if (nSteps == 0) return true;
+    const size_t sz = trace_.size();
+    if (nSteps > sz) return false;
+    // Every record carries absolute pre-instruction deltas (captured
+    // live at execution time), so the oldest retained record is always
+    // correctly undoable — no base snapshot is needed (see the
+    // Arm64Emu::rewind comment for the full argument).
+    const size_t keep = sz - static_cast<size_t>(nSteps);
+    // Undo the dropped tail, most recent record first; the oldest
+    // undone record's pre-values are the final restored state.
+    for (size_t i = sz; i-- > keep;) undoRecord(trace_[i]);
+    while (trace_.size() > keep) trace_.pop_back();
+    pendingWrites_.clear();
+    pendingRegs_.clear();
+    return true;
+}
+
+bool X64Emu::rewindTo(Addr pc) {
+    if (!traceOn_) return false;
+    const size_t sz = trace_.size();
+    if (sz == 0) return pc == traceStartPc_;   // already at base
+    // Most recent record executed at `pc`: undoing the sz - j newest
+    // records leaves the pre-state of record j — pc == `pc`.
+    for (size_t j = sz; j-- > 0;) {
+        if (trace_[j].pc == pc) return rewind(sz - j);
+    }
+    // No retained record ran at `pc`; the trace base is the deepest
+    // reachable point and only while the ring still reaches back to
+    // startTrace (unwrapped).
+    if (pc == traceStartPc_ && trace_.front().step == traceStartSteps_)
+        return rewind(sz);
+    return false;
 }
 
 }  // namespace dc

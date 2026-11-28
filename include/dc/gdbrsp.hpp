@@ -132,10 +132,12 @@
 //     breakpoint address executes normally when stepped over (the
 //     server skips the check once at the resume pc, matching gdb's
 //     step-over-breakpoint behavior). Uniform across all three archs.
-//   * Watchpoints (Z2/Z3/Z4) and reverse debugging (bs/bc,
-//     ReverseStep+/ReverseContinue+) are RV32-only: Arm64Emu/X64Emu
-//     expose no memory-access hooks or trace ring, so those packets
-//     answer E01/unsupported on the 64-bit targets.
+//   * Watchpoints (Z2/Z3/Z4) are RV32-only (the image emus have no
+//     memory-access hooks); reverse debugging (bs/bc,
+//     ReverseStep+/ReverseContinue+) works on all three engines —
+//     Arm64Emu/X64Emu keep a per-step delta undo trace (see
+//     arm64_interp.hpp/x64_interp.hpp). Reverse watch-hit synthesis
+//     stays RV32-only since the 64-bit targets have no watchpoints.
 //   * stepOver (dc::Emulator::stepOver) is available via
 //     setStepOverMode() on the RV32 target for hosts that want
 //     call-step-over semantics; on the 64-bit targets stepOver()
@@ -361,9 +363,13 @@ public:
     virtual void clearWatchHits() {}
 
     // ---- reverse execution (bs/bc) ----
-    // Only the RV32 adapter implements the Emulator trace ring; the
-    // image emus report unsupported and the server declines to
-    // advertise ReverseStep+/ReverseContinue+.
+    // All three adapters implement the trace ring: Rv32GdbEmu wraps
+    // Emulator's post-step snapshots, Arm64GdbEmu/X64GdbEmu wrap the
+    // engines' per-step delta undo traces (both rewind-capable —
+    // there is no PcOnly mode on the 64-bit engines, so a PcOnly
+    // startTrace request maps to capacity 0). The server declines to
+    // advertise ReverseStep+/ReverseContinue+ only if an adapter
+    // reports unsupported.
     virtual bool reverseSupported() const { return false; }
     virtual void startTrace(TraceMode mode, uint64_t capacity) {
         (void)mode; (void)capacity;
@@ -462,7 +468,9 @@ class X64Emu;
 // org.gnu.gdb.aarch64 set — x0..x30, sp, pc (64-bit) then pstate
 // (32-bit; only the NZCV bits are modeled, packed into pstate bits
 // 31..28). Vector registers, FPSR/FPCR, and the SVE file are not
-// exposed. Watchpoints and reverse debugging are unsupported.
+// exposed. Watchpoints are unsupported; reverse debugging (bs/bc)
+// uses Arm64Emu's delta trace (WritesOnly-equivalent — the engines
+// have no PcOnly mode; a PcOnly startTrace request disables tracing).
 class Arm64GdbEmu final : public GdbEmu {
 public:
     explicit Arm64GdbEmu(Arm64Emu& emu) : emu_(emu) {}
@@ -483,6 +491,12 @@ public:
     bool regionWritable(size_t i) const override;
     int step() override;
     uint8_t faultSignal() const override;
+    bool reverseSupported() const override { return true; }
+    void startTrace(TraceMode mode, uint64_t capacity) override;
+    bool tracing() const override;
+    TraceMode traceMode() const override;
+    uint64_t traceCapacity() const override;
+    bool rewind(uint64_t nSteps) override;
 private:
     Arm64Emu& emu_;
     int lastRc_ = 0;  // rc of the most recent step() (fault classify)
@@ -496,7 +510,8 @@ private:
 // state), and org.gnu.gdb.i386.sse (xmm0..xmm15 128-bit + mxcsr).
 // EFLAGS is composed from the six modeled flag bits (CF/ZF/SF/OF/PF/
 // DF); writes update those bits and leave the rest 0. mxcsr reads 0.
-// Watchpoints and reverse debugging are unsupported.
+// Watchpoints are unsupported; reverse debugging (bs/bc) uses
+// X64Emu's delta trace (see Arm64GdbEmu).
 class X64GdbEmu final : public GdbEmu {
 public:
     explicit X64GdbEmu(X64Emu& emu) : emu_(emu) {}
@@ -517,6 +532,12 @@ public:
     bool regionWritable(size_t i) const override;
     int step() override;
     uint8_t faultSignal() const override;
+    bool reverseSupported() const override { return true; }
+    void startTrace(TraceMode mode, uint64_t capacity) override;
+    bool tracing() const override;
+    TraceMode traceMode() const override;
+    uint64_t traceCapacity() const override;
+    bool rewind(uint64_t nSteps) override;
 private:
     X64Emu& emu_;
     int lastRc_ = 0;
