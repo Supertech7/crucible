@@ -23,6 +23,9 @@ class CfgView;
 class FunctionListDock;
 class StringsDock;
 class XrefsDock;
+class EntropyDock;
+class SigDock;
+class DiffDock;
 class QDockWidget;
 
 class MainWindow : public QMainWindow {
@@ -77,6 +80,32 @@ public:
     // `key` ("structure", "resolveIndirect", "foldConstData",
     // "recoverFrame"), or nullptr.
     QAction* decompileOptionAction(const QString& key) const;
+
+    // Prompt-less signature-corpus match — the same code path as the
+    // Signatures dock's "Match Corpus…" button minus the file dialog.
+    // Kicks WorkspaceController::requestSigMatch(path) and fills the
+    // dock when sigMatchFinished lands. Returns false when no image
+    // is loaded or the path is empty. --selftest-gui drives it.
+    bool matchSignatureCorpus(const QString& path);
+    // Signature-match row count in the Signatures dock (0 before a
+    // match completes). --selftest-gui hook.
+    int signatureMatchRowCount() const;
+    // Entropy-region row count in the Entropy dock (populated on
+    // image load). --selftest-gui hook.
+    int entropyRegionCount() const;
+
+    // Prompt-less Diff-dock drives for --selftest-gui: open the
+    // compare image, kick feature extraction on both sides, run the
+    // match. Each returns false when preconditions aren't met (no
+    // primary image, no compare image, features not ready). Row
+    // counts come from the dock's own introspection.
+    bool diffOpenCompareImage(const QString& path);
+    bool diffExtractFeatures();
+    bool diffRunMatch();
+    bool hasDiffCompareImage() const;
+    int diffFeatureCountA() const;
+    int diffFeatureCountB() const;
+    int diffMatchRowCount() const;
 
     // Prompt-less batch export — the same code path as Decompile →
     // Export All Decompilation… minus the QFileDialog. Queues
@@ -136,6 +165,19 @@ private slots:
     void onExportAllFinished(bool ok, const QString& text,
                              const QString& error, int exported,
                              int failed);
+    // Phase 6 panels: entropy-region jump (hex/disasm window, like
+    // strings — packed regions are data, not functions), signature
+    // corpus match completion + row jump, and the Diff dock's
+    // cross-image pair compare + status forwarding.
+    void onEntropyRegionActivated(dc::Addr addr);
+    void onSigCorpusMatchRequested(const QString& path);
+    void onSigMatchFinished(const QString& corpusPath,
+                            const QList<WorkspaceController::SigMatchRow>&
+                                rows,
+                            const QString& error);
+    void onSigMatchActivated(dc::Addr addr);
+    void onDiffComparePair(dc::Addr a, dc::Addr b);
+    void onDiffStatus(const QString& text);
 
 private:
     void buildUi();
@@ -156,6 +198,9 @@ private:
     FunctionListDock* functionsDock_;
     StringsDock* stringsDock_;
     XrefsDock* xrefsDock_;
+    EntropyDock* entropyDock_;
+    SigDock* sigDock_;
+    DiffDock* diffDock_;
     dc::Addr lastXrefAddr_ = 0;  // function the xrefs panel shows
     dc::Addr activeAddr_ = 0;    // function the async query slots reflect
 

@@ -18,6 +18,7 @@
 // that migration is localized here.
 
 #include "dc/arch.hpp"
+#include "dc/bsim.hpp"
 #include "dc/db.hpp"
 #include "dc/disasm.hpp"
 #include "dc/elf.hpp"
@@ -99,6 +100,49 @@ public:
     QList<FunctionInfo> functions() const;
     // (address, text) pairs from ProgramView::strings().
     QList<QPair<dc::Addr, QString>> strings() const;
+
+    // ---- entropy / signature / bsim panels (Phase 6 reports) ----
+    // One packed/encrypted-region row from the --entropy engine
+    // (dc::scanEntropy over the image's allocated file-backed
+    // sections). GUI-shaped mirror of dc::EntropyRegion.
+    struct EntropyRegionInfo {
+        dc::Addr start = 0;
+        dc::Addr end = 0;
+        QString section;
+        double meanEntropy = 0;
+        double peakEntropy = 0;
+        quint64 size = 0;
+        bool executable = false;
+    };
+
+    // One signature-match row, normalized across the two corpus
+    // engines: .resig masked byte patterns (engine == "resig") and
+    // DCSG token signatures (engine == "dcsg"). `coverage` and
+    // `matchedTokens` are DCSG-only (0 for resig).
+    struct SigMatchRow {
+        double score = 0;
+        double coverage = 0;
+        dc::Addr addr = 0;
+        QString funcName;
+        QString sigName;
+        QString engine;
+        size_t matchedTokens = 0;
+    };
+
+    // BSim feature set for cross-image diffing: one FuncFeature per
+    // inventoried function plus the parallel entry-address vector
+    // (FuncFeature carries no address). addrs[i] <-> features[i].
+    struct BsimFeatureSet {
+        QVector<dc::Addr> addrs;
+        std::vector<dc::FuncFeature> features;
+        QString error;
+    };
+
+    // Synchronous Shannon-entropy scan over the image's allocated
+    // file-backed sections (dc::scanEntropy defaults: 256-byte window,
+    // 7.0 bits/byte threshold). Pure byte scan — no arch backend
+    // needed. Empty when no image is loaded or nothing qualifies.
+    QList<EntropyRegionInfo> entropyRegions() const;
 
     // ---- per-function queries ----
     // Linear decode of the function containing `addr` (or the containing
@@ -234,6 +278,23 @@ public:
     // Supersede-on-new-request semantics like the other tagged kinds.
     quint64 requestCompare(dc::Addr a, dc::Addr b);
 
+    // Async signature-corpus match: loads `corpusPath` on a worker —
+    // .resig binary ("DCRS" magic, dc/resig.hpp) or DCSG signature
+    // corpus (binary "DCSG" or "DCSG 1" text, dc/sig.hpp) — and matches
+    // it against the image via matchResig/matchSignatures. Corpus
+    // format is sniffed by magic/header, not extension. Supersede-on-
+    // new-request like the other tagged kinds; only the newest
+    // request's result is emitted. Returns 0 with no image.
+    quint64 requestSigMatch(const QString& corpusPath);
+
+    // Async BSim feature extraction for cross-image diffing: lifts
+    // every inventoried function with the raw buildFunction pipeline
+    // (same recipe as cli/diffcli.cpp — no IR passes) and extracts a
+    // FuncFeature per function plus parallel entry addresses. Heavy
+    // on large images — always async. Supersede-on-new-request.
+    // Returns 0 with no image.
+    quint64 requestBsimFeatures();
+
     // Batch export ("decompile everything"): walks the function
     // inventory and runs decompileFunction() — honoring decompileOptions()
     // — for every entry on ONE worker job. The inventory is snapshotted
@@ -365,6 +426,15 @@ signals:
     void exportAllProgress(int done, int total);
     void exportAllFinished(bool ok, const QString& text,
                            const QString& error, int exported, int failed);
+    // Signature-corpus match completion (see requestSigMatch). Emitted
+    // only for the newest request; `error` carries load/match failures
+    // (rows is empty then).
+    void sigMatchFinished(const QString& corpusPath,
+                          const QList<SigMatchRow>& rows,
+                          const QString& error);
+    // BSim feature-set completion (see requestBsimFeatures). Emitted
+    // only for the newest request; `set.error` carries failures.
+    void bsimFeaturesFinished(const BsimFeatureSet& set);
     // Emitted after a successful renameFunction(), on the GUI thread.
     // `addr` is the resolved function entry.
     void functionRenamed(dc::Addr addr, const QString& name);
@@ -449,6 +519,8 @@ private:
     quint64 lastDisasmReq_ = 0;
     quint64 lastCompareReq_ = 0;
     quint64 lastExportReq_ = 0;
+    quint64 lastSigMatchReq_ = 0;
+    quint64 lastBsimReq_ = 0;
 
     // Packed DecompileOptions bitmask (see the anonymous-namespace flag
     // constants in WorkspaceController.cpp). Atomic because query workers

@@ -61,3 +61,13 @@ target_sources(re-gui PRIVATE src/CompareView.cpp)
 # Decompile-view find bar (Ctrl+F search + match list; DecompileView
 # owns the match model).
 target_sources(re-gui PRIVATE src/DecompileSearchBar.cpp)
+
+# Cross-image BSim diff dock (own second WorkspaceController for the
+# compare image; emits comparePairRequested for the host to decompile
+# both sides into CompareView::showDocuments).
+target_sources(re-gui PRIVATE src/DiffDock.cpp)
+
+# Phase 6 report docks: packed-region entropy table + signature-corpus
+# match results (.resig bundles and DCSG corpora via
+# WorkspaceController::requestSigMatch).
+target_sources(re-gui PRIVATE src/EntropyDock.cpp src/SigDock.cpp)

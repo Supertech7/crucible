@@ -3,8 +3,12 @@
 #include "dc/arch_backend.hpp"
 #include "dc/cfg.hpp"
 #include "dc/elf.hpp"
+#include "dc/entropy.hpp"
 #include "dc/passes.hpp"
+#include "dc/resig.hpp"
+#include "dc/sig.hpp"
 
+#include <QFile>
 #include <QMetaObject>
 #include <QReadWriteLock>
 #include <QRunnable>
@@ -285,6 +289,26 @@ QList<QPair<dc::Addr, QString>> WorkspaceController::strings() const {
     if (!view_) return out;
     for (const dc::ElfString& s : view_->strings()) {
         out.append({s.addr, QString::fromUtf8(s.text.c_str())});
+    }
+    return out;
+}
+
+QList<WorkspaceController::EntropyRegionInfo>
+WorkspaceController::entropyRegions() const {
+    QList<EntropyRegionInfo> out;
+    if (!view_) return out;
+    // Default EntropyScanOptions (256B window, step 128, 7.0 threshold,
+    // 512B min region) — same numbers the --entropy CLI reports.
+    for (const dc::EntropyRegion& r : dc::scanEntropy(*view_)) {
+        EntropyRegionInfo ri;
+        ri.start = r.start;
+        ri.end = r.start + r.size;
+        ri.section = QString::fromUtf8(r.section.c_str());
+        ri.meanEntropy = r.entropy;
+        ri.peakEntropy = r.peak;
+        ri.size = r.size;
+        ri.executable = r.executable;
+        out.append(ri);
     }
     return out;
 }
@@ -1412,6 +1436,184 @@ quint64 WorkspaceController::requestBytes(dc::Addr addr,
                 [this, addr, id, gen, bytes = std::move(bytes)]() mutable {
                     if (gen != queryGen_) return;
                     emit bytesFinished(id, addr, bytes);
+                },
+                Qt::QueuedConnection);
+        }));
+    return id;
+}
+
+quint64 WorkspaceController::requestSigMatch(const QString& corpusPath) {
+    if (!view_ || corpusPath.isEmpty()) return 0;
+    const quint64 id = ++nextQueryId_;
+    const quint64 gen = queryGen_;
+    lastSigMatchReq_ = id;
+    queryPool_.start(new QueryJob(
+        [this, corpusPath, id, gen]() {
+            QList<SigMatchRow> rows;
+            QString err;
+            {
+                QReadLocker locker(&queryLock_);
+                // Sniff the corpus format by magic: "DCRS" is the
+                // resig bundle codec; anything else goes through the
+                // DCSG loader (binary or "DCSG 1" text).
+                QFile f(corpusPath);
+                const QByteArray head = f.open(QIODevice::ReadOnly)
+                                            ? f.read(4)
+                                            : QByteArray();
+                if (head == QByteArrayLiteral("DCRS")) {
+                    auto bundle =
+                        dc::loadResigFile(corpusPath.toStdString());
+                    if (!bundle) {
+                        err = QString::fromUtf8(bundle.error.c_str());
+                    } else {
+                        dc::ResigMatchOptions opt;
+                        opt.maxResults = 256;
+                        auto matches =
+                            dc::matchResig(*view_, *bundle, opt);
+                        if (!matches) {
+                            err = QString::fromUtf8(matches.error.c_str());
+                        } else {
+                            rows.reserve(
+                                static_cast<int>(matches->size()));
+                            for (const dc::ResigMatch& m : *matches) {
+                                SigMatchRow r;
+                                r.score = m.score;
+                                r.addr = m.addr;
+                                r.funcName = QString::fromUtf8(
+                                    m.funcName.c_str());
+                                if (r.funcName.isEmpty()) {
+                                    r.funcName = QStringLiteral("sub_0x%1")
+                                                     .arg(m.addr, 0, 16);
+                                }
+                                r.sigName = QString::fromUtf8(
+                                    bundle->entries[m.entry].name.c_str());
+                                r.engine = QStringLiteral("resig");
+                                rows.append(r);
+                            }
+                        }
+                    }
+                } else {
+                    auto corpus =
+                        dc::loadSigFile(corpusPath.toStdString());
+                    if (!corpus) {
+                        err = QString::fromUtf8(corpus.error.c_str());
+                    } else {
+                        dc::SigMatchOptions opt;
+                        opt.maxResults = 256;
+                        auto matches =
+                            dc::matchSignatures(*view_, *corpus, opt);
+                        if (!matches) {
+                            err = QString::fromUtf8(matches.error.c_str());
+                        } else {
+                            rows.reserve(
+                                static_cast<int>(matches->size()));
+                            for (const dc::SigMatch& m : *matches) {
+                                SigMatchRow r;
+                                r.score = m.score;
+                                r.coverage = m.coverage;
+                                r.addr = m.addr;
+                                r.funcName = QString::fromUtf8(
+                                    m.funcName.c_str());
+                                if (r.funcName.isEmpty()) {
+                                    r.funcName = QStringLiteral("sub_0x%1")
+                                                     .arg(m.addr, 0, 16);
+                                }
+                                r.sigName = QString::fromUtf8(
+                                    corpus->sigs[m.sigIndex].name.c_str());
+                                r.engine = QStringLiteral("dcsg");
+                                r.matchedTokens = m.matchedTokens;
+                                rows.append(r);
+                            }
+                        }
+                    }
+                }
+            }
+            QMetaObject::invokeMethod(
+                this,
+                [this, corpusPath, id, gen, rows = std::move(rows),
+                 err = std::move(err)]() mutable {
+                    if (gen != queryGen_ || id != lastSigMatchReq_)
+                        return;
+                    emit sigMatchFinished(corpusPath, rows, err);
+                },
+                Qt::QueuedConnection);
+        }));
+    return id;
+}
+
+quint64 WorkspaceController::requestBsimFeatures() {
+    if (!view_) return 0;
+    const quint64 id = ++nextQueryId_;
+    const quint64 gen = queryGen_;
+    lastBsimReq_ = id;
+
+    // Snapshot the inventory on the GUI thread (same dedup-by-entry
+    // rule as requestDecompileAll) so the worker never walks view_
+    // state outside a read hold.
+    QList<FunctionInfo> funcs = functions();
+    {
+        std::set<dc::Addr> seen;
+        QList<FunctionInfo> uniq;
+        uniq.reserve(funcs.size());
+        for (const FunctionInfo& f : funcs) {
+            if (seen.insert(f.addr).second) uniq.append(f);
+        }
+        funcs = std::move(uniq);
+    }
+    if (funcs.isEmpty()) return 0;
+
+    queryPool_.start(new QueryJob(
+        [this, funcs = std::move(funcs), id, gen]() mutable {
+            BsimFeatureSet set;
+            // Strings snapshot once under a short read hold;
+            // buildFunction/featureFromFunction per function get
+            // their own holds so an image swap can interleave.
+            dc::BsimStrings strings;
+            dc::ArchId arch = dc::ArchId::RV32;
+            {
+                QReadLocker locker(&queryLock_);
+                arch = view_->arch();
+                strings.reserve(view_->strings().size());
+                for (const dc::ElfString& s : view_->strings())
+                    strings.emplace_back(s.addr, s.text);
+            }
+            dc::BsimExtractOptions xopt;
+            xopt.strings = &strings;
+
+            set.addrs.reserve(funcs.size());
+            set.features.reserve(funcs.size());
+            for (const FunctionInfo& f : funcs) {
+                {
+                    QReadLocker locker(&queryLock_);
+                    dc::ElfSymbol sym;
+                    QString seedErr;
+                    if (!functionSeed(f.addr, &sym, &seedErr)) continue;
+                    auto fn = dc::buildFunction(*view_, sym);
+                    if (!fn) continue;
+                    dc::FuncFeature feat =
+                        dc::featureFromFunction(*fn, arch, xopt);
+                    if (feat.name.empty())
+                        feat.name = f.name.toStdString();
+                    if (feat.name.empty()) {
+                        char buf[32];
+                        std::snprintf(buf, sizeof(buf), "sub_%llx",
+                                      static_cast<unsigned long long>(f.addr));
+                        feat.name = buf;
+                    }
+                    set.addrs.append(f.addr);
+                    set.features.push_back(std::move(feat));
+                }
+                // Abort promptly on image swap.
+                {
+                    QReadLocker locker(&queryLock_);
+                    if (gen != queryGen_) return;
+                }
+            }
+            QMetaObject::invokeMethod(
+                this,
+                [this, id, gen, set = std::move(set)]() mutable {
+                    if (gen != queryGen_ || id != lastBsimReq_) return;
+                    emit bsimFeaturesFinished(set);
                 },
                 Qt::QueuedConnection);
         }));

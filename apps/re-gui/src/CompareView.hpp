@@ -52,6 +52,21 @@ public:
     void compare(dc::Addr a, dc::Addr b);
     void clearComparison();
 
+    // Render an already-produced document pair — e.g. the Diff dock's
+    // cross-image matches, where side A and side B come from DIFFERENT
+    // WorkspaceControllers so requestCompare() cannot produce them.
+    // Goes through the same rows_/renderRows()/renderUnified() path as
+    // onCompareFinished; addrA_/addrB_ are left 0 (no single-controller
+    // addresses exist for a cross-image pair) while titleA_/titleB_
+    // carry the caller-supplied labels. Argument order groups each
+    // side's title/doc/error together.
+    void showDocuments(const QString& titleA,
+                       const std::optional<dc::EmitDocument>& docA,
+                       const QString& errorA,
+                       const QString& titleB,
+                       const std::optional<dc::EmitDocument>& docB,
+                       const QString& errorB);
+
     // ---- selftest/introspection ----
     bool hasComparison() const { return serial_ != 0; }
     // Bumped on every delivered comparison — lets selftests wait for a
@@ -84,6 +99,10 @@ private slots:
     void onModeChanged(int index);
 
 private:
+    // Shared tail of onCompareFinished/showDocuments: given resolved
+    // titles and document texts, fill rows_/lines and render.
+    void present(const QString& titleA, const QString& titleB,
+                 const QString& textA, const QString& textB);
     void renderRows();
     void renderUnified();
     // Fills a read-only pane with `lines` and applies a background

@@ -3,9 +3,12 @@
 #include "DecompileView.hpp"
 #include "CompareView.hpp"
 #include "CfgView.hpp"
+#include "DiffDock.hpp"
+#include "EntropyDock.hpp"
 #include "FunctionListDock.hpp"
 #include "HexView.hpp"
 #include "LinearDisasmView.hpp"
+#include "SigDock.hpp"
 #include "StringsDock.hpp"
 #include "WorkspaceController.hpp"
 #include "XrefsDock.hpp"
@@ -64,6 +67,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             this, &MainWindow::onExportAllProgress);
     connect(controller_, &WorkspaceController::exportAllFinished,
             this, &MainWindow::onExportAllFinished);
+    connect(controller_, &WorkspaceController::sigMatchFinished,
+            this, &MainWindow::onSigMatchFinished);
 
     const QSettings settings(QStringLiteral("dc"), QStringLiteral("re-gui"));
     restoreGeometry(settings.value(QStringLiteral("geometry")).toByteArray());
@@ -150,6 +155,32 @@ void MainWindow::buildUi() {
     compareDock_->setWidget(compareView_);
     addDockWidget(Qt::RightDockWidgetArea, compareDock_);
     tabifyDockWidget(cfgDock, compareDock_);
+
+    // Phase 6 report docks (right column, tabbed with xrefs/CFG):
+    // packed-region entropy scan, signature-corpus matching, and the
+    // cross-image BSim diff panel.
+    entropyDock_ = new EntropyDock(this);
+    addDockWidget(Qt::RightDockWidgetArea, entropyDock_);
+    connect(entropyDock_, &EntropyDock::regionActivated,
+            this, &MainWindow::onEntropyRegionActivated);
+
+    sigDock_ = new SigDock(this);
+    addDockWidget(Qt::RightDockWidgetArea, sigDock_);
+    connect(sigDock_, &SigDock::corpusMatchRequested,
+            this, &MainWindow::onSigCorpusMatchRequested);
+    connect(sigDock_, &SigDock::matchActivated,
+            this, &MainWindow::onSigMatchActivated);
+
+    diffDock_ = new DiffDock(this);
+    diffDock_->setPrimaryController(controller_);
+    addDockWidget(Qt::RightDockWidgetArea, diffDock_);
+    connect(diffDock_, &DiffDock::comparePairRequested,
+            this, &MainWindow::onDiffComparePair);
+    connect(diffDock_, &DiffDock::statusMessage,
+            this, &MainWindow::onDiffStatus);
+    tabifyDockWidget(compareDock_, entropyDock_);
+    tabifyDockWidget(entropyDock_, sigDock_);
+    tabifyDockWidget(sigDock_, diffDock_);
 
     // Menu bar.
     QMenu* fileMenu = menuBar()->addMenu(QStringLiteral("&File"));
@@ -273,6 +304,13 @@ void MainWindow::onImageLoaded(const QString& path) {
     // Strings dock.
     QList<QPair<dc::Addr, QString>> strs = controller_->strings();
     stringsDock_->setEntries(strs);
+
+    // Phase 6 report docks: entropy scan is a synchronous byte pass
+    // (fast even on large images); signature/diff panels clear until
+    // the user supplies a corpus/compare image.
+    entropyDock_->setRegions(controller_->entropyRegions());
+    sigDock_->clearRows();
+    diffDock_->clearResults();
 
     // Auto-select the entry point (or first function) for a useful first
     // frame.
@@ -832,6 +870,127 @@ void MainWindow::onAnalysisFinished(bool ok, const QString& error) {
             QStringLiteral("Auto-analysis failed: %1").arg(error), 10000);
         if (lastXrefAddr_ != 0) refreshXrefs(lastXrefAddr_);
     }
+}
+
+void MainWindow::onEntropyRegionActivated(dc::Addr addr) {
+    if (!controller_->hasImage() || addr == 0) return;
+    // Packed regions are data, not functions — same bounded
+    // linear-decode + hex jump as string activation.
+    disasmView_->setLines(
+        controller_->disassembleRange(addr, addr + 0x400, 128));
+    hexView_->followAddress(addr);
+    statusBar()->showMessage(
+        QStringLiteral("High-entropy region at 0x%1").arg(addr, 0, 16),
+        5000);
+}
+
+void MainWindow::onSigCorpusMatchRequested(const QString& path) {
+    matchSignatureCorpus(path);
+}
+
+bool MainWindow::matchSignatureCorpus(const QString& path) {
+    if (!controller_->hasImage() || path.isEmpty()) {
+        statusBar()->showMessage(
+            QStringLiteral("Signature match needs a loaded image"),
+            5000);
+        return false;
+    }
+    sigDock_->setNote(QStringLiteral("matching %1…")
+                          .arg(QFileInfo(path).fileName()));
+    controller_->requestSigMatch(path);
+    return true;
+}
+
+void MainWindow::onSigMatchFinished(
+    const QString& corpusPath,
+    const QList<WorkspaceController::SigMatchRow>& rows,
+    const QString& error) {
+    Q_UNUSED(corpusPath);
+    if (!error.isEmpty()) {
+        sigDock_->clearRows();
+        sigDock_->setNote(QStringLiteral("match failed: %1").arg(error));
+        statusBar()->showMessage(
+            QStringLiteral("Signature match failed: %1").arg(error),
+            10000);
+        return;
+    }
+    sigDock_->setRows(rows);
+    statusBar()->showMessage(
+        QStringLiteral("Signature match: %1 hit(s)").arg(rows.size()),
+        5000);
+}
+
+int MainWindow::signatureMatchRowCount() const {
+    return sigDock_ ? sigDock_->rowCount() : 0;
+}
+
+int MainWindow::entropyRegionCount() const {
+    return entropyDock_ ? entropyDock_->rowCount() : 0;
+}
+
+void MainWindow::onSigMatchActivated(dc::Addr addr) {
+    // Match rows are function entries — full activation path.
+    onFunctionActivated(addr);
+}
+
+void MainWindow::onDiffStatus(const QString& text) {
+    statusBar()->showMessage(text, 8000);
+}
+
+void MainWindow::onDiffComparePair(dc::Addr a, dc::Addr b) {
+    // Cross-image pair: `a` lives in the primary image, `b` in the
+    // Diff dock's compare image. Decompile each side synchronously —
+    // single functions are quick — then hand the documents to the
+    // Compare view's shared diff renderer.
+    WorkspaceController* other = diffDock_->compareController();
+    if (!controller_->hasImage() || !other || !other->hasImage()) {
+        statusBar()->showMessage(
+            QStringLiteral("Diff compare needs both images loaded"),
+            5000);
+        return;
+    }
+    QString errA, errB;
+    auto docA = controller_->decompileFunction(a, &errA);
+    auto docB = other->decompileFunction(b, &errB);
+    const QString titleA =
+        QStringLiteral("%1: 0x%2")
+            .arg(QFileInfo(controller_->imagePath()).fileName())
+            .arg(a, 0, 16);
+    const QString titleB =
+        QStringLiteral("%1: 0x%2")
+            .arg(QFileInfo(other->imagePath()).fileName())
+            .arg(b, 0, 16);
+    compareView_->showDocuments(titleA, docA, errA, titleB, docB, errB);
+    compareDock_->show();
+    compareDock_->raise();
+}
+
+bool MainWindow::diffOpenCompareImage(const QString& path) {
+    return diffDock_ && diffDock_->openCompareImage(path);
+}
+
+bool MainWindow::diffExtractFeatures() {
+    return diffDock_ && diffDock_->extractFeatures();
+}
+
+bool MainWindow::diffRunMatch() {
+    return diffDock_ && diffDock_->runMatch();
+}
+
+bool MainWindow::hasDiffCompareImage() const {
+    return diffDock_ && diffDock_->hasCompareImage();
+}
+
+int MainWindow::diffFeatureCountA() const {
+    return diffDock_ ? diffDock_->featureCountA() : 0;
+}
+
+int MainWindow::diffFeatureCountB() const {
+    return diffDock_ ? diffDock_->featureCountB() : 0;
+}
+
+int MainWindow::diffMatchRowCount() const {
+    return diffDock_ ? diffDock_->matchRowCount() : 0;
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {

@@ -897,6 +897,15 @@ int selfTestGui(int argc, char** argv, const QString& path) {
     if (funcsDock->count() != funcs.size()) ++failures;
     if (strsDock->rowCount() != strs.size()) ++failures;
 
+    // Entropy dock: populated synchronously on image load; row count
+    // must mirror the controller's scan (0 regions is a valid result).
+    const int entropyRows = window.entropyRegionCount();
+    const auto entropyRegs = ctl->entropyRegions();
+    std::printf("selftest-gui: entropy dock %d/%lld regions\n",
+                entropyRows,
+                static_cast<long long>(entropyRegs.size()));
+    if (entropyRows != entropyRegs.size()) ++failures;
+
     // ---- filter boxes ----
     funcsDock->setFilterText(QStringLiteral("zzz_no_such_function_zzz"));
     if (funcsDock->visibleCount() != 0) ++failures;
@@ -1470,6 +1479,61 @@ int selfTestGui(int argc, char** argv, const QString& path) {
         // RE_GUI_KEEP_EXPORT=1 leaves the artifact for inspection.
         if (qEnvironmentVariableIsEmpty("RE_GUI_KEEP_EXPORT"))
             QFile::remove(outPath);
+    }
+
+    // ---- signature corpus match (.resig / DCSG) ----
+    // Optional argv[3]: a signature corpus file. Drives the same
+    // prompt-less path as the Signatures dock's "Match Corpus…"
+    // button; a self-built corpus must produce >=1 match row.
+    if (argc >= 4) {
+        const QString corpus = QString::fromLocal8Bit(argv[3]);
+        bool sigDone = false;
+        int sigRows = -1;
+        QObject::connect(
+            ctl, &WorkspaceController::sigMatchFinished, &window,
+            [&](const QString&, const QList<WorkspaceController::SigMatchRow>& rows,
+                const QString& err) {
+                sigRows = rows.size();
+                sigDone = err.isEmpty();
+            });
+        const bool issued = window.matchSignatureCorpus(corpus);
+        waitFor([&] { return sigDone; }, 300000);
+        std::printf("selftest-gui: sig-match issued=%d rows=%d (%s)\n",
+                    issued ? 1 : 0, sigRows,
+                    sigRows > 0 ? "ok" : "FAIL");
+        if (!issued || sigRows <= 0) ++failures;
+    }
+
+    // ---- cross-image BSim diff ----
+    // Optional argv[4]: a second image. Drives DiffDock's prompt-less
+    // path (open -> extract features on both controllers -> match);
+    // a self-pair must yield >=1 match row.
+    if (argc >= 5) {
+        const QString cmpPath = QString::fromLocal8Bit(argv[4]);
+        const bool opened = window.diffOpenCompareImage(cmpPath);
+        const bool kicked = opened && window.diffExtractFeatures();
+        const bool feats =
+            kicked && waitFor(
+                         [&] {
+                             return window.diffFeatureCountA() > 0 &&
+                                    window.diffFeatureCountB() > 0;
+                         },
+                         600000);
+        bool rowsOk = false;
+        int matchRows = 0;
+        if (feats && window.diffRunMatch()) {
+            matchRows = window.diffMatchRowCount();
+            rowsOk = matchRows > 0 ||
+                     waitFor([&] { return window.diffMatchRowCount() > 0; },
+                             60000);
+            matchRows = window.diffMatchRowCount();
+        }
+        std::printf("selftest-gui: diff opened=%d feats=%d/%d "
+                    "match=%d rows=%d (%s)\n",
+                    opened ? 1 : 0, window.diffFeatureCountA(),
+                    window.diffFeatureCountB(), rowsOk ? 1 : 0,
+                    matchRows, rowsOk ? "ok" : "FAIL");
+        if (!opened || !feats || !rowsOk) ++failures;
     }
 
     std::printf("selftest-gui: %s (%d failures)\n",

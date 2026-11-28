@@ -144,13 +144,26 @@ void CompareView::onCompareFinished(
     if (a != reqA_ || b != reqB_) return;  // stale pair
     addrA_ = a;
     addrB_ = b;
-    titleA_ = sideTitle(a);
-    titleB_ = sideTitle(b);
+    present(sideTitle(a), sideTitle(b), docText(docA, errorA),
+            docText(docB, errorB));
+}
+
+void CompareView::showDocuments(
+    const QString& titleA, const std::optional<dc::EmitDocument>& docA,
+    const QString& errorA, const QString& titleB,
+    const std::optional<dc::EmitDocument>& docB, const QString& errorB) {
+    addrA_ = addrB_ = 0;  // cross-image pair: no single-controller addrs
+    present(titleA, titleB, docText(docA, errorA),
+            docText(docB, errorB));
+}
+
+void CompareView::present(const QString& titleA, const QString& titleB,
+                          const QString& textA, const QString& textB) {
+    titleA_ = titleA;
+    titleB_ = titleB;
     titleLabelA_->setText(QStringLiteral("A: %1").arg(titleA_));
     titleLabelB_->setText(QStringLiteral("B: %1").arg(titleB_));
 
-    const QString textA = docText(docA, errorA);
-    const QString textB = docText(docB, errorB);
     rows_ = diffRows(textA, textB);
 
     leftLines_.clear();
