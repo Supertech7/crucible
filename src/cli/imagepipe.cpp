@@ -9,9 +9,13 @@
 // foldGuardedElseReturn) and emitProgram, but skips every feature that
 // is hard-wired to ElfFile:
 //
-//   * DWARF / PDB metadata (parseDwarf is ELF32-only; --load/--save
-//     project files are fingerprint-bound to the ELF pipeline) —
-//     rejected at entry.
+//   * PDB metadata (loadImagePdb) and DWARF debug sections ARE
+//     supported: BinaryImage::sectionBytes exposes .debug_* bytes from
+//     the retained source image and the same parseDwarfSections /
+//     emission-merge machinery the ELF32 path uses runs unchanged
+//     (arch-generic register mapping included). --load/--save project
+//     files remain rejected — they are fingerprint-bound to the ELF
+//     pipeline.
 //   * --trace/--replay/--rewind (the .retrace format is bound to the
 //     RV32 Emulator's trace ring), --search and the call-graph queries
 //     (--list-callees/--list-callers/--path/--dot/--transitive —
@@ -485,6 +489,93 @@ int runImageEmulate(const CliOptions& opt, const BinaryImage& img,
     return 1;
 }
 
+// ---------------------------------------------------------------------------
+// DWARF debug sections on BinaryImage (ELF64 first; the ELF32-via---image
+// path benefits too since fromElf records the same file offsets).
+//
+// ElfFile::sectionBytes has no BinaryImage counterpart historically, so
+// parseDwarf(const ElfFile&) could never run here. BinaryImage::sectionBytes
+// (elf64.cpp) slices the retained source image at each ImageSection's
+// fileOffset, which is exactly what the DWARF sections need — they are
+// non-alloc and never materialize into a segment. parseDwarfSections is
+// already span-based, so NO dwarf.cpp change is required: this adapter
+// only gathers the same 12 sections parseDwarf(ElfFile) picks, including
+// the per-section ".dwo" split-DWARF fallback. Missing/malformed sections
+// yield an empty DwarfInfo and every consumer below no-ops — identical
+// degradation to an ELF without -g.
+// ---------------------------------------------------------------------------
+
+// Section bytes by name with the same plain-then-".dwo" fallback
+// parseDwarf(ElfFile) applies per section.
+std::optional<std::span<const uint8_t>> imageDwarfSection(
+    const BinaryImage& img, const char* name) {
+    if (auto s = img.sectionBytes(name)) return s;
+    const std::string dwo = std::string(name) + ".dwo";
+    if (auto s = img.sectionBytes(dwo)) return s;
+    return std::nullopt;
+}
+
+// True when the image carries a .debug_info section (plain or .dwo) —
+// the cheap probe gating the full DWARF parse.
+bool imageHasDwarfInfo(const BinaryImage& img) {
+    return img.sectionBytes(".debug_info") ||
+           img.sectionBytes(".debug_info.dwo");
+}
+
+// Runs the span-based DWARF parser over the image's debug sections.
+// Section order mirrors parseDwarf(ElfFile) exactly (dwarf.hpp documents
+// the positional contract): info, abbrev, str, lineStr, line, loclists,
+// addr, loc, strOffsets, rnglists, names, aranges.
+DwarfInfo parseImageDwarf(const BinaryImage& img) {
+    const auto pick = [&](const char* name) -> std::span<const uint8_t> {
+        if (const auto s = imageDwarfSection(img, name)) return *s;
+        return {};
+    };
+    return parseDwarfSections(
+        pick(".debug_info"), pick(".debug_abbrev"), pick(".debug_str"),
+        pick(".debug_line_str"), pick(".debug_line"),
+        pick(".debug_loclists"), pick(".debug_addr"), pick(".debug_loc"),
+        pick(".debug_str_offsets"), pick(".debug_rnglists"),
+        pick(".debug_names"), pick(".debug_aranges"));
+}
+
+// DWARF register number -> dc IR register id for `arch`. Returns -1 for
+// registers with no IR id (or outside the integer/FP files the emitter
+// can name). RV32/RV64 DWARF numbering is the architectural x0..t6
+// order, identical to the IR ids. The other arches need translation:
+//
+//   x86-64 DWARF : 0=rax 1=rdx 2=rcx 3=rbx 4=rsi 5=rdi 6=rbp 7=rsp
+//                  8-15=r8-r15, 17-32=xmm0-15 (16=rip unmapped)
+//   dc_x86 ids   : rax=1 rcx=2 rdx=3 rbx=4 rsp=5 rbp=6 rsi=7 rdi=8
+//                  r8-r15=9-16, xmm0-15=0x4000-0x400F
+//
+//   AArch64 DWARF: 0-30=x0-x30, 31=sp, 64-95=v0-v31
+//   dc_arm ids   : x0-x30=1-31, sp=33, v0-v31=0x4000-0x401F
+int dwarfRegToIR(ArchId arch, uint64_t dwreg) {
+    switch (arch) {
+        case ArchId::RV32:
+        case ArchId::RV64:
+            return dwreg < 32 ? static_cast<int>(dwreg) : -1;
+        case ArchId::X64: {
+            // Indexed by DWARF reg number -> dc_x86 GPR64 id.
+            static constexpr uint8_t kGpr[16] = {
+                1, 3, 2, 4, 7, 8, 6, 5, 9, 10, 11, 12, 13, 14, 15, 16};
+            if (dwreg < 16) return kGpr[dwreg];
+            if (dwreg >= 17 && dwreg <= 32)
+                return 0x4000 + static_cast<int>(dwreg - 17);
+            return -1;
+        }
+        case ArchId::AARCH64:
+            if (dwreg <= 30) return static_cast<int>(dwreg) + 1;
+            if (dwreg == 31) return 33;  // SP
+            if (dwreg >= 64 && dwreg <= 95)
+                return 0x4000 + static_cast<int>(dwreg - 64);
+            return -1;
+        default:
+            return -1;
+    }
+}
+
 }  // namespace
 
 // Parses an --arch NAME operand (see cli_internal.hpp). Defined outside
@@ -576,6 +667,17 @@ int runImagePipeline(const CliOptions& opt,
     }
     const ProgramView& stringView = rustView ? *rustView : view;
 
+    // ---- DWARF debug sections (ELF64/ELF32-via---image): parsed lazily,
+    // once, and shared between the .debug_names naming pass below and the
+    // emission-metadata merge near the end. parseImageDwarf is a no-op
+    // (empty DwarfInfo) when the image carries no usable .debug_* bytes.
+    std::optional<dc::DwarfInfo> dwarfInfo;
+    const auto ensureImageDwarf = [&img,
+                                   &dwarfInfo]() -> const dc::DwarfInfo* {
+        if (!dwarfInfo) dwarfInfo = parseImageDwarf(img);
+        return dwarfInfo ? &*dwarfInfo : nullptr;
+    };
+
     // PDB enrichment for PE images (no-op for every other format or a
     // missing PDB): publics/procedures -> discovered-symbol names and
     // LF_PROCEDURE signatures -> SigOverride fields. --rename/--type
@@ -633,6 +735,18 @@ int runImagePipeline(const CliOptions& opt,
         std::cerr << "error: --rename: no symbol matches '" << oldName
                   << "'\n";
         return 1;
+    }
+
+    // DWARF5 .debug_names -> synthesized-fallback function names. Same
+    // precedence as the ELF path (symbols/--rename/discovery names
+    // always win; applyDwarfFunctionNames only touches sub_*/entry
+    // fallbacks) and same section probe so non-DWARF5 images skip the
+    // parse entirely. The cached DwarfInfo is reused by the emission
+    // merge below; absent/malformed index leaves funcNames empty.
+    if (img.sectionBytes(".debug_names") ||
+        img.sectionBytes(".debug_names.dwo")) {
+        if (const dc::DwarfInfo* d = ensureImageDwarf())
+            applyDwarfFunctionNames(*d, functions, discovered, nullptr);
     }
 
     // ---- --sig FILE: signature-corpus matching + fallback-name upgrade.
@@ -1027,6 +1141,313 @@ int runImagePipeline(const CliOptions& opt,
     // idempotent; empty maps pass nullptr like the other optional maps.
     dc::FnSourceLocs sourceLocs;
     dc::FnLineMarks lineMarks;
+
+    // ---- DWARF debug info -> emission metadata. Mirrors the ELF32
+    // pipeline's metaDone merge (pipeline.cpp): signatures merge
+    // field-wise into typeOverrides (explicit --type/PDB entries win),
+    // aggregate params/locals produce StructOverrides + FrameSlots,
+    // parameter/register names produce RegNames, decl_file/line and
+    // .debug_line rows produce SourceLocs/LineMarks, and inlined
+    // subroutine sites produce InlineMarks. The only arch-specific
+    // adaptation is register numbering: the ELF path hardcodes
+    // rv::A0-based ids; here every register slot resolves through
+    // arch.conv.intArgRegAt / dwarfRegToIR so RV32/RV64 keep identical
+    // behavior while AArch64/x86-64 get their own ABI register files.
+    dc::DwarfTypes emitTypes;
+    bool haveEmitTypes = false;
+    dc::FnRegNames regNames;
+    dc::FnFrameSlots frameSlots;
+    dc::FnInlineMarks inlineMarks;
+    if (imageHasDwarfInfo(img)) {
+        (void)ensureImageDwarf();
+        // Non-const: the type lattice moves out (TypeFactory holds
+        // unique_ptr nodes — copy is deleted), same as the ELF path's
+        // `emitTypes = std::move(dwarf.types)`. Nothing reads dwarfInfo
+        // afterwards.
+        dc::DwarfInfo& dwarf = *dwarfInfo;
+        emitTypes = std::move(dwarf.types);
+        haveEmitTypes = emitTypes.tf.count() > 1;
+        // Register spellings of THIS arch's file — DWARF identifiers
+        // must not collide with them (the shared abiRegSpellings() set
+        // only covers RV32 spellings).
+        std::unordered_set<std::string> archRegNames;
+        for (const auto& ri : arch.regs.entries)
+            archRegNames.insert(ri.name);
+        const auto nameClash = [&](const std::string& nm) {
+            return abiRegSpellings().count(nm) || archRegNames.count(nm) ||
+                   isGeneratedSymbolName(nm);
+        };
+        const auto irRegName = [&](uint32_t r) -> std::string {
+            if (const auto* ri = arch.regs.find(r)) return ri->name;
+            return "r" + std::to_string(r);
+        };
+        const size_t nArgRegs = arch.conv.intArgRegs.size();
+        for (const auto& [addr, df] : dwarf.funcs) {
+            for (size_t i = 0; i < df.params.size() && i < nArgRegs; ++i) {
+                const dc::DwarfParam& p = df.params[i];
+                if (p.structName.empty()) continue;
+                dc::StructOverride& so = structOverrides[addr]
+                    [arch.conv.intArgRegAt(static_cast<int>(i))];
+                so.name = p.structName;
+                // Dedup member names: `p.x` resolves to the first `x` in
+                // the emitted struct, so repeats at other offsets would
+                // misname.
+                std::unordered_set<std::string> memberNames;
+                for (const auto& m : p.structMembers) {
+                    dc::StructMemberOverride mo;
+                    std::string mn = sanitizeName(m.name);
+                    const std::string base = mn;
+                    for (int n = 2; !memberNames.insert(mn).second; ++n)
+                        mn = base + "_" + std::to_string(n);
+                    mo.name = mn;
+                    mo.offset = m.offset;
+                    mo.width = m.width;
+                    mo.type = m.type;
+                    mo.bitOffset = m.bitOffset;
+                    mo.bitSize = m.bitSize;
+                    so.members.push_back(std::move(mo));
+                }
+            }
+            // Parameter names: rename the ABI arg registers throughout
+            // the body. Skip names colliding with register spellings or
+            // earlier params (the register name remains the fallback).
+            std::unordered_set<std::string> used;
+            for (size_t i = 0; i < df.params.size() && i < nArgRegs; ++i) {
+                const dc::DwarfParam& p = df.params[i];
+                if (p.name.empty()) continue;
+                const std::string nm = sanitizeName(p.name);
+                if (nm.empty() || nameClash(nm) || used.count(nm))
+                    continue;
+                used.insert(nm);
+                regNames[addr][arch.conv.intArgRegAt(static_cast<int>(i))] =
+                    nm;
+            }
+        }
+        // DWARF local/param home slots: `fp - N` accesses print the
+        // source variable name. Param slots reuse the parameter's
+        // effective printed name; other slots must not collide with
+        // register spellings, renamed params, or earlier slots.
+        for (const auto& [addr, df] : dwarf.funcs) {
+            if (df.locals.empty()) continue;
+            std::unordered_set<std::string> slotUsed;
+            std::unordered_set<std::string> emittedSlots;
+            if (const auto nit = regNames.find(addr); nit != regNames.end())
+                for (const auto& [r, nm] : nit->second) slotUsed.insert(nm);
+            for (const dc::DwarfLocal& lv : df.locals) {
+                // Register-resident locals (DW_OP_reg*, whole-function
+                // coverage only): rename the register throughout the
+                // body. Unmapped DWARF register numbers (PC, flags,
+                // registers outside this arch's files) are skipped, as
+                // are the stack/zero/frame pointers.
+                if (lv.reg >= 0 && !lv.isParam) {
+                    const int ir = dwarfRegToIR(img.arch(),
+                                                static_cast<uint64_t>(lv.reg));
+                    if (ir < 0) continue;
+                    const uint32_t reg = static_cast<uint32_t>(ir);
+                    if (reg == arch.conv.stackPointer ||
+                        reg == arch.conv.zeroReg ||
+                        reg == arch.conv.framePointer)
+                        continue;
+                    const std::string nm = sanitizeName(lv.name);
+                    if (nm.empty() || nameClash(nm) || slotUsed.count(nm))
+                        continue;
+                    const auto ait = regNames[addr].find(reg);
+                    if (ait != regNames[addr].end()) continue;
+                    regNames[addr][reg] = nm;
+                    slotUsed.insert(nm);
+                    continue;
+                }
+                dc::FrameSlot fs;
+                fs.fbreg = lv.fbreg;
+                fs.type = lv.type;
+                fs.width = lv.width;
+                fs.isParam = lv.isParam;
+                if (lv.isParam) {
+                    if (lv.paramIndex < 0 ||
+                        static_cast<size_t>(lv.paramIndex) >= nArgRegs)
+                        continue;
+                    const uint32_t areg = arch.conv.intArgRegAt(lv.paramIndex);
+                    const auto nit = regNames[addr].find(areg);
+                    fs.name = nit != regNames[addr].end()
+                                  ? nit->second
+                                  : irRegName(areg);
+                    // Two locals sharing a paramIndex (malformed DWARF)
+                    // would emit `type name;` twice — dedup against the
+                    // names already emitted as frame slots.
+                    if (emittedSlots.count(fs.name)) continue;
+                } else {
+                    const std::string nm = sanitizeName(lv.name);
+                    if (nm.empty() || nameClash(nm) || slotUsed.count(nm))
+                        continue;
+                    fs.name = nm;
+                }
+                if (!lv.structName.empty()) {
+                    fs.structName = sanitizeName(lv.structName);
+                    fs.structSize = lv.structSize;
+                    // Member names must be unique within the emitted
+                    // struct declaration; crafted DWARF could repeat one.
+                    std::unordered_set<std::string> memberNames;
+                    for (const auto& m : lv.structMembers) {
+                        dc::StructMemberOverride mo;
+                        std::string mn = sanitizeName(m.name);
+                        const std::string base = mn;
+                        for (int n = 2; !memberNames.insert(mn).second;
+                             ++n)
+                            mn = base + "_" + std::to_string(n);
+                        mo.name = mn;
+                        mo.offset = m.offset;
+                        mo.width = m.width;
+                        mo.type = m.type;
+                        mo.bitOffset = m.bitOffset;
+                        mo.bitSize = m.bitSize;
+                        fs.structMembers.push_back(std::move(mo));
+                    }
+                }
+                slotUsed.insert(fs.name);
+                emittedSlots.insert(fs.name);
+                frameSlots[addr].push_back(std::move(fs));
+            }
+        }
+        // DW_AT_decl_file/line -> `/* fn @ 0xADDR (file.c:12) */`.
+        for (const auto& [addr, df] : dwarf.funcs) {
+            if (df.srcFile.empty()) continue;
+            dc::SourceLoc loc;
+            loc.file = df.srcFile;
+            loc.line = df.srcLine;
+            sourceLocs[addr] = std::move(loc);
+        }
+        // .debug_line program rows -> per-label `/* file.c:line */`
+        // comments.
+        for (const auto& [addr, df] : dwarf.funcs) {
+            if (df.lines.empty()) continue;
+            auto& marks = lineMarks[addr];
+            marks.reserve(df.lines.size());
+            for (const auto& row : df.lines) {
+                dc::LineMark m;
+                m.addr = row.addr;
+                m.file = row.file;
+                m.line = row.line;
+                marks.push_back(std::move(m));
+            }
+        }
+        // Flat .debug_line coverage for functions whose DIE carried no
+        // clipped line slice (missing high_pc, declaration-only DIEs, or
+        // symbols with no DIE at all): DwarfInfo::lineRows still maps
+        // their addresses. Bounded by the decoded Function::size; the
+        // first row also seeds the header SourceLoc when the DIE had no
+        // decl_file/line. Functions with no covering line rows fall back
+        // to .debug_aranges CU attribution (source file, line 0).
+        // Existing per-function entries win.
+        for (const dc::Function& fn : built) {
+            if (fn.size == 0) continue;
+            const auto rows =
+                dwarf.linesForRange(fn.address, fn.address + fn.size);
+            if (rows.empty()) {
+                if (!sourceLocs.count(fn.address)) {
+                    if (const std::string* cuName =
+                            dwarf.cuNameForAddr(fn.address);
+                        cuName && !cuName->empty()) {
+                        dc::SourceLoc loc;
+                        loc.file = *cuName;
+                        sourceLocs[fn.address] = std::move(loc);
+                    }
+                }
+                continue;
+            }
+            if (!sourceLocs.count(fn.address)) {
+                dc::SourceLoc loc;
+                loc.file = rows.front().file;
+                loc.line = rows.front().line;
+                if (!loc.file.empty()) sourceLocs[fn.address] = loc;
+            }
+            if (lineMarks.count(fn.address)) continue;
+            auto& marks = lineMarks[fn.address];
+            marks.reserve(rows.size());
+            for (const auto& row : rows) {
+                dc::LineMark m;
+                m.addr = row.addr;
+                m.file = row.file;
+                m.line = row.line;
+                marks.push_back(std::move(m));
+            }
+        }
+        // DW_TAG_inlined_subroutine instances -> per-function InlineMark
+        // lists for `/* inlined: name */` region annotations (same owner
+        // resolution as the ELF path: enclosing subprogram low_pc, else
+        // span containment over bounded functions).
+        {
+            std::vector<std::pair<dc::Addr, dc::Addr>> fnWin;
+            fnWin.reserve(dwarf.funcs.size());
+            for (const auto& [addr, df] : dwarf.funcs)
+                if (df.hasHighPc) fnWin.emplace_back(addr, df.highPc);
+            std::sort(fnWin.begin(), fnWin.end());
+            const auto siteOverlaps = [](const dc::DwarfFunc& df,
+                                         const dc::DwarfInlineSite& s) {
+                if (!df.hasHighPc) return true;  // can't disprove
+                if (s.hasHighPc && s.lowPc < df.highPc && s.highPc > df.lowPc)
+                    return true;
+                for (const auto& r : s.ranges)
+                    if (r.second > df.lowPc && r.first < df.highPc)
+                        return true;
+                return false;
+            };
+            for (const dc::DwarfInlineSite& s : dwarf.inlineSites) {
+                dc::Addr owner = 0;
+                if (s.callerLowPc && dwarf.funcs.count(s.callerLowPc) &&
+                    siteOverlaps(dwarf.funcs.at(s.callerLowPc), s))
+                    owner = s.callerLowPc;
+                if (!owner) {
+                    dc::Addr probe = s.lowPc;
+                    if (probe == 0 && !s.ranges.empty())
+                        probe = s.ranges.front().first;
+                    if (probe != 0) {
+                        size_t lo = 0, hi = fnWin.size();
+                        while (lo < hi) {
+                            const size_t mid = (lo + hi) / 2;
+                            if (fnWin[mid].first <= probe) lo = mid + 1;
+                            else hi = mid;
+                        }
+                        if (lo != 0) {
+                            const auto& w = fnWin[lo - 1];
+                            if (probe >= w.first && probe < w.second)
+                                owner = w.first;
+                        }
+                    }
+                }
+                if (!owner) continue;
+                dc::InlineMark m;
+                m.lowPc = s.lowPc;
+                m.highPc = s.hasHighPc ? s.highPc : 0;
+                m.ranges = s.ranges;
+                m.name = s.name;
+                m.retType = s.retType;
+                m.callFile = s.callFile;
+                m.callLine = s.callLine;
+                m.declFile = s.declFile;
+                m.declLine = s.declLine;
+                inlineMarks[owner].push_back(std::move(m));
+            }
+        }
+        // Signature merge: field-wise, so explicit --type/PDB overrides
+        // always win (same rules as the ELF path).
+        for (const auto& [addr, df] : dwarf.funcs) {
+            dc::SigOverride& ov = typeOverrides[addr];
+            if (!ov.hasRetType && ov.returnsValue) {
+                if (df.hasRetType) {
+                    ov.hasRetType = true;
+                    ov.retType = df.retType;
+                } else if (df.returnsVoid) {
+                    ov.returnsValue = false;
+                }
+            }
+            if (df.paramsComplete && !ov.hasParams) {
+                ov.hasParams = true;
+                ov.params.clear();
+                for (const auto& p : df.params) ov.params.push_back(p.type);
+            }
+            if (df.variadic) ov.variadic = true;
+        }
+    }
     if (lang.go) {
         for (const dc::Function& fn : built)
             goPclnLineInfo(*lang.go, fn, sourceLocs, lineMarks);
@@ -1045,13 +1466,14 @@ int runImagePipeline(const CliOptions& opt,
         built, stringView, structure,
         typeOverrides.empty() ? nullptr : &typeOverrides,
         structOverrides.empty() ? nullptr : &structOverrides,
-        nullptr, nullptr,
+        regNames.empty() ? nullptr : &regNames,
+        frameSlots.empty() ? nullptr : &frameSlots,
         sourceLocs.empty() ? nullptr : &sourceLocs,
         lineMarks.empty() ? nullptr : &lineMarks,
         preFoldAccesses.empty() ? nullptr : &preFoldAccesses, arch, nullptr,
-        nullptr,
+        inlineMarks.empty() ? nullptr : &inlineMarks,
         lang.kind == LanguageInfo::Kind::Rust ? &lang.rust : nullptr,
-        nullptr);
+        haveEmitTypes ? &emitTypes : nullptr);
     const std::string& output = outputDoc.text;
     if (stats) {
         const double elapsedMs = std::chrono::duration<double, std::milli>(

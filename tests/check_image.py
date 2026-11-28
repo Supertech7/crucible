@@ -235,6 +235,60 @@ def main() -> int:
           f"--image --emulate on PE failed: rc={d.returncode} "
           f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
 
+    # 11e. DWARF on ELF64 --image: make_*_elf.py --debug appends
+    #      hand-rolled .debug_info/.debug_abbrev/.debug_line sections
+    #      (non-alloc PROGBITS). The BinaryImage path must recover real
+    #      signatures (long return, named lhs/rhs params), the decl
+    #      file:line header comment, and .debug_line coverage — parity
+    #      with what ElfFile::parseDwarf gives the normal path.
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    with tempfile.TemporaryDirectory() as td:
+        a64dbg = os.path.join(td, "aarch64-dbg.elf64")
+        x64dbg = os.path.join(td, "x86_64-dbg.elf64")
+        for script, out_path in (("make_aarch64_elf.py", a64dbg),
+                                 ("make_x64_elf.py", x64dbg)):
+            g = subprocess.run(
+                [sys.executable,
+                 os.path.join(script_dir, script), out_path, "--debug"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            check(g.returncode == 0,
+                  f"{script} --debug failed: {g.stderr.decode()}")
+
+        # AArch64: DWARF signature + param names + decl line end-to-end.
+        d = run(args.decomp, "--image", "--func", "add", a64dbg)
+        check(d.returncode == 0,
+              f"--image aarch64-dbg --func add failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("int64_t add(int64_t lhs, int64_t rhs)" in out,
+              "aarch64 DWARF signature/param names missing:\n" + out)
+        check("return lhs + rhs" in out,
+              "aarch64 DWARF param renaming missing:\n" + out)
+        check("(add.c:10)" in out,
+              "aarch64 DWARF decl file:line header missing:\n" + out)
+        d = run(args.decomp, "--image", "--func", "caller", a64dbg)
+        check(d.returncode == 0 and b"(add.c:20)" in d.stdout,
+              f"--image aarch64-dbg --func caller failed: "
+              f"rc={d.returncode} out={d.stdout.decode()!r} "
+              f"err={d.stderr.decode()!r}")
+
+        # x86-64: same DWARF sections through the dc_x86 backend.
+        d = run(args.decomp, "--image", "--func", "add", x64dbg)
+        check(d.returncode == 0,
+              f"--image x64-dbg --func add failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("int64_t add(int64_t lhs, int64_t rhs)" in out,
+              "x64 DWARF signature/param names missing:\n" + out)
+        check("return lhs + rhs" in out,
+              "x64 DWARF param renaming missing:\n" + out)
+        check("(add.c:10)" in out,
+              "x64 DWARF decl file:line header missing:\n" + out)
+
+        # DWARF must not disturb the non-debug fixtures' output shape:
+        # same function still decompiles with inferred names.
+        d = run(args.decomp, "--image", "--func", "add", args.a64elf)
+        check(d.returncode == 0 and b"return x0 + x1" in d.stdout,
+              "aarch64 plain fixture regressed:\n" + d.stdout.decode())
+
     # 11g. PE32+ .xdata + load-config directory: pdata entries carry
     #      UnwindInfoAddress -> UNWIND_INFO records (flags ->
     #      BinaryImage::unwindFlags; a CHAININFO record's secondary
@@ -298,7 +352,8 @@ def main() -> int:
     check(d.returncode != 0, "--image on a missing file was accepted")
 
     print("image: rv64/aarch64/x64-elf64/elf32-parity/raw/rename/type/"
-          "reproj/reject/pe-pdata/pe-loadcfg/macho-funcstarts checks OK")
+          "reproj/reject/pe-pdata/dwarf-elf64/pe-loadcfg/"
+          "macho-funcstarts checks OK")
     return 0
 
 

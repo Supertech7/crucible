@@ -322,6 +322,16 @@ public:
     // view() (zero-fill included). Returns the empty-input hash for missing
     // sections or sections outside the mapped image (e.g. debug sections).
     std::string sectionHash(const std::string& name) const;
+    // Raw bytes of a named section, mirroring ElfFile::sectionBytes for
+    // the non-alloc debug/auxiliary sections (.debug_*, .symtab, ...) that
+    // never enter a materialized segment: the bytes are sliced out of the
+    // retained source image (sourceBytes_ at ImageSection::fileOffset).
+    // Falls back to view() for segment-backed sections when no source
+    // image was retained (hand-built images, .reproj). Returns nullopt
+    // when the section is absent, empty, or its file range escapes the
+    // retained bytes — callers treat that as "no such section".
+    std::optional<std::span<const uint8_t>> sectionBytes(
+        const std::string& name) const;
     // Stateless helper so tests/loaders can hash arbitrary buffers without
     // constructing an image.
     static std::string sha256Hex(std::span<const uint8_t> data);

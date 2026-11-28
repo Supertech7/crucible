@@ -617,6 +617,30 @@ Result<std::vector<uint8_t>> readWholeFile(const std::string& path) {
 
 }  // namespace
 
+// Raw bytes of a named section for the DWARF/metadata consumers:
+// file-backed sections are sliced out of the retained source image at
+// their recorded file offset (non-alloc .debug_* sections never enter a
+// materialized segment); segment-backed sections fall back to view()
+// when no source image was retained (hand-built images, .reproj).
+// Returns nullopt for absent/empty/out-of-range sections.
+std::optional<std::span<const uint8_t>> BinaryImage::sectionBytes(
+    const std::string& name) const {
+    for (const auto& s : sections) {
+        if (s.name != name) continue;
+        if (s.fileBacked && s.size != 0 && !sourceBytes_.empty() &&
+            s.fileOffset <= sourceBytes_.size() &&
+            s.size <= sourceBytes_.size() - s.fileOffset) {
+            return std::span<const uint8_t>(
+                sourceBytes_.data() + s.fileOffset,
+                static_cast<size_t>(s.size));
+        }
+        if (auto bytes = view(s.addr, static_cast<size_t>(s.size)))
+            return bytes;
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
 Result<BinaryImage> BinaryImage::loadElf64(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {

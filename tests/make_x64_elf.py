@@ -15,11 +15,19 @@ Layout (all addresses/vaddrs are absolute):
 Sections: null, .text, .data, .symtab, .strtab, .shstrtab.
 Program headers: PT_LOAD RX over .text, PT_LOAD RW over .data.
 e_machine = EM_X86_64 (62).
+
+With `--debug` (argv[2]) three non-alloc PROGBITS sections are appended —
+.debug_info/.debug_abbrev/.debug_line — carrying a hand-rolled DWARF4
+compile unit (built by make_aarch64_elf.dwarf_debug_sections, shared with
+the AArch64 fixture): `add`/`caller` get real signatures (long return,
+named `lhs`/`rhs` params on add) plus .debug_line rows for add.c.
 """
 
 import struct
 import sys
 from pathlib import Path
+
+from make_aarch64_elf import dwarf_debug_sections
 
 TEXT_ADDR = 0x10000
 DATA_ADDR = 0x20000
@@ -67,8 +75,9 @@ DATA_OFF = (DATA_OFF + 7) & ~7
 TEXT_PAD = DATA_OFF - (TEXT_OFF + len(TEXT))
 STRTAB_OFF = DATA_OFF + len(DATA)
 SHSTRTAB_OFF = STRTAB_OFF + len(STRTAB)
-# .symtab: 4 entries x 24 bytes; align to 8
-SYM_OFF = (SHSTRTAB_OFF + len(SHSTRTAB) + 7) & ~7
+# .symtab/.shstrtab offsets and e_shoff/e_shnum depend on whether the
+# --debug sections are appended, so they are computed inside build().
+DEBUG_NAMES = (b".debug_info", b".debug_abbrev", b".debug_line")
 SYM_ENT = 24
 SYMS = [
     # st_name, st_info, st_other, st_shndx, st_value, st_size
@@ -77,8 +86,6 @@ SYMS = [
     (NAME_CALLER, 0x12, 0, 1, CALLER_ADDR, len(CALLER_JMP)),  # caller: GLOBAL FUNC
     (NAME_GVAL, 0x11, 0, 2, DATA_ADDR, 8),                  # g_val: GLOBAL OBJECT .data
 ]
-SHOFF = (SYM_OFF + len(SYMS) * SYM_ENT + 7) & ~7
-SHNUM = 6
 
 
 def p16(v): return struct.pack("<H", v)
@@ -86,7 +93,33 @@ def p32(v): return struct.pack("<I", v)
 def p64(v): return struct.pack("<Q", v)
 
 
-def build() -> bytes:
+def build(debug: bool = False) -> bytes:
+    # Section-name string table: base names plus the .debug_* names when
+    # --debug is given (their sh_name offsets are computed here).
+    shstrtab = SHSTRTAB
+    dbg_name_off = {}
+    if debug:
+        for nm in DEBUG_NAMES:
+            dbg_name_off[nm.decode()] = len(shstrtab)
+            shstrtab += nm + b"\x00"
+
+    # Debug payloads land between .shstrtab and .symtab; all downstream
+    # offsets are recomputed from there. add is 7 bytes (second insn at
+    # +3), caller is 6, min instruction length is 1 on x86-64.
+    dbg_datas = (dwarf_debug_sections(TEXT_ADDR, ADD_ADDR, CALLER_ADDR, 1,
+                                      add_size=len(ADD_BYTES),
+                                      caller_size=len(CALLER_JMP),
+                                      row2_off=3)
+                 if debug else [])
+    cur = SHSTRTAB_OFF + len(shstrtab)
+    dbg_off = {}
+    for nm, data in dbg_datas:
+        dbg_off[nm] = cur
+        cur += len(data)
+    sym_off = (cur + 7) & ~7
+    shoff = (sym_off + len(SYMS) * SYM_ENT + 7) & ~7
+    shnum = 6 + len(dbg_datas)
+
     # ELF64 header
     ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8)  # 64-bit, LE, SYSV
     ehdr = ident
@@ -95,13 +128,13 @@ def build() -> bytes:
     ehdr += p32(1)          # EV_CURRENT
     ehdr += p64(ENTRY)      # e_entry
     ehdr += p64(PHDRS_OFF)  # e_phoff
-    ehdr += p64(SHOFF)      # e_shoff
+    ehdr += p64(shoff)      # e_shoff
     ehdr += p32(0)          # e_flags
     ehdr += p16(EHDR_SIZE)  # e_ehsize
     ehdr += p16(PHENT)      # e_phentsize
     ehdr += p16(PHNUM)      # e_phnum
     ehdr += p16(64)         # e_shentsize
-    ehdr += p16(SHNUM)      # e_shnum
+    ehdr += p16(shnum)      # e_shnum
     ehdr += p16(5)          # e_shstrndx
     assert len(ehdr) == EHDR_SIZE
 
@@ -126,11 +159,15 @@ def build() -> bytes:
                align=16)                                # PROGBITS ALLOC|EXEC
     sh += shdr(SH_DATA, 1, 0x3, DATA_ADDR, DATA_OFF, len(DATA),
                align=8)                                 # PROGBITS ALLOC|WRITE
-    sh += shdr(SH_SYMTAB, 2, 0, 0, SYM_OFF, len(SYMS) * SYM_ENT,
+    sh += shdr(SH_SYMTAB, 2, 0, 0, sym_off, len(SYMS) * SYM_ENT,
                link=4, info=1, align=8, entsize=SYM_ENT)  # SYMTAB -> .strtab
     sh += shdr(SH_STRTAB, 3, 0, 0, STRTAB_OFF, len(STRTAB))
-    sh += shdr(SH_SHSTRTAB, 3, 0, 0, SHSTRTAB_OFF, len(SHSTRTAB))
-    assert len(sh) == SHNUM * 64
+    sh += shdr(SH_SHSTRTAB, 3, 0, 0, SHSTRTAB_OFF, len(shstrtab))
+    for nm, data in dbg_datas:
+        # .debug_* sections: non-alloc PROGBITS — file-only DWARF data.
+        sh += shdr(dbg_name_off[nm], 1, 0, 0, dbg_off[nm],
+                   len(data), align=1)
+    assert len(sh) == shnum * 64
 
     # .symtab entries (Elf64_Sym = 24 bytes)
     sym = b""
@@ -138,25 +175,28 @@ def build() -> bytes:
         sym += p32(name) + bytes([info, other]) + p16(shndx) + p64(value) + p64(size)
     assert len(sym) == len(SYMS) * SYM_ENT
 
-    blob = bytearray(SHOFF + len(sh))
+    blob = bytearray(shoff + len(sh))
     blob[0:len(ehdr)] = ehdr
     blob[PHDRS_OFF:PHDRS_OFF + len(ph)] = ph
     blob[TEXT_OFF:TEXT_OFF + len(TEXT)] = TEXT
     blob[TEXT_OFF + len(TEXT):DATA_OFF] = bytes(TEXT_PAD)
     blob[DATA_OFF:DATA_OFF + len(DATA)] = DATA
     blob[STRTAB_OFF:STRTAB_OFF + len(STRTAB)] = STRTAB
-    blob[SHSTRTAB_OFF:SHSTRTAB_OFF + len(SHSTRTAB)] = SHSTRTAB
-    blob[SYM_OFF:SYM_OFF + len(sym)] = sym
-    blob[SHOFF:SHOFF + len(sh)] = sh
+    blob[SHSTRTAB_OFF:SHSTRTAB_OFF + len(shstrtab)] = shstrtab
+    for nm, data in dbg_datas:
+        blob[dbg_off[nm]:dbg_off[nm] + len(data)] = data
+    blob[sym_off:sym_off + len(sym)] = sym
+    blob[shoff:shoff + len(sh)] = sh
     return bytes(blob)
 
 
 def main() -> int:
     out = Path(sys.argv[1])
-    out.write_bytes(build())
+    debug = len(sys.argv) > 2 and sys.argv[2] == "--debug"
+    out.write_bytes(build(debug))
     print(f"wrote {out} ({out.stat().st_size} bytes): "
           f"add@0x{ADD_ADDR:x} caller@0x{CALLER_ADDR:x} entry=0x{ENTRY:x} "
-          f"g_val@0x{DATA_ADDR:x}")
+          f"g_val@0x{DATA_ADDR:x}" + (" (with DWARF)" if debug else ""))
     return 0
 
 

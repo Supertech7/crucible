@@ -3620,16 +3620,18 @@ void testBinaryImageElf64() {
     // 64-bit toolchain exist, so the bytes are built in-code.
     //
     // Layout: ehdr(64) phdrs(2*56) .text(8) .data(32) .strtab(24)
-    //         .symtab(5*24) .rela.dyn(3*24) .shstrtab(54) pad shdrs(8*64)
+    //         .symtab(5*24) .rela.dyn(3*24) .shstrtab(66) .debug_info(16)
+    //         pad shdrs(9*64)
     size_t off = 64 + 2 * 56;
     const size_t textOff = off; off += 8;
     const size_t dataOff = off; off += 32;
     const size_t strtabOff = off; off += 24;
     const size_t symtabOff = off; off += 5 * 24;
     const size_t relaOff = off; off += 3 * 24;
-    const size_t shstrOff = off; off += 54;
+    const size_t shstrOff = off; off += 66;
+    const size_t dbgOff = off; off += 16;   // non-alloc .debug_info payload
     const size_t shoff = (off + 7) & ~static_cast<size_t>(7);
-    const size_t total = shoff + 8 * 64;
+    const size_t total = shoff + 9 * 64;
     std::vector<uint8_t> bytes(total, 0);
     const auto put16 = [&](size_t o, uint16_t v) {
         bytes[o] = static_cast<uint8_t>(v);
@@ -3657,7 +3659,7 @@ void testBinaryImageElf64() {
     put16(54, 56);       // e_phentsize
     put16(56, 2);        // e_phnum
     put16(58, 64);       // e_shentsize
-    put16(60, 8);        // e_shnum
+    put16(60, 9);        // e_shnum
     put16(62, 7);        // e_shstrndx
 
     // Program headers (Elf64_Phdr): p_type, p_flags, p_offset, p_vaddr,
@@ -3720,10 +3722,17 @@ void testBinaryImageElf64() {
 
     // .shstrtab name offsets: .text=1 .data=7 .bss=13 .symtab=18
     //                        .strtab=26 .rela.dyn=34 .shstrtab=44
+    //                        .debug_info=54
     const char* shstr =
-        "\0.text\0.data\0.bss\0.symtab\0.strtab\0.rela.dyn\0.shstrtab\0";
-    for (size_t i = 0; i < 54; ++i)
+        "\0.text\0.data\0.bss\0.symtab\0.strtab\0.rela.dyn\0.shstrtab\0"
+        ".debug_info\0";
+    for (size_t i = 0; i < 66; ++i)
         bytes[shstrOff + i] = static_cast<uint8_t>(shstr[i]);
+
+    // .debug_info: arbitrary non-alloc PROGBITS payload (the loader does
+    // not parse DWARF; sectionBytes() must still slice it by file offset).
+    for (size_t i = 0; i < 16; ++i)
+        bytes[dbgOff + i] = static_cast<uint8_t>(0xD0 + i);
 
     // Section headers (Elf64_Shdr): name,type,flags,addr,offset,size,
     // link,info,addralign,entsize.
@@ -3748,7 +3757,8 @@ void testBinaryImageElf64() {
     putShdr(4, 18, 2, 0, 0, symtabOff, 5 * 24, 5, 24);    // .symtab
     putShdr(5, 26, 3, 0, 0, strtabOff, 24, 0, 0);         // .strtab
     putShdr(6, 34, 4, 0, 0, relaOff, 3 * 24, 4, 24);      // .rela.dyn
-    putShdr(7, 44, 3, 0, 0, shstrOff, 54, 0, 0);          // .shstrtab
+    putShdr(7, 44, 3, 0, 0, shstrOff, 66, 0, 0);          // .shstrtab
+    putShdr(8, 54, 1, 0, 0, dbgOff, 16, 0, 0);           // .debug_info PROGBITS
 
     const char* path = "dc_test_image64.elf";
     const auto writeFile = [&](const std::vector<uint8_t>& data, size_t len) {
@@ -3825,7 +3835,7 @@ void testBinaryImageElf64() {
         CHECK(dc::hasPerm(bss->perms, dc::Perm::Nobits));
         CHECK(!bss->fileBacked);
     }
-    CHECK(img.sections.size() == 8);
+    CHECK(img.sections.size() == 9);
 
     // Symbols: add=Function, gvar=Object, localfn=Function (local, still
     // in symbols), extfn=External import.
@@ -3868,6 +3878,26 @@ void testBinaryImageElf64() {
     // Relocation application deferred: .data bytes are the file bytes,
     // not fixup results.
     CHECK(img.readU32(0x2008).value_or(0) == 0);
+
+    // sectionBytes(): file-backed non-alloc .debug_info slices the
+    // retained source image; alloc .text does too (fileOffset path);
+    // .bss is NOBITS -> view() fallback; unknown names -> nullopt.
+    {
+        auto dbg = img.sectionBytes(".debug_info");
+        CHECK(dbg.has_value() && dbg->size() == 16);
+        if (dbg) {
+            CHECK((*dbg)[0] == 0xD0 && (*dbg)[15] == 0xDF);
+        }
+        auto txt = img.sectionBytes(".text");
+        CHECK(txt.has_value() && txt->size() == 8 &&
+              (*txt)[0] == 0x13 && (*txt)[4] == 0x67);
+        auto bssBytes = img.sectionBytes(".bss");
+        CHECK(bssBytes.has_value() && bssBytes->size() == 16);
+        if (bssBytes) {
+            for (uint8_t b : *bssBytes) CHECK(b == 0);
+        }
+        CHECK(!img.sectionBytes(".nonexistent").has_value());
+    }
 
     // Hashing is deterministic across loads of the same file.
     CHECK(img.sha256().size() == 64);
