@@ -2056,13 +2056,12 @@ LiftedInsn liftInsn(const Insn& in) {
                 case 0:  // fmov s/d, s/d (register move)
                     res = src;
                     break;
-                case 1:  // fneg: (-0.0) - x — exact incl. zero signs; NaN
-                         // payload sign is implementation-defined.
-                    res = Expr::makeBin(isD ? BinOp::FSubD : BinOp::FSubS,
-                        Expr::makeFImm(isD ? (int64_t)0x8000000000000000ll
-                                         : (int64_t)0x80000000ll,
-                                       isD ? 8u : 4u),
-                        src);
+                case 1:  // fneg: flip the sign bit — a pure bit op, so
+                         // NaN payloads and zero signs survive exactly
+                         // (the old (-0.0)-x form canonicalized NaN).
+                    res = Expr::makeBin(BinOp::Xor, src,
+                        Expr::makeImm(isD ? (int64_t)0x8000000000000000ll
+                                         : (int64_t)0x80000000ll));
                     break;
                 case 2:  // fabs: no FP bit-op in IR -> intrinsic.
                     res = Expr::makeIntrinsic(kIntrinsicA64,
@@ -2123,7 +2122,14 @@ LiftedInsn liftInsn(const Insn& in) {
             ExprPtr fV = unord;
             if (in.op == Op::FpCondCmp) {
                 // fccmp: cond ? fcmp-flags : nzcv imm (N=3 Z=2 C=1 V=0).
-                const ExprPtr cnd = condExpr(in.cond);
+                // Snapshot the condition into kArmTmp first: the four
+                // flag assigns below overwrite NZCV one by one, and a
+                // live flagReg(kFlagZ) read in a later Select would see
+                // the just-written value (same hazard as ccmp, see the
+                // DataProcImm flag path).
+                out.stmts.push_back(Stmt::makeAssign(
+                    kArmTmp, condExpr(in.cond)));
+                const ExprPtr cnd = Expr::makeReg(kArmTmp);
                 const int64_t nz = in.imm;
                 const auto pick = [&](int bit, ExprPtr computed) {
                     return Expr::makeSelect(cnd, std::move(computed),
@@ -2228,10 +2234,14 @@ LiftedInsn liftInsn(const Insn& in) {
                 //   [0] intIs64  [1] toFp  [2] uns  [3:5] rmode
                 //   [6:7] fpw(0=S,1=D)  [8] kind(0=cvt)  [9] movToFp
                 //   [10] fixed-point (imm2 = fbits carried as 3rd arg)
+                //   [11] cvt marker — without it small details (e.g.
+                //        scvtf s<-x = 3) collide with the scalar
+                //        intrinsic selector range (sub<<1|is64 <= 39)
+                //        and get mis-dispatched as rbit/rev16/etc.
                 const uint32_t detail =
                     (sf ? 1u : 0u) | (toFp ? 2u : 0u) | (uns ? 4u : 0u) |
                     ((rm & 7u) << 3) | ((isD ? 1u : 0u) << 6) |
-                    (fixed ? (1u << 10) : 0u);
+                    (fixed ? (1u << 10) : 0u) | (1u << 11);
                 const ExprPtr src = toFp
                     ? opnd(in.rn) : Expr::makeReg(0x4000u + in.rn);
                 std::vector<ExprPtr> iargs{src, imm(detail)};

@@ -551,10 +551,23 @@ bool Arm64Emu::execStmt(const Stmt& s, const arm64::Insn& insn, Addr pc) {
                 switch (insn.op) {
                     case arm64::Op::FpMoveImm:
                     case arm64::Op::FpArith:
-                    case arm64::Op::FpUnary:
                     case arm64::Op::FpFma:
                     case arm64::Op::FpCondSel:
+                        keep = insn.invert ? 64 : 32;
+                        break;
+                    case arm64::Op::FpUnary:
+                        // Result width follows the DESTINATION format:
+                        // fcvt d<-s (opc 5) is 64-bit even though the
+                        // source ftype is S; fcvt s<-d (opc 4) is 32.
+                        // frint*/fabs/fneg/fsqrt/fmov keep ftype width.
+                        if (insn.opc == 4) keep = 32;
+                        else if (insn.opc == 5) keep = 64;
+                        else keep = insn.invert ? 64 : 32;
+                        break;
                     case arm64::Op::FpCvt:
+                        // int->FP writes an FP reg at ftype width; the
+                        // FP->int and fmov-general forms write GPRs and
+                        // never reach this path.
                         keep = insn.invert ? 64 : 32;
                         break;
                     default:
@@ -1040,6 +1053,11 @@ bool Arm64Emu::evalFpUn(UnOp op, uint64_t v, uint64_t& out) {
             out = static_cast<uint64_t>(fp::doubleToBits(d, 8));
             return true;
         }
+        // FP bit moves between register files (raw patterns) — also
+        // reachable here via the vector-eval Un path (fmov s<->w).
+        case UnOp::FMvXW: case UnOp::FMvWX:
+            out = v & 0xffffffffull;
+            return true;
         // FP -> int32, fcvtz (round toward zero): FCvtWS/WUS read a
         // single, FCvtWD/WUD read a double.
         case UnOp::FCvtWS: case UnOp::FCvtWUS: {
@@ -1122,6 +1140,13 @@ bool Arm64Emu::evalFpCvtDetail(uint64_t detail, uint64_t src,
             case 1: r = std::ceil(d); break;
             case 2: r = std::floor(d); break;
             case 3: r = std::trunc(d); break;
+            case 4: {
+                // fcvtas/fcvtau: ties away from zero.
+                const double t = std::trunc(d);
+                r = (std::fabs(d - t) >= 0.5)
+                        ? std::copysign(std::fabs(t) + 1.0, d) : t;
+                break;
+            }
             default: r = std::nearbyint(d); break;
         }
         if (uns) {
@@ -1209,6 +1234,16 @@ bool Arm64Emu::evalIntrinsic(const ExprPtr& e, uint64_t& out) {
         }
         // Not a cvt — fall through to scalar handling (ror's amount is
         // a Bin node, so this path is unreachable for it in practice).
+    }
+
+    // FP cvt detail: bit11 marker set by the arm64 lifter's FpCvt
+    // fallback. Keeps small details out of the scalar selector range
+    // (sub<=19 -> sel<=39) where they collided with rbit/rev/clz/etc.
+    if (sel & 0x800) {
+        uint64_t src = 0;
+        if (e->args.empty() ||
+            !evalExprDepth(e->args[0], src, 0)) return false;
+        return evalFpCvtDetail(sel, src, 0, false, out);
     }
 
     // Scalar selectors (sub<<1)|is64 occupy sel <= 39.

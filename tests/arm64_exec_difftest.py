@@ -5,9 +5,9 @@ Generates random A64 instruction sequences restricted to the subset both
 engines implement identically (integer data-processing immediate/register,
 logical immediate, movz/movn/movk, adr/adrp, bitfield, branches,
 cbz/cbnz/tbz/tbnz, br/blr/ret, GPR load/store in all scalar addressing
-modes, load/store pair, mul/div, conditional select, adc/sbc), lays them
-out as a flat memory image, and compares the final machine state produced
-by:
+modes, load/store pair, mul/div, conditional select, adc/sbc, integer
+AdvSIMD, and scalar FP), lays them out as a flat memory image, and
+compares the final machine state produced by:
 
   (a) Unicorn Engine (UC_ARCH_ARM64 / UC_MODE_ARM) — the external
       semantic oracle (QEMU-derived), and
@@ -17,15 +17,20 @@ by:
 
 Compared state: coarse outcome class (HALT / BUDGET / TRAP / UNSUP /
 FAULT), pc, x0..x30 + sp, packed NZCV flags, and an FNV-1a hash of the
-whole memory region (so store behavior is covered too). Fixed seeds keep
-runs reproducible; the work directory with all case files is preserved
-for repro.
+whole memory region (so store behavior is covered too), plus the full
+128-bit v0..v31 file (so NEON and scalar-FP results are compared).
+Fixed seeds keep runs reproducible; the work directory with all case
+files is preserved for repro.
 
 Deliberately excluded (documented Arm64Emu gaps or oracle mismatches):
-  * FP/SIMD/AdvSIMD — Arm64Emu truncates vectors to 64 bits and the
-    compared state has no FP registers, so FP results are only
-    observable via fmov/fcvt-to-GPR, fcmp->NZCV, or FP stores; no FP
-    encodings are generated.
+  * FP NaN payloads — Arm64Emu canonicalizes NaN results of the
+    arithmetic ops (fadd/fsub/fmul/fdiv/fmadd family via
+    fp::canonicalNan, fsqrt/frint*/fcvt-between-formats likewise)
+    while Unicorn propagates operand payloads (sNaN quieted,
+    payload-preserving). FP ops that PRODUCE FP values are therefore
+    only emitted on freshly-produced finite operands (fmov #imm8,
+    scvtf/ucvtf of a GPR); bit/flag FP ops (moves, fabs/fneg, fcmp/
+    fccmp/fcsel, int<->FP cvts) run on the random v-reg state.
   * Exception/system insns (svc/hvc/smc/brk/hlt/dcps/msr/mrs/barriers/
     daif/eret/drps) -> Arm64Emu -3, Unicorn exception.
   * Non-nop HINTs -> Arm64Emu -3, Unicorn executes them as NOPs.
@@ -55,6 +60,9 @@ Deliberately excluded (documented Arm64Emu gaps or oracle mismatches):
     cached translations stale (it does not invalidate TBs on data
     writes), so post-store fetches run old bytes. Such cases are
     detected via a mem-write hook and skipped.
+  * FP/SIMD encodings Unicorn 2.1.4 lacks: fjcvtzs (FEAT_JSCVT) and
+    frint32z/64z/32x/64x (FEAT_FRINTTS) fault on the oracle while
+    Arm64Emu executes them; vector FP is not generated yet.
 
 Round-2 re-enables (all verified vs Unicorn 2.1.4):
   * W-form csel/csinc/csinv/csneg — lifter now wraps the select result.
@@ -75,6 +83,19 @@ Round-3 additions (verified vs Unicorn 2.1.4):
     pre-check).
   * CAS lift now emits the conditional store (select old==Ws ? Wt : old)
     — untestable here (Unicorn lacks CAS) but strictly more faithful.
+
+Round-6 additions — scalar FP coverage (all verified vs Unicorn 2.1.4):
+  * fmov s/d,#imm8 decode fix (every imm8 encodable; op2 must be odd),
+    scalar-FP result-width fix (upper vreg bits zeroed per ftype),
+    fmov w<->s / x<->d GPR<->FP moves, all fcvt*/scvtf/ucvtf forms,
+    fcvtas/fcvtau ties-away rounding, fccmp/fccmpe flag-select fix
+    (cond snapshot into kArmTmp — the four NZCV assigns used to read
+    already-overwritten flags), fneg as a bitwise sign flip (was
+    (-0.0)-x, which canonicalized NaN payloads).
+  * FP->int cvt intrinsic selector collision fixed: FpCvt detail now
+    carries bit11 so packed details can't alias scalar selectors.
+  * Known remaining gap: NaN payload propagation in FP arithmetic
+    (see exclusions above).
 
 Exit codes: 0 = pass, 1 = divergence found, 77 = skipped (no unicorn /
 no runner binary — ctest SKIP_RETURN_CODE).
@@ -433,6 +454,68 @@ BLR_BASE = 0xD63F0000     # blr xN
 MASK64 = (1 << 64) - 1
 
 
+# ---- Scalar FP encoders (all verified vs Unicorn 2.1.4) ----
+# Layout: sf|0|0|11110|ftype|1| mid[20:16] | op2[15:12] | low2[11:10]
+#         | Rn[9:5] | Rd[4:0].  ftype: 0=S 1=D.
+
+def fp_dp(sf, ftype, mid, op2, low2, rn, rd):
+    return ((sf & 1) << 31) | (0b11110 << 24) | ((ftype & 3) << 22) | \
+        (1 << 21) | ((mid & 31) << 16) | ((op2 & 15) << 12) | \
+        ((low2 & 3) << 10) | ((rn & 31) << 5) | (rd & 31)
+
+
+def fp_fma(ftype, o1, rm, ra, o0, rn, rd):
+    # FMADD/FMSUB/FNMADD/FNMSUB scalar: (Rn*Rm) +/- Ra.
+    return (0b11111 << 24) | ((ftype & 3) << 22) | ((o1 & 1) << 21) | \
+        ((rm & 31) << 16) | ((o0 & 1) << 15) | ((ra & 31) << 10) | \
+        ((rn & 31) << 5) | (rd & 31)
+
+
+def fp_mov_imm(ftype, imm8, rd):
+    # fmov s/d, #imm8 — imm8 spans bits[20:13]; Rn field must be 0.
+    return (0b11110 << 24) | ((ftype & 3) << 22) | (1 << 21) | \
+        ((imm8 & 0xFF) << 13) | (1 << 12) | (rd & 31)
+
+
+def fp_arith(ftype, opc, rm, rn, rd):
+    # low2=2 scalar arith: opc 0=fmul 1=fdiv 2=fadd 3=fsub 4=fmax 5=fmin.
+    return fp_dp(0, ftype, rm, opc, 2, rn, rd)
+
+
+def fp_cvt(sf, ftype, opc, rmode, rn, rd):
+    # low2=0/op2=0 conversions: opc=bits[18:16], rmode=bits[20:19].
+    # opc 0/1 = fcvtn/p/m/z{,u} (FP->int, rmode=rounding 0..3),
+    # 2=scvtf 3=ucvtf (rmode must be 0), 4/5=fcvtas/fcvtau (rmode 0),
+    # 6/7=fmov FP<->GPR (only sf==0,ftype==0 or sf==1,ftype==1).
+    return fp_dp(sf, ftype, ((rmode & 3) << 3) | (opc & 7), 0, 0,
+                 rn, rd)
+
+
+def fp_misc(ftype, grp, o, rn, rd):
+    # grp 4 = misc-A (o: 0=fmov 1=fneg 2=fcvt d->s(ftype1) 4..7=frint
+    #   n/m/a/x 8/9=frint32z/64z [UNSUPPORTED by Unicorn — never emit]),
+    # grp 12 = misc-B (o: 0=fabs 1=fsqrt 2=fcvt s->d(ftype0)
+    #   4=frintp 5=frintz 7=frinti 8/9=frint32x/64x [UNSUPPORTED]).
+    return fp_dp(0, ftype, o, grp, 0, rn, rd)
+
+
+def fp_cmp(ftype, rm, rn, is_imm, e):
+    # fcmp/fcmpe: op2=2 low2=0; bit3 = vs-+0.0, bit4 = fcmpe.
+    return fp_dp(0, ftype, rm, 2, 0, rn,
+                 ((e & 1) << 4) | ((is_imm & 1) << 3))
+
+
+def fp_ccmp(ftype, cond, rm, rn, nzcv, e):
+    # fccmp/fccmpe: low2=1, cond=op2, bits[4:0]=E|nzcv, Rm=mid.
+    return fp_dp(0, ftype, rm, cond, 1, rn,
+                 ((e & 1) << 4) | (nzcv & 0xF))
+
+
+def fp_csel(ftype, cond, rm, rn, rd):
+    # fcsel: low2=3, cond=op2, Rm=mid.
+    return fp_dp(0, ftype, rm, cond, 3, rn, rd)
+
+
 # ---------------------------------------------------------------------------
 # ARM logical-immediate decoder (mirrors libs/dc_arm/src/arm64_decode.cpp
 # decodeBitMasks exactly) — enumerates VALID (N,immr,imms) triples so every
@@ -576,13 +659,23 @@ def gen_pair(rng):
     return ('w', lspair(opc, mode, L, imm7, rt2, rn, rt))
 
 
-def pick_target(rng, n, i, maximm):
-    """-> ('idx', j) in-program target or ('off', byte_offset) wild."""
+def pick_target(rng, n, i, maximm, ok=None):
+    """-> ('idx', j) in-program target or ('off', byte_offset) wild.
+    `ok` (optional) marks indices that are legal landing pads — interior
+    words of multi-insn FP groups ('wi' entries) are excluded so a
+    branch can never skip an FP producer and leave its consumer reading
+    a dirty (possibly NaN) v register."""
     if rng.random() < 0.78 and n > 1:
         for _ in range(8):
             j = rng.randrange(n)
-            if j != i and abs((j - i) * 4) <= maximm:
+            if j != i and abs((j - i) * 4) <= maximm and \
+                    (ok is None or ok[j]):
                 return ('idx', j)
+        if ok is not None:
+            cand = [j for j in range(n)
+                    if ok[j] and j != i and abs((j - i) * 4) <= maximm]
+            if cand:
+                return ('idx', rng.choice(cand))
         return ('idx', i)
     lo = min(4096, maximm)
     delta = rng.randrange(lo, maximm + 1, 4)
@@ -929,6 +1022,143 @@ def gen_neon(rng):
     return gen_neon_ldst(rng)
 
 
+# ---- Scalar FP generation ----
+# Two operand classes:
+#  * "any" — bit/flag ops exact on ANY v-reg bit pattern, so the random
+#    vinit state is fine: fmov imm/reg, GPR<->FP moves, fabs/fneg (bit
+#    ops), fcmp/fcmpe/fccmp/fccmpe/fcsel, int->FP cvts (scvtf/ucvtf),
+#    and FP->int cvts (fcvt* — NaN converts to 0 on both engines).
+#  * "clean" — ops that ARITHMETICALLY produce FP values (fadd..fmin,
+#    fmadd family, fsqrt, frint*, fcvt-between-formats). Their FP
+#    sources must be freshly-produced finite non-NaN values: Arm64Emu
+#    canonicalizes NaN results (fp::canonicalNan) while Unicorn
+#    propagates payloads, so NaN inputs diverge (documented gap).
+#    Producers: fmov #imm8 (always finite, never zero/NaN/inf) and
+#    scvtf/ucvtf of a GPR (always finite). Producer ftype MUST equal
+#    the width the consumer reads (an S-write leaves a D-read seeing
+#    a denormal — still finite, but we keep widths matched anyway).
+#  Excluded (oracle gaps, verified on unicorn 2.1.4):
+#    fjcvtzs (FEAT_JSCVT unimplemented -> UC_ERR_EXCEPTION),
+#    frint32z/64z/32x/64x (FEAT_FRINTTS unimplemented), half-precision.
+
+
+def _fp_v(rng):
+    return rng.randrange(32)          # v0..v31 (no ZR for FP regs)
+
+
+def _fp_clean(rng, ftype, imm_only=False):
+    """(vreg, ('wi', word)) writing a guaranteed finite non-NaN value of
+    FP width ftype (0=S, 1=D) into a fresh v register. The 'wi' kind
+    marks the word as interior to an FP group: legal to execute but
+    NOT a legal branch target (a jump landing here would skip sibling
+    producers and leave the consumer reading a possibly-NaN v reg)."""
+    v = _fp_v(rng)
+    if imm_only or rng.random() < 0.5:
+        # fmov #imm8: VFPExpandImm can never encode zero/NaN/inf.
+        return v, ('wi', fp_mov_imm(ftype, rng.randrange(1, 256), v))
+    # scvtf/ucvtf: every (sf, ftype) combo is valid at rmode 0 and the
+    # result is always finite (|v| <= ~1.8e19 << FLT/DBL max).
+    return v, ('wi', fp_cvt(rng.randrange(2), ftype,
+                            rng.choice([2, 3]), 0, rr(rng), v))
+
+
+def gen_fp(rng):
+    r = rng.random()
+    if r < 0.34:
+        # ---- clean-producing ops ----
+        ftype = rng.randrange(2)
+        if r < 0.10:
+            # fmadd/fmsub/fnmadd/fnmsub: three clean sources.
+            ra, wa = _fp_clean(rng, ftype)
+            rn, wn = _fp_clean(rng, ftype)
+            rm, wm = _fp_clean(rng, ftype)
+            return [wa, wn, wm,
+                    ('wi', fp_fma(ftype, rng.randrange(2), rm, ra,
+                                 rng.randrange(2), rn, _fp_v(rng)))]
+        if r < 0.22:
+            # scalar arith: fmul/fdiv/fadd/fsub/fmax/fmin.
+            opc = rng.randrange(6)
+            rn, wn = _fp_clean(rng, ftype)
+            if opc == 1:
+                # fdiv: divisor from fmov-imm only (imm8 is never 0),
+                # so 0/0 -> NaN is impossible even if rn == +0.0.
+                rm, wm = _fp_clean(rng, ftype, imm_only=True)
+            else:
+                rm, wm = _fp_clean(rng, ftype)
+            return [wn, wm,
+                    ('wi', fp_arith(ftype, opc, rm, rn, _fp_v(rng)))]
+        # unary clean op: fsqrt / frint* / fcvt-between-formats.
+        rn, wn = _fp_clean(rng, ftype)
+        rd = _fp_v(rng)
+        k = rng.random()
+        if k < 0.30:
+            return [wn, ('wi', fp_misc(ftype, 12, 1, rn, rd))]      # fsqrt
+        if k < 0.72:
+            # frint: misc-A o in {4,5,6,7} = n/m/a/x, misc-B
+            # o in {4,5,7} = p/z/i. (o 8/9 are FRINTTS — no oracle.)
+            if rng.random() < 0.5:
+                return [wn, ('wi', fp_misc(ftype, 4,
+                                          rng.choice([4, 5, 6, 7]),
+                                          rn, rd))]
+            return [wn, ('wi', fp_misc(ftype, 12,
+                                      rng.choice([4, 5, 7]), rn, rd))]
+        # fcvt between precisions (misc-A o=2 needs ftype==1 -> s<-d;
+        # misc-B o=2 needs ftype==0 -> d<-s).
+        if ftype == 1:
+            return [wn, ('wi', fp_misc(1, 4, 2, rn, rd))]
+        return [wn, ('wi', fp_misc(0, 12, 2, rn, rd))]
+    # ---- any-input ops ----
+    k = rng.random()
+    if k < 0.14:
+        # fcmp/fcmpe: bit3 = compare vs +0.0, bit4 = fcmpe.
+        return [('w', fp_cmp(rng.randrange(2), _fp_v(rng), _fp_v(rng),
+                             rng.random() < 0.3, rng.randrange(2)))]
+    if k < 0.22:
+        # fccmp/fccmpe: cond ? fcmp-flags : nzcv imm.
+        return [('w', fp_ccmp(rng.randrange(2), rng.randrange(16),
+                              _fp_v(rng), _fp_v(rng), rng.randrange(16),
+                              rng.randrange(2)))]
+    if k < 0.28:
+        return [('w', fp_csel(rng.randrange(2), rng.randrange(16),
+                              _fp_v(rng), _fp_v(rng), _fp_v(rng)))]
+    if k < 0.36:
+        return [('w', fp_mov_imm(rng.randrange(2), rng.randrange(256),
+                                 _fp_v(rng)))]
+    if k < 0.42:
+        # fmov s/d, s/d (register move).
+        return [('w', fp_misc(rng.randrange(2), 4, 0, _fp_v(rng),
+                              _fp_v(rng)))]
+    if k < 0.48:
+        # fabs (misc-B o=0) / fneg (misc-A o=1): bit ops, NaN-safe.
+        ftype = rng.randrange(2)
+        if rng.random() < 0.5:
+            return [('w', fp_misc(ftype, 12, 0, _fp_v(rng), _fp_v(rng)))]
+        return [('w', fp_misc(ftype, 4, 1, _fp_v(rng), _fp_v(rng)))]
+    if k < 0.60:
+        # fmov between GPR and FP: only matched pairs exist —
+        # sf==0,ftype==0 (W<->S) and sf==1,ftype==1 (X<->D).
+        sf = rng.randrange(2)
+        opc = rng.choice([6, 7])     # 6 = FP->GPR, 7 = GPR->FP
+        if opc == 6:
+            return [('w', fp_cvt(sf, sf, opc, 0, _fp_v(rng), rr(rng)))]
+        return [('w', fp_cvt(sf, sf, opc, 0, rr(rng), _fp_v(rng)))]
+    if k < 0.74:
+        # int -> FP: scvtf/ucvtf, any (sf, ftype) at rmode 0.
+        return [('w', fp_cvt(rng.randrange(2), rng.randrange(2),
+                             rng.choice([2, 3]), 0, rr(rng), _fp_v(rng)))]
+    if k < 0.92:
+        # FP -> int: opc 0/1 = fcvtn/p/m/z{,u} (rmode = rounding),
+        # opc 4/5 = fcvtas/fcvtau (rmode 0). NaN -> 0 on both engines.
+        ft, sf = rng.randrange(2), rng.randrange(2)
+        if rng.random() < 0.6:
+            opc, rmode = rng.choice([0, 1]), rng.randrange(4)
+        else:
+            opc, rmode = rng.choice([4, 5]), 0
+        return [('w', fp_cvt(sf, ft, opc, rmode, _fp_v(rng), rr(rng)))]
+    return [('w', fp_mov_imm(rng.randrange(2), rng.randrange(256),
+                             _fp_v(rng)))]
+
+
 def gen_ctl(rng):
     kind = rng.random()
     if kind < 0.30:
@@ -1074,8 +1304,12 @@ def gen_insn(rng):
         return gen_exclusive(rng)
     if r < 0.91:
         return gen_ctl(rng)
-    if r < 0.97:
+    if r < 0.945:
         return gen_neon(rng)
+    if r < 0.985:
+        # Scalar FP: returns a LIST of ('w', word) entries (clean-operand
+        # ops emit producer insns before the consumer).
+        return gen_fp(rng)
     if rng.random() < 0.5:
         return ('w', movewide(rng.randrange(2), rng.choice([0, 2]), 0,
                               rng.randrange(4096), rr(rng)))
@@ -1086,10 +1320,15 @@ def encode_program(rng, seq):
     """Second pass: patch ctl entries now that every insn is 4 bytes.
     Returns code bytes."""
     n = len(seq)
+    # 'wi' entries are interior words of multi-insn FP groups: emitted
+    # normally but NOT legal branch targets (see pick_target).
+    ok = [e[0] != 'wi' for e in seq]
+    wi_pcs = {MEM_BASE + CODE_OFF + 4 * i
+              for i, e in enumerate(seq) if e[0] == 'wi'}
     out = bytearray()
     for i, e in enumerate(seq):
         pc = MEM_BASE + CODE_OFF + 4 * i
-        if e[0] == 'w':
+        if e[0] in ('w', 'wi'):
             out += struct.pack('<I', e[1] & 0xFFFFFFFF)
             continue
         if e[0] == 'lit':
@@ -1108,7 +1347,7 @@ def encode_program(rng, seq):
         _, kind, p = e
 
         def tgt_off(maximm):
-            t = pick_target(rng, n, i, maximm)
+            t = pick_target(rng, n, i, maximm, ok)
             return 4 * (t[1] - i) if t[0] == 'idx' else t[1]
 
         if kind == 'b':
@@ -1119,11 +1358,11 @@ def encode_program(rng, seq):
         elif kind == 'bl':
             w = bl_imm(tgt_off((1 << 27) - 4))
         elif kind == 'cb':
-            t = pick_target(rng, n, i, (1 << 20) - 4)
+            t = pick_target(rng, n, i, (1 << 20) - 4, ok)
             off = 4 * (t[1] - i) if t[0] == 'idx' else t[1]
             w = cbz(p['sf'], p['nz'], p['rt'], off)
         elif kind == 'tb':
-            t = pick_target(rng, n, i, (1 << 15) - 4)
+            t = pick_target(rng, n, i, (1 << 15) - 4, ok)
             off = 4 * (t[1] - i) if t[0] == 'idx' else t[1]
             bit = p['bit']
             w = tbz(bit >> 5, bit, p['nz'], p['rt'], off)
@@ -1141,6 +1380,10 @@ def encode_program(rng, seq):
                     target = pc + rng.randrange(-0x80000, 0x80000, 4)
                 else:
                     target = pc + rng.randrange(-(1 << 20), (1 << 20), 4)
+                # Don't hand out a 'wi' FP-group address: a later
+                # indirect branch on rd would land mid-group.
+                while target in wi_pcs:
+                    target += 4
                 imm = target - pc
                 w = adr(p['rd'], imm)
             else:
@@ -1160,14 +1403,28 @@ def encode_program(rng, seq):
 
 
 def gen_program(rng, n_insns):
-    seq = [gen_insn(rng) for _ in range(n_insns)]
+    seq = []
+    for _ in range(n_insns):
+        e = gen_insn(rng)
+        # gen_fp returns a list of entries (producer + consumer insns);
+        # everything else returns a single entry.
+        if isinstance(e, list):
+            seq.extend(e)
+        else:
+            seq.append(e)
     # Terminator: ret x30. With x30 == HALT_ADDR this ends a clean run;
     # a clobbered x30 lands on mapped memory (fault/budget), never on
     # undefined "fill pattern" code — the exec head outside the program
     # is poisoned with 0xFF on both engines.
     seq.append(('w', RET))
     code = encode_program(rng, seq)
-    return code, len(seq)
+    # Absolute PCs of every 'wi' word: indirect branches (br/blr/ret via
+    # register values, or adr-produced code addresses) are not covered
+    # by pick_target, so gen_regs repairs any initial xreg that would
+    # land on one of these.
+    wi_pcs = {MEM_BASE + CODE_OFF + 4 * i
+              for i, e in enumerate(seq) if e[0] == 'wi'}
+    return code, len(seq), wi_pcs
 
 
 # ---------------------------------------------------------------------------
@@ -1371,8 +1628,20 @@ def main():
     for i in range(args.cases):
         rng = random.Random((args.seed ^ (i * 0x9E3779B1)) & 0xFFFFFFFF)
         n = rng.randrange(args.min_insns, args.max_insns + 1)
-        code, meta = gen_program(rng, n)
+        code, meta, wi_pcs = gen_program(rng, n)
         xregs, sp, vinit = gen_regs(rng)
+        # Indirect branches (br/blr/ret) take register values that
+        # gen_regs seeds with in-window code addresses; nudge any that
+        # would land on a 'wi' FP-group word (which would skip sibling
+        # producers and feed possibly-NaN v regs to the consumer).
+        for ri in range(30):
+            v = xregs[ri]
+            for _ in range(8):
+                if v in wi_pcs:
+                    v = (v - 4) & MASK64
+                else:
+                    break
+            xregs[ri] = v
         seed = seeds[i % len(seeds)]
         name = 'case_%05d.bin' % i
         path = os.path.join(workdir, name)

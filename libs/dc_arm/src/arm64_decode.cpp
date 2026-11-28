@@ -1003,8 +1003,11 @@ Result<void> decodeFpDataProc(Addr pc, uint32_t word, Insn& out) {
                 out.aux = static_cast<uint8_t>(rmode);
                 return Result<void>::success();
             }
-            if (op2 == 1) {
-                // fmov s/d, #imm8 — expanded at decode into out.imm bits.
+            // fmov s/d, #imm8: bits[12:10]==100 (bit12=1, low2=0) with
+            // bits[15:13] = imm8[2:0] — i.e. op2 is ODD (bit0 = bit12).
+            // imm8 = bits[20:13] spans the whole mid field, so every
+            // imm8 value is encodable (op2 in {1,3,..,15}).
+            if (op2 & 1) {
                 if (sf || bits(word, 9, 5) != 0) return failFp(pc);
                 const uint32_t imm8 = bits(word, 20, 13);
                 const uint32_t sign = (imm8 >> 7) & 1;
