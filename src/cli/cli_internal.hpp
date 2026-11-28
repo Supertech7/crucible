@@ -169,6 +169,10 @@ std::string dotEscape(const std::string& s);
 void printList(const std::vector<const dc::ElfSymbol*>& functions);
 void printStats(const std::vector<dc::Function>& built, int failures,
                 double elapsedMs, const std::string& languageTag = "");
+// --entropy report: sliding-window Shannon entropy over the view's
+// allocated file-backed sections; prints packed-region candidates
+// (heuristics.cpp).
+void printEntropyReport(const dc::ProgramView& view);
 
 // ---------------------------------------------------------------------------
 // Heuristic symbol naming for stripped binaries (heuristics.cpp)
@@ -365,6 +369,10 @@ struct CliOptions {
     bool transitive = false;
     bool stats = false;
     bool progress = false;
+    // --entropy: print a sliding-window Shannon-entropy report over the
+    // image's allocated file-backed sections (packed/encrypted-region
+    // detection) instead of decompiling. See printEntropyReport.
+    bool entropyReport = false;
     std::string jobsArg;
     std::string depthArg;
     bool jobsSet = false;

@@ -1,6 +1,7 @@
 #include "dc/cfg.hpp"
 #include "dc/dwarf.hpp"
 #include "dc/elf.hpp"
+#include "dc/entropy.hpp"
 #include "dc/image.hpp"
 #include "dc/emit.hpp"
 #include "dc/interp.hpp"
@@ -7879,6 +7880,95 @@ void testMbaSimplify() {
         mbaSimplifyFunction(fn, rv);
         CHECK(fn.blocks[0].stmts.size() == 1);
         CHECK(isXY(fn.blocks[0].stmts[0].value, BinOp::Add, x(), y()));
+    }
+}
+
+void testEntropy() {
+    using namespace dc;
+
+    // shannonEntropy: degenerate and uniform inputs.
+    CHECK(shannonEntropy({}) == 0.0);
+    {
+        std::vector<uint8_t> zeros(256, 0);
+        CHECK(shannonEntropy(zeros) == 0.0);
+    }
+    {
+        std::vector<uint8_t> uni(256);
+        for (size_t i = 0; i < uni.size(); ++i) uni[i] = static_cast<uint8_t>(i);
+        const double h = shannonEntropy(uni);
+        CHECK(h > 7.99 && h <= 8.0);
+    }
+    {   // Two symbols at 50/50 -> exactly 1 bit/byte.
+        std::vector<uint8_t> two(256, 0);
+        for (size_t i = 128; i < two.size(); ++i) two[i] = 1;
+        const double h = shannonEntropy(two);
+        CHECK(h > 0.99 && h < 1.01);
+    }
+
+    // entropyWindows: scores each window; high-entropy tail detected.
+    {
+        std::vector<uint8_t> data(1024, 0);
+        for (size_t i = 512; i < data.size(); ++i)
+            data[i] = static_cast<uint8_t>(i * 37 + 11);  // period-256 cycle
+        const auto wins = entropyWindows(data, 256, 256);
+        CHECK(wins.size() == 4);
+        CHECK(wins[0].entropy == 0.0);
+        CHECK(wins[1].entropy == 0.0);
+        CHECK(wins[2].entropy > 7.9);
+        CHECK(wins[3].entropy > 7.9);
+        // Explicit step larger than the window leaves gaps by design.
+        CHECK(entropyWindows(data, 256, 512).size() == 2);
+    }
+
+    // scanEntropyBytes: low-entropy section produces nothing; a fully
+    // packed section merges into one region spanning its windows.
+    std::vector<uint8_t> low(2048, 0);
+    std::vector<uint8_t> high(2048);
+    for (size_t i = 0; i < high.size(); ++i)
+        high[i] = static_cast<uint8_t>(i * 37 + 11);
+    EntropyScanOptions eo;  // window=256 step=128 threshold=7.0 min=512
+    {
+        std::vector<EntropySectionInput> secs = {
+            {".text", 0x1000, low, true},
+            {".packed", 0x2000, high, false},
+        };
+        const auto regs = scanEntropyBytes(secs, eo);
+        CHECK(regs.size() == 1);
+        if (!regs.empty()) {
+            CHECK(regs[0].section == ".packed");
+            CHECK(regs[0].start == 0x2000);
+            CHECK(regs[0].size == 2048);
+            CHECK(regs[0].peak > 7.9);
+            CHECK(!regs[0].executable);
+        }
+        // Region-size floor filters the same data.
+        EntropyScanOptions strict = eo;
+        strict.minRegionSize = 4096;
+        CHECK(scanEntropyBytes(secs, strict).empty());
+        // Impossible threshold -> nothing.
+        EntropyScanOptions never = eo;
+        never.threshold = 8.5;
+        CHECK(scanEntropyBytes(secs, never).empty());
+    }
+
+    // A zero-filled gap inside one section splits it into two regions.
+    {
+        std::vector<uint8_t> mixed(4096);
+        for (size_t i = 0; i < 1024; ++i)
+            mixed[i] = static_cast<uint8_t>(i * 37 + 11);
+        for (size_t i = 3072; i < mixed.size(); ++i)
+            mixed[i] = static_cast<uint8_t>((i - 3072) * 53 + 7);
+        // [1024,3072) stays zero.
+        std::vector<EntropySectionInput> secs = {
+            {".data", 0x3000, mixed, false},
+        };
+        const auto regs = scanEntropyBytes(secs, eo);
+        CHECK(regs.size() == 2);
+        if (regs.size() == 2) {
+            CHECK(regs[0].start < regs[1].start);  // peak tie -> addr asc
+            CHECK(regs[0].section == ".data");
+            CHECK(regs[1].section == ".data");
+        }
     }
 }
 
@@ -16895,6 +16985,7 @@ int main() {
     testPathConditions();
     testUnflatten();
     testMbaSimplify();
+    testEntropy();
     testReturnValueFolding();
     testCrossBlockCse();
     testSplitLoopSteps();

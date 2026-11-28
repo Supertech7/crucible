@@ -1,8 +1,10 @@
 #include "cli_internal.hpp"
 
+#include "dc/entropy.hpp"
 #include "dc/sigdb.hpp"
 
 #include <cstdlib>
+#include <iomanip>
 #include <sstream>
 
 namespace dc {
@@ -1082,6 +1084,33 @@ size_t applyDwarfFunctionNames(const dc::DwarfInfo& dwarf,
         if (!name.empty()) wanted.emplace(addr, name);
     }
     return renameFallbackFunctions(wanted, functions, discovered, elf);
+}
+
+// --entropy report: sliding-window Shannon entropy over the view's
+// allocated file-backed sections (dc/entropy.cpp). Prints one line per
+// above-threshold region, best peak first; a clean "no packed regions"
+// line when nothing qualifies.
+void printEntropyReport(const dc::ProgramView& view) {
+    dc::EntropyScanOptions eo;
+    const size_t step = eo.step ? eo.step : eo.windowSize / 2;
+    const auto regions = dc::scanEntropy(view, eo);
+    std::cout << "entropy: (window=" << eo.windowSize << ", step=" << step
+              << ", threshold=" << std::fixed << std::setprecision(2)
+              << eo.threshold << ")";
+    if (regions.empty()) {
+        std::cout << ": no packed regions\n";
+        return;
+    }
+    std::cout << ": " << regions.size() << " packed region(s)\n";
+    for (const dc::EntropyRegion& r : regions) {
+        std::cout << "0x" << std::hex << r.start << "-0x" << (r.start + r.size)
+                  << std::dec << "  " << std::left << std::setw(12)
+                  << (r.section.empty() ? "?" : r.section)
+                  << std::right << "  " << std::fixed << std::setprecision(2)
+                  << r.entropy << " bits/B mean, " << r.peak
+                  << " peak, " << r.size << " bytes"
+                  << (r.executable ? "  [exec]" : "") << "\n";
+    }
 }
 
 }  // namespace clidetail

@@ -62,6 +62,7 @@ add_library(dc
     src/rust.cpp
     src/retypes.cpp
     src/sig.cpp
+    src/entropy.cpp
     src/gdbrsp.cpp
     src/gdbtcp.cpp
 )
@@ -328,6 +329,11 @@ if(Python3_Interpreter_FOUND)
     # --stats reports IR sizes on stderr without polluting pseudo-C stdout.
     add_test(NAME stats_report COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_stats.py --decomp $<TARGET_FILE:riscv-decomp> --elf ${DC_FIXTURE})
     set_tests_properties(stats_report PROPERTIES
+        FIXTURES_REQUIRED sample_elf)
+
+    # --entropy prints a packed/encrypted-region report instead of pseudo-C.
+    add_test(NAME entropy_report COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_entropy.py --decomp $<TARGET_FILE:riscv-decomp> --elf ${DC_FIXTURE})
+    set_tests_properties(entropy_report PROPERTIES
         FIXTURES_REQUIRED sample_elf)
 
     # --progress reports per-function build order on stderr only.

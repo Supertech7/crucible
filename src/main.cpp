@@ -287,6 +287,9 @@ void usage() {
                  "  --output FILE     write pseudo-C to FILE instead of stdout\n"
                  "  --stats           print decompilation statistics to stderr\n"
                  "  --progress        print per-function progress to stderr\n"
+                 "  --entropy         print a Shannon-entropy report over the\n"
+                 "                    image's allocated sections (packed/\n"
+                 "                    encrypted-region detection)\n"
                  "  --jobs N          use up to N worker threads for non-recursive builds (default: auto)\n"
                  "  --depth N         limit --with-callees/--transitive depth (0 = roots only)\n"
                  "  DWARF: -g binaries also recover signatures, names, layouts,\n"
@@ -333,6 +336,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     bool transitive = false;
     bool stats = false;
     bool progress = false;
+    bool entropyReport = false;
     std::string jobsArg;
     std::string depthArg;
     bool jobsSet = false, depthSet = false, funcSet = false;
@@ -501,6 +505,8 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
             stats = true;
         } else if (arg == "--progress") {
             progress = true;
+        } else if (arg == "--entropy") {
+            entropyReport = true;
         } else if (arg == "--jobs") {
             if (i + 1 >= argc) {
                 std::cerr << "error: --jobs requires an argument\n";
@@ -1115,6 +1121,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.transitive = transitive;
     opt.stats = stats;
     opt.progress = progress;
+    opt.entropyReport = entropyReport;
     opt.jobsArg = jobsArg;
     opt.depthArg = depthArg;
     opt.jobsSet = jobsSet;

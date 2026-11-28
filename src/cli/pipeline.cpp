@@ -465,6 +465,11 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         return 0;
     }
 
+    if (opt.entropyReport) {
+        printEntropyReport(*elf);
+        return 0;
+    }
+
     if (listObjects) {
         std::vector<const dc::ElfSymbol*> objects;
         for (const auto& sym : elf->objects()) objects.push_back(&sym);
