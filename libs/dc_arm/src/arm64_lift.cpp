@@ -1646,8 +1646,11 @@ LiftedInsn liftInsn(const Insn& in) {
                 }
             }
             // Writeback: base = old_base + imm (post-index) or the same
-            // value pre-index already used for the access.
-            if (wb && in.imm != 0) {
+            // value pre-index already used for the access. Emitted even
+            // when imm==0: pre/post-index ALWAYS write back, and the
+            // store is observable when a load destination aliases rn
+            // (rt==rn keeps the writeback value, matching Unicorn).
+            if (wb) {
                 ExprPtr nb = needSnap ? Expr::makeReg(kArmTmp)
                                       : base(in.rn);
                 out.stmts.push_back(Stmt::makeAssign(
@@ -1719,8 +1722,11 @@ LiftedInsn liftInsn(const Insn& in) {
                     std::move(a2), in.rt2 == 31 ? imm(0) : Expr::makeReg(in.rt2 + 1),
                     width, 0));
             }
-            // Writeback after the access (both pre and post index).
-            if (wb && in.imm != 0) {
+            // Writeback after the access (both pre and post index) —
+            // unconditional: imm==0 still writes back, which is
+            // observable when rt/rt2 aliases rn (writeback wins over
+            // the loaded value, matching Unicorn).
+            if (wb) {
                 ExprPtr nb = needSnap ? Expr::makeReg(kArmTmp)
                                       : base(in.rn);
                 out.stmts.push_back(Stmt::makeAssign(

@@ -568,6 +568,52 @@ void testTraceRewind() {
     CHECK(!emu2.rewind(3));
 }
 
+// ---------------------------------------------------------------------------
+// Test: pre-index writeback with imm==0 still writes back when a load
+// destination aliases the base register (difftest-found: the writeback
+// used to be skipped on imm==0, leaving the loaded value in rn).
+// ---------------------------------------------------------------------------
+void testWritebackZeroAliasing() {
+    //  0x24000 movz x24, #0x800          ; x24 = 0x800
+    //  0x24004 movk x24, #1, lsl #16     ; x24 = kData (0x10800)
+    //  0x24008 ldpsw x14, x24, [x24, #0]! ; x14=sext([kData]),
+    //                                        x24=writeback=kData
+    //  0x2400c movz x3, #0x800
+    //  0x24010 movk x3, #1, lsl #16      ; x3 = kData
+    //  0x24014 ldr  x3, [x3, #0]!        ; x3=writeback=kData
+    //  0x24018 movz x30, #0x7fff, lsl #16
+    //  0x2401c ret
+    const char* text =
+        "movz x24, #0x800;"
+        "movk x24, #1, lsl #16;"
+        "ldpsw x14, x24, [x24, #0]!;"
+        "movz x3, #0x800;"
+        "movk x3, #1, lsl #16;"
+        "ldr x3, [x3, #0]!;"
+        "movz x30, #0x7fff, lsl #16;"
+        "ret";
+    const auto code = assembleOrDie(text, 0x24000);
+    CHECK(!code.empty());
+    if (code.empty()) return;
+
+    Arm64Emu emu = makeMachine(code, 0x24000);
+    // kData: s32 pair 0x11111111 / 0x22222222, then a qword whose
+    // loaded value would differ from the writeback result.
+    CHECK(emu.write(kData, 4, 0x11111111));
+    CHECK(emu.write(kData + 4, 4, 0x22222222));
+    CHECK(emu.write(kData + 8, 8, 0x5555555555555555));
+    const auto res = emu.run(0x24000);
+    CHECK(res.ok);
+    if (!res.ok) {
+        std::fprintf(stderr, "wb0 failed: pc=%llx err=%s\n",
+                     (unsigned long long)res.pc, emu.lastError().c_str());
+        return;
+    }
+    CHECK(emu.x(14) == 0x11111111);
+    CHECK(emu.x(24) == kData);       // writeback wins, not 0x22222222
+    CHECK(emu.x(3) == kData);        // single ldr: writeback wins
+}
+
 }  // namespace
 
 int main() {
@@ -578,6 +624,7 @@ int main() {
     testNeon();
     testNeonFp();
     testTraceRewind();
+    testWritebackZeroAliasing();
     if (failures == 0) {
         std::printf("arm64_interp_tests: all checks passed\n");
         return 0;
