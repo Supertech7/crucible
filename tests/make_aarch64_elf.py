@@ -100,7 +100,9 @@ DEBUG_NAMES = (b".debug_info", b".debug_abbrev", b".debug_line")
 #   base_type "long"  : byte_size=8, encoding=DW_ATE_signed(5)
 #   subprogram "add"  : low_pc/high_pc(offset form)/type->long/
 #                       decl_file=1/decl_line=10, children lhs+rhs params
-#   subprogram "caller": low_pc/high_pc/type->long, no children
+#                       typed by typedef "coord" -> long
+#   typedef "coord"   : DW_TAG_typedef, type->long (param/return alias)
+#   subprogram "caller": low_pc/high_pc/type->coord, no children
 # .debug_line is a DWARF4 line unit whose program emits one row per
 # function address (add.c:12/13 for add, add.c:20 for caller).
 
@@ -134,8 +136,8 @@ _A_NAME, _A_BYTE_SIZE, _A_ENCODING, _A_TYPE, _A_LOW_PC, _A_HIGH_PC = (
 _A_DECL_FILE, _A_DECL_LINE, _A_STMT_LIST = 0x3A, 0x3B, 0x10
 _F_ADDR, _F_DATA1, _F_DATA4, _F_STRING, _F_REF4, _F_SECOFF = (
     0x01, 0x0B, 0x06, 0x08, 0x13, 0x17)
-_T_BASE_TYPE, _T_COMPILE_UNIT, _T_SUBPROGRAM, _T_FORMAL_PARAM = (
-    0x24, 0x11, 0x2E, 0x05)
+_T_BASE_TYPE, _T_COMPILE_UNIT, _T_SUBPROGRAM, _T_FORMAL_PARAM, _T_TYPEDEF = (
+    0x24, 0x11, 0x2E, 0x05, 0x16)
 
 
 def dwarf_debug_sections(text_addr: int, add_addr: int, caller_addr: int,
@@ -175,6 +177,8 @@ def dwarf_debug_sections(text_addr: int, add_addr: int, caller_addr: int,
         abbrev(6, _T_SUBPROGRAM, False,
                [(_A_NAME, _F_STRING), (_A_LOW_PC, _F_ADDR),
                 (_A_HIGH_PC, _F_DATA4), (_A_TYPE, _F_REF4)]),
+        abbrev(7, _T_TYPEDEF, False,
+               [(_A_NAME, _F_STRING), (_A_TYPE, _F_REF4)]),
         b"\x00",  # abbrev table terminator
     ])
 
@@ -188,13 +192,15 @@ def dwarf_debug_sections(text_addr: int, add_addr: int, caller_addr: int,
     body += _uleb(2) + b"int\x00" + bytes([4, 5])              # base_type
     long_off = HDR + len(body)
     body += _uleb(3) + b"long\x00" + bytes([8, 5])             # base_type
+    coord_off = HDR + len(body)
+    body += _uleb(7) + b"coord\x00" + p32(long_off)            # typedef coord
     body += (_uleb(4) + b"add\x00" + p64(add_addr) + p32(add_size) +
              p32(long_off) + bytes([1, 10]))                   # subprogram
-    body += _uleb(5) + b"lhs\x00" + p32(long_off)              # param
-    body += _uleb(5) + b"rhs\x00" + p32(long_off)              # param
+    body += _uleb(5) + b"lhs\x00" + p32(coord_off)             # param (coord)
+    body += _uleb(5) + b"rhs\x00" + p32(coord_off)             # param (coord)
     body += b"\x00"                                            # end children
     body += (_uleb(6) + b"caller\x00" + p64(caller_addr) +
-             p32(caller_size) + p32(long_off))                 # subprogram
+             p32(caller_size) + p32(coord_off))                # subprogram
     body += b"\x00"                                            # end CU children
     # unit_length counts everything after itself: version(2)+abbrev_off(4)+
     # addr_size(1)+body.

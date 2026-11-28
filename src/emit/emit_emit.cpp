@@ -4424,7 +4424,24 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                 }
             }
         }
-        out += dwarfEnumDeclText(dwarfTypes, enumSpellings);
+        // Typedef aliases referenced by any recovered spelling get
+        // `typedef <underlying> <name>;` declarations (dependency order);
+        // their underlying spellings join the enum scan so
+        // `typedef enum E TE;` still sees the `enum E { ... };` decl.
+        const std::vector<std::string> tdUsed =
+            dwarfTypedefsUsed(dwarfTypes, enumSpellings);
+        if (!tdUsed.empty()) {
+            std::vector<std::string> withUnderlying = enumSpellings;
+            for (const std::string& n : tdUsed) {
+                const auto it = dwarfTypes->typedefs.find(n);
+                if (it != dwarfTypes->typedefs.end())
+                    withUnderlying.push_back(it->second.underlying);
+            }
+            out += dwarfEnumDeclText(dwarfTypes, withUnderlying);
+            out += dwarfTypedefDeclText(dwarfTypes, tdUsed);
+        } else {
+            out += dwarfEnumDeclText(dwarfTypes, enumSpellings);
+        }
     }
 
     // FP helpers are emitted only when some function actually uses the FP

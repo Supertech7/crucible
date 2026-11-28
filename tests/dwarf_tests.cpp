@@ -4120,6 +4120,242 @@ void testAnonAggregates() {
     }
 }
 
+// ---- DWARF typedef recovery (DW_TAG_typedef) ------------------------------
+//
+// String pool for the typedef CU.
+struct TypedefStrs {
+    std::vector<uint8_t> b;
+    uint32_t cuC = 0, u32n = 0, i32n = 0;
+    uint32_t myHandle = 0, handleAlias = 0, bufPtr = 0, colorT = 0, te = 0;
+    uint32_t red = 0, useIt = 0, h = 0, a = 0, bp = 0, e = 0, v = 0;
+    TypedefStrs() {
+        auto add = [&](const char* s) {
+            const uint32_t off = static_cast<uint32_t>(b.size());
+            for (const char* q = s; *q; ++q)
+                b.push_back(static_cast<uint8_t>(*q));
+            b.push_back(0);
+            return off;
+        };
+        cuC = add("cu.c"); u32n = add("unsigned int"); i32n = add("int");
+        myHandle = add("my_handle"); handleAlias = add("handle_alias");
+        bufPtr = add("buf_ptr"); colorT = add("Color"); te = add("te");
+        red = add("RED"); useIt = add("use_it");
+        h = add("h"); a = add("a"); bp = add("bp"); e = add("e"); v = add("v");
+    }
+};
+
+// Abbrev table for the typedef CU (DWARF4):
+//   1 compile_unit(children): name strp
+//   2 base_type: name strp, byte_size data1, encoding data1
+//   3 pointer_type: type ref4
+//   4 typedef_type: name strp, type ref4          (DW_TAG_typedef 0x16)
+//   5 enumeration_type(children,name,size,type)
+//   6 enumerator(name,const_value data1)
+//   7 subprogram(children): low_pc addr, high_pc data4, type ref4
+//   8 formal_parameter: name strp, type ref4, location exprloc
+//   9 variable: name strp, type ref4, location exprloc
+std::vector<uint8_t> makeTypedefAbbrev() {
+    Buf b;
+    b.uleb(1); b.uleb(0x11); b.u8(1);                    // compile_unit
+    pair(b, 0x03, 0x0e); pair(b, 0, 0);
+    b.uleb(2); b.uleb(0x24); b.u8(0);                    // base_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b); pair(b, 0x3e, 0x0b);
+    pair(b, 0, 0);
+    b.uleb(3); b.uleb(0x0f); b.u8(0);                    // pointer_type
+    pair(b, 0x49, 0x13); pair(b, 0, 0);
+    b.uleb(4); b.uleb(0x16); b.u8(0);                    // typedef_type
+    pair(b, 0x03, 0x0e); pair(b, 0x49, 0x13); pair(b, 0, 0);
+    b.uleb(5); b.uleb(0x04); b.u8(1);                    // enumeration_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b); pair(b, 0x49, 0x13);
+    pair(b, 0, 0);
+    b.uleb(6); b.uleb(0x28); b.u8(0);                    // enumerator data1
+    pair(b, 0x03, 0x0e); pair(b, 0x1c, 0x0b); pair(b, 0, 0);
+    b.uleb(7); b.uleb(0x2e); b.u8(1);                    // subprogram
+    pair(b, 0x11, 0x01); pair(b, 0x12, 0x06); pair(b, 0x49, 0x13);
+    pair(b, 0, 0);
+    b.uleb(8); b.uleb(0x05); b.u8(0);                    // formal_parameter
+    pair(b, 0x03, 0x0e); pair(b, 0x49, 0x13); pair(b, 0x02, 0x18);
+    pair(b, 0, 0);
+    b.uleb(9); b.uleb(0x34); b.u8(0);                    // variable
+    pair(b, 0x03, 0x0e); pair(b, 0x49, 0x13); pair(b, 0x02, 0x18);
+    pair(b, 0, 0);
+    b.uleb(0);
+    return b.b;
+}
+
+// One CU (RV32): base types unsigned int/int; typedefs my_handle->u32,
+// handle_alias->my_handle (chain), buf_ptr->int* (pointer target stays
+// canonical), te->enum Color{RED}; subprogram use_it(my_handle h,
+// handle_alias a, buf_ptr bp, te e) -> my_handle at [0x2000,0x2020) plus
+// local v : my_handle at fbreg -32.
+std::vector<uint8_t> makeTypedefInfo(const TypedefStrs& ss) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0); b.u16(4); b.u32(0); b.u8(4);               // v4 header
+    b.uleb(1); b.u32(ss.cuC);                            // CU DIE
+    const size_t u32Die = b.tell();
+    b.uleb(2); b.u32(ss.u32n); b.u8(4); b.u8(7);         // unsigned int
+    const size_t i32Die = b.tell();
+    b.uleb(2); b.u32(ss.i32n); b.u8(4); b.u8(5);         // int
+    const size_t mhDie = b.tell();                       // typedef my_handle
+    b.uleb(4); b.u32(ss.myHandle);
+    const size_t mhTy = b.tell(); b.u32(0);              // -> u32
+    const size_t haDie = b.tell();                       // typedef handle_alias
+    b.uleb(4); b.u32(ss.handleAlias);
+    const size_t haTy = b.tell(); b.u32(0);              // -> my_handle
+    const size_t bpPtrDie = b.tell();                    // int *
+    b.uleb(3);
+    const size_t bpPtrRef = b.tell(); b.u32(0);          // -> int
+    const size_t bpDie = b.tell();                       // typedef buf_ptr
+    b.uleb(4); b.u32(ss.bufPtr);
+    const size_t bpTy = b.tell(); b.u32(0);              // -> int*
+    const size_t colorDie = b.tell();                    // enum Color
+    b.uleb(5); b.u32(ss.colorT); b.u8(4);
+    const size_t colorTy = b.tell(); b.u32(0);           // -> int
+    b.uleb(6); b.u32(ss.red); b.u8(0);                   // RED = 0
+    b.u8(0);                                             // end Color
+    const size_t teDie = b.tell();                       // typedef te
+    b.uleb(4); b.u32(ss.te);
+    const size_t teTy = b.tell(); b.u32(0);              // -> Color
+    // use_it(my_handle h, handle_alias a, buf_ptr bp, te e) -> my_handle
+    b.uleb(7); b.u32(0x2000); b.u32(0x20);
+    const size_t retTy = b.tell(); b.u32(0);             // -> my_handle
+    b.uleb(8); b.u32(ss.h);
+    const size_t phTy = b.tell(); b.u32(0);              // -> my_handle
+    b.uleb(2); b.u8(0x91); b.u8(0x64);                   // loc: fbreg -28
+    b.uleb(8); b.u32(ss.a);
+    const size_t paTy = b.tell(); b.u32(0);              // -> handle_alias
+    b.uleb(2); b.u8(0x91); b.u8(0x68);
+    b.uleb(8); b.u32(ss.bp);
+    const size_t pbpTy = b.tell(); b.u32(0);             // -> buf_ptr
+    b.uleb(2); b.u8(0x91); b.u8(0x6c);
+    b.uleb(8); b.u32(ss.e);
+    const size_t peTy = b.tell(); b.u32(0);              // -> te
+    b.uleb(2); b.u8(0x91); b.u8(0x70);
+    // local v : my_handle at fbreg -32
+    b.uleb(9); b.u32(ss.v);
+    const size_t vTy = b.tell(); b.u32(0);               // -> my_handle
+    b.uleb(2); b.u8(0x91); b.u8(0x60);
+    b.u8(0);                                             // end use_it
+    b.u8(0);                                             // end CU
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    b.patch32(mhTy, static_cast<uint32_t>(u32Die));
+    b.patch32(haTy, static_cast<uint32_t>(mhDie));
+    b.patch32(bpPtrRef, static_cast<uint32_t>(i32Die));
+    b.patch32(bpTy, static_cast<uint32_t>(bpPtrDie));
+    b.patch32(colorTy, static_cast<uint32_t>(i32Die));
+    b.patch32(teTy, static_cast<uint32_t>(colorDie));
+    b.patch32(retTy, static_cast<uint32_t>(mhDie));
+    b.patch32(phTy, static_cast<uint32_t>(mhDie));
+    b.patch32(paTy, static_cast<uint32_t>(haDie));
+    b.patch32(pbpTy, static_cast<uint32_t>(bpDie));
+    b.patch32(peTy, static_cast<uint32_t>(teDie));
+    b.patch32(vTy, static_cast<uint32_t>(mhDie));
+    return b.b;
+}
+
+void testDwarfTypedefs() {
+    using namespace dc;
+    const TypedefStrs ss;
+    const auto abbrev = makeTypedefAbbrev();
+    const auto info = makeTypedefInfo(ss);
+    const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                            {}, {}, {}, {});
+    CHECK(di.ok);
+
+    // DwarfTypes::typedefs: every named typedef recorded with its
+    // underlying spelling — chains keep the alias, pointer targets keep
+    // the canonical spelling.
+    CHECK(di.types.typedefs.size() == 4);
+    const auto td = [&](const char* n) -> const DwarfTypedef* {
+        const auto it = di.types.typedefs.find(n);
+        return it == di.types.typedefs.end() ? nullptr : &it->second;
+    };
+    const DwarfTypedef* mh = td("my_handle");
+    const DwarfTypedef* ha = td("handle_alias");
+    const DwarfTypedef* bp = td("buf_ptr");
+    const DwarfTypedef* te = td("te");
+    CHECK(mh && mh->underlying == "uint32_t");
+    CHECK(ha && ha->underlying == "my_handle");
+    CHECK(bp && bp->underlying == "int32_t *");
+    CHECK(te && te->underlying == "enum Color");
+
+    // Signature recovery: scalar typedefs spell as aliases, the
+    // pointer-target typedef stays canonical, typedef-to-enum aliases.
+    const auto fit = di.funcs.find(0x2000);
+    CHECK(fit != di.funcs.end());
+    if (fit == di.funcs.end()) return;
+    const DwarfFunc& f = fit->second;
+    CHECK(f.hasRetType);
+    CHECK(f.retType == "my_handle");
+    CHECK(f.params.size() == 4);
+    if (f.params.size() != 4) return;
+    CHECK(f.params[0].type == "my_handle");
+    CHECK(f.params[1].type == "handle_alias");
+    CHECK(f.params[2].type == "int32_t *");
+    CHECK(f.params[3].type == "te");
+    // Local v : my_handle — typeWidthBytes peels the typedef for width.
+    const DwarfLocal* lv = nullptr;
+    for (const DwarfLocal& l : f.locals)
+        if (l.name == "v" && !l.isParam) lv = &l;
+    CHECK(lv != nullptr);
+    if (lv) {
+        CHECK(lv->type == "my_handle");
+        CHECK(lv->width == 4);
+        CHECK(lv->fbreg == -32);
+    }
+
+    // Emit integration: referenced aliases get `typedef` declarations in
+    // dependency order; the unused pointer typedef stays unemitted; the
+    // enum underlying of `te` still produces `enum Color { ... };`.
+    dc::ElfFile emptyElf;
+    dc::Function fn;
+    fn.name = "use_it";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    dc::BasicBlock blk;
+    blk.id = 0;
+    blk.start = 0x1000;
+    blk.end = 0x1008;
+    blk.stmts.push_back(
+        dc::Stmt::makeAssign(dc::rv::A0, dc::Expr::makeImm(7)));
+    blk.term.kind = dc::TermKind::Return;
+    blk.term.retVal = dc::Expr::makeReg(dc::rv::A0);
+    fn.blocks.push_back(blk);
+    std::vector<dc::Function> fns = {fn};
+
+    dc::TypeOverrides ov;
+    dc::SigOverride so;
+    so.returnsValue = true;
+    so.hasRetType = true;
+    so.retType = "my_handle";
+    so.hasParams = true;
+    so.params = {"my_handle", "handle_alias", "int32_t *", "te"};
+    ov[0x1000] = so;
+
+    dc::FnFrameSlots fs;
+    dc::FrameSlot mode{-32, "v", "my_handle", 4, false};
+    fs[0x1000] = {mode};
+
+    const std::string prog = dc::emitProgram(
+        fns, emptyElf, true, &ov, nullptr, nullptr, &fs, nullptr,
+        nullptr, nullptr, dc::rv32Arch(), nullptr, nullptr, nullptr,
+        &di.types).text;
+    CHECK(prog.find("typedef uint32_t my_handle;") != std::string::npos);
+    CHECK(prog.find("typedef my_handle handle_alias;") != std::string::npos);
+    CHECK(prog.find("typedef enum Color te;") != std::string::npos);
+    CHECK(prog.find("typedef int32_t * buf_ptr;") == std::string::npos);
+    CHECK(prog.find("enum Color {") != std::string::npos);
+    CHECK(prog.find("my_handle use_it(") != std::string::npos);
+    CHECK(prog.find("handle_alias a1") != std::string::npos);
+    CHECK(prog.find("my_handle v;") != std::string::npos);
+    // Dependency order: handle_alias's decl must follow my_handle's.
+    const size_t mhDecl = prog.find("typedef uint32_t my_handle;");
+    const size_t haDecl = prog.find("typedef my_handle handle_alias;");
+    CHECK(mhDecl != std::string::npos && haDecl != std::string::npos &&
+          mhDecl < haDecl);
+}
+
 int main() {
     testBitfields();
     testPreDwarf5();
@@ -4154,6 +4390,7 @@ int main() {
     testLocExprRecovery();
     testDwarfEnums();
     testAnonAggregates();
+    testDwarfTypedefs();
     if (failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;

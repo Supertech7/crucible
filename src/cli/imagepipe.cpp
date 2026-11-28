@@ -1344,7 +1344,10 @@ int runImagePipeline(const CliOptions& opt,
         // afterwards.
         dc::DwarfInfo& dwarf = *dwarfInfo;
         emitTypes = std::move(dwarf.types);
-        haveEmitTypes = emitTypes.tf.count() > 1;
+        // Typedef-only debug info carries no tf nodes; the typedefs
+        // table alone still warrants passing the lattice to emitProgram.
+        haveEmitTypes =
+            emitTypes.tf.count() > 1 || !emitTypes.typedefs.empty();
         // Register spellings of THIS arch's file — DWARF identifiers
         // must not collide with them (the shared abiRegSpellings() set
         // only covers RV32 spellings).

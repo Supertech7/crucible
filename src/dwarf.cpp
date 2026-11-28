@@ -1,4 +1,5 @@
 #include "dc/dwarf.hpp"
+#include "dc/emit.hpp"  // sanitizeName (typedef alias spellings)
 
 #include <algorithm>
 #include <cstdint>
@@ -330,6 +331,11 @@ struct CuContext {
     // infoOffset + dieOffset is the section-absolute DIE offset that
     // .debug_names DW_IDX_die_offset values resolve to.
     uint64_t infoOffset = 0;
+    // DwarfInfo::types.typedefs, populated by collectCuTypedefs before
+    // signature/local resolution runs: resolveType-produced alias
+    // spellings resolve their byte width through it (widthOfTypeName).
+    const std::unordered_map<std::string, DwarfTypedef>* typedefs =
+        nullptr;
 };
 
 std::string strAt(std::span<const uint8_t> sec, uint32_t off) {
@@ -577,11 +583,34 @@ uint32_t typeAttrRef(const Die& d) {
                : 0xffffffffu;
 }
 
+// True when a sanitized typedef name may be used as an emitted alias
+// spelling. sanitizeName already guarantees a non-keyword identifier;
+// this rejects names that would collide with the canonical type
+// vocabulary or common stdint spellings (a typedef named `uint32_t`
+// must not hijack the builtin spelling).
+bool typedefAliasName(const std::string& alias) {
+    if (alias.empty()) return false;
+    static const std::unordered_set<std::string> reserved = {
+        "void", "bool", "float", "double", "int", "char", "short",
+        "long", "signed", "unsigned",
+        "int8_t", "int16_t", "int32_t", "int64_t",
+        "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+        "intptr_t", "uintptr_t", "size_t", "ptrdiff_t",
+    };
+    return !reserved.count(alias);
+}
+
 // Maps a type DIE to the emitter's canonical vocabulary. Returns "" when
 // the type cannot be expressed (struct/union/enum by value, function
-// pointers, 64-bit or FP types, unsupported forms).
+// pointers, 64-bit or FP types, unsupported forms). With
+// `aliasTypedefs` a named DW_TAG_typedef over a non-pointer target
+// spells as its sanitized alias (`typedef uint32_t my_handle;` ->
+// "my_handle"); pointer/array element resolution passes false so
+// `my_handle *` keeps the canonical `int32_t *` spelling isPtrType and
+// pointer arithmetic rely on.
 std::string resolveType(const CuContext& cu, uint32_t off, int depth,
-                        std::unordered_set<uint32_t>& visiting) {
+                        std::unordered_set<uint32_t>& visiting,
+                        bool aliasTypedefs = true) {
     if (off == 0xffffffffu || depth > 24) return {};
     if (!visiting.insert(off).second) return {};
     struct Guard {
@@ -593,7 +622,35 @@ std::string resolveType(const CuContext& cu, uint32_t off, int depth,
     if (!d) return {};
 
     switch (d->tag) {
-        case kTagTypedef:
+        case kTagTypedef: {
+            // GCC carries the referent in DW_AT_type; the spec allows a
+            // child DIE instead — accept either.
+            uint32_t tref = typeAttrRef(*d);
+            if (tref == 0xffffffffu) {
+                const uint32_t ci = firstChild(cu, d->offset, ~0ull);
+                if (ci == 0xffffffffu) return {};
+                tref = cu.dies[ci].offset;
+            }
+            const std::string tgt =
+                resolveType(cu, tref, depth + 1, visiting, aliasTypedefs);
+            // Alias spelling only for non-pointer targets: a typedef to
+            // `T *` must keep the canonical spelling so isPtrType /
+            // ptrElemSize / pointer-arithmetic rendering still see the
+            // pointer. Chains (`typedef A B`) alias transitively — the
+            // target spelling is itself an alias name here.
+            if (aliasTypedefs && !tgt.empty() &&
+                tgt.find('*') == std::string::npos) {
+                const auto nm = d->attrs.find(kAttrName);
+                if (nm != d->attrs.end()) {
+                    const std::string raw = resolveStr(cu, nm->second);
+                    if (!raw.empty()) {
+                        const std::string alias = sanitizeName(raw);
+                        if (typedefAliasName(alias)) return alias;
+                    }
+                }
+            }
+            return tgt;
+        }
         case kTagConstType:
         case kTagVolatileType:
         case kTagRestrictType: {
@@ -605,7 +662,8 @@ std::string resolveType(const CuContext& cu, uint32_t off, int depth,
                 if (ci == 0xffffffffu) return {};
                 tref = cu.dies[ci].offset;
             }
-            return resolveType(cu, tref, depth + 1, visiting);
+            return resolveType(cu, tref, depth + 1, visiting,
+                               aliasTypedefs);
         }
         case kTagBaseType: {
             uint64_t size = 0;
@@ -640,7 +698,11 @@ std::string resolveType(const CuContext& cu, uint32_t off, int depth,
         case kTagPointerType: {
             const uint32_t tref = typeAttrRef(*d);
             if (tref == 0xffffffffu) return "uint8_t *";  // void*
-            const std::string elem = resolveType(cu, tref, depth + 1, visiting);
+            // Canonical element spelling (typedefs peeled): `my_handle *`
+            // params print `int32_t *` — pointer-ness must stay visible
+            // to isPtrType and the element-size arithmetic.
+            const std::string elem =
+                resolveType(cu, tref, depth + 1, visiting, false);
             if (elem.empty() || elem.find('*') != std::string::npos) return {};
             // The canonical vocabulary has no int8_t*/int16_t*/uint32_t*
             // element types; normalize to the closest printable form.
@@ -667,7 +729,8 @@ std::string resolveType(const CuContext& cu, uint32_t off, int depth,
             // subrange bound DIEs.
             const uint32_t tref = typeAttrRef(*d);
             if (tref == 0xffffffffu) return {};
-            const std::string elem = resolveType(cu, tref, depth + 1, visiting);
+            const std::string elem =
+                resolveType(cu, tref, depth + 1, visiting, false);
             if (elem.empty() || elem.find('*') != std::string::npos) return {};
             if (elem == "int8_t" || elem == "uint8_t") return "uint8_t *";
             if (elem == "int16_t" || elem == "uint16_t") return "uint16_t *";
@@ -770,8 +833,19 @@ const Die* structPointee(const CuContext& cu, uint32_t off) {
 // `ptrBytes` is the target's address size in bytes (cu.addrSize): pointer
 // types occupy a full pointer slot regardless of pointee width. The
 // 64-bit-int pointer spellings only exist on 64-bit targets, so they keep
-// reporting 0 on 32-bit ones (status quo).
-int widthOfTypeName(const std::string& t, int ptrBytes) {
+// reporting 0 on 32-bit ones (status quo). `td` (DwarfTypes::typedefs)
+// lets alias spellings resolve through to their underlying canonical
+// type; depth guards crafted alias cycles.
+int widthOfTypeName(
+    const std::string& t, int ptrBytes,
+    const std::unordered_map<std::string, DwarfTypedef>* td,
+    unsigned depth = 0) {
+    if (td && depth < 8) {
+        const auto it = td->find(t);
+        if (it != td->end())
+            return widthOfTypeName(it->second.underlying, ptrBytes, td,
+                                   depth + 1);
+    }
     if (t == "int8_t" || t == "uint8_t") return 1;
     if (t == "int16_t" || t == "uint16_t") return 2;
     if (t == "int32_t" || t == "uint32_t") return 4;
@@ -882,7 +956,7 @@ void collectAggregateMembers(const CuContext& cu, const Die& sd,
             const std::string tt = resolveType(
                 cu, static_cast<uint32_t>(mt->second.u), 0, visiting);
             m.type = tt;
-            m.width = widthOfTypeName(tt, cu.addrSize);
+            m.width = widthOfTypeName(tt, cu.addrSize, cu.typedefs);
         }
         out.push_back(std::move(m));
     }
@@ -1361,6 +1435,33 @@ int64_t enumConstValue(const TypeFactory& tf, TypeId underlying,
     uint64_t v = raw & mask;
     if (sign && w < 64 && ((v >> (w - 1)) & 1) != 0) v |= ~mask;
     return static_cast<int64_t>(v);
+}
+
+// Typedef pass: named DW_TAG_typedef DIEs -> DwarfTypes::typedefs.
+// Runs before signature/local resolution so resolveType's alias
+// spellings and widthOfTypeName's lookups see the table. Every named
+// typedef is recorded — including pointer/array targets whose use
+// sites stay canonical — so `typedef <underlying> <name>;`
+// declarations remain emittable on demand. First definition wins
+// across CUs, matching byName/enums.
+void collectCuTypedefs(DwarfInfo& info, const CuContext& cu) {
+    for (const auto& d : cu.dies) {
+        if (d.tag != kTagTypedef) continue;
+        const auto nm = d.attrs.find(kAttrName);
+        if (nm == d.attrs.end()) continue;
+        const std::string raw = resolveStr(cu, nm->second);
+        if (raw.empty()) continue;
+        const std::string alias = sanitizeName(raw);
+        if (!typedefAliasName(alias) || info.types.typedefs.count(alias))
+            continue;
+        const uint32_t t = DwarfTypeCtx::typeRefOrChild(cu, d);
+        if (t == 0xffffffffu) continue;
+        std::unordered_set<uint32_t> visiting;
+        const std::string underlying = resolveType(cu, t, 0, visiting);
+        if (underlying.empty()) continue;
+        info.types.typedefs.emplace(alias,
+                                    DwarfTypedef{alias, underlying});
+    }
 }
 
 // Enum pass of buildCuTypes: named DW_TAG_enumeration_type DIEs ->
@@ -3237,6 +3338,7 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
         cu.offsetSize = 4;  // dwarf32 only
         cu.version = version;
         cu.infoOffset = static_cast<uint64_t>(unitStart);
+        cu.typedefs = &info.types.typedefs;
 
         AbbrevTable abbrevs;
         if (!parseAbbrevTable(abbrevSec, abbrevOff, abbrevs)) {
@@ -3388,6 +3490,11 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                                         cuBaseAddr);
         }
 
+        // Typedef aliases must be recorded before signature/local type
+        // resolution: resolveType spells named typedefs by alias and
+        // widthOfTypeName resolves those spellings through this table.
+        collectCuTypedefs(info, cu);
+
         // Extract subprograms.
         for (const auto& d : cu.dies) {
             if (d.tag != kTagSubprogram) continue;
@@ -3493,7 +3600,8 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                     // in the function's ranges; register locations are not
                     // used for params (a0-a7 already carry param names).
                     const auto ploc = pd.attrs.find(kAttrLocation);
-                    const int pw = widthOfTypeName(prm.type, cu.addrSize);
+                    const int pw =
+                        widthOfTypeName(prm.type, cu.addrSize, cu.typedefs);
                     if (!prm.name.empty() && ploc != pd.attrs.end() &&
                         pw > 0) {
                         std::vector<LocCand> pc;
@@ -3506,7 +3614,8 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                             lv.name = prm.name;
                             lv.fbreg = c.fbreg;
                             lv.type = prm.type;
-                            lv.width = widthOfTypeName(prm.type, cu.addrSize);
+                            lv.width = widthOfTypeName(prm.type, cu.addrSize,
+                                                       cu.typedefs);
                             lv.isParam = true;
                             lv.paramIndex = static_cast<int>(f.params.size());
                             f.locals.push_back(std::move(lv));

@@ -88,8 +88,11 @@ std::string typeName(const TypeMap* types, uint32_t reg,
 // the spelling unchanged, so callers can apply it unconditionally.
 // Only aggregates are name-indexed in byName; `enum NAME` spellings
 // resolve through DwarfTypes::enums (sanitized tag, same pointer-suffix
-// handling); other typedefs/enums interned into DwarfTypes::tf keep
-// whatever spelling the caller supplied.
+// handling); bare `NAME` spellings matching DwarfTypes::typedefs pass
+// through as alias spellings (they win over same-named enum tags —
+// `enum` spellings always carry the keyword). Other typedefs/enums
+// interned into DwarfTypes::tf keep whatever spelling the caller
+// supplied.
 std::string dwarfTypeSpelling(const DwarfTypes* dt,
                               const std::string& spelling);
 // `enum Tag { A = v, ... };` declarations for every DwarfTypes::enums
@@ -100,6 +103,19 @@ std::string dwarfTypeSpelling(const DwarfTypes* dt,
 // has no top-level decl section.
 std::string dwarfEnumDeclText(const DwarfTypes* dt,
                               const std::vector<std::string>& spellings);
+// Typedef aliases referenced by `spellings` (bare `name` forms — the
+// only spelling resolveType produces for them — matched against
+// DwarfTypes::typedefs), closed over alias->alias underlying chains and
+// returned in dependency order (underlying aliases first) for
+// dwarfTypedefDeclText. Empty when no spelling names a known alias.
+std::vector<std::string> dwarfTypedefsUsed(
+    const DwarfTypes* dt, const std::vector<std::string>& spellings);
+// `typedef <underlying> <name>;` lines for each name in `names`
+// (dependency order as returned by dwarfTypedefsUsed; underlying
+// spellings pass through dwarfTypeSpelling so `enum` targets print
+// their sanitized tags). "" when none apply.
+std::string dwarfTypedefDeclText(const DwarfTypes* dt,
+                                 const std::vector<std::string>& names);
 bool isPtrType(const std::string& t);
 int ptrElemSize(const std::string& t);
 

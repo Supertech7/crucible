@@ -198,6 +198,22 @@ struct DwarfEnum {
     std::vector<DwarfEnumMember> members;
 };
 
+// One named DW_TAG_typedef DIE: `name` is the sanitized alias spelling
+// the emitter prints (`typedef uint32_t my_handle;` params emit
+// `my_handle`), `underlying` the spelling resolveType produced for the
+// typedef's DW_AT_type target — a canonical emitter type ("uint32_t",
+// "enum Color") or another typedef alias for chains (`typedef A B`
+// records underlying "A"). Typedefs over pointer/array targets are
+// recorded too (their `typedef int32_t * P;` declarations stay
+// emittable) even though use sites keep canonical spellings for them —
+// resolveType only aliases non-pointer targets so isPtrType and
+// pointer-arithmetic rendering keep working on the canonical
+// vocabulary. First definition wins across CUs, matching byName/enums.
+struct DwarfTypedef {
+    std::string name;
+    std::string underlying;
+};
+
 // Phase-3 type lattice view of the aggregate DIEs: every named
 // struct/union/class DIE is interned into `tf` as a TypeFactory
 // Struct/Union with real member TypeIds (base types, pointers, arrays,
@@ -233,6 +249,11 @@ struct DwarfTypes {
     std::unordered_map<std::string, TypeId> byName;
     // Tag name -> recovered enum declaration (see DwarfEnum).
     std::unordered_map<std::string, DwarfEnum> enums;
+    // Sanitized alias name -> typedef declaration (see DwarfTypedef).
+    // Populated for every named DW_TAG_typedef DIE, independent of
+    // aggregate recovery; the emitter prints `typedef` declarations
+    // only for aliases a recovered type spelling actually references.
+    std::unordered_map<std::string, DwarfTypedef> typedefs;
 
     const TypeId* find(const std::string& name) const {
         const auto it = byName.find(name);

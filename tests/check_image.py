@@ -262,8 +262,10 @@ def main() -> int:
         check(d.returncode == 0,
               f"--image aarch64-dbg --func add failed: {d.stderr.decode()}")
         out = d.stdout.decode()
-        check("int64_t add(int64_t lhs, int64_t rhs)" in out,
+        check("int64_t add(coord lhs, coord rhs)" in out,
               "aarch64 DWARF signature/param names missing:\n" + out)
+        check("typedef int64_t coord;" in out,
+              "aarch64 DWARF typedef declaration missing:\n" + out)
         check("return lhs + rhs" in out,
               "aarch64 DWARF param renaming missing:\n" + out)
         check("(add.c:10)" in out,
@@ -273,14 +275,19 @@ def main() -> int:
               f"--image aarch64-dbg --func caller failed: "
               f"rc={d.returncode} out={d.stdout.decode()!r} "
               f"err={d.stderr.decode()!r}")
+        check(b"coord caller(" in d.stdout,
+              "aarch64 DWARF typedef return type missing:\n" +
+              d.stdout.decode())
 
         # x86-64: same DWARF sections through the dc_x86 backend.
         d = run(args.decomp, "--image", "--func", "add", x64dbg)
         check(d.returncode == 0,
               f"--image x64-dbg --func add failed: {d.stderr.decode()}")
         out = d.stdout.decode()
-        check("int64_t add(int64_t lhs, int64_t rhs)" in out,
+        check("int64_t add(coord lhs, coord rhs)" in out,
               "x64 DWARF signature/param names missing:\n" + out)
+        check("typedef int64_t coord;" in out,
+              "x64 DWARF typedef declaration missing:\n" + out)
         check("return lhs + rhs" in out,
               "x64 DWARF param renaming missing:\n" + out)
         check("(add.c:10)" in out,

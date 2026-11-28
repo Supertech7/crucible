@@ -345,10 +345,12 @@ std::string dwarfTypeSpelling(const DwarfTypes* dt,
     }
     // Leading `struct `/`union `/`enum ` keyword or a bare tag name.
     std::string name = s;
+    bool hadKeyword = false;
     for (const char* kw : {"struct ", "union ", "enum "}) {
         const size_t k = std::char_traits<char>::length(kw);
         if (name.size() > k && name.compare(0, k, kw) == 0) {
             name = name.substr(k);
+            hadKeyword = true;
             break;
         }
     }
@@ -374,6 +376,12 @@ std::string dwarfTypeSpelling(const DwarfTypes* dt,
         }
         return out;
     }
+    // Typedef aliases are bare spellings (resolveType never prefixes
+    // them): a bare `NAME` matching DwarfTypes::typedefs is the alias —
+    // it wins over a same-named enum tag because `enum` spellings always
+    // carry the keyword. Checked after byName so an explicit bare tag
+    // name keeps its historical `struct NAME` canonicalization.
+    if (!hadKeyword && dt->typedefs.count(name)) return spelling;
     // DWARF enums: `enum NAME`/`NAME` spellings canonicalize to the
     // sanitized tag so declarations and uses agree even when the DWARF
     // name needed cleanup (keywords, non-identifier characters).
@@ -438,6 +446,94 @@ std::string dwarfEnumDeclText(const DwarfTypes* dt,
         }
         out += "};\n";
     }
+    out += "\n";
+    return out;
+}
+
+
+namespace {
+
+// Bare-alias candidate of a type spelling: strips a trailing pointer
+// suffix (`name *`, `name **`) and requires the remainder to be a plain
+// identifier — `enum E`, `struct S`, and builtin spellings all fail the
+// identifier test or contain a keyword, so only typedef aliases (the
+// sole bare-identifier spellings resolveType produces) match.
+std::string aliasBase(const std::string& spelling) {
+    std::string s = spelling;
+    const auto rtrim = [](std::string& x) {
+        while (!x.empty() &&
+               (x.back() == ' ' || x.back() == '\t' || x.back() == '\n' ||
+                x.back() == '\r'))
+            x.pop_back();
+    };
+    rtrim(s);
+    while (!s.empty() && s.back() == '*') {
+        s.pop_back();
+        rtrim(s);
+    }
+    if (s.empty()) return {};
+    const auto id = [](char c) {
+        const auto uc = static_cast<unsigned char>(c);
+        return std::isalnum(uc) || c == '_';
+    };
+    if (!id(s.front()) || std::isdigit(static_cast<unsigned char>(s.front())))
+        return {};
+    for (char c : s)
+        if (!id(c)) return {};
+    return s;
+}
+
+}  // namespace
+
+
+// See emit_internal.hpp. Matches spellings against DwarfTypes::typedefs,
+// then closes over alias->alias underlying chains (`typedef A B` pulls
+// in A) and orders dependencies first via DFS post-order.
+std::vector<std::string> dwarfTypedefsUsed(
+    const DwarfTypes* dt, const std::vector<std::string>& spellings) {
+    if (!dt || dt->typedefs.empty() || spellings.empty()) return {};
+    std::unordered_set<std::string> wanted;
+    for (const std::string& s : spellings) {
+        const std::string base = aliasBase(s);
+        if (!base.empty() && dt->typedefs.count(base)) wanted.insert(base);
+    }
+    if (wanted.empty()) return {};
+    std::vector<std::string> seeds(wanted.begin(), wanted.end());
+    std::sort(seeds.begin(), seeds.end());
+    std::unordered_set<std::string> perm, temp;
+    std::vector<std::string> order;
+    const auto visit = [&](const std::string& n, auto&& self) -> void {
+        if (perm.count(n) || temp.count(n)) return;
+        temp.insert(n);
+        const auto it = dt->typedefs.find(n);
+        if (it != dt->typedefs.end()) {
+            const std::string base = aliasBase(it->second.underlying);
+            if (!base.empty() && dt->typedefs.count(base)) self(base, self);
+        }
+        temp.erase(n);
+        perm.insert(n);
+        order.push_back(n);
+    };
+    for (const std::string& n : seeds) visit(n, visit);
+    return order;
+}
+
+
+// See emit_internal.hpp.
+std::string dwarfTypedefDeclText(const DwarfTypes* dt,
+                                 const std::vector<std::string>& names) {
+    if (!dt || names.empty()) return "";
+    std::string out;
+    for (const std::string& n : names) {
+        const auto it = dt->typedefs.find(n);
+        if (it == dt->typedefs.end()) continue;
+        // Canonicalize the underlying spelling: `enum Raw_Name` targets
+        // print their sanitized tag, aggregates their tf spelling, and
+        // alias targets pass through unchanged.
+        out += "typedef " + dwarfTypeSpelling(dt, it->second.underlying) +
+               " " + n + ";\n";
+    }
+    if (out.empty()) return "";
     out += "\n";
     return out;
 }
