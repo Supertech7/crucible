@@ -148,6 +148,36 @@ def main() -> int:
               f"rv64 ecall not reported cleanly: rc={d.returncode} "
               f"err={d.stderr.decode()!r}")
 
+        # 6c. RV64 --trace/--replay/--rewind: the Rv64Emu delta trace
+        #     serializes through the section-5 .retrace payload.
+        rv64trace = os.path.join(td, "rv64.retrace")
+        d = run(args.decomp, "--image", "--raw", "0x1000",
+                "--arch", "rv64", "--emulate", "0x1000", "1", "40", "2",
+                rv64, "--trace", rv64trace)
+        check(d.returncode == 0
+              and b"trace: wrote" in d.stdout
+              and b"a0 = 0x000000000000002a" in d.stdout,
+              f"rv64 --trace failed: rc={d.returncode} "
+              f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
+        check(os.path.isfile(rv64trace), "rv64 --trace wrote no file")
+        with open(rv64trace, "rb") as f:
+            check(f.read(8) == b"DCRTRACE", "rv64 .retrace bad magic")
+        d = run(args.decomp, "--image", "--raw", "0x1000",
+                "--arch", "rv64", "--emulate", "0x1000", "1", "40", "2",
+                rv64, "--replay", rv64trace, "--rewind", "1")
+        check(d.returncode == 0
+              and b"rewind: 1 -> ok" in d.stdout,
+              f"rv64 --replay/--rewind failed: rc={d.returncode} "
+              f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
+        d = run(args.decomp, "--image", "--raw", "0x1000",
+                "--arch", "rv64", "--emulate", "0x1000", "1", "40", "2",
+                rv64, "--replay", rv64trace,
+                "--rewind-to", "0x1000")
+        check(d.returncode == 0
+              and b"rewind-to: 0x0000000000001000 -> ok" in d.stdout,
+              f"rv64 --rewind-to failed: rc={d.returncode} "
+              f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
+
         # 7. RV32 leg: --image --raw defaults to arch rv32 and reuses
         #    the ELF32 Emulator (raw.bin .text at 0x1000; sum_to(10)=55).
         d = run(args.decomp, "--image", "--raw", "0x1000",
@@ -163,8 +193,8 @@ def main() -> int:
               f"bad --arch accepted: rc={d.returncode} "
               f"err={d.stderr.decode()!r}")
 
-    print("emulate_image: aarch64/x64/rv64/rv32 emulate + stop-class "
-          "checks OK")
+    print("emulate_image: aarch64/x64/rv64(+retrace)/rv32 emulate + "
+          "stop-class checks OK")
     return 0
 
 

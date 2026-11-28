@@ -115,14 +115,15 @@ Result<void> replayTrace(Emulator& emu,
 // Arch-generic (64-bit engine) trace records — section id 5
 // ---------------------------------------------------------------------------
 //
-// Arm64Emu (AArch64) and X64Emu (x86-64) keep per-step DELTA undo
-// records — the pre-write value of each register the instruction
-// touched plus each store's pre-store bytes — rather than the RV32
-// Emulator's post-step full-state snapshots. The .retrace format
-// carries those deltas verbatim in a dedicated TLV section (id 5), so
-// every register id the engine traces round-trips exactly: AArch64
-// GPRs/sp/NZCV and the full 128-bit v0..v31 file; x86-64 GPRs, EFLAGS
-// pseudo-regs, xmm/ymm/zmm chunks, k-masks, and x87 slots. There is
+// Arm64Emu (AArch64), X64Emu (x86-64), and Rv64Emu (RV64) keep
+// per-step DELTA undo records — the pre-write value of each register
+// the instruction touched plus each store's pre-store bytes — rather
+// than the RV32 Emulator's post-step full-state snapshots. The
+// .retrace format carries those deltas verbatim in a dedicated TLV
+// section (id 5), so every register id the engine traces round-trips
+// exactly: AArch64 GPRs/sp/NZCV and the full 128-bit v0..v31 file;
+// x86-64 GPRs, EFLAGS pseudo-regs, xmm/ymm/zmm chunks, k-masks, and
+// x87 slots; RV64 x0..x31 plus the kRv64CsrTmp scratch slot. There is
 // NO base Sim snapshot for these files (meta.hasBaseState == false):
 // delta records hold absolute pre-instruction values, so the retained
 // ring is self-sufficient for rewind() — the same argument the
@@ -191,17 +192,21 @@ Result<ArchTraceData> loadArchTrace(const std::string& path);
 
 // Per-engine convenience wrappers — declared here, defined in
 // src/retrace64.cpp (lib dc_gdbemu) because lib dc cannot link
-// dc_arm_emu/dc_x64_emu (they reach back into dc — a static-lib
-// cycle, see gdbrsp.hpp). saveTrace fills meta from the live trace
-// ring (archId, capacity, recordCount, traceMode = Full-equivalent,
-// baseSteps/entryPc = traceStart markers); replayTrace converts the
-// records back and installs them via Arm64Emu/X64Emu::importTrace.
-// replayTrace rejects files whose meta.archId names a different arch.
+// dc_arm_emu/dc_x64_emu/dc_rv64_emu (they reach back into dc — a
+// static-lib cycle, see gdbrsp.hpp). saveTrace fills meta from the
+// live trace ring (archId, capacity, recordCount, traceMode =
+// Full-equivalent, baseSteps/entryPc = traceStart markers);
+// replayTrace converts the records back and installs them via
+// Arm64Emu/X64Emu/Rv64Emu::importTrace. replayTrace rejects files
+// whose meta.archId names a different arch.
 class Arm64Emu;
 class X64Emu;
+class Rv64Emu;
 Result<void> saveTrace(const std::string& path, const Arm64Emu& emu);
 Result<void> saveTrace(const std::string& path, const X64Emu& emu);
+Result<void> saveTrace(const std::string& path, const Rv64Emu& emu);
 Result<void> replayTrace(Arm64Emu& emu, const ArchTraceData& trace);
 Result<void> replayTrace(X64Emu& emu, const ArchTraceData& trace);
+Result<void> replayTrace(Rv64Emu& emu, const ArchTraceData& trace);
 
 }  // namespace dc

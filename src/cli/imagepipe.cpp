@@ -17,11 +17,10 @@
 //     files remain rejected — they are fingerprint-bound to the ELF
 //     pipeline.
 //   * --trace/--replay/--rewind (.retrace files) work with --emulate on
-//     AArch64 and x86-64 images: the engines' delta undo traces
+//     AArch64, x86-64 and RV64 images: the engines' delta undo traces
 //     serialize through the arch-generic section-5 payload
-//     (src/retrace64.cpp). RV32/RV64 --image inputs reject them — the
-//     ELF32 retrace path is ElfFile-bound and Rv64Emu has no retrace
-//     glue. --search and the call-graph queries
+//     (src/retrace64.cpp). RV32 --image inputs reject them — the ELF32
+//     retrace path is ElfFile-bound. --search and the call-graph queries
 //     (--list-callees/--list-callers/--path/--dot/--transitive —
 //     buildCallGraph/describeDataRef/runSearch take ElfFile&),
 //     --xrefs/--refs, --db-decompile (db renames apply through
@@ -84,8 +83,8 @@ int rejectUnsupportedImageFlags(const CliOptions& opt) {
     // other arches get a clean error in runImageEmulate).
     // --trace/--replay/--rewind are NOT rejected here either: they are
     // --emulate modifiers handled per-arch in runImageEmulate
-    // (AArch64/x86-64 supported via the section-5 retrace payload;
-    // RV32/RV64 --image branches reject them). runCliParsed already
+    // (AArch64/x86-64/RV64 supported via the section-5 retrace payload;
+    // the RV32 --image branch rejects them). runCliParsed already
     // enforces --emulate presence and flag mutual exclusion.
     if (opt.searchPattern)
         return bad("--search", "runSearch consumes ElfFile");
@@ -430,7 +429,7 @@ struct ImageEmuStop {
 
 template <typename Emu>
 ImageEmuStop imageEmuStopFromRun(const typename Emu::Result& res,
-                                 const Emu& emu) {
+                                 const Emu& emu, uint32_t retId) {
     ImageEmuStop s;
     s.ok = res.ok;
     s.faulted = res.faulted;
@@ -438,12 +437,12 @@ ImageEmuStop imageEmuStopFromRun(const typename Emu::Result& res,
     s.sys = res.syscall;
     s.pc = res.pc;
     s.steps = res.steps;
-    s.ret = emu.reg(1);
+    s.ret = emu.reg(retId);
     return s;
 }
 
 template <typename Emu>
-ImageEmuStop imageEmuStepAll(Emu& emu) {
+ImageEmuStop imageEmuStepAll(Emu& emu, uint32_t retId) {
     for (;;) {
         const int rc = emu.step();
         if (rc == 0) continue;
@@ -454,17 +453,19 @@ ImageEmuStop imageEmuStepAll(Emu& emu) {
         s.faulted = !(s.ok || s.sys || s.unsupported);
         s.pc = emu.pc();
         s.steps = emu.steps();
-        s.ret = emu.reg(1);
+        s.ret = emu.reg(retId);
         return s;
     }
 }
 
 // Runs the --trace/--replay modifiers for one 64-bit engine. Returns
 // -1 when neither flag is set (caller falls through to the plain
-// emu.run() path); otherwise the process exit code.
+// emu.run() path); otherwise the process exit code. `retId` is the IR
+// register id of the architectural return register (x0/rax = id 1 on
+// AArch64/x86-64; a0 = id 10 on RV64).
 template <typename Emu>
 int runImageEmulateTrace(const CliOptions& opt, Emu& emu, Addr entry,
-                         const char* retReg) {
+                         const char* retReg, uint32_t retId) {
     if (opt.tracePath.empty() && opt.replayPath.empty()) return -1;
 
     if (!opt.tracePath.empty()) {
@@ -472,7 +473,7 @@ int runImageEmulateTrace(const CliOptions& opt, Emu& emu, Addr entry,
         // + manual step loop (run() would clear the trace), then save.
         emu.reset(entry, opt.emuArgs);
         emu.startTrace(4096);
-        const ImageEmuStop stop = imageEmuStepAll(emu);
+        const ImageEmuStop stop = imageEmuStepAll(emu, retId);
         const auto saved = dc::saveTrace(opt.tracePath, emu);
         if (!saved) {
             std::cerr << "error: --trace " << opt.tracePath << ": "
@@ -503,7 +504,7 @@ int runImageEmulateTrace(const CliOptions& opt, Emu& emu, Addr entry,
     }
     // Print the run result for context (its exit code is NOT used —
     // same as runPipeline: a faulted replay-prep run still replays).
-    const ImageEmuStop stop = imageEmuStopFromRun(res, emu);
+    const ImageEmuStop stop = imageEmuStopFromRun(res, emu, retId);
     (void)reportImageEmuResult(stop.ok, stop.faulted, stop.unsupported,
                                stop.sys, stop.pc, stop.steps,
                                emu.lastError(), stop.ret, retReg);
@@ -574,7 +575,7 @@ int runImageEmulate(const CliOptions& opt, const BinaryImage& img,
             std::cerr << "error: --emulate: failed to map image memory\n";
             return 1;
         }
-        if (int rc = runImageEmulateTrace(opt, emu, entry, "x0"); rc >= 0)
+        if (int rc = runImageEmulateTrace(opt, emu, entry, "x0", 1); rc >= 0)
             return rc;
         const auto res = emu.run(entry, opt.emuArgs);
         return reportImageEmuResult(res.ok, res.faulted, res.unsupported,
@@ -587,7 +588,7 @@ int runImageEmulate(const CliOptions& opt, const BinaryImage& img,
             std::cerr << "error: --emulate: failed to map image memory\n";
             return 1;
         }
-        if (int rc = runImageEmulateTrace(opt, emu, entry, "rax"); rc >= 0)
+        if (int rc = runImageEmulateTrace(opt, emu, entry, "rax", 1); rc >= 0)
             return rc;
         const auto res = emu.run(entry, opt.emuArgs);
         return reportImageEmuResult(res.ok, res.faulted, res.unsupported,
@@ -595,17 +596,14 @@ int runImageEmulate(const CliOptions& opt, const BinaryImage& img,
                                     emu.lastError(), res.rax, "rax");
     }
     if (img.arch() == ArchId::RV64) {
-        if (!opt.tracePath.empty() || !opt.replayPath.empty() ||
-            opt.rewindSet || opt.rewindToSet) {
-            std::cerr << "error: --trace/--replay/--rewind: the rv64 --image "
-                         "engine has no retrace support\n";
-            return 2;
-        }
         dc::Rv64Emu emu;
         if (!mapImageSegmentsForEmu(img, emu) || !mapEmuStackRegion(emu)) {
             std::cerr << "error: --emulate: failed to map image memory\n";
             return 1;
         }
+        // a0 = x10 (IR id 10) is the RV64 return register.
+        if (int rc = runImageEmulateTrace(opt, emu, entry, "a0", 10); rc >= 0)
+            return rc;
         const auto res = emu.run(entry, opt.emuArgs);
         return reportImageEmuResult(res.ok, res.faulted, res.unsupported,
                                     res.syscall, res.pc, res.steps,

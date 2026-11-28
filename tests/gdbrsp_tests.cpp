@@ -1522,17 +1522,67 @@ void testRv64Stub() {
     CHECK(xml.find("a0") != std::string::npos);
     CHECK(xml.find("org.gnu.gdb.riscv.cpu") != std::string::npos);
 
-    // No watchpoints, no reverse trace on this engine.
+    // Watchpoints are unsupported; bs IS supported (Rv64Emu delta
+    // trace) but with no history yet it reports the start of the
+    // replay log.
     CHECK(f.srv.dispatch("Z2000,4") == "");
-    CHECK(f.srv.dispatch("bs") == "");
+    CHECK(f.srv.dispatch("bs") == "T05replaylog:begin;thread:1;");
     const std::string sup = f.srv.dispatch("qSupported");
-    CHECK(sup.find("ReverseStep+") == std::string::npos);
+    CHECK(sup.find("ReverseStep+") != std::string::npos);
+    CHECK(sup.find("ReverseContinue+") != std::string::npos);
 
     // Step addi -> a0 = 42; continue through ret -> halt.
     CHECK(f.srv.dispatch("s") == "T05thread:1;");
     CHECK(f.srv.dispatch("pA") == "2a00000000000000");
     CHECK(f.srv.dispatch("c") == "W00");
     CHECK(f.srv.exited());
+}
+
+// bs/bc over the Rv64Emu delta trace (addi/ret fixture — same shape
+// as testArm64Reverse).
+void testRv64Reverse() {
+    Rv64Fixture f;
+    CHECK(f.ok);
+    const std::string sup = f.srv.dispatch("qSupported");
+    CHECK(sup.find("ReverseStep+") != std::string::npos);
+    CHECK(sup.find("ReverseContinue+") != std::string::npos);
+    CHECK(f.srv.reverseEnabled());
+    CHECK(f.emu.tracing());
+    CHECK(f.emu.traceCapacity() == 65536);
+    CHECK(f.srv.dispatch("c") == "W00");
+    CHECK(f.emu.pc() == dc::kRv64HaltPc);
+    CHECK(f.emu.steps() == 2);
+
+    // bs undoes ret -> pc at the ret insn (0x1004), a0 keeps 42.
+    CHECK(f.srv.dispatch("bs") == "T05thread:1;");
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Step);
+    CHECK(f.emu.pc() == 0x1004);
+    CHECK(f.emu.reg(10) == 42);
+    // bs undoes addi -> entry state.
+    CHECK(f.srv.dispatch("bs") == "T05thread:1;");
+    CHECK(f.emu.pc() == 0x1000);
+    CHECK(f.emu.reg(10) == 0);
+    CHECK(f.emu.steps() == 0);
+    // One more bs runs off the beginning of the replay log.
+    CHECK(f.srv.dispatch("bs") == "T05replaylog:begin;thread:1;");
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::ReplayEnd);
+
+    // Forward re-records the trace; bc stops at a breakpoint.
+    CHECK(f.srv.dispatch("s") == "T05thread:1;");   // addi -> 0x1004
+    CHECK(f.srv.dispatch("s") == "T05thread:1;");   // ret  -> halt pc
+    CHECK(f.srv.dispatch("c") == "W00");
+    CHECK(f.srv.dispatch("Z01004,1") == "OK");      // bp at the ret insn
+    // bc: undo ret -> pc 0x1004 hits the bp in pre-ret state.
+    CHECK(f.srv.dispatch("bc") == "T05thread:1;");
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Breakpoint);
+    CHECK(f.emu.pc() == 0x1004);
+    CHECK(f.emu.reg(10) == 42);
+    CHECK(f.emu.steps() == 1);
+    // bc again runs off the log begin.
+    CHECK(f.srv.dispatch("bc") == "T05replaylog:begin;thread:1;");
+    CHECK(f.srv.lastStopReason() == dc::GdbStopReason::ReplayEnd);
+    CHECK(f.emu.pc() == 0x1000);
+    CHECK(f.emu.steps() == 0);
 }
 
 void testArm64Argv() {
@@ -1588,6 +1638,7 @@ int main() {
     run("x64Reverse", testX64Reverse);
     run("arm64Argv", testArm64Argv);
     run("rv64Stub", testRv64Stub);
+    run("rv64Reverse", testRv64Reverse);
     if (failures == 0) {
         std::printf("gdbrsp_tests: all checks passed\n");
         return 0;

@@ -9,6 +9,8 @@
 
 #include "dc/arm64_asm.hpp"
 #include "dc/arm64_interp.hpp"
+#include "dc/rv64_asm.hpp"
+#include "dc/riscv64_interp.hpp"
 #include "dc/x64_interp.hpp"
 
 #include <cstdint>
@@ -549,6 +551,11 @@ constexpr dc::Addr kX64Data = 0x10800;
 constexpr dc::Addr kX64Stack = 0x30000;
 constexpr size_t kX64StackSize = 0x1000;
 
+constexpr dc::Addr kRv64Code = 0x10000;
+constexpr dc::Addr kRv64Data = 0x10800;
+constexpr dc::Addr kRv64Stack = 0x30000;
+constexpr size_t kRv64StackSize = 0x1000;
+
 const char* kTracePath64 = "retrace_test64.retrace";
 
 dc::Arm64Emu makeA64(const std::vector<uint8_t>& code) {
@@ -564,6 +571,14 @@ dc::X64Emu makeX64(const std::vector<uint8_t>& code) {
     CHECK(emu.map(kX64Code, code.data(), code.size()));
     CHECK(emu.mapZero(kX64Data, 0x100));
     CHECK(emu.mapStack(kX64Stack, kX64StackSize));
+    return emu;
+}
+
+dc::Rv64Emu makeRv64(const std::vector<uint8_t>& code) {
+    dc::Rv64Emu emu;
+    CHECK(emu.map(kRv64Code, code.data(), code.size()));
+    CHECK(emu.mapZero(kRv64Data, 0x100));
+    CHECK(emu.mapStack(kRv64Stack, kRv64StackSize));
     return emu;
 }
 
@@ -916,6 +931,153 @@ void testArchReplayRewindX64() {
     CHECK(v == 0);
 }
 
+// 3-insn RV64 program: addi a0, zero, 42 ; sd a0, 0(a1) ; ret.
+// a1 is primed with kRv64Data via reset args (args[1] -> x11).
+std::vector<uint8_t> rv64Program() {
+    auto r = dc::assembleBlockRv64(
+        "addi a0, zero, 42; sd a0, 0(a1); ret", kRv64Code);
+    if (!r) {
+        std::fprintf(stderr, "FAIL rv64 assemble: %s\n", r.error.c_str());
+        ++failures;
+        return {};
+    }
+    return r.value;
+}
+
+void testArchRoundTripRv64() {
+    const int f0 = failures;
+    const auto code = rv64Program();
+    if (code.empty()) return;
+    dc::Rv64Emu emu = makeRv64(code);
+    // args[0] -> a0 (overwritten by addi), args[1] -> a1 = data addr.
+    emu.reset(kRv64Code, {0, kRv64Data});
+    emu.startTrace(16);
+    for (int i = 0; i < 3; ++i) CHECK(emu.step() == 0);
+    CHECK(emu.step() == 1);
+    CHECK(emu.steps() == 3);
+    CHECK(emu.traceSize() == 3);
+
+    auto sv = dc::saveTrace(kTracePath64, emu);
+    if (!sv) {
+        std::fprintf(stderr, "FAIL saveTrace(rv64): %s\n", sv.error.c_str());
+        ++failures;
+        return;
+    }
+    auto ld = dc::loadArchTrace(kTracePath64);
+    std::remove(kTracePath64);
+    if (!ld) {
+        std::fprintf(stderr, "FAIL loadArchTrace(rv64): %s\n",
+                     ld.error.c_str());
+        ++failures;
+        return;
+    }
+    const dc::ArchTraceData& d = *ld;
+    checkArchMeta(d, static_cast<uint32_t>(dc::ArchId::RV64), 3, 16,
+                  kRv64Code);
+
+    const dc::Addr pcs[3] = {kRv64Code, kRv64Code + 4, kRv64Code + 8};
+    for (size_t i = 0; i < 3; ++i) {
+        const auto& r = d.records[i];
+        CHECK(r.insnLen == 4);
+        CHECK(r.insn[0] != 0 || r.insn[1] != 0 || r.insn[2] != 0 ||
+              r.insn[3] != 0);
+        CHECK(r.pc == pcs[i]);
+        CHECK(r.step == i);
+        CHECK(r.stepsAfter == i + 1);
+    }
+    // addi a0 record carries an a0 (id 10) pre-value of 0 (args[0]).
+    bool sawA0 = false;
+    for (const auto& g : d.records[0].regs) {
+        if (g.id == 10) {
+            sawA0 = true;
+            CHECK(g.nbits == 64);
+            CHECK(g.old[0] == 0);
+        }
+    }
+    CHECK(sawA0);
+    // sd a0, 0(a1) record: one 8-byte write of 42 over zeroed data.
+    const auto& sd = d.records[1];
+    CHECK(sd.writes.size() == 1);
+    CHECK(sd.writes[0].addr == kRv64Data);
+    CHECK(sd.writes[0].size == 8);
+    CHECK(sd.writes[0].old[0] == 0);
+    CHECK(sd.writes[0].val[0] == 42);
+    CHECK(failures == f0);
+}
+
+// Fresh RV64 emu run to the program's end state, then the loaded
+// trace is imported (mirrors replayedA64/replayedX64).
+bool replayedRv64(const std::vector<uint8_t>& code, dc::ArchTraceData& td,
+                  dc::Rv64Emu& emu) {
+    const int f0 = failures;
+    emu = makeRv64(code);
+    const auto res = emu.run(kRv64Code, {0, kRv64Data});
+    CHECK(res.ok);
+    CHECK(res.steps == 3);
+    auto rp = dc::replayTrace(emu, td);
+    if (!rp) {
+        std::fprintf(stderr, "FAIL replayTrace(rv64): %s\n",
+                     rp.error.c_str());
+        ++failures;
+        return false;
+    }
+    CHECK(emu.tracing());
+    CHECK(emu.traceSize() == 3);
+    return failures == f0;
+}
+
+void testArchReplayRewindRv64() {
+    const auto code = rv64Program();
+    if (code.empty()) return;
+    dc::Rv64Emu emu = makeRv64(code);
+    emu.reset(kRv64Code, {0, kRv64Data});
+    emu.startTrace(16);
+    while (emu.step() == 0) {
+    }
+    auto sv = dc::saveTrace(kTracePath64, emu);
+    CHECK(sv);
+    auto ld = dc::loadArchTrace(kTracePath64);
+    std::remove(kTracePath64);
+    CHECK(ld);
+    if (!ld) return;
+
+    dc::Rv64Emu r;
+    CHECK(replayedRv64(code, *ld, r));
+    uint64_t v = 0;
+
+    // Undo ret -> pc at the ret insn (kRv64Code+8), steps 2.
+    CHECK(r.rewind(1));
+    CHECK(r.pc() == kRv64Code + 8);
+    CHECK(r.steps() == 2);
+    // Undo sd -> memory restored to zero bytes, a0 keeps 42.
+    CHECK(r.rewind(1));
+    CHECK(r.pc() == kRv64Code + 4);
+    CHECK(r.steps() == 1);
+    CHECK(r.read(kRv64Data, 8, v));
+    CHECK(v == 0);
+    CHECK(r.reg(10) == 42);
+    CHECK(r.traceSize() == 1);
+
+    // rewindTo on the loaded history lands in pre-instruction state.
+    CHECK(replayedRv64(code, *ld, r));
+    CHECK(r.rewindTo(kRv64Code + 4));
+    CHECK(r.pc() == kRv64Code + 4);
+    CHECK(r.steps() == 1);
+    CHECK(r.read(kRv64Data, 8, v));
+    CHECK(v == 0);
+    CHECK(r.reg(10) == 42);
+    // rewind-to-base reaches the traceStart markers (baseSteps/basePc)
+    // on a freshly imported ring.
+    CHECK(replayedRv64(code, *ld, r));
+    CHECK(r.rewind(3));
+    CHECK(r.pc() == kRv64Code);
+    CHECK(r.steps() == 0);
+    CHECK(r.read(kRv64Data, 8, v));
+    CHECK(v == 0);
+    CHECK(r.reg(10) == 0);      // a0 restored to args[0]
+    CHECK(r.reg(11) == kRv64Data);  // a1 (untouched by the program)
+}
+
 }  // namespace
 
 int main() {
@@ -928,6 +1090,8 @@ int main() {
     testArchReplayRewindA64();
     testArchRoundTripX64();
     testArchReplayRewindX64();
+    testArchRoundTripRv64();
+    testArchReplayRewindRv64();
     if (failures == 0) {
         std::printf("retrace_tests: all checks passed\n");
         return 0;

@@ -43,8 +43,10 @@
 
 #include "dc/ir.hpp"   // Addr, Expr/Stmt/ExprPtr (IR v2 surface)
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -69,6 +71,55 @@ enum class Rv64FaultKind : uint8_t {
     Decode,      // encoding rejected by rv64Backend().decode
     Data,        // data-memory access fault (load/store/AMO/fetch-adjacent)
     Unsupported, // IR/expression node the engine does not implement
+};
+
+// ---- Trace record types (see Rv64Emu::startTrace below) ----
+// Same delta-undo shape as Arm64MemWriteRecord/Arm64TraceRecord
+// (include/dc/arm64_interp.hpp): pre-write register and memory values
+// only, so rewind() is O(touched state) per undone instruction.
+
+// One memory store committed by a traced instruction: `old` holds the
+// pre-store bytes, little-endian, in the low `size` bytes (size <= 8 —
+// write()'s granularity); `val` holds the stored bytes the same way
+// (masked to `size` bytes). `val` is export/display data — rewind()
+// only consumes `old`.
+struct Rv64MemWriteRecord {
+    Addr addr = 0;
+    uint32_t size = 0;
+    uint64_t old = 0;
+    uint64_t val = 0;
+};
+
+// Pre-instruction value of one register written during a traced step.
+// `id` is the IR register id: 0..31 for the regs_ file (x0 never
+// appears — its writes are dropped before noteRegOld) or kRv64CsrTmp
+// (0x1000) for the atomic/sc.w scratch slot.
+struct Rv64RegRecord {
+    uint32_t id = 0;
+    uint64_t old = 0;
+};
+
+// One traced instruction. `pc`/`steps` are the PRE-instruction values
+// (rewind restores exactly these); `nextPc` is the post-step pc kept
+// for inspection. `result` mirrors step()'s return code — faulted and
+// syscall steps are recorded too (their partial writes are undone on
+// rewind, matching Arm64Emu::recordStep).
+struct Rv64TraceRecord {
+    int result = 0;
+    uint64_t step = 0;        // steps_ before this instruction
+    uint64_t stepsAfter = 0;  // steps_ after this instruction
+    Addr pc = 0;              // pc of the executed instruction
+    Addr nextPc = 0;          // pc after the instruction
+    // Raw fetched instruction bytes (little-endian, insnLen 2 or 4 —
+    // RV64C compressed insns are 2 bytes; insnLen == 0 on a fetch
+    // fault). Export/display data only; rewind() ignores it. A
+    // self-modifying store to the insn's own pc can make these differ
+    // from the bytes actually executed (the fetch is re-read at step
+    // time — the common case is exact).
+    uint32_t insnLen = 0;
+    std::array<uint8_t, 16> insn{};
+    std::vector<Rv64MemWriteRecord> writes;
+    std::vector<Rv64RegRecord> regs;
 };
 
 class Rv64Emu {
@@ -150,6 +201,68 @@ public:
     //   -4  unsupported IR node or expression
     int step(uint64_t stepBudget = kRv64StepBudget);
 
+    // ---- Execution trace + rewind (bs/bc support) ----
+    //
+    // Same delta-undo design as Arm64Emu (see include/dc/
+    // arm64_interp.hpp): each Rv64TraceRecord holds the pre-step values
+    // of only the registers the instruction wrote (first write wins
+    // within a step) plus every memory store's pre-store bytes, and
+    // rewind() applies the undos newest-first — O(touched state) per
+    // undone instruction instead of O(full file).
+    //
+    // startTrace(capacity) begins recording one record per step();
+    // call it AFTER reset() (reset() and run() discard any active
+    // trace). capacity bounds the FIFO: when full the oldest records
+    // drop off. capacity 0 disables recording. rewind(nSteps) undoes
+    // the nSteps most recent traced instructions — memory stores are
+    // reverted to their recorded old bytes (reverse order) and every
+    // touched register returns to its pre-instruction value, leaving
+    // pc()/steps() at the undone instruction's start. Because every
+    // record carries absolute pre-instruction deltas, the whole
+    // retained ring is always undoable — rewinding past the oldest
+    // retained record (dropped history) is what fails. rewindTo(pc)
+    // rewinds to just before the most recent retained instruction
+    // executed at `pc` (or the trace base when `pc` is the startTrace
+    // pc and the ring is unwrapped); returns false when unreachable.
+    //
+    // Coverage/limits: the x0..x31 file and the kRv64CsrTmp scratch
+    // slot are traced; pc/steps are carried by the record itself.
+    // haltPc_/stackTop_/reservationAddr_ are host configuration, not
+    // per-step state — setHaltPc()/mapStack() changes mid-trace and the
+    // LR reservation are not undone (same caveat class as
+    // Arm64Emu::setPc register pokes). Host-side reg()/write() pokes
+    // while stopped are likewise not trace records.
+    // .retrace import/export lives in dc/retrace.hpp + the dc_gdbemu
+    // glue (src/retrace64.cpp) — it serializes this delta trace
+    // verbatim, so every traced register id (x0..x31, kRv64CsrTmp)
+    // round-trips exactly.
+    void startTrace(uint64_t capacity = 4096);
+    void clearTrace();
+    bool tracing() const { return traceOn_; }
+    uint64_t traceCapacity() const { return traceCap_; }
+    uint64_t traceSize() const { return trace_.size(); }
+    const std::deque<Rv64TraceRecord>& trace() const { return trace_; }
+    bool rewind(uint64_t nSteps);
+    bool stepBack() { return rewind(1); }
+    bool rewindTo(Addr pc);
+    // Trace-start markers captured by startTrace (steps_/pc at that
+    // moment). Used by .retrace export for the file's baseSteps/
+    // entryPc metadata; also restored by importTrace.
+    uint64_t traceStartSteps() const { return traceStartSteps_; }
+    Addr traceStartPc() const { return traceStartPc_; }
+    // Trace import (.retrace replay — see dc/retrace.hpp): installs a
+    // previously serialized delta trace so rewind()/stepBack()/
+    // rewindTo() operate on the loaded history. `capacity` bounds
+    // future recording exactly like startTrace (0 disables recording
+    // but keeps the ring queryable — rewind then fails, matching
+    // startTrace semantics); `baseSteps`/`basePc` restore the
+    // traceStart markers rewindTo()'s base check uses. The LIVE
+    // machine state is untouched — its memory/regs should already
+    // match the trace's end state (re-run the program) for rewind()'s
+    // write-undo to be correct.
+    void importTrace(std::deque<Rv64TraceRecord> records,
+                     uint64_t capacity, uint64_t baseSteps, Addr basePc);
+
 private:
     // Evaluates one Expr to a 64-bit value. Returns false and records
     // the failure kind in lastFault_ (Data for memory-read failures,
@@ -166,6 +279,21 @@ private:
     // Interval-intersection reservation invalidation (mirrors
     // src/interp.cpp: any store touching [res, res+4) clears it).
     void clearReservationOnWrite(uint64_t addr, uint64_t size);
+    // Inner step body (halt check/fetch/decode/execInsn); wrapped by
+    // step() which adds the trace hooks. Same return codes as step().
+    int stepExec(uint64_t stepBudget);
+    // Records the pre-write value of `id` once per traced step.
+    // Cheap early-out: two branches when tracing is off.
+    void noteRegOld(uint32_t id);
+    // Captures the post-step deltas into a record and enforces the
+    // ring capacity. Called from step() for every rc != 1.
+    void recordStep(int rc, Addr pcBefore, uint64_t stepsBefore);
+    // Reverts one record's writes (reverse order) and register deltas,
+    // then restores pc_/steps_ to the record's pre-instruction values.
+    void undoRecord(const Rv64TraceRecord& r);
+    // Writes `size` (<=8) bytes directly into the regions, bypassing
+    // trace hooks. Used only by undoRecord().
+    void restoreMem(Addr addr, uint32_t size, uint64_t old);
 
     std::vector<Region> regions_;
     Addr stackTop_ = 0;   // sp value primed by reset(); 0 = no stack
@@ -180,6 +308,25 @@ private:
     uint64_t steps_ = 0;
     Rv64FaultKind lastFault_ = Rv64FaultKind::None;
     std::string lastError_;
+    // ---- Trace internals (see the public API block above) ----
+    // step() sets inStep_ around stepExec() so write()/setReg() record
+    // undo data only for emulated accesses — host pokes stay silent.
+    bool inStep_ = false;
+    bool traceOn_ = false;
+    uint64_t traceCap_ = 0;
+    // steps_/pc at startTrace — the rewind-to-base validity check and
+    // the rewindTo() base target (the ring may have wrapped past them).
+    uint64_t traceStartSteps_ = 0;
+    Addr traceStartPc_ = 0;
+    std::deque<Rv64TraceRecord> trace_;
+    // Undo data staged by the in-flight instruction.
+    std::vector<Rv64MemWriteRecord> pendingWrites_;
+    std::vector<Rv64RegRecord> pendingRegs_;
+    // Fetched insn bytes staged by stepExec for the trace record
+    // (traceInsnLen_ == 0 means "not captured" — fetch fault or
+    // tracing off). Reset by step() on every traced step.
+    uint32_t traceInsnLen_ = 0;
+    std::array<uint8_t, 16> traceInsn_{};
 };
 
 }  // namespace dc

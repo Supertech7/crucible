@@ -205,14 +205,30 @@ bool Rv64Emu::write(Addr addr, uint32_t size, uint64_t val) {
         }
         if (!found) return false;
     }
+    // When a traced instruction is executing, capture the pre-store
+    // bytes for the trace's undo log. Gated on inStep_ so external
+    // write() calls (debugger pokes) stay silent.
+    const bool collectOld = inStep_ && traceOn_;
+    uint64_t oldVal = 0;
     for (uint32_t i = 0; i < size; ++i) {
         const Addr a = addr + i;
         for (auto& r : regions_) {
             if (a >= r.base && a < r.base + r.bytes.size()) {
+                if (collectOld)
+                    oldVal |= static_cast<uint64_t>(r.bytes[a - r.base])
+                              << (8 * i);
                 r.bytes[a - r.base] = static_cast<uint8_t>(val >> (8 * i));
                 break;
             }
         }
+    }
+    if (collectOld) {
+        // `val` masked to the stored byte count (bytes above `size`
+        // were never written). Export/display data for .retrace.
+        const uint64_t m =
+            size >= 8 ? ~uint64_t{0} : ((uint64_t{1} << (size * 8)) - 1);
+        pendingWrites_.push_back(
+            Rv64MemWriteRecord{addr, size, oldVal, val & m});
     }
     return true;
 }
@@ -229,6 +245,7 @@ uint64_t Rv64Emu::reg(uint32_t id) const {
 
 void Rv64Emu::setReg(uint32_t id, uint64_t v) {
     if (id == 0) return;   // x0 is architecturally hard-wired
+    noteRegOld(id);
     if (id < 32) { regs_[id] = v; return; }
     if (id == kRv64CsrTmp) { scratch_ = v; return; }
     // Unknown ids are silently dropped (evalExpr reports them as
@@ -249,6 +266,9 @@ void Rv64Emu::reset(Addr entry, const std::vector<uint64_t>& args) {
     if (stackTop_ != 0) regs_[2] = stackTop_;    // sp
     for (size_t i = 0; i < args.size() && i < 8; ++i)
         regs_[10 + i] = args[i];                 // a0..a7 (x10..x17)
+    // A reset starts a new execution: old trace records' step numbering
+    // and base state no longer apply.
+    clearTrace();
 }
 
 Rv64Emu::Result Rv64Emu::run(Addr entry,
@@ -611,6 +631,25 @@ int Rv64Emu::execInsn(const DecodedInsn& d) {
 // ---------------------------------------------------------------------------
 
 int Rv64Emu::step(uint64_t stepBudget) {
+    // Trace hook: stage per-step undo collection. inStep_ gates the
+    // write()/setReg() hooks so host pokes stay silent. rc == 1 is the
+    // pre-execution halt check (no state change) — not recorded.
+    const bool wantTrace = traceOn_;
+    const Addr pcBefore = pc_;
+    const uint64_t stepsBefore = steps_;
+    if (wantTrace) {
+        pendingWrites_.clear();
+        pendingRegs_.clear();
+        traceInsnLen_ = 0;   // stepExec re-stages the fetched bytes
+    }
+    inStep_ = true;
+    const int rc = stepExec(stepBudget);
+    inStep_ = false;
+    if (wantTrace && rc != 1) recordStep(rc, pcBefore, stepsBefore);
+    return rc;
+}
+
+int Rv64Emu::stepExec(uint64_t stepBudget) {
     lastFault_ = Rv64FaultKind::None;
     lastError_.clear();
     if (pc_ == haltPc_) return 1;
@@ -649,6 +688,13 @@ int Rv64Emu::step(uint64_t stepBudget) {
         buf[3] = static_cast<uint8_t>(w >> 24);
         avail = 4;
     }
+    // Stage the fetched insn bytes for the trace record (2 or 4
+    // bytes). Done before decode so even undecodable words are
+    // captured; a fetch fault above leaves traceInsnLen_ == 0.
+    if (traceOn_) {
+        traceInsnLen_ = static_cast<uint32_t>(avail);
+        for (size_t i = 0; i < avail; ++i) traceInsn_[i] = buf[i];
+    }
     auto dec = rv64Backend().decode(std::span<const uint8_t>(buf, avail),
                                     pc_);
     if (!dec.ok) {
@@ -674,6 +720,141 @@ int Rv64Emu::step(uint64_t stepBudget) {
         lastError_ = "rv64 emu: fault at pc " + std::to_string(pc_);
     }
     return rc == 0 ? 0 : rc;
+}
+
+// ---------------------------------------------------------------------------
+// Execution trace + rewind (see the public API block in the header)
+// ---------------------------------------------------------------------------
+
+void Rv64Emu::startTrace(uint64_t capacity) {
+    trace_.clear();
+    pendingWrites_.clear();
+    pendingRegs_.clear();
+    traceCap_ = capacity;
+    traceOn_ = capacity != 0;
+    traceStartSteps_ = steps_;
+    traceStartPc_ = pc_;
+}
+
+void Rv64Emu::clearTrace() {
+    traceOn_ = false;
+    trace_.clear();
+    pendingWrites_.clear();
+    pendingRegs_.clear();
+}
+
+// Records the pre-write value of register `id` once per traced step.
+// Cheap early-out: two branches when tracing is off.
+void Rv64Emu::noteRegOld(uint32_t id) {
+    if (!inStep_ || !traceOn_) return;
+    for (const auto& r : pendingRegs_)
+        if (r.id == id) return;   // first (oldest) value already staged
+    Rv64RegRecord rec;
+    rec.id = id;
+    rec.old = reg(id);            // x0 is never noted (setReg drops it)
+    pendingRegs_.push_back(rec);
+}
+
+void Rv64Emu::recordStep(int rc, Addr pcBefore, uint64_t stepsBefore) {
+    Rv64TraceRecord r;
+    r.result = rc;
+    r.step = stepsBefore;
+    r.stepsAfter = steps_;
+    r.pc = pcBefore;
+    r.nextPc = pc_;
+    r.insnLen = traceInsnLen_;
+    r.insn = traceInsn_;
+    r.writes = std::move(pendingWrites_);
+    r.regs = std::move(pendingRegs_);
+    pendingWrites_.clear();
+    pendingRegs_.clear();
+    trace_.push_back(std::move(r));
+    while (trace_.size() > traceCap_) trace_.pop_front();
+}
+
+void Rv64Emu::importTrace(std::deque<Rv64TraceRecord> records,
+                          uint64_t capacity, uint64_t baseSteps,
+                          Addr basePc) {
+    trace_ = std::move(records);
+    // Enforce the ring bound the same way recordStep does.
+    while (capacity != 0 && trace_.size() > capacity) trace_.pop_front();
+    traceCap_ = capacity;
+    traceOn_ = capacity != 0;
+    traceStartSteps_ = baseSteps;
+    traceStartPc_ = basePc;
+    pendingWrites_.clear();
+    pendingRegs_.clear();
+    traceInsnLen_ = 0;
+}
+
+void Rv64Emu::restoreMem(Addr addr, uint32_t size, uint64_t old) {
+    for (uint32_t i = 0; i < size; ++i) {
+        const Addr a = addr + i;
+        for (auto& r : regions_) {
+            if (a >= r.base && a < r.base + r.bytes.size()) {
+                r.bytes[a - r.base] = static_cast<uint8_t>(old >> (8 * i));
+                break;
+            }
+        }
+    }
+}
+
+// Reverts one record: stores oldest-write-first undo (reverse commit
+// order), then register deltas, then pc_/steps_ to pre-instruction
+// values. Each reg id appears at most once per record (noteRegOld
+// dedups), so intra-record reg order is irrelevant.
+void Rv64Emu::undoRecord(const Rv64TraceRecord& r) {
+    for (auto w = r.writes.rbegin(); w != r.writes.rend(); ++w)
+        restoreMem(w->addr, w->size, w->old);
+    for (const auto& g : r.regs) {
+        if (g.id < 32)
+            regs_[g.id] = g.old;
+        else if (g.id == kRv64CsrTmp)
+            scratch_ = g.old;
+        // Unknown ids (never produced by noteRegOld for x0 or other
+        // dropped writes) are ignored, matching setReg's drop rule.
+    }
+    pc_ = r.pc;
+    steps_ = r.step;
+}
+
+bool Rv64Emu::rewind(uint64_t nSteps) {
+    if (!traceOn_) return false;
+    if (nSteps == 0) return true;
+    const size_t sz = trace_.size();
+    if (nSteps > sz) return false;
+    // Every record carries absolute pre-instruction deltas (captured
+    // live at execution time), so the oldest retained record is always
+    // correctly undoable — unlike the RV32 post-state snapshots, no
+    // base snapshot is needed. Rewinding the whole ring lands at the
+    // pre-state of the oldest retained record; reaching FURTHER back
+    // (dropped history / the trace base after wraparound) is what
+    // nSteps > sz rejects.
+    const size_t keep = sz - static_cast<size_t>(nSteps);
+    // Undo the dropped tail, most recent record first; the oldest
+    // undone record's pre-values are the final restored state.
+    for (size_t i = sz; i-- > keep;) undoRecord(trace_[i]);
+    while (trace_.size() > keep) trace_.pop_back();
+    pendingWrites_.clear();
+    pendingRegs_.clear();
+    return true;
+}
+
+bool Rv64Emu::rewindTo(Addr pc) {
+    if (!traceOn_) return false;
+    const size_t sz = trace_.size();
+    if (sz == 0) return pc == traceStartPc_;   // already at base
+    // Most recent record executed at `pc`: undoing the sz - j newest
+    // records leaves the pre-state of record j — pc == `pc`.
+    for (size_t j = sz; j-- > 0;) {
+        if (trace_[j].pc == pc) return rewind(sz - j);
+    }
+    // No retained record ran at `pc`; the trace base is the deepest
+    // reachable point and only while the ring still reaches back to
+    // startTrace (unwrapped).
+    if (pc == traceStartPc_ && trace_.front().step == traceStartSteps_)
+        return rewind(sz);
+    return false;
 }
 
 }  // namespace dc

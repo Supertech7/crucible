@@ -1809,8 +1809,9 @@ bool GdbRspServer::reverseStepOnce() {
     // Watch-hit synthesis reads the undone record's stores — only the
     // RV32 adapter exposes its trace ring (and only it supports
     // watchpoints). The 64-bit engines keep their own delta traces
-    // behind rewind(); with no watchpoint specs there is nothing to
-    // synthesize, so the record access is skipped entirely.
+    // behind rewind() (Arm64Emu/X64Emu/Rv64Emu); with no watchpoint
+    // specs there is nothing to synthesize, so the record access is
+    // skipped entirely.
     TraceRecord undone;
     bool haveUndone = false;
     if (emu_.watchpointsSupported()) {

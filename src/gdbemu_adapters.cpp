@@ -290,6 +290,25 @@ uint8_t Rv64GdbEmu::faultSignal() const {
     }
 }
 
+// ---- Reverse execution (bs/bc over Rv64Emu's delta trace) ----
+// Same mapping as Arm64GdbEmu/X64GdbEmu: the engine trace is always
+// rewind-capable; TraceMode::PcOnly maps to capacity 0 (recording off)
+// since the engine has no coverage-only mode. traceMode() reports
+// WritesOnly whenever a rewind-capable trace is live so ensureTrace()
+// keeps it.
+
+void Rv64GdbEmu::startTrace(TraceMode mode, uint64_t capacity) {
+    emu_.startTrace(mode == TraceMode::PcOnly ? 0 : capacity);
+}
+bool Rv64GdbEmu::tracing() const { return emu_.tracing(); }
+TraceMode Rv64GdbEmu::traceMode() const {
+    return emu_.tracing() ? TraceMode::WritesOnly : TraceMode::PcOnly;
+}
+uint64_t Rv64GdbEmu::traceCapacity() const {
+    return emu_.traceCapacity();
+}
+bool Rv64GdbEmu::rewind(uint64_t nSteps) { return emu_.rewind(nSteps); }
+
 // ---------------------------------------------------------------------------
 // X64GdbEmu
 // ---------------------------------------------------------------------------

@@ -138,11 +138,11 @@
 //     step-over-breakpoint behavior). Uniform across all three archs.
 //   * Watchpoints (Z2/Z3/Z4) are RV32-only (the image emus have no
 //     memory-access hooks); reverse debugging (bs/bc,
-//     ReverseStep+/ReverseContinue+) works on the RV32, AArch64 and
-//     x86-64 engines — Arm64Emu/X64Emu keep a per-step delta undo
-//     trace (see arm64_interp.hpp/x64_interp.hpp). RV64 has neither
-//     watchpoints nor a trace ring yet. Reverse watch-hit synthesis
-//     stays RV32-only since the other targets have no watchpoints.
+//     ReverseStep+/ReverseContinue+) works on the RV32, AArch64,
+//     x86-64 and RV64 engines — Arm64Emu/X64Emu/Rv64Emu keep a
+//     per-step delta undo trace (see arm64_interp.hpp/x64_interp.hpp/
+//     riscv64_interp.hpp). Reverse watch-hit synthesis stays RV32-only
+//     since the other targets have no watchpoints.
 //   * stepOver (dc::Emulator::stepOver) is available via
 //     setStepOverMode() on the RV32 target for hosts that want
 //     call-step-over semantics; on the 64-bit targets stepOver()
@@ -369,9 +369,9 @@ public:
     virtual void clearWatchHits() {}
 
     // ---- reverse execution (bs/bc) ----
-    // All three adapters implement the trace ring: Rv32GdbEmu wraps
-    // Emulator's post-step snapshots, Arm64GdbEmu/X64GdbEmu wrap the
-    // engines' per-step delta undo traces (both rewind-capable —
+    // All four adapters implement the trace ring: Rv32GdbEmu wraps
+    // Emulator's post-step snapshots, Arm64GdbEmu/X64GdbEmu/Rv64GdbEmu
+    // wrap the engines' per-step delta undo traces (both rewind-capable —
     // there is no PcOnly mode on the 64-bit engines, so a PcOnly
     // startTrace request maps to capacity 0). The server declines to
     // advertise ReverseStep+/ReverseContinue+ only if an adapter
@@ -514,9 +514,9 @@ private:
 // RISC-V LP64 set — zero ra sp gp tp t0 t1 t2 fp s1 a0..a7 s2..s11
 // t3..t6 pc, all 64-bit (feature org.gnu.gdb.riscv.cpu; the engine
 // models no FPU/CSR state). Register indices match the architectural
-// x numbers, so idx i < 32 is xN and idx 32 is pc. Watchpoints and
-// reverse debugging are unsupported (the engine has no access hooks
-// or trace ring).
+// x numbers, so idx i < 32 is xN and idx 32 is pc. Watchpoints are
+// unsupported; reverse debugging (bs/bc) uses Rv64Emu's delta trace
+// (WritesOnly-equivalent — same mapping as Arm64GdbEmu/X64GdbEmu).
 class Rv64GdbEmu final : public GdbEmu {
 public:
     explicit Rv64GdbEmu(Rv64Emu& emu) : emu_(emu) {}
@@ -537,6 +537,12 @@ public:
     bool regionWritable(size_t i) const override;
     int step() override;
     uint8_t faultSignal() const override;
+    bool reverseSupported() const override { return true; }
+    void startTrace(TraceMode mode, uint64_t capacity) override;
+    bool tracing() const override;
+    TraceMode traceMode() const override;
+    uint64_t traceCapacity() const override;
+    bool rewind(uint64_t nSteps) override;
 private:
     Rv64Emu& emu_;
     int lastRc_ = 0;  // rc of the most recent step() (fault classify)
