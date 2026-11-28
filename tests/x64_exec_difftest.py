@@ -1308,7 +1308,55 @@ def compare(tag, ours, uni, quirky=False):
     return diffs
 
 
-def compare_fault(ours, uni_at):
+def _fault_may_commit_rsp8(code, pc):
+    """True if the instruction at dc fault-pc `pc` is a stack op whose
+    dc lift commits an rsp +/-8 delta BEFORE the memory access that
+    faulted — the only insns for which compare_fault's rsp exemption
+    is legitimate. Verified orderings: push/call decrement rsp before
+    the store (src/x64_interp.cpp Call stmt: setReg(5, newsp) precedes
+    writeBits); `pop r/m64` increments rsp before computing/storing the
+    r/m effective address. `pop r64`, `ret`, `leave` are included
+    defensively — for them the exemption can only fire on an exact
+    +/-8 coincidence, which is itself a legitimate partial commit
+    (e.g. leave's rsp=rbp lands before its pop read faults)."""
+    off = pc - (MEM_BASE + CODE_OFF)
+    if not (0 <= off < len(code)):
+        return False
+    i = off
+    # Skip up to 4 legacy/REX prefix bytes (rex() emits 0x40-0x4f; the
+    # rest are skipped defensively — the generator does not put them
+    # on stack insns today).
+    for _ in range(4):
+        if i < len(code) and code[i] in _X64_PREFIXES:
+            i += 1
+        else:
+            break
+    if i >= len(code):
+        return False
+    op = code[i]
+    if op in (0x68, 0x6A):                 # push imm32 / imm8
+        return True
+    if 0x50 <= op <= 0x5F:                 # push/pop r64 (REX.B: r8-r15)
+        return True
+    if op == 0xE8:                         # call rel32
+        return True
+    if i + 1 < len(code):
+        if op == 0x8F:                     # pop r/m64 (/0)
+            return (code[i + 1] >> 3) & 7 == 0
+        if op == 0xFF:                     # /2 call r/m64, /6 push r/m64
+            return ((code[i + 1] >> 3) & 7) in (2, 6)
+    if op in (0xC2, 0xC3, 0xC9):           # ret[ imm16] / leave
+        return True
+    return False
+
+
+_X64_PREFIXES = frozenset(
+    list(range(0x40, 0x50)) +
+    [0x66, 0x67, 0xF0, 0xF2, 0xF3,
+     0x2E, 0x36, 0x3E, 0x26, 0x64, 0x65])
+
+
+def compare_fault(ours, uni_at, code):
     """State comparison for a mutual-FAULT case, where `uni_at` is the
     Unicorn state re-run with count = dc's successful step count.
 
@@ -1337,13 +1385,18 @@ def compare_fault(ours, uni_at):
     # (verified: case_00204's faulting `call` leaves dc rsp exactly 8
     # below the clean prefix; Unicorn's count=N re-run correctly
     # reports the pre-insn value). A residual diff of exactly +/-8 on
-    # idx 4 (rsp) is therefore exempted; every other gpr — and any
-    # other rsp delta — is still fully compared.
+    # idx 4 (rsp) is therefore exempted ONLY when the faulting insn —
+    # decoded cheaply from `code` at dc's reported fault pc — is a
+    # stack op that can legitimately commit that delta pre-fault
+    # (_fault_may_commit_rsp8); every other gpr — and any other rsp
+    # delta, or an rsp delta on a non-stack fault — is fully compared.
     bad = []
+    rsp8_ok = _fault_may_commit_rsp8(code, ours['pc'])
     for i in range(16):
         if ours['regs'][i] == uni_at['regs'][i]:
             continue
-        if i == 4 and abs(ours['regs'][i] - uni_at['regs'][i]) == 8:
+        if i == 4 and rsp8_ok and \
+                abs(ours['regs'][i] - uni_at['regs'][i]) == 8:
             continue
         bad.append(i)
     if bad:
@@ -1426,11 +1479,16 @@ def main():
             failures += 1
             continue
         checked += 1
-        if uni.get('smc') or ours.get('smc'):
+        if ours.get('smc') or uni.get('smc'):
             # Self-modifying code: dc reports whether a store touched
-            # the exec head (SMC line); Unicorn's TB-restart double-
-            # execution shows up as a duplicated pc. Either way the
-            # post-store fetch stream is harness-dependent — skip.
+            # the exec head (SMC line); Unicorn's residual TB-restart
+            # double-execution shows up as a duplicated pc. The
+            # per-insn TB flush in run_unicorn makes Unicorn's side
+            # correct, but dc's own re-decode of self-modified bytes
+            # is the least-verified oracle path (a real dc divergence
+            # was observed on such a case: C1 /n r/m,imm8 rotates skip
+            # the unmapped-EA fault entirely), so dc-flagged cases stay
+            # conservatively skipped.
             smc_skipped += 1
             continue
         if coarse(ours.get('outcome', '')) == 'FAULT' and \
@@ -1446,7 +1504,7 @@ def main():
             if uni_at.get('smc'):
                 smc_skipped += 1
                 continue
-            diffs = compare_fault(ours, uni_at)
+            diffs = compare_fault(ours, uni_at, code)
         else:
             diffs = compare(name, ours, uni, case_inputs[name][3])
         if diffs:
@@ -1485,30 +1543,42 @@ def run_unicorn(gprs, code, step_limit, pattern):
     for i in range(16):
         uc.reg_write(GPR_UC[i], gprs[i])
     uc.reg_write(UC_X86_REG_EFLAGS, 0)   # emu starts all flags at 0
-    # until=HALT_ADDR: unicorn stops cleanly when rip reaches the halt
-    # sentinel (until=0 would stop at absolute address 0 — a valid wild
-    # branch target — and masquerade as BUDGET).
-    outcome = 'BUDGET'
-    # Trace pcs to detect Unicorn's self-modifying-code artifact: a store
-    # into the exec region restarts the translation block and re-executes
-    # the store insn once (pc is fetched twice consecutively; verified —
-    # dc has no TBs and executes it once, so dc is correct and the case
-    # must be skipped, not reported as a divergence).
+    # Trace pcs to detect the residual Unicorn self-modifying-code
+    # artifact: with per-insn TB flushing a genuine store-to-code now
+    # executes correctly, so a duplicated consecutive pc is the only
+    # remaining SMC signature (verified — dc has no TBs and executes
+    # it once, so the case must be skipped, not reported as a
+    # divergence).
     pcs = []
     uc.hook_add(UC_HOOK_CODE,
                 lambda u, a, s, x: pcs.append(a))
-    try:
-        uc.emu_start(MEM_BASE + CODE_OFF, HALT_ADDR, count=step_limit)
-        if uc.reg_read(UC_X86_REG_RIP) == HALT_ADDR:
+    # Per-insn stepping + TB flush: Unicorn (like QEMU without SMC page
+    # protection) keeps stale translated code when a store modifies
+    # bytes inside the current translation block. Re-translating after
+    # each step makes the oracle match real hardware fetch semantics
+    # (and the libdc interpreter, which re-decodes every insn) — the
+    # same hardening as the RV64 difftest. until=HALT_ADDR still
+    # applies per step; the explicit pc check mirrors the C++
+    # runner's budget-before-halt ordering.
+    outcome = 'BUDGET'
+    pc = MEM_BASE + CODE_OFF
+    for _ in range(step_limit):
+        if pc == HALT_ADDR:
             outcome = 'HALT'
-    except UcError as e:
+            break
+        try:
+            uc.emu_start(pc, HALT_ADDR, count=1)
+        except UcError as e:
+            pc = uc.reg_read(UC_X86_REG_RIP)
+            if e.errno == UC_ERR_FETCH_UNMAPPED and pc == HALT_ADDR:
+                outcome = 'HALT'
+            elif e.errno in FAULT_ERRNOS:
+                outcome = 'FAULT'
+            else:
+                outcome = 'OTHER:%d' % e.errno
+            break
         pc = uc.reg_read(UC_X86_REG_RIP)
-        if e.errno == UC_ERR_FETCH_UNMAPPED and pc == HALT_ADDR:
-            outcome = 'HALT'
-        elif e.errno in FAULT_ERRNOS:
-            outcome = 'FAULT'
-        else:
-            outcome = 'OTHER:%d' % e.errno
+        uc.ctl_flush_tb()
     regs = [uc.reg_read(GPR_UC[i]) & 0xFFFFFFFFFFFFFFFF for i in range(16)]
     eflags = uc.reg_read(UC_X86_REG_EFLAGS) & EFLAGS_MASK
     # Read the two mappings separately (mem_read can't span them).

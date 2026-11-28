@@ -701,7 +701,14 @@ def main():
 
 def run_unicorn_cached(regs, code, step_limit, pattern, seed):
     """run_unicorn with a precomputed memory pattern (same seed -> same
-    fill, so the pattern only needs generating once per seed)."""
+    fill, so the pattern only needs generating once per seed).
+
+    Executes ONE instruction per emu_start(count=1) and flushes the TB
+    cache after every step. Unicorn (like QEMU without SMC page
+    protection) keeps stale translated code when a store modifies bytes
+    inside the current translation block; re-translating after each
+    step makes the oracle match real hardware fetch semantics (and the
+    libdc interpreter, which re-decodes every insn)."""
     uc = Uc(UC_ARCH_RISCV, UC_MODE_RISCV32)
     # Executable head, then a READ|WRITE-only tail: control flow into the
     # tail faults on fetch (UC_ERR_FETCH_PROT), matching the C++ side's
@@ -720,16 +727,21 @@ def run_unicorn_cached(regs, code, step_limit, pattern, seed):
     for i in range(1, 32):
         uc.reg_write(UC_RISCV_REG_X0 + i, regs[i])
     outcome = 'BUDGET'
-    try:
-        uc.emu_start(MEM_BASE + CODE_OFF, 0, count=step_limit)
-    except UcError as e:
+    pc = MEM_BASE + CODE_OFF
+    for _ in range(step_limit):
+        try:
+            uc.emu_start(pc, 0, count=1)
+        except UcError as e:
+            pc = uc.reg_read(UC_RISCV_REG_PC)
+            if e.errno == UC_ERR_FETCH_UNMAPPED and pc == HALT_ADDR:
+                outcome = 'HALT'
+            elif e.errno in FAULT_ERRNOS:
+                outcome = 'FAULT'
+            else:
+                outcome = 'OTHER:%d' % e.errno
+            break
         pc = uc.reg_read(UC_RISCV_REG_PC)
-        if e.errno == UC_ERR_FETCH_UNMAPPED and pc == HALT_ADDR:
-            outcome = 'HALT'
-        elif e.errno in FAULT_ERRNOS:
-            outcome = 'FAULT'
-        else:
-            outcome = 'OTHER:%d' % e.errno
+        uc.ctl_flush_tb()
     uregs = [uc.reg_read(UC_RISCV_REG_X0 + i) & 0xFFFFFFFF for i in range(32)]
     uregs[0] = 0
     # Read the two mappings separately (mem_read can't span them).

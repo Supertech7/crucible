@@ -971,17 +971,18 @@ def main():
 
     failures = 0
     checked = 0
+    smc_seen = 0
     for name, uni in sorted(uni_results.items()):
         ours = dc_results.get(name)
         if ours is None:
             print('MISSING libdc result for %s' % name)
             failures += 1
             continue
-        if uni.get('smc'):
-            # Store hit the exec window: Unicorn's cached translations
-            # are stale, so its post-store execution is unreliable.
-            # Skip rather than compare against the wrong oracle.
-            continue
+        # Self-modifying code is NOT skipped: the per-insn flush below
+        # makes Unicorn re-fetch modified bytes exactly like libdc, so
+        # smc cases are fully comparable. The flag is kept for the
+        # summary line only.
+        smc_seen += uni.get('smc', False)
         checked += 1
         diffs = compare(name, ours, uni)
         if diffs:
@@ -991,8 +992,8 @@ def main():
                 for d in diffs:
                     print('  ' + d)
     print('arm64_exec_difftest: %d cases, %d insns generated, '
-          '%d checked, %d divergences'
-          % (args.cases, total_insns, checked, failures))
+          '%d checked, %d divergences, %d smc-ran'
+          % (args.cases, total_insns, checked, failures, smc_seen))
     print('unicorn outcome histogram: %s' %
           ', '.join('%s=%d' % kv for kv in sorted(hist.items())))
     print('case files: %s' % workdir)
@@ -1016,13 +1017,13 @@ def run_unicorn(xregs, sp, code, step_limit, pattern):
         b'\xff' * (EXEC_SIZE - CODE_OFF - len(code))
     uc.mem_write(MEM_BASE, bytes(img[:EXEC_SIZE]))
     uc.mem_write(MEM_BASE + EXEC_SIZE, bytes(img[EXEC_SIZE:]))
-    # Self-modifying-code taint: Unicorn translates basic blocks once and
-    # does NOT invalidate them on data writes — and ctl_remove_cache
-    # cannot help when the store and the overwritten fetch are in the
-    # SAME tb (the tb runs to completion on stale translations). A store
-    # into the exec window therefore makes Unicorn's post-store execution
-    # unreliable vs libdc's fresh per-insn fetch. Flag the case so it is
-    # skipped rather than reported as a bogus divergence.
+    # Self-modifying-code taint: recorded for the summary only. The run
+    # loop below executes ONE instruction per emu_start(count=1) and
+    # flushes the TB cache after every step, so a store into the exec
+    # window is re-fetched on the next step — matching real hardware
+    # and libdc's fresh per-insn decode (a bulk emu_start would keep
+    # stale translations; ctl_remove_cache cannot help when the store
+    # and the overwritten fetch share a tb).
     smc = {'hit': False}
 
     def _wr_hook(uc_, access, address, size, value, user):
@@ -1035,23 +1036,28 @@ def run_unicorn(xregs, sp, code, step_limit, pattern):
     uc.reg_write(UC_ARM64_REG_X30, HALT_ADDR)
     uc.reg_write(UC_ARM64_REG_SP, sp)
     uc.reg_write(UC_ARM64_REG_NZCV, 0)   # emu starts all flags at 0
-    # until=HALT_ADDR: unicorn stops cleanly when pc reaches the halt
-    # sentinel (until=0 would stop at absolute address 0 — a valid wild
-    # branch target — and masquerade as BUDGET).
+    # Per-insn stepping + TB flush (see the smc note above). until=
+    # HALT_ADDR still applies per step; the explicit pc check mirrors
+    # the C++ runner's budget-before-halt ordering.
     outcome = 'BUDGET'
-    try:
-        uc.emu_start(MEM_BASE + CODE_OFF, HALT_ADDR, count=step_limit)
-        pc_now = uc.reg_read(UC_ARM64_REG_PC)
-        if pc_now == HALT_ADDR:
+    pc = MEM_BASE + CODE_OFF
+    for _ in range(step_limit):
+        if pc == HALT_ADDR:
             outcome = 'HALT'
-    except UcError as e:
+            break
+        try:
+            uc.emu_start(pc, HALT_ADDR, count=1)
+        except UcError as e:
+            pc = uc.reg_read(UC_ARM64_REG_PC)
+            if e.errno == UC_ERR_FETCH_UNMAPPED and pc == HALT_ADDR:
+                outcome = 'HALT'
+            elif e.errno in FAULT_ERRNOS:
+                outcome = 'FAULT'
+            else:
+                outcome = 'OTHER:%d' % e.errno
+            break
         pc = uc.reg_read(UC_ARM64_REG_PC)
-        if e.errno == UC_ERR_FETCH_UNMAPPED and pc == HALT_ADDR:
-            outcome = 'HALT'
-        elif e.errno in FAULT_ERRNOS:
-            outcome = 'FAULT'
-        else:
-            outcome = 'OTHER:%d' % e.errno
+        uc.ctl_flush_tb()
     x = [uc.reg_read(xreg(i)) & MASK64 for i in range(30)]
     x.append(uc.reg_read(UC_ARM64_REG_X30) & MASK64)
     nzcv = uc.reg_read(UC_ARM64_REG_NZCV)
