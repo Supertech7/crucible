@@ -367,6 +367,154 @@ def main():
         if not isinstance(rp, str) or "rewind:" not in rp:
             fail("emulate(replay+rewind) result unexpected: %r" % (rp,))
 
+    # --- emu* live emulation sessions --------------------------------
+    # One session per elf; engines: RV32 Emulator (this fixture),
+    # Arm64Emu/X64Emu when the sibling image fixtures are present.
+
+    # Session methods before emuOpen -> clean error frames.
+    r = rpc(50, "emuStep", {"elf": elf})
+    if "error" not in r or "emuOpen" not in r["error"].get("message", ""):
+        fail("emuStep without session did not error: %r" % (r,))
+    r = rpc(51, "emuOpen", {"elf": elf, "func": "no_such_fn_xyz"})
+    if "error" not in r:
+        fail("emuOpen bogus func did not error: %r" % (r,))
+
+    # RV32: open on `add` (session renames don't affect the file's
+    # symtab), args a0=2 a1=3.
+    op = ok(52, "emuOpen", {"elf": elf, "func": "add",
+                            "args": ["2", "3"]})
+    if not isinstance(op, dict) or op.get("arch") != "rv32":
+        fail("emuOpen(arch) unexpected: %r" % (op,))
+    for k in ("entry", "pc", "session"):
+        if k not in op:
+            fail("emuOpen missing %r: %r" % (k, op))
+    if not isinstance(op.get("regions"), list) or not op["regions"]:
+        fail("emuOpen regions empty: %r" % (op,))
+    entry_addr = int(op["entry"], 16)
+
+    # emuStep: one instruction, still running.
+    st = ok(53, "emuStep", {"elf": elf})
+    if st.get("stop") != "running" or st.get("rc") != 0 \
+            or st.get("steps") != 1:
+        fail("emuStep(1) unexpected: %r" % (st,))
+    # add is 2 instructions (add + ret); the halt sentinel is detected
+    # on the step AFTER the ret executes, so steps==2 still reports
+    # "running" here and emuRun below observes the halt.
+    st = ok(54, "emuStep", {"elf": elf, "n": 1})
+    if st.get("steps") != 2 or st.get("rc") != 0:
+        fail("emuStep(1)#2 unexpected: %r" % (st,))
+
+    # emuRun to halt: add returns 5 in a0.
+    rn = ok(55, "emuRun", {"elf": elf})
+    if rn.get("halted") is not True or rn.get("stop") != "halt" \
+            or rn.get("ret") != "0x00000005":
+        fail("emuRun(add 2 3) unexpected: %r" % (rn,))
+
+    # emuRegs: ABI names + pc; a0 holds the return value.
+    rg = ok(56, "emuRegs", {"elf": elf})
+    if rg.get("arch") != "rv32" or "a0" not in rg.get("regs", {}) \
+            or "pc" not in rg["regs"] or "ra" not in rg["regs"]:
+        fail("emuRegs shape unexpected: %r" % (rg,))
+    if rg["regs"]["a0"] != "0x00000005":
+        fail("emuRegs a0 wrong: %r" % (rg["regs"].get("a0"),))
+
+    # emuMemRead at the entry: nonzero instruction bytes, exact length.
+    mr = ok(57, "emuMemRead", {"elf": elf, "addr": op["entry"], "len": 4})
+    if mr.get("len") != 4 or len(mr.get("data", "")) != 8:
+        fail("emuMemRead shape unexpected: %r" % (mr,))
+    # emuMemWrite into the stack (writable), read back LE.
+    sp = int(rg["regs"]["sp"], 16)
+    mw = ok(58, "emuMemWrite",
+            {"elf": elf, "addr": "0x%08x" % (sp - 16),
+             "value": "0xdeadbeef", "size": 4})
+    if mw.get("ok") is not True or mw.get("written") != 4:
+        fail("emuMemWrite unexpected: %r" % (mw,))
+    mr2 = ok(59, "emuMemRead",
+             {"elf": elf, "addr": "0x%08x" % (sp - 16), "len": 4})
+    if mr2.get("data") != "efbeadde":
+        fail("emuMemWrite/readback wrong: %r" % (mr2,))
+    # hex `data` form of emuMemWrite.
+    mw2 = ok(60, "emuMemWrite",
+             {"elf": elf, "addr": "0x%08x" % (sp - 16),
+              "data": "01020304"})
+    if mw2.get("ok") is not True:
+        fail("emuMemWrite(data) unexpected: %r" % (mw2,))
+    mr3 = ok(61, "emuMemRead",
+             {"elf": elf, "addr": "0x%08x" % (sp - 16), "len": 4})
+    if mr3.get("data") != "01020304":
+        fail("emuMemWrite(data) readback wrong: %r" % (mr3,))
+
+    # Error frames: unmapped read, bad hex, session ops after close.
+    r = rpc(62, "emuMemRead", {"elf": elf, "addr": "0xdeadbeef", "len": 4})
+    if "error" not in r:
+        fail("emuMemRead unmapped did not error: %r" % (r,))
+    r = rpc(63, "emuMemWrite",
+            {"elf": elf, "addr": "0x%08x" % (sp - 16), "data": "xyz"})
+    if "error" not in r:
+        fail("emuMemWrite bad hex did not error: %r" % (r,))
+
+    # emuReset re-primes at the open entry with fresh args; a0 back to 2.
+    rs = ok(64, "emuReset", {"elf": elf})
+    if rs.get("entry") != op["entry"] or rs.get("pc") != op["entry"]:
+        fail("emuReset unexpected: %r" % (rs,))
+    rg2 = ok(65, "emuRegs", {"elf": elf})
+    if rg2["regs"].get("a0") != "0x00000002" \
+            or rg2["regs"].get("a1") != "0x00000003":
+        fail("emuReset did not restore args: %r" % (rg2["regs"],))
+    # emuRun again still returns 5 (memory writes didn't disturb code).
+    rn2 = ok(66, "emuRun", {"elf": elf, "maxSteps": 1000})
+    if rn2.get("ret") != "0x00000005":
+        fail("emuRun after reset unexpected: %r" % (rn2,))
+
+    cl = ok(67, "emuClose", {"elf": elf})
+    if cl.get("closed") is not True:
+        fail("emuClose unexpected: %r" % (cl,))
+    r = rpc(68, "emuStep", {"elf": elf})
+    if "error" not in r or "emuOpen" not in r["error"].get("message", ""):
+        fail("emuStep after emuClose did not error: %r" % (r,))
+
+    # --- 64-bit engines (sibling image fixtures, when present) --------
+    fixture_dir = os.path.dirname(os.path.abspath(args.elf))
+    a64_elf = os.path.join(fixture_dir, "aarch64.elf64")
+    x64_elf = os.path.join(fixture_dir, "x86_64.elf64")
+    if os.path.exists(a64_elf):
+        # aarch64 `add`: x0 = x0 + x1 -> 40 + 2 = 42, ret -> halt.
+        op = ok(70, "emuOpen",
+                {"elf": a64_elf, "func": "add", "args": ["40", "2"]})
+        if op.get("arch") != "aarch64":
+            fail("emuOpen aarch64 arch wrong: %r" % (op,))
+        rn = ok(71, "emuRun", {"elf": a64_elf})
+        if rn.get("halted") is not True \
+                or rn.get("ret") != "0x000000000000002a":
+            fail("emuRun aarch64 add unexpected: %r" % (rn,))
+        rg = ok(72, "emuRegs", {"elf": a64_elf})
+        regs = rg.get("regs", {})
+        for want in ("x0", "x30", "sp", "pc", "pstate"):
+            if want not in regs:
+                fail("emuRegs aarch64 missing %s: %r" % (want, rg))
+        if regs.get("x0") != "0x000000000000002a":
+            fail("emuRegs aarch64 x0 wrong: %r" % (regs.get("x0"),))
+        ok(73, "emuClose", {"elf": a64_elf})
+    if os.path.exists(x64_elf):
+        # x86-64 `add`: rax = rdi + rsi -> 0x1111 + 0x2222 = 0x3333.
+        op = ok(74, "emuOpen",
+                {"elf": x64_elf, "func": "add",
+                 "args": ["0x1111", "0x2222"]})
+        if op.get("arch") != "x86-64":
+            fail("emuOpen x64 arch wrong: %r" % (op,))
+        rn = ok(75, "emuRun", {"elf": x64_elf})
+        if rn.get("halted") is not True \
+                or rn.get("ret") != "0x0000000000003333":
+            fail("emuRun x64 add unexpected: %r" % (rn,))
+        rg = ok(76, "emuRegs", {"elf": x64_elf})
+        regs = rg.get("regs", {})
+        for want in ("rax", "rip", "eflags", "rsp", "rdi", "rsi"):
+            if want not in regs:
+                fail("emuRegs x64 missing %s: %r" % (want, rg))
+        if regs.get("rax") != "0x0000000000003333":
+            fail("emuRegs x64 rax wrong: %r" % (regs.get("rax"),))
+        ok(77, "emuClose", {"elf": x64_elf})
+
     proc.stdin.close()
     proc.wait(timeout=30)
     err = proc.stderr.read()

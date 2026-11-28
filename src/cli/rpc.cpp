@@ -40,6 +40,20 @@
 //               (trace/replay are .retrace paths; rewind/rewindTo are
 //               post-replay inspections — same flags as the CLI)
 //
+// Live emulation sessions (all arches --image --emulate supports —
+// rv32 ELF/raw, aarch64, x86-64 — behind the GdbEmu adapter interface):
+//   emuOpen    {elf, func?|addr?|entry?, args?, rawBase?, arch?}
+//   emuStep    {elf, n?}          step n insns (default 1)
+//   emuRun     {elf, maxSteps?}   run to halt/fault/syscall/unsupported
+//   emuRegs    {elf}              architectural register dump
+//   emuMemRead {elf, addr, len?}  -> {addr, len, data: hex}
+//   emuMemWrite{elf, addr, data|value+size}
+//   emuReset   {elf, entry?, args?}
+//   emuClose   {elf}
+// Results carry {stop, rc, pc, steps[, ret, error]}; stop codes match
+// the engines' step() convention (1 halt, -1 fault, -2 budget,
+// -3 syscall/exception, -4 unsupported).
+//
 // Transport rules: stdout carries ONLY protocol frames — every pipeline
 // diagnostic (the language hint, progress, warnings) is captured per call
 // and forwarded to stderr, where the extension logs it as "daemon stderr".
@@ -63,9 +77,13 @@
 
 #include "cli_internal.hpp"
 
-#include "dc/collab.hpp"  // Operation (op-log recording)
-#include "dc/db.hpp"      // ReprojDb (rename/setType persistence)
-#include "dc/rpcproto.hpp"  // Json/JsonParser/jsonDump + frame builder
+#include "dc/arm64_interp.hpp"  // Arm64Emu (--image --emulate engine)
+#include "dc/collab.hpp"        // Operation (op-log recording)
+#include "dc/db.hpp"            // ReprojDb (rename/setType persistence)
+#include "dc/gdbrsp.hpp"        // GdbEmu adapters (uniform emu session API)
+#include "dc/image.hpp"         // BinaryImage (arch detect + segments)
+#include "dc/rpcproto.hpp"      // Json/JsonParser/jsonDump + frame builder
+#include "dc/x64_interp.hpp"    // X64Emu (--image --emulate engine)
 
 #include <charconv>
 #include <cmath>
@@ -74,6 +92,7 @@
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
+#include <type_traits>
 
 namespace dc {
 namespace clidetail {
@@ -86,11 +105,67 @@ namespace {
 // only the method implementations (ElfSession + RpcServer::call).
 
 // ---------------------------------------------------------------------------
+// emu* sessions: live emulation control over RPC
+// ---------------------------------------------------------------------------
+//
+// One emu session per elf (ElfSession::emu; emuOpen replaces any live
+// session). The session wraps the same engines --image --emulate
+// dispatches to — dc::Emulator (RV32IMC), dc::Arm64Emu, dc::X64Emu —
+// behind the uniform dc::GdbEmu adapter interface (include/dc/gdbrsp.hpp;
+// adapters in src/gdbrsp.cpp + src/gdbemu_adapters.cpp), so stepping,
+// memory access, reset, and the register dump are arch-agnostic and the
+// reg dump reuses each adapter's GDB-conventional regDesc() table.
+//
+//   emuOpen    {elf, func?|addr?|entry?, args?, rawBase?, arch?}
+//   emuStep    {elf, n?}             step up to n insns (default 1)
+//   emuRun     {elf, maxSteps?}      run until halt/fault/syscall/
+//                                    unsupported or the step cap
+//   emuRegs    {elf}                 architectural register dump
+//   emuMemRead {elf, addr, len?}     -> {addr, len, data: hex}
+//   emuMemWrite{elf, addr, data|value+size}
+//   emuReset   {elf, entry?, args?}  re-prime at entry (default: open entry)
+//   emuClose   {elf}
+//
+// Stop codes mirror the engines' step() convention, reported as `rc`
+// plus a `stop` string: 0 running, 1 halt (link/return sentinel),
+// -1 fault (fetch/decode/memory), -2 step budget, -3 syscall/exception/
+// system insn, -4 unsupported IR/intrinsic. `steps`/`pc` are cumulative
+// since the last reset. Per-arch limits (see the interp headers):
+// Arm64Emu models no SIMD above 64 bits and treats exclusive/CAS ops as
+// single-hart NOPs after their load/store stmts; X64Emu leaves
+// `ret imm16` imprecise, does not model segmentation, and reads
+// unmodeled state (x87 stack, mxcsr, segment regs) as 0; the RV32
+// Emulator refuses debugger writes to non-SHF_WRITE regions while
+// emulated stores stay permissive. All engines share a cumulative
+// 10M-step lifetime budget per reset (emuReset clears it).
+//
+// Image loading mirrors runImageEmulate (imagepipe.cpp): BinaryImage
+// supplies the arch + materialized segments for Arm64Emu/X64Emu (plus a
+// private stack via the same mapStack probe order); RV32 reloads through
+// ElfFile because dc::Emulator consumes ElfFile, not flat segments.
+
+struct EmuSession {
+    std::string arch;                     // "rv32" | "aarch64" | "x86-64"
+    std::unique_ptr<GdbEmu> view;         // adapter over one engine below
+    std::unique_ptr<Emulator> rv32;
+    std::unique_ptr<Arm64Emu> arm64;
+    std::unique_ptr<X64Emu> x64;
+    Addr entry = 0;                       // entry used by the last reset
+    // Args primed by the last reset (emuOpen's args param); emuReset
+    // reuses them unless params.args is present.
+    std::vector<uint64_t> args;
+    // name -> address candidates for emuOpen's func resolution.
+    std::vector<std::pair<std::string, Addr>> symbols;
+};
+
+// ---------------------------------------------------------------------------
 // Per-elf session: cached pipeline context + accumulated session edits
 // ---------------------------------------------------------------------------
 
 struct ElfSession {
     CliSessionCache cache;
+    // Live emulation session (emuOpen..emuClose); nullptr when closed.
+    std::unique_ptr<EmuSession> emu;
     // Session-scoped rename/type edits, replayed as --rename/--type on
     // every subsequent call for this elf (same semantics as repeated CLI
     // flags; the context key invalidates the cache automatically).
@@ -104,6 +179,542 @@ struct ElfSession {
     // means no project overlay.
     std::string loadPath;
 };
+
+// The concrete engines' lastError() (Arm64Emu/X64Emu); the RV32 Emulator
+// exposes none, so rv32 sessions report "".
+std::string emuEngineError(const EmuSession& s) {
+    if (s.arm64) return s.arm64->lastError();
+    if (s.x64) return s.x64->lastError();
+    return "";
+}
+
+// Maps every materialized segment of `img` into `emu` — same caps and
+// logic as imagepipe.cpp's mapImageSegmentsForEmu (64 MiB/region,
+// 512 MiB total; oversized regions skipped).
+template <typename Emu>
+bool emuMapImageSegments(const BinaryImage& img, Emu& emu) {
+    uint64_t totalBytes = 0;
+    constexpr uint64_t kMaxRegionBytes = 64ull << 20;
+    constexpr uint64_t kMaxTotalBytes = 512ull << 20;
+    for (const auto& seg : img.segments) {
+        if (seg.memsz == 0) continue;
+        if (seg.memsz > kMaxRegionBytes ||
+            totalBytes + seg.memsz > kMaxTotalBytes)
+            continue;
+        auto bytes = img.view(seg.vaddr, static_cast<size_t>(seg.memsz));
+        if (!bytes) return false;
+        if (!emu.map(seg.vaddr, bytes->data(), bytes->size())) return false;
+        totalBytes += seg.memsz;
+    }
+    return true;
+}
+
+// Private 1 MiB stack; mapStack() rejects overlaps, so probe candidate
+// bases high-first (same order as imagepipe.cpp's mapEmuStackRegion).
+template <typename Emu>
+bool emuMapStack(Emu& emu) {
+    static constexpr Addr kBases[] = {
+        0x7f000000, 0x60000000, 0x50000000, 0x40000000, 0x30000000,
+        0x20000000, 0x10000000, 0x08000000};
+    for (const Addr base : kBases) {
+        if (emu.mapStack(base, 0x100000)) return true;
+    }
+    return false;
+}
+
+std::string emuHex64(uint64_t v) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "0x%016llx",
+                  static_cast<unsigned long long>(v));
+    return buf;
+}
+
+// even-length hex string -> bytes; false on odd length/non-hex.
+bool emuHexDecode(const std::string& s, std::vector<uint8_t>& out) {
+    if (s.size() % 2 != 0) return false;
+    const auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    out.clear();
+    out.reserve(s.size() / 2);
+    for (size_t i = 0; i < s.size(); i += 2) {
+        const int hi = nib(s[i]), lo = nib(s[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out.push_back(static_cast<uint8_t>((hi << 4) | lo));
+    }
+    return true;
+}
+
+// params.args -> full-width argument values (hex/dec via parseAddress).
+// The RV32 adapter truncates to u32 itself; the 64-bit engines take the
+// full values per AAPCS64/SysV.
+std::vector<uint64_t> emuArgsParam(const Json& params) {
+    std::vector<uint64_t> out;
+    const Json* a = rpcParam(params, "args");
+    if (!a || a->type != Json::Type::Arr) return out;
+    for (const Json& v : a->arr) {
+        const std::string t = rpcJsonScalar(v);
+        Addr x = 0;
+        if (!parseAddress(t, x))
+            throw RpcError("emu args: bad value '" + t + "'");
+        out.push_back(x);
+    }
+    return out;
+}
+
+// func name -> entry (exact, then unique substring — the
+// resolveFuncTarget rule); addr/entry numeric params override nothing:
+// func wins when present, else addr, else entry, else `fallback`.
+Addr emuResolveEntry(const EmuSession& s, const Json& params,
+                     Addr fallback) {
+    const std::string func = rpcParamString(params, "func");
+    if (!func.empty()) {
+        const std::pair<std::string, Addr>* exact = nullptr;
+        const std::pair<std::string, Addr>* substr = nullptr;
+        size_t substrCount = 0;
+        for (const auto& sym : s.symbols) {
+            if (sym.first == func) {
+                exact = &sym;
+                break;
+            }
+            if (sym.first.find(func) != std::string::npos) {
+                ++substrCount;
+                substr = &sym;
+            }
+        }
+        if (exact) return exact->second;
+        if (substrCount == 1) return substr->second;
+        throw RpcError("emuOpen: no symbol matches '" + func + "'");
+    }
+    const std::string num =
+        !rpcParamString(params, "addr").empty()
+            ? rpcParamString(params, "addr")
+            : rpcParamString(params, "entry");
+    if (!num.empty()) {
+        Addr a = 0;
+        if (!parseAddress(num, a))
+            throw RpcError("emuOpen: bad address '" + num + "'");
+        return a;
+    }
+    return fallback;
+}
+
+// Common emuOpen tail: resolve entry, prime args via reset(), install
+// the session, and build the {ok, arch, entry, pc, regions} response.
+Json emuFinishOpen(ElfSession& sess, const std::string& elf,
+                   const Json& params, std::unique_ptr<EmuSession> s,
+                   Addr imageEntry,
+                   const std::vector<std::pair<std::string, Addr>>& symbols) {
+    s->symbols = symbols;
+    const Addr entry = emuResolveEntry(*s, params, imageEntry);
+    const std::vector<uint64_t> args = emuArgsParam(params);
+    s->view->reset(entry, args);
+    s->entry = entry;
+    s->args = args;
+
+    Json r = Json::objectV();
+    r.set("ok", Json::booleanV(true));
+    r.set("session", Json::stringV(elf));
+    r.set("arch", Json::stringV(s->arch));
+    r.set("entry", Json::stringV(emuHex64(entry)));
+    r.set("pc", Json::stringV(emuHex64(s->view->pc())));
+    r.set("halted", Json::booleanV(false));
+    Json regs = Json::arrayV();
+    for (size_t i = 0; i < s->view->regionCount(); ++i) {
+        Json reg = Json::objectV();
+        reg.set("base", Json::stringV(emuHex64(s->view->regionBase(i))));
+        reg.set("size",
+                Json::numberV(static_cast<double>(
+                    s->view->regionSize(i))));
+        regs.arr.push_back(std::move(reg));
+    }
+    r.set("regions", std::move(regs));
+    sess.emu = std::move(s);
+    return r;
+}
+
+// RV32 path: the dc::Emulator consumes ElfFile (alloc sections + private
+// stack are built by Emulator::create), so the input is reloaded through
+// the ELF32 loader exactly like imagepipe.cpp's RV32 --emulate branch.
+Json emuOpenRv32(ElfSession& sess, const std::string& elf,
+                 const Json& params, const ElfFile& elfFile,
+                 Addr imageEntry) {
+    auto emuRes = Emulator::create(elfFile);
+    if (!emuRes) throw RpcError("emuOpen: " + emuRes.error);
+    auto s = std::make_unique<EmuSession>();
+    s->rv32 = std::make_unique<Emulator>(std::move(emuRes.value));
+    s->view.reset(new Rv32GdbEmu(*s->rv32));
+    s->arch = "rv32";
+    std::vector<std::pair<std::string, Addr>> symbols;
+    for (const ElfSymbol& sym : elfFile.symbols()) {
+        if (sym.shndx != 0 && !sym.name.empty())
+            symbols.emplace_back(sym.name, sym.value);
+    }
+    return emuFinishOpen(sess, elf, params, std::move(s), imageEntry,
+                         std::move(symbols));
+}
+
+// Arm64Emu/X64Emu path over a loaded BinaryImage (same mapping recipe as
+// runImageEmulate).
+template <typename Emu>
+Json emuOpenImageEmu(ElfSession& sess, const std::string& elf,
+                     const Json& params, const BinaryImage& img,
+                     const char* archName, Addr imageEntry) {
+    auto emu = std::make_unique<Emu>();
+    if (!emuMapImageSegments(img, *emu) || !emuMapStack(*emu)) {
+        throw RpcError(std::string("emuOpen: failed to map image memory"));
+    }
+    auto s = std::make_unique<EmuSession>();
+    // Stash the engine in the right member, then adapt it.
+    if constexpr (std::is_same_v<Emu, Arm64Emu>) {
+        s->arm64 = std::move(emu);
+        s->view.reset(new Arm64GdbEmu(*s->arm64));
+    } else {
+        s->x64 = std::move(emu);
+        s->view.reset(new X64GdbEmu(*s->x64));
+    }
+    s->arch = archName;
+    std::vector<std::pair<std::string, Addr>> symbols;
+    for (const ImageSymbol& sym : img.symbols) {
+        if (sym.kind != SymbolKind::External && !sym.name.empty())
+            symbols.emplace_back(sym.name, sym.value);
+    }
+    for (const ImageSymbol& sym : img.exports) {
+        if (!sym.name.empty()) symbols.emplace_back(sym.name, sym.value);
+    }
+    return emuFinishOpen(sess, elf, params, std::move(s), imageEntry,
+                         std::move(symbols));
+}
+
+// emuOpen {elf, func?|addr?|entry?, args?, rawBase?, arch?}: loads the
+// image named by `elf` (params.rawBase/arch are hints for flat raw
+// binaries; spawn-time --raw supplies a default base), picks the
+// execution engine for its arch, resolves the entry, primes args, and
+// stores the session on the elf's ElfSession.
+Json emuOpenMethod(ElfSession& sess, const std::string& elf,
+                   const Json& params, std::optional<Addr> spawnRaw) {
+    sess.emu.reset();  // one emu session per elf; emuOpen replaces it
+
+    std::optional<Addr> rawBase = spawnRaw;
+    if (const Json* v = rpcParam(params, "rawBase")) {
+        const std::string t = rpcJsonScalar(*v);
+        Addr a = 0;
+        if (!parseAddress(t, a))
+            throw RpcError("emuOpen: bad rawBase '" + t + "'");
+        rawBase = a;
+    }
+    std::optional<ArchId> archHint;
+    const std::string archName = rpcParamString(params, "arch");
+    if (!archName.empty()) {
+        ArchId h = ArchId::RV32;
+        if (!parseArchHint(archName, h))
+            throw RpcError("emuOpen: unknown arch '" + archName + "'");
+        archHint = h;
+    }
+
+    // Generic image load: authoritative arch + materialized segments.
+    Result<BinaryImage> imgRes;
+    if (rawBase) {
+        RawImageOptions ro;
+        ro.base = *rawBase;
+        if (archHint) ro.arch = *archHint;
+        imgRes = BinaryImage::loadRawImage(elf, ro);
+    } else {
+        imgRes = BinaryImage::load(elf);
+    }
+    if (!imgRes) {
+        // ELF32 fallback: the generic dispatcher may decline inputs the
+        // ELF32 loader still accepts (RV32 is the only ELF32 engine).
+        auto elfRes =
+            rawBase ? ElfFile::loadRaw(elf, *rawBase) : ElfFile::load(elf);
+        if (!elfRes)
+            throw RpcError("emuOpen: " + imgRes.error);
+        return emuOpenRv32(sess, elf, params, elfRes.value, elfRes.value.entry());
+    }
+    BinaryImage img = std::move(imgRes.value);
+    const ArchId archId = img.arch();
+    const Addr imageEntry = img.entry();
+
+    if (archId == ArchId::RV32) {
+        // RV32: Emulator needs ElfFile; reload like imagepipe does.
+        auto elfRes =
+            rawBase ? ElfFile::loadRaw(elf, *rawBase) : ElfFile::load(elf);
+        if (!elfRes) {
+            throw RpcError("emuOpen: rv32 emulation needs an ELF32 input "
+                           "('" + elf + "': " + elfRes.error + ")");
+        }
+        return emuOpenRv32(sess, elf, params, elfRes.value, imageEntry);
+    }
+    if (archId == ArchId::AARCH64) {
+        return emuOpenImageEmu<Arm64Emu>(
+            sess, elf, params, img, "aarch64", imageEntry);
+    }
+    if (archId == ArchId::X64) {
+        return emuOpenImageEmu<X64Emu>(
+            sess, elf, params, img, "x86-64", imageEntry);
+    }
+    const ArchInfo* ai = archById(archId);
+    throw RpcError("emuOpen: no execution engine for architecture '" +
+                   (ai ? ai->name : std::to_string(static_cast<int>(archId))) +
+                   "' (supported: rv32 ELF/raw, aarch64, x86-64)");
+}
+
+const char* emuStopName(int rc) {
+    switch (rc) {
+        case 0: return "running";
+        case 1: return "halt";
+        case -1: return "fault";
+        case -2: return "budget";
+        case -3: return "syscall";
+        case -4: return "unsupported";
+        default: return "error";
+    }
+}
+
+// Shared {stop, rc, pc, steps[, ret, error]} result for emuStep/emuRun.
+Json emuStatusJson(EmuSession& s, int rc) {
+    Json r = Json::objectV();
+    r.set("stop", Json::stringV(emuStopName(rc)));
+    r.set("rc", Json::numberV(static_cast<double>(rc)));
+    r.set("pc", Json::stringV(emuHex64(s.view->pc())));
+    r.set("steps", Json::numberV(static_cast<double>(s.view->steps())));
+    r.set("halted", Json::booleanV(rc == 1));
+    if (rc == 1) {
+        // Architectural return register per engine (a0/x0/rax).
+        const char* rn = s.arch == "rv32" ? "a0"
+                       : s.arch == "aarch64" ? "x0" : "rax";
+        const auto& descs = s.view->regDesc();
+        for (size_t i = 0; i < descs.size(); ++i) {
+            if (std::strcmp(descs[i].name, rn) == 0) {
+                // Same width rule as emuRegs: architectural digits.
+                const uint64_t v =
+                    s.view->regValue(static_cast<int>(i));
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "0x%0*llx",
+                              static_cast<int>(descs[i].bits / 4),
+                              static_cast<unsigned long long>(v));
+                r.set("ret", Json::stringV(buf));
+                break;
+            }
+        }
+    }
+    if (rc != 0) {
+        const std::string err = emuEngineError(s);
+        if (!err.empty()) r.set("error", Json::stringV(err));
+    }
+    return r;
+}
+
+EmuSession& emuSessionFor(ElfSession& sess) {
+    if (!sess.emu)
+        throw RpcError("no emulation session for this elf "
+                       "(call emuOpen first)");
+    return *sess.emu;
+}
+
+// Executes view->step() until `target` steps are reached or a terminal
+// rc arrives. Guards against a pathological step() that neither faults
+// nor advances the counter.
+int emuStepUntil(EmuSession& s, uint64_t target) {
+    int rc = 0;
+    while (s.view->steps() < target) {
+        const uint64_t before = s.view->steps();
+        rc = s.view->step();
+        if (rc != 0 || s.view->steps() == before) break;
+    }
+    return rc;
+}
+
+uint64_t emuUintParam(const Json& params, const char* key,
+                      uint64_t fallback) {
+    // Same as rpcOptScalar (defined below): scalar param -> text, ""
+    // when absent.
+    const Json* pv = rpcParam(params, key);
+    if (!pv) return fallback;
+    const std::string t = rpcJsonScalar(*pv);
+    if (t.empty()) return fallback;
+    Addr val = 0;
+    if (!parseAddress(t, val))
+        throw RpcError(std::string("bad ") + key + " '" + t + "'");
+    return static_cast<uint64_t>(val);
+}
+
+Json emuMethod(const std::string& method, ElfSession& sess,
+               const std::string& elf, const Json& params,
+               std::optional<Addr> rawBase) {
+    if (method == "emuOpen") {
+        return emuOpenMethod(sess, elf, params, rawBase);
+    }
+    EmuSession& s = emuSessionFor(sess);
+    if (method == "emuClose") {
+        sess.emu.reset();
+        Json r = Json::objectV();
+        r.set("ok", Json::booleanV(true));
+        r.set("closed", Json::booleanV(true));
+        return r;
+    }
+    if (method == "emuStep") {
+        uint64_t n = emuUintParam(params, "n", 1);
+        if (n == 0) throw RpcError("emuStep: n must be >= 1");
+        if (n > 10000000) n = 10000000;  // one-call sanity cap
+        const int rc = emuStepUntil(s, s.view->steps() + n);
+        return emuStatusJson(s, rc);
+    }
+    if (method == "emuRun") {
+        // Absolute cap on cumulative steps since reset (the engines also
+        // enforce their own 10M budget inside step()).
+        const uint64_t cap = emuUintParam(params, "maxSteps", 10000000);
+        const int rc = emuStepUntil(s, cap);
+        return emuStatusJson(s, rc);
+    }
+    if (method == "emuRegs") {
+        Json r = Json::objectV();
+        r.set("arch", Json::stringV(s.arch));
+        r.set("pc", Json::stringV(emuHex64(s.view->pc())));
+        r.set("steps", Json::numberV(static_cast<double>(s.view->steps())));
+        const auto& descs = s.view->regDesc();
+        Json regs = Json::objectV();
+        for (size_t i = 0; i < descs.size(); ++i) {
+            const uint32_t nbytes = descs[i].bits / 8;
+            if (nbytes == 0 || nbytes > 16) continue;
+            std::vector<uint8_t> b(nbytes);
+            if (!s.view->regRead(static_cast<int>(i), b.data(), nbytes))
+                continue;
+            if (descs[i].bits <= 64) {
+                uint64_t v = 0;
+                for (uint32_t j = 0; j < nbytes && j < 8; ++j)
+                    v |= static_cast<uint64_t>(b[j]) << (8 * j);
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "0x%0*llx",
+                              static_cast<int>(descs[i].bits / 4),
+                              static_cast<unsigned long long>(v));
+                regs.set(descs[i].name, Json::stringV(buf));
+            } else {
+                // >64-bit regs (xmm/st): array of little-endian u64 words.
+                Json words = Json::arrayV();
+                for (uint32_t off = 0; off < nbytes; off += 8) {
+                    uint64_t v = 0;
+                    const uint32_t w =
+                        std::min<uint32_t>(8, nbytes - off);
+                    for (uint32_t j = 0; j < w; ++j)
+                        v |= static_cast<uint64_t>(b[off + j])
+                             << (8 * j);
+                    words.arr.push_back(
+                        Json::stringV(emuHex64(v)));
+                }
+                regs.set(descs[i].name, std::move(words));
+            }
+        }
+        r.set("regs", std::move(regs));
+        return r;
+    }
+    if (method == "emuMemRead") {
+        const std::string addrTxt = rpcParamString(params, "addr");
+        if (addrTxt.empty())
+            throw RpcError("emuMemRead requires params.addr");
+        Addr addr = 0;
+        if (!parseAddress(addrTxt, addr))
+            throw RpcError("emuMemRead: bad addr '" + addrTxt + "'");
+        const uint64_t len = emuUintParam(params, "len", 64);
+        if (len == 0 || len > (1ull << 20))
+            throw RpcError("emuMemRead: len must be 1..1048576");
+        std::string hex;
+        hex.reserve(static_cast<size_t>(len) * 2);
+        static const char* kDigits = "0123456789abcdef";
+        for (uint64_t off = 0; off < len;) {
+            const uint32_t n =
+                static_cast<uint32_t>(std::min<uint64_t>(8, len - off));
+            uint64_t v = 0;
+            if (!s.view->readMem(addr + off, n, v)) {
+                throw RpcError("emuMemRead: unmapped read at " +
+                               emuHex64(addr + off));
+            }
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t byte =
+                    static_cast<uint32_t>((v >> (8 * i)) & 0xff);
+                hex.push_back(kDigits[(byte >> 4) & 0xf]);
+                hex.push_back(kDigits[byte & 0xf]);
+            }
+            off += n;
+        }
+        Json r = Json::objectV();
+        r.set("addr", Json::stringV(emuHex64(addr)));
+        r.set("len", Json::numberV(static_cast<double>(len)));
+        r.set("data", Json::stringV(std::move(hex)));
+        return r;
+    }
+    if (method == "emuMemWrite") {
+        const std::string addrTxt = rpcParamString(params, "addr");
+        if (addrTxt.empty())
+            throw RpcError("emuMemWrite requires params.addr");
+        Addr addr = 0;
+        if (!parseAddress(addrTxt, addr))
+            throw RpcError("emuMemWrite: bad addr '" + addrTxt + "'");
+        std::vector<uint8_t> bytes;
+        const Json* data = rpcParam(params, "data");
+        if (data && data->type == Json::Type::Str) {
+            if (!emuHexDecode(data->str, bytes))
+                throw RpcError("emuMemWrite: data must be even-length hex");
+        } else {
+            // {value, size?}: scalar value written little-endian.
+            const Json* vv = rpcParam(params, "value");
+            if (!vv)
+                throw RpcError(
+                    "emuMemWrite requires params.data (hex) or params.value");
+            const std::string t = rpcJsonScalar(*vv);
+            Addr v = 0;
+            if (!parseAddress(t, v))
+                throw RpcError("emuMemWrite: bad value '" + t + "'");
+            const uint64_t size = emuUintParam(params, "size", 8);
+            if (size == 0 || size > 8)
+                throw RpcError("emuMemWrite: size must be 1..8");
+            for (uint64_t i = 0; i < size; ++i)
+                bytes.push_back(static_cast<uint8_t>(v >> (8 * i)));
+        }
+        if (bytes.empty() || bytes.size() > (1ull << 20))
+            throw RpcError("emuMemWrite: payload must be 1..1048576 bytes");
+        // Commit in <=8-byte chunks (GdbEmu::writeMem granularity); a
+        // mid-write failure leaves earlier chunks committed — reported.
+        size_t off = 0;
+        for (; off < bytes.size();) {
+            const uint32_t n =
+                static_cast<uint32_t>(std::min<size_t>(8, bytes.size() - off));
+            uint64_t v = 0;
+            for (uint32_t i = 0; i < n; ++i)
+                v |= static_cast<uint64_t>(bytes[off + i]) << (8 * i);
+            if (!s.view->writeMem(addr + off, n, v)) {
+                throw RpcError("emuMemWrite: write failed at " +
+                               emuHex64(addr + off) + " after " +
+                               std::to_string(off) + " bytes");
+            }
+            off += n;
+        }
+        Json r = Json::objectV();
+        r.set("ok", Json::booleanV(true));
+        r.set("written", Json::numberV(static_cast<double>(bytes.size())));
+        return r;
+    }
+    if (method == "emuReset") {
+        const Addr entry =
+            emuResolveEntry(s, params, s.entry);
+        // params.args present -> new priming args; absent -> reuse the
+        // open-time args (an explicit "args": [] still clears them).
+        const std::vector<uint64_t> args =
+            rpcParam(params, "args") ? emuArgsParam(params) : s.args;
+        s.view->reset(entry, args);
+        s.entry = entry;
+        s.args = args;
+        Json r = Json::objectV();
+        r.set("ok", Json::booleanV(true));
+        r.set("entry", Json::stringV(emuHex64(entry)));
+        r.set("pc", Json::stringV(emuHex64(s.view->pc())));
+        return r;
+    }
+    throw RpcError("unknown method '" + method + "'");  // unreachable
+}
 
 // streambuf merging nothing — captures one stream's text. Same role as
 // pipeline.cpp's CaptureBuf, but kept stream-local here so stdout and
@@ -582,13 +1193,26 @@ struct RpcServer {
             "inventory", "decompile", "disasm", "xrefs", "callers",
             "callees", "emulate", "rename", "setType",
             "search", "objects", "strings", "fid", "refs", "path",
-            "dot", "loadProject", "saveProject", "lookup", "locate"};
+            "dot", "loadProject", "saveProject", "lookup", "locate",
+            "emuOpen", "emuStep", "emuRun", "emuRegs", "emuMemRead",
+            "emuMemWrite", "emuReset", "emuClose"};
         if (!kMethods.count(method)) {
             throw RpcError("unknown method '" + method + "'");
         }
         const std::string elf = rpcRequestElf(params, defaultElf);
         ElfSession& sess = sessionFor(elf);
         noteDbFile(sess, params);
+
+        // emu* live-emulation session methods (see the block comment
+        // above EmuSession for the schema and per-arch limits). Explicit
+        // names, not a prefix match: "emulate" is the one-shot
+        // CLI-emulation method and must keep its own dispatch below.
+        if (method == "emuOpen" || method == "emuStep" ||
+            method == "emuRun" || method == "emuRegs" ||
+            method == "emuMemRead" || method == "emuMemWrite" ||
+            method == "emuReset" || method == "emuClose") {
+            return emuMethod(method, sess, elf, params, rawBase);
+        }
 
         if (method == "inventory") {
             // --json emits {"entry","functions":[{name,addr,size}]} on
