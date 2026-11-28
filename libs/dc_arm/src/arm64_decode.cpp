@@ -1114,11 +1114,16 @@ bool simdReject(const char* mn) {
     static const char* const kRej[] = {
         "sdot", "usdot", "udot", "smmla", "usmmla", "ummla",
         "fcmla", "fcadd", "bfdot", "bfmmla", "bfmlalt", "bfmlalb",
-        "sha", "aes", "bcax", "eor3", "rax1", "xar", "sm3", "sm4",
+        "aes", "bcax", "eor3", "rax1", "xar", "sm3", "sm4",
         "sudot",
     };
     for (const char* r : kRej)
         if (std::strncmp(mn, r, std::strlen(r)) == 0) return true;
+    // SHA crypto forms are "sha1*"/"sha256*" — a bare "sha" prefix would
+    // also reject the legitimate integer mnemonic "shadd".
+    if (std::strncmp(mn, "sha1", 4) == 0 ||
+        std::strncmp(mn, "sha256", 6) == 0)
+        return true;
     return false;
 }
 
@@ -1344,6 +1349,13 @@ Result<void> decodeVecLdst(Addr pc, uint32_t word, Insn& out) {
         out.size = static_cast<uint8_t>(sz2);
         out.opc = static_cast<uint8_t>(nreg);
         if (inter) out.aux |= 1;
+        // size:Q == '110' (.1D, Q=0 64-bit elements) is RESERVED for the
+        // interleaved forms — the ARM ARM shared decode only permits it
+        // when selem == 1 (the ld1/st1 single-element-structure variants,
+        // i.e. the non-interleaved cases above). ld2/ld3/ld4 .1d are
+        // UNDEFINED (Unicorn raises UC_ERR_EXCEPTION — verified).
+        if (inter && sz2 == 3 && !Q)
+            return unalloc(pc, word, "SIMD load/store .1d");
         if (wb && rm == 31) {
             out.aux |= 8;
             // Post-index immediate = total bytes transferred.

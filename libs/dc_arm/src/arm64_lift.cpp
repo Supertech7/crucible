@@ -180,10 +180,11 @@ void liftVecLdst(const Insn& in, LiftedInsn& out) {
                     0x4000u + ((in.rd + i) & 31), vJoin(std::move(ls))));
             }
         } else if (single) {
-            // Lane `imm2` of each register gets one element; other lanes
-            // preserved (the load only writes the specified lane bits).
+            // Lane `imm2` of each register gets one element; ALL other
+            // bits of the full 128-bit register are preserved — for Q=0
+            // the upper 64 bits survive too (verified vs Unicorn).
             const int lane = static_cast<int>(in.imm2);
-            const int total = Q ? 128 : 64;
+            const int total = 128;
             for (uint32_t i = 0; i < nreg; ++i) {
                 ExprPtr e = Expr::makeLoad(addrAt(i * eb), eb, false, 0);
                 const ExprPtr old = vregAt(i);
@@ -297,7 +298,7 @@ bool vecThreeSameLane(const Insn& in, LiftedInsn& out) {
         else { logical = true;
                lOp = m == "and" ? 0 : m == "orr" ? 1 : m == "eor" ? 2 :
                     m == "bic" ? 3 : 4; }   // 4 = orn
-    } else if (m == "mul" || m == "pmul") { isMul = true; }
+    } else if (m == "mul") { isMul = true; }
     else if (m == "mla") { isMla = true; } else if (m == "mls") { isMls = true; }
     else if (m == "cmgt" || m == "cmge" || m == "cmhi" || m == "cmhs" ||
              m == "cmeq" || m == "cmtst") {
@@ -457,8 +458,11 @@ bool vecThreeSameLane(const Insn& in, LiftedInsn& out) {
             } else {
                 ExprPtr cf = Expr::makeFlag(
                     satAdd ? FlagOp::CarryAdd : FlagOp::CarrySub, a, b);
-                r = Expr::makeSelect(std::move(cf),
-                                     vImm(laneMask, esz), std::move(sum));
+                // Unsigned add saturates UP to all-ones on carry-out;
+                // unsigned sub saturates DOWN to zero on borrow.
+                ExprPtr sat = satAdd ? vImm(laneMask, esz) : vImm(0, esz);
+                r = Expr::makeSelect(std::move(cf), std::move(sat),
+                                     std::move(sum));
             }
         } else if (isMla || isMls) {
             // mla/mls accumulate into vd (read old vd lane).
@@ -613,15 +617,26 @@ bool vecShiftImmLane(const Insn& in, LiftedInsn& out) {
                           m.find("rsra") != std::string::npos);
     const bool isSignedR = (U == 0);      // U=0 group is the signed one
     const bool isAcc = (m.size() >= 2 && m.compare(m.size() - 2, 2, "ra") == 0);
+    // Rounding shifts (srshr/urshr/srsra/ursra) and degenerate
+    // full-width right shifts stay on the intrinsic path: the lane-wise
+    // rounding Add would wrap at lane width, and Shr/Sar mask the shift
+    // amount to the lane width.
+    if (isRound) return false;
+    if (!isLeft && sh >= static_cast<uint32_t>(eb)) return false;
     const int lanes = vecLanes(Q, ec);
     const ExprPtr shE = vImm(sh, eb);
     const ExprPtr half = isRound ? vImm(uint64_t(1) << (sh - 1), eb)
                                  : ExprPtr{};
     const uint64_t laneMask =
         (eb >= 64) ? ~0ull : ((1ull << eb) - 1);
+    // Insert keep-masks: sli preserves the LOW sh bits of vd; sri
+    // preserves the TOP sh bits.
     const uint64_t keepMask =
-        (m == "sli") ? ((sh >= 64) ? ~0ull : ((1ull << sh) - 1))
-                     : ~((sh >= 64) ? ~0ull : ((1ull << sh) - 1));
+        (m == "sli")
+            ? ((sh >= 64) ? ~0ull : ((1ull << sh) - 1))
+            : (m == "sri"
+                   ? (laneMask ^ ((uint64_t{1} << (eb - sh)) - 1))
+                   : 0);
     const ExprPtr keepC = vImm(keepMask & laneMask, eb);
     std::vector<ExprPtr> lr;
     for (int i = 0; i < lanes; ++i) {
@@ -875,28 +890,29 @@ bool vecPermuteLane(const Insn& in, LiftedInsn& out) {
     const uint32_t op6 = in.opc;
 
     // ---- tbl/tbx ---------------------------------------------------------
-    // nreg = op6[5:3]+1 consecutive table registers starting at rn (each
-    // `bytes` wide; the index vector is rm). An index byte below the table
+    // nreg = op6[5:3]+1 consecutive table registers starting at rn. Each
+    // table register always contributes all 16 bytes (Q only selects the
+    // Vd/Vm width — verified vs Unicorn). An index byte below the table
     // length selects that table byte; tbl yields 0 and tbx keeps the old
     // destination byte otherwise. Modeled as one nested Select per output
     // byte over byte Extracts; bounded by kTblSelectBudget total selects —
-    // larger tables (Q=1 with 3-4 table regs) stay on the intrinsic path.
+    // larger tables stay on the intrinsic path.
     if (m == "tbl" || m == "tbx") {
         constexpr int kTblSelectBudget = 512;
         const uint32_t nreg = (op6 >> 3) + 1;
-        const int bytes = Q ? 16 : 8;
-        const int tableLen = static_cast<int>(nreg) * bytes;
-        if (bytes * tableLen > kTblSelectBudget) return false;
+        const int dbytes = Q ? 16 : 8;
+        const int tableLen = static_cast<int>(nreg) * 16;
+        if (dbytes * tableLen > kTblSelectBudget) return false;
         const bool isTbx = (m == "tbx");
         const ExprPtr idxV = vreg(in.rm);
         const ExprPtr oldVd = vreg(in.rd);
         std::vector<ExprPtr> lr;
-        for (int j = 0; j < bytes; ++j) {
+        for (int j = 0; j < dbytes; ++j) {
             const ExprPtr idx = vLane(idxV, j, 8);
             ExprPtr acc = isTbx ? vLane(oldVd, j, 8) : vZero(8);
             for (int k = tableLen; k-- > 0;) {
                 const ExprPtr tb =
-                    vLane(vreg((in.rn + (k / bytes)) & 31), k % bytes, 8);
+                    vLane(vreg((in.rn + (k / 16)) & 31), k % 16, 8);
                 acc = Expr::makeSelect(
                     Expr::makeBin(BinOp::Eq, idx, vImm(k, 8)),
                     std::move(tb), std::move(acc));
@@ -1029,9 +1045,13 @@ bool vecPermuteLane(const Insn& in, LiftedInsn& out) {
             if (i < half) src = 2 * i + off;
             else { src = 2 * (i - half) + off; useB = true; }
         } else {                                     // trn1 / trn2
-            // dst[2i] = src1[i], dst[2i+1] = src1[half+i]; trn2 uses vb.
-            src = (i % 2 == 0) ? i / 2 : half + i / 2;
-            useB = (m == "trn2");
+            // TRN1 interleaves the EVEN elements: dst[2i]=vn[2i],
+            // dst[2i+1]=vm[2i]. TRN2 uses the ODD elements:
+            // dst[2i]=vn[2i+1], dst[2i+1]=vm[2i+1]. (verified vs
+            // Unicorn — element order, not contiguous halves.)
+            const int off = (m == "trn2") ? 1 : 0;
+            if (i % 2 == 0) { src = i + off; }
+            else { src = i - 1 + off; useB = true; }
         }
         lr[i] = vLane(useB ? vb : va, src, eb);
     }
@@ -2230,7 +2250,17 @@ LiftedInsn liftInsn(const Insn& in) {
         // ---- exclusive / atomic load-store ------------------------------------
         case Op::Exclusive: {
             const uint32_t width = accessWidth(in.size);
-            const ExprPtr addrE = base(in.rn);   // [xn] only — no offset
+            // Pair LOADS clobber rd before the second element's address
+            // is evaluated when rd == rn (ldxp w13,w4,[x13]): snapshot
+            // the base so both halves use the OLD address register —
+            // same hazard the LDP pair lift handles with kArmTmp.
+            const bool needSnap = in.isLoad && in.isPair &&
+                                  in.rd == in.rn;
+            ExprPtr addrE = needSnap ? Expr::makeReg(kArmTmp)
+                                     : base(in.rn);
+            if (needSnap)
+                out.stmts.push_back(
+                    Stmt::makeAssign(kArmTmp, base(in.rn)));
             const bool is64v = (in.size == 3);
             // Opaque marker: reservation/exclusivity is a side effect the IR
             // cannot express; also prevents load/store forwarding across it.
@@ -2287,7 +2317,12 @@ LiftedInsn liftInsn(const Insn& in) {
             const uint32_t ebits = width * 8;
             const bool is64v = (in.size == 3);
             const ExprPtr addrE = base(in.rn);
-            ExprPtr old = Expr::makeLoad(addrE, width, false, 0);
+            // Stage the pre-access value into a scratch register: the
+            // Ws assign runs AFTER the store, so a Load expr there would
+            // read the just-written (new) contents on a successful CAS.
+            out.stmts.push_back(Stmt::makeAssign(kArmTmp,
+                Expr::makeLoad(addrE, width, false, 0)));
+            ExprPtr old = Expr::makeReg(kArmTmp);
             if (!is64v) old = zext32(std::move(old));
             ExprPtr exp = is64v ? dreg(in.rm) : zext32(dreg(in.rm));
             ExprPtr nw = is64v ? dreg(in.rd) : zext32(dreg(in.rd));
@@ -2320,10 +2355,25 @@ LiftedInsn liftInsn(const Insn& in) {
             const uint32_t width = accessWidth(in.size);   // bytes
             const uint32_t ebits = width * 8;
             const bool is64v = (in.size == 3);
-            const ExprPtr addrE = base(in.rn);
+            // rd receives the old value BEFORE the store stmt runs, and
+            // the store's address/operand exprs are evaluated after that
+            // assign — alias rd==rn or rd==rt2 would read the clobbered
+            // register. Snapshot whichever is needed (verified hazard:
+            // ldadd x5,x5,[x5] stored to the loaded value's address).
+            const bool needAddr = (in.rd == in.rn);
+            const bool needOper = (in.rd == in.rt2);
+            ExprPtr addrE = needAddr ? Expr::makeReg(kArmTmp)
+                                     : base(in.rn);
+            if (needAddr)
+                out.stmts.push_back(
+                    Stmt::makeAssign(kArmTmp, base(in.rn)));
             ExprPtr old = Expr::makeLoad(addrE, width, false, 0);
             // Operand Rt (rt2 field): W for size<3, X for size==3.
             ExprPtr oper = is64v ? dreg(in.rt2) : zext32(dreg(in.rt2));
+            if (needOper) {
+                out.stmts.push_back(Stmt::makeAssign(kArmTmp2, oper));
+                oper = Expr::makeReg(kArmTmp2);
+            }
             // Mask operands to the access width for sub-word forms.
             const bool subw = (width < 8);
             const uint64_t mask = subw ? ((uint64_t{1} << ebits) - 1) : ~uint64_t{0};

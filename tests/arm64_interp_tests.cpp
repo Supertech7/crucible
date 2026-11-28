@@ -279,9 +279,9 @@ void testNeon() {
         "movi v14.8h, #0x34;"          // h lanes 0x0034
         "xtn v15.8b, v14.8h;"          // low byte of each h -> 0x34
         "sqxtn v16.8b, v14.8h;"        // same (in range)
-        "movi v17.8h, #0x10;"
-        "movi v18.8h, #0x20;"
-        "addhn v19.8b, v17.8h, v18.8h;"// (0x10+0x20)>>1 = 0x18
+        "movi v17.8h, #0x80;"
+        "movi v18.8h, #0x80;"
+        "addhn v19.8b, v17.8h, v18.8h;"// (0x80+0x80)>>8 = 1 per byte
         "ushll v20.8h, v0.8b, #4;"     // 0x5a<<4 = 0x5a0 per h lane
         "sshll v21.8h, v0.8b, #4;"     // same (0x5a positive)
         "movi v22.16b, #0x7f;"
@@ -322,7 +322,7 @@ void testNeon() {
         // narrow: v15/v16 .8b -> low 64 bits only
         CHECK(emu.vlo(15) == 0x3434343434343434ull && emu.vhi(15) == 0);
         CHECK(emu.vlo(16) == 0x3434343434343434ull && emu.vhi(16) == 0);
-        CHECK(emu.vlo(19) == 0x1818181818181818ull && emu.vhi(19) == 0);
+        CHECK(emu.vlo(19) == 0x0101010101010101ull && emu.vhi(19) == 0);
         // widen .8h
         CHECK(emu.vlo(20) == 0x05a005a005a005a0ull);
         CHECK(emu.vhi(20) == 0x05a005a005a005a0ull);
@@ -383,7 +383,7 @@ void testNeon() {
               emu.vhi(28) == 0x5a5a5a5a5a5a5a5aull);
         // uzp1/trn1/zip1 .8b
         CHECK(emu.vlo(29) == 0x0f0f0f0f5a5a5a5aull && emu.vhi(29) == 0);
-        CHECK(emu.vlo(30) == 0x5a5a5a5a5a5a5a5aull && emu.vhi(30) == 0);
+        CHECK(emu.vlo(30) == 0x0f5a0f5a0f5a0f5aull && emu.vhi(30) == 0);
         CHECK(emu.vlo(31) == 0x0f5a0f5a0f5a0f5aull && emu.vhi(31) == 0);
         // tbl: idx 5 -> table byte 5 = v0[5] = 0x5a
         CHECK(emu.vlo(5) == 0x5a5a5a5a5a5a5a5aull &&

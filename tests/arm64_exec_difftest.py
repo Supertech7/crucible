@@ -102,6 +102,11 @@ try:
         UC_ARM64_REG_PC, UC_ARM64_REG_NZCV, UC_ARM64_REG_SP,
         UC_ARM64_REG_X30,
     )
+
+    def qreg(i):
+        """UC_ARM64_REG_Q<i> constant (128-bit vector register)."""
+        import unicorn.arm64_const as _m
+        return getattr(_m, 'UC_ARM64_REG_Q%d' % i)
     UC_ERR_FETCH_UNMAPPED = _uc.UC_ERR_FETCH_UNMAPPED
     UC_ERR_FETCH_UNALIGNED = _uc.UC_ERR_FETCH_UNALIGNED
     UC_ERR_READ_UNMAPPED = _uc.UC_ERR_READ_UNMAPPED
@@ -360,6 +365,66 @@ def tbz(b5, bit, nz, rt, off):
         (((off >> 2) & 0x3FFF) << 5) | ((bit & 31) << 19) | (rt & 31)
 
 
+# ---------------------------------------------------------------------------
+# AdvSIMD/NEON encoders (integer subset; verified against
+# libs/dc_arm/src/arm64_decode.cpp + disasmText).
+# ---------------------------------------------------------------------------
+def neon_ts(Q, U, sz, Rm, opc, Rn, Rd):
+    # 0 Q U 001110 size 1 Rm opcode 1 Rn Rd  (three same)
+    return (Q << 30) | (U << 29) | (0b01110 << 24) | (sz << 22) | \
+        (1 << 21) | ((Rm & 31) << 16) | ((opc & 31) << 11) | \
+        (1 << 10) | ((Rn & 31) << 5) | (Rd & 31)
+
+
+def neon_misc(Q, U, sz, opc, b16, Rn, Rd):
+    # 0 Q U 001110 size 1 b16 opcode 0 Rn Rd  (two-reg misc)
+    # b16 = bits[20:16]: fixed-op pattern for unary/reduction forms,
+    # the Rm operand for long/narrow two-register ops.
+    return (Q << 30) | (U << 29) | (0b01110 << 24) | (sz << 22) | \
+        (1 << 21) | ((b16 & 31) << 16) | ((opc & 31) << 11) | \
+        ((Rn & 31) << 5) | (Rd & 31)
+
+
+def neon_perm(Q, U, sz, rm, op6, Rn, Rd):
+    # 0 Q U 001110 size 0 rm op6 Rn Rd  (permute/copy; bit21=0)
+    return (Q << 30) | (U << 29) | (0b01110 << 24) | (sz << 22) | \
+        ((rm & 31) << 16) | ((op6 & 63) << 10) | ((Rn & 31) << 5) | (Rd & 31)
+
+
+def neon_idx(Q, U, sz, L, M, rm4, op5, Rn, Rd):
+    # 0 Q U 01111 size L M rm4 opcode 0 Rn Rd  (indexed element)
+    return (Q << 30) | (U << 29) | (0b01111 << 24) | (sz << 22) | \
+        (L << 21) | (M << 20) | ((rm4 & 15) << 16) | ((op5 & 31) << 11) | \
+        ((Rn & 31) << 5) | (Rd & 31)
+
+
+def neon_modimm(Q, U, imm8, cmode, b11, abc, Rd):
+    # 0 Q U 01111 0 imm8(3b:18:16) cmode b11 1 abc Rn? Rd
+    # bit10=1; abc is the low 5 immediate bits (bits[9:5]); Rd=bits[4:0].
+    return (Q << 30) | (U << 29) | (0b01111 << 24) | ((imm8 & 7) << 16) | \
+        ((cmode & 15) << 12) | (b11 << 11) | (1 << 10) | \
+        ((abc & 31) << 5) | (Rd & 31)
+
+
+def neon_shiftimm(Q, U, v, op5, Rn, Rd):
+    # 0 Q U 01111 0 v(7b:22:16) opcode 1 Rn Rd ; v in 8..127
+    return (Q << 30) | (U << 29) | (0b01111 << 24) | ((v & 0x7F) << 16) | \
+        ((op5 & 31) << 11) | (1 << 10) | ((Rn & 31) << 5) | (Rd & 31)
+
+
+def neon_ldst(Q, L, wb, R, rm, single, opc4, sz2, rn, rt):
+    # 0 Q 001100/001101 wb L R rm opc4 sz2 rn rt  (SIMD structure ld/st)
+    # single=0 -> bits[29:24]=001100 (multiple structures; opc4 =
+    #   bits[15:12] count/interleave code), single=1 -> 001101 (single
+    #   structure/broadcast; opc4 = {opc3[2:0],S} packed bits[15:12]).
+    # sz2 = bits[11:10]. rm: 0 without writeback; 31 = post-index imm,
+    # other = post-index register.
+    top = 0b001101 if single else 0b001100
+    return (Q << 30) | (top << 24) | (wb << 23) | (L << 22) | \
+        (R << 21) | ((rm & 31) << 16) | ((opc4 & 15) << 12) | \
+        ((sz2 & 3) << 10) | ((rn & 31) << 5) | (rt & 31)
+
+
 NOP = 0xD503201F
 RET = 0xD65F03C0          # ret x30
 BR_BASE = 0xD61F0000      # br xN  = base | rn<<5
@@ -547,6 +612,323 @@ def gen_exclusive(rng):
                            rt2, rn, rt))
 
 
+# ---- NEON generation tables (integer AdvSIMD only; entries verified
+# against the decoder's mnemonic tables and disasmText) ----
+
+# Three-same (U, sz, opc) -> integer mnemonic space. sz==3 (.2d) needs
+# Q==1 (enforced by the caller). opc 8..11 (sshl/sqshl/srshl/sqrshl and
+# the uq* forms) are the register-specified variable shifts - excluded:
+# Unicorn 2.1.4 produces garbage whenever a lane shift amount has |sh|
+# beyond the element size (re-probed: outputs echo raw shift fields).
+_NEON_TS = {
+    0: {
+        0: [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15,
+            16, 17, 18, 19, 20, 21, 23],
+        1: [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15,
+            16, 17, 18, 19, 20, 21, 22, 23],
+        2: [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15,
+            16, 17, 18, 19, 20, 21, 22, 23],
+        3: [1, 3, 5, 6, 7, 16, 17, 23],
+    },
+    1: {
+        0: [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15,
+            16, 17, 18, 19, 20, 21],
+        1: [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15,
+            16, 17, 18, 20, 21, 22],
+        2: [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15,
+            16, 17, 18, 20, 21, 22],
+        3: [1, 3, 5, 6, 7, 16, 17],
+    },
+}
+
+# Two-reg misc fixed-op forms (U, sz, opc, b16): unary/reduction ops.
+# b16==0 for the plain unary ops, 16/17 for across-lane reductions.
+_NEON_MISC_FIXED = [
+    (0, 0, 1, 0), (0, 1, 1, 0), (0, 2, 1, 0),          # rev64
+    (0, 0, 3, 0),                                      # rev16 (.b only)
+    (1, 0, 1, 0), (1, 1, 1, 0),                        # rev32
+    (0, 0, 9, 0), (0, 1, 9, 0), (0, 2, 9, 0),           # cls
+    (1, 0, 9, 0), (1, 1, 9, 0), (1, 2, 9, 0),           # clz
+    (1, 1, 11, 0),                                     # rbit
+    (1, 0, 11, 0),                                     # mvn (.b)
+    (0, 0, 11, 0),                                     # cnt (.b)
+    (0, 0, 15, 0), (0, 1, 15, 0), (0, 2, 15, 0),
+    (0, 3, 15, 0),                                     # sqabs
+    (1, 0, 15, 0), (1, 1, 15, 0), (1, 2, 15, 0),
+    (1, 3, 15, 0),                                     # sqneg
+    (0, 0, 7, 0), (0, 1, 7, 0), (0, 2, 7, 0),
+    (0, 3, 7, 0),                                      # suqadd
+    (1, 0, 7, 0), (1, 1, 7, 0), (1, 2, 7, 0),
+    (1, 3, 7, 0),                                      # usqadd
+    (0, 0, 5, 0), (0, 1, 5, 0), (0, 2, 5, 0),           # saddlp
+    (1, 0, 5, 0), (1, 1, 5, 0), (1, 2, 5, 0),           # uaddlp
+    (0, 0, 23, 0), (0, 1, 23, 0), (0, 2, 23, 0),
+    (0, 3, 23, 0),                                     # abs
+    (1, 0, 23, 0), (1, 1, 23, 0), (1, 2, 23, 0),
+    (1, 3, 23, 0),                                     # neg
+    (0, 0, 23, 17), (0, 1, 23, 17), (0, 2, 23, 17),     # addv
+    (0, 0, 21, 16), (0, 1, 21, 16), (0, 2, 21, 16),     # smaxv
+    (0, 0, 21, 17), (0, 1, 21, 17), (0, 2, 21, 17),     # sminv
+    (1, 0, 7, 16), (1, 1, 7, 16), (1, 2, 7, 16),        # uaddlv
+    (1, 0, 21, 16), (1, 1, 21, 16), (1, 2, 21, 16),     # umaxv
+    (1, 0, 21, 17), (1, 1, 21, 17), (1, 2, 21, 17),     # uminv
+]
+# Across-lane reductions need >= 2 source elements: sz==2 requires Q==1
+# (checked in gen_neon_misc). sz==3 has no reduction forms.
+
+# Two-reg misc long/narrow (U, sz, opc) — b16 is the Rm operand.
+_NEON_MISC_LONG = [
+    (0, 0, 0), (0, 0, 2), (0, 0, 4), (0, 0, 6),      # saddl2 saddw2
+    (0, 0, 8), (0, 0, 10), (0, 0, 12), (0, 0, 14),    # addhn2 sabal2
+    (0, 1, 0), (0, 1, 2), (0, 1, 4), (0, 1, 6),
+    (0, 1, 8), (0, 1, 10), (0, 1, 12), (0, 1, 14),
+    (0, 2, 0), (0, 2, 2), (0, 2, 4), (0, 2, 6),
+    (0, 2, 8), (0, 2, 10), (0, 2, 12), (0, 2, 14),
+    (0, 0, 16), (0, 0, 20), (0, 0, 24),               # smlal2 smlsl2 smull2
+    (0, 1, 16), (0, 1, 20), (0, 1, 24),
+    (0, 2, 16), (0, 2, 20), (0, 2, 24),
+    (1, 0, 0), (1, 0, 2), (1, 0, 4), (1, 0, 6),      # uaddl2 uaddw2
+    (1, 0, 8), (1, 0, 10), (1, 0, 12), (1, 0, 14),    # raddhn2 uabal2
+    (1, 1, 0), (1, 1, 2), (1, 1, 4), (1, 1, 6),
+    (1, 1, 8), (1, 1, 10), (1, 1, 12), (1, 1, 14),
+    (1, 2, 0), (1, 2, 2), (1, 2, 4), (1, 2, 6),
+    (1, 2, 8), (1, 2, 10), (1, 2, 12), (1, 2, 14),
+    (1, 0, 16), (1, 0, 20), (1, 0, 24),               # umlal2 umlsl2 umull2
+    (1, 1, 16), (1, 1, 20), (1, 1, 24),
+    (1, 2, 16), (1, 2, 20), (1, 2, 24),
+]
+
+# Shift-by-immediate (U, op5) -> shift group; element size comes from
+# v = immh:immb (bits[22:16]): esize = 8 << (msb(v)-3), v in [8<<e,16<<e).
+# ec printed = e. Narrow ops (op5 16..19, U1 16..19) and long
+# (op5 20) have no .d form (e<3); accumulating/rounding/inserts and
+# plain shifts allow e 0..3 (.d needs Q==1).
+_NEON_SHIFT = [
+    (0, 0), (0, 2), (0, 4), (0, 6), (0, 10), (0, 14),   # sshr ssra srshr
+    (0, 16), (0, 17), (0, 18), (0, 19), (0, 20),        # shrn rshrn sq*
+    (1, 0), (1, 2), (1, 4), (1, 6), (1, 8), (1, 10),
+    (1, 12), (1, 14),
+    (1, 16), (1, 17), (1, 18), (1, 19), (1, 20),        # sqshrun sqrshrun
+]
+_NEON_SHIFT_NARROW = {16, 17, 18, 19, 20}
+
+# Indexed element (U, op5) integer ops; sz in {1,2} (.h/.s elements).
+_NEON_IDX = [
+    (0, 4), (0, 5), (0, 6), (0, 7),      # smlal sqdmlal
+    (0, 12), (0, 13), (0, 14), (0, 15),   # smlsl sqdmlsl
+    (0, 16), (0, 17),                     # mul
+    (0, 20), (0, 21),                     # smull
+    (0, 22), (0, 23),                     # sqdmull
+    (0, 24), (0, 25),                     # sqdmulh
+    (0, 26), (0, 27),                     # sqrdmulh
+    (1, 0), (1, 1), (1, 8), (1, 9),        # mla mls
+    (1, 4), (1, 5),                       # umlal
+    (1, 12), (1, 13),                     # umlsl
+    (1, 20), (1, 21),                     # umull
+    # sqrdmlah/sqrdmlsh (op5 26,27,30,31) excluded: Unicorn 2.1.4 raises
+    # UC_ERR_INSN_INVALID on all of them (re-probed) — oracle gap.
+]
+
+# Permute op6 values (U=0): uzp1/trn1/zip1 and *2 forms.
+_NEON_PERM_OP6 = [6, 10, 14, 22, 26, 30]
+
+# Copy-group op6 (U=0, sz=0): 1=dup elem, 3=dup GPR, 7=mov GPR->elem,
+# 11=smov, 15=umov (imm5 = element code, see vecImm5Elem).
+
+
+def _neon_elem_imm5(esz, idx):
+    """imm5 for copy-group element ops: esize = 8 << ctz(imm5)."""
+    return ((idx & 0x1F) << (esz + 1)) | (1 << esz)
+
+
+def gen_neon_ts(rng):
+    U = rng.randrange(2)
+    sz = rng.randrange(4)
+    Q = 1 if (sz == 3 or rng.random() < 0.7) else 0
+    if sz == 3:
+        Q = 1
+    elif sz != 3 and Q == 0 and sz == 3:
+        Q = 1
+    opc = rng.choice(_NEON_TS[U][sz])
+    return ('w', neon_ts(Q, U, sz, rr(rng), opc, rr(rng), rr(rng)))
+
+
+def gen_neon_misc(rng):
+    Rn, Rd = rr(rng), rr(rng)
+    if rng.random() < 0.45:
+        U, sz, opc, b16 = rng.choice(_NEON_MISC_FIXED)
+        # reductions (b16 16/17) need >= 2 elements of the wide kind:
+        # sz==2 requires Q==1; sz==3 has no reduction forms (not listed).
+        Q = 1 if (sz == 2 and b16 >= 16) or rng.random() < 0.7 else 0
+        if sz == 3:
+            Q = 1
+        return ('w', neon_misc(Q, U, sz, opc, b16, Rn, Rd))
+    U, sz, opc = rng.choice(_NEON_MISC_LONG)
+    Q = rng.randrange(2)
+    if sz == 3:
+        Q = 1
+    return ('w', neon_misc(Q, U, sz, opc, rr(rng), Rn, Rd))
+
+
+def gen_neon_shiftimm(rng):
+    U, op5 = rng.choice(_NEON_SHIFT)
+    narrow = op5 in _NEON_SHIFT_NARROW
+    emax = 2 if narrow else 3
+    e = rng.randrange(emax + 1)
+    Q = 1 if (e == 3 or rng.random() < 0.7) else 0
+    lo, hi = 8 << e, 16 << e
+    v = rng.randrange(lo, hi)
+    return ('w', neon_shiftimm(Q, U, v, op5, rr(rng), rr(rng)))
+
+
+def gen_neon_idx(rng):
+    U, op5 = rng.choice(_NEON_IDX)
+    sz = rng.choice([1, 2])
+    Q = rng.randrange(2)
+    L = rng.randrange(2)
+    M = rng.randrange(2)
+    rm4 = rng.randrange(16)
+    return ('w', neon_idx(Q, U, sz, L, M, rm4, op5, rr(rng), rr(rng)))
+
+
+def gen_neon_modimm(rng):
+    # movi/mvni (U 0/1) and orr/bic (cmode 0xC/0xD, U selects logic op);
+    # cmode 15 is fmov — excluded (FP).
+    Q = rng.randrange(2)
+    U = rng.randrange(2)
+    cmode = rng.choice([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+                        12, 13, 14])
+    b11 = 0 if cmode != 15 else 0
+    imm8 = rng.randrange(8)
+    abc = rng.randrange(32)
+    return ('w', neon_modimm(Q, U, imm8, cmode, b11, abc, rr(rng)))
+
+
+def gen_neon_perm(rng):
+    kind = rng.random()
+    Q = rng.randrange(2)
+    Rn, Rd = rr(rng), rr(rng)
+    if kind < 0.45:
+        # uzp/trn/zip (U=0); sz==3 (.2d) needs Q==1.
+        sz = rng.randrange(4)
+        if sz == 3:
+            Q = 1
+        return ('w', neon_perm(Q, 0, sz, rr(rng),
+                               rng.choice(_NEON_PERM_OP6), Rn, Rd))
+    if kind < 0.60:
+        # ext (U=1, sz=0): op6 = index<<1, index 0..15.
+        return ('w', neon_perm(1, 1, 0, rr(rng),
+                               rng.randrange(16) << 1, Rn, Rd))
+    if kind < 0.80:
+        # Copy group U=0 sz=0: dup elem / dup GPR / ins / smov / umov.
+        op6 = rng.choice([1, 3, 7, 11, 15])
+        # imm5 element code: .b idx0..15, .h 0..7, .s 0..3, .d 0..1 —
+        # the index must fit the arrangement's lane count.
+        esz = rng.choice([0, 1, 2])
+        lanes = (16 if Q else 8) >> esz
+        idx = rng.randrange(min(lanes, {0: 16, 1: 8, 2: 4, 3: 2}[esz]))
+        imm5 = _neon_elem_imm5(esz, idx)
+        # umov (op6=15): Q==0 -> esz<3, Q==1 -> esz==3 only.
+        if op6 == 15:
+            if Q == 0:
+                esz = rng.choice([0, 1, 2])
+                lanes = 8 >> esz
+                idx = rng.randrange(lanes)
+            else:
+                esz, idx = 3, rng.randrange(2)
+            imm5 = _neon_elem_imm5(esz, idx)
+        # smov (op6=11): no .d form; Unicorn 2.1.4 also rejects the
+        # .s-element form at Q==0 (.2s source) — oracle gap, keep esz<2.
+        if op6 == 11 and (esz == 3 or (esz == 2 and Q == 0)):
+            esz = rng.choice([0, 1])
+            idx = rng.randrange(8 >> esz)
+            imm5 = _neon_elem_imm5(esz, idx)
+        return ('w', neon_perm(Q, 0, 0, imm5, op6, Rn, Rd))
+    # tbl/tbx: U=0 sz=0; op6 in {0,8,16,24} tbl / {4,12,20,28} tbx
+    # selects 1..4 table registers; bits[20:16] = index length-1? The
+    # decoder derives nreg from op6>>3 and treats bits[20:16] as the
+    # table-length field — keep it small (0..3) for sanity.
+    nreg = rng.randrange(1, 5)
+    op6 = (nreg - 1) * 8 + (4 if rng.random() < 0.5 else 0)
+    return ('w', neon_perm(Q, 0, 0, rng.randrange(4), op6, Rn, Rd))
+
+
+def gen_neon_ldst(rng):
+    """AdvSIMD structure load/store (single + multiple + broadcast)."""
+    Q = rng.randrange(2)
+    L = rng.randrange(2)                      # 1 = load, 0 = store
+    rn = 31 if rng.random() < 0.35 else rr(rng)   # field31 = SP
+    rt = rr(rng)
+    # writeback mode: none / post-index imm (rm=31) / post-index reg
+    wb = rng.random()
+    if wb < 0.45:
+        wbf, rm = 0, 0
+    elif wb < 0.75:
+        wbf, rm = 1, 31
+    else:
+        wbf, rm = 1, rr(rng)
+    if rng.random() < 0.55:
+        # Multiple structures: opc4 in {0,2,4,6,7,8,0xA}; sz2 = elemsize.
+        opc4 = rng.choice([0, 2, 4, 6, 7, 8, 0xA])
+        return ('w', neon_ldst(Q, L, wbf, 0, rm, 0, opc4,
+                               rng.randrange(4), rn, rt))
+    # Single structure / broadcast.
+    if rng.random() < 0.18:
+        # Broadcast ld1r-ld4r: loads only; opc4 0xC -> 1/2 regs,
+        # 0xE -> 3/4 regs (R bit selects the +1).
+        if not L:
+            L = 1
+        R = rng.randrange(2)
+        opc4 = rng.choice([0xC, 0xE])
+        return ('w', neon_ldst(Q, L, wbf, R, rm, 1, opc4,
+                               rng.randrange(4), rn, rt))
+    # Lane structure: pick element group then valid lane fields.
+    grp = rng.randrange(3)                    # 0=.b 1=.h 2=.s/.d
+    R = rng.randrange(2) if rng.random() < 0.4 else 0
+    if grp == 0:
+        # opc3 in {0,1} (.b); opc4 = opc3 | S<<2 ... opc4 bits =
+        # {opc3[2:0],S}: opc3 = opc4>>1, S = opc4&1.
+        opc3 = rng.randrange(2)
+        S = rng.randrange(2)
+        opc4 = (opc3 << 1) | S
+        sz2 = rng.randrange(4)                # lane low bits
+    elif grp == 1:
+        # .h: opc3 in {2,3}; bit10 (sz2&1) must be 0.
+        opc3 = rng.choice([2, 3])
+        S = rng.randrange(2)
+        opc4 = (opc3 << 1) | S
+        sz2 = rng.choice([0, 2])
+    else:
+        # .s/.d: opc3 in {4,5}; bit11 (sz2&2) must be 0.
+        opc3 = rng.choice([4, 5])
+        S = rng.randrange(2)
+        opc4 = (opc3 << 1) | S
+        if rng.random() < 0.5:
+            sz2 = 0                          # .s: lane = 2Q+S
+        else:
+            sz2 = 1                          # .d: requires S==0
+            S = 0
+            opc4 = (opc3 << 1) | S
+    return ('w', neon_ldst(Q, L, wbf, R, rm, 1, opc4, sz2, rn, rt))
+
+
+def gen_neon(rng):
+    r = rng.random()
+    if r < 0.28:
+        return gen_neon_ts(rng)
+    if r < 0.44:
+        return gen_neon_misc(rng)
+    if r < 0.56:
+        return gen_neon_shiftimm(rng)
+    if r < 0.68:
+        return gen_neon_idx(rng)
+    if r < 0.76:
+        return gen_neon_modimm(rng)
+    if r < 0.86:
+        return gen_neon_perm(rng)
+    return gen_neon_ldst(rng)
+
+
 def gen_ctl(rng):
     kind = rng.random()
     if kind < 0.30:
@@ -684,14 +1066,16 @@ def gen_insn(rng):
         # cond 15 (nv) = AL in A64 — engines agree (verified).
         return ('w', csel(rng.randrange(2), variant >> 1, variant & 1,
                           rng.randrange(16), rr(rng), rr(rng), rr(rng)))
-    if r < 0.82:
+    if r < 0.80:
         return gen_ls(rng)
-    if r < 0.86:
+    if r < 0.84:
         return gen_pair(rng)
-    if r < 0.89:
+    if r < 0.87:
         return gen_exclusive(rng)
-    if r < 0.94:
+    if r < 0.91:
         return gen_ctl(rng)
+    if r < 0.97:
+        return gen_neon(rng)
     if rng.random() < 0.5:
         return ('w', movewide(rng.randrange(2), rng.choice([0, 2]), 0,
                               rng.randrange(4096), rr(rng)))
@@ -790,7 +1174,8 @@ def gen_program(rng, n_insns):
 # Initial register state.
 # ---------------------------------------------------------------------------
 def gen_regs(rng):
-    """Returns (xregs[31] for x0..x30, sp). x30 slot = HALT_ADDR."""
+    """Returns (xregs[31] for x0..x30, sp, vinit[32] of (lo,hi)).
+    x30 slot = HALT_ADDR."""
     xregs = [0] * 31
     for i in range(30):
         r = rng.random()
@@ -810,22 +1195,42 @@ def gen_regs(rng):
     xregs[30] = HALT_ADDR
     # sp: inside the data tail, 16-byte aligned, deterministic-ish.
     sp = MEM_BASE + MEM_SIZE - 0x100 - 16 * rng.randrange(0, 8)
-    return xregs, sp
+    # v0..v31 initial state: random 128-bit patterns so NEON results are
+    # observable in the compared register file (both engines start from
+    # the same values; scalar-only programs never touch them).
+    vinit = []
+    for _ in range(32):
+        r = rng.random()
+        if r < 0.55:
+            vinit.append((rng.getrandbits(64), rng.getrandbits(64)))
+        elif r < 0.80:
+            # small lane values: exercises saturating/compare edge cases
+            vinit.append((rng.getrandbits(32), rng.getrandbits(32)))
+        else:
+            # all-ones/all-zero lanes: shift/extend extremes
+            vinit.append((rng.choice([0, MASK64]),
+                          rng.choice([0, MASK64])))
+    return xregs, sp, vinit
 
 
 # ---------------------------------------------------------------------------
 # Case file writer (format documented in arm64_emu_run.cpp).
 # ---------------------------------------------------------------------------
-def write_case(path, xregs, sp, code, step_limit, seed):
+def write_case(path, xregs, sp, vinit, code, step_limit, seed):
     # magic+reserved, mem_base, mem_size, code_off, code_len (4 u64)
     # xregs[31], sp, step_limit, mem_seed, exec_size = 312-byte header
+    # vinit[32][2] (lo,hi per v reg) = 512 more bytes -> 824-byte header
     hdr = struct.pack('<2I', MAGIC, 0)
     hdr += struct.pack('<4Q', MEM_BASE, MEM_SIZE, CODE_OFF, len(code))
     hdr += struct.pack('<31Q', *xregs)
     hdr += struct.pack('<Q', sp)
     hdr += struct.pack('<2I', step_limit, seed)
     hdr += struct.pack('<Q', EXEC_SIZE)
-    assert len(hdr) == 312
+    flat_v = []
+    for lo, hi in vinit:
+        flat_v += [lo, hi]
+    hdr += struct.pack('<64Q', *flat_v)
+    assert len(hdr) == 824
     with open(path, 'wb') as f:
         f.write(hdr)
         f.write(code)
@@ -884,6 +1289,9 @@ def run_libdc(workdir, emu_path):
                 cur['regs'] = [int(x, 16) for x in parts[1:]]
             elif key == 'MEMHASH':
                 cur['memhash'] = int(parts[1], 16)
+            elif key == 'VREGS':
+                # 64 hex words: v0.lo v0.hi v1.lo v1.hi ... v31.hi
+                cur['vregs'] = [int(x, 16) for x in parts[1:]]
             elif key == 'ERROR':
                 cur['outcome'] = 'RUNNER_ERROR'
     return results
@@ -915,6 +1323,17 @@ def compare(tag, ours, uni):
     if ours['memhash'] != uni['memhash']:
         diffs.append('memhash libdc=%016x unicorn=%016x'
                      % (ours['memhash'], uni['memhash']))
+    # 128-bit vector file: ours['vregs'] is [lo,hi]*32, uni['vregs'] the
+    # same layout built from Unicorn's Q0..Q31 reads.
+    if ours.get('vregs') and uni.get('vregs'):
+        bad = [i for i in range(64)
+               if ours['vregs'][i] != uni['vregs'][i]]
+        if bad:
+            i = bad[0]
+            diffs.append('vregs differ at word %d (v%d.%s) '
+                         'libdc=%016x unicorn=%016x'
+                         % (i, i // 2, 'lo' if i % 2 == 0 else 'hi',
+                            ours['vregs'][i], uni['vregs'][i]))
     return diffs
 
 
@@ -953,14 +1372,14 @@ def main():
         rng = random.Random((args.seed ^ (i * 0x9E3779B1)) & 0xFFFFFFFF)
         n = rng.randrange(args.min_insns, args.max_insns + 1)
         code, meta = gen_program(rng, n)
-        xregs, sp = gen_regs(rng)
+        xregs, sp, vinit = gen_regs(rng)
         seed = seeds[i % len(seeds)]
         name = 'case_%05d.bin' % i
         path = os.path.join(workdir, name)
-        write_case(path, xregs, sp, code, args.steps, seed)
+        write_case(path, xregs, sp, vinit, code, args.steps, seed)
         total_insns += meta
-        uni_results[name] = run_unicorn(xregs, sp, code, args.steps,
-                                        patterns[seed])
+        uni_results[name] = run_unicorn(xregs, sp, vinit, code,
+                                        args.steps, patterns[seed])
         hist[uni_results[name]['outcome']] = \
             hist.get(uni_results[name]['outcome'], 0) + 1
 
@@ -1000,7 +1419,7 @@ def main():
     return 1 if failures else 0
 
 
-def run_unicorn(xregs, sp, code, step_limit, pattern):
+def run_unicorn(xregs, sp, vinit, code, step_limit, pattern):
     """Execute one case under Unicorn (UC_ARCH_ARM64)."""
     uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
     # Executable head (all perms), then a READ|WRITE-only tail: control
@@ -1035,6 +1454,9 @@ def run_unicorn(xregs, sp, code, step_limit, pattern):
         uc.reg_write(xreg(i), xregs[i])
     uc.reg_write(UC_ARM64_REG_X30, HALT_ADDR)
     uc.reg_write(UC_ARM64_REG_SP, sp)
+    for i in range(32):
+        lo, hi = vinit[i]
+        uc.reg_write(qreg(i), (hi << 64) | lo)
     uc.reg_write(UC_ARM64_REG_NZCV, 0)   # emu starts all flags at 0
     # Per-insn stepping + TB flush (see the smc note above). until=
     # HALT_ADDR still applies per step; the explicit pc check mirrors
@@ -1062,6 +1484,11 @@ def run_unicorn(xregs, sp, code, step_limit, pattern):
     x.append(uc.reg_read(UC_ARM64_REG_X30) & MASK64)
     nzcv = uc.reg_read(UC_ARM64_REG_NZCV)
     flags = (nzcv >> 28) & 0xF          # N<<3|Z<<2|C<<1|V, same packing
+    # Full 128-bit vector file, lo/hi word order matching the runner.
+    vregs = []
+    for i in range(32):
+        q = uc.reg_read(qreg(i))
+        vregs += [q & MASK64, (q >> 64) & MASK64]
     # Read the two mappings separately (mem_read can't span them).
     mem = bytes(uc.mem_read(MEM_BASE, EXEC_SIZE)) + \
         bytes(uc.mem_read(MEM_BASE + EXEC_SIZE, MEM_SIZE - EXEC_SIZE))
@@ -1069,6 +1496,7 @@ def run_unicorn(xregs, sp, code, step_limit, pattern):
         'outcome': outcome,
         'pc': uc.reg_read(UC_ARM64_REG_PC) & MASK64,
         'regs': x + [uc.reg_read(UC_ARM64_REG_SP) & MASK64, flags],
+        'vregs': vregs,
         'memhash': fnv1a(mem),
         'smc': smc['hit'],
     }

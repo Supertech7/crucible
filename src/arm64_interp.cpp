@@ -95,10 +95,14 @@ uint64_t popcN(uint64_t v, unsigned bits) {
     while (v) { n += static_cast<unsigned>(v & 1); v >>= 1; }
     return n;
 }
-// ARM cls: redundant sign bits = clz(v ^ (v << 1)) within `bits`.
+// ARM cls: redundant sign bits = clz(v ^ (v << 1)) within `bits`,
+// EXCLUDING the sign bit itself — the all-zero operand therefore yields
+// bits-1, not bits (verified vs Unicorn: vector cls .8b of 0 -> 7,
+// scalar cls x?,xzr -> 63).
 uint64_t clsN(uint64_t v, unsigned bits) {
     v &= maskBits(bits);
-    return clzN(v ^ ((v << 1) & maskBits(bits)), bits);
+    const uint64_t y = v ^ ((v << 1) & maskBits(bits));
+    return y ? clzN(y, bits) : (bits ? bits - 1 : 0);
 }
 
 // Reflected CRC (poly 0xEDB88320) over the low `nbytes` of `data`,
@@ -372,6 +376,35 @@ int Arm64Emu::stepExec(uint64_t stepBudget) {
         (insn.op == arm64::Op::Cas || insn.op == arm64::Op::Atomic ||
          (insn.op == arm64::Op::Exclusive && insn.isLoad));
     if (alignCheck) {
+        // The lifter stages base/operand snapshots into scratch pseudo-
+        // registers (arm64_lift.cpp kArmTmp/kArmTmp2 = 0x1000/0x1001) via
+        // leading Assign stmts. This pre-check evaluates address exprs
+        // BEFORE stmt execution, so Reg(kArmTmp) inside them would read
+        // stale scratch state — run the leading pure scratch assigns
+        // first. (Values containing Loads are left for execStmt.)
+        constexpr uint32_t kArmTmp = 0x1000;
+        constexpr uint32_t kArmTmp2 = 0x1001;
+        auto pureScratch = [](const ExprPtr& e,
+                              const auto& self) -> bool {
+            if (!e) return true;
+            if (e->kind == Expr::Kind::Load) return false;
+            if (!self(e->lhs, self) || !self(e->rhs, self) ||
+                !self(e->selElse, self)) return false;
+            for (const auto& a : e->args)
+                if (!self(a, self)) return false;
+            return true;
+        };
+        for (const Stmt& s : lifted.stmts) {
+            if (s.kind == StmtKind::Assign && s.value &&
+                (s.dst == kArmTmp || s.dst == kArmTmp2) &&
+                pureScratch(s.value, pureScratch)) {
+                uint64_t v = 0;
+                if (!evalExprDepth(s.value, v, 0)) break;
+                setReg(s.dst, v);
+            } else {
+                break;   // scratch assigns are always emitted first
+            }
+        }
         // For exclusive loads, gather every Load address and check the
         // LOWEST one against the pair width (the second element's
         // element-alignment follows from the pair rule).
@@ -1400,6 +1433,15 @@ unsigned exprNatBits(const ExprPtr& e) {
             if (e->binOp == BinOp::MulH || e->binOp == BinOp::MulHSU ||
                 e->binOp == BinOp::MulHU)
                 return 64;
+            // Shift result width is the VALUE operand's width, not the
+            // wider of the two: IR folds (x+x -> x*2 -> x<<1) attach a
+            // 64-bit Imm shift amount to narrow lane operands, and taking
+            // max() here would inflate lane exprs to 64 bits and corrupt
+            // the enclosing Concat lane stride.
+            if (e->binOp == BinOp::Shl || e->binOp == BinOp::Shr ||
+                e->binOp == BinOp::Sar)
+                return std::min<unsigned>(
+                    256, exprNatBits(e->lhs));
             return std::min<unsigned>(
                 256, std::max(exprNatBits(e->lhs),
                               exprNatBits(e->rhs)));
@@ -1595,6 +1637,7 @@ inline int64_t sextN(uint64_t v, unsigned w) {
     return static_cast<int64_t>(((v & maskBits(w)) ^ s) - s);
 }
 inline uint64_t satS(int64_t v, unsigned w) {
+    if (w >= 64) return static_cast<uint64_t>(v);   // full int64 range
     const int64_t lo = -(int64_t{1} << (w - 1));
     const int64_t hi = (int64_t{1} << (w - 1)) - 1;
     if (v < lo) return static_cast<uint64_t>(lo) & maskBits(w);
@@ -1849,7 +1892,13 @@ bool Arm64Emu::evalWide(const ExprPtr& e, uint64_t out[4], int depth) {
                 std::memcpy(out, r.w, sizeof(r.w));
                 return true;
             }
-            unsigned ow = std::max(na, nb);
+            // Shifts compute at the VALUE operand's width: a 64-bit Imm
+            // shift amount must not widen a narrow lane result (the
+            // x+x -> x*2 -> x<<1 fold produces exactly that shape).
+            unsigned ow = (e->binOp == BinOp::Shl ||
+                           e->binOp == BinOp::Shr ||
+                           e->binOp == BinOp::Sar)
+                              ? na : std::max(na, nb);
             if (ow == 0 || ow > 64) ow = 64;
             uint64_t r = 0;
             if (!wideBinInt(e->binOp, a[0], b[0], ow, r)) {
@@ -2209,16 +2258,23 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
     if (in.op == arm64::Op::VecPermute) {
         if (m == "tbl" || m == "tbx") {
             const uint32_t nreg = (in.opc >> 3) + 1;
-            const int bytes = Q ? 16 : 8;
+            // Table registers always contribute all 16 bytes each —
+            // Q only selects the Vd/Vm width (verified vs Unicorn:
+            // tbx .8b indexes reach into byte 15 of each table reg).
+            const int tstride = 16;
+            const int dbytes = Q ? 16 : 8;
             const bool isTbx = (m == "tbx");
-            for (int j = 0; j < bytes; ++j) {
+            for (int j = 0; j < dbytes; ++j) {
                 const uint64_t idx = w256lane(vm, j, 8);
                 uint64_t acc = isTbx ? w256lane(vd, j, 8) : 0;
-                for (int k = 0; k < static_cast<int>(nreg) * bytes; ++k) {
+                for (int k = 0; k < static_cast<int>(nreg) * tstride;
+                     ++k) {
                     if (idx == static_cast<uint64_t>(k)) {
                         const W256& t =
-                            (k / bytes == 0) ? vn : V((in.rn + k / bytes) & 31);
-                        acc = w256lane(t, k % bytes, 8);
+                            (k / tstride == 0)
+                                ? vn
+                                : V((in.rn + k / tstride) & 31);
+                        acc = w256lane(t, k % tstride, 8);
                     }
                 }
                 w256put(res, j, 8, acc);
@@ -2312,9 +2368,12 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
                     }
                     r = (m == "sqrshrn") ? satS(t, eb) : satU(t, eb);
                 } else if (m == "uqshrn") {
-                    r = (s >= 64) ? 0 : ((a >> s) & dmask);
+                    // unsigned saturating narrow: clamp, don't truncate.
+                    const uint64_t t = (s >= 64) ? 0 : (a >> s);
+                    r = (t > dmask) ? dmask : t;
                 } else {  // uqrshrn
-                    r = rshiftRnd(a, s) & dmask;
+                    const uint64_t t = rshiftRnd(a, s);
+                    r = (t > dmask) ? dmask : t;
                 }
                 if (Q) {
                     w256put(res, dbase + i, eb, r);
@@ -2408,8 +2467,21 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
                     if (isLeft) {
                         t = (sh >= 64) ? 0 : ((a << sh) & laneM);
                     } else if (eff >= eb) {
-                        t = sgnSh ? (sextN(a, eb) < 0 ? laneM : 0)
-                                  : 0;
+                        // eff == eb (the only reachable case). Plain
+                        // shifts give sign-fill/zero; ROUNDING shifts
+                        // still add 2^(eb-1) first:
+                        //   srshr: (sa + 2^(eb-1)) >> eb == 0 for every
+                        //          in-range sa (verified vs Unicorn:
+                        //          srshr v.2d,#64 -> 0 even for -1).
+                        //   urshr: 1 iff the top bit of v is set.
+                        if (!rnd) {
+                            t = sgnSh ? (sextN(a, eb) < 0 ? laneM : 0)
+                                      : 0;
+                        } else if (sgnSh) {
+                            t = 0;
+                        } else {
+                            t = (a >> (eb - 1)) & 1;
+                        }
                     } else if (sgnSh) {
                         // Signed (possibly rounding) right shift; the
                         // i128 path avoids the sa+half overflow at eb=64.
@@ -2440,6 +2512,8 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
                 return true;
             }
             // Shift-and-insert (sri/sli): preserve part of old vd.
+            //   sli: result = (vn << sh) | (vd & low-sh-bits)
+            //   sri: result = (vn >> sh) | (vd & top-sh-bits)
             if (m == "sri" || m == "sli") {
                 const bool isLeft = (m == "sli");
                 for (int i = 0; i < lanes; ++i) {
@@ -2447,24 +2521,19 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
                     const uint64_t d = w256lane(vd, i, eb);
                     uint64_t t;
                     if (sh <= 0) {
-                        t = d;
+                        // sli #0 inserts the whole source; sri never
+                        // encodes shift 0.
+                        t = isLeft ? (a & laneM) : (d & laneM);
                     } else if (sh >= eb) {
-                        // full-width shift: result is all preserved bits
-                        // for sli (high eb bits = whole lane) or sign/
-                        // zero fill for sri — ARM saturates sh<=esize.
-                        if (isLeft) {
-                            t = d & laneM;
-                        } else {
-                            t = sgnSh ? (sextN(a, eb) < 0 ? laneM : 0)
-                                      : 0;
-                        }
+                        // Shift covers the whole element: nothing of
+                        // vn survives, all of vd is preserved.
+                        t = d & laneM;
                     } else if (isLeft) {
-                        const uint64_t keep =
-                            laneM ^ ((uint64_t{1} << (eb - sh)) - 1);
+                        const uint64_t keep = (uint64_t{1} << sh) - 1;
                         t = ((a << sh) & laneM) | (d & keep);
                     } else {
                         const uint64_t keep =
-                            (uint64_t{1} << sh) - 1;
+                            laneM ^ ((uint64_t{1} << (eb - sh)) - 1);
                         t = ((a >> sh) & laneM) | (d & keep);
                     }
                     w256put(res, i, eb, t & laneM);
@@ -2611,7 +2680,7 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
                 return false;
             }
             const int seb = 16 << (isz - 1);
-            const int n = 128 / seb;
+            const int n = (Q ? 128 : 64) / seb;
             for (int i = 0; i < n; ++i) {
                 const uint64_t a = w256lane(vn, i, seb);
                 const uint64_t b = w256lane(vm, idx, seb);
@@ -2652,7 +2721,7 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
                 return false;
             }
             const int feb = isz == 0 ? 16 : (isz == 2 ? 32 : 64);
-            const int n = 128 / feb;
+            const int n = (Q ? 128 : 64) / feb;
             for (int i = 0; i < n; ++i) {
                 uint64_t av = w256lane(vn, i, feb);
                 uint64_t bv = w256lane(vm, idx, feb);
@@ -2827,17 +2896,23 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
         }
         // Integer three-same.
         // Logical bit-select (bsl/bit/bif): byte lanes, mask = old vd.
+        // The size field is part of the opcode selection (it picks
+        // bsl/bit/bif/eor in the table) — the operation is always
+        // byte-wise regardless of its value.
         if (m == "bsl" || m == "bit" || m == "bif") {
-            if (sz != 0) { lastError_ = "arm64 emu: bsl size"; return false; }
             const int bl = Q ? 16 : 8;
             for (int i = 0; i < bl; ++i) {
                 const uint64_t d = w256lane(vd, i, 8);
                 const uint64_t n = w256lane(vn, i, 8);
                 const uint64_t mm = w256lane(vm, i, 8);
                 uint64_t r;
-                if (m == "bsl") r = (d & mm) | (n & ~mm);
-                else if (m == "bit") r = (d & ~n) | (mm & n);
-                else r = (d & n) | (mm & ~n);
+                // bsl: old vd IS the mask -> (vn&vd)|(vm&~vd)
+                // bit: mask=vm, insert vn where vm=1 -> (vn&vm)|(vd&~vm)
+                // bif: mask=~vm -> (vn&~vm)|(vd&vm)
+                // (operand roles verified against Unicorn)
+                if (m == "bsl") r = (n & d) | (mm & ~d);
+                else if (m == "bit") r = (n & mm) | (d & ~mm);
+                else r = (n & ~mm) | (d & mm);
                 w256put(res, i, 8, r);
             }
             std::memcpy(out, res.w, sizeof(res.w));
@@ -3045,6 +3120,18 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
             std::memcpy(out, res.w, sizeof(res.w));
             return true;
         }
+        // pmul: carry-less multiply per byte element, low 8 bits kept.
+        if (m == "pmul") {
+            for (int i = 0; i < lanes; ++i) {
+                const uint64_t a = w256lane(vn, i, eb) & 0xff;
+                const uint64_t b = w256lane(vm, i, eb) & 0xff;
+                w256put(res, i, eb, clmul32(static_cast<uint32_t>(a),
+                                            static_cast<uint32_t>(b)) &
+                                    laneM);
+            }
+            std::memcpy(out, res.w, sizeof(res.w));
+            return true;
+        }
         lastError_ = "arm64 emu: unsupported three-same op";
         return false;
     }
@@ -3206,38 +3293,53 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
             m == "neg" || m == "sqabs" || m == "sqneg" || m == "mvn" ||
             m == "rbit" || m == "rev16" || m == "rev32" || m == "rev64" ||
             m == "suqadd" || m == "usqadd") {
-            // rbit/rev* are byte-chunk ops across the whole Q width.
+            // rbit/rev* semantics (ARM ARM):
+            //  * rbit: reverse the BITS within each esize element.
+            //  * rev16/32/64: reverse the ORDER of esize-bit elements
+            //    within each csize-bit container (csize = 16/32/64).
+            //    For esize==8 this degenerates to byte reversal, but
+            //    for wider elements the element order — not the byte
+            //    order — is reversed (verified vs Unicorn: rev32 .8h
+            //    swaps the halfwords inside each word).
             if (m == "rbit" || m == "rev16" || m == "rev32" ||
                 m == "rev64") {
-                const int total = Q ? 128 : 64;
-                const int chunk = m == "rbit" ? 8 :
-                                  m == "rev16" ? 16 :
-                                  m == "rev32" ? 32 : 64;
-                for (int c = 0; c < total; c += chunk) {
-                    const int nbytes = chunk / 8;
-                    uint64_t v = 0;
-                    for (int j = 0; j < nbytes; ++j) {
-                        const int eb2 = (c + j * 8 < total) ? 8 : 0;
-                        v |= w256lane(vn, (c + j * 8) / 8, 8)
-                             << (8 * (nbytes - 1 - j));
-                        (void)eb2;
-                    }
-                    // place back byte-by-byte
-                    for (int j = 0; j < nbytes; ++j)
-                        w256put(res, (c + j * 8) / 8, 8,
-                                (v >> (8 * j)) & 0xff);
+            if (m == "rbit") {
+                // RBIT (vector) exists ONLY as .8b/.16b — the sz field of
+                // its encoding slot does not select an element size
+                // (capstone/Unicorn: every other sz is UNDEFINED). Using
+                // seb here reversed bits within 16-bit "elements" for the
+                // .16b form (verified divergence).
+                const int rb = Q ? 16 : 8;
+                for (int i = 0; i < rb; ++i) {
+                    const uint64_t a = w256lane(vn, i, 8);
+                    uint64_t r = 0;
+                    for (int b2 = 0; b2 < 8; ++b2)
+                        if ((a >> b2) & 1ull)
+                            r |= uint64_t{1} << (7 - b2);
+                    w256put(res, i, 8, r);
                 }
-                std::memcpy(out, res.w, sizeof(res.w));
-                return true;
+            } else {
+                const int csize = m == "rev16" ? 16 :
+                                  m == "rev32" ? 32 : 64;
+                const int total = Q ? 128 : 64;
+                const int k = csize / seb;    // elements per container
+                for (int c = 0; c < total; c += csize) {
+                    for (int j = 0; j < k; ++j) {
+                        const uint64_t e =
+                            w256bits(vn, c + (k - 1 - j) * seb, seb);
+                        w256set(res, c + j * seb, seb, e);
+                    }
+                }
+            }
+            std::memcpy(out, res.w, sizeof(res.w));
+            return true;
             }
             for (int i = 0; i < lanesS; ++i) {
                 const uint64_t a = w256lane(vn, i, seb);
                 uint64_t r = 0;
                 if (m == "clz") r = clzN(a, seb);
                 else if (m == "cls") {
-                    // cls: redundant sign bits; use clz(v^(v<<1)) like
-                    // the scalar helper (clsN is file-local — replicate).
-                    r = clzN((a ^ ((a << 1) & smask)) & smask, seb);
+                    r = clsN(a, seb);
                 } else if (m == "cnt") r = popcN(a, 8);
                 else if (m == "abs") {
                     const int64_t s = sextN(a, seb);
@@ -3254,15 +3356,35 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
                 } else if (m == "mvn") {
                     r = ~a & smask;
                 } else {   // suqadd / usqadd: Vd = sat(Vd + Vn)
+                    // suqadd: signed Vd + unsigned Vn -> signed sat.
+                    // usqadd: unsigned Vd + signed Vn -> unsigned sat.
+                    // The sum needs 128 bits at seb==64 (.2d): an int64
+                    // add can overflow before saturation is applied.
                     const uint64_t b = w256lane(vd, i, seb);
                     if (m == "suqadd") {
-                        // signed saturating add? SUQADD is unsigned->
-                        // signed? ARM: SUQADD = signed saturating add of
-                        // unsigned... treat as signed sat add.
-                        r = satS(sextN(a, seb) + sextN(b, seb), seb);
+                        // signed Vd + UNSIGNED Vn: add the raw lane
+                        // pattern (zero-extended), not a sign-extended
+                        // int64 — values >= 2^63 must stay positive.
+                        I128 s = i128fromI64(sextN(b, seb));
+                        const uint64_t old = s.lo;
+                        s.lo += (a & smask);
+                        s.hi += (s.lo < old ? 1 : 0);
+                        r = i128sat(s, seb);
                     } else {
-                        r = satU(static_cast<int64_t>(
-                            (a & smask) + (b & smask)), seb);
+                        I128 s{b & smask, 0};
+                        s = i128addI64(s, sextN(a, seb));
+                        if (i128cmp(s, I128{0, 0}) < 0) {
+                            r = 0;
+                        } else if (seb >= 64) {
+                            // Positive sum < 2^65: hi==1 means it
+                            // exceeded the unsigned 64-bit range.
+                            r = (s.hi != 0) ? ~uint64_t{0} : s.lo;
+                        } else {
+                            const I128 bound =
+                                i128fromI64(static_cast<int64_t>(smask));
+                            r = (i128cmp(s, bound) > 0)
+                                    ? smask : (s.lo & smask);
+                        }
                     }
                 }
                 w256put(res, i, seb, r);
@@ -3514,8 +3636,14 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
                                 const uint64_t yy = y & smask;
                                 d = xx > yy ? xx - yy : yy - xx;
                             }
-                            const uint64_t av = w256lane(vd, i, deb);
-                            v = (d + av) & dmask2;
+                            // Only the *al (accumulate) forms add vd;
+                            // sabdl/uabdl produce just the widened
+                            // absolute difference.
+                            if (m == "sabal" || m == "uabal") {
+                                const uint64_t av = w256lane(vd, i, deb);
+                                d = (d + av) & dmask2;
+                            }
+                            v = d & dmask2;
                         } else if (m == "smlal" || m == "smlsl" ||
                                    m == "umlal" || m == "umlsl") {
                             // Widening multiply-accumulate: the seb x seb

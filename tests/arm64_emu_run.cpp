@@ -28,6 +28,9 @@
 //   u64 exec_size    bytes at the region start that are executable
 //                    (instruction fetches outside it fault, mirroring the
 //                    Python side's RX-vs-RW Unicorn mappings)
+//   u64 vinit[32][2] initial v0..v31 (lo,hi) — NEON coverage; the Python
+//                    side writes deterministic values and reads back the
+//                    full 128-bit file for comparison
 //   u8  code[code_len]
 //
 // Memory fill (shared with the Python side): the region is filled with
@@ -93,6 +96,7 @@ struct CaseResult {
     uint64_t regs[31] = {};   // x0..x30
     uint64_t sp = 0;
     uint32_t nzcv = 0;        // packed N<<3|Z<<2|C<<1|V
+    uint64_t vregs[32][2] = {};  // v0..v31 (lo,hi)
     uint64_t memhash = 0;
 };
 
@@ -135,7 +139,8 @@ bool runCase(const std::string& path, CaseResult& res, std::string& err) {
     //   288 u64 sp_init
     //   296 u32 step_limit, 300 u32 mem_seed
     //   304 u64 exec_size
-    //   312 code bytes
+    //   312 u64 vinit[32][2] (lo,hi per v register)
+    //   824 code bytes
     constexpr size_t kOffBase = 8;
     constexpr size_t kOffSize = 16;
     constexpr size_t kOffCodeOff = 24;
@@ -145,7 +150,8 @@ bool runCase(const std::string& path, CaseResult& res, std::string& err) {
     constexpr size_t kOffStepLimit = 296;
     constexpr size_t kOffMemSeed = 300;
     constexpr size_t kOffExecSize = 304;
-    constexpr size_t kCodeOff = 312;
+    constexpr size_t kOffVInit = 312;
+    constexpr size_t kCodeOff = 312 + 32 * 2 * 8;   // 824
     if (blob.size() < kCodeOff) {
         err = "file too small";
         return false;
@@ -212,6 +218,10 @@ bool runCase(const std::string& path, CaseResult& res, std::string& err) {
         emu.setX(i, rd64(kOffRegs + i * 8));   // x0..x29
     emu.setX(30, haltPc);                      // x30/lr = halt sentinel
     emu.setSp(rd64(kOffSp));
+    for (uint32_t i = 0; i < 32; ++i) {
+        emu.setV(i, rd64(kOffVInit + i * 16),
+                  rd64(kOffVInit + i * 16 + 8));
+    }
     const uint32_t limit = rd32(kOffStepLimit);
     const uint64_t execLo = memBase;
     const uint64_t execHi = memBase + execEnd;
@@ -273,6 +283,10 @@ bool runCase(const std::string& path, CaseResult& res, std::string& err) {
     res.steps = emu.steps();
     for (uint32_t i = 0; i < 31; ++i) res.regs[i] = emu.x(i);
     res.sp = emu.sp();
+    for (uint32_t i = 0; i < 32; ++i) {
+        res.vregs[i][0] = emu.vlo(i);
+        res.vregs[i][1] = emu.vhi(i);
+    }
     res.nzcv = (emu.flagN() ? 8u : 0u) | (emu.flagZ() ? 4u : 0u) |
                (emu.flagC() ? 2u : 0u) | (emu.flagV() ? 1u : 0u);
     // Final memory image: map() copies into emu regions, so read the
@@ -352,6 +366,13 @@ int main(int argc, char** argv) {
                         static_cast<unsigned long long>(r.sp), r.nzcv);
             std::printf("MEMHASH %016llx\n",
                         static_cast<unsigned long long>(r.memhash));
+            std::printf("VREGS");
+            for (uint32_t i = 0; i < 32; ++i) {
+                std::printf(" %016llx %016llx",
+                    static_cast<unsigned long long>(r.vregs[i][0]),
+                    static_cast<unsigned long long>(r.vregs[i][1]));
+            }
+            std::printf("\n");
         }
         if (!g_dumpmem.empty() && !g_lastImg.empty()) {
             const std::filesystem::path out =
