@@ -277,7 +277,11 @@ bool runCase(const std::string& path, CaseResult& res, std::string& err) {
             case 1:  outcome = "HALT"; break;
             case -2: outcome = "BUDGET"; break;
             case -3: outcome = "TRAP"; break;
-            case -4: outcome = "UNSUP"; break;
+            case -4: outcome = "UNSUP";
+                     if (g_trace)
+                         std::fprintf(stderr, "ERR %s\n",
+                                      emu.lastError().c_str());
+                     break;
             default: outcome = faultClass(emu, emu.pc(), execLo, execHi);
                      break;
         }

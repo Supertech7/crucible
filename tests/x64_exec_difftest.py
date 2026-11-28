@@ -23,86 +23,45 @@ reproducible; the work directory with all case files is preserved for
 repro.
 
 Deliberately excluded or restricted (each VERIFIED against Unicorn —
-these are genuine X64Emu/lifter divergences, not generator artifacts;
-src/ is out of scope for this change so the generator works around
-them):
-  * The accumulator-immediate ALU opcodes (04/05/0C/0D/.../3C/3D,
-    e.g. `sub rax,imm32` = 2D, `cmp rax,imm32` = 3D) — confirmed gap:
-    they lift to the unsupported marker while Unicorn executes them.
-    The equivalent 81 /n id / 83 /n ib group forms are generated
-    instead and cover the same semantics.
-  * CF/OF-producing ALU ops (add/adc/sbb/sub/cmp and the imm forms)
-    below 64-bit width — the lifter computes carry/overflow at 64-bit
-    width regardless of operand size, so e.g. `add eax,ebx` misses a
-    32-bit carry. Only w=64 forms are generated for those ops;
-    or/and/xor/test (which only clear CF/OF) stay at all widths.
-    NOTE: opcode 80 is the BYTE-only group form (operand size is fixed
-    at 8 no matter the REX.W), so even a "w=64" 80 /n emission is a
-    sub-64-bit op and hits the same bug — the CF/OF ops are restricted
-    to the 81 /n id and 83 /n ib forms.
-  * dec/neg below 64-bit width — same class of OF-width bug (verified
-    `dec eax`/`neg al`); inc/not are correct at every width and kept.
-  * sar — computes a LOGICAL shift right at every width (verified:
-    `sar rax,1` on 0x8000..0 yields 0x4000..0, i.e. shr semantics).
-    Excluded entirely.
-  * shr — broken for w in {8,16} at every register, and drops/miscomputes
-    OF for effective count==1 at w in {32,64} on every operand form
-    (register and memory — verified on rax, not just r8-r15) — excluded.
-    For count>1 OF is architecturally UNDEFINED and the engines disagree
-    on it (verified `shl eax,0x15`: lifter clears OF, Unicorn sets it),
-    so only count==1 shl is generated — the sole combination where
-    every flag is defined and verified correct at every width.
-  * xchg — only the 87 /r form is generated: the 90+rd accumulator
-    form (xchg rax, r64, any width) makes the lifter TRAP.
-  * jmp/call r/m64 with a MEMORY operand (incl. [rip+disp]) — the
-    lifter reports UNSUP while Unicorn performs the fetch; only the
-    register-indirect FF /2,/4 forms are generated.
-  * All rotates (rol/ror/rcl/rcr) — rol/ror wrongly write PF in the
-    lifter (rotates must not touch flags); rcl/rcr drop OF.
-  * imul (all forms) — CF/OF handling is imprecise.
-  * mul/div/idiv — 32-bit mul leaves rdx stale and div/idiv do not
-    model #DE (zero divisor => q=0/r=0 vs Unicorn UC_ERR_EXCEPTION).
-  * xadd/cmpxchg — xadd misses OF; cmpxchg fails to write eax with
-    the destination on the ZF=0 path.
-  * bsf/bsr/tzcnt/lzcnt/popcnt — flag side-effects are architecturally
-    undefined and Unicorn's BMI forms are quirky (observed ZF
-    tracking the result value), so no two engines can be required to
-    agree.
-  * crc32 — the lifter uses poly 0xEDB88320 (zlib CRC-32) but the x86
-    crc32 instruction is CRC32C (Castagnoli); verified wrong result.
-  * movsx with a 64-bit destination — zero-extends instead of
-    sign-extending for BOTH src widths (verified `movsx r9,bpl` on
-    0x80 -> 0x80 not 0xffffffffffffff80; r/m16 verified earlier); every
-    movsx is coerced to a 32-bit destination.
-  * movsxd (0x63) — zero-extends r64,r/m32 instead of sign-extending
-    (verified `movsxd rax,ebx` on 0x80000001), and the memory form
-    reports UNSUP; excluded entirely.
-  * shld/shrd — excluded entirely: OF is architecturally undefined
-    for count>1 and the engines disagree on it (lifter clears, Unicorn
-    sets it — verified on imm and CL forms at w in {32,64}); the 16-bit
-    form also drops SF.
-  * loop/loope/loopne (E0/E1/E2) and jrcxz (E3) — the lifter's rcx!=0
-    exit test is broken: `loop $-2` with rcx=1 decrements rcx forever
-    past 0 (verified vs Unicorn), and jrcxz decrements rcx like the
-    loop family instead of leaving it untouched. Random 64-bit rcx
-    values mask the bug (the counter never reaches 0 within the step
-    budget), which is why it only surfaced on small-rcx cases.
-  * leave (C9) — the lifter omits the rsp=rbp step and just pops rbp
-    at the old rsp (verified); excluded.
-  * pop rsp (58+4 and 8F /0 with rm=rsp, any REX) — the lifter leaves
-    rsp = old_rsp + 8 instead of loading [rsp] (verified 48 5C and
-    bare 5C); push rsp is unaffected.
-  * pop r/m64 with an rsp-based destination EA — x86 computes the r/m
-    effective address AFTER rsp += 8, but the lifter uses the
-    pre-increment rsp (verified via memhash: `pop qword ptr [rsp]`
-    writes the popped value to [rsp_old] in dc vs [rsp_old+8] in
-    Unicorn); rsp-based pop destinations are excluded.
-  * xlat (D7) — the lifter reports UNSUP (verified).
-  * bt/bts/btr/btc with an IMMEDIATE bit index >= operand width —
-    the lifter TRAPs or writes the wrong bit even for REGISTER dst
-    (verified `bt eax,0x24` TRAPs, `bts ecx,0x25` corrupts ecx); the
-    register-index 0F A3 form wraps mod w correctly and stays. All
-    imm indices are restricted to < w.
+remaining genuine X64Emu/lifter divergences or oracle quirks; the
+generator works around them):
+  * All rotates (rol/ror/rcl/rcr) — Unicorn's OF is self-inconsistent:
+    for ror count==1 it sets OF where the architecture says 0
+    (verified `ror al,1` on 0x80 -> uni OF=1, dc OF=0), and rcl/rcr
+    drop OF on the lifter side too. Left ungenerated.
+  * shld/shrd — operand-size 16 diverges (count masking / dropped
+    SF); imm count==63 on 64-bit makes even Unicorn fault/misdecode;
+    OF is architecturally undefined for count>1 and the engines
+    disagree on it (verified `shrd ecx,eax,1` -> uni OF=1, dc OF=0).
+    Left ungenerated.
+  * Variable-count shifts (D3 /r with CL) — CF/OF are not modeled for
+    non-const counts (documented lifter limitation). Imm8 (C1) and
+    count==1 (D1) forms are generated at every width instead; all
+    flags are defined and verified there.
+  * Shift counts > 1 (imm forms) — OF is architecturically undefined
+    and Unicorn sets it where the lifter models 0 (verified
+    `shl eax,0x15`). Only count==1 is generated.
+  * bsf/bsr/tzcnt/lzcnt/popcnt — flag side-effects are
+    architecturally undefined and Unicorn's BMI forms are quirky
+    (observed ZF tracking the result value), so no two engines can
+    be required to agree.
+  * div/idiv (F6/F7 /6,/7) — #DE on divide-by-zero / quotient
+    overflow is not modeled by the lifter (Unicorn raises
+    UC_ERR_EXCEPTION; dc produces q=0/r=0 or garbage). mul and all
+    imul forms ARE generated — CF/OF and the undefined-but-mirrored
+    ZF/SF/PF are verified correct at every width.
+  * cmovcc with a memory source — the lifter skips the load when the
+    condition is false while Unicorn performs it (verified: a wild
+    source faults one engine but not the other); only register
+    sources are generated.
+  * movbe register-direct form (mod=11) — the lifter reports INSN at
+    every width; only memory<->register forms are generated.
+  * bt/bts/btr/btc with a REGISTER index on a MEMORY dst — the
+    lifter reports UNSUP/TRAP while Unicorn performs the access
+    (the bit string can extend past the operand into adjacent
+    memory); only register-dst reg-index and imm-index forms are
+    generated. Imm indices >= operand width ARE generated for
+    register dst (they wrap mod w — verified fixed).
   * Non-canonical effective addresses (>=2**47) — dc faults while
     Unicorn's TCG path truncates the address to 48 bits, so a wild
     [reg] access can fault on dc yet succeed on Unicorn (verified:
@@ -110,29 +69,22 @@ them):
     [addr & (2**48-1)] on Unicorn). Initial gprs are restricted to
     <2**47; values can still arise from computation (movabs imm64,
     btc, sign-extended imm32) as rare residual coverage.
-  * movbe register-direct form (mod=11) — the lifter reports INSN at
-    every width; only memory↔register forms are generated.
-  * cmovcc with a memory source — the lifter skips the load when the
-    condition is false while Unicorn performs it (verified: a wild
-    source faults one engine but not the other); only register
-    sources are generated.
-  * cwd (66 99) — the lifter writes dx from al, not the ax sign
-    extension (verified); cbw/cwde are fine. cdq/cqo (99) and cdqe
-    (48 98) are excluded too: the lifter zero-extends rdx/rax instead
-    of sign-extending/preserving the full-width upper bits (verified).
+  * AH/CH/DH/BH high-byte registers — rejected by the lifter; only
+    al/cl/dl/bl/spl/bpl/sil/dil/r8b..r15b byte operands are generated
+    (indices 4..7 force a REX so they encode the LOW byte regs).
   * rep-string ops, x87, MMX, all VEX/EVEX, cpuid/rdtsc/rdrand family,
     syscall/sysenter/int3/into/hlt/ud*, segment overrides, address-size
     67h, pushf/popf (the pushed flag image differs from Unicorn's real
     EFLAGS — AF/IF/TF/... are unmodeled), lahf (AH bit4 = AF reads 0 in
-    the lifter but is live in Unicorn), cmpxchg16b.
+    the lifter but is live in Unicorn), cmpxchg16b, enter/leave-frame
+    edge cases beyond plain `leave` (generated).
   * movaps/movdqa and other alignment-requiring SSE forms — real HW
     faults on unaligned addresses, the lifter does not model alignment
     faults, and random base registers cannot be kept 16-aligned.
-  * ret imm16 (C2) — documented imprecision: the lifter adds imm16 to
-    rsp BEFORE the pop, so the popped address is wrong for imm16 != 0.
-  * AH/CH/DH/BH high-byte registers — rejected by the lifter; only
-    al/cl/dl/bl/spl/bpl/sil/dil/r8b..r15b byte operands are generated
-    (indices 4..7 force a REX so they encode the LOW byte regs).
+  * ret imm16 with imm >= 0x8000 — Unicorn SIGN-extends the imm16
+    operand (non-conformant; real CPUs zero-extend), so its post-ret
+    rsp differs from dc's by the sign bit. Only imm < 0x8000 is
+    generated; the pop-before-add ordering is verified for those.
 
 Exit codes: 0 = pass, 1 = divergence found, 77 = skipped (no unicorn /
 no runner binary — ctest SKIP_RETURN_CODE).
@@ -454,17 +406,13 @@ def gen_mov(rng):
 
 def gen_alu(rng):
     op = rng.choice(ALU_OPS)
-    # VERIFIED vs Unicorn: the lifter computes CF/OF for add/adc/sbb/sub/
-    # cmp at 64-bit width regardless of operand size, so sub-64-bit
-    # forms diverge whenever a carry/overflow actually occurs. Only the
-    # 64-bit forms are generated for CF/OF-producing ops; or/and/xor
-    # merely clear CF/OF and are safe at every width.
-    if op in ('add', 'adc', 'sbb', 'sub', 'cmp'):
-        w = 64
-    else:
-        w = rng.choice([64, 32, 32, 16, 8])
+    # VERIFIED vs Unicorn: CF/OF for add/adc/sbb/sub/cmp and inc/dec/
+    # neg are now computed at the true operand width for every width
+    # in {8,16,32,64} (the signedView/sub-64 carry-out bug is fixed),
+    # so all widths are fair game.
+    w = rng.choice([64, 32, 32, 16, 8])
     k = rng.random()
-    if k < 0.45:
+    if k < 0.40:
         # r/m OP reg  or  reg OP r/m
         if rng.random() < 0.5:
             rm = rm_or_mem(rng, w)
@@ -475,12 +423,28 @@ def gen_alu(rng):
         rf = rng.randrange(16)
         opc = (ALU8_TOREG if w == 8 else ALU_TOREG)[op]
         return enc_rm(b'', bytes([opc]), rm, rf, w=w)
+    if k < 0.55:
+        # Accumulator-immediate forms 04/05, 0C/0D, ..., 3C/3D:
+        # even opcode = imm8 (w=8 only), odd opcode = operand-size
+        # imm (imm16 for w=16, imm32 otherwise; w=64 sign-extends
+        # imm32 to 64 bits). Verified vs Unicorn at all widths.
+        base = {'add': 0x04, 'or': 0x0C, 'adc': 0x14, 'sbb': 0x1C,
+                'and': 0x24, 'sub': 0x2C, 'xor': 0x34,
+                'cmp': 0x3C}[op]
+        out = bytearray()
+        if w == 16:
+            out.append(0x66)
+        out += rex(1 if w == 64 else 0)
+        if w == 8:
+            out.append(base)
+            out += _u8(rng.getrandbits(8))
+        else:
+            out.append(base + 1)
+            out += _u16(rng.getrandbits(16)) if w == 16 \
+                else _u32(rng.getrandbits(32))
+        return bytes(out)
     # imm forms: 81 /n id (16/32/64), 83 /n ib sign-extended
-    # (16/32/64). test uses F6/F7 /0. Opcode 80 is the BYTE-only form
-    # (operand size is fixed at 8 regardless of REX.W), so it is never
-    # used for the CF/OF ops — a byte-width adc/sbb/sub/cmp would hit
-    # the same 64-bit flag-width bug verified below.
-    CF_OF_OPS = ('add', 'adc', 'sbb', 'sub', 'cmp')
+    # (16/32/64), 80 /n ib byte-only. test uses F6/F7 /0.
     rm = rm_or_mem(rng, w)
     if op == 'test':
         # F6/F7 /0 operand size is FIXED by the opcode (F6=byte/imm8,
@@ -504,8 +468,7 @@ def gen_alu(rng):
     # 0x80 is the BYTE-only group form: operand size is fixed at 8 no
     # matter the prefixes, and without a REX byte the rm/reg indices
     # 4..7 would encode AH/CH/DH/BH (rejected by the lifter). Only use
-    # it at w==8; wider non-CF/OF ops use 83/81 which carry the true
-    # operand size.
+    # it at w==8; wider ops use 83/81 which carry the true operand size.
     if w == 8:
         opc = 0x80
         imm = _u8(rng.getrandbits(8))
@@ -544,24 +507,29 @@ def gen_alu_test_reg(rng):
 
 
 def gen_unary(rng):
-    """inc/dec/neg/not one-operand (FF/F6/F7 /n). mul is excluded —
-    the lifter computes the wrong result/flags (verified: 32-bit mul
-    leaves rdx stale). VERIFIED: dec and neg compute OF at 64-bit
-    width for sub-64 operands, so they are generated at w=64 only;
-    inc and not are correct at every width."""
+    """inc/dec/neg/not one-operand (FF/F6/F7 /n). mul/div/idiv are
+    excluded — div/idiv do not model #DE (zero divisor => q=0/r=0 vs
+    Unicorn UC_ERR_EXCEPTION). VERIFIED vs Unicorn: dec and neg now
+    compute CF/OF at the true operand width for every width in
+    {8,16,32,64}; inc/not likewise. mul is generated separately by
+    gen_muldiv (CF/OF + mirrored ZF/SF/PF verified at all widths)."""
     k = rng.random()
     rm = rm_or_mem(rng, 0)
-    if k < 0.35:
+    if k < 0.30:
         # inc /0 — all widths
         w = rng.choice([64, 32, 32, 16, 8])
         opc = 0xFE if w == 8 else 0xFF
         return enc_rm(b'', bytes([opc]), rm, 0, w=w)
-    if k < 0.55:
-        # dec /1 — w64 only
-        return enc_rm(b'', b'\xff', rm, 1, w=64)
-    if k < 0.78:
-        # neg /3 — w64 only
-        return enc_rm(b'', b'\xf7', rm, 3, w=64)
+    if k < 0.50:
+        # dec /1 — all widths
+        w = rng.choice([64, 32, 32, 16, 8])
+        opc = 0xFE if w == 8 else 0xFF
+        return enc_rm(b'', bytes([opc]), rm, 1, w=w)
+    if k < 0.72:
+        # neg /3 — all widths
+        w = rng.choice([64, 32, 32, 16, 8])
+        opc = 0xF6 if w == 8 else 0xF7
+        return enc_rm(b'', bytes([opc]), rm, 3, w=w)
     # not /2 — no flags, all widths
     w = rng.choice([64, 32, 32, 16, 8])
     opc = 0xF6 if w == 8 else 0xF7
@@ -569,21 +537,21 @@ def gen_unary(rng):
 
 
 def gen_shift(rng):
-    """shl/shr by imm8 (C1) or 1 (D1) — CL-count D3 forms excluded
-    (lifter assigns CF=OF=0 for nonzero variable counts).
-    VERIFIED vs Unicorn: sar computes a LOGICAL shift right at every
-    width — excluded. shr is broken for w in {8,16} and drops/miscomputes
-    OF for effective count==1 at w in {32,64} on EVERY operand form —
-    excluded. For count>1 OF is architecturally UNDEFINED and the two
-    engines disagree on it (verified `shl eax,0x15`: lifter clears OF,
-    Unicorn sets it), so only count==1 shl is generated — the sole
-    combination where every flag is defined and verified correct at
-    every width."""
+    """shl/shr/sar by imm8 (C1) or 1 (D1) — count==1 only, all widths.
+    CL-count D3 forms excluded (lifter assigns CF=OF=0 for nonzero
+    variable counts). Imm counts >1 excluded: OF is architecturally
+    undefined there and the engines disagree (verified `shl eax,0x15`:
+    lifter clears OF, Unicorn sets it). At count==1 every flag is
+    defined and verified vs Unicorn at every width — including the
+    SHR OF quirk where Unicorn computes msb(result) XOR msb(operand)
+    (the "sign changed" form) at ALL widths, mirrored by the lifter.
+    NOTE: sar/shr/sar mem forms share the same verified path."""
     w = rng.choice([64, 32, 32, 16, 8])
     rm = rm_or_mem(rng, w)
+    sub = rng.choice([4, 5, 7])   # shl /4, shr /5, sar /7
     if rng.random() < 0.75:
-        return enc_rm(b'', b'\xc1', rm, 4, _u8(1), w=w)
-    return enc_rm(b'', b'\xd1', rm, 4, w=w)
+        return enc_rm(b'', b'\xc1', rm, sub, _u8(1), w=w)
+    return enc_rm(b'', b'\xd1', rm, sub, w=w)
 
 
 def gen_shld_shrd(rng):
@@ -602,35 +570,47 @@ def gen_shld_shrd(rng):
 
 
 def gen_bitop(rng):
-    """bt/bts/btr/btc — reg dst any index; mem dst only imm index < w."""
+    """bt/bts/btr/btc — reg dst any index; mem dst only imm index < w.
+    VERIFIED vs Unicorn: imm index >= operand width now wraps mod w
+    correctly for REGISTER dst at every width (`bt eax,0x24`,
+    `bts ecx,0x25`, `bt rax,0x24` all pass). For MEMORY dst the index
+    must stay < w (the lifter rejects larger — the bit string would
+    extend into adjacent memory). Register-index forms are register-
+    dst only: a reg index on a memory dst makes the lifter report
+    UNSUP/TRAP while Unicorn performs the access (verified)."""
     op = rng.choice(['bt', 'bts', 'btr', 'btc'])
     base_op = {'bt': 0xA3, 'bts': 0xAB, 'btr': 0xB3, 'btc': 0xBB}[op]
     grp = {'bt': 4, 'bts': 5, 'btr': 6, 'btc': 7}[op]
     w = rng.choice([64, 32, 32, 16])
     if rng.random() < 0.5:
-        # reg index: 0F A3 /r — rm=dst, regf=index reg
+        # reg index: 0F A3 /r — rm=dst, regf=index reg (reg dst only)
         d = R(rng.randrange(16))
         idx = rng.randrange(16)
         return enc_rm(b'', b'\x0f' + bytes([base_op]), d, idx, w=w)
-    # imm index: 0F BA /grp ib — VERIFIED vs Unicorn: the lifter TRAPs
-    # on imm index >= operand width even for REGISTER dst (bt eax,0x24
-    # traps; bts ecx,0x25 writes the wrong bit), while the register-
-    # index 0F A3 form wraps mod w correctly. Restrict iv < w always.
-    d = rm_or_mem(rng, w)
-    iv = rng.randrange(0, w)
+    # imm index: 0F BA /grp ib — any imm8 for register dst (wraps mod
+    # w), restricted to < w for memory dst.
+    if rng.random() < 0.5:
+        d = R(rng.randrange(16))
+        iv = rng.randrange(0, 256)
+    else:
+        d = rm_or_mem(rng, w, mem_prob=0.7)
+        if d[0] == 'r':
+            iv = rng.randrange(0, 256)
+        else:
+            iv = rng.randrange(0, w)
     return enc_rm(b'', b'\x0f\xba', d, grp, _u8(iv), w=w)
 
 
 def gen_push_pop(rng):
-    # pop rsp is excluded at every encoding (58+4, 8F /0 with rm=rsp):
-    # the lifter leaves rsp = old_rsp + 8 instead of loading [rsp]
-    # (verified vs Unicorn, both 48 5C and bare 5C). push rsp is fine.
+    # VERIFIED vs Unicorn: pop rsp (58+4, 8F /0 rm=rsp) now loads
+    # [rsp_old] correctly, and `pop r/m64` computes the r/m effective
+    # address AFTER rsp += 8 like the architecture (previously the
+    # pre-increment rsp was used — a real store-address divergence).
+    # All forms including rsp-based destinations are generated.
     if rng.random() < 0.55:
         # push/pop r64
         is_pop = rng.random() < 0.5
         r = rng.randrange(16)
-        while is_pop and r == 4:
-            r = rng.randrange(16)
         if is_pop:
             return rex(1, 0, 0, r >> 3) + bytes([0x58 + (r & 7)])
         return rex(1, 0, 0, r >> 3) + bytes([0x50 + (r & 7)])
@@ -639,18 +619,9 @@ def gen_push_pop(rng):
         if rng.random() < 0.5:
             return b'\x68' + _u32(rng.getrandbits(32))
         return b'\x6a' + _i8(rng.randrange(-128, 128))
-    # push/pop r/m64 — pop with rm==rsp excluded (same lifter bug).
-    # Additionally `pop r/m64` computes the r/m effective address with
-    # the PRE-increment rsp in the lifter, but x86 specifies the EA is
-    # computed AFTER rsp += 8 (verified: `pop qword ptr [rsp]` writes
-    # the popped value to [rsp_old] in dc vs [rsp_old+8] in Unicorn —
-    # a real store-address divergence). Any rsp-based pop destination
-    # is excluded; other bases are unaffected.
+    # push/pop r/m64 — all operand shapes including rsp destinations.
     is_pop = rng.random() < 0.5
     rm = rm_or_mem(rng, 64, mem_prob=0.7)
-    while is_pop and ((rm[0] == 'r' and rm[1] == 4) or
-                      (rm[0] == 'm' and rm[1] == 4)):
-        rm = rm_or_mem(rng, 64, mem_prob=0.7)
     if is_pop:
         return enc_rm(b'', b'\x8f', rm, 0, w=64)
     return enc_rm(b'', b'\xff', rm, 6, w=64)
@@ -660,18 +631,12 @@ def gen_movext(rng):
     """movzx/movsx/movsxd/lea."""
     k = rng.random()
     if k < 0.30:
-        # movzx/movsx: dst r32/r64, src r/m 8 or 16
+        # movzx/movsx: dst r32/r64, src r/m 8 or 16 — all widths
+        # verified vs Unicorn including 64-bit destinations (the
+        # sextTo(.,64) no-op bug is fixed).
         m = rng.choice(['movzx', 'movsx'])
         srcw = rng.choice([8, 16])
         dstw = rng.choice([32, 64])
-        # VERIFIED: movsx with a 64-bit destination ZERO-extends instead
-        # of sign-extending for BOTH src widths (r/m8: `movsx r9,bpl`
-        # with bpl=0x80 gives 0x80 not 0xffffffffffffff80; r/m16 was
-        # verified earlier) — coerce every movsx to a 32-bit dst, which
-        # the lifter computes correctly (and which zero-extends to r64
-        # exactly like the architectural 32-bit form).
-        if m == 'movsx':
-            dstw = 32
         d = rng.randrange(16)
         s = rm_or_mem(rng, srcw)
         opc = 0xB6 if srcw == 8 else 0xB7
@@ -686,9 +651,15 @@ def gen_movext(rng):
         force = srcw == 8 and s[0] == 'r' and 4 <= s[1] <= 7
         return enc_rm(b'', b'\x0f' + bytes([opc]), s, d, w=dstw,
                       force=force)
+    if k < 0.45:
+        # movsxd 0x63: dst r32/r64, src r/m32 — sign-extend verified
+        # at both widths including the memory form (previously
+        # zero-extended / UNSUP).
+        dstw = rng.choice([32, 64])
+        d = rng.randrange(16)
+        s = rm_or_mem(rng, 32)
+        return enc_rm(b'', b'\x63', s, d, w=dstw)
     # lea r, [mem] — never faults; rip form patched via ctl marker
-    # (movsxd 0x63 excluded: the lifter zero-extends r64,r/m32 instead
-    # of sign-extending, and its memory form reports UNSUP — verified)
     w = rng.choice([64, 64, 32])
     d = rng.randrange(16)
     if rng.random() < 0.15:
@@ -716,8 +687,21 @@ def gen_cmov_setcc(rng):
 
 
 def gen_xchg(rng):
-    # 87 /r only — the 90+rd accumulator form (xchg rax, r64) makes the
-    # lifter TRAP at every width (verified vs Unicorn).
+    # 87 /r plus the 90+rd accumulator form (xchg rax, r64) — both
+    # verified vs Unicorn at every width (the old lifter TRAP is fixed;
+    # 90+rd defaults to 64-bit operand size in 64-bit mode, 66 90+rd
+    # is the 16-bit form).
+    if rng.random() < 0.35:
+        r = rng.randrange(16)
+        sub = rng.random()
+        if sub < 0.5:
+            # 90+rd: xchg rax, r64 (REX.B extends to r8..r15)
+            return rex(0, 0, 0, r >> 3) + bytes([0x90 + (r & 7)])
+        if sub < 0.8:
+            # explicit REX.W form — same semantics
+            return rex(1, 0, 0, r >> 3) + bytes([0x90 + (r & 7)])
+        # 66 90+rd: xchg ax, r16w
+        return b'\x66' + rex(0, 0, 0, r >> 3) + bytes([0x90 + (r & 7)])
     w = rng.choice([64, 32, 16, 8])
     # 87 /r: reg field = one operand, rm = the other (symmetric)
     a = rm_or_mem(rng, w)
@@ -747,32 +731,41 @@ def gen_movbe(rng):
 
 
 def gen_extend_misc(rng):
-    """cbw/cwde/cdqe, clc/stc/cmc/cld/std, nop, pause, endbr, sahf.
-    xlat (D7) excluded — lifter reports UNSUP. cdq/cqo (99) and cdqe
-    (48 98) excluded: the lifter zero-extends instead of
-    sign-extending/preserving the full-width upper bits (verified:
-    `cdq` with rdx=0x1122334455667788 yields rdx=0 on dc vs 0xffffffff
-    on Unicorn; `cqo` and `cdqe` similarly)."""
+    """cbw/cwde/cdqe, cwd/cdq/cqo, clc/stc/cmc/cld/std, nop, pause,
+    endbr, sahf, leave, ret (incl. imm16), xlat.
+    VERIFIED vs Unicorn: cwd/cdq/cqo/cdqe now sign-extend correctly
+    (the sextTo(.,64) no-op bug is fixed); leave performs rsp=rbp then
+    pop rbp; ret imm16 pops the return address BEFORE adding imm16;
+    xlat reads [rbx+al]."""
     k = rng.random()
-    if k < 0.16:
-        # cbw/cwde — cwd (66 99), cdq/cqo (99) and cdqe (48 98)
-        # excluded: the lifter writes dx from al instead of
-        # sign-extending ax (cwd, verified), and zero-extends
-        # rdx/rax for cdq/cqo/cdqe (verified).
-        return rng.choice([b'\x98', b'\x66\x98'])
-    if k < 0.30:
+    if k < 0.14:
+        # cbw 98 / cwde 66 98 / cdqe 48 98 / cwd 66 99 / cdq 99 /
+        # cqo 48 99 — all sign-extension forms verified.
+        return rng.choice([b'\x98', b'\x66\x98', b'\x48\x98',
+                           b'\x66\x99', b'\x99', b'\x48\x99'])
+    if k < 0.26:
         return bytes([rng.choice([0xF8, 0xF9, 0xF5, 0xFC, 0xFD])])
+    if k < 0.34:
+        return b'\xc9'                       # leave: rsp=rbp; pop rbp
     if k < 0.42:
-        return b'\x90'                       # nop (leave C9 excluded:
-        # the lifter's leave omits the rsp=rbp step — it just pops rbp
-        # at the old rsp; verified vs Unicorn)
-    if k < 0.60:
+        # ret — plain c3 or imm16 c2 iw. Pops the (random data)
+        # return address and jumps wild on both engines -> FAULT at
+        # the same pc; coarse-equal. Verified incl. the imm16 ordering.
+        # imm16 is restricted to <0x8000: Unicorn sign-extends the
+        # imm16 operand (non-conformant — real CPUs zero-extend), so
+        # imm>=0x8000 makes its post-ret rsp diverge by the sign bit.
+        if rng.random() < 0.5:
+            return b'\xc3'
+        return b'\xc2' + _u16(rng.randrange(0, 0x8000))
+    if k < 0.48:
+        return b'\xd7'                       # xlat: al = [rbx+al]
+    if k < 0.62:
         return b'\x90'                       # nop
-    if k < 0.68:
+    if k < 0.70:
         return b'\xf3\x90'                   # pause
-    if k < 0.76:
+    if k < 0.78:
         return b'\xf3\x0f\x1e\xfa'           # endbr64
-    if k < 0.84:
+    if k < 0.86:
         return b'\x9e'                       # sahf
     return b'\xf3\x0f\x1e\xfb'               # endbr32
 
@@ -819,27 +812,104 @@ def gen_sse(rng):
 def gen_ctl(rng):
     """pc-relative control flow — patched in pass 2."""
     k = rng.random()
-    if k < 0.34:
+    if k < 0.30:
         return ('ctl', 'jcc', {'cc': rng.randrange(16),
                                'near': rng.random() < 0.4})
-    if k < 0.52:
+    if k < 0.46:
         return ('ctl', 'jmp', {'near': rng.random() < 0.5})
-    if k < 0.68:
+    if k < 0.60:
         return ('ctl', 'call', {})
-    # loop/loope/loopne (E0/E1/E2) and jrcxz (E3) excluded: the lifter's
-    # rcx!=0 exit test is broken — `loop $-2` with rcx=1 decrements rcx
-    # forever past 0 (verified vs Unicorn), and jrcxz decrements rcx
-    # like the loop family instead of leaving it untouched.
+    if k < 0.80:
+        # loop/loope/loopne E0/E1/E2 and jrcxz E3 — VERIFIED vs Unicorn:
+        # the rcx!=0 exit test and the jrcxz no-decrement behavior are
+        # now correct (emit_ctl already knows the 'loop'/'jrcxz' kinds).
+        if rng.random() < 0.75:
+            return ('ctl', 'loop', {'op': rng.choice([0xE0, 0xE1, 0xE2])})
+        return ('ctl', 'jrcxz', {})
     return ('ctl', 'jmp', {'near': True})
 
 
 def gen_indirect_ctl(rng):
-    """jmp/call r64 — register-indirect only. The memory-indirect forms
-    (jmp/call r/m64 with a memory operand, incl. [rip+disp]) make the
-    lifter report UNSUP while Unicorn fetches — verified divergence."""
+    """jmp/call r/m64 — register and memory indirect forms, all
+    verified vs Unicorn (the old UNSUP-on-memory bug is fixed; wild
+    targets fault identically on both engines)."""
     sub = 2 if rng.random() < 0.45 else 4   # call /2, jmp /4
-    rm = R(rng.randrange(16))
+    if rng.random() < 0.6:
+        rm = R(rng.randrange(16))
+    else:
+        rm = rm_or_mem(rng, 64, mem_prob=0.8)
     return enc_rm(b'', b'\xff', rm, sub, w=64)
+
+
+def gen_muldiv(rng):
+    """mul / imul — one-operand F6/F7 /4,/5 and imul 2/3-op
+    (0F AF, 69, 6B). div/idiv (/6,/7) excluded: #DE on zero divisor /
+    quotient overflow is not modeled (Unicorn UC_ERR_EXCEPTION vs dc
+    q=0/r=0). VERIFIED vs Unicorn: mul CF/OF (= high half != 0) and
+    the architecturally-undefined-but-mirrored ZF/SF/PF at every width
+    in {8,16,32,64}; imul CF/OF = signed-overflow at every width."""
+    k = rng.random()
+    rm = rm_or_mem(rng, 0)
+    if k < 0.35:
+        # one-operand mul /4 or imul /5 — all widths incl. w=8
+        w = rng.choice([64, 32, 32, 16, 8])
+        sub = 4 if rng.random() < 0.5 else 5
+        opc = 0xF6 if w == 8 else 0xF7
+        return enc_rm(b'', bytes([opc]), rm, sub, w=w)
+    if k < 0.60:
+        # imul r, r/m (0F AF) — dst reg field, src r/m; w in {16,32,64}
+        w = rng.choice([64, 32, 32, 16])
+        d = rng.randrange(16)
+        s = rm_or_mem(rng, w)
+        return enc_rm(b'', b'\x0f\xaf', s, d, w=w)
+    # imul r, r/m, imm — 6B ib or 69 id; w in {16,32,64}
+    w = rng.choice([64, 32, 32, 16])
+    d = rng.randrange(16)
+    s = rm_or_mem(rng, w)
+    if rng.random() < 0.5:
+        return enc_rm(b'', b'\x6b', s, d, _i8(rng.randrange(-128, 128)),
+                      w=w)
+    return enc_rm(b'', b'\x69', s, d,
+                  _u16(rng.getrandbits(16)) if w == 16
+                  else _u32(rng.getrandbits(32)), w=w)
+
+
+def gen_cmpxchg_xadd(rng):
+    """cmpxchg 0F B0/B1 and xadd 0F C0/C1 — r/m dst, reg src, all
+    widths. VERIFIED vs Unicorn: cmpxchg writes rax correctly on both
+    the ZF=1 (keep) and ZF=0 (load old dst) paths; xadd CF/OF and the
+    exchange are correct at every width incl. memory dst."""
+    is_cmpx = rng.random() < 0.5
+    w = rng.choice([64, 32, 32, 16, 8])
+    opc = (0xB0 if w == 8 else 0xB1) if is_cmpx \
+        else (0xC0 if w == 8 else 0xC1)
+    d = rm_or_mem(rng, w)
+    s = rng.randrange(16)
+    return enc_rm(b'', b'\x0f' + bytes([opc]), d, s, w=w)
+
+
+def gen_crc32(rng):
+    """crc32 r32/r64, r/m8|16|32|64 — F2 0F 38 F0 (src always r/m8)
+    and F1 (src width = operand size). VERIFIED vs Unicorn: the
+    lifter uses the CRC32C (Castagnoli) polynomial 0x82F63B78 —
+    matches at every src width and dst width."""
+    dstw = rng.choice([32, 64])
+    d = rng.randrange(16)
+    if rng.random() < 0.4:
+        # F0: crc32 r32/r64, r/m8 — src is a byte; a register src in
+        # 4..7 needs a forced REX or it encodes AH..BH.
+        s = rm_or_mem(rng, 8)
+        force = s[0] == 'r' and 4 <= s[1] <= 7
+        return enc_rm(b'\xf2', b'\x0f\x38\xf0', s, d, w=dstw,
+                      force=force)
+    # F1: src width follows operand size — w=16 gives crc32 r32,r/m16
+    # (66 prefix, dst stays r32); w=32 -> r32/r/m32; w=64 -> r64/r/m64.
+    if dstw == 64:
+        sw = 64
+    else:
+        sw = rng.choice([16, 32])
+    s = rm_or_mem(rng, sw)
+    return enc_rm(b'\xf2', b'\x0f\x38\xf1', s, d, w=sw)
 
 
 def gen_insn(rng):
@@ -858,19 +928,25 @@ def gen_insn(rng):
     # count>1 and the two engines disagree on it (lifter clears,
     # Unicorn sets) — verified on both imm and CL forms at w in
     # {32,64}; the 16-bit form also drops SF.
-    if r < 0.63:
+    if r < 0.58:
         return gen_bitop(rng)
-    if r < 0.71:
-        return gen_push_pop(rng)
+    if r < 0.64:
+        return gen_muldiv(rng)
+    if r < 0.68:
+        return gen_cmpxchg_xadd(rng)
+    if r < 0.715:
+        return gen_crc32(rng)
     if r < 0.78:
+        return gen_push_pop(rng)
+    if r < 0.84:
         return gen_movext(rng)
-    if r < 0.85:
-        return gen_cmov_setcc(rng)
     if r < 0.89:
+        return gen_cmov_setcc(rng)
+    if r < 0.92:
         return gen_xchg(rng)
-    if r < 0.93:
+    if r < 0.945:
         return gen_bswap(rng) if rng.random() < 0.5 else gen_movbe(rng)
-    if r < 0.96:
+    if r < 0.965:
         return gen_extend_misc(rng)
     if r < 0.985:
         return gen_sse(rng)

@@ -134,13 +134,16 @@ int main() {
               static_cast<int64_t>(0x4005 + 0x12345678));
     }
     {
-        // ret (C3) and ret imm16 (C2 08 00)
+        // ret (C3) and ret imm16 (C2 08 00): bare ret is a Return
+        // terminator; ret imm16 snapshots [rsp], bumps rsp by 8+imm,
+        // and ends in an IndirectJump (Return can only pop exactly 8).
         DecodedInsn r = dec(be, {0xC3}, 0x5000);
         CHECK(be.liftDecoded(r).term.kind == TermKind::Return);
         DecodedInsn r2 = dec(be, {0xC2, 0x08, 0x00}, 0x5001);
         const LiftedInsn l2 = be.liftDecoded(r2);
-        CHECK(l2.term.kind == TermKind::Return);
-        CHECK(l2.stmts.size() == 1);  // rsp += 8
+        CHECK(l2.term.kind == TermKind::IndirectJump);
+        CHECK(l2.term.targetExpr != nullptr);
+        CHECK(l2.stmts.size() >= 2);  // scratch snapshot + rsp adjust
     }
     {
         // push rax (50), pop rbx (5B), push imm8 (6A 2A)
@@ -1574,6 +1577,98 @@ int main() {
         // {rd-sae}/{ru-sae}/{rz-sae} stay opaque — the IR has no
         // rounding-mode operand (the marker block at ~0x11200 covers
         // all three).
+
+        // ---- Unicorn-differential fix coverage (smoke) --------------
+        // Each of these encodings was verified against the Unicorn
+        // oracle; they must lift cleanly (no unsupported marker).
+        {
+            auto countAssigns = [](const LiftedInsn& l, uint32_t reg) {
+                int n = 0;
+                for (const auto& s : l.stmts)
+                    if (s.kind == StmtKind::Assign && s.dst == reg) ++n;
+                return n;
+            };
+            // cwd (66 99): assigns rdx (id 3), Fall.
+            LiftedInsn l = lifted({0x66, 0x99}, 0x16000);
+            CHECK(l.term.kind == TermKind::Fall);
+            CHECK(countAssigns(l, 3) >= 1);
+            // cdq (99): also rdx.
+            CHECK(countAssigns(lifted({0x99}, 0x16010), 3) >= 1);
+            // cqo (48 99): rdx.
+            CHECK(countAssigns(lifted({0x48, 0x99}, 0x16020), 3) >= 1);
+            // cdqe (48 98): rax (id 1).
+            CHECK(countAssigns(lifted({0x48, 0x98}, 0x16030), 1) >= 1);
+            // xadd rdi,rdi (48 0F C1 FF): rdi (id 8), Fall.
+            LiftedInsn xa = lifted({0x48, 0x0F, 0xC1, 0xFF}, 0x16040);
+            CHECK(xa.term.kind == TermKind::Fall);
+            CHECK(countAssigns(xa, 8) >= 1);
+            // xadd al,al (0F C0 C0): al write only.
+            CHECK(lifted({0x0F, 0xC0, 0xC0}, 0x16050).term.kind ==
+                  TermKind::Fall);
+            // cmpxchg rdi,rbx (48 0F B1 DF): rdi + rax writes, Fall.
+            LiftedInsn cx = lifted({0x48, 0x0F, 0xB1, 0xDF}, 0x16060);
+            CHECK(cx.term.kind == TermKind::Fall);
+            CHECK(countAssigns(cx, 8) >= 1);
+            CHECK(countAssigns(cx, 1) >= 1);
+            // 1-op imul ebx (F7 EB): edx:eax result, Fall.
+            LiftedInsn im = lifted({0xF7, 0xEB}, 0x16070);
+            CHECK(im.term.kind == TermKind::Fall);
+            CHECK(countAssigns(im, 1) >= 1);
+            CHECK(countAssigns(im, 3) >= 1);
+            // movsxd rax,ebx (48 63 C3): rax.
+            CHECK(countAssigns(lifted({0x48, 0x63, 0xC3}, 0x16080), 1) >= 1);
+            // movsx rdi,bl (48 0F BE FB? -> 48 0F BE FB is movsx rdi,bl?)
+            // use movsx eax, bl (0F BE C3): eax.
+            CHECK(countAssigns(lifted({0x0F, 0xBE, 0xC3}, 0x16090), 1) >= 1);
+            // sar rax,1 (48 C1 F8 01): rax, Fall.
+            CHECK(countAssigns(lifted({0x48, 0xC1, 0xF8, 0x01}, 0x160A0),
+                               1) >= 1);
+            // shr edx,1 (D1 EA): OF uses sign-change form; Fall.
+            CHECK(lifted({0xD1, 0xEA}, 0x160B0).term.kind == TermKind::Fall);
+            // shl edi,1 (D1 E7): Fall.
+            CHECK(lifted({0xD1, 0xE7}, 0x160C0).term.kind == TermKind::Fall);
+            // shld eax,ecx,3 (0F A4 C8 03): eax.
+            CHECK(countAssigns(lifted({0x0F, 0xA4, 0xC8, 0x03}, 0x160D0),
+                               1) >= 1);
+            // bt eax,0x28 (0F BA E0 28): imm index >= w on reg dst.
+            CHECK(lifted({0x0F, 0xBA, 0xE0, 0x28}, 0x160E0).term.kind ==
+                  TermKind::Fall);
+            // xlat (D7): al write + Fall.
+            CHECK(lifted({0xD7}, 0x160F0).term.kind == TermKind::Fall);
+            // loop $-2 (E2 FE): CondJump back to self.
+            LiftedInsn lp = lifted({0xE2, 0xFE}, 0x16100);
+            CHECK(lp.term.kind == TermKind::CondJump);
+            CHECK(lp.term.target == 0x16100);
+            // jrcxz $-2 (E3 FE): CondJump (ZF==RCX==0 modeled).
+            CHECK(lifted({0xE3, 0xFE}, 0x16110).term.kind ==
+                  TermKind::CondJump);
+            // pop rsp (5C): assigns rsp (id 5).
+            CHECK(countAssigns(lifted({0x5C}, 0x16120), 5) >= 1);
+            // pop qword [rsp] (8F 04 24): rsp-EA destination.
+            CHECK(lifted({0x8F, 0x04, 0x24}, 0x16130).term.kind ==
+                  TermKind::Fall);
+            // ret imm16 (C2 08 00): nonzero imm -> snapshot return
+            // addr + rsp adjust, then IndirectJump (Return only pops
+            // exactly 8).
+            CHECK(lifted({0xC2, 0x08, 0x00}, 0x16140).term.kind ==
+                  TermKind::IndirectJump);
+            // jmp qword [rsp] (FF 24 24) -> IndirectJump.
+            CHECK(lifted({0xFF, 0x24, 0x24}, 0x16150).term.kind ==
+                  TermKind::IndirectJump);
+            // call qword [rsp+0] (FF 54 24 00): Call stmt + Fall.
+            {
+                LiftedInsn cl = lifted({0xFF, 0x54, 0x24, 0x00}, 0x16160);
+                CHECK(cl.term.kind == TermKind::Fall);
+                bool sawCall = false;
+                for (const auto& s : cl.stmts)
+                    if (s.kind == StmtKind::Call) sawCall = true;
+                CHECK(sawCall);
+            }
+            // xchg rax,rbx (48 87 D8 / 48 93+rd forms).
+            CHECK(lifted({0x48, 0x87, 0xD8}, 0x16170).term.kind ==
+                  TermKind::Fall);
+            CHECK(lifted({0x48, 0x93}, 0x16180).term.kind == TermKind::Fall);
+        }
     }
 
     // ---- unsupported / invalid ---------------------------------------

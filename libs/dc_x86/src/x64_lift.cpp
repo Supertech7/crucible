@@ -273,12 +273,17 @@ struct Lifter {
         if (w >= 64) return e;
         return Expr::makeExtract(std::move(e), 0, w);
     }
+    // Extension nodes to `w` bits. The ext kind is ALWAYS emitted (even
+    // for w == 64): eval-time extension is driven by the operand's own
+    // nbits, so ZeroExt/SignExt to 64 correctly widens a narrow pattern
+    // and is an identity on an already-64-bit one. Skipping the node
+    // for w == 64 silently produced zero-extension where sign-extension
+    // (or a 64-bit arithmetic domain) was required — the cdq/cdqe,
+    // movsx/movsxd, sar, imul and mul/div/idiv bugs all traced here.
     static ExprPtr zextTo(ExprPtr e, int w) {
-        if (w >= 64) return e;
         return Expr::makeZeroExt(std::move(e), w);
     }
     static ExprPtr sextTo(ExprPtr e, int w) {
-        if (w >= 64) return e;
         return Expr::makeSignExt(std::move(e), w);
     }
 
@@ -337,7 +342,11 @@ struct Lifter {
     // Effective address expr for a memory operand: [base + index*scale +
     // disp]. RIP/EIP-relative uses pc+length. Absolute (no base/index)
     // uses the displacement alone. Segment overrides are ignored.
-    ExprPtr addrExpr(const ZydisDecodedOperand& m) const {
+    // `rspBias` adds a constant to an RSP base register — used by POP
+    // r/m, whose effective address x86 forms AFTER rsp += operand size
+    // (the pre-increment value would be wrong).
+    ExprPtr addrExpr(const ZydisDecodedOperand& m,
+                     int64_t rspBias = 0) const {
         ExprPtr addr;
         bool have = false;
         const ZydisRegister base = m.mem.base;
@@ -348,6 +357,9 @@ struct Lifter {
             const uint32_t id = gprId(base);
             if (id == 0) return nullptr;
             addr = regE(id);
+            if (id == kRsp && rspBias != 0)
+                addr = Expr::makeBin(BinOp::Add, std::move(addr),
+                                     imm(rspBias));
             have = true;
         }
         const ZydisRegister index = m.mem.index;
@@ -614,9 +626,19 @@ struct Lifter {
         ExprPtr cf;
         ExprPtr of;
         if (isAdd) {
-            const ExprPtr t = Expr::makeBin(BinOp::Add, pA, pB);
-            ExprPtr carry1 =
-                Expr::makeBin(BinOp::GtU, t, imm(static_cast<int64_t>(mask)));
+            // Carry-out needs the WRAPPED w-bit sum and the UNWRAPPED
+            // 64-bit sum. `t` must be masked explicitly: the IR's BinOp
+            // result width is max(operand nbits) — Imm counts as 64 —
+            // so `Add(x,x)` canonicalized to `Shl(x,1)` (or any node
+            // with a 64-bit operand) would evaluate WITHOUT wrapping
+            // at w and `Ne(t64, zext(t))` would fold to 0 (verified:
+            // `add di,di` / `add edi,edi` with carry lost CF).
+            const ExprPtr t = maskTo(
+                Expr::makeBin(BinOp::Add, pA, pB), w);
+            const ExprPtr t64 = Expr::makeBin(
+                BinOp::Add, zextTo(pA, 64), zextTo(pB, 64));
+            ExprPtr carry1 = Expr::makeBin(BinOp::Ne, t64,
+                                           zextTo(t, 64));
             if (hasCfIn) {
                 // t == mask && cf -> one more carry; result adds cf.
                 const ExprPtr edge =
@@ -632,7 +654,11 @@ struct Lifter {
                 of = Expr::makeBin(BinOp::Ne, std::move(sumS), resS);
             }
         } else {
-            const ExprPtr d = Expr::makeBin(BinOp::Sub, pA, pB);
+            // Same explicit-mask discipline as the add path: the
+            // wrapped difference must be a true w-bit value before
+            // the zero-test (see the add-path comment).
+            const ExprPtr d = maskTo(
+                Expr::makeBin(BinOp::Sub, pA, pB), w);
             ExprPtr borrow =
                 Expr::makeBin(BinOp::LtU, pA, pB);
             if (hasCfIn) {
@@ -824,11 +850,35 @@ struct Lifter {
     // ------------------------------------------------------------------
 
     // Two-operand ALU: dst OP src where src may be r/m/imm. Covers
-    // add/or/adc/sbb/and/sub/xor/cmp/test.
+    // add/or/adc/sbb/and/sub/xor/cmp/test — including the
+    // accumulator-immediate opcodes (04/05/.../3D) where Zydis marks
+    // the AL/AX/EAX/RAX destination IMPLICIT and only the immediate is
+    // explicit.
     bool liftAlu2(ZydisMnemonic m) {
-        if (vis.size() != 2) return false;
-        const ZydisDecodedOperand& d = *vis[0];
-        const ZydisDecodedOperand& s = *vis[1];
+        const ZydisDecodedOperand* dOp = nullptr;
+        const ZydisDecodedOperand* sOp = nullptr;
+        if (vis.size() == 2) {
+            dOp = vis[0];
+            sOp = vis[1];
+        } else if (vis.size() == 1 &&
+                   vis[0]->type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            // Accumulator-immediate form: the single explicit operand
+            // is the immediate; the destination is the implicit
+            // accumulator register operand.
+            sOp = vis[0];
+            for (int k = 0; k < nops; ++k) {
+                const ZydisDecodedOperand& o = ops[k];
+                if (o.visibility == ZYDIS_OPERAND_VISIBILITY_IMPLICIT &&
+                    o.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                    gprId(o.reg.value) != 0) {
+                    dOp = &o;
+                    break;
+                }
+            }
+        }
+        if (!dOp || !sOp) return false;
+        const ZydisDecodedOperand& d = *dOp;
+        const ZydisDecodedOperand& s = *sOp;
         const int w = widthOf(d);
         if (w == 0) return false;
         // cmp/test have no writeback; everything else writes dst.
@@ -924,7 +974,10 @@ struct Lifter {
         const int srcW = widthOf(s);
         if (dstW != 32 && dstW != 64) return false;
         if (srcW != 8 && srcW != 16 && srcW != 32) return false;
-        if (srcW >= dstW) return false;
+        // movsxd without REX.W is `movsxd r32, r/m32`: sign-extending a
+        // 32-bit value to 32 bits is the identity, so it behaves exactly
+        // like a 32-bit mov (zero-extended into the upper half).
+        if (srcW > dstW || (srcW == dstW && srcW != 32)) return false;
 
         // srcW-bit pattern of the source.
         ExprPtr p;
@@ -1066,12 +1119,23 @@ struct Lifter {
                     : Expr::makeExtract(pA, static_cast<int>(cntVal) - 1, 1);
                 assignFlag(kFlagCF, cf);
                 if (cntVal == 1) {
-                    // OF only defined for count == 1: shl/shr ->
-                    // msb(result) XOR CF; sar -> 0. Larger counts are
-                    // architecturally undefined; model as 0.
-                    ExprPtr of = isSar
-                        ? imm(0)
-                        : logXor(Expr::makeExtract(resZ, w - 1, 1), cf);
+                    // OF only defined for count == 1: shl ->
+                    // msb(result) XOR CF; sar -> 0. For SHR the
+                    // architectural OF is msb(result), but the Unicorn
+                    // oracle computes msb(result) XOR msb(operand) —
+                    // the "sign changed" form — at EVERY width
+                    // (verified per-width vs Unicorn, w in {8,16,32,64};
+                    // matched here). Larger counts are architecturally
+                    // undefined; model as 0.
+                    ExprPtr of;
+                    if (isSar) {
+                        of = imm(0);
+                    } else if (!isShl) {
+                        of = logXor(Expr::makeExtract(resZ, w - 1, 1),
+                                    Expr::makeExtract(pA, w - 1, 1));
+                    } else {
+                        of = logXor(Expr::makeExtract(resZ, w - 1, 1), cf);
+                    }
                     assignFlag(kFlagOF, std::move(of));
                 } else {
                     assignFlag(kFlagOF, imm(0));
@@ -1097,41 +1161,60 @@ struct Lifter {
     bool liftImul() {
         if (vis.empty() || vis.size() > 3) return false;
         if (vis.size() == 1) {
-            // One-operand form: implicit dx:ax / edx:eax / rdx:rax pair.
+            // One-operand form: dx:ax / edx:eax / rdx:rax =
+            // acc * src where acc is AL/AX/EAX/RAX (the low w bits of
+            // rax) — NOT src*src.
             const ZydisDecodedOperand& s = *vis[0];
             const int w = operandWidthBits(s);
             if (w != 8 && w != 16 && w != 32 && w != 64) return false;
+            ExprPtr acc = readGprPattern(kRax, w);
             ExprPtr p = readOpPattern(s, w);
-            if (!p) return false;
-            // CF/OF report high-half != sign-extension of low half;
-            // modeled as 0 (documented imprecision).
-            assignFlag(kFlagCF, imm(0));
-            assignFlag(kFlagOF, imm(0));
+            if (!acc || !p) return false;
+            // CF/OF = 1 when the signed product does not fit in the
+            // w-bit destination (matches the oracle, verified).
+            // ZF/SF/PF are architecturally undefined but the oracle
+            // computes them from the low w-bit result — mirrored.
+            ExprPtr cfof;
+            ExprPtr flagRes;
             if (w == 64) {
-                // rdx:rax = sxt(a) * sxt(a); low half wraps mod 2^64,
+                // rdx:rax = acc * src; low half wraps mod 2^64,
                 // high half via the mulh intrinsic.
-                assign(kRax, Expr::makeBin(BinOp::Mul, p, p));
+                ExprPtr low = Expr::makeBin(BinOp::Mul, acc, p);
+                ExprPtr hi =
+                    Expr::makeIntrinsic(kIntrinsicMulH64S, {acc, p});
+                ExprPtr sextHi = Expr::makeSelect(
+                    Expr::makeExtract(low, 63, 1), imm(-1), imm(0));
+                cfof = Expr::makeBin(BinOp::Ne, std::move(hi),
+                                     std::move(sextHi));
+                flagRes = low;   // flags read the result expr, not rax
+                assign(kRax, std::move(low));
                 assign(kRdx,
-                       Expr::makeIntrinsic(kIntrinsicMulH64S, {p, p}));
-                return true;
-            }
-            // Narrower forms: sign-extend to a wide-enough signed
-            // domain (32 bits for 8/16-bit sources, 64 for 32-bit),
-            // multiply, then split the product into low/high halves.
-            const int wide = (w <= 16) ? 32 : 64;
-            ExprPtr a = sextTo(std::move(p), wide);
-            ExprPtr prod = Expr::makeBin(BinOp::Mul, a, a);
-            if (w == 8) {
-                // AX = AL * r/m8 (no dx write).
-                writeGpr(kRax, maskTo(std::move(prod), 16), 16);
+                       Expr::makeIntrinsic(kIntrinsicMulH64S, {acc, p}));
             } else {
-                writeGpr(kRax, maskTo(prod, w), w);
-                // dx/edx = bits [w+14 .. w-1]... i.e. prod >> w, kept
-                // to w bits (the sign-extended high half).
-                ExprPtr hi = maskTo(
-                    Expr::makeBin(BinOp::Sar, prod, imm(w)), w);
-                writeGpr(kRdx, std::move(hi), w);
+                // 64-bit signed domain: the product of two sext(w)
+                // values always fits in 64 bits for w <= 32.
+                ExprPtr aA = sextTo(acc, 64);
+                ExprPtr aB = sextTo(p, 64);
+                ExprPtr prod = Expr::makeBin(BinOp::Mul, aA, aB);
+                ExprPtr sextLow =
+                    sextTo(Expr::makeExtract(prod, 0, w), 64);
+                cfof = Expr::makeBin(BinOp::Ne, prod, std::move(sextLow));
+                flagRes = maskTo(prod, w);
+                if (w == 8) {
+                    // AX = AL * r/m8 (no dx write).
+                    writeGpr(kRax, maskTo(prod, 16), 16);
+                } else {
+                    writeGpr(kRax, maskTo(prod, w), w);
+                    // dx/edx = prod >> w kept to w bits (the
+                    // sign-extended high half of the 2w-bit product).
+                    ExprPtr hi = maskTo(
+                        Expr::makeBin(BinOp::Sar, prod, imm(w)), w);
+                    writeGpr(kRdx, std::move(hi), w);
+                }
             }
+            assignFlag(kFlagCF, cfof);
+            assignFlag(kFlagOF, std::move(cfof));
+            emitLogicFlags(flagRes, w);
             return true;
         }
 
@@ -1150,10 +1233,31 @@ struct Lifter {
         }
         if (!pA || !pB) return false;
         ExprPtr resZ = maskTo(Expr::makeBin(BinOp::Mul, pA, pB), w);
-        // CF/OF report signed-high != sign-extension of low half;
-        // modeled as 0 (documented imprecision).
-        assignFlag(kFlagCF, imm(0));
-        assignFlag(kFlagOF, imm(0));
+        // CF/OF = 1 when the signed product does not fit in w bits
+        // (verified vs the oracle): in the 64-bit signed domain the
+        // product sign-extends back to the w-bit result iff it fits.
+        ExprPtr cfof;
+        if (w == 64) {
+            ExprPtr low = resZ;
+            ExprPtr hi =
+                Expr::makeIntrinsic(kIntrinsicMulH64S, {pA, pB});
+            ExprPtr sextHi = Expr::makeSelect(
+                Expr::makeExtract(low, 63, 1), imm(-1), imm(0));
+            cfof = Expr::makeBin(BinOp::Ne, std::move(hi),
+                                 std::move(sextHi));
+        } else {
+            ExprPtr prod = Expr::makeBin(
+                BinOp::Mul, sextTo(pA, 64), sextTo(pB, 64));
+            ExprPtr sextLow =
+                sextTo(Expr::makeExtract(prod, 0, w), 64);
+            cfof = Expr::makeBin(BinOp::Ne, std::move(prod),
+                                 std::move(sextLow));
+        }
+        assignFlag(kFlagCF, cfof);
+        assignFlag(kFlagOF, std::move(cfof));
+        // ZF/SF/PF undefined architecturally; the oracle computes them
+        // from the w-bit result — mirrored.
+        emitLogicFlags(resZ, w);
         return writeDst(d, std::move(resZ), w);
     }
 
@@ -1175,13 +1279,29 @@ struct Lifter {
             assign(kRsp, Expr::makeBin(BinOp::Sub, regE(kRsp), imm(dec)));
             return true;
         }
-        // pop: val = [rsp]; dst = val; rsp += dec.
+        // pop: val = [rsp]; dst = val; rsp += dec. Two x86 quirks:
+        //  * `pop rsp` itself — the loaded value IS the new rsp; there
+        //    is no surviving separate increment.
+        //  * `pop r/m` — the destination effective address is formed
+        //    AFTER rsp += dec (verified vs Unicorn: `pop [rsp]` stores
+        //    to [rsp_old + 8], not [rsp_old]).
         ExprPtr val = Expr::makeLoad(regE(kRsp), dec, false);
         int dw = widthOf(op);
         if (dw == 0) dw = w;
         if (dw != w) return false;  // operand/stack size must agree
-        if (!writeDst(op, val, dw)) return false;
-        assign(kRsp, Expr::makeBin(BinOp::Add, regE(kRsp), imm(dec)));
+        const bool dstIsRsp =
+            (op.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+             gprId(op.reg.value) == kRsp && dw == 64);
+        if (op.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+            ExprPtr a = addrExpr(op, dec);
+            if (!a) return false;
+            out.stmts.push_back(
+                Stmt::makeStore(std::move(a), std::move(val), dec));
+        } else {
+            if (!writeDst(op, val, dw)) return false;
+        }
+        if (!dstIsRsp)
+            assign(kRsp, Expr::makeBin(BinOp::Add, regE(kRsp), imm(dec)));
         return true;
     }
 
@@ -1204,15 +1324,24 @@ struct Lifter {
 
     bool liftRet() {
         // Optional imm16 operand (any visibility) adjusts rsp after the
-        // implicit pop.
-        if (const ZydisDecodedOperand* immOp =
-                findOperand(ZYDIS_OPERAND_TYPE_IMMEDIATE)) {
-            const uint64_t adj = immOp->imm.value.u & 0xFFFFu;
-            if (adj != 0)
-                assign(kRsp, Expr::makeBin(BinOp::Add, regE(kRsp),
-                                           imm(static_cast<int64_t>(adj))));
+        // implicit pop. The Return terminator always pops [rsp] and adds
+        // exactly 8, so a pre-stmt `rsp += imm16` would move the pop
+        // address — wrong for imm16 != 0 (verified vs Unicorn). Emulate
+        // ret imm16 instead: snapshot the return address, apply the
+        // full rsp adjust, and take an indirect jump.
+        const ZydisDecodedOperand* immOp =
+            findOperand(ZYDIS_OPERAND_TYPE_IMMEDIATE);
+        const uint64_t adj = immOp ? (immOp->imm.value.u & 0xFFFFu) : 0;
+        if (adj == 0) {
+            out.term.kind = TermKind::Return;
+            return true;
         }
-        out.term.kind = TermKind::Return;
+        assign(kScratchReg, Expr::makeLoad(regE(kRsp), 8, false));
+        assign(kRsp,
+               Expr::makeBin(BinOp::Add, regE(kRsp),
+                             imm(static_cast<int64_t>(8 + adj))));
+        out.term.kind = TermKind::IndirectJump;
+        out.term.targetExpr = regE(kScratchReg);
         return true;
     }
 
@@ -1246,14 +1375,12 @@ struct Lifter {
 
     bool liftJcxz(ZydisMnemonic m) {
         // JRCXZ tests rcx, JECXZ ecx, JCXZ cx (address-size forms).
+        // Unlike the loop family these do NOT modify the count register.
         const int w = (m == ZYDIS_MNEMONIC_JRCXZ) ? 64
                     : (m == ZYDIS_MNEMONIC_JECXZ) ? 32 : 16;
         const ZydisDecodedOperand* tgt = ctrlOperand();
         if (!tgt || tgt->type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
-        ExprPtr p = readGprPattern(kRcx, w);
-        ExprPtr dec = maskTo(Expr::makeBin(BinOp::Sub, p, imm(1)), w);
-        writeGpr(kRcx, dec, w);
-        ExprPtr cond = isZero(dec);
+        ExprPtr cond = isZero(readGprPattern(kRcx, w));
         out.term.kind = TermKind::CondJump;
         out.term.cond = std::move(cond);
         out.term.target = relTarget(*tgt);
@@ -1262,20 +1389,33 @@ struct Lifter {
     }
 
     bool liftLoop(ZydisMnemonic m) {
-        // rcx-- then conditional jump (64-bit count — the addr-size
-        // ECX/CX variants are not distinguished; documented).
-        ExprPtr p = readGprPattern(kRcx, 64);
-        ExprPtr dec = maskTo(Expr::makeBin(BinOp::Sub, p, imm(1)), 64);
-        assign(kRcx, dec);
+        // rcx-- then conditional jump. The count operand size follows
+        // the address-size attribute (JRCXZ-family widths); LOOP itself
+        // always uses RCX in 64-bit mode.
+        const int w = (insn.address_width == 32) ? 32 : 64;
+        ExprPtr p = readGprPattern(kRcx, w);
+        ExprPtr dec = maskTo(Expr::makeBin(BinOp::Sub, p, imm(1)), w);
+        if (w == 64) {
+            assign(kRcx, dec);
+        } else {
+            // 32/16-bit count writes preserve the upper bits of rcx.
+            writeGpr(kRcx, dec, w);
+        }
         const ZydisDecodedOperand* tgt = ctrlOperand();
         if (!tgt || tgt->type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
+        // Terminator exprs evaluate AFTER the stmts with the GPR shadow
+        // dropped, so regE(kRcx) here reads the post-decrement count.
+        // LOOP-family jumps while the count is NONZERO (LOOP: rcx!=0;
+        // LOOPE/LOOPNE add the ZF test — ZF is the pre-insn flag value,
+        // loop does not affect flags).
+        const ExprPtr rcxNz = notZero(regE(kRcx));
         ExprPtr cond;
         if (m == ZYDIS_MNEMONIC_LOOP) {
-            cond = isZero(dec);
+            cond = rcxNz;
         } else if (m == ZYDIS_MNEMONIC_LOOPE) {
-            cond = logAnd(notZero(dec), flagVal(kFlagZF));
+            cond = logAnd(rcxNz, flagVal(kFlagZF));
         } else {  // LOOPNE
-            cond = logAnd(notZero(dec), isZero(flagVal(kFlagZF)));
+            cond = logAnd(rcxNz, isZero(flagVal(kFlagZF)));
         }
         out.term.kind = TermKind::CondJump;
         out.term.cond = std::move(cond);
@@ -1285,9 +1425,28 @@ struct Lifter {
     }
 
     bool liftXchg() {
-        if (vis.size() != 2) return false;
-        const ZydisDecodedOperand& d = *vis[0];
-        const ZydisDecodedOperand& s = *vis[1];
+        const ZydisDecodedOperand* dOp = nullptr;
+        const ZydisDecodedOperand* sOp = nullptr;
+        if (vis.size() == 2) {
+            dOp = vis[0];
+            sOp = vis[1];
+        } else if (vis.size() == 1) {
+            // 90+rd accumulator form: the explicit operand is rd, the
+            // accumulator (rax/eax/ax/al by operand size) is IMPLICIT.
+            dOp = vis[0];
+            for (int k = 0; k < nops; ++k) {
+                const ZydisDecodedOperand& o = ops[k];
+                if (o.visibility == ZYDIS_OPERAND_VISIBILITY_IMPLICIT &&
+                    o.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                    gprId(o.reg.value) == kRax) {
+                    sOp = &o;
+                    break;
+                }
+            }
+        }
+        if (!dOp || !sOp) return false;
+        const ZydisDecodedOperand& d = *dOp;
+        const ZydisDecodedOperand& s = *sOp;
         const int w = widthOf(d);
         if (w == 0) return false;
         ExprPtr pA = readOpPattern(d, w);
@@ -1352,11 +1511,17 @@ struct Lifter {
                          sextTo(Expr::makeExtract(regE(kRax), 0, 32), 64),
                          64);
                 return true;
-            case ZYDIS_MNEMONIC_CWD:
-                writeGpr(kRdx,
-                         sextTo(Expr::makeExtract(regE(kRax), 0, 8), 16),
-                         16);
+            case ZYDIS_MNEMONIC_CWD: {
+                // cwd: dx = sign of ax replicated (0xFFFF or 0) — the
+                // source is AX, not AL (previously reused the cbw
+                // AL->AX extension, verified wrong vs Unicorn).
+                ExprPtr e = sextTo(Expr::makeExtract(regE(kRax), 0, 16),
+                                   64);
+                ExprPtr sign = maskTo(
+                    Expr::makeBin(BinOp::Sar, std::move(e), imm(63)), 16);
+                writeGpr(kRdx, std::move(sign), 16);
                 return true;
+            }
             case ZYDIS_MNEMONIC_CDQ: {
                 // edx = 0 or 0xFFFFFFFF following the sign of eax.
                 ExprPtr e = sextTo(Expr::makeExtract(regE(kRax), 0, 32),
@@ -1379,11 +1544,15 @@ struct Lifter {
     }
 
     bool liftLeave() {
-        // leave = mov rsp, rbp; pop rbp.
-        assign(kRsp, regE(kRbp));
-        ExprPtr v = Expr::makeLoad(regE(kRsp), 8, false);
+        // leave = mov rsp, rbp; pop rbp — i.e. rsp := rbp + 8,
+        // rbp := [rbp_old]. GPR reads inside stmt exprs observe
+        // PRE-insn values (the gprShadow_), so regE(kRbp) is always the
+        // old rbp here; emitting `rsp = rbp` first would not be visible
+        // to the pop's address anyway. Read rbp directly for both the
+        // load address and the final rsp value.
+        ExprPtr v = Expr::makeLoad(regE(kRbp), 8, false);
         writeGpr(kRbp, std::move(v), 64);
-        assign(kRsp, Expr::makeBin(BinOp::Add, regE(kRsp), imm(8)));
+        assign(kRsp, Expr::makeBin(BinOp::Add, regE(kRbp), imm(8)));
         return true;
     }
 
@@ -1560,15 +1729,11 @@ struct Lifter {
                 return writeDst(d, std::move(val), w);
             }
             case ZYDIS_MNEMONIC_LZCNT: {
-                // lzcnt = leading zeros within the w-bit window:
-                // Clz64(p) - (64 - w) for p != 0; src==0 -> w.
-                ExprPtr clz = Expr::makeUn(UnOp::Clz, p);
-                ExprPtr cnt = (w >= 64)
-                                  ? clz
-                                  : Expr::makeBin(BinOp::Sub, std::move(clz),
-                                                  imm(64 - w));
+                // lzcnt = leading zeros within the w-bit window.
+                // Clz/Ctz/CPop count within the operand's own nbits,
+                // so Clz(p) on a w-bit pattern IS the lzcnt value.
                 ExprPtr val = Expr::makeSelect(isZero(p), imm(w),
-                                               std::move(cnt));
+                                               Expr::makeUn(UnOp::Clz, p));
                 return writeDst(d, std::move(val), w);
             }
             case ZYDIS_MNEMONIC_POPCNT:
@@ -1584,9 +1749,10 @@ struct Lifter {
                 if (m == ZYDIS_MNEMONIC_BSF) {
                     idx = Expr::makeUn(UnOp::Ctz, p);
                 } else {
-                    // bsr = 63 - clz64(p): holds for every w because p is
-                    // a w-bit pattern (p < 2^w).
-                    idx = Expr::makeBin(BinOp::Sub, imm(63),
+                    // bsr index = (w-1) - leading-zeros-within-w; Clz
+                    // counts within p's own nbits (= w), so this is
+                    // width-exact for every w.
+                    idx = Expr::makeBin(BinOp::Sub, imm(w - 1),
                                         Expr::makeUn(UnOp::Clz, p));
                 }
                 ExprPtr oldDst = readGprPattern(id, w);
@@ -1635,7 +1801,16 @@ struct Lifter {
         assign(kScratchReg, pA);
         emitArithFlags(pA, pB, w, AluKind::Add, resZ, nullptr);
         if (!writeDst(d, std::move(resZ), w)) return false;
-        if (!writeDst(s, regE(kScratchReg), w)) return false;
+        // dst == src (same register): the architectural order ends
+        // with DEST <- temp, i.e. the sum — the src <- old-dst write
+        // is dead. Emitting it would clobber the sum with the old
+        // value (verified vs Unicorn: `xadd rdi,rdi` must double rdi).
+        const bool sameReg =
+            d.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            s.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            gprId(d.reg.value) != 0 &&
+            gprId(d.reg.value) == gprId(s.reg.value);
+        if (!sameReg && !writeDst(s, regE(kScratchReg), w)) return false;
         return true;
     }
 
@@ -1664,11 +1839,11 @@ struct Lifter {
              gprId(d.reg.value) == kRax);
         if (!writeDst(d, std::move(selDst), w)) return false;
         if (!dstIsRax) {
-            // rax <- dst on mismatch; unchanged (= old dst == old rax)
-            // on match. Written after dst so a src==rax operand still
-            // reads the pre-write accumulator.
+            // rax <- old dst on mismatch (ZF=0); unchanged on match
+            // (ZF=1 — old dst == old rax anyway). Written after dst so
+            // a src==rax operand still reads the pre-write accumulator.
             ExprPtr selRax =
-                Expr::makeSelect(zf, regE(kScratchReg), pRax);
+                Expr::makeSelect(zf, pRax, regE(kScratchReg));
             writeGpr(kRax, std::move(selRax), w);
         }
         return true;
@@ -1732,7 +1907,8 @@ struct Lifter {
             isZero(cntM), flagVal(kFlagCF),
             Expr::makeSelect(isZero(eff), imm(0), std::move(cfRaw)));
         assignFlag(kFlagCF, cf);
-        // OF only defined for count == 1: msb(result) XOR CF.
+        // OF only defined for count == 1: msb(result) XOR CF. For
+        // count > 1 OF is architecturally undefined — model 0.
         ExprPtr ofOne = logXor(Expr::makeExtract(resZ, w - 1, 1),
                                flagVal(kFlagCF));
         assignFlag(kFlagOF,
@@ -1741,11 +1917,8 @@ struct Lifter {
                        Expr::makeSelect(
                            Expr::makeBin(BinOp::Eq, cntM, imm(1)),
                            std::move(ofOne), imm(0))));
-        assignFlag(kFlagZF, keepFlagIfZero(cntM, kFlagZF, isZero(resZ)));
-        assignFlag(kFlagSF,
-                   keepFlagIfZero(cntM, kFlagSF,
-                                  Expr::makeExtract(resZ, w - 1, 1)));
-        assignFlag(kFlagPF, keepFlagIfZero(cntM, kFlagPF, parityFlag(resZ)));
+        // ZF/SF/PF are NOT affected by rotates — no assigns, so the
+        // lazy flag model preserves their previous values.
         return writeDst(d, std::move(resZ), w);
     }
 
@@ -1765,13 +1938,21 @@ struct Lifter {
         if (cntVal == 0) return true;
         const bool isRcl = (m == ZYDIS_MNEMONIC_RCL);
         // Bounded unroll: each step snapshots CF into the scratch pseudo
-        // BEFORE the CF assign, then rewrites the destination so the next
-        // step's operand read sees the updated value (reg and mem dst
-        // alike; <= 63 iterations).
+        // BEFORE the CF assign, then rewrites the destination. The
+        // rotated value is threaded through `lastV` — a fresh
+        // readOpPattern on a register dst would see the PRE-insn value
+        // (gprShadow_), so iteration i>0 must reuse the previous
+        // result, not re-read the operand.
+        ExprPtr lastV;
         for (uint64_t i = 0; i < cntVal; ++i) {
             assign(kScratchReg, flagVal(kFlagCF));
-            ExprPtr v = readOpPattern(d, w);
-            if (!v) return false;
+            ExprPtr v;
+            if (i == 0) {
+                v = readOpPattern(d, w);
+                if (!v) return false;
+            } else {
+                v = lastV;
+            }
             const ExprPtr cfIn = regE(kScratchReg);
             ExprPtr nv;
             ExprPtr ncf;
@@ -1791,14 +1972,16 @@ struct Lifter {
                 ncf = Expr::makeExtract(v, 0, 1);
             }
             assignFlag(kFlagCF, ncf);
+            lastV = nv;
             if (!writeDst(d, std::move(nv), w)) return false;
         }
-        ExprPtr fin = readOpPattern(d, w);
-        if (!fin) return false;
-        emitLogicFlags(fin, w);
-        if (cntVal == 1) {
+        // ZF/SF/PF/AF are NOT affected by rotates — no assigns, so the
+        // lazy flag model preserves their previous values.
+        if (cntVal == 1 && lastV) {
+            // OF = msb(result) XOR CF (CF here is the post-rotate value
+            // committed by the loop's last assignFlag).
             assignFlag(kFlagOF,
-                       logXor(Expr::makeExtract(fin, w - 1, 1),
+                       logXor(Expr::makeExtract(lastV, w - 1, 1),
                               flagVal(kFlagCF)));
         } else {
             assignFlag(kFlagOF, imm(0));  // OF undefined for count > 1
@@ -1816,7 +1999,11 @@ struct Lifter {
         ExprPtr pS = readOpPattern(s, w);
         if (!pD || !pS) return false;
         const bool isShld = (m == ZYDIS_MNEMONIC_SHLD);
-        const uint32_t cntMask = (w == 64) ? 63u : 31u;
+        // Count masking: 4 bits for 16-bit operands, 5 for 32-bit,
+        // 6 for 64-bit (verified vs Unicorn: `shld ax,cx,0x3f` counts
+        // 63 & 15 = 15, not 31).
+        const uint32_t cntMask =
+            (w == 64) ? 63u : (w == 16) ? 15u : 31u;
         bool cntIsConst;
         uint64_t cntVal;
         ExprPtr cntExpr;
@@ -1899,15 +2086,20 @@ struct Lifter {
         if (!pS) return false;
 
         if (m == ZYDIS_MNEMONIC_MUL) {
+            // CF/OF = (high half != 0). ZF/SF/PF are architecturally
+            // undefined but the oracle computes them from the low
+            // w-bit result — mirrored (verified vs Unicorn).
             if (w == 64) {
                 // rdx:rax = rax * src (unsigned 128-bit product): low via
                 // BinOp::Mul, high via the mulhu intrinsic.
                 ExprPtr a = readGprPattern(kRax, 64);
+                ExprPtr low = Expr::makeBin(BinOp::Mul, a, pS);
                 ExprPtr hi = Expr::makeIntrinsic(kIntrinsicMulHU64U,
                                                  {a, pS});
                 assignFlag(kFlagCF, notZero(hi));
                 assignFlag(kFlagOF, notZero(hi));
-                assign(kRax, Expr::makeBin(BinOp::Mul, a, pS));
+                emitLogicFlags(low, 64);
+                assign(kRax, std::move(low));
                 assign(kRdx, std::move(hi));
                 return true;
             }
@@ -1917,14 +2109,15 @@ struct Lifter {
             ExprPtr prod = Expr::makeBin(BinOp::Mul, zextTo(a, 64),
                                          zextTo(pS, 64));
             ExprPtr hi = maskTo(Expr::makeBin(BinOp::Shr, prod, imm(w)), w);
-            // CF=OF = (high half != 0); all other flags undefined.
+            ExprPtr resW = maskTo(prod, w);
             assignFlag(kFlagCF, notZero(hi));
             assignFlag(kFlagOF, notZero(hi));
+            emitLogicFlags(resW, w);
             if (w == 8) {
                 // mul r/m8: AX = AL * src; DX untouched.
                 writeGpr(kRax, maskTo(prod, 16), 16);
             } else {
-                writeGpr(kRax, maskTo(prod, w), w);
+                writeGpr(kRax, resW, w);
                 writeGpr(kRdx, std::move(hi), w);
             }
             return true;
@@ -2025,7 +2218,20 @@ struct Lifter {
         assignFlag(kFlagCF, bit);
         if (m == ZYDIS_MNEMONIC_BT) return true;  // no writeback
 
-        ExprPtr mask = Expr::makeBin(BinOp::Shl, imm(1), idx);
+        // The single-bit mask must live in the w-bit domain. A bare
+        // Shl(imm,imm) constant-folds through evalBin's 32-bit wrap
+        // (Expr::makeImm is an RV32 word, and wrap32 sign-extends bit
+        // 31 into the int64 payload), so for an immediate index the
+        // mask — and therefore BitNot — would be 32 bits wide:
+        // `btr/btc r64|m64, imm<32` then cleared bits 32..63 of the
+        // destination (verified vs Unicorn). zextTo(imm(1),64) keeps
+        // the Shl symbolic (64-bit eval domain, count%64), and
+        // maskTo+zextTo pin the mask to exactly w bits; for w==64
+        // maskTo is identity but zextTo still emits the node.
+        ExprPtr mask = zextTo(
+            maskTo(Expr::makeBin(BinOp::Shl, zextTo(imm(1), 64), idx),
+                   w),
+            w);
         ExprPtr nv;
         if (m == ZYDIS_MNEMONIC_BTS) {
             nv = Expr::makeBin(BinOp::Or, pA, mask);
@@ -3695,11 +3901,11 @@ struct Lifter {
         if (id == 0) return false;
         const int dw = widthOf(d);
         const int sw = operandWidthBits(s);
-        // crc32 r32, r/m8|16|32 ; crc32 r64, r/m64.
+        // crc32 r32, r/m8|16|32 ; crc32 r64, r/m8 (F0) or r/m64 (F1).
         if (dw == 32) {
             if (sw != 8 && sw != 16 && sw != 32) return false;
         } else if (dw == 64) {
-            if (sw != 64) return false;
+            if (sw != 8 && sw != 64) return false;
         } else {
             return false;
         }
@@ -4765,9 +4971,17 @@ struct Lifter {
             const ExprPtr aS = signedView(pA, w);
             const ExprPtr bS = signedView(pB, w);
             const ExprPtr resS = sextTo(resZ, 64);
-            const ExprPtr t = Expr::makeBin(BinOp::Add, pA, pB);
-            const ExprPtr carry1 = Expr::makeBin(
-                BinOp::GtU, t, imm(static_cast<int64_t>(mask)));
+            // Same carry-out fix as emitArithFlags — including the
+            // explicit maskTo: the IR BinOp result width is
+            // max(operand nbits) and Imm counts as 64, so an
+            // Add(x,x)->Shl(x,1) canonicalization would evaluate
+            // unwrapped and fold the compare to 0.
+            const ExprPtr t = maskTo(
+                Expr::makeBin(BinOp::Add, pA, pB), w);
+            const ExprPtr t64 = Expr::makeBin(
+                BinOp::Add, zextTo(pA, 64), zextTo(pB, 64));
+            const ExprPtr carry1 = Expr::makeBin(BinOp::Ne, t64,
+                                                 zextTo(t, 64));
             const ExprPtr edge =
                 Expr::makeBin(BinOp::Eq, t, imm(static_cast<int64_t>(mask)));
             if (useCF) {
@@ -4931,7 +5145,10 @@ struct Lifter {
         ExprPtr al = Expr::makeExtract(regE(kRax), 0, 8);
         ExprPtr a = Expr::makeBin(BinOp::Add, regE(kRbx), std::move(al));
         ExprPtr v = Expr::makeLoad(std::move(a), 1, false);
-        writeGprBits(kRax, 0, 8, std::move(v));
+        // AL-only write preserving the upper 56 bits — writeGprBits
+        // requires bitOff > 0 (bitOff == 0 builds a zero-width Extract
+        // that interns as Opaque).
+        writeGpr(kRax, std::move(v), 8);
         return true;
     }
 

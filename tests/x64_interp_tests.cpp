@@ -63,8 +63,8 @@ void testAluBranchCall() {
     //  61  add rax, 7                 48 83 C0 07    callee
     //  65  ret                        C3              -> 0x10038
     // (The accumulator imm32 forms `sub`/`cmp rax,imm32` — opcodes 2D/3D —
-    // are outside the lifter's coverage and lift to the unsupported
-    // marker, so the test sticks to reg-reg and 83 /n imm8 forms.)
+    // are covered by the lifter now; the test sticks to reg-reg and
+    // 83 /n imm8 forms for readability.)
     const std::vector<uint8_t> code = {
         0x48, 0xBB, 0x78, 0x56, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x48, 0xB8, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -297,6 +297,197 @@ void testStopConditions() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Test 7: regression coverage for the Unicorn-differential fixes —
+// sub-64 CF/OF (incl. the Add(x,x)->Shl(x,1) wrap bug), cwd, xadd
+// same-register, 1-op imul, movsxd/movsx 64-bit dst, sar, xlat,
+// loop, pop rsp, ret imm16 ordering.
+// ---------------------------------------------------------------------------
+void testFixedBugs() {
+    // (a) add di,di with carry: 66 BF imm16 (mov di,0x8000) +
+    //     66 01 FF (add di,di). CF must be 1 — the IR canonicalizes
+    //     Add(x,x) to Shl(x,1) whose 64-bit Imm operand used to make
+    //     the wrapped-sum compare fold to 0.
+    {
+        const std::vector<uint8_t> code = {
+            0x66, 0xBF, 0x00, 0x80,   // mov di, 0x8000
+            0x66, 0x01, 0xFF,         // add di, di -> di=0, CF=1
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        const auto res = emu.run(kCode);
+        CHECK(res.ok);
+        CHECK(emu.reg(8) == 0);              // rdi low16 wrapped to 0
+        CHECK(emu.flagCF() == 1);
+    }
+    // (b) add edi,edi with carry (w=32 same canonicalization bug).
+    {
+        const std::vector<uint8_t> code = {
+            0xBF, 0x00, 0x00, 0x00, 0x80,   // mov edi, 0x80000000
+            0x01, 0xFF,                     // add edi, edi -> CF=1
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        const auto res = emu.run(kCode);
+        CHECK(res.ok);
+        CHECK(emu.reg(8) == 0);
+        CHECK(emu.flagCF() == 1);
+    }
+    // (c) cwd (66 99): dx = sign of ax. ax=0x8000 -> dx=0xffff;
+    //     ax=0x1234 -> dx=0. (Was: dx sign-extended from AL.)
+    {
+        const std::vector<uint8_t> code = {
+            0x66, 0xB8, 0x00, 0x80,   // mov ax, 0x8000
+            0x66, 0x99,               // cwd -> dx=0xffff
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        CHECK(emu.run(kCode).ok);
+        CHECK((emu.reg(3) & 0xffff) == 0xffff);
+        const std::vector<uint8_t> code2 = {
+            0x66, 0xB8, 0x34, 0x12,   // mov ax, 0x1234
+            0x66, 0x99,               // cwd -> dx=0
+            0xC3,
+        };
+        X64Emu emu2 = makeMachine(code2, kCode);
+        CHECK(emu2.run(kCode).ok);
+        CHECK((emu2.reg(3) & 0xffff) == 0);
+    }
+    // (d) xadd rdi,rdi (48 0F C1 FF — C0 is the 8-bit-only form):
+    //     same-register dst/src must end with the SUM (temp), not
+    //     the old value — dst is written first, then src=temp
+    //     would clobber it.
+    {
+        const std::vector<uint8_t> code = {
+            0x48, 0xBF, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x0F, 0xC1, 0xFF,   // xadd rdi, rdi -> 0x2468
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        CHECK(emu.run(kCode).ok);
+        CHECK(emu.reg(8) == 0x2468);
+    }
+    // (d2) xadd al,al (0F C0 C0 — C0 is ALWAYS the 8-bit form, even
+    //      under REX.W): al=0x34 -> 0x68.
+    {
+        const std::vector<uint8_t> code = {
+            0xB8, 0x34, 0x00, 0x00, 0x00,   // mov eax, 0x34
+            0x0F, 0xC0, 0xC0,               // xadd al, al -> 0x68
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        CHECK(emu.run(kCode).ok);
+        CHECK((emu.reg(1) & 0xff) == 0x68);
+    }
+    // (e) 1-op imul r/m16 (66 F7 EB): DX:AX = AX * r/m16 — the old
+    //     code wrongly computed src*src. ax=3, bx=4 -> ax=12, dx=0.
+    {
+        const std::vector<uint8_t> code = {
+            0x66, 0xB8, 0x03, 0x00,   // mov ax, 3
+            0x66, 0xBB, 0x04, 0x00,   // mov bx, 4
+            0x66, 0xF7, 0xEB,         // imul bx -> ax=12 dx=0
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        CHECK(emu.run(kCode).ok);
+        CHECK((emu.reg(1) & 0xffff) == 12);
+        CHECK((emu.reg(3) & 0xffff) == 0);
+    }
+    // (f) movsxd rax, ebx (48 63 C3) with ebx=0x80000001 ->
+    //     rax=0xffffffff80000001 (sign-extend, not zero-extend).
+    {
+        const std::vector<uint8_t> code = {
+            0xBB, 0x01, 0x00, 0x00, 0x80,   // mov ebx, 0x80000001
+            0x48, 0x63, 0xC3,               // movsxd rax, ebx
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        CHECK(emu.run(kCode).ok);
+        CHECK(emu.reg(1) == 0xffffffff80000001ull);
+    }
+    // (g) sar rax,1 (48 C1 F8 01) is ARITHMETIC: 0x8000.. -> 0xC000...
+    //     (was computed as a logical shift right).
+    {
+        const std::vector<uint8_t> code = {
+            0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+            0x48, 0xC1, 0xF8, 0x01,   // sar rax, 1
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        CHECK(emu.run(kCode).ok);
+        CHECK(emu.reg(1) == 0xc000000000000000ull);
+    }
+    // (h) xlat (D7): al = [rbx + al]. al=0x41, [kData+0x41]=0x5a.
+    {
+        const std::vector<uint8_t> code = {
+            0xB8, 0x41, 0x00, 0x00, 0x00,         // mov eax, 0x41
+            0x48, 0xBB, 0x00, 0x08, 0x01, 0x00,
+            0x00, 0x00, 0x00, 0x00,               // mov rbx, kData
+            0xC6, 0x43, 0x41, 0x5A,               // mov byte [rbx+0x41],0x5a
+            0xD7,                                 // xlat
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        CHECK(emu.run(kCode).ok);
+        CHECK((emu.reg(1) & 0xff) == 0x5a);
+    }
+    // (i) loop (E2 FE): rcx counts 3 -> 0, falls through.
+    {
+        const std::vector<uint8_t> code = {
+            0xB9, 0x03, 0x00, 0x00, 0x00,   // mov ecx, 3
+            0xE2, 0xFE,                     // loop $-2
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        const auto res = emu.run(kCode);
+        CHECK(res.ok);
+        CHECK(res.steps == 5);              // mov + 3x loop + ret
+        CHECK(emu.reg(2) == 0);
+    }
+    // (j) pop rsp (5C): rsp <- [rsp]. Point it back at the sentinel
+    //     slot so the trailing ret still halts.
+    {
+        const std::vector<uint8_t> code = {
+            0x48, 0xB8, 0xF8, 0x0F, 0x03, 0x00,
+            0x00, 0x00, 0x00, 0x00,         // mov rax, 0x30ff8
+            0x50,                           // push rax
+            0x5C,                           // pop rsp -> rsp=0x30ff8
+            0xC3,                           // ret -> sentinel halt
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        const auto res = emu.run(kCode);
+        CHECK(res.ok);
+        CHECK(res.steps == 4);
+    }
+    // (k) btr rax,5 (48 0F BA F8 05): the bit mask must be built in
+    //     the 64-bit domain — a 32-bit-folded mask made BitNot clear
+    //     bits 32..63 (rax=-1 -> ~0x20, not 0x00000000FFFFFFDF).
+    {
+        const std::vector<uint8_t> code = {
+            0x48, 0x83, 0xC8, 0xFF,         // or rax, -1 -> rax=-1
+            0x48, 0x0F, 0xBA, 0xF8, 0x05,   // btr rax, 5
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        CHECK(emu.run(kCode).ok);
+        CHECK(emu.reg(1) == 0xffffffffffffffdfull);
+    }
+    // (l) ret imm16 (C2 08 00): pops BEFORE adding imm16 — the pushed
+    //     haltPc must be fetched, not [rsp+0x20] garbage.
+    {
+        const std::vector<uint8_t> code = {
+            0x48, 0xB8, 0x00, 0x00, 0xFF, 0x7F, 0x00,
+            0x00, 0x00, 0x00,               // mov rax, haltPc (0x7fff0000)
+            0x50,                           // push rax
+            0xC2, 0x08, 0x00,               // ret 8
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        const auto res = emu.run(kCode);
+        CHECK(res.ok);
+        CHECK(res.steps == 3);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -306,6 +497,7 @@ int main() {
     testPackedInt();
     testDiv();
     testStopConditions();
+    testFixedBugs();
     if (failures == 0) {
         std::printf("x64_interp_tests: all checks passed\n");
         return 0;

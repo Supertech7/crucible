@@ -357,13 +357,17 @@ IT fpToInt(double d, unsigned rm) {
     return static_cast<IT>(r);
 }
 
-// Reflected CRC (poly 0xEDB88320) over the low `nbytes` of `data`,
-// seeded by `crc` — x86 CRC32 semantics.
+// Reflected CRC over the low `nbytes` of `data`, seeded by `crc`.
+// x86 CRC32 semantics use the CRC32C (Castagnoli) polynomial
+// 0x82F63B78 — NOT the zlib CRC-32 poly 0xEDB88320 (verified vs
+// Unicorn; do not "fix" this to match zlib). NB: the ARM64 side has
+// its own crc32Update using 0xEDB88320, which is correct there —
+// ARM crc32 uses the CRC-32 poly while crc32c uses Castagnoli.
 uint32_t crc32Update(uint32_t crc, uint64_t data, unsigned nbytes) {
     for (unsigned i = 0; i < nbytes; ++i) {
         crc ^= static_cast<uint32_t>(data >> (8 * i)) & 0xffu;
         for (unsigned j = 0; j < 8; ++j)
-            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+            crc = (crc >> 1) ^ (0x82f63b78u & (0u - (crc & 1u)));
     }
     return crc;
 }
@@ -805,14 +809,21 @@ int X64Emu::step(uint64_t stepBudget) {
             break;
         case TermKind::CondJump: {
             Bits c;
-            if (!evalExpr(lifted.term.cond, c)) return -4;
+            // A cond expr can contain a Load (cmov-style fused forms);
+            // a memory fault there is a real fault, not UNSUP.
+            if (!evalExpr(lifted.term.cond, c))
+                return memFault_ ? -1 : -4;
             pc_ = (bitsLow64(c) != 0) ? lifted.term.target
                                     : lifted.term.fallthrough;
             break;
         }
         case TermKind::IndirectJump: {
             Bits t;
-            if (!evalExpr(lifted.term.targetExpr, t)) return -4;
+            // jmp/call [mem] / ret-imm16 snapshot: a load fault while
+            // evaluating the target is a real fault (FAULT), not an
+            // unsupported node — same split as execStmt's memFault_.
+            if (!evalExpr(lifted.term.targetExpr, t))
+                return memFault_ ? -1 : -4;
             pc_ = bitsLow64(t);
             break;
         }
