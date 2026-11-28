@@ -419,10 +419,12 @@ constexpr uint32_t kIntrinsicPdep = 15;       // (src, mask) -> deposited
 constexpr uint32_t kIntrinsicPext = 16;       // (src, mask) -> extracted
 constexpr uint32_t kIntrinsicX87Fn = 17;      // (subop, st0, st1) -> f64
 constexpr uint32_t kIntrinsicF64ToI64RN = 18; // f64 bits -> i64 (RN)
+constexpr uint32_t kIntrinsicDivNQ = 19;      // (dvd,dvs,w,signed)->quot
+constexpr uint32_t kIntrinsicDivNR = 20;      // (dvd,dvs,w,signed)->rem
 
-// 128/64 unsigned division: dividend hi:lo, divisor d (d != 0 checked
-// by the caller path). ok=false on quotient overflow (result does not
-// fit in 64 bits) — the x86 #DE exception is not modeled.
+// 128/64 unsigned division: dividend hi:lo, divisor d. ok=false on
+// quotient overflow (result does not fit in 64 bits) or d == 0 — the
+// caller maps that to the x86 #DE fault.
 struct Div128 {
     uint64_t q = 0;
     uint64_t r = 0;
@@ -567,20 +569,27 @@ bool X64Emu::memWrite(Addr addr, uint32_t size, uint64_t val) {
     // stay silent.
     const bool collectOld = inStep_ && traceOn_;
     std::array<uint64_t, 8> old{};
+    std::array<uint64_t, 8> newv{};
     for (uint32_t i = 0; i < size; ++i) {
         const Addr a = addr + i;
         for (auto& r : regions_) {
             if (a >= r.base && a < r.base + r.bytes.size()) {
-                if (collectOld)
+                if (collectOld) {
                     old[i / 8] |= static_cast<uint64_t>(r.bytes[a - r.base])
                                  << (8 * (i % 8));
+                    newv[i / 8] |= static_cast<uint64_t>(
+                                      static_cast<uint8_t>(val >> (8 * i)))
+                                  << (8 * (i % 8));
+                }
                 r.bytes[a - r.base] =
                     static_cast<uint8_t>(val >> (8 * i));
                 break;
             }
         }
     }
-    if (collectOld) pendingWrites_.push_back(X64MemWriteRecord{addr, size, old});
+    if (collectOld)
+        pendingWrites_.push_back(
+            X64MemWriteRecord{addr, size, old, newv});
     return true;
 }
 
@@ -619,22 +628,27 @@ bool X64Emu::writeBits(Addr addr, const Bits& val, uint32_t nbytes) {
     // Same undo-log capture as memWrite (gated on inStep_).
     const bool collectOld = inStep_ && traceOn_;
     std::array<uint64_t, 8> old{};
+    std::array<uint64_t, 8> newv{};
     for (uint32_t i = 0; i < nbytes; ++i) {
         const uint8_t byte =
             static_cast<uint8_t>(val.w[i / 8] >> (8 * (i % 8)));
         const Addr a = addr + i;
         for (auto& r : regions_) {
             if (a >= r.base && a < r.base + r.bytes.size()) {
-                if (collectOld)
+                if (collectOld) {
                     old[i / 8] |= static_cast<uint64_t>(r.bytes[a - r.base])
                                  << (8 * (i % 8));
+                    newv[i / 8] |= static_cast<uint64_t>(byte)
+                                  << (8 * (i % 8));
+                }
                 r.bytes[a - r.base] = byte;
                 break;
             }
         }
     }
     if (collectOld)
-        pendingWrites_.push_back(X64MemWriteRecord{addr, nbytes, old});
+        pendingWrites_.push_back(
+            X64MemWriteRecord{addr, nbytes, old, newv});
     return true;
 }
 
@@ -761,6 +775,7 @@ int X64Emu::step(uint64_t stepBudget) {
     if (wantTrace) {
         pendingWrites_.clear();
         pendingRegs_.clear();
+        traceInsnLen_ = 0;   // stepExec re-stages the fetched bytes
     }
     inStep_ = true;
     const int rc = stepExec(stepBudget);
@@ -798,6 +813,14 @@ int X64Emu::stepExec(uint64_t stepBudget) {
     const uint32_t insnLen = d.insn.length != 0
                                  ? d.insn.length
                                  : static_cast<uint32_t>(d.bytes.size());
+    // Stage the fetched insn bytes for the trace record (decode
+    // failures returned above, so insnLen is always the real length
+    // here; a fetch fault leaves traceInsnLen_ == 0).
+    if (traceOn_) {
+        traceInsnLen_ = insnLen < sizeof(buf) ? insnLen
+                                              : static_cast<uint32_t>(sizeof(buf));
+        std::memcpy(traceInsn_.data(), buf, traceInsnLen_);
+    }
     const LiftedInsn lifted = x64Backend().liftDecoded(d);
 
     callPending_ = false;
@@ -1540,11 +1563,71 @@ bool X64Emu::evalIntrinsic(const ExprPtr& e, Bits& out, int depth) {
                               e->auxOp == kIntrinsicDivS128Q);
             Div128 r = isS ? divS128(hi.w[0], lo.w[0], dv.w[0])
                            : divU128(hi.w[0], lo.w[0], dv.w[0]);
-            // #DE (div-by-zero / quotient overflow) is not modeled:
-            // quotient reads all-ones, remainder 0 (documented).
-            const uint64_t val = !r.ok ? (isQ ? ~uint64_t{0} : 0)
-                                       : (isQ ? r.q : r.r);
-            out = bitsOf(val, 64);
+            if (!r.ok) {
+                // #DE (div-by-zero / quotient overflow) faults like
+                // hardware — the insn is atomic, so no quotient/
+                // remainder writes have committed yet.
+                memFault_ = true;
+                lastError_ = "x64 emu: divide error (#DE)";
+                return false;
+            }
+            out = bitsOf(isQ ? r.q : r.r, 64);
+            return true;
+        }
+        case kIntrinsicDivNQ: case kIntrinsicDivNR: {
+            // Narrow div/idiv (w in {8,16,32}): args are the sext/zext
+            // 64-bit dividend (2w-bit value), the sext/zext 64-bit
+            // divisor (w-bit value), imm w, imm isSigned. #DE — zero
+            // divisor or a quotient outside the signed/unsigned w-bit
+            // range — faults the same way as the w==64 path.
+            Bits dvd, dvs, wv, sv;
+            if (!evalArg(0, dvd) || !evalArg(1, dvs) ||
+                !evalArg(2, wv) || !evalArg(3, sv))
+                return false;
+            const uint32_t w = static_cast<uint32_t>(wv.w[0]);
+            const bool isS = sv.w[0] != 0;
+            const bool isQ = e->auxOp == kIntrinsicDivNQ;
+            if (w != 8 && w != 16 && w != 32) {
+                lastError_ = "x64 emu: bad div operand width";
+                return false;
+            }
+            uint64_t q = 0, r = 0;
+            bool ok = false;
+            if (!isS) {
+                const uint64_t d = dvs.w[0] &
+                    ((uint64_t{1} << w) - 1);
+                const uint64_t dm = (2 * w >= 64) ? ~uint64_t{0}
+                    : ((uint64_t{1} << (2 * w)) - 1);
+                const uint64_t D = dvd.w[0] & dm;
+                if (d != 0) {
+                    q = D / d;
+                    r = D % d;
+                    ok = (q >> w) == 0;   // quotient must fit w bits
+                }
+            } else {
+                const int64_t D = static_cast<int64_t>(dvd.w[0]);
+                const int64_t d = static_cast<int64_t>(dvs.w[0]);
+                if (d != 0 &&
+                    !(D == std::numeric_limits<int64_t>::min() &&
+                      d == -1)) {
+                    const int64_t sq = D / d;
+                    const int64_t sr = D % d;
+                    const int64_t lo =
+                        -(int64_t{1} << (w - 1));
+                    const int64_t hi = (int64_t{1} << (w - 1)) - 1;
+                    if (sq >= lo && sq <= hi) {
+                        q = static_cast<uint64_t>(sq);
+                        r = static_cast<uint64_t>(sr);
+                        ok = true;
+                    }
+                }
+            }
+            if (!ok) {
+                memFault_ = true;
+                lastError_ = "x64 emu: divide error (#DE)";
+                return false;
+            }
+            out = bitsOf(isQ ? q : r, 64);
             return true;
         }
         case kIntrinsicCvttF32I32: case kIntrinsicCvttF64I32:
@@ -1711,14 +1794,32 @@ void X64Emu::recordStep(int rc, Addr pcBefore, uint64_t stepsBefore) {
     X64TraceRecord r;
     r.result = rc;
     r.step = stepsBefore;
+    r.stepsAfter = steps_;
     r.pc = pcBefore;
     r.nextPc = pc_;
+    r.insnLen = traceInsnLen_;
+    r.insn = traceInsn_;
     r.writes = std::move(pendingWrites_);
     r.regs = std::move(pendingRegs_);
     pendingWrites_.clear();
     pendingRegs_.clear();
     trace_.push_back(std::move(r));
     while (trace_.size() > traceCap_) trace_.pop_front();
+}
+
+void X64Emu::importTrace(std::deque<X64TraceRecord> records,
+                         uint64_t capacity, uint64_t baseSteps,
+                         Addr basePc) {
+    trace_ = std::move(records);
+    // Enforce the ring bound the same way recordStep does.
+    while (capacity != 0 && trace_.size() > capacity) trace_.pop_front();
+    traceCap_ = capacity;
+    traceOn_ = capacity != 0;
+    traceStartSteps_ = baseSteps;
+    traceStartPc_ = basePc;
+    pendingWrites_.clear();
+    pendingRegs_.clear();
+    traceInsnLen_ = 0;
 }
 
 void X64Emu::restoreMem(Addr addr, uint32_t nbytes,

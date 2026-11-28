@@ -65,9 +65,10 @@
 //     Return terminator, so the emulated pop reads [rsp+imm16] rather
 //     than [rsp] — plain `ret` (C3, imm16 == 0) is exact; nonzero
 //     imm16 is a documented imprecision.
-//   * Intrinsic approximations: rdpid reads as 0; 128/64 div-by-zero or
-//     quotient overflow yields quotient ~0 / remainder 0 (x86 #DE is not
-//     modeled); x87 transcendentals (kIntrinsicX87Fn) use libm and
+//   * Intrinsic approximations: rdpid reads as 0; div/idiv #DE (zero
+//     divisor / quotient overflow) faults the instruction like
+//     hardware (step -1, atomic — no quotient/remainder writes
+//     commit); x87 transcendentals (kIntrinsicX87Fn) use libm and
 //     fprem/fprem1 are approximated by fmod; mul/div/idiv flag outputs
 //     follow the lifter's documented imprecisions.
 //   * Segment overrides, alignment faults, and everything else listed
@@ -98,11 +99,14 @@ inline constexpr Addr kX64HaltPc = 0x000000007fff0000ull;
 
 // One memory store committed by a traced instruction: `old` holds the
 // pre-store bytes, little-endian across up to 8 words (writeBits moves
-// up to 64 bytes per call — zmm stores).
+// up to 64 bytes per call — zmm stores); `val` holds the stored bytes
+// the same way (masked to `size` bytes). `val` is export/display data
+// — rewind() only consumes `old`.
 struct X64MemWriteRecord {
     Addr addr = 0;
     uint32_t size = 0;                    // bytes (1..64)
     std::array<uint64_t, 8> old{};        // pre-store bytes, LE
+    std::array<uint64_t, 8> val{};        // stored bytes, LE
 };
 
 // Pre-instruction value of one register written during a traced step.
@@ -126,8 +130,14 @@ struct X64RegRecord {
 struct X64TraceRecord {
     int result = 0;
     uint64_t step = 0;        // steps_ before this instruction
+    uint64_t stepsAfter = 0;  // steps_ after this instruction
     Addr pc = 0;              // pc of the executed instruction
     Addr nextPc = 0;          // pc after the instruction
+    // Raw fetched instruction bytes (little-endian, insnLen <= 15 —
+    // x86-64 max insn length; insnLen == 0 on a fetch/decode fault).
+    // Export/display data only; rewind() ignores it.
+    uint32_t insnLen = 0;
+    std::array<uint8_t, 16> insn{};
     std::vector<X64MemWriteRecord> writes;
     std::vector<X64RegRecord> regs;
 };
@@ -254,8 +264,11 @@ public:
     // including the 512-bit zmm chunks. gprShadow_ is per-instruction
     // scratch rebuilt by every step — not traced. haltPc_/stackTop_
     // are host configuration (see Arm64Emu). Host-side reg()/write()
-    // pokes while stopped are not trace records. There is no
-    // .retrace import/export for this engine.
+    // pokes while stopped are not trace records.
+    // .retrace import/export lives in dc/retrace.hpp + the dc_gdbemu
+    // glue (src/retrace64.cpp) — it serializes this delta trace
+    // verbatim, so every traced register id (GPRs, EFLAGS pseudo-regs,
+    // xmm/ymm/zmm chunks, k-masks, x87 slots) round-trips exactly.
     void startTrace(uint64_t capacity = 4096);
     void clearTrace();
     bool tracing() const { return traceOn_; }
@@ -265,6 +278,20 @@ public:
     bool rewind(uint64_t nSteps);
     bool stepBack() { return rewind(1); }
     bool rewindTo(Addr pc);
+    // Trace-start markers captured by startTrace (steps_/pc at that
+    // moment) — see Arm64Emu::traceStartSteps for the contract.
+    uint64_t traceStartSteps() const { return traceStartSteps_; }
+    Addr traceStartPc() const { return traceStartPc_; }
+    // Trace import (.retrace replay — see dc/retrace.hpp): installs a
+    // previously serialized delta trace so rewind()/stepBack()/
+    // rewindTo() operate on the loaded history. Same contract as
+    // Arm64Emu::importTrace: `capacity` bounds future recording
+    // (0 disables recording but keeps the ring queryable),
+    // `baseSteps`/`basePc` restore the traceStart markers, and the
+    // LIVE machine state is untouched — re-run the program first so
+    // memory matches the trace's end state.
+    void importTrace(std::deque<X64TraceRecord> records, uint64_t capacity,
+                     uint64_t baseSteps, Addr basePc);
 
     // Register values are bit vectors of up to 512 bits (zmm): eight
     // little-endian 64-bit words plus the meaningful width in bits.
@@ -348,6 +375,11 @@ private:
     // Undo data staged by the in-flight instruction.
     std::vector<X64MemWriteRecord> pendingWrites_;
     std::vector<X64RegRecord> pendingRegs_;
+    // Fetched insn bytes staged by stepExec for the trace record
+    // (traceInsnLen_ == 0 means "not captured" — fetch fault or
+    // tracing off). Reset by step() on every traced step.
+    uint32_t traceInsnLen_ = 0;
+    std::array<uint8_t, 16> traceInsn_{};
     // Records the pre-write value of `id` once per traced step.
     void noteRegOld(uint32_t id);
     // Captures the staged deltas into a record and enforces the ring

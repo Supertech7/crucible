@@ -4,7 +4,9 @@
 Generates random x86-64 programs restricted to the subset both engines
 implement identically (integer mov/ALU/shl, push/pop, near
 call/ret/jmp/jcc, cmov/setcc, xchg, inc/dec/neg/not, bswap,
-movzx/movsx, lea, movbe, cbw-family, sahf,
+movzx/movsx, lea, movbe, cbw-family, sahf, mul/imul/div/idiv,
+bt-family, shld/shrd, cmpxchg/xadd, crc32, bit-scan ops
+(bsf/bsr/tzcnt/lzcnt/popcnt),
 a small SSE2 integer/move subset), lays them out as a flat memory
 image, and compares the final machine state produced by:
 
@@ -43,21 +45,23 @@ generator works around them):
     the 5-bit count mask is verified, count==16 -> source operand
     matches, but Unicorn computes counts 17..31 with a
     swapped-operand double-shift dc does not model.
-  * bsf/bsr/tzcnt/lzcnt/popcnt — flag side-effects are
-    architecturally undefined and Unicorn's BMI forms are quirky
-    (observed ZF tracking the result value), so no two engines can
-    be required to agree.
-  * div/idiv (F6/F7 /6,/7) — #DE on divide-by-zero / quotient
-    overflow is not modeled by the lifter (Unicorn raises
-    UC_ERR_EXCEPTION; dc produces q=0/r=0 or garbage). mul and all
-    imul forms ARE generated — CF/OF and the undefined-but-mirrored
-    ZF/SF/PF are verified correct at every width.
-  * cmovcc with a memory source — the lifter skips the load when the
-    condition is false while Unicorn performs it (verified: a wild
-    source faults one engine but not the other); only register
-    sources are generated.
-  * movbe register-direct form (mod=11) — the lifter reports INSN at
-    every width; only memory<->register forms are generated.
+  * bsf/bsr/tzcnt/lzcnt/popcnt — values AND flag side-effects are
+    generated in every case class: the lifter mirrors the oracle's
+    deterministic (architecturally-undefined) flag behaviour exactly
+    — bsf/bsr compute ZF/SF/PF from the SOURCE and clear CF/OF;
+    tzcnt/lzcnt set CF=(src==0), ZF=(dst==0), clear SF/PF/OF;
+    popcnt sets ZF=(result==0), clears the rest; all preserve DF
+    (verified vs Unicorn at w=16/32/64 on reg and memory sources).
+  * mul and all imul forms ARE generated — CF/OF and the
+    undefined-but-mirrored ZF/SF/PF are verified correct at every
+    width. div/idiv are generated too: #DE (zero divisor / quotient
+    overflow) is now modeled by the emu's div intrinsics — the fault
+    is atomic (no quotient/remainder writes commit) and both engines
+    report FAULT, so mutual-fault prefix comparison applies.
+  * movbe register-direct form (mod=11) — the lifter reports INSN
+    (decode fault) and Unicorn faults too (verified: both FAULT, so
+    the case would compare clean — kept excluded only because it
+    exercises nothing); only memory<->register forms are generated.
   * bt/bts/btr/btc with a REGISTER index on a MEMORY dst — the
     lifter reports UNSUP/TRAP while Unicorn performs the access
     (the bit string can extend past the operand into adjacent
@@ -736,15 +740,15 @@ def gen_movext(rng):
 
 def gen_cmov_setcc(rng):
     if rng.random() < 0.5:
-        # cmovcc r, r — dst and src registers only. A memory source
-        # diverges: the lifter skips the load entirely when the
-        # condition is false while Unicorn performs it (verified: a
-        # wild src faults Unicorn but not libdc, and vice versa the
-        # moved value can differ).
+        # cmovcc r, r/m — dst register, src register or memory.
+        # VERIFIED vs Unicorn: a memory source is now loaded
+        # UNCONDITIONALLY (the lifter hoists it out of the Select —
+        # cmovcc [mem] faults on a bad address even when the
+        # condition is false, matching the oracle).
         cc = rng.randrange(16)
         w = rng.choice([64, 32, 16])
         d = rng.randrange(16)
-        s = R(rng.randrange(16))
+        s = rm_or_mem(rng, w)
         return enc_rm(b'', b'\x0f' + bytes([0x40 + cc]), s, d, w=w)
     # setcc r/m8 — restrict dst to a register (byte regs); regf=/0
     cc = rng.randrange(16)
@@ -908,18 +912,21 @@ def gen_indirect_ctl(rng):
 
 
 def gen_muldiv(rng):
-    """mul / imul — one-operand F6/F7 /4,/5 and imul 2/3-op
-    (0F AF, 69, 6B). div/idiv (/6,/7) excluded: #DE on zero divisor /
-    quotient overflow is not modeled (Unicorn UC_ERR_EXCEPTION vs dc
-    q=0/r=0). VERIFIED vs Unicorn: mul CF/OF (= high half != 0) and
-    the architecturally-undefined-but-mirrored ZF/SF/PF at every width
-    in {8,16,32,64}; imul CF/OF = signed-overflow at every width."""
+    """mul / imul / div / idiv — one-operand F6/F7 /4../7 and imul
+    2/3-op (0F AF, 69, 6B). VERIFIED vs Unicorn: div/idiv #DE (zero
+    divisor / quotient overflow) now faults identically on both
+    engines — the emu models it in the div intrinsics (the fault is
+    atomic: no quotient/remainder writes commit) — so div/idiv are
+    generated at every width in {8,16,32,64}. mul CF/OF (= high half
+    != 0) and the architecturally-undefined-but-mirrored ZF/SF/PF are
+    verified at every width; imul CF/OF = signed-overflow."""
     k = rng.random()
     rm = rm_or_mem(rng, 0)
     if k < 0.35:
-        # one-operand mul /4 or imul /5 — all widths incl. w=8
+        # one-operand mul /4, imul /5, div /6, idiv /7 — all widths
+        # incl. w=8 (div r/m8: AL=quot, AH=rem).
         w = rng.choice([64, 32, 32, 16, 8])
-        sub = 4 if rng.random() < 0.5 else 5
+        sub = rng.choice([4, 5, 6, 7])
         opc = 0xF6 if w == 8 else 0xF7
         return enc_rm(b'', bytes([opc]), rm, sub, w=w)
     if k < 0.60:
@@ -978,7 +985,35 @@ def gen_crc32(rng):
     return enc_rm(b'\xf2', b'\x0f\x38\xf1', s, d, w=sw)
 
 
+def gen_bitscan(rng):
+    """bsf/bsr/tzcnt/lzcnt/popcnt — dst reg, src r/m. Values AND flag
+    side-effects are mirrored exactly by the lifter (verified vs
+    Unicorn at w=16/32/64 on reg and memory sources, including the
+    oracle's quirks: bsf/bsr compute ZF/SF/PF from the SOURCE and
+    clear CF/OF; tzcnt/lzcnt set CF=(src==0) and ZF=(dst==0) with
+    SF/PF/OF cleared; popcnt sets ZF=(result==0) with the rest
+    cleared; all preserve DF). Generator keeps BMI forms (tzcnt/
+    lzcnt/popcnt) at w in {32,64} and bsf/bsr at {16,32,64} — the
+    16-bit BMI encodings exist but are left ungenerated."""
+    op = rng.choice(['bsf', 'bsr', 'tzcnt', 'lzcnt', 'popcnt'])
+    if op in ('tzcnt', 'lzcnt', 'popcnt'):
+        w = rng.choice([64, 32])
+        pre = b'\xf3'
+        opc = {'tzcnt': 0xBC, 'lzcnt': 0xBD, 'popcnt': 0xB8}[op]
+    else:
+        w = rng.choice([64, 32, 32, 16])
+        pre = b''
+        opc = 0xBC if op == 'bsf' else 0xBD
+    d = rng.randrange(16)
+    s = rm_or_mem(rng, w)
+    return enc_rm(pre, b'\x0f' + bytes([opc]), s, d, w=w)
+
+
 def gen_insn(rng, quirky):
+    if rng.random() < 0.03:
+        # bit-scan ops: values and (quirky-but-deterministic) flag
+        # side-effects fully mirrored — safe in every case class.
+        return gen_bitscan(rng)
     r = rng.random()
     if r < 0.13:
         return gen_mov(rng)
@@ -1270,12 +1305,13 @@ def run_libdc(workdir, emu_path):
 # ---------------------------------------------------------------------------
 # Comparison.
 # ---------------------------------------------------------------------------
-def compare(tag, ours, uni, quirky=False):
+def compare(tag, ours, uni, eflags_mask=EFLAGS_MASK):
     """ours = libdc result, uni = unicorn result. Returns list of diffs.
-    `quirky` marks cases containing OF-undefined/quirky flag producers
-    (rotates, shld/shrd, CL-count or count>1 shifts): OF (0x800) is
-    masked out of the eflags comparison for those — every other flag
-    bit and all gprs/memhash are still fully compared."""
+    `eflags_mask` selects which packed-EFLAGS bits are compared (the
+    value is already confined to the modeled 0xCC5 positions): quirky
+    cases pass EFLAGS_MASK & ~OF for rotates/shld-shrd/variable-count
+    shifts; every other flag bit and all gprs/memhash are still fully
+    compared."""
     diffs = []
     oc, uc_ = coarse(ours['outcome']), coarse(uni['outcome'])
     if oc != uc_:
@@ -1287,12 +1323,11 @@ def compare(tag, ours, uni, quirky=False):
     if oc != 'FAULT' and ours['pc'] != uni['pc']:
         diffs.append('pc libdc=%016x unicorn=%016x'
                      % (ours['pc'], uni['pc']))
-    of_mask = ~0x800 if quirky else 0xFFFFFFFFFFFFFFFF
     bad = []
     for i in range(17):
-        ov = ours['regs'][i] & (of_mask if i == 16 else
+        ov = ours['regs'][i] & (eflags_mask if i == 16 else
                                 0xFFFFFFFFFFFFFFFF)
-        uv = uni['regs'][i] & (of_mask if i == 16 else
+        uv = uni['regs'][i] & (eflags_mask if i == 16 else
                                0xFFFFFFFFFFFFFFFF)
         if ov != uv:
             bad.append(i)
@@ -1449,15 +1484,19 @@ def main():
         # ~20% of cases are "quirky": they may contain rotates,
         # shld/shrd, CL-count or count>1 shifts — producers whose OF
         # is architecturally undefined or an oracle quirk. Those cases
-        # compare eflags with OF masked (see compare()).
+        # compare eflags with OF masked (see compare()). Bit-scan ops
+        # (bsf/bsr/tzcnt/lzcnt/popcnt) may appear in ANY case: their
+        # quirky-but-deterministic flag side-effects are mirrored
+        # exactly by the lifter (verified vs Unicorn).
         quirky = rng.random() < 0.20
         code, meta, quirky = gen_program(rng, n, quirky)
+        eflags_mask = EFLAGS_MASK & ~0x800 if quirky else EFLAGS_MASK
         gprs = gen_regs(rng)
         seed = seeds[i % len(seeds)]
         name = 'case_%05d.bin' % i
         path = os.path.join(workdir, name)
         write_case(path, gprs, code, args.steps, seed)
-        case_inputs[name] = (gprs, code, seed, quirky)
+        case_inputs[name] = (gprs, code, seed, eflags_mask)
         total_insns += meta
         uni_results[name] = run_unicorn(gprs, code, args.steps,
                                         patterns[seed])

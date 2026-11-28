@@ -264,6 +264,101 @@ void testDiv() {
 }
 
 // ---------------------------------------------------------------------------
+// Test 5b: div/idiv #DE — zero divisor and quotient overflow fault the
+// instruction atomically (no quotient/remainder writes commit), at
+// every width. Matches Unicorn's UC_ERR_EXCEPTION.
+// ---------------------------------------------------------------------------
+void testDivDE() {
+    {
+        //  0  mov eax, 100      B8 imm32
+        //  5  xor edx, edx      31 D2
+        //  7  mov ecx, 7        B9 imm32
+        // 12  div ecx           F7 F1     eax=14 edx=2 (valid)
+        // 14  mov ecx, 0        B9 imm32
+        // 19  div ecx           F7 F1     #DE (zero divisor)
+        // 21  ret               C3        (unreached)
+        const std::vector<uint8_t> code = {
+            0xB8, 0x64, 0x00, 0x00, 0x00,
+            0x31, 0xD2,
+            0xB9, 0x07, 0x00, 0x00, 0x00,
+            0xF7, 0xF1,
+            0xB9, 0x00, 0x00, 0x00, 0x00,
+            0xF7, 0xF1,
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        const auto res = emu.run(kCode);
+        CHECK(res.faulted);
+        CHECK(!res.ok);
+        if (!res.faulted) {
+            std::fprintf(stderr, "divDE zero-divisor not faulted: "
+                         "err=%s\n", emu.lastError().c_str());
+            return;
+        }
+        CHECK(res.pc == kCode + 19);          // faulting insn pc
+        CHECK(emu.reg(1) == 14);               // eax = 100/7
+        CHECK(emu.reg(3) == 2);                // edx = 100%7
+    }
+    {
+        //  0  xor eax, eax       31 C0
+        //  2  mov edx, 1         BA imm32   dividend edx:eax = 2^32
+        //  7  mov ecx, 1         B9 imm32
+        // 12  div ecx            F7 F1      q = 2^32 -> #DE (overflow)
+        // 15  ret                C3
+        const std::vector<uint8_t> code = {
+            0x31, 0xC0,
+            0xBA, 0x01, 0x00, 0x00, 0x00,
+            0xB9, 0x01, 0x00, 0x00, 0x00,
+            0xF7, 0xF1,
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        const auto res = emu.run(kCode);
+        CHECK(res.faulted);
+        CHECK(res.pc == kCode + 12);
+        CHECK(emu.reg(1) == 0);                // eax unchanged (atomic)
+        CHECK(emu.reg(3) == 1);                // edx unchanged
+    }
+    {
+        //  0  xor eax, eax       31 C0
+        //  2  mov edx, -1        BA imm32   dividend = -2^32
+        //  7  mov ecx, -1        B9 imm32
+        // 12  idiv ecx           F7 F9      q = 2^32 -> #DE
+        // 15  ret                C3
+        const std::vector<uint8_t> code = {
+            0x31, 0xC0,
+            0xBA, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xB9, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xF7, 0xF9,
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        const auto res = emu.run(kCode);
+        CHECK(res.faulted);
+        CHECK(res.pc == kCode + 12);
+    }
+    {
+        // 16-bit div uses dx:ax. mov ax,0x1000 with dx=0, div cx(0x100)
+        // -> ax=0x10 dx=0 (quotient fits); then div by cx=0 -> #DE.
+        const std::vector<uint8_t> code = {
+            0x31, 0xC0,                   // xor eax,eax (ax=0)
+            0x66, 0xB8, 0x00, 0x10,       // mov ax, 0x1000
+            0x31, 0xD2,                   // xor edx,edx (dx=0)
+            0x66, 0xB9, 0x00, 0x01,       // mov cx, 0x100
+            0x66, 0xF7, 0xF1,             // div cx  -> ax=0x10 dx=0
+            0x66, 0xB9, 0x00, 0x00,       // mov cx, 0
+            0x66, 0xF7, 0xF1,             // div cx  -> #DE
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        const auto res = emu.run(kCode);
+        CHECK(res.faulted);
+        CHECK(res.pc == kCode + 19);          // second div cx
+        CHECK(emu.reg(1) == 0x10);             // ax = 0x1000/0x100
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Test 6: stop conditions — syscall/hlt/ud2 -> -3, unmapped fetch -> fault.
 // ---------------------------------------------------------------------------
 void testStopConditions() {
@@ -781,6 +876,7 @@ int main() {
     testScalarFp();
     testPackedInt();
     testDiv();
+    testDivDE();
     testStopConditions();
     testFixedBugs();
     testTraceRewind();

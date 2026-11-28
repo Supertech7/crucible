@@ -221,6 +221,14 @@ constexpr uint32_t kIntrinsicPext = 16;       // (src, mask) -> extracted bits
 // node; emit/passes treat unknown intrinsics opaquely).
 constexpr uint32_t kIntrinsicX87Fn = 17;      // (subop, st0, st1) -> f64
 constexpr uint32_t kIntrinsicF64ToI64RN = 18; // f64 bits -> i64 (RN)
+// Narrow div/idiv (w in {8,16,32}): (sext/zext dividend64, sext/zext
+// divisor64, imm w, imm isSigned) -> quotient/remainder. The 128-bit
+// intrinsics above cannot express the w-bit quotient-overflow #DE
+// condition, so narrow div uses these; the emu faults on #DE (zero
+// divisor / quotient outside the w-bit range) instead of producing a
+// truncated value.
+constexpr uint32_t kIntrinsicDivNQ = 19;      // -> quotient
+constexpr uint32_t kIntrinsicDivNR = 20;      // -> remainder
 
 uint64_t maskFor(int w) {
     return w >= 64 ? ~uint64_t{0} : ((uint64_t{1} << w) - 1);
@@ -1565,6 +1573,17 @@ struct Lifter {
         ExprPtr pB = readOpPattern(s, w);
         if (!pB) return false;
         ExprPtr pA = readGprPattern(id, w);
+        // A memory source is loaded UNCONDITIONALLY: cmovcc [mem]
+        // performs the access (and can fault on it) even when the
+        // condition is false — verified vs Unicorn, whose wild-source
+        // cmov faults where a lazy Select would not. Hoist the load
+        // into its own assign (same scratch pattern as xchg/cmpxchg)
+        // so it always executes; the Select then only chooses the
+        // already-loaded value.
+        if (s.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+            assign(kScratchReg, pB);
+            pB = regE(kScratchReg);
+        }
         ExprPtr sel = Expr::makeSelect(std::move(cond), std::move(pB),
                                        std::move(pA));
         writeGpr(id, std::move(sel), w);
@@ -1809,38 +1828,54 @@ struct Lifter {
         ExprPtr p = readOpPattern(s, w);
         if (!p) return false;
 
+        // Flag effects mirror the oracle's deterministic behaviour
+        // (verified by probe; all forms preserve DF):
+        //   tzcnt/lzcnt: CF = (src==0); ZF = (dst==0); SF/PF/OF cleared.
+        //   popcnt:       ZF = (result==0); SF/PF/CF/OF cleared.
+        //   bsf/bsr:      ZF/SF/PF = logic(src); CF/OF cleared.
         switch (m) {
-            case ZYDIS_MNEMONIC_TZCNT: {
-                // tzcnt dst,src: count trailing zeros; src==0 -> w.
-                ExprPtr cnt = Expr::makeUn(UnOp::Ctz, p);
+            case ZYDIS_MNEMONIC_TZCNT:
+            case ZYDIS_MNEMONIC_LZCNT: {
+                assignFlag(kFlagCF, isZero(p));
+                assignFlag(kFlagSF, imm(0));
+                assignFlag(kFlagPF, imm(0));
+                assignFlag(kFlagOF, imm(0));
+                // tzcnt counts trailing zeros, lzcnt leading zeros;
+                // both yield w when src==0. Clz/Ctz/CPop count within
+                // the operand's own nbits (= w), so they are
+                // width-exact for every w.
+                ExprPtr cnt = (m == ZYDIS_MNEMONIC_TZCNT)
+                    ? Expr::makeUn(UnOp::Ctz, p)
+                    : Expr::makeUn(UnOp::Clz, p);
                 ExprPtr val = Expr::makeSelect(isZero(p), imm(w),
                                                std::move(cnt));
-                return writeDst(d, std::move(val), w);
-            }
-            case ZYDIS_MNEMONIC_LZCNT: {
-                // lzcnt = leading zeros within the w-bit window.
-                // Clz/Ctz/CPop count within the operand's own nbits,
-                // so Clz(p) on a w-bit pattern IS the lzcnt value.
-                ExprPtr val = Expr::makeSelect(isZero(p), imm(w),
-                                               Expr::makeUn(UnOp::Clz, p));
+                // The oracle sets ZF from the RESULT (dst==0), which
+                // happens iff the count is 0 (src!=0 with the scanned
+                // bit at position 0) — verified vs Unicorn on reg and
+                // memory sources at w=16/32/64.
+                assignFlag(kFlagZF, isZero(val));
                 return writeDst(d, std::move(val), w);
             }
             case ZYDIS_MNEMONIC_POPCNT:
-                // popcnt has no flag effects; the count is width-exact.
+                assignFlag(kFlagZF, isZero(p));
+                assignFlag(kFlagSF, imm(0));
+                assignFlag(kFlagPF, imm(0));
+                assignFlag(kFlagCF, imm(0));
+                assignFlag(kFlagOF, imm(0));
                 return writeDst(d,
                                 Expr::makeUn(UnOp::CPop, std::move(p)), w);
             case ZYDIS_MNEMONIC_BSF:
             case ZYDIS_MNEMONIC_BSR: {
                 // dst = index of lowest/highest set bit; src==0 leaves
-                // dst UNCHANGED and sets ZF (CF/OF undefined -> preserved).
-                assignFlag(kFlagZF, isZero(p));
+                // dst UNCHANGED.
+                emitLogicFlags(p, w);
+                assignFlag(kFlagCF, imm(0));
+                assignFlag(kFlagOF, imm(0));
                 ExprPtr idx;
                 if (m == ZYDIS_MNEMONIC_BSF) {
                     idx = Expr::makeUn(UnOp::Ctz, p);
                 } else {
-                    // bsr index = (w-1) - leading-zeros-within-w; Clz
-                    // counts within p's own nbits (= w), so this is
-                    // width-exact for every w.
+                    // bsr index = (w-1) - leading-zeros-within-w.
                     idx = Expr::makeBin(BinOp::Sub, imm(w - 1),
                                         Expr::makeUn(UnOp::Clz, p));
                 }
@@ -2300,7 +2335,8 @@ struct Lifter {
 
         // div / idiv: quotient -> ax/eax/rax, remainder -> dx/edx/rdx.
         // No flags affected; #DE (zero divisor / quotient overflow) is
-        // not modeled.
+        // modeled by the emu — the intrinsics fault instead of
+        // producing a truncated quotient (verified vs Unicorn).
         const bool isIdiv = (m == ZYDIS_MNEMONIC_IDIV);
         if (w == 64) {
             // 128-bit dividend rdx:rax cannot be a BinOp operand ->
@@ -2331,16 +2367,29 @@ struct Lifter {
         ExprPtr dvd = isIdiv ? sextTo(std::move(dividend), 64)
                              : zextTo(std::move(dividend), 64);
         ExprPtr dvs = isIdiv ? sextTo(pS, 64) : zextTo(pS, 64);
-        ExprPtr quot = isIdiv ? Expr::makeBin(BinOp::Div, dvd, dvs)
-                              : Expr::makeBin(BinOp::DivU, dvd, dvs);
-        ExprPtr rem = isIdiv ? Expr::makeBin(BinOp::Rem, dvd, dvs)
-                             : Expr::makeBin(BinOp::RemU, dvd, dvs);
-        writeGpr(kRax, maskTo(std::move(quot), w), w);
-        ExprPtr rW = maskTo(std::move(rem), w);
+        // #DE (zero divisor / quotient overflow) is modeled by the
+        // interpreter: the narrow intrinsics carry the operand width
+        // and signedness so it can fault exactly like the w==64 path
+        // (verified vs Unicorn — a #DE raises UC_ERR_EXCEPTION there).
+        ExprPtr quot = Expr::makeIntrinsic(kIntrinsicDivNQ,
+            {dvd, dvs, imm(w), imm(isIdiv ? 1 : 0)});
+        ExprPtr rem = Expr::makeIntrinsic(kIntrinsicDivNR,
+            {dvd, dvs, imm(w), imm(isIdiv ? 1 : 0)});
         if (w == 8) {
-            writeGprBits(kRax, 8, 8, std::move(rW));  // remainder -> AH
+            // div/idiv r/m8 writes AL=quotient AND AH=remainder — two
+            // sibling writes to rax would each read the pre-insn
+            // snapshot (gprShadow_) and clobber each other, so fuse
+            // into ONE assign: rax[63:16] kept | AH=remainder | AL=quot.
+            ExprPtr qW = maskTo(std::move(quot), 8);
+            ExprPtr rW = maskTo(std::move(rem), 8);
+            ExprPtr hi48 = Expr::makeExtract(regE(kRax), 16, 48);
+            ExprPtr body = Expr::makeConcat(std::move(hi48),
+                                            std::move(rW));
+            assign(kRax, Expr::makeConcat(std::move(body),
+                                          std::move(qW)));
         } else {
-            writeGpr(kRdx, std::move(rW), w);
+            writeGpr(kRax, maskTo(std::move(quot), w), w);
+            writeGpr(kRdx, maskTo(std::move(rem), w), w);
         }
         return true;
     }
