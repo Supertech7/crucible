@@ -140,8 +140,13 @@ private:
     uint32_t type_ = 0;
     // Applies SHT_REL/SHT_RELA fixups in place so view()/readU32() expose the
     // relocated image. Runs during load() for ET_EXEC/ET_DYN files that carry
-    // dynamic relocation sections (PIE executables and shared objects).
+    // dynamic relocation sections (PIE executables and shared objects), and
+    // for ET_REL objects whose r_offset values are section-relative (mapped
+    // through sh_info + the synthetic section layout).
     void applyRelocations();
+    // Elf32_Shdr.sh_info per section, parallel to sections_. Only consumed
+    // for ET_REL relocation target lookup; kept for all types for simplicity.
+    std::vector<uint32_t> sectionInfo_;
 };
 
 }  // namespace dc

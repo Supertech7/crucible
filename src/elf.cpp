@@ -9,6 +9,7 @@
 namespace dc {
 namespace {
 
+constexpr uint32_t SHT_PROGBITS = 1;
 constexpr uint32_t SHT_SYMTAB = 2;
 constexpr uint32_t SHT_STRTAB = 3;
 constexpr uint32_t SHT_RELA = 4;
@@ -113,11 +114,10 @@ Result<ElfFile> ElfFile::load(const std::string& path) {
     }
 
     elf.type_ = read16(d.data() + 16);
-    if (elf.type_ == 1) {
-        return Result<ElfFile>::failure("relocatable object files (ET_REL) are not supported; link an executable first");
-    }
-    if (elf.type_ != 2 && elf.type_ != 3) {
-        return Result<ElfFile>::failure("unsupported ELF type " + std::to_string(elf.type_) + " (expected ET_EXEC or ET_DYN)");
+    // ET_REL (1) is accepted: relocatable objects get synthetic section
+    // addresses below so symbols/relocations resolve in one flat space.
+    if (elf.type_ != 1 && elf.type_ != 2 && elf.type_ != 3) {
+        return Result<ElfFile>::failure("unsupported ELF type " + std::to_string(elf.type_) + " (expected ET_REL, ET_EXEC or ET_DYN)");
     }
     elf.entry_ = read32(d.data() + 24);
     const uint32_t phoff = read32(d.data() + 28);
@@ -170,6 +170,10 @@ Result<ElfFile> ElfFile::load(const std::string& path) {
         s.offset = read32(p + 16);
         s.size = read32(p + 20);
         s.link = read32(p + 24);
+        // Elf32_Shdr.sh_info (offset 28): for SHT_REL/SHT_RELA this is the
+        // index of the section the relocations apply to — needed for ET_REL,
+        // where r_offset is a section-relative offset, not a virtual address.
+        elf.sectionInfo_.push_back(read32(p + 28));
         s.entsize = read32(p + 36);
         elf.sections_.push_back(s);
     }
@@ -185,6 +189,32 @@ Result<ElfFile> ElfFile::load(const std::string& path) {
         auto& s = elf.sections_[i];
         const uint8_t* p = d.data() + shoff + i * shentsize;
         s.name = cstring(shstrtab, read32(p));
+    }
+
+    // ET_REL synthetic address layout: relocatable sections carry
+    // sh_addr == 0 and both symbol st_value and relocation r_offset are
+    // section-relative offsets, so they cannot address anything until a
+    // layout is invented. Assign every SHF_ALLOC SHT_PROGBITS/SHT_NOBITS
+    // section a synthetic virtual address by laying them out
+    // consecutively in section-header order starting at base 0x1000,
+    // each 4-byte aligned (alignment is cosmetic — no page granularity
+    // is implied). The base is deliberately nonzero: addr 0 is the
+    // invalid/empty sentinel across the pipeline (buildResig,
+    // buildSignatures, viewTargets all skip addr==0 targets), so a
+    // function at offset 0 of the first section must not land on it.
+    // Non-alloc and other-type sections keep sh_addr (0).
+    // Everything downstream — view(), isExecutableAddress(),
+    // sectionEnd(), symbol rebasing, and the relocation pass — then
+    // works on this flat address space unchanged.
+    if (elf.type_ == 1) {  // ET_REL
+        Addr next = 0x1000;
+        for (auto& s : elf.sections_) {
+            if (!(s.flags & SHF_ALLOC) ||
+                (s.type != SHT_PROGBITS && s.type != SHT_NOBITS)) continue;
+            next = (next + 3) & ~Addr{3};
+            s.addr = next;
+            next += s.size;
+        }
     }
 
     std::unordered_map<Addr, bool> seen;
@@ -209,6 +239,17 @@ Result<ElfFile> ElfFile::load(const std::string& path) {
             sym.other = p[13];
             sym.shndx = read16(p + 14);
 
+            // ET_REL: st_value is an offset into the symbol's section;
+            // rebase it onto the section's synthetic address so
+            // symbols_/objects_ carry flat virtual addresses like
+            // ET_EXEC/ET_DYN symbols do. SHN_UNDEF (0) and absolute/
+            // common indices (which exceed the section count in any
+            // sane image) keep the raw value.
+            if (elf.type_ == 1 && sym.shndx != SHN_UNDEF &&
+                sym.shndx < elf.sections_.size()) {
+                sym.value += elf.sections_[sym.shndx].addr;
+            }
+
             const uint8_t type = sym.info & 0x0f;
             if (type == 1) {  // STT_OBJECT: named data for absolute accesses
                 if (sym.name.empty() || sym.shndx == 0 ||
@@ -221,7 +262,12 @@ Result<ElfFile> ElfFile::load(const std::string& path) {
                 continue;
             }
             if (type != 2) continue;  // STT_FUNC
-            if (sym.value == 0 || sym.shndx == 0 || sym.shndx >= elf.sections_.size()) continue;
+            // Only EXEC/DYN images treat a zero symbol value as
+            // unusable; ET_REL symbols are rebased onto the nonzero
+            // synthetic layout anyway, but keep the relaxation so a
+            // pathological all-zero layout can't drop functions.
+            if ((sym.value == 0 && elf.type_ != 1) || sym.shndx == 0 ||
+                sym.shndx >= elf.sections_.size()) continue;
             const auto& target = elf.sections_[sym.shndx];
             if (!(target.flags & SHF_EXECINSTR) && target.name.rfind(".text", 0) != 0) continue;
 
@@ -685,12 +731,18 @@ void ElfFile::applyRelocations() {
     const auto symbolValue = [this](const ElfSymbol& sym) -> Addr {
         if (sym.shndx == SHN_UNDEF) return 0;
         if (sym.shndx == SHN_ABS || sym.shndx == SHN_COMMON) return sym.value;
-        if (sym.shndx < sections_.size() && (sym.info & 0x0f) == STT_SECTION)
-            return sections_[sym.shndx].addr;
+        if (sym.shndx < sections_.size()) {
+            if ((sym.info & 0x0f) == STT_SECTION) return sections_[sym.shndx].addr;
+            // ET_REL st_value is section-relative; sections already carry
+            // synthetic addresses, so rebase S the same way the symbol
+            // table pass did for symbols_/objects_.
+            if (type_ == 1) return sections_[sym.shndx].addr + sym.value;
+        }
         return sym.value;
     };
 
-    for (const auto& sec : sections_) {
+    for (size_t secIndex = 0; secIndex < sections_.size(); ++secIndex) {
+        const auto& sec = sections_[secIndex];
         if (sec.type != SHT_RELA && sec.type != SHT_REL) continue;
         const bool isRela = sec.type == SHT_RELA;
         const uint32_t minEntsize = isRela ? 12 : 8;
@@ -717,11 +769,25 @@ void ElfFile::applyRelocations() {
             }
         }
 
+        // ET_REL: r_offset is a section-relative offset into the section
+        // named by this relocation section's sh_info, not a virtual
+        // address. relocBase is that section's synthetic address (0 for
+        // EXEC/DYN, where r_offset already is a virtual address), so
+        // rAddr below is always the flat patch address.
+        Addr relocBase = 0;
+        if (type_ == 1) {
+            if (secIndex >= sectionInfo_.size()) continue;
+            const uint32_t targetIdx = sectionInfo_[secIndex];
+            if (targetIdx >= sections_.size()) continue;
+            relocBase = sections_[targetIdx].addr;
+        }
+
         const uint32_t count = sec.size / entsize;
         for (uint32_t i = 0; i < count; ++i) {
             const size_t entOff = sec.offset + static_cast<size_t>(i) * entsize;
             const uint8_t* p = data_.data() + entOff;
             const uint32_t rOffset = read32(p);
+            const Addr rAddr = relocBase + static_cast<Addr>(rOffset);
             const uint32_t rInfo = read32(p + 4);
             // Elf32_Rel(a).r_info packs the symbol index in the high 24 bits
             // and the type in the low 8 (ELF32_R_SYM / ELF32_R_TYPE).
@@ -750,7 +816,7 @@ void ElfFile::applyRelocations() {
                 // relocation itself: 8 bytes for R_RISCV_64, else 4.
                 const uint32_t aw = (type == R_RISCV_64) ? 8u : 4u;
                 size_t curOff = 0;
-                if (fileOffsetOf(rOffset, aw, curOff)) {
+                if (fileOffsetOf(rAddr, aw, curOff)) {
                     if (aw == 8) {
                         const uint64_t u =
                             static_cast<uint64_t>(
@@ -799,7 +865,7 @@ void ElfFile::applyRelocations() {
                     break;
                 case R_RISCV_32_PCREL:
                     value = static_cast<uint64_t>(sym) + static_cast<uint64_t>(addend) -
-                            rOffset;
+                            rAddr;
                     width = 4;
                     break;
                 default:
@@ -807,7 +873,7 @@ void ElfFile::applyRelocations() {
             }
 
             size_t targetOff = 0;
-            if (!fileOffsetOf(rOffset, width, targetOff)) continue;
+            if (!fileOffsetOf(rAddr, width, targetOff)) continue;
             if (undefSym) {
                 // Applied relocation against an undefined symbol: remember
                 // name + slot so the emitter can render `extern` decls and
@@ -838,7 +904,7 @@ void ElfFile::applyRelocations() {
                 // matching the later data_ write.
                 if (type == R_RISCV_32 || type == R_RISCV_64 ||
                     type == R_RISCV_JUMP_SLOT) {
-                    externSlots_[rOffset] = std::make_pair(
+                    externSlots_[rAddr] = std::make_pair(
                         extIdx,
                         type == R_RISCV_JUMP_SLOT
                             ? 0

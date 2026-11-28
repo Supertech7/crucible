@@ -3244,15 +3244,15 @@ void testElfLoader() {
     CHECK(elf.has_value());
     if (elf) CHECK(elf->imageBase() == 0);
 
-    // Relocatable objects are not decompilable inputs; reject with a message.
+    // ET_REL (relocatable) objects are accepted: sections get synthetic
+    // addresses (see testRelocatable for the full layout scheme).
     put16(16, 1);  // ET_REL
     {
         std::ofstream out(path, std::ios::binary);
         out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     }
     elf = dc::ElfFile::load(path);
-    CHECK(!elf.has_value());
-    CHECK(elf.error.find("relocatable") != std::string::npos);
+    CHECK(elf.has_value());
     std::remove(path);
 }
 
@@ -3391,6 +3391,185 @@ void testElfRelocations() {
     CHECK(u32(0x2010) == 0);                    // R_RISCV_64 high word
     CHECK(u32(0x2014) == (0x1040u - 0x2014u));  // 32_PCREL wraps mod 2^32
     CHECK(u32(0x2018) == 0x2100);               // REL: in-place 0x100 + obj
+}
+
+void testRelocatable() {
+    // Minimal ELF32 ET_REL (relocatable object) with a .text/.data pair,
+    // a .symtab (FUNC foo, OBJECT bar, undefined ext) and a .rel.data
+    // (SHT_REL) fixup section whose sh_info targets .data. Exercises the
+    // synthetic address layout: alloc sections are laid out consecutively
+    // from base 0 in section-header order (.text -> 0, .data -> 8),
+    // st_value is rebased by the section base, and section-relative
+    // r_offset is mapped through sh_info before patching.
+    //
+    // Layout: ehdr(52) .text(8) .data(8) .symtab(64) .strtab(13)
+    //         pad .rel.data(16) .shstrtab(49) pad shdrs(7*40)
+    size_t off = 52;
+    const size_t textOff = off; off += 8;
+    const size_t dataOff = off; off += 8;
+    const size_t symtabOff = off; off += 64;
+    const size_t strtabOff = off; off += 13;
+    off = (off + 3) & ~static_cast<size_t>(3);
+    const size_t relOff = off; off += 16;
+    const size_t shstrOff = off; off += 49;
+    const size_t shoff = (off + 3) & ~static_cast<size_t>(3);
+    std::vector<uint8_t> bytes(shoff + 7 * 40, 0);
+    const auto put16 = [&](size_t o, uint16_t v) {
+        bytes[o] = static_cast<uint8_t>(v);
+        bytes[o + 1] = static_cast<uint8_t>(v >> 8);
+    };
+    const auto put32 = [&](size_t o, uint32_t v) {
+        for (int i = 0; i < 4; ++i) bytes[o + i] = static_cast<uint8_t>(v >> (8 * i));
+    };
+
+    // ELF header: ET_REL, EM_RISCV, no entry/phdrs.
+    bytes[0] = 0x7f; bytes[1] = 'E'; bytes[2] = 'L'; bytes[3] = 'F';
+    bytes[4] = 1; bytes[5] = 1; bytes[6] = 1;
+    put16(16, 1);       // ET_REL
+    put16(18, 243);     // EM_RISCV
+    put32(20, 1);
+    put32(32, static_cast<uint32_t>(shoff));
+    put16(40, 52);
+    put16(46, 40);
+    put16(48, 7);       // shnum
+    put16(50, 6);       // shstrndx -> .shstrtab
+
+    put32(textOff, 0x00008067u);  // .text: ret
+    put32(textOff + 4, 0x00000013u);  // nop
+    put32(dataOff + 4, 0x20u);    // REL in-place addend for entry 2
+
+    // .strtab: "\0foo\0bar\0ext\0" — name offsets 1, 5, 9.
+    const char* strtab = "\0foo\0bar\0ext\0";
+    for (size_t i = 0; i < 13; ++i)
+        bytes[strtabOff + i] = static_cast<uint8_t>(strtab[i]);
+
+    // .symtab (4 x 16-byte Elf32_Sym): null, foo (FUNC @.text+0),
+    // bar (OBJECT @.data+4), ext (undefined FUNC).
+    const auto putSym = [&](uint32_t idx, uint32_t name, uint32_t value,
+                            uint32_t size, uint8_t info, uint16_t shndx) {
+        const size_t o = symtabOff + idx * 16;
+        put32(o + 0, name);
+        put32(o + 4, value);
+        put32(o + 8, size);
+        bytes[o + 12] = info;
+        bytes[o + 13] = 0;
+        put16(o + 14, shndx);
+    };
+    putSym(1, 1, 0, 8, 0x12, 1);    // foo: global FUNC, st_value = .text offset 0
+    putSym(2, 5, 4, 4, 0x11, 2);    // bar: global OBJECT, st_value = .data offset 4
+    putSym(3, 9, 0, 0, 0x12, 0);    // ext: global FUNC, SHN_UNDEF
+
+    // .rel.data (2 x 8-byte Elf32_Rel), sh_info = .data (section 2):
+    // r_offset is a .data-relative offset, not a virtual address.
+    put32(relOff + 0, 0);                    // -> .data+0
+    put32(relOff + 4, (2u << 8) | 1u);       // R_RISCV_32, sym=bar
+    put32(relOff + 8, 4);                    // -> .data+4
+    put32(relOff + 12, (3u << 8) | 1u);      // R_RISCV_32, sym=ext (undef)
+
+    // .shstrtab: "\0.text\0.data\0.symtab\0.strtab\0.rel.data\0.shstrtab\0"
+    // name offsets: .text=1 .data=7 .symtab=13 .strtab=21 .rel.data=29
+    //               .shstrtab=39
+    const char* shstr =
+        "\0.text\0.data\0.symtab\0.strtab\0.rel.data\0.shstrtab\0";
+    for (size_t i = 0; i < 49; ++i)
+        bytes[shstrOff + i] = static_cast<uint8_t>(shstr[i]);
+
+    const auto putShdr = [&](uint32_t idx, uint32_t name, uint32_t type,
+                             uint32_t flags, uint32_t addr, uint32_t offset,
+                             uint32_t size, uint32_t link, uint32_t info,
+                             uint32_t entsize) {
+        const size_t o = shoff + idx * 40;
+        put32(o + 0, name);
+        put32(o + 4, type);
+        put32(o + 8, flags);
+        put32(o + 12, addr);
+        put32(o + 16, offset);
+        put32(o + 20, size);
+        put32(o + 24, link);
+        put32(o + 28, info);
+        put32(o + 32, 4);   // addralign
+        put32(o + 36, entsize);
+    };
+    // All sh_addr fields are 0, as in a real relocatable object.
+    putShdr(1, 1, 1, 0x6, 0, static_cast<uint32_t>(textOff), 8, 0, 0, 0);
+    putShdr(2, 7, 1, 0x3, 0, static_cast<uint32_t>(dataOff), 8, 0, 0, 0);
+    putShdr(3, 13, 2, 0, 0, static_cast<uint32_t>(symtabOff), 64, 4, 1, 16);
+    putShdr(4, 21, 3, 0, 0, static_cast<uint32_t>(strtabOff), 13, 0, 0, 0);
+    putShdr(5, 29, 9, 0, 0, static_cast<uint32_t>(relOff), 16, 3, 2, 8);
+    putShdr(6, 39, 3, 0, 0, static_cast<uint32_t>(shstrOff), 49, 0, 0, 0);
+
+    const char* path = "dc_test_relocatable.o";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    std::string error;
+    auto elf = dc::ElfFile::load(path);
+    std::remove(path);
+    CHECK(elf.has_value());
+    if (!elf) {
+        std::cerr << "testRelocatable load failed: " << elf.error << "\n";
+        return;
+    }
+    CHECK(elf->type() == 1);  // ET_REL accepted
+    CHECK(elf->entry() == 0); // ET_REL has no entry point
+
+    // Synthetic layout: .text at 0x1000 (8 bytes), .data right after.
+    // The base is nonzero so functions at section offset 0 don't land
+    // on the pipeline-wide addr==0 invalid sentinel.
+    const dc::ElfSection* textSec = nullptr;
+    const dc::ElfSection* dataSec = nullptr;
+    for (const auto& s : elf->sections()) {
+        if (s.name == ".text") textSec = &s;
+        if (s.name == ".data") dataSec = &s;
+    }
+    CHECK(textSec != nullptr);
+    CHECK(dataSec != nullptr);
+    if (!textSec || !dataSec) return;
+    CHECK(textSec->addr == 0x1000);
+    CHECK(dataSec->addr == textSec->addr + textSec->size);
+    CHECK(dataSec->addr + dataSec->size <=
+          static_cast<dc::Addr>(0xffffffffu));  // stays in 32-bit space
+
+    // view()/readU32() serve the section bytes at the synthetic address.
+    auto bytesAt = elf->view(textSec->addr, 4);
+    CHECK(bytesAt.has_value());
+    if (bytesAt && bytesAt->size() >= 4) {
+        const auto& b = *bytesAt;
+        CHECK(static_cast<uint32_t>(b[0]) |
+                  (static_cast<uint32_t>(b[1]) << 8) |
+                  (static_cast<uint32_t>(b[2]) << 16) |
+                  (static_cast<uint32_t>(b[3]) << 24) == 0x00008067u);
+    } else {
+        CHECK(false);
+    }
+    CHECK(elf->readU32(textSec->addr).value_or(0) == 0x00008067u);
+    CHECK(elf->isExecutableAddress(textSec->addr));
+    CHECK(elf->sectionEnd(textSec->addr) == textSec->addr + textSec->size);
+
+    // Symbols are rebased: foo -> .text+0, bar -> .data+4.
+    const dc::ElfSymbol* foo = nullptr;
+    for (const auto* f : elf->functions())
+        if (f->name == "foo") foo = f;
+    CHECK(foo != nullptr);
+    if (foo) CHECK(foo->value == textSec->addr);
+    const dc::ElfSymbol* bar = nullptr;
+    for (const auto& o : elf->objects())
+        if (o.name == "bar") bar = &o;
+    CHECK(bar != nullptr);
+    if (bar) CHECK(bar->value == dataSec->addr + 4);
+
+    // .rel.data applied through the synthetic layout:
+    //   .data+0 <- bar (.data+4) + in-place addend 0  => dataAddr + 4
+    //   .data+4 <- ext (undef -> 0) + in-place 0x20   => 0x20, records extern
+    CHECK(elf->readU32(dataSec->addr).value_or(0) == dataSec->addr + 4);
+    CHECK(elf->readU32(dataSec->addr + 4).value_or(0) == 0x20u);
+    CHECK(elf->externals().size() == 1);
+    if (!elf->externals().empty()) CHECK(elf->externals()[0].name == "ext");
+    const dc::ElfExternal* ext = elf->externAt(dataSec->addr + 4);
+    CHECK(ext != nullptr);
+    if (ext) CHECK(ext->name == "ext");
 }
 
 void testBinaryImage() {
@@ -16962,6 +17141,7 @@ int main() {
     testRvcEmuParity();
     testElfLoader();
     testElfRelocations();
+    testRelocatable();
     testBinaryImage();
     testBinaryImageElf64();
     testBinaryImageFirmware();
