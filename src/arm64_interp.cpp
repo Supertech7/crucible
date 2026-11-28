@@ -105,13 +105,17 @@ uint64_t clsN(uint64_t v, unsigned bits) {
     return y ? clzN(y, bits) : (bits ? bits - 1 : 0);
 }
 
-// Reflected CRC (poly 0xEDB88320) over the low `nbytes` of `data`,
-// seeded by `crc`. ARM crc32{b,h,w,x}{,c} semantics.
-uint32_t crc32Update(uint32_t crc, uint64_t data, unsigned nbytes) {
+// Reflected CRC over the low `nbytes` of `data`, seeded by `crc`.
+// ARM crc32{b,h,w,x}{,c} semantics: the plain forms use CRC-32
+// (reflected poly 0xEDB88320), the 'C' forms CRC-32C / Castagnoli
+// (reflected poly 0x82F63B78) — the 'c' suffix selects the polynomial,
+// it is NOT an input/output complement.
+uint32_t crc32Update(uint32_t crc, uint64_t data, unsigned nbytes,
+                     uint32_t poly) {
     for (unsigned i = 0; i < nbytes; ++i) {
         crc ^= static_cast<uint32_t>(data >> (8 * i)) & 0xffu;
         for (unsigned j = 0; j < 8; ++j)
-            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+            crc = (crc >> 1) ^ (poly & (0u - (crc & 1u)));
     }
     return crc;
 }
@@ -368,13 +372,21 @@ int Arm64Emu::stepExec(uint64_t stepBudget) {
     // unaligned accesses. The IR cannot express the fault, so pre-check
     // every address these ops touch. Exclusive pairs align to the PAIR
     // width (ldxp x needs 16B, ldxp w needs 8B — verified vs Unicorn);
-    // single accesses align to the element width. Exclusive STORES are
-    // exempt: their access only happens when the reservation matches
-    // (unmodeled — see the Op::Exclusive lift comment), and Unicorn
-    // skips the access entirely when no reservation is held.
+    // single accesses align to the element width.
+    //
+    // The check applies only to the RESERVATION loads (aux kinds
+    // 4=ldxr, 5=ldaxr, 10=ldxp, 11=ldaxp). The acquire/release forms
+    // ldar/ldlar (aux 6/7) are plain loads + ordering — Unicorn executes
+    // them at ANY alignment (re-probed on 2.1.4) and so does hardware
+    // absent SCTLR.A, so they must NOT be alignment-checked here.
+    // Exclusive STORES are exempt: their access only happens when the
+    // reservation matches (unmodeled — see the Op::Exclusive lift
+    // comment), and Unicorn skips the access entirely when no
+    // reservation is held.
     const bool alignCheck =
         (insn.op == arm64::Op::Cas || insn.op == arm64::Op::Atomic ||
-         (insn.op == arm64::Op::Exclusive && insn.isLoad));
+         (insn.op == arm64::Op::Exclusive && insn.isLoad &&
+          !(insn.aux == 6 || insn.aux == 7)));
     if (alignCheck) {
         // The lifter stages base/operand snapshots into scratch pseudo-
         // registers (arm64_lift.cpp kArmTmp/kArmTmp2 = 0x1000/0x1001) via
@@ -1201,10 +1213,9 @@ bool Arm64Emu::evalIntrinsic(const ExprPtr& e, uint64_t& out) {
             return false;
         static const unsigned kBytes[4] = {1, 2, 4, 8};
         const unsigned nb = kBytes[idx & 3];
-        uint32_t crc = crc32Update(
-            static_cast<uint32_t>(acc), data, nb);
-        // 'C' (check) variants complement the running CRC.
-        if (idx >= 4) crc = ~crc;
+        const uint32_t crc = crc32Update(
+            static_cast<uint32_t>(acc), data, nb,
+            idx >= 4 ? 0x82f63b78u /* CRC-32C */ : 0xedb88320u);
         out = crc;   // W-register result: zero-extended to 64 bits
         return true;
     }

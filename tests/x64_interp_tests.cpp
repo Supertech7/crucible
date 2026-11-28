@@ -567,6 +567,82 @@ void testFixedBugs() {
         CHECK(emu.run(kCode).ok);
         CHECK(emu.reg(1) == 0xffffffffffffffdfull);
     }
+    // (k2) bt/bts r64, imm31-family: the CF bit extract must not be
+    //      folded by Expr::makeBin's 32-bit-domain And-rule —
+    //      (x >>u 31) & 1 is NOT identity on a 64-bit operand. With
+    //      rax = 1<<32 (bit31 clear, high bits set) the old fold read
+    //      CF = (rax >> 31) != 0 = 1; verified vs Unicorn
+    //      `bt qword [rax],0xdf` (imm wraps mod 64 -> 31).
+    {
+        const std::vector<uint8_t> code = {
+            0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+                                                // mov rax, 0x100000000
+            0x48, 0x0F, 0xBA, 0xE0, 0x1F,   // bt rax, 31 -> CF = bit31 = 0
+            0x48, 0x0F, 0xBA, 0xE0, 0xDF,   // bt rax, 0xdf -> idx 31, CF = 0
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        CHECK(emu.run(kCode).ok);
+        CHECK(emu.flagCF() == 0);
+        CHECK(emu.reg(1) == 0x100000000ull);  // bt does not write back
+    }
+    {
+        // bts rax,0xdf (idx wraps to 31): CF = old bit31 = 0, bit31 set.
+        const std::vector<uint8_t> code = {
+            0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+                                                // mov rax, 0x100000000
+            0x48, 0x0F, 0xBA, 0xE8, 0xDF,   // bts rax, 0xdf (/5, imm 223)
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        CHECK(emu.run(kCode).ok);
+        CHECK(emu.flagCF() == 0);
+        CHECK(emu.reg(1) == 0x180000000ull);  // bit31 set, bit32 kept
+    }
+    // (k3) shift/rotate with a masked-to-0 IMM count still performs
+    //      the operand-size write: a w32 register dst is zero-extended
+    //      into its 64-bit register even though the value is
+    //      unchanged (verified vs Unicorn: `ror ecx,0` clears
+    //      rcx[63:32]; `ror rcx,0`/`ror cx,0`/`ror cl,0` are true
+    //      nops). The old count==0 early-return skipped the write
+    //      entirely and preserved the stale high bits.
+    {
+        const std::vector<uint8_t> code = {
+            0x48, 0xB9, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+                                                // mov rcx, 0x1122334455667788
+            0xC1, 0xC9, 0x00,               // ror ecx, 0 -> rcx zext32
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        CHECK(emu.run(kCode).ok);
+        CHECK(emu.reg(2) == 0x55667788ull);
+    }
+    {
+        const std::vector<uint8_t> code = {
+            0x48, 0xB9, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+                                                // mov rcx, 0x1122334455667788
+            0xC1, 0xE1, 0x00,               // shl ecx, 0 -> rcx zext32
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        CHECK(emu.run(kCode).ok);
+        CHECK(emu.reg(2) == 0x55667788ull);
+    }
+    {
+        // w64/w16/w8 count-0 forms are true nops — the write is the
+        // identity or a partial-register merge of the same value.
+        const std::vector<uint8_t> code = {
+            0x48, 0xB9, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+                                                // mov rcx, 0x1122334455667788
+            0x48, 0xC1, 0xC9, 0x00,          // ror rcx, 0 -> nop
+            0x66, 0xC1, 0xC9, 0x00,          // ror cx, 0   -> nop
+            0xC0, 0xC9, 0x00,                // ror cl, 0   -> nop
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        CHECK(emu.run(kCode).ok);
+        CHECK(emu.reg(2) == 0x1122334455667788ull);
+    }
     // (m) rcl/rcr through carry — imm and CL counts. The lifter
     //     snapshots the operand AND the incoming CF into scratch
     //     pseudos: a flagVal(kFlagCF) leaf inside the result/OF exprs

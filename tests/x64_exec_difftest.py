@@ -59,11 +59,14 @@ generator works around them):
     overflow) is now modeled by the emu's div intrinsics — the fault
     is atomic (no quotient/remainder writes commit) and both engines
     report FAULT, so mutual-fault prefix comparison applies.
-  * movbe register-direct form (mod=11) is #UD on real hardware —
-    both engines fault (dc decode rejects, Unicorn
-    UC_ERR_INSN_INVALID) with identical fault-prefix state. Generated
-    at low rate as mutual-fault coverage; memory<->register forms
-    carry the semantic coverage.
+  * movbe register-direct form (mod=11) is #UD on real hardware and
+    dc's decoder rejects it — but Unicorn does NOT fault: it
+    executes the encoding as a memory access through the r/m
+    register's VALUE (verified: `0f 38 f1 ca` stores ecx to [rdx]).
+    The bogus access faults only when that value is unmapped, so
+    reg-direct movbe is never generated (it diverged whenever the
+    rm register happened to hold a mapped address); memory<->register
+    forms carry the semantic coverage.
   * bt/bts/btr/btc — ALL dst/index forms generated, including a
     register index on a memory dst. That form's semantics are the
     tricky ones (verified vs Unicorn/QEMU translate.c do_btx): the
@@ -84,7 +87,18 @@ generator works around them):
     btc, sign-extended imm32) as rare residual coverage.
   * AH/CH/DH/BH high-byte registers — rejected by the lifter; only
     al/cl/dl/bl/spl/bpl/sil/dil/r8b..r15b byte operands are generated
-    (indices 4..7 force a REX so they encode the LOW byte regs).
+    (indices 4..7 force a REX so they encode the LOW byte regs). Wild
+    jmp/call/ret landings can still decode mid-insn bytes to high-byte
+    forms: those dc-TRAP cases are skipped via capstone confirmation
+    (dc_trap_is_highbyte) — every other TRAP is still compared.
+  * movbe register-direct (mod=11) — #UD on real hardware; dc's
+    decoder rejects it. Unicorn's oracle is buggy and EXECUTES the
+    encoding as a memory access through the r/m register's value, so
+    it is never generated (see gen_movbe).
+  * Quirky cases (OF-masked) additionally restrict setcc/cmovcc/jcc
+    to OF-free condition codes (NOF_CC): an architecturally-undefined
+    OF difference must not propagate into gprs/pc/memhash through a
+    flag consumer and report a false divergence.
   * rep-string ops, x87, MMX, all VEX/EVEX, cpuid/rdtsc/rdrand family,
     syscall/sysenter/int3/into/hlt/ud*, segment overrides, address-size
     67h, pushf/popf (the pushed flag image differs from Unicorn's real
@@ -145,6 +159,17 @@ try:
     HAVE_UNICORN = True
 except Exception:  # noqa: BLE001 - any import problem => skip
     HAVE_UNICORN = False
+
+# Optional capstone import — used ONLY to recognize the documented
+# AH/CH/DH/BH lifter limitation on dc-TRAP cases (see
+# dc_trap_is_highbyte). Missing capstone just means no AH-BH skips.
+try:
+    import capstone as _cs
+    _CS_MD = _cs.Cs(_cs.CS_ARCH_X86, _cs.CS_MODE_64)
+    _CS_MD.detail = True
+    HAVE_CAPSTONE = True
+except Exception:  # noqa: BLE001
+    HAVE_CAPSTONE = False
 
 # GPR order shared with X64Emu::gpr() (and the case-file layout):
 # rax,rcx,rdx,rbx,rsp,rbp,rsi,rdi,r8..r15 — indices 0..15 below are the
@@ -753,20 +778,28 @@ def gen_movext(rng):
     return enc_rm(b'', b'\x8d', rm, d, w=w)
 
 
-def gen_cmov_setcc(rng):
+# Condition codes that do NOT read OF: B/NB/BE/NBE/E/NE/S/NS/P/NP.
+# O/NO/L/GE/LE/G (0,1,12..15) consume OF, which is architecturally
+# undefined for the quirky producers (rotates, shld/shrd, count>1 or
+# CL-count shifts) and where the engines legitimately disagree — a
+# setcc/cmovcc/jcc on those conditions would propagate the masked OF
+# difference into gprs/pc/memhash and report a false divergence.
+NOF_CC = (2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+
+
+def gen_cmov_setcc(rng, quirky):
+    cc = rng.choice(NOF_CC) if quirky else rng.randrange(16)
     if rng.random() < 0.5:
         # cmovcc r, r/m — dst register, src register or memory.
         # VERIFIED vs Unicorn: a memory source is now loaded
         # UNCONDITIONALLY (the lifter hoists it out of the Select —
         # cmovcc [mem] faults on a bad address even when the
         # condition is false, matching the oracle).
-        cc = rng.randrange(16)
         w = rng.choice([64, 32, 16])
         d = rng.randrange(16)
         s = rm_or_mem(rng, w)
         return enc_rm(b'', b'\x0f' + bytes([0x40 + cc]), s, d, w=w)
     # setcc r/m8 — restrict dst to a register (byte regs); regf=/0
-    cc = rng.randrange(16)
     d = R(rng.choice([0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15]))
     return enc_rm(b'', b'\x0f' + bytes([0x90 + cc]), d, 0, w=8)
 
@@ -802,20 +835,18 @@ def gen_bswap(rng):
 
 
 def gen_movbe(rng):
-    """movbe r, r/m (0F 38 F0) or movbe r/m, r (0F 38 F1) — no flags.
-    The register-direct form (mod=11) is #UD on real hardware:
-    verified both engines fault (dc decode rejects, Unicorn
-    UC_ERR_INSN_INVALID) with identical fault-prefix state, so it is
-    generated occasionally as mutual-fault coverage; memory<->register
-    forms carry the semantic coverage."""
+    """movbe r, r/m (0F 38 F0) or movbe r/m, r (0F 38 F1) — memory
+    forms only, no flags. The register-direct form (mod=11) is #UD on
+    real hardware and dc's decoder rejects it, but Unicorn's oracle
+    does NOT fault: it executes the mod=11 encoding as a memory access
+    through the r/m register's VALUE (verified: `0f 38 f1 ca` stores
+    ecx to [rdx], `0f 38 f0` loads from [rm]). Whether that bogus
+    access faults depends on the register's runtime value — mapped
+    values diverge (dc INSN vs Unicorn continuing), unmapped values
+    coincidentally agree via the fault-prefix path. Reg-direct movbe
+    is therefore never generated; the memory forms carry the semantic
+    coverage."""
     w = rng.choice([64, 32, 16])
-    if rng.random() < 0.12:
-        # mod=11: both engines fault — prefix state still compared.
-        # F0: regf=dst, rm=src ; F1: regf=src, rm=dst.
-        dst, src = rng.randrange(16), rng.randrange(16)
-        if rng.random() < 0.5:
-            return enc_rm(b'', b'\x0f\x38\xf0', R(src), dst, w=w)
-        return enc_rm(b'', b'\x0f\x38\xf1', R(dst), src, w=w)
     if rng.random() < 0.5:
         d = rng.randrange(16)
         s = mem_for(rng)
@@ -940,11 +971,14 @@ def gen_sse(rng):
     return enc_rm(b'\x66', b'\x0f' + bytes([opc]), s, xmm(), w=128)
 
 
-def gen_ctl(rng):
+def gen_ctl(rng, quirky):
     """pc-relative control flow — patched in pass 2."""
     k = rng.random()
     if k < 0.30:
-        return ('ctl', 'jcc', {'cc': rng.randrange(16),
+        # jcc: quirky cases restrict to OF-free conditions (see
+        # NOF_CC) so a masked-OF producer cannot fork the path.
+        cc = rng.choice(NOF_CC) if quirky else rng.randrange(16)
+        return ('ctl', 'jcc', {'cc': cc,
                                'near': rng.random() < 0.4})
     if k < 0.46:
         return ('ctl', 'jmp', {'near': rng.random() < 0.5})
@@ -1108,7 +1142,7 @@ def gen_insn(rng, quirky):
     if r < 0.855:
         return gen_moffs(rng) if rng.random() < 0.10 else gen_movext(rng)
     if r < 0.895:
-        return gen_cmov_setcc(rng)
+        return gen_cmov_setcc(rng, quirky)
     if r < 0.92:
         return gen_xchg(rng)
     if r < 0.945:
@@ -1117,7 +1151,8 @@ def gen_insn(rng, quirky):
         return gen_extend_misc(rng)
     if r < 0.985:
         return gen_sse(rng)
-    return gen_ctl(rng) if rng.random() < 0.7 else gen_indirect_ctl(rng)
+    return gen_ctl(rng, quirky) if rng.random() < 0.7 \
+        else gen_indirect_ctl(rng)
 
 
 # ---------------------------------------------------------------------------
@@ -1452,6 +1487,34 @@ _X64_PREFIXES = frozenset(
      0x2E, 0x36, 0x3E, 0x26, 0x64, 0x65])
 
 
+def dc_trap_is_highbyte(ours, uni, code):
+    """True when dc stopped with TRAP (lifter-unsupported marker) at an
+    instruction that uses AH/CH/DH/BH — the documented v1 limitation
+    (x64_lift.cpp rejects high-byte registers; the generator never
+    emits them, but wild jmp/call/ret targets can land mid-insn on
+    byte patterns that decode to them). Only skips when capstone
+    confirms a high-byte register operand at dc's fault pc; every
+    other TRAP-vs-continue divergence is still reported."""
+    if not HAVE_CAPSTONE or ours.get('outcome') != 'TRAP':
+        return False
+    if coarse(uni.get('outcome', '')) in ('TRAP', 'UNSUP'):
+        return False
+    off = ours['pc'] - (MEM_BASE + CODE_OFF)
+    if not (0 <= off < len(code)):
+        return False
+    try:
+        for insn in _CS_MD.disasm(code[off:off + 15], ours['pc'],
+                                  count=1):
+            for op in insn.operands:
+                if op.type == _cs.x86.X86_OP_REG and \
+                        insn.reg_name(op.reg) in ('ah', 'ch', 'dh', 'bh'):
+                    return True
+            return False
+    except Exception:  # noqa: BLE001 - decode failure => no skip
+        return False
+    return False
+
+
 def compare_fault(ours, uni_at, code):
     """State comparison for a mutual-FAULT case, where `uni_at` is the
     Unicorn state re-run with count = dc's successful step count.
@@ -1491,8 +1554,11 @@ def compare_fault(ours, uni_at, code):
     for i in range(16):
         if ours['regs'][i] == uni_at['regs'][i]:
             continue
-        if i == 4 and rsp8_ok and \
-                abs(ours['regs'][i] - uni_at['regs'][i]) == 8:
+        # The +/-8 delta is computed mod 2^64: a pre-fault rsp of 1
+        # committed to -8 wraps to 0xfffffffffffffff9, and a plain
+        # unsigned subtraction would report a ~2^64 delta instead of 8.
+        delta = (ours['regs'][i] - uni_at['regs'][i]) & 0xFFFFFFFFFFFFFFFF
+        if i == 4 and rsp8_ok and delta in (8, 0xFFFFFFFFFFFFFFF8):
             continue
         bad.append(i)
     if bad:
@@ -1572,6 +1638,7 @@ def main():
     failures = 0
     checked = 0
     smc_skipped = 0
+    ahbh_skipped = 0
     for name, uni in sorted(uni_results.items()):
         ours = dc_results.get(name)
         if ours is None:
@@ -1588,6 +1655,11 @@ def main():
             # here was fixed in the lifter), so only Unicorn-flagged
             # cases stay skipped.
             smc_skipped += 1
+            continue
+        if dc_trap_is_highbyte(ours, uni, case_inputs[name][1]):
+            # Documented AH/CH/DH/BH lifter limitation reached via a
+            # wild control-flow landing (see dc_trap_is_highbyte).
+            ahbh_skipped += 1
             continue
         if coarse(ours.get('outcome', '')) == 'FAULT' and \
                 coarse(uni['outcome']) == 'FAULT':
@@ -1612,9 +1684,10 @@ def main():
                 for d in diffs:
                     print('  ' + d)
     print('x64_exec_difftest: %d cases, %d insns generated, '
-          '%d checked, %d divergences, %d smc-skipped'
+          '%d checked, %d divergences, %d smc-skipped, '
+          '%d ahbh-skipped'
           % (args.cases, total_insns, checked, failures,
-             smc_skipped))
+             smc_skipped, ahbh_skipped))
     print('unicorn outcome histogram: %s' %
           ', '.join('%s=%d' % kv for kv in sorted(hist.items())))
     print('case files: %s' % workdir)

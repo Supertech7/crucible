@@ -785,7 +785,10 @@ inline bool parseVArr(std::string_view s0, VArr& a) {
     int64_t rn;
     if (!parseImm(s.substr(1, dot - 1), rn) || rn < 0 || rn > 31)
         return false;
-    std::string_view t = s.substr(dot + 1);
+    // NB: s is a std::string — s.substr() returns a NEW string, so a
+    // string_view bound to it would dangle (broke all AdvSIMD parsing at
+    // /Od; only survived by accident under /O2).
+    const std::string t = s.substr(dot + 1);
     size_t i = 0;
     while (i < t.size() && t[i] >= '0' && t[i] <= '9') ++i;
     if (i == 0 || i + 1 != t.size()) return false;

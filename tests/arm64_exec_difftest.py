@@ -63,6 +63,9 @@ Deliberately excluded (documented Arm64Emu gaps or oracle mismatches):
   * FP/SIMD encodings Unicorn 2.1.4 lacks: fjcvtzs (FEAT_JSCVT) and
     frint32z/64z/32x/64x (FEAT_FRINTTS) fault on the oracle while
     Arm64Emu executes them; vector FP is not generated yet.
+  * ldlar/stllr (exclusive-space o0=0 acquire/release, LOR variants) —
+    Unicorn 2.1.4 raises UC_ERR_EXCEPTION on every size/direction
+    (re-probed); Arm64Emu executes them as plain ld/st.
 
 Round-2 re-enables (all verified vs Unicorn 2.1.4):
   * W-form csel/csinc/csinv/csneg — lifter now wraps the select result.
@@ -94,7 +97,27 @@ Round-6 additions — scalar FP coverage (all verified vs Unicorn 2.1.4):
     (-0.0)-x, which canonicalized NaN payloads).
   * FP->int cvt intrinsic selector collision fixed: FpCvt detail now
     carries bit11 so packed details can't alias scalar selectors.
-  * Known remaining gap: NaN payload propagation in FP arithmetic
+Round-7 additions (verified vs Unicorn 2.1.4):
+  * Integer ccmp/ccmn (register + immediate operand forms) — flags-only;
+    S is always 1 and field-31 operands are XZR (no SP).
+  * crc32{b,h,w,x}{,c} family — sf must match the operand width
+    (sf=1 only for crc32x/crc32cx). Exposed and fixed a real Arm64Emu
+    bug: the 'C' (Castagnoli) variants used the wrong polynomial —
+    they complemented the CRC-32 result instead of using poly
+    0x82F63B78.
+  * Acquire/release single forms ldar/stlr (o0=1) — plain load/store
+    on both engines (ordering is a no-op single-threaded). The o0=0
+    siblings ldlar/stllr are NOT generated: Unicorn 2.1.4 raises
+    UC_ERR_EXCEPTION on all of them (re-probed) — oracle gap.
+    stxr/stxp remain excluded (Unicorn reservation monitor).
+  * Alignment semantics of the exclusive space (re-probed): Unicorn
+    faults on misaligned ldxr/ldaxr/ldxp/ldaxp (reservation loads)
+    but NOT on ldar/stlr — acquire/release single forms are plain
+    accesses with no natural-alignment requirement. Arm64Emu's
+    alignment pre-check was narrowed to the reservation loads only
+    (aux kinds 4/5/10/11); ldar/stlr now match at any alignment.
+
+Known remaining gap: NaN payload propagation in FP arithmetic
     (see exclusions above).
 
 Exit codes: 0 = pass, 1 = divergence found, 77 = skipped (no unicorn /
@@ -354,6 +377,27 @@ def excl_load(size, opc3, o0, rt2, rn, rt):
     return (size << 30) | (0b001000 << 24) | (opc3 << 21) | (0x1F << 16) | \
         ((o0 & 1) << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | \
         (rt & 31)
+
+
+def excl_acqrel(size, opc3, o0, rn, rt):
+    # Acquire/release single-register forms in the exclusive space:
+    # opc3 6 = ldar/ldlar (loads), opc3 4 = stlr/stllr (stores). These
+    # are NOT exclusive accesses — Unicorn performs them as plain
+    # load/store (ordering is a no-op single-threaded), so they diff
+    # cleanly unlike stxr/stxp which the reservation monitor gates.
+    # Rs (status) and Rt2 fields are architecturally 11111.
+    return (size << 30) | (0b001000 << 24) | (opc3 << 21) | (0x1F << 16) | \
+        ((o0 & 1) << 15) | (0x1F << 10) | ((rn & 31) << 5) | (rt & 31)
+
+
+def ccmp(sf, op, rm5, cond, nzcv, rn, isImm):
+    # sf op S=1 11010 010 rm5/imm5 cond 1(b11) 0(b10) Rn 0(b4) nzcv
+    # Integer conditional compare: op 0 = ccmn, 1 = ccmp; sets NZCV to
+    # the computed flags when cond holds, else to the nzcv immediate.
+    # rn/rm5 field 31 = XZR (verified vs Unicorn: no SP operand here).
+    return (sf << 31) | (op << 30) | (1 << 29) | (0b11010 << 24) | \
+        (0b010 << 21) | ((rm5 & 31) << 16) | ((cond & 15) << 12) | \
+        ((1 if isImm else 0) << 11) | ((rn & 31) << 5) | (nzcv & 15)
 
 
 def lspair(opc, mode, L, imm7, rt2, rn, rt):
@@ -683,16 +727,31 @@ def pick_target(rng, n, i, maximm, ok=None):
 
 
 def gen_exclusive(rng):
-    """Exclusive LOADS only (ldxr/ldaxr/ldxp/ldaxp). Unicorn executes them
-    as plain aligned reads; Arm64Emu models them identically now that
-    rt/rt2==31 stages the access into a scratch reg and misaligned
-    addresses fault like hardware. Exclusive STORES are not generated:
-    Unicorn enforces the reservation monitor (stxr with no prior ldxr
-    -> status 1, no access) which Arm64Emu does not model."""
+    """Exclusive LOADS (ldxr/ldaxr/ldxp/ldaxp) plus the acquire/release
+    single forms (ldar/ldlar/stlr/stllr). Unicorn executes exclusive
+    loads as plain aligned reads and acquire/release as plain
+    load/store (ordering is unobservable single-threaded); Arm64Emu
+    models them identically now that rt/rt2==31 stages the access into
+    a scratch reg and misaligned addresses fault like hardware.
+    Exclusive STORES are not generated: Unicorn enforces the
+    reservation monitor (stxr with no prior ldxr -> status 1, no
+    access) which Arm64Emu does not model."""
     rn = 31 if rng.random() < 0.15 else rr(rng)   # field31 = SP
     rt = rr(rng)
     if rng.random() < 0.1:
         rt = 31        # load to xzr still performs the access
+    if rng.random() < 0.35:
+        # Acquire/release: opc3 6 = ldar, 4 = stlr — o0 is pinned to 1.
+        # o0=0 selects the ldlar/stllr (LOR/RCpc "LO") variants which
+        # Unicorn 2.1.4 does NOT implement (re-probed: UC_ERR_EXCEPTION
+        # on all sizes, both directions) — oracle gap, not generated.
+        # For the store forms rt==31 is dropped to a real register:
+        # field 31 there is the zero register, covered by gen_ls str
+        # paths anyway.
+        if rng.random() < 0.5:
+            return ('w', excl_acqrel(rng.randrange(4), 6, 1, rn, rt))
+        rt = rr(rng)
+        return ('w', excl_acqrel(rng.randrange(4), 4, 1, rn, rt))
     if rng.random() < 0.6:
         # Single: ldxr (o0=0) / ldaxr (o0=1); any element size.
         return ('w', excl_load(rng.randrange(4), 2, rng.randrange(2),
@@ -1252,9 +1311,17 @@ def gen_insn(rng):
         return ('ctl', 'adrp', {'rd': rng.randrange(31), 'page': True})
     if r < 0.61:
         if rng.random() < 0.6:
-            return ('w', dp2src(rng.randrange(2),
-                                rng.choice([2, 3, 8, 9, 10, 11]),
-                                rr(rng), rr(rng), rr(rng)))
+            if rng.random() < 0.72:
+                return ('w', dp2src(rng.randrange(2),
+                                    rng.choice([2, 3, 8, 9, 10, 11]),
+                                    rr(rng), rr(rng), rr(rng)))
+            # crc32 family: f1510 16..23 = b,h,w,x,cb,ch,cw,cx. The
+            # X-source forms (crc32x idx 3 / crc32cx idx 7 -> f1510
+            # 19/23) require sf==1, the W-source forms sf==0 (decoder
+            # rejects mismatches as unallocated).
+            f = rng.randrange(16, 24)
+            sf = 1 if f in (19, 23) else 0
+            return ('w', dp2src(sf, f, rr(rng), rr(rng), rr(rng)))
         sf = rng.randrange(2)
         # rev (opc 3) is X-only, rev32 (opc 2) is W-only; the other
         # sf/opc combos are unallocated -> Unicorn UC_ERR_EXCEPTION
@@ -1296,17 +1363,30 @@ def gen_insn(rng):
         # cond 15 (nv) = AL in A64 — engines agree (verified).
         return ('w', csel(rng.randrange(2), variant >> 1, variant & 1,
                           rng.randrange(16), rr(rng), rr(rng), rr(rng)))
-    if r < 0.80:
+    if r < 0.765:
+        # Integer conditional compare ccmp/ccmn (register and immediate
+        # operand forms): flags-only, no destination register. S is
+        # architecturally always 1 (S=0 is unallocated); rn/rm5 field 31
+        # is XZR — verified vs Unicorn.
+        sf, op = rng.randrange(2), rng.randrange(2)
+        cond, nzcv = rng.randrange(16), rng.randrange(16)
+        rn = rr(rng) if rng.random() < 0.9 else 31
+        if rng.random() < 0.5:
+            return ('w', ccmp(sf, op, rng.randrange(32), cond, nzcv,
+                              rn, True))
+        rm = rr(rng) if rng.random() < 0.9 else 31
+        return ('w', ccmp(sf, op, rm, cond, nzcv, rn, False))
+    if r < 0.825:
         return gen_ls(rng)
-    if r < 0.84:
+    if r < 0.865:
         return gen_pair(rng)
-    if r < 0.87:
+    if r < 0.895:
         return gen_exclusive(rng)
-    if r < 0.91:
+    if r < 0.925:
         return gen_ctl(rng)
-    if r < 0.945:
+    if r < 0.955:
         return gen_neon(rng)
-    if r < 0.985:
+    if r < 0.990:
         # Scalar FP: returns a LIST of ('w', word) entries (clean-operand
         # ops emit producer insns before the consumer).
         return gen_fp(rng)

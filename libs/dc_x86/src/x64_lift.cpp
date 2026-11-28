@@ -1109,14 +1109,19 @@ struct Lifter {
         uint64_t cntVal;
         ExprPtr cntExpr;
         countInfo(cntIsConst, cntVal, cntExpr, cntMask);
-        // Masked count of 0 leaves dst and ALL flags unchanged. A
-        // register dst needs no code at all, but a MEMORY r/m operand
-        // is still read (and written back unchanged) — the oracle
-        // faults on `shl dword [bad],0`, so the access must be
-        // modeled or the lifter runs past a fault Unicorn raises.
+        // Masked count of 0 leaves dst VALUE and ALL flags unchanged,
+        // but the operand-size write still happens: a 32-bit register
+        // destination is zero-extended into its 64-bit register even
+        // though the shifted value is unchanged (verified vs Unicorn:
+        // `ror ecx,0` clears rcx[63:32] while `ror rcx,0`, `ror cx,0`
+        // and `ror cl,0` are true nops). A MEMORY r/m operand is also
+        // read (and written back unchanged) — the oracle faults on
+        // `shl dword [bad],0`, so the access must be modeled or the
+        // lifter runs past a fault Unicorn raises.
         if (cntIsConst && cntVal == 0) {
-            if (d.type != ZYDIS_OPERAND_TYPE_MEMORY) return true;
-            return writeDst(d, std::move(pA), w);
+            if (d.type == ZYDIS_OPERAND_TYPE_MEMORY || canWriteDst(d))
+                return writeDst(d, std::move(pA), w);
+            return true;
         }
 
         const bool isShl = (m == ZYDIS_MNEMONIC_SHL);
@@ -2008,15 +2013,20 @@ struct Lifter {
         uint64_t cntVal;
         ExprPtr cntExpr;
         countInfo(cntIsConst, cntVal, cntExpr, cntMask);
-        // Masked count of 0 leaves dst and ALL flags unchanged. A
-        // register dst needs no code at all, but a MEMORY r/m operand
-        // is still read (and written back unchanged) — the CPU faults
-        // on a bad EA even when the rotate amount is 0 (verified vs
-        // Unicorn: `rcl dword [bad],0x20` on w32 faults; same fix as
-        // the shift path below).
+        // Masked count of 0 leaves dst VALUE and ALL flags unchanged,
+        // but the operand-size write still happens: a 32-bit register
+        // destination is zero-extended into its 64-bit register even
+        // though the rotated value is unchanged (verified vs Unicorn:
+        // `ror ecx,0` clears rcx[63:32]; `ror rcx,0`/`ror cx,0`/
+        // `ror cl,0` are true nops). A MEMORY r/m operand is still
+        // read (and written back unchanged) — the CPU faults on a bad
+        // EA even when the rotate amount is 0 (verified vs Unicorn:
+        // `rcl dword [bad],0x20` on w32 faults; same fix as the shift
+        // path below).
         if (cntIsConst && cntVal == 0) {
-            if (d.type != ZYDIS_OPERAND_TYPE_MEMORY) return true;
-            return writeDst(d, std::move(pA), w);
+            if (d.type == ZYDIS_OPERAND_TYPE_MEMORY || canWriteDst(d))
+                return writeDst(d, std::move(pA), w);
+            return true;
         }
 
         ExprPtr cntM = cntIsConst ? imm(static_cast<int64_t>(cntVal))
@@ -2053,8 +2063,12 @@ struct Lifter {
                                   BinOp::And,
                                   Expr::makeBin(BinOp::Add, eff, imm(wM1)),
                                   imm(wM1));
-        ExprPtr cfRaw = Expr::makeBin(
-            BinOp::And, Expr::makeBin(BinOp::Shr, pA, cfIdx), imm(1));
+        // Extract, not And(Shr,1): the makeBin And-fold is only valid
+        // in a 32-bit domain and would drop the mask on a 64-bit
+        // operand for a shift count of exactly 31 (same fix as the
+        // bt-family CF below).
+        ExprPtr cfRaw = Expr::makeExtract(
+            Expr::makeBin(BinOp::Shr, pA, cfIdx), 0, 1);
         ExprPtr cf = Expr::makeSelect(
             isZero(cntM), flagVal(kFlagCF),
             Expr::makeSelect(isZero(eff), imm(0), std::move(cfRaw)));
@@ -2091,8 +2105,13 @@ struct Lifter {
         ExprPtr pA = readOpPattern(d, w);
         if (!pA) return false;
         if (cntVal == 0 && cntIsConst) {
-            if (d.type != ZYDIS_OPERAND_TYPE_MEMORY) return true;
-            return writeDst(d, std::move(pA), w);
+            // Same contract as liftShift/liftRotate: a masked-to-0
+            // count still performs the operand-size write, so a w32
+            // register dst is zero-extended (verified vs Unicorn:
+            // `rcl ecx,0` clears rcx[63:32]).
+            if (d.type == ZYDIS_OPERAND_TYPE_MEMORY || canWriteDst(d))
+                return writeDst(d, std::move(pA), w);
+            return true;
         }
         const bool isRcl = (m == ZYDIS_MNEMONIC_RCL);
         if (!cntIsConst) {
@@ -2277,8 +2296,12 @@ struct Lifter {
                                   BinOp::And,
                                   Expr::makeBin(BinOp::Add, cntM, imm(wM1)),
                                   imm(wM1));
-        ExprPtr cfRaw = Expr::makeBin(
-            BinOp::And, Expr::makeBin(BinOp::Shr, pD, cfIdx), imm(1));
+        // Extract, not And(Shr,1): the makeBin And-fold is only valid
+        // in a 32-bit domain and would drop the mask on a 64-bit
+        // operand for a shift count of exactly 31 (same fix as the
+        // bt-family CF below).
+        ExprPtr cfRaw = Expr::makeExtract(
+            Expr::makeBin(BinOp::Shr, pD, cfIdx), 0, 1);
         assignFlag(kFlagCF,
                    keepFlagIfZero(
                        cntM, kFlagCF,
@@ -2504,8 +2527,13 @@ struct Lifter {
 
         // CF = the addressed bit of the PRE-write value; other flags are
         // unaffected by the whole bt family.
-        ExprPtr bit = Expr::makeBin(
-            BinOp::And, Expr::makeBin(BinOp::Shr, pA, idx), imm(1));
+        // NB: Extract, not And(Shr,1) — Expr::makeBin's And-fold assumes
+        // a 32-bit domain and drops the mask for (x >>u 31) & 1, which
+        // is NOT identity on a 64-bit operand (verified vs Unicorn:
+        // `bt qword [rax],0xdf` read CF=1 whenever any bit >=31 was
+        // set). makeExtract does not fold.
+        ExprPtr bit = Expr::makeExtract(
+            Expr::makeBin(BinOp::Shr, pA, idx), 0, 1);
         assignFlag(kFlagCF, bit);
         if (m == ZYDIS_MNEMONIC_BT) return true;  // no writeback
 

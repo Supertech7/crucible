@@ -614,6 +614,107 @@ void testWritebackZeroAliasing() {
     CHECK(emu.x(3) == kData);        // single ldr: writeback wins
 }
 
+// ---------------------------------------------------------------------------
+// Test: crc32 family (incl. Castagnoli 'C' variants — regression for the
+// wrong-polynomial bug where 'C' forms complemented the CRC-32 result)
+// plus integer ccmp/ccmn flag select.
+// ---------------------------------------------------------------------------
+void testCrc32Ccmp() {
+    // Expected values verified against Unicorn 2.1.4:
+    //   acc w1 = 0x12345678, data x2 = 0xcafebabe
+    //   crc32b  -> 0x721553d3   crc32cb -> 0xe53ef57a
+    //   crc32x  -> 0x713f8b99   crc32cx -> 0x7e1b1695
+    // ccmp w1,#3,#4,eq with Z=1 (cond true)  -> NZCV = 4 (Z only)
+    // ccmn w1,w2,#0xa,ne with Z=1 (cond false) -> computed add flags:
+    //   0x12345678 + 0xcafebabe = 0xdd331136 -> N=1,Z=0,C=0,V=0
+    //   (verified end-to-end vs Unicorn: final NZCV = 0b1000)
+    const char* text =
+        "movz w1, #0x5678;"
+        "movk w1, #0x1234, lsl #16;"
+        "movz x2, #0xbabe;"
+        "movk x2, #0xcafe, lsl #16;"
+        "crc32b  w3, w1, w2;"
+        "crc32cb w4, w1, w2;"
+        "crc32x  w5, w1, x2;"
+        "crc32cx w6, w1, x2;"
+        "cmp w0, w0;"
+        "ccmp w1, #3, #4, eq;"
+        "ccmn w1, w2, #0xa, ne;"
+        "movz x30, #0x7fff, lsl #16;"
+        "ret";
+    const auto code = assembleOrDie(text, 0x25000);
+    CHECK(!code.empty());
+    if (code.empty()) return;
+
+    Arm64Emu emu = makeMachine(code, 0x25000);
+    const auto res = emu.run(0x25000);
+    CHECK(res.ok);
+    if (!res.ok) {
+        std::fprintf(stderr, "crc/ccmp failed: pc=%llx err=%s\n",
+                     (unsigned long long)res.pc, emu.lastError().c_str());
+        return;
+    }
+    CHECK(emu.x(3) == 0x721553d3ull);
+    CHECK(emu.x(4) == 0xe53ef57aull);   // Castagnoli, not ~crc32
+    CHECK(emu.x(5) == 0x713f8b99ull);
+    CHECK(emu.x(6) == 0x7e1b1695ull);
+    // ccmp cond-true path: NZCV taken from the immediate (4 = C).
+    // ccmn cond-false path: computed add flags (N only).
+    CHECK(emu.flagN() == 1);
+    CHECK(emu.flagZ() == 0);
+    CHECK(emu.flagC() == 0);
+    CHECK(emu.flagV() == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Acquire/release exclusives: ldar is a plain acquire load — NO natural
+// alignment requirement (Unicorn 2.1.4 executes it at any alignment),
+// while the reservation load ldxr DOES fault when misaligned. The
+// exclusive-space encodings are emitted as raw words (the assembler
+// has no exclusive mnemonics).
+//   ldar x0, [x5] : size=11 001000 110(Rs=11111) 1(o0) 11111(Rt2) 00101 00000
+//   ldxr x0, [x5] : size=11 001000 010           0      11111      00101 00000
+// ---------------------------------------------------------------------------
+void testExclusiveAcquireRelease() {
+    const uint32_t ldar_x0_x5 = 0xc8dffca0u;   // ldar x0, [x5]
+    const uint32_t ldxr_x0_x5 = 0xc85f7ca0u;   // ldxr x0, [x5]
+    const Addr pc = 0x25000;
+    // adr x5, kData+4  -> x5 = 0x10804 (4 mod 8: misaligned for 8-byte
+    // exclusive-class accesses, legal for a normal acquire load).
+    const auto head = assembleOrDie("adr x5, 0x10804", pc);
+    CHECK(head.size() == 4);
+    const auto tail = assembleOrDie("movz x30, #0x7fff, lsl #16; ret",
+                                    pc + 8);
+    CHECK(tail.size() == 8);
+    if (head.size() != 4 || tail.size() != 8) return;
+
+    auto withInsn = [&](uint32_t raw) {
+        std::vector<uint8_t> code = head;
+        for (int i = 0; i < 4; ++i)
+            code.push_back(static_cast<uint8_t>(raw >> (8 * i)));
+        code.insert(code.end(), tail.begin(), tail.end());
+        return code;
+    };
+
+    {   // ldar at a misaligned address: must NOT fault (matches Unicorn).
+        const auto code = withInsn(ldar_x0_x5);
+        Arm64Emu emu = makeMachine(code, pc);
+        const auto res = emu.run(pc);
+        CHECK(res.ok);
+        if (!res.ok)
+            std::fprintf(stderr, "ldar misaligned failed: pc=%llx err=%s\n",
+                         (unsigned long long)res.pc,
+                         emu.lastError().c_str());
+    }
+    {   // ldxr at a misaligned address: alignment fault.
+        const auto code = withInsn(ldxr_x0_x5);
+        Arm64Emu emu = makeMachine(code, pc);
+        const auto res = emu.run(pc);
+        CHECK(res.faulted);
+        CHECK(!res.ok);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -625,6 +726,8 @@ int main() {
     testNeonFp();
     testTraceRewind();
     testWritebackZeroAliasing();
+    testCrc32Ccmp();
+    testExclusiveAcquireRelease();
     if (failures == 0) {
         std::printf("arm64_interp_tests: all checks passed\n");
         return 0;
