@@ -1644,6 +1644,32 @@ if(MINGW)
 endif()
 add_test(NAME dc_resig_tests COMMAND dc_resig_tests)
 
+# re-siggen (Phase 6 WS1): standalone .resig bundle builder over .a/.lib
+# archives and .o/ELF objects — ArchiveFile member staging + ElfFile/
+# BinaryImage loading + buildResig/saveResigFile. Links the arch
+# backend libs so backendFor() resolves RV32/RV64/X64/AARCH64.
+add_executable(re-siggen tools/re-siggen.cpp)
+target_link_libraries(re-siggen PRIVATE dc dc_arch dc_x86 dc_arm)
+if(MINGW)
+    target_link_options(re-siggen PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET re-siggen POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:re-siggen>")
+endif()
+
+if(Python3_Interpreter_FOUND)
+    # re-siggen end-to-end: builds a .a containing a hand-crafted ELF32
+    # ET_REL EM_RISCV object in-test (no fixture file), asserts a DCRS
+    # bundle comes out, and that a text input fails cleanly.
+    add_test(NAME siggen_cli
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_siggen.py
+                --siggen $<TARGET_FILE:re-siggen>
+                --workdir ${CMAKE_CURRENT_BINARY_DIR}/siggen_check)
+    set_tests_properties(siggen_cli PROPERTIES TIMEOUT 60)
+endif()
+
 # PDB -> --image line-info tests (Phase 3): pdbSectionVa section-number
 # mapping and pdbLineInfo()'s contribution->module->C13-row ->
 # FnSourceLocs/FnLineMarks fill over the shared synthetic MSF/PDB
