@@ -43,6 +43,19 @@
 //   Arm64GdbEmu/X64GdbEmu     GdbEmu adapter reg/mem/step glue plus a
 //                             bounded RSP packet sweep (p/P/m/M/g/G/
 //                             qXfer/s) — no unbounded run commands
+//   decompile-smoke           the post-lift pipeline end-to-end:
+//                             mutant bytes as an instruction stream
+//                             behind a synthetic ProgramView (arch
+//                             rotated RV32/RV64/X64/AARCH64) plus
+//                             mutated ELF/ELF32 images' own symbol
+//                             functions — buildFunction (CFG+SSA lift)
+//                             -> resolveIndirectCallTargets ->
+//                             prepareCalls -> simplifyFunction ->
+//                             foldConstDataLoads -> recoverFrame ->
+//                             foldPow2DivRem -> foldGuardedElseReturn
+//                             -> emitProgram (structurer + C emit).
+//                             Bounded: <=2 KiB fn extent, <=2 image
+//                             functions, no discoverFunctions sweep.
 //
 // Crash policy: the parsers are total functions — any exception is
 // swallowed (parse errors are expected). A hard crash (SEGV/OOM/abort)
@@ -65,16 +78,20 @@
 #include "dc/arch_backend.hpp"
 #include "dc/arm64_interp.hpp"
 #include "dc/archive.hpp"
+#include "dc/cfg.hpp"
 #include "dc/cheader.hpp"
 #include "dc/collab.hpp"
 #include "dc/db.hpp"
 #include "dc/dwarf.hpp"
 #include "dc/elf.hpp"
+#include "dc/emit.hpp"
 #include "dc/gdbrsp.hpp"
 #include "dc/gopcln.hpp"
 #include "dc/image.hpp"
 #include "dc/interp.hpp"
+#include "dc/passes.hpp"
 #include "dc/pdb.hpp"
+#include "dc/program_view.hpp"
 #include "dc/project.hpp"
 #include "dc/retrace.hpp"
 #include "dc/retypes.hpp"
@@ -87,8 +104,11 @@
 #include "dc/x64_interp.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -97,6 +117,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -901,6 +922,16 @@ std::vector<std::vector<uint8_t>> syntheticSeeds() {
                   0x20, 0x00, 0x40, 0xF9, 0xC0, 0x03, 0x5F, 0xD6,
                   0x00, 0x00, 0x00, 0x14, 0x01, 0x00, 0x00, 0xD4,
                   0x00, 0x00, 0x20, 0xD4});
+        // RV64/RV32 base-ISA stream (LE words): nop; addi x1,x0,1;
+        // add x2,x1,x3; addi x3,x2,4; beq x1,x0,+8 (not taken, x1=1);
+        // bne x0,x0,+8 (never taken); lw x4,0(x1); sd x4,0(x1);
+        // lui x5,0x40; ret LAST. Feeds the decompile-smoke target a
+        // stream that survives decode into a real CFG + ret terminator.
+        addBytes({0x13, 0x00, 0x00, 0x00, 0x93, 0x00, 0x10, 0x00,
+                  0x33, 0x81, 0x30, 0x00, 0x93, 0x01, 0x41, 0x00,
+                  0x63, 0x84, 0x00, 0x00, 0x63, 0x14, 0x00, 0x00,
+                  0x03, 0xA2, 0x00, 0x00, 0x23, 0xB0, 0x40, 0x00,
+                  0xB7, 0x02, 0x40, 0x00, 0x67, 0x80, 0x00, 0x00});
     }
     return seeds;
 }
@@ -998,6 +1029,24 @@ const uint8_t kInsnBlob[] = {
     0x00, 0x00, 0x20, 0xD4,
 };
 
+// RV32/RV64 base-ISA instruction stream (same 10 words as the synthetic
+// seed above), spliced into mutants by mutator ops 30/31 so the
+// decompile-smoke target sees real RISC-V encodings — including the
+// beq/bne CFG edges and the ret terminator — instead of relying on
+// random bytes to synthesize valid compressed/base encodings.
+const uint8_t kInsnBlobRv[] = {
+    0x13, 0x00, 0x00, 0x00,  // nop
+    0x93, 0x00, 0x10, 0x00,  // addi x1,x0,1
+    0x33, 0x81, 0x30, 0x00,  // add x2,x1,x3
+    0x93, 0x01, 0x41, 0x00,  // addi x3,x2,4
+    0x63, 0x84, 0x00, 0x00,  // beq x1,x0,+8 (not taken: x1=1)
+    0x63, 0x14, 0x00, 0x00,  // bne x0,x0,+8 (never taken)
+    0x03, 0xA2, 0x00, 0x00,  // lw x4,0(x1)
+    0x23, 0xB0, 0x40, 0x00,  // sd x4,0(x1)
+    0xB7, 0x02, 0x40, 0x00,  // lui x5,0x40
+    0x67, 0x80, 0x00, 0x00,  // ret
+};
+
 // TLV-ish block: u32 section id + u64 length + small payload, for the
 // sectioned formats (.retrace/.reproj/.retypes all use count/len fields).
 const uint32_t kSecIds[] = {0, 1, 2, 3, 4, 5, 8, 9, 0xFFFFFFFFu};
@@ -1009,7 +1058,7 @@ std::vector<uint8_t> mutate(const std::vector<uint8_t>& seed, Rng& rng,
     std::vector<uint8_t> b = seed;
     const int ops = 1 + static_cast<int>(rng.below(7));
     for (int i = 0; i < ops; i++) {
-        const int op = static_cast<int>(rng.below(30));
+        const int op = static_cast<int>(rng.below(32));
         switch (op) {
         case 0: {  // set random byte
             if (b.empty()) break;
@@ -1556,6 +1605,31 @@ std::vector<uint8_t> mutate(const std::vector<uint8_t>& seed, Rng& rng,
             if (le) putLE(b, off, v, 4); else putBE(b, off, v, 4);
             break;
         }
+        case 30: {  // splice an RV insn-stream slice (word-aligned lens)
+            if (sizeof(kInsnBlobRv) < 8) break;
+            const size_t start = rng.below(sizeof(kInsnBlobRv) - 4) & ~size_t{3};
+            const size_t len = 4 * (1 + rng.below(
+                std::min<size_t>((sizeof(kInsnBlobRv) - start) / 4, 10)));
+            const size_t off = rng.below(b.size() + 1);
+            if (off + len > maxLen) break;
+            b.insert(b.begin() + static_cast<long>(off),
+                     kInsnBlobRv + start, kInsnBlobRv + start + len);
+            break;
+        }
+        case 31: {  // poke one RV/x64/A64 insn word into the mutant
+            // (unaligned, in-place — mutates immediate fields of any
+            // spliced instruction stream without changing its length)
+            const bool rv = rng.chance(0.5);
+            const uint8_t* blob = rv ? kInsnBlobRv : kInsnBlob;
+            const size_t blobLen = rv ? sizeof(kInsnBlobRv)
+                                      : sizeof(kInsnBlob);
+            if (blobLen < 8 || b.size() < 4) break;
+            const size_t woff =
+                rng.below(blobLen / 4) * 4;
+            const size_t off = rng.below(b.size() - 3);
+            for (int k = 0; k < 4; k++) b[off + k] = blob[woff + k];
+            break;
+        }
         }
         if (b.size() > maxLen) b.resize(maxLen);
     }
@@ -1587,7 +1661,8 @@ struct Stats {
              retypesRoundTrips = 0, parsedSig = 0, sigRoundTrips = 0,
              sigMatches = 0, sigBuilt = 0, parsedScript = 0,
              scriptDb = 0, emuSteps = 0, emuGdbDispatches = 0,
-             emuRuns = 0;
+             emuRuns = 0, decompRuns = 0, decompEmits = 0,
+             decompFails = 0, decompHash = 0;
 };
 
 // Stub --rpc method dispatcher for fuzzing the wire format (dc::rpcproto):
@@ -1760,6 +1835,322 @@ void fuzzImageEmu(std::span<const uint8_t> code, Addr base, Addr entry,
         dispatch("s");
         dispatch("s");
         dispatch("?");
+    }
+}
+
+// ------------------------------------------------- decompile pipeline ----
+//
+// Round-4 coverage: everything AFTER decode/lift — buildFunction (CFG +
+// IR lift), the pass chain (resolveIndirectCallTargets -> prepareCalls
+// -> simplifyFunction -> foldConstDataLoads -> recoverFrame ->
+// foldPow2DivRem -> foldGuardedElseReturn), and emitProgram (structurer
+// + C emit). Two feeders:
+//   * decompileSmoke: raw mutant bytes as an instruction stream behind a
+//     synthetic ProgramView, arch rotated across RV32/RV64/X64/AARCH64.
+//   * decompileImageFunctions: real ELF/PE/Mach-O mutants loaded via
+//     BinaryImage/ElfFile, decompiling up to N smallest in-bounds
+//     symbol-table functions (bounded — no discoverFunctions sweep).
+
+// Minimal ProgramView over two flat byte windows: an executable code
+// region (one STT_FUNC symbol) plus an optional read-only data region
+// (one STT_OBJECT) so foldConstDataLoads/object typing have somewhere
+// to fold loads from. Every query is O(1); nothing allocates lazily.
+class FuzzProgramView final : public ProgramView {
+public:
+    static constexpr Addr kCodeBase = 0x400000;
+    static constexpr Addr kDataBase = 0x404000;
+
+    FuzzProgramView(std::span<const uint8_t> code, Addr codeBase,
+                    std::span<const uint8_t> data, Addr dataBase,
+                    ArchId arch)
+        : code_(code), codeBase_(codeBase), data_(data),
+          dataBase_(dataBase), arch_(arch) {
+        fnSym_.name = "fuzz_fn";
+        fnSym_.value = codeBase_;
+        fnSym_.size = static_cast<Addr>(code_.size());
+        fnSym_.info = 0x12;  // STB_GLOBAL | STT_FUNC
+        fnSym_.shndx = 1;
+        syms_.push_back(fnSym_);
+        fnPtrs_.push_back(&fnSym_);
+        secs_.push_back(ElfSection{".text", 1 /*PROGBITS*/,
+                                    0x2 | 0x4 /*ALLOC|EXECINSTR*/,
+                                    codeBase_, 0,
+                                    static_cast<Addr>(code_.size()),
+                                    0, 0});
+        if (!data_.empty()) {
+            objSym_.name = "g_data";
+            objSym_.value = dataBase_;
+            objSym_.size = static_cast<Addr>(data_.size());
+            objSym_.info = 0x11;  // STB_GLOBAL | STT_OBJECT
+            objSym_.shndx = 2;
+            objs_.push_back(objSym_);
+            secs_.push_back(ElfSection{".rodata", 1 /*PROGBITS*/,
+                                        0x2 /*ALLOC only: RO, non-exec*/,
+                                        dataBase_, 0,
+                                        static_cast<Addr>(data_.size()),
+                                        0, 0});
+        }
+    }
+    FuzzProgramView(const FuzzProgramView&) = delete;
+    FuzzProgramView& operator=(const FuzzProgramView&) = delete;
+
+    const ElfSymbol& fnSymbol() const { return fnSym_; }
+
+    std::optional<std::span<const uint8_t>> view(
+        Addr addr, size_t length) const override {
+        if (length == 0) return std::span<const uint8_t>{};
+        auto in = [](Addr base, size_t size, Addr a, size_t n) {
+            return a >= base && n <= size && a - base <= size - n;
+        };
+        if (in(codeBase_, code_.size(), addr, length))
+            return std::span<const uint8_t>(code_.data() + (addr - codeBase_),
+                                            length);
+        if (in(dataBase_, data_.size(), addr, length))
+            return std::span<const uint8_t>(data_.data() + (addr - dataBase_),
+                                            length);
+        return std::nullopt;
+    }
+    std::optional<uint32_t> readU32(Addr addr) const override {
+        auto v = view(addr, 4);
+        if (!v) return std::nullopt;
+        uint32_t r = 0;
+        for (int i = 0; i < 4; i++) r |= uint32_t((*v)[i]) << (8 * i);
+        return r;
+    }
+    std::optional<uint16_t> readU16(Addr addr) const override {
+        auto v = view(addr, 2);
+        if (!v) return std::nullopt;
+        return uint16_t((*v)[0] | (uint16_t((*v)[1]) << 8));
+    }
+    bool isExecutableAddress(Addr addr) const override {
+        return addr >= codeBase_ && addr - codeBase_ < code_.size();
+    }
+    Addr sectionEnd(Addr addr) const override {
+        if (isExecutableAddress(addr)) return codeBase_ + code_.size();
+        if (addr >= dataBase_ && addr - dataBase_ < data_.size())
+            return dataBase_ + data_.size();
+        return 0;
+    }
+    bool isReadOnlyData(Addr addr, size_t length) const override {
+        return data_.size() >= length && addr >= dataBase_ &&
+               addr - dataBase_ <= data_.size() - length;
+    }
+    Addr entry() const override { return codeBase_; }
+    ArchId arch() const override { return arch_; }
+    uint64_t fingerprint() const override {
+        uint64_t h = 14695981039346656037ull;
+        for (uint8_t c : code_) { h ^= c; h *= 1099511628211ull; }
+        return h;
+    }
+    const std::vector<ElfSymbol>& symbols() const override { return syms_; }
+    std::vector<const ElfSymbol*> functions() const override {
+        return fnPtrs_;
+    }
+    const ElfSymbol* functionAt(Addr addr) const override {
+        if (addr == fnSym_.value ||
+            (fnSym_.size != 0 && addr > fnSym_.value &&
+             addr - fnSym_.value < fnSym_.size))
+            return &fnSym_;
+        return nullptr;
+    }
+    const std::vector<ElfSymbol>& objects() const override { return objs_; }
+    const ElfSymbol* objectAt(Addr addr) const override {
+        if (objs_.empty()) return nullptr;
+        if (addr == objSym_.value ||
+            (objSym_.size != 0 && addr > objSym_.value &&
+             addr - objSym_.value < objSym_.size))
+            return &objSym_;
+        return nullptr;
+    }
+    const std::vector<ElfString>& strings() const override {
+        return strs_;
+    }
+    const ElfString* stringAt(Addr) const override { return nullptr; }
+    const std::vector<ElfExternal>& externals() const override {
+        return exts_;
+    }
+    const ElfExternal* externAt(Addr, int32_t*) const override {
+        return nullptr;
+    }
+    const ElfExternal* pltExternAt(Addr) const override { return nullptr; }
+    const std::vector<ElfSymbol>& discoveredSymbols() const override {
+        return disc_;
+    }
+    const std::vector<ElfSection>& sections() const override {
+        return secs_;
+    }
+
+private:
+    std::span<const uint8_t> code_;
+    Addr codeBase_ = 0;
+    std::span<const uint8_t> data_;
+    Addr dataBase_ = 0;
+    ArchId arch_ = ArchId::RV32;
+    ElfSymbol fnSym_;
+    ElfSymbol objSym_;
+    std::vector<ElfSymbol> syms_;
+    std::vector<ElfSymbol> objs_;
+    std::vector<ElfString> strs_;
+    std::vector<ElfExternal> exts_;
+    std::vector<ElfSymbol> disc_;
+    std::vector<ElfSection> secs_;
+    std::vector<const ElfSymbol*> fnPtrs_;
+};
+
+// One full decompile pass over (view, sym): the same chain the CLI
+// buildOne + emitProgram run, minus program-level metadata the fuzz
+// view cannot produce. Exceptions are swallowed (parsers are total);
+// hard faults still kill the process and preserve fuzz-current.bin.
+void decompileOneImpl(const ProgramView& view, const ElfSymbol& sym,
+                      const ArchInfo& ai, Stats& st) {
+    ++st.decompRuns;
+    const bool trace = std::getenv("FUZZ_DECOMP_TRACE") != nullptr;
+    auto markStage = [&](const char* s) {
+        if (trace)
+            std::cerr << "    [decomp " << static_cast<int>(ai.id) << "] "
+                      << s << "\n";
+    };
+    try {
+        markStage("buildFunction");
+        auto fnRes = buildFunction(view, sym);
+        if (!fnRes) {
+            ++st.decompFails;
+            return;
+        }
+        markStage("resolveIndirect");
+        Function fn = std::move(fnRes.value);
+        resolveIndirectCallTargets(fn, view, nullptr, ai);
+        markStage("prepareCalls");
+        prepareCalls(fn, view, ai);
+        markStage("simplify");
+        simplifyFunction(fn, ai);
+        markStage("foldConstDataLoads");
+        ObjectAccessWidths accesses;
+        foldConstDataLoads(fn, view, &accesses, ai);
+        markStage("recoverFrame");
+        recoverFrame(fn, ai);
+        markStage("foldPow2/foldGuarded");
+        foldPow2DivRem(fn, ai);
+        foldGuardedElseReturn(fn, ai);
+        markStage("emitProgram");
+        std::vector<Function> fns;
+        fns.push_back(std::move(fn));
+        EmitDocument doc = emitProgram(
+            fns, view, /*structure=*/true, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr,
+            accesses.empty() ? nullptr : &accesses, ai);
+        if (!doc.text.empty()) {
+            ++st.decompEmits;
+            // Cheap output hash: accumulated for progress diagnostics
+            // only — NOT an equality assertion (emit is free to vary
+            // with pass internals; we only require no-crash).
+            uint64_t h = 14695981039346656037ull;
+            for (char c : doc.text) { h ^= uint8_t(c); h *= 1099511628211ull; }
+            st.decompHash ^= h;
+        }
+    } catch (...) {
+        ++st.decompFails;
+    }
+}
+
+// Watchdog wrapper: the pass chain contains unbounded fixpoint/structurer
+// loops, so a hostile CFG can spin forever (observed: X64 emitProgram on
+// a 192-byte mutant stream — see build-sub/x64hang_192.bin repro). Run
+// each decompile on a worker thread and treat exceeding
+// FUZZ_DECOMP_TIMEOUT_MS (default 5000, 0 disables) like a crash: the
+// mutant is already preserved in fuzz-current.bin by the main loop, so
+// we print the arch and _Exit(3). Legit <=1.5 KiB functions finish in
+// ms; the timeout only fires on real hangs.
+void decompileOne(const ProgramView& view, const ElfSymbol& sym,
+                  const ArchInfo& ai, Stats& st) {
+    static const int kTimeoutMs = [] {
+        const char* e = std::getenv("FUZZ_DECOMP_TIMEOUT_MS");
+        return e ? std::atoi(e) : 5000;
+    }();
+    if (kTimeoutMs <= 0) {
+        decompileOneImpl(view, sym, ai, st);
+        return;
+    }
+    std::atomic<bool> done{false};
+    std::thread([&] {
+        decompileOneImpl(view, sym, ai, st);
+        done.store(true, std::memory_order_release);
+    }).detach();
+    for (int waited = 0; waited < kTimeoutMs &&
+                        !done.load(std::memory_order_acquire);
+         waited += 5) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (!done.load(std::memory_order_acquire)) {
+        std::fprintf(stderr,
+                     "\n*** DECOMPILE HANG arch=%d sym=%s @0x%llx "
+                     "size=%llu — mutant preserved in fuzz-current.bin "
+                     "(repro: FUZZ_FEED=fuzz-current.bin) ***\n",
+                     static_cast<int>(ai.id), sym.name.c_str(),
+                     static_cast<unsigned long long>(sym.value),
+                     static_cast<unsigned long long>(sym.size));
+        std::fflush(stderr);
+        std::_Exit(3);
+    }
+}
+
+// Decompile up to `maxFns` in-bounds symbol-table functions of an
+// already-loaded image view. Deliberately does NOT run
+// discoverFunctions — that CFG sweep is unbounded on stripped mutants;
+// symbol-table functions are bounded by the image's own tables.
+void decompileImageFunctions(const ProgramView& view,
+                             const ArchInfo& ai, Stats& st,
+                             int maxFns, Addr maxSize) {
+    int attempts = 0;
+    size_t scanned = 0;
+    for (const ElfSymbol* sym : view.functions()) {
+        if (attempts >= maxFns || scanned >= 64) break;
+        ++scanned;
+        const Addr sz = sym->size;
+        if (sz == 0) {
+            const Addr end = view.sectionEnd(sym->value);
+            if (end <= sym->value || end - sym->value > maxSize) continue;
+        } else if (sz > maxSize) {
+            continue;
+        }
+        ++attempts;
+        decompileOne(view, *sym, ai, st);
+    }
+}
+
+// Raw-stream target: mutant bytes become the .text of a synthetic
+// FuzzProgramView; the arch rotates over all four backends so each
+// iteration exercises one, and large mutants get a second arch+offset
+// slice for alignment diversity.
+void decompileSmoke(const std::vector<uint8_t>& buf, Stats& st) {
+    if (buf.size() < 16) return;
+    static const ArchId kArchs[] = {ArchId::RV32, ArchId::RV64,
+                                    ArchId::X64, ArchId::AARCH64};
+    auto runSlice = [&](size_t off, ArchId aid) {
+        const ArchInfo* ai = archById(aid);
+        if (!ai || off >= buf.size()) return;
+        const size_t codeLen =
+            std::min<size_t>(buf.size() - off, 1024);
+        if (codeLen < 8) return;
+        const std::span<const uint8_t> code(buf.data() + off, codeLen);
+        const size_t dOff = off + codeLen;
+        const size_t dLen =
+            dOff <= buf.size() ? std::min<size_t>(buf.size() - dOff, 512)
+                               : 0;
+        const std::span<const uint8_t> data(buf.data() + dOff, dLen);
+        FuzzProgramView view(code, FuzzProgramView::kCodeBase, data,
+                             FuzzProgramView::kDataBase, aid);
+        decompileOne(view, view.fnSymbol(), *ai, st);
+    };
+    // Primary slice: offset derived from buf[1] so the code window is
+    // never empty (buf.size() >= 16 -> off <= size-9, codeLen >= 9).
+    runSlice(8 + (buf[1] % (buf.size() - 8)), kArchs[buf[0] & 3]);
+    // Second arch on a different offset, sampled hard (~12% of large
+    // mutants) — a full buildFunction+emit pass is the priciest target
+    // in the harness and corpus timeouts are tight.
+    if (buf.size() > 8192 && (buf[2] & 7) == 0) {
+        runSlice(24 + (buf[3] % (buf.size() - 24)),
+                 kArchs[(buf[0] + 1) & 3]);
     }
 }
 
@@ -1949,6 +2340,24 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
                 } catch (...) {
                 }
             }
+            // Mutated-image end-to-end decompile: the loaded image's own
+            // symbol-table functions (bounded: <=2 fns, <=2 KiB each, no
+            // discoverFunctions sweep) run the full buildFunction ->
+            // passes -> emitProgram chain — ELF64 arch mutants included.
+            // Sampled ~1/4: image decompiles are the most expensive
+            // target (real functions -> full pass chain + structurer).
+            const bool noDecImg =
+                std::getenv("FUZZ_NO_DECOMPILE") != nullptr ||
+                (buf[0] & 3) != 0;
+            if (!noDecImg) {
+                try {
+                    if (const ArchInfo* ai = archById(img->arch())) {
+                        ImageProgramView pview(*img);
+                        decompileImageFunctions(pview, *ai, st, 2, 1536);
+                    }
+                } catch (...) {
+                }
+            }
         }
     } catch (...) {
     }
@@ -1988,6 +2397,18 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
                     }
                 }
             } catch (...) {
+            }
+            // ELF32 end-to-end decompile: ElfFile IS a ProgramView
+            // (RV32); symbol-table functions run the same bounded
+            // buildFunction -> passes -> emit chain as the image path.
+            const bool noDecElf =
+                std::getenv("FUZZ_NO_DECOMPILE") != nullptr ||
+                buf.empty() || (buf[0] & 3) != 0;
+            if (!noDecElf) {
+                try {
+                    decompileImageFunctions(*elf, rv32Arch(), st, 2, 1536);
+                } catch (...) {
+                }
             }
         }
     } catch (...) {
@@ -2319,6 +2740,19 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
                       0x20000 + off);
         }
     } catch (...) {
+    }
+
+    mark("decompile smoke ");
+    // ---- decompile-smoke: buildFunction -> passes -> structurer -> emit
+    // on mutant bytes as an instruction stream (synthetic ProgramView,
+    // arch rotated RV32/RV64/X64/AARCH64) — the post-lift pipeline the
+    // decode sweep above never reaches. Bounded: <=2 KiB code, one fn.
+    const bool noDec = std::getenv("FUZZ_NO_DECOMPILE") != nullptr;
+    if (!noDec) {
+        try {
+            decompileSmoke(buf, st);
+        } catch (...) {
+        }
     }
 
     mark("emu step + gdb64 ");
@@ -2671,7 +3105,10 @@ int main(int argc, char** argv) {
                       << " gdb=" << st.gdbDispatches
                       << " emu=" << st.emuRuns
                       << " esteps=" << st.emuSteps
-                      << " egdb=" << st.emuGdbDispatches << "\n";
+                      << " egdb=" << st.emuGdbDispatches
+                      << " dec=" << st.decompRuns
+                      << "/" << st.decompEmits
+                      << " (fail " << st.decompFails << ")\n";
         }
     }
     std::remove("fuzz-current.bin");

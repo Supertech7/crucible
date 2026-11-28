@@ -50,6 +50,23 @@ dc_fuzz [--iterations N] [--max-len BYTES] [--seed S]
   their trailing FNV-1a checksum re-fixed so TLV mutations reach the
   section parser; additional ops poke TLV section id/length fields,
   splice JSON/C-header text tokens, and apply multi-byte field deltas.
+- Post-lift decompile pipeline (round 4): every mutant's bytes are also
+  run through `buildFunction` -> `resolveIndirectCallTargets` ->
+  `prepareCalls` -> `simplifyFunction` -> `foldConstDataLoads` ->
+  `recoverFrame` -> `foldPow2DivRem` -> `foldGuardedElseReturn` ->
+  `emitProgram` (structurer + C emit) twice over: (a) `decompile-smoke`
+  maps a <=1 KiB slice behind a synthetic `ProgramView` (one STT_FUNC +
+  one STT_OBJECT, arch rotated RV32/RV64/X64/AARCH64), and (b) mutated
+  images that still load via `BinaryImage`/`ElfFile` decompile up to 2
+  in-bounds symbol-table functions each (sampled ~1/4 of mutants; no
+  `discoverFunctions` sweep — that path is unbounded on stripped
+  mutants). Insn-blob mutators splice real x86-64 EVEX and A64/RV
+  encodings into mutants for this path.
+- Bisection env vars: `FUZZ_NO_DECOMPILE` skips the decompile targets,
+  `FUZZ_DECOMP_TIMEOUT_MS` bounds each decompile (default 5000 ms; a
+  hang exits 3 like a crash — the pass chain has unbounded fixpoint/
+  structurer loops), `FUZZ_DECOMP_TRACE` prints per-stage progress
+  (useful for locating which pass spins).
 - Not yet covered: the --rpc *method implementations* (`RpcServer::call`
   in src/cli/rpc.cpp runs the real CLI pipeline — only reachable in the
   riscv-decomp exe, so the fuzz stub covers the wire format but not
