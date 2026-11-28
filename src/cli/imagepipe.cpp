@@ -21,10 +21,10 @@
 //   * --emulate IS supported for arches with an execution engine:
 //     AArch64 and x86-64 images run Arm64Emu/X64Emu over the
 //     materialized segments plus a private stack; RV32 ELF/raw inputs
-//     reuse the ELF32 Emulator through a side ElfFile load. --gdb stays
-//     RV32-only: GdbRspServer (src/gdbrsp.cpp) is built around
-//     Emulator's RV32 register file/RSP target description, and wrapping
-//     Arm64Emu/X64Emu would require an invasive gdbrsp refactor.
+//     reuse the ELF32 Emulator through a side ElfFile load. --gdb is
+//     supported for all three arches: GdbRspServer is generic over the
+//     GdbEmu interface (src/gdbrsp.cpp) with per-arch adapters in
+//     src/gdbemu_adapters.cpp.
 //
 // Supported: --func/--all/--with-callees/--depth/--jobs/--progress/
 // --stats/--output/--no-structure/--dump-ir/--dump-cfg/--dump-disasm,

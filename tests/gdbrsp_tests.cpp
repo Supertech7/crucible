@@ -5,6 +5,8 @@
 // synthetic ELF32 fixture pattern from interp_debug_tests.cpp.
 
 #include "dc/gdbrsp.hpp"
+#include "dc/arm64_interp.hpp"
+#include "dc/x64_interp.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -343,33 +345,36 @@ void testHandshakeAndThreads() {
 void testRegs() {
     Fixture f(textA(), "progA-regs");
     CHECK(f.ok);
-    // `g`: 33 x 8 hex chars = 264. x0 = 0, ra = kEmuHalt, pc = 0x1000.
+    // `g`: 33 x 8 hex chars = 264. Registers are raw little-endian
+    // bytes (RSP target-byte-order), so x1 = kEmuHalt (0x7fff0000)
+    // appears as "0000ff7f" and pc = 0x1000 as "00100000".
     const std::string g = f.srv.dispatch("g");
     CHECK(g.size() == 264);
     CHECK(g.substr(0, 8) == "00000000");                    // x0
-    CHECK(g.substr(8, 8) == "7fff0000");                    // x1 = ra = kEmuHalt
+    CHECK(g.substr(8, 8) == "0000ff7f");                    // x1 = ra = kEmuHalt
     CHECK(g.substr(8 * 10, 8) == "00000000");               // a0
-    CHECK(g.substr(8 * 32, 8) == "00001000");               // pc = 0x1000
+    CHECK(g.substr(8 * 32, 8) == "00100000");               // pc = 0x1000
 
-    CHECK(f.srv.dispatch("p1") == "7fff0000");             // ra
+    CHECK(f.srv.dispatch("p1") == "0000ff7f");             // ra
     CHECK(f.srv.dispatch("pA") == "00000000");             // a0
-    CHECK(f.srv.dispatch("p20") == "00001000");            // pc (reg 32)
+    CHECK(f.srv.dispatch("p20") == "00100000");            // pc (reg 32)
     CHECK(f.srv.dispatch("p21") == "E01");                 // out of range
 
-    CHECK(f.srv.dispatch("P1=0000002a") == "OK");
+    CHECK(f.srv.dispatch("P1=2a000000") == "OK");
     CHECK(f.emu.reg(1) == 0x2a);
-    CHECK(f.srv.dispatch("P20=00001004") == "OK");        // pc write
+    CHECK(f.srv.dispatch("P20=04100000") == "OK");        // pc write
     CHECK(f.emu.pc() == 0x1004);
-    CHECK(f.srv.dispatch("P20=00001000") == "OK");        // restore
+    CHECK(f.srv.dispatch("P20=00100000") == "OK");        // restore
     CHECK(f.emu.pc() == 0x1000);
     CHECK(f.srv.dispatch("P21=00000001") == "E01");       // out of range
     CHECK(f.srv.dispatch("P0=00000001") == "OK");         // x0: no-op
     CHECK(f.emu.reg(0) == 0);
 
-    // G: write all regs. Build 264-hex payload: x1=0x1234, pc=0x1008.
+    // G: write all regs (LE byte fields). Build 264-hex payload:
+    // x1 = 0x1234, pc = 0x1008 — honored via setPc.
     std::string gh(264, '0');
-    gh.replace(8, 8, "00001234");       // x1
-    gh.replace(256, 8, "00001008");     // pc — honored via setPc
+    gh.replace(8, 8, "34120000");       // x1
+    gh.replace(256, 8, "08100000");     // pc
     CHECK(f.srv.dispatch("G" + gh) == "OK");
     CHECK(f.emu.reg(1) == 0x1234);
     CHECK(f.emu.pc() == 0x1008);
@@ -1067,7 +1072,7 @@ void testFaults() {
     // SIGSEGV (Tb): fetch fault — pc set to an unmapped address.
     Fixture f(textA(), "progA-fault-fetch");
     CHECK(f.ok);
-    CHECK(f.srv.dispatch("P20=00003000") == "OK");  // pc = unmapped
+    CHECK(f.srv.dispatch("P20=00300000") == "OK");  // pc = unmapped
     CHECK(f.srv.dispatch("s") == "Tbthread:1;");
     CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Fault);
     CHECK(f.srv.dispatch("?") == "Tbthread:1;");   // '?' re-reports it
@@ -1075,8 +1080,8 @@ void testFaults() {
     // SIGSEGV (Tb): data fault — lw a2,0(a1) at 0x100c with a1 unmapped.
     Fixture f2(textA(), "progA-fault-data");
     CHECK(f2.ok);
-    CHECK(f2.srv.dispatch("P20=0000100c") == "OK");  // pc -> the lw
-    CHECK(f2.srv.dispatch("P11=00003000") == "OK");  // a1 = unmapped
+    CHECK(f2.srv.dispatch("P20=0c100000") == "OK");  // pc -> the lw
+    CHECK(f2.srv.dispatch("P11=00300000") == "OK");  // a1 = unmapped
     CHECK(f2.srv.dispatch("s") == "Tbthread:1;");
     CHECK(f2.srv.lastStopReason() == dc::GdbStopReason::Fault);
 
@@ -1087,7 +1092,7 @@ void testFaults() {
     CHECK(f3.ok);
     CHECK(f3.srv.dispatch(std::string("X2000,4:") +
                           std::string("\xff\xff\xff\xff", 4)) == "OK");
-    CHECK(f3.srv.dispatch("P20=00002000") == "OK");  // pc -> the bad insn
+    CHECK(f3.srv.dispatch("P20=00200000") == "OK");  // pc -> the bad insn
     CHECK(f3.srv.dispatch("s") == "T4thread:1;");
     CHECK(f3.srv.lastStopReason() == dc::GdbStopReason::Fault);
     CHECK(f3.srv.dispatch("?") == "T4thread:1;");
@@ -1097,7 +1102,7 @@ void testFaults() {
     CHECK(f4.ok);
     CHECK(f4.srv.dispatch(std::string("X2000,2:") +
                           std::string("\x00\x00", 2)) == "OK");
-    CHECK(f4.srv.dispatch("P20=00002000") == "OK");
+    CHECK(f4.srv.dispatch("P20=00200000") == "OK");
     CHECK(f4.srv.dispatch("s") == "T4thread:1;");
     CHECK(f4.srv.lastStopReason() == dc::GdbStopReason::Fault);
 
@@ -1105,7 +1110,7 @@ void testFaults() {
     // ';'-separated regnum=value fields are applied like P writes.
     Fixture f5(textA(), "progA-freply");
     CHECK(f5.ok);
-    CHECK(f5.srv.dispatch("F4b0;A=0000002a;20=00001004") == "OK");
+    CHECK(f5.srv.dispatch("F4b0;A=2a000000;20=04100000") == "OK");
     CHECK(f5.emu.reg(10) == 0x2a);   // a0
     CHECK(f5.emu.pc() == 0x1004);    // pc (reg 32)
     CHECK(f5.srv.dispatch("F4b0") == "OK");        // sig/addr only
@@ -1150,7 +1155,7 @@ void testPipeServe() {
     // g: pc should be 0x1008 -> last 8 hex chars.
     const std::string g = roundTrip(c, "g");
     CHECK(g.size() == 264);
-    CHECK(g.substr(256) == "00001008");
+    CHECK(g.substr(256) == "08100000");  // pc = 0x1008 (LE bytes)
     // Memory read/write round trip.
     CHECK(roundTrip(c, "m2000,4") == "11121314");  // data16(0x11) seed
     CHECK(roundTrip(c, "M2000,2:dead") == "OK");
@@ -1234,6 +1239,161 @@ void testPipeKillAndEof() {
     }
 }
 
+// ---- 64-bit adapter tests (Arm64GdbEmu / X64GdbEmu) ------------------------
+//
+// Raw-image fixtures: the engines take flat mapped regions (no ELF
+// loader exists for them), so each fixture maps a tiny code page plus
+// a private stack and resets at the code base.
+
+// AArch64 program at 0x1000: movz x0, #42 ; ret (x30 = halt sentinel).
+struct Arm64Fixture {
+    NullTransport io;
+    dc::Arm64Emu emu;
+    dc::Arm64GdbEmu gad{emu};
+    dc::GdbRspServer srv{io, gad};
+    bool ok = false;
+    Arm64Fixture() {
+        const uint32_t insns[2] = {0xD2800540u, 0xD65F03C0u};  // movz; ret
+        uint8_t code[8];
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 4; ++j)
+                code[i * 4 + j] =
+                    static_cast<uint8_t>(insns[i] >> (8 * j));
+        ok = emu.map(0x1000, code, sizeof(code)) &&
+             emu.mapStack(0x70000000, 0x100000);
+        if (ok) srv.reset(0x1000, {});
+    }
+};
+
+// x86-64 program at 0x1000: xor eax,eax ; inc rax ; ret.
+//   31 C0       xor eax, eax   (sets ZF)
+//   48 FF C0    inc rax
+//   C3          ret            ([rsp] = halt sentinel from reset)
+struct X64Fixture {
+    NullTransport io;
+    dc::X64Emu emu;
+    dc::X64GdbEmu xad{emu};
+    dc::GdbRspServer srv{io, xad};
+    bool ok = false;
+    X64Fixture() {
+        static const uint8_t code[] = {0x31, 0xC0, 0x48, 0xFF, 0xC0, 0xC3};
+        ok = emu.map(0x1000, code, sizeof(code)) &&
+             emu.mapStack(0x70000000, 0x100000);
+        if (ok) srv.reset(0x1000, {});
+    }
+};
+
+void testArm64Stub() {
+    Arm64Fixture f;
+    CHECK(f.ok);
+    CHECK(f.srv.dispatch("?") == "T05thread:1;");
+
+    // g: 34 regs — 33 x 8B + pstate 4B = 268B = 536 hex chars.
+    const std::string g = f.srv.dispatch("g");
+    CHECK(g.size() == 536);
+    CHECK(g.substr(0, 16) == "0000000000000000");        // x0
+    CHECK(g.substr(32 * 16, 16) == "0010000000000000");   // pc = 0x1000
+    CHECK(g.substr(33 * 16, 8) == "00000000");            // pstate
+    // sp is reg 31 — compare the g-blob field against p31 for
+    // consistency (the exact stack-top value is engine-defined).
+    CHECK(g.substr(31 * 16, 16) == f.srv.dispatch("p1f"));  // reg 31 = sp
+    CHECK(f.emu.sp() != 0);
+
+    // p/P single-reg access (64-bit LE fields).
+    CHECK(f.srv.dispatch("p0") == "0000000000000000");    // x0
+    CHECK(f.srv.dispatch("p20") == "0010000000000000");   // pc (reg 32)
+    CHECK(f.srv.dispatch("p21") == "00000000");           // pstate (reg 33)
+    CHECK(f.srv.dispatch("p22") == "E01");                // out of range
+    CHECK(f.srv.dispatch("P0=2a00000000000000") == "OK"); // x0 = 0x2a
+    CHECK(f.srv.dispatch("p0") == "2a00000000000000");
+    // pstate roundtrip: bit 28 (V) -> hex value 0x10000000 -> LE "00000010".
+    CHECK(f.srv.dispatch("P21=00000010") == "OK");
+    CHECK(f.srv.dispatch("p21") == "00000010");
+
+    // Target XML generated from regDesc().
+    const std::string xml = f.srv.dispatch("qXfer:features:read::0,fff");
+    CHECK(xml.size() > 1);
+    CHECK(xml.find("aarch64") != std::string::npos);
+    CHECK(xml.find("x0") != std::string::npos);
+    CHECK(xml.find("pstate") != std::string::npos);
+
+    // Unsupported-on-64-bit packets decline cleanly.
+    CHECK(f.srv.dispatch("Z2000,4") == "");   // watchpoints: RV32 only
+    CHECK(f.srv.dispatch("bs") == "");        // reverse: RV32 only
+    CHECK(f.srv.dispatch("qRcmd,zz") == "E01");
+    const std::string sup = f.srv.dispatch("qSupported");
+    CHECK(sup.find("ReverseStep") == std::string::npos);
+
+    // Step the movz, then continue through ret -> halt.
+    CHECK(f.srv.dispatch("s") == "T05thread:1;");
+    CHECK(f.srv.dispatch("p0") == "2a00000000000000");  // x0 = 42
+    CHECK(f.srv.dispatch("c") == "W00");
+    CHECK(f.srv.exited());
+}
+
+void testX64Stub() {
+    X64Fixture f;
+    CHECK(f.ok);
+    CHECK(f.srv.dispatch("?") == "T05thread:1;");
+
+    // g: 56 regs / 532 bytes = 1064 hex chars.
+    const std::string g = f.srv.dispatch("g");
+    CHECK(g.size() == 1064);
+    CHECK(g.substr(0, 16) == "0000000000000000");        // rax
+    // rip = reg 16 -> hex offset 16*16 = 256.
+    CHECK(g.substr(256, 16) == "0010000000000000");      // rip = 0x1000
+    // xmm0 = reg 39 -> offset 39*16 = 624, 32 hex chars.
+    CHECK(g.substr(624, 32) ==
+          "00000000000000000000000000000000");
+
+    CHECK(f.srv.dispatch("p0") == "0000000000000000");   // rax
+    CHECK(f.srv.dispatch("p10") == "0010000000000000");  // rip (reg 16)
+    CHECK(f.srv.dispatch("p27") ==
+          "00000000000000000000000000000000");           // xmm0 (reg 39)
+    CHECK(f.srv.dispatch("P0=2a00000000000000") == "OK");
+    CHECK(f.srv.dispatch("p0") == "2a00000000000000");
+    // xmm0 write: 16 raw LE bytes -> same 32 hex chars back.
+    CHECK(f.srv.dispatch("P27=000102030405060708090a0b0c0d0e0f") == "OK");
+    CHECK(f.srv.dispatch("p27") ==
+          "000102030405060708090a0b0c0d0e0f");
+
+    const std::string xml = f.srv.dispatch("qXfer:features:read::0,fff");
+    CHECK(xml.find("x86-64") != std::string::npos);
+    CHECK(xml.find("rax") != std::string::npos);
+    CHECK(xml.find("xmm0") != std::string::npos);
+
+    CHECK(f.srv.dispatch("Z2000,4") == "");
+    CHECK(f.srv.dispatch("bs") == "");
+
+    // Step xor eax,eax -> ZF=1 in eflags (reg 17).
+    CHECK(f.srv.dispatch("s") == "T05thread:1;");
+    // ZF=bit6 + PF=bit2 (result 0 has even parity) -> 0x44.
+    CHECK(f.srv.dispatch("p11") == "44000000");
+    // Continue: inc rax -> rax=1, ret -> halt.
+    CHECK(f.srv.dispatch("c") == "W00");
+    CHECK(f.srv.dispatch("p0") == "0100000000000000");  // rax = 1
+    CHECK(f.srv.exited());
+}
+
+void testArm64Argv() {
+    Arm64Fixture f;
+    CHECK(f.ok);
+    // `A` packet: arglen,argnum,arg(hex) — one argv element per packet.
+    CHECK(f.srv.dispatch("A2,0,6869") == "OK");   // argv[0] = "hi"
+    // 64-bit layout: argc/argv live on the stack only (sp -> block).
+    const uint64_t sp = f.emu.sp();
+    uint64_t v = 0;
+    CHECK(f.emu.read(sp, 8, v));
+    CHECK(v == 1);                                 // argc = 1
+    CHECK(f.emu.read(sp + 8, 8, v));
+    CHECK(v != 0);                                 // argv[0] pointer
+    // auxv annex: 4 pairs x 16 bytes (PAGESZ/ENTRY/RANDOM/NULL) = 64B.
+    const std::string aux = f.srv.dispatch("qXfer:auxv:read::0,fff");
+    CHECK(aux.size() >= 65);                       // 'l' + 64 bytes
+    CHECK(aux[0] == 'l');
+    CHECK(f.srv.dispatch("c") == "W00");
+}
+
 }  // namespace
 
 int main() {
@@ -1262,6 +1422,9 @@ int main() {
     run("pipeServe", testPipeServe);
     run("pipeMalformed", testPipeMalformedAndEscapes);
     run("pipeKillEof", testPipeKillAndEof);
+    run("arm64Stub", testArm64Stub);
+    run("x64Stub", testX64Stub);
+    run("arm64Argv", testArm64Argv);
     if (failures == 0) {
         std::printf("gdbrsp_tests: all checks passed\n");
         return 0;

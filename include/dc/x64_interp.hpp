@@ -131,6 +131,11 @@ public:
     uint64_t reg(uint32_t id) const;
     void setReg(uint32_t id, uint64_t v);
     std::vector<uint64_t> regWide(uint32_t id) const;
+    // Full-width register write: `words` are the little-endian 64-bit
+    // chunks of the value (up to the id's architectural width — 128
+    // bits for xmm, 64 for GPRs/flags). Missing high words read as 0.
+    // Complements regWide() for debugger/host access to vector regs.
+    void setRegWide(uint32_t id, const std::vector<uint64_t>& words);
     // GPR shortcuts: gpr(i) is the Zydis GPR64-order register
     // (0=rax, 1=rcx, 2=rdx, 3=rbx, 4=rsp, 5=rbp, 6=rsi, 7=rdi,
     //  8..15=r8..r15) -> IR id i+1.

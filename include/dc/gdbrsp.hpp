@@ -1,10 +1,17 @@
 #pragma once
 
-// GDB Remote Serial Protocol (RSP) server for the RV32IMC Emulator
-// (BUILD_PLAN Phase 5). Library-first: the packet layer, command
-// dispatch, and an abstract byte transport live here; a TCP listener /
-// `--gdb PORT` CLI flag can wrap GdbTransport later without touching
-// this file.
+// GDB Remote Serial Protocol (RSP) server for the project's execution
+// engines (BUILD_PLAN Phase 5; AArch64/x86-64 added later). Library-
+// first: the packet layer, command dispatch, and an abstract byte
+// transport live here; a TCP listener / `--gdb PORT` CLI flag can wrap
+// GdbTransport later without touching this file.
+//
+// Targets: any GdbEmu adapter — Rv32GdbEmu (dc::Emulator, RV32IMC),
+// Arm64GdbEmu (dc::Arm64Emu), X64GdbEmu (dc::X64Emu). The register
+// file layout, g/G/p/P widths, and qXfer:features target description
+// are all driven by the adapter's regDesc() table, so each arch serves
+// its own GDB-conventional layout (see the per-adapter comments in
+// src/gdbemu_adapters.cpp and the Rv32GdbEmu block in gdbrsp.cpp).
 //
 // Scope of this slice (single-threaded, all-stop mode):
 //   framing      $...#csum packets, +/- ACK/NAK flow control, bare
@@ -80,16 +87,17 @@
 //                matched Z2/Z3/Z4 watchpoint kind; see GDB manual,
 //                "Stop Reply Packets").
 //
-// Register-file width assumption: the `g`/`G`/`p`/`P` packets describe
-// 33 little-endian 32-bit words — x0..x31 followed by pc. This matches
-// the RV32IMC ILP32 target; f-registers and CSRs are NOT included
-// (qXfer:features:read serves a minimal org.gnu.gdb.riscv.cpu-only
-// target description — extending g/G would break the 33-reg contract).
-// FPU/CSR access is provided out-of-band via qRcmd monitor commands
-// (`monitor freg N`, `monitor setfreg N V`, `monitor csr A`,
-// `monitor setcsr A V`, `monitor help` — see cmdQCmd). `G` writes the
-// pc word via Emulator::setPc and `P` on reg 32 (pc) does the same;
-// x0 writes are silently dropped by setReg's zero-register masking.
+// Register-file layouts are per-arch (adapter regDesc() tables):
+//   RV32     33 x 32-bit words — x0..x31 then pc (ILP32; f-regs/CSRs
+//            stay out-of-band via qRcmd monitor commands — see below).
+//   AArch64  34 regs — x0..x30, sp, pc (64-bit) then pstate (32-bit,
+//            NZCV only; see Arm64GdbEmu).
+//   x86-64   the standard gdb i386.core+i386.sse+i387 layout — 16 GPRs,
+//            rip, eflags, 6 segment regs, 8 x87 st + fctrl block, 16
+//            xmm, mxcsr (see X64GdbEmu; unmodeled regs read 0).
+// `G` writes the pc/rip word through the same regWrite path as `P`;
+// writes to architecturally-hardwired regs (x0, xzr) are dropped by the
+// adapters.
 //
 // Known limitations (documented, not bugs):
 //   * A pc write through P/G/c<addr>/vRun is not recorded in the
@@ -123,12 +131,18 @@
 //   * Breakpoints are pc-match checks, not traps: an instruction at a
 //     breakpoint address executes normally when stepped over (the
 //     server skips the check once at the resume pc, matching gdb's
-//     step-over-breakpoint behavior).
-//   * stepOver (Emulator::stepOver) is available via
-//     setStepOverMode() for hosts that want call-step-over semantics;
-//     RSP `s`/`vCont;s` remain single-instruction steps.
-//   * Watchpoints do not interrupt Emulator::step mid-instruction;
-//     they are detected between steps (fine-grained enough for the
+//     step-over-breakpoint behavior). Uniform across all three archs.
+//   * Watchpoints (Z2/Z3/Z4) and reverse debugging (bs/bc,
+//     ReverseStep+/ReverseContinue+) are RV32-only: Arm64Emu/X64Emu
+//     expose no memory-access hooks or trace ring, so those packets
+//     answer E01/unsupported on the 64-bit targets.
+//   * stepOver (dc::Emulator::stepOver) is available via
+//     setStepOverMode() on the RV32 target for hosts that want
+//     call-step-over semantics; on the 64-bit targets stepOver()
+//     degrades to a plain step (the engines have no stepOver). RSP
+//     `s`/`vCont;s` remain single-instruction steps either way.
+//   * Watchpoints do not interrupt step mid-instruction; they are
+//     detected between steps (fine-grained enough for the
 //     interpreter, which is not preemptible anyway).
 //
 // Reverse debugging (time travel): RSP has no vCont reverse action —
@@ -169,6 +183,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <utility>
@@ -203,6 +218,311 @@ struct GdbPipe {
 };
 
 // ---------------------------------------------------------------------------
+// Machine abstraction (GdbEmu)
+// ---------------------------------------------------------------------------
+//
+// GdbRspServer talks to the target only through this interface, so the
+// same packet engine drives any supported execution engine. Concrete
+// adapters:
+//   Rv32GdbEmu    — wraps dc::Emulator (RV32IMC; lives in gdbrsp.cpp)
+//   Arm64GdbEmu   — wraps dc::Arm64Emu (include/dc/arm64_interp.hpp)
+//   X64GdbEmu     — wraps dc::X64Emu   (include/dc/x64_interp.hpp)
+// The 64-bit adapters live in the dc_gdbemu library (src/gdbemu_adapters.cpp)
+// because dc itself cannot link dc_arm_emu/dc_x64_emu (they depend on dc
+// through dc_arch — a static-lib cycle).
+//
+// Register model: each adapter publishes a flat, ordered register table
+// (regDesc()) that IS the g/G/p/P wire layout and the qXfer:features:read
+// target description — one source of truth, so the two can never drift.
+// `bits` must be a multiple of 8. Registers the engine cannot model are
+// still listed (so GDB's fixed layout stays intact) but report zero and
+// accept-and-discard writes (regWrite returns true).
+
+enum class GdbEmuArch : uint8_t { RV32 = 0, AARCH64 = 1, X64 = 2 };
+
+// One wire register. `feature` names the qXfer:features group the reg
+// belongs to (consecutive regs sharing a feature name form one <feature>
+// element); `type` is the gdb-target.dtd type string ("int",
+// "code_ptr", "data_ptr", "i387_ext", "vec128", ...).
+struct GdbRegDesc {
+    const char* name;
+    uint32_t bits;
+    const char* type;
+    const char* feature;
+};
+
+class GdbEmu {
+public:
+    virtual ~GdbEmu() = default;
+
+    virtual GdbEmuArch arch() const = 0;
+    // <architecture> string for the target XML (e.g. "riscv:rv32",
+    // "aarch64", "i386:x86-64").
+    virtual const char* gdbArchName() const = 0;
+    // Ordered register table — index i is the RSP regnum used by
+    // g/G/p/P and 'F' reg writes.
+    virtual const std::vector<GdbRegDesc>& regDesc() const = 0;
+    // Byte-granular little-endian access; nbytes == desc.bits/8.
+    // regRead fails only on adapter-internal errors (regs always read).
+    virtual bool regRead(int idx, uint8_t* out, size_t nbytes) const = 0;
+    // Writes the low `nbytes` of the register's little-endian value;
+    // bytes beyond nbytes (up to the register width) are zeroed.
+    // Returns false for an out-of-range idx; writes to unmodeled regs
+    // are accepted and discarded (return true).
+    virtual bool regWrite(int idx, const uint8_t* in, size_t nbytes) = 0;
+    // Convenience for <=8-byte regs: little-endian value access (the
+    // low 8 bytes for wider regs).
+    uint64_t regValue(int idx) const {
+        const size_t n = regDesc()[idx].bits / 8;
+        const size_t w = n < 8 ? n : 8;
+        uint8_t b[8] = {};
+        regRead(idx, b, w);
+        uint64_t v = 0;
+        for (size_t i = 0; i < w; ++i) v |= uint64_t{b[i]} << (8 * i);
+        return v;
+    }
+    void setRegValue(int idx, uint64_t v) {
+        const size_t n = regDesc()[idx].bits / 8;
+        const size_t w = n < 8 ? n : 8;
+        uint8_t b[8];
+        for (size_t i = 0; i < w; ++i) b[i] = static_cast<uint8_t>(v >> (8 * i));
+        regWrite(idx, b, w);
+    }
+
+    virtual Addr pc() const = 0;
+    virtual void setPc(Addr pc) = 0;
+    virtual uint64_t steps() const = 0;
+
+    // reset(entry, args): arch-appropriate priming (RV32: a0..a7, ra =
+    // halt sentinel, sp = stack top; AArch64: x0..x7, x30 = halt, sp;
+    // x86-64: SysV arg regs, [rsp] = halt sentinel).
+    virtual void reset(Addr entry, const std::vector<uint64_t>& args) = 0;
+
+    // Memory: byte-granular little-endian, sizes 1..8 (cross-region OK
+    // when every byte is mapped). writeMem may refuse unwritable regions
+    // (RV32 Emulator does; the image emus treat all mapped bytes as
+    // writable).
+    virtual bool readMem(Addr addr, uint32_t size, uint64_t& out) const = 0;
+    virtual bool writeMem(Addr addr, uint32_t size, uint64_t val) = 0;
+
+    // Mapped-region extents for qXfer:memory-map:read (creation order).
+    virtual size_t regionCount() const = 0;
+    virtual Addr regionBase(size_t i) const = 0;
+    virtual uint64_t regionSize(size_t i) const = 0;
+    // Whether debugger-side writeMem may target the region (drives the
+    // memory-map annex's ram/rom classification together with ELF SHF
+    // flags when available).
+    virtual bool regionWritable(size_t i) const = 0;
+
+    // One instruction. Return codes match stepInsn convention:
+    // 0 continue, 1 halt, -1 fault, -2 budget, -3 syscall/exception,
+    // -4 unsupported (arm64/x64 only).
+    virtual int step() = 0;
+    // stepOver() defaults to step(); only the RV32 adapter overrides it
+    // (dc::Emulator::stepOver). RSP `s` never calls this unless the
+    // host enabled setStepOverMode().
+    virtual int stepOver() { return step(); }
+
+    // RSP signal number for the stop produced by the last step() fault
+    // (used only when the server classified the stop as Fault). Each
+    // adapter documents its heuristic.
+    virtual uint8_t faultSignal() const = 0;
+
+    // ---- RV32 out-of-band state (qRcmd monitor commands) ----
+    // The f-register file and the Zicsr CSR file are RV32 Emulator
+    // state that does not fit the flat regDesc() table; only the RV32
+    // adapter implements these — the image emus decline and cmdQCmd
+    // reports the monitor commands unsupported.
+    virtual bool fregRead(uint32_t n, uint64_t& out) const {
+        (void)n; (void)out; return false;
+    }
+    virtual bool fregWrite(uint32_t n, uint64_t v) {
+        (void)n; (void)v; return false;
+    }
+    virtual bool csrRead(uint32_t addr, uint32_t& out) const {
+        (void)addr; (void)out; return false;
+    }
+    virtual bool csrWrite(uint32_t addr, uint32_t v) {
+        (void)addr; (void)v; return false;
+    }
+
+    // ---- watchpoints (Z2/Z3/Z4) ----
+    // Only the RV32 engine has memory-access hooks; the image emus
+    // return false and the server answers E01 for Z2-Z4.
+    virtual bool watchpointsSupported() const { return false; }
+    virtual bool addWatchpoint(Addr addr, uint32_t size, WatchKind kind) {
+        (void)addr; (void)size; (void)kind; return false;
+    }
+    virtual void clearWatchpoints() {}
+    virtual const std::deque<WatchHit>& watchHits() const {
+        static const std::deque<WatchHit> empty;
+        return empty;
+    }
+    virtual void clearWatchHits() {}
+
+    // ---- reverse execution (bs/bc) ----
+    // Only the RV32 adapter implements the Emulator trace ring; the
+    // image emus report unsupported and the server declines to
+    // advertise ReverseStep+/ReverseContinue+.
+    virtual bool reverseSupported() const { return false; }
+    virtual void startTrace(TraceMode mode, uint64_t capacity) {
+        (void)mode; (void)capacity;
+    }
+    virtual bool tracing() const { return false; }
+    virtual TraceMode traceMode() const { return TraceMode::PcOnly; }
+    virtual uint64_t traceCapacity() const { return 0; }
+    virtual const std::deque<TraceRecord>& trace() const {
+        static const std::deque<TraceRecord> empty;
+        return empty;
+    }
+    virtual bool rewind(uint64_t nSteps) {
+        (void)nSteps; return false;
+    }
+};
+
+// RV32 adapter over dc::Emulator — declared here, defined in gdbrsp.cpp
+// (it needs Emulator internals that live in the dc library).
+class Rv32GdbEmu final : public GdbEmu {
+public:
+    explicit Rv32GdbEmu(Emulator& emu) : emu_(emu) {}
+    GdbEmuArch arch() const override { return GdbEmuArch::RV32; }
+    const char* gdbArchName() const override { return "riscv:rv32"; }
+    const std::vector<GdbRegDesc>& regDesc() const override;
+    bool regRead(int idx, uint8_t* out, size_t nbytes) const override;
+    bool regWrite(int idx, const uint8_t* in, size_t nbytes) override;
+    Addr pc() const override { return emu_.pc(); }
+    void setPc(Addr pc) override { emu_.setPc(pc); }
+    uint64_t steps() const override { return emu_.steps(); }
+    void reset(Addr entry, const std::vector<uint64_t>& args) override;
+    bool readMem(Addr addr, uint32_t size, uint64_t& out) const override {
+        return emu_.readMem(addr, size, out);
+    }
+    bool writeMem(Addr addr, uint32_t size, uint64_t val) override {
+        return emu_.writeMem(addr, size, val);
+    }
+    size_t regionCount() const override { return emu_.regionCount(); }
+    Addr regionBase(size_t i) const override { return emu_.regionBase(i); }
+    uint64_t regionSize(size_t i) const override {
+        return emu_.regionSize(i);
+    }
+    bool regionWritable(size_t i) const override {
+        return emu_.regionWritable(i);
+    }
+    int step() override { return emu_.step(); }
+    int stepOver() override { return emu_.stepOver(); }
+    uint8_t faultSignal() const override;
+    bool fregRead(uint32_t n, uint64_t& out) const override {
+        out = emu_.freg(n);
+        return true;
+    }
+    bool fregWrite(uint32_t n, uint64_t v) override {
+        emu_.setFreg(n, v);
+        return true;
+    }
+    bool csrRead(uint32_t addr, uint32_t& out) const override {
+        out = emu_.csr(addr);
+        return true;
+    }
+    bool csrWrite(uint32_t addr, uint32_t v) override {
+        emu_.setCsr(addr, v);
+        return true;
+    }
+    bool watchpointsSupported() const override { return true; }
+    bool addWatchpoint(Addr addr, uint32_t size, WatchKind kind) override {
+        return emu_.addWatchpoint(addr, size, kind);
+    }
+    void clearWatchpoints() override { emu_.clearWatchpoints(); }
+    const std::deque<WatchHit>& watchHits() const override {
+        return emu_.watchHits();
+    }
+    void clearWatchHits() override { emu_.clearWatchHits(); }
+    bool reverseSupported() const override { return true; }
+    void startTrace(TraceMode mode, uint64_t capacity) override {
+        emu_.startTrace(mode, capacity);
+    }
+    bool tracing() const override { return emu_.tracing(); }
+    TraceMode traceMode() const override { return emu_.traceMode(); }
+    uint64_t traceCapacity() const override { return emu_.traceCapacity(); }
+    const std::deque<TraceRecord>& trace() const override {
+        return emu_.trace();
+    }
+    bool rewind(uint64_t n) override { return emu_.rewind(n); }
+private:
+    Emulator& emu_;
+};
+
+// 64-bit adapters — declared here, defined in src/gdbemu_adapters.cpp
+// (lib dc_gdbemu) because they wrap dc::Arm64Emu/dc::X64Emu, which live
+// in dc_arm_emu/dc_x64_emu — libraries dc itself cannot link (they
+// reach back into dc through dc_arch/dc_x86, a static-lib cycle).
+class Arm64Emu;
+class X64Emu;
+
+// AArch64 adapter over dc::Arm64Emu. Wire layout: the 34-register
+// org.gnu.gdb.aarch64 set — x0..x30, sp, pc (64-bit) then pstate
+// (32-bit; only the NZCV bits are modeled, packed into pstate bits
+// 31..28). Vector registers, FPSR/FPCR, and the SVE file are not
+// exposed. Watchpoints and reverse debugging are unsupported.
+class Arm64GdbEmu final : public GdbEmu {
+public:
+    explicit Arm64GdbEmu(Arm64Emu& emu) : emu_(emu) {}
+    GdbEmuArch arch() const override { return GdbEmuArch::AARCH64; }
+    const char* gdbArchName() const override { return "aarch64"; }
+    const std::vector<GdbRegDesc>& regDesc() const override;
+    bool regRead(int idx, uint8_t* out, size_t nbytes) const override;
+    bool regWrite(int idx, const uint8_t* in, size_t nbytes) override;
+    Addr pc() const override;
+    void setPc(Addr pc) override;
+    uint64_t steps() const override;
+    void reset(Addr entry, const std::vector<uint64_t>& args) override;
+    bool readMem(Addr addr, uint32_t size, uint64_t& out) const override;
+    bool writeMem(Addr addr, uint32_t size, uint64_t val) override;
+    size_t regionCount() const override;
+    Addr regionBase(size_t i) const override;
+    uint64_t regionSize(size_t i) const override;
+    bool regionWritable(size_t i) const override;
+    int step() override;
+    uint8_t faultSignal() const override;
+private:
+    Arm64Emu& emu_;
+    int lastRc_ = 0;  // rc of the most recent step() (fault classify)
+};
+
+// x86-64 adapter over dc::X64Emu. Wire layout: the standard gdb
+// amd64 set — org.gnu.gdb.i386.core (16 GPRs in gdb order rax rbx rcx
+// rdx rsi rdi rbp rsp r8..r15, rip, eflags, cs ss ds es fs gs),
+// org.gnu.gdb.i386.i387 (st0..st7 as 80-bit slots + the 7 fctrl-block
+// ints — all read 0, writes discarded; the engine does not model x87
+// state), and org.gnu.gdb.i386.sse (xmm0..xmm15 128-bit + mxcsr).
+// EFLAGS is composed from the six modeled flag bits (CF/ZF/SF/OF/PF/
+// DF); writes update those bits and leave the rest 0. mxcsr reads 0.
+// Watchpoints and reverse debugging are unsupported.
+class X64GdbEmu final : public GdbEmu {
+public:
+    explicit X64GdbEmu(X64Emu& emu) : emu_(emu) {}
+    GdbEmuArch arch() const override { return GdbEmuArch::X64; }
+    const char* gdbArchName() const override { return "i386:x86-64"; }
+    const std::vector<GdbRegDesc>& regDesc() const override;
+    bool regRead(int idx, uint8_t* out, size_t nbytes) const override;
+    bool regWrite(int idx, const uint8_t* in, size_t nbytes) override;
+    Addr pc() const override;
+    void setPc(Addr pc) override;
+    uint64_t steps() const override;
+    void reset(Addr entry, const std::vector<uint64_t>& args) override;
+    bool readMem(Addr addr, uint32_t size, uint64_t& out) const override;
+    bool writeMem(Addr addr, uint32_t size, uint64_t val) override;
+    size_t regionCount() const override;
+    Addr regionBase(size_t i) const override;
+    uint64_t regionSize(size_t i) const override;
+    bool regionWritable(size_t i) const override;
+    int step() override;
+    uint8_t faultSignal() const override;
+private:
+    X64Emu& emu_;
+    int lastRc_ = 0;
+};
+
+// ---------------------------------------------------------------------------
 // Server
 // ---------------------------------------------------------------------------
 
@@ -224,25 +544,32 @@ enum class GdbStopReason : uint8_t {
 
 class GdbRspServer {
 public:
-    // `io` carries the RSP byte stream; `emu` is the machine to debug.
-    // The server does NOT reset the emulator — call reset() (or pass
-    // entry/args to serve()) before the target is expected to run.
+    // `io` carries the RSP byte stream; `emu` is the machine to debug —
+    // any GdbEmu adapter (Rv32GdbEmu for the RV32 Emulator,
+    // Arm64GdbEmu/X64GdbEmu for the image engines). The server does NOT
+    // reset the machine — call reset() (or pass entry/args to serve())
+    // before the target is expected to run.
+    explicit GdbRspServer(GdbTransport& io, GdbEmu& emu);
+    // Convenience overload keeping the historical Emulator& signature:
+    // wraps the RV32 emulator in an owned Rv32GdbEmu (lifetime tied to
+    // the server).
     GdbRspServer(GdbTransport& io, Emulator& emu);
 
-    // Resets the emulator to `entry` (args -> a0..a7, ra = kEmuHalt,
-    // sp = stack top) and clears debugger-side state (breakpoints are
-    // kept — they survive resets like gdb breakpoints do; watchpoint
-    // hit history is cleared by Emulator::reset). After this the target
-    // is stopped at Entry and `?` reports T05.
-    void reset(Addr entry, const std::vector<uint32_t>& args = {});
+    // Resets the machine to `entry` (args -> the arch's argument
+    // registers, link register = halt sentinel, sp = stack top) and
+    // clears debugger-side state (breakpoints are kept — they survive
+    // resets like gdb breakpoints do; watchpoint hit history is cleared
+    // by the engine's reset). After this the target is stopped at Entry
+    // and `?` reports T05.
+    void reset(Addr entry, const std::vector<uint64_t>& args = {});
 
     // Blocking serve loop: reads packets until detach (D), kill (k),
-    // transport EOF, or a fatal framing error. Resets the emulator
+    // transport EOF, or a fatal framing error. Resets the machine
     // first (equivalent to reset() then serve()). `execFile`, when
     // non-empty, is served to GDB over qXfer:exec-file:read (same as
     // calling setExecFile() before serve()). Returns 0 on clean
     // shutdown, 1 on transport failure.
-    int serve(Addr entry, const std::vector<uint32_t>& args = {},
+    int serve(Addr entry, const std::vector<uint64_t>& args = {},
               const std::string& execFile = {});
 
     // ELF path reported via qXfer:exec-file:read (e.g. opt.path in the
@@ -356,12 +683,27 @@ private:
     // A missing/unloadable exec-file leaves elfInfo_.loaded == false
     // and all lookups degrade to zeros/"ram".
     void ensureElfInfo() const;
-    // qXfer:auxv:read chunk: serves auxvPairs_ as RAW binary
-    // little-endian u32 (type,value) pairs — the annex is NOT XML.
+    // qXfer:auxv:read chunk: serves auxvBytes_ verbatim — raw
+    // little-endian auxv pairs (8-byte pairs on RV32, 16-byte pairs on
+    // the 64-bit targets).
     // Bytes that are framing-significant on the wire ($ # } *) are
     // '}'-escaped. Empty reply payload 'l' when no argv layout (and
     // hence no auxv) has been applied yet.
     std::string cmdAuxvRead(uint64_t off, uint64_t len);
+    // Index of `name` in emu_.regDesc() (linear scan), or -1.
+    int regIndexByName(const char* name) const;
+    // Decodes a P/F register-value hex field and applies regWrite:
+    // an exact width*2-char field is raw register bytes in target
+    // (little-endian) order — what GDB sends; any other length is
+    // parsed as an integer value (lenient host shorthand, e.g.
+    // "P1=2a"). Returns false on malformed input or adapter refusal.
+    bool regWriteHex(int reg, const std::string& valHex);
+    // qXfer:features:read target description generated from
+    // emu_.regDesc() (regs grouped into <feature> elements by the
+    // GdbRegDesc::feature field).
+    std::string buildTargetXml() const;
+    // Sum of regDesc() register widths in bytes (g/G blob size).
+    size_t regsBlobBytes() const;
     std::string cmdReverseStep();      // bs
     std::string cmdReverseContinue();  // bc
     std::string runTarget(bool singleStep);
@@ -384,7 +726,10 @@ private:
     WatchKind watchKindForHit(const WatchHit& hit) const;
 
     GdbTransport& io_;
-    Emulator& emu_;
+    // Owned adapter for the Emulator& convenience ctor; null otherwise.
+    // Declared BEFORE emu_ so it is constructed first.
+    std::unique_ptr<GdbEmu> ownedEmu_;
+    GdbEmu& emu_;
 
     // Framing state.
     std::string lastTx_;       // last packet payload sent (for NAK resend)
@@ -404,14 +749,15 @@ private:
     // Last reset() parameters — reused by vRun (empty filename) to
     // restart the same program.
     Addr lastEntry_ = 0;
-    std::vector<uint32_t> lastArgs_;
+    std::vector<uint64_t> lastArgs_;
     // qXfer:exec-file:read payload + argv[] from A packets/vRun args.
     std::string execFile_;
     std::vector<std::string> hostArgs_;
-    // Flat ELF32 auxv pairs (a_type,a_val u32s, AT_NULL-terminated)
-    // last written to the emulated stack by applyArgv — the payload
-    // served by qXfer:auxv:read. Empty until the first argv layout.
-    std::vector<uint32_t> auxvPairs_;
+    // Raw auxv annex bytes (little-endian; ELF32 = 8-byte pairs,
+    // ELF64 = 16-byte pairs) last written to the emulated stack by
+    // applyArgv — the payload served by qXfer:auxv:read. Empty until
+    // the first argv layout.
+    std::vector<uint8_t> auxvBytes_;
     // ELF-derived annex data, extracted from execFile_ by
     // ensureElfInfo() (see above). Cached per execFile_ path.
     struct ElfAnnexInfo {

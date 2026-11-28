@@ -55,8 +55,8 @@ std::string hexEncode(const std::string& bytes) {
     return out;
 }
 // Writes `data` little-endian-agnostic (byte order preserved) to the
-// emulator in <=8-byte chunks. Returns false on the first failed write.
-bool putMemBytes(Emulator& emu, Addr addr, const void* data, size_t len) {
+// machine in <=8-byte chunks. Returns false on the first failed write.
+bool putMemBytes(GdbEmu& emu, Addr addr, const void* data, size_t len) {
     const uint8_t* p = static_cast<const uint8_t*>(data);
     size_t off = 0;
     while (off < len) {
@@ -130,52 +130,14 @@ auto elfHeaderField(const ElfFile& elf, uint64_t foff, ReadFn read)
 }
 
 // ---- target description -----------------------------------------------------
-
-// Minimal RV32 target description served over qXfer:features:read.
-// The org.gnu.gdb.riscv.cpu feature is the required one (GDB manual,
-// "RISC-V Features"): registers x0..x31 + pc in the g/G/p/P wire order
+//
+// The qXfer:features:read XML is generated per-request from the active
+// adapter's regDesc() table (see GdbRspServer::buildTargetXml), so each
+// arch serves its own GDB-conventional register layout. The RV32 table
+// below reproduces the historical hand-written description exactly:
+// org.gnu.gdb.riscv.cpu with x0..x31 + pc in g/G/p/P wire order
 // (ABI names; position n < 32 is xN, pc is regnum 32). No FPU/CSR/
 // vector features — the emulator does not expose them.
-const char kTargetXml[] =
-    "<?xml version=\"1.0\"?>"
-    "<!DOCTYPE target SYSTEM \"gdb-target.dtd\">"
-    "<target version=\"1.0\">"
-    "<architecture>riscv:rv32</architecture>"
-    "<feature name=\"org.gnu.gdb.riscv.cpu\">"
-    "<reg name=\"zero\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"ra\" bitsize=\"32\" type=\"code_ptr\"/>"
-    "<reg name=\"sp\" bitsize=\"32\" type=\"data_ptr\"/>"
-    "<reg name=\"gp\" bitsize=\"32\" type=\"data_ptr\"/>"
-    "<reg name=\"tp\" bitsize=\"32\" type=\"data_ptr\"/>"
-    "<reg name=\"t0\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"t1\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"t2\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"fp\" bitsize=\"32\" type=\"data_ptr\"/>"
-    "<reg name=\"s1\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"a0\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"a1\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"a2\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"a3\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"a4\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"a5\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"a6\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"a7\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"s2\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"s3\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"s4\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"s5\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"s6\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"s7\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"s8\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"s9\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"s10\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"s11\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"t3\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"t4\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"t5\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"t6\" bitsize=\"32\" type=\"int\"/>"
-    "<reg name=\"pc\" bitsize=\"32\" type=\"code_ptr\"/>"
-    "</feature></target>";
 
 // Single-threaded thread list for qXfer:threads:read.
 const char kThreadsXml[] =
@@ -241,13 +203,174 @@ GdbPipe GdbPipe::create() {
 }
 
 // ---------------------------------------------------------------------------
+// Rv32GdbEmu — GdbEmu adapter over dc::Emulator
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// RV32ILP32 register table: 33 little-endian 32-bit words — x0..x31
+// (ABI names) then pc. Reproduces the historical g/G/p/P contract and
+// the org.gnu.gdb.riscv.cpu target description exactly.
+const std::vector<GdbRegDesc>& rv32RegDesc() {
+    static const std::vector<GdbRegDesc> kRegs = {
+        {"zero", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"ra", 32, "code_ptr", "org.gnu.gdb.riscv.cpu"},
+        {"sp", 32, "data_ptr", "org.gnu.gdb.riscv.cpu"},
+        {"gp", 32, "data_ptr", "org.gnu.gdb.riscv.cpu"},
+        {"tp", 32, "data_ptr", "org.gnu.gdb.riscv.cpu"},
+        {"t0", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"t1", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"t2", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"fp", 32, "data_ptr", "org.gnu.gdb.riscv.cpu"},
+        {"s1", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"a0", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"a1", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"a2", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"a3", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"a4", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"a5", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"a6", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"a7", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"s2", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"s3", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"s4", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"s5", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"s6", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"s7", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"s8", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"s9", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"s10", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"s11", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"t3", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"t4", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"t5", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"t6", 32, "int", "org.gnu.gdb.riscv.cpu"},
+        {"pc", 32, "code_ptr", "org.gnu.gdb.riscv.cpu"},
+    };
+    return kRegs;
+}
+
+}  // namespace
+
+// Defined with the command helpers below; used by cmdFaultReply and
+// cmdSetArgs before its definition point.
+static bool hexDecode(const std::string& hex, std::string& out);
+
+const std::vector<GdbRegDesc>& Rv32GdbEmu::regDesc() const {
+    return rv32RegDesc();
+}
+
+bool Rv32GdbEmu::regRead(int idx, uint8_t* out, size_t nbytes) const {
+    if (idx < 0 || idx >= 33 || nbytes > 4) return false;
+    uint32_t v = 0;
+    if (idx < 32) {
+        v = emu_.reg(static_cast<uint32_t>(idx));
+    } else {
+        v = static_cast<uint32_t>(emu_.pc());
+    }
+    for (size_t i = 0; i < nbytes; ++i)
+        out[i] = static_cast<uint8_t>(v >> (8 * i));
+    return true;
+}
+
+bool Rv32GdbEmu::regWrite(int idx, const uint8_t* in, size_t nbytes) {
+    if (idx < 0 || idx >= 33 || nbytes > 8) return false;
+    uint64_t v = 0;
+    for (size_t i = 0; i < nbytes; ++i)
+        v |= static_cast<uint64_t>(in[i]) << (8 * i);
+    if (idx == 32) {
+        emu_.setPc(v);
+    } else {
+        // idx == 0 (x0): setReg masks it back to 0 — write is a no-op.
+        emu_.setReg(static_cast<uint32_t>(idx), static_cast<uint32_t>(v));
+    }
+    return true;
+}
+
+void Rv32GdbEmu::reset(Addr entry, const std::vector<uint64_t>& args) {
+    std::vector<uint32_t> a32;
+    a32.reserve(args.size());
+    for (uint64_t a : args) a32.push_back(static_cast<uint32_t>(a));
+    emu_.reset(entry, a32);
+}
+
+// Classifies the Emulator::step() fault (rc -1) that produced the
+// current Fault stop into an RSP signal number (hex field of the T
+// stop reply): SIGSEGV 0xb for bad memory accesses/fetches, SIGILL
+// 0x4 for illegal or reserved encodings. The emulator exposes no
+// fault kind/address, so this is a heuristic built from two facts
+// step() leaves behind: on a fault pc still points at the faulting
+// instruction, and InsnInfo::len is 0 only when the fault happened
+// before the instruction decoded (misaligned pc, fetch failure, or a
+// reserved compressed halfword). For decoded instructions the raw
+// encoding is re-fetched and its major opcode checked: opcodes that
+// cannot touch memory (ALU/branch/jump/system/OP-FP) faulting means
+// a bad encoding -> SIGILL; load/store/AMO/FP-memory opcodes get
+// SIGSEGV (an illegal field combo inside them is misclassified —
+// documented limitation; the emulator does not say which check
+// failed). Div-by-zero never faults (RV32 semantics yield sentinel
+// results), so SIGFPE cannot occur.
+uint8_t Rv32GdbEmu::faultSignal() const {
+    constexpr uint8_t kSigIll = 0x4;
+    constexpr uint8_t kSigSegv = 0xb;
+    const Addr pc = emu_.pc();
+    const uint32_t ilen = emu_.lastInsn().len;
+    if (ilen == 0) {
+        // Fetch/decode-stage fault.
+        if (pc & 1) return kSigSegv;  // misaligned fetch: access fault
+        uint64_t hw = 0;
+        if (!emu_.readMem(pc, 2, hw)) return kSigSegv;  // fetch fault
+        if ((hw & 3) != 3) {
+            // Compressed halfword: a reserved encoding is SIGILL; a
+            // successful expand cannot have faulted at this stage.
+            uint32_t w = 0;
+            return expandCompressed(static_cast<uint16_t>(hw), w)
+                       ? kSigSegv
+                       : kSigIll;
+        }
+        uint64_t w64 = 0;
+        if (!emu_.readMem(pc, 4, w64)) return kSigSegv;  // 4B fetch fault
+        return kSigIll;  // unreachable; conservative
+    }
+    // Decoded instruction faulted: recover the encoding to classify.
+    uint32_t w = 0;
+    if (ilen == 2) {
+        uint64_t hw = 0;
+        if (!emu_.readMem(pc, 2, hw) ||
+            !expandCompressed(static_cast<uint16_t>(hw), w))
+            return kSigSegv;
+    } else {
+        uint64_t w64 = 0;
+        if (!emu_.readMem(pc, 4, w64)) return kSigSegv;
+        w = static_cast<uint32_t>(w64);
+    }
+    switch (w & 0x7f) {
+        // Loads/stores/AMO/FP loads+stores: a fault here is a bad data
+        // access in the overwhelmingly common case.
+        case 0x03: case 0x23: case 0x2f: case 0x07: case 0x27:
+        case 0x43: case 0x47: case 0x4b: case 0x4f:
+            return kSigSegv;
+        // Everything else that can appear in decoded form — ALU,
+        // branches, jumps, SYSTEM, OP-FP, and unknown opcodes —
+        // cannot fault on memory, so -1 means an illegal encoding.
+        default:
+            return kSigIll;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // GdbRspServer
 // ---------------------------------------------------------------------------
 
-GdbRspServer::GdbRspServer(GdbTransport& io, Emulator& emu)
+GdbRspServer::GdbRspServer(GdbTransport& io, GdbEmu& emu)
     : io_(io), emu_(emu) {}
 
-void GdbRspServer::reset(Addr entry, const std::vector<uint32_t>& args) {
+GdbRspServer::GdbRspServer(GdbTransport& io, Emulator& emu)
+    : io_(io),
+      ownedEmu_(std::make_unique<Rv32GdbEmu>(emu)),
+      emu_(*ownedEmu_) {}
+
+void GdbRspServer::reset(Addr entry, const std::vector<uint64_t>& args) {
     emu_.reset(entry, args);
     lastEntry_ = entry;
     lastArgs_ = args;
@@ -257,7 +380,7 @@ void GdbRspServer::reset(Addr entry, const std::vector<uint32_t>& args) {
     haveWatchHit_ = false;
     killed_ = false;
     detached_ = false;
-    auxvPairs_.clear();  // stack (and its auxv) is gone after reset
+    auxvBytes_.clear();  // stack (and its auxv) is gone after reset
     // Breakpoints and watchpoint specs intentionally survive reset —
     // they are host configuration, not machine state.
     if (reverseOn_) ensureTrace();  // reset() dropped the trace
@@ -283,7 +406,11 @@ WatchKind GdbRspServer::watchKindForHit(const WatchHit& hit) const {
 }
 
 void GdbRspServer::syncWatchpoints() {
-    // Emulator has no per-watchpoint removal, so any change rebuilds
+    // Only the RV32 adapter has engine-level watchpoints; on the
+    // 64-bit targets Z2/Z3/Z4 already fail at the dispatch layer, so
+    // this is never reached with watchSpecs_ non-empty there.
+    if (!emu_.watchpointsSupported()) return;
+    // Engine has no per-watchpoint removal, so any change rebuilds
     // the whole set. Watch hits already recorded stay in the FIFO —
     // runTarget() clears it before each run anyway.
     emu_.clearWatchpoints();
@@ -421,7 +548,7 @@ bool GdbRspServer::readPacket(std::string& payload) {
     }
 }
 
-int GdbRspServer::serve(Addr entry, const std::vector<uint32_t>& args,
+int GdbRspServer::serve(Addr entry, const std::vector<uint64_t>& args,
                         const std::string& execFile) {
     if (!execFile.empty()) execFile_ = execFile;
     reset(entry, args);
@@ -438,83 +565,23 @@ int GdbRspServer::serve(Addr entry, const std::vector<uint32_t>& args,
 // Stop replies
 // ---------------------------------------------------------------------------
 
-// Classifies the Emulator::step() fault (rc -1) that produced the
-// current Fault stop into an RSP signal number (hex field of the T
-// stop reply): SIGSEGV 0xb for bad memory accesses/fetches, SIGILL
-// 0x4 for illegal or reserved encodings. The emulator exposes no
-// fault kind/address, so this is a heuristic built from two facts
-// step() leaves behind: on a fault pc still points at the faulting
-// instruction, and InsnInfo::len is 0 only when the fault happened
-// before the instruction decoded (misaligned pc, fetch failure, or a
-// reserved compressed halfword). For decoded instructions the raw
-// encoding is re-fetched and its major opcode checked: opcodes that
-// cannot touch memory (ALU/branch/jump/system/OP-FP) faulting means
-// a bad encoding -> SIGILL; load/store/AMO/FP-memory opcodes get
-// SIGSEGV (an illegal field combo inside them is misclassified —
-// documented limitation; the emulator does not say which check
-// failed). Div-by-zero never faults (RV32 semantics yield sentinel
-// results), so SIGFPE cannot occur.
-uint8_t GdbRspServer::faultSignal() const {
-    constexpr uint8_t kSigIll = 0x4;
-    constexpr uint8_t kSigSegv = 0xb;
-    const Addr pc = emu_.pc();
-    const uint32_t ilen = emu_.lastInsn().len;
-    if (ilen == 0) {
-        // Fetch/decode-stage fault.
-        if (pc & 1) return kSigSegv;  // misaligned fetch: access fault
-        uint64_t hw = 0;
-        if (!emu_.readMem(pc, 2, hw)) return kSigSegv;  // fetch fault
-        if ((hw & 3) != 3) {
-            // Compressed halfword: a reserved encoding is SIGILL; a
-            // successful expand cannot have faulted at this stage.
-            uint32_t w = 0;
-            return expandCompressed(static_cast<uint16_t>(hw), w)
-                       ? kSigSegv
-                       : kSigIll;
-        }
-        uint64_t w64 = 0;
-        if (!emu_.readMem(pc, 4, w64)) return kSigSegv;  // 4B fetch fault
-        return kSigIll;  // unreachable; conservative
-    }
-    // Decoded instruction faulted: recover the encoding to classify.
-    uint32_t w = 0;
-    if (ilen == 2) {
-        uint64_t hw = 0;
-        if (!emu_.readMem(pc, 2, hw) ||
-            !expandCompressed(static_cast<uint16_t>(hw), w))
-            return kSigSegv;
-    } else {
-        uint64_t w64 = 0;
-        if (!emu_.readMem(pc, 4, w64)) return kSigSegv;
-        w = static_cast<uint32_t>(w64);
-    }
-    switch (w & 0x7f) {
-        // Loads/stores/AMO/FP loads+stores: a fault here is a bad data
-        // access in the overwhelmingly common case.
-        case 0x03: case 0x23: case 0x2f: case 0x07: case 0x27:
-        case 0x43: case 0x47: case 0x4b: case 0x4f:
-            return kSigSegv;
-        // Everything else that can appear in decoded form — ALU,
-        // branches, jumps, SYSTEM, OP-FP, and unknown opcodes —
-        // cannot fault on memory, so -1 means an illegal encoding.
-        default:
-            return kSigIll;
-    }
-}
-
 // 'F' packet from the host — F<sig><addr>[;<reg>=<val>...]. The F
 // packet is normally a stub->host fault-reply variant carrying
 // register values; GDB never sends it, but scripted hosts/tests may.
 // Tolerant best-effort handling: the leading hex blob (signal+fault
 // address packed as one hex run) is validated but not interpreted —
-// the emulator exposes no siginfo channel — and each ';'-separated
-// field is applied as a P-style register write "regnum=value"
-// (hex; regnum < 33, 32 = pc). Reply OK on success, E01 on malformed
-// input. We still EMIT T stop replies (universally supported).
+// the engines expose no siginfo channel — and each ';'-separated
+// field is applied as a P-style register write "regnum=value" where
+// regnum indexes the adapter's regDesc() table. The value is a hex
+// integer for regs up to 8 bytes wide; wider regs (x86-64 xmm/st)
+// take exactly width*2 hex chars of little-endian bytes. Reply OK on
+// success, E01 on malformed input. We still EMIT T stop replies
+// (universally supported).
 std::string GdbRspServer::cmdFaultReply(const std::string& arg) {
     if (arg.empty()) return "E01";
     size_t pos = 0;
     while (pos < arg.size() && isHex(arg[pos])) ++pos;  // sig+addr blob
+    const auto& descs = emu_.regDesc();
     while (pos < arg.size()) {
         if (arg[pos] != ';') return "E01";
         const size_t fieldStart = pos + 1;
@@ -523,19 +590,13 @@ std::string GdbRspServer::cmdFaultReply(const std::string& arg) {
         const size_t fieldEnd =
             semi == std::string::npos ? arg.size() : semi;
         if (eq == std::string::npos || eq >= fieldEnd) return "E01";
-        uint64_t reg = 0, val = 0;
+        uint64_t reg = 0;
         size_t end = 0;
         if (!parseHex(arg, fieldStart, end, reg) || end != eq)
             return "E01";
-        if (!parseHex(arg, eq + 1, end, val) || end != fieldEnd)
-            return "E01";
-        if (reg >= 33) return "E01";
-        if (reg == 32) {
-            emu_.setPc(val);
-        } else {
-            emu_.setReg(static_cast<uint32_t>(reg),
-                        static_cast<uint32_t>(val));
-        }
+        if (reg >= descs.size()) return "E01";
+        const std::string valHex = arg.substr(eq + 1, fieldEnd - eq - 1);
+        if (!regWriteHex(static_cast<int>(reg), valHex)) return "E01";
         if (semi == std::string::npos) break;
         pos = semi;
     }
@@ -550,7 +611,9 @@ std::string GdbRspServer::stopReply() const {
             // Signal-classified fault reply: 'T' + lowercase-hex signal
             // + thread field (RSP stop-reply packet; there is no
             // standard field for a fault address, so none is sent).
-            return std::string("T") + hexLower(faultSignal()) +
+            // The signal comes from the adapter's faultSignal() —
+            // arch-specific heuristics documented per adapter.
+            return std::string("T") + hexLower(emu_.faultSignal()) +
                    "thread:1;";
         }
         case GdbStopReason::Watchpoint:
@@ -639,7 +702,9 @@ std::string GdbRspServer::runTarget(bool singleStep) {
         }
         if (rc == 1) {
             lastStop_ = GdbStopReason::Exit;
-        } else if (rc == -1) {
+        } else if (rc == -1 || rc == -4) {
+            // -1 fault / -4 unsupported insn (64-bit engines): both
+            // surface as signal-classified Fault stops.
             lastStop_ = GdbStopReason::Fault;
         } else if (rc == -3) {
             lastStop_ = GdbStopReason::Syscall;
@@ -656,36 +721,51 @@ std::string GdbRspServer::runTarget(bool singleStep) {
 
 std::string GdbRspServer::cmdStop() { return stopReply(); }
 
+// Total byte width of the g/G register blob (sum of regDesc widths).
+size_t GdbRspServer::regsBlobBytes() const {
+    size_t n = 0;
+    for (const auto& d : emu_.regDesc()) n += d.bits / 8;
+    return n;
+}
+
 std::string GdbRspServer::cmdRegsRead() {
-    // 33 little-endian 32-bit words: x0..x31 then pc (264 hex chars).
+    // 'g': every register in regDesc() order, each little-endian at
+    // its own width (RV32: 33x4=132B; AArch64: 33x8+4=268B;
+    // x86-64: 532B incl. 80-bit x87 and 128-bit xmm slots).
+    const auto& descs = emu_.regDesc();
+    static const char* k = "0123456789abcdef";
     std::string out;
-    out.reserve(264);
-    for (uint32_t i = 0; i < 32; ++i) {
-        char buf[9];
-        std::snprintf(buf, sizeof(buf), "%08x", emu_.reg(i));
-        out += buf;
+    out.reserve(regsBlobBytes() * 2);
+    for (size_t i = 0; i < descs.size(); ++i) {
+        const size_t w = descs[i].bits / 8;
+        std::vector<uint8_t> b(w);
+        if (!emu_.regRead(static_cast<int>(i), b.data(), w)) return "E01";
+        for (size_t j = 0; j < w; ++j) {
+            out += k[b[j] >> 4];
+            out += k[b[j] & 15];
+        }
     }
-    char buf[9];
-    std::snprintf(buf, sizeof(buf), "%08x", static_cast<uint32_t>(emu_.pc()));
-    out += buf;
     return out;
 }
 
 std::string GdbRspServer::cmdRegsWrite(const std::string& hex) {
-    // Same layout as `g`: x0..x31 then pc. The trailing pc word is
-    // honored via Emulator::setPc.
-    if (hex.size() < 264) return "E01";
-    for (uint32_t i = 0; i < 32; ++i) {
-        uint64_t v = 0;
-        size_t end = 0;
-        if (!parseHex(hex, i * 8, end, v, 8) || end != i * 8 + 8)
-            return "E01";
-        emu_.setReg(i, static_cast<uint32_t>(v));
+    // 'G': same layout as `g`. Each reg's hex field is its width*2
+    // little-endian bytes; writes go through regWrite (pc/rip
+    // included — they are ordinary table entries).
+    const auto& descs = emu_.regDesc();
+    if (hex.size() != regsBlobBytes() * 2) return "E01";
+    size_t pos = 0;  // hex-char offset
+    for (size_t i = 0; i < descs.size(); ++i) {
+        const size_t w = descs[i].bits / 8;
+        std::vector<uint8_t> b(w);
+        for (size_t j = 0; j < w; ++j) {
+            const int hi = hexVal(hex[pos++]);
+            const int lo = hexVal(hex[pos++]);
+            if (hi < 0 || lo < 0) return "E01";
+            b[j] = static_cast<uint8_t>((hi << 4) | lo);
+        }
+        if (!emu_.regWrite(static_cast<int>(i), b.data(), w)) return "E01";
     }
-    uint64_t pc = 0;
-    size_t end = 0;
-    if (!parseHex(hex, 256, end, pc, 8) || end != 264) return "E01";
-    emu_.setPc(pc);
     return "OK";
 }
 
@@ -693,17 +773,43 @@ std::string GdbRspServer::cmdRegRead(const std::string& arg) {
     uint64_t n = 0;
     size_t end = 0;
     if (!parseHex(arg, 0, end, n) || end != arg.size()) return "E01";
-    uint32_t v;
-    if (n < 32) {
-        v = emu_.reg(static_cast<uint32_t>(n));
-    } else if (n == 32) {
-        v = static_cast<uint32_t>(emu_.pc());
-    } else {
-        return "E01";
+    const auto& descs = emu_.regDesc();
+    if (n >= descs.size()) return "E01";
+    const size_t w = descs[n].bits / 8;
+    std::vector<uint8_t> b(w);
+    if (!emu_.regRead(static_cast<int>(n), b.data(), w)) return "E01";
+    static const char* k = "0123456789abcdef";
+    std::string out;
+    out.reserve(w * 2);
+    for (size_t j = 0; j < w; ++j) {
+        out += k[b[j] >> 4];
+        out += k[b[j] & 15];
     }
-    char buf[9];
-    std::snprintf(buf, sizeof(buf), "%08x", v);
-    return buf;
+    return out;
+}
+
+bool GdbRspServer::regWriteHex(int reg, const std::string& valHex) {
+    const size_t width = emu_.regDesc()[reg].bits / 8;
+    if (valHex.size() == width * 2) {
+        // Exact-width field: raw register bytes in target order
+        // (little-endian) — the encoding GDB uses for p/P/g/G.
+        std::string bytes;
+        if (!hexDecode(valHex, bytes)) return false;
+        return emu_.regWrite(reg,
+                             reinterpret_cast<const uint8_t*>(bytes.data()),
+                             bytes.size());
+    }
+    // Lenient shorthand: any other length is parsed as an integer
+    // register value and stored little-endian ("P1=2a" == 0x2a).
+    uint64_t v = 0;
+    size_t vend = 0;
+    if (!parseHex(valHex, 0, vend, v) || vend != valHex.size())
+        return false;
+    if (width > 8) return false;  // integer shorthand can't fill >64b
+    uint8_t b[8];
+    for (size_t i = 0; i < width; ++i)
+        b[i] = static_cast<uint8_t>(v >> (8 * i));
+    return emu_.regWrite(reg, b, width);
 }
 
 std::string GdbRspServer::cmdRegWrite(const std::string& arg) {
@@ -713,16 +819,11 @@ std::string GdbRspServer::cmdRegWrite(const std::string& arg) {
     uint64_t n = 0;
     size_t end = 0;
     if (!parseHex(arg, 0, end, n) || end != eq) return "E01";
-    if (n >= 33) return "E01";
-    uint64_t v = 0;
-    if (!parseHex(arg, eq + 1, end, v) || end != arg.size()) return "E01";
-    if (n == 32) {  // pc
-        emu_.setPc(v);
-    } else {
-        // n == 0 (x0): setReg masks it back to 0 — write is a no-op.
-        emu_.setReg(static_cast<uint32_t>(n), static_cast<uint32_t>(v));
-    }
-    return "OK";
+    const auto& descs = emu_.regDesc();
+    if (n >= descs.size()) return "E01";
+    return regWriteHex(static_cast<int>(n), arg.substr(eq + 1))
+               ? "OK"
+               : "E01";
 }
 
 std::string GdbRspServer::cmdMemRead(const std::string& arg) {
@@ -858,12 +959,18 @@ std::string GdbRspServer::cmdSetArgs(const std::string& arg) {
     // previously applied layout does not linger.
     if (arg.empty()) {
         hostArgs_.clear();
-        auxvPairs_.clear();
+        auxvBytes_.clear();
         argvGen_ = resetGen_;  // nothing left to (re)apply
         argvDirty_ = false;
-        if (started_) {
-            emu_.setReg(10, 0);  // a0 = argc
-            emu_.setReg(11, 0);  // a1 = argv
+        if (started_ && emu_.arch() == GdbEmuArch::RV32) {
+            // RV32 convention only: a0/a1 carried argc/argv. The
+            // 64-bit targets keep argc on the stack ([sp]/[rsp]) —
+            // clearing argv storage there would mean rewriting the
+            // laid-out block, which the next applyArgv does anyway.
+            const int a0 = regIndexByName("a0");
+            const int a1 = regIndexByName("a1");
+            if (a0 >= 0) emu_.setRegValue(a0, 0);
+            if (a1 >= 0) emu_.setRegValue(a1, 0);
         }
         return "OK";
     }
@@ -912,40 +1019,66 @@ std::string GdbRspServer::cmdSetArgs(const std::string& arg) {
 // initial-process-image form and points the argument registers at it:
 //
 //   low -> [argc][argv0..argvN-1][NULL][envp=NULL]
-//          [auxv: AT_PHDR/PHENT/PHNUM/PAGESZ/ENTRY/RANDOM/NULL pairs]
-//          [16B AT_RANDOM block] <- sp
+//          [auxv pairs][16B AT_RANDOM block] <- sp
 //   high-> [arg strings, each NUL-terminated]
 //
 // The block is built just below the current sp (which reset() primes
 // to the stack top): strings go in first at the highest addresses,
 // then the pointer header below them, and sp is moved to the header
-// so subsequent pushes can never overwrite argv. a0 = argc,
-// a1 = &argv[0], a2..a7 = 0 (envp/auxv are conveyed on the stack, not
-// in registers — a2 would be envp for a Linux-style _start, and NULL
-// there is correct for an empty environment). Best-effort: any failed
-// writeMem aborts with the registers untouched.
+// so subsequent pushes can never overwrite argv. Pointer width and
+// auxv pair size follow the target (4-byte words / 8-byte pairs on
+// RV32, 8-byte words / 16-byte pairs on AArch64/x86-64).
+//
+// Register effects per arch (Linux initial-process conventions):
+//   RV32     a0 = argc, a1 = &argv[0], a2..a7 = 0, sp -> block.
+//   AArch64  sp -> block only (the arm64 kernel zeroes the arg regs;
+//            _start reads argc/argv from [sp]).
+//   x86-64   rsp -> block only (SysV _start reads [rsp] = argc).
+//
+// auxv contents: RV32 serves the ELF32 pairs AT_PHDR/PHENT/PHNUM
+// (from ensureElfInfo's ELF32 re-parse)/PAGESZ/ENTRY/RANDOM/NULL.
+// The 64-bit targets omit the phdr trio — ensureElfInfo only parses
+// ELF32, so those values would be fabricated; PAGESZ/ENTRY/RANDOM/
+// NULL are still emitted. Best-effort: any failed writeMem aborts
+// with the registers untouched.
 bool GdbRspServer::applyArgv(Addr anchor) {
     const size_t n = hostArgs_.size();
+    const bool is32 = (emu_.arch() == GdbEmuArch::RV32);
+    const uint32_t word = is32 ? 4u : 8u;  // pointer/word size
     // ELF-derived auxv values (program headers, entry). Without a
     // loadable exec-file the phdr fields degrade to 0 and AT_ENTRY
     // falls back to the reset entry — both are honest "unknown"
     // values a Linux auxv consumer tolerates.
     ensureElfInfo();
-    const uint32_t entry =
-        elfInfo_.loaded ? static_cast<uint32_t>(elfInfo_.entry)
-                        : static_cast<uint32_t>(lastEntry_);
+    const uint64_t entry = elfInfo_.loaded ? elfInfo_.entry : lastEntry_;
 
-    // ELF32 auxv pairs (a_type, a_val — 8 bytes each). AT_RANDOM gets
-    // the address of the 16-byte random block appended after the pairs;
-    // the block contents are a deterministic splitmix64 stream seeded
-    // by the stack address (the emulator has no entropy source; the
-    // kernel only requires 16 unpredictable-looking bytes).
-    static constexpr uint32_t kAuxvPairs = 7;  // incl. AT_NULL
-    const uint32_t pagesz = 0x1000;
-    // Pointer header: argc + argv[] + argv-NULL + envp-NULL + auxv.
-    const uint64_t hdrWords = 1 + n + 1 + 1 + 2 * kAuxvPairs;
+    // AT_RANDOM gets the address of the 16-byte random block appended
+    // after the pairs; the block contents are a deterministic
+    // splitmix64 stream seeded by the stack address (the engines have
+    // no entropy source; the kernel only requires 16
+    // unpredictable-looking bytes).
+    struct AuxPair {
+        uint64_t type;
+        uint64_t val;
+    };
+    std::vector<AuxPair> pairs;
+    pairs.reserve(7);
+    if (is32) {
+        pairs.push_back({3, elfInfo_.phdr});   // AT_PHDR
+        pairs.push_back({4, elfInfo_.phent});  // AT_PHENT
+        pairs.push_back({5, elfInfo_.phnum});  // AT_PHNUM
+    }
+    pairs.push_back({6, 0x1000});             // AT_PAGESZ
+    pairs.push_back({9, entry});              // AT_ENTRY
+    const size_t randomPair = pairs.size();
+    pairs.push_back({25, 0});                 // AT_RANDOM (patched)
+    pairs.push_back({0, 0});                  // AT_NULL
+
+    // Pointer header: argc + argv[] + argv-NULL + envp-NULL + auxv
+    // (each auxv pair is two words).
+    const uint64_t hdrWords = 1 + n + 1 + 1 + 2 * pairs.size();
     // 16-byte AT_RANDOM block after the words, 16-aligned.
-    const uint64_t rndOff = (hdrWords * 4 + 15) & ~15ull;
+    const uint64_t rndOff = (hdrWords * word + 15) & ~15ull;
     const uint64_t hdrBytes = rndOff + 16;
     // String bytes (each + NUL) plus the pointer header.
     uint64_t strBytes = 0;
@@ -957,7 +1090,7 @@ bool GdbRspServer::applyArgv(Addr anchor) {
 
     // Pass 1: lay out string addresses top-down.
     struct StrRef {
-        uint32_t addr;
+        uint64_t addr;
         const std::string* s;
     };
     std::vector<StrRef> strs;
@@ -966,14 +1099,15 @@ bool GdbRspServer::applyArgv(Addr anchor) {
         const uint64_t len = s.size() + 1;
         if (cursor < len) return false;
         cursor -= len;
-        strs.push_back(StrRef{static_cast<uint32_t>(cursor), &s});
+        strs.push_back(StrRef{cursor, &s});
     }
     // Pass 2: pointer header below the strings, 16-aligned.
     cursor &= ~15ull;
     if (cursor < hdrBytes) return false;
     cursor -= hdrBytes;
-    const uint32_t base = static_cast<uint32_t>(cursor);
-    const uint32_t randomAddr = base + static_cast<uint32_t>(rndOff);
+    const uint64_t base = cursor;
+    const uint64_t randomAddr = base + rndOff;
+    pairs[randomPair].val = randomAddr;
 
     // Pass 3: write everything. Strings first (NUL included), then the
     // header words and the AT_RANDOM block. Any failure aborts before
@@ -985,10 +1119,7 @@ bool GdbRspServer::applyArgv(Addr anchor) {
             return false;
         if (!emu_.writeMem(e.addr + s.size(), 1, 0)) return false;
     }
-    // Deterministic 16 "random" bytes: splitmix64 over the block's
-    // own address (stable across re-applies at the same anchor).
-    uint64_t rng = (static_cast<uint64_t>(randomAddr) ^ 0x9e3779b97f4a7c15ull) +
-                   emu_.steps();
+    uint64_t rng = (randomAddr ^ 0x9e3779b97f4a7c15ull) + emu_.steps();
     uint8_t rnd[16];
     for (int i = 0; i < 16; i += 8) {
         rng += 0x9e3779b97f4a7c15ull;
@@ -1001,37 +1132,51 @@ bool GdbRspServer::applyArgv(Addr anchor) {
     }
     if (!putMemBytes(emu_, randomAddr, rnd, sizeof(rnd))) return false;
 
-    uint32_t w = 0;
-    auto put32 = [&](uint32_t off, uint32_t val) {
+    uint64_t w = 0;
+    auto putW = [&](uint64_t off, uint64_t val) {
         if (w != 0) return;  // sticky failure
-        w = emu_.writeMem(base + off, 4, val) ? 0 : 1;
+        w = emu_.writeMem(base + off, word, val) ? 0 : 1;
     };
-    put32(0, static_cast<uint32_t>(n));              // argc
+    putW(0, static_cast<uint64_t>(n));                    // argc
     for (size_t i = 0; i < n; ++i)
-        put32(static_cast<uint32_t>(4 + i * 4), strs[i].addr);
-    put32(static_cast<uint32_t>(4 + n * 4), 0);      // argv NULL
-    put32(static_cast<uint32_t>(8 + n * 4), 0);      // envp NULL
+        putW(static_cast<uint64_t>(word * (1 + i)), strs[i].addr);
+    putW(static_cast<uint64_t>(word * (1 + n)), 0);       // argv NULL
+    putW(static_cast<uint64_t>(word * (2 + n)), 0);       // envp NULL
     // auxv pairs start after argc+argv+NULL+envp-NULL.
-    const uint32_t aux[2 * kAuxvPairs] = {
-        3,  static_cast<uint32_t>(elfInfo_.phdr),  // AT_PHDR
-        4,  elfInfo_.phent,                      // AT_PHENT
-        5,  elfInfo_.phnum,                      // AT_PHNUM
-        6,  pagesz,                              // AT_PAGESZ
-        9,  entry,                               // AT_ENTRY
-        25, randomAddr,   // AT_RANDOM
-        0,  0,            // AT_NULL
-    };
-    for (uint32_t i = 0; i < 2 * kAuxvPairs; ++i)
-        put32(static_cast<uint32_t>(12 + n * 4 + i * 4), aux[i]);
+    for (size_t i = 0; i < pairs.size(); ++i) {
+        putW(static_cast<uint64_t>(word * (3 + n + 2 * i)), pairs[i].type);
+        putW(static_cast<uint64_t>(word * (4 + n + 2 * i)), pairs[i].val);
+    }
     if (w != 0) return false;
 
-    // Remember the pairs for qXfer:auxv:read (raw binary annex).
-    auxvPairs_.assign(aux, aux + 2 * kAuxvPairs);
+    // Remember the pairs for qXfer:auxv:read (raw binary annex):
+    // (type,value) each `word` bytes, little-endian.
+    auxvBytes_.clear();
+    auxvBytes_.reserve(pairs.size() * 2 * word);
+    for (const auto& p : pairs) {
+        for (uint32_t half = 0; half < 2; ++half) {
+            const uint64_t v = half == 0 ? p.type : p.val;
+            for (uint32_t i = 0; i < word; ++i)
+                auxvBytes_.push_back(
+                    static_cast<uint8_t>(v >> (8 * i)));
+        }
+    }
 
-    emu_.setReg(2, base);          // sp -> argc
-    emu_.setReg(10, static_cast<uint32_t>(n));   // a0 = argc
-    emu_.setReg(11, base + 4);     // a1 = &argv[0]
-    for (uint32_t r = 12; r <= 17; ++r) emu_.setReg(r, 0);  // a2..a7
+    const auto setRegByName = [&](const char* name, uint64_t v) {
+        const int idx = regIndexByName(name);
+        if (idx >= 0) emu_.setRegValue(idx, v);
+    };
+    if (is32) {
+        setRegByName("sp", base);                 // sp -> argc
+        setRegByName("a0", static_cast<uint64_t>(n));   // argc
+        setRegByName("a1", base + word);           // &argv[0]
+        for (const char* r : {"a2", "a3", "a4", "a5", "a6", "a7"})
+            setRegByName(r, 0);
+    } else {
+        // 64-bit Linux convention: argc/argv live on the stack only.
+        setRegByName(emu_.arch() == GdbEmuArch::AARCH64 ? "sp" : "rsp",
+                     base);
+    }
     return true;
 }
 
@@ -1043,9 +1188,13 @@ void GdbRspServer::maybeApplyArgv() {
     argvDirty_ = false;
     // Anchor the block below sp captured at the FIRST apply of this
     // generation: later applies (one per `A` packet) reuse it so they
-    // rewrite the SAME stack slot — reg(2) already points at our own
-    // lowered sp by then and must not feed back into the anchor.
-    if (newGen) argvAnchor_ = emu_.reg(2);
+    // rewrite the SAME stack slot — sp already points at our own
+    // lowered value by then and must not feed back into the anchor.
+    if (newGen) {
+        const int spIdx = regIndexByName(
+            emu_.arch() == GdbEmuArch::X64 ? "rsp" : "sp");
+        argvAnchor_ = spIdx >= 0 ? emu_.regValue(spIdx) : 0;
+    }
     applyArgv(argvAnchor_);  // best-effort
 }
 
@@ -1207,7 +1356,7 @@ std::string GdbRspServer::cmdVContRange(uint64_t start, uint64_t end) {
         }
         if (rc == 1) {
             lastStop_ = GdbStopReason::Exit;
-        } else if (rc == -1) {
+        } else if (rc == -1 || rc == -4) {
             lastStop_ = GdbStopReason::Fault;
         } else if (rc == -3) {
             lastStop_ = GdbStopReason::Syscall;
@@ -1257,9 +1406,12 @@ std::string GdbRspServer::cmdQXferRead(const std::string& p) {
     const std::string obj = spec.substr(0, colon);
     if (annex == "features") {
         // Any object name is accepted (gdb asks for "target.xml"); the
-        // stub has exactly one target description.
-        data = kTargetXml;
-        dlen = sizeof(kTargetXml) - 1;
+        // stub has exactly one target description — generated from the
+        // adapter's register table so g/G/p/P and the XML can never
+        // disagree about the layout.
+        dynData = buildTargetXml();
+        data = dynData.data();
+        dlen = dynData.size();
     } else if (annex == "threads" && (obj.empty() || obj == "read")) {
         // GDB requests `qXfer:threads:read::off,len` — the annex object
         // name is EMPTY per the qXfer threads-read spec ("read" is also
@@ -1303,24 +1455,17 @@ std::string GdbRspServer::cmdQXferRead(const std::string& p) {
     return r;
 }
 
-// qXfer:auxv:read payload — the raw ELF32 auxiliary vector as
-// little-endian u32 (a_type, a_val) pairs, exactly as laid down on the
-// emulated stack by applyArgv (AT_NULL-terminated). Per the RSP
+// qXfer:auxv:read payload — the raw auxiliary vector exactly as laid
+// down on the emulated stack by applyArgv (ELF32: 8-byte u32 pairs;
+// 64-bit targets: 16-byte u64 pairs; AT_NULL-terminated). Per the RSP
 // read-aux-vector-packet spec the annex carries uninterpreted binary
 // data — NOT XML — and the object name must be empty. Binary bytes
 // that are framing-significant on the wire ('$' '#' '}' '*') are
 // '}'-escaped (decoder XORs the next byte with 0x20); all other bytes
-// pass through raw. Empty auxvPairs_ (no argv layout applied yet)
+// pass through raw. Empty auxvBytes_ (no argv layout applied yet)
 // answers 'l' — an empty final chunk.
 std::string GdbRspServer::cmdAuxvRead(uint64_t off, uint64_t len) {
-    std::string raw;
-    raw.reserve(auxvPairs_.size() * 4);
-    for (const uint32_t v : auxvPairs_) {
-        raw += static_cast<char>(v & 0xff);
-        raw += static_cast<char>((v >> 8) & 0xff);
-        raw += static_cast<char>((v >> 16) & 0xff);
-        raw += static_cast<char>((v >> 24) & 0xff);
-    }
+    const std::vector<uint8_t>& raw = auxvBytes_;
     if (off >= raw.size()) return "l";
     const size_t avail = raw.size() - static_cast<size_t>(off);
     const size_t n =
@@ -1396,7 +1541,54 @@ void GdbRspServer::ensureElfInfo() const {
     }
 }
 
-// qXfer:memory-map:read payload — one <memory> element per emulator
+int GdbRspServer::regIndexByName(const char* name) const {
+    const auto& descs = emu_.regDesc();
+    for (size_t i = 0; i < descs.size(); ++i)
+        if (std::strcmp(descs[i].name, name) == 0)
+            return static_cast<int>(i);
+    return -1;
+}
+
+// Builds the qXfer:features:read target description from the active
+// adapter's regDesc() table: <architecture> comes from
+// gdbArchName(); consecutive regs sharing a GdbRegDesc::feature value
+// form one <feature> element. This keeps the XML and the g/G/p/P wire
+// layout in lockstep — both are generated from the same table.
+std::string GdbRspServer::buildTargetXml() const {
+    std::string xml =
+        "<?xml version=\"1.0\"?>"
+        "<!DOCTYPE target SYSTEM \"gdb-target.dtd\">"
+        "<target version=\"1.0\">"
+        "<architecture>";
+    xml += emu_.gdbArchName();
+    xml += "</architecture>";
+    const auto& descs = emu_.regDesc();
+    const char* curFeature = nullptr;
+    for (const auto& d : descs) {
+        if (curFeature == nullptr ||
+            std::strcmp(curFeature, d.feature) != 0) {
+            if (curFeature != nullptr) xml += "</feature>";
+            xml += "<feature name=\"";
+            xml += d.feature;
+            xml += "\">";
+            curFeature = d.feature;
+        }
+        xml += "<reg name=\"";
+        xml += d.name;
+        xml += "\" bitsize=\"";
+        char nb[16];
+        std::snprintf(nb, sizeof(nb), "%u", d.bits);
+        xml += nb;
+        xml += "\" type=\"";
+        xml += d.type;
+        xml += "\"/>";
+    }
+    if (curFeature != nullptr) xml += "</feature>";
+    xml += "</target>";
+    return xml;
+}
+
+// qXfer:memory-map:read payload — one <memory> element per machine
 // region. The memory-map DTD (gdb-memory-map.dtd) has no permission
 // attributes — only type ram|rom|flash — so ELF SHF_WRITE maps to
 // type="rom" (read-only) vs "ram" (writable); exec permissions are not
@@ -1425,10 +1617,14 @@ std::string GdbRspServer::buildMemoryMapXml() const {
                 break;
             }
         }
-        // SHF_WRITE = 0x1: writable sections and unmatched regions
-        // (stack) are ram; read-only alloc sections are rom.
-        const char* type =
-            (matched && !(shf & kSHF_WRITE)) ? "rom" : "ram";
+        // Read-only when EITHER the engine refuses debugger writes to
+        // the region (RV32 SHF_WRITE-derived Region::writable) OR the
+        // ELF section match says non-writable. The 64-bit image emus
+        // have no per-region writability (regionWritable() == true),
+        // so non-ELF32 exec-files report everything "ram".
+        const bool writable =
+            emu_.regionWritable(i) && (!matched || (shf & kSHF_WRITE));
+        const char* type = writable ? "ram" : "rom";
         std::snprintf(buf, sizeof(buf),
                       "<memory type=\"%s\" start=\"0x%llx\" length=\"0x%llx\"/>",
                       type,
@@ -1521,6 +1717,12 @@ std::string GdbRspServer::cmdQCmd(const std::string& hex) {
         return hexEncode(errPrefix + msg + "\n(try 'monitor help')\n");
     };
 
+    // The monitor commands below reach into RV32 Emulator internals
+    // (f-regs, CSRs) that the GdbEmu interface does not expose — on
+    // the 64-bit targets they are unsupported.
+    if (emu_.arch() != GdbEmuArch::RV32)
+        return err("monitor commands are RV32-only");
+
     if (w[0] == "help" || w[0] == "?") {
         return hexEncode(
             "riscv-decomp monitor commands:\n"
@@ -1535,12 +1737,16 @@ std::string GdbRspServer::cmdQCmd(const std::string& hex) {
             return err("freg index must be 0-31");
         if (w[0] == "freg") {
             if (w.size() != 2) return err("usage: freg <n>");
-            return out("%016llx\n", emu_.freg(static_cast<uint32_t>(n)));
+            uint64_t v = 0;
+            if (!emu_.fregRead(static_cast<uint32_t>(n), v))
+                return err("f-regs unsupported on this target");
+            return out("%016llx\n", v);
         }
         if (w.size() != 3) return err("usage: setfreg <n> <value>");
         uint64_t v = 0;
         if (!parseU64(w[2], v)) return err("bad f-register value");
-        emu_.setFreg(static_cast<uint32_t>(n), v);
+        if (!emu_.fregWrite(static_cast<uint32_t>(n), v))
+            return err("f-regs unsupported on this target");
         return out("%016llx\n", v);
     }
     if ((w[0] == "csr" || w[0] == "setcsr") && w.size() >= 2) {
@@ -1549,14 +1755,21 @@ std::string GdbRspServer::cmdQCmd(const std::string& hex) {
             return err("csr address must be 0x000-0xfff");
         if (w[0] == "csr") {
             if (w.size() != 2) return err("usage: csr <addr>");
-            return out("%08llx\n", emu_.csr(static_cast<uint32_t>(a)));
+            uint32_t v = 0;
+            if (!emu_.csrRead(static_cast<uint32_t>(a), v))
+                return err("CSRs unsupported on this target");
+            return out("%08llx\n", v);
         }
         if (w.size() != 3) return err("usage: setcsr <addr> <value>");
         uint64_t v = 0;
         if (!parseU64(w[2], v) || v > 0xffffffffull)
             return err("bad csr value");
-        emu_.setCsr(static_cast<uint32_t>(a), static_cast<uint32_t>(v));
-        return out("%08llx\n", emu_.csr(static_cast<uint32_t>(a)));
+        if (!emu_.csrWrite(static_cast<uint32_t>(a),
+                           static_cast<uint32_t>(v)))
+            return err("CSRs unsupported on this target");
+        uint32_t cur = 0;
+        emu_.csrRead(static_cast<uint32_t>(a), cur);
+        return out("%08llx\n", cur);
     }
     return err("unknown command '" + w[0] + "'");
 }
@@ -1705,10 +1918,12 @@ std::string GdbRspServer::dispatch(const std::string& p) {
                     "hwbreak+;vContSupported+;QPassSignals+;"
                     "qXfer:auxv:read+;qXfer:memory-map:read+;"
                     "no-resumed+";
-                if (traceCap_ != 0) {
+                if (emu_.reverseSupported()) {
                     // ReverseStep/ReverseContinue are the standard
                     // qSupported features for RSP reverse debugging;
-                    // GDB then drives us with bs/bc packets.
+                    // GDB then drives us with bs/bc packets. Only
+                    // the RV32 adapter records instruction-level
+                    // history for it.
                     r += ";ReverseStep+;ReverseContinue+";
                     ensureTrace();
                 }
@@ -1779,6 +1994,10 @@ std::string GdbRspServer::dispatch(const std::string& p) {
             }
             return "";  // other v* packets -> unsupported
         case 'b':  // bs/bc — backward step/continue (reverse debugging)
+            if (p == "bs" || p == "bc") {
+                if (!emu_.reverseSupported()) return "";
+                ensureTrace();
+            }
             if (p == "bs") return cmdReverseStep();
             if (p == "bc") return cmdReverseContinue();
             return "";
@@ -1812,6 +2031,11 @@ std::string GdbRspServer::dispatch(const std::string& p) {
                 return "OK";
             }
             if (typeCh == '2' || typeCh == '3' || typeCh == '4') {
+                // Z2 write / Z3 read / Z4 access watchpoints — RV32
+                // only; the 64-bit adapters cannot track watched
+                // ranges (no region-level write tracking) so they
+                // decline with an empty reply.
+                if (!emu_.watchpointsSupported()) return "";
                 if (aux == 0 || aux > 0x10000) return "E01";
                 WatchKind wk = WatchKind::ReadWrite;
                 if (typeCh == '2') wk = WatchKind::Write;

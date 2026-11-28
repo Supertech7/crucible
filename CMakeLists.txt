@@ -170,7 +170,7 @@ add_executable(riscv-decomp
 # behind --image --emulate (defined later in this file; CMake resolves
 # target names at generate time).
 target_link_libraries(riscv-decomp PRIVATE dc dc_x86 dc_arm dc_arm_emu
-                                        dc_x64_emu)
+                                        dc_x64_emu dc_gdbemu)
 
 if(MINGW)
     # Keep the tools self-contained when built with the MinGW toolchain.
@@ -1388,7 +1388,7 @@ add_test(NAME dc_emit_lines_tests COMMAND dc_emit_lines_tests)
 # transport over a synthetic ELF32 built in-test. Self-contained block
 # appended at EOF to minimize merge friction.
 add_executable(dc_gdbrsp_tests tests/gdbrsp_tests.cpp)
-target_link_libraries(dc_gdbrsp_tests PRIVATE dc)
+target_link_libraries(dc_gdbrsp_tests PRIVATE dc dc_gdbemu)
 if(MINGW)
     target_link_options(dc_gdbrsp_tests PRIVATE -static-libgcc -static-libstdc++)
     get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
@@ -2168,3 +2168,16 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(x64_exec_difftest PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
+
+# ===========================================================================
+# GDB RSP adapters for the 64-bit engines (Arm64GdbEmu/X64GdbEmu): wrap
+# dc::Arm64Emu/dc::X64Emu behind the GdbEmu interface so GdbRspServer
+# can debug them. Lives in its own library because dc cannot link
+# dc_arm_emu/dc_x64_emu (they reach back into dc through dc_arch/dc_x86 —
+# a static-lib cycle). Links both emu libs PUBLIC so consumers get the
+# transitive dc_arm/dc_x86/dc_arch/dc chain.
+# ===========================================================================
+add_library(dc_gdbemu STATIC src/gdbemu_adapters.cpp)
+target_include_directories(dc_gdbemu PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(dc_gdbemu PUBLIC dc_arm_emu dc_x64_emu)

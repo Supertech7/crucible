@@ -674,6 +674,14 @@ std::vector<uint64_t> X64Emu::regWide(uint32_t id) const {
     return out;
 }
 
+void X64Emu::setRegWide(uint32_t id, const std::vector<uint64_t>& words) {
+    Bits b;
+    b.nbits = regWidth(id);
+    for (size_t i = 0; i < words.size() && i < b.w.size(); ++i)
+        b.w[i] = words[i];
+    setRegVal(id, b);
+}
+
 void X64Emu::reset(Addr entry, const std::vector<uint64_t>& args) {
     regs_.clear();
     pc_ = entry;
