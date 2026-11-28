@@ -3915,9 +3915,38 @@ void testBinaryImageElf64() {
         writeFile(m, total);
         CHECK(!dc::BinaryImage::loadElf64(path).has_value());
         m = bytes;
-        m[18] = 62;  // e_machine low byte -> EM_X86_64
+        m[18] = 8;  // e_machine low byte -> EM_MIPS (unsupported)
         writeFile(m, total);
         CHECK(!dc::BinaryImage::loadElf64(path).has_value());
+    }
+
+    // Machine -> arch mapping: the same ELF64 container loads as X64 /
+    // AARCH64 when e_machine is EM_X86_64 / EM_AARCH64 (the .text bytes
+    // are RISC-V encodings — the loader is arch-agnostic until decode).
+    for (const auto& [machine, want] :
+         {std::pair<uint16_t, dc::ArchId>{62, dc::ArchId::X64},
+          {183, dc::ArchId::AARCH64}}) {
+        std::vector<uint8_t> m = bytes;
+        m[18] = static_cast<uint8_t>(machine);
+        m[19] = static_cast<uint8_t>(machine >> 8);
+        writeFile(m, total);
+        auto res = dc::BinaryImage::loadElf64(path);
+        CHECK(res.has_value());
+        if (res) CHECK(res->arch() == want);
+    }
+    // Relocation kinds are per-machine: the same r_info type numbers map
+    // differently under EM_X86_64 (2=PC32, 3=GOT32, 5=COPY->Other).
+    {
+        std::vector<uint8_t> m = bytes;
+        m[18] = 62;  // EM_X86_64
+        writeFile(m, total);
+        auto res = dc::BinaryImage::loadElf64(path);
+        CHECK(res.has_value());
+        if (res && res->relocations.size() == 3) {
+            CHECK(res->relocations[0].kind == dc::RelocKind::PCRelative32);
+            CHECK(res->relocations[1].kind == dc::RelocKind::PCRelative32);
+            CHECK(res->relocations[2].kind == dc::RelocKind::Other);
+        }
     }
 
     // Hostile sizes: oversized p_memsz trips the segment-byte cap, and

@@ -335,14 +335,17 @@ public:
     static BinaryImage fromElf(const ElfFile& elf);
 
     // ---- ELF64 loader (Phase 1, Workstream 1) ----
-    // Loads a 64-bit little-endian RISC-V ELF (EI_CLASS=2, EM_RISCV;
-    // ET_EXEC/ET_DYN/ET_REL) directly into a BinaryImage: PT_LOAD ->
+    // Loads a 64-bit little-endian ELF (EI_CLASS=2, EI_DATA=1;
+    // ET_EXEC/ET_DYN/ET_REL) for e_machine EM_RISCV (-> RV64),
+    // EM_X86_64 (-> X64) or EM_AARCH64 (-> AARCH64) directly into a
+    // BinaryImage: PT_LOAD ->
     // segments, section headers -> sections, .symtab/.dynsym ->
     // symbols/imports/exports, e_entry -> entryPoints, SHT_RELA/SHT_REL
-    // -> relocations (recorded, NOT applied). arch() reports RV64; the
-    // ElfFile pipeline and analyze()/lifter remain ELF32-only, so an
-    // ELF64 image is metadata for the db/disasm layers, not yet
-    // decompilable. Deferred: RELA application, .init_array secondary
+    // -> relocations (recorded, NOT applied). The image's arch() selects
+    // the dc_arch decode/lift backend and the --image --emulate engine
+    // (RV64 has no engine; X64/AARCH64 run X64Emu/Arm64Emu). ELF32
+    // EM_386 remains ElfFile's rejection — no x86-32 backend exists.
+    // Deferred: RELA application, .init_array secondary
     // entries, big-endian ELF64.
     static Result<BinaryImage> loadElf64(const std::string& path);
     // ---- firmware & raw format loaders (Phase 1, Workstream 1) ----

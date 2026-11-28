@@ -34,6 +34,10 @@ def main() -> int:
     parser.add_argument("--decomp", required=True)
     parser.add_argument("--rv64elf", required=True,
                         help="RV64 ELF64 fixture from make_rv64_elf.py")
+    parser.add_argument("--a64elf", required=True,
+                        help="AArch64 ELF64 fixture from make_aarch64_elf.py")
+    parser.add_argument("--x64elf", required=True,
+                        help="x86-64 ELF64 fixture from make_x64_elf.py")
     parser.add_argument("--elf", required=True,
                         help="ELF32 sample.elf fixture (parity check)")
     parser.add_argument("--raw", required=True,
@@ -150,13 +154,63 @@ def main() -> int:
           f"--image --emulate on rv64 not rejected: rc={d.returncode} "
           f"err={d.stderr.decode()}")
 
+    # 11c. AArch64 ELF64: EM_AARCH64 (183) loads, arch-selects the dc_arm
+    #      backend, decompiles, and runs under Arm64Emu.
+    d = run(args.decomp, "--image", "--func", "add", args.a64elf)
+    check(d.returncode == 0,
+          f"--image aarch64 --func add failed: {d.stderr.decode()}")
+    out = d.stdout.decode()
+    check("int64_t add(" in out and "return x0 + x1" in out,
+          "AArch64 add did not decompile:\n" + out)
+    d = run(args.decomp, "--image", "--func", "caller", args.a64elf)
+    check(d.returncode == 0 and b"return add(" in d.stdout,
+          f"--image aarch64 --func caller failed: {d.stderr.decode()}")
+    d = run(args.decomp, "--image", "--all", args.a64elf)
+    check(d.returncode == 0 and b"int64_t add(" in d.stdout
+          and b"caller(" in d.stdout,
+          f"--image aarch64 --all failed: {d.stderr.decode()}")
+    d = run(args.decomp, "--image", "--list-objects", args.a64elf)
+    check(d.returncode == 0 and b"g_val" in d.stdout,
+          f"--image aarch64 --list-objects failed: {d.stderr.decode()}")
+    d = run(args.decomp, "--image", "--emulate", "add", "40", "2",
+            args.a64elf)
+    check(d.returncode == 0
+          and b"x0 = 0x000000000000002a" in d.stdout,
+          f"--image aarch64 --emulate failed: rc={d.returncode} "
+          f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
+
+    # 11d. x86-64 ELF64: EM_X86_64 (62) loads, arch-selects the dc_x86
+    #      backend, decompiles, and runs under X64Emu.
+    d = run(args.decomp, "--image", "--func", "add", args.x64elf)
+    check(d.returncode == 0,
+          f"--image x64 --func add failed: {d.stderr.decode()}")
+    out = d.stdout.decode()
+    check("int64_t add(" in out and "return rdi + rsi" in out,
+          "x86-64 add did not decompile:\n" + out)
+    d = run(args.decomp, "--image", "--func", "caller", args.x64elf)
+    check(d.returncode == 0 and b"return add(" in d.stdout,
+          f"--image x64 --func caller failed: {d.stderr.decode()}")
+    d = run(args.decomp, "--image", "--all", args.x64elf)
+    check(d.returncode == 0 and b"int64_t add(" in d.stdout
+          and b"caller(" in d.stdout,
+          f"--image x64 --all failed: {d.stderr.decode()}")
+    d = run(args.decomp, "--image", "--list", args.x64elf)
+    check(d.returncode == 0 and b"add" in d.stdout and b"caller" in d.stdout,
+          f"--image x64 --list failed: {d.stderr.decode()}")
+    d = run(args.decomp, "--image", "--emulate", "add", "40", "2",
+            args.x64elf)
+    check(d.returncode == 0
+          and b"rax = 0x000000000000002a" in d.stdout,
+          f"--image x64 --emulate failed: rc={d.returncode} "
+          f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
+
     # 12. Missing file fails cleanly.
     d = run(args.decomp, "--image", os.path.join(
         os.path.dirname(rv64), "definitely-not-here.bin"))
     check(d.returncode != 0, "--image on a missing file was accepted")
 
-    print("image: rv64-elf64/elf32-parity/raw/rename/type/reproj/"
-          "reject checks OK")
+    print("image: rv64/aarch64/x64-elf64/elf32-parity/raw/rename/type/"
+          "reproj/reject checks OK")
     return 0
 
 

@@ -1,13 +1,14 @@
 // ELF64 loader for BinaryImage (BUILD_PLAN Phase 1, Workstream 1).
 //
 // This is a SEPARATE parser from src/elf.cpp: ElfFile stays ELF32/RV32-only
-// (RV64 decompilation is Phase 2), while loadElf64() feeds BinaryImage
-// directly for the future db/disasm layers. ELF64 images loaded here are
-// NOT decompilable yet — analyze()/lifter remain ELF32-only.
+// (the x86-32 backend does not exist, so EM_386 ELF32 files are still
+// rejected there), while loadElf64() feeds BinaryImage directly for the
+// db/disasm/--image layers.
 //
 // Coverage:
 //   - ELF64 header: EI_CLASS=2, EI_DATA=1 (little-endian only),
-//     ET_EXEC/ET_DYN/ET_REL, EM_RISCV required.
+//     ET_EXEC/ET_DYN/ET_REL; EM_RISCV -> RV64, EM_X86_64 -> X64,
+//     EM_AARCH64 -> AARCH64 (other e_machine values are rejected).
 //   - Program headers: PT_LOAD -> ImageSegment (p_flags -> Perm,
 //     filesz file bytes + memsz-filesz zero-fill via addSegment).
 //   - Section headers: SHF_* -> Perms, SHT_NOBITS -> Nobits, names via
@@ -45,6 +46,8 @@ namespace {
 constexpr uint16_t ET_REL = 1;
 constexpr uint16_t ET_EXEC = 2;
 constexpr uint16_t ET_DYN = 3;
+constexpr uint16_t EM_X86_64 = 62;
+constexpr uint16_t EM_AARCH64 = 183;
 constexpr uint16_t EM_RISCV = 243;
 constexpr uint64_t PT_LOAD = 1;
 constexpr uint32_t SHT_SYMTAB = 2;
@@ -72,6 +75,23 @@ constexpr uint32_t R_RISCV_64 = 2;
 constexpr uint32_t R_RISCV_RELATIVE = 3;
 constexpr uint32_t R_RISCV_JUMP_SLOT = 5;
 constexpr uint32_t R_RISCV_32_PCREL = 57;
+// x86-64 (SysV psABI) dynamic relocation types.
+constexpr uint32_t R_X86_64_64 = 1;
+constexpr uint32_t R_X86_64_PC32 = 2;
+constexpr uint32_t R_X86_64_GOT32 = 3;
+constexpr uint32_t R_X86_64_PLT32 = 4;
+constexpr uint32_t R_X86_64_GLOB_DAT = 6;
+constexpr uint32_t R_X86_64_JUMP_SLOT = 7;
+constexpr uint32_t R_X86_64_RELATIVE = 8;
+constexpr uint32_t R_X86_64_32 = 10;
+constexpr uint32_t R_X86_64_32S = 11;
+// AArch64 (AAPCS64) dynamic relocation types.
+constexpr uint32_t R_AARCH64_ABS64 = 257;
+constexpr uint32_t R_AARCH64_ABS32 = 258;
+constexpr uint32_t R_AARCH64_PREL32 = 261;
+constexpr uint32_t R_AARCH64_GLOB_DAT = 1025;
+constexpr uint32_t R_AARCH64_JUMP_SLOT = 1026;
+constexpr uint32_t R_AARCH64_RELATIVE = 1027;
 
 // Hostile-input caps. The whole image is resident in memory, so the
 // materialized byte total is bounded well below address-space sizes;
@@ -186,13 +206,44 @@ Perm segmentPerms(uint32_t flags) {
     return p;
 }
 
-RelocKind relocKind(uint32_t type) {
-    switch (type) {
-        case R_RISCV_32: return RelocKind::Absolute32;
-        case R_RISCV_64: return RelocKind::Absolute64;
-        case R_RISCV_RELATIVE: return RelocKind::Relative;
-        case R_RISCV_JUMP_SLOT: return RelocKind::JumpSlot;
-        case R_RISCV_32_PCREL: return RelocKind::PCRelative32;
+// Relocation numbers are per-e_machine; r_info is unpacked uniformly
+// (sym = high 32 bits, type = low 32) on every ELF64 target we accept.
+// The RelocKind classes are deliberately coarse — arch-specific fixup
+// shapes not covered here report Other.
+RelocKind relocKind(uint16_t machine, uint32_t type) {
+    switch (machine) {
+        case EM_RISCV:
+            switch (type) {
+                case R_RISCV_32: return RelocKind::Absolute32;
+                case R_RISCV_64: return RelocKind::Absolute64;
+                case R_RISCV_RELATIVE: return RelocKind::Relative;
+                case R_RISCV_JUMP_SLOT: return RelocKind::JumpSlot;
+                case R_RISCV_32_PCREL: return RelocKind::PCRelative32;
+                default: return RelocKind::Other;
+            }
+        case EM_X86_64:
+            switch (type) {
+                case R_X86_64_64: return RelocKind::Absolute64;
+                case R_X86_64_32:
+                case R_X86_64_32S: return RelocKind::Absolute32;
+                case R_X86_64_PC32:
+                case R_X86_64_GOT32:
+                case R_X86_64_PLT32: return RelocKind::PCRelative32;
+                case R_X86_64_GLOB_DAT:
+                case R_X86_64_JUMP_SLOT: return RelocKind::JumpSlot;
+                case R_X86_64_RELATIVE: return RelocKind::Relative;
+                default: return RelocKind::Other;
+            }
+        case EM_AARCH64:
+            switch (type) {
+                case R_AARCH64_ABS64: return RelocKind::Absolute64;
+                case R_AARCH64_ABS32: return RelocKind::Absolute32;
+                case R_AARCH64_PREL32: return RelocKind::PCRelative32;
+                case R_AARCH64_GLOB_DAT:
+                case R_AARCH64_JUMP_SLOT: return RelocKind::JumpSlot;
+                case R_AARCH64_RELATIVE: return RelocKind::Relative;
+                default: return RelocKind::Other;
+            }
         default: return RelocKind::Other;
     }
 }
@@ -221,9 +272,16 @@ Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
             "unsupported ELF type " + std::to_string(type) +
             " (expected ET_REL, ET_EXEC or ET_DYN)");
     }
-    if (read16(d.data() + 18) != EM_RISCV) {
-        return Result<BinaryImage>::failure(
-            "not a RISC-V ELF file (e_machine != EM_RISCV)");
+    const uint16_t machine = read16(d.data() + 18);
+    ArchId arch;
+    switch (machine) {
+        case EM_RISCV: arch = ArchId::RV64; break;
+        case EM_X86_64: arch = ArchId::X64; break;
+        case EM_AARCH64: arch = ArchId::AARCH64; break;
+        default:
+            return Result<BinaryImage>::failure(
+                "unsupported ELF64 machine " + std::to_string(machine) +
+                " (supported: EM_RISCV, EM_X86_64, EM_AARCH64)");
     }
 
     const uint64_t entry = read64(d.data() + 24);
@@ -273,7 +331,7 @@ Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
     }
 
     BinaryImage img;
-    img.setArch(ArchId::RV64);
+    img.setArch(arch);
 
     // ---- PT_LOAD segments ----
     // imageBase follows fromElf's convention: lowest PT_LOAD vaddr.
@@ -454,7 +512,8 @@ Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
     // carry a signed 64-bit addend; REL entries record addend 0 (the
     // in-place addend is not resolved back through the vaddr->file map).
     // target = referenced symbol's st_value when defined, the RELATIVE
-    // addend for R_RISCV_RELATIVE, else 0.
+    // addend for the arch's *RELATIVE kind (R_RISCV_RELATIVE /
+    // R_X86_64_RELATIVE / R_AARCH64_RELATIVE), else 0.
     uint64_t relocCount = 0;
     for (const auto& sec : shdrs) {
         if (sec.type != SHT_RELA && sec.type != SHT_REL) continue;
@@ -503,7 +562,7 @@ Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
             // Elf64_Rela(r)_Info: sym = high 32 bits, type = low 32.
             const uint32_t symIdx = static_cast<uint32_t>(rInfo >> 32);
             const uint32_t rtype = static_cast<uint32_t>(rInfo);
-            const RelocKind kind = relocKind(rtype);
+            const RelocKind kind = relocKind(machine, rtype);
 
             RelocEntry re;
             re.offset = rOffset;
