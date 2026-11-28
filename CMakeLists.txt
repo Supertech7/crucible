@@ -1721,6 +1721,19 @@ if(Python3_Interpreter_FOUND)
                 --elf ${DC_FIXTURE})
     set_tests_properties(sigbuild_cli PROPERTIES
         FIXTURES_REQUIRED "sample_elf;stripped_elf" TIMEOUT 60)
+
+    # --sig FILE with a .resig (DCRS) corpus: re-siggen builds the
+    # bundle from sample.elf, then the decompiler self-matches it
+    # against stripped.elf — same score=1.00 + fallback-rename
+    # guarantees as sigbuild_cli, for the masked byte-pattern engine.
+    add_test(NAME sigresig_cli
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_sigresig.py
+                --decomp $<TARGET_FILE:riscv-decomp>
+                --siggen $<TARGET_FILE:re-siggen>
+                --elf ${DC_FIXTURE})
+    set_tests_properties(sigresig_cli PROPERTIES
+        FIXTURES_REQUIRED "sample_elf;stripped_elf" TIMEOUT 60)
 endif()
 
 # ===========================================================================

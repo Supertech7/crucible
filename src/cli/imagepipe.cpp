@@ -933,23 +933,23 @@ int runImagePipeline(const CliOptions& opt,
     // discoveredSymbols() is always empty, so SigCandidateView exposes
     // the CLI-local discovery list to matchSignatures. --reproj defers
     // to reprojBuildCore (Sig-priority names inside the database).
-    std::optional<dc::SigCorpus> sigCorpus;
-    std::vector<dc::SigMatch> sigMatches;
+    SigCorpusAny sigCorpus;
+    std::vector<SigHit> sigHits;
+    bool sigLoaded = false;
     if (!opt.sigPath.empty() && opt.reprojPath.empty()) {
-        dc::SigCorpus corpus;
         int sigCode = 0;
-        if (!loadSigCorpusFile(opt.sigPath, corpus, sigCode)) return sigCode;
+        if (!loadSigCorpusAny(opt.sigPath, sigCorpus, sigCode))
+            return sigCode;
         SigCandidateView sigView(view, discovered);
-        auto matchRes = dc::matchSignatures(sigView, corpus);
-        if (!matchRes) {
+        auto hits = matchSigCorpusAny(sigView, sigCorpus);
+        if (!hits) {
             std::cerr << "error: --sig " << opt.sigPath << ": "
-                      << matchRes.error << "\n";
+                      << hits.error << "\n";
             return 1;
         }
-        applySigFunctionNames(corpus, matchRes.value, functions, discovered,
-                              nullptr);
-        sigCorpus = std::move(corpus);
-        sigMatches = std::move(matchRes.value);
+        applySigHitNames(*hits, functions, discovered, nullptr);
+        sigHits = std::move(*hits);
+        sigLoaded = true;
     }
 
     // ---- --sig-build FILE: corpus export over the same candidate set
@@ -1682,8 +1682,8 @@ int runImagePipeline(const CliOptions& opt,
     // --sig + PDB + language hints last, on stderr — same ordering
     // rationale as runPipeline (stdout stays pure C; MCP capture stays
     // identical).
-    if (sigCorpus) {
-        printSigMatches(opt.sigPath, *sigCorpus, sigMatches, view.arch());
+    if (sigLoaded) {
+        printSigMatchesAny(opt.sigPath, sigCorpus, sigHits, view.arch());
     }
     if (!pdbHint.empty()) std::cerr << pdbHint << "\n";
     std::cerr << lang.hint << "\n";

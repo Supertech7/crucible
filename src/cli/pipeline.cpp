@@ -264,23 +264,24 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx) {
     // names). --reproj defers to reprojBuildCore, which applies matches
     // at Sig priority inside the database instead.
     if (!opt.sigPath.empty() && opt.reprojPath.empty()) {
-        dc::SigCorpus corpus;
+        SigCorpusAny corpus;
         int sigCode = 0;
-        if (!loadSigCorpusFile(opt.sigPath, corpus, sigCode)) return sigCode;
+        if (!loadSigCorpusAny(opt.sigPath, corpus, sigCode)) return sigCode;
         // ElfFile::discoveredSymbols() carries the registered discovery
-        // results, so matchSignatures sees the same candidate set the
+        // results, so the matcher sees the same candidate set the
         // pipeline decompiles (the bare "entry" fallback is not
-        // registered and is simply never a candidate).
-        auto matchRes = dc::matchSignatures(*elf, corpus);
-        if (!matchRes) {
+        // registered and is simply never a candidate). DCSG corpora go
+        // through matchSignatures; .resig bundles through matchResig —
+        // both normalize to SigHit rows.
+        auto hits = matchSigCorpusAny(*elf, corpus);
+        if (!hits) {
             std::cerr << "error: --sig " << opt.sigPath << ": "
-                      << matchRes.error << "\n";
+                      << hits.error << "\n";
             return 1;
         }
-        applySigFunctionNames(corpus, matchRes.value, functions, discovered,
-                              &*elf);
-        ctx.sigCorpus = std::move(corpus);
-        ctx.sigMatches = std::move(matchRes.value);
+        applySigHitNames(*hits, functions, discovered, &*elf);
+        ctx.sigCorpusAny = std::move(corpus);
+        ctx.sigHits = std::move(*hits);
     }
 
     // Heuristic `main` naming for stripped _start images: detects the single
@@ -1635,9 +1636,9 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     // produces byte-identical text to a spawned CLI run (stdout then
     // stderr). The sig block was computed once in buildContext; only the
     // report is per-call, matching the language hint's cadence.
-    if (ctx.sigCorpus) {
-        printSigMatches(opt.sigPath, *ctx.sigCorpus, ctx.sigMatches,
-                        elf->arch());
+    if (ctx.sigCorpusAny) {
+        printSigMatchesAny(opt.sigPath, *ctx.sigCorpusAny, ctx.sigHits,
+                           elf->arch());
     }
     std::cerr << ctx.langInfo.hint << "\n";
     return failures == 0 ? 0 : 1;

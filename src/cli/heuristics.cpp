@@ -1,9 +1,12 @@
 #include "cli_internal.hpp"
 
 #include "dc/entropy.hpp"
+#include "dc/resig.hpp"
 #include "dc/sigdb.hpp"
 
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iomanip>
 #include <sstream>
 
@@ -878,6 +881,117 @@ bool loadSigCorpusFile(const std::string& path, dc::SigCorpus& out,
     return true;
 }
 
+// Sniff the first four bytes for the resig bundle magic; anything else
+// (including unreadable/short files) falls through to the DCSG loader,
+// which produces the appropriate error.
+static bool isResigCorpusFile(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    char head[4] = {};
+    f.read(head, sizeof(head));
+    return std::string(head, 4) == "DCRS";
+}
+
+bool loadSigCorpusAny(const std::string& path, SigCorpusAny& out,
+                      int& exitCode) {
+    exitCode = 0;
+    out = SigCorpusAny{};
+    if (isResigCorpusFile(path)) {
+        out.isResig = true;
+        auto bundle = dc::loadResigFile(path);
+        if (!bundle) {
+            std::cerr << "error: --sig " << path << ": " << bundle.error
+                      << "\n";
+            exitCode = 1;
+            return false;
+        }
+        out.resig = std::move(bundle.value);
+        return true;
+    }
+    dc::SigCorpus dcsg;
+    if (!loadSigCorpusFile(path, dcsg, exitCode)) return false;
+    out.dcsg = std::move(dcsg);
+    return true;
+}
+
+dc::Result<std::vector<SigHit>> matchSigCorpusAny(
+    const dc::ProgramView& view, const SigCorpusAny& corpus) {
+    if (corpus.isResig) {
+        auto matches = dc::matchResig(view, corpus.resig);
+        if (!matches) return dc::Result<std::vector<SigHit>>::failure(
+                               std::move(matches.error));
+        std::vector<SigHit> hits;
+        hits.reserve(matches->size());
+        for (const dc::ResigMatch& m : *matches) {
+            SigHit h;
+            h.name = m.entry < corpus.resig.entries.size()
+                         ? corpus.resig.entries[m.entry].name
+                         : std::string("?");
+            h.addr = m.addr;
+            h.score = m.score;
+            hits.push_back(std::move(h));
+        }
+        return dc::Result<std::vector<SigHit>>::success(
+            std::move(hits));
+    }
+    auto matches = dc::matchSignatures(view, corpus.dcsg);
+    if (!matches)
+        return dc::Result<std::vector<SigHit>>::failure(
+            std::move(matches.error));
+    std::vector<SigHit> hits;
+    hits.reserve(matches->size());
+    for (const dc::SigMatch& m : *matches) {
+        SigHit h;
+        h.name = m.sigIndex < corpus.dcsg.sigs.size()
+                     ? corpus.dcsg.sigs[m.sigIndex].name
+                     : std::string("?");
+        h.addr = m.addr;
+        h.score = m.score;
+        hits.push_back(std::move(h));
+    }
+    return dc::Result<std::vector<SigHit>>::success(std::move(hits));
+}
+
+std::string sigCorpusAnySummary(const std::string& path,
+                                const SigCorpusAny& corpus,
+                                dc::ArchId arch) {
+    size_t total = 0;
+    size_t forArch = 0;
+    if (corpus.isResig) {
+        total = corpus.resig.entries.size();
+        for (const dc::ResigEntry& e : corpus.resig.entries)
+            if (e.arch == arch) ++forArch;
+    } else {
+        total = corpus.dcsg.sigs.size();
+        for (const dc::FuncSignature& s : corpus.dcsg.sigs)
+            if (s.arch == arch) ++forArch;
+    }
+    std::ostringstream oss;
+    oss << "sig: " << path << ": " << total << " sigs ("
+        << forArch << " for arch " << dc::archTag(arch) << ")";
+    return oss.str();
+}
+
+std::string formatSigHitReport(const std::string& path,
+                               const SigCorpusAny& corpus,
+                               const std::vector<SigHit>& hits,
+                               dc::ArchId arch) {
+    std::ostringstream oss;
+    oss << sigCorpusAnySummary(path, corpus, arch) << "\n";
+    for (const SigHit& h : hits) {
+        char score[32];
+        std::snprintf(score, sizeof(score), "%.2f", h.score);
+        oss << "sig: " << h.name << " @ " << sigHexAddr(h.addr)
+            << " score=" << score << "\n";
+    }
+    return oss.str();
+}
+
+void printSigMatchesAny(const std::string& path,
+                        const SigCorpusAny& corpus,
+                        const std::vector<SigHit>& hits, dc::ArchId arch) {
+    std::cerr << formatSigHitReport(path, corpus, hits, arch);
+}
+
 int runSigBuildExport(const CliOptions& opt, const dc::ProgramView& view) {
     if (opt.sigBuildPath.empty()) return 0;
     // View-driven overload: scans functions() + discoveredSymbols()
@@ -1063,6 +1177,24 @@ size_t applySigFunctionNames(const dc::SigCorpus& corpus,
             continue;
         }
         wanted.emplace(m.addr, name);
+    }
+    return renameFallbackFunctions(wanted, functions, discovered, elf);
+}
+
+size_t applySigHitNames(const std::vector<SigHit>& hits,
+                        const std::vector<const dc::ElfSymbol*>& functions,
+                        std::vector<dc::ElfSymbol>& discovered,
+                        dc::ElfFile* elf) {
+    // addr -> hit name; hits arrive score-sorted so the first entry per
+    // address is the best one (same rule as applySigFunctionNames).
+    std::unordered_map<Addr, std::string> wanted;
+    for (const SigHit& h : hits) {
+        if (h.name.empty()) continue;
+        if (isGeneratedSymbolName(h.name) ||
+            isGeneratedSymbolName(sanitizeName(h.name))) {
+            continue;
+        }
+        wanted.emplace(h.addr, h.name);
     }
     return renameFallbackFunctions(wanted, functions, discovered, elf);
 }

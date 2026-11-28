@@ -570,24 +570,23 @@ int runReprojInfo(const std::string& path) {
 // are never touched — the fallback gate excludes them first.
 // functions.name is updated only when it is itself a fallback spelling,
 // keeping the row consistent with the symbol table.
-void applySigNamesToDb(dc::ReprojDb& db, const dc::SigCorpus& corpus,
-                       const std::vector<dc::SigMatch>& matches) {
+void applySigHitNamesToDb(dc::ReprojDb& db,
+                          const std::vector<SigHit>& hits) {
     std::unordered_set<std::string> used;
-    for (const dc::SigMatch& m : matches) {
-        if (m.sigIndex >= corpus.sigs.size()) continue;
-        const std::string& name = corpus.sigs[m.sigIndex].name;
+    for (const SigHit& h : hits) {
+        const std::string& name = h.name;
         if (name.empty() ||
             isGeneratedSymbolName(name) ||
             isGeneratedSymbolName(sanitizeName(name))) {
             continue;
         }
         if (!used.insert(name).second) continue;  // same sig, second addr
-        auto syms = db.symbolsAt(m.addr);
+        auto syms = db.symbolsAt(h.addr);
         if (!syms || syms->empty()) continue;
         const dc::Symbol& top = syms->front();  // strongest priority first
-        if (!isSigFallbackName(top.name, m.addr)) continue;
+        if (!isSigFallbackName(top.name, h.addr)) continue;
         dc::Symbol sym;
-        sym.addr = m.addr;
+        sym.addr = h.addr;
         sym.name = name;
         sym.kind = dc::SymbolKind::Function;
         sym.size = top.size;
@@ -595,9 +594,9 @@ void applySigNamesToDb(dc::ReprojDb& db, const dc::SigCorpus& corpus,
         sym.src = top.src;
         sym.ord = top.ord;
         if (!db.upsertSymbol(sym)) continue;
-        auto fn = db.getFunction(m.addr);
+        auto fn = db.getFunction(h.addr);
         if (fn && fn->has_value() &&
-            isSigFallbackName((*fn)->name, m.addr)) {
+            isSigFallbackName((*fn)->name, h.addr)) {
             (*fn)->name = name;
             (void)db.upsertFunction(**fn);
         }
@@ -646,12 +645,12 @@ int reprojBuildCore(const CliOptions& opt, const dc::BinaryImage& img,
     // applied ONLY when this invocation runs the analysis — an
     // already-analyzed database may hold analyst renames, so it is left
     // untouched (use --db-rename for explicit edits there).
-    dc::SigCorpus sigCorpus;
-    std::vector<dc::SigMatch> sigMatches;
+    SigCorpusAny sigCorpus;
+    std::vector<SigHit> sigHits;
     const bool sigRequested = !opt.sigPath.empty();
     if (sigRequested) {
         int sigCode = 0;
-        if (!loadSigCorpusFile(opt.sigPath, sigCorpus, sigCode))
+        if (!loadSigCorpusAny(opt.sigPath, sigCorpus, sigCode))
             return sigCode;
         std::unique_ptr<SigCandidateView> sigView;
         const ProgramView* matchView = &view;
@@ -660,13 +659,13 @@ int reprojBuildCore(const CliOptions& opt, const dc::BinaryImage& img,
                 std::make_unique<SigCandidateView>(view, *discovered);
             matchView = sigView.get();
         }
-        auto matchRes = dc::matchSignatures(*matchView, sigCorpus);
-        if (!matchRes) {
+        auto hits = matchSigCorpusAny(*matchView, sigCorpus);
+        if (!hits) {
             std::cerr << "error: --sig " << opt.sigPath << ": "
-                      << matchRes.error << "\n";
+                      << hits.error << "\n";
             return 1;
         }
-        sigMatches = std::move(matchRes.value);
+        sigHits = std::move(*hits);
     }
 
     bool skipImport = false;
@@ -785,11 +784,11 @@ int reprojBuildCore(const CliOptions& opt, const dc::BinaryImage& img,
         }
         // --sig names land only on a database this invocation just
         // analyzed (see the sigRequested comment above).
-        if (sigRequested) applySigNamesToDb(db, sigCorpus, sigMatches);
+        if (sigRequested) applySigHitNamesToDb(db, sigHits);
     }
     const int rc = printTableCounts(db);
     if (sigRequested) {
-        printSigMatches(opt.sigPath, sigCorpus, sigMatches, view.arch());
+        printSigMatchesAny(opt.sigPath, sigCorpus, sigHits, view.arch());
     }
     return rc;
 }

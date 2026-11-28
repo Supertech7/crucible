@@ -20,6 +20,7 @@
 #include "dc/pdb.hpp"
 #include "dc/project.hpp"
 #include "dc/retrace.hpp"
+#include "dc/resig.hpp"
 #include "dc/retypes.hpp"
 #include "dc/riscv.hpp"
 #include "dc/rust.hpp"
@@ -486,6 +487,24 @@ struct CliOptions {
     int maxDepth = -1;
 };
 
+// ---- .resig bundles through the --sig path ----
+// Defined before PipelineContext because ctx.sigCorpusAny stores one.
+// A "DCRS"-magic corpus file loads as dc::ResigBundle and matches via
+// dc::matchResig; everything else stays on the DCSG path
+// (loadSigCorpusFile/matchSignatures). SigHit is the normalized
+// (name, addr, score) row both engines reduce to, so the deferred
+// stderr report and the fallback-rename pass are engine-agnostic.
+struct SigHit {
+    std::string name;      // corpus entry/sig name
+    dc::Addr addr = 0;     // matched function entry
+    double score = 0;
+};
+struct SigCorpusAny {
+    bool isResig = false;
+    dc::SigCorpus dcsg;
+    dc::ResigBundle resig;
+};
+
 // Everything the decompile pipeline derives once per (path, --raw, --load,
 // --rename, --type) combination: the loaded ELF, function discovery, the
 // --load project, applied renames (both discovered copies — see the
@@ -532,12 +551,12 @@ struct PipelineContext {
     // function seeding, and Rust string recovery.
     LanguageInfo langInfo;
 
-    // --sig FILE results (heuristics.cpp): corpus + matches computed once
-    // in buildContext (skipped when --reproj handles --sig itself) and
-    // reported by runPipeline next to the language hint. Empty unless
-    // opt.sigPath was given and the corpus loaded.
-    std::optional<dc::SigCorpus> sigCorpus;
-    std::vector<dc::SigMatch> sigMatches;
+    // --sig FILE results (heuristics.cpp): corpus + normalized hits
+    // computed once in buildContext (skipped when --reproj handles
+    // --sig itself) and reported by runPipeline next to the language
+    // hint. Empty unless opt.sigPath was given and the corpus loaded.
+    std::optional<SigCorpusAny> sigCorpusAny;
+    std::vector<SigHit> sigHits;
 
     // DWARF parse shared between buildContext's .debug_names naming pass
     // and runPipeline's emission-metadata merge (populated lazily: only
@@ -709,6 +728,35 @@ size_t applySigFunctionNames(const dc::SigCorpus& corpus,
                              const std::vector<const dc::ElfSymbol*>& functions,
                              std::vector<dc::ElfSymbol>& discovered,
                              dc::ElfFile* elf);
+
+// .resig variant of the whole --sig FILE path: loadSigCorpusAny sniffs
+// the "DCRS" magic (anything else defers to loadSigCorpusFile),
+// matchSigCorpusAny dispatches to matchResig/matchSignatures and
+// normalizes both into score-sorted SigHit rows, and the
+// summary/report/rename helpers print + apply them with the same
+// "sig: ..." formats and fallback-only rules as the DCSG path.
+bool loadSigCorpusAny(const std::string& path, SigCorpusAny& out,
+                      int& exitCode);
+dc::Result<std::vector<SigHit>> matchSigCorpusAny(
+    const dc::ProgramView& view, const SigCorpusAny& corpus);
+// "sig: FILE: N sigs (M for arch X)" — engine-agnostic summary line.
+std::string sigCorpusAnySummary(const std::string& path,
+                                const SigCorpusAny& corpus,
+                                dc::ArchId arch);
+// Summary + "sig: name @ 0xADDR score=0.NN" lines joined by '\n'.
+std::string formatSigHitReport(const std::string& path,
+                               const SigCorpusAny& corpus,
+                               const std::vector<SigHit>& hits,
+                               dc::ArchId arch);
+void printSigMatchesAny(const std::string& path,
+                        const SigCorpusAny& corpus,
+                        const std::vector<SigHit>& hits, dc::ArchId arch);
+// Renames fallback-named functions to their best-scoring hit name —
+// applySigFunctionNames' rules applied to normalized hits.
+size_t applySigHitNames(const std::vector<SigHit>& hits,
+                        const std::vector<const dc::ElfSymbol*>& functions,
+                        std::vector<dc::ElfSymbol>& discovered,
+                        dc::ElfFile* elf);
 
 // DWARF5 .debug_names -> synthesized-fallback function names
 // (heuristics.cpp). `dwarf` is the parseDwarf result for the loaded ELF;
