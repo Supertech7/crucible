@@ -72,9 +72,15 @@ void MainWindow::buildUi() {
     setWindowTitle(QStringLiteral("re-gui — decompiler workbench"));
     resize(1280, 800);
 
-    // Central decompiler view.
+    // Central decompiler view. Ctrl+click on a call/name token is
+    // goto-definition: the view resolves it and asks us to navigate.
     decompileView_ = new DecompileView(this);
+    decompileView_->setController(controller_);
     setCentralWidget(decompileView_);
+    connect(decompileView_, &DecompileView::gotoDefinition,
+            this, &MainWindow::onGotoDefinition);
+    connect(decompileView_, &DecompileView::gotoDefinitionMissed,
+            this, &MainWindow::onGotoDefinitionMissed);
 
     // Function inventory (left).
     functionsDock_ = new FunctionListDock(this);
@@ -344,6 +350,41 @@ void MainWindow::onXrefActivated(dc::Addr addr) {
     // Jump to the edge's far end: decompile + disassemble the function
     // containing it (functionAt resolves interior addresses).
     onFunctionActivated(addr);
+}
+
+void MainWindow::onGotoDefinition(dc::Addr addr) {
+    if (!controller_->hasImage() || addr == 0) return;
+    // Normalize to the function entry (call tokens can carry interior
+    // or already-entry addresses; functionEntryFor also rejects
+    // non-executable provenance).
+    const dc::Addr entry = controller_->functionEntryFor(addr);
+    if (entry == 0) {
+        statusBar()->showMessage(
+            QStringLiteral("Goto-definition: 0x%1 is not a function")
+                .arg(addr, 0, 16),
+            5000);
+        return;
+    }
+    if (entry == controller_->functionEntryFor(activeAddr_)) {
+        // Ctrl+click on the signature's own name (or a self-call):
+        // already showing it — don't burn a full re-query cycle.
+        statusBar()->showMessage(
+            QStringLiteral("Goto-definition: already viewing 0x%1")
+                .arg(entry, 0, 16),
+            3000);
+        return;
+    }
+    statusBar()->showMessage(
+        QStringLiteral("Goto-definition -> 0x%1").arg(entry, 0, 16),
+        3000);
+    onFunctionActivated(entry);
+}
+
+void MainWindow::onGotoDefinitionMissed(const QString& name) {
+    statusBar()->showMessage(
+        QStringLiteral("Goto-definition: no function named '%1'")
+            .arg(name),
+        5000);
 }
 
 void MainWindow::onCfgBlockActivated(dc::Addr start, dc::Addr end) {

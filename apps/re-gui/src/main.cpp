@@ -333,6 +333,95 @@ int selfTest(int argc, char** argv, const QString& path,
                         static_cast<unsigned long long>(target));
             if (bytes.isEmpty()) ++failures;
         }
+
+        // ---- goto-definition (Ctrl+click on call tokens) ----
+        // Exercises the resolution half of the decompile-view
+        // navigation: WorkspaceController::functionEntryForName for
+        // inventory/sub_<hex>/miss spellings, and
+        // DecompileView::tokenSpanAt for byte-column hit-testing over
+        // the delivered EmitDocument's TokenSpans (the same lookup
+        // DecompileView::resolveTokenAt runs on Ctrl+click).
+        {
+            bool nameOk = false;
+            for (const auto& f : funcs) {
+                if (f.name.isEmpty()) continue;
+                if (controller.functionEntryForName(f.name) == f.addr) {
+                    nameOk = true;
+                    break;
+                }
+            }
+            const bool missOk =
+                controller.functionEntryForName(
+                    QStringLiteral("zz_no_such_function_zzz")) == 0 &&
+                controller.functionEntryForName(QString()) == 0;
+            // "sub_<hex>" (emitter spelling, no 0x) resolves through the
+            // executable-address fallback to the target's entry.
+            const dc::Addr subAddr = controller.functionEntryForName(
+                QStringLiteral("sub_%1").arg(target, 0, 16));
+            const bool subOk =
+                subAddr == controller.functionEntryFor(target);
+
+            // Hit-test every Function token: tokenSpanAt must return
+            // exactly the span it was queried from (edge and middle
+            // columns), and the resolveTokenAt-equivalent lookup
+            // (insnAddr provenance, else name resolution) is counted.
+            int fnTokens = 0, resolved = 0;
+            bool spanOk = true;
+            if (doc) {
+                // Byte offset of each 1-based line start in doc->text.
+                std::vector<size_t> lineStart(1, 0);
+                for (size_t i = 0; i < doc->text.size(); ++i)
+                    if (doc->text[i] == '\n') lineStart.push_back(i + 1);
+                for (const auto& sp : doc->spans) {
+                    if (sp.kind != dc::TokenSpan::Kind::Function)
+                        continue;
+                    if (sp.line < 1 ||
+                        sp.line >
+                            static_cast<int>(lineStart.size()))
+                        continue;
+                    ++fnTokens;
+                    const dc::TokenSpan* hit =
+                        DecompileView::tokenSpanAt(
+                            doc->spans, sp.line, sp.colStart,
+                            dc::TokenSpan::Kind::Function);
+                    const dc::TokenSpan* hitMid =
+                        DecompileView::tokenSpanAt(
+                            doc->spans, sp.line,
+                            sp.colStart +
+                                (sp.colEnd - sp.colStart) / 2,
+                            dc::TokenSpan::Kind::Function);
+                    if (hit != &sp || hitMid != &sp) {
+                        spanOk = false;
+                        break;
+                    }
+                    dc::Addr a = 0;
+                    if (sp.insnAddr != 0)
+                        a = controller.functionEntryFor(sp.insnAddr);
+                    if (a == 0) {
+                        const size_t ls = lineStart[sp.line - 1];
+                        size_t le = doc->text.find('\n', ls);
+                        if (le == std::string::npos)
+                            le = doc->text.size();
+                        if (sp.colEnd <= le - ls &&
+                            sp.colEnd > sp.colStart) {
+                            const std::string tok = doc->text.substr(
+                                ls + sp.colStart,
+                                sp.colEnd - sp.colStart);
+                            a = controller.functionEntryForName(
+                                QString::fromUtf8(tok.data(),
+                                                  tok.size()));
+                        }
+                    }
+                    if (a != 0) ++resolved;
+                }
+            }
+            std::printf("selftest: goto-def name-ok=%d miss-ok=%d "
+                        "sub-ok=%d fn-tokens=%d resolved=%d span-ok=%d\n",
+                        nameOk ? 1 : 0, missOk ? 1 : 0, subOk ? 1 : 0,
+                        fnTokens, resolved, spanOk ? 1 : 0);
+            if (!nameOk || !missOk || !subOk || !spanOk || fnTokens == 0)
+                ++failures;
+        }
     } else {
         std::fprintf(stderr, "selftest: no functions found\n");
         ++failures;
@@ -1014,6 +1103,97 @@ int selfTestGui(int argc, char** argv, const QString& path) {
         }
         if (!foundOk || !toggledOk || !refreshOk || !resyncOk)
             ++failures;
+    }
+
+    // ---- goto-definition navigation ----
+    // Drives the Ctrl+click path end-to-end minus the synthesized
+    // mouse event: pick a Function token from the live document,
+    // resolve it the same way DecompileView::resolveTokenAt does
+    // (insnAddr provenance first, else functionEntryForName), emit
+    // gotoDefinition, and verify MainWindow navigates — documentSerial
+    // bumps and the title becomes the target's "0x<hex>". Also emits
+    // gotoDefinitionMissed to cover the status-bar hint path.
+    {
+        auto* dv = window.findChild<DecompileView*>();
+        // Find a function with at least one resolvable outgoing call:
+        // xrefsFor's callee rows come from the lifted IR (no analyzer
+        // dependency). Bounded scan — callees are plentiful in any
+        // real image; images with zero call edges skip gracefully.
+        dc::Addr callerAddr = 0;
+        const int scanMax = std::min<int>(funcs.size(), 32);
+        for (int i = 0; i < scanMax && callerAddr == 0; ++i) {
+            for (const auto& x : ctl->xrefsFor(funcs[i].addr)) {
+                if (x.direction != QLatin1String("callee") ||
+                    x.jumpTo == 0)
+                    continue;
+                const dc::Addr e = ctl->functionEntryFor(x.jumpTo);
+                if (e != 0 && e != funcs[i].addr) {
+                    callerAddr = funcs[i].addr;
+                    break;
+                }
+            }
+        }
+        // Show that caller so its decompile doc carries call tokens.
+        if (callerAddr != 0 && dv) {
+            const quint64 sAct = dv->documentSerial();
+            funcsDock->functionActivated(callerAddr);
+            waitFor([&] {
+                return dv->documentSerial() != sAct &&
+                       !dv->toPlainText().isEmpty();
+            }, 120000);
+        }
+        const dc::Addr activeEntry =
+            callerAddr != 0 ? ctl->functionEntryFor(callerAddr) : 0;
+        dc::Addr dest = 0;
+        QString destTok;
+        if (dv && !dv->tokenSpans().empty() && activeEntry != 0) {
+            const QStringList lines = dv->toPlainText().split('\n');
+            for (const auto& sp : dv->tokenSpans()) {
+                if (sp.kind != dc::TokenSpan::Kind::Function) continue;
+                if (sp.line < 1 || sp.line > lines.size()) continue;
+                const QByteArray u8 = lines[sp.line - 1].toUtf8();
+                if (sp.colEnd <= sp.colStart || sp.colEnd > u8.size())
+                    continue;
+                const QString tok = QString::fromUtf8(
+                    u8.constData() + sp.colStart,
+                    sp.colEnd - sp.colStart);
+                dc::Addr a = 0;
+                if (sp.insnAddr != 0)
+                    a = ctl->functionEntryFor(sp.insnAddr);
+                if (a == 0) a = ctl->functionEntryForName(tok);
+                if (a != 0 && a != activeEntry) {
+                    dest = a;
+                    destTok = tok;
+                    break;
+                }
+            }
+        }
+        bool navOk = false;
+        if (dest != 0) {
+            const quint64 s0 = dv->documentSerial();
+            const QString wantTitle =
+                QStringLiteral("0x%1").arg(dest, 0, 16);
+            dv->gotoDefinition(dest);  // direct emit, like row clicks
+            navOk = waitFor(
+                [&] {
+                    return dv->documentSerial() != s0 &&
+                           dv->currentTitle() == wantTitle;
+                },
+                120000);
+        }
+        if (dv) dv->gotoDefinitionMissed(QStringLiteral("zz_no_such_fn"));
+        std::printf("selftest-gui: goto-def caller=0x%llx token='%s' "
+                    "-> 0x%llx nav=%d\n",
+                    static_cast<unsigned long long>(callerAddr),
+                    destTok.toUtf8().constData(),
+                    static_cast<unsigned long long>(dest),
+                    navOk ? 1 : 0);
+        if (callerAddr == 0) {
+            std::printf("selftest-gui: no outgoing call edge found, "
+                        "skipping goto-def nav\n");
+        } else if (dest == 0 || !navOk) {
+            ++failures;
+        }
     }
 
     // ---- decompile-all export ----

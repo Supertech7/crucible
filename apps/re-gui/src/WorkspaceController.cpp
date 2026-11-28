@@ -516,6 +516,57 @@ dc::Addr WorkspaceController::functionEntryFor(dc::Addr addr) const {
     return functionSeed(addr, &sym, &err) ? sym.value : 0;
 }
 
+dc::Addr WorkspaceController::functionEntryForName(
+    const QString& name) const {
+    if (!view_) return 0;
+    const QString t = name.trimmed();
+    if (t.isEmpty()) return 0;
+
+    const auto funcs = functions();
+    for (const auto& f : funcs) {
+        if (f.name == t) return f.addr;
+    }
+    // Unique substring fallback (same rule as the Compare dialog's
+    // resolveFunctionRef): ambiguous partial names resolve to nothing.
+    dc::Addr found = 0;
+    int hits = 0;
+    for (const auto& f : funcs) {
+        if (f.name.contains(t, Qt::CaseInsensitive)) {
+            found = f.addr;
+            ++hits;
+        }
+    }
+    if (hits == 1) return found;
+
+    // Address-derived fallback spellings. The emitter prints
+    // "sub_<hex>" (hexDigits, no 0x prefix); the inventory fallback
+    // prints "sub_0x<hex>"; elf.cpp's unnamed-symbol fallback is
+    // "sub_<dec>". Hex is tried first (the common emitter spelling);
+    // the candidate must be an executable address — functionEntryFor
+    // then normalizes it to the function entry.
+    if (t.startsWith(QLatin1String("sub_"))) {
+        QString digits = t.mid(4);
+        bool had0x = digits.startsWith(QLatin1String("0x")) ||
+                     digits.startsWith(QLatin1String("0X"));
+        if (had0x) digits = digits.mid(2);
+        // "0x"-prefixed spellings are hex-only; bare spellings try hex
+        // (the emitter's form) then decimal (elf.cpp's sub_<dec>).
+        const int bases[] = {16, 10};
+        const int nBases = had0x ? 1 : 2;
+        for (int i = 0; i < nBases; ++i) {
+            const int base = bases[i];
+            bool ok = false;
+            const qulonglong v = digits.toULongLong(&ok, base);
+            if (!ok || v == 0) continue;
+            const dc::Addr addr = static_cast<dc::Addr>(v);
+            if (!view_->isExecutableAddress(addr)) continue;
+            const dc::Addr entry = functionEntryFor(addr);
+            if (entry != 0) return entry;
+        }
+    }
+    return 0;
+}
+
 bool WorkspaceController::hasMutableSymbols() const {
     return view_ != nullptr &&
            dynamic_cast<dc::ElfFile*>(view_) != nullptr;

@@ -286,6 +286,18 @@ public:
     // `addr` itself (the synthesized sub_<addr> case), everything else
     // returns 0. Cheap — symbol-table lookups only, no lifting.
     dc::Addr functionEntryFor(dc::Addr addr) const;
+
+    // Resolves a C identifier printed by the emitter to a function
+    // entry — the goto-definition lookup behind the decompile view's
+    // Ctrl+click. Exact match against the session-aware inventory
+    // names (functions(), overrides applied) wins; a unique
+    // case-insensitive substring match is the fallback, mirroring the
+    // Compare dialog's reference resolution. The address-derived
+    // fallback spellings — "sub_<hex>" (emitter), "sub_0x<hex>"
+    // (inventory), "sub_<dec>" (unnamed-symbol fallback) — parse to an
+    // address that must be executable. Returns 0 when nothing
+    // resolves. Cheap — symbol tables only, no lifting.
+    dc::Addr functionEntryForName(const QString& name) const;
     // True when the active view exposes mutable symbol tables
     // (ElfFile / ELF32): renameFunction edits flow into decompile
     // output. False for ImageProgramView-backed images (ELF64/PE/

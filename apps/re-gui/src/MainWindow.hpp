@@ -85,6 +85,11 @@ private slots:
     void onFunctionActivated(dc::Addr addr);
     void onStringActivated(dc::Addr addr);
     void onXrefActivated(dc::Addr addr);
+    // DecompileView Ctrl+click: `addr` is the resolved function entry
+    // candidate (normalized + validated here); `name` is the token
+    // text that failed to resolve.
+    void onGotoDefinition(dc::Addr addr);
+    void onGotoDefinitionMissed(const QString& name);
     void onCfgBlockActivated(dc::Addr start, dc::Addr end);
     void onAnalysisFinished(bool ok, const QString& error);
     void onImageLoaded(const QString& path);
