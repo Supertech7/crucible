@@ -86,10 +86,20 @@ std::string typeName(const TypeMap* types, uint32_t reg,
 // or `union NAME` plus the pointer suffix in emitter style (` *`, ` **`).
 // Anything else (builtins, unknown names, arrays, empty input) returns
 // the spelling unchanged, so callers can apply it unconditionally.
-// Only aggregates are name-indexed; typedefs/enums interned into
-// DwarfTypes::tf keep whatever spelling the caller supplied.
+// Only aggregates are name-indexed in byName; `enum NAME` spellings
+// resolve through DwarfTypes::enums (sanitized tag, same pointer-suffix
+// handling); other typedefs/enums interned into DwarfTypes::tf keep
+// whatever spelling the caller supplied.
 std::string dwarfTypeSpelling(const DwarfTypes* dt,
                               const std::string& spelling);
+// `enum Tag { A = v, ... };` declarations for every DwarfTypes::enums
+// entry referenced by `spellings` (each canonicalized through
+// dwarfTypeSpelling, so `enum Color`, `Color *`, member types, etc. all
+// count). Sorted by tag for determinism; "" when none are referenced.
+// Emitted at program scope by emitProgram only — emitFunction output
+// has no top-level decl section.
+std::string dwarfEnumDeclText(const DwarfTypes* dt,
+                              const std::vector<std::string>& spellings);
 bool isPtrType(const std::string& t);
 int ptrElemSize(const std::string& t);
 

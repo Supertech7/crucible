@@ -363,15 +363,82 @@ std::string dwarfTypeSpelling(const DwarfTypes* dt,
     rtrim(name);
     if (name.empty()) return spelling;
     const auto it = dt->byName.find(name);
-    if (it == dt->byName.end() || !dt->tf.valid(it->second))
-        return spelling;
-    // typeName yields the canonical `struct NAME`/`union NAME` spelling;
-    // re-append the pointer suffix in emitter style (` *`, ` **`).
-    std::string out = dt->tf.typeName(it->second);
-    if (stars > 0) {
-        out += ' ';
-        out.append(static_cast<size_t>(stars), '*');
+    if (it != dt->byName.end() && dt->tf.valid(it->second)) {
+        // typeName yields the canonical `struct NAME`/`union NAME`
+        // spelling; re-append the pointer suffix in emitter style
+        // (` *`, ` **`).
+        std::string out = dt->tf.typeName(it->second);
+        if (stars > 0) {
+            out += ' ';
+            out.append(static_cast<size_t>(stars), '*');
+        }
+        return out;
     }
+    // DWARF enums: `enum NAME`/`NAME` spellings canonicalize to the
+    // sanitized tag so declarations and uses agree even when the DWARF
+    // name needed cleanup (keywords, non-identifier characters).
+    const auto eit = dt->enums.find(name);
+    if (eit != dt->enums.end()) {
+        std::string out = "enum " + sanitizeName(eit->second.name);
+        if (stars > 0) {
+            out += ' ';
+            out.append(static_cast<size_t>(stars), '*');
+        }
+        return out;
+    }
+    return spelling;
+}
+
+// See emit_internal.hpp. Collects the sanitized tags of every
+// DwarfTypes::enums entry some spelling resolves to, then prints one
+// `enum Tag { ... };` per referenced enum in tag order.
+std::string dwarfEnumDeclText(const DwarfTypes* dt,
+                              const std::vector<std::string>& spellings) {
+    if (!dt || dt->enums.empty() || spellings.empty()) return "";
+    std::set<std::string> wanted;
+    for (const std::string& s : spellings) {
+        const std::string c = dwarfTypeSpelling(dt, s);
+        if (c.rfind("enum ", 0) != 0) continue;
+        // `enum Tag`, `enum Tag *`, `enum Tag[4]` all reduce to the tag:
+        // keep the leading identifier run of the post-keyword text.
+        std::string tag = c.substr(5);
+        size_t cut = 0;
+        while (cut < tag.size() &&
+               (std::isalnum(static_cast<unsigned char>(tag[cut])) ||
+                tag[cut] == '_'))
+            ++cut;
+        tag.resize(cut);
+        if (!tag.empty()) wanted.insert(tag);
+    }
+    if (wanted.empty()) return "";
+    std::vector<const DwarfEnum*> picked;
+    for (const auto& [raw, e] : dt->enums) {
+        (void)raw;
+        if (wanted.count(sanitizeName(e.name))) picked.push_back(&e);
+    }
+    if (picked.empty()) return "";
+    std::sort(picked.begin(), picked.end(),
+              [](const DwarfEnum* a, const DwarfEnum* b) {
+                  return sanitizeName(a->name) < sanitizeName(b->name);
+              });
+    std::string out;
+    for (const DwarfEnum* e : picked) {
+        out += "enum " + sanitizeName(e->name) + " {\n";
+        // Member names must be unique within the emitted enum;
+        // crafted DWARF could repeat one (or collide after sanitize).
+        std::unordered_set<std::string> used;
+        for (const DwarfEnumMember& m : e->members) {
+            std::string en = sanitizeName(m.name);
+            const std::string base = en;
+            for (int n = 2; !used.insert(en).second; ++n)
+                en = base + "_" + std::to_string(n);
+            // Explicit initializers always: DWARF values are absolute,
+            // and sparse/negative enumerators stay faithful.
+            out += "  " + en + " = " + std::to_string(m.value) + ",\n";
+        }
+        out += "};\n";
+    }
+    out += "\n";
     return out;
 }
 

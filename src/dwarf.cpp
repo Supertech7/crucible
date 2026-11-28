@@ -40,6 +40,7 @@ constexpr uint64_t kTagVariable = 0x34;
 constexpr uint64_t kTagVolatileType = 0x35;
 constexpr uint64_t kTagRestrictType = 0x37;
 constexpr uint64_t kTagUnspecifiedType = 0x3f;
+constexpr uint64_t kTagEnumerator = 0x28;
 
 // Attributes we interpret.
 constexpr uint64_t kAttrName = 0x03;
@@ -72,6 +73,7 @@ constexpr uint64_t kAttrRnglistsBase = 0x74;    // DWARF5 .debug_rnglists
 constexpr uint64_t kAttrFrameBase = 0x40;       // CU/subprogram frame base
 constexpr uint64_t kAttrDwoName = 0x76;         // DWARF5 split-DWARF .dwo file
 constexpr uint64_t kAttrGNUdwoName = 0x2130;    // GNU variant (DWARF4 .dwo)
+constexpr uint64_t kAttrConstValue = 0x1c;      // DW_TAG_enumerator
 
 // DW_AT_encoding values (DW_ATE_*); verified against readelf output:
 // signed=5, unsigned=7, unsigned char=8.
@@ -646,6 +648,9 @@ std::string resolveType(const CuContext& cu, uint32_t off, int depth,
             if (elem == "int16_t" || elem == "uint16_t") return "uint16_t *";
             if (elem == "int32_t" || elem == "uint32_t") return "int32_t *";
             if (elem == "int64_t" || elem == "uint64_t") return "int64_t *";
+            // Pointer to a named enum: `enum E *` (the emitter declares
+            // the enum from DwarfTypes::enums).
+            if (elem.rfind("enum ", 0) == 0) return elem + " *";
             return {};
         }
         case kTagStructureType:
@@ -668,7 +673,45 @@ std::string resolveType(const CuContext& cu, uint32_t off, int depth,
             if (elem == "int16_t" || elem == "uint16_t") return "uint16_t *";
             if (elem == "int32_t" || elem == "uint32_t") return "int32_t *";
             if (elem == "int64_t" || elem == "uint64_t") return "int64_t *";
+            if (elem.rfind("enum ", 0) == 0) return elem + " *";
             return {};
+        }
+        case kTagEnumerationType: {
+            // A named enum with at least one DW_TAG_enumerator child
+            // prints as `enum Name`; DwarfTypes::enums carries the
+            // declaration the emitter prints for it. Memberless or
+            // anonymous enums degrade to the underlying integer type
+            // (DW_AT_type when present, else a byte_size-derived int).
+            // (aggregateName/attrU64 are defined below resolveType; read
+            // the attributes directly here.)
+            std::string nm;
+            const auto nameIt = d->attrs.find(kAttrName);
+            if (nameIt != d->attrs.end()) nm = resolveStr(cu, nameIt->second);
+            if (!nm.empty()) {
+                const auto cit = cu.children.find(d->offset);
+                if (cit != cu.children.end()) {
+                    for (uint32_t ci : cit->second) {
+                        if (cu.dies[ci].tag == kTagEnumerator)
+                            return "enum " + nm;
+                    }
+                }
+            }
+            const uint32_t et = typeAttrRef(*d);
+            if (et != 0xffffffffu) {
+                const std::string u =
+                    resolveType(cu, et, depth + 1, visiting);
+                if (!u.empty()) return u;
+            }
+            uint64_t esz = 0;
+            const auto bsIt = d->attrs.find(kAttrByteSize);
+            if (bsIt != d->attrs.end() && bsIt->second.kind == AttrKind::U64)
+                esz = bsIt->second.u;
+            switch (esz) {
+                case 1: return "int8_t";
+                case 2: return "int16_t";
+                case 8: return "int64_t";
+                default: return "int32_t";
+            }
         }
         default:
             return {};
@@ -1269,6 +1312,99 @@ struct DwarfTypeCtx {
     }
 };
 
+// DW_AT_const_value of a DW_TAG_enumerator -> int64. The stored U64 is
+// the constant's raw bits: sdata/implicit_const forms already carry a
+// sign-extended 64-bit pattern while dataN forms are zero-extended.
+// Masking to the enum's underlying width and sign-extending when that
+// type is signed makes both forms decode correctly (`data1 0xff` reads
+// -1 for a signed-char enum, 255 for an unsigned-char one).
+int64_t enumConstValue(const TypeFactory& tf, TypeId underlying,
+                       uint64_t raw, int64_t byteSize) {
+    unsigned w = 0;
+    bool sign = true;  // C enums default to (signed) int
+    const TypeId r = tf.resolve(underlying);
+    if (tf.valid(r) && tf.kind(r) == TypeKind::Int) {
+        w = tf.type(r).widthBits;
+        sign = tf.type(r).isSigned;
+    } else if (byteSize >= 1 && byteSize <= 8) {
+        w = static_cast<unsigned>(byteSize) * 8;
+    }
+    if (w == 0 || w > 64) w = 32;
+    const uint64_t mask =
+        w >= 64 ? ~uint64_t{0} : ((uint64_t{1} << w) - 1);
+    uint64_t v = raw & mask;
+    if (sign && w < 64 && ((v >> (w - 1)) & 1) != 0) v |= ~mask;
+    return static_cast<int64_t>(v);
+}
+
+// Enum pass of buildCuTypes: named DW_TAG_enumeration_type DIEs ->
+// DwarfTypes::enums. The TypeFactory Enum node (interned lazily through
+// enumTypeId, which also covers enums no member type references) models
+// only name+underlying; this table adds the enumerator names/values the
+// emitter needs to print `enum Tag { ... };` declarations. First
+// definition wins across CUs, matching byName's collapse rule.
+// Memberless enums are skipped — they have no printable declaration and
+// resolveType degrades their spellings to the underlying integer.
+void collectCuEnums(DwarfInfo& info, const CuContext& cu,
+                    DwarfTypeCtx& ctx) {
+    constexpr size_t kMaxEnumMembers = 4096;
+    for (const auto& d : cu.dies) {
+        if (d.tag != kTagEnumerationType) continue;
+        const std::string nm = aggregateName(cu, d);
+        if (nm.empty() || info.types.enums.count(nm)) continue;
+        int64_t byteSize = -1;
+        const auto bs = d.attrs.find(kAttrByteSize);
+        if (bs != d.attrs.end() && bs->second.kind == AttrKind::U64 &&
+            bs->second.u <=
+                static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+            byteSize = static_cast<int64_t>(bs->second.u);
+        DwarfEnum en;
+        en.name = nm;
+        en.byteSize = byteSize;
+        // Intern the enum into the lattice (also covers enums unreachable
+        // from any member type) and recover the underlying spelling.
+        std::unordered_set<uint32_t> visiting;
+        const TypeId eid = ctx.enumTypeId(d, 0, visiting);
+        TypeId underlying = kInvalidTypeId;
+        if (ctx.tf.valid(eid) && ctx.tf.kind(eid) == TypeKind::Enum)
+            underlying = ctx.tf.type(eid).child;
+        if (ctx.tf.valid(underlying))
+            en.underlying = ctx.tf.typeName(underlying);
+        const auto cit = cu.children.find(d.offset);
+        if (cit != cu.children.end()) {
+            std::unordered_set<std::string> seen;
+            int64_t next = 0;  // implicit value: previous + 1 (first: 0)
+            for (uint32_t ci : cit->second) {
+                const Die& ed = cu.dies[ci];
+                if (ed.tag != kTagEnumerator) continue;
+                if (en.members.size() >= kMaxEnumMembers) break;
+                const auto mn = ed.attrs.find(kAttrName);
+                if (mn == ed.attrs.end()) continue;
+                const std::string mname = resolveStr(cu, mn->second);
+                if (mname.empty() || !seen.insert(mname).second) continue;
+                const auto cv = ed.attrs.find(kAttrConstValue);
+                int64_t value = next;
+                if (cv != ed.attrs.end() &&
+                    cv->second.kind == AttrKind::U64) {
+                    value = enumConstValue(ctx.tf, underlying, cv->second.u,
+                                           byteSize);
+                }
+                // Saturate instead of overflowing on INT64_MAX so a
+                // crafted const_value cannot wrap the implicit sequence.
+                next = value == std::numeric_limits<int64_t>::max()
+                           ? value
+                           : value + 1;
+                DwarfEnumMember em;
+                em.name = std::move(mname);
+                em.value = value;
+                en.members.push_back(std::move(em));
+            }
+        }
+        if (en.members.empty()) continue;
+        info.types.enums.emplace(nm, std::move(en));
+    }
+}
+
 // Builds DwarfInfo::types for one CU's aggregate DIEs. Called from
 // parseDwarfSections while `cu` is alive; aggregates referenced but defined
 // in a later CU still resolve through the shared byName map.
@@ -1278,6 +1414,9 @@ void buildCuTypes(DwarfInfo& info, const CuContext& cu) {
     // Pass 1: forward shells for every named aggregate DIE.
     for (const auto& d : cu.dies)
         if (ctx.isNamedAggregate(d)) ctx.shellFor(d);
+    // Enum recovery is independent of aggregates — run it even when the
+    // CU carries no named struct/union/class DIEs.
+    collectCuEnums(info, cu, ctx);
     if (ctx.die2id.empty()) return;
     // Pass 2: complete definition DIEs. Declaration-only DIEs
     // (`struct S;`) carry neither byte_size nor member children and stay

@@ -172,6 +172,30 @@ struct DwarfClassInfo {
     std::string vtableMember;
 };
 
+// One DW_TAG_enumerator child of a DW_TAG_enumeration_type DIE:
+// `name` is the enumerator identifier, `value` its DW_AT_const_value
+// decoded to int64 (sign-extended from the enum's underlying width;
+// absent const_value means previous enumerator + 1, first = 0).
+struct DwarfEnumMember {
+    std::string name;
+    int64_t value = 0;
+};
+
+// One named DW_TAG_enumeration_type DIE with at least one
+// DW_TAG_enumerator child: the tag name plus its enumerator list in
+// declaration order. `byteSize` is DW_AT_byte_size (-1 = unknown) and
+// `underlying` the canonical TypeFactory spelling of the enum's integer
+// type ("" when unresolved) — informational only; C enum declarations
+// do not carry an underlying type. Memberless or anonymous enums are
+// not recorded (no printable declaration; resolveType degrades their
+// spellings to the underlying integer).
+struct DwarfEnum {
+    std::string name;
+    int64_t byteSize = -1;
+    std::string underlying;
+    std::vector<DwarfEnumMember> members;
+};
+
 // Phase-3 type lattice view of the aggregate DIEs: every named
 // struct/union/class DIE is interned into `tf` as a TypeFactory
 // Struct/Union with real member TypeIds (base types, pointers, arrays,
@@ -187,16 +211,26 @@ struct DwarfClassInfo {
 // are interned too; member-function signatures are NOT modeled
 // (DwarfClassInfo::memberFunctions keeps the names only).
 //
+// `enums` is the enumeration counterpart: named DW_TAG_enumeration_type
+// DIEs keyed by tag name (raw DWARF spelling; same-name tags across
+// CUs/namespaces collapse to the first definition, matching byName).
+// Each is also interned as a TypeFactory Enum node (reachable through
+// member types), but Enum records model only name+underlying — the
+// enumerator names/values live here. The emitter prints
+// `enum <name> { ... };` declarations from this table so `enum X` type
+// spellings produced by resolveType have a definition in the output.
+//
 // This is the global (non-function-scoped) counterpart of the per-
 // parameter DwarfParam::structMembers path: consumers that want emitter
 // StructOverride layouts should convert DwarfClassInfo::members (or the
 // TypeFactory record via typeName/memberIndexAt) rather than re-walk
-// DWARF. There is currently no emit-side consumer of `types` — wiring it
-// into StructMap/StructOverrides is CLI-layer work.
+// DWARF.
 struct DwarfTypes {
     TypeFactory tf;
     // Tag name -> interned aggregate TypeId (Struct or Union).
     std::unordered_map<std::string, TypeId> byName;
+    // Tag name -> recovered enum declaration (see DwarfEnum).
+    std::unordered_map<std::string, DwarfEnum> enums;
 
     const TypeId* find(const std::string& name) const {
         const auto it = byName.find(name);

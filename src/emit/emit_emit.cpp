@@ -4337,6 +4337,44 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
            "). Pseudocode, not guaranteed to recompile. */\n";
     out += "#include <stdint.h>\n#include <math.h>\n#include <string.h>\n\n";
 
+    // DWARF enum declarations: only enums actually named by a recovered
+    // type spelling are emitted (demand-driven like the FP/atomic
+    // helpers below). Spellings come from every channel that can carry
+    // an `enum X` type: signature overrides (DWARF/--type params and
+    // return types), struct-member overrides, and frame slots.
+    if (dwarfTypes) {
+        std::vector<std::string> enumSpellings;
+        if (typeOverrides) {
+            for (const auto& [addr, o] : *typeOverrides) {
+                (void)addr;
+                if (!o.retType.empty()) enumSpellings.push_back(o.retType);
+                for (const auto& p : o.params)
+                    if (!p.empty()) enumSpellings.push_back(p);
+            }
+        }
+        if (structOverrides) {
+            for (const auto& [addr, regs] : *structOverrides) {
+                (void)addr;
+                for (const auto& [reg, so] : regs) {
+                    (void)reg;
+                    for (const auto& m : so.members)
+                        if (!m.type.empty()) enumSpellings.push_back(m.type);
+                }
+            }
+        }
+        if (frameSlots) {
+            for (const auto& [addr, slots] : *frameSlots) {
+                (void)addr;
+                for (const auto& s : slots) {
+                    if (!s.type.empty()) enumSpellings.push_back(s.type);
+                    for (const auto& m : s.structMembers)
+                        if (!m.type.empty()) enumSpellings.push_back(m.type);
+                }
+            }
+        }
+        out += dwarfEnumDeclText(dwarfTypes, enumSpellings);
+    }
+
     // FP helpers are emitted only when some function actually uses the FP
     // register file or FP-typed memory ops — keeps integer-only output clean.
     const auto exprUsesFp = [](const ExprPtr& e, auto&& self) -> bool {

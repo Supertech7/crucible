@@ -4,6 +4,7 @@
 // shared dc_tests harness.
 
 #include "dc/dwarf.hpp"
+#include "dc/emit.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -3596,6 +3597,365 @@ void testLocExprRecovery() {
 
 }  // namespace
 
+// ---- DWARF enum recovery (DW_TAG_enumeration_type/enumerator) ----------
+//
+// String pool for the enum CU.
+struct EnumStrs {
+    std::vector<uint8_t> b;
+    uint32_t cuC = 0, integer = 0, uchar = 0;
+    uint32_t colorT = 0, signedT = 0, u8T = 0, emptyT = 0, seqT = 0;
+    uint32_t unusedT = 0, st = 0, pick = 0;
+    uint32_t red = 0, green = 0, blue = 0, neg = 0, zero = 0, big = 0;
+    uint32_t lo = 0, hi = 0, a = 0, bb = 0, c = 0, x = 0, q = 0;
+    uint32_t s = 0, p = 0, e = 0;
+    EnumStrs() {
+        auto add = [&](const char* str) {
+            const uint32_t off = static_cast<uint32_t>(b.size());
+            for (const char* q = str; *q; ++q)
+                b.push_back(static_cast<uint8_t>(*q));
+            b.push_back(0);
+            return off;
+        };
+        cuC = add("cu.c"); integer = add("int"); uchar = add("unsigned char");
+        colorT = add("Color"); signedT = add("Signed"); u8T = add("U8");
+        emptyT = add("Empty"); seqT = add("Seq"); unusedT = add("Unused");
+        st = add("S"); pick = add("pick");
+        red = add("RED"); green = add("GREEN"); blue = add("BLUE");
+        neg = add("NEG"); zero = add("ZERO"); big = add("BIG");
+        lo = add("LO"); hi = add("HI");
+        a = add("A"); bb = add("B"); c = add("C"); x = add("X"); q = add("Q");
+        s = add("s"); p = add("p"); e = add("e");
+    }
+};
+
+// Abbrev table for the enum CU (DWARF4):
+//   1 compile_unit(children)     2 base_type
+//   3 pointer_type(type)         4 enumeration_type(children,name,size,type)
+//   5 enumeration_type(children,name,size)   (no DW_AT_type)
+//   6 enumeration_type(children,size,type)   (anonymous)
+//   7 enumerator(name,const_value sdata)
+//   8 enumerator(name,const_value data1)
+//   9 enumerator(name,const_value data2)
+//  10 enumerator(name)                     (implicit value)
+//  11 structure_type(children,name,size)  12 member(name,type,loc)
+//  13 subprogram(children)                14 formal_parameter
+std::vector<uint8_t> makeEnumAbbrev() {
+    Buf b;
+    b.uleb(1); b.uleb(0x11); b.u8(1);                    // compile_unit
+    pair(b, 0x03, 0x0e);                                 // name strp
+    pair(b, 0, 0);
+    b.uleb(2); b.uleb(0x24); b.u8(0);                    // base_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b);            // name, byte_size
+    pair(b, 0x3e, 0x0b);                                 // encoding
+    pair(b, 0, 0);
+    b.uleb(3); b.uleb(0x0f); b.u8(0);                    // pointer_type
+    pair(b, 0x49, 0x13);                                 // type ref4
+    pair(b, 0, 0);
+    b.uleb(4); b.uleb(0x04); b.u8(1);                    // enumeration_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b);            // name, byte_size
+    pair(b, 0x49, 0x13);                                 // type ref4
+    pair(b, 0, 0);
+    b.uleb(5); b.uleb(0x04); b.u8(1);                    // enumeration_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b);
+    pair(b, 0, 0);
+    b.uleb(6); b.uleb(0x04); b.u8(1);                    // enumeration_type
+    pair(b, 0x0b, 0x0b); pair(b, 0x49, 0x13);            // size, type
+    pair(b, 0, 0);
+    b.uleb(7); b.uleb(0x28); b.u8(0);                    // enumerator sdata
+    pair(b, 0x03, 0x0e); pair(b, 0x1c, 0x0d);
+    pair(b, 0, 0);
+    b.uleb(8); b.uleb(0x28); b.u8(0);                    // enumerator data1
+    pair(b, 0x03, 0x0e); pair(b, 0x1c, 0x0b);
+    pair(b, 0, 0);
+    b.uleb(9); b.uleb(0x28); b.u8(0);                    // enumerator data2
+    pair(b, 0x03, 0x0e); pair(b, 0x1c, 0x05);
+    pair(b, 0, 0);
+    b.uleb(10); b.uleb(0x28); b.u8(0);                   // enumerator implicit
+    pair(b, 0x03, 0x0e);
+    pair(b, 0, 0);
+    b.uleb(11); b.uleb(0x13); b.u8(1);                   // structure_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b);
+    pair(b, 0, 0);
+    b.uleb(12); b.uleb(0x0d); b.u8(0);                   // member
+    pair(b, 0x03, 0x0e); pair(b, 0x49, 0x13); pair(b, 0x38, 0x0b);
+    pair(b, 0, 0);
+    b.uleb(13); b.uleb(0x2e); b.u8(1);                   // subprogram
+    pair(b, 0x11, 0x01); pair(b, 0x12, 0x06); pair(b, 0x49, 0x13);
+    pair(b, 0, 0);
+    b.uleb(14); b.uleb(0x05); b.u8(0);                   // formal_parameter
+    pair(b, 0x03, 0x0e); pair(b, 0x49, 0x13); pair(b, 0x02, 0x18);
+    pair(b, 0, 0);
+    b.uleb(0);
+    return b.b;
+}
+
+// One CU (RV32): base types int/unsigned char; enums Color{RED=0,
+// GREEN=1, BLUE=2}, Signed{NEG=-5, ZERO=0, BIG=300}, U8{LO=0, HI=200},
+// Empty (memberless), Seq{A,B,C implicit}, Unused{Q=9}, and an anonymous
+// enum; struct S { Color c@0; Signed s@4 }; Signed *; and
+// pick(Color c, Signed *p, Empty e) -> Color at [0x2000,0x2020).
+std::vector<uint8_t> makeEnumInfo(const EnumStrs& ss) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0); b.u16(4); b.u32(0); b.u8(4);               // v4 header
+    b.uleb(1); b.u32(ss.cuC);                            // CU DIE
+    const size_t intDie = b.tell();
+    b.uleb(2); b.u32(ss.integer); b.u8(4); b.u8(5);      // int
+    const size_t ucharDie = b.tell();
+    b.uleb(2); b.u32(ss.uchar); b.u8(1); b.u8(8);        // unsigned char
+    const size_t colorDie = b.tell();
+    b.uleb(4); b.u32(ss.colorT); b.u8(4);
+    const size_t colorTy = b.tell(); b.u32(0);           // -> int
+    b.uleb(8); b.u32(ss.red); b.u8(0);
+    b.uleb(8); b.u32(ss.green); b.u8(1);
+    b.uleb(8); b.u32(ss.blue); b.u8(2);
+    b.u8(0);                                             // end Color
+    const size_t signedDie = b.tell();
+    b.uleb(4); b.u32(ss.signedT); b.u8(4);
+    const size_t signedTy = b.tell(); b.u32(0);          // -> int
+    b.uleb(7); b.u32(ss.neg); b.sleb(-5);                // NEG = -5
+    b.uleb(8); b.u32(ss.zero); b.u8(0);                  // ZERO = 0
+    b.uleb(9); b.u32(ss.big); b.u16(300);                // BIG = 300
+    b.u8(0);                                             // end Signed
+    const size_t u8Die = b.tell();
+    b.uleb(4); b.u32(ss.u8T); b.u8(1);
+    const size_t u8Ty = b.tell(); b.u32(0);              // -> unsigned char
+    b.uleb(8); b.u32(ss.lo); b.u8(0);                    // LO = 0
+    b.uleb(8); b.u32(ss.hi); b.u8(200);                  // HI = 200
+    b.u8(0);                                             // end U8
+    const size_t emptyDie = b.tell();
+    b.uleb(5); b.u32(ss.emptyT); b.u8(4);                // Empty (no type)
+    b.u8(0);                                             // no enumerator children
+    const size_t seqDie = b.tell();
+    b.uleb(4); b.u32(ss.seqT); b.u8(4);
+    const size_t seqTy = b.tell(); b.u32(0);             // -> int
+    b.uleb(10); b.u32(ss.a);                             // A = 0 implicit
+    b.uleb(10); b.u32(ss.bb);                            // B = 1 implicit
+    b.uleb(10); b.u32(ss.c);                             // C = 2 implicit
+    b.u8(0);                                             // end Seq
+    const size_t unusedDie = b.tell();
+    b.uleb(4); b.u32(ss.unusedT); b.u8(4);
+    const size_t unusedTy = b.tell(); b.u32(0);          // -> int
+    b.uleb(8); b.u32(ss.q); b.u8(9);                     // Q = 9
+    b.u8(0);                                             // end Unused
+    const size_t anonDie = b.tell();                     // anonymous enum
+    b.uleb(6); b.u8(4);
+    const size_t anonTy = b.tell(); b.u32(0);            // -> int
+    b.uleb(8); b.u32(ss.x); b.u8(7);                     // X = 7
+    b.u8(0);                                             // end anonymous
+    const size_t stDie = b.tell();
+    b.uleb(11); b.u32(ss.st); b.u8(8);                   // struct S
+    b.uleb(12); b.u32(ss.c);                             // member c
+    const size_t mcTy = b.tell(); b.u32(0);              // -> Color
+    b.u8(0);                                             // @0
+    b.uleb(12); b.u32(ss.s);                             // member s
+    const size_t msTy = b.tell(); b.u32(0);              // -> Signed
+    b.u8(4);                                             // @4
+    b.u8(0);                                             // end S children
+    const size_t sPtrDie = b.tell();                     // Signed *
+    b.uleb(3);
+    const size_t sPtrRef = b.tell(); b.u32(0);
+    // pick(Color c, Signed *p, Empty e) -> Color at [0x2000,0x2020)
+    b.uleb(13); b.u32(0x2000); b.u32(0x20);
+    const size_t retTy = b.tell(); b.u32(0);             // -> Color
+    b.uleb(14); b.u32(ss.c);
+    const size_t pcTy = b.tell(); b.u32(0);              // -> Color
+    b.uleb(2); b.u8(0x91); b.u8(0x64);                   // loc: fbreg -28
+    b.uleb(14); b.u32(ss.p);
+    const size_t ppTy = b.tell(); b.u32(0);              // -> Signed*
+    b.uleb(2); b.u8(0x91); b.u8(0x64);
+    b.uleb(14); b.u32(ss.e);
+    const size_t peTy = b.tell(); b.u32(0);              // -> Empty
+    b.uleb(2); b.u8(0x91); b.u8(0x64);
+    b.u8(0);                                             // end pick children
+    b.u8(0);                                             // end CU children
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    b.patch32(colorTy, static_cast<uint32_t>(intDie));
+    b.patch32(signedTy, static_cast<uint32_t>(intDie));
+    b.patch32(u8Ty, static_cast<uint32_t>(ucharDie));
+    b.patch32(seqTy, static_cast<uint32_t>(intDie));
+    b.patch32(unusedTy, static_cast<uint32_t>(intDie));
+    b.patch32(anonTy, static_cast<uint32_t>(intDie));
+    b.patch32(mcTy, static_cast<uint32_t>(colorDie));
+    b.patch32(msTy, static_cast<uint32_t>(signedDie));
+    b.patch32(sPtrRef, static_cast<uint32_t>(signedDie));
+    b.patch32(retTy, static_cast<uint32_t>(colorDie));
+    b.patch32(pcTy, static_cast<uint32_t>(colorDie));
+    b.patch32(ppTy, static_cast<uint32_t>(sPtrDie));
+    b.patch32(peTy, static_cast<uint32_t>(emptyDie));
+    (void)ucharDie; (void)stDie; (void)anonDie;
+    (void)u8Die; (void)seqDie; (void)unusedDie;
+    return b.b;
+}
+
+const dc::DwarfEnum* findEnum(const dc::DwarfTypes& types,
+                              const std::string& name) {
+    const auto it = types.enums.find(name);
+    return it == types.enums.end() ? nullptr : &it->second;
+}
+
+void checkEnumValues(const dc::DwarfEnum& e, size_t n,
+                     const char* const* names, const int64_t* values) {
+    CHECK(e.members.size() == n);
+    if (e.members.size() != n) return;
+    for (size_t i = 0; i < n; ++i) {
+        CHECK(e.members[i].name == names[i]);
+        CHECK(e.members[i].value == values[i]);
+    }
+}
+
+void testDwarfEnums() {
+    using namespace dc;
+    const EnumStrs ss;
+    const auto abbrev = makeEnumAbbrev();
+    const auto info = makeEnumInfo(ss);
+    const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {});
+    CHECK(di.ok);
+
+    // DwarfTypes::enums: named enums with enumerators only — memberless
+    // (Empty) and anonymous enums are not recorded.
+    CHECK(di.types.enums.size() == 5);
+    const DwarfEnum* color = findEnum(di.types, "Color");
+    const DwarfEnum* signedE = findEnum(di.types, "Signed");
+    const DwarfEnum* u8 = findEnum(di.types, "U8");
+    const DwarfEnum* seq = findEnum(di.types, "Seq");
+    const DwarfEnum* unused = findEnum(di.types, "Unused");
+    CHECK(color != nullptr);
+    CHECK(signedE != nullptr);
+    CHECK(u8 != nullptr);
+    CHECK(seq != nullptr);
+    CHECK(unused != nullptr);
+    CHECK(findEnum(di.types, "Empty") == nullptr);
+    if (!color || !signedE || !u8 || !seq || !unused) return;
+
+    CHECK(color->byteSize == 4);
+    CHECK(color->underlying == "int32_t");
+    {
+        const char* names[] = {"RED", "GREEN", "BLUE"};
+        const int64_t values[] = {0, 1, 2};
+        checkEnumValues(*color, 3, names, values);
+    }
+    CHECK(signedE->byteSize == 4);
+    CHECK(signedE->underlying == "int32_t");
+    {
+        // sdata -5, data1 0, data2 300 across mixed const_value forms.
+        const char* names[] = {"NEG", "ZERO", "BIG"};
+        const int64_t values[] = {-5, 0, 300};
+        checkEnumValues(*signedE, 3, names, values);
+    }
+    CHECK(u8->byteSize == 1);
+    CHECK(u8->underlying == "uint8_t");   // via DW_AT_type -> unsigned char
+    {
+        // data1 200 decodes unsigned (255 would be -1 signed).
+        const char* names[] = {"LO", "HI"};
+        const int64_t values[] = {0, 200};
+        checkEnumValues(*u8, 2, names, values);
+    }
+    CHECK(seq->underlying == "int32_t");
+    {
+        // Absent DW_AT_const_value: implicit previous + 1 sequence.
+        const char* names[] = {"A", "B", "C"};
+        const int64_t values[] = {0, 1, 2};
+        checkEnumValues(*seq, 3, names, values);
+    }
+    {
+        const char* names[] = {"Q"};
+        const int64_t values[] = {9};
+        checkEnumValues(*unused, 1, names, values);
+    }
+
+    // Enums are not aggregates: byName still excludes them, but the
+    // enum TypeIds intern into the lattice for member-type references.
+    CHECK(di.types.find("Color") == nullptr);
+
+    // Signature recovery: enum params/return print `enum Name`,
+    // pointer-to-enum prints `enum Name *`, and the memberless Empty
+    // degrades to its byte_size-derived integer.
+    const auto fit = di.funcs.find(0x2000);
+    CHECK(fit != di.funcs.end());
+    if (fit == di.funcs.end()) return;
+    const DwarfFunc& f = fit->second;
+    CHECK(f.hasRetType);
+    CHECK(f.retType == "enum Color");
+    CHECK(f.params.size() == 3);
+    if (f.params.size() != 3) return;
+    CHECK(f.params[0].name == "C");  // str pool "C" (member A/B/C names)
+    CHECK(f.params[0].type == "enum Color");
+    CHECK(f.params[1].name == "p");
+    CHECK(f.params[1].type == "enum Signed *");
+    CHECK(f.params[2].name == "e");
+    CHECK(f.params[2].type == "int32_t");
+
+    // Aggregate member types carry the enum spelling too.
+    const DwarfClassInfo* sInfo = nullptr;
+    for (const auto& c : di.classes)
+        if (c.name == "S") sInfo = &c;
+    CHECK(sInfo != nullptr);
+    if (sInfo) {
+        CHECK(sInfo->members.size() == 2);
+        if (sInfo->members.size() == 2) {
+            CHECK(sInfo->members[0].type == "enum Color");
+            CHECK(sInfo->members[1].type == "enum Signed");
+        }
+    }
+
+    // Emit integration: the same spellings drive `enum Tag { ... };`
+    // declarations at program scope — but only for enums a recovered
+    // type actually references (Unused stays unemitted).
+    dc::ElfFile emptyElf;
+    dc::Function fn;
+    fn.name = "pick";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    dc::BasicBlock blk;
+    blk.id = 0;
+    blk.start = 0x1000;
+    blk.end = 0x1008;
+    blk.stmts.push_back(
+        dc::Stmt::makeAssign(dc::rv::A0, dc::Expr::makeImm(7)));
+    blk.term.kind = dc::TermKind::Return;
+    blk.term.retVal = dc::Expr::makeReg(dc::rv::A0);
+    fn.blocks.push_back(blk);
+    std::vector<dc::Function> fns = {fn};
+
+    dc::TypeOverrides ov;
+    dc::SigOverride so;
+    so.returnsValue = true;
+    so.hasRetType = true;
+    so.retType = "enum Color";
+    so.hasParams = true;
+    so.params = {"enum Color", "enum Signed *", "int32_t"};
+    ov[0x1000] = so;
+
+    dc::FnFrameSlots fs;
+    dc::FrameSlot mode{-16, "mode", "enum U8", 1, false};
+    fs[0x1000] = {mode};
+
+    dc::StructOverrides stos;
+    dc::StructOverride cfg;
+    cfg.name = "cfg";
+    cfg.members = {{"kind", 0, 4, "enum Seq", -1, 0}};
+    stos[0x1000][dc::rv::A1] = cfg;
+
+    const std::string prog = dc::emitProgram(
+        fns, emptyElf, true, &ov, &stos, nullptr, &fs, nullptr, nullptr,
+        nullptr, dc::rv32Arch(), nullptr, nullptr, nullptr,
+        &di.types).text;
+    CHECK(prog.find("enum Color {") != std::string::npos);
+    CHECK(prog.find("RED = 0,") != std::string::npos);
+    CHECK(prog.find("GREEN = 1,") != std::string::npos);
+    CHECK(prog.find("enum Signed {") != std::string::npos);
+    CHECK(prog.find("NEG = -5,") != std::string::npos);
+    CHECK(prog.find("BIG = 300,") != std::string::npos);
+    CHECK(prog.find("enum U8 {") != std::string::npos);
+    CHECK(prog.find("HI = 200,") != std::string::npos);
+    CHECK(prog.find("enum Seq {") != std::string::npos);
+    CHECK(prog.find("enum Unused") == std::string::npos);
+    CHECK(prog.find("enum Empty") == std::string::npos);
+    CHECK(prog.find("enum Color pick(") != std::string::npos);
+    CHECK(prog.find("enum Signed * a1") != std::string::npos);
+}
+
 int main() {
     testBitfields();
     testPreDwarf5();
@@ -3628,6 +3988,7 @@ int main() {
     testLocEntrySelection();
     testLocValueAt();
     testLocExprRecovery();
+    testDwarfEnums();
     if (failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;
