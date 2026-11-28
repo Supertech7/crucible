@@ -36,6 +36,8 @@ add_library(dc
     src/passes/cse.cpp
     src/passes/calls.cpp
     src/passes/constseq.cpp
+    src/passes/unflatten.cpp
+    src/passes/mbam.cpp
     src/emit.cpp
     src/emit/emit_types.cpp
     src/emit/emit_recover.cpp

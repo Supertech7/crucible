@@ -2003,16 +2003,16 @@ void testWordTypeNames64() {
 
     // Width helpers: the <stdint.h> vocabulary is width-driven; the word
     // names key off addrBits.
-    CHECK(wordIntType(rv32Arch()) == "int32_t");
-    CHECK(wordUintType(rv32Arch()) == "uint32_t");
-    CHECK(wordIntType(a64) == "int64_t");
-    CHECK(wordUintType(a64) == "uint64_t");
-    CHECK(intTypeForWidth(8) == "int8_t");
-    CHECK(intTypeForWidth(16) == "int16_t");
-    CHECK(intTypeForWidth(32) == "int32_t");
-    CHECK(intTypeForWidth(64) == "int64_t");
-    CHECK(uintTypeForWidth(64) == "uint64_t");
-    CHECK(uintTypeForWidth(1) == "uint8_t");
+    CHECK(std::string(wordIntType(rv32Arch())) == "int32_t");
+    CHECK(std::string(wordUintType(rv32Arch())) == "uint32_t");
+    CHECK(std::string(wordIntType(a64)) == "int64_t");
+    CHECK(std::string(wordUintType(a64)) == "uint64_t");
+    CHECK(std::string(intTypeForWidth(8)) == "int8_t");
+    CHECK(std::string(intTypeForWidth(16)) == "int16_t");
+    CHECK(std::string(intTypeForWidth(32)) == "int32_t");
+    CHECK(std::string(intTypeForWidth(64)) == "int64_t");
+    CHECK(std::string(uintTypeForWidth(64)) == "uint64_t");
+    CHECK(std::string(uintTypeForWidth(1)) == "uint8_t");
 
     // Word-width load -> int64_t; width-4 load -> int32_t (data width, not
     // register width). A1 sees mixed address widths -> word pointer.
@@ -7649,6 +7649,236 @@ void testPathConditions() {
         CHECK(fn.blocks[2].term.target == 0x1090);
         CHECK(fn.blocks[3].term.kind == TermKind::Jump);   // default
         CHECK(fn.blocks[3].term.target == 0x10a0);
+    }
+
+    // Input-independent predicate proofs: identities/ranges that hold for
+    // every register value must fold even with no path facts.
+    const auto twoWay = [&](ExprPtr cond) {
+        Function fn;
+        fn.name = "f"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+        b0.term.kind = TermKind::CondJump;
+        b0.term.cond = std::move(cond);
+        b0.term.target = 0x2000; b0.term.fallthrough = 0x3000;
+        b0.succ = {1, 2};
+        BasicBlock b1 = ret(0x2000); b1.id = 1;
+        BasicBlock b2 = ret(0x3000); b2.id = 2;
+        fn.blocks = {b0, b1, b2};
+        return fn;
+    };
+    const auto a0 = [] { return Expr::makeReg(rv::A0); };
+    const auto imm = [](int64_t v) { return Expr::makeImm(v); };
+
+    {   // (a0 & 1) <=u 1 is always true.
+        auto fn = twoWay(Expr::makeBin(
+            BinOp::LeU,
+            Expr::makeBin(BinOp::And, a0(), imm(1)), imm(1)));
+        foldPathConditions(fn);
+        CHECK(fn.blocks[0].term.kind == TermKind::Jump);
+        CHECK(fn.blocks[0].term.target == 0x2000);
+    }
+    {   // (a0 | 1) != 0 is always true (bit 0 is set).
+        auto fn = twoWay(Expr::makeBin(
+            BinOp::Ne,
+            Expr::makeBin(BinOp::Or, a0(), imm(1)), imm(0)));
+        foldPathConditions(fn);
+        CHECK(fn.blocks[0].term.kind == TermKind::Jump);
+        CHECK(fn.blocks[0].term.target == 0x2000);
+    }
+    {   // (a0 & 0x7fffffff) <s 0 is always false on rv32.
+        auto fn = twoWay(Expr::makeBin(
+            BinOp::Lt,
+            Expr::makeBin(BinOp::And, a0(), imm(0x7fffffff)), imm(0)));
+        foldPathConditions(fn);
+        CHECK(fn.blocks[0].term.kind == TermKind::Jump);
+        CHECK(fn.blocks[0].term.target == 0x3000);
+    }
+    {   // (a0 & 3) <=u 2 can be false (a0&3 == 3): must not fold.
+        auto fn = twoWay(Expr::makeBin(
+            BinOp::LeU,
+            Expr::makeBin(BinOp::And, a0(), imm(3)), imm(2)));
+        foldPathConditions(fn);
+        CHECK(fn.blocks[0].term.kind == TermKind::CondJump);
+    }
+    {   // Loads are impure: (load | 1) != 0 must not fold away the read.
+        auto fn = twoWay(Expr::makeBin(
+            BinOp::Ne,
+            Expr::makeBin(BinOp::Or,
+                          Expr::makeLoad(imm(0x2000), 4, false), imm(1)),
+            imm(0)));
+        foldPathConditions(fn);
+        CHECK(fn.blocks[0].term.kind == TermKind::CondJump);
+    }
+    {   // Width sensitivity: bit 32 exists on rv64 but masks to 0 on rv32.
+        const auto wideCond = [&] {
+            return Expr::makeBin(
+                BinOp::Ne,
+                Expr::makeBin(BinOp::Or, a0(), imm(0x100000000)), imm(0));
+        };
+        auto fn32 = twoWay(wideCond());
+        foldPathConditions(fn32);
+        CHECK(fn32.blocks[0].term.kind == TermKind::CondJump);
+        auto fn64 = twoWay(wideCond());
+        foldPathConditions(fn64, rv64Arch());
+        CHECK(fn64.blocks[0].term.kind == TermKind::Jump);
+        CHECK(fn64.blocks[0].term.target == 0x2000);
+    }
+}
+
+void testUnflatten() {
+    using namespace dc;
+    const auto stateCond = [](uint32_t start, int64_t v, uint32_t tgt,
+                              uint32_t fall, int id, int tid, int fid) {
+        BasicBlock b;
+        b.id = id; b.start = start; b.end = start + 8;
+        b.term.kind = TermKind::CondJump;
+        b.term.cond = Expr::makeBin(BinOp::Eq, Expr::makeReg(rv::T0),
+                                    Expr::makeImm(v));
+        b.term.target = tgt; b.term.fallthrough = fall;
+        b.succ = {tid, fid};
+        return b;
+    };
+    const auto jmpTo = [](uint32_t start, uint32_t tgt, int id, int tid,
+                          std::vector<Stmt> stmts = {}) {
+        BasicBlock b;
+        b.id = id; b.start = start; b.end = start + 4;
+        b.stmts = std::move(stmts);
+        b.term.kind = TermKind::Jump;
+        b.term.target = tgt; b.succ = {tid};
+        return b;
+    };
+    const auto ret = [](uint32_t start, int id) {
+        BasicBlock b; b.id = id; b.start = start; b.end = start + 4;
+        b.term.kind = TermKind::Return;
+        return b;
+    };
+    const auto build = [&](const ExprPtr& entryState) {
+        Function fn;
+        fn.name = "u"; fn.address = 0x1000; fn.entry = 0;
+        // ids: 0 entry, 1 dispatch head, 2 chain link, 3 case1, 4 case2,
+        // 5 default. The dispatcher is a statement-free compare chain on
+        // T0: state 1 -> 0x3000, state 2 -> 0x3010, else -> 0x3020.
+        BasicBlock b0 = jmpTo(0x1000, 0x2000, 0, 1,
+            {Stmt::makeAssign(rv::T0, entryState)});
+        BasicBlock d0 = stateCond(0x2000, 1, 0x3000, 0x2010, 1, 3, 2);
+        BasicBlock d1 = stateCond(0x2010, 2, 0x3010, 0x3020, 2, 4, 5);
+        BasicBlock c1 = jmpTo(0x3000, 0x2000, 3, 1,
+            {Stmt::makeAssign(rv::A0, Expr::makeImm(10)),
+             Stmt::makeAssign(rv::T0, Expr::makeReg(rv::A1))});
+        BasicBlock c2 = jmpTo(0x3010, 0x2000, 4, 1,
+            {Stmt::makeAssign(rv::A0, Expr::makeImm(20)),
+             Stmt::makeAssign(rv::T0, Expr::makeReg(rv::A1))});
+        BasicBlock dd = ret(0x3020, 5);
+        fn.blocks = {b0, d0, d1, c1, c2, dd};
+        return fn;
+    };
+
+    {   // Constant state 1 at the entry Jump: retarget straight to case1.
+        auto fn = build(Expr::makeImm(1));
+        CHECK(tryUnflattenFunction(fn));
+        CHECK(fn.blocks[0].term.target == 0x3000);
+        CHECK(fn.blocks[0].succ.size() == 1 && fn.blocks[0].succ[0] == 3);
+        // Case blocks write a non-constant next state: their dispatcher
+        // edges must stay put.
+        CHECK(fn.blocks[3].term.target == 0x2000);
+        CHECK(fn.blocks[4].term.target == 0x2000);
+    }
+    {   // Non-constant state: nothing is provable, nothing changes.
+        auto fn = build(Expr::makeReg(rv::A1));
+        CHECK(!tryUnflattenFunction(fn));
+        CHECK(fn.blocks[0].term.target == 0x2000);
+    }
+    {   // Constant state 2 routes to the second arm.
+        auto fn = build(Expr::makeImm(2));
+        CHECK(tryUnflattenFunction(fn));
+        CHECK(fn.blocks[0].term.target == 0x3010);
+    }
+    {   // Constant state 7 matches no arm: falls to the default target.
+        auto fn = build(Expr::makeImm(7));
+        CHECK(tryUnflattenFunction(fn));
+        CHECK(fn.blocks[0].term.target == 0x3020);
+    }
+}
+
+void testMbaSimplify() {
+    using namespace dc;
+    const auto x = [] { return Expr::makeReg(rv::A0); };
+    const auto y = [] { return Expr::makeReg(rv::A1); };
+    const auto rv = rv32Arch();
+    // Commutative-op comparison that ignores operand order.
+    const auto isXY = [](const ExprPtr& e, BinOp op, const ExprPtr& a,
+                         const ExprPtr& b) {
+        if (!e || e->kind != Expr::Kind::Bin || e->binOp != op) return false;
+        return (sameExpr(e->lhs, a) && sameExpr(e->rhs, b)) ||
+               (sameExpr(e->lhs, b) && sameExpr(e->rhs, a));
+    };
+
+    // (x|y) + (x&y) -> x + y  (exact integer identity)
+    {
+        auto in = Expr::makeBin(BinOp::Add,
+            Expr::makeBin(BinOp::Or, x(), y()),
+            Expr::makeBin(BinOp::And, x(), y()));
+        CHECK(isXY(mbaSimplifyExpr(in, rv), BinOp::Add, x(), y()));
+    }
+    // (x^y) + 2*(x&y) -> x + y   [makeBin builds 2*t as Shl(t,1)]
+    {
+        auto in = Expr::makeBin(BinOp::Add,
+            Expr::makeBin(BinOp::Xor, x(), y()),
+            Expr::makeBin(BinOp::Mul, Expr::makeImm(2),
+                          Expr::makeBin(BinOp::And, x(), y())));
+        CHECK(isXY(mbaSimplifyExpr(in, rv), BinOp::Add, x(), y()));
+    }
+    // x + ~y + 1 -> x - y
+    {
+        auto in = Expr::makeBin(BinOp::Add,
+            Expr::makeBin(BinOp::Add, x(),
+                          Expr::makeUn(UnOp::BitNot, y())),
+            Expr::makeImm(1));
+        CHECK(isXY(mbaSimplifyExpr(in, rv), BinOp::Sub, x(), y()));
+    }
+    // Boolean triangle: (x&y) | (x^y) -> x | y
+    {
+        auto in = Expr::makeBin(BinOp::Or,
+            Expr::makeBin(BinOp::And, x(), y()),
+            Expr::makeBin(BinOp::Xor, x(), y()));
+        CHECK(isXY(mbaSimplifyExpr(in, rv), BinOp::Or, x(), y()));
+    }
+    // Complement: x + ~x -> all ones (low 32 bits set)
+    {
+        auto in = Expr::makeBin(BinOp::Add, x(),
+                                Expr::makeUn(UnOp::BitNot, x()));
+        auto out = mbaSimplifyExpr(in, rv);
+        CHECK(out && out->kind == Expr::Kind::Imm);
+        CHECK(static_cast<uint32_t>(out->imm) == 0xFFFFFFFFu);
+    }
+    // Negative control: an unrelated shape must come back unchanged.
+    {
+        auto in = Expr::makeBin(BinOp::Add,
+            Expr::makeBin(BinOp::Or, x(), y()), Expr::makeReg(rv::A2));
+        CHECK(sameExpr(mbaSimplifyExpr(in, rv), in));
+    }
+    // The identities are width-generic: same rewrite at 64 bits.
+    {
+        auto in = Expr::makeBin(BinOp::Add,
+            Expr::makeBin(BinOp::Or, x(), y()),
+            Expr::makeBin(BinOp::And, x(), y()));
+        CHECK(isXY(mbaSimplifyExpr(in, rv64Arch()), BinOp::Add, x(), y()));
+    }
+    // Function-level sweep rewrites assign values in place.
+    {
+        Function fn;
+        fn.name = "mba"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b; b.id = 0; b.start = 0x1000; b.end = 0x1008;
+        b.stmts = {Stmt::makeAssign(rv::A0,
+            Expr::makeBin(BinOp::Add,
+                Expr::makeBin(BinOp::Or, x(), y()),
+                Expr::makeBin(BinOp::And, x(), y())))};
+        b.term.kind = TermKind::Return;
+        fn.blocks = {b};
+        mbaSimplifyFunction(fn, rv);
+        CHECK(fn.blocks[0].stmts.size() == 1);
+        CHECK(isXY(fn.blocks[0].stmts[0].value, BinOp::Add, x(), y()));
     }
 }
 
@@ -16663,6 +16893,8 @@ int main() {
     testCse();
     testVersionDce();
     testPathConditions();
+    testUnflatten();
+    testMbaSimplify();
     testReturnValueFolding();
     testCrossBlockCse();
     testSplitLoopSteps();

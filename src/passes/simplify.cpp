@@ -547,6 +547,10 @@ static void simplifyFunctionOnce(Function& fn, const ArchInfo& arch) {
     }
 
     foldPathConditions(fn, arch);
+    // OLLVM unflattening last: it only retargets Jump edges through
+    // statement-free dispatchers, so it cannot disturb the fact-based
+    // folds above, and later rounds see the recovered edges.
+    tryUnflattenFunction(fn, arch);
 }
 
 
@@ -581,6 +585,10 @@ void simplifyFunction(Function& fn, const ArchInfo& arch) {
     // not inside the fixpoint — because the rules create no new register
     // definitions for DCE to find.
     rewriteFunctionExprs(fn, defaultRulePool(), arch);
+    // MBA deobfuscation runs after the RulePool so pool-produced forms
+    // (shift trees, factored booleans) are visible to its identities; it
+    // likewise creates no new definitions, so one sweep suffices.
+    mbaSimplifyFunction(fn, arch);
 }
 
 
@@ -662,7 +670,9 @@ void foldPathConditions(Function& fn, const ArchInfo& arch) {
         BasicBlock& block = fn.blocks[i];
         if (block.term.kind != TermKind::CondJump || !block.term.cond) continue;
         if (!outF[i]) continue;
-        const int verdict = evalBoolExpr(block.term.cond, block, *outF[i]);
+        int verdict = evalBoolExpr(block.term.cond, block, *outF[i]);
+        if (verdict == 0)
+            verdict = evalBoolExprInvariant(block.term.cond, arch);
         if (verdict == 0) continue;
         const Addr dest = verdict > 0 ? block.term.target : block.term.fallthrough;
         auto dit = blockAt.find(dest);

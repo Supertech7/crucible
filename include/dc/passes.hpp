@@ -131,6 +131,32 @@ void foldConstDataLoads(
 // Runs at the end of simplifyFunction.
 void foldPathConditions(Function& fn, const ArchInfo& arch = rv32Arch());
 
+// OLLVM-style control-flow unflattening: recognizes statement-free state
+// dispatchers (compare chains and recovered jump tables) and retargets
+// Jump predecessors whose state register is provably a constant straight
+// to the dispatched arm. Per-edge sound — unproven edges are left
+// untouched. Returns true when at least one edge was rewritten. Runs at
+// the end of each simplifyFunctionOnce round.
+bool tryUnflattenFunction(Function& fn, const ArchInfo& arch = rv32Arch());
+
+// MBA (mixed boolean-arithmetic) deobfuscation: bounded bottom-up
+// rewriter over the hash-consed Expr DAG applying exact mod-2^w
+// identities (sum decompositions, boolean-triangle collapses, neg/not
+// canonical forms, complement folds, immediate identities, width-aware
+// constant folding). Depth-capped and fuel-limited; every rule is an
+// exact identity so rewrites are sound for all inputs. `depth` is an
+// internal recursion offset — callers should use the default.
+ExprPtr mbaSimplifyExpr(const ExprPtr& e, const ArchInfo& arch = rv32Arch(),
+                        int depth = 0);
+
+// Applies mbaSimplifyExpr to every expression position in the function
+// (assign values, store addr/value/mask, call callee/args, terminator
+// cond/target/retVal/switchIndex/tailArgs) — the same coverage as
+// detail::rewriteFunctionExprs. Runs once at the end of simplifyFunction;
+// like the RulePool it creates no new register definitions, so it needs
+// no fixpoint.
+void mbaSimplifyFunction(Function& fn, const ArchInfo& arch = rv32Arch());
+
 // Fills Stmt::argCount and Terminator::argCount with a forward CFG fixpoint
 // over argument-register writes (max join at merges, loop backedges included).
 void annotateCallArgs(Function& fn, const ArchInfo& arch = rv32Arch());

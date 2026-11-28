@@ -936,6 +936,666 @@ int evalBoolExpr(const ExprPtr& e, const BasicBlock& b, const RegFacts& facts,
     return 0;
 }
 
+namespace {
+
+// Bounded universal-value proof for pure integer expressions. `InvVal`
+// tracks whether a value is a known constant, which bits are certainly
+// 0/1, and a sound unsigned range within `bits`. It never claims a value
+// for unsupported kinds (loads, opaques, intrinsics, CSR, FP).
+struct InvVal {
+    bool ok = false;
+    unsigned bits = 0;
+    bool isConst = false;
+    uint64_t value = 0;
+    uint64_t known0 = 0;
+    uint64_t known1 = 0;
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+};
+
+using InvMemo = std::unordered_map<const Expr*, InvVal>;
+constexpr int kInvMaxDepth = 40;
+
+uint64_t invMask(unsigned w) {
+    return w >= 64 ? ~0ull : ((1ull << w) - 1);
+}
+uint64_t invSext(uint64_t v, unsigned w) {
+    if (w >= 64) return v;
+    v &= invMask(w);
+    const uint64_t s = 1ull << (w - 1);
+    return (v ^ s) - s;
+}
+int64_t invSextS(uint64_t v, unsigned w) {
+    return static_cast<int64_t>(invSext(v, w));
+}
+uint64_t invSignBit(unsigned w) {
+    return w >= 64 ? (1ull << 63) : (1ull << (w - 1));
+}
+int64_t invMinSigned(unsigned w) {
+    return w >= 64 ? INT64_MIN
+                   : -(static_cast<int64_t>(1) << (w - 1));
+}
+
+InvVal invUnknown(unsigned w) {
+    InvVal r;
+    r.ok = true;
+    r.bits = w;
+    r.hi = invMask(w);
+    return r;
+}
+InvVal invConst(unsigned w, uint64_t v) {
+    InvVal r;
+    r.ok = true;
+    r.bits = w;
+    r.isConst = true;
+    const uint64_t m = invMask(w);
+    r.value = v & m;
+    r.known0 = m & ~r.value;
+    r.known1 = r.value;
+    r.lo = r.hi = r.value;
+    return r;
+}
+InvVal invRange(unsigned w, uint64_t lo, uint64_t hi) {
+    const uint64_t m = invMask(w);
+    lo &= m;
+    hi &= m;
+    if (hi < lo) std::swap(lo, hi);
+    InvVal r;
+    r.ok = true;
+    r.bits = w;
+    r.lo = lo;
+    r.hi = hi;
+    return r;
+}
+InvVal invFromKnown(unsigned w, uint64_t k0, uint64_t k1) {
+    const uint64_t m = invMask(w);
+    k1 &= m;
+    k0 &= m & ~k1;
+    const uint64_t unk = m & ~(k0 | k1);
+    InvVal r;
+    r.ok = true;
+    r.bits = w;
+    r.known0 = k0;
+    r.known1 = k1;
+    r.lo = k1;
+    r.hi = k1 | unk;
+    return r;
+}
+InvVal invBool(unsigned w) {
+    InvVal r = invRange(w, 0, 1);
+    r.known0 = invMask(w) & ~1ull;
+    return r;
+}
+bool invAlwaysZero(const InvVal& v) { return v.ok && v.hi == 0; }
+bool invAlwaysNonZero(const InvVal& v) {
+    return v.ok && (v.known1 != 0 || v.lo > 0);
+}
+bool invNonNeg(const InvVal& v, unsigned w) {
+    if (w == 0) return false;
+    const unsigned sb = w - 1;
+    if (((v.known0 >> sb) & 1ull) != 0) return true;
+    return v.hi < invSignBit(w);
+}
+// Zero-extend a narrower value to the comparison/binop domain. Values
+// are stored masked to `bits`, so widening only marks the high bits known0.
+InvVal invExtend(const InvVal& v, unsigned w) {
+    if (!v.ok) return v;
+    if (v.bits == w) return v;
+    if (v.bits > w || w > 64) return InvVal{};
+    InvVal r = v;
+    r.bits = w;
+    r.known0 |= invMask(w) & ~invMask(v.bits);
+    return r;
+}
+InvVal invBitNotVal(const InvVal& v, unsigned w) {
+    if (!v.ok || v.bits != w) return InvVal{};
+    const uint64_t m = invMask(w);
+    if (v.isConst) return invConst(w, (~v.value) & m);
+    InvVal r;
+    r.ok = true;
+    r.bits = w;
+    r.known0 = v.known1 & m;
+    r.known1 = v.known0 & m;
+    r.lo = m - v.hi;
+    r.hi = m - v.lo;
+    return r;
+}
+InvVal invNegVal(const InvVal& v, unsigned w) {
+    if (!v.ok) return InvVal{};
+    if (v.isConst) return invConst(w, (0ull - v.value) & invMask(w));
+    return invUnknown(w);
+}
+bool invIsUn(const ExprPtr& e, UnOp op, const ExprPtr& base) {
+    return e && e->kind == Expr::Kind::Un && e->unOp == op &&
+           sameExpr(e->lhs, base);
+}
+
+InvVal analyzeInv(const ExprPtr& e, const ArchInfo& arch, int depth,
+                  InvMemo& memo);
+
+unsigned invBinWidth(BinOp op, const InvVal& l, const InvVal& r,
+                     const ArchInfo& arch) {
+    (void)op;
+    if (arch.id == ArchId::X64) {
+        unsigned w = l.bits > r.bits ? l.bits : r.bits;
+        if (w == 0) w = 64;
+        return w;
+    }
+    return wordBits(arch);
+}
+
+// Constant fold for one binary op at width w (1..64). Returns false for
+// cases whose architectural result is not modeled here (div/rem by zero,
+// carry-less multiply); callers treat that as unknown, not invalid.
+bool invEvalBinConst(BinOp op, uint64_t a, uint64_t b, unsigned w,
+                     uint64_t& out) {
+    const uint64_t m = invMask(w);
+    a &= m;
+    b &= m;
+    switch (op) {
+        case BinOp::Add: out = (a + b) & m; return true;
+        case BinOp::Sub: out = (a - b) & m; return true;
+        case BinOp::Mul: out = (a * b) & m; return true;
+        case BinOp::And: out = a & b; return true;
+        case BinOp::Or:  out = a | b; return true;
+        case BinOp::Xor: out = a ^ b; return true;
+        case BinOp::Shl: {
+            const unsigned sh = w ? static_cast<unsigned>(b % w) : 0;
+            out = (a << sh) & m;
+            return true;
+        }
+        case BinOp::Shr: {
+            const unsigned sh = w ? static_cast<unsigned>(b % w) : 0;
+            out = (a >> sh) & m;
+            return true;
+        }
+        case BinOp::Sar: {
+            const unsigned sh = w ? static_cast<unsigned>(b % w) : 0;
+            const int64_t sv = invSextS(a, w);
+            out = static_cast<uint64_t>(sv >> sh) & m;
+            return true;
+        }
+        case BinOp::Div:
+        case BinOp::DivU:
+        case BinOp::Rem:
+        case BinOp::RemU: {
+            if (b == 0) return false;
+            if (op == BinOp::DivU) { out = a / b; return true; }
+            if (op == BinOp::RemU) { out = a % b; return true; }
+            const int64_t sa = invSextS(a, w);
+            const int64_t sb = invSextS(b, w);
+            if (sa == invMinSigned(w) && sb == -1) {
+                out = (op == BinOp::Div) ? a : 0;
+                return true;
+            }
+            out = static_cast<uint64_t>(
+                (op == BinOp::Div) ? (sa / sb) : (sa % sb)) & m;
+            return true;
+        }
+        case BinOp::MulH:
+        case BinOp::MulHU:
+        case BinOp::MulHSU: {
+            // High-half products need 128 bits when w > 32; leave those
+            // unknown rather than widening the proof domain.
+            if (w > 32) return false;
+            if (op == BinOp::MulHU) {
+                out = ((a * b) >> w) & m;
+                return true;
+            }
+            const bool aSigned = op == BinOp::MulH || op == BinOp::MulHSU;
+            const bool bSigned = op == BinOp::MulH;
+            const int64_t sa =
+                aSigned ? invSextS(a, w) : static_cast<int64_t>(a);
+            const int64_t sb =
+                bSigned ? invSextS(b, w) : static_cast<int64_t>(b);
+            out = static_cast<uint64_t>((sa * sb) >> w) & m;
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+// Unsigned-range ordering proof on already-extended operands.
+int invOrdRanges(BinOp k, uint64_t alo, uint64_t ahi, uint64_t blo,
+                 uint64_t bhi) {
+    switch (k) {
+        case BinOp::Lt:  return ahi < blo ? 1 : (alo >= bhi ? -1 : 0);
+        case BinOp::Le:  return ahi <= blo ? 1 : (alo > bhi ? -1 : 0);
+        case BinOp::Gt:  return alo > bhi ? 1 : (ahi <= blo ? -1 : 0);
+        case BinOp::Ge:  return alo >= bhi ? 1 : (ahi < blo ? -1 : 0);
+        default: return 0;
+    }
+}
+int invSignState(const InvVal& v, unsigned w) {
+    const unsigned sb = w - 1;
+    if (((v.known0 >> sb) & 1ull) != 0) return 0;
+    if (((v.known1 >> sb) & 1ull) != 0) return 1;
+    if (v.hi < invSignBit(w)) return 0;
+    if (v.lo >= invSignBit(w)) return 1;
+    return -1;
+}
+int invEqProof(const InvVal& a, const InvVal& b) {
+    if (a.isConst && b.isConst) return a.value == b.value ? 1 : -1;
+    if (a.isConst) {
+        if (a.value < b.lo || a.value > b.hi) return -1;
+        if (b.lo == b.hi && b.lo == a.value) return 1;
+    }
+    if (b.isConst) {
+        if (b.value < a.lo || b.value > a.hi) return -1;
+        if (a.lo == a.hi && a.lo == b.value) return 1;
+    }
+    if (a.hi < b.lo || b.hi < a.lo) return -1;
+    if (a.lo == a.hi && b.lo == b.hi) return a.lo == b.lo ? 1 : -1;
+    return 0;
+}
+// Signed ordering needs sign-state disambiguation; when both sides are
+// known to share a sign, unsigned order equals signed order.
+int invOrdProof(BinOp op, const InvVal& a, const InvVal& b, unsigned w,
+                bool isSigned) {
+    BinOp k = op;
+    if (k == BinOp::LtU) k = BinOp::Lt;
+    else if (k == BinOp::LeU) k = BinOp::Le;
+    else if (k == BinOp::GtU) k = BinOp::Gt;
+    else if (k == BinOp::GeU) k = BinOp::Ge;
+    if (!isSigned) return invOrdRanges(k, a.lo, a.hi, b.lo, b.hi);
+    const int sa = invSignState(a, w);
+    const int sb = invSignState(b, w);
+    if (sa != -1 && sa == sb)
+        return invOrdRanges(k, a.lo, a.hi, b.lo, b.hi);
+    if (sa == 1 && sb == 0) {          // a negative, b non-negative
+        return (k == BinOp::Lt || k == BinOp::Le) ? 1 : -1;
+    }
+    if (sa == 0 && sb == 1) {          // a non-negative, b negative
+        return (k == BinOp::Lt || k == BinOp::Le) ? -1 : 1;
+    }
+    return 0;
+}
+int invCmpProof(BinOp op, const InvVal& a, const InvVal& b, unsigned w) {
+    if (op == BinOp::Eq || op == BinOp::Ne) {
+        const int r = invEqProof(a, b);
+        if (r == 0) return 0;
+        const bool eq = r == 1;
+        return (op == BinOp::Eq) ? (eq ? 1 : -1) : (eq ? -1 : 1);
+    }
+    const bool isSigned = !isUnsignedComparison(op);
+    return invOrdProof(op, a, b, w, isSigned);
+}
+int invSameCmp(BinOp op) {
+    switch (op) {
+        case BinOp::Eq: case BinOp::Le: case BinOp::Ge:
+        case BinOp::LeU: case BinOp::GeU:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+InvVal invArithGeneric(BinOp op, const InvVal& L, const InvVal& R,
+                       unsigned w) {
+    const uint64_t m = invMask(w);
+    switch (op) {
+        case BinOp::And: {
+            const uint64_t k0 = L.known0 | R.known0;
+            const uint64_t k1 = L.known1 & R.known1;
+            return invFromKnown(w, k0, k1);
+        }
+        case BinOp::Or: {
+            const uint64_t k1 = L.known1 | R.known1;
+            const uint64_t k0 = L.known0 & R.known0;
+            return invFromKnown(w, k0, k1);
+        }
+        case BinOp::Xor: {
+            const uint64_t k1 = (L.known1 & R.known0) |
+                                (L.known0 & R.known1);
+            const uint64_t k0 = (L.known1 & R.known1) |
+                                (L.known0 & R.known0);
+            return invFromKnown(w, k0, k1);
+        }
+        case BinOp::Add: {
+            if (L.hi <= m - R.hi)
+                return invRange(w, L.lo + R.lo, L.hi + R.hi);
+            return invUnknown(w);
+        }
+        case BinOp::Sub: {
+            if (L.lo >= R.hi) return invRange(w, L.lo - R.hi, L.hi - R.lo);
+            return invUnknown(w);
+        }
+        case BinOp::Mul: {
+            if (R.hi == 0 || L.hi <= m / R.hi)
+                return invRange(w, L.lo * R.lo, L.hi * R.hi);
+            return invUnknown(w);
+        }
+        case BinOp::Shl:
+        case BinOp::Shr:
+        case BinOp::Sar: {
+            if (!R.isConst) return invUnknown(w);
+            const unsigned sh = static_cast<unsigned>(R.value % w);
+            if (op == BinOp::Sar && !invNonNeg(L, w)) return invUnknown(w);
+            if (op == BinOp::Shr || (op == BinOp::Sar && invNonNeg(L, w))) {
+                // Logical/right shift of a non-negative value.
+                uint64_t k0 = (L.known0 >> sh) & m;
+                uint64_t k1 = (L.known1 >> sh) & m;
+                if (op == BinOp::Shr) {
+                    const uint64_t high = (sh == 0) ? 0
+                        : (m & ~invMask(w - sh));
+                    k0 |= high;
+                }
+                return invFromKnown(w, k0, k1);
+            }
+            // Shl: low `sh` bits are zero; higher bits come from L.
+            const uint64_t k0 = invMask(sh) | ((L.known0 << sh) & m);
+            const uint64_t k1 = (L.known1 << sh) & m;
+            return invFromKnown(w, k0, k1);
+        }
+        default:
+            return invUnknown(w);
+    }
+}
+
+InvVal analyzeInvCmp(const ExprPtr& e, const ArchInfo& arch, int depth,
+                     InvMemo& memo) {
+    const InvVal lv = analyzeInv(e->lhs, arch, depth + 1, memo);
+    const InvVal rv = analyzeInv(e->rhs, arch, depth + 1, memo);
+    if (!lv.ok || !rv.ok) return InvVal{};
+    unsigned w;
+    if (arch.id == ArchId::X64) {
+        w = lv.bits > rv.bits ? lv.bits : rv.bits;
+        if (w == 0) w = 64;
+        if (w > 64) return InvVal{};
+    } else {
+        w = wordBits(arch);
+    }
+    if (lv.bits > w || rv.bits > w) return InvVal{};
+    const InvVal a = invExtend(lv, w);
+    const InvVal b = invExtend(rv, w);
+    if (!a.ok || !b.ok) return InvVal{};
+    if (sameExpr(e->lhs, e->rhs))
+        return invConst(w, invSameCmp(e->binOp));
+    const int t = invCmpProof(e->binOp, a, b, w);
+    if (t != 0) return invConst(w, t > 0 ? 1 : 0);
+    return invBool(w);
+}
+
+InvVal analyzeInvBin(const ExprPtr& e, const ArchInfo& arch, int depth,
+                     InvMemo& memo) {
+    const BinOp op = e->binOp;
+    if (isFpBinOp(op)) return InvVal{};
+    if (isComparison(op)) return analyzeInvCmp(e, arch, depth, memo);
+
+    const InvVal lv = analyzeInv(e->lhs, arch, depth + 1, memo);
+    const InvVal rv = analyzeInv(e->rhs, arch, depth + 1, memo);
+    if (!lv.ok || !rv.ok) return InvVal{};
+    const unsigned w = invBinWidth(op, lv, rv, arch);
+    if (w == 0 || w > 64) return InvVal{};
+    if (lv.bits > w || rv.bits > w) return InvVal{};
+    const InvVal L = invExtend(lv, w);
+    const InvVal R = invExtend(rv, w);
+    if (!L.ok || !R.ok) return InvVal{};
+
+    const uint64_t allOnes = invMask(w);
+    auto immIs = [&](const ExprPtr& x, uint64_t v) {
+        return x && x->kind == Expr::Kind::Imm &&
+               ((static_cast<uint64_t>(x->imm) & allOnes) == v);
+    };
+    const bool same = sameExpr(e->lhs, e->rhs);
+    if (same) {
+        switch (op) {
+            case BinOp::Sub: case BinOp::Xor:
+            case BinOp::Rem: case BinOp::RemU:
+                return invConst(w, 0);
+            case BinOp::And: case BinOp::Or:
+                return L;
+            default:
+                break;
+        }
+    }
+    switch (op) {
+        case BinOp::And:
+            if (immIs(e->rhs, 0) || immIs(e->lhs, 0)) return invConst(w, 0);
+            if (immIs(e->rhs, allOnes)) return L;
+            if (immIs(e->lhs, allOnes)) return R;
+            if (invIsUn(e->rhs, UnOp::BitNot, e->lhs) ||
+                invIsUn(e->lhs, UnOp::BitNot, e->rhs))
+                return invConst(w, 0);
+            break;
+        case BinOp::Or:
+            if (immIs(e->rhs, 0)) return L;
+            if (immIs(e->lhs, 0)) return R;
+            if (immIs(e->rhs, allOnes) || immIs(e->lhs, allOnes))
+                return invConst(w, allOnes);
+            if (invIsUn(e->rhs, UnOp::BitNot, e->lhs) ||
+                invIsUn(e->lhs, UnOp::BitNot, e->rhs))
+                return invConst(w, allOnes);
+            break;
+        case BinOp::Xor:
+            if (immIs(e->rhs, 0)) return L;
+            if (immIs(e->lhs, 0)) return R;
+            if (immIs(e->rhs, allOnes)) return invBitNotVal(L, w);
+            if (immIs(e->lhs, allOnes)) return invBitNotVal(R, w);
+            if (invIsUn(e->rhs, UnOp::BitNot, e->lhs) ||
+                invIsUn(e->lhs, UnOp::BitNot, e->rhs))
+                return invConst(w, allOnes);
+            break;
+        case BinOp::Add:
+            if (immIs(e->rhs, 0)) return L;
+            if (immIs(e->lhs, 0)) return R;
+            if (invIsUn(e->rhs, UnOp::Neg, e->lhs) ||
+                invIsUn(e->lhs, UnOp::Neg, e->rhs))
+                return invConst(w, 0);
+            if (invIsUn(e->rhs, UnOp::BitNot, e->lhs) ||
+                invIsUn(e->lhs, UnOp::BitNot, e->rhs))
+                return invConst(w, allOnes);
+            break;
+        case BinOp::Sub:
+            if (immIs(e->rhs, 0)) return L;
+            if (immIs(e->lhs, 0)) return invNegVal(R, w);
+            break;
+        case BinOp::Mul:
+            if (immIs(e->rhs, 0) || immIs(e->lhs, 0)) return invConst(w, 0);
+            if (immIs(e->rhs, 1)) return L;
+            if (immIs(e->lhs, 1)) return R;
+            break;
+        case BinOp::Div:
+        case BinOp::DivU:
+            if (immIs(e->rhs, 1)) return L;
+            break;
+        case BinOp::Rem:
+        case BinOp::RemU:
+            if (immIs(e->rhs, 1)) return invConst(w, 0);
+            break;
+        case BinOp::Shl:
+        case BinOp::Shr:
+        case BinOp::Sar:
+            if (immIs(e->rhs, 0)) return L;
+            break;
+        default:
+            break;
+    }
+
+    if (L.isConst && R.isConst) {
+        uint64_t v = 0;
+        if (invEvalBinConst(op, L.value, R.value, w, v))
+            return invConst(w, v);
+    }
+    return invArithGeneric(op, L, R, w);
+}
+
+InvVal analyzeInvUn(const ExprPtr& e, const ArchInfo& arch, int depth,
+                    InvMemo& memo) {
+    if (isFpUnOp(e->unOp)) return InvVal{};
+    const InvVal a = analyzeInv(e->lhs, arch, depth + 1, memo);
+    if (!a.ok) return InvVal{};
+    switch (e->unOp) {
+        case UnOp::Neg: {
+            const unsigned w = arch.id == ArchId::X64 ? a.bits
+                                                      : wordBits(arch);
+            if (w > 64) return InvVal{};
+            if (a.isConst) return invConst(w, (0ull - a.value) & invMask(w));
+            return invUnknown(w);
+        }
+        case UnOp::BitNot: {
+            InvVal base = a;
+            unsigned w;
+            if (arch.id == ArchId::X64) {
+                w = a.bits;
+            } else {
+                w = wordBits(arch);
+                base = invExtend(a, w);
+                if (!base.ok) return InvVal{};
+            }
+            if (w == 0 || w > 64) return InvVal{};
+            return invBitNotVal(base, w);
+        }
+        case UnOp::LogNot: {
+            const unsigned w = wordBits(arch);
+            if (invAlwaysNonZero(a)) return invConst(w, 0);
+            if (invAlwaysZero(a)) return invConst(w, 1);
+            return invBool(w);
+        }
+        case UnOp::Clz:
+        case UnOp::Ctz:
+        case UnOp::CPop: {
+            const unsigned w = wordBits(arch);
+            return invRange(w, 0, w);
+        }
+        case UnOp::Rev8:
+            return invUnknown(wordBits(arch));
+        default:
+            return InvVal{};
+    }
+}
+
+InvVal analyzeInvBody(const ExprPtr& e, const ArchInfo& arch, int depth,
+                      InvMemo& memo) {
+    switch (e->kind) {
+        case Expr::Kind::Imm:
+            return invConst(wordBits(arch),
+                            static_cast<uint64_t>(e->imm));
+        case Expr::Kind::Reg: {
+            if (arch.regs.isFp(e->reg)) return InvVal{};
+            const unsigned w = wordBits(arch);
+            if (e->reg == arch.conv.zeroReg && arch.regs.isInt(e->reg))
+                return invConst(w, 0);
+            return invUnknown(w);
+        }
+        case Expr::Kind::Ssa:
+            return invUnknown(wordBits(arch));
+        case Expr::Kind::Bin:
+            return analyzeInvBin(e, arch, depth, memo);
+        case Expr::Kind::Un:
+            return analyzeInvUn(e, arch, depth, memo);
+        case Expr::Kind::Select: {
+            const InvVal c = analyzeInv(e->lhs, arch, depth + 1, memo);
+            if (!c.ok) return InvVal{};
+            if (invAlwaysNonZero(c))
+                return analyzeInv(e->rhs, arch, depth + 1, memo);
+            if (invAlwaysZero(c))
+                return analyzeInv(e->selElse, arch, depth + 1, memo);
+            const InvVal t = analyzeInv(e->rhs, arch, depth + 1, memo);
+            const InvVal f = analyzeInv(e->selElse, arch, depth + 1, memo);
+            if (!t.ok || !f.ok || t.bits != f.bits) return InvVal{};
+            InvVal r = t;
+            if (t.isConst && f.isConst && t.value == f.value) return t;
+            r.isConst = false;
+            r.value = 0;
+            r.lo = t.lo < f.lo ? t.lo : f.lo;
+            r.hi = t.hi > f.hi ? t.hi : f.hi;
+            r.known0 = t.known0 & f.known0;
+            r.known1 = t.known1 & f.known1;
+            return r;
+        }
+        case Expr::Kind::Extract: {
+            const unsigned w = e->bits ? e->bits : 64;
+            if (w == 0 || w > 64) return InvVal{};
+            if (arch.id != ArchId::X64 && w > wordBits(arch)) return InvVal{};
+            if (e->loBit >= 64) return InvVal{};
+            const InvVal s = analyzeInv(e->lhs, arch, depth + 1, memo);
+            if (!s.ok) return InvVal{};
+            if (s.isConst) {
+                return invConst(w, (s.value >> e->loBit) & invMask(w));
+            }
+            uint64_t k0 = 0, k1 = 0;
+            for (unsigned i = 0; i < w; ++i) {
+                const uint64_t sb = e->loBit + i;
+                const bool one = sb < s.bits && ((s.known1 >> sb) & 1ull);
+                const bool zero = sb >= s.bits ||
+                                  ((s.known0 >> sb) & 1ull);
+                if (one) k1 |= 1ull << i;
+                else if (zero) k0 |= 1ull << i;
+            }
+            return invFromKnown(w, k0, k1);
+        }
+        case Expr::Kind::ZeroExt: {
+            const unsigned w = e->bits ? e->bits : 64;
+            if (w == 0 || w > 64) return InvVal{};
+            if (arch.id != ArchId::X64 && w > wordBits(arch)) return InvVal{};
+            const InvVal s = analyzeInv(e->lhs, arch, depth + 1, memo);
+            if (!s.ok) return InvVal{};
+            if (s.isConst) return invConst(w, s.value & invMask(w));
+            uint64_t k0 = 0, k1 = 0;
+            for (unsigned i = 0; i < w; ++i) {
+                if (i >= s.bits) { k0 |= 1ull << i; continue; }
+                if ((s.known1 >> i) & 1ull) k1 |= 1ull << i;
+                else if ((s.known0 >> i) & 1ull) k0 |= 1ull << i;
+            }
+            return invFromKnown(w, k0, k1);
+        }
+        case Expr::Kind::SignExt: {
+            // RV64/ARM64 sign-extension reads the operand's `bits` field,
+            // which is unreliable for legacy leaves; only x64 (which uses
+            // the evaluated width) is modeled here.
+            if (arch.id != ArchId::X64) return InvVal{};
+            const unsigned tw = e->bits ? e->bits : 64;
+            if (tw == 0 || tw > 64) return InvVal{};
+            const InvVal s = analyzeInv(e->lhs, arch, depth + 1, memo);
+            if (!s.ok) return InvVal{};
+            const unsigned sw = s.bits;
+            if (s.isConst) {
+                const unsigned lo = sw < tw ? sw : tw;
+                const uint64_t base = s.value & invMask(lo);
+                if (sw >= tw) return invConst(tw, base & invMask(tw));
+                const uint64_t sign = 1ull << (sw - 1);
+                const int64_t sv =
+                    static_cast<int64_t>((base ^ sign) - sign);
+                return invConst(tw, static_cast<uint64_t>(sv) & invMask(tw));
+            }
+            return invUnknown(tw);
+        }
+        case Expr::Kind::Flag: {
+            const unsigned w = wordBits(arch);
+            InvVal r = invRange(w, 0, 1);
+            r.known0 = invMask(w) & ~1ull;
+            return r;
+        }
+        default:
+            return InvVal{};
+    }
+}
+
+InvVal analyzeInv(const ExprPtr& e, const ArchInfo& arch, int depth,
+                  InvMemo& memo) {
+    if (!e || depth > kInvMaxDepth) return InvVal{};
+    const auto it = memo.find(e.get());
+    if (it != memo.end()) return it->second;
+    const InvVal r = analyzeInvBody(e, arch, depth, memo);
+    memo.emplace(e.get(), r);
+    return r;
+}
+
+}  // namespace
+
+int evalBoolExprInvariant(const ExprPtr& e, const ArchInfo& arch, int depth) {
+    if (!e || !isPure(e)) return 0;
+    InvMemo memo;
+    const InvVal v = analyzeInv(e, arch, depth, memo);
+    if (!v.ok) return 0;
+    if (v.isConst) return v.value != 0 ? 1 : -1;
+    if (invAlwaysNonZero(v)) return 1;
+    if (invAlwaysZero(v)) return -1;
+    return 0;
+}
+
 
 }  // namespace detail
 }  // namespace dc

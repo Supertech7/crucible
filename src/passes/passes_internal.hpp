@@ -195,6 +195,12 @@ int evalLocalBoolDef(uint32_t reg, const BasicBlock& b, const RegFacts& facts,
 int evalBoolExpr(const ExprPtr& e, const BasicBlock& b, const RegFacts& facts,
                  int depth = 0, const ArchInfo& arch );
 
+// Path-fact-independent three-valued condition proof: 1 = always true,
+// -1 = always false, 0 = unknown. Only pure integer expression trees are
+// considered; loads, opaque values, intrinsics, CSR accesses, and FP nodes
+// yield 0.
+int evalBoolExprInvariant(const ExprPtr& e, const ArchInfo& arch, int depth = 0);
+
 inline constexpr uint32_t SLOT_REG_BASE = 0x100;
 
 inline constexpr int FRAME_BUDGET = 1024;
