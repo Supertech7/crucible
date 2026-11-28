@@ -360,12 +360,32 @@ function cliArgs(method, p, overrides) {
             a.push(p.elf);
             return a;
         }
-        case 'callers':
-            return [...oargs, '--list-callers', '--func', p.func, p.elf];
-        case 'callees':
-            return [...oargs, '--list-callees', '--func', p.func, p.elf];
+        case 'callers': {
+            const a = [...oargs, '--list-callers', '--func', p.func];
+            if (p.transitive) a.push('--transitive');
+            if (p.depth !== undefined && p.depth !== null) a.push('--depth', String(p.depth));
+            a.push(p.elf);
+            return a;
+        }
+        case 'callees': {
+            const a = [...oargs, '--list-callees'];
+            if (p.func) a.push('--func', p.func);
+            if (p.transitive) a.push('--transitive');
+            if (p.depth !== undefined && p.depth !== null) a.push('--depth', String(p.depth));
+            a.push(p.elf);
+            return a;
+        }
         case 'emulate':
             return [...oargs, '--emulate', p.func, ...(p.args || []), p.elf];
+        case 'emuOpen':
+        case 'emuStep':
+        case 'emuRun':
+        case 'emuRegs':
+        case 'emuMemRead':
+        case 'emuMemWrite':
+        case 'emuReset':
+        case 'emuClose':
+            return null; // live-emulation session methods — daemon only
         case 'rename':
         case 'setType':
             return null; // session edits — handled by applyOverride, not argv
@@ -1191,7 +1211,7 @@ async function emulate(item) {
     const sel = await pickFunction(item);
     if (!sel) return;
     const raw = await vscode.window.showInputBox({
-        prompt: `Emulate ${sel.name}: space-separated a0..a7 args (decimal or 0x…)`,
+        prompt: `Emulate ${sel.name}: space-separated argument values (decimal or 0x…)`,
         placeHolder: '0 1 2'
     });
     if (raw === undefined) return;
@@ -1204,6 +1224,340 @@ async function emulate(item) {
         showPanel('emulate', `Emulate — ${path.basename(sel.elf)}`, body, sel.elf, sel.name);
     } catch (e) {
         vscode.window.showErrorMessage(`Emulate failed: ${e.message}`);
+    }
+}
+
+// ---------- live emulation sessions (emu* rpc methods, daemon only) ----------
+// One emulation session per elf on the daemon; the panel below drives
+// emuOpen/emuStep/emuRun/emuRegs/emuMemRead/emuMemWrite/emuReset/emuClose.
+// There is no CLI fallback for these methods: Backend._cli returns
+// undefined for them (cliArgs -> null), which emuCall turns into an error.
+
+// elf fsPath -> { panel, arch, entry, regions, args, last, closed }
+const emuSessions = new Map();
+
+async function emuCall(method, params) {
+    const res = await backend.call(method, params);
+    if (res === undefined || res === null) {
+        throw new Error(`${method}: live emulation requires the ` +
+            '`riscv-decomp --rpc` daemon (no CLI fallback)');
+    }
+    return res;
+}
+
+// Static webview chrome for the live-emulation panel. All state arrives
+// via {type:'emuState'|'emuMem'|'emuError'} postMessages; the page only
+// posts {cmd:'emu', op, ...} requests back.
+function emuPanelHtml(elf) {
+    return `<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>
+body { font-family: 'Cascadia Code', Consolas, monospace; font-size: 12px; margin: 0; padding: 10px; }
+h2 { font-size: 13px; margin: 0 0 6px; font-weight: 600; }
+h3 { font-size: 11px; margin: 12px 0 3px; color: var(--vscode-descriptionForeground);
+     text-transform: uppercase; letter-spacing: .05em; }
+.row { display: flex; gap: 6px; align-items: center; margin: 4px 0; flex-wrap: wrap; }
+button { padding: 2px 10px; }
+input[type=number], input[type=text] {
+    background: var(--vscode-input-background); color: var(--vscode-input-foreground);
+    border: 1px solid var(--vscode-input-border, #555); padding: 2px 4px; }
+table { border-collapse: collapse; }
+td, th { padding: 1px 12px 1px 0; text-align: left; vertical-align: top; }
+th { color: var(--vscode-descriptionForeground); font-weight: 600; }
+.val { color: #9cdcfe; }
+pre { white-space: pre-wrap; word-break: break-all; margin: 2px 0; }
+.status { font-weight: 600; }
+.err { color: #f48771; }
+.ok { color: #4ec9b0; }
+.muted { color: var(--vscode-descriptionForeground); }
+</style></head><body>
+<h2>Live Emulation — ${escapeHtml(path.basename(elf))}</h2>
+<div class="row">
+  <span id="arch" class="muted">…</span>
+  <span id="pc" class="val"></span>
+  <span id="steps" class="muted"></span>
+  <span id="ret" class="ok"></span>
+  <span id="stop" class="status"></span>
+</div>
+<div class="row">
+  <button id="bStep">Step</button>
+  <input id="nStep" type="number" value="1" min="1" title="instructions per step">
+  <button id="bRun">Run</button>
+  <input id="maxRun" type="number" value="100000" min="1" title="max steps for Run">
+  <button id="bReset">Reset</button>
+  <button id="bRegs">Refresh regs</button>
+  <button id="bClose">Close</button>
+</div>
+<h3>Registers</h3>
+<table id="regs"></table>
+<h3>Memory</h3>
+<div class="row">
+  <span class="muted">read</span>
+  <input id="mAddr" type="text" placeholder="0xADDR" style="width:140px">
+  <input id="mLen" type="number" value="64" min="1" max="1048576" style="width:80px" title="bytes">
+  <button id="bMemRead">Read</button>
+</div>
+<pre id="mOut" class="muted">—</pre>
+<div class="row">
+  <span class="muted">write</span>
+  <input id="wAddr" type="text" placeholder="0xADDR" style="width:140px">
+  <input id="wData" type="text" placeholder="hex bytes, e.g. deadbeef" style="width:240px">
+  <button id="bMemWrite">Write</button>
+</div>
+<div id="msg" class="muted"></div>
+<script>
+const vscode = acquireVsCodeApi();
+const $ = (id) => document.getElementById(id);
+function post(o) { vscode.postMessage(Object.assign({ cmd: 'emu' }, o)); }
+function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+$('bStep').onclick = () => post({ op: 'step', n: parseInt($('nStep').value, 10) || 1 });
+$('bRun').onclick = () => post({ op: 'run', maxSteps: parseInt($('maxRun').value, 10) || 100000 });
+$('bReset').onclick = () => post({ op: 'reset' });
+$('bClose').onclick = () => post({ op: 'close' });
+$('bRegs').onclick = () => post({ op: 'regs' });
+$('bMemRead').onclick = () => post({ op: 'memread', addr: $('mAddr').value,
+                                   len: parseInt($('mLen').value, 10) || 64 });
+$('bMemWrite').onclick = () => post({ op: 'memwrite', addr: $('wAddr').value,
+                                     data: $('wData').value });
+window.addEventListener('message', (ev) => {
+  const m = ev.data;
+  if (!m) return;
+  if (m.type === 'emuState') renderState(m.state);
+  else if (m.type === 'emuMem') renderMem(m);
+  else if (m.type === 'emuError') $('msg').innerHTML = '<span class="err">' + esc(m.error) + '</span>';
+});
+function renderState(s) {
+  if (s.closed) {
+    $('arch').textContent = 'session closed';
+    $('pc').textContent = ''; $('steps').textContent = ''; $('ret').textContent = '';
+    $('stop').textContent = ''; $('regs').innerHTML = '';
+    $('msg').innerHTML = '<span class="muted">Reopen via "Emulate Live Session".</span>';
+    return;
+  }
+  $('arch').textContent = s.arch || '';
+  $('pc').textContent = s.pc !== undefined ? 'pc ' + s.pc : '';
+  $('steps').textContent = s.steps !== undefined ? 'steps ' + s.steps : '';
+  $('ret').textContent = s.ret ? 'ret ' + s.ret : '';
+  const st = $('stop');
+  st.textContent = s.stop ? ('stop: ' + s.stop + (s.halted ? ' (halted)' : '')) : '';
+  st.className = 'status ' + (s.stop === 'halt' ? 'ok' : (s.stop && s.stop !== 'running' ? 'err' : ''));
+  $('msg').innerHTML = s.error ? '<span class="err">' + esc(s.error) + '</span>' : '';
+  let rows = '';
+  const regs = s.regs || {};
+  for (const k of Object.keys(regs)) {
+    const v = Array.isArray(regs[k]) ? regs[k].join(' ') : String(regs[k]);
+    rows += '<tr><td class="muted">' + esc(k) + '</td><td class="val">' + esc(v) + '</td></tr>';
+  }
+  $('regs').innerHTML = rows;
+}
+function renderMem(m) {
+  if (m.op === 'read') {
+    $('mOut').className = '';
+    $('mOut').textContent = (m.addr || '') + '  (' + (m.len || 0) + ' bytes)\\n' + (m.data || '');
+  } else {
+    $('msg').innerHTML = m.ok
+      ? '<span class="ok">wrote ' + (m.written || 0) + ' bytes</span>'
+      : '<span class="err">write failed</span>';
+  }
+}
+</script>
+</body></html>`;
+}
+
+// Fetch the freshest register dump and merge it with the last step/run
+// status, then push the combined state to the panel's webview.
+async function emuRefresh(elf) {
+    const ses = emuSessions.get(elf);
+    if (!ses || !ses.panel) return;
+    const st = {
+        arch: ses.arch, entry: ses.entry, regions: ses.regions,
+        closed: !!ses.closed
+    };
+    if (ses.last) {
+        for (const k of ['stop', 'halted', 'ret', 'error', 'pc', 'steps'])
+            if (ses.last[k] !== undefined) st[k] = ses.last[k];
+    }
+    if (!ses.closed) {
+        try {
+            const rg = await emuCall('emuRegs', { elf });
+            st.arch = rg.arch || st.arch;
+            st.pc = rg.pc !== undefined ? rg.pc : st.pc;
+            st.steps = rg.steps !== undefined ? rg.steps : st.steps;
+            st.regs = rg.regs || {};
+        } catch (e) {
+            st.error = `emuRegs failed: ${e.message}`;
+        }
+    }
+    try { ses.panel.webview.postMessage({ type: 'emuState', state: st }); }
+    catch (_) { /* panel gone */ }
+}
+
+// Dispatch one webview op ({op:'step'|'run'|'reset'|'close'|'regs'|
+// 'memread'|'memwrite', ...}) against the daemon session for `elf`.
+async function emuOp(elf, msg) {
+    const ses = emuSessions.get(elf);
+    if (!ses) return;
+    const panel = ses.panel;
+    const postErr = (e) => {
+        try { panel.webview.postMessage({ type: 'emuError', error: e.message }); }
+        catch (_) { /* panel gone */ }
+    };
+    if (ses.closed && msg.op !== 'close') { postErr(new Error('emulation session is closed')); return; }
+    try {
+        switch (msg.op) {
+            case 'step':
+                ses.last = await emuCall('emuStep',
+                    { elf, n: Math.max(1, parseInt(msg.n, 10) || 1) });
+                break;
+            case 'run':
+                ses.last = await emuCall('emuRun',
+                    { elf, maxSteps: Math.max(1, parseInt(msg.maxSteps, 10) || 100000) });
+                break;
+            case 'reset':
+                ses.last = await emuCall('emuReset', { elf });
+                ses.last = { ok: true, stop: 'running', halted: false,
+                             pc: ses.last.pc, steps: 0 };
+                break;
+            case 'regs':
+                break; // emuRefresh below re-fetches emuRegs; keep last status
+            case 'close': {
+                await emuCall('emuClose', { elf });
+                ses.closed = true;
+                ses.last = null;
+                await emuRefresh(elf);
+                return;
+            }
+            case 'memread': {
+                const r = await emuCall('emuMemRead',
+                    { elf, addr: String(msg.addr || ''),
+                      len: Math.max(1, parseInt(msg.len, 10) || 64) });
+                panel.webview.postMessage({ type: 'emuMem', op: 'read',
+                    addr: r.addr, len: r.len, data: r.data });
+                return;
+            }
+            case 'memwrite': {
+                const r = await emuCall('emuMemWrite',
+                    { elf, addr: String(msg.addr || ''), data: String(msg.data || '') });
+                panel.webview.postMessage({ type: 'emuMem', op: 'write',
+                    ok: !!r.ok, written: r.written });
+                return;
+            }
+            default:
+                postErr(new Error(`unknown emu op '${msg.op}'`));
+                return;
+        }
+    } catch (e) {
+        postErr(e);
+        return;
+    }
+    await emuRefresh(elf);
+}
+
+// Create (or reuse) the singleton live-emulation webview panel for `elf`.
+function showEmuPanel(elf) {
+    let ses = emuSessions.get(elf);
+    if (ses && ses.panel) {
+        ses.panel.reveal(vscode.ViewColumn.Beside);
+        return ses.panel;
+    }
+    const panel = vscode.window.createWebviewPanel('riscvDecomp.emu',
+        `Emulate: ${path.basename(elf)}`, vscode.ViewColumn.Beside,
+        { enableScripts: true });
+    panel.webview.html = emuPanelHtml(elf);
+    panel.onDidDispose(() => {
+        const s = emuSessions.get(elf);
+        if (s) s.panel = null;
+    });
+    panel.webview.onDidReceiveMessage((msg) => {
+        if (msg && msg.cmd === 'emu') {
+            emuOp(elf, msg).catch((e) => log(`emu op failed: ${e.message}`));
+        }
+    });
+    if (!ses) ses = {};
+    ses.panel = panel;
+    emuSessions.set(elf, ses);
+    panel.title = `Emulate: ${path.basename(elf)}`;
+    return panel;
+}
+
+// "Emulate Live Session" — open an emu* session on the chosen function
+// (or the image entry when the <image entry> pseudo-item is picked) and
+// show the step/run/register/memory control panel. Requires the --rpc
+// daemon; the CLI fallback has no emu* methods.
+async function emulateLive(item) {
+    let sel = null;
+    if (item && item.elf) {
+        sel = { elf: item.elf, name: item.func ? item.func.name : null };
+    } else {
+        const entries = [];
+        for (const elf of elfFiles) {
+            const bin = bins.get(elf);
+            if (bin && bin.functions) {
+                for (const f of bin.functions) {
+                    entries.push({ elf, name: f.name,
+                        label: `${f.name}  (${path.basename(elf)})` });
+                }
+            }
+            entries.push({ elf, name: null, entry: true,
+                label: `<image entry>  (${path.basename(elf)})` });
+        }
+        if (!entries.length) {
+            vscode.window.showInformationMessage('No functions discovered. Open a workspace with .elf files and refresh.');
+            return;
+        }
+        const pick = await vscode.window.showQuickPick(entries,
+            { placeHolder: 'Select a function to emulate (or the image entry)' });
+        if (!pick) return;
+        sel = pick;
+    }
+    const raw = await vscode.window.showInputBox({
+        prompt: `Emulate ${sel.name || 'image entry'}: space-separated argument values (decimal or 0x…)`,
+        placeHolder: '0 1 2'
+    });
+    if (raw === undefined) return;
+    const args = raw.trim() ? raw.trim().split(/\s+/) : [];
+    const params = { elf: sel.elf, args };
+    if (sel.name) params.func = sel.name;
+    try {
+        const open = await emuCall('emuOpen', params);
+        const ses = emuSessions.get(sel.elf) || {};
+        ses.arch = open.arch;
+        ses.entry = open.entry;
+        ses.regions = open.regions;
+        ses.args = args;
+        ses.last = { stop: 'running', halted: false, pc: open.pc, steps: 0 };
+        ses.closed = false;
+        emuSessions.set(sel.elf, ses);
+        showEmuPanel(sel.elf);
+        await emuRefresh(sel.elf);
+        log(`emuOpen ${sel.name || '<entry>'} @ ${path.basename(sel.elf)}: arch=${open.arch} entry=${open.entry}`);
+    } catch (e) {
+        vscode.window.showErrorMessage(`Emulate session failed: ${e.message}`);
+        log(`emuOpen failed: ${e.message}`);
+    }
+}
+
+// "Call Hierarchy" — transitive callers + callees of the picked function
+// in one panel. Uses the existing callers/callees rpc methods with
+// transitive=true (CLI fallback supported via --transitive).
+async function callHierarchy(item) {
+    const sel = await pickFunction(item);
+    if (!sel) return;
+    try {
+        const [callers, callees] = await Promise.all([
+            backend.call('callers', { elf: sel.elf, func: sel.name, transitive: true })
+                .catch((e) => `error: ${e.message}`),
+            backend.call('callees', { elf: sel.elf, func: sel.name, transitive: true })
+                .catch((e) => `error: ${e.message}`),
+        ]);
+        const body =
+            `<h3>Transitive callers</h3>${textBody(String(callers), sel.elf)}` +
+            `<h3>Transitive callees</h3>${textBody(String(callees), sel.elf)}`;
+        showPanel('callhier', `Call hierarchy: ${sel.name} — ${path.basename(sel.elf)}`,
+            body, sel.elf, sel.name);
+        lastSel = { elf: sel.elf, name: sel.name, func: sel.func };
+    } catch (e) {
+        vscode.window.showErrorMessage(`Call hierarchy failed: ${e.message}`);
+        log(`callHierarchy ${sel.name} failed: ${e.message}`);
     }
 }
 
@@ -1574,6 +1928,8 @@ function activate(context) {
     reg('riscvDecomp.rename', (item) => setOverride(item, 'rename'));
     reg('riscvDecomp.typeOverride', (item) => setOverride(item, 'type'));
     reg('riscvDecomp.emulate', (item) => emulate(item));
+    reg('riscvDecomp.emulateLive', (item) => emulateLive(item));
+    reg('riscvDecomp.callHierarchy', (item) => callHierarchy(item));
     reg('riscvDecomp.copyC', () => copyC());
     reg('riscvDecomp.showLog', () => output.show(true));
     reg('riscvDecomp.collabInfo', () => showCollabInfo());

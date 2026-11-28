@@ -22,7 +22,10 @@ transport:
    (`riscvDecomp.rpcTimeoutMs`, default 5 s), daemon exits reject pending
    requests and trigger a respawn (max 3 consecutive failures, then permanent
    CLI fallback). Methods: `inventory`, `decompile`, `disasm`, `xrefs`,
-   `callers`, `callees`, `emulate`, `rename`, `setType`. Text methods may
+   `callers`, `callees`, `emulate`, `rename`, `setType`, plus the live
+   emulation session methods `emuOpen`/`emuStep`/`emuRun`/`emuRegs`/
+   `emuMemRead`/`emuMemWrite`/`emuReset`/`emuClose` (daemon-only — they
+   have no CLI fallback). Text methods may
    return a string or `{"text": "..."}`; `inventory` returns
    `{"entry","functions":[...]}`.
 
@@ -62,6 +65,18 @@ transport:
   separate CLI db push is skipped when the daemon reports success.
 - **Emulate** — `--emulate FUNC a0 a1 ...`; results accumulate (newest
   first, last 20 runs) in a dedicated Emulate panel.
+- **Emulate Live Session** (`riscvDecomp.emulateLive`) — opens a live
+  `emu*` session on the `--rpc` daemon (`emuOpen`, arch auto-detected:
+  rv32 / aarch64 / x86-64) at a picked function or the image entry, then
+  shows a control panel: Step N / Run (maxSteps), Reset, Close, a live
+  register dump driven by `emuRegs` (per-arch register names come from
+  the daemon), and a memory read/write box (`emuMemRead`/`emuMemWrite`).
+  Daemon-only — the CLI fallback has no `emu*` methods, so the command
+  reports an error when the daemon is unavailable.
+- **Show Call Hierarchy** (`riscvDecomp.callHierarchy`) — transitive
+  callers + callees of the picked function in one panel, via the
+  `callers`/`callees` rpc methods with `transitive: true` (works on the
+  CLI fallback too via `--transitive`).
 - **Copy Pseudo-C** — copies the most recent decompilation to the clipboard.
 - **Status bar** — a transport indicator shows whether calls go through the
   `--rpc` daemon or the CLI fallback (click opens the output log), a function
@@ -89,7 +104,8 @@ transport:
 
 All commands live under the **RISC-V Decomp** category. Tree items expose
 Decompile / Decompile+Callees / Disassemble / Xrefs / Rename / Set Type /
-Emulate / Decompile-at-item in the context menu; the editor context menu has
+Emulate / Emulate Live Session / Show Call Hierarchy / Decompile-at-item
+in the context menu; the editor context menu has
 Decompile Symbol at Cursor, Rename Symbol at Cursor, Disassemble and Xrefs.
 
 ## Setup

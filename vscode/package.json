@@ -26,6 +26,8 @@
     "onCommand:riscvDecomp.rename",
     "onCommand:riscvDecomp.typeOverride",
     "onCommand:riscvDecomp.emulate",
+    "onCommand:riscvDecomp.emulateLive",
+    "onCommand:riscvDecomp.callHierarchy",
     "onCommand:riscvDecomp.copyC",
     "onCommand:riscvDecomp.clearOverrides",
     "onCommand:riscvDecomp.collabInfo",
@@ -68,6 +70,8 @@
       { "command": "riscvDecomp.rename", "title": "Rename Function", "category": "RISC-V Decomp" },
       { "command": "riscvDecomp.typeOverride", "title": "Set Type Override", "category": "RISC-V Decomp" },
       { "command": "riscvDecomp.emulate", "title": "Emulate Function", "category": "RISC-V Decomp" },
+      { "command": "riscvDecomp.emulateLive", "title": "Emulate Live Session", "category": "RISC-V Decomp", "icon": "$(debug-start)" },
+      { "command": "riscvDecomp.callHierarchy", "title": "Show Call Hierarchy", "category": "RISC-V Decomp", "icon": "$(list-tree)" },
       { "command": "riscvDecomp.copyC", "title": "Copy Pseudo-C", "category": "RISC-V Decomp" },
       { "command": "riscvDecomp.clearOverrides", "title": "Clear Overrides", "category": "RISC-V Decomp" },
       { "command": "riscvDecomp.collabInfo", "title": "Show Collaboration Op-Log Info", "category": "RISC-V Decomp", "icon": "$(sync)" },
@@ -89,7 +93,9 @@
         { "command": "riscvDecomp.navigate", "when": "view == riscvDecomp.functions && viewItem =~ /function/", "group": "navigation" },
         { "command": "riscvDecomp.rename", "when": "view == riscvDecomp.functions && viewItem =~ /function/" },
         { "command": "riscvDecomp.typeOverride", "when": "view == riscvDecomp.functions && viewItem =~ /function/" },
-        { "command": "riscvDecomp.emulate", "when": "view == riscvDecomp.functions && viewItem =~ /function/" }
+        { "command": "riscvDecomp.emulate", "when": "view == riscvDecomp.functions && viewItem =~ /function/" },
+        { "command": "riscvDecomp.emulateLive", "when": "view == riscvDecomp.functions && viewItem =~ /function/" },
+        { "command": "riscvDecomp.callHierarchy", "when": "view == riscvDecomp.functions && viewItem =~ /function/" }
       ],
       "editor/context": [
         { "command": "riscvDecomp.navigate", "when": "editorTextFocus", "group": "navigation" },
