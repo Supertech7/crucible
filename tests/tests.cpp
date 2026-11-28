@@ -4988,6 +4988,110 @@ void testBinaryImagePe() {
         CHECK(cbObj);
         std::remove(path);
     }
+
+    // ---- PE32+ fixture: exception directory (.pdata) ----
+    // Minimal stripped-style image: one RX .text section (code +
+    // embedded pdata), no symbol/export tables. Data directory 3
+    // points at an IMAGE_RUNTIME_FUNCTION_ENTRY array; each entry
+    // becomes an "fn_<hex>" Function symbol with size = End-Begin.
+    // Bogus entries (empty range, unmapped begin, non-exec begin)
+    // must be skipped without failing the load.
+    {
+        std::vector<uint8_t> b(0x400, 0);
+        const auto put16 = [&](size_t o, uint16_t v) {
+            b[o] = static_cast<uint8_t>(v);
+            b[o + 1] = static_cast<uint8_t>(v >> 8);
+        };
+        const auto put32 = [&](size_t o, uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+        const auto put64 = [&](size_t o, uint64_t v) {
+            for (int i = 0; i < 8; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+
+        b[0] = 'M'; b[1] = 'Z';
+        put32(0x3c, 0x80);
+        b[0x80] = 'P'; b[0x81] = 'E'; b[0x82] = 0; b[0x83] = 0;
+        put16(0x84, 0x8664);   // Machine = AMD64
+        put16(0x86, 1);        // one section
+        put16(0x94, 0xF0);     // SizeOfOptionalHeader (PE32+)
+        put16(0x96, 0x0002);
+        const size_t oh = 0x98;
+        put16(oh + 0, 0x20b);              // Magic PE32+
+        put32(oh + 16, 0x1000);            // AddressOfEntryPoint
+        put64(oh + 24, 0x140000000ull);    // ImageBase
+        put32(oh + 32, 0x1000);
+        put32(oh + 36, 0x200);
+        put32(oh + 56, 0x2000);            // SizeOfImage
+        put32(oh + 60, 0x200);             // SizeOfHeaders
+        put32(oh + 108, 16);               // NumberOfRvaAndSizes
+        const size_t dd = oh + 112;
+        put32(dd + 3 * 8, 0x1010);         // [3] exception -> .text+0x10
+        put32(dd + 3 * 8 + 4, 60);         // 5 RUNTIME_FUNCTION entries
+
+        const size_t st = 0x188;
+        std::memcpy(&b[st], ".text", 6);
+        put32(st + 8, 0x100);              // VirtualSize
+        put32(st + 12, 0x1000);            // VirtualAddress (RVA)
+        put32(st + 16, 0x200);             // SizeOfRawData
+        put32(st + 20, 0x200);             // PointerToRawData
+        put32(st + 36, 0x60000020);        // CNT_CODE|MEM_EXECUTE|MEM_READ
+
+        // .text raw @0x200 == RVA 0x1000. fn1: mov eax,1; ret; pads.
+        // fn2: xor eax,eax; ret; pads.
+        const uint8_t code[] = {
+            0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3, 0x90, 0x90,
+            0x31, 0xC0, 0xC3, 0x90, 0x90, 0x90, 0x90, 0x90,
+        };
+        std::memcpy(&b[0x200], code, sizeof(code));
+
+        // pdata @RVA 0x1010 -> file 0x210: two valid entries plus
+        // three skipped ones (all-zero, end<=begin, unmapped begin).
+        const auto pdata = [&](size_t o, uint32_t begin, uint32_t end,
+                               uint32_t unwind) {
+            put32(o, begin);
+            put32(o + 4, end);
+            put32(o + 8, unwind);
+        };
+        pdata(0x210, 0x1000, 0x1008, 0);
+        pdata(0x21C, 0x1008, 0x1010, 0);
+        pdata(0x228, 0, 0, 0);
+        pdata(0x234, 0x1008, 0x1008, 0);   // empty range
+        pdata(0x240, 0x1500, 0x1510, 0);   // unmapped begin
+
+        const char* path = "dc_test_pe_pdata.exe";
+        writeBin(path, b);
+        auto res = dc::BinaryImage::loadPe(path);
+        CHECK(res.has_value());
+        if (!res) {
+            std::cerr << "testBinaryImagePe pdata load failed: "
+                      << res.error << "\n";
+            std::remove(path);
+            return;
+        }
+        const dc::BinaryImage& img = *res;
+        CHECK(img.arch() == dc::ArchId::X64);
+        CHECK(img.entry() == 0x140001000ull);
+
+        bool fn1 = false, fn2 = false;
+        for (const auto& s : img.symbols) {
+            if (s.name == "fn_140001000" &&
+                s.kind == dc::SymbolKind::Function &&
+                s.value == 0x140001000ull && s.size == 8)
+                fn1 = true;
+            if (s.name == "fn_140001008" &&
+                s.kind == dc::SymbolKind::Function &&
+                s.value == 0x140001008ull && s.size == 8)
+                fn2 = true;
+        }
+        CHECK(fn1);
+        CHECK(fn2);
+        // pdata is inventory metadata only — not exports.
+        CHECK(img.exports.empty());
+        std::remove(path);
+    }
 }
 
 void testBinaryImageMachO() {
@@ -5791,15 +5895,17 @@ void testBinaryImageMachO() {
         CHECK(expMain);
         CHECK(expRe);
 
-        // Function starts -> Label symbols at __TEXT+delta addresses.
+        // Function starts -> Function symbols at __TEXT+delta addresses
+        // (Function kind, not Label: ImageProgramView drops Labels, so
+        // function-starts inventory only reaches consumers as Functions).
         bool fs1 = false, fs2 = false;
         for (const auto& s : img.symbols) {
             if (s.name == "fn_100000020" &&
-                s.kind == dc::SymbolKind::Label &&
+                s.kind == dc::SymbolKind::Function &&
                 s.value == 0x100000020ull)
                 fs1 = true;
             if (s.name == "fn_100000030" &&
-                s.kind == dc::SymbolKind::Label &&
+                s.kind == dc::SymbolKind::Function &&
                 s.value == 0x100000030ull)
                 fs2 = true;
         }

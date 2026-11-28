@@ -42,6 +42,11 @@ def main() -> int:
                         help="ELF32 sample.elf fixture (parity check)")
     parser.add_argument("--raw", required=True,
                         help="raw.bin fixture (--image + --raw check)")
+    parser.add_argument("--peexe", required=True,
+                        help="PE32+ .pdata fixture from make_pe_pdata.py")
+    parser.add_argument("--machoexe", required=True,
+                        help="Mach-O LC_FUNCTION_STARTS fixture from "
+                             "make_macho_funcstarts.py")
     args = parser.parse_args()
 
     rv64 = args.rv64elf
@@ -204,13 +209,61 @@ def main() -> int:
           f"--image x64 --emulate failed: rc={d.returncode} "
           f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
 
+    # 11e. PE32+ exception directory (.pdata): stripped-style image
+    #      whose only function inventory is IMAGE_RUNTIME_FUNCTION_ENTRY
+    #      records -> "fn_<hex>" Function symbols. --list, --func and
+    #      --emulate (x86-64 engine over the materialized segments) all
+    #      see them.
+    d = run(args.decomp, "--image", "--list", args.peexe)
+    check(d.returncode == 0
+          and b"fn_140001000" in d.stdout
+          and b"fn_140001008" in d.stdout,
+          f"--image --list on PE .pdata failed: rc={d.returncode} "
+          f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
+    d = run(args.decomp, "--image", "--func", "fn_140001000", args.peexe)
+    check(d.returncode == 0 and b"fn_140001000" in d.stdout,
+          f"--image --func fn_140001000 on PE failed: rc={d.returncode} "
+          f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
+    # fn1 is `mov eax, 1 ; ret` -> rax = 1 under X64Emu.
+    d = run(args.decomp, "--image", "--emulate", "fn_140001000",
+            args.peexe)
+    check(d.returncode == 0
+          and b"rax = 0x0000000000000001" in d.stdout,
+          f"--image --emulate on PE failed: rc={d.returncode} "
+          f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
+
+    # 11f. Mach-O LC_FUNCTION_STARTS: stripped thin Mach-O whose only
+    #      function inventory is the ULEB128 delta stream -> "fn_<hex>"
+    #      Function symbols (previously Labels, which ImageProgramView
+    #      drops). --list, --func and --emulate all see them.
+    d = run(args.decomp, "--image", "--list", args.machoexe)
+    check(d.returncode == 0
+          and b"fn_1000000f0" in d.stdout
+          and b"fn_1000000f8" in d.stdout,
+          f"--image --list on Mach-O function-starts failed: "
+          f"rc={d.returncode} out={d.stdout.decode()!r} "
+          f"err={d.stderr.decode()!r}")
+    d = run(args.decomp, "--image", "--func", "fn_1000000f0",
+            args.machoexe)
+    check(d.returncode == 0 and b"fn_1000000f0" in d.stdout,
+          f"--image --func fn_1000000f0 on Mach-O failed: "
+          f"rc={d.returncode} out={d.stdout.decode()!r} "
+          f"err={d.stderr.decode()!r}")
+    # fn1 is `mov rax, rdi ; add rax, rsi ; ret` -> rax = 40 + 2.
+    d = run(args.decomp, "--image", "--emulate", "fn_1000000f0",
+            "40", "2", args.machoexe)
+    check(d.returncode == 0
+          and b"rax = 0x000000000000002a" in d.stdout,
+          f"--image --emulate on Mach-O failed: rc={d.returncode} "
+          f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
+
     # 12. Missing file fails cleanly.
     d = run(args.decomp, "--image", os.path.join(
         os.path.dirname(rv64), "definitely-not-here.bin"))
     check(d.returncode != 0, "--image on a missing file was accepted")
 
     print("image: rv64/aarch64/x64-elf64/elf32-parity/raw/rename/type/"
-          "reproj/reject checks OK")
+          "reproj/reject/pe-pdata/macho-funcstarts checks OK")
     return 0
 
 

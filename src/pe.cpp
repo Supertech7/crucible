@@ -60,6 +60,16 @@
 //     RVA pointing back inside the export directory at an ASCII
 //     "DLL.Func" string) surface as an External export plus an External
 //     "DLL.Func" import — the function lives in another image.
+//   - Exception directory / .pdata (data directory 3):
+//     IMAGE_RUNTIME_FUNCTION_ENTRY array {BeginAddress, EndAddress,
+//     UnwindInfoAddress} of RVAs -> one "fn_<hex>" Function ImageSymbol
+//     per entry (value = ImageBase + BeginAddress, size = EndAddress -
+//     BeginAddress). This is the authoritative function-boundary table
+//     that stripped x64/x86 PEs still carry for SEH unwind metadata —
+//     it feeds function inventory directly where no symbol table
+//     exists. Entries whose BeginAddress does not land in an
+//     executable section are skipped (pdata should only cover code);
+//     a truncated table fails the load like parseExports.
 //   - Relocations (data directory 5): IMAGE_BASE_RELOCATION blocks ->
 //     RelocEntry records (offset = image VMA of the fixup word;
 //     HIGHLOW -> Absolute32, DIR64 -> Absolute64, everything else ->
@@ -68,8 +78,8 @@
 //     what static analysis sees anyway.
 //   - Entry: AddressOfEntryPoint + ImageBase (skipped when 0).
 //
-// Deferred: load-config/SEH
-// pdata (dirs 10/3), Rich header, ARM64EC (machine 0xa641), reloc
+// Deferred: load-config/SEH handler tables (dir 10 — the GuardCFFunction
+// table overlaps .pdata), Rich header, ARM64EC (machine 0xa641), reloc
 // application. The certificate table (dir 4) is never dereferenced —
 // its WIN_CERTIFICATE blob is opaque to us, so it cannot crash the
 // loader. Bound imports need no special casing in the thunk walk: when
@@ -89,6 +99,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -122,6 +133,7 @@ constexpr uint32_t kScnMemWrite = 0x80000000;       // IMAGE_SCN_MEM_WRITE
 // Data directory indices.
 constexpr size_t kDirExport = 0;
 constexpr size_t kDirImport = 1;
+constexpr size_t kDirException = 3;  // IMAGE_DIRECTORY_ENTRY_EXCEPTION
 constexpr size_t kDirReloc = 5;
 constexpr size_t kDirDebug = 6;
 constexpr size_t kDirTls = 9;
@@ -152,6 +164,7 @@ constexpr uint64_t kMaxFileBytes = 1ull << 30;    // 1 GiB input file
 constexpr uint64_t kMaxRelocEntries = 1ull << 22; // ~4M fixup records
 constexpr uint64_t kMaxDirEntries = 1ull << 16;   // import/export walk caps
 constexpr uint64_t kMaxTlsCallbacks = 256;        // TLS callback array cap
+constexpr uint64_t kMaxPdataEntries = 1ull << 20; // ~1M RUNTIME_FUNCTIONs
 constexpr size_t kMaxName = 4096;
 
 uint16_t read16(const uint8_t* p) {
@@ -808,6 +821,50 @@ Result<void> parseExports(PeImage& img, BinaryImage& out) {
     return Result<void>::success();
 }
 
+// Parses the exception directory (dir 3) -> "fn_<hex>" Function
+// symbols. IMAGE_RUNTIME_FUNCTION_ENTRY is 12 bytes: BeginAddress,
+// EndAddress, UnwindInfoAddress — all RVAs (the unwind RVA is not
+// consumed; .xdata decode is deferred). Entries are deduplicated by
+// BeginAddress; an entry only surfaces when its range starts inside
+// an executable section. Runs after parseExports so a pdata entry
+// sharing an exported function's address loses the dedup race in
+// ImageProgramView (symbols[] order: exports first).
+Result<void> parsePdata(PeImage& img, BinaryImage& out) {
+    const auto [dirRva, dirSize] = img.dir(kDirException);
+    if (dirRva == 0 || dirSize == 0) return Result<void>::success();
+    const uint64_t n =
+        std::min<uint64_t>(dirSize / 12, kMaxPdataEntries);
+    std::set<uint64_t> seen;
+    for (uint64_t i = 0; i < n; ++i) {
+        uint8_t e[12];
+        if (!img.readAtRva(dirRva + i * 12, e, 12)) {
+            return Result<void>::failure(
+                "exception directory truncated");
+        }
+        const uint32_t begin = read32(e);
+        const uint32_t end = read32(e + 4);
+        if (begin == 0 || end <= begin) continue;
+        const PeSection* s = sectionAtRva(img, begin);
+        if (!s || !(s->characteristics & kScnMemExecute)) continue;
+        if (img.opt.imageBase >
+            std::numeric_limits<uint64_t>::max() - begin) {
+            continue;
+        }
+        const uint64_t va = img.opt.imageBase + begin;
+        if (!seen.insert(begin).second) continue;
+        char name[32];
+        std::snprintf(name, sizeof(name), "fn_%llx",
+                      static_cast<unsigned long long>(va));
+        ImageSymbol is;
+        is.name = name;
+        is.value = va;
+        is.size = end - begin;
+        is.kind = SymbolKind::Function;
+        out.symbols.push_back(std::move(is));
+    }
+    return Result<void>::success();
+}
+
 // Parses base relocations (dir 5) -> RelocEntry records. Application is
 // deferred: PE fixups are in-place (no explicit addend), so target stays
 // 0 and the image bytes keep their preferred-base contents.
@@ -1095,6 +1152,8 @@ Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
     if (!dlRes) return Result<BinaryImage>::failure(dlRes.error);
     auto expRes = parseExports(img, out);
     if (!expRes) return Result<BinaryImage>::failure(expRes.error);
+    auto pdataRes = parsePdata(img, out);
+    if (!pdataRes) return Result<BinaryImage>::failure(pdataRes.error);
     auto boundRes = parseBoundImports(img, out, importNames);
     if (!boundRes) return Result<BinaryImage>::failure(boundRes.error);
     auto tlsRes = parseTls(img, out);

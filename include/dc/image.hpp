@@ -387,15 +387,17 @@ public:
     // exports/symbols, base relocations -> relocations (recorded, NOT
     // applied — bytes stay at the preferred ImageBase),
     // AddressOfEntryPoint -> entryPoints, CodeView RSDS (dir 6) ->
-    // pdbPath/pdbGuid/pdbAge, TLS directory (dir 9) -> ".tls_callback.N"
+    // pdbPath/pdbGuid/pdbAge, exception directory (dir 3, .pdata) ->
+    // "fn_<hex>" Function symbols with exact extents (stripped-binary
+    // function inventory), TLS directory (dir 9) -> ".tls_callback.N"
     // symbols, bound-import directory (dir 11) -> per-DLL External
     // imports, forwarded exports -> External export + "DLL.Func"
     // import. arch() maps the COFF machine
     // (i386->X86, x64->X64, ARM->ARM, ARM64->AARCH64; unknown machines
     // keep the RV32 default — ArchId has no "unknown"). PE images are
     // metadata for the db/disasm layers; the x86/x64 backend is Phase 2.
-    // Deferred: load-config/pdata, Rich header,
-    // ARM64EC, reloc application.
+    // Deferred: load-config/SEH handler tables, .xdata unwind decode,
+    // Rich header, ARM64EC, reloc application.
     static Result<BinaryImage> loadPe(const std::string& path);
 
     // ---- Mach-O loader (Phase 1, Workstream 1) ----
@@ -412,7 +414,8 @@ public:
     // + RelocEntries and the export trie -> exports/symbols,
     // LC_DYLD_CHAINED_FIXUPS imports table + DYLD_CHAINED_PTR_64 chains
     // -> imports + fixup relocations, LC_FUNCTION_STARTS -> "fn_<hex>"
-    // Label symbols, LC_MAIN -> entryPoints.
+    // Function symbols (stripped-binary function inventory; size 0),
+    // LC_MAIN -> entryPoints.
     // arch() maps cputype (ARM64/ARM64_32->AARCH64, X86_64->X64,
     // I386->X86, ARM->ARM). Mach-O images are metadata for the db/disasm
     // layers; no Mach-O backend exists yet. Deferred: LC_UNIXTHREAD,

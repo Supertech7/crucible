@@ -77,8 +77,9 @@
 //     the imports table but their chains are not walked.
 //   - LC_FUNCTION_STARTS (linkedit_data_command): ULEB128 delta
 //     stream of function-entry offsets from the __TEXT vmaddr ->
-//     "fn_<hex>" Label symbols so consumers can enumerate function
-//     boundaries on stripped images.
+//     "fn_<hex>" Function symbols so consumers can enumerate function
+//     boundaries on stripped images (size 0 — the next start or the
+//     section end derives the extent downstream).
 //   - LC_SUB_FRAMEWORK/LC_SUB_UMBRELLA/LC_SUB_CLIENT/LC_SUB_LIBRARY:
 //     dylib_command layout -> imports entries like LC_LOAD_DYLIB
 //     (sub-framework dependencies).
@@ -1236,7 +1237,13 @@ void parseChainedFixups(MachoCtx& c) {
 }
 
 // LC_FUNCTION_STARTS: ULEB128 delta stream of function-entry offsets
-// relative to the __TEXT vmaddr -> "fn_<hex>" Label symbols.
+// relative to the __TEXT vmaddr -> "fn_<hex>" Function symbols. These
+// are authoritative function starts (dyld emits them for every
+// function, including ones a stripped symtab no longer names), so they
+// use Function kind: ImageProgramView drops Label records, which would
+// leave stripped Mach-O images with no function inventory. Real
+// symtab/dyld-info symbols at the same address win the view's
+// address-keyed dedup because they are pushed earlier.
 void parseFunctionStarts(MachoCtx& c) {
     if (!c.haveFuncStarts || !c.le || !c.haveText) return;
     const uint64_t off = c.funcStartsOff, size = c.funcStartsSize;
@@ -1256,7 +1263,7 @@ void parseFunctionStarts(MachoCtx& c) {
         ImageSymbol is;
         is.name = name;
         is.value = addr;
-        is.kind = SymbolKind::Label;
+        is.kind = SymbolKind::Function;
         c.out->symbols.push_back(std::move(is));
     }
 }
