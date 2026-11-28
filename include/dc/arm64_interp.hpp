@@ -17,8 +17,9 @@
 //
 // Register ids follow the arm64Arch() descriptor: x0..x30 -> 1..31,
 // xzr -> 32, sp -> 33, v0..v31 -> 0x4000..0x401F, NZCV -> 0x600..0x603.
-// Values are 64-bit; vector (128-bit) values keep only the low 64 bits —
-// AdvSIMD lane ops above 64 bits are NOT modeled (see "Unsupported").
+// GPR values are 64-bit; v registers are a full 128-bit file (vlo/vhi
+// accessors). Scalar FP/SIMD writes zero the upper bits of the v
+// register, matching AArch64.
 //
 // Stmt::Call semantics: the AAPCS64 link register x30 (IR id 31) is
 // written with pc+4 and control transfers to the evaluated callee —
@@ -26,9 +27,11 @@
 // implicit in the Call statement, exactly like RV64 `jal ra`).
 //
 // Unsupported / approximations (all funnel to a distinct step() code):
-//   * Expr::Kind::Opaque / Ssa, FP min/max NaN-edge cases, vector
-//     kIntrinsicA64 selectors (vecSel >= 0x1000), unimplemented intrinsic
-//     sub-ops, Expr::Kind::Fma rounding edge cases -> -4 (unsupported).
+//   * Expr::Kind::Opaque / Ssa, unimplemented kIntrinsicA64 vector
+//     sub-ops (the fallback intrinsic emitted when the lifter cannot
+//     lower an AdvSIMD op lane-wise — see arm64_lift.cpp liftVec),
+//     FP estimate intrinsics (frecpe/frsqrte/urecpe/ursqrte/frecps/
+//     frsqrts), Expr::Kind::Fma rounding edge cases -> -4 (unsupported).
 //   * Exception/system instructions (svc/hvc/smc/brk/hlt/dcps/msr/mrs/
 //     non-nop hints/barriers/daif/eret/drps) -> -3 (syscall/exception).
 //     Exclusive/CAS/LSE-atomic marker syscalls are treated as NOPs after
@@ -36,9 +39,19 @@
 //     approximation — no reservation tracking).
 //   * Memory faults (unmapped fetch/load/store) and decode failures -> -1.
 //   * Step budget exhaustion -> -2. Halt sentinel reached -> +1.
-//   * 128-bit vector values truncate to 64 bits (Concat/Extract above
-//     bit 63 lose the high half); scalar FP uses raw IEEE bit patterns
-//     in the v register file, evaluated through dc::fp semantics.
+//   * Scalar FP uses raw IEEE bit patterns in the v register file,
+//     evaluated through dc::fp semantics. Vector (AdvSIMD) state is a
+//     full 128-bit file per v0..v31; lane-wise IR (Extract/Concat/
+//     Select/Bin/Un trees) is evaluated at up to 256 bits so `ext`'s
+//     two-register window works. Ops the lifter cannot lower lane-wise
+//     arrive as kIntrinsicA64 fallback markers; the emu re-decodes the
+//     operation from the instruction (the IR selector does not carry
+//     the U/opcode bits) and implements the common AdvSIMD subset —
+//     integer lane ALU/shifts/saturating arithmetic, widening/
+//     narrowing, permute (tbl/tbx), bit-select, unary/compare/
+//     reduction forms, vector int<->FP converts, and FP lane ops for
+//     .s/.d (fp16/bf16 only for the fcvtl/fcvtn-family converts).
+//     Remaining vector mnemonics -> -4.
 
 #include "dc/arm64.hpp"
 #include "dc/result.hpp"
@@ -89,8 +102,18 @@ public:
     // Register file access by IR id (see file header for the id map).
     // Reads of uninitialized registers yield 0; writes to xzr (id 32)
     // are dropped. v registers and NZCV pseudo-registers share the file.
+    // For v ids (0x4000..0x401F) reg()/setReg() see the LOW 64 bits;
+    // setReg on a v id zeroes the upper half (scalar-write semantics).
     uint64_t reg(uint32_t id) const;
     void setReg(uint32_t id, uint64_t v);
+    // Full 128-bit vector register access. `i` is the architectural
+    // index 0..31 (NOT the IR id). reset() clears the file.
+    uint64_t vlo(uint32_t i) const { return vregs_[i][0]; }
+    uint64_t vhi(uint32_t i) const { return vregs_[i][1]; }
+    void setV(uint32_t i, uint64_t lo, uint64_t hi) {
+        vregs_[i][0] = lo;
+        vregs_[i][1] = hi;
+    }
     // Architectural shortcuts: x(i) is x0..x30 (i in 0..30).
     uint64_t x(uint32_t i) const { return reg(i + 1); }
     void setX(uint32_t i, uint64_t v) { setReg(i + 1, v); }
@@ -154,8 +177,20 @@ private:
     // Memory helpers used by execStmt/evalExpr.
     bool memRead(Addr addr, uint32_t size, uint64_t& out) const;
     bool memWrite(Addr addr, uint32_t size, uint64_t val);
-    // kIntrinsicA64 evaluation (scalar subset; vector selectors reject).
+    // kIntrinsicA64 evaluation (scalar subset; vector selectors reject —
+    // they are handled by evalVecInsn from the decoded instruction).
     bool evalIntrinsic(const ExprPtr& e, uint64_t& out);
+    // Wide (up to 256-bit) expression evaluation for v-register
+    // destinations: lane-wise Extract/Concat/Select/Bin/Un trees plus
+    // scalar subexpressions. `out` holds the value little-endian across
+    // four 64-bit limbs; bits above the expression's natural width are 0.
+    bool evalWide(const ExprPtr& e, uint64_t out[4], int depth);
+    // Fallback vector intrinsic: the lifter's kIntrinsicA64 marker for
+    // AdvSIMD ops it cannot lower lane-wise. The packed vecSel() selector
+    // lacks the U/opcode fields, so the operation is re-derived from the
+    // decoded `in` (same mnemonic tables the lifter used). Returns false
+    // -> step() -4 for unimplemented mnemonics.
+    bool evalVecInsn(const arm64::Insn& in, uint64_t out[4]);
     // FP convert/move intrinsic detail decode (bit-packed spec from
     // arm64_lift.cpp FpCvt fallback).
     bool evalFpCvtDetail(uint64_t detail, uint64_t src, uint64_t fbits,
@@ -164,6 +199,10 @@ private:
     std::vector<Region> regions_;
     Addr stackTop_ = 0;   // sp value primed by reset(); 0 = no stack
     std::unordered_map<uint32_t, uint64_t> regs_;
+    // 128-bit vector register file v0..v31 (see header). Scalar views go
+    // through regs_[0x4000+i] for API compatibility ONLY inside
+    // reg()/setReg(); all internal vector traffic uses vregs_.
+    uint64_t vregs_[32][2] = {};
     Addr pc_ = 0;
     Addr haltPc_ = kArm64HaltPc;
     uint64_t steps_ = 0;
