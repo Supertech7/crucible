@@ -2238,12 +2238,19 @@ LiftedInsn liftInsn(const Insn& in) {
                 out.stmts.push_back(Stmt::makeSyscall(sysScNum(in)));
             };
             if (in.isLoad) {
+                // rt/rt2 == 31 (xzr): the access still executes — it can
+                // fault — so stage it into a scratch register instead of
+                // dropping the whole stmt (same convention as LoadStore).
                 auto ldst = [&](uint32_t rt, const ExprPtr& a) {
                     ExprPtr v = Expr::makeLoad(a, width, false, 0);
                     if (!is64v) v = zext32(std::move(v));
-                    if (rt != 31)
-                        out.stmts.push_back(Stmt::makeAssign(rt + 1, std::move(v)));
+                    out.stmts.push_back(Stmt::makeAssign(
+                        rt == 31 ? kArmTmp2 : rt + 1, std::move(v)));
                 };
+                // Pair order: rt2's assign runs LAST so a rt==rt2 pair
+                // keeps the SECOND (higher-address) value — verified vs
+                // Unicorn: ldxp w0,w0,[x2] yields the upper half (unlike
+                // ldp, where the lower half wins).
                 ldst(in.rd, addrE);
                 if (in.isPair) {
                     ExprPtr a2 = Expr::makeBin(BinOp::Add, addrE, imm(width));
@@ -2268,14 +2275,43 @@ LiftedInsn liftInsn(const Insn& in) {
             break;
         }
         case Op::Cas: {
-            // cas/casl/casa/casal: Ws gets the old value; the conditional
-            // store is atomic — modeled by the load + opaque marker only.
+            // cas/casl/casa/casal Ws, Wt, [Xn]: Ws always receives the OLD
+            // memory value; the Wt store happens only when old == Ws.
+            // The IR has no conditional store, so emit
+            //   [Xn] <- (old == Ws) ? Wt : old
+            // — a failed compare writes the same bytes back (observably
+            // identical on normal memory; only write-protected targets
+            // could tell the difference). Ws is read by the store expr
+            // BEFORE the assign below overwrites it (stmt order).
             const uint32_t width = accessWidth(in.size);
+            const uint32_t ebits = width * 8;
             const bool is64v = (in.size == 3);
             const ExprPtr addrE = base(in.rn);
             ExprPtr old = Expr::makeLoad(addrE, width, false, 0);
             if (!is64v) old = zext32(std::move(old));
-            assign(in.rm, std::move(old));   // Ws: compare + old-value dest
+            ExprPtr exp = is64v ? dreg(in.rm) : zext32(dreg(in.rm));
+            ExprPtr nw = is64v ? dreg(in.rd) : zext32(dreg(in.rd));
+            const bool subw = (width < 8);
+            const uint64_t mask = subw
+                ? ((uint64_t{1} << ebits) - 1) : ~uint64_t{0};
+            ExprPtr oldM = subw
+                ? Expr::makeBin(BinOp::And, old, imm(static_cast<int64_t>(mask)))
+                : old;
+            ExprPtr expM = subw
+                ? Expr::makeBin(BinOp::And, exp, imm(static_cast<int64_t>(mask)))
+                : exp;
+            ExprPtr newM = subw
+                ? Expr::makeBin(BinOp::And, nw, imm(static_cast<int64_t>(mask)))
+                : nw;
+            ExprPtr stored = Expr::makeSelect(
+                Expr::makeBin(BinOp::Eq, oldM, expM),
+                std::move(newM), std::move(oldM));
+            if (subw)
+                stored = Expr::makeBin(BinOp::And, std::move(stored),
+                                       imm(static_cast<int64_t>(mask)));
+            out.stmts.push_back(Stmt::makeStore(addrE, std::move(stored),
+                                                width, 0));
+            assign(in.rm, std::move(old));   // Ws <- old (dropped if 31)
             out.stmts.push_back(Stmt::makeSyscall(sysScNum(in)));
             break;
         }

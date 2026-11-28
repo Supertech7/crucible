@@ -22,18 +22,35 @@ runs reproducible; the work directory with all case files is preserved
 for repro.
 
 Deliberately excluded (documented Arm64Emu gaps or oracle mismatches):
-  * FP/SIMD/AdvSIMD — vector values truncate to 64 bits.
+  * FP/SIMD/AdvSIMD — Arm64Emu truncates vectors to 64 bits and the
+    compared state has no FP registers, so FP results are only
+    observable via fmov/fcvt-to-GPR, fcmp->NZCV, or FP stores; no FP
+    encodings are generated.
   * Exception/system insns (svc/hvc/smc/brk/hlt/dcps/msr/mrs/barriers/
     daif/eret/drps) -> Arm64Emu -3, Unicorn exception.
   * Non-nop HINTs -> Arm64Emu -3, Unicorn executes them as NOPs.
-  * CAS (cas*) — Arm64Emu models it as load+marker only (no store).
+  * CAS (cas*) — Unicorn 2.1.4 does not implement CAS at all
+    (UC_ERR_EXCEPTION on every cas*/casa* encoding, re-probed); the
+    Arm64Emu lift now models the conditional store via a select value
+    but there is no oracle to diff against.
+  * LSE atomics (ldadd/ldclr/.../swp) — Unicorn 2.1.4 does not implement
+    them either (UC_ERR_EXCEPTION on all aopc 0..8, all sizes).
+  * Exclusive STORES (stxr/stlxr/stxp/stlxp/stlr/stllr) — Unicorn
+    enforces the reservation monitor: stxr with no prior matching ldxr
+    returns status 1 and performs NO access, while Arm64Emu models every
+    exclusive store as an unconditional store + status 0. Exclusive
+    LOADS (ldxr/ldaxr/ldxp/ldaxp) ARE generated: they are plain reads on
+    both engines.
   * 64-bit bitfield with N=0 — Unicorn's decoder rejects ALL sf=1,N=0
-    encodings (probed: every immr/imms/opc -> UC_ERR_EXCEPTION) even
-    though they are architecturally valid 32-bit-element forms; only
-    N=1 is generated for sf=1.
+    encodings (re-probed on unicorn 2.1.4: every immr/imms/opc ->
+    UC_ERR_EXCEPTION, 300/300 sampled) even though they are
+    architecturally valid 32-bit-element forms; only N=1 is generated
+    for sf=1.
   * register-offset load/store with UXTB/UXTH/SXTB/SXTH index extends —
-    re-probed on unicorn 2.1.4: still UC_ERR_EXCEPTION while the lifter
-    executes them; only UXTW/UXTX/SXTW/SXTX are generated.
+    re-probed on unicorn 2.1.4: UC_ERR_EXCEPTION for ALL access sizes
+    (options 0/1/4/5 fail, 2/3/6/7 pass), matching the decoder which
+    only accepts the W/X extends for size==3; only UXTW/UXTX/SXTW/SXTX
+    are generated.
   * Self-modifying code: a store into the exec window leaves Unicorn's
     cached translations stale (it does not invalidate TBs on data
     writes), so post-store fetches run old bytes. Such cases are
@@ -50,6 +67,14 @@ Round-2 re-enables (all verified vs Unicorn 2.1.4):
   * ldnpsw (pair opc==1, mode==0) — no such instruction; the decoder
     previously accepted it as ldpsw and diverged (Unicorn faults).
     mode==0 with opc==1 is now unallocated on both engines.
+
+Round-3 additions (verified vs Unicorn 2.1.4):
+  * Exclusive loads ldxr/ldaxr/ldxp/ldaxp — generated incl. rt/rt2==31
+    (xzr) which still performs the access; Arm64Emu now scratch-stages
+    it, and misaligned addresses fault like hardware (interp
+    pre-check).
+  * CAS lift now emits the conditional store (select old==Ws ? Wt : old)
+    — untestable here (Unicorn lacks CAS) but strictly more faithful.
 
 Exit codes: 0 = pass, 1 = divergence found, 77 = skipped (no unicorn /
 no runner binary — ctest SKIP_RETURN_CODE).
@@ -293,6 +318,18 @@ def ls_literal(loc, imm19, rt):
         (rt & 31)
 
 
+def excl_load(size, opc3, o0, rt2, rn, rt):
+    # Exclusive LOAD: size 001000 opc3 Rs=11111 o0 Rt2 Rn Rt
+    # opc3 2 = ldxr/ldaxr (o0: 0=ldxr 1=ldaxr), 3 = ldxp/ldaxp.
+    # Rs field (20:16) must be 11111 for loads; rt2 must be 11111 for the
+    # single-register forms. Stores/status semantics are NOT generated:
+    # Unicorn models the exclusive monitor (stxr without a prior ldxr
+    # returns status 1 and performs no access) which Arm64Emu does not.
+    return (size << 30) | (0b001000 << 24) | (opc3 << 21) | (0x1F << 16) | \
+        ((o0 & 1) << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | \
+        (rt & 31)
+
+
 def lspair(opc, mode, L, imm7, rt2, rn, rt):
     # opc 10100 0 mode L imm7 Rt2 Rn Rt
     return (opc << 30) | (0b10100 << 25) | ((mode & 3) << 23) | (L << 22) | \
@@ -487,6 +524,29 @@ def pick_target(rng, n, i, maximm):
     return ('off', rng.choice([-1, 1]) * delta)
 
 
+def gen_exclusive(rng):
+    """Exclusive LOADS only (ldxr/ldaxr/ldxp/ldaxp). Unicorn executes them
+    as plain aligned reads; Arm64Emu models them identically now that
+    rt/rt2==31 stages the access into a scratch reg and misaligned
+    addresses fault like hardware. Exclusive STORES are not generated:
+    Unicorn enforces the reservation monitor (stxr with no prior ldxr
+    -> status 1, no access) which Arm64Emu does not model."""
+    rn = 31 if rng.random() < 0.15 else rr(rng)   # field31 = SP
+    rt = rr(rng)
+    if rng.random() < 0.1:
+        rt = 31        # load to xzr still performs the access
+    if rng.random() < 0.6:
+        # Single: ldxr (o0=0) / ldaxr (o0=1); any element size.
+        return ('w', excl_load(rng.randrange(4), 2, rng.randrange(2),
+                               31, rn, rt))
+    # Pair: ldxp/ldaxp; size>=2 only (pair of B/H is unallocated).
+    rt2 = rr(rng)
+    if rng.random() < 0.1:
+        rt2 = 31
+    return ('w', excl_load(rng.choice([2, 3]), 3, rng.randrange(2),
+                           rt2, rn, rt))
+
+
 def gen_ctl(rng):
     kind = rng.random()
     if kind < 0.30:
@@ -628,7 +688,9 @@ def gen_insn(rng):
         return gen_ls(rng)
     if r < 0.86:
         return gen_pair(rng)
-    if r < 0.92:
+    if r < 0.89:
+        return gen_exclusive(rng)
+    if r < 0.94:
         return gen_ctl(rng)
     if rng.random() < 0.5:
         return ('w', movewide(rng.randrange(2), rng.choice([0, 2]), 0,

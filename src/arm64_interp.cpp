@@ -301,6 +301,75 @@ int Arm64Emu::step(uint64_t stepBudget) {
     }
     const LiftedInsn lifted = arm64::liftInsn(insn);
 
+    // Exclusive-load / CAS / LSE-atomic accesses require NATURAL alignment:
+    // hardware raises an alignment fault on a misaligned address (Unicorn:
+    // UC_ERR_EXCEPTION -> FAULT), unlike normal ldr/str which permit
+    // unaligned accesses. The IR cannot express the fault, so pre-check
+    // every address these ops touch. Exclusive pairs align to the PAIR
+    // width (ldxp x needs 16B, ldxp w needs 8B — verified vs Unicorn);
+    // single accesses align to the element width. Exclusive STORES are
+    // exempt: their access only happens when the reservation matches
+    // (unmodeled — see the Op::Exclusive lift comment), and Unicorn
+    // skips the access entirely when no reservation is held.
+    const bool alignCheck =
+        (insn.op == arm64::Op::Cas || insn.op == arm64::Op::Atomic ||
+         (insn.op == arm64::Op::Exclusive && insn.isLoad));
+    if (alignCheck) {
+        // For exclusive loads, gather every Load address and check the
+        // LOWEST one against the pair width (the second element's
+        // element-alignment follows from the pair rule).
+        const uint32_t elemW = uint32_t{1} << insn.size;   // 1,2,4,8
+        const uint32_t reqW =
+            (insn.op == arm64::Op::Exclusive && insn.isPair)
+                ? elemW * 2 : elemW;
+        uint64_t baseAddr = ~uint64_t{0};
+        bool misaligned = false;
+        std::vector<ExprPtr> wl;
+        for (const Stmt& s : lifted.stmts) {
+            if (s.kind == StmtKind::Assign && s.value) {
+                wl.push_back(s.value);
+            } else if (s.kind == StmtKind::Store) {
+                wl.push_back(s.addr);
+                if (s.value) wl.push_back(s.value);
+                uint64_t a = 0;
+                const uint32_t w = s.width ? s.width : 8;
+                if (w >= 1 && w <= 8 &&
+                    evalExprDepth(s.addr, a, 0) && (a % w) != 0)
+                    misaligned = true;
+            }
+        }
+        while (!wl.empty() && !misaligned) {
+            const ExprPtr e = std::move(wl.back());
+            wl.pop_back();
+            if (!e) continue;
+            if (e->kind == Expr::Kind::Load) {
+                uint64_t a = 0;
+                const uint32_t w = e->width ? e->width : 8;
+                if (w >= 1 && w <= 8 &&
+                    evalExprDepth(e->lhs, a, 0)) {
+                    if (insn.op == arm64::Op::Exclusive) {
+                        if (a < baseAddr) baseAddr = a;
+                    } else if ((a % w) != 0) {
+                        misaligned = true;
+                    }
+                }
+            }
+            wl.push_back(e->lhs);
+            wl.push_back(e->rhs);
+            wl.push_back(e->selElse);
+            for (const auto& arg : e->args) wl.push_back(arg);
+        }
+        if (insn.op == arm64::Op::Exclusive && baseAddr != ~uint64_t{0} &&
+            (baseAddr % reqW) != 0)
+            misaligned = true;
+        if (misaligned) {
+            memFault_ = true;
+            lastError_ = "arm64 emu: misaligned exclusive/atomic access " +
+                         std::to_string(pc_);
+            return -1;
+        }
+    }
+
     callPending_ = false;
     memFault_ = false;
     for (const Stmt& s : lifted.stmts) {
