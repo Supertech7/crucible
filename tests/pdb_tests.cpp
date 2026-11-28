@@ -326,11 +326,19 @@ void testMalformed() {
 // BuildTools ships several). Skips silently otherwise.
 void testRealPdb() {
     static const char* kCandidates[] = {
+        // Module-bearing DLL PDB: exercises per-module ModDiStream
+        // symbol records (S_LPROC32/S_GPROC32 live there, not in the
+        // DBI record stream).
+        "F:/VSBuildTools/Common7/IDE/CommonExtensions/Microsoft/TestWindow/"
+        "VsTest/Microsoft.VisualStudio.TestTools.CppUnitTestFramework."
+        "Executor.x64.pdb",
         "F:/VSBuildTools/Common7/IDE/CommonExtensions/Microsoft/TestWindow/"
         "VsTest/Microsoft.VisualStudio.TestTools.CppUnitTestFramework."
         "ComInterfaces.pdb",
+        // Type-only lib PDB: no DBI modules at all.
         "F:/VSBuildTools/VC/Tools/MSVC/14.52.37025/lib/x64/libcmt.amd64.pdb",
     };
+    int loaded = 0;
     for (const char* path : kCandidates) {
         std::ifstream probe(path, std::ios::binary);
         if (!probe) continue;
@@ -342,13 +350,21 @@ void testRealPdb() {
                          res.error.c_str());
             continue;
         }
+        ++loaded;
         const dc::PdbFile& pdb = res.value;
         CHECK(pdb.numStreams() > 4);
         CHECK(pdb.streamData(1).size() >= 28);
-        CHECK(pdb.streamData(3).size() >= 64);
+        // Type-only lib PDBs may carry a stub DBI stream (<64 bytes);
+        // a real DBI is implied whenever modules were decoded.
+        CHECK(pdb.modules().empty() || pdb.streamData(3).size() >= 64);
         CHECK(!pdb.modules().empty() || pdb.publics().empty());
         CHECK(pdb.typeIndexBegin() == 0x1000 ||
               pdb.typeIndexBegin() == 0);
+        // Module-bearing PDBs must yield procedure symbols from the
+        // per-module ModDiStream symbol regions.
+        if (!pdb.modules().empty() && pdb.contributions().size() > 4) {
+            CHECK(!pdb.functions().empty());
+        }
         // Whatever we decoded must be self-consistent: symbol sections
         // resolve through the section table when one exists.
         for (const auto& s : pdb.publics()) {
@@ -359,11 +375,14 @@ void testRealPdb() {
         }
         for (const auto& t : pdb.types()) {
             if (t.index < pdb.typeIndexBegin()) continue;
-            CHECK(pdb.typeName(t.index).size() <= 512);
+            // Template-heavy C++ names legitimately run to ~1 KB;
+            // anything past 8 KB indicates runaway recursion.
+            CHECK(pdb.typeName(t.index).size() <= 8192);
         }
-        return;  // one real PDB is enough
     }
-    std::fprintf(stderr, "note: no real PDB found; skipping\n");
+    if (loaded == 0) {
+        std::fprintf(stderr, "note: no real PDB found; skipping\n");
+    }
 }
 
 // Real-PDB line-info test: loads a PDB known to carry C13 line info and

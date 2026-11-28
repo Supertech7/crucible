@@ -7,6 +7,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace dc {
@@ -19,9 +20,11 @@ namespace dc {
 //   - DBI stream (stream 3): module list (object file names), section
 //     contributions (section:offset:size -> module mapping), optional
 //     debug-header stream table.
-//   - Symbol record stream (DBI SymRecordStream): S_PUB32 public symbols
-//     and S_GPROC32/S_LPROC32/S_GDATA32/S_LDATA32 function/data symbols
-//     with section:offset locations.
+//   - Symbol records: S_PUB32 public symbols and
+//     S_GPROC32/S_LPROC32/S_GDATA32/S_LDATA32 function/data symbols
+//     with section:offset locations, collected from the DBI
+//     SymRecordStream and from each module's ModDiStream symbol
+//     region (where modern PDBs keep the procedure records).
 //   - PE section headers embedded in the PDB (DBI optional debug header
 //     "SectionHdr" stream) when present.
 //   - TPI stream (stream 2): best-effort type records (structs, unions,
@@ -378,6 +381,9 @@ private:
     std::vector<PdbSymbol> publics_;
     std::vector<PdbSymbol> functions_;
     std::vector<PdbSymbol> dataSymbols_;
+    // Dedup keys (recordKind|section|offset) for decoded symbols, shared
+    // across the DBI record stream and module ModDiStreams.
+    std::unordered_set<uint64_t> symSeen_;
     std::vector<PdbSection> sections_;
     std::vector<PdbSection> peSections_;
     std::vector<PdbType> types_;
@@ -406,6 +412,10 @@ private:
     void parseFileInfo(std::span<const uint8_t> dbi, size_t off,
                        size_t size);
     void parseSymbolStream(uint32_t index);
+    void parseModuleSymbols();
+    void walkSymbolRecords(std::span<const uint8_t> s, size_t begin,
+                           size_t end);
+    void pushSymbol(std::vector<PdbSymbol>& dst, const PdbSymbol& sym);
     void parseTpi(uint32_t index);
     void decodeFieldListMembers(uint32_t fieldListTi, int depth,
                                 std::vector<PdbTypeMember>& out);

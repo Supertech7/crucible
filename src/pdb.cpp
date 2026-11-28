@@ -10,7 +10,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace dc {
 namespace {
@@ -415,6 +417,7 @@ void PdbFile::parseStreams() {
     parsePdbInfo(kStreamPdbInfo);
     parseDbi(kStreamDbi);
     parseSymbolStream(symbolRecordStream_);
+    parseModuleSymbols();
     parseTpi(kStreamTpi);
 }
 
@@ -678,15 +681,26 @@ void PdbFile::parseFileInfo(std::span<const uint8_t> dbi, size_t off,
 
 void PdbFile::parseSymbolStream(uint32_t index) {
     if (index == kInvalidStream || index >= streams_.size()) return;
-    std::span<const uint8_t> s = streamData(index);
-    if (s.empty()) return;
+    walkSymbolRecords(streamData(index), 0,
+                      std::numeric_limits<size_t>::max());
+}
 
-    size_t pos = 0;
-    while (pos + 4 <= s.size()) {
+// Walks raw symbol records (u16 len, u16 kind, payload) in s[begin,end)
+// and decodes the kinds we care about. Used for the DBI symbol-record
+// stream and for each module's ModDiStream symbol region — modern PDBs
+// keep S_LPROC32/S_GPROC32/S_*DATA32 records inside the per-module
+// streams, not the DBI-level streams.
+void PdbFile::walkSymbolRecords(std::span<const uint8_t> s, size_t begin,
+                                size_t end) {
+    if (end > s.size()) end = s.size();
+    if (begin >= end) return;
+
+    size_t pos = begin;
+    while (pos + 4 <= end) {
         const uint16_t len = rd16(s.data() + pos);
         const uint16_t kind = rd16(s.data() + pos + 2);
         // len = bytes after the u16 length field (kind + payload).
-        if (len < 2 || pos + 2 + static_cast<size_t>(len) > s.size()) break;
+        if (len < 2 || pos + 2 + static_cast<size_t>(len) > end) break;
         const size_t recEnd = pos + 2 + len;
         const uint8_t* r = s.data() + pos + 4;
         const size_t payLen = len - 2;
@@ -702,7 +716,7 @@ void PdbFile::parseSymbolStream(uint32_t index) {
                 sym.offset = rd32(r + 4);
                 sym.section = rd16(r + 8);
                 sym.name = cstrAt(s, nameOff + 10);
-                publics_.push_back(std::move(sym));
+                pushSymbol(publics_, sym);
             }
             break;
         case kSymGProc32:
@@ -720,7 +734,7 @@ void PdbFile::parseSymbolStream(uint32_t index) {
                 sym.section = rd16(r + 32);
                 sym.flags = r[34];
                 sym.name = cstrAt(s, nameOff + 35);
-                functions_.push_back(std::move(sym));
+                pushSymbol(functions_, sym);
             }
             break;
         case kSymGData32:
@@ -736,7 +750,7 @@ void PdbFile::parseSymbolStream(uint32_t index) {
                 sym.offset = rd32(r + 4);
                 sym.section = rd16(r + 8);
                 sym.name = cstrAt(s, nameOff + 10);
-                dataSymbols_.push_back(std::move(sym));
+                pushSymbol(dataSymbols_, sym);
             }
             break;
         default:
@@ -747,6 +761,39 @@ void PdbFile::parseSymbolStream(uint32_t index) {
             0x200000)
             break;
     }
+}
+
+// Decodes the symbol-record region of every module's ModDiStream.
+// Layout (mirroring decodeModuleLines): u32 signature, then SymBytes-4
+// bytes of packed symbol records, then C11, then C13, then global refs.
+// Only modules with SymBytes > 4 carry records.
+void PdbFile::parseModuleSymbols() {
+    for (const PdbModule& m : modules_) {
+        if (m.debugStream == kInvalidStream ||
+            m.debugStream >= streams_.size() || m.symbolBytes <= 4) {
+            continue;
+        }
+        std::span<const uint8_t> s = streamData(m.debugStream);
+        if (s.size() < 8) continue;
+        const size_t symEnd =
+            static_cast<size_t>(std::min<uint64_t>(m.symbolBytes, s.size()));
+        walkSymbolRecords(s, 4, symEnd);
+        if (publics_.size() + functions_.size() + dataSymbols_.size() >
+            0x400000)
+            break;
+    }
+}
+
+// Dedupes symbol records across the DBI record stream and every module
+// ModDiStream (records can repeat between streams). Keyed on
+// kind|section|offset — name text is not part of the identity.
+void PdbFile::pushSymbol(std::vector<PdbSymbol>& dst,
+                         const PdbSymbol& sym) {
+    const uint64_t key = (static_cast<uint64_t>(sym.recordKind) << 48) |
+                         (static_cast<uint64_t>(sym.section) << 32) |
+                         sym.offset;
+    if (!symSeen_.insert(key).second) return;
+    dst.push_back(sym);
 }
 
 // ---------------------------------------------------------------- TPI ----
@@ -1287,8 +1334,15 @@ std::string PdbFile::typeName(uint32_t ti, int depth) const {
     case PdbTypeKind::MemberFunction: {
         std::string sig = typeName(t.returnType, depth - 1);
         sig += "(";
+        // Cap the spelling: real C++ PDBs carry template-heavy names and
+        // arglists with hundreds of parameters — an unbounded join can
+        // produce megabyte strings for pathological records.
         for (size_t i = 0; i < t.params.size(); ++i) {
             if (i) sig += ", ";
+            if (sig.size() > 2048) {
+                sig += "...";
+                break;
+            }
             sig += typeName(t.params[i], depth - 1);
         }
         sig += ")";
