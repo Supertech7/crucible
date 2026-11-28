@@ -747,9 +747,12 @@ const Die* peelQualifiers(const CuContext& cu, uint32_t off, int depth,
     }
 }
 
-// When `off` is (through typedefs/qualifiers) a pointer to a *named*
-// aggregate, returns that aggregate DIE; nullptr otherwise. By-value
-// aggregates and pointers to unnamed types are not struct candidates.
+// When `off` is (through typedefs/qualifiers) a pointer to an aggregate
+// DIE, returns that DIE; nullptr otherwise. By-value aggregates and
+// pointers to non-aggregate types are not struct candidates. Anonymous
+// aggregates qualify too — collectStructMembers assigns them a synthetic
+// layout tag (aggregateLayoutName) so `struct { ... } *p` parameters
+// recover member names like named tags do.
 const Die* structPointee(const CuContext& cu, uint32_t off) {
     std::unordered_set<uint32_t> visiting;
     const Die* d = peelQualifiers(cu, off, 0, visiting);
@@ -761,7 +764,7 @@ const Die* structPointee(const CuContext& cu, uint32_t off) {
     if (!e || (e->tag != kTagStructureType && e->tag != kTagUnionType &&
                e->tag != kTagClassType))
         return nullptr;
-    return e->attrs.count(kAttrName) ? e : nullptr;
+    return e;
 }
 
 // `ptrBytes` is the target's address size in bytes (cu.addrSize): pointer
@@ -891,12 +894,35 @@ std::string aggregateName(const CuContext& cu, const Die& sd) {
                                     : resolveStr(cu, nameIt->second);
 }
 
-// Fills prm.structName/structMembers from a named aggregate DIE.
+// Tag name used for member-layout recovery (DwarfParam::structName /
+// DwarfLocal::structName): the DW_AT_name when present, else a synthetic
+// tag derived from the DIE's section-absolute .debug_info offset.
+// Anonymous aggregates (`struct { ... } *p`, by-value
+// `struct { ... } v`, typedef'd anonymous structs) carry full member
+// layouts in DWARF; giving them a deterministic tag lets the emitter's
+// existing struct-override/frame-slot paths recover `p->member` /
+// `v.member` exactly like named tags. infoOffset + DIE offset is unique
+// image-wide, and consumers emit the tag at block scope per function,
+// so distinct anonymous types can never share a spelling — while the
+// SAME DIE referenced by two parameters still dedups to one declaration.
+// This is deliberately separate from aggregateName: the TypeFactory
+// lattice (byName / DwarfClassInfo) keeps anonymous aggregates unnamed.
+std::string aggregateLayoutName(const CuContext& cu, const Die& sd) {
+    const std::string nm = aggregateName(cu, sd);
+    if (!nm.empty()) return nm;
+    return "__anon_" +
+           std::to_string(cu.infoOffset + sd.offset);
+}
+
+// Fills prm.structName/structMembers from an aggregate DIE — named or
+// anonymous (see aggregateLayoutName).
 void collectStructMembers(const CuContext& cu, const Die& sd, DwarfParam& prm) {
-    prm.structName = aggregateName(cu, sd);
-    if (prm.structName.empty()) return;
     collectAggregateMembers(cu, sd, prm.structMembers);
-    if (prm.structMembers.empty()) prm.structName.clear();
+    if (prm.structMembers.empty()) {
+        prm.structName.clear();
+        return;
+    }
+    prm.structName = aggregateLayoutName(cu, sd);
 }
 
 // Reads one DW_TAG_formal_parameter DIE into prm: name, canonical type,
@@ -3560,8 +3586,9 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                                     ad->tag != kTagUnionType &&
                                     ad->tag != kTagClassType))
                             continue;
-                        base.structName = aggregateName(cu, *ad);
-                        if (base.structName.empty()) continue;
+                        // Named or anonymous aggregates both qualify;
+                        // anonymous ones get a synthetic layout tag.
+                        base.structName = aggregateLayoutName(cu, *ad);
                         collectAggregateMembers(cu, *ad, base.structMembers);
                         if (base.structMembers.empty()) {
                             base.structName.clear();

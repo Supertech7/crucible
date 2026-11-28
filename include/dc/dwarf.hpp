@@ -34,9 +34,10 @@ struct DwarfMember {
 // One formal parameter recovered from DWARF debug info. `name` may be
 // empty (unnamed parameters still occupy an ABI slot); `type` is already
 // mapped into the emitter's canonical type vocabulary. When the parameter
-// is a pointer to a named aggregate, `structName`/`structMembers` carry
+// is a pointer to an aggregate, `structName`/`structMembers` carry
 // the pointee's layout so the emitter can print `p->member` instead of
-// offset arithmetic.
+// offset arithmetic. Anonymous aggregates get a synthetic `__anon_<off>`
+// tag (unique per DIE) so their member layouts recover identically.
 struct DwarfParam {
     std::string name;
     std::string type;
@@ -64,7 +65,8 @@ struct DwarfLocal {
     // would mislabel unrelated values.
     int reg = -1;
     // By-value aggregate locals: member accesses at fbreg+offset print
-    // `name.member` instead of raw slot arithmetic.
+    // `name.member` instead of raw slot arithmetic. Anonymous aggregates
+    // carry a synthetic `__anon_<off>` structName (see DwarfParam).
     std::string structName;
     std::vector<DwarfMember> structMembers;
     int structSize = 0;

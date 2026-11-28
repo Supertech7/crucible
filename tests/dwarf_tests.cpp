@@ -3956,6 +3956,170 @@ void testDwarfEnums() {
     CHECK(prog.find("enum Signed * a1") != std::string::npos);
 }
 
+// ---- anonymous aggregate member-layout recovery -------------------------
+//
+// `struct { int a; int b; } *p` parameters and by-value anonymous-struct
+// locals carry full member layouts in DWARF but no DW_AT_name. The parser
+// must still recover structName/structMembers (synthetic `__anon_<off>`
+// tag) so the emitter's struct-override/frame-slot paths can print
+// `p->a` / `v.b` member names.
+
+struct AnonStrs {
+    std::vector<uint8_t> b;
+    uint32_t cuC = 0, integer = 0, p = 0, v = 0;
+    uint32_t a = 0, bb = 0, x = 0, y = 0;
+    AnonStrs() {
+        auto add = [&](const char* s) {
+            const uint32_t off = static_cast<uint32_t>(b.size());
+            for (const char* q = s; *q; ++q)
+                b.push_back(static_cast<uint8_t>(*q));
+            b.push_back(0);
+            return off;
+        };
+        cuC = add("cu.c"); integer = add("int");
+        p = add("p"); v = add("v");
+        a = add("a"); bb = add("b"); x = add("x"); y = add("y");
+    }
+};
+
+// Abbrev table (DWARF4):
+//   1 compile_unit(children): name strp
+//   2 base_type: name strp, byte_size data1, encoding data1
+//   3 pointer_type: type ref4
+//   4 structure_type(children): byte_size data1   (NO name attr)
+//   5 member: name strp, type ref4, data_member_location data1
+//   6 subprogram(children): low_pc addr, high_pc data4
+//   7 formal_parameter: name strp, type ref4
+//   8 variable: name strp, type ref4, location exprloc
+std::vector<uint8_t> makeAnonAbbrev() {
+    Buf b;
+    b.uleb(1); b.uleb(0x11); b.u8(1);
+    pair(b, 0x03, 0x0e);                                 // name strp
+    pair(b, 0, 0);
+    b.uleb(2); b.uleb(0x24); b.u8(0);                    // base_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b); pair(b, 0x3e, 0x0b);
+    pair(b, 0, 0);
+    b.uleb(3); b.uleb(0x0f); b.u8(0);                    // pointer_type
+    pair(b, 0x49, 0x13);                                 // type ref4
+    pair(b, 0, 0);
+    b.uleb(4); b.uleb(0x13); b.u8(1);                    // structure_type
+    pair(b, 0x0b, 0x0b);                                 // byte_size data1
+    pair(b, 0, 0);
+    b.uleb(5); b.uleb(0x0d); b.u8(0);                    // member
+    pair(b, 0x03, 0x0e); pair(b, 0x49, 0x13); pair(b, 0x38, 0x0b);
+    pair(b, 0, 0);
+    b.uleb(6); b.uleb(0x2e); b.u8(1);                    // subprogram
+    pair(b, 0x11, 0x01); pair(b, 0x12, 0x06);            // low_pc, high_pc
+    pair(b, 0, 0);
+    b.uleb(7); b.uleb(0x05); b.u8(0);                    // formal_parameter
+    pair(b, 0x03, 0x0e); pair(b, 0x49, 0x13);
+    pair(b, 0, 0);
+    b.uleb(8); b.uleb(0x34); b.u8(0);                    // variable
+    pair(b, 0x03, 0x0e); pair(b, 0x49, 0x13); pair(b, 0x02, 0x18);
+    pair(b, 0, 0);
+    b.uleb(0);
+    return b.b;
+}
+
+// One CU (RV32): int base type; anonymous struct S1 { int a@0; int b@4 }
+// size 8; S1* ; anonymous struct S2 { int x@0; int y@4 } size 8.
+// subprogram at [0x2000,0x2020): param `p` : S1*, variable `v` : S2 at
+// fbreg -32.
+std::vector<uint8_t> makeAnonInfo(const AnonStrs& ss) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0); b.u16(4); b.u32(0); b.u8(4);               // v4 header
+    b.uleb(1); b.u32(ss.cuC);                            // CU DIE
+    const size_t intDie = b.tell();
+    b.uleb(2); b.u32(ss.integer); b.u8(4); b.u8(5);      // int
+    // Anonymous struct S1 { int a@0; int b@4 } size 8.
+    const size_t s1Die = b.tell();
+    b.uleb(4); b.u8(8);
+    b.uleb(5); b.u32(ss.a); b.u32(static_cast<uint32_t>(intDie)); b.u8(0);
+    b.uleb(5); b.u32(ss.bb); b.u32(static_cast<uint32_t>(intDie)); b.u8(4);
+    b.u8(0);                                             // end S1 children
+    // S1 *
+    const size_t ptrDie = b.tell();
+    b.uleb(3);
+    const size_t ptrRef = b.tell(); b.u32(0);
+    // Anonymous struct S2 { int x@0; int y@4 } size 8.
+    const size_t s2Die = b.tell();
+    b.uleb(4); b.u8(8);
+    b.uleb(5); b.u32(ss.x); b.u32(static_cast<uint32_t>(intDie)); b.u8(0);
+    b.uleb(5); b.u32(ss.y); b.u32(static_cast<uint32_t>(intDie)); b.u8(4);
+    b.u8(0);                                             // end S2 children
+    // subprogram greet @ [0x2000, 0x2020), void return.
+    b.uleb(6);
+    b.u32(0x2000); b.u32(0x20);
+    b.uleb(7); b.u32(ss.p);                              // param p
+    const size_t pTy = b.tell(); b.u32(0);               // -> S1* (patch)
+    b.uleb(8); b.u32(ss.v);                              // var v
+    const size_t vTy = b.tell(); b.u32(0);               // -> S2 (patch)
+    b.uleb(2); b.u8(0x91); b.u8(0x60);                   // loc: fbreg -32
+    b.u8(0);                                             // end subprogram
+    b.u8(0);                                             // end CU
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    b.patch32(ptrRef, static_cast<uint32_t>(s1Die));
+    b.patch32(pTy, static_cast<uint32_t>(ptrDie));
+    b.patch32(vTy, static_cast<uint32_t>(s2Die));
+    (void)s2Die;
+    return b.b;
+}
+
+void testAnonAggregates() {
+    using namespace dc;
+    const AnonStrs ss;
+    const auto abbrev = makeAnonAbbrev();
+    const auto info = makeAnonInfo(ss);
+    const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                            {}, {}, {}, {});
+    CHECK(di.ok);
+    const auto it = di.funcs.find(0x2000);
+    CHECK(it != di.funcs.end());
+    if (it == di.funcs.end()) return;
+    const DwarfFunc& f = it->second;
+
+    // Param `p`: pointer to anonymous struct -> int32_t * spelling plus a
+    // synthetic __anon tag and the two member layouts.
+    CHECK(f.params.size() == 1);
+    if (!f.params.empty()) {
+        const DwarfParam& p = f.params[0];
+        CHECK(p.name == "p");
+        CHECK(p.type == "int32_t *");
+        CHECK(p.structName.rfind("__anon_", 0) == 0);
+        CHECK(p.structMembers.size() == 2);
+        if (p.structMembers.size() == 2) {
+            CHECK(p.structMembers[0].name == "a");
+            CHECK(p.structMembers[0].offset == 0);
+            CHECK(p.structMembers[0].type == "int32_t");
+            CHECK(p.structMembers[0].width == 4);
+            CHECK(p.structMembers[1].name == "b");
+            CHECK(p.structMembers[1].offset == 4);
+        }
+    }
+
+    // Local `v`: by-value anonymous struct -> struct __anon_N spelling,
+    // member layout, fbreg home slot.
+    const DwarfLocal* lv = nullptr;
+    for (const DwarfLocal& l : f.locals)
+        if (l.name == "v") lv = &l;
+    CHECK(lv != nullptr);
+    if (lv) {
+        CHECK(lv->type.rfind("struct __anon_", 0) == 0);
+        CHECK(lv->structName.rfind("__anon_", 0) == 0);
+        CHECK(lv->fbreg == -32);
+        CHECK(lv->width == 8);
+        CHECK(lv->structMembers.size() == 2);
+        if (lv->structMembers.size() == 2) {
+            CHECK(lv->structMembers[0].name == "x");
+            CHECK(lv->structMembers[1].name == "y");
+        }
+        // Distinct DIEs must not share the synthetic tag.
+        if (!f.params.empty())
+            CHECK(lv->structName != f.params[0].structName);
+    }
+}
+
 int main() {
     testBitfields();
     testPreDwarf5();
@@ -3989,6 +4153,7 @@ int main() {
     testLocValueAt();
     testLocExprRecovery();
     testDwarfEnums();
+    testAnonAggregates();
     if (failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;
