@@ -56,6 +56,7 @@
 #include "dc/arm64.hpp"
 #include "dc/result.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -75,11 +76,14 @@ inline constexpr Addr kArm64HaltPc = 0x000000007fff0000ull;
 
 // One memory store committed by a traced instruction: `old` holds the
 // pre-store bytes, little-endian, in the low `size` bytes (size <= 8 —
-// memWrite's granularity).
+// memWrite's granularity); `val` holds the stored bytes the same way
+// (masked to `size` bytes). `val` is export/display data — rewind()
+// only consumes `old`.
 struct Arm64MemWriteRecord {
     Addr addr = 0;
     uint32_t size = 0;
     uint64_t old = 0;
+    uint64_t val = 0;
 };
 
 // Pre-instruction value of one register written during a traced step.
@@ -100,8 +104,17 @@ struct Arm64RegRecord {
 struct Arm64TraceRecord {
     int result = 0;
     uint64_t step = 0;        // steps_ before this instruction
+    uint64_t stepsAfter = 0;  // steps_ after this instruction
     Addr pc = 0;              // pc of the executed instruction
     Addr nextPc = 0;          // pc after the instruction
+    // Raw fetched instruction bytes (little-endian, insnLen <= 4 —
+    // A64 instructions are always 4 bytes; insnLen == 0 on a fetch
+    // fault). Export/display data only; rewind() ignores it. A
+    // self-modifying store to the insn's own pc can make these differ
+    // from the bytes actually executed (the fetch is re-read at step
+    // time, before decode — the common case is exact).
+    uint32_t insnLen = 0;
+    std::array<uint8_t, 16> insn{};
     std::vector<Arm64MemWriteRecord> writes;
     std::vector<Arm64RegRecord> regs;
 };
@@ -226,8 +239,11 @@ public:
     // haltPc_/stackTop_ are host configuration, not per-step state —
     // setHaltPc()/mapStack() changes mid-trace are not undone (same
     // caveat as Emulator::setPc register pokes). Host-side reg()/write()
-    // pokes while stopped are likewise not trace records. There is no
-    // .retrace import/export for this engine.
+    // pokes while stopped are likewise not trace records.
+    // .retrace import/export lives in dc/retrace.hpp + the dc_gdbemu
+    // glue (src/retrace64.cpp) — it serializes this delta trace
+    // verbatim, so every traced register id (GPRs, sp, NZCV, the full
+    // 128-bit v file) round-trips exactly.
     void startTrace(uint64_t capacity = 4096);
     void clearTrace();
     bool tracing() const { return traceOn_; }
@@ -237,6 +253,23 @@ public:
     bool rewind(uint64_t nSteps);
     bool stepBack() { return rewind(1); }
     bool rewindTo(Addr pc);
+    // Trace-start markers captured by startTrace (steps_/pc at that
+    // moment). Used by .retrace export for the file's baseSteps/
+    // entryPc metadata; also restored by importTrace.
+    uint64_t traceStartSteps() const { return traceStartSteps_; }
+    Addr traceStartPc() const { return traceStartPc_; }
+    // Trace import (.retrace replay — see dc/retrace.hpp): installs a
+    // previously serialized delta trace so rewind()/stepBack()/
+    // rewindTo() operate on the loaded history. `capacity` bounds
+    // future recording exactly like startTrace (0 disables recording
+    // but keeps the ring queryable — rewind then fails, matching
+    // startTrace semantics); `baseSteps`/`basePc` restore the
+    // traceStart markers rewindTo()'s base check uses. The LIVE
+    // machine state is untouched — its memory/regs should already
+    // match the trace's end state (re-run the program) for rewind()'s
+    // write-undo to be correct.
+    void importTrace(std::deque<Arm64TraceRecord> records,
+                     uint64_t capacity, uint64_t baseSteps, Addr basePc);
 
 private:
     // Evaluates one Expr to a 64-bit value. Returns false and fills
@@ -303,6 +336,11 @@ private:
     // Undo data staged by the in-flight instruction.
     std::vector<Arm64MemWriteRecord> pendingWrites_;
     std::vector<Arm64RegRecord> pendingRegs_;
+    // Fetched insn bytes staged by stepExec for the trace record
+    // (traceInsnLen_ == 0 means "not captured" — fetch fault or
+    // tracing off). Reset by step() on every traced step.
+    uint32_t traceInsnLen_ = 0;
+    std::array<uint8_t, 16> traceInsn_{};
     // Records the pre-write value of `id` once per traced step.
     void noteRegOld(uint32_t id);
     // Captures the post-step deltas into a record and enforces the

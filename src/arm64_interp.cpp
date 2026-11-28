@@ -231,8 +231,14 @@ bool Arm64Emu::memWrite(Addr addr, uint32_t size, uint64_t val) {
             }
         }
     }
-    if (collectOld)
-        pendingWrites_.push_back(Arm64MemWriteRecord{addr, size, oldVal});
+    if (collectOld) {
+        // `val` masked to the stored byte count (bytes above `size`
+        // were never written). Export/display data for .retrace.
+        const uint64_t m =
+            size >= 8 ? ~uint64_t{0} : ((uint64_t{1} << (size * 8)) - 1);
+        pendingWrites_.push_back(
+            Arm64MemWriteRecord{addr, size, oldVal, val & m});
+    }
     return true;
 }
 
@@ -312,6 +318,7 @@ int Arm64Emu::step(uint64_t stepBudget) {
     if (wantTrace) {
         pendingWrites_.clear();
         pendingRegs_.clear();
+        traceInsnLen_ = 0;   // stepExec re-stages the fetched bytes
     }
     inStep_ = true;
     const int rc = stepExec(stepBudget);
@@ -332,6 +339,14 @@ int Arm64Emu::stepExec(uint64_t stepBudget) {
         return -1;
     }
     const uint32_t word = static_cast<uint32_t>(raw);
+    // Stage the fetched insn bytes for the trace record (A64 insns are
+    // always 4 bytes). Done before decode so even undecodable words are
+    // captured; a fetch fault above leaves traceInsnLen_ == 0.
+    if (traceOn_) {
+        traceInsnLen_ = 4;
+        for (uint32_t i = 0; i < 4; ++i)
+            traceInsn_[i] = static_cast<uint8_t>(word >> (8 * i));
+    }
 
     arm64::Insn insn;
     insn.pc = pc_;
@@ -1981,6 +1996,13 @@ inline I128 i128addI64(I128 v, int64_t x) {
     v.hi += (v.lo < old ? 1 : 0) + (x < 0 ? ~uint64_t{0} : 0);
     return v;
 }
+// Shift left (0 <= sh < 128).
+inline I128 i128shl(I128 v, unsigned sh) {
+    if (sh >= 128) return {0, 0};
+    if (sh == 0) return v;
+    if (sh >= 64) return {0, v.lo << (sh - 64)};
+    return {v.lo << sh, (v.hi << sh) | (v.lo >> (64 - sh))};
+}
 // Arithmetic >> sh (0 <= sh < 64).
 inline I128 i128sar(I128 v, unsigned sh) {
     if (sh == 0) return v;
@@ -2221,24 +2243,32 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
                 uint64_t r;
                 if (m == "uqshl") {
                     // unsigned saturating left shift.
-                    if (sh >= static_cast<uint32_t>(eb)) {
+                    if (a == 0 || sh == 0) {
+                        r = a & laneM;
+                    } else if (sh >= static_cast<uint32_t>(eb)) {
                         r = laneM;
-                    } else if (eb == 64) {
-                        r = (sh && (a >> (64 - sh)) != 0)
-                                ? laneM : (a << sh);
                     } else {
-                        const uint64_t p = a << sh;
-                        r = satU(static_cast<int64_t>(p), eb);
+                        const uint64_t lim = laneM >> sh;
+                        r = (a > lim) ? laneM : ((a << sh) & laneM);
                     }
                 } else {
                     // sqshl: signed sat; sqshlu: signed->unsigned sat.
-                    int64_t t;
-                    if (sh >= 63) {
-                        t = sa < 0 ? INT64_MIN : INT64_MAX;
+                    I128 p = (sh >= 127)
+                        ? (sa < 0 ? I128{~uint64_t{0}, ~uint64_t{0}}
+                                  : I128{0, ~uint64_t{0}})
+                        : i128shl(i128fromI64(sa), sh);
+                    if (m == "sqshlu") {
+                        // saturate signed product to [0, 2^eb - 1].
+                        if (i128cmp(p, I128{0, 0}) <= 0) {
+                            r = 0;
+                        } else {
+                            const I128 lim = {laneM, 0};
+                            r = (i128cmp(p, lim) > 0)
+                                    ? laneM : (p.lo & laneM);
+                        }
                     } else {
-                        t = sa << sh;
+                        r = i128sat(p, eb);
                     }
-                    r = (m == "sqshlu") ? satU(t, eb) : satS(t, eb);
                 }
                 w256put(res, i, eb, r);
             }
@@ -2252,39 +2282,39 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
             const int nres = 128 / seb;           // narrow results count
             const uint64_t dmask = vecLaneMask(eb);
             const int dbase = Q ? nres : 0;       // dst lane offset
+            // Rounding right shift without overflow: (v + 2^(s-1)) >> s
+            // == (v >> s) + bit(s-1) of v.
+            auto rshiftRnd = [](uint64_t v, unsigned s) -> uint64_t {
+                if (s > 64) return 0;
+                const uint64_t lo = (s >= 64) ? 0 : (v >> s);
+                return lo + ((v >> (s - 1)) & 1);
+            };
             for (int i = 0; i < nres; ++i) {
                 const uint64_t a = w256lane(vn, i, seb);
                 const int64_t sa = sextN(a, seb);
                 const unsigned s = sh ? sh : 1;
                 uint64_t r;
                 if (m == "shrn") {
-                    r = (a >> s) & dmask;
+                    r = (s >= 64) ? 0 : ((a >> s) & dmask);
                 } else if (m == "rshrn") {
-                    const uint64_t half = uint64_t{1} << (s - 1);
-                    r = s >= 64 ? 0 : ((a + half) >> s) & dmask;
-                } else if (m == "sqshrn") {
-                    const int64_t t = s >= 64 ? (sa < 0 ? -1 : 0)
+                    r = rshiftRnd(a, s) & dmask;
+                } else if (m == "sqshrn" || m == "sqshrun") {
+                    const int64_t t = (s >= 64) ? (sa < 0 ? -1 : 0)
                                               : (sa >> s);
-                    r = satS(t, eb);
-                } else if (m == "sqrshrn") {
-                    const int64_t half = int64_t{1} << (s - 1);
-                    const int64_t t = s >= 64 ? (sa < 0 ? -1 : 0)
-                                              : (sa + half) >> s;
-                    r = satS(t, eb);
-                } else if (m == "sqshrun") {
-                    const int64_t t = s >= 64 ? (sa < 0 ? -1 : 0)
-                                              : (sa >> s);
-                    r = satU(t, eb);
-                } else if (m == "sqrshrun") {
-                    const int64_t half = int64_t{1} << (s - 1);
-                    const int64_t t = s >= 64 ? (sa < 0 ? -1 : 0)
-                                              : (sa + half) >> s;
-                    r = satU(t, eb);
+                    r = (m == "sqshrn") ? satS(t, eb) : satU(t, eb);
+                } else if (m == "sqrshrn" || m == "sqrshrun") {
+                    // (sa + 2^(s-1)) >>a s == 0 for s >= 64 here.
+                    int64_t t = 0;
+                    if (s < 64) {
+                        I128 p = i128addI64(i128fromI64(sa),
+                                            int64_t{1} << (s - 1));
+                        t = static_cast<int64_t>(i128sar(p, s).lo);
+                    }
+                    r = (m == "sqrshrn") ? satS(t, eb) : satU(t, eb);
                 } else if (m == "uqshrn") {
-                    r = (a >> s) & dmask;
+                    r = (s >= 64) ? 0 : ((a >> s) & dmask);
                 } else {  // uqrshrn
-                    const uint64_t half = uint64_t{1} << (s - 1);
-                    r = s >= 64 ? 0 : ((a + half) >> s) & dmask;
+                    r = rshiftRnd(a, s) & dmask;
                 }
                 if (Q) {
                     w256put(res, dbase + i, eb, r);
@@ -2376,18 +2406,27 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
                     const uint64_t a = w256lane(vn, i, eb);
                     uint64_t t;
                     if (isLeft) {
-                        t = sh ? ((a << sh) & laneM) : a;
+                        t = (sh >= 64) ? 0 : ((a << sh) & laneM);
                     } else if (eff >= eb) {
                         t = sgnSh ? (sextN(a, eb) < 0 ? laneM : 0)
                                   : 0;
                     } else if (sgnSh) {
-                        int64_t v = sextN(a, eb);
-                        if (rnd) v += int64_t{1} << (eff - 1);
-                        t = static_cast<uint64_t>(v >> eff) & laneM;
+                        // Signed (possibly rounding) right shift; the
+                        // i128 path avoids the sa+half overflow at eb=64.
+                        I128 p = i128fromI64(sextN(a, eb));
+                        if (rnd)
+                            p = i128addI64(p, int64_t{1} << (eff - 1));
+                        t = i128sar(p, static_cast<unsigned>(eff)).lo &
+                            laneM;
                     } else {
-                        uint64_t v = a & laneM;
-                        if (rnd) v += uint64_t{1} << (eff - 1);
-                        t = (v >> eff) & laneM;
+                        const uint64_t v = a & laneM;
+                        if (rnd) {
+                            // (v + 2^(eff-1)) >> eff == (v>>eff)+bit.
+                            t = ((v >> eff) + ((v >> (eff - 1)) & 1)) &
+                                laneM;
+                        } else {
+                            t = (v >> eff) & laneM;
+                        }
                     }
                     if (acc) {
                         const uint64_t d = w256lane(vd, i, eb);
@@ -2516,7 +2555,10 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
             const bool acc = !mull;
             for (int i = 0; i < n; ++i) {
                 const uint64_t x = w256lane(vn, sbase + i, seb);
-                const uint64_t y = w256lane(vm, sbase + idx, seb);
+                // The element index addresses the whole vm register
+                // literally — the '2' half-select applies only to the
+                // lane operand vn, not to the indexed element.
+                const uint64_t y = w256lane(vm, idx, seb);
                 uint64_t r;
                 if (isSqd) {
                     // sqdmlal/sqdmlsl/sqdmull: sat(deb, acc +/- 2ab).
@@ -2538,6 +2580,16 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
                     if (mull) {
                         v = static_cast<uint64_t>(
                             static_cast<uint64_t>(xe) * ye);
+                    } else if (m == "smlal" || m == "smlsl" ||
+                               m == "umlal" || m == "umlsl") {
+                        // Widening multiply-accumulate: vd(deb) +/-
+                        // product of the two seb-bit elements.
+                        const uint64_t p = xe * ye;
+                        const uint64_t dmask = vecLaneMask(deb);
+                        const uint64_t av =
+                            w256lane(vd, i, deb) & dmask;
+                        v = sub ? ((av - p) & dmask)
+                                : ((av + p) & dmask);
                     } else {
                         v = sub ? ((xe - ye) & vecLaneMask(deb))
                                 : ((xe + ye) & vecLaneMask(deb));
@@ -2800,22 +2852,23 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
             for (int i = 0; i < lanes; ++i) {
                 const uint64_t x = w256lane(vn, i, eb);
                 const uint64_t y = w256lane(vm, i, eb);
-                uint64_t r;
+                // The intermediate is computed exactly (eb+1 bits of
+                // precision), then halved with a floor shift — for sub
+                // the difference may be negative even in the unsigned
+                // forms (verified vs Unicorn).
+                int64_t t;
                 if (sgn) {
-                    int64_t t = sub ? sextN(x, eb) - sextN(y, eb)
-                                    : sextN(x, eb) + sextN(y, eb);
-                    if (rnd) t = (t + (t >= 0 ? 1 : -1)) / 2;
-                    else t /= 2;
-                    // truncation-toward-zero for /2 on negatives:
-                    // ARM rounding is (a+b+1)>>1 style; approximate.
-                    r = static_cast<uint64_t>(t) & laneM;
+                    t = sub ? sextN(x, eb) - sextN(y, eb)
+                            : sextN(x, eb) + sextN(y, eb);
                 } else {
-                    uint64_t t = sub ? ((x - y) & laneM)
-                                     : ((x + y) & laneM);
-                    if (rnd) t = (t + 1) >> 1;
-                    else t >>= 1;
-                    r = t & laneM;
+                    t = sub ? static_cast<int64_t>(x & laneM) -
+                              static_cast<int64_t>(y & laneM)
+                            : static_cast<int64_t>(
+                                  (x & laneM) + (y & laneM));
                 }
+                if (rnd) ++t;
+                const uint64_t r =
+                    static_cast<uint64_t>(t >> 1) & laneM;
                 w256put(res, i, eb, r);
             }
             std::memcpy(out, res.w, sizeof(res.w));
@@ -2877,70 +2930,100 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
             for (int i = 0; i < lanes; ++i) {
                 const uint64_t x = w256lane(vn, i, eb);
                 const uint64_t sh = w256lane(vm, i, eb);
-                uint64_t r;
+                const int64_t ssh = sextN(sh, eb);
+                uint64_t r = 0;
                 if (!sgn) {
-                    // unsigned: logical shift by sh (>=eb -> 0)
-                    uint64_t t;
-                    if (sh >= static_cast<uint64_t>(eb)) t = 0;
-                    else if (rnd) {
-                        // rounding shift right by sh: (x + 2^(sh-1)) >> sh
-                        if (sh == 0) t = x;
-                        else {
-                            const uint64_t half = uint64_t{1} << (sh - 1);
-                            t = sh >= 64 ? 0 : ((x + half) >> sh);
+                    if (ssh >= 0) {
+                        // Unsigned left shift by ssh (positive amount).
+                        const uint64_t l = static_cast<uint64_t>(ssh);
+                        if (!sat) {
+                            r = (l >= 64) ? 0 : ((x << l) & laneM);
+                        } else {
+                            // uqshl: saturating to unsigned eb-bit range.
+                            if (x != 0) {
+                                if (l >= static_cast<uint64_t>(eb)) {
+                                    r = laneM;
+                                } else {
+                                    const uint64_t lim = laneM >> l;
+                                    r = (x > lim) ? laneM : ((x << l) & laneM);
+                                }
+                            }
                         }
                     } else {
-                        t = sh >= 64 ? 0 : (x >> sh);
-                    }
-                    if (sat && toU) {
-                        // uqshl is left; handled below — unreachable here
-                        r = t;
-                    } else if (sat) {
-                        // uqshl actually shifts LEFT; see below
-                        r = t;
-                    } else {
-                        r = t & laneM;
-                    }
-                    // Left shifts for ushl/uqshl when sh's top bit set:
-                    // ARM variable shifts use the sign bit of the shift
-                    // amount: positive = left, negative = right.
-                    const int64_t ssh = sextN(sh, eb);
-                    if (ssh >= 0) {
-                        const unsigned l = static_cast<unsigned>(ssh);
-                        if (sat) {
-                            const uint64_t t2 = l >= 64 ? 0 :
-                                ((x << l) & laneM);
-                            r = satU(static_cast<int64_t>(t2), eb);
+                        // Negative amount: right shift, rounding iff rnd.
+                        const uint64_t n = uint64_t{0} -
+                            static_cast<uint64_t>(ssh);
+                        if (!rnd) {
+                            r = (n >= 64) ? 0 : ((x >> n) & laneM);
                         } else {
-                            r = (l >= 64) ? 0 : ((x << l) & laneM);
+                            // (x + 2^(n-1)) >> n == (x>>n) + bit(n-1).
+                            uint64_t t;
+                            if (n > 64) {
+                                t = 0;
+                            } else {
+                                const uint64_t lo =
+                                    (n >= 64) ? 0 : (x >> n);
+                                t = lo + ((x >> (n - 1)) & 1);
+                            }
+                            r = t & laneM;
                         }
                     }
                 } else {
                     const int64_t sx = sextN(x, eb);
-                    const int64_t ssh = sextN(sh, eb);
                     if (ssh >= 0) {
-                        const unsigned l = static_cast<unsigned>(ssh);
-                        int64_t t = l >= 63 ? (sx < 0 ? -1 : 0)
-                                            : (sx << l);
+                        // Signed left shift by ssh.
+                        const uint64_t l = static_cast<uint64_t>(ssh);
+                        if (!sat && !toU) {
+                            r = (l >= 64) ? 0 :
+                                (static_cast<uint64_t>(sx) << l) & laneM;
+                        } else if (toU) {
+                            // sqshlu: saturate signed x<<l to unsigned.
+                            if (sx <= 0) {
+                                r = 0;
+                            } else if (l >= static_cast<uint64_t>(eb)) {
+                                r = laneM;
+                            } else {
+                                const uint64_t ux =
+                                    static_cast<uint64_t>(sx);
+                                const uint64_t lim = laneM >> l;
+                                r = (ux > lim) ? laneM
+                                               : ((ux << l) & laneM);
+                            }
+                        } else {
+                            // sqshl: signed saturation.
+                            I128 p;
+                            if (l >= 127) {
+                                p = sx < 0 ? I128{~uint64_t{0}, ~uint64_t{0}}
+                                           : I128{0, ~uint64_t{0}};
+                            } else {
+                                p = i128shl(i128fromI64(sx),
+                                            static_cast<unsigned>(l));
+                            }
+                            r = i128sat(p, eb);
+                        }
+                    } else {
+                        // Negative amount: signed right shift.
+                        const uint64_t n = uint64_t{0} -
+                            static_cast<uint64_t>(ssh);
+                        int64_t t;
+                        if (!rnd) {
+                            t = (n >= 64) ? (sx < 0 ? -1 : 0) : (sx >> n);
+                        } else {
+                            if (n >= static_cast<uint64_t>(eb)) {
+                                // (sx + 2^(n-1)) >> n rounds to 0 here.
+                                t = 0;
+                            } else {
+                                I128 p = i128addI64(i128fromI64(sx),
+                                    int64_t{1} << (n - 1));
+                                t = static_cast<int64_t>(
+                                    i128sar(p, static_cast<unsigned>(n)).lo);
+                            }
+                        }
                         if (sat) {
                             r = toU ? satU(t, eb) : satS(t, eb);
                         } else {
                             r = static_cast<uint64_t>(t) & laneM;
                         }
-                    } else {
-                        const unsigned l =
-                            static_cast<unsigned>(-ssh);
-                        int64_t t;
-                        if (rnd) {
-                            const int64_t half = int64_t{1} << (l - 1);
-                            t = l >= 63 ? (sx < 0 ? -1 : 0)
-                                        : (sx + half) >> l;
-                        } else {
-                            t = l >= 63 ? (sx < 0 ? -1 : 0)
-                                        : (sx >> l);
-                        }
-                        if (sat) r = satS(t, eb);
-                        else r = static_cast<uint64_t>(t) & laneM;
                     }
                 }
                 w256put(res, i, eb, r);
@@ -3310,45 +3393,29 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
                 const int deb = seb * 2;
                 const int n = 128 / deb;
                 if (narrow) {
-                    // addhn/subhn/raddhn/rsubhn: halve (a+b)/(a-b) with
-                    // optional rounding, narrow to eb. dst Q-selected;
+                    // addhn/subhn/raddhn/rsubhn: narrow (a+b)/(a-b)
+                    // keeping the high eb bits of the seb2-bit result,
+                    // with optional rounding. dst Q-selected;
                     // src always the full 128-bit wide arrangement
                     // (src element = 2*eb).
                     const int seb2 = eb * 2;
                     const int nres = 128 / seb2;   // == 64/eb results
                     const int dbase = Q ? nres : 0;
                     const uint64_t dmask = vecLaneMask(eb);
+                    const uint64_t smask2 = vecLaneMask(seb2);
                     const bool rnd = (m == "raddhn" || m == "rsubhn");
                     const bool sub = (m == "subhn" || m == "rsubhn");
-                    const bool sgn2 = (U == 0);
+                    // addhn/subhn keep the HIGH eb bits of the seb2-bit
+                    // wrapped sum/difference — sign is irrelevant. The
+                    // rounding forms add 1<<(eb-1) first.
+                    const uint64_t half = uint64_t{1} << (eb - 1);
                     for (int i = 0; i < nres; ++i) {
                         const uint64_t x = w256lane(vn, i, seb2);
                         const uint64_t y = w256lane(vm, i, seb2);
-                        uint64_t r;
-                        if (sgn2) {
-                            // signed: exact sum/diff needs seb+1 bits.
-                            const int64_t sx = sextN(x, seb);
-                            const int64_t sy = sextN(y, seb);
-                            I128 s = sub
-                                ? i128addI64(i128fromI64(sx), -sy)
-                                : i128addI64(i128fromI64(sx), sy);
-                            if (rnd) s = i128addI64(s, 1);
-                            s = i128sar(s, 1);
-                            r = s.lo & dmask;
-                        } else {
-                            const uint64_t xx = x & smask;
-                            const uint64_t yy = y & smask;
-                            uint64_t s;
-                            if (sub) {
-                                // (xx - yy) mod 2^seb then halve — ARM
-                                // computes the wrapped difference.
-                                s = (xx - yy) & smask;
-                            } else {
-                                s = (xx + yy) & smask;
-                            }
-                            if (rnd) s = (s + 1) & smask;
-                            r = (s >> 1) & dmask;
-                        }
+                        uint64_t s = sub ? ((x - y) & smask2)
+                                         : ((x + y) & smask2);
+                        if (rnd) s = (s + half) & smask2;
+                        const uint64_t r = (s >> eb) & dmask;
                         if (Q) {
                             w256put(res, dbase + i, eb, r);
                             for (int j = 0; j < dbase; ++j)
@@ -3449,6 +3516,20 @@ bool Arm64Emu::evalVecInsn(const arm64::Insn& in, uint64_t out[4]) {
                             }
                             const uint64_t av = w256lane(vd, i, deb);
                             v = (d + av) & dmask2;
+                        } else if (m == "smlal" || m == "smlsl" ||
+                                   m == "umlal" || m == "umlsl") {
+                            // Widening multiply-accumulate: the seb x seb
+                            // product (deb bits) is added to / subtracted
+                            // from the deb-bit accumulator vd.
+                            const uint64_t p = sgn2
+                                ? static_cast<uint64_t>(sx * sy)
+                                : static_cast<uint64_t>(
+                                      static_cast<uint64_t>(sx) *
+                                      static_cast<uint64_t>(sy));
+                            const uint64_t av =
+                                w256lane(vd, i, deb) & dmask2;
+                            v = sub ? ((av - p) & dmask2)
+                                    : ((av + p) & dmask2);
                         } else {
                             v = sub ? ((static_cast<uint64_t>(sx) -
                                          static_cast<uint64_t>(sy)) & dmask2)
@@ -3568,14 +3649,32 @@ void Arm64Emu::recordStep(int rc, Addr pcBefore, uint64_t stepsBefore) {
     Arm64TraceRecord r;
     r.result = rc;
     r.step = stepsBefore;
+    r.stepsAfter = steps_;
     r.pc = pcBefore;
     r.nextPc = pc_;
+    r.insnLen = traceInsnLen_;
+    r.insn = traceInsn_;
     r.writes = std::move(pendingWrites_);
     r.regs = std::move(pendingRegs_);
     pendingWrites_.clear();
     pendingRegs_.clear();
     trace_.push_back(std::move(r));
     while (trace_.size() > traceCap_) trace_.pop_front();
+}
+
+void Arm64Emu::importTrace(std::deque<Arm64TraceRecord> records,
+                           uint64_t capacity, uint64_t baseSteps,
+                           Addr basePc) {
+    trace_ = std::move(records);
+    // Enforce the ring bound the same way recordStep does.
+    while (capacity != 0 && trace_.size() > capacity) trace_.pop_front();
+    traceCap_ = capacity;
+    traceOn_ = capacity != 0;
+    traceStartSteps_ = baseSteps;
+    traceStartPc_ = basePc;
+    pendingWrites_.clear();
+    pendingRegs_.clear();
+    traceInsnLen_ = 0;
 }
 
 void Arm64Emu::restoreMem(Addr addr, uint32_t size, uint64_t old) {
