@@ -25,6 +25,8 @@
 #include <QMenuBar>
 #include <QSettings>
 #include <QStatusBar>
+#include <QVBoxLayout>
+#include <QWidget>
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     controller_ = new WorkspaceController(this);
@@ -76,11 +78,24 @@ void MainWindow::buildUi() {
     // goto-definition: the view resolves it and asks us to navigate.
     decompileView_ = new DecompileView(this);
     decompileView_->setController(controller_);
-    setCentralWidget(decompileView_);
     connect(decompileView_, &DecompileView::gotoDefinition,
             this, &MainWindow::onGotoDefinition);
     connect(decompileView_, &DecompileView::gotoDefinitionMissed,
             this, &MainWindow::onGotoDefinitionMissed);
+    connect(decompileView_, &DecompileView::findReferences,
+            this, &MainWindow::onFindReferences);
+
+    // Central area: the find bar sits in the layout above the view and
+    // is hidden until Ctrl+F (DecompileView::showSearchBar). Keeping it
+    // in a layout — rather than overlaying the viewport — means the
+    // document never hides underneath it.
+    auto* central = new QWidget(this);
+    auto* centralLayout = new QVBoxLayout(central);
+    centralLayout->setContentsMargins(0, 0, 0, 0);
+    centralLayout->setSpacing(0);
+    centralLayout->addWidget(decompileView_->searchBarWidget());
+    centralLayout->addWidget(decompileView_, 1);
+    setCentralWidget(central);
 
     // Function inventory (left).
     functionsDock_ = new FunctionListDock(this);
@@ -153,6 +168,15 @@ void MainWindow::buildUi() {
     renameAct->setShortcut(QKeySequence(Qt::Key_F2));
     connect(renameAct, &QAction::triggered, this,
             &MainWindow::onRenameFunction);
+    // Find bar over the central decompile view (Ctrl+F — the view also
+    // catches the shortcut itself when it has focus).
+    QAction* findAct =
+        editMenu->addAction(QStringLiteral("Find in Decompile &Output…"));
+    findAct->setObjectName(QStringLiteral("findInDecompile"));
+    findAct->setShortcut(QKeySequence::Find);
+    connect(findAct, &QAction::triggered, this, [this] {
+        decompileView_->showSearchBar();
+    });
 
     // Decompile menu: session toggles for the per-function pipeline —
     // the same options WorkspaceController::DecompileOptions carries.
@@ -384,6 +408,26 @@ void MainWindow::onGotoDefinitionMissed(const QString& name) {
     statusBar()->showMessage(
         QStringLiteral("Goto-definition: no function named '%1'")
             .arg(name),
+        5000);
+}
+
+void MainWindow::onFindReferences(dc::Addr addr) {
+    if (!controller_->hasImage() || addr == 0) return;
+    const dc::Addr entry = controller_->functionEntryFor(addr);
+    if (entry == 0) {
+        statusBar()->showMessage(
+            QStringLiteral("Find references: 0x%1 is not a function")
+                .arg(addr, 0, 16),
+            5000);
+        return;
+    }
+    // Same refresh path as function activation's xref query; raising
+    // the dock makes the result visible even when tabified away.
+    refreshXrefs(entry);
+    xrefsDock_->show();
+    xrefsDock_->raise();
+    statusBar()->showMessage(
+        QStringLiteral("References to 0x%1").arg(entry, 0, 16),
         5000);
 }
 

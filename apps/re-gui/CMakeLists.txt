@@ -57,3 +57,7 @@ target_sources(re-gui PRIVATE src/HexView.cpp src/CfgView.cpp)
 # Compare dock: paired decompile + line diff (WorkspaceController gained
 # requestCompare/compareFinished for it).
 target_sources(re-gui PRIVATE src/CompareView.cpp)
+
+# Decompile-view find bar (Ctrl+F search + match list; DecompileView
+# owns the match model).
+target_sources(re-gui PRIVATE src/DecompileSearchBar.cpp)

@@ -90,6 +90,9 @@ private slots:
     // text that failed to resolve.
     void onGotoDefinition(dc::Addr addr);
     void onGotoDefinitionMissed(const QString& name);
+    // DecompileView context-menu "Find References": show `addr`'s
+    // function xrefs in the Xrefs dock.
+    void onFindReferences(dc::Addr addr);
     void onCfgBlockActivated(dc::Addr start, dc::Addr end);
     void onAnalysisFinished(bool ok, const QString& error);
     void onImageLoaded(const QString& path);

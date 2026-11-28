@@ -3,6 +3,7 @@
 
 #include "CfgView.hpp"
 #include "CompareView.hpp"
+#include "DecompileSearchBar.hpp"
 #include "DecompileView.hpp"
 #include "FunctionListDock.hpp"
 #include "LinearDisasmView.hpp"
@@ -16,6 +17,7 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QStatusBar>
 #include <QTimer>
 
 #include <algorithm>
@@ -1194,6 +1196,82 @@ int selfTestGui(int argc, char** argv, const QString& path) {
         } else if (dest == 0 || !navOk) {
             ++failures;
         }
+
+        // Context-menu "Find References" path: DecompileView emits
+        // findReferences(entry) -> MainWindow::onFindReferences ->
+        // refreshXrefs + Xrefs dock raise. The slot runs synchronously,
+        // so the status-bar message is the deterministic observable
+        // (xref rows themselves may legitimately be empty).
+        if (dest != 0) {
+            dv->findReferences(dest);
+            const bool refsMsg = window.statusBar()
+                                     ->currentMessage()
+                                     .contains(QStringLiteral(
+                                         "References to"));
+            std::printf("selftest-gui: find-references msg=%d\n",
+                        refsMsg ? 1 : 0);
+            if (!refsMsg) ++failures;
+        }
+    }
+
+    // ---- decompile search (Ctrl+F find bar) ----
+    // Drives DecompileView::findAll/stepSearch/jumpToMatch — the same
+    // recompute path the bar's controls emit — plus the show/hide
+    // plumbing the central layout relies on. The query is the first
+    // identifier in the live document so >=1 match is guaranteed; an
+    // impossible query must yield 0.
+    {
+        auto* dv = window.findChild<DecompileView*>();
+        auto* bar = window.findChild<DecompileSearchBar*>(
+            QStringLiteral("decompileSearchBar"));
+        QString word;
+        if (dv) {
+            const QString plain = dv->toPlainText();
+            for (int i = 0; i < plain.size(); ++i) {
+                const QChar c = plain[i];
+                if (c.isLetter() || c == QLatin1Char('_')) {
+                    int j = i + 1;
+                    while (j < plain.size() &&
+                           (plain[j].isLetterOrNumber() ||
+                            plain[j] == QLatin1Char('_')))
+                        ++j;
+                    word = plain.mid(i, j - i);
+                    break;
+                }
+            }
+        }
+        int bogus = -1, total = -1, cur0 = -2, cur1 = -2;
+        bool stepped = false, jumped = false, selOk = false;
+        bool rowsOk = false, visOk = false, hideOk = false;
+        if (dv && bar && !word.isEmpty()) {
+            bogus = dv->findAll(QStringLiteral("zz_no_such_search_zzz"));
+            total = dv->findAll(word);
+            cur0 = dv->currentMatchIndex();
+            stepped = dv->stepSearch(1);
+            cur1 = dv->currentMatchIndex();
+            jumped = dv->jumpToMatch(0);
+            selOk = jumped && dv->currentMatchIndex() == 0 &&
+                    !dv->extraSelections().isEmpty();
+            rowsOk = bar->resultRowCount() ==
+                     qMin(total, DecompileSearchBar::kMaxResultRows);
+            dv->showSearchBar();
+            visOk = dv->searchBarVisible() && !bar->isHidden();
+            dv->hideSearchBar();
+            hideOk = !dv->searchBarVisible() &&
+                     dv->extraSelections().isEmpty() &&
+                     dv->matchCount() == 0;
+        }
+        const bool stepOk =
+            stepped && cur0 == 0 && cur1 == (total > 1 ? 1 : 0);
+        std::printf("selftest-gui: search bar=%d bogus=%d total=%d "
+                    "cur %d->%d step=%d jump=%d sel=%d rows=%d "
+                    "vis=%d hide=%d\n",
+                    (bar != nullptr) ? 1 : 0, bogus, total, cur0, cur1,
+                    stepOk ? 1 : 0, jumped ? 1 : 0, selOk ? 1 : 0,
+                    rowsOk ? 1 : 0, visOk ? 1 : 0, hideOk ? 1 : 0);
+        if (bogus != 0 || total <= 0 || !stepOk || !jumped || !selOk ||
+            !rowsOk || !visOk || !hideOk)
+            ++failures;
     }
 
     // ---- decompile-all export ----
