@@ -69,6 +69,7 @@ constexpr uint64_t kAttrStrOffsetsBase = 0x72;  // DWARF5 .debug_str_offsets
 constexpr uint64_t kAttrAddrBase = 0x73;        // DWARF5 .debug_addr
 constexpr uint64_t kAttrRanges = 0x55;          // DW_AT_ranges
 constexpr uint64_t kAttrRnglistsBase = 0x74;    // DWARF5 .debug_rnglists
+constexpr uint64_t kAttrFrameBase = 0x40;       // CU/subprogram frame base
 constexpr uint64_t kAttrDwoName = 0x76;         // DWARF5 split-DWARF .dwo file
 constexpr uint64_t kAttrGNUdwoName = 0x2130;    // GNU variant (DWARF4 .dwo)
 
@@ -1336,44 +1337,10 @@ void buildCuTypes(DwarfInfo& info, const CuContext& cu) {
 }
 
 // ---- location expressions & .debug_loclists --------------------------------
-
-// A decoded DW_AT_location: a frame-base-relative slot, a register-resident
-// value, or something we can't represent (kind 0).
-struct LocSlot {
-    int kind = 0;        // 0=unsupported, 1=fbreg, 2=register
-    int64_t fbreg = 0;   // kind 1: offset from the frame base (s0)
-    int reg = -1;        // kind 2: architectural register number (x0-x31)
-};
-
-// Parses one location expression (an exprloc/block payload or a single
-// loclists entry's expression) by delegating to evalLocExpr: fbreg/cfa
-// slots and architectural registers map to LocSlot; every other evaluated
-// kind (constants, addresses, breg register+offset, composites, derefs,
-// entry values) stays unsupported here. The evaluator is strictly more
-// permissive than the old single-opcode parse — e.g. it now accepts
-// DW_OP_fbreg/DW_OP_call_frame_cfa followed by DW_OP_plus_uconst — but
-// still rejects anything that isn't a plain slot/register description.
-LocSlot parseLocExpr(std::span<const uint8_t> expr, const CuContext& cu) {
-    LocSlot out;
-    const DwarfLocEvalCtx ctx{cu.addrSize, cu.offsetSize, cu.debugAddr};
-    const DwarfLocValue v = evalLocExpr(expr, ctx);
-    // DW_OP_entry_value describes the location at function entry, not at
-    // the current PC — never safe as a whole-function slot.
-    if (v.entryValue) return out;
-    if (v.kind == DwarfLocKind::FrameSlot ||
-        v.kind == DwarfLocKind::CfaSlot) {
-        // CfaSlot keeps the historical approximation that CFA == frame
-        // base (the parser has no CFI here); the displacement carries
-        // over so cfa+plus_uconst forms still yield a slot.
-        out.fbreg = v.offset;
-        out.kind = 1;
-    } else if (v.kind == DwarfLocKind::Register && v.reg >= 0 &&
-               v.reg < 32) {
-        out.reg = v.reg;
-        out.kind = 2;
-    }
-    return out;
-}
+//
+// LocSlot/parseLocExpr and the frame-base/piece helpers live further down,
+// next to collectLocSlots: they need LocEnt, the loclist parsers, and
+// recordLocList, all defined between here and there.
 
 // One .debug_loclists entry: the [begin,end) PC range plus the location
 // expression bytes. end == UINT64_MAX marks DW_LLE_default_location, which
@@ -1797,6 +1764,310 @@ std::vector<RngEnt> resolveRanges(const CuContext& cu, const AttrVal& v,
     return ents;
 }
 
+// ---- location-expression -> slot recovery ----------------------------------
+//
+// LocSlot is the parser-internal projection of an evaluated location:
+// kind 1 is an fbreg slot (frame-base-relative stack slot — the only
+// memory form the emit layer can name), kind 2 a register-resident
+// value, kind 0 anything else.
+struct LocSlot {
+    int kind = 0;        // 0=unsupported, 1=fbreg, 2=register
+    int64_t fbreg = 0;   // kind 1: offset from the frame base (s0)
+    int reg = -1;        // kind 2: architectural register number (x0-x31)
+};
+
+// Frame-base descriptor resolved from DW_AT_frame_base at one PC: kind 0
+// = absent/unusable (the legacy CFA==frame-base approximation applies),
+// 1 = CFA + off, 2 = register `reg` + off. DWARF fbreg X addresses
+// frameBase + X; the emit layer names accesses FPVAL + F where FPVAL is
+// the architectural frame pointer's runtime value, so only conversions
+// that provably share that base are performed (see locSlotFromValue).
+struct FrameBaseDesc {
+    int kind = 0;
+    int64_t off = 0;
+    int reg = -1;
+};
+
+// Maps an evaluated frame-base expression to a FrameBaseDesc. Only the
+// two address-producing slot kinds qualify; constants, absolute
+// addresses, composites, and entry/stack values describe something else.
+FrameBaseDesc frameBaseFromValue(const DwarfLocValue& v) {
+    FrameBaseDesc fb;
+    if (v.entryValue || v.stackValue) return fb;
+    if (v.kind == DwarfLocKind::CfaSlot) {
+        fb.kind = 1;
+        fb.off = v.offset;
+    } else if (v.kind == DwarfLocKind::RegSlot && v.reg >= 0 &&
+               v.reg < 32) {
+        fb.kind = 2;
+        fb.reg = v.reg;
+        fb.off = v.offset;
+    }
+    return fb;
+}
+
+// Fetches the decoded location entries a location-class attribute
+// references: DW_FORM_sec_offset/data4/data8 name a .debug_loclists
+// (DWARF5 CUs) or .debug_loc (DWARF<=4) list, DW_FORM_loclistx indexes
+// the CU's .debug_loclists offset table. `fnBegin` seeds the
+// offset_pair base when the CU DIE lacks DW_AT_low_pc (exact for
+// single-function CUs, the common case). When `listsOut` is non-null
+// the resolved list is recorded into DwarfInfo::locLists —
+// DIE-referenced lists are only reachable this way. Empty for
+// non-location forms or absent sections; never an error.
+std::vector<LocEnt> locEntsForAttr(const CuContext& cu, const AttrVal& loc,
+                                   uint64_t fnBegin,
+                                   DwarfInfo* listsOut = nullptr) {
+    std::vector<LocEnt> ents;
+    const bool isLocOffset =
+        loc.form == kFormSecOffset || loc.form == kFormData4 ||
+        loc.form == kFormData8;
+    const bool isLocIndex = loc.form == kFormLoclistx;
+    if (!((isLocOffset || isLocIndex) &&
+          (!cu.loclists.empty() || !cu.loc.empty())))
+        return ents;
+    // DW_LLE_offset_pair offsets are relative to the COMPILATION UNIT's
+    // base address (the CU DIE's DW_AT_low_pc), not the function's —
+    // a multi-function CU would otherwise shift every range by the
+    // low_pc delta and drop them all. When the CU DIE lacks
+    // DW_AT_low_pc we fall back to fnBegin, which is exact for
+    // single-function CUs (the common case for CU DIEs without an
+    // address) and merely imprecise for the rare multi-function CU
+    // that omits it — loclist entries then fail the range filters
+    // rather than misattributing names.
+    uint64_t cuBaseAddr = fnBegin;
+    if (!cu.dies.empty()) {
+        const auto& cd = cu.dies.front();
+        const auto clo = cd.attrs.find(kAttrLowPc);
+        if (clo != cd.attrs.end() && clo->second.kind == AttrKind::U64)
+            cuBaseAddr = clo->second.u;
+    }
+    // .debug_loclists is a DWARF5 section; DWARF<=4 CUs must read the
+    // .debug_loc {begin,end,len,expr} format even when a .debug_loclists
+    // section exists (mixed-version or crafted ELFs). A v5 CU with no
+    // .debug_loclists yields no entries rather than misparsing .debug.loc.
+    if (cu.version >= 5) {
+        if (!cu.loclists.empty()) {
+            const size_t npos = static_cast<size_t>(-1);
+            size_t pos = npos;
+            if (isLocIndex) {
+                pos = listIndexPos(cu.loclists, cu.loclistsBase, loc.u,
+                                   cu.offsetSize);
+            } else if (isLocOffset) {
+                // The loclist class's DW_FORM_sec_offset operand is a
+                // byte offset from the start of .debug_loclists — it is
+                // NOT relative to DW_AT_loclists_base (which only
+                // anchors the offset table used by loclistx).
+                pos = static_cast<size_t>(loc.u);
+            }
+            if (pos != npos) {
+                ents = parseLocEntries(cu.loclists, pos, cu.addrSize,
+                                       cu.debugAddr, cuBaseAddr);
+                if (listsOut)
+                    recordLocList(*listsOut, pos, cu.version, ents);
+            }
+        }
+    } else if (isLocOffset && !cu.loc.empty()) {
+        ents = parseLocEntries4(cu.loc, static_cast<size_t>(loc.u),
+                                cu.addrSize, cuBaseAddr);
+        if (listsOut)
+            recordLocList(*listsOut, loc.u, cu.version, ents);
+    }
+    return ents;
+}
+
+// LocEnt counterpart of locEntryForAddr: first containing range wins,
+// the default_location sentinel (end == ~0) is the fallback, empty or
+// inverted ranges are skipped.
+const LocEnt* locEntCovering(const std::vector<LocEnt>& ents,
+                             uint64_t addr) {
+    const LocEnt* fallback = nullptr;
+    for (const LocEnt& e : ents) {
+        if (e.end == ~uint64_t{0}) {
+            if (!fallback) fallback = &e;
+            continue;
+        }
+        if (e.begin >= e.end) continue;
+        if (addr >= e.begin && addr < e.end) return &e;
+    }
+    return fallback;
+}
+
+// Resolves DW_AT_frame_base at code address `addr`: exprloc/block
+// payloads are address-independent; loclist forms (sec_offset/data4/
+// data8/loclistx) pick the entry covering `addr`. Returns kind 0 when
+// the attribute is absent, malformed, or describes a non-slot location.
+FrameBaseDesc evalFrameBaseAttr(const CuContext& cu, const AttrVal& fb,
+                                uint64_t addr, DwarfInfo* listsOut) {
+    FrameBaseDesc out;
+    const DwarfLocEvalCtx ctx{cu.addrSize, cu.offsetSize, cu.debugAddr};
+    if (!fb.bytes.empty())
+        return frameBaseFromValue(evalLocExpr(fb.bytes, ctx));
+    const bool isLocForm =
+        fb.form == kFormSecOffset || fb.form == kFormData4 ||
+        fb.form == kFormData8 || fb.form == kFormLoclistx;
+    if (!isLocForm || fb.kind != AttrKind::U64) return out;
+    const std::vector<LocEnt> ents = locEntsForAttr(cu, fb, addr, listsOut);
+    const LocEnt* e = locEntCovering(ents, addr);
+    if (!e) return out;
+    return frameBaseFromValue(evalLocExpr(e->expr, ctx));
+}
+
+// Finds the DW_AT_frame_base attribute governing a subprogram: the
+// concrete DIE first (its frame layout is authoritative), then the
+// signature DIE it resolved to, then the CU DIE. nullptr when absent —
+// callers keep the legacy approximations.
+const AttrVal* findFrameBase(const CuContext& cu, const Die& sub,
+                             const Die* sig) {
+    for (const Die* d : {&sub, sig}) {
+        if (!d) continue;
+        const auto it = d->attrs.find(kAttrFrameBase);
+        if (it != d->attrs.end()) return &it->second;
+    }
+    if (!cu.dies.empty()) {
+        const auto it = cu.dies.front().attrs.find(kAttrFrameBase);
+        if (it != cu.dies.front().attrs.end()) return &it->second;
+    }
+    return nullptr;
+}
+
+// The fbreg-unit displacement a location piece occupies, when the piece
+// is a frame slot: DW_OP_fbreg/DW_OP_call_frame_cfa map directly (the
+// same CFA==frame-base approximation parseLocExpr always used), and
+// DW_OP_breg of the DW_AT_frame_base register maps when the resolved
+// base descriptor names it. `out` receives the displacement; returns
+// false for register/constant/implicit/unknown pieces.
+bool pieceFbregOffset(const DwarfLocPiece& p, const FrameBaseDesc& fb,
+                      int64_t& out) {
+    if (p.kind == DwarfLocKind::FrameSlot ||
+        p.kind == DwarfLocKind::CfaSlot) {
+        out = p.offset;
+        return true;
+    }
+    if (p.kind == DwarfLocKind::RegSlot && fb.kind == 2 &&
+        p.reg == fb.reg && p.reg > 0 && p.reg < 32) {
+        out = p.offset;
+        return true;
+    }
+    return false;
+}
+
+// Converts one evaluated (non-composite) location to a LocSlot.
+LocSlot locSlotFromValue(const DwarfLocValue& v, const FrameBaseDesc& fb) {
+    LocSlot out;
+    if (v.kind == DwarfLocKind::FrameSlot ||
+        v.kind == DwarfLocKind::CfaSlot) {
+        // CfaSlot keeps the historical approximation that CFA == frame
+        // base (the parser has no CFI here); the displacement carries
+        // over so cfa+plus_uconst forms still yield a slot.
+        out.fbreg = v.offset;
+        out.kind = 1;
+    } else if (v.kind == DwarfLocKind::Register && v.reg >= 0 &&
+               v.reg < 32) {
+        out.reg = v.reg;
+        out.kind = 2;
+    } else if (v.kind == DwarfLocKind::RegSlot && fb.kind == 2 &&
+               v.reg == fb.reg && v.reg > 0 && v.reg < 32) {
+        // DW_OP_breg<frameBaseReg> + off addresses FPVAL + off — the
+        // same base emit's frameSlotMatch uses. Only converted when
+        // DW_AT_frame_base itself names this register; a breg sp frame
+        // base (omit-frame-pointer functions) yields declarations emit
+        // never matches, never mislabels.
+        out.fbreg = v.offset;
+        out.kind = 1;
+    }
+    return out;
+}
+
+// Collapses a DW_OP_piece/bit_piece composite into a LocSlot when the
+// pieces provably tile one whole object: every piece must be
+// byte-aligned, non-overlapping, and sum to exactly `widthBytes` — the
+// declared type size callers pass down. Two shapes qualify: all pieces
+// in one register (the value is register-resident), or all pieces
+// frame slots tiling a contiguous fbreg range (values split across
+// adjacent stack slots). Anything else — register+stack splits,
+// constants, implicit bytes, bit-level pieces — stays unsupported
+// rather than mislabeling part of the object.
+LocSlot locSlotFromPieces(const std::vector<DwarfLocPiece>& pcs,
+                          int widthBytes, const FrameBaseDesc& fb) {
+    LocSlot out;
+    if (widthBytes <= 0 || pcs.empty() || pcs.size() > 256 ||
+        widthBytes > (1 << 20))
+        return out;
+    const uint64_t want = static_cast<uint64_t>(widthBytes) * 8;
+    uint64_t total = 0;
+    for (const DwarfLocPiece& p : pcs) {
+        if (p.bitOffset != 0 || p.sizeBits == 0 || p.sizeBits % 8 != 0)
+            return out;
+        total += p.sizeBits;
+        if (total > want) return out;
+    }
+    if (total != want) return out;
+    // All-register composite: every piece must name the same register.
+    if (pcs[0].kind == DwarfLocKind::Register) {
+        const int reg = pcs[0].reg;
+        if (reg <= 0 || reg >= 32) return out;
+        for (const DwarfLocPiece& p : pcs)
+            if (p.kind != DwarfLocKind::Register || p.reg != reg)
+                return out;
+        out.reg = reg;
+        out.kind = 2;
+        return out;
+    }
+    // Frame-slot composite: every piece must resolve to an fbreg offset
+    // and the offsets must tile a contiguous range. Pieces are ordered
+    // by object layout, not necessarily by address, so sort first.
+    std::vector<std::pair<int64_t, uint64_t>> iv;
+    iv.reserve(pcs.size());
+    for (const DwarfLocPiece& p : pcs) {
+        int64_t off = 0;
+        if (!pieceFbregOffset(p, fb, off)) return out;
+        iv.emplace_back(off, p.sizeBits / 8);
+    }
+    std::sort(iv.begin(), iv.end());
+    for (size_t i = 1; i < iv.size(); ++i) {
+        // Contiguity: each piece must start exactly where the previous
+        // (lower-address) piece ended. The unsigned difference avoids
+        // signed-overflow UB on crafted near-INT64_MIN/MAX
+        // displacements; sizes are <= 128 KiB so a wrapped delta can
+        // never alias a real byte count.
+        if (static_cast<uint64_t>(iv[i].first) -
+                static_cast<uint64_t>(iv[i - 1].first) !=
+            iv[i - 1].second)
+            return out;
+    }
+    out.fbreg = iv.front().first;
+    out.kind = 1;
+    return out;
+}
+
+// Parses one location expression (an exprloc/block payload or a single
+// loclists entry's expression) by delegating to evalLocExpr. fbreg/cfa
+// slots, architectural registers, DW_AT_frame_base-identified breg
+// slots, and provably-whole piece composites map to LocSlot; every
+// other evaluated kind (constants, addresses, split composites, derefs,
+// entry values) stays unsupported here. `frameBase` is the function's
+// DW_AT_frame_base attribute (may be null) and `addr` the PC the
+// expression covers — together they resolve breg-of-frame-base
+// locations and loclist-form frame bases. `widthBytes` is the
+// variable's declared size, required for piece collapse.
+LocSlot parseLocExpr(std::span<const uint8_t> expr, const CuContext& cu,
+                     const AttrVal* frameBase, uint64_t addr,
+                     int widthBytes, DwarfInfo* listsOut) {
+    LocSlot out;
+    const DwarfLocEvalCtx ctx{cu.addrSize, cu.offsetSize, cu.debugAddr};
+    const DwarfLocValue v = evalLocExpr(expr, ctx);
+    // DW_OP_entry_value describes the location at function entry, not at
+    // the current PC — never safe as a whole-function slot.
+    if (v.entryValue) return out;
+    FrameBaseDesc fb;
+    if (frameBase)
+        fb = evalFrameBaseAttr(cu, *frameBase, addr, listsOut);
+    if (v.kind == DwarfLocKind::Pieces)
+        return locSlotFromPieces(v.pieces, widthBytes, fb);
+    return locSlotFromValue(v, fb);
+}
+
 // A candidate slot harvested from a DW_AT_location: fbreg slots are always
 // safe (the physical stack slot exists for the whole function); register
 // slots are only emitted when they provably cover (nearly) the whole
@@ -1811,79 +2082,40 @@ struct LocCand {
 // [fnBegin, fnEnd). `allowReg` permits register candidates from plain
 // exprloc locations — callers restrict that to variables whose DIE sits
 // directly under the subprogram (whole-function scope); loclist register
-// entries must cover >=90% of the function range regardless. When
-// `listsOut` is non-null the resolved location list is recorded into
-// DwarfInfo::locLists (sec_offset lists outside the offset tables and
-// every DIE-referenced .debug_loc list are only reachable this way).
+// entries must cover >=90% of the function range regardless. `frameBase`
+// is the governing DW_AT_frame_base attribute (exprloc or loclist form),
+// resolved per entry address; `widthBytes` is the variable's declared
+// size, required for piece-composite collapse. When `listsOut` is
+// non-null the resolved location list — and any loclist-form frame
+// base — is recorded into DwarfInfo::locLists (sec_offset lists outside
+// the offset tables and every DIE-referenced .debug_loc list are only
+// reachable this way).
 void collectLocSlots(const CuContext& cu, const AttrVal& loc,
                      uint64_t fnBegin, uint64_t fnEnd, bool allowReg,
-                     std::vector<LocCand>& out,
-                     DwarfInfo* listsOut = nullptr) {
+                     std::vector<LocCand>& out, const AttrVal* frameBase,
+                     int widthBytes, DwarfInfo* listsOut = nullptr) {
     // DWARF <= 3 encodes loclist offsets as data4/data8; DWARF4+ uses
     // sec_offset (a byte offset into .debug_loc for v<=4, into
     // .debug_loclists for v5). DWARF5 additionally offers
     // DW_FORM_loclistx, a ULEB index into the CU's .debug_loclists offset
     // table (DW_AT_loclists_base).
-    const bool isLocOffset =
+    const bool isLocForm =
         loc.form == kFormSecOffset || loc.form == kFormData4 ||
-        loc.form == kFormData8;
-    const bool isLocIndex = loc.form == kFormLoclistx;
-    if ((isLocOffset || isLocIndex) &&
-        (!cu.loclists.empty() || !cu.loc.empty())) {
-        // DW_LLE_offset_pair offsets are relative to the COMPILATION UNIT's
-        // base address (the CU DIE's DW_AT_low_pc), not the function's —
-        // a multi-function CU would otherwise shift every range by the
-        // low_pc delta and drop them all. When the CU DIE lacks
-        // DW_AT_low_pc we fall back to fnBegin, which is exact for
-        // single-function CUs (the common case for CU DIEs without an
-        // address) and merely imprecise for the rare multi-function CU
-        // that omits it — loclist entries then fail the range filters
-        // rather than misattributing names.
-        uint64_t cuBaseAddr = fnBegin;
-        if (!cu.dies.empty()) {
-            const auto& cd = cu.dies.front();
-            const auto clo = cd.attrs.find(kAttrLowPc);
-            if (clo != cd.attrs.end() && clo->second.kind == AttrKind::U64)
-                cuBaseAddr = clo->second.u;
-        }
-        // .debug_loclists is a DWARF5 section; DWARF<=4 CUs must read the
-        // .debug_loc {begin,end,len,expr} format even when a .debug_loclists
-        // section exists (mixed-version or crafted ELFs). A v5 CU with no
-        // .debug_loclists yields no entries rather than misparsing .debug_loc.
-        std::vector<LocEnt> ents;
-        if (cu.version >= 5) {
-            if (!cu.loclists.empty()) {
-                const size_t npos = static_cast<size_t>(-1);
-                size_t pos = npos;
-                if (isLocIndex) {
-                    pos = listIndexPos(cu.loclists, cu.loclistsBase, loc.u,
-                                       cu.offsetSize);
-                } else if (isLocOffset) {
-                    // The loclist class's DW_FORM_sec_offset operand is a
-                    // byte offset from the start of .debug_loclists — it is
-                    // NOT relative to DW_AT_loclists_base (which only
-                    // anchors the offset table used by loclistx).
-                    pos = static_cast<size_t>(loc.u);
-                }
-                if (pos != npos) {
-                    ents = parseLocEntries(cu.loclists, pos, cu.addrSize,
-                                           cu.debugAddr, cuBaseAddr);
-                    if (listsOut)
-                        recordLocList(*listsOut, pos, cu.version, ents);
-                }
-            }
-        } else if (isLocOffset && !cu.loc.empty()) {
-            ents = parseLocEntries4(cu.loc, static_cast<size_t>(loc.u),
-                                    cu.addrSize, cuBaseAddr);
-            if (listsOut)
-                recordLocList(*listsOut, loc.u, cu.version, ents);
-        }
+        loc.form == kFormData8 || loc.form == kFormLoclistx;
+    if (isLocForm && (!cu.loclists.empty() || !cu.loc.empty())) {
+        const std::vector<LocEnt> ents =
+            locEntsForAttr(cu, loc, fnBegin, listsOut);
         // Register candidates: merge each register's covered ranges, then
         // accept only when the union covers ~the whole function.
         std::unordered_map<int, std::vector<std::pair<uint64_t, uint64_t>>> regIv;
         for (const LocEnt& e : ents) {
             if (e.end <= fnBegin || e.begin >= fnEnd) continue;
-            const LocSlot s = parseLocExpr(e.expr, cu);
+            // The frame base is evaluated at the entry's (clipped)
+            // start — a loclist-form DW_AT_frame_base picks its own
+            // covering entry there.
+            const uint64_t qaddr = e.begin > fnBegin ? e.begin : fnBegin;
+            const LocSlot s = parseLocExpr(e.expr, cu, frameBase, qaddr,
+                                           widthBytes, listsOut);
             if (s.kind == 1) {
                 out.push_back({1, s.fbreg, -1});
             } else if (s.kind == 2 && s.reg > 0 && s.reg < 32) {
@@ -1912,7 +2144,8 @@ void collectLocSlots(const CuContext& cu, const AttrVal& loc,
         return;
     }
     if (loc.bytes.empty()) return;
-    const LocSlot s = parseLocExpr(loc.bytes, cu);
+    const LocSlot s = parseLocExpr(loc.bytes, cu, frameBase, fnBegin,
+                                   widthBytes, listsOut);
     if (s.kind == 1) {
         out.push_back({1, s.fbreg, -1});
     } else if (s.kind == 2 && allowReg && s.reg > 0 && s.reg < 32) {
@@ -3033,6 +3266,10 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
             // signature from the abstract_origin / specification chain.
             const Die* sigDie = resolveSigDie(cu, d.offset);
             if (!sigDie) continue;
+            // DW_AT_frame_base (concrete DIE, then signature DIE, then CU
+            // DIE) governs breg-of-frame-base and loclist-form frame-base
+            // resolution for every location collected below.
+            const AttrVal* frameBase = findFrameBase(cu, d, sigDie);
             DwarfFunc f;
             f.lowPc = static_cast<uint32_t>(fnLo);
             const auto hi = d.attrs.find(kAttrHighPc);
@@ -3091,12 +3328,13 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                     // in the function's ranges; register locations are not
                     // used for params (a0-a7 already carry param names).
                     const auto ploc = pd.attrs.find(kAttrLocation);
+                    const int pw = widthOfTypeName(prm.type, cu.addrSize);
                     if (!prm.name.empty() && ploc != pd.attrs.end() &&
-                        widthOfTypeName(prm.type, cu.addrSize) > 0) {
+                        pw > 0) {
                         std::vector<LocCand> pc;
                         collectLocSlots(cu, ploc->second, f.lowPc,
                                         f.hasHighPc ? f.highPc : ~0ull,
-                                        false, pc, &info);
+                                        false, pc, frameBase, pw, &info);
                         for (const LocCand& c : pc) {
                             if (c.kind != 1) continue;
                             DwarfLocal lv;
@@ -3199,7 +3437,7 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                     std::vector<LocCand> cands;
                     collectLocSlots(cu, loc->second, f.lowPc, fnEnd,
                                     wholeFunctionScope(cu, vd.offset), cands,
-                                    &info);
+                                    frameBase, base.width, &info);
                     for (const LocCand& c : cands) {
                         if (c.kind == 2 && !base.structName.empty())
                             continue;  // registers can't carry aggregates

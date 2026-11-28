@@ -97,8 +97,12 @@ struct DwarfFunc {
     // Line-program rows clipped to [lowPc, highPc); empty when the CU has
     // no line program or the function has no high_pc bound.
     std::vector<DwarfLineRow> lines;
-    // DW_TAG_variable / formal_parameter home slots with simple
-    // DW_OP_fbreg locations (frame-base-relative stack slots).
+    // DW_TAG_variable / formal_parameter home slots: locations that
+    // provably describe one whole-function stack slot or register —
+    // DW_OP_fbreg/DW_OP_call_frame_cfa (and DW_OP_breg of the
+    // DW_AT_frame_base register), whole-object DW_OP_reg*, and
+    // piece/bit_piece composites that tile a contiguous slot or share
+    // one register.
     std::vector<DwarfLocal> locals;
 };
 

@@ -3314,6 +3314,286 @@ void testLocValueAt() {
           DwarfLocKind::Unknown);
 }
 
+// ---- DW_AT_location recovery: piece composites + frame-base breg ---------
+//
+// parseLocExpr projects an evaluated location onto LocSlot (an fbreg
+// slot or a register). Two recovery paths this exercises:
+// DW_OP_piece/bit_piece composites that provably tile one whole object
+// collapse to a slot or a register, and DW_OP_breg of the
+// DW_AT_frame_base register converts to an fbreg slot. Split
+// composites, partial/wrong-width pieces, bit-offset pieces, and breg
+// of other registers stay unsupported.
+
+struct LocExprNames {
+    std::vector<uint8_t> str;
+    std::unordered_map<std::string, uint32_t> off;
+    uint32_t add(const char* s) {
+        const auto it = off.find(s);
+        if (it != off.end()) return it->second;
+        const uint32_t o = static_cast<uint32_t>(str.size());
+        for (const char* p = s; *p; ++p)
+            str.push_back(static_cast<uint8_t>(*p));
+        str.push_back(0);
+        off[s] = o;
+        return o;
+    }
+};
+
+struct LocExprVar {
+    const char* name;
+    int size;                    // 4 -> int DIE, 8 -> long DIE
+    std::vector<uint8_t> expr;
+};
+
+// Abbrev for the location-recovery tests: CU(1) name/stmt_list/low_pc +
+// optional DW_AT_frame_base; subprogram(2) with the usual signature
+// attrs + optional DW_AT_frame_base; formal_parameter(3); base_type(4);
+// variable(5) with an exprloc location. `fbForm`: 0 = no frame_base,
+// 1 = exprloc, 2 = data4 (.debug_loc offset).
+std::vector<uint8_t> makeLocExprAbbrev(bool cuFb, bool subFb,
+                                       int fbForm) {
+    Buf b;
+    const auto fbPair = [&](Buf& bb) {
+        if (fbForm == 1) pair(bb, 0x40, 0x18);   // frame_base exprloc
+        else if (fbForm == 2) pair(bb, 0x40, 0x06);  // frame_base data4
+    };
+    b.uleb(1); b.uleb(0x11); b.u8(1);                          // compile_unit
+    pair(b, 0x03, 0x0e);                                      // name strp
+    pair(b, 0x10, 0x17);                                      // stmt_list
+    pair(b, 0x11, 0x01);                                      // low_pc addr
+    if (cuFb) fbPair(b);
+    pair(b, 0, 0);
+    b.uleb(2); b.uleb(0x2e); b.u8(1);                          // subprogram
+    pair(b, 0x11, 0x01);                                      // low_pc addr
+    pair(b, 0x12, 0x06);                                      // high_pc data4
+    pair(b, 0x49, 0x13);                                      // type ref4
+    pair(b, 0x3a, 0x0b);                                      // decl_file data1
+    pair(b, 0x3b, 0x0b);                                      // decl_line data1
+    if (subFb) fbPair(b);
+    pair(b, 0, 0);
+    b.uleb(3); b.uleb(0x05); b.u8(0);                          // formal_parameter
+    pair(b, 0x03, 0x0e);                                      // name strp
+    pair(b, 0x49, 0x13);                                      // type ref4
+    pair(b, 0x02, 0x18);                                      // location exprloc
+    pair(b, 0, 0);
+    b.uleb(4); b.uleb(0x24); b.u8(0);                          // base_type
+    pair(b, 0x03, 0x0e);                                      // name strp
+    pair(b, 0x0b, 0x0b);                                      // byte_size data1
+    pair(b, 0x3e, 0x0b);                                      // encoding data1
+    pair(b, 0, 0);
+    b.uleb(5); b.uleb(0x34); b.u8(0);                          // variable
+    pair(b, 0x03, 0x0e);                                      // name strp
+    pair(b, 0x49, 0x13);                                      // type ref4
+    pair(b, 0x02, 0x18);                                      // location exprloc
+    pair(b, 0, 0);
+    b.uleb(0);
+    return b.b;
+}
+
+// DWARF4 CU: greet(who:int)->int at [0x2000,0x2020) with int/long base
+// types and the caller-supplied variable DIEs. `fbCu`/`fbSub` are the
+// DW_AT_frame_base payloads (exprloc bytes when fbForm==1, a .debug_loc
+// offset when fbForm==2 — only the CU attribute is emitted for form 2).
+std::vector<uint8_t> makeLocExprInfo(LocExprNames& n, int fbForm,
+                                     const std::vector<uint8_t>* fbCu,
+                                     const std::vector<uint8_t>* fbSub,
+                                     const std::vector<LocExprVar>& vars) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0);                                     // unit_length (patched)
+    b.u16(4);                                     // version
+    b.u32(0);                                     // abbrev offset
+    b.u8(4);                                      // addr size
+    auto expr = [&](const std::vector<uint8_t>& e) {
+        b.uleb(e.size());
+        for (uint8_t x : e) b.u8(x);
+    };
+    auto fbAttr = [&](const std::vector<uint8_t>* fb) {
+        if (!fb) return;
+        if (fbForm == 1) expr(*fb);
+        else b.u32(0);                             // data4: .debug_loc + 0
+    };
+    // CU DIE: name, stmt_list, low_pc, optional frame_base.
+    b.uleb(1);
+    b.u32(n.add("test.c"));
+    b.u32(0);
+    b.u32(0x1000);
+    if (fbCu) fbAttr(fbCu);
+    const size_t intDie = b.tell();
+    b.uleb(4); b.u32(n.add("int")); b.u8(4); b.u8(5);    // int32_t
+    const size_t longDie = b.tell();
+    b.uleb(4); b.u32(n.add("long")); b.u8(8); b.u8(5);   // int64_t
+    b.uleb(2);                                     // subprogram, children
+    b.u32(0x2000);                                 // low_pc
+    b.u32(0x20);                                   // high_pc offset form
+    const size_t retRef = b.tell();
+    b.u32(0);                                      // type -> int (patch)
+    b.u8(1); b.u8(7);                              // decl_file 1, decl_line 7
+    if (fbSub) fbAttr(fbSub);
+    b.uleb(3); b.u32(n.add("who"));                // param who
+    const size_t whoTy = b.tell();
+    b.u32(0);                                      // param type (patch)
+    expr({0x91, 0x64});                            // loc: fbreg -28
+    std::vector<std::pair<size_t, int>> varTy;
+    for (const LocExprVar& v : vars) {
+        b.uleb(5); b.u32(n.add(v.name));
+        varTy.push_back({b.tell(), v.size});
+        b.u32(0);                                  // var type (patch)
+        expr(v.expr);
+    }
+    b.u8(0);                                       // end subprogram children
+    b.u8(0);                                       // end CU children
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    b.patch32(retRef, static_cast<uint32_t>(intDie));
+    b.patch32(whoTy, static_cast<uint32_t>(intDie));
+    for (const auto& [at, sz] : varTy)
+        b.patch32(at, static_cast<uint32_t>(sz == 8 ? longDie : intDie));
+    return b.b;
+}
+
+// .debug_loc holding the loclist-form DW_AT_frame_base: one entry
+// [0x2000,0x2020) -> `DW_OP_bregx 8, +0` (s0 as frame base), then the
+// (0,0) terminator.
+std::vector<uint8_t> makeBregFrameBaseLoc() {
+    Buf b;
+    b.u32(0x2000); b.u32(0x2020);
+    b.uleb(3); b.u8(0x92); b.u8(0x08); b.u8(0x00);
+    b.u32(0); b.u32(0);
+    return b.b;
+}
+
+// Locates a named local in a DwarfFunc's locals list.
+const dc::DwarfLocal* findLocal(const dc::DwarfFunc& f,
+                                const std::string& name) {
+    for (const dc::DwarfLocal& l : f.locals)
+        if (l.name == name) return &l;
+    return nullptr;
+}
+
+void testLocExprRecovery() {
+    using namespace dc;
+    // Expression builders (Buf::sleb keeps the encodings honest).
+    auto fb = [](int64_t off) {
+        Buf e; e.u8(0x91); e.sleb(off); return e.b;
+    };
+    auto cat = [](std::vector<uint8_t> a, std::vector<uint8_t> b) {
+        a.insert(a.end(), b.begin(), b.end());
+        return a;
+    };
+    const std::vector<uint8_t> piece4 = {0x93, 0x04};
+    const std::vector<uint8_t> piece8 = {0x93, 0x08};
+    const std::vector<uint8_t> bitp32 = {0x9d, 0x20, 0x00};  // bit_piece 32,0
+    const std::vector<uint8_t> reg3 = {0x53};
+    const std::vector<uint8_t> reg4 = {0x54};
+    // DW_OP_bregx 8,-32 / 9,-40 and the frame_base candidate bregx 8,+0.
+    const std::vector<uint8_t> fbBreg8 = {0x92, 0x08, 0x00};
+    const std::vector<uint8_t> viaBreg8 = {0x92, 0x08, 0x60};
+    const std::vector<uint8_t> viaBreg9 = {0x92, 0x09, 0x58};
+    const std::vector<uint8_t> fbCfa = {0x9c};
+
+    const std::vector<LocExprVar> vars = {
+        // Single fbreg piece covering the whole int: unwraps to a slot.
+        {"piece1", 4, cat(fb(-44), piece4)},
+        // Two adjacent fbreg pieces tiling an int64: merges to fbreg -60.
+        {"piece2", 8, cat(cat(fb(-60), piece4), cat(fb(-56), piece4))},
+        // One register piece covering the whole int64: register local.
+        {"samereg", 8, cat(reg3, piece8)},
+        // Register + stack split: genuinely composite, stays dropped.
+        {"splitmix", 8, cat(cat(reg3, piece4), cat(fb(-64), piece4))},
+        // Two different registers: can't name one register, dropped.
+        {"tworeg", 8, cat(cat(reg3, piece4), cat(reg4, piece4))},
+        // Piece smaller than the type: partial coverage, dropped.
+        {"partial", 8, cat(fb(-72), piece4)},
+        // bit_piece with zero bit offset is byte-aligned: accepted.
+        {"bitp", 4, cat(fb(-84), bitp32)},
+        // breg of the frame-base register: fbreg -32 when frame_base
+        // names reg 8; dropped otherwise.
+        {"viabreg", 4, viaBreg8},
+        // breg of a different register: never a frame slot.
+        {"viabregbad", 4, viaBreg9},
+    };
+
+    auto checkCommon = [](const DwarfInfo& di, bool expectBreg,
+                          size_t expectLocals) {
+        CHECK(di.ok);
+        CHECK(di.funcs.size() == 1);
+        const auto it = di.funcs.find(0x2000);
+        CHECK(it != di.funcs.end());
+        if (it == di.funcs.end()) return;
+        const DwarfFunc& f = it->second;
+        CHECK(f.locals.size() == expectLocals);
+        const DwarfLocal* who = findLocal(f, "who");
+        CHECK(who && who->isParam && who->fbreg == -28);
+        const DwarfLocal* p1 = findLocal(f, "piece1");
+        CHECK(p1 && !p1->isParam && p1->fbreg == -44 && p1->width == 4);
+        const DwarfLocal* p2 = findLocal(f, "piece2");
+        CHECK(p2 && p2->fbreg == -60 && p2->width == 8);
+        const DwarfLocal* sr = findLocal(f, "samereg");
+        CHECK(sr && sr->reg == 3 && !sr->isParam);
+        CHECK(findLocal(f, "splitmix") == nullptr);
+        CHECK(findLocal(f, "tworeg") == nullptr);
+        CHECK(findLocal(f, "partial") == nullptr);
+        const DwarfLocal* bp = findLocal(f, "bitp");
+        CHECK(bp && bp->fbreg == -84);
+        const DwarfLocal* vb = findLocal(f, "viabreg");
+        CHECK((vb != nullptr) == expectBreg);
+        if (vb) CHECK(vb->fbreg == -32);
+        CHECK(findLocal(f, "viabregbad") == nullptr);
+    };
+
+    LocExprNames n1, n2, n3, n4;
+    const auto abbrevFb = makeLocExprAbbrev(true, false, 1);
+    const auto abbrevSub = makeLocExprAbbrev(false, true, 1);
+    const auto abbrevNone = makeLocExprAbbrev(false, false, 0);
+    const auto abbrevLoc = makeLocExprAbbrev(true, false, 2);
+
+    // CU-level exprloc frame_base = bregx 8,+0: breg-of-s0 recovers.
+    {
+        const auto info = makeLocExprInfo(n1, 1, &fbBreg8, nullptr, vars);
+        const DwarfInfo di = parseDwarfSections(info, abbrevFb, n1.str, {},
+                                                {}, {}, {}, {}, {});
+        checkCommon(di, true, 6);
+    }
+    // Subprogram-level frame_base wins over an absent CU attribute.
+    {
+        const auto info = makeLocExprInfo(n2, 1, nullptr, &fbBreg8, vars);
+        const DwarfInfo di = parseDwarfSections(info, abbrevSub, n2.str, {},
+                                                {}, {}, {}, {}, {});
+        checkCommon(di, true, 6);
+    }
+    // CFA frame base: breg locations stay unsupported (no reg match).
+    {
+        const auto info = makeLocExprInfo(n3, 1, &fbCfa, nullptr, vars);
+        const DwarfInfo di = parseDwarfSections(info, abbrevFb, n3.str, {},
+                                                {}, {}, {}, {}, {});
+        checkCommon(di, false, 5);
+    }
+    // No frame_base at all: same degradation.
+    {
+        const auto info = makeLocExprInfo(n4, 0, nullptr, nullptr, vars);
+        const DwarfInfo di = parseDwarfSections(info, abbrevNone, n4.str, {},
+                                                {}, {}, {}, {}, {});
+        checkCommon(di, false, 5);
+    }
+    // Loclist-form frame_base (.debug_loc data4): the frame-base list is
+    // itself recorded into DwarfInfo::locLists like any DIE-referenced
+    // location list.
+    {
+        LocExprNames n5;
+        // fbForm==2: the payload bytes are ignored — a non-null pointer
+        // only marks that the CU DIE carries the data4 attribute (=0,
+        // the .debug_loc offset of makeBregFrameBaseLoc's list).
+        const auto info = makeLocExprInfo(n5, 2, &fbBreg8, nullptr, vars);
+        const auto loc = makeBregFrameBaseLoc();
+        const DwarfInfo di = parseDwarfSections(info, abbrevLoc, n5.str, {},
+                                                {}, {}, {}, loc);
+        checkCommon(di, true, 6);
+        const DwarfLocList* fl = di.locListAt(0);
+        CHECK(fl != nullptr);
+        if (fl) CHECK(fl->entries.size() == 1);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3347,6 +3627,7 @@ int main() {
     testEvalLocExpr();
     testLocEntrySelection();
     testLocValueAt();
+    testLocExprRecovery();
     if (failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;
