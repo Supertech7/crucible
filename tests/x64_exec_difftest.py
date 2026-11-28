@@ -25,22 +25,24 @@ repro.
 Deliberately excluded or restricted (each VERIFIED against Unicorn —
 remaining genuine X64Emu/lifter divergences or oracle quirks; the
 generator works around them):
-  * All rotates (rol/ror/rcl/rcr) — Unicorn's OF is self-inconsistent:
-    for ror count==1 it sets OF where the architecture says 0
-    (verified `ror al,1` on 0x80 -> uni OF=1, dc OF=0), and rcl/rcr
-    drop OF on the lifter side too. Left ungenerated.
-  * shld/shrd — operand-size 16 diverges (count masking / dropped
-    SF); imm count==63 on 64-bit makes even Unicorn fault/misdecode;
-    OF is architecturally undefined for count>1 and the engines
-    disagree on it (verified `shrd ecx,eax,1` -> uni OF=1, dc OF=0).
-    Left ungenerated.
-  * Variable-count shifts (D3 /r with CL) — CF/OF are not modeled for
-    non-const counts (documented lifter limitation). Imm8 (C1) and
-    count==1 (D1) forms are generated at every width instead; all
-    flags are defined and verified there.
-  * Shift counts > 1 (imm forms) — OF is architecturically undefined
-    and Unicorn sets it where the lifter models 0 (verified
-    `shl eax,0x15`). Only count==1 is generated.
+  * OF for rotates (rol/ror/rcl/rcr), shld/shrd, and CL-count or
+    count>1 shifts — OF is architecturally undefined for rotate/
+    shift counts != 1, and Unicorn's OF is additionally self-
+    inconsistent on defined cases (verified: `ror r/m8,1` on 0x80 ->
+    uni OF=1 where the architecture gives 0; `rcr` count==1 -> uni
+    OF inverted vs msb(result)^CF; `shrd ecx,eax,1` -> uni OF=1,
+    dc OF=0). ~20% of cases ("quirky") may contain these producers
+    and compare eflags with OF masked out; every other flag bit, all
+    gprs and memhash are still fully compared. Clean cases generate
+    only count==1 imm shifts (all flags defined + verified).
+    Rotate/shift VALUES and CF are verified at every width and
+    count — including the CL-count rcl/rcr path (single (w+1)-bit
+    rotate over a snapshotted CF:v pair) and the D3 CL-count shift
+    flag model (masked count==0 preserves ALL flags — a real lifter
+    bug fixed this round). w16 shld/shrd counts are capped at 16:
+    the 5-bit count mask is verified, count==16 -> source operand
+    matches, but Unicorn computes counts 17..31 with a
+    swapped-operand double-shift dc does not model.
   * bsf/bsr/tzcnt/lzcnt/popcnt — flag side-effects are
     architecturally undefined and Unicorn's BMI forms are quirky
     (observed ZF tracking the result value), so no two engines can
@@ -536,36 +538,100 @@ def gen_unary(rng):
     return enc_rm(b'', bytes([opc]), rm, 2, w=w)
 
 
-def gen_shift(rng):
-    """shl/shr/sar by imm8 (C1) or 1 (D1) — count==1 only, all widths.
-    CL-count D3 forms excluded (lifter assigns CF=OF=0 for nonzero
-    variable counts). Imm counts >1 excluded: OF is architecturally
-    undefined there and the engines disagree (verified `shl eax,0x15`:
-    lifter clears OF, Unicorn sets it). At count==1 every flag is
-    defined and verified vs Unicorn at every width — including the
-    SHR OF quirk where Unicorn computes msb(result) XOR msb(operand)
-    (the "sign changed" form) at ALL widths, mirrored by the lifter.
-    NOTE: sar/shr/sar mem forms share the same verified path."""
+def gen_shift(rng, quirky):
+    """shl/shr/sar by imm8 (C1), 1 (D1), or CL (D3). Clean cases keep
+    count==1 imm forms only — every flag is defined and verified vs
+    Unicorn at every width (including the SHR OF "sign changed" quirk
+    mirrored by the lifter). `quirky` cases additionally emit CL-count
+    D3 forms and imm counts >1: the lifter models CF and the
+    count==1-defined OF for variable counts, but OF is architecturally
+    undefined for count>1 and Unicorn sets it where the lifter models
+    0 (verified `shl eax,0x15`), so those cases compare eflags with OF
+    masked out."""
     w = rng.choice([64, 32, 32, 16, 8])
     rm = rm_or_mem(rng, w)
     sub = rng.choice([4, 5, 7])   # shl /4, shr /5, sar /7
+    # Opcode pairs: C0/D0/D2 are the BYTE-operand forms (default size
+    # 8 regardless of prefixes); C1/D1/D3 take the operand-size
+    # prefixes (66->16, bare->32, REX.W->64). Verified vs capstone:
+    # `c0 e0 01` = shl al,1 while `c1 e0 01` = shl eax,1.
+    b8 = w == 8
+    r = rng.random()
+    if quirky and r < 0.30:
+        # CL count (D2/D3 /r) — count is data-dependent; OF only
+        # defined for masked count==1, undefined above (masked).
+        return enc_rm(b'', b'\xd2' if b8 else b'\xd3', rm, sub, w=w)
     if rng.random() < 0.75:
-        return enc_rm(b'', b'\xc1', rm, sub, _u8(1), w=w)
-    return enc_rm(b'', b'\xd1', rm, sub, w=w)
+        if quirky and rng.random() < 0.35:
+            # imm count >1 — OF undefined (masked in compare); values
+            # and CF are architecturally defined and verified.
+            return enc_rm(b'', b'\xc0' if b8 else b'\xc1', rm, sub,
+                          _u8(rng.randrange(2, 40)), w=w)
+        return enc_rm(b'', b'\xc0' if b8 else b'\xc1', rm, sub,
+                      _u8(1), w=w)
+    return enc_rm(b'', b'\xd0' if b8 else b'\xd1', rm, sub, w=w)
+
+
+def gen_rotate(rng):
+    """rol/ror/rcl/rcr — C0 ib (imm8), D0 (count 1), D2 (CL), all
+    widths, reg or mem dst. Only emitted for `quirky` cases: values
+    and CF are verified at every width/count, but OF is architecturally
+    undefined for count != 1 and the engines disagree there (lifter
+    models 0; Unicorn sets it — verified `rcl al,2`, `rcr` count==1
+    where Unicorn's OF is inverted, and `ror r/m8,1` where Unicorn
+    sets OF=1 on 0x80 while the architecture gives 0)."""
+    sub = rng.choice([0, 1, 2, 3])   # rol /0, ror /1, rcl /2, rcr /3
+    w = rng.choice([64, 32, 32, 16, 8])
+    rm = rm_or_mem(rng, w)
+    # Same opcode-family rule as shifts: C0/D0/D2 are byte-operand
+    # forms; C1/D1/D3 carry the operand size (66->16, bare->32,
+    # REX.W->64). Bare C0/D0/D2 with a w32/w64 intent silently emits a
+    # BYTE rotate — rm index 4..7 then encodes AH..BH which the lifter
+    # rejects (verified divergence: `c0 de 20` = rcr dh,0x20 -> dc
+    # TRAP, uni executes).
+    b8 = w == 8
+    r = rng.random()
+    if r < 0.45:
+        # imm8 count — include 0 (full flag preservation) and counts
+        # past the width (masked mod 32/64).
+        return enc_rm(b'', b'\xc0' if b8 else b'\xc1', rm, sub,
+                      _u8(rng.randrange(0, 40)), w=w)
+    if r < 0.75:
+        return enc_rm(b'', b'\xd0' if b8 else b'\xd1', rm, sub, w=w)
+    return enc_rm(b'', b'\xd2' if b8 else b'\xd3', rm, sub, w=w)
 
 
 def gen_shld_shrd(rng):
     """shld/shrd r/m, r, imm8|CL — dest is r/m, source is a register.
-    VERIFIED: the 16-bit form diverges (lifter drops SF); w in
-    {32,64} only."""
+    Only emitted for `quirky` cases: values/CF/ZF/SF/PF verified at
+    w in {32,64} (the old "16-bit drops SF" claim is stale — the
+    lifter now models it), but OF is undefined for count>1 and
+    Unicorn's count==1 OF on the 32/64-bit SHRD form disagrees with
+    the architectural msb(result)^CF (verified `shrd ecx,eax,1` ->
+    uni OF=1, dc OF=0), so OF is masked in compare for these cases.
+    w16 IS generated but counts are capped at 16: the count mask is
+    5 bits (verified — `shld bp,sp,0x20` counts 0, `0x21` counts 1),
+    and Unicorn computes counts 17..31 with a swapped-operand
+    double-shift that dc does not model (verified `shld bp,sp,0x15`
+    -> uni 0x8888 where dc gives the source operand). count==16 ->
+    source operand is verified on both engines."""
     opc = 0xA4 if rng.random() < 0.5 else 0xA5
-    w = rng.choice([64, 32])
+    w = rng.choice([64, 32, 32, 16])
     d = rm_or_mem(rng, w)
     s = rng.randrange(16)
     if opc == 0xA4:
-        # imm8 form only — the CL form (0xA5) takes no immediate
+        # imm8 form only — the CL form (0xA5) takes no immediate.
+        # imm <= 39 stays clear of the w64 count==63 Unicorn misdecode.
+        # w16: imm <= 16 keeps clear of the 17..31 quirk above.
+        hi = 17 if w == 16 else 40
         return enc_rm(b'', b'\x0f' + bytes([opc]), d, s,
-                      _u8(rng.randrange(1, 40)), w=w)
+                      _u8(rng.randrange(1, hi)), w=w)
+    if w == 16:
+        # CL form: prepend `mov cl, imm8` so the masked count
+        # (cl & 31) stays in the verified 0..16 range.
+        cl = rng.randrange(17) | (rng.randrange(8) << 5)
+        return b'\xb1' + _u8(cl) + \
+            enc_rm(b'', b'\x0f' + bytes([opc]), d, s, w=w)
     return enc_rm(b'', b'\x0f' + bytes([opc]), d, s, w=w)
 
 
@@ -912,7 +978,7 @@ def gen_crc32(rng):
     return enc_rm(b'\xf2', b'\x0f\x38\xf1', s, d, w=sw)
 
 
-def gen_insn(rng):
+def gen_insn(rng, quirky):
     r = rng.random()
     if r < 0.13:
         return gen_mov(rng)
@@ -923,24 +989,29 @@ def gen_insn(rng):
     if r < 0.43:
         return gen_unary(rng)
     if r < 0.52:
-        return gen_shift(rng)
-    # shld/shrd excluded entirely: OF is architecturally undefined for
-    # count>1 and the two engines disagree on it (lifter clears,
-    # Unicorn sets) — verified on both imm and CL forms at w in
-    # {32,64}; the 16-bit form also drops SF.
+        return gen_shift(rng, quirky)
+    if r < 0.55:
+        # rotates: values/CF verified everywhere; OF is architecturally
+        # undefined for count != 1 and the engines disagree (Unicorn
+        # quirks on ror r/m8,1 and rcr count==1) — quirky cases only,
+        # where eflags is compared with OF masked out.
+        return gen_rotate(rng) if quirky else gen_bitop(rng)
     if r < 0.58:
+        # shld/shrd: same OF-undefined/quirk story — quirky cases only.
+        return gen_shld_shrd(rng) if quirky else gen_bitop(rng)
+    if r < 0.63:
         return gen_bitop(rng)
-    if r < 0.64:
+    if r < 0.67:
         return gen_muldiv(rng)
-    if r < 0.68:
+    if r < 0.71:
         return gen_cmpxchg_xadd(rng)
-    if r < 0.715:
+    if r < 0.75:
         return gen_crc32(rng)
-    if r < 0.78:
+    if r < 0.80:
         return gen_push_pop(rng)
-    if r < 0.84:
+    if r < 0.855:
         return gen_movext(rng)
-    if r < 0.89:
+    if r < 0.895:
         return gen_cmov_setcc(rng)
     if r < 0.92:
         return gen_xchg(rng)
@@ -1065,14 +1136,14 @@ def emit_ctl(e, disp):
     raise AssertionError('bad ctl ' + kind)
 
 
-def gen_program(rng, n_insns):
-    seq = [gen_insn(rng) for _ in range(n_insns)]
+def gen_program(rng, n_insns, quirky):
+    seq = [gen_insn(rng, quirky) for _ in range(n_insns)]
     # Terminator: push HALT_ADDR; ret -> rip = sentinel -> HALT on both
     # engines regardless of stack balance history.
     seq.append(('w', b'\x68' + _u32(HALT_ADDR)))
     seq.append(('w', b'\xc3'))
     code, n = encode_program(rng, seq)
-    return code, n
+    return code, n, quirky
 
 
 # ---------------------------------------------------------------------------
@@ -1199,8 +1270,12 @@ def run_libdc(workdir, emu_path):
 # ---------------------------------------------------------------------------
 # Comparison.
 # ---------------------------------------------------------------------------
-def compare(tag, ours, uni):
-    """ours = libdc result, uni = unicorn result. Returns list of diffs."""
+def compare(tag, ours, uni, quirky=False):
+    """ours = libdc result, uni = unicorn result. Returns list of diffs.
+    `quirky` marks cases containing OF-undefined/quirky flag producers
+    (rotates, shld/shrd, CL-count or count>1 shifts): OF (0x800) is
+    masked out of the eflags comparison for those — every other flag
+    bit and all gprs/memhash are still fully compared."""
     diffs = []
     oc, uc_ = coarse(ours['outcome']), coarse(uni['outcome'])
     if oc != uc_:
@@ -1212,7 +1287,15 @@ def compare(tag, ours, uni):
     if oc != 'FAULT' and ours['pc'] != uni['pc']:
         diffs.append('pc libdc=%016x unicorn=%016x'
                      % (ours['pc'], uni['pc']))
-    bad = [i for i in range(17) if ours['regs'][i] != uni['regs'][i]]
+    of_mask = ~0x800 if quirky else 0xFFFFFFFFFFFFFFFF
+    bad = []
+    for i in range(17):
+        ov = ours['regs'][i] & (of_mask if i == 16 else
+                                0xFFFFFFFFFFFFFFFF)
+        uv = uni['regs'][i] & (of_mask if i == 16 else
+                               0xFFFFFFFFFFFFFFFF)
+        if ov != uv:
+            bad.append(i)
     if bad:
         i = bad[0]
         diffs.append('regs differ at idx %d..%d (%d regs); idx %d '
@@ -1310,13 +1393,18 @@ def main():
     for i in range(args.cases):
         rng = random.Random((args.seed ^ (i * 0x9E3779B1)) & 0xFFFFFFFF)
         n = rng.randrange(args.min_insns, args.max_insns + 1)
-        code, meta = gen_program(rng, n)
+        # ~20% of cases are "quirky": they may contain rotates,
+        # shld/shrd, CL-count or count>1 shifts — producers whose OF
+        # is architecturally undefined or an oracle quirk. Those cases
+        # compare eflags with OF masked (see compare()).
+        quirky = rng.random() < 0.20
+        code, meta, quirky = gen_program(rng, n, quirky)
         gprs = gen_regs(rng)
         seed = seeds[i % len(seeds)]
         name = 'case_%05d.bin' % i
         path = os.path.join(workdir, name)
         write_case(path, gprs, code, args.steps, seed)
-        case_inputs[name] = (gprs, code, seed)
+        case_inputs[name] = (gprs, code, seed, quirky)
         total_insns += meta
         uni_results[name] = run_unicorn(gprs, code, args.steps,
                                         patterns[seed])
@@ -1352,7 +1440,7 @@ def main():
             # of Unicorn's unreliable post-fault state (see
             # compare_fault). This also verifies the whole executed
             # prefix, not just the outcome class.
-            gprs, code, seed = case_inputs[name]
+            gprs, code, seed, _quirky = case_inputs[name]
             uni_at = run_unicorn(gprs, code, ours.get('steps', 0),
                                  patterns[seed])
             if uni_at.get('smc'):
@@ -1360,7 +1448,7 @@ def main():
                 continue
             diffs = compare_fault(ours, uni_at)
         else:
-            diffs = compare(name, ours, uni)
+            diffs = compare(name, ours, uni, case_inputs[name][3])
         if diffs:
             failures += 1
             if failures <= 10:

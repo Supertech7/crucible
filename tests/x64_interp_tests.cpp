@@ -472,6 +472,181 @@ void testFixedBugs() {
         CHECK(emu.run(kCode).ok);
         CHECK(emu.reg(1) == 0xffffffffffffffdfull);
     }
+    // (m) rcl/rcr through carry — imm and CL counts. The lifter
+    //     snapshots the operand AND the incoming CF into scratch
+    //     pseudos: a flagVal(kFlagCF) leaf inside the result/OF exprs
+    //     would otherwise observe the already-committed NEW CF when the
+    //     later stmts evaluate (verified: `rcl al,cl` on 0x80/CF=0 gave
+    //     al=1 instead of 0, and `rcr` count==1 computed OF=0 always).
+    {
+        // mov rax,0x80 ; mov ecx,1 ; stc ; rcl al,cl ; ... check via
+        // a second variant below. rcl al,1 with CF=1: {1:1000_0000}
+        // rol 1 -> al=0x01, CF=1, OF = msb(0x01)^1 = 1.
+        const std::vector<uint8_t> code = {
+            0x48, 0xB8, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xB9, 0x01, 0x00, 0x00, 0x00,
+            0xF9,                           // stc
+            0xD2, 0xD0,                     // rcl al, cl (cl=1)
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        const auto res = emu.run(kCode);
+        CHECK(res.ok);
+        CHECK(res.steps == 5);
+        CHECK(emu.reg(1) == 0x01);         // rax: al = 0x01
+        CHECK(emu.flagCF() == 1);
+        CHECK(emu.flagOF() == 1);
+    }
+    {
+        // rcr al,cl with cl=1, CF=1 on al=0x80: {1:1000_0000} ror 1 ->
+        // al=0xC0, CF=0, OF = msb(0xC0)^0 = 1.
+        const std::vector<uint8_t> code = {
+            0x48, 0xB8, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xB9, 0x01, 0x00, 0x00, 0x00,
+            0xF9,                           // stc
+            0xD2, 0xD8,                     // rcr al, cl
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        const auto res = emu.run(kCode);
+        CHECK(res.ok);
+        CHECK(res.steps == 5);
+        CHECK(emu.reg(1) == 0xC0);
+        CHECK(emu.flagCF() == 0);
+        CHECK(emu.flagOF() == 1);
+    }
+    {
+        // rcl al,cl count==0 (cl=0): operand and ALL flags preserved.
+        const std::vector<uint8_t> code = {
+            0x48, 0xB8, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xB9, 0x00, 0x00, 0x00, 0x00,
+            0xD2, 0xD0,                     // rcl al, cl (cl=0 -> nop)
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        const auto res = emu.run(kCode);
+        CHECK(res.ok);
+        CHECK(res.steps == 4);
+        CHECK(emu.reg(1) == 0x80);
+        CHECK(emu.flagCF() == 0);
+        CHECK(emu.flagOF() == 0);
+    }
+    {
+        // rcl rax,cl count==2 with CF=1 on 0x8000000000000000:
+        // step1 -> rax=1,CF=1 (old msb); step2 -> rax=3,CF=0.
+        // OF is undefined for count>1 (modeled 0).
+        const std::vector<uint8_t> code = {
+            0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+            0xB9, 0x02, 0x00, 0x00, 0x00,
+            0xF9,                           // stc
+            0x48, 0xD3, 0xD0,               // rcl rax, cl
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        const auto res = emu.run(kCode);
+        CHECK(res.ok);
+        CHECK(res.steps == 5);
+        CHECK(emu.reg(1) == 0x3);
+        CHECK(emu.flagCF() == 0);
+    }
+    // (m2) shl/shr/sar r,cl with masked count == 0: dst AND all flags
+    //      preserved. The lifter used to recompute ZF/SF/PF from the
+    //      unchanged dst pattern (verified vs Unicorn `sar eax,cl`
+    //      with cl&31==0 keeps the flags set by a prior cmp).
+    {
+        // mov eax,0x80000000 ; mov ecx,32 (cl&31==0) ; cmp eax,eax
+        // (ZF=1,SF=0,PF=1,CF=0,OF=0) ; sar eax,cl -> count 0 -> all
+        // flags preserved. The old code recomputed ZF=isZero(0x80000000)
+        // =0 and SF=msb=1 — both wrong.
+        const std::vector<uint8_t> code = {
+            0xB8, 0x00, 0x00, 0x00, 0x80,   // mov eax, 0x80000000
+            0xB9, 0x20, 0x00, 0x00, 0x00,   // mov ecx, 32
+            0x39, 0xC0,                     // cmp eax, eax -> ZF=1
+            0xD3, 0xF8,                     // sar eax, cl (count 0)
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        const auto res = emu.run(kCode);
+        CHECK(res.ok);
+        CHECK(res.steps == 5);
+        CHECK(emu.reg(1) == 0x80000000);   // rax
+        CHECK(emu.flagZF() == 1);
+        CHECK(emu.flagSF() == 0);
+        CHECK(emu.flagPF() == 1);
+        CHECK(emu.flagCF() == 0);
+        CHECK(emu.flagOF() == 0);
+    }
+    // (m3) w16 shld/shrd count mask is 5 bits (0..31), not 4: count==16
+    //      yields the source operand on both engines (verified vs
+    //      Unicorn `shld bp,sp,0x10` -> bp=sp). imm16 previously masked
+    //      to 0 (nop) under the wrong 4-bit mask.
+    {
+        // mov ebx,0xAAAA1111 ; mov edx,0xBBBB2222 ;
+        // shld bx,dx,16 -> bx = dx = 0x2222, upper rbx preserved.
+        const std::vector<uint8_t> code = {
+            0xBB, 0x11, 0x11, 0xAA, 0xAA,   // mov ebx, 0xAAAA1111
+            0xBA, 0x22, 0x22, 0xBB, 0xBB,   // mov edx, 0xBBBB2222
+            0x66, 0x0F, 0xA4, 0xD3, 0x10,   // shld bx, dx, 16
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        const auto res = emu.run(kCode);
+        CHECK(res.ok);
+        CHECK(res.steps == 4);
+        CHECK(emu.reg(4) == 0xAAAA2222);  // rbx
+    }
+    {
+        // shrd bx,dx,cl with cl=0x30 (cl&31==16) -> bx = dx.
+        const std::vector<uint8_t> code = {
+            0xBB, 0x11, 0x11, 0xAA, 0xAA,   // mov ebx, 0xAAAA1111
+            0xBA, 0x22, 0x22, 0xBB, 0xBB,   // mov edx, 0xBBBB2222
+            0xB9, 0x30, 0x00, 0x00, 0x00,   // mov ecx, 0x30
+            0x66, 0x0F, 0xAD, 0xD3,         // shrd bx, dx, cl
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        const auto res = emu.run(kCode);
+        CHECK(res.ok);
+        CHECK(res.steps == 5);
+        CHECK(emu.reg(4) == 0xAAAA2222);  // rbx
+    }
+    // (m4) sar r/m8, imm with masked count > width (8): the result
+    //      saturates to the sign bit, not 0 — the lifter treated any
+    //      const count > w as a zero result (verified vs Unicorn
+    //      `sar cl,0x18` on cl=0x87 -> 0xff, CF=msb=1).
+    {
+        // mov ecx,0x387 ; sar cl,0x18 (count 24 > 8) -> cl = 0xff,
+        // CF = msb(cl)=1, SF=1, ZF=0, OF=0.
+        const std::vector<uint8_t> code = {
+            0xB9, 0x87, 0x03, 0x00, 0x00,   // mov ecx, 0x387
+            0xC0, 0xF9, 0x18,               // sar cl, 0x18
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        const auto res = emu.run(kCode);
+        CHECK(res.ok);
+        CHECK(res.steps == 3);
+        CHECK((emu.reg(2) & 0xFF) == 0xFF);   // cl saturated to sign
+        CHECK(emu.flagCF() == 1);             // sign bit keeps shifting out
+        CHECK(emu.flagSF() == 1);
+        CHECK(emu.flagZF() == 0);
+        CHECK(emu.flagOF() == 0);
+    }
+    {
+        // Positive operand: sar al,0x18 -> al = 0x00, CF = msb(al)=0.
+        const std::vector<uint8_t> code = {
+            0xB8, 0x07, 0x00, 0x00, 0x00,   // mov eax, 7
+            0xC0, 0xF8, 0x18,               // sar al, 0x18
+            0xC3,
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        const auto res = emu.run(kCode);
+        CHECK(res.ok);
+        CHECK(res.steps == 3);
+        CHECK((emu.reg(1) & 0xFF) == 0x00);
+        CHECK(emu.flagCF() == 0);
+        CHECK(emu.flagSF() == 0);
+    }
     // (l) ret imm16 (C2 08 00): pops BEFORE adding imm16 — the pushed
     //     haltPc must be fetched, not [rsp+0x20] garbage.
     {

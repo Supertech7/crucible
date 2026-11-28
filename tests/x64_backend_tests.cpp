@@ -1688,10 +1688,11 @@ int main() {
         // syscall -> unsupported (no syscall-number model yet).
         DecodedInsn sc = dec(be, {0x0F, 0x05}, 0xD003);
         CHECK(hasUnsupportedMarker(be.liftDecoded(sc)));
-        // rcl rax, cl (48 D3 D0) -> opaque (CL-count rotate-through-carry
-        // is not modeled).
+        // rcl rax, cl (48 D3 D0) -> CL-count rotate-through-carry IS
+        // modeled now (single (w+1)-bit rotate over a CF:v snapshot);
+        // it must not produce the unsupported marker.
         DecodedInsn rc = dec(be, {0x48, 0xD3, 0xD0}, 0xD004);
-        CHECK(hasUnsupportedMarker(be.liftDecoded(rc)));
+        CHECK(!hasUnsupportedMarker(be.liftDecoded(rc)));
         // Truncated / invalid encodings.
         const uint8_t trunc1[1] = {0xFF};   // grp needs a ModRM byte
         const uint8_t trunc2[1] = {0x0F};   // two-byte opcode needs more

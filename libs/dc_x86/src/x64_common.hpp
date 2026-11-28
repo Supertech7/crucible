@@ -151,6 +151,12 @@ constexpr uint32_t kFlagDF = 0x605;
 // of flags (0x600-0x605) and of
 // every documented pseudo range.
 constexpr uint32_t kScratchReg = 0x60f;
+// Second scratch pseudo (0x610, still clear of flags/x87) for expansions
+// needing two simultaneous temporaries — e.g. rcl/rcr snapshotting both
+// the operand AND the incoming CF before the flag assigns run (a
+// flagVal(kFlagCF) leaf inside a LATER stmt would otherwise observe the
+// already-committed new CF).
+constexpr uint32_t kScratchReg2 = 0x610;
 
 // x87 FPU model (lifter round 4). The x87 register stack is an 8-deep
 // rotating file: kX87Top holds the physical slot index (0..7) of logical

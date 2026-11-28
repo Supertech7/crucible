@@ -1082,14 +1082,25 @@ struct Lifter {
         uint64_t cntVal;
         ExprPtr cntExpr;
         countInfo(cntIsConst, cntVal, cntExpr, cntMask);
-        // Masked count of 0 leaves dst and ALL flags unchanged.
-        if (cntIsConst && cntVal == 0) return true;
+        // Masked count of 0 leaves dst and ALL flags unchanged. A
+        // register dst needs no code at all, but a MEMORY r/m operand
+        // is still read (and written back unchanged) — the oracle
+        // faults on `shl dword [bad],0`, so the access must be
+        // modeled or the lifter runs past a fault Unicorn raises.
+        if (cntIsConst && cntVal == 0) {
+            if (d.type != ZYDIS_OPERAND_TYPE_MEMORY) return true;
+            return writeDst(d, std::move(pA), w);
+        }
 
         const bool isShl = (m == ZYDIS_MNEMONIC_SHL);
         const bool isSar = (m == ZYDIS_MNEMONIC_SAR);
-        // Const count wider than the operand (8/16-bit only): result 0.
+        // Const count wider than the operand (8/16-bit only): SHL/SHR
+        // produce 0, but SAR saturates to the sign bit — it keeps
+        // shifting in copies of msb, so the result is all-ones for a
+        // negative operand (verified vs Unicorn: `sar cl,0x18` on
+        // cl=0x87 -> 0xff; modeling it as 0 diverged).
         const bool zeroResult =
-            cntIsConst && cntVal > static_cast<uint64_t>(w);
+            !isSar && cntIsConst && cntVal > static_cast<uint64_t>(w);
 
         ExprPtr resZ;
         if (zeroResult) {
@@ -1104,9 +1115,21 @@ struct Lifter {
             resZ = maskTo(Expr::makeBin(sop, pA, cntExpr), w);
         }
 
-        // ZF/SF/PF from the result (idempotent when a CL count masks to
-        // 0 at runtime — resZ then equals the unchanged dst pattern).
-        emitLogicFlags(resZ, w);
+        // ZF/SF/PF from the result. For a CL count the masked count can
+        // be 0 at runtime — then ALL flags must be preserved, not
+        // recomputed from the (unchanged) dst pattern (verified vs
+        // Unicorn: `sar eax,cl` with cl&31==0 keeps prior ZF/SF/PF).
+        if (cntIsConst) {
+            emitLogicFlags(resZ, w);
+        } else {
+            assignFlag(kFlagZF, keepFlagIfZero(cntExpr, kFlagZF,
+                                               isZero(resZ)));
+            assignFlag(kFlagSF, keepFlagIfZero(
+                                   cntExpr, kFlagSF,
+                                   Expr::makeExtract(resZ, w - 1, 1)));
+            assignFlag(kFlagPF, keepFlagIfZero(cntExpr, kFlagPF,
+                                               parityFlag(resZ)));
+        }
 
         if (cntIsConst) {
             if (zeroResult) {
@@ -1114,9 +1137,19 @@ struct Lifter {
                 assignFlag(kFlagOF, imm(0));
             } else {
                 // CF = last bit shifted out (exact for 1 <= cnt <= w).
-                ExprPtr cf = isShl
-                    ? Expr::makeExtract(pA, w - static_cast<int>(cntVal), 1)
-                    : Expr::makeExtract(pA, static_cast<int>(cntVal) - 1, 1);
+                // For SAR with cnt > w the sign bit keeps shifting out,
+                // so CF = msb(pA) — same rule as the CL-count path
+                // below (verified vs Unicorn).
+                ExprPtr cf;
+                if (isSar && cntVal > static_cast<uint64_t>(w)) {
+                    cf = Expr::makeExtract(pA, w - 1, 1);
+                } else {
+                    cf = isShl
+                        ? Expr::makeExtract(
+                              pA, w - static_cast<int>(cntVal), 1)
+                        : Expr::makeExtract(
+                              pA, static_cast<int>(cntVal) - 1, 1);
+                }
                 assignFlag(kFlagCF, cf);
                 if (cntVal == 1) {
                     // OF only defined for count == 1: shl ->
@@ -1142,17 +1175,73 @@ struct Lifter {
                 }
             }
         } else {
-            // CL count: the shifted-out bit position is not a constant,
-            // so CF/OF cannot be expressed. Preserve them when the
-            // masked count is 0, else model as 0 (documented).
-            ExprPtr keep = isZero(cntExpr);
-            assignFlag(kFlagCF,
-                       Expr::makeSelect(std::move(keep), flagVal(kFlagCF),
-                                        imm(0)));
-            keep = isZero(cntExpr);
-            assignFlag(kFlagOF,
-                       Expr::makeSelect(std::move(keep), flagVal(kFlagOF),
-                                        imm(0)));
+            // CL count: cntExpr is the masked count (cl & cntMask), a
+            // runtime value in [0, cntMask]. CF/OF are expressible with
+            // select guards mirroring the const path:
+            //   count == 0      -> flags unchanged
+            //   shl, 1<=c<=w    -> CF = pA bit (w-c); c > w -> CF = 0
+            //   shr, 1<=c<=w    -> CF = pA bit (c-1);  c > w -> CF = 0
+            //   sar, c < w      -> CF = pA bit (c-1);  c >= w -> CF = msb
+            //   OF count == 1   -> shl: msb(res) ^ CF; shr: msb(res) ^
+            //     msb(pA) (the Unicorn "sign changed" quirk mirrored
+            //     from the const path); sar: 0. count > 1 -> 0.
+            // The interp's Select evaluates only the taken branch, so
+            // the out-of-range shift amounts built for the c > w cases
+            // are never observed.
+            const ExprPtr c0 = isZero(cntExpr);
+            ExprPtr cfE;
+            if (isSar) {
+                // c < w -> CF = pA bit (c-1) (same index as SHR); c >= w
+                // -> the sign bit keeps shifting out, so CF = msb(pA).
+                cfE = Expr::makeSelect(
+                    c0, flagVal(kFlagCF),
+                    Expr::makeSelect(
+                        Expr::makeBin(BinOp::GeU, cntExpr, imm(w)),
+                        Expr::makeExtract(pA, w - 1, 1),
+                        Expr::makeExtract(
+                            Expr::makeBin(
+                                BinOp::Shr, pA,
+                                Expr::makeBin(BinOp::Sub, cntExpr, imm(1))),
+                            0, 1)));
+            } else {
+                // 1 <= c <= w -> pA bit (w-c) for shl, pA bit (c-1) for
+                // shr; c > w -> 0. For shl the index is w-c (c==w gives
+                // bit 0, the last bit out); for shr it is c-1.
+                const ExprPtr idx = isShl
+                    ? Expr::makeBin(BinOp::Sub, imm(w), cntExpr)
+                    : Expr::makeBin(BinOp::Sub, cntExpr, imm(1));
+                cfE = Expr::makeSelect(
+                    c0, flagVal(kFlagCF),
+                    Expr::makeSelect(
+                        Expr::makeBin(BinOp::GtU, cntExpr, imm(w)),
+                        imm(0),
+                        Expr::makeExtract(
+                            Expr::makeBin(BinOp::Shr, pA, idx), 0, 1)));
+            }
+            assignFlag(kFlagCF, std::move(cfE));
+
+            ExprPtr ofE;
+            if (isSar) {
+                // OF is 0 for every nonzero count (count==1 defined as
+                // 0; larger counts architecturally undefined -> 0).
+                ofE = Expr::makeSelect(isZero(cntExpr), flagVal(kFlagOF),
+                                       imm(0));
+            } else {
+                ExprPtr ofOne;
+                if (isShl) {
+                    ofOne = logXor(Expr::makeExtract(resZ, w - 1, 1),
+                                   flagVal(kFlagCF));
+                } else {
+                    ofOne = logXor(Expr::makeExtract(resZ, w - 1, 1),
+                                   Expr::makeExtract(pA, w - 1, 1));
+                }
+                ofE = Expr::makeSelect(
+                    isZero(cntExpr), flagVal(kFlagOF),
+                    Expr::makeSelect(
+                        Expr::makeBin(BinOp::Eq, cntExpr, imm(1)),
+                        std::move(ofOne), imm(0)));
+            }
+            assignFlag(kFlagOF, std::move(ofE));
         }
 
         return writeDst(d, std::move(resZ), w);
@@ -1932,54 +2021,118 @@ struct Lifter {
         uint64_t cntVal;
         ExprPtr cntExpr;
         countInfo(cntIsConst, cntVal, cntExpr, cntMask);
-        // CL-count rotates-through-carry stay opaque (data-dependent
-        // iteration count cannot be expressed as a bounded expression).
-        if (!cntIsConst) return false;
-        if (cntVal == 0) return true;
+        if (cntVal == 0 && cntIsConst) return true;
         const bool isRcl = (m == ZYDIS_MNEMONIC_RCL);
-        // Bounded unroll: each step snapshots CF into the scratch pseudo
-        // BEFORE the CF assign, then rewrites the destination. The
-        // rotated value is threaded through `lastV` — a fresh
-        // readOpPattern on a register dst would see the PRE-insn value
-        // (gprShadow_), so iteration i>0 must reuse the previous
-        // result, not re-read the operand.
-        ExprPtr lastV;
+        if (!cntIsConst) {
+            // CL-count rcl/rcr: the {CF:v} pair is a (w+1)-bit state and
+            // each step is a rotate-by-1 of that state, so a masked
+            // count c is a single rotate by c mod (w+1). Build it
+            // directly instead of unrolling (the count is data-
+            // dependent). The operand is snapshotted into the scratch
+            // pseudo first so a memory dst is loaded exactly once
+            // (pre-insn image) rather than per unrolled step.
+            const int W = w + 1;
+            ExprPtr pA = readOpPattern(d, w);
+            if (!pA) return false;
+            assign(kScratchReg, std::move(pA));
+            // Snapshot the incoming CF as well: `S` is re-evaluated by
+            // the OF and writeDst stmts, which run AFTER the CF assign
+            // below — a flagVal(kFlagCF) leaf would observe the new CF
+            // there instead of the pre-insn one.
+            assign(kScratchReg2, flagVal(kFlagCF));
+            // S = CF:w bits -> (CF << w) | v, a W-bit value.
+            ExprPtr cfW = zextTo(regE(kScratchReg2), W);
+            ExprPtr vW = zextTo(regE(kScratchReg), W);
+            ExprPtr S = maskTo(
+                Expr::makeBin(
+                    BinOp::Or,
+                    Expr::makeBin(BinOp::Shl, std::move(cfW), imm(w)),
+                    std::move(vW)),
+                W);
+            // cR = masked count mod (w+1); W - cR is the opposite
+            // rotate amount (cR == 0 collapses to S either way).
+            ExprPtr cR = Expr::makeBin(BinOp::RemU, cntExpr, imm(W));
+            ExprPtr cL = Expr::makeBin(BinOp::Sub, imm(W), cR);
+            ExprPtr rot = maskTo(
+                isRcl
+                    ? Expr::makeBin(
+                          BinOp::Or, Expr::makeBin(BinOp::Shl, S, cR),
+                          Expr::makeBin(BinOp::Shr, S, cL))
+                    : Expr::makeBin(
+                          BinOp::Or, Expr::makeBin(BinOp::Shr, S, cR),
+                          Expr::makeBin(BinOp::Shl, S, cL)),
+                W);
+            // NB: maskTo is identity for w >= 64, but `rot` is W = w+1
+            // bits — extract explicitly so the 64-bit case still drops
+            // the carry bit.
+            ExprPtr resZ = Expr::makeExtract(rot, 0, w);
+            ExprPtr cfE = Expr::makeExtract(rot, w, 1);
+            const ExprPtr c0 = isZero(cntExpr);
+            assignFlag(kFlagCF,
+                       Expr::makeSelect(c0, flagVal(kFlagCF), cfE));
+            // OF only defined for count == 1: msb(result) XOR CF.
+            ExprPtr ofOne = logXor(Expr::makeExtract(resZ, w - 1, 1), cfE);
+            assignFlag(kFlagOF,
+                       Expr::makeSelect(
+                           c0, flagVal(kFlagOF),
+                           Expr::makeSelect(
+                               Expr::makeBin(BinOp::Eq, cntExpr, imm(1)),
+                               std::move(ofOne), imm(0))));
+            return writeDst(d, std::move(resZ), w);
+        }
+        // Snapshot the operand ONCE into the scratch pseudo: for a memory
+        // dst the per-iteration writeDst stores would otherwise be
+        // re-read by the Load nodes embedded in `lastV` (the rotated
+        // value must come from the pre-insn memory image). For a
+        // register dst this also pins the pre-insn value explicitly
+        // instead of relying on gprShadow_.
+        ExprPtr pA = readOpPattern(d, w);
+        if (!pA) return false;
+        assign(kScratchReg, std::move(pA));
+        assign(kScratchReg2, flagVal(kFlagCF));
+        // Bounded unroll threading both the value AND the carry through
+        // pure expression chains: `lastV`/`lastCf` are Expr trees, not
+        // pseudo-register reads. (The previous version funneled the
+        // carry through kScratchReg, which is re-assigned every
+        // iteration — iteration i+1 then re-evaluated iteration i's
+        // `nv` with the NEW carry, corrupting every count > 1.) The
+        // operand and the incoming CF are both snapshotted into scratch
+        // pseudos first: `lastV`/`lastCf` leaves are re-evaluated by the
+        // CF and OF assigns, which run after earlier flag writes — a
+        // flagVal(kFlagCF) leaf would observe the NEW CF there (this
+        // made rcr r/m,1 compute OF = 0 unconditionally).
+        ExprPtr lastV = regE(kScratchReg);
+        ExprPtr lastCf = regE(kScratchReg2);
         for (uint64_t i = 0; i < cntVal; ++i) {
-            assign(kScratchReg, flagVal(kFlagCF));
-            ExprPtr v;
-            if (i == 0) {
-                v = readOpPattern(d, w);
-                if (!v) return false;
-            } else {
-                v = lastV;
-            }
-            const ExprPtr cfIn = regE(kScratchReg);
             ExprPtr nv;
             ExprPtr ncf;
             if (isRcl) {
                 nv = maskTo(
                     Expr::makeBin(BinOp::Add,
-                                  Expr::makeBin(BinOp::Shl, v, imm(1)),
-                                  cfIn),
+                                  Expr::makeBin(BinOp::Shl, lastV, imm(1)),
+                                  lastCf),
                     w);
-                ncf = Expr::makeExtract(v, w - 1, 1);
+                ncf = Expr::makeExtract(lastV, w - 1, 1);
             } else {
                 nv = maskTo(
                     Expr::makeBin(
-                        BinOp::Or, Expr::makeBin(BinOp::Shr, v, imm(1)),
-                        Expr::makeBin(BinOp::Shl, cfIn, imm(w - 1))),
+                        BinOp::Or, Expr::makeBin(BinOp::Shr, lastV, imm(1)),
+                        Expr::makeBin(BinOp::Shl, lastCf, imm(w - 1))),
                     w);
-                ncf = Expr::makeExtract(v, 0, 1);
+                ncf = Expr::makeExtract(lastV, 0, 1);
             }
-            assignFlag(kFlagCF, ncf);
             lastV = nv;
-            if (!writeDst(d, std::move(nv), w)) return false;
+            lastCf = ncf;
+            if (!writeDst(d, lastV, w)) return false;
         }
+        // Commit the final carry (the per-step values were only needed
+        // inside the expression chain above).
+        assignFlag(kFlagCF, lastCf);
         // ZF/SF/PF/AF are NOT affected by rotates — no assigns, so the
         // lazy flag model preserves their previous values.
-        if (cntVal == 1 && lastV) {
+        if (cntVal == 1) {
             // OF = msb(result) XOR CF (CF here is the post-rotate value
-            // committed by the loop's last assignFlag).
+            // committed just above).
             assignFlag(kFlagOF,
                        logXor(Expr::makeExtract(lastV, w - 1, 1),
                               flagVal(kFlagCF)));
@@ -1999,11 +2152,12 @@ struct Lifter {
         ExprPtr pS = readOpPattern(s, w);
         if (!pD || !pS) return false;
         const bool isShld = (m == ZYDIS_MNEMONIC_SHLD);
-        // Count masking: 4 bits for 16-bit operands, 5 for 32-bit,
-        // 6 for 64-bit (verified vs Unicorn: `shld ax,cx,0x3f` counts
-        // 63 & 15 = 15, not 31).
-        const uint32_t cntMask =
-            (w == 64) ? 63u : (w == 16) ? 15u : 31u;
+        // Count masking: 5 bits for 16/32-bit operands, 6 for 64-bit
+        // (Intel SDM; verified vs Unicorn: w16 `shld bp,sp,0x20` counts
+        // 32 & 31 = 0 -> nop, `...,0x21` counts 1 — a 4-bit mask would
+        // give 0/1 too but `...,0x10` must reach the count==w source
+        // path, which only a 5-bit mask does).
+        const uint32_t cntMask = (w == 64) ? 63u : 31u;
         bool cntIsConst;
         uint64_t cntVal;
         ExprPtr cntExpr;
