@@ -18,6 +18,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -5090,6 +5091,245 @@ void testBinaryImagePe() {
         CHECK(fn2);
         // pdata is inventory metadata only — not exports.
         CHECK(img.exports.empty());
+        std::remove(path);
+    }
+
+    // ---- PE32+ fixture: .xdata unwind info + load-config dir ----
+    // Same skeleton as the .pdata fixture (one RX .text @RVA 0x1000,
+    // raw 0x200 @0x200, imageBase 0x140000000). Data directory 3
+    // entries carry UnwindInfoAddress -> .xdata UNWIND_INFO records:
+    // fn1 -> UHANDLER flags, fn2 -> CHAININFO flags whose chained
+    // RUNTIME_FUNCTION covers a secondary range @0x1010. Data
+    // directory 10 points at an IMAGE_LOAD_CONFIG_DIRECTORY64 whose
+    // SafeSEH table, Guard CF function table and CFG check/dispatch
+    // pointers yield extra fn_<hex> candidates (deduped against
+    // pdata — the Guard CF entry 0x1000 must not duplicate).
+    {
+        std::vector<uint8_t> b(0x400, 0);
+        const auto put16 = [&](size_t o, uint16_t v) {
+            b[o] = static_cast<uint8_t>(v);
+            b[o + 1] = static_cast<uint8_t>(v >> 8);
+        };
+        const auto put32 = [&](size_t o, uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+        const auto put64 = [&](size_t o, uint64_t v) {
+            for (int i = 0; i < 8; ++i)
+                b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+        };
+        const auto rva2off = [](uint32_t rva) {
+            return 0x200 + (rva - 0x1000);
+        };
+
+        b[0] = 'M'; b[1] = 'Z';
+        put32(0x3c, 0x80);
+        b[0x80] = 'P'; b[0x81] = 'E'; b[0x82] = 0; b[0x83] = 0;
+        put16(0x84, 0x8664);
+        put16(0x86, 1);
+        put16(0x94, 0xF0);
+        put16(0x96, 0x0002);
+        const size_t oh = 0x98;
+        put16(oh + 0, 0x20b);
+        put32(oh + 16, 0x1000);
+        put64(oh + 24, 0x140000000ull);
+        put32(oh + 32, 0x1000);
+        put32(oh + 36, 0x200);
+        put32(oh + 56, 0x2000);
+        put32(oh + 60, 0x200);
+        put32(oh + 108, 16);
+        const size_t dd = oh + 112;
+        put32(dd + 3 * 8, 0x1020);          // [3] exception
+        put32(dd + 3 * 8 + 4, 36);         // 3 RUNTIME_FUNCTION entries
+        put32(dd + 10 * 8, 0x1080);        // [10] load-config
+        put32(dd + 10 * 8 + 4, 0xA0);
+
+        const size_t st = 0x188;
+        std::memcpy(&b[st], ".text", 6);
+        put32(st + 8, 0x200);
+        put32(st + 12, 0x1000);
+        put32(st + 16, 0x200);
+        put32(st + 20, 0x200);
+        put32(st + 36, 0x60000020);
+
+        // Code: mov eax,imm; ret; nop; nop at each function start.
+        const auto emitCode = [&](uint32_t rva, uint32_t imm) {
+            const size_t o = rva2off(rva);
+            b[o] = 0xB8;
+            put32(o + 1, imm);
+            b[o + 5] = 0xC3;
+            b[o + 6] = 0x90;
+            b[o + 7] = 0x90;
+        };
+        emitCode(0x1000, 1);   // fn1
+        emitCode(0x1008, 0);   // fn2
+        emitCode(0x1010, 3);   // CHAININFO secondary range
+        emitCode(0x1160, 4);   // SafeSEH handler candidate
+        emitCode(0x1170, 5);   // GuardCFCheckFunctionPointer
+        emitCode(0x1180, 6);   // GuardCFDispatchFunctionPointer
+        emitCode(0x11B0, 7);   // GuardCFFunctionTable entry
+
+        // pdata @RVA 0x1020: two entries with unwind RVAs + zero pad.
+        const auto pdata = [&](size_t o, uint32_t begin, uint32_t end,
+                               uint32_t unwind) {
+            put32(o, begin);
+            put32(o + 4, end);
+            put32(o + 8, unwind);
+        };
+        pdata(rva2off(0x1020), 0x1000, 0x1008, 0x1060);
+        pdata(rva2off(0x102C), 0x1008, 0x1010, 0x1068);
+        pdata(rva2off(0x1038), 0, 0, 0);
+
+        // .xdata @RVA 0x1060: UNWIND_INFO records.
+        // unwind1 @0x1060: VersionFlags 0x11 (v1|UHANDLER), prolog 0,
+        // codes 0, handler RVA 0x1000.
+        {
+            const size_t o = rva2off(0x1060);
+            b[o] = 0x11; b[o + 1] = 0; b[o + 2] = 0; b[o + 3] = 0;
+            put32(o + 4, 0x1000);
+        }
+        // unwind2 @0x1068: VersionFlags 0x21 (v1|CHAININFO), codes 0
+        // -> chained RUNTIME_FUNCTION @+4 {0x1010,0x1018,0x1078}.
+        {
+            const size_t o = rva2off(0x1068);
+            b[o] = 0x21; b[o + 1] = 0; b[o + 2] = 0; b[o + 3] = 0;
+            put32(o + 4, 0x1010);
+            put32(o + 8, 0x1018);
+            put32(o + 12, 0x1078);
+        }
+        // unwind3 @0x1078: v1, no flags.
+        {
+            const size_t o = rva2off(0x1078);
+            b[o] = 0x01; b[o + 1] = 0; b[o + 2] = 0; b[o + 3] = 0;
+        }
+
+        // load-config @RVA 0x1080 (IMAGE_LOAD_CONFIG_DIRECTORY64,
+        // Size=0xA0 covers GuardFlags@144).
+        {
+            const size_t lc = rva2off(0x1080);
+            put32(lc + 0, 0xA0);
+            put64(lc + 96, 0x140001120ull);   // SEHandlerTable (VA)
+            put64(lc + 104, 1);               // SEHandlerCount
+            put64(lc + 112, 0x140001170ull);  // GuardCFCheckFunctionPtr
+            put64(lc + 120, 0x140001180ull);  // GuardCFDispatchFnPtr
+            put64(lc + 128, 0x1400011A0ull);  // GuardCFFunctionTable
+            put64(lc + 136, 2);               // GuardCFFunctionCount
+            put64(lc + 144, 0x100);           // GuardFlags
+        }
+        // SafeSEH table @0x1120: one u32 RVA.
+        put32(rva2off(0x1120), 0x1160);
+        // Guard CF table @0x11A0: u32 RVAs {0x1000 dup, 0x11B0 new}.
+        put32(rva2off(0x11A0), 0x1000);
+        put32(rva2off(0x11A4), 0x11B0);
+
+        const char* path = "dc_test_pe_xdata.exe";
+        writeBin(path, b);
+        auto res = dc::BinaryImage::loadPe(path);
+        CHECK(res.has_value());
+        if (!res) {
+            std::cerr << "testBinaryImagePe xdata/loadcfg load failed: "
+                      << res.error << "\n";
+            std::remove(path);
+            return;
+        }
+        const dc::BinaryImage& img = *res;
+
+        // fn_<hex> inventory: pdata (2) + CHAININFO range (1) +
+        // load-config candidates (4) = 7 unique function symbols.
+        const std::set<std::string> want = {
+            "fn_140001000", "fn_140001008", "fn_140001010",
+            "fn_140001160", "fn_140001170", "fn_140001180",
+            "fn_1400011b0",
+        };
+        std::map<std::string, const dc::ImageSymbol*> byName;
+        for (const auto& s : img.symbols) {
+            if (s.kind == dc::SymbolKind::Function)
+                byName[s.name] = &s;
+        }
+        for (const auto& n : want) {
+            CHECK(byName.count(n) == 1);
+        }
+        // Sizes: pdata/chained entries carry End-Begin; load-config
+        // candidates have unknown extents (size 0).
+        CHECK(byName["fn_140001000"]->size == 8);
+        CHECK(byName["fn_140001008"]->size == 8);
+        CHECK(byName["fn_140001010"]->size == 8);   // chained range
+        CHECK(byName["fn_140001160"]->size == 0);
+        CHECK(byName["fn_1400011b0"]->size == 0);
+        // The Guard CF table's 0x1000 entry must not duplicate the
+        // pdata symbol.
+        int fn1Count = 0;
+        for (const auto& s : img.symbols) {
+            if (s.name == "fn_140001000") ++fn1Count;
+        }
+        CHECK(fn1Count == 1);
+
+        // unwindFlags: decoded UNWIND_INFO VersionFlags bits per
+        // function VA — UHANDLER(2), CHAININFO(4), none(0).
+        CHECK(img.unwindFlags.size() == 3);
+        CHECK(img.unwindFlags.at(0x140001000ull) == 2);
+        CHECK(img.unwindFlags.at(0x140001008ull) == 4);
+        CHECK(img.unwindFlags.at(0x140001010ull) == 0);
+
+        // Best-effort degradation: an undersized load-config Size
+        // skips the field walk without failing the load, and a wild
+        // dir-10 RVA is skipped the same way.
+        {
+            auto bad = b;
+            const auto bp32 = [&](size_t o, uint32_t v) {
+                for (int i = 0; i < 4; ++i)
+                    bad[o + i] = static_cast<uint8_t>(v >> (8 * i));
+            };
+            // Size=0x20 covers none of the fields we read.
+            bp32(rva2off(0x1080) + 0, 0x20);
+            writeBin("dc_test_pe_bad.exe", bad);
+            auto r = dc::BinaryImage::loadPe("dc_test_pe_bad.exe");
+            CHECK(r.has_value());
+            if (r) {
+                // Only pdata + chained-range symbols survive.
+                int nfn = 0;
+                for (const auto& s : r->symbols) {
+                    if (s.kind == dc::SymbolKind::Function) ++nfn;
+                }
+                CHECK(nfn == 3);
+            }
+            // Wild dir-10 RVA: the whole directory is skipped, leaving
+            // only the pdata + chained-range symbols.
+            bad = b;
+            const size_t bdd = 0x98 + 112 + 10 * 8;
+            bp32(bdd, 0xfffff000u);
+            writeBin("dc_test_pe_bad.exe", bad);
+            r = dc::BinaryImage::loadPe("dc_test_pe_bad.exe");
+            CHECK(r.has_value());
+            if (r) {
+                int nfn = 0;
+                for (const auto& s : r->symbols) {
+                    if (s.kind == dc::SymbolKind::Function) ++nfn;
+                }
+                CHECK(nfn == 3);
+            }
+            // Wild GuardCFFunctionTable VA: that table walk stops but
+            // the SafeSEH table and CFG pointers still contribute.
+            bad = b;
+            {
+                const size_t tva = rva2off(0x1080) + 128;
+                const uint64_t wild = 0x7fff00000000ull;
+                for (int i = 0; i < 8; ++i)
+                    bad[tva + i] =
+                        static_cast<uint8_t>(wild >> (8 * i));
+            }
+            writeBin("dc_test_pe_bad.exe", bad);
+            r = dc::BinaryImage::loadPe("dc_test_pe_bad.exe");
+            CHECK(r.has_value());
+            if (r) {
+                int nfn = 0;
+                for (const auto& s : r->symbols) {
+                    if (s.kind == dc::SymbolKind::Function) ++nfn;
+                }
+                CHECK(nfn == 6);   // 3 pdata-side + SEH + 2 CFG ptrs
+            }
+            std::remove("dc_test_pe_bad.exe");
+        }
         std::remove(path);
     }
 }

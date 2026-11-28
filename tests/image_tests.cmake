@@ -8,6 +8,7 @@ set(DC_RV64_ELF "${CMAKE_CURRENT_BINARY_DIR}/rv64.elf64")
 set(DC_A64_ELF "${CMAKE_CURRENT_BINARY_DIR}/aarch64.elf64")
 set(DC_X64_ELF "${CMAKE_CURRENT_BINARY_DIR}/x86_64.elf64")
 set(DC_PE_EXE "${CMAKE_CURRENT_BINARY_DIR}/pe_pdata.exe")
+set(DC_PE_CFG "${CMAKE_CURRENT_BINARY_DIR}/pe_loadcfg.exe")
 set(DC_MACHO_EXE "${CMAKE_CURRENT_BINARY_DIR}/macho_funcstarts.macho")
 
 add_test(NAME make_rv64_elf
@@ -38,6 +39,13 @@ add_test(NAME make_pe_pdata
 set_tests_properties(make_pe_pdata PROPERTIES
     FIXTURES_SETUP pe_pdata)
 
+add_test(NAME make_pe_loadcfg
+    COMMAND ${Python3_EXECUTABLE}
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/make_pe_loadcfg.py"
+            "${DC_PE_CFG}")
+set_tests_properties(make_pe_loadcfg PROPERTIES
+    FIXTURES_SETUP pe_loadcfg)
+
 add_test(NAME make_macho_funcstarts
     COMMAND ${Python3_EXECUTABLE}
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/make_macho_funcstarts.py"
@@ -55,7 +63,7 @@ add_test(NAME image_checks
             --elf "${DC_FIXTURE}"
             --raw "${DC_RAW}"
             --peexe "${DC_PE_EXE}"
+            --pecfg "${DC_PE_CFG}"
             --machoexe "${DC_MACHO_EXE}")
 set_tests_properties(image_checks PROPERTIES
-    FIXTURES_REQUIRED sample_elf raw_bin rv64_elf aarch64_elf x64_elf
-                           pe_pdata macho_funcstarts)
+    FIXTURES_REQUIRED "sample_elf;raw_bin;rv64_elf;aarch64_elf;x64_elf;pe_pdata;pe_loadcfg;macho_funcstarts")

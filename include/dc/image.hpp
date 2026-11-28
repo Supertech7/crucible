@@ -203,6 +203,13 @@ public:
     std::vector<Addr> entryPoints;
     std::vector<RelocEntry> relocations;
 
+    // PE .xdata unwind metadata (dir-3 UnwindInfoAddress -> UNWIND_INFO):
+    // decoded flag bits per function begin VA — bit0 EHANDLER (C++
+    // exception personality), bit1 UHANDLER (SEH personality), bit2
+    // CHAININFO (chained unwind info covering a secondary code range).
+    // Populated by loadPe only; empty for other formats.
+    std::unordered_map<Addr, uint32_t> unwindFlags;
+
     // PE CodeView (IMAGE_DEBUG_TYPE_CODEVIEW/RSDS, data directory 6)
     // reference populated by loadPe: the PDB path recorded at link
     // time (may be a build-machine absolute path that does not exist
@@ -389,15 +396,18 @@ public:
     // AddressOfEntryPoint -> entryPoints, CodeView RSDS (dir 6) ->
     // pdbPath/pdbGuid/pdbAge, exception directory (dir 3, .pdata) ->
     // "fn_<hex>" Function symbols with exact extents (stripped-binary
-    // function inventory), TLS directory (dir 9) -> ".tls_callback.N"
+    // function inventory; .xdata UNWIND_INFO flags -> unwindFlags and
+    // CHAININFO secondary ranges -> extra fn_<hex> symbols), TLS
+    // directory (dir 9) -> ".tls_callback.N"
     // symbols, bound-import directory (dir 11) -> per-DLL External
     // imports, forwarded exports -> External export + "DLL.Func"
-    // import. arch() maps the COFF machine
+    // import, load-config directory (dir 10) -> Guard CF / SafeSEH
+    // function tables and CFG check/dispatch pointers as extra
+    // "fn_<hex>" Function candidates (best-effort). arch() maps the COFF machine
     // (i386->X86, x64->X64, ARM->ARM, ARM64->AARCH64; unknown machines
     // keep the RV32 default — ArchId has no "unknown"). PE images are
     // metadata for the db/disasm layers; the x86/x64 backend is Phase 2.
-    // Deferred: load-config/SEH handler tables, .xdata unwind decode,
-    // Rich header, ARM64EC, reloc application.
+    // Deferred: Rich header, ARM64EC, reloc application.
     static Result<BinaryImage> loadPe(const std::string& path);
 
     // ---- Mach-O loader (Phase 1, Workstream 1) ----

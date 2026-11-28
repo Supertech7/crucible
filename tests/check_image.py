@@ -44,6 +44,9 @@ def main() -> int:
                         help="raw.bin fixture (--image + --raw check)")
     parser.add_argument("--peexe", required=True,
                         help="PE32+ .pdata fixture from make_pe_pdata.py")
+    parser.add_argument("--pecfg", required=True,
+                        help="PE32+ .xdata+load-config fixture from "
+                             "make_pe_loadcfg.py")
     parser.add_argument("--machoexe", required=True,
                         help="Mach-O LC_FUNCTION_STARTS fixture from "
                              "make_macho_funcstarts.py")
@@ -232,6 +235,38 @@ def main() -> int:
           f"--image --emulate on PE failed: rc={d.returncode} "
           f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
 
+    # 11g. PE32+ .xdata + load-config directory: pdata entries carry
+    #      UnwindInfoAddress -> UNWIND_INFO records (flags ->
+    #      BinaryImage::unwindFlags; a CHAININFO record's secondary
+    #      range -> another fn_<hex> symbol), and dir 10's Guard CF /
+    #      SafeSEH tables + CFG check/dispatch pointers -> extra
+    #      fn_<hex> candidates deduped against pdata.
+    d = run(args.decomp, "--image", "--list", args.pecfg)
+    check(d.returncode == 0
+          and b"fn_140001010" in d.stdout   # CHAININFO secondary range
+          and b"fn_140001160" in d.stdout   # SafeSEH handler
+          and b"fn_140001170" in d.stdout   # GuardCFCheckFunctionPointer
+          and b"fn_140001180" in d.stdout   # GuardCFDispatchFnPointer
+          and b"fn_1400011b0" in d.stdout,  # GuardCFFunctionTable entry
+          f"--image --list on PE .xdata/loadcfg failed: rc={d.returncode} "
+          f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
+    # fn_140001000 must appear exactly once (Guard CF dup deduped).
+    check(d.stdout.count(b"fn_140001000") == 1,
+          "Guard CF duplicate of a pdata function was not deduped:\n"
+          + d.stdout.decode())
+    d = run(args.decomp, "--image", "--func", "fn_1400011b0", args.pecfg)
+    check(d.returncode == 0 and b"fn_1400011b0" in d.stdout,
+          f"--image --func fn_1400011b0 on PE loadcfg failed: "
+          f"rc={d.returncode} out={d.stdout.decode()!r} "
+          f"err={d.stderr.decode()!r}")
+    # gcfnew is `mov eax, 7 ; ret` -> rax = 7 under X64Emu.
+    d = run(args.decomp, "--image", "--emulate", "fn_1400011b0",
+            args.pecfg)
+    check(d.returncode == 0
+          and b"rax = 0x0000000000000007" in d.stdout,
+          f"--image --emulate on PE loadcfg failed: rc={d.returncode} "
+          f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
+
     # 11f. Mach-O LC_FUNCTION_STARTS: stripped thin Mach-O whose only
     #      function inventory is the ULEB128 delta stream -> "fn_<hex>"
     #      Function symbols (previously Labels, which ImageProgramView
@@ -263,7 +298,7 @@ def main() -> int:
     check(d.returncode != 0, "--image on a missing file was accepted")
 
     print("image: rv64/aarch64/x64-elf64/elf32-parity/raw/rename/type/"
-          "reproj/reject/pe-pdata/macho-funcstarts checks OK")
+          "reproj/reject/pe-pdata/pe-loadcfg/macho-funcstarts checks OK")
     return 0
 
 

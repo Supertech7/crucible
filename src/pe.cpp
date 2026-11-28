@@ -70,6 +70,23 @@
 //     exists. Entries whose BeginAddress does not land in an
 //     executable section are skipped (pdata should only cover code);
 //     a truncated table fails the load like parseExports.
+//     The referenced .xdata UNWIND_INFO records (UnwindInfoAddress) are
+//     decoded too: the VersionFlags bits (EHANDLER/UHANDLER/CHAININFO)
+//     are recorded per function VA in BinaryImage::unwindFlags, and a
+//     UNW_FLAG_CHAININFO record's chained RUNTIME_FUNCTION — a
+//     secondary non-contiguous code range — surfaces as another
+//     "fn_<hex>" symbol (size = its own End-Begin). Unreadable .xdata
+//     is skipped rather than fatal: unwind metadata is auxiliary.
+//   - Load-config directory (data directory 10):
+//     IMAGE_LOAD_CONFIG_DIRECTORY -> SafeSEH handler table, Guard CF
+//     function table (both arrays of u32 RVAs) and the CFG check /
+//     dispatch function pointers -> extra "fn_<hex>" Function
+//     candidates deduplicated against symbols already emitted
+//     (exports/pdata win). Pointer fields are absolute VAs rebased
+//     onto RVAs; table fields are gated on the directory's Size
+//     version field for PE32/PE32+. Best-effort like delay imports:
+//     a truncated/undersized directory stops that walk without
+//     failing the load.
 //   - Relocations (data directory 5): IMAGE_BASE_RELOCATION blocks ->
 //     RelocEntry records (offset = image VMA of the fixup word;
 //     HIGHLOW -> Absolute32, DIR64 -> Absolute64, everything else ->
@@ -78,9 +95,8 @@
 //     what static analysis sees anyway.
 //   - Entry: AddressOfEntryPoint + ImageBase (skipped when 0).
 //
-// Deferred: load-config/SEH handler tables (dir 10 — the GuardCFFunction
-// table overlaps .pdata), Rich header, ARM64EC (machine 0xa641), reloc
-// application. The certificate table (dir 4) is never dereferenced —
+// Deferred: Rich header, ARM64EC (machine 0xa641), reloc application.
+// The certificate table (dir 4) is never dereferenced —
 // its WIN_CERTIFICATE blob is opaque to us, so it cannot crash the
 // loader. Bound imports need no special casing in the thunk walk: when
 // the ILT is absent the IAT is walked instead and already-resolved
@@ -137,6 +153,7 @@ constexpr size_t kDirException = 3;  // IMAGE_DIRECTORY_ENTRY_EXCEPTION
 constexpr size_t kDirReloc = 5;
 constexpr size_t kDirDebug = 6;
 constexpr size_t kDirTls = 9;
+constexpr size_t kDirLoadConfig = 10;
 constexpr size_t kDirBoundImport = 11;
 constexpr size_t kDirDelayImport = 13;
 constexpr size_t kNumDirs = 16;
@@ -157,6 +174,12 @@ constexpr uint64_t kOrdinalMask64 = 0x000000000000ffffull;
 constexpr uint16_t kRelocAbsolute = 0;    // padding, skipped
 constexpr uint16_t kRelocHighLow = 3;      // HIGHLOW: 32-bit absolute
 constexpr uint16_t kRelocDir64 = 10;       // DIR64: 64-bit absolute
+
+// UNWIND_INFO VersionFlags bits (dir-3 UnwindInfoAddress targets):
+// version occupies bits 0-2, flags bits 3-7 of the first byte.
+constexpr uint8_t kUnwFlagEhandler = 0x01;
+constexpr uint8_t kUnwFlagUhandler = 0x02;
+constexpr uint8_t kUnwFlagChainInfo = 0x04;
 
 // Hostile-input caps, matching elf64.cpp.
 constexpr uint64_t kMaxImageBytes = 1ull << 30;   // 1 GiB of segment storage
@@ -823,18 +846,34 @@ Result<void> parseExports(PeImage& img, BinaryImage& out) {
 
 // Parses the exception directory (dir 3) -> "fn_<hex>" Function
 // symbols. IMAGE_RUNTIME_FUNCTION_ENTRY is 12 bytes: BeginAddress,
-// EndAddress, UnwindInfoAddress — all RVAs (the unwind RVA is not
-// consumed; .xdata decode is deferred). Entries are deduplicated by
-// BeginAddress; an entry only surfaces when its range starts inside
+// EndAddress, UnwindInfoAddress — all RVAs. Entries are deduplicated
+// by BeginAddress; an entry only surfaces when its range starts inside
 // an executable section. Runs after parseExports so a pdata entry
 // sharing an exported function's address loses the dedup race in
 // ImageProgramView (symbols[] order: exports first).
+//
+// Second pass: each entry's UnwindInfoAddress points at an .xdata
+// UNWIND_INFO record {VersionFlags u8, SizeOfProlog u8, CountOfCodes
+// u8, FrameRegister u8, UnwindCode[CountOfCodes], ...}. The decoded
+// flags (bits 3-7 of VersionFlags) are recorded per function VA in
+// BinaryImage::unwindFlags. A UNW_FLAG_CHAININFO record is followed —
+// after the 4-byte-aligned unwind-code array — by a chained
+// IMAGE_RUNTIME_FUNCTION_ENTRY describing a secondary non-contiguous
+// code range of the same function; it surfaces as another "fn_<hex>"
+// symbol and its own unwind info is queued for decoding (bounded by
+// kMaxPdataEntries). Unreadable/truncated .xdata is skipped, never
+// fatal — unwind metadata is auxiliary like delay imports.
 Result<void> parsePdata(PeImage& img, BinaryImage& out) {
     const auto [dirRva, dirSize] = img.dir(kDirException);
     if (dirRva == 0 || dirSize == 0) return Result<void>::success();
     const uint64_t n =
         std::min<uint64_t>(dirSize / 12, kMaxPdataEntries);
     std::set<uint64_t> seen;
+    struct UnwindRef {
+        uint64_t unwindRva;  // RVA of the UNWIND_INFO record
+        uint64_t funcVa;     // VA of the owning function (flag key)
+    };
+    std::vector<UnwindRef> pending;
     for (uint64_t i = 0; i < n; ++i) {
         uint8_t e[12];
         if (!img.readAtRva(dirRva + i * 12, e, 12)) {
@@ -843,6 +882,7 @@ Result<void> parsePdata(PeImage& img, BinaryImage& out) {
         }
         const uint32_t begin = read32(e);
         const uint32_t end = read32(e + 4);
+        const uint32_t unwind = read32(e + 8);
         if (begin == 0 || end <= begin) continue;
         const PeSection* s = sectionAtRva(img, begin);
         if (!s || !(s->characteristics & kScnMemExecute)) continue;
@@ -861,6 +901,160 @@ Result<void> parsePdata(PeImage& img, BinaryImage& out) {
         is.size = end - begin;
         is.kind = SymbolKind::Function;
         out.symbols.push_back(std::move(is));
+        if (unwind != 0 &&
+            pending.size() < kMaxPdataEntries) {
+            pending.push_back({unwind, va});
+        }
+    }
+
+    // ---- .xdata pass ----
+    // Dedup chained-range candidates against every symbol already
+    // emitted (exports and pdata both win over later discoveries).
+    std::set<uint64_t> seenVa;
+    for (const auto& s : out.symbols) seenVa.insert(s.value);
+    std::set<uint64_t> seenUnwind;
+    for (size_t head = 0;
+         head < pending.size() && head < kMaxPdataEntries; ++head) {
+        const uint64_t urva = pending[head].unwindRva;
+        const uint64_t fva = pending[head].funcVa;
+        uint8_t hdr[4];
+        if (!img.readAtRva(urva, hdr, 4)) continue;
+        const uint32_t flags = (hdr[0] >> 3) & 0x1f;
+        const uint32_t codes = hdr[2];  // CountOfCodes
+        if (fva != 0) out.unwindFlags[fva] = flags;
+        if ((flags & kUnwFlagChainInfo) == 0) continue;
+        if (!seenUnwind.insert(urva).second) continue;
+        // Chained RUNTIME_FUNCTION follows the unwind-code array at a
+        // 4-byte boundary: offset = align4(4 + 2*CountOfCodes).
+        const uint64_t chainOff = (4 + 2ull * codes + 3) & ~3ull;
+        uint8_t ce[12];
+        if (!img.readAtRva(urva + chainOff, ce, 12)) continue;
+        const uint32_t cb = read32(ce);
+        const uint32_t cend = read32(ce + 4);
+        const uint32_t cunwind = read32(ce + 8);
+        if (cb == 0 || cend <= cb) continue;
+        const PeSection* cs = sectionAtRva(img, cb);
+        if (!cs || !(cs->characteristics & kScnMemExecute)) continue;
+        if (img.opt.imageBase >
+            std::numeric_limits<uint64_t>::max() - cb) {
+            continue;
+        }
+        const uint64_t cva = img.opt.imageBase + cb;
+        if (seenVa.insert(cva).second) {
+            char name[32];
+            std::snprintf(name, sizeof(name), "fn_%llx",
+                          static_cast<unsigned long long>(cva));
+            ImageSymbol cis;
+            cis.name = name;
+            cis.value = cva;
+            cis.size = cend - cb;
+            cis.kind = SymbolKind::Function;
+            out.symbols.push_back(std::move(cis));
+        }
+        if (cunwind != 0 && pending.size() < kMaxPdataEntries) {
+            pending.push_back({cunwind, cva});
+        }
+    }
+    return Result<void>::success();
+}
+
+// Parses the load-config directory (dir 10) -> extra "fn_<hex>"
+// Function candidates. IMAGE_LOAD_CONFIG_DIRECTORY32/64 carry (at
+// version-gated offsets) the SafeSEH handler table and the Guard CF
+// function table — both arrays of u32 RVAs — plus the CFG check and
+// dispatch function pointers (absolute VAs). Candidates are emitted
+// only when their RVA lands in an executable section and no symbol
+// already claims the VA. Best-effort: an absent/unreadable directory
+// or undersized Size field stops that walk without failing the load.
+Result<void> parseLoadConfig(PeImage& img, BinaryImage& out) {
+    const auto [dirRva, dirSize] = img.dir(kDirLoadConfig);
+    if (dirRva == 0 || dirSize == 0) return Result<void>::success();
+    auto sizeV = img.u32AtRva(dirRva);
+    if (!sizeV) return Result<void>::success();  // truncated: skip
+    const uint64_t structSize = *sizeV;
+    const bool is64 = img.opt.is64;
+    // Logical field ids -> byte offsets in IMAGE_LOAD_CONFIG_DIRECTORY
+    // 32/64. Pointer and count fields share the pointer size (ULONG_PTR
+    // / SIZE_T): 4 bytes on PE32, 8 on PE32+.
+    static const uint64_t kOff32[6] = {64, 68, 72, 76, 80, 84};
+    static const uint64_t kOff64[6] = {96, 104, 112, 120, 128, 136};
+    // ids: 0=SEHandlerTable, 1=SEHandlerCount, 2=GuardCFCheckFnPtr,
+    //      3=GuardCFDispatchFnPtr, 4=GuardCFFunctionTable,
+    //      5=GuardCFFunctionCount
+    const auto fieldOff = [&](uint64_t id) -> uint64_t {
+        return is64 ? kOff64[id] : kOff32[id];
+    };
+    const uint64_t fieldSize = is64 ? 8 : 4;
+    // Reads field `id` when the directory's Size version covers it.
+    const auto readField = [&](uint64_t id, uint64_t& v) -> bool {
+        const uint64_t off = fieldOff(id);
+        if (structSize < off + fieldSize) return false;
+        uint8_t b[8];
+        if (!img.readAtRva(dirRva + off, b, fieldSize)) return false;
+        v = is64 ? read64(b) : read32(b);
+        return true;
+    };
+    // Pointer fields are absolute VAs; accept an already-RVA value too
+    // (same convention as parseTls).
+    const auto rebase = [&](uint64_t v) -> std::optional<uint64_t> {
+        if (v >= img.opt.imageBase) {
+            const uint64_t r = v - img.opt.imageBase;
+            if (r <= std::numeric_limits<uint32_t>::max()) return r;
+        }
+        if (v <= std::numeric_limits<uint32_t>::max()) return v;
+        return std::nullopt;
+    };
+    // Dedup against every symbol already emitted (exports/pdata win).
+    std::set<uint64_t> seenVa;
+    for (const auto& s : out.symbols) seenVa.insert(s.value);
+    const auto emitFn = [&](uint64_t rva) {
+        if (rva == 0 ||
+            img.opt.imageBase >
+                std::numeric_limits<uint64_t>::max() - rva) {
+            return;
+        }
+        const PeSection* s = sectionAtRva(img, rva);
+        if (!s || !(s->characteristics & kScnMemExecute)) return;
+        const uint64_t va = img.opt.imageBase + rva;
+        if (!seenVa.insert(va).second) return;
+        char name[32];
+        std::snprintf(name, sizeof(name), "fn_%llx",
+                      static_cast<unsigned long long>(va));
+        ImageSymbol is;
+        is.name = name;
+        is.value = va;
+        is.kind = SymbolKind::Function;
+        out.symbols.push_back(std::move(is));
+    };
+    // Walks a table of u32 RVAs (SafeSEH / Guard CF) bounded by count.
+    const auto walkRvaTable = [&](uint64_t tableVa, uint64_t count) {
+        if (tableVa == 0 || count == 0) return;
+        const auto trva = rebase(tableVa);
+        if (!trva || *trva == 0) return;
+        const uint64_t n = std::min<uint64_t>(count, kMaxDirEntries);
+        for (uint64_t i = 0; i < n; ++i) {
+            auto e = img.u32AtRva(*trva + i * 4);
+            if (!e) break;  // truncated tail: keep what we have
+            emitFn(*e);
+        }
+    };
+
+    uint64_t sehTable = 0, sehCount = 0, cfCheck = 0, cfDispatch = 0,
+             cfTable = 0, cfCount = 0;
+    const bool haveSehT = readField(0, sehTable);
+    const bool haveSehC = readField(1, sehCount);
+    readField(2, cfCheck);
+    readField(3, cfDispatch);
+    const bool haveCfT = readField(4, cfTable);
+    const bool haveCfC = readField(5, cfCount);
+    if (haveSehT && haveSehC) walkRvaTable(sehTable, sehCount);
+    if (haveCfT && haveCfC) walkRvaTable(cfTable, cfCount);
+    // The CFG check/dispatch routines are function entry points too.
+    if (cfCheck != 0) {
+        if (auto r = rebase(cfCheck)) emitFn(*r);
+    }
+    if (cfDispatch != 0) {
+        if (auto r = rebase(cfDispatch)) emitFn(*r);
     }
     return Result<void>::success();
 }
@@ -1154,6 +1348,8 @@ Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
     if (!expRes) return Result<BinaryImage>::failure(expRes.error);
     auto pdataRes = parsePdata(img, out);
     if (!pdataRes) return Result<BinaryImage>::failure(pdataRes.error);
+    auto lcRes = parseLoadConfig(img, out);
+    if (!lcRes) return Result<BinaryImage>::failure(lcRes.error);
     auto boundRes = parseBoundImports(img, out, importNames);
     if (!boundRes) return Result<BinaryImage>::failure(boundRes.error);
     auto tlsRes = parseTls(img, out);
