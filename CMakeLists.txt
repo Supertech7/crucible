@@ -63,6 +63,7 @@ add_library(dc
     src/retypes.cpp
     src/sig.cpp
     src/entropy.cpp
+    src/resig.cpp
     src/gdbrsp.cpp
     src/gdbtcp.cpp
 )
@@ -1625,6 +1626,23 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_sigdb_tests>")
 endif()
 add_test(NAME dc_sigdb_tests COMMAND dc_sigdb_tests)
+
+# .resig masked byte-pattern signature tests (Phase 6 WS1 second slice):
+# CRC-16/CCITT-FALSE vectors, buildResigEntry/buildResig over a stub
+# RV32 view (terminator + pointer masking, kept-byte floor), codec
+# round-trip + malformed-input rejection, and matchResig scoring.
+# Self-contained block appended at EOF-adjacent position to minimize
+# merge friction; links dc + dc_arch like dc_sigdb_tests.
+add_executable(dc_resig_tests tests/resig_tests.cpp)
+target_link_libraries(dc_resig_tests PRIVATE dc dc_arch)
+if(MINGW)
+    target_link_options(dc_resig_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_resig_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_resig_tests>")
+endif()
+add_test(NAME dc_resig_tests COMMAND dc_resig_tests)
 
 # PDB -> --image line-info tests (Phase 3): pdbSectionVa section-number
 # mapping and pdbLineInfo()'s contribution->module->C13-row ->
