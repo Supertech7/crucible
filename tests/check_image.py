@@ -50,6 +50,12 @@ def main() -> int:
     parser.add_argument("--machoexe", required=True,
                         help="Mach-O LC_FUNCTION_STARTS fixture from "
                              "make_macho_funcstarts.py")
+    parser.add_argument("--peimports", required=True,
+                        help="PE32+ import/export fixture from "
+                             "make_pe_imports.py")
+    parser.add_argument("--machoimports", required=True,
+                        help="Mach-O symtab/dysymtab/dyld-info/unixthread "
+                             "fixture from make_macho_imports.py")
     args = parser.parse_args()
 
     rv64 = args.rv64elf
@@ -356,6 +362,55 @@ def main() -> int:
           f"--image --emulate on Mach-O failed: rc={d.returncode} "
           f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
 
+    # 11g. PE32+ import + export directories: the import walk produces
+    #      "KERNEL32.dll.ExitProcess" and (dir 13) "USER32.dll.
+    #      MessageBoxA" External imports plus JumpSlot RelocEntries at
+    #      the IAT slots; the export walk yields "main" (Function) and
+    #      the forwarded "fwdExit" (External export + "KERNEL32.
+    #      ExitProcess" External import). All surface as extern decls
+    #      in decompiled output.
+    d = run(args.decomp, "--image", "--list", args.peimports)
+    check(d.returncode == 0 and b"main" in d.stdout,
+          f"--image --list on PE imports failed: rc={d.returncode} "
+          f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
+    d = run(args.decomp, "--image", "--func", "main", args.peimports)
+    check(d.returncode == 0
+          and b"KERNEL32_dll_ExitProcess" in d.stdout  # dir-1 import
+          and b"USER32_dll_MessageBoxA" in d.stdout   # dir-13 delay-load
+          and b"KERNEL32_ExitProcess" in d.stdout     # forwarder target
+          and b"fwdExit" in d.stdout,                # forwarded export
+          f"--image --func main on PE imports failed: rc={d.returncode} "
+          f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
+    j = run(args.decomp, "--image", "--json", args.peimports)
+    check(j.returncode == 0 and b'"entry": "0x140001000"' in j.stdout,
+          f"--image --json entry on PE imports failed: "
+          f"rc={j.returncode} out={j.stdout.decode()!r} "
+          f"err={j.stderr.decode()!r}")
+
+    # 11h. Mach-O symtab + LC_DYSYMTAB indirect symbols + LC_DYLD_INFO
+    #      bind + LC_UNIXTHREAD: "_printf" is an undefined import whose
+    #      S_SYMBOL_STUBS slot becomes a Function symbol and whose
+    #      S_LAZY_SYMBOL_POINTERS slot becomes an Object symbol; the
+    #      bind stream adds a JumpSlot reloc naming "_printf"; the
+    #      thread-state PC supplies the entry (no LC_MAIN).
+    d = run(args.decomp, "--image", "--list", args.machoimports)
+    check(d.returncode == 0
+          and b"_caller" in d.stdout
+          and b"_printf" in d.stdout,
+          f"--image --list on Mach-O imports failed: rc={d.returncode} "
+          f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
+    d = run(args.decomp, "--image", "--func", "caller", args.machoimports)
+    check(d.returncode == 0
+          and b"\n  _printf(" in d.stdout,   # call through the stub
+          f"--image --func caller on Mach-O imports failed: "
+          f"rc={d.returncode} out={d.stdout.decode()!r} "
+          f"err={d.stderr.decode()!r}")
+    j = run(args.decomp, "--image", "--json", args.machoimports)
+    check(j.returncode == 0 and b'"entry": "0x100000300"' in j.stdout,
+          f"--image --json entry on Mach-O imports failed: "
+          f"rc={j.returncode} out={j.stdout.decode()!r} "
+          f"err={j.stderr.decode()!r}")
+
     # 12. Missing file fails cleanly.
     d = run(args.decomp, "--image", os.path.join(
         os.path.dirname(rv64), "definitely-not-here.bin"))
@@ -363,7 +418,7 @@ def main() -> int:
 
     print("image: rv64/aarch64/x64-elf64/elf32-parity/raw/rename/type/"
           "reproj/reject/rv64-emulate/pe-pdata/dwarf-elf64/pe-loadcfg/"
-          "macho-funcstarts checks OK")
+          "macho-funcstarts/pe-imports/macho-imports checks OK")
     return 0
 
 

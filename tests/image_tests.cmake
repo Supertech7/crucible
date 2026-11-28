@@ -10,6 +10,8 @@ set(DC_X64_ELF "${CMAKE_CURRENT_BINARY_DIR}/x86_64.elf64")
 set(DC_PE_EXE "${CMAKE_CURRENT_BINARY_DIR}/pe_pdata.exe")
 set(DC_PE_CFG "${CMAKE_CURRENT_BINARY_DIR}/pe_loadcfg.exe")
 set(DC_MACHO_EXE "${CMAKE_CURRENT_BINARY_DIR}/macho_funcstarts.macho")
+set(DC_PE_IMP "${CMAKE_CURRENT_BINARY_DIR}/pe_imports.exe")
+set(DC_MACHO_IMP "${CMAKE_CURRENT_BINARY_DIR}/macho_imports.macho")
 
 add_test(NAME make_rv64_elf
     COMMAND ${Python3_EXECUTABLE}
@@ -53,6 +55,20 @@ add_test(NAME make_macho_funcstarts
 set_tests_properties(make_macho_funcstarts PROPERTIES
     FIXTURES_SETUP macho_funcstarts)
 
+add_test(NAME make_pe_imports
+    COMMAND ${Python3_EXECUTABLE}
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/make_pe_imports.py"
+            "${DC_PE_IMP}")
+set_tests_properties(make_pe_imports PROPERTIES
+    FIXTURES_SETUP pe_imports)
+
+add_test(NAME make_macho_imports
+    COMMAND ${Python3_EXECUTABLE}
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/make_macho_imports.py"
+            "${DC_MACHO_IMP}")
+set_tests_properties(make_macho_imports PROPERTIES
+    FIXTURES_SETUP macho_imports)
+
 add_test(NAME image_checks
     COMMAND ${Python3_EXECUTABLE}
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_image.py"
@@ -64,9 +80,11 @@ add_test(NAME image_checks
             --raw "${DC_RAW}"
             --peexe "${DC_PE_EXE}"
             --pecfg "${DC_PE_CFG}"
-            --machoexe "${DC_MACHO_EXE}")
+            --machoexe "${DC_MACHO_EXE}"
+            --peimports "${DC_PE_IMP}"
+            --machoimports "${DC_MACHO_IMP}")
 set_tests_properties(image_checks PROPERTIES
-    FIXTURES_REQUIRED "sample_elf;raw_bin;rv64_elf;aarch64_elf;x64_elf;pe_pdata;pe_loadcfg;macho_funcstarts")
+    FIXTURES_REQUIRED "sample_elf;raw_bin;rv64_elf;aarch64_elf;x64_elf;pe_pdata;pe_loadcfg;macho_funcstarts;pe_imports;macho_imports")
 
 # --gdb --image live RSP checks for the 64-bit stubs: the same packet
 # battery as gdb_cli (handshake/annexes/vCont/g-blob/p-P round-trips/

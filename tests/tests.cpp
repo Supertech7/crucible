@@ -6308,6 +6308,102 @@ void testBinaryImageMachO() {
         std::remove(path);
     }
 
+    // ---- LC_THREAD/LC_UNIXTHREAD entry state (no LC_MAIN) ----
+    // Minimal thin Mach-O-64 LE: one LC_SEGMENT_64 (empty __TEXT) plus a
+    // thread_command whose flavor selects the entry-PC layout. x86_64
+    // uses x86_THREAD_STATE64 (flavor 4, count 42, rip at u32 idx 32);
+    // arm64 uses ARM_THREAD_STATE64 (flavor 6, count 68, pc at u32 idx
+    // 64). The decoded PC is an absolute VA -> entryPoints[0].
+    {
+        const auto buildThread = [](uint32_t cputype, uint32_t flavor,
+                                    uint32_t count, size_t pcWord,
+                                    uint64_t pcVal) {
+            std::vector<uint8_t> b(0x400, 0);
+            const auto put32 = [&](size_t o, uint32_t v) {
+                for (int i = 0; i < 4; ++i)
+                    b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+            };
+            const auto put64 = [&](size_t o, uint64_t v) {
+                for (int i = 0; i < 8; ++i)
+                    b[o + i] = static_cast<uint8_t>(v >> (8 * i));
+            };
+            b[0] = 0xcf; b[1] = 0xfa; b[2] = 0xed; b[3] = 0xfe;
+            put32(4, cputype);
+            put32(8, 0);
+            put32(12, 2);              // MH_EXECUTE
+            put32(16, 2);              // ncmds
+            put32(20, 72 + 16 + count * 4);
+            // LC_SEGMENT_64 __TEXT @0x20 (nsects=0, empty file range).
+            size_t c = 0x20;
+            put32(c + 0, 0x19);
+            put32(c + 4, 72);
+            std::memcpy(&b[c + 8], "__TEXT", 6);
+            put64(c + 24, 0x100000000ull);  // vmaddr
+            put64(c + 32, 0x1000);          // vmsize
+            put64(c + 40, 0);               // fileoff
+            put64(c + 48, 0);               // filesize
+            put32(c + 56, 5);
+            put32(c + 60, 5);
+            put32(c + 64, 0);               // nsects
+            // LC_UNIXTHREAD @0x68: flavor/count + count u32 state words.
+            c = 0x68;
+            put32(c + 0, 0x5);
+            put32(c + 4, 16 + count * 4);
+            put32(c + 8, flavor);
+            put32(c + 12, count);
+            put64(c + 16 + pcWord * 4, pcVal);
+            return b;
+        };
+        const char* path = "dc_test_macho_thread";
+        {
+            // x86_64: rip = 0x100000500.
+            auto b = buildThread(0x01000007, 4, 42, 32, 0x100000500ull);
+            writeBin(path, b);
+            auto res = dc::BinaryImage::loadMachO(path);
+            CHECK(res.has_value());
+            if (res) {
+                CHECK(res->entry() == 0x100000500ull);
+                CHECK(res->entryPoints.size() == 1);
+            }
+            std::remove(path);
+        }
+        {
+            // arm64: pc = 0x100000600 (ARM_THREAD_STATE64).
+            auto b = buildThread(0x0100000c, 6, 68, 64, 0x100000600ull);
+            writeBin(path, b);
+            auto res = dc::BinaryImage::loadMachO(path);
+            CHECK(res.has_value());
+            if (res) {
+                CHECK(res->entry() == 0x100000600ull);
+                CHECK(res->arch() == dc::ArchId::AARCH64);
+            }
+            std::remove(path);
+        }
+        {
+            // Unknown flavor: no entry recorded, load still succeeds.
+            auto b = buildThread(0x01000007, 9, 42, 32, 0x100000500ull);
+            writeBin(path, b);
+            auto res = dc::BinaryImage::loadMachO(path);
+            CHECK(res.has_value());
+            if (res) CHECK(res->entryPoints.empty());
+            std::remove(path);
+        }
+        {
+            // Truncated state (count exceeds cmdsize) fails cleanly.
+            auto b = buildThread(0x01000007, 4, 42, 32, 0x100000500ull);
+            const auto put32m = [&](std::vector<uint8_t>& v, size_t o,
+                                    uint32_t x) {
+                for (int i = 0; i < 4; ++i)
+                    v[o + i] = static_cast<uint8_t>(x >> (8 * i));
+            };
+            put32m(b, 20, 72 + 24);             // sizeofcmds (2 cmds)
+            put32m(b, 0x68 + 4, 24);            // thread cmdsize = 24
+            writeBin(path, b);
+            CHECK(!dc::BinaryImage::loadMachO(path).has_value());
+            std::remove(path);
+        }
+    }
+
     // ---- malformed inputs fail cleanly ----
     {
         const auto good = buildThin64(0x0100000c);

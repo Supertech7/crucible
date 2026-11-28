@@ -87,14 +87,15 @@
 //     entryoff is relative to the __TEXT segment's file start, which
 //     coincides with its vmaddr whenever fileoff==0 — the universal case
 //     for executables/dylibs; without a __TEXT segment the lowest
-//     materialized vmaddr is used as the base). LC_UNIXTHREAD is
-//     deferred: its entry lives in a flavor-specific thread state.
+//     materialized vmaddr is used as the base). LC_THREAD/LC_UNIXTHREAD
+//     (thread_command) -> entryPoints[0] = the decoded state PC when no
+//     LC_MAIN exists: x86_THREAD_STATE(32/64) eip/rip, ARM_THREAD_STATE
+//     (32) pc, ARM_THREAD_STATE64 pc; other flavors are skipped.
 //   - arch(): CPU_TYPE_ARM64/ARM64_32 -> AARCH64, X86_64 -> X64,
 //     I386 -> X86, ARM -> ARM; unknown cputypes keep the RV32 default
 //     (ArchId has no "unknown").
 //
-// Deferred: LC_UNIXTHREAD entry state,
-// LC_ENCRYPTION_INFO/_64 (cryptid is a packed-binary flag with no
+// Deferred: LC_ENCRYPTION_INFO/_64 (cryptid is a packed-binary flag with no
 // BinaryImage field — skipped), LC_DATA_IN_CODE entries, the
 // LC_DYLD_INFO rebase/bind streams' lib-ordinal -> install-name
 // resolution (symbols are recorded unprefixed, matching symtab
@@ -152,10 +153,11 @@ constexpr uint32_t kProtExec = 4;
 
 // Load command codes. LC_REQ_DYLD (0x80000000) is a "required by dyld"
 // flag OR'd into cmd; commands are compared after masking it off, which
-// collapses e.g. LC_DYLD_INFO_ONLY onto LC_DYLD_INFO (both deferred).
+// collapses e.g. LC_DYLD_INFO_ONLY onto LC_DYLD_INFO (same payload).
 constexpr uint32_t kLcCmdMask = 0x7fffffffu;
 constexpr uint32_t kLcSegment = 0x1;            // LC_SEGMENT
 constexpr uint32_t kLcSymtab = 0x2;             // LC_SYMTAB
+constexpr uint32_t kLcThread = 0x4;             // LC_THREAD
 constexpr uint32_t kLcUnixthread = 0x5;         // LC_UNIXTHREAD
 constexpr uint32_t kLcLoadDylib = 0xc;          // LC_LOAD_DYLIB
 constexpr uint32_t kLcIdDylib = 0xd;            // LC_ID_DYLIB
@@ -178,6 +180,16 @@ constexpr uint32_t kLcSubLibrary = 0x15;        // LC_SUB_LIBRARY
 constexpr uint32_t kLcFunctionStarts = 0x26;    // LC_FUNCTION_STARTS
 constexpr uint32_t kLcDataInCode = 0x29;        // LC_DATA_IN_CODE
 constexpr uint32_t kLcBuildVersion = 0x32;      // LC_BUILD_VERSION
+
+// LC_THREAD/LC_UNIXTHREAD thread-state flavors (thread_command.flavor).
+// Flavor numbers collide across CPU families — i386 and ARM32 both use
+// 1 — so the header cputype disambiguates which layout applies.
+constexpr uint32_t kFlavX86ThreadState = 1;    // x86_THREAD_STATE (i386)
+constexpr uint32_t kFlavX86ThreadState32 = 3;  // x86_THREAD_STATE32
+constexpr uint32_t kFlavX86ThreadState64 = 4;  // x86_THREAD_STATE64
+constexpr uint32_t kFlavArmThreadState = 1;    // ARM_THREAD_STATE (armv7)
+constexpr uint32_t kFlavArmThreadState64 = 6;  // ARM_THREAD_STATE64
+constexpr uint32_t kFlavArmThreadState32 = 7;  // ARM_THREAD_STATE32
 
 // Section flags: low byte is the type, high bits are attributes.
 constexpr uint32_t kSectTypeMask = 0x000000ff;
@@ -341,6 +353,7 @@ struct MachoCtx {
     bool le = true;
     bool is64 = false;
     uint64_t fsz = 0;
+    uint32_t cputype = 0;  // header cputype (thread-state flavor decode)
 
     BinaryImage* out = nullptr;
 
@@ -408,6 +421,11 @@ struct MachoCtx {
     std::vector<uint32_t> symStrx;
     bool haveEntry = false;
     uint64_t entryoff = 0;
+    // LC_THREAD/LC_UNIXTHREAD decoded entry PC (absolute VA — thread
+    // state holds runtime addresses, not file offsets). Used only when
+    // no LC_MAIN was seen.
+    bool haveThreadEntry = false;
+    uint64_t threadEntryPc = 0;
 };
 
 // Parses one LC_SEGMENT/LC_SEGMENT_64 command (header + nsects section
@@ -1268,6 +1286,87 @@ void parseFunctionStarts(MachoCtx& c) {
     }
 }
 
+// LC_THREAD/LC_UNIXTHREAD (thread_command): flavor u32 @8, count u32
+// @12, then `count` u32 words of flavor-specific state. Only the entry
+// PC is decoded, for the CPU families ArchId covers; other flavors are
+// ignored. The PC is an absolute VA (thread state holds runtime
+// addresses), recorded for use when the image has no LC_MAIN — LC_MAIN
+// wins when both are present (see parseThin's epilogue).
+//
+// PC word index within the state array (u32 units; 64-bit PCs occupy
+// two words): i386 x86_THREAD_STATE eip @10; x86_THREAD_STATE32/64
+// (under CPU_TYPE_X86_64) eip @10 / rip @32; ARM_THREAD_STATE(32)
+// pc @15; ARM_THREAD_STATE64 pc @64.
+Result<void> parseThreadState(MachoCtx& c, uint64_t cmdOff,
+                              uint32_t cmdsize) {
+    if (cmdsize < 16) {
+        return Result<void>::failure("thread command too small");
+    }
+    auto flavor = ru32(c.d, c.le, cmdOff + 8);
+    auto count = ru32(c.d, c.le, cmdOff + 12);
+    if (!flavor || !count) {
+        return Result<void>::failure("thread state fields out of bounds");
+    }
+    // The state array must fit inside the command.
+    if (static_cast<uint64_t>(*count) > (cmdsize - 16) / 4) {
+        return Result<void>::failure("thread state exceeds command");
+    }
+    int pcIdx = -1;   // u32 index of the PC inside the state array
+    bool pc64 = false;
+    switch (c.cputype) {
+        case kCpuI386:
+            if (*flavor == kFlavX86ThreadState && *count >= 11) {
+                pcIdx = 10;
+            }
+            break;
+        case kCpuX8664:
+            if (*flavor == kFlavX86ThreadState64 && *count >= 33) {
+                pcIdx = 32;
+                pc64 = true;
+            } else if ((*flavor == kFlavX86ThreadState ||
+                        *flavor == kFlavX86ThreadState32) &&
+                       *count >= 11) {
+                pcIdx = 10;
+            }
+            break;
+        case kCpuArm:
+            if ((*flavor == kFlavArmThreadState ||
+                 *flavor == kFlavArmThreadState32) && *count >= 16) {
+                pcIdx = 15;
+            }
+            break;
+        case kCpuArm64:
+        case kCpuArm64_32:
+            if (*flavor == kFlavArmThreadState64 && *count >= 66) {
+                pcIdx = 64;
+                pc64 = true;
+            } else if (*flavor == kFlavArmThreadState32 &&
+                       *count >= 16) {
+                pcIdx = 15;
+            }
+            break;
+        default:
+            break;  // unknown cputype: no thread-state layout
+    }
+    if (pcIdx < 0) return Result<void>::success();  // undecoded flavor
+    const uint64_t pcOff = cmdOff + 16 +
+                           static_cast<uint64_t>(pcIdx) * 4;
+    if (pc64) {
+        auto v = ru64(c.d, c.le, pcOff);
+        if (v) {
+            c.haveThreadEntry = true;
+            c.threadEntryPc = *v;
+        }
+    } else {
+        auto v = ru32(c.d, c.le, pcOff);
+        if (v) {
+            c.haveThreadEntry = true;
+            c.threadEntryPc = *v;
+        }
+    }
+    return Result<void>::success();
+}
+
 // Parses one thin Mach-O image (header + load commands). `d` must start
 // at a thin magic — fat slices are dispatched here by parseFat().
 Result<BinaryImage> parseThin(std::span<const uint8_t> d) {
@@ -1300,6 +1399,7 @@ Result<BinaryImage> parseThin(std::span<const uint8_t> d) {
     if (!cputype || !cpusubtype || !ncmds || !sizeofcmds) {
         return Result<BinaryImage>::failure("Mach-O header out of bounds");
     }
+    c.cputype = *cputype;
     if (*ncmds > kMaxLoadCommands) {
         return Result<BinaryImage>::failure("too many Mach-O load commands");
     }
@@ -1479,13 +1579,22 @@ Result<BinaryImage> parseThin(std::span<const uint8_t> d) {
                 c.nindirectsyms = *nisyms;
                 break;
             }
-            case kLcUnixthread:
+            case kLcThread:
+            case kLcUnixthread: {
+                // thread_command {flavor, count, state[]}: decode the
+                // entry PC for known CPU/flavor pairs (LC_UNIXTHREAD is
+                // the modern spelling; LC_THREAD the older one).
+                auto r = parseThreadState(c, cmdOff, cmdsize);
+                if (!r) {
+                    return Result<BinaryImage>::failure(r.error);
+                }
+                break;
+            }
             case kLcEncryptionInfo:
             case kLcEncryptionInfo64:
             case kLcDataInCode:
             case kLcBuildVersion:
-                // Deferred (see file header): flavor-specific
-                // LC_UNIXTHREAD entry state, encryption cryptid (no
+                // Deferred (see file header): encryption cryptid (no
                 // BinaryImage field), LC_DATA_IN_CODE entries, and
                 // LC_BUILD_VERSION/VERSION_MIN_* platform version
                 // stamps (no BinaryImage field).
@@ -1540,6 +1649,10 @@ Result<BinaryImage> parseThin(std::span<const uint8_t> d) {
             return Result<BinaryImage>::failure("entry point overflow");
         }
         out.entryPoints.push_back(base + c.entryoff);
+    } else if (c.haveThreadEntry) {
+        // LC_THREAD/LC_UNIXTHREAD fallback: the thread state's PC is
+        // already an absolute VA (no image-base adjustment).
+        out.entryPoints.push_back(c.threadEntryPc);
     }
     (void)cpusubtype;  // retained for future subtype-specific handling
     return Result<BinaryImage>::success(std::move(out));
