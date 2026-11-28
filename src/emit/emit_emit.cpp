@@ -30,6 +30,19 @@ struct LoopRegion {
     int latch = -1;      // block that jumps back to header (for-loop step), -1 = none
 };
 
+// Bounds for the transactional emission probes (Structurer::probeRet's
+// return-ternary arms and emitElseIf's else-if flattening): each re-emits
+// a region and rolls back on failure, so on dense branchy CFGs — e.g. a
+// function of nothing but conditional branches whose immediate
+// postdominator is the virtual exit — nested probes multiply into
+// exponential re-emission. kMaxSpecDepth caps probe->emitSeq->probe
+// nesting (also bounds recursion); the per-function specBudget_ caps the
+// total emitSeq entries spent under any probe; kMaxTernaryRegion caps the
+// combined arm-region size the ternary probe will speculate on (a region
+// that emits a lone `return <expr>;` is inherently tiny).
+constexpr int kMaxSpecDepth = 8;
+constexpr size_t kMaxTernaryRegion = 32;
+
 
 // Last line-program mark at or before `addr` (marks are address-sorted),
 // or nullptr. Shared by the label comments and the per-statement
@@ -396,6 +409,11 @@ public:
         switchEnums_ = recoverSwitchEnums(fn_);
         consumed_.assign(n, false);
         guardMerged_.clear();
+        // Speculation allowance scales with function size: legitimate
+        // ternary/else-if probes touch only small regions, so this is
+        // generous headroom — it exists to bound adversarial re-emission,
+        // not to ration normal output.
+        specBudget_ = 4096 + 32L * n;
     }
 
     std::string emit() {
@@ -752,6 +770,12 @@ private:
     std::unordered_map<int, LoopRegion> loops_;
     std::vector<bool> consumed_;
     std::set<int> guardMerged_;
+    // Speculative-emission accounting (see kMaxSpecDepth above):
+    // specDepth_ > 0 while emitSeq runs inside a transactional probe;
+    // specBudget_ is the remaining emitSeq-entry allowance under probes,
+    // initialized in the constructor. Committed emission is never charged.
+    int specDepth_ = 0;
+    long specBudget_ = 0;
     std::set<int> needLabel_;
     std::unordered_map<int, size_t> blockPos_;
     // Loop header -> decl-init exprs to fold into the `for` init clause
@@ -1331,6 +1355,10 @@ private:
     // Emits starting at cur (which the caller guarantees is fresh). Returns
     // the stop block reached, or -1 when every path ended explicitly.
     int emitSeq(int cur, const std::set<int>& stop) {
+        // Charge transactional probes against the shared budget; once it
+        // is spent the probes refuse to start, so speculation degenerates
+        // to the ordinary (always-correct) structured paths.
+        if (specDepth_ > 0) --specBudget_;
         // Skip pre-headers of unconsumed structurable loops that have a clean
         // for-loop shape: emitLoop will consume the init and emit a `for`.
         for (auto& [h, L] : loops_) {
@@ -2136,7 +2164,9 @@ private:
     // cur is the CondJump block owning the if/else; inner is the
     // region stop set (stop + join).
     bool emitElseIf(int cur, int F, const std::set<int>& inner) {
-        if (F < 0 || consumed_[F]) return false;
+        // Transactional probe (rolls back on failure): charge it against
+        // the shared speculation budget like probeRet.
+        if (F < 0 || consumed_[F] || specBudget_ <= 0) return false;
         const std::string savedOut = out_;
         const auto savedPos = blockPos_;
         const auto savedNeed = needLabel_;
@@ -2166,7 +2196,9 @@ private:
         out_ += "} else ";
         const size_t prefixEnd = out_.size();
         const size_t indent = static_cast<size_t>(depth_) * 2;
+        ++specDepth_;
         emitSeq(F, inner);
+        --specDepth_;
         const std::string text = out_.substr(prefixEnd);
         bool ok = isSingleIfStmt(text);
         if (ok) {
@@ -2437,7 +2469,8 @@ private:
             // on success, roll everything back on failure.
             const auto probeRet = [&](int b, std::string& exprOut) -> bool {
                 if (!returnsValue_ || b < 0 || b == cur || consumed_[b] ||
-                    stop.count(b)) {
+                    stop.count(b) || specDepth_ >= kMaxSpecDepth ||
+                    specBudget_ <= 0) {
                     return false;
                 }
                 const std::string savedOut = out_;
@@ -2446,7 +2479,9 @@ private:
                 const auto savedConsumed = consumed_;
                 const auto savedMerged = guardMerged_;
                 const size_t savedMarks = stmtMarks_.size();
+                ++specDepth_;
                 emitSeq(b, stop);
+                --specDepth_;
                 const std::string tail = out_.substr(savedOut.size());
                 const size_t nl = tail.find('\n');
                 bool ok = nl != std::string::npos &&
@@ -2487,66 +2522,83 @@ private:
                 if (probeRet(b, s)) return s;
                 return std::nullopt;
             };
-            // Probe both arms under one outer transaction: a successful probe
-            // keeps its consumed-block marks, so if either arm fails the whole
-            // attempt must roll back or the fallback path would skip blocks.
-            const std::string savedOut = out_;
-            const auto savedPos = blockPos_;
-            const auto savedNeed = needLabel_;
-            const auto savedConsumed = consumed_;
-            const auto savedMerged = guardMerged_;
-            const size_t savedMarks = stmtMarks_.size();
-            const auto tt = armText(T);
-            const auto ft = armText(F);
-            if (tt && ft && *tt != *ft) {
-                // Every block the probes consumed must be reachable only
-                // from inside the ternary region (or from `cur`/merged
-                // guards): an outside predecessor would later emit a `goto`
-                // onto the shared `return c ? x : y;` line — or onto a
-                // probed block that has no recorded emission position.
-                std::unordered_set<int> region;
-                region.insert(T);
-                region.insert(F);
-                for (size_t bi = 0; bi < fn_.blocks.size(); ++bi)
-                    if (consumed_[bi] && !savedConsumed[bi])
-                        region.insert(static_cast<int>(bi));
-                bool predsOk = true;
-                for (int rb : region) {
-                    // A pending `goto L_x` into any probed block can never
-                    // be satisfied: internal blocks get no blockPos_, and
-                    // T/F's position is the shared ternary return itself.
-                    if (needLabel_.count(rb)) predsOk = false;
-                    for (int p : rpreds_[rb]) {
-                        if (p != cur && !guardMerged_.count(p) &&
-                            !region.count(p)) {
-                            predsOk = false;
-                            break;
-                        }
-                    }
-                    if (!predsOk) break;
-                }
-                if (predsOk) {
-                    consumed_[T] = true;
-                    consumed_[F] = true;
-                    blockPos_[T] = out_.size();
-                    blockPos_[F] = out_.size();
-                    // Parenthesize a nested ternary arm for readability.
-                    const auto arm = [](const std::string& s) {
-                        return s.find('?') != std::string::npos ? "(" + s + ")" : s;
-                    };
-                    line("return " + cond + " ? " + arm(*tt) + " : " + arm(*ft) + ";",
-                         term.insnAddr);
-                    return -1;
-                }
-            }
-            out_ = savedOut;
-            blockPos_ = savedPos;
-            needLabel_ = savedNeed;
-            stmtMarks_.resize(savedMarks);
-            consumed_ = savedConsumed;
-            guardMerged_ = savedMerged;
+            // Arm regions for both the speculation gate and the sealed
+            // if/else check below (computed once, up front — the probe
+            // transaction restores consumed_ anyway, so the pre-probe
+            // state is what these see either way).
             const Region thenR = reach(T, -1, stop, cur);
             const Region elseR = reach(F, -1, stop, cur);
+            // The probes below re-emit whole arm regions transactionally;
+            // nested probes on dense branchy CFGs multiply into
+            // exponential re-emission, so speculate only on small combined
+            // regions while the shared budget/depth allow. A region that
+            // emits a lone `return <expr>;` is inherently tiny; larger
+            // shapes take the ordinary if/else paths, which are correct.
+            const bool mayProbe =
+                specDepth_ < kMaxSpecDepth && specBudget_ > 0 &&
+                thenR.set.size() + elseR.set.size() <= kMaxTernaryRegion;
+            std::optional<std::string> tt, ft;
+            if (mayProbe) {
+                // Probe both arms under one outer transaction: a successful
+                // probe keeps its consumed-block marks, so if either arm
+                // fails the whole attempt must roll back or the fallback
+                // path would skip blocks.
+                const std::string savedOut = out_;
+                const auto savedPos = blockPos_;
+                const auto savedNeed = needLabel_;
+                const auto savedConsumed = consumed_;
+                const auto savedMerged = guardMerged_;
+                const size_t savedMarks = stmtMarks_.size();
+                tt = armText(T);
+                ft = armText(F);
+                if (tt && ft && *tt != *ft) {
+                    // Every block the probes consumed must be reachable only
+                    // from inside the ternary region (or from `cur`/merged
+                    // guards): an outside predecessor would later emit a `goto`
+                    // onto the shared `return c ? x : y;` line — or onto a
+                    // probed block that has no recorded emission position.
+                    std::unordered_set<int> region;
+                    region.insert(T);
+                    region.insert(F);
+                    for (size_t bi = 0; bi < fn_.blocks.size(); ++bi)
+                        if (consumed_[bi] && !savedConsumed[bi])
+                            region.insert(static_cast<int>(bi));
+                    bool predsOk = true;
+                    for (int rb : region) {
+                        // A pending `goto L_x` into any probed block can never
+                        // be satisfied: internal blocks get no blockPos_, and
+                        // T/F's position is the shared ternary return itself.
+                        if (needLabel_.count(rb)) predsOk = false;
+                        for (int p : rpreds_[rb]) {
+                            if (p != cur && !guardMerged_.count(p) &&
+                                !region.count(p)) {
+                                predsOk = false;
+                                break;
+                            }
+                        }
+                        if (!predsOk) break;
+                    }
+                    if (predsOk) {
+                        consumed_[T] = true;
+                        consumed_[F] = true;
+                        blockPos_[T] = out_.size();
+                        blockPos_[F] = out_.size();
+                        // Parenthesize a nested ternary arm for readability.
+                        const auto arm = [](const std::string& s) {
+                            return s.find('?') != std::string::npos ? "(" + s + ")" : s;
+                        };
+                        line("return " + cond + " ? " + arm(*tt) + " : " + arm(*ft) + ";",
+                             term.insnAddr);
+                        return -1;
+                    }
+                }
+                out_ = savedOut;
+                blockPos_ = savedPos;
+                needLabel_ = savedNeed;
+                stmtMarks_.resize(savedMarks);
+                consumed_ = savedConsumed;
+                guardMerged_ = savedMerged;
+            }
             if (thenR.valid && elseR.valid && disjoint(thenR.set, elseR.set) &&
                 sealed(thenR) && sealed(elseR)) {
                 // Both arms are sealed regions ending at the virtual exit —

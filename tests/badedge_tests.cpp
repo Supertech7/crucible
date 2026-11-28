@@ -199,6 +199,102 @@ std::string emitReducible() {
     return dc::emitFunction(fn, elf).text;
 }
 
+// ---------------------------------------------------------------------------
+// Fixture 3: dense forward-branch "soup" — the fuzzer-found emitProgram
+// hang (x64 `jcc`-only mutant stream). Dozens of statement-free CondJump
+// blocks whose two arms overlap heavily and whose immediate postdominator
+// is the virtual exit: the return-ternary speculation (probeRet) used to
+// re-emit nested arm regions transactionally with no bound, multiplying
+// into exponential work. The speculation bounds must make emission
+// terminate; the output degrades to ordinary if/goto structuring.
+//
+//   b0..b31:   if (a0 > 0) goto b[k+32] else goto b[k+1]   (both in range)
+//   b32..b70:  if (a1 > 0) goto <outside> else goto b[k+1] (exit edge ->
+//              virtual-exit postdominator for the whole prefix)
+//   b71:       return a0
+// ---------------------------------------------------------------------------
+std::string emitDenseBranchSoup() {
+    ElfFile elf;
+    Function fn;
+    fn.name = "soup";
+    fn.address = 0x1000;
+    fn.size = 0x200;
+    fn.entry = 0;
+    constexpr int kBranch = 32;  // leading overlapping CondJump blocks
+    constexpr int kChain = 40;   // trailing chain links carrying exit edges
+    const int n = kBranch + kChain;
+    for (int k = 0; k < n; ++k) {
+        BasicBlock b = blk(k, 0x1000 + 4 * k, 0x1004 + 4 * k);
+        if (k < kBranch) {
+            b.term.kind = TermKind::CondJump;
+            b.term.cond = gt0(dc::rv::A0);
+            b.term.target = 0x1000 + 4 * (k + kBranch);
+            b.term.fallthrough = 0x1000 + 4 * (k + 1);
+            b.succ = {k + kBranch, k + 1};
+        } else if (k + 1 < n) {
+            b.term.kind = TermKind::CondJump;
+            b.term.cond = gt0(dc::rv::A1);
+            b.term.target = 0xF000 + 4 * k;  // outside the function
+            b.term.fallthrough = 0x1000 + 4 * (k + 1);
+            b.succ = {k + 1};
+        } else {
+            b.term.kind = TermKind::Return;
+            b.term.retVal = reg(dc::rv::A0);
+        }
+        fn.blocks.push_back(b);
+    }
+    return dc::emitFunction(fn, elf).text;
+}
+
+// ---------------------------------------------------------------------------
+// Fixture 4: nested return diamond — the speculation the bounds must NOT
+// break. Every path returns, so each CondJump's postdominator is the
+// virtual exit and the ternary probe is the intended path:
+//
+//   b0: if (a0 > 0) goto b1 else goto b4
+//   b1: if (a1 > 0) goto b2 else goto b3
+//   b2: return 1        b3: return 2        b4: return 3
+//
+// Expect a single `return c ? (c1 ? 1 : 2) : 3;`-style line.
+// ---------------------------------------------------------------------------
+std::string emitNestedReturnTernary() {
+    ElfFile elf;
+    Function fn;
+    fn.name = "tern";
+    fn.address = 0x2000;
+    fn.size = 0x40;
+    fn.entry = 0;
+
+    auto b0 = blk(0, 0x2000, 0x2004);
+    b0.term.kind = TermKind::CondJump;
+    b0.term.cond = gt0(dc::rv::A0);
+    b0.term.target = 0x2004;      // b1
+    b0.term.fallthrough = 0x2010; // b4
+    b0.succ = {1, 4};
+
+    auto b1 = blk(1, 0x2004, 0x2008);
+    b1.term.kind = TermKind::CondJump;
+    b1.term.cond = gt0(dc::rv::A1);
+    b1.term.target = 0x2008;      // b2
+    b1.term.fallthrough = 0x200c; // b3
+    b1.succ = {2, 3};
+
+    auto b2 = blk(2, 0x2008, 0x200c);
+    b2.term.kind = TermKind::Return;
+    b2.term.retVal = imm(1);
+
+    auto b3 = blk(3, 0x200c, 0x2010);
+    b3.term.kind = TermKind::Return;
+    b3.term.retVal = imm(2);
+
+    auto b4 = blk(4, 0x2010, 0x2014);
+    b4.term.kind = TermKind::Return;
+    b4.term.retVal = imm(3);
+
+    fn.blocks = {b0, b1, b2, b3, b4};
+    return dc::emitFunction(fn, elf).text;
+}
+
 }  // namespace
 
 int main() {
@@ -224,6 +320,27 @@ int main() {
     CHECK(red.find("goto L_") == std::string::npos);
     CHECK(red.find("while") != std::string::npos ||
           red.find("for (") != std::string::npos);
+
+    // Fixture 3: the dense branch soup must terminate (pre-fix this spun
+    // forever in the structurer's ternary speculation) and still emit a
+    // body containing the return.
+    const std::string soup = emitDenseBranchSoup();
+    std::fprintf(stderr, "=== dense branch soup (%zu bytes) ===\n%.600s\n",
+                 soup.size(), soup.c_str());
+    CHECK(!soup.empty());
+    CHECK(soup.find("return") != std::string::npos);
+
+    // Fixture 4: small nested return diamond — speculation still applies,
+    // collapsing the whole function to a single ternary return.
+    const std::string tern = emitNestedReturnTernary();
+    std::fprintf(stderr, "=== nested ternary ===\n%s\n", tern.c_str());
+    CHECK(tern.find("return") != std::string::npos);
+    CHECK(tern.find('?') != std::string::npos);
+    int returns = 0;
+    for (size_t p = tern.find("return"); p != std::string::npos;
+         p = tern.find("return", p + 1))
+        ++returns;
+    CHECK(returns == 1);
 
     if (failures == 0) std::printf("dc_badedge_tests: all checks passed\n");
     return failures == 0 ? 0 : 1;
