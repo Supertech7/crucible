@@ -383,25 +383,25 @@ flowchart LR
 
 | Capability Area | Ghidra 12.2 / IDA 9.5 Benchmark | Current Status in `F:\Projects\decompiler` | Target Phase |
 | :--- | :--- | :--- | :---: |
-| **Core Binary Loaders** | ELF, PE, Mach-O, Raw, IHex, S-Rec, Archives | ELF32 LE + Raw (`--raw`) only | **Phase 1** |
-| **Mainstream ISAs** | x86/64, ARM/AArch64, RV32/64 | RV32IMAFDC+Z* only | **Phase 2** |
+| **Core Binary Loaders** | ELF, PE, Mach-O, Raw, IHex, S-Rec, Archives | ELF32+ELF64 LE (RV64/x64/ARM64), PE32/+, Mach-O thin/fat, Raw, IHex, S-Rec via `--image`; ar/.a parser (`src/archive.cpp`) | **Phase 1** |
+| **Mainstream ISAs** | x86/64, ARM/AArch64, RV32/64 | RV32, RV64, x86-64, AArch64 native `IArchBackend`s (Tier-1); SLEIGH bridge not started | **Phase 2** |
 | **Long-Tail / MCU ISAs** | SLEIGH (30+ ISAs) / IDA 70+ families | None | **Phase 2 (SLEIGH)** |
-| **Persistent Interactive DB** | Ghidra DB / IDA IDB + Undo/Redo | Stateless `.dcproj` metadata dump | **Phase 1** |
-| **Disassembler + Patching** | Recursive descent, XREFs, multi-line assembler | Transient `BasicBlock::disasm`, data `--xrefs` | **Phase 1** |
-| **IR & SSA Optimization** | High P-Code / Microcode + RulePool + Re-SSA | 3-addr IR + 1-shot SSA + 10k-LOC `passes.cpp` | **Phase 0 & 3** |
-| **Type Lattice & Structs** | `TypeFactory`, C header parser, bitfields, PDB | Scalar + DWARF + heuristic structs/bitfields | **Phase 3** |
-| **Switch & Indirect Calls** | `EmulateFunction::emulatePath` + `GuardRecord` | Guard intervals + mask bounds + PIC tables | **Phase 3** |
-| **Control-Flow Structuring** | Iterative `CollapseStructure` + `TraceDAG` | Single-pass `Structurer` in `emit.cpp` | **Phase 3** |
-| **HLL & Debug Info** | DWARF5, PDB, C++ RTTI, Rust, Go, Swift | DWARF2–5 only | **Phase 3** |
-| **Interactive Multi-View UI** | Qt 6 (IDA) / CodeBrowser (Ghidra) + Sync | CLI + thin 309-LOC VS Code extension | **Phase 4** |
-| **Call/Xref Graphs & Pathfinder** | CFG, Call Graph, Xrefs Graph, Pathfinder | CLI `--dot`, `--path`, `--list-callees/callers` | **Phase 1 & 4** |
-| **Integrated Debugger** | GDB/LLDB/WinDbg + TraceRMI + Time-Travel | Batch RV32 `--emulate` only | **Phase 5** |
-| **Cross-Arch Emulation** | P-Code / JIT Emulator + `Emulate Function` | RV32 concrete interpreter (`interp.cpp`) | **Phase 5** |
-| **Library Sig & Similarity** | FLIRT 2.0 / FID + BSim + Version Tracking | Raw FNV-1a `--fid` hash only | **Phase 6** |
+| **Persistent Interactive DB** | Ghidra DB / IDA IDB + Undo/Redo | `.reproj` SQLite DB + `.reops` op-log + undo/redo (`--reproj`, `--db-*`) | **Phase 1** |
+| **Disassembler + Patching** | Recursive descent, XREFs, multi-line assembler | re-gui linear/CFG disasm; `--db-asm`/`--db-patch-hex` patch ops; db `byte_patches` | **Phase 1** |
+| **IR & SSA Optimization** | High P-Code / Microcode + RulePool + Re-SSA | IR v2 shared across arches; SSA + split `passes/` modules | **Phase 0 & 3** |
+| **Type Lattice & Structs** | `TypeFactory`, C header parser, bitfields, PDB | TypeFactory lattice, DWARF4/5 structs/bitfields/locs/enums, PDB publics/procs, `.retypes` archives | **Phase 3** |
+| **Switch & Indirect Calls** | `EmulateFunction::emulatePath` + `GuardRecord` | Guard intervals + mask bounds + PIC tables + compare-chain/guard-chain proofs | **Phase 3** |
+| **Control-Flow Structuring** | Iterative `CollapseStructure` + `TraceDAG` | Single-pass structurer in `emit.cpp` (still partial on complex flow) | **Phase 3** |
+| **HLL & Debug Info** | DWARF5, PDB, C++ RTTI, Rust, Go, Swift | DWARF4/5 (+loclists, enums), PDB names/sigs, Go pclntab, Rust fingerprints; no RTTI/Swift | **Phase 3** |
+| **Interactive Multi-View UI** | Qt 6 (IDA) / CodeBrowser (Ghidra) + Sync | `re-gui` Qt6 workstation + VS Code extension (decompile/disasm/xrefs/emu/goto-def) | **Phase 4** |
+| **Call/Xref Graphs & Pathfinder** | CFG, Call Graph, Xrefs Graph, Pathfinder | CLI `--dot`/`--path`/`--list-*`, RPC graph methods, re-gui CFG view | **Phase 1 & 4** |
+| **Integrated Debugger** | GDB/LLDB/WinDbg + TraceRMI + Time-Travel | `--gdb` RSP stub (RV32/AArch64/x86-64) + `--trace`/`--replay`/`--rewind` | **Phase 5** |
+| **Cross-Arch Emulation** | P-Code / JIT Emulator + `Emulate Function` | RV32 interpreter + `Arm64Emu`/`X64Emu` lifted-IR engines; exec difftests vs Unicorn | **Phase 5** |
+| **Library Sig & Similarity** | FLIRT 2.0 / FID + BSim + Version Tracking | `--fid` FNV-1a + `--sig`/`--sig-build` DCSG corpus + `--diff` BSim | **Phase 6** |
 | **Deobfuscation** | gooMBA (MBA + SMT), unflattening, string decode | Algebraic folds only | **Phase 6** |
-| **Scripting & Headless** | PyGhidra / IDAPython / `idalib` / SARIF | CLI + C++ `libdc` | **Phase 7** |
-| **AI / Agentic MCP** | IDA MCP & Assist / GhidraMCP | Working stdio MCP server (`src/mcp.cpp`) | **Phase 7 (Upgrade)** |
-| **Team Collaboration** | Ghidra Server / IDA Teams + Private Lumina | None | **Phase 7 (Optional)** |
+| **Scripting & Headless** | PyGhidra / IDAPython / `idalib` / SARIF | CLI + `libdc` + `--rpc` JSON daemon + `--mcp` MCP server | **Phase 7** |
+| **AI / Agentic MCP** | IDA MCP & Assist / GhidraMCP | Working stdio MCP server (`src/mcp.cpp`) with in-process sessions | **Phase 7 (Upgrade)** |
+| **Team Collaboration** | Ghidra Server / IDA Teams + Private Lumina | `re-collab` + `.reops` op-log sync (LWW conflict resolution) | **Phase 7 (Optional)** |
 
 ---
 

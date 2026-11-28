@@ -1,7 +1,9 @@
 # RISC-V Decompiler — VS Code Extension
 
-Client over the [`riscv-decomp`](../README.md) CLI/daemon. Decompiles RV32IMC/RVC
-ELF binaries to pseudo-C without modifying the decompiler itself.
+Client over the [`riscv-decomp`](../README.md) CLI/daemon. Decompiles
+binaries to pseudo-C without modifying the decompiler itself — primarily
+RV32IMC/RVC ELF, plus whatever `--image` formats/arches the daemon loads
+(ELF64 RV64/x86-64/AArch64, PE, Mach-O, raw).
 
 ## Architecture
 
@@ -22,7 +24,10 @@ transport:
    (`riscvDecomp.rpcTimeoutMs`, default 5 s), daemon exits reject pending
    requests and trigger a respawn (max 3 consecutive failures, then permanent
    CLI fallback). Methods: `inventory`, `decompile`, `disasm`, `xrefs`,
-   `callers`, `callees`, `emulate`, `rename`, `setType`, plus the live
+   `callers`, `callees`, `emulate`, `rename`, `setType`, `ping`, the
+   read-only queries `search`, `objects`, `strings`, `fid`, `refs`,
+   `path`, `dot`, `loadProject`, `saveProject`, the navigation pair
+   `lookup`/`locate`, and the live
    emulation session methods `emuOpen`/`emuStep`/`emuRun`/`emuRegs`/
    `emuMemRead`/`emuMemWrite`/`emuReset`/`emuClose` (daemon-only — they
    have no CLI fallback). Text methods may
@@ -51,6 +56,13 @@ transport:
   open panels for the last selected function.
 - **Decompile Symbol at Cursor** — resolves the word/selection under the
   editor cursor (exact match, then unique substring) to a function.
+- **Go to Definition** (`riscvDecomp.gotoDefinition`, and
+  Ctrl/Cmd+click on a function name inside a decompile panel) — resolves
+  the symbol through the daemon's `lookup` method to `{name, addr, size}`
+  plus DWARF/project `file`/`line` when available: opens the source
+  location when present, otherwise decompiles the target function. On
+  the CLI transport `lookup`/`locate` are resolved client-side from
+  `--json` inventory output (no source locations).
 - **Rename Symbol at Cursor** — same symbol resolution, then prompts for
   the new name only and applies the standard rename override (workspace
   state + daemon `rename` + optional `.reproj` push).
@@ -106,7 +118,8 @@ All commands live under the **RISC-V Decomp** category. Tree items expose
 Decompile / Decompile+Callees / Disassemble / Xrefs / Rename / Set Type /
 Emulate / Emulate Live Session / Show Call Hierarchy / Decompile-at-item
 in the context menu; the editor context menu has
-Decompile Symbol at Cursor, Rename Symbol at Cursor, Disassemble and Xrefs.
+Decompile Symbol at Cursor, Go to Definition, Rename Symbol at Cursor,
+Disassemble and Xrefs.
 
 ## Setup
 
@@ -152,5 +165,8 @@ daemon death → respawn → CLI fallback, and the pure CLI path.
 - Overrides are stored in VS Code workspace state (not the `.dcproj` project
   format); use `--save`/`--load` on the CLI for portable project files.
 - `.elf` files inside `node_modules`/`.git` are ignored.
-- DAP debug integration is not yet wired; the decompiler exposes `--emulate`
-  for function-level execution and a GDB stub is a separate workstream.
+- DAP debug integration is not yet wired; the decompiler exposes
+  `--emulate`/`--replay`/`--rewind` for function-level execution and a
+  `--gdb PORT` Remote Serial Protocol stub (RV32, AArch64, x86-64) for
+  external debugger clients — neither is surfaced as a VS Code debug
+  session yet.

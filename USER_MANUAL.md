@@ -1,7 +1,11 @@
 # riscv-decomp User Manual
 
-`riscv-decomp` is a command-line decompiler for **RV32IMC/RVC** 32-bit
-RISC-V ELF binaries (plus raw firmware blobs). It lifts machine code to an
+`riscv-decomp` is a command-line decompiler. Its primary path handles
+**RV32IMC/RVC** 32-bit RISC-V ELF binaries (plus raw firmware blobs); a
+generic `--image` loader additionally accepts ELF64 (RV64, x86-64,
+AArch64), PE, Mach-O, Intel HEX, S-Record, and flat raw images — all four
+architectures (RV32, RV64, x86-64, AArch64) have decode/lift backends.
+It lifts machine code to an
 internal IR, runs SSA construction and optimization passes, recovers control
 flow, and emits readable pseudo-C — with no external dependencies.
 
@@ -20,7 +24,7 @@ log see `Features/README.md` (architecture deep-dive) and `BUG_FIXES.md`
 ```powershell
 cmake -S . -B build-msvc -G Ninja
 cmake --build build-msvc
-ctest --test-dir build-msvc          # 148 tests
+ctest --test-dir build-msvc          # 224 tests
 ```
 
 The binary is `build-msvc/riscv-decomp.exe`. Test fixture:
@@ -43,6 +47,10 @@ The binary is `build-msvc/riscv-decomp.exe`. Test fixture:
 
 # Write output to a file
 .\riscv-decomp.exe --func main --output main.c sample.elf
+
+# Non-RISC-V / 64-bit input goes through the generic image loader
+.\riscv-decomp.exe --image --list prog.exe        # PE x86-64
+.\riscv-decomp.exe --image --func main a64.elf    # ELF64 AArch64
 ```
 
 Without `--func`/`--all`, a single-function binary decompiles directly and a
@@ -56,8 +64,31 @@ multi-function binary prints the function list.
 
 | Flag | Description |
 |---|---|
-| `<elf>` | Positional path to an ELF32 RISC-V binary (the only required argument). |
-| `--raw ADDR` | Treat the input as a flat binary/firmware blob loaded at `ADDR` (`0x`-hex or decimal). The whole file becomes one executable section; entry defaults to `ADDR`. Stripped-style discovery supplies `sub_<hex>` names — all other modes work. |
+| `<elf>` | Positional path to an input binary. Without `--image` this must be an ELF32 little-endian RISC-V binary (the only required argument). With `--image`, any supported container/raw format loads (see the format matrix below). |
+| `--image` | Treat the input as a generic binary image via the format-agnostic loader instead of the ELF32-only path: ELF64 (RV64/x86-64/AArch64), PE32/PE32+, Mach-O (thin and fat), Intel HEX, S-Record. Combines with `--raw ADDR`. `--image` also accepts ELF32 input (a reduced-feature path through `ImageProgramView`). A number of ELF32-only features are rejected with `--image`: `--load`/`--save`, `--trace`/`--replay`/`--rewind`, `--search`/`--search-in`, `--xrefs`/`--refs`, `--list-callees`/`--list-callers`/`--path`/`--dot`/`--transitive`, `--db-decompile`. |
+| `--arch NAME` | With `--image --raw`: declare the architecture of a flat binary — `rv32` (default), `rv64`, `x86`, `x64`/`x86-64`, `arm`, `arm64`/`aarch64`. Container formats carry their own arch; this hint only applies to headerless raw input. |
+| `--raw ADDR` | Treat the input as a flat binary/firmware blob loaded at `ADDR` (`0x`-hex or decimal). The whole file becomes one executable section; entry defaults to `ADDR`. Stripped-style discovery supplies `sub_<hex>` names — all other modes work. With `--image`, `--arch` selects the decode/lift backend. |
+
+**Loader format matrix** (`BinaryImage::load`, i.e. `--image` and the
+`--diff` fallback chain):
+
+| Format | Loader | Architectures |
+|---|---|---|
+| ELF32 LE (`ET_EXEC`/`ET_DYN`) | `ElfFile` + `fromElf` | RV32 (primary path, no `--image` needed) |
+| ELF64 LE (`ET_EXEC`/`ET_DYN`/`ET_REL`) | `loadElf64` | RV64, x86-64 (`EM_X86_64`), AArch64 (`EM_AARCH64`) |
+| PE32 / PE32+ | `loadPe` | i386→x86, x64, ARM, ARM64 (per COFF machine) |
+| Mach-O thin + fat/universal | `loadMachO` | arm64 > x86_64 > arm64e > i386 slice ranking |
+| Intel HEX / S-Record | `loadIntelHex` / `loadSRecord` | RV32 (firmware formats; entry from IHEX 03/05, SREC S7–S9) |
+| Flat binary | `loadRawImage` (`--raw`) | `--arch` hint, default RV32 |
+
+Decompilation needs a registered `IArchBackend`: RV32, RV64, x86-64, and
+AArch64 all decompile through `--image`. PE `.pdata` unwind entries
+(with `.xdata` UNWIND_INFO flags and load-config Guard-CF/SafeSEH
+function tables as extra candidates) and Mach-O `LC_FUNCTION_STARTS`
+supply a function inventory on stripped binaries, alongside the usual
+traversal discovery.
+ELF64 relocations are recorded but not yet applied; big-endian ELF64 is
+rejected.
 
 ### Inventory and inspection
 
@@ -108,10 +139,71 @@ candidate; unresolvable sites appear as `?indirect?` nodes.
 
 | Flag | Description |
 |---|---|
-| `--emulate FUNC [ARG ...]` | Execute `FUNC` (name, `0x`-hex, or decimal — a bare entry-point address works) in the built-in RV32IMC interpreter and print `a0`. Up to 8 numeric args map to `a0..a7`; `ra` halts at a sentinel; `sp` gets a private 64 KiB stack. Step budget: 10M instructions. Faults print `error: emulation faulted at pc=0x...`. |
+| `--emulate FUNC [ARG ...]` | Execute `FUNC` (name, `0x`-hex, or decimal — a bare entry-point address works) in the target architecture's built-in interpreter and print the ABI return register (`a0` on RV32, `x0` on AArch64, `rax` on x86-64). Up to 8 numeric args map to the ABI argument registers (`a0..a7` / `x0..x7` / SysV `rdi,rsi,rdx,rcx,r8,r9`); `ra`/`x30`/return address halts at a sentinel; `sp` gets a private stack. Step budget: 10M instructions. Faults print `error: emulation faulted at pc=0x...`. |
+| `--trace FILE` | With `--emulate` (ELF32 path only): record the run's execution trace and write it as a `.retrace` file (full trace mode, 4096-record ring). |
+| `--replay FILE` | With `--emulate` (ELF32 path only): load a `.retrace`, re-run the target to its end state, install the trace ring, and print a summary (records/capacity/baseSteps/entryPc). |
+| `--rewind N` / `--rewind-to ADDR` | With `--replay`: step back `N` records (printing pc/steps) or rewind to the most recent record at `ADDR`. |
 
-The interpreter covers the full integer/bitmanip/atomic/CSR/FP decode space.
-`ecall`/`ebreak` stop execution (no OS syscall emulation).
+Engine coverage by input:
+
+| Input | Engine |
+|---|---|
+| ELF32 RISC-V (incl. `--raw`) | RV32IMC interpreter (`src/interp.cpp`) |
+| `--image` AArch64 (ELF64/Mach-O/PE/raw `--arch arm64`) | `Arm64Emu` lifted-IR engine — integer + 128-bit AdvSIMD/NEON vector |
+| `--image` x86-64 (ELF64/Mach-O/PE/raw `--arch x64`) | `X64Emu` lifted-IR engine — integer, XMM, AVX/AVX2/AVX-512 (EVEX) |
+| `--image` RV32 ELF/raw | same RV32 interpreter, reloaded through `ElfFile` |
+| RV64, x86-32, ARM-32, IHex/S-Record `--image` | no engine — rejected cleanly |
+
+The RV32 interpreter covers the full integer/bitmanip/atomic/CSR/FP decode
+space. `ecall`/`ebreak` stop execution (no OS syscall emulation); the
+64-bit engines likewise stop on syscall/trap instructions. Remaining
+coverage gaps are listed under *Known limitations* (§9).
+
+### GDB stub
+
+| Flag | Description |
+|---|---|
+| `--gdb PORT` | Start a GDB Remote Serial Protocol server on `127.0.0.1:PORT` (`0` = ephemeral port) instead of decompiling. The input loads exactly like `--emulate` and the engine is primed at the `--emulate`/`--func` target (or the entry point when neither is given; trailing `--emulate` args still fill the ABI argument registers). Single client; the server exits on detach/kill/EOF. Connect with `gdb -ex 'target remote :PORT'` — the input path is reported over `qXfer:exec-file:read`. Cannot be combined with `--mcp`/`--rpc`. |
+
+Supported architectures: **RV32** (ELF32 path, or `--image` ELF32/raw),
+**AArch64** and **x86-64** (require `--image`; PE/Mach-O/ELF64/raw all
+work). Each engine is adapted through the `GdbEmu` interface
+(`src/gdbemu_adapters.cpp`) with a per-architecture register layout
+advertised via `qXfer:features` — AArch64 uses the
+`org.gnu.gdb.aarch64` target description (x0–x30, sp, pc, pstate with
+NZCV), x86-64 the standard amd64 layout (GPRs, rip, eflags, segment regs,
+i387/fpu state stubbed to zero, xmm0–xmm15 + mxcsr). RV64 and other
+`--image` arches have no stub support and fail cleanly.
+
+### Headless RPC daemon
+
+| Flag | Description |
+|---|---|
+| `--rpc` | Run as a headless daemon for the VS Code extension: newline-delimited JSON requests `{"id":N,"method":M,"params":{...}}` on stdin, `{"id":N,"result":...}` or `{"id":N,"error":{"message":...}}` on stdout. An optional positional path (and `--raw`) becomes the default binary for calls that omit `params.elf`. |
+
+Methods: `inventory`, `decompile`, `disasm`, `xrefs`, `callers`,
+`callees`, `emulate`, `rename`, `setType`, `ping`, plus the read-only
+query surface `search`, `objects`, `strings`, `fid`, `refs`, `path`,
+`dot`, `loadProject`, `saveProject`, the navigation pair `lookup`
+(name/address → `{name,addr,size[,file,line]}`) and `locate`
+(address → containing function), and the live-emulation session:
+
+| Method | Params → result |
+|---|---|
+| `emuOpen` | `{elf, func?\|addr?\|entry?, args?, rawBase?, arch?}` → `{ok, arch, entry, pc, halted, regions[]}`; primes a live session (RV32 ELF/raw, AArch64, x86-64) |
+| `emuStep` | `{elf, n?}` → step up to `n` instructions (default 1) |
+| `emuRun` | `{elf, maxSteps?}` → run to halt/fault/syscall/unsupported |
+| `emuRegs` | `{elf}` → architectural register dump |
+| `emuMemRead` | `{elf, addr, len?}` → `{addr, len, data}` (hex bytes) |
+| `emuMemWrite` | `{elf, addr, data}` or `{addr, value, size}` → write memory |
+| `emuReset` | `{elf, entry?, args?}` → re-prime at entry |
+| `emuClose` | `{elf}` → close the session |
+
+Step/run results carry `{stop, rc, pc, steps[, ret, error]}`; `stop`
+codes match the engines' `step()` convention (1 halt, −1 fault, −2
+step budget, −3 syscall/exception, −4 unsupported instruction). One
+emu session per ELF; `emuOpen` replaces any live session. See
+`vscode/README.md` for the client.
 
 ### Interactive refinement
 
@@ -239,10 +331,22 @@ Binaries built with `-g` are parsed automatically — no flags needed:
 - `.debug_line` → `file:line` marks on labels and declarations.
 - Indexed forms (`strx*`, `addrx*`, `loclistx`, `rnglistx`) resolve through
   the DWARF5 contribution tables.
+- **Location lists**: `.debug_loc`/`.debug_loclists` entries select the
+  location covering each PC range; a semantic `DW_OP_*` evaluator resolves
+  `fbreg`/`breg`/`call_frame_cfa`/register locations (including
+  `DW_AT_frame_base` in both exprloc and loclist form), and provably
+  whole-object `DW_OP_piece`/`DW_OP_bit_piece` composites collapse to a
+  single slot. Register locations are only trusted when they cover ~the
+  whole function.
+- **Enums**: named `DW_TAG_enumeration_type` DIEs recover their
+  enumerator names/values; matching case labels print enumerator names
+  and used enums get `enum Tag { ... };` declarations.
 
-Not supported: split-DWARF (`.dwp`); the offending compile unit is skipped,
-never fatal. Computed-value location expressions (`DW_OP_entry_value`,
-`DW_OP_piece`, etc.) are skipped.
+Not supported: split-DWARF (`.dwp`); the offending compile unit is
+skipped, never fatal. `DW_OP_entry_value` locations (function-entry
+values, unsafe as whole-function slots), split/composite locations that
+don't provably tile one object, dereferences, and other computed-value
+expressions are skipped.
 
 `--load` project files carry the same metadata forward for binaries without
 `-g`.
@@ -307,7 +411,19 @@ The `mcp_server` ctest (`tests/check_mcp.py`) exercises a full session.
 
 ## 8. Supported ISA
 
-- **Base**: RV32I + compressed (RV32C/RVC) + M extension.
+Decompilation backends (decode → lift → shared IR pipeline):
+
+- **RV32IMC/RVC** — the primary path (ELF32 input, no flags). Base RV32I +
+  compressed (RV32C/RVC) + M extension.
+- **RV64** — `--image` ELF64 `EM_RISCV` images (LP64 descriptor; integer
+  only — the F/D extension is rejected).
+- **x86-64** — `--image` ELF64 `EM_X86_64`, PE x64, Mach-O x86_64 slices,
+  or `--raw --arch x64` (Zydis decode, EVEX/AVX-512 lift).
+- **AArch64** — `--image` ELF64 `EM_AARCH64`, PE ARM64, Mach-O arm64
+  slices, or `--raw --arch arm64` (ARMv8 decode/lift).
+
+RV32 detail:
+
 - **Bitmanip**: Zba/Zbb/Zbs/Zbc/Zbkb/Zbkx/Zbp (incl. `xperm.n/b/h` —
   funct3=6 is unratified Zbp draft, decoded with draft mnemonics),
   Zicond, `slli.uw`/`add.uw`/`shNadd.uw`.
@@ -315,11 +431,47 @@ The `mcp_server` ctest (`tests/check_mcp.py`) exercises a full session.
 - **FP**: RV32F + RV32D (params, returns, `fcvt`, FMA, loads/stores).
 - **Privileged**: Zicsr CSR ops, `ecall`/`ebreak`/`mret`/`sret`/`uret`/`wfi`/
   `fence.i` markers.
-- **Not supported**: RV64, non-RISC-V architectures, custom-ISA plugins.
+- **Not supported**: RV32 vector, compressed-FP, RV64-only forms on the
+  ELF32 path, non-RISC-V architectures on the default path, custom-ISA
+  plugins.
+
+## 9. Known limitations
+
+What is still opaque or partial today:
+
+- **x86-64 emulation**: x87/MMX state is not modeled (GDB stub reads
+  return 0); `>64`-bit multiply/divide and high-byte register (`ah`…)
+  forms are unsupported; **MVEX** (Xeon Phi) stays rejected — EVEX
+  models all 32 vector lanes. Syscall/trap instructions stop the run.
+- **AArch64 emulation**: 128-bit AdvSIMD/NEON is supported, but part of
+  the vector/FP16 lane space is still opaque — several vector op groups,
+  FP16 three-same forms, permute/indexed-insert variants, FP estimate
+  ops, and wide (>128-bit) ops report "unsupported" and halt the run.
+  Exclusive load/store pairs (`ldxr`/`stxr` family), CAS, and LSE
+  atomics execute their memory access but there is **no reservation
+  monitor** — single-hart semantics only, so `stxr` cannot genuinely
+  fail and cross-hart exclusion is unmodeled.
+- **RV64**: decompiles through `--image`, but has no `--emulate` or
+  `--gdb` engine; ELF64 relocations are recorded, not applied.
+- **ELF64 big-endian**, split-DWARF (`.dwp`), PE Rich header /
+  ARM64EC / reloc application, Mach-O `LC_UNIXTHREAD`/encryption/
+  non-PTR_64 chained fixups: rejected or deferred.
+- **`--image` reduced feature set**: `--load`/`--save`, `--search`,
+  `--xrefs`/`--refs`, call-graph query flags, `--db-decompile`, and
+  trace/replay are ELF32-path only (see the `--image` flag row).
+- **PE/Mach-O metadata depth**: TLS callbacks, bound imports, and
+  forwarded exports are recovered, but there is no reloc application
+  and no PDB/CodeView *type* recovery beyond publics/procedures names
+  and signatures (real-world PDB module streams are parsed for the
+  function inventory).
+- **GDB stub**: single client, no multi-thread awareness, no
+  watchpoints beyond the implemented packet subset, no reverse
+  execution (use `--replay`/`--rewind` for RV32 traces).
+- Output remains pseudocode — see §4 for the recompilation caveats.
 
 ---
 
-## 9. Troubleshooting
+## 10. Troubleshooting
 
 | Symptom | Likely cause / fix |
 |---|---|
@@ -330,24 +482,28 @@ The `mcp_server` ctest (`tests/check_mcp.py`) exercises a full session.
 | `/* WARNING: decode halted at 0x... */` | Undecodable bytes mid-function; output may be incomplete. |
 | `?indirect?` in call graph | Indirect call with no provable target set. |
 | `--load` fingerprint warning | The ELF changed since `--save`; metadata may not line up — re-`--save` or accept stale names. |
-| `--emulate` faults | Unmapped access, bad args, or runaway past the 64 KiB stack; check `pc=` in the error. |
+| `--emulate` faults | Unmapped access, bad args, or runaway past the private stack; check `pc=` in the error. |
 | `--emulate` "exceeded step budget" | Infinite loop or very long computation; budget is 10M steps. |
+| `--image` "unsupported architecture" / "no decompile backend" | The image arch has no registered backend (x86-32, ARM-32); only RV32/RV64/x86-64/AArch64 decompile. |
+| `--image` rejects a flag | Listed ELF32-only features don't apply to the generic path; drop `--image` for ELF32 input or omit the flag. |
+| `--gdb` "no GDB stub support" | RV64 and non-RV32/64-bit `--image` arches have no stub; use RV32 ELF, or `--image` AArch64/x86-64. |
 
 Exit codes: `0` success, `1` resolution/emulation failure, `2` usage or
 input error.
 
 ---
 
-## 10. Testing
+## 11. Testing
 
-`ctest --test-dir build-msvc` runs 148 tests: unit tests (`dc_tests`),
+`ctest --test-dir build-msvc` runs 224 tests: unit tests (`dc_tests`),
 DWARF parser tests (`dc_dwarf_tests`), per-function end-to-end
 decompilation checks, switch/jump-table fixtures, stripped-binary
 discovery, call-graph queries, `--jobs` determinism, `--emulate`,
-`--raw`, project save/load round-trips, and the `mcp_server` session test.
-
-A `differential` test additionally cross-checks decompiled logic against
-the interpreter when a C toolchain (gcc/g++) is available.
+`--raw`, `--image` loader/emulator coverage, GDB-stub and RPC-daemon
+checks, project save/load round-trips, the `mcp_server` session test,
+and per-architecture execution difftests (`rv32`/`rv64`/`arm64`/`x64`
+`*_exec_difftest` — each engine checked against an independent
+Unicorn-oracle run where available).
 
 ---
 
