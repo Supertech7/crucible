@@ -35,6 +35,14 @@
 //   ArchiveFile members       memberBytes/memberPath sweep on parse hits
 //   PdbFile read surface      streams/modules/C13 lines/types/typeName/
 //                             collectImageFunctions on parse hits
+//   Arm64Emu/X64Emu stepping  mutant bytes mapped as an instruction
+//                             stream, decode -> lift -> exec (bounded),
+//                             incl. EVEX masked-store/scatter encodings;
+//                             ELF64 X64/AARCH64 images get their exec
+//                             segment stepped too (loadElf64 e_machine)
+//   Arm64GdbEmu/X64GdbEmu     GdbEmu adapter reg/mem/step glue plus a
+//                             bounded RSP packet sweep (p/P/m/M/g/G/
+//                             qXfer/s) — no unbounded run commands
 //
 // Crash policy: the parsers are total functions — any exception is
 // swallowed (parse errors are expected). A hard crash (SEGV/OOM/abort)
@@ -55,6 +63,7 @@
 // out of the box.
 
 #include "dc/arch_backend.hpp"
+#include "dc/arm64_interp.hpp"
 #include "dc/archive.hpp"
 #include "dc/cheader.hpp"
 #include "dc/collab.hpp"
@@ -75,6 +84,7 @@
 #include "dc/sig.hpp"
 #include "dc/sigdb.hpp"
 #include "dc/typefactory.hpp"
+#include "dc/x64_interp.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -224,6 +234,18 @@ std::vector<std::vector<uint8_t>> syntheticSeeds() {
         put64(104, e.size() - 120);
         put64(112, 0x1000);
         addBytes(e);
+        // Multi-arch variants: loadElf64 accepts EM_X86_64 (62, the
+        // base seed), EM_AARCH64 (183) and EM_RISCV (243) and maps each
+        // to a different arch()/relocKind() path. Rejected machines
+        // (0, EM_386=3, 0xFFFF) exercise the failure branch.
+        for (uint16_t mach : {uint16_t(183), uint16_t(243),
+                              uint16_t(3), uint16_t(0),
+                              uint16_t(0xFFFF)}) {
+            std::vector<uint8_t> v = e;
+            v[18] = static_cast<uint8_t>(mach & 0xFF);
+            v[19] = static_cast<uint8_t>(mach >> 8);
+            addBytes(v);
+        }
     }
     // PE: 'MZ' + e_lfanew -> 'PE\0\0' + COFF + optional header.
     {
@@ -834,6 +856,52 @@ std::vector<std::vector<uint8_t>> syntheticSeeds() {
         rec(3 /*X64*/, "other", {"push|r64", "pop|r64", "call|t", "nop|"});
         addBytes(s);
     }
+    // ---- instruction-stream seeds: x86-64 EVEX masked stores/scatters
+    // (encodings lifted verbatim from tests/x64_backend_tests.cpp) and
+    // an A64 word stream. Feeds the decode -> formatDecoded ->
+    // liftDecoded sweep AND the Arm64Emu/X64Emu stepping targets,
+    // including Stmt::Store::mask (EVEX scatter) consumers end-to-end.
+    // Control-flow terminators (ret / svc / brk) sit at the END of each
+    // stream so stepping reaches the whole sequence first.
+    {
+        std::vector<uint8_t> c = {
+            // x64: nop; mov rax,rbx; push rbp (keeps rax = primed data
+            // ptr — a mov rax,[rax] here would load 0 and send every
+            // following masked store to unmapped addr 0)
+            0x90, 0x48, 0x89, 0xD8, 0x55,
+            // vmovdqa64 [rax]{k1}, zmm0 — masked store
+            0x62, 0xF1, 0xFD, 0x49, 0x7F, 0x00,
+            // vmovdqu8 [rax]{k1}, zmm0 — masked store, 64B lanes
+            0x62, 0xF1, 0x7F, 0x49, 0x7F, 0x00,
+            // vpscatterdd zmm0{k1}, [rax+zmm2*4] — 16 masked lane stores
+            0x62, 0xF2, 0x7D, 0x49, 0xA0, 0x04, 0x90,
+            // vpscatterdd ymm0{k1}, [rax+ymm2*4] — 8 lanes
+            0x62, 0xF2, 0x7D, 0x29, 0xA0, 0x04, 0x90,
+            // vpscatterdd xmm0{k1}, [rax+xmm2*4] — 4 lanes
+            0x62, 0xF2, 0x7D, 0x09, 0xA0, 0x04, 0x90,
+            // vpscatterdq zmm0{k1}, [rax+zmm2*4] — qword data
+            0x62, 0xF2, 0xFD, 0x49, 0xA0, 0x04, 0x90,
+            // vpscatterqd zmm0{k1}, [rax+zmm2*8] — qword index
+            0x62, 0xF2, 0x7D, 0x49, 0xA1, 0x04, 0x90,
+            // vpscatterqq zmm0{k1}, [rax+zmm2*8]
+            0x62, 0xF2, 0xFD, 0x49, 0xA1, 0x04, 0x90,
+            // FP scatters: vscatterdps/dpd/qps/qpd
+            0x62, 0xF2, 0x7D, 0x49, 0xA2, 0x04, 0x90,
+            0x62, 0xF2, 0xFD, 0x49, 0xA2, 0x04, 0x90,
+            0x62, 0xF2, 0x7D, 0x49, 0xA3, 0x04, 0x90,
+            0x62, 0xF2, 0xFD, 0x49, 0xA3, 0x04, 0x90,
+            // ret LAST: stepping runs the whole stream before halting.
+            0xC3,
+        };
+        addBytes(c);
+        // A64 stream: nop, movz x0,#1, add x0,x1,#8, str x0,[x1],
+        // ldr x0,[x1], ret, then b +0 / svc / brk for the decode sweep.
+        addBytes({0x1F, 0x20, 0x03, 0xD5, 0x20, 0x00, 0x80, 0xD2,
+                  0x20, 0x00, 0x20, 0x91, 0x20, 0x00, 0x00, 0xF9,
+                  0x20, 0x00, 0x40, 0xF9, 0xC0, 0x03, 0x5F, 0xD6,
+                  0x00, 0x00, 0x00, 0x14, 0x01, 0x00, 0x00, 0xD4,
+                  0x00, 0x00, 0x20, 0xD4});
+    }
     return seeds;
 }
 
@@ -896,6 +964,40 @@ const char* kTextTokens[] = {
     "add|r64,r64", "ret|", "call|t",
 };
 
+// Instruction-stream blobs spliced into mutants (mutator op 28): real
+// x86-64 EVEX masked-store/scatter encodings (from
+// tests/x64_backend_tests.cpp) plus a handful of A64 words, so the
+// decode -> lift -> Arm64Emu/X64Emu-step path sees genuine encodings
+// instead of relying on random bytes to synthesize EVEX prefixes.
+const uint8_t kInsnBlob[] = {
+    // x64: nop; mov rax,rbx; push rbp; ret LAST so stepping reaches
+    // the EVEX tail (see the seeds for the same stream).
+    0x90, 0x48, 0x89, 0xD8, 0x55,
+    // vmovdqa64 [rax]{k1}, zmm0 / vmovdqu8 [rax]{k1}, zmm0 (masked)
+    0x62, 0xF1, 0xFD, 0x49, 0x7F, 0x00,
+    0x62, 0xF1, 0x7F, 0x49, 0x7F, 0x00,
+    // vpscatterdd zmm/ymm/xmm {k1}, [rax+{z,y,x}mm2*4] — masked Stores
+    0x62, 0xF2, 0x7D, 0x49, 0xA0, 0x04, 0x90,
+    0x62, 0xF2, 0x7D, 0x29, 0xA0, 0x04, 0x90,
+    0x62, 0xF2, 0x7D, 0x09, 0xA0, 0x04, 0x90,
+    0x62, 0xF2, 0xFD, 0x49, 0xA0, 0x04, 0x90,  // dq
+    0x62, 0xF2, 0x7D, 0x49, 0xA1, 0x04, 0x90,  // qd
+    0x62, 0xF2, 0xFD, 0x49, 0xA1, 0x04, 0x90,  // qq
+    // FP scatters dps/dpd/qps/qpd
+    0x62, 0xF2, 0x7D, 0x49, 0xA2, 0x04, 0x90,
+    0x62, 0xF2, 0xFD, 0x49, 0xA2, 0x04, 0x90,
+    0x62, 0xF2, 0x7D, 0x49, 0xA3, 0x04, 0x90,
+    0x62, 0xF2, 0xFD, 0x49, 0xA3, 0x04, 0x90,
+    0xC3,  // ret: end the x64 stream cleanly for stepping
+    // A64: nop, movz x0,#1, add x0,x1,#8, str x0,[x1], ldr x0,[x1],
+    // ret, b +0, svc #0, brk #0
+    0x1F, 0x20, 0x03, 0xD5, 0x20, 0x00, 0x80, 0xD2,
+    0x20, 0x00, 0x20, 0x91, 0x20, 0x00, 0x00, 0xF9,
+    0x20, 0x00, 0x40, 0xF9, 0xC0, 0x03, 0x5F, 0xD6,
+    0x00, 0x00, 0x00, 0x14, 0x01, 0x00, 0x00, 0xD4,
+    0x00, 0x00, 0x20, 0xD4,
+};
+
 // TLV-ish block: u32 section id + u64 length + small payload, for the
 // sectioned formats (.retrace/.reproj/.retypes all use count/len fields).
 const uint32_t kSecIds[] = {0, 1, 2, 3, 4, 5, 8, 9, 0xFFFFFFFFu};
@@ -907,7 +1009,7 @@ std::vector<uint8_t> mutate(const std::vector<uint8_t>& seed, Rng& rng,
     std::vector<uint8_t> b = seed;
     const int ops = 1 + static_cast<int>(rng.below(7));
     for (int i = 0; i < ops; i++) {
-        const int op = static_cast<int>(rng.below(27));
+        const int op = static_cast<int>(rng.below(30));
         switch (op) {
         case 0: {  // set random byte
             if (b.empty()) break;
@@ -1398,6 +1500,62 @@ std::vector<uint8_t> mutate(const std::vector<uint8_t>& seed, Rng& rng,
             putLE(b, o, v, 4);
             break;
         }
+        case 27: {  // ELF ident/header poke: e_type/e_machine/EI_*
+            // e_machine drives loadElf64's arch() selection
+            // (EM_X86_64/EM_AARCH64/EM_RISCV accepted, others rejected)
+            // and relocKind()'s per-machine switch — biased toward the
+            // accepted values plus rejects.
+            if (b.size() < 20 || b[0] != 0x7F || b[1] != 'E' ||
+                b[2] != 'L' || b[3] != 'F') break;
+            const bool be = b.size() > 5 && b[5] == 2;
+            const int what = static_cast<int>(rng.below(4));
+            if (what == 0) {          // e_type @16 (u16)
+                const uint64_t v = kInteresting64[rng.below(
+                    sizeof(kInteresting64) /
+                    sizeof(kInteresting64[0]))];
+                if (be) putBE(b, 16, v, 2); else putLE(b, 16, v, 2);
+            } else if (what == 1) {   // e_machine @18 (u16)
+                static const uint16_t kMach[] = {
+                    0, 2, 3, 8, 20, 40, 62, 183, 243, 0xFFFF};
+                const uint16_t v = kMach[rng.below(10)];
+                if (be) putBE(b, 18, v, 2); else putLE(b, 18, v, 2);
+            } else {                  // EI_CLASS/DATA/VERSION/OSABI/ABIVER
+                static const size_t kIdentOff[] = {4, 5, 6, 7, 8, 9};
+                b[kIdentOff[rng.below(6)]] =
+                    static_cast<uint8_t>(rng.u32());
+            }
+            break;
+        }
+        case 28: {  // splice an instruction-stream blob (EVEX masked
+            // stores/scatters + A64 words) at a random offset — gives
+            // the x64/arm64 decode->lift->emu-step path real encodings.
+            if (sizeof(kInsnBlob) < 8) break;
+            const size_t start = rng.below(sizeof(kInsnBlob) - 4);
+            const size_t len = 4 + rng.below(
+                std::min<size_t>(sizeof(kInsnBlob) - start, 40));
+            const size_t off = rng.below(b.size() + 1);
+            if (off + len > maxLen) break;
+            b.insert(b.begin() + static_cast<long>(off),
+                     kInsnBlob + start, kInsnBlob + start + len);
+            break;
+        }
+        case 29: {  // Mach-O cputype/cpusubtype poke -> arch() mapping
+            // Thin headers only (fat CA/BE skipped): cputype@4,
+            // cpusubtype@8 as u32 in the file's byte order.
+            if (b.size() < 12) break;
+            const bool le = b[0] == 0xCE || b[0] == 0xCF;
+            const bool be = b[0] == 0xFE &&
+                            (b.size() < 4 || b[3] == 0xCE ||
+                             b[3] == 0xCF);
+            if (!le && !be) break;
+            static const uint32_t kCpu[] = {
+                7, 12, 18, 0x01000007, 0x0100000C, 0x0200000C,
+                0x010000F3, 0, 0xFFFFFFFFu};
+            const uint32_t v = kCpu[rng.below(9)];
+            const size_t off = rng.chance(0.7) ? 4 : 8;
+            if (le) putLE(b, off, v, 4); else putBE(b, off, v, 4);
+            break;
+        }
         }
         if (b.size() > maxLen) b.resize(maxLen);
     }
@@ -1428,7 +1586,8 @@ struct Stats {
              parsedReops = 0, parsedRpc = 0, insnsDecoded = 0,
              retypesRoundTrips = 0, parsedSig = 0, sigRoundTrips = 0,
              sigMatches = 0, sigBuilt = 0, parsedScript = 0,
-             scriptDb = 0;
+             scriptDb = 0, emuSteps = 0, emuGdbDispatches = 0,
+             emuRuns = 0;
 };
 
 // Stub --rpc method dispatcher for fuzzing the wire format (dc::rpcproto):
@@ -1471,6 +1630,137 @@ Json rpcStubDispatch(const std::string& method, const Json& params) {
             throw RpcError(method + " requires params.func");
     }
     return r;
+}
+
+// ------------------------------------------------- 64-bit emu fuzzing ----
+
+std::string toHexN(const uint8_t* p, size_t n) {
+    static const char* kH = "0123456789abcdef";
+    std::string s;
+    s.reserve(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+        s += kH[p[i] >> 4];
+        s += kH[p[i] & 15];
+    }
+    return s;
+}
+std::string addrHex(Addr a) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%llx",
+                  static_cast<unsigned long long>(a));
+    return buf;
+}
+
+// Maps `code` at `base`, primes `prime` registers, steps up to 48
+// instructions, then wraps the SAME engine in its GdbEmu adapter
+// (GdbT) and drives a bounded set of RSP packets: fixed safe commands,
+// mutant-derived p/P/m/M register+memory pokes sized to the adapter's
+// own regDesc, g/G blobs, qXfer annexes, and two single-step `s`
+// packets. Run commands that loop (`c`/`C`/`vCont` with actions) are
+// deliberately never dispatched — a looping mutant would otherwise
+// burn the engines' 10M-step budget per iteration.
+// `data`/`dataBase`, when non-empty, map one extra writable region so
+// image-derived runs (ELF64 exec segment) get real load/store targets.
+template <typename EmuT, typename GdbT>
+void fuzzImageEmu(std::span<const uint8_t> code, Addr base, Addr entry,
+                  const std::vector<std::pair<uint32_t, uint64_t>>& prime,
+                  std::span<const uint8_t> raw, Stats& st,
+                  std::span<const uint8_t> data = {},
+                  Addr dataBase = 0) {
+    EmuT emu;
+    constexpr Addr kData = 0x700000;    // fallback writable window
+    constexpr Addr kStack = 0x780000;
+    if (code.empty() || code.size() > (1u << 20) ||
+        !emu.map(base, code.data(), code.size()))
+        return;
+    if (!data.empty()) {
+        if (!emu.map(dataBase, data.data(), data.size())) return;
+    } else {
+        emu.mapZero(kData, 0x10000);
+    }
+    emu.mapStack(kStack, 0x8000);
+    ++st.emuRuns;
+    emu.reset(entry, {});
+    for (const auto& [id, v] : prime) emu.setReg(id, v);
+
+    // Raw stepping: most random mutants fault within a few insns; the
+    // insn-blob seeds/mutator keep EVEX masked-store streams alive
+    // longer (masked Stmt::Store execution lives in execStmt).
+    for (int i = 0; i < 48; ++i) {
+        if (emu.step(1u << 22) != 0) break;
+        ++st.emuSteps;
+    }
+
+    // ---- GdbEmu adapter + RSP dispatch on the same machine ----
+    GdbT gdb(emu);
+    {
+        GdbPipe pipe = GdbPipe::create();
+        GdbRspServer server(*pipe.target, gdb);
+        server.reset(entry, {});
+        auto dispatch = [&](const std::string& pkt) {
+            (void)server.dispatch(pkt);
+            ++st.emuGdbDispatches;
+        };
+        dispatch("?");
+        dispatch("qSupported");
+        dispatch("Hg0");
+        dispatch("qfThreadInfo");
+        dispatch("qsThreadInfo");
+        dispatch("qXfer:features:read:0,fff");
+        dispatch("qXfer:memory-map:read:0,fff");
+        dispatch("qXfer:auxv:read:0,fff");
+        dispatch("qThreadExtraInfo,31");
+        // g/G register blobs sized by the adapter's own regDesc.
+        {
+            std::string blob;
+            for (const auto& d : gdb.regDesc())
+                for (size_t i = 0; i < d.bits / 8; ++i) blob += '0';
+            dispatch("g");
+            dispatch("G" + blob);
+        }
+        // Direct adapter sweeps the RSP path doesn't reach: every
+        // regDesc index read, a few writes, region extents, and
+        // byte-granular memRead/memWrite at the mapped bases.
+        const size_t nRegs = gdb.regDesc().size();
+        uint8_t tmp[16];
+        for (size_t i = 0; i < nRegs && i < 64; ++i) {
+            const size_t nb = std::min<size_t>(
+                gdb.regDesc()[i].bits / 8, sizeof(tmp));
+            (void)gdb.regRead(static_cast<int>(i), tmp, nb);
+        }
+        for (size_t i = 0; i < gdb.regionCount(); ++i) {
+            uint64_t v = 0;
+            (void)gdb.readMem(gdb.regionBase(i), 4, v);
+            (void)gdb.writeMem(gdb.regionBase(i), 4, v);
+        }
+        // Mutant-derived p/P register pokes: index and value bytes come
+        // from the mutant; width follows the target register.
+        for (int i = 0; i < 6 && !raw.empty(); ++i) {
+            const size_t o = (i * 7) % raw.size();
+            const uint32_t idx =
+                raw[o] % static_cast<uint32_t>(nRegs);
+            const size_t nb =
+                std::min<size_t>(gdb.regDesc()[idx].bits / 8, 16);
+            std::string hexs;
+            for (size_t k = 0; k < nb; ++k)
+                hexs += toHexN(&raw[(o + k) % raw.size()], 1);
+            dispatch("P" + std::to_string(idx) + "=" + hexs);
+            dispatch("p" + std::to_string(idx));
+        }
+        // Memory packets against the mapped data window.
+        const Addr maddr = data.empty() ? kData + 0x100 : dataBase + 0x100;
+        dispatch("m" + addrHex(maddr) + ",10");
+        {
+            std::string hexs;
+            for (int k = 0; k < 8 && !raw.empty(); ++k)
+                hexs += toHexN(&raw[(k * 3) % raw.size()], 1);
+            dispatch("M" + addrHex(maddr) + ",4:" + hexs.substr(0, 8));
+        }
+        // Two single-step packets — bounded (one insn each).
+        dispatch("s");
+        dispatch("s");
+        dispatch("?");
+    }
 }
 
 void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
@@ -1588,6 +1878,75 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
                     if (auto t = parseSigText(sigCorpusToText(*built))) {
                         st.sigRoundTrips++;
                     }
+                }
+            }
+            // ELF64 multi-arch end-to-end: images whose arch() is X64
+            // or AARCH64 (loadElf64's EM_X86_64/EM_AARCH64 e_machine
+            // paths) get their first executable segment mapped and
+            // stepped on the matching engine, with the first writable
+            // segment as the data window — loader -> emu coverage the
+            // raw-byte stepping below can't reach.
+            const bool noEmuImg = std::getenv("FUZZ_NO_EMU") != nullptr;
+            if (!noEmuImg &&
+                (img->arch() == ArchId::X64 ||
+                 img->arch() == ArchId::AARCH64)) {
+                try {
+                    const ImageSegment* execSeg = nullptr;
+                    const ImageSegment* dataSeg = nullptr;
+                    for (const ImageSegment& s : img->segments) {
+                        if (!execSeg && hasPerm(s.perms, Perm::Exec) &&
+                            s.memsz != 0)
+                            execSeg = &s;
+                        if (!dataSeg && hasPerm(s.perms, Perm::Write) &&
+                            s.memsz != 0)
+                            dataSeg = &s;
+                        if (execSeg && dataSeg) break;
+                    }
+                    if (execSeg) {
+                        const size_t n = static_cast<size_t>(std::min<
+                            uint64_t>(execSeg->filesz, 8192));
+                        auto code = img->view(execSeg->vaddr, n);
+                        if (code && !code->empty()) {
+                            Addr dataBase = 0;
+                            std::span<const uint8_t> data;
+                            if (dataSeg) {
+                                const size_t dn = static_cast<size_t>(
+                                    std::min<uint64_t>(dataSeg->filesz,
+                                                       65536));
+                                auto dv = img->view(dataSeg->vaddr, dn);
+                                if (dv && !dv->empty()) {
+                                    data = *dv;
+                                    dataBase = dataSeg->vaddr;
+                                }
+                            }
+                            Addr entry = img->entry();
+                            if (entry < execSeg->vaddr ||
+                                entry >= execSeg->vaddr + code->size())
+                                entry = execSeg->vaddr;
+                            const uint64_t d0 = dataBase ? dataBase
+                                                         : 0x700800;
+                            const std::vector<std::pair<uint32_t,
+                                                         uint64_t>>
+                                prime = {
+                                    {1, d0}, {2, d0 + 0x800},
+                                    {3, d0 + 0x400}, {4, d0},
+                                    {6, d0 + 0x400}, {7, d0},
+                                    {8, d0}, {9, d0},
+                                    {0x680, ~0ull}, {0x681, ~0ull},
+                                    {0x682, ~0ull}, {0x683, ~0ull},
+                                };
+                            if (img->arch() == ArchId::X64) {
+                                fuzzImageEmu<X64Emu, X64GdbEmu>(
+                                    *code, execSeg->vaddr, entry, prime,
+                                    buf, st, data, dataBase);
+                            } else {
+                                fuzzImageEmu<Arm64Emu, Arm64GdbEmu>(
+                                    *code, execSeg->vaddr, entry, prime,
+                                    buf, st, data, dataBase);
+                            }
+                        }
+                    }
+                } catch (...) {
                 }
             }
         }
@@ -1962,6 +2321,64 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
     } catch (...) {
     }
 
+    mark("emu step + gdb64 ");
+    // ---- Arm64Emu / X64Emu stepping + 64-bit GdbEmu/RSP adapters ----
+    // The RV32 Emulator/GdbRspServer surface is covered in the
+    // ElfFile block above; these two engines had NO fuzz coverage.
+    // Mutant bytes are mapped as an instruction stream and stepped
+    // (decode -> lift -> exec per insn), then wrapped in
+    // Arm64GdbEmu/X64GdbEmu for the adapter reg/mem/step glue plus a
+    // bounded RSP packet sweep. Prime tables point the integer regs
+    // and all k-mask regs into the mapped data window so loads/stores
+    // — including EVEX masked Scatters — resolve rather than fault.
+    const bool noEmu = std::getenv("FUZZ_NO_EMU") != nullptr;
+    if (!noEmu && buf.size() >= 16) {
+        try {
+            const size_t cap = std::min<size_t>(buf.size(), 8192);
+            const std::span<const uint8_t> code(buf.data(), cap);
+            const std::vector<std::pair<uint32_t, uint64_t>> x64Prime = {
+                // GPRs (Zydis order ids 1..16; id 5 = rsp left to
+                // mapStack/reset) all aimed into the data window.
+                {1, 0x700800}, {2, 0x701000}, {3, 0x700400},
+                {4, 0x700800}, {6, 0x700C00}, {7, 0x700800},
+                {8, 0x700800}, {9, 0x700800}, {10, 0x700800},
+                {11, 0x700800}, {12, 0x700800}, {13, 0x700800},
+                {14, 0x700800}, {15, 0x700800}, {16, 0x700800},
+                // k0..k7 writemasks all-ones -> masked stores/scatters
+                // take every lane.
+                {0x680, ~0ull}, {0x681, ~0ull}, {0x682, ~0ull},
+                {0x683, ~0ull}, {0x684, ~0ull}, {0x685, ~0ull},
+                {0x686, ~0ull}, {0x687, ~0ull},
+            };
+            const std::vector<std::pair<uint32_t, uint64_t>> a64Prime = {
+                // x0..x7 (ids 1..8) into the data window; sp comes
+                // from mapStack/reset.
+                {1, 0x700800}, {2, 0x701000}, {3, 0x700400},
+                {4, 0x700800}, {5, 0x700800}, {6, 0x700C00},
+                {7, 0x700800}, {8, 0x700800},
+            };
+            fuzzImageEmu<X64Emu, X64GdbEmu>(code, 0x400000, 0x400000,
+                                           x64Prime, buf, st);
+            fuzzImageEmu<Arm64Emu, Arm64GdbEmu>(code, 0x400000, 0x400000,
+                                               a64Prime, buf, st);
+            // Second slice from a mutant-derived offset for alignment
+            // diversity (A64 fetch is unaligned-tolerant here but real
+            // streams stay 4-aligned in practice).
+            if (buf.size() > 96) {
+                const size_t off = 8 + (buf[0] % (buf.size() - 64));
+                const size_t n = std::min<size_t>(buf.size() - off, 8192);
+                const std::span<const uint8_t> c2(buf.data() + off, n);
+                fuzzImageEmu<X64Emu, X64GdbEmu>(c2, 0x400000 + off,
+                                               0x400000 + off, x64Prime,
+                                               buf, st);
+                fuzzImageEmu<Arm64Emu, Arm64GdbEmu>(
+                    c2, 0x400000 + (off & ~size_t{3}),
+                    0x400000 + (off & ~size_t{3}), a64Prime, buf, st);
+            }
+        } catch (...) {
+        }
+    }
+
     mark(".reproj project file ");
     // ---- .reproj project file ("DCPJ" versioned TLV sections) ----
     try {
@@ -2251,7 +2668,10 @@ int main(int argc, char** argv) {
                       << " sigb=" << st.sigBuilt
                       << " script=" << st.parsedScript
                       << " sdb=" << st.scriptDb
-                      << " gdb=" << st.gdbDispatches << "\n";
+                      << " gdb=" << st.gdbDispatches
+                      << " emu=" << st.emuRuns
+                      << " esteps=" << st.emuSteps
+                      << " egdb=" << st.emuGdbDispatches << "\n";
         }
     }
     std::remove("fuzz-current.bin");

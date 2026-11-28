@@ -2181,3 +2181,42 @@ add_library(dc_gdbemu STATIC src/gdbemu_adapters.cpp)
 target_include_directories(dc_gdbemu PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(dc_gdbemu PUBLIC dc_arm_emu dc_x64_emu)
+
+# ===========================================================================
+# dc_fuzz coverage extension round 3: tests/fuzz/fuzz_driver.cpp now also
+# steps mutant bytes through the Arm64Emu/X64Emu execution engines
+# (decode -> lift -> exec, bounded) and drives the Arm64GdbEmu/X64GdbEmu
+# adapters + GdbRspServer with a bounded RSP packet sweep, plus ELF64
+# multi-arch (EM_X86_64/EM_AARCH64) image->exec-segment emu runs and
+# EVEX masked-store/scatter instruction blobs. Those symbols live in
+# dc_arm_emu/dc_x64_emu/dc_gdbemu, which dc_fuzz did not previously
+# link. Self-contained EOF block; existing lines untouched. NOTE: keep
+# this block LAST — it depends on dc_gdbemu defined above.
+# ===========================================================================
+target_link_libraries(dc_fuzz PRIVATE dc_gdbemu)
+
+# dc_fuzz sanitizer coverage round 3: the new emu/adapter objects execute
+# inside dc_arm_emu/dc_x64_emu/dc_gdbemu; instrument them too when
+# DC_FUZZ_SANITIZE is on (dc_arm/dc_x86/dc_arch are already covered by
+# the round-1 block). No-op otherwise. Self-contained EOF block.
+# ===========================================================================
+if(DC_FUZZ_SANITIZE)
+    if(MSVC)
+        target_compile_options(dc_arm_emu PRIVATE /fsanitize=address)
+        target_compile_options(dc_x64_emu PRIVATE /fsanitize=address)
+        target_compile_options(dc_gdbemu PRIVATE /fsanitize=address)
+        target_link_options(dc_arm_emu PRIVATE /fsanitize=address)
+        target_link_options(dc_x64_emu PRIVATE /fsanitize=address)
+        target_link_options(dc_gdbemu PRIVATE /fsanitize=address)
+    else()
+        target_compile_options(dc_arm_emu PRIVATE
+            -fsanitize=address,undefined -fno-omit-frame-pointer -g)
+        target_compile_options(dc_x64_emu PRIVATE
+            -fsanitize=address,undefined -fno-omit-frame-pointer -g)
+        target_compile_options(dc_gdbemu PRIVATE
+            -fsanitize=address,undefined -fno-omit-frame-pointer -g)
+        target_link_options(dc_arm_emu PRIVATE -fsanitize=address,undefined)
+        target_link_options(dc_x64_emu PRIVATE -fsanitize=address,undefined)
+        target_link_options(dc_gdbemu PRIVATE -fsanitize=address,undefined)
+    endif()
+endif()
