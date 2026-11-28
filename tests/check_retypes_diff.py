@@ -120,7 +120,7 @@ def main():
         doc = json.loads(proc.stdout)
     except json.JSONDecodeError as e:
         fail(f"--diff-json output is not valid JSON: {e}\n{proc.stdout}")
-    for key in ("a", "b", "matches", "stats"):
+    for key in ("a", "b", "matches", "misses", "missCount", "stats"):
         if key not in doc:
             fail(f"--diff-json missing top-level key {key!r}")
     matches = doc["matches"]
@@ -143,6 +143,16 @@ def main():
         fail("--diff-json stats.exact exceeds match count")
     if sum(stats.get("histogram", [])) != len(matches):
         fail("--diff-json histogram does not sum to match count")
+    # Coverage fractions + direction breakdown ride along in stats.
+    for key in ("queryCoverage", "candidateCoverage", "direction"):
+        if key not in stats:
+            fail(f"--diff-json stats missing {key!r}")
+    if doc.get("missCount", -1) != len(doc.get("misses", [])) and \
+            doc.get("missCount", 0) > len(doc.get("misses", [])):
+        fail("--diff-json missCount/misses inconsistent")
+    # Self-match: every query matched, so there are no misses.
+    if doc.get("misses"):
+        fail("--diff-json self-match reported misses")
     # --diff-json composes with --min-score: the floor must still apply.
     proc = run(decomp, ["--diff", str(elf), str(elf),
                         "--diff-json", "--min-score", "1.0"])

@@ -234,7 +234,7 @@ constexpr size_t kMaxLcsTokens = 1024;
 std::vector<Match> matchFunctions(
     const std::vector<FuncFeature>& queries,
     const std::vector<FuncFeature>& candidates,
-    const BsimMatchOptions& opt) {
+    const BsimMatchOptions& opt, std::vector<Match>* misses) {
     std::vector<Match> matches;
     if (queries.empty() || candidates.empty()) return matches;
 
@@ -261,6 +261,12 @@ std::vector<Match> matchFunctions(
         prepare(candidates[j], j, p);
         cs.push_back(std::move(p));
     }
+
+    // Best below-threshold candidate per query ("closest miss"), filled
+    // during pass-2 verification and emitted only when the caller asked
+    // for it. One comparison per verification — no extra LCS work.
+    std::vector<Match> qMiss(qs.size());
+    std::vector<uint8_t> hasMiss(qs.size(), 0);
 
     // Dedupe key -> best match index (exact beats LCS, then higher score).
     std::unordered_map<uint64_t, size_t> best;
@@ -392,7 +398,27 @@ std::vector<Match> matchFunctions(
                 const double score =
                     2.0 * static_cast<double>(lcs) /
                     static_cast<double>(n + c.effLen);
-                if (score < opt.minScore) continue;
+                const auto direction =
+                    classifyDirection(recall, coverage, opt.minScore);
+                if (score < opt.minScore) {
+                    // Closest-miss bookkeeping: keep the highest-scoring
+                    // below-threshold pair per query (ties -> lowest
+                    // candidate index for determinism).
+                    Match& mm = qMiss[i];
+                    if (!hasMiss[i] || score > mm.score ||
+                        (score == mm.score &&
+                         j32 < mm.candidateIndex)) {
+                        mm.queryIndex = i;
+                        mm.candidateIndex = j32;
+                        mm.score = score;
+                        mm.recall = recall;
+                        mm.coverage = coverage;
+                        mm.direction = direction;
+                        mm.exact = false;
+                        hasMiss[i] = 1;
+                    }
+                    continue;
+                }
 
                 Match m;
                 m.queryIndex = i;
@@ -400,8 +426,7 @@ std::vector<Match> matchFunctions(
                 m.score = score;
                 m.recall = recall;
                 m.coverage = coverage;
-                m.direction =
-                    classifyDirection(recall, coverage, opt.minScore);
+                m.direction = direction;
                 m.exact = false;
                 emit(std::move(m));
             }
@@ -418,6 +443,19 @@ std::vector<Match> matchFunctions(
                   return a.candidateIndex < b.candidateIndex;
               });
     if (matches.size() > opt.maxResults) matches.resize(opt.maxResults);
+
+    if (misses) {
+        misses->clear();
+        misses->reserve(qs.size());
+        for (size_t i = 0; i < qs.size(); ++i)
+            if (hasMiss[i]) misses->push_back(std::move(qMiss[i]));
+        // Same ordering contract as the match list: best score first.
+        std::sort(misses->begin(), misses->end(),
+                  [](const Match& a, const Match& b) {
+                      if (a.score != b.score) return a.score > b.score;
+                      return a.queryIndex < b.queryIndex;
+                  });
+    }
     return matches;
 }
 
@@ -443,6 +481,8 @@ MatchStats summarizeMatches(const std::vector<FuncFeature>& queries,
         if (m.queryIndex < qSeen.size()) qSeen[m.queryIndex] = 1;
         if (m.candidateIndex < cSeen.size()) cSeen[m.candidateIndex] = 1;
         if (m.exact) ++s.exactCount;
+        const size_t d = static_cast<size_t>(m.direction);
+        if (d < s.directionCount.size()) ++s.directionCount[d];
         if (m.score > s.bestScore) s.bestScore = m.score;
         sum += m.score;
         size_t bin = static_cast<size_t>(m.score * 10.0);
@@ -452,6 +492,14 @@ MatchStats summarizeMatches(const std::vector<FuncFeature>& queries,
     for (uint8_t v : qSeen) s.matchedQueries += v;
     for (uint8_t v : cSeen) s.matchedCandidates += v;
     s.meanScore = sum / static_cast<double>(matches.size());
+    if (!queries.empty())
+        s.queryCoverage =
+            static_cast<double>(s.matchedQueries) /
+            static_cast<double>(queries.size());
+    if (!candidates.empty())
+        s.candidateCoverage =
+            static_cast<double>(s.matchedCandidates) /
+            static_cast<double>(candidates.size());
     return s;
 }
 

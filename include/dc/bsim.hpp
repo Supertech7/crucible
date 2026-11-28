@@ -142,10 +142,20 @@ std::vector<FuncFeature> featuresFromFunctions(
 // Cross-arch pairs are never compared. Output is deterministic: sorted
 // by (score desc, queryIndex, candidateIndex) then truncated to
 // opt.maxResults. Empty inputs yield an empty vector (not an error).
+//
+// `misses`, when non-null, receives the best BELOW-THRESHOLD candidate
+// per query — the "closest miss" analysis behind --diff's unmatched
+// report. For each query that had at least one anchor-verified
+// candidate, the highest-scoring pair with score < opt.minScore is
+// recorded (pairs already emitted as matches or exact hits never
+// appear; queries whose candidates share no anchor window yield no
+// entry). Misses are sorted by (score desc, queryIndex) and at most
+// queries.size() entries are produced.
 std::vector<Match> matchFunctions(
     const std::vector<FuncFeature>& queries,
     const std::vector<FuncFeature>& candidates,
-    const BsimMatchOptions& opt = {});
+    const BsimMatchOptions& opt = {},
+    std::vector<Match>* misses = nullptr);
 
 // Aggregate statistics over a matchFunctions() result set — used by the
 // --diff report (and any other consumer) to summarize matched vs
@@ -164,6 +174,14 @@ struct MatchStats {
     size_t exactCount = 0;          // matches flagged exact (hash pass)
     double bestScore = 0.0;         // highest match score (0 if empty)
     double meanScore = 0.0;         // arithmetic mean over matches
+    // Coverage as fractions of the input sets (0.0 when the
+    // corresponding side is empty): matchedQueries / queries and
+    // matchedCandidates / candidates.
+    double queryCoverage = 0.0;
+    double candidateCoverage = 0.0;
+    // Per-direction match counts, indexed by MatchDirection
+    // (kBoth / kForward / kReverse).
+    std::array<size_t, 3> directionCount{};
     // Score histogram: histogram[i] counts matches with score in
     // [i/10, (i+1)/10); index 9 also collects score == 1.0.
     std::array<size_t, 10> histogram{};

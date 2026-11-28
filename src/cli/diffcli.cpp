@@ -196,16 +196,36 @@ std::string jsonNum(double v) {
     return buf;
 }
 
+// Misses belonging to queries with NO emitted match, in the
+// score-sorted order matchFunctions produced. A query that matched
+// anything is not a miss even when it also had below-threshold
+// candidates.
+std::vector<const dc::Match*> unmatchedMisses(
+    const std::vector<dc::Match>& matches,
+    const std::vector<dc::Match>& misses, size_t queryCount) {
+    std::vector<uint8_t> qMatched(queryCount, 0);
+    for (const dc::Match& m : matches)
+        if (m.queryIndex < qMatched.size()) qMatched[m.queryIndex] = 1;
+    std::vector<const dc::Match*> out;
+    out.reserve(misses.size());
+    for (const dc::Match& m : misses)
+        if (m.queryIndex >= qMatched.size() || !qMatched[m.queryIndex])
+            out.push_back(&m);
+    return out;
+}
+
 // Machine-readable --diff report: one JSON object with per-side metadata,
-// the match rows, and MatchStats coverage. Addresses are hex strings so
-// 64-bit values survive JSON parsers intact.
+// the match rows, the closest-miss rows for unmatched queries, and
+// MatchStats coverage. Addresses are hex strings so 64-bit values
+// survive JSON parsers intact.
 void printDiffJson(const CliOptions& opt, const DiffSide& a,
                    const DiffSide& b, size_t limit,
                    const std::vector<dc::FuncFeature>& featsA,
                    const std::vector<dc::FuncFeature>& featsB,
                    const std::vector<dc::Addr>& addrsA,
                    const std::vector<dc::Addr>& addrsB,
-                   const std::vector<dc::Match>& matches) {
+                   const std::vector<dc::Match>& matches,
+                   const std::vector<dc::Match>& misses) {
     const dc::MatchStats st =
         dc::summarizeMatches(featsA, featsB, matches);
     std::cout << "{\n";
@@ -235,6 +255,33 @@ void printDiffJson(const CliOptions& opt, const DiffSide& a,
                   << "}" << (i + 1 < matches.size() ? "," : "") << "\n";
     }
     std::cout << "  ],\n";
+    // Closest misses: best below-threshold candidate per UNMATCHED
+    // query (a query with any emitted match is not a miss). `misses`
+    // arrives score-sorted from matchFunctions; cap the array so huge
+    // stripped images cannot produce unbounded JSON.
+    constexpr size_t kJsonMissCap = 32;
+    const std::vector<const dc::Match*> allMisses =
+        unmatchedMisses(matches, misses, featsA.size());
+    const size_t missTotal = allMisses.size();
+    const size_t missShownN =
+        allMisses.size() < kJsonMissCap ? allMisses.size() : kJsonMissCap;
+    std::cout << "  \"misses\": [\n";
+    for (size_t i = 0; i < missShownN; ++i) {
+        const dc::Match& m = *allMisses[i];
+        const dc::FuncFeature& fa = featsA[m.queryIndex];
+        const dc::FuncFeature& fb = featsB[m.candidateIndex];
+        std::cout << "    {\"a\": \"" << hexAddr(addrsA[m.queryIndex])
+                  << "\", \"aname\": \"" << jsonEscape(fa.name)
+                  << "\", \"b\": \"" << hexAddr(addrsB[m.candidateIndex])
+                  << "\", \"bname\": \"" << jsonEscape(fb.name)
+                  << "\", \"score\": " << jsonNum(m.score)
+                  << ", \"recall\": " << jsonNum(m.recall)
+                  << ", \"coverage\": " << jsonNum(m.coverage)
+                  << ", \"direction\": \"" << directionName(m.direction)
+                  << "\"}" << (i + 1 < missShownN ? "," : "") << "\n";
+    }
+    std::cout << "  ],\n";
+    std::cout << "  \"missCount\": " << missTotal << ",\n";
     std::cout << "  \"stats\": {\"queries\": " << st.queries
               << ", \"candidates\": " << st.candidates
               << ", \"matches\": " << st.matchCount
@@ -245,6 +292,12 @@ void printDiffJson(const CliOptions& opt, const DiffSide& a,
               << ", \"exact\": " << st.exactCount
               << ", \"bestScore\": " << jsonNum(st.bestScore)
               << ", \"meanScore\": " << jsonNum(st.meanScore)
+              << ", \"queryCoverage\": " << jsonNum(st.queryCoverage)
+              << ", \"candidateCoverage\": "
+              << jsonNum(st.candidateCoverage)
+              << ", \"direction\": {\"both\": " << st.directionCount[0]
+              << ", \"forward\": " << st.directionCount[1]
+              << ", \"reverse\": " << st.directionCount[2] << "}"
               << ", \"histogram\": [";
     for (size_t i = 0; i < st.histogram.size(); ++i)
         std::cout << st.histogram[i] << (i + 1 < st.histogram.size() ? "," : "");
@@ -299,14 +352,15 @@ int runDiff(const CliOptions& opt) {
 
     dc::BsimMatchOptions mopt;
     mopt.minScore = opt.diffMinScore;
+    std::vector<dc::Match> misses;
     const std::vector<dc::Match> matches =
-        dc::matchFunctions(featsA, featsB, mopt);
+        dc::matchFunctions(featsA, featsB, mopt, &misses);
     const dc::MatchStats stats =
         dc::summarizeMatches(featsA, featsB, matches);
 
     if (opt.diffJson) {
         printDiffJson(opt, a, b, limit, featsA, featsB, addrsA, addrsB,
-                      matches);
+                      matches, misses);
     } else {
         for (const dc::Match& m : matches) {
             const dc::FuncFeature& fa = featsA[m.queryIndex];
@@ -325,10 +379,41 @@ int runDiff(const CliOptions& opt) {
               << " matches (min-score=" << opt.diffMinScore
               << ", limit=" << limit << ")"
               << " [matched " << stats.matchedQueries << "/" << stats.queries
-              << " queries, " << stats.matchedCandidates << "/"
-              << stats.candidates << " candidates; exact=" << stats.exactCount
+              << " queries (" << std::fixed << std::setprecision(1)
+              << stats.queryCoverage * 100.0 << "%), "
+              << stats.matchedCandidates << "/" << stats.candidates
+              << " candidates (" << stats.candidateCoverage * 100.0
+              << "%); exact=" << stats.exactCount
+              << ", both=" << stats.directionCount[0]
+              << ", fwd=" << stats.directionCount[1]
+              << ", rev=" << stats.directionCount[2]
               << ", best=" << std::fixed << std::setprecision(3)
               << stats.bestScore << "]\n";
+
+    // Closest-miss report: for each unmatched query, the best candidate
+    // that fell below min-score — distinguishes "almost matched"
+    // (renamed/recompiled variants worth a lower --min-score) from
+    // "genuinely absent" functions. Capped so huge images stay terse.
+    // (JSON mode already emitted its own capped misses array.)
+    if (!opt.diffJson) {
+        const std::vector<const dc::Match*> um =
+            unmatchedMisses(matches, misses, featsA.size());
+        if (!um.empty()) {
+            std::cerr << "diff: closest misses (unmatched queries, "
+                      << um.size() << " total, top "
+                      << std::min<size_t>(um.size(), 8) << "):\n";
+            for (size_t i = 0; i < um.size() && i < 8; ++i) {
+                const dc::Match& m = *um[i];
+                std::cerr << "  " << hexAddr(addrsA[m.queryIndex]) << " "
+                          << featsA[m.queryIndex].name << " <-> "
+                          << hexAddr(addrsB[m.candidateIndex]) << " "
+                          << featsB[m.candidateIndex].name
+                          << "  score=" << std::fixed << std::setprecision(3)
+                          << m.score << " dir=" << directionName(m.direction)
+                          << "\n";
+            }
+        }
+    }
     return 0;
 }
 

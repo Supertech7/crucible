@@ -98,6 +98,21 @@ std::vector<std::string> bodyOther() {
     };
 }
 
+// First four instructions identical to bodyA (shared 3-token anchor
+// windows), then an unrelated logic tail: LCS = 4 of 10 -> Dice 0.4,
+// below the default minScore of 0.5. Surfaces only as a miss. The tail
+// deliberately shares no token run with bodyOther (qc must stay
+// completely unanchored).
+std::vector<std::string> bodyHalf() {
+    const std::vector<std::string> base = bodyA();
+    std::vector<std::string> v(base.begin(), base.begin() + 4);
+    v.insert(v.end(),
+             {"slli a0, a0, 3", "srli a1, a1, 5",
+              "and a0, a0, a1", "or a2, a2, a3",
+              "xor a3, a3, a4", "sltu a4, a4, a5"});
+    return v;
+}
+
 FuncFeature featOf(const dc::Function& fn, ArchId arch = ArchId::RV32,
                    const dc::BsimExtractOptions& opt = {}) {
     return dc::featureFromFunction(fn, arch, opt);
@@ -337,13 +352,68 @@ void testMatchStats() {
     CHECK(histSum == ms.size());
     CHECK(st.histogram[9] >= 1);  // the score-1.0 exact match
 
-    // Empty inputs: all counters zero, no histogram entries.
+    // Coverage fractions + direction breakdown.
+    CHECK(st.queryCoverage == 2.0 / 3.0);
+    CHECK(st.candidateCoverage == 1.0);
+    size_t dirSum = 0;
+    for (size_t n : st.directionCount) dirSum += n;
+    CHECK(dirSum == ms.size());
+    CHECK(st.directionCount[static_cast<size_t>(MatchDirection::kBoth)] +
+              st.directionCount[static_cast<size_t>(MatchDirection::kForward)] +
+              st.directionCount[static_cast<size_t>(MatchDirection::kReverse)] ==
+          ms.size());
+
+    // Empty inputs: coverage fractions stay 0 (no div-by-zero).
     dc::MatchStats empty = dc::summarizeMatches({}, {}, {});
+    CHECK(empty.queryCoverage == 0.0 && empty.candidateCoverage == 0.0);
+    for (size_t n : empty.directionCount) CHECK(n == 0);
     CHECK(empty.queries == 0 && empty.candidates == 0);
     CHECK(empty.matchCount == 0 && empty.matchedQueries == 0);
     CHECK(empty.matchedCandidates == 0 && empty.exactCount == 0);
     CHECK(empty.bestScore == 0.0 && empty.meanScore == 0.0);
     for (size_t n : empty.histogram) CHECK(n == 0);
+}
+
+// Closest-miss collection: below-threshold anchor-verified pairs are
+// reported per query (best score wins), sorted score-desc, and never
+// collide with emitted matches.
+void testMisses() {
+    FuncFeature qa = featOf(makeFn("qa", 0x1000, bodyA()));
+    FuncFeature qb = featOf(makeFn("qb", 0x2000, bodyHalf()));
+    FuncFeature qc = featOf(makeFn("qc", 0x3000, bodyOther()));
+    FuncFeature ca = featOf(makeFn("ca", 0x4000, bodyA()));
+    FuncFeature cb = featOf(makeFn("cb", 0x5000, bodyHalf()));
+
+    std::vector<FuncFeature> qs = {qa, qb, qc};
+    std::vector<FuncFeature> cs = {ca, cb};
+    std::vector<Match> misses;
+    auto ms = dc::matchFunctions(qs, cs, {}, &misses);
+
+    // Matches: qa<->ca and qb<->cb are exact 1.0 pairs.
+    CHECK(ms.size() == 2);
+    for (const Match& m : ms) CHECK(m.exact && m.score == 1.0);
+
+    // Misses: qa->cb and qb->ca both score ~0.4 (shared prefix, Dice
+    // below minScore). qc (bodyOther) shares no 3-token window with
+    // either candidate, so it yields no miss entry.
+    CHECK(misses.size() == 2);
+    for (const Match& m : misses) {
+        CHECK(!m.exact);
+        CHECK(m.score < 0.5);
+        CHECK(m.score > 0.3);
+    }
+    // Sorted by score desc; both misses have equal scores so order is
+    // by queryIndex.
+    CHECK(misses[0].queryIndex == 0 && misses[0].candidateIndex == 1);
+    CHECK(misses[1].queryIndex == 1 && misses[1].candidateIndex == 0);
+
+    // A query whose ONLY candidate is an exact match produces no miss.
+    std::vector<Match> none;
+    dc::matchFunctions({qa}, {ca}, {}, &none);
+    CHECK(none.empty());
+
+    // Omitting the out-param keeps the old call shape working.
+    CHECK(dc::matchFunctions(qs, cs).size() == 2);
 }
 
 // maxResults caps output; score-desc ordering is deterministic.
@@ -374,6 +444,7 @@ int main() {
     testCrossArch();
     testMinTokens();
     testMatchStats();
+    testMisses();
     testCaps();
 
     if (failures == 0) {
