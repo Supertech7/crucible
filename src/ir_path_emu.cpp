@@ -37,6 +37,163 @@ constexpr int kMaxEmuCandidates = 256;   // max enumerated slot indices
 constexpr int kMaxEmuTargets = 256;      // max unique targets per site
 constexpr int kMaxEmuRegion = 2048;      // freshness-region DFS budget
 constexpr int kMaxEmuWorklist = 65536;   // env fixpoint step budget
+constexpr int kMaxEmuGuardAlts = 32;     // DNF alternatives per guard
+constexpr int kMaxEmuBoundAlts = 64;     // merged alternatives across guards
+
+// ---------------------------------------------------------------------------
+// DNF guard bounds for call-table indices.
+//
+// Duplicated from src/passes/switch.cpp (collectBoundLeaf /
+// collectBoundsDnfRec / collectBoundsDnf / normalizeRanges): those helpers
+// live in the switch pass's anonymous namespace and src/passes is owned by
+// another lane this round, so the call-table path keeps a local copy with
+// identical semantics. Each alternative is one conjunction of
+// detail::RawBound that folds to a single interval via
+// detail::boundsToIndexRange; the outer list is the union of alternatives,
+// so a disjunctive guard like `a <=u 3 || (a >=u 8 && a <=u 11)` proves the
+// index set [0,3] U [8,11] instead of being rejected outright.
+// ---------------------------------------------------------------------------
+
+using BoundAlt = std::vector<detail::RawBound>;
+using BoundAlts = std::vector<BoundAlt>;
+
+// Leaf comparison -> single RawBound. Mirrors the tail of
+// detail::collectBounds: immediate on the right (swapped compare when it
+// was on the left), the proven-range space picked by sameExpr against
+// value/idxRaw/indexExpr, Eq/Ne yielding only exact points, and polarity
+// applied via detail::boundNegateCmp on the false side.
+bool boundLeaf(const ExprPtr& cond, bool truth, const ExprPtr& idxRaw,
+               const ExprPtr& indexExpr, const ExprPtr& value,
+               detail::RawBound& out, const ArchInfo& arch) {
+    if (!cond || cond->kind != Expr::Kind::Bin) return false;
+    const BinOp op = cond->binOp;
+    if (!detail::isIntCompare(op, arch)) return false;
+
+    const ExprPtr* valSide = nullptr;
+    int64_t k = 0;
+    BinOp cop = op;
+    if (cond->rhs && cond->rhs->kind == Expr::Kind::Imm) {
+        valSide = &cond->lhs;
+        k = cond->rhs->imm;
+    } else if (cond->lhs && cond->lhs->kind == Expr::Kind::Imm) {
+        valSide = &cond->rhs;
+        k = cond->lhs->imm;
+        cop = detail::boundSwapCmp(op, arch);
+    } else {
+        return false;
+    }
+    if (!*valSide) return false;
+
+    detail::BoundSpace space;
+    if (sameExpr(*valSide, value)) {
+        space = detail::BoundSpace::kValue;
+    } else if (sameExpr(*valSide, idxRaw) || sameExpr(*valSide, indexExpr)) {
+        space = detail::BoundSpace::kIndex;
+    } else {
+        return false;
+    }
+
+    if (cop == BinOp::Eq || cop == BinOp::Ne) {
+        // Only equality yields a usable point; disequality cannot bound.
+        const bool equal = (cop == BinOp::Eq) == truth;
+        if (!equal) return false;
+        out = {space, BinOp::Eq, k, true};
+        return true;
+    }
+    if (!truth) cop = detail::boundNegateCmp(cop, arch);
+    out = {space, cop, k, false};
+    return true;
+}
+
+// DNF recursive worker: appends the alternatives proving `cond == truth`
+// to `out`. And-true / Or-false are conjunctions (cross product of the
+// sides' alternatives); And-false / Or-true are disjunctions (union).
+// `(cmp) == 0` / `!= 0` wrappers unwrap exactly like detail::collectBounds.
+bool collectBoundsDnfRec(const ExprPtr& cond, bool truth,
+                         const ExprPtr& idxRaw, const ExprPtr& indexExpr,
+                         const ExprPtr& value, BoundAlts& out,
+                         const ArchInfo& arch) {
+    if (!cond) return false;
+    if (cond->kind == Expr::Kind::Un && cond->unOp == UnOp::LogNot)
+        return collectBoundsDnfRec(cond->lhs, !truth, idxRaw, indexExpr,
+                                   value, out, arch);
+    if (cond->kind != Expr::Kind::Bin) return false;
+    const BinOp op = cond->binOp;
+    if (op == BinOp::And || op == BinOp::Or) {
+        const bool conjunctive = (op == BinOp::And) == truth;
+        BoundAlts la, ra;
+        if (!collectBoundsDnfRec(cond->lhs, truth, idxRaw, indexExpr, value,
+                                 la, arch) ||
+            !collectBoundsDnfRec(cond->rhs, truth, idxRaw, indexExpr, value,
+                                 ra, arch))
+            return false;
+        if (conjunctive) {
+            for (const auto& a : la) {
+                for (const auto& b : ra) {
+                    BoundAlt m = a;
+                    m.insert(m.end(), b.begin(), b.end());
+                    out.push_back(std::move(m));
+                    if (out.size() > static_cast<size_t>(kMaxEmuGuardAlts))
+                        return false;  // DNF blow-up cap
+                }
+            }
+        } else {
+            out.insert(out.end(), la.begin(), la.end());
+            out.insert(out.end(), ra.begin(), ra.end());
+            if (out.size() > static_cast<size_t>(kMaxEmuGuardAlts))
+                return false;
+        }
+        return true;
+    }
+    // `(cmp) == 0` / `(cmp) != 0` wrappers around a comparison.
+    if ((op == BinOp::Eq || op == BinOp::Ne) &&
+        ((cond->rhs && cond->rhs->kind == Expr::Kind::Imm &&
+          cond->rhs->imm == 0) ||
+         (cond->lhs && cond->lhs->kind == Expr::Kind::Imm &&
+          cond->lhs->imm == 0))) {
+        const ExprPtr& inner =
+            (cond->rhs && cond->rhs->kind == Expr::Kind::Imm &&
+             cond->rhs->imm == 0)
+                ? cond->lhs
+                : cond->rhs;
+        // cond == truth  <=>  inner == (op == Ne ? truth : !truth)
+        return collectBoundsDnfRec(inner, op == BinOp::Ne ? truth : !truth,
+                                   idxRaw, indexExpr, value, out, arch);
+    }
+    detail::RawBound b;
+    if (!boundLeaf(cond, truth, idxRaw, indexExpr, value, b, arch))
+        return false;
+    out.push_back({b});
+    return true;
+}
+
+// collectBounds in DNF: `out` receives the union of bound conjunctions
+// proven when `cond` evaluates to `truth`. Returns false on any
+// unsupported shape — same all-or-nothing contract as
+// detail::collectBounds.
+bool collectBoundsDnf(const ExprPtr& cond, bool truth, const ExprPtr& idxRaw,
+                      const ExprPtr& indexExpr, const ExprPtr& value,
+                      BoundAlts& out, const ArchInfo& arch) {
+    out.clear();
+    return collectBoundsDnfRec(cond, truth, idxRaw, indexExpr, value, out,
+                               arch);
+}
+
+// Sorts and merges overlapping or touching inclusive intervals. Adjacent
+// runs ([0,3] + [4,7]) merge because their union IS contiguous.
+void normalizeRanges(std::vector<std::pair<int64_t, int64_t>>& rs) {
+    std::sort(rs.begin(), rs.end());
+    std::vector<std::pair<int64_t, int64_t>> m;
+    for (const auto& r : rs) {
+        if (r.first > r.second) continue;
+        if (!m.empty() && r.first <= m.back().second + 1) {
+            m.back().second = std::max(m.back().second, r.second);
+        } else {
+            m.push_back(r);
+        }
+    }
+    rs = std::move(m);
+}
 
 // Where an index/target expression is evaluated: block `block`, with
 // only stmts[0, prefixEnd) preceding it.
@@ -498,22 +655,36 @@ private:
     }
 
     // Intersect the index ranges proven by every dominating CondJump whose
-    // edge toward the use is forced. Returns false when no guard proved a
-    // bound.
-    bool guardRange(const ExprPtr& idxRaw, const ExprPtr& idxResolved,
-                    const UsePt& up, int64_t& lo, int64_t& hi) const {
-        lo = 0;
-        hi = 0xFFFFFFFFll;
-        bool any = false;
+    // edge toward the use is forced. Each guard contributes a DNF union of
+    // bound conjunctions; the intersection is distributed over the unions
+    // (the same construction recoverSwitches' guard-chain attempt uses),
+    // so disjunctive guards prove range SETS like [0,3] U [8,11] and
+    // multi-guard chains intersect per alternative. A guard that cannot
+    // be parsed or whose freshness region is unstable simply contributes
+    // no constraint — every retained guard is still an independent
+    // must-fact, so the result stays a proven superset of the true index
+    // set. Returns the sorted disjoint proven index ranges; false when no
+    // guard proved a bound (or the merged set cannot fold to intervals).
+    bool guardRanges(const ExprPtr& idxRaw, const ExprPtr& idxResolved,
+                     const UsePt& up,
+                     std::vector<std::pair<int64_t, int64_t>>& ranges)
+        const {
+        ranges.clear();
         ExprPtr value;
         int64_t delta = 0;
-        detail::splitSwitchIndex(idxResolved ? idxResolved : idxRaw, value, delta);
+        detail::splitSwitchIndex(idxResolved ? idxResolved : idxRaw, value,
+                                 delta);
         std::unordered_set<uint32_t> leafRegs;
         collectReads(idxRaw, leafRegs);
         if (idxResolved) collectReads(idxResolved, leafRegs);
         if (value) collectReads(value, leafRegs);
         leafRegs.erase(arch.conv.zeroReg);
 
+        // `proven` accumulates one merged RawBound conjunction per DNF
+        // alternative across all guards; the single empty conjunction
+        // seeds it (no constraints yet = the full index space).
+        BoundAlts proven(1);
+        bool any = false;
         const auto doms = dominatorsOf(up.block);
         const std::vector<char>& reach = reachTo(up.block);
         for (int g : doms) {
@@ -532,53 +703,133 @@ private:
             if (canT == canF) continue;  // ambiguous or unreachable
             const bool truth = canT;     // edge toward use is cond-true
             const int chosen = canT ? tId : fId;
-            std::vector<detail::RawBound> bounds;
-            if (!detail::collectBounds(gb.term.cond, truth, idxRaw,
-                                       idxResolved, value, bounds, arch))
-                continue;
-            int64_t glo = 0, ghi = 0;
-            if (!detail::boundsToIndexRange(bounds, delta, glo, ghi, arch))
+            // Real guards compare a register against a `li`'d constant
+            // (`addi t0,zero,2; bltu a0,t0`), not a literal immediate. The
+            // value-set env proves such registers singleton on every
+            // reaching path, so substitute those reads with Imm before
+            // bound extraction — the same must-fact the switch pass sees
+            // after simplifyFunction's const prop. Unproven or multi-valued
+            // reads stay registers and simply fail to bound (conservative).
+            ExprPtr gcond = gb.term.cond;
+            if (g >= 0 && g < n && outEnv[g]) {
+                std::unordered_set<uint32_t> reads;
+                collectReads(gcond, reads);
+                std::unordered_map<uint32_t, ExprPtr> cdefs;
+                for (uint32_t r : reads) {
+                    const auto it = outEnv[g]->find(r);
+                    // Index bounds live in the 32-bit slot space; wider
+                    // singletons are left symbolic (they cannot bound a
+                    // table index anyway).
+                    if (it != outEnv[g]->end() && it->second.size() == 1 &&
+                        it->second[0] <= 0xFFFFFFFFull)
+                        cdefs[r] = Expr::makeImm(
+                            static_cast<int64_t>(it->second[0]));
+                }
+                if (!cdefs.empty()) gcond = resolveRegExprs(gcond, cdefs);
+            }
+            BoundAlts alts;
+            if (!collectBoundsDnf(gcond, truth, idxRaw, idxResolved,
+                                  value, alts, arch))
                 continue;
             if (!regionStable(g, chosen, up, leafRegs)) continue;
-            lo = std::max(lo, glo);
-            hi = std::min(hi, ghi);
+            // Intersect: cross product of the accumulated alternatives
+            // with this guard's union. Every combination must fold through
+            // boundsToIndexRange later — dropping one would shrink the
+            // proven set and misroute real slots, so an overflow skips
+            // the guard entirely (proven stays a valid superset).
+            BoundAlts next;
+            bool mergeOk = true;
+            for (const auto& p : proven) {
+                for (const auto& a : alts) {
+                    BoundAlt m = p;
+                    m.insert(m.end(), a.begin(), a.end());
+                    next.push_back(std::move(m));
+                    if (next.size() >
+                        static_cast<size_t>(kMaxEmuBoundAlts)) {
+                        mergeOk = false;
+                        break;
+                    }
+                }
+                if (!mergeOk) break;
+            }
+            if (!mergeOk || next.empty()) continue;
+            proven = std::move(next);
             any = true;
         }
-        return any && lo <= hi;
+        if (!any) return false;
+        for (const auto& alt : proven) {
+            int64_t lo = 0, hi = -1;
+            if (!detail::boundsToIndexRange(alt, delta, lo, hi, arch))
+                return false;
+            lo = std::max<int64_t>(lo, 0);
+            hi = std::min<int64_t>(hi, 0xFFFFFFFFll);
+            if (lo <= hi) ranges.push_back({lo, hi});
+        }
+        normalizeRanges(ranges);
+        return !ranges.empty();
     }
 
     // ---- index-set proofs -----------------------------------------------
 
-    // Combines an optional env value set with an optional inclusive range
-    // into the final slot-index list (all-or-nothing, capped).
+    // Combines an optional env value set with an optional mask bound and
+    // an optional proven guard-range SET into the final slot-index list
+    // (all-or-nothing, capped). The effective domain is [0, mask] when
+    // mask-bounded, intersected with every proven guard range — guard
+    // ranges may be a disjoint union, and only slots inside the proven
+    // set are ever enumerated.
     bool combineProof(const detail::CallTargetSet* envSet, int64_t maskM,
-                      bool haveMask, int64_t glo, int64_t ghi,
-                      bool haveGuard, std::vector<uint32_t>& out) const {
-        int64_t lo = 0, hi = 0xFFFFFFFFll;
-        if (haveMask) { lo = 0; hi = maskM; }
-        if (haveGuard) { lo = std::max(lo, glo); hi = std::min(hi, ghi); }
-        const bool haveRange = haveMask || haveGuard;
+                      bool haveMask,
+                      const std::vector<std::pair<int64_t, int64_t>>*
+                          guardRanges,
+                      std::vector<uint32_t>& out) const {
+        const bool haveGuard = guardRanges && !guardRanges->empty();
+        std::vector<std::pair<int64_t, int64_t>> domain;
+        if (haveMask && haveGuard) {
+            for (const auto& g : *guardRanges) {
+                const int64_t lo = std::max<int64_t>(0, g.first);
+                const int64_t hi = std::min<int64_t>(maskM, g.second);
+                if (lo <= hi) domain.push_back({lo, hi});
+            }
+        } else if (haveMask) {
+            domain.push_back({0, maskM});
+        } else if (haveGuard) {
+            domain = *guardRanges;
+        } else {
+            domain.push_back({0, 0xFFFFFFFFll});
+        }
+        normalizeRanges(domain);
+        if (domain.empty()) return false;
         if (envSet) {
             std::set<uint32_t> vals;
             for (Addr a : *envSet) {
                 const uint32_t v = static_cast<uint32_t>(a);
-                if (v < static_cast<uint32_t>(lo) ||
-                    static_cast<int64_t>(v) > hi)
-                    continue;
+                bool inside = false;
+                for (const auto& r : domain)
+                    if (static_cast<int64_t>(v) >= r.first &&
+                        static_cast<int64_t>(v) <= r.second) {
+                        inside = true;
+                        break;
+                    }
+                if (!inside) continue;
                 vals.insert(v);
-                if (vals.size() > static_cast<size_t>(kMaxEmuCandidates)) return false;
+                if (vals.size() > static_cast<size_t>(kMaxEmuCandidates))
+                    return false;
             }
             if (vals.empty()) return false;
             out.assign(vals.begin(), vals.end());
             return true;
         }
-        if (!haveRange || lo > hi) return false;
-        const int64_t count = hi - lo + 1;
-        if (count < 1 || count > kMaxEmuCandidates) return false;
-        out.reserve(static_cast<size_t>(count));
-        for (int64_t i = lo; i <= hi; ++i)
-            out.push_back(static_cast<uint32_t>(i));
-        return true;
+        if (!haveMask && !haveGuard) return false;
+        int64_t total = 0;
+        for (const auto& r : domain) {
+            total += r.second - r.first + 1;
+            if (total > kMaxEmuCandidates) return false;
+        }
+        out.clear();
+        for (const auto& r : domain)
+            for (int64_t i = r.first; i <= r.second; ++i)
+                out.push_back(static_cast<uint32_t>(i));
+        return !out.empty();
     }
 
     // Shallow index proof (env value set or mask/range only — used for
@@ -598,8 +849,8 @@ private:
             resIdx = substituteCertified(idx, up);
             haveMask = detail::callTableMaskBound(resIdx, m, arch);
         }
-        // No guard proof at this depth: pass haveGuard=false.
-        return combineProof(envSet, m, haveMask, 0, 0, false, out);
+        // No guard proof at this depth: pass no range set.
+        return combineProof(envSet, m, haveMask, nullptr, out);
     }
 
     // Proves the set of values the table index expression `idx` may take
@@ -642,16 +893,16 @@ private:
             resIdx = substituteCertified(idx, up);
             haveMask = detail::callTableMaskBound(resIdx, m, arch);
         }
-        int64_t glo = 0, ghi = 0;
-        bool haveGuard = false;
+        std::vector<std::pair<int64_t, int64_t>> granges;
         // Guard ranges are only computed when the env cannot prove the
         // index — they are the expensive path and would only tighten an
         // already-exact set.
         if (!envSet && up.guardsOk) {
             if (!resIdx) resIdx = substituteCertified(idx, up);
-            haveGuard = guardRange(idx, resIdx, up, glo, ghi);
+            guardRanges(idx, resIdx, up, granges);
         }
-        return combineProof(envSet, m, haveMask, glo, ghi, haveGuard, out);
+        return combineProof(envSet, m, haveMask,
+                            granges.empty() ? nullptr : &granges, out);
     }
 
     // ---- table enumeration ----------------------------------------------

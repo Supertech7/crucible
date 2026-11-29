@@ -62,6 +62,15 @@ Terminator condTerm(BinOp op, uint32_t reg, int64_t imm, uint32_t target,
     return t;
 }
 
+Terminator condTermExpr(ExprPtr cond, uint32_t target, uint32_t fall) {
+    Terminator t;
+    t.kind = TermKind::CondJump;
+    t.cond = std::move(cond);
+    t.target = target;
+    t.fallthrough = fall;
+    return t;
+}
+
 ExprPtr tableAddr(uint32_t base, const ExprPtr& idx) {
     return Expr::makeBin(BinOp::Add, Expr::makeImm(static_cast<int64_t>(base)),
                          Expr::makeBin(BinOp::Shl, idx, Expr::makeImm(2)));
@@ -192,6 +201,257 @@ void testGuardRangeTargetsComment() {
 }
 
 // ---------------------------------------------------------------------------
+// Guard-chain proof: two dominating CondJumps (`a0 <u 2` -> def,
+// `a0 >=u 4` -> def) jointly confine the call-block index to [2,3], so only
+// table slots 2 and 3 are claimed — slots 0/1 stay unproven.
+// ---------------------------------------------------------------------------
+void testGuardChainRangeTargets() {
+    ElfFile elf;
+    CHECK(rawElf({{0x80, 0x1030}, {0x84, 0x1040}, {0x88, 0x1050},
+                  {0x8c, 0x1060}},
+                 0x140, elf));
+
+    Function fn;
+    fn.name = "guardchain";
+    fn.address = 0x1000;
+    fn.size = 0x40;
+    fn.entry = 0;
+    // block 0: if (a0 <u 2) goto def else goto guard1.
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000, {},
+        condTerm(BinOp::LtU, rv::A0, 2, 0x1040, 0x1010), {1, 3}));
+    // block 1: if (a0 >=u 4) goto def else goto call.
+    fn.blocks.push_back(mkBlock(
+        1, 0x1010, {},
+        condTerm(BinOp::GeU, rv::A0, 4, 0x1040, 0x1020), {2, 3}));
+    // block 2 (call): index is a0, proven in [2,3] by the guard chain.
+    fn.blocks.push_back(mkBlock(
+        2, 0x1020,
+        {loadTo(rv::T1, tableAddr(0x1080, Expr::makeReg(rv::A0))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    // block 3 (def): plain return — cannot reach the call block.
+    fn.blocks.push_back(mkBlock(3, 0x1040, {}, retTerm(), {}));
+
+    const IrPathSites sites = resolveIndirectTargets(fn, elf);
+    CHECK(sites.size() == 1);
+    if (sites.empty()) return;
+    CHECK(sites[0].kind == IrPathSite::Kind::Call);
+    CHECK(sites[0].targets.size() == 2);
+    if (sites[0].targets.size() == 2) {
+        CHECK(sites[0].targets[0] == 0x1050);
+        CHECK(sites[0].targets[1] == 0x1060);
+    }
+
+    const std::string out = emitFunction(fn, elf).text;
+    CHECK(out.find("targets:") != std::string::npos);
+    CHECK(out.find("sub_1050") != std::string::npos);
+    CHECK(out.find("sub_1060") != std::string::npos);
+    // Slots 0/1 are outside the proven intersection: never claimed.
+    CHECK(out.find("sub_1030") == std::string::npos);
+    CHECK(out.find("sub_1040") == std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// Register-materialized guard constants: real `bltu a0, t0` lifts to
+// LtU(a0, t0) with `t0 = 2` as a same-block assign — the shape raw
+// buildFunction IR actually carries. The engine must resolve the proven
+// singleton through the value-set env before bound extraction.
+// ---------------------------------------------------------------------------
+void testGuardChainRegConstTargets() {
+    ElfFile elf;
+    CHECK(rawElf({{0x80, 0x1030}, {0x84, 0x1040}, {0x88, 0x1050},
+                  {0x8c, 0x1060}},
+                 0x140, elf));
+
+    Function fn;
+    fn.name = "guardreg";
+    fn.address = 0x1000;
+    fn.size = 0x40;
+    fn.entry = 0;
+    const ExprPtr a0 = Expr::makeReg(rv::A0);
+    // block 0: t0 = 2; if (a0 <u t0) goto def else goto guard1.
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {Stmt::makeAssign(rv::T0, Expr::makeImm(2))},
+        condTermExpr(Expr::makeBin(BinOp::LtU, a0, Expr::makeReg(rv::T0)),
+                     0x1040, 0x1010),
+        {1, 3}));
+    // block 1: t1 = 4; if (a0 >=u t1) goto def else goto call.
+    fn.blocks.push_back(mkBlock(
+        1, 0x1010,
+        {Stmt::makeAssign(rv::T1, Expr::makeImm(4))},
+        condTermExpr(Expr::makeBin(BinOp::GeU, a0, Expr::makeReg(rv::T1)),
+                     0x1040, 0x1020),
+        {2, 3}));
+    fn.blocks.push_back(mkBlock(
+        2, 0x1020,
+        {loadTo(rv::T1, tableAddr(0x1080, Expr::makeReg(rv::A0))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    fn.blocks.push_back(mkBlock(3, 0x1040, {}, retTerm(), {}));
+
+    const IrPathSites sites = resolveIndirectTargets(fn, elf);
+    CHECK(sites.size() == 1);
+    if (sites.empty()) return;
+    CHECK(sites[0].kind == IrPathSite::Kind::Call);
+    CHECK(sites[0].targets.size() == 2);
+    if (sites[0].targets.size() == 2) {
+        CHECK(sites[0].targets[0] == 0x1050);
+        CHECK(sites[0].targets[1] == 0x1060);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Disjunctive guard proof: `a0 <=u 1 || a0 ==u 3` proves the UNION
+// [0,1] U {3}, so slots 0, 1 and 3 resolve while slot 2 — inside neither
+// alternative — stays unproven. This is the range-set shape the conjunctive
+// collectBounds could not express.
+// ---------------------------------------------------------------------------
+void testDisjunctiveGuardTargets() {
+    ElfFile elf;
+    CHECK(rawElf({{0x80, 0x1030}, {0x84, 0x1040}, {0x88, 0x1050},
+                  {0x8c, 0x1060}},
+                 0x140, elf));
+
+    Function fn;
+    fn.name = "guardor";
+    fn.address = 0x1000;
+    fn.size = 0x40;
+    fn.entry = 0;
+    const ExprPtr a0 = Expr::makeReg(rv::A0);
+    const ExprPtr cond = Expr::makeBin(
+        BinOp::Or,
+        Expr::makeBin(BinOp::LeU, a0, Expr::makeImm(1)),
+        Expr::makeBin(BinOp::Eq, a0, Expr::makeImm(3)));
+    // block 0: if (a0 <=u 1 || a0 ==u 3) goto call else goto def.
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000, {}, condTermExpr(cond, 0x1010, 0x1020), {1, 2}));
+    // block 1 (call): proven index set {0,1,3}.
+    fn.blocks.push_back(mkBlock(
+        1, 0x1010,
+        {loadTo(rv::T1, tableAddr(0x1080, Expr::makeReg(rv::A0))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    // block 2 (def): cannot reach the call block.
+    fn.blocks.push_back(mkBlock(2, 0x1020, {}, retTerm(), {}));
+
+    const IrPathSites sites = resolveIndirectTargets(fn, elf);
+    CHECK(sites.size() == 1);
+    if (sites.empty()) return;
+    CHECK(sites[0].kind == IrPathSite::Kind::Call);
+    CHECK(sites[0].targets.size() == 3);
+    if (sites[0].targets.size() == 3) {
+        CHECK(sites[0].targets[0] == 0x1030);
+        CHECK(sites[0].targets[1] == 0x1040);
+        CHECK(sites[0].targets[2] == 0x1060);
+    }
+
+    const std::string out = emitFunction(fn, elf).text;
+    CHECK(out.find("targets:") != std::string::npos);
+    CHECK(out.find("sub_1030") != std::string::npos);
+    CHECK(out.find("sub_1040") != std::string::npos);
+    CHECK(out.find("sub_1060") != std::string::npos);
+    // Slot 2 is in the unproven gap of the union: never claimed.
+    CHECK(out.find("sub_1050") == std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// Point guard: `a0 ==u 2` proves the singleton index {2}; the site records
+// exactly one target (callers fold it to a direct call downstream).
+// ---------------------------------------------------------------------------
+void testGuardPointTarget() {
+    ElfFile elf;
+    CHECK(rawElf({{0x80, 0x1030}, {0x84, 0x1040}, {0x88, 0x1050},
+                  {0x8c, 0x1060}},
+                 0x140, elf));
+
+    Function fn;
+    fn.name = "guardpoint";
+    fn.address = 0x1000;
+    fn.size = 0x40;
+    fn.entry = 0;
+    // block 0: if (a0 ==u 2) goto call else goto def.
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000, {},
+        condTerm(BinOp::Eq, rv::A0, 2, 0x1010, 0x1020), {1, 2}));
+    fn.blocks.push_back(mkBlock(
+        1, 0x1010,
+        {loadTo(rv::T1, tableAddr(0x1080, Expr::makeReg(rv::A0))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    fn.blocks.push_back(mkBlock(2, 0x1020, {}, retTerm(), {}));
+
+    const IrPathSites sites = resolveIndirectTargets(fn, elf);
+    CHECK(sites.size() == 1);
+    if (sites.empty()) return;
+    CHECK(sites[0].kind == IrPathSite::Kind::Call);
+    CHECK(sites[0].targets.size() == 1);
+    if (!sites[0].targets.empty())
+        CHECK(sites[0].targets[0] == 0x1050);
+}
+
+// ---------------------------------------------------------------------------
+// Guard on the wrong register: `a1 <u 2` says nothing about the a0 index —
+// the call stays unproven (no site, no targets comment).
+// ---------------------------------------------------------------------------
+void testGuardWrongRegisterUnproven() {
+    ElfFile elf;
+    CHECK(rawElf({{0x80, 0x1030}, {0x84, 0x1040}, {0x88, 0x1050},
+                  {0x8c, 0x1060}},
+                 0x140, elf));
+
+    Function fn;
+    fn.name = "guardwrong";
+    fn.address = 0x1000;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000, {},
+        condTerm(BinOp::LtU, rv::A1, 2, 0x1010, 0x1020), {1, 2}));
+    fn.blocks.push_back(mkBlock(
+        1, 0x1010,
+        {loadTo(rv::T1, tableAddr(0x1080, Expr::makeReg(rv::A0))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    fn.blocks.push_back(mkBlock(2, 0x1020, {}, retTerm(), {}));
+
+    CHECK(resolveIndirectTargets(fn, elf).empty());
+    const std::string out = emitFunction(fn, elf).text;
+    CHECK(out.find("targets:") == std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// Oversized proven range: `a0 <u 300` proves [0,299] — over the 256-slot
+// enumeration cap, so the site is rejected rather than partially claimed.
+// ---------------------------------------------------------------------------
+void testGuardOversizedRangeRejects() {
+    ElfFile elf;
+    CHECK(rawElf({{0x80, 0x1030}, {0x84, 0x1040}, {0x88, 0x1050},
+                  {0x8c, 0x1060}},
+                 0x140, elf));
+
+    Function fn;
+    fn.name = "guardbig";
+    fn.address = 0x1000;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000, {},
+        condTerm(BinOp::LtU, rv::A0, 300, 0x1010, 0x1020), {1, 2}));
+    fn.blocks.push_back(mkBlock(
+        1, 0x1010,
+        {loadTo(rv::T1, tableAddr(0x1080, Expr::makeReg(rv::A0))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    fn.blocks.push_back(mkBlock(2, 0x1020, {}, retTerm(), {}));
+
+    CHECK(resolveIndirectTargets(fn, elf).empty());
+    const std::string out = emitFunction(fn, elf).text;
+    CHECK(out.find("targets:") == std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
 // Unproven index: no mask, no guard, no env set — the call stays an opaque
 // indirect invocation with NO targets comment.
 // ---------------------------------------------------------------------------
@@ -246,6 +506,12 @@ void testDirectCallNoComment() {
 int main() {
     testMaskBoundTargetsComment();
     testGuardRangeTargetsComment();
+    testGuardChainRangeTargets();
+    testGuardChainRegConstTargets();
+    testDisjunctiveGuardTargets();
+    testGuardPointTarget();
+    testGuardWrongRegisterUnproven();
+    testGuardOversizedRangeRejects();
     testUnprovenIndexNoComment();
     testDirectCallNoComment();
     if (failures == 0) {

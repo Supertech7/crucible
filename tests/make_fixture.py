@@ -1914,6 +1914,36 @@ tabone_words = [
 text += b"".join(word.to_bytes(4, "little") for word in tabone_words)
 assert len(text) == TABONE_ADDR - TEXT_ADDR + 0x30
 
+# int32_t tabguard(int32_t a) { if (a <u 2 || a >=u 4) return -7;
+#   return ops3[a](a); } — indirect call through a 4-entry function-pointer
+# table whose index range is proven ONLY by two dominating unsigned guards
+# (a0 in [2,3]). resolveIndirectCallTargets must enumerate just slots 2
+# and 3; slots 0/1 stay unclaimed and no ?indirect? node appears.
+TABGUARD_ADDR = TABONE_ADDR + 0x30   # 0x1C26
+TABGUARD_DEF = TABGUARD_ADDR + 0x3C  # 0x1C62
+TAB3_ADDR = RODATA_ADDR + 0x14C      # 0x214C, after the tabone table
+tabguard_words = [
+    addi(SP, SP, -16),               # 0x1c26
+    sw(RA, 12, SP),                  # 0x1c2a
+    addi(T0, ZERO, 2),               # 0x1c2e
+    bltu(A0, T0, TABGUARD_DEF - (TABGUARD_ADDR + 0xC)),   # 0x1c32 -> def
+    addi(T1, ZERO, 4),               # 0x1c36
+    bgeu(A0, T1, TABGUARD_DEF - (TABGUARD_ADDR + 0x14)),  # 0x1c3a -> def
+    slli(T2, A0, 2),                 # 0x1c3e  idx * 4
+    lui(T3, TAB3_ADDR >> 12),        # 0x1c42  0x2000
+    addi(T4, T3, TAB3_ADDR & 0xFFF), # 0x1c46  t4 = 0x214c
+    add(T5, T4, T2),                 # 0x1c4a  t5 = &tab3[a0]
+    lw(T2, 0, T5),                   # 0x1c4e  target = tab3[a0]
+    jalr(RA, T2, 0),                 # 0x1c52  call *t2
+    lw(RA, 12, SP),                  # 0x1c56
+    addi(SP, SP, 16),                # 0x1c5a
+    ret(),                           # 0x1c5e
+    addi(A0, ZERO, -7),              # 0x1c62  default
+    ret(),                           # 0x1c66
+]
+text += b"".join(word.to_bytes(4, "little") for word in tabguard_words)
+assert len(text) == TABGUARD_ADDR - TEXT_ADDR + 0x44
+
 # Jump table for switchfn: four case-body addresses, placed in .rodata.
 rodata_words = [SWITCH_CASE0, SWITCH_CASE1, SWITCH_CASE2, SWITCH_CASE3,
                 SWJOIN_CASE0, SWJOIN_CASE1, SWIF_CASE0, SWIF_CASE1]
@@ -2000,6 +2030,11 @@ assert len(rodata) == 0x144
 # tabone: two slots, both `add` — every index resolves to the same target.
 rodata += b"".join(w.to_bytes(4, "little") for w in [ADD_ADDR, ADD_ADDR])
 assert len(rodata) == 0x14C
+# tabguard: four absolute slots (add, max, sum_to, main); the guard chain
+# proves only indices 2 and 3, so only sum_to/main may become call edges.
+rodata += b"".join(w.to_bytes(4, "little") for w in
+                   [ADD_ADDR, MAX_ADDR, SUM_ADDR, MAIN_ADDR])
+assert len(rodata) == 0x15C
 
 
 def align(value, alignment):
@@ -2010,7 +2045,7 @@ def build_elf(path):
     text_off = 0x1000
     rodata_off = align(text_off + len(text), 4)
     symtab_off = align(rodata_off + len(rodata), 4)
-    symtab_size = 92 * 16
+    symtab_size = 93 * 16
     strtab_off = symtab_off + symtab_size
 
     strtab = b"\0add\0max\0sum_to\0main\0wrap\0divzero\0mulhigh\0tail\0ifelse\0loopbreak\0loopcont\0nested\0loopexit\0locals\0keepslot\0byteframe\0rvc\0rvc2\0rvbranch\0idioms\0deadcall\0poke\0switchfn\0computed\0deadstore\0livestore\0callstore\0xblock\0narrow\0udiv\0swjoin\0parr\0fldx\0catb\0swif\0sdiv\0guard\0absld\0rodata\0retu32\0callu32\0msg\0msgld\0parrb\0callmax\0callsum\0mulhu\0mulhsu\0"
@@ -2100,6 +2135,8 @@ def build_elf(path):
     strtab += b"tabcall\0"
     name_tabone = len(strtab)
     strtab += b"tabone\0"
+    name_tabguard = len(strtab)
+    strtab += b"tabguard\0"
     name_add = 1
     name_max = 5
     name_sum = 9
@@ -2283,6 +2320,7 @@ def build_elf(path):
         (name_swmask, SWMASK_ADDR, 0x6C, 0x12, 1),
         (name_tabcall, TABCALL_ADDR, 0x30, 0x12, 1),
         (name_tabone, TABONE_ADDR, 0x30, 0x12, 1),
+        (name_tabguard, TABGUARD_ADDR, 0x44, 0x12, 1),
     ]
     for index, (name, value, size, info, shndx) in enumerate(symbols):
         struct.pack_into("<IIIBBH", data, symtab_off + index * 16, name, value, size, info, 0, shndx)

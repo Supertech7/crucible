@@ -92,6 +92,24 @@ def main() -> int:
         print("tabcall still reports an indirect call", file=sys.stderr)
         return 1
 
+    # tabguard's table index is proven only by two dominating unsigned
+    # guards (a0 in [2,3]), so the call reports real edges to just slots
+    # 2 and 3 (sum_to, main) — slots 0/1 stay unclaimed.
+    tabguard = run(args.decomp, args.elf, "--list-callees", "--func", "tabguard")
+    if not check(
+        tabguard,
+        0,
+        [
+            "tabguard -> sum_to  # 0x00001c26 -> 0x00001018",
+            "tabguard -> main  # 0x00001c26 -> 0x00001038",
+        ],
+    ):
+        return 1
+    for banned in ("tabguard -> add ", "tabguard -> max ", "?indirect?"):
+        if banned in tabguard.stdout:
+            print(f"tabguard reports unexpected edge: {banned!r}", file=sys.stderr)
+            return 1
+
     path = run(args.decomp, args.elf, "--path", "main", "add")
     if not check(path, 0, []):
         return 1
