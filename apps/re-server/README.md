@@ -11,6 +11,7 @@ of TCP clients.
 ```
 re-server PROJECT.reproj [--host H] [--port P] [--author ID]
         [--max-clients N] [--save-ms N]
+        [--tls --tls-cert FILE.pfx [--tls-cert-password PW]]
 ```
 
 | flag | default | meaning |
@@ -20,6 +21,9 @@ re-server PROJECT.reproj [--host H] [--port P] [--author ID]
 | `--author` | `re-server` | server identity recorded in op logs / welcome frames |
 | `--max-clients` | `32` | simultaneous client cap |
 | `--save-ms` | `500` | `.reops` sidecar save poll interval (also saved once on shutdown) |
+| `--tls` | off | serve TLS via Windows Schannel (`tls.cpp`) instead of plaintext TCP; requires `--tls-cert` |
+| `--tls-cert` | — | PKCS#12 (`.pfx`) bundle with the server certificate **and** its private key |
+| `--tls-cert-password` | none | password for the PFX |
 
 Stop with Ctrl+C / SIGINT / SIGTERM.
 
@@ -51,22 +55,38 @@ no divergent semantics between transports.
   whenever the merged log grows, plus once on shutdown. Restarting the
   daemon on the same `.reproj` preserves the full log.
 
-## TLS status — deferred
+## TLS
 
-The transport is **plaintext TCP**. libdc has no TLS/SSL infrastructure
-(no OpenSSL/schannel/mbedTLS anywhere in the tree), so this slice does
-not add a TLS dependency. Until TLS lands:
+`--tls` enables TLS on the public listener using **Windows Schannel**
+(`apps/re-server/tls.cpp`) — zero new dependencies (no OpenSSL/mbedTLS;
+`secur32`+`crypt32` are OS libraries). The public `--host`/`--port`
+socket terminates TLS and pipes plaintext to an inner `CollabServer`
+bound to `127.0.0.1` on an ephemeral port, so the op-log protocol
+inside TLS is byte-identical to plaintext mode.
 
-- The default bind is loopback-only.
-- Binding a non-loopback address prints a loud `WARNING: ... PLAINTEXT
-  TCP` banner to stderr.
-- For remote use, terminate TLS in a fronting proxy (e.g. stunnel,
-  nginx stream, or an SSH tunnel) and keep `re-server` on
-  `127.0.0.1`.
+- **Cert**: `--tls-cert FILE.pfx` must be a PKCS#12 bundle containing
+  cert + private key. Generate a self-signed dev cert with openssl:
+  ```
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem \
+      -out cert.pem -days 365 -subj "/CN=localhost" \
+      -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+      -addext "extendedKeyUsage=serverAuth"
+  openssl pkcs12 -export -out server.pfx -inkey key.pem -in cert.pem \
+      -passout pass:
+  ```
+- **Clients**: `re-collab sync --tls` runs a loopback Schannel relay so
+  the plaintext-only `dc::CollabClient` can reach the TLS port.
+  Server-cert validation uses the Windows trusted-root store by
+  default; `--tls-insecure` skips validation (still fully encrypted —
+  for self-signed dev certs only).
+- **Limitations**: Windows-only (other platforms fail loudly, never
+  downgrade); TLS 1.2/1.3 via Schannel; no client-cert auth; plaintext
+  remains the default.
 
-Follow-up: add `CollabServerOptions::tlsCert/tlsKey` (or a schannel
-backend on Windows) wrapping the per-client socket before the reader
-thread starts; the protocol layer is transport-agnostic line I/O.
+Without `--tls`, the transport is **plaintext TCP**: the default bind
+is loopback-only and a non-loopback bind prints a loud `WARNING: ...
+PLAINTEXT TCP` banner. For remote plaintext use, keep `re-server` on
+`127.0.0.1` behind a TLS-terminating proxy or SSH tunnel.
 
 ## Not in this slice
 

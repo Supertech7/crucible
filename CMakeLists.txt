@@ -1876,7 +1876,8 @@ add_test(NAME dc_collab_tests COMMAND dc_collab_tests)
 # collab_server.hpp + src/collab_server.cpp). Line-delimited JSON protocol
 # over SyncEngine: CollabServer owns a ReprojDb+SyncEngine and serves
 # hello/pull/push/ops/ping to bounded per-client threads; CollabClient
-# auto-merges broadcast ops. Plain TCP this slice; TLS is a later flag.
+# auto-merges broadcast ops. Plain TCP by default; --tls (apps/re-server/
+# tls.cpp, Windows Schannel) fronts the same protocol with TLS.
 # src/collab_server.cpp joins libdc here; the test is a standalone exe
 # doing in-process client/server sync over 127.0.0.1 ephemeral ports.
 # Self-contained EOF block appended to minimize merge friction.
@@ -1946,8 +1947,12 @@ endif()
 # src/main.cpp and the shared riscv-decomp target stay untouched.
 # Self-contained EOF block appended to minimize merge friction.
 # ===========================================================================
-add_executable(re-collab apps/re-collab/main.cpp)
+add_executable(re-collab apps/re-collab/main.cpp apps/re-server/tls.cpp)
 target_link_libraries(re-collab PRIVATE dc)
+if(WIN32)
+    # tls.cpp: Windows Schannel (secur32) + Winsock for --tls/--tls-insecure.
+    target_link_libraries(re-collab PRIVATE secur32 ws2_32 crypt32)
+endif()
 if(MINGW)
     target_link_options(re-collab PRIVATE -static-libgcc -static-libstdc++)
     get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
@@ -2529,13 +2534,18 @@ endif()
 # re-server: standalone collaboration sync daemon (Phase 7). Serves the
 # dc::CollabServer line-delimited JSON op-log protocol over TCP for a
 # hosted .reproj project; op log persists to the <project>.reops sidecar.
-# Plaintext TCP only in this slice (no TLS infra in libdc) — binds
-# loopback by default and warns loudly on non-loopback binds.
+# Plaintext TCP by default (loopback bind + loud warning off-loopback);
+# --tls serves Schannel TLS via apps/re-server/tls.cpp (Windows only,
+# zero new deps) piping to an inner loopback CollabServer.
 # Wire-compatible with `re-collab serve/sync` and dc::CollabClient.
 # Self-contained EOF block appended to minimize merge friction.
 # ===========================================================================
-add_executable(re-server apps/re-server/main.cpp)
+add_executable(re-server apps/re-server/main.cpp apps/re-server/tls.cpp)
 target_link_libraries(re-server PRIVATE dc)
+if(WIN32)
+    # tls.cpp: Windows Schannel (secur32) + Winsock for --tls.
+    target_link_libraries(re-server PRIVATE secur32 ws2_32 crypt32)
+endif()
 if(MINGW)
     target_link_options(re-server PRIVATE -static-libgcc -static-libstdc++)
     get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)

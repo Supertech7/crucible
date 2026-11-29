@@ -28,6 +28,12 @@
 #include "dc/db.hpp"
 #include "dc/result.hpp"
 
+// TLS transport (Windows Schannel) shared with re-server — see
+// apps/re-server/tls.h. sync --tls runs a loopback relay so the
+// plaintext-only dc::CollabClient can reach a TLS server; serve --tls
+// fronts CollabServer with the same Schannel acceptor re-server uses.
+#include "../re-server/tls.h"
+
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -35,6 +41,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -76,12 +83,18 @@ void usage() {
         << "  info DB\n"
         << "      print op-log statistics (ops/conflicted/max seq).\n"
         << "  serve DB [--host H] [--port P] [--author ID] [--max-clients N]\n"
+        << "      [--tls --tls-cert FILE.pfx [--tls-cert-password PW]]\n"
         << "      run a re-server TCP endpoint until Ctrl+C.\n"
         << "      --port 0 (default) picks an ephemeral port; the bound\n"
-        << "      port is printed on stdout.\n"
-        << "  sync DB --host H --port P [--author ID]\n"
+        << "      port is printed on stdout. --tls serves Schannel TLS\n"
+        << "      (Windows) in front of the plaintext protocol.\n"
+        << "  sync DB --host H --port P [--author ID] [--tls]\n"
+        << "      [--tls-insecure]\n"
         << "      connect to a re-server: catch up on remote ops, push\n"
         << "      local sidecar ops, save the merged log to the sidecar.\n"
+        << "      --tls speaks TLS to the server (Windows Schannel);\n"
+        << "      --tls-insecure skips server-cert validation (self-\n"
+        << "      signed dev certs — channel stays encrypted).\n"
         << "\n"
         << "addresses accept 0x-hex or decimal; authors default to\n"
         << "'re-collab'. Sidecar path is derived from the db path\n"
@@ -501,7 +514,35 @@ int cmdServe(const Args& a) {
         }
     }
 
-    auto server = dc::CollabServer::open(author, dbPath, opts);
+    // TLS options: same flags as re-server --tls (see apps/re-server/tls.h).
+    const bool useTls = a.has("tls");
+    const std::string tlsCert = a.get("tls-cert");
+    const std::string tlsPassword = a.get("tls-cert-password");
+    if (useTls && tlsCert.empty()) {
+        std::cerr << "error: --tls requires --tls-cert FILE.pfx\n";
+        return 2;
+    }
+    if (!useTls &&
+        (a.has("tls-cert") || a.has("tls-cert-password"))) {
+        std::cerr << "error: --tls-cert/--tls-cert-password require "
+                     "--tls\n";
+        return 2;
+    }
+    std::unique_ptr<re_tls::TlsServer> tlsServer;
+    // opts.bindHost stays the PUBLIC bind; in TLS mode the CollabServer
+    // gets a loopback-only copy as its inner endpoint.
+    dc::CollabServerOptions serverOpts = opts;
+    if (useTls) {
+        auto tls = re_tls::TlsServer::load(tlsCert, tlsPassword);
+        if (!tls) {
+            std::cerr << "error: " << tls.error << "\n";
+            return 1;
+        }
+        tlsServer = std::move(tls.value);
+        serverOpts.bindHost = "127.0.0.1";
+    }
+
+    auto server = dc::CollabServer::open(author, dbPath, serverOpts);
     if (!server) {
         std::cerr << "error: " << server.error << "\n";
         return 1;
@@ -522,16 +563,35 @@ int cmdServe(const Args& a) {
             }
         }
     }
-    auto bound = (*server)->start(static_cast<uint16_t>(port));
-    if (!bound) {
-        std::cerr << "error: " << bound.error << "\n";
-        return 1;
+    uint16_t listenPort = static_cast<uint16_t>(port);
+    if (useTls) {
+        auto innerBound = (*server)->start(0);
+        if (!innerBound) {
+            std::cerr << "error: " << innerBound.error << "\n";
+            return 1;
+        }
+        auto outerBound = tlsServer->start(
+            opts.bindHost, static_cast<uint16_t>(port), "127.0.0.1",
+            *innerBound, opts.maxClients);
+        if (!outerBound) {
+            std::cerr << "error: " << outerBound.error << "\n";
+            (*server)->stop();
+            return 1;
+        }
+        listenPort = *outerBound;
+    } else {
+        auto bound = (*server)->start(listenPort);
+        if (!bound) {
+            std::cerr << "error: " << bound.error << "\n";
+            return 1;
+        }
+        listenPort = *bound;
     }
     std::signal(SIGINT, onSigint);
     std::signal(SIGTERM, onSigint);
     std::cout << "re-server listening on " << opts.bindHost << ":"
-              << *bound << " (db=" << dbPath << ", author=" << author
-              << ")\n"
+              << listenPort << " (db=" << dbPath << ", author="
+              << author << (useTls ? ", tls" : "") << ")\n"
               << std::flush;
     // CollabServer does not persist ops itself: mirror the engine log
     // back to the .reops sidecar whenever it grows (and once more on
@@ -550,6 +610,7 @@ int cmdServe(const Args& a) {
         std::lock_guard<std::mutex> lk((*server)->mutex());
         (void)(*server)->engine().saveSidecar();
     }
+    if (tlsServer) tlsServer->stop();
     (*server)->stop();
     std::cout << "re-server stopped\n";
     return 0;
@@ -589,8 +650,29 @@ int cmdSync(const Args& a) {
         if (probe.good() && snap.loadSidecar()) localOps = snap.opsSince(0);
     }
 
-    auto client = dc::CollabClient::connect(author, a.get("host"),
-                                            static_cast<uint16_t>(port),
+    // --tls: dc::CollabClient only speaks plaintext TCP, so run a
+    // loopback Schannel relay and point the client at it. The relay
+    // object lives until cmdSync returns (destructor stops it); every
+    // exit path below is covered.
+    std::string connectHost = a.get("host");
+    uint64_t connectPort = port;
+    std::unique_ptr<re_tls::TlsClientRelay> tlsRelay;
+    if (a.has("tls")) {
+        auto relay = re_tls::TlsClientRelay::start(
+            a.get("host"), static_cast<uint16_t>(port),
+            a.has("tls-insecure"));
+        if (!relay) {
+            std::cerr << "error: " << relay.error << "\n";
+            (void)db.close();
+            return 1;
+        }
+        tlsRelay = std::move(relay.value);
+        connectHost = "127.0.0.1";
+        connectPort = tlsRelay->port();
+    }
+
+    auto client = dc::CollabClient::connect(author, connectHost,
+                                            static_cast<uint16_t>(connectPort),
                                             &db, 0);
     if (!client) {
         std::cerr << "error: " << client.error << "\n";

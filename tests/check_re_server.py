@@ -14,6 +14,11 @@ Drives the standalone binary against re-collab clients:
      the same .reproj, the op log survives via the .reops sidecar and
      a fresh client still catches up.
   4. A non-loopback bind prints the plaintext-TCP warning.
+  5. TLS (Windows Schannel, --tls): flag/cert validation, a real TLS
+     handshake + op-log sync via `re-collab sync --tls`, rejection of a
+     plaintext client, and an independent Python-ssl client check.
+     Skipped with a printed reason when openssl is unavailable for
+     in-test cert generation.
 
 Requires --re-server and --re-collab.
 """
@@ -22,6 +27,9 @@ import argparse
 import json
 import os
 import re
+import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -215,6 +223,93 @@ def main() -> int:
         err = warn_proc.stderr.read()
         check("PLAINTEXT" in err or "plaintext" in err.lower(),
               f"non-loopback bind printed no TLS warning:\n{err}")
+
+        # -- 7. TLS flag validation (no cert needed).
+        bad = run(srv, srv_db, "--tls")
+        check(bad.returncode != 0 and "--tls-cert" in bad.stderr,
+              f"--tls without --tls-cert did not fail loudly:\n"
+              f"{bad.stdout}\n{bad.stderr}")
+        bad = run(srv, srv_db, "--tls-cert", "x.pfx")
+        check(bad.returncode != 0 and "require --tls" in bad.stderr,
+              f"--tls-cert without --tls did not fail loudly:\n"
+              f"{bad.stdout}\n{bad.stderr}")
+        bad = run(srv, srv_db, "--tls", "--tls-cert",
+                  os.path.join(td, "missing.pfx"))
+        check(bad.returncode != 0,
+              f"--tls with missing PFX did not fail:\n"
+              f"{bad.stdout}\n{bad.stderr}")
+
+        # -- 8. TLS end-to-end (needs openssl to mint a self-signed PFX).
+        openssl = shutil.which("openssl")
+        if not openssl:
+            print("note: openssl not found — skipping TLS handshake "
+                  "checks (flag validation above still ran)")
+        else:
+            cert = os.path.join(td, "cert.pem")
+            key = os.path.join(td, "key.pem")
+            pfx = os.path.join(td, "server.pfx")
+            r = run(openssl, "req", "-x509", "-newkey", "rsa:2048",
+                    "-nodes", "-keyout", key, "-out", cert,
+                    "-days", "1", "-subj", "/CN=localhost",
+                    "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                    "-addext", "extendedKeyUsage=serverAuth")
+            check(r.returncode == 0,
+                  f"openssl req failed:\n{r.stdout}\n{r.stderr}")
+            r = run(openssl, "pkcs12", "-export", "-out", pfx,
+                    "-inkey", key, "-in", cert, "-passout", "pass:")
+            check(r.returncode == 0,
+                  f"openssl pkcs12 failed:\n{r.stdout}\n{r.stderr}")
+
+            tls_db = os.path.join(td, "tls_project.reproj")
+            must(rc, "edit", tls_db, "--kind", "comment",
+                 "--addr", "0x6000", "--text", "tls seed",
+                 "--author", "server")
+            proc3, port3 = start_server(
+                srv, tls_db, "--tls", "--tls-cert", pfx)
+            try:
+                # 8a. Independent check: a raw Python TLS client speaks
+                #     the collab protocol (proves real TLS on the wire,
+                #     not just our own client agreeing with itself).
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+                with socket.create_connection(
+                        ("127.0.0.1", int(port3)), timeout=10) as raw:
+                    with ctx.wrap_socket(raw,
+                                         server_hostname="localhost") \
+                            as tls_sock:
+                        tls_sock.sendall(
+                            b'{"op":"hello","author":"pytest",'
+                            b'"since":0}\n')
+                        welcome = tls_sock.recv(65536)
+                check(b'"op":"welcome"' in welcome,
+                      f"TLS hello got no welcome frame: {welcome!r}")
+
+                # 8b. Plaintext client must NOT work against the TLS
+                #     listener (fails loudly, no downgrade).
+                plain_db = os.path.join(td, "plain_client.reproj")
+                d = run(rc, "sync", plain_db, "--host", "127.0.0.1",
+                        "--port", port3, "--author", "mallory")
+                check(d.returncode != 0,
+                      "plaintext sync unexpectedly succeeded against "
+                      "TLS server")
+
+                # 8c. re-collab sync --tls --tls-insecure: full op-log
+                #     sync through the Schannel client relay.
+                d_db = os.path.join(td, "dave.reproj")
+                must(rc, "edit", d_db, "--kind", "comment",
+                     "--addr", "0x7000", "--text", "dave over tls",
+                     "--author", "dave")
+                out_d = must(rc, "sync", d_db, "--host", "127.0.0.1",
+                             "--port", port3, "--author", "dave",
+                             "--tls", "--tls-insecure")
+                check("synced" in out_d,
+                      f"TLS sync failed:\n{out_d}")
+                info_d = must(rc, "info", d_db)
+                check("ops:        2" in info_d,
+                      f"TLS client log != 2 ops:\n{info_d}")
+            finally:
+                stop_server(proc3)
 
     print("re-server cli: all checks passed")
     return 0

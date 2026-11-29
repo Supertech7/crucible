@@ -5,6 +5,7 @@
 //
 //   re-server PROJECT.reproj [--host H] [--port P] [--author ID]
 //           [--max-clients N] [--save-ms N]
+//           [--tls --tls-cert FILE.pfx [--tls-cert-password PW]]
 //
 // The server owns the project db plus its <project>.reops op-log
 // sidecar: on startup it loads the existing sidecar into its engine
@@ -19,18 +20,20 @@
 // dc::CollabClient (the future re-gui sync dock speaks the same
 // protocol). See include/dc/collab_server.hpp for the frame format.
 //
-// TLS status: NOT implemented in this slice — the transport is plain
-// TCP. There is no TLS/SSL infrastructure anywhere in libdc (no
-// OpenSSL/schannel/mbedTLS dependency), so adding it would mean a new
-// third-party dependency; deferred per Phase 7 plan. The daemon binds
-// to loopback by default and prints a loud warning when asked to bind
-// a non-loopback address without TLS. Do not expose re-server beyond
-// localhost until TLS lands.
+// TLS status: opt-in via --tls (Windows Schannel, see tls.h/tls.cpp —
+// zero new dependencies). The public listener terminates TLS and pipes
+// plaintext to an inner CollabServer bound to loopback; the op-log
+// protocol inside TLS is byte-identical. Server certs are PKCS#12 (.pfx)
+// bundles with private key (--tls-cert/--tls-cert-password). Plaintext
+// remains the default; a non-loopback plaintext bind still prints a loud
+// warning. On non-Windows platforms --tls fails loudly (no TLS backend).
 
 #include "dc/collab.hpp"
 #include "dc/collab_server.hpp"
 #include "dc/db.hpp"
 #include "dc/result.hpp"
+
+#include "tls.h"
 
 #include <atomic>
 #include <chrono>
@@ -39,6 +42,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -53,10 +57,13 @@ void usage() {
         << "\n"
         << "options:\n"
         << "  --host H         bind address (default 127.0.0.1; loopback\n"
-        << "                   only recommended — transport is plaintext\n"
-        << "                   TCP, TLS is not yet implemented)\n"
+        << "                   only recommended without --tls)\n"
         << "  --port P         TCP port (default 0 = ephemeral; the bound\n"
         << "                   port is printed on the listening line)\n"
+        << "  --tls            serve TLS (Windows Schannel) instead of\n"
+        << "                   plaintext TCP; requires --tls-cert\n"
+        << "  --tls-cert F     PKCS#12 (.pfx) server cert+key bundle\n"
+        << "  --tls-cert-password PW   PFX password (default: none)\n"
         << "  --author ID      server identity in op logs (default\n"
         << "                   're-server')\n"
         << "  --max-clients N  simultaneous client cap (default 32)\n"
@@ -184,22 +191,53 @@ int main(int argc, char** argv) {
     }
     const std::string author = a.get("author", "re-server");
 
+    // TLS options: --tls is the switch; cert flags without it (or --tls
+    // without a cert) are hard errors — never a silent downgrade.
+    const bool useTls = a.has("tls");
+    const std::string tlsCert = a.get("tls-cert");
+    const std::string tlsPassword = a.get("tls-cert-password");
+    if (useTls && tlsCert.empty()) {
+        std::cerr << "error: --tls requires --tls-cert FILE.pfx\n";
+        return 2;
+    }
+    if (!useTls &&
+        (a.has("tls-cert") || a.has("tls-cert-password"))) {
+        std::cerr << "error: --tls-cert/--tls-cert-password require "
+                     "--tls\n";
+        return 2;
+    }
+
+    // Load the PFX up front so a bad cert fails before the db opens.
+    std::unique_ptr<re_tls::TlsServer> tlsServer;
+    if (useTls) {
+        auto tls = re_tls::TlsServer::load(tlsCert, tlsPassword);
+        if (!tls) {
+            std::cerr << "error: " << tls.error << "\n";
+            return 1;
+        }
+        tlsServer = std::move(tls.value);
+    }
+
     // Plaintext warning: anything that is not a loopback literal gets a
     // loud banner. ("0.0.0.0" binds every interface — warn too.)
     const bool wildcard = opts.bindHost == "0.0.0.0";
     const bool loopback = isLoopbackHost(opts.bindHost) && !wildcard;
-    if (!loopback) {
+    if (!loopback && !useTls) {
         std::cerr
             << "WARNING: re-server is listening on '" << opts.bindHost
             << "' with PLAINTEXT TCP — the collab protocol has no "
-               "authentication or encryption (TLS is not yet "
-               "implemented). Anyone who can reach this port can read "
-               "and submit project edits. Bind to 127.0.0.1 or put a "
-               "TLS-terminating proxy in front.\n"
+               "authentication or encryption. Anyone who can reach this "
+               "port can read and submit project edits. Bind to "
+               "127.0.0.1 or restart with --tls.\n"
             << std::flush;
     }
 
-    auto server = dc::CollabServer::open(author, dbPath, opts);
+    // The CollabServer always binds loopback: in TLS mode it is the
+    // inner plaintext endpoint the Schannel front-end pipes to; in
+    // plaintext mode it IS the public endpoint (--host applies).
+    dc::CollabServerOptions innerOpts = opts;
+    if (useTls) innerOpts.bindHost = "127.0.0.1";
+    auto server = dc::CollabServer::open(author, dbPath, innerOpts);
     if (!server) {
         std::cerr << "error: " << server.error << "\n";
         return 1;
@@ -222,10 +260,31 @@ int main(int argc, char** argv) {
         }
     }
 
-    auto bound = (*server)->start(static_cast<uint16_t>(port));
-    if (!bound) {
-        std::cerr << "error: " << bound.error << "\n";
-        return 1;
+    uint16_t listenPort = static_cast<uint16_t>(port);
+    if (useTls) {
+        // Inner plaintext endpoint on loopback, ephemeral port; the TLS
+        // front-end owns the public --host/--port.
+        auto innerBound = (*server)->start(0);
+        if (!innerBound) {
+            std::cerr << "error: " << innerBound.error << "\n";
+            return 1;
+        }
+        auto outerBound = tlsServer->start(
+            opts.bindHost, static_cast<uint16_t>(port), "127.0.0.1",
+            *innerBound, opts.maxClients);
+        if (!outerBound) {
+            std::cerr << "error: " << outerBound.error << "\n";
+            (*server)->stop();
+            return 1;
+        }
+        listenPort = *outerBound;
+    } else {
+        auto bound = (*server)->start(listenPort);
+        if (!bound) {
+            std::cerr << "error: " << bound.error << "\n";
+            return 1;
+        }
+        listenPort = *bound;
     }
 
     std::signal(SIGINT, onSigint);
@@ -234,8 +293,8 @@ int main(int argc, char** argv) {
     // Machine-readable first line: "re-server listening on HOST:PORT".
     // Tests (tests/check_re_server.py) parse the port out of this.
     std::cout << "re-server listening on " << opts.bindHost << ":"
-              << *bound << " (db=" << dbPath << ", author=" << author
-              << ")\n"
+              << listenPort << " (db=" << dbPath << ", author=" << author
+              << (useTls ? ", tls" : "") << ")\n"
               << std::flush;
 
     // CollabServer does not persist ops itself: mirror the engine log
@@ -256,6 +315,7 @@ int main(int argc, char** argv) {
         std::lock_guard<std::mutex> lk((*server)->mutex());
         (void)(*server)->engine().saveSidecar();
     }
+    if (tlsServer) tlsServer->stop();
     (*server)->stop();
     std::cout << "re-server stopped\n";
     return 0;
