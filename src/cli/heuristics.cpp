@@ -916,7 +916,12 @@ bool loadSigCorpusAny(const std::string& path, SigCorpusAny& out,
 dc::Result<std::vector<SigHit>> matchSigCorpusAny(
     const dc::ProgramView& view, const SigCorpusAny& corpus) {
     if (corpus.isResig) {
-        auto matches = dc::matchResig(view, corpus.resig);
+        // Tail-reference confirmation is cheap (only matched
+        // candidates keep their pointer values) and purely
+        // informational — enable it so the report can show refs=N/M.
+        dc::ResigMatchOptions mopt;
+        mopt.useTailRefs = true;
+        auto matches = dc::matchResig(view, corpus.resig, mopt);
         if (!matches) return dc::Result<std::vector<SigHit>>::failure(
                                std::move(matches.error));
         std::vector<SigHit> hits;
@@ -928,6 +933,8 @@ dc::Result<std::vector<SigHit>> matchSigCorpusAny(
                          : std::string("?");
             h.addr = m.addr;
             h.score = m.score;
+            h.tailHits = m.tailHits;
+            h.tailTotal = m.tailTotal;
             hits.push_back(std::move(h));
         }
         return dc::Result<std::vector<SigHit>>::success(
@@ -981,7 +988,10 @@ std::string formatSigHitReport(const std::string& path,
         char score[32];
         std::snprintf(score, sizeof(score), "%.2f", h.score);
         oss << "sig: " << h.name << " @ " << sigHexAddr(h.addr)
-            << " score=" << score << "\n";
+            << " score=" << score;
+        if (h.tailTotal != 0)
+            oss << " refs=" << h.tailHits << "/" << h.tailTotal;
+        oss << "\n";
     }
     return oss.str();
 }

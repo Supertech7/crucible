@@ -498,6 +498,10 @@ struct SigHit {
     std::string name;      // corpus entry/sig name
     dc::Addr addr = 0;     // matched function entry
     double score = 0;
+    // .resig tail-reference confirmation (0/0 for DCSG corpora and
+    // bundles without resolved refs).
+    size_t tailHits = 0;
+    size_t tailTotal = 0;
 };
 struct SigCorpusAny {
     bool isResig = false;

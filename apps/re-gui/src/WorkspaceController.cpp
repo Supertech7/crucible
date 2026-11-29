@@ -1468,6 +1468,7 @@ quint64 WorkspaceController::requestSigMatch(const QString& corpusPath) {
                     } else {
                         dc::ResigMatchOptions opt;
                         opt.maxResults = 256;
+                        opt.useTailRefs = true;
                         auto matches =
                             dc::matchResig(*view_, *bundle, opt);
                         if (!matches) {
@@ -1488,6 +1489,8 @@ quint64 WorkspaceController::requestSigMatch(const QString& corpusPath) {
                                 r.sigName = QString::fromUtf8(
                                     bundle->entries[m.entry].name.c_str());
                                 r.engine = QStringLiteral("resig");
+                                r.tailHits = m.tailHits;
+                                r.tailTotal = m.tailTotal;
                                 rows.append(r);
                             }
                         }

@@ -100,6 +100,10 @@ void SigDock::setRows(
             detail = QStringLiteral("cov %1 · %2 tok")
                          .arg(m.coverage, 0, 'f', 2)
                          .arg(m.matchedTokens);
+        } else if (m.tailTotal != 0) {
+            detail = QStringLiteral("refs %1/%2")
+                         .arg(m.tailHits)
+                         .arg(m.tailTotal);
         }
         table_->setItem(r, 4, new QTableWidgetItem(detail));
         ++r;

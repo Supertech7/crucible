@@ -127,6 +127,9 @@ public:
         QString sigName;
         QString engine;
         size_t matchedTokens = 0;
+        // resig tail-reference confirmation (0/0 for dcsg).
+        size_t tailHits = 0;
+        size_t tailTotal = 0;
     };
 
     // BSim feature set for cross-image diffing: one FuncFeature per
