@@ -5,6 +5,7 @@
 // synthetic ELF32 fixture pattern from interp_debug_tests.cpp.
 
 #include "dc/gdbrsp.hpp"
+#include "dc/debugger.hpp"  // IDebuggerBackend (GdbRspServer::debuggerBackend)
 #include "dc/arm64_interp.hpp"
 #include "dc/riscv64_interp.hpp"
 #include "dc/x64_interp.hpp"
@@ -458,6 +459,16 @@ void testBreakpoints() {
     CHECK(f.srv.dispatch("Z01008,1") == "OK");   // sw bp kind=hw? ignored
     CHECK(f.srv.hasBreakpoint(0x1008));
     CHECK(f.srv.breakpointCount() == 1);
+    // The Z0/Z1 set lives in the IDebuggerBackend view the continue
+    // path runs through — verify the two stay in lockstep.
+    {
+        dc::IDebuggerBackend& be = f.srv.debuggerBackend();
+        CHECK(be.archName() == "rv32");
+        CHECK(be.supportsStepOver());
+        CHECK(be.supportsStepOut());
+        const auto bps = be.breakpoints();
+        CHECK(bps.size() == 1 && bps[0] == 0x1008);
+    }
     // Continue: executes 0x1000, 0x1004 then stops at 0x1008.
     CHECK(f.srv.dispatch("c") == "T05thread:1;");
     CHECK(f.srv.lastStopReason() == dc::GdbStopReason::Breakpoint);
@@ -472,6 +483,7 @@ void testBreakpoints() {
     // Remove and re-check.
     CHECK(f.srv.dispatch("z01008,1") == "OK");
     CHECK(!f.srv.hasBreakpoint(0x1008));
+    CHECK(f.srv.debuggerBackend().breakpoints().empty());
 
     // Z0 (software) and Z1 (hardware) exec breakpoints both map onto
     // the same pc-match set.
@@ -536,6 +548,14 @@ void testStepOverMode() {
     CHECK(f2.ok);
     CHECK(f2.srv.dispatch("s") == "T05thread:1;");
     CHECK(f2.emu.pc() == 0x1010);  // stepped INTO the callee
+    // The backend view's link-register stepOut agrees: inside the
+    // callee (pc 0x1010, ra 0x1004) it runs to the return address.
+    {
+        dc::DebugRunResult r = f2.srv.debuggerBackend().stepOut();
+        CHECK(r.rc == 0);
+        CHECK(f2.emu.pc() == 0x1004);
+        CHECK(f2.emu.reg(10) == 7);
+    }
 }
 
 void testVContAndErrors() {

@@ -466,6 +466,20 @@ def main():
     if rn2.get("ret") != "0x00000005":
         fail("emuRun after reset unexpected: %r" % (rn2,))
 
+    # emuStepOver/emuStepOut on rv32. `add` is a leaf (add + ret), so
+    # stepOver degrades to a single instruction; stepOut uses the
+    # ra link-register heuristic — at top level ra == kEmuHalt, so it
+    # runs the rest of the function and stops with pc on the sentinel.
+    rs2 = ok(681, "emuReset", {"elf": elf})
+    if rs2.get("entry") != op["entry"]:
+        fail("emuReset#2 unexpected: %r" % (rs2,))
+    so = ok(682, "emuStepOver", {"elf": elf})
+    if so.get("rc") != 0 or so.get("steps") != 1:
+        fail("emuStepOver(leaf) unexpected: %r" % (so,))
+    so2 = ok(683, "emuStepOut", {"elf": elf})
+    if so2.get("rc") != 0 or so2.get("pc") != "0x000000007fff0000":
+        fail("emuStepOut(top-level) unexpected: %r" % (so2,))
+
     cl = ok(67, "emuClose", {"elf": elf})
     if cl.get("closed") is not True:
         fail("emuClose unexpected: %r" % (cl,))

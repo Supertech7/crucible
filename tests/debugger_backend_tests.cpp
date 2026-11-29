@@ -1,8 +1,9 @@
 // IDebuggerBackend tests: EmuDebuggerBackend::open over a synthetic
 // ELF32 fixture plus direct-adapter construction, exercising the
 // unified session contract — lifecycle, stepN/run, breakpoints,
-// watchpoints, registers, memory, reverse execution, and the honest
-// capability queries (stepOver on rv32, stepOut unsupported).
+// watchpoints, registers, memory, reverse execution, and the
+// capability queries (stepOver on rv32; link-register stepOut on
+// rv32/rv64/aarch64, unsupported on x86-64).
 
 #include "dc/debugger.hpp"
 #include "dc/interp.hpp"
@@ -187,7 +188,7 @@ int main() {
     CHECK(dbg.supportsWatchpoints());
     CHECK(dbg.supportsReverse());
     CHECK(dbg.supportsStepOver());
-    CHECK(!dbg.supportsStepOut());
+    CHECK(dbg.supportsStepOut());  // rv32: ra link-register step-out
     CHECK(dbg.supportsBreakpoints());
     CHECK(info.arch == "rv32");
     CHECK(info.entry == 0x1000);
@@ -285,11 +286,28 @@ int main() {
         // set a0=7 but stepOver stops at 0x1004 BEFORE addi a0,1 — a0==7.
         CHECK(dbgB.pc() == 0x1004);
         CHECK(dbgB.regValue(regIndex(dbgB, "a0")) == 7);
-        // stepOut is honestly unsupported.
+        // stepOut (link-register heuristic): re-enter the callee —
+        // one step executes the jal at 0x1000, landing at 0x1010 with
+        // ra == 0x1004. Stepping out runs the callee's ret and stops
+        // when pc reaches 0x1004.
+        dbgB.reset(0x1000, {});
+        r = dbgB.stepN(1);
+        CHECK(r.rc == 0);
+        CHECK(dbgB.pc() == 0x1010);
+        CHECK(dbgB.supportsStepOut());
         r = dbgB.stepOut();
-        CHECK(r.rc == -4);
-        CHECK(!dbgB.supportsStepOut());
+        CHECK(r.rc == 0);
+        CHECK(dbgB.pc() == 0x1004);
+        CHECK(dbgB.regValue(regIndex(dbgB, "a0")) == 7);
     }
+
+    // ---- stepOut at top level (program A): ra == kEmuHalt, so the
+    // whole program runs until pc reaches the halt sentinel ----
+    dbg.reset(0x1000, {});
+    r = dbg.stepOut();
+    CHECK(r.rc == 0);
+    CHECK(dbg.pc() == dc::kEmuHalt);
+    CHECK(dbg.regValue(a0) == 42);
 
     // ---- register write ----
     dbg.reset(0x1000, {});

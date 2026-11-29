@@ -13,6 +13,7 @@
 //   contain '$', '#', '}', or '*'.
 
 #include "dc/gdbrsp.hpp"
+#include "dc/debugger.hpp"  // IDebuggerBackend/GdbEmuBackend view
 
 #include <algorithm>
 #include <cstdio>
@@ -21,6 +22,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <set>
 
 namespace dc {
 namespace {
@@ -359,16 +361,294 @@ uint8_t Rv32GdbEmu::faultSignal() const {
 }
 
 // ---------------------------------------------------------------------------
+// GdbEmuBackend — non-owning IDebuggerBackend over a borrowed GdbEmu
+// ---------------------------------------------------------------------------
+//
+// The view backend that lets GdbRspServer route its continue path and
+// Z0/Z1 breakpoint set through the unified debugger contract
+// (IDebuggerBackend, dc/debugger.hpp) instead of a private step loop.
+// It forwards every machine access to the same GdbEmu the server
+// holds and owns only the debugger-side state the GdbEmu interface
+// does not expose — the pc-match breakpoint set and the last hit —
+// exactly like EmuDebuggerBackend (src/debugger_backend.cpp). That
+// class cannot be reused here: it lives in lib dc_gdbemu and dc
+// cannot link it (dc_arm_emu/dc_x64_emu/dc_rv64_emu reach back into
+// dc — a static-lib cycle), so the small step-loop/breakpoint logic
+// is duplicated deliberately. Differences from EmuDebuggerBackend,
+// all documented rather than faked:
+//   * lastError() is "" — GdbEmu exposes faultSignal() but no engine
+//     diagnostic string.
+//   * symbols() is empty and entry()/args() track reset() calls only —
+//     the RSP server has no open-time image/symbol channel.
+//   * stepOver() is real only on the RV32 adapter (GdbEmu::stepOver is
+//     dc::Emulator::stepOver there; the 64-bit adapters inherit the
+//     step() default, which would silently degrade — so it stays
+//     rc -4 via supportsStepOver()).
+//   * stepOut() uses the ABI link register — "ra" on RISC-V, "x30" on
+//     AArch64 — snapshot-then-step-until-pc (the same heuristic
+//     EmuDebuggerBackend::stepOut uses; see debugger.hpp). x86-64 has
+//     no link register -> rc -4.
+
+namespace {
+
+constexpr uint64_t kBackendStepOutBudget = 10000000;  // == kStepBudget
+
+std::string gdbEmuArchName(GdbEmuArch a) {
+    switch (a) {
+        case GdbEmuArch::RV32: return "rv32";
+        case GdbEmuArch::RV64: return "rv64";
+        case GdbEmuArch::AARCH64: return "aarch64";
+        case GdbEmuArch::X64: return "x86-64";
+    }
+    return "unknown";
+}
+
+}  // namespace
+
+class GdbEmuBackend final : public IDebuggerBackend {
+public:
+    explicit GdbEmuBackend(GdbEmu& emu)
+        : emu_(emu), arch_(gdbEmuArchName(emu.arch())) {}
+
+    const char* name() const override { return "emu"; }
+    std::string archName() const override { return arch_; }
+    bool supportsWatchpoints() const override {
+        return emu_.watchpointsSupported();
+    }
+    bool supportsReverse() const override { return emu_.reverseSupported(); }
+    bool supportsStepOver() const override {
+        // Only the RV32 adapter overrides GdbEmu::stepOver with real
+        // call-step-over semantics; elsewhere it is step() in
+        // disguise, so report unsupported rather than degrade.
+        return emu_.arch() == GdbEmuArch::RV32;
+    }
+    bool supportsStepOut() const override { return arch_ != "x86-64"; }
+    bool supportsBreakpoints() const override { return true; }
+
+    const std::vector<GdbRegDesc>& regDesc() const override {
+        return emu_.regDesc();
+    }
+    bool regRead(int idx, uint8_t* out, size_t nbytes) const override {
+        return emu_.regRead(idx, out, nbytes);
+    }
+    bool regWrite(int idx, const uint8_t* in, size_t nbytes) override {
+        return emu_.regWrite(idx, in, nbytes);
+    }
+    Addr pc() const override { return emu_.pc(); }
+    void setPc(Addr pc) override { emu_.setPc(pc); }
+    uint64_t steps() const override { return emu_.steps(); }
+    bool readMem(Addr addr, uint32_t size, uint64_t& out) const override {
+        return emu_.readMem(addr, size, out);
+    }
+    bool writeMem(Addr addr, uint32_t size, uint64_t val) override {
+        return emu_.writeMem(addr, size, val);
+    }
+    size_t regionCount() const override { return emu_.regionCount(); }
+    Addr regionBase(size_t i) const override { return emu_.regionBase(i); }
+    uint64_t regionSize(size_t i) const override { return emu_.regionSize(i); }
+    bool regionWritable(size_t i) const override {
+        return emu_.regionWritable(i);
+    }
+
+    void reset(Addr entry,
+               const std::vector<uint64_t>& args) override {
+        emu_.reset(entry, args);
+        entry_ = entry;
+        args_ = args;
+        // Same rule as EmuDebuggerBackend: breakpoints die with the run.
+        breakpoints_.clear();
+        lastBpHit_ = 0;
+    }
+
+    DebugRunResult stepN(uint64_t n) override {
+        const uint64_t cur = emu_.steps();
+        const uint64_t target =
+            n > ~uint64_t{0} - cur ? ~uint64_t{0} : cur + n;
+        return runToStepTarget(target);
+    }
+    DebugRunResult run(uint64_t maxSteps) override {
+        return runToStepTarget(maxSteps);
+    }
+    DebugRunResult stepOver() override {
+        if (!supportsStepOver()) return unsupportedResult();
+        const size_t hitsBefore = emu_.watchHits().size();
+        const int rc = emu_.stepOver();
+        DebugRunResult r;
+        r.rc = rc;
+        r.pc = emu_.pc();
+        r.steps = emu_.steps();
+        if (rc == 0) {
+            if (emu_.watchpointsSupported() &&
+                emu_.watchHits().size() > hitsBefore) {
+                r.rc = -5;
+            } else if (!breakpoints_.empty() &&
+                       breakpoints_.count(emu_.pc()) != 0) {
+                lastBpHit_ = emu_.pc();
+                r.rc = -6;
+            }
+        }
+        return r;
+    }
+    DebugRunResult stepOut() override {
+        // Identical algorithm to EmuDebuggerBackend::stepOut — the
+        // link-register snapshot-then-step loop (see debugger.hpp).
+        if (!supportsStepOut()) return unsupportedResult();
+        const char* linkName = arch_ == "aarch64" ? "x30" : "ra";
+        const auto& descs = emu_.regDesc();
+        int linkIdx = -1;
+        for (size_t i = 0; i < descs.size(); ++i) {
+            if (std::strcmp(descs[i].name, linkName) == 0) {
+                linkIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        if (linkIdx < 0) return unsupportedResult();
+        const uint64_t retPc = emu_.regValue(linkIdx);
+
+        const uint64_t cur = emu_.steps();
+        const uint64_t target = kBackendStepOutBudget > ~uint64_t{0} - cur
+                                    ? ~uint64_t{0}
+                                    : cur + kBackendStepOutBudget;
+        const bool watch = emu_.watchpointsSupported();
+        const size_t hitsBefore = watch ? emu_.watchHits().size() : 0;
+        const bool bps = !breakpoints_.empty();
+        int rc = 0;
+        while (emu_.steps() < target) {
+            if (emu_.pc() == retPc) break;  // returned to the caller
+            const uint64_t before = emu_.steps();
+            rc = emu_.step();
+            if (rc != 0 || emu_.steps() == before) break;
+            if (watch && emu_.watchHits().size() > hitsBefore) {
+                rc = -5;
+                break;
+            }
+            if (bps && breakpoints_.count(emu_.pc()) != 0) {
+                lastBpHit_ = emu_.pc();
+                rc = -6;
+                break;
+            }
+        }
+        if (rc == 0 && emu_.steps() >= target && emu_.pc() != retPc)
+            rc = -2;
+        DebugRunResult r;
+        r.rc = rc;
+        r.pc = emu_.pc();
+        r.steps = emu_.steps();
+        return r;
+    }
+
+    bool addBreakpoint(Addr addr) override {
+        return breakpoints_.insert(addr).second;
+    }
+    bool removeBreakpoint(Addr addr) override {
+        const bool removed = breakpoints_.erase(addr) != 0;
+        lastBpHit_ = 0;
+        return removed;
+    }
+    void clearBreakpoints() override {
+        breakpoints_.clear();
+        lastBpHit_ = 0;
+    }
+    std::vector<Addr> breakpoints() const override {
+        return std::vector<Addr>(breakpoints_.begin(), breakpoints_.end());
+    }
+    Addr lastBreakpointHit() const override { return lastBpHit_; }
+
+    bool addWatchpoint(Addr addr, uint32_t size,
+                       WatchKind kind) override {
+        return emu_.addWatchpoint(addr, size, kind);
+    }
+    void clearWatchpoints() override { emu_.clearWatchpoints(); }
+    void clearWatchHits() override { emu_.clearWatchHits(); }
+    const std::deque<WatchHit>& watchHits() const override {
+        return emu_.watchHits();
+    }
+
+    bool rewind(uint64_t nSteps) override { return emu_.rewind(nSteps); }
+    bool rewindTo(Addr pc) override { return emu_.rewindTo(pc); }
+    bool tracing() const override { return emu_.tracing(); }
+    bool enableReverse(uint64_t capacity) override {
+        if (capacity == 0 || !emu_.reverseSupported() || emu_.tracing())
+            return false;
+        emu_.startTrace(TraceMode::WritesOnly, capacity);
+        return true;
+    }
+
+    const std::vector<std::pair<std::string, Addr>>&
+    symbols() const override {
+        static const std::vector<std::pair<std::string, Addr>> empty;
+        return empty;
+    }
+    Addr entry() const override { return entry_; }
+    const std::vector<uint64_t>& args() const override { return args_; }
+    std::string lastError() const override { return ""; }
+
+private:
+    DebugRunResult unsupportedResult() const {
+        DebugRunResult r;
+        r.rc = -4;
+        r.pc = emu_.pc();
+        r.steps = emu_.steps();
+        return r;
+    }
+    // Same loop as EmuDebuggerBackend::runToStepTarget: step until the
+    // cumulative counter reaches `target` or a terminal rc /
+    // watchpoint growth / breakpoint landing stops it.
+    DebugRunResult runToStepTarget(uint64_t target) {
+        DebugRunResult r;
+        int rc = 0;
+        const bool watch = emu_.watchpointsSupported();
+        const size_t hitsBefore = watch ? emu_.watchHits().size() : 0;
+        const bool bps = !breakpoints_.empty();
+        while (emu_.steps() < target) {
+            const uint64_t before = emu_.steps();
+            rc = emu_.step();
+            if (rc != 0 || emu_.steps() == before) break;
+            if (watch && emu_.watchHits().size() > hitsBefore) {
+                rc = -5;
+                break;
+            }
+            if (bps && breakpoints_.count(emu_.pc()) != 0) {
+                lastBpHit_ = emu_.pc();
+                rc = -6;
+                break;
+            }
+        }
+        r.rc = rc;
+        r.pc = emu_.pc();
+        r.steps = emu_.steps();
+        return r;
+    }
+
+    GdbEmu& emu_;
+    std::string arch_;
+    std::set<Addr> breakpoints_;
+    Addr lastBpHit_ = 0;
+    Addr entry_ = 0;
+    std::vector<uint64_t> args_;
+};
+
+// ---------------------------------------------------------------------------
 // GdbRspServer
 // ---------------------------------------------------------------------------
 
 GdbRspServer::GdbRspServer(GdbTransport& io, GdbEmu& emu)
-    : io_(io), emu_(emu) {}
+    : io_(io), emu_(emu),
+      dbgBackend_(std::make_unique<GdbEmuBackend>(emu_)) {}
 
 GdbRspServer::GdbRspServer(GdbTransport& io, Emulator& emu)
     : io_(io),
       ownedEmu_(std::make_unique<Rv32GdbEmu>(emu)),
-      emu_(*ownedEmu_) {}
+      emu_(*ownedEmu_),
+      dbgBackend_(std::make_unique<GdbEmuBackend>(emu_)) {}
+
+GdbRspServer::~GdbRspServer() = default;
+
+IDebuggerBackend& GdbRspServer::debuggerBackend() { return *dbgBackend_; }
+
+size_t GdbRspServer::breakpointCount() const {
+    return dbgBackend_->breakpoints().size();
+}
 
 void GdbRspServer::reset(Addr entry, const std::vector<uint64_t>& args) {
     emu_.reset(entry, args);
@@ -387,8 +667,10 @@ void GdbRspServer::reset(Addr entry, const std::vector<uint64_t>& args) {
 }
 
 bool GdbRspServer::hasBreakpoint(Addr addr) const {
-    return std::find(breakpoints_.begin(), breakpoints_.end(), addr) !=
-           breakpoints_.end();
+    // The Z0/Z1 set lives in the IDebuggerBackend view (single source
+    // of truth shared with the continue path).
+    const auto bps = dbgBackend_->breakpoints();
+    return std::find(bps.begin(), bps.end(), addr) != bps.end();
 }
 
 bool GdbRspServer::bpHit(Addr pc) const { return hasBreakpoint(pc); }
@@ -649,7 +931,9 @@ std::string GdbRspServer::stopReply() const {
 
 // Runs the target until a stop condition. `singleStep` executes exactly
 // one instruction (or one stepOver when stepOverMode_ is set); the
-// continue path loops until breakpoint/watchpoint/halt/fault/budget.
+// continue path runs through the IDebuggerBackend view's run() — the
+// pc-match breakpoint set and the watch-hit FIFO live there, so `c`/
+// `C`/vCont;c get the same stop conditions the old inline loop had.
 // Returns the stop reply payload.
 std::string GdbRspServer::runTarget(bool singleStep) {
     if (!started_) {
@@ -666,13 +950,54 @@ std::string GdbRspServer::runTarget(bool singleStep) {
 
     maybeApplyArgv();  // lay out A/vRun argv on the stack once per run
 
-    // Breakpoint-at-resume-pc handling: the target is already "stopped"
-    // on that pc, so skip the bp check once (gdb's step-over-bp).
-    const Addr resumePc = emu_.pc();
-    bool firstIter = true;
-
     emu_.clearWatchHits();
     haveWatchHit_ = false;
+
+    if (!singleStep) {
+        // Continue: IDebuggerBackend::run() loops emu_.step() until a
+        // terminal rc, a watchpoint hit (-5), a breakpoint landing
+        // (-6 — the insn there has NOT run), or the step budget. The
+        // resume-pc breakpoint skip falls out naturally: the backend
+        // checks breakpoints only AFTER a step, so an instruction at
+        // the resume pc executes once (gdb's step-over-bp rule).
+        const DebugRunResult r = dbgBackend_->run(~uint64_t{0});
+        // Watchpoint hits outrank every rc — the old loop checked the
+        // FIFO before classifying step()'s return, so a faulting step
+        // that also recorded a hit still reported Watchpoint.
+        if (!emu_.watchHits().empty()) {
+            lastWatchHit_ = emu_.watchHits().back();
+            lastWatchKind_ = watchKindForHit(lastWatchHit_);
+            haveWatchHit_ = true;
+            lastStop_ = GdbStopReason::Watchpoint;
+            return stopReply();
+        }
+        if (r.rc == 1) {
+            lastStop_ = GdbStopReason::Exit;
+        } else if (r.rc == -1 || r.rc == -4) {
+            // -1 fault / -4 unsupported insn (64-bit engines): both
+            // surface as signal-classified Fault stops.
+            lastStop_ = GdbStopReason::Fault;
+        } else if (r.rc == -3) {
+            lastStop_ = GdbStopReason::Syscall;
+        } else if (r.rc == -6) {
+            lastStop_ = GdbStopReason::Breakpoint;
+        } else if (r.rc == -5) {
+            // Unreachable (the FIFO check above fires first) but kept
+            // honest if the deque is ever cleared between run and here.
+            lastStop_ = GdbStopReason::Watchpoint;
+        } else {  // -2 budget, rc 0 no-progress, or unexpected codes
+            lastStop_ = GdbStopReason::Budget;
+        }
+        return stopReply();
+    }
+
+    // Single-step: kept on the direct emu_ path — `s` deliberately does
+    // NOT stop when the stepped instruction LANDS on a breakpoint (the
+    // old loop returned Step unconditionally on rc 0), and
+    // stepOverMode_ needs GdbEmu::stepOver which the backend contract
+    // only honors on rv32.
+    const Addr resumePc = emu_.pc();
+    bool firstIter = true;
 
     for (;;) {
         if (!(firstIter && emu_.pc() == resumePc) && bpHit(emu_.pc())) {
@@ -682,9 +1007,7 @@ std::string GdbRspServer::runTarget(bool singleStep) {
         firstIter = false;
 
         const int rc =
-            singleStep
-                ? (stepOverMode_ ? emu_.stepOver() : emu_.step())
-                : emu_.step();
+            stepOverMode_ ? emu_.stepOver() : emu_.step();
 
         if (!emu_.watchHits().empty()) {
             lastWatchHit_ = emu_.watchHits().back();
@@ -694,11 +1017,8 @@ std::string GdbRspServer::runTarget(bool singleStep) {
             return stopReply();
         }
         if (rc == 0) {
-            if (singleStep) {
-                lastStop_ = GdbStopReason::Step;
-                return stopReply();
-            }
-            continue;
+            lastStop_ = GdbStopReason::Step;
+            return stopReply();
         }
         if (rc == 1) {
             lastStop_ = GdbStopReason::Exit;
@@ -2041,12 +2361,13 @@ std::string GdbRspServer::dispatch(const std::string& p) {
                 return "E01";
             const bool isSet = (c == 'Z');
             if (typeCh == '0' || typeCh == '1') {
+                // Breakpoint set lives in the backend view; add is
+                // idempotent (insert), remove of an absent addr is a
+                // no-op — both still answer OK like before.
                 if (isSet) {
-                    if (!hasBreakpoint(addr)) breakpoints_.push_back(addr);
+                    dbgBackend_->addBreakpoint(addr);
                 } else {
-                    auto it = std::find(breakpoints_.begin(),
-                                        breakpoints_.end(), addr);
-                    if (it != breakpoints_.end()) breakpoints_.erase(it);
+                    dbgBackend_->removeBreakpoint(addr);
                 }
                 return "OK";
             }

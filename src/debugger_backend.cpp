@@ -27,6 +27,7 @@
 #include "dc/riscv64_interp.hpp"
 #include "dc/x64_interp.hpp"
 
+#include <cstring>
 #include <type_traits>
 #include <utility>
 
@@ -69,6 +70,10 @@ bool mapEmuStackRegion(Emu& emu) {
 }
 
 using BackendResult = Result<std::unique_ptr<IDebuggerBackend>>;
+
+// Step-out budget: same order as the engines' kStepBudget (interp.hpp)
+// so a lost return address degrades to rc -2, not a hang.
+constexpr uint64_t kStepBudgetOut = 10000000;
 
 }  // namespace
 
@@ -223,10 +228,60 @@ DebugRunResult EmuDebuggerBackend::stepOver() {
 }
 
 DebugRunResult EmuDebuggerBackend::stepOut() {
-    // No engine exposes call/return visibility through GdbEmu, so
-    // call-depth tracking is not cheaply available — declared
-    // unsupported rather than faked (see debugger.hpp scope notes).
-    return unsupportedResult();
+    // Link-register step-out (see debugger.hpp): snapshot the ABI link
+    // register — "ra" (x1) on RISC-V, "x30" (lr) on AArch64 — then step
+    // until pc reaches that address, i.e. until the current call
+    // returns. No frame info is consulted: this is the standard
+    // fallback for engines without call-stack visibility, honest about
+    // its limits (a callee that never returns to the link value runs
+    // to the step budget; breakpoints/watchpoints still stop it).
+    // x86-64 stays unsupported — ret pops the stack, there is no link
+    // register to track.
+    if (!supportsStepOut()) return unsupportedResult();
+    const char* linkName = arch_ == "aarch64" ? "x30" : "ra";
+    const auto& descs = view_->regDesc();
+    int linkIdx = -1;
+    for (size_t i = 0; i < descs.size(); ++i) {
+        if (std::strcmp(descs[i].name, linkName) == 0) {
+            linkIdx = static_cast<int>(i);
+            break;
+        }
+    }
+    if (linkIdx < 0) return unsupportedResult();
+    const uint64_t retPc = view_->regValue(linkIdx);
+
+    // Same step-loop shape as runToStepTarget plus the pc == retPc
+    // exit; budget-capped so a lost return address cannot spin forever
+    // (the engines' own lifetime budget would fire first anyway).
+    const uint64_t cur = view_->steps();
+    const uint64_t target =
+        kStepBudgetOut > ~uint64_t{0} - cur ? ~uint64_t{0} : cur + kStepBudgetOut;
+    const bool watch = view_->watchpointsSupported();
+    const size_t hitsBefore = watch ? view_->watchHits().size() : 0;
+    const bool bps = !breakpoints_.empty();
+    int rc = 0;
+    while (view_->steps() < target) {
+        if (view_->pc() == retPc) break;  // returned to the caller
+        const uint64_t before = view_->steps();
+        rc = view_->step();
+        if (rc != 0 || view_->steps() == before) break;
+        if (watch && view_->watchHits().size() > hitsBefore) {
+            rc = -5;
+            break;
+        }
+        if (bps && breakpoints_.count(view_->pc()) != 0) {
+            lastBpHit_ = view_->pc();
+            rc = -6;
+            break;
+        }
+    }
+    if (rc == 0 && view_->steps() >= target && view_->pc() != retPc)
+        rc = -2;  // step-out budget exhausted without reaching retPc
+    DebugRunResult r;
+    r.rc = rc;
+    r.pc = view_->pc();
+    r.steps = view_->steps();
+    return r;
 }
 
 // ---- breakpoints ----

@@ -604,6 +604,12 @@ private:
 // Server
 // ---------------------------------------------------------------------------
 
+// IDebuggerBackend (dc/debugger.hpp) is forward-declared for the
+// server's backend view; gdbrsp.cpp includes debugger.hpp for the
+// definition. (debugger.hpp itself includes this header for
+// GdbRegDesc, so the include relationship stays one-directional.)
+class IDebuggerBackend;
+
 // Why the target last reported a stop. Exposed for hosts/tests; the
 // wire encoding is always a T/W stop reply (see stopReply()).
 enum class GdbStopReason : uint8_t {
@@ -632,6 +638,16 @@ public:
     // wraps the RV32 emulator in an owned Rv32GdbEmu (lifetime tied to
     // the server).
     GdbRspServer(GdbTransport& io, Emulator& emu);
+    // Out-of-line: the dbgBackend_ member holds a unique_ptr to the
+    // forward-declared IDebuggerBackend.
+    ~GdbRspServer();
+
+    // The unified debugger-session view over the same GdbEmu the
+    // server drives (non-owning; see gdbrsp.cpp). The continue path
+    // and the Z0/Z1 breakpoint set route through it; register/memory
+    // packets and the single-step/reverse paths still use emu_
+    // directly. Never null after construction.
+    IDebuggerBackend& debuggerBackend();
 
     // Resets the machine to `entry` (args -> the arch's argument
     // registers, link register = halt sentinel, sp = stack top) and
@@ -699,7 +715,8 @@ public:
     const WatchHit* lastWatchHit() const {
         return haveWatchHit_ ? &lastWatchHit_ : nullptr;
     }
-    size_t breakpointCount() const { return breakpoints_.size(); }
+    // Defined in gdbrsp.cpp (dbgBackend_ is an incomplete type here).
+    size_t breakpointCount() const;
     bool hasBreakpoint(Addr addr) const;
 
 private:
@@ -808,6 +825,11 @@ private:
     // Declared BEFORE emu_ so it is constructed first.
     std::unique_ptr<GdbEmu> ownedEmu_;
     GdbEmu& emu_;
+    // Unified-session view over emu_ (constructed in the ctor, after
+    // emu_). Owns the Z0/Z1 breakpoint set + last-hit that the
+    // continue path enforces — see gdbrsp.cpp. Declared AFTER emu_
+    // so the reference is bound first.
+    std::unique_ptr<IDebuggerBackend> dbgBackend_;
 
     // Framing state.
     std::string lastTx_;       // last packet payload sent (for NAK resend)
@@ -872,8 +894,10 @@ private:
     bool reverseOn_ = false;
     uint64_t traceCap_ = 65536;
 
-    // Z0/Z1 software breakpoints (pc match).
-    std::vector<Addr> breakpoints_;
+    // Z0/Z1 software breakpoints (pc match) live in dbgBackend_ —
+    // IDebuggerBackend::breakpoints()/addBreakpoint()/etc. They are
+    // host configuration: the server never calls dbgBackend_->reset(),
+    // so they survive GdbRspServer::reset() like before.
     // Z2/Z3/Z4 watchpoint specs mirrored into Emulator::watchpoints_.
     struct WatchSpec {
         Addr addr;

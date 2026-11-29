@@ -13,9 +13,12 @@
 // Deliberate scope limits (documented, not bugs):
 //   * Single-threaded: every engine models exactly one hardware thread.
 //     threadCount() reports 1; there is no thread model to fake.
-//   * stepOut() is unsupported on every backend today: no engine
-//     exposes call/return visibility through the adapter layer, so
-//     call-depth tracking is not cheaply available. It returns rc -4.
+//   * stepOut() uses the ABI link register (ra on RISC-V, x30 on
+//     AArch64): it snapshots the link register, then steps until pc
+//     reaches that address — the same fallback debuggers use when no
+//     frame info exists. It is heuristic (a callee that never returns
+//     to the link value ends at the step budget; x86-64 has no link
+//     register and stays unsupported, rc -4).
 //   * stepOver() is supported only where the engine has real
 //     call-step-over semantics (RV32 Emulator::stepOver today); other
 //     arches report supportsStepOver() == false and stepOver() returns
@@ -92,8 +95,9 @@ public:
     virtual bool supportsReverse() const = 0;
     // Real call-step-over (RV32 only today — see header notes).
     virtual bool supportsStepOver() const = 0;
-    // Call-step-out: unsupported everywhere today (no call-depth
-    // visibility through the adapter layer).
+    // Call-step-out via the ABI link register (ra/x30) — heuristic,
+    // see the header notes. False only where no link register exists
+    // (x86-64 today).
     virtual bool supportsStepOut() const { return false; }
     // pc-match breakpoints are a backend-level feature, always on for
     // the emulation backend; kept as a query for future backends that
@@ -166,8 +170,12 @@ public:
     // engine runs the whole step-over internally so breakpoints and
     // watchpoints are only checked once, after it returns.
     virtual DebugRunResult stepOver() = 0;
-    // Step OUT of the current call frame. Always rc -4 today — see the
-    // header notes; declared so hosts can probe honestly.
+    // Step OUT of the current call frame: steps until pc reaches the
+    // value the ABI link register (ra on RISC-V, x30 on AArch64) held
+    // when stepOut() was called — i.e. until the current call returns.
+    // Heuristic: no frame info is consulted, so a non-ABI callee can
+    // run to the step budget (-2). rc -4 when !supportsStepOut()
+    // (x86-64: ret pops the stack, no link register to track).
     virtual DebugRunResult stepOut() = 0;
 
     // ---- breakpoints (server-side pc-match) ----
@@ -271,7 +279,11 @@ public:
     bool supportsWatchpoints() const override;
     bool supportsReverse() const override;
     bool supportsStepOver() const override;
-    bool supportsStepOut() const override { return false; }
+    // Link-register step-out: rv32/rv64 (ra) and aarch64 (x30); x86-64
+    // has no link register -> unsupported.
+    bool supportsStepOut() const override {
+        return arch_ == "rv32" || arch_ == "rv64" || arch_ == "aarch64";
+    }
     bool supportsBreakpoints() const override { return true; }
 
     const std::vector<GdbRegDesc>& regDesc() const override;

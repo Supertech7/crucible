@@ -46,6 +46,10 @@
 //   emuOpen    {elf, func?|addr?|entry?, args?, rawBase?, arch?,
 //               trace?, traceCap?}
 //   emuStep    {elf, n?}          step n insns (default 1)
+//   emuStepOver{elf}              step over a call (rv32 only today)
+//   emuStepOut {elf}              step out of the current call frame
+//                                 (link-register heuristic: rv32/rv64/
+//                                 aarch64; x86-64 -> rc -4 unsupported)
 //   emuRun     {elf, maxSteps?}   run to halt/fault/syscall/unsupported
 //   emuRegs    {elf}              architectural register dump
 //   emuRegWrite{elf, reg, value|data}   write a register by regDesc name
@@ -131,6 +135,13 @@ namespace {
 //   emuOpen    {elf, func?|addr?|entry?, args?, rawBase?, arch?,
 //               trace?, traceCap?}
 //   emuStep    {elf, n?}             step up to n insns (default 1)
+//   emuStepOver{elf}                 step over a call — real
+//                                    call-step-over on rv32 only;
+//                                    rc -4 unsupported elsewhere
+//   emuStepOut {elf}                 step out to the caller — link-
+//                                    register (ra/x30) heuristic on
+//                                    rv32/rv64/aarch64; rc -4 on
+//                                    x86-64 (no link register)
 //   emuRun     {elf, maxSteps?}      run until halt/fault/syscall/
 //                                    unsupported or the step cap
 //   emuRegs    {elf}                 architectural register dump
@@ -496,6 +507,15 @@ Json emuMethod(const std::string& method, ElfSession& sess,
         if (n == 0) throw RpcError("emuStep: n must be >= 1");
         if (n > 10000000) n = 10000000;  // one-call sanity cap
         const DebugRunResult r = s.stepN(n);
+        return emuStatusJson(s, r.rc);
+    }
+    if (method == "emuStepOver" || method == "emuStepOut") {
+        // Same {stop, rc, pc, steps[, ret, error]} shape as emuStep.
+        // stepOver is real call-step-over on rv32 only; stepOut uses
+        // the link-register heuristic (rv32/rv64/aarch64) and reports
+        // rc -4 unsupported on x86-64 — see IDebuggerBackend.
+        const DebugRunResult r =
+            method == "emuStepOver" ? s.stepOver() : s.stepOut();
         return emuStatusJson(s, r.rc);
     }
     if (method == "emuRun") {
@@ -1353,7 +1373,8 @@ struct RpcServer {
             "callees", "emulate", "rename", "setType",
             "search", "objects", "strings", "fid", "refs", "path",
             "dot", "loadProject", "saveProject", "lookup", "locate",
-            "emuOpen", "emuStep", "emuRun", "emuRegs", "emuMemRead",
+            "emuOpen", "emuStep", "emuStepOver", "emuStepOut",
+            "emuRun", "emuRegs", "emuMemRead",
             "emuMemWrite", "emuReset", "emuClose", "emuRegWrite",
             "emuSetPc", "emuWatch", "emuUnwatch", "emuBreak",
             "emuUnbreak", "emuBreaks", "emuRewind",
@@ -1371,6 +1392,7 @@ struct RpcServer {
         // names, not a prefix match: "emulate" is the one-shot
         // CLI-emulation method and must keep its own dispatch below.
         if (method == "emuOpen" || method == "emuStep" ||
+            method == "emuStepOver" || method == "emuStepOut" ||
             method == "emuRun" || method == "emuRegs" ||
             method == "emuMemRead" || method == "emuMemWrite" ||
             method == "emuReset" || method == "emuClose" ||
