@@ -1444,6 +1444,20 @@ if(MINGW)
 endif()
 add_test(NAME dc_gdbrsp_tests COMMAND dc_gdbrsp_tests)
 
+# IDebuggerBackend tests: EmuDebuggerBackend::open over a synthetic
+# ELF32 fixture — the unified debugger-session contract (step/run,
+# breakpoints, watchpoints, regs, memory, rewind, capability queries).
+add_executable(dc_debugger_tests tests/debugger_backend_tests.cpp)
+target_link_libraries(dc_debugger_tests PRIVATE dc dc_gdbemu)
+if(MINGW)
+    target_link_options(dc_debugger_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_debugger_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_debugger_tests>")
+endif()
+add_test(NAME dc_debugger_tests COMMAND dc_debugger_tests)
+
 # GDB TCP transport tests: GdbTcpListener/GdbTcpConn over a real
 # loopback socket (ephemeral port), bidirectional byte fidelity, EOF
 # propagation, and a full RSP session (serve() in a thread, framed
@@ -2301,12 +2315,15 @@ endif()
 # ===========================================================================
 # GDB RSP adapters for the 64-bit engines (Arm64GdbEmu/X64GdbEmu): wrap
 # dc::Arm64Emu/dc::X64Emu behind the GdbEmu interface so GdbRspServer
-# can debug them. Lives in its own library because dc cannot link
+# can debug them. src/debugger_backend.cpp adds the IDebuggerBackend
+# implementation (EmuDebuggerBackend) over the same adapters plus the
+# open() image-load dispatch the --rpc emu* sessions route through.
+# Lives in its own library because dc cannot link
 # dc_arm_emu/dc_x64_emu (they reach back into dc through dc_arch/dc_x86 —
 # a static-lib cycle). Links both emu libs PUBLIC so consumers get the
 # transitive dc_arm/dc_x86/dc_arch/dc chain.
 # ===========================================================================
-add_library(dc_gdbemu STATIC src/gdbemu_adapters.cpp)
+add_library(dc_gdbemu STATIC src/gdbemu_adapters.cpp src/debugger_backend.cpp)
 target_include_directories(dc_gdbemu PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(dc_gdbemu PUBLIC dc_arm_emu dc_x64_emu dc_rv64_emu)

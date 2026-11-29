@@ -1,0 +1,355 @@
+#pragma once
+
+// IDebuggerBackend — the unified debugger-session contract (BUILD_PLAN
+// Phase 5/7 consolidation lane). One interface captures everything the
+// scattered debugger/emulation surfaces need: lifecycle, execution
+// control, breakpoints, watchpoints, registers, memory, and reverse
+// execution. The concrete EmuDebuggerBackend (src/debugger_backend.cpp,
+// lib dc_gdbemu) implements it over the existing GdbEmu machine
+// adapters — the same engines --image --emulate and the --gdb RSP stub
+// already drive — so the --rpc emu* methods and any future host share
+// one session model instead of re-implementing step loops per surface.
+//
+// Deliberate scope limits (documented, not bugs):
+//   * Single-threaded: every engine models exactly one hardware thread.
+//     threadCount() reports 1; there is no thread model to fake.
+//   * stepOut() is unsupported on every backend today: no engine
+//     exposes call/return visibility through the adapter layer, so
+//     call-depth tracking is not cheaply available. It returns rc -4.
+//   * stepOver() is supported only where the engine has real
+//     call-step-over semantics (RV32 Emulator::stepOver today); other
+//     arches report supportsStepOver() == false and stepOver() returns
+//     rc -4 rather than silently degrading to a plain step.
+//   * Disassembly at pc is NOT part of this contract: the engines hold
+//     no decode context (decoding lives in the arch backends /
+//     ProgramView layer). A future lane can add a disassemble() hook
+//     backed by IArchBackend without changing the rest of the surface.
+//   * Breakpoints are server-side pc-match checks evaluated after
+//     every step inside stepN()/run() — the same boundary rule the
+//     --gdb server and the old --rpc emuStepUntil used (stop BEFORE the
+//     instruction at the breakpoint executes). They are NOT checked
+//     inside a single stepOver() call (the engine runs the whole
+//     step-over internally).
+//   * Watchpoints exist only where the engine has memory-access hooks
+//     (RV32 today); supportsWatchpoints() reports the capability
+//     honestly and addWatchpoint() fails on engines without them.
+//   * Host-side register/pc writes and writeMem pokes are not trace
+//     records — rewinding across them restores traced state only
+//     (inherited engine limitation, same as the GDB server).
+//   * Native (Win32/DbgEng, ptrace) backends and call-stack unwinding
+//     are future lanes; nothing here precludes them.
+//
+// Stop-code convention (shared with the engines' step() return codes):
+//   0 running, 1 halt, -1 fault, -2 step budget, -3 syscall/exception,
+//   -4 unsupported, -5 watchpoint hit, -6 breakpoint hit.
+
+#include "dc/arch.hpp"     // Addr, ArchId
+#include "dc/gdbrsp.hpp"   // GdbRegDesc (the flat register wire table)
+#include "dc/interp.hpp"   // WatchKind, WatchHit, TraceMode
+#include "dc/result.hpp"   // Result<T>
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace dc {
+
+class ElfFile;        // dc/elf.hpp — open() input for the RV32 path
+class BinaryImage;    // dc/image.hpp — open() input for 64-bit paths
+
+// Outcome of one execution-control call. `rc` uses the engine step()
+// convention above; `pc`/`steps` snapshot the machine at return.
+struct DebugRunResult {
+    int rc = 0;
+    Addr pc = 0;
+    uint64_t steps = 0;
+};
+
+class IDebuggerBackend {
+public:
+    virtual ~IDebuggerBackend() = default;
+
+    // ---- identity & capability queries ----
+
+    // Backend kind tag (e.g. "emu" for the emulation backend).
+    virtual const char* name() const = 0;
+    // Architectural name for diagnostics: "rv32" | "rv64" |
+    // "aarch64" | "x86-64".
+    virtual std::string archName() const = 0;
+    // The engines are single-threaded; this is always 1. Kept on the
+    // contract so hosts can report thread state honestly instead of
+    // assuming it.
+    virtual uint32_t threadCount() const { return 1; }
+    // Memory watchpoints need engine access hooks (RV32 only today).
+    virtual bool supportsWatchpoints() const = 0;
+    // Rewind-capable execution trace (all four engines today).
+    virtual bool supportsReverse() const = 0;
+    // Real call-step-over (RV32 only today — see header notes).
+    virtual bool supportsStepOver() const = 0;
+    // Call-step-out: unsupported everywhere today (no call-depth
+    // visibility through the adapter layer).
+    virtual bool supportsStepOut() const { return false; }
+    // pc-match breakpoints are a backend-level feature, always on for
+    // the emulation backend; kept as a query for future backends that
+    // cannot honor them.
+    virtual bool supportsBreakpoints() const { return true; }
+
+    // ---- registers ----
+
+    // Flat, ordered register table — index i is the debugger regnum.
+    // The same table drives g/G/p/P in the GDB server and the emuRegs
+    // RPC dump, so there is one source of truth per arch.
+    virtual const std::vector<GdbRegDesc>& regDesc() const = 0;
+    // Byte-granular little-endian access; nbytes == desc.bits/8.
+    virtual bool regRead(int idx, uint8_t* out, size_t nbytes) const = 0;
+    // Writes the low `nbytes` of the register's LE value; bytes beyond
+    // nbytes (up to the register width) are zeroed. Widths >64 bits are
+    // handled through the byte-array form — there is no u128 scalar.
+    virtual bool regWrite(int idx, const uint8_t* in, size_t nbytes) = 0;
+    // Low <=8 bytes of a register as a LE integer (convenience; the
+    // byte-array accessors above are the full-width path).
+    uint64_t regValue(int idx) const {
+        const size_t n = regDesc()[idx].bits / 8;
+        const size_t w = n < 8 ? n : 8;
+        uint8_t b[8] = {};
+        regRead(idx, b, w);
+        uint64_t v = 0;
+        for (size_t i = 0; i < w; ++i)
+            v |= static_cast<uint64_t>(b[i]) << (8 * i);
+        return v;
+    }
+    virtual Addr pc() const = 0;
+    virtual void setPc(Addr pc) = 0;
+    virtual uint64_t steps() const = 0;  // cumulative since reset
+
+    // ---- memory ----
+
+    // Byte-granular little-endian access; sizes 1..8 per call (callers
+    // chunk larger regions). writeMem may refuse unwritable regions
+    // (RV32 honors SHF_WRITE; the image emus treat all mapped bytes as
+    // writable).
+    virtual bool readMem(Addr addr, uint32_t size,
+                         uint64_t& out) const = 0;
+    virtual bool writeMem(Addr addr, uint32_t size, uint64_t val) = 0;
+    // Mapped-region extents in creation order (for memory-map views).
+    virtual size_t regionCount() const = 0;
+    virtual Addr regionBase(size_t i) const = 0;
+    virtual uint64_t regionSize(size_t i) const = 0;
+    virtual bool regionWritable(size_t i) const = 0;
+
+    // ---- execution ----
+
+    // (Re)primes the machine at `entry` with ABI args; clears the
+    // backend's breakpoints and any rewind trace (same rule the RPC
+    // emuReset applied: breakpoints die with the run they were set for).
+    virtual void reset(Addr entry,
+                       const std::vector<uint64_t>& args) = 0;
+
+    // Step INTO `n` instructions. Stops early on any terminal rc
+    // (halt/fault/budget/syscall/unsupported), a watchpoint hit (-5),
+    // or landing pc on a breakpoint (-6 — the insn there has NOT run).
+    virtual DebugRunResult stepN(uint64_t n) = 0;
+    // Convenience: exactly one step-into.
+    DebugRunResult step() { return stepN(1); }
+    // Continue until a terminal stop, a watchpoint hit, a breakpoint,
+    // or the cumulative step counter reaches `maxSteps` (absolute
+    // since-reset budget — the same convention the --rpc emuRun
+    // maxSteps param always used).
+    virtual DebugRunResult run(uint64_t maxSteps) = 0;
+    // Step OVER a call. Returns rc -4 when !supportsStepOver(); the
+    // engine runs the whole step-over internally so breakpoints and
+    // watchpoints are only checked once, after it returns.
+    virtual DebugRunResult stepOver() = 0;
+    // Step OUT of the current call frame. Always rc -4 today — see the
+    // header notes; declared so hosts can probe honestly.
+    virtual DebugRunResult stepOut() = 0;
+
+    // ---- breakpoints (server-side pc-match) ----
+
+    virtual bool addBreakpoint(Addr addr) = 0;
+    // Removes one breakpoint; returns false when absent. Any removal
+    // clears the recorded last-hit address (matches the old RPC rule).
+    virtual bool removeBreakpoint(Addr addr) = 0;
+    virtual void clearBreakpoints() = 0;
+    virtual std::vector<Addr> breakpoints() const = 0;
+    // Breakpoint address that produced the most recent rc -6 stop;
+    // 0 when none.
+    virtual Addr lastBreakpointHit() const = 0;
+
+    // ---- watchpoints (engine access hooks; RV32 only today) ----
+
+    // Fails (returns false) when !supportsWatchpoints() or the engine
+    // refuses the range/kind.
+    virtual bool addWatchpoint(Addr addr, uint32_t size,
+                               WatchKind kind) = 0;
+    virtual void clearWatchpoints() = 0;
+    virtual void clearWatchHits() = 0;
+    // Newest hits live at the back (bounded FIFO inside the engine).
+    virtual const std::deque<WatchHit>& watchHits() const = 0;
+
+    // ---- reverse execution ----
+
+    virtual bool rewind(uint64_t nSteps) = 0;
+    virtual bool rewindTo(Addr pc) = 0;
+    virtual bool tracing() const = 0;
+    // Starts the rewind-capable WritesOnly trace when the engine
+    // supports reverse execution and is not already tracing.
+    // `capacity` bounds the record ring (0 disables). Returns false
+    // when unsupported/already tracing/capacity 0 — callers that need
+    // to distinguish may check supportsReverse()/tracing() first.
+    virtual bool enableReverse(uint64_t capacity) = 0;
+
+    // ---- session metadata ----
+
+    // name -> address candidates collected at open (ELF symbols /
+    // image symbols+exports), for func-name entry resolution.
+    virtual const std::vector<std::pair<std::string, Addr>>&
+    symbols() const = 0;
+    // Entry/args of the most recent reset() (the session-reuse state
+    // the --rpc emuReset params fall back to).
+    virtual Addr entry() const = 0;
+    virtual const std::vector<uint64_t>& args() const = 0;
+    // Engine diagnostic for the most recent fault/stop ("" when the
+    // engine exposes none — RV32 reports "").
+    virtual std::string lastError() const = 0;
+};
+
+// ---- emulation backend (concrete) ----
+
+// Options for EmuDebuggerBackend::open — the transport-neutral subset
+// of the --rpc emuOpen params (JSON parsing stays in the caller).
+struct EmuOpenParams {
+    std::optional<Addr> rawBase;    // flat-raw load base hint
+    std::optional<ArchId> archHint; // arch override for raw images
+};
+
+// What open() learned about the image, for the caller's entry
+// resolution and diagnostics.
+struct EmuImageInfo {
+    std::string arch;                                // "rv32"|"rv64"|"aarch64"|"x86-64"
+    Addr entry = 0;                                  // image entry point
+    std::vector<std::pair<std::string, Addr>> symbols;
+};
+
+// The emulation-backed debugger session: wraps one GdbEmu machine
+// adapter (Rv32GdbEmu/Arm64GdbEmu/X64GdbEmu/Rv64GdbEmu) plus the
+// debugger-side state the engines do not own — the pc-match breakpoint
+// set, the last breakpoint hit, and the open-time entry/args/symbols
+// used for session reset/re-resolution.
+class EmuDebuggerBackend final : public IDebuggerBackend {
+public:
+    // Wraps an already-constructed machine adapter. Engine ownership
+    // stays with the factory below (lastError() needs the concrete
+    // engines); a bare-adapter backend reports lastError() == "".
+    explicit EmuDebuggerBackend(std::unique_ptr<GdbEmu> view,
+                                std::string archName);
+    ~EmuDebuggerBackend() override;
+
+    EmuDebuggerBackend(const EmuDebuggerBackend&) = delete;
+    EmuDebuggerBackend& operator=(const EmuDebuggerBackend&) = delete;
+
+    // Opens `path` — ELF (any supported arch) or a flat raw image when
+    // params.rawBase/archHint are set — builds the right engine +
+    // GdbEmu adapter, and fills `info` (arch/entry/symbols). The
+    // machine is NOT reset: the caller resolves the entry (func/addr
+    // params may override info.entry) and calls reset() itself, then
+    // enableReverse() if a trace is wanted. Errors are transport-
+    // neutral messages; callers add their own context prefix.
+    static Result<std::unique_ptr<IDebuggerBackend>> open(
+        const std::string& path, const EmuOpenParams& params,
+        EmuImageInfo& info);
+
+    // ---- IDebuggerBackend ----
+    const char* name() const override { return "emu"; }
+    std::string archName() const override { return arch_; }
+    bool supportsWatchpoints() const override;
+    bool supportsReverse() const override;
+    bool supportsStepOver() const override;
+    bool supportsStepOut() const override { return false; }
+    bool supportsBreakpoints() const override { return true; }
+
+    const std::vector<GdbRegDesc>& regDesc() const override;
+    bool regRead(int idx, uint8_t* out, size_t nbytes) const override;
+    bool regWrite(int idx, const uint8_t* in, size_t nbytes) override;
+    Addr pc() const override;
+    void setPc(Addr pc) override;
+    uint64_t steps() const override;
+    bool readMem(Addr addr, uint32_t size, uint64_t& out) const override;
+    bool writeMem(Addr addr, uint32_t size, uint64_t val) override;
+    size_t regionCount() const override;
+    Addr regionBase(size_t i) const override;
+    uint64_t regionSize(size_t i) const override;
+    bool regionWritable(size_t i) const override;
+
+    void reset(Addr entry,
+               const std::vector<uint64_t>& args) override;
+    DebugRunResult stepN(uint64_t n) override;
+    DebugRunResult run(uint64_t maxSteps) override;
+    DebugRunResult stepOver() override;
+    DebugRunResult stepOut() override;
+
+    bool addBreakpoint(Addr addr) override;
+    bool removeBreakpoint(Addr addr) override;
+    void clearBreakpoints() override;
+    std::vector<Addr> breakpoints() const override;
+    Addr lastBreakpointHit() const override;
+
+    bool addWatchpoint(Addr addr, uint32_t size,
+                       WatchKind kind) override;
+    void clearWatchpoints() override;
+    void clearWatchHits() override;
+    const std::deque<WatchHit>& watchHits() const override;
+
+    bool rewind(uint64_t nSteps) override;
+    bool rewindTo(Addr pc) override;
+    bool tracing() const override;
+    bool enableReverse(uint64_t capacity) override;
+
+    const std::vector<std::pair<std::string, Addr>>&
+    symbols() const override { return symbols_; }
+    Addr entry() const override { return entry_; }
+    const std::vector<uint64_t>& args() const override { return args_; }
+    std::string lastError() const override;
+
+private:
+    // Shared step loop behind stepN()/run(): executes view_->step()
+    // until the cumulative step counter reaches `target` or a terminal
+    // rc / watchpoint growth / breakpoint arrival stops it. This is
+    // the emuStepUntil loop lifted out of the RPC layer unchanged.
+    DebugRunResult runToStepTarget(uint64_t target);
+    DebugRunResult unsupportedResult() const;
+
+    // open() helpers (static: they assemble the private engine members).
+    static Result<std::unique_ptr<IDebuggerBackend>> openRv32(
+        const std::string& path, const ElfFile& elfFile, Addr imageEntry,
+        EmuImageInfo& info);
+    template <typename Emu>
+    static Result<std::unique_ptr<IDebuggerBackend>> openImageEmu(
+        const std::string& path, const BinaryImage& img,
+        EmuImageInfo& info);
+
+    std::unique_ptr<GdbEmu> view_;
+    // Concrete engines (adapter targets + lastError() source). Only
+    // one is non-null, matching the arch.
+    std::unique_ptr<Emulator> rv32_;
+    std::unique_ptr<Arm64Emu> arm64_;
+    std::unique_ptr<X64Emu> x64_;
+    std::unique_ptr<Rv64Emu> rv64_;
+    std::string arch_;
+    // Server-side pc-match breakpoints + last hit (debugger state —
+    // the engines do not own it).
+    std::set<Addr> breakpoints_;
+    Addr lastBpHit_ = 0;
+    // Open-time entry/args/symbols for session reset + func resolution.
+    Addr entry_ = 0;
+    std::vector<uint64_t> args_;
+    std::vector<std::pair<std::string, Addr>> symbols_;
+};
+
+}  // namespace dc
