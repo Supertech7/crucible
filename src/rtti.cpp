@@ -180,6 +180,12 @@ bool isExecAddr(const ScanCtx& ctx, Addr addr) {
     return ctx.img->isExecutable(addr, ctx.ptrBytes);
 }
 
+enum class TiKind : uint8_t { Unknown, Plain, Single, Multi };
+void recoverItaniumBases(
+    ScanCtx& ctx, RttiInventory& inv,
+    const std::unordered_map<uint64_t, size_t>& tiByAddr,
+    const RttiScanOptions& opts);
+
 // Itanium pointer-graph correlation: locate typeinfo objects (words that
 // point at a name string, sanity-checked by a mapped vtable pointer at
 // object-0) then vtables (words that point at a typeinfo object, checked
@@ -254,6 +260,109 @@ void correlateItanium(ScanCtx& ctx, RttiInventory& inv,
         vr.heuristic = true;
         inv.vtables.push_back(vr);
     });
+
+    recoverItaniumBases(ctx, inv, tiByAddr, opts);
+}
+
+// Itanium base-class edges. A typeinfo object's own vtable identifies its
+// concrete kind: vptr -> address point, and the vtable[-1] slot (vptr -
+// ptrBytes) points at the typeinfo object of the typeinfo class itself
+// (e.g. __si_class_type_info). Resolving that pointer through the
+// discovered-typeinfo map yields the class's typeinfo-name string, which
+// tells us the object layout — a RESOLVED pointer chain, not a name guess.
+//
+//   * __class_type_info:      [vptr][name]                       -> no bases
+//   * __si_class_type_info:   [vptr][name][base_type*]          -> 1 edge
+//   * __vmi_class_type_info:  [vptr][name][flags][count]
+//                             [{base_type*, offset_flags}...]   -> count edges
+//
+// Only objects whose kind resolves through the chain above produce edges;
+// unknown layouts are skipped rather than guessed. Each base pointer is an
+// OBSERVED image word: proven when it equals a discovered typeinfo object
+// address, heuristic when mapped but unresolved, skipped when null/unmapped.
+TiKind classifyTypeInfoKind(const ScanCtx& ctx,
+                            const std::unordered_map<uint64_t, size_t>&
+                                tiByAddr,
+                            const RttiInventory& inv, Addr obj) {
+    uint64_t vt = 0;
+    if (!readPtrAt(ctx, obj, vt) || vt < ctx.ptrBytes) return TiKind::Unknown;
+    uint64_t owner = 0;
+    if (!readPtrAt(ctx, vt - ctx.ptrBytes, owner)) return TiKind::Unknown;
+    auto it = tiByAddr.find(owner);
+    if (it == tiByAddr.end()) return TiKind::Unknown;
+    const RttiTypeInfoRef& tref = inv.typeInfos[it->second];
+    if (tref.nameIndex >= inv.names.size()) return TiKind::Unknown;
+    const std::string& enc = inv.names[tref.nameIndex].encoded;
+    // Check the more specific spellings first (neither is a substring of
+    // the others, but ordering keeps the intent explicit).
+    if (enc.find("__vmi_class_type_info") != std::string::npos)
+        return TiKind::Multi;
+    if (enc.find("__si_class_type_info") != std::string::npos)
+        return TiKind::Single;
+    if (enc.find("__class_type_info") != std::string::npos)
+        return TiKind::Plain;
+    return TiKind::Unknown;
+}
+
+void recoverItaniumBases(ScanCtx& ctx, RttiInventory& inv,
+                         const std::unordered_map<uint64_t, size_t>&
+                             tiByAddr,
+                         const RttiScanOptions& opts) {
+    if (ctx.img == nullptr) return;
+    const unsigned p = ctx.ptrBytes;
+
+    auto addEdge = [&](size_t dti, Addr target, uint64_t offFlags,
+                       RttiBaseKind kind) {
+        if (target == 0) return;
+        if (!ctx.img->view(target, 1).has_value()) return;
+        // Linear dedupe: (derived typeinfo, observed base target).
+        for (const RttiBaseEdge& e : inv.baseEdges)
+            if (e.derivedTypeInfo == dti && e.baseTarget == target &&
+                e.kind == kind)
+                return;
+        RttiBaseEdge e;
+        e.derivedTypeInfo = dti;
+        e.baseTarget = target;
+        e.offsetFlags = offFlags;
+        e.kind = kind;
+        auto bit = tiByAddr.find(target);
+        if (bit != tiByAddr.end()) {
+            e.baseTypeInfo = bit->second;
+            e.proven = true;
+        }
+        inv.baseEdges.push_back(e);
+    };
+
+    for (size_t dti = 0; dti < inv.typeInfos.size(); ++dti) {
+        if (inv.baseEdges.size() >= opts.maxRefs) break;
+        const Addr obj = inv.typeInfos[dti].objectAddr;
+        switch (classifyTypeInfoKind(ctx, tiByAddr, inv, obj)) {
+        case TiKind::Single: {
+            uint64_t base = 0;
+            if (readPtrAt(ctx, obj + 2 * p, base))
+                addEdge(dti, static_cast<Addr>(base), 0,
+                        RttiBaseKind::ItaniumSingle);
+            break;
+        }
+        case TiKind::Multi: {
+            uint64_t count = 0;
+            if (!readPtrAt(ctx, obj + 3 * p, count)) break;
+            if (count == 0 || count > 256) break;  // sanity cap
+            for (uint64_t i = 0; i < count; ++i) {
+                const Addr slot = obj + 4 * p + i * 2 * p;
+                uint64_t base = 0, off = 0;
+                if (!readPtrAt(ctx, slot, base)) break;
+                readPtrAt(ctx, slot + p, off);  // offset_flags (best effort)
+                addEdge(dti, static_cast<Addr>(base), off,
+                        RttiBaseKind::ItaniumMulti);
+                if (inv.baseEdges.size() >= opts.maxRefs) break;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
 }
 
 // MSVC x64 RTTI correlation: TypeDescriptor name strings sit 16 bytes
@@ -332,6 +441,77 @@ void correlateMsvc(ScanCtx& ctx, RttiInventory& inv,
         }
     }
     if (cols.empty()) return;
+
+    // Base-class edges: each COL's pClassDescriptor dword (COL+16, already
+    // validated nonzero above) is an RVA to an RTTIClassHierarchyDescriptor
+    // {signature, attributes, numBaseClasses, pBaseClassArray(RVA)}. The
+    // base array holds 24-byte RTTIBaseClassDescriptor entries whose first
+    // dword is the base TypeDescriptor's RVA. An edge is proven when that
+    // RVA resolves to a discovered MSVC typeinfo object (the Derived
+    // TypeDescriptor refs); mapped-but-unresolved targets are heuristic.
+    {
+        // typeinfo object address -> typeInfos index (MSVC TypeDescriptor
+        // refs carry objectAddr == descriptor address).
+        std::unordered_map<uint64_t, size_t> tiByObj;
+        for (size_t i = 0; i < inv.typeInfos.size(); ++i)
+            tiByObj.emplace(inv.typeInfos[i].objectAddr, i);
+
+        for (const ColRef& col : cols) {
+            if (inv.baseEdges.size() >= opts.maxRefs) return;
+            // pClassDescriptor RVA at COL+16 -> RTTIClassHierarchyDescriptor
+            // {signature, attributes, numBaseClasses, pBaseClassArray RVA}.
+            uint64_t chd = 0;
+            {
+                auto cv = ctx.img->view(col.col + 16, 4);
+                if (!cv.has_value() || cv->size() < 4) continue;
+                chd = readLE(cv->data(), 4);
+                if (chd == 0 || chd > 0xFFFFFFFFull) continue;
+            }
+            Addr hda = base + static_cast<uint32_t>(chd);
+            auto hd = ctx.img->view(hda, 16);
+            if (!hd.has_value() || hd->size() < 16) continue;
+            const uint8_t* h = hd->data();
+            uint32_t numBases = static_cast<uint32_t>(readLE(h + 8, 4));
+            uint32_t arrRva = static_cast<uint32_t>(readLE(h + 12, 4));
+            if (numBases == 0 || numBases > 1024 || arrRva == 0) continue;
+            Addr arr = base + arrRva;
+
+            // Derived side: the COL's own TypeDescriptor typeinfo index.
+            size_t dti = ~size_t{0};
+            auto dit = tiByNameIdx.find(col.descNameIdx);
+            if (dit != tiByNameIdx.end()) dti = dit->second;
+            if (dti == ~size_t{0}) continue;
+
+            for (uint32_t i = 0; i < numBases; ++i) {
+                auto ev = ctx.img->view(arr + i * 24, 4);
+                if (!ev.has_value() || ev->size() < 4) break;
+                uint64_t trva = readLE(ev->data(), 4);
+                if (trva == 0 || trva > 0xFFFFFFFFull) continue;
+                Addr descAddr = base + static_cast<uint32_t>(trva);
+                if (!ctx.img->view(descAddr, 16).has_value()) continue;
+                // dedupe on (derived, baseTarget)
+                bool dup = false;
+                for (const RttiBaseEdge& e : inv.baseEdges)
+                    if (e.derivedTypeInfo == dti &&
+                        e.baseTarget == descAddr && e.kind == RttiBaseKind::Msvc) {
+                        dup = true;
+                        break;
+                    }
+                if (dup) continue;
+                RttiBaseEdge e;
+                e.derivedTypeInfo = dti;
+                e.baseTarget = descAddr;
+                e.kind = RttiBaseKind::Msvc;
+                auto bit = tiByObj.find(descAddr);
+                if (bit != tiByObj.end()) {
+                    e.baseTypeInfo = bit->second;
+                    e.proven = true;
+                }
+                inv.baseEdges.push_back(e);
+                if (inv.baseEdges.size() >= opts.maxRefs) return;
+            }
+        }
+    }
 
     // Vftable: dword equal to (col - imageBase) in the slot preceding the
     // address point. On x64 the RVA dword sits either immediately before
@@ -609,11 +789,24 @@ std::string formatRttiMethodReport(const RttiInventory& inv) {
             total += v.methods.size();
         }
     }
-    if (nvt == 0) return {};
+    if (nvt == 0 && inv.baseEdges.empty()) return {};
+
+    auto tiName = [&](size_t tiIdx) -> std::string {
+        if (tiIdx == ~size_t{0} || tiIdx >= inv.typeInfos.size())
+            return "?";
+        const RttiTypeInfoRef& t = inv.typeInfos[tiIdx];
+        if (t.nameIndex < inv.names.size())
+            return inv.names[t.nameIndex].demangled;
+        std::ostringstream os;
+        os << "typeinfo@0x" << std::hex << t.objectAddr << std::dec;
+        return os.str();
+    };
 
     std::ostringstream os;
-    os << "vtable methods: " << total << " slot(s) across " << nvt
-       << " vtable(s)\n";
+    if (nvt != 0) {
+        os << "vtable methods: " << total << " slot(s) across " << nvt
+           << " vtable(s)\n";
+    }
     for (const RttiVtableRef& v : inv.vtables) {
         if (v.methods.empty()) continue;
         const RttiName* n =
@@ -634,6 +827,18 @@ std::string formatRttiMethodReport(const RttiInventory& inv) {
                 os << "  (no function symbol)"
                    << (m.heuristic ? "  [heuristic]" : "") << "\n";
             }
+        }
+    }
+    if (!inv.baseEdges.empty()) {
+        os << "class hierarchy: " << inv.baseEdges.size() << " edge(s)\n";
+        for (const RttiBaseEdge& e : inv.baseEdges) {
+            os << "  " << tiName(e.derivedTypeInfo) << " -> "
+               << tiName(e.baseTypeInfo);
+            if (e.baseTypeInfo == ~size_t{0}) {
+                os << "  (base target 0x" << std::hex << e.baseTarget
+                   << std::dec << ")";
+            }
+            os << (e.proven ? "" : "  [heuristic]") << "\n";
         }
     }
     return os.str();

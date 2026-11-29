@@ -28,6 +28,17 @@
 //     TypeDescriptor -> CompleteObjectLocator discovery via RVAs; the
 //     COL->vftable hop is reported only when the post-RVA word looks like
 //     a code pointer.
+//   * Base-class edges (class hierarchy): Itanium __si_class_type_info /
+//     __vmi_class_type_info objects carry a base-type pointer / base array
+//     after the name slot; MSVC Complete Object Locators carry a
+//     pClassDescriptor RVA to an RTTIClassHierarchyDescriptor whose base
+//     class array references each base's TypeDescriptor. An edge is
+//     PROVEN when the observed base pointer resolves to a typeinfo object
+//     already discovered by the scanner; it is flagged heuristic when the
+//     pointer is mapped but resolves to no discovered typeinfo (or, for
+//     MSVC, the TypeDescriptor RVA is unmapped-to-inventory). Edges are
+//     NEVER asserted from name similarity alone: the derived side is a
+//     located typeinfo object and the base side is an observed pointer.
 //   * Vtable -> function decoding (RttiVtableRef::methods): the pointer
 //     slots at a located vtable's address point are walked while they
 //     hold executable addresses, giving the ordered list of virtual
@@ -49,9 +60,11 @@
 //     function's `this` parameter (that requires function-level IR —
 //     e.g. proving a `this` load feeds a known vtable address — which
 //     lives outside this image-level module).
-//   * No class-hierarchy (base-class) reconstruction; __si_class_type_info
-//     base arrays are not walked, so secondary vtables cannot be folded
-//     into their primary base's method list.
+//   * The hierarchy walk covers DIRECT base edges only; vmi
+//     offset/flags bookkeeping is stored raw and secondary-vtable folding
+//     is not attempted. An edge whose kind could not be proven from the
+//     typeinfo object's own vtable chain is simply not emitted (unknown
+//     layout is never guessed).
 //   * Big-endian pointer correlation is unsupported (all current targets
 //     are little-endian); MSVC correlation is x64-only.
 //   * Single-character Itanium builtin encodings ("i", "v", "f", ...) are
@@ -143,6 +156,36 @@ struct RttiVtableRef {
     std::vector<RttiMethodSlot> methods;
 };
 
+// Which ABI layout produced a base-class edge.
+enum class RttiBaseKind : uint8_t {
+    ItaniumSingle,  // __si_class_type_info::__base_type pointer
+    ItaniumMulti,   // one __vmi_class_type_info base-array entry
+    Msvc,           // one RTTIBaseClassDescriptor reached via COL ->
+                    // RTTIClassHierarchyDescriptor -> base array
+};
+
+// One recovered direct base-class edge: `derived` inherits from `base`.
+// Both sides are indices into RttiInventory::typeInfos; the NAMES are
+// recovered through each typeinfo's nameIndex.
+struct RttiBaseEdge {
+    size_t derivedTypeInfo = ~size_t{0};  // typeInfos index of the derived
+                                          // class's typeinfo object
+    size_t baseTypeInfo = ~size_t{0};     // typeInfos index of the base's
+                                          // typeinfo object; ~0 when the
+                                          // observed pointer did not
+                                          // resolve to a discovered
+                                          // typeinfo (heuristic edge)
+    Addr baseTarget = 0;        // raw observed value: the base-type pointer
+                                // (Itanium VA) or the base TypeDescriptor
+                                // address (MSVC imageBase + RVA)
+    uint64_t offsetFlags = 0;   // Itanium vmi __offset_flags word, raw;
+                                // 0 for si/msvc edges
+    RttiBaseKind kind = RttiBaseKind::ItaniumSingle;
+    bool proven = false;        // true iff baseTarget resolved to a
+                                // discovered typeinfo object; false edges
+                                // are heuristic (mapped but unresolved)
+};
+
 struct RttiScanOptions {
     bool scanItanium = true;    // recover Itanium typeinfo-name strings
     bool scanMsvc = true;       // recover MSVC TypeDescriptor name strings
@@ -156,6 +199,7 @@ struct RttiInventory {
     std::vector<RttiName> names;
     std::vector<RttiTypeInfoRef> typeInfos;
     std::vector<RttiVtableRef> vtables;
+    std::vector<RttiBaseEdge> baseEdges;
 
     // First name whose stored string lives at `addr`, or nullptr.
     const RttiName* findNameByAddr(Addr addr) const;
@@ -178,12 +222,15 @@ RttiInventory scanRtti(const BinaryImage& img,
                        const RttiScanOptions& opts = {});
 
 // Formats the vtable->function decoding carried in
-// RttiVtableRef::methods as a report section: a header line plus one
-// block per vtable with decoded slots (class name, vtable heuristic
-// marker, then one row per slot with target address, slot address and
-// the matched function symbol when proven). Returns an empty string
-// when no vtable decoded any slots, so callers can print unconditionally.
-// Pure formatting over an existing inventory — performs no scanning.
+// RttiVtableRef::methods plus the RttiInventory::baseEdges hierarchy as a
+// report section: a header line per section, then one block/row per
+// vtable with decoded slots (class name, vtable heuristic marker, then
+// one row per slot with target address, slot address and the matched
+// function symbol when proven) and one row per base edge (derived ->
+// base, "[heuristic]" when the base pointer did not resolve to a
+// discovered typeinfo). Returns an empty string when neither section has
+// content, so callers can print unconditionally. Pure formatting over an
+// existing inventory — performs no scanning.
 std::string formatRttiMethodReport(const RttiInventory& inv);
 
 } // namespace dc

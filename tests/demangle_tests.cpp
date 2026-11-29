@@ -11,6 +11,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -441,15 +442,26 @@ void testRttiMsvcImage() {
     std::vector<uint8_t> txt(0x10, 0);
     // TypeDescriptor name ".?AVFoo@@" at 0x401100; descriptor base 0x4010F0
     putStr(rod, 0x100, ".?AVFoo@@");
+    // Base class ".?AVBase@@" at 0x401140; descriptor base 0x401130.
+    putStr(rod, 0x140, ".?AVBase@@");
     put64(rod, 0xF0, 0x403000);  // descriptor vftable ptr (mapped below)
     put64(rod, 0xF8, 0);         // spare
     // COL at 0x401200: sig=1, offset=0, cdOffset=0,
-    // pTypeDescriptor RVA=0x10F0, pClassDescriptor RVA=0x300
+    // pTypeDescriptor RVA=0x10F0, pClassDescriptor RVA=0x1300
     put32(rod, 0x200, 1);
     put32(rod, 0x204, 0);
     put32(rod, 0x208, 0);
     put32(rod, 0x20C, 0x10F0);
-    put32(rod, 0x210, 0x300);
+    put32(rod, 0x210, 0x1300);
+    // RTTIClassHierarchyDescriptor at 0x401300 (RVA 0x1300):
+    // signature=0, attributes=0, numBaseClasses=1, pBaseClassArray=0x1320
+    put32(rod, 0x300, 0);
+    put32(rod, 0x304, 0);
+    put32(rod, 0x308, 1);
+    put32(rod, 0x30C, 0x1320);
+    // RTTIBaseClassArray at 0x401320 (RVA 0x1320): one 24-byte
+    // RTTIBaseClassDescriptor whose pTypeDescriptor RVA = 0x1130.
+    put32(rod, 0x320, 0x1130);
     // vftable COL-RVA slot at 0x401284 (hit%8==4 -> ap = hit+4 = 0x401288)
     put32(rod, 0x284, 0x1200);
     put64(rod, 0x288, 0x402000);  // first virtual fn -> exec
@@ -475,7 +487,8 @@ void testRttiMsvcImage() {
     img.addSegment(ts, txt);
 
     dc::RttiInventory inv = dc::scanRtti(img);
-    if (inv.names.size() != 1 || inv.names[0].demangled != "class Foo" ||
+    if (inv.names.size() != 2 || inv.names[0].demangled != "class Foo" ||
+        inv.names[1].demangled != "class Base" ||
         inv.names[0].encoding != dc::RttiEncoding::Msvc) {
         std::fprintf(stderr, "msvc image scan: name recovery failed\n");
         ++failures;
@@ -496,6 +509,23 @@ void testRttiMsvcImage() {
             sawVt = true;
     if (!sawVt) {
         std::fprintf(stderr, "msvc image scan: vftable correlation failed\n");
+        ++failures;
+    }
+    // Base-class edge: COL -> hierarchy descriptor -> base array ->
+    // Base's TypeDescriptor (0x401130). Both descriptors are discovered
+    // typeinfos, so the edge must be proven.
+    if (inv.baseEdges.size() != 1) {
+        std::fprintf(stderr, "msvc image scan: expected 1 base edge, got %zu\n",
+                     inv.baseEdges.size());
+        ++failures;
+        return;
+    }
+    const dc::RttiBaseEdge& be = inv.baseEdges[0];
+    if (be.kind != dc::RttiBaseKind::Msvc || !be.proven ||
+        be.baseTarget != 0x401130 ||
+        inv.typeInfos[be.derivedTypeInfo].objectAddr != 0x4010F0 ||
+        inv.typeInfos[be.baseTypeInfo].objectAddr != 0x401130) {
+        std::fprintf(stderr, "msvc image scan: base edge wrong\n");
         ++failures;
     }
 }
@@ -649,6 +679,148 @@ void testRttiVtableMethods() {
     }
 }
 
+void testRttiHierarchyItanium() {
+    // Base-class edge recovery: B : A via __si_class_type_info, C : A,B
+    // via __vmi_class_type_info. Kind is proven through the typeinfo
+    // object's vptr -> vtable[-1] -> typeinfo-name chain (the
+    // __cxxabiv1::__si/__vmi_class_type_info typeinfo objects are present
+    // as ordinary discovered typeinfos).
+    dc::BinaryImage img;
+    img.setArch(dc::ArchId::X64);
+    img.setImageBase(0x400000);
+
+    std::vector<uint8_t> rod(0x400, 0);
+    // Names.
+    putStr(rod, 0x10, "1A");    // 0x401010 -> A
+    putStr(rod, 0x14, "1B");    // 0x401014 -> B
+    putStr(rod, 0x18, "1C");    // 0x401018 -> C
+    putStr(rod, 0x20, "N10__cxxabiv120__si_class_type_infoE");   // 0x401020
+    putStr(rod, 0x48, "N10__cxxabiv121__vmi_class_type_infoE");  // 0x401048
+
+    // Typeinfo objects (8-byte words).
+    // TI_A @ 0x401100: plain class, vptr -> unmapped-kind zeros.
+    put64(rod, 0x100, 0x401300);
+    put64(rod, 0x108, 0x401010);
+    // TI_B @ 0x401110: si, occupies 0x110..0x127:
+    // [vptr@110][name@118][base@120]. vptr -> VT_SI address point.
+    put64(rod, 0x110, 0x401188);
+    put64(rod, 0x118, 0x401014);
+    put64(rod, 0x120, 0x401100);   // __base_type -> TI_A
+
+    // TI_C @ 0x401140: vmi, [vptr][name][flags][count][entries...]
+    // TI_C @ rod 0x140: [vptr][name][flags][count=2][e0{base,off}][e1{base,off}]
+    put64(rod, 0x140, 0x401198);   // vptr -> VT_VMI address point
+    put64(rod, 0x148, 0x401018);   // name -> "1C"
+    put64(rod, 0x150, 0);          // __flags
+    put64(rod, 0x158, 2);          // __base_count
+    put64(rod, 0x160, 0x401100);   // base[0] -> TI_A
+    put64(rod, 0x168, 0);          // base[0] offset_flags
+    put64(rod, 0x170, 0x401110);   // base[1] -> TI_B
+    put64(rod, 0x178, 8);          // base[1] offset_flags
+
+    // TI_SI @ 0x4011A0, TI_VMI @ 0x4011B0: the cxxabiv1 typeinfo objects.
+    put64(rod, 0x1A0, 0x401300);
+    put64(rod, 0x1A8, 0x401020);
+    put64(rod, 0x1B0, 0x401300);
+    put64(rod, 0x1B8, 0x401048);
+
+    // Fake kind vtables: [typeinfo ptr][0]. TI_B.vptr=0x401188 ->
+    // vtable[-1] at 0x401180 = TI_SI; TI_C.vptr=0x401198 -> 0x401190 = TI_VMI.
+    put64(rod, 0x180, 0x4011A0);
+    put64(rod, 0x188, 0);
+    put64(rod, 0x190, 0x4011B0);
+    put64(rod, 0x198, 0);
+
+    dc::ImageSegment rs;
+    rs.vaddr = 0x401000;
+    rs.memsz = rod.size();
+    rs.filesz = rod.size();
+    rs.perms = dc::Perm::Read;
+    img.addSegment(rs, rod);
+
+    dc::RttiInventory inv = dc::scanRtti(img);
+
+    // typeinfo object address -> typeInfos index
+    std::unordered_map<dc::Addr, size_t> tiIdx;
+    for (size_t i = 0; i < inv.typeInfos.size(); ++i)
+        tiIdx[inv.typeInfos[i].objectAddr] = i;
+    auto need = [&](dc::Addr a) -> size_t {
+        auto it = tiIdx.find(a);
+        if (it == tiIdx.end()) {
+            std::fprintf(stderr, "hierarchy: typeinfo 0x%llx not found\n",
+                         static_cast<unsigned long long>(a));
+            ++failures;
+            return ~size_t{0};
+        }
+        return it->second;
+    };
+    size_t iA = need(0x401100), iB = need(0x401110), iC = need(0x401140);
+
+    if (inv.baseEdges.size() != 3) {
+        std::fprintf(stderr, "hierarchy: expected 3 edges, got %zu\n",
+                     inv.baseEdges.size());
+        for (const dc::RttiBaseEdge& e : inv.baseEdges) {
+            std::fprintf(stderr,
+                         "  edge dti=%zu(%s) bti=%zu base=0x%llx kind=%d proven=%d\n",
+                         e.derivedTypeInfo,
+                         e.derivedTypeInfo < inv.typeInfos.size()
+                             ? inv.names[inv.typeInfos[e.derivedTypeInfo].nameIndex].encoded.c_str()
+                             : "?",
+                         e.baseTypeInfo, (unsigned long long)e.baseTarget,
+                         (int)e.kind, e.proven ? 1 : 0);
+        }
+        for (size_t i = 0; i < inv.typeInfos.size(); ++i)
+            std::fprintf(stderr, "  ti[%zu] obj=0x%llx name=%s\n", i,
+                         (unsigned long long)inv.typeInfos[i].objectAddr,
+                         inv.names[inv.typeInfos[i].nameIndex].encoded.c_str());
+        for (const dc::RttiName& n : inv.names)
+            std::fprintf(stderr, "  name @0x%llx '%s' -> '%s'\n",
+                         (unsigned long long)n.addr, n.encoded.c_str(),
+                         n.demangled.c_str());
+        ++failures;
+        return;
+    }
+    auto edge = [&](size_t d, size_t b, dc::RttiBaseKind k) {
+        for (const dc::RttiBaseEdge& e : inv.baseEdges)
+            if (e.derivedTypeInfo == d && e.baseTypeInfo == b &&
+                e.kind == k && e.proven)
+                return true;
+        return false;
+    };
+    if (iA == ~size_t{0} || iB == ~size_t{0} || iC == ~size_t{0}) return;
+    if (!edge(iB, iA, dc::RttiBaseKind::ItaniumSingle)) {
+        std::fprintf(stderr, "hierarchy: missing proven si edge B->A\n");
+        ++failures;
+    }
+    if (!edge(iC, iA, dc::RttiBaseKind::ItaniumMulti) ||
+        !edge(iC, iB, dc::RttiBaseKind::ItaniumMulti)) {
+        std::fprintf(stderr, "hierarchy: missing proven vmi edges C->A/C->B\n");
+        ++failures;
+    }
+    // offset_flags of C's second base is preserved raw.
+    for (const dc::RttiBaseEdge& e : inv.baseEdges)
+        if (e.derivedTypeInfo == iC && e.baseTypeInfo == iB &&
+            e.offsetFlags != 8) {
+            std::fprintf(stderr, "hierarchy: vmi offset_flags not preserved\n");
+            ++failures;
+        }
+
+    std::string report = dc::formatRttiMethodReport(inv);
+    for (const char* needle :
+         {"class hierarchy: 3 edge(s)", "B -> A", "C -> A", "C -> B"}) {
+        if (report.find(needle) == std::string::npos) {
+            std::fprintf(stderr, "hierarchy report missing '%s'\n%s\n",
+                         needle, report.c_str());
+            ++failures;
+        }
+    }
+    if (report.find("[heuristic]") != std::string::npos) {
+        std::fprintf(stderr, "hierarchy report: proven edges flagged\n%s\n",
+                     report.c_str());
+        ++failures;
+    }
+}
+
 } // namespace
 
 int main() {
@@ -665,6 +837,7 @@ int main() {
     testRttiMsvcImage();
     testRttiSymbolPath();
     testRttiVtableMethods();
+    testRttiHierarchyItanium();
     if (failures == 0) {
         std::printf("dc_demangle_tests: all checks passed\n");
         return 0;

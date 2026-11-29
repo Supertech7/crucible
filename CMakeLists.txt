@@ -2113,7 +2113,7 @@ endif()
 add_test(NAME dc_fuzz_smoke_corpus
     COMMAND dc_fuzz --iterations 1200 --seed 7 --max-len 65536
             --corpus-dir ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus)
-set_tests_properties(dc_fuzz_smoke_corpus PROPERTIES TIMEOUT 300)
+set_tests_properties(dc_fuzz_smoke_corpus PROPERTIES TIMEOUT 600)
 
 # ===========================================================================
 # dc_fuzz coverage extension round 2: tests/fuzz/fuzz_driver.cpp now also

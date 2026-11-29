@@ -25,25 +25,45 @@ import struct
 import sys
 from pathlib import Path
 
-# Payload layout, offsets relative to payload base.
-OFF_NAME_A = 0x00          # "1A"          -> class A
+# Payload layout, offsets relative to payload base. 32-bit pointers.
+OFF_NAME_A = 0x00          # "1A"          -> class A (plain, no bases)
 OFF_NAME_NS = 0x04         # "N1a1b1BE"    -> a::b::B
 OFF_NAME_PI = 0x10         # "Pi"          -> int *
 OFF_NAME_FOO = 0x14        # ".?AVFoo@@"   -> class Foo
 OFF_NAME_BAR = 0x20        # ".?AUBar@@"   -> struct Bar
-OFF_DECOY = 0x2C           # "not a type !!" (space/! -> rejected)
-OFF_TI = 0x40              # fake typeinfo object (ptrBytes=4 image)
-OFF_VT = 0x50              # fake vtable slot region
-# Vtable layout (address point = OFF_VT + 4):
-#   OFF_VT+0  -> typeinfo object (vtable[-1] slot)
-#   OFF_VT-4  -> offset-to-top = 0
-#   OFF_VT+4  -> slot 0: first virtual (exec ptr)
-#   OFF_VT+8  -> slot 1: second virtual (exec ptr)
-#   OFF_VT+12 -> 0 terminator (walk stops)
-# The ELF variant names both targets via .symtab STT_FUNC symbols
+OFF_DECOY = 0x2C           # "not a type !!" (space/! -> rejected; ends 0x3A)
+OFF_NAME_B = 0x3A          # "1B"          -> class B (si: B : A)
+OFF_NAME_C = 0x3D          # "1C"          -> class C (vmi: C : A, B)
+OFF_NAME_SI = 0x40         # Itanium name of __si_class_type_info itself
+OFF_NAME_VMI = 0x66        # Itanium name of __vmi_class_type_info itself
+# Typeinfo/vtable structures (all 4-byte words):
+OFF_TI_A = 0xA0            # __class_type_info for "1A": [vtptr][nameptr]
+OFF_VT_A = 0xB0            # A's vtable (also the only decoded-method vtable)
+OFF_TI_B = 0xC0            # __si_class_type_info for "1B": [vt][name][base->A]
+OFF_TI_C = 0xD0            # __vmi_class_type_info for "1C": [vt][name]
+                           #   [flags][count=2][{base,off} x2]
+OFF_TI_SI = 0xF0           # typeinfo object for __si_class_type_info
+OFF_TI_VMI = 0xF8          # typeinfo object for __vmi_class_type_info
+OFF_VT_SI = 0x100          # fake vtable: [TI_SI][0]; addr point 0x104
+OFF_VT_VMI = 0x108         # fake vtable: [TI_VMI][0]; addr point 0x10C
+# Vtable layout (address point = slot after the typeinfo-pointer word):
+#   OFF_VT_A+0  -> typeinfo object (vtable[-1] slot)
+#   OFF_VT_A-4  -> offset-to-top = 0 (padding, stays zero)
+#   OFF_VT_A+4  -> slot 0: first virtual (exec ptr)
+#   OFF_VT_A+8  -> slot 1: second virtual (exec ptr)
+#   OFF_VT_A+12 -> 0 terminator (walk stops)
+# The fake kind-vtables OFF_VT_SI/OFF_VT_VMI exist ONLY so the si/vmi
+# typeinfo objects' vptr chain resolves: TI_B.vptr = &OFF_VT_SI+4, and the
+# word at vptr-4 (OFF_VT_SI+0) holds the __si_class_type_info typeinfo
+# object address. Their address-point words stay 0 so the generic vtable
+# correlation rejects them (first entry must be executable).
+# The ELF variant names both A-vtable targets via .symtab STT_FUNC symbols
 # (methodA @ .text+0, methodB @ .text+4) so vtable->function decoding
 # produces proven attributions; the raw variant has no symbols, so its
 # slots must come out heuristic/unnamed.
+
+SI_NAME = b"N10__cxxabiv120__si_class_type_infoE\x00"
+VMI_NAME = b"N10__cxxabiv121__vmi_class_type_infoE\x00"
 
 STRINGS = [
     (OFF_NAME_A, b"1A\x00"),
@@ -52,9 +72,68 @@ STRINGS = [
     (OFF_NAME_FOO, b".?AVFoo@@\x00"),
     (OFF_NAME_BAR, b".?AUBar@@\x00"),
     (OFF_DECOY, b"not a type !!\x00"),
+    (OFF_NAME_B, b"1B\x00"),
+    (OFF_NAME_C, b"1C\x00"),
+    (OFF_NAME_SI, SI_NAME),
+    (OFF_NAME_VMI, VMI_NAME),
 ]
 
-PAYLOAD_SIZE = 0x60
+PAYLOAD_SIZE = 0x110
+
+
+def _base_fields(buf: bytearray, base: int) -> None:
+    """Write the typeinfo/vtable pointer fields shared by both variants.
+
+    `base` is the payload's absolute address; structure offsets are fixed.
+    Every word NOT written here stays zero (offset-to-top fields, vmi
+    flags/offset_flags, terminators).
+    """
+    def w32(off: int, val: int) -> None:
+        struct.pack_into("<I", buf, off, val & 0xFFFFFFFF)
+
+    # TI_A: plain __class_type_info for "1A". vptr just needs to be a
+    # mapped pointer; it deliberately does NOT resolve to a known
+    # typeinfo-kind vtable, so A classifies as unknown/plain -> no edges.
+    w32(OFF_TI_A + 0, base)               # -> payload head (mapped)
+    w32(OFF_TI_A + 4, base + OFF_NAME_A)  # -> "1A" string
+
+    # A's vtable: [typeinfo ptr][0 ott][exec][exec][0 terminator].
+    w32(OFF_VT_A + 0, base + OFF_TI_A)    # vtable[-1] -> typeinfo obj
+    w32(OFF_VT_A + 4, base)               # slot 0 -> exec addr
+    w32(OFF_VT_A + 8, base + 4)           # slot 1 -> exec addr
+    # OFF_VT_A+12 stays zero: the slot walk terminates there.
+
+    # TI_B: __si_class_type_info for "1B" (B : A). vptr -> address point
+    # of the fake __si_class_type_info vtable; base ptr -> TI_A.
+    w32(OFF_TI_B + 0, base + OFF_VT_SI + 4)
+    w32(OFF_TI_B + 4, base + OFF_NAME_B)
+    w32(OFF_TI_B + 8, base + OFF_TI_A)    # __base_type -> A's typeinfo
+
+    # TI_C: __vmi_class_type_info for "1C" (C : A, B).
+    # [vptr][name][flags][count=2][{base,off_flags} x2]
+    w32(OFF_TI_C + 0, base + OFF_VT_VMI + 4)
+    w32(OFF_TI_C + 4, base + OFF_NAME_C)
+    w32(OFF_TI_C + 8, 0)                  # __flags
+    w32(OFF_TI_C + 12, 2)                 # __base_count
+    w32(OFF_TI_C + 16, base + OFF_TI_A)   # base[0].__base_type -> A
+    w32(OFF_TI_C + 20, 0)                 # base[0].__offset_flags
+    w32(OFF_TI_C + 24, base + OFF_TI_B)   # base[1].__base_type -> B
+    w32(OFF_TI_C + 28, 8)                 # base[1].__offset_flags
+
+    # TI_SI / TI_VMI: the typeinfo objects OF __si/__vmi_class_type_info
+    # themselves — their names let the scanner prove TI_B/TI_C's kind via
+    # the vptr -> vtable[-1] -> typeinfo chain.
+    w32(OFF_TI_SI + 0, base)              # mapped "vtable" pointer
+    w32(OFF_TI_SI + 4, base + OFF_NAME_SI)
+    w32(OFF_TI_VMI + 0, base)
+    w32(OFF_TI_VMI + 4, base + OFF_NAME_VMI)
+
+    # Fake kind vtables: [typeinfo ptr][0]. The 0 at the address point
+    # keeps the generic vtable pass from accepting them.
+    w32(OFF_VT_SI + 0, base + OFF_TI_SI)
+    w32(OFF_VT_SI + 4, 0)
+    w32(OFF_VT_VMI + 0, base + OFF_TI_VMI)
+    w32(OFF_VT_VMI + 4, 0)
 
 
 def build_payload(base: int) -> bytes:
@@ -62,26 +141,7 @@ def build_payload(base: int) -> bytes:
     buf = bytearray(PAYLOAD_SIZE)
     for off, s in STRINGS:
         buf[off:off + len(s)] = s
-
-    def w32(off: int, val: int) -> None:
-        struct.pack_into("<I", buf, off, val & 0xFFFFFFFF)
-
-    # Fake __class_type_info for name "1A": [vtable-ptr][name-ptr].
-    # The "vtable" word just has to be a mapped pointer (points into the
-    # payload head); the name slot must equal the string's address.
-    w32(OFF_TI + 0, base)               # -> payload head (mapped)
-    w32(OFF_TI + 4, base + OFF_NAME_A)  # -> "1A" string
-
-    # Fake vtable: word at OFF_VT equals the typeinfo object address
-    # (vtable[-1] slot); the address point OFF_VT+4 holds executable
-    # pointers (payload head again — the raw segment is RX, and for the
-    # ELF fixture we point into .text instead, see elf_payload()).
-    # OFF_VT+12 stays zero: the slot walk terminates there.
-    w32(OFF_VT + 0, base + OFF_TI)
-    w32(OFF_VT - 4, 0)                  # offset-to-top = 0
-    w32(OFF_VT + 4, base)               # slot 0 -> exec addr
-    w32(OFF_VT + 8, base + 4)           # slot 1 -> exec addr
-    w32(OFF_VT + 12, 0)                 # terminator
+    _base_fields(buf, base)
     return bytes(buf)
 
 
@@ -94,16 +154,16 @@ def elf_payload() -> bytes:
     for off, s in STRINGS:
         buf[off:off + len(s)] = s
 
+    # All data pointers are RODATA-relative (identical shape to the raw
+    # variant); only A's two vtable slots must point into the exec .text
+    # (methodA/methodB symbols) instead of the payload head.
+    _base_fields(buf, RODATA)
+
     def w32(off: int, val: int) -> None:
         struct.pack_into("<I", buf, off, val & 0xFFFFFFFF)
 
-    w32(OFF_TI + 0, TEXT)                # mapped "vtable" pointer
-    w32(OFF_TI + 4, RODATA + OFF_NAME_A)
-    w32(OFF_VT - 4, 0)
-    w32(OFF_VT + 0, RODATA + OFF_TI)     # vtable[-1] -> typeinfo obj
-    w32(OFF_VT + 4, TEXT)                # slot 0 -> methodA (.text+0)
-    w32(OFF_VT + 8, TEXT + 4)            # slot 1 -> methodB (.text+4)
-    w32(OFF_VT + 12, 0)                  # terminator
+    w32(OFF_VT_A + 4, TEXT)                # slot 0 -> methodA (.text+0)
+    w32(OFF_VT_A + 8, TEXT + 4)            # slot 1 -> methodB (.text+4)
     return bytes(buf)
 
 

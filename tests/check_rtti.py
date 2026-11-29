@@ -96,6 +96,24 @@ def check_inventory(out: str, *, expect_vtable: bool,
           f"{label}: pseudo-C leaked into rtti report\n{out}")
 
 
+def check_hierarchy(out: str, label: str) -> None:
+    """Base-class edges: the fixture carries an si edge (B : A) and a vmi
+    pair (C : A, C : B); every base pointer resolves to a discovered
+    typeinfo object, so all three edges must be proven (no heuristic
+    tag)."""
+    m = re.search(r"class hierarchy: (\d+) edge\(s\)", out)
+    check(m is not None, f"{label}: missing class hierarchy section\n{out}")
+    check(int(m.group(1)) == 3,
+          f"{label}: expected 3 hierarchy edges, got {m.group(1)}\n{out}")
+    for edge in ("B -> A", "C -> A", "C -> B"):
+        # Proven edges print as "  <derived> -> <base>" with no suffix;
+        # a heuristic edge would carry "  [heuristic]" (and unresolved
+        # ones a "(base target 0x..)" note) before end of line.
+        pat = re.compile(rf"^  {re.escape(edge)}\s*$", re.M)
+        check(pat.search(out) is not None,
+              f"{label}: missing proven edge {edge!r}\n{out}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--decomp", required=True)
@@ -125,6 +143,7 @@ def main() -> int:
     check(re.search(r"^0x00001010\s+itanium\s+scan\s+A\b",
                     proc.stdout, re.M) is not None,
           f"elf: '1A' not at 0x1010\n{proc.stdout}")
+    check_hierarchy(proc.stdout, "elf")
 
     # ---- --image --raw path (native BinaryImage) ----
     proc = run(args.decomp, "--image", "--raw", "0x8000", "--rtti", args.raw)
@@ -143,6 +162,7 @@ def main() -> int:
           f"raw: unnamed slots not flagged\n{proc.stdout}")
     check(re.search(r"-> 0x00008004", proc.stdout) is not None,
           f"raw: slot1 target 0x8004 missing\n{proc.stdout}")
+    check_hierarchy(proc.stdout, "raw")
 
     # ---- negative: unknown option still rejected / missing file errors ----
     proc = run(args.decomp, "--rtti", "/nonexistent/path.bin")
