@@ -1161,6 +1161,12 @@ int runImagePipeline(const CliOptions& opt,
         printEntropyReport(view);
         return 0;
     }
+    if (opt.rttiReport) {
+        // Native path: `img` is already the BinaryImage scanRtti wants
+        // (string scan over materialized segments + symbol fold-in +
+        // pointer-graph correlation).
+        return printRttiReport(img);
+    }
     if (!opt.unpackEntry.empty()) {
         return runUnpackCli(opt, view);
     }

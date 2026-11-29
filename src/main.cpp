@@ -423,6 +423,12 @@ void usage() {
                  "  --entropy         print a Shannon-entropy report over the\n"
                  "                    image's allocated sections (packed/\n"
                  "                    encrypted-region detection)\n"
+                 "  --rtti            print an RTTI type-name inventory and\n"
+                 "                    exit: recovered Itanium typeinfo-name\n"
+                 "                    strings and MSVC TypeDescriptor names\n"
+                 "                    (demangled), plus typeinfo-object and\n"
+                 "                    vtable pointer-graph correlation. Works\n"
+                 "                    on ELF32 and --image inputs\n"
                  "  --sarif FILE      run the decompile pipeline, then write a\n"
                  "                    SARIF 2.1.0 report of detected findings\n"
                  "                    (failed decompiles, high-entropy regions)\n"
@@ -497,6 +503,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     bool stats = false;
     bool progress = false;
     bool entropyReport = false;
+    bool rttiReport = false;
     std::string sarifPath;
     std::vector<std::pair<std::string, std::string>> sarifInOps;
     std::string unpackEntry, unpackDump, unpackOut, unpackMaxSteps;
@@ -733,6 +740,8 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
             progress = true;
         } else if (arg == "--entropy") {
             entropyReport = true;
+        } else if (arg == "--rtti") {
+            rttiReport = true;
         } else if (arg == "--sarif") {
             if (i + 1 >= argc) {
                 std::cerr << "error: --sarif requires a file path\n";
@@ -1319,6 +1328,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.stats = stats;
     opt.progress = progress;
     opt.entropyReport = entropyReport;
+    opt.rttiReport = rttiReport;
     opt.sarifPath = sarifPath;
     opt.sarifInOps = std::move(sarifInOps);
     opt.unpackEntry = unpackEntry;

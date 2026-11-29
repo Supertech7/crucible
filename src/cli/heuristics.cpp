@@ -1,7 +1,9 @@
 #include "cli_internal.hpp"
 
 #include "dc/entropy.hpp"
+#include "dc/image.hpp"
 #include "dc/resig.hpp"
+#include "dc/rtti.hpp"
 #include "dc/sigdb.hpp"
 
 #include <cstdio>
@@ -1253,6 +1255,98 @@ void printEntropyReport(const dc::ProgramView& view) {
                   << " peak, " << r.size << " bytes"
                   << (r.executable ? "  [exec]" : "") << "\n";
     }
+}
+
+namespace {
+
+const char* rttiOriginLabel(dc::RttiOrigin o) {
+    switch (o) {
+    case dc::RttiOrigin::StringScan: return "scan";
+    case dc::RttiOrigin::Symbol: return "symbol";
+    case dc::RttiOrigin::PointerScan: return "ptr";
+    case dc::RttiOrigin::Derived: return "derived";
+    }
+    return "?";
+}
+
+} // namespace
+
+// --rtti report: dc::scanRtti over a BinaryImage (dc/rtti.cpp). Prints a
+// header with the three inventory counts, one row per recovered type
+// name sorted by address and deduplicated on (addr, encoded), then
+// typeinfo-object and vtable correlation rows when the pointer graph
+// located any. A name in rodata is evidence a type exists in the image —
+// it does NOT prove any particular function uses it (see rtti.hpp).
+int printRttiReport(const dc::BinaryImage& img) {
+    dc::RttiScanOptions opts;
+    const dc::RttiInventory inv = dc::scanRtti(img, opts);
+
+    // Names: sort by (addr, encoded), dedupe identical records.
+    std::vector<const dc::RttiName*> names;
+    names.reserve(inv.names.size());
+    for (const dc::RttiName& n : inv.names) names.push_back(&n);
+    std::sort(names.begin(), names.end(),
+              [](const dc::RttiName* a, const dc::RttiName* b) {
+                  if (a->addr != b->addr) return a->addr < b->addr;
+                  return a->encoded < b->encoded;
+              });
+    names.erase(std::unique(names.begin(), names.end(),
+                            [](const dc::RttiName* a,
+                               const dc::RttiName* b) {
+                                return a->addr == b->addr &&
+                                       a->encoded == b->encoded &&
+                                       a->encoding == b->encoding;
+                            }),
+                names.end());
+
+    std::cout << "rtti: " << names.size() << " type name(s), "
+              << inv.typeInfos.size() << " typeinfo object(s), "
+              << inv.vtables.size() << " vtable(s)\n";
+    for (const dc::RttiName* n : names) {
+        const char* enc = n->encoding == dc::RttiEncoding::Itanium
+                              ? "itanium"
+                              : "msvc";
+        std::cout << "0x" << std::hex << std::setw(8) << std::setfill('0')
+                  << n->addr << std::dec << std::setfill(' ') << "  "
+                  << std::left << std::setw(8) << enc << std::right << "  "
+                  << std::left << std::setw(8)
+                  << rttiOriginLabel(n->origin) << std::right << "  "
+                  << n->demangled;
+        if (n->demangled != n->encoded)
+            std::cout << "  (\"" << n->encoded << "\")";
+        std::cout << "\n";
+    }
+
+    if (!inv.typeInfos.empty()) {
+        std::cout << "typeinfo:\n";
+        for (const dc::RttiTypeInfoRef& t : inv.typeInfos) {
+            const dc::RttiName* n =
+                t.nameIndex < inv.names.size() ? &inv.names[t.nameIndex]
+                                                : nullptr;
+            std::cout << "0x" << std::hex << std::setw(8) << std::setfill('0')
+                      << t.objectAddr << std::dec << std::setfill(' ') << "  "
+                      << std::left << std::setw(8)
+                      << rttiOriginLabel(t.origin) << std::right << "  "
+                      << (n ? n->demangled : "?") << "\n";
+        }
+    }
+    if (!inv.vtables.empty()) {
+        std::cout << "vtables:\n";
+        for (const dc::RttiVtableRef& v : inv.vtables) {
+            const dc::RttiName* n =
+                v.typeInfoIndex != ~size_t{0} &&
+                        v.typeInfoIndex < inv.names.size()
+                    ? &inv.names[v.typeInfoIndex]
+                    : nullptr;
+            std::cout << "0x" << std::hex << std::setw(8) << std::setfill('0')
+                      << v.addressPoint << std::dec << std::setfill(' ') << "  "
+                      << std::left << std::setw(8)
+                      << rttiOriginLabel(v.origin) << std::right << "  "
+                      << (n ? n->demangled : "?")
+                      << (v.heuristic ? "  [heuristic]" : "") << "\n";
+        }
+    }
+    return 0;
 }
 
 }  // namespace clidetail

@@ -174,6 +174,11 @@ void printStats(const std::vector<dc::Function>& built, int failures,
 // allocated file-backed sections; prints packed-region candidates
 // (heuristics.cpp).
 void printEntropyReport(const dc::ProgramView& view);
+// --rtti report: dc::scanRtti inventory over a BinaryImage — recovered
+// RTTI type names (Itanium + MSVC) plus typeinfo/vtable correlation
+// summaries (heuristics.cpp). Used by both pipeline entries: the ELF32
+// path wraps the loaded ElfFile via BinaryImage::fromElf.
+int printRttiReport(const dc::BinaryImage& img);
 
 // ---------------------------------------------------------------------------
 // --sarif FILE: SARIF 2.1.0 export (sarif.cpp)
@@ -418,6 +423,10 @@ struct CliOptions {
     // image's allocated file-backed sections (packed/encrypted-region
     // detection) instead of decompiling. See printEntropyReport.
     bool entropyReport = false;
+    // --rtti: print an RTTI type-name inventory (Itanium typeinfo-name
+    // strings + MSVC TypeDescriptor names, plus typeinfo/vtable pointer-
+    // graph correlation) instead of decompiling. See printRttiReport.
+    bool rttiReport = false;
     // --sarif FILE: after the decompile pipeline runs, write a SARIF
     // 2.1.0 report of detected findings (decompile failures +
     // high-entropy regions) to FILE. Implies whole-program analysis

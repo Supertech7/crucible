@@ -1,6 +1,7 @@
 #include "cli_internal.hpp"
 
 #include "dc/db.hpp"  // ReprojDb (std::optional member needs the full type)
+#include "dc/image.hpp"  // BinaryImage::fromElf (--rtti on the ELF32 path)
 
 namespace dc {
 namespace clidetail {
@@ -469,6 +470,13 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     if (opt.entropyReport) {
         printEntropyReport(*elf);
         return 0;
+    }
+
+    if (opt.rttiReport) {
+        // dc::scanRtti consumes a BinaryImage; fromElf re-materializes
+        // the already-loaded ELF (PT_LOAD segments + symbol tables) so
+        // the ELF32 path scans exactly what --image would see.
+        return printRttiReport(dc::BinaryImage::fromElf(*elf));
     }
 
     if (!opt.unpackEntry.empty()) {
@@ -1824,12 +1832,13 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
             return 2;
         }
         if (opt.list || opt.listObjects || opt.listStrings || opt.jsonOut ||
-            opt.fidOut || opt.entropyReport || !opt.unpackEntry.empty() ||
+            opt.fidOut || opt.entropyReport || opt.rttiReport ||
+            !opt.unpackEntry.empty() ||
             opt.searchPattern || opt.searchSection ||
             !opt.emulateWanted.empty()) {
             std::cerr << "error: --sarif requires a decompile run; cannot "
                          "be combined with --list/--json/--fid/--entropy/"
-                         "--search/--unpack/--emulate\n";
+                         "--rtti/--search/--unpack/--emulate\n";
             return 2;
         }
     }

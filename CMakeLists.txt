@@ -342,6 +342,21 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(entropy_report PROPERTIES
         FIXTURES_REQUIRED sample_elf)
 
+    # --rtti prints the RTTI type-name inventory (Itanium + MSVC) instead
+    # of pseudo-C. Own synthetic fixtures (no sample_elf needed): a flat
+    # blob for --image --raw and a minimal ELF32 ET_REL for the ELF path.
+    set(DC_RTTI_RAW "${CMAKE_CURRENT_BINARY_DIR}/rtti_raw.bin")
+    set(DC_RTTI_ELF "${CMAKE_CURRENT_BINARY_DIR}/rtti.elf32")
+    add_test(NAME make_rtti_fixture
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/make_rtti_fixture.py
+                "${DC_RTTI_RAW}" "${DC_RTTI_ELF}")
+    set_tests_properties(make_rtti_fixture PROPERTIES
+        FIXTURES_SETUP rtti_fixture)
+    add_test(NAME rtti_report COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_rtti.py --decomp $<TARGET_FILE:riscv-decomp> --raw "${DC_RTTI_RAW}" --elf "${DC_RTTI_ELF}")
+    set_tests_properties(rtti_report PROPERTIES
+        FIXTURES_REQUIRED rtti_fixture)
+
     # --unpack runs bounded emulation at a fixture function entry and
     # reports stop reason/steps/writes on stderr (0x1018 = sum_to).
     add_test(NAME unpack_report COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_unpack.py --decomp $<TARGET_FILE:riscv-decomp> --elf ${DC_FIXTURE} --entry 0x1018)

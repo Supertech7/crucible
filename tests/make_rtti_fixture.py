@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Synthesize RTTI fixtures for the --rtti CLI check.
+
+Writes two files:
+
+  rtti_raw.bin   flat blob for `--image --raw 0x8000`: NUL-terminated
+                 Itanium typeinfo-name encodings and MSVC
+                 TypeDescriptor strings, plus a fake Itanium
+                 typeinfo/vtable pointer chain so pointer-graph
+                 correlation has something to find.
+
+  rtti.elf32     minimal ELF32 ET_REL (EM_RISCV) with a .text exec
+                 section and a .rodata alloc section carrying the same
+                 payload. Exercises the ELF32 pipeline's
+                 BinaryImage::fromElf bridge. ET_REL gives the sections
+                 synthetic addresses starting at 0x1000 in section
+                 order: .text -> 0x1000, .rodata -> 0x1010.
+
+The pointer-table layout (relative to the payload base) is identical in
+both files; only the absolute pointer VALUES differ (raw base 0x8000 vs
+ELF .text/.rodata addrs).
+"""
+
+import struct
+import sys
+from pathlib import Path
+
+# Payload layout, offsets relative to payload base.
+OFF_NAME_A = 0x00          # "1A"          -> class A
+OFF_NAME_NS = 0x04         # "N1a1b1BE"    -> a::b::B
+OFF_NAME_PI = 0x10         # "Pi"          -> int *
+OFF_NAME_FOO = 0x14        # ".?AVFoo@@"   -> class Foo
+OFF_NAME_BAR = 0x20        # ".?AUBar@@"   -> struct Bar
+OFF_DECOY = 0x2C           # "not a type !!" (space/! -> rejected)
+OFF_TI = 0x40              # fake typeinfo object (ptrBytes=4 image)
+OFF_VT = 0x50              # fake vtable slot region
+
+STRINGS = [
+    (OFF_NAME_A, b"1A\x00"),
+    (OFF_NAME_NS, b"N1a1b1BE\x00"),
+    (OFF_NAME_PI, b"Pi\x00"),
+    (OFF_NAME_FOO, b".?AVFoo@@\x00"),
+    (OFF_NAME_BAR, b".?AUBar@@\x00"),
+    (OFF_DECOY, b"not a type !!\x00"),
+]
+
+PAYLOAD_SIZE = 0x60
+
+
+def build_payload(base: int) -> bytes:
+    """Payload bytes with pointers resolved against `base`."""
+    buf = bytearray(PAYLOAD_SIZE)
+    for off, s in STRINGS:
+        buf[off:off + len(s)] = s
+
+    def w32(off: int, val: int) -> None:
+        struct.pack_into("<I", buf, off, val & 0xFFFFFFFF)
+
+    # Fake __class_type_info for name "1A": [vtable-ptr][name-ptr].
+    # The "vtable" word just has to be a mapped pointer (points into the
+    # payload head); the name slot must equal the string's address.
+    w32(OFF_TI + 0, base)               # -> payload head (mapped)
+    w32(OFF_TI + 4, base + OFF_NAME_A)  # -> "1A" string
+
+    # Fake vtable: word at OFF_VT equals the typeinfo object address
+    # (vtable[-1] slot); address point OFF_VT+4 holds an executable
+    # pointer (payload head again — the raw segment is RX, and for the
+    # ELF fixture we point at .text instead, see elf_payload()).
+    w32(OFF_VT + 0, base + OFF_TI)
+    w32(OFF_VT - 4, 0)                  # offset-to-top = 0
+    w32(OFF_VT + 4, base)               # first entry -> exec addr
+    return bytes(buf)
+
+
+def elf_payload() -> bytes:
+    """ELF variant: same layout but pointers use ELF addresses
+    (.text @ 0x1000 exec, .rodata @ 0x1010)."""
+    TEXT = 0x1000
+    RODATA = 0x1010
+    buf = bytearray(PAYLOAD_SIZE)
+    for off, s in STRINGS:
+        buf[off:off + len(s)] = s
+
+    def w32(off: int, val: int) -> None:
+        struct.pack_into("<I", buf, off, val & 0xFFFFFFFF)
+
+    w32(OFF_TI + 0, TEXT)                # mapped "vtable" pointer
+    w32(OFF_TI + 4, RODATA + OFF_NAME_A)
+    w32(OFF_VT - 4, 0)
+    w32(OFF_VT + 0, RODATA + OFF_TI)     # vtable[-1] -> typeinfo obj
+    w32(OFF_VT + 4, TEXT)                # first virtual fn -> .text (exec)
+    return bytes(buf)
+
+
+def write_raw(path: Path) -> None:
+    path.write_bytes(build_payload(0x8000))
+
+
+def write_elf32(path: Path) -> None:
+    text = b"\x67\x80\x00\x00" * 4          # 16 bytes: `ret` x4 (RV32)
+    rodata = elf_payload()
+    shstr = b"\x00.text\x00.rodata\x00.shstrtab\x00"
+    name_text = shstr.index(b".text")
+    name_rodata = shstr.index(b".rodata")
+    name_shstr = shstr.index(b".shstrtab")
+
+    ehsize = 52
+    off_text = ehsize
+    off_rodata = off_text + len(text)
+    off_shstr = off_rodata + len(rodata)
+    shoff = (off_shstr + len(shstr) + 3) & ~3
+
+    # ELF32 header, little-endian, EM_RISCV (243), ET_REL (1).
+    eh = bytearray(ehsize)
+    eh[0:4] = b"\x7fELF"
+    eh[4] = 1   # ELFCLASS32
+    eh[5] = 1   # ELFDATA2LSB
+    eh[6] = 1   # EV_CURRENT
+    struct.pack_into("<H", eh, 16, 1)    # e_type = ET_REL
+    struct.pack_into("<H", eh, 18, 243)  # e_machine = EM_RISCV
+    struct.pack_into("<I", eh, 20, 1)    # e_version
+    struct.pack_into("<I", eh, 24, 0)    # e_entry
+    struct.pack_into("<I", eh, 28, 0)    # e_phoff (none)
+    struct.pack_into("<I", eh, 32, shoff)
+    struct.pack_into("<I", eh, 36, 0)    # e_flags
+    struct.pack_into("<H", eh, 40, ehsize)
+    struct.pack_into("<H", eh, 42, 32)   # e_phentsize
+    struct.pack_into("<H", eh, 44, 0)    # e_phnum
+    struct.pack_into("<H", eh, 46, 40)   # e_shentsize
+    struct.pack_into("<H", eh, 48, 4)    # e_shnum
+    struct.pack_into("<H", eh, 50, 3)    # e_shstrndx
+
+    # Section headers: null, .text, .rodata, .shstrtab.
+    SHF_WRITE, SHF_ALLOC, SHF_EXECINSTR = 0x1, 0x2, 0x4
+    SHT_NULL, SHT_PROGBITS, SHT_STRTAB = 0, 1, 3
+
+    def sh(name: int, typ: int, flags: int, addr: int, off: int,
+           size: int, link: int = 0, info: int = 0, addralign: int = 1,
+           entsize: int = 0) -> bytes:
+        return struct.pack("<IIIIIIIIII", name, typ, flags, addr, off,
+                           size, link, info, addralign, entsize)
+
+    shdrs = b"".join([
+        sh(0, SHT_NULL, 0, 0, 0, 0),
+        sh(name_text, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0,
+           off_text, len(text), addralign=4),
+        sh(name_rodata, SHT_PROGBITS, SHF_ALLOC, 0, off_rodata,
+           len(rodata), addralign=4),
+        sh(name_shstr, SHT_STRTAB, 0, 0, off_shstr, len(shstr)),
+    ])
+
+    blob = bytes(eh) + text + rodata + shstr
+    blob += b"\x00" * (shoff - len(blob)) + shdrs
+    path.write_bytes(blob)
+
+
+def main() -> int:
+    if len(sys.argv) != 3:
+        print("usage: make_rtti_fixture.py OUT_RAW OUT_ELF32", file=sys.stderr)
+        return 2
+    out_raw = Path(sys.argv[1])
+    out_elf = Path(sys.argv[2])
+    write_raw(out_raw)
+    write_elf32(out_elf)
+    print(f"wrote {out_raw} ({out_raw.stat().st_size} bytes) "
+          f"and {out_elf} ({out_elf.stat().st_size} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
