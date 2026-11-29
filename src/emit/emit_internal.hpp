@@ -482,6 +482,25 @@ StructMap recoverStructs(const Function& fn, const TypeMap* types,
                         const std::unordered_map<uint32_t, StructOverride>* ov =
                             nullptr,
                         const ArchInfo& arch = rv32Arch());
+
+// Program-scope aggregate dedup (emitProgram): a fingerprint of
+// everything the packed-struct declaration prints — byte fields and
+// bitfield groups including member names (they appear in `->name`
+// accesses, so a member-name difference is a layout difference). Two
+// StructDefs may share one file-scope declaration only when their keys
+// compare equal; printer-only state (loadTemps/valueTemps/dwarfBits)
+// is deliberately excluded.
+std::string structLayoutKey(const StructDef& sd);
+
+// Emits one packed-struct declaration for `sd` into `out`. `indent`
+// prefixes the `struct`/`};` lines — two spaces inside function bodies,
+// empty at file scope — so per-function and program-scope declarations
+// are spelled identically. Shared by Emitter::emit and emitProgram's
+// deduplicated file-scope section.
+void appendStructDefDecl(std::string& out, const StructDef& sd,
+                         const DwarfTypes* dwarfTypes,
+                         const std::string& indent);
+
 std::string fpImmText(int64_t bits, uint32_t width);
 std::string fpCvtToIntText(const std::string& arg, bool isUnsigned);
 

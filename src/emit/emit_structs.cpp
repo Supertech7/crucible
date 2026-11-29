@@ -244,5 +244,124 @@ StructMap recoverStructs(const Function& fn, const TypeMap* types,
     return out;
 }
 
+
+// See emit_internal.hpp. The key covers every field the declaration
+// printer consumes: byte fields (offset, declared type, width, member
+// name) and bitfield groups (container offset/width, filler signedness,
+// and each member's bit range, name, and declarator type). Field order
+// is already canonical (sorted by offset / by lo), so equal layouts
+// serialize identically. The unit-separator keeps type/name text from
+// ever colliding with the delimiters.
+std::string structLayoutKey(const StructDef& sd) {
+    std::string k;
+    k.reserve(256);
+    const auto sep = [&k]() { k += '\x1f'; };
+    for (const StructField& f : sd.fields) {
+        k += "F";
+        k += std::to_string(f.offset);
+        sep();
+        k += f.ctype;
+        sep();
+        k += std::to_string(f.width);
+        sep();
+        k += f.name;
+        sep();
+    }
+    for (const BitfieldGroup& g : sd.bitfields) {
+        k += "B";
+        k += std::to_string(g.offset);
+        sep();
+        k += std::to_string(g.widthBytes);
+        sep();
+        k += g.hasSigned ? 's' : 'u';
+        sep();
+        for (const BitfieldMember& m : g.members) {
+            k += "M";
+            k += std::to_string(m.lo);
+            k += '-';
+            k += std::to_string(m.hi);
+            sep();
+            k += m.name;
+            sep();
+            k += m.ctype;
+            sep();
+        }
+        k += 'g';
+        sep();
+    }
+    return k;
+}
+
+
+// See emit_internal.hpp. Byte fields and bitfield groups interleave by
+// offset; bitfield groups emit `: gap` padding so the observed bit
+// ranges land at their container positions (LSB-first on little-endian
+// targets, matching the RV32 word order).
+void appendStructDefDecl(std::string& out, const StructDef& sd,
+                         const DwarfTypes* dwarfTypes,
+                         const std::string& indent) {
+    out += indent + "struct __attribute__((packed)) " + sd.name + " {\n";
+    const std::string mem = indent + "  ";
+    size_t fi = 0, bi = 0;
+    int64_t cursor = 0;
+    const auto padTo = [&](int64_t target) {
+        if (target > cursor) {
+            out += mem + "uint8_t _pad_" + std::to_string(cursor) + "[" +
+                   std::to_string(target - cursor) + "];\n";
+            cursor = target;
+        }
+    };
+    while (fi < sd.fields.size() || bi < sd.bitfields.size()) {
+        const bool useField =
+            bi >= sd.bitfields.size() ||
+            (fi < sd.fields.size() &&
+             sd.fields[fi].offset < sd.bitfields[bi].offset);
+        if (useField) {
+            const StructField& f = sd.fields[fi++];
+            padTo(f.offset);
+            const std::string fname =
+                f.name.empty() ? "f_" + std::to_string(f.offset) : f.name;
+            out += mem + dwarfTypeSpelling(dwarfTypes, f.ctype) + " " +
+                   fname + ";\n";
+            cursor = f.offset + f.width;
+        } else {
+            const BitfieldGroup& g = sd.bitfields[bi++];
+            padTo(g.offset);
+            // Groups with a sign-proven member spell fillers with the
+            // signed container type so the whole run shares one
+            // declarator signedness class.
+            const char* bt = g.hasSigned
+                                  ? (g.widthBytes == 1   ? "int8_t"
+                                     : g.widthBytes == 2 ? "int16_t"
+                                     : g.widthBytes == 4 ? "int32_t"
+                                                         : "int64_t")
+                                  : (g.widthBytes == 1   ? "uint8_t"
+                                     : g.widthBytes == 2 ? "uint16_t"
+                                     : g.widthBytes == 4 ? "uint32_t"
+                                                         : "uint64_t");
+            int bitCur = 0;
+            for (const auto& m : g.members) {
+                if (m.lo > bitCur)
+                    out += mem + std::string(bt) + " : " +
+                           std::to_string(m.lo - bitCur) + ";\n";
+                // DWARF members carry their real declarator type
+                // (signedness matters on read); synthesized members fall
+                // back to the container type.
+                const std::string mt =
+                    dwarfTypeSpelling(dwarfTypes, m.ctype.empty() ? bt
+                                                                   : m.ctype);
+                out += mem + mt + " " + m.name + " : " +
+                       std::to_string(m.hi - m.lo + 1) + ";\n";
+                bitCur = m.hi + 1;
+            }
+            if (bitCur < g.widthBytes * 8)
+                out += mem + std::string(bt) + " : " +
+                       std::to_string(g.widthBytes * 8 - bitCur) + ";\n";
+            cursor = g.offset + g.widthBytes;
+        }
+    }
+    out += indent + "};\n";
+}
+
 }  // namespace detail
 }  // namespace dc

@@ -2283,6 +2283,38 @@ bfchain_words = [
 text += b"".join(word.to_bytes(4, "little") for word in bfchain_words)
 assert len(text) == BFCHAIN_ADDR - TEXT_ADDR + 0x50
 
+# int structshare(int32_t a, int32_t *p) { p[0] = a; *(uint8_t *)(p + 4) = a;
+#   return *(int16_t *)(p + 6) + p[0]; }
+# Same aggregate layout as structfn but reached through a1 instead of a0:
+# exercises program-scope struct dedup — both recoveries must share one
+# file-scope `struct S_a0` declaration under --all.
+STRUCTSHARE_ADDR = 0x1F40
+structshare_words = [
+    sw(A0, 0, A1),      # 0x1f40  p[0] = a
+    sb(A0, 4, A1),      # 0x1f44  *(uint8_t *)(p + 4) = a
+    lh(T0, 6, A1),      # 0x1f48  t0 = *(int16_t *)(p + 6)
+    lw(T1, 0, A1),      # 0x1f4c  t1 = p[0]
+    add(A0, T0, T1),    # 0x1f50  return t0 + t1
+    ret(),              # 0x1f54
+]
+text += b"".join(word.to_bytes(4, "little") for word in structshare_words)
+assert len(text) == STRUCTSHARE_ADDR - TEXT_ADDR + 24
+
+# int structshare2(int32_t a, int32_t *p) { ... same body via a2 ... }
+# A third accessor through yet another parameter register: the dedup table
+# must collapse S_a0/S_a1/S_a2 (identical layout) into one declaration.
+STRUCTSHARE2_ADDR = 0x1F58
+structshare2_words = [
+    sw(A0, 0, A2),      # 0x1f58  p[0] = a
+    sb(A0, 4, A2),      # 0x1f5c  *(uint8_t *)(p + 4) = a
+    lh(T0, 6, A2),      # 0x1f60  t0 = *(int16_t *)(p + 6)
+    lw(T1, 0, A2),      # 0x1f64  t1 = p[0]
+    add(A0, T0, T1),    # 0x1f68  return t0 + t1
+    ret(),              # 0x1f6c
+]
+text += b"".join(word.to_bytes(4, "little") for word in structshare2_words)
+assert len(text) == STRUCTSHARE2_ADDR - TEXT_ADDR + 24
+
 # Jump table for switchfn: four case-body addresses, placed in .rodata.
 rodata_words = [SWITCH_CASE0, SWITCH_CASE1, SWITCH_CASE2, SWITCH_CASE3,
                 SWJOIN_CASE0, SWJOIN_CASE1, SWIF_CASE0, SWIF_CASE1]
@@ -2421,7 +2453,7 @@ def build_elf(path):
     text_off = 0x1000
     rodata_off = align(text_off + len(text), 4)
     symtab_off = align(rodata_off + len(rodata), 4)
-    symtab_size = 100 * 16
+    symtab_size = 128 * 16
     strtab_off = symtab_off + symtab_size
 
     strtab = b"\0add\0max\0sum_to\0main\0wrap\0divzero\0mulhigh\0tail\0ifelse\0loopbreak\0loopcont\0nested\0loopexit\0locals\0keepslot\0byteframe\0rvc\0rvc2\0rvbranch\0idioms\0deadcall\0poke\0switchfn\0computed\0deadstore\0livestore\0callstore\0xblock\0narrow\0udiv\0swjoin\0parr\0fldx\0catb\0swif\0sdiv\0guard\0absld\0rodata\0retu32\0callu32\0msg\0msgld\0parrb\0callmax\0callsum\0mulhu\0mulhsu\0"
@@ -2431,6 +2463,10 @@ def build_elf(path):
     strtab += b"nestloop\0"
     name_structfn = len(strtab)
     strtab += b"structfn\0"
+    name_structshare = len(strtab)
+    strtab += b"structshare\0"
+    name_structshare2 = len(strtab)
+    strtab += b"structshare2\0"
     name_callmaxv = len(strtab)
     strtab += b"callmaxv\0"
     name_ustash = len(strtab)
@@ -2718,6 +2754,8 @@ def build_elf(path):
         (name_swft, SWFT_ADDR, 0x5C, 0x12, 1),
         (name_swftm, SWFTM_ADDR, 0x5C, 0x12, 1),
         (name_bfchain, BFCHAIN_ADDR, 0x50, 0x12, 1),
+        (name_structshare, STRUCTSHARE_ADDR, 24, 0x12, 1),
+        (name_structshare2, STRUCTSHARE2_ADDR, 24, 0x12, 1),
     ]
     for index, (name, value, size, info, shndx) in enumerate(symbols):
         struct.pack_into("<IIIBBH", data, symtab_off + index * 16, name, value, size, info, 0, shndx)

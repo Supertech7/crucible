@@ -182,3 +182,28 @@ set_tests_properties(stripped_rename PROPERTIES
     FIXTURES_REQUIRED stripped_elf
     PASS_REGULAR_EXPRESSION "int32_t tail_fn\\(void\\)"
     FAIL_REGULAR_EXPRESSION "sub_1078")
+
+# Program-scope struct dedup: structfn/structshare/structshare2 recover the
+# same aggregate layout through a0/a1/a2 — --all must emit ONE file-scope
+# `struct S_a0` declaration (column 0) shared by all three bodies, with no
+# S_a1/S_a2 declarations left behind.
+add_test(NAME decompile_structshare_all
+    COMMAND ${Python3_EXECUTABLE} -c [=[
+import subprocess, sys
+out = subprocess.run([sys.argv[1], '--all', sys.argv[2]],
+                     capture_output=True, text=True)
+assert out.returncode == 0, out.stderr
+text = out.stdout
+# File-scope decls start at column 0; block-scope decls are indented.
+assert text.count('\nstruct __attribute__((packed)) S_a0 {') == 1, \
+    'expected exactly one shared file-scope S_a0 declaration'
+assert 'struct __attribute__((packed)) S_a1 {' not in text
+assert 'struct __attribute__((packed)) S_a2 {' not in text
+# All three accessors reference the canonical tag through their base reg.
+assert '(struct S_a0 *)(a0)' in text
+assert '(struct S_a0 *)(a1)' in text
+assert '(struct S_a0 *)(a2)' in text
+print('structshare --all: one shared file-scope struct S_a0')
+]=] "$<TARGET_FILE:riscv-decomp>" "${DC_FIXTURE}")
+set_tests_properties(decompile_structshare_all PROPERTIES
+    FIXTURES_REQUIRED sample_elf)

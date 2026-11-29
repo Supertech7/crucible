@@ -1060,6 +1060,75 @@ void testFrameSlotMemberNames() {
 
 }  // namespace
 
+// Program-scope aggregate dedup: two functions recovering the SAME
+// aggregate layout through different base registers (a0 vs a1) must
+// share one file-scope packed-struct declaration under emitProgram —
+// the second function's `struct S_a1` references reprint as `S_a0`.
+void testProgramStructDedup() {
+    Fixture fx;
+    const auto structFn = [](const char* name, dc::Addr addr, uint32_t base,
+                             uint32_t val) {
+        dc::Function fn;
+        fn.name = name;
+        fn.address = addr;
+        fn.entry = 0;
+        dc::BasicBlock b;
+        b.id = 0;
+        b.start = addr;
+        b.end = addr + 0x20;
+        // p[0] = v; *(uint8_t *)(p + 4) = v; return *(int16_t *)(p + 6) + p[0];
+        b.stmts = {
+            Stmt::makeStore(addrOf(base, 0), Expr::makeReg(val), 4),
+            Stmt::makeStore(addrOf(base, 4), Expr::makeReg(val), 1),
+            Stmt::makeAssign(dc::rv::T0,
+                             Expr::makeLoad(addrOf(base, 6), 2, true)),
+            Stmt::makeAssign(dc::rv::T1,
+                             Expr::makeLoad(addrOf(base, 0), 4, true)),
+            Stmt::makeAssign(dc::rv::A0,
+                             Expr::makeBin(BinOp::Add, Expr::makeReg(dc::rv::T0),
+                                           Expr::makeReg(dc::rv::T1))),
+        };
+        b.term.kind = dc::TermKind::Return;
+        b.term.retVal = Expr::makeReg(dc::rv::A0);
+        fn.blocks.push_back(b);
+        return fn;
+    };
+    std::vector<dc::Function> fns;
+    fns.push_back(structFn("share_a", 0x1000, dc::rv::A0, dc::rv::A1));
+    fns.push_back(structFn("share_b", 0x2000, dc::rv::A1, dc::rv::A0));
+
+    const std::string prog = dc::emitProgram(fns, fx.emptyElf).text;
+    // Exactly one file-scope declaration (column 0 — not the two-space
+    // block-scope indent) carries the shared layout.
+    const std::string fileDecl =
+        "\nstruct __attribute__((packed)) S_a0 {";
+    size_t count = 0, pos = 0;
+    while ((pos = prog.find(fileDecl, pos)) != std::string::npos) {
+        ++count;
+        ++pos;
+    }
+    CHECK(count == 1);
+    CHECK(prog.find("struct __attribute__((packed)) S_a1 {") ==
+          std::string::npos);
+    // Both bodies reference the canonical tag through their own base reg
+    // (pointer-typed bases cast directly, scalar bases via intptr_t).
+    CHECK(prog.find("(struct S_a0 *)(a0)") != std::string::npos ||
+          prog.find("(struct S_a0 *)(intptr_t)(a0)") != std::string::npos);
+    CHECK(prog.find("(struct S_a0 *)(a1)") != std::string::npos ||
+          prog.find("(struct S_a0 *)(intptr_t)(a1)") != std::string::npos);
+    // The second function's original tag is gone entirely.
+    CHECK(prog.find("S_a1") == std::string::npos);
+    // The shared decl precedes the first function body (the prototype
+    // legitimately sits earlier in the program text).
+    const size_t declPos = prog.find(fileDecl);
+    const size_t bodyPos =
+        declPos == std::string::npos
+            ? std::string::npos
+            : prog.find("share_a(", declPos);
+    CHECK(declPos != std::string::npos && bodyPos != std::string::npos &&
+          declPos < bodyPos);
+}
+
 int main() {
     testChainBasic();
     testPendingExtractVetoes();
@@ -1088,6 +1157,7 @@ int main() {
     testValueTempChainTempPostCommitExtract();
     testValueTempChainTempWideExtractVetoes();
     testFrameSlotMemberNames();
+    testProgramStructDedup();
     if (failures == 0) {
         std::printf("dc_bitfield_tests: all checks passed\n");
         return 0;

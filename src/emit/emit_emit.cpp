@@ -3825,88 +3825,21 @@ public:
                              &fn_, names_, &elf_, &calleeTypes_, arch_,
                              dwarfTypes_) + " {\n";
 
-        // Recovered aggregates: block-scope packed structs whose explicit
-        // byte padding reproduces the machine field offsets exactly.
+        // Recovered aggregates: packed structs whose explicit byte padding
+        // reproduces the machine field offsets exactly. emitProgram moves
+        // shared layouts to file scope (programStructRegs_); the rest keep
+        // their block-scope declarations.
         if (!structs_.empty()) {
             std::vector<const StructDef*> defs;
-            for (const auto& [reg, sd] : structs_) defs.push_back(&sd);
+            for (const auto& [reg, sd] : structs_)
+                if (!programStructRegs_.count(reg)) defs.push_back(&sd);
             std::sort(defs.begin(), defs.end(),
                       [](const StructDef* a, const StructDef* b) {
                           return a->name < b->name;
                       });
-            for (const StructDef* sd : defs) {
-                out += "  struct __attribute__((packed)) " + sd->name + " {\n";
-                // Byte fields and bitfield groups interleave by offset;
-                // bitfield groups emit `: gap` padding so the observed bit
-                // ranges land at their container positions (LSB-first on
-                // little-endian targets, matching the RV32 word order).
-                size_t fi = 0, bi = 0;
-                int64_t cursor = 0;
-                const auto padTo = [&](int64_t target) {
-                    if (target > cursor) {
-                        out += "    uint8_t _pad_" + std::to_string(cursor) +
-                               "[" + std::to_string(target - cursor) + "];\n";
-                        cursor = target;
-                    }
-                };
-                while (fi < sd->fields.size() || bi < sd->bitfields.size()) {
-                    const bool useField =
-                        bi >= sd->bitfields.size() ||
-                        (fi < sd->fields.size() &&
-                         sd->fields[fi].offset < sd->bitfields[bi].offset);
-                    if (useField) {
-                        const StructField& f = sd->fields[fi++];
-                        padTo(f.offset);
-                        const std::string fname =
-                            f.name.empty() ? "f_" + std::to_string(f.offset)
-                                           : f.name;
-                        out += "    " +
-                               dwarfTypeSpelling(dwarfTypes_, f.ctype) + " " +
-                               fname + ";\n";
-                        cursor = f.offset + f.width;
-                    } else {
-                        const BitfieldGroup& g = sd->bitfields[bi++];
-                        padTo(g.offset);
-                        // Groups with a sign-proven member spell fillers
-                        // with the signed container type so the whole run
-                        // shares one declarator signedness class.
-                        const char* bt = g.hasSigned
-                                              ? (g.widthBytes == 1   ? "int8_t"
-                                                 : g.widthBytes == 2 ? "int16_t"
-                                                     : g.widthBytes == 4
-                                                           ? "int32_t"
-                                                           : "int64_t")
-                                              : (g.widthBytes == 1   ? "uint8_t"
-                                                 : g.widthBytes == 2 ? "uint16_t"
-                                                     : g.widthBytes == 4
-                                                           ? "uint32_t"
-                                                           : "uint64_t");
-                        int bitCur = 0;
-                        for (const auto& m : g.members) {
-                            if (m.lo > bitCur)
-                                out += "    " + std::string(bt) + " : " +
-                                       std::to_string(m.lo - bitCur) + ";\n";
-                            // DWARF members carry their real declarator
-                            // type (signedness matters on read); synthesized
-                            // members fall back to the container type.
-                            const std::string mt =
-                                dwarfTypeSpelling(dwarfTypes_, m.ctype.empty()
-                                                                  ? bt
-                                                                  : m.ctype);
-                            out += "    " + mt + " " + m.name + " : " +
-                                   std::to_string(m.hi - m.lo + 1) + ";\n";
-                            bitCur = m.hi + 1;
-                        }
-                        if (bitCur < g.widthBytes * 8)
-                            out += "    " + std::string(bt) + " : " +
-                                   std::to_string(g.widthBytes * 8 - bitCur) +
-                                   ";\n";
-                        cursor = g.offset + g.widthBytes;
-                    }
-                }
-                out += "  };\n";
-            }
-            out += "\n";
+            for (const StructDef* sd : defs)
+                appendStructDefDecl(out, *sd, dwarfTypes_, "  ");
+            if (!defs.empty()) out += "\n";
         }
 
         // Heuristic frame aggregates: packed structs backing the `s.f_<off>`
@@ -4230,6 +4163,28 @@ public:
     // stmtMarks_). Valid only after emit() has run.
     const std::vector<SourceSpan>& stmtMarks() const { return stmtMarks_; }
 
+    // Program-scope aggregate sharing (emitProgram only): rename the
+    // listed base registers' StructDefs to their canonical file-scope
+    // tags and mark them so emit() skips their block-scope declarations
+    // — emitProgram prints one shared decl before the bodies. Registers
+    // absent from `names` keep their block-scope decls, so a function
+    // may mix hoisted and local aggregates safely.
+    void adoptProgramStructs(
+        const std::unordered_map<uint32_t, std::string>& names) {
+        for (const auto& [reg, name] : names) {
+            const auto it = structs_.find(reg);
+            if (it == structs_.end() || name.empty()) continue;
+            it->second.name = name;
+            programStructRegs_.insert(reg);
+        }
+    }
+    // Read-only recovery views for emitProgram's dedup pass; valid after
+    // construction, before emit().
+    const StructMap& structDefs() const { return structs_; }
+    const std::vector<FrameStructDef>& frameStructDefs() const {
+        return frameStructs_;
+    }
+
 private:
     Function& fn_;
     const ProgramView& elf_;
@@ -4239,6 +4194,10 @@ private:
     const SigOverride* override_ = nullptr;
     TypeMap types_;
     StructMap structs_;
+    // Base registers whose StructDef was adopted into emitProgram's
+    // file-scope aggregate table: their decls are not re-printed
+    // block-scope (see adoptProgramStructs).
+    std::unordered_set<uint32_t> programStructRegs_;
     CalleeTypes calleeTypes_;
     const ScalarObjectMap* scalarObjs_ = nullptr;
     const RegNames* names_ = nullptr;
@@ -5182,14 +5141,178 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     if (!functions.empty() || !externals.empty() || !elf.objects().empty() ||
         !elf.strings().empty() || !elf.externals().empty()) out += "\n";
 
+    // Program-scope aggregate dedup: run emitFunction's IR preamble and
+    // construct every Emitter up front so recovered StructDefs can be
+    // merged across functions before any body text is produced. The merge
+    // proof is the printed layout itself — byte fields and bitfield
+    // groups including member names (they appear in `->name` accesses) —
+    // via structLayoutKey; printer-only state (loadTemps/valueTemps) is
+    // excluded. Only groups spanning multiple recovered defs hoist to
+    // file scope; singletons keep their block-scope declarations.
+    std::vector<std::unique_ptr<Emitter>> emitters(functions.size());
+    for (size_t i = 0; i < functions.size(); ++i) {
+        Function& fn = functions[i];
+        // Skip PLT stubs bound to undefined symbols (see the prototype
+        // loop): their calls print the extern name.
+        if (elf.pltExternAt(fn.address)) continue;
+        // Same transform chain emitFunction runs before constructing its
+        // Emitter — kept in lockstep so bodies stay byte-identical.
+        foldTailCallArgs(fn, arch);
+        splitLoopSteps(fn, arch);
+        prepareCalls(fn, elf, arch);
+        speculativeSplitRegVersions(fn, elf, &fnCallReturns[fn.address],
+                                    &fnCallParams[fn.address], arch, rustFp);
+        recoverArithIdioms(fn, arch);
+        recoverIrPathSwitches(fn, elf, arch);
+        recoverCompareSwitches(fn, arch);
+        annotateIndirectCallTargets(fn, elf, arch);
+        emitters[i] = std::make_unique<Emitter>(
+            fn, elf, structure, &fnCallReturns[fn.address],
+            &fnCallParams[fn.address], typeOverrides, &scalarObjs,
+            structOverrides, regNames, frameSlots, sourceLocs, lineMarks,
+            arch, comments, inlineMarks, rustFp, dwarfTypes);
+    }
+
+    struct StructInst {
+        Addr fn;
+        uint32_t reg;
+        const StructDef* sd;
+    };
+    std::vector<StructInst> insts;
+    for (size_t i = 0; i < functions.size(); ++i) {
+        if (!emitters[i]) continue;
+        for (const auto& [reg, sd] : emitters[i]->structDefs())
+            insts.push_back({functions[i].address, reg, &sd});
+    }
+    std::map<std::string, std::vector<size_t>> groups;
+    for (size_t i = 0; i < insts.size(); ++i)
+        groups[structLayoutKey(*insts[i].sd)].push_back(i);
+
+    // Tag names that must keep binding `struct NAME` inside a function:
+    // heuristic frame aggregates, DWARF slot structs, and singleton
+    // (non-hoisted) recovered aggregates all stay block-scope, so a
+    // shared tag colliding with one would capture its references.
+    std::unordered_map<Addr, std::unordered_set<std::string>> localTags;
+    for (size_t i = 0; i < functions.size(); ++i) {
+        if (!emitters[i]) continue;
+        const Addr addr = functions[i].address;
+        std::unordered_set<std::string>& tags = localTags[addr];
+        for (const FrameStructDef& fs : emitters[i]->frameStructDefs())
+            tags.insert(fs.tag);
+        if (frameSlots) {
+            const auto sit = frameSlots->find(addr);
+            if (sit != frameSlots->end())
+                for (const FrameSlot& s : sit->second)
+                    if (!s.isParam && !s.structName.empty())
+                        tags.insert(s.structName);
+        }
+    }
+    for (const auto& [key, idxs] : groups) {
+        (void)key;
+        if (idxs.size() < 2)  // singleton: stays block-scope
+            for (size_t i : idxs) localTags[insts[i].fn].insert(insts[i].sd->name);
+    }
+    // Tag names already defined at file scope (the DWARF enum decls above):
+    // tags share one C namespace, so a shared struct tag must not collide.
+    std::unordered_set<std::string> fileTags;
+    {
+        for (const char* kw : {"enum ", "struct ", "union "}) {
+            const std::string needle = kw;
+            size_t pos = 0;
+            while ((pos = out.find(needle, pos)) != std::string::npos) {
+                const bool boundary =
+                    pos == 0 ||
+                    !(std::isalnum(static_cast<unsigned char>(out[pos - 1])) ||
+                      out[pos - 1] == '_');
+                if (boundary) {
+                    const size_t s = pos + needle.size();
+                    size_t e = s;
+                    while (e < out.size() &&
+                           (std::isalnum(static_cast<unsigned char>(out[e])) ||
+                            out[e] == '_'))
+                        ++e;
+                    // Only declarations (`enum Tag {`) reserve the tag —
+                    // prototype spellings like `struct Point *` merely use
+                    // it and must not block a same-named shared struct.
+                    size_t p = e;
+                    while (p < out.size() &&
+                           (out[p] == ' ' || out[p] == '\t'))
+                        ++p;
+                    if (!out.substr(s, e - s).empty() && p < out.size() &&
+                        out[p] == '{')
+                        fileTags.insert(out.substr(s, e - s));
+                }
+                ++pos;
+            }
+        }
+    }
+
+    std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>
+        renames;
+    std::vector<StructDef> sharedDefs;
+    std::unordered_set<std::string> claimed;
+    int synthN = 0;
+    for (const auto& [key, idxs] : groups) {
+        (void)key;
+        if (idxs.size() < 2) continue;  // singletons keep block decls
+        // Candidate tags: member names by frequency, then lexicographic —
+        // keeps the most common spelling and stays deterministic.
+        std::map<std::string, int> freq;
+        for (size_t i : idxs) ++freq[insts[i].sd->name];
+        std::vector<std::string> cands;
+        for (const auto& [n, c] : freq) cands.push_back(n);
+        std::sort(cands.begin(), cands.end(),
+                  [&](const std::string& a, const std::string& b) {
+                      if (freq[a] != freq[b]) return freq[a] > freq[b];
+                      return a < b;
+                  });
+        const auto usable = [&](const std::string& n) {
+            if (n.empty() || claimed.count(n) || fileTags.count(n))
+                return false;
+            for (size_t i : idxs)
+                if (localTags[insts[i].fn].count(n)) return false;
+            return true;
+        };
+        std::string canon;
+        for (const std::string& c : cands)
+            if (usable(c)) { canon = c; break; }
+        while (canon.empty()) {
+            canon = "S_sh" + std::to_string(synthN++);
+            if (!usable(canon)) canon.clear();
+        }
+        claimed.insert(canon);
+        for (size_t i : idxs)
+            renames[insts[i].fn][insts[i].reg] = canon;
+        StructDef decl = *insts[idxs.front()].sd;
+        decl.name = canon;
+        sharedDefs.push_back(std::move(decl));
+    }
+    for (size_t i = 0; i < functions.size(); ++i) {
+        if (!emitters[i]) continue;
+        const auto it = renames.find(functions[i].address);
+        if (it != renames.end()) emitters[i]->adoptProgramStructs(it->second);
+    }
+    // One file-scope declaration per distinct layout, before the bodies.
+    if (!sharedDefs.empty()) {
+        std::sort(sharedDefs.begin(), sharedDefs.end(),
+                  [](const StructDef& a, const StructDef& b) {
+                      return a.name < b.name;
+                  });
+        for (const StructDef& sd : sharedDefs)
+            appendStructDefDecl(out, sd, dwarfTypes, "");
+        out += "\n";
+    }
+
     for (size_t i = 0; i < functions.size(); ++i) {
         // Skip PLT stubs bound to undefined symbols (see the prototype
         // loop): their calls print the extern name.
         if (elf.pltExternAt(functions[i].address)) continue;
-        EmitDocument fd = emitFunction(functions[i], elf, structure, &fnCallReturns[functions[i].address],
-                            &fnCallParams[functions[i].address], typeOverrides, &scalarObjs,
-                            structOverrides, regNames, frameSlots, sourceLocs, lineMarks,
-                            arch, comments, inlineMarks, rustFp, dwarfTypes);
+        Emitter& emitter = *emitters[i];
+        const std::string text = emitter.emit();
+        std::unordered_set<Addr> addrs;
+        collectEmitAddrs(functions[i], elf, addrs);
+        EmitDocument fd =
+            finalizeEmitDocument(text, addrs, emitter.stmtMarks());
         const size_t fnBase = out.size();
         out += fd.text;
         for (SourceSpan& sp : fd.sources) {
