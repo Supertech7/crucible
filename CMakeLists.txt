@@ -2474,3 +2474,19 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(dc_plugin_tests PROPERTIES
         FIXTURES_REQUIRED sample_elf)
 endif()
+
+# ===========================================================================
+# re-headless — CI/CD batch runner (Phase 7): manifest-driven parallel
+# decompilation via spawned riscv-decomp.exe processes. Self-contained
+# (Win32 process API only, no dc link). Windows-only for now.
+# ===========================================================================
+if(WIN32)
+    add_executable(re-headless src/cli/headless.cpp)
+    if(MINGW)
+        target_link_options(re-headless PRIVATE -static-libgcc -static-libstdc++)
+        get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        add_custom_command(TARGET re-headless POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:re-headless>")
+    endif()
+endif()
