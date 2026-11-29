@@ -1958,11 +1958,12 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
     if (!opt.sarifPath.empty()) {
         if (!opt.reprojInfoPath.empty() || !opt.reprojExportDb.empty() ||
             !opt.reprojSearchPath.empty() || !opt.dbOps.empty() ||
-            !opt.sarifInOps.empty() ||
+            !opt.sarifInOps.empty() || !opt.sarifOutOps.empty() ||
             !opt.diffPathA.empty() || !opt.diffPathB.empty() ||
             !opt.reprojPath.empty()) {
             std::cerr << "error: --sarif cannot be combined with "
-                         "standalone modes (--reproj*/--db-*/--diff)\n";
+                         "standalone modes (--reproj*/--db-*/--diff/"
+                         "--sarif-in/--sarif-out)\n";
             return 2;
         }
         if (opt.list || opt.listObjects || opt.listStrings || opt.jsonOut ||
@@ -1984,34 +1985,44 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
     // is NOT in this list: it returns inside runPipeline/runImagePipeline
     // where an honest "plugins not loaded" note is printed.)
     if (!opt.pluginPaths.empty() &&
-        (!opt.sarifInOps.empty() || !opt.reprojInfoPath.empty() ||
+        (!opt.sarifInOps.empty() || !opt.sarifOutOps.empty() ||
+         !opt.reprojInfoPath.empty() ||
          !opt.reprojExportDb.empty() || !opt.reprojSearchPath.empty() ||
          !opt.dbOps.empty() || !opt.diffPathA.empty() ||
          !opt.diffPathB.empty())) {
         std::cerr << "error: --plugin requires a decompile run (ELF input "
                      "or --image); it has no effect with --sarif-in/"
-                     "--reproj-info/--reproj-export/--reproj-search/"
-                     "--db-*/--diff standalone modes\n";
+                     "--sarif-out/--reproj-info/--reproj-export/"
+                     "--reproj-search/--db-*/--diff standalone modes\n";
         return 2;
     }
 
-    // --sarif-in SARIF DB [--sarif-in ...] is likewise standalone: it
-    // ingests a SARIF 2.1.0 report into the named .reproj database's
-    // comments — no ELF input and no disassembly context needed. Placed
-    // before the other standalone early-returns so a stray combination
-    // is a usage error instead of silently ignoring one flag.
-    if (!opt.sarifInOps.empty()) {
+    // --sarif-in SARIF DB / --sarif-out DB OUT are likewise standalone:
+    // they ingest a SARIF 2.1.0 report into / export a .reproj database's
+    // findings table — no ELF input and no disassembly context needed.
+    // They compose with each other (import then export in one call) but
+    // not with an ELF input or the other standalone modes. Placed before
+    // the other standalone early-returns so a stray combination is a
+    // usage error instead of silently ignoring one flag.
+    if (!opt.sarifInOps.empty() || !opt.sarifOutOps.empty()) {
         if (!opt.path.empty() || !opt.reprojInfoPath.empty() ||
             !opt.reprojExportDb.empty() || !opt.reprojSearchPath.empty() ||
             !opt.dbDecompilePath.empty() || !opt.reprojPath.empty() ||
             !opt.dbOps.empty() || !opt.diffPathA.empty() ||
             !opt.diffPathB.empty()) {
-            std::cerr << "error: --sarif-in cannot be combined with an ELF "
-                         "input or other standalone modes "
+            std::cerr << "error: --sarif-in/--sarif-out cannot be combined "
+                         "with an ELF input or other standalone modes "
                          "(--reproj*/--db-*/--diff/--sarif)\n";
             return 2;
         }
-        return runSarifImport(opt);
+        if (!opt.sarifInOps.empty()) {
+            const int rc = runSarifImport(opt);
+            if (rc != 0) return rc;
+        }
+        if (!opt.sarifOutOps.empty()) {
+            return runSarifExport(opt);
+        }
+        return 0;
     }
 
     // --reproj-info FILE is a standalone database query: it needs no ELF

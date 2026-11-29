@@ -444,6 +444,13 @@ struct CliOptions {
     // results are skipped with a count. No ELF input; each pair is
     // (report path, .reproj path). See runSarifImport in sarif.cpp.
     std::vector<std::pair<std::string, std::string>> sarifInOps;
+    // --sarif-out DB OUT (repeatable): standalone findings-table export —
+    // reads every row of the .reproj `findings` table and writes a SARIF
+    // 2.1.0 log (one result per row; ruleId/level/message/uri/props
+    // round-trip the --sarif-in shape). No ELF input; each pair is
+    // (.reproj path, output report path). Composes with --sarif-in in
+    // one invocation. See runSarifExport in sarif.cpp.
+    std::vector<std::pair<std::string, std::string>> sarifOutOps;
     // --unpack ENTRY: bounded-emulate the code at ENTRY (hex 0x../dec)
     // under the instruction engines and report the stop reason, step
     // count, and captured memory writes. --unpack-dump ADDR:SIZE
@@ -766,6 +773,9 @@ int runDbEdits(const CliOptions& opt);
 // --sarif-in SARIF DB pairs (standalone; no ELF). Returns process exit
 // code.
 int runSarifImport(const CliOptions& opt);
+// --sarif-out DB OUT pairs (standalone; no ELF). Returns process exit
+// code.
+int runSarifExport(const CliOptions& opt);
 
 // Phase 7 collab op-log bridge (reproj.cpp): appends already-applied
 // .reproj edits to the <db>.reops sidecar through a record-only

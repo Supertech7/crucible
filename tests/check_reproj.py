@@ -282,6 +282,132 @@ def main() -> int:
         check(bad5.returncode != 0 and b"different image" in bad5.stderr,
               "--db-decompile accepted a fingerprint-mismatched db")
 
+        # 7b. --sarif-in / --sarif-out: findings-table round-trip.
+        #     Import a fixture SARIF report into the .reproj, export the
+        #     findings table back out, and verify every addressed
+        #     finding survives with ruleId/level/message/address intact.
+        #     Runs after the --db-* sections because --sarif-in also
+        #     writes display comments, which would skew their baselines.
+        import json as _json
+        sarif_in = os.path.join(td, "in.sarif")
+        with open(sarif_in, "w") as fh:
+            _json.dump({
+                "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+                "version": "2.1.0",
+                "runs": [{
+                    "tool": {"driver": {"name": "fixture", "rules": []}},
+                    "results": [
+                        {  # addressed, inside .text, extra props + fp
+                            "ruleId": "custom-rule", "level": "error",
+                            "message": {"text": "first finding"},
+                            "locations": [{"physicalLocation": {
+                                "artifactLocation": {"uri": "sample.elf"},
+                                "address": {"address": "0x1040"}}}],
+                            "properties": {
+                                "address": "0x1040", "section": ".text",
+                                "fingerprints": {"fp": "abc123"}},
+                            "partialFingerprints": {"primary": "v1:xyz"},
+                        },
+                        {  # addressed but outside every function extent
+                            "ruleId": "note-rule", "level": "note",
+                            "message": {"text": "second finding"},
+                            "properties": {"address": "0xdead0000"},
+                        },
+                        {  # no address at all: import skips, counted
+                            "ruleId": "line-only", "level": "warning",
+                            "message": {"text": "line-only result"},
+                            "locations": [{"physicalLocation": {
+                                "artifactLocation": {"uri": "src.c"},
+                                "region": {"startLine": 7}}}],
+                        },
+                    ],
+                }],
+            }, fh)
+        imp = run(args.decomp, "--sarif-in", sarif_in, reproj)
+        check(imp.returncode == 0,
+              f"--sarif-in failed: {imp.stderr.decode()}")
+        check(b"2 finding(s)" in imp.stderr and
+              b"1 result(s) skipped" in imp.stderr,
+              "--sarif-in counts wrong: " + imp.stderr.decode())
+
+        sarif_out = os.path.join(td, "out.sarif")
+        exp = run(args.decomp, "--sarif-out", reproj, sarif_out)
+        check(exp.returncode == 0,
+              f"--sarif-out failed: {exp.stderr.decode()}")
+        check(b"2 findings" in exp.stderr,
+              "--sarif-out summary missing finding count")
+        with open(sarif_out) as fh:
+            doc = _json.load(fh)
+        check(doc.get("version") == "2.1.0" and doc.get("runs"),
+              "exported SARIF missing version/runs")
+        erun = doc["runs"][0]
+        check(erun["tool"]["driver"]["name"] == "riscv-decomp",
+              "exported SARIF driver name wrong")
+        results = erun.get("results", [])
+        check(len(results) == 2,
+              f"expected 2 exported results, got {len(results)}")
+        by_rule = {r.get("ruleId"): r for r in results}
+        check(set(by_rule) == {"custom-rule", "note-rule"},
+              f"exported ruleIds wrong: {sorted(by_rule)}")
+        r1 = by_rule["custom-rule"]
+        check(r1["level"] == "error" and
+              r1["message"]["text"] == "first finding",
+              "custom-rule level/message did not round-trip")
+        check(r1["properties"]["address"] == "0x1040" and
+              r1["properties"]["section"] == ".text",
+              "custom-rule properties did not round-trip")
+        check(r1.get("partialFingerprints", {}).get("primary") ==
+              "v1:xyz" and
+              r1.get("fingerprints", {}).get("fp") == "abc123",
+              "fingerprints did not return to top-level SARIF keys")
+        locs = r1.get("locations", [])
+        check(locs and locs[0]["physicalLocation"]
+              ["artifactLocation"]["uri"] == "sample.elf" and
+              locs[0]["physicalLocation"]["address"]["address"] ==
+              "0x1040",
+              "custom-rule location did not round-trip")
+        check(r1["properties"].get("function"),
+              "0x1040 should resolve to a containing function")
+        r2 = by_rule["note-rule"]
+        check(r2["level"] == "note" and
+              r2["properties"]["address"] == "0xdead0000" and
+              "function" not in r2["properties"],
+              "uncovered-address finding did not export honestly")
+
+        # Second round-trip: re-import the export, export again —
+        # ruleId/level/message/address must be stable.
+        imp2 = run(args.decomp, "--sarif-in", sarif_out, reproj)
+        check(imp2.returncode == 0,
+              f"re-import of export failed: {imp2.stderr.decode()}")
+        sarif_out2 = os.path.join(td, "out2.sarif")
+        exp2 = run(args.decomp, "--sarif-out", reproj, sarif_out2)
+        check(exp2.returncode == 0,
+              f"second --sarif-out failed: {exp2.stderr.decode()}")
+        with open(sarif_out2) as fh:
+            doc2 = _json.load(fh)
+        res2 = doc2["runs"][0].get("results", [])
+        check(len(res2) == 2,
+              f"second export result count changed: {len(res2)}")
+        for r in res2:
+            orig = by_rule.get(r.get("ruleId"))
+            check(orig is not None and
+                  r["level"] == orig["level"] and
+                  r["message"]["text"] == orig["message"]["text"] and
+                  r["properties"].get("address") ==
+                  orig["properties"].get("address"),
+                  f"round-trip drifted for {r.get('ruleId')}")
+
+        # Error paths: missing db, ELF positional rejected, bad combo.
+        bads5 = run(args.decomp, "--sarif-out",
+                    os.path.join(td, "nope.reproj"),
+                    os.path.join(td, "x.sarif"))
+        check(bads5.returncode != 0,
+              "--sarif-out on a missing db was accepted")
+        bads6 = run(args.decomp, args.elf, "--sarif-out", reproj,
+                    os.path.join(td, "x.sarif"))
+        check(bads6.returncode != 0,
+              "--sarif-out accepted an ELF positional input")
+
         # 8. --plugin FILE on the decompile path: PluginBridge binds the
         #    DLL to a ScriptContext so IR observer passes, hook
         #    subscriptions, and v2 mutations run like ScriptContext::

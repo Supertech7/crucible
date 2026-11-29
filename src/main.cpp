@@ -451,6 +451,18 @@ void usage() {
                  "                    source SARIF results are skipped and\n"
                  "                    counted. Re-import replaces all prior\n"
                  "                    sarif-tagged comments (one undo step).\n"
+                 "  --sarif-out DB OUT\n"
+                 "                    export a .reproj database's findings\n"
+                 "                    table as a SARIF 2.1.0 report to OUT\n"
+                 "                    (repeatable; no ELF input needed).\n"
+                 "                    One result per findings row — ruleId,\n"
+                 "                    level, message, artifact uri, and\n"
+                 "                    address round-trip the --sarif-in\n"
+                 "                    shape, so import -> export preserves\n"
+                 "                    every addressed finding. Unanchored\n"
+                 "                    rows export with a properties note\n"
+                 "                    instead of being dropped. Composes\n"
+                 "                    with --sarif-in in one invocation.\n"
                  "  --unpack ADDR      bounded-emulate code at ADDR under the\n"
                  "                    instruction engines; report stop reason,\n"
                  "                    steps, and captured memory writes\n"
@@ -508,6 +520,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     bool rttiReport = false;
     std::string sarifPath;
     std::vector<std::pair<std::string, std::string>> sarifInOps;
+    std::vector<std::pair<std::string, std::string>> sarifOutOps;
     std::string unpackEntry, unpackDump, unpackOut, unpackMaxSteps;
     std::string jobsArg;
     std::string depthArg;
@@ -786,6 +799,32 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
                 exitCode = 2; return false;
             }
             sarifInOps.emplace_back(report, db);
+        } else if (arg == "--sarif-out") {
+            if (i + 2 >= argc) {
+                std::cerr << "error: --sarif-out requires DB and OUT paths\n";
+                exitCode = 2; return false;
+            }
+            // Sequential ++i: two argv[++i] in one expression have
+            // unspecified evaluation order and can swap the operands.
+            const std::string db = argv[++i];
+            const std::string out = argv[++i];
+            if (db.empty() || out.empty()) {
+                std::cerr << "error: --sarif-out requires DB and OUT paths\n";
+                exitCode = 2; return false;
+            }
+            sarifOutOps.emplace_back(db, out);
+        } else if (arg.rfind("--sarif-out=", 0) == 0) {
+            const std::string db = arg.substr(12);
+            if (db.empty() || i + 1 >= argc) {
+                std::cerr << "error: --sarif-out requires DB and OUT paths\n";
+                exitCode = 2; return false;
+            }
+            const std::string out = argv[++i];
+            if (out.empty()) {
+                std::cerr << "error: --sarif-out requires DB and OUT paths\n";
+                exitCode = 2; return false;
+            }
+            sarifOutOps.emplace_back(db, out);
         } else if (arg == "--unpack") {
             if (i + 1 >= argc) {
                 std::cerr << "error: --unpack requires an address\n";
@@ -1333,6 +1372,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.rttiReport = rttiReport;
     opt.sarifPath = sarifPath;
     opt.sarifInOps = std::move(sarifInOps);
+    opt.sarifOutOps = std::move(sarifOutOps);
     opt.unpackEntry = unpackEntry;
     opt.unpackDump = unpackDump;
     opt.unpackOut = unpackOut;
@@ -1664,9 +1704,9 @@ int main(int argc, char** argv) {
                               opt, parseCode))
                 return parseCode;
             if (opt.mcpMode || opt.rpcMode || !opt.sarifPath.empty() ||
-                !opt.sarifInOps.empty()) {
+                !opt.sarifInOps.empty() || !opt.sarifOutOps.empty()) {
                 std::cerr << "error: --gdb cannot be combined with "
-                             "--mcp/--rpc/--sarif/--sarif-in\n";
+                             "--mcp/--rpc/--sarif/--sarif-in/--sarif-out\n";
                 return 2;
             }
             return runGdbCli(opt, gdbPort);

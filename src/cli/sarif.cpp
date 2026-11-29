@@ -590,5 +590,246 @@ int runSarifImport(const CliOptions& opt) {
     return 0;
 }
 
+// ============================ --sarif-out export ============================
+//
+// Writes the .reproj `findings` table back out as a SARIF 2.1.0 log —
+// the export half of the --sarif-in round-trip. One result per finding
+// row, in findings() order (addr, ord, id):
+//
+//   * ruleId    <- findings.rule_id ("unknown" when empty, matching the
+//                  import default)
+//   * level     <- findings.level mapped onto the SARIF enum
+//                  (none|note|warning|error); "info" -> "note", anything
+//                  else -> "warning" with the stored value preserved in
+//                  properties.dcLevel
+//   * message   <- findings.message (message.text, verbatim)
+//   * uri       <- findings.uri as physicalLocation.artifactLocation.uri
+//   * address   <- findings.addr as BOTH properties.address ("0x.."
+//                  string — the shape --sarif-in reads first) and
+//                  physicalLocation.address.address, so the result
+//                  re-imports to the identical row
+//   * props     <- findings.props_json merged into result.properties,
+//                  minus the "fingerprints"/"partialFingerprints" keys
+//                  which return to their SARIF top-level homes; plus
+//                  canonical address/function/functionAddress/findingId/
+//                  src provenance keys
+//
+// Address -> function mapping: findings.addr is looked up against the
+// functions table (same containment rule --sarif-in's comment anchor
+// uses) and the containing function's name/entry are added to
+// properties — informational only, the raw address stays authoritative.
+//
+// Unanchored rows (addr == 0, no uri) are NOT dropped: they export with
+// no locations[] and a properties.note saying why — a SARIF consumer
+// sees the finding, and a re-import counts it as "no address" exactly
+// like the original line-only result did.
+
+namespace {
+
+// SARIF result.level enum is none|note|warning|error. The findings
+// table stores the level verbatim (free-form per db.hpp); map onto the
+// enum and report the producer's original via `rawOut` when remapped.
+std::string sarifExportLevel(const std::string& stored,
+                             std::string& rawOut) {
+    rawOut.clear();
+    if (stored == "none" || stored == "note" ||
+        stored == "warning" || stored == "error") {
+        return stored;
+    }
+    rawOut = stored;
+    if (stored == "info") return "note";  // nearest SARIF level
+    return "warning";
+}
+
+// Function row whose extent contains `a`: end > addr -> [addr, end),
+// end == 0 -> exact entry match only (mirrors the --sarif-in anchorFor
+// lambda). Rows arrive ordered by entry address, so the last match is
+// the containing function.
+const FunctionRow* sarifContainingFunction(
+    const std::vector<FunctionRow>& fns, Addr a) {
+    const FunctionRow* best = nullptr;
+    for (const FunctionRow& fr : fns) {
+        if (fr.addr > a) break;
+        const bool inside =
+            fr.end > fr.addr ? (a >= fr.addr && a < fr.end)
+                             : (a == fr.addr);
+        if (inside) best = &fr;
+    }
+    return best;
+}
+
+Json makeDbFindingResult(const Finding& f, const FunctionRow* fn) {
+    Json result = Json::objectV();
+    result.set("ruleId", jstr(f.ruleId.empty() ? "unknown" : f.ruleId));
+    std::string rawLevel;
+    result.set("level", jstr(sarifExportLevel(f.level, rawLevel)));
+    Json message = Json::objectV();
+    message.set("text", jstr(f.message));
+    result.set("message", std::move(message));
+
+    // Producer property bag verbatim, minus the keys that belong at
+    // result top-level in SARIF.
+    Json props = Json::objectV();
+    if (!f.propsJson.empty()) {
+        Json parsed;
+        if (JsonParser::parse(f.propsJson, parsed) &&
+            parsed.type == Json::Type::Obj) {
+            for (const auto& [k, v] : parsed.obj) {
+                if (k == "fingerprints" || k == "partialFingerprints") {
+                    if (v.type == Json::Type::Obj && !v.obj.empty()) {
+                        result.set(k, v);
+                    }
+                    continue;
+                }
+                props.set(k, v);
+            }
+        }
+        // Malformed propsJson is ignored rather than fatal — the
+        // canonical fields below still carry the finding.
+    }
+    if (f.addr != 0) props.set("address", jstr(sarifHex(f.addr)));
+    if (fn) {
+        if (!fn->name.empty()) props.set("function", jstr(fn->name));
+        props.set("functionAddress", jstr(sarifHex(fn->addr)));
+    }
+    props.set("findingId", jnum(static_cast<double>(f.id)));
+    if (!f.src.empty()) props.set("src", jstr(f.src));
+    if (!rawLevel.empty()) props.set("dcLevel", jstr(rawLevel));
+    if (f.addr == 0 && f.uri.empty()) {
+        props.set("note", jstr("unanchored finding: no address or "
+                               "artifact uri"));
+    }
+
+    if (f.addr != 0 || !f.uri.empty()) {
+        Json location = Json::objectV();
+        Json phys = Json::objectV();
+        if (!f.uri.empty()) {
+            Json artifact = Json::objectV();
+            artifact.set("uri", jstr(f.uri));
+            phys.set("artifactLocation", std::move(artifact));
+        }
+        if (f.addr != 0) {
+            Json addrObj = Json::objectV();
+            addrObj.set("address", jstr(sarifHex(f.addr)));
+            phys.set("address", std::move(addrObj));
+        }
+        location.set("physicalLocation", std::move(phys));
+        Json locations = Json::arrayV();
+        locations.arr.push_back(std::move(location));
+        result.set("locations", std::move(locations));
+    }
+
+    result.set("properties", std::move(props));
+    return result;
+}
+
+int sarifExportOne(const std::string& dbPath, const std::string& outPath) {
+    std::error_code ec;
+    if (!std::filesystem::exists(dbPath, ec) || ec) {
+        std::cerr << "error: --sarif-out: no such file '" << dbPath << "'\n";
+        return 1;
+    }
+    auto opened = ReprojDb::open(dbPath);
+    if (!opened) {
+        std::cerr << "error: " << opened.error << "\n";
+        return 1;
+    }
+    ReprojDb db = std::move(opened.value);
+
+    auto findings = db.findings();
+    if (!findings) {
+        std::cerr << "error: " << findings.error << "\n";
+        return 1;
+    }
+    // Function extents enrich results with the containing function's
+    // name/entry. A functions() failure degrades to unannotated export
+    // rather than failing the whole report.
+    std::vector<FunctionRow> fnRows;
+    if (auto fns = db.functions()) {
+        fnRows = std::move(*fns);
+    } else {
+        std::cerr << "warning: --sarif-out: " << fns.error
+                  << " (function names omitted)\n";
+    }
+
+    // Distinct ruleIds in first-seen order for tool.driver.rules[].
+    std::vector<std::string> ruleIds;
+    Json results = Json::arrayV();
+    size_t unanchored = 0;
+    for (const Finding& f : *findings) {
+        if (f.addr == 0 && f.uri.empty()) ++unanchored;
+        const FunctionRow* fn =
+            f.addr != 0 ? sarifContainingFunction(fnRows, f.addr) : nullptr;
+        const std::string rid =
+            f.ruleId.empty() ? "unknown" : f.ruleId;
+        bool seen = false;
+        for (const std::string& r : ruleIds) {
+            if (r == rid) { seen = true; break; }
+        }
+        if (!seen) ruleIds.push_back(rid);
+        results.arr.push_back(makeDbFindingResult(f, fn));
+    }
+
+    Json rules = Json::arrayV();
+    for (const std::string& rid : ruleIds) {
+        Json rule = Json::objectV();
+        rule.set("id", jstr(rid));
+        rule.set("name", jstr(rid));
+        rules.arr.push_back(std::move(rule));
+    }
+    Json driver = Json::objectV();
+    driver.set("name", jstr("riscv-decomp"));
+    driver.set("rules", std::move(rules));
+    Json tool = Json::objectV();
+    tool.set("driver", std::move(driver));
+
+    Json props = Json::objectV();
+    props.set("source", jstr("reproj-findings"));
+    props.set("database", jstr(dbPath));
+    props.set("findingsExported", jnum(findings->size()));
+    if (unanchored != 0) {
+        props.set("unanchoredFindings", jnum(unanchored));
+    }
+
+    Json run = Json::objectV();
+    run.set("tool", std::move(tool));
+    run.set("properties", std::move(props));
+    run.set("results", std::move(results));
+
+    Json runs = Json::arrayV();
+    runs.arr.push_back(std::move(run));
+
+    Json root = Json::objectV();
+    root.set("$schema",
+             jstr("https://json.schemastore.org/sarif-2.1.0.json"));
+    root.set("version", jstr("2.1.0"));
+    root.set("runs", std::move(runs));
+
+    std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        std::cerr << "error: cannot write SARIF report '" << outPath << "'\n";
+        return 1;
+    }
+    out << jsonDump(root) << "\n";
+    if (!out) {
+        std::cerr << "error: failed to write SARIF report '" << outPath
+                  << "'\n";
+        return 1;
+    }
+    std::cerr << "sarif-out: " << findings->size() << " findings -> "
+              << outPath << " (from " << dbPath << ")\n";
+    return 0;
+}
+
+}  // namespace
+
+int runSarifExport(const CliOptions& opt) {
+    for (const auto& [dbPath, outPath] : opt.sarifOutOps) {
+        const int rc = sarifExportOne(dbPath, outPath);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
 }  // namespace clidetail
 }  // namespace dc
