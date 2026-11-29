@@ -1,0 +1,549 @@
+// RTTI type-name recovery — see include/dc/rtti.hpp for the coverage
+// contract. String scanning is format-agnostic; correlation consumes the
+// BinaryImage segment/symbol model.
+
+#include "dc/rtti.hpp"
+
+#include "dc/arch.hpp"
+#include "dc/demangle.hpp"
+
+#include <unordered_map>
+#include <unordered_set>
+
+namespace dc {
+namespace {
+
+// Generous bound: real RTTI names are far shorter; the cap only stops a
+// pathological token from reaching the demangler.
+constexpr size_t kMaxNameLen = 512;
+// _Z1fI + enc + Ev wraps the bare type encoding as a template argument so
+// the Itanium parser must consume it as exactly ONE <type> (a bare
+// "_Z1f"+enc probe would accept encodings that are really two types).
+constexpr size_t kItaniumProbeOverhead = 8;  // "_Z1fI" + "Ev"
+
+bool itaniumChar(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '$';
+}
+
+bool tokenChar(unsigned char c) {
+    return itaniumChar(c) || c == '.' || c == '?' || c == '@';
+}
+
+// Demangle a bare Itanium TYPE encoding (the bytes stored in a typeinfo
+// name object, e.g. "N1a1b1BE", "1A", "Pi") by wrapping it as a template
+// argument: "_Z1fI<enc>Ev" -> "f<<type>>()". Returns the inner type
+// spelling, or empty on any parse failure / non-type result.
+std::string demangleItaniumType(std::string_view enc) {
+    if (enc.empty() || enc.size() + kItaniumProbeOverhead > 4000)
+        return {};
+    std::string probe = "_Z1fI";
+    probe.append(enc);
+    probe += "Ev";
+    std::string d = demangle(probe);
+    if (d == probe) return {};
+    // Expected shape: "f<T>()".
+    if (d.size() < 6 || d.compare(0, 2, "f<") != 0 ||
+        d.compare(d.size() - 3, 3, ">()") != 0)
+        return {};
+    std::string inner = d.substr(2, d.size() - 5);
+    // Expression template-args ("Li42E") demangle to bare literals; a type
+    // spelling always contains at least one letter/underscore.
+    if (inner.find_first_of("abcdefghijklmnopqrstuvwxyz"
+                            "ABCDEFGHIJKLMNOPQRSTUVWXYZ_") ==
+        std::string::npos)
+        return {};
+    // The template-arg production accepts a LIST of args, so an encoding
+    // that is really two concatenated types ("xx" -> "long long,
+    // long long") demangles "successfully". A genuine single type never
+    // has a comma at angle/paren/bracket depth 0 — reject those.
+    int angle = 0, paren = 0, bracket = 0;
+    for (char c : inner) {
+        switch (c) {
+        case '<': ++angle; break;
+        case '>': --angle; break;
+        case '(': ++paren; break;
+        case ')': --paren; break;
+        case '[': ++bracket; break;
+        case ']': --bracket; break;
+        case ',':
+            if (angle == 0 && paren == 0 && bracket == 0) return {};
+            break;
+        default: break;
+        }
+    }
+    return inner;
+}
+
+// Validate + undecorate one NUL-terminated token. Returns true and fills
+// `name` on success.
+bool classifyToken(std::string_view tok, Addr addr,
+                   const RttiScanOptions& opts, RttiName& name) {
+    if (tok.size() < 2 || tok.size() > kMaxNameLen) return false;
+    for (unsigned char c : tok)
+        if (!tokenChar(c)) return false;
+
+    if (opts.scanMsvc && tok.size() >= 4 && tok[0] == '.' && tok[1] == '?' &&
+        tok[2] == 'A') {
+        // MSVC TypeDescriptor: ".?AV/.?AU/.?AT" + qualified name + "@@".
+        std::string d = demangle(tok);
+        if (d == tok) return false;
+        name.addr = addr;
+        name.encoded = std::string(tok);
+        name.demangled = std::move(d);
+        name.encoding = RttiEncoding::Msvc;
+        name.origin = RttiOrigin::StringScan;
+        return true;
+    }
+
+    if (opts.scanItanium) {
+        // Itanium typeinfo-name strings are the bare type encoding — no
+        // _ZTS prefix, no leading marker. Single-letter builtin encodings
+        // are rejected by the length floor above in spirit but a 2-char
+        // builtin pair could still parse; the template-arg probe keeps
+        // acceptance to genuine single-type encodings.
+        std::string t = demangleItaniumType(tok);
+        if (t.empty()) return false;
+        name.addr = addr;
+        name.encoded = std::string(tok);
+        name.demangled = std::move(t);
+        name.encoding = RttiEncoding::Itanium;
+        name.origin = RttiOrigin::StringScan;
+        return true;
+    }
+    return false;
+}
+
+uint64_t readLE(const uint8_t* p, unsigned n) {
+    uint64_t v = 0;
+    for (unsigned i = 0; i < n; ++i) v |= uint64_t(p[i]) << (8 * i);
+    return v;
+}
+
+// One materialized segment reduced to what the scanner needs.
+struct SegView {
+    Addr base = 0;
+    std::span<const uint8_t> bytes;
+};
+
+struct ScanCtx {
+    const BinaryImage* img = nullptr;
+    std::vector<SegView> segs;
+    unsigned ptrBytes = 8;
+};
+
+bool wordEquals(const SegView& s, size_t off, uint64_t want,
+                unsigned ptrBytes) {
+    if (off + ptrBytes > s.bytes.size()) return false;
+    return readLE(s.bytes.data() + off, ptrBytes) == want;
+}
+
+// First ptrBytes-aligned offset inside the segment (absolute address
+// alignment — tables are naturally aligned).
+size_t firstAligned(const SegView& s, unsigned align) {
+    size_t rem = static_cast<size_t>(s.base % align);
+    return rem == 0 ? 0 : align - rem;
+}
+
+// Like forEachWordEq but the target is a member of a set.
+template <typename F>
+void forEachWordIn(const ScanCtx& ctx,
+                   const std::unordered_map<uint64_t, size_t>& targets,
+                   F&& cb) {
+    for (const SegView& s : ctx.segs) {
+        size_t off = firstAligned(s, ctx.ptrBytes);
+        for (; off + ctx.ptrBytes <= s.bytes.size(); off += ctx.ptrBytes) {
+            uint64_t w = readLE(s.bytes.data() + off, ctx.ptrBytes);
+            auto it = targets.find(w);
+            if (it != targets.end()) cb(s.base + off, it->second);
+        }
+    }
+}
+
+// Read a pointer-sized little-endian word at an absolute address.
+bool readPtrAt(const ScanCtx& ctx, Addr addr, uint64_t& out) {
+    if (ctx.img == nullptr) return false;
+    auto v = ctx.img->view(addr, ctx.ptrBytes);
+    if (!v.has_value() || v->size() < ctx.ptrBytes) return false;
+    out = readLE(v->data(), ctx.ptrBytes);
+    return true;
+}
+
+bool isExecAddr(const ScanCtx& ctx, Addr addr) {
+    if (ctx.img == nullptr) return false;
+    return ctx.img->isExecutable(addr, ctx.ptrBytes);
+}
+
+// Itanium pointer-graph correlation: locate typeinfo objects (words that
+// point at a name string, sanity-checked by a mapped vtable pointer at
+// object-0) then vtables (words that point at a typeinfo object, checked
+// by offset-to-top magnitude + an executable first entry).
+void correlateItanium(ScanCtx& ctx, RttiInventory& inv,
+                      const RttiScanOptions& opts) {
+    // name address -> index (all names, both origins); doubles as the
+    // pointer-scan target set so pass 1 is a single sweep of the image.
+    std::unordered_map<uint64_t, size_t> nameByAddr;
+    for (size_t i = 0; i < inv.names.size(); ++i)
+        nameByAddr.emplace(inv.names[i].addr, i);
+
+    // Pass 1: typeinfo objects. The name-pointer slot of a
+    // __class_type_info object sits ptrSize after its own vtable pointer,
+    // so object base = hitAddr - ptrSize. Require the word at the object
+    // base to be a mapped pointer (the type_info vtable).
+    // Seed dedupe sets with symbol-derived records so the pointer scan
+    // doesn't double-report structures already anchored by _ZTI/_ZTV.
+    std::unordered_set<uint64_t> tiSeen;
+    for (const RttiTypeInfoRef& t : inv.typeInfos) tiSeen.insert(t.objectAddr);
+    forEachWordIn(ctx, nameByAddr, [&](Addr hit, size_t ni) {
+        if (inv.typeInfos.size() >= opts.maxRefs) return;
+        if (hit < ctx.ptrBytes) return;
+        Addr obj = hit - ctx.ptrBytes;
+        if (!tiSeen.insert(obj).second) return;
+        uint64_t vt = 0;
+        if (!readPtrAt(ctx, obj, vt)) return;
+        if (vt == 0 || !ctx.img->view(vt, 1).has_value()) return;
+        RttiTypeInfoRef ref;
+        ref.objectAddr = obj;
+        ref.nameSlotAddr = hit;
+        ref.nameIndex = ni;
+        ref.origin = RttiOrigin::PointerScan;
+        inv.typeInfos.push_back(ref);
+    });
+
+    // object address -> typeInfos index
+    std::unordered_map<uint64_t, size_t> tiByAddr;
+    for (size_t i = 0; i < inv.typeInfos.size(); ++i)
+        tiByAddr.emplace(inv.typeInfos[i].objectAddr, i);
+
+    // Pass 2: vtables. A word equal to a typeinfo object address at slot
+    // V is vtable[-1]; the address point is V + ptrSize. Checks:
+    //   * offset-to-top word at V - ptrSize is 0 or a small signed value
+    //   * the word at the address point is an executable address
+    std::unordered_set<uint64_t> vtSeen;
+    for (const RttiVtableRef& v : inv.vtables) vtSeen.insert(v.addressPoint);
+    forEachWordIn(ctx, tiByAddr, [&](Addr slot, size_t tiIdx) {
+        if (inv.vtables.size() >= opts.maxRefs) return;
+        if (slot < 2 * ctx.ptrBytes) return;
+        Addr ap = slot + ctx.ptrBytes;
+        if (!vtSeen.insert(ap).second) return;
+        // offset-to-top (signed, ptrBytes wide)
+        uint64_t raw = 0;
+        {
+            auto v = ctx.img->view(slot - ctx.ptrBytes, ctx.ptrBytes);
+            if (!v.has_value()) return;
+            raw = readLE(v->data(), ctx.ptrBytes);
+        }
+        int64_t ott = static_cast<int64_t>(raw);
+        if (ott != 0 && (ott > 65536 || ott < -65536)) return;
+        uint64_t first = 0;
+        if (!readPtrAt(ctx, ap, first)) return;
+        if (first == 0 || !isExecAddr(ctx, first)) return;
+        const RttiTypeInfoRef& ti = inv.typeInfos[tiIdx];
+        RttiVtableRef vr;
+        vr.addressPoint = ap;
+        vr.typeInfoSlotAddr = slot;
+        vr.typeInfoAddr = ti.objectAddr;
+        vr.typeInfoIndex = ti.nameIndex;
+        vr.origin = RttiOrigin::PointerScan;
+        vr.heuristic = true;
+        inv.vtables.push_back(vr);
+    });
+}
+
+// MSVC x64 RTTI correlation: TypeDescriptor name strings sit 16 bytes
+// into the descriptor object ([vftable ptr][spare][name...]). The
+// descriptor is referenced by 32-bit RVA from the
+// RTTICompleteObjectLocator (signature==1, offset/cdOffset small), and
+// the vftable references the COL by 32-bit RVA in the slot before the
+// address point. Best-effort; x86/x64 layout differences limit this to
+// addrBits==64.
+void correlateMsvc(ScanCtx& ctx, RttiInventory& inv,
+                   const RttiScanOptions& opts) {
+    if (ctx.ptrBytes != 8 || ctx.img == nullptr) return;
+    Addr base = ctx.img->imageBase();
+
+    // TypeDescriptor object address per MSVC name.
+    struct DescRef { Addr desc; size_t nameIdx; };
+    std::vector<DescRef> descs;
+    for (size_t i = 0; i < inv.names.size(); ++i) {
+        if (inv.names[i].encoding != RttiEncoding::Msvc) continue;
+        if (inv.names[i].addr < 2 * ctx.ptrBytes) continue;
+        DescRef d{inv.names[i].addr - 2 * ctx.ptrBytes, i};
+        descs.push_back(d);
+        RttiTypeInfoRef ref;
+        ref.objectAddr = d.desc;
+        ref.nameSlotAddr = inv.names[i].addr;  // name is embedded, not
+                                               // pointer-referenced
+        ref.nameIndex = i;
+        ref.origin = RttiOrigin::Derived;
+        inv.typeInfos.push_back(ref);
+    }
+    if (descs.empty()) return;
+
+    // nameIndex -> typeInfos index for the Derived (TypeDescriptor) refs.
+    std::unordered_map<size_t, size_t> tiByNameIdx;
+    for (size_t i = 0; i < inv.typeInfos.size(); ++i)
+        if (inv.typeInfos[i].origin == RttiOrigin::Derived)
+            tiByNameIdx.emplace(inv.typeInfos[i].nameIndex, i);
+
+    // For each descriptor, find Complete Object Locators: a dword equal
+    // to (desc - imageBase) at COL+12, with signature==1 and small
+    // offset/cdOffset dwords before it. Single dword sweep over the
+    // image keyed by descriptor RVA.
+    std::unordered_map<uint32_t, std::vector<size_t>> descByRva;
+    for (size_t i = 0; i < descs.size(); ++i) {
+        const DescRef& d = descs[i];
+        if (d.desc < base) continue;
+        uint64_t rva = d.desc - base;
+        if (rva > 0xFFFFFFFFull) continue;
+        descByRva[static_cast<uint32_t>(rva)].push_back(i);
+    }
+    if (descByRva.empty()) return;
+
+    struct ColRef { Addr col; size_t descNameIdx; };
+    std::vector<ColRef> cols;
+    for (const SegView& s : ctx.segs) {
+        size_t start = firstAligned(s, 4);
+        for (size_t off = start; off + 4 <= s.bytes.size(); off += 4) {
+            uint32_t w = static_cast<uint32_t>(readLE(s.bytes.data() + off, 4));
+            auto it = descByRva.find(w);
+            if (it == descByRva.end()) continue;
+            Addr hit = s.base + off;
+            if (hit < 12) continue;
+            // COL candidate base = hit - 12; verify signature/fields
+            auto cv = ctx.img->view(hit - 12, 20);
+            if (!cv.has_value() || cv->size() < 20) continue;
+            const uint8_t* c = cv->data();
+            uint32_t sig = static_cast<uint32_t>(readLE(c, 4));
+            uint32_t offv = static_cast<uint32_t>(readLE(c + 4, 4));
+            uint32_t cdv = static_cast<uint32_t>(readLE(c + 8, 4));
+            if (sig != 1) continue;
+            if (offv > 0x10000 || cdv > 0x10000) continue;
+            uint32_t chd = static_cast<uint32_t>(readLE(c + 16, 4));
+            if (chd == 0) continue;
+            for (size_t di : it->second)
+                cols.push_back({hit - 12, descs[di].nameIdx});
+        }
+    }
+    if (cols.empty()) return;
+
+    // Vftable: dword equal to (col - imageBase) in the slot preceding the
+    // address point. On x64 the RVA dword sits either immediately before
+    // the first function pointer (hit % 8 == 4 -> ap = hit + 4) or in the
+    // low half of the preceding 8-byte slot (hit % 8 == 0 -> ap = hit + 8,
+    // high dword padding). Accept whichever yields an executable pointer.
+    // Single dword sweep keyed by COL RVA.
+    std::unordered_map<uint32_t, std::vector<size_t>> colByRva;
+    for (size_t i = 0; i < cols.size(); ++i) {
+        if (cols[i].col < base) continue;
+        uint64_t rva = cols[i].col - base;
+        if (rva > 0xFFFFFFFFull) continue;
+        colByRva[static_cast<uint32_t>(rva)].push_back(i);
+    }
+    std::unordered_set<uint64_t> vtSeen;
+    for (const SegView& s : ctx.segs) {
+        size_t start = firstAligned(s, 4);
+        for (size_t off = start; off + 4 <= s.bytes.size(); off += 4) {
+            uint32_t w = static_cast<uint32_t>(readLE(s.bytes.data() + off, 4));
+            auto it = colByRva.find(w);
+            if (it == colByRva.end()) continue;
+            Addr hit = s.base + off;
+            Addr ap = 0;
+            if (hit % 8 == 4) {
+                ap = hit + 4;   // RVA dword immediately precedes vftable
+            } else if (hit % 8 == 0) {
+                ap = hit + 8;   // RVA in low dword of preceding slot
+            } else {
+                continue;
+            }
+            if (!vtSeen.insert(ap).second) continue;
+            uint64_t first = 0;
+            if (!readPtrAt(ctx, ap, first)) continue;
+            if (first == 0 || !isExecAddr(ctx, first)) continue;
+            for (size_t ci : it->second) {
+                // descriptor typeInfo index for this COL's name
+                size_t tiIdx = ~size_t{0};
+                auto tiIt = tiByNameIdx.find(cols[ci].descNameIdx);
+                if (tiIt != tiByNameIdx.end()) tiIdx = tiIt->second;
+                RttiVtableRef vr;
+                vr.addressPoint = ap;
+                vr.typeInfoSlotAddr = hit;
+                vr.typeInfoAddr = tiIdx != ~size_t{0}
+                                      ? inv.typeInfos[tiIdx].objectAddr : 0;
+                vr.typeInfoIndex = tiIdx != ~size_t{0}
+                                       ? inv.typeInfos[tiIdx].nameIndex
+                                       : ~size_t{0};
+                vr.origin = RttiOrigin::PointerScan;
+                vr.heuristic = true;
+                inv.vtables.push_back(vr);
+            }
+            if (inv.vtables.size() >= opts.maxRefs) return;
+        }
+    }
+}
+
+} // namespace
+
+std::vector<RttiName> scanRttiNames(std::span<const uint8_t> bytes,
+                                    Addr base,
+                                    const RttiScanOptions& opts) {
+    std::vector<RttiName> out;
+    size_t i = 0;
+    while (i < bytes.size() && out.size() < opts.maxNames) {
+        // token = maximal run up to next NUL; must be NUL-terminated.
+        size_t j = i;
+        while (j < bytes.size() && bytes[j] != 0) ++j;
+        if (j < bytes.size() && j > i) {
+            std::string_view tok(reinterpret_cast<const char*>(bytes.data() + i),
+                                 j - i);
+            RttiName nm;
+            if (classifyToken(tok, base + i, opts, nm))
+                out.push_back(std::move(nm));
+        }
+        i = j + 1;
+    }
+    return out;
+}
+
+const RttiName* RttiInventory::findNameByAddr(Addr addr) const {
+    for (const RttiName& n : names)
+        if (n.addr == addr) return &n;
+    return nullptr;
+}
+
+const RttiName* RttiInventory::findNameByText(std::string_view text) const {
+    for (const RttiName& n : names)
+        if (n.demangled == text) return &n;
+    return nullptr;
+}
+
+RttiInventory scanRtti(const BinaryImage& img,
+                       const RttiScanOptions& opts) {
+    RttiInventory inv;
+
+    const ArchInfo* arch = archById(img.arch());
+    unsigned ptrBits = arch ? arch->addrBits : 64;
+    if (ptrBits != 32 && ptrBits != 64) ptrBits = 64;
+    ScanCtx ctx;
+    ctx.img = &img;
+    ctx.ptrBytes = ptrBits / 8;
+
+    // Materialize segment views once; names are scanned per segment so
+    // addresses are absolute.
+    for (const ImageSegment& seg : img.segments) {
+        if (seg.memsz == 0) continue;
+        auto v = img.view(seg.vaddr, seg.memsz);
+        if (!v.has_value()) continue;
+        SegView sv;
+        sv.base = seg.vaddr;
+        sv.bytes = *v;
+        ctx.segs.push_back(sv);
+        if (opts.scanItanium || opts.scanMsvc) {
+            for (RttiName& n :
+                 scanRttiNames(sv.bytes, sv.base, opts)) {
+                if (inv.names.size() >= opts.maxNames) break;
+                inv.names.push_back(std::move(n));
+            }
+        }
+    }
+
+    // Symbol-derived names + typeinfo/vtable records. Only _ZTS symbols
+    // mint name entries (the symbol's value IS the typeinfo-name string);
+    // _ZTI/_ZTV reference the same encoding and resolve their nameIndex
+    // through the encoded-text map. Two passes so _ZTS ordering vs _ZTI
+    // doesn't matter.
+    struct PendingSym { Addr addr; size_t nameIdx; };
+    std::vector<PendingSym> zti, ztv;
+    {
+        std::unordered_map<Addr, size_t> nameByAddr;
+        std::unordered_map<std::string, size_t> nameByEnc;
+        for (size_t i = 0; i < inv.names.size(); ++i) {
+            nameByAddr.emplace(inv.names[i].addr, i);
+            nameByEnc.emplace(inv.names[i].encoded, i);
+        }
+        // Pass A: _ZTS — ensure a name record exists at sym.value.
+        for (const ImageSymbol& sym : img.symbols) {
+            if (sym.name.rfind("_ZTS", 0) != 0) continue;
+            std::string_view body = sym.name.substr(4);
+            if (body.empty() || body.size() + 8 > 4000) continue;
+            if (nameByAddr.count(sym.value)) continue;
+            std::string t = demangleItaniumType(body);
+            if (t.empty()) continue;
+            if (inv.names.size() >= opts.maxNames) break;
+            RttiName nm;
+            nm.addr = sym.value;
+            nm.encoded = std::string(body);
+            nm.demangled = std::move(t);
+            nm.encoding = RttiEncoding::Itanium;
+            nm.origin = RttiOrigin::Symbol;
+            size_t ni = inv.names.size();
+            inv.names.push_back(std::move(nm));
+            nameByAddr.emplace(sym.value, ni);
+            nameByEnc.emplace(inv.names.back().encoded, ni);
+        }
+        // Pass B: _ZTI / _ZTV — resolve the name by encoded text.
+        for (const ImageSymbol& sym : img.symbols) {
+            std::string_view sn = sym.name;
+            bool isTi = sn.rfind("_ZTI", 0) == 0;
+            bool isTv = !isTi && sn.rfind("_ZTV", 0) == 0;
+            if (!isTi && !isTv) continue;
+            std::string_view body = sn.substr(4);
+            if (body.empty() || body.size() + 8 > 4000) continue;
+            size_t ni = ~size_t{0};
+            auto eit = nameByEnc.find(std::string(body));
+            if (eit != nameByEnc.end()) ni = eit->second;
+            if (isTi)
+                zti.push_back({sym.value, ni});
+            else
+                ztv.push_back({sym.value, ni});
+        }
+        // typeinfo objects from _ZTI symbols
+        for (const PendingSym& p : zti) {
+            RttiTypeInfoRef ref;
+            ref.objectAddr = p.addr;
+            ref.nameSlotAddr = p.addr + ctx.ptrBytes;
+            ref.nameIndex = p.nameIdx;
+            ref.origin = RttiOrigin::Symbol;
+            inv.typeInfos.push_back(ref);
+        }
+        // typeinfo addr -> typeInfos index for _ZTV resolution
+        std::unordered_map<uint64_t, size_t> tiByAddr;
+        for (size_t i = 0; i < inv.typeInfos.size(); ++i)
+            tiByAddr.emplace(inv.typeInfos[i].objectAddr, i);
+        // vtables from _ZTV symbols: symbol points at the vtable object
+        // start (offset-to-top slot); address point is +2*ptrSize.
+        for (const PendingSym& p : ztv) {
+            Addr ap = p.addr + 2 * ctx.ptrBytes;
+            Addr slot = p.addr + ctx.ptrBytes;
+            uint64_t tiAddr = 0;
+            RttiVtableRef vr;
+            vr.addressPoint = ap;
+            vr.typeInfoSlotAddr = slot;
+            vr.origin = RttiOrigin::Symbol;
+            vr.heuristic = false;
+            vr.typeInfoIndex = p.nameIdx;
+            if (readPtrAt(ctx, slot, tiAddr)) {
+                vr.typeInfoAddr = tiAddr;
+                auto it = tiByAddr.find(tiAddr);
+                if (it != tiByAddr.end()) {
+                    vr.typeInfoIndex = inv.typeInfos[it->second].nameIndex;
+                }
+            }
+            inv.vtables.push_back(vr);
+        }
+    }
+
+    if (opts.correlate) {
+        bool anyItanium = false, anyMsvc = false;
+        for (const RttiName& n : inv.names) {
+            if (n.encoding == RttiEncoding::Itanium) anyItanium = true;
+            else anyMsvc = true;
+        }
+        if (anyItanium) correlateItanium(ctx, inv, opts);
+        if (anyMsvc) correlateMsvc(ctx, inv, opts);
+    }
+
+    return inv;
+}
+
+} // namespace dc

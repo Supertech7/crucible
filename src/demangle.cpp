@@ -1342,6 +1342,55 @@ bool demangleMsvcData(std::string_view name, std::string& out) {
     return true;
 }
 
+// MSVC RTTI TypeDescriptor name: ".?AVFoo@@" / ".?AUBar@@" /
+// ".?ATBaz@@" (V=class, U=struct, T=union). These strings are embedded in
+// .rdata by the linker and survive stripping — they are NOT symbol names,
+// so they carry no function signature. Best-effort: qualified names are
+// decoded scope-wise ("Foo@ns@@" -> "ns::Foo"); names containing '$'/'?'
+// (template instantiations) keep their decorated body verbatim after the
+// kind keyword rather than risking a wrong parse.
+bool demangleMsvcRtti(std::string_view name, std::string& out) {
+    if (name.size() < 8 || name[0] != '.' || name[1] != '?' ||
+        name[2] != 'A')
+        return false;
+    const char* kw = nullptr;
+    switch (name[3]) {
+    case 'V': kw = "class "; break;
+    case 'U': kw = "struct "; break;
+    case 'T': kw = "union "; break;
+    default: return false;
+    }
+    if (name.substr(name.size() - 2) != "@@") return false;
+    std::string body(name.substr(4, name.size() - 6));
+    if (body.empty()) return false;
+    if (body.find_first_of("$?") != std::string::npos) {
+        // Template/qualified decoration we don't fully parse — keep the
+        // decorated spelling rather than guess.
+        out = kw + body;
+        return true;
+    }
+    // Qualified name: innermost identifier first, then scopes —
+    // "Foo@ns" -> "ns::Foo".
+    std::vector<std::string> parts;
+    size_t start = 0;
+    for (;;) {
+        size_t at = body.find('@', start);
+        if (at == std::string::npos) {
+            parts.push_back(body.substr(start));
+            break;
+        }
+        parts.push_back(body.substr(start, at - start));
+        start = at + 1;
+    }
+    out = kw;
+    for (size_t i = parts.size(); i-- > 0;) {
+        if (parts[i].empty()) continue;
+        if (out.size() > std::string(kw).size()) out += "::";
+        out += parts[i];
+    }
+    return out.size() > std::string(kw).size();
+}
+
 // ---------------------------------------------------------------------------
 // Swift mangling — best-effort subset of the stable scheme
 // ($s/_$s = Swift 5+, $S/_$S = Swift 4.2). Grammar reference:
@@ -2997,6 +3046,7 @@ Mangler detectImpl(std::string_view name) {
     if (n.rfind("__imp__", 0) == 0) n.remove_prefix(7);
     else if (n.rfind("__imp_", 0) == 0) n.remove_prefix(6);
     if (n.empty()) return Mangler::None;
+    if (n.rfind(".?A", 0) == 0) return Mangler::MSVC; // RTTI TypeDescriptor name
     if (n[0] == '?') return Mangler::MSVC;
     if (n.rfind("_Z", 0) == 0) {
         if (looksLikeRustLegacy(n)) return Mangler::RustLegacy;
@@ -3025,6 +3075,7 @@ std::string demangleImpl(std::string_view mangled) {
         // try function first, then data form (?name@@3...)
         if (demangleMsvc(mangled, out)) return out;
         if (demangleMsvcData(mangled, out)) return out;
+        if (demangleMsvcRtti(mangled, out)) return out;
         return std::string(mangled);
     }
     case Mangler::RustLegacy: {

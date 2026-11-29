@@ -61,6 +61,7 @@ add_library(dc
     src/cheader.cpp
     src/gopcln.cpp
     src/rust.cpp
+    src/rtti.cpp
     src/retypes.cpp
     src/sig.cpp
     src/entropy.cpp

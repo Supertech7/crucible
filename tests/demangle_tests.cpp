@@ -4,8 +4,11 @@
 // does not disturb the shared dc_tests harness.
 
 #include "dc/demangle.hpp"
+#include "dc/image.hpp"
+#include "dc/rtti.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -247,6 +250,20 @@ void testPassthrough() {
     checkPassthrough("_Z1fIi");
 }
 
+void testMsvcRttiNames() {
+    // MSVC RTTI TypeDescriptor strings embedded in .rdata.
+    checkDemangle(".?AVFoo@@", "class Foo");
+    checkDemangle(".?AUBar@@", "struct Bar");
+    checkDemangle(".?ATBaz@@", "union Baz");
+    checkDemangle(".?AVFoo@ns@@", "class ns::Foo");
+    checkDemangle(".?AV?$vector@H@std@@", "class ?$vector@H@std");
+    checkMangler(".?AVFoo@@", dc::Mangler::MSVC);
+    // Non-RTTI lookalikes still pass through.
+    checkPassthrough(".?AVFoo");       // missing @@
+    checkPassthrough(".?AW4Enum@@");   // enum descriptor: not covered
+    checkPassthrough(".?XVFoo@@");
+}
+
 void testDetect() {
     checkMangler("_Z3fooi", dc::Mangler::Itanium);
     checkMangler("?func@@YAHH@Z", dc::Mangler::MSVC);
@@ -259,6 +276,284 @@ void testDetect() {
     checkMangler("sub_1234", dc::Mangler::None);
 }
 
+// ---------------------------------------------------------------------------
+// RTTI type-name recovery (src/rtti.cpp)
+// ---------------------------------------------------------------------------
+
+void checkName(const dc::RttiName& n, const char* wantDemangled,
+               const char* wantEncoded) {
+    if (n.demangled != wantDemangled || n.encoded != wantEncoded) {
+        std::fprintf(stderr,
+                     "rtti name mismatch: encoded='%s' demangled='%s'\n"
+                     "  expected encoded='%s' demangled='%s'\n",
+                     n.encoded.c_str(), n.demangled.c_str(), wantEncoded,
+                     wantDemangled);
+        ++failures;
+    }
+}
+
+void testRttiStringScan() {
+    // Synthetic rodata: NUL-terminated Itanium typeinfo-name strings and
+    // MSVC TypeDescriptor names mixed with noise.
+    const char* pieces[] = {
+        "xx",                       // padding
+        "N1a1b1BE",                 // a::b::B
+        "1A",                       // A
+        "Pi",                       // int*
+        "St6vectorIiSaIiEE",        // std::vector<int, std::allocator<int>>
+        ".?AVFoo@@",                // class Foo
+        ".?AUBar@ns@@",             // struct ns::Bar
+        "hello",                    // not a mangled type -> rejected
+        "N1a",                      // truncated -> rejected
+        "i",                        // single char -> below length floor
+        "\x80" "a",                 // non-charset byte -> rejected
+    };
+    std::vector<uint8_t> buf;
+    for (const char* p : pieces) {
+        buf.insert(buf.end(), p, p + std::strlen(p));
+        buf.push_back(0);
+    }
+    dc::RttiScanOptions opts;
+    auto names = dc::scanRttiNames(buf, 0x1000, opts);
+    if (names.size() != 6) {
+        std::fprintf(stderr, "scanRttiNames: expected 6 names, got %zu\n",
+                     names.size());
+        for (const auto& n : names)
+            std::fprintf(stderr, "  '%s' -> '%s'\n", n.encoded.c_str(),
+                         n.demangled.c_str());
+        ++failures;
+        return;
+    }
+    checkName(names[0], "a::b::B", "N1a1b1BE");
+    checkName(names[1], "A", "1A");
+    checkName(names[2], "int*", "Pi");
+    checkName(names[3],
+              "std::vector<int, std::allocator<int>>",
+              "St6vectorIiSaIiEE");
+    if (names[4].encoding != dc::RttiEncoding::Msvc ||
+        names[4].demangled != "class Foo") {
+        std::fprintf(stderr, "msvc name mismatch: '%s' -> '%s'\n",
+                     names[4].encoded.c_str(), names[4].demangled.c_str());
+        ++failures;
+    }
+    if (names[5].demangled != "struct ns::Bar") {
+        std::fprintf(stderr, "msvc scoped name mismatch: '%s'\n",
+                     names[5].demangled.c_str());
+        ++failures;
+    }
+    // Addresses are base-relative.
+    if (names[0].addr != 0x1000 + 3) {
+        std::fprintf(stderr, "name addr wrong: %#llx\n",
+                     static_cast<unsigned long long>(names[0].addr));
+        ++failures;
+    }
+}
+
+void testRttiUnterminatedTail() {
+    // A candidate string at EOF without a NUL terminator must not be
+    // reported (it may be a length-prefixed field or run into the next
+    // section).
+    std::vector<uint8_t> buf = {'N', '1', 'a', '1', 'b', '1', 'B', 'E'};
+    auto names = dc::scanRttiNames(buf, 0);
+    if (!names.empty()) {
+        std::fprintf(stderr, "unterminated tail should be rejected\n");
+        ++failures;
+    }
+}
+
+static void put64(std::vector<uint8_t>& b, size_t off, uint64_t v) {
+    for (int i = 0; i < 8; ++i) b[off + i] = static_cast<uint8_t>(v >> (8 * i));
+}
+static void put32(std::vector<uint8_t>& b, size_t off, uint32_t v) {
+    for (int i = 0; i < 4; ++i) b[off + i] = static_cast<uint8_t>(v >> (8 * i));
+}
+static void putStr(std::vector<uint8_t>& b, size_t off, const char* s) {
+    std::memcpy(b.data() + off, s, std::strlen(s) + 1);
+}
+
+void testRttiItaniumImage() {
+    // Hand-built 64-bit image: rodata with a typeinfo-name string, a
+    // typeinfo object pointing at it, and a vtable pointing at the
+    // typeinfo object.
+    dc::BinaryImage img;
+    img.setArch(dc::ArchId::X64);
+    img.setImageBase(0x400000);
+
+    std::vector<uint8_t> rod(0x200, 0);
+    std::vector<uint8_t> txt(0x10, 0);
+    // name string "N1a1b1BE" at 0x401010
+    putStr(rod, 0x10, "N1a1b1BE");
+    // typeinfo object at 0x401080: [vtable ptr][name ptr]
+    put64(rod, 0x80, 0x401050);  // -> mapped rodata (stands in for
+                               //    __class_type_info vtable)
+    put64(rod, 0x88, 0x401010);  // -> name string
+    // vtable: typeinfo slot at 0x4010C0, address point 0x4010C8
+    put64(rod, 0xB8, 0);         // offset-to-top = 0
+    put64(rod, 0xC0, 0x401080);  // -> typeinfo object
+    put64(rod, 0xC8, 0x402000);  // first virtual fn -> exec segment
+
+    dc::ImageSegment rs;
+    rs.vaddr = 0x401000;
+    rs.memsz = rod.size();
+    rs.filesz = rod.size();
+    rs.perms = dc::Perm::Read;
+    img.addSegment(rs, rod);
+    dc::ImageSegment ts;
+    ts.vaddr = 0x402000;
+    ts.memsz = txt.size();
+    ts.filesz = txt.size();
+    ts.perms = dc::Perm::Read | dc::Perm::Exec;
+    img.addSegment(ts, txt);
+
+    dc::RttiInventory inv = dc::scanRtti(img);
+    if (inv.names.size() != 1 || inv.names[0].demangled != "a::b::B") {
+        std::fprintf(stderr, "image scan: expected 1 name a::b::B, got %zu\n",
+                     inv.names.size());
+        ++failures;
+        return;
+    }
+    if (inv.typeInfos.size() != 1 ||
+        inv.typeInfos[0].objectAddr != 0x401080 ||
+        inv.typeInfos[0].nameIndex != 0) {
+        std::fprintf(stderr, "image scan: typeinfo correlation failed "
+                     "(got %zu)\n", inv.typeInfos.size());
+        ++failures;
+    }
+    if (inv.vtables.size() != 1 ||
+        inv.vtables[0].addressPoint != 0x4010C8 ||
+        inv.vtables[0].typeInfoAddr != 0x401080 ||
+        inv.vtables[0].typeInfoIndex != 0) {
+        std::fprintf(stderr, "image scan: vtable correlation failed "
+                     "(got %zu)\n", inv.vtables.size());
+        ++failures;
+    }
+}
+
+void testRttiMsvcImage() {
+    // x64 MSVC layout: TypeDescriptor = [vftable][spare][name], COL with
+    // signature 1 referencing the descriptor by RVA, vftable referencing
+    // the COL by RVA.
+    dc::BinaryImage img;
+    img.setArch(dc::ArchId::X64);
+    img.setImageBase(0x400000);
+
+    std::vector<uint8_t> rod(0x400, 0);
+    std::vector<uint8_t> txt(0x10, 0);
+    // TypeDescriptor name ".?AVFoo@@" at 0x401100; descriptor base 0x4010F0
+    putStr(rod, 0x100, ".?AVFoo@@");
+    put64(rod, 0xF0, 0x403000);  // descriptor vftable ptr (mapped below)
+    put64(rod, 0xF8, 0);         // spare
+    // COL at 0x401200: sig=1, offset=0, cdOffset=0,
+    // pTypeDescriptor RVA=0x10F0, pClassDescriptor RVA=0x300
+    put32(rod, 0x200, 1);
+    put32(rod, 0x204, 0);
+    put32(rod, 0x208, 0);
+    put32(rod, 0x20C, 0x10F0);
+    put32(rod, 0x210, 0x300);
+    // vftable COL-RVA slot at 0x401284 (hit%8==4 -> ap = hit+4 = 0x401288)
+    put32(rod, 0x284, 0x1200);
+    put64(rod, 0x288, 0x402000);  // first virtual fn -> exec
+
+    dc::ImageSegment rs;
+    rs.vaddr = 0x401000;
+    rs.memsz = rod.size();
+    rs.filesz = rod.size();
+    rs.perms = dc::Perm::Read;
+    img.addSegment(rs, rod);
+    dc::ImageSegment ds;
+    ds.vaddr = 0x403000;  // descriptor vftable target (mapped, non-exec)
+    ds.memsz = 0x10;
+    ds.filesz = 0x10;
+    ds.perms = dc::Perm::Read;
+    std::vector<uint8_t> misc(0x10, 0);
+    img.addSegment(ds, misc);
+    dc::ImageSegment ts;
+    ts.vaddr = 0x402000;
+    ts.memsz = txt.size();
+    ts.filesz = txt.size();
+    ts.perms = dc::Perm::Read | dc::Perm::Exec;
+    img.addSegment(ts, txt);
+
+    dc::RttiInventory inv = dc::scanRtti(img);
+    if (inv.names.size() != 1 || inv.names[0].demangled != "class Foo" ||
+        inv.names[0].encoding != dc::RttiEncoding::Msvc) {
+        std::fprintf(stderr, "msvc image scan: name recovery failed\n");
+        ++failures;
+        return;
+    }
+    bool sawDesc = false;
+    for (const auto& t : inv.typeInfos)
+        if (t.objectAddr == 0x4010F0 && t.nameIndex == 0 &&
+            t.origin == dc::RttiOrigin::Derived)
+            sawDesc = true;
+    if (!sawDesc) {
+        std::fprintf(stderr, "msvc image scan: TypeDescriptor ref missing\n");
+        ++failures;
+    }
+    bool sawVt = false;
+    for (const auto& v : inv.vtables)
+        if (v.addressPoint == 0x401288 && v.typeInfoAddr == 0x4010F0)
+            sawVt = true;
+    if (!sawVt) {
+        std::fprintf(stderr, "msvc image scan: vftable correlation failed\n");
+        ++failures;
+    }
+}
+
+void testRttiSymbolPath() {
+    // Unstripped-style: _ZTS/_ZTI/_ZTV symbols on an otherwise empty image.
+    dc::BinaryImage img;
+    img.setArch(dc::ArchId::X64);
+    img.setImageBase(0x400000);
+    std::vector<uint8_t> rod(0x100, 0);
+    std::vector<uint8_t> txt(0x10, 0);
+    dc::ImageSegment rs;
+    rs.vaddr = 0x401000;
+    rs.memsz = rod.size();
+    rs.filesz = rod.size();
+    rs.perms = dc::Perm::Read;
+    img.addSegment(rs, rod);
+    dc::ImageSegment ts;
+    ts.vaddr = 0x402000;
+    ts.memsz = txt.size();
+    ts.filesz = txt.size();
+    ts.perms = dc::Perm::Read | dc::Perm::Exec;
+    img.addSegment(ts, txt);
+
+    dc::ImageSymbol zts; zts.name = "_ZTS1A"; zts.value = 0x401010;
+    dc::ImageSymbol zti; zti.name = "_ZTI1A"; zti.value = 0x401080;
+    // _ZTV points at the vtable object start (offset-to-top slot at
+    // 0x10B8); the address point (first virtual fn) is +16 = 0x10C8.
+    dc::ImageSymbol ztv; ztv.name = "_ZTV1A"; ztv.value = 0x4010B8;
+    img.symbols = {zts, zti, ztv};
+    // _ZTI object: [vtptr][nameptr]; _ZTV object: [ott][tiptr][fns...]
+    put64(rod, 0x80, 0x401050);
+    put64(rod, 0x88, 0x401010);
+    put64(rod, 0xB8, 0);
+    put64(rod, 0xC0, 0x401080);
+    put64(rod, 0xC8, 0x402000);
+
+    dc::RttiInventory inv = dc::scanRtti(img);
+    if (inv.names.size() != 1 || inv.names[0].demangled != "A" ||
+        inv.names[0].origin != dc::RttiOrigin::Symbol) {
+        std::fprintf(stderr, "symbol path: name recovery failed\n");
+        ++failures;
+        return;
+    }
+    if (inv.typeInfos.empty() || inv.typeInfos[0].objectAddr != 0x401080) {
+        std::fprintf(stderr, "symbol path: _ZTI record missing\n");
+        ++failures;
+    }
+    // The pointer scan finds the same structures; origins must dedupe so
+    // exactly one vtable record survives.
+    if (inv.vtables.size() != 1 || inv.vtables[0].addressPoint != 0x4010C8 ||
+        inv.vtables[0].heuristic) {
+        std::fprintf(stderr, "symbol path: _ZTV record wrong (got %zu)\n",
+                     inv.vtables.size());
+        ++failures;
+    }
+}
+
 } // namespace
 
 int main() {
@@ -268,6 +563,12 @@ int main() {
     testSwift();
     testPassthrough();
     testDetect();
+    testMsvcRttiNames();
+    testRttiStringScan();
+    testRttiUnterminatedTail();
+    testRttiItaniumImage();
+    testRttiMsvcImage();
+    testRttiSymbolPath();
     if (failures == 0) {
         std::printf("dc_demangle_tests: all checks passed\n");
         return 0;
