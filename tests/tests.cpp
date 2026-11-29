@@ -11891,6 +11891,160 @@ void testDwarfMalformed() {
     }
 }
 
+// Split-DWARF tolerance + DW_OP_(GNU_)entry_value: a DW_UT_skeleton unit
+// surfaces its DW_AT_dwo_name in dwoNames without producing functions;
+// DW_OP_entry_value/DW_OP_GNU_entry_value location expressions evaluate
+// with DwarfLocValue::entryValue set and are conservatively skipped as
+// whole-function local slots (the location describes function entry, not
+// the current PC); truncated entry_value payloads degrade to Unknown.
+void testDwarfEntryValueAndSplit() {
+    using namespace dc;
+    const StrSec ss;
+
+    // evalLocExpr: both spellings mark the result entryValue; oversized
+    // length prefixes fail cleanly instead of over-reading.
+    {
+        const DwarfLocValue ev =
+            evalLocExpr(std::vector<uint8_t>{0xa3, 0x02, 0x91, 0x64});
+        CHECK(ev.kind == DwarfLocKind::FrameSlot && ev.offset == -28 &&
+              ev.entryValue);
+        const DwarfLocValue gev =
+            evalLocExpr(std::vector<uint8_t>{0xf3, 0x01, 0x53});
+        CHECK(gev.kind == DwarfLocKind::Register && gev.reg == 3 &&
+              gev.entryValue);
+        CHECK(evalLocExpr(std::vector<uint8_t>{0xa3, 0x7f, 0x53}).kind ==
+              DwarfLocKind::Unknown);
+        CHECK(evalLocExpr(std::vector<uint8_t>{0xf3}).kind ==
+              DwarfLocKind::Unknown);
+    }
+
+    // Minimal abbrev: CU (children), subprogram (children, name/low_pc/
+    // high_pc), int base_type, formal_parameter with exprloc location.
+    DwarfBuf ab;
+    ab.uleb(1); ab.uleb(0x11); ab.u8(1);                    // compile_unit
+    abbrevPair(ab, 0x03, 0x0e); abbrevPair(ab, 0x11, 0x01); // name, low_pc
+    abbrevPair(ab, 0, 0);
+    ab.uleb(2); ab.uleb(0x2e); ab.u8(1);                    // subprogram
+    abbrevPair(ab, 0x03, 0x0e); abbrevPair(ab, 0x11, 0x01);
+    abbrevPair(ab, 0x12, 0x06);                             // high_pc data4
+    abbrevPair(ab, 0, 0);
+    ab.uleb(3); ab.uleb(0x24); ab.u8(0);                    // base_type
+    abbrevPair(ab, 0x03, 0x0e); abbrevPair(ab, 0x0b, 0x0b);
+    abbrevPair(ab, 0x3e, 0x0b);
+    abbrevPair(ab, 0, 0);
+    ab.uleb(4); ab.uleb(0x05); ab.u8(0);                    // formal_parameter
+    abbrevPair(ab, 0x03, 0x0e); abbrevPair(ab, 0x49, 0x13); // name, type ref4
+    abbrevPair(ab, 0x02, 0x18);                             // location exprloc
+    abbrevPair(ab, 0, 0);
+    ab.uleb(0);
+    const auto abbrevSec = ab.b;
+
+    {   // CU whose param `who` lives at DW_OP_entry_value(fbreg -28) and
+        // param `x` at plain fbreg -32: the entry-value param must not
+        // produce a whole-function local slot; the plain one must.
+        DwarfBuf b;
+        const size_t lenAt = b.tell();
+        b.u32(0); b.u16(5); b.u8(1); b.u8(4); b.u32(0);      // DWARF5 CU head
+        b.uleb(1); b.u32(ss.testC); b.u32(0x1000);           // CU DIE
+        const size_t intDie = b.tell();
+        b.uleb(3); b.u32(ss.intT); b.u8(4); b.u8(5);         // int
+        b.uleb(2); b.u32(ss.greet); b.u32(0x2000); b.u32(0x20);  // subprogram
+        b.uleb(4); b.u32(ss.who);
+        const size_t whoTy = b.tell();
+        b.u32(0);                                           // -> int (patch)
+        b.uleb(4);                                          // exprloc len
+        b.u8(0xa3); b.u8(0x02); b.u8(0x91); b.u8(0x64);      // entry_value(fbreg -28)
+        b.uleb(4); b.u32(ss.x);
+        const size_t xTy = b.tell();
+        b.u32(0);                                           // -> int (patch)
+        b.uleb(2); b.u8(0x91); b.u8(0x60);                  // fbreg -32
+        b.u8(0);                                            // end subprogram children
+        b.u8(0);                                            // end CU children
+        b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+        b.patch32(whoTy, static_cast<uint32_t>(intDie));
+        b.patch32(xTy, static_cast<uint32_t>(intDie));
+        const DwarfInfo di = parseDwarfSections(b.b, abbrevSec, ss.b, {});
+        CHECK(di.ok);
+        const auto it = di.funcs.find(0x2000);
+        CHECK(it != di.funcs.end());
+        if (it != di.funcs.end()) {
+            CHECK(it->second.params.size() == 2);
+            CHECK(it->second.locals.size() == 1);
+            if (it->second.locals.size() == 1) {
+                CHECK(it->second.locals[0].name == "x");
+                CHECK(it->second.locals[0].isParam);
+                CHECK(it->second.locals[0].paramIndex == 1);
+                CHECK(it->second.locals[0].fbreg == -32);
+            }
+        }
+    }
+
+    // DWARF5 skeleton CU (DW_UT_skeleton = 4): DW_AT_dwo_name is
+    // collected; skeleton DIEs carry no addresses so nothing is harvested.
+    {
+        DwarfBuf sab;
+        sab.uleb(1); sab.uleb(0x11); sab.u8(0);             // compile_unit
+        abbrevPair(sab, 0x03, 0x0e);                        // name strp
+        abbrevPair(sab, 0x76, 0x0e);                        // dwo_name strp
+        abbrevPair(sab, 0, 0);
+        sab.uleb(0);
+        const auto sabSec = sab.b;
+        DwarfBuf strs;
+        const auto addStr = [&strs](const char* s) {
+            const uint32_t off = static_cast<uint32_t>(strs.tell());
+            for (const char* p = s; *p; ++p)
+                strs.u8(static_cast<uint8_t>(*p));
+            strs.u8(0);
+            return off;
+        };
+        const uint32_t cuName = addStr("cu.c");
+        const uint32_t dwoName = addStr("cu.dwo");
+        DwarfBuf si;
+        const size_t slenAt = si.tell();
+        si.u32(0); si.u16(5); si.u8(4); si.u8(4); si.u32(0);  // unit_type=skeleton
+        si.uleb(1); si.u32(cuName); si.u32(dwoName);
+        si.patch32(slenAt, static_cast<uint32_t>(si.tell() - slenAt - 4));
+        const DwarfInfo di =
+            parseDwarfSections(si.b, sabSec, strs.b, {});
+        CHECK(di.dwoNames.size() == 1);
+        if (!di.dwoNames.empty()) CHECK(di.dwoNames[0] == "cu.dwo");
+        CHECK(di.funcs.empty());
+        CHECK(di.inlineSites.empty());
+    }
+
+    // DWARF4 GNU split skeleton: no unit_type field; DW_AT_GNU_dwo_name
+    // (0x2130) carries the companion file name instead.
+    {
+        DwarfBuf gab;
+        gab.uleb(1); gab.uleb(0x11); gab.u8(0);             // compile_unit
+        abbrevPair(gab, 0x03, 0x0e);                        // name strp
+        abbrevPair(gab, 0x2130, 0x0e);                      // GNU_dwo_name strp
+        abbrevPair(gab, 0, 0);
+        gab.uleb(0);
+        const auto gabSec = gab.b;
+        DwarfBuf strs;
+        const auto addStr = [&strs](const char* s) {
+            const uint32_t off = static_cast<uint32_t>(strs.tell());
+            for (const char* p = s; *p; ++p)
+                strs.u8(static_cast<uint8_t>(*p));
+            strs.u8(0);
+            return off;
+        };
+        const uint32_t cuName = addStr("old.c");
+        const uint32_t dwoName = addStr("old.dwo");
+        DwarfBuf gi;
+        const size_t glenAt = gi.tell();
+        gi.u32(0); gi.u16(4); gi.u32(0); gi.u8(4);           // DWARF4 CU head
+        gi.uleb(1); gi.u32(cuName); gi.u32(dwoName);
+        gi.patch32(glenAt, static_cast<uint32_t>(gi.tell() - glenAt - 4));
+        const DwarfInfo di =
+            parseDwarfSections(gi.b, gabSec, strs.b, {});
+        CHECK(di.dwoNames.size() == 1);
+        if (!di.dwoNames.empty()) CHECK(di.dwoNames[0] == "old.dwo");
+        CHECK(di.funcs.empty());
+    }
+}
+
 // DWARF source-line emission: SourceLoc prints (file:line) in the function
 // header comment and FnLineMarks annotate goto-target labels with the
 // line-program row at their block address.
@@ -17207,6 +17361,7 @@ int main() {
     testStringLiteralReturnType();
     testDwarfParse();
     testDwarfMalformed();
+    testDwarfEntryValueAndSplit();
     testSourceLineMarks();
     testProjectSaveLoad();
     testBitmanipDecode();
