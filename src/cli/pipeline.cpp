@@ -1816,6 +1816,7 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
     if (!opt.sarifPath.empty()) {
         if (!opt.reprojInfoPath.empty() || !opt.reprojExportDb.empty() ||
             !opt.reprojSearchPath.empty() || !opt.dbOps.empty() ||
+            !opt.sarifInOps.empty() ||
             !opt.diffPathA.empty() || !opt.diffPathB.empty() ||
             !opt.reprojPath.empty()) {
             std::cerr << "error: --sarif cannot be combined with "
@@ -1831,6 +1832,25 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
                          "--search/--unpack/--emulate\n";
             return 2;
         }
+    }
+
+    // --sarif-in SARIF DB [--sarif-in ...] is likewise standalone: it
+    // ingests a SARIF 2.1.0 report into the named .reproj database's
+    // comments — no ELF input and no disassembly context needed. Placed
+    // before the other standalone early-returns so a stray combination
+    // is a usage error instead of silently ignoring one flag.
+    if (!opt.sarifInOps.empty()) {
+        if (!opt.path.empty() || !opt.reprojInfoPath.empty() ||
+            !opt.reprojExportDb.empty() || !opt.reprojSearchPath.empty() ||
+            !opt.dbDecompilePath.empty() || !opt.reprojPath.empty() ||
+            !opt.dbOps.empty() || !opt.diffPathA.empty() ||
+            !opt.diffPathB.empty()) {
+            std::cerr << "error: --sarif-in cannot be combined with an ELF "
+                         "input or other standalone modes "
+                         "(--reproj*/--db-*/--diff/--sarif)\n";
+            return 2;
+        }
+        return runSarifImport(opt);
     }
 
     // --reproj-info FILE is a standalone database query: it needs no ELF

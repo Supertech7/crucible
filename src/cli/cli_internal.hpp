@@ -424,6 +424,13 @@ struct CliOptions {
     // when neither --func nor --all is given (like --xrefs/--refs).
     // See writeSarifReport in sarif.cpp.
     std::string sarifPath;
+    // --sarif-in SARIF DB (repeatable): standalone SARIF 2.1.0 ingest —
+    // imports address-anchored results from the report into the .reproj
+    // database's comments table ("[sarif:ruleId] level: message" rows,
+    // re-import replaces prior sarif-tagged comments). Line-only
+    // results are skipped with a count. No ELF input; each pair is
+    // (report path, .reproj path). See runSarifImport in sarif.cpp.
+    std::vector<std::pair<std::string, std::string>> sarifInOps;
     // --unpack ENTRY: bounded-emulate the code at ENTRY (hex 0x../dec)
     // under the instruction engines and report the stop reason, step
     // count, and captured memory writes. --unpack-dump ADDR:SIZE
@@ -679,6 +686,9 @@ int runReprojExport(const std::string& dbPath, const std::string& outPath);
 // --db-* interactive edit batch (standalone; no ELF). Returns process
 // exit code.
 int runDbEdits(const CliOptions& opt);
+// --sarif-in SARIF DB pairs (standalone; no ELF). Returns process exit
+// code.
+int runSarifImport(const CliOptions& opt);
 
 // Phase 7 collab op-log bridge (reproj.cpp): appends already-applied
 // .reproj edits to the <db>.reops sidecar through a record-only

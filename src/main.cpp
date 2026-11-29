@@ -41,6 +41,112 @@ bool isUintTok(const std::string& s) {
     return true;
 }
 
+// Handles one "--db-<op> ..." argument (everything except --db-decompile,
+// which stays inline in parseCliArgs). Extracted into a helper because the
+// main parse loop's if/else-if chain sits at MSVC's nested-block limit —
+// each else-if is a nesting level and adding branches trips C1061.
+// `i` indexes argv at the flag; on return it indexes the last consumed
+// operand. Operand reads are sequenced into locals before use — several
+// argv[++i] inside one initializer have unspecified evaluation order on
+// MSVC and can silently swap operands. Returns false with exitCode set
+// on a usage error.
+bool parseDbOpFlag(const std::string& arg, char** argv, int& i, int argc,
+                   std::vector<DbOp>& dbOps, int& exitCode) {
+    auto usage = [&](const std::string& msg) {
+        std::cerr << "error: " << msg << "\n";
+        exitCode = 2;
+        return false;
+    };
+    if (arg == "--db-rename") {
+        if (i + 3 >= argc)
+            return usage("--db-rename requires FILE ADDR NAME");
+        const std::string file = argv[++i];
+        const std::string addr = argv[++i];
+        const std::string name = argv[++i];
+        dbOps.push_back({DbOpKind::Rename, file, {addr, name}});
+    } else if (arg == "--db-comment") {
+        if (i + 3 >= argc)
+            return usage("--db-comment requires FILE ADDR TEXT");
+        DbOp op{DbOpKind::Comment, argv[++i], {}};
+        op.args.push_back(argv[++i]);  // ADDR
+        // Optional KIND only when a kind word is followed by TEXT;
+        // a lone kind-looking token is the comment text itself.
+        if (i + 2 < argc && isCommentKindTok(argv[i + 1])) {
+            op.args.push_back(argv[++i]);
+        }
+        op.args.push_back(argv[++i]);  // TEXT
+        dbOps.push_back(std::move(op));
+    } else if (arg == "--db-comment-del") {
+        if (i + 2 >= argc)
+            return usage("--db-comment-del requires FILE ADDR");
+        DbOp op{DbOpKind::CommentDel, argv[++i], {}};
+        op.args.push_back(argv[++i]);
+        if (i + 1 < argc && isCommentKindTok(argv[i + 1]))
+            op.args.push_back(argv[++i]);
+        dbOps.push_back(std::move(op));
+    } else if (arg == "--db-make-code" || arg == "--db-make-data" ||
+               arg == "--db-undefine" || arg == "--db-function-end" ||
+               arg == "--db-type" || arg == "--db-asm" ||
+               arg == "--db-patch-hex") {
+        // All take FILE ADDR <operand> (3 operands; --db-make-data adds
+        // an optional TYPEID below).
+        const char* operand =
+            arg == "--db-function-end" ? "END"
+            : arg == "--db-type"       ? "SIG"
+            : arg == "--db-asm"        ? "TEXT"
+            : arg == "--db-patch-hex"  ? "HEX"
+                                       : "LEN";
+        if (i + 3 >= argc) {
+            return usage(std::string(arg) + " requires FILE ADDR " +
+                         operand);
+        }
+        DbOpKind kind;
+        if (arg == "--db-make-code") kind = DbOpKind::MakeCode;
+        else if (arg == "--db-make-data") kind = DbOpKind::MakeData;
+        else if (arg == "--db-undefine") kind = DbOpKind::Undefine;
+        else if (arg == "--db-function-end") kind = DbOpKind::FunctionEnd;
+        else if (arg == "--db-type") kind = DbOpKind::Type;
+        else if (arg == "--db-asm") kind = DbOpKind::Asm;
+        else kind = DbOpKind::PatchHex;
+        const std::string file = argv[++i];
+        const std::string a1 = argv[++i];
+        const std::string a2 = argv[++i];
+        DbOp op{kind, file, {a1, a2}};
+        // --db-make-data's optional TYPEID.
+        if (kind == DbOpKind::MakeData && i + 1 < argc &&
+            isUintTok(argv[i + 1]))
+            op.args.push_back(argv[++i]);
+        dbOps.push_back(std::move(op));
+    } else if (arg == "--db-new-function") {
+        if (i + 2 >= argc)
+            return usage("--db-new-function requires FILE ADDR");
+        const std::string file = argv[++i];
+        const std::string addr = argv[++i];
+        dbOps.push_back({DbOpKind::NewFunction, file, {addr}});
+    } else if (arg == "--db-xref") {
+        if (i + 3 >= argc)
+            return usage("--db-xref requires FILE FROM TO");
+        DbOp op{DbOpKind::Xref, argv[++i], {}};
+        op.args.push_back(argv[++i]);  // FROM
+        op.args.push_back(argv[++i]);  // TO
+        if (i + 1 < argc && isXrefKindTok(argv[i + 1]))
+            op.args.push_back(argv[++i]);  // optional KIND
+        dbOps.push_back(std::move(op));
+    } else if (arg == "--db-undo" || arg == "--db-redo") {
+        const bool isUndo = arg == "--db-undo";
+        if (i + 1 >= argc)
+            return usage(isUndo ? "--db-undo requires a file path"
+                                : "--db-redo requires a file path");
+        DbOp op{isUndo ? DbOpKind::Undo : DbOpKind::Redo, argv[++i], {}};
+        if (i + 1 < argc && isUintTok(argv[i + 1]))
+            op.args.push_back(argv[++i]);  // optional N
+        dbOps.push_back(std::move(op));
+    } else {
+        return usage("unknown option '" + arg + "'");
+    }
+    return true;
+}
+
 // Maps every materialized segment of `img` into `emu` (Arm64Emu/X64Emu
 // share the map(base, data, size) shape). Mirrors imagepipe.cpp's
 // mapImageSegmentsForEmu — duplicated here because that helper lives in
@@ -308,6 +414,20 @@ void usage() {
                  "                    to FILE. With no --func/--all every\n"
                  "                    function is analyzed, like --xrefs;\n"
                  "                    works on ELF and --image inputs\n"
+                 "  --sarif-in SARIF DB\n"
+                 "                    import a SARIF 2.1.0 report into a\n"
+                 "                    .reproj database (repeatable; no ELF\n"
+                 "                    input needed). Each result carrying an\n"
+                 "                    address (result.properties.address or\n"
+                 "                    physicalLocation.address.address — the\n"
+                 "                    shape --sarif writes, so export -> import\n"
+                 "                    round-trips) becomes a '[sarif:ruleId]\n"
+                 "                    level: message' comment anchored at the\n"
+                 "                    containing function's entry (raw address\n"
+                 "                    when no function covers it). Line-only\n"
+                 "                    source SARIF results are skipped and\n"
+                 "                    counted. Re-import replaces all prior\n"
+                 "                    sarif-tagged comments (one undo step).\n"
                  "  --unpack ADDR      bounded-emulate code at ADDR under the\n"
                  "                    instruction engines; report stop reason,\n"
                  "                    steps, and captured memory writes\n"
@@ -363,6 +483,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     bool progress = false;
     bool entropyReport = false;
     std::string sarifPath;
+    std::vector<std::pair<std::string, std::string>> sarifInOps;
     std::string unpackEntry, unpackDump, unpackOut, unpackMaxSteps;
     std::string jobsArg;
     std::string depthArg;
@@ -584,6 +705,32 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
                 std::cerr << "error: --sarif requires a file path\n";
                 exitCode = 2; return false;
             }
+        } else if (arg == "--sarif-in") {
+            if (i + 2 >= argc) {
+                std::cerr << "error: --sarif-in requires SARIF and DB paths\n";
+                exitCode = 2; return false;
+            }
+            // Sequential ++i: two argv[++i] in one expression have
+            // unspecified evaluation order and can swap the operands.
+            const std::string report = argv[++i];
+            const std::string db = argv[++i];
+            if (report.empty() || db.empty()) {
+                std::cerr << "error: --sarif-in requires SARIF and DB paths\n";
+                exitCode = 2; return false;
+            }
+            sarifInOps.emplace_back(report, db);
+        } else if (arg.rfind("--sarif-in=", 0) == 0) {
+            const std::string report = arg.substr(10);
+            if (report.empty() || i + 1 >= argc) {
+                std::cerr << "error: --sarif-in requires SARIF and DB paths\n";
+                exitCode = 2; return false;
+            }
+            const std::string db = argv[++i];
+            if (db.empty()) {
+                std::cerr << "error: --sarif-in requires SARIF and DB paths\n";
+                exitCode = 2; return false;
+            }
+            sarifInOps.emplace_back(report, db);
         } else if (arg == "--unpack") {
             if (i + 1 >= argc) {
                 std::cerr << "error: --unpack requires an address\n";
@@ -1042,115 +1189,12 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
                 std::cerr << "error: --db-decompile requires a file path\n";
                 exitCode = 2; return false;
             }
-        } else if (arg == "--db-rename") {
-            if (i + 3 >= argc) {
-                std::cerr << "error: --db-rename requires FILE ADDR NAME\n";
-                exitCode = 2; return false;
-            }
-            dbOps.push_back({DbOpKind::Rename, argv[++i],
-                             {argv[++i], argv[++i]}});
-        } else if (arg == "--db-comment") {
-            if (i + 3 >= argc) {
-                std::cerr << "error: --db-comment requires FILE ADDR TEXT\n";
-                exitCode = 2; return false;
-            }
-            DbOp op{DbOpKind::Comment, argv[++i], {}};
-            op.args.push_back(argv[++i]);  // ADDR
-            // Optional KIND only when a kind word is followed by TEXT;
-            // a lone kind-looking token is the comment text itself.
-            if (i + 2 < argc && isCommentKindTok(argv[i + 1])) {
-                op.args.push_back(argv[++i]);
-            }
-            op.args.push_back(argv[++i]);  // TEXT
-            dbOps.push_back(std::move(op));
-        } else if (arg == "--db-comment-del") {
-            if (i + 2 >= argc) {
-                std::cerr << "error: --db-comment-del requires FILE ADDR\n";
-                exitCode = 2; return false;
-            }
-            DbOp op{DbOpKind::CommentDel, argv[++i], {argv[++i]}};
-            if (i + 1 < argc && isCommentKindTok(argv[i + 1]))
-                op.args.push_back(argv[++i]);
-            dbOps.push_back(std::move(op));
-        } else if (arg == "--db-make-code") {
-            if (i + 3 >= argc) {
-                std::cerr << "error: --db-make-code requires FILE ADDR LEN\n";
-                exitCode = 2; return false;
-            }
-            dbOps.push_back({DbOpKind::MakeCode, argv[++i],
-                             {argv[++i], argv[++i]}});
-        } else if (arg == "--db-make-data") {
-            if (i + 3 >= argc) {
-                std::cerr << "error: --db-make-data requires FILE ADDR LEN\n";
-                exitCode = 2; return false;
-            }
-            DbOp op{DbOpKind::MakeData, argv[++i],
-                    {argv[++i], argv[++i]}};
-            if (i + 1 < argc && isUintTok(argv[i + 1]))
-                op.args.push_back(argv[++i]);  // optional TYPEID
-            dbOps.push_back(std::move(op));
-        } else if (arg == "--db-undefine") {
-            if (i + 3 >= argc) {
-                std::cerr << "error: --db-undefine requires FILE ADDR LEN\n";
-                exitCode = 2; return false;
-            }
-            dbOps.push_back({DbOpKind::Undefine, argv[++i],
-                             {argv[++i], argv[++i]}});
-        } else if (arg == "--db-new-function") {
-            if (i + 2 >= argc) {
-                std::cerr << "error: --db-new-function requires FILE ADDR\n";
-                exitCode = 2; return false;
-            }
-            dbOps.push_back({DbOpKind::NewFunction, argv[++i], {argv[++i]}});
-        } else if (arg == "--db-function-end") {
-            if (i + 3 >= argc) {
-                std::cerr << "error: --db-function-end requires FILE ADDR END\n";
-                exitCode = 2; return false;
-            }
-            dbOps.push_back({DbOpKind::FunctionEnd, argv[++i],
-                             {argv[++i], argv[++i]}});
-        } else if (arg == "--db-xref") {
-            if (i + 3 >= argc) {
-                std::cerr << "error: --db-xref requires FILE FROM TO\n";
-                exitCode = 2; return false;
-            }
-            DbOp op{DbOpKind::Xref, argv[++i],
-                    {argv[++i], argv[++i]}};
-            if (i + 1 < argc && isXrefKindTok(argv[i + 1]))
-                op.args.push_back(argv[++i]);  // optional KIND
-            dbOps.push_back(std::move(op));
-        } else if (arg == "--db-type") {
-            if (i + 3 >= argc) {
-                std::cerr << "error: --db-type requires FILE FUNC SIG\n";
-                exitCode = 2; return false;
-            }
-            dbOps.push_back({DbOpKind::Type, argv[++i],
-                             {argv[++i], argv[++i]}});
-        } else if (arg == "--db-asm") {
-            if (i + 3 >= argc) {
-                std::cerr << "error: --db-asm requires FILE ADDR TEXT\n";
-                exitCode = 2; return false;
-            }
-            dbOps.push_back({DbOpKind::Asm, argv[++i],
-                             {argv[++i], argv[++i]}});
-        } else if (arg == "--db-patch-hex") {
-            if (i + 3 >= argc) {
-                std::cerr << "error: --db-patch-hex requires FILE ADDR HEX\n";
-                exitCode = 2; return false;
-            }
-            dbOps.push_back({DbOpKind::PatchHex, argv[++i],
-                             {argv[++i], argv[++i]}});
-        } else if (arg == "--db-undo" || arg == "--db-redo") {
-            const bool isUndo = arg == "--db-undo";
-            if (i + 1 >= argc) {
-                std::cerr << "error: " << arg << " requires a file path\n";
-                exitCode = 2; return false;
-            }
-            DbOp op{isUndo ? DbOpKind::Undo : DbOpKind::Redo,
-                    argv[++i], {}};
-            if (i + 1 < argc && isUintTok(argv[i + 1]))
-                op.args.push_back(argv[++i]);  // optional N
-            dbOps.push_back(std::move(op));
+        } else if (arg.rfind("--db-", 0) == 0) {
+            // --db-decompile was handled above; every other --db-* op is
+            // parsed by the helper (keeps this chain under MSVC's
+            // nested-block limit — see parseDbOpFlag).
+            if (!parseDbOpFlag(arg, argv, i, argc, dbOps, exitCode))
+                return false;
         } else if (arg == "--mcp") {
             mcpMode = true;
         } else if (arg == "--rpc") {
@@ -1232,6 +1276,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.progress = progress;
     opt.entropyReport = entropyReport;
     opt.sarifPath = sarifPath;
+    opt.sarifInOps = std::move(sarifInOps);
     opt.unpackEntry = unpackEntry;
     opt.unpackDump = unpackDump;
     opt.unpackOut = unpackOut;
@@ -1542,9 +1587,10 @@ int main(int argc, char** argv) {
             if (!parseCliArgs(static_cast<int>(pargv.size()), pargv.data(),
                               opt, parseCode))
                 return parseCode;
-            if (opt.mcpMode || opt.rpcMode || !opt.sarifPath.empty()) {
+            if (opt.mcpMode || opt.rpcMode || !opt.sarifPath.empty() ||
+                !opt.sarifInOps.empty()) {
                 std::cerr << "error: --gdb cannot be combined with "
-                             "--mcp/--rpc/--sarif\n";
+                             "--mcp/--rpc/--sarif/--sarif-in\n";
                 return 2;
             }
             return runGdbCli(opt, gdbPort);
