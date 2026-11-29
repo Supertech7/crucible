@@ -462,6 +462,10 @@ struct CliOptions {
     // symbol table — function discovery uses the stripped-binary path
     // (sub_<hex> names, entry seed) unless the input image has symbols.
     std::string sleighPath;
+    // --sleigh-cspec FILE: explicit .cspec (XML compiler_spec) pairing
+    // for --sleigh, for .ldefs-style names that differ from the spec
+    // basename. Empty = auto-discover <stem>.cspec sibling.
+    std::string sleighCspecPath;
     // --image: treat the positional input as a generic binary image
     // (ELF64/PE/Mach-O/IHex/SRec via BinaryImage) decompiled through
     // ImageProgramView instead of the ELF32-only ElfFile pipeline.

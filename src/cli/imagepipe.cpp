@@ -834,13 +834,20 @@ int runImagePipeline(const CliOptions& opt,
     // including worker-thread builds, happens inside this function).
     std::unique_ptr<dc::sleigh::SleighSpec> sleighSpec;
     std::unique_ptr<dc::IArchBackend> sleighBackend;
+    if (!opt.sleighCspecPath.empty() && opt.sleighPath.empty()) {
+        std::cerr << "error: --sleigh-cspec requires --sleigh\n";
+        return 2;
+    }
     if (!opt.sleighPath.empty()) {
         if (opt.archHint && *opt.archHint != ArchId::SLEIGH) {
             std::cerr << "error: --arch conflicts with --sleigh (the spec "
                          "defines the architecture)\n";
             return 2;
         }
-        auto specRes = dc::sleigh::parseSleighSpecFile(opt.sleighPath);
+        auto specRes = opt.sleighCspecPath.empty()
+            ? dc::sleigh::parseSleighSpecFile(opt.sleighPath)
+            : dc::sleigh::parseSleighSpecFileWithCspec(
+                  opt.sleighPath, opt.sleighCspecPath);
         if (!specRes) {
             // Parser diagnostics already carry file:line prefixes.
             std::cerr << "error: --sleigh " << opt.sleighPath << ": "
@@ -854,7 +861,8 @@ int runImagePipeline(const CliOptions& opt,
         std::cerr << "sleigh: " << opt.sleighPath << ": "
                   << sleighSpec->tokens.size() << " tokens, "
                   << sleighSpec->patterns.size() << " patterns, "
-                  << sleighSpec->registers.size() << " registers, "
+                  << sleighSpec->registers.size() << " registers"
+                  << (sleighSpec->hasCspec ? " +cspec" : "") << ", "
                   << (sleighSpec->bigEndian ? "big" : "little")
                   << "-endian " << sleighSpec->addrBits << "-bit\n";
     }

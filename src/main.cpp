@@ -138,6 +138,9 @@ void usage() {
                  "                    stripped-style sub_<hex> discovery —\n"
                  "                    use --all/--func. E.g.\n"
                  "                    --image --raw 0x8000 --sleigh cpu.sl blob.bin\n"
+                 "  --sleigh-cspec F   with --sleigh: explicit .cspec calling-\n"
+                 "                    convention file (default: auto-discover\n"
+                 "                    <stem>.cspec next to the spec)\n"
                  "  --xrefs           list data references (objects/strings) per function\n"
                  "  --refs TARGET     list functions referencing TARGET (name or address)\n"
                  "  --list-callees    list callee edges (--func/--all)\n"
@@ -379,6 +382,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     std::string archName;
     bool archSet = false;
     std::string sleighPath;
+    std::string sleighCspecPath;
     bool xrefsOut = false;
     std::optional<std::string> refsTarget;
     std::string savePath;
@@ -518,6 +522,22 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
             sleighPath = arg.substr(9);
             if (sleighPath.empty()) {
                 std::cerr << "error: --sleigh requires a spec file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg == "--sleigh-cspec") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --sleigh-cspec requires a file path\n";
+                exitCode = 2; return false;
+            }
+            sleighCspecPath = argv[++i];
+            if (sleighCspecPath.empty()) {
+                std::cerr << "error: --sleigh-cspec requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg.rfind("--sleigh-cspec=", 0) == 0) {
+            sleighCspecPath = arg.substr(15);
+            if (sleighCspecPath.empty()) {
+                std::cerr << "error: --sleigh-cspec requires a file path\n";
                 exitCode = 2; return false;
             }
         } else if (arg == "--xrefs") {
@@ -1239,6 +1259,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
         opt.archHint = archId;
     }
     opt.sleighPath = sleighPath;
+    opt.sleighCspecPath = sleighCspecPath;
     opt.xrefsOut = xrefsOut;
     opt.refsTarget = refsTarget;
     opt.savePath = savePath;
