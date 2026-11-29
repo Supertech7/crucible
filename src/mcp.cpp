@@ -932,6 +932,20 @@ Json callTool(McpSession& s, const std::string& name, const Json& args,
             errMsg = "disasm requires \"function\" or \"all\": true";
             return Json{};
         }
+    } else if (name == "get_cfg") {
+        std::string f;
+        argv = s.argvFor(args, err);
+        if (argv.empty()) { errMsg = err; return Json{}; }
+        argv.push_back("--dump-cfg");
+        if (argString(args, "function", f) && !f.empty()) {
+            argv.push_back("--func");
+            argv.push_back(f);
+        } else if (flag("all")) {
+            argv.push_back("--all");
+        } else {
+            errMsg = "get_cfg requires \"function\" or \"all\": true";
+            return Json{};
+        }
     } else if (name == "entropy") {
         argv = s.argvFor(args, err);
         if (argv.empty()) { errMsg = err; return Json{}; }
@@ -1062,6 +1076,63 @@ Json callTool(McpSession& s, const std::string& name, const Json& args,
         }
         if (flag("json")) argv.push_back("--diff-json");
         if (flag("lsh")) argv.push_back("--diff-lsh");
+    } else if (name == "bsim_query") {
+        // BSim query shape over the standalone --diff engine: the query
+        // side is the session image ("path" overrides, default: server
+        // path) and "corpus" is the candidate image. There is no
+        // persisted BSim feature index (BsimIndex is in-memory only),
+        // so a query is a pairwise feature match against another image.
+        // Bare argv like diff: --diff rejects a positional ELF input.
+        std::string query, corpus;
+        if (argString(args, "path", query) && !query.empty()) {
+            if (query.front() == '-') {
+                errMsg = "invalid path: must not start with '-'";
+                return Json{};
+            }
+        } else if (!s.defaultPath.empty()) {
+            query = s.defaultPath;
+        } else {
+            errMsg = "no query image: pass \"path\" or start the server "
+                     "with one";
+            return Json{};
+        }
+        if (!need("corpus", corpus)) return Json{};
+        argv.push_back("--diff");
+        argv.push_back(query);
+        argv.push_back(corpus);
+        double minScore = 0.0;
+        if (argDouble(args, "min_score", minScore)) {
+            argv.push_back("--min-score");
+            argv.push_back(std::to_string(minScore));
+        }
+        long long limit = -1;
+        if (argInt(args, "limit", limit) && limit > 0) {
+            argv.push_back("--diff-limit");
+            argv.push_back(std::to_string(limit));
+        }
+        if (flag("json")) argv.push_back("--diff-json");
+        if (flag("lsh")) argv.push_back("--diff-lsh");
+    } else if (name == "add_comment") {
+        // --db-comment is a standalone .reproj edit like --db-undo: it
+        // carries its own FILE operand, needs no ELF positional, and
+        // ignores session overrides, so argv stays bare. Argv order is
+        // FILE ADDR [KIND] TEXT — the parser treats a kind word followed
+        // by TEXT as KIND, anything else as TEXT.
+        std::string file, addr, text, kind;
+        if (!need("file", file) || !need("address", addr) ||
+            !need("text", text)) return Json{};
+        if (argString(args, "kind", kind) && !kind.empty() &&
+            kind != "pre" && kind != "post" && kind != "eol" &&
+            kind != "repeatable" && kind != "function") {
+            errMsg = "add_comment: invalid \"kind\" "
+                     "(pre|post|eol|repeatable|function)";
+            return Json{};
+        }
+        argv.push_back("--db-comment");
+        argv.push_back(file);
+        argv.push_back(addr);
+        if (!kind.empty()) argv.push_back(kind);
+        argv.push_back(text);
     } else if (name == "rename") {
         std::string oldName, newName;
         if (!need("old", oldName) || !need("new", newName)) return Json{};
@@ -1321,6 +1392,14 @@ Json toolsList() {
                     {"all", boolProp("disassemble every function")}}, {})));
 
     tools.arr.push_back(makeTool(
+        "get_cfg",
+        "Print the lifted control-flow graph for one function "
+        "(\"function\") or every function (\"all\": true); the pseudo-C "
+        "output follows the CFG listing.",
+        toolSchema({{"path", pathProp}, {"function", funcProp},
+                    {"all", boolProp("dump every function's CFG")}}, {})));
+
+    tools.arr.push_back(makeTool(
         "entropy",
         "Print a Shannon-entropy report over the image's allocated "
         "sections (packed/encrypted-region detection).",
@@ -1400,6 +1479,18 @@ Json toolsList() {
                    {"file"})));
 
     tools.arr.push_back(makeTool(
+        "add_comment",
+        "Set a comment at an address in a .reproj database (like "
+        "--db-comment FILE ADDR [KIND] TEXT; standalone, no ELF "
+        "needed). \"kind\": pre|post|eol|repeatable|function "
+        "(default eol).",
+        toolSchema({{"file", strProp(".reproj database path")},
+                    {"address", strProp("comment address (0xADDR or decimal)")},
+                    {"text", strProp("comment text")},
+                    {"kind", strProp("pre|post|eol|repeatable|function")}},
+                   {"file", "address", "text"})));
+
+    tools.arr.push_back(makeTool(
         "reproj_info",
         "Print a .reproj database's metadata and per-table row counts "
         "(standalone; no ELF needed).",
@@ -1437,6 +1528,23 @@ Json toolsList() {
                     {"json", boolProp("machine-readable report")},
                     {"lsh", boolProp("MinHash/LSH candidate retrieval")}},
                    {"a", "b"})));
+
+    tools.arr.push_back(makeTool(
+        "bsim_query",
+        "Binary-similarity query (BSim): extract normalized function "
+        "features from the query image (\"path\", default: the server "
+        "image) and match them against the functions of \"corpus\" — "
+        "another binary image. There is no persisted feature index, so "
+        "each call is a pairwise --diff match; \"lsh\": true retrieves "
+        "candidates via the MinHash/LSH index, \"json\": true emits a "
+        "machine-readable report.",
+        toolSchema({{"path", pathProp},
+                    {"corpus", strProp("candidate/corpus image path")},
+                    {"min_score", numProp("match floor 0..1 (default 0.5)")},
+                    {"limit", numProp("max features per side (default 256)")},
+                    {"json", boolProp("machine-readable report")},
+                    {"lsh", boolProp("MinHash/LSH candidate retrieval")}},
+                   {"corpus"})));
 
     tools.arr.push_back(makeTool(
         "rename",
