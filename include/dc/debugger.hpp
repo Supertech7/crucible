@@ -364,4 +364,144 @@ private:
     std::vector<std::pair<std::string, Addr>> symbols_;
 };
 
+// ---- native (Win32) backend ----
+
+// Options for Win32DebuggerBackend::attach/launch — the transport-
+// neutral subset a caller (e.g. the --rpc emuOpenNative method) fills
+// after JSON parsing. Exactly one of pid / exePath selects the target:
+// pid > 0 attaches to a running process; exePath non-empty launches a
+// new process under DEBUG_ONLY_THIS_PROCESS.
+struct Win32OpenParams {
+    uint32_t pid = 0;                  // attach target (0 = launch)
+    std::string exePath;               // launch target ("" = attach)
+    std::vector<std::string> cmdArgs;  // extra command-line arguments
+};
+
+// What open learned about the debuggee, for the caller's diagnostics.
+struct Win32ImageInfo {
+    uint32_t pid = 0;
+    std::string exePath;      // launched path or attached image path
+    uint64_t imageBase = 0;   // main module base address
+    Addr entry = 0;           // image entry point (launch only; 0 on attach)
+};
+
+// Win32DebuggerBackend — debugs REAL processes through the Win32 Debug
+// API (DebugActiveProcess / CreateProcess DEBUG_ONLY_THIS_PROCESS,
+// WaitForDebugEvent, ContinueDebugEvent, Get/SetThreadContext,
+// Read/WriteProcessMemory). x86-64 targets only; WOW64/ARM64 guests are
+// refused honestly at open(). Implemented in src/win32_debugger.cpp
+// (lib dc, _WIN32-guarded; open() fails cleanly elsewhere).
+//
+// Contract mapping & honest limits (see debugger.hpp notes):
+//   * Single-threaded VIEW: the machine state exposed is the thread
+//     that produced the most recent debug event (all debuggee threads
+//     are frozen while an event is pending). threadCount() reports the
+//     real thread count; there is no per-thread register selection.
+//   * Breakpoints are REAL int3 (0xCC) patches: addBreakpoint writes
+//     the trap byte over the target, the hit restores the original
+//     byte and rewinds rip, and the byte is re-armed after the
+//     instruction executes (single-step over the restored insn). This
+//     is stronger than the emu backend's pc-match — it fires on ANY
+//     thread executing the address — but removal/exit always restores
+//     original bytes first.
+//   * stepN() is a real TF-flag (EFlags bit 8) single-step per
+//     instruction; steps() counts completed steps. run() continues
+//     until a breakpoint hit, a second-chance exception, or process
+//     exit — instruction counting is not observable through the Debug
+//     API, so maxSteps is accepted but NOT enforceable (documented).
+//   * stepOver() is unsupported (rc -4): call detection needs an
+//     instruction decoder the backend does not own.
+//   * stepOut() uses the x86-64 stack heuristic: the return address is
+//     read from [rsp] and the backend single-steps until pc reaches it
+//     (bounded; rc -2 on budget exhaustion). Same heuristic class as
+//     the emu backends' link-register step-out.
+//   * Watchpoints and reverse execution are NOT supported (DR-register
+//     watchpoints and process rewind are future lanes); the queries
+//     report false and the mutators fail honestly.
+//   * reset(entry,args) cannot re-prime a real process: it records
+//     entry/args, clears breakpoints, sets rip=entry when entry!=0,
+//     and loads the first four SysV/Win64 args into rcx/rdx/r8/r9.
+//   * Symbols are not resolved (no PDB lane yet); symbols() is empty.
+//   * The destructor detaches (DebugActiveProcessStop) — it never
+//     kills the debuggee — after restoring all patched breakpoint
+//     bytes. Removing the backend mid-run leaves the process running.
+class Win32DebuggerBackend final : public IDebuggerBackend {
+public:
+    ~Win32DebuggerBackend() override;
+
+    Win32DebuggerBackend(const Win32DebuggerBackend&) = delete;
+    Win32DebuggerBackend& operator=(const Win32DebuggerBackend&) = delete;
+
+    // Attach to pid, or launch params.exePath with params.cmdArgs.
+    // On success the debuggee is stopped at a pending debug event
+    // (initial system breakpoint for launches; a DebugBreakProcess
+    // breakpoint for attaches) with `info` filled in. On failure no
+    // debug session is left behind.
+    static Result<std::unique_ptr<IDebuggerBackend>> open(
+        const Win32OpenParams& params, Win32ImageInfo& info);
+
+    // ---- IDebuggerBackend ----
+    const char* name() const override { return "win32"; }
+    std::string archName() const override { return "x86-64"; }
+    // Real OS thread count (Toolhelp32 snapshot); 0 once the process
+    // has exited.
+    uint32_t threadCount() const override;
+    bool supportsWatchpoints() const override { return false; }
+    bool supportsReverse() const override { return false; }
+    // No call detection without a decoder -> rc -4.
+    bool supportsStepOver() const override { return false; }
+    // [rsp] return-address heuristic (see class notes).
+    bool supportsStepOut() const override { return true; }
+    bool supportsBreakpoints() const override { return true; }
+
+
+    const std::vector<GdbRegDesc>& regDesc() const override;
+    bool regRead(int idx, uint8_t* out, size_t nbytes) const override;
+    bool regWrite(int idx, const uint8_t* in, size_t nbytes) override;
+    Addr pc() const override;
+    void setPc(Addr pc) override;
+    uint64_t steps() const override;
+    bool readMem(Addr addr, uint32_t size, uint64_t& out) const override;
+    bool writeMem(Addr addr, uint32_t size, uint64_t val) override;
+    size_t regionCount() const override;
+    Addr regionBase(size_t i) const override;
+    uint64_t regionSize(size_t i) const override;
+    bool regionWritable(size_t i) const override;
+
+    void reset(Addr entry,
+               const std::vector<uint64_t>& args) override;
+    DebugRunResult stepN(uint64_t n) override;
+    DebugRunResult run(uint64_t maxSteps) override;
+    DebugRunResult stepOver() override;
+    DebugRunResult stepOut() override;
+
+    bool addBreakpoint(Addr addr) override;
+    bool removeBreakpoint(Addr addr) override;
+    void clearBreakpoints() override;
+    std::vector<Addr> breakpoints() const override;
+    Addr lastBreakpointHit() const override;
+
+    bool addWatchpoint(Addr addr, uint32_t size,
+                       WatchKind kind) override;
+    void clearWatchpoints() override;
+    void clearWatchHits() override;
+    const std::deque<WatchHit>& watchHits() const override;
+
+    bool rewind(uint64_t nSteps) override;
+    bool rewindTo(Addr pc) override;
+    bool tracing() const override { return false; }
+    bool enableReverse(uint64_t capacity) override;
+
+    const std::vector<std::pair<std::string, Addr>>&
+    symbols() const override;
+    Addr entry() const override;
+    const std::vector<uint64_t>& args() const override;
+    std::string lastError() const override;
+
+private:
+    Win32DebuggerBackend();  // allocates Impl; use open()
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 }  // namespace dc

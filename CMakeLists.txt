@@ -68,6 +68,7 @@ add_library(dc
     src/resig.cpp
     src/gdbrsp.cpp
     src/gdbtcp.cpp
+    src/win32_debugger.cpp
 )
 target_include_directories(dc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
@@ -1473,6 +1474,22 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_debugger_tests>")
 endif()
 add_test(NAME dc_debugger_tests COMMAND dc_debugger_tests)
+
+# Win32DebuggerBackend tests (native Win32 Debug API backend):
+# capability honesty, open() failure paths, and a real launch +
+# attach + int3-breakpoint + TF-single-step session against a child
+# process (the test binary re-launches itself in --win32-dbg-child
+# mode, which waits on the parent handle so it cannot be orphaned).
+add_executable(dc_win32_debugger_tests tests/win32_debugger_tests.cpp)
+target_link_libraries(dc_win32_debugger_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_win32_debugger_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_win32_debugger_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_win32_debugger_tests>")
+endif()
+add_test(NAME dc_win32_debugger_tests COMMAND dc_win32_debugger_tests)
 
 # GDB TCP transport tests: GdbTcpListener/GdbTcpConn over a real
 # loopback socket (ephemeral port), bidirectional byte fidelity, EOF

@@ -161,7 +161,9 @@ bool parseAddress(const std::string& text, Addr& value) {
                      (text[1] == 'x' || text[1] == 'X');
     const char* const first = text.data() + (hex ? 2 : 0);
     const char* const last = text.data() + text.size();
-    uint32_t parsed = 0;
+    // u64 width: 64-bit emu/native debugger sessions address the full
+    // address space (was uint32_t — silently rejected >4 GiB addrs).
+    uint64_t parsed = 0;
     const auto result = std::from_chars(first, last, parsed, hex ? 16 : 10);
     if (result.ec != std::errc() || result.ptr != last) return false;
     value = parsed;

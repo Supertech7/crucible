@@ -43,6 +43,10 @@
 // Live emulation sessions (all arches --image --emulate supports —
 // rv32 ELF/raw, rv64, aarch64, x86-64 — behind the GdbEmu adapter
 // interface):
+//   emuOpenNative{elf, pid?|exe?|target?|path?, args?}
+//               opens a REAL process via Win32DebuggerBackend (native
+//               x86-64 debug API); `elf` is just the session key. All
+//               other emu* verbs then operate on the live process.
 //   emuOpen    {elf, func?|addr?|entry?, args?, rawBase?, arch?,
 //               trace?, traceCap?}
 //   emuStep    {elf, n?}          step n insns (default 1)
@@ -393,6 +397,63 @@ Json emuOpenMethod(ElfSession& sess, const std::string& elf,
     return emuFinishOpen(sess, elf, params, std::move(opened.value), info);
 }
 
+// emuOpenNative {elf, pid?|exe?|target?|path?, args?}: opens a REAL
+// process through Win32DebuggerBackend (src/win32_debugger.cpp,
+// include/dc/debugger.hpp) and stores it in the same per-elf emu slot,
+// so every emu* verb (emuStep/emuRun/emuRegs/emuMemRead/emuBreak/...)
+// works on the live process unchanged. `elf` is only the session key —
+// any label works (e.g. "dbg-notepad"); it is NOT loaded as an image.
+//   pid (number)            -> DebugActiveProcess attach
+//   exe|target|path (str)   -> CreateProcess DEBUG_ONLY_THIS_PROCESS
+//   args (string array)     -> extra command-line arguments (launch)
+// Honest limits (arch "x86-64" only): no watchpoints, no rewind,
+// stepOver -> rc -4, stepOut via [rsp] heuristic, run() cannot count
+// instructions (maxSteps unenforceable). x86/ARM64 guests are refused
+// at open with a clear error.
+Json emuOpenNativeMethod(ElfSession& sess, const std::string& elf,
+                         const Json& params) {
+    sess.emu.reset();  // one emu session per elf; open replaces it
+    Win32OpenParams wp;
+    const Json* pidJ = rpcParam(params, "pid");
+    if (pidJ) {
+        const std::string t = rpcJsonScalar(*pidJ);
+        Addr p = 0;
+        if (!parseAddress(t, p) || p == 0 || p > 0xffffffffull) {
+            throw RpcError("emuOpenNative: bad pid '" + t + "'");
+        }
+        wp.pid = static_cast<uint32_t>(p);
+    }
+    for (const char* key : {"exe", "target", "path"}) {
+        const std::string t = rpcParamString(params, key);
+        if (!t.empty()) {
+            wp.exePath = t;
+            break;
+        }
+    }
+    const Json* argsJ = rpcParam(params, "args");
+    if (argsJ && argsJ->type == Json::Type::Arr) {
+        for (const Json& v : argsJ->arr)
+            wp.cmdArgs.push_back(rpcJsonScalar(v));
+    }
+    Win32ImageInfo info;
+    auto opened = Win32DebuggerBackend::open(wp, info);
+    if (!opened) throw RpcError("emuOpenNative: " + opened.error);
+
+    Json r = Json::objectV();
+    r.set("ok", Json::booleanV(true));
+    r.set("session", Json::stringV(elf));
+    r.set("backend", Json::stringV("win32"));
+    r.set("arch", Json::stringV("x86-64"));
+    r.set("pid", Json::numberV(static_cast<double>(info.pid)));
+    r.set("exe", Json::stringV(info.exePath));
+    r.set("imageBase", Json::stringV(emuHex64(info.imageBase)));
+    r.set("entry", Json::stringV(emuHex64(info.entry)));
+    r.set("pc", Json::stringV(emuHex64(opened.value->pc())));
+    r.set("halted", Json::booleanV(false));
+    sess.emu = std::move(opened.value);
+    return r;
+}
+
 const char* emuStopName(int rc) {
     switch (rc) {
         case 0: return "running";
@@ -493,6 +554,9 @@ Json emuMethod(const std::string& method, ElfSession& sess,
                std::optional<Addr> rawBase) {
     if (method == "emuOpen") {
         return emuOpenMethod(sess, elf, params, rawBase);
+    }
+    if (method == "emuOpenNative") {
+        return emuOpenNativeMethod(sess, elf, params);
     }
     IDebuggerBackend& s = emuBackendFor(sess);
     if (method == "emuClose") {
@@ -824,7 +888,14 @@ Json emuMethod(const std::string& method, ElfSession& sess,
             Addr a = 0;
             if (!parseAddress(t, a))
                 throw RpcError("emuBreak: bad addr '" + t + "'");
-            s.addBreakpoint(a);
+            // addBreakpoint can genuinely fail on the native backend
+            // (int3 patch needs a writable/executable page); emu
+            // pc-match never fails. Report it instead of silently
+            // listing an empty set.
+            if (!s.addBreakpoint(a)) {
+                throw RpcError("emuBreak: could not set breakpoint at " +
+                               emuHex64(a));
+            }
             Json r = Json::objectV();
             r.set("ok", Json::booleanV(true));
             r.set("addr", Json::stringV(emuHex64(a)));
@@ -1373,7 +1444,8 @@ struct RpcServer {
             "callees", "emulate", "rename", "setType",
             "search", "objects", "strings", "fid", "refs", "path",
             "dot", "loadProject", "saveProject", "lookup", "locate",
-            "emuOpen", "emuStep", "emuStepOver", "emuStepOut",
+            "emuOpen", "emuOpenNative", "emuStep", "emuStepOver",
+            "emuStepOut",
             "emuRun", "emuRegs", "emuMemRead",
             "emuMemWrite", "emuReset", "emuClose", "emuRegWrite",
             "emuSetPc", "emuWatch", "emuUnwatch", "emuBreak",
@@ -1391,7 +1463,8 @@ struct RpcServer {
         // per-arch limits). Explicit
         // names, not a prefix match: "emulate" is the one-shot
         // CLI-emulation method and must keep its own dispatch below.
-        if (method == "emuOpen" || method == "emuStep" ||
+        if (method == "emuOpen" || method == "emuOpenNative" ||
+            method == "emuStep" ||
             method == "emuStepOver" || method == "emuStepOut" ||
             method == "emuRun" || method == "emuRegs" ||
             method == "emuMemRead" || method == "emuMemWrite" ||
