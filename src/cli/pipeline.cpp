@@ -1718,6 +1718,31 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             return 1;
         }
     }
+    // DWARF-lattice spelling seeding: recovered parameter spellings that
+    // name a DWARF struct/union tag (`struct Point *`) but whose function
+    // has no param/local DIE coverage still recover real member names
+    // instead of S_<reg>/f_*. Runs after every explicit struct source
+    // (project, DWARF params, --retypes, --db-decompile) and only fills
+    // registers that have no override yet, so those always win.
+    if (haveEmitTypes) {
+        for (const auto& [addr, ov] : typeOverrides) {
+            if (!ov.hasParams) continue;
+            const size_t nargs = std::min<size_t>(ov.params.size(), 8);
+            for (size_t i = 0; i < nargs; ++i) {
+                if (ov.params[i].empty()) continue;
+                const uint32_t reg =
+                    dc::rv::A0 + static_cast<uint32_t>(i);
+                if (const auto fit = structOverrides.find(addr);
+                    fit != structOverrides.end() && fit->second.count(reg))
+                    continue;
+                dc::StructOverride so;
+                if (!dwarfStructOverrideForSpelling(
+                        emitTypes, ov.params[i], viewArch.addrBits, so))
+                    continue;
+                structOverrides[addr][reg] = std::move(so);
+            }
+        }
+    }
     ctx.metaDone = true;
     }
 

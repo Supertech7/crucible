@@ -140,6 +140,99 @@ int main() {
     CHECK(retypeStructOverride(arch, ptId, so2));
     CHECK(so2.name == "Point");
 
+    // -- dwarfStructOverrideForSpelling ------------------------------------
+    // Synthetic DWARF lattice: named struct/union tags in DwarfTypes::byName
+    // recover the same StructOverride shape when a recovered spelling names
+    // them (`struct Point *`). The helper is what pipeline.cpp/imagepipe.cpp
+    // seed for functions with no param/local DIE coverage.
+    dc::DwarfTypes dt;
+    const dc::TypeId i32s = dt.tf.getInt(32, true);
+    const dc::TypeId i32u = dt.tf.getInt(32, false);
+    {
+        std::vector<dc::StructMember> mem;
+        dc::StructMember x;
+        x.name = "x";
+        x.type = i32s;
+        x.offsetBits = 0;
+        dc::StructMember y;
+        y.name = "y";
+        y.type = i32s;
+        y.offsetBits = 32;
+        dc::StructMember fl;
+        fl.name = "flags";
+        fl.type = i32u;
+        fl.offsetBits = 64;
+        fl.bitWidth = 3;
+        mem.push_back(x);
+        mem.push_back(y);
+        mem.push_back(fl);
+        dt.byName["Point"] = dt.tf.getStruct("Point", std::move(mem));
+    }
+    {
+        std::vector<dc::StructMember> mem;
+        dc::StructMember u;
+        u.name = "u";
+        u.type = i32u;
+        u.offsetBits = 0;
+        dc::StructMember i;
+        i.name = "i";
+        i.type = i32s;
+        i.offsetBits = 0;
+        mem.push_back(u);
+        mem.push_back(i);
+        dt.byName["Word"] = dt.tf.getUnion("Word", std::move(mem));
+    }
+    {
+        std::vector<dc::StructMember> mem;
+        dc::StructMember p;
+        p.name = "p";
+        p.type = dt.tf.getPointer(i32u);
+        p.offsetBits = 0;
+        mem.push_back(p);
+        dt.byName["Box"] = dt.tf.getStruct("Box", std::move(mem));
+    }
+    dt.byName["Fwd"] = dt.tf.getIncompleteStruct("Fwd");
+    dt.byName["Empty"] = dt.tf.getStruct("Empty", {});
+
+    dc::StructOverride dso;
+    // struct keyword + single pointer -> tag layout with real members.
+    CHECK(dwarfStructOverrideForSpelling(dt, "struct Point *", 32, dso));
+    CHECK(dso.name == "Point");
+    CHECK(dso.members.size() == 3);
+    CHECK(dso.members[0].name == "x" && dso.members[0].offset == 0 &&
+          dso.members[0].width == 4);
+    CHECK(dso.members[1].name == "y" && dso.members[1].offset == 4);
+    CHECK(dso.members[2].name == "flags");
+    CHECK(dso.members[2].bitOffset == 64);
+    CHECK(dso.members[2].bitSize == 3);
+    CHECK(dso.members[2].offset == 8);
+
+    // Bare tag spelling and union keyword both resolve through byName.
+    CHECK(dwarfStructOverrideForSpelling(dt, "Point*", 32, dso));
+    CHECK(dso.name == "Point");
+    CHECK(dwarfStructOverrideForSpelling(dt, "union Word *", 32, dso));
+    CHECK(dso.name == "Word");
+    CHECK(dso.members.size() == 2);
+
+    // Exact tag: `struct Word` must not borrow the union tag, and pointer
+    // member widths follow the target pointer size.
+    CHECK(!dwarfStructOverrideForSpelling(dt, "struct Word *", 32, dso));
+    CHECK(dwarfStructOverrideForSpelling(dt, "struct Box *", 32, dso));
+    CHECK(dso.members[0].width == 4);
+    dc::StructOverride dso64;
+    CHECK(dwarfStructOverrideForSpelling(dt, "struct Box *", 64, dso64));
+    CHECK(dso64.members[0].width == 8);
+
+    // Rejected: by-value aggregate, multi-pointer, enum keyword, unknown
+    // tag, forward-declared and memberless aggregates.
+    CHECK(!dwarfStructOverrideForSpelling(dt, "struct Point", 32, dso));
+    CHECK(!dwarfStructOverrideForSpelling(dt, "struct Point **", 32, dso));
+    CHECK(!dwarfStructOverrideForSpelling(dt, "enum Point *", 32, dso));
+    CHECK(!dwarfStructOverrideForSpelling(dt, "struct Missing *", 32, dso));
+    CHECK(!dwarfStructOverrideForSpelling(dt, "struct Fwd *", 32, dso));
+    CHECK(!dwarfStructOverrideForSpelling(dt, "struct Empty *", 32, dso));
+    CHECK(!dwarfStructOverrideForSpelling(dt, "int32_t *", 32, dso));
+
     // -- loadRetypesFile round-trip ----------------------------------------
     auto ser = dc::serializeRetypes(arch.tf);
     CHECK(ser);

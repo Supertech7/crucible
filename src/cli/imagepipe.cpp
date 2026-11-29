@@ -1845,6 +1845,32 @@ int runImagePipeline(const CliOptions& opt,
             if (df.variadic) ov.variadic = true;
         }
     }
+    // DWARF-lattice spelling seeding: recovered parameter spellings that
+    // name a DWARF struct/union tag (`struct Point *`) but whose function
+    // has no param/local DIE coverage still recover real member names
+    // instead of S_<reg>/f_*. Runs after the DWARF param overrides and
+    // only fills registers that have no override yet, so DWARF/--retypes
+    // layouts always win.
+    if (haveEmitTypes) {
+        const size_t nArgRegs = arch.conv.intArgRegs.size();
+        for (const auto& [addr, ov] : typeOverrides) {
+            if (!ov.hasParams) continue;
+            const size_t nargs = std::min<size_t>(ov.params.size(), nArgRegs);
+            for (size_t i = 0; i < nargs; ++i) {
+                if (ov.params[i].empty()) continue;
+                const uint32_t reg =
+                    arch.conv.intArgRegAt(static_cast<int>(i));
+                if (const auto fit = structOverrides.find(addr);
+                    fit != structOverrides.end() && fit->second.count(reg))
+                    continue;
+                dc::StructOverride so;
+                if (!dwarfStructOverrideForSpelling(
+                        emitTypes, ov.params[i], arch.addrBits, so))
+                    continue;
+                structOverrides[addr][reg] = std::move(so);
+            }
+        }
+    }
     if (lang.go) {
         for (const dc::Function& fn : built)
             goPclnLineInfo(*lang.go, fn, sourceLocs, lineMarks);

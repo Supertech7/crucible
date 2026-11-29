@@ -836,6 +836,131 @@ bool resolveTypeToken(const std::string& tok, const RetypeVocab* vocab,
 bool retypeStructOverride(const dc::RetypesArchive& arch, dc::TypeId tid,
                           dc::StructOverride& out);
 
+// Byte width of a DWARF-lattice member's declared type when unambiguous;
+// 0 means "unknown / arch-dependent" (aggregates, enums, arrays,
+// unsized) and becomes the wildcard StructMemberOverride::width the
+// DWARF param path also uses. Pointers report the target pointer width.
+inline int dwarfTagMemberWidthBytes(const dc::TypeFactory& tf,
+                                    dc::TypeId id, uint32_t ptrBits) {
+    id = tf.resolve(id);
+    if (!tf.valid(id)) return 0;
+    const dc::TypeNode& n = tf.type(id);
+    switch (n.kind) {
+        case dc::TypeKind::Bool: return 1;
+        case dc::TypeKind::Int:
+            return (n.widthBits % 8 == 0) ? n.widthBits / 8 : 0;
+        case dc::TypeKind::Float: return 4;
+        case dc::TypeKind::Double: return 8;
+        case dc::TypeKind::Ptr:
+            return (ptrBits % 8 == 0) ? static_cast<int>(ptrBits / 8) : 0;
+        default: return 0;
+    }
+}
+
+// DWARF-lattice spelling -> StructOverride. Resolves a recovered
+// parameter spelling (`struct S *`, `union U *`, bare `S *`) against
+// DwarfTypes::byName using the same parsing shape as the emitter's
+// dwarfTypeSpelling (trailing '*'s, leading struct/union/enum keyword or
+// bare tag). When the spelling denotes a POINTER to a complete named
+// struct/union tag, fills `out` with the bare tag name and member
+// names/offsets/bitfields in the same shape retypeStructOverride and the
+// DWARF param path produce. `ptrBits` is the target pointer width
+// (32/64) for member widths. Returns false for by-value aggregate
+// spellings (no address to name), enums, forward-declared/empty
+// aggregates, and spellings that do not name a known tag — callers keep
+// the synthesized S_<reg>/f_* layout in those cases.
+inline bool dwarfStructOverrideForSpelling(const dc::DwarfTypes& dt,
+                                           const std::string& spelling,
+                                           uint32_t ptrBits,
+                                           dc::StructOverride& out) {
+    out = dc::StructOverride{};
+    if (spelling.empty() || dt.byName.empty()) return false;
+    std::string s = spelling;
+    const auto rtrim = [](std::string& x) {
+        while (!x.empty() &&
+               (x.back() == ' ' || x.back() == '\t' || x.back() == '\n' ||
+                x.back() == '\r'))
+            x.pop_back();
+    };
+    const auto ltrim = [](std::string& x) {
+        size_t i = 0;
+        while (i < x.size() &&
+               (x[i] == ' ' || x[i] == '\t' || x[i] == '\n' || x[i] == '\r'))
+            ++i;
+        x.erase(0, i);
+    };
+    rtrim(s);
+    // Pointer suffix: `Point *`, `Point*`, `struct U *` count. The
+    // register holds an address to the aggregate, so exactly one '*' is
+    // required — `S **` is a pointer to a pointer (DWARF's structPointee
+    // rejects it the same way) and by-value `S` has no address to name.
+    int stars = 0;
+    while (!s.empty() && s.back() == '*') {
+        s.pop_back();
+        ++stars;
+        rtrim(s);
+    }
+    if (stars != 1) return false;
+    // Leading `struct `/`union `/`enum ` keyword or a bare tag name.
+    std::string name = s;
+    bool kwStruct = false, kwUnion = false, kwEnum = false;
+    for (const char* kw : {"struct ", "union ", "enum "}) {
+        const size_t k = std::char_traits<char>::length(kw);
+        if (name.size() > k && name.compare(0, k, kw) == 0) {
+            name = name.substr(k);
+            kwStruct = kw[0] == 's';
+            kwUnion = kw[0] == 'u';
+            kwEnum = kw[0] == 'e';
+            break;
+        }
+    }
+    ltrim(name);
+    rtrim(name);
+    if (name.empty() || kwEnum) return false;
+    const auto it = dt.byName.find(name);
+    if (it == dt.byName.end()) return false;
+    const dc::TypeId id = dt.tf.resolve(it->second);
+    if (!dt.tf.valid(id)) return false;
+    const dc::TypeNode& n = dt.tf.type(id);
+    if (n.kind != dc::TypeKind::Struct && n.kind != dc::TypeKind::Union)
+        return false;
+    // Exact tag: a `struct S` spelling must not borrow a same-named union
+    // tag (and vice versa); bare `S` accepts whichever byName recorded.
+    if (kwStruct && n.kind != dc::TypeKind::Struct) return false;
+    if (kwUnion && n.kind != dc::TypeKind::Union) return false;
+    if (n.forwardDeclared || n.name.empty() || n.members.empty())
+        return false;
+    out.name = n.name;  // emitter sanitizeNames + prints `struct <name>`
+    std::unordered_set<std::string> memberNames;
+    for (const dc::StructMember& m : n.members) {
+        dc::StructMemberOverride mo;
+        std::string mn = dc::sanitizeName(m.name);
+        const std::string base = mn;
+        for (int k = 2; !memberNames.insert(mn).second; ++k)
+            mn = base + "_" + std::to_string(k);
+        mo.name = mn;
+        mo.type = dt.tf.typeName(m.type);
+        mo.width = dwarfTagMemberWidthBytes(dt.tf, m.type, ptrBits);
+        if (m.bitWidth > 0 && m.bitWidth <= 32 &&
+            m.offsetBits != dc::kNoMemberOffset) {
+            // Bitfield: absolute bit offset like the DWARF param path's
+            // DW_OP_bit_piece offsets; byte offset for container math.
+            mo.bitOffset = static_cast<int64_t>(m.offsetBits);
+            mo.bitSize = static_cast<int>(m.bitWidth);
+            mo.offset = static_cast<int64_t>(m.offsetBits / 8);
+        } else {
+            // Byte member: needs a byte-aligned explicit offset. Members
+            // without one (kNoMemberOffset) have no honest mapping onto
+            // observed access offsets — skip them rather than guess.
+            if (m.offsetBits == dc::kNoMemberOffset || (m.offsetBits % 8) != 0)
+                continue;
+            mo.offset = static_cast<int64_t>(m.offsetBits / 8);
+        }
+        out.members.push_back(std::move(mo));
+    }
+    return !out.members.empty();
+}
+
 // SIG grammar parser shared by --type (pipeline.cpp/imagepipe.cpp) and
 // --db-decompile retype blobs (dbemit.cpp):
 // `void` | TYPE | TYPE(p0,p1,...) | void(...)`. When `vocab` is given,
