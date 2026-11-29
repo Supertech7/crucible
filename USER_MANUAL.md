@@ -24,7 +24,7 @@ log see `Features/README.md` (architecture deep-dive) and `BUG_FIXES.md`
 ```powershell
 cmake -S . -B build-msvc -G Ninja
 cmake --build build-msvc
-ctest --test-dir build-msvc          # 244 tests
+ctest --test-dir build-msvc          # 255 tests
 ```
 
 The binary is `build-msvc/riscv-decomp.exe`. Test fixture:
@@ -69,7 +69,7 @@ multi-function binary prints the function list.
 | `--arch NAME` | With `--image --raw`: declare the architecture of a flat binary — `rv32` (default), `rv64`, `x86`, `x64`/`x86-64`, `arm`, `arm64`/`aarch64`, `sleigh`. Container formats carry their own arch; this hint only applies to headerless raw input. `sleigh` additionally requires `--sleigh SPEC`. |
 | `--sleigh FILE` | With `--image` only: decode/lift the input through a SLEIGH spec (`.slaspec`/`.sinc` source; `.include` resolves relative to the spec file; `define space`/`register`/`context`/`bitrange`, `attach`, constexpr macros, `@`-preprocessor directives, and `define constructor` p-code are supported — see `libs/dc_sleigh/include/dc/sleigh.hpp` for the exact grammar coverage). The spec supplies endianness (`define endian`) and address size (`define addrsize`); the image's arch is forced to `sleigh`. There is no symbol table, so function discovery uses image symbols or the stripped-binary path (`sub_<hex>` names seeded from the entry point) — use `--all`/`--func`. A sibling `<stem>.cspec` (Ghidra XML `compiler_spec`) is auto-loaded for calling conventions; `--sleigh-cspec` overrides the pairing. Typical use: `riscv-decomp --image --raw 0x8000 --sleigh cpu.sl blob.bin`. Parse errors are reported as `file:line:` diagnostics on stderr. |
 | `--sleigh-cspec FILE` | With `--sleigh`: explicit `.cspec` calling-convention file for `.ldefs`-style pairings whose basename differs from the spec. Default: auto-discover `<stem>.cspec` next to the spec. |
-| `--plugin FILE` | With `--image` only (repeatable): load a plugin DLL (`DC_PLUGIN_ABI_VERSION` 1 C ABI — see `include/dc/plugin.hpp`). Plugins may register arch backends (api v3), IR observer/mutator passes, hook subscribers, and host queries; on the CLI path only arch-backend registration is live (passes/hooks/queries need a `ScriptContext`). |
+| `--plugin FILE` | (repeatable): load a plugin DLL (`DC_PLUGIN_ABI_VERSION` 1 C ABI — see `include/dc/plugin.hpp`). Plugins may register arch backends (api v3), IR observer/mutator passes, hook subscribers, and host queries. On the CLI decompile paths (ELF32 and `--image`) plugins bind to a real `ScriptContext`: IR passes run once per emitted function after the built-in pass chain, `FunctionDecompiled`/`FunctionRenamed`/`TypeChanged` hooks fire, and v2 mutations (`rename_function`/`set_type`) fold into the same run's emission — with `--db-decompile FILE` they also persist to the `.reproj`. Without a db, `add_comment` returns `DC_PLUGIN_ERR_UNSUPPORTED`. `--plugin` is a usage error on standalone modes (`--reproj*`, `--db-*`, `--sarif*`, `--diff`, inventory flags). |
 | `--arch-id N` | With `--image --raw`: select a plugin-registered arch id (`7`–`15`; mutually exclusive with `--arch`). Requires the backend to be loaded via `--plugin` — e.g. `riscv-decomp --image --raw 0x8000 --plugin cpu.dll --arch-id 7 blob.bin`. |
 | `--raw ADDR` | Treat the input as a flat binary/firmware blob loaded at `ADDR` (`0x`-hex or decimal). The whole file becomes one executable section; entry defaults to `ADDR`. Stripped-style discovery supplies `sub_<hex>` names — all other modes work. With `--image`, `--arch` selects the decode/lift backend. |
 
@@ -104,7 +104,7 @@ rejected.
 | `--json` | Emit a JSON function inventory and exit. |
 | `--fid` | Print a per-function FNV-1a hash of raw bytes (library fingerprinting). |
 | `--entropy` | Scan for high-entropy (packed/encrypted) regions: per-region range, section, mean/peak bits-per-byte, size, exec flag. |
-| `--rtti` | Print an RTTI type-name inventory and exit: recovered Itanium typeinfo-name strings and MSVC `.?AV`/`.?AU`/`.?AT` TypeDescriptor names (demangled), each with address, encoding, and origin (`scan`/`symbol`/`ptr`/`derived`), plus `typeinfo:`/`vtables:` pointer-graph correlation sections (`[heuristic]` marks pointer-scan hits). Works on ELF32 and `--image` inputs. A name in rodata proves the type exists in the image, not that any function uses it. |
+| `--rtti` | Print an RTTI type-name inventory and exit: recovered Itanium typeinfo-name strings and MSVC `.?AV`/`.?AU`/`.?AT` TypeDescriptor names (demangled), each with address, encoding, and origin (`scan`/`symbol`/`ptr`/`derived`), plus `typeinfo:`/`vtables:` pointer-graph correlation sections (`[heuristic]` marks pointer-scan hits). Works on ELF32 and `--image` inputs. Also decodes vtable method slots to function symbols where provable (`vtable methods:` section — `heuristic` marks pointer-scan vtables and unnamed code-pointer targets) and recovers base-class edges (`class hierarchy:` section — Itanium `__si`/`__vmi_class_type_info` and MSVC x64 COL chains; `proven` only when the base pointer resolves to a discovered typeinfo). A name in rodata proves the type exists in the image, not that any function uses it. |
 | `--xrefs` | List data references (objects/strings) per function. |
 | `--refs TARGET` | List functions referencing `TARGET` (name or address). |
 | `--search PAT` | Scan for a pattern and exit. `PAT` is a prefixed spec; a bare hex string is the legacy masked byte pattern. Kinds: `bytes:DE AD ?? EF` (masked bytes, `??`/`?x`/`x?` wildcards — same as bare hex), `str:"text"`/`str:text` (ASCII/UTF-8 substring over allocated section bytes; hits print quoted printable context), `imm:N` (matches a decoded instruction whose `Insn::imm` equals `N` — `[+-]decimal` or `0x`-hex — or whose disassembly text contains `N` as a standalone decimal/hex token), `mn:NAME` (exact decoded mnemonic; `mn:NAME*` = prefix match, e.g. `mn:add*` hits `add`/`addi`/`add.uw`), `re:REGEX` (`std::regex` ECMAScript over each decoded instruction's disassembly text). `imm:`/`mn:`/`re:` linearly decode executable sections with RV32C halfword stepping (decode failure resyncs +2 bytes). Byte/str hits print `0xADDR: bytes  [section] symbol[+off]`; insn hits print `0xADDR: <disasm>  [section] symbol[+off]`. Cap 1000 hits + `... N more`. Works with `--raw`. |
@@ -211,6 +211,7 @@ query surface `search`, `objects`, `strings`, `fid`, `refs`, `path`,
 | Method | Params → result |
 |---|---|
 | `emuOpen` | `{elf, func?\|addr?\|entry?, args?, rawBase?, arch?}` → `{ok, arch, entry, pc, halted, regions[]}`; primes a live session (RV32 ELF/raw, AArch64, x86-64) |
+| `emuOpenNative` | `{elf, pid?\|exe?\|target?\|path?, args?}` → debug a **real process** via the Win32 Debug API (Windows only, x86-64 PE targets): `pid` attaches, `exe`/`target`/`path` launches. `elf` is just the session key label. All `emu*` verbs then operate on the live process — real `int3` breakpoints (any thread), TF single-step, register/memory access. Honestly unsupported there: watchpoints, rewind, stepOver, symbols; `run` can't enforce `maxSteps`. Launch failure, WOW64, and non-x64 targets error at open. The debuggee is detached (never killed) on `emuClose`/daemon exit |
 | `emuStep` | `{elf, n?}` → step up to `n` instructions (default 1) |
 | `emuStepOver` / `emuStepOut` | `{elf}` → step over a call / run until the link-register return address (rv32/rv64/aarch64; x86-64 returns `rc -4` unsupported — `ret` pops the stack). `stepOut` is a link-register heuristic: non-ABI callees may run to the step budget |
 | `emuRun` | `{elf, maxSteps?}` → run to halt/fault/syscall/unsupported |
@@ -593,7 +594,7 @@ input error.
 
 ## 11. Testing
 
-`ctest --test-dir build-msvc` runs 244 tests: unit tests (`dc_tests`),
+`ctest --test-dir build-msvc` runs 255 tests: unit tests (`dc_tests`),
 DWARF parser tests (`dc_dwarf_tests`), per-function end-to-end
 decompilation checks, switch/jump-table fixtures, stripped-binary
 discovery, call-graph queries, `--jobs` determinism, `--emulate`,
