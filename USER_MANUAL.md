@@ -24,7 +24,7 @@ log see `Features/README.md` (architecture deep-dive) and `BUG_FIXES.md`
 ```powershell
 cmake -S . -B build-msvc -G Ninja
 cmake --build build-msvc
-ctest --test-dir build-msvc          # 255 tests
+ctest --test-dir build-msvc          # 262 tests
 ```
 
 The binary is `build-msvc/riscv-decomp.exe`. Test fixture:
@@ -104,7 +104,7 @@ rejected.
 | `--json` | Emit a JSON function inventory and exit. |
 | `--fid` | Print a per-function FNV-1a hash of raw bytes (library fingerprinting). |
 | `--entropy` | Scan for high-entropy (packed/encrypted) regions: per-region range, section, mean/peak bits-per-byte, size, exec flag. |
-| `--rtti` | Print an RTTI type-name inventory and exit: recovered Itanium typeinfo-name strings and MSVC `.?AV`/`.?AU`/`.?AT` TypeDescriptor names (demangled), each with address, encoding, and origin (`scan`/`symbol`/`ptr`/`derived`), plus `typeinfo:`/`vtables:` pointer-graph correlation sections (`[heuristic]` marks pointer-scan hits). Works on ELF32 and `--image` inputs. Also decodes vtable method slots to function symbols where provable (`vtable methods:` section — `heuristic` marks pointer-scan vtables and unnamed code-pointer targets) and recovers base-class edges (`class hierarchy:` section — Itanium `__si`/`__vmi_class_type_info` and MSVC x64 COL chains; `proven` only when the base pointer resolves to a discovered typeinfo). A name in rodata proves the type exists in the image, not that any function uses it. |
+| `--rtti` | Print an RTTI type-name inventory and exit: recovered Itanium typeinfo-name strings and MSVC `.?AV`/`.?AU`/`.?AT` TypeDescriptor names (demangled), each with address, encoding, and origin (`scan`/`symbol`/`ptr`/`derived`), plus `typeinfo:`/`vtables:` pointer-graph correlation sections (`[heuristic]` marks pointer-scan hits). Works on ELF32 and `--image` inputs. Also decodes vtable method slots to function symbols where provable (`vtable methods:` section — `heuristic` marks pointer-scan vtables and unnamed code-pointer targets) and recovers base-class edges (`class hierarchy:` section — Itanium `__si`/`__vmi_class_type_info` and MSVC x64 COL chains; `proven` only when the base pointer resolves to a discovered typeinfo) and per-function `this`-type attribution (`this-type attribution:` — a function provably storing a vtable address point through its entry `this` register, no calls/syscall clobbers; call-free ctor bodies only). A name in rodata proves the type exists in the image, not that any function uses it. |
 | `--xrefs` | List data references (objects/strings) per function. |
 | `--refs TARGET` | List functions referencing `TARGET` (name or address). |
 | `--search PAT` | Scan for a pattern and exit. `PAT` is a prefixed spec; a bare hex string is the legacy masked byte pattern. Kinds: `bytes:DE AD ?? EF` (masked bytes, `??`/`?x`/`x?` wildcards — same as bare hex), `str:"text"`/`str:text` (ASCII/UTF-8 substring over allocated section bytes; hits print quoted printable context), `imm:N` (matches a decoded instruction whose `Insn::imm` equals `N` — `[+-]decimal` or `0x`-hex — or whose disassembly text contains `N` as a standalone decimal/hex token), `mn:NAME` (exact decoded mnemonic; `mn:NAME*` = prefix match, e.g. `mn:add*` hits `add`/`addi`/`add.uw`), `re:REGEX` (`std::regex` ECMAScript over each decoded instruction's disassembly text). `imm:`/`mn:`/`re:` linearly decode executable sections with RV32C halfword stepping (decode failure resyncs +2 bytes). Byte/str hits print `0xADDR: bytes  [section] symbol[+off]`; insn hits print `0xADDR: <disasm>  [section] symbol[+off]`. Cap 1000 hits + `... N more`. Works with `--raw`. |
@@ -211,7 +211,7 @@ query surface `search`, `objects`, `strings`, `fid`, `refs`, `path`,
 | Method | Params → result |
 |---|---|
 | `emuOpen` | `{elf, func?\|addr?\|entry?, args?, rawBase?, arch?}` → `{ok, arch, entry, pc, halted, regions[]}`; primes a live session (RV32 ELF/raw, AArch64, x86-64) |
-| `emuOpenNative` | `{elf, pid?\|exe?\|target?\|path?, args?}` → debug a **real process** via the Win32 Debug API (Windows only, x86-64 PE targets): `pid` attaches, `exe`/`target`/`path` launches. `elf` is just the session key label. All `emu*` verbs then operate on the live process — real `int3` breakpoints (any thread), TF single-step, register/memory access. Honestly unsupported there: watchpoints, rewind, stepOver, symbols; `run` can't enforce `maxSteps`. Launch failure, WOW64, and non-x64 targets error at open. The debuggee is detached (never killed) on `emuClose`/daemon exit |
+| `emuOpenNative` | `{elf, pid?\|exe?\|target?\|path?, args?}` → debug a **real process** via the Win32 Debug API (Windows only): `pid` attaches, `exe`/`target`/`path` launches. Guest arch auto-detected — x86-64 native, x86-32 WOW64 (i386 register table), aarch64 on ARM64 hosts (compile-verified, untested on hardware); ARM64EC/x64-emulated guests refused. `elf` is just the session key label. All `emu*` verbs operate on the live process — real `int3`/`brk #0` breakpoints (any thread), TF/`PSTATE.SS` single-step, `stepOver` (call-skip), `stepOut` (`[rsp]`/`[esp]`/x30-LR heuristics), DR0-3 watchpoints on x86 + ARM64 `WVR/WCR` slots (2 max, read-only kind allowed on ARM64 only), PE-export + dbghelp-PDB `symbols()` (main module), memory regions. Honestly unsupported: rewind, `run` can't enforce `maxSteps`, x86 `WatchKind::Read`, ARM64 watchpoints beyond one 8-byte block. The debuggee is detached (never killed) on `emuClose`/daemon exit |
 | `emuStep` | `{elf, n?}` → step up to `n` instructions (default 1) |
 | `emuStepOver` / `emuStepOut` | `{elf}` → step over a call / run until the link-register return address (rv32/rv64/aarch64; x86-64 returns `rc -4` unsupported — `ret` pops the stack). `stepOut` is a link-register heuristic: non-ABI callees may run to the step budget |
 | `emuRun` | `{elf, maxSteps?}` → run to halt/fault/syscall/unsupported |
@@ -496,10 +496,13 @@ Decompilation backends (decode → lift → shared IR pipeline):
 - **SLEIGH/plugin ISAs**: p-code coverage is a bounded subset (~60
   ops); `FLOAT_CEIL/FLOOR/ROUND`, `CPUI_*`, internal SSA ops
   (`MULTIEQUAL`/`CALLOTHER`/…), `with` dataflow, top-level `with`
-  blocks, parameterized `macro name(args)`, and `.sla` compiled-spec
-  loading are unsupported (a compiled `.sla`/ELF/NUL-containing spec
-  file is rejected up front with a named diagnostic — only
-  `.slaspec`/`.sinc` source is accepted). Plugin lift is bounded
+  blocks, parameterized `macro name(args)` are unsupported. A
+  compiled `.sla` file IS parsed (`libs/dc_sleigh/src/sla.cpp` —
+  zlib inflate + packed element/symbol/space tables, verified
+  against Ghidra's format) and `--sleigh foo.sla` prints the spec
+  inventory, but p-code decode is not yet supported so it exits 1.
+  ELF/NUL-containing spec files are still rejected with a named
+  diagnostic. Plugin lift is bounded
   (no `dc::Expr`
   trees across the ABI — `OPAQUE` is the escape hatch).
 - **x86-64** — `--image` ELF64 `EM_X86_64`, PE x64, Mach-O x86_64 slices,
@@ -594,7 +597,7 @@ input error.
 
 ## 11. Testing
 
-`ctest --test-dir build-msvc` runs 255 tests: unit tests (`dc_tests`),
+`ctest --test-dir build-msvc` runs 262 tests: unit tests (`dc_tests`),
 DWARF parser tests (`dc_dwarf_tests`), per-function end-to-end
 decompilation checks, switch/jump-table fixtures, stripped-binary
 discovery, call-graph queries, `--jobs` determinism, `--emulate`,
