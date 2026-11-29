@@ -74,6 +74,8 @@ constexpr uint64_t kAttrRnglistsBase = 0x74;    // DWARF5 .debug_rnglists
 constexpr uint64_t kAttrFrameBase = 0x40;       // CU/subprogram frame base
 constexpr uint64_t kAttrDwoName = 0x76;         // DWARF5 split-DWARF .dwo file
 constexpr uint64_t kAttrGNUdwoName = 0x2130;    // GNU variant (DWARF4 .dwo)
+constexpr uint64_t kAttrDwoId = 0x75;           // DWARF5 skeleton .dwo signature
+constexpr uint64_t kAttrGNUdwoId = 0x2131;      // GNU variant (DWARF4 .dwo)
 constexpr uint64_t kAttrConstValue = 0x1c;      // DW_TAG_enumerator
 
 // DW_AT_encoding values (DW_ATE_*); verified against readelf output:
@@ -133,10 +135,21 @@ constexpr uint64_t kFormAddrx2 = 0x2a;
 constexpr uint64_t kFormAddrx3 = 0x2b;
 constexpr uint64_t kFormAddrx4 = 0x2c;
 
+// DW_SECT_* column kinds used by .debug_cu_index/.debug_tu_index rows
+// (DWARF5 §7.3; the same numbering appears in GNU DebugFission v2 indexes).
+constexpr uint32_t kSectInfo = 1;    // .debug_info.dwo contribution
+constexpr uint32_t kSectAbbrev = 3;  // .debug_abbrev.dwo contribution
+
 // Upper bound on DIEs parsed per compile unit — hostile .debug_info
 // sections must not exhaust memory (each DIE costs ~100+ bytes across
 // Die/byOffset/children).
 constexpr size_t kMaxDiesPerUnit = size_t{1} << 20;
+
+// Bias added to the .dwo stream's .debug_info-space keys (cuNames,
+// funcDieAddrs, aranges cuOffsets, .debug_names cuOffsets) when a parse
+// handles both a primary and a .dwo unit stream, so the two offset
+// namespaces can never collide. 1<<40 is far beyond any real section.
+constexpr uint64_t kDwoInfoBias = uint64_t{1} << 40;
 
 // ---- byte reader ------------------------------------------------------------
 
@@ -2992,7 +3005,8 @@ bool readNamesForm(Reader& r, uint64_t form, uint64_t& val, int depth = 0) {
 // is reported through info.hasDebugNames (set by the caller); this
 // function only fills the index.
 void parseDebugNames(std::span<const uint8_t> sec,
-                     std::span<const uint8_t> strSec, DwarfInfo& info) {
+                     std::span<const uint8_t> strSec, DwarfInfo& info,
+                     uint64_t infoOffsetBias = 0) {
     size_t pos = 0;
     size_t entriesDecoded = 0;
     for (size_t unitIdx = 0;
@@ -3138,7 +3152,7 @@ void parseDebugNames(std::span<const uint8_t> sec,
                 if (unitByteOff == ~uint64_t{0}) continue;
                 if (hits.size() >= kMaxNameHits) break;
                 DwarfNameHit h;
-                h.cuOffset = readU32(unitByteOff);
+                h.cuOffset = readU32(unitByteOff) + infoOffsetBias;
                 h.dieOffset = dieOff;
                 h.dieOffsetAbsolute = dieAbsolute;
                 hits.push_back(h);
@@ -3198,7 +3212,8 @@ void parseDebugNames(std::span<const uint8_t> sec,
 // advisory index, so a bad unit never disturbs DIE parsing.
 constexpr size_t kMaxArangeEntries = size_t{1} << 20;
 
-void parseAranges(std::span<const uint8_t> sec, DwarfInfo& info) {
+void parseAranges(std::span<const uint8_t> sec, DwarfInfo& info,
+                  uint64_t cuOffsetBias = 0) {
     if (sec.empty()) return;
     Reader r{sec};
     while (r.ok && r.pos + 4 <= r.d.size() &&
@@ -3242,7 +3257,8 @@ void parseAranges(std::span<const uint8_t> sec, DwarfInfo& info) {
             // empty-after-truncation ranges are dropped.
             if (len != 0 && len <= ~uint64_t{0} - begin &&
                 info.aranges.size() < kMaxArangeEntries)
-                info.aranges.push_back({begin, begin + len, cuOff});
+                info.aranges.push_back(
+                    {begin, begin + len, cuOff + cuOffsetBias});
             if (r.pos >= unitEnd) break;
         }
         r.pos = unitEnd;
@@ -3255,7 +3271,126 @@ void parseAranges(std::span<const uint8_t> sec, DwarfInfo& info) {
               });
 }
 
+// ---- .debug_cu_index / .debug_tu_index (DWARF package files) ---------------
+//
+// Layout (no initial-length field; little-endian, dwarf32 throughout):
+//   version          u32 == 2 -> GNU DebugFission (DWARF4);
+//                    else u16 == 5 + u16 padding -> DWARF5
+//   section_count    u32   (columns: one per contributing .debug_*.dwo section)
+//   unit_count       u32   (indexed units / rows in the offset+size tables)
+//   slot_count       u32   (hash table slots; spec wants >= unit_count)
+//   signatures       slot_count x u64   (0 = empty slot)
+//   indices          slot_count x u32   (1-based row number; 0 = empty)
+//   section_kinds    section_count x u32 (DW_SECT_* per column)
+//   section_offsets  unit_count x section_count x u32
+//   section_sizes    unit_count x section_count x u32
+// Every read is bounds-checked with 64-bit math; any structural
+// inconsistency rejects the whole index (ok stays false) rather than
+// risking a misparse. Size caps keep hostile headers from forcing huge
+// allocations (unit_count is already bounded by the remaining bytes via
+// the table-size check, but a small crafted section could still claim
+// millions of tiny rows).
+constexpr uint32_t kMaxPkgUnits = 1u << 18;
+constexpr uint32_t kMaxPkgSlots = 1u << 22;
+constexpr uint32_t kMaxPkgColumns = 256;
+
+DwarfPackageIndex parsePackageIndex(std::span<const uint8_t> sec,
+                                    bool isTu) {
+    DwarfPackageIndex out;
+    out.isTu = isTu;
+    if (sec.size() < 16) return out;
+    Reader r{sec};
+    uint32_t version = 0;
+    const uint64_t v32 = r.u32();
+    if (v32 == 2) {
+        version = 2;
+    } else {
+        r.pos = 0;
+        if (r.u16() != 5) return out;
+        r.skip(2);  // padding
+        version = 5;
+    }
+    const uint32_t sectionCount = r.u32();
+    const uint32_t unitCount = r.u32();
+    const uint32_t slotCount = r.u32();
+    if (!r.ok || sectionCount == 0 || sectionCount > kMaxPkgColumns ||
+        unitCount == 0 || unitCount > kMaxPkgUnits ||
+        slotCount < unitCount || slotCount > kMaxPkgSlots)
+        return out;
+    // slot_count*12 + section_count*4 + unit_count*section_count*8 covers
+    // signatures+indices+kinds+offsets+sizes; all products fit u64.
+    const uint64_t need =
+        static_cast<uint64_t>(slotCount) * 12 +
+        static_cast<uint64_t>(sectionCount) * 4 +
+        static_cast<uint64_t>(unitCount) * sectionCount * 8;
+    if (need > sec.size() - r.pos) return out;
+
+    std::vector<uint64_t> sigs(slotCount);
+    std::vector<uint32_t> rows(slotCount);
+    for (uint32_t i = 0; i < slotCount; ++i) sigs[i] = r.u64();
+    for (uint32_t i = 0; i < slotCount; ++i) rows[i] = r.u32();
+    if (!r.ok) return out;
+    std::vector<uint32_t> kinds(sectionCount);
+    for (uint32_t i = 0; i < sectionCount; ++i) kinds[i] = r.u32();
+    if (!r.ok) return out;
+
+    out.units.resize(unitCount);
+    for (uint32_t u = 0; u < unitCount; ++u) {
+        auto& secs = out.units[u].sections;
+        secs.reserve(sectionCount);
+        for (uint32_t c = 0; c < sectionCount; ++c) {
+            DwarfPkgSectionRef ref;
+            ref.section = kinds[c];
+            ref.offset = r.u32();
+            ref.size = 0;  // sizes table follows the offsets table
+            secs.push_back(ref);
+        }
+    }
+    // Rewind-free two-pass would need the sizes base; sizes start right
+    // after unit_count*section_count offsets — r.pos already sits there.
+    for (uint32_t u = 0; u < unitCount; ++u)
+        for (uint32_t c = 0; c < sectionCount; ++c)
+            out.units[u].sections[c].size = r.u32();
+    if (!r.ok) return out;
+
+    // Hash slots map signature -> 1-based row. Empty slots carry
+    // sig == 0 && row == 0; a slot with exactly one of those set, a row
+    // outside [1, unitCount], or two slots claiming the same row all
+    // mark the index malformed.
+    for (uint32_t i = 0; i < slotCount; ++i) {
+        const uint64_t sig = sigs[i];
+        const uint32_t row = rows[i];
+        if (sig == 0 && row == 0) continue;
+        if (row == 0 || row > unitCount || sig == 0) return DwarfPackageIndex{};
+        DwarfPkgUnit& u = out.units[row - 1];
+        if (u.signature != 0) return DwarfPackageIndex{};  // duplicate row
+        u.signature = sig;
+    }
+    out.ok = true;
+    out.version = version;
+    out.unitCount = unitCount;
+    return out;
+}
+
 }  // namespace
+
+const DwarfPkgUnit* DwarfPackageIndex::find(uint64_t signature) const {
+    if (!ok || signature == 0) return nullptr;
+    for (const auto& u : units)
+        if (u.signature == signature) return &u;
+    return nullptr;
+}
+
+const DwarfPkgUnit* DwarfPackageIndex::findByInfoOffset(uint64_t off) const {
+    if (!ok) return nullptr;
+    for (const auto& u : units) {
+        for (const auto& s : u.sections) {
+            if (s.section != kSectInfo || s.size == 0) continue;
+            if (off >= s.offset && off - s.offset < s.size) return &u;
+        }
+    }
+    return nullptr;
+}
 
 DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                              std::span<const uint8_t> abbrevSec,
@@ -3268,14 +3403,48 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                              std::span<const uint8_t> strOffsetsSec,
                              std::span<const uint8_t> rnglistsSec,
                              std::span<const uint8_t> namesSec,
-                             std::span<const uint8_t> arangesSec) {
+                             std::span<const uint8_t> arangesSec,
+                             std::span<const uint8_t> cuIndexSec,
+                             std::span<const uint8_t> tuIndexSec,
+                             DwarfDwoSections dwo) {
     DwarfInfo info;
     // .debug_names presence is reported even when the DIE sections are
     // absent (the index alone cannot produce hits without .debug_info,
     // but hasDebugNames means "section supplied", not "index usable").
-    info.hasDebugNames = !namesSec.empty();
-    if (infoSec.empty() || abbrevSec.empty()) return info;
+    // The .dwo-side names section counts too: in a pure .dwp it is the
+    // only accelerator present.
+    info.hasDebugNames = !namesSec.empty() || !dwo.names.empty();
+    // Package indexes are advisory: parsed up front so skeleton dwo_id
+    // signatures can be correlated after the unit streams run, and a
+    // malformed index simply leaves ok == false.
+    info.cuIndex = parsePackageIndex(cuIndexSec, false);
+    info.tuIndex = parsePackageIndex(tuIndexSec, true);
+    const bool havePrimary = !infoSec.empty() && !abbrevSec.empty();
+    const bool haveDwo = !dwo.info.empty() && !dwo.abbrev.empty();
+    if (!havePrimary && !haveDwo) return info;
+    // When both streams parse, the .dwo side's .debug_info-space keys
+    // (cuNames, funcDieAddrs, aranges cuOffsets, .debug_names hits) are
+    // biased so they cannot collide with the primary stream's — internal
+    // lookups stay consistent while biased cuOffsets stop being real
+    // section offsets (documented on parseDwarfSections).
+    const uint64_t dwoBias = havePrimary ? kDwoInfoBias : 0;
 
+    // Parses one .debug_info-style unit stream into `info`. The eleven
+    // section spans mirror the primary arguments; `infoBias` is added to
+    // every CU's infoOffset so two streams never share key namespaces.
+    // Lambda parameter names deliberately shadow the outer ones so the
+    // unit-walk body below is stream-agnostic verbatim.
+    const auto runUnits = [&](std::span<const uint8_t> infoSec,
+                              std::span<const uint8_t> abbrevSec,
+                              std::span<const uint8_t> strSec,
+                              std::span<const uint8_t> lineStrSec,
+                              std::span<const uint8_t> lineSec,
+                              std::span<const uint8_t> loclistsSec,
+                              std::span<const uint8_t> addrSec,
+                              std::span<const uint8_t> locSec,
+                              std::span<const uint8_t> strOffsetsSec,
+                              std::span<const uint8_t> rnglistsSec,
+                              uint64_t infoBias) {
     Reader r{infoSec};
     while (r.ok && r.pos + 4 <= r.d.size()) {
         const size_t unitStart = r.pos;
@@ -3337,7 +3506,7 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
         cu.addrSize = addrSize;
         cu.offsetSize = 4;  // dwarf32 only
         cu.version = version;
-        cu.infoOffset = static_cast<uint64_t>(unitStart);
+        cu.infoOffset = static_cast<uint64_t>(unitStart) + infoBias;
         cu.typedefs = &info.types.typedefs;
 
         AbbrevTable abbrevs;
@@ -3375,19 +3544,36 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
 
         // Split DWARF: skeleton (DW_UT_skeleton) and .dwo
         // (DW_UT_split_compile) units name their .dwo file through
-        // DW_AT_dwo_name / DW_AT_GNU_dwo_name on the unit DIE. Record the
-        // names before the tag gate so skeleton units still surface them.
-        // Full split-DWARF resolution (locating and parsing the referenced
-        // .dwo files, or a .dwp package) is out of scope — the names are
-        // diagnostics for "debug info exists but lives elsewhere".
-        for (const uint64_t attr : {kAttrDwoName, kAttrGNUdwoName}) {
-            const auto it = cu.dies.front().attrs.find(attr);
-            if (it == cu.dies.front().attrs.end()) continue;
-            const std::string dn = resolveStr(cu, it->second);
+        // DW_AT_dwo_name / DW_AT_GNU_dwo_name on the unit DIE, and carry
+        // the package signature in DW_AT_dwo_id / DW_AT_GNU_dwo_id —
+        // the key .debug_cu_index/.debug_tu_index lookups use. Record
+        // both before the tag gate so skeleton units still surface them.
+        // Cross-file .dwo resolution (opening the named file, or a
+        // sibling .dwp on disk — there is no path context here) is out
+        // of scope; in-image .dwo sections are parsed as a second unit
+        // stream by the caller, and signatures correlate through
+        // DwarfInfo::dwoLinks.
+        {
+            std::string dn;
+            uint64_t dsig = 0;
+            for (const uint64_t attr : {kAttrDwoName, kAttrGNUdwoName}) {
+                const auto it = cu.dies.front().attrs.find(attr);
+                if (it == cu.dies.front().attrs.end()) continue;
+                const std::string v = resolveStr(cu, it->second);
+                if (!v.empty() && dn.empty()) dn = v;
+            }
+            for (const uint64_t attr : {kAttrDwoId, kAttrGNUdwoId}) {
+                const auto it = cu.dies.front().attrs.find(attr);
+                if (it == cu.dies.front().attrs.end()) continue;
+                if (it->second.kind == AttrKind::U64 && dsig == 0)
+                    dsig = it->second.u;
+            }
             if (!dn.empty() &&
                 std::find(info.dwoNames.begin(), info.dwoNames.end(), dn) ==
                     info.dwoNames.end())
                 info.dwoNames.push_back(dn);
+            if (!dn.empty() || dsig != 0)
+                info.dwoRefs.push_back({std::move(dn), dsig});
         }
 
         // A well-formed CU's first DIE is the compile-unit DIE; every
@@ -4001,6 +4187,23 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                              cu.lineRows.end());
         info.ok = true;
     }
+    };
+
+    if (havePrimary)
+        runUnits(infoSec, abbrevSec, strSec, lineStrSec, lineSec,
+                 loclistsSec, addrSec, locSec, strOffsetsSec, rnglistsSec,
+                 0);
+    // Split-DWARF second stream: the .debug_*.dwo sections carry the real
+    // code DIEs skeleton units point at. Every self-delimiting unit in the
+    // supplied info section parses — the package index is advisory and
+    // does not gate which contributions are read (it correlates them via
+    // dwoLinks below). The .dwo side uses its own section set throughout:
+    // .debug_abbrev.dwo/.debug_str.dwo offsets are meaningless against
+    // the primary tables.
+    if (haveDwo)
+        runUnits(dwo.info, dwo.abbrev, dwo.str, dwo.lineStr, dwo.line,
+                 dwo.loclists, dwo.addr, dwo.loc, dwo.strOffsets,
+                 dwo.rnglists, dwoBias);
     std::sort(info.inlineSites.begin(), info.inlineSites.end(),
               [](const DwarfInlineSite& a, const DwarfInlineSite& b) {
                   return a.lowPc != b.lowPc ? a.lowPc < b.lowPc
@@ -4011,14 +4214,21 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                   return a.addr < b.addr;
               });
     // The name index is independent of the CU walk — decode it last so
-    // a malformed index can never disturb the DIE harvest above.
-    if (!namesSec.empty()) parseDebugNames(namesSec, strSec, info);
+    // a malformed index can never disturb the DIE harvest above. The
+    // .dwo-side accelerator decodes against .debug_str.dwo and gets the
+    // same infoOffset bias as its unit stream so hits resolve against
+    // the biased funcDieAddrs keys.
+    if (!namesSec.empty()) parseDebugNames(namesSec, strSec, info, 0);
+    if (!dwo.names.empty() && haveDwo)
+        parseDebugNames(dwo.names, dwo.str, info, dwoBias);
     // .debug_aranges is likewise independent of the CU walk; decode it
     // last for the same reason — a malformed section can never disturb
     // the DIE harvest above. (Requires the DIE sections: the early
     // return above skips it when infoSec/abbrevSec are absent, which is
     // fine — aranges without .debug_info has no CU names to resolve.)
-    if (!arangesSec.empty()) parseAranges(arangesSec, info);
+    if (!arangesSec.empty()) parseAranges(arangesSec, info, 0);
+    if (!dwo.aranges.empty() && haveDwo)
+        parseAranges(dwo.aranges, info, dwoBias);
     // Resolve index hits back to harvested subprograms: each name-table
     // spelling that lands on a funcDieAddrs DIE contributes a candidate
     // name for that function's entry address. Declaration/abstract DIEs
@@ -4052,6 +4262,35 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
               [](const DwarfRangeList& a, const DwarfRangeList& b) {
                   return a.offset < b.offset;
               });
+    // Correlate skeleton dwo_id signatures with the package index: each
+    // ref whose signature names a cu_index row yields the contribution
+    // window inside .debug_info.dwo. Signatures absent from the index —
+    // or a missing/malformed index — simply produce no link; the .dwo
+    // stream itself was already parsed unconditionally above.
+    if (info.cuIndex.ok) {
+        for (const auto& ref : info.dwoRefs) {
+            if (ref.signature == 0) continue;
+            const DwarfPkgUnit* u = info.cuIndex.find(ref.signature);
+            if (!u) continue;
+            // The INFO column (DW_SECT_INFO == 1) carries the
+            // .debug_info.dwo window; producers numbering columns
+            // differently still get their first column as fallback.
+            const DwarfPkgSectionRef* infoRef = nullptr;
+            for (const auto& s : u->sections) {
+                if (s.section == kSectInfo) {
+                    infoRef = &s;
+                    break;
+                }
+            }
+            if (!infoRef && !u->sections.empty())
+                infoRef = &u->sections.front();
+            if (!infoRef) continue;
+            info.dwoLinks.push_back(
+                {ref.name, ref.signature,
+                 static_cast<uint64_t>(infoRef->offset),
+                 static_cast<uint64_t>(infoRef->size)});
+        }
+    }
     return info;
 }
 
@@ -5251,9 +5490,42 @@ DwarfInfo parseDwarf(const ElfFile& elf) {
     // pick() already falls back to the ".dwo"-suffixed name, covering
     // .debug_names.dwo for split-DWARF images.
     const auto namesSec = pick(".debug_names");
+    // .dwp package index sections are never ".dwo"-suffixed; parse them
+    // whenever present so DwarfInfo::cuIndex/tuIndex expose the tables
+    // even when no .dwo DIE sections accompany them.
+    std::span<const uint8_t> cuIndexSec;
+    std::span<const uint8_t> tuIndexSec;
+    if (const auto s = elf.sectionBytes(".debug_cu_index")) cuIndexSec = *s;
+    if (const auto s = elf.sectionBytes(".debug_tu_index")) tuIndexSec = *s;
+    // Split-DWARF second stream: only when a plain skeleton .debug_info
+    // coexists with .debug_info.dwo in the same image. When the image IS
+    // a .dwp (or a lone .dwo), pick() already routed the .dwo sections
+    // into the primary spans — parsing them again as `dwo` would
+    // double-harvest every unit.
+    DwarfDwoSections dwo;
+    if (elf.sectionBytes(".debug_info") &&
+        elf.sectionBytes(".debug_info.dwo")) {
+        const auto dpick = [&](const char* name) -> std::span<const uint8_t> {
+            const auto s = elf.sectionBytes(std::string(name) + ".dwo");
+            return s ? *s : std::span<const uint8_t>{};
+        };
+        dwo.info = dpick(".debug_info");
+        dwo.abbrev = dpick(".debug_abbrev");
+        dwo.str = dpick(".debug_str");
+        dwo.lineStr = dpick(".debug_line_str");
+        dwo.line = dpick(".debug_line");
+        dwo.loclists = dpick(".debug_loclists");
+        dwo.addr = dpick(".debug_addr");
+        dwo.loc = dpick(".debug_loc");
+        dwo.strOffsets = dpick(".debug_str_offsets");
+        dwo.rnglists = dpick(".debug_rnglists");
+        dwo.names = dpick(".debug_names");
+        dwo.aranges = dpick(".debug_aranges");
+    }
     return parseDwarfSections(
         infoSec, abbrevSec, strSec, lineStrSec, lineSec, loclistsSec,
-        addrSec, locSec, strOffsetsSec, rnglistsSec, namesSec, arangesSec);
+        addrSec, locSec, strOffsetsSec, rnglistsSec, namesSec, arangesSec,
+        cuIndexSec, tuIndexSec, dwo);
 }
 
 }  // namespace dc

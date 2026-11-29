@@ -12045,6 +12045,250 @@ void testDwarfEntryValueAndSplit() {
     }
 }
 
+// .debug_cu_index/.debug_tu_index package indexes (DWARF5 v5 header and
+// GNU DebugFission v2 header) plus end-to-end split-DWARF resolution: a
+// skeleton CU's DW_AT_dwo_id signature keys the cu_index row whose INFO
+// column windows the .debug_info.dwo contribution, and the supplied dwo
+// section set parses as a second unit stream into the same DwarfInfo.
+struct PkgIndexRow {
+    uint64_t sig;
+    std::vector<uint32_t> offs;    // per-column offsets (section order)
+    std::vector<uint32_t> sizes;   // per-column sizes
+};
+
+// Emits a .debug_cu_index/.debug_tu_index section. `kinds` are the
+// DW_SECT_* column ids (1 = info.dwo, 3 = abbrev.dwo); each row's sig is
+// placed in hash slot `i` with a 1-based row index. `slotCount` of 0
+// picks the smallest power of two >= row count (producers' convention).
+std::vector<uint8_t> makePkgIndex(uint32_t version,
+                                  const std::vector<uint32_t>& kinds,
+                                  const std::vector<PkgIndexRow>& rows,
+                                  uint32_t slotCount = 0) {
+    DwarfBuf b;
+    if (version == 2) {
+        b.u32(2);                                   // GNU fission version
+    } else {
+        b.u16(static_cast<uint16_t>(version));     // 5
+        b.u16(0);                                   // padding
+    }
+    b.u32(static_cast<uint32_t>(kinds.size()));
+    b.u32(static_cast<uint32_t>(rows.size()));
+    uint32_t slots = slotCount;
+    if (slots == 0) {
+        slots = 1;
+        while (slots < rows.size()) slots <<= 1;
+    }
+    b.u32(slots);
+    for (uint32_t i = 0; i < slots; ++i)
+        for (int k = 0; k < 8; ++k)
+            b.u8(static_cast<uint8_t>((i < rows.size() ? rows[i].sig : 0) >>
+                                      (8 * k)));
+    for (uint32_t i = 0; i < slots; ++i) b.u32(i < rows.size() ? i + 1 : 0);
+    for (uint32_t k : kinds) b.u32(k);
+    for (const auto& row : rows)
+        for (uint32_t c = 0; c < kinds.size(); ++c)
+            b.u32(row.offs.empty() ? 0 : row.offs[c]);
+    for (const auto& row : rows)
+        for (uint32_t c = 0; c < kinds.size(); ++c)
+            b.u32(row.sizes.empty() ? 0 : row.sizes[c]);
+    return b.b;
+}
+
+void testDwarfPackage() {
+    using namespace dc;
+    const StrSec ss;
+
+    // -- index parsing -------------------------------------------------
+    const uint64_t sig = 0x0123456789abcdefull;
+    const auto kinds = std::vector<uint32_t>{1, 3};  // INFO, ABBREV
+    const auto cuIdx = makePkgIndex(
+        5, kinds, {{sig, {0x40, 0x10}, {0x200, 0x40}}});
+    const auto tuIdx = makePkgIndex(
+        2, kinds, {{0x0fedcba987654321ull, {0x80, 0x20}, {0x100, 0x30}}});
+    {
+        // Only the index sections: nothing parses as DIEs but the tables
+        // must decode and answer signature/offset lookups.
+        const DwarfInfo di = parseDwarfSections(
+            {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, cuIdx, tuIdx);
+        CHECK(di.cuIndex.ok);
+        CHECK(di.cuIndex.version == 5);
+        CHECK(!di.cuIndex.isTu);
+        CHECK(di.cuIndex.unitCount == 1);
+        CHECK(di.cuIndex.units.size() == 1);
+        const DwarfPkgUnit* u = di.cuIndex.find(sig);
+        CHECK(u != nullptr);
+        if (u) {
+            CHECK(u->signature == sig);
+            CHECK(u->sections.size() == 2);
+            CHECK(u->sections[0].section == 1 && u->sections[0].offset == 0x40 &&
+                  u->sections[0].size == 0x200);
+            CHECK(u->sections[1].section == 3 && u->sections[1].offset == 0x10 &&
+                  u->sections[1].size == 0x40);
+        }
+        CHECK(di.cuIndex.find(0xdeadbeef) == nullptr);
+        CHECK(di.cuIndex.find(0) == nullptr);
+        // Offset-window lookup: [0x40, 0x240) belongs to the row.
+        CHECK(di.cuIndex.findByInfoOffset(0x40) == u);
+        CHECK(di.cuIndex.findByInfoOffset(0x23f) == u);
+        CHECK(di.cuIndex.findByInfoOffset(0x240) == nullptr);
+        CHECK(di.cuIndex.findByInfoOffset(0) == nullptr);
+        CHECK(di.tuIndex.ok);
+        CHECK(di.tuIndex.isTu);
+        CHECK(di.tuIndex.version == 2);
+        const DwarfPkgUnit* tu = di.tuIndex.find(0x0fedcba987654321ull);
+        CHECK(tu != nullptr);
+        CHECK(di.tuIndex.findByInfoOffset(0x80) == tu);
+        CHECK(di.tuIndex.findByInfoOffset(0x180) == nullptr);
+    }
+    {   // Malformed indexes are rejected, never misparsed.
+        const auto trunc = std::vector<uint8_t>(cuIdx.begin(),
+                                                 cuIdx.begin() + cuIdx.size() / 2);
+        const auto badVer = makePkgIndex(3, kinds,
+                                       {{sig, {0, 0}, {1, 1}}});
+        const auto fewSlots = makePkgIndex(5, kinds,
+                                         {{sig, {0, 0}, {1, 1}},
+                                          {0x1111, {0, 0}, {1, 1}}},
+                                         1);  // slot_count < unit_count
+        auto badRow = makePkgIndex(5, kinds,
+                                 {{sig, {0, 0}, {1, 1}}}, 2);
+        badRow[32] = 0x09;  // indices[0] -> row 9 > unit_count: malformed
+        const auto zeroSig = makePkgIndex(5, kinds,
+                                        {{0, {0, 0}, {1, 1}}});
+        const std::vector<uint8_t>* bads[] = {&trunc, &badVer, &fewSlots,
+                                              &badRow, &zeroSig};
+        for (const auto* bad : bads) {
+            const DwarfInfo di = parseDwarfSections(
+                {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, *bad, {});
+            CHECK(!di.cuIndex.ok);
+            CHECK(di.cuIndex.units.empty());
+        }
+        const DwarfInfo none = parseDwarfSections(
+            {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {});
+        CHECK(!none.cuIndex.ok && !none.tuIndex.ok);
+    }
+
+    // -- end-to-end: skeleton + .dwo stream + cu_index ------------------
+    // Skeleton abbrev: CU DIE with name/dwo_name/dwo_id, no children.
+    DwarfBuf sab;
+    sab.uleb(1); sab.uleb(0x11); sab.u8(0);
+    abbrevPair(sab, 0x03, 0x0e);   // name strp
+    abbrevPair(sab, 0x76, 0x0e);   // dwo_name strp
+    abbrevPair(sab, 0x75, 0x07);   // dwo_id data8
+    abbrevPair(sab, 0, 0);
+    sab.uleb(0);
+    const auto sabSec = sab.b;
+
+    // .dwo abbrev: CU (children, name/low_pc), void subprogram
+    // (name/low_pc/high_pc).
+    DwarfBuf dab;
+    dab.uleb(1); dab.uleb(0x11); dab.u8(1);
+    abbrevPair(dab, 0x03, 0x0e); abbrevPair(dab, 0x11, 0x01);
+    abbrevPair(dab, 0, 0);
+    dab.uleb(2); dab.uleb(0x2e); dab.u8(0);
+    abbrevPair(dab, 0x03, 0x0e); abbrevPair(dab, 0x11, 0x01);
+    abbrevPair(dab, 0x12, 0x06);
+    abbrevPair(dab, 0, 0);
+    dab.uleb(0);
+    const auto dabSec = dab.b;
+
+    const auto addStr = [](DwarfBuf& b, const char* s) {
+        const uint32_t off = static_cast<uint32_t>(b.tell());
+        for (const char* p = s; *p; ++p) b.u8(static_cast<uint8_t>(*p));
+        b.u8(0);
+        return off;
+    };
+    DwarfBuf sstr;
+    const uint32_t cuName = addStr(sstr, "skel.c");
+    const uint32_t dwoName = addStr(sstr, "cu.dwo");
+    DwarfBuf dstr;
+    const uint32_t dwoCuName = addStr(dstr, "dwo.c");
+    const uint32_t funcName = addStr(dstr, "dwo_func");
+
+    // Skeleton .debug_info (DWARF5 DW_UT_skeleton): dwo_name + dwo_id.
+    DwarfBuf si;
+    const size_t slenAt = si.tell();
+    si.u32(0); si.u16(5); si.u8(4); si.u8(4); si.u32(0);
+    si.uleb(1); si.u32(cuName); si.u32(dwoName);
+    for (int i = 0; i < 8; ++i)
+        si.u8(static_cast<uint8_t>(sig >> (8 * i)));
+    si.patch32(slenAt, static_cast<uint32_t>(si.tell() - slenAt - 4));
+
+    // .debug_info.dwo: one DW_UT_split_compile unit holding dwo_func.
+    DwarfBuf di5;
+    const size_t dlenAt = di5.tell();
+    di5.u32(0); di5.u16(5); di5.u8(5); di5.u8(4); di5.u32(0);
+    di5.uleb(1); di5.u32(dwoCuName); di5.u32(0x8000);
+    di5.uleb(2); di5.u32(funcName); di5.u32(0x9000); di5.u32(0x20);
+    di5.u8(0);                                   // end CU children
+    di5.patch32(dlenAt, static_cast<uint32_t>(di5.tell() - dlenAt - 4));
+
+    // cu_index row: signature -> [0, dwoInfo.size) in .debug_info.dwo,
+    // [0, abbrev.size) in .debug_abbrev.dwo.
+    const auto pkgIdx = makePkgIndex(
+        5, kinds,
+        {{sig, {0, 0},
+              {static_cast<uint32_t>(di5.b.size()),
+               static_cast<uint32_t>(dabSec.size())}}});
+
+    const DwarfDwoSections dwo{di5.b, dabSec, dstr.b,
+                               {}, {}, {}, {}, {}, {}, {}, {}, {}};
+    {   // Full resolution: index + both streams.
+        const DwarfInfo di = parseDwarfSections(
+            si.b, sabSec, sstr.b, {}, {}, {}, {}, {}, {}, {}, {}, {},
+            pkgIdx, {}, dwo);
+        CHECK(di.ok);
+        CHECK(di.funcs.count(0x9000) == 1);   // harvested from .dwo stream
+        CHECK(di.dwoNames.size() == 1);
+        if (!di.dwoNames.empty()) CHECK(di.dwoNames[0] == "cu.dwo");
+        CHECK(di.dwoRefs.size() == 1);
+        if (!di.dwoRefs.empty()) {
+            CHECK(di.dwoRefs[0].name == "cu.dwo");
+            CHECK(di.dwoRefs[0].signature == sig);
+        }
+        CHECK(di.cuIndex.ok);
+        CHECK(di.dwoLinks.size() == 1);
+        if (!di.dwoLinks.empty()) {
+            CHECK(di.dwoLinks[0].name == "cu.dwo");
+            CHECK(di.dwoLinks[0].signature == sig);
+            CHECK(di.dwoLinks[0].infoOffset == 0);
+            CHECK(di.dwoLinks[0].infoSize == di5.b.size());
+        }
+    }
+    {   // No index: the .dwo stream still parses; no links are produced.
+        const DwarfInfo di = parseDwarfSections(
+            si.b, sabSec, sstr.b, {}, {}, {}, {}, {}, {}, {}, {}, {},
+            {}, {}, dwo);
+        CHECK(di.ok);
+        CHECK(di.funcs.count(0x9000) == 1);
+        CHECK(!di.cuIndex.ok);
+        CHECK(di.dwoLinks.empty());
+    }
+    {   // Index but no dwo sections: tables decode, skeleton stays bare.
+        const DwarfInfo di = parseDwarfSections(
+            si.b, sabSec, sstr.b, {}, {}, {}, {}, {}, {}, {}, {}, {},
+            pkgIdx, {}, {});
+        CHECK(di.cuIndex.ok);
+        CHECK(di.dwoLinks.size() == 1);
+        CHECK(di.funcs.empty());
+    }
+    {   // Unknown signature: index parses, no link for it.
+        DwarfBuf si2;
+        const size_t slen2 = si2.tell();
+        si2.u32(0); si2.u16(5); si2.u8(4); si2.u8(4); si2.u32(0);
+        si2.uleb(1); si2.u32(cuName); si2.u32(dwoName);
+        for (int i = 0; i < 8; ++i) si2.u8(0x99);  // dwo_id data8 = 0x9999..
+        si2.patch32(slen2, static_cast<uint32_t>(si2.tell() - slen2 - 4));
+        const DwarfInfo di = parseDwarfSections(
+            si2.b, sabSec, sstr.b, {}, {}, {}, {}, {}, {}, {}, {}, {},
+            pkgIdx, {}, dwo);
+        CHECK(di.funcs.count(0x9000) == 1);
+        CHECK(di.dwoRefs.size() == 1);
+        if (!di.dwoRefs.empty())
+            CHECK(di.dwoRefs[0].signature == 0x9999999999999999ull);
+        CHECK(di.dwoLinks.empty());
+    }
+}
+
 // DWARF source-line emission: SourceLoc prints (file:line) in the function
 // header comment and FnLineMarks annotate goto-target labels with the
 // line-program row at their block address.
@@ -17362,6 +17606,7 @@ int main() {
     testDwarfParse();
     testDwarfMalformed();
     testDwarfEntryValueAndSplit();
+    testDwarfPackage();
     testSourceLineMarks();
     testProjectSaveLoad();
     testBitmanipDecode();

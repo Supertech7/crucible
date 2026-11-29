@@ -392,6 +392,87 @@ struct DwarfLocEvalCtx {
     std::span<const uint8_t> debugAddr;
 };
 
+// One column entry of a .debug_cu_index/.debug_tu_index unit row: which
+// package section the column feeds (a DW_SECT_* kind — 1 = .debug_info.dwo,
+// 3 = .debug_abbrev.dwo, ...; raw producer values are preserved) plus the
+// unit's [offset, offset+size) window inside that section.
+struct DwarfPkgSectionRef {
+    uint32_t section = 0;
+    uint32_t offset = 0;
+    uint32_t size = 0;
+};
+
+// One unit row of a DWARF package index: the 8-byte unit signature (the
+// value DW_AT_dwo_id / DW_AT_GNU_dwo_id carries on the skeleton DIE for
+// compile units; the type-unit signature for .debug_tu_index rows) and the
+// per-column section windows. `signature` is 0 for index rows no hash slot
+// references (dead rows kept so offset-window lookups stay complete).
+struct DwarfPkgUnit {
+    uint64_t signature = 0;
+    std::vector<DwarfPkgSectionRef> sections;
+};
+
+// Parsed .debug_cu_index (isTu == false) or .debug_tu_index (isTu == true)
+// contents — the DWARF5 package-file index (also the DWARF4 GNU
+// DebugFission v2 layout). The section is a signature hash table over
+// per-section offset/size tables; lookups are advisory — `ok` is false
+// when the section was absent or rejected as malformed, and consumers
+// must treat the index as a hint, never a hard requirement.
+struct DwarfPackageIndex {
+    bool ok = false;
+    bool isTu = false;
+    uint32_t version = 0;  // 2 (GNU fission) or 5 (DWARF5)
+    uint32_t unitCount = 0;
+    // Unit rows in table order (signature may be 0 — see DwarfPkgUnit).
+    std::vector<DwarfPkgUnit> units;
+
+    // Row carrying `signature` (signature 0 never matches), or nullptr.
+    const DwarfPkgUnit* find(uint64_t signature) const;
+    // Row whose DW_SECT_INFO (1) column window contains `off` — the
+    // lookup a sequential .debug_info.dwo scan uses to name each
+    // contribution. Returns nullptr when no INFO column exists or no
+    // window covers the offset.
+    const DwarfPkgUnit* findByInfoOffset(uint64_t off) const;
+};
+
+// The split-DWARF (.dwo) side of a parse: the same twelve sections as the
+// primary set, taken from the .debug_*.dwo variants (or the .dwp package
+// sections). Empty spans mean "not supplied"; a stream with an empty
+// `info` or `abbrev` is skipped entirely.
+struct DwarfDwoSections {
+    std::span<const uint8_t> info;
+    std::span<const uint8_t> abbrev;
+    std::span<const uint8_t> str;
+    std::span<const uint8_t> lineStr;
+    std::span<const uint8_t> line;
+    std::span<const uint8_t> loclists;
+    std::span<const uint8_t> addr;
+    std::span<const uint8_t> loc;
+    std::span<const uint8_t> strOffsets;
+    std::span<const uint8_t> rnglists;
+    std::span<const uint8_t> names;
+    std::span<const uint8_t> aranges;
+};
+
+// One skeleton/split unit's .dwo linkage: the DW_AT_dwo_name (or GNU
+// variant) spelling plus the DW_AT_dwo_id (or GNU variant) signature when
+// present. `dwoNames` keeps the names alone for compatibility; `dwoRefs`
+// pairs name and signature per unit.
+struct DwarfDwoRef {
+    std::string name;
+    uint64_t signature = 0;  // 0 = no DW_AT_dwo_id/GNU_dwo_id attribute
+};
+
+// A skeleton unit whose dwo_id signature resolved to a row of the parsed
+// .debug_cu_index: `infoOffset`/`infoSize` are the unit's contribution
+// window inside .debug_info.dwo (the INFO column of the index row).
+struct DwarfDwoLink {
+    std::string name;        // skeleton's dwo_name ("" when unnamed)
+    uint64_t signature = 0;
+    uint64_t infoOffset = 0;
+    uint64_t infoSize = 0;
+};
+
 struct DwarfInfo {
     // Function signatures keyed by low_pc (== the function's entry address
     // for out-of-line definitions).
@@ -410,8 +491,24 @@ struct DwarfInfo {
     std::vector<DwarfLineRow> lineRows;
     // DW_AT_dwo_name references found on skeleton/split compile units —
     // the .dwo file names a full split-DWARF resolution would need. The
-    // parser does not open them (see parseDwarf note).
+    // parser does not open them by name (see parseDwarf note); in-image
+    // .dwo sections are resolved by presence, not filename.
     std::vector<std::string> dwoNames;
+    // Name+signature pairs for the same skeleton/split units: `name` is
+    // the DW_AT_dwo_name/GNU_dwo_name spelling ("" when absent),
+    // `signature` the DW_AT_dwo_id/GNU_dwo_id value (0 when absent).
+    // Signatures key into cuIndex below.
+    std::vector<DwarfDwoRef> dwoRefs;
+    // Parsed .debug_cu_index/.debug_tu_index package indexes supplied to
+    // the parser (DWARF5 .dwp / GNU DebugFission). `ok == false` means the
+    // section was absent or rejected as malformed — always advisory.
+    DwarfPackageIndex cuIndex;
+    DwarfPackageIndex tuIndex;
+    // Skeleton units whose dwo_id signature matched a cu_index row:
+    // name -> signature -> contribution window inside .debug_info.dwo.
+    // Populated after both unit streams are parsed; empty when no index
+    // was supplied or no signature resolved.
+    std::vector<DwarfDwoLink> dwoLinks;
     // True when a .debug_names(.dwo) section was supplied to the parser.
     // `nameIndex` below carries whatever could be decoded from it.
     bool hasDebugNames = false;
@@ -516,18 +613,35 @@ struct DwarfInfo {
 // (DW_AT_loclists_base), and rnglistx via .debug_rnglists
 // (DW_AT_rnglists_base). `namesSec` is the DWARF5 .debug_names accelerator
 // index; when present it is decoded into DwarfInfo::nameIndex (see
-// lookupName). Split DWARF is partially supported: skeleton
+// lookupName). Split DWARF is supported in-image: skeleton
 // (DW_UT_skeleton) and split (DW_UT_split_compile) units parse like compile
 // units, DW_AT_dwo_name references are collected into DwarfInfo::dwoNames,
-// and .debug_names(.dwo) sections feed the name index — but .dwp package
-// resolution and cross-file .dwo lookup are not performed. Other
-// unsupported forms abandon the current compile unit only.
+// and .debug_names(.dwo) sections feed the name index. When `cuIndexSec`/
+// `tuIndexSec` (.debug_cu_index/.debug_tu_index) and/or a `dwo` section set
+// are supplied, the package index is decoded into DwarfInfo::cuIndex/
+// tuIndex, skeleton dwo_id signatures that resolve are recorded in
+// dwoLinks, and the .dwo-side unit stream is parsed alongside the primary
+// one — see the DwarfDwoSections/DwarfPackageIndex docs. Cross-file .dwo
+// lookup (opening the named file) is NOT performed: resolution is
+// in-image only. Other unsupported forms abandon the current compile
+// unit only.
 DwarfInfo parseDwarf(const ElfFile& elf);
 
 // Span-based entry point (unit-testable without an ELF container).
 // `arangesSec` is the .debug_aranges address->CU index; when present its
 // tuples decode into DwarfInfo::aranges and each CU DIE's DW_AT_name into
-// DwarfInfo::cuNames (see arangeForAddr/cuNameForAddr).
+// DwarfInfo::cuNames (see arangeForAddr/cuNameForAddr). `cuIndexSec`/
+// `tuIndexSec` are the raw .debug_cu_index/.debug_tu_index sections;
+// `dwo` carries the .debug_*.dwo section set parsed as a second unit
+// stream (empty = no split resolution). When both streams are present
+// the .dwo side's .debug_info-space keys (cuNames, funcDieAddrs,
+// aranges cuOffsets, .debug_names hits) are biased by a large constant
+// so they cannot collide with the primary stream's — lookups inside
+// DwarfInfo stay consistent, but a biased cuOffset is not a real
+// .debug_info(.dwo) section offset. .debug_loclists/.debug_rnglists
+// offsets are NOT namespaced: in a mixed primary+dwo image the exposed
+// locLists/rngLists tables describe whichever stream recorded an offset
+// first (per-CU location recovery itself is unaffected).
 DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                              std::span<const uint8_t> abbrevSec,
                              std::span<const uint8_t> strSec,
@@ -539,7 +653,10 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                              std::span<const uint8_t> strOffsetsSec = {},
                              std::span<const uint8_t> rnglistsSec = {},
                              std::span<const uint8_t> namesSec = {},
-                             std::span<const uint8_t> arangesSec = {});
+                             std::span<const uint8_t> arangesSec = {},
+                             std::span<const uint8_t> cuIndexSec = {},
+                             std::span<const uint8_t> tuIndexSec = {},
+                             DwarfDwoSections dwo = {});
 
 // Renders a DWARF location-expression bytecode stream (a DwarfLocEntry's
 // `expr`, or a DW_FORM_exprloc payload) as a readable "; "-separated
