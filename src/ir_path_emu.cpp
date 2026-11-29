@@ -19,6 +19,7 @@
 // expression's leaf registers.
 
 #include "passes/passes_internal.hpp"
+#include "passes/bounds_dnf.hpp"
 #include "dc/ir_path_emu.hpp"
 
 #include <algorithm>
@@ -37,163 +38,17 @@ constexpr int kMaxEmuCandidates = 256;   // max enumerated slot indices
 constexpr int kMaxEmuTargets = 256;      // max unique targets per site
 constexpr int kMaxEmuRegion = 2048;      // freshness-region DFS budget
 constexpr int kMaxEmuWorklist = 65536;   // env fixpoint step budget
-constexpr int kMaxEmuGuardAlts = 32;     // DNF alternatives per guard
 constexpr int kMaxEmuBoundAlts = 64;     // merged alternatives across guards
 
-// ---------------------------------------------------------------------------
-// DNF guard bounds for call-table indices.
-//
-// Duplicated from src/passes/switch.cpp (collectBoundLeaf /
-// collectBoundsDnfRec / collectBoundsDnf / normalizeRanges): those helpers
-// live in the switch pass's anonymous namespace and src/passes is owned by
-// another lane this round, so the call-table path keeps a local copy with
-// identical semantics. Each alternative is one conjunction of
-// detail::RawBound that folds to a single interval via
-// detail::boundsToIndexRange; the outer list is the union of alternatives,
-// so a disjunctive guard like `a <=u 3 || (a >=u 8 && a <=u 11)` proves the
-// index set [0,3] U [8,11] instead of being rejected outright.
-// ---------------------------------------------------------------------------
-
-using BoundAlt = std::vector<detail::RawBound>;
-using BoundAlts = std::vector<BoundAlt>;
-
-// Leaf comparison -> single RawBound. Mirrors the tail of
-// detail::collectBounds: immediate on the right (swapped compare when it
-// was on the left), the proven-range space picked by sameExpr against
-// value/idxRaw/indexExpr, Eq/Ne yielding only exact points, and polarity
-// applied via detail::boundNegateCmp on the false side.
-bool boundLeaf(const ExprPtr& cond, bool truth, const ExprPtr& idxRaw,
-               const ExprPtr& indexExpr, const ExprPtr& value,
-               detail::RawBound& out, const ArchInfo& arch) {
-    if (!cond || cond->kind != Expr::Kind::Bin) return false;
-    const BinOp op = cond->binOp;
-    if (!detail::isIntCompare(op, arch)) return false;
-
-    const ExprPtr* valSide = nullptr;
-    int64_t k = 0;
-    BinOp cop = op;
-    if (cond->rhs && cond->rhs->kind == Expr::Kind::Imm) {
-        valSide = &cond->lhs;
-        k = cond->rhs->imm;
-    } else if (cond->lhs && cond->lhs->kind == Expr::Kind::Imm) {
-        valSide = &cond->rhs;
-        k = cond->lhs->imm;
-        cop = detail::boundSwapCmp(op, arch);
-    } else {
-        return false;
-    }
-    if (!*valSide) return false;
-
-    detail::BoundSpace space;
-    if (sameExpr(*valSide, value)) {
-        space = detail::BoundSpace::kValue;
-    } else if (sameExpr(*valSide, idxRaw) || sameExpr(*valSide, indexExpr)) {
-        space = detail::BoundSpace::kIndex;
-    } else {
-        return false;
-    }
-
-    if (cop == BinOp::Eq || cop == BinOp::Ne) {
-        // Only equality yields a usable point; disequality cannot bound.
-        const bool equal = (cop == BinOp::Eq) == truth;
-        if (!equal) return false;
-        out = {space, BinOp::Eq, k, true};
-        return true;
-    }
-    if (!truth) cop = detail::boundNegateCmp(cop, arch);
-    out = {space, cop, k, false};
-    return true;
-}
-
-// DNF recursive worker: appends the alternatives proving `cond == truth`
-// to `out`. And-true / Or-false are conjunctions (cross product of the
-// sides' alternatives); And-false / Or-true are disjunctions (union).
-// `(cmp) == 0` / `!= 0` wrappers unwrap exactly like detail::collectBounds.
-bool collectBoundsDnfRec(const ExprPtr& cond, bool truth,
-                         const ExprPtr& idxRaw, const ExprPtr& indexExpr,
-                         const ExprPtr& value, BoundAlts& out,
-                         const ArchInfo& arch) {
-    if (!cond) return false;
-    if (cond->kind == Expr::Kind::Un && cond->unOp == UnOp::LogNot)
-        return collectBoundsDnfRec(cond->lhs, !truth, idxRaw, indexExpr,
-                                   value, out, arch);
-    if (cond->kind != Expr::Kind::Bin) return false;
-    const BinOp op = cond->binOp;
-    if (op == BinOp::And || op == BinOp::Or) {
-        const bool conjunctive = (op == BinOp::And) == truth;
-        BoundAlts la, ra;
-        if (!collectBoundsDnfRec(cond->lhs, truth, idxRaw, indexExpr, value,
-                                 la, arch) ||
-            !collectBoundsDnfRec(cond->rhs, truth, idxRaw, indexExpr, value,
-                                 ra, arch))
-            return false;
-        if (conjunctive) {
-            for (const auto& a : la) {
-                for (const auto& b : ra) {
-                    BoundAlt m = a;
-                    m.insert(m.end(), b.begin(), b.end());
-                    out.push_back(std::move(m));
-                    if (out.size() > static_cast<size_t>(kMaxEmuGuardAlts))
-                        return false;  // DNF blow-up cap
-                }
-            }
-        } else {
-            out.insert(out.end(), la.begin(), la.end());
-            out.insert(out.end(), ra.begin(), ra.end());
-            if (out.size() > static_cast<size_t>(kMaxEmuGuardAlts))
-                return false;
-        }
-        return true;
-    }
-    // `(cmp) == 0` / `(cmp) != 0` wrappers around a comparison.
-    if ((op == BinOp::Eq || op == BinOp::Ne) &&
-        ((cond->rhs && cond->rhs->kind == Expr::Kind::Imm &&
-          cond->rhs->imm == 0) ||
-         (cond->lhs && cond->lhs->kind == Expr::Kind::Imm &&
-          cond->lhs->imm == 0))) {
-        const ExprPtr& inner =
-            (cond->rhs && cond->rhs->kind == Expr::Kind::Imm &&
-             cond->rhs->imm == 0)
-                ? cond->lhs
-                : cond->rhs;
-        // cond == truth  <=>  inner == (op == Ne ? truth : !truth)
-        return collectBoundsDnfRec(inner, op == BinOp::Ne ? truth : !truth,
-                                   idxRaw, indexExpr, value, out, arch);
-    }
-    detail::RawBound b;
-    if (!boundLeaf(cond, truth, idxRaw, indexExpr, value, b, arch))
-        return false;
-    out.push_back({b});
-    return true;
-}
-
-// collectBounds in DNF: `out` receives the union of bound conjunctions
-// proven when `cond` evaluates to `truth`. Returns false on any
-// unsupported shape — same all-or-nothing contract as
-// detail::collectBounds.
-bool collectBoundsDnf(const ExprPtr& cond, bool truth, const ExprPtr& idxRaw,
-                      const ExprPtr& indexExpr, const ExprPtr& value,
-                      BoundAlts& out, const ArchInfo& arch) {
-    out.clear();
-    return collectBoundsDnfRec(cond, truth, idxRaw, indexExpr, value, out,
-                               arch);
-}
-
-// Sorts and merges overlapping or touching inclusive intervals. Adjacent
-// runs ([0,3] + [4,7]) merge because their union IS contiguous.
-void normalizeRanges(std::vector<std::pair<int64_t, int64_t>>& rs) {
-    std::sort(rs.begin(), rs.end());
-    std::vector<std::pair<int64_t, int64_t>> m;
-    for (const auto& r : rs) {
-        if (r.first > r.second) continue;
-        if (!m.empty() && r.first <= m.back().second + 1) {
-            m.back().second = std::max(m.back().second, r.second);
-        } else {
-            m.push_back(r);
-        }
-    }
-    rs = std::move(m);
-}
+// The DNF guard-bound helpers (BoundAlt/BoundAlts, collectBoundLeaf,
+// collectBoundsDnfRec, collectBoundsDnf, normalizeRanges) are shared with
+// src/passes/switch.cpp via detail:: in passes/bounds_dnf.hpp — formerly
+// a deliberate local duplicate. The per-guard alternative cap is the
+// shared kBoundsDnfMaxAlts (32, same as the old kMaxEmuGuardAlts).
+using detail::BoundAlt;
+using detail::BoundAlts;
+using detail::collectBoundsDnf;
+using detail::normalizeRanges;
 
 // Where an index/target expression is evaluated: block `block`, with
 // only stmts[0, prefixEnd) preceding it.
