@@ -18,6 +18,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 #endif
 
 namespace {
@@ -68,6 +69,107 @@ void killPid(uint32_t pid) {
     if (h) {
         TerminateProcess(h, 1);
         CloseHandle(h);
+    }
+}
+
+// ---- debuggee payload -----------------------------------------------------
+// The launched child sits in runChild() (WaitForSingleObject on the
+// parent) until the test hijacks its thread with setPc() into
+// dbgSequence. dbgSequence performs a real `call` (stepOver target),
+// writes a watched global (DR watchpoint target), and spawns one
+// thread that writes it in a tight loop (per-thread DR arming) plus
+// one short-lived thread that exits while watchpoints may be armed.
+// Addresses are computed parent-side as imageBase + RVA so no symbols
+// or shared memory are needed.
+
+static volatile uint64_t g_dbgWatched = 0;
+static volatile uint64_t g_dbgCalleeRan = 0;
+static volatile uint64_t g_dbgExitThreadRan = 0;
+static volatile uint64_t g_dbgSpinRan = 0;
+
+// The hijacked thread never ran main(), so the parent pid argument was
+// never stored — recover it from the process snapshot instead (the
+// debuggee's parent is the test process that launched it).
+void dbgWaitForParent() {
+    DWORD parentPid = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32 pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32First(snap, &pe)) {
+            do {
+                if (pe.th32ProcessID == GetCurrentProcessId()) {
+                    parentPid = pe.th32ParentProcessID;
+                    break;
+                }
+            } while (Process32Next(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+    HANDLE p = parentPid
+                   ? OpenProcess(SYNCHRONIZE, FALSE, parentPid)
+                   : nullptr;
+    if (p) {
+        WaitForSingleObject(p, INFINITE);
+        CloseHandle(p);
+    } else {
+        for (;;) Sleep(1000);  // fallback: still self-limiting via kill
+    }
+}
+
+static void __declspec(noinline) dbgCallee() {
+    g_dbgCalleeRan = 1;
+    g_dbgWatched += 3;
+}
+
+static DWORD WINAPI dbgSpinThread(LPVOID) {
+    g_dbgSpinRan = 1;
+    for (;;) g_dbgWatched += 1;  // pure spin: a write every few insns
+    return 0;
+}
+
+static DWORD WINAPI dbgExitThread(LPVOID) {
+    Sleep(1500);  // exits mid-test while DRs may be armed
+    g_dbgExitThreadRan = 1;
+    return 0;
+}
+
+static void __declspec(noinline) dbgSequence() {
+    // Threads created up-front exercise the CREATE_THREAD DR-arm path;
+    // in this pre-CRT-hijacked process they may stall in loader init,
+    // so the deterministic watched writes below come from the MAIN
+    // thread (which stays in user mode and keeps producing hits).
+    HANDLE t1 = CreateThread(nullptr, 0, dbgSpinThread, nullptr, 0,
+                             nullptr);
+    if (t1) CloseHandle(t1);
+    dbgCallee();                 // <- the E8 call site stepOver uses
+    g_dbgWatched = 0x1234;       // <- first watched write
+    HANDLE t2 = CreateThread(nullptr, 0, dbgExitThread, nullptr, 0,
+                             nullptr);
+    if (t2) CloseHandle(t2);
+    // ~30s of main-thread watched writes: bursts of 2000 stores between
+    // yields so a watchpoint hits every few instructions (stepN finds
+    // one fast) while run() hits instantly. GetTickCount64 keeps the
+    // loop bounded; afterwards dbgWaitForParent parks the process.
+    const ULONGLONG deadline = GetTickCount64() + 30000;
+    while (GetTickCount64() < deadline) {
+        for (int j = 0; j < 2000; ++j) g_dbgWatched += 1;
+        Sleep(0);
+    }
+    dbgWaitForParent();          // park until the test process dies
+}
+
+// True for bytes that can precede an opcode (legacy prefixes, 66/67,
+// REX) — mirrors the backend's stepOver scan.
+bool isPrefixByte(uint8_t b) {
+    switch (b) {
+        case 0xF0: case 0xF2: case 0xF3:
+        case 0x66: case 0x67:
+        case 0x2E: case 0x36: case 0x3E:
+        case 0x26: case 0x64: case 0x65:
+            return true;
+        default:
+            return b >= 0x40 && b <= 0x4F;
     }
 }
 
@@ -136,9 +238,9 @@ int main(int argc, char** argv) {
         CHECK(std::string(dbg.name()) == "win32");
         CHECK(dbg.archName() == "x86-64");
         CHECK(dbg.threadCount() >= 1);
-        CHECK(!dbg.supportsWatchpoints());
+        CHECK(dbg.supportsWatchpoints());  // DR registers, max 4 slots
         CHECK(!dbg.supportsReverse());
-        CHECK(!dbg.supportsStepOver());
+        CHECK(dbg.supportsStepOver());     // call detect + ret-addr bp
         CHECK(dbg.supportsStepOut());   // [rsp] heuristic
         CHECK(dbg.supportsBreakpoints());
         CHECK(!dbg.tracing());
@@ -207,6 +309,149 @@ int main(int argc, char** argv) {
         // the write path sticks (set to current pc). ----
         dbg.setPc(dbg.pc());
         CHECK(dbg.pc() != 0);
+
+        // ---- stepOver + DR watchpoints -------------------------------
+        // Hijack the child (parked in runChild's WaitForSingleObject)
+        // into dbgSequence via setPc. Child addresses = imageBase +
+        // RVA (same exe, per-process ASLR base).
+        auto selfRva = [](const void* p) -> dc::Addr {
+            return reinterpret_cast<dc::Addr>(p) -
+                   reinterpret_cast<dc::Addr>(GetModuleHandleA(nullptr));
+        };
+        const dc::Addr seqAddr =
+            info.imageBase + selfRva((const void*)&dbgSequence);
+        const dc::Addr calleeAddr =
+            info.imageBase + selfRva((const void*)&dbgCallee);
+        const dc::Addr watchedAddr =
+            info.imageBase + selfRva((const void*)&g_dbgWatched);
+        const dc::Addr calleeRanAddr =
+            info.imageBase + selfRva((const void*)&g_dbgCalleeRan);
+
+        // Find the `call dbgCallee` inside dbgSequence: scan for an
+        // E8 rel32 whose target is calleeAddr.
+        uint8_t code[512];
+        size_t got = 0;
+        for (size_t off = 0; off < sizeof(code); off += 8) {
+            uint64_t v = 0;
+            if (!dbg.readMem(seqAddr + off, 8, v)) break;
+            std::memcpy(code + off, &v, 8);
+            got = off + 8;
+        }
+        dc::Addr callSite = 0, retSite = 0;
+        for (size_t j = 0; j + 5 <= got; ++j) {
+            if (code[j] != 0xE8) continue;
+            int32_t rel = 0;
+            std::memcpy(&rel, code + j + 1, 4);
+            const dc::Addr tgt =
+                seqAddr + j + 5 + static_cast<int64_t>(rel);
+            if (tgt == calleeAddr) {
+                size_t s = j;
+                while (s > 0 && isPrefixByte(code[s - 1])) --s;
+                callSite = seqAddr + s;
+                retSite = seqAddr + j + 5;
+                break;
+            }
+        }
+        CHECK(callSite != 0);
+        CHECK(retSite != 0);
+
+        if (callSite != 0) {
+            // Run to the call instruction via a bp, then stepOver.
+            // First realign rsp for a normal function entry
+            // (rsp % 16 == 8): the hijacked thread's rsp is arbitrary
+            // and a misaligned frame crashes on aligned SSE spills.
+            // Move it UP (already-touched stack) by <24 bytes.
+            {
+                uint64_t sp = dbg.regValue(rspIdx);
+                sp = ((sp + 8) & ~0xFull) + 8;
+                uint8_t spb[8];
+                for (int b = 0; b < 8; ++b)
+                    spb[b] = static_cast<uint8_t>(sp >> (8 * b));
+                CHECK(dbg.regWrite(rspIdx, spb, 8));
+            }
+            dbg.setPc(seqAddr);
+            CHECK(dbg.addBreakpoint(callSite));
+            // A user bp INSIDE the stepped-over call: stepOver must
+            // step over it (emu parity) and leave it armed.
+            CHECK(dbg.addBreakpoint(calleeAddr));
+            dc::DebugRunResult rr = dbg.run(0);
+            CHECK(rr.rc == -6);
+            CHECK(dbg.pc() == callSite);
+            rr = dbg.stepOver();
+            CHECK(rr.rc == 0);
+            CHECK(dbg.pc() == retSite);
+            // The call actually executed (callee set its flag).
+            uint64_t ran = 0;
+            CHECK(dbg.readMem(calleeRanAddr, 8, ran) && ran == 1);
+            // Both breakpoints survived and re-armed.
+            CHECK(dbg.breakpoints().size() == 2);
+            dbg.removeBreakpoint(callSite);
+            dbg.removeBreakpoint(calleeAddr);
+
+            // ---- watchpoints: validation, arming, hits ---------------
+            CHECK(dbg.supportsWatchpoints());
+            CHECK(dbg.addWatchpoint(watchedAddr, 8,
+                                    dc::WatchKind::Write));
+            CHECK(!dbg.addWatchpoint(watchedAddr, 3,
+                                     dc::WatchKind::Write));  // bad size
+            CHECK(!dbg.addWatchpoint(watchedAddr, 8,
+                                     dc::WatchKind::Read));   // no r/o DR
+            // Fill the remaining 3 DR slots (unmapped addrs never hit).
+            CHECK(dbg.addWatchpoint(0x10000, 8, dc::WatchKind::Write));
+            CHECK(dbg.addWatchpoint(0x10008, 4,
+                                    dc::WatchKind::ReadWrite));
+            CHECK(dbg.addWatchpoint(0x10010, 2, dc::WatchKind::Write));
+            CHECK(!dbg.addWatchpoint(0x10018, 8,
+                                     dc::WatchKind::Write));  // 5th slot
+            dbg.clearWatchpoints();
+            CHECK(dbg.addWatchpoint(watchedAddr, 8,
+                                    dc::WatchKind::Write));
+
+            // Next insn after retSite stores 0x1234 to g_dbgWatched.
+            rr = dbg.run(0);
+            if (rr.rc != -5) {
+                std::fprintf(stderr,
+                             "watch run rc=%d pc=0x%llx err=%s\n",
+                             rr.rc, (unsigned long long)rr.pc,
+                             dbg.lastError().c_str());
+            }
+            CHECK(rr.rc == -5);
+            CHECK(!dbg.watchHits().empty());
+            CHECK(dbg.watchHits().back().watchAddr == watchedAddr);
+            CHECK(dbg.watchHits().back().size == 8);
+            // The main thread keeps writing the watched global in a
+            // bounded spin: further hits must keep arriving (and on
+            // the per-thread DR arming path for other threads).
+            rr = dbg.run(0);
+            CHECK(rr.rc == -5);
+
+            // A watchpoint firing while single-stepping the hitting
+            // thread: EXCEPTION_SINGLE_STEP + Dr6 -> rc -5 (and the
+            // step still counts).
+            bool sawStepHit = false;
+            for (int i = 0; i < 400 && !sawStepHit; ++i) {
+                rr = dbg.stepN(1);
+                if (rr.rc == -5) {
+                    sawStepHit = true;
+                } else {
+                    CHECK(rr.rc == 0);
+                }
+            }
+            CHECK(sawStepHit);
+
+            // clearWatchpoints disarms every thread (spin thread keeps
+            // writing but no DR is armed -> no more hits).
+            dbg.clearWatchpoints();
+            dbg.clearWatchHits();
+            rr = dbg.stepN(1);
+            CHECK(rr.rc == 0);
+            CHECK(dbg.watchHits().empty());
+
+            // Leave one watchpoint armed into the destructor to
+            // exercise the detach-time DR disarm.
+            CHECK(dbg.addWatchpoint(watchedAddr, 8,
+                                    dc::WatchKind::Write));
+        }
 
         // ---- detach on destruction: child keeps running (sleeps on
         // the parent handle) ----

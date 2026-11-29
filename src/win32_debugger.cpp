@@ -12,7 +12,9 @@
 //   * breakpoints are real int3 (0xCC) patches with restore-on-hit and
 //     re-arm after the restored instruction single-steps.
 //   * single-step = EFlags.TF; stepOut = [rsp] return-address
-//     heuristic; stepOver/watchpoints/rewind honestly unsupported.
+//     heuristic; stepOver = call detect (E8 / FF /2 prefix scan) +
+//     return-address int3 + free-run; watchpoints = DR0-DR3/DR7 armed
+//     on every thread; rewind honestly unsupported.
 //
 // This file is _WIN32-guarded: on other platforms open() fails with a
 // clean error and every method is a safe no-op/failure.
@@ -31,6 +33,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -52,7 +55,8 @@ namespace {
 // register file (CONTEXT_FLOATING_POINT) so xmm0..15/mxcsr are real.
 constexpr DWORD kCtxFlags = CONTEXT_AMD64 | CONTEXT_CONTROL |
                             CONTEXT_INTEGER | CONTEXT_SEGMENTS |
-                            CONTEXT_FLOATING_POINT;
+                            CONTEXT_FLOATING_POINT |
+                            CONTEXT_DEBUG_REGISTERS;
 
 // EFlags.TF — the per-instruction single-step trap.
 constexpr DWORD64 kTrapFlag = 0x100;
@@ -61,6 +65,7 @@ constexpr DWORD64 kTrapFlag = 0x100;
 enum class StopKind {
     StepDone,       // EXCEPTION_SINGLE_STEP for a stepped insn
     BpHit,          // our int3 fired (byte already restored, rip rewound)
+    WatchHit,       // DR watchpoint fired (EXCEPTION_SINGLE_STEP + Dr6)
     Exception,      // exception we chose to surface (2nd chance / step)
     ForeignBp,      // int3 that is not one of ours
     ProcessExit,    // EXIT_PROCESS_DEBUG_EVENT
@@ -171,6 +176,26 @@ struct Win32DebuggerBackend::Impl {
     // waitForStop swallows a single matching foreign int3 inline.
     Addr consumedForeignBp = 0;
 
+    // DR-register watchpoints (max 4 hardware slots). `watchpoints`
+    // is the armed set in Dr0..Dr3 slot order; `drApplied` tracks
+    // which tids currently have the registers programmed so threads
+    // created mid-session get armed lazily.
+    struct Watchpoint {
+        Addr addr = 0;
+        uint32_t size = 0;  // 1, 2, 4 or 8 (DR LEN encoding)
+        WatchKind kind = WatchKind::Write;
+    };
+    std::vector<Watchpoint> watchpoints;
+    std::deque<WatchHit> hits;
+    std::unordered_set<DWORD> drApplied;
+    // stepN() single-steps pendingTid: the tid that owns the TF flag
+    // for the in-flight step (a SINGLE_STEP from any other thread is
+    // NOT a completed step — it is that thread's own DR/TF trap).
+    DWORD stepTid = 0;
+    // Set by waitForStop when a reported WatchHit also completed the
+    // in-flight TF step (trap came from stepTid itself).
+    bool watchHitCompletedStep = false;
+
     // Lazily-enumerated committed regions (refreshed on each stop and
     // whenever memory-map-affecting events arrive).
     bool regionsValid = false;
@@ -182,6 +207,19 @@ struct Win32DebuggerBackend::Impl {
     bool applyCtx();
     HANDLE threadHandle(DWORD tid);
     void noteThreadEvent(const DEBUG_EVENT& ev);
+    // DR watchpoint plumbing: program/clear Dr0-3+Dr7 on one thread
+    // (drApplied bookkeeping included unless markApplied=false — used
+    // for the best-effort CREATE_THREAD arm, whose DRs the kernel may
+    // discard at first run; the thread's first real event re-arms via
+    // syncDrsFor), fan out to every debuggee thread, lazily sync the
+    // reporting thread, record a Dr6 hit.
+    bool applyDrsToTid(DWORD tid, bool markApplied = true);
+    void applyDrsAll();
+    void syncDrsFor(DWORD tid);
+    void noteWatchHits();
+    // Re-arms every bp parked in bpPendingRearm (the restored insn has
+    // executed). Called by stepN() after each completed step.
+    void rearmBreakpoints();
 
     ~Impl() {
         for (auto& [tid, h] : threads)
@@ -315,6 +353,21 @@ void vecErase(std::vector<Addr>& v, Addr a) {
     }
 }
 
+// x86-64 instruction-prefix bytes for the stepOver call scan: legacy
+// prefixes, operand/address-size overrides, and REX (0x40-0x4F is
+// always a REX prefix in 64-bit mode).
+bool isX86PrefixByte(uint8_t b) {
+    switch (b) {
+        case 0xF0: case 0xF2: case 0xF3:
+        case 0x66: case 0x67:
+        case 0x2E: case 0x36: case 0x3E:
+        case 0x26: case 0x64: case 0x65:
+            return true;
+        default:
+            return b >= 0x40 && b <= 0x4F;
+    }
+}
+
 }  // namespace
 
 // ---- Impl event pump ------------------------------------------------------
@@ -333,6 +386,7 @@ void vecErase(std::vector<Addr>& v, Addr a) {
 
 StopKind Win32DebuggerBackend::Impl::waitForStop(bool stepping,
                                                EXCEPTION_DEBUG_INFO* excOut) {
+    watchHitCompletedStep = false;
     for (;;) {
         DEBUG_EVENT ev{};
         if (!WaitForDebugEvent(&ev, INFINITE)) {
@@ -343,6 +397,16 @@ StopKind Win32DebuggerBackend::Impl::waitForStop(bool stepping,
         const DWORD tid = ev.dwThreadId;
         curTid = tid;
         noteThreadEvent(ev);
+        // Arm/disarm this thread's DR watchpoints on ANY of its debug
+        // events: the CREATE_THREAD-time SetThreadContext does not
+        // always survive the kernel's first-run context init, so a
+        // thread that emits any event (breakpoint, output string, DLL
+        // activity attributed to it, ...) gets (re)programmed here.
+        // Cheap: a set lookup unless the arming state is stale. The
+        // CREATE_THREAD event itself is excluded — its arm is
+        // deliberately unmarked so the NEXT event re-arms for real.
+        if (ev.dwDebugEventCode != CREATE_THREAD_DEBUG_EVENT)
+            syncDrsFor(tid);
         DWORD contStatus = DBG_CONTINUE;
         StopKind kind = StopKind::ProcessExit;
         bool report = false;
@@ -357,8 +421,21 @@ StopKind Win32DebuggerBackend::Impl::waitForStop(bool stepping,
                 break;
             }
             case CREATE_THREAD_DEBUG_EVENT:
-            case EXIT_THREAD_DEBUG_EVENT:
                 regionsValid = false;  // thread count may have changed
+                // The new thread is suspended at its create event —
+                // arm its DR watchpoints now so it cannot slip a
+                // watched access before its first reported stop.
+                if (!watchpoints.empty()) {
+                    // Best-effort only: the kernel may discard DRs
+                    // programmed on a not-yet-started thread, so this
+                    // does NOT mark drApplied — the thread's first
+                    // real debug event re-arms via syncDrsFor.
+                    applyDrsToTid(tid, false);
+                }
+                break;
+            case EXIT_THREAD_DEBUG_EVENT:
+                regionsValid = false;
+                drApplied.erase(tid);  // DRs die with the thread
                 break;
             case LOAD_DLL_DEBUG_EVENT:
             case UNLOAD_DLL_DEBUG_EVENT:
@@ -425,28 +502,55 @@ StopKind Win32DebuggerBackend::Impl::waitForStop(bool stepping,
                         report = true;
                     }
                 } else if (code == EXCEPTION_SINGLE_STEP) {  // 0x80000004
-                    if (stepping) {
+                    refreshCtx();
+                    // Dr6.B0-B3 record which DR watchpoint slots
+                    // fired; BS (bit 14) is the TF step flag. A data
+                    // watchpoint is a TRAP: the accessing instruction
+                    // already completed.
+                    const bool drHit = ctxValid && !watchpoints.empty() &&
+                                       (ctx.Dr6 & 0xFULL) != 0;
+                    // The in-flight step only completes when the trap
+                    // comes from the thread stepN() put TF on; a
+                    // SINGLE_STEP from any other thread is that
+                    // thread's own DR/TF trap, not our step.
+                    const bool ourStep = stepping && tid == stepTid;
+                    if (ourStep) {
                         // Completed instruction: clear TF so a stray
                         // user-set trap flag cannot turn run() into an
                         // accidental single-step storm.
-                        refreshCtx();
-                        if (ctx.EFlags & kTrapFlag) {
+                        if (ctx.EFlags & kTrapFlag)
                             ctx.EFlags &= ~kTrapFlag;
+                        if (drHit) {
+                            // The stepped insn ALSO hit a watchpoint:
+                            // step completed AND watch fired.
+                            noteWatchHits();
+                            watchHitCompletedStep = true;
+                            kind = StopKind::WatchHit;
+                            contStatus = DBG_CONTINUE;
+                            report = true;
+                        } else {
+                            // StepDone: write back the (possibly
+                            // TF-cleared) context.
                             applyCtx();
+                            kind = StopKind::StepDone;
+                            report = true;
                         }
-                        kind = StopKind::StepDone;
-                        report = true;
-                    } else {
-                        // DR/watchpoint or user TF during a free run:
-                        // surface Dr6 hits as watchpoint stops is a
-                        // future lane; for now clear TF and continue.
-                        refreshCtx();
-                        if (ctx.EFlags & kTrapFlag) {
-                            ctx.EFlags &= ~kTrapFlag;
-                            applyCtx();
-                        }
+                    } else if (drHit) {
+                        // Watchpoint hit outside an in-flight step
+                        // (free run, or another thread while stepping).
+                        noteWatchHits();
+                        kind = StopKind::WatchHit;
                         contStatus = DBG_CONTINUE;
+                        report = true;
+                    } else if (ctxValid && (ctx.EFlags & kTrapFlag)) {
+                        // Stray TF / foreign single-step: clear the
+                        // trap flag on THIS thread and keep waiting —
+                        // never our step, never a watch hit.
+                        ctx.EFlags &= ~kTrapFlag;
+                        applyCtx();
                     }
+                    // else: SINGLE_STEP with no DR hit and no TF —
+                    // absorb with DBG_CONTINUE and keep waiting.
                 } else {
                     // Any other exception. Second-chance (or any
                     // exception while stepping) surfaces to the caller;
@@ -474,6 +578,10 @@ StopKind Win32DebuggerBackend::Impl::waitForStop(bool stepping,
             // back via applyCtx(); refetching would be redundant (and
             // would mask an applyCtx failure).
             if (kind != StopKind::BpHit) refreshCtx();
+            // Make sure the reporting thread has the current DR
+            // watchpoint set (covers threads whose create event
+            // predates addWatchpoint or that we have not seen).
+            syncDrsFor(curTid);
             regionsValid = false;
             return kind;
         }
@@ -536,11 +644,154 @@ void Win32DebuggerBackend::Impl::noteThreadEvent(const DEBUG_EVENT& ev) {
                 CloseHandle(it->second);
                 threads.erase(it);
             }
+            drApplied.erase(ev.dwThreadId);
             break;
         }
         default:
             break;
     }
+}
+
+// ---- DR watchpoint plumbing ----------------------------------------------
+//
+namespace {
+
+// x86-64 debug registers: Dr0-Dr3 hold the linear watch addresses, Dr7
+// packs per-slot {L-enable, RW, LEN} fields (4 bits per slot at bits
+// 16-31: RW at +0/+1, LEN at +2/+3) and Dr6.B0-B3 reports which slot
+// fired. Data breakpoints are TRAPS — the accessing instruction has
+// already retired when EXCEPTION_SINGLE_STEP arrives.
+//
+// DR7 watch-field mask: enable bits 0-7 (we use the L bits) plus the
+// RW/LEN nibbles at bits 16-31. Everything else (LE/GE, GD, reserved)
+// is preserved from the thread's existing Dr7.
+constexpr uint64_t kDr7WatchMask = 0xFFFF00FFull;
+
+// LEN field encoding: 00->1, 01->2, 10->8, 11->4 bytes.
+uint64_t drLenCode(uint32_t size) {
+    switch (size) {
+        case 1: return 0;
+        case 2: return 1;
+        case 8: return 2;
+        default: return 3;  // 4
+    }
+}
+
+}  // namespace
+
+// Program the current `watchpoints` set into tid's debug registers.
+// With an empty set this CLEARS all four slots (used by
+// clearWatchpoints/detach). Returns false when the thread is gone or
+// the context calls fail; drApplied is only updated on success.
+bool Win32DebuggerBackend::Impl::applyDrsToTid(DWORD tid,
+                                               bool markApplied) {
+    HANDLE h = threadHandle(tid);
+    if (!h || !alive) return false;
+    CONTEXT c{};
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    if (!GetThreadContext(h, &c)) return false;
+    DWORD64* drs[4] = {&c.Dr0, &c.Dr1, &c.Dr2, &c.Dr3};
+    for (int i = 0; i < 4; ++i) *drs[i] = 0;
+    c.Dr6 = 0;  // clear sticky B0-B3/BS so stale hits cannot re-fire
+    uint64_t dr7 = c.Dr7 & ~kDr7WatchMask;
+    const size_t n = watchpoints.size() < 4 ? watchpoints.size() : 4;
+    for (size_t i = 0; i < n; ++i) {
+        const Watchpoint& w = watchpoints[i];
+        *drs[i] = w.addr;
+        dr7 |= 1ull << i;  // L(i): local enable for slot i
+        // RW: 01 = data writes, 11 = data reads+writes (read-only is
+        // not expressible — addWatchpoint refuses WatchKind::Read).
+        const uint64_t rw = w.kind == WatchKind::Write ? 1ull : 3ull;
+        dr7 |= rw << (16 + 4 * i);
+        dr7 |= drLenCode(w.size) << (18 + 4 * i);
+    }
+    c.Dr7 = dr7;
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    if (!SetThreadContext(h, &c)) return false;
+    if (markApplied) {
+        if (watchpoints.empty()) {
+            drApplied.erase(tid);
+        } else {
+            drApplied.insert(tid);
+        }
+    }
+    return true;
+}
+
+// (Re)program every debuggee thread — existing handle-map entries
+// plus a Toolhelp snapshot for threads we have never stopped on.
+// Public mutators only run while the debuggee is frozen, so
+// SetThreadContext always sees suspended threads.
+void Win32DebuggerBackend::Impl::applyDrsAll() {
+    if (!alive || !hProcess) return;
+    for (const auto& [tid, h] : threads) {
+        (void)h;
+        applyDrsToTid(tid);
+    }
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID != pid) continue;
+            if (threads.count(te.th32ThreadID)) continue;  // done above
+            applyDrsToTid(te.th32ThreadID);  // caches the handle too
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+}
+
+// Lazily arm/disarm the reporting thread: apply when its DR state
+// does not match whether watchpoints are currently set.
+void Win32DebuggerBackend::Impl::syncDrsFor(DWORD tid) {
+    if (tid == 0 || !alive) return;
+    const bool want = !watchpoints.empty();
+    const bool has = drApplied.count(tid) != 0;
+    if (want != has) applyDrsToTid(tid);
+}
+
+// Record every set Dr6.B0-B3 bit as a WatchHit, then clear the sticky
+// bits. ctx must be fresh for curTid (the reporting thread).
+void Win32DebuggerBackend::Impl::noteWatchHits() {
+    const unsigned bits = ctx.Dr6 & 0xFULL;
+    for (int i = 0; i < 4; ++i) {
+        if (!((bits >> i) & 1u)) continue;
+        if (static_cast<size_t>(i) >= watchpoints.size()) continue;
+        const Watchpoint& w = watchpoints[static_cast<size_t>(i)];
+        WatchHit h{};
+        h.watchAddr = w.addr;
+        h.pc = ctx.Rip;  // trap: rip is PAST the accessing insn
+        // Dr6 does not record the access direction; report it from
+        // the armed kind (Read is refused, so only Write/ReadWrite).
+        h.write = w.kind == WatchKind::Write;
+        h.addr = w.addr;   // exact access address is not recoverable
+        h.size = w.size;
+        h.value = 0;
+        hits.push_back(h);
+    }
+    if (hits.size() > 128) hits.erase(hits.begin(),
+                                     hits.end() - 128);
+    ctx.Dr6 &= ~0xFULL;
+    applyCtx();
+}
+
+// Re-arm every breakpoint parked by a hit: the restored instruction
+// has now executed (single-stepped), so the int3 byte can go back.
+void Win32DebuggerBackend::Impl::rearmBreakpoints() {
+    for (Addr a : bpPendingRearm) {
+        uint8_t tmpOrig = 0;
+        DWORD tmpProt = 0;
+        if (armBp(hProcess, a, tmpOrig, tmpProt)) {
+            bpArmed.push_back(a);
+        } else {
+            // Re-arm failed: drop the record so the bp does not
+            // linger half-registered.
+            bpOrig.erase(a);
+            bpProtect.erase(a);
+        }
+    }
+    bpPendingRearm.clear();
 }
 
 #endif  // _WIN32
@@ -1209,6 +1460,7 @@ int stopRc(StopKind k) {
     switch (k) {
         case StopKind::StepDone: return 0;
         case StopKind::BpHit: return -6;
+        case StopKind::WatchHit: return -5;
         case StopKind::Exception: return -1;
         case StopKind::ForeignBp: return -3;  // exception/syscall bucket
         case StopKind::ProcessExit: return 1;
@@ -1253,6 +1505,10 @@ DebugRunResult Win32DebuggerBackend::stepN(uint64_t n) {
             res.rc = -1;
             break;
         }
+        // Remember which thread owns the TF for this step (the
+        // context we just modified = curTid) so waitForStop can tell
+        // a completed step from another thread's own DR/TF trap.
+        im.stepTid = im.curTid;
         // Continue the pending event with ITS recorded status (an
         // exception stop owes the debuggee DBG_EXCEPTION_NOT_HANDLED).
         const bool ok = ContinueDebugEvent(im.pid, im.pendingTid,
@@ -1271,21 +1527,21 @@ DebugRunResult Win32DebuggerBackend::stepN(uint64_t n) {
             ++im.steps;
             // The stepped insn has executed: safe to re-arm any bps
             // parked by a hit.
-            for (Addr a : im.bpPendingRearm) {
-                uint8_t tmpOrig = 0;
-                DWORD tmpProt = 0;
-                if (armBp(im.hProcess, a, tmpOrig, tmpProt)) {
-                    im.bpArmed.push_back(a);
-                } else {
-                    // Re-arm failed: drop the record so the bp does
-                    // not linger half-registered.
-                    im.bpOrig.erase(a);
-                    im.bpProtect.erase(a);
-                }
-            }
-            im.bpPendingRearm.clear();
+            im.rearmBreakpoints();
             res.rc = 0;
             continue;
+        }
+        if (k == StopKind::WatchHit) {
+            // A DR watchpoint fired. When the trap came from the
+            // TF-stepped thread the instruction also completed, so it
+            // counts as a step and bp re-arms are safe; a hit on any
+            // other thread leaves the in-flight step unfinished.
+            if (im.watchHitCompletedStep) {
+                ++im.steps;
+                im.rearmBreakpoints();
+            }
+            res.rc = -5;
+            break;
         }
         res.rc = stopRc(k);
         break;
@@ -1354,10 +1610,102 @@ DebugRunResult Win32DebuggerBackend::run(uint64_t maxSteps) {
 
 DebugRunResult Win32DebuggerBackend::stepOver() {
     DebugRunResult res;
-    res.rc = -4;  // unsupported — no decoder for call detection
+#ifdef _WIN32
+    Impl& im = *impl_;
+    res.pc = pc();
+    res.steps = im.steps;
+    if (!im.alive) {
+        res.rc = 1;
+        return res;
+    }
+    if (!im.ctxValid && !im.refreshCtx()) {
+        res.rc = -1;
+        return res;
+    }
+    // Fetch up to 16 bytes at rip (readMem caps at 8 per call).
+    uint8_t buf[16];
+    size_t have = 0;
+    for (size_t off = 0; off < sizeof(buf); off += 8) {
+        uint64_t v = 0;
+        if (!readMem(im.ctx.Rip + off, 8, v)) break;
+        std::memcpy(buf + off, &v, 8);
+        have = off + 8;
+    }
+    // Prefix scan -> opcode. Only near calls are recognized: E8 rel32
+    // and FF /2 (call r/m64). FF /3 far calls and everything else are
+    // treated as non-calls (plain step) — honest, documented subset.
+    size_t i = 0;
+    while (i < have && isX86PrefixByte(buf[i])) ++i;
+    bool isCall = false;
+    if (i < have && buf[i] == 0xE8) {
+        isCall = true;
+    } else if (i + 1 < have && buf[i] == 0xFF &&
+               ((buf[i + 1] >> 3) & 7) == 2) {
+        isCall = true;
+    }
+    if (!isCall) {
+        // Not a call: stepOver degrades to a single step (same
+        // contract as the emu engines).
+        return stepN(1);
+    }
+    // Execute the call instruction itself. Afterwards [rsp] holds the
+    // pushed return address — no instruction-length decode needed.
+    const DWORD callTid = im.curTid;
+    DebugRunResult s = stepN(1);
+    if (s.rc != 0) {
+        res.rc = s.rc;
+        res.pc = s.pc;
+        res.steps = s.steps;
+        return res;
+    }
+    uint64_t retAddr = 0;
+    if (!im.ctxValid || !readMem(im.ctx.Rsp, 8, retAddr) || retAddr == 0) {
+        im.lastError = "stepOver: cannot read return address at rsp";
+        res.rc = -1;
+        res.pc = pc();
+        res.steps = im.steps;
+        return res;
+    }
+    // One-shot int3 at the return address. If the user already has a
+    // breakpoint there we do not add a second record — the run loop
+    // below recognizes the address either way.
+    bool addedTemp = false;
+    if (im.bpOrig.find(retAddr) == im.bpOrig.end()) {
+        if (!addBreakpoint(retAddr)) {
+            im.lastError = "stepOver: cannot arm return breakpoint";
+            res.rc = -1;
+            res.pc = pc();
+            res.steps = im.steps;
+            return res;
+        }
+        addedTemp = true;
+    }
+    // Free-run until the CALLING thread reaches the return address.
+    // Other breakpoint hits are stepped over (emu parity: bps inside a
+    // step-over are not surfaced); watchpoint hits (-5), exceptions,
+    // foreign breakpoints and process exit surface immediately.
+    for (;;) {
+        DebugRunResult r = run(0);
+        if (r.rc == -6) {
+            if (r.pc == retAddr && im.pendingTid == callTid) {
+                res.rc = 0;  // returned: rip rewound to retAddr
+                break;
+            }
+            continue;  // user/foreign bp — keep going
+        }
+        res = r;
+        break;
+    }
+    if (addedTemp) removeBreakpoint(retAddr);
+    res.pc = pc();
+    res.steps = im.steps;
+    return res;
+#else
+    res.rc = -4;
     res.pc = pc();
     res.steps = steps();
     return res;
+#endif
 }
 
 DebugRunResult Win32DebuggerBackend::stepOut() {
@@ -1507,19 +1855,80 @@ Addr Win32DebuggerBackend::lastBreakpointHit() const {
 #endif
 }
 
-// ---- watchpoints / reverse (honestly unsupported) -------------------------
+// ---- watchpoints (DR registers) / reverse (unsupported) -------------------
+
+bool Win32DebuggerBackend::supportsWatchpoints() const {
+#ifdef _WIN32
+    return true;  // DR0-DR3/DR7; limits documented in debugger.hpp
+#else
+    return false;
+#endif
+}
+
+bool Win32DebuggerBackend::supportsStepOver() const {
+#ifdef _WIN32
+    return true;  // E8 / FF /2 detect + return-address int3
+#else
+    return false;
+#endif
+}
 
 bool Win32DebuggerBackend::addWatchpoint(Addr addr, uint32_t size,
                                          WatchKind kind) {
+#ifdef _WIN32
+    Impl& im = *impl_;
+    if (!im.alive || !im.hProcess) return false;
+    // x86 DRs cannot express read-only data breakpoints.
+    if (kind == WatchKind::Read) {
+        im.lastError =
+            "win32 watchpoint: read-only watchpoints are not supported "
+            "by x86 debug registers (use readwrite)";
+        return false;
+    }
+    // DR LEN field encodes exactly 1/2/4/8 bytes.
+    if (size != 1 && size != 2 && size != 4 && size != 8) {
+        im.lastError =
+            "win32 watchpoint: size must be 1, 2, 4 or 8 bytes";
+        return false;
+    }
+    if (im.watchpoints.size() >= 4) {
+        im.lastError =
+            "win32 watchpoint: all 4 hardware debug-register slots in "
+            "use (clearWatchpoints first)";
+        return false;
+    }
+    im.watchpoints.push_back({addr, size, kind});
+    im.applyDrsAll();  // arm every existing thread; new threads arm at
+                       // CREATE_THREAD / their next reported stop
+    return true;
+#else
     (void)addr; (void)size; (void)kind;
-    return false;  // DR-register watchpoints: future lane
+    return false;
+#endif
 }
-void Win32DebuggerBackend::clearWatchpoints() {}
-void Win32DebuggerBackend::clearWatchHits() {}
+
+void Win32DebuggerBackend::clearWatchpoints() {
+#ifdef _WIN32
+    Impl& im = *impl_;
+    if (im.watchpoints.empty()) return;
+    im.watchpoints.clear();
+    im.applyDrsAll();  // programs empty DR set -> disarms all threads
+#endif
+}
+
+void Win32DebuggerBackend::clearWatchHits() {
+#ifdef _WIN32
+    impl_->hits.clear();
+#endif
+}
 
 const std::deque<WatchHit>& Win32DebuggerBackend::watchHits() const {
+#ifdef _WIN32
+    return impl_->hits;
+#else
     static const std::deque<WatchHit> kEmpty;
     return kEmpty;
+#endif
 }
 
 bool Win32DebuggerBackend::rewind(uint64_t) { return false; }
@@ -1629,6 +2038,11 @@ Win32DebuggerBackend::~Win32DebuggerBackend() {
         im.bpPendingRearm.clear();
         im.bpOrig.clear();
         im.bpProtect.clear();
+        // Disarm DR watchpoints on every thread before detaching —
+        // debug registers would otherwise stay programmed in the
+        // (now undebugged) process.
+        im.watchpoints.clear();
+        im.applyDrsAll();
         ContinueDebugEvent(im.pid, im.pendingTid, im.pendingStatus);
         im.pending = false;
     }

@@ -409,15 +409,36 @@ struct Win32ImageInfo {
 //     until a breakpoint hit, a second-chance exception, or process
 //     exit — instruction counting is not observable through the Debug
 //     API, so maxSteps is accepted but NOT enforceable (documented).
-//   * stepOver() is unsupported (rc -4): call detection needs an
-//     instruction decoder the backend does not own.
+//   * stepOver() detects call instructions with a minimal prefix scan
+//     (E8 rel32 and FF /2 r/m64 — no full decoder, no Zydis dependency)
+//     and executes the call, then plants a one-shot int3 at the pushed
+//     return address and free-runs until that thread reaches it. Like
+//     the emu backends the whole step-over runs internally: user
+//     breakpoints inside the call are stepped over, not surfaced; a
+//     watchpoint hit or exception DOES surface (rc -5/-1/-3) mid-call.
+//     Non-call instructions degrade to a single step. A call that never
+//     returns runs until another stop — same unbounded contract as the
+//     emu engines.
 //   * stepOut() uses the x86-64 stack heuristic: the return address is
 //     read from [rsp] and the backend single-steps until pc reaches it
 //     (bounded; rc -2 on budget exhaustion). Same heuristic class as
 //     the emu backends' link-register step-out.
-//   * Watchpoints and reverse execution are NOT supported (DR-register
-//     watchpoints and process rewind are future lanes); the queries
-//     report false and the mutators fail honestly.
+//   * Watchpoints use the x86-64 debug registers (DR0-DR3/DR7). DRs
+//     are programmed on every debuggee thread: existing threads at
+//     addWatchpoint/clearWatchpoints time (Toolhelp snapshot), new
+//     threads best-effort at CREATE_THREAD plus a re-arm at their
+//     first subsequent debug event of any kind (the kernel can
+//     discard DRs set on a not-yet-started thread — a thread that
+//     produces NO debug events after creation may escape watchpoints
+//     until it stops for another reason; documented, not silent).
+//     Disarmed on clear/detach. Honest
+//     limits: max 4 slots, sizes 1/2/4/8 only, WatchKind::Read is
+//     refused (x86 DRs cannot do read-only data breakpoints — use
+//     ReadWrite), and a ReadWrite hit cannot report access direction
+//     (Dr6 records which slot, not the access type) so WatchHit.write
+//     reflects the armed kind. EXCEPTION_SINGLE_STEP with Dr6.B0-B3 set
+//     maps to rc -5; the watched access already completed (data
+//     breakpoints are traps, not faults).
 //   * reset(entry,args) cannot re-prime a real process: it records
 //     entry/args, clears breakpoints, sets rip=entry when entry!=0,
 //     and loads the first four SysV/Win64 args into rcx/rdx/r8/r9.
@@ -446,10 +467,13 @@ public:
     // Real OS thread count (Toolhelp32 snapshot); 0 once the process
     // has exited.
     uint32_t threadCount() const override;
-    bool supportsWatchpoints() const override { return false; }
+    // x86-64 DR-register watchpoints on _WIN32 (max 4 slots; see the
+    // class notes for the honest limits). False elsewhere.
+    bool supportsWatchpoints() const override;
     bool supportsReverse() const override { return false; }
-    // No call detection without a decoder -> rc -4.
-    bool supportsStepOver() const override { return false; }
+    // Call detection via prefix scan (E8 / FF /2) + return-address
+    // breakpoint — see the class notes. False off-Windows.
+    bool supportsStepOver() const override;
     // [rsp] return-address heuristic (see class notes).
     bool supportsStepOut() const override { return true; }
     bool supportsBreakpoints() const override { return true; }
