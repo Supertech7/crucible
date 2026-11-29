@@ -2244,6 +2244,45 @@ swftm_words = [
 text += b"".join(word.to_bytes(4, "little") for word in swftm_words)
 assert len(text) == SWFTM_ADDR - TEXT_ADDR + 0x5C
 
+# int bfchain(int32_t *p, int32_t v) — register-chained bitfield RMW with
+# a MULTI-USE value temp over the chain temp (single-use temps inline
+# away before recovery):
+#   t0 = *p;
+#   u1 = (t0 & ~0x38) | ((v & 7) << 3);   (chain temp, pending [3,5])
+#   v1 = u1 & 0xFF00;                      (value temp over u1, 2 uses)
+#   r  = ((v1 >> 8) & 15) + ((v1 >> 12) & 15);
+#                                        -> container bits [8,11] and
+#                                           [12,15], both disjoint from
+#                                           pending: safe
+#   *p = u1;                               (commit: records insert [3,5])
+#   *(int16_t *)(p + 4) = v;               (keeps the struct two-field)
+#   return r;
+BFCHAIN_ADDR = 0x1EF0
+bfchain_words = [
+    lw(T0, 0, A0),            # 0x1ef0  t0 = *p
+    addi(T1, ZERO, -57),      # 0x1ef4  ~0x38
+    r_type(0x33, T1, 7, T0, T1),   # 0x1ef8  t0 & ~0x38
+    addi(T2, ZERO, 7),        # 0x1efc
+    r_type(0x33, T2, 7, A1, T2),   # 0x1f00  v & 7
+    slli(T2, T2, 3),          # 0x1f04  << 3
+    r_type(0x33, T1, 6, T1, T2),   # 0x1f08  u1
+    addi(T2, ZERO, 255),      # 0x1f0c
+    slli(T2, T2, 8),          # 0x1f10  0xFF00
+    r_type(0x33, T3, 7, T1, T2),   # 0x1f14  v1 = u1 & 0xFF00
+    srli(T4, T3, 8),          # 0x1f18
+    andi(T4, T4, 15),         # 0x1f1c  (v1 >> 8) & 15  -> [8,11]
+    srli(T5, T3, 12),         # 0x1f20
+    andi(T5, T5, 15),         # 0x1f24  (v1 >> 12) & 15 -> [12,15]
+    add(T4, T4, T5),          # 0x1f28  r = sum
+    sw(T1, 0, A0),            # 0x1f2c  *p = u1
+    sh(A1, 4, A0),            # 0x1f30  *(i16 *)(p+4) = v
+    lhu(T0, 4, A0),           # 0x1f34  keep a second-field access
+    add(A0, T4, ZERO),        # 0x1f38  return r
+    ret(),                    # 0x1f3c
+]
+text += b"".join(word.to_bytes(4, "little") for word in bfchain_words)
+assert len(text) == BFCHAIN_ADDR - TEXT_ADDR + 0x50
+
 # Jump table for switchfn: four case-body addresses, placed in .rodata.
 rodata_words = [SWITCH_CASE0, SWITCH_CASE1, SWITCH_CASE2, SWITCH_CASE3,
                 SWJOIN_CASE0, SWJOIN_CASE1, SWIF_CASE0, SWIF_CASE1]
@@ -2382,7 +2421,7 @@ def build_elf(path):
     text_off = 0x1000
     rodata_off = align(text_off + len(text), 4)
     symtab_off = align(rodata_off + len(rodata), 4)
-    symtab_size = 99 * 16
+    symtab_size = 100 * 16
     strtab_off = symtab_off + symtab_size
 
     strtab = b"\0add\0max\0sum_to\0main\0wrap\0divzero\0mulhigh\0tail\0ifelse\0loopbreak\0loopcont\0nested\0loopexit\0locals\0keepslot\0byteframe\0rvc\0rvc2\0rvbranch\0idioms\0deadcall\0poke\0switchfn\0computed\0deadstore\0livestore\0callstore\0xblock\0narrow\0udiv\0swjoin\0parr\0fldx\0catb\0swif\0sdiv\0guard\0absld\0rodata\0retu32\0callu32\0msg\0msgld\0parrb\0callmax\0callsum\0mulhu\0mulhsu\0"
@@ -2486,6 +2525,8 @@ def build_elf(path):
     strtab += b"swft\0"
     name_swftm = len(strtab)
     strtab += b"swftm\0"
+    name_bfchain = len(strtab)
+    strtab += b"bfchain\0"
     name_add = 1
     name_max = 5
     name_sum = 9
@@ -2676,6 +2717,7 @@ def build_elf(path):
         (name_swconem, SWCONEM_ADDR, 0x94, 0x12, 1),
         (name_swft, SWFT_ADDR, 0x5C, 0x12, 1),
         (name_swftm, SWFTM_ADDR, 0x5C, 0x12, 1),
+        (name_bfchain, BFCHAIN_ADDR, 0x50, 0x12, 1),
     ]
     for index, (name, value, size, info, shndx) in enumerate(symbols):
         struct.pack_into("<IIIBBH", data, symtab_off + index * 16, name, value, size, info, 0, shndx)

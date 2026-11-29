@@ -15630,10 +15630,11 @@ void testBitfieldExtended() {
     {   // Unsafe temp: a store between the load and the extract use means
         // the member re-read could observe different memory — the temp is
         // rejected, the extract stays raw, and the plain load vetoes the
-        // whole offset back to the byte field.
+        // whole offset back to the byte field. The store hits the SAME
+        // container — stores resolving to disjoint containers are excused.
         std::vector<Stmt> stmts{
             Stmt::makeAssign(dc::rv::T0, load4(addr(dc::rv::A1, 0))),
-            Stmt::makeStore(addr(dc::rv::A1, 8), Expr::makeReg(dc::rv::A2),
+            Stmt::makeStore(addr(dc::rv::A1, 0), Expr::makeReg(dc::rv::A2),
                             4),
             Stmt::makeAssign(
                 dc::rv::A0,

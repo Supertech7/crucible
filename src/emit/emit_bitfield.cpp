@@ -1,5 +1,7 @@
 #include "emit_internal.hpp"
 
+#include <tuple>
+
 namespace dc {
 namespace detail {
 
@@ -1030,8 +1032,15 @@ struct ChainScan {
     // Update-def positions -> candidate (the Assign itself touches no
     // memory; only its non-idiom subexpressions are scanned).
     std::map<std::pair<int, int>, ChainCand> defs;
-    // Commit-store positions -> recorded pending writes.
+    // Qualified update temps by register: the pending-state info
+    // collectValueTemps needs when a value temp's defining expr
+    // mentions a chain update temp (see the value-temp block comment).
+    std::unordered_map<uint32_t, ChainCand> candsByReg;
+    // Commit-store positions -> recorded pending writes. `reg` is the
+    // stored temp: its pending clears at the commit while every other
+    // temp of the container inherits the published ranges.
     struct CommitInfo {
+        uint32_t reg = 0;
         uint32_t cbase = 0;
         int64_t coff = 0;
         bool frame = false;
@@ -1048,6 +1057,9 @@ struct ChainScan {
 struct ChainAccess {
     bool isInsert = false;
     int lo = 0, hi = 0;
+    // Container Load the access resolves to (ex->load / ins->load):
+    // lets callers key the access to a container for pending checks.
+    ExprPtr load;
 };
 
 // Mirrors exprExposesTemp but records the accessed bit ranges. Any Bin
@@ -1060,7 +1072,7 @@ void collectChainExprAccesses(const ExprPtr& e, uint32_t reg,
     if (e->kind == Expr::Kind::Bin) {
         if (exprMentionsReg(e, reg)) {
             if (auto ex = matchBitExtract(e, &lk)) {
-                out.push_back(ChainAccess{false, ex->lo, ex->hi});
+                out.push_back(ChainAccess{false, ex->lo, ex->hi, ex->load});
                 return;
             }
         }
@@ -1101,7 +1113,8 @@ void collectChainStmtAccesses(const Stmt& stmt, uint32_t reg,
                 exprMentionsReg(stmt.value, reg)) {
                 const auto ins =
                     matchBitInsert(stmt.value, stmt.addr, stmt.width, &lk);
-                out.push_back(ChainAccess{true, ins->lo, ins->hi});
+                out.push_back(
+                    ChainAccess{true, ins->lo, ins->hi, ins->load});
                 collectChainExprAccesses(stmt.addr, reg, lk, out, 0);
                 collectChainExprAccesses(stmt.value, reg, lk, out, 0);
                 collectChainExprAccesses(stmt.mask, reg, lk, out, 0);
@@ -1400,6 +1413,7 @@ ChainScan collectChainTemps(const Function& fn, StructMap& structs,
                         vit->second.frame == kf &&
                         vit->second.width == s.width) {
                         ChainScan::CommitInfo ci;
+                        ci.reg = s.value->reg;
                         ci.cbase = kb;
                         ci.coff = ko;
                         ci.frame = kf;
@@ -1500,9 +1514,114 @@ ChainScan collectChainTemps(const Function& fn, StructMap& structs,
         StructDef& sd = structs[c.cbase];
         if (c.frame) sd.isFrame = true;
         sd.loadTemps.emplace(c.reg, c.load);
+        result.candsByReg.emplace(c.reg, c);
         result.defs[{c.block, c.stmt}] = c;
     }
     return result;
+}
+
+
+// ---- Chain-update-temp pending state --------------------------------------
+// A qualified chain update temp `u = (base & ~m) | ins` carries pending
+// insert bits: on its field range the register holds the NEW value while
+// memory still holds the OLD one until a commit store publishes it. The
+// collectChainTemps simulation proves every DIRECT use of `u` safe; a
+// value temp `v = f(u)` hides those uses behind one more resolution
+// layer, so collectValueTemps re-derives the same proof here.
+//
+// Under the barrier-free window the value-temp qualification enforces
+// (no memory-writing statement between the seed load's definition and
+// the use), pending(u) is FIXED at u's definition: it is the union of
+// the field ranges of every chain-update ancestor in u's preserve
+// chain. A pure load temp base contributes nothing — with no intervening
+// store its pending set is empty. Inline-load preserves (baseReg == 0)
+// terminate the walk: the load evaluated in u's own def statement.
+
+// Appends the pending bit ranges of chain temp `reg` (see above).
+void chainPendingRanges(uint32_t reg, const ChainScan& chains,
+                        std::vector<std::pair<int, int>>& out, int depth) {
+    if (depth > 8) return;
+    const auto it = chains.candsByReg.find(reg);
+    if (it == chains.candsByReg.end()) return;
+    const ChainCand& c = it->second;
+    out.push_back({c.lo, c.hi});
+    if (c.baseReg == 0) return;
+    if (chains.candsByReg.count(c.baseReg))
+        chainPendingRanges(c.baseReg, chains, out, depth + 1);
+    // Otherwise the base is a pure load temp: pending is empty once the
+    // use window is proven barrier-free back to its definition.
+}
+
+
+// Earliest definition position in `reg`'s preserve ancestry: every
+// chain-update ancestor's def plus the terminal pure load temp's def
+// (inline-load preserves terminate at the cand's own def). The value
+// temp's stability window must reach this far back so no store can
+// intervene between the seed observation and the use — that is what
+// makes the pending set computed above exact. Returns false when the
+// ancestry leaves `block` (defensive: qualified chains are same-block,
+// but a violation must veto, not guess).
+bool chainRootStmt(uint32_t reg, int block, const ChainScan& chains,
+                   const std::unordered_map<uint32_t,
+                                             std::pair<int, int>>& defPos,
+                   int& rootOut, int depth) {
+    if (depth > 8) return false;
+    const auto it = chains.candsByReg.find(reg);
+    if (it == chains.candsByReg.end()) return false;
+    const ChainCand& c = it->second;
+    if (c.block != block) return false;
+    rootOut = std::min(rootOut, c.stmt);
+    if (c.baseReg == 0) return true;
+    if (chains.candsByReg.count(c.baseReg))
+        return chainRootStmt(c.baseReg, block, chains, defPos, rootOut,
+                             depth + 1);
+    const auto pit = defPos.find(c.baseReg);
+    if (pit == defPos.end() || pit->second.first != block) return false;
+    rootOut = std::min(rootOut, pit->second.second);
+    return true;
+}
+
+
+// Container keys of every Load node in `e` that resolves to a known
+// container — the "fragile" set used to decide whether a commit store
+// inside a value temp's use window may be excused as a pending resync.
+void collectExprLoadKeys(
+    const ExprPtr& e, StructMap& structs, const FrameSlots* slots,
+    const ArchInfo& arch,
+    std::set<std::tuple<uint32_t, int64_t, bool, uint32_t>>& out,
+    int depth = 0) {
+    if (!e || depth > 24) return;
+    if (e->kind == Expr::Kind::Load) {
+        uint32_t b = 0;
+        int64_t o = 0;
+        bool f = false;
+        if (chainKeyAt(structs, slots, e->lhs, e->width, b, o, f, arch))
+            out.insert({b, o, f, e->width});
+    }
+    switch (e->kind) {
+        case Expr::Kind::Bin:
+            collectExprLoadKeys(e->lhs, structs, slots, arch, out,
+                                depth + 1);
+            collectExprLoadKeys(e->rhs, structs, slots, arch, out,
+                                depth + 1);
+            return;
+        case Expr::Kind::Un:
+        case Expr::Kind::Load:
+            collectExprLoadKeys(e->lhs, structs, slots, arch, out,
+                                depth + 1);
+            return;
+        case Expr::Kind::Select:
+        case Expr::Kind::Fma:
+            collectExprLoadKeys(e->lhs, structs, slots, arch, out,
+                                depth + 1);
+            collectExprLoadKeys(e->rhs, structs, slots, arch, out,
+                                depth + 1);
+            collectExprLoadKeys(e->selElse, structs, slots, arch, out,
+                                depth + 1);
+            return;
+        default:
+            return;
+    }
 }
 
 
@@ -1534,10 +1653,13 @@ ChainScan collectChainTemps(const Function& fn, StructMap& structs,
 // use resolving through several temp layers still observes memory and
 // register values pinned since the innermost definition. Def exprs may
 // also mention a PURE LOAD TEMP (a qualified temp whose defining
-// statement's value IS the recorded Load — chain update temps are
-// excluded: their register carries pending insert bits memory does not
-// have yet, and this pass has no per-use pending state to prove the
-// printed member access would observe the same bits). The load temp's
+// statement's value IS the recorded Load) or a QUALIFIED CHAIN UPDATE
+// TEMP (see the pending-state helpers above): the chain temp's register
+// carries pending insert bits memory does not have yet, so each use's
+// resolved container accesses are checked against the dep's def-time
+// pending ranges — extracts must not touch pending bits and insert
+// preserve reads may only leave pending bits inside the overwritten
+// field, exactly the collectChainTemps discipline. The load temp's
 // own def->use window is folded into the candidate's: its definition
 // must sit strictly earlier in the same block, the stability window
 // reaches back to it, and the container address registers its Load
@@ -1660,9 +1782,12 @@ struct VTempUse {
 
 
 // Qualifies value temps (see the block comment above). `temps` is the
-// final load/chain temp map; candidates already in it are skipped.
-LoadTempMap collectValueTemps(const Function& fn,
+// final load/chain temp map; `chains` carries the qualified update
+// temps' pending info; candidates already in `temps` are skipped.
+LoadTempMap collectValueTemps(const Function& fn, StructMap& structs,
+                              const FrameSlots* slots,
                               const LoadTempMap& temps,
+                              const ChainScan* chains,
                               const ArchInfo& arch) {
     LoadTempMap vtemps;
     // Pass 1: definition counts and single-Assign positions (same
@@ -1699,6 +1824,12 @@ LoadTempMap collectValueTemps(const Function& fn,
         // extends back to the earliest one and the load's address
         // registers join stableRegs.
         std::vector<uint32_t> loadDeps;
+        // Qualified chain update temps this expr mentions. Each must be
+        // defined strictly earlier in the same block; the use window
+        // extends back through its preserve ancestry to the seed load,
+        // and its def-time pending ranges gate every exposed use (see
+        // chainPendingRanges/chainRootStmt above).
+        std::vector<uint32_t> chainDeps;
         // Every dep must be defined strictly earlier in the same block;
         // mentions of any other temp-shaped register still veto.
         bool depOrderOk = true;
@@ -1707,6 +1838,29 @@ LoadTempMap collectValueTemps(const Function& fn,
         // order and the sorted validation pass decides them in time.
         std::unordered_set<uint32_t> stableRegs;  // non-candidate leaves
         int rootStmt = -1;                       // earliest def in closure
+        // Def-time pending state per chain dep (own deps plus, through
+        // the deps merge below, every qualified value dep's): the dep
+        // register, its container key, and the bit ranges where its
+        // register value differs from memory at its definition. Fixed
+        // under the proven barrier-free span; commit stores inside the
+        // use window resync it per use (see the validation loop).
+        struct ChainPending {
+            uint32_t reg = 0;
+            uint32_t cbase = 0;
+            int64_t coff = 0;
+            bool frame = false;
+            uint32_t width = 0;
+            std::vector<std::pair<int, int>> ranges;
+        };
+        std::vector<ChainPending> chainPending;
+        // Container keys (cbase, coff, frame, width) whose memory
+        // consistency the candidate depends on through NON-chain paths:
+        // pure load-temp deps, inline Loads inside the def exprs, and
+        // (transitively) the same inside qualified value deps. A commit
+        // store on one of these cannot be excused as a resync — the
+        // printed member access would re-read changed memory.
+        std::set<std::tuple<uint32_t, int64_t, bool, uint32_t>>
+            fragileKeys;
         bool qualified = false;
     };
     std::vector<Cand> cands;
@@ -1724,7 +1878,8 @@ LoadTempMap collectValueTemps(const Function& fn,
         candIndex.emplace(reg, cands.size());
         candMap.emplace(reg, s.value);
         cands.push_back(Cand{reg, pos.first, pos.second, s.value,
-                             std::move(rs), {}, {}, true, {}, -1, false});
+                             std::move(rs), {}, {}, {}, true, {}, -1, {},
+                             {}, false});
     }
     if (cands.empty()) return vtemps;
     // Dependency edges (see the block comment): a candidate may mention
@@ -1755,6 +1910,18 @@ LoadTempMap collectValueTemps(const Function& fn,
                 }
                 c.deps.push_back(r);
             } else if (tempShaped.count(r)) {
+                // Qualified chain update temp: allowed under the same
+                // earlier-same-block rule, with pending-state threading
+                // decided at validation time (chainDeps/pendingByKey).
+                if (chains && chains->candsByReg.count(r)) {
+                    const ChainCand& cc = chains->candsByReg.at(r);
+                    if (cc.block != c.block || cc.stmt >= c.stmt) {
+                        c.depOrderOk = false;
+                        break;
+                    }
+                    c.chainDeps.push_back(r);
+                    continue;
+                }
                 const auto tit = temps.find(r);
                 const auto pit = defPos.find(r);
                 bool pureLoad = false;
@@ -1872,15 +2039,76 @@ LoadTempMap collectValueTemps(const Function& fn,
             if (pit != defPos.end())
                 c.rootStmt = std::min(c.rootStmt, pit->second.second);
             const auto tit = temps.find(ld);
-            if (tit != temps.end())
+            if (tit != temps.end()) {
                 collectExprRegs(tit->second, c.stableRegs);
+                // The load temp's container is fragile: a commit store
+                // on it inside the use window cannot be excused — the
+                // member access would re-read post-commit memory the
+                // register snapshot does not hold.
+                uint32_t kb = 0;
+                int64_t ko = 0;
+                bool kf = false;
+                if (chainKeyAt(structs, slots, tit->second->lhs,
+                               tit->second->width, kb, ko, kf, arch))
+                    c.fragileKeys.insert({kb, ko, kf, tit->second->width});
+            }
+        }
+        // Inline Loads inside the def exprs are fragile the same way:
+        // they observed memory at the def, and the member access
+        // printed at the use site re-reads it.
+        collectExprLoadKeys(c.expr, structs, slots, arch, c.fragileKeys);
+        // Chain update-temp deps: the container Load's address registers
+        // join the stable set (the printed member access recomputes the
+        // byte address at the use site), the window extends through the
+        // preserve ancestry to the seed load's definition, and the dep's
+        // def-time pending ranges are recorded per dep. An ancestry that
+        // leaves the block vetoes — pending state would be unprovable.
+        bool chainOk = true;
+        for (uint32_t cd : c.chainDeps) {
+            const auto tit = temps.find(cd);
+            if (tit == temps.end()) {
+                chainOk = false;
+                break;
+            }
+            // The dep is single-definition — it cannot be redefined —
+            // and its own def statement sits inside the extended
+            // window, so it must not trip the redef check.
+            c.stableRegs.erase(cd);
+            collectExprRegs(tit->second, c.stableRegs);
+            int rs = c.stmt;
+            if (!chainRootStmt(cd, c.block, *chains, defPos, rs, 0)) {
+                chainOk = false;
+                break;
+            }
+            c.rootStmt = std::min(c.rootStmt, rs);
+            std::vector<std::pair<int, int>> pr;
+            chainPendingRanges(cd, *chains, pr, 0);
+            if (!pr.empty()) {
+                const ChainCand& cc = chains->candsByReg.at(cd);
+                Cand::ChainPending cp;
+                cp.reg = cd;
+                cp.cbase = cc.cbase;
+                cp.coff = cc.coff;
+                cp.frame = cc.frame;
+                cp.width = cc.width;
+                cp.ranges = std::move(pr);
+                c.chainPending.push_back(std::move(cp));
+            }
         }
         for (uint32_t d : c.deps) {
             const Cand& dc = cands[candIndex[d]];
             c.stableRegs.insert(dc.stableRegs.begin(),
                                 dc.stableRegs.end());
             c.rootStmt = std::min(c.rootStmt, dc.rootStmt);
+            // Inherited chain pending and fragile containers (transitively,
+            // through the dep's own deps) merge the same way.
+            c.chainPending.insert(c.chainPending.end(),
+                                  dc.chainPending.begin(),
+                                  dc.chainPending.end());
+            c.fragileKeys.insert(dc.fragileKeys.begin(),
+                                 dc.fragileKeys.end());
         }
+        if (!chainOk) continue;
         const auto uit = uses.find(c.reg);
         if (uit == uses.end()) continue;  // unused: nothing to qualify
         const int nStmts =
@@ -1897,16 +2125,137 @@ LoadTempMap collectValueTemps(const Function& fn,
                 break;
             }
             const int hi = u.stmt >= 0 ? u.stmt : nStmts;
+            // Pending state as of THIS use: the chain deps' def-time
+            // pending ranges, replayed through the commit stores inside
+            // the window. A commit of the dep's OWN temp resyncs the
+            // container (memory becomes exactly the register value); a
+            // commit of a LATER chain temp on the same container leaves
+            // memory carrying inserts the dep's register lacks, so its
+            // published writes join the dep's forbidden ranges. A commit
+            // on a fragile container vetoes — a non-chain reader would
+            // observe memory the def-time snapshot never saw.
+            std::vector<std::vector<std::pair<int, int>>> cpRanges =
+                [&] {
+                    std::vector<std::vector<std::pair<int, int>>> v(
+                        c.chainPending.size());
+                    for (size_t pi = 0; pi < c.chainPending.size(); ++pi)
+                        v[pi] = c.chainPending[pi].ranges;
+                    return v;
+                }();
+            std::vector<char> cpCleared(c.chainPending.size(), 0);
             for (int k = c.rootStmt + 1; k < hi && ok; ++k) {
-                if (barriers[c.block][static_cast<size_t>(k)]) {
-                    ok = false;
-                    break;
-                }
                 for (uint32_t d : stmtDefs[c.block][static_cast<size_t>(k)]) {
                     if (c.stableRegs.count(d)) {
                         ok = false;
                         break;
                     }
+                }
+                if (!ok) break;
+                if (!barriers[c.block][static_cast<size_t>(k)]) continue;
+                const Stmt& bst =
+                    fn.blocks[c.block].stmts[static_cast<size_t>(k)];
+                if (bst.kind != StmtKind::Store) {
+                    ok = false;
+                    break;
+                }
+                static const ChainScan kNoChains;
+                const ChainScan& cs = chains ? *chains : kNoChains;
+                const auto cit = cs.commits.find(
+                    {c.block, static_cast<int>(k)});
+                if (cit == cs.commits.end()) {
+                    // Non-commit store: harmless only when it resolves to
+                    // a container disjoint (by exact key, mirroring
+                    // collectChainTemps' killContainer) from every
+                    // container this candidate's uses can read — the
+                    // chain-dep containers plus the fragile set.
+                    uint32_t sb = 0;
+                    int64_t so = 0;
+                    bool sf = false;
+                    if (!chainKeyAt(structs, slots, bst.addr, bst.width,
+                                    sb, so, sf, arch)) {
+                        ok = false;
+                        break;
+                    }
+                    const auto skey =
+                        std::make_tuple(sb, so, sf, bst.width);
+                    if (c.fragileKeys.count(skey)) {
+                        ok = false;
+                        break;
+                    }
+                    bool hitsPending = false;
+                    for (const Cand::ChainPending& cp : c.chainPending) {
+                        if (cp.cbase == sb && cp.coff == so &&
+                            cp.frame == sf && cp.width == bst.width) {
+                            hitsPending = true;
+                            break;
+                        }
+                    }
+                    if (hitsPending) {
+                        ok = false;
+                        break;
+                    }
+                    continue;
+                }
+                const ChainScan::CommitInfo& ci = cit->second;
+                const auto fkey = std::make_tuple(ci.cbase, ci.coff,
+                                                  ci.frame, ci.width);
+                if (c.fragileKeys.count(fkey)) {
+                    ok = false;
+                    break;
+                }
+                for (size_t pi = 0; pi < c.chainPending.size(); ++pi) {
+                    if (cpCleared[pi]) continue;
+                    const Cand::ChainPending& cp = c.chainPending[pi];
+                    if (cp.cbase != ci.cbase || cp.coff != ci.coff ||
+                        cp.frame != ci.frame || cp.width != ci.width)
+                        continue;
+                    if (ci.reg == cp.reg) {
+                        cpCleared[pi] = 1;
+                        cpRanges[pi].clear();
+                    } else {
+                        cpRanges[pi].insert(cpRanges[pi].end(),
+                                            ci.writes.begin(),
+                                            ci.writes.end());
+                    }
+                }
+            }
+            // Pending-state threading: every container access this use
+            // resolves through the candidate is checked against the
+            // pending ranges still live at the use — the same discipline
+            // collectChainTemps applies to direct temp uses. Extracts may
+            // not touch pending bits; insert preserve reads may only
+            // leave pending bits inside the overwritten field.
+            if (ok && !c.chainPending.empty()) {
+                std::vector<ChainAccess> accs;
+                if (u.stmt >= 0)
+                    collectChainStmtAccesses(*u.sp, c.reg, candLookup,
+                                             accs);
+                else
+                    collectChainExprAccesses(u.term, c.reg, candLookup,
+                                             accs, 0);
+                for (const ChainAccess& a : accs) {
+                    uint32_t kb = 0;
+                    int64_t ko = 0;
+                    bool kf = false;
+                    if (!a.load ||
+                        !chainKeyAt(structs, slots, a.load->lhs,
+                                    a.load->width, kb, ko, kf, arch))
+                        continue;
+                    for (size_t pi = 0;
+                         pi < c.chainPending.size() && ok; ++pi) {
+                        if (cpCleared[pi] || cpRanges[pi].empty())
+                            continue;
+                        const Cand::ChainPending& cp =
+                            c.chainPending[pi];
+                        if (cp.cbase != kb || cp.coff != ko ||
+                            cp.frame != kf || cp.width != a.load->width)
+                            continue;
+                        if (chainPendingConflict(cpRanges[pi], a)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) break;
                 }
             }
             if (!ok) break;
@@ -1925,7 +2274,8 @@ void recoverBitfields(const Function& fn, StructMap& structs,
     LoadTempMap temps = collectLoadTemps(fn, structs, slots, arch);
     const ChainScan chains =
         collectChainTemps(fn, structs, slots, temps, arch);
-    const LoadTempMap vtemps = collectValueTemps(fn, temps, arch);
+    const LoadTempMap vtemps =
+        collectValueTemps(fn, structs, slots, temps, &chains, arch);
     const BitTempLookup tlookup{&temps, nullptr, &vtemps};
     BitfieldScan scan;
     for (size_t b = 0; b < fn.blocks.size(); ++b) {
