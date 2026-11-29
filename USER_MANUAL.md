@@ -24,7 +24,7 @@ log see `Features/README.md` (architecture deep-dive) and `BUG_FIXES.md`
 ```powershell
 cmake -S . -B build-msvc -G Ninja
 cmake --build build-msvc
-ctest --test-dir build-msvc          # 224 tests
+ctest --test-dir build-msvc          # 242 tests
 ```
 
 The binary is `build-msvc/riscv-decomp.exe`. Test fixture:
@@ -67,7 +67,10 @@ multi-function binary prints the function list.
 | `<elf>` | Positional path to an input binary. Without `--image` this must be an ELF32 little-endian RISC-V binary (the only required argument). With `--image`, any supported container/raw format loads (see the format matrix below). |
 | `--image` | Treat the input as a generic binary image via the format-agnostic loader instead of the ELF32-only path: ELF64 (RV64/x86-64/AArch64), PE32/PE32+, Mach-O (thin and fat), Intel HEX, S-Record. Combines with `--raw ADDR`. `--image` also accepts ELF32 input (a reduced-feature path through `ImageProgramView`). A number of ELF32-only features are rejected with `--image`: `--load`/`--save`, `--trace`/`--replay`/`--rewind`, `--search`/`--search-in`, `--xrefs`/`--refs`, `--list-callees`/`--list-callers`/`--path`/`--dot`/`--transitive`, `--db-decompile`. |
 | `--arch NAME` | With `--image --raw`: declare the architecture of a flat binary — `rv32` (default), `rv64`, `x86`, `x64`/`x86-64`, `arm`, `arm64`/`aarch64`, `sleigh`. Container formats carry their own arch; this hint only applies to headerless raw input. `sleigh` additionally requires `--sleigh SPEC`. |
-| `--sleigh FILE` | With `--image` only: decode/lift the input through a SLEIGH spec (`.slaspec`/`.sinc` source; `.include` resolves relative to the spec file). The spec supplies endianness (`define endian`) and address size (`define addrsize`); the image's arch is forced to `sleigh`. There is no symbol table, so function discovery uses image symbols or the stripped-binary path (`sub_<hex>` names seeded from the entry point) — use `--all`/`--func`. Typical use: `riscv-decomp --image --raw 0x8000 --sleigh cpu.sl blob.bin`. Parse errors are reported as `file:line:` diagnostics on stderr. |
+| `--sleigh FILE` | With `--image` only: decode/lift the input through a SLEIGH spec (`.slaspec`/`.sinc` source; `.include` resolves relative to the spec file; `define space`/`register`/`context`/`bitrange`, `attach`, constexpr macros, `@`-preprocessor directives, and `define constructor` p-code are supported — see `libs/dc_sleigh/include/dc/sleigh.hpp` for the exact grammar coverage). The spec supplies endianness (`define endian`) and address size (`define addrsize`); the image's arch is forced to `sleigh`. There is no symbol table, so function discovery uses image symbols or the stripped-binary path (`sub_<hex>` names seeded from the entry point) — use `--all`/`--func`. A sibling `<stem>.cspec` (Ghidra XML `compiler_spec`) is auto-loaded for calling conventions; `--sleigh-cspec` overrides the pairing. Typical use: `riscv-decomp --image --raw 0x8000 --sleigh cpu.sl blob.bin`. Parse errors are reported as `file:line:` diagnostics on stderr. |
+| `--sleigh-cspec FILE` | With `--sleigh`: explicit `.cspec` calling-convention file for `.ldefs`-style pairings whose basename differs from the spec. Default: auto-discover `<stem>.cspec` next to the spec. |
+| `--plugin FILE` | With `--image` only (repeatable): load a plugin DLL (`DC_PLUGIN_ABI_VERSION` 1 C ABI — see `include/dc/plugin.hpp`). Plugins may register arch backends (api v3), IR observer/mutator passes, hook subscribers, and host queries; on the CLI path only arch-backend registration is live (passes/hooks/queries need a `ScriptContext`). |
+| `--arch-id N` | With `--image --raw`: select a plugin-registered arch id (`7`–`15`; mutually exclusive with `--arch`). Requires the backend to be loaded via `--plugin` — e.g. `riscv-decomp --image --raw 0x8000 --plugin cpu.dll --arch-id 7 blob.bin`. |
 | `--raw ADDR` | Treat the input as a flat binary/firmware blob loaded at `ADDR` (`0x`-hex or decimal). The whole file becomes one executable section; entry defaults to `ADDR`. Stripped-style discovery supplies `sub_<hex>` names — all other modes work. With `--image`, `--arch` selects the decode/lift backend. |
 
 **Loader format matrix** (`BinaryImage::load`, i.e. `--image` and the
@@ -100,6 +103,7 @@ rejected.
 | `--list-strings` | List discovered string literals with addresses. |
 | `--json` | Emit a JSON function inventory and exit. |
 | `--fid` | Print a per-function FNV-1a hash of raw bytes (library fingerprinting). |
+| `--entropy` | Scan for high-entropy (packed/encrypted) regions: per-region range, section, mean/peak bits-per-byte, size, exec flag. |
 | `--xrefs` | List data references (objects/strings) per function. |
 | `--refs TARGET` | List functions referencing `TARGET` (name or address). |
 | `--search PAT` | Scan for a pattern and exit. `PAT` is a prefixed spec; a bare hex string is the legacy masked byte pattern. Kinds: `bytes:DE AD ?? EF` (masked bytes, `??`/`?x`/`x?` wildcards — same as bare hex), `str:"text"`/`str:text` (ASCII/UTF-8 substring over allocated section bytes; hits print quoted printable context), `imm:N` (matches a decoded instruction whose `Insn::imm` equals `N` — `[+-]decimal` or `0x`-hex — or whose disassembly text contains `N` as a standalone decimal/hex token), `mn:NAME` (exact decoded mnemonic; `mn:NAME*` = prefix match, e.g. `mn:add*` hits `add`/`addi`/`add.uw`), `re:REGEX` (`std::regex` ECMAScript over each decoded instruction's disassembly text). `imm:`/`mn:`/`re:` linearly decode executable sections with RV32C halfword stepping (decode failure resyncs +2 bytes). Byte/str hits print `0xADDR: bytes  [section] symbol[+off]`; insn hits print `0xADDR: <disasm>  [section] symbol[+off]`. Cap 1000 hits + `... N more`. Works with `--raw`. |
@@ -136,6 +140,16 @@ Indirect calls whose callee register resolves to a **provable target set**
 (phi/select merges, all candidates executable) appear as real edges to every
 candidate; unresolvable sites appear as `?indirect?` nodes.
 
+### Signatures, similarity & findings
+
+| Flag | Description |
+|---|---|
+| `--sig-build [--sig-build-binary]` | Build a signature corpus from the input ELF and write `sig.dcsg` (DCSG format; `--sig-build-binary` emits the compact binary variant). |
+| `--sig CORPUS` | Match the input against a signature corpus — DCSG (`.dcsg`) or `.resig` bundles built by `tools/re-siggen` (masked byte patterns + CRC-16 + tail references; `refs=N/M` columns show tail-reference confirmations). Matches print `sig: name @ 0xADDR score=X.XX` and unmatched-fallback functions get corpus names where the score clears the threshold. Works on all `--sig` call paths (ELF, `--image`, `--reproj`). |
+| `--diff A B` | Structural binary diff: BSim feature extraction + matching between two images (ELF or `--image`-loadable). Options: `--min-score F`, `--diff-limit N`, `--diff-json`, `--diff-lsh` (MinHash/LSH index for large corpora). |
+| `--sarif FILE` | Run the normal decompile pipeline, then write a SARIF 2.1.0 report. v1 findings: `decompile-failed` (error — functions `buildFunction` rejected) and `high-entropy-region` (warning — same `scanEntropy` data as `--entropy`). Function stats go to `run.properties`. Implies whole-program selection; conflicts with standalone modes and `--gdb`. |
+| `--sarif-in REPORT.sarif DB.reproj` | Import a SARIF 2.1.0 report into an existing `.reproj` (repeatable, standalone — no ELF needed). Address-based results (`properties.address`, `physicalLocation.address`) become structured `findings` rows **and** `[sarif:<ruleId>] level: message` eol comments (display fallback for the GUI Findings dock); line-only source results are skipped with a count. Idempotent — prior `sarif`-sourced findings/comments are cleared first; the whole import is one undoable `"sarif import"` transaction. |
+
 ### Emulation
 
 | Flag | Description |
@@ -144,6 +158,9 @@ candidate; unresolvable sites appear as `?indirect?` nodes.
 | `--trace FILE` | With `--emulate` (ELF32 path only): record the run's execution trace and write it as a `.retrace` file (full trace mode, 4096-record ring). |
 | `--replay FILE` | With `--emulate` (ELF32 path only): load a `.retrace`, re-run the target to its end state, install the trace ring, and print a summary (records/capacity/baseSteps/entryPc). |
 | `--rewind N` / `--rewind-to ADDR` | With `--replay`: step back `N` records (printing pc/steps) or rewind to the most recent record at `ADDR`. |
+| `--unpack ADDR` | Bounded-emulation unpacker (`dc_unpack`): run the stub/entry at `ADDR` in the target's emulator and report how it stopped (`returned`/`fault`/`budget`/…) plus step count. Composes with `--unpack-dump ADDR:SIZE` to dump a memory region afterward and `--unpack-out FILE` to write it. |
+| `--unpack-dump ADDR:SIZE` | With `--unpack`: dump `SIZE` bytes at `ADDR` from the emulated address space after the run (hex to stdout, or `--unpack-out FILE` for binary). Repeatable. |
+| `--unpack-max-steps N` | Step budget for `--unpack` (default 2,000,000). |
 
 Engine coverage by input:
 
@@ -153,7 +170,7 @@ Engine coverage by input:
 | `--image` AArch64 (ELF64/Mach-O/PE/raw `--arch arm64`) | `Arm64Emu` lifted-IR engine — integer + 128-bit AdvSIMD/NEON vector |
 | `--image` x86-64 (ELF64/Mach-O/PE/raw `--arch x64`) | `X64Emu` lifted-IR engine — integer, XMM, AVX/AVX2/AVX-512 (EVEX) |
 | `--image` RV32 ELF/raw | same RV32 interpreter, reloaded through `ElfFile` |
-| RV64, x86-32, ARM-32, IHex/S-Record `--image` | no engine — rejected cleanly |
+| RV64, x86-32, ARM-32, IHex/S-Record `--image` | no `--emulate` engine — rejected cleanly (`--unpack` covers RV64/x86-64/AArch64/RV32) |
 
 The RV32 interpreter covers the full integer/bitmanip/atomic/CSR/FP decode
 space. `ecall`/`ebreak` stop execution (no OS syscall emulation); the
@@ -197,12 +214,20 @@ query surface `search`, `objects`, `strings`, `fid`, `refs`, `path`,
 | `emuRegs` | `{elf}` → architectural register dump |
 | `emuMemRead` | `{elf, addr, len?}` → `{addr, len, data}` (hex bytes) |
 | `emuMemWrite` | `{elf, addr, data}` or `{addr, value, size}` → write memory |
-| `emuReset` | `{elf, entry?, args?}` → re-prime at entry |
+| `emuReset` | `{elf, entry?, args?}` → re-prime at entry (clears breakpoints and restarts the undo trace) |
 | `emuClose` | `{elf}` → close the session |
+| `emuRegWrite` | `{elf, reg, value?|data?}` → write a register (`value` scalar, or `data` even-length LE hex for >64-bit regs); `pc` routes through `setPc` |
+| `emuSetPc` | `{elf, addr}` → set the program counter |
+| `emuWatch` / `emuUnwatch` | `{elf, addr, size?, kind?}` → memory watchpoint (RV32 only — image emus have no access hooks; `kind`: `write`\|`read`\|`readwrite`). `emuUnwatch` clears all |
+| `emuRewind` / `emuRewindTo` | `{elf, steps?}` / `{elf, pc}` → reverse execution over the per-step delta undo trace (all four arches; depth bounded by the 4096-record ring, restarted on open/reset) |
+| `emuBreak` / `emuUnbreak` / `emuBreaks` | `{elf, addr}` → arm/clear/list pc-match breakpoints; honored by `emuStep`, `emuRun`, and every step-loop path |
 
 Step/run results carry `{stop, rc, pc, steps[, ret, error]}`; `stop`
 codes match the engines' `step()` convention (1 halt, −1 fault, −2
-step budget, −3 syscall/exception, −4 unsupported instruction). One
+step budget, −3 syscall/exception, −4 unsupported instruction,
+−5 watchpoint hit, −6 breakpoint hit). Watchpoint stops add a
+`watch {addr, watch, pc, size, value, write}` object; breakpoint stops
+add `bp {addr, pc, steps}`. One
 emu session per ELF; `emuOpen` replaces any live session. See
 `vscode/README.md` for the client.
 
@@ -264,11 +289,27 @@ pipeline, but the lifter still needs the ELF/`--raw` input (db
 |---|---|
 | `--mcp` | Run as an MCP (Model Context Protocol) server: newline-delimited JSON-RPC 2.0 on stdin/stdout. |
 
-Exposed tools: `decompile`, `list_functions`, `list_objects`,
-`list_strings`, `fid`, `xrefs`, `refs`, `callees`, `callers`, `call_path`,
-`emulate`, `rename`, `type_override`, `load_project`, `save_project`,
-`clear_overrides`. Session tools accumulate overrides applied to later
-calls. Each `tools/call` re-invokes the CLI, so the full pipeline is reused.
+Exposed tools (52), grouped:
+
+- **Analysis**: `decompile`, `list_functions`, `list_objects`,
+  `list_strings`, `fid`, `xrefs`, `refs`, `callees`, `callers`,
+  `call_path`, `get_cfg`, `disasm`, `search`, `entropy`, `unpack`,
+  `call_graph`, `diff`, `bsim_query`, `sig_match`, `sig_build`.
+- **Project/db**: `reproj`, `db_decompile`, `reproj_info`,
+  `reproj_export`, `reproj_search`, `undo`, `redo`, `add_comment`,
+  `rename`, `type_override`, `load_project`, `save_project`,
+  `clear_overrides`.
+- **Debug sessions** (each `debug_start` spawns a persistent
+  `--rpc` child; ids `dbg1`…): `debug_start`, `debug_step`,
+  `debug_continue` (`until_address`/`max_steps`), `debug_read_mem`,
+  `debug_write_mem`, `debug_read_reg`, `debug_write_reg`,
+  `debug_set_pc`, `debug_break`, `debug_unbreak`, `debug_breaks`,
+  `debug_watch`, `debug_unwatch`, `debug_rewind`, `debug_rewind_to`,
+  `debug_reset`, `debug_list`, `debug_stop`.
+
+Session tools accumulate overrides applied to later calls. Each
+`tools/call` re-invokes the CLI, so the full pipeline is reused (the
+`debug_*` tools are the exception — they hold live `--rpc` children).
 The positional path/`--raw` become the default tool target. See §7.
 
 ### Other
@@ -276,6 +317,25 @@ The positional path/`--raw` become the default tool target. See §7.
 | Flag | Description |
 |---|---|
 | `-h, --help` | Show usage and exit. |
+
+### Batch processing (`re-headless`)
+
+`re-headless.exe` is a separate CI/CD batch runner (no decompiler
+flags of its own):
+
+```
+re-headless [--jobs N] [--timeout SEC] [--decomp PATH] [--log-dir DIR]
+           [--list] [--verbose] <manifest>
+```
+
+The manifest is TAB-separated lines `input<TAB>output[<TAB>extra args]`
+(`#` comments allowed); `input` may be a literal path, a glob, or a
+directory (recursive). `{name}`/`{stem}` placeholders expand per match;
+`-` captures stdout in manifest order; empty output defaults to
+`<input>.c`. Each job spawns `riscv-decomp.exe` (default: the sibling
+binary) for memory/crash isolation. Exit codes: `0` all jobs ok, `1`
+any failure (per-job stderr tails printed), `2` usage/manifest error.
+Windows-only for now.
 
 ---
 
@@ -418,10 +478,23 @@ Decompilation backends (decode → lift → shared IR pipeline):
   compressed (RV32C/RVC) + M extension.
 - **RV64** — `--image` ELF64 `EM_RISCV` images (LP64 descriptor; integer
   only — the F/D extension is rejected).
+- **SLEIGH/plugin ISAs**: p-code coverage is a bounded subset (~60
+  ops); `FLOAT_CEIL/FLOOR/ROUND`, `CPUI_*`, internal SSA ops
+  (`MULTIEQUAL`/`CALLOTHER`/…), `with` dataflow, top-level `with`
+  blocks, parameterized `macro name(args)`, and `.sla` compiled-spec
+  loading are unsupported. Plugin lift is bounded (no `dc::Expr`
+  trees across the ABI — `OPAQUE` is the escape hatch).
 - **x86-64** — `--image` ELF64 `EM_X86_64`, PE x64, Mach-O x86_64 slices,
   or `--raw --arch x64` (Zydis decode, EVEX/AVX-512 lift).
 - **AArch64** — `--image` ELF64 `EM_AARCH64`, PE ARM64, Mach-O arm64
   slices, or `--raw --arch arm64` (ARMv8 decode/lift).
+- **SLEIGH specs** — `--image --sleigh spec.sl` decodes/lifts any ISA
+  described by a `.slaspec` file (with `.sinc` includes, `.cspec`
+  calling conventions, and ~60 p-code ops mapped to IR — see
+  `libs/dc_sleigh/include/dc/sleigh.hpp` for exact coverage).
+- **Plugin backends** — `--image --raw --plugin x.dll --arch-id N`
+  decodes/lifts ISAs provided by plugin DLLs (C ABI v1; bounded lift
+  ops). Container formats can't select plugin archs.
 
 RV32 detail:
 
@@ -433,8 +506,8 @@ RV32 detail:
 - **Privileged**: Zicsr CSR ops, `ecall`/`ebreak`/`mret`/`sret`/`uret`/`wfi`/
   `fence.i` markers.
 - **Not supported**: RV32 vector, compressed-FP, RV64-only forms on the
-  ELF32 path, non-RISC-V architectures on the default path, custom-ISA
-  plugins.
+  ELF32 path, non-RISC-V architectures on the default path (custom ISAs
+  go through `--image --plugin`/`--sleigh` instead).
 
 ## 9. Known limitations
 
@@ -451,10 +524,15 @@ What is still opaque or partial today:
   Exclusive load/store pairs (`ldxr`/`stxr` family), CAS, and LSE
   atomics execute their memory access but there is **no reservation
   monitor** — single-hart semantics only, so `stxr` cannot genuinely
-  fail and cross-hart exclusion is unmodeled.
-- **RV64**: decompiles through `--image`, but has no `--emulate` or
-  `--gdb` engine; ELF64 relocations are recorded, not applied.
-- **ELF64 big-endian**, split-DWARF (`.dwp`), PE Rich header /
+  fail and cross-hart exclusion is unmodeled. Watchpoints in emu
+  sessions are RV32-only (image emus have no memory-access hooks);
+  pc-breakpoints and reverse execution work on all four engines.
+- **RV64**: decompiles through `--image` and emulates via `--unpack`,
+  but has no `--emulate`/`--gdb` engine; ELF64 relocations are recorded,
+  not applied.
+- **ELF64 big-endian**, cross-file split-DWARF (`.dwo`/`.dwp` files on
+  disk — in-image `.dwp`/`.dwo` sections and cu/tu indexes ARE
+  resolved), PE Rich header /
   ARM64EC / reloc application, Mach-O `LC_UNIXTHREAD`/encryption/
   non-PTR_64 chained fixups: rejected or deferred.
 - **`--image` reduced feature set**: `--load`/`--save`, `--search`,
@@ -467,7 +545,9 @@ What is still opaque or partial today:
   function inventory).
 - **GDB stub**: single client, no multi-thread awareness, no
   watchpoints beyond the implemented packet subset, no reverse
-  execution (use `--replay`/`--rewind` for RV32 traces).
+  execution (use `--replay`/`--rewind` for RV32 traces, or the
+  emu-session `emuRewind`/`emuRewindTo` RPC methods — all four
+  engines).
 - Output remains pseudocode — see §4 for the recompilation caveats.
 
 ---
@@ -496,13 +576,15 @@ input error.
 
 ## 11. Testing
 
-`ctest --test-dir build-msvc` runs 224 tests: unit tests (`dc_tests`),
+`ctest --test-dir build-msvc` runs 242 tests: unit tests (`dc_tests`),
 DWARF parser tests (`dc_dwarf_tests`), per-function end-to-end
 decompilation checks, switch/jump-table fixtures, stripped-binary
 discovery, call-graph queries, `--jobs` determinism, `--emulate`,
 `--raw`, `--image` loader/emulator coverage, GDB-stub and RPC-daemon
-checks, project save/load round-trips, the `mcp_server` session test,
-and per-architecture execution difftests (`rv32`/`rv64`/`arm64`/`x64`
+checks, project save/load round-trips, signature/unpack/entropy/SARIF
+CLI checks, SLEIGH spec/`.cspec`/p-code lift tests, plugin SDK
+load/mutate/backend tests, the `mcp_server` session test, and
+per-architecture execution difftests (`rv32`/`rv64`/`arm64`/`x64`
 `*_exec_difftest` — each engine checked against an independent
 Unicorn-oracle run where available).
 
