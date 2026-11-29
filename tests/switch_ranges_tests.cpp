@@ -335,6 +335,133 @@ void testOversizedProvenSetRejects() {
     CHECK(!fn.blocks[1].term.isSwitch);
 }
 
+// ---------------------------------------------------------------------------
+// Fixture 3: freshness-window precision on the guard chain (Attempt B).
+//
+// Two-guard chain proving [5,8] like makeChainFn, but the index def sits in
+// the DISPATCH block (`t1 = a0 - 5` right before the table load) and the
+// INNER guard carries a legitimate statement `a0 = a1` — a setup write the
+// index def then reads. Both the def-read and the terminator-read of a0
+// observe the post-guard value, so recovery is sound; the old window
+// (every guard + dispatch from stmt 0) falsely rejected it.
+// ---------------------------------------------------------------------------
+Function makeWideBodyFn() {
+    Function fn;
+    fn.name = "swwide";
+    fn.address = 0x1000;
+    fn.size = 0x70;
+    fn.hasIndirectJump = true;
+
+    constexpr uint32_t G0 = 0x1000, G1 = 0x1010, D = 0x1020, DEF = 0x1050;
+    constexpr uint32_t caseAddr[4] = {0x1030, 0x1038, 0x1040, 0x1048};
+
+    fn.blocks.push_back(condBlock(0, G0, cmp(BinOp::Lt, 5), DEF, G1, {7, 1}));
+
+    // Inner guard: sets a0 = a1 (a leaf write the dispatch index def
+    // legitimately reads AFTER), then proves a0 <s 9 on the continue edge.
+    BasicBlock g1;
+    g1.id = 1; g1.start = G1; g1.end = D;
+    g1.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeReg(rv::A1)));
+    g1.term.kind = TermKind::CondJump;
+    g1.term.cond = cmp(BinOp::Ge, 9);
+    g1.term.target = DEF;
+    g1.term.fallthrough = D;
+    g1.succ = {7, 2};
+    fn.blocks.push_back(g1);
+
+    BasicBlock d;
+    d.id = 2; d.start = D; d.end = 0x1030;
+    // Index computed HERE, after both guards ran: t1 = a0 - 5.
+    d.stmts.push_back(Stmt::makeAssign(
+        rv::T1, Expr::makeBin(BinOp::Sub, Expr::makeReg(rv::A0),
+                              Expr::makeImm(5))));
+    ExprPtr addr = Expr::makeBin(
+        BinOp::Add, Expr::makeImm(0x2000),
+        Expr::makeBin(BinOp::Shl, Expr::makeReg(rv::T1), Expr::makeImm(2)));
+    d.stmts.push_back(Stmt::makeAssign(rv::T3, Expr::makeLoad(addr, 4, true)));
+    d.term.kind = TermKind::IndirectJump;
+    d.term.targetExpr = Expr::makeReg(rv::T3);
+    fn.blocks.push_back(d);
+
+    for (int i = 0; i < 4; ++i)
+        fn.blocks.push_back(retBlock(3 + i, caseAddr[i]));
+    fn.blocks.push_back(retBlock(7, DEF));
+    fn.entry = 0;
+    return fn;
+}
+
+void testGuardStmtBeforeIndexDefRecovers() {
+    const std::vector<uint32_t> words = {0x1030, 0x1038, 0x1040, 0x1048};
+    auto elf = makeTableElf(0x2000, words);
+    auto fn = makeWideBodyFn();
+    recoverSwitches(fn, elf);
+    const Terminator& t = fn.blocks[2].term;
+    CHECK(t.isSwitch);
+    CHECK(t.switchCases.size() == 4);
+    CHECK(caseValues(t) == (std::set<int64_t>{5, 6, 7, 8}));
+    CHECK(t.switchDefault == 0x1050);
+}
+
+// ---------------------------------------------------------------------------
+// Fixture 4: stale-index reject — the mirror-image hole the precise window
+// closes. The index def `t1 = a0 - 5` sits in the OUTERMOST guard, and a
+// LATER statement in that same guard rewrites a0 (`a0 = a1`). The guard
+// condition then proves bounds on the NEW a0 while the table index still
+// uses the OLD a0: printing `switch (a0)` at the dispatch would dispatch on
+// the wrong value, so recovery must refuse.
+// ---------------------------------------------------------------------------
+Function makeStaleIdxFn() {
+    Function fn;
+    fn.name = "swstale";
+    fn.address = 0x1000;
+    fn.size = 0x70;
+    fn.hasIndirectJump = true;
+
+    constexpr uint32_t G0 = 0x1000, G1 = 0x1010, D = 0x1020, DEF = 0x1050;
+    constexpr uint32_t caseAddr[4] = {0x1030, 0x1038, 0x1040, 0x1048};
+
+    // Outermost guard: index def FIRST, leaf clobber SECOND, then the
+    // bounds condition reads the clobbered a0.
+    BasicBlock g0;
+    g0.id = 0; g0.start = G0; g0.end = G1;
+    g0.stmts.push_back(Stmt::makeAssign(
+        rv::T1, Expr::makeBin(BinOp::Sub, Expr::makeReg(rv::A0),
+                              Expr::makeImm(5))));
+    g0.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeReg(rv::A1)));
+    g0.term.kind = TermKind::CondJump;
+    g0.term.cond = cmp(BinOp::Lt, 5);
+    g0.term.target = DEF;
+    g0.term.fallthrough = G1;
+    g0.succ = {7, 1};
+    fn.blocks.push_back(g0);
+
+    fn.blocks.push_back(condBlock(1, G1, cmp(BinOp::Ge, 9), DEF, D, {7, 2}));
+
+    BasicBlock d;
+    d.id = 2; d.start = D; d.end = 0x1030;
+    ExprPtr addr = Expr::makeBin(
+        BinOp::Add, Expr::makeImm(0x2000),
+        Expr::makeBin(BinOp::Shl, Expr::makeReg(rv::T1), Expr::makeImm(2)));
+    d.stmts.push_back(Stmt::makeAssign(rv::T3, Expr::makeLoad(addr, 4, true)));
+    d.term.kind = TermKind::IndirectJump;
+    d.term.targetExpr = Expr::makeReg(rv::T3);
+    fn.blocks.push_back(d);
+
+    for (int i = 0; i < 4; ++i)
+        fn.blocks.push_back(retBlock(3 + i, caseAddr[i]));
+    fn.blocks.push_back(retBlock(7, DEF));
+    fn.entry = 0;
+    return fn;
+}
+
+void testStaleIndexInOuterGuardRejects() {
+    const std::vector<uint32_t> words = {0x1030, 0x1038, 0x1040, 0x1048};
+    auto elf = makeTableElf(0x2000, words);
+    auto fn = makeStaleIdxFn();
+    recoverSwitches(fn, elf);
+    CHECK(!fn.blocks[2].term.isSwitch);
+}
+
 }  // namespace
 
 int main() {
@@ -343,6 +470,8 @@ int main() {
     testContiguousChainBaseline();
     testUnprovenRejects();
     testOversizedProvenSetRejects();
+    testGuardStmtBeforeIndexDefRecovers();
+    testStaleIndexInOuterGuardRejects();
     if (failures != 0) {
         std::fprintf(stderr, "%d switch-ranges test(s) failed\n", failures);
         return 1;

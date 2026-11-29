@@ -283,7 +283,20 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
         {
             int si = 0;
             for (const auto& s : block.stmts) {
-                if (s.kind == StmtKind::Assign) defs[s.dst] = {si, s.value};
+                if (s.kind == StmtKind::Assign) {
+                    if (s.dst != arch.conv.zeroReg) defs[s.dst] = {si, s.value};
+                } else if (s.kind == StmtKind::Call) {
+                    // A call clobbers every caller-saved register: a def
+                    // recorded before it can no longer be the value the
+                    // terminator reads, so resolving through it would
+                    // misclassify the dispatch. Mirrors the reaching-defs
+                    // map recoverIrPathSwitches builds (emit.cpp).
+                    for (uint32_t r : arch.regs.intIds())
+                        if (isCallerSaved(r, arch)) defs.erase(r);
+                } else if (s.kind == StmtKind::Syscall) {
+                    for (uint32_t r : arch.conv.intArgRegs) defs.erase(r);
+                    for (uint32_t r : arch.conv.scratchRegs) defs.erase(r);
+                }
                 ++si;
             }
         }
@@ -544,13 +557,27 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                 }
                 if (ok) {
                     // Leaf stability is needed from each guard's condition to
-                    // the terminator: all guard bodies except the outermost
-                    // (whose stmts precede its own condition) plus the
-                    // dispatch block.
+                    // the terminator — but only from the index DEF onward.
+                    // `order` is reverse execution order (dispatch first,
+                    // outermost guard last), so positions before ri.seg run
+                    // after the def, ri.seg contributes [ri.stmt, end), and
+                    // later positions ran before the def and cannot stale
+                    // the printed expr. The previous guards[1..]+dispatch
+                    // window had two defects: it never covered the
+                    // outermost guard's post-def tail (a leaf rewritten
+                    // there left a stale index expr — a miscompile), and it
+                    // checked earlier-running guards whose writes the index
+                    // def legitimately observes (a false reject).
                     std::vector<std::pair<const std::vector<Stmt>*, size_t>> fw;
-                    for (size_t i = 1; i < guards.size(); ++i)
-                        fw.push_back({&guards[i].block->stmts, 0});
-                    fw.push_back({&block.stmts, 0});
+                    if (ri.seg >= 0) {
+                        for (int p = 0; p < ri.seg; ++p)
+                            fw.push_back({order[static_cast<size_t>(p)], 0});
+                        fw.push_back({order[static_cast<size_t>(ri.seg)], ri.stmt});
+                    } else {
+                        for (size_t i = 1; i < guards.size(); ++i)
+                            fw.push_back({&guards[i].block->stmts, 0});
+                        fw.push_back({&block.stmts, 0});
+                    }
                     std::vector<std::pair<BasicBlock*, Addr>> collapse;
                     for (size_t i = 0; i < guards.size(); ++i)
                         collapse.push_back({guards[i].block,
