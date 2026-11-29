@@ -76,6 +76,22 @@ only — it is sent exclusively as the provider auth header
 (`Authorization: Bearer` / `x-api-key`) and never appears in request
 bodies, the transcript, or logs.
 
+## GUI bridge (`--gui-bridge PORT`)
+
+`re-gui.exe --gui-bridge PORT [image]` opens a localhost-only
+(127.0.0.1) newline-JSON TCP server (`GuiBridge`, dedicated worker
+thread) exposing live `WorkspaceController` ops to external tools —
+`status`, `functions`, `strings`, `objects`, `entropy`, `decompile`,
+`disasm`, `cfg`, `xrefs`, `read_bytes`, `rename`, `type_override`,
+`signature`, `add_comment`, `comments`, `findings`, `search`. Max line
+1 MiB, 8 clients; every frame gets `{id, ok, result|error}`.
+
+The companion consumer is `riscv-decomp --mcp`: its `gui_connect` /
+`gui_*` tools (18 of them) drive a running GUI session — analyses and
+mutations hit the live controller, so dock state, rename overrides, and
+comments stay in sync with what the analyst sees. Without a bridge the
+`gui_*` tools fail cleanly. Aliases: `--mcp-bridge`, `--gui-bridge=PORT`.
+
 ## Architecture notes for follow-up agents
 
 - `WorkspaceController` is the pub/sub seam: views query it and

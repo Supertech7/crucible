@@ -24,7 +24,7 @@ log see `Features/README.md` (architecture deep-dive) and `BUG_FIXES.md`
 ```powershell
 cmake -S . -B build-msvc -G Ninja
 cmake --build build-msvc
-ctest --test-dir build-msvc          # 242 tests
+ctest --test-dir build-msvc          # 244 tests
 ```
 
 The binary is `build-msvc/riscv-decomp.exe`. Test fixture:
@@ -210,6 +210,7 @@ query surface `search`, `objects`, `strings`, `fid`, `refs`, `path`,
 |---|---|
 | `emuOpen` | `{elf, func?\|addr?\|entry?, args?, rawBase?, arch?}` → `{ok, arch, entry, pc, halted, regions[]}`; primes a live session (RV32 ELF/raw, AArch64, x86-64) |
 | `emuStep` | `{elf, n?}` → step up to `n` instructions (default 1) |
+| `emuStepOver` / `emuStepOut` | `{elf}` → step over a call / run until the link-register return address (rv32/rv64/aarch64; x86-64 returns `rc -4` unsupported — `ret` pops the stack). `stepOut` is a link-register heuristic: non-ABI callees may run to the step budget |
 | `emuRun` | `{elf, maxSteps?}` → run to halt/fault/syscall/unsupported |
 | `emuRegs` | `{elf}` → architectural register dump |
 | `emuMemRead` | `{elf, addr, len?}` → `{addr, len, data}` (hex bytes) |
@@ -289,7 +290,7 @@ pipeline, but the lifter still needs the ELF/`--raw` input (db
 |---|---|
 | `--mcp` | Run as an MCP (Model Context Protocol) server: newline-delimited JSON-RPC 2.0 on stdin/stdout. |
 
-Exposed tools (52), grouped:
+Exposed tools (70), grouped:
 
 - **Analysis**: `decompile`, `list_functions`, `list_objects`,
   `list_strings`, `fid`, `xrefs`, `refs`, `callees`, `callers`,
@@ -306,6 +307,14 @@ Exposed tools (52), grouped:
   `debug_set_pc`, `debug_break`, `debug_unbreak`, `debug_breaks`,
   `debug_watch`, `debug_unwatch`, `debug_rewind`, `debug_rewind_to`,
   `debug_reset`, `debug_list`, `debug_stop`.
+- **Live GUI bridge** (`gui_*` — require a running `re-gui --gui-bridge
+  PORT`; each `gui_connect` opens a Winsock session to the GUI's
+  localhost `WorkspaceController` socket): `gui_connect`,
+  `gui_disconnect`, `gui_status`, `gui_functions`, `gui_strings`,
+  `gui_objects`, `gui_entropy`, `gui_decompile`, `gui_disasm`,
+  `gui_cfg`, `gui_xrefs`, `gui_read_bytes`, `gui_rename`,
+  `gui_type_override`, `gui_signature`, `gui_add_comment`,
+  `gui_comments`, `gui_findings`, `gui_search`.
 
 Session tools accumulate overrides applied to later calls. Each
 `tools/call` re-invokes the CLI, so the full pipeline is reused (the
@@ -576,14 +585,16 @@ input error.
 
 ## 11. Testing
 
-`ctest --test-dir build-msvc` runs 242 tests: unit tests (`dc_tests`),
+`ctest --test-dir build-msvc` runs 244 tests: unit tests (`dc_tests`),
 DWARF parser tests (`dc_dwarf_tests`), per-function end-to-end
 decompilation checks, switch/jump-table fixtures, stripped-binary
 discovery, call-graph queries, `--jobs` determinism, `--emulate`,
 `--raw`, `--image` loader/emulator coverage, GDB-stub and RPC-daemon
 checks, project save/load round-trips, signature/unpack/entropy/SARIF
 CLI checks, SLEIGH spec/`.cspec`/p-code lift tests, plugin SDK
-load/mutate/backend tests, the `mcp_server` session test, and
+load/mutate/backend tests, debugger-backend and `--rpc` emu-session
+checks, collab/`re-server` sync tests, the `mcp_server` session test
+(incl. `gui_*` FakeGuiBridge coverage), and
 per-architecture execution difftests (`rv32`/`rv64`/`arm64`/`x64`
 `*_exec_difftest` — each engine checked against an independent
 Unicorn-oracle run where available).
