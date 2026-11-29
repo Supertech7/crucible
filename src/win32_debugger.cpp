@@ -6,9 +6,13 @@
 //     CreateProcess(DEBUG_ONLY_THIS_PROCESS); the debuggee is always
 //     left stopped at a pending debug event when a public method
 //     returns (invariant: methods never run while threads are live).
-//   * x86-64 only: CONTEXT_AMD64 register file exposed through the same
-//     56-entry GdbRegDesc table the X64GdbEmu emulation adapter uses,
-//     so emuRegWrite/emuRegs callers see identical register names.
+//   * guests: x86-64 native (CONTEXT_AMD64), WOW64 32-bit x86
+//     (WOW64_CONTEXT via Wow64Get/SetThreadContext, i386 GDB register
+//     table), and ARM64 on ARM64 hosts (ARM64_NT_CONTEXT; brk #0
+//     breakpoints, PSTATE.SS single-step, BL/BLR step-over decode,
+//     LR step-out). ARM64 code is _ARM64_-guarded: it only compiles
+//     into an ARM64 build of the tool (untested on hardware — see
+//     debugger.hpp notes).
 //   * breakpoints are real int3 (0xCC) patches with restore-on-hit and
 //     re-arm after the restored instruction single-steps.
 //   * single-step = EFlags.TF; stepOut = [rsp] return-address
@@ -28,6 +32,7 @@
 #include "dc/debugger.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -56,15 +61,46 @@ namespace {
 
 #ifdef _WIN32
 
+#if defined(_AMD64_)
 // CONTEXT flags for x86-64: control + integer + segments + the XMM
 // register file (CONTEXT_FLOATING_POINT) so xmm0..15/mxcsr are real.
 constexpr DWORD kCtxFlags = CONTEXT_AMD64 | CONTEXT_CONTROL |
                             CONTEXT_INTEGER | CONTEXT_SEGMENTS |
                             CONTEXT_FLOATING_POINT |
                             CONTEXT_DEBUG_REGISTERS;
+#endif
 
-// EFlags.TF — the per-instruction single-step trap.
-constexpr DWORD64 kTrapFlag = 0x100;
+// EFlags.TF — the x86 per-instruction single-step trap (both the
+// amd64 CONTEXT and the WOW64_CONTEXT carry it in EFlags).
+constexpr DWORD kTrapFlag = 0x100;
+
+// WOW64_CONTEXT ContextFlags: the WOW64_* values are numerically the
+// CONTEXT_i386 set (0x00010000 base). CONTROL+INTEGER+SEGMENTS+
+// FLOATING_POINT+DEBUG_REGISTERS for the cached state, plus
+// EXTENDED_REGISTERS so the FXSAVE image (xmm0-7/mxcsr) is real.
+constexpr DWORD kWow64CtxFlags =
+    WOW64_CONTEXT_CONTROL | WOW64_CONTEXT_INTEGER |
+    WOW64_CONTEXT_SEGMENTS | WOW64_CONTEXT_FLOATING_POINT |
+    WOW64_CONTEXT_DEBUG_REGISTERS | WOW64_CONTEXT_EXTENDED_REGISTERS;
+
+// ARM64 context flags. winnt.h only defines CONTEXT_ARM64_* under
+// _ARM64_, but the values are stable ABI (CONTEXT_ARM64 base
+// 0x00400000; CONTROL=base|1, INTEGER=base|2). Numeric literals keep
+// this file compilable on every host.
+constexpr DWORD kArm64CtxFlags = 0x00400003;  // CONTROL | INTEGER
+// PSTATE.SS (software-step) is bit 21 of the CPSR/PSTATE field.
+constexpr DWORD kArm64StepBit = 0x00200000;
+
+// Software-breakpoint encodings: x86 int3 (1 byte) vs AArch64
+// `brk #0` (4 bytes, little-endian 0xD4200000).
+const uint8_t kInt3Patch[1] = {0xCC};
+const uint8_t kBrkPatch[4] = {0x00, 0x00, 0x20, 0xD4};
+
+// Guest architecture of the debuggee, decided at open(): the host's
+// native arch plus WOW64 detection. ARM64 guests are only reachable
+// from an ARM64 build of this tool (Windows cannot run ARM64 code on
+// x64 hosts, and ARM64EC is refused).
+enum class GuestArch : uint8_t { X64, X86_32, ARM64 };
 
 // Stop classification returned by the internal event pump.
 enum class StopKind {
@@ -410,9 +446,54 @@ struct Win32DebuggerBackend::Impl {
     std::unordered_map<DWORD, HANDLE> threads;
     DWORD curTid = 0;             // thread that produced the pending stop
 
-    // Cached architectural state of curTid (refreshed at every stop).
+    // Guest architecture (decided at open). The cached context below
+    // is per-arch: `ctx` is the host-native CONTEXT — amd64 on x64
+    // hosts, ARM64_NT_CONTEXT on ARM64 hosts — used iff tarch matches
+    // the host native arch; `ctx32` is the WOW64_CONTEXT used iff
+    // tarch == X86_32 (32-bit x86 guest on any host).
+    GuestArch tarch = GuestArch::X64;
     CONTEXT ctx{};
+    WOW64_CONTEXT ctx32{};
     bool ctxValid = false;
+
+    // Dynamically-resolved WOW64/IsWow64Process2 entry points (kernel32
+    // on Win10 1709+; WOW64 APIs absent on pure 32-bit Windows). Null
+    // until resolveWow64Apis() runs; X86_32 guests fail honestly
+    // without them.
+    using Wow64GetCtxFn = BOOL(WINAPI*)(HANDLE, PWOW64_CONTEXT);
+    using Wow64SetCtxFn = BOOL(WINAPI*)(HANDLE, const WOW64_CONTEXT*);
+    using IsWow64Process2Fn =
+        BOOL(WINAPI*)(HANDLE, USHORT*, USHORT*);
+    Wow64GetCtxFn wow64GetCtx = nullptr;
+    Wow64SetCtxFn wow64SetCtx = nullptr;
+    IsWow64Process2Fn isWow64Process2 = nullptr;
+    bool wow64ApisResolved = false;
+    void resolveWow64Apis();
+
+    // Per-arch context plumbing: getCtx/setCtx fetch+write the cached
+    // context for the CURRENT tarch; curPc/curSp/curTrap*/curDr6 read
+    // or modify the cached copy (no OS traffic).
+    bool getCtx(HANDLE h);
+    bool setCtx(HANDLE h);
+    Addr curPc() const;
+    void curSetPc(Addr pc);
+    Addr curSp() const;
+    bool curTrapSet() const;   // single-step flag armed in cached ctx
+    void curSetTrap();         // arm it
+    void curClearTrap();       // clear it
+    uint32_t curDr6() const;   // x86 debug-status (0 on ARM64)
+    void curClearDr6();        // clear sticky DR hit bits (x86 only)
+    bool isX86Guest() const { return tarch != GuestArch::ARM64; }
+    // Software-breakpoint encoding for the guest: 1-byte int3 on x86,
+    // 4-byte `brk #0` on ARM64.
+    size_t bpInsnLen() const { return tarch == GuestArch::ARM64 ? 4 : 1; }
+    const uint8_t* bpInsnPatch() const {
+        return tarch == GuestArch::ARM64 ? kBrkPatch : kInt3Patch;
+    }
+    // Guest detection: attach (IsWow64Process2) and launch (PE
+    // machine). Both set tarch or fail with lastError.
+    bool detectArchAttach();
+    bool detectArchLaunch(uint16_t machine);
 
     // The pending debug event: while `pending` is true the debuggee is
     // frozen and this event still owes a ContinueDebugEvent.
@@ -420,11 +501,12 @@ struct Win32DebuggerBackend::Impl {
     DWORD pendingTid = 0;
     DWORD pendingStatus = DBG_CONTINUE;
 
-    // int3 breakpoint state. bpOrig holds every known breakpoint's
-    // original byte; bpArmed = currently patched with 0xCC;
-    // bpPendingRearm = hit, byte restored, rip rewound — the next
-    // resume must single-step the restored insn before re-arming.
-    std::unordered_map<Addr, uint8_t> bpOrig;
+    // int3/brk breakpoint state. bpOrig holds every known breakpoint's
+    // original bytes (1 used on x86, up to 4 on ARM64); bpArmed =
+    // currently patched; bpPendingRearm = hit, bytes restored, pc
+    // rewound — the next resume must single-step the restored insn
+    // before re-arming.
+    std::unordered_map<Addr, std::array<uint8_t, 4>> bpOrig;
     std::unordered_map<Addr, DWORD> bpProtect;  // protect to restore
     std::vector<Addr> bpArmed;
     std::vector<Addr> bpPendingRearm;
@@ -545,63 +627,68 @@ bool writeBytes(HANDLE hProcess, Addr addr, const void* data, size_t len) {
            n == len;
 }
 
-// Patches `addr` with 0xCC. On success stores the original byte in
-// `origOut` and the page's previous protection in `protOut`.
-bool armBp(HANDLE hProcess, Addr addr, uint8_t& origOut, DWORD& protOut) {
+// Patches `len` bytes at `addr` with `patch` (0xCC int3 on x86, brk #0
+// on ARM64). On success stores the original bytes in `origOut` and
+// the page's previous protection in `protOut`.
+bool armBp(HANDLE hProcess, Addr addr, const uint8_t* patch, size_t len,
+           std::array<uint8_t, 4>& origOut, DWORD& protOut) {
     DWORD old = 0;
     if (!VirtualProtectEx(hProcess,
                           reinterpret_cast<LPVOID>(
                               static_cast<uintptr_t>(addr)),
-                          1, PAGE_EXECUTE_READWRITE, &old))
+                          static_cast<SIZE_T>(len),
+                          PAGE_EXECUTE_READWRITE, &old))
         return false;
-    uint8_t orig = 0;
+    std::array<uint8_t, 4> orig{};
     SIZE_T n = 0;
     if (!ReadProcessMemory(hProcess,
                            reinterpret_cast<LPCVOID>(
                                static_cast<uintptr_t>(addr)),
-                           &orig, 1, &n) ||
-        n != 1) {
+                           orig.data(), len, &n) ||
+        n != len) {
         DWORD tmp;
         VirtualProtectEx(hProcess,
                          reinterpret_cast<LPVOID>(
                              static_cast<uintptr_t>(addr)),
-                         1, old, &tmp);
+                         static_cast<SIZE_T>(len), old, &tmp);
         return false;
     }
-    const uint8_t cc = 0xCC;
     SIZE_T wn = 0;
     const bool ok =
         WriteProcessMemory(hProcess,
                            reinterpret_cast<LPVOID>(
                                static_cast<uintptr_t>(addr)),
-                           &cc, 1, &wn) &&
-        wn == 1;
-    // Restore the page's original protection immediately — the byte
-    // stays patched but the page goes back to its prior ACL.
+                           patch, len, &wn) &&
+        wn == len;
+    // Restore the page's original protection immediately — the bytes
+    // stay patched but the page goes back to its prior ACL.
     DWORD tmp;
     VirtualProtectEx(hProcess,
                      reinterpret_cast<LPVOID>(
                          static_cast<uintptr_t>(addr)),
-                     1, old, &tmp);
+                     static_cast<SIZE_T>(len), old, &tmp);
     if (!ok) return false;
     origOut = orig;
     protOut = old;
     return true;
 }
 
-// Restores the original byte at `addr` and its recorded protection.
-bool disarmBp(HANDLE hProcess, Addr addr, uint8_t orig, DWORD prot) {
+// Restores the original `len` bytes at `addr` and its recorded
+// protection.
+bool disarmBp(HANDLE hProcess, Addr addr, const std::array<uint8_t, 4>& orig,
+              size_t len, DWORD prot) {
     DWORD old = 0;
     VirtualProtectEx(hProcess,
                      reinterpret_cast<LPVOID>(
                          static_cast<uintptr_t>(addr)),
-                     1, PAGE_EXECUTE_READWRITE, &old);
-    const bool ok = writeBytes(hProcess, addr, &orig, 1);
+                     static_cast<SIZE_T>(len), PAGE_EXECUTE_READWRITE,
+                     &old);
+    const bool ok = writeBytes(hProcess, addr, orig.data(), len);
     DWORD tmp;
     VirtualProtectEx(hProcess,
                      reinterpret_cast<LPVOID>(
                          static_cast<uintptr_t>(addr)),
-                     1, prot, &tmp);
+                     static_cast<SIZE_T>(len), prot, &tmp);
     return ok;
 }
 
@@ -635,6 +722,21 @@ bool isX86PrefixByte(uint8_t b) {
     }
 }
 
+// 32-bit-mode variant: 0x40-0x4F are INC/DEC r32 opcodes in i386 code,
+// NOT REX prefixes — the REX range must be excluded or the scan would
+// skip past the real opcode.
+bool isX86PrefixByte32(uint8_t b) {
+    switch (b) {
+        case 0xF0: case 0xF2: case 0xF3:
+        case 0x66: case 0x67:
+        case 0x2E: case 0x36: case 0x3E:
+        case 0x26: case 0x64: case 0x65:
+            return true;
+        default:
+            return false;
+    }
+}
+
 }  // namespace
 
 // ---- Impl event pump ------------------------------------------------------
@@ -660,6 +762,19 @@ StopKind Win32DebuggerBackend::Impl::waitForStop(bool stepping,
             lastError = win32Err("WaitForDebugEvent", GetLastError());
             alive = false;
             return StopKind::ProcessExit;
+        }
+        if (ev.dwProcessId != pid) {
+            // Event for ANOTHER process still attached to this
+            // debugging thread (e.g. an earlier session whose
+            // debuggee has not been detached yet). Answer it inline
+            // — passing exceptions through to that debuggee — and
+            // keep waiting for our own process.
+            ContinueDebugEvent(
+                ev.dwProcessId, ev.dwThreadId,
+                ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT
+                    ? DBG_EXCEPTION_NOT_HANDLED
+                    : DBG_CONTINUE);
+            continue;
         }
         const DWORD tid = ev.dwThreadId;
         curTid = tid;
@@ -719,16 +834,45 @@ StopKind Win32DebuggerBackend::Impl::waitForStop(bool stepping,
             case EXCEPTION_DEBUG_EVENT: {
                 const DWORD code = ev.u.Exception.ExceptionRecord.ExceptionCode;
                 if (excOut) *excOut = ev.u.Exception;
-                if (code == EXCEPTION_BREAKPOINT) {  // 0x80000003
-                    // Ours? rip sits one past the int3; ExceptionAddress
-                    // is the trap byte itself.
+                // WOW64 guests: 32-bit int3 / TF traps reach this 64-bit
+                // debugger as STATUS_WX86_BREAKPOINT (0x4000001F) /
+                // STATUS_WX86_SINGLE_STEP (0x4000001E) instead of the
+                // native codes — normalize them onto the same paths.
+                const bool isBpExc =
+                    code == EXCEPTION_BREAKPOINT ||
+                    (tarch == GuestArch::X86_32 &&
+                     code == 0x4000001Ful);  // STATUS_WX86_BREAKPOINT
+                const bool isStepExc =
+                    code == EXCEPTION_SINGLE_STEP ||
+                    (tarch == GuestArch::X86_32 &&
+                     code == 0x4000001Eu);  // STATUS_WX86_SINGLE_STEP
+                if (getenv("DC_WDBG_TRACE"))
+                    std::fprintf(stderr,
+                                 "[wdbg] exc code=0x%08lx addr=%p "
+                                 "first=%lu stepping=%d tarch=%d\n",
+                                 static_cast<unsigned long>(code),
+                                 ev.u.Exception.ExceptionRecord
+                                     .ExceptionAddress,
+                                 static_cast<unsigned long>(
+                                     ev.u.Exception.dwFirstChance),
+                                 stepping ? 1 : 0,
+                                 static_cast<int>(tarch));
+                if (isBpExc) {  // int3 / wx86 breakpoint
+                    // Ours? On x86 the trap insn is 1 byte (int3) and pc
+                    // sits one past it; on ARM64 `brk #0` is 4 bytes and
+                    // pc sits 4 past it. ExceptionAddress is the trap
+                    // instruction itself on both — prefer it, fall back
+                    // to pc - insnLen.
                     refreshCtx();
-                    const Addr rip = ctx.Rip;
-                    Addr bpAddr = rip ? rip - 1 : 0;
+                    const Addr pcv = curPc();
+                    const size_t blen = bpInsnLen();
+                    Addr bpAddr =
+                        pcv >= blen ? pcv - blen : 0;
                     const Addr excAddr =
                         reinterpret_cast<Addr>(
                             ev.u.Exception.ExceptionRecord
                                 .ExceptionAddress);
+                    if (excAddr != 0) bpAddr = excAddr;
                     if (excAddr != 0 && excAddr == consumedForeignBp) {
                         // Phantom breakin int3 left by the attach-time
                         // DebugBreakProcess — swallow it once and keep
@@ -750,43 +894,47 @@ StopKind Win32DebuggerBackend::Impl::waitForStop(bool stepping,
                             contStatus = DBG_EXCEPTION_NOT_HANDLED;
                         }
                     } else {
-                        // int3 hit: restore the original byte, rewind
-                        // rip, park the bp in pendingRearm.
+                        // trap hit: restore the original bytes, rewind
+                        // pc, park the bp in pendingRearm.
                         auto it = bpOrig.find(bpAddr);
-                        const uint8_t orig = it != bpOrig.end() ? it->second : 0;
+                        const std::array<uint8_t, 4> orig =
+                            it != bpOrig.end() ? it->second
+                                               : std::array<uint8_t, 4>{};
                         auto pt = bpProtect.find(bpAddr);
                         const DWORD prot =
                             pt != bpProtect.end() ? pt->second : PAGE_EXECUTE_READ;
-                        disarmBp(hProcess, bpAddr, orig, prot);
+                        disarmBp(hProcess, bpAddr, orig, bpInsnLen(), prot);
                         vecErase(bpArmed, bpAddr);
                         if (!addrIn(bpPendingRearm, bpAddr))
                             bpPendingRearm.push_back(bpAddr);
-                        ctx.Rip = bpAddr;
+                        curSetPc(bpAddr);
                         ctxValid = true;
                         applyCtx();
                         lastBpHit = bpAddr;
                         kind = StopKind::BpHit;
                         report = true;
                     }
-                } else if (code == EXCEPTION_SINGLE_STEP) {  // 0x80000004
+                } else if (isStepExc) {  // single-step / wx86 step
                     refreshCtx();
                     // Dr6.B0-B3 record which DR watchpoint slots
-                    // fired; BS (bit 14) is the TF step flag. A data
+                    // fired; BS (bit 14) is the TF step flag (x86).
+                    // ARM64 has no Dr6 — watchpoints are unsupported
+                    // there, so drHit is always false. A data
                     // watchpoint is a TRAP: the accessing instruction
                     // already completed.
-                    const bool drHit = ctxValid && !watchpoints.empty() &&
-                                       (ctx.Dr6 & 0xFULL) != 0;
+                    const bool drHit = isX86Guest() && ctxValid &&
+                                       !watchpoints.empty() &&
+                                       (curDr6() & 0xFULL) != 0;
                     // The in-flight step only completes when the trap
-                    // comes from the thread stepN() put TF on; a
-                    // SINGLE_STEP from any other thread is that
-                    // thread's own DR/TF trap, not our step.
+                    // comes from the thread stepN() put the step flag
+                    // on; a SINGLE_STEP from any other thread is that
+                    // thread's own DR/SS/TF trap, not our step.
                     const bool ourStep = stepping && tid == stepTid;
                     if (ourStep) {
-                        // Completed instruction: clear TF so a stray
-                        // user-set trap flag cannot turn run() into an
-                        // accidental single-step storm.
-                        if (ctx.EFlags & kTrapFlag)
-                            ctx.EFlags &= ~kTrapFlag;
+                        // Completed instruction: clear the step flag so
+                        // a stray user-set trap cannot turn run() into
+                        // an accidental single-step storm.
+                        if (curTrapSet()) curClearTrap();
                         if (drHit) {
                             // The stepped insn ALSO hit a watchpoint:
                             // step completed AND watch fired.
@@ -797,7 +945,7 @@ StopKind Win32DebuggerBackend::Impl::waitForStop(bool stepping,
                             report = true;
                         } else {
                             // StepDone: write back the (possibly
-                            // TF-cleared) context.
+                            // flag-cleared) context.
                             applyCtx();
                             kind = StopKind::StepDone;
                             report = true;
@@ -809,15 +957,22 @@ StopKind Win32DebuggerBackend::Impl::waitForStop(bool stepping,
                         kind = StopKind::WatchHit;
                         contStatus = DBG_CONTINUE;
                         report = true;
-                    } else if (ctxValid && (ctx.EFlags & kTrapFlag)) {
-                        // Stray TF / foreign single-step: clear the
+                    } else if (ctxValid && curTrapSet()) {
+                        // Stray TF/SS / foreign single-step: clear the
                         // trap flag on THIS thread and keep waiting —
                         // never our step, never a watch hit.
-                        ctx.EFlags &= ~kTrapFlag;
+                        curClearTrap();
                         applyCtx();
                     }
                     // else: SINGLE_STEP with no DR hit and no TF —
                     // absorb with DBG_CONTINUE and keep waiting.
+                } else if (tarch == GuestArch::X86_32 &&
+                           (code == 0x4000001CUL ||  // WX86_UNSIMULATE
+                            code == 0x4000001DUL)) {// WX86_CONTINUE
+                    // WOW64-subsystem internal statuses: traps raised
+                    // by the wx86 translation layer, never app
+                    // exceptions — continue inline and keep waiting.
+                    contStatus = DBG_CONTINUE;
                 } else {
                     // Any other exception. Second-chance (or any
                     // exception while stepping) surfaces to the caller;
@@ -857,7 +1012,107 @@ StopKind Win32DebuggerBackend::Impl::waitForStop(bool stepping,
     }
 }
 
-// Fetches (or refetches) the CONTEXT of curTid.
+
+// ---- per-arch context plumbing ---------------------------------------------
+//
+// The cached context (`ctx` / `ctx32`) always mirrors curTid's state in
+// the guest's own register file:
+//   X64     -> CONTEXT (CONTEXT_AMD64) via Get/SetThreadContext
+//   X86_32  -> WOW64_CONTEXT via Wow64Get/SetThreadContext (kernel32,
+//              resolved lazily — absent on pure 32-bit Windows and on
+//              ARM64 hosts where WOW64 does not exist)
+//   ARM64   -> ARM64_NT_CONTEXT (== CONTEXT on _ARM64_ builds) via
+//              Get/SetThreadContext; compile-guarded, untested on hw.
+
+void Win32DebuggerBackend::Impl::resolveWow64Apis() {
+    if (wow64ApisResolved) return;
+    wow64ApisResolved = true;
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (!k32) return;
+    wow64GetCtx = reinterpret_cast<Wow64GetCtxFn>(
+        GetProcAddress(k32, "Wow64GetThreadContext"));
+    wow64SetCtx = reinterpret_cast<Wow64SetCtxFn>(
+        GetProcAddress(k32, "Wow64SetThreadContext"));
+    isWow64Process2 = reinterpret_cast<IsWow64Process2Fn>(
+        GetProcAddress(k32, "IsWow64Process2"));
+}
+
+bool Win32DebuggerBackend::Impl::getCtx(HANDLE h) {
+#if defined(_WIN64)
+    if (tarch == GuestArch::X86_32) {
+        if (!wow64GetCtx) {
+            lastError =
+                "WOW64 context APIs unavailable "
+                "(Wow64GetThreadContext not found)";
+            return false;
+        }
+        ctx32.ContextFlags = kWow64CtxFlags;
+        if (!wow64GetCtx(h, &ctx32)) {
+            lastError = win32Err("Wow64GetThreadContext", GetLastError());
+            return false;
+        }
+        return true;
+    }
+#endif
+#if defined(_ARM64_)
+    if (tarch == GuestArch::ARM64) {
+        ctx.ContextFlags = kArm64CtxFlags;
+        if (!GetThreadContext(h, &ctx)) {
+            lastError = win32Err("GetThreadContext(ARM64)", GetLastError());
+            return false;
+        }
+        return true;
+    }
+#endif
+#if defined(_AMD64_)
+    ctx.ContextFlags = kCtxFlags;
+    if (!GetThreadContext(h, &ctx)) {
+        lastError = win32Err("GetThreadContext", GetLastError());
+        return false;
+    }
+    return true;
+#else
+    (void)h;
+    return false;
+#endif
+}
+
+bool Win32DebuggerBackend::Impl::setCtx(HANDLE h) {
+#if defined(_WIN64)
+    if (tarch == GuestArch::X86_32) {
+        if (!wow64SetCtx) {
+            lastError =
+                "WOW64 context APIs unavailable "
+                "(Wow64SetThreadContext not found)";
+            return false;
+        }
+        ctx32.ContextFlags = kWow64CtxFlags;
+        if (!wow64SetCtx(h, &ctx32)) {
+            lastError = win32Err("Wow64SetThreadContext", GetLastError());
+            return false;
+        }
+        return true;
+    }
+#endif
+#if defined(_ARM64_)
+    if (tarch == GuestArch::ARM64) {
+        ctx.ContextFlags = kArm64CtxFlags;
+        if (!SetThreadContext(h, &ctx)) {
+            lastError = win32Err("SetThreadContext(ARM64)", GetLastError());
+            return false;
+        }
+        return true;
+    }
+#endif
+#if defined(_AMD64_)
+    return SetThreadContext(h, &ctx) != 0;
+#else
+    (void)h;
+    return false;
+#endif
+}
+
+// Fetches (or refetches) the context of curTid in the guest's arch.
 bool Win32DebuggerBackend::Impl::refreshCtx() {
     if (!alive || curTid == 0) {
         ctxValid = false;
@@ -868,22 +1123,283 @@ bool Win32DebuggerBackend::Impl::refreshCtx() {
         ctxValid = false;
         return false;
     }
-    ctx.ContextFlags = kCtxFlags;
-    if (!GetThreadContext(h, &ctx)) {
+    if (!getCtx(h)) {
         ctxValid = false;
-        lastError = win32Err("GetThreadContext", GetLastError());
         return false;
     }
     ctxValid = true;
     return true;
 }
 
-// Writes ctx back to curTid (call only while the debuggee is stopped).
+// Writes the cached context back to curTid (call only while the
+// debuggee is stopped).
 bool Win32DebuggerBackend::Impl::applyCtx() {
     if (!ctxValid || curTid == 0) return false;
     HANDLE h = threadHandle(curTid);
     if (!h) return false;
-    return SetThreadContext(h, &ctx) != 0;
+    return setCtx(h);
+}
+
+Addr Win32DebuggerBackend::Impl::curPc() const {
+#if defined(_WIN64)
+    if (tarch == GuestArch::X86_32) return ctx32.Eip;
+#endif
+#if defined(_ARM64_)
+    if (tarch == GuestArch::ARM64) return ctx.Pc;
+#endif
+#if defined(_AMD64_)
+    return ctx.Rip;
+#else
+    return 0;
+#endif
+}
+
+void Win32DebuggerBackend::Impl::curSetPc(Addr pc) {
+#if defined(_WIN64)
+    if (tarch == GuestArch::X86_32) {
+        ctx32.Eip = static_cast<DWORD>(pc);
+        return;
+    }
+#endif
+#if defined(_ARM64_)
+    if (tarch == GuestArch::ARM64) {
+        ctx.Pc = pc;
+        return;
+    }
+#endif
+#if defined(_AMD64_)
+    ctx.Rip = pc;
+#else
+    (void)pc;
+#endif
+}
+
+Addr Win32DebuggerBackend::Impl::curSp() const {
+#if defined(_WIN64)
+    if (tarch == GuestArch::X86_32) return ctx32.Esp;
+#endif
+#if defined(_ARM64_)
+    if (tarch == GuestArch::ARM64) return ctx.Sp;
+#endif
+#if defined(_AMD64_)
+    return ctx.Rsp;
+#else
+    return 0;
+#endif
+}
+
+bool Win32DebuggerBackend::Impl::curTrapSet() const {
+#if defined(_WIN64)
+    if (tarch == GuestArch::X86_32)
+        return (ctx32.EFlags & kTrapFlag) != 0;
+#endif
+#if defined(_ARM64_)
+    if (tarch == GuestArch::ARM64)
+        return (ctx.Cpsr & kArm64StepBit) != 0;
+#endif
+#if defined(_AMD64_)
+    return (ctx.EFlags & kTrapFlag) != 0;
+#else
+    return false;
+#endif
+}
+
+void Win32DebuggerBackend::Impl::curSetTrap() {
+#if defined(_WIN64)
+    if (tarch == GuestArch::X86_32) {
+        ctx32.EFlags |= kTrapFlag;
+        return;
+    }
+#endif
+#if defined(_ARM64_)
+    if (tarch == GuestArch::ARM64) {
+        ctx.Cpsr |= kArm64StepBit;  // PSTATE.SS
+        return;
+    }
+#endif
+#if defined(_AMD64_)
+    ctx.EFlags |= kTrapFlag;
+#else
+#endif
+}
+
+void Win32DebuggerBackend::Impl::curClearTrap() {
+#if defined(_WIN64)
+    if (tarch == GuestArch::X86_32) {
+        ctx32.EFlags &= ~kTrapFlag;
+        return;
+    }
+#endif
+#if defined(_ARM64_)
+    if (tarch == GuestArch::ARM64) {
+        ctx.Cpsr &= ~kArm64StepBit;
+        return;
+    }
+#endif
+#if defined(_AMD64_)
+    ctx.EFlags &= ~kTrapFlag;
+#else
+#endif
+}
+
+uint32_t Win32DebuggerBackend::Impl::curDr6() const {
+#if defined(_WIN64)
+    if (tarch == GuestArch::X86_32) return ctx32.Dr6;
+#endif
+#if defined(_AMD64_)
+    return static_cast<uint32_t>(ctx.Dr6 & 0xFull);
+#else
+    return 0;  // ARM64: no Dr6 (watchpoints unsupported)
+#endif
+}
+
+void Win32DebuggerBackend::Impl::curClearDr6() {
+#if defined(_WIN64)
+    if (tarch == GuestArch::X86_32) {
+        ctx32.Dr6 &= ~static_cast<DWORD>(0xF);
+        return;
+    }
+#endif
+#if defined(_AMD64_)
+    ctx.Dr6 &= ~0xFULL;
+#else
+#endif
+}
+
+// ---- guest-arch detection ---------------------------------------------------
+//
+// IMAGE_FILE_MACHINE_ARM64EC is 0xA641 (not always named in winnt.h).
+constexpr uint16_t kMachineArm64Ec = 0xA641;
+
+bool Win32DebuggerBackend::Impl::detectArchAttach() {
+    resolveWow64Apis();
+#if defined(_AMD64_)
+    USHORT procMachine = 0;
+    USHORT nativeMachine = 0;
+    if (isWow64Process2 &&
+        isWow64Process2(hProcess, &procMachine, &nativeMachine)) {
+        switch (procMachine) {
+            case IMAGE_FILE_MACHINE_AMD64:
+                tarch = GuestArch::X64;
+                return true;
+            case IMAGE_FILE_MACHINE_I386:
+                if (wow64GetCtx && wow64SetCtx) {
+                    tarch = GuestArch::X86_32;
+                    return true;
+                }
+                lastError =
+                    "win32 attach: 32-bit (WOW64) target but "
+                    "Wow64Get/SetThreadContext unavailable";
+                return false;
+            case IMAGE_FILE_MACHINE_ARM64:
+                lastError =
+                    "win32 attach: ARM64 target cannot be debugged by "
+                    "an x64 build of this tool";
+                return false;
+            case kMachineArm64Ec:
+                lastError =
+                    "win32 attach: ARM64EC targets are not supported";
+                return false;
+            default:
+                break;
+        }
+    }
+    // Older fallback (pre-Win10 1709): IsWow64Process only distinguishes
+    // WOW64 from native — good enough for the two x86 flavors.
+    {
+        BOOL wow = FALSE;
+        if (IsWow64Process(hProcess, &wow)) {
+            if (wow) {
+                if (wow64GetCtx && wow64SetCtx) {
+                    tarch = GuestArch::X86_32;
+                    return true;
+                }
+                lastError =
+                    "win32 attach: 32-bit (WOW64) target but "
+                    "Wow64Get/SetThreadContext unavailable";
+                return false;
+            }
+            tarch = GuestArch::X64;
+            return true;
+        }
+    }
+    // Cannot determine — assume the host-native arch rather than
+    // guessing wrong on context layout.
+    tarch = GuestArch::X64;
+    return true;
+#elif defined(_ARM64_)
+    USHORT procMachine = 0;
+    USHORT nativeMachine = 0;
+    if (isWow64Process2 &&
+        isWow64Process2(hProcess, &procMachine, &nativeMachine)) {
+        if (procMachine == IMAGE_FILE_MACHINE_ARM64) {
+            tarch = GuestArch::ARM64;
+            return true;
+        }
+        lastError =
+            "win32 attach: only ARM64 guests are supported by an ARM64 "
+            "build of this tool";
+        return false;
+    }
+    tarch = GuestArch::ARM64;
+    return true;
+#else
+    // 32-bit host build: only i386 guests exist.
+    tarch = GuestArch::X86_32;
+    return true;
+#endif
+}
+
+bool Win32DebuggerBackend::Impl::detectArchLaunch(uint16_t machine) {
+    resolveWow64Apis();
+#if defined(_AMD64_)
+    switch (machine) {
+        case IMAGE_FILE_MACHINE_AMD64:
+            tarch = GuestArch::X64;
+            return true;
+        case IMAGE_FILE_MACHINE_I386:
+            if (wow64GetCtx && wow64SetCtx) {
+                tarch = GuestArch::X86_32;
+                return true;
+            }
+            lastError =
+                "win32 launch: 32-bit PE needs Wow64Get/SetThreadContext "
+                "(unavailable on this system)";
+            return false;
+        case IMAGE_FILE_MACHINE_ARM64:
+        case kMachineArm64Ec:
+            lastError =
+                "win32 launch: ARM64/ARM64EC PE cannot be debugged by "
+                "an x64 build of this tool";
+            return false;
+        default:
+            lastError = "win32 launch: unsupported PE machine type 0x";
+            {
+                char b[8];
+                std::snprintf(b, sizeof(b), "%04x",
+                              static_cast<unsigned>(machine));
+                lastError += b;
+            }
+            return false;
+    }
+#elif defined(_ARM64_)
+    if (machine == IMAGE_FILE_MACHINE_ARM64) {
+        tarch = GuestArch::ARM64;
+        return true;
+    }
+    lastError =
+        "win32 launch: only ARM64 PE images are supported by an ARM64 "
+        "build of this tool";
+    return false;
+#else
+    if (machine == IMAGE_FILE_MACHINE_I386) {
+        tarch = GuestArch::X86_32;
+        return true;
+    }
+    lastError = "win32 launch: only i386 PE images are supported by a "
+                "32-bit build of this tool";
+    return false;
+#endif
 }
 
 HANDLE Win32DebuggerBackend::Impl::threadHandle(DWORD tid) {
@@ -921,17 +1437,20 @@ void Win32DebuggerBackend::Impl::noteThreadEvent(const DEBUG_EVENT& ev) {
 
 // ---- DR watchpoint plumbing ----------------------------------------------
 //
-namespace {
-
-// x86-64 debug registers: Dr0-Dr3 hold the linear watch addresses, Dr7
-// packs per-slot {L-enable, RW, LEN} fields (4 bits per slot at bits
-// 16-31: RW at +0/+1, LEN at +2/+3) and Dr6.B0-B3 reports which slot
-// fired. Data breakpoints are TRAPS — the accessing instruction has
-// already retired when EXCEPTION_SINGLE_STEP arrives.
+// x86 guests (both X64 and WOW64) use Dr0-Dr3 + Dr7: Dr0-Dr3 hold the
+// linear watch addresses, Dr7 packs per-slot {L-enable, RW, LEN} fields
+// (4 bits per slot at bits 16-31: RW at +0/+1, LEN at +2/+3) and Dr6.B0-B3
+// reports which slot fired. WOW64_CONTEXT carries the same registers as
+// 32-bit DWORDs — addresses are already < 4 GiB so no truncation issue.
+// Data breakpoints are TRAPS — the accessing instruction has already
+// retired when EXCEPTION_SINGLE_STEP arrives. ARM64 guests have no DR
+// watchpoints wired up (supportsWatchpoints() reports false).
 //
 // DR7 watch-field mask: enable bits 0-7 (we use the L bits) plus the
 // RW/LEN nibbles at bits 16-31. Everything else (LE/GE, GD, reserved)
 // is preserved from the thread's existing Dr7.
+namespace {
+
 constexpr uint64_t kDr7WatchMask = 0xFFFF00FFull;
 
 // LEN field encoding: 00->1, 01->2, 10->8, 11->4 bytes.
@@ -948,12 +1467,49 @@ uint64_t drLenCode(uint32_t size) {
 
 // Program the current `watchpoints` set into tid's debug registers.
 // With an empty set this CLEARS all four slots (used by
-// clearWatchpoints/detach). Returns false when the thread is gone or
-// the context calls fail; drApplied is only updated on success.
+// clearWatchpoints/detach). Returns false when the thread is gone, the
+// guest has no DR watchpoints (ARM64), or the context calls fail;
+// drApplied is only updated on success.
 bool Win32DebuggerBackend::Impl::applyDrsToTid(DWORD tid,
                                                bool markApplied) {
+    if (tarch == GuestArch::ARM64) return false;
     HANDLE h = threadHandle(tid);
     if (!h || !alive) return false;
+#if defined(_WIN64)
+    if (tarch == GuestArch::X86_32) {
+        if (!wow64GetCtx || !wow64SetCtx) return false;
+        WOW64_CONTEXT c{};
+        c.ContextFlags = kWow64CtxFlags;
+        if (!wow64GetCtx(h, &c)) return false;
+        DWORD* drs[4] = {&c.Dr0, &c.Dr1, &c.Dr2, &c.Dr3};
+        for (int i = 0; i < 4; ++i) *drs[i] = 0;
+        c.Dr6 = 0;  // clear sticky B0-B3/BS so stale hits cannot re-fire
+        DWORD dr7 = c.Dr7 & 0xFFFF00FFul;
+        const size_t n = watchpoints.size() < 4 ? watchpoints.size() : 4;
+        for (size_t i = 0; i < n; ++i) {
+            const Watchpoint& w = watchpoints[i];
+            *drs[i] = static_cast<DWORD>(w.addr);
+            dr7 |= 1ul << i;  // L(i): local enable for slot i
+            // RW: 01 = data writes, 11 = data reads+writes (read-only
+            // is not expressible — addWatchpoint refuses WatchKind::Read).
+            const DWORD rw = w.kind == WatchKind::Write ? 1ul : 3ul;
+            dr7 |= rw << (16 + 4 * i);
+            dr7 |= static_cast<DWORD>(drLenCode(w.size)) << (18 + 4 * i);
+        }
+        c.Dr7 = dr7;
+        c.ContextFlags = kWow64CtxFlags;
+        if (!wow64SetCtx(h, &c)) return false;
+        if (markApplied) {
+            if (watchpoints.empty()) {
+                drApplied.erase(tid);
+            } else {
+                drApplied.insert(tid);
+            }
+        }
+        return true;
+    }
+#endif
+#if defined(_AMD64_)
     CONTEXT c{};
     c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
     if (!GetThreadContext(h, &c)) return false;
@@ -966,8 +1522,6 @@ bool Win32DebuggerBackend::Impl::applyDrsToTid(DWORD tid,
         const Watchpoint& w = watchpoints[i];
         *drs[i] = w.addr;
         dr7 |= 1ull << i;  // L(i): local enable for slot i
-        // RW: 01 = data writes, 11 = data reads+writes (read-only is
-        // not expressible — addWatchpoint refuses WatchKind::Read).
         const uint64_t rw = w.kind == WatchKind::Write ? 1ull : 3ull;
         dr7 |= rw << (16 + 4 * i);
         dr7 |= drLenCode(w.size) << (18 + 4 * i);
@@ -983,6 +1537,10 @@ bool Win32DebuggerBackend::Impl::applyDrsToTid(DWORD tid,
         }
     }
     return true;
+#else
+    (void)tid; (void)markApplied;
+    return false;
+#endif
 }
 
 // (Re)program every debuggee thread — existing handle-map entries
@@ -990,7 +1548,7 @@ bool Win32DebuggerBackend::Impl::applyDrsToTid(DWORD tid,
 // Public mutators only run while the debuggee is frozen, so
 // SetThreadContext always sees suspended threads.
 void Win32DebuggerBackend::Impl::applyDrsAll() {
-    if (!alive || !hProcess) return;
+    if (!alive || !hProcess || tarch == GuestArch::ARM64) return;
     for (const auto& [tid, h] : threads) {
         (void)h;
         applyDrsToTid(tid);
@@ -1012,7 +1570,7 @@ void Win32DebuggerBackend::Impl::applyDrsAll() {
 // Lazily arm/disarm the reporting thread: apply when its DR state
 // does not match whether watchpoints are currently set.
 void Win32DebuggerBackend::Impl::syncDrsFor(DWORD tid) {
-    if (tid == 0 || !alive) return;
+    if (tid == 0 || !alive || tarch == GuestArch::ARM64) return;
     const bool want = !watchpoints.empty();
     const bool has = drApplied.count(tid) != 0;
     if (want != has) applyDrsToTid(tid);
@@ -1021,14 +1579,14 @@ void Win32DebuggerBackend::Impl::syncDrsFor(DWORD tid) {
 // Record every set Dr6.B0-B3 bit as a WatchHit, then clear the sticky
 // bits. ctx must be fresh for curTid (the reporting thread).
 void Win32DebuggerBackend::Impl::noteWatchHits() {
-    const unsigned bits = ctx.Dr6 & 0xFULL;
+    const unsigned bits = curDr6() & 0xFULL;
     for (int i = 0; i < 4; ++i) {
         if (!((bits >> i) & 1u)) continue;
         if (static_cast<size_t>(i) >= watchpoints.size()) continue;
         const Watchpoint& w = watchpoints[static_cast<size_t>(i)];
         WatchHit h{};
         h.watchAddr = w.addr;
-        h.pc = ctx.Rip;  // trap: rip is PAST the accessing insn
+        h.pc = curPc();  // trap: pc is PAST the accessing insn
         // Dr6 does not record the access direction; report it from
         // the armed kind (Read is refused, so only Write/ReadWrite).
         h.write = w.kind == WatchKind::Write;
@@ -1039,17 +1597,20 @@ void Win32DebuggerBackend::Impl::noteWatchHits() {
     }
     if (hits.size() > 128) hits.erase(hits.begin(),
                                      hits.end() - 128);
-    ctx.Dr6 &= ~0xFULL;
+    curClearDr6();
     applyCtx();
 }
 
 // Re-arm every breakpoint parked by a hit: the restored instruction
-// has now executed (single-stepped), so the int3 byte can go back.
+// has now executed (single-stepped), so the breakpoint bytes can go
+// back (int3 on x86, brk #0 on ARM64).
 void Win32DebuggerBackend::Impl::rearmBreakpoints() {
+    const size_t blen = bpInsnLen();
+    const uint8_t* patch = bpInsnPatch();
     for (Addr a : bpPendingRearm) {
-        uint8_t tmpOrig = 0;
+        std::array<uint8_t, 4> tmp{};
         DWORD tmpProt = 0;
-        if (armBp(hProcess, a, tmpOrig, tmpProt)) {
+        if (armBp(hProcess, a, patch, blen, tmp, tmpProt)) {
             bpArmed.push_back(a);
         } else {
             // Re-arm failed: drop the record so the bp does not
@@ -1060,7 +1621,6 @@ void Win32DebuggerBackend::Impl::rearmBreakpoints() {
     }
     bpPendingRearm.clear();
 }
-
 // Fill `symbols` (name -> VA candidates) from two lanes; see the block
 // comment above peEnumerateExports for the coverage/honesty policy.
 // Runs once at open() while the debuggee is frozen at its initial
@@ -1171,7 +1731,6 @@ void Win32DebuggerBackend::Impl::loadSymbols() {
 }
 
 #endif  // _WIN32
-
 // ---- public API -----------------------------------------------------------
 
 Result<std::unique_ptr<IDebuggerBackend>> Win32DebuggerBackend::open(
@@ -1241,18 +1800,42 @@ Result<std::unique_ptr<IDebuggerBackend>> Win32DebuggerBackend::open(
                     "win32 attach: WaitForDebugEvent failed: " +
                     win32Err("WaitForDebugEvent", GetLastError()));
             }
+            if (ev.dwProcessId != params.pid) {
+                // Event for another process still attached to this
+                // debugging thread — answer it inline and keep
+                // waiting for OUR target's breakin breakpoint.
+                ContinueDebugEvent(
+                    ev.dwProcessId, ev.dwThreadId,
+                    ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT
+                        ? DBG_EXCEPTION_NOT_HANDLED
+                        : DBG_CONTINUE);
+                continue;
+            }
             im.curTid = ev.dwThreadId;
             bool done = false;
             DWORD status = DBG_CONTINUE;
             switch (ev.dwDebugEventCode) {
-                case EXCEPTION_DEBUG_EVENT:
-                    if (ev.u.Exception.ExceptionRecord.ExceptionCode ==
-                        EXCEPTION_BREAKPOINT) {
+                case EXCEPTION_DEBUG_EVENT: {
+                    // EXCEPTION_BREAKPOINT, plus STATUS_WX86_BREAKPOINT
+                    // (0x4000001F) which is how a WOW64 target's breakin
+                    // int3 reaches a 64-bit debugger.
+                    const DWORD c =
+                        ev.u.Exception.ExceptionRecord.ExceptionCode;
+                    if (c == EXCEPTION_BREAKPOINT || c == 0x4000001Ful) {
                         done = true;
+                    } else if (c >= 0x4000001Cul && c <= 0x4000001Eul) {
+                        // WOW64-internal statuses (WX86_UNSIMULATE /
+                        // WX86_CONTINUE / WX86_SINGLE_STEP) raised while
+                        // the 32-bit side is still coming up — these are
+                        // traps, not app exceptions; DBG_CONTINUE keeps
+                        // the target alive (NOT_HANDLED can kill it
+                        // during startup).
+                        status = DBG_CONTINUE;
                     } else {
                         status = DBG_EXCEPTION_NOT_HANDLED;
                     }
                     break;
+                }
                 case EXIT_PROCESS_DEBUG_EVENT:
                     done = true;
                     status = DBG_CONTINUE;
@@ -1261,6 +1844,8 @@ Result<std::unique_ptr<IDebuggerBackend>> Win32DebuggerBackend::open(
                     break;
             }
             if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) {
+                ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId,
+                                   DBG_CONTINUE);
                 DebugActiveProcessStop(params.pid);
                 im.alive = false;
                 im.pid = 0;
@@ -1277,6 +1862,19 @@ Result<std::unique_ptr<IDebuggerBackend>> Win32DebuggerBackend::open(
                     // sometimes delivers after DebugBreakProcess.
                     im.consumedForeignBp = reinterpret_cast<Addr>(
                         ev.u.Exception.ExceptionRecord.ExceptionAddress);
+                    // Guest arch FIRST — refreshCtx/getCtx dispatch on
+                    // tarch, so it must be known before any context
+                    // fetch. IsWow64Process2 needs only hProcess.
+                    if (!im.detectArchAttach()) {
+                        DebugActiveProcessStop(params.pid);
+                        im.alive = false;
+                        im.pid = 0;
+                        return Out::failure(im.lastError.empty()
+                                                ? "win32 attach: "
+                                                  "unsupported guest "
+                                                  "architecture"
+                                                : im.lastError);
+                    }
                     im.refreshCtx();
                     im.regionsValid = false;
                     // Grab the image path + base via toolhelp modules.
@@ -1297,17 +1895,6 @@ Result<std::unique_ptr<IDebuggerBackend>> Win32DebuggerBackend::open(
                             im.imageBase = info.imageBase;
                         }
                         CloseHandle(snap);
-                    }
-                    // 32-bit (WOW64) guests are unsupported — the
-                    // amd64 CONTEXT layout does not apply.
-                    BOOL wow = FALSE;
-                    if (IsWow64Process(im.hProcess, &wow) && wow) {
-                        DebugActiveProcessStop(params.pid);
-                        im.alive = false;
-                        im.pid = 0;
-                        return Out::failure(
-                            "win32 attach: 32-bit (WOW64) targets are not "
-                            "supported (x86-64 only)");
                     }
                 }
                 break;
@@ -1332,23 +1919,19 @@ Result<std::unique_ptr<IDebuggerBackend>> Win32DebuggerBackend::open(
             }
             cmd += "\"";
         }
-        // Refuse obvious non-x64 guests up front.
+        // Guest arch from the PE machine type — decided BEFORE
+        // CreateProcess so unsupported images fail without spawning.
         uint32_t entryRva = 0;
         uint16_t machine = 0;
         if (!peEntryRva(exe, entryRva, machine)) {
             return Out::failure(
                 "win32 launch: cannot parse PE headers of '" + exe + "'");
         }
-        if (machine != 0x8664) {  // IMAGE_FILE_MACHINE_AMD64
-            return Out::failure(
-                "win32 launch: '" + exe + "' is not an x86-64 PE "
-                "(machine 0x" +
-                ([&] {
-                    char b[8];
-                    std::snprintf(b, sizeof(b), "%04x", machine);
-                    return std::string(b);
-                })() +
-                ")");
+        if (!im.detectArchLaunch(machine)) {
+            return Out::failure(im.lastError.empty()
+                                    ? "win32 launch: unsupported guest "
+                                      "architecture"
+                                    : im.lastError);
         }
 
         STARTUPINFOW si{};
@@ -1382,10 +1965,22 @@ Result<std::unique_ptr<IDebuggerBackend>> Win32DebuggerBackend::open(
             DEBUG_EVENT ev{};
             if (!WaitForDebugEvent(&ev, INFINITE)) {
                 TerminateProcess(pi.hProcess, 1);
+                DebugActiveProcessStop(pi.dwProcessId);
                 im.alive = false;
                 return Out::failure(
                     "win32 launch: WaitForDebugEvent failed: " +
                     win32Err("WaitForDebugEvent", GetLastError()));
+            }
+            if (ev.dwProcessId != pi.dwProcessId) {
+                // Event for another process still attached to this
+                // debugging thread — answer it inline and keep
+                // waiting for OUR debuggee's startup breakpoint.
+                ContinueDebugEvent(
+                    ev.dwProcessId, ev.dwThreadId,
+                    ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT
+                        ? DBG_EXCEPTION_NOT_HANDLED
+                        : DBG_CONTINUE);
+                continue;
             }
             im.curTid = ev.dwThreadId;
             DWORD status = DBG_CONTINUE;
@@ -1397,14 +1992,27 @@ Result<std::unique_ptr<IDebuggerBackend>> Win32DebuggerBackend::open(
                     if (ev.u.CreateProcessInfo.hFile)
                         CloseHandle(ev.u.CreateProcessInfo.hFile);
                     break;
-                case EXCEPTION_DEBUG_EVENT:
-                    if (ev.u.Exception.ExceptionRecord.ExceptionCode ==
-                        EXCEPTION_BREAKPOINT) {
+                case EXCEPTION_DEBUG_EVENT: {
+                    // EXCEPTION_BREAKPOINT, plus STATUS_WX86_BREAKPOINT
+                    // (0x4000001F) which is how a WOW64 target's breakin
+                    // int3 reaches a 64-bit debugger.
+                    const DWORD c =
+                        ev.u.Exception.ExceptionRecord.ExceptionCode;
+                    if (c == EXCEPTION_BREAKPOINT || c == 0x4000001Ful) {
                         done = true;
+                    } else if (c >= 0x4000001Cul && c <= 0x4000001Eul) {
+                        // WOW64-internal statuses (WX86_UNSIMULATE /
+                        // WX86_CONTINUE / WX86_SINGLE_STEP) raised while
+                        // the 32-bit side is still coming up — these are
+                        // traps, not app exceptions; DBG_CONTINUE keeps
+                        // the target alive (NOT_HANDLED can kill it
+                        // during startup).
+                        status = DBG_CONTINUE;
                     } else {
                         status = DBG_EXCEPTION_NOT_HANDLED;
                     }
                     break;
+                }
                 case EXIT_PROCESS_DEBUG_EVENT:
                     done = true;
                     break;
@@ -1413,6 +2021,13 @@ Result<std::unique_ptr<IDebuggerBackend>> Win32DebuggerBackend::open(
             }
             if (done) {
                 if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) {
+                    // Only OUR pid reaches here (foreign events are
+                    // filtered above). The exit event still owes a
+                    // ContinueDebugEvent; detach so the dead process
+                    // does not linger as a debuggee of this thread.
+                    ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId,
+                                       DBG_CONTINUE);
+                    DebugActiveProcessStop(im.pid);
                     im.alive = false;
                     return Out::failure(
                         "win32 launch: process exited during startup");
@@ -1469,8 +2084,69 @@ Result<std::unique_ptr<IDebuggerBackend>> Win32DebuggerBackend::open(
 // ---- registers / machine state --------------------------------------------
 
 const std::vector<GdbRegDesc>& Win32DebuggerBackend::regDesc() const {
-    // Same 56-entry amd64 layout as X64GdbEmu (gdbemu_adapters.cpp) so
-    // emuRegs/emuRegWrite callers see identical names/order.
+    // Per-guest register tables, mirroring the emu adapters:
+    //   X64     -> the 56-entry amd64 layout of X64GdbEmu
+    //              (gdbemu_adapters.cpp) so emuRegs/emuRegWrite callers
+    //              see identical names/order.
+    //   X86_32  -> the i386 layout regReadX86/regWriteX86 index:
+    //              eax..esp, eip, eflags, cs..gs, st0-7, fctrl block,
+    //              xmm0-7, mxcsr (40 entries).
+    //   ARM64   -> the 34-entry org.gnu.gdb.aarch64 layout of
+    //              Arm64GdbEmu: x0..x30, sp, pc, pstate.
+    Impl& im = *impl_;
+    if (im.tarch == GuestArch::X86_32) {
+        static const std::vector<GdbRegDesc> kRegs32 = [] {
+            std::vector<GdbRegDesc> v;
+            v.reserve(40);
+            static const char* kGpr32[8] = {
+                "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp",
+            };
+            for (const char* n : kGpr32)
+                v.push_back({n, 32, "int", "org.gnu.gdb.i386.core"});
+            v.push_back({"eip", 32, "code_ptr", "org.gnu.gdb.i386.core"});
+            v.push_back({"eflags", 32, "int", "org.gnu.gdb.i386.core"});
+            for (const char* n : {"cs", "ss", "ds", "es", "fs", "gs"})
+                v.push_back({n, 32, "int", "org.gnu.gdb.i386.core"});
+            for (int i = 0; i < 8; ++i) {
+                static char stNames[8][8];
+                std::snprintf(stNames[i], sizeof(stNames[i]), "st%d", i);
+                v.push_back({stNames[i], 80, "i387_ext",
+                             "org.gnu.gdb.i386.i387"});
+            }
+            for (const char* n :
+                 {"fctrl", "fstat", "ftag", "fiseg", "fioff", "foseg",
+                  "fooff"})
+                v.push_back({n, 32, "int", "org.gnu.gdb.i386.i387"});
+            for (int i = 0; i < 8; ++i) {
+                static char xmmNames[8][8];
+                std::snprintf(xmmNames[i], sizeof(xmmNames[i]),
+                              "xmm%d", i);
+                v.push_back({xmmNames[i], 128, "vec128",
+                             "org.gnu.gdb.i386.sse"});
+            }
+            v.push_back({"mxcsr", 32, "int", "org.gnu.gdb.i386.sse"});
+            return v;
+        }();
+        return kRegs32;
+    }
+#if defined(_ARM64_)
+    if (im.tarch == GuestArch::ARM64) {
+        static const std::vector<GdbRegDesc> kRegsArm = [] {
+            std::vector<GdbRegDesc> v;
+            v.reserve(34);
+            static char xNames[31][8];
+            for (int i = 0; i < 31; ++i) {
+                std::snprintf(xNames[i], sizeof(xNames[i]), "x%d", i);
+                v.push_back({xNames[i], 64, "int", "org.gnu.gdb.aarch64"});
+            }
+            v.push_back({"sp", 64, "data_ptr", "org.gnu.gdb.aarch64"});
+            v.push_back({"pc", 64, "code_ptr", "org.gnu.gdb.aarch64"});
+            v.push_back({"pstate", 32, "int", "org.gnu.gdb.aarch64"});
+            return v;
+        }();
+        return kRegsArm;
+    }
+#endif
     static const std::vector<GdbRegDesc> kRegs = [] {
         std::vector<GdbRegDesc> v;
         v.reserve(56);
@@ -1508,7 +2184,7 @@ const std::vector<GdbRegDesc>& Win32DebuggerBackend::regDesc() const {
 
 namespace {
 
-#ifdef _WIN32
+#if defined(_WIN32) && defined(_AMD64_)
 // GdbRegDesc index -> CONTEXT storage. Returns false for indices with
 // no backing store (x87 st regs — reported as zero like the emu).
 
@@ -1628,18 +2304,219 @@ M128A* xmmFieldW(CONTEXT& c, int i) {
         case 14: return &c.Xmm14; default: return &c.Xmm15;
     }
 }
-#endif
+#endif  // _WIN32 && _AMD64_
+
+#ifdef _WIN32
+// ---- WOW64 (i386) register access ----------------------------------------
+//
+// i386 GdbRegDesc index -> WOW64_CONTEXT storage. x87 st regs are
+// unmodeled (zeros, same policy as the amd64 path); xmm0-7/mxcsr live
+// in the FXSAVE image inside ExtendedRegisters (mxcsr @ +24,
+// xmmN @ +160+16N — the layout WinDbg/dbghelp use for WOW64).
+
+DWORD* wowGpr(WOW64_CONTEXT& c, int i) {
+    switch (i) {
+        case 0: return &c.Eax;
+        case 1: return &c.Ebx;
+        case 2: return &c.Ecx;
+        case 3: return &c.Edx;
+        case 4: return &c.Esi;
+        case 5: return &c.Edi;
+        case 6: return &c.Ebp;
+        default: return &c.Esp;
+    }
+}
+
+DWORD wowSeg(const WOW64_CONTEXT& c, int i) {
+    switch (i) {
+        case 0: return c.SegCs;
+        case 1: return c.SegSs;
+        case 2: return c.SegDs;
+        case 3: return c.SegEs;
+        case 4: return c.SegFs;
+        default: return c.SegGs;
+    }
+}
+
+void setWowSeg(WOW64_CONTEXT& c, int i, DWORD v) {
+    const WORD w = static_cast<WORD>(v);
+    switch (i) {
+        case 0: c.SegCs = w; break;
+        case 1: c.SegSs = w; break;
+        case 2: c.SegDs = w; break;
+        case 3: c.SegEs = w; break;
+        case 4: c.SegFs = w; break;
+        default: c.SegGs = w; break;
+    }
+}
+
+// fctrl block order in the i386 regDesc: fctrl fstat ftag fiseg fioff
+// foseg fooff -> WOW64_FLOATING_SAVE_AREA fields by name.
+uint32_t wowFpu(const WOW64_CONTEXT& c, int i) {
+    const WOW64_FLOATING_SAVE_AREA& f = c.FloatSave;
+    switch (i) {
+        case 0: return f.ControlWord;
+        case 1: return f.StatusWord;
+        case 2: return f.TagWord;
+        case 3: return f.ErrorSelector;
+        case 4: return f.ErrorOffset;
+        case 5: return f.DataSelector;
+        default: return f.DataOffset;
+    }
+}
+
+void setWowFpu(WOW64_CONTEXT& c, int i, uint32_t v) {
+    WOW64_FLOATING_SAVE_AREA& f = c.FloatSave;
+    switch (i) {
+        case 0: f.ControlWord = static_cast<DWORD>(v); break;
+        case 1: f.StatusWord = static_cast<DWORD>(v); break;
+        case 2: f.TagWord = static_cast<DWORD>(v); break;
+        case 3: f.ErrorSelector = static_cast<DWORD>(v); break;
+        case 4: f.ErrorOffset = v; break;
+        case 5: f.DataSelector = static_cast<DWORD>(v); break;
+        default: f.DataOffset = v; break;
+    }
+}
+
+// FXSAVE layout inside ExtendedRegisters: MXCSR at +24, XMM0-7 at
+// +160+16N (i386 has no xmm8-15).
+const uint8_t* wowXmm(const WOW64_CONTEXT& c, int i) {
+    return c.ExtendedRegisters + 160 + 16 * i;
+}
+uint8_t* wowXmmW(WOW64_CONTEXT& c, int i) {
+    return c.ExtendedRegisters + 160 + 16 * i;
+}
+
+// i386 regRead: idx layout = 0-7 gpr, 8 eip, 9 eflags, 10-15 segs,
+// 16-23 st (zeros), 24-30 fpu, 31-38 xmm, 39 mxcsr.
+bool regReadX86(const WOW64_CONTEXT& c, int idx, uint8_t* out,
+                size_t nbytes) {
+    std::memset(out, 0, nbytes);
+    auto put64 = [&](uint64_t v, size_t w) {
+        for (size_t i = 0; i < w && i < nbytes; ++i)
+            out[i] = static_cast<uint8_t>(v >> (8 * i));
+    };
+    if (idx >= 0 && idx <= 7) {
+        put64(*wowGpr(const_cast<WOW64_CONTEXT&>(c), idx), nbytes);
+    } else if (idx == 8) {
+        put64(c.Eip, nbytes);
+    } else if (idx == 9) {
+        put64(c.EFlags, nbytes);
+    } else if (idx >= 10 && idx <= 15) {
+        put64(wowSeg(c, idx - 10), nbytes);
+    } else if (idx >= 16 && idx <= 23) {
+        // st0-7: unmodeled -> zeros
+    } else if (idx >= 24 && idx <= 30) {
+        put64(wowFpu(c, idx - 24), nbytes);
+    } else if (idx >= 31 && idx <= 38) {
+        const uint8_t* b = wowXmm(c, idx - 31);
+        for (size_t i = 0; i < nbytes; ++i) out[i] = b[i];
+    } else if (idx == 39) {
+        uint32_t v = 0;
+        std::memcpy(&v, c.ExtendedRegisters + 24, 4);
+        put64(v, nbytes);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool regWriteX86(WOW64_CONTEXT& c, int idx, const uint8_t* in,
+                 size_t nbytes) {
+    auto get64 = [&]() -> uint64_t {
+        uint64_t v = 0;
+        for (size_t i = 0; i < nbytes && i < 8; ++i)
+            v |= static_cast<uint64_t>(in[i]) << (8 * i);
+        return v;
+    };
+    if (idx >= 0 && idx <= 7) {
+        *wowGpr(c, idx) = static_cast<DWORD>(get64());
+    } else if (idx == 8) {
+        c.Eip = static_cast<DWORD>(get64());
+    } else if (idx == 9) {
+        c.EFlags = static_cast<DWORD>(get64());
+    } else if (idx >= 10 && idx <= 15) {
+        setWowSeg(c, idx - 10, static_cast<DWORD>(get64()));
+    } else if (idx >= 16 && idx <= 23) {
+        // st0-7: unmodeled — accept-and-discard (emu parity)
+    } else if (idx >= 24 && idx <= 30) {
+        setWowFpu(c, idx - 24, static_cast<uint32_t>(get64()));
+    } else if (idx >= 31 && idx <= 38) {
+        uint8_t* b = wowXmmW(c, idx - 31);
+        for (size_t i = 0; i < 16; ++i) b[i] = i < nbytes ? in[i] : 0;
+    } else if (idx == 39) {
+        const uint32_t v = static_cast<uint32_t>(get64());
+        std::memcpy(c.ExtendedRegisters + 24, &v, 4);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+#if defined(_ARM64_)
+// ---- AArch64 register access ---------------------------------------------
+// idx layout mirrors Arm64GdbEmu: 0-30 x0..x30 (x30 = LR), 31 sp,
+// 32 pc, 33 pstate (Cpsr; writes masked to NZCV bits 31..28).
+
+bool regReadA64(const CONTEXT& c, int idx, uint8_t* out, size_t nbytes) {
+    if (idx < 0 || idx > 33 || nbytes > 8) return false;
+    uint64_t v = 0;
+    if (idx <= 30) {
+        v = c.X[idx];
+    } else if (idx == 31) {
+        v = c.Sp;
+    } else if (idx == 32) {
+        v = c.Pc;
+    } else {
+        v = c.Cpsr;
+    }
+    for (size_t i = 0; i < nbytes; ++i)
+        out[i] = static_cast<uint8_t>(v >> (8 * i));
+    return true;
+}
+
+bool regWriteA64(CONTEXT& c, int idx, const uint8_t* in, size_t nbytes) {
+    if (idx < 0 || idx > 33 || nbytes > 8) return false;
+    uint64_t v = 0;
+    for (size_t i = 0; i < nbytes && i < 8; ++i)
+        v |= static_cast<uint64_t>(in[i]) << (8 * i);
+    if (idx <= 30) {
+        c.X[idx] = v;
+    } else if (idx == 31) {
+        c.Sp = v;
+    } else if (idx == 32) {
+        c.Pc = v;
+    } else {
+        // pstate: only NZCV (bits 31..28) are writable — DAIF/ELM/etc
+        // must not be corrupted through the register interface.
+        c.Cpsr = (c.Cpsr & ~0xF0000000u) |
+                 (static_cast<uint32_t>(v) & 0xF0000000u);
+    }
+    return true;
+}
+#endif  // _ARM64_
+#endif  // _WIN32
 
 }  // namespace
 
 bool Win32DebuggerBackend::regRead(int idx, uint8_t* out,
                                    size_t nbytes) const {
 #ifdef _WIN32
-    if (idx < 0 || idx > 55 || nbytes > 16 || !out) return false;
     Impl& im = *impl_;  // unique_ptr propagates mutability through const
+    const size_t maxRegs = regDesc().size();
+    if (idx < 0 || static_cast<size_t>(idx) >= maxRegs || nbytes > 16 ||
+        !out)
+        return false;
     if (!im.alive) return false;
     if (!im.ctxValid) im.refreshCtx();
     if (!im.ctxValid) return false;
+    if (im.tarch == GuestArch::X86_32)
+        return regReadX86(im.ctx32, idx, out, nbytes);
+#if defined(_ARM64_)
+    if (im.tarch == GuestArch::ARM64)
+        return regReadA64(im.ctx, idx, out, nbytes);
+#endif
+#if defined(_AMD64_)
     const RegMap m = regMap(idx);
     const CONTEXT& c = im.ctx;
     std::memset(out, 0, nbytes);
@@ -1668,14 +2545,32 @@ bool Win32DebuggerBackend::regRead(int idx, uint8_t* out,
     (void)idx; (void)out; (void)nbytes;
     return false;
 #endif
+#else
+    (void)idx; (void)out; (void)nbytes;
+    return false;
+#endif
 }
 
 bool Win32DebuggerBackend::regWrite(int idx, const uint8_t* in,
                                     size_t nbytes) {
 #ifdef _WIN32
-    if (idx < 0 || idx > 55 || nbytes > 16 || !in) return false;
     Impl& im = *impl_;
+    const size_t maxRegs = regDesc().size();
+    if (idx < 0 || static_cast<size_t>(idx) >= maxRegs || nbytes > 16 ||
+        !in)
+        return false;
     if (!im.alive || !im.ctxValid) return false;
+    if (im.tarch == GuestArch::X86_32) {
+        if (!regWriteX86(im.ctx32, idx, in, nbytes)) return false;
+        return im.applyCtx();
+    }
+#if defined(_ARM64_)
+    if (im.tarch == GuestArch::ARM64) {
+        if (!regWriteA64(im.ctx, idx, in, nbytes)) return false;
+        return im.applyCtx();
+    }
+#endif
+#if defined(_AMD64_)
     const RegMap m = regMap(idx);
     auto get64 = [&]() -> uint64_t {
         uint64_t v = 0;
@@ -1705,11 +2600,15 @@ bool Win32DebuggerBackend::regWrite(int idx, const uint8_t* in,
     (void)idx; (void)in; (void)nbytes;
     return false;
 #endif
+#else
+    (void)idx; (void)in; (void)nbytes;
+    return false;
+#endif
 }
 
 Addr Win32DebuggerBackend::pc() const {
 #ifdef _WIN32
-    return impl_->ctxValid ? impl_->ctx.Rip : 0;
+    return impl_->ctxValid ? impl_->curPc() : 0;
 #else
     return 0;
 #endif
@@ -1719,7 +2618,7 @@ void Win32DebuggerBackend::setPc(Addr pc) {
 #ifdef _WIN32
     Impl& im = *impl_;
     if (!im.alive || !im.ctxValid) return;
-    im.ctx.Rip = pc;
+    im.curSetPc(pc);
     im.applyCtx();
 #endif
 }
@@ -1825,12 +2724,36 @@ void Win32DebuggerBackend::reset(Addr entry,
     im.args = args;
     clearBreakpoints();
     if (!im.alive || !im.ctxValid) return;
-    // Best-effort re-prime: rip=entry plus the Win64 arg registers
-    // (rcx, rdx, r8, r9) when args are supplied.
-    if (entry != 0) im.ctx.Rip = entry;
-    static const int kArgGpr[4] = {2, 3, 8, 9};  // rcx rdx r8 r9
-    for (size_t i = 0; i < args.size() && i < 4; ++i)
-        *gprField(im.ctx, kArgGpr[i]) = args[i];
+    // Best-effort re-prime per guest ABI:
+    //   x86-64  : rip=entry, args -> rcx rdx r8 r9
+    //   x86-32  : eip=entry, args pushed onto the stack (cdecl order)
+    //   ARM64   : pc=entry, args -> x0..x3
+    if (entry != 0) im.curSetPc(entry);
+    if (im.tarch == GuestArch::X86_32) {
+        if (!args.empty()) {
+            // Win32 stdcall/cdecl: arg0 at lowest address. Keep the
+            // stack 4-byte aligned and reserve a little slack.
+            Addr sp = im.curSp();
+            const size_t n = args.size() < 16 ? args.size() : 16;
+            sp = (sp - 4 * n) & ~Addr(3);
+            for (size_t i = 0; i < n; ++i) {
+                const uint64_t v = args[i];
+                writeBytes(im.hProcess, sp + 4 * i, &v, 4);
+            }
+            im.ctx32.Esp = static_cast<DWORD>(sp);
+        }
+    } else if (im.tarch == GuestArch::ARM64) {
+#if defined(_ARM64_)
+        for (size_t i = 0; i < args.size() && i < 4; ++i)
+            im.ctx.X[i] = args[i];
+#endif
+    } else {
+#if defined(_AMD64_)
+        static const int kArgGpr[4] = {2, 3, 8, 9};  // rcx rdx r8 r9
+        for (size_t i = 0; i < args.size() && i < 4; ++i)
+            *gprField(im.ctx, kArgGpr[i]) = args[i];
+#endif
+    }
     im.applyCtx();
 #endif
 }
@@ -1865,33 +2788,35 @@ DebugRunResult Win32DebuggerBackend::stepN(uint64_t n) {
         res.rc = 1;
         return res;
     }
-    // Per-instruction loop: set TF, continue the pending event, wait
-    // for the single-step (or an earlier stop).
+    // Per-instruction loop: set the step flag, continue the pending
+    // event, wait for the single-step (or an earlier stop).
     for (uint64_t i = 0; i < n; ++i) {
         if (!im.pending) {
             // Dead process or never-opened: nothing to continue.
             res.rc = im.alive ? -1 : 1;
             break;
         }
-        // The step needs a writable context (TF lives in EFlags).
+        // The step needs a writable context (the trap flag lives in
+        // EFlags.TF on x86, PSTATE.SS on ARM64).
         if (!im.ctxValid && !im.refreshCtx()) {
             im.lastError = "stepN: cannot read thread context";
             res.rc = -1;
             break;
         }
         // Re-arm dance: if the last stop was a bp hit, the insn at the
-        // bp has NOT run yet — this step executes it with TF, then
-        // re-arms the int3 before reporting the step done.
-        im.ctx.EFlags |= kTrapFlag;
+        // bp has NOT run yet — this step executes it with the trap
+        // flag set, then re-arms the breakpoint before reporting the
+        // step done.
+        im.curSetTrap();
         if (!im.applyCtx()) {
             im.lastError = win32Err("stepN: SetThreadContext",
                                     GetLastError());
             res.rc = -1;
             break;
         }
-        // Remember which thread owns the TF for this step (the
+        // Remember which thread owns the step flag for this step (the
         // context we just modified = curTid) so waitForStop can tell
-        // a completed step from another thread's own DR/TF trap.
+        // a completed step from another thread's own DR/SS/TF trap.
         im.stepTid = im.curTid;
         // Continue the pending event with ITS recorded status (an
         // exception stop owes the debuggee DBG_EXCEPTION_NOT_HANDLED).
@@ -2006,34 +2931,61 @@ DebugRunResult Win32DebuggerBackend::stepOver() {
         res.rc = -1;
         return res;
     }
-    // Fetch up to 16 bytes at rip (readMem caps at 8 per call).
-    uint8_t buf[16];
-    size_t have = 0;
-    for (size_t off = 0; off < sizeof(buf); off += 8) {
-        uint64_t v = 0;
-        if (!readMem(im.ctx.Rip + off, 8, v)) break;
-        std::memcpy(buf + off, &v, 8);
-        have = off + 8;
-    }
-    // Prefix scan -> opcode. Only near calls are recognized: E8 rel32
-    // and FF /2 (call r/m64). FF /3 far calls and everything else are
-    // treated as non-calls (plain step) — honest, documented subset.
-    size_t i = 0;
-    while (i < have && isX86PrefixByte(buf[i])) ++i;
     bool isCall = false;
-    if (i < have && buf[i] == 0xE8) {
-        isCall = true;
-    } else if (i + 1 < have && buf[i] == 0xFF &&
-               ((buf[i + 1] >> 3) & 7) == 2) {
-        isCall = true;
+    if (im.tarch == GuestArch::ARM64) {
+#if defined(_ARM64_)
+        // Minimal call decode: BL imm26 (0x94......) and BLR Xn
+        // (0xD63F0000|Rn). Everything else degrades to a single step.
+        uint64_t insn = 0;
+        if (readMem(im.curPc(), 4, insn)) {
+            const uint32_t op = static_cast<uint32_t>(insn);
+            isCall = (op & 0xFC000000u) == 0x94000000u ||
+                     (op & 0xFFFFFC1Fu) == 0xD63F0000u;
+        }
+#else
+        res.rc = -4;
+        res.pc = pc();
+        res.steps = im.steps;
+        return res;
+#endif
+    } else {
+        // x86 (64-bit and WOW64): fetch up to 16 bytes at pc
+        // (readMem caps at 8 per call).
+        const Addr pcv = im.curPc();
+        uint8_t buf[16];
+        size_t have = 0;
+        for (size_t off = 0; off < sizeof(buf); off += 8) {
+            uint64_t v = 0;
+            if (!readMem(pcv + off, 8, v)) break;
+            std::memcpy(buf + off, &v, 8);
+            have = off + 8;
+        }
+        // Prefix scan -> opcode. Only near calls are recognized: E8
+        // rel32 and FF /2 (call r/m). FF /3 far calls and everything
+        // else are treated as non-calls (plain step) — honest,
+        // documented subset. i386 mode excludes 0x40-0x4F (INC/DEC
+        // there, not REX).
+        const bool is32 = im.tarch == GuestArch::X86_32;
+        size_t i = 0;
+        while (i < have &&
+               (is32 ? isX86PrefixByte32(buf[i])
+                     : isX86PrefixByte(buf[i])))
+            ++i;
+        if (i < have && buf[i] == 0xE8) {
+            isCall = true;
+        } else if (i + 1 < have && buf[i] == 0xFF &&
+                   ((buf[i + 1] >> 3) & 7) == 2) {
+            isCall = true;
+        }
     }
     if (!isCall) {
         // Not a call: stepOver degrades to a single step (same
         // contract as the emu engines).
         return stepN(1);
     }
-    // Execute the call instruction itself. Afterwards [rsp] holds the
-    // pushed return address — no instruction-length decode needed.
+    // Execute the call instruction itself. Afterwards the return
+    // address is available without instruction-length decode: [sp]
+    // on x86 (the call pushed it), LR (x30) on ARM64.
     const DWORD callTid = im.curTid;
     DebugRunResult s = stepN(1);
     if (s.rc != 0) {
@@ -2042,17 +2994,45 @@ DebugRunResult Win32DebuggerBackend::stepOver() {
         res.steps = s.steps;
         return res;
     }
-    uint64_t retAddr = 0;
-    if (!im.ctxValid || !readMem(im.ctx.Rsp, 8, retAddr) || retAddr == 0) {
-        im.lastError = "stepOver: cannot read return address at rsp";
+    Addr retAddr = 0;
+    if (im.tarch == GuestArch::ARM64) {
+#if defined(_ARM64_)
+        if (!im.ctxValid || !im.refreshCtx()) {
+            im.lastError = "stepOver: cannot read context after call";
+            res.rc = -1;
+            res.pc = pc();
+            res.steps = im.steps;
+            return res;
+        }
+        retAddr = im.ctx.X[30];  // LR
+#else
+        res.rc = -4;
+        res.pc = pc();
+        res.steps = im.steps;
+        return res;
+#endif
+    } else {
+        const uint32_t sz = im.tarch == GuestArch::X86_32 ? 4 : 8;
+        if (!im.ctxValid || !readMem(im.curSp(), sz, retAddr) ||
+            retAddr == 0) {
+            im.lastError = "stepOver: cannot read return address at sp";
+            res.rc = -1;
+            res.pc = pc();
+            res.steps = im.steps;
+            return res;
+        }
+        if (im.tarch == GuestArch::X86_32) retAddr &= 0xFFFFFFFFull;
+    }
+    if (retAddr == 0) {
+        im.lastError = "stepOver: null return address";
         res.rc = -1;
         res.pc = pc();
         res.steps = im.steps;
         return res;
     }
-    // One-shot int3 at the return address. If the user already has a
-    // breakpoint there we do not add a second record — the run loop
-    // below recognizes the address either way.
+    // One-shot breakpoint at the return address. If the user already
+    // has a breakpoint there we do not add a second record — the run
+    // loop below recognizes the address either way.
     bool addedTemp = false;
     if (im.bpOrig.find(retAddr) == im.bpOrig.end()) {
         if (!addBreakpoint(retAddr)) {
@@ -2072,7 +3052,7 @@ DebugRunResult Win32DebuggerBackend::stepOver() {
         DebugRunResult r = run(0);
         if (r.rc == -6) {
             if (r.pc == retAddr && im.pendingTid == callTid) {
-                res.rc = 0;  // returned: rip rewound to retAddr
+                res.rc = 0;  // returned: pc rewound to retAddr
                 break;
             }
             continue;  // user/foreign bp — keep going
@@ -2102,17 +3082,33 @@ DebugRunResult Win32DebuggerBackend::stepOut() {
         res.rc = -1;
         return res;
     }
-    // [rsp] return-address heuristic: read the qword at rsp — for a
-    // frame reached via `call` it is the return address. Step until
-    // pc reaches it (bounded so a lost frame cannot spin forever).
+    // Return-address heuristic, per arch:
+    //   x86    : [sp] holds the return address for a `call` frame.
+    //   ARM64  : LR (x30) is the link/return register.
     uint64_t retAddr = 0;
-    if (!readMem(im.ctx.Rsp, 8, retAddr) || retAddr == 0) {
-        im.lastError = "stepOut: cannot read return address at rsp";
-        res.rc = -1;
+    if (im.tarch == GuestArch::ARM64) {
+#if defined(_ARM64_)
+        retAddr = im.ctx.X[30];
+        if (retAddr == 0) {
+            im.lastError = "stepOut: link register is null";
+            res.rc = -1;
+            return res;
+        }
+#else
+        res.rc = -4;
         return res;
+#endif
+    } else {
+        const uint32_t sz = im.tarch == GuestArch::X86_32 ? 4 : 8;
+        if (!readMem(im.curSp(), sz, retAddr) || retAddr == 0) {
+            im.lastError = "stepOut: cannot read return address at sp";
+            res.rc = -1;
+            return res;
+        }
+        if (im.tarch == GuestArch::X86_32) retAddr &= 0xFFFFFFFFull;
     }
     // Already there (e.g. stopped right at the return site)?
-    if (im.ctx.Rip == retAddr) {
+    if (pc() == retAddr) {
         res.rc = 0;
         return res;
     }
@@ -2150,9 +3146,11 @@ bool Win32DebuggerBackend::addBreakpoint(Addr addr) {
     Impl& im = *impl_;
     if (!im.alive || !im.hProcess) return false;
     if (im.bpOrig.count(addr)) return false;  // already known
-    uint8_t orig = 0;
+    const size_t blen = im.bpInsnLen();
+    const uint8_t* patch = im.bpInsnPatch();
+    std::array<uint8_t, 4> orig{};
     DWORD prot = 0;
-    if (!armBp(im.hProcess, addr, orig, prot)) {
+    if (!armBp(im.hProcess, addr, patch, blen, orig, prot)) {
         im.lastError = win32Err("addBreakpoint: VirtualProtectEx/WriteProcessMemory", GetLastError());
         return false;
     }
@@ -2175,12 +3173,12 @@ bool Win32DebuggerBackend::removeBreakpoint(Addr addr) {
         im.lastBpHit = 0;  // contract: any removal clears last hit
         return false;
     }
-    // Restore the byte only when still armed; a pendingRearm bp is
+    // Restore the bytes only when still armed; a pendingRearm bp is
     // already restored (its insn simply never ran — leaving it
     // disarmed is correct since the bp is gone).
     if (addrIn(im.bpArmed, addr)) {
         auto pi = im.bpProtect.find(addr);
-        disarmBp(im.hProcess, addr, oi->second,
+        disarmBp(im.hProcess, addr, oi->second, im.bpInsnLen(),
                  pi != im.bpProtect.end() ? pi->second
                                           : PAGE_EXECUTE_READ);
         vecErase(im.bpArmed, addr);
@@ -2199,11 +3197,12 @@ bool Win32DebuggerBackend::removeBreakpoint(Addr addr) {
 void Win32DebuggerBackend::clearBreakpoints() {
 #ifdef _WIN32
     Impl& im = *impl_;
+    const size_t blen = im.bpInsnLen();
     for (Addr a : im.bpArmed) {
         auto oi = im.bpOrig.find(a);
         auto pi = im.bpProtect.find(a);
         if (oi != im.bpOrig.end() && im.alive && im.hProcess) {
-            disarmBp(im.hProcess, a, oi->second,
+            disarmBp(im.hProcess, a, oi->second, blen,
                      pi != im.bpProtect.end() ? pi->second
                                               : PAGE_EXECUTE_READ);
         }
@@ -2218,14 +3217,7 @@ void Win32DebuggerBackend::clearBreakpoints() {
 
 std::vector<Addr> Win32DebuggerBackend::breakpoints() const {
 #ifdef _WIN32
-    // bpOrig keys = every known breakpoint (armed + hit-pending-rearm).
-    std::vector<Addr> out;
-    out.reserve(impl_->bpOrig.size());
-    for (const auto& [a, b] : impl_->bpOrig) {
-        (void)b;
-        out.push_back(a);
-    }
-    return out;
+    return impl_->bpArmed;
 #else
     return {};
 #endif
@@ -2243,7 +3235,11 @@ Addr Win32DebuggerBackend::lastBreakpointHit() const {
 
 bool Win32DebuggerBackend::supportsWatchpoints() const {
 #ifdef _WIN32
-    return true;  // DR0-DR3/DR7; limits documented in debugger.hpp
+    // x86 guests: DR0-DR3/DR7 (limits documented in debugger.hpp).
+    // ARM64: its hardware watchpoints are DBGWVR/DBGWCR context
+    // registers — a different mechanism that is NOT wired up, so the
+    // capability is honestly false there.
+    return impl_->tarch != GuestArch::ARM64;
 #else
     return false;
 #endif
@@ -2251,9 +3247,23 @@ bool Win32DebuggerBackend::supportsWatchpoints() const {
 
 bool Win32DebuggerBackend::supportsStepOver() const {
 #ifdef _WIN32
-    return true;  // E8 / FF /2 detect + return-address int3
+    // x86: E8 / FF /2 detect + return-address breakpoint.
+    // ARM64: minimal BL/BLR decode + LR return breakpoint.
+    return true;
 #else
     return false;
+#endif
+}
+
+std::string Win32DebuggerBackend::archName() const {
+#ifdef _WIN32
+    switch (impl_->tarch) {
+        case GuestArch::X86_32: return "x86-32";
+        case GuestArch::ARM64: return "aarch64";
+        default: return "x86-64";
+    }
+#else
+    return "";
 #endif
 }
 
@@ -2262,6 +3272,12 @@ bool Win32DebuggerBackend::addWatchpoint(Addr addr, uint32_t size,
 #ifdef _WIN32
     Impl& im = *impl_;
     if (!im.alive || !im.hProcess) return false;
+    if (im.tarch == GuestArch::ARM64) {
+        im.lastError =
+            "win32 watchpoint: hardware watchpoints are not supported "
+            "on aarch64 guests";
+        return false;
+    }
     // x86 DRs cannot express read-only data breakpoints.
     if (kind == WatchKind::Read) {
         im.lastError =
@@ -2395,10 +3411,11 @@ Win32DebuggerBackend::~Win32DebuggerBackend() {
 #ifdef _WIN32
     // Detach WITHOUT killing the debuggee. The public API always
     // returns with the debuggee suspended at a pending debug event, so
-    // the normal path is: restore every armed int3 byte, answer the
-    // pending event, DebugActiveProcessStop. If somehow no event is
-    // pending (defensive — e.g. open() failed mid-pump), inject a break
-    // first so restoration happens while threads are frozen.
+    // the normal path is: restore every armed breakpoint's bytes,
+    // answer the pending event, DebugActiveProcessStop. If somehow no
+    // event is pending (defensive — e.g. open() failed mid-pump),
+    // inject a break first so restoration happens while threads are
+    // frozen.
     Impl& im = *impl_;
     // Answer a pending event even when the process already exited —
     // the EXIT_PROCESS event still owes a ContinueDebugEvent.
@@ -2409,26 +3426,45 @@ Win32DebuggerBackend::~Win32DebuggerBackend() {
     if (!im.alive) return;
     if (!im.pending) {
         if (im.hProcess) DebugBreakProcess(im.hProcess);
-        DEBUG_EVENT ev{};
-        if (WaitForDebugEvent(&ev, 5000)) {
+        const DWORD deadline = GetTickCount() + 5000;
+        for (;;) {
+            DEBUG_EVENT ev{};
+            const DWORD now = GetTickCount();
+            const DWORD remain =
+                deadline > now ? deadline - now : 0;
+            if (remain == 0 || !WaitForDebugEvent(&ev, remain)) break;
+            if (ev.dwProcessId != im.pid) {
+                // Another still-attached debuggee's event — answer it
+                // inline; it must not become OUR pending event.
+                ContinueDebugEvent(
+                    ev.dwProcessId, ev.dwThreadId,
+                    ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT
+                        ? DBG_EXCEPTION_NOT_HANDLED
+                        : DBG_CONTINUE);
+                continue;
+            }
             im.pending = true;
             im.pendingTid = ev.dwThreadId;
             im.pendingStatus =
                 ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT &&
                         ev.u.Exception.ExceptionRecord.ExceptionCode !=
-                            EXCEPTION_BREAKPOINT
+                            EXCEPTION_BREAKPOINT &&
+                        ev.u.Exception.ExceptionRecord.ExceptionCode !=
+                            0x4000001Ful  // STATUS_WX86_BREAKPOINT
                     ? DBG_EXCEPTION_NOT_HANDLED
                     : DBG_CONTINUE;
             im.curTid = ev.dwThreadId;
             im.refreshCtx();
+            break;
         }
     }
     if (im.pending) {
+        const size_t blen = im.bpInsnLen();
         for (Addr a : im.bpArmed) {
             auto oi = im.bpOrig.find(a);
             auto pi = im.bpProtect.find(a);
             if (oi != im.bpOrig.end() && im.hProcess) {
-                disarmBp(im.hProcess, a, oi->second,
+                disarmBp(im.hProcess, a, oi->second, blen,
                          pi != im.bpProtect.end() ? pi->second
                                                   : PAGE_EXECUTE_READ);
             }

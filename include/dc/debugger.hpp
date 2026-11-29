@@ -388,9 +388,13 @@ struct Win32ImageInfo {
 // Win32DebuggerBackend — debugs REAL processes through the Win32 Debug
 // API (DebugActiveProcess / CreateProcess DEBUG_ONLY_THIS_PROCESS,
 // WaitForDebugEvent, ContinueDebugEvent, Get/SetThreadContext,
-// Read/WriteProcessMemory). x86-64 targets only; WOW64/ARM64 guests are
-// refused honestly at open(). Implemented in src/win32_debugger.cpp
-// (lib dc, _WIN32-guarded; open() fails cleanly elsewhere).
+// Read/WriteProcessMemory). Guests: x86-64 native, WOW64 32-bit x86
+// (Wow64Get/SetThreadContext + i386 register table), and ARM64 on
+// ARM64 hosts (brk #0 breakpoints, PSTATE.SS stepping — compile-verified
+// only, NOT yet exercised on ARM64 hardware). ARM64EC and x64-emulated
+// (Prism) guests are refused honestly at open(). Implemented in
+// src/win32_debugger.cpp (lib dc, _WIN32-guarded; open() fails cleanly
+// elsewhere).
 //
 // Contract mapping & honest limits (see debugger.hpp notes):
 //   * Single-threaded VIEW: the machine state exposed is the thread
@@ -404,28 +408,37 @@ struct Win32ImageInfo {
 //     is stronger than the emu backend's pc-match — it fires on ANY
 //     thread executing the address — but removal/exit always restores
 //     original bytes first.
-//   * stepN() is a real TF-flag (EFlags bit 8) single-step per
-//     instruction; steps() counts completed steps. run() continues
-//     until a breakpoint hit, a second-chance exception, or process
-//     exit — instruction counting is not observable through the Debug
-//     API, so maxSteps is accepted but NOT enforceable (documented).
-//   * stepOver() detects call instructions with a minimal prefix scan
-//     (E8 rel32 and FF /2 r/m64 — no full decoder, no Zydis dependency)
-//     and executes the call, then plants a one-shot int3 at the pushed
-//     return address and free-runs until that thread reaches it. Like
-//     the emu backends the whole step-over runs internally: user
-//     breakpoints inside the call are stepped over, not surfaced; a
-//     watchpoint hit or exception DOES surface (rc -5/-1/-3) mid-call.
-//     Non-call instructions degrade to a single step. A call that never
-//     returns runs until another stop — same unbounded contract as the
-//     emu engines.
-//   * stepOut() uses the x86-64 stack heuristic: the return address is
-//     read from [rsp] and the backend single-steps until pc reaches it
-//     (bounded; rc -2 on budget exhaustion). Same heuristic class as
-//     the emu backends' link-register step-out.
-//   * Watchpoints use the x86-64 debug registers (DR0-DR3/DR7). DRs
-//     are programmed on every debuggee thread: existing threads at
-//     addWatchpoint/clearWatchpoints time (Toolhelp snapshot), new
+//   * stepN() is a real single-step per instruction: EFlags.TF on x86
+//     guests (native and WOW64), PSTATE.SS on ARM64; steps() counts
+//     completed steps. run() continues until a breakpoint hit, a
+//     second-chance exception, or process exit — instruction counting
+//     is not observable through the Debug API, so maxSteps is accepted
+//     but NOT enforceable (documented).
+//   * stepOver() detects call instructions with a minimal decode (no
+//     full decoder, no Zydis dependency): x86 guests use a prefix scan
+//     (E8 rel32 and FF /2 r/m — the 32-bit scan correctly excludes the
+//     0x40-0x4F "REX" range, which is INC/DEC in i386 code) and ARM64
+//     uses a two-pattern A64 decode (BL imm26, BLR Xn). It then plants
+//     a one-shot breakpoint at the return address ([rsp]/[esp] on x86,
+//     pc+4 on ARM64 — BL/BLR write LR=pc+4) and free-runs until the
+//     CALLING thread reaches it. Like the emu backends the whole
+//     step-over runs internally: user breakpoints inside the call are
+//     stepped over, not surfaced; a watchpoint hit or exception DOES
+//     surface (rc -5/-1/-3) mid-call. Non-call instructions degrade to
+//     a single step. A call that never returns runs until another
+//     stop — same unbounded contract as the emu engines.
+//   * stepOut() uses the return-address heuristic per arch: [rsp]/[esp]
+//     on x86 guests, the link register x30/LR on ARM64 (the cleanest
+//     form — no memory read). Steps until pc reaches it (bounded; rc
+//     -2 on budget exhaustion). Same heuristic class as the emu
+//     backends' link-register step-out; on ARM64 x30 is caller-saved,
+//     so inside a function that has made calls it may name an INNER
+//     call's return, not this frame's — documented heuristic.
+//   * Watchpoints use the x86 debug registers (DR0-DR3/DR7) on both
+//     x86 guests — native via CONTEXT_DEBUG_REGISTERS, WOW64 via
+//     Wow64Get/SetThreadContext (watch addresses must fit 32 bits).
+//     DRs are programmed on every debuggee thread: existing threads
+//     at addWatchpoint/clearWatchpoints time (Toolhelp snapshot), new
 //     threads best-effort at CREATE_THREAD plus a re-arm at their
 //     first subsequent debug event of any kind (the kernel can
 //     discard DRs set on a not-yet-started thread — a thread that
@@ -438,10 +451,18 @@ struct Win32ImageInfo {
 //     (Dr6 records which slot, not the access type) so WatchHit.write
 //     reflects the armed kind. EXCEPTION_SINGLE_STEP with Dr6.B0-B3 set
 //     maps to rc -5; the watched access already completed (data
-//     breakpoints are traps, not faults).
+//     breakpoints are traps, not faults). ARM64 guests report
+//     supportsWatchpoints()==false: hardware watchpoints there are
+//     DBGWVR/DBGWCR context registers, a mechanism not wired up.
+//   * Breakpoints are software traps per arch: 0xCC int3 on x86,
+//     `brk #0` (0xD4200000, 4 bytes) on ARM64. The hit restores the
+//     original bytes, rewinds pc to the trap instruction (Exception-
+//     Address on both arches), and re-arms after the restored
+//     instruction single-steps.
 //   * reset(entry,args) cannot re-prime a real process: it records
-//     entry/args, clears breakpoints, sets rip=entry when entry!=0,
-//     and loads the first four SysV/Win64 args into rcx/rdx/r8/r9.
+//     entry/args, clears breakpoints, sets pc=entry when entry!=0,
+//     and loads args per ABI — rcx/rdx/r8/r9 (x86-64), pushed stack
+//     args (WOW64), x0..x3 (ARM64).
 //   * Symbols come from two lanes filled at open(): PE export-table
 //     parsing for EVERY loaded module (always attempted — needs only
 //     readable module files), plus dbghelp.dll PDB publics for the
@@ -470,18 +491,22 @@ public:
 
     // ---- IDebuggerBackend ----
     const char* name() const override { return "win32"; }
-    std::string archName() const override { return "x86-64"; }
+    // Guest arch detected at open(): "x86-64" (native), "x86-32"
+    // (WOW64 32-bit guest), or "aarch64" (ARM64 host only).
+    std::string archName() const override;
     // Real OS thread count (Toolhelp32 snapshot); 0 once the process
     // has exited.
     uint32_t threadCount() const override;
-    // x86-64 DR-register watchpoints on _WIN32 (max 4 slots; see the
-    // class notes for the honest limits). False elsewhere.
+    // x86 DR-register watchpoints on _WIN32 (max 4 slots; see the
+    // class notes for the honest limits). False on ARM64 guests
+    // (DBGWVR/DBGWCR not wired) and off-Windows.
     bool supportsWatchpoints() const override;
     bool supportsReverse() const override { return false; }
     // Call detection via prefix scan (E8 / FF /2) + return-address
     // breakpoint — see the class notes. False off-Windows.
     bool supportsStepOver() const override;
-    // [rsp] return-address heuristic (see class notes).
+    // Return-address heuristic ([rsp]/[esp] on x86, LR on ARM64 — see
+    // the class notes).
     bool supportsStepOut() const override { return true; }
     bool supportsBreakpoints() const override { return true; }
 

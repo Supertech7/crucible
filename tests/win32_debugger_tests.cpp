@@ -504,6 +504,98 @@ int main(int argc, char** argv) {
         killPid(pid);
     }
 
+    // ---- WOW64 (32-bit x86) launch: a SysWOW64 system binary ----
+    // whoami.exe/ping.exe are PE32 i386 images that run under WOW64 on
+    // any x64 Windows; at the initial debug stop they are suspended
+    // before entry, so the session can exercise arch detection, the
+    // i386 register table, WOW64 contexts, int3 breakpoints and
+    // DR-watchpoint capability reporting before the target exits.
+    {
+        const char* wow64Candidates[] = {
+            "C:\\Windows\\SysWOW64\\whoami.exe",
+            "C:\\Windows\\SysWOW64\\ping.exe",
+        };
+        // Try each candidate: a system binary can occasionally exit
+        // during WOW64 debug startup, so fall through to the next.
+        for (const char* wowExe : wow64Candidates) {
+            FILE* f = std::fopen(wowExe, "rb");
+            if (!f) continue;
+            std::fclose(f);
+            dc::Win32OpenParams p;
+            p.exePath = wowExe;
+            dc::Win32ImageInfo info;
+            auto opened = dc::Win32DebuggerBackend::open(p, info);
+            if (!opened) {
+                std::fprintf(stderr, "wow64 launch %s failed: %s\n",
+                             wowExe, opened.error.c_str());
+                continue;
+            }
+            {
+                dc::IDebuggerBackend& dbg = *opened.value;
+                CHECK(dbg.archName() == "x86-32");
+                CHECK(dbg.regDesc().size() == 40);  // i386 table
+                const int eipIdx = regIndex(dbg, "eip");
+                const int eaxIdx = regIndex(dbg, "eax");
+                const int espIdx = regIndex(dbg, "esp");
+                CHECK(eipIdx >= 0 && eaxIdx >= 0 && espIdx >= 0);
+                CHECK(dbg.pc() != 0);
+                CHECK(dbg.regValue(eipIdx) == dbg.pc());
+                CHECK(dbg.regValue(espIdx) != 0);
+                // WOW64 guests still get DR0-3 watchpoints (the
+                // WOW64_CONTEXT carries 32-bit Dr0-7).
+                CHECK(dbg.supportsWatchpoints());
+                CHECK(dbg.supportsStepOver());
+                uint64_t insn = 0;
+                CHECK(dbg.readMem(dbg.pc(), 4, insn));
+                // The WOW64 initial stop can be transitional: the
+                // thread may still be in 64-bit loader code and the
+                // WOW64_CONTEXT view not yet reflect the real 32-bit
+                // EIP. Single-step a few instructions into steady-state
+                // 32-bit execution before breakpoint testing.
+                for (int i = 0; i < 8; ++i) {
+                    dc::DebugRunResult w = dbg.stepN(1);
+                    if (w.rc != 0) break;
+                }
+                // int3 breakpoint + single-step through WOW64 context.
+                const dc::Addr pc0 = dbg.pc();
+                CHECK(dbg.addBreakpoint(pc0));
+                {
+                    uint64_t patchByte = 0;
+                    CHECK(dbg.readMem(pc0, 1, patchByte));
+                    (void)patchByte;
+                }
+                dc::DebugRunResult r = dbg.stepN(1);
+                if (r.rc != -6) {
+                    std::fprintf(stderr,
+                                 "wow64 bp step rc=%d pc=0x%llx err=%s\n",
+                                 r.rc, (unsigned long long)r.pc,
+                                 dbg.lastError().c_str());
+                }
+                CHECK(r.rc == -6);
+                CHECK(dbg.pc() == pc0);
+                CHECK(dbg.lastBreakpointHit() == pc0);
+                r = dbg.stepN(1);
+                if (r.rc != 0) {
+                    std::fprintf(stderr,
+                                 "wow64 post-bp step rc=%d pc=0x%llx "
+                                 "err=%s\n",
+                                 r.rc, (unsigned long long)r.pc,
+                                 dbg.lastError().c_str());
+                }
+                CHECK(r.rc == 0);
+                CHECK(dbg.pc() != pc0);
+                dbg.removeBreakpoint(pc0);
+                // EAX round-trip through the WOW64 context.
+                const uint8_t eaxBytes[8] = {0x78, 0x56, 0, 0, 0, 0, 0, 0};
+                CHECK(dbg.regWrite(eaxIdx, eaxBytes, 8));
+                CHECK(dbg.regValue(eaxIdx) == 0x5678);
+                // Detach: the target resumes and exits on its own.
+                opened.value.reset();
+                break;  // one successful WOW64 session is enough
+            }
+        }
+    }
+
     // ---- attach path: relaunch a child, attach by pid ----
     {
         dc::Win32OpenParams lp;

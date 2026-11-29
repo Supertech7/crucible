@@ -406,9 +406,10 @@ Json emuOpenMethod(ElfSession& sess, const std::string& elf,
 //   pid (number)            -> DebugActiveProcess attach
 //   exe|target|path (str)   -> CreateProcess DEBUG_ONLY_THIS_PROCESS
 //   args (string array)     -> extra command-line arguments (launch)
-// Honest limits (arch "x86-64" only): no watchpoints, no rewind,
-// stepOver -> rc -4, stepOut via [rsp] heuristic, run() cannot count
-// instructions (maxSteps unenforceable). x86/ARM64 guests are refused
+// Honest limits (guest arch auto-detected: "x86-64" native, "x86-32"
+// WOW64, "aarch64" on ARM64 hosts): no reverse, ARM64 guests also
+// lack watchpoints, run() cannot count instructions (maxSteps
+// unenforceable). ARM64EC and x64-emulated (Prism) guests are refused
 // at open with a clear error.
 Json emuOpenNativeMethod(ElfSession& sess, const std::string& elf,
                          const Json& params) {
@@ -443,7 +444,7 @@ Json emuOpenNativeMethod(ElfSession& sess, const std::string& elf,
     r.set("ok", Json::booleanV(true));
     r.set("session", Json::stringV(elf));
     r.set("backend", Json::stringV("win32"));
-    r.set("arch", Json::stringV("x86-64"));
+    r.set("arch", Json::stringV(opened.value->archName()));
     r.set("pid", Json::numberV(static_cast<double>(info.pid)));
     r.set("exe", Json::stringV(info.exePath));
     r.set("imageBase", Json::stringV(emuHex64(info.imageBase)));
@@ -481,7 +482,8 @@ Json emuStatusJson(IDebuggerBackend& s, int rc) {
         // shares the RISC-V a0 convention with RV32).
         const char* rn = (s.archName() == "rv32" || s.archName() == "rv64")
                              ? "a0"
-                             : s.archName() == "aarch64" ? "x0" : "rax";
+                             : s.archName() == "aarch64" ? "x0"
+                             : s.archName() == "x86-32" ? "eax" : "rax";
         const auto& descs = s.regDesc();
         for (size_t i = 0; i < descs.size(); ++i) {
             if (std::strcmp(descs[i].name, rn) == 0) {
