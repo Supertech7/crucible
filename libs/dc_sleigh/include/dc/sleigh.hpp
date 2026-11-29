@@ -152,7 +152,9 @@
 // .sla binary specs (a compiled "sla"+version-byte blob, an ELF
 // object, or any NUL-containing input is rejected up front by
 // binarySpecReason with a named diagnostic instead of garbage
-// line-numbered parse errors), every p-code op not listed above
+// line-numbered parse errors — NOTE: the compiled-.sla READER lives in
+// dc/sla.hpp (container + packed element/attribute inventory only; p-code
+// decode is not implemented)), every p-code op not listed above
 // (FLOAT_CEIL/FLOOR/ROUND, CPUI_*, CALLOTHER, MULTIEQUAL, etc. parse as
 // Unknown -> lift diagnostic), space-qualified LOAD/STORE
 // ('space:offset' varnode) forms, and 'define pcodeop'-declared user

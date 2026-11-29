@@ -56,6 +56,7 @@
 #include "dc/rtti.hpp"  // formatRttiMethodReport (--rtti vtable->fn section)
 #include "dc/plugin.hpp"
 #include "dc/sleigh.hpp"
+#include "dc/sla.hpp"
 #include "dc/x64_interp.hpp"
 
 #include <atomic>
@@ -845,6 +846,29 @@ int runImagePipeline(const CliOptions& opt,
             std::cerr << "error: --arch conflicts with --sleigh (the spec "
                          "defines the architecture)\n";
             return 2;
+        }
+        // Compiled .sla spec: the text parser rejects it up front, but
+        // the dc_sleigh .sla reader (dc/sla.hpp) can still inventory the
+        // file. Report what was parsed, then stop — p-code decode/lift
+        // from the packed element stream is not implemented yet.
+        {
+            std::ifstream slaProbe(opt.sleighPath, std::ios::binary);
+            char magic[4] = {};
+            slaProbe.read(magic, 4);
+            if (slaProbe.gcount() == 4 && magic[0] == 's' &&
+                magic[1] == 'l' && magic[2] == 'a') {
+                auto slaRes = dc::sleigh::parseSlaFile(opt.sleighPath);
+                if (!slaRes) {
+                    std::cerr << "error: --sleigh " << opt.sleighPath
+                              << ": compiled .sla spec — " << slaRes.error
+                              << "\n";
+                    return 1;
+                }
+                std::cerr << "sleigh: " << opt.sleighPath << ": "
+                          << slaRes->describe()
+                          << " — p-code decode not yet supported\n";
+                return 1;
+            }
         }
         auto specRes = opt.sleighCspecPath.empty()
             ? dc::sleigh::parseSleighSpecFile(opt.sleighPath)

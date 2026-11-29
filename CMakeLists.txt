@@ -2466,9 +2466,17 @@ add_test(NAME dc_unpack_tests COMMAND dc_unpack_tests)
 # ===========================================================================
 add_library(dc_sleigh STATIC
     libs/dc_sleigh/src/sleigh.cpp
-    libs/dc_sleigh/src/sleigh_backend.cpp)
+    libs/dc_sleigh/src/sleigh_backend.cpp
+    libs/dc_sleigh/src/sla.cpp
+    libs/dc_sleigh/third_party/miniz/miniz.c
+    libs/dc_sleigh/third_party/miniz/miniz_tinfl.c
+    libs/dc_sleigh/third_party/miniz/miniz_tdef.c)
 target_include_directories(dc_sleigh PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/libs/dc_sleigh/include)
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/dc_sleigh/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/dc_sleigh/third_party/miniz)
+# .sla v4 payloads are zlib streams; miniz provides inflate (and deflate
+# for tests). ZIP archive APIs are unused — keep them out.
+target_compile_definitions(dc_sleigh PUBLIC MINIZ_NO_ARCHIVE_APIS)
 target_link_libraries(dc_sleigh PUBLIC dc_arch)
 
 add_executable(dc_sleigh_tests tests/sleigh_tests.cpp)

@@ -8,6 +8,9 @@
 // now, see BUILD notes in libs/dc_sleigh).
 
 #include "dc/sleigh.hpp"
+#include "dc/sla.hpp"
+
+#include "miniz.h"  // mz_compress2 — builds the synthetic .sla fixture
 
 #include <chrono>
 #include <cstdint>
@@ -2767,6 +2770,274 @@ void testCspecPointerSizeCheck() {
     CHECK(noPtr.ok);
 }
 
+// ---------------------------------------------------------------------------
+// .sla compiled-spec reader tests (dc/sla.hpp)
+// ---------------------------------------------------------------------------
+//
+// The fixture below is SYNTHETIC: a hand-built packed-element stream
+// written by SlaWriter, which mirrors PackedEncode.java's wire format
+// (verified against Ghidra source — see dc/sla.hpp). It is NOT a real
+// Ghidra-produced .sla; no real .sla fixture exists in this repo. The
+// writer exists so the test exercises the same byte-level contract the
+// reader documents, and mz_compress2 produces a genuine zlib stream for
+// the v4 path.
+
+struct SlaWriter {
+    std::string out;
+    void header(uint8_t kind, uint32_t id) {
+        if (id > 0x1f) {
+            out.push_back(static_cast<char>(kind | 0x20 | (id >> 7)));
+            out.push_back(static_cast<char>((id & 0x7f) | 0x80));
+        } else {
+            out.push_back(static_cast<char>(kind | id));
+        }
+    }
+    void open(uint32_t id) { header(0x40, id); }
+    void close(uint32_t id) { header(0x80, id); }
+    // 7-bit big-endian integer payload (PackedEncode.writeInteger,
+    // minimal length — decoder accepts any consistent length).
+    void putInt(uint8_t typeCode, uint64_t v) {
+        uint8_t groups[10];
+        int n = 0;
+        uint64_t t = v;
+        while (t && n < 10) {
+            groups[n++] = static_cast<uint8_t>(t & 0x7f);
+            t >>= 7;
+        }
+        out.push_back(static_cast<char>((typeCode << 4) | n));
+        for (int i = n - 1; i >= 0; --i)
+            out.push_back(static_cast<char>(groups[i] | 0x80));
+    }
+    void attrU(uint32_t id, uint64_t v) { header(0xc0, id); putInt(4, v); }
+    void attrS(uint32_t id, int64_t v) {
+        header(0xc0, id);
+        if (v < 0) putInt(3, static_cast<uint64_t>(-(v + 1)) + 1);
+        else putInt(2, static_cast<uint64_t>(v));
+    }
+    void attrB(uint32_t id, bool v) {
+        header(0xc0, id);
+        out.push_back(static_cast<char>(0x10 | (v ? 1 : 0)));
+    }
+    void attrStr(uint32_t id, std::string_view s) {
+        header(0xc0, id);
+        putInt(7, s.size());
+        out.append(s);
+    }
+    void attrSpaceIdx(uint32_t id, uint64_t idx) {  // typecode 5
+        header(0xc0, id);
+        putInt(5, idx);
+    }
+    void attrSpecial(uint32_t id, uint32_t code) {  // typecode 6
+        header(0xc0, id);
+        out.push_back(static_cast<char>((6 << 4) | code));
+    }
+};
+
+// Packed payload shared by the v3 (raw) and v4 (zlib) fixtures.
+std::string makeSlaPacked() {
+    SlaWriter w;
+    w.open(33);  // <sleigh>
+    w.attrS(34, 4);     // version = 4
+    w.attrB(35, false); // bigendian = false
+    w.attrS(36, 4);     // align = 4
+    w.attrU(37, 0);     // uniqbase = 0
+    w.attrU(39, 0);     // uniqmask = 0
+    w.attrU(40, 2);     // numsections = 2
+    w.open(35);  // <sourcefiles>
+    w.open(36);  // <sourcefile>
+    w.attrStr(12, "synthetic.slaspec");
+    w.close(36);
+    w.close(35);
+    w.open(34);  // <spaces>
+    w.attrStr(41, "ram");  // defaultspace
+    w.open(45); w.close(45);  // <space_other/> (required, content skipped)
+    w.open(37);  // <space> "ram"
+    w.attrStr(12, "ram");
+    w.attrS(9, 1);    // index
+    w.attrS(15, 8);   // size
+    w.attrS(43, 4);   // wordsize
+    w.close(37);
+    w.open(46);  // <space_unique> "unique"
+    w.attrStr(12, "unique");
+    w.attrS(9, 0x2000);
+    w.attrS(15, 8);
+    w.attrS(43, 8);
+    w.close(46);
+    w.close(34);
+    w.open(38);  // <symbol_table>
+    w.open(71);  // <subtable_sym> "instruction"
+    w.attrStr(12, "instruction");
+    w.open(69); w.attrStr(12, "add"); w.close(69);  // <start_sym>
+    w.open(69); w.attrStr(12, "sub"); w.close(69);
+    w.close(71);
+    w.open(20);  // <constructor> "add" (p-code body NOT exercised here)
+    w.attrStr(12, "add");
+    w.open(28); w.attrStr(12, "tmp"); w.close(28);  // <var>
+    w.open(12);  // <operand_exp> — exercise space/special-space attrs
+    w.attrSpaceIdx(4, 1);   // space -> address-space index 1 ("ram")
+    w.attrSpecial(6, 0);    // off -> special space code 0 (stack)
+    w.close(12);
+    w.close(20);
+    w.open(16); w.close(16);  // <decision> — unnamed: not a symbol
+    w.close(38);
+    w.close(33);
+    return w.out;
+}
+
+// Wrap a packed payload as a .sla file image. version==4 zlib-compresses
+// (real deflate via miniz); 1-3 store raw (documented inference).
+std::vector<uint8_t> makeSlaFile(uint32_t version = 4) {
+    const std::string packed = makeSlaPacked();
+    std::vector<uint8_t> file = {'s', 'l', 'a', static_cast<uint8_t>(version)};
+    if (version == 4) {
+        mz_ulong bound = mz_compressBound(packed.size());
+        std::vector<uint8_t> comp(bound);
+        mz_ulong clen = bound;
+        int rc = mz_compress2(comp.data(), &clen,
+                              reinterpret_cast<const unsigned char*>(
+                                  packed.data()),
+                              packed.size(), 9);
+        CHECK(rc == MZ_OK);
+        CHECK(clen <= bound);
+        comp.resize(clen);
+        file.insert(file.end(), comp.begin(), comp.end());
+    } else {
+        file.insert(file.end(), packed.begin(), packed.end());
+    }
+    return file;
+}
+
+void testSlaReader() {
+    const auto fileBytes = makeSlaFile(4);
+    auto r = dc::sleigh::parseSla(
+        std::string_view(reinterpret_cast<const char*>(fileBytes.data()),
+                         fileBytes.size()));
+    CHECK(r.ok);
+    if (!r) {
+        std::fprintf(stderr, "sla v4 parse failed: %s\n", r.error.c_str());
+        return;
+    }
+    const dc::sleigh::SlaFile& f = r.value;
+    CHECK(f.version == 4);
+    CHECK(f.zlibCompressed);
+    CHECK(f.specVersion == 4);
+    CHECK(!f.bigEndian);
+    CHECK(f.align == 4);
+    CHECK(f.numSections == 2);
+    CHECK(f.defaultSpace == "ram");
+    CHECK(f.packedBytes == makeSlaPacked().size());
+    CHECK(f.elementTotal == 15);
+    CHECK(f.elementCounts.count(33) == 1);
+    CHECK(f.elementCounts.count(71) == 1);
+    CHECK(f.attrCounts.count(12) == 1);
+    CHECK(f.attrCounts.at(12) >= 6);  // name attrs
+
+    // Spaces.
+    CHECK(f.spaces.size() == 2);
+    CHECK(f.spaces[0].name == "ram");
+    CHECK(f.spaces[0].index == 1);
+    CHECK(f.spaces[0].kind == "space");
+    CHECK(f.spaces[1].name == "unique");
+    CHECK(f.spaces[1].index == 0x2000);
+    CHECK(f.spaces[1].kind == "space_unique");
+
+    // Sourcefiles.
+    CHECK(f.sourceFileCount == 1);
+
+    // Symbols: every named element under <symbol_table>, in order.
+    // Expected names: instruction, add, sub (subtable), add (ctor), tmp.
+    CHECK(f.symbols.size() == 5);
+    if (f.symbols.size() == 5) {
+        CHECK(f.symbols[0].name == "instruction");
+        CHECK(f.symbols[0].kind == "subtable_sym");
+        CHECK(f.symbols[1].name == "add");
+        CHECK(f.symbols[1].kind == "start_sym");
+        CHECK(f.symbols[2].name == "sub");
+        CHECK(f.symbols[3].name == "add");
+        CHECK(f.symbols[3].kind == "constructor");
+        CHECK(f.symbols[4].name == "tmp");
+        CHECK(f.symbols[4].kind == "var");
+    }
+
+    // describe() is the diagnostic inventory line.
+    const std::string d = f.describe();
+    CHECK(d.find("sla v4") != std::string::npos);
+    CHECK(d.find("zlib") != std::string::npos);
+    CHECK(d.find("5 symbols") != std::string::npos);
+    CHECK(d.find("2 spaces") != std::string::npos);
+
+    // Name tables resolve known ids.
+    CHECK(std::string(dc::sleigh::slaElementName(38)) == "symbol_table");
+    CHECK(std::string(dc::sleigh::slaAttrName(12)) == "name");
+    CHECK(dc::sleigh::slaElementName(9999)[0] == '\0');
+
+    // v3 raw-packed path (unverified-vs-Ghidra but implemented).
+    const auto raw3 = makeSlaFile(3);
+    auto r3 = dc::sleigh::parseSla(
+        std::string_view(reinterpret_cast<const char*>(raw3.data()),
+                         raw3.size()));
+    CHECK(r3.ok);
+    if (r3.ok) {
+        CHECK(r3.value.version == 3);
+        CHECK(!r3.value.zlibCompressed);
+        CHECK(r3.value.symbols.size() == 5);
+    } else {
+        std::fprintf(stderr, "sla v3 parse failed: %s\n", r3.error.c_str());
+    }
+}
+
+void testSlaRejections() {
+    auto reject = [](std::string_view bytes, const char* what) {
+        auto r = dc::sleigh::parseSla(bytes);
+        CHECK(!r.ok);
+        if (r.ok) std::fprintf(stderr, "expected reject: %s\n", what);
+    };
+
+    reject("", "empty");
+    reject("sl", "short");
+    reject("xyz\x04", "bad magic");
+    reject(std::string_view("sla\x05", 4), "version 5 too new");
+    reject(std::string_view("sla\x00", 4), "version 0");
+    // v4 with non-zlib payload.
+    reject(std::string_view("sla\x04not-a-zlib-stream", 23), "bad zlib");
+    // v3 with garbage packed payload (0x00 is an invalid token byte).
+    {
+        std::string bad = "sla\x03";
+        bad.push_back('\x00');
+        reject(bad, "NUL token");
+    }
+    // v3 with unterminated <sleigh>.
+    {
+        SlaWriter w;
+        w.open(33);
+        std::string bad = "sla\x03" + w.out;
+        reject(bad, "unterminated element");
+    }
+    // v3 with attribute outside an element.
+    {
+        SlaWriter w;
+        w.attrU(34, 4);  // attr with no open element
+        std::string bad = "sla\x03" + w.out;
+        reject(bad, "attr outside element");
+    }
+    // v3 with mismatched element end.
+    {
+        SlaWriter w;
+        w.open(33);
+        w.open(34);
+        w.close(33);  // wrong id
+        std::string bad = "sla\x03" + w.out;
+        reject(bad, "mismatched end");
+    }
+    // Valid packed stream but no <sleigh> root.
+    {
+        SlaWriter w;
+        w.open(34); w.close(34);
+        std::string bad = "sla\x03" + w.out;
+        reject(bad, "missing sleigh root");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2802,6 +3073,8 @@ int main() {
     testAddrsize64();
     testBinarySpecRejection();
     testCspecPointerSizeCheck();
+    testSlaReader();
+    testSlaRejections();
 
     if (failures == 0) {
         std::printf("sleigh_tests: all checks passed\n");
