@@ -77,17 +77,39 @@
 //   <OP>(<dst>, <args...>)                 call form for value ops
 //   STORE(<addr>, <val>)                   memory write
 //   BRANCH(<target>)                       unconditional branch
+//   BRANCHIND(<target>)                    indirect branch (same lift as
+//                                          BRANCH: Imm -> Jump, else
+//                                          IndirectJump)
+//   CBRANCH(<cond>, <target>)              conditional branch ->
+//                                          TermKind::CondJump (target must
+//                                          be a constant; non-constant
+//                                          targets are a lift diagnostic —
+//                                          the IR has no conditional
+//                                          indirect terminator)
 //   CALL(<target>[, <args...>])            call marker
 //   CALLIND(<target>[, <args...>])         indirect call marker
 //   RETURN(<value>)                        return marker
 // <atom> is a number, an identifier, or a parenthesized nested op call.
-// Op names are the standard p-code spellings (COPY LOAD STORE INT_ADD
-// INT_SUB INT_MULT INT_DIV INT_SDIV INT_REM INT_SREM INT_NEGATE INT_NOT
-// INT_AND INT_OR INT_XOR INT_EQUAL INT_NOTEQUAL INT_LESS INT_SLESS
-// INT_LESSEQUAL INT_SLESSEQUAL INT_ZEXT INT_SEXT INT_LEFT INT_RIGHT
-// INT_SRIGHT BOOL_AND BOOL_OR BOOL_XOR BOOL_NEGATE BRANCH CALL CALLIND
-// RETURN). Unknown op names parse into POp::Unknown and fail at lift
-// time with a diagnostic — never a silent miscompile.
+// Op names are the standard p-code spellings. Mapped ops (see POp below):
+//   COPY LOAD STORE
+//   INT_ADD INT_SUB INT_MULT INT_DIV INT_SDIV INT_REM INT_SREM
+//   INT_NEGATE INT_NOT INT_2COMP INT_AND INT_OR INT_XOR
+//   INT_EQUAL INT_NOTEQUAL INT_LESS INT_SLESS INT_LESSEQUAL INT_SLESSEQUAL
+//   INT_ZEXT INT_SEXT INT_LEFT INT_RIGHT INT_SRIGHT
+//   INT_CARRY INT_SCARRY INT_SBORROW
+//   POPCOUNT LZCOUNT PIECE SUBPIECE
+//   INT2FLOAT FLOAT2FLOAT TRUNC
+//   FLOAT_ADD FLOAT_SUB FLOAT_MULT FLOAT_DIV FLOAT_NEG FLOAT_ABS
+//   FLOAT_SQRT FLOAT_EQUAL FLOAT_NOTEQUAL FLOAT_LESS FLOAT_LESSEQUAL
+//   FLOAT_NAN
+//   BOOL_AND BOOL_OR BOOL_XOR BOOL_NEGATE
+//   BRANCH BRANCHIND CBRANCH CALL CALLIND RETURN
+// Everything else parses into POp::Unknown and fails at lift time with a
+// diagnostic — never a silent miscompile. Deliberately unmapped (no
+// matching dc IR op): FLOAT_CEIL FLOAT_FLOOR FLOAT_ROUND (no floor/ceil/
+// round-to-nearest UnOp), MULTIEQUAL/CALLOTHER/CPOOLREF/NEW/INDIRECT
+// (internal analysis ops, not spec-level), CPUI_*/PUSHDATA, and the
+// space-qualified LOAD/STORE ('space:offset' varnode) forms.
 // A constructor is bound to the pattern of the SAME NAME (matched after
 // the whole spec is parsed, so order does not matter). Constructors
 // without a same-named pattern are a parse error.
@@ -109,7 +131,8 @@
 // substitution inside define statements, context-dependent
 // constructors, delayed slots, endianness-per-field overrides, .sla
 // binary specs, constructor arguments other than bare field names, and
-// every p-code op not listed (INT_CARRY, FLOAT_*, CPUI_*, etc. parse as
+// every p-code op not listed above (FLOAT_CEIL/FLOOR/ROUND, CPUI_*,
+// CALLOTHER, MULTIEQUAL, etc. parse as
 // Unknown -> lift diagnostic). The imaginary `define register <name>
 // {...}` / `define register <name> : ...` forms are NOT valid SLEIGH
 // and are rejected like any other unsupported define.
@@ -181,15 +204,71 @@
 //     2-byte register operand -> 2-byte LOAD/STORE).
 //   * INT_DIV/INT_REM map to unsigned DivU/RemU; INT_SDIV/INT_SREM to
 //     signed Div/Rem (p-code convention). INT_LESS/LESSEQUAL unsigned,
-//     INT_SLESS/SLESSEQUAL signed.
+//     INT_SLESS/SLESSEQUAL signed. EDGE SEMANTICS (deliberate): p-code
+//     leaves division-by-zero, INT_MIN/-1, and shift counts >= operand
+//     width ARCHITECTURE-DEFINED. The translator emits the plain dc IR
+//     BinOp (Div/DivU/Rem/RemU/Shl/Shr/Sar) with NO guard or masking —
+//     runtime behavior is whatever the dc IR consumer implements (the
+//     emitter's C-like semantics), identical to how dc_arm/dc_x86 lift
+//     their own divide/shift instructions. Comparisons keep p-code
+//     sign conventions (S-prefixed = signed).
 //   * INT_ZEXT/INT_SEXT target width = destination var size*8 bits;
 //     INT_LEFT/INT_RIGHT/INT_SRIGHT -> Shl/Shr/Sar.
+//   * INT_NEGATE -> BitNot (~v0) and INT_2COMP -> Neg (-v0), matching
+//     the Ghidra p-code reference (INT_NOT, a non-standard spelling,
+//     is accepted as a BitNot alias).
+//   * INT_CARRY -> Flag(CarryAdd), INT_SCARRY -> Flag(OverflowAdd),
+//     INT_SBORROW -> Flag(OverflowSub): the IR Flag node yields the
+//     1-bit carry/overflow result. NOTE: p-code computes the carry at
+//     the DESTINATION varnode's width; the IR Flag ops have no explicit
+//     width and evaluate at the operand width — an approximation that
+//     only differs for varnodes narrower/wider than their operands.
+//   * POPCOUNT -> CPop, LZCOUNT -> Clz (UnOp). Both are
+//     architecture-defined at input 0 (p-code: count is the varnode
+//     width; dc IR: whatever the consumer's clz/popcount does — the
+//     RISC-V-derived helpers return the operand width).
+//   * PIECE(hi, lo) -> Concat(hi, lo): input0 is the MOST significant
+//     piece per the p-code reference. SUBPIECE(v, n) ->
+//     Extract(v, loBit = n*8, width = dst var size*8): n is the count of
+//     least-significant BYTES to drop and MUST be an Imm constant (the
+//     p-code spec requires a constant); non-constant n is a lift
+//     diagnostic. Endianness needs no special handling: the decode path
+//     already normalizes the token to an integer value, and SUBPIECE
+//     drops low-order bytes of that value.
+//   * FLOAT_* width rule: FLOAT_ADD/SUB/MULT/DIV/NEG/ABS/SQRT/EQUAL/
+//     NOTEQUAL/LESS/LESSEQUAL/NAN take their precision from the FIRST
+//     OPERAND varnode's declared sizeBytes (4 -> *S single, 8 -> *D
+//     double); when the operand is not a named var the destination
+//     var's sizeBytes is used instead. Any other width (x87 10/12/16-
+//     byte extended, or 0) is a lift diagnostic. FLOAT values are raw
+//     IEEE-754 bit patterns in ordinary Reg nodes — the IR has no
+//     separate FP register file for sleigh vars.
+//       - FLOAT_NEG -> Xor with the sign-bit mask; FLOAT_ABS -> And
+//         with the exponent/mantissa mask (exact on IEEE-754 bits,
+//         NaN payloads preserved — matches p-code "opposite sign" /
+//         "absolute value" semantics).
+//       - FLOAT_NOTEQUAL -> Or(FLt(a,b), FLt(b,a)): p-code returns
+//         FALSE when either input is NaN; the ordered-less-than pair
+//         reproduces that exactly (FEq alone cannot express it).
+//       - FLOAT_NAN -> Ne(And(FClass(x), 0x300), 0): the IR FClass
+//         RISC-V-style bitmask sets bits 8/9 for sNaN/qNaN.
+//       - FLOAT_CEIL/FLOOR/ROUND have NO dc IR op and stay Unknown.
+//   * INT2FLOAT(d, s): signed int -> float. dst size 4 -> FCvtSW
+//     (int32->f32), 8 -> FCvtDW (int32->f64). The integer side is
+//     assumed 32-bit: a Var operand wider than 4 bytes is a lift
+//     diagnostic (the IR has no int64->float conversion).
+//     FLOAT2FLOAT(d, s): source width from s's varnode size (fallback:
+//     dst width -> Copy); 4->8 = FCvtDS, 8->4 = FCvtSD.
+//     TRUNC(d, s): float -> signed int, round toward zero — FCvtWS
+//     (f32) / FCvtWD (f64), matching the IR's fcvtz semantics exactly.
+//     The IR result is always 32-bit; a destination varnode wider than
+//     4 bytes is a lift diagnostic.
 //   * BRANCH(t): Imm target -> TermKind::Jump{target=imm}; otherwise
-//     IndirectJump{targetExpr}. CALL/CALLIND -> Stmt::makeCall with the
-//     translated callee + trailing args. RETURN(v) -> TermKind::Return
-//     with retVal = translated v (approximation: p-code RETURN carries
-//     the return ADDRESS space in real SLEIGH; we treat the operand as
-//     the return value expression — documented, revisit with real specs).
+//     IndirectJump{targetExpr}. BRANCHIND(t) uses the same mapping
+//     (a constant offset is a valid direct target). CBRANCH(cond, t):
+//     cond -> TermKind::CondJump{cond, target, fallthrough=pc+len};
+//     the target MUST be Imm — the IR has no conditional indirect
+//     terminator, so anything else is a lift diagnostic.
 //   * Statements after a terminator are still emitted; the LAST
 //     terminator-kind statement wins. Multi-exit constructors are out
 //     of scope for v2.
@@ -211,9 +290,9 @@
 //
 // ROADMAP (next slices)
 // ---------------------
-//  1. Remaining p-code ops (INT_CARRY family, FLOAT_*, CPUI_*,
-//     MULTIEQUAL, PUSHDATA) + per-space LOAD/STORE addressing
-//     ('space:offset' varnode syntax in constructors).
+//  1. Remaining p-code ops (FLOAT_CEIL/FLOOR/ROUND need new IR ops,
+//     CPUI_*, CALLOTHER, MULTIEQUAL, PUSHDATA) + per-space LOAD/STORE
+//     addressing ('space:offset' varnode syntax in constructors).
 //  2. Constructor argument lists + context (size=) matching so real
 //     Ghidra .slaspec/.sinc files parse unmodified; .cspec calling
 //     conventions to fill ArchInfo::conv.
@@ -394,10 +473,24 @@ enum class POp : uint32_t {
     Unknown,
     Copy, Load, Store,
     IntAdd, IntSub, IntMult, IntDiv, IntSDiv, IntRem, IntSRem,
-    IntNegate, IntNot, IntAnd, IntOr, IntXor,
+    // NOTE: p-code INT_NEGATE is BITWISE NOT (~v0) and INT_2COMP is
+    // arithmetic negation (-v0) — verified against the Ghidra p-code
+    // reference. This matches the IR names (BitNot vs Neg); v2 had them
+    // backwards relative to Ghidra semantics and was fixed in v4.
+    // INT_NOT is not a real p-code op; it is accepted as an alias for
+    // the same BitNot mapping.
+    IntNegate, IntNot, Int2Comp,
+    IntAnd, IntOr, IntXor,
     IntEqual, IntNotEqual,
     IntLess, IntSLess, IntLessEqual, IntSLessEqual,
     IntZExt, IntSExt, IntLeft, IntRight, IntSRight,
+    IntCarry, IntSCarry, IntSBorrow,
+    PopCount, LZCount,
+    Piece, SubPiece,
+    Int2Float, Float2Float, Trunc,
+    FloatAdd, FloatSub, FloatMult, FloatDiv,
+    FloatNeg, FloatAbs, FloatSqrt,
+    FloatEqual, FloatNotEqual, FloatLess, FloatLessEqual, FloatNan,
     BoolAnd, BoolOr, BoolXor, BoolNegate,
     Branch, Call, CallInd, Return,
     UserOp,
@@ -429,7 +522,9 @@ enum class PStmtKind : uint8_t {
     LocalDecl,  // optional init -> Assign at that program point
     Assign,     // dst = expr
     Store,      // STORE(addrExpr, valArg)
-    Branch,     // BRANCH(target)
+    Branch,     // BRANCH / BRANCHIND (target)
+    CBranch,    // CBRANCH(cond, target): cond -> expr (Copy-wrapped),
+                // target -> storeVal (PArg, must be Imm at lift)
     Call,       // CALL / CALLIND (callee + callArgs)
     Return,     // RETURN(value)
 };

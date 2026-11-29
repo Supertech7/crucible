@@ -445,7 +445,7 @@ std::string makeCtorSpec(const char* endian) {
           t = LOAD(tmp);
         }
         define constructor bad {
-          t = INT_CARRY(rs, imm);
+          t = FLOAT_CEIL(rs);
         }
     )";
 }
@@ -479,12 +479,13 @@ void testParseConstructors() {
     CHECK(add->vars[0].fieldName == "rd");
     CHECK(add->vars[2].fieldName == "rt");
 
-    // 'bad' ctor parsed INT_CARRY as Unknown (lift-time diagnostic).
+    // 'bad' ctor parsed FLOAT_CEIL as Unknown (no dc IR ceil op ->
+    // lift-time diagnostic).
     const auto* bad = s.constructorByName("bad");
     CHECK(bad != nullptr);
     CHECK(bad->stmts.size() == 1);
     CHECK(bad->stmts[0].expr.op == dc::sleigh::POp::Unknown);
-    CHECK(bad->stmts[0].expr.opName == "INT_CARRY");
+    CHECK(bad->stmts[0].expr.opName == "FLOAT_CEIL");
 
     // lw ctor: local tmp + implicit temp t; imm is OperandImm.
     const auto* lw = s.constructorByName("lw");
@@ -690,7 +691,7 @@ void testLiftEndToEnd() {
         }
     }
 
-    // --- bad (INT_CARRY): parse OK, lift diagnostic + marker fallback ----
+    // --- bad (FLOAT_CEIL): parse OK, lift diagnostic + marker fallback -
     std::vector<uint8_t> b4;
     emitLe(b4, itypeWord(36, 1, 2, 0));
     auto dec4 = backend.decode(b4, 0x1030);
@@ -699,7 +700,7 @@ void testLiftEndToEnd() {
         auto lb = backend.liftDecodedResult(*dec4);
         CHECK(!lb.ok);
         if (!lb.ok)
-            CHECK(lb.error.find("INT_CARRY") != std::string::npos);
+            CHECK(lb.error.find("FLOAT_CEIL") != std::string::npos);
         // liftDecoded still emits the opaque marker, never a miscompile.
         auto lm = backend.liftDecoded(*dec4);
         CHECK(lm.stmts.size() == 1);
@@ -1096,6 +1097,352 @@ void testExtensionWidths() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// v4: expanded p-code op coverage — INT carry/popcount/piece family,
+// FLOAT_* family, float<->int conversions, CBRANCH/BRANCHIND.
+// ---------------------------------------------------------------------------
+
+// One token `t` (op:8 a:8 b:8 c:8) and one pattern+constructor per op
+// fix value. Fields a/b are register operands (synthetic ids 0x7000/1).
+std::string makeOpSpec() {
+    std::string s = R"(
+define endian = little
+define addrsize = 32
+
+define token t offset=0 size=4 {
+  op : 8
+  a  : 8
+  b  : 8
+  c  : 8
+}
+)";
+    struct Entry { int op; const char* name; const char* body; };
+    const Entry entries[] = {
+        // INT remainder / edge-semantics pins.
+        {1, "int_carry",   "t = INT_CARRY(a, b);"},
+        {2, "int_scarry",  "t = INT_SCARRY(a, b);"},
+        {3, "int_sborrow", "t = INT_SBORROW(a, b);"},
+        {4, "int_2comp",   "t = INT_2COMP(a);"},
+        {5, "int_negate",  "t = INT_NEGATE(a);"},   // p-code: bitwise ~
+        {6, "popcount",    "t = POPCOUNT(a);"},
+        {7, "lzcount",     "t = LZCOUNT(a);"},
+        {8, "piece",       "t = PIECE(a, b);"},
+        {9, "subpiece",
+         "local lo : 2\n  lo = SUBPIECE(a, 1);"},
+        // Conversion ops.
+        {10, "int2float_s", "local fs : 4\n  fs = INT2FLOAT(a);"},
+        {11, "int2float_d", "local fd : 8\n  fd = INT2FLOAT(a);"},
+        {12, "int2float_wide",
+         "local big : 8\n  local fs : 4\n  fs = INT2FLOAT(big);"},
+        {13, "float2float_sd",
+         "local fs : 4\n  local fd : 8\n  fd = FLOAT2FLOAT(fs);"},
+        {14, "float2float_ds",
+         "local fs : 4\n  local fd : 8\n  fs = FLOAT2FLOAT(fd);"},
+        {15, "float2float_same",
+         "local fs : 4\n  local fs2 : 4\n  fs2 = FLOAT2FLOAT(fs);"},
+        {16, "trunc_s",
+         "local fs : 4\n  local it : 4\n  it = TRUNC(fs);"},
+        {17, "trunc_d",
+         "local fd : 8\n  local it : 4\n  it = TRUNC(fd);"},
+        {18, "trunc_wide",
+         "local fd : 8\n  local it8 : 8\n  it8 = TRUNC(fd);"},
+        // FLOAT arithmetic / comparisons / unary.
+        {19, "float_arith",
+         "local fs : 4\n  local fd : 8\n"
+         "  fs = FLOAT_ADD(fs, fs);\n"
+         "  fd = FLOAT_SUB(fd, fd);\n"
+         "  fs = FLOAT_MULT(fs, fs);\n"
+         "  fd = FLOAT_DIV(fd, fd);"},
+        {20, "float_cmp",
+         "local fs : 4\n  local fd : 8\n  local gd : 8\n"
+         "  fs = FLOAT_EQUAL(fs, fs);\n"
+         "  fd = FLOAT_LESS(fd, fd);\n"
+         "  fs = FLOAT_LESSEQUAL(fs, fs);\n"
+         "  fd = FLOAT_NOTEQUAL(fd, gd);"},
+        {21, "float_un",
+         "local fs : 4\n  local fd : 8\n"
+         "  fs = FLOAT_NEG(fs);\n"
+         "  fd = FLOAT_ABS(fd);\n"
+         "  fd = FLOAT_SQRT(fd);\n"
+         "  fs = FLOAT_NAN(fs);"},
+        // Control flow.
+        {22, "cbranch", "CBRANCH(a, 0x200);"},
+        {23, "cbranch_dyn", "CBRANCH(a, b);"},
+        {24, "branchind", "BRANCHIND(b);"},
+        // Signedness / shift edge-semantics pins (pre-existing ops,
+        // pinned here for the documented conventions).
+        {25, "int_div",  "t = INT_DIV(a, b);"},
+        {26, "int_sdiv", "t = INT_SDIV(a, b);"},
+        {27, "int_rem",  "t = INT_REM(a, b);"},
+        {28, "int_srem", "t = INT_SREM(a, b);"},
+        {29, "int_left", "t = INT_LEFT(a, b);"},
+        {30, "int_right","t = INT_RIGHT(a, b);"},
+        {31, "int_sright","t = INT_SRIGHT(a, b);"},
+        // Rejections.
+        {32, "float_ceil", "t = FLOAT_CEIL(a);"},
+        {33, "subpiece_dyn",
+         "local lo : 2\n  lo = SUBPIECE(a, b);"},
+        {34, "float_add_wide",
+         "local h : 2\n  h = FLOAT_ADD(h, h);"},
+    };
+    for (const auto& e : entries) {
+        s += "define pattern " + std::string(e.name) + " {\n"
+             "  token = t\n"
+             "  fix op = " + std::to_string(e.op) + "\n"
+             "  field a\n"
+             "  field b\n"
+             "  reg a\n"
+             "  reg b\n"
+             "}\n"
+             "define constructor " + std::string(e.name) + " {\n  " +
+             e.body + "\n}\n";
+    }
+    return s;
+}
+
+uint32_t opWord(uint32_t op, uint32_t a, uint32_t b) {
+    return (op << 24) | (a << 16) | (b << 8);
+}
+
+// Decode opWord(op,a,b) and lift; on failure returns false with `err`
+// set (lift diagnostics or decode failure).
+bool liftOpWord(dc::sleigh::SleighBackend& be, uint32_t op, uint32_t a,
+                uint32_t b, dc::LiftedInsn& out, std::string& err,
+                dc::Addr pc = 0x4000) {
+    std::vector<uint8_t> bytes;
+    emitLe(bytes, opWord(op, a, b));
+    auto dec = be.decode(bytes, pc);
+    if (!dec.ok) { err = "decode: " + dec.error; return false; }
+    auto lr = be.liftDecodedResult(*dec);
+    if (!lr.ok) { err = lr.error; return false; }
+    out = *lr;
+    return true;
+}
+
+// Lift opWord(op,3,5) and REQUIRE success — returns from the test on
+// failure so later stmts[] accesses never see stale/empty state.
+#define NEED_LIFT(op)                                                          \
+    do {                                                                       \
+        if (!liftOpWord(be, op, 3, 5, in, err)) {                              \
+            std::fprintf(stderr, "op %d lift failed: %s\n", op,              \
+                         err.c_str());                                        \
+            return;                                                            \
+        }                                                                      \
+        err.clear();                                                           \
+    } while (false)
+
+void testLiftIntOpsV4() {
+    auto r = dc::sleigh::parseSleighSpec(makeOpSpec());
+    CHECK(r.ok);
+    if (!r.ok) { std::fprintf(stderr, "opspec: %s\n", r.error.c_str()); return; }
+    dc::sleigh::SleighBackend be(r.value);
+    dc::LiftedInsn in;
+    std::string err;
+
+    auto expectBin = [&](uint32_t op, dc::BinOp bop) {
+        NEED_LIFT(op);
+        CHECK(in.stmts.size() == 1);
+        if (in.stmts.empty()) return;
+        CHECK(in.stmts[0].kind == dc::StmtKind::Assign);
+        CHECK(in.stmts[0].value->kind == dc::Expr::Kind::Bin);
+        CHECK(in.stmts[0].value->binOp == bop);
+    };
+
+    // Carry/borrow flags -> IR Flag nodes.
+    NEED_LIFT(1);
+    CHECK(in.stmts.size() == 1);
+    CHECK(in.stmts[0].value->kind == dc::Expr::Kind::Flag);
+    CHECK(in.stmts[0].value->auxOp ==
+          static_cast<uint32_t>(dc::FlagOp::CarryAdd));
+    NEED_LIFT(2);
+    CHECK(in.stmts[0].value->auxOp ==
+          static_cast<uint32_t>(dc::FlagOp::OverflowAdd));
+    NEED_LIFT(3);
+    CHECK(in.stmts[0].value->auxOp ==
+          static_cast<uint32_t>(dc::FlagOp::OverflowSub));
+
+    // INT_2COMP -> Neg; INT_NEGATE -> BitNot (p-code semantics fix).
+    NEED_LIFT(4);
+    CHECK(in.stmts[0].value->kind == dc::Expr::Kind::Un);
+    CHECK(in.stmts[0].value->unOp == dc::UnOp::Neg);
+    NEED_LIFT(5);
+    CHECK(in.stmts[0].value->unOp == dc::UnOp::BitNot);
+
+    // POPCOUNT -> CPop, LZCOUNT -> Clz.
+    NEED_LIFT(6);
+    CHECK(in.stmts[0].value->unOp == dc::UnOp::CPop);
+    NEED_LIFT(7);
+    CHECK(in.stmts[0].value->unOp == dc::UnOp::Clz);
+
+    // PIECE(hi, lo) -> Concat; SUBPIECE(v,1) -> Extract loBit=8.
+    NEED_LIFT(8);
+    CHECK(in.stmts[0].value->kind == dc::Expr::Kind::Concat);
+    CHECK(in.stmts[0].value->lhs->kind == dc::Expr::Kind::Reg);
+    CHECK(in.stmts[0].value->lhs->reg ==
+          dc::sleigh::kSleighOperandRegBase + 0);   // a = most-sig
+    CHECK(in.stmts[0].value->rhs->reg ==
+          dc::sleigh::kSleighOperandRegBase + 1);   // b = least-sig
+    NEED_LIFT(9);
+    CHECK(in.stmts.size() == 1);
+    CHECK(in.stmts[0].value->kind == dc::Expr::Kind::Extract);
+    CHECK(in.stmts[0].value->loBit == 8);    // 1 byte dropped
+    CHECK(in.stmts[0].value->bits == 16);    // dst local lo : 2
+
+    // Signedness / shift edge pins.
+    expectBin(25, dc::BinOp::DivU);   // INT_DIV unsigned
+    expectBin(26, dc::BinOp::Div);    // INT_SDIV signed
+    expectBin(27, dc::BinOp::RemU);
+    expectBin(28, dc::BinOp::Rem);
+    expectBin(29, dc::BinOp::Shl);
+    expectBin(30, dc::BinOp::Shr);
+    expectBin(31, dc::BinOp::Sar);
+}
+
+void testLiftFloatOpsV4() {
+    auto r = dc::sleigh::parseSleighSpec(makeOpSpec());
+    CHECK(r.ok);
+    if (!r.ok) return;
+    dc::sleigh::SleighBackend be(r.value);
+    dc::LiftedInsn in;
+    std::string err;
+
+    // int2float: dst local size picks FCvtSW (4B) / FCvtDW (8B).
+    NEED_LIFT(10);
+    CHECK(in.stmts.size() == 1);
+    CHECK(in.stmts[0].value->kind == dc::Expr::Kind::Un);
+    CHECK(in.stmts[0].value->unOp == dc::UnOp::FCvtSW);
+    NEED_LIFT(11);
+    CHECK(in.stmts[0].value->unOp == dc::UnOp::FCvtDW);
+
+    // float2float: 4->8 FCvtDS, 8->4 FCvtSD, same size -> Copy.
+    NEED_LIFT(13);
+    CHECK(in.stmts.size() == 1);
+    CHECK(in.stmts[0].value->unOp == dc::UnOp::FCvtDS);
+    NEED_LIFT(14);
+    CHECK(in.stmts[0].value->unOp == dc::UnOp::FCvtSD);
+    NEED_LIFT(15);
+    CHECK(in.stmts[0].value->kind == dc::Expr::Kind::Reg);  // Copy
+
+    // TRUNC: f32->FCvtWS, f64->FCvtWD (round toward zero).
+    NEED_LIFT(16);
+    CHECK(in.stmts[0].value->unOp == dc::UnOp::FCvtWS);
+    NEED_LIFT(17);
+    CHECK(in.stmts[0].value->unOp == dc::UnOp::FCvtWD);
+
+    // FLOAT arithmetic: FAddS/FSubD/FMulS/FDivD.
+    NEED_LIFT(19);
+    CHECK(in.stmts.size() == 4);
+    CHECK(in.stmts[0].value->binOp == dc::BinOp::FAddS);
+    CHECK(in.stmts[1].value->binOp == dc::BinOp::FSubD);
+    CHECK(in.stmts[2].value->binOp == dc::BinOp::FMulS);
+    CHECK(in.stmts[3].value->binOp == dc::BinOp::FDivD);
+
+    // FLOAT comparisons: FEqS/FLtD/FLeS; NOTEQUAL -> Or(FLt,Flr).
+    NEED_LIFT(20);
+    CHECK(in.stmts.size() == 4);
+    CHECK(in.stmts[0].value->binOp == dc::BinOp::FEqS);
+    CHECK(in.stmts[1].value->binOp == dc::BinOp::FLtD);
+    CHECK(in.stmts[2].value->binOp == dc::BinOp::FLeS);
+    CHECK(in.stmts[3].value->kind == dc::Expr::Kind::Bin);
+    CHECK(in.stmts[3].value->binOp == dc::BinOp::Or);
+    CHECK(in.stmts[3].value->lhs->binOp == dc::BinOp::FLtD);
+    CHECK(in.stmts[3].value->rhs->binOp == dc::BinOp::FLtD);
+
+    // FLOAT unary: NEG->Xor sign mask, ABS->And mask, SQRT->FSqrtD,
+    // NAN->Ne(And(FClassS,0x300),0).
+    NEED_LIFT(21);
+    CHECK(in.stmts.size() == 4);
+    CHECK(in.stmts[0].value->binOp == dc::BinOp::Xor);
+    CHECK(in.stmts[0].value->rhs->kind == dc::Expr::Kind::Imm);
+    CHECK(in.stmts[0].value->rhs->imm == int64_t{0x80000000});
+    CHECK(in.stmts[1].value->binOp == dc::BinOp::And);
+    // FLOAT_ABS(fd): fd is an 8-byte local -> 64-bit abs mask.
+    CHECK(in.stmts[1].value->rhs->imm ==
+          static_cast<int64_t>(0x7fffffffffffffffll));
+    CHECK(in.stmts[2].value->kind == dc::Expr::Kind::Un);
+    CHECK(in.stmts[2].value->unOp == dc::UnOp::FSqrtD);
+    CHECK(in.stmts[3].value->binOp == dc::BinOp::Ne);
+    CHECK(in.stmts[3].value->lhs->binOp == dc::BinOp::And);
+    CHECK(in.stmts[3].value->lhs->rhs->imm == 0x300);
+    CHECK(in.stmts[3].value->lhs->lhs->unOp == dc::UnOp::FClassS);
+}
+
+void testLiftControlV4() {
+    auto r = dc::sleigh::parseSleighSpec(makeOpSpec());
+    CHECK(r.ok);
+    if (!r.ok) return;
+    dc::sleigh::SleighBackend be(r.value);
+    dc::LiftedInsn in;
+    std::string err;
+
+    // CBRANCH(a, 0x200) -> CondJump{cond=Reg(a), target=0x200,
+    // fallthrough=pc+4}.
+    if (!liftOpWord(be, 22, 3, 5, in, err, 0x5000)) {
+        std::fprintf(stderr, "cbranch lift: %s\n", err.c_str());
+        return;
+    }
+    err.clear();
+    CHECK(in.stmts.empty());
+    CHECK(in.term.kind == dc::TermKind::CondJump);
+    CHECK(in.term.cond->kind == dc::Expr::Kind::Reg);
+    CHECK(in.term.cond->reg == dc::sleigh::kSleighOperandRegBase + 0);
+    CHECK(in.term.target == 0x200);
+    CHECK(in.term.fallthrough == 0x5004);
+
+    // CBRANCH with a register target -> diagnostic (no conditional
+    // indirect terminator in the IR).
+    CHECK(!liftOpWord(be, 23, 3, 5, in, err));
+    CHECK(err.find("CBRANCH") != std::string::npos);
+
+    // BRANCHIND(b) -> IndirectJump on operand b.
+    NEED_LIFT(24);
+    CHECK(in.term.kind == dc::TermKind::IndirectJump);
+    CHECK(in.term.targetExpr->reg ==
+          dc::sleigh::kSleighOperandRegBase + 1);
+}
+
+void testOpRejectionsV4() {
+    auto r = dc::sleigh::parseSleighSpec(makeOpSpec());
+    CHECK(r.ok);
+    if (!r.ok) return;
+    dc::sleigh::SleighBackend be(r.value);
+    dc::LiftedInsn in;
+    std::string err;
+
+    // FLOAT_CEIL: real p-code op with no dc IR equivalent -> Unknown
+    // -> honest diagnostic naming the op.
+    CHECK(!liftOpWord(be, 32, 3, 5, in, err));
+    CHECK(err.find("FLOAT_CEIL") != std::string::npos);
+
+    // SUBPIECE with non-constant byte count -> diagnostic.
+    CHECK(!liftOpWord(be, 33, 3, 5, in, err));
+    CHECK(err.find("SUBPIECE") != std::string::npos);
+
+    // FLOAT_ADD on a 2-byte varnode -> unsupported width diagnostic.
+    CHECK(!liftOpWord(be, 34, 3, 5, in, err));
+    CHECK(err.find("FLOAT_ADD") != std::string::npos);
+
+    // INT2FLOAT from a >32-bit integer var -> diagnostic.
+    CHECK(!liftOpWord(be, 12, 3, 5, in, err));
+    CHECK(err.find("INT2FLOAT") != std::string::npos);
+
+    // TRUNC to a >32-bit integer varnode -> diagnostic.
+    CHECK(!liftOpWord(be, 18, 3, 5, in, err));
+    CHECK(err.find("TRUNC") != std::string::npos);
+
+    // liftDecoded (non-Result) still emits the opaque marker.
+    std::vector<uint8_t> bytes;
+    emitLe(bytes, opWord(32, 3, 5));
+    auto dec = be.decode(bytes, 0x6000);
+    CHECK(dec.ok);
+    if (dec.ok) {
+        auto lm = be.liftDecoded(*dec);
+        CHECK(lm.stmts.size() == 1);
+        CHECK(lm.stmts[0].kind == dc::StmtKind::Syscall);
+        CHECK(lm.stmts[0].syscallNum == dc::sleigh::kSleighUnsupportedSyscall);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1115,6 +1462,10 @@ int main() {
     testRegisterStatementRejections();
     testRegisterLift();
     testExtensionWidths();
+    testLiftIntOpsV4();
+    testLiftFloatOpsV4();
+    testLiftControlV4();
+    testOpRejectionsV4();
 
     if (failures == 0) {
         std::printf("sleigh_tests: all checks passed\n");

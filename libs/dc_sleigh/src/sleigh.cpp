@@ -604,6 +604,22 @@ POp pOpFromName(const std::string& name) {
         {"INT_ZEXT", POp::IntZExt},    {"INT_SEXT", POp::IntSExt},
         {"INT_LEFT", POp::IntLeft},    {"INT_RIGHT", POp::IntRight},
         {"INT_SRIGHT", POp::IntSRight},
+        {"INT_CARRY", POp::IntCarry},  {"INT_SCARRY", POp::IntSCarry},
+        {"INT_SBORROW", POp::IntSBorrow},
+        {"INT_2COMP", POp::Int2Comp},
+        {"POPCOUNT", POp::PopCount},   {"LZCOUNT", POp::LZCount},
+        {"PIECE", POp::Piece},         {"SUBPIECE", POp::SubPiece},
+        {"INT2FLOAT", POp::Int2Float}, {"FLOAT2FLOAT", POp::Float2Float},
+        {"TRUNC", POp::Trunc},
+        {"FLOAT_ADD", POp::FloatAdd},  {"FLOAT_SUB", POp::FloatSub},
+        {"FLOAT_MULT", POp::FloatMult},{"FLOAT_DIV", POp::FloatDiv},
+        {"FLOAT_NEG", POp::FloatNeg},  {"FLOAT_ABS", POp::FloatAbs},
+        {"FLOAT_SQRT", POp::FloatSqrt},
+        {"FLOAT_EQUAL", POp::FloatEqual},
+        {"FLOAT_NOTEQUAL", POp::FloatNotEqual},
+        {"FLOAT_LESS", POp::FloatLess},
+        {"FLOAT_LESSEQUAL", POp::FloatLessEqual},
+        {"FLOAT_NAN", POp::FloatNan},
         {"BOOL_AND", POp::BoolAnd},    {"BOOL_OR", POp::BoolOr},
         {"BOOL_XOR", POp::BoolXor},    {"BOOL_NEGATE", POp::BoolNegate},
         {"BRANCH", POp::Branch},       {"CALL", POp::Call},
@@ -1415,11 +1431,27 @@ private:
                 st.storeVal = ex.value.args[1];
                 return Result<PStmt>::success(std::move(st));
             }
-            if (upper == "BRANCH") {
+            if (upper == "BRANCH" || upper == "BRANCHIND") {
+                // BRANCHIND shares the Branch stmt kind: at lift time an
+                // Imm target is a direct Jump and anything else an
+                // IndirectJump — identical to BRANCH in this IR (the
+                // p-code distinction is only a "computed goto" hint).
                 if (ex.value.args.size() != 1)
-                    return failP<PStmt>(ln, "BRANCH needs one target");
+                    return failP<PStmt>(ln, upper + " needs one target");
                 st.kind = PStmtKind::Branch;
                 st.expr = atomExpr(ex.value.args[0]);
+                return Result<PStmt>::success(std::move(st));
+            }
+            if (upper == "CBRANCH") {
+                // CBRANCH(cond, target): cond -> expr (Copy-wrapped PArg),
+                // target -> storeVal (reused PArg slot; must be Imm at
+                // lift — see PStmtKind::CBranch).
+                if (ex.value.args.size() != 2)
+                    return failP<PStmt>(ln,
+                                        "CBRANCH needs (cond, target)");
+                st.kind = PStmtKind::CBranch;
+                st.expr = atomExpr(ex.value.args[0]);
+                st.storeVal = ex.value.args[1];
                 return Result<PStmt>::success(std::move(st));
             }
             if (upper == "CALL" || upper == "CALLIND") {
@@ -1454,6 +1486,7 @@ private:
         return failP<PStmt>(ln, "unsupported constructor statement '" + text +
                            "' (forms: local x : n [= e]; x = e; "
                            "OP(d, a...); STORE(a, v); BRANCH(t); "
+                           "BRANCHIND(t); CBRANCH(c, t); "
                            "CALL(t[, a...]); RETURN(v))");
     }
 
@@ -2171,7 +2204,10 @@ private:
                 auto r = resolveExpr(st.expr, at);
                 if (!r.ok) return r;
             }
-            if (st.kind == PStmtKind::Store) {
+            if (st.kind == PStmtKind::Store ||
+                st.kind == PStmtKind::CBranch) {
+                // Store: value operand; CBranch: branch target (reuses
+                // the storeVal PArg slot — see PStmtKind::CBranch).
                 auto r = resolveArg(st.storeVal, at);
                 if (!r.ok) return r;
             }

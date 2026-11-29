@@ -229,6 +229,60 @@ ExprPtr cmpOp(TranslateCtx& cx, const PStmt& st, const PExpr& ex,
     return Expr::makeBin(bop, std::move(a), std::move(b));
 }
 
+// 2-arg op -> IR Flag node (1-bit carry/overflow result).
+ExprPtr flagOp(TranslateCtx& cx, const PStmt& st, const PExpr& ex,
+               FlagOp fop) {
+    if (!checkArity(cx, st, ex, 2, ex.opName.c_str())) return nullptr;
+    ExprPtr a = translateArg(cx, ex.args[0], st, 0);
+    ExprPtr b = translateArg(cx, ex.args[1], st, 0);
+    if (cx.failed() || !a || !b) return nullptr;
+    return Expr::makeFlag(fop, std::move(a), std::move(b));
+}
+
+// Byte size of a p-code operand for width-sensitive ops: Var args use
+// their declared sizeBytes; anything else (Imm / nested expr) falls
+// back to `fallback`. See the FLOAT width rule in sleigh.hpp.
+uint32_t argSizeBytes(const TranslateCtx& cx, const PArg& a,
+                      uint32_t fallback) {
+    if (a.kind == PArg::Kind::Var && a.var >= 0 &&
+        a.var < static_cast<int32_t>(cx.ctor.vars.size()))
+        return cx.ctor.vars[static_cast<size_t>(a.var)].sizeBytes;
+    return fallback;
+}
+
+// FP precision for FLOAT_* ops: 4 (single) or 8 (double) bytes, taken
+// from the first operand's varnode size with `dstSizeBytes` as the
+// fallback. Fails with a diagnostic for any other width.
+uint32_t fpWidth(TranslateCtx& cx, const PStmt& st,
+                 const PExpr& ex, uint32_t dstSizeBytes, bool unary) {
+    size_t want = unary ? 1 : 2;
+    if (!checkArity(cx, st, ex, want, ex.opName.c_str())) return 0;
+    uint32_t w = argSizeBytes(cx, ex.args[0], dstSizeBytes);
+    if (w == 4 || w == 8) return w;
+    cx.fail(st, "p-code op " + ex.opName +
+                   " needs a 4- or 8-byte floating-point operand");
+    return 0;
+}
+
+ExprPtr fpBinOp(TranslateCtx& cx, const PStmt& st, const PExpr& ex,
+                BinOp sop, BinOp dop, uint32_t dstSizeBytes) {
+    uint32_t w = fpWidth(cx, st, ex, dstSizeBytes, false);
+    if (w == 0) return nullptr;
+    ExprPtr a = translateArg(cx, ex.args[0], st, dstSizeBytes);
+    ExprPtr b = translateArg(cx, ex.args[1], st, dstSizeBytes);
+    if (cx.failed() || !a || !b) return nullptr;
+    return Expr::makeBin(w == 4 ? sop : dop, std::move(a), std::move(b));
+}
+
+ExprPtr fpUnOp(TranslateCtx& cx, const PStmt& st, const PExpr& ex,
+               UnOp sop, UnOp dop, uint32_t dstSizeBytes) {
+    uint32_t w = fpWidth(cx, st, ex, dstSizeBytes, true);
+    if (w == 0) return nullptr;
+    ExprPtr a = translateArg(cx, ex.args[0], st, dstSizeBytes);
+    if (cx.failed() || !a) return nullptr;
+    return Expr::makeUn(w == 4 ? sop : dop, std::move(a));
+}
+
 ExprPtr translateExpr(TranslateCtx& cx, const PExpr& ex, const PStmt& st,
                       uint32_t dstSizeBytes, bool topLevel) {
     // Bare atom -> Copy.
@@ -284,10 +338,55 @@ ExprPtr translateExpr(TranslateCtx& cx, const PExpr& ex, const PStmt& st,
             return binOrUn(cx, st, ex, BinOp::RemU, UnOp::Neg, true);
         case POp::IntSRem:
             return binOrUn(cx, st, ex, BinOp::Rem, UnOp::Neg, true);
-        case POp::IntNegate:
-            return binOrUn(cx, st, ex, BinOp::Add, UnOp::Neg, false);
-        case POp::IntNot:
+        case POp::IntNegate:  // p-code INT_NEGATE = bitwise ~ (Ghidra ref)
             return binOrUn(cx, st, ex, BinOp::Add, UnOp::BitNot, false);
+        case POp::IntNot:     // non-standard alias; same BitNot mapping
+            return binOrUn(cx, st, ex, BinOp::Add, UnOp::BitNot, false);
+        case POp::Int2Comp:   // p-code INT_2COMP = arithmetic -v0
+            return binOrUn(cx, st, ex, BinOp::Add, UnOp::Neg, false);
+        case POp::IntCarry:
+            return flagOp(cx, st, ex, FlagOp::CarryAdd);
+        case POp::IntSCarry:
+            return flagOp(cx, st, ex, FlagOp::OverflowAdd);
+        case POp::IntSBorrow:
+            return flagOp(cx, st, ex, FlagOp::OverflowSub);
+        case POp::PopCount:
+            return binOrUn(cx, st, ex, BinOp::Add, UnOp::CPop, false);
+        case POp::LZCount:
+            return binOrUn(cx, st, ex, BinOp::Add, UnOp::Clz, false);
+        case POp::Piece: {
+            // PIECE(mostSig, leastSig) -> Concat(hi, lo).
+            if (!checkArity(cx, st, ex, 2, ex.opName.c_str()))
+                return nullptr;
+            ExprPtr hi = translateArg(cx, ex.args[0], st, dstSizeBytes);
+            ExprPtr lo = translateArg(cx, ex.args[1], st, dstSizeBytes);
+            if (cx.failed() || !hi || !lo) return nullptr;
+            return Expr::makeConcat(std::move(hi), std::move(lo));
+        }
+        case POp::SubPiece: {
+            // SUBPIECE(v, n): drop n least-significant BYTES of v; the
+            // result takes the destination var's byte width. n must be
+            // an Imm constant (the p-code spec requires it).
+            if (!checkArity(cx, st, ex, 2, ex.opName.c_str()))
+                return nullptr;
+            if (ex.args[1].kind != PArg::Kind::Imm) {
+                cx.fail(st, "SUBPIECE byte count must be a constant");
+                return nullptr;
+            }
+            const int64_t n = ex.args[1].imm;
+            if (n < 0 || n > 0x1fff ||
+                dstSizeBytes == 0 || dstSizeBytes > 16 ||
+                n * 8 + static_cast<int64_t>(dstSizeBytes) * 8 > 0xffff) {
+                cx.fail(st, "SUBPIECE byte count / destination size "
+                           "out of range");
+                return nullptr;
+            }
+            ExprPtr a = translateArg(cx, ex.args[0], st, dstSizeBytes);
+            if (cx.failed() || !a) return nullptr;
+            return Expr::makeExtract(std::move(a),
+                                     static_cast<int>(n) * 8,
+                                     static_cast<int>(dstSizeBytes) * 8);
+        }
         case POp::IntAnd:
         case POp::BoolAnd:
             return binOrUn(cx, st, ex, BinOp::And, UnOp::Neg, true);
@@ -342,6 +441,155 @@ ExprPtr translateExpr(TranslateCtx& cx, const PExpr& ex, const PStmt& st,
             return ex.op == POp::IntZExt
                        ? Expr::makeZeroExt(std::move(a), bits)
                        : Expr::makeSignExt(std::move(a), bits);
+        }
+
+        // ---- FLOAT_* family (see the width rule in sleigh.hpp) ----
+        case POp::FloatAdd:
+            return fpBinOp(cx, st, ex, BinOp::FAddS, BinOp::FAddD,
+                           dstSizeBytes);
+        case POp::FloatSub:
+            return fpBinOp(cx, st, ex, BinOp::FSubS, BinOp::FSubD,
+                           dstSizeBytes);
+        case POp::FloatMult:
+            return fpBinOp(cx, st, ex, BinOp::FMulS, BinOp::FMulD,
+                           dstSizeBytes);
+        case POp::FloatDiv:
+            return fpBinOp(cx, st, ex, BinOp::FDivS, BinOp::FDivD,
+                           dstSizeBytes);
+        case POp::FloatEqual:
+            return fpBinOp(cx, st, ex, BinOp::FEqS, BinOp::FEqD,
+                           dstSizeBytes);
+        case POp::FloatLess:
+            return fpBinOp(cx, st, ex, BinOp::FLtS, BinOp::FLtD,
+                           dstSizeBytes);
+        case POp::FloatLessEqual:
+            return fpBinOp(cx, st, ex, BinOp::FLeS, BinOp::FLeD,
+                           dstSizeBytes);
+        case POp::FloatNotEqual: {
+            // p-code FLOAT_NOTEQUAL is FALSE when either input is NaN.
+            // Or(FLt(a,b), FLt(b,a)) reproduces that exactly: ordered
+            // less-than is false on NaN, and covers every a!=b pair.
+            uint32_t w = fpWidth(cx, st, ex, dstSizeBytes, false);
+            if (w == 0) return nullptr;
+            ExprPtr a = translateArg(cx, ex.args[0], st, dstSizeBytes);
+            ExprPtr b = translateArg(cx, ex.args[1], st, dstSizeBytes);
+            if (cx.failed() || !a || !b) return nullptr;
+            const BinOp flt = w == 4 ? BinOp::FLtS : BinOp::FLtD;
+            ExprPtr lt1 = Expr::makeBin(flt, a, b);
+            ExprPtr lt2 = Expr::makeBin(flt, b, a);
+            return Expr::makeBin(BinOp::Or, std::move(lt1),
+                                 std::move(lt2));
+        }
+        case POp::FloatNan: {
+            // isNaN via the IR FClass bitmask: bits 8 (sNaN) | 9 (qNaN).
+            uint32_t w = fpWidth(cx, st, ex, dstSizeBytes, true);
+            if (w == 0) return nullptr;
+            ExprPtr a = translateArg(cx, ex.args[0], st, dstSizeBytes);
+            if (cx.failed() || !a) return nullptr;
+            ExprPtr cls = Expr::makeUn(w == 4 ? UnOp::FClassS
+                                              : UnOp::FClassD,
+                                       std::move(a));
+            ExprPtr masked = Expr::makeBin(
+                BinOp::And, std::move(cls), Expr::makeImm(0x300));
+            return Expr::makeBin(BinOp::Ne, std::move(masked),
+                                 Expr::makeImm(0));
+        }
+        case POp::FloatSqrt:
+            return fpUnOp(cx, st, ex, UnOp::FSqrtS, UnOp::FSqrtD,
+                          dstSizeBytes);
+        case POp::FloatNeg: {
+            // Sign-bit flip: exact on IEEE-754 bits, NaN payload kept.
+            uint32_t w = fpWidth(cx, st, ex, dstSizeBytes, true);
+            if (w == 0) return nullptr;
+            ExprPtr a = translateArg(cx, ex.args[0], st, dstSizeBytes);
+            if (cx.failed() || !a) return nullptr;
+            const int64_t signMask =
+                w == 4 ? int64_t{0x80000000}
+                       : static_cast<int64_t>(0x8000000000000000ull);
+            return Expr::makeBin(BinOp::Xor, std::move(a),
+                                 Expr::makeImm(signMask));
+        }
+        case POp::FloatAbs: {
+            uint32_t w = fpWidth(cx, st, ex, dstSizeBytes, true);
+            if (w == 0) return nullptr;
+            ExprPtr a = translateArg(cx, ex.args[0], st, dstSizeBytes);
+            if (cx.failed() || !a) return nullptr;
+            const int64_t absMask =
+                w == 4 ? int64_t{0x7fffffff}
+                       : static_cast<int64_t>(0x7fffffffffffffffll);
+            return Expr::makeBin(BinOp::And, std::move(a),
+                                 Expr::makeImm(absMask));
+        }
+
+        // ---- float <-> int conversions ----
+        case POp::Int2Float: {
+            // Signed int -> float of dst width. The IR conversions are
+            // int32-sourced only: a Var operand wider than 4 bytes has
+            // no matching UnOp -> diagnostic.
+            if (!checkArity(cx, st, ex, 1, ex.opName.c_str()))
+                return nullptr;
+            if (dstSizeBytes != 4 && dstSizeBytes != 8) {
+                cx.fail(st, "INT2FLOAT destination must be 4 or 8 "
+                           "bytes (single/double)");
+                return nullptr;
+            }
+            if (ex.args[0].kind == PArg::Kind::Var &&
+                argSizeBytes(cx, ex.args[0], 0) > 4) {
+                cx.fail(st, "INT2FLOAT from a >32-bit integer is not "
+                           "supported by the IR");
+                return nullptr;
+            }
+            ExprPtr a = translateArg(cx, ex.args[0], st, dstSizeBytes);
+            if (cx.failed() || !a) return nullptr;
+            return Expr::makeUn(dstSizeBytes == 4 ? UnOp::FCvtSW
+                                                  : UnOp::FCvtDW,
+                                std::move(a));
+        }
+        case POp::Float2Float: {
+            // Precision conversion. Source width from the operand
+            // varnode (fallback: dst width -> plain Copy).
+            if (!checkArity(cx, st, ex, 1, ex.opName.c_str()))
+                return nullptr;
+            if (dstSizeBytes != 4 && dstSizeBytes != 8) {
+                cx.fail(st, "FLOAT2FLOAT destination must be 4 or 8 "
+                           "bytes (single/double)");
+                return nullptr;
+            }
+            const uint32_t srcW =
+                argSizeBytes(cx, ex.args[0], dstSizeBytes);
+            if (srcW != 4 && srcW != 8) {
+                cx.fail(st, "FLOAT2FLOAT source must be 4 or 8 bytes "
+                           "(single/double)");
+                return nullptr;
+            }
+            ExprPtr a = translateArg(cx, ex.args[0], st, dstSizeBytes);
+            if (cx.failed() || !a) return nullptr;
+            if (srcW == dstSizeBytes) return a;  // same precision: Copy
+            // FCvtDS = single->double; FCvtSD = double->single.
+            return Expr::makeUn(srcW == 4 ? UnOp::FCvtDS : UnOp::FCvtSD,
+                                std::move(a));
+        }
+        case POp::Trunc: {
+            // Float -> signed int32, round toward zero (IR FCvtWS/WD
+            // implement fcvtz exactly). Result is always 32-bit: a dst
+            // varnode wider than 4 bytes is a diagnostic.
+            if (!checkArity(cx, st, ex, 1, ex.opName.c_str()))
+                return nullptr;
+            const uint32_t srcW = argSizeBytes(cx, ex.args[0], 4);
+            if (srcW != 4 && srcW != 8) {
+                cx.fail(st, "TRUNC source must be 4 or 8 bytes "
+                           "(single/double)");
+                return nullptr;
+            }
+            if (dstSizeBytes == 0 || dstSizeBytes > 4) {
+                cx.fail(st, "TRUNC result wider than 32 bits is not "
+                           "supported by the IR");
+                return nullptr;
+            }
+            ExprPtr a = translateArg(cx, ex.args[0], st, dstSizeBytes);
+            if (cx.failed() || !a) return nullptr;
+            return Expr::makeUn(srcW == 4 ? UnOp::FCvtWS : UnOp::FCvtWD,
+                                std::move(a));
         }
     }
     cx.fail(st, "internal: unmapped p-code op " + ex.opName);
@@ -425,6 +673,28 @@ void translateStmt(TranslateCtx& cx, const PStmt& st) {
                 cx.out.term.kind = TermKind::IndirectJump;
                 cx.out.term.targetExpr = std::move(t);
             }
+            return;
+        }
+        case PStmtKind::CBranch: {
+            // CBRANCH(cond, target): cond -> st.expr (Copy-wrapped),
+            // target -> st.storeVal. CondJump needs a constant target —
+            // the IR has no conditional indirect terminator.
+            ExprPtr cond = translateExpr(cx, st.expr, st, 0, true);
+            if (cx.failed() || !cond) return;
+            ExprPtr tgt = translateArg(cx, st.storeVal, st, 0);
+            if (cx.failed() || !tgt) return;
+            cx.out.term.insnAddr = cx.pc;
+            if (tgt->kind != Expr::Kind::Imm) {
+                cx.fail(st, "CBRANCH target must be a constant address "
+                           "(the IR has no conditional indirect "
+                           "terminator)");
+                return;
+            }
+            cx.out.term.kind = TermKind::CondJump;
+            cx.out.term.cond = std::move(cond);
+            cx.out.term.target = static_cast<Addr>(tgt->imm);
+            cx.out.term.fallthrough =
+                cx.pc + static_cast<Addr>(cx.dec.insnBytes);
             return;
         }
         case PStmtKind::Call: {
