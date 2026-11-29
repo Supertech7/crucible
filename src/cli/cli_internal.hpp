@@ -473,6 +473,16 @@ struct CliOptions {
     // for --sleigh, for .ldefs-style names that differ from the spec
     // basename. Empty = auto-discover <stem>.cspec sibling.
     std::string sleighCspecPath;
+    // --plugin FILE (repeatable): paths to versioned C-ABI plugin DLLs
+    // (dc/plugin.hpp). Requires --image: runImagePipeline loads each
+    // through an UNBOUND dc::PluginManager (no ScriptContext exists on
+    // the CLI path), so dc_plugin_init runs and arch-backend
+    // registration (API v3, arch_id 7..15 via
+    // register_arch_backend_v2) works, while host queries return
+    // DC_PLUGIN_ERR_BAD_ARGUMENT and pass/hook registrations never
+    // fire. Select a plugin arch with --arch-id N (recorded through
+    // archHint like --arch; honored by --raw flat images).
+    std::vector<std::string> pluginPaths;
     // --image: treat the positional input as a generic binary image
     // (ELF64/PE/Mach-O/IHex/SRec via BinaryImage) decompiled through
     // ImageProgramView instead of the ELF32-only ElfFile pipeline.

@@ -247,6 +247,21 @@ void usage() {
                  "  --sleigh-cspec F   with --sleigh: explicit .cspec calling-\n"
                  "                    convention file (default: auto-discover\n"
                  "                    <stem>.cspec next to the spec)\n"
+                 "  --arch-id N        with --image --raw: numeric architecture\n"
+                 "                    id for plugin backends (7-15; the range\n"
+                 "                    dc::PluginManager reserves for C-ABI plugin\n"
+                 "                    arch backends). Mutually exclusive with\n"
+                 "                    --arch; requires the matching --plugin DLL\n"
+                 "                    to have registered a backend for N\n"
+                 "  --plugin FILE      with --image: load a versioned C-ABI\n"
+                 "                    plugin DLL (repeatable; dc/plugin.hpp).\n"
+                 "                    Plugins load WITHOUT a ScriptContext, so\n"
+                 "                    arch-backend registration works but host\n"
+                 "                    queries return errors and IR passes/event\n"
+                 "                    hooks never fire. Combine with --arch-id N\n"
+                 "                    to decode a custom ISA, e.g.\n"
+                 "                    --image --raw 0x8000 --plugin isa.dll \\\n"
+                 "                    --arch-id 7 blob.bin\n"
                  "  --xrefs           list data references (objects/strings) per function\n"
                  "  --refs TARGET     list functions referencing TARGET (name or address)\n"
                  "  --list-callees    list callee edges (--func/--all)\n"
@@ -504,6 +519,9 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     bool archSet = false;
     std::string sleighPath;
     std::string sleighCspecPath;
+    std::string archIdName;
+    bool archIdSet = false;
+    std::vector<std::string> pluginPaths;
     bool xrefsOut = false;
     std::optional<std::string> refsTarget;
     std::string savePath;
@@ -659,6 +677,32 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
             sleighCspecPath = arg.substr(15);
             if (sleighCspecPath.empty()) {
                 std::cerr << "error: --sleigh-cspec requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg == "--arch-id") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --arch-id requires a numeric id\n";
+                exitCode = 2; return false;
+            }
+            archIdName = argv[++i];
+            archIdSet = true;
+        } else if (arg.rfind("--arch-id=", 0) == 0) {
+            archIdName = arg.substr(10);
+            archIdSet = true;
+        } else if (arg == "--plugin") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --plugin requires a DLL path\n";
+                exitCode = 2; return false;
+            }
+            pluginPaths.push_back(argv[++i]);
+            if (pluginPaths.back().empty()) {
+                std::cerr << "error: --plugin requires a DLL path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg.rfind("--plugin=", 0) == 0) {
+            pluginPaths.push_back(arg.substr(9));
+            if (pluginPaths.back().empty()) {
+                std::cerr << "error: --plugin requires a DLL path\n";
                 exitCode = 2; return false;
             }
         } else if (arg == "--xrefs") {
@@ -1294,6 +1338,10 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.typeSpecs = typeSpecs;
     opt.rawBase = rawBase;
     opt.imageMode = imageMode;
+    if (archSet && archIdSet) {
+        std::cerr << "error: --arch and --arch-id are mutually exclusive\n";
+        exitCode = 2; return false;
+    }
     if (archSet) {
         dc::ArchId archId;
         if (archName.empty() || !parseArchHint(archName, archId)) {
@@ -1303,8 +1351,24 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
         }
         opt.archHint = archId;
     }
+    if (archIdSet) {
+        // Plugin arch ids: 7..15 (see dc/plugin.hpp — 0/1 are hardwired
+        // RV32/RV64, 3/5 are dc_x86/dc_arm, 2/4/6 reserved). The value
+        // rides the same archHint channel --arch uses, so --raw raw
+        // images record it and the imagepipe arch gate resolves the
+        // backend through backendFor().
+        dc::Addr n = 0;
+        if (archIdName.empty() || !parseAddress(archIdName, n) || n < 7 ||
+            n > 15) {
+            std::cerr << "error: --arch-id must be an integer in 7..15 "
+                         "(the plugin arch-backend range)\n";
+            exitCode = 2; return false;
+        }
+        opt.archHint = static_cast<dc::ArchId>(n);
+    }
     opt.sleighPath = sleighPath;
     opt.sleighCspecPath = sleighCspecPath;
+    opt.pluginPaths = pluginPaths;
     opt.xrefsOut = xrefsOut;
     opt.refsTarget = refsTarget;
     opt.savePath = savePath;

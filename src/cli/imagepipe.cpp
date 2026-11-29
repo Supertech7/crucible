@@ -53,6 +53,7 @@
 #include "dc/arm64_interp.hpp"
 #include "dc/image.hpp"
 #include "dc/riscv64_interp.hpp"
+#include "dc/plugin.hpp"
 #include "dc/sleigh.hpp"
 #include "dc/x64_interp.hpp"
 
@@ -867,6 +868,39 @@ int runImagePipeline(const CliOptions& opt,
                   << "-endian " << sleighSpec->addrBits << "-bit\n";
     }
 
+    // ---- --plugin FILE (repeatable): load each C-ABI plugin DLL through
+    // an UNBOUND dc::PluginManager. The CLI never creates a
+    // ScriptContext (the ELF32 pipeline is PipelineContext-based and
+    // --image bypasses it entirely), so there is nothing to bind() —
+    // and PluginManager::load() supports that: dc_plugin_init still
+    // runs with a full dc_host_api table, so API-v3 plugins can call
+    // register_arch_backend_v2 and land an IArchBackend in the
+    // backendFor() registry (arch ids 7..15). What does NOT work
+    // unbound, by design: host queries (get_image_info/
+    // get_function*) return DC_PLUGIN_ERR_BAD_ARGUMENT, and
+    // subscribe_hook returns 0 so event hooks never fire; registered
+    // passes are recorded but nothing on this path calls runPasses().
+    // That is the honest v1 scope: --plugin exists to reach plugin
+    // arch backends (the documented gap), not to host script plugins.
+    //
+    // LIFETIME: pluginMgr MUST outlive every backendFor() call below —
+    // its destructor unloadAll()s the DLLs and tombstones the leaked
+    // PluginArchBackend adapters, so declare it in function scope like
+    // sleighSpec/sleighBackend (all worker-thread builds join inside
+    // this function).
+    dc::PluginManager pluginMgr;
+    for (const std::string& pluginPath : opt.pluginPaths) {
+        auto loadRes = pluginMgr.load(pluginPath);
+        if (!loadRes) {
+            std::cerr << "error: --plugin " << pluginPath << ": "
+                      << loadRes.error << "\n";
+            return 1;
+        }
+        std::cerr << "plugin: " << pluginPath << " loaded (id "
+                  << loadRes.value << ", " << pluginMgr.size()
+                  << " plugin(s) total)\n";
+    }
+
     // ---- load: generic image dispatcher (ELF32 included — --image on an
     // ELF32 file goes through fromElf + ImageProgramView, which is a
     // supported reduced-feature path) ----
@@ -891,20 +925,31 @@ int runImagePipeline(const CliOptions& opt,
     // resolves to the registered SleighBackend.
     if (sleighBackend) img.setArch(ArchId::SLEIGH);
 
-    // ---- arch gate: ArchInfo descriptor (RV32/RV64 today). A missing
-    // descriptor means no backend either — fail before doing work.
-    // ArchId::SLEIGH has no static descriptor (archById -> nullptr); the
-    // spec-derived backend archInfo() stands in for it.
+    // ---- arch gate: ArchInfo descriptor (RV32/RV64/X64/AARCH64 have
+    // static ones via archById). A missing descriptor means no STATIC
+    // arch — but dynamic backends may still serve the id: ArchId::SLEIGH
+    // resolves through the just-registered SleighBackend, and plugin
+    // arch ids 7..15 resolve through the PluginArchBackend adapters
+    // --plugin registered. backendFor() is the single lookup both go
+    // through (it consults the self-registration registry for every id
+    // the hardcoded switch doesn't cover), so one fallback covers both.
     const ArchInfo* archPtr = archById(img.arch());
-    if (!archPtr && sleighBackend) archPtr = &sleighBackend->archInfo();
     if (!archPtr) {
+        if (const dc::IArchBackend* be = dc::backendFor(img.arch()))
+            archPtr = &be->archInfo();
+    }
+    if (!archPtr) {
+        const int archNum = static_cast<int>(img.arch());
         if (img.arch() == ArchId::SLEIGH) {
             std::cerr << "error: --image: arch 'sleigh' requires --sleigh "
                          "SPEC (a SLEIGH spec file)\n";
+        } else if (archNum >= 7 && archNum <= 15) {
+            std::cerr << "error: --image: no backend registered for plugin "
+                         "arch id " << archNum << " in '" << opt.path
+                      << "' (load one with --plugin FILE)\n";
         } else {
             std::cerr << "error: --image: unsupported architecture (arch id "
-                      << static_cast<int>(img.arch()) << ") in '" << opt.path
-                      << "'\n";
+                      << archNum << ") in '" << opt.path << "'\n";
         }
         return 1;
     }

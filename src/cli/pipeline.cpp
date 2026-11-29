@@ -2036,6 +2036,19 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
         return 2;
     }
 
+    // --plugin likewise only has a consumer on the --image path:
+    // runImagePipeline owns the PluginManager that loads the DLLs and
+    // lets their API-v3 arch backends into the backendFor() registry.
+    // The ELF32 path (PipelineContext/runPipeline) never creates a
+    // ScriptContext, so a plugin loaded there could register a backend
+    // but nothing could select it (ELF32 hardcodes RV32) — reject the
+    // combination up front instead of silently ignoring the DLLs.
+    if (!opt.pluginPaths.empty() && !opt.imageMode) {
+        std::cerr << "error: --plugin requires --image (e.g. --image --raw "
+                     "0xADDR --plugin isa.dll --arch-id 7 binary)\n";
+        return 2;
+    }
+
     // --image: generic BinaryImage input (ELF64/PE/Mach-O/firmware/raw)
     // through ImageProgramView — bypasses the ElfFile-bound
     // PipelineContext entirely (see imagepipe.cpp for the supported/
