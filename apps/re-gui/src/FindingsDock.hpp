@@ -1,11 +1,13 @@
 #pragma once
 
-// FindingsDock — SARIF findings table sourced from a .reproj database's
-// comments (WorkspaceController::sarifFindings). The --sarif-in CLI
-// import stores each SARIF result as an eol comment whose text is
-// "[sarif:<ruleId>] <level>: <message>" anchored at a function entry;
-// this dock re-parses those comments into rows. Read-only; double-click
-// (or Enter) asks the host to jump to the finding's address.
+// FindingsDock — findings table sourced from a .reproj database
+// (WorkspaceController::sarifFindings via requestFindings). The
+// canonical channel is the db's structured `findings` table
+// (ruleId/level/message/uri/src — written by --sarif-in and future
+// scanners); "[sarif:<ruleId>] <level>: <msg>" eol comments are the
+// legacy fallback for pre-table databases, deduplicated against the
+// table rows. Read-only; double-click (or Enter) asks the host to
+// jump to the finding's address.
 
 #include "WorkspaceController.hpp"
 

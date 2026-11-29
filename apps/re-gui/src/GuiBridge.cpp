@@ -542,6 +542,9 @@ bool opFindings(WorkspaceController* ctl, const QJsonObject& args,
             {QStringLiteral("addr"), addrVal(f.addr)},
             {QStringLiteral("function"), f.function},
             {QStringLiteral("kind"), f.kind},
+            {QStringLiteral("uri"), f.uri},
+            {QStringLiteral("props"), f.props},
+            {QStringLiteral("src"), f.src},
         }));
     }
     result = QJsonValue(objOf({

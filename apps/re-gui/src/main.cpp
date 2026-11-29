@@ -921,12 +921,15 @@ int selfTestGui(int argc, char** argv, const QString& path) {
                 window.findingCount());
 
     // ---- findings dock ----
-    // Builds a throwaway .reproj carrying two comments in the exact
-    // shape --sarif-in writes — one well-formed "[sarif:rule] level:
-    // msg" and one malformed "[sarif:" line — then drives the
-    // prompt-less loadFindingsDatabase() path and checks the parsed
-    // rows (the dock itself is a plain QTableWidget; rowCount +
-    // controller-side field checks cover it).
+    // Builds a throwaway .reproj carrying the --sarif-in dual-write
+    // shape: structured findings-table rows AND the legacy
+    // "[sarif:..." eol comments. One finding exists in BOTH channels
+    // (same rule/level/message/anchor) to exercise the dedupe; the
+    // other two are comment-only rows (the legacy-project shape). The
+    // dock is fed asynchronously (requestFindings/findingsFinished),
+    // so the row-count check waits on the event loop; the
+    // controller-side field checks stay synchronous via
+    // sarifFindings().
     if (!funcs.isEmpty()) {
         const QString reprojPath = QDir::temp().filePath(
             QStringLiteral("re-gui-selftest-findings-%1.reproj")
@@ -939,7 +942,22 @@ int selfTestGui(int argc, char** argv, const QString& path) {
             auto opened = dc::ReprojDb::open(
                 reprojPath.toUtf8().toStdString());
             if (opened) {
-                dbOk = opened.value
+                dc::Finding tf;
+                tf.addr = funcs[0].addr;
+                tf.ruleId = QStringLiteral("gui-test-table-rule")
+                                .toStdString();
+                tf.level = "error";
+                tf.message = "table probe message";
+                tf.uri = "file:///gui-test-table-rule.sarif";
+                tf.src = "sarif";
+                dbOk = opened.value.addFinding(tf).has_value() &&
+                       opened.value
+                           .addComment(
+                               funcs[0].addr, dc::kCommentEol,
+                               "[sarif:gui-test-table-rule] error: "
+                               "table probe message")
+                           .has_value() &&
+                       opened.value
                            .addComment(
                                funcs[0].addr, dc::kCommentEol,
                                "[sarif:gui-test-rule] warning: findings "
@@ -955,30 +973,51 @@ int selfTestGui(int argc, char** argv, const QString& path) {
         }
         const bool loaded = window.loadFindingsDatabase(reprojPath);
         const auto findings = ctl->sarifFindings(reprojPath);
-        bool fieldsOk = findings.size() == 2;
+        bool fieldsOk = findings.size() == 3;
         if (fieldsOk) {
-            const auto& good = findings[0];
-            const auto& raw = findings[1];
-            fieldsOk = good.ruleId == QLatin1String("gui-test-rule") &&
+            const auto& tbl = findings[0];   // table row (canonical)
+            const auto& good = findings[1];  // comment-only fallback
+            const auto& raw = findings[2];   // malformed comment
+            fieldsOk = tbl.kind == QLatin1String("table") &&
+                       tbl.ruleId ==
+                           QLatin1String("gui-test-table-rule") &&
+                       tbl.level == QLatin1String("error") &&
+                       tbl.src == QLatin1String("sarif") &&
+                       tbl.uri ==
+                           QLatin1String("file:///gui-test-table-rule.sarif") &&
+                       tbl.message.contains(
+                           QLatin1String("table probe")) &&
+                       tbl.addr == funcs[0].addr &&
+                       !tbl.function.isEmpty() &&
+                       good.ruleId == QLatin1String("gui-test-rule") &&
                        good.level == QLatin1String("warning") &&
                        good.message.contains(
                            QLatin1String("findings probe")) &&
                        good.addr == funcs[0].addr &&
                        !good.function.isEmpty() &&
                        good.kind == QLatin1String("sarif") &&
+                       good.src.isEmpty() &&
                        raw.kind == QLatin1String("sarif") &&
                        raw.ruleId == QLatin1String("(unparsed)") &&
                        raw.message ==
                            QLatin1String("[sarif:broken-no-close");
         }
+        // Async delivery: requestFindings -> findingsFinished -> dock.
         const bool dockOk =
-            window.findingCount() == findings.size();
+            waitFor(
+                [&] {
+                    return window.findingCount() ==
+                           static_cast<int>(findings.size());
+                },
+                30000) &&
+            window.findingCount() ==
+                static_cast<int>(findings.size());
         std::printf("selftest-gui: findings db-ok=%d loaded=%d rows=%lld "
                     "dock=%d fields-ok=%d\n",
                     dbOk ? 1 : 0, loaded ? 1 : 0,
                     static_cast<long long>(findings.size()),
                     dockOk ? 1 : 0, fieldsOk ? 1 : 0);
-        if (!dbOk || !loaded || findings.size() != 2 || !dockOk ||
+        if (!dbOk || !loaded || findings.size() != 3 || !dockOk ||
             !fieldsOk)
             ++failures;
         for (const QString& suffix :

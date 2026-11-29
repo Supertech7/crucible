@@ -110,12 +110,16 @@ public:
     int diffMatchRowCount() const;
 
     // Prompt-less Findings-dock drives for --selftest-gui. Findings
-    // come from a .reproj database's "[sarif:...]" comments (written
-    // by the CLI's --sarif-in import); the dock does not watch files.
+    // come from a .reproj database — the structured `findings` table
+    // plus legacy "[sarif:...]" comments (written by the CLI's
+    // --sarif-in import); the dock does not watch files.
     // loadFindingsDatabase() is the same path View → Load Findings
-    // Database… runs minus the file dialog. Returns false when the
-    // path is empty/unreadable. findingCount() is the dock's row
-    // count (0 before a database loads).
+    // Database… runs minus the file dialog; it queues
+    // WorkspaceController::requestFindings() and the dock fills when
+    // findingsFinished lands (async — poll findingCount()). Returns
+    // false when the path is empty or no image is loaded.
+    // findingCount() is the dock's row count (0 before a database
+    // loads).
     bool loadFindingsDatabase(const QString& path);
     int findingCount() const;
 
@@ -192,6 +196,12 @@ private slots:
     void onDiffStatus(const QString& text);
     // Findings dock row jump (finding's anchor address).
     void onFindingActivated(dc::Addr addr);
+    // Async findings-scan completion (WorkspaceController::
+    // requestFindings) — fills the Findings dock for findingsDbPath_.
+    void onFindingsFinished(
+        const QString& dbPath,
+        const QList<WorkspaceController::FindingInfo>& rows,
+        const QString& error);
     // View → Load Findings Database… (file dialog, then the
     // prompt-less loadFindingsDatabase() path).
     void onLoadFindingsDatabase();

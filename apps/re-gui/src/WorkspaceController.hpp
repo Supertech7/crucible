@@ -178,31 +178,46 @@ public:
         size_t tailTotal = 0;
     };
 
-    // ---- SARIF findings (.reproj comments) ----
-    // One finding row parsed from a "[sarif:<ruleId>] <level>: <msg>"
-    // comment — the shape src/cli/sarif.cpp's --sarif-in import writes
-    // into a .reproj database's comments table. `kind` is "sarif" for
-    // well-formed lines and "sarif (raw)" when the comment carries the
-    // "[sarif:" tag but not the full "<rule>] <level>: <msg>" grammar
-    // (the raw comment text is preserved in `message` either way).
+    // ---- SARIF findings (.reproj findings table + legacy comments) ----
+    // One finding row. The canonical source is the .reproj `findings`
+    // table — structured ruleId/level/message/uri/props/src rows that
+    // --sarif-in writes (src/cli/sarif.cpp) alongside its display
+    // comments. Rows parsed from the legacy "[sarif:<ruleId>] <level>:
+    // <msg>" eol comments are the fallback for databases that predate
+    // the table (or carry hand-written sarif comments); the two
+    // channels are deduplicated so a dual-written finding appears once
+    // (table row wins). Table-only fields (`uri`, `props`, `src`) stay
+    // empty on comment rows; `kind` is "table" for structured rows,
+    // "sarif" for well-formed comment rows, and "sarif (raw)" when the
+    // comment carries the "[sarif:" tag but not the full grammar (the
+    // raw comment text is preserved in `message` either way).
     struct FindingInfo {
         QString ruleId;
         QString level;     // error / warning / note / none / "(raw)"
         QString message;
-        dc::Addr addr = 0; // comment anchor (function entry when imported)
+        dc::Addr addr = 0; // finding anchor: the raw result address for
+                           // table rows, the function-entry comment
+                           // anchor for comment rows (0 = unanchored)
         QString function;  // resolved function name, "" when unknown
-        QString kind;
+        QString kind;      // "table" | "sarif" | "sarif (raw)"
+        QString uri;       // artifactLocation.uri (table rows only)
+        QString props;     // findings.propsJson verbatim ("" = none)
+        QString src;       // producer tag e.g. "sarif" ("" = comment row)
     };
 
-    // Scans a .reproj database's comments for "[sarif:" findings.
-    // Synchronous and cheap (one range scan); safe to call on the GUI
-    // thread for typical databases. Returns an empty list and fills
-    // `error` when the file is missing, not a database, or unreadable.
+    // Reads a .reproj database's findings: every row of the structured
+    // `findings` table first (canonical channel), then "[sarif:"
+    // comments that do not duplicate a table row (legacy fallback —
+    // dedupe key is ruleId+level+whitespace-normalized message+the
+    // comment's function-entry anchor, matching the anchor --sarif-in
+    // snaps each result address to). Synchronous; safe to call on the
+    // GUI thread for typical databases — requestFindings() is the async
+    // variant the dock uses. Returns an empty list and fills `error`
+    // when the file is missing, not a database, or unreadable.
     // NOTE: this opens the file through ReprojDb::open, which creates
     // the reproj schema in a valid-but-empty SQLite file — pass real
-    // .reproj paths only. Findings are anchored at the comment's
-    // address; `function` resolves through the db's functions table
-    // first, then the loaded image's inventory.
+    // .reproj paths only. `function` resolves through the db's
+    // functions table first, then the loaded image's inventory.
     QList<FindingInfo> sarifFindings(const QString& dbPath,
                                      QString* error = nullptr) const;
 
@@ -372,6 +387,17 @@ public:
     // Returns 0 with no image.
     quint64 requestBsimFeatures();
 
+    // Async wrapper over sarifFindings() for the Findings dock: the
+    // .reproj path is snapshotted on the calling thread, the scan runs
+    // on queryPool_ under the queryLock_ read side (it still touches
+    // view_ for the function-name fallback), and the result arrives via
+    // findingsFinished. Supersede-on-new-request like the other tagged
+    // kinds — only the newest request's result is emitted. Unlike the
+    // other request*() kinds this does NOT require a loaded image (a
+    // findings .reproj is image-independent; names just resolve
+    // emptier without one). Returns 0 only for an empty path.
+    quint64 requestFindings(const QString& dbPath);
+
     // Batch export ("decompile everything"): walks the function
     // inventory and runs decompileFunction() — honoring decompileOptions()
     // — for every entry on ONE worker job. The inventory is snapshotted
@@ -512,6 +538,12 @@ signals:
     // BSim feature-set completion (see requestBsimFeatures). Emitted
     // only for the newest request; `set.error` carries failures.
     void bsimFeaturesFinished(const BsimFeatureSet& set);
+    // Findings scan completion (see requestFindings). Emitted on the
+    // GUI thread for the newest request only; `error` carries
+    // open/scan failures (rows is empty then).
+    void findingsFinished(const QString& dbPath,
+                          const QList<FindingInfo>& rows,
+                          const QString& error);
     // Emitted after a successful renameFunction(), on the GUI thread.
     // `addr` is the resolved function entry.
     void functionRenamed(dc::Addr addr, const QString& name);
@@ -598,6 +630,7 @@ private:
     quint64 lastExportReq_ = 0;
     quint64 lastSigMatchReq_ = 0;
     quint64 lastBsimReq_ = 0;
+    quint64 lastFindingsReq_ = 0;
 
     // Packed DecompileOptions bitmask (see the anonymous-namespace flag
     // constants in WorkspaceController.cpp). Atomic because query workers

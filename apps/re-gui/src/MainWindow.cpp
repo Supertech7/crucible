@@ -71,6 +71,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             this, &MainWindow::onExportAllFinished);
     connect(controller_, &WorkspaceController::sigMatchFinished,
             this, &MainWindow::onSigMatchFinished);
+    connect(controller_, &WorkspaceController::findingsFinished,
+            this, &MainWindow::onFindingsFinished);
 
     const QSettings settings(QStringLiteral("dc"), QStringLiteral("re-gui"));
     restoreGeometry(settings.value(QStringLiteral("geometry")).toByteArray());
@@ -185,10 +187,10 @@ void MainWindow::buildUi() {
     tabifyDockWidget(sigDock_, diffDock_);
 
     // Findings dock (right column, tabbed with the report docks):
-    // SARIF results that --sarif-in stored as "[sarif:...]" comments
-    // in a .reproj database. Populated on image load when a sibling
-    // .reproj is found, or explicitly via View → Load Findings
-    // Database….
+    // findings that --sarif-in stored in a .reproj database's
+    // structured findings table (plus legacy "[sarif:..." comment
+    // fallback). Populated on image load when a sibling .reproj is
+    // found, or explicitly via View → Load Findings Database….
     findingsDock_ = new FindingsDock(this);
     addDockWidget(Qt::RightDockWidgetArea, findingsDock_);
     connect(findingsDock_, &FindingsDock::findingActivated,
@@ -342,9 +344,10 @@ void MainWindow::onImageLoaded(const QString& path) {
     sigDock_->clearRows();
     diffDock_->clearResults();
 
-    // Findings dock: --sarif-in writes "[sarif:...]" comments into a
-    // .reproj database, which is a separate file from the image. Probe
-    // the two conventional sibling names ("<image>.reproj" then
+    // Findings dock: --sarif-in writes structured rows into a .reproj
+    // database's findings table (plus legacy "[sarif:..." display
+    // comments), which is a separate file from the image. Probe the
+    // two conventional sibling names ("<image>.reproj" then
     // "<base>.reproj"); View → Load Findings Database… covers any
     // other location. No file watching — re-run after re-import.
     findingsDbPath_.clear();
@@ -361,20 +364,10 @@ void MainWindow::onImageLoaded(const QString& path) {
         }
     }
     if (!findingsDbPath_.isEmpty()) {
-        QString ferr;
-        const auto rows =
-            controller_->sarifFindings(findingsDbPath_, &ferr);
-        if (ferr.isEmpty()) {
-            findingsDock_->setFindings(rows);
-            findingsDock_->setNote(
-                QStringLiteral("%1 finding(s) — %2")
-                    .arg(rows.size())
-                    .arg(QFileInfo(findingsDbPath_).fileName()));
-        } else {
-            findingsDock_->clearFindings();
-            findingsDock_->setNote(
-                QStringLiteral("findings scan failed: %1").arg(ferr));
-        }
+        findingsDock_->setNote(QStringLiteral(
+            "scanning %1 for findings…")
+            .arg(QFileInfo(findingsDbPath_).fileName()));
+        controller_->requestFindings(findingsDbPath_);
     } else {
         findingsDock_->clearFindings();
         findingsDock_->setNote(QStringLiteral(
@@ -1082,26 +1075,48 @@ bool MainWindow::loadFindingsDatabase(const QString& path) {
             QStringLiteral("Findings database path is empty"), 5000);
         return false;
     }
-    QString error;
-    const auto rows = controller_->sarifFindings(path, &error);
-    if (!error.isEmpty()) {
+    // Async scan (WorkspaceController::requestFindings): the dock
+    // fills when findingsFinished lands; onFindingsFinished owns the
+    // result handling.
+    findingsDbPath_ = path;
+    findingsDock_->clearFindings();
+    findingsDock_->setNote(QStringLiteral("scanning %1…")
+                               .arg(QFileInfo(path).fileName()));
+    const quint64 req = controller_->requestFindings(path);
+    if (req == 0) {
+        findingsDbPath_.clear();
+        findingsDock_->clearFindings();
         statusBar()->showMessage(
-            QStringLiteral("Findings load failed: %1").arg(error),
-            10000);
+            QStringLiteral("Findings request rejected"), 5000);
         return false;
     }
-    findingsDbPath_ = path;
-    findingsDock_->setFindings(rows);
-    findingsDock_->setNote(
-        QStringLiteral("%1 finding(s) — %2")
-            .arg(rows.size())
-            .arg(QFileInfo(path).fileName()));
     statusBar()->showMessage(
-        QStringLiteral("Findings: %1 row(s) from %2")
-            .arg(rows.size())
+        QStringLiteral("Findings: scanning %1")
             .arg(QFileInfo(path).fileName()),
         5000);
     return true;
+}
+
+void MainWindow::onFindingsFinished(
+    const QString& dbPath,
+    const QList<WorkspaceController::FindingInfo>& rows,
+    const QString& error) {
+    // Only the newest request delivers (controller-side supersede),
+    // but findingsDbPath_ may have moved on — drop anything else.
+    if (dbPath != findingsDbPath_) return;
+    if (rows.isEmpty() && !error.isEmpty()) {
+        findingsDock_->clearFindings();
+        findingsDock_->setNote(
+            QStringLiteral("findings scan failed: %1").arg(error));
+        return;
+    }
+    findingsDock_->setFindings(rows);
+    QString note = QStringLiteral("%1 finding(s) — %2")
+                       .arg(rows.size())
+                       .arg(QFileInfo(dbPath).fileName());
+    if (!error.isEmpty())
+        note += QStringLiteral(" (%1)").arg(error);
+    findingsDock_->setNote(note);
 }
 
 int MainWindow::findingCount() const {

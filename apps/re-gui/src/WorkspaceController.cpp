@@ -629,15 +629,24 @@ std::optional<dc::EmitDocument> WorkspaceController::decompileFunction(
     return doc;
 }
 
-// ---- SARIF findings (.reproj comments) ------------------------------------
+// ---- SARIF findings (.reproj findings table + legacy comments) -----------
 //
-// --sarif-in (src/cli/sarif.cpp) stores each SARIF result as a comment
-// whose text is "[sarif:<ruleId>] <level>: <message>" anchored at the
-// entry of the function containing the result address. There is no
-// findings table in the db schema, so the comments table IS the
-// findings store — this scan re-parses that encoding. The "[sarif:"
-// prefix is the ownership tag the importer itself uses for idempotent
-// re-import, so it is also the filter here.
+// --sarif-in (src/cli/sarif.cpp) DUAL-WRITES each SARIF result: a
+// structured row in the `findings` table (src="sarif", raw result
+// address, uri, props JSON) AND a display comment "[sarif:<ruleId>]
+// <level>: <message>" anchored at the containing function's entry.
+// This scan reads BOTH channels: findings-table rows are canonical
+// (kind="table", full uri/props/src); "[sarif:" comments that do not
+// duplicate a table row are the legacy fallback (kind="sarif" /
+// "sarif (raw)"). The "[sarif:" prefix is also the ownership tag the
+// importer uses for idempotent re-import.
+//
+// Dedupe: a table finding's addr is the RAW result address while its
+// comment is anchored at the function entry, so the key snaps the
+// table addr through the same anchorFor() the importer applies
+// (largest function extent containing the address, else the address
+// itself) and compares ruleId + level + whitespace-normalized message.
+// Table rows always win; only unmatched comments are appended.
 
 namespace {
 
@@ -671,6 +680,16 @@ bool parseSarifCommentText(const QString& text,
     return true;
 }
 
+// Whitespace-normalized message for the table/comment dedupe key: the
+// comment channel collapses whitespace runs (sarifOneLine in
+// src/cli/sarif.cpp) and substitutes "(no message)" for empty text,
+// while findings.message keeps the raw SARIF message.text — normalize
+// both sides so a dual-written finding collapses to one row.
+QString findingKeyMessage(const QString& message) {
+    const QString s = message.simplified();
+    return s.isEmpty() ? QStringLiteral("(no message)") : s;
+}
+
 }  // namespace
 
 QList<WorkspaceController::FindingInfo>
@@ -691,21 +710,26 @@ WorkspaceController::sarifFindings(const QString& dbPath,
     }
     dc::ReprojDb db = std::move(opened.value);
 
-    // commentsInRange binds its bounds as int64_t, so the widest usable
-    // end is INT64_MAX (same clamp src/cli/sarif.cpp uses).
-    auto comments = db.commentsInRange(
-        0, static_cast<dc::Addr>(std::numeric_limits<int64_t>::max()));
-    if (!comments) {
-        if (error)
-            *error = QString::fromUtf8(comments.error.c_str());
-        return out;
-    }
-
-    // Function-name resolution: the .reproj's own functions table
-    // first (it is the db the comments live in), then the loaded
-    // image's inventory as a fallback for hand-anchored comments.
+    // Function-name resolution + comment-anchor snapping: the .reproj's
+    // own functions table first (it is the db the findings live in),
+    // then the loaded image's inventory as a fallback.
     std::vector<dc::FunctionRow> dbFns;
     if (auto fns = db.functions(); fns) dbFns = std::move(*fns);
+
+    // Snap a raw finding address to its containing function's entry —
+    // the same anchorFor() src/cli/sarif.cpp applies when writing the
+    // dual display comment (functions are ordered by entry address).
+    auto anchorFor = [&](dc::Addr a) -> dc::Addr {
+        dc::Addr best = a;
+        for (const dc::FunctionRow& fr : dbFns) {
+            if (fr.addr > a) break;
+            const bool inside =
+                fr.end > fr.addr ? (a >= fr.addr && a < fr.end)
+                                 : (a == fr.addr);
+            if (inside) best = fr.addr;
+        }
+        return best;
+    };
     auto dbFnName = [&](dc::Addr addr) -> QString {
         for (const dc::FunctionRow& fr : dbFns) {
             const bool inside =
@@ -729,6 +753,53 @@ WorkspaceController::sarifFindings(const QString& dbPath,
         }
         return QString();
     };
+    auto fnName = [&](dc::Addr addr) -> QString {
+        QString n = dbFnName(addr);
+        if (n.isEmpty()) n = imgFnName(addr);
+        if (n.isEmpty() && addr != 0)
+            n = QStringLiteral("0x%1").arg(addr, 0, 16);
+        return n;
+    };
+
+    // Dedupe keys for rows already emitted from the findings table, so
+    // the dual-written "[sarif:" comments don't double-report.
+    std::set<std::tuple<QString, QString, QString, dc::Addr>> seen;
+
+    // ---- canonical channel: the structured findings table ----
+    // A findings() failure is not fatal — databases predating the
+    // table (or with a damaged one) still get the comment fallback.
+    if (auto fnd = db.findings(); fnd) {
+        for (const dc::Finding& f : *fnd) {
+            FindingInfo fi;
+            fi.addr = f.addr;
+            fi.ruleId = QString::fromUtf8(f.ruleId.c_str());
+            fi.level = QString::fromUtf8(f.level.c_str());
+            fi.message = QString::fromUtf8(f.message.c_str());
+            if (fi.message.isEmpty())
+                fi.message = QStringLiteral("(no message)");
+            fi.uri = QString::fromUtf8(f.uri.c_str());
+            fi.props = QString::fromUtf8(f.propsJson.c_str());
+            fi.src = QString::fromUtf8(f.src.c_str());
+            fi.kind = QStringLiteral("table");
+            fi.function = fnName(f.addr);
+            out.append(fi);
+            seen.emplace(fi.ruleId, fi.level,
+                         findingKeyMessage(fi.message), anchorFor(f.addr));
+        }
+    }
+
+    // ---- legacy channel: "[sarif:" eol comments ----
+    // commentsInRange binds its bounds as int64_t, so the widest usable
+    // end is INT64_MAX (same clamp src/cli/sarif.cpp uses).
+    auto comments = db.commentsInRange(
+        0, static_cast<dc::Addr>(std::numeric_limits<int64_t>::max()));
+    if (!comments) {
+        // Table rows collected above still return; the caller shows
+        // them with the error noted.
+        if (error)
+            *error = QString::fromUtf8(comments.error.c_str());
+        return out;
+    }
 
     for (const dc::Comment& c : *comments) {
         const QString text = QString::fromUtf8(c.text.c_str());
@@ -743,10 +814,12 @@ WorkspaceController::sarifFindings(const QString& dbPath,
             f.level = QStringLiteral("(raw)");
             f.message = text;
         }
-        f.function = dbFnName(f.addr);
-        if (f.function.isEmpty()) f.function = imgFnName(f.addr);
-        if (f.function.isEmpty())
-            f.function = QStringLiteral("0x%1").arg(f.addr, 0, 16);
+        // Skip comments the findings table already covers (dual-write).
+        if (seen.count(std::make_tuple(f.ruleId, f.level,
+                                       findingKeyMessage(f.message),
+                                       f.addr)) != 0)
+            continue;
+        f.function = fnName(f.addr);
         out.append(f);
     }
     return out;
@@ -1880,6 +1953,33 @@ quint64 WorkspaceController::requestBsimFeatures() {
                 [this, id, gen, set = std::move(set)]() mutable {
                     if (gen != queryGen_ || id != lastBsimReq_) return;
                     emit bsimFeaturesFinished(set);
+                },
+                Qt::QueuedConnection);
+        }));
+    return id;
+}
+
+quint64 WorkspaceController::requestFindings(const QString& dbPath) {
+    if (dbPath.isEmpty()) return 0;
+    const quint64 id = ++nextQueryId_;
+    const quint64 gen = queryGen_;
+    lastFindingsReq_ = id;
+    queryPool_.start(new QueryJob(
+        [this, dbPath, id, gen]() {
+            QList<FindingInfo> rows;
+            QString err;
+            {
+                // Read hold: sarifFindings() resolves function names
+                // through functions(), which reads view_/nameOverrides_.
+                QReadLocker locker(&queryLock_);
+                rows = sarifFindings(dbPath, &err);
+            }
+            QMetaObject::invokeMethod(
+                this,
+                [this, dbPath, id, gen, rows = std::move(rows),
+                 err = std::move(err)]() mutable {
+                    if (gen != queryGen_ || id != lastFindingsReq_) return;
+                    emit findingsFinished(dbPath, rows, err);
                 },
                 Qt::QueuedConnection);
         }));

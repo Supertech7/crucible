@@ -19,7 +19,8 @@ FindingsDock::FindingsDock(QWidget* parent)
     layout->setContentsMargins(4, 4, 4, 4);
     layout->setSpacing(4);
     filter_->setPlaceholderText(
-        QStringLiteral("Filter findings (rule, level, function)…"));
+        QStringLiteral(
+            "Filter findings (rule, level, function, uri)…"));
     filter_->setClearButtonEnabled(true);
     note_->setWordWrap(true);
     layout->addWidget(filter_);
@@ -27,30 +28,27 @@ FindingsDock::FindingsDock(QWidget* parent)
     layout->addWidget(table_, 1);
     setWidget(box);
 
-    table_->setColumnCount(6);
+    table_->setColumnCount(8);
     table_->setHorizontalHeaderLabels(
         {QStringLiteral("Level"), QStringLiteral("Rule"),
-         QStringLiteral("Kind"), QStringLiteral("Function"),
-         QStringLiteral("Address"), QStringLiteral("Message")});
+         QStringLiteral("Kind"), QStringLiteral("Src"),
+         QStringLiteral("Function"), QStringLiteral("Address"),
+         QStringLiteral("URI"), QStringLiteral("Message")});
     table_->horizontalHeader()->setStretchLastSection(true);
-    table_->horizontalHeader()->setSectionResizeMode(
-        0, QHeaderView::ResizeToContents);
-    table_->horizontalHeader()->setSectionResizeMode(
-        1, QHeaderView::ResizeToContents);
-    table_->horizontalHeader()->setSectionResizeMode(
-        2, QHeaderView::ResizeToContents);
-    table_->horizontalHeader()->setSectionResizeMode(
-        3, QHeaderView::ResizeToContents);
-    table_->horizontalHeader()->setSectionResizeMode(
-        4, QHeaderView::ResizeToContents);
+    for (int c = 0; c < 6; ++c)
+        table_->horizontalHeader()->setSectionResizeMode(
+            c, QHeaderView::ResizeToContents);
+    // URI (col 6) keeps the default Interactive mode — artifact URIs
+    // can be long; Message (col 7, last) stretches.
     table_->verticalHeader()->setVisible(false);
     table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
     table_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     table_->setAlternatingRowColors(true);
     table_->setToolTip(QStringLiteral(
-        "SARIF findings imported into a .reproj database "
-        "(--sarif-in) and shown here. Double-click jumps to the "
+        "Findings from a .reproj database — the structured findings "
+        "table (written by --sarif-in and scanners) plus legacy "
+        "\"[sarif:...\" comment rows. Double-click jumps to the "
         "finding's address."));
 
     connect(filter_, &QLineEdit::textChanged, this,
@@ -92,14 +90,26 @@ void FindingsDock::setFindings(
         table_->setItem(r, 0, levelItem);
         table_->setItem(r, 1, new QTableWidgetItem(f.ruleId));
         table_->setItem(r, 2, new QTableWidgetItem(f.kind));
-        table_->setItem(r, 3, new QTableWidgetItem(f.function));
+        // Src: the findings-table producer tag ("sarif", ...); comment
+        // rows carry no src — mark them as the legacy channel.
+        table_->setItem(r, 3, new QTableWidgetItem(
+            f.src.isEmpty() ? QStringLiteral("(comment)") : f.src));
+        table_->setItem(r, 4, new QTableWidgetItem(f.function));
         auto* addrItem =
             new QTableWidgetItem(QStringLiteral("0x%1").arg(f.addr, 0, 16));
         addrItem->setData(Qt::UserRole, QVariant::fromValue(f.addr));
-        table_->setItem(r, 4, addrItem);
+        table_->setItem(r, 5, addrItem);
+        auto* uriItem = new QTableWidgetItem(f.uri);
+        if (!f.uri.isEmpty()) uriItem->setToolTip(f.uri);
+        table_->setItem(r, 6, uriItem);
         auto* msgItem = new QTableWidgetItem(f.message);
-        msgItem->setToolTip(f.message);
-        table_->setItem(r, 5, msgItem);
+        // Structured rows carry producer extras in propsJson — surface
+        // them on the tooltip alongside the message.
+        msgItem->setToolTip(f.props.isEmpty()
+                                ? f.message
+                                : f.message + QStringLiteral("\nprops: ") +
+                                      f.props);
+        table_->setItem(r, 7, msgItem);
         ++r;
     }
     table_->setUpdatesEnabled(true);
