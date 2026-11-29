@@ -2070,4 +2070,13 @@ void recoverCompareSwitches(Function& fn, const ArchInfo& arch = rv32Arch());
 void recoverIrPathSwitches(Function& fn, const ProgramView& elf,
                            const ArchInfo& arch = rv32Arch());
 
+// Indirect-call target annotation: runs resolveIndirectTargets once more
+// on the final IR and records each proven Call site's target set on
+// Stmt::callTargets so stmtText can render `/* targets: ... */`. Must run
+// after every IR transform (the engine's Stmt* keys and the stored sets
+// must describe the emitted IR). Defined in src/emit/emit_recover.cpp,
+// called by emitFunction. Not part of the public API.
+void annotateIndirectCallTargets(Function& fn, const ProgramView& elf,
+                                 const ArchInfo& arch = rv32Arch());
+
 }  // namespace dc

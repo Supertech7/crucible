@@ -4355,6 +4355,12 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
     // into the same isSwitch terminators jump-table recovery produces, and
     // nothing downstream may rebuild the removed compare blocks' edges.
     recoverCompareSwitches(fn, arch);
+    // Indirect-call target annotation: resolveIndirectTargets Call sites
+    // (proven bounded index -> table target set, incl. guard-range
+    // proofs) recorded on Stmt::callTargets for the emitter's
+    // `/* targets: ... */` display. Runs after every IR transform so the
+    // sets describe exactly the IR being emitted.
+    annotateIndirectCallTargets(fn, elf, arch);
     Emitter emitter(fn, elf, structure, callReturns, callParams, typeOverrides,
                     scalarObjects, structOverrides, regNames, frameSlots,
                     sourceLocs, lineMarks, arch, comments, inlineMarks, rustFp,

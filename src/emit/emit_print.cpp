@@ -727,26 +727,55 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                 callText(elf, stmt.callee, stmt.argCount, stmt.fpArgCount,
                          types, calleeTypes, &stmt.args, structs, scalarObjs,
                          names, slots, arch);
-            if (!callReturnsValue(elf, calleeTypes, stmt.callee))
-                return text + ";";
-            if (stmt.retResult) return "return " + text + ";";
-            // A callee proven to return float/double leaves its result in
-            // fa0, not a0 — emit the assignment to the FP register (or a
-            // bare call when the result is dead).
-            if (stmt.callee && stmt.callee->kind == Expr::Kind::Imm &&
-                calleeTypes) {
-                const CalleeTypes::Info* ci = calleeTypes->info(
-                    elf, static_cast<Addr>(stmt.callee->imm));
-                if (ci->ok && ci->returnsValue &&
-                    (ci->retType == "double" || ci->retType == "float")) {
-                    return stmt.fpResultUsed
-                               ? nameOfReg(arch.conv.fpRetReg, names, arch) + " = " + text + ";"
-                               : text + ";";
+            std::string out;
+            bool shaped = true;
+            if (!callReturnsValue(elf, calleeTypes, stmt.callee)) {
+                out = text + ";";
+            } else if (stmt.retResult) {
+                out = "return " + text + ";";
+            } else {
+                shaped = false;
+                // A callee proven to return float/double leaves its result in
+                // fa0, not a0 — emit the assignment to the FP register (or a
+                // bare call when the result is dead).
+                if (stmt.callee && stmt.callee->kind == Expr::Kind::Imm &&
+                    calleeTypes) {
+                    const CalleeTypes::Info* ci = calleeTypes->info(
+                        elf, static_cast<Addr>(stmt.callee->imm));
+                    if (ci->ok && ci->returnsValue &&
+                        (ci->retType == "double" || ci->retType == "float")) {
+                        out = stmt.fpResultUsed
+                                  ? nameOfReg(arch.conv.fpRetReg, names, arch) + " = " + text + ";"
+                                  : text + ";";
+                        shaped = true;
+                    }
+                }
+                if (!shaped) {
+                    out = stmt.resultUsed
+                              ? nameOfReg(arch.conv.retReg, names, arch) + " = " + text + ";"
+                              : text + ";";
                 }
             }
-            return stmt.resultUsed
-                       ? nameOfReg(arch.conv.retReg, names, arch) + " = " + text + ";"
-                       : text + ";";
+            // Proven indirect-call target set (annotateIndirectCallTargets):
+            // display the resolved candidates as a comment — the call itself
+            // stays an opaque function-pointer invocation.
+            if (!stmt.callTargets.empty()) {
+                out += " /* targets: ";
+                constexpr size_t kMaxShown = 8;
+                const size_t shown =
+                    std::min(stmt.callTargets.size(), kMaxShown);
+                for (size_t i = 0; i < shown; ++i) {
+                    if (i != 0) out += ", ";
+                    out += functionNameAt(elf, stmt.callTargets[i]);
+                }
+                if (stmt.callTargets.size() > shown) {
+                    out += ", +" +
+                           std::to_string(stmt.callTargets.size() - shown) +
+                           " more";
+                }
+                out += " */";
+            }
+            return out;
         }
         case StmtKind::Syscall: {
             const char* text = nullptr;

@@ -1146,6 +1146,20 @@ if(MINGW)
 endif()
 add_test(NAME dc_ir_path_switch_tests COMMAND dc_ir_path_switch_tests)
 
+# Indirect-call target annotation tests (annotateIndirectCallTargets in
+# src/emit/emit_recover.cpp): Call-site resolveIndirectTargets results
+# carried on Stmt::callTargets and rendered as /* targets: ... */.
+add_executable(dc_icall_resolve_tests tests/icall_resolve_tests.cpp)
+target_link_libraries(dc_icall_resolve_tests PRIVATE dc dc_arch)
+if(MINGW)
+    target_link_options(dc_icall_resolve_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_icall_resolve_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_icall_resolve_tests>")
+endif()
+add_test(NAME dc_icall_resolve_tests COMMAND dc_icall_resolve_tests)
+
 # Static archive (.a / .lib) parser tests (Phase 1 loader coverage):
 # synthetic in-code archives — normal members, "//" long names, BSD
 # "#1/" names, symbol tables, thin archives, and malformed inputs.

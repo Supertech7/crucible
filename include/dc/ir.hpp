@@ -433,6 +433,14 @@ struct Stmt {
     // the emitter prints a return statement instead of `a0 = f(...)`.
     bool retResult = false;
 
+    // Call only: executable target addresses proven for this indirect call
+    // by the emit-time resolveIndirectTargets pass (sorted, all verified
+    // executable; empty = unproven or already resolved to Imm). Populated
+    // by annotateIndirectCallTargets inside emitFunction after every IR
+    // transform; display-only — the emitter renders it as a
+    // `/* targets: ... */` comment and no semantics-bearing pass reads it.
+    std::vector<Addr> callTargets;
+
     // Address of the machine instruction(s) that produced this node; 0 when
     // not attributable (e.g. statements synthesized by passes). All stmts an
     // instruction expands to (atomic lr/amo pairs, CSR staging, call arg

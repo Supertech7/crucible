@@ -1,5 +1,7 @@
 #include "emit_internal.hpp"
 
+#include "dc/ir_path_emu.hpp"
+
 namespace dc {
 namespace detail {
 
@@ -231,4 +233,48 @@ bool isFrameSlotPseudoReg(uint32_t r) {
 }
 
 }  // namespace detail
+
+
+// Indirect-call target annotation (see emit_internal.hpp). One
+// resolveIndirectTargets run on the final IR yields every proven Call
+// site; the engine's all-or-nothing contract means site.targets is
+// already sorted, deduplicated, and all-executable. Stmt::callTargets is
+// cleared first so a re-emitted Function never carries stale sets.
+void annotateIndirectCallTargets(Function& fn, const ProgramView& elf,
+                                 const ArchInfo& arch) {
+    for (auto& b : fn.blocks)
+        for (auto& s : b.stmts)
+            if (s.kind == StmtKind::Call) s.callTargets.clear();
+
+    bool need = false;
+    for (const auto& b : fn.blocks) {
+        for (const auto& s : b.stmts) {
+            if (s.kind == StmtKind::Call && s.callee &&
+                s.callee->kind != Expr::Kind::Imm) {
+                need = true;
+                break;
+            }
+        }
+        if (need) break;
+    }
+    if (!need) return;
+
+    const IrPathSites sites = resolveIndirectTargets(fn, elf, arch);
+    if (sites.empty()) return;
+    std::unordered_map<const Stmt*, const std::vector<Addr>*> proven;
+    for (const auto& site : sites) {
+        if (site.kind == IrPathSite::Kind::Call && site.call &&
+            !site.targets.empty()) {
+            proven[site.call] = &site.targets;
+        }
+    }
+    if (proven.empty()) return;
+    for (auto& b : fn.blocks) {
+        for (auto& s : b.stmts) {
+            const auto it = proven.find(&s);
+            if (it != proven.end()) s.callTargets = *it->second;
+        }
+    }
+}
+
 }  // namespace dc
