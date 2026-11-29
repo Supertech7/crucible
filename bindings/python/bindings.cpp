@@ -50,6 +50,17 @@ void unwrap(dc::Result<void>&& r) {
 NB_MODULE(dc, m) {
     m.doc() = "decompiler scripting facade (dc::ScriptContext)";
 
+    // dc::ArchId is returned by ScriptContext::arch(); bind it so the
+    // getter is usable from Python.
+    nb::enum_<dc::ArchId>(m, "ArchId")
+        .value("RV32", dc::ArchId::RV32)
+        .value("RV64", dc::ArchId::RV64)
+        .value("X86", dc::ArchId::X86)
+        .value("X64", dc::ArchId::X64)
+        .value("ARM", dc::ArchId::ARM)
+        .value("AARCH64", dc::ArchId::AARCH64)
+        .value("SLEIGH", dc::ArchId::SLEIGH);
+
     nb::enum_<dc::ScriptEvent>(m, "ScriptEvent")
         .value("FUNCTION_DECOMPILED", dc::ScriptEvent::FunctionDecompiled)
         .value("FUNCTION_RENAMED", dc::ScriptEvent::FunctionRenamed)
@@ -68,6 +79,10 @@ NB_MODULE(dc, m) {
     nb::class_<dc::ScriptXref>(m, "Xref")
         .def_ro("from", &dc::ScriptXref::from)
         .def_ro("to", &dc::ScriptXref::to)
+        // `from` is a Python keyword — reachable via getattr() but not
+        // attribute syntax; provide keyword-safe aliases.
+        .def_prop_ro("src", [](const dc::ScriptXref& x) { return x.from; })
+        .def_prop_ro("dst", [](const dc::ScriptXref& x) { return x.to; })
         .def_ro("kind", &dc::ScriptXref::kind)
         .def_ro("outgoing", &dc::ScriptXref::outgoing);
 
