@@ -525,6 +525,20 @@ public:
             // to the section end and overlap everything after it).
             Addr end = elf_.sectionEnd(addr);
             if (i + 1 < valid.size() && elf_.sectionEnd(valid[i + 1]) == end) end = valid[i + 1];
+            // Trim trailing inter-function padding: the sweep skips
+            // nop-equivalent and undecodable bytes between functions, but
+            // the extent still runs to the next start. Pull `end` back
+            // over trailing bytes no claim covers that decode as padding
+            // or not at all; bytes decoding as real instructions (dead
+            // code, inline data) keep the extent — same conservatism as
+            // the sweep's candidate validation.
+            while (end >= addr + 2) {
+                const Addr cand = maskAddr(end - 2, addrBits_);
+                if (claimedContains(cand)) break;
+                Insn insn;
+                if (decodeAt(cand, insn) && !isNopEquivalent(insn)) break;
+                end = cand;
+            }
             ElfSymbol sym;
             std::ostringstream name;
             name << "sub_" << std::hex << addr;
