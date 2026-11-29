@@ -1063,12 +1063,22 @@ struct McpSession {
 //   debug_read_mem  {session, address, size?}
 //   debug_write_mem {session, address, data?|value?, size?}
 //   debug_read_reg  {session, reg?}                   reg dump / single reg
+//   debug_write_reg {session, reg, value?|data?}      set a register
+//   debug_set_pc    {session, address}                jump pc
+//   debug_watch     {session, address, size?, kind?}  rv32-only watchpoint
+//   debug_unwatch   {session}                         clear watchpoints
+//   debug_rewind    {session, steps?}                 reverse N traced steps
+//   debug_rewind_to {session, address}                rewind to before pc
 //   debug_reset     {session, entry?, args?}          re-prime the machine
 //   debug_stop      {session}                          kill the child
 //   debug_list      {}                                 list live sessions
 //
 // The daemon's stop codes (emuStep/emuRun "rc"): 0 running, 1 halt,
-// -1 fault, -2 step budget, -3 syscall/exception, -4 unsupported.
+// -1 fault, -2 step budget, -3 syscall/exception, -4 unsupported,
+// -5 watchpoint hit (rv32 only). Reverse execution (debug_rewind /
+// debug_rewind_to) works on every arch: emuOpen/emuReset record a
+// bounded WritesOnly trace automatically (4096 records by default),
+// so only the most recent ~traceCap steps are reachable.
 // debug_continue semantics: without until_address it is one emuRun to a
 // terminal rc or the absolute step cap; with until_address it steps one
 // instruction per RPC until pc == until_address (checked at instruction
@@ -1718,6 +1728,184 @@ Json debugCallTool(McpSession& s, const std::string& name, const Json& args,
         ds->steps = 0;   // reset re-primes the machine: steps restart
         return debugTextResult(
             debugStatusText("session " + ds->id + ": reset", res), false);
+    }
+
+    if (name == "debug_write_reg") {
+        std::string regName;
+        if (!argString(args, "reg", regName) || regName.empty()) {
+            errMsg = "missing or invalid argument: reg";
+            return Json{};
+        }
+        // Validate against the live emuRegs table (same source
+        // debug_read_reg uses) so typos fail here with the valid names
+        // instead of a bare daemon error.
+        Json probe;
+        std::string err;
+        if (!debugRpc(*ds, "emuRegs", Json::objectV(), probe, err)) {
+            return rpcFail("debug_write_reg", err);
+        }
+        const Json* regs = probe.find("regs");
+        bool known = false;
+        std::string names;
+        if (regs && regs->type == Json::Type::Obj) {
+            for (const auto& [k, v] : regs->obj) {
+                (void)v;
+                if (!names.empty()) names += ", ";
+                names += k;
+                if (k == regName) known = true;
+            }
+        }
+        if (!known) {
+            errMsg = "debug_write_reg: unknown register '" + regName +
+                     "' (valid: " + names + ")";
+            return Json{};
+        }
+        Json params = Json::objectV();
+        params.set("reg", Json::stringV(regName));
+        std::string dataHex;
+        if (argString(args, "data", dataHex) && !dataHex.empty()) {
+            // Raw little-endian register bytes (for >64-bit regs like
+            // xmmN); the daemon enforces even length + width.
+            params.set("data", Json::stringV(dataHex));
+        } else {
+            std::string valTxt;
+            if (!argText(args, "value", valTxt) || valTxt.empty()) {
+                errMsg = "debug_write_reg: requires \"value\" or \"data\"";
+                return Json{};
+            }
+            params.set("value", Json::stringV(valTxt));
+        }
+        Json res;
+        if (!debugRpc(*ds, "emuRegWrite", std::move(params), res, err)) {
+            return rpcFail("debug_write_reg", err);
+        }
+        std::string out = "session " + ds->id + ": " + regName + " = ";
+        if (const Json* v = res.find("value"))
+            out += debugRegText(*v);
+        else
+            out += "?";
+        out += '\n';
+        return debugTextResult(out, false);
+    }
+
+    if (name == "debug_set_pc") {
+        std::string addrTxt;
+        if (!argText(args, "address", addrTxt) || addrTxt.empty()) {
+            errMsg = "missing or invalid argument: address";
+            return Json{};
+        }
+        uint64_t addr = 0;
+        if (!parseAddrText(addrTxt, addr)) {
+            errMsg = "debug_set_pc: invalid \"address\": " + addrTxt;
+            return Json{};
+        }
+        Json params = Json::objectV();
+        params.set("addr", Json::stringV(hex64(addr)));
+        Json res;
+        std::string err;
+        if (!debugRpc(*ds, "emuSetPc", std::move(params), res, err)) {
+            return rpcFail("debug_set_pc", err);
+        }
+        debugNoteState(*ds, res);
+        return debugTextResult(
+            debugStatusText("session " + ds->id + ": set_pc", res),
+            false);
+    }
+
+    if (name == "debug_watch" || name == "debug_unwatch") {
+        if (name == "debug_unwatch") {
+            Json res;
+            std::string err;
+            if (!debugRpc(*ds, "emuUnwatch", Json::objectV(), res, err)) {
+                return rpcFail("debug_unwatch", err);
+            }
+            return debugTextResult(
+                "session " + ds->id + ": watchpoints cleared\n", false);
+        }
+        std::string addrTxt;
+        if (!argText(args, "address", addrTxt) || addrTxt.empty()) {
+            errMsg = "missing or invalid argument: address";
+            return Json{};
+        }
+        uint64_t addr = 0;
+        if (!parseAddrText(addrTxt, addr)) {
+            errMsg = "debug_watch: invalid \"address\": " + addrTxt;
+            return Json{};
+        }
+        Json params = Json::objectV();
+        params.set("addr", Json::stringV(hex64(addr)));
+        long long size = 4;
+        if (argInt(args, "size", size)) {
+            if (size < 1 || size > 16) {
+                errMsg = "debug_watch: \"size\" must be 1..16";
+                return Json{};
+            }
+            params.set("size", Json::numberV(static_cast<double>(size)));
+        }
+        std::string kind;
+        if (argString(args, "kind", kind) && !kind.empty()) {
+            if (kind != "write" && kind != "read" &&
+                kind != "readwrite" && kind != "access" && kind != "rw") {
+                errMsg = "debug_watch: \"kind\" must be "
+                         "write|read|readwrite";
+                return Json{};
+            }
+            params.set("kind", Json::stringV(kind));
+        }
+        Json res;
+        std::string err;
+        if (!debugRpc(*ds, "emuWatch", std::move(params), res, err)) {
+            return rpcFail("debug_watch", err);
+        }
+        std::string out = "session " + ds->id + ": watch set at ";
+        out += hex64(addr);
+        if (const Json* w = res.find("watch")) {
+            if (const Json* k = w->find("kind"))
+                if (k->type == Json::Type::Str)
+                    out += " (" + k->str + ")";
+        }
+        out += " — rv32 sessions only; hits stop step/continue with "
+               "rc=-5\n";
+        return debugTextResult(out, false);
+    }
+
+    if (name == "debug_rewind" || name == "debug_rewind_to") {
+        Json params = Json::objectV();
+        std::string method;
+        if (name == "debug_rewind") {
+            method = "emuRewind";
+            long long steps = 1;
+            if (argInt(args, "steps", steps)) {
+                if (steps < 1 || steps > 10000000) {
+                    errMsg = "debug_rewind: \"steps\" must be 1..10000000";
+                    return Json{};
+                }
+            }
+            params.set("steps", Json::numberV(static_cast<double>(steps)));
+        } else {
+            method = "emuRewindTo";
+            std::string addrTxt;
+            if (!argText(args, "address", addrTxt) || addrTxt.empty()) {
+                errMsg = "missing or invalid argument: address";
+                return Json{};
+            }
+            uint64_t addr = 0;
+            if (!parseAddrText(addrTxt, addr)) {
+                errMsg = "debug_rewind_to: invalid \"address\": " +
+                         addrTxt;
+                return Json{};
+            }
+            params.set("pc", Json::stringV(hex64(addr)));
+        }
+        Json res;
+        std::string err;
+        if (!debugRpc(*ds, method, std::move(params), res, err)) {
+            return rpcFail(name, err);
+        }
+        debugNoteState(*ds, res);
+        return debugTextResult(
+            debugStatusText("session " + ds->id + ": " + name, res),
+            false);
     }
 
     errMsg = "unknown tool: " + name;
@@ -2464,6 +2652,67 @@ Json toolsList() {
             toolSchema({{"session", dbgSession},
                         {"reg", strProp("register name")}},
                        {"session"})));
+
+        tools.arr.push_back(makeTool(
+            "debug_write_reg",
+            "Write a register in a debug session by name (names are the "
+            "daemon's GDB-conventional per-arch table — same keys "
+            "debug_read_reg reports; \"pc\"/\"rip\" also work). Pass "
+            "\"value\" (0x hex or decimal) or \"data\" (even-length "
+            "little-endian hex, for >64-bit regs like xmmN).",
+            toolSchema({{"session", dbgSession},
+                        {"reg", strProp("register name")},
+                        {"value", strProp("new value (0x hex or decimal)")},
+                        {"data", strProp("raw LE hex bytes (wide regs)")}},
+                       {"session", "reg"})));
+
+        tools.arr.push_back(makeTool(
+            "debug_set_pc",
+            "Set a debug session's program counter to \"address\" "
+            "(0xADDR or decimal) — the next step/continue resumes "
+            "there.",
+            toolSchema({{"session", dbgSession},
+                        {"address", dbgAddr}},
+                       {"session", "address"})));
+
+        tools.arr.push_back(makeTool(
+            "debug_watch",
+            "Set a data watchpoint at \"address\" (\"size\" bytes, "
+            "default 4, max 16; \"kind\" write|read|readwrite, default "
+            "write). RV32 sessions only — other arches return an error. "
+            "A hit stops debug_step/debug_continue with rc=-5 and a "
+            "\"watch\" detail object.",
+            toolSchema({{"session", dbgSession},
+                        {"address", dbgAddr},
+                        {"size", numProp("watched byte count 1..16")},
+                        {"kind", strProp("write|read|readwrite")}},
+                       {"session", "address"})));
+
+        tools.arr.push_back(makeTool(
+            "debug_unwatch",
+            "Clear all watchpoints and hit history in a debug session.",
+            toolSchema({{"session", dbgSession}}, {"session"})));
+
+        tools.arr.push_back(makeTool(
+            "debug_rewind",
+            "Reverse-execute \"steps\" instructions (default 1) in a "
+            "debug session. Works on every arch via the engine's "
+            "recorded trace (bounded ring, ~4096 steps by default — "
+            "older history is gone). Fails when the requested depth "
+            "exceeds retained history.",
+            toolSchema({{"session", dbgSession},
+                        {"steps", numProp("instructions to undo")}},
+                       {"session"})));
+
+        tools.arr.push_back(makeTool(
+            "debug_rewind_to",
+            "Rewind a debug session to just before the most recent "
+            "recorded execution of the instruction at \"address\" "
+            "(pc == address afterwards). Same trace limits as "
+            "debug_rewind.",
+            toolSchema({{"session", dbgSession},
+                        {"address", dbgAddr}},
+                       {"session", "address"})));
 
         tools.arr.push_back(makeTool(
             "debug_reset",

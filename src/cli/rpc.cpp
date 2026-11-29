@@ -43,17 +43,24 @@
 // Live emulation sessions (all arches --image --emulate supports —
 // rv32 ELF/raw, rv64, aarch64, x86-64 — behind the GdbEmu adapter
 // interface):
-//   emuOpen    {elf, func?|addr?|entry?, args?, rawBase?, arch?}
+//   emuOpen    {elf, func?|addr?|entry?, args?, rawBase?, arch?,
+//               trace?, traceCap?}
 //   emuStep    {elf, n?}          step n insns (default 1)
 //   emuRun     {elf, maxSteps?}   run to halt/fault/syscall/unsupported
 //   emuRegs    {elf}              architectural register dump
+//   emuRegWrite{elf, reg, value|data}   write a register by regDesc name
+//   emuSetPc   {elf, addr}        set pc directly (like a GDB `c *addr`)
 //   emuMemRead {elf, addr, len?}  -> {addr, len, data: hex}
 //   emuMemWrite{elf, addr, data|value+size}
-//   emuReset   {elf, entry?, args?}
+//   emuWatch   {elf, addr, size?, kind?}  rv32-only data watchpoint
+//   emuUnwatch {elf}              clear all watchpoints + hit history
+//   emuRewind  {elf, steps?}      reverse-execute n traced steps
+//   emuRewindTo{elf, pc|addr}     rewind to just before pc last ran
+//   emuReset   {elf, entry?, args?, trace?, traceCap?}
 //   emuClose   {elf}
 // Results carry {stop, rc, pc, steps[, ret, error]}; stop codes match
 // the engines' step() convention (1 halt, -1 fault, -2 budget,
-// -3 syscall/exception, -4 unsupported).
+// -3 syscall/exception, -4 unsupported, -5 watchpoint hit).
 //
 // Transport rules: stdout carries ONLY protocol frames — every pipeline
 // diagnostic (the language hint, progress, warnings) is captured per call
@@ -118,21 +125,43 @@ namespace {
 // memory access, reset, and the register dump are arch-agnostic and the
 // reg dump reuses each adapter's GDB-conventional regDesc() table.
 //
-//   emuOpen    {elf, func?|addr?|entry?, args?, rawBase?, arch?}
+//   emuOpen    {elf, func?|addr?|entry?, args?, rawBase?, arch?,
+//               trace?, traceCap?}
 //   emuStep    {elf, n?}             step up to n insns (default 1)
 //   emuRun     {elf, maxSteps?}      run until halt/fault/syscall/
 //                                    unsupported or the step cap
 //   emuRegs    {elf}                 architectural register dump
+//   emuRegWrite{elf, reg, value|data} write a register (regDesc name;
+//                                    "pc" routes to setPc on every arch)
+//   emuSetPc   {elf, addr}           set pc directly
 //   emuMemRead {elf, addr, len?}     -> {addr, len, data: hex}
 //   emuMemWrite{elf, addr, data|value+size}
-//   emuReset   {elf, entry?, args?}  re-prime at entry (default: open entry)
+//   emuWatch   {elf, addr, size?, kind?}  rv32-only data watchpoint
+//                                    (kind: write|read|readwrite)
+//   emuUnwatch {elf}                 clear watchpoints + hit history
+//   emuRewind  {elf, steps?}         reverse-execute n traced steps
+//   emuRewindTo{elf, pc|addr}        rewind to just before pc last ran
+//   emuReset   {elf, entry?, args?, trace?, traceCap?}
 //   emuClose   {elf}
 //
 // Stop codes mirror the engines' step() convention, reported as `rc`
 // plus a `stop` string: 0 running, 1 halt (link/return sentinel),
 // -1 fault (fetch/decode/memory), -2 step budget, -3 syscall/exception/
-// system insn, -4 unsupported IR/intrinsic. `steps`/`pc` are cumulative
-// since the last reset. Per-arch limits (see the interp headers):
+// system insn, -4 unsupported IR/intrinsic, -5 watchpoint hit (rv32
+// only — the image emus expose no memory-access hooks). A -5 result
+// also carries a `watch` object {addr, watch, pc, size, value, write}
+// describing the last WatchHit.
+//
+// Reverse execution: every engine keeps a rewind-capable trace, so
+// emuOpen/emuReset automatically start a WritesOnly trace (capacity
+// params.traceCap records, default 4096) unless params.trace == false
+// or traceCap == 0. emuRewind{steps} calls the adapter's rewind(n);
+// emuRewindTo{pc|addr} dispatches to the concrete engine's
+// rewindTo(pc). History is bounded by the ring: rewinding further
+// back than the retained records fails with an RpcError. Caveats
+// (same as the GDB server): host-side register/pc writes and
+// emuMemWrite pokes are not trace records, so rewinding across them
+// restores traced state only. Per-arch limits (see the interp headers):
 // Arm64Emu models no SIMD above 64 bits and treats exclusive/CAS ops as
 // single-hart NOPs after their load/store stmts; X64Emu leaves
 // `ret imm16` imprecise, does not model segmentation, and reads
@@ -306,6 +335,27 @@ Addr emuResolveEntry(const EmuSession& s, const Json& params,
     return fallback;
 }
 
+// Defined below with the other emu* helpers; needed here because
+// emuFinishOpen/emuReset start the rewind trace right after reset().
+uint64_t emuUintParam(const Json& params, const char* key,
+                      uint64_t fallback);
+
+// Starts the rewind-capable execution trace after a reset (reset()
+// discards any active trace on every engine, so this must run AFTER
+// view->reset()). All four adapters report reverseSupported(); the
+// 64-bit engines map WritesOnly to their always-on delta undo trace.
+// params.trace == false or params.traceCap == 0 disables recording;
+// traceCap otherwise sizes the ring (default 4096 records — the same
+// default the engines' own startTrace uses).
+void emuStartTrace(EmuSession& s, const Json& params) {
+    if (!s.view->reverseSupported() || s.view->tracing()) return;
+    const Json* t = rpcParam(params, "trace");
+    if (t && t->type == Json::Type::Bool && !t->boolean) return;
+    const uint64_t cap = emuUintParam(params, "traceCap", 4096);
+    if (cap == 0) return;
+    s.view->startTrace(TraceMode::WritesOnly, cap);
+}
+
 // Common emuOpen tail: resolve entry, prime args via reset(), install
 // the session, and build the {ok, arch, entry, pc, regions} response.
 Json emuFinishOpen(ElfSession& sess, const std::string& elf,
@@ -316,6 +366,7 @@ Json emuFinishOpen(ElfSession& sess, const std::string& elf,
     const Addr entry = emuResolveEntry(*s, params, imageEntry);
     const std::vector<uint64_t> args = emuArgsParam(params);
     s->view->reset(entry, args);
+    emuStartTrace(*s, params);  // after reset: reset clears the trace
     s->entry = entry;
     s->args = args;
 
@@ -481,6 +532,7 @@ const char* emuStopName(int rc) {
         case -2: return "budget";
         case -3: return "syscall";
         case -4: return "unsupported";
+        case -5: return "watchpoint";
         default: return "error";
     }
 }
@@ -513,6 +565,21 @@ Json emuStatusJson(EmuSession& s, int rc) {
             }
         }
     }
+    if (rc == -5) {
+        // Watchpoint stop (rv32 only): report the newest WatchHit.
+        const auto& hits = s.view->watchHits();
+        if (!hits.empty()) {
+            const WatchHit& h = hits.back();
+            Json w = Json::objectV();
+            w.set("addr", Json::stringV(emuHex64(h.addr)));
+            w.set("watch", Json::stringV(emuHex64(h.watchAddr)));
+            w.set("pc", Json::stringV(emuHex64(h.pc)));
+            w.set("size", Json::numberV(static_cast<double>(h.size)));
+            w.set("value", Json::stringV(emuHex64(h.value)));
+            w.set("write", Json::booleanV(h.write));
+            r.set("watch", std::move(w));
+        }
+    }
     if (rc != 0) {
         const std::string err = emuEngineError(s);
         if (!err.empty()) r.set("error", Json::stringV(err));
@@ -529,13 +596,22 @@ EmuSession& emuSessionFor(ElfSession& sess) {
 
 // Executes view->step() until `target` steps are reached or a terminal
 // rc arrives. Guards against a pathological step() that neither faults
-// nor advances the counter.
+// nor advances the counter. On rv32 sessions with watchpoints armed a
+// step that grows the engine's WatchHit FIFO stops the run with rc -5
+// (the watchpoint stop code — see emuStopName).
 int emuStepUntil(EmuSession& s, uint64_t target) {
     int rc = 0;
+    const bool watch = s.view->watchpointsSupported();
+    const size_t hitsBefore =
+        watch ? s.view->watchHits().size() : 0;
     while (s.view->steps() < target) {
         const uint64_t before = s.view->steps();
         rc = s.view->step();
         if (rc != 0 || s.view->steps() == before) break;
+        if (watch && s.view->watchHits().size() > hitsBefore) {
+            rc = -5;
+            break;
+        }
     }
     return rc;
 }
@@ -717,6 +793,7 @@ Json emuMethod(const std::string& method, ElfSession& sess,
         const std::vector<uint64_t> args =
             rpcParam(params, "args") ? emuArgsParam(params) : s.args;
         s.view->reset(entry, args);
+        emuStartTrace(s, params);  // after reset: reset clears the trace
         s.entry = entry;
         s.args = args;
         Json r = Json::objectV();
@@ -724,6 +801,179 @@ Json emuMethod(const std::string& method, ElfSession& sess,
         r.set("entry", Json::stringV(emuHex64(entry)));
         r.set("pc", Json::stringV(emuHex64(s.view->pc())));
         return r;
+    }
+    if (method == "emuRegWrite") {
+        const std::string reg = rpcParamString(params, "reg");
+        if (reg.empty())
+            throw RpcError("emuRegWrite requires params.reg");
+        const auto& descs = s.view->regDesc();
+        int idx = -1;
+        for (size_t i = 0; i < descs.size(); ++i) {
+            if (std::strcmp(descs[i].name, reg.c_str()) == 0) {
+                idx = static_cast<int>(i);
+                break;
+            }
+        }
+        if (idx < 0) {
+            throw RpcError("emuRegWrite: unknown register '" + reg +
+                           "' (names are the emuRegs keys)");
+        }
+        const uint32_t regBytes = descs[idx].bits / 8;
+        if (regBytes == 0 || regBytes > 16) {
+            throw RpcError("emuRegWrite: register '" + reg +
+                           "' has unsupported width");
+        }
+        // Full-width little-endian image of the new value; the adapter
+        // zeroes bytes beyond nbytes, so a scalar write clears the
+        // register's upper bits (standard debugger set-reg semantics).
+        std::vector<uint8_t> bytes(regBytes, 0);
+        const Json* data = rpcParam(params, "data");
+        if (data && data->type == Json::Type::Str) {
+            std::vector<uint8_t> raw;
+            if (!emuHexDecode(data->str, raw))
+                throw RpcError(
+                    "emuRegWrite: data must be even-length hex");
+            if (raw.size() > regBytes) {
+                throw RpcError("emuRegWrite: data is " +
+                               std::to_string(raw.size()) +
+                               " bytes but '" + reg + "' is " +
+                               std::to_string(regBytes) + " bytes");
+            }
+            std::copy(raw.begin(), raw.end(), bytes.begin());
+        } else {
+            const Json* vv = rpcParam(params, "value");
+            if (!vv) {
+                throw RpcError(
+                    "emuRegWrite requires params.value or params.data");
+            }
+            const std::string t = rpcJsonScalar(*vv);
+            Addr v = 0;
+            if (!parseAddress(t, v))
+                throw RpcError("emuRegWrite: bad value '" + t + "'");
+            const uint64_t n =
+                std::min<uint64_t>(regBytes, 8);
+            for (uint64_t i = 0; i < n; ++i)
+                bytes[i] = static_cast<uint8_t>(v >> (8 * i));
+        }
+        if (!s.view->regWrite(idx, bytes.data(), bytes.size())) {
+            throw RpcError("emuRegWrite: write refused for '" + reg +
+                           "'");
+        }
+        Json r = Json::objectV();
+        r.set("ok", Json::booleanV(true));
+        r.set("reg", Json::stringV(reg));
+        // Echo the architectural value back in emuRegs formatting.
+        const uint64_t v = s.view->regValue(idx);
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "0x%0*llx",
+                      static_cast<int>(descs[idx].bits / 4),
+                      static_cast<unsigned long long>(v));
+        r.set("value", Json::stringV(buf));
+        return r;
+    }
+    if (method == "emuSetPc") {
+        const std::string t = rpcParamString(params, "addr");
+        if (t.empty())
+            throw RpcError("emuSetPc requires params.addr");
+        Addr a = 0;
+        if (!parseAddress(t, a))
+            throw RpcError("emuSetPc: bad addr '" + t + "'");
+        s.view->setPc(a);
+        Json r = Json::objectV();
+        r.set("ok", Json::booleanV(true));
+        r.set("pc", Json::stringV(emuHex64(s.view->pc())));
+        r.set("steps", Json::numberV(static_cast<double>(s.view->steps())));
+        return r;
+    }
+    if (method == "emuWatch") {
+        if (!s.view->watchpointsSupported()) {
+            throw RpcError("emuWatch: watchpoints are only supported on "
+                           "rv32 sessions (arch '" + s.arch + "')");
+        }
+        const std::string addrTxt = rpcParamString(params, "addr");
+        if (addrTxt.empty())
+            throw RpcError("emuWatch requires params.addr");
+        Addr addr = 0;
+        if (!parseAddress(addrTxt, addr))
+            throw RpcError("emuWatch: bad addr '" + addrTxt + "'");
+        const uint64_t size = emuUintParam(params, "size", 4);
+        if (size == 0 || size > 16) {
+            throw RpcError("emuWatch: size must be 1..16");
+        }
+        const std::string kindTxt = rpcParamString(params, "kind");
+        WatchKind kind = WatchKind::Write;
+        std::string kindName = "write";
+        if (kindTxt == "read") {
+            kind = WatchKind::Read;
+            kindName = "read";
+        } else if (kindTxt == "readwrite" || kindTxt == "access" ||
+                   kindTxt == "rw") {
+            kind = WatchKind::ReadWrite;
+            kindName = "readwrite";
+        } else if (!kindTxt.empty() && kindTxt != "write") {
+            throw RpcError("emuWatch: kind must be write|read|readwrite");
+        }
+        if (!s.view->addWatchpoint(addr, static_cast<uint32_t>(size),
+                                   kind)) {
+            throw RpcError("emuWatch: engine refused the watchpoint");
+        }
+        Json r = Json::objectV();
+        r.set("ok", Json::booleanV(true));
+        Json w = Json::objectV();
+        w.set("addr", Json::stringV(emuHex64(addr)));
+        w.set("size", Json::numberV(static_cast<double>(size)));
+        w.set("kind", Json::stringV(kindName));
+        r.set("watch", std::move(w));
+        return r;
+    }
+    if (method == "emuUnwatch") {
+        s.view->clearWatchpoints();
+        s.view->clearWatchHits();
+        Json r = Json::objectV();
+        r.set("ok", Json::booleanV(true));
+        r.set("cleared", Json::booleanV(true));
+        return r;
+    }
+    if (method == "emuRewind" || method == "emuRewindTo") {
+        if (!s.view->reverseSupported()) {
+            throw RpcError(std::string(method) +
+                           ": reverse execution not supported on arch '" +
+                           s.arch + "'");
+        }
+        bool ok = false;
+        if (method == "emuRewind") {
+            uint64_t n = emuUintParam(params, "steps", 1);
+            if (n == 0) throw RpcError("emuRewind: steps must be >= 1");
+            if (n > 10000000) n = 10000000;
+            ok = s.view->rewind(n);
+            if (!ok) {
+                throw RpcError("emuRewind: cannot rewind " +
+                               std::to_string(n) +
+                               " step(s) — no recorded history (trace "
+                               "disabled or the ring already wrapped)");
+            }
+        } else {
+            std::string t = rpcParamString(params, "pc");
+            if (t.empty()) t = rpcParamString(params, "addr");
+            if (t.empty())
+                throw RpcError("emuRewindTo requires params.pc (or addr)");
+            Addr pc = 0;
+            if (!parseAddress(t, pc))
+                throw RpcError("emuRewindTo: bad pc '" + t + "'");
+            // The GdbEmu adapter exposes rewind(n) but not rewindTo(pc);
+            // dispatch to the concrete engine's rewindTo (all four
+            // implement the same contract — see the interp headers).
+            if (s.rv32) ok = s.rv32->rewindTo(pc);
+            else if (s.arm64) ok = s.arm64->rewindTo(pc);
+            else if (s.x64) ok = s.x64->rewindTo(pc);
+            else if (s.rv64) ok = s.rv64->rewindTo(pc);
+            if (!ok) {
+                throw RpcError("emuRewindTo: no recorded instruction at " +
+                               emuHex64(pc) +
+                               " (never executed, or history wrapped)");
+            }
+        }
+        return emuStatusJson(s, 0);
     }
     throw RpcError("unknown method '" + method + "'");  // unreachable
 }
@@ -1207,7 +1457,9 @@ struct RpcServer {
             "search", "objects", "strings", "fid", "refs", "path",
             "dot", "loadProject", "saveProject", "lookup", "locate",
             "emuOpen", "emuStep", "emuRun", "emuRegs", "emuMemRead",
-            "emuMemWrite", "emuReset", "emuClose"};
+            "emuMemWrite", "emuReset", "emuClose", "emuRegWrite",
+            "emuSetPc", "emuWatch", "emuUnwatch", "emuRewind",
+            "emuRewindTo"};
         if (!kMethods.count(method)) {
             throw RpcError("unknown method '" + method + "'");
         }
@@ -1222,7 +1474,10 @@ struct RpcServer {
         if (method == "emuOpen" || method == "emuStep" ||
             method == "emuRun" || method == "emuRegs" ||
             method == "emuMemRead" || method == "emuMemWrite" ||
-            method == "emuReset" || method == "emuClose") {
+            method == "emuReset" || method == "emuClose" ||
+            method == "emuRegWrite" || method == "emuSetPc" ||
+            method == "emuWatch" || method == "emuUnwatch" ||
+            method == "emuRewind" || method == "emuRewindTo") {
             return emuMethod(method, sess, elf, params, rawBase);
         }
 
