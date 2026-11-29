@@ -34,6 +34,16 @@ OFF_NAME_BAR = 0x20        # ".?AUBar@@"   -> struct Bar
 OFF_DECOY = 0x2C           # "not a type !!" (space/! -> rejected)
 OFF_TI = 0x40              # fake typeinfo object (ptrBytes=4 image)
 OFF_VT = 0x50              # fake vtable slot region
+# Vtable layout (address point = OFF_VT + 4):
+#   OFF_VT+0  -> typeinfo object (vtable[-1] slot)
+#   OFF_VT-4  -> offset-to-top = 0
+#   OFF_VT+4  -> slot 0: first virtual (exec ptr)
+#   OFF_VT+8  -> slot 1: second virtual (exec ptr)
+#   OFF_VT+12 -> 0 terminator (walk stops)
+# The ELF variant names both targets via .symtab STT_FUNC symbols
+# (methodA @ .text+0, methodB @ .text+4) so vtable->function decoding
+# produces proven attributions; the raw variant has no symbols, so its
+# slots must come out heuristic/unnamed.
 
 STRINGS = [
     (OFF_NAME_A, b"1A\x00"),
@@ -63,12 +73,15 @@ def build_payload(base: int) -> bytes:
     w32(OFF_TI + 4, base + OFF_NAME_A)  # -> "1A" string
 
     # Fake vtable: word at OFF_VT equals the typeinfo object address
-    # (vtable[-1] slot); address point OFF_VT+4 holds an executable
-    # pointer (payload head again — the raw segment is RX, and for the
-    # ELF fixture we point at .text instead, see elf_payload()).
+    # (vtable[-1] slot); the address point OFF_VT+4 holds executable
+    # pointers (payload head again — the raw segment is RX, and for the
+    # ELF fixture we point into .text instead, see elf_payload()).
+    # OFF_VT+12 stays zero: the slot walk terminates there.
     w32(OFF_VT + 0, base + OFF_TI)
     w32(OFF_VT - 4, 0)                  # offset-to-top = 0
-    w32(OFF_VT + 4, base)               # first entry -> exec addr
+    w32(OFF_VT + 4, base)               # slot 0 -> exec addr
+    w32(OFF_VT + 8, base + 4)           # slot 1 -> exec addr
+    w32(OFF_VT + 12, 0)                 # terminator
     return bytes(buf)
 
 
@@ -88,7 +101,9 @@ def elf_payload() -> bytes:
     w32(OFF_TI + 4, RODATA + OFF_NAME_A)
     w32(OFF_VT - 4, 0)
     w32(OFF_VT + 0, RODATA + OFF_TI)     # vtable[-1] -> typeinfo obj
-    w32(OFF_VT + 4, TEXT)                # first virtual fn -> .text (exec)
+    w32(OFF_VT + 4, TEXT)                # slot 0 -> methodA (.text+0)
+    w32(OFF_VT + 8, TEXT + 4)            # slot 1 -> methodB (.text+4)
+    w32(OFF_VT + 12, 0)                  # terminator
     return bytes(buf)
 
 
@@ -99,15 +114,33 @@ def write_raw(path: Path) -> None:
 def write_elf32(path: Path) -> None:
     text = b"\x67\x80\x00\x00" * 4          # 16 bytes: `ret` x4 (RV32)
     rodata = elf_payload()
-    shstr = b"\x00.text\x00.rodata\x00.shstrtab\x00"
+    # String table for .symtab: "\0methodA\0methodB\0".
+    # methodA -> offset 1, methodB -> offset 9.
+    strtab = b"\x00methodA\x00methodB\x00"
+    # ELF32 symbol entries (16 bytes each): st_name, st_value, st_size,
+    # st_info, st_other, st_shndx. st_value is a .text SECTION OFFSET
+    # (ET_REL); elf.cpp rebases it onto the section's synthetic addr.
+    # shndx=1 (.text), info=0x12 (STB_GLOBAL|STT_FUNC) -> the image's
+    # Function-symbol set that vtable->function decoding matches.
+    def sym(name_off: int, value: int, size: int) -> bytes:
+        return struct.pack("<IIIBBH", name_off, value, size, 0x12, 0, 1)
+
+    symtab = (b"\x00" * 16 +
+              sym(1, 0, 16) +      # methodA -> .text+0  -> 0x1000
+              sym(9, 4, 4))        # methodB -> .text+4  -> 0x1004
+    shstr = (b"\x00.text\x00.rodata\x00.symtab\x00.strtab\x00.shstrtab\x00")
     name_text = shstr.index(b".text")
     name_rodata = shstr.index(b".rodata")
+    name_symtab = shstr.index(b".symtab")
+    name_strtab = shstr.index(b".strtab")
     name_shstr = shstr.index(b".shstrtab")
 
     ehsize = 52
     off_text = ehsize
     off_rodata = off_text + len(text)
-    off_shstr = off_rodata + len(rodata)
+    off_symtab = off_rodata + len(rodata)
+    off_strtab = off_symtab + len(symtab)
+    off_shstr = off_strtab + len(strtab)
     shoff = (off_shstr + len(shstr) + 3) & ~3
 
     # ELF32 header, little-endian, EM_RISCV (243), ET_REL (1).
@@ -127,12 +160,14 @@ def write_elf32(path: Path) -> None:
     struct.pack_into("<H", eh, 42, 32)   # e_phentsize
     struct.pack_into("<H", eh, 44, 0)    # e_phnum
     struct.pack_into("<H", eh, 46, 40)   # e_shentsize
-    struct.pack_into("<H", eh, 48, 4)    # e_shnum
-    struct.pack_into("<H", eh, 50, 3)    # e_shstrndx
+    struct.pack_into("<H", eh, 48, 6)    # e_shnum
+    struct.pack_into("<H", eh, 50, 5)    # e_shstrndx
 
-    # Section headers: null, .text, .rodata, .shstrtab.
+    # Section headers: null, .text, .rodata, .symtab, .strtab, .shstrtab.
+    # .symtab/.strtab are non-alloc so they keep sh_addr=0 and do not
+    # shift the .text@0x1000/.rodata@0x1010 synthetic layout.
     SHF_WRITE, SHF_ALLOC, SHF_EXECINSTR = 0x1, 0x2, 0x4
-    SHT_NULL, SHT_PROGBITS, SHT_STRTAB = 0, 1, 3
+    SHT_NULL, SHT_PROGBITS, SHT_SYMTAB, SHT_STRTAB = 0, 1, 2, 3
 
     def sh(name: int, typ: int, flags: int, addr: int, off: int,
            size: int, link: int = 0, info: int = 0, addralign: int = 1,
@@ -146,10 +181,15 @@ def write_elf32(path: Path) -> None:
            off_text, len(text), addralign=4),
         sh(name_rodata, SHT_PROGBITS, SHF_ALLOC, 0, off_rodata,
            len(rodata), addralign=4),
+        # .symtab: link -> .strtab (4), info -> first non-local sym (1),
+        # entsize 16.
+        sh(name_symtab, SHT_SYMTAB, 0, 0, off_symtab, len(symtab),
+           link=4, info=1, addralign=4, entsize=16),
+        sh(name_strtab, SHT_STRTAB, 0, 0, off_strtab, len(strtab)),
         sh(name_shstr, SHT_STRTAB, 0, 0, off_shstr, len(shstr)),
     ])
 
-    blob = bytes(eh) + text + rodata + shstr
+    blob = (bytes(eh) + text + rodata + symtab + strtab + shstr)
     blob += b"\x00" * (shoff - len(blob)) + shdrs
     path.write_bytes(blob)
 

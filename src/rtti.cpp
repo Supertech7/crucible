@@ -7,6 +7,8 @@
 #include "dc/arch.hpp"
 #include "dc/demangle.hpp"
 
+#include <iomanip>
+#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -16,6 +18,10 @@ namespace {
 // Generous bound: real RTTI names are far shorter; the cap only stops a
 // pathological token from reaching the demangler.
 constexpr size_t kMaxNameLen = 512;
+// Per-vtable cap on decoded slots. Real vtables are far smaller; the cap
+// only stops a miscorrelated "vtable" (or a vtable fused with following
+// data that happens to look executable) from emitting an unbounded list.
+constexpr size_t kMaxVtableSlots = 1024;
 // _Z1fI + enc + Ev wraps the bare type encoding as a template argument so
 // the Itanium parser must consume it as exactly ONE <type> (a bare
 // "_Z1f"+enc probe would accept encodings that are really two types).
@@ -382,6 +388,50 @@ void correlateMsvc(ScanCtx& ctx, RttiInventory& inv,
     }
 }
 
+// Vtable -> function decoding. Starting at each located vtable's address
+// point, consecutive pointer-sized words that hold executable addresses
+// are the virtual-function slots (Itanium and MSVC layouts agree here:
+// slot 0 at the address point is the first virtual). The walk stops at
+// the first zero / unmapped / non-executable word — in practice the next
+// vtable's offset-to-top or a data word — or at kMaxVtableSlots.
+//
+// Each slot->target edge is OBSERVED BYTES (asserted). Whether `target`
+// is a function ENTRY is proven only when a Function-kind image symbol
+// starts exactly there; otherwise the slot is flagged heuristic. The
+// slot ORDER is the class's virtual-method order, so a decoded slot is
+// proof that `target` implements that virtual — subject to the vtable's
+// own provenance flag.
+void decodeVtableMethods(ScanCtx& ctx, RttiInventory& inv) {
+    if (ctx.img == nullptr) return;
+    // Function-start map: addr -> symbol name (first record wins).
+    std::unordered_map<uint64_t, const std::string*> fnByAddr;
+    for (const ImageSymbol& s : ctx.img->symbols) {
+        if (s.kind != SymbolKind::Function || s.value == 0) continue;
+        fnByAddr.emplace(s.value, &s.name);
+    }
+    for (RttiVtableRef& v : inv.vtables) {
+        v.methods.clear();
+        Addr slot = v.addressPoint;
+        for (size_t i = 0; i < kMaxVtableSlots; ++i, slot += ctx.ptrBytes) {
+            uint64_t target = 0;
+            if (!readPtrAt(ctx, slot, target)) break;
+            if (target == 0 || !isExecAddr(ctx, target)) break;
+            RttiMethodSlot m;
+            m.slotAddr = slot;
+            m.index = i;
+            m.target = target;
+            auto it = fnByAddr.find(target);
+            if (it != fnByAddr.end()) {
+                m.function = *it->second;
+                m.heuristic = false;
+            } else {
+                m.heuristic = true;
+            }
+            v.methods.push_back(std::move(m));
+        }
+    }
+}
+
 } // namespace
 
 std::vector<RttiName> scanRttiNames(std::span<const uint8_t> bytes,
@@ -543,7 +593,50 @@ RttiInventory scanRtti(const BinaryImage& img,
         if (anyMsvc) correlateMsvc(ctx, inv, opts);
     }
 
+    // Slot decoding runs even with correlate=false: symbol-anchored
+    // (_ZTV) vtables need no pointer-graph walk, and decodeVtableMethods
+    // only reads vtable bytes + the symbol table.
+    if (opts.decodeMethods) decodeVtableMethods(ctx, inv);
+
     return inv;
+}
+
+std::string formatRttiMethodReport(const RttiInventory& inv) {
+    size_t total = 0, nvt = 0;
+    for (const RttiVtableRef& v : inv.vtables) {
+        if (!v.methods.empty()) {
+            ++nvt;
+            total += v.methods.size();
+        }
+    }
+    if (nvt == 0) return {};
+
+    std::ostringstream os;
+    os << "vtable methods: " << total << " slot(s) across " << nvt
+       << " vtable(s)\n";
+    for (const RttiVtableRef& v : inv.vtables) {
+        if (v.methods.empty()) continue;
+        const RttiName* n =
+            v.typeInfoIndex != ~size_t{0} && v.typeInfoIndex < inv.names.size()
+                ? &inv.names[v.typeInfoIndex]
+                : nullptr;
+        os << "0x" << std::hex << std::setw(8) << std::setfill('0')
+           << v.addressPoint << std::dec << std::setfill(' ') << "  "
+           << (n ? n->demangled : "?")
+           << (v.heuristic ? "  [heuristic]" : "") << "\n";
+        for (const RttiMethodSlot& m : v.methods) {
+            os << "  [" << m.index << "] 0x" << std::hex << std::setw(8)
+               << std::setfill('0') << m.slotAddr << " -> 0x" << std::setw(8)
+               << m.target << std::dec << std::setfill(' ');
+            if (!m.function.empty()) {
+                os << "  " << m.function << "\n";
+            } else {
+                os << "  (no function symbol)"
+                   << (m.heuristic ? "  [heuristic]" : "") << "\n";
+            }
+        }
+    }
+    return os.str();
 }
 
 } // namespace dc

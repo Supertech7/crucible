@@ -2,6 +2,7 @@
 
 #include "dc/db.hpp"  // ReprojDb (std::optional member needs the full type)
 #include "dc/image.hpp"  // BinaryImage::fromElf (--rtti on the ELF32 path)
+#include "dc/rtti.hpp"   // formatRttiMethodReport (--rtti vtable->fn section)
 
 namespace dc {
 namespace clidetail {
@@ -573,7 +574,15 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         // dc::scanRtti consumes a BinaryImage; fromElf re-materializes
         // the already-loaded ELF (PT_LOAD segments + symbol tables) so
         // the ELF32 path scans exactly what --image would see.
-        return printRttiReport(dc::BinaryImage::fromElf(*elf));
+        dc::BinaryImage bimg = dc::BinaryImage::fromElf(*elf);
+        int rc = printRttiReport(bimg);
+        // vtable->function decoding section (dc/rtti.cpp). printRttiReport
+        // owns its own scanRtti pass internally; this second scan only
+        // feeds the method-slot formatter (inventory mode, bounded work).
+        std::string methods =
+            dc::formatRttiMethodReport(dc::scanRtti(bimg));
+        if (!methods.empty()) std::cout << methods;
+        return rc;
     }
 
     if (!opt.unpackEntry.empty()) {

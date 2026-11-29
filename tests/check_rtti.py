@@ -37,7 +37,9 @@ def check(cond: bool, msg: str) -> None:
 
 
 def check_inventory(out: str, *, expect_vtable: bool,
-                    addr_re: str, label: str) -> None:
+                    addr_re: str, label: str,
+                    expect_methods: bool = False,
+                    method_syms: tuple = ()) -> None:
     """Shared assertions for one --rtti stdout dump."""
     # Header carries the three inventory counts.
     m = re.search(r"rtti: (\d+) type name\(s\), (\d+) typeinfo object\(s\), "
@@ -73,6 +75,22 @@ def check_inventory(out: str, *, expect_vtable: bool,
         check(n_vt >= 1, f"{label}: no vtable correlated\n{out}")
         check("vtables:" in out, f"{label}: missing vtables section\n{out}")
 
+    # Vtable->function decoding: the fake vtable carries two exec-pointing
+    # slots then a zero terminator, so exactly two method rows must print.
+    if expect_methods:
+        m = re.search(r"vtable methods: (\d+) slot\(s\) across (\d+) "
+                      r"vtable\(s\)", out)
+        check(m is not None, f"{label}: missing vtable methods header\n{out}")
+        check(int(m.group(1)) >= 2,
+              f"{label}: expected >=2 decoded slots, got {m.group(1)}\n{out}")
+        # Both slot targets must appear as "-> 0xADDR" rows.
+        check(len(re.findall(r"-> 0x[0-9a-fA-F]+", out)) >= 2,
+              f"{label}: missing decoded slot targets\n{out}")
+        for sym in method_syms:
+            check(re.search(rf"-> 0x[0-9a-fA-F]+\s+{re.escape(sym)}\s*$",
+                            out, re.M) is not None,
+                  f"{label}: missing function attribution {sym!r}\n{out}")
+
     # --rtti is an inventory mode: no pseudo-C on stdout.
     check(not re.search(r"\b(?:int32_t|void|uint32_t)\s+\w+\s*\(", out),
           f"{label}: pseudo-C leaked into rtti report\n{out}")
@@ -93,7 +111,15 @@ def main() -> int:
           f"elf --rtti failed rc={proc.returncode}\n{proc.stderr}")
     # ET_REL synthetic layout: .text @ 0x1000, .rodata @ 0x1010.
     check_inventory(proc.stdout, expect_vtable=True,
-                    addr_re=r"0x[0-9a-fA-F]+", label="elf")
+                    addr_re=r"0x[0-9a-fA-F]+", label="elf",
+                    expect_methods=True, method_syms=("methodA", "methodB"))
+    # Proven attribution: .symtab STT_FUNC symbols at the slot targets.
+    check(re.search(r"-> 0x00001000\s+methodA\s*$", proc.stdout, re.M)
+          is not None,
+          f"elf: slot0 not attributed to methodA\n{proc.stdout}")
+    check(re.search(r"-> 0x00001004\s+methodB\s*$", proc.stdout, re.M)
+          is not None,
+          f"elf: slot1 not attributed to methodB\n{proc.stdout}")
     # Spot-check absolute addresses: name "1A" sits at .rodata+0 = 0x1010.
     # (The row continues with the encoded spelling in parens.)
     check(re.search(r"^0x00001010\s+itanium\s+scan\s+A\b",
@@ -105,11 +131,18 @@ def main() -> int:
     check(proc.returncode == 0,
           f"raw --rtti failed rc={proc.returncode}\n{proc.stderr}")
     check_inventory(proc.stdout, expect_vtable=True,
-                    addr_re=r"0x[0-9a-fA-F]+", label="raw")
+                    addr_re=r"0x[0-9a-fA-F]+", label="raw",
+                    expect_methods=True)
     # Raw base 0x8000: "1A" at file offset 0 -> 0x8000.
     check(re.search(r"^0x00008000\s+itanium\s+scan\s+A\b",
                     proc.stdout, re.M) is not None,
           f"raw: '1A' not at 0x8000\n{proc.stdout}")
+    # No symbol table on the raw path: both slots decode but stay
+    # heuristic/unnamed.
+    check("(no function symbol)" in proc.stdout,
+          f"raw: unnamed slots not flagged\n{proc.stdout}")
+    check(re.search(r"-> 0x00008004", proc.stdout) is not None,
+          f"raw: slot1 target 0x8004 missing\n{proc.stdout}")
 
     # ---- negative: unknown option still rejected / missing file errors ----
     proc = run(args.decomp, "--rtti", "/nonexistent/path.bin")

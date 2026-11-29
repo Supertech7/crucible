@@ -28,14 +28,30 @@
 //     TypeDescriptor -> CompleteObjectLocator discovery via RVAs; the
 //     COL->vftable hop is reported only when the post-RVA word looks like
 //     a code pointer.
+//   * Vtable -> function decoding (RttiVtableRef::methods): the pointer
+//     slots at a located vtable's address point are walked while they
+//     hold executable addresses, giving the ordered list of virtual
+//     function targets. Each target is attributed to a Function-kind
+//     image symbol when one starts exactly at that address (asserted);
+//     a target with no matching symbol is still reported but flagged
+//     heuristic ("code pointer", not proven function entry). Because the
+//     slot order IS the vtable layout, a decoded slot is PROOF that the
+//     target implements the class's virtual at that index — subject only
+//     to the vtable's own provenance (symbol-anchored vs pointer-scan
+//     heuristic). This is the function->class direction of `this`-type
+//     attribution; the reverse direction (which functions receive a
+//     `this` of a given class) needs IR-level this-pointer analysis and
+//     is NOT done here.
 //
 // WHAT IS NOT DONE (deferred):
-//   * No per-function `this`-type attribution. A recovered vtable does not
-//     prove which functions are its virtuals beyond the raw pointer list
-//     (not decoded here), and nothing links a vtable to a specific
-//     decompiled function.
+//   * No per-function `this`-type attribution beyond the vtable-slot
+//     correlation above: nothing links a vtable to a specific decompiled
+//     function's `this` parameter (that requires function-level IR —
+//     e.g. proving a `this` load feeds a known vtable address — which
+//     lives outside this image-level module).
 //   * No class-hierarchy (base-class) reconstruction; __si_class_type_info
-//     base arrays are not walked.
+//     base arrays are not walked, so secondary vtables cannot be folded
+//     into their primary base's method list.
 //   * Big-endian pointer correlation is unsupported (all current targets
 //     are little-endian); MSVC correlation is x64-only.
 //   * Single-character Itanium builtin encodings ("i", "v", "f", ...) are
@@ -92,6 +108,22 @@ struct RttiTypeInfoRef {
     RttiOrigin origin = RttiOrigin::PointerScan;
 };
 
+// One decoded vtable slot: the pointer stored at `slotAddr`, interpreted
+// as the virtual function at `index` (0 = first slot at the vtable's
+// address point).
+struct RttiMethodSlot {
+    Addr slotAddr = 0;        // address of the vtable slot
+    size_t index = 0;         // 0-based index from the address point
+    Addr target = 0;          // function address stored in the slot
+    std::string function;     // name of the Function-kind image symbol
+                              // starting exactly at `target`; empty when
+                              // no symbol matches
+    bool heuristic = false;   // true when `target` is not a known function
+                              // start — the slot->target edge is observed
+                              // bytes, but "target is a function entry"
+                              // is then unproven
+};
+
 // A located vtable (address point = first virtual-function slot).
 struct RttiVtableRef {
     Addr addressPoint = 0;
@@ -102,12 +134,20 @@ struct RttiVtableRef {
     RttiOrigin origin = RttiOrigin::PointerScan;
     bool heuristic = false;     // true when found by pointer scan rather
                                 // than a _ZTV symbol
+    // Decoded function slots (populated by scanRtti when
+    // RttiScanOptions::decodeMethods is set): consecutive executable
+    // pointers starting at addressPoint. The walk stops at the first
+    // zero/unmapped/non-executable word or the per-vtable cap, so the
+    // LAST slot boundary is heuristic even though each recorded edge is
+    // observed data.
+    std::vector<RttiMethodSlot> methods;
 };
 
 struct RttiScanOptions {
     bool scanItanium = true;    // recover Itanium typeinfo-name strings
     bool scanMsvc = true;       // recover MSVC TypeDescriptor name strings
     bool correlate = true;      // pointer-graph correlation (image API only)
+    bool decodeMethods = true;  // walk vtable slots -> function targets
     size_t maxNames = 1u << 20; // safety caps against pathological inputs
     size_t maxRefs = 1u << 20;
 };
@@ -136,5 +176,14 @@ std::vector<RttiName> scanRttiNames(std::span<const uint8_t> bytes,
 // vtables. Only little-endian targets are supported for correlation.
 RttiInventory scanRtti(const BinaryImage& img,
                        const RttiScanOptions& opts = {});
+
+// Formats the vtable->function decoding carried in
+// RttiVtableRef::methods as a report section: a header line plus one
+// block per vtable with decoded slots (class name, vtable heuristic
+// marker, then one row per slot with target address, slot address and
+// the matched function symbol when proven). Returns an empty string
+// when no vtable decoded any slots, so callers can print unconditionally.
+// Pure formatting over an existing inventory — performs no scanning.
+std::string formatRttiMethodReport(const RttiInventory& inv);
 
 } // namespace dc

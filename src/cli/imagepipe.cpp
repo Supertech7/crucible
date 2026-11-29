@@ -53,6 +53,7 @@
 #include "dc/arm64_interp.hpp"
 #include "dc/image.hpp"
 #include "dc/riscv64_interp.hpp"
+#include "dc/rtti.hpp"  // formatRttiMethodReport (--rtti vtable->fn section)
 #include "dc/plugin.hpp"
 #include "dc/sleigh.hpp"
 #include "dc/x64_interp.hpp"
@@ -1164,7 +1165,13 @@ int runImagePipeline(const CliOptions& opt,
         // Native path: `img` is already the BinaryImage scanRtti wants
         // (string scan over materialized segments + symbol fold-in +
         // pointer-graph correlation).
-        return printRttiReport(img);
+        int rc = printRttiReport(img);
+        // vtable->function decoding section (dc/rtti.cpp); second scanRtti
+        // pass only feeds the method-slot formatter (inventory mode).
+        std::string methods =
+            dc::formatRttiMethodReport(dc::scanRtti(img));
+        if (!methods.empty()) std::cout << methods;
+        return rc;
     }
     if (!opt.unpackEntry.empty()) {
         return runUnpackCli(opt, view);

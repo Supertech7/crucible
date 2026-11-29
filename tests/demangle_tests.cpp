@@ -554,6 +554,101 @@ void testRttiSymbolPath() {
     }
 }
 
+void testRttiVtableMethods() {
+    // Vtable->function decoding: a located vtable's address point holds
+    // consecutive exec pointers; each is attributed to a Function symbol
+    // when one starts exactly at the target, else flagged heuristic.
+    dc::BinaryImage img;
+    img.setArch(dc::ArchId::X64);
+    img.setImageBase(0x400000);
+
+    std::vector<uint8_t> rod(0x200, 0);
+    std::vector<uint8_t> txt(0x30, 0);   // exec: 0x402000..0x402030
+    putStr(rod, 0x10, "N1a1b1BE");       // name @ 0x401010
+    // typeinfo object @ 0x401080
+    put64(rod, 0x80, 0x401050);
+    put64(rod, 0x88, 0x401010);
+    // vtable: ott @ 0x4010B8, ti slot @ 0x4010C0, ap @ 0x4010C8
+    put64(rod, 0xB8, 0);
+    put64(rod, 0xC0, 0x401080);
+    put64(rod, 0xC8, 0x402000);          // slot 0 -> methodA
+    put64(rod, 0xD0, 0x402008);          // slot 1 -> methodB
+    put64(rod, 0xD8, 0x402018);          // slot 2 -> unnamed exec addr
+    put64(rod, 0xE0, 0);                 // terminator
+
+    dc::ImageSegment rs;
+    rs.vaddr = 0x401000;
+    rs.memsz = rod.size();
+    rs.filesz = rod.size();
+    rs.perms = dc::Perm::Read;
+    img.addSegment(rs, rod);
+    dc::ImageSegment ts;
+    ts.vaddr = 0x402000;
+    ts.memsz = txt.size();
+    ts.filesz = txt.size();
+    ts.perms = dc::Perm::Read | dc::Perm::Exec;
+    img.addSegment(ts, txt);
+
+    dc::ImageSymbol fa; fa.name = "methodA"; fa.value = 0x402000;
+    fa.kind = dc::SymbolKind::Function;
+    dc::ImageSymbol fb; fb.name = "methodB"; fb.value = 0x402008;
+    fb.kind = dc::SymbolKind::Function;
+    img.symbols = {fa, fb};
+
+    dc::RttiInventory inv = dc::scanRtti(img);
+    if (inv.vtables.size() != 1) {
+        std::fprintf(stderr, "method decode: expected 1 vtable, got %zu\n",
+                     inv.vtables.size());
+        ++failures;
+        return;
+    }
+    const auto& vt = inv.vtables[0];
+    if (vt.methods.size() != 3) {
+        std::fprintf(stderr, "method decode: expected 3 slots, got %zu\n",
+                     vt.methods.size());
+        ++failures;
+        return;
+    }
+    auto expect = [&](size_t i, dc::Addr slot, dc::Addr target,
+                      const char* fn, bool heur) {
+        const dc::RttiMethodSlot& m = vt.methods[i];
+        if (m.index != i || m.slotAddr != slot || m.target != target ||
+            m.function != (fn ? fn : "") || m.heuristic != heur) {
+            std::fprintf(stderr,
+                         "method decode slot %zu mismatch: idx=%zu "
+                         "slot=0x%llx tgt=0x%llx fn='%s' heur=%d\n",
+                         i, m.index,
+                         static_cast<unsigned long long>(m.slotAddr),
+                         static_cast<unsigned long long>(m.target),
+                         m.function.c_str(), m.heuristic ? 1 : 0);
+            ++failures;
+        }
+    };
+    expect(0, 0x4010C8, 0x402000, "methodA", false);
+    expect(1, 0x4010D0, 0x402008, "methodB", false);
+    expect(2, 0x4010D8, 0x402018, nullptr, true);
+
+    std::string report = dc::formatRttiMethodReport(inv);
+    for (const char* needle :
+         {"vtable methods: 3 slot(s)", "methodA", "methodB",
+          "(no function symbol)", "a::b::B"}) {
+        if (report.find(needle) == std::string::npos) {
+            std::fprintf(stderr, "method report missing '%s'\n%s\n",
+                         needle, report.c_str());
+            ++failures;
+        }
+    }
+
+    // decodeMethods=false must leave methods empty.
+    dc::RttiScanOptions noDec;
+    noDec.decodeMethods = false;
+    dc::RttiInventory inv2 = dc::scanRtti(img, noDec);
+    if (!inv2.vtables.empty() && !inv2.vtables[0].methods.empty()) {
+        std::fprintf(stderr, "decodeMethods=false still decoded slots\n");
+        ++failures;
+    }
+}
+
 } // namespace
 
 int main() {
@@ -569,6 +664,7 @@ int main() {
     testRttiItaniumImage();
     testRttiMsvcImage();
     testRttiSymbolPath();
+    testRttiVtableMethods();
     if (failures == 0) {
         std::printf("dc_demangle_tests: all checks passed\n");
         return 0;
