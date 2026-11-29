@@ -45,6 +45,8 @@ public:
 
     // Adapter access for the --selftest-gui smoke path.
     AiAssist* assist() const { return ai_; }
+    // Transcript contents for selftest assertions.
+    QString transcriptText() const;
 
 signals:
     // Forwarded to the host status bar (same pattern as DiffDock).
@@ -59,6 +61,9 @@ private:
     QString buildContext(QString* note) const;
     void appendTranscript(const QString& who, const QString& text);
     void sendMessage();
+    void onChatPartial(quint64 requestId, const QString& textSoFar);
+    // Replaces the in-progress assistant bubble's text (streaming).
+    void setStreamText(const QString& text);
     void onChatFinished(quint64 requestId, bool ok,
                         const QString& reply, const QString& error);
     void onTestFinished(bool ok, const QString& detail);
@@ -76,6 +81,7 @@ private:
     QToolButton* settingsToggle_ = nullptr;
     QWidget* settingsWidget_ = nullptr;
     QCheckBox* enabledBox_ = nullptr;
+    QCheckBox* streamBox_ = nullptr;
     QComboBox* providerBox_ = nullptr;
     QLineEdit* urlEdit_ = nullptr;
     QLineEdit* modelEdit_ = nullptr;
@@ -89,5 +95,9 @@ private:
     QList<QPair<QString, QString>> history_;  // (role, text) pairs
     QString pendingQuestion_;                 // user text of in-flight send
     quint64 inFlight_ = 0;
+    // Document position where the in-progress streamed assistant
+    // reply begins; -1 when no stream bubble is open. The bubble is
+    // rewritten in place on every chatPartial (cumulative text).
+    int streamPos_ = -1;
     bool settingsOpen_ = false;
 };

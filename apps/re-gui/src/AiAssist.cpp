@@ -155,7 +155,8 @@ void AiAssist::applyAuth(QNetworkRequest& request) const {
 }
 
 QByteArray AiAssist::buildRequestBody(
-    const QList<ChatMessage>& messages, QString* error) const {
+    const QList<ChatMessage>& messages, QString* error,
+    bool stream) const {
     if (config_.provider == Provider::Anthropic) {
         // Messages API: system prompt is a top-level field; turns must
         // alternate user/assistant starting with user.
@@ -204,7 +205,8 @@ QByteArray AiAssist::buildRequestBody(
         QJsonObject body{
             {QStringLiteral("model"), config_.model},
             {QStringLiteral("max_tokens"), config_.maxTokens},
-            {QStringLiteral("messages"), turns}};
+            {QStringLiteral("messages"), turns},
+            {QStringLiteral("stream"), stream}};
         if (!system.isEmpty())
             body[QStringLiteral("system")] = system;
         return QJsonDocument(body).toJson(QJsonDocument::Compact);
@@ -229,7 +231,7 @@ QByteArray AiAssist::buildRequestBody(
     const QJsonObject body{
         {QStringLiteral("model"), config_.model},
         {QStringLiteral("messages"), turns},
-        {QStringLiteral("stream"), false}};
+        {QStringLiteral("stream"), stream}};
     return QJsonDocument(body).toJson(QJsonDocument::Compact);
 }
 
@@ -240,7 +242,8 @@ quint64 AiAssist::sendChat(const QList<ChatMessage>& messages) {
         return 0;
 
     QString bodyError;
-    const QByteArray body = buildRequestBody(messages, &bodyError);
+    const QByteArray body =
+        buildRequestBody(messages, &bodyError, config_.streaming);
     if (body.isEmpty()) return 0;
 
     const quint64 id = nextId_++;
@@ -257,6 +260,17 @@ quint64 AiAssist::sendChat(const QList<ChatMessage>& messages) {
     QNetworkReply* reply =
         net_->post(request, body);
     pending_.append({reinterpret_cast<quintptr>(id), reply});
+
+    if (config_.streaming) {
+        // Incremental SSE parsing off readyRead — the GUI never waits
+        // for finished() to show the first tokens. finishReply still
+        // owns the terminal chatFinished emission.
+        StreamState st;
+        st.id = id;
+        streams_.insert(reply, st);
+        connect(reply, &QNetworkReply::readyRead, this,
+                [this, reply]() { onStreamReady(reply); });
+    }
 
     connect(reply, &QNetworkReply::finished, this,
             [this, reply, id]() { finishReply(reply, id); });
@@ -343,17 +357,182 @@ void AiAssist::cancelAll() {
     if (testReply_) testReply_->abort();  // reports "cancelled" below
 }
 
+void AiAssist::onStreamReady(QNetworkReply* reply) {
+    auto it = streams_.find(reply);
+    if (it == streams_.end()) return;
+    StreamState& st = it.value();
+
+    const QByteArray chunk = reply->readAll();
+    st.raw += chunk;
+    st.buf += chunk;
+
+    if (st.mode == 0) {
+        // First meaningful byte decides the wire format: SSE events
+        // start with 'e' (event:), 'd' (data:) or ':' (comment/keep-
+        // alive); a provider that ignored "stream":true answers with
+        // a plain JSON document ('{' or '['). Whitespace-only prefixes
+        // (some servers pad) are skipped.
+        int i = 0;
+        while (i < st.buf.size() &&
+               (st.buf[i] == ' ' || st.buf[i] == '\t' ||
+                st.buf[i] == '\r' || st.buf[i] == '\n'))
+            ++i;
+        if (i >= st.buf.size()) return;  // need more bytes to decide
+        const char c = st.buf[i];
+        st.mode = (c == '{' || c == '[') ? 2 : 1;
+        if (st.mode == 2) return;  // JSON fallback: finishReply parses raw
+    }
+    if (st.mode == 2) return;  // plain JSON: accumulate only
+
+    // SSE: consume complete lines; a blank line dispatches the
+    // pending event's data payload(s). `event:`/`id:`/`retry:` and
+    // comment lines carry nothing we need — the JSON `type` field
+    // inside each data payload disambiguates Anthropic event kinds.
+    int pos = 0;
+    while (true) {
+        const int nl = st.buf.indexOf('\n', pos);
+        if (nl < 0) break;
+        QByteArray line = st.buf.mid(pos, nl - pos);
+        if (line.endsWith('\r')) line.chop(1);
+        pos = nl + 1;
+        if (line.isEmpty()) {
+            dispatchStreamEvent(st);
+            continue;
+        }
+        if (line.startsWith("data:")) {
+            QByteArray payload = line.mid(5);
+            if (payload.startsWith(' ')) payload.remove(0, 1);
+            if (!st.data.isEmpty()) st.data += '\n';
+            st.data += payload;
+        }
+    }
+    st.buf.remove(0, pos);
+}
+
+void AiAssist::dispatchStreamEvent(StreamState& st) {
+    if (st.data.isEmpty()) return;
+    const QByteArray payload = st.data;
+    st.data.clear();
+    if (payload.trimmed() == "[DONE]") return;  // OpenAI terminator
+
+    QJsonParseError parseErr{};
+    const QJsonDocument doc =
+        QJsonDocument::fromJson(payload, &parseErr);
+    if (parseErr.error != QJsonParseError::NoError ||
+        !doc.isObject()) {
+        // Non-JSON data payloads we don't model (keep-alives etc.)
+        // are skipped rather than failing the whole stream.
+        return;
+    }
+    const QJsonObject root = doc.object();
+
+    // Mid-stream provider errors: Anthropic {"type":"error","error":
+    // {"message":…}} and OpenAI-compatible {"error":{…}}.
+    if (root.contains(QStringLiteral("error"))) {
+        const QJsonValue ev = root.value(QStringLiteral("error"));
+        QString msg;
+        if (ev.isObject())
+            msg = ev.toObject()
+                      .value(QStringLiteral("message"))
+                      .toString();
+        else if (ev.isString())
+            msg = ev.toString();
+        if (msg.isEmpty()) msg = QStringLiteral("provider stream error");
+        if (st.error.isEmpty())
+            st.error = QStringLiteral("stream error: %1").arg(msg);
+        return;
+    }
+
+    QString delta;
+    if (config_.provider == Provider::Anthropic) {
+        // {"type":"content_block_delta","delta":{"type":"text_delta",
+        //  "text":"…"}} — other block types (thinking, tool_use) carry
+        // no user-visible text and are ignored.
+        if (root.value(QStringLiteral("type")).toString() ==
+            QLatin1String("content_block_delta")) {
+            const QJsonObject d =
+                root.value(QStringLiteral("delta")).toObject();
+            if (d.value(QStringLiteral("type")).toString() ==
+                QLatin1String("text_delta"))
+                delta = d.value(QStringLiteral("text")).toString();
+        }
+    } else {
+        // OpenAI-compatible: {"choices":[{"delta":{"content":"…"}}]}
+        const QJsonArray choices =
+            root.value(QStringLiteral("choices")).toArray();
+        if (!choices.isEmpty()) {
+            const QJsonValue content =
+                choices.first().toObject()
+                    .value(QStringLiteral("delta"))
+                    .toObject()
+                    .value(QStringLiteral("content"));
+            if (content.isString())
+                delta = content.toString();
+            else if (content.isArray()) {
+                for (const QJsonValue& v : content.toArray()) {
+                    const QJsonObject part = v.toObject();
+                    if (part.contains(QStringLiteral("text")))
+                        delta += part.value(QStringLiteral("text"))
+                                     .toString();
+                }
+            }
+        }
+    }
+    if (!delta.isEmpty()) {
+        st.text += delta;
+        emit chatPartial(st.id, st.text);
+    }
+}
+
+// Called once from finishReply: fold any bytes that arrived without a
+// trailing newline (plus a still-pending data event) into the parser.
+void AiAssist::flushStream(StreamState& st) {
+    if (st.mode != 1) return;
+    if (!st.buf.isEmpty()) {
+        QByteArray line = st.buf;
+        st.buf.clear();
+        if (line.endsWith('\r')) line.chop(1);
+        if (line.startsWith("data:")) {
+            QByteArray payload = line.mid(5);
+            if (payload.startsWith(' ')) payload.remove(0, 1);
+            if (!st.data.isEmpty()) st.data += '\n';
+            st.data += payload;
+        }
+    }
+    dispatchStreamEvent(st);
+}
+
 void AiAssist::finishReply(QNetworkReply* reply, quint64 requestId) {
     pending_.removeAll({reinterpret_cast<quintptr>(requestId), reply});
     const int status =
         reply->attribute(QNetworkRequest::HttpStatusCodeAttribute)
             .toInt();
-    const QByteArray body = reply->readAll();
     const QString netErr = reply->errorString();
     const bool cancelled =
         reply->error() == QNetworkReply::OperationCanceledError;
     const bool netFail =
         !cancelled && reply->error() != QNetworkReply::NoError;
+
+    // Drain the streaming parser (if any) before reading the rest of
+    // the body: readyRead may already have consumed earlier chunks.
+    QByteArray body;
+    QString streamText, streamError;
+    bool sseMode = false;
+    const auto it = streams_.constFind(reply);
+    if (it != streams_.constEnd()) {
+        StreamState st = it.value();
+        streams_.erase(it);
+        const QByteArray chunk = reply->readAll();
+        st.raw += chunk;
+        st.buf += chunk;
+        flushStream(st);
+        sseMode = (st.mode == 1);
+        streamText = st.text;
+        streamError = st.error;
+        body = st.raw;  // full body: JSON fallback + error snippets
+    } else {
+        body = reply->readAll();
+    }
     reply->deleteLater();
 
     if (cancelled) {
@@ -363,7 +542,7 @@ void AiAssist::finishReply(QNetworkReply* reply, quint64 requestId) {
     }
     if (netFail) {
         emit chatFinished(
-            requestId, false, QString(),
+            requestId, false, sseMode ? streamText : QString(),
             QStringLiteral("%1 (%2)")
                 .arg(netErr)
                 .arg(providerName(config_.provider)));
@@ -371,13 +550,34 @@ void AiAssist::finishReply(QNetworkReply* reply, quint64 requestId) {
     }
     if (status < 200 || status >= 300) {
         emit chatFinished(
-            requestId, false, QString(),
+            requestId, false, sseMode ? streamText : QString(),
             QStringLiteral("HTTP %1: %2")
                 .arg(status)
                 .arg(bodySnippet(body)));
         return;
     }
 
+    if (sseMode) {
+        // SSE path: the accumulated deltas ARE the reply. A mid-stream
+        // provider error or an empty completion is reported honestly;
+        // partial text already reached the dock via chatPartial.
+        if (!streamError.isEmpty()) {
+            emit chatFinished(requestId, false, streamText,
+                              streamError);
+            return;
+        }
+        if (streamText.isEmpty()) {
+            emit chatFinished(
+                requestId, false, QString(),
+                QStringLiteral("stream completed with no text"));
+            return;
+        }
+        emit chatFinished(requestId, true, streamText, QString());
+        return;
+    }
+
+    // Non-streaming path — also the fallback when a provider ignored
+    // "stream":true and answered with a plain JSON document.
     QString text, extractErr;
     if (!extractReplyText(body, config_.provider, &text, &extractErr)) {
         emit chatFinished(requestId, false, QString(), extractErr);
@@ -403,6 +603,8 @@ void AiAssist::loadSettings(QSettings* settings) {
     c.timeoutMs =
         s->value(QStringLiteral("timeoutMs"), 120000).toInt();
     c.maxTokens = s->value(QStringLiteral("maxTokens"), 4096).toInt();
+    c.streaming =
+        s->value(QStringLiteral("streaming"), true).toBool();
     s->endGroup();
     config_ = c;
 }
@@ -420,6 +622,7 @@ void AiAssist::saveSettings(QSettings* settings) {
     s->setValue(QStringLiteral("systemPrompt"), config_.systemPrompt);
     s->setValue(QStringLiteral("timeoutMs"), config_.timeoutMs);
     s->setValue(QStringLiteral("maxTokens"), config_.maxTokens);
+    s->setValue(QStringLiteral("streaming"), config_.streaming);
     s->endGroup();
     s->sync();
 }

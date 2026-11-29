@@ -17,6 +17,7 @@
 // provider's auth header (Authorization: Bearer / x-api-key) and is
 // never written into request bodies, the chat transcript, or logs.
 
+#include <QHash>
 #include <QList>
 #include <QObject>
 #include <QPair>
@@ -50,6 +51,13 @@ public:
         QString systemPrompt;   // optional; empty = provider default
         int timeoutMs = 120000;
         int maxTokens = 4096;   // Anthropic requires max_tokens
+        // Ask the provider for SSE streaming ("stream":true). The
+        // reply is parsed incrementally and partial text is reported
+        // via chatPartial. Providers that ignore the flag and answer
+        // with plain JSON are detected from the first body bytes and
+        // handled by the normal whole-response path — streaming is
+        // therefore safe to leave on for every provider.
+        bool streaming = true;
     };
 
     explicit AiAssist(QObject* parent = nullptr);
@@ -86,6 +94,10 @@ public:
     void saveSettings(QSettings* settings = nullptr);
 
 signals:
+    // Streaming only: emitted once per SSE text delta with the full
+    // text received so far (cumulative, not a delta). Never emitted
+    // for non-streaming replies or JSON-fallback responses.
+    void chatPartial(quint64 requestId, const QString& textSoFar);
     void chatFinished(quint64 requestId, bool ok,
                       const QString& reply, const QString& error);
     void connectionTestFinished(bool ok, const QString& detail);
@@ -94,8 +106,25 @@ private:
     QString endpointFor(const QString& leaf) const;
     void applyAuth(QNetworkRequest& request) const;
     QByteArray buildRequestBody(const QList<ChatMessage>& messages,
-                                QString* error) const;
+                                QString* error, bool stream) const;
     void finishReply(QNetworkReply* reply, quint64 requestId);
+
+    // Per-reply SSE parser state for streaming chat POSTs. `mode`
+    // starts undecided: the first meaningful body byte picks SSE
+    // ('e'/'d'/':'…) vs a plain-JSON fallback ('{'/'['). In JSON mode
+    // the bytes are only accumulated into `raw` for finishReply.
+    struct StreamState {
+        quint64 id = 0;
+        QByteArray buf;       // bytes not yet split into SSE lines
+        QByteArray data;      // `data:` payloads of the pending event
+        QByteArray raw;       // entire response body (fallback/errors)
+        QString text;         // accumulated assistant text
+        QString error;        // provider/parse error seen mid-stream
+        int mode = 0;         // 0 undecided, 1 SSE, 2 plain JSON
+    };
+    void onStreamReady(QNetworkReply* reply);
+    void dispatchStreamEvent(StreamState& st);
+    void flushStream(StreamState& st);
 
     QNetworkAccessManager* net_;
     Config config_;
@@ -103,5 +132,9 @@ private:
     // In-flight chat POSTs tagged by request id, plus the single
     // in-flight connectivity probe (nullptr when idle).
     QList<QPair<quintptr, QNetworkReply*>> pending_;
+    // Streaming parser state keyed by reply; entries exist only for
+    // replies sent with config_.streaming and are consumed by
+    // finishReply.
+    QHash<QNetworkReply*, StreamState> streams_;
     QNetworkReply* testReply_ = nullptr;
 };

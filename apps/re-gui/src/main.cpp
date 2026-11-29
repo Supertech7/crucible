@@ -25,6 +25,8 @@
 #include <QJsonObject>
 #include <QStatusBar>
 #include <QSettings>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTimer>
 
 #include <algorithm>
@@ -1709,6 +1711,295 @@ int selfTestGui(int argc, char** argv, const QString& path) {
                     rejects ? 1 : 0, urlOk ? 1 : 0);
         if (!dockOk || !roundTrip || !rejects || !urlOk) ++failures;
         QFile::remove(iniPath);
+    }
+
+    // ---- AI streaming (SSE) ----
+    // A loopback QTcpServer fixture serves scripted responses so the
+    // real QNetworkAccessManager + SSE parser path is exercised with
+    // no external endpoint: OpenAI-style data:-only SSE, Anthropic
+    // event:/data: SSE, a plain-JSON reply to a stream:true request
+    // (provider ignoring streaming → fallback), a normal non-stream
+    // JSON reply, and a never-answering route for cancelAll().
+    {
+        QTcpServer aiServer;
+        const bool listening =
+            aiServer.listen(QHostAddress::LocalHost, 0);
+
+        const QByteArray openAiSse =
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":"
+            "\"assistant\",\"content\":\"Hel\"}}]}\n\n"
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":"
+            "\"lo!\"}}]}\n\n"
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},"
+            "\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n";
+        const QByteArray jsonReply =
+            "{\"choices\":[{\"message\":{\"role\":\"assistant\","
+            "\"content\":\"json fallback ok\"}}]}";
+        const QByteArray anthropicSse =
+            "event: message_start\n"
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":"
+            "\"msg_1\",\"type\":\"message\",\"role\":\"assistant\","
+            "\"content\":[],\"model\":\"m\",\"usage\":{\"input_tokens\":"
+            "1,\"output_tokens\":1}}}\n\n"
+            "event: content_block_start\n"
+            "data: {\"type\":\"content_block_start\",\"index\":0,"
+            "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+            "event: content_block_delta\n"
+            "data: {\"type\":\"content_block_delta\",\"index\":0,"
+            "\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi \"}}\n\n"
+            "event: content_block_delta\n"
+            "data: {\"type\":\"content_block_delta\",\"index\":0,"
+            "\"delta\":{\"type\":\"text_delta\",\"text\":\"there\"}}"
+            "\n\n"
+            "event: content_block_stop\n"
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+            "event: message_delta\n"
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":"
+            "\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_"
+            "tokens\":2}}\n\n"
+            "event: message_stop\n"
+            "data: {\"type\":\"message_stop\"}\n\n";
+
+        auto respond = [](QTcpSocket* s, const char* mime,
+                          const QByteArray& body) {
+            const QByteArray head =
+                QByteArray("HTTP/1.1 200 OK\r\nContent-Type: ") + mime +
+                "\r\nContent-Length: " +
+                QByteArray::number(body.size()) +
+                "\r\nConnection: close\r\n\r\n";
+            s->write(head + body);
+            s->flush();
+            s->disconnectFromHost();
+        };
+
+        if (listening) {
+            QObject::connect(&aiServer, &QTcpServer::newConnection,
+                             &aiServer, [&] {
+                while (QTcpSocket* s =
+                           aiServer.nextPendingConnection()) {
+                    // Request bytes accumulate in a socket property —
+                    // no manual lifetime to get wrong. One request per
+                    // connection (server replies Connection: close).
+                    s->setProperty("aiReqBuf", QByteArray());
+                    QObject::connect(s, &QTcpSocket::disconnected, s,
+                                     [s] { s->deleteLater(); });
+                    QObject::connect(
+                        s, &QTcpSocket::readyRead, s,
+                        [s, respond, openAiSse, jsonReply,
+                         anthropicSse]() {
+                            QByteArray buf =
+                                s->property("aiReqBuf").toByteArray();
+                            buf += s->readAll();
+                            s->setProperty("aiReqBuf", buf);
+                            const int hdrEnd =
+                                buf.indexOf("\r\n\r\n");
+                            if (hdrEnd < 0) return;
+                            int contentLength = 0;
+                            const QList<QByteArray> headLines =
+                                buf.left(hdrEnd).split('\n');
+                            for (const QByteArray& line : headLines) {
+                                if (line.toLower()
+                                        .startsWith("content-length:"))
+                                    contentLength =
+                                        line.mid(15).trimmed().toInt();
+                            }
+                            const int bodyStart = hdrEnd + 4;
+                            if (buf.size() <
+                                bodyStart + contentLength)
+                                return;  // body still arriving
+                            const QByteArray reqHead =
+                                buf.left(bodyStart);
+                            const QByteArray reqBody = buf.mid(
+                                bodyStart, contentLength);
+                            if (reqBody.contains("hang-model")) {
+                                // Never answer — exercises the
+                                // cancelAll() abort path.
+                                return;
+                            }
+                            if (reqHead.contains("POST /v1/messages"))
+                                respond(s, "text/event-stream",
+                                        anthropicSse);
+                            else if (reqBody.contains("sse-model"))
+                                respond(s, "text/event-stream",
+                                        openAiSse);
+                            else
+                                respond(s, "application/json",
+                                        jsonReply);
+                            s->setProperty("aiReqBuf", QByteArray());
+                        });
+                }
+            });
+        }
+
+        struct StreamResult {
+            QStringList partials;
+            bool finished = false;
+            bool ok = false;
+            QString reply;
+            QString error;
+        };
+        // Sends one user turn on `ai` and waits (bounded) for
+        // chatFinished. Each test uses a fresh AiAssist so the result
+        // lambdas never outlive their captures.
+        auto runChat = [](AiAssist& ai) {
+            StreamResult r;
+            QObject::connect(&ai, &AiAssist::chatPartial, &ai,
+                             [&r](quint64, const QString& t) {
+                                 r.partials << t;
+                             });
+            QObject::connect(&ai, &AiAssist::chatFinished, &ai,
+                             [&r](quint64, bool ok,
+                                  const QString& rep,
+                                  const QString& err) {
+                                 r.finished = true;
+                                 r.ok = ok;
+                                 r.reply = rep;
+                                 r.error = err;
+                             });
+            if (ai.sendChat({{QStringLiteral("user"),
+                              QStringLiteral("hi")}}) == 0)
+                return r;
+            waitFor([&] { return r.finished; }, 10000);
+            return r;
+        };
+        auto baseCfg = [&](const QString& model, bool stream) {
+            AiAssist::Config c;
+            c.enabled = true;
+            c.provider = AiAssist::Provider::OpenAiCompatible;
+            c.baseUrl =
+                QStringLiteral("http://127.0.0.1:%1/v1")
+                    .arg(aiServer.serverPort());
+            c.model = model;
+            c.streaming = stream;
+            c.timeoutMs = 8000;
+            return c;
+        };
+
+        int streamChecks = 0, streamFails = 0;
+        auto check = [&](bool ok, const char* what) {
+            ++streamChecks;
+            if (!ok) {
+                ++streamFails;
+                std::fprintf(stderr,
+                             "selftest-gui: stream check failed: %s\n",
+                             what);
+            }
+        };
+
+        if (!listening) {
+            std::fprintf(stderr,
+                         "selftest-gui: ai fixture listen failed\n");
+            ++failures;
+        } else {
+            // 1) OpenAI-style SSE: cumulative partials, final text.
+            {
+                AiAssist ai;
+                ai.setConfig(baseCfg(QStringLiteral("sse-model"),
+                                     true));
+                const StreamResult r = runChat(ai);
+                const bool ok =
+                    r.finished && r.ok &&
+                    r.reply == QLatin1String("Hello!") &&
+                    r.partials.size() >= 2 &&
+                    r.partials.first() == QLatin1String("Hel") &&
+                    r.partials.last() == r.reply;
+                std::printf("selftest-gui: ai-stream openai sse=%d "
+                            "partials=%d reply='%s'\n",
+                            ok ? 1 : 0,
+                            static_cast<int>(r.partials.size()),
+                            r.reply.toUtf8().constData());
+                check(ok, "openai SSE stream");
+            }
+            // 2) stream:true but plain JSON reply -> transparent
+            //    fallback through the non-streaming extractor.
+            {
+                AiAssist ai;
+                ai.setConfig(baseCfg(QStringLiteral("json-model"),
+                                     true));
+                const StreamResult r = runChat(ai);
+                const bool ok =
+                    r.finished && r.ok &&
+                    r.reply == QLatin1String("json fallback ok") &&
+                    r.partials.isEmpty();
+                std::printf("selftest-gui: ai-stream json-fallback=%d "
+                            "reply='%s'\n",
+                            ok ? 1 : 0,
+                            r.reply.toUtf8().constData());
+                check(ok, "JSON fallback for stream:true");
+            }
+            // 3) Explicit non-streaming request still works.
+            {
+                AiAssist ai;
+                ai.setConfig(baseCfg(QStringLiteral("json-model"),
+                                     false));
+                const StreamResult r = runChat(ai);
+                const bool ok =
+                    r.finished && r.ok &&
+                    r.reply == QLatin1String("json fallback ok") &&
+                    r.partials.isEmpty();
+                std::printf("selftest-gui: ai-nonstream=%d reply='%s'\n",
+                            ok ? 1 : 0,
+                            r.reply.toUtf8().constData());
+                check(ok, "non-streaming request");
+            }
+            // 4) Anthropic event:/data: SSE with text_delta blocks.
+            {
+                AiAssist ai;
+                AiAssist::Config c = baseCfg(
+                    QStringLiteral("claude-selftest"), true);
+                c.provider = AiAssist::Provider::Anthropic;
+                c.baseUrl = QStringLiteral("http://127.0.0.1:%1")
+                                .arg(aiServer.serverPort());
+                ai.setConfig(c);
+                const StreamResult r = runChat(ai);
+                const bool ok =
+                    r.finished && r.ok &&
+                    r.reply == QLatin1String("Hi there") &&
+                    !r.partials.isEmpty() &&
+                    r.partials.last() == r.reply;
+                std::printf("selftest-gui: ai-stream anthropic=%d "
+                            "partials=%d reply='%s'\n",
+                            ok ? 1 : 0,
+                            static_cast<int>(r.partials.size()),
+                            r.reply.toUtf8().constData());
+                check(ok, "anthropic SSE stream");
+            }
+            // 5) cancelAll() aborts an in-flight stream mid-wait.
+            {
+                AiAssist ai;
+                ai.setConfig(baseCfg(QStringLiteral("hang-model"),
+                                     true));
+                StreamResult r;
+                QObject::connect(&ai, &AiAssist::chatFinished, &ai,
+                                 [&r](quint64, bool ok,
+                                      const QString& rep,
+                                      const QString& err) {
+                                     r.finished = true;
+                                     r.ok = ok;
+                                     r.reply = rep;
+                                     r.error = err;
+                                 });
+                const quint64 id = ai.sendChat(
+                    {{QStringLiteral("user"),
+                      QStringLiteral("hi")}});
+                // Let the request reach the fixture, then abort while
+                // the (never-arriving) stream is still open.
+                waitFor([] { return false; }, 300);
+                ai.cancelAll();
+                waitFor([&] { return r.finished; }, 5000);
+                const bool ok = id != 0 && r.finished && !r.ok &&
+                                r.error == QLatin1String("cancelled");
+                std::printf("selftest-gui: ai-stream cancel=%d "
+                            "err='%s'\n",
+                            ok ? 1 : 0,
+                            r.error.toUtf8().constData());
+                check(ok, "cancel mid-stream");
+            }
+        }
+        failures += streamFails;
+        std::printf("selftest-gui: ai-stream checks=%d failures=%d\n",
+                    streamChecks, streamFails);
     }
 
     // ---- MCP->GUI bridge (Phase 7) ----

@@ -10,6 +10,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QToolButton>
+#include <QTextCursor>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -34,6 +35,8 @@ AiAssistDock::AiAssistDock(QWidget* parent)
     buildUi();
     loadConfigIntoUi();
 
+    connect(ai_, &AiAssist::chatPartial, this,
+            &AiAssistDock::onChatPartial);
     connect(ai_, &AiAssist::chatFinished, this,
             &AiAssistDock::onChatFinished);
     connect(ai_, &AiAssist::connectionTestFinished, this,
@@ -131,6 +134,14 @@ void AiAssistDock::buildUi() {
                        "assistant.'"));
     grid->addWidget(sysPromptEdit_, row++, 1);
 
+    streamBox_ = new QCheckBox(
+        QStringLiteral("Stream responses (SSE)"), settingsWidget_);
+    streamBox_->setToolTip(
+        QStringLiteral("Show reply tokens as they arrive. Providers "
+                       "that don't support streaming simply answer in "
+                       "one piece — no configuration needed."));
+    grid->addWidget(streamBox_, row++, 0, 1, 2);
+
     auto* btnRow = new QHBoxLayout;
     saveBtn_ = new QPushButton(QStringLiteral("Save"), settingsWidget_);
     testBtn_ = new QPushButton(QStringLiteral("Test connection"),
@@ -213,6 +224,7 @@ void AiAssistDock::loadConfigIntoUi() {
     modelEdit_->setText(c.model);
     keyEdit_->setText(c.apiKey);
     sysPromptEdit_->setText(c.systemPrompt);
+    streamBox_->setChecked(c.streaming);
 }
 
 void AiAssistDock::saveConfigFromUi() {
@@ -225,6 +237,7 @@ void AiAssistDock::saveConfigFromUi() {
     c.model = modelEdit_->text().trimmed();
     c.apiKey = keyEdit_->text();  // password field; stored via QSettings
     c.systemPrompt = sysPromptEdit_->text().trimmed();
+    c.streaming = streamBox_->isChecked();
     ai_->setConfig(c);
     ai_->saveSettings();
     updateReadyState();
@@ -348,10 +361,39 @@ QString AiAssistDock::buildContext(QString* note) const {
         .arg(out);
 }
 
+QString AiAssistDock::transcriptText() const {
+    return chat_->toPlainText();
+}
+
 void AiAssistDock::appendTranscript(const QString& who,
                                     const QString& text) {
     chat_->appendPlainText(QStringLiteral("%1:\n%2\n")
                                .arg(who, text));
+}
+
+void AiAssistDock::onChatPartial(quint64 requestId,
+                                 const QString& textSoFar) {
+    if (requestId != inFlight_) return;  // stale/unknown id
+    if (streamPos_ < 0) {
+        // Open the assistant bubble once; every later partial rewrites
+        // its content in place (the signal carries cumulative text).
+        appendTranscript(QStringLiteral("Assistant (AI generated)"),
+                         QString());
+        QTextCursor cur = chat_->textCursor();
+        cur.movePosition(QTextCursor::End);
+        streamPos_ = cur.position();
+    }
+    setStreamText(textSoFar);
+}
+
+void AiAssistDock::setStreamText(const QString& text) {
+    if (streamPos_ < 0) return;
+    QTextCursor cur(chat_->document());
+    cur.setPosition(streamPos_);
+    cur.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
+    cur.insertText(text);
+    chat_->setTextCursor(cur);
+    chat_->ensureCursorVisible();
 }
 
 void AiAssistDock::sendMessage() {
@@ -380,6 +422,7 @@ void AiAssistDock::sendMessage() {
     }
     inFlight_ = id;
     pendingQuestion_ = question;
+    streamPos_ = -1;  // no stream bubble open for this request yet
     input_->clear();
     contextLabel_->setText(QStringLiteral("last send context: %1")
                                .arg(note));
@@ -396,6 +439,11 @@ void AiAssistDock::onChatFinished(quint64 requestId, bool ok,
     inFlight_ = 0;
     const QString question = pendingQuestion_;
     pendingQuestion_.clear();
+    // A stream bubble (streamPos_ >= 0) already shows whatever text
+    // arrived — including partial text on mid-stream errors. Only
+    // non-streamed replies get appended as a fresh transcript block.
+    const bool streamed = streamPos_ >= 0;
+    streamPos_ = -1;
     updateReadyState();
 
     if (error == QLatin1String("cancelled")) {
@@ -404,6 +452,8 @@ void AiAssistDock::onChatFinished(quint64 requestId, bool ok,
         return;
     }
     if (!ok) {
+        // On a streamed failure the bubble keeps the partial text and
+        // this line records the error honestly underneath it.
         appendTranscript(QStringLiteral("AI Assist"),
                          QStringLiteral("[error] %1").arg(error));
         emit statusMessage(QStringLiteral("AI Assist error: %1")
@@ -411,7 +461,9 @@ void AiAssistDock::onChatFinished(quint64 requestId, bool ok,
         return;
     }
 
-    appendTranscript(QStringLiteral("Assistant (AI generated)"), reply);
+    if (!streamed)
+        appendTranscript(QStringLiteral("Assistant (AI generated)"),
+                         reply);
     history_.append({QStringLiteral("user"), question});
     history_.append({QStringLiteral("assistant"), reply});
     while (history_.size() > 2 * kMaxHistoryPairs)
