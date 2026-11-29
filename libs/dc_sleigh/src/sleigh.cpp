@@ -13,10 +13,16 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <functional>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace dc::sleigh {
 namespace {
+namespace fs = std::filesystem;
 
 // ---------------------------------------------------------------------------
 // Lexer helpers
@@ -25,6 +31,7 @@ namespace {
 struct Line {
     size_t number = 0;   // 1-based source line
     std::string text;    // comment-stripped, trimmed
+    std::string file;    // source label ("" for anonymous in-memory text)
 };
 
 // Split text into lines, strip '#' and '//' comments, trim whitespace.
@@ -141,6 +148,417 @@ std::string errAt(size_t line, const std::string& msg) {
     return std::string(buf) + msg;
 }
 
+// Location string honouring the per-line file label (set when the line
+// came from an .include'd file or a parseSleighSpecFile input).
+std::string locOf(const Line& ln) {
+    if (ln.file.empty()) return errAt(ln.number, "");
+    return ln.file + ":" + std::to_string(ln.number) + ": ";
+}
+std::string errAtLine(const Line& ln, const std::string& msg) {
+    return locOf(ln) + msg;
+}
+std::string errAtLoc(const std::string& file, size_t line,
+                     const std::string& msg) {
+    if (file.empty()) return errAt(line, msg);
+    return file + ":" + std::to_string(line) + ": " + msg;
+}
+
+// ---------------------------------------------------------------------------
+// .include / .sinc loader
+// ---------------------------------------------------------------------------
+//
+// `.include "name.sinc"` lines are expanded BEFORE parsing: the included
+// file's lines are lexed (comments stripped) and spliced into the line
+// stream with their own file label, so diagnostics inside includes read
+// "path/file.sinc:N: msg". Resolution: a relative name resolves against
+// the directory of the file that contains the directive; an absolute
+// path is used as-is. Bounds: depth <= 16, per-file size <= 8 MiB,
+// include-stack cycle detection, and a 4k-entry include stack guard.
+
+constexpr size_t kMaxIncludeDepth = 16;
+constexpr uint64_t kMaxIncludeFileBytes = 8ull << 20;
+constexpr size_t kMaxIncludeStack = 4096;
+
+struct IncludeLoader {
+    // baseDir resolves `.include` names found in `text`; fileLabel is the
+    // diagnostic label stamped on every emitted line.
+    bool load(std::string_view text, const std::string& baseDir,
+              const std::string& fileLabel, int depth,
+              std::vector<Line>& out, std::string& err) {
+        if (depth > static_cast<int>(kMaxIncludeDepth)) {
+            err = errAtLoc(fileLabel, 0,
+                           "include depth exceeds " +
+                               std::to_string(kMaxIncludeDepth));
+            return false;
+        }
+        std::vector<Line> lines = lexLines(text);
+        for (const Line& ln : lines) {
+            if (ln.text == ".include" ||
+                (ln.text.size() > 8 && ln.text.compare(0, 8, ".include") == 0 &&
+                 std::isspace(static_cast<unsigned char>(ln.text[8])))) {
+                std::string name = ln.text.substr(8);
+                // Trim + strip surrounding quotes.
+                size_t b = name.find_first_not_of(" \t");
+                size_t e = name.find_last_not_of(" \t");
+                if (b == std::string::npos) {
+                    err = errAtLine(ln, "'.include' needs a file name");
+                    return false;
+                }
+                name = name.substr(b, e - b + 1);
+                name.erase(std::remove(name.begin(), name.end(), '"'),
+                           name.end());
+                name.erase(std::remove(name.begin(), name.end(), '\''),
+                           name.end());
+                if (name.empty()) {
+                    err = errAtLine(ln, "'.include' needs a file name");
+                    return false;
+                }
+                fs::path inc(name);
+                fs::path resolved;
+                if (inc.is_absolute()) {
+                    resolved = inc;
+                } else {
+                    if (baseDir.empty()) {
+                        err = errAtLine(
+                            ln, "cannot resolve '.include \"" + name +
+                                    "\": no base directory (use "
+                                    "parseSleighSpecWithDir/File)");
+                        return false;
+                    }
+                    resolved = fs::path(baseDir) / inc;
+                }
+                std::string key;
+                std::error_code ec;
+                key = fs::absolute(resolved, ec).lexically_normal()
+                          .generic_string();
+                if (ec) key = resolved.generic_string();
+                if (stack_.count(key)) {
+                    err = errAtLine(ln, "include cycle at '" + name + "'");
+                    return false;
+                }
+                if (stack_.size() >= kMaxIncludeStack) {
+                    err = errAtLine(ln, "too many nested includes");
+                    return false;
+                }
+                // Read the file (bounded).
+                std::ifstream f(resolved, std::ios::binary | std::ios::ate);
+                if (!f) {
+                    err = errAtLine(ln, "cannot open include '" + name +
+                                           "' (resolved '" +
+                                           resolved.generic_string() + "')");
+                    return false;
+                }
+                std::streamoff sz = f.tellg();
+                if (sz < 0 || static_cast<uint64_t>(sz) > kMaxIncludeFileBytes) {
+                    err = errAtLine(ln, "include '" + name +
+                                           "' exceeds size limit");
+                    return false;
+                }
+                std::string content(static_cast<size_t>(sz), '\0');
+                f.seekg(0);
+                f.read(content.data(), sz);
+                if (!f) {
+                    err = errAtLine(ln, "failed reading include '" + name +
+                                           "'");
+                    return false;
+                }
+                // Recurse: the included file's own directory becomes the
+                // base for ITS includes; its lines are labelled with the
+                // resolved path.
+                stack_.insert(key);
+                fs::path subBase = resolved.parent_path();
+                std::string subLabel = resolved.generic_string();
+                bool ok = load(content, subBase.generic_string(), subLabel,
+                               depth + 1, out, err);
+                stack_.erase(key);
+                if (!ok) {
+                    // Annotate which include chain failed.
+                    err = errAtLine(ln, "while including '" + name + "': ") +
+                          err;
+                    return false;
+                }
+                continue;
+            }
+            Line copy = ln;
+            copy.file = fileLabel;
+            out.push_back(std::move(copy));
+        }
+        return true;
+    }
+
+private:
+    std::unordered_set<std::string> stack_;
+};
+
+// ---------------------------------------------------------------------------
+// Macro constant expressions ('define NAME = <constexpr>')
+// ---------------------------------------------------------------------------
+//
+// constexpr grammar (recursive descent, all uint64 wrap-free checked):
+//   expr    := term (('+'|'-') term)*
+//   term    := factor (('*'|'/'|'%'|'<<'|'>>') factor)*
+//   factor  := number | NAME | '(' expr ')' | '-' factor | '~' factor
+// Division/modulo by zero and shift counts >= 64 are errors. Names must
+// already be defined macros (single-pass order for 'define'; '@define'
+// behaves identically). Results are stored as uint64.
+
+struct MacroParser {
+    explicit MacroParser(std::string_view s,
+                         const std::unordered_map<std::string, uint64_t>& m,
+                         const Line& ln)
+        : s_(s), macros_(m), ln_(ln) {}
+
+    bool run(uint64_t& out, std::string& err) {
+        uint64_t v;
+        if (!expr(v, err)) return false;
+        skipWs();
+        if (pos_ != s_.size()) {
+            err = errAtLine(ln_, "trailing tokens in constant expression");
+            return false;
+        }
+        out = v;
+        return true;
+    }
+
+private:
+    std::string_view s_;
+    const std::unordered_map<std::string, uint64_t>& macros_;
+    const Line& ln_;
+    size_t pos_ = 0;
+
+    void skipWs() {
+        while (pos_ < s_.size() &&
+               std::isspace(static_cast<unsigned char>(s_[pos_])))
+            ++pos_;
+    }
+    bool eat(char c) {
+        skipWs();
+        if (pos_ < s_.size() && s_[pos_] == c) { ++pos_; return true; }
+        return false;
+    }
+    bool eatOp(std::string_view op) {
+        skipWs();
+        if (s_.substr(pos_, op.size()) == op) {
+            pos_ += op.size();
+            return true;
+        }
+        return false;
+    }
+    bool number(uint64_t& v) {
+        skipWs();
+        size_t start = pos_;
+        while (pos_ < s_.size() &&
+               !std::isspace(static_cast<unsigned char>(s_[pos_])) &&
+               s_[pos_] != '+' && s_[pos_] != '-' && s_[pos_] != '*' &&
+               s_[pos_] != '/' && s_[pos_] != '%' && s_[pos_] != '(' &&
+               s_[pos_] != ')' && s_[pos_] != '<' && s_[pos_] != '>' &&
+               s_[pos_] != '&' && s_[pos_] != '|' && s_[pos_] != '^' &&
+               s_[pos_] != '~')
+            ++pos_;
+        std::string tok(s_.substr(start, pos_ - start));
+        if (tok.empty()) return false;
+        if (!parseUint(tok, v)) {
+            pos_ = start;  // let the caller try a different production
+            return false;
+        }
+        return true;
+    }
+    bool name(std::string& out) {
+        skipWs();
+        size_t start = pos_;
+        if (pos_ >= s_.size() || !isNameStart(s_[pos_])) return false;
+        while (pos_ < s_.size() && isNameChar(s_[pos_])) ++pos_;
+        out = std::string(s_.substr(start, pos_ - start));
+        return true;
+    }
+    bool expr(uint64_t& v, std::string& err);
+    bool term(uint64_t& v, std::string& err);
+    bool factor(uint64_t& v, std::string& err);
+};
+
+inline bool MacroParser::expr(uint64_t& v, std::string& err) {
+    if (!term(v, err)) return false;
+    for (;;) {
+        if (eatOp("+")) {
+            uint64_t r;
+            if (!term(r, err)) return false;
+            if (v > UINT64_MAX - r) {
+                err = errAtLine(ln_, "constant expression overflows");
+                return false;
+            }
+            v += r;
+        } else if (eatOp("-")) {
+            uint64_t r;
+            if (!term(r, err)) return false;
+            if (v < r) {
+                err = errAtLine(ln_, "constant expression underflows");
+                return false;
+            }
+            v -= r;
+        } else {
+            return true;
+        }
+    }
+}
+
+inline bool MacroParser::term(uint64_t& v, std::string& err) {
+    if (!factor(v, err)) return false;
+    for (;;) {
+        if (eatOp("<<") || eatOp(">>")) {
+            // Rewind is not possible; determine which matched by peeking.
+            // eatOp consumed it; detect direction from the char before pos.
+            // Simpler: handled below via lastOp — see note.
+            // (Handled by checking s_[pos_-2].)
+            bool isShl = s_[pos_ - 2] == '<';
+            uint64_t r;
+            if (!factor(r, err)) return false;
+            if (r >= 64) {
+                err = errAtLine(ln_, "shift count must be < 64");
+                return false;
+            }
+            v = isShl ? (v << r) : (v >> r);
+        } else if (eatOp("*")) {
+            uint64_t r;
+            if (!factor(r, err)) return false;
+            if (r != 0 && v > UINT64_MAX / r) {
+                err = errAtLine(ln_, "constant expression overflows");
+                return false;
+            }
+            v *= r;
+        } else if (eatOp("/")) {
+            uint64_t r;
+            if (!factor(r, err)) return false;
+            if (r == 0) {
+                err = errAtLine(ln_, "division by zero in constant "
+                                      "expression");
+                return false;
+            }
+            v /= r;
+        } else if (eatOp("%")) {
+            uint64_t r;
+            if (!factor(r, err)) return false;
+            if (r == 0) {
+                err = errAtLine(ln_, "modulo by zero in constant "
+                                      "expression");
+                return false;
+            }
+            v %= r;
+        } else if (eatOp("&")) {
+            uint64_t r;
+            if (!factor(r, err)) return false;
+            v &= r;
+        } else if (eatOp("|")) {
+            uint64_t r;
+            if (!factor(r, err)) return false;
+            v |= r;
+        } else if (eatOp("^")) {
+            uint64_t r;
+            if (!factor(r, err)) return false;
+            v ^= r;
+        } else {
+            return true;
+        }
+    }
+}
+
+inline bool MacroParser::factor(uint64_t& v, std::string& err) {
+    skipWs();
+    if (eat('(')) {
+        if (!expr(v, err)) return false;
+        if (!eat(')')) {
+            err = errAtLine(ln_, "missing ')' in constant expression");
+            return false;
+        }
+        return true;
+    }
+    if (eat('-')) {
+        uint64_t r;
+        if (!factor(r, err)) return false;
+        // Two's-complement negate: only defined for values that fit —
+        // we allow wrap to UINT64_MAX+1-v? Reject instead: constants
+        // are unsigned; unary minus is only useful via '~'. Keep it
+        // simple and reject.
+        err = errAtLine(ln_, "unary '-' not supported in constant "
+                              "expressions (use '~' or parentheses)");
+        (void)r;
+        return false;
+    }
+    if (eat('~')) {
+        uint64_t r;
+        if (!factor(r, err)) return false;
+        v = ~r;
+        return true;
+    }
+    uint64_t num;
+    if (number(num)) { v = num; return true; }
+    std::string n;
+    if (name(n)) {
+        auto it = macros_.find(n);
+        if (it == macros_.end()) {
+            err = errAtLine(ln_, "unknown name '" + n +
+                                   "' in constant expression");
+            return false;
+        }
+        v = it->second;
+        return true;
+    }
+    err = errAtLine(ln_, "expected number, name, or '(' in constant "
+                              "expression");
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// p-code op-name table + define-keyword guard
+// ---------------------------------------------------------------------------
+
+std::string toUpperAscii(std::string s) {
+    for (auto& ch : s)
+        ch = static_cast<char>(
+            std::toupper(static_cast<unsigned char>(ch)));
+    return s;
+}
+
+// `define` keys that are grammar keywords or real .slaspec constructs we
+// deliberately reject — they must NOT be silently accepted as macro
+// names ('define space = ...' should error, not create a macro).
+bool isDefineKeyword(const std::string& key) {
+    static const std::set<std::string> kKeywords = {
+        "endian",   "alignment", "addrsize", "token",   "pattern",
+        "constructor", "space",  "register", "variables", "context",
+        "asm",      "sinc",     "include",  "define",
+    };
+    return kKeywords.count(key) != 0;
+}
+
+// p-code op name -> POp. Case-insensitive on input; unknown names yield
+// POp::Unknown (kept in PExpr::opName for lift-time diagnostics).
+POp pOpFromName(const std::string& name) {
+    const std::string u = toUpperAscii(name);
+    static const std::unordered_map<std::string, POp> kOps = {
+        {"COPY", POp::Copy},           {"LOAD", POp::Load},
+        {"STORE", POp::Store},         {"INT_ADD", POp::IntAdd},
+        {"INT_SUB", POp::IntSub},      {"INT_MULT", POp::IntMult},
+        {"INT_DIV", POp::IntDiv},      {"INT_SDIV", POp::IntSDiv},
+        {"INT_REM", POp::IntRem},      {"INT_SREM", POp::IntSRem},
+        {"INT_NEGATE", POp::IntNegate},{"INT_NOT", POp::IntNot},
+        {"INT_AND", POp::IntAnd},      {"INT_OR", POp::IntOr},
+        {"INT_XOR", POp::IntXor},
+        {"INT_EQUAL", POp::IntEqual},  {"INT_NOTEQUAL", POp::IntNotEqual},
+        {"INT_LESS", POp::IntLess},    {"INT_SLESS", POp::IntSLess},
+        {"INT_LESSEQUAL", POp::IntLessEqual},
+        {"INT_SLESSEQUAL", POp::IntSLessEqual},
+        {"INT_ZEXT", POp::IntZExt},    {"INT_SEXT", POp::IntSExt},
+        {"INT_LEFT", POp::IntLeft},    {"INT_RIGHT", POp::IntRight},
+        {"INT_SRIGHT", POp::IntSRight},
+        {"BOOL_AND", POp::BoolAnd},    {"BOOL_OR", POp::BoolOr},
+        {"BOOL_XOR", POp::BoolXor},    {"BOOL_NEGATE", POp::BoolNegate},
+        {"BRANCH", POp::Branch},       {"CALL", POp::Call},
+        {"CALLIND", POp::CallInd},     {"RETURN", POp::Return},
+    };
+    auto it = kOps.find(u);
+    return it == kOps.end() ? POp::Unknown : it->second;
+}
+
 // ---------------------------------------------------------------------------
 // Parser
 // ---------------------------------------------------------------------------
@@ -151,8 +569,10 @@ public:
 
     Result<SleighSpec> run() {
         SleighSpec spec;
+        macros_ = &spec.macros;  // single-pass: macros usable after define
         std::set<std::string> tokenNames;
         std::set<std::string> patternNames;
+        std::set<std::string> ctorNames;
 
         size_t i = 0;
         while (i < lines_.size()) {
@@ -162,8 +582,12 @@ public:
             if (toks.empty()) { ++i; continue; }
 
             const std::string& kw = toks[0];
-            if (kw == "define") {
-                if (toks.size() < 2) return fail(ln.number, "'define' needs a key");
+            if (kw == "@define") {
+                // @define <NAME> = <constexpr>  (single-line form only)
+                auto r = parseMacroDef(ln, toks, 1, spec);
+                if (!r.ok) return Result<SleighSpec>::failure(r.error);
+            } else if (kw == "define") {
+                if (toks.size() < 2) return fail(ln, "'define' needs a key");
                 const std::string& key = toks[1];
                 if (key == "endian") {
                     // define endian = little|big   (also allow 'define endian little')
@@ -173,30 +597,30 @@ public:
                     } else if (toks.size() == 3 && toks[2] != "=") {
                         val = toks[2];
                     } else {
-                        return fail(ln.number,
+                        return fail(ln,
                                     "expected 'define endian = little|big'");
                     }
                     if (val == "little") spec.bigEndian = false;
                     else if (val == "big") spec.bigEndian = true;
-                    else return fail(ln.number,
+                    else return fail(ln,
                                      "endian must be 'little' or 'big'");
                 } else if (key == "alignment" || key == "addrsize") {
                     std::string numTok;
                     if (toks.size() == 4 && toks[2] == "=") numTok = toks[3];
                     else if (toks.size() == 3 && toks[2] != "=") numTok = toks[2];
                     else
-                        return fail(ln.number,
+                        return fail(ln,
                                     "expected 'define " + key + " = <int>'");
                     uint64_t v;
                     if (!parseUint(numTok, v) || v == 0 || v > 4096)
-                        return fail(ln.number, key + " must be a positive integer");
+                        return fail(ln, key + " must be a positive integer");
                     if (key == "alignment") {
                         if (v & (v - 1))
-                            return fail(ln.number, "alignment must be a power of two");
+                            return fail(ln, "alignment must be a power of two");
                         spec.alignment = static_cast<uint32_t>(v);
                     } else {
                         if (v != 32 && v != 64)
-                            return fail(ln.number, "addrsize must be 32 or 64");
+                            return fail(ln, "addrsize must be 32 or 64");
                         spec.addrBits = static_cast<uint32_t>(v);
                     }
                 } else if (key == "token") {
@@ -205,7 +629,7 @@ public:
                         return Result<SleighSpec>::failure(r.error);
                     TokenDef t = std::move(r.value);
                     if (!tokenNames.insert(t.name).second)
-                        return fail(ln.number, "duplicate token '" + t.name + "'");
+                        return fail(ln, "duplicate token '" + t.name + "'");
                     spec.tokens.push_back(std::move(t));
                     i = next_;
                     continue;
@@ -214,74 +638,121 @@ public:
                     if (!r.ok)
                         return Result<SleighSpec>::failure(r.error);
                     InsnPattern p = std::move(r.value);
+                    p.file = ln.file;
                     if (!patternNames.insert(p.name).second)
-                        return fail(ln.number,
+                        return fail(ln,
                                     "duplicate pattern '" + p.name + "'");
                     spec.patterns.push_back(std::move(p));
                     i = next_;
                     continue;
+                } else if (key == "constructor") {
+                    auto r = parseConstructor(i);
+                    if (!r.ok)
+                        return Result<SleighSpec>::failure(r.error);
+                    ConstructorDef c = std::move(r.value);
+                    c.file = ln.file;
+                    if (!ctorNames.insert(c.name).second)
+                        return fail(ln, "duplicate constructor '" + c.name +
+                                           "'");
+                    spec.constructors.push_back(std::move(c));
+                    i = next_;
+                    continue;
+                } else if (toks.size() >= 4 && toks[2] == "=" &&
+                           validName(key) && !isDefineKeyword(key)) {
+                    // define <NAME> = <constexpr>  — macro constant.
+                    // NAME is toks[1]; '=' is toks[2]; expr is toks[3..].
+                    auto r = parseMacroDef(ln, toks, 1, spec);
+                    if (!r.ok) return Result<SleighSpec>::failure(r.error);
+                } else if (validName(key) && !isDefineKeyword(key)) {
+                    return fail(ln, "expected 'define " + key +
+                                       " = <constexpr>'");
                 } else {
-                    return fail(ln.number,
+                    return fail(ln,
                                 "unsupported define key '" + key +
-                                    "' (v1 supports: endian, alignment, "
-                                    "addrsize, token, pattern)");
+                                    "' (v2 supports: endian, alignment, "
+                                    "addrsize, token, pattern, "
+                                    "constructor, <NAME> = <constexpr>)");
                 }
             } else {
-                return fail(ln.number,
+                return fail(ln,
                             "expected 'define ...', got '" + kw + "'");
             }
             ++i;
         }
 
         // Post-parse cross-validation: every pattern's token must exist
-        // and every fix/operand field name must be a field of that token
-        // with a fitting value. (Deferred to here because a pattern may
-        // legally precede its token in the file.)
-        for (const auto& pat : spec.patterns) {
+        // and every fix/operand/reg field name must be a field of that
+        // token with a fitting value. (Deferred to here because a pattern
+        // may legally precede its token in the file.)
+        for (auto& pat : spec.patterns) {
             const TokenDef* tok = spec.tokenByName(pat.tokenName);
             if (!tok) {
-                char buf[96];
-                std::snprintf(buf, sizeof(buf), "pattern '%s'",
-                              pat.name.c_str());
-                return Result<SleighSpec>::failure(errAt(
-                    pat.line, std::string(buf) + " references unknown token '" +
-                                  pat.tokenName + "'"));
+                return Result<SleighSpec>::failure(errAtLoc(
+                    pat.file, pat.line,
+                    "pattern '" + pat.name + "' references unknown token '" +
+                        pat.tokenName + "'"));
             }
             for (const auto& fx : pat.fixes) {
                 const FieldDef* f = tok->field(fx.first);
                 if (!f) {
-                    return Result<SleighSpec>::failure(errAt(
-                        pat.line, "pattern '" + pat.name + "' fixes unknown "
-                                      "field '" + fx.first + "' of token '" +
-                                      tok->name + "'"));
+                    return Result<SleighSpec>::failure(errAtLoc(
+                        pat.file, pat.line,
+                        "pattern '" + pat.name + "' fixes unknown field '" +
+                            fx.first + "' of token '" + tok->name + "'"));
                 }
                 uint64_t mask = f->width == 64
                                     ? UINT64_MAX
                                     : ((uint64_t{1} << f->width) - 1);
                 if ((fx.second & ~mask) != 0) {
-                    return Result<SleighSpec>::failure(errAt(
-                        pat.line, "pattern '" + pat.name + "' fix value for '" +
-                                      fx.first + "' exceeds field width"));
+                    return Result<SleighSpec>::failure(errAtLoc(
+                        pat.file, pat.line,
+                        "pattern '" + pat.name +
+                            "' fix value for '" + fx.first +
+                            "' exceeds field width"));
                 }
             }
             for (const auto& fname : pat.operandFields) {
                 if (!tok->field(fname)) {
-                    return Result<SleighSpec>::failure(errAt(
-                        pat.line, "pattern '" + pat.name + "' extracts unknown "
-                                      "field '" + fname + "' of token '" +
-                                      tok->name + "'"));
+                    return Result<SleighSpec>::failure(errAtLoc(
+                        pat.file, pat.line,
+                        "pattern '" + pat.name +
+                            "' extracts unknown field '" + fname +
+                            "' of token '" + tok->name + "'"));
                 }
             }
+            // 'reg <field>' markers must reference extracted operands.
+            for (const auto& rname : pat.regFields) {
+                if (std::find(pat.operandFields.begin(),
+                              pat.operandFields.end(),
+                              rname) == pat.operandFields.end()) {
+                    return Result<SleighSpec>::failure(errAtLoc(
+                        pat.file, pat.line,
+                        "pattern '" + pat.name + "' marks '" + rname +
+                            "' as reg but does not extract it as an "
+                            "operand field"));
+                }
+            }
+        }
+
+        // Constructor finalization: bind each constructor to the pattern
+        // of the same name, build the merged var table (operand vars
+        // first, then locals, then implicit temps in first-use order),
+        // and resolve every identifier in its statements.
+        for (auto& ctor : spec.constructors) {
+            auto r = finalizeConstructor(spec, ctor);
+            if (!r.ok) return Result<SleighSpec>::failure(r.error);
         }
         return Result<SleighSpec>::success(std::move(spec));
     }
 
 private:
     std::vector<Line> lines_;
-    size_t next_ = 0;  // set by parseToken/parsePattern: index after '}'
+    size_t next_ = 0;  // set by parseToken/parsePattern/parseConstructor:
+                       // index after '}'
+    const std::unordered_map<std::string, uint64_t>* macros_ = nullptr;
 
-    Result<SleighSpec> fail(size_t line, const std::string& msg) {
-        return Result<SleighSpec>::failure(errAt(line, msg));
+    Result<SleighSpec> fail(const Line& ln, const std::string& msg) {
+        return Result<SleighSpec>::failure(errAtLine(ln, msg));
     }
 
     // Consume lines i.. until the matching '}' (bodies have no nesting).
@@ -303,13 +774,14 @@ private:
                 // Trim trailing whitespace of `before`.
                 size_t e = before.find_last_not_of(" \t");
                 if (e != std::string::npos)
-                    body.push_back({ln.number, before.substr(0, e + 1)});
+                    body.push_back({ln.number, before.substr(0, e + 1),
+                                    ln.file});
                 next_ = j + 1;
                 return true;
             }
             body.push_back(ln);
         }
-        msg = errAt(open.number, "unterminated '{' block");
+        msg = errAtLine(open, "unterminated '{' block");
         return false;
     }
 
@@ -321,34 +793,34 @@ private:
         auto toks = splitTokens(open.text);
         // toks: define token <name> offset = <n> size = <n> [ { ]
         if (toks.size() < 9)
-            return failTok(open.number, "token needs name, offset=, size=, '{'");
+            return failTok(open, "token needs name, offset=, size=, '{'");
         // Find '{' position: it may be glued or separate.
         size_t braceIdx = std::string::npos;
         for (size_t k = 0; k < toks.size(); ++k)
             if (toks[k] == "{") { braceIdx = k; break; }
         if (braceIdx == std::string::npos)
-            return failTok(open.number, "token block missing '{'");
+            return failTok(open, "token block missing '{'");
         // Header tokens between 'token' and '{': name offset = n size = n
         if (braceIdx < 8)
-            return failTok(open.number, "malformed token header");
+            return failTok(open, "malformed token header");
         std::string name = toks[2];
         if (!validName(name))
-            return failTok(open.number, "invalid token name '" + name + "'");
+            return failTok(open, "invalid token name '" + name + "'");
         // Expect: offset = N size = N  (positions 3..8 relative to '{')
         // toks[3]=offset toks[4]='=' toks[5]=N toks[6]=size toks[7]='=' toks[8]=N
         if (toks[3] != "offset" || toks[4] != "=" || toks[6] != "size" ||
             toks[7] != "=")
-            return failTok(open.number,
+            return failTok(open,
                          "expected 'offset = <n> size = <n>' in token header");
         uint64_t off, sz;
         if (!parseUint(toks[5], off) || !parseUint(toks[8], sz))
-            return failTok(open.number, "offset/size must be integers");
+            return failTok(open, "offset/size must be integers");
         if (off != 0)
-            return failTok(open.number,
+            return failTok(open,
                          "token offset must be 0 in v1 (multi-token "
                          "prefix ISAs are not supported yet)");
         if (sz == 0 || sz > 8)
-            return failTok(open.number, "token size must be 1..8 bytes");
+            return failTok(open, "token size must be 1..8 bytes");
 
         // Collect body: tokens after '{' on this line plus following lines.
         std::vector<Line> body;
@@ -362,11 +834,11 @@ private:
             rest += toks[k];
         }
         if (!rest.empty())
-            body.push_back({open.number, rest});
+            body.push_back({open.number, rest, open.file});
         if (!closedInline) {
             std::string msg;
             if (!collectBody(i, open, body, msg))
-                return failTok(open.number, msg);
+                return failTok(open, msg);
         } else {
             next_ = i + 1;
         }
@@ -385,18 +857,18 @@ private:
             // forms: name : width [= value]  |  name : width = value
             // splitTokens makes '=' its own token; value follows.
             if (ft.size() < 3 || ft[1] != ":")
-                return failTok(bl.number,
+                return failTok(bl,
                              "token field must be 'name : width [= value]'");
             std::string fname = ft[0];
             if (!validName(fname))
-                return failTok(bl.number, "invalid field name '" + fname + "'");
+                return failTok(bl, "invalid field name '" + fname + "'");
             if (!seen.insert(fname).second)
-                return failTok(bl.number, "duplicate field '" + fname + "'");
+                return failTok(bl, "duplicate field '" + fname + "'");
             uint64_t w;
             if (!parseUint(ft[2], w) || w == 0 || w > 64)
-                return failTok(bl.number, "field width must be 1..64");
+                return failTok(bl, "field width must be 1..64");
             if (used + w > totalBits)
-                return failTok(bl.number,
+                return failTok(bl,
                              "fields overflow token size (sum of widths "
                              "exceeds size*8)");
             FieldDef f;
@@ -408,37 +880,46 @@ private:
             if (ft.size() > 3) {
                 // optional '= value' — '=' may be ft[3]
                 if (ft[3] != "=" || ft.size() != 5)
-                    return failTok(bl.number,
+                    return failTok(bl,
                                  "field fixed value must be '= <value>'");
                 uint64_t v;
                 if (!parseUint(ft[4], v))
-                    return failTok(bl.number, "bad fixed value '" + ft[4] + "'");
+                    return failTok(bl, "bad fixed value '" + ft[4] + "'");
                 if (w < 64 && (v >> w) != 0)
-                    return failTok(bl.number,
+                    return failTok(bl,
                                  "fixed value does not fit field width");
                 f.hasFixed = true;
                 f.fixedValue = v & ((w == 64) ? UINT64_MAX
                                              : ((uint64_t{1} << w) - 1));
             } else if (ft.size() != 3) {
-                return failTok(bl.number, "trailing tokens in field line");
+                return failTok(bl, "trailing tokens in field line");
             }
             tok.fields.push_back(std::move(f));
         }
         if (used != totalBits)
-            return failTok(open.number,
+            return failTok(open,
                          "token fields cover " + std::to_string(used) +
                              " of " + std::to_string(totalBits) +
                              " bits — widths must sum to size*8");
         if (tok.fields.empty())
-            return failTok(open.number, "token has no fields");
+            return failTok(open, "token has no fields");
         return Result<TokenDef>::success(std::move(tok));
     }
 
-    Result<InsnPattern> failT(size_t line, const std::string& msg) {
-        return Result<InsnPattern>::failure(errAt(line, msg));
+    Result<InsnPattern> failT(const Line& ln, const std::string& msg) {
+        return Result<InsnPattern>::failure(errAtLine(ln, msg));
     }
-    Result<TokenDef> failTok(size_t line, const std::string& msg) {
-        return Result<TokenDef>::failure(errAt(line, msg));
+    Result<TokenDef> failTok(const Line& ln, const std::string& msg) {
+        return Result<TokenDef>::failure(errAtLine(ln, msg));
+    }
+    Result<ConstructorDef> failC(const Line& ln,
+                                  const std::string& msg) {
+        return Result<ConstructorDef>::failure(errAtLine(ln, msg));
+    }
+    // Typed failure for the p-code AST parsers (PArg/PExpr/PStmt).
+    template <typename T>
+    Result<T> failP(const Line& ln, const std::string& msg) {
+        return Result<T>::failure(errAtLine(ln, msg));
     }
 
     // Parse "define pattern <name> { token = T; fix f = v; field f; }".
@@ -446,16 +927,16 @@ private:
         const Line& open = lines_[i];
         auto toks = splitTokens(open.text);
         if (toks.size() < 4)
-            return failT(open.number, "pattern needs a name and '{'");
+            return failT(open, "pattern needs a name and '{'");
         std::string name = toks[2];
         if (!validName(name))
-            return failT(open.number, "invalid pattern name '" + name + "'");
+            return failT(open, "invalid pattern name '" + name + "'");
         // '{' must appear on this line (possibly glued to the name).
         bool braceOnLine = false;
         for (const auto& t : toks)
             if (t == "{") braceOnLine = true;
         if (!braceOnLine)
-            return failT(open.number, "pattern block missing '{'");
+            return failT(open, "pattern block missing '{'");
 
         std::vector<Line> body;
         std::string rest;
@@ -469,7 +950,7 @@ private:
             rest += toks[k];
         }
         if (!rest.empty())
-            body.push_back({open.number, rest});
+            body.push_back({open.number, rest, open.file});
         if (!closedInline) {
             std::string msg;
             if (!collectBody(i, open, body, msg))
@@ -489,51 +970,650 @@ private:
             if (ft.empty()) continue;
             if (ft[0] == "token") {
                 if (haveToken)
-                    return failT(bl.number, "pattern has two token= items");
+                    return failT(bl, "pattern has two token= items");
                 if (ft.size() != 3 || ft[1] != "=")
-                    return failT(bl.number, "expected 'token = <name>'");
+                    return failT(bl, "expected 'token = <name>'");
                 if (!validName(ft[2]))
-                    return failT(bl.number, "invalid token name '" + ft[2] + "'");
+                    return failT(bl, "invalid token name '" + ft[2] + "'");
                 pat.tokenName = ft[2];
                 haveToken = true;
             } else if (ft[0] == "fix") {
                 // fix <field> = <value>
                 if (ft.size() != 4 || ft[2] != "=")
-                    return failT(bl.number, "expected 'fix <field> = <value>'");
+                    return failT(bl, "expected 'fix <field> = <value>'");
                 if (!validName(ft[1]))
-                    return failT(bl.number, "invalid field name '" + ft[1] + "'");
+                    return failT(bl, "invalid field name '" + ft[1] + "'");
                 uint64_t v;
-                if (!parseUint(ft[3], v))
-                    return failT(bl.number, "bad fix value '" + ft[3] + "'");
+                if (!parseUint(ft[3], v)) {
+                    // Macro constant defined earlier in the file?
+                    // (Single-pass: the define must precede the use.)
+                    auto mit = macros_->find(ft[3]);
+                    if (mit == macros_->end())
+                        return failT(bl, "bad fix value '" + ft[3] +
+                                           "' (not an integer or defined "
+                                           "macro)");
+                    v = mit->second;
+                }
                 if (!fixFields.insert(ft[1]).second)
-                    return failT(bl.number,
+                    return failT(bl,
                                  "duplicate fix on field '" + ft[1] + "'");
                 pat.fixes.emplace_back(ft[1], v);
             } else if (ft[0] == "field") {
                 if (ft.size() != 2)
-                    return failT(bl.number, "expected 'field <name>'");
+                    return failT(bl, "expected 'field <name>'");
                 if (!validName(ft[1]))
-                    return failT(bl.number, "invalid field name '" + ft[1] + "'");
+                    return failT(bl, "invalid field name '" + ft[1] + "'");
                 pat.operandFields.push_back(ft[1]);
+            } else if (ft[0] == "reg") {
+                if (ft.size() != 2)
+                    return failT(bl, "expected 'reg <name>'");
+                if (!validName(ft[1]))
+                    return failT(bl, "invalid field name '" + ft[1] + "'");
+                pat.regFields.push_back(ft[1]);
             } else {
-                return failT(bl.number,
+                return failT(bl,
                              "unsupported pattern item '" + ft[0] +
-                                 "' (v1: token=, fix, field)");
+                                 "' (v2: token=, fix, field, reg)");
             }
         }
         if (!haveToken)
-            return failT(open.number, "pattern missing 'token = <name>'");
+            return failT(open, "pattern missing 'token = <name>'");
         if (pat.operandFields.empty())
-            return failT(open.number, "pattern has no operand fields");
+            return failT(open, "pattern has no operand fields");
         // Operand fields must be distinct (document order = operand list).
         {
             std::set<std::string> seen;
             for (const auto& f : pat.operandFields)
                 if (!seen.insert(f).second)
-                    return failT(open.number,
+                    return failT(open,
                                  "duplicate operand field '" + f + "'");
         }
         return Result<InsnPattern>::success(std::move(pat));
+    }
+
+    // -----------------------------------------------------------------
+    // Macro constants: 'define <NAME> = <constexpr>' / '@define <NAME> = ...'
+    // -----------------------------------------------------------------
+    // nameIndex is the toks index of NAME ('define' -> 1, '@define' -> 1
+    // too; '=' is expected at nameIndex+1). Single-pass: only macros
+    // defined EARLIER in the file are visible.
+
+    Result<void> parseMacroDef(const Line& ln,
+                               const std::vector<std::string>& toks,
+                               size_t nameIndex, SleighSpec& spec) {
+        if (nameIndex + 2 > toks.size() || toks[nameIndex + 1] != "=") {
+            return Result<void>::failure(
+                errAtLine(ln, "expected 'define " +
+                                  (nameIndex < toks.size() ? toks[nameIndex]
+                                                           : std::string("?")) +
+                                  " = <constexpr>'"));
+        }
+        const std::string& name = toks[nameIndex];
+        if (!validName(name) || isDefineKeyword(name)) {
+            return Result<void>::failure(
+                errAtLine(ln, "invalid macro name '" + name + "'"));
+        }
+        // Reconstruct the expression text: splitTokens does not split
+        // parens/operators, so re-joining with spaces is lossless for
+        // MacroParser (which scans chars itself).
+        std::string exprText;
+        for (size_t k = nameIndex + 2; k < toks.size(); ++k) {
+            if (!exprText.empty()) exprText += ' ';
+            exprText += toks[k];
+        }
+        if (exprText.empty()) {
+            return Result<void>::failure(
+                errAtLine(ln, "macro '" + name + "' needs a value"));
+        }
+        MacroParser mp(exprText, spec.macros, ln);
+        uint64_t v;
+        std::string err;
+        if (!mp.run(v, err)) return Result<void>::failure(err);
+        if (!spec.macros.emplace(name, v).second) {
+            return Result<void>::failure(
+                errAtLine(ln, "duplicate macro '" + name + "'"));
+        }
+        return Result<void>::success();
+    }
+
+    // -----------------------------------------------------------------
+    // p-code tokenizer / constructor statement parser
+    // -----------------------------------------------------------------
+
+    // Split a constructor statement into tokens; '(', ')', ',', '=', ':'
+    // are single-char tokens, whitespace separates, everything else
+    // accumulates (covers idents, numbers, '.').
+    static std::vector<std::string> tokenizePcode(const std::string& s) {
+        std::vector<std::string> out;
+        size_t i = 0;
+        while (i < s.size()) {
+            char c = s[i];
+            if (std::isspace(static_cast<unsigned char>(c))) { ++i; continue; }
+            if (c == '(' || c == ')' || c == ',' || c == '=' || c == ':') {
+                out.emplace_back(1, c);
+                ++i;
+                continue;
+            }
+            size_t j = i;
+            while (j < s.size()) {
+                char d = s[j];
+                if (std::isspace(static_cast<unsigned char>(d)) ||
+                    d == '(' || d == ')' || d == ',' || d == '=' ||
+                    d == ':')
+                    break;
+                ++j;
+            }
+            out.push_back(s.substr(i, j - i));
+            i = j;
+        }
+        return out;
+    }
+
+    // Signed integer for p-code immediates (leading '-'/'+' allowed).
+    static bool parsePcodeInt(const std::string& s, int64_t& out) {
+        if (s.empty()) return false;
+        size_t i = 0;
+        bool neg = false;
+        if (s[i] == '-' || s[i] == '+') {
+            neg = s[i] == '-';
+            ++i;
+        }
+        uint64_t v;
+        if (!parseUint(s.substr(i), v)) return false;
+        if (neg) {
+            if (v > static_cast<uint64_t>(INT64_MAX) + 1) return false;
+            out = (v == static_cast<uint64_t>(INT64_MAX) + 1)
+                      ? INT64_MIN
+                      : -static_cast<int64_t>(v);
+        } else {
+            if (v > static_cast<uint64_t>(INT64_MAX)) return false;
+            out = static_cast<int64_t>(v);
+        }
+        return true;
+    }
+
+    // Parse `NAME(arg, ...)` over toks[b..e); toks[b] must be an
+    // identifier, toks[b+1] '(', matching ')' at e-1.
+    Result<PExpr> parsePExprCall(const std::vector<std::string>& toks,
+                                 size_t b, size_t e, const Line& ln) {
+        if (e - b < 3 || !validName(toks[b]) || toks[b + 1] != "(" ||
+            toks[e - 1] != ")") {
+            return failP<PExpr>(ln, "expected OP(arg, ...) expression");
+        }
+        // Split inner tokens on top-level commas.
+        std::vector<std::vector<std::string>> argToks;
+        std::vector<std::string> cur;
+        int depth = 0;
+        for (size_t k = b + 2; k + 1 < e; ++k) {
+            const std::string& t = toks[k];
+            if (t == "(") ++depth;
+            if (t == ")") --depth;
+            if (t == "," && depth == 0) {
+                argToks.push_back(std::move(cur));
+                cur.clear();
+                continue;
+            }
+            cur.push_back(t);
+        }
+        argToks.push_back(std::move(cur));
+        PExpr ex;
+        ex.opName = toks[b];
+        ex.op = pOpFromName(ex.opName);
+        ex.args.reserve(argToks.size());
+        for (const auto& at : argToks) {
+            auto a = parsePArgRange(at, ln);
+            if (!a.ok) return Result<PExpr>::failure(a.error);
+            ex.args.push_back(std::move(a.value));
+        }
+        return Result<PExpr>::success(std::move(ex));
+    }
+
+    Result<PArg> parsePArgRange(const std::vector<std::string>& toks,
+                                const Line& ln) {
+        if (toks.empty())
+            return failP<PArg>(ln, "empty operand in constructor");
+        if (toks.size() == 1) {
+            int64_t iv;
+            if (parsePcodeInt(toks[0], iv)) {
+                PArg a;
+                a.kind = PArg::Kind::Imm;
+                a.imm = iv;
+                return Result<PArg>::success(std::move(a));
+            }
+            if (validName(toks[0])) {
+                PArg a;
+                a.kind = PArg::Kind::Bad;
+                a.name = toks[0];
+                return Result<PArg>::success(std::move(a));
+            }
+            return failP<PArg>(ln, "bad operand '" + toks[0] + "'");
+        }
+        auto r = parsePExprCall(toks, 0, toks.size(), ln);
+        if (!r.ok) return Result<PArg>::failure(r.error);
+        PArg a;
+        a.kind = PArg::Kind::Expr;
+        a.expr = std::make_shared<const PExpr>(std::move(r.value));
+        return Result<PArg>::success(std::move(a));
+    }
+
+    // atom-or-call -> PExpr. Single atom becomes Copy(atom).
+    Result<PExpr> parsePExprRange(const std::vector<std::string>& toks,
+                                  const Line& ln) {
+        if (toks.empty())
+            return failP<PExpr>(ln, "empty expression in constructor");
+        if (toks.size() == 1 || toks[1] != "(") {
+            auto a = parsePArgRange(toks, ln);
+            if (!a.ok) return Result<PExpr>::failure(a.error);
+            PExpr ex;
+            ex.op = POp::Copy;
+            ex.opName = "COPY";
+            ex.args.push_back(std::move(a.value));
+            return Result<PExpr>::success(std::move(ex));
+        }
+        return parsePExprCall(toks, 0, toks.size(), ln);
+    }
+
+    static PExpr atomExpr(PArg a) {
+        PExpr ex;
+        ex.op = POp::Copy;
+        ex.opName = "COPY";
+        ex.args.push_back(std::move(a));
+        return ex;
+    }
+
+    // Parse one constructor statement (already ';'-split and trimmed).
+    Result<PStmt> parsePStmt(const std::string& text, const Line& ln) {
+        auto toks = tokenizePcode(text);
+        if (toks.empty())
+            return failP<PStmt>(ln, "empty statement in constructor");
+        PStmt st;
+        st.line = ln.number;
+        st.file = ln.file;
+
+        if (toks[0] == "local") {
+            // local <name> : <size> [= <init>]
+            if (toks.size() < 4 || toks[2] != ":")
+                return failP<PStmt>(ln, "expected 'local <name> : <nbytes> "
+                                  "[= <expr>]' in constructor");
+            if (!validName(toks[1]))
+                return failP<PStmt>(ln, "invalid local name '" + toks[1] + "'");
+            // size tokens: between ':' and optional '='
+            size_t eq = toks.size();
+            for (size_t k = 3; k < toks.size(); ++k)
+                if (toks[k] == "=") { eq = k; break; }
+            std::string sizeText;
+            for (size_t k = 3; k < eq; ++k) {
+                if (!sizeText.empty()) sizeText += ' ';
+                sizeText += toks[k];
+            }
+            if (sizeText.empty())
+                return failP<PStmt>(ln, "local '" + toks[1] + "' needs a size");
+            MacroParser mp(sizeText, *macros_, ln);
+            uint64_t sz;
+            std::string err;
+            if (!mp.run(sz, err)) return Result<PStmt>::failure(err);
+            if (sz == 0 || sz > 16)
+                return failP<PStmt>(ln, "local '" + toks[1] +
+                                   "' size must be 1..16 bytes");
+            st.kind = PStmtKind::LocalDecl;
+            st.dstName = toks[1];
+            st.localSize = static_cast<uint32_t>(sz);
+            if (eq < toks.size()) {
+                // init expression after '='
+                std::vector<std::string> rest(toks.begin() + eq + 1,
+                                              toks.end());
+                auto init = parsePExprRange(rest, ln);
+                if (!init.ok)
+                    return Result<PStmt>::failure(init.error);
+                st.expr = std::move(init.value);
+            }
+            // No init: st.expr stays default (opName empty = no init).
+            return Result<PStmt>::success(std::move(st));
+        }
+
+        if (toks.size() >= 2 && toks[1] == "=") {
+            // <var> = <expr>
+            if (!validName(toks[0]))
+                return failP<PStmt>(ln, "invalid assignment target '" + toks[0] +
+                                   "'");
+            if (toks.size() < 3)
+                return failP<PStmt>(ln, "assignment needs a right-hand side");
+            std::vector<std::string> rhs(toks.begin() + 2, toks.end());
+            auto ex = parsePExprRange(rhs, ln);
+            if (!ex.ok) return Result<PStmt>::failure(ex.error);
+            st.kind = PStmtKind::Assign;
+            st.dstName = toks[0];
+            st.expr = std::move(ex.value);
+            return Result<PStmt>::success(std::move(st));
+        }
+
+        if (validName(toks[0]) && toks.size() >= 2 && toks[1] == "(") {
+            // OP(arg, ...) statement form.
+            // Find matching ')' — must be the last token.
+            if (toks.back() != ")")
+                return failP<PStmt>(ln, "constructor call missing ')'");
+            auto ex = parsePExprCall(toks, 0, toks.size(), ln);
+            if (!ex.ok) return Result<PStmt>::failure(ex.error);
+            const std::string& op = ex.value.opName;
+            std::string upper = op;
+            for (auto& ch : upper)
+                ch = static_cast<char>(std::toupper(
+                    static_cast<unsigned char>(ch)));
+            if (upper == "STORE") {
+                if (ex.value.args.size() != 2)
+                    return failP<PStmt>(ln, "STORE needs (addr, value)");
+                st.kind = PStmtKind::Store;
+                st.expr = atomExpr(ex.value.args[0]);
+                st.storeVal = ex.value.args[1];
+                return Result<PStmt>::success(std::move(st));
+            }
+            if (upper == "BRANCH") {
+                if (ex.value.args.size() != 1)
+                    return failP<PStmt>(ln, "BRANCH needs one target");
+                st.kind = PStmtKind::Branch;
+                st.expr = atomExpr(ex.value.args[0]);
+                return Result<PStmt>::success(std::move(st));
+            }
+            if (upper == "CALL" || upper == "CALLIND") {
+                if (ex.value.args.empty())
+                    return failP<PStmt>(ln, upper + " needs a target");
+                st.kind = PStmtKind::Call;
+                st.expr = atomExpr(ex.value.args[0]);
+                st.callArgs.assign(ex.value.args.begin() + 1,
+                                   ex.value.args.end());
+                return Result<PStmt>::success(std::move(st));
+            }
+            if (upper == "RETURN") {
+                if (ex.value.args.size() != 1)
+                    return failP<PStmt>(ln, "RETURN needs one value");
+                st.kind = PStmtKind::Return;
+                st.expr = atomExpr(ex.value.args[0]);
+                return Result<PStmt>::success(std::move(st));
+            }
+            // Value-producing op: OP(dst, args...).
+            if (ex.value.args.empty())
+                return failP<PStmt>(ln, upper + " needs a destination");
+            if (ex.value.args[0].kind != PArg::Kind::Bad)
+                return failP<PStmt>(ln, upper +
+                                   " destination must be a variable name");
+            st.kind = PStmtKind::Assign;
+            st.dstName = ex.value.args[0].name;
+            ex.value.args.erase(ex.value.args.begin());
+            st.expr = std::move(ex.value);
+            return Result<PStmt>::success(std::move(st));
+        }
+
+        return failP<PStmt>(ln, "unsupported constructor statement '" + text +
+                           "' (forms: local x : n [= e]; x = e; "
+                           "OP(d, a...); STORE(a, v); BRANCH(t); "
+                           "CALL(t[, a...]); RETURN(v))");
+    }
+
+    // -----------------------------------------------------------------
+    // define constructor <name> { ... }
+    // -----------------------------------------------------------------
+
+    Result<ConstructorDef> parseConstructor(size_t i) {
+        const Line& open = lines_[i];
+        auto toks = splitTokens(open.text);
+        if (toks.size() < 4)
+            return failC(open, "constructor needs a name and '{'");
+        std::string name = toks[2];
+        if (!validName(name))
+            return failC(open, "invalid constructor name '" + name + "'");
+        bool braceOnLine = false;
+        for (const auto& t : toks)
+            if (t == "{") braceOnLine = true;
+        if (!braceOnLine)
+            return failC(open, "constructor block missing '{'");
+
+        std::vector<Line> body;
+        std::string rest;
+        bool seenBrace = false;
+        bool closedInline = false;
+        for (size_t k = 3; k < toks.size(); ++k) {
+            if (toks[k] == "{") { seenBrace = true; continue; }
+            if (!seenBrace) continue;
+            if (toks[k] == "}") { closedInline = true; break; }
+            if (!rest.empty()) rest += ' ';
+            rest += toks[k];
+        }
+        if (!rest.empty())
+            body.push_back({open.number, rest, open.file});
+        if (!closedInline) {
+            std::string msg;
+            if (!collectBody(i, open, body, msg))
+                return Result<ConstructorDef>::failure(msg);
+        } else {
+            next_ = i + 1;
+        }
+
+        ConstructorDef ctor;
+        ctor.name = name;
+        ctor.line = open.number;
+        ctor.file = open.file;
+
+        for (const Line& bl : body) {
+            // ';'-separated statements; a missing ';' at end-of-line is OK.
+            size_t pos = 0;
+            const std::string& txt = bl.text;
+            while (pos <= txt.size()) {
+                size_t semi = txt.find(';', pos);
+                std::string seg = txt.substr(
+                    pos, semi == std::string::npos ? std::string::npos
+                                                 : semi - pos);
+                // Trim.
+                size_t b = seg.find_first_not_of(" \t");
+                if (b != std::string::npos) {
+                    size_t e = seg.find_last_not_of(" \t");
+                    seg = seg.substr(b, e - b + 1);
+                    if (!seg.empty()) {
+                        auto st = parsePStmt(seg, bl);
+                        if (!st.ok)
+                            return Result<ConstructorDef>::failure(st.error);
+                        ctor.stmts.push_back(std::move(st.value));
+                    }
+                }
+                if (semi == std::string::npos) break;
+                pos = semi + 1;
+            }
+        }
+        // Vars are NOT built here: finalizeConstructor merges operand
+        // vars (from the bound pattern), 'local' decls (from LocalDecl
+        // stmts, in declaration order), and implicit temps (first-use
+        // order during resolution).
+        return Result<ConstructorDef>::success(std::move(ctor));
+    }
+
+    // Merge operand vars + declared vars, resolve all identifiers.
+    // Called once per constructor after the whole spec is parsed.
+    //
+    // Var table order (documented): operand vars (pattern field order),
+    // 'local' decls (statement order), implicit temps (first-use order
+    // while resolving assignment targets). Identifier resolution order:
+    // ctor vars -> macro constants -> other constructors (UserOp) ->
+    // line-numbered error.
+    Result<void> finalizeConstructor(SleighSpec& spec,
+                                     ConstructorDef& ctor) {
+        const InsnPattern* pat = spec.patternByName(ctor.name);
+        if (!pat) {
+            return Result<void>::failure(errAtLoc(
+                ctor.file, ctor.line,
+                "constructor '" + ctor.name +
+                    "' has no pattern with the same name"));
+        }
+        ctor.pattern = pat;
+        const TokenDef* tok = spec.tokenByName(pat->tokenName);
+        const uint32_t addrBytes = spec.addrBits / 8;
+
+        std::unordered_map<std::string, int32_t> varIndex;
+        ctor.vars.clear();
+        auto addVar = [&](PCtorVar v) -> Result<void> {
+            if (ctor.vars.size() >= 500) {
+                return Result<void>::failure(errAtLoc(
+                    ctor.file, ctor.line,
+                    "constructor '" + ctor.name +
+                        "' has too many variables (>500)"));
+            }
+            varIndex.emplace(v.name,
+                             static_cast<int32_t>(ctor.vars.size()));
+            ctor.vars.push_back(std::move(v));
+            return Result<void>::success();
+        };
+
+        // 1. Operand vars (pattern field order).
+        for (size_t k = 0; k < pat->operandFields.size(); ++k) {
+            const std::string& fname = pat->operandFields[k];
+            PCtorVar v;
+            v.name = fname;
+            v.operandIndex = static_cast<int32_t>(k);
+            v.fieldName = fname;
+            bool isReg = std::find(pat->regFields.begin(),
+                                   pat->regFields.end(),
+                                   fname) != pat->regFields.end();
+            if (isReg) {
+                v.kind = PVarKind::OperandReg;
+                v.sizeBytes = addrBytes;
+            } else {
+                v.kind = PVarKind::OperandImm;
+                v.sizeBytes = addrBytes;
+                if (tok) {
+                    if (const FieldDef* f = tok->field(fname)) {
+                        uint64_t bytes = (f->width + 7) / 8;
+                        v.sizeBytes = static_cast<uint32_t>(std::max<
+                            uint64_t>(1, std::min<uint64_t>(8, bytes)));
+                    }
+                }
+            }
+            auto r = addVar(std::move(v));
+            if (!r.ok) return r;
+        }
+
+        // 2. 'local' decls, in statement order. Duplicate names against
+        //    operands or other locals are errors.
+        for (const auto& st : ctor.stmts) {
+            if (st.kind != PStmtKind::LocalDecl) continue;
+            if (varIndex.count(st.dstName)) {
+                Line at{st.line, "", st.file};
+                return Result<void>::failure(errAtLine(
+                    at, "duplicate variable '" + st.dstName +
+                            "' in constructor '" + ctor.name + "'"));
+            }
+            PCtorVar v;
+            v.name = st.dstName;
+            v.kind = PVarKind::Local;
+            v.sizeBytes = st.localSize ? st.localSize : addrBytes;
+            auto r = addVar(std::move(v));
+            if (!r.ok) return r;
+        }
+
+        // 3. Resolve statements in order. Assignment targets matching no
+        //    existing var become implicit temps (first-use order).
+        std::unordered_set<std::string> ctorNames;
+        for (const auto& c : spec.constructors) ctorNames.insert(c.name);
+
+        auto resolveName = [&](const std::string& name, const Line& at,
+                               PArg& out) -> Result<void> {
+            auto vit = varIndex.find(name);
+            if (vit != varIndex.end()) {
+                out.kind = PArg::Kind::Var;
+                out.var = vit->second;
+                out.name.clear();
+                return Result<void>::success();
+            }
+            auto mit = macros_->find(name);
+            if (mit != macros_->end()) {
+                out.kind = PArg::Kind::Imm;
+                out.imm = static_cast<int64_t>(mit->second);
+                out.name.clear();
+                return Result<void>::success();
+            }
+            if (ctorNames.count(name)) {
+                out.kind = PArg::Kind::UserOp;
+                out.name = name;
+                return Result<void>::success();
+            }
+            return Result<void>::failure(errAtLine(
+                at, "unresolved identifier '" + name +
+                        "' in constructor '" + ctor.name + "'"));
+        };
+
+        std::function<Result<void>(PExpr&, const Line&)> resolveExpr =
+            [&](PExpr& ex, const Line& at) -> Result<void> {
+            for (auto& a : ex.args) {
+                if (a.kind == PArg::Kind::Bad) {
+                    auto r = resolveName(a.name, at, a);
+                    if (!r.ok) return r;
+                } else if (a.kind == PArg::Kind::Expr && a.expr) {
+                    // Nested exprs are shared_ptr<const>: resolve a copy
+                    // and re-seat the pointer.
+                    PExpr copy = *a.expr;
+                    auto r = resolveExpr(copy, at);
+                    if (!r.ok) return r;
+                    a.expr = std::make_shared<const PExpr>(std::move(copy));
+                }
+            }
+            return Result<void>::success();
+        };
+
+        auto resolveArg = [&](PArg& a, const Line& at) -> Result<void> {
+            if (a.kind == PArg::Kind::Bad) return resolveName(a.name, at, a);
+            if (a.kind == PArg::Kind::Expr && a.expr) {
+                PExpr copy = *a.expr;
+                auto r = resolveExpr(copy, at);
+                if (!r.ok) return r;
+                a.expr = std::make_shared<const PExpr>(std::move(copy));
+            }
+            return Result<void>::success();
+        };
+
+        auto resolveDst = [&](const std::string& name, const Line& at,
+                              int32_t& out) -> Result<void> {
+            auto vit = varIndex.find(name);
+            if (vit != varIndex.end()) {
+                out = vit->second;
+                return Result<void>::success();
+            }
+            // Implicit temp, addrBits-sized.
+            if (ctor.vars.size() >= 500) {
+                return Result<void>::failure(errAtLoc(
+                    at.file, at.number,
+                    "constructor '" + ctor.name +
+                        "' has too many variables (>500)"));
+            }
+            PCtorVar v;
+            v.name = name;
+            v.kind = PVarKind::Temp;
+            v.sizeBytes = addrBytes;
+            out = static_cast<int32_t>(ctor.vars.size());
+            varIndex.emplace(name, out);
+            ctor.vars.push_back(std::move(v));
+            return Result<void>::success();
+        };
+
+        for (auto& st : ctor.stmts) {
+            Line at{st.line, "", st.file};
+            if (st.kind == PStmtKind::Assign ||
+                st.kind == PStmtKind::LocalDecl) {
+                auto r = resolveDst(st.dstName, at, st.dst);
+                if (!r.ok) return r;
+            }
+            // A default-constructed PExpr (no init on LocalDecl) has
+            // empty opName AND no args — skip resolution for it.
+            if (!st.expr.opName.empty() || !st.expr.args.empty()) {
+                auto r = resolveExpr(st.expr, at);
+                if (!r.ok) return r;
+            }
+            if (st.kind == PStmtKind::Store) {
+                auto r = resolveArg(st.storeVal, at);
+                if (!r.ok) return r;
+            }
+            for (auto& ca : st.callArgs) {
+                auto r = resolveArg(ca, at);
+                if (!r.ok) return r;
+            }
+        }
+        return Result<void>::success();
     }
 };
 
@@ -564,6 +1644,13 @@ const TokenDef* SleighSpec::tokenByName(std::string_view name) const {
 const InsnPattern* SleighSpec::patternByName(std::string_view name) const {
     for (const auto& p : patterns)
         if (p.name == name) return &p;
+    return nullptr;
+}
+
+const ConstructorDef* SleighSpec::constructorByName(
+    std::string_view name) const {
+    for (const auto& c : constructors)
+        if (c.name == name) return &c;
     return nullptr;
 }
 
@@ -636,9 +1723,53 @@ ArchInfo SleighSpec::archInfo() const {
     return a;
 }
 
-Result<SleighSpec> parseSleighSpec(std::string_view text) {
-    Parser p(lexLines(text));
+Result<SleighSpec> parseSleighSpecWithDir(std::string_view text,
+                                          const std::string& includeDir) {
+    IncludeLoader loader;
+    std::vector<Line> lines;
+    std::string err;
+    // Root lines carry no file label -> diagnostics stay "line N: ...".
+    if (!loader.load(text, includeDir, "", 0, lines, err))
+        return Result<SleighSpec>::failure(err);
+    Parser p(std::move(lines));
     return p.run();
+}
+
+Result<SleighSpec> parseSleighSpecFile(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        return Result<SleighSpec>::failure(
+            "cannot open spec file '" + path + "'");
+    }
+    std::streamoff sz = f.tellg();
+    if (sz < 0) {
+        return Result<SleighSpec>::failure(
+            "cannot size spec file '" + path + "'");
+    }
+    std::string content(static_cast<size_t>(sz), '\0');
+    f.seekg(0);
+    f.read(content.data(), sz);
+    if (!f) {
+        return Result<SleighSpec>::failure(
+            "failed reading spec file '" + path + "'");
+    }
+    fs::path p(path);
+    std::string dir = p.parent_path().generic_string();
+    if (dir.empty()) dir = ".";  // spec file in CWD: includes resolve here
+    // Root lines are labelled with the file path for diagnostics.
+    IncludeLoader loader;
+    std::vector<Line> lines;
+    std::string err;
+    if (!loader.load(content, dir, path, 0, lines, err))
+        return Result<SleighSpec>::failure(err);
+    Parser parser(std::move(lines));
+    return parser.run();
+}
+
+Result<SleighSpec> parseSleighSpec(std::string_view text) {
+    // No base directory: any '.include' directive fails with a clear
+    // diagnostic inside IncludeLoader.
+    return parseSleighSpecWithDir(text, "");
 }
 
 }  // namespace dc::sleigh
