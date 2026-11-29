@@ -378,7 +378,9 @@ void testInlineDataRejected() {
     CHECK(elf.has_value());
     if (!elf) return;
     const auto syms = dc::discoverFunctions(*elf).value;
-    expectSymbols(syms, {{0x1000, 0x30}, {0x1030, 0x18}, {0x1048, 8}});
+    // Extents end at each function's last instruction: the nop run at
+    // 0x1038 is inter-function padding, excluded like ELF st_size does.
+    expectSymbols(syms, {{0x1000, 0x30}, {0x1030, 8}, {0x1048, 8}});
 }
 
 // A decodable data run that ends in something ret-like must still be

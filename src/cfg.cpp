@@ -516,6 +516,14 @@ public:
             if (it != claimed_.end() && it->second.owner == s) valid.push_back(s);
         }
         std::sort(valid.begin(), valid.end());
+        // Last claimed-instruction end per owner: the code frontier used
+        // to tell inter-function padding (trim) from inline data (keep).
+        std::unordered_map<Addr, Addr> lastClaimEnd;
+        for (const auto& [pc, c] : claimed_) {
+            const Addr e = maskAddr(pc + c.length, addrBits_);
+            auto& cur = lastClaimEnd[c.owner];
+            if (cur == 0 || e > cur) cur = e;
+        }
         std::vector<ElfSymbol> syms;
         syms.reserve(valid.size());
         for (size_t i = 0; i < valid.size(); ++i) {
@@ -527,17 +535,30 @@ public:
             if (i + 1 < valid.size() && elf_.sectionEnd(valid[i + 1]) == end) end = valid[i + 1];
             // Trim trailing inter-function padding: the sweep skips
             // nop-equivalent and undecodable bytes between functions, but
-            // the extent still runs to the next start. Pull `end` back
-            // over trailing bytes no claim covers that decode as padding
-            // or not at all; bytes decoding as real instructions (dead
-            // code, inline data) keep the extent — same conservatism as
-            // the sweep's candidate validation.
-            while (end >= addr + 2) {
-                const Addr cand = maskAddr(end - 2, addrBits_);
-                if (claimedContains(cand)) break;
-                Insn insn;
-                if (decodeAt(cand, insn) && !isNopEquivalent(insn)) break;
-                end = cand;
+            // the extent still runs to the next start. Scan the gap after
+            // this function's last claimed insn forward — only when EVERY
+            // byte decodes as padding (undecodable halfword or
+            // nop-equivalent insn) does the extent end at that frontier.
+            // Any real instruction in the gap is inline data or dead code
+            // belonging to the extent (st_size semantics) and is kept.
+            const auto lc = lastClaimEnd.find(addr);
+            if (lc != lastClaimEnd.end() && lc->second < end) {
+                Addr probe = lc->second;
+                bool allPad = true;
+                while (probe + 2 <= end) {
+                    Insn insn;
+                    if (!decodeAt(probe, insn)) {
+                        probe = maskAddr(probe + 2, addrBits_);
+                        continue;
+                    }
+                    if (maskAddr(probe + insn.length, addrBits_) > end ||
+                        !isNopEquivalent(insn)) {
+                        allPad = false;
+                        break;
+                    }
+                    probe = maskAddr(probe + insn.length, addrBits_);
+                }
+                if (allPad) end = lc->second;
             }
             ElfSymbol sym;
             std::ostringstream name;
