@@ -246,8 +246,13 @@ struct IncludeLoader {
         }
         std::vector<Line> lines = lexLines(text);
         for (const Line& ln : lines) {
-            if (ln.text == ".include" ||
-                (ln.text.size() > 8 && ln.text.compare(0, 8, ".include") == 0 &&
+            // '.include "f"' and '@include "f"' are equivalent (real
+            // specs use both spellings). Both keywords are 8 chars, so
+            // substr(8) works for either.
+            if (ln.text == ".include" || ln.text == "@include" ||
+                ((ln.text.size() > 8) &&
+                 (ln.text.compare(0, 8, ".include") == 0 ||
+                  ln.text.compare(0, 8, "@include") == 0) &&
                  std::isspace(static_cast<unsigned char>(ln.text[8])))) {
                 std::string name = ln.text.substr(8);
                 // Trim + strip surrounding quotes.
@@ -641,6 +646,13 @@ public:
         SleighSpec spec;
         spec_ = &spec;  // register/space/context parsers mutate directly
         macros_ = &spec.macros;  // single-pass: macros usable after define
+        // v5: Makefile-style preprocessing (@define/@ifdef family/
+        // $(...) expansion) runs over the flattened post-include line
+        // stream before any construct is parsed.
+        {
+            auto pr = preprocess();
+            if (!pr.ok) return Result<SleighSpec>::failure(pr.error);
+        }
         std::set<std::string> tokenNames;
         std::set<std::string> patternNames;
         std::set<std::string> ctorNames;
@@ -752,6 +764,20 @@ public:
                         return Result<SleighSpec>::failure(r.error);
                     i = next_;
                     continue;
+                } else if (key == "bitrange") {
+                    // define bitrange name=reg[lo,size] ... ;
+                    auto r = parseBitrangeDef(i);
+                    if (!r.ok)
+                        return Result<SleighSpec>::failure(r.error);
+                    i = next_;
+                    continue;
+                } else if (key == "pcodeop") {
+                    // define pcodeop name [name ...] ;
+                    auto r = parsePcodeopDef(i);
+                    if (!r.ok)
+                        return Result<SleighSpec>::failure(r.error);
+                    i = next_;
+                    continue;
                 } else if (toks.size() >= 4 && toks[2] == "offset" &&
                            toks[3] == "=") {
                     // define <spaceName> offset=<n> size=<n> <names> ;
@@ -779,9 +805,9 @@ public:
                                     "constructor, <NAME> = <constexpr>)");
                 }
             } else if (kw == "attach") {
-                // attach variables <fieldlist> <registerlist> ;
+                // attach variables|names|values <lists> ;
                 // (';' required; may span lines)
-                auto r = parseAttachVars(i);
+                auto r = parseAttach(i);
                 if (!r.ok)
                     return Result<SleighSpec>::failure(r.error);
                 i = next_;
@@ -853,6 +879,32 @@ public:
         for (const auto& c : spec.contexts) {
             for (auto& r : spec.registers)
                 if (r.name == c.registerName) r.isContext = true;
+        }
+
+        // v5: byte-aligned 'define bitrange' entries ARE normal
+        // overlapping varnodes (Ghidra doc 4.5) — synthesize
+        // SleighRegister entries so they resolve everywhere a register
+        // does (ctor identifiers, 'attach variables', archInfo).
+        // Non-aligned entries stay recorded-only (PVarKind::BitRange).
+        for (const auto& br : spec.bitranges) {
+            if (br.sizeBits == 0 || br.loBit % 8 != 0 ||
+                br.sizeBits % 8 != 0)
+                continue;
+            if (spec.registerIndexByName(br.name) >= 0)
+                continue;  // an explicitly defined register wins
+            const SleighRegister* base =
+                spec.registerByName(br.registerName);
+            if (!base) continue;  // parseBitrangeDef enforced this
+            SleighRegister r;
+            r.name = br.name;
+            r.space = base->space;
+            r.offset = base->offset + br.loBit / 8;
+            r.sizeBytes = br.sizeBits / 8;
+            r.irId = kSleighRegIdBase +
+                     static_cast<uint32_t>(spec.registers.size());
+            r.line = br.line;
+            r.file = br.file;
+            spec.registers.push_back(std::move(r));
         }
 
         // Constructor finalization: bind each constructor to the pattern
@@ -1395,6 +1447,24 @@ private:
             return Result<PStmt>::success(std::move(st));
         }
 
+        if (toks[0] == "with") {
+            // with <var> <expr>  — p-code value-propagation hint.
+            // Parsed + resolved like an assignment but the lifter
+            // emits no IR for it (see PStmtKind::With doc).
+            if (toks.size() < 3)
+                return failP<PStmt>(ln, "expected 'with <var> <expr>'");
+            if (!validName(toks[1]))
+                return failP<PStmt>(ln, "invalid 'with' varnode '" +
+                                   toks[1] + "'");
+            std::vector<std::string> rhs(toks.begin() + 2, toks.end());
+            auto ex = parsePExprRange(rhs, ln);
+            if (!ex.ok) return Result<PStmt>::failure(ex.error);
+            st.kind = PStmtKind::With;
+            st.dstName = toks[1];
+            st.expr = std::move(ex.value);
+            return Result<PStmt>::success(std::move(st));
+        }
+
         if (toks.size() >= 2 && toks[1] == "=") {
             // <var> = <expr>
             if (!validName(toks[0]))
@@ -1617,6 +1687,350 @@ private:
         return false;
     }
 
+    // -----------------------------------------------------------------
+    // v5 preprocessor: @define/@undef/@ifdef/@ifndef/@if/@elif/@else/
+    // @endif + $(NAME) expansion (see header doc for the exact subset).
+    // Runs once over lines_ before parsing; replaces lines_ with the
+    // filtered, expanded stream (original line numbers preserved).
+    // -----------------------------------------------------------------
+
+    // Expand every $(NAME) in `text` using `defs`. Values are inserted
+    // with one layer of surrounding double quotes stripped; inserted
+    // text is rescanned so nested $(...) works (bounded iterations).
+    bool expandText(std::string& text, const std::unordered_map<
+                                          std::string, std::string>& defs,
+                    const Line& ln, std::string& err) {
+        for (int iter = 0; iter < 64; ++iter) {
+            size_t p = text.find("$(");
+            if (p == std::string::npos) return true;
+            size_t q = text.find(')', p + 2);
+            if (q == std::string::npos) {
+                err = errAtLine(ln, "unterminated '$(...)' macro "
+                                     "reference");
+                return false;
+            }
+            std::string name = text.substr(p + 2, q - p - 2);
+            size_t b = name.find_first_not_of(" \t");
+            size_t e = name.find_last_not_of(" \t");
+            name = (b == std::string::npos)
+                       ? std::string()
+                       : name.substr(b, e - b + 1);
+            if (!validName(name)) {
+                err = errAtLine(ln, "bad macro name in '$(" + name + ")'");
+                return false;
+            }
+            auto it = defs.find(name);
+            if (it == defs.end()) {
+                err = errAtLine(ln, "undefined preprocessor macro '$(" +
+                                         name + ")'");
+                return false;
+            }
+            std::string val = it->second;
+            if (val.size() >= 2 && val.front() == '"' && val.back() == '"')
+                val = val.substr(1, val.size() - 2);
+            text.replace(p, q - p + 1, val);
+        }
+        err = errAtLine(ln, "macro expansion too deep (possible cycle)");
+        return false;
+    }
+
+    // Value lookup for @if comparisons: raw stored text with one layer
+    // of surrounding quotes stripped ("" when undefined).
+    static std::string ppValue(
+        const std::unordered_map<std::string, std::string>& defs,
+        const std::string& name) {
+        auto it = defs.find(name);
+        if (it == defs.end()) return std::string();
+        std::string v = it->second;
+        if (v.size() >= 2 && v.front() == '"' && v.back() == '"')
+            v = v.substr(1, v.size() - 2);
+        return v;
+    }
+
+    // Evaluate an @if/@elif expression. Supported forms (documented):
+    //   NAME == VALUE | NAME != VALUE | NAME | !NAME
+    // VALUE may be quoted; comparison is quote-insensitive.
+    bool evalIfExpr(const std::string& rest,
+                    const std::unordered_map<std::string, std::string>&
+                        defs,
+                    const Line& ln, bool& out, std::string& err) {
+        std::string r = rest;
+        size_t b = r.find_first_not_of(" \t");
+        if (b == std::string::npos) {
+            err = errAtLine(ln, "'@if' needs an expression");
+            return false;
+        }
+        r = r.substr(b);
+        // Find '==' or '!=' (not inside quotes — values here are simple).
+        size_t eq = r.find("==");
+        size_t ne = r.find("!=");
+        enum class Op { Bare, Not, Eq, Ne } op = Op::Bare;
+        size_t opPos = std::string::npos;
+        size_t opLen = 0;
+        if (eq != std::string::npos &&
+            (ne == std::string::npos || eq < ne)) {
+            op = Op::Eq; opPos = eq; opLen = 2;
+        } else if (ne != std::string::npos) {
+            op = Op::Ne; opPos = ne; opLen = 2;
+        } else if (!r.empty() && r[0] == '!') {
+            op = Op::Not; opPos = 0; opLen = 1;
+        }
+        std::string lhs = r.substr(0, opPos);
+        size_t lb = lhs.find_first_not_of(" \t");
+        size_t le = lhs.find_last_not_of(" \t");
+        lhs = (lb == std::string::npos) ? std::string()
+                                      : lhs.substr(lb, le - lb + 1);
+        if (!validName(lhs)) {
+            err = errAtLine(ln, "bad '@if' operand '" + lhs + "'");
+            return false;
+        }
+        std::string lhsVal = ppValue(defs, lhs);
+        bool defined = defs.count(lhs) != 0;
+        switch (op) {
+            case Op::Bare:
+                // Bare name: true iff defined to a non-empty, non-"0"
+                // value.
+                out = defined && !lhsVal.empty() && lhsVal != "0";
+                return true;
+            case Op::Not:
+                out = !(defined && !lhsVal.empty() && lhsVal != "0");
+                return true;
+            case Op::Eq:
+            case Op::Ne: {
+                std::string rhs = r.substr(opPos + opLen);
+                size_t rb = rhs.find_first_not_of(" \t");
+                size_t re = rhs.find_last_not_of(" \t");
+                rhs = (rb == std::string::npos)
+                          ? std::string()
+                          : rhs.substr(rb, re - rb + 1);
+                // Strip one trailing ';' if the directive carried one.
+                if (!rhs.empty() && rhs.back() == ';')
+                    rhs.pop_back();
+                std::string rhsVal = ppValue(defs, rhs);  // rhs may be
+                // a $(...) — expand it first if present.
+                if (rhs.find("$(") != std::string::npos) {
+                    std::string tmp = rhs;
+                    if (!expandText(tmp, defs, ln, err)) return false;
+                    rhs = tmp;
+                    rhsVal = ppValue(defs, rhs);
+                }
+                // A quoted rhs compares literally (quotes already
+                // stripped by ppValue only for DEFINED names; strip
+                // quotes from a literal rhs too).
+                if (rhsVal.empty() && rhs.size() >= 2 && rhs.front() == '"' &&
+                    rhs.back() == '"')
+                    rhsVal = rhs.substr(1, rhs.size() - 2);
+                else if (rhsVal.empty())
+                    rhsVal = rhs;
+                bool eqv = (lhsVal == rhsVal);
+                out = (op == Op::Eq) ? eqv : !eqv;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    Result<void> preprocess() {
+        std::unordered_map<std::string, std::string> defs;
+        struct Cond { bool active; bool taken; };
+        std::vector<Cond> conds;
+        auto activeNow = [&]() {
+            return conds.empty() || conds.back().active;
+        };
+        auto parentActive = [&]() {
+            return conds.size() < 2 || conds[conds.size() - 2].active;
+        };
+        std::vector<Line> out;
+        out.reserve(lines_.size());
+
+        for (const Line& ln : lines_) {
+            const std::string& t = ln.text;
+            if (!t.empty() && t[0] == '@') {
+                // Directive line: determine the directive word.
+                size_t sp = t.find_first_of(" \t");
+                std::string dir = t.substr(0, sp);
+                std::string rest = sp == std::string::npos
+                                       ? std::string()
+                                       : t.substr(sp + 1);
+                size_t rb = rest.find_first_not_of(" \t");
+                size_t re = rest.find_last_not_of(" \t");
+                rest = rb == std::string::npos
+                           ? std::string()
+                           : rest.substr(rb, re - rb + 1);
+                // Strip one trailing ';' (some specs write
+                // '@define X = 1;').
+                if (!rest.empty() && rest.back() == ';') {
+                    rest.pop_back();
+                    size_t e2 = rest.find_last_not_of(" \t");
+                    rest = e2 == std::string::npos
+                               ? std::string()
+                               : rest.substr(0, e2 + 1);
+                }
+
+                if (dir == "@define") {
+                    if (!activeNow()) continue;  // dead branch: skip
+                    // @define NAME [=] VALUE
+                    std::string name, val;
+                    size_t p = 0;
+                    while (p < rest.size() &&
+                           !std::isspace(static_cast<unsigned char>(
+                               rest[p])) &&
+                           rest[p] != '=')
+                        ++p;
+                    name = rest.substr(0, p);
+                    while (p < rest.size() &&
+                           (std::isspace(static_cast<unsigned char>(
+                                rest[p])) ||
+                            rest[p] == '='))
+                        ++p;
+                    val = rest.substr(p);
+                    size_t vb = val.find_first_not_of(" \t");
+                    size_t ve = val.find_last_not_of(" \t");
+                    val = vb == std::string::npos
+                              ? std::string()
+                              : val.substr(vb, ve - vb + 1);
+                    if (!validName(name) || isDefineKeyword(name)) {
+                        return Result<void>::failure(errAtLine(
+                            ln, "invalid @define name '" + name + "'"));
+                    }
+                    if (val.empty()) {
+                        return Result<void>::failure(errAtLine(
+                            ln, "@define '" + name + "' needs a value"));
+                    }
+                    if (val.front() == '{') {
+                        return Result<void>::failure(errAtLine(
+                            ln, "multi-line @define operand-type blocks "
+                                "are not supported"));
+                    }
+                    // Numeric constexpr values also enter spec.macros
+                    // (unquoted only; quoted values are string macros).
+                    defs[name] = val;
+                    if (val.front() != '"') {
+                        MacroParser mp(val, spec_->macros, ln);
+                        uint64_t v;
+                        std::string err;
+                        if (mp.run(v, err)) spec_->macros[name] = v;
+                    }
+                    continue;
+                }
+                if (dir == "@undef") {
+                    if (!activeNow()) continue;
+                    std::string name = rest;
+                    size_t b = name.find_first_not_of(" \t");
+                    size_t e = name.find_last_not_of(" \t");
+                    name = b == std::string::npos
+                               ? std::string()
+                               : name.substr(b, e - b + 1);
+                    if (!validName(name)) {
+                        return Result<void>::failure(errAtLine(
+                            ln, "bad @undef name '" + name + "'"));
+                    }
+                    defs.erase(name);
+                    spec_->macros.erase(name);
+                    continue;
+                }
+                if (dir == "@ifdef" || dir == "@ifndef") {
+                    std::string name = rest;
+                    size_t b = name.find_first_not_of(" \t");
+                    size_t e = name.find_last_not_of(" \t");
+                    name = b == std::string::npos
+                               ? std::string()
+                               : name.substr(b, e - b + 1);
+                    if (name.size() >= 2 && name.front() == '"' &&
+                        name.back() == '"')
+                        name = name.substr(1, name.size() - 2);
+                    if (!validName(name)) {
+                        return Result<void>::failure(errAtLine(
+                            ln, "bad " + dir + " name '" + name + "'"));
+                    }
+                    bool c = defs.count(name) != 0;
+                    if (dir == "@ifndef") c = !c;
+                    bool parent = activeNow();
+                    conds.push_back({parent && c, c});
+                    continue;
+                }
+                if (dir == "@if" || dir == "@elif") {
+                    bool c = false;
+                    std::string err;
+                    if (!evalIfExpr(rest, defs, ln, c, err))
+                        return Result<void>::failure(err);
+                    bool parent = parentActive();
+                    if (dir == "@if") {
+                        conds.push_back({parent && c, c});
+                    } else {
+                        if (conds.empty()) {
+                            return Result<void>::failure(errAtLine(
+                                ln, "'@elif' without matching '@if'"));
+                        }
+                        Cond& top = conds.back();
+                        top.active = parent && !top.taken && c;
+                        top.taken = top.taken || c;
+                    }
+                    continue;
+                }
+                if (dir == "@else") {
+                    if (conds.empty()) {
+                        return Result<void>::failure(errAtLine(
+                            ln, "'@else' without matching '@if'"));
+                    }
+                    Cond& top = conds.back();
+                    bool parent = parentActive();
+                    top.active = parent && !top.taken;
+                    top.taken = true;
+                    continue;
+                }
+                if (dir == "@endif") {
+                    if (conds.empty()) {
+                        return Result<void>::failure(errAtLine(
+                            ln, "'@endif' without matching '@if'"));
+                    }
+                    conds.pop_back();
+                    continue;
+                }
+                // @include is consumed by IncludeLoader during load;
+                // anything else starting with '@' is rejected loudly.
+                return Result<void>::failure(errAtLine(
+                    ln, "unsupported preprocessor directive '" + dir +
+                            "' (supported: @define @undef @ifdef "
+                            "@ifndef @if @elif @else @endif)"));
+            }
+
+            // Ordinary line: dropped entirely inside a dead branch.
+            if (!activeNow()) continue;
+
+            // $(NAME) expansion.
+            std::string text = t;
+            std::string err;
+            if (!expandText(text, defs, ln, err))
+                return Result<void>::failure(err);
+
+            // Track `define <NAME> = <rhs>` lines into the pp symbol
+            // table so @ifdef/$(NAME) see them (the Parser performs the
+            // real macro-constant parse afterwards; this is only the
+            // preprocessing symbol table).
+            {
+                auto dt = splitTokens(text);
+                if (dt.size() >= 4 && dt[0] == "define" && dt[2] == "=" &&
+                    validName(dt[1]) && !isDefineKeyword(dt[1])) {
+                    std::string rhs;
+                    for (size_t k = 3; k < dt.size(); ++k) {
+                        if (!rhs.empty()) rhs += ' ';
+                        rhs += dt[k];
+                    }
+                    defs[dt[1]] = rhs;
+                }
+            }
+            out.push_back({ln.number, std::move(text), ln.file});
+        }
+        if (!conds.empty()) {
+            return Result<void>::failure(errAtLoc(
+                lines_.back().file, lines_.back().number,
+                "unterminated '@if'/'@ifdef' (missing '@endif')"));
+        }
+        lines_ = std::move(out);
+        return Result<void>::success();
+    }
+
     // Integer literal or earlier macro name (specs use $(...) macros we
     // do not preprocess; our own 'define NAME = n' macros are accepted).
     bool parseUintOrMacro(const std::string& tok, const Line& ln,
@@ -1626,6 +2040,13 @@ private:
         if (it != macros_->end()) {
             out = it->second;
             return true;
+        }
+        // $(...)-expanded text may leave a constexpr like "1+2" or
+        // "FOO*4" in a single token — evaluate it with MacroParser.
+        if (tok.find_first_of("+-*/%<>&|^~()") != std::string::npos) {
+            MacroParser mp(tok, *macros_, ln);
+            std::string merr;
+            if (mp.run(out, merr)) return true;
         }
         err = errAtLine(ln, "expected integer or macro name, got '" +
                                  tok + "'");
@@ -1882,42 +2303,155 @@ private:
         return Result<void>::success();
     }
 
-    // attach variables <fieldlist> <registerlist> ;
-    // Each list is a single name or '[ name ... ]'; entries pair
-    // positionally (field/operand name -> register name). '_' entries in
-    // the register list are skipped.
-    Result<void> parseAttachVars(size_t i) {
+    // define bitrange <name> = <reg>[<loBit>,<sizeBits>] ... ;
+    // (';' required; may span lines). One or more name=reg[lo,size]
+    // items. The base register must already be defined (Ghidra doc:
+    // "a bit range register must be defined on top of another normal
+    // register"). loBit is the LSB index within the base register;
+    // sizeBits the range width in bits.
+    Result<void> parseBitrangeDef(size_t i) {
         const Line& open = lines_[i];
         std::string text, err;
         if (!collectStatement(i, text, err)) return failV(open, err);
         auto toks = splitStmtTokens(text);
-        // attach variables <listA> <listB>
-        if (toks.size() < 4 || toks[0] != "attach" || toks[1] != "variables")
-            return failV(open,
-                         "only 'attach variables <fields> <regs> ;' is "
-                         "supported ('attach names'/'attach values' are "
-                         "not)");
-        auto parseNameList = [&](size_t& k,
-                                 std::vector<std::string>& out,
-                                 const char* what) -> Result<void> {
-            out.clear();
-            if (k >= toks.size())
-                return failV(open, std::string("missing ") + what);
-            if (toks[k] == "[") {
-                ++k;
-                while (k < toks.size() && toks[k] != "]") {
-                    out.push_back(unquote(toks[k]));
-                    ++k;
-                }
-                if (k >= toks.size())
-                    return failV(open, "unterminated '[' " +
-                                          std::string(what) + " list");
-                ++k;  // consume ']'
-            } else {
+        if (toks.size() < 3 || toks[0] != "define" ||
+            toks[1] != "bitrange")
+            return failV(open, "malformed 'define bitrange' statement");
+        const size_t before = spec_->bitranges.size();
+        size_t k = 2;
+        while (k < toks.size()) {
+            // name = reg [ lo , size ]  (8 tokens per item)
+            if (k + 7 >= toks.size() || toks[k + 1] != "=" ||
+                toks[k + 3] != "[" || toks[k + 5] != "," ||
+                toks[k + 7] != "]")
+                return failV(open, "bitrange entry must be "
+                                      "'name = reg[loBit, sizeBits]'");
+            std::string name = unquote(toks[k]);
+            std::string reg = unquote(toks[k + 2]);
+            if (!validName(name) || isDefineKeyword(name))
+                return failV(open, "invalid bitrange name '" + name + "'");
+            if (!validName(reg))
+                return failV(open, "invalid base register '" + reg + "'");
+            uint64_t lo, sz;
+            if (!parseUintOrMacro(unquote(toks[k + 4]), open, lo, err))
+                return failV(open, err);
+            if (!parseUintOrMacro(unquote(toks[k + 6]), open, sz, err))
+                return failV(open, err);
+            const SleighRegister* base = spec_->registerByName(reg);
+            if (!base) {
+                return failV(open, "bitrange '" + name +
+                                      "' base register '" + reg +
+                                      "' is not defined (declare it "
+                                      "with 'define <space> offset=...' "
+                                      "first)");
+            }
+            if (sz == 0 || sz > 0x100000 || lo > 0x100000 ||
+                lo + sz > static_cast<uint64_t>(base->sizeBytes) * 8) {
+                return failV(open, "bitrange '" + name + "' range [" +
+                                      std::to_string(lo) + "," +
+                                      std::to_string(sz) +
+                                      "] exceeds base register '" + reg +
+                                      "' (" +
+                                      std::to_string(base->sizeBytes * 8) +
+                                      " bits)");
+            }
+            for (const auto& br : spec_->bitranges)
+                if (br.name == name)
+                    return failV(open, "duplicate bitrange '" + name +
+                                          "'");
+            SleighBitRange br;
+            br.name = name;
+            br.registerName = reg;
+            br.loBit = static_cast<uint32_t>(lo);
+            br.sizeBits = static_cast<uint32_t>(sz);
+            br.line = open.number;
+            br.file = open.file;
+            spec_->bitranges.push_back(std::move(br));
+            k += 8;
+        }
+        if (k != toks.size() || spec_->bitranges.size() == before)
+            return failV(open, "'define bitrange' has no entries");
+        return Result<void>::success();
+    }
+
+    // define pcodeop <name> [<name> ...] ;  — declares user-defined
+    // p-code operations. Constructors calling them parse with
+    // POp::UserOp (lift diagnostic names the op).
+    Result<void> parsePcodeopDef(size_t i) {
+        const Line& open = lines_[i];
+        std::string text, err;
+        if (!collectStatement(i, text, err)) return failV(open, err);
+        auto toks = splitStmtTokens(text);
+        if (toks.size() < 3 || toks[0] != "define" ||
+            toks[1] != "pcodeop")
+            return failV(open, "malformed 'define pcodeop' statement");
+        for (size_t k = 2; k < toks.size(); ++k) {
+            std::string name = unquote(toks[k]);
+            if (!validName(name) || isDefineKeyword(name))
+                return failV(open, "invalid pcodeop name '" + name + "'");
+            for (const auto& n : spec_->pcodeops)
+                if (n == name)
+                    return failV(open, "duplicate pcodeop '" + name + "'");
+            spec_->pcodeops.push_back(name);
+        }
+        return Result<void>::success();
+    }
+
+    // attach <kind> <lists> ; dispatcher — 'variables' (operand ->
+    // register binding), 'names' (field -> display-string table),
+    // 'values' (field -> constant-value table). All are ';'-terminated
+    // statements that may span lines.
+    Result<void> parseAttach(size_t i) {
+        const Line& open = lines_[i];
+        std::string text, err;
+        if (!collectStatement(i, text, err)) return failV(open, err);
+        auto toks = splitStmtTokens(text);
+        if (toks.size() < 2 || toks[0] != "attach")
+            return failV(open, "malformed 'attach' statement");
+        if (toks[1] == "variables") return parseAttachVars(open, toks);
+        if (toks[1] == "names") return parseAttachNames(open, toks);
+        if (toks[1] == "values") return parseAttachValues(open, toks);
+        return failV(open, "unsupported 'attach " +
+                              (toks.size() > 1 ? toks[1] : std::string("?")) +
+                              "' (supported: variables, names, values)");
+    }
+
+    // Shared namelist parser for the attach statements: a single name
+    // or '[ name ... ]' (may contain quoted strings / '_').
+    Result<void> attachNameList(const Line& open,
+                                const std::vector<std::string>& toks,
+                                size_t& k, std::vector<std::string>& out,
+                                const char* what) {
+        out.clear();
+        if (k >= toks.size())
+            return failV(open, std::string("missing ") + what);
+        if (toks[k] == "[") {
+            ++k;
+            while (k < toks.size() && toks[k] != "]") {
                 out.push_back(unquote(toks[k]));
                 ++k;
             }
-            return Result<void>::success();
+            if (k >= toks.size())
+                return failV(open, "unterminated '[' " +
+                                      std::string(what) + " list");
+            ++k;  // consume ']'
+        } else {
+            out.push_back(unquote(toks[k]));
+            ++k;
+        }
+        return Result<void>::success();
+    }
+
+    // attach variables <fieldlist> <registerlist> ;
+    // Each list is a single name or '[ name ... ]'; entries pair
+    // positionally (field/operand name -> register name). '_' entries in
+    // the register list are skipped.
+    Result<void> parseAttachVars(const Line& open,
+                                 const std::vector<std::string>& toks) {
+        auto parseNameList = [&](size_t& k,
+                                 std::vector<std::string>& out,
+                                 const char* what) -> Result<void> {
+            return attachNameList(open, toks, k, out, what);
         };
         std::vector<std::string> fields, regs;
         size_t k = 2;
@@ -1942,6 +2476,105 @@ private:
                 return failV(open, "invalid register name '" + regs[n] +
                                       "'");
             spec_->varAttach.emplace_back(fields[n], regs[n]);
+        }
+        return Result<void>::success();
+    }
+
+    // attach names <fieldlist> [ "display" ... ] ;
+    // Field -> positional display-string table (recorded only).
+    Result<void> parseAttachNames(const Line& open,
+                                  const std::vector<std::string>& toks) {
+        std::vector<std::string> fields, names;
+        size_t k = 2;
+        auto r1 = attachNameList(open, toks, k, fields, "field");
+        if (!r1.ok) return r1;
+        auto r2 = attachNameList(open, toks, k, names, "name");
+        if (!r2.ok) return r2;
+        if (k != toks.size())
+            return failV(open, "trailing tokens in 'attach names'");
+        // Real SLEIGH: the name list is a VALUE TABLE shared by every
+        // field in the field list (indexed by the field's integer
+        // value) — the two lists are independent lengths.
+        if (fields.empty() || names.empty())
+            return failV(open, "'attach names' lists must be nonempty");
+        for (const auto& f : fields) {
+            if (!validName(f))
+                return failV(open, "invalid field name '" + f + "'");
+        }
+        for (size_t n = 0; n < fields.size(); ++n) {
+            SleighAttachNames an;
+            an.field = fields[n];
+            an.names = names;  // the whole list binds to this field
+            an.line = open.number;
+            an.file = open.file;
+            spec_->attachNames.push_back(std::move(an));
+        }
+        return Result<void>::success();
+    }
+
+    // attach values <fieldlist> [ <int> ... ] ;
+    // Field -> positional constant-value table (recorded only). Values
+    // may be integers, macro names, or signed literals.
+    Result<void> parseAttachValues(const Line& open,
+                                   const std::vector<std::string>& toks) {
+        std::vector<std::string> fields;
+        size_t k = 2;
+        auto r1 = attachNameList(open, toks, k, fields, "field");
+        if (!r1.ok) return r1;
+        // Value list: must be bracketed (ints are not names, so the
+        // generic namelist parser is unsuitable — parse tokens directly).
+        std::vector<int64_t> values;
+        if (k >= toks.size() || toks[k] != "[") {
+            return failV(open, "'attach values' needs a '[ value ... ]' "
+                                  "list");
+        }
+        ++k;
+        while (k < toks.size() && toks[k] != "]") {
+            const std::string& vt = toks[k];
+            if (vt == "_") { values.push_back(0); ++k; continue; }
+            int64_t v;
+            if (parsePcodeInt(vt, v)) {
+                values.push_back(v);
+            } else {
+                // Macro name?
+                auto mit = macros_->find(vt);
+                if (mit == macros_->end()) {
+                    MacroParser mp(vt, *macros_, open);
+                    uint64_t uv;
+                    std::string merr;
+                    if (!mp.run(uv, merr))
+                        return failV(open, "bad 'attach values' entry '" +
+                                              vt + "'");
+                    v = static_cast<int64_t>(uv);
+                } else {
+                    v = static_cast<int64_t>(mit->second);
+                }
+                values.push_back(v);
+            }
+            ++k;
+        }
+        if (k >= toks.size())
+            return failV(open, "unterminated '[' value list");
+        ++k;  // consume ']'
+        if (k != toks.size())
+            return failV(open, "trailing tokens in 'attach values'");
+        // Real SLEIGH: the value list is a VALUE TABLE shared by every
+        // field in the field list — independent lengths.
+        if (fields.empty() || values.empty())
+            return failV(open, "'attach values' lists must be nonempty");
+        for (const auto& f : fields) {
+            if (!validName(f))
+                return failV(open, "invalid field name '" + f + "'");
+        }
+        // Real SLEIGH binds the whole value TABLE to each listed field;
+        // record one entry per field carrying the shared table.
+        for (size_t n = 0; n < fields.size(); ++n) {
+            SleighAttachValues av;
+            av.field = fields[n];
+            av.values = values;  // whole table per field
+            av.line = open.number;
+            av.file = open.file;
+            spec_->attachValues.push_back(std::move(av));
         }
         return Result<void>::success();
     }
@@ -2027,6 +2660,36 @@ private:
             varIndex.emplace(name, outIdx);
             ctor.vars.push_back(std::move(v));
             return Result<void>::success();
+        };
+        // v5: append a PVarKind::BitRange var for a NON-byte-aligned
+        // 'define bitrange' name (recorded; lift diagnostic). The var
+        // keeps the base register index + bit offsets for diagnostics.
+        auto addBitRangeVar = [&](const std::string& name,
+                                  const SleighBitRange& br,
+                                  int32_t& outIdx) -> Result<void> {
+            if (ctor.vars.size() >= 500) {
+                return Result<void>::failure(errAtLoc(
+                    ctor.file, ctor.line,
+                    "constructor '" + ctor.name +
+                        "' has too many variables (>500)"));
+            }
+            PCtorVar v;
+            v.name = name;
+            v.kind = PVarKind::BitRange;
+            v.regIndex = spec.registerIndexByName(br.registerName);
+            v.bitLoBit = br.loBit;
+            v.bitSizeBits = br.sizeBits;
+            v.sizeBytes = std::max<uint32_t>(1, (br.sizeBits + 7) / 8);
+            outIdx = static_cast<int32_t>(ctor.vars.size());
+            varIndex.emplace(name, outIdx);
+            ctor.vars.push_back(std::move(v));
+            return Result<void>::success();
+        };
+        // True when a bitrange name denotes a byte-aligned range — those
+        // were synthesized into `registers` and resolve as registers.
+        auto isByteAlignedBitRange = [](const SleighBitRange& br) {
+            return br.loBit % 8 == 0 && br.sizeBits % 8 == 0 &&
+                   br.sizeBits != 0;
         };
 
         // 1. Operand vars (pattern field order).
@@ -2118,6 +2781,20 @@ private:
                 out.name.clear();
                 return Result<void>::success();
             }
+            // v5: a NON-byte-aligned 'define bitrange' name resolves to
+            // a recorded BitRange var (lift diagnostic). Byte-aligned
+            // ones already resolved as registers above.
+            if (const SleighBitRange* br = spec.bitrangeByName(name)) {
+                if (!isByteAlignedBitRange(*br)) {
+                    int32_t idx = -1;
+                    auto r = addBitRangeVar(name, *br, idx);
+                    if (!r.ok) return r;
+                    out.kind = PArg::Kind::Var;
+                    out.var = idx;
+                    out.name.clear();
+                    return Result<void>::success();
+                }
+            }
             if (ctorNames.count(name)) {
                 out.kind = PArg::Kind::UserOp;
                 out.name = name;
@@ -2130,6 +2807,10 @@ private:
 
         std::function<Result<void>(PExpr&, const Line&)> resolveExpr =
             [&](PExpr& ex, const Line& at) -> Result<void> {
+            // v5: an op name declared by 'define pcodeop' becomes
+            // POp::UserOp (distinct from POp::Unknown at lift time).
+            if (ex.op == POp::Unknown && spec.pcodeopByName(ex.opName))
+                ex.op = POp::UserOp;
             for (auto& a : ex.args) {
                 if (a.kind == PArg::Kind::Bad) {
                     auto r = resolveName(a.name, at, a);
@@ -2174,6 +2855,17 @@ private:
                 out = idx;
                 return Result<void>::success();
             }
+            // v5: assignment/'with' target naming a NON-byte-aligned
+            // bitrange -> recorded BitRange var (lift diagnostic).
+            if (const SleighBitRange* br = spec.bitrangeByName(name)) {
+                if (!isByteAlignedBitRange(*br)) {
+                    int32_t idx = -1;
+                    auto r = addBitRangeVar(name, *br, idx);
+                    if (!r.ok) return r;
+                    out = idx;
+                    return Result<void>::success();
+                }
+            }
             // Implicit temp, addrBits-sized.
             if (ctor.vars.size() >= 500) {
                 return Result<void>::failure(errAtLoc(
@@ -2194,7 +2886,8 @@ private:
         for (auto& st : ctor.stmts) {
             Line at{st.line, "", st.file};
             if (st.kind == PStmtKind::Assign ||
-                st.kind == PStmtKind::LocalDecl) {
+                st.kind == PStmtKind::LocalDecl ||
+                st.kind == PStmtKind::With) {
                 auto r = resolveDst(st.dstName, at, st.dst);
                 if (!r.ok) return r;
             }
@@ -2284,6 +2977,19 @@ const SleighRegister* SleighSpec::registerByName(
     std::string_view name) const {
     int32_t i = registerIndexByName(name);
     return i < 0 ? nullptr : &registers[static_cast<size_t>(i)];
+}
+
+const SleighBitRange* SleighSpec::bitrangeByName(
+    std::string_view name) const {
+    for (const auto& b : bitranges)
+        if (b.name == name) return &b;
+    return nullptr;
+}
+
+bool SleighSpec::pcodeopByName(std::string_view name) const {
+    for (const auto& n : pcodeops)
+        if (n == name) return true;
+    return false;
 }
 
 bool SleighSpec::decode(std::span<const uint8_t> bytes,

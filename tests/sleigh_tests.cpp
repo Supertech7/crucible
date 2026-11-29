@@ -941,10 +941,12 @@ void testRegisterStatementRejections() {
         {"context reversed range",
          "define context c f = (9,4);\n"},
         // Attach forms.
-        {"attach names unsupported",
-         "attach names [a] [b];\n"},
-        {"attach values unsupported",
-         "attach values [a] [b];\n"},
+        {"attach bogus kind",
+         "attach frobnicate [a] [b];\n"},
+        {"attach names unterminated",
+         "attach names [a] [ \"x\" ;\n"},
+        {"attach values bad entry",
+         "attach values [a] [ notanint ];\n"},
         {"attach length mismatch",
          "define space s size=4;\n"
          "define s offset=0 size=4 [ r0 ];\n"
@@ -1443,6 +1445,369 @@ void testOpRejectionsV4() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// v5: bitrange / pcodeop / with / attach names+values / preprocessor
+// ---------------------------------------------------------------------------
+
+// Spec exercising 'define bitrange' (one byte-aligned -> synthesized
+// register, one flag -> recorded BitRange var), 'define pcodeop',
+// 'with' statements, and 'attach names'/'attach values'.
+std::string makeV5Spec() {
+    return R"(
+define endian = little
+define addrsize = 32
+
+define space register type=register_space size=4;
+define register offset=0 size=4 [ statusreg ];
+define bitrange zf=statusreg[10,1] hi=statusreg[8,8];
+define pcodeop myop;
+
+attach names [ cc ] [ "eq" "ne" "lt" ];
+attach values [ imm ] [ 1 2 3 ];
+
+define token t offset=0 size=4 {
+  op : 8
+  a  : 8
+  b  : 8
+  c  : 8
+}
+define pattern pz {
+  token = t
+  fix op = 1
+  field a
+  field b
+  reg a
+  reg b
+}
+define pattern ph {
+  token = t
+  fix op = 2
+  field a
+  field b
+  reg a
+  reg b
+}
+define pattern pw {
+  token = t
+  fix op = 3
+  field a
+  field b
+  reg a
+  reg b
+}
+define pattern pu {
+  token = t
+  fix op = 4
+  field a
+  field b
+  reg a
+  reg b
+}
+define constructor pz {
+  t = INT_ADD(a, zf);
+}
+define constructor ph {
+  t = INT_ADD(a, hi);
+}
+define constructor pw {
+  with tmp INT_ADD(a, b);
+  t = INT_ADD(tmp, a);
+}
+define constructor pu {
+  t = myop(a, b);
+}
+)";
+}
+
+uint32_t v5Word(uint32_t op, uint32_t a, uint32_t b) {
+    return (op << 24) | (a << 16) | (b << 8);
+}
+
+void testBitrangePcodeopWith() {
+    auto r = dc::sleigh::parseSleighSpec(makeV5Spec());
+    if (!r.ok) {
+        std::fprintf(stderr, "v5 spec parse: %s\n", r.error.c_str());
+        CHECK(false);
+        return;
+    }
+    const auto& s = r.value;
+
+    // bitranges recorded; hi is byte-aligned -> synthesized register.
+    CHECK(s.bitranges.size() == 2);
+    const auto* zf = s.bitrangeByName("zf");
+    CHECK(zf != nullptr);
+    CHECK(zf->registerName == "statusreg");
+    CHECK(zf->loBit == 10);
+    CHECK(zf->sizeBits == 1);
+    const auto* hiBr = s.bitrangeByName("hi");
+    CHECK(hiBr != nullptr);
+    CHECK(hiBr->loBit == 8);
+    CHECK(hiBr->sizeBits == 8);
+    // statusreg = registers[0] (irId base+0); hi synthesized -> [1].
+    CHECK(s.registers.size() == 2);
+    const auto* hi = s.registerByName("hi");
+    CHECK(hi != nullptr);
+    CHECK(hi->sizeBytes == 1);
+    CHECK(hi->offset == 1);   // statusreg.offset 0 + loBit/8
+    CHECK(hi->irId == dc::sleigh::kSleighRegIdBase + 1);
+
+    // pcodeop recorded.
+    CHECK(s.pcodeopByName("myop"));
+    CHECK(!s.pcodeopByName("INT_ADD"));
+
+    // attach names/values recorded (shared table per field).
+    CHECK(s.attachNames.size() == 1);
+    CHECK(s.attachNames[0].field == "cc");
+    CHECK(s.attachNames[0].names.size() == 3);
+    CHECK(s.attachNames[0].names[0] == "eq");
+    CHECK(s.attachNames[0].names[2] == "lt");
+    CHECK(s.attachValues.size() == 1);
+    CHECK(s.attachValues[0].field == "imm");
+    CHECK(s.attachValues[0].values.size() == 3);
+    CHECK(s.attachValues[0].values[0] == 1);
+    CHECK(s.attachValues[0].values[2] == 3);
+
+    // Constructor var resolution.
+    const auto* pz = s.constructorByName("pz");
+    CHECK(pz != nullptr);
+    // vars: a,b (OperandReg) + t (Temp) + zf (BitRange)
+    CHECK(pz->vars.size() == 4);
+    CHECK(pz->vars[3].kind == dc::sleigh::PVarKind::BitRange);
+    CHECK(pz->vars[3].name == "zf");
+    CHECK(pz->vars[3].bitLoBit == 10);
+    CHECK(pz->vars[3].bitSizeBits == 1);
+    CHECK(pz->vars[3].regIndex == 0);   // statusreg
+
+    const auto* ph = s.constructorByName("ph");
+    CHECK(ph != nullptr);
+    // hi resolves as a normal register var.
+    CHECK(ph->vars.size() == 4);
+    CHECK(ph->vars[3].kind == dc::sleigh::PVarKind::Register);
+    CHECK(ph->vars[3].name == "hi");
+    CHECK(ph->vars[3].regIndex == 1);
+
+    const auto* pw = s.constructorByName("pw");
+    CHECK(pw != nullptr);
+    CHECK(pw->stmts.size() == 2);
+    CHECK(pw->stmts[0].kind == dc::sleigh::PStmtKind::With);
+    CHECK(pw->stmts[0].dstName == "tmp");
+    CHECK(pw->stmts[1].kind == dc::sleigh::PStmtKind::Assign);
+
+    const auto* pu = s.constructorByName("pu");
+    CHECK(pu != nullptr);
+    CHECK(pu->stmts[0].expr.op == dc::sleigh::POp::UserOp);
+    CHECK(pu->stmts[0].expr.opName == "myop");
+
+    // Lift checks.
+    dc::sleigh::SleighBackend be(s);
+    dc::LiftedInsn in;
+    std::string err;
+
+    // ph (op=2): hi is a real register -> clean lift.
+    {
+        std::vector<uint8_t> bytes;
+        emitLe(bytes, v5Word(2, 3, 5));
+        auto dec = be.decode(bytes, 0x7000);
+        CHECK(dec.ok);
+        if (dec.ok) {
+            auto lr = be.liftDecodedResult(*dec);
+            CHECK(lr.ok);
+            if (lr.ok) {
+                CHECK(lr->stmts.size() == 1);
+                CHECK(lr->stmts[0].value->kind ==
+                      dc::Expr::Kind::Bin);
+                CHECK(lr->stmts[0].value->binOp == dc::BinOp::Add);
+                // rhs = hi register (irId base+1).
+                CHECK(lr->stmts[0].value->rhs->kind ==
+                      dc::Expr::Kind::Reg);
+                CHECK(lr->stmts[0].value->rhs->reg ==
+                      dc::sleigh::kSleighRegIdBase + 1);
+            }
+        }
+    }
+
+    // pw (op=3): 'with' emits nothing; only the real assign lifts.
+    {
+        std::vector<uint8_t> bytes;
+        emitLe(bytes, v5Word(3, 3, 5));
+        auto dec = be.decode(bytes, 0x7100);
+        CHECK(dec.ok);
+        if (dec.ok) {
+            auto lr = be.liftDecodedResult(*dec);
+            CHECK(lr.ok);
+            if (lr.ok) CHECK(lr->stmts.size() == 1);
+        }
+    }
+
+    // pz (op=1): non-aligned bitrange read -> honest diagnostic.
+    {
+        std::vector<uint8_t> bytes;
+        emitLe(bytes, v5Word(1, 3, 5));
+        auto dec = be.decode(bytes, 0x7200);
+        CHECK(dec.ok);
+        if (dec.ok) {
+            auto lr = be.liftDecodedResult(*dec);
+            CHECK(!lr.ok);
+            if (!lr.ok) {
+                CHECK(lr.error.find("zf") != std::string::npos);
+                CHECK(lr.error.find("bit-range") != std::string::npos);
+            }
+        }
+    }
+
+    // pu (op=4): declared pcodeop -> "user-defined p-code operation".
+    {
+        std::vector<uint8_t> bytes;
+        emitLe(bytes, v5Word(4, 3, 5));
+        auto dec = be.decode(bytes, 0x7300);
+        CHECK(dec.ok);
+        if (dec.ok) {
+            auto lr = be.liftDecodedResult(*dec);
+            CHECK(!lr.ok);
+            if (!lr.ok) {
+                CHECK(lr.error.find("myop") != std::string::npos);
+                CHECK(lr.error.find("p-code") != std::string::npos);
+            }
+        }
+    }
+}
+
+void testPreprocessor() {
+    // @define string + numeric, @ifdef/@else/@endif, $(...) expansion,
+    // @if ==, @undef, dead-branch elimination.
+    std::string spec = R"(
+@define SP "mem"
+@define NUM = 4
+@define MODE "1"
+@define TMP "1"
+
+@if MODE == "1"
+define token yes offset=0 size=4 {
+  op : 8
+  a  : 8
+  b  : 8
+  c  : 8
+}
+@else
+define token no offset=0 size=4 {
+  op : 32
+}
+@endif
+
+@ifdef STRMISSING
+define token gone offset=0 size=4 {
+  x : 32
+}
+@endif
+
+@define TMP2 "yes"
+@ifdef TMP2
+@undef TMP2
+@endif
+@ifdef TMP2
+define token undead offset=0 size=4 {
+  x : 32
+}
+@endif
+
+@define AL "8"
+define space $(SP) type=ram_space size=4 default;
+define space register type=register_space size=4;
+define register offset=0 size=$(AL) [ r0 r1 ];
+define token t offset=0 size=4 {
+  op : 8
+  a  : 8
+  b  : 8
+  c  : 8
+}
+define pattern p {
+  token = t
+  fix op = NUM
+  field a
+  field b
+  reg a
+  reg b
+}
+define X = $(NUM) * 2
+)";
+    auto r = dc::sleigh::parseSleighSpec(spec);
+    if (!r.ok) {
+        std::fprintf(stderr, "pp spec parse: %s\n", r.error.c_str());
+        CHECK(false);
+        return;
+    }
+    const auto& s = r.value;
+    // @if MODE=="1" branch taken.
+    CHECK(s.tokenByName("yes") != nullptr);
+    CHECK(s.tokenByName("no") == nullptr);
+    // Dead @ifdef branch dropped.
+    CHECK(s.tokenByName("gone") == nullptr);
+    // @undef removed TMP2 -> second @ifdef false.
+    CHECK(s.tokenByName("undead") == nullptr);
+    // $(SP) expanded in 'define space' -> space "mem" exists.
+    CHECK(s.spaceByName("mem") != nullptr);
+    // $(AL) expanded in register size -> "8"?? AL="8" -> size=8 bytes.
+    CHECK(s.registerByName("r0") != nullptr);
+    CHECK(s.registerByName("r0")->sizeBytes == 8);
+    CHECK(s.registerByName("r1")->offset == 8);
+    // @define NUM = 4 -> spec.macros (numeric) AND usable in fix.
+    CHECK(s.macros.count("NUM") == 1);
+    CHECK(s.macros.at("NUM") == 4);
+    const auto* p = s.patternByName("p");
+    CHECK(p != nullptr);
+    CHECK(p->fixes.size() == 1);
+    CHECK(p->fixes[0].second == 4);
+    // $(NUM) inside a 'define NAME =' rhs expanded then evaluated.
+    CHECK(s.macros.count("X") == 1);
+    CHECK(s.macros.at("X") == 8);
+    // String @defines are NOT numeric macros.
+    CHECK(s.macros.count("SP") == 0);
+    CHECK(s.macros.count("MODE") == 0);
+
+    // Rejections.
+    const char* badCases[] = {
+        "@bogus whatever\n",
+        "@ifdef X\n",                       // unterminated
+        "$(NOPE)\n",                        // undefined macro
+        "@endif\n",                         // unmatched
+        "@elif X == \"1\"\n",               // unmatched elif
+        "@define\n",                        // missing name/value
+        "@define space = 1\n",              // keyword name
+    };
+    for (const char* b : badCases) {
+        auto rb = dc::sleigh::parseSleighSpec(b);
+        if (rb.ok) {
+            std::fprintf(stderr, "%s:%d: expected pp parse failure for "
+                                 "'%s'\n", __FILE__, __LINE__, b);
+            ++failures;
+        }
+    }
+}
+
+void testAttachNamesValuesRejections() {
+    // Multi-field attach names: shared table bound to each field.
+    auto r = dc::sleigh::parseSleighSpec(
+        "attach names [ a b ] [ \"x\" \"y\" \"z\" ];\n"
+        "attach values [ v ] [ 10 -1 0x20 ];\n");
+    CHECK(r.ok);
+    if (r.ok) {
+        CHECK(r.value.attachNames.size() == 2);
+        CHECK(r.value.attachNames[0].field == "a");
+        CHECK(r.value.attachNames[1].field == "b");
+        CHECK(r.value.attachNames[0].names.size() == 3);
+        CHECK(r.value.attachValues.size() == 1);
+        CHECK(r.value.attachValues[0].values.size() == 3);
+        CHECK(r.value.attachValues[0].values[1] == -1);
+        CHECK(r.value.attachValues[0].values[2] == 0x20);
+    }
+    // Macro names in attach values.
+    auto r2 = dc::sleigh::parseSleighSpec(
+        "define K = 7\nattach values [ v ] [ K ];\n");
+    CHECK(r2.ok);
+    if (r2.ok)
+        CHECK(r2.value.attachValues[0].values[0] == 7);
+}
+
 }  // namespace
 
 int main() {
@@ -1466,6 +1831,9 @@ int main() {
     testLiftFloatOpsV4();
     testLiftControlV4();
     testOpRejectionsV4();
+    testBitrangePcodeopWith();
+    testPreprocessor();
+    testAttachNamesValuesRejections();
 
     if (failures == 0) {
         std::printf("sleigh_tests: all checks passed\n");

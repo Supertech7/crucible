@@ -40,7 +40,19 @@
 //   define space <name> [type=...] [size=n] [wordsize=n] [default] ;
 //   define <space> offset=<n> size=<n> [ name name ... ] ;   (registers)
 //   define context <varnode> <field>=(<lo>,<hi>) [signed|noflow|hex|dec] ;
+//   define bitrange <name>=<reg>[<loBit>,<sizeBits>] ... ;
+//   define pcodeop <name> [<name> ...] ;
 //   attach variables <fieldlist> <registerlist> ;
+//   attach names <fieldlist> [ "display" ... ] ;
+//   attach values <fieldlist> [ <int> ... ] ;
+//
+// Makefile-style preprocessor directives (v5, see "PREPROCESSOR" below):
+//   @define <NAME> [=] <value>     (@define FOO "bar" / @define N = 4)
+//   @undef <NAME>
+//   @ifdef <NAME> / @ifndef <NAME> / @if <expr> / @elif <expr>
+//   @else / @endif
+//   @include "file.sinc"           (same as '.include')
+//   $(NAME)                        macro expansion inside any line
 //
 // The space/register/context/attach statements follow the REAL Ghidra
 // .slaspec grammar (verified against slghparse.y): they are
@@ -73,6 +85,12 @@
 // `define constructor <name> { ... }` bodies are ';'-separated statements
 // (one or more per line). Supported statement forms:
 //   local <name> : <nbytes> [= <expr>]     local variable declaration
+//   with <var> <expr>                      value-propagation hint (v5):
+//                                          parsed + resolved like an
+//                                          assignment but emits NO IR —
+//                                          'with' is only a hint to the
+//                                          SLEIGH compiler's value
+//                                          propagation, never a data op
 //   <var> = <atom-or-op-call>              assignment (Copy when atom)
 //   <OP>(<dst>, <args...>)                 call form for value ops
 //   STORE(<addr>, <val>)                   memory write
@@ -124,18 +142,80 @@
 // WHAT v2 STILL REJECTS (clean error, never a crash)
 // -------------------------------------------------
 // Real .slaspec/.sinc constructs outside the subset above: multi-token
-// (prefix) ISAs and token offset != 0, operand type tables (@define
-// blocks), define keys other than those listed, 'bitrange'/'pcodeop'/
-// 'attach names'/'attach values'/'with' blocks, the Makefile-style
-// @ifdef/@ifndef/@if/@elif/@else/@endif/@undef preprocessor, $(...)
-// substitution inside define statements, context-dependent
-// constructors, delayed slots, endianness-per-field overrides, .sla
-// binary specs, constructor arguments other than bare field names, and
-// every p-code op not listed above (FLOAT_CEIL/FLOOR/ROUND, CPUI_*,
-// CALLOTHER, MULTIEQUAL, etc. parse as
-// Unknown -> lift diagnostic). The imaginary `define register <name>
+// (prefix) ISAs and token offset != 0, the REAL five-section SLEIGH
+// constructor syntax (table headers, display/bitpattern/disassembly
+// sections, `name: token is ...` patterns, `with <table>: <pattern>
+// { ... }` scoping blocks, `macro name(args) { ... }` parameterized
+// macros, `export`/`build` actions, token `(...)` size syntax and
+// `field = (lo,hi)` declarations), constructor arguments other than
+// bare field names, delayed slots, endianness-per-field overrides,
+// .sla binary specs, every p-code op not listed above
+// (FLOAT_CEIL/FLOOR/ROUND, CPUI_*, CALLOTHER, MULTIEQUAL, etc. parse as
+// Unknown -> lift diagnostic), space-qualified LOAD/STORE
+// ('space:offset' varnode) forms, non-byte-aligned 'define bitrange'
+// varnodes used inside constructors (recorded; lift diagnostic), and
+// 'define pcodeop'-declared user operations (recorded; lift diagnostic).
+// The imaginary `define register <name>
 // {...}` / `define register <name> : ...` forms are NOT valid SLEIGH
 // and are rejected like any other unsupported define.
+//
+// PREPROCESSOR (v5)
+// -----------------
+// A line-oriented pass runs over the flattened (post-.include) line
+// stream before parsing. Symbol table = the @define/`define NAME =`
+// names seen SO FAR (single pass, declaration order). Supported:
+//   @define NAME [=] VALUE    VALUE is the rest of the line (quoted
+//                             strings allowed); a VALUE that parses as
+//                             a constexpr ALSO enters spec.macros.
+//   @undef NAME               removes NAME from the pp table (and from
+//                             spec.macros).
+//   @ifdef NAME / @ifndef NAME / @if EXPR / @elif EXPR / @else /
+//   @endif                    nested conditionals; dead-branch lines are
+//                             dropped before parsing. @if forms:
+//                             `NAME == VALUE`, `NAME != VALUE`
+//                             (values may be quoted; compared with one
+//                             layer of quotes stripped), bare `NAME`
+//                             (true iff defined and value is not ""/0),
+//                             `!NAME`.
+//   @include "f"              expanded by IncludeLoader exactly like
+//                             '.include' — NOTE: include expansion
+//                             happens during loading, BEFORE conditional
+//                             evaluation, so an @include inside a dead
+//                             @ifdef branch is still loaded (documented
+//                             limitation; conditional includes are out
+//                             of scope).
+//   $(NAME)                   expanded to the @define/`define NAME =`
+//                             value with one layer of surrounding
+//                             quotes stripped; may nest (rescanned);
+//                             undefined names and unterminated $( are
+//                             line-numbered errors. Applied to every
+//                             active line, including constructor bodies.
+// Anything else starting with '@' is a clean "unsupported directive"
+// error naming the line — directives are never silently skipped.
+//
+// BITRANGE / PCODEOP / ATTACH NAMES+VALUES / WITH (v5)
+// -------------------------------------------------
+//   define bitrange name=reg[loBit,sizeBits] ... ;
+//     Records SleighSpec::bitranges. Per the Ghidra doc, a bit range
+//     that falls on BYTE boundaries (loBit%8==0 && sizeBits%8==0) IS a
+//     normal overlapping varnode: such entries are synthesized into
+//     SleighSpec::registers (space/offset/size of the base register)
+//     before constructor finalization, so they resolve everywhere a
+//     register does. NON-byte-aligned entries stay recorded-only: a
+//     constructor referencing one gets a PVarKind::BitRange var and
+//     lift produces a diagnostic (the p-code for bit manipulation is
+//     not modeled).
+//   define pcodeop name ... ;  Records SleighSpec::pcodeops. A
+//     constructor call `name(args)` whose name matches gets
+//     POp::UserOp (was POp::Unknown): lift diagnostics can now say
+//     "user-defined p-code operation 'name'" instead of "unsupported".
+//   attach names [fields] [ "str" ... ] ;   field -> display-string
+//     table (SleighSpec::attachNames). attach values [fields] [ints] ;
+//     field -> constant-value table (SleighSpec::attachValues). Both
+//     are parsed and recorded positionally; unused by lift.
+//   with <var> <expr> ;        inside constructors: PStmtKind::With,
+//     resolved like an assignment (var must resolve; implicit temp if
+//     new) but the lifter emits NOTHING for it — documented hint-only.
 //
 // MATCHING MODEL
 // --------------
@@ -299,8 +379,10 @@
 //  3. .sla binary cache (compiled specs) so real Ghidra specs for
 //     MIPS32/PPC/TriCore/Xtensa can be consumed without re-parsing.
 //  4. Constructor specificity ordering + multi-token (prefix) ISAs,
-//     @ifdef/@define Makefile-style preprocessing, 'define bitrange',
-//     'define pcodeop', 'attach names'/'attach values', 'with' blocks.
+//     top-level 'with' blocks / parameterized 'macro' definitions /
+//     the real five-section constructor syntax, non-byte-aligned
+//     bitrange lowering, 'define pcodeop' semantics, and lift use of
+//     'attach names'/'attach values' tables.
 
 #include "dc/arch_backend.hpp"
 #include "dc/result.hpp"
@@ -401,13 +483,11 @@ struct SleighDecode {
 //         Recorded on SleighSpec::varAttach; applied when a pattern's
 //         'reg <field>' operand is resolved.
 //
-// NOT supported (rejected with line-numbered diagnostics): the older
-// imagined forms `define register <name> { ... }` and
-// `define register <name> : <type> <space> <offset> <size>` (they do
-// not exist in Ghidra SLEIGH), `define bitrange`, `define pcodeop`,
-// `attach names`/`attach values`, `with` blocks, `@ifdef`/`@define`
-// Makefile-style preprocessor directives, and `$(...)` macro
-// substitution inside define statements.
+// 'define bitrange', 'define pcodeop', 'attach names'/'attach values',
+// top-level 'with' blocks, parameterized 'macro name(args) { }'
+// definitions, and the real five-section constructor syntax are parsed
+// only to the extent documented in the v5 notes above (or rejected with
+// a line-numbered diagnostic).
 
 enum class SpaceType : uint8_t {
     Ram,        // type=ram_space (or short form ram)
@@ -456,6 +536,39 @@ struct SleighContextField {
 struct SleighContextDef {
     std::string registerName;  // varnode holding the context bits
     std::vector<SleighContextField> fields;
+    size_t line = 0;
+    std::string file;
+};
+
+// `define bitrange <name> = <reg>[<loBit>,<sizeBits>] ... ;` — a named
+// sub-range of an existing register (usually a status flag). `loBit` is
+// the least-significant-bit index within the base register and
+// `sizeBits` the range width in bits (Ghidra doc 4.5). Byte-aligned
+// ranges are synthesized into `registers`; the rest are recorded only.
+struct SleighBitRange {
+    std::string name;
+    std::string registerName;  // base SleighRegister::name
+    uint32_t loBit = 0;
+    uint32_t sizeBits = 0;
+    size_t line = 0;
+    std::string file;
+};
+
+// `attach names <fieldlist> [ "display" ... ] ;` — per-field table of
+// display strings (positional: field value i -> names[i]). "_"/short
+// lists leave later values unspecified (stored as empty strings).
+struct SleighAttachNames {
+    std::string field;
+    std::vector<std::string> names;
+    size_t line = 0;
+    std::string file;
+};
+
+// `attach values <fieldlist> [ <int> ... ] ;` — per-field table of
+// constant values (positional; ints may be macro names / signed).
+struct SleighAttachValues {
+    std::string field;
+    std::vector<int64_t> values;
     size_t line = 0;
     std::string file;
 };
@@ -520,6 +633,8 @@ struct PExpr {
 
 enum class PStmtKind : uint8_t {
     LocalDecl,  // optional init -> Assign at that program point
+    With,       // `with <var> <expr>` propagation hint: resolved like
+                // Assign but emits NO IR (see header doc)
     Assign,     // dst = expr
     Store,      // STORE(addrExpr, valArg)
     Branch,     // BRANCH / BRANCHIND (target)
@@ -549,6 +664,11 @@ enum class PVarKind : uint8_t {
     Temp,        // implicit temp created by an assignment LHS
     Register,    // direct reference to a 'define register' varnode
                  // (constructor used the register name as an identifier)
+    BitRange,    // NON-byte-aligned 'define bitrange' name: recorded
+                 // with the base register index + bit offsets; lift
+                 // produces a diagnostic (bit-manipulation p-code is
+                 // not modeled). Byte-aligned bitranges never reach
+                 // this kind — they are synthesized into `registers`.
 };
 
 struct PCtorVar {
@@ -560,8 +680,13 @@ struct PCtorVar {
                               // OperandImm: max(1, ceil(fieldWidth/8))
     int32_t operandIndex = -1;  // Operand*: index into pattern.operandFields
     std::string fieldName;       // Operand*: token field name (value lookup)
-    int32_t regIndex = -1;       // OperandReg/Register: index into
-                                 // SleighSpec::registers (-1 = synthetic)
+    int32_t regIndex = -1;       // OperandReg/Register/BitRange: index
+                                 // into SleighSpec::registers
+                                 // (-1 = synthetic / none)
+    // PVarKind::BitRange only: bit offset + width within the base
+    // register named by regIndex (diagnostics / future lowering).
+    uint32_t bitLoBit = 0;
+    uint32_t bitSizeBits = 0;
 };
 
 // `define constructor <name> { ... }` — bound post-parse to the pattern
@@ -602,9 +727,18 @@ struct SleighSpec {
     std::vector<SleighSpace> spaces;
     std::vector<SleighRegister> registers;
     std::vector<SleighContextDef> contexts;
+    // 'define bitrange' declarations (v5). Byte-aligned entries are
+    // ALSO synthesized into `registers` during parse.
+    std::vector<SleighBitRange> bitranges;
+    // 'define pcodeop <name>' user-operation declarations (v5).
+    std::vector<std::string> pcodeops;
     // (operand/field name -> register name) pairs from
     // 'attach variables <fieldlist> <registerlist> ;'.
     std::vector<std::pair<std::string, std::string>> varAttach;
+    // 'attach names' / 'attach values' field->table bindings (v5;
+    // recorded positionally, unused by lift).
+    std::vector<SleighAttachNames> attachNames;
+    std::vector<SleighAttachValues> attachValues;
 
     const TokenDef* tokenByName(std::string_view name) const;
     const InsnPattern* patternByName(std::string_view name) const;
@@ -615,6 +749,10 @@ struct SleighSpec {
     const SleighRegister* registerByName(std::string_view name) const;
     // Index into `registers` (same preference order), -1 when absent.
     int32_t registerIndexByName(std::string_view name) const;
+    // First 'define bitrange' entry with this name, nullptr when absent.
+    const SleighBitRange* bitrangeByName(std::string_view name) const;
+    // True when `name` was declared by 'define pcodeop'.
+    bool pcodeopByName(std::string_view name) const;
 
     // Match instruction bytes against the pattern table. `bytes` is the
     // remaining stream at pc; patterns whose token needs more bytes than

@@ -106,6 +106,7 @@ uint32_t varRegId(const SleighSpec& spec, const ConstructorDef& ctor,
         case PVarKind::Temp:
             return kSleighTempRegBase + static_cast<uint32_t>(varIdx);
         case PVarKind::OperandImm:
+        case PVarKind::BitRange:  // recorded only; never a register id
             bad = true;
             return 0;
     }
@@ -158,6 +159,11 @@ ExprPtr varExpr(TranslateCtx& cx, int32_t varIdx, const PStmt& st) {
             }
             return Expr::makeReg(id);
         }
+        case PVarKind::BitRange:
+            cx.fail(st, "bit-range varnode '" + v.name +
+                           "' (non-byte-aligned 'define bitrange') is "
+                           "recorded but not yet lifted");
+            return nullptr;
     }
     return nullptr;
 }
@@ -185,7 +191,8 @@ ExprPtr translateArg(TranslateCtx& cx, const PArg& a, const PStmt& st,
             return translateExpr(cx, *a.expr, st, dstSizeBytes, false);
         case PArg::Kind::UserOp:
             cx.fail(st, "user-defined op '" + a.name +
-                           "' is not supported by the v2 translator");
+                           "' (another constructor) is not supported by "
+                           "the IR translator");
             return nullptr;
         case PArg::Kind::Bad:
             cx.fail(st, "internal: unresolved identifier '" + a.name +
@@ -321,8 +328,9 @@ ExprPtr translateExpr(TranslateCtx& cx, const PExpr& ex, const PStmt& st,
             cx.fail(st, "unsupported p-code op '" + ex.opName + "'");
             return nullptr;
         case POp::UserOp:
-            cx.fail(st, "user-defined op '" + ex.opName +
-                           "' is not supported by the v2 translator");
+            cx.fail(st, "user-defined p-code operation '" + ex.opName +
+                           "' (declared by 'define pcodeop') is not "
+                           "supported by the IR translator");
             return nullptr;
         case POp::Copy:
             break;  // handled above
@@ -600,6 +608,12 @@ void translateStmt(TranslateCtx& cx, const PStmt& st) {
     if (cx.failed()) return;
 
     switch (st.kind) {
+        case PStmtKind::With:
+            // 'with <var> <expr>' is a value-propagation HINT only — it
+            // never computes a value the IR must materialize, so it
+            // emits no statements. (Parse + identifier resolution
+            // still happened, so malformed 'with' lines are rejected.)
+            return;
         case PStmtKind::LocalDecl: {
             // Optional initializer -> Assign at this program point.
             if (st.expr.opName.empty() && st.expr.args.empty()) return;
@@ -608,6 +622,12 @@ void translateStmt(TranslateCtx& cx, const PStmt& st) {
                 return;
             }
             const PCtorVar& v = cx.ctor.vars[static_cast<size_t>(st.dst)];
+            if (v.kind == PVarKind::BitRange) {
+                cx.fail(st, "cannot assign to bit-range varnode '" +
+                               v.name + "' (non-byte-aligned 'define "
+                               "bitrange' is recorded but not lifted)");
+                return;
+            }
             ExprPtr val = translateExpr(cx, st.expr, st, v.sizeBytes, true);
             if (cx.failed() || !val) return;
             bool bad;
@@ -628,6 +648,12 @@ void translateStmt(TranslateCtx& cx, const PStmt& st) {
                 return;
             }
             const PCtorVar& v = cx.ctor.vars[static_cast<size_t>(st.dst)];
+            if (v.kind == PVarKind::BitRange) {
+                cx.fail(st, "cannot assign to bit-range varnode '" +
+                               v.name + "' (non-byte-aligned 'define "
+                               "bitrange' is recorded but not lifted)");
+                return;
+            }
             ExprPtr val = translateExpr(cx, st.expr, st, v.sizeBytes, true);
             if (cx.failed() || !val) return;
             bool bad;
