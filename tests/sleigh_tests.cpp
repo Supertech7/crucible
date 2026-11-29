@@ -709,6 +709,393 @@ void testLiftEndToEnd() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// v3: define space / define register / define context / attach variables
+// ---------------------------------------------------------------------------
+
+// Spec exercising the real SLEIGH statement forms: spaces, register
+// lists (bracketed multi-line, '_' gaps, bare single name, overlapping),
+// context bits, and 'attach variables' operand->register binding.
+std::string makeRegSpec(const char* endian) {
+    return std::string(
+        "define endian = ") + endian + R"(
+        define alignment = 4
+        define addrsize = 32
+
+        define space ram type=ram_space size=4 default;
+        define space register type=register_space size=4;
+        define space io type=ram_space size=2;
+
+        # 2-byte regs r0,r1 (bracketed list spanning two lines);
+        # pc at 0x10 with a '_' gap at 0x14; contextreg bare single name.
+        define register offset=0x00 size=2 [
+          r0 r1
+        ];
+        define register offset=0x10 size=4 [ pc _ ];
+        define register offset=0x20 size=4 contextreg;
+
+        define context contextreg
+          mode  = (0,0)
+          flags = (4,7) signed noflow dec
+        ;
+
+        attach variables [ dst src ] [ r0 r1 ];
+
+        define token itype offset=0 size=4 {
+          op  : 6
+          dst : 5
+          src : 5
+          imm : 16
+        }
+
+        define pattern mov {
+          token = itype
+          fix op = 0
+          field dst
+          field src
+          field imm
+          reg dst
+          reg src
+        }
+        define pattern bump {
+          token = itype
+          fix op = 1
+          field dst
+          field src
+          field imm
+          reg dst
+          reg src
+        }
+
+        define constructor mov {
+          dst = INT_ADD(src, imm);
+        }
+        define constructor bump {
+          dst = LOAD(INT_ADD(src, imm));
+          pc = INT_ADD(pc, dst);
+        }
+    )";
+}
+
+uint32_t itypeWord2(uint32_t op, uint32_t dst, uint32_t src,
+                    uint32_t imm) {
+    return (op << 26) | (dst << 21) | (src << 16) | (imm & 0xffff);
+}
+
+void testSpacesAndRegisters() {
+    auto r = dc::sleigh::parseSleighSpec(makeRegSpec("little"));
+    if (!r.ok) {
+        std::fprintf(stderr, "reg spec parse: %s\n", r.error.c_str());
+        CHECK(false);
+        return;
+    }
+    const auto& s = r.value;
+
+    // Spaces.
+    CHECK(s.spaces.size() == 3);
+    const auto* ram = s.spaceByName("ram");
+    CHECK(ram != nullptr);
+    CHECK(ram->type == dc::sleigh::SpaceType::Ram);
+    CHECK(ram->typeName == "ram_space");
+    CHECK(ram->addrSizeBytes == 4);
+    CHECK(ram->isDefault);
+    const auto* reg = s.spaceByName("register");
+    CHECK(reg != nullptr);
+    CHECK(reg->type == dc::sleigh::SpaceType::Register);
+    const auto* io = s.spaceByName("io");
+    CHECK(io != nullptr);
+    CHECK(io->addrSizeBytes == 2);
+    CHECK(!io->isDefault);
+
+    // Registers: r0,r1 (size 2), pc (size 4, gap after), contextreg.
+    CHECK(s.registers.size() == 4);
+    const auto* r0 = s.registerByName("r0");
+    CHECK(r0 != nullptr);
+    CHECK(r0->space == "register");
+    CHECK(r0->offset == 0);
+    CHECK(r0->sizeBytes == 2);
+    CHECK(r0->irId == dc::sleigh::kSleighRegIdBase + 0);
+    const auto* r1 = s.registerByName("r1");
+    CHECK(r1 != nullptr);
+    CHECK(r1->offset == 2);   // second name steps by size
+    const auto* pc = s.registerByName("pc");
+    CHECK(pc != nullptr);
+    CHECK(pc->offset == 0x10);
+    CHECK(pc->sizeBytes == 4);
+    const auto* cr = s.registerByName("contextreg");
+    CHECK(cr != nullptr);
+    CHECK(cr->offset == 0x20);
+    CHECK(cr->isContext);     // flagged by 'define context'
+    CHECK(!r0->isContext);
+
+    // RegisterFile populated with real ids.
+    CHECK(s.archInfo().regs.size() == 4);
+    CHECK(s.archInfo().regs.find(dc::sleigh::kSleighRegIdBase + 0) !=
+          nullptr);
+    CHECK(s.archInfo().regs.find(dc::sleigh::kSleighRegIdBase + 3)
+              ->name == "contextreg");
+
+    // Context definition recorded.
+    CHECK(s.contexts.size() == 1);
+    CHECK(s.contexts[0].registerName == "contextreg");
+    CHECK(s.contexts[0].fields.size() == 2);
+    CHECK(s.contexts[0].fields[0].name == "mode");
+    CHECK(s.contexts[0].fields[0].lowBit == 0);
+    CHECK(s.contexts[0].fields[0].highBit == 0);
+    CHECK(s.contexts[0].fields[1].name == "flags");
+    CHECK(s.contexts[0].fields[1].lowBit == 4);
+    CHECK(s.contexts[0].fields[1].highBit == 7);
+    CHECK(s.contexts[0].fields[1].signExt);
+    CHECK(!s.contexts[0].fields[1].flow);
+    CHECK(!s.contexts[0].fields[1].hex);   // 'dec' qualifier
+
+    // attach variables recorded.
+    CHECK(s.varAttach.size() == 2);
+    CHECK(s.varAttach[0].first == "dst" && s.varAttach[0].second == "r0");
+    CHECK(s.varAttach[1].first == "src" && s.varAttach[1].second == "r1");
+
+    // Real-spec style: every define ';'-terminated, glued '=' forms.
+    auto rs = dc::sleigh::parseSleighSpec(
+        "define endian=little;\n"
+        "define alignment=1;\n"
+        "define addrsize=32;\n"
+        "define space register type=register_space size=4;\n"
+        "define register offset=0 size=4 [ r0 r1 ];\n");
+    CHECK(rs.ok);
+    if (rs.ok) {
+        CHECK(rs.value.bigEndian == false);
+        CHECK(rs.value.registers.size() == 2);
+        CHECK(rs.value.registerByName("r1")->offset == 4);
+    }
+
+    // Constructor var binding: mov's dst/src operands bind via attach.
+    const auto* mov = s.constructorByName("mov");
+    CHECK(mov != nullptr);
+    CHECK(mov->vars.size() == 3);
+    CHECK(mov->vars[0].kind == dc::sleigh::PVarKind::OperandReg);
+    CHECK(mov->vars[0].regIndex == 0);          // r0
+    CHECK(mov->vars[0].sizeBytes == 2);         // declared reg size!
+    CHECK(mov->vars[1].regIndex == 1);          // r1
+    CHECK(mov->vars[1].sizeBytes == 2);
+    CHECK(mov->vars[2].kind == dc::sleigh::PVarKind::OperandImm);
+    CHECK(mov->vars[2].regIndex == -1);
+
+    // bump: pc referenced directly -> PVarKind::Register var appended.
+    const auto* bump = s.constructorByName("bump");
+    CHECK(bump != nullptr);
+    CHECK(bump->vars.size() == 4);
+    CHECK(bump->vars[3].kind == dc::sleigh::PVarKind::Register);
+    CHECK(bump->vars[3].name == "pc");
+    CHECK(bump->vars[3].regIndex == 2);
+    CHECK(bump->vars[3].sizeBytes == 4);
+}
+
+void testRegisterStatementRejections() {
+    struct Case { const char* name; std::string text; };
+    const Case cases[] = {
+        // Space forms.
+        {"space bad type",
+         "define space s type=bogus_space size=4;\n"},
+        {"space dup attr",
+         "define space s size=4 size=8;\n"},
+        {"space dup",
+         "define space s size=4;\ndefine space s size=4;\n"},
+        {"space bad attr",
+         "define space s size=4 frobnicate;\n"},
+        {"space size 0",
+         "define space s size=0;\n"},
+        {"space missing semi",
+         "define space s size=4\n"},
+        {"space brace form rejected",
+         "define space s type=ram_space { }\n"},
+        // Register (varnode) forms.
+        {"register undef space",
+         "define register offset=0 size=4 [ r0 ];\n"},
+        {"register undef other space",
+         "define ram offset=0 size=4 [ m0 ];\n"},
+        {"register bad header",
+         "define space s size=4;\ndefine s offset=0 dim=4 [ r0 ];\n"},
+        {"register size 0",
+         "define space s size=4;\ndefine s offset=0 size=0 [ r0 ];\n"},
+        {"register bare multi names",
+         "define space s size=4;\ndefine s offset=0 size=4 r0 r1;\n"},
+        {"register unterminated list",
+         "define space s size=4;\ndefine s offset=0 size=4 [ r0 r1;\n"},
+        {"register bad name",
+         "define space s size=4;\ndefine s offset=0 size=4 [ r0 9bad ];\n"},
+        {"register missing semi",
+         "define space s size=4;\ndefine s offset=0 size=4 [ r0 ]\n"},
+        // Positional ':' form does not exist in SLEIGH -> rejected.
+        {"register colon form rejected",
+         "define space register size=4;\n"
+         "define register r0 : register_space register 0 4;\n"},
+        {"register brace form rejected",
+         "define space register size=4;\n"
+         "define register r0 { offset=0 size=4 }\n"},
+        // Context forms.
+        {"context no fields",
+         "define context c;\n"},
+        {"context bad field",
+         "define context c f = (0,);\n"},
+        {"context reversed range",
+         "define context c f = (9,4);\n"},
+        // Attach forms.
+        {"attach names unsupported",
+         "attach names [a] [b];\n"},
+        {"attach values unsupported",
+         "attach values [a] [b];\n"},
+        {"attach length mismatch",
+         "define space s size=4;\n"
+         "define s offset=0 size=4 [ r0 ];\n"
+         "attach variables [ a b ] [ r0 ];\n"},
+        {"attach missing semi",
+         "attach variables [ a ] [ r0 ]\n"},
+    };
+    for (const auto& c : cases) {
+        auto r = dc::sleigh::parseSleighSpec(c.text);
+        if (r.ok) {
+            std::fprintf(stderr, "%s:%d: expected parse failure for "
+                                 "'%s'\n", __FILE__, __LINE__, c.name);
+            ++failures;
+        }
+    }
+}
+
+// End-to-end lift with real register ids + declared widths.
+void testRegisterLift() {
+    auto r = dc::sleigh::parseSleighSpec(makeRegSpec("little"));
+    CHECK(r.ok);
+    if (!r.ok) { std::fprintf(stderr, "spec: %s\n", r.error.c_str()); return; }
+    dc::sleigh::SleighBackend backend(r.value);
+
+    // mov: dst=3 src=5 imm=0x1234, op=0 -> dst = src + imm
+    // dst binds to r0 (irId 0x9000, 2 bytes), src to r1 (0x9001).
+    std::vector<uint8_t> bytes;
+    emitLe(bytes, itypeWord2(0, 3, 5, 0x1234));
+    auto dec = backend.decode(bytes, 0x2000);
+    CHECK(dec.ok);
+    if (!dec.ok) { std::fprintf(stderr, "decode: %s\n", dec.error.c_str()); return; }
+    CHECK(backend.formatDecoded(*dec) == "mov dst=3 src=5 imm=4660");
+
+    auto lr = backend.liftDecodedResult(*dec);
+    CHECK(lr.ok);
+    if (!lr.ok) { std::fprintf(stderr, "lift: %s\n", lr.error.c_str()); }
+    if (lr.ok) {
+        CHECK(lr->stmts.size() == 1);
+        const dc::Stmt& s = lr->stmts[0];
+        CHECK(s.kind == dc::StmtKind::Assign);
+        CHECK(s.dst == dc::sleigh::kSleighRegIdBase + 0);   // r0
+        CHECK(s.value->kind == dc::Expr::Kind::Bin);
+        CHECK(s.value->binOp == dc::BinOp::Add);
+        CHECK(s.value->lhs->kind == dc::Expr::Kind::Reg);
+        CHECK(s.value->lhs->reg == dc::sleigh::kSleighRegIdBase + 1);  // r1
+        CHECK(s.value->rhs->kind == dc::Expr::Kind::Imm);
+        CHECK(s.value->rhs->imm == 0x1234);
+        CHECK(lr->term.kind == dc::TermKind::Fall);
+    }
+
+    // bump: dst = LOAD(src + imm)  (2-byte load into 2-byte r0);
+    //       pc = pc + dst          (direct register references)
+    std::vector<uint8_t> b2;
+    emitLe(b2, itypeWord2(1, 2, 7, 0x100));
+    auto dec2 = backend.decode(b2, 0x2010);
+    CHECK(dec2.ok);
+    if (dec2.ok) {
+        auto lb = backend.liftDecodedResult(*dec2);
+        CHECK(lb.ok);
+        if (!lb.ok) std::fprintf(stderr, "lift2: %s\n", lb.error.c_str());
+        if (lb.ok) {
+            CHECK(lb->stmts.size() == 2);
+            const dc::Stmt& s0 = lb->stmts[0];
+            const dc::Stmt& s1 = lb->stmts[1];
+            // dst(=r0) = LOAD(...): width comes from dst var sizeBytes=2.
+            CHECK(s0.kind == dc::StmtKind::Assign);
+            CHECK(s0.dst == dc::sleigh::kSleighRegIdBase + 0);
+            CHECK(s0.value->kind == dc::Expr::Kind::Load);
+            CHECK(s0.value->width == 2);   // 16-bit register operand!
+            CHECK(s0.value->lhs->kind == dc::Expr::Kind::Bin);
+            CHECK(s0.value->lhs->lhs->kind == dc::Expr::Kind::Reg);
+            CHECK(s0.value->lhs->lhs->reg ==
+                  dc::sleigh::kSleighRegIdBase + 1);  // r1
+            // pc = pc + dst: pc is registers[2] -> irId base+2.
+            CHECK(s1.kind == dc::StmtKind::Assign);
+            CHECK(s1.dst == dc::sleigh::kSleighRegIdBase + 2);  // pc
+            CHECK(s1.value->kind == dc::Expr::Kind::Bin);
+            CHECK(s1.value->binOp == dc::BinOp::Add);
+            CHECK(s1.value->lhs->kind == dc::Expr::Kind::Reg);
+            CHECK(s1.value->lhs->reg == dc::sleigh::kSleighRegIdBase + 2);
+            CHECK(s1.value->rhs->kind == dc::Expr::Kind::Reg);
+            CHECK(s1.value->rhs->reg == dc::sleigh::kSleighRegIdBase + 0);
+            CHECK(lb->term.kind == dc::TermKind::Fall);
+        }
+    }
+}
+
+// ZEXT/SEXT width follows the destination var's declared size.
+void testExtensionWidths() {
+    // Fields are named after registers so 'reg <field>' operands bind
+    // by name: r0 -> 2-byte register, wide -> 4-byte register.
+    std::string spec = std::string(
+        "define endian = little\n"
+        "define addrsize = 32\n"
+        "define space register type=register_space size=4;\n"
+        "define register offset=0 size=2 [ r0 ];\n"
+        "define register offset=4 size=4 [ wide ];\n"
+        "define token t offset=0 size=4 {\n"
+        "  r0 : 16\n"
+        "  wide : 16\n"
+        "}\n"
+        "define pattern p {\n"
+        "  token = t\n"
+        "  field r0\n"
+        "  field wide\n"
+        "  reg r0\n"
+        "  reg wide\n"
+        "}\n"
+        "define constructor p {\n"
+        "  r0 = INT_ZEXT(wide);\n"
+        "  wide = INT_SEXT(r0);\n"
+        "}\n");
+    auto r = dc::sleigh::parseSleighSpec(spec);
+    CHECK(r.ok);
+    if (!r.ok) { std::fprintf(stderr, "ext spec: %s\n", r.error.c_str()); return; }
+    const auto* p = r.value.constructorByName("p");
+    CHECK(p != nullptr);
+    CHECK(p->vars.size() == 2);
+    CHECK(p->vars[0].kind == dc::sleigh::PVarKind::OperandReg);
+    CHECK(p->vars[0].regIndex == 0);
+    CHECK(p->vars[0].sizeBytes == 2);   // r0 declared size
+    CHECK(p->vars[1].regIndex == 1);
+    CHECK(p->vars[1].sizeBytes == 4);   // wide declared size
+
+    dc::sleigh::SleighBackend backend(r.value);
+    // r0 field = bits[31:16], wide field = bits[15:0] (MSB-first).
+    std::vector<uint8_t> bytes = {0x78, 0x56, 0x34, 0x12};
+    auto dec = backend.decode(bytes, 0x3000);
+    CHECK(dec.ok);
+    if (dec.ok) {
+        auto lr = backend.liftDecodedResult(*dec);
+        CHECK(lr.ok);
+        if (lr.ok) {
+            CHECK(lr->stmts.size() == 2);
+            // r0 = ZEXT(wide): dst r0 (2B) -> 16-bit zero-extend.
+            CHECK(lr->stmts[0].dst == dc::sleigh::kSleighRegIdBase + 0);
+            CHECK(lr->stmts[0].value->kind == dc::Expr::Kind::ZeroExt);
+            CHECK(lr->stmts[0].value->bits == 16);
+            CHECK(lr->stmts[0].value->lhs->kind == dc::Expr::Kind::Reg);
+            CHECK(lr->stmts[0].value->lhs->reg ==
+                  dc::sleigh::kSleighRegIdBase + 1);
+            // wide = SEXT(r0): dst wide (4B) -> 32-bit sign-extend.
+            CHECK(lr->stmts[1].dst == dc::sleigh::kSleighRegIdBase + 1);
+            CHECK(lr->stmts[1].value->kind == dc::Expr::Kind::SignExt);
+            CHECK(lr->stmts[1].value->bits == 32);
+            CHECK(lr->stmts[1].value->lhs->kind == dc::Expr::Kind::Reg);
+            CHECK(lr->stmts[1].value->lhs->reg ==
+                  dc::sleigh::kSleighRegIdBase + 0);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -724,6 +1111,10 @@ int main() {
     testParseConstructors();
     testSincIncludes();
     testLiftEndToEnd();
+    testSpacesAndRegisters();
+    testRegisterStatementRejections();
+    testRegisterLift();
+    testExtensionWidths();
 
     if (failures == 0) {
         std::printf("sleigh_tests: all checks passed\n");

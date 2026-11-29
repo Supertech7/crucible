@@ -37,6 +37,17 @@
 //   define pattern <name> { token = <name>; fix <field> = <value>;
 //                           field <field>; reg <field>; }
 //   define constructor <name> { <p-code statements> }
+//   define space <name> [type=...] [size=n] [wordsize=n] [default] ;
+//   define <space> offset=<n> size=<n> [ name name ... ] ;   (registers)
+//   define context <varnode> <field>=(<lo>,<hi>) [signed|noflow|hex|dec] ;
+//   attach variables <fieldlist> <registerlist> ;
+//
+// The space/register/context/attach statements follow the REAL Ghidra
+// .slaspec grammar (verified against slghparse.y): they are
+// semicolon-terminated, may span multiple physical lines (bracketed
+// name lists and context field lists wrap), and `define register` is
+// really `define <spaceNamedRegister> ...`. See the "Address
+// spaces / registers / context" section below for details.
 //
 // Token field list syntax (one field per line inside the braces; braces
 // may also appear inline):
@@ -92,11 +103,16 @@
 // -------------------------------------------------
 // Real .slaspec/.sinc constructs outside the subset above: multi-token
 // (prefix) ISAs and token offset != 0, operand type tables (@define
-// blocks), define keys other than those listed, 'space'/'register'
-// declarations, context-dependent constructors, delayed slots,
-// endianness-per-field overrides, .sla binary specs, constructor
-// arguments other than bare field names, and every p-code op not listed
-// (INT_CARRY, FLOAT_*, CPUI_*, etc. parse as Unknown -> lift diagnostic).
+// blocks), define keys other than those listed, 'bitrange'/'pcodeop'/
+// 'attach names'/'attach values'/'with' blocks, the Makefile-style
+// @ifdef/@ifndef/@if/@elif/@else/@endif/@undef preprocessor, $(...)
+// substitution inside define statements, context-dependent
+// constructors, delayed slots, endianness-per-field overrides, .sla
+// binary specs, constructor arguments other than bare field names, and
+// every p-code op not listed (INT_CARRY, FLOAT_*, CPUI_*, etc. parse as
+// Unknown -> lift diagnostic). The imaginary `define register <name>
+// {...}` / `define register <name> : ...` forms are NOT valid SLEIGH
+// and are rejected like any other unsupported define.
 //
 // MATCHING MODEL
 // --------------
@@ -132,16 +148,27 @@
 // effect, never a silent miscompile. Use liftDecodedResult() for the
 // diagnostic-carrying variant.
 //
-// TRANSLATED P-CODE -> IR CONVENTIONS (v2, documented approximations)
+// TRANSLATED P-CODE -> IR CONVENTIONS (v2/v3, documented approximations)
 // -----------------------------------------------------------------
-//   * Operand fields are 32-bit-class values. Fields listed in a
-//     pattern's 'reg' items become synthetic register ids
-//     (kSleighOperandRegBase + operand index); all other operand fields
-//     become Imm constants of their extracted value. There is no
-//     automatic sign/zero extension of field values — specs that need
-//     it must spell INT_SEXT/INT_ZEXT in the constructor (a known gap:
-//     operand vars have no declared width, so INT_ZEXT on an operand
-//     uses the operand's byte size).
+//   * Operand fields are values extracted from the token. Fields listed
+//     in a pattern's 'reg' items become register references: when the
+//     spec declares registers, the operand resolves to a REAL register
+//     — by name match (field name == register name), then by 'attach
+//     variables' binding, preferring register-type spaces — and its IR
+//     id is kSleighRegIdBase+index with sizeBytes taken from the
+//     register's declared size. Otherwise it falls back to a synthetic
+//     id (kSleighOperandRegBase + operand index) with addrBits/8 size.
+//     All other operand fields become Imm constants of their extracted
+//     value. There is no automatic sign/zero extension of field values —
+//     specs that need it must spell INT_SEXT/INT_ZEXT in the
+//     constructor; the extension width is the DESTINATION var's
+//     sizeBytes*8 (so a 16-bit register destination yields a 16-bit
+//     ZEXT/SEXT).
+//   * Constructor bodies may also name registers directly (e.g.
+//     `r0 = INT_ADD(r1, r2)`): an identifier matching a defined
+//     register becomes a PVarKind::Register var bound to that
+//     register's IR id. Resolution order: ctor vars -> macro constants
+//     -> registers -> other constructors (UserOp) -> error.
 //   * 'local'/'temp' vars become synthetic register ids in private
 //     ranges (kSleighLocalRegBase / kSleighTempRegBase + var index).
 //     Ids are reused across instructions — safe because p-code temps
@@ -149,7 +176,9 @@
 //     state across instructions.
 //   * LOAD produces Expr::makeLoad(addr, width=dst var size in bytes,
 //     signExt=false); STORE produces Stmt::makeStore(addr, val,
-//     width=val var size, or addrBits/8 for non-var values).
+//     width=val var size, or addrBits/8 for non-var values). Register
+//     operand widths therefore size memory accesses correctly (e.g. a
+//     2-byte register operand -> 2-byte LOAD/STORE).
 //   * INT_DIV/INT_REM map to unsigned DivU/RemU; INT_SDIV/INT_SREM to
 //     signed Div/Rem (p-code convention). INT_LESS/LESSEQUAL unsigned,
 //     INT_SLESS/SLESSEQUAL signed.
@@ -167,26 +196,32 @@
 //   * CALL args: only trailing explicit args are forwarded; p-code
 //     CALLARGS-style varargs are not modeled.
 //
-// REGISTER/ABI MODEL: v1 specs carry no register file or calling
-// convention declarations, so SleighBackend::archInfo() exposes an
-// ArchInfo with addrBits from `define addrsize`, an empty RegisterFile,
-// and a default (empty) CallingConv. The synthetic sleigh reg ids above
-// live outside every architectural range, so regName()/isArgReg() etc.
-// treat them as pseudo-registers. ABI-aware lifting must wait for a
-// `define register`/space extension.
+// REGISTER/ABI MODEL (v3)
+// -----------------------
+// Specs WITH 'define space'/'define register' declarations get a real
+// register model: SleighSpec::spaces/registers/contexts record the
+// declarations, ArchInfo::regs is populated with one RegisterInfo per
+// varnode (id = kSleighRegIdBase + declaration index, isFp=false — SLEIGH
+// varnodes carry no type info in this subset), and bound operand vars /
+// direct register references lift to those ids. The CallingConv stays
+// empty: .cspec files (argument registers, stack pointer, return
+// register) are a separate Ghidra artifact not covered here.
+// Specs WITHOUT register declarations behave exactly as v2: empty
+// RegisterFile, synthetic operand/local/temp ids.
 //
 // ROADMAP (next slices)
 // ---------------------
-//  1. `define space`/`define register`/operand type tables -> real
-//     RegisterFile + register-vs-scalar operand typing (replaces the
-//     'reg <field>' marker and synthetic ids).
-//  2. Remaining p-code ops (INT_CARRY family, FLOAT_*, CPUI_*,
-//     MULTIEQUAL, PUSHDATA) + per-space LOAD/STORE addressing.
-//  3. Constructor argument lists + context (size=) matching so real
-//     Ghidra .slaspec/.sinc files parse unmodified.
-//  4. .sla binary cache (compiled specs) so real Ghidra specs for
+//  1. Remaining p-code ops (INT_CARRY family, FLOAT_*, CPUI_*,
+//     MULTIEQUAL, PUSHDATA) + per-space LOAD/STORE addressing
+//     ('space:offset' varnode syntax in constructors).
+//  2. Constructor argument lists + context (size=) matching so real
+//     Ghidra .slaspec/.sinc files parse unmodified; .cspec calling
+//     conventions to fill ArchInfo::conv.
+//  3. .sla binary cache (compiled specs) so real Ghidra specs for
 //     MIPS32/PPC/TriCore/Xtensa can be consumed without re-parsing.
-//  5. Constructor specificity ordering + multi-token (prefix) ISAs.
+//  4. Constructor specificity ordering + multi-token (prefix) ISAs,
+//     @ifdef/@define Makefile-style preprocessing, 'define bitrange',
+//     'define pcodeop', 'attach names'/'attach values', 'with' blocks.
 
 #include "dc/arch_backend.hpp"
 #include "dc/result.hpp"
@@ -251,6 +286,99 @@ struct SleighDecode {
     uint64_t raw = 0;          // endian-normalized token word
     uint32_t insnBytes = 0;    // bytes consumed (= token->sizeBytes)
     std::vector<std::pair<std::string, uint64_t>> operands;
+};
+
+// ---------------------------------------------------------------------------
+// Address spaces / registers / context (v3 register model)
+// ---------------------------------------------------------------------------
+//
+// Grammar (verified against Ghidra's slghparse.y/slghscan.l — the REAL
+// .slaspec syntax; these are ";"-terminated statements that may span
+// multiple lines, NOT "define ... { }" blocks):
+//
+//   define space <name>
+//       [type=(ram_space|register_space|const_space|unique_space|...)]
+//       [size=<bytes>] [wordsize=<bytes>] [default] ;
+//
+//   define <spaceName> offset=<bytes> size=<bytes> <namelist> ;
+//       — declares varnodes ("registers") inside a previously-defined
+//         space. `register` in "define register ..." is the SPACE NAME,
+//         not a keyword: specs write `define space register ...` first,
+//         then `define register offset=0 size=4 [ r0 r1 ... ];`.
+//         <namelist> is either a single name or `[ name name ... ]`
+//         (may span lines); "_" entries are gaps that still consume an
+//         offset slot; each subsequent name sits `size` bytes further.
+//         Overlapping/repeated names are legal (x86 eflags/rflags).
+//
+//   define context <varnode>
+//       <field> = (<lowbit>,<highbit>) [signed] [noflow] [hex|dec] ... ;
+//       — declares context bits packed in one varnode (usually a
+//         register). (low,high) is an INCLUSIVE bit range. The named
+//         varnode's register is flagged isContext.
+//
+//   attach variables <fieldlist> <registerlist> ;
+//       — maps constructor operand/field names to register names
+//         positionally (the real SLEIGH operand->register binding).
+//         Recorded on SleighSpec::varAttach; applied when a pattern's
+//         'reg <field>' operand is resolved.
+//
+// NOT supported (rejected with line-numbered diagnostics): the older
+// imagined forms `define register <name> { ... }` and
+// `define register <name> : <type> <space> <offset> <size>` (they do
+// not exist in Ghidra SLEIGH), `define bitrange`, `define pcodeop`,
+// `attach names`/`attach values`, `with` blocks, `@ifdef`/`@define`
+// Makefile-style preprocessor directives, and `$(...)` macro
+// substitution inside define statements.
+
+enum class SpaceType : uint8_t {
+    Ram,        // type=ram_space (or short form ram)
+    Register,   // type=register_space (or short form register)
+    Const,      // type=const_space / const
+    Unique,     // type=unique_space / unique
+    Other,      // any other recorded *_space type
+};
+
+struct SleighSpace {
+    std::string name;
+    SpaceType type = SpaceType::Other;
+    std::string typeName;        // raw type= spelling ("" = unspecified)
+    uint32_t addrSizeBytes = 0;  // size= attr (bytes needed to address the
+                                 // space); 0 = unspecified -> addrBits/8
+    uint32_t wordSizeBytes = 1;  // wordsize= attr (bytes per addressed unit)
+    bool isDefault = false;
+    size_t line = 0;
+    std::string file;
+};
+
+// One named varnode ("register") inside a space. `offset` is a BYTE
+// offset within the space; consecutive names in one define statement
+// step by `sizeBytes`.
+struct SleighRegister {
+    std::string name;
+    std::string space;        // owning SleighSpace::name
+    uint64_t offset = 0;      // byte offset within the space
+    uint32_t sizeBytes = 0;   // declared varnode size
+    bool isContext = false;   // named as the varnode of a 'define context'
+    uint32_t irId = 0;        // stable IR register id (kSleighRegIdBase+n)
+    size_t line = 0;
+    std::string file;
+};
+
+// One context bit-field inside a 'define context' statement.
+struct SleighContextField {
+    std::string name;
+    uint32_t lowBit = 0;    // inclusive low bit index
+    uint32_t highBit = 0;   // inclusive high bit index
+    bool signExt = false;   // 'signed' qualifier
+    bool flow = true;       // 'noflow' clears this
+    bool hex = true;        // 'dec' clears this
+};
+
+struct SleighContextDef {
+    std::string registerName;  // varnode holding the context bits
+    std::vector<SleighContextField> fields;
+    size_t line = 0;
+    std::string file;
 };
 
 // ---------------------------------------------------------------------------
@@ -320,19 +448,25 @@ struct PStmt {
 
 // A variable visible inside one constructor body.
 enum class PVarKind : uint8_t {
-    OperandReg,  // pattern 'reg' field -> synthetic register id
+    OperandReg,  // pattern 'reg' field -> register (real or synthetic id)
     OperandImm,  // other pattern operand field -> Imm of extracted value
     Local,       // 'local name : nbytes' declaration
     Temp,        // implicit temp created by an assignment LHS
+    Register,    // direct reference to a 'define register' varnode
+                 // (constructor used the register name as an identifier)
 };
 
 struct PCtorVar {
     std::string name;
     PVarKind kind = PVarKind::Temp;
-    uint32_t sizeBytes = 4;   // Local: declared; Temp/OperandReg: addrBits/8;
+    uint32_t sizeBytes = 4;   // Local: declared; Register/OperandReg bound
+                              // to a SleighRegister: its sizeBytes;
+                              // unbound OperandReg/Temp: addrBits/8;
                               // OperandImm: max(1, ceil(fieldWidth/8))
     int32_t operandIndex = -1;  // Operand*: index into pattern.operandFields
     std::string fieldName;       // Operand*: token field name (value lookup)
+    int32_t regIndex = -1;       // OperandReg/Register: index into
+                                 // SleighSpec::registers (-1 = synthetic)
 };
 
 // `define constructor <name> { ... }` — bound post-parse to the pattern
@@ -352,6 +486,9 @@ struct ConstructorDef {
 constexpr uint32_t kSleighOperandRegBase = 0x7000;  // + operand index
 constexpr uint32_t kSleighLocalRegBase = 0x7800;    // + vars index
 constexpr uint32_t kSleighTempRegBase = 0x8000;     // + vars index
+// IR ids assigned to 'define register' varnodes, in declaration order.
+// Above all synthetic bases; registered in ArchInfo::regs.
+constexpr uint32_t kSleighRegIdBase = 0x9000;
 
 // Parsed .slaspec subset. Immutable after parseSleighSpec() returns;
 // share via const SleighSpec& (the backend does not copy it).
@@ -364,10 +501,25 @@ struct SleighSpec {
     std::vector<ConstructorDef> constructors;
     // Macro constants from 'define <NAME> = <constexpr>' / '@define'.
     std::unordered_map<std::string, uint64_t> macros;
+    // Register model (v3): spaces, varnodes, context defs, and the
+    // 'attach variables' operand->register bindings. Empty for specs
+    // without register declarations (synthetic-id fallback applies).
+    std::vector<SleighSpace> spaces;
+    std::vector<SleighRegister> registers;
+    std::vector<SleighContextDef> contexts;
+    // (operand/field name -> register name) pairs from
+    // 'attach variables <fieldlist> <registerlist> ;'.
+    std::vector<std::pair<std::string, std::string>> varAttach;
 
     const TokenDef* tokenByName(std::string_view name) const;
     const InsnPattern* patternByName(std::string_view name) const;
     const ConstructorDef* constructorByName(std::string_view name) const;
+    const SleighSpace* spaceByName(std::string_view name) const;
+    // First register with this name, preferring register-type spaces,
+    // then declaration order. nullptr when absent.
+    const SleighRegister* registerByName(std::string_view name) const;
+    // Index into `registers` (same preference order), -1 when absent.
+    int32_t registerIndexByName(std::string_view name) const;
 
     // Match instruction bytes against the pattern table. `bytes` is the
     // remaining stream at pc; patterns whose token needs more bytes than

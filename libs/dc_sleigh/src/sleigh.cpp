@@ -110,6 +110,59 @@ bool validName(const std::string& s) {
     return true;
 }
 
+// Strip one pair of surrounding double quotes ("name" -> name). SLEIGH
+// STRING tokens may be quoted; register/space names in practice are not,
+// but the grammar allows it.
+std::string unquote(const std::string& s) {
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"')
+        return s.substr(1, s.size() - 2);
+    return s;
+}
+
+// Tokenize a ';'-terminated define statement (space/register/context/
+// attach): like splitTokens but also splits '[', ']', '(', ')', ',' and
+// is quote-aware so "a b" stays one token.
+std::vector<std::string> splitStmtTokens(const std::string& s) {
+    std::vector<std::string> out;
+    size_t i = 0;
+    auto isPunct = [](char c) {
+        return c == '[' || c == ']' || c == '(' || c == ')' || c == ',' ||
+               c == '{' || c == '}' || c == '=' || c == ':' || c == ';';
+    };
+    while (i < s.size()) {
+        char c = s[i];
+        if (std::isspace(static_cast<unsigned char>(c))) { ++i; continue; }
+        if (isPunct(c)) {
+            out.emplace_back(1, c);
+            ++i;
+            continue;
+        }
+        if (c == '"') {
+            size_t j = i + 1;
+            while (j < s.size() && s[j] != '"') ++j;
+            if (j >= s.size()) {
+                out.push_back(s.substr(i));  // unterminated quote: keep raw
+                i = s.size();
+            } else {
+                out.push_back(s.substr(i, j - i + 1));
+                i = j + 1;
+            }
+            continue;
+        }
+        size_t j = i;
+        while (j < s.size()) {
+            char d = s[j];
+            if (std::isspace(static_cast<unsigned char>(d)) || isPunct(d) ||
+                d == '"')
+                break;
+            ++j;
+        }
+        out.push_back(s.substr(i, j - i));
+        i = j;
+    }
+    return out;
+}
+
 // Parse decimal / 0x-hex / 0b-binary unsigned integer. Rejects signs,
 // empty strings, and trailing junk.
 bool parseUint(const std::string& s, uint64_t& out) {
@@ -525,7 +578,8 @@ bool isDefineKeyword(const std::string& key) {
     static const std::set<std::string> kKeywords = {
         "endian",   "alignment", "addrsize", "token",   "pattern",
         "constructor", "space",  "register", "variables", "context",
-        "asm",      "sinc",     "include",  "define",
+        "asm",      "sinc",     "include",  "define",  "bitrange",
+        "pcodeop",
     };
     return kKeywords.count(key) != 0;
 }
@@ -569,6 +623,7 @@ public:
 
     Result<SleighSpec> run() {
         SleighSpec spec;
+        spec_ = &spec;  // register/space/context parsers mutate directly
         macros_ = &spec.macros;  // single-pass: macros usable after define
         std::set<std::string> tokenNames;
         std::set<std::string> patternNames;
@@ -580,6 +635,16 @@ public:
             if (ln.text.empty()) { ++i; continue; }
             auto toks = splitTokens(ln.text);
             if (toks.empty()) { ++i; continue; }
+            // Real .slaspec statements end with ';' — tolerate a trailing
+            // ';' glued to the last token ("define endian=little;").
+            // Statement-form parsers (space/register/context/attach)
+            // re-read the raw line via collectStatement, so this only
+            // affects scalar defines and dispatch.
+            if (toks.size() >= 2) {
+                std::string& last = toks.back();
+                while (!last.empty() && last.back() == ';') last.pop_back();
+                if (last.empty()) toks.pop_back();
+            }
 
             const std::string& kw = toks[0];
             if (kw == "@define") {
@@ -657,6 +722,30 @@ public:
                     spec.constructors.push_back(std::move(c));
                     i = next_;
                     continue;
+                } else if (key == "space") {
+                    // define space <name> [attrs] ;  (';' required, may
+                    // span lines — real SLEIGH statement form)
+                    auto r = parseSpaceDef(i);
+                    if (!r.ok)
+                        return Result<SleighSpec>::failure(r.error);
+                    i = next_;
+                    continue;
+                } else if (key == "context") {
+                    auto r = parseContextDef(i);
+                    if (!r.ok)
+                        return Result<SleighSpec>::failure(r.error);
+                    i = next_;
+                    continue;
+                } else if (toks.size() >= 4 && toks[2] == "offset" &&
+                           toks[3] == "=") {
+                    // define <spaceName> offset=<n> size=<n> <names> ;
+                    // — varnode ("register") declarations. `register` here
+                    // is the SPACE named "register", not a keyword.
+                    auto r = parseRegisterDef(i);
+                    if (!r.ok)
+                        return Result<SleighSpec>::failure(r.error);
+                    i = next_;
+                    continue;
                 } else if (toks.size() >= 4 && toks[2] == "=" &&
                            validName(key) && !isDefineKeyword(key)) {
                     // define <NAME> = <constexpr>  — macro constant.
@@ -673,6 +762,14 @@ public:
                                     "addrsize, token, pattern, "
                                     "constructor, <NAME> = <constexpr>)");
                 }
+            } else if (kw == "attach") {
+                // attach variables <fieldlist> <registerlist> ;
+                // (';' required; may span lines)
+                auto r = parseAttachVars(i);
+                if (!r.ok)
+                    return Result<SleighSpec>::failure(r.error);
+                i = next_;
+                continue;
             } else {
                 return fail(ln,
                             "expected 'define ...', got '" + kw + "'");
@@ -734,6 +831,14 @@ public:
             }
         }
 
+        // 'define context <var>' flags the named varnode's register as
+        // the context register (post-parse so forward references to a
+        // register declared later still resolve).
+        for (const auto& c : spec.contexts) {
+            for (auto& r : spec.registers)
+                if (r.name == c.registerName) r.isContext = true;
+        }
+
         // Constructor finalization: bind each constructor to the pattern
         // of the same name, build the merged var table (operand vars
         // first, then locals, then implicit temps in first-use order),
@@ -747,9 +852,12 @@ public:
 
 private:
     std::vector<Line> lines_;
-    size_t next_ = 0;  // set by parseToken/parsePattern/parseConstructor:
-                       // index after '}'
+    size_t next_ = 0;  // set by parseToken/parsePattern/parseConstructor/
+                       // parseSpaceDef/parseRegisterDef/parseContextDef/
+                       // parseAttachVars: index after '}' or ';'
     const std::unordered_map<std::string, uint64_t>* macros_ = nullptr;
+    SleighSpec* spec_ = nullptr;  // set in run(); space/register/context
+                                  // parsers read/write it directly
 
     Result<SleighSpec> fail(const Line& ln, const std::string& msg) {
         return Result<SleighSpec>::failure(errAtLine(ln, msg));
@@ -1425,6 +1533,386 @@ private:
         return Result<ConstructorDef>::success(std::move(ctor));
     }
 
+    // -----------------------------------------------------------------
+    // ';'-terminated define statements: space / register / context /
+    // attach variables (real SLEIGH statement forms — see slghparse.y)
+    // -----------------------------------------------------------------
+
+    // Accumulate the logical statement starting at line i into `out`
+    // (comment-stripped line texts joined with spaces, ';' removed).
+    // Sets next_ to the line after the one containing ';'. Fails when
+    // EOF arrives first or a new top-level construct starts before the
+    // ';' (i.e. the statement was unterminated).
+    bool collectStatement(size_t i, std::string& out, std::string& err) {
+        out.clear();
+        for (size_t j = i; j < lines_.size(); ++j) {
+            const Line& ln = lines_[j];
+            if (j > i) {
+                auto tt = splitTokens(ln.text);
+                if (!tt.empty()) {
+                    const std::string& t0 = tt[0];
+                    if (t0 == "define" || t0 == "@define" ||
+                        t0 == ".include" || t0 == "attach" ||
+                        t0 == "with") {
+                        err = errAtLine(
+                            ln, "unterminated statement: missing ';' "
+                                "before this line");
+                        return false;
+                    }
+                }
+            }
+            if (!out.empty()) out += ' ';
+            out += ln.text;
+            size_t semi = out.find(';');
+            if (semi != std::string::npos) {
+                // Only whitespace may follow the ';' on that line.
+                std::string tail = out.substr(semi + 1);
+                size_t b = tail.find_first_not_of(" \t\r");
+                if (b != std::string::npos) {
+                    err = errAtLine(ln,
+                                    "trailing tokens after ';' in "
+                                    "statement");
+                    return false;
+                }
+                out = out.substr(0, semi);
+                next_ = j + 1;
+                return true;
+            }
+        }
+        err = errAtLine(lines_[i],
+                        "unterminated statement (missing ';')");
+        return false;
+    }
+
+    // Integer literal or earlier macro name (specs use $(...) macros we
+    // do not preprocess; our own 'define NAME = n' macros are accepted).
+    bool parseUintOrMacro(const std::string& tok, const Line& ln,
+                          uint64_t& out, std::string& err) {
+        if (parseUint(tok, out)) return true;
+        auto it = macros_->find(tok);
+        if (it != macros_->end()) {
+            out = it->second;
+            return true;
+        }
+        err = errAtLine(ln, "expected integer or macro name, got '" +
+                                 tok + "'");
+        return false;
+    }
+
+    Result<void> failV(const Line& ln, const std::string& msg) {
+        return Result<void>::failure(errAtLine(ln, msg));
+    }
+
+    // define space <name> [type=T] [size=N] [wordsize=N] [default] ;
+    Result<void> parseSpaceDef(size_t i) {
+        const Line& open = lines_[i];
+        std::string text, err;
+        if (!collectStatement(i, text, err)) return failV(open, err);
+        auto toks = splitStmtTokens(text);
+        if (toks.size() < 3 || toks[0] != "define" || toks[1] != "space")
+            return failV(open, "malformed 'define space' statement");
+        std::string name = unquote(toks[2]);
+        if (!validName(name))
+            return failV(open, "invalid space name '" + name + "'");
+        if (spec_->spaceByName(name))
+            return failV(open, "duplicate space '" + name + "'");
+
+        SleighSpace sp;
+        sp.name = name;
+        sp.type = SpaceType::Ram;  // Ghidra default: ramtype
+        sp.line = open.number;
+        sp.file = open.file;
+        bool seenType = false, seenSize = false, seenWord = false,
+             seenDefault = false;
+        size_t k = 3;
+        while (k < toks.size()) {
+            const std::string& a = toks[k];
+            if (a == "default") {
+                if (seenDefault)
+                    return failV(open, "duplicate 'default' in space '" +
+                                          name + "'");
+                seenDefault = true;
+                sp.isDefault = true;
+                ++k;
+                continue;
+            }
+            if (a == "type" || a == "size" || a == "wordsize") {
+                if (k + 2 >= toks.size() || toks[k + 1] != "=")
+                    return failV(open, "space attribute '" + a +
+                                          "' needs '= <value>'");
+                std::string val = unquote(toks[k + 2]);
+                if (a == "type") {
+                    if (seenType)
+                        return failV(open, "duplicate 'type' in space '" +
+                                              name + "'");
+                    seenType = true;
+                    sp.typeName = val;
+                    // Accept the real *_space spellings plus short forms.
+                    static const std::unordered_map<std::string, SpaceType>
+                        kTypes = {
+                            {"ram_space", SpaceType::Ram},
+                            {"register_space", SpaceType::Register},
+                            {"const_space", SpaceType::Const},
+                            {"unique_space", SpaceType::Unique},
+                            {"rom_space", SpaceType::Other},
+                            {"stack_space", SpaceType::Other},
+                            {"other_space", SpaceType::Other},
+                            {"ram", SpaceType::Ram},
+                            {"register", SpaceType::Register},
+                            {"const", SpaceType::Const},
+                            {"unique", SpaceType::Unique},
+                        };
+                    auto it = kTypes.find(val);
+                    if (it == kTypes.end())
+                        return failV(
+                            open, "unknown space type '" + val +
+                                      "' (expected ram_space|"
+                                      "register_space|const_space|"
+                                      "unique_space|...)");
+                    sp.type = it->second;
+                } else {
+                    uint64_t v;
+                    if (!parseUintOrMacro(val, open, v, err))
+                        return failV(open, err);
+                    if (v == 0 || v > 64)
+                        return failV(open, "space '" + name + "' " + a +
+                                              " must be 1..64 bytes");
+                    if (a == "size") {
+                        if (seenSize)
+                            return failV(open, "duplicate 'size' in space '" +
+                                                  name + "'");
+                        seenSize = true;
+                        sp.addrSizeBytes = static_cast<uint32_t>(v);
+                    } else {
+                        if (seenWord)
+                            return failV(open,
+                                         "duplicate 'wordsize' in space '" +
+                                             name + "'");
+                        seenWord = true;
+                        sp.wordSizeBytes = static_cast<uint32_t>(v);
+                    }
+                }
+                k += 3;
+                continue;
+            }
+            return failV(open, "unknown space attribute '" + a + "'");
+        }
+        spec_->spaces.push_back(std::move(sp));
+        return Result<void>::success();
+    }
+
+    // define <spaceName> offset=<n> size=<n> <namelist> ;
+    // namelist = single name | '[' name ... ']' ('_' = gap).
+    Result<void> parseRegisterDef(size_t i) {
+        const Line& open = lines_[i];
+        std::string text, err;
+        if (!collectStatement(i, text, err)) return failV(open, err);
+        auto toks = splitStmtTokens(text);
+        // define <space> offset = N size = N namelist...
+        if (toks.size() < 8 || toks[0] != "define" ||
+            toks[2] != "offset" || toks[3] != "=" || toks[5] != "size" ||
+            toks[6] != "=")
+            return failV(open,
+                         "expected 'define <space> offset = <n> size = "
+                         "<n> <names> ;'");
+        std::string spaceName = unquote(toks[1]);
+        const SleighSpace* space = spec_->spaceByName(spaceName);
+        if (!space)
+            return failV(open, "unknown space '" + spaceName +
+                                  "' (declare it with 'define space' "
+                                  "first)");
+        uint64_t off, sz;
+        if (!parseUintOrMacro(unquote(toks[4]), open, off, err))
+            return failV(open, err);
+        if (!parseUintOrMacro(unquote(toks[7]), open, sz, err))
+            return failV(open, err);
+        if (sz == 0 || sz > 64)
+            return failV(open, "register size must be 1..64 bytes");
+
+        // namelist: toks[8..]
+        size_t k = 8;
+        bool bracketed = false;
+        if (k < toks.size() && toks[k] == "[") {
+            bracketed = true;
+            ++k;
+        }
+        std::vector<std::string> names;
+        bool closed = false;
+        for (; k < toks.size(); ++k) {
+            if (toks[k] == "]") {
+                closed = true;
+                ++k;
+                break;
+            }
+            names.push_back(unquote(toks[k]));
+        }
+        if (bracketed && !closed)
+            return failV(open, "unterminated '[' register list");
+        if (k != toks.size())
+            return failV(open, "trailing tokens after register list");
+        if (!bracketed && names.size() != 1)
+            return failV(open,
+                         "register name list must be '[ name ... ]' or a "
+                         "single name");
+        if (names.empty())
+            return failV(open, "register definition has no names");
+
+        uint64_t cur = off;
+        for (const auto& raw : names) {
+            if (raw == "_") {  // gap: consumes a slot, defines nothing
+                if (cur > UINT64_MAX - sz)
+                    return failV(open, "register offset overflow");
+                cur += sz;
+                continue;
+            }
+            if (!validName(raw))
+                return failV(open, "invalid register name '" + raw + "'");
+            if (spec_->registers.size() >= 65536)
+                return failV(open, "too many registers (>65536)");
+            SleighRegister r;
+            r.name = raw;
+            r.space = space->name;
+            r.offset = cur;
+            r.sizeBytes = static_cast<uint32_t>(sz);
+            r.irId = kSleighRegIdBase +
+                     static_cast<uint32_t>(spec_->registers.size());
+            r.line = open.number;
+            r.file = open.file;
+            spec_->registers.push_back(std::move(r));
+            if (cur > UINT64_MAX - sz)
+                return failV(open, "register offset overflow");
+            cur += sz;
+        }
+        return Result<void>::success();
+    }
+
+    // define context <varnode> <field>=(<lo>,<hi>) [signed|noflow|hex|
+    // dec] ... ;   — context bit-fields packed in one varnode.
+    Result<void> parseContextDef(size_t i) {
+        const Line& open = lines_[i];
+        std::string text, err;
+        if (!collectStatement(i, text, err)) return failV(open, err);
+        auto toks = splitStmtTokens(text);
+        if (toks.size() < 3 || toks[0] != "define" || toks[1] != "context")
+            return failV(open, "malformed 'define context' statement");
+        SleighContextDef cd;
+        cd.registerName = unquote(toks[2]);
+        if (cd.registerName.empty())
+            return failV(open, "'define context' needs a varnode name");
+        cd.line = open.number;
+        cd.file = open.file;
+        size_t k = 3;
+        while (k < toks.size()) {
+            // <name> = ( <lo> , <hi> ) [qualifiers]
+            std::string fname = unquote(toks[k]);
+            if (!validName(fname))
+                return failV(open, "invalid context field name '" + fname +
+                                      "'");
+            if (k + 6 >= toks.size() || toks[k + 1] != "=" ||
+                toks[k + 2] != "(" || toks[k + 4] != "," ||
+                toks[k + 6] != ")")
+                return failV(open, "context field '" + fname +
+                                      "' must be 'name = (lo, hi)'");
+            uint64_t lo, hi;
+            if (!parseUintOrMacro(unquote(toks[k + 3]), open, lo, err))
+                return failV(open, err);
+            if (!parseUintOrMacro(unquote(toks[k + 5]), open, hi, err))
+                return failV(open, err);
+            if (lo > hi || hi > 0x100000)
+                return failV(open, "bad bit range (" +
+                                      std::to_string(lo) + "," +
+                                      std::to_string(hi) + ") for context "
+                                      "field '" + fname + "'");
+            SleighContextField f;
+            f.name = fname;
+            f.lowBit = static_cast<uint32_t>(lo);
+            f.highBit = static_cast<uint32_t>(hi);
+            f.flow = true;
+            f.hex = true;
+            k += 7;
+            // Optional qualifiers: signed / noflow / hex / dec
+            for (;;) {
+                if (k >= toks.size()) break;
+                const std::string& q = toks[k];
+                if (q == "signed") f.signExt = true;
+                else if (q == "noflow") f.flow = false;
+                else if (q == "hex") f.hex = true;
+                else if (q == "dec") f.hex = false;
+                else break;
+                ++k;
+            }
+            cd.fields.push_back(std::move(f));
+        }
+        if (cd.fields.empty())
+            return failV(open, "'define context' has no context fields");
+        spec_->contexts.push_back(std::move(cd));
+        return Result<void>::success();
+    }
+
+    // attach variables <fieldlist> <registerlist> ;
+    // Each list is a single name or '[ name ... ]'; entries pair
+    // positionally (field/operand name -> register name). '_' entries in
+    // the register list are skipped.
+    Result<void> parseAttachVars(size_t i) {
+        const Line& open = lines_[i];
+        std::string text, err;
+        if (!collectStatement(i, text, err)) return failV(open, err);
+        auto toks = splitStmtTokens(text);
+        // attach variables <listA> <listB>
+        if (toks.size() < 4 || toks[0] != "attach" || toks[1] != "variables")
+            return failV(open,
+                         "only 'attach variables <fields> <regs> ;' is "
+                         "supported ('attach names'/'attach values' are "
+                         "not)");
+        auto parseNameList = [&](size_t& k,
+                                 std::vector<std::string>& out,
+                                 const char* what) -> Result<void> {
+            out.clear();
+            if (k >= toks.size())
+                return failV(open, std::string("missing ") + what);
+            if (toks[k] == "[") {
+                ++k;
+                while (k < toks.size() && toks[k] != "]") {
+                    out.push_back(unquote(toks[k]));
+                    ++k;
+                }
+                if (k >= toks.size())
+                    return failV(open, "unterminated '[' " +
+                                          std::string(what) + " list");
+                ++k;  // consume ']'
+            } else {
+                out.push_back(unquote(toks[k]));
+                ++k;
+            }
+            return Result<void>::success();
+        };
+        std::vector<std::string> fields, regs;
+        size_t k = 2;
+        auto r1 = parseNameList(k, fields, "field");
+        if (!r1.ok) return r1;
+        auto r2 = parseNameList(k, regs, "register");
+        if (!r2.ok) return r2;
+        if (k != toks.size())
+            return failV(open, "trailing tokens in 'attach variables'");
+        if (fields.empty() || regs.empty())
+            return failV(open, "'attach variables' lists must be nonempty");
+        if (fields.size() != regs.size())
+            return failV(open, "'attach variables' field/register lists "
+                                  "must have equal length");
+        for (size_t n = 0; n < fields.size(); ++n) {
+            if (fields[n] == "_")
+                return failV(open, "'_' is not valid in the field list");
+            if (!validName(fields[n]))
+                return failV(open, "invalid field name '" + fields[n] + "'");
+            if (regs[n] == "_") continue;  // gap: no binding
+            if (!validName(regs[n]))
+                return failV(open, "invalid register name '" + regs[n] +
+                                      "'");
+            spec_->varAttach.emplace_back(fields[n], regs[n]);
+        }
+        return Result<void>::success();
+    }
+
     // Merge operand vars + declared vars, resolve all identifiers.
     // Called once per constructor after the whole spec is parsed.
     //
@@ -1461,6 +1949,53 @@ private:
             return Result<void>::success();
         };
 
+        // v3 register binding helpers. A 'reg <field>' operand resolves
+        // to a real SleighRegister by (1) 'attach variables' field->
+        // register mapping (explicit binding wins), then (2) field name
+        // == register name. Additionally, an 'attach variables' entry
+        // ALONE makes the operand a register reference even without the
+        // 'reg' marker — that is the real SLEIGH semantics (fields are
+        // integers unless attached to varnodes). Bound vars take the
+        // register's declared size (clamped to the 16-byte LOAD/STORE
+        // width ceiling); unbound operands keep the v2 synthetic-id +
+        // addrBits/8 behavior.
+        auto attachRegIndex = [&](const std::string& fname) -> int32_t {
+            for (const auto& pr : spec.varAttach)
+                if (pr.first == fname)
+                    return spec.registerIndexByName(pr.second);
+            return -1;
+        };
+        auto regIndexForField = [&](const std::string& fname) -> int32_t {
+            int32_t ri = attachRegIndex(fname);
+            if (ri >= 0) return ri;
+            return spec.registerIndexByName(fname);
+        };
+        auto boundRegSize = [&](int32_t ri) -> uint32_t {
+            uint32_t sz = spec.registers[static_cast<size_t>(ri)].sizeBytes;
+            if (sz == 0) return addrBytes;
+            return std::min<uint32_t>(sz, 16);
+        };
+        // Append (or reuse — callers check varIndex first) a var bound to
+        // a defined register. Returns the vars index.
+        auto addRegisterVar = [&](const std::string& name, int32_t ri,
+                                  int32_t& outIdx) -> Result<void> {
+            if (ctor.vars.size() >= 500) {
+                return Result<void>::failure(errAtLoc(
+                    ctor.file, ctor.line,
+                    "constructor '" + ctor.name +
+                        "' has too many variables (>500)"));
+            }
+            PCtorVar v;
+            v.name = name;
+            v.kind = PVarKind::Register;
+            v.regIndex = ri;
+            v.sizeBytes = boundRegSize(ri);
+            outIdx = static_cast<int32_t>(ctor.vars.size());
+            varIndex.emplace(name, outIdx);
+            ctor.vars.push_back(std::move(v));
+            return Result<void>::success();
+        };
+
         // 1. Operand vars (pattern field order).
         for (size_t k = 0; k < pat->operandFields.size(); ++k) {
             const std::string& fname = pat->operandFields[k];
@@ -1468,12 +2003,22 @@ private:
             v.name = fname;
             v.operandIndex = static_cast<int32_t>(k);
             v.fieldName = fname;
-            bool isReg = std::find(pat->regFields.begin(),
-                                   pat->regFields.end(),
-                                   fname) != pat->regFields.end();
-            if (isReg) {
+            bool markedReg = std::find(pat->regFields.begin(),
+                                       pat->regFields.end(),
+                                       fname) != pat->regFields.end();
+            // 'reg <field>' marker: bind by attach-then-name, falling
+            // back to a synthetic id when nothing resolves. 'attach
+            // variables' alone (no marker) also yields a register ref
+            // when the attached register name resolves.
+            int32_t ri = markedReg ? regIndexForField(fname)
+                                   : attachRegIndex(fname);
+            if (markedReg || ri >= 0) {
                 v.kind = PVarKind::OperandReg;
                 v.sizeBytes = addrBytes;
+                if (ri >= 0) {
+                    v.regIndex = ri;
+                    v.sizeBytes = boundRegSize(ri);
+                }
             } else {
                 v.kind = PVarKind::OperandImm;
                 v.sizeBytes = addrBytes;
@@ -1528,6 +2073,18 @@ private:
                 out.name.clear();
                 return Result<void>::success();
             }
+            // v3: a name matching a defined register becomes a var bound
+            // to that register's real IR id (PVarKind::Register).
+            int32_t ri = spec.registerIndexByName(name);
+            if (ri >= 0) {
+                int32_t idx = -1;
+                auto r = addRegisterVar(name, ri, idx);
+                if (!r.ok) return r;
+                out.kind = PArg::Kind::Var;
+                out.var = idx;
+                out.name.clear();
+                return Result<void>::success();
+            }
             if (ctorNames.count(name)) {
                 out.kind = PArg::Kind::UserOp;
                 out.name = name;
@@ -1572,6 +2129,16 @@ private:
             auto vit = varIndex.find(name);
             if (vit != varIndex.end()) {
                 out = vit->second;
+                return Result<void>::success();
+            }
+            // v3: assignment to a defined register name binds to the
+            // real register (e.g. `r0 = INT_ADD(r1, r2)`).
+            int32_t ri = spec.registerIndexByName(name);
+            if (ri >= 0) {
+                int32_t idx = -1;
+                auto r = addRegisterVar(name, ri, idx);
+                if (!r.ok) return r;
+                out = idx;
                 return Result<void>::success();
             }
             // Implicit temp, addrBits-sized.
@@ -1654,6 +2221,35 @@ const ConstructorDef* SleighSpec::constructorByName(
     return nullptr;
 }
 
+const SleighSpace* SleighSpec::spaceByName(std::string_view name) const {
+    for (const auto& s : spaces)
+        if (s.name == name) return &s;
+    return nullptr;
+}
+
+int32_t SleighSpec::registerIndexByName(std::string_view name) const {
+    // Prefer registers living in a register-type space; otherwise the
+    // first declaration wins (overlapping same-name varnodes are legal
+    // in SLEIGH — e.g. x86 eflags/rflags — so this is a documented,
+    // deterministic choice, not an error).
+    int32_t fallback = -1;
+    for (size_t i = 0; i < registers.size(); ++i) {
+        const SleighRegister& r = registers[i];
+        if (r.name != name) continue;
+        if (fallback < 0) fallback = static_cast<int32_t>(i);
+        const SleighSpace* sp = spaceByName(r.space);
+        if (sp && sp->type == SpaceType::Register)
+            return static_cast<int32_t>(i);
+    }
+    return fallback;
+}
+
+const SleighRegister* SleighSpec::registerByName(
+    std::string_view name) const {
+    int32_t i = registerIndexByName(name);
+    return i < 0 ? nullptr : &registers[static_cast<size_t>(i)];
+}
+
 bool SleighSpec::decode(std::span<const uint8_t> bytes,
                         SleighDecode& out) const {
     for (const auto& pat : patterns) {
@@ -1717,9 +2313,16 @@ ArchInfo SleighSpec::archInfo() const {
     a.id = ArchId::SLEIGH;
     a.addrBits = static_cast<uint8_t>(addrBits);
     a.name = "sleigh";
-    // Empty RegisterFile / CallingConv: v1 specs declare neither (see
-    // header ROADMAP item 1). Generic `reg != 0` tests stay safe because
-    // the file is empty rather than containing id 0.
+    // v3: 'define register' varnodes become real RegisterFile entries
+    // (id = kSleighRegIdBase + declaration index, integer file — SLEIGH
+    // varnodes carry no type info in this subset). Empty for specs
+    // without register declarations, preserving v2 behavior. Entries
+    // are already sorted by id (irId assigned sequentially).
+    a.regs.entries.reserve(registers.size());
+    for (const auto& r : registers)
+        a.regs.entries.push_back({r.irId, r.name, false});
+    // CallingConv stays empty: .cspec files (arg regs, sp, ra) are a
+    // separate Ghidra artifact not covered by this subset.
     return a;
 }
 

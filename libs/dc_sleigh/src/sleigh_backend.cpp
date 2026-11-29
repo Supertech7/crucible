@@ -70,9 +70,13 @@ struct TranslateCtx {
     }
 };
 
-// Synthetic register id for a constructor var (see sleigh.hpp doc).
-// Returns 0 and sets *bad for OperandImm (not a register).
-uint32_t varRegId(const ConstructorDef& ctor, int32_t varIdx, bool& bad) {
+// Register id for a constructor var. OperandReg/Register vars bound to
+// a 'define register' varnode (regIndex >= 0) return that register's
+// real IR id (kSleighRegIdBase+n, listed in ArchInfo::regs); unbound
+// vars keep the v2 synthetic bases. Returns 0 and sets *bad for
+// OperandImm (not a register) and out-of-range indices.
+uint32_t varRegId(const SleighSpec& spec, const ConstructorDef& ctor,
+                  int32_t varIdx, bool& bad) {
     bad = false;
     if (varIdx < 0 ||
         varIdx >= static_cast<int32_t>(ctor.vars.size())) {
@@ -82,8 +86,21 @@ uint32_t varRegId(const ConstructorDef& ctor, int32_t varIdx, bool& bad) {
     const PCtorVar& v = ctor.vars[static_cast<size_t>(varIdx)];
     switch (v.kind) {
         case PVarKind::OperandReg:
+            if (v.regIndex >= 0 &&
+                v.regIndex <
+                    static_cast<int32_t>(spec.registers.size()))
+                return spec.registers[static_cast<size_t>(v.regIndex)]
+                    .irId;
             return kSleighOperandRegBase +
                    static_cast<uint32_t>(v.operandIndex);
+        case PVarKind::Register:
+            if (v.regIndex >= 0 &&
+                v.regIndex <
+                    static_cast<int32_t>(spec.registers.size()))
+                return spec.registers[static_cast<size_t>(v.regIndex)]
+                    .irId;
+            bad = true;
+            return 0;
         case PVarKind::Local:
             return kSleighLocalRegBase + static_cast<uint32_t>(varIdx);
         case PVarKind::Temp:
@@ -112,10 +129,14 @@ ExprPtr translateExpr(TranslateCtx& cx, const PExpr& ex, const PStmt& st,
 ExprPtr varExpr(TranslateCtx& cx, int32_t varIdx, const PStmt& st) {
     const PCtorVar& v = cx.ctor.vars[static_cast<size_t>(varIdx)];
     switch (v.kind) {
-        case PVarKind::OperandReg: {
+        case PVarKind::OperandReg:
+        case PVarKind::Register: {
             bool bad;
-            uint32_t id = varRegId(cx.ctor, varIdx, bad);
-            (void)bad;
+            uint32_t id = varRegId(cx.spec, cx.ctor, varIdx, bad);
+            if (bad) {
+                cx.fail(st, "internal: bad register var");
+                return nullptr;
+            }
             return Expr::makeReg(id);
         }
         case PVarKind::OperandImm: {
@@ -130,7 +151,7 @@ ExprPtr varExpr(TranslateCtx& cx, int32_t varIdx, const PStmt& st) {
         case PVarKind::Local:
         case PVarKind::Temp: {
             bool bad;
-            uint32_t id = varRegId(cx.ctor, varIdx, bad);
+            uint32_t id = varRegId(cx.spec, cx.ctor, varIdx, bad);
             if (bad) {
                 cx.fail(st, "internal: bad var index");
                 return nullptr;
@@ -342,7 +363,7 @@ void translateStmt(TranslateCtx& cx, const PStmt& st) {
             ExprPtr val = translateExpr(cx, st.expr, st, v.sizeBytes, true);
             if (cx.failed() || !val) return;
             bool bad;
-            uint32_t id = varRegId(cx.ctor, st.dst, bad);
+            uint32_t id = varRegId(cx.spec, cx.ctor, st.dst, bad);
             if (bad) {
                 cx.fail(st, "cannot assign to immediate operand '" +
                                v.name + "'");
@@ -362,7 +383,7 @@ void translateStmt(TranslateCtx& cx, const PStmt& st) {
             ExprPtr val = translateExpr(cx, st.expr, st, v.sizeBytes, true);
             if (cx.failed() || !val) return;
             bool bad;
-            uint32_t id = varRegId(cx.ctor, st.dst, bad);
+            uint32_t id = varRegId(cx.spec, cx.ctor, st.dst, bad);
             if (bad) {
                 cx.fail(st, "cannot assign to immediate operand '" +
                                v.name + "'");
