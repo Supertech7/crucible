@@ -3804,6 +3804,12 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                                                        cu.typedefs);
                             lv.isParam = true;
                             lv.paramIndex = static_cast<int>(f.params.size());
+                            // For params structName/structMembers hold the
+                            // pointee layout (`struct S *p` params); expose
+                            // it uniformly under pointee* so pointer locals
+                            // and param home slots share one merge path.
+                            lv.pointeeName = prm.structName;
+                            lv.pointeeMembers = prm.structMembers;
                             f.locals.push_back(std::move(lv));
                         }
                     }
@@ -3894,6 +3900,21 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                             base.structSize = static_cast<int>(bs->second.u);
                         base.type = "struct " + base.structName;
                         base.width = base.structSize;
+                    } else {
+                        // Pointer-to-aggregate local (`struct S *p`): keep
+                        // the pointee's member layout so accesses through
+                        // the slot's loaded value print `p->member`.
+                        // resolveType already spelled the pointer type
+                        // canonically (`int32_t *`), so the aggregate
+                        // identity survives only on the DIE.
+                        const Die* pd = structPointee(cu, tref);
+                        if (pd) {
+                            collectAggregateMembers(cu, *pd,
+                                                    base.pointeeMembers);
+                            if (!base.pointeeMembers.empty())
+                                base.pointeeName =
+                                    aggregateLayoutName(cu, *pd);
+                        }
                     }
                     std::vector<LocCand> cands;
                     collectLocSlots(cu, loc->second, f.lowPc, fnEnd,

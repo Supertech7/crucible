@@ -961,6 +961,34 @@ inline bool dwarfStructOverrideForSpelling(const dc::DwarfTypes& dt,
     return !out.members.empty();
 }
 
+// Appends DWARF member layouts to `so.members` in StructOverride shape
+// with the same sanitize+dedup the param/local paths apply: `p.x`
+// resolves to the first `x` in the emitted struct, so a repeated name at
+// a different offset would misname. Shared by the DWARF pointer-local
+// merge in imagepipe.cpp/pipeline.cpp so the slot-keyed and register
+// paths cannot drift apart. Caller sets `so.name` (and may pre-seed
+// `so.members`; dedup still applies to those).
+inline void appendDwarfStructMembers(
+    dc::StructOverride& so,
+    const std::vector<dc::DwarfMember>& members) {
+    std::unordered_set<std::string> memberNames;
+    for (const auto& existing : so.members) memberNames.insert(existing.name);
+    for (const auto& m : members) {
+        dc::StructMemberOverride mo;
+        std::string mn = dc::sanitizeName(m.name);
+        const std::string base = mn;
+        for (int k = 2; !memberNames.insert(mn).second; ++k)
+            mn = base + "_" + std::to_string(k);
+        mo.name = mn;
+        mo.offset = m.offset;
+        mo.width = m.width;
+        mo.type = m.type;
+        mo.bitOffset = m.bitOffset;
+        mo.bitSize = m.bitSize;
+        so.members.push_back(std::move(mo));
+    }
+}
+
 // SIG grammar parser shared by --type (pipeline.cpp/imagepipe.cpp) and
 // --db-decompile retype blobs (dbemit.cpp):
 // `void` | TYPE | TYPE(p0,p1,...) | void(...)`. When `vocab` is given,

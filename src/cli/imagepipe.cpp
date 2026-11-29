@@ -1645,6 +1645,18 @@ int runImagePipeline(const CliOptions& opt,
                         reg == arch.conv.zeroReg ||
                         reg == arch.conv.framePointer)
                         continue;
+                    // Pointer-to-aggregate local living in a register
+                    // for the whole function: the pointee layout names
+                    // `reg->member` accesses directly — same shape as
+                    // the ABI-register param overrides above.
+                    if (!lv.pointeeName.empty() &&
+                        !structOverrides[addr].count(reg)) {
+                        dc::StructOverride so;
+                        so.name = sanitizeName(lv.pointeeName);
+                        appendDwarfStructMembers(so, lv.pointeeMembers);
+                        if (!so.members.empty())
+                            structOverrides[addr][reg] = std::move(so);
+                    }
                     const std::string nm = sanitizeName(lv.name);
                     if (nm.empty() || nameClash(nm) || slotUsed.count(nm))
                         continue;
@@ -1702,6 +1714,21 @@ int runImagePipeline(const CliOptions& opt,
                 }
                 slotUsed.insert(fs.name);
                 emittedSlots.insert(fs.name);
+                // Pointer-to-aggregate local (`struct S *p`): the
+                // pointee layout rides a slot-keyed override —
+                // recoverStructs resolves which registers provably load
+                // this fbreg slot and applies the layout to their
+                // `->member` accesses.
+                if (!lv.pointeeName.empty()) {
+                    const uint32_t skey = dc::dwarfPtrSlotKey(lv.fbreg);
+                    if (!structOverrides[addr].count(skey)) {
+                        dc::StructOverride so;
+                        so.name = sanitizeName(lv.pointeeName);
+                        appendDwarfStructMembers(so, lv.pointeeMembers);
+                        if (!so.members.empty())
+                            structOverrides[addr][skey] = std::move(so);
+                    }
+                }
                 frameSlots[addr].push_back(std::move(fs));
             }
         }

@@ -70,6 +70,15 @@ struct DwarfLocal {
     std::string structName;
     std::vector<DwarfMember> structMembers;
     int structSize = 0;
+    // Pointer-to-aggregate local (`struct S *p` declared as a local, not
+    // a parameter): the pointee's member layout so accesses through the
+    // slot's loaded value can print `p->member`. Populated only when the
+    // local's type is a pointer whose target resolves to an aggregate
+    // DIE — distinct from structName/structMembers, which describe
+    // by-value aggregate locals. Anonymous aggregates get the same
+    // synthetic `__anon_<off>` layout tag DwarfParam uses.
+    std::string pointeeName;
+    std::vector<DwarfMember> pointeeMembers;
 };
 
 // One row of the .debug_line line-number program: a machine address mapped
@@ -260,6 +269,21 @@ struct DwarfTypes {
         return it == byName.end() ? nullptr : &it->second;
     }
 };
+
+// StructOverrides key encoding for pointer-to-aggregate LOCALS. The
+// per-function inner map is keyed by register id for parameter
+// aggregates; a frame-slot local has no register until the emitter
+// resolves which register(s) load the slot, so its pointee layout is
+// planted under a slot key instead: dwarfPtrSlotKey(fbreg) sets the top
+// bit — unreachable by real register ids (ABI regs, 0x100+ frame
+// pseudos, 0x2000+ SSA versions all stay far below 2^31). recoverStructs
+// decodes the key back to the fbreg and applies the layout to every
+// register provably defined by a load of that slot. fbreg is a stack
+// displacement taken mod 2^32, so any int64 offset maps injectively
+// over the int32 range real slots occupy.
+inline uint32_t dwarfPtrSlotKey(int64_t fbreg) {
+    return 0x80000000u + static_cast<uint32_t>(fbreg);
+}
 
 // One DIE candidate recovered from the DWARF5 .debug_names accelerator
 // index. `cuOffset` is the .debug_info offset of the containing unit's

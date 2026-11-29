@@ -1481,6 +1481,19 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                 // ABI arg registers already carry parameter names, and a
                 // register claimed by an earlier local/param is skipped.
                 if (lv.reg >= 0 && !lv.isParam) {
+                    // Pointer-to-aggregate local living in a register
+                    // for the whole function: the pointee layout names
+                    // `reg->member` accesses directly — same shape as
+                    // the ABI-register param overrides above.
+                    const uint32_t lreg = static_cast<uint32_t>(lv.reg);
+                    if (!lv.pointeeName.empty() &&
+                        !structOverrides[addr].count(lreg)) {
+                        dc::StructOverride so;
+                        so.name = dc::sanitizeName(lv.pointeeName);
+                        appendDwarfStructMembers(so, lv.pointeeMembers);
+                        if (!so.members.empty())
+                            structOverrides[addr][lreg] = std::move(so);
+                    }
                     const std::string nm = dc::sanitizeName(lv.name);
                     if (nm.empty() || abiRegSpellings().count(nm) ||
                         slotUsed.count(nm) || isGeneratedSymbolName(nm))
@@ -1541,6 +1554,21 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                 }
                 slotUsed.insert(fs.name);
                 emittedSlots.insert(fs.name);
+                // Pointer-to-aggregate local (`struct S *p`): the
+                // pointee layout rides a slot-keyed override —
+                // recoverStructs resolves which registers provably load
+                // this fbreg slot and applies the layout to their
+                // `->member` accesses.
+                if (!lv.pointeeName.empty()) {
+                    const uint32_t skey = dc::dwarfPtrSlotKey(lv.fbreg);
+                    if (!structOverrides[addr].count(skey)) {
+                        dc::StructOverride so;
+                        so.name = dc::sanitizeName(lv.pointeeName);
+                        appendDwarfStructMembers(so, lv.pointeeMembers);
+                        if (!so.members.empty())
+                            structOverrides[addr][skey] = std::move(so);
+                    }
+                }
                 frameSlots[addr].push_back(std::move(fs));
             }
         }

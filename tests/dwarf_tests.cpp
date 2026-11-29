@@ -4356,6 +4356,187 @@ void testDwarfTypedefs() {
           mhDecl < haDecl);
 }
 
+// ---- Pointer-to-aggregate locals (DW_TAG_variable `struct S *p`) --------
+//
+// A pointer-typed local keeps the pointee's member layout on
+// DwarfLocal::pointeeName/pointeeMembers — distinct from the by-value
+// aggregate structName/structMembers path. The CLI merge plants it as a
+// slot-keyed StructOverride (dwarfPtrSlotKey(fbreg)); recoverStructs
+// resolves the registers that provably load the slot and prints
+// `p->member` for accesses through them.
+
+struct PtrLocalStrs {
+    std::vector<uint8_t> b;
+    uint32_t testC = 0, intT = 0, point = 0, x = 0, y = 0, p = 0;
+    PtrLocalStrs() {
+        auto add = [&](const char* s) {
+            const uint32_t off = static_cast<uint32_t>(b.size());
+            for (const char* q = s; *q; ++q)
+                b.push_back(static_cast<uint8_t>(*q));
+            b.push_back(0);
+            return off;
+        };
+        testC = add("test.c"); intT = add("int"); point = add("Point");
+        x = add("x"); y = add("y"); p = add("p");
+    }
+};
+
+// Abbrev (DWARF4): 1 CU(name), 2 subprogram(children: low/high pc),
+// 3 base_type, 4 pointer_type, 5 structure_type(children: name,size),
+// 6 member(name, data_member_location, type), 7 variable(name, type,
+// location exprloc).
+std::vector<uint8_t> makePtrLocalAbbrev() {
+    Buf b;
+    b.uleb(1); b.uleb(0x11); b.u8(1);                    // compile_unit
+    pair(b, 0x03, 0x0e); pair(b, 0, 0);                  // name
+    b.uleb(2); b.uleb(0x2e); b.u8(1);                    // subprogram
+    pair(b, 0x11, 0x01); pair(b, 0x12, 0x06); pair(b, 0, 0);
+    b.uleb(3); b.uleb(0x24); b.u8(0);                    // base_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b); pair(b, 0x3e, 0x0b);
+    pair(b, 0, 0);
+    b.uleb(4); b.uleb(0x0f); b.u8(0);                    // pointer_type
+    pair(b, 0x49, 0x13); pair(b, 0, 0);
+    b.uleb(5); b.uleb(0x13); b.u8(1);                    // structure_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b); pair(b, 0, 0);
+    b.uleb(6); b.uleb(0x0d); b.u8(0);                    // member
+    pair(b, 0x03, 0x0e); pair(b, 0x38, 0x0b); pair(b, 0x49, 0x13);
+    pair(b, 0, 0);
+    b.uleb(7); b.uleb(0x34); b.u8(0);                    // variable
+    pair(b, 0x03, 0x0e); pair(b, 0x49, 0x13); pair(b, 0x02, 0x18);
+    pair(b, 0, 0);
+    b.uleb(0);
+    return b.b;
+}
+
+// One CU: `struct Point { int x @0; int y @4; }` (size 8), `Point *` and
+// subprogram use() at [0x2000,0x2020) with local `p : Point *` at
+// fbreg -36.
+std::vector<uint8_t> makePtrLocalInfo(const PtrLocalStrs& ss) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0); b.u16(4); b.u32(0); b.u8(4);               // v4 header
+    b.uleb(1); b.u32(ss.testC);                          // CU DIE
+    const size_t intDie = b.tell();
+    b.uleb(3); b.u32(ss.intT); b.u8(4); b.u8(5);         // int
+    const size_t ptDie = b.tell();
+    b.uleb(5); b.u32(ss.point); b.u8(8);                 // struct Point
+    b.uleb(6); b.u32(ss.x); b.u8(0);                     // x @ byte 0
+    const size_t xTy = b.tell(); b.u32(0);               // -> int
+    b.uleb(6); b.u32(ss.y); b.u8(4);                     // y @ byte 4
+    const size_t yTy = b.tell(); b.u32(0);               // -> int
+    b.u8(0);                                             // end Point
+    const size_t ptrDie = b.tell();
+    b.uleb(4);                                           // Point *
+    const size_t ptrTy = b.tell(); b.u32(0);             // -> Point
+    // use() with local p : Point * at fbreg -36.
+    b.uleb(2); b.u32(0x2000); b.u32(0x20);
+    b.uleb(7); b.u32(ss.p);
+    const size_t pTy = b.tell(); b.u32(0);               // -> Point *
+    b.uleb(2); b.u8(0x91); b.sleb(-36);                  // loc: fbreg -36
+    b.u8(0);                                             // end use
+    b.u8(0);                                             // end CU
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    b.patch32(xTy, static_cast<uint32_t>(intDie));
+    b.patch32(yTy, static_cast<uint32_t>(intDie));
+    b.patch32(ptrTy, static_cast<uint32_t>(ptDie));
+    b.patch32(pTy, static_cast<uint32_t>(ptrDie));
+    return b.b;
+}
+
+void testPtrLocalMembers() {
+    using namespace dc;
+    const PtrLocalStrs ss;
+    const auto abbrev = makePtrLocalAbbrev();
+    const auto info = makePtrLocalInfo(ss);
+    const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                            {}, {}, {}, {});
+    CHECK(di.ok);
+    const auto fit = di.funcs.find(0x2000);
+    CHECK(fit != di.funcs.end());
+    if (fit == di.funcs.end()) return;
+    const DwarfFunc& f = fit->second;
+    const DwarfLocal* lv = nullptr;
+    for (const DwarfLocal& l : f.locals)
+        if (l.name == "p" && !l.isParam) lv = &l;
+    CHECK(lv != nullptr);
+    if (!lv) return;
+    CHECK(lv->fbreg == -36);
+    CHECK(lv->width == 4);
+    CHECK(lv->type == "int32_t *");
+    CHECK(lv->structName.empty());        // not a by-value aggregate
+    CHECK(lv->structMembers.empty());
+    CHECK(lv->pointeeName == "Point");
+    CHECK(lv->pointeeMembers.size() == 2);
+    if (lv->pointeeMembers.size() == 2) {
+        CHECK(lv->pointeeMembers[0].name == "x");
+        CHECK(lv->pointeeMembers[0].offset == 0);
+        CHECK(lv->pointeeMembers[0].width == 4);
+        CHECK(lv->pointeeMembers[0].type == "int32_t");
+        CHECK(lv->pointeeMembers[1].name == "y");
+        CHECK(lv->pointeeMembers[1].offset == 4);
+        CHECK(lv->pointeeMembers[1].width == 4);
+    }
+
+    // Emit integration: IR shaped like `p = *(s0-36); p->x; p->y = 7;`.
+    // The slot-keyed override (what the CLI merge plants for the DWARF
+    // local) names the member accesses through whichever register loads
+    // the slot; without it the same IR falls back to element indexing.
+    ElfFile emptyElf;
+    Function fn;
+    fn.name = "use";
+    fn.address = 0x2000;
+    fn.entry = 0;
+    BasicBlock blk;
+    blk.id = 0;
+    blk.start = 0x2000;
+    blk.end = 0x2020;
+    const auto slotAddr = [](int64_t off) {
+        return Expr::makeBin(BinOp::Sub, Expr::makeReg(rv::S0),
+                             Expr::makeImm(off));
+    };
+    blk.stmts.push_back(Stmt::makeAssign(
+        rv::A5, Expr::makeLoad(slotAddr(36), 4, true)));   // p = *(s0-36)
+    blk.stmts.push_back(Stmt::makeAssign(
+        rv::A0, Expr::makeLoad(Expr::makeReg(rv::A5), 4, true)));  // p->x
+    blk.stmts.push_back(Stmt::makeStore(
+        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A5),
+                      Expr::makeImm(4)),
+        Expr::makeImm(7), 4));                            // p->y = 7
+    blk.term.kind = TermKind::Return;
+    blk.term.retVal =
+        Expr::makeLoad(Expr::makeReg(rv::A5), 4, true);   // return p->x
+    fn.blocks.push_back(blk);
+    std::vector<Function> fns = {fn};
+
+    StructOverrides sos;
+    StructOverride so;
+    so.name = "Point";
+    so.members = {{"x", 0, 4, "int32_t"}, {"y", 4, 4, "int32_t"}};
+    sos[0x2000][dwarfPtrSlotKey(-36)] = so;
+    FnFrameSlots fs;
+    fs[0x2000] = {FrameSlot{-36, "p", "int32_t *", 4, false}};
+
+    const std::string prog = emitProgram(
+        fns, emptyElf, true, nullptr, &sos, nullptr, &fs, nullptr,
+        nullptr, nullptr, rv32Arch(), nullptr, nullptr, nullptr,
+        &di.types).text;
+    CHECK(prog.find("int32_t * p;") != std::string::npos);
+    CHECK(prog.find("struct __attribute__((packed)) Point") !=
+          std::string::npos);
+    CHECK(prog.find("->x") != std::string::npos);
+    CHECK(prog.find("->y") != std::string::npos);
+    CHECK(prog.find("a5[0]") == std::string::npos);
+
+    // Same IR without the override: uniform int32 accesses degrade to
+    // element indexing, never `->member`.
+    std::vector<Function> fns2 = {fn};
+    const std::string bare = emitProgram(
+        fns2, emptyElf, true, nullptr, nullptr, nullptr, &fs, nullptr,
+        nullptr, nullptr, rv32Arch(), nullptr, nullptr, nullptr,
+        &di.types).text;
+    CHECK(bare.find("->x") == std::string::npos);
+}
+
 int main() {
     testBitfields();
     testPreDwarf5();
@@ -4391,6 +4572,7 @@ int main() {
     testDwarfEnums();
     testAnonAggregates();
     testDwarfTypedefs();
+    testPtrLocalMembers();
     if (failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;

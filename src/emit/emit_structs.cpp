@@ -133,12 +133,77 @@ StructMap recoverStructs(const Function& fn, const TypeMap* types,
         for (const auto& a : b.term.tailArgs) collectExprAccesses(a, acc, 0, arch);
     }
 
+    // Pointer-to-aggregate frame slots: the DWARF merge plants pointee
+    // layouts in `ov` under dwarfPtrSlotKey(fbreg) — top-bit keys no
+    // register id can collide with. A register whose EVERY definition is
+    // a pointer-width load of the same `framePointer ± k` slot provably
+    // carries that slot's pointer, so member accesses through it take
+    // the pointee layout (the local-variable counterpart of the
+    // ABI-register param overrides). Direct register overrides stay
+    // authoritative.
+    std::unordered_map<uint32_t, int64_t> slotPtrRegs;
+    if (ov) {
+        struct SlotDef {
+            bool seen = false;
+            bool ok = true;
+            int64_t fb = 0;
+        };
+        std::unordered_map<uint32_t, SlotDef> defs;
+        const uint32_t ptrBytes =
+            static_cast<uint32_t>(arch.addrBits / 8);
+        for (const auto& b : fn.blocks) {
+            for (const auto& s : b.stmts) {
+                if (s.kind != StmtKind::Assign) continue;
+                int64_t fb = 0;
+                bool isSlot = false;
+                if (s.value && s.value->kind == Expr::Kind::Load &&
+                    s.value->lhs &&
+                    s.value->width == ptrBytes) {
+                    const ExprPtr& a = s.value->lhs;
+                    if (a->kind == Expr::Kind::Bin) {
+                        if (a->binOp == BinOp::Sub && a->lhs && a->rhs &&
+                            a->lhs->kind == Expr::Kind::Reg &&
+                            a->lhs->reg == arch.conv.framePointer &&
+                            a->rhs->kind == Expr::Kind::Imm) {
+                            fb = -a->rhs->imm;
+                            isSlot = true;
+                        } else if (a->binOp == BinOp::Add && a->lhs &&
+                                   a->rhs &&
+                                   a->lhs->kind == Expr::Kind::Reg &&
+                                   a->lhs->reg == arch.conv.framePointer &&
+                                   a->rhs->kind == Expr::Kind::Imm) {
+                            fb = a->rhs->imm;
+                            isSlot = true;
+                        }
+                    }
+                }
+                auto& d = defs[s.dst];
+                const int64_t key = isSlot ? fb : INT64_MIN;
+                if (!d.seen) {
+                    d.seen = true;
+                    d.fb = key;
+                } else if (d.fb != key) {
+                    d.ok = false;
+                }
+            }
+        }
+        for (const auto& [r, d] : defs)
+            if (d.ok && d.fb != INT64_MIN) slotPtrRegs.emplace(r, d.fb);
+    }
+
     StructMap out;
     for (auto& [reg, offs] : acc) {
         const StructOverride* sov = nullptr;
         if (ov) {
             const auto oit = ov->find(reg);
             if (oit != ov->end()) sov = &oit->second;
+        }
+        if (!sov) {
+            const auto lit = slotPtrRegs.find(reg);
+            if (lit != slotPtrRegs.end()) {
+                const auto sit = ov->find(dwarfPtrSlotKey(lit->second));
+                if (sit != ov->end()) sov = &sit->second;
+            }
         }
         struct Cand {
             int64_t off;
