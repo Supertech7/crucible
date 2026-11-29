@@ -576,12 +576,30 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         // the ELF32 path scans exactly what --image would see.
         dc::BinaryImage bimg = dc::BinaryImage::fromElf(*elf);
         int rc = printRttiReport(bimg);
-        // vtable->function decoding section (dc/rtti.cpp). printRttiReport
-        // owns its own scanRtti pass internally; this second scan only
-        // feeds the method-slot formatter (inventory mode, bounded work).
-        std::string methods =
-            dc::formatRttiMethodReport(dc::scanRtti(bimg));
+        // One inventory feeds both the vtable->function decoding section
+        // (dc/rtti.cpp formatRttiMethodReport) and the per-function
+        // this-type attribution below (attributeThisType needs the IR,
+        // so each candidate function is lifted + simplified here —
+        // --rtti is an inventory mode, so this extra per-function work
+        // only runs under the flag).
+        dc::RttiInventory rttiInv = dc::scanRtti(bimg);
+        std::string methods = dc::formatRttiMethodReport(rttiInv);
         if (!methods.empty()) std::cout << methods;
+        if (!rttiInv.vtables.empty()) {
+            std::vector<dc::RttiThisAttribution> attrs;
+            for (const dc::ElfSymbol* sym : functions) {
+                auto fn = dc::buildFunction(*elf, *sym);
+                if (!fn) continue;
+                dc::simplifyFunction(*fn, viewArch);
+                if (auto a =
+                        dc::attributeThisType(*fn, rttiInv, viewArch)) {
+                    a->functionName = sym->name;
+                    attrs.push_back(std::move(*a));
+                }
+            }
+            std::string tt = dc::formatRttiThisTypeReport(attrs);
+            if (!tt.empty()) std::cout << tt;
+        }
         return rc;
     }
 

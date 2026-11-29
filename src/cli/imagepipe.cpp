@@ -1166,11 +1166,30 @@ int runImagePipeline(const CliOptions& opt,
         // (string scan over materialized segments + symbol fold-in +
         // pointer-graph correlation).
         int rc = printRttiReport(img);
-        // vtable->function decoding section (dc/rtti.cpp); second scanRtti
-        // pass only feeds the method-slot formatter (inventory mode).
-        std::string methods =
-            dc::formatRttiMethodReport(dc::scanRtti(img));
+        // One inventory feeds both the vtable->function decoding section
+        // (dc/rtti.cpp formatRttiMethodReport) and the per-function
+        // this-type attribution below: each function symbol is lifted
+        // and simplified so attributeThisType can prove a vtable store
+        // through the entry this-pointer register. --rtti is an
+        // inventory mode, so the extra per-function IR work only runs
+        // under the flag.
+        dc::RttiInventory rttiInv = dc::scanRtti(img);
+        std::string methods = dc::formatRttiMethodReport(rttiInv);
         if (!methods.empty()) std::cout << methods;
+        if (!rttiInv.vtables.empty()) {
+            std::vector<dc::RttiThisAttribution> attrs;
+            for (const ElfSymbol* sym : functions) {
+                auto fn = dc::buildFunction(view, *sym);
+                if (!fn) continue;
+                dc::simplifyFunction(*fn, arch);
+                if (auto a = dc::attributeThisType(*fn, rttiInv, arch)) {
+                    a->functionName = sym->name;
+                    attrs.push_back(std::move(*a));
+                }
+            }
+            std::string tt = dc::formatRttiThisTypeReport(attrs);
+            if (!tt.empty()) std::cout << tt;
+        }
         return rc;
     }
     if (!opt.unpackEntry.empty()) {

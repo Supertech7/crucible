@@ -8,9 +8,11 @@
 #include "dc/demangle.hpp"
 
 #include <iomanip>
+#include <optional>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace dc {
 namespace {
@@ -840,6 +842,176 @@ std::string formatRttiMethodReport(const RttiInventory& inv) {
             }
             os << (e.proven ? "" : "  [heuristic]") << "\n";
         }
+    }
+    return os.str();
+}
+
+// ---------------------------------------------------------------------------
+// Per-function `this`-type attribution — see rtti.hpp for the contract.
+// ---------------------------------------------------------------------------
+namespace {
+
+// One Assign definition site, kept so value resolution can require the
+// definition to sit earlier in the SAME basic block as its use.
+struct ThisDefSite {
+    int block = -1;
+    int stmt = -1;
+    ExprPtr value;
+};
+using ThisDefMap = std::unordered_map<uint32_t, std::vector<ThisDefSite>>;
+
+// True when `e` is exactly `thisReg` or `thisReg + 0` (either operand
+// order). Anything else — a nonzero offset, a different base register,
+// a computed address — is not the vptr slot and is not attributed.
+bool isThisVptrAddr(const ExprPtr& e, uint32_t thisReg) {
+    if (!e) return false;
+    if (e->kind == Expr::Kind::Reg) return e->reg == thisReg;
+    if (e->kind != Expr::Kind::Bin || e->binOp != BinOp::Add) return false;
+    const auto isReg = [&](const ExprPtr& x) {
+        return x && x->kind == Expr::Kind::Reg && x->reg == thisReg;
+    };
+    const auto isZero = [&](const ExprPtr& x) {
+        return x && x->kind == Expr::Kind::Imm && x->imm == 0;
+    };
+    return (isReg(e->lhs) && isZero(e->rhs)) ||
+           (isReg(e->rhs) && isZero(e->lhs));
+}
+
+// Attempts to prove `e` evaluates to a constant at the program point
+// (boundBlock, boundStmtExclusive). Resolution rules — all must hold:
+//   * Imm -> its value (masked to the address width).
+//   * Reg -> the NEAREST preceding Assign of that register inside the
+//     same basic block (defs in other blocks cannot be ordered against
+//     the use without a dominator analysis, so they never resolve).
+//     Recursion is depth-capped.
+//   * Bin(Add/Sub) of two resolvable operands.
+// Everything else (loads, selects, calls, other binops, unresolved or
+// multiply-defined registers) yields nullopt.
+std::optional<uint64_t> resolveThisConst(
+    const ExprPtr& e, const ThisDefMap& defs, int boundBlock,
+    int boundStmt, unsigned depth, uint8_t addrBits) {
+    if (!e || depth > 16) return std::nullopt;
+    switch (e->kind) {
+        case Expr::Kind::Imm:
+            return static_cast<uint64_t>(
+                maskAddr(static_cast<Addr>(e->imm), addrBits));
+        case Expr::Kind::Reg: {
+            const auto it = defs.find(e->reg);
+            if (it == defs.end()) return std::nullopt;
+            // Nearest preceding definition in the bound block.
+            const ThisDefSite* best = nullptr;
+            for (const ThisDefSite& d : it->second) {
+                if (d.block != boundBlock || d.stmt >= boundStmt) continue;
+                if (!best || d.stmt > best->stmt) best = &d;
+            }
+            if (!best) return std::nullopt;
+            return resolveThisConst(best->value, defs, best->block,
+                                    best->stmt, depth + 1, addrBits);
+        }
+        case Expr::Kind::Bin: {
+            if (e->binOp != BinOp::Add && e->binOp != BinOp::Sub)
+                return std::nullopt;
+            auto l = resolveThisConst(e->lhs, defs, boundBlock, boundStmt,
+                                      depth + 1, addrBits);
+            if (!l) return std::nullopt;
+            auto r = resolveThisConst(e->rhs, defs, boundBlock, boundStmt,
+                                      depth + 1, addrBits);
+            if (!r) return std::nullopt;
+            const uint64_t v = e->binOp == BinOp::Add ? *l + *r : *l - *r;
+            return static_cast<uint64_t>(
+                maskAddr(static_cast<Addr>(v), addrBits));
+        }
+        default:
+            return std::nullopt;
+    }
+}
+
+} // namespace
+
+std::optional<RttiThisAttribution> attributeThisType(
+    const Function& fn, const RttiInventory& inv, const ArchInfo& arch) {
+    if (inv.vtables.empty() || fn.blocks.empty()) return std::nullopt;
+    if (arch.conv.intArgRegs.empty()) return std::nullopt;
+    const uint32_t thisReg = arch.conv.intArgRegAt(0);
+    if (thisReg == 0) return std::nullopt;
+    const uint32_t ptrBytes = arch.addrBits / 8;
+    if (ptrBytes != 4 && ptrBytes != 8) return std::nullopt;
+
+    // Index located vtables by address point (first wins — scanRtti
+    // already dedups address points, this is belt-and-braces).
+    std::unordered_map<Addr, const RttiVtableRef*> vtByAp;
+    for (const RttiVtableRef& v : inv.vtables)
+        vtByAp.emplace(v.addressPoint, &v);
+    if (vtByAp.empty()) return std::nullopt;
+
+    // Collect Assign definition sites; bail outright on Call/Syscall —
+    // both can clobber the this register (call result lands in the
+    // return register, syscalls clobber the argument registers), so no
+    // store in the function can be proven to see the entry `this`.
+    ThisDefMap defs;
+    for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+        const BasicBlock& b = fn.blocks[bi];
+        for (size_t si = 0; si < b.stmts.size(); ++si) {
+            const Stmt& s = b.stmts[si];
+            if (s.kind == StmtKind::Assign) {
+                defs[s.dst].push_back(
+                    {static_cast<int>(bi), static_cast<int>(si), s.value});
+            } else if (s.kind == StmtKind::Call ||
+                       s.kind == StmtKind::Syscall) {
+                return std::nullopt;
+            }
+        }
+    }
+    // The this register itself must never be redefined.
+    if (defs.find(thisReg) != defs.end()) return std::nullopt;
+
+    for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+        const BasicBlock& b = fn.blocks[bi];
+        for (size_t si = 0; si < b.stmts.size(); ++si) {
+            const Stmt& s = b.stmts[si];
+            if (s.kind != StmtKind::Store || s.atomic || s.mask ||
+                s.fpSize != 0 || s.width != ptrBytes)
+                continue;
+            if (!isThisVptrAddr(s.addr, thisReg)) continue;
+            auto val = resolveThisConst(s.value, defs, static_cast<int>(bi),
+                                        static_cast<int>(si), 0,
+                                        arch.addrBits);
+            if (!val) continue;
+            const Addr ap = static_cast<Addr>(*val);
+            auto it = vtByAp.find(ap);
+            if (it == vtByAp.end()) continue;
+            const RttiVtableRef& v = *it->second;
+            RttiThisAttribution out;
+            out.function = fn.address;
+            out.vtable = v.addressPoint;
+            out.heuristic = v.heuristic;
+            if (v.typeInfoIndex != ~size_t{0} &&
+                v.typeInfoIndex < inv.names.size()) {
+                const RttiName& n = inv.names[v.typeInfoIndex];
+                out.className = n.demangled.empty() ? n.encoded
+                                                    : n.demangled;
+            }
+            return out;
+        }
+    }
+    return std::nullopt;
+}
+
+std::string formatRttiThisTypeReport(
+    std::span<const RttiThisAttribution> attrs) {
+    if (attrs.empty()) return {};
+    std::ostringstream os;
+    os << "this-type attribution: " << attrs.size()
+       << " function(s) receive a proven `this`\n";
+    for (const RttiThisAttribution& a : attrs) {
+        os << "  0x" << std::hex << std::setw(8) << std::setfill('0')
+           << a.function << std::dec << std::setfill(' ');
+        if (!a.functionName.empty()) os << "  " << a.functionName;
+        os << "  ->  " << (a.className.empty() ? "?" : a.className)
+           << "  [vtable 0x" << std::hex << std::setw(8)
+           << std::setfill('0') << a.vtable << std::dec
+           << std::setfill(' ') << "]"
+           << (a.heuristic ? "  [heuristic vtable]" : "") << "\n";
     }
     return os.str();
 }

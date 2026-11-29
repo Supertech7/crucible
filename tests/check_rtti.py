@@ -127,7 +127,7 @@ def main() -> int:
     proc = run(args.decomp, "--rtti", args.elf)
     check(proc.returncode == 0,
           f"elf --rtti failed rc={proc.returncode}\n{proc.stderr}")
-    # ET_REL synthetic layout: .text @ 0x1000, .rodata @ 0x1010.
+    # ET_REL synthetic layout: .text @ 0x1000 (32 bytes), .rodata @ 0x1020.
     check_inventory(proc.stdout, expect_vtable=True,
                     addr_re=r"0x[0-9a-fA-F]+", label="elf",
                     expect_methods=True, method_syms=("methodA", "methodB"))
@@ -138,12 +138,36 @@ def main() -> int:
     check(re.search(r"-> 0x00001004\s+methodB\s*$", proc.stdout, re.M)
           is not None,
           f"elf: slot1 not attributed to methodB\n{proc.stdout}")
-    # Spot-check absolute addresses: name "1A" sits at .rodata+0 = 0x1010.
-    # (The row continues with the encoded spelling in parens.)
-    check(re.search(r"^0x00001010\s+itanium\s+scan\s+A\b",
+    # Spot-check absolute addresses: name "1A" sits at .rodata+0 = 0x1020
+    # (.text is 32 bytes: 16B of rets + the 16B ctorA, so .rodata moved
+    # from 0x1010 to 0x1020). (The row continues with the encoded
+    # spelling in parens.)
+    check(re.search(r"^0x00001020\s+itanium\s+scan\s+A\b",
                     proc.stdout, re.M) is not None,
-          f"elf: '1A' not at 0x1010\n{proc.stdout}")
+          f"elf: '1A' not at 0x1020\n{proc.stdout}")
     check_hierarchy(proc.stdout, "elf")
+
+    # Per-function this-type attribution: ctorA @ .text+16 = 0x1010
+    # stores A's vtable address point (RODATA+OFF_VT_A+4 = 0x10D4)
+    # through a0 at offset 0 — the proven vptr-store pattern. Exactly
+    # one function may be attributed; methodA/methodB are bare rets.
+    m = re.search(r"this-type attribution: (\d+) function\(s\)",
+                  proc.stdout)
+    check(m is not None,
+          f"elf: missing this-type attribution section\n{proc.stdout}")
+    check(int(m.group(1)) == 1,
+          f"elf: expected 1 this-type attribution, got {m.group(1)}\n"
+          f"{proc.stdout}")
+    check(re.search(
+        r"0x00001010\s+ctorA\s+->\s+A\s+\[vtable 0x000010d4\]",
+        proc.stdout) is not None,
+        f"elf: ctorA -> A attribution missing/misformed\n{proc.stdout}")
+    # Only ctorA may be attributed: the section is the last block of
+    # output, so methodA/methodB must not appear after its header.
+    tail = proc.stdout.split("this-type attribution", 1)[1]
+    check("methodA" not in tail and "methodB" not in tail,
+          f"elf: ret-only functions must not be this-type attributed\n"
+          f"{proc.stdout}")
 
     # ---- --image --raw path (native BinaryImage) ----
     proc = run(args.decomp, "--image", "--raw", "0x8000", "--rtti", args.raw)
@@ -163,6 +187,10 @@ def main() -> int:
     check(re.search(r"-> 0x00008004", proc.stdout) is not None,
           f"raw: slot1 target 0x8004 missing\n{proc.stdout}")
     check_hierarchy(proc.stdout, "raw")
+    # The raw blob carries no code/symbols, so no function can prove a
+    # vptr store: the this-type section must be absent entirely.
+    check("this-type attribution" not in proc.stdout,
+          f"raw: unexpected this-type attribution\n{proc.stdout}")
 
     # ---- negative: unknown option still rejected / missing file errors ----
     proc = run(args.decomp, "--rtti", "/nonexistent/path.bin")

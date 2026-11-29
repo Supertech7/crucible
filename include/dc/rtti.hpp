@@ -50,16 +50,19 @@
 //     target implements the class's virtual at that index — subject only
 //     to the vtable's own provenance (symbol-anchored vs pointer-scan
 //     heuristic). This is the function->class direction of `this`-type
-//     attribution; the reverse direction (which functions receive a
-//     `this` of a given class) needs IR-level this-pointer analysis and
-//     is NOT done here.
+//     attribution.
+//   * Per-function `this`-type attribution (attributeThisType below):
+//     the REVERSE direction — which functions receive a `this` of a
+//     located class — proven at IR level by a vtable-address store
+//     through the entry this-pointer register. Deliberately narrow;
+//     see the proof boundary on attributeThisType.
 //
 // WHAT IS NOT DONE (deferred):
-//   * No per-function `this`-type attribution beyond the vtable-slot
-//     correlation above: nothing links a vtable to a specific decompiled
-//     function's `this` parameter (that requires function-level IR —
-//     e.g. proving a `this` load feeds a known vtable address — which
-//     lives outside this image-level module).
+//   * `this`-type attribution covers ONLY the proven vptr-store
+//     pattern: no this-pointer copies through other registers, no
+//     nonzero-offset (secondary vtable) stores, no functions containing
+//     calls/syscalls, and no `this`-as-receiver-of-resolved-virtual-call
+//     reasoning. Everything else stays unattributed.
 //   * The hierarchy walk covers DIRECT base edges only; vmi
 //     offset/flags bookkeeping is stored raw and secondary-vtable folding
 //     is not attempted. An edge whose kind could not be proven from the
@@ -77,9 +80,11 @@
 // names and pointer correlation over a BinaryImage.
 
 #include "dc/image.hpp"
+#include "dc/ir.hpp"  // Function (this-type attribution input)
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -232,5 +237,66 @@ RttiInventory scanRtti(const BinaryImage& img,
 // content, so callers can print unconditionally. Pure formatting over an
 // existing inventory — performs no scanning.
 std::string formatRttiMethodReport(const RttiInventory& inv);
+
+// ---- per-function `this`-type attribution ----
+//
+// The reverse direction of the vtable->slot correlation above: which
+// functions RECEIVE a `this` of a located class (constructors storing
+// the vptr, and — future work — non-virtual methods reached through a
+// resolved virtual call). This runs on per-function IR (dc::Function),
+// so it lives outside scanRtti: the caller builds the function, runs
+// the usual simplify pass, and calls attributeThisType once per
+// function against an already-computed RttiInventory.
+//
+// PROOF BOUNDARY (deliberately narrow — ambiguous cases return
+// nullopt and stay unattributed):
+//   * The candidate is a non-atomic, unmasked, non-FP Store of pointer
+//     width whose address is exactly the entry this-pointer register
+//     (conv.intArgRegAt(0)) plus offset 0 — the Itanium/MSVC vptr slot.
+//     Stores through a copied/other register, or at a nonzero offset
+//     (secondary vtables, members), are NOT attributed.
+//   * The this register must have NO Assign definition and the
+//     function must contain NO Call or Syscall statement anywhere:
+//     calls return through a0 and syscalls clobber the argument
+//     registers, so either could invalidate "a0 still holds the entry
+//     argument" at the store point. Functions with any call/syscall
+//     are therefore unattributed even when the store textually
+//     precedes them (the pass does no path reasoning).
+//   * The stored value must provably equal a located vtable's address
+//     point: an Imm constant, or a register whose value resolves
+//     through same-block, strictly-earlier Assign definitions (the
+//     nearest preceding definition wins — sound because a block is
+//     straight-line code entered only at its top). Definitions in
+//     other blocks, multiple candidate definitions, loads, selects,
+//     and anything else stay unattributed.
+//   * Only vtables already located by scanRtti count; the class name
+//     comes from the vtable's typeinfo-name link (RttiVtableRef::
+//     typeInfoIndex indexes RttiInventory::names, matching
+//     formatRttiMethodReport). `heuristic` marks vtables found by the
+//     pointer scan rather than a _ZTV symbol.
+struct RttiThisAttribution {
+    Addr function = 0;        // attributed function's entry address
+    Addr vtable = 0;          // vtable address point stored into [this]
+    std::string className;    // demangled class spelling ("?" fallback
+                              // applied by the formatter, not here)
+    bool heuristic = false;   // vtable provenance: pointer-scan heuristic
+    std::string functionName; // display name (caller-filled)
+};
+
+// Returns the attribution for `fn` under the proof boundary above, or
+// nullopt. `fn` need not be simplified first — the resolver handles
+// raw lifted IR — but running simplifyFunction first folds most
+// address constants into Imms and widens coverage.
+std::optional<RttiThisAttribution> attributeThisType(
+    const Function& fn, const RttiInventory& inv,
+    const ArchInfo& arch = rv32Arch());
+
+// Report formatter for a batch of attributions (one per function,
+// typically collected by the --rtti CLI paths). Prints a header plus
+// one "0xFUNC  name -> CLASS  [vtable 0xADDR]" line per entry;
+// returns an empty string when there is nothing to report so callers
+// can print unconditionally.
+std::string formatRttiThisTypeReport(
+    std::span<const RttiThisAttribution> attrs);
 
 } // namespace dc

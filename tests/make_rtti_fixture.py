@@ -14,11 +14,15 @@ Writes two files:
                  payload. Exercises the ELF32 pipeline's
                  BinaryImage::fromElf bridge. ET_REL gives the sections
                  synthetic addresses starting at 0x1000 in section
-                 order: .text -> 0x1000, .rodata -> 0x1010.
+                 order, 4-byte aligned, packed consecutively: .text is
+                 32 bytes -> 0x1000, .rodata -> 0x1020.
 
 The pointer-table layout (relative to the payload base) is identical in
 both files; only the absolute pointer VALUES differ (raw base 0x8000 vs
-ELF .text/.rodata addrs).
+ELF .text/.rodata addrs). In the ELF variant .text is 32 bytes (16
+bytes of rets + the 16-byte ctorA), so .rodata lands at 0x1020 — the
+ctor stores A's vtable address point at RODATA + OFF_VT_A + 4 =
+0x1020 + 0xB4 = 0x10D4.
 """
 
 import struct
@@ -61,6 +65,12 @@ OFF_VT_VMI = 0x108         # fake vtable: [TI_VMI][0]; addr point 0x10C
 # (methodA @ .text+0, methodB @ .text+4) so vtable->function decoding
 # produces proven attributions; the raw variant has no symbols, so its
 # slots must come out heuristic/unnamed.
+#
+# ctorA @ .text+16 is a constructor-shaped function for the per-function
+# this-type attribution: it materializes A's vtable address point
+# (RODATA + OFF_VT_A + 4 = 0x10C4) in t0 and stores it through a0 at
+# offset 0 — the proven `*(this) = &vtable_A` pattern. The raw variant
+# embeds no code, so attribution only ever fires on the ELF path.
 
 SI_NAME = b"N10__cxxabiv120__si_class_type_infoE\x00"
 VMI_NAME = b"N10__cxxabiv121__vmi_class_type_infoE\x00"
@@ -147,9 +157,9 @@ def build_payload(base: int) -> bytes:
 
 def elf_payload() -> bytes:
     """ELF variant: same layout but pointers use ELF addresses
-    (.text @ 0x1000 exec, .rodata @ 0x1010)."""
+    (.text @ 0x1000 exec 32 bytes, .rodata @ 0x1020)."""
     TEXT = 0x1000
-    RODATA = 0x1010
+    RODATA = 0x1020
     buf = bytearray(PAYLOAD_SIZE)
     for off, s in STRINGS:
         buf[off:off + len(s)] = s
@@ -172,11 +182,21 @@ def write_raw(path: Path) -> None:
 
 
 def write_elf32(path: Path) -> None:
-    text = b"\x67\x80\x00\x00" * 4          # 16 bytes: `ret` x4 (RV32)
+    # .text: 16 bytes of `ret` (methodA @ +0, methodB @ +4) then a
+    # 16-byte ctorA @ +16 (0x1010):
+    #   lui  t0, 0x1        ; t0 = 0x1000
+    #   addi t0, t0, 0xD4   ; t0 = 0x10D4 = RODATA + OFF_VT_A + 4
+    #   sw   t0, 0(a0)      ; *(this) = &vtable_A  (vptr store)
+    #   ret
+    text = (b"\x67\x80\x00\x00" * 4 +
+            bytes.fromhex("b7120000") +   # lui  t0, 0x1
+            bytes.fromhex("9382420d") +   # addi t0, t0, 0xD4
+            bytes.fromhex("23205500") +   # sw   t0, 0(a0)
+            bytes.fromhex("67800000"))    # ret
     rodata = elf_payload()
-    # String table for .symtab: "\0methodA\0methodB\0".
-    # methodA -> offset 1, methodB -> offset 9.
-    strtab = b"\x00methodA\x00methodB\x00"
+    # String table for .symtab: "\0methodA\0methodB\0ctorA\0".
+    # methodA -> offset 1, methodB -> offset 9, ctorA -> offset 17.
+    strtab = b"\x00methodA\x00methodB\x00ctorA\x00"
     # ELF32 symbol entries (16 bytes each): st_name, st_value, st_size,
     # st_info, st_other, st_shndx. st_value is a .text SECTION OFFSET
     # (ET_REL); elf.cpp rebases it onto the section's synthetic addr.
@@ -187,7 +207,8 @@ def write_elf32(path: Path) -> None:
 
     symtab = (b"\x00" * 16 +
               sym(1, 0, 16) +      # methodA -> .text+0  -> 0x1000
-              sym(9, 4, 4))        # methodB -> .text+4  -> 0x1004
+              sym(9, 4, 4) +       # methodB -> .text+4  -> 0x1004
+              sym(17, 16, 16))     # ctorA    -> .text+16 -> 0x1010
     shstr = (b"\x00.text\x00.rodata\x00.symtab\x00.strtab\x00.shstrtab\x00")
     name_text = shstr.index(b".text")
     name_rodata = shstr.index(b".rodata")
@@ -225,7 +246,7 @@ def write_elf32(path: Path) -> None:
 
     # Section headers: null, .text, .rodata, .symtab, .strtab, .shstrtab.
     # .symtab/.strtab are non-alloc so they keep sh_addr=0 and do not
-    # shift the .text@0x1000/.rodata@0x1010 synthetic layout.
+    # shift the .text@0x1000/.rodata@0x1020 synthetic layout.
     SHF_WRITE, SHF_ALLOC, SHF_EXECINSTR = 0x1, 0x2, 0x4
     SHT_NULL, SHT_PROGBITS, SHT_SYMTAB, SHT_STRTAB = 0, 1, 2, 3
 
