@@ -9,6 +9,7 @@ tools/call.
 
 import argparse
 import json
+import re
 import socket
 import subprocess
 import sys
@@ -82,7 +83,9 @@ def main():
     names = {t.get("name") for t in tools}
     for want in ("decompile", "list_functions", "list_strings", "xrefs",
                  "refs", "callees", "callers", "call_path", "rename",
-                 "type_override", "load_project", "save_project"):
+                 "type_override", "load_project", "save_project",
+                 "debug_step", "debug_step_over", "debug_step_out",
+                 "debug_continue", "debug_stop"):
         if want not in names:
             fail("missing tool %r in tools/list" % want)
     for t in tools:
@@ -441,6 +444,53 @@ def main():
             fail("gui_status after disconnect unexpected: %r" % r)
     finally:
         bridge.close()
+
+    # ---- debug_* live emulation (rv32 fixture) ----
+    # debug_start spawns a private `<exe> --rpc` child; debug_step_over/
+    # debug_step_out forward to the daemon's emuStepOver/emuStepOut
+    # verbs. The fixture's `add` is a leaf (add + ret), so step_over
+    # degrades to one instruction and step_out uses the ra
+    # link-register heuristic to run to the halt sentinel — mirroring
+    # tests/check_rpc.py's emuStepOver/emuStepOut expectations.
+    ds = rpc(50, "tools/call", {
+        "name": "debug_start",
+        "arguments": {"function": "add", "args": ["2", "3"]}})["result"]
+    if "isError" in ds:
+        fail("debug_start isError: %r" % ds)
+    m = re.search(r"debug session (\S+) open", ds["content"][0]["text"])
+    if not m:
+        fail("debug_start did not report a session id: %r" % ds)
+    sid = m.group(1)
+
+    def dbg(i, tool, arguments=None):
+        return rpc(i, "tools/call", {
+            "name": tool,
+            "arguments": dict({"session": sid}, **(arguments or {})),
+        })["result"]
+
+    # Leaf step-over: one instruction, still running.
+    r = dbg(51, "debug_step_over")
+    t = r["content"][0]["text"]
+    if "isError" in r or "rc=0" not in t or "steps=1" not in t:
+        fail("debug_step_over unexpected: %r" % r)
+    # Step-out at top level (ra == halt sentinel): runs the remaining
+    # ret and lands on the sentinel pc.
+    r = dbg(52, "debug_step_out")
+    t = r["content"][0]["text"]
+    if "isError" in r or "rc=0" not in t or \
+            "pc=0x000000007fff0000" not in t:
+        fail("debug_step_out unexpected: %r" % r)
+    # Session state stays consistent: a register read sees the same pc.
+    r = dbg(53, "debug_read_reg", {"reg": "pc"})
+    if "isError" in r or "0x7fff0000" not in r["content"][0]["text"]:
+        fail("debug_read_reg(pc) after step_out unexpected: %r" % r)
+    # Plain debug_step still works on the same session.
+    r = dbg(54, "debug_step")
+    if "isError" in r:
+        fail("debug_step after step_out isError: %r" % r)
+    r = dbg(55, "debug_stop")
+    if "isError" in r or "stopped" not in r["content"][0]["text"]:
+        fail("debug_stop unexpected: %r" % r)
 
     proc.stdin.close()
     try:

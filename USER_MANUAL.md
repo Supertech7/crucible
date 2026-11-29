@@ -150,6 +150,7 @@ candidate; unresolvable sites appear as `?indirect?` nodes.
 | `--diff A B` | Structural binary diff: BSim feature extraction + matching between two images (ELF or `--image`-loadable). Options: `--min-score F`, `--diff-limit N`, `--diff-json`, `--diff-lsh` (MinHash/LSH index for large corpora). |
 | `--sarif FILE` | Run the normal decompile pipeline, then write a SARIF 2.1.0 report. v1 findings: `decompile-failed` (error — functions `buildFunction` rejected) and `high-entropy-region` (warning — same `scanEntropy` data as `--entropy`). Function stats go to `run.properties`. Implies whole-program selection; conflicts with standalone modes and `--gdb`. |
 | `--sarif-in REPORT.sarif DB.reproj` | Import a SARIF 2.1.0 report into an existing `.reproj` (repeatable, standalone — no ELF needed). Address-based results (`properties.address`, `physicalLocation.address`) become structured `findings` rows **and** `[sarif:<ruleId>] level: message` eol comments (display fallback for the GUI Findings dock); line-only source results are skipped with a count. Idempotent — prior `sarif`-sourced findings/comments are cleared first; the whole import is one undoable `"sarif import"` transaction. |
+| `--sarif-out DB.reproj OUT.sarif` | Export a `.reproj` database's `findings` table as a SARIF 2.1.0 report (repeatable, standalone — no ELF needed; works on databases built by either the ELF or `--image` pipeline). One result per findings row: `ruleId`, `level` (remapped onto the SARIF `none`/`note`/`warning`/`error` enum, original kept in `properties.dcLevel` when remapped), `message.text`, `artifactLocation.uri`, and the address as both `properties.address` and `physicalLocation.address.address` — so `--sarif-in` → `--sarif-out` round-trips every addressed finding. `properties` carries the stored props bag verbatim (`fingerprints`/`partialFingerprints` return to their SARIF top-level homes) plus `function`/`functionAddress` of the containing function and `findingId`/`src` provenance. Unanchored rows (no address, no uri) still export — with no `locations` and a `properties.note` — rather than being dropped. Composes with `--sarif-in` in one invocation (imports run first). |
 
 ### Emulation
 
@@ -291,7 +292,7 @@ pipeline, but the lifter still needs the ELF/`--raw` input (db
 |---|---|
 | `--mcp` | Run as an MCP (Model Context Protocol) server: newline-delimited JSON-RPC 2.0 on stdin/stdout. |
 
-Exposed tools (70), grouped:
+Exposed tools (73), grouped:
 
 - **Analysis**: `decompile`, `list_functions`, `list_objects`,
   `list_strings`, `fid`, `xrefs`, `refs`, `callees`, `callers`,
@@ -303,7 +304,10 @@ Exposed tools (70), grouped:
   `clear_overrides`.
 - **Debug sessions** (each `debug_start` spawns a persistent
   `--rpc` child; ids `dbg1`…): `debug_start`, `debug_step`,
-  `debug_continue` (`until_address`/`max_steps`), `debug_read_mem`,
+  `debug_step_over` (rv32 only — real call-step-over),
+  `debug_step_out` (rv32/rv64/aarch64 link-register heuristic; x86-64
+  reports unsupported), `debug_continue` (`until_address`/`max_steps`),
+  `debug_read_mem`,
   `debug_write_mem`, `debug_read_reg`, `debug_write_reg`,
   `debug_set_pc`, `debug_break`, `debug_unbreak`, `debug_breaks`,
   `debug_watch`, `debug_unwatch`, `debug_rewind`, `debug_rewind_to`,

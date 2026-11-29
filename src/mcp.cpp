@@ -1097,6 +1097,8 @@ struct McpSession {
 // resolved exactly like emulate's):
 //   debug_start     {path?, function?|address?, args?} -> {session, arch, ..}
 //   debug_step      {session, count?}                 step N insns (default 1)
+//   debug_step_over {session}                          step over a call
+//   debug_step_out  {session}                          step out of the frame
 //   debug_continue  {session, until_address?, max_steps?}
 //   debug_read_mem  {session, address, size?}
 //   debug_write_mem {session, address, data?|value?, size?}
@@ -1118,7 +1120,8 @@ struct McpSession {
 // -1 fault, -2 step budget, -3 syscall/exception, -4 unsupported,
 // -5 watchpoint hit (rv32 only), -6 breakpoint hit. Breakpoints set via
 // debug_break are enforced by the daemon after every step, so they stop
-// debug_step and both debug_continue paths (emuRun steps internally and
+// debug_step, debug_step_out, and both debug_continue paths (emuRun
+// steps internally and
 // checks pc per step — there is no un-hooked native run). Reverse
 // execution (debug_rewind / debug_rewind_to) works on every arch:
 // emuOpen/emuReset record a bounded WritesOnly trace automatically
@@ -1131,6 +1134,14 @@ struct McpSession {
 // AT the address has not executed), a terminal rc, a breakpoint, or
 // the cap — slower by design since until_address is a client-side
 // check.
+// debug_step_over/debug_step_out forward to the daemon's emuStepOver/
+// emuStepOut verbs (same {stop, rc, pc, steps[, ret][, error]} shape as
+// emuStep). Capability-honest: the daemon reports rc=-4 /
+// stop=unsupported when the engine lacks the capability — stepOver is
+// real call-step-over on rv32 only; stepOut uses the link-register
+// heuristic on rv32/rv64/aarch64 and is unsupported on x86-64 (no link
+// register). An unsupported stop is surfaced as an isError tool result
+// naming the missing capability.
 
 // Scalar argument as text: strings pass through, numbers keep their
 // literal (numRaw) so >2^53 addresses round-trip exactly.
@@ -1505,6 +1516,41 @@ Json debugCallTool(McpSession& s, const std::string& name, const Json& args,
         const bool bad = stop && stop->type == Json::Type::Str &&
                          (stop->str == "fault" ||
                           stop->str == "unsupported");
+        return debugTextResult(text, bad);
+    }
+
+    if (name == "debug_step_over" || name == "debug_step_out") {
+        const bool over = name == "debug_step_over";
+        Json res;
+        std::string err;
+        if (!debugRpc(*ds, over ? "emuStepOver" : "emuStepOut",
+                      Json::objectV(), res, err)) {
+            return rpcFail(name, err);
+        }
+        debugNoteState(*ds, res);
+        const std::string verb = over ? "step_over" : "step_out";
+        std::string text = debugStatusText(
+            "session " + ds->id + ": " + verb, res);
+        const Json* stop = res.find("stop");
+        const bool unsupported =
+            stop && stop->type == Json::Type::Str &&
+            stop->str == "unsupported";
+        if (unsupported) {
+            // rc=-4 from the daemon: name the missing capability and the
+            // arches that do support it instead of a bare "unsupported".
+            const std::string arch =
+                ds->arch.empty() ? "unknown" : ds->arch;
+            text += "capability: " + name + " is unsupported on " +
+                    arch + " (";
+            text += over
+                        ? "real call-step-over requires rv32"
+                        : "link-register step-out requires rv32, rv64 "
+                          "or aarch64 (x86-64 has no link register)";
+            text += ")\n";
+            return debugTextResult(text, true);
+        }
+        const bool bad = stop && stop->type == Json::Type::Str &&
+                         stop->str == "fault";
         return debugTextResult(text, bad);
     }
 
@@ -1958,7 +2004,8 @@ Json debugCallTool(McpSession& s, const std::string& name, const Json& args,
             }
             std::string out = "session " + ds->id + ": breakpoint set at " +
                               hex64(addr) +
-                              " — stops debug_step/debug_continue "
+                              " — stops debug_step/debug_step_out/"
+                              "debug_continue "
                               "(rc=-6) when pc reaches it\n";
             return debugTextResult(out, false);
         }
@@ -3374,6 +3421,28 @@ Json toolsList() {
                        {"session"})));
 
         tools.arr.push_back(makeTool(
+            "debug_step_over",
+            "Step over a call in a debug session (runs until the "
+            "instruction after the call returns). Real call-step-over "
+            "is rv32-only — other arches return stop=unsupported "
+            "rc=-4 as an error naming the capability. The engine runs "
+            "the whole step-over internally: breakpoints inside the "
+            "call are not checked mid-over (only the landing pc after "
+            "it); watchpoints are checked once after it returns "
+            "(rc=-5 on a hit).",
+            toolSchema({{"session", dbgSession}}, {"session"})));
+
+        tools.arr.push_back(makeTool(
+            "debug_step_out",
+            "Step out of the current call frame: runs until pc reaches "
+            "the link register's return address (ra on RISC-V, x30 on "
+            "aarch64). Supported on rv32/rv64/aarch64; x86-64 returns "
+            "stop=unsupported rc=-4 as an error (no link register). "
+            "A lost return address runs to the step budget "
+            "(stop=budget rc=-2).",
+            toolSchema({{"session", dbgSession}}, {"session"})));
+
+        tools.arr.push_back(makeTool(
             "debug_continue",
             "Continue a debug session until halt/fault/syscall/"
             "unsupported, a debug_break breakpoint (rc=-6), or the "
@@ -3446,10 +3515,13 @@ Json toolsList() {
             "Set a pc-match breakpoint at \"address\" (0xADDR or "
             "decimal) in a debug session. Breakpoints are enforced "
             "after every step on all arches: debug_step, "
+            "debug_step_out, "
             "debug_continue (both the emuRun fast path and the "
             "until_address per-insn path) stop with rc=-6 / "
             "stop=breakpoint when execution lands on the address — "
-            "the instruction there has not executed yet. Breakpoints "
+            "the instruction there has not executed yet. "
+            "debug_step_over runs the whole call internally and only "
+            "checks the pc it lands on afterwards. Breakpoints "
             "are cleared by debug_reset and die with the session "
             "(debug_stop).",
             toolSchema({{"session", dbgSession},
@@ -3475,7 +3547,8 @@ Json toolsList() {
             "Set a data watchpoint at \"address\" (\"size\" bytes, "
             "default 4, max 16; \"kind\" write|read|readwrite, default "
             "write). RV32 sessions only — other arches return an error. "
-            "A hit stops debug_step/debug_continue with rc=-5 and a "
+            "A hit stops debug_step/debug_step_out/debug_continue "
+            "with rc=-5 and a "
             "\"watch\" detail object.",
             toolSchema({{"session", dbgSession},
                         {"address", dbgAddr},
