@@ -2825,10 +2825,94 @@ private:
             }
         }
 
+        // Inverted-guard structuring: the fallback `if (c) goto L_T` is
+        // exactly `if (!c) { <F region> } <T code>` whenever F's whole
+        // forward region terminates at T (or explicitly). Probe it
+        // transactionally like probeRet/emitElseIf: emitSeq's return value
+        // is the authoritative continuation, so the transform commits only
+        // when every F path ends at T or terminates on its own. A cheap
+        // reach() pre-filter keeps the probe off regions that cannot
+        // possibly qualify (consumed blocks, outer stops, oversize cones).
+        //
+        // T must be ordinary continuation code, not an edge the goto form
+        // would have reinterpreted: clauseOwner_ blocks redirect to a
+        // loop's L_cont_ label (continue semantics), loopMachineryEdge
+        // covers header/latch/pre-header/exit targets of loops containing
+        // cur (break/continue), and ctx_ must be able to continue into T
+        // structurally — inside a loop body or at top level — or advance()
+        // would just emit the goto again.
+        if (T >= 0 && F >= 0 && T != F && T != cur && F != cur &&
+            !consumed_[T] && !consumed_[F] && !stop.count(F) &&
+            clauseOwner_.find(T) == clauseOwner_.end() &&
+            (ctx_.empty() || ctx_.back().body->count(T)) &&
+            !loopMachineryEdge(cur, T) &&
+            specBudget_ > 0 && specDepth_ < kMaxSpecDepth) {
+            constexpr size_t kMaxIfGotoRegion = 32;
+            const Region freach = reach(F, T, stop, cur);
+            if (freach.valid && !freach.set.empty() &&
+                freach.set.size() <= kMaxIfGotoRegion) {
+                const std::string savedOut = out_;
+                const auto savedPos = blockPos_;
+                const auto savedNeed = needLabel_;
+                const auto savedConsumed = consumed_;
+                const auto savedMerged = guardMerged_;
+                const auto savedContPos = contLabelPos_;
+                const auto savedLoopLbl = needLoopLabel_;
+                const auto savedClause = clauseOwner_;
+                const auto savedCtx = ctx_;
+                const int savedDepth = depth_;
+                const size_t savedMarks = stmtMarks_.size();
+                const auto rollback = [&]() {
+                    out_ = savedOut;
+                    blockPos_ = savedPos;
+                    needLabel_ = savedNeed;
+                    consumed_ = savedConsumed;
+                    guardMerged_ = savedMerged;
+                    contLabelPos_ = savedContPos;
+                    needLoopLabel_ = savedLoopLbl;
+                    clauseOwner_ = savedClause;
+                    ctx_ = savedCtx;
+                    depth_ = savedDepth;
+                    stmtMarks_.resize(savedMarks);
+                };
+
+                const std::set<int> innerT = stopPlus(stop, T);
+                line("if (" + ncond + ") {", term.insnAddr);
+                depth_++;
+                ++specDepth_;
+                const int r = emitSeq(F, innerT);
+                --specDepth_;
+                depth_--;
+                // Commit only when the F region's continuation is T
+                // itself (fall through into it) or nothing (-1: every
+                // path returned/goto'd/looped away). T must also still be
+                // unconsumed — a nested loop could have folded it into a
+                // for-clause during the probe.
+                if ((r == T || r == -1) && !consumed_[T]) {
+                    line("}");
+                    return advance(T, stop, term.insnAddr);
+                }
+                rollback();
+            }
+        }
+
         // Fallback: conditional goto; the fallthrough path continues here and
         // the target is emitted (with a label) by the outer walk.
         line("if (" + cond + ") " + gotoTargetText(T), term.insnAddr);
         return advance(F, stop, term.insnAddr);
+    }
+
+    // True when T is loop machinery (header, pre-header, latch, or exit)
+    // of a loop whose body contains `from`: an edge from->T is then a
+    // break/continue (or init re-run), not a plain forward branch, so the
+    // inverted-guard probe must not treat T as ordinary continuation code.
+    bool loopMachineryEdge(int from, int T) const {
+        for (const auto& [h, L] : loops_) {
+            if (!L.body.count(from)) continue;
+            if (T == h || T == L.preHeader || T == L.latch || T == L.exit)
+                return true;
+        }
+        return false;
     }
 
     // True when block b belongs to a loop nested inside L (a back-edge loop

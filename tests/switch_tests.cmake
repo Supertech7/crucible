@@ -225,6 +225,16 @@ set_tests_properties(decompile_swmask PROPERTIES
     PASS_REGULAR_EXPRESSION "switch \\(a0 & 7\\).*case E_swmask_0_7:.*default:"
     FAIL_REGULAR_EXPRESSION "goto \\*")
 
+# swmask guard: the bounds check structures as a negated `if` wrapping the
+# whole switch (inverted-guard structuring — `if (c) goto join` over a
+# region that flows into join becomes `if (!c) { region } join`) instead of
+# a forward `goto` ahead of the dispatch. The shared return tail keeps its
+# label; the guard comparison must be the negated `<` form.
+add_test(NAME decompile_swmask_guard COMMAND $<TARGET_FILE:riscv-decomp> --func swmask ${DC_FIXTURE})
+set_tests_properties(decompile_swmask_guard PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "a0\\) < \\(uint32_t\\)\\(8\\)\\)\\) \\{\n    switch \\(a0 & 7\\)")
+
 # swdup: table slots 2 and 3 alias the same case body (`case 2: case 3:`
 # grouping). The first occurrence (case 2) inlines; case 3 stays a `goto`
 # arm whose label retrofits to the shared body's emission position — the
