@@ -17,8 +17,9 @@
 //     re-arm after the restored instruction single-steps.
 //   * single-step = EFlags.TF; stepOut = [rsp] return-address
 //     heuristic; stepOver = call detect (E8 / FF /2 prefix scan) +
-//     return-address int3 + free-run; watchpoints = DR0-DR3/DR7 armed
-//     on every thread; rewind honestly unsupported.
+//     return-address int3 + free-run; watchpoints = DR0-DR3/DR7 on x86
+//     guests and DBGWVR/DBGWCR context debug registers on ARM64 guests,
+//     armed on every thread; rewind honestly unsupported.
 //
 // This file is _WIN32-guarded: on other platforms open() fails with a
 // clean error and every method is a safe no-op/failure.
@@ -90,6 +91,21 @@ constexpr DWORD kWow64CtxFlags =
 constexpr DWORD kArm64CtxFlags = 0x00400003;  // CONTROL | INTEGER
 // PSTATE.SS (software-step) is bit 21 of the CPSR/PSTATE field.
 constexpr DWORD kArm64StepBit = 0x00200000;
+
+// ARM64 hardware watchpoints live in the CONTEXT debug-register
+// fields (Wcr[ARM64_MAX_WATCHPOINTS] / Wvr[...], fetched with
+// CONTEXT_ARM64_DEBUG_REGISTERS) — the same user-mode mechanism
+// LLDB (llvm PR #108072) and GDB (aarch64-windows support) use; no
+// driver or undocumented info class is involved. Those SDK
+// declarations only exist in Windows 11-era SDKs (the fields were
+// added to ARM64_NT_CONTEXT alongside the flag); when the SDK lacks
+// them this feature compiles out and supportsWatchpoints() honestly
+// reports false for ARM64 guests. The whole ARM64 guest path is
+// _ARM64_-gated and compile-verified only (untested on hardware).
+#if defined(_ARM64_) && defined(ARM64_MAX_WATCHPOINTS) && \
+    defined(CONTEXT_ARM64_DEBUG_REGISTERS)
+#define DC_WIN32_ARM64_WATCHPOINTS 1
+#endif
 
 // Software-breakpoint encodings: x86 int3 (1 byte) vs AArch64
 // `brk #0` (4 bytes, little-endian 0xD4200000).
@@ -516,13 +532,14 @@ struct Win32DebuggerBackend::Impl {
     // waitForStop swallows a single matching foreign int3 inline.
     Addr consumedForeignBp = 0;
 
-    // DR-register watchpoints (max 4 hardware slots). `watchpoints`
-    // is the armed set in Dr0..Dr3 slot order; `drApplied` tracks
-    // which tids currently have the registers programmed so threads
-    // created mid-session get armed lazily.
+    // Hardware watchpoints (max 4 slots on x86 DRs, ARM64_MAX_
+    // WATCHPOINTS on ARM64 DBGW regs). `watchpoints` is the armed
+    // set in slot order; `drApplied` tracks which tids currently
+    // have the registers programmed so threads created mid-session
+    // get armed lazily.
     struct Watchpoint {
         Addr addr = 0;
-        uint32_t size = 0;  // 1, 2, 4 or 8 (DR LEN encoding)
+        uint32_t size = 0;  // 1, 2, 4 or 8 (DR LEN / BAS encoding)
         WatchKind kind = WatchKind::Write;
     };
     std::vector<Watchpoint> watchpoints;
@@ -547,16 +564,21 @@ struct Win32DebuggerBackend::Impl {
     bool applyCtx();
     HANDLE threadHandle(DWORD tid);
     void noteThreadEvent(const DEBUG_EVENT& ev);
-    // DR watchpoint plumbing: program/clear Dr0-3+Dr7 on one thread
-    // (drApplied bookkeeping included unless markApplied=false — used
-    // for the best-effort CREATE_THREAD arm, whose DRs the kernel may
-    // discard at first run; the thread's first real event re-arms via
-    // syncDrsFor), fan out to every debuggee thread, lazily sync the
-    // reporting thread, record a Dr6 hit.
+    // Debug-register watchpoint plumbing: program/clear Dr0-3+Dr7
+    // (x86) or Wcr/Wvr slots (ARM64) on one thread (drApplied
+    // bookkeeping included unless markApplied=false — used for the
+    // best-effort CREATE_THREAD arm, whose debug registers the
+    // kernel may discard at first run; the thread's first real
+    // event re-arms via syncDrsFor), fan out to every debuggee
+    // thread, lazily sync the reporting thread, record a hit.
     bool applyDrsToTid(DWORD tid, bool markApplied = true);
     void applyDrsAll();
     void syncDrsFor(DWORD tid);
     void noteWatchHits();
+    // ARM64 only: match an EXCEPTION_BREAKPOINT's ExceptionInformation
+    // (watchpoint hits carry the faulting data address in [1]) against
+    // the armed set and record WatchHits. Returns true on a match.
+    bool noteArm64WatchHits(const EXCEPTION_RECORD& rec);
     // Re-arms every bp parked in bpPendingRearm (the restored insn has
     // executed). Called by stepN() after each completed step.
     void rearmBreakpoints();
@@ -884,9 +906,34 @@ StopKind Win32DebuggerBackend::Impl::waitForStop(bool stepping,
                     if (bpAddr == 0 ||
                         std::find(bpArmed.begin(), bpArmed.end(), bpAddr) ==
                             bpArmed.end()) {
-                        // Not ours (initial system breakpoint,
-                        // DebugBreakProcess, app int3).
-                        if (stepping) {
+                        // Not one of our software breakpoints. On
+                        // ARM64 a hardware WATCHPOINT hit is also
+                        // delivered as EXCEPTION_BREAKPOINT (a brk
+                        // gives NumberParameters==1 with
+                        // ExceptionInformation[0]==0; a watchpoint
+                        // carries >=2 params with the faulting data
+                        // address in [1]) — try that match before
+                        // calling the breakpoint foreign.
+                        if (tarch == GuestArch::ARM64 &&
+                            noteArm64WatchHits(
+                                ev.u.Exception.ExceptionRecord)) {
+                            // Watchpoints are post-access traps: the
+                            // accessing instruction already completed.
+                            // If it was the SS-stepped instruction the
+                            // step completed too — clear PSTATE.SS so
+                            // execution does not keep stepping.
+                            if (stepping && tid == stepTid &&
+                                curTrapSet()) {
+                                curClearTrap();
+                                applyCtx();
+                                watchHitCompletedStep = true;
+                            }
+                            kind = StopKind::WatchHit;
+                            contStatus = DBG_CONTINUE;
+                            report = true;
+                        } else if (stepping) {
+                            // initial system breakpoint,
+                            // DebugBreakProcess, app int3/brk.
                             kind = StopKind::ForeignBp;
                             contStatus = DBG_EXCEPTION_NOT_HANDLED;
                             report = true;
@@ -918,10 +965,11 @@ StopKind Win32DebuggerBackend::Impl::waitForStop(bool stepping,
                     refreshCtx();
                     // Dr6.B0-B3 record which DR watchpoint slots
                     // fired; BS (bit 14) is the TF step flag (x86).
-                    // ARM64 has no Dr6 — watchpoints are unsupported
-                    // there, so drHit is always false. A data
-                    // watchpoint is a TRAP: the accessing instruction
-                    // already completed.
+                    // ARM64 has no Dr6 — its watchpoints arrive as
+                    // EXCEPTION_BREAKPOINT (handled above), never as
+                    // SINGLE_STEP, so drHit is always false there. A
+                    // data watchpoint is a TRAP: the accessing
+                    // instruction already completed.
                     const bool drHit = isX86Guest() && ctxValid &&
                                        !watchpoints.empty() &&
                                        (curDr6() & 0xFULL) != 0;
@@ -1249,7 +1297,8 @@ uint32_t Win32DebuggerBackend::Impl::curDr6() const {
 #if defined(_AMD64_)
     return static_cast<uint32_t>(ctx.Dr6 & 0xFull);
 #else
-    return 0;  // ARM64: no Dr6 (watchpoints unsupported)
+    return 0;  // ARM64: no Dr6 — watchpoint hits arrive via
+               // EXCEPTION_BREAKPOINT + ExceptionInformation instead
 #endif
 }
 
@@ -1435,7 +1484,7 @@ void Win32DebuggerBackend::Impl::noteThreadEvent(const DEBUG_EVENT& ev) {
     }
 }
 
-// ---- DR watchpoint plumbing ----------------------------------------------
+// ---- debug-register watchpoint plumbing -----------------------------------
 //
 // x86 guests (both X64 and WOW64) use Dr0-Dr3 + Dr7: Dr0-Dr3 hold the
 // linear watch addresses, Dr7 packs per-slot {L-enable, RW, LEN} fields
@@ -1443,8 +1492,19 @@ void Win32DebuggerBackend::Impl::noteThreadEvent(const DEBUG_EVENT& ev) {
 // reports which slot fired. WOW64_CONTEXT carries the same registers as
 // 32-bit DWORDs — addresses are already < 4 GiB so no truncation issue.
 // Data breakpoints are TRAPS — the accessing instruction has already
-// retired when EXCEPTION_SINGLE_STEP arrives. ARM64 guests have no DR
-// watchpoints wired up (supportsWatchpoints() reports false).
+// retired when EXCEPTION_SINGLE_STEP arrives.
+//
+// ARM64 guests use the CONTEXT debug registers instead (Windows 11+
+// SDKs only — see DC_WIN32_ARM64_WATCHPOINTS): Wvr[i] holds the
+// 8-byte-aligned watch base and Wcr[i] the DBGWCR encoding, fetched and
+// written with CONTEXT_ARM64_DEBUG_REGISTERS via the same
+// Get/SetThreadContext calls. ARM64_MAX_WATCHPOINTS is 2 in the SDK
+// (WinDbg documents "at most two" data breakpoints); LLDB deliberately
+// enables only slot 0 and a GDB RFC patch reports the second slot not
+// firing on tested hardware — both slots are programmed here and the
+// caveat is documented in debugger.hpp. A watchpoint hit arrives as
+// EXCEPTION_BREAKPOINT (not SINGLE_STEP) with ExceptionInformation
+// carrying the access type and faulting data address.
 //
 // DR7 watch-field mask: enable bits 0-7 (we use the L bits) plus the
 // RW/LEN nibbles at bits 16-31. Everything else (LE/GE, GD, reserved)
@@ -1463,18 +1523,89 @@ uint64_t drLenCode(uint32_t size) {
     }
 }
 
+#ifdef DC_WIN32_ARM64_WATCHPOINTS
+// DBGWCR_EL1 encoding (same layout GDB's aarch64_point_encode_ctrl_reg
+// and Linux's encode_ctrl_reg produce): E[0]=enable, PAC[2:1]=0b10
+// (EL0/user accesses only), LSC[4:3]=1 load / 2 store / 3 both, and
+// BAS[12:5] = one bit per watched byte inside the 8-byte aligned
+// block addressed by Wvr. Wvr must be addr & ~7 and BAS covers the
+// requested bytes at offset addr&7; a watch may not straddle two
+// 8-byte blocks (enforced in addWatchpoint).
+uint32_t arm64Wcr(uint32_t lsc, uint32_t basMask) {
+    return (lsc << 3) | (basMask << 5) | (2u << 1) | 1u;
+}
+
+// True when a reported faulting data address `trap` could belong to
+// watch `w`. The kernel reports the FIRST byte of the CPU's access,
+// which for wide/straddling accesses (stp = 16 bytes) can start up to
+// 8 bytes below the aligned watch base — same generous bound GDB's
+// aarch64_stopped_data_addresses uses (aligned-8 .. addr+size).
+bool arm64WatchCovers(Addr watchAddr, uint32_t size, Addr trap) {
+    const Addr base = watchAddr & ~static_cast<Addr>(7);
+    const Addr lo = base > 8 ? base - 8 : 0;
+    const Addr hi = watchAddr + static_cast<Addr>(size);
+    return trap >= lo && trap < hi;
+}
+#endif  // DC_WIN32_ARM64_WATCHPOINTS
+
 }  // namespace
 
 // Program the current `watchpoints` set into tid's debug registers.
-// With an empty set this CLEARS all four slots (used by
-// clearWatchpoints/detach). Returns false when the thread is gone, the
-// guest has no DR watchpoints (ARM64), or the context calls fail;
-// drApplied is only updated on success.
+// With an empty set this CLEARS all slots (used by
+// clearWatchpoints/detach). x86 uses Dr0-3/Dr7; ARM64 uses the
+// CONTEXT Wcr/Wvr debug-register fields (Windows 11+ SDKs only —
+// see DC_WIN32_ARM64_WATCHPOINTS; older SDKs / non-ARM64 hosts get
+// an honest false). Returns false when the thread is gone or the
+// context calls fail; drApplied is only updated on success.
 bool Win32DebuggerBackend::Impl::applyDrsToTid(DWORD tid,
                                                bool markApplied) {
-    if (tarch == GuestArch::ARM64) return false;
     HANDLE h = threadHandle(tid);
     if (!h || !alive) return false;
+#if defined(_ARM64_)
+#ifdef DC_WIN32_ARM64_WATCHPOINTS
+    if (tarch == GuestArch::ARM64) {
+        // Fetch only the debug-register portion of the context;
+        // SetThreadContext writes back just the flagged fields, so
+        // the general-purpose state is untouched.
+        CONTEXT c{};
+        c.ContextFlags = CONTEXT_ARM64_DEBUG_REGISTERS;
+        if (!GetThreadContext(h, &c)) return false;
+        for (int i = 0; i < ARM64_MAX_WATCHPOINTS; ++i) {
+            c.Wvr[i] = 0;
+            c.Wcr[i] = 0;
+        }
+        const size_t n =
+            watchpoints.size() < static_cast<size_t>(ARM64_MAX_WATCHPOINTS)
+                ? watchpoints.size()
+                : static_cast<size_t>(ARM64_MAX_WATCHPOINTS);
+        for (size_t i = 0; i < n; ++i) {
+            const Watchpoint& w = watchpoints[i];
+            const Addr aligned = w.addr & ~static_cast<Addr>(7);
+            const uint32_t off = static_cast<uint32_t>(w.addr & 7);
+            // LSC: 1 = load (read), 2 = store (write), 3 = both.
+            const uint32_t lsc =
+                w.kind == WatchKind::Write ? 2u
+                : w.kind == WatchKind::Read ? 1u
+                                            : 3u;
+            // BAS: contiguous byte mask at offset addr&7 inside the
+            // 8-byte block (addWatchpoint guarantees off+size <= 8).
+            const uint32_t bas = ((1u << w.size) - 1u) << off;
+            c.Wvr[i] = aligned;
+            c.Wcr[i] = arm64Wcr(lsc, bas);
+        }
+        c.ContextFlags = CONTEXT_ARM64_DEBUG_REGISTERS;
+        if (!SetThreadContext(h, &c)) return false;
+        if (markApplied) {
+            if (watchpoints.empty()) {
+                drApplied.erase(tid);
+            } else {
+                drApplied.insert(tid);
+            }
+        }
+        return true;
+    }
+#endif  // DC_WIN32_ARM64_WATCHPOINTS
+#endif  // _ARM64_
 #if defined(_WIN64)
     if (tarch == GuestArch::X86_32) {
         if (!wow64GetCtx || !wow64SetCtx) return false;
@@ -1548,7 +1679,7 @@ bool Win32DebuggerBackend::Impl::applyDrsToTid(DWORD tid,
 // Public mutators only run while the debuggee is frozen, so
 // SetThreadContext always sees suspended threads.
 void Win32DebuggerBackend::Impl::applyDrsAll() {
-    if (!alive || !hProcess || tarch == GuestArch::ARM64) return;
+    if (!alive || !hProcess) return;
     for (const auto& [tid, h] : threads) {
         (void)h;
         applyDrsToTid(tid);
@@ -1570,7 +1701,7 @@ void Win32DebuggerBackend::Impl::applyDrsAll() {
 // Lazily arm/disarm the reporting thread: apply when its DR state
 // does not match whether watchpoints are currently set.
 void Win32DebuggerBackend::Impl::syncDrsFor(DWORD tid) {
-    if (tid == 0 || !alive || tarch == GuestArch::ARM64) return;
+    if (tid == 0 || !alive) return;
     const bool want = !watchpoints.empty();
     const bool has = drApplied.count(tid) != 0;
     if (want != has) applyDrsToTid(tid);
@@ -1599,6 +1730,61 @@ void Win32DebuggerBackend::Impl::noteWatchHits() {
                                      hits.end() - 128);
     curClearDr6();
     applyCtx();
+}
+
+// ARM64 watchpoint-hit recognition. A hardware watchpoint hit on
+// Windows ARM64 arrives as EXCEPTION_BREAKPOINT whose
+// EXCEPTION_RECORD carries NumberParameters >= 2:
+//   ExceptionInformation[0] = access-type flag (0 = read, nonzero =
+//       write — inferred from the EXCEPTION_ACCESS_VIOLATION
+//       convention; neither GDB nor LLDB consumes it, so the
+//       read/write split for ReadWrite watchpoints is best-effort
+//       and UNTESTED on hardware),
+//   ExceptionInformation[1] = virtual address of the accessed data
+//       (the FIRST byte of the CPU's access — may sit below the
+//       watched range for wide accesses; arm64WatchCovers applies
+//       GDB's generous bound).
+// A `brk` instruction instead reports NumberParameters==1 with
+// ExceptionInformation[0]==0, and RaiseException-style breakpoints
+// carry 0 params — so requiring >=2 params plus a range match makes
+// false positives essentially impossible. There is no per-slot hit
+// status register in the ARM64 CONTEXT (unlike Dr6): the matching
+// is done purely by data address, so overlapping watchpoints can
+// each record a hit.
+bool Win32DebuggerBackend::Impl::noteArm64WatchHits(
+    const EXCEPTION_RECORD& rec) {
+#ifdef DC_WIN32_ARM64_WATCHPOINTS
+    if (tarch != GuestArch::ARM64 || watchpoints.empty() ||
+        rec.NumberParameters < 2)
+        return false;
+    const Addr trap =
+        static_cast<Addr>(rec.ExceptionInformation[1]);
+    const DWORD access =
+        static_cast<DWORD>(rec.ExceptionInformation[0]);
+    bool any = false;
+    for (const Watchpoint& w : watchpoints) {
+        if (!arm64WatchCovers(w.addr, w.size, trap)) continue;
+        WatchHit h{};
+        h.watchAddr = w.addr;
+        h.pc = curPc();  // trap: pc is PAST the accessing insn
+        // Direction: deterministic from the armed kind for
+        // Write/Read; ReadWrite disambiguates via the access flag
+        // (see the encoding caveat above).
+        h.write = w.kind == WatchKind::Write ||
+                  (w.kind == WatchKind::ReadWrite && access != 0);
+        h.addr = trap;    // ARM64 reports the exact data address
+        h.size = w.size;
+        h.value = 0;
+        hits.push_back(h);
+        any = true;
+    }
+    if (hits.size() > 128) hits.erase(hits.begin(),
+                                     hits.end() - 128);
+    return any;
+#else
+    (void)rec;
+    return false;
+#endif
 }
 
 // Re-arm every breakpoint parked by a hit: the restored instruction
@@ -3236,10 +3422,14 @@ Addr Win32DebuggerBackend::lastBreakpointHit() const {
 bool Win32DebuggerBackend::supportsWatchpoints() const {
 #ifdef _WIN32
     // x86 guests: DR0-DR3/DR7 (limits documented in debugger.hpp).
-    // ARM64: its hardware watchpoints are DBGWVR/DBGWCR context
-    // registers — a different mechanism that is NOT wired up, so the
-    // capability is honestly false there.
+    // ARM64 guests: DBGWVR/DBGWCR CONTEXT debug registers — wired up
+    // when the SDK exposes them (DC_WIN32_ARM64_WATCHPOINTS), false
+    // on older SDKs. Never reachable on non-ARM64 hosts anyway.
+#ifdef DC_WIN32_ARM64_WATCHPOINTS
+    return true;
+#else
     return impl_->tarch != GuestArch::ARM64;
+#endif
 #else
     return false;
 #endif
@@ -3272,28 +3462,48 @@ bool Win32DebuggerBackend::addWatchpoint(Addr addr, uint32_t size,
 #ifdef _WIN32
     Impl& im = *impl_;
     if (!im.alive || !im.hProcess) return false;
-    if (im.tarch == GuestArch::ARM64) {
+    const bool isArm64 = im.tarch == GuestArch::ARM64;
+    if (isArm64) {
+#ifndef DC_WIN32_ARM64_WATCHPOINTS
         im.lastError =
             "win32 watchpoint: hardware watchpoints are not supported "
-            "on aarch64 guests";
+            "on aarch64 guests (SDK lacks the ARM64 CONTEXT "
+            "debug-register fields)";
         return false;
+#endif
     }
-    // x86 DRs cannot express read-only data breakpoints.
-    if (kind == WatchKind::Read) {
+    // x86 DRs cannot express read-only data breakpoints; ARM64 DBGWCR
+    // LSC=01 can, so WatchKind::Read is allowed there.
+    if (!isArm64 && kind == WatchKind::Read) {
         im.lastError =
             "win32 watchpoint: read-only watchpoints are not supported "
             "by x86 debug registers (use readwrite)";
         return false;
     }
-    // DR LEN field encodes exactly 1/2/4/8 bytes.
+    // DR LEN / BAS both express exactly the sizes we accept.
     if (size != 1 && size != 2 && size != 4 && size != 8) {
         im.lastError =
             "win32 watchpoint: size must be 1, 2, 4 or 8 bytes";
         return false;
     }
-    if (im.watchpoints.size() >= 4) {
+#ifdef DC_WIN32_ARM64_WATCHPOINTS
+    if (isArm64 && (addr & 7) + size > 8) {
+        // One DBGW slot covers bytes inside a single 8-byte aligned
+        // block only; spanning two blocks would need two slots and
+        // is refused honestly rather than silently truncated.
         im.lastError =
-            "win32 watchpoint: all 4 hardware debug-register slots in "
+            "win32 watchpoint: aarch64 watch must fit within one "
+            "8-byte aligned block ((addr & 7) + size <= 8)";
+        return false;
+    }
+#endif
+    size_t maxSlots = 4;
+#ifdef DC_WIN32_ARM64_WATCHPOINTS
+    if (isArm64) maxSlots = ARM64_MAX_WATCHPOINTS;
+#endif
+    if (im.watchpoints.size() >= maxSlots) {
+        im.lastError =
+            "win32 watchpoint: all hardware debug-register slots in "
             "use (clearWatchpoints first)";
         return false;
     }

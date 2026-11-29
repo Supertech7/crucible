@@ -436,24 +436,44 @@ struct Win32ImageInfo {
 //     call's return, not this frame's — documented heuristic.
 //   * Watchpoints use the x86 debug registers (DR0-DR3/DR7) on both
 //     x86 guests — native via CONTEXT_DEBUG_REGISTERS, WOW64 via
-//     Wow64Get/SetThreadContext (watch addresses must fit 32 bits).
-//     DRs are programmed on every debuggee thread: existing threads
-//     at addWatchpoint/clearWatchpoints time (Toolhelp snapshot), new
-//     threads best-effort at CREATE_THREAD plus a re-arm at their
-//     first subsequent debug event of any kind (the kernel can
-//     discard DRs set on a not-yet-started thread — a thread that
-//     produces NO debug events after creation may escape watchpoints
-//     until it stops for another reason; documented, not silent).
-//     Disarmed on clear/detach. Honest
-//     limits: max 4 slots, sizes 1/2/4/8 only, WatchKind::Read is
-//     refused (x86 DRs cannot do read-only data breakpoints — use
-//     ReadWrite), and a ReadWrite hit cannot report access direction
-//     (Dr6 records which slot, not the access type) so WatchHit.write
-//     reflects the armed kind. EXCEPTION_SINGLE_STEP with Dr6.B0-B3 set
-//     maps to rc -5; the watched access already completed (data
-//     breakpoints are traps, not faults). ARM64 guests report
-//     supportsWatchpoints()==false: hardware watchpoints there are
-//     DBGWVR/DBGWCR context registers, a mechanism not wired up.
+//     Wow64Get/SetThreadContext (watch addresses must fit 32 bits) —
+//     and the ARM64 CONTEXT debug registers (Wcr/Wvr slots via
+//     CONTEXT_ARM64_DEBUG_REGISTERS, Windows 11+ SDKs only) on ARM64
+//     guests. Debug registers are programmed on every debuggee
+//     thread: existing threads at addWatchpoint/clearWatchpoints
+//     time (Toolhelp snapshot), new threads best-effort at
+//     CREATE_THREAD plus a re-arm at their first subsequent debug
+//     event of any kind (the kernel can discard debug registers
+//     set on a not-yet-started thread — a thread that produces NO
+//     debug events after creation may escape watchpoints until it
+//     stops for another reason; documented, not silent). Disarmed on
+//     clear/detach.
+//     x86 honest limits: max 4 slots, sizes 1/2/4/8 only,
+//     WatchKind::Read is refused (x86 DRs cannot do read-only data
+//     breakpoints — use ReadWrite), and a ReadWrite hit cannot
+//     report access direction (Dr6 records which slot, not the
+//     access type) so WatchHit.write reflects the armed kind.
+//     EXCEPTION_SINGLE_STEP with Dr6.B0-B3 set maps to rc -5; the
+//     watched access already completed (data breakpoints are traps,
+//     not faults).
+//     ARM64 honest limits (compile-verified only — UNTESTED on
+//     hardware): max ARM64_MAX_WATCHPOINTS=2 slots per the SDK
+//     (WinDbg documents "at most two" data breakpoints; LLDB
+//     deliberately enables only slot 0 and a GDB RFC patch reports
+//     the second slot never firing on tested hardware — both slots
+//     are programmed here but slot-1 reliability is unverified),
+//     sizes 1/2/4/8 only, and a watch may not straddle two 8-byte
+//     aligned blocks ((addr&7)+size <= 8) since one DBGW slot's BAS
+//     mask covers bytes inside a single block. WatchKind::Read IS
+//     supported (DBGWCR LSC=01). A hit arrives as
+//     EXCEPTION_BREAKPOINT (NOT single-step) with
+//     ExceptionInformation[1] = faulting data address and [0] =
+//     access-type flag; slot identity is recovered by address
+//     matching (no Dr6-equivalent status register exists), so
+//     overlapping watchpoints can each record a hit and
+//     WatchHit.addr carries the exact data address. The [0] flag's
+//     read/write encoding is inferred (0=read, nonzero=write) and
+//     only consulted for ReadWrite watchpoints — untested.
 //   * Breakpoints are software traps per arch: 0xCC int3 on x86,
 //     `brk #0` (0xD4200000, 4 bytes) on ARM64. The hit restores the
 //     original bytes, rewinds pc to the trap instruction (Exception-
@@ -497,9 +517,12 @@ public:
     // Real OS thread count (Toolhelp32 snapshot); 0 once the process
     // has exited.
     uint32_t threadCount() const override;
-    // x86 DR-register watchpoints on _WIN32 (max 4 slots; see the
-    // class notes for the honest limits). False on ARM64 guests
-    // (DBGWVR/DBGWCR not wired) and off-Windows.
+    // Hardware watchpoints on _WIN32: x86 DR0-DR3/DR7 (max 4 slots)
+    // on x86 guests, ARM64 DBGWVR/DBGWCR CONTEXT debug registers
+    // (max ARM64_MAX_WATCHPOINTS=2 slots, Windows 11+ SDK builds
+    // only) on ARM64 guests — see the class notes for the honest
+    // per-arch limits. False on ARM64 guests built against SDKs
+    // lacking the debug-register context fields, and off-Windows.
     bool supportsWatchpoints() const override;
     bool supportsReverse() const override { return false; }
     // Call detection via prefix scan (E8 / FF /2) + return-address
