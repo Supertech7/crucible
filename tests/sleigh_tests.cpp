@@ -1808,6 +1808,399 @@ void testAttachNamesValuesRejections() {
         CHECK(r2.value.attachValues[0].values[0] == 7);
 }
 
+// ---------------------------------------------------------------------------
+// v6: .cspec calling-convention support
+// ---------------------------------------------------------------------------
+//
+// Real Ghidra .cspec files are XML (<compiler_spec> root). The fixture
+// below mirrors the AARCH64/x86win shape: <stackpointer>, a
+// <returnaddress> register form, <data_organization>, and a
+// <default_proto> whose <input>/<output> pentry lists mix int, float
+// (storage="float"), hiddenret (skipped), and stack <addr> entries.
+
+const char* kTestCspec = R"XML(<?xml version="1.0" encoding="UTF-8"?>
+<compiler_spec>
+  <data_organization>
+    <absolute_max_alignment value="0"/>
+    <machine_alignment value="4"/>
+    <default_alignment value="1"/>
+    <default_pointer_alignment value="4"/>
+    <pointer_size value="4"/>
+    <size_alignment_map>
+      <entry size="1" alignment="1"/>
+      <entry size="4" alignment="4"/>
+    </size_alignment_map>
+  </data_organization>
+  <global>
+    <range space="ram"/>
+    <register name="statusreg"/>
+  </global>
+  <stackpointer register="sp" space="ram" growth="negative"/>
+  <funcptr align="4"/>
+  <returnaddress>
+    <register name="ra"/>
+  </returnaddress>
+  <prefersplit style="inhalf">
+    <register name="wide"/>
+  </prefersplit>
+  <default_proto>
+    <prototype name="__cdecl" extrapop="0" stackshift="0">
+      <input>
+        <pentry minsize="8" maxsize="8" storage="hiddenret">
+          <register name="hr"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" storage="float">
+          <register name="f0"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" storage="float">
+          <register name="f1"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" extension="zero">
+          <register name="a0"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" extension="zero">
+          <register name="a1"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" extension="zero">
+          <register name="a2"/>
+        </pentry>
+        <pentry minsize="1" maxsize="500" align="4">
+          <addr offset="0" space="stack"/>
+        </pentry>
+        <rule>
+          <datatype name="any"/>
+          <goto_stack/>
+        </rule>
+      </input>
+      <output>
+        <pentry minsize="1" maxsize="8" storage="float">
+          <register name="f0"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" extension="zero">
+          <register name="a0"/>
+        </pentry>
+        <rule>
+          <datatype name="any" minsize="17"/>
+          <hidden_return voidlock="true"/>
+        </rule>
+      </output>
+      <unaffected>
+        <register name="sp"/>
+        <register name="s0"/>
+        <varnode space="ram" offset="0" size="4"/>
+      </unaffected>
+      <killedbycall>
+        <register name="a0"/>
+        <register name="a1"/>
+        <register name="a2"/>
+        <register name="f0"/>
+        <register name="f1"/>
+        <register name="ra"/>
+      </killedbycall>
+    </prototype>
+  </default_proto>
+  <callfixup name="PlaceHolderCallFixup">
+    <target name="___NotARealFunctionName___"/>
+    <pcode>
+      <body><![CDATA[
+            tmpptr:4 = 0;
+            CALLIND(tmpptr);
+      ]]></body>
+    </pcode>
+  </callfixup>
+</compiler_spec>
+)XML";
+
+// Minimal .slaspec declaring every register the cspec names, plus one
+// add pattern/constructor so the spec still decodes.
+std::string makeAbiSpec() {
+    return R"(
+define endian = little
+define alignment = 4
+define addrsize = 32
+
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=4;
+define register offset=0 size=4 [ sp ra a0 a1 a2 f0 f1 s0 hr wide statusreg ];
+
+define token t offset=0 size=4 {
+  op : 8
+  a  : 8
+  b  : 8
+  c  : 8
+}
+define pattern p {
+  token = t
+  fix op = 1
+  field a
+  field b
+  reg a
+  reg b
+}
+define constructor p {
+  a0 = INT_ADD(a0, a1);
+}
+)";
+}
+
+void testCspecParse() {
+    auto r = dc::sleigh::parseSleighCspec(kTestCspec);
+    if (!r.ok) {
+        std::fprintf(stderr, "cspec parse: %s\n", r.error.c_str());
+        CHECK(false);
+        return;
+    }
+    const auto& c = r.value;
+    CHECK(c.pointerSizeBytes == 4);
+    CHECK(c.machineAlignment == 4);
+    CHECK(c.defaultPointerAlignment == 4);
+    CHECK(c.funcptrAlign == 4);
+    CHECK(c.stackPointerReg == "sp");
+    CHECK(c.stackPointerSpace == "ram");
+    CHECK(!c.stackGrowsPositive);
+    CHECK(c.hasReturnAddress);
+    CHECK(c.returnAddressIsRegister);
+    CHECK(c.returnAddressReg == "ra");
+    CHECK(c.protos.size() == 1);
+    const auto& p = c.protos[0];
+    CHECK(p.name == "__cdecl");
+    CHECK(p.extrapop == "0");
+    CHECK(p.stackshift == 0);
+    // hiddenret 'hr' skipped; f0/f1 float; a0..a2 int; <addr> ignored.
+    CHECK(p.intInputs.size() == 3);
+    CHECK(p.intInputs[0] == "a0");
+    CHECK(p.intInputs[1] == "a1");
+    CHECK(p.intInputs[2] == "a2");
+    CHECK(p.fpInputs.size() == 2);
+    CHECK(p.fpInputs[0] == "f0");
+    CHECK(p.fpInputs[1] == "f1");
+    CHECK(p.intOutputs.size() == 1);
+    CHECK(p.intOutputs[0] == "a0");
+    CHECK(p.fpOutputs.size() == 1);
+    CHECK(p.fpOutputs[0] == "f0");
+    CHECK(p.unaffected.size() == 2);   // varnode child skipped
+    CHECK(p.unaffected[0] == "sp");
+    CHECK(p.unaffected[1] == "s0");
+    CHECK(p.killedByCall.size() == 6);
+    CHECK(p.killedByCall.back() == "ra");
+}
+
+void testCspecRejections() {
+    const char* bad[] = {
+        "",                                     // empty
+        "define endian = little;",              // not XML at all
+        "<compiler_spec>",                      // unterminated root
+        "<notcompiler_spec></notcompiler_spec>",// wrong root
+        "<compiler_spec><stackpointer",         // unterminated tag
+        "<compiler_spec><a></b></compiler_spec>",// mismatched close
+        "<compiler_spec>text</compiler_spec>",  // stray text ok? NO:
+        // text inside compiler_spec that is non-ws -> error (checked below)
+    };
+    for (const char* b : bad) {
+        auto r = dc::sleigh::parseSleighCspec(b);
+        if (r.ok) {
+            std::fprintf(stderr, "%s:%d: expected cspec failure for '%s'\n",
+                         __FILE__, __LINE__, b);
+            ++failures;
+        }
+    }
+    // Whitespace-only text inside the root IS allowed.
+    auto ok = dc::sleigh::parseSleighCspec(
+        "<compiler_spec>\n  <!-- comment -->\n  <?pi data?>\n"
+        "</compiler_spec>");
+    CHECK(ok.ok);
+    CHECK(ok.value.protos.empty());
+    CHECK(!ok.value.hasReturnAddress);
+    CHECK(ok.value.stackPointerReg.empty());
+}
+
+void testCspecArchInfo() {
+    // In-memory: slaspec text + cspec text.
+    auto r = dc::sleigh::parseSleighSpecWithCspec(
+        makeAbiSpec(), "", kTestCspec);
+    if (!r.ok) {
+        std::fprintf(stderr, "abi spec parse: %s\n", r.error.c_str());
+        CHECK(false);
+        return;
+    }
+    const auto& s = r.value;
+    CHECK(s.hasCspec);
+    const dc::ArchInfo& a = s.archInfo();
+    const dc::CallingConv& cv = a.conv;
+
+    // Register ids: declaration order sp ra a0 a1 a2 f0 f1 s0 hr wide
+    // statusreg -> base+0..base+11.
+    const uint32_t B = dc::sleigh::kSleighRegIdBase;
+    CHECK(cv.intArgRegs.size() == 3);
+    CHECK(cv.intArgRegs[0] == B + 2);   // a0
+    CHECK(cv.intArgRegs[1] == B + 3);   // a1
+    CHECK(cv.intArgRegs[2] == B + 4);   // a2
+    CHECK(cv.fpArgRegs.size() == 2);
+    CHECK(cv.fpArgRegs[0] == B + 5);    // f0
+    CHECK(cv.fpArgRegs[1] == B + 6);    // f1
+    CHECK(cv.retReg == B + 2);          // a0
+    CHECK(cv.fpRetReg == B + 5);        // f0
+    CHECK(cv.stackPointer == B + 0);    // sp
+    CHECK(cv.linkRegister == B + 1);    // ra
+    CHECK(cv.framePointer == 0);        // cspec has no frame-pointer tag
+    CHECK(cv.zeroReg == 0);
+    CHECK(cv.intRegCount == 0);         // sparse ids: count stays 0
+    CHECK(cv.isArgReg(B + 2));
+    CHECK(!cv.isArgReg(B + 7));         // s0 not an arg reg
+    CHECK(cv.isCallerSaved(B + 1));     // ra in killedbycall
+    CHECK(cv.isCalleeSaved(B + 0));     // sp in unaffected (+ forced)
+    CHECK(cv.isCalleeSaved(B + 7));     // s0
+    CHECK(!cv.isCallerSaved(B + 7));
+
+    // Backend sees the same conv.
+    dc::sleigh::SleighBackend be(s);
+    CHECK(be.archInfo().conv.intArgRegs.size() == 3);
+    CHECK(be.archInfo().conv.stackPointer == B + 0);
+
+    // A spec parsed WITHOUT a cspec keeps conv empty (v2-v5 behavior).
+    auto plain = dc::sleigh::parseSleighSpec(makeAbiSpec());
+    CHECK(plain.ok);
+    if (plain.ok) {
+        CHECK(!plain.value.hasCspec);
+        CHECK(plain.value.archInfo().conv.intArgRegs.empty());
+        CHECK(plain.value.archInfo().conv.stackPointer == 0);
+    }
+
+    // cspec names that the .slaspec did not declare are dropped.
+    auto r2 = dc::sleigh::parseSleighSpecWithCspec(
+        "define endian = little\ndefine addrsize = 32\n"
+        "define space register type=register_space size=4;\n"
+        "define register offset=0 size=4 [ only ];\n",
+        "",
+        "<compiler_spec><default_proto><prototype name=\"p\">"
+        "<input><pentry><register name=\"only\"/></pentry>"
+        "<pentry><register name=\"ghost\"/></pentry></input>"
+        "<output><pentry><register name=\"ghost\"/></pentry></output>"
+        "</prototype></default_proto>"
+        "<stackpointer register=\"ghost\" space=\"ram\"/>"
+        "</compiler_spec>");
+    CHECK(r2.ok);
+    if (r2.ok) {
+        const dc::CallingConv& c2 = r2.value.archInfo().conv;
+        CHECK(c2.intArgRegs.size() == 1);
+        CHECK(c2.intArgRegs[0] == dc::sleigh::kSleighRegIdBase);
+        CHECK(c2.retReg == 0);          // 'ghost' unresolved -> dropped
+        CHECK(c2.stackPointer == 0);
+    }
+}
+
+void testCspecFileAssociation() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() /
+                   ("dc_sleigh_cspec_" + std::to_string(
+                       static_cast<unsigned long long>(
+                           std::chrono::steady_clock::now()
+                               .time_since_epoch().count())));
+    fs::create_directories(dir);
+
+    // Same-basename discovery: cpu.sl + cpu.cspec.
+    {
+        std::ofstream f(dir / "cpu.sl");
+        f << makeAbiSpec();
+        std::ofstream g(dir / "cpu.cspec");
+        g << kTestCspec;
+    }
+    // Different-name cspec for the explicit-path test.
+    {
+        std::ofstream f(dir / "other.sl");
+        f << makeAbiSpec();
+        std::ofstream g(dir / "abi.cspec");
+        g << kTestCspec;
+    }
+    // Spec with NO cspec sibling.
+    {
+        std::ofstream f(dir / "lonely.sl");
+        f << makeAbiSpec();
+    }
+    // Spec with a MALFORMED sibling cspec -> whole parse must fail.
+    {
+        std::ofstream f(dir / "bad.sl");
+        f << makeAbiSpec();
+        std::ofstream g(dir / "bad.cspec");
+        g << "<compiler_spec><broken";
+    }
+
+    const uint32_t B = dc::sleigh::kSleighRegIdBase;
+
+    // 1. Auto-discovery.
+    auto r = dc::sleigh::parseSleighSpecFile(
+        (dir / "cpu.sl").generic_string());
+    if (!r.ok)
+        std::fprintf(stderr, "auto cspec: %s\n", r.error.c_str());
+    CHECK(r.ok);
+    if (r.ok) {
+        CHECK(r.value.hasCspec);
+        CHECK(r.value.cspec.protos.size() == 1);
+        CHECK(r.value.archInfo().conv.intArgRegs.size() == 3);
+        CHECK(r.value.archInfo().conv.intArgRegs[0] == B + 2);
+        CHECK(r.value.archInfo().conv.stackPointer == B + 0);
+        CHECK(r.value.archInfo().conv.linkRegister == B + 1);
+    }
+
+    // 2. Explicit cspec path with a different basename.
+    auto r2 = dc::sleigh::parseSleighSpecFileWithCspec(
+        (dir / "other.sl").generic_string(),
+        (dir / "abi.cspec").generic_string());
+    CHECK(r2.ok);
+    if (r2.ok)
+        CHECK(r2.value.archInfo().conv.retReg == B + 2);
+
+    // 3. No sibling -> hasCspec stays false, conv empty.
+    auto r3 = dc::sleigh::parseSleighSpecFile(
+        (dir / "lonely.sl").generic_string());
+    CHECK(r3.ok);
+    if (r3.ok) {
+        CHECK(!r3.value.hasCspec);
+        CHECK(r3.value.archInfo().conv.intArgRegs.empty());
+    }
+
+    // 4. Malformed sibling cspec fails the whole parse.
+    auto r4 = dc::sleigh::parseSleighSpecFile(
+        (dir / "bad.sl").generic_string());
+    CHECK(!r4.ok);
+    if (!r4.ok)
+        CHECK(r4.error.find("bad.cspec") != std::string::npos);
+
+    // 5. Missing explicit cspec path -> error.
+    auto r5 = dc::sleigh::parseSleighSpecFileWithCspec(
+        (dir / "lonely.sl").generic_string(),
+        (dir / "nope.cspec").generic_string());
+    CHECK(!r5.ok);
+
+    fs::remove_all(dir);
+}
+
+// End-to-end: a lifted instruction that writes the ABI return register
+// still lifts to that register's real id, and conv predicates see it.
+void testCspecLiftSmoke() {
+    auto r = dc::sleigh::parseSleighSpecWithCspec(
+        makeAbiSpec(), "", kTestCspec);
+    CHECK(r.ok);
+    if (!r.ok) return;
+    dc::sleigh::SleighBackend be(r.value);
+    // token t: op:8 a:8 b:8 c:8; pattern p fixes op=1.
+    // word = (1<<24)|(3<<16)|(5<<8) little-endian.
+    std::vector<uint8_t> bytes;
+    emitLe(bytes, (1u << 24) | (3u << 16) | (5u << 8));
+    auto dec = be.decode(bytes, 0x9000);
+    CHECK(dec.ok);
+    if (!dec.ok) return;
+    auto lr = be.liftDecodedResult(*dec);
+    CHECK(lr.ok);
+    if (lr.ok) {
+        // ctor: a0 = INT_ADD(a0, a1) -> dst is a0's real register id.
+        CHECK(lr->stmts.size() == 1);
+        CHECK(lr->stmts[0].dst == dc::sleigh::kSleighRegIdBase + 2);
+        CHECK(lr->stmts[0].value->binOp == dc::BinOp::Add);
+        // operands a,b are unbound 'reg' fields -> synthetic ids.
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1834,6 +2227,11 @@ int main() {
     testBitrangePcodeopWith();
     testPreprocessor();
     testAttachNamesValuesRejections();
+    testCspecParse();
+    testCspecRejections();
+    testCspecArchInfo();
+    testCspecFileAssociation();
+    testCspecLiftSmoke();
 
     if (failures == 0) {
         std::printf("sleigh_tests: all checks passed\n");

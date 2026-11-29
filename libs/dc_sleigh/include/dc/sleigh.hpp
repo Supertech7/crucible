@@ -261,6 +261,8 @@
 //     id is kSleighRegIdBase+index with sizeBytes taken from the
 //     register's declared size. Otherwise it falls back to a synthetic
 //     id (kSleighOperandRegBase + operand index) with addrBits/8 size.
+//     (v6 note: the CallingConv is filled from a parsed .cspec — see
+//     the CSPEC section below; specs without one keep it empty.)
 //     All other operand fields become Imm constants of their extracted
 //     value. There is no automatic sign/zero extension of field values —
 //     specs that need it must spell INT_SEXT/INT_ZEXT in the
@@ -363,8 +365,10 @@
 // varnode (id = kSleighRegIdBase + declaration index, isFp=false — SLEIGH
 // varnodes carry no type info in this subset), and bound operand vars /
 // direct register references lift to those ids. The CallingConv stays
-// empty: .cspec files (argument registers, stack pointer, return
-// register) are a separate Ghidra artifact not covered here.
+// empty UNLESS a .cspec was loaded with the spec (v6 — see the CSPEC
+// section): .cspec files (argument registers, stack pointer, return
+// register) are a separate Ghidra artifact, parsed by
+// parseSleighCspec / the *WithCspec entry points.
 // Specs WITHOUT register declarations behave exactly as v2: empty
 // RegisterFile, synthetic operand/local/temp ids.
 //
@@ -710,6 +714,49 @@ constexpr uint32_t kSleighTempRegBase = 0x8000;     // + vars index
 // Above all synthetic bases; registered in ArchInfo::regs.
 constexpr uint32_t kSleighRegIdBase = 0x9000;
 
+// One <prototype> inside <default_proto> of a .cspec (see the CSPEC
+// section below for the covered XML subset).
+struct SleighCspecProto {
+    std::string name;        // <prototype name="..."> (e.g. "__cdecl")
+    std::string extrapop;    // raw extrapop attribute ("0", "unknown", ...)
+    int64_t stackshift = 0;  // stackshift attribute (bytes)
+    // Register NAMES in document order, resolved lazily by archInfo().
+    std::vector<std::string> intInputs;   // <input> general-purpose regs
+    std::vector<std::string> fpInputs;    // <input> float-storage regs
+    std::vector<std::string> intOutputs;  // <output> general-purpose regs
+    std::vector<std::string> fpOutputs;   // <output> float-storage regs
+    std::vector<std::string> killedByCall;  // <killedbycall> reg names
+    std::vector<std::string> unaffected;    // <unaffected> reg names
+    size_t line = 0;         // 1-based XML line of <prototype>
+};
+
+// Parsed .cspec. `hasCspec` on SleighSpec distinguishes "no .cspec was
+// loaded" from "a .cspec with no usable entries was loaded".
+struct SleighCspec {
+    // <data_organization> (0 = attribute absent).
+    uint32_t pointerSizeBytes = 0;
+    uint32_t machineAlignment = 0;
+    uint32_t defaultAlignment = 0;
+    uint32_t defaultPointerAlignment = 0;
+    // <funcptr align="N"/> (0 = absent).
+    uint32_t funcptrAlign = 0;
+    // <stackpointer>: register NAME + space name (growth attrs recorded).
+    std::string stackPointerReg;
+    std::string stackPointerSpace;
+    bool stackGrowsPositive = false;    // growth="positive"
+    bool stackReverseJustify = false;   // reversejustify="true"
+    // <returnaddress>: varnode child. returnAddressIsRegister selects
+    // the <register name> form (-> conv.linkRegister); otherwise the
+    // raw (space,offset,size) triple is recorded for diagnostics only.
+    bool hasReturnAddress = false;
+    bool returnAddressIsRegister = false;
+    std::string returnAddressReg;
+    std::string returnAddressSpace;
+    uint64_t returnAddressOffset = 0;
+    uint32_t returnAddressSize = 0;
+    std::vector<SleighCspecProto> protos;
+};
+
 // Parsed .slaspec subset. Immutable after parseSleighSpec() returns;
 // share via const SleighSpec& (the backend does not copy it).
 struct SleighSpec {
@@ -739,6 +786,12 @@ struct SleighSpec {
     // recorded positionally, unused by lift).
     std::vector<SleighAttachNames> attachNames;
     std::vector<SleighAttachValues> attachValues;
+    // .cspec compiler spec (v6): populated only by the *WithCspec /
+    // parseSleighSpecFile entry points that load a .cspec — plain
+    // parseSleighSpec*/parseSleighSpecFile-without-cspec leave
+    // hasCspec=false and archInfo().conv empty as before.
+    bool hasCspec = false;
+    SleighCspec cspec;
 
     const TokenDef* tokenByName(std::string_view name) const;
     const InsnPattern* patternByName(std::string_view name) const;
@@ -765,9 +818,73 @@ struct SleighSpec {
     std::string format(const SleighDecode& d) const;
 
     // Build the IArchBackend-facing descriptor: addrBits from the spec,
-    // empty register file / calling convention (see header ROADMAP).
+    // RegisterFile from 'define register' varnodes. When hasCspec is
+    // set, CallingConv is filled from the FIRST <prototype>: int/fp
+    // argument registers in <input> order, retReg/fpRetReg from the
+    // first <output> register of each class, stackPointer from
+    // <stackpointer>, linkRegister from a <register>-form
+    // <returnaddress>, and callerSaved/calleeSaved from
+    // <killedbycall>/<unaffected>. Register names that do not resolve
+    // to a 'define register' varnode are dropped; intRegCount/fpRegCount
+    // stay 0 because sleigh IR ids are sparse (kSleighRegIdBase+n), not
+    // a contiguous 1..N file.
     ArchInfo archInfo() const;
 };
+
+// ---------------------------------------------------------------------------
+// .cspec compiler-spec support (v6)
+// ---------------------------------------------------------------------------
+//
+// Real Ghidra .cspec files are XML documents with a <compiler_spec>
+// root — NOT the ';'-terminated define grammar of .slaspec (the
+// "define <rax> RAX" text form never existed; pairing between a
+// .slaspec and its .cspec is done by .ldefs compiler entries or by
+// same-basename convention). This parser covers the SUBSET that maps
+// onto dc::ArchInfo::conv:
+//
+//   PARSED:
+//     <?xml ...?> prolog, <!-- --> comments, <![CDATA[ ]]> sections
+//     (skipped as text), <!DOCTYPE ...> (skipped)
+//     <data_organization>: <pointer_size>, <machine_alignment>,
+//       <default_alignment>, <default_pointer_alignment> values
+//     <stackpointer register="R" space="S" [growth] [reversejustify]/>
+//     <returnaddress>: a single varnode child — <register name="R"/>
+//       (recorded as the link/return-address register) or
+//       <varnode space="S" offset="O" size="N"/> (recorded as a raw
+//       triple; the IR CallingConv cannot name stack slots, so only
+//       the register form reaches conv.linkRegister)
+//     <funcptr align="N"/>  (recorded only)
+//     <default_proto><prototype name="..." extrapop="..." stackshift="N">
+//       <input> / <output>: the ordered <pentry> list. For each pentry
+//       the FIRST <register name="R"/> child is taken (later varnode
+//       children — <addr>, <varnode>, join-piece <addr space="join"
+//       piece1 piece2> — are ignored). A pentry is classified FLOAT
+//       when storage="float" OR metatype="float" OR extension="float";
+//       storage="hiddenret" pentries (the hidden struct-return pointer,
+//       e.g. AArch64 x8) are SKIPPED entirely; everything else is a
+//       general-purpose entry. Register names are kept as STRINGS and
+//       resolved to IR ids by SleighSpec::archInfo() via
+//       registerByName — names not declared by the .slaspec are
+//       silently dropped from conv (documented; real specs declare
+//       every register the cspec names).
+//       <unaffected> / <killedbycall>: <register name> children ->
+//       calleeSaved / callerSaved id sets (varnode children skipped).
+//     </prototype></default_proto>
+//     Multiple <prototype> elements are all recorded; archInfo() uses
+//     the FIRST one (Ghidra treats default_proto as the default model).
+//
+//   IGNORED (skipped, never an error): every other element —
+//   <global>, <prefersplit>, <callfixup> (incl. its CDATA pcode),
+//   <readonly>, <properties>, <typemap>, <prototype> children other
+//   than input/output/unaffected/killedbycall, and all data_organization
+//   children other than the four recorded attributes.
+//
+//   REJECTED (clean line-numbered error): non-XML input, missing
+//   <compiler_spec> root, malformed tags/attributes, unclosed
+//   elements, text that is not well-formed XML.
+//
+// The cspec carries no endianness/address-size info (that lives in the
+// .slaspec/.pspec), so it never overrides spec.bigEndian/addrBits.
 
 // Parse the dc-sleigh v2 grammar from an in-memory string. `.include`
 // directives are REJECTED here (no base directory to resolve them
@@ -784,7 +901,34 @@ Result<SleighSpec> parseSleighSpecWithDir(std::string_view text,
 
 // Parse a spec FILE: `.include` resolves relative to the file's
 // directory. I/O failures come back as Result::error.
+//
+// .cspec auto-discovery (v6): after the .slaspec parses, this ALSO
+// looks for a same-basename sibling "<stem>.cspec" (the extension is
+// replaced — spec.sl/spec.slaspec/spec.sla all map to spec.cspec; a
+// path with no extension maps to "<path>.cspec"). If found it is
+// parsed as a .cspec compiler spec and merged into SleighSpec::cspec;
+// a malformed .cspec fails the whole parse. No sibling -> hasCspec
+// stays false. Use parseSleighSpecFileWithCspec for an explicit path.
 Result<SleighSpec> parseSleighSpecFile(const std::string& path);
+
+// Spec file + EXPLICIT cspec file. cspecPath empty = same auto-
+// discovery as parseSleighSpecFile; non-empty must exist and parse.
+Result<SleighSpec> parseSleighSpecFileWithCspec(const std::string& path,
+                                                const std::string& cspecPath);
+
+// .slaspec text + .cspec text parsed together (in-memory variant of
+// parseSleighSpecFileWithCspec; .include inside `text` still needs
+// includeDir). Empty cspecText = no cspec (hasCspec stays false).
+Result<SleighSpec> parseSleighSpecWithCspec(std::string_view text,
+                                            const std::string& includeDir,
+                                            std::string_view cspecText);
+
+// Parse a .cspec XML compiler spec (<compiler_spec> root) from memory.
+// See the "CSPEC" section above for the covered subset.
+Result<SleighCspec> parseSleighCspec(std::string_view text);
+
+// Parse a .cspec file. I/O failures come back as Result::error.
+Result<SleighCspec> parseSleighCspecFile(const std::string& path);
 
 // Marker syscall number emitted by liftDecoded() until the p-code
 // translator lands (same convention as dc_x86's kUnsupportedSyscall).

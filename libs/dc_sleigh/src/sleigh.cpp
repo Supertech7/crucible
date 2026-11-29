@@ -2916,6 +2916,664 @@ private:
 }  // namespace
 
 // ---------------------------------------------------------------------------
+// .cspec XML parser (v6) — see the CSPEC section of sleigh.hpp for the
+// covered subset. Real .cspec files are XML (<compiler_spec> root);
+// this is a small hand-rolled tokenizer + recursive-descent parser,
+// NOT a general XML library. It handles the constructs .cspec files
+// actually use: elements, attributes (single/double quoted),
+// self-closing tags, comments, CDATA, DOCTYPE, and processing
+// instructions. Text content is captured but never interpreted.
+// ---------------------------------------------------------------------------
+namespace cspec_detail {
+
+enum class XKind : uint8_t { Open, Close, Empty, Text };
+
+struct XTok {
+    XKind kind = XKind::Text;
+    std::string name;                                  // element name
+    std::vector<std::pair<std::string, std::string>> attrs;
+    std::string text;                                  // Text payload
+    size_t line = 0;                                   // 1-based
+};
+
+struct XmlScanner {
+    std::string_view s;
+    size_t pos = 0;
+    size_t line = 1;
+
+    explicit XmlScanner(std::string_view t) : s(t) {}
+
+    char peek(size_t off = 0) const {
+        return pos + off < s.size() ? s[pos + off] : '\0';
+    }
+    char get() {
+        char c = peek();
+        if (c == '\n') ++line;
+        if (pos < s.size()) ++pos;
+        return c;
+    }
+    bool startsWith(std::string_view p) const {
+        return pos + p.size() <= s.size() &&
+               s.substr(pos, p.size()) == p;
+    }
+    void skip(std::string_view p) {
+        for (size_t i = 0; i < p.size(); ++i) get();
+    }
+    // Skip until `end` marker (inclusive); false on EOF.
+    bool skipUntil(std::string_view end) {
+        while (pos < s.size()) {
+            if (startsWith(end)) { skip(end); return true; }
+            get();
+        }
+        return false;
+    }
+
+    // Tokenize the whole document. Returns false + err on malformed XML.
+    bool run(std::vector<XTok>& out, std::string& err) {
+        while (pos < s.size()) {
+            if (peek() != '<') {
+                // Character data.
+                size_t start = pos;
+                size_t startLine = line;
+                std::string text;
+                while (pos < s.size() && peek() != '<') text += get();
+                (void)start;
+                out.push_back({XKind::Text, {}, {}, std::move(text),
+                               startLine});
+                continue;
+            }
+            size_t tokLine = line;
+            if (startsWith("<!--")) {
+                skip("<!--");
+                if (!skipUntil("-->")) {
+                    err = errAt(tokLine, "unterminated XML comment");
+                    return false;
+                }
+                continue;
+            }
+            if (startsWith("<![CDATA[")) {
+                skip("<![CDATA[");
+                std::string text;
+                while (pos < s.size() && !startsWith("]]>"))
+                    text += get();
+                if (!startsWith("]]>")) {
+                    err = errAt(tokLine, "unterminated CDATA section");
+                    return false;
+                }
+                skip("]]>");
+                out.push_back({XKind::Text, {}, {}, std::move(text),
+                               tokLine});
+                continue;
+            }
+            if (startsWith("<?")) {
+                skip("<?");
+                if (!skipUntil("?>")) {
+                    err = errAt(tokLine, "unterminated processing "
+                                          "instruction");
+                    return false;
+                }
+                continue;
+            }
+            if (startsWith("<!")) {
+                // DOCTYPE / other markup declaration: skip to '>' while
+                // honoring quotes and an internal '[...]' subset.
+                skip("<!");
+                int bracket = 0;
+                char quote = 0;
+                bool closed = false;
+                while (pos < s.size()) {
+                    char c = peek();
+                    if (quote) {
+                        if (c == quote) quote = 0;
+                        get();
+                        continue;
+                    }
+                    if (c == '"' || c == '\'') { quote = c; get(); continue; }
+                    if (c == '[') ++bracket;
+                    else if (c == ']') { if (bracket > 0) --bracket; }
+                    else if (c == '>' && bracket == 0) { get(); closed = true; break; }
+                    get();
+                }
+                if (!closed) {
+                    err = errAt(tokLine, "unterminated '<!' declaration");
+                    return false;
+                }
+                continue;
+            }
+            if (startsWith("</")) {
+                skip("</");
+                std::string name = readName();
+                if (name.empty()) {
+                    err = errAt(tokLine, "malformed closing tag");
+                    return false;
+                }
+                skipWs();
+                if (peek() != '>') {
+                    err = errAt(tokLine, "malformed closing tag '" + name +
+                                          "'");
+                    return false;
+                }
+                get();
+                out.push_back({XKind::Close, std::move(name), {}, {},
+                               tokLine});
+                continue;
+            }
+            // Open or empty element.
+            skip("<");
+            std::string name = readName();
+            if (name.empty()) {
+                err = errAt(tokLine, "malformed tag (expected element "
+                                      "name)");
+                return false;
+            }
+            XTok t;
+            t.name = name;
+            t.line = tokLine;
+            // Attributes until '>' or '/>'.
+            for (;;) {
+                skipWs();
+                if (pos >= s.size()) {
+                    err = errAt(tokLine, "unterminated tag '" + name + "'");
+                    return false;
+                }
+                if (peek() == '>') { get(); t.kind = XKind::Open; break; }
+                if (peek() == '/' && peek(1) == '>') {
+                    get(); get(); t.kind = XKind::Empty; break;
+                }
+                std::string an = readName();
+                if (an.empty()) {
+                    err = errAt(line, "malformed attribute in tag '" + name +
+                                       "'");
+                    return false;
+                }
+                skipWs();
+                std::string val;
+                if (peek() == '=') {
+                    get();
+                    skipWs();
+                    char q = peek();
+                    if (q == '"' || q == '\'') {
+                        get();
+                        size_t vline = line;
+                        while (pos < s.size() && peek() != q) val += get();
+                        if (pos >= s.size()) {
+                            err = errAt(vline, "unterminated attribute "
+                                                  "value in tag '" + name +
+                                              "'");
+                            return false;
+                        }
+                        get();  // closing quote
+                    } else {
+                        // Unquoted value: up to whitespace or '>'.
+                        while (pos < s.size() &&
+                               !std::isspace(static_cast<unsigned char>(peek())) &&
+                               peek() != '>' && !(peek() == '/' && peek(1) == '>'))
+                            val += get();
+                    }
+                }
+                t.attrs.emplace_back(std::move(an), std::move(val));
+            }
+            out.push_back(std::move(t));
+        }
+        return true;
+    }
+
+private:
+    void skipWs() {
+        while (pos < s.size() &&
+               std::isspace(static_cast<unsigned char>(peek())))
+            get();
+    }
+    std::string readName() {
+        std::string n;
+        while (pos < s.size()) {
+            char c = peek();
+            if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' ||
+                c == '-' || c == ':' || c == '.')
+                n += get();
+            else
+                break;
+        }
+        return n;
+    }
+};
+
+class CspecParser {
+public:
+    explicit CspecParser(std::vector<XTok> toks) : toks_(std::move(toks)) {}
+
+    Result<SleighCspec> run() {
+        // Text before the root element must be whitespace only.
+        size_t i = 0;
+        for (; i < toks_.size(); ++i) {
+            const XTok& t = toks_[i];
+            if (t.kind == XKind::Text) {
+                if (!onlyWs(t.text))
+                    return failAt(t.line, "text before <compiler_spec> "
+                                              "root element");
+            } else {
+                break;
+            }
+        }
+        if (i == npos || i >= toks_.size() ||
+            toks_[i].name != "compiler_spec") {
+            return failAt(i < toks_.size() ? toks_[i].line : 0,
+                          "expected <compiler_spec> root element "
+                          "(.cspec files are XML)");
+        }
+        if (toks_[i].kind == XKind::Empty) {
+            // <compiler_spec/> — valid but empty.
+            return Result<SleighCspec>::success(std::move(spec_));
+        }
+        if (toks_[i].kind != XKind::Open) {
+            return failAt(toks_[i].line, "expected <compiler_spec> "
+                                          "root element");
+        }
+        pos_ = i + 1;
+        bool closed = false;
+        while (pos_ < toks_.size()) {
+            const XTok& t = toks_[pos_];
+            if (t.kind == XKind::Text) {
+                if (!onlyWs(t.text))
+                    return failAt(t.line, "unexpected text inside "
+                                              "<compiler_spec>");
+                ++pos_;
+                continue;
+            }
+            if (t.kind == XKind::Close) {
+                if (t.name != "compiler_spec")
+                    return failAt(t.line, "unexpected closing tag </" +
+                                              t.name + ">");
+                ++pos_;
+                closed = true;
+                break;
+            }
+            if (!parseTop(t)) return Result<SleighCspec>::failure(err_);
+        }
+        if (!closed)
+            return failAt(toks_[i].line, "unterminated <compiler_spec> "
+                                          "element");
+        // Trailing content after the root must be whitespace text only.
+        for (; pos_ < toks_.size(); ++pos_) {
+            const XTok& t = toks_[pos_];
+            if (t.kind == XKind::Text) {
+                if (!onlyWs(t.text))
+                    return failAt(t.line, "trailing content after "
+                                              "</compiler_spec>");
+            } else {
+                return failAt(t.line, "trailing element after "
+                                          "</compiler_spec>");
+            }
+        }
+        return Result<SleighCspec>::success(std::move(spec_));
+    }
+
+private:
+    static constexpr size_t npos = static_cast<size_t>(-1);
+    std::vector<XTok> toks_;
+    size_t pos_ = 0;
+    SleighCspec spec_;
+    std::string err_;
+
+    static bool onlyWs(const std::string& s) {
+        for (char c : s)
+            if (!std::isspace(static_cast<unsigned char>(c))) return false;
+        return true;
+    }
+    Result<SleighCspec> failAt(size_t line, const std::string& msg) {
+        err_ = line ? errAt(line, msg) : "cspec: " + msg;
+        return Result<SleighCspec>::failure(err_);
+    }
+    bool fail(size_t line, const std::string& msg) {
+        err_ = line ? errAt(line, msg) : "cspec: " + msg;
+        return false;
+    }
+    static const std::string* attr(const XTok& t, const char* name) {
+        for (const auto& a : t.attrs)
+            if (a.first == name) return &a.second;
+        return nullptr;
+    }
+    // Parse a non-negative integer attribute value.
+    static bool parseU64(const std::string& s, uint64_t& out) {
+        return parseUint(s, out);
+    }
+
+    // Consume tokens until the Close matching the element whose Open
+    // was just consumed (name-stack depth tracking). False on EOF or a
+    // mismatched close (err_ set either way).
+    bool skipElementBody(const std::string& openName) {
+        std::vector<std::string> stack(1, openName);
+        while (pos_ < toks_.size()) {
+            const XTok& t = toks_[pos_++];
+            if (t.kind == XKind::Open) {
+                stack.push_back(t.name);
+            } else if (t.kind == XKind::Close) {
+                if (t.name != stack.back()) {
+                    fail(t.line, "mismatched closing tag </" + t.name +
+                                     "> (expected </" + stack.back() + ">)");
+                    return false;
+                }
+                stack.pop_back();
+                if (stack.empty()) return true;
+            }
+        }
+        fail(0, "unterminated <" + openName + "> element");
+        return false;
+    }
+
+    // Skip one element: toks_[pos_] must be an element token (Open,
+    // Empty, or — defensively — anything else, which is just consumed).
+    bool skipOne() {
+        const XTok& t = toks_[pos_];
+        if (t.kind == XKind::Open) {
+            std::string name = t.name;
+            ++pos_;
+            return skipElementBody(name);
+        }
+        ++pos_;
+        return true;
+    }
+
+    // Iterate child elements of the current container until its Close.
+    // `fn` is called for each child Open/Empty token; fn consumes the
+    // element itself (parse*) or calls skipOne(). Whitespace Text is
+    // skipped; non-ws Text is an error.
+    template <typename F>
+    bool forEachChild(const std::string& closeName, F&& fn) {
+        while (pos_ < toks_.size()) {
+            const XTok& t = toks_[pos_];
+            if (t.kind == XKind::Text) {
+                if (!onlyWs(t.text)) {
+                    fail(t.line, "unexpected text inside <" + closeName +
+                                     ">");
+                    return false;
+                }
+                ++pos_;
+                continue;
+            }
+            if (t.kind == XKind::Close) {
+                if (t.name != closeName) {
+                    fail(t.line, "unexpected closing tag </" + t.name +
+                                     "> inside <" + closeName + ">");
+                    return false;
+                }
+                ++pos_;
+                return true;
+            }
+            if (!fn(t)) return false;
+        }
+        fail(0, "unterminated <" + closeName + "> element");
+        return false;
+    }
+
+    bool parseTop(const XTok& t) {
+        const std::string& n = t.name;
+        if (t.kind == XKind::Empty) {
+            // Self-closing top-level element: read attrs, consume.
+            if (n == "stackpointer") parseStackpointer(t);
+            else if (n == "funcptr") parseFuncptr(t);
+            ++pos_;  // other empty top-level elements: ignore
+            return true;
+        }
+        // Open element: dispatch by name; parseKnown consumes the Open
+        // token itself, then iterates children to the matching Close.
+        if (n == "stackpointer" || n == "returnaddress" ||
+            n == "data_organization" || n == "default_proto" ||
+            n == "funcptr") {
+            return parseKnown(n, t);
+        }
+        // Unknown top-level element: skip whole subtree.
+        return skipOne();
+    }
+
+    // Each parse* takes the element's Open token (== toks_[pos_]) and
+    // consumes it first, then iterates children to the matching Close.
+    bool parseKnown(const std::string& n, const XTok& openTok) {
+        if (n == "stackpointer") {
+            parseStackpointer(openTok);
+            ++pos_;
+            return forEachChild("stackpointer",
+                                [&](const XTok&) { return skipOne(); });
+        }
+        if (n == "funcptr") {
+            parseFuncptr(openTok);
+            ++pos_;
+            return forEachChild("funcptr",
+                                [&](const XTok&) { return skipOne(); });
+        }
+        if (n == "returnaddress") return parseReturnaddress(openTok);
+        if (n == "data_organization") return parseDataOrg(openTok);
+        if (n == "default_proto") return parseDefaultProto(openTok);
+        return skipOne();
+    }
+
+    bool parseDefaultProto(const XTok& openTok) {
+        ++pos_;  // consume '<default_proto ...>'
+        return forEachChild("default_proto", [&](const XTok& c) {
+            if (c.kind == XKind::Open && c.name == "prototype")
+                return parsePrototype(c);
+            return skipOne();
+        });
+    }
+
+    void parseStackpointer(const XTok& t) {
+        if (const std::string* v = attr(t, "register"))
+            spec_.stackPointerReg = *v;
+        if (const std::string* v = attr(t, "space"))
+            spec_.stackPointerSpace = *v;
+        if (const std::string* v = attr(t, "growth"))
+            spec_.stackGrowsPositive = (*v == "positive");
+        if (const std::string* v = attr(t, "reversejustify"))
+            spec_.stackReverseJustify = (*v == "true" || *v == "1");
+    }
+
+    void parseFuncptr(const XTok& t) {
+        if (const std::string* v = attr(t, "align")) {
+            uint64_t a;
+            if (parseU64(*v, a) && a <= 4096)
+                spec_.funcptrAlign = static_cast<uint32_t>(a);
+        }
+    }
+
+    // <returnaddress> has exactly one varnode child: <register name> or
+    // <varnode space offset size>. Additional children are skipped.
+    bool parseReturnaddress(const XTok& openTok) {
+        (void)openTok;
+        ++pos_;  // consume '<returnaddress ...>'
+        spec_.hasReturnAddress = true;
+        return forEachChild("returnaddress", [&](const XTok& c) {
+            if (c.kind == XKind::Empty || c.kind == XKind::Open) {
+                if (c.name == "register") {
+                    if (const std::string* v = attr(c, "name")) {
+                        spec_.returnAddressIsRegister = true;
+                        spec_.returnAddressReg = *v;
+                    }
+                    return skipOne();
+                }
+                if (c.name == "varnode") {
+                    if (!spec_.returnAddressIsRegister) {
+                        if (const std::string* v = attr(c, "space"))
+                            spec_.returnAddressSpace = *v;
+                        if (const std::string* v = attr(c, "offset")) {
+                            uint64_t o;
+                            if (parseU64(*v, o))
+                                spec_.returnAddressOffset = o;
+                        }
+                        if (const std::string* v = attr(c, "size")) {
+                            uint64_t z;
+                            if (parseU64(*v, z) && z <= 64)
+                                spec_.returnAddressSize =
+                                    static_cast<uint32_t>(z);
+                        }
+                    }
+                }
+                return skipOne();
+            }
+            return skipOne();
+        });
+    }
+
+    bool parseDataOrg(const XTok& openTok) {
+        (void)openTok;
+        ++pos_;  // consume '<data_organization ...>'
+        return forEachChild("data_organization", [&](const XTok& c) {
+            if (c.kind != XKind::Empty) return skipOne();
+            ++pos_;  // consume the empty element
+            const std::string* v = attr(c, "value");
+            if (!v) return true;
+            uint64_t n;
+            if (!parseU64(*v, n) || n > 1u << 20) return true;
+            uint32_t val = static_cast<uint32_t>(n);
+            if (c.name == "pointer_size") spec_.pointerSizeBytes = val;
+            else if (c.name == "machine_alignment")
+                spec_.machineAlignment = val;
+            else if (c.name == "default_alignment")
+                spec_.defaultAlignment = val;
+            else if (c.name == "default_pointer_alignment")
+                spec_.defaultPointerAlignment = val;
+            return true;
+        });
+    }
+
+    bool parsePrototype(const XTok& openTok) {
+        SleighCspecProto p;
+        p.line = openTok.line;
+        if (const std::string* v = attr(openTok, "name")) p.name = *v;
+        if (const std::string* v = attr(openTok, "extrapop"))
+            p.extrapop = *v;
+        if (const std::string* v = attr(openTok, "stackshift")) {
+            // stackshift may be negative; allow a leading '-'.
+            if (!v->empty() && (*v)[0] == '-') {
+                uint64_t m;
+                if (parseU64(v->substr(1), m) && m <=
+                        static_cast<uint64_t>(INT64_MAX) + 1)
+                    p.stackshift = m ==
+                            static_cast<uint64_t>(INT64_MAX) + 1
+                        ? INT64_MIN
+                        : -static_cast<int64_t>(m);
+            } else {
+                uint64_t u;
+                if (parseU64(*v, u) && u <=
+                        static_cast<uint64_t>(INT64_MAX))
+                    p.stackshift = static_cast<int64_t>(u);
+            }
+        }
+        ++pos_;  // consume '<prototype ...>'
+        bool ok = forEachChild("prototype", [&](const XTok& c) {
+            if (c.kind != XKind::Open) return skipOne();
+            if (c.name == "input") {
+                return parsePentryList(c, p.intInputs, p.fpInputs);
+            }
+            if (c.name == "output") {
+                return parsePentryList(c, p.intOutputs, p.fpOutputs);
+            }
+            if (c.name == "unaffected") {
+                return parseRegList(c, p.unaffected);
+            }
+            if (c.name == "killedbycall") {
+                return parseRegList(c, p.killedByCall);
+            }
+            return skipOne();
+        });
+        if (!ok) return false;
+        spec_.protos.push_back(std::move(p));
+        return true;
+    }
+
+    // <input>/<output>: ordered <pentry> elements. For each pentry the
+    // FIRST <register name="R"/> child supplies the register name;
+    // storage="hiddenret" pentries are skipped; float classification
+    // comes from storage/metatype/extension == "float".
+    bool parsePentryList(const XTok& openTok,
+                         std::vector<std::string>& ints,
+                         std::vector<std::string>& fps) {
+        ++pos_;  // consume '<input ...>' / '<output ...>'
+        return forEachChild(openTok.name, [&](const XTok& c) {
+            if (c.kind != XKind::Open || c.name != "pentry")
+                return skipOne();
+            return parsePentry(c, ints, fps);
+        });
+    }
+
+    // One <pentry>: classify from its attributes, find the first
+    // <register name> child, skip everything else.
+    bool parsePentry(const XTok& c,
+                     std::vector<std::string>& ints,
+                     std::vector<std::string>& fps) {
+        const std::string* storage = attr(c, "storage");
+        const std::string* metatype = attr(c, "metatype");
+        const std::string* extension = attr(c, "extension");
+        bool isHidden = storage && *storage == "hiddenret";
+        bool isFloat = (storage && *storage == "float") ||
+                       (metatype && *metatype == "float") ||
+                       (extension && *extension == "float");
+        std::string regName;
+        ++pos_;  // consume '<pentry ...>'
+        bool ok = forEachChild("pentry", [&](const XTok& g) {
+            if (g.name == "register" && regName.empty()) {
+                if (const std::string* v = attr(g, "name"))
+                    regName = *v;
+                // Consume: Empty -> ++pos_, Open -> skip body.
+                return skipOne();
+            }
+            return skipOne();
+        });
+        if (!ok) return false;
+        if (!isHidden && !regName.empty())
+            (isFloat ? fps : ints).push_back(std::move(regName));
+        return true;
+    }
+
+    // <unaffected>/<killedbycall>: <register name> children only;
+    // <varnode>/<addr> children carry no name and are skipped.
+    bool parseRegList(const XTok& openTok,
+                      std::vector<std::string>& out) {
+        ++pos_;  // consume '<unaffected>/<killedbycall ...>'
+        return forEachChild(openTok.name, [&](const XTok& c) {
+            if ((c.kind == XKind::Empty || c.kind == XKind::Open) &&
+                c.name == "register") {
+                if (const std::string* v = attr(c, "name"))
+                    out.push_back(*v);
+                return skipOne();  // Empty: ++pos_; Open: skip body
+            }
+            return skipOne();
+        });
+    }
+};
+
+}  // namespace cspec_detail
+
+Result<SleighCspec> parseSleighCspec(std::string_view text) {
+    cspec_detail::XmlScanner scan(text);
+    std::vector<cspec_detail::XTok> toks;
+    std::string err;
+    if (!scan.run(toks, err)) return Result<SleighCspec>::failure(err);
+    cspec_detail::CspecParser p(std::move(toks));
+    return p.run();
+}
+
+Result<SleighCspec> parseSleighCspecFile(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        return Result<SleighCspec>::failure(
+            "cannot open cspec file '" + path + "'");
+    }
+    std::streamoff sz = f.tellg();
+    if (sz < 0) {
+        return Result<SleighCspec>::failure(
+            "cannot size cspec file '" + path + "'");
+    }
+    std::string content(static_cast<size_t>(sz), '\0');
+    f.seekg(0);
+    f.read(content.data(), sz);
+    if (!f) {
+        return Result<SleighCspec>::failure(
+            "failed reading cspec file '" + path + "'");
+    }
+    return parseSleighCspec(content);
+}
+
+// ---------------------------------------------------------------------------
 // SleighSpec methods
 // ---------------------------------------------------------------------------
 
@@ -3063,8 +3721,65 @@ ArchInfo SleighSpec::archInfo() const {
     a.regs.entries.reserve(registers.size());
     for (const auto& r : registers)
         a.regs.entries.push_back({r.irId, r.name, false});
-    // CallingConv stays empty: .cspec files (arg regs, sp, ra) are a
-    // separate Ghidra artifact not covered by this subset.
+    // v6: fill CallingConv from the parsed .cspec (hasCspec). The
+    // FIRST <prototype> supplies the ABI: int/fp argument registers in
+    // <input> order, retReg/fpRetReg from the first <output> register
+    // of each class, callerSaved/calleeSaved from
+    // <killedbycall>/<unaffected>. Register names are resolved through
+    // registerByName — names the .slaspec did not declare are dropped
+    // (real specs declare every register their cspec names).
+    if (hasCspec) {
+        auto regId = [&](const std::string& name) -> uint32_t {
+            int32_t i = registerIndexByName(name);
+            return i < 0 ? 0u : registers[static_cast<size_t>(i)].irId;
+        };
+        auto pushRegs = [&](const std::vector<std::string>& names,
+                            std::vector<uint32_t>& dst) {
+            for (const auto& n : names) {
+                uint32_t id = regId(n);
+                if (id != 0) dst.push_back(id);
+            }
+        };
+        if (!cspec.protos.empty()) {
+            const SleighCspecProto& p = cspec.protos.front();
+            pushRegs(p.intInputs, a.conv.intArgRegs);
+            pushRegs(p.fpInputs, a.conv.fpArgRegs);
+            if (!p.intOutputs.empty()) {
+                uint32_t id = regId(p.intOutputs.front());
+                if (id != 0) a.conv.retReg = id;
+            }
+            if (!p.fpOutputs.empty()) {
+                uint32_t id = regId(p.fpOutputs.front());
+                if (id != 0) a.conv.fpRetReg = id;
+            }
+            for (const auto& n : p.killedByCall) {
+                uint32_t id = regId(n);
+                if (id != 0) a.conv.callerSaved.insert(id);
+            }
+            for (const auto& n : p.unaffected) {
+                uint32_t id = regId(n);
+                if (id != 0) a.conv.calleeSaved.insert(id);
+            }
+        }
+        if (!cspec.stackPointerReg.empty()) {
+            uint32_t id = regId(cspec.stackPointerReg);
+            if (id != 0) {
+                a.conv.stackPointer = id;
+                // SP is architecturally callee-saved even when the cspec
+                // forgot to list it in <unaffected>.
+                a.conv.calleeSaved.insert(id);
+            }
+        }
+        if (cspec.hasReturnAddress && cspec.returnAddressIsRegister &&
+            !cspec.returnAddressReg.empty()) {
+            uint32_t id = regId(cspec.returnAddressReg);
+            if (id != 0) a.conv.linkRegister = id;
+        }
+        // intRegCount/fpRegCount stay 0: sleigh IR register ids are
+        // sparse (kSleighRegIdBase + declaration index), not a
+        // contiguous 1..N file, so consumers that iterate
+        // 1..intRegCount would be meaningless anyway.
+    }
     return a;
 }
 
@@ -3080,7 +3795,25 @@ Result<SleighSpec> parseSleighSpecWithDir(std::string_view text,
     return p.run();
 }
 
+Result<SleighSpec> parseSleighSpecWithCspec(std::string_view text,
+                                            const std::string& includeDir,
+                                            std::string_view cspecText) {
+    auto r = parseSleighSpecWithDir(text, includeDir);
+    if (!r.ok) return r;
+    if (cspecText.empty()) return r;  // no cspec requested
+    auto c = parseSleighCspec(cspecText);
+    if (!c.ok) return Result<SleighSpec>::failure(c.error);
+    r.value.hasCspec = true;
+    r.value.cspec = std::move(c.value);
+    return r;
+}
+
 Result<SleighSpec> parseSleighSpecFile(const std::string& path) {
+    return parseSleighSpecFileWithCspec(path, "");
+}
+
+Result<SleighSpec> parseSleighSpecFileWithCspec(const std::string& path,
+                                                const std::string& cspecPath) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) {
         return Result<SleighSpec>::failure(
@@ -3108,7 +3841,35 @@ Result<SleighSpec> parseSleighSpecFile(const std::string& path) {
     if (!loader.load(content, dir, path, 0, lines, err))
         return Result<SleighSpec>::failure(err);
     Parser parser(std::move(lines));
-    return parser.run();
+    auto specRes = parser.run();
+    if (!specRes.ok) return specRes;
+
+    // ---- .cspec association (v6) -------------------------------------
+    // Explicit cspecPath wins; empty = auto-discover a same-basename
+    // sibling "<stem>.cspec" (spec.sl / spec.slaspec / spec.sla all map
+    // to spec.cspec; an extensionless path maps to "<path>.cspec").
+    // Ghidra's real pairing is via .ldefs compiler entries, which this
+    // loader does not read — same-basename is the documented heuristic
+    // plus the explicit-path escape hatch.
+    std::string cs = cspecPath;
+    if (cs.empty()) {
+        fs::path cand = p;
+        cand.replace_extension(".cspec");
+        std::error_code ec;
+        // Guard: a spec path that already ends in .cspec (or has no
+        // stem change) must not try to parse itself as a cspec.
+        if (cand != p && fs::exists(cand, ec) && !ec)
+            cs = cand.generic_string();
+    }
+    if (!cs.empty()) {
+        auto c = parseSleighCspecFile(cs);
+        if (!c.ok)
+            return Result<SleighSpec>::failure(
+                "cspec '" + cs + "': " + c.error);
+        specRes.value.hasCspec = true;
+        specRes.value.cspec = std::move(c.value);
+    }
+    return specRes;
 }
 
 Result<SleighSpec> parseSleighSpec(std::string_view text) {
