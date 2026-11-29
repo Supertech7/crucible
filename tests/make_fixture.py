@@ -2315,6 +2315,74 @@ structshare2_words = [
 text += b"".join(word.to_bytes(4, "little") for word in structshare2_words)
 assert len(text) == STRUCTSHARE2_ADDR - TEXT_ADDR + 24
 
+# int swchain6(int a) { switch (a) { case 3: case 4: case 5: return 42;
+#   default: return a; } }
+# FIVE signed guard blocks jointly prove the index range [3,5] — beyond
+# the old fixed 4-link guard-chain cap. The bounds are pairwise
+# non-redundant (the lone lower bound 3 is outermost; upper bounds
+# 8>7>6>5 tighten inward), so no earlier simplification pass can fold
+# them away: each guard's branch outcome is undecidable from the guards
+# before it. The outermost guard carries the ESSENTIAL lower bound —
+# any truncation of the chain leaves the index unbounded below and must
+# reject, so this shape was unrecoverable before the adaptive deep-chain
+# walk. Sized to keep .text below the .rodata section at 0x2000.
+SWCHAIN6_ADDR = 0x1F70
+SWCHAIN6_TABLE = 0x21E0
+SWCHAIN6_DEF = SWCHAIN6_ADDR + 0x48
+SWCHAIN6_CASE = SWCHAIN6_ADDR + 0x40
+swchain6_words = [
+    addi(T0, ZERO, 3),                                       # 0x1f70  g0: a <s 3
+    blt(A0, T0, SWCHAIN6_DEF - (SWCHAIN6_ADDR + 4)),         # 0x1f74  -> def
+    addi(T1, ZERO, 8),                                       # 0x1f78  g1: a >s 8
+    blt(T1, A0, SWCHAIN6_DEF - (SWCHAIN6_ADDR + 0xC)),       # 0x1f7c  -> def
+    addi(T1, ZERO, 7),                                       # 0x1f80  g2: a >s 7
+    blt(T1, A0, SWCHAIN6_DEF - (SWCHAIN6_ADDR + 0x14)),      # 0x1f84  -> def
+    addi(T1, ZERO, 6),                                       # 0x1f88  g3: a >s 6
+    blt(T1, A0, SWCHAIN6_DEF - (SWCHAIN6_ADDR + 0x1C)),      # 0x1f8c  -> def
+    addi(T1, ZERO, 5),                                       # 0x1f90  g4: a >s 5
+    blt(T1, A0, SWCHAIN6_DEF - (SWCHAIN6_ADDR + 0x24)),      # 0x1f94  -> def
+    slli(T3, A0, 2),                                         # 0x1f98  idx = a * 4
+    lui(T4, SWCHAIN6_TABLE >> 12),                           # 0x1f9c
+    addi(T4, T4, SWCHAIN6_TABLE & 0xFFF),                    # 0x1fa0
+    add(T4, T4, T3),                                         # 0x1fa4
+    lw(T5, 0, T4),                                           # 0x1fa8
+    jalr(ZERO, T5, 0),                                       # 0x1fac
+    addi(A0, ZERO, 42),                                      # 0x1fb0  case 3/4/5
+    ret(),                                                   # 0x1fb4
+    ret(),                                                   # 0x1fb8  default
+]
+text += b"".join(word.to_bytes(4, "little") for word in swchain6_words)
+assert len(text) == SWCHAIN6_ADDR - TEXT_ADDR + 0x4C
+
+# Near-miss twin of swchain6: identical five-link shape, but guard g1
+# bounds a1 instead of a0. The chain still collects five links, yet that
+# link's DNF proof fails — recovery must refuse (no switch, the computed
+# goto survives). No case bodies: the proof fails before any table slot
+# is read, so the table content is irrelevant.
+SWCHAIN6N_ADDR = 0x1FBC
+SWCHAIN6N_DEF = SWCHAIN6N_ADDR + 0x40
+swchain6n_words = [
+    addi(T0, ZERO, 3),                                       # 0x1fbc  g0: a <s 3
+    blt(A0, T0, SWCHAIN6N_DEF - (SWCHAIN6N_ADDR + 4)),       # 0x1fc0  -> def
+    addi(T1, ZERO, 8),                                       # 0x1fc4  g1: a1 >s 8
+    blt(T1, A1, SWCHAIN6N_DEF - (SWCHAIN6N_ADDR + 0xC)),     # 0x1fc8  -> def
+    addi(T1, ZERO, 7),                                       # 0x1fcc  g2: a >s 7
+    blt(T1, A0, SWCHAIN6N_DEF - (SWCHAIN6N_ADDR + 0x14)),    # 0x1fd0  -> def
+    addi(T1, ZERO, 6),                                       # 0x1fd4  g3: a >s 6
+    blt(T1, A0, SWCHAIN6N_DEF - (SWCHAIN6N_ADDR + 0x1C)),    # 0x1fd8  -> def
+    addi(T1, ZERO, 5),                                       # 0x1fdc  g4: a >s 5
+    blt(T1, A0, SWCHAIN6N_DEF - (SWCHAIN6N_ADDR + 0x24)),    # 0x1fe0  -> def
+    slli(T3, A0, 2),                                         # 0x1fe4  idx = a * 4
+    lui(T4, SWCHAIN6_TABLE >> 12),                           # 0x1fe8
+    addi(T4, T4, SWCHAIN6_TABLE & 0xFFF),                    # 0x1fec
+    add(T4, T4, T3),                                         # 0x1ff0
+    lw(T5, 0, T4),                                           # 0x1ff4
+    jalr(ZERO, T5, 0),                                       # 0x1ff8
+    ret(),                                                   # 0x1ffc  default
+]
+text += b"".join(word.to_bytes(4, "little") for word in swchain6n_words)
+assert len(text) == SWCHAIN6N_ADDR - TEXT_ADDR + 0x44
+
 # Jump table for switchfn: four case-body addresses, placed in .rodata.
 rodata_words = [SWITCH_CASE0, SWITCH_CASE1, SWITCH_CASE2, SWITCH_CASE3,
                 SWJOIN_CASE0, SWJOIN_CASE1, SWIF_CASE0, SWIF_CASE1]
@@ -2443,6 +2511,14 @@ rodata += b"\0" * (0x1D0 - len(rodata))
 rodata += b"".join(w.to_bytes(4, "little") for w in
                    [SWFTM_CASE0, SWFTM_CASE1, SWFTM_CASE2])
 assert len(rodata) == 0x1DC
+# swchain6: six slots for indices 0..5; proven range is [3,5], so only
+# slots 3, 4 and 5 are ever read — all alias the shared case body.
+# swchain6n reuses this table (its proof fails before any slot is read).
+rodata += b"\0" * (0x1E0 - len(rodata))
+rodata += b"".join(w.to_bytes(4, "little") for w in [
+    SWCHAIN6_DEF, SWCHAIN6_DEF, SWCHAIN6_DEF,
+    SWCHAIN6_CASE, SWCHAIN6_CASE, SWCHAIN6_CASE])
+assert len(rodata) == 0x1F8
 
 
 def align(value, alignment):
@@ -2563,6 +2639,10 @@ def build_elf(path):
     strtab += b"swftm\0"
     name_bfchain = len(strtab)
     strtab += b"bfchain\0"
+    name_swchain6 = len(strtab)
+    strtab += b"swchain6\0"
+    name_swchain6n = len(strtab)
+    strtab += b"swchain6n\0"
     name_add = 1
     name_max = 5
     name_sum = 9
@@ -2754,6 +2834,8 @@ def build_elf(path):
         (name_swft, SWFT_ADDR, 0x5C, 0x12, 1),
         (name_swftm, SWFTM_ADDR, 0x5C, 0x12, 1),
         (name_bfchain, BFCHAIN_ADDR, 0x50, 0x12, 1),
+        (name_swchain6, SWCHAIN6_ADDR, 0x4C, 0x12, 1),
+        (name_swchain6n, SWCHAIN6N_ADDR, 0x44, 0x12, 1),
         (name_structshare, STRUCTSHARE_ADDR, 24, 0x12, 1),
         (name_structshare2, STRUCTSHARE2_ADDR, 24, 0x12, 1),
     ]

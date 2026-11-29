@@ -462,6 +462,127 @@ void testStaleIndexInOuterGuardRejects() {
     CHECK(!fn.blocks[2].term.isSwitch);
 }
 
+// ---------------------------------------------------------------------------
+// Fixture 5: six-link guard chain — beyond the old fixed 4-link cap.
+//
+//   G0: if (a0 <s 0)   goto DEF    (continue: a0 >= 0)
+//   G1: if (a0 <s 1)   goto DEF    (continue: a0 >= 1)
+//   G2: if (a0 >=s 9)  goto DEF    (continue: a0 <= 8)
+//   G3: if (a0 >=s 8)  goto DEF    (continue: a0 <= 7)
+//   G4: if (a0 >=s 7)  goto DEF    (continue: a0 <= 6)
+//   G5: if (a0 >=s 100) goto DEF   (continue: a0 <= 99)
+//   D:  t1 = a0 - 1; t3 = *(0x2000 + t1*4); goto *t3
+//
+// Only the full six-link intersection proves [1,6]; any truncation leaves
+// one side unbounded (boundsToIndexRange rejects), so the old 4-link walk
+// could never recover this shape.
+// ---------------------------------------------------------------------------
+Function makeDeepChainFn() {
+    Function fn;
+    fn.name = "swdeep";
+    fn.address = 0x1000;
+    fn.size = 0xB0;
+    fn.hasIndirectJump = true;
+
+    constexpr uint32_t G[6] = {0x1000, 0x1010, 0x1020,
+                               0x1030, 0x1040, 0x1050};
+    constexpr uint32_t D = 0x1060, DEF = 0x10A0;
+    constexpr uint32_t caseAddr[6] = {0x1070, 0x1078, 0x1080,
+                                      0x1088, 0x1090, 0x1098};
+    // (op, imm): the two lower bounds then four upper bounds.
+    const std::pair<BinOp, int64_t> bounds[6] = {
+        {BinOp::Lt, 0}, {BinOp::Lt, 1}, {BinOp::Ge, 9},
+        {BinOp::Ge, 8}, {BinOp::Ge, 7}, {BinOp::Ge, 100}};
+
+    for (int i = 0; i < 6; ++i) {
+        const uint32_t next = i < 5 ? G[i + 1] : D;
+        const int nextId = i < 5 ? i + 1 : 6;
+        fn.blocks.push_back(condBlock(i, G[i], cmp(bounds[i].first, bounds[i].second),
+                                      DEF, next, {13, nextId}));
+    }
+
+    BasicBlock d = dispatchBlock(6, D, 0x1070);
+    const ExprPtr idx = Expr::makeBin(BinOp::Sub, Expr::makeReg(rv::A0),
+                                    Expr::makeImm(1));
+    ExprPtr addr = Expr::makeBin(
+        BinOp::Add, Expr::makeImm(0x2000),
+        Expr::makeBin(BinOp::Shl, idx, Expr::makeImm(2)));
+    d.stmts.clear();
+    d.stmts.push_back(Stmt::makeAssign(rv::T3, Expr::makeLoad(addr, 4, true)));
+    fn.blocks.push_back(d);
+
+    for (int i = 0; i < 6; ++i)
+        fn.blocks.push_back(retBlock(7 + i, caseAddr[i]));
+    fn.blocks.push_back(retBlock(13, DEF));
+    fn.entry = 0;
+    return fn;
+}
+
+void testDeepGuardChainRecovers() {
+    const std::vector<uint32_t> words = {0x1070, 0x1078, 0x1080,
+                                         0x1088, 0x1090, 0x1098};
+    auto elf = makeTableElf(0x2000, words);
+    auto fn = makeDeepChainFn();
+    recoverSwitches(fn, elf);
+    const Terminator& t = fn.blocks[6].term;
+    CHECK(t.isSwitch);
+    CHECK(t.switchCases.size() == 6);
+    CHECK(caseValues(t) == (std::set<int64_t>{1, 2, 3, 4, 5, 6}));
+    CHECK(t.switchDefault == 0x10A0);
+    // Every guard collapsed into an unconditional jump toward the next.
+    for (int i = 0; i < 6; ++i) {
+        CHECK(fn.blocks[i].term.kind == TermKind::Jump);
+        CHECK(fn.blocks[i].term.target ==
+              (i < 5 ? 0x1000 + (i + 1) * 0x10 : 0x1060));
+    }
+    // Idempotent.
+    recoverSwitches(fn, elf);
+    CHECK(fn.blocks[6].term.switchCases.size() == 6);
+}
+
+// Near-miss: one guard in the deep chain constrains a different register.
+// The structure still collects six links, but that link's DNF proof fails
+// — recovery must refuse rather than claim an unproven range.
+void testDeepChainWrongRegRejects() {
+    const std::vector<uint32_t> words = {0x1070, 0x1078, 0x1080,
+                                         0x1088, 0x1090, 0x1098};
+    auto elf = makeTableElf(0x2000, words);
+    auto fn = makeDeepChainFn();
+    fn.blocks[2].term.cond = Expr::makeBin(
+        BinOp::Ge, Expr::makeReg(rv::A1), Expr::makeImm(9));
+    recoverSwitches(fn, elf);
+    CHECK(!fn.blocks[6].term.isSwitch);
+}
+
+// Near-miss: the third guard's far edge leaves the shared default, so the
+// walk stops early. The surviving prefix proves only upper bounds — an
+// unbounded-below set that must still reject.
+void testDeepChainBrokenDefaultRejects() {
+    const std::vector<uint32_t> words = {0x1070, 0x1078, 0x1080,
+                                         0x1088, 0x1090, 0x1098};
+    auto elf = makeTableElf(0x2000, words);
+    auto fn = makeDeepChainFn();
+    fn.blocks[3].term.target = 0x1070;  // was DEF (0x10A0)
+    recoverSwitches(fn, elf);
+    CHECK(!fn.blocks[6].term.isSwitch);
+}
+
+// Near-miss: the adaptive cost budget. Guard G1 carries 40 statements, so
+// the walk ends before it; the collected prefix again proves only upper
+// bounds and must reject — deep chains stay cheap-or-veto, never
+// miscompile.
+void testDeepChainHeavyGuardRejects() {
+    const std::vector<uint32_t> words = {0x1070, 0x1078, 0x1080,
+                                         0x1088, 0x1090, 0x1098};
+    auto elf = makeTableElf(0x2000, words);
+    auto fn = makeDeepChainFn();
+    for (int i = 0; i < 70; ++i)
+        fn.blocks[1].stmts.push_back(
+            Stmt::makeAssign(rv::T0, Expr::makeImm(i)));
+    recoverSwitches(fn, elf);
+    CHECK(!fn.blocks[6].term.isSwitch);
+}
+
 }  // namespace
 
 int main() {
@@ -472,6 +593,10 @@ int main() {
     testOversizedProvenSetRejects();
     testGuardStmtBeforeIndexDefRecovers();
     testStaleIndexInOuterGuardRejects();
+    testDeepGuardChainRecovers();
+    testDeepChainWrongRegRejects();
+    testDeepChainBrokenDefaultRejects();
+    testDeepChainHeavyGuardRejects();
     if (failures != 0) {
         std::fprintf(stderr, "%d switch-ranges test(s) failed\n", failures);
         return 1;

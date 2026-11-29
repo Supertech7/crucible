@@ -301,3 +301,29 @@ set_tests_properties(decompile_swftm PROPERTIES
     FIXTURES_REQUIRED sample_elf
     PASS_REGULAR_EXPRESSION "case 1:.*a0 \\+= 2;.*a0 \\+= 3;.*goto L_1ed4.*default:"
     FAIL_REGULAR_EXPRESSION "goto \\*|case 1: goto")
+
+# swchain6: FIVE signed guard blocks jointly prove the index range [3,5] —
+# beyond the old fixed 4-link guard-chain cap. The bounds are pairwise
+# non-redundant and the outermost guard carries the essential lower
+# bound, so any truncation leaves the index unbounded below: recovery
+# exercises the adaptive deep-chain walk and all five guards must
+# collapse into the dispatch.
+add_test(NAME decompile_swchain6 COMMAND $<TARGET_FILE:riscv-decomp> --func swchain6 ${DC_FIXTURE})
+set_tests_properties(decompile_swchain6 PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 3:.*case 4:.*case 5:.*default:"
+    FAIL_REGULAR_EXPRESSION "goto \\*")
+
+add_test(NAME decompile_swchain6_flat COMMAND $<TARGET_FILE:riscv-decomp> --no-structure --func swchain6 ${DC_FIXTURE})
+set_tests_properties(decompile_swchain6_flat PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 3: goto")
+
+# swchain6n: near-miss twin — guard g1 bounds a1 instead of a0, so the
+# five-link chain collects but its DNF proof fails. Recovery must refuse:
+# no switch, the computed goto survives.
+add_test(NAME decompile_swchain6n COMMAND $<TARGET_FILE:riscv-decomp> --func swchain6n ${DC_FIXTURE})
+set_tests_properties(decompile_swchain6n PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "swchain6n"
+    FAIL_REGULAR_EXPRESSION "switch \\(")

@@ -118,6 +118,156 @@ bool tryAffineSwitch(
 }
 
 
+// ---------------------------------------------------------------------------
+// Deep guard-chain collection (Attempt B support)
+// ---------------------------------------------------------------------------
+
+// Node count of an expression tree, saturated at `cap`. Used only as a
+// cheapness budget for guard links, so an exact count past the cap is
+// unnecessary; pathological depth reports as expensive.
+size_t exprSizeCapped(const ExprPtr& e, size_t cap, int depth = 0) {
+    if (!e || cap == 0) return 0;
+    if (depth > 48) return cap;
+    size_t n = 1;
+    auto add = [&](const ExprPtr& c) {
+        if (n < cap) n += exprSizeCapped(c, cap - n, depth + 1);
+    };
+    add(e->lhs);
+    add(e->rhs);
+    add(e->selElse);
+    for (const auto& a : e->args) add(a);
+    return n;
+}
+
+// Adaptive bounds for the deep guard-chain walk below. The link cap keeps
+// the DNF cross-product / freshness-window work in Attempt B bounded
+// (collectBoundsDnf itself caps alternatives at kBoundsDnfMaxAlts and the
+// per-guard intersection at 64); the cost budget makes the widening
+// adaptive — long runs of trivial compare blocks are admitted, while a
+// chain whose guards carry heavy bodies or huge conditions stops early,
+// leaving a still-valid shorter prefix.
+constexpr int kMaxGuardChainLinks = 16;
+constexpr size_t kMaxGuardChainCost = 64;
+constexpr size_t kGuardChainCondSizeCap = 128;
+
+// Walks backwards from the dispatch block through CondJump predecessors
+// that all share one "other" (default-side) successor, collecting the
+// guard chain outermost-first. This mirrors collectGuardChain
+// (detail_recovery.cpp) — identical candidate scan, shared-default
+// requirement, and sole-predecessor domination proof — but replaces the
+// fixed 4-step cap with the adaptive link/cost budgets above. Every proof
+// obligation is unchanged; only the size bound moved. Returns false when
+// no guard exists or the structure is ambiguous.
+bool collectGuardChainDeep(Function& fn, BasicBlock& dispatch,
+                           const std::unordered_map<Addr, int>& blockAt,
+                           std::vector<GuardStep>& guards, Addr& defaultAddr,
+                           const ArchInfo& arch) {
+    (void)arch;  // kept for signature parity with collectGuardChain
+    std::unordered_map<Addr, BasicBlock*> byStart;
+    for (auto& b : fn.blocks) byStart[b.start] = &b;
+
+    struct PredEdge { Addr from; };
+    std::unordered_map<Addr, std::vector<PredEdge>> preds;
+    auto addPred = [&](Addr to, Addr from) {
+        if (blockAt.count(to)) preds[to].push_back({from});
+    };
+    for (const auto& p : fn.blocks) {
+        switch (p.term.kind) {
+            case TermKind::CondJump:
+                addPred(p.term.target, p.start);
+                addPred(p.term.fallthrough, p.start);
+                break;
+            case TermKind::Jump:
+                addPred(p.term.target, p.start);
+                break;
+            case TermKind::Fall:
+                addPred(p.end, p.start);
+                break;
+            case TermKind::IndirectJump:
+                if (p.term.isSwitch)
+                    for (int s : p.succ)
+                        if (s >= 0 && s < static_cast<int>(fn.blocks.size()))
+                            addPred(fn.blocks[s].start, p.start);
+                break;
+            default:
+                break;
+        }
+    }
+
+    Addr current = dispatch.start;
+    Addr def = 0;
+    size_t costLeft = kMaxGuardChainCost;
+    std::vector<GuardStep> rev;  // collected innermost-first
+    for (int step = 0; step < kMaxGuardChainLinks; ++step) {
+        const auto it = preds.find(current);
+        if (it == preds.end()) break;
+        BasicBlock* g = nullptr;
+        bool taken = false;
+        Addr other = 0;
+        int nCand = 0;
+        for (const auto& e : it->second) {
+            const auto bi = byStart.find(e.from);
+            if (bi == byStart.end()) continue;
+            BasicBlock* p = bi->second;
+            if (p->term.kind != TermKind::CondJump) continue;
+            const bool toT = p->term.target == current;
+            const bool toF = p->term.fallthrough == current;
+            if (!toT && !toF) continue;
+            ++nCand;
+            g = p;
+            taken = toT;
+            other = toT ? p->term.fallthrough : p->term.target;
+        }
+        if (nCand != 1 || !g) break;      // 0 or ambiguous: chain ends
+        if (other == current) break;      // degenerate: both edges continue
+        if (def == 0) {
+            def = other;
+        } else if (other != def) {
+            break;                        // unrelated predecessor: chain ends
+        }
+        // Adaptive cost gate: a link whose statements + condition size
+        // exceed the remaining budget ends the walk. The collected prefix
+        // is still a valid guard chain (the structural validation below
+        // never required the outermost link's own predecessors), so this
+        // is a conservative shorten, not a reject.
+        const size_t linkCost =
+            g->stmts.size() +
+            exprSizeCapped(g->term.cond, kGuardChainCondSizeCap);
+        if (linkCost > costLeft) break;
+        costLeft -= linkCost;
+        rev.push_back({g, taken, other});
+        current = g->start;
+    }
+    if (rev.empty() || def == 0 || !blockAt.count(def) || def == dispatch.start)
+        return false;
+    for (const auto& s : rev)
+        if (s.block->start == def) return false;
+
+    guards.assign(rev.rbegin(), rev.rend());  // outermost-first
+    defaultAddr = def;
+
+    // Structural validation: the dispatch block's only predecessor must be
+    // the innermost guard, and each inner guard's only predecessor must be
+    // the previous (outer) guard — otherwise some path reaches the dispatch
+    // without passing every bound.
+    auto solePred = [&](Addr start, Addr expectFrom) {
+        const auto it = preds.find(start);
+        return it != preds.end() && it->second.size() == 1 &&
+               it->second[0].from == expectFrom;
+    };
+    {
+        const auto it = preds.find(dispatch.start);
+        if (it == preds.end() || it->second.size() != 1 ||
+            it->second[0].from != guards.back().block->start)
+            return false;
+    }
+    for (size_t i = 1; i < guards.size(); ++i)
+        if (!solePred(guards[i].block->start, guards[i - 1].block->start))
+            return false;
+    return true;
+}
+
+
 void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch) {
     std::unordered_map<Addr, int> blockAt;
     for (const auto& b : fn.blocks) blockAt[b.start] = b.id;
@@ -347,7 +497,9 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
         {
             std::vector<GuardStep> guards;
             Addr defAddr = 0;
-            if (collectGuardChain(fn, block, blockAt, guards, defAddr, arch)) {
+            // Deep variant: same proof as collectGuardChain but with an
+            // adaptive link/cost budget instead of the fixed 4-link cap.
+            if (collectGuardChainDeep(fn, block, blockAt, guards, defAddr, arch)) {
                 // Reaching-def order for the index register: the dispatch
                 // block executes last, then the guards innermost-first.
                 std::vector<const std::vector<Stmt>*> order;
