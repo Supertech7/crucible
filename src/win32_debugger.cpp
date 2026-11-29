@@ -43,6 +43,11 @@
 #endif
 #include <windows.h>
 #include <tlhelp32.h>
+// dbghelp.h supplies the SYMBOL_INFOW/callback TYPES only — every
+// dbghelp entry point is resolved at runtime via LoadLibrary so a
+// missing/broken dbghelp.dll degrades to export-table symbols instead
+// of a hard link-time dependency.
+#include <dbghelp.h>
 #endif
 
 namespace dc {
@@ -132,6 +137,249 @@ bool peEntryRva(const std::string& path, uint32_t& entryRva,
     return ok && (optMagic == 0x10b || optMagic == 0x20b);
 }
 
+// ---- symbol support -------------------------------------------------------
+//
+// symbols() is filled from two independent lanes at open():
+//
+//   1. PE export tables — pure file parsing (no dbghelp, no PDB). Every
+//      loaded module's exports become (name, imageBase + funcRva)
+//      candidates. This lane always works while the module files are
+//      readable, and it is what dbghelp itself falls back to for
+//      exported functions when no PDB exists.
+//   2. dbghelp.dll PDB publics for the MAIN module only — resolved
+//      dynamically (LoadLibrary/GetProcAddress) so dbghelp absence is
+//      a clean degradation, not a load failure. SymInitialize honors
+//      _NT_SYMBOL_PATH (wide, via GetEnvironmentVariableW): unset ->
+//      dbghelp's built-in default search (module directories, no
+//      network server); set -> full sympath syntax including
+//      srv*<cache>*<server> download paths. There is deliberately NO
+//      implicit Microsoft symbol server: silently fetching PDBs for
+//      system DLLs on every attach would be slow and surprising.
+//      Only the main module is enumerated: a full SymEnumSymbols over
+//      every loaded DLL would pull/download megabytes of publics for
+//      marginal entry-resolution gain (exports already cover name ->
+//      addr for the rest).
+
+// Appends every non-forwarded export of the PE at `path` to `out` as
+// (name, imageBase + funcRva). Returns false only when the file cannot
+// be opened/read as a PE; malformed tables just yield fewer entries.
+// Handles both PE32 and PE32+ optional-header layouts.
+bool peEnumerateExports(const std::string& path, uint64_t imageBase,
+                        std::vector<std::pair<std::string, Addr>>& out,
+                        size_t cap) {
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    auto rd = [&](uint64_t off, void* dst, size_t n) -> bool {
+        return _fseeki64(fp, static_cast<__int64>(off), SEEK_SET) == 0 &&
+               std::fread(dst, 1, n, fp) == n;
+    };
+    auto rd32 = [&](uint64_t off, uint32_t& v) { return rd(off, &v, 4); };
+
+    struct Sec {
+        uint32_t vaddr, span, rawptr;
+    };
+    std::vector<Sec> secs;
+    uint32_t expRva = 0, expSize = 0;
+    bool ok = false;
+    do {
+        uint8_t dos[64];
+        uint64_t peOff = 0;
+        if (!rd(0, dos, sizeof(dos)) || dos[0] != 'M' || dos[1] != 'Z')
+            break;
+        std::memcpy(&peOff, dos + 0x3c, 4);
+        uint8_t sig[4];
+        if (!rd(peOff, sig, 4) || sig[0] != 'P' || sig[1] != 'E')
+            break;
+        uint8_t coff[20];
+        if (!rd(peOff + 4, coff, sizeof(coff))) break;
+        const uint16_t machine =
+            static_cast<uint16_t>(coff[0] | (coff[1] << 8));
+        const uint16_t nsec =
+            static_cast<uint16_t>(coff[2] | (coff[3] << 8));
+        const uint16_t sizeOpt =
+            static_cast<uint16_t>(coff[16] | (coff[17] << 8));
+        if (machine != 0x14c && machine != 0x8664) break;  // i386/x64 only
+        const uint64_t optOff = peOff + 24;
+        std::vector<uint8_t> opt(sizeOpt);
+        if (!rd(optOff, opt.data(), opt.size())) break;
+        uint16_t magic = 0;
+        std::memcpy(&magic, opt.data(), 2);
+        const bool pe32plus = (magic == 0x20b);
+        if (!pe32plus && magic != 0x10b) break;
+        // DataDirectory[0] (export): PE32+ dirs start at opt+112,
+        // NumberOfRvaAndSizes at opt+108; PE32: opt+96 / opt+92.
+        const size_t dirBase = pe32plus ? 112 : 96;
+        const size_t numDirOff = pe32plus ? 108 : 92;
+        if (opt.size() < dirBase + 8) break;
+        uint32_t numDirs = 0;
+        std::memcpy(&numDirs, opt.data() + numDirOff, 4);
+        if (numDirs < 1) break;
+        std::memcpy(&expRva, opt.data() + dirBase, 4);
+        std::memcpy(&expSize, opt.data() + dirBase + 4, 4);
+        if (expRva == 0 || expSize == 0) { ok = true; break; }  // no exports
+        // Section table -> RVA-to-file-offset map.
+        const uint64_t secOff = optOff + sizeOpt;
+        secs.reserve(nsec);
+        for (uint16_t i = 0; i < nsec; ++i) {
+            uint8_t sh[40];
+            if (!rd(secOff + static_cast<uint64_t>(i) * 40, sh,
+                   sizeof(sh)))
+                break;
+            Sec s{};
+            uint32_t vsize = 0, rawsize = 0;
+            std::memcpy(&vsize, sh + 8, 4);
+            std::memcpy(&s.vaddr, sh + 12, 4);
+            std::memcpy(&rawsize, sh + 16, 4);
+            std::memcpy(&s.rawptr, sh + 20, 4);
+            s.span = vsize > rawsize ? vsize : rawsize;
+            secs.push_back(s);
+        }
+        ok = true;
+    } while (false);
+    if (!ok) {
+        std::fclose(fp);
+        return false;
+    }
+    if (expRva == 0 || expSize == 0) {
+        std::fclose(fp);
+        return true;  // valid PE, simply no export directory
+    }
+    auto rvaToOff = [&](uint32_t rva, uint64_t& off) -> bool {
+        for (const Sec& s : secs) {
+            if (rva >= s.vaddr && rva - s.vaddr < s.span) {
+                off = static_cast<uint64_t>(s.rawptr) + (rva - s.vaddr);
+                return true;
+            }
+        }
+        if (!secs.empty() && rva < secs.front().vaddr) {
+            off = rva;  // headers map 1:1
+            return true;
+        }
+        return false;
+    };
+    // IMAGE_EXPORT_DIRECTORY (40 bytes).
+    uint8_t ed[40];
+    uint64_t edOff = 0;
+    if (!rvaToOff(expRva, edOff) || !rd(edOff, ed, sizeof(ed))) {
+        std::fclose(fp);
+        return true;  // table unreadable: keep whatever we have (none)
+    }
+    uint32_t numFuncs = 0, numNames = 0, addrFuncs = 0, addrNames = 0,
+             addrOrds = 0;
+    std::memcpy(&numFuncs, ed + 20, 4);
+    std::memcpy(&numNames, ed + 24, 4);
+    std::memcpy(&addrFuncs, ed + 28, 4);
+    std::memcpy(&addrNames, ed + 32, 4);
+    std::memcpy(&addrOrds, ed + 36, 4);
+    if (numNames == 0 || numNames > 0x100000 || numFuncs == 0 ||
+        numFuncs > 0x100000) {
+        std::fclose(fp);
+        return true;  // implausible counts: bail, not a crash risk
+    }
+    std::vector<uint32_t> funcs(numFuncs);
+    std::vector<uint32_t> names(numNames);
+    std::vector<uint16_t> ords(numNames);
+    uint64_t off = 0;
+    const bool tablesOk =
+        rvaToOff(addrFuncs, off) &&
+        rd(off, funcs.data(), static_cast<size_t>(numFuncs) * 4) &&
+        rvaToOff(addrNames, off) &&
+        rd(off, names.data(), static_cast<size_t>(numNames) * 4) &&
+        rvaToOff(addrOrds, off) &&
+        rd(off, ords.data(), static_cast<size_t>(numNames) * 2);
+    if (tablesOk) {
+        for (uint32_t i = 0; i < numNames && out.size() < cap; ++i) {
+            uint64_t noff = 0;
+            if (!rvaToOff(names[i], noff)) continue;
+            char nm[512] = {};
+            if (!rd(noff, nm, sizeof(nm) - 1) || nm[0] == '\0') continue;
+            if (ords[i] >= numFuncs) continue;
+            const uint32_t frva = funcs[ords[i]];
+            if (frva == 0) continue;
+            // Forwarded exports point back inside the export dir —
+            // they are aliases (e.g. kernel32->kernelbase), skip them:
+            // the real target module exports the name itself.
+            if (frva >= expRva && frva < expRva + expSize) continue;
+            out.emplace_back(nm, static_cast<Addr>(imageBase + frva));
+        }
+    }
+    std::fclose(fp);
+    return true;
+}
+
+// dbghelp.dll function table, resolved lazily by SymFuncs::load().
+// Every entry point dbghelp needs is fetched by name so partial or
+// ancient dbghelp builds fail the load() check cleanly.
+struct SymFuncs {
+    decltype(&::SymSetOptions) SetOptions = nullptr;
+    decltype(&::SymInitializeW) Initialize = nullptr;
+    decltype(&::SymCleanup) Cleanup = nullptr;
+    decltype(&::SymLoadModuleExW) LoadModuleEx = nullptr;
+    decltype(&::SymEnumSymbolsW) EnumSymbols = nullptr;
+    HMODULE mod = nullptr;
+
+    bool load() {
+        if (mod) return true;
+        mod = LoadLibraryW(L"dbghelp.dll");
+        if (!mod) return false;
+        SetOptions = reinterpret_cast<decltype(SetOptions)>(
+            GetProcAddress(mod, "SymSetOptions"));
+        Initialize = reinterpret_cast<decltype(Initialize)>(
+            GetProcAddress(mod, "SymInitializeW"));
+        Cleanup = reinterpret_cast<decltype(Cleanup)>(
+            GetProcAddress(mod, "SymCleanup"));
+        LoadModuleEx = reinterpret_cast<decltype(LoadModuleEx)>(
+            GetProcAddress(mod, "SymLoadModuleExW"));
+        EnumSymbols = reinterpret_cast<decltype(EnumSymbols)>(
+            GetProcAddress(mod, "SymEnumSymbolsW"));
+        if (!SetOptions || !Initialize || !Cleanup || !LoadModuleEx ||
+            !EnumSymbols) {
+            unload();
+            return false;
+        }
+        return true;
+    }
+    void unload() {
+        if (mod) FreeLibrary(mod);
+        mod = nullptr;
+        SetOptions = nullptr;
+        Initialize = nullptr;
+        Cleanup = nullptr;
+        LoadModuleEx = nullptr;
+        EnumSymbols = nullptr;
+    }
+};
+
+// Context + callback for SymEnumSymbolsW: appends (name, address)
+// pairs until the shared cap, then stops enumeration (returning
+// FALSE ends the walk; SymEnumSymbols reports success either way).
+struct EnumSymCtx {
+    std::vector<std::pair<std::string, Addr>>* out;
+    size_t cap;
+    bool truncated = false;
+};
+
+BOOL CALLBACK dbgSymEnumCb(PSYMBOL_INFOW sym, ULONG /*size*/,
+                           PVOID user) {
+    auto* ctx = static_cast<EnumSymCtx*>(user);
+    if (!ctx || !ctx->out || !sym) return FALSE;
+    if (ctx->out->size() >= ctx->cap) {
+        ctx->truncated = true;
+        return FALSE;
+    }
+    // SYMBOL_INFOW::Name is WCHAR; convert to UTF-8 like the rest of
+    // the backend's string handling.
+    const int wn = WideCharToMultiByte(CP_UTF8, 0, sym->Name, -1,
+                                       nullptr, 0, nullptr, nullptr);
+    if (wn <= 1) return TRUE;  // empty name: skip, keep enumerating
+    std::string name(static_cast<size_t>(wn - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, sym->Name, -1, name.data(), wn,
+                        nullptr, nullptr);
+    ctx->out->emplace_back(std::move(name),
+                           static_cast<Addr>(sym->Address));
+    return TRUE;
+}
+
 #endif  // _WIN32
 
 }  // namespace
@@ -143,8 +391,18 @@ struct Win32DebuggerBackend::Impl {
     bool alive = false;           // process has not exited
     bool running = false;         // threads resumed (transient, inside pumps)
     Addr entry = 0;
+    uint64_t imageBase = 0;   // main module base (0 until known)
     std::vector<uint64_t> args;
-    std::vector<std::pair<std::string, Addr>> symbols;  // always empty (no PDB lane)
+    std::vector<std::pair<std::string, Addr>> symbols;
+    // Symbol-lane diagnostics: "" when clean or when the dbghelp lane
+    // was skipped silently; a short note when dbghelp/PDB lookup failed
+    // (export-table symbols may still be present). Not an engine fault
+    // — deliberately kept out of lastError.
+    std::string symbolNote;
+    // dbghelp.dll resolved lazily by loadSymbols(); freed there (or in
+    // ~Impl if open() bailed mid-load).
+    SymFuncs sym;
+    bool symInitDone = false;  // SymInitialize without matching Cleanup
     std::string lastError;
     uint64_t steps = 0;
 
@@ -220,8 +478,17 @@ struct Win32DebuggerBackend::Impl {
     // Re-arms every bp parked in bpPendingRearm (the restored insn has
     // executed). Called by stepN() after each completed step.
     void rearmBreakpoints();
+    // Fills `symbols` from PE export tables + (optionally) dbghelp PDB
+    // publics for the main module. Never fails open(): problems land
+    // in `symbolNote` and symbols may be empty.
+    void loadSymbols();
 
     ~Impl() {
+        // dbghelp state must be released before hProcess closes.
+        if (symInitDone && sym.Cleanup && hProcess)
+            sym.Cleanup(hProcess);
+        symInitDone = false;
+        sym.unload();
         for (auto& [tid, h] : threads)
             if (h) CloseHandle(h);
         threads.clear();
@@ -794,6 +1061,115 @@ void Win32DebuggerBackend::Impl::rearmBreakpoints() {
     bpPendingRearm.clear();
 }
 
+// Fill `symbols` (name -> VA candidates) from two lanes; see the block
+// comment above peEnumerateExports for the coverage/honesty policy.
+// Runs once at open() while the debuggee is frozen at its initial
+// stop; every failure is recorded in `symbolNote`, never fatal.
+void Win32DebuggerBackend::Impl::loadSymbols() {
+    symbols.clear();
+    symbolNote.clear();
+    // Module list via Toolhelp32 (same snapshot style as threadCount).
+    // The exe is always the FIRST module entry; imageBase (when known)
+    // is the fallback matcher.
+    struct Mod {
+        std::wstring path;
+        std::wstring name;
+        uint64_t base = 0;
+        uint32_t size = 0;
+        bool main = false;
+    };
+    std::vector<Mod> mods;
+    HANDLE snap = CreateToolhelp32Snapshot(
+        TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snap != INVALID_HANDLE_VALUE) {
+        MODULEENTRY32W me{};
+        me.dwSize = sizeof(me);
+        bool first = true;
+        for (BOOL okm = Module32FirstW(snap, &me); okm;
+             okm = Module32NextW(snap, &me)) {
+            Mod m;
+            m.path = me.szExePath;
+            m.name = me.szModule;
+            m.base = reinterpret_cast<uint64_t>(me.modBaseAddr);
+            m.size = me.modBaseSize;
+            m.main = first || (imageBase != 0 && m.base == imageBase);
+            first = false;
+            mods.push_back(std::move(m));
+        }
+        CloseHandle(snap);
+    }
+
+    // Lane 1: PE export tables for every module — always attempted,
+    // needs no dbghelp and no PDB.
+    constexpr size_t kSymCap = 262144;  // bounds PDB-publics blowup
+    for (const Mod& m : mods) {
+        if (symbols.size() >= kSymCap) break;
+        if (m.path.empty() || m.base == 0) continue;
+        int wn = WideCharToMultiByte(CP_UTF8, 0, m.path.c_str(), -1,
+                                     nullptr, 0, nullptr, nullptr);
+        if (wn <= 1) continue;
+        std::string pathA(static_cast<size_t>(wn - 1), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, m.path.c_str(), -1,
+                            pathA.data(), wn, nullptr, nullptr);
+        peEnumerateExports(pathA, m.base, symbols, kSymCap);
+    }
+
+    // Lane 2: dbghelp PDB publics for the main module only.
+    if (!sym.load()) {
+        symbolNote =
+            "dbghelp.dll unavailable; export-table symbols only";
+        return;
+    }
+    // UNDNAME: undecorated display names (matches ELF demangled
+    // convention); DEFERRED_LOADS: SymLoadModuleEx only records
+    // modules — PDBs load on first query (here: the main-module enum);
+    // DEBUG: dbghelp's own OutputDebugString diagnostics (inert unless
+    // THIS process is itself being debugged).
+    sym.SetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS |
+                   SYMOPT_DEBUG);
+    // Symbol path: _NT_SYMBOL_PATH verbatim when set (srv*cache*server
+    // syntax works); nullptr -> dbghelp defaults (module dirs, no
+    // implicit network server). See the policy comment above.
+    wchar_t wpath[32768] = {};
+    const DWORD wn = GetEnvironmentVariableW(L"_NT_SYMBOL_PATH",
+                                             wpath, 32767);
+    const PCWSTR userPath =
+        (wn > 0 && wn < 32767) ? static_cast<PCWSTR>(wpath) : nullptr;
+    if (!sym.Initialize(hProcess, userPath, FALSE)) {
+        symbolNote = "SymInitialize failed: " +
+                     win32Err("SymInitialize", GetLastError());
+        sym.unload();
+        return;
+    }
+    symInitDone = true;
+    // Register every module's base/size/path so dbghelp can map
+    // addresses; deferred loading keeps this cheap (no PDB fetch until
+    // a module is actually queried — only the main module is).
+    for (const Mod& m : mods) {
+        if (m.base == 0 || m.path.empty()) continue;
+        sym.LoadModuleEx(hProcess, nullptr, m.path.c_str(),
+                         m.name.empty() ? nullptr : m.name.c_str(),
+                         m.base, m.size, nullptr, 0);
+    }
+    const Mod* mainMod = nullptr;
+    for (const Mod& m : mods) {
+        if (m.main) {
+            mainMod = &m;
+            break;
+        }
+    }
+    if (mainMod && mainMod->base != 0) {
+        EnumSymCtx ec{&symbols, kSymCap};
+        sym.EnumSymbols(hProcess, mainMod->base, nullptr,
+                        &dbgSymEnumCb, &ec);
+        if (ec.truncated)
+            symbolNote = "symbol table truncated at entry cap";
+    }
+    sym.Cleanup(hProcess);
+    symInitDone = false;
+    sym.unload();
+}
+
 #endif  // _WIN32
 
 // ---- public API -----------------------------------------------------------
@@ -918,6 +1294,7 @@ Result<std::unique_ptr<IDebuggerBackend>> Win32DebuggerBackend::open(
                             info.exePath = path;
                             info.imageBase =
                                 reinterpret_cast<uint64_t>(me.modBaseAddr);
+                            im.imageBase = info.imageBase;
                         }
                         CloseHandle(snap);
                     }
@@ -1055,6 +1432,7 @@ Result<std::unique_ptr<IDebuggerBackend>> Win32DebuggerBackend::open(
         im.args = {};
         info.imageBase = imageBase;
         info.entry = im.entry;
+        im.imageBase = imageBase;
     }
 
     if (!im.hProcess) {
@@ -1073,6 +1451,12 @@ Result<std::unique_ptr<IDebuggerBackend>> Win32DebuggerBackend::open(
     }
     // Populate thread map for the initial thread.
     im.threadHandle(im.curTid);
+    // Resolve name -> address candidates (PE exports always; dbghelp
+    // PDB publics for the main module when a PDB is reachable). Runs
+    // while the debuggee is still frozen at its initial stop; symbol
+    // problems degrade to `symbolNote` + possibly-empty symbols, never
+    // a failed open.
+    im.loadSymbols();
     return Out::success(std::move(dbg));
 #else
     (void)params;
@@ -1939,9 +2323,16 @@ bool Win32DebuggerBackend::enableReverse(uint64_t) { return false; }
 
 const std::vector<std::pair<std::string, Addr>>&
 Win32DebuggerBackend::symbols() const {
-    // No PDB/symbol lane yet — always empty (documented).
+#ifdef _WIN32
+    // Filled at open() by Impl::loadSymbols: PE export-table symbols
+    // for every module plus dbghelp PDB publics for the main module
+    // (empty when neither lane produced anything — e.g. no readable
+    // module files and no dbghelp.dll; see Impl::symbolNote).
+    return impl_->symbols;
+#else
     static const std::vector<std::pair<std::string, Addr>> kEmpty;
     return kEmpty;
+#endif
 }
 
 Addr Win32DebuggerBackend::entry() const {
@@ -1964,6 +2355,14 @@ const std::vector<uint64_t>& Win32DebuggerBackend::args() const {
 std::string Win32DebuggerBackend::lastError() const {
 #ifdef _WIN32
     return impl_->lastError;
+#else
+    return "";
+#endif
+}
+
+std::string Win32DebuggerBackend::symbolNote() const {
+#ifdef _WIN32
+    return impl_->symbolNote;
 #else
     return "";
 #endif

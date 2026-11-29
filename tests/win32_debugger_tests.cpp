@@ -177,6 +177,14 @@ bool isPrefixByte(uint8_t b) {
 
 }  // namespace
 
+#ifdef _WIN32
+// Exported so the PE export-table symbol lane has a deterministic
+// symbol to find: this test exe is built without /Zi (Release), so
+// there is no PDB — the dbghelp PDB lane legitimately finds nothing
+// and the export lane is what symbols() must surface.
+__declspec(dllexport) void win32DbgSymbolsProbe() {}
+#endif
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     // Child mode: argv[1] == "--win32-dbg-child", argv[2] = parent pid.
@@ -244,7 +252,36 @@ int main(int argc, char** argv) {
         CHECK(dbg.supportsStepOut());   // [rsp] heuristic
         CHECK(dbg.supportsBreakpoints());
         CHECK(!dbg.tracing());
-        CHECK(dbg.symbols().empty());   // no PDB lane yet
+
+        // ---- symbols: PE export-table lane (always on) + dbghelp
+        // PDB lane (main module; this exe has no PDB — Release build
+        // without /Zi — so PDB publics legitimately contribute
+        // nothing). The dllexport probe must appear at
+        // imageBase + its RVA; system-DLL exports should also be
+        // present (kernel32/ntdll are always loaded). ----
+        {
+            const dc::Addr probeRva =
+                reinterpret_cast<dc::Addr>(&win32DbgSymbolsProbe) -
+                reinterpret_cast<dc::Addr>(GetModuleHandleA(nullptr));
+            const dc::Addr probeVa = info.imageBase + probeRva;
+            const auto& syms = dbg.symbols();
+            CHECK(!syms.empty());
+            bool foundProbe = false, foundK32 = false;
+            for (const auto& s : syms) {
+                if (s.first == "win32DbgSymbolsProbe") {
+                    foundProbe = true;
+                    CHECK(s.second == probeVa);
+                }
+                if (s.first == "CreateFileW") foundK32 = true;
+            }
+            CHECK(foundProbe);
+            CHECK(foundK32);  // kernel32/kernelbase export via PE lane
+            // dbghelp.dll is a Windows system DLL and SymInitialize on
+            // a valid debuggee handle succeeds — the note stays clean
+            // even though this exe has no PDB (no symbols != error).
+            CHECK(static_cast<dc::Win32DebuggerBackend*>(
+                      opened.value.get())->symbolNote().empty());
+        }
 
         // ---- registers: amd64 table, rip/rsp sane ----
         CHECK(dbg.regDesc().size() == 56);
@@ -494,6 +531,19 @@ int main(int argc, char** argv) {
                 dc::IDebuggerBackend& dbg = *attached.value;
                 CHECK(dbg.archName() == "x86-64");
                 CHECK(dbg.pc() != 0);
+                // Attach resolves the same symbol lanes (module
+                // snapshot + dbghelp) — the child exe's dllexport
+                // probe must be found here too.
+                {
+                    bool foundProbe = false;
+                    for (const auto& s : dbg.symbols()) {
+                        if (s.first == "win32DbgSymbolsProbe") {
+                            foundProbe = true;
+                            break;
+                        }
+                    }
+                    CHECK(foundProbe);
+                }
                 uint64_t v = 0;
                 CHECK(dbg.readMem(dbg.pc(), 8, v));
                 // One real step on the attached process (the backend

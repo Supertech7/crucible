@@ -442,7 +442,14 @@ struct Win32ImageInfo {
 //   * reset(entry,args) cannot re-prime a real process: it records
 //     entry/args, clears breakpoints, sets rip=entry when entry!=0,
 //     and loads the first four SysV/Win64 args into rcx/rdx/r8/r9.
-//   * Symbols are not resolved (no PDB lane yet); symbols() is empty.
+//   * Symbols come from two lanes filled at open(): PE export-table
+//     parsing for EVERY loaded module (always attempted — needs only
+//     readable module files), plus dbghelp.dll PDB publics for the
+//     MAIN module only when dbghelp loads and a PDB is reachable via
+//     _NT_SYMBOL_PATH/default search. dbghelp is resolved dynamically:
+//     its absence degrades to exports-only, never a failed open.
+//     symbols() may legitimately be empty (e.g. a PDB-less exe with no
+//     exports); Impl::symbolNote records why.
 //   * The destructor detaches (DebugActiveProcessStop) — it never
 //     kills the debuggee — after restoring all patched breakpoint
 //     bytes. Removing the backend mid-run leaves the process running.
@@ -521,6 +528,12 @@ public:
     Addr entry() const override;
     const std::vector<uint64_t>& args() const override;
     std::string lastError() const override;
+    // Open-time symbol-load diagnostic ("" when clean or fully
+    // loaded): e.g. "dbghelp.dll unavailable; export-table symbols
+    // only" or a SymInitialize failure. Export symbols may still be
+    // present when this is non-empty. Backend-specific — not part of
+    // IDebuggerBackend.
+    std::string symbolNote() const;
 
 private:
     Win32DebuggerBackend();  // allocates Impl; use open()
