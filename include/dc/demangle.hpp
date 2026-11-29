@@ -3,8 +3,11 @@
 // Best-effort C++ symbol demangler (BUILD_PLAN dc_lang: "Demanglers
 // (Itanium/MSVC/Rust/Swift)"). Covers the Itanium C++ ABI (_Z...), the
 // MSVC decorated-name scheme (?name@@...), Rust legacy (_ZN...E with $
-// escapes) and Rust v0 (_R...) on a best-effort basis. Swift symbols
-// (_$s..., __swift_...) are detected but returned unchanged.
+// escapes), Rust v0 (_R...) and Swift stable mangling (_$s/_$S/$s/$S)
+// on a best-effort basis. Swift covers the common entity/type/suffix
+// productions; anything outside that subset — generic signatures, 'Q'
+// archetypes, impl functions, '_T' (Swift 4.0), '__swift_*' runtime names,
+// Punycode/'0'-form identifiers — passes through unchanged.
 //
 // demangle() is total: it never throws, never crashes on hostile input
 // (truncated strings, deep nesting), and returns the input unchanged when
@@ -22,7 +25,7 @@ enum class Mangler : uint8_t {
     MSVC,       // MSVC decorated name: ?name@@...
     RustV0,     // Rust v0: _R...
     RustLegacy, // Rust legacy: _ZN...E with $-escapes / hash suffix
-    Swift,      // Swift: _$s..., __swift_... (detected only; passthrough)
+    Swift,      // Swift: _$s/_$S/$s/$S, _T, __swift_ (subset; else passthrough)
 };
 
 // Heuristic classification by prefix/shape. Does not validate the body.

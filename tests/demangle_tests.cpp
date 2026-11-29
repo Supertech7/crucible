@@ -1,5 +1,5 @@
 // Symbol demangler tests (BUILD_PLAN dc_lang): table-driven coverage for the
-// Itanium, MSVC, and Rust (legacy + v0) demanglers plus passthrough and
+// Itanium, MSVC, Rust (legacy + v0) and Swift demanglers plus passthrough and
 // hostile-input cases. Built as its own executable (dc_demangle_tests) so it
 // does not disturb the shared dc_tests harness.
 
@@ -171,6 +171,44 @@ void testRust() {
     checkDemangle("_RC7mycrate", "mycrate");
 }
 
+void testSwift() {
+    struct { const char* m; const char* d; } cases[] = {
+        // entities: modules, nominal parts, functions, variables
+        {"_$s4main3fooyyF", "main.foo()"},
+        {"$s4main3fooyyF", "main.foo()"},
+        {"_$s4main1AC1fyyF", "main.A.f()"},
+        {"_$s4main3fooSiSiF", "main.foo(Swift.Int) -> Swift.Int"},
+        {"_$s4main3fooSiSi_SitF", "main.foo(Swift.Int, Swift.Int) -> Swift.Int"},
+        {"_$s4main3fooSivg", "main.foo.getter: Swift.Int"},
+        {"_$s4main1xSivg", "main.x.getter: Swift.Int"},
+        {"_$s4main1ACfd", "main.A.deinit"},
+        {"_$s4main1AC1fyyFTc", "main.A.f() (curry thunk)"},
+        {"_$s4main1AC1fyyFZ", "main.A.f() (static)"},
+        // nominal types + global suffixes
+        {"_$s4main1AV", "main.A"},
+        {"_$s4main1AVN", "main.A (type metadata)"},
+        {"_$s4main1AVMa", "main.A (type metadata access function)"},
+        {"_$s4main1ACySiG", "main.A<Swift.Int>"},
+        // substitutions
+        {"_$s4main1AC1fyACF", "main.A.f(main.A)"},
+        // operators
+        {"_$s2My1poiySi_SitF", "My.+(Swift.Int, Swift.Int)"},
+        // std substitutions / builtins / optionals / bound generics
+        {"_$sSa", "Swift.Array"},
+        {"_$sSaySiG", "Swift.Array<Swift.Int>"},
+        {"_$sSiSg", "Swift.Optional<Swift.Int>"},
+        {"_$sScA", "Swift.Actor"},
+        {"_$sSiMa", "Swift.Int (type metadata access function)"},
+        // tuples (with labels)
+        {"_$sSi_Sit", "(Swift.Int, Swift.Int)"},
+        {"_$sSi1x_Si1yt", "(x: Swift.Int, y: Swift.Int)"},
+        // metatype / existential
+        {"_$s4main1AVm", "main.A.Type"},
+        {"_$s4main3Foop", "any main.Foo"},
+    };
+    for (auto& c : cases) checkDemangle(c.m, c.d);
+}
+
 void testPassthrough() {
     checkPassthrough("main");
     checkPassthrough("sub_1234");
@@ -181,8 +219,15 @@ void testPassthrough() {
     checkPassthrough("_Z@!#");
     checkPassthrough("?unclosed");
     checkPassthrough("?$template@@YAXXZ");
-    checkPassthrough("_$s4main3fooyyF");
     checkPassthrough("__swift_once");
+    // Swift: unsupported shapes pass through unchanged
+    checkPassthrough("_$s");
+    checkPassthrough("_$s4main");
+    checkPassthrough("_$s4main1A");
+    checkPassthrough("_$s4main3foo");
+    checkPassthrough("_TtC4main3Foo");
+    checkPassthrough("_$sQq");
+    checkPassthrough("_$s4main1AC1fQqyyF");
     checkPassthrough("");
     // over-length input cap
     std::string big = "_Z" + std::string(5000, 'i');
@@ -220,6 +265,7 @@ int main() {
     testItanium();
     testMsvc();
     testRust();
+    testSwift();
     testPassthrough();
     testDetect();
     if (failures == 0) {
