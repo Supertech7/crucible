@@ -2508,3 +2508,36 @@ if(WIN32)
                 "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:re-headless>")
     endif()
 endif()
+
+# ===========================================================================
+# re-server: standalone collaboration sync daemon (Phase 7). Serves the
+# dc::CollabServer line-delimited JSON op-log protocol over TCP for a
+# hosted .reproj project; op log persists to the <project>.reops sidecar.
+# Plaintext TCP only in this slice (no TLS infra in libdc) — binds
+# loopback by default and warns loudly on non-loopback binds.
+# Wire-compatible with `re-collab serve/sync` and dc::CollabClient.
+# Self-contained EOF block appended to minimize merge friction.
+# ===========================================================================
+add_executable(re-server apps/re-server/main.cpp)
+target_link_libraries(re-server PRIVATE dc)
+if(MINGW)
+    target_link_options(re-server PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET re-server POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:re-server>")
+endif()
+if(MSVC)
+    target_compile_options(re-server PRIVATE /W4)
+else()
+    target_compile_options(re-server PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+if(Python3_Interpreter_FOUND)
+    add_test(NAME re_server_cli
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_re_server.py
+            --re-server $<TARGET_FILE:re-server>
+            --re-collab $<TARGET_FILE:re-collab>)
+    set_tests_properties(re_server_cli PROPERTIES TIMEOUT 120)
+endif()

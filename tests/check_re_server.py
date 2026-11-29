@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""End-to-end check for the re-server daemon (apps/re-server).
+
+Drives the standalone binary against re-collab clients:
+
+  1. `re-server PROJECT.reproj` starts, loads the project's .reops
+     sidecar, and prints a machine-readable "listening on HOST:PORT"
+     line.
+  2. Two analysts (alice/bob .reproj files) submit ops locally with
+     `re-collab edit`, then `re-collab sync` pushes them through
+     re-server; both converge to the same live op set (deterministic
+     LWW conflict resolution on a shared conflict key).
+  3. Restart persistence: after the daemon is killed and restarted on
+     the same .reproj, the op log survives via the .reops sidecar and
+     a fresh client still catches up.
+  4. A non-loopback bind prints the plaintext-TCP warning.
+
+Requires --re-server and --re-collab.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def run(*args):
+    return subprocess.run(
+        list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True)
+
+
+def check(cond: bool, msg: str) -> None:
+    if not cond:
+        sys.stderr.write(msg + "\n")
+        raise SystemExit(1)
+
+
+def must(*args) -> str:
+    d = run(*args)
+    check(d.returncode == 0,
+          f"{' '.join(args)} failed ({d.returncode}):\n"
+          f"{d.stdout}\n{d.stderr}")
+    return d.stdout
+
+
+def read_ops(path: str):
+    ops = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                ops.append(json.loads(line))
+    return ops
+
+
+def live_ops(path: str):
+    """Live (non-conflicted) ops as canonical JSON, sorted."""
+    return sorted(
+        json.dumps({k: v for k, v in op.items()
+                    if k not in ("seq", "ts", "lamport")},
+                   sort_keys=True)
+        for op in read_ops(path) if not op.get("conflicted"))
+
+
+def wait_line(proc, pattern: str, timeout_s: float = 10.0) -> str:
+    """Reads stdout char-by-char until `pattern` matches a line."""
+    deadline = time.time() + timeout_s
+    line = ""
+    while time.time() < deadline:
+        ch = proc.stdout.read(1)
+        if not ch:
+            break
+        line += ch
+        if "\n" in line:
+            if re.search(pattern, line):
+                return line
+            line = ""
+    check(False, f"re-server did not print '{pattern}'; got: {line!r}")
+    return ""
+
+
+def start_server(re_server: str, db: str, *extra) -> subprocess.Popen:
+    proc = subprocess.Popen(
+        [re_server, db, "--host", "127.0.0.1", "--port", "0",
+         "--save-ms", "100", *extra],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    line = wait_line(proc, r"listening on 127\.0\.0\.1:\d+")
+    port = re.search(r"listening on 127\.0\.0\.1:(\d+)", line).group(1)
+    return proc, port
+
+
+def stop_server(proc: subprocess.Popen) -> None:
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--re-server", required=True)
+    parser.add_argument("--re-collab", required=True)
+    args = parser.parse_args()
+    srv, rc = args.re_server, args.re_collab
+
+    with tempfile.TemporaryDirectory() as td:
+        srv_db = os.path.join(td, "project.reproj")
+        a_db = os.path.join(td, "alice.reproj")
+        b_db = os.path.join(td, "bob.reproj")
+
+        # -- 1. Seed the hosted project with one op (creates the .reops
+        #       sidecar the daemon will load at startup).
+        must(rc, "edit", srv_db, "--kind", "comment", "--addr", "0x1000",
+             "--text", "server seed", "--author", "server")
+
+        # -- 2. Start re-server; two analysts edit their own projects.
+        proc, port = start_server(srv, srv_db)
+        try:
+            must(rc, "edit", a_db, "--kind", "comment", "--addr", "0x2000",
+                 "--text", "alice note", "--author", "alice")
+            must(rc, "edit", a_db, "--kind", "comment", "--addr", "0x3000",
+                 "--text", "conflict alice", "--author", "alice")
+            must(rc, "edit", b_db, "--kind", "comment", "--addr", "0x3000",
+                 "--text", "conflict bob", "--author", "bob")
+            must(rc, "edit", b_db, "--kind", "rename", "--addr", "0x4000",
+                 "--name", "bob_fn", "--author", "bob")
+
+            out_a = must(rc, "sync", a_db, "--host", "127.0.0.1",
+                         "--port", port, "--author", "alice")
+            check("pushed 2 local op(s)" in out_a,
+                  f"alice sync push report missing:\n{out_a}")
+            out_b = must(rc, "sync", b_db, "--host", "127.0.0.1",
+                         "--port", port, "--author", "bob")
+            check("pushed 2 local op(s)" in out_b,
+                  f"bob sync push report missing:\n{out_b}")
+
+            # The hosted project should now hold the seed + 4 client ops.
+            # The daemon mirrors its log to the .reops sidecar on a poll
+            # tick, so poll `info` briefly for the save to land.
+            info_s = ""
+            for _ in range(60):  # ~6s at 100ms
+                info_s = must(rc, "info", srv_db)
+                if "ops:        5" in info_s:
+                    break
+                time.sleep(0.1)
+            check("ops:        5" in info_s,
+                  f"server log != 5 ops after sync:\n{info_s}")
+
+            # -- 3. Deterministic convergence: alice and bob exported
+            #       live-op sets must be identical (same LWW winner on
+            #       the 0x3000 comment conflict key).
+            ea, eb = os.path.join(td, "a.reops"), os.path.join(td, "b.reops")
+            # Clients only know what they pulled at sync time; sync again
+            # so each catches the other's ops broadcast/pushed earlier.
+            must(rc, "sync", a_db, "--host", "127.0.0.1", "--port", port,
+                 "--author", "alice")
+            must(rc, "sync", b_db, "--host", "127.0.0.1", "--port", port,
+                 "--author", "bob")
+            must(rc, "export", a_db, ea)
+            must(rc, "export", b_db, eb)
+            la, lb = live_ops(ea), live_ops(eb)
+            check(la == lb,
+                  "live op sets diverged after re-server sync:\n"
+                  f"alice-only: {sorted(set(la) - set(lb))}\n"
+                  f"bob-only:   {sorted(set(lb) - set(la))}")
+            live_conf = [op for op in read_ops(ea)
+                         if op.get("kind") == "comment"
+                         and op.get("addr") == "0x3000"
+                         and not op.get("conflicted")]
+            check(len(live_conf) == 1,
+                  f"expected 1 live comment @0x3000, got {live_conf}")
+
+            # -- 4. Sidecar persistence while running: give the daemon a
+            #       beat to mirror the log, then verify the .reops file
+            #       on disk (restart persistence below relies on it).
+            time.sleep(0.8)
+        finally:
+            stop_server(proc)
+
+        sidecar = srv_db[:-len(".reproj")] + ".reops" \
+            if srv_db.endswith(".reproj") else srv_db + ".reops"
+        check(os.path.exists(sidecar),
+              f"server .reops sidecar missing: {sidecar}")
+        check(len(read_ops(sidecar)) == 5,
+              f"sidecar does not hold 5 ops: {read_ops(sidecar)}")
+
+        # -- 5. Restart persistence: a fresh daemon on the same .reproj
+        #       must serve the recorded log to a new client.
+        c_db = os.path.join(td, "carol.reproj")
+        proc2, port2 = start_server(srv, srv_db)
+        try:
+            out_c = must(rc, "sync", c_db, "--host", "127.0.0.1",
+                         "--port", port2, "--author", "carol")
+            check("synced" in out_c, f"carol sync failed:\n{out_c}")
+            info_c = must(rc, "info", c_db)
+            check("ops:        5" in info_c,
+                  f"carol log != 5 ops after restart:\n{info_c}")
+        finally:
+            stop_server(proc2)
+
+        # -- 6. Non-loopback bind warns about plaintext TCP. The warning
+        #       is printed to stderr before the socket binds.
+        warn_proc = subprocess.Popen(
+            [srv, srv_db, "--host", "0.0.0.0", "--port", "0"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(0.5)  # let it print the banner
+        stop_server(warn_proc)
+        err = warn_proc.stderr.read()
+        check("PLAINTEXT" in err or "plaintext" in err.lower(),
+              f"non-loopback bind printed no TLS warning:\n{err}")
+
+    print("re-server cli: all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
