@@ -472,6 +472,24 @@ bool argInt(const Json& args, const char* key, long long& out) {
     return false;
 }
 
+bool argDouble(const Json& args, const char* key, double& out) {
+    const Json* v = member(args, key);
+    if (!v) return false;
+    if (v->type == Json::Type::Num) {
+        out = v->number;
+        return true;
+    }
+    if (v->type == Json::Type::Str) {
+        char* end = nullptr;
+        const double d = std::strtod(v->str.c_str(), &end);
+        if (end && *end == '\0' && end != v->str.c_str()) {
+            out = d;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool argStringArray(const Json& args, const char* key,
                     std::vector<std::string>& out) {
     const Json* v = member(args, key);
@@ -851,6 +869,199 @@ Json callTool(McpSession& s, const std::string& name, const Json& args,
                 argv.push_back(a);
             }
         }
+        // Optional execution-trace controls (CLI --trace/--replay/
+        // --rewind/--rewind-to): record a .retrace, or replay one and
+        // step the emulator state backwards through recorded history.
+        std::string traceFile, replayFile, rewindTo;
+        long long rewindN = -1;
+        argString(args, "trace", traceFile);
+        argString(args, "replay", replayFile);
+        argInt(args, "rewind", rewindN);
+        argString(args, "rewind_to", rewindTo);
+        if (!traceFile.empty() && !replayFile.empty()) {
+            errMsg = "emulate: \"trace\" and \"replay\" are mutually exclusive";
+            return Json{};
+        }
+        if (rewindN >= 0 && !rewindTo.empty()) {
+            errMsg = "emulate: \"rewind\" and \"rewind_to\" are mutually exclusive";
+            return Json{};
+        }
+        if ((rewindN >= 0 || !rewindTo.empty()) && replayFile.empty()) {
+            errMsg = "emulate: \"rewind\"/\"rewind_to\" require \"replay\"";
+            return Json{};
+        }
+        if (!traceFile.empty()) {
+            argv.push_back("--trace");
+            argv.push_back(traceFile);
+        }
+        if (!replayFile.empty()) {
+            argv.push_back("--replay");
+            argv.push_back(replayFile);
+        }
+        if (rewindN >= 0) {
+            argv.push_back("--rewind");
+            argv.push_back(std::to_string(rewindN));
+        }
+        if (!rewindTo.empty()) {
+            argv.push_back("--rewind-to");
+            argv.push_back(rewindTo);
+        }
+    } else if (name == "search") {
+        std::string pattern;
+        argv = s.argvFor(args, err);
+        if (argv.empty()) { errMsg = err; return Json{}; }
+        if (!need("pattern", pattern)) return Json{};
+        argv.push_back("--search");
+        argv.push_back(pattern);
+        std::string section;
+        if (argString(args, "section", section) && !section.empty()) {
+            argv.push_back("--search-in");
+            argv.push_back(section);
+        }
+    } else if (name == "disasm") {
+        std::string f;
+        argv = s.argvFor(args, err);
+        if (argv.empty()) { errMsg = err; return Json{}; }
+        argv.push_back("--dump-disasm");
+        if (argString(args, "function", f) && !f.empty()) {
+            argv.push_back("--func");
+            argv.push_back(f);
+        } else if (flag("all")) {
+            argv.push_back("--all");
+        } else {
+            errMsg = "disasm requires \"function\" or \"all\": true";
+            return Json{};
+        }
+    } else if (name == "entropy") {
+        argv = s.argvFor(args, err);
+        if (argv.empty()) { errMsg = err; return Json{}; }
+        argv.push_back("--entropy");
+    } else if (name == "unpack") {
+        std::string addr;
+        argv = s.argvFor(args, err);
+        if (argv.empty()) { errMsg = err; return Json{}; }
+        if (!need("address", addr)) return Json{};
+        argv.push_back("--unpack");
+        argv.push_back(addr);
+        long long steps = -1;
+        if (argInt(args, "max_steps", steps) && steps > 0) {
+            argv.push_back("--unpack-max-steps");
+            argv.push_back(std::to_string(steps));
+        }
+        std::string dump, out;
+        if (argString(args, "dump", dump) && !dump.empty()) {
+            argv.push_back("--unpack-dump");
+            argv.push_back(dump);
+        }
+        if (argString(args, "out", out) && !out.empty()) {
+            argv.push_back("--unpack-out");
+            argv.push_back(out);
+        }
+    } else if (name == "call_graph") {
+        argv = s.argvFor(args, err);
+        if (argv.empty()) { errMsg = err; return Json{}; }
+        argv.push_back("--dot");
+    } else if (name == "reproj") {
+        std::string file;
+        argv = s.argvFor(args, err);
+        if (argv.empty()) { errMsg = err; return Json{}; }
+        if (!need("file", file)) return Json{};
+        argv.push_back("--reproj");
+        argv.push_back(file);
+    } else if (name == "db_decompile") {
+        std::string file, f;
+        argv = s.argvFor(args, err);
+        if (argv.empty()) { errMsg = err; return Json{}; }
+        if (!need("file", file)) return Json{};
+        argv.push_back("--db-decompile");
+        argv.push_back(file);
+        if (argString(args, "function", f) && !f.empty()) {
+            argv.push_back("--func");
+            argv.push_back(f);
+        } else if (flag("all")) {
+            argv.push_back("--all");
+        } else {
+            errMsg = "db_decompile requires \"function\" or \"all\": true";
+            return Json{};
+        }
+    } else if (name == "sig_match") {
+        std::string file;
+        argv = s.argvFor(args, err);
+        if (argv.empty()) { errMsg = err; return Json{}; }
+        if (!need("file", file)) return Json{};
+        argv.push_back("--sig");
+        argv.push_back(file);
+    } else if (name == "sig_build") {
+        std::string file;
+        argv = s.argvFor(args, err);
+        if (argv.empty()) { errMsg = err; return Json{}; }
+        if (!need("file", file)) return Json{};
+        argv.push_back("--sig-build");
+        argv.push_back(file);
+        if (flag("binary")) argv.push_back("--sig-build-binary");
+    } else if (name == "undo" || name == "redo") {
+        // --db-undo/--db-redo are standalone .reproj edits: they take no
+        // ELF positional and ignore session overrides, so argv stays bare.
+        std::string file;
+        if (!need("file", file)) return Json{};
+        argv.push_back(name == "undo" ? "--db-undo" : "--db-redo");
+        argv.push_back(file);
+        long long n = -1;
+        if (argInt(args, "count", n)) {
+            if (n < 0) {
+                errMsg = std::string(name) + ": \"count\" must be >= 0";
+                return Json{};
+            }
+            argv.push_back(std::to_string(n));
+        }
+    } else if (name == "reproj_info") {
+        std::string file;
+        if (!need("file", file)) return Json{};
+        argv.push_back("--reproj-info");
+        argv.push_back(file);
+    } else if (name == "reproj_export") {
+        std::string db, out;
+        if (!need("db", db) || !need("out", out)) return Json{};
+        argv.push_back("--reproj-export");
+        argv.push_back(db);
+        argv.push_back(out);
+    } else if (name == "reproj_search") {
+        std::string file, pattern;
+        if (!need("file", file) || !need("pattern", pattern)) return Json{};
+        argv.push_back("--reproj-search");
+        argv.push_back(file);
+        argv.push_back(pattern);
+        std::string lo, hi;
+        const bool hasLo = argString(args, "range_start", lo) && !lo.empty();
+        const bool hasHi = argString(args, "range_end", hi) && !hi.empty();
+        if (hasLo != hasHi) {
+            errMsg = "reproj_search: \"range_start\" and \"range_end\" "
+                     "must be given together";
+            return Json{};
+        }
+        if (hasLo) {
+            argv.push_back("--search-range");
+            argv.push_back(lo);
+            argv.push_back(hi);
+        }
+    } else if (name == "diff") {
+        std::string a, b;
+        if (!need("a", a) || !need("b", b)) return Json{};
+        argv.push_back("--diff");
+        argv.push_back(a);
+        argv.push_back(b);
+        double minScore = 0.0;
+        if (argDouble(args, "min_score", minScore)) {
+            argv.push_back("--min-score");
+            argv.push_back(std::to_string(minScore));
+        }
+        long long limit = -1;
+        if (argInt(args, "limit", limit) && limit > 0) {
+            argv.push_back("--diff-limit");
+            argv.push_back(std::to_string(limit));
+        }
+        if (flag("json")) argv.push_back("--diff-json");
+        if (flag("lsh")) argv.push_back("--diff-lsh");
     } else if (name == "rename") {
         std::string oldName, newName;
         if (!need("old", oldName) || !need("new", newName)) return Json{};
@@ -1079,10 +1290,153 @@ Json toolsList() {
         tools.arr.push_back(makeTool(
             "emulate",
             "Run a function in the RV32IMC interpreter; optional numeric "
-            "args go to a0..a7. Returns a0 on success.",
+            "args go to a0..a7. Returns a0 on success. Optional "
+            "trace/replay controls record or reload a .retrace execution "
+            "history; rewind/rewind_to step the emulated state backwards "
+            "through a replayed trace.",
             toolSchema({{"path", pathProp}, {"function", funcProp},
-                        {"args", std::move(argsArr)}}, {"function"})));
+                        {"args", std::move(argsArr)},
+                        {"trace", strProp("write a .retrace execution trace")},
+                        {"replay", strProp("load a .retrace and rewind it")},
+                        {"rewind", numProp("records to step back (needs replay)")},
+                        {"rewind_to", strProp("rewind to address (needs replay)")}},
+                       {"function"})));
     }
+
+    tools.arr.push_back(makeTool(
+        "search",
+        "Search image bytes. \"pattern\" is a --search spec: bare hex or "
+        "bytes:HEX[?] byte pattern, str:\"text\", imm:VALUE, mn:MNEMONIC, "
+        "or re:\"regex\". Optional \"section\" restricts to one section.",
+        toolSchema({{"path", pathProp},
+                    {"pattern", strProp("search spec (bytes/str/imm/mn/re)")},
+                    {"section", strProp("restrict to named section")}},
+                   {"pattern"})));
+
+    tools.arr.push_back(makeTool(
+        "disasm",
+        "Print disassembly for one function (\"function\") or every "
+        "function (\"all\": true); pseudo-C follows the listing.",
+        toolSchema({{"path", pathProp}, {"function", funcProp},
+                    {"all", boolProp("disassemble every function")}}, {})));
+
+    tools.arr.push_back(makeTool(
+        "entropy",
+        "Print a Shannon-entropy report over the image's allocated "
+        "sections (packed/encrypted-region detection).",
+        toolSchema({{"path", pathProp}}, {})));
+
+    tools.arr.push_back(makeTool(
+        "unpack",
+        "Bounded-emulate code at \"address\" under the instruction "
+        "engines; reports stop reason, steps, and captured writes. "
+        "Optional \"dump\" (ADDR:SIZE) snapshots memory after emulation "
+        "to \"out\" (raw bytes) or stderr (hex).",
+        toolSchema({{"path", pathProp},
+                    {"address", strProp("entry address (0xADDR or decimal)")},
+                    {"max_steps", numProp("instruction budget")},
+                    {"dump", strProp("region to snapshot, ADDR:SIZE")},
+                    {"out", strProp("raw dump output file")}},
+                   {"address"})));
+
+    tools.arr.push_back(makeTool(
+        "call_graph",
+        "Export the whole-program call graph as Graphviz DOT on stdout.",
+        toolSchema({{"path", pathProp}}, {})));
+
+    tools.arr.push_back(makeTool(
+        "reproj",
+        "Build/refresh a .reproj project database for the input image "
+        "(imports segments/symbols, runs auto-analysis). Idempotent: an "
+        "existing database with a matching image fingerprint is left "
+        "untouched.",
+        toolSchema({{"path", pathProp},
+                    {"file", strProp(".reproj database path")}},
+                   {"file"})));
+
+    tools.arr.push_back(makeTool(
+        "db_decompile",
+        "Decompile using analyst edits stored in a .reproj database "
+        "(renames, retypes, comments, manual items/xrefs). Db edits win "
+        "over DWARF/--type/--rename. Requires \"function\" or \"all\".",
+        toolSchema({{"path", pathProp},
+                    {"file", strProp(".reproj database path")},
+                    {"function", funcProp},
+                    {"all", boolProp("decompile every function")}},
+                   {"file"})));
+
+    tools.arr.push_back(makeTool(
+        "sig_match",
+        "Match functions against a signature corpus (FLIRT-style DCSG "
+        "binary or 'DCSG 1' text). Matches are reported and matched names "
+        "fill synthesized sub_* fallbacks only.",
+        toolSchema({{"path", pathProp},
+                    {"file", strProp("signature corpus file")}},
+                   {"file"})));
+
+    tools.arr.push_back(makeTool(
+        "sig_build",
+        "Export a signature corpus for this image ('DCSG 1' text, or "
+        "binary with \"binary\": true). Re-importable via sig_match.",
+        toolSchema({{"path", pathProp},
+                    {"file", strProp("output corpus path")},
+                    {"binary", boolProp("write binary DCSG format")}},
+                   {"file"})));
+
+    tools.arr.push_back(makeTool(
+        "undo",
+        "Undo the last N transactions in a .reproj database (standalone; "
+        "no ELF needed). Consecutive edits in one invocation commit as a "
+        "single undo step.",
+        toolSchema({{"file", strProp(".reproj database path")},
+                    {"count", numProp("transactions to undo (default 1)")}},
+                   {"file"})));
+
+    tools.arr.push_back(makeTool(
+        "redo",
+        "Redo the last N undone transactions in a .reproj database.",
+        toolSchema({{"file", strProp(".reproj database path")},
+                    {"count", numProp("transactions to redo (default 1)")}},
+                   {"file"})));
+
+    tools.arr.push_back(makeTool(
+        "reproj_info",
+        "Print a .reproj database's metadata and per-table row counts "
+        "(standalone; no ELF needed).",
+        toolSchema({{"file", strProp(".reproj database path")}},
+                   {"file"})));
+
+    tools.arr.push_back(makeTool(
+        "reproj_export",
+        "Write a .reproj's patched binary to \"out\" (standalone; no ELF "
+        "needed).",
+        toolSchema({{"db", strProp(".reproj database path")},
+                    {"out", strProp("output binary path")}},
+                   {"db", "out"})));
+
+    tools.arr.push_back(makeTool(
+        "reproj_search",
+        "Search a .reproj's stored segment bytes (including recorded byte "
+        "patches) with the same pattern spec as \"search\". Optional "
+        "\"range_start\"/\"range_end\" restrict hits to an address range.",
+        toolSchema({{"file", strProp(".reproj database path")},
+                    {"pattern", strProp("search spec (bytes/str/imm/mn/re)")},
+                    {"range_start", strProp("range start address")},
+                    {"range_end", strProp("range end address")}},
+                   {"file", "pattern"})));
+
+    tools.arr.push_back(makeTool(
+        "diff",
+        "Binary similarity report (BSim) between two inputs \"a\" and \"b\" "
+        "(standalone; each side loads like a positional input). \"json\": "
+        "true emits a machine-readable report.",
+        toolSchema({{"a", strProp("first input path")},
+                    {"b", strProp("second input path")},
+                    {"min_score", numProp("match floor 0..1 (default 0.5)")},
+                    {"limit", numProp("max features per side (default 256)")},
+                    {"json", boolProp("machine-readable report")},
+                    {"lsh", boolProp("MinHash/LSH candidate retrieval")}},
+                   {"a", "b"})));
 
     tools.arr.push_back(makeTool(
         "rename",
