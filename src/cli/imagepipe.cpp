@@ -53,6 +53,7 @@
 #include "dc/arm64_interp.hpp"
 #include "dc/image.hpp"
 #include "dc/riscv64_interp.hpp"
+#include "dc/sleigh.hpp"
 #include "dc/x64_interp.hpp"
 
 #include <atomic>
@@ -813,6 +814,7 @@ bool parseArchHint(const std::string& name, ArchId& out) {
     else if (n == "x64" || n == "x86-64" || n == "x86_64") out = ArchId::X64;
     else if (n == "arm") out = ArchId::ARM;
     else if (n == "arm64" || n == "aarch64") out = ArchId::AARCH64;
+    else if (n == "sleigh") out = ArchId::SLEIGH;
     else return false;
     return true;
 }
@@ -820,6 +822,42 @@ bool parseArchHint(const std::string& name, ArchId& out) {
 int runImagePipeline(const CliOptions& opt,
                      const std::chrono::steady_clock::time_point started) {
     if (const int rc = rejectUnsupportedImageFlags(opt); rc != 0) return rc;
+
+    // ---- --sleigh SPEC: parse the .slaspec/.sinc spec, build the
+    // SLEIGH backend, and register it under ArchId::SLEIGH. Every
+    // backendFor(view.arch()) call in cfg.cpp (buildFunction +
+    // discoverFunctions) and the lift path resolves through that
+    // registry slot, so this one registration covers decode, format,
+    // and lift for the whole run. registerArchBackend() only borrows
+    // the pointer — `sleighSpec`/`sleighBackend` are function-local and
+    // MUST outlive every backendFor() call below (all pipeline work,
+    // including worker-thread builds, happens inside this function).
+    std::unique_ptr<dc::sleigh::SleighSpec> sleighSpec;
+    std::unique_ptr<dc::IArchBackend> sleighBackend;
+    if (!opt.sleighPath.empty()) {
+        if (opt.archHint && *opt.archHint != ArchId::SLEIGH) {
+            std::cerr << "error: --arch conflicts with --sleigh (the spec "
+                         "defines the architecture)\n";
+            return 2;
+        }
+        auto specRes = dc::sleigh::parseSleighSpecFile(opt.sleighPath);
+        if (!specRes) {
+            // Parser diagnostics already carry file:line prefixes.
+            std::cerr << "error: --sleigh " << opt.sleighPath << ": "
+                      << specRes.error << "\n";
+            return 1;
+        }
+        sleighSpec = std::make_unique<dc::sleigh::SleighSpec>(
+            std::move(specRes.value));
+        sleighBackend = dc::sleigh::makeSleighBackend(*sleighSpec);
+        dc::registerArchBackend(ArchId::SLEIGH, *sleighBackend);
+        std::cerr << "sleigh: " << opt.sleighPath << ": "
+                  << sleighSpec->tokens.size() << " tokens, "
+                  << sleighSpec->patterns.size() << " patterns, "
+                  << sleighSpec->registers.size() << " registers, "
+                  << (sleighSpec->bigEndian ? "big" : "little")
+                  << "-endian " << sleighSpec->addrBits << "-bit\n";
+    }
 
     // ---- load: generic image dispatcher (ELF32 included — --image on an
     // ELF32 file goes through fromElf + ImageProgramView, which is a
@@ -839,13 +877,27 @@ int runImagePipeline(const CliOptions& opt,
     }
     BinaryImage img = std::move(imgRes.value);
 
+    // --sleigh: the spec IS the architecture — force the image's arch id
+    // to SLEIGH regardless of what the container/raw hint recorded, so
+    // ImageProgramView::arch() (and every backendFor() keyed on it)
+    // resolves to the registered SleighBackend.
+    if (sleighBackend) img.setArch(ArchId::SLEIGH);
+
     // ---- arch gate: ArchInfo descriptor (RV32/RV64 today). A missing
-    // descriptor means no backend either — fail before doing work. ----
+    // descriptor means no backend either — fail before doing work.
+    // ArchId::SLEIGH has no static descriptor (archById -> nullptr); the
+    // spec-derived backend archInfo() stands in for it.
     const ArchInfo* archPtr = archById(img.arch());
+    if (!archPtr && sleighBackend) archPtr = &sleighBackend->archInfo();
     if (!archPtr) {
-        std::cerr << "error: --image: unsupported architecture (arch id "
-                  << static_cast<int>(img.arch()) << ") in '" << opt.path
-                  << "'\n";
+        if (img.arch() == ArchId::SLEIGH) {
+            std::cerr << "error: --image: arch 'sleigh' requires --sleigh "
+                         "SPEC (a SLEIGH spec file)\n";
+        } else {
+            std::cerr << "error: --image: unsupported architecture (arch id "
+                      << static_cast<int>(img.arch()) << ") in '" << opt.path
+                      << "'\n";
+        }
         return 1;
     }
     const ArchInfo& arch = *archPtr;

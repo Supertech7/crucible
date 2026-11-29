@@ -404,6 +404,14 @@ struct CliOptions {
     // binaries (RawImageOptions::arch). Container formats (ELF/PE/
     // Mach-O) carry their own arch metadata and ignore the hint.
     std::optional<ArchId> archHint;
+    // --sleigh FILE: path to a .slaspec/.sinc SLEIGH spec (dc/sleigh.hpp).
+    // Requires --image; runImagePipeline parses it, builds a SleighBackend,
+    // registers it under ArchId::SLEIGH via registerArchBackend(), and
+    // forces the image's arch to SLEIGH so backendFor(view.arch())
+    // resolves decode/lift/format for the whole run. Specs carry no
+    // symbol table — function discovery uses the stripped-binary path
+    // (sub_<hex> names, entry seed) unless the input image has symbols.
+    std::string sleighPath;
     // --image: treat the positional input as a generic binary image
     // (ELF64/PE/Mach-O/IHex/SRec via BinaryImage) decompiled through
     // ImageProgramView instead of the ELF32-only ElfFile pipeline.

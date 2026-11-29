@@ -127,8 +127,17 @@ void usage() {
                  "                    (ELF32-only features)\n"
                  "  --arch NAME       with --image --raw: architecture of the\n"
                  "                    flat binary (rv32|rv64|x86|x64|arm|\n"
-                 "                    aarch64; default rv32). Container\n"
+                 "                    aarch64|sleigh; default rv32). Container\n"
                  "                    formats carry their own arch\n"
+                 "  --sleigh FILE     with --image: decode/lift the input via a\n"
+                 "                    SLEIGH spec (.slaspec/.sinc source;\n"
+                 "                    .include resolves relative to the spec\n"
+                 "                    file). The spec supplies endianness and\n"
+                 "                    addrsize; there is no symbol table, so\n"
+                 "                    functions come from image symbols or\n"
+                 "                    stripped-style sub_<hex> discovery —\n"
+                 "                    use --all/--func. E.g.\n"
+                 "                    --image --raw 0x8000 --sleigh cpu.sl blob.bin\n"
                  "  --xrefs           list data references (objects/strings) per function\n"
                  "  --refs TARGET     list functions referencing TARGET (name or address)\n"
                  "  --list-callees    list callee edges (--func/--all)\n"
@@ -362,6 +371,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     bool imageMode = false;
     std::string archName;
     bool archSet = false;
+    std::string sleighPath;
     bool xrefsOut = false;
     std::optional<std::string> refsTarget;
     std::string savePath;
@@ -487,6 +497,22 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
         } else if (arg.rfind("--arch=", 0) == 0) {
             archName = arg.substr(6);
             archSet = true;
+        } else if (arg == "--sleigh") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --sleigh requires a spec file path\n";
+                exitCode = 2; return false;
+            }
+            sleighPath = argv[++i];
+            if (sleighPath.empty()) {
+                std::cerr << "error: --sleigh requires a spec file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg.rfind("--sleigh=", 0) == 0) {
+            sleighPath = arg.substr(9);
+            if (sleighPath.empty()) {
+                std::cerr << "error: --sleigh requires a spec file path\n";
+                exitCode = 2; return false;
+            }
         } else if (arg == "--xrefs") {
             xrefsOut = true;
         } else if (arg == "--refs") {
@@ -1183,11 +1209,12 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
         dc::ArchId archId;
         if (archName.empty() || !parseArchHint(archName, archId)) {
             std::cerr << "error: --arch must be one of: rv32, rv64, x86, "
-                         "x64, arm, aarch64\n";
+                         "x64, arm, aarch64, sleigh\n";
             exitCode = 2; return false;
         }
         opt.archHint = archId;
     }
+    opt.sleighPath = sleighPath;
     opt.xrefsOut = xrefsOut;
     opt.refsTarget = refsTarget;
     opt.savePath = savePath;

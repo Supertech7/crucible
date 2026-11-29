@@ -1952,6 +1952,17 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
     opt.maxDepth = maxDepth;
     const auto started = std::chrono::steady_clock::now();
 
+    // --sleigh loads a SLEIGH spec backend registered under ArchId::SLEIGH
+    // and forces the loaded image's arch to it — that seam only exists on
+    // the --image path (ImageProgramView::arch() is image-driven; the
+    // ELF32 ElfFile path hardcodes RV32 and has no backend-injection
+    // point in cli-owned code). Reject the ELF path up front.
+    if (!opt.sleighPath.empty() && !opt.imageMode) {
+        std::cerr << "error: --sleigh requires --image (e.g. --image --raw "
+                     "0xADDR --sleigh spec.sl binary)\n";
+        return 2;
+    }
+
     // --image: generic BinaryImage input (ELF64/PE/Mach-O/firmware/raw)
     // through ImageProgramView — bypasses the ElfFile-bound
     // PipelineContext entirely (see imagepipe.cpp for the supported/

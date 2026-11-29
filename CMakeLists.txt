@@ -177,7 +177,7 @@ add_executable(riscv-decomp
 # file; CMake resolves target names at generate time).
 target_link_libraries(riscv-decomp PRIVATE dc dc_x86 dc_arm dc_arm_emu
                                         dc_x64_emu dc_rv64_emu dc_gdbemu
-                                        dc_unpack)
+                                        dc_unpack dc_sleigh)
 
 if(MINGW)
     # Keep the tools self-contained when built with the MinGW toolchain.
