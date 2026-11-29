@@ -60,8 +60,8 @@ std::optional<uint32_t> immU32(const ExprPtr& x) {
 
 
 // Follows a register through qualified value temps to its defining
-// expression (depth-capped; value-temp defs never mention other temp
-// candidates, so chains cannot form — the cap is just defensive).
+// expression (depth-capped; temp-of-temp chains are allowed now, so the
+// cap is a real bound, not just defensive).
 ExprPtr resolveValueTemp(const ExprPtr& x, const BitTempLookup* temps) {
     ExprPtr cur = x;
     for (int d = 0; d < 8 && cur && cur->kind == Expr::Kind::Reg && temps;
@@ -207,8 +207,33 @@ std::optional<BitExtract> matchBitExtract(const ExprPtr& e,
             return std::nullopt;
         const auto s2 = immOf(sh->rhs);
         if (!s2 || *s2 != *s) return std::nullopt;
-        if (const ExprPtr* lp = bitContainer(sh->lhs, temps)) {
-            BitExtract ex{*lp, 0, 31 - static_cast<int>(*s)};
+        // The shifted operand may hide qualified value temps and `& imm`
+        // layers: `(t << s) >>s s` with `t = E` observes `(E << s) >>s s`,
+        // and `(w & M)` keeps container bits [0, 31-s] exactly when M's
+        // low (32-s) bits are all set — mask bits above 31-s shift out,
+        // while a masked-off low bit would read as zero instead of the
+        // container bit, so anything less vetoes.
+        const int keep = 32 - static_cast<int>(*s);
+        const uint32_t need = (uint32_t(1) << keep) - 1;
+        ExprPtr x = resolveValueTemp(sh->lhs, temps);
+        uint32_t m = 0xFFFFFFFFu;
+        for (int d = 0; d < 8; ++d) {
+            if (auto ap = andImmParts(x)) {
+                m &= ap->second;
+                x = ap->first;
+                continue;
+            }
+            if (x->kind == Expr::Kind::Reg && temps) {
+                if (const ExprPtr* ep = temps->valueTemp(x->reg)) {
+                    x = *ep;
+                    continue;
+                }
+            }
+            break;
+        }
+        if ((m & need) != need) return std::nullopt;
+        if (const ExprPtr* lp = bitContainer(x, temps)) {
+            BitExtract ex{*lp, 0, keep - 1};
             ex.signExt = true;
             return ex;
         }
@@ -1500,14 +1525,17 @@ ChainScan collectChainTemps(const Function& fn, StructMap& structs,
 // still hold definition-time values. Plain (non-exposed) uses just read
 // the register and are always safe.
 //
-// Transitivity is excluded by construction: a candidate's defining expr
-// may not mention ANY single-definition-Assign register (the "temp-shaped"
-// set — load temps, chain update temps, and other value temps all have
-// that shape). Otherwise a use of `t2 = (t1 & m)` could expose `t1`'s
-// container without `t1`'s own barrier validation ever seeing it. With
-// the restriction every qualified temp is independent: its exposed uses
-// are exactly the uses that name it, and per-temp window checks compose
-// correctly.
+// Transitivity is allowed only along provable chains: a candidate's
+// defining expr may mention another value-temp CANDIDATE when that
+// candidate is defined strictly earlier in the same block (single
+// definition => one deterministic resolution path). Each link is then
+// qualified independently, and the outer temp's use window is extended
+// to the chain's earliest definition and transitive register set, so a
+// use resolving through several temp layers still observes memory and
+// register values pinned since the innermost definition. Mentions of
+// any other temp-shaped register — load temps, chain update temps, or
+// single-def assigns that are not candidates — still veto: those were
+// qualified under windows that never saw this use.
 
 // Saturating node count for the qualification size bound.
 int exprCost(const ExprPtr& e, int depth) {
@@ -1652,9 +1680,21 @@ LoadTempMap collectValueTemps(const Function& fn,
         uint32_t reg = 0;
         int block = -1, stmt = -1;
         ExprPtr expr;
-        std::unordered_set<uint32_t> regs;
+        std::unordered_set<uint32_t> regs;  // direct Reg leaves
+        // Candidate registers this expr mentions (temp-of-temp chains).
+        std::vector<uint32_t> deps;
+        // Every dep must be defined strictly earlier in the same block;
+        // mentions of any other temp-shaped register still veto.
+        bool depOrderOk = true;
+        // Filled when the candidate qualifies. Deps qualify first —
+        // they are defined earlier, so deps form a DAG by statement
+        // order and the sorted validation pass decides them in time.
+        std::unordered_set<uint32_t> stableRegs;  // non-candidate leaves
+        int rootStmt = -1;                       // earliest def in closure
+        bool qualified = false;
     };
     std::vector<Cand> cands;
+    std::unordered_map<uint32_t, size_t> candIndex;
     LoadTempMap candMap;  // over-approximation for exposure tests
     for (const auto& [reg, pos] : defPos) {
         if (defCount[reg] != 1 || temps.count(reg)) continue;
@@ -1665,19 +1705,40 @@ LoadTempMap collectValueTemps(const Function& fn,
         if (exprCost(s.value, 0) > 48) continue;
         std::unordered_set<uint32_t> rs;
         collectExprRegs(s.value, rs);
-        bool wrapsTemp = false;
-        for (uint32_t r : rs) {
-            if (tempShaped.count(r)) {
-                wrapsTemp = true;
+        candIndex.emplace(reg, cands.size());
+        candMap.emplace(reg, s.value);
+        cands.push_back(Cand{reg, pos.first, pos.second, s.value,
+                             std::move(rs), {}, true, {}, -1, false});
+    }
+    if (cands.empty()) return vtemps;
+    // Dependency edges (see the block comment): a candidate may mention
+    // another candidate only when that candidate is defined strictly
+    // earlier in the same block — single-definition registers give one
+    // deterministic resolution path, and the ordering lets each link's
+    // qualification gate the next. A mention of any OTHER temp-shaped
+    // register (load temps, chain update temps, single-def assigns that
+    // are not candidates) still vetoes, as do self references and
+    // forward/cross-block deps.
+    for (auto& c : cands) {
+        for (uint32_t r : c.regs) {
+            if (r == c.reg) {
+                c.depOrderOk = false;
+                break;
+            }
+            const auto it = candIndex.find(r);
+            if (it != candIndex.end()) {
+                const Cand& d = cands[it->second];
+                if (d.block != c.block || d.stmt >= c.stmt) {
+                    c.depOrderOk = false;
+                    break;
+                }
+                c.deps.push_back(r);
+            } else if (tempShaped.count(r)) {
+                c.depOrderOk = false;
                 break;
             }
         }
-        if (wrapsTemp) continue;
-        cands.push_back(Cand{reg, pos.first, pos.second, s.value,
-                             std::move(rs)});
-        candMap.emplace(reg, s.value);
     }
-    if (cands.empty()) return vtemps;
     const BitTempLookup candLookup{&temps, nullptr, &candMap};
     // Per-block memory barriers and per-statement def sets for the
     // (def, use) window checks.
@@ -1722,10 +1783,48 @@ LoadTempMap collectValueTemps(const Function& fn,
             }
         }
     }
-    // Validate each candidate: every EXPOSED use must be in the def's
-    // block after the def, with no memory barrier and no redefinition of
-    // a register the defining expr mentions in between.
-    for (const auto& c : cands) {
+    // Validate in definition order so deps are decided before their
+    // users. Each candidate still gets its own same-block/post-def/
+    // barrier-free window — extended to the chain's EARLIEST definition
+    // (where the innermost expr's loads observed memory) and to the
+    // transitive register set, so a use that resolves through several
+    // temp layers only re-reads memory and register values proven stable
+    // since the innermost definition.
+    std::vector<size_t> order(cands.size());
+    for (size_t i = 0; i < cands.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(),
+              [&cands](size_t a, size_t b) {
+                  return cands[a].block != cands[b].block
+                             ? cands[a].block < cands[b].block
+                             : cands[a].stmt < cands[b].stmt;
+              });
+    for (size_t oi : order) {
+        Cand& c = cands[oi];
+        if (!c.depOrderOk) continue;
+        bool depsOk = true;
+        for (uint32_t d : c.deps) {
+            if (!cands[candIndex[d]].qualified) {
+                depsOk = false;
+                break;
+            }
+        }
+        if (!depsOk) continue;
+        // Transitive closure over qualified deps: the registers that
+        // must stay stable are every non-candidate leaf in the chain's
+        // def exprs (candidate regs are single-definition and cannot be
+        // redefined anyway), and the stability window starts at the
+        // earliest def in the closure.
+        c.stableRegs.clear();
+        c.rootStmt = c.stmt;
+        for (uint32_t r : c.regs) {
+            if (!candIndex.count(r)) c.stableRegs.insert(r);
+        }
+        for (uint32_t d : c.deps) {
+            const Cand& dc = cands[candIndex[d]];
+            c.stableRegs.insert(dc.stableRegs.begin(),
+                                dc.stableRegs.end());
+            c.rootStmt = std::min(c.rootStmt, dc.rootStmt);
+        }
         const auto uit = uses.find(c.reg);
         if (uit == uses.end()) continue;  // unused: nothing to qualify
         const int nStmts =
@@ -1742,13 +1841,13 @@ LoadTempMap collectValueTemps(const Function& fn,
                 break;
             }
             const int hi = u.stmt >= 0 ? u.stmt : nStmts;
-            for (int k = c.stmt + 1; k < hi && ok; ++k) {
+            for (int k = c.rootStmt + 1; k < hi && ok; ++k) {
                 if (barriers[c.block][static_cast<size_t>(k)]) {
                     ok = false;
                     break;
                 }
                 for (uint32_t d : stmtDefs[c.block][static_cast<size_t>(k)]) {
-                    if (c.regs.count(d)) {
+                    if (c.stableRegs.count(d)) {
                         ok = false;
                         break;
                     }
@@ -1756,7 +1855,10 @@ LoadTempMap collectValueTemps(const Function& fn,
             }
             if (!ok) break;
         }
-        if (ok) vtemps.emplace(c.reg, c.expr);
+        if (ok) {
+            c.qualified = true;
+            vtemps.emplace(c.reg, c.expr);
+        }
     }
     return vtemps;
 }

@@ -430,6 +430,182 @@ void testValueTempCrossBlockVetoes() {
     CHECK(out.find("int32_t f_0;") != std::string::npos);
 }
 
+void testValueTempChainExtract() {
+    // Temp-of-temp chain on the extract side:
+    //   t0 = *a1 & 0x38;   t1 = t0 >> 1;   a0 = (t1 >> 2) & 7
+    // resolves through two value-temp layers to container bits [3,5].
+    Fixture f;
+    std::vector<Stmt> stmts{
+        Stmt::makeAssign(dc::rv::T0,
+                         Expr::makeBin(BinOp::And,
+                                       load4Of(addrOf(dc::rv::A1, 0)),
+                                       Expr::makeImm(0x38))),
+        Stmt::makeAssign(dc::rv::T1,
+                         Expr::makeBin(BinOp::Shr,
+                                       Expr::makeReg(dc::rv::T0),
+                                       Expr::makeImm(1))),
+        Stmt::makeAssign(
+            dc::rv::A0,
+            Expr::makeBin(BinOp::And,
+                          Expr::makeBin(BinOp::Shr,
+                                        Expr::makeReg(dc::rv::T1),
+                                        Expr::makeImm(2)),
+                          Expr::makeImm(7)))};
+    for (auto& s : f.secondField()) stmts.push_back(std::move(s));
+    auto fn = f.oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+    const std::string out = f.emit(fn);
+    CHECK(out.find("f_0_b3_5 : 3;") != std::string::npos);
+    CHECK(out.find("->f_0_b3_5") != std::string::npos);
+    CHECK(out.find(">> 2) & 7") == std::string::npos);
+}
+
+void testValueTempChainInsert() {
+    // Temp-of-temp chain on the insert side:
+    //   t0 = a2 & 7;   t1 = (t0 & 7) << 3;
+    //   *a1 = (*a1 & ~0x38) | t1
+    Fixture f;
+    std::vector<Stmt> stmts{
+        Stmt::makeAssign(dc::rv::T0,
+                         Expr::makeBin(BinOp::And,
+                                       Expr::makeReg(dc::rv::A2),
+                                       Expr::makeImm(7))),
+        Stmt::makeAssign(dc::rv::T1,
+                         Expr::makeBin(
+                             BinOp::Shl,
+                             Expr::makeBin(BinOp::And,
+                                           Expr::makeReg(dc::rv::T0),
+                                           Expr::makeImm(7)),
+                             Expr::makeImm(3))),
+        Stmt::makeStore(
+            addrOf(dc::rv::A1, 0),
+            Expr::makeBin(
+                BinOp::Or,
+                Expr::makeBin(BinOp::And, load4Of(addrOf(dc::rv::A1, 0)),
+                              Expr::makeImm(-57)),  // ~0x38
+                Expr::makeReg(dc::rv::T1)),
+            4)};
+    for (auto& s : f.secondField()) stmts.push_back(std::move(s));
+    auto fn = f.oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+    const std::string out = f.emit(fn);
+    CHECK(out.find("f_0_b3_5 : 3;") != std::string::npos);
+    CHECK(out.find("->f_0_b3_5 = t0 & 7;") != std::string::npos);
+}
+
+void testValueTempChainBarrierVetoes() {
+    // Same chain shape, but a foreign store sits BETWEEN the two temp
+    // definitions: the outer temp's window reaches back to the innermost
+    // def, sees the barrier, and vetoes — the extract stays raw and the
+    // container keeps its byte field.
+    Fixture f;
+    std::vector<Stmt> stmts{
+        Stmt::makeAssign(dc::rv::T0,
+                         Expr::makeBin(BinOp::And,
+                                       load4Of(addrOf(dc::rv::A1, 0)),
+                                       Expr::makeImm(0x38))),
+        // Foreign full-word store to a neighboring field: a memory
+        // barrier for the whole chain window.
+        Stmt::makeStore(addrOf(dc::rv::A1, 8), Expr::makeReg(dc::rv::A2),
+                        4),
+        Stmt::makeAssign(dc::rv::T1,
+                         Expr::makeBin(BinOp::Shr,
+                                       Expr::makeReg(dc::rv::T0),
+                                       Expr::makeImm(1))),
+        Stmt::makeAssign(
+            dc::rv::A0,
+            Expr::makeBin(BinOp::And,
+                          Expr::makeBin(BinOp::Shr,
+                                        Expr::makeReg(dc::rv::T1),
+                                        Expr::makeImm(2)),
+                          Expr::makeImm(7)))};
+    for (auto& s : f.secondField()) stmts.push_back(std::move(s));
+    auto fn = f.oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+    const std::string out = f.emit(fn);
+    CHECK(out.find("_b3_5") == std::string::npos);
+    CHECK(out.find("int32_t f_0;") != std::string::npos);
+}
+
+void testValueTempChainMultiDefVetoes() {
+    // "Branching" temp def: t0 is defined twice (two paths merged), so it
+    // is not a single-definition temp and t1 = t0 >> 1 cannot resolve
+    // through it. The raw container loads count as plain accesses and
+    // veto the offset back to the byte field.
+    Fixture f;
+    std::vector<Stmt> stmts{
+        Stmt::makeAssign(dc::rv::T0,
+                         Expr::makeBin(BinOp::And,
+                                       load4Of(addrOf(dc::rv::A1, 0)),
+                                       Expr::makeImm(0x38))),
+        Stmt::makeAssign(dc::rv::T0,
+                         Expr::makeBin(BinOp::And,
+                                       load4Of(addrOf(dc::rv::A1, 0)),
+                                       Expr::makeImm(0x38))),
+        Stmt::makeAssign(dc::rv::T1,
+                         Expr::makeBin(BinOp::Shr,
+                                       Expr::makeReg(dc::rv::T0),
+                                       Expr::makeImm(1))),
+        Stmt::makeAssign(
+            dc::rv::A0,
+            Expr::makeBin(BinOp::And,
+                          Expr::makeBin(BinOp::Shr,
+                                        Expr::makeReg(dc::rv::T1),
+                                        Expr::makeImm(2)),
+                          Expr::makeImm(7)))};
+    for (auto& s : f.secondField()) stmts.push_back(std::move(s));
+    auto fn = f.oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+    const std::string out = f.emit(fn);
+    CHECK(out.find("_b3_5") == std::string::npos);
+    CHECK(out.find("int32_t f_0;") != std::string::npos);
+}
+
+void testValueTempSignExtract() {
+    // Sign-extended extract through a value temp:
+    //   t0 = *a1 & 0x17F   (covers bits [0,6] but is not a low-ones mask,
+    //                      so the def itself is not an extract idiom)
+    //   a0 = (t0 << 25) >>s 25   -> signed field [0,6]
+    Fixture f;
+    std::vector<Stmt> stmts{
+        Stmt::makeAssign(dc::rv::T0,
+                         Expr::makeBin(BinOp::And,
+                                       load4Of(addrOf(dc::rv::A1, 0)),
+                                       Expr::makeImm(0x17F))),
+        Stmt::makeAssign(
+            dc::rv::A0,
+            Expr::makeBin(
+                BinOp::Sar,
+                Expr::makeBin(BinOp::Shl, Expr::makeReg(dc::rv::T0),
+                              Expr::makeImm(25)),
+                Expr::makeImm(25)))};
+    for (auto& s : f.secondField()) stmts.push_back(std::move(s));
+    auto fn = f.oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+    const std::string out = f.emit(fn);
+    CHECK(out.find("f_0_b0_6 : 7;") != std::string::npos);
+    CHECK(out.find("->f_0_b0_6") != std::string::npos);
+}
+
+void testValueTempSignExtractMaskVetoes() {
+    // Same sign idiom but the temp's mask (0x5F) leaves bit 5 clear:
+    // `(w & 0x5F) << 25 >>s 25` would read 0 where the container has a
+    // possibly-set bit, so it is NOT the signed field [0,6] — veto.
+    Fixture f;
+    std::vector<Stmt> stmts{
+        Stmt::makeAssign(dc::rv::T0,
+                         Expr::makeBin(BinOp::And,
+                                       load4Of(addrOf(dc::rv::A1, 0)),
+                                       Expr::makeImm(0x5F))),
+        Stmt::makeAssign(
+            dc::rv::A0,
+            Expr::makeBin(
+                BinOp::Sar,
+                Expr::makeBin(BinOp::Shl, Expr::makeReg(dc::rv::T0),
+                              Expr::makeImm(25)),
+                Expr::makeImm(25)))};
+    for (auto& s : f.secondField()) stmts.push_back(std::move(s));
+    auto fn = f.oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+    const std::string out = f.emit(fn);
+    CHECK(out.find("_b0_6") == std::string::npos);
+    CHECK(out.find("int32_t f_0;") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -443,6 +619,12 @@ int main() {
     testValueTempExtract();
     testValueTempBarrierVetoes();
     testValueTempCrossBlockVetoes();
+    testValueTempChainExtract();
+    testValueTempChainInsert();
+    testValueTempChainBarrierVetoes();
+    testValueTempChainMultiDefVetoes();
+    testValueTempSignExtract();
+    testValueTempSignExtractMaskVetoes();
     if (failures == 0) {
         std::printf("dc_bitfield_tests: all checks passed\n");
         return 0;
