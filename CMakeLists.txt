@@ -1667,6 +1667,20 @@ if(MINGW)
 endif()
 add_test(NAME dc_resig_tests COMMAND dc_resig_tests)
 
+# Bitfield recovery tests (emit_bitfield.cpp): single-store insert
+# idioms plus register-chained multi-store RMW sequences — pending-range
+# simulation, veto paths, member-store emission.
+add_executable(dc_bitfield_tests tests/bitfield_tests.cpp)
+target_link_libraries(dc_bitfield_tests PRIVATE dc dc_arch)
+if(MINGW)
+    target_link_options(dc_bitfield_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_bitfield_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_bitfield_tests>")
+endif()
+add_test(NAME dc_bitfield_tests COMMAND dc_bitfield_tests)
+
 # re-siggen (Phase 6 WS1): standalone .resig bundle builder over .a/.lib
 # archives and .o/ELF objects — ArchiveFile member staging + ElfFile/
 # BinaryImage loading + buildResig/saveResigFile. Links the arch

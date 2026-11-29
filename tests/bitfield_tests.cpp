@@ -1,0 +1,304 @@
+// Bitfield recovery — multi-store insert sequences: register-chained
+// read-modify-write updates (`t0 = *p; r1 = (t0 & ~m1) | i1; *p = r1;
+// r2 = (r1 & ~m2) | i2; *p = r2`) where each commit store writes the whole
+// running word. The chain temps join the bitfield temp lookup so extracts
+// and later inserts still print as bitfield members, commit stores keep
+// their raw full-word form, and unsafe uses (extracting a still-pending
+// field, foreign stores, cross-block uses) conservatively veto recovery.
+// Self-contained CHECK harness; see the CMakeLists.txt dc_bitfield_tests
+// block for the build wiring.
+
+#include "dc/elf.hpp"
+#include "dc/emit.hpp"
+#include "dc/ir.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+
+int failures = 0;
+
+#define CHECK(condition)                                                          \
+    do {                                                                          \
+        if (!(condition)) {                                                       \
+            std::fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__,           \
+                         __LINE__, #condition);                                   \
+            ++failures;                                                           \
+        }                                                                         \
+    } while (false)
+
+using dc::BinOp;
+using dc::Expr;
+using dc::ExprPtr;
+using dc::Stmt;
+
+ExprPtr addrOf(uint32_t base, int64_t off) {
+    return off == 0
+               ? Expr::makeReg(base)
+               : Expr::makeBin(BinOp::Add, Expr::makeReg(base),
+                                Expr::makeImm(off));
+}
+ExprPtr load4Of(ExprPtr a) {
+    return Expr::makeLoad(std::move(a), 4, true);
+}
+
+// Builds a one-block (or explicit-blocks) RV32 function and emits it.
+// Same hand-rolled IR style as tests.cpp's bitfield cases.
+struct Fixture {
+    dc::ElfFile emptyElf;
+    // Neighboring byte field keeps the aggregate a struct (two offsets).
+    std::vector<Stmt> secondField() {
+        return {Stmt::makeStore(addrOf(dc::rv::A1, 4),
+                                 Expr::makeReg(dc::rv::A2), 2),
+                Stmt::makeAssign(dc::rv::A4,
+                                 Expr::makeLoad(addrOf(dc::rv::A1, 4), 2,
+                                                 true))};
+    }
+    dc::Function oneBlock(std::vector<Stmt> stmts, ExprPtr retVal) {
+        dc::Function fn;
+        fn.name = "bf";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1008;
+        b.stmts = std::move(stmts);
+        b.term.kind = dc::TermKind::Return;
+        b.term.retVal = std::move(retVal);
+        fn.blocks.push_back(b);
+        return fn;
+    }
+    std::string emit(dc::Function& fn) {
+        return dc::emitFunction(fn, emptyElf).text;
+    }
+};
+
+// `(base & preserveMask) | insert` update expression.
+ExprPtr upd(uint32_t baseReg, uint32_t preserveMask, ExprPtr insert) {
+    return Expr::makeBin(BinOp::Or,
+                         Expr::makeBin(BinOp::And, Expr::makeReg(baseReg),
+                                       Expr::makeImm(
+                                           static_cast<int64_t>(
+                                               preserveMask))),
+                         std::move(insert));
+}
+// `(v & fieldMask) << n` insert value.
+ExprPtr insMasked(uint32_t vreg, uint32_t fieldMask, int n) {
+    return Expr::makeBin(
+        BinOp::Shl,
+        Expr::makeBin(BinOp::And, Expr::makeReg(vreg),
+                      Expr::makeImm(fieldMask)),
+        Expr::makeImm(n));
+}
+// `(v << n) & maskAtN` insert value.
+ExprPtr insAt(uint32_t vreg, int n, uint32_t maskAtN) {
+    return Expr::makeBin(
+        BinOp::And,
+        Expr::makeBin(BinOp::Shl, Expr::makeReg(vreg), Expr::makeImm(n)),
+        Expr::makeImm(static_cast<int64_t>(maskAtN)));
+}
+
+void testChainBasic() {
+    // t0 = *a1; t1 = (t0 & ~0x38) | ((a2 & 7) << 3); *a1 = t1;
+    // t2 = (t1 & ~0xF00) | ((a2 << 8) & 0xF00); *a1 = t2;
+    // a0 = (t2 >> 3) & 7  — extract AFTER both commits: safe.
+    Fixture f;
+    std::vector<Stmt> stmts{
+        Stmt::makeAssign(dc::rv::T0, load4Of(addrOf(dc::rv::A1, 0))),
+        Stmt::makeAssign(dc::rv::T1,
+                         upd(dc::rv::T0, 0xFFFFFFC7u,
+                             insMasked(dc::rv::A2, 7, 3))),
+        Stmt::makeStore(addrOf(dc::rv::A1, 0), Expr::makeReg(dc::rv::T1),
+                        4),
+        Stmt::makeAssign(dc::rv::T2,
+                         upd(dc::rv::T1, 0xFFFFF0FFu,
+                             insAt(dc::rv::A2, 8, 0xF00))),
+        Stmt::makeStore(addrOf(dc::rv::A1, 0), Expr::makeReg(dc::rv::T2),
+                        4),
+        Stmt::makeAssign(
+            dc::rv::A0,
+            Expr::makeBin(BinOp::And,
+                          Expr::makeBin(BinOp::Shr,
+                                        Expr::makeReg(dc::rv::T2),
+                                        Expr::makeImm(3)),
+                          Expr::makeImm(7)))};
+    for (auto& s : f.secondField()) stmts.push_back(std::move(s));
+    auto fn = f.oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+    const std::string out = f.emit(fn);
+    CHECK(out.find("struct __attribute__((packed)) S_a1") !=
+          std::string::npos);
+    CHECK(out.find("f_0_b3_5 : 3;") != std::string::npos);
+    CHECK(out.find("f_0_b8_11 : 4;") != std::string::npos);
+    // The post-commit extract prints the bitfield member.
+    CHECK(out.find("->f_0_b3_5") != std::string::npos);
+    // The raw extract form must not survive.
+    CHECK(out.find(">> 3) & 7") == std::string::npos);
+}
+
+void testPendingExtractVetoes() {
+    // Same chain, but the extract of the JUST-written field happens while
+    // it is still pending (before the commit store): the register holds
+    // the inserted value but memory does not — member access would read
+    // stale bits, so the temp must be rejected and the whole offset vetoed.
+    Fixture f;
+    std::vector<Stmt> stmts{
+        Stmt::makeAssign(dc::rv::T0, load4Of(addrOf(dc::rv::A1, 0))),
+        Stmt::makeAssign(dc::rv::T1,
+                         upd(dc::rv::T0, 0xFFFFFFC7u,
+                             insMasked(dc::rv::A2, 7, 3))),
+        // Unsafe: extracts t1's pending [3,5] before *a1 = t1 commits it.
+        Stmt::makeAssign(
+            dc::rv::A0,
+            Expr::makeBin(BinOp::And,
+                          Expr::makeBin(BinOp::Shr,
+                                        Expr::makeReg(dc::rv::T1),
+                                        Expr::makeImm(3)),
+                          Expr::makeImm(7))),
+        Stmt::makeStore(addrOf(dc::rv::A1, 0), Expr::makeReg(dc::rv::T1),
+                        4)};
+    for (auto& s : f.secondField()) stmts.push_back(std::move(s));
+    auto fn = f.oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+    const std::string out = f.emit(fn);
+    CHECK(out.find("_b3_5") == std::string::npos);
+    CHECK(out.find("int32_t f_0;") != std::string::npos);
+}
+
+void testInsertStoreThroughChainTemp() {
+    // After the commit publishes t1, a DIRECT insert store
+    // `*a1 = (t1 & ~0xF00) | ((a2 << 8) & 0xF00)` uses t1 in preserve
+    // position — pending is empty so it is safe, and the emitter prints a
+    // real bitfield member store.
+    Fixture f;
+    std::vector<Stmt> stmts{
+        Stmt::makeAssign(dc::rv::T0, load4Of(addrOf(dc::rv::A1, 0))),
+        Stmt::makeAssign(dc::rv::T1,
+                         upd(dc::rv::T0, 0xFFFFFFC7u,
+                             insMasked(dc::rv::A2, 7, 3))),
+        Stmt::makeStore(addrOf(dc::rv::A1, 0), Expr::makeReg(dc::rv::T1),
+                        4),
+        Stmt::makeStore(
+            addrOf(dc::rv::A1, 0),
+            upd(dc::rv::T1, 0xFFFFF0FFu, insAt(dc::rv::A2, 8, 0xF00)), 4)};
+    for (auto& s : f.secondField()) stmts.push_back(std::move(s));
+    auto fn = f.oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+    const std::string out = f.emit(fn);
+    CHECK(out.find("f_0_b3_5 : 3;") != std::string::npos);
+    CHECK(out.find("f_0_b8_11 : 4;") != std::string::npos);
+    CHECK(out.find("->f_0_b8_11 = a2 & 15;") != std::string::npos);
+}
+
+void testForeignStoreKillsChain() {
+    // A foreign full-word store between two commits kills the chain
+    // temps; the second `*a1 = t1` is then an unrecognized plain store
+    // and vetoes the offset back to the byte field.
+    Fixture f;
+    std::vector<Stmt> stmts{
+        Stmt::makeAssign(dc::rv::T0, load4Of(addrOf(dc::rv::A1, 0))),
+        Stmt::makeAssign(dc::rv::T1,
+                         upd(dc::rv::T0, 0xFFFFFFC7u,
+                             insMasked(dc::rv::A2, 7, 3))),
+        Stmt::makeStore(addrOf(dc::rv::A1, 0), Expr::makeReg(dc::rv::T1),
+                        4),
+        // Plain full-word store to the SAME container: kills the chain
+        // temps (memory no longer tracks any register value).
+        Stmt::makeStore(addrOf(dc::rv::A1, 0), Expr::makeReg(dc::rv::A2),
+                        4),
+        Stmt::makeStore(addrOf(dc::rv::A1, 0), Expr::makeReg(dc::rv::T1),
+                        4)};
+    for (auto& s : f.secondField()) stmts.push_back(std::move(s));
+    auto fn = f.oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+    const std::string out = f.emit(fn);
+    CHECK(out.find("_b3_5") == std::string::npos);
+    CHECK(out.find("int32_t f_0;") != std::string::npos);
+}
+
+void testCrossBlockVetoes() {
+    // The update def lives in block 0 but the commit store and an exposed
+    // extract live in block 1: cross-block container temps are never
+    // qualified, the commit store stays a plain store, and the offset
+    // vetoes back to the byte field.
+    Fixture f;
+    dc::Function fn;
+    fn.name = "bf";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    dc::BasicBlock b0;
+    b0.id = 0;
+    b0.start = 0x1000;
+    b0.end = 0x1008;
+    b0.stmts = {
+        Stmt::makeAssign(dc::rv::T0, load4Of(addrOf(dc::rv::A1, 0))),
+        Stmt::makeAssign(dc::rv::T1,
+                         upd(dc::rv::T0, 0xFFFFFFC7u,
+                             insMasked(dc::rv::A2, 7, 3)))};
+    b0.term.kind = dc::TermKind::Jump;
+    b0.term.target = 0x1008;
+    dc::BasicBlock b1;
+    b1.id = 1;
+    b1.start = 0x1008;
+    b1.end = 0x1010;
+    b1.stmts = {
+        Stmt::makeStore(addrOf(dc::rv::A1, 0), Expr::makeReg(dc::rv::T1),
+                        4),
+        Stmt::makeAssign(
+            dc::rv::A0,
+            Expr::makeBin(BinOp::And,
+                          Expr::makeBin(BinOp::Shr,
+                                        Expr::makeReg(dc::rv::T1),
+                                        Expr::makeImm(3)),
+                          Expr::makeImm(7)))};
+    for (auto& s : f.secondField()) b1.stmts.push_back(std::move(s));
+    b1.term.kind = dc::TermKind::Return;
+    b1.term.retVal = Expr::makeReg(dc::rv::A0);
+    fn.blocks = {b0, b1};
+    const std::string out = f.emit(fn);
+    CHECK(out.find("_b3_5") == std::string::npos);
+    CHECK(out.find("int32_t f_0;") != std::string::npos);
+}
+
+void testDisjointPendingInsertStore() {
+    // An insert store through a chain temp whose pending field is NOT
+    // covered by the store's own field must be rejected: the machine
+    // preserve side reads the register (with the pending insert) while a
+    // bitfield member store would preserve stale memory bits.
+    Fixture f;
+    std::vector<Stmt> stmts{
+        Stmt::makeAssign(dc::rv::T0, load4Of(addrOf(dc::rv::A1, 0))),
+        Stmt::makeAssign(dc::rv::T1,
+                         upd(dc::rv::T0, 0xFFFFFFC7u,
+                             insMasked(dc::rv::A2, 7, 3))),
+        // NO commit store: t1 still pending [3,5].
+        // Insert into DISJOINT field [8,11]: preserve reads ~0xF00 which
+        // includes pending [3,5] -> unsafe -> t1 rejected -> plain store
+        // vetoes the offset.
+        Stmt::makeStore(
+            addrOf(dc::rv::A1, 0),
+            upd(dc::rv::T1, 0xFFFFF0FFu, insAt(dc::rv::A2, 8, 0xF00)), 4)};
+    for (auto& s : f.secondField()) stmts.push_back(std::move(s));
+    auto fn = f.oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+    const std::string out = f.emit(fn);
+    CHECK(out.find("_b8_11") == std::string::npos);
+    CHECK(out.find("int32_t f_0;") != std::string::npos);
+}
+
+}  // namespace
+
+int main() {
+    testChainBasic();
+    testPendingExtractVetoes();
+    testInsertStoreThroughChainTemp();
+    testForeignStoreKillsChain();
+    testCrossBlockVetoes();
+    testDisjointPendingInsertStore();
+    if (failures == 0) {
+        std::printf("dc_bitfield_tests: all checks passed\n");
+        return 0;
+    }
+    std::fprintf(stderr, "dc_bitfield_tests: %d check(s) failed\n",
+                 failures);
+    return 1;
+}

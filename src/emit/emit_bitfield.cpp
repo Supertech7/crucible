@@ -836,15 +836,587 @@ bool isSignedIntCtype(const std::string& t) {
 }
 
 
+// ---- Multi-store insert sequences ---------------------------------------
+// Stripped code often builds one container word across several statements
+// instead of reloading it for every field write:
+//   t0 = *p;                  // qualified load temp
+//   r1 = (t0 & ~m1) | i1;      // update temp: container word + pending insert
+//   *p = r1;                  // commit store: publishes the running word
+//   r2 = (r1 & ~m2) | i2;
+//   *p = r2;
+// Each commit store writes the WHOLE running word, so it is not itself a
+// mask/shift insert idiom — today it marks the container `plain` and vetoes
+// bitfield recovery for every field in the chain.
+//
+// This pass recognizes the chain: a register defined exactly once by
+// `r = (base & ~m) | ins` (the same Or/Add/Xor + insertShape idiom
+// matchBitInsert proves for stores) whose preserve side resolves through
+// qualified temps to a container Load. Such "update temps" join the temp
+// lookup so extracts and later inserts still print as bitfield members.
+// Safety is tracked per block by simulating the divergence between each
+// temp's register value and memory (`pending` = bit ranges where they
+// differ):
+//  - an extract use of range R requires pending ∩ R = ∅;
+//  - an insert-store use of field F requires pending ⊆ F (the store
+//    overwrites every pending bit anyway);
+//  - a commit store `*C = r` publishes r: its pending ranges become
+//    recorded insert accesses, r's pending clears, and every other temp of
+//    the same container inherits them (its value now differs from memory
+//    on the union);
+//  - any other memory write kills the affected container's temps (an
+//    unresolvable store/call/syscall kills all) — after which member
+//    accesses would observe different bits than the register holds.
+// Commit stores keep their raw full-word emission (semantically exact);
+// only the scan accounting changes.
+
+// One discovered update temp: `reg = <insert update of container>`.
+struct ChainCand {
+    uint32_t reg = 0;
+    int block = -1, stmt = -1;   // definition position
+    ExprPtr load;                // container Load the chain resolves to
+    uint32_t width = 0;          // container access width in bytes
+    uint32_t cbase = 0;          // container key (structFieldAt/frameContainerKey)
+    int64_t coff = 0;
+    bool frame = false;
+    int lo = 0, hi = 0;          // inserted field range within the container
+    uint32_t baseReg = 0;        // preserve-side register (0 = inline Load)
+    ExprPtr value;               // ins->value (insert source, for scanning)
+    ExprPtr addrExpr;            // ins->load->lhs (container address, scan)
+};
+
+// Per-statement scan dispatch + commit accounting produced by
+// collectChainTemps; consumed by recoverBitfields' scan loop.
+struct ChainScan {
+    // Update-def positions -> candidate (the Assign itself touches no
+    // memory; only its non-idiom subexpressions are scanned).
+    std::map<std::pair<int, int>, ChainCand> defs;
+    // Commit-store positions -> recorded pending writes.
+    struct CommitInfo {
+        uint32_t cbase = 0;
+        int64_t coff = 0;
+        bool frame = false;
+        uint32_t width = 0;
+        std::vector<std::pair<int, int>> writes;
+    };
+    std::map<std::pair<int, int>, CommitInfo> commits;
+};
+
+// A memory-observing access through a container temp, in bit ranges of the
+// container word: `isInsert` marks the preserve-read side of an insert
+// idiom (reads every bit outside [lo,hi]); otherwise it is an extract read
+// of exactly [lo,hi].
+struct ChainAccess {
+    bool isInsert = false;
+    int lo = 0, hi = 0;
+};
+
+// Mirrors exprExposesTemp but records the accessed bit ranges. Any Bin
+// node that is a recognized extract idiom mentioning `reg` is one access;
+// everything else recurses exactly like the exposure test.
+void collectChainExprAccesses(const ExprPtr& e, uint32_t reg,
+                              const BitTempLookup& lk,
+                              std::vector<ChainAccess>& out, int depth) {
+    if (!e || depth > 24) return;
+    if (e->kind == Expr::Kind::Bin) {
+        if (exprMentionsReg(e, reg)) {
+            if (auto ex = matchBitExtract(e, &lk)) {
+                out.push_back(ChainAccess{false, ex->lo, ex->hi});
+                return;
+            }
+        }
+        collectChainExprAccesses(e->lhs, reg, lk, out, depth + 1);
+        collectChainExprAccesses(e->rhs, reg, lk, out, depth + 1);
+        return;
+    }
+    if (e->kind == Expr::Kind::Un || e->kind == Expr::Kind::Load) {
+        collectChainExprAccesses(e->lhs, reg, lk, out, depth + 1);
+        return;
+    }
+    if (e->kind == Expr::Kind::Select || e->kind == Expr::Kind::Fma) {
+        collectChainExprAccesses(e->lhs, reg, lk, out, depth + 1);
+        collectChainExprAccesses(e->rhs, reg, lk, out, depth + 1);
+        collectChainExprAccesses(e->selElse, reg, lk, out, depth + 1);
+    }
+}
+
+
+// Mirrors stmtExposesTemp but records access ranges. A matched insert
+// idiom contributes its field range as an insert (preserve) access; the
+// value/address/mask subexpressions are still scanned for nested extract
+// accesses (a superset of the exposure test — only adds constraints).
+void collectChainStmtAccesses(const Stmt& stmt, uint32_t reg,
+                              const BitTempLookup& lk,
+                              std::vector<ChainAccess>& out) {
+    switch (stmt.kind) {
+        case StmtKind::Assign:
+            collectChainExprAccesses(stmt.value, reg, lk, out, 0);
+            break;
+        case StmtKind::Store: {
+            if (!stmt.atomic && !stmt.mask && !stmt.fpSize &&
+                stmt.width >= 1 && stmt.width <= 4 &&
+                !(stmt.addr && stmt.addr->kind == Expr::Kind::Un &&
+                  stmt.addr->unOp == UnOp::CsrAddr) &&
+                stmt.value &&
+                matchBitInsert(stmt.value, stmt.addr, stmt.width, &lk) &&
+                exprMentionsReg(stmt.value, reg)) {
+                const auto ins =
+                    matchBitInsert(stmt.value, stmt.addr, stmt.width, &lk);
+                out.push_back(ChainAccess{true, ins->lo, ins->hi});
+                collectChainExprAccesses(stmt.addr, reg, lk, out, 0);
+                collectChainExprAccesses(stmt.value, reg, lk, out, 0);
+                collectChainExprAccesses(stmt.mask, reg, lk, out, 0);
+                return;
+            }
+            collectChainExprAccesses(stmt.addr, reg, lk, out, 0);
+            collectChainExprAccesses(stmt.value, reg, lk, out, 0);
+            collectChainExprAccesses(stmt.mask, reg, lk, out, 0);
+            break;
+        }
+        case StmtKind::Call:
+            collectChainExprAccesses(stmt.callee, reg, lk, out, 0);
+            for (const auto& a : stmt.args)
+                collectChainExprAccesses(a, reg, lk, out, 0);
+            break;
+        default:
+            break;
+    }
+}
+
+
+// True when any pending (register-vs-memory divergent) range conflicts
+// with the access: extracts may not touch pending bits; insert preserve
+// reads may only leave pending bits inside the overwritten field.
+bool chainPendingConflict(const std::vector<std::pair<int, int>>& pending,
+                          const ChainAccess& a) {
+    for (const auto& p : pending) {
+        if (a.isInsert) {
+            if (!(p.first >= a.lo && p.second <= a.hi)) return true;
+        } else if (p.first <= a.hi && a.lo <= p.second) {
+            return true;
+        }
+    }
+    return false;
+}
+
+
+// Per-block simulation state for one container temp (load temp or update
+// temp): the container key, access width, and the bit ranges where the
+// register value differs from memory.
+struct ChainState {
+    ExprPtr load;
+    uint32_t width = 0;
+    uint32_t cbase = 0;
+    int64_t coff = 0;
+    bool frame = false;
+    uint32_t candReg = 0;  // nonzero for update temps
+    std::vector<std::pair<int, int>> pending;
+    bool dead = false;
+};
+
+
+// Resolves `addr` (an access of `width` bytes) to a container key using
+// the same structFieldAt/frameContainerKey split the scan uses.
+bool chainKeyAt(const StructMap& structs, const FrameSlots* slots,
+                const ExprPtr& addr, uint32_t width, uint32_t& base,
+                int64_t& off, bool& frame, const ArchInfo& arch) {
+    if (structFieldAt(structs, addr, width, base, off, arch)) {
+        frame = false;
+        return true;
+    }
+    uint32_t fb = 0;
+    int64_t fd = 0;
+    if (frameContainerKey(structs, slots, addr, width, fb, fd, arch)) {
+        base = fb;
+        off = fd;
+        frame = true;
+        return true;
+    }
+    return false;
+}
+
+
+// Recognizes register-chained bitfield insert sequences (see the block
+// comment above). `temps` carries the qualified load temps on entry and
+// gains the qualified update temps on exit (both the flat map used by the
+// scan and each target StructDef's loadTemps used by the emitter).
+// Returns the per-statement dispatch info recoverBitfields needs.
+ChainScan collectChainTemps(const Function& fn, StructMap& structs,
+                            const FrameSlots* slots, LoadTempMap& temps,
+                            const ArchInfo& arch) {
+    ChainScan result;
+    // Pass 1: single-definition positions for every register (same
+    // collectStmtDefs model as collectLoadTemps — call/syscall clobbers
+    // count as defs).
+    std::unordered_map<uint32_t, int> defCount;
+    std::unordered_map<uint32_t, std::pair<int, int>> defPos;
+    for (size_t b = 0; b < fn.blocks.size(); ++b) {
+        const auto& blk = fn.blocks[b];
+        for (size_t i = 0; i < blk.stmts.size(); ++i) {
+            const Stmt& s = blk.stmts[i];
+            std::unordered_set<uint32_t> defs;
+            collectStmtDefs(s, defs);
+            for (uint32_t r : defs) ++defCount[r];
+            if (s.kind == StmtKind::Assign)
+                defPos[s.dst] = {static_cast<int>(b),
+                                 static_cast<int>(i)};
+        }
+    }
+    // Load-temp definition positions (only qualified temps can seed a
+    // chain; the same shape collectLoadTemps accepts).
+    std::map<std::pair<int, int>, uint32_t> loadDefAt;
+    for (const auto& [reg, pos] : defPos) {
+        if (!temps.count(reg)) continue;
+        const Stmt& s = fn.blocks[pos.first].stmts[pos.second];
+        if (s.kind == StmtKind::Assign && s.value &&
+            s.value->kind == Expr::Kind::Load && !s.value->fpSize &&
+            s.value->width >= 1 && s.value->width <= 4 &&
+            s.dst != arch.conv.zeroReg && s.dst != arch.conv.stackPointer &&
+            !arch.regs.isFp(s.dst))
+            loadDefAt[pos] = reg;
+    }
+
+    // Pass 2 (candidate discovery, in definition order): a reg qualifies
+    // as an update-temp candidate when its single def is a bitfield-update
+    // expression over a container that resolves through the temp lookup.
+    // The lookup grows with each accepted candidate so chains of any
+    // length are discovered; qualification is decided by the simulation.
+    LoadTempMap pa = temps;  // over-approximation for exposure/matching
+    std::vector<ChainCand> cands;
+    std::unordered_map<uint32_t, size_t> candIndex;
+    const BitTempLookup paLookup{&pa, nullptr};
+    for (size_t b = 0; b < fn.blocks.size(); ++b) {
+        const auto& blk = fn.blocks[b];
+        for (size_t i = 0; i < blk.stmts.size(); ++i) {
+            const Stmt& s = blk.stmts[i];
+            if (s.kind != StmtKind::Assign || !s.value ||
+                s.value->kind != Expr::Kind::Bin)
+                continue;
+            const auto dit = defCount.find(s.dst);
+            if (dit == defCount.end() || dit->second != 1 ||
+                defPos[s.dst] != std::make_pair(static_cast<int>(b),
+                                               static_cast<int>(i)))
+                continue;
+            const ExprPtr& v = s.value;
+            if (v->binOp != BinOp::Or && v->binOp != BinOp::Add &&
+                v->binOp != BinOp::Xor)
+                continue;
+            // Probe both sides for the preserve load, then validate the
+            // whole idiom with matchBitInsert (addr/width come from the
+            // resolved container itself — there is no store address yet).
+            bool found = false;
+            for (int side = 0; side < 2 && !found; ++side) {
+                const ExprPtr& pres = side == 0 ? v->lhs : v->rhs;
+                auto pp = andImmParts(pres);
+                if (!pp) continue;
+                const ExprPtr* lp = bitContainer(pp->first, &paLookup);
+                if (!lp || !(*lp)->lhs) continue;
+                const auto ins = matchBitInsert(v, (*lp)->lhs,
+                                                (*lp)->width, &paLookup);
+                if (!ins) continue;
+                uint32_t cb = 0;
+                int64_t co = 0;
+                bool fr = false;
+                if (!chainKeyAt(structs, slots, ins->load->lhs,
+                                ins->load->width, cb, co, fr, arch))
+                    break;  // container not recoverable: skip candidate
+                ChainCand c;
+                c.reg = s.dst;
+                c.block = static_cast<int>(b);
+                c.stmt = static_cast<int>(i);
+                c.load = ins->load;
+                c.width = ins->load->width;
+                c.cbase = cb;
+                c.coff = co;
+                c.frame = fr;
+                c.lo = ins->lo;
+                c.hi = ins->hi;
+                c.value = ins->value;
+                c.addrExpr = ins->load->lhs;
+                // Preserve-side register for the simulation's base lookup:
+                // the operand bitContainer resolved through the temp map.
+                if (pp->first->kind == Expr::Kind::Reg)
+                    c.baseReg = pp->first->reg;
+                cands.push_back(std::move(c));
+                candIndex.emplace(s.dst, cands.size() - 1);
+                pa.emplace(s.dst, ins->load);
+                found = true;
+            }
+        }
+    }
+    if (cands.empty()) return result;
+
+    // Pass 3 (per-block forward simulation): track each container temp's
+    // pending (register-vs-memory divergent) bit ranges; validate every
+    // exposed use, commit store, and memory barrier in statement order.
+    const BitTempLookup simLookup{&pa, nullptr};
+    std::unordered_set<uint32_t> failed;
+    std::unordered_set<uint32_t> definedOk;
+    for (size_t b = 0; b < fn.blocks.size(); ++b) {
+        const auto& blk = fn.blocks[b];
+        const int nStmts = static_cast<int>(blk.stmts.size());
+        std::unordered_map<uint32_t, ChainState> live;
+        // Seed qualified load temps at their definitions.
+        for (const auto& [pos, reg] : loadDefAt) {
+            if (pos.first != static_cast<int>(b)) continue;
+            const ExprPtr& load = temps[reg];
+            uint32_t cb = 0;
+            int64_t co = 0;
+            bool fr = false;
+            if (!chainKeyAt(structs, slots, load->lhs, load->width, cb, co,
+                            fr, arch))
+                continue;
+            ChainState st;
+            st.load = load;
+            st.width = load->width;
+            st.cbase = cb;
+            st.coff = co;
+            st.frame = fr;
+            live.emplace(reg, std::move(st));
+        }
+        auto killContainer = [&](uint32_t kb, int64_t ko, bool kf,
+                                 uint32_t kw) {
+            for (auto& [r, st] : live) {
+                if (st.cbase == kb && st.coff == ko && st.frame == kf &&
+                    st.width == kw)
+                    st.dead = true;
+            }
+        };
+        auto killAll = [&]() {
+            for (auto& [r, st] : live) st.dead = true;
+        };
+        for (int i = 0; i < nStmts; ++i) {
+            const Stmt& s = blk.stmts[i];
+            const auto pos =
+                std::make_pair(static_cast<int>(b), static_cast<int>(i));
+            // (a) Validate every exposed container access this statement
+            // performs through a candidate temp.
+            for (const auto& [creg, ci] : candIndex) {
+                std::vector<ChainAccess> accs;
+                collectChainStmtAccesses(s, creg, simLookup, accs);
+                if (accs.empty()) continue;
+                auto it = live.find(creg);
+                if (it == live.end() || it->second.dead) {
+                    failed.insert(creg);
+                    continue;
+                }
+                for (const auto& a : accs) {
+                    if (chainPendingConflict(it->second.pending, a)) {
+                        it->second.dead = true;
+                        failed.insert(creg);
+                        break;
+                    }
+                }
+            }
+            // (b) Candidate definition: spawn a state whose pending set is
+            // the base temp's pending plus this insert's field — but only
+            // when the base value still tracks memory at this point.
+            const auto cdi = candIndex.find(s.dst);
+            if (s.kind == StmtKind::Assign && cdi != candIndex.end() &&
+                pos == std::make_pair(cands[cdi->second].block,
+                                      cands[cdi->second].stmt)) {
+                const ChainCand& c = cands[cdi->second];
+                ChainState st;
+                st.load = c.load;
+                st.width = c.width;
+                st.cbase = c.cbase;
+                st.coff = c.coff;
+                st.frame = c.frame;
+                st.candReg = c.reg;
+                bool based = false;
+                if (c.baseReg == 0) {
+                    st.pending.push_back({c.lo, c.hi});
+                    based = true;
+                } else {
+                    auto bit = live.find(c.baseReg);
+                    if (bit != live.end() && !bit->second.dead) {
+                        st.pending = bit->second.pending;
+                        st.pending.push_back({c.lo, c.hi});
+                        based = true;
+                    }
+                }
+                if (based) {
+                    live[c.reg] = std::move(st);
+                    definedOk.insert(c.reg);
+                }
+            }
+            // (c) Memory effects.
+            if (s.kind == StmtKind::Store) {
+                bool handled = false;
+                // Commit store: `*C = r` where r is a live container temp
+                // of the same container and width.
+                if (!s.atomic && !s.mask && !s.fpSize && s.width >= 1 &&
+                    s.width <= 4 && s.value &&
+                    s.value->kind == Expr::Kind::Reg &&
+                    !(s.addr && s.addr->kind == Expr::Kind::Un &&
+                      s.addr->unOp == UnOp::CsrAddr)) {
+                    uint32_t kb = 0;
+                    int64_t ko = 0;
+                    bool kf = false;
+                    auto vit = live.find(s.value->reg);
+                    if (vit != live.end() && !vit->second.dead &&
+                        chainKeyAt(structs, slots, s.addr, s.width, kb, ko,
+                                   kf, arch) &&
+                        vit->second.cbase == kb && vit->second.coff == ko &&
+                        vit->second.frame == kf &&
+                        vit->second.width == s.width) {
+                        ChainScan::CommitInfo ci;
+                        ci.cbase = kb;
+                        ci.coff = ko;
+                        ci.frame = kf;
+                        ci.width = s.width;
+                        ci.writes = vit->second.pending;
+                        result.commits.emplace(pos, std::move(ci));
+                        const auto pub = vit->second.pending;
+                        for (auto& [r2, st2] : live) {
+                            if (r2 == s.value->reg) continue;
+                            if (st2.cbase == kb && st2.coff == ko &&
+                                st2.frame == kf && st2.width == s.width)
+                                st2.pending.insert(st2.pending.end(),
+                                                   pub.begin(), pub.end());
+                        }
+                        vit->second.pending.clear();
+                        handled = true;
+                    }
+                }
+                if (!handled) {
+                    // Recognized insert store: the container's written
+                    // field joins every live temp's pending set (its value
+                    // no longer tracks the new memory there).
+                    if (!s.atomic && !s.mask && !s.fpSize && s.width >= 1 &&
+                        s.width <= 4 &&
+                        !(s.addr && s.addr->kind == Expr::Kind::Un &&
+                          s.addr->unOp == UnOp::CsrAddr)) {
+                        if (auto ins =
+                                matchBitInsert(s.value, s.addr, s.width,
+                                               &simLookup)) {
+                            uint32_t kb = 0;
+                            int64_t ko = 0;
+                            bool kf = false;
+                            if (chainKeyAt(structs, slots, ins->load->lhs,
+                                           ins->load->width, kb, ko, kf,
+                                           arch)) {
+                                for (auto& [r2, st2] : live) {
+                                    if (!st2.dead && st2.cbase == kb &&
+                                        st2.coff == ko && st2.frame == kf &&
+                                        st2.width == ins->load->width)
+                                        st2.pending.push_back(
+                                            {ins->lo, ins->hi});
+                                }
+                            } else {
+                                killAll();
+                            }
+                            handled = true;
+                        }
+                    }
+                    if (!handled) {
+                        // lr.w observes but does not write — not a barrier.
+                        if (!(s.atomic && s.atomicOp == AtomicOp::Lr)) {
+                            uint32_t kb = 0;
+                            int64_t ko = 0;
+                            bool kf = false;
+                            if (chainKeyAt(structs, slots, s.addr, s.width,
+                                           kb, ko, kf, arch))
+                                killContainer(kb, ko, kf, s.width);
+                            else
+                                killAll();
+                        }
+                    }
+                }
+            } else if (s.kind == StmtKind::Call || s.kind == StmtKind::Syscall) {
+                killAll();
+            }
+        }
+        // Terminator expressions sit after every statement.
+        const Terminator& t = blk.term;
+        std::vector<ExprPtr> texprs{t.cond, t.targetExpr, t.retVal,
+                                    t.switchIndex};
+        texprs.insert(texprs.end(), t.tailArgs.begin(), t.tailArgs.end());
+        for (const auto& e : texprs) {
+            for (const auto& [creg, ci] : candIndex) {
+                std::vector<ChainAccess> accs;
+                collectChainExprAccesses(e, creg, simLookup, accs, 0);
+                if (accs.empty()) continue;
+                auto it = live.find(creg);
+                if (it == live.end() || it->second.dead) {
+                    failed.insert(creg);
+                    continue;
+                }
+                for (const auto& a : accs) {
+                    if (chainPendingConflict(it->second.pending, a)) {
+                        it->second.dead = true;
+                        failed.insert(creg);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Qualified update temps: defined, never observed an unsafe access.
+    // Merge into the flat lookup (scan) and the per-struct maps (emitter).
+    for (const auto& c : cands) {
+        if (failed.count(c.reg) || !definedOk.count(c.reg)) continue;
+        temps.emplace(c.reg, c.load);
+        StructDef& sd = structs[c.cbase];
+        if (c.frame) sd.isFrame = true;
+        sd.loadTemps.emplace(c.reg, c.load);
+        result.defs[{c.block, c.stmt}] = c;
+    }
+    return result;
+}
+
+
 void recoverBitfields(const Function& fn, StructMap& structs,
                       const FrameSlots* slots, const ArchInfo& arch) {
-    const LoadTempMap temps = collectLoadTemps(fn, structs, slots, arch);
+    LoadTempMap temps = collectLoadTemps(fn, structs, slots, arch);
+    const ChainScan chains =
+        collectChainTemps(fn, structs, slots, temps, arch);
     const BitTempLookup tlookup{&temps, nullptr};
     BitfieldScan scan;
-    for (const auto& b : fn.blocks) {
-        for (const auto& s : b.stmts)
+    for (size_t b = 0; b < fn.blocks.size(); ++b) {
+        const auto& blk = fn.blocks[b];
+        for (size_t i = 0; i < blk.stmts.size(); ++i) {
+            const Stmt& s = blk.stmts[i];
+            const auto pos = std::make_pair(static_cast<int>(b),
+                                            static_cast<int>(i));
+            // Update-temp definition: the Assign writes no memory — scan
+            // only the insert source and container address for OTHER
+            // containers' accesses (mirrors the consumed-store path).
+            const auto dit = chains.defs.find(pos);
+            if (dit != chains.defs.end()) {
+                const ChainCand& c = dit->second;
+                scanBitfieldExpr(c.value, structs, scan, &tlookup, slots,
+                                 0, arch);
+                scanBitfieldExpr(c.addrExpr, structs, scan, &tlookup,
+                                 slots, 0, arch);
+                continue;
+            }
+            // Commit store `*C = r`: records the temp's pending bit ranges
+            // as insert accesses instead of marking the offset plain. The
+            // store itself still emits raw (full-word) — scan its address
+            // and value normally minus the plain marking.
+            const auto cit = chains.commits.find(pos);
+            if (cit != chains.commits.end()) {
+                const ChainScan::CommitInfo& ci = cit->second;
+                auto& oi = scan.byBase[ci.cbase][ci.coff];
+                if (ci.frame) noteFrameWidth(oi, ci.width);
+                const int wbits = static_cast<int>(ci.width) * 8;
+                for (const auto& wr : ci.writes) {
+                    if (wr.first >= 0 && wr.second >= wr.first &&
+                        wr.second < wbits)
+                        oi.ranges[{wr.first, wr.second}].insert = true;
+                    else
+                        oi.bad = true;
+                }
+                scanBitfieldExpr(s.addr, structs, scan, &tlookup, slots, 0,
+                                 arch);
+                scanBitfieldExpr(s.value, structs, scan, &tlookup, slots,
+                                 0, arch);
+                continue;
+            }
             scanBitfieldStmt(s, structs, scan, &tlookup, slots, arch);
-        const Terminator& t = b.term;
+        }
+        const Terminator& t = blk.term;
         for (const ExprPtr& e :
              {t.cond, t.targetExpr, t.retVal, t.switchIndex})
             scanBitfieldExpr(e, structs, scan, &tlookup, slots, 0, arch);
