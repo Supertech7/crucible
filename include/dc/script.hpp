@@ -31,6 +31,7 @@
 #include "dc/image.hpp"
 #include "dc/result.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -203,6 +204,20 @@ public:
     // would marshal these across the binding boundary instead.
     uint64_t registerHook(ScriptEvent event, ScriptHook callback);
     bool unregisterHook(uint64_t id);
+
+    // ---- plugins (dc/plugin.hpp — C-ABI PluginManager) -----------------
+    // Loads a versioned C-ABI plugin DLL. The plugin receives host
+    // callbacks (log, image/function queries, IR-pass and hook
+    // registration, host-CRT alloc). Plugin IR passes run at the end of
+    // decompile()'s pass chain; hook subscribers fire on the same
+    // ScriptEvent channel as registerHook. Returns the plugin id.
+    Result<uint64_t> loadPlugin(const std::string& path);
+    Result<void> unloadPlugin(uint64_t id);
+    Result<void> unloadPlugins();
+    size_t pluginCount() const;
+    // Reads a stat the plugin set via dc_host_api::set_stat.
+    bool pluginStat(uint64_t pluginId, const char* name,
+                    uint64_t& value) const;
 
 private:
     struct Impl;

@@ -10,6 +10,7 @@
 #include "dc/disasm.hpp"
 #include "dc/emit.hpp"
 #include "dc/passes.hpp"
+#include "dc/plugin.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -146,6 +147,10 @@ struct ScriptContext::Impl {
     std::unordered_map<uint64_t, std::pair<ScriptEvent, ScriptHook>> hooks;
     uint64_t nextHookId = 1;
 
+    // C-ABI plugin manager (dc/plugin.hpp). Bound back to the owning
+    // ScriptContext by its constructor so host callbacks reach us.
+    PluginManager plugins;
+
     explicit Impl(BinaryImage image, std::string lbl)
         : label(std::move(lbl)), img(std::move(image)) {
         view = std::make_unique<ImageProgramView>(img);
@@ -279,10 +284,22 @@ struct ScriptContext::Impl {
 // ---- ScriptContext ------------------------------------------------------
 
 ScriptContext::~ScriptContext() = default;
-ScriptContext::ScriptContext(ScriptContext&&) noexcept = default;
-ScriptContext& ScriptContext::operator=(ScriptContext&&) noexcept = default;
+ScriptContext::ScriptContext(ScriptContext&& o) noexcept
+    : impl_(std::move(o.impl_)) {
+    // Plugin host callbacks hold `this` — rebind after the move.
+    if (impl_) impl_->plugins.bind(this);
+}
+ScriptContext& ScriptContext::operator=(ScriptContext&& o) noexcept {
+    if (this != &o) {
+        impl_ = std::move(o.impl_);
+        if (impl_) impl_->plugins.bind(this);
+    }
+    return *this;
+}
 ScriptContext::ScriptContext(std::unique_ptr<Impl> impl)
-    : impl_(std::move(impl)) {}
+    : impl_(std::move(impl)) {
+    impl_->plugins.bind(this);
+}
 
 Result<ScriptContext> ScriptContext::open(const std::string& path,
                                           const ScriptOpenOptions& opts) {
@@ -636,6 +653,22 @@ Result<std::string> ScriptContext::decompile(const std::string& nameOrAddr) {
     foldPow2DivRem(*fn, arch);
     foldGuardedElseReturn(*fn, arch);
 
+    // Plugin IR observer passes (dc/plugin.hpp): read-only dc_ir_view at
+    // the end of the built-in chain, before emission.
+    if (impl_->plugins.size() != 0) {
+        dc_ir_view pv{};
+        pv.version = DC_IR_VIEW_VERSION;
+        pv.arch_id = static_cast<uint32_t>(arch.id);
+        pv.func_addr = fn->address;
+        pv.func_size = fn->size;
+        pv.func_name = fn->name.c_str();
+        pv.block_count = fn->blocks.size();
+        pv.term_count = fn->blocks.size();
+        for (const BasicBlock& b : fn->blocks)
+            pv.stmt_count += b.stmts.size();
+        impl_->plugins.runPasses(pv);
+    }
+
     const TypeOverrides* overrides =
         impl_->typeOverrides.empty() ? nullptr : &impl_->typeOverrides;
     EmitDocument doc = emitFunction(*fn, *impl_->view, true, nullptr,
@@ -780,6 +813,27 @@ uint64_t ScriptContext::registerHook(ScriptEvent event, ScriptHook callback) {
 
 bool ScriptContext::unregisterHook(uint64_t id) {
     return impl_->hooks.erase(id) != 0;
+}
+
+// ---- plugins ---------------------------------------------------------------
+
+Result<uint64_t> ScriptContext::loadPlugin(const std::string& path) {
+    return impl_->plugins.load(path);
+}
+
+Result<void> ScriptContext::unloadPlugin(uint64_t id) {
+    return impl_->plugins.unload(id);
+}
+
+Result<void> ScriptContext::unloadPlugins() {
+    return impl_->plugins.unloadAll();
+}
+
+size_t ScriptContext::pluginCount() const { return impl_->plugins.size(); }
+
+bool ScriptContext::pluginStat(uint64_t pluginId, const char* name,
+                               uint64_t& value) const {
+    return impl_->plugins.stat(pluginId, name, value);
 }
 
 }  // namespace dc

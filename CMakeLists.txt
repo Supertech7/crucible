@@ -2425,3 +2425,52 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_sleigh_tests>")
 endif()
 add_test(NAME dc_sleigh_tests COMMAND dc_sleigh_tests)
+
+# ===========================================================================
+# Phase 7 plugin SDK v1: versioned C-ABI plugin interface
+# ===========================================================================
+# dc/plugin.hpp defines a pure-C ABI (descriptor + init/deinit + host
+# callback table); src/plugin.cpp is the LoadLibrary-based PluginManager
+# compiled into libdc. ScriptContext::loadPlugin() is the entry point;
+# plugin IR passes run inside decompile()'s pass chain and hook
+# subscribers ride the ScriptEvent channel. Custom arch backends are
+# ABI-declared but rejected (DC_PLUGIN_ERR_UNSUPPORTED) until the
+# IArchBackend C bridge lands — see plugin.hpp notes.
+#
+# dc_test_plugin is the sample DLL the tests load; it deliberately links
+# NOTHING but the ABI header's include dir, proving the boundary is pure C.
+# Self-contained block appended at EOF to minimize merge friction.
+target_sources(dc PRIVATE src/plugin.cpp)
+
+add_library(dc_test_plugin SHARED tests/plugin_sample.cpp)
+target_include_directories(dc_test_plugin PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if(MSVC)
+    target_compile_options(dc_test_plugin PRIVATE /W4)
+else()
+    target_compile_options(dc_test_plugin PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+if(MINGW)
+    target_link_options(dc_test_plugin PRIVATE -static-libgcc -static-libstdc++)
+endif()
+
+add_executable(dc_plugin_tests tests/plugin_tests.cpp)
+target_link_libraries(dc_plugin_tests PRIVATE dc)
+if(MSVC)
+    target_compile_options(dc_plugin_tests PRIVATE /W4)
+else()
+    target_compile_options(dc_plugin_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+if(MINGW)
+    target_link_options(dc_plugin_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_plugin_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_plugin_tests>")
+endif()
+if(Python3_Interpreter_FOUND)
+    add_test(NAME dc_plugin_tests
+        COMMAND dc_plugin_tests ${DC_FIXTURE} $<TARGET_FILE:dc_test_plugin>)
+    set_tests_properties(dc_plugin_tests PROPERTIES
+        FIXTURES_REQUIRED sample_elf)
+endif()
