@@ -79,6 +79,11 @@ struct Fixture {
     std::string emit(dc::Function& fn) {
         return dc::emitFunction(fn, emptyElf).text;
     }
+    std::string emitSlots(dc::Function fn, dc::FnFrameSlots& fs) {
+        return dc::emitFunction(fn, emptyElf, true, nullptr, nullptr,
+                                nullptr, nullptr, nullptr, nullptr, &fs)
+            .text;
+    }
 };
 
 // `(base & preserveMask) | insert` update expression.
@@ -970,6 +975,89 @@ void testValueTempChainTempWideExtractVetoes() {
     CHECK(out.find("int32_t f_0;") != std::string::npos);
 }
 
+void testFrameSlotMemberNames() {
+    // DWARF scalar frame slots name synthesized frame bitfield members:
+    // a container fully inside `unsigned flags` prints `flags_b<abs>`
+    // with LSB-first bit positions absolute within the slot; a wider
+    // slot keeps absolute numbering; a container only partially covered
+    // by a slot keeps synthesized `f_<off>_b<lo>_<hi>` names. DWARF
+    // aggregate slots keep their `slot.member` naming (no synthesized
+    // group competes for their bytes).
+    Fixture f;
+    const auto s0m = [](int64_t off) {
+        return Expr::makeBin(BinOp::Sub, Expr::makeReg(dc::rv::S0),
+                             Expr::makeImm(off));
+    };
+    // Extract `(w >> 3) & 7` plus the `(w & ~0x38) | ((a2 & 7) << 3)`
+    // insert on `s0 - 20` — the same idiom pair the frame recovery tests
+    // in tests.cpp exercise.
+    const auto makeFn = [&]() {
+        std::vector<Stmt> stmts{
+            Stmt::makeAssign(
+                dc::rv::A0,
+                Expr::makeBin(
+                    BinOp::And,
+                    Expr::makeBin(BinOp::Shr, load4Of(s0m(20)),
+                                  Expr::makeImm(3)),
+                    Expr::makeImm(7))),
+            Stmt::makeStore(
+                s0m(20),
+                Expr::makeBin(
+                    BinOp::Or,
+                    Expr::makeBin(BinOp::And, load4Of(s0m(20)),
+                                  Expr::makeImm(-57)),  // ~0x38
+                    Expr::makeBin(
+                        BinOp::Shl,
+                        Expr::makeBin(BinOp::And,
+                                      Expr::makeReg(dc::rv::A2),
+                                      Expr::makeImm(7)),
+                        Expr::makeImm(3))),
+                4)};
+        return f.oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+    };
+    {   // Exact scalar slot: `unsigned flags` at fbreg -20.
+        dc::FnFrameSlots fs;
+        fs[0x1000] = {dc::FrameSlot{-20, "flags", "uint32_t", 4, false}};
+        const std::string out = f.emitSlots(makeFn(), fs);
+        CHECK(out.find("S_frame_s0_m20") != std::string::npos);
+        CHECK(out.find("flags_b3_5 : 3;") != std::string::npos);
+        CHECK(out.find("->flags_b3_5") != std::string::npos);
+        CHECK(out.find("->flags_b3_5 = a2 & 7;") != std::string::npos);
+        CHECK(out.find("f_0_b3_5") == std::string::npos);
+    }
+    {   // Wider slot: the container covers flags' high word, so member
+        // names carry absolute bit positions (32 + lo/hi).
+        dc::FnFrameSlots fs;
+        fs[0x1000] = {dc::FrameSlot{-24, "big", "uint64_t", 8, false}};
+        const std::string out = f.emitSlots(makeFn(), fs);
+        CHECK(out.find("big_b35_37 : 3;") != std::string::npos);
+        CHECK(out.find("->big_b35_37") != std::string::npos);
+        CHECK(out.find("f_0_b3_5") == std::string::npos);
+    }
+    {   // Partial coverage: a uint16_t slot cannot name a 4-byte
+        // container — synthesized names stay.
+        dc::FnFrameSlots fs;
+        fs[0x1000] = {dc::FrameSlot{-20, "half", "uint16_t", 2, false}};
+        const std::string out = f.emitSlots(makeFn(), fs);
+        CHECK(out.find("f_0_b3_5 : 3;") != std::string::npos);
+        CHECK(out.find("half_b") == std::string::npos);
+    }
+    {   // Aggregate slot: the DWARF member name wins and no synthesized
+        // frame group forms for the covered bytes.
+        dc::FnFrameSlots fs;
+        dc::FrameSlot p{-20, "p", "struct bf", 4, false, "bf", {}};
+        p.structMembers = {
+            {"x", 0, 4, "uint32_t", 3, 3},
+        };
+        p.structSize = 4;
+        fs[0x1000] = {p};
+        const std::string out = f.emitSlots(makeFn(), fs);
+        CHECK(out.find("p.x") != std::string::npos);
+        CHECK(out.find("S_frame") == std::string::npos);
+        CHECK(out.find("flags_b") == std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -999,6 +1087,7 @@ int main() {
     testValueTempChainTempBarrierVetoes();
     testValueTempChainTempPostCommitExtract();
     testValueTempChainTempWideExtractVetoes();
+    testFrameSlotMemberNames();
     if (failures == 0) {
         std::printf("dc_bitfield_tests: all checks passed\n");
         return 0;

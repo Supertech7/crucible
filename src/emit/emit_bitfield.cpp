@@ -2269,6 +2269,11 @@ LoadTempMap collectValueTemps(const Function& fn, StructMap& structs,
 }
 
 
+void applyFrameSlotBitfieldNames(StructMap& structs,
+                                 const FrameSlots* slots,
+                                 const ArchInfo& arch);
+
+
 void recoverBitfields(const Function& fn, StructMap& structs,
                       const FrameSlots* slots, const ArchInfo& arch) {
     LoadTempMap temps = collectLoadTemps(fn, structs, slots, arch);
@@ -2489,6 +2494,7 @@ void recoverBitfields(const Function& fn, StructMap& structs,
         sd.bitfields = std::move(groups);
     }
     buildFrameBitfieldGroups(scan, structs);
+    applyFrameSlotBitfieldNames(structs, slots, arch);
     // Publish qualified value temps to every struct: they are
     // function-wide (a temp's defining expr may load from several
     // containers), so the printer's per-struct lookup finds them no
@@ -2496,6 +2502,66 @@ void recoverBitfields(const Function& fn, StructMap& structs,
     if (!vtemps.empty()) {
         for (auto& [b, sd] : structs) {
             for (const auto& [r, e] : vtemps) sd.valueTemps.emplace(r, e);
+        }
+    }
+}
+
+
+// DWARF scalar-slot naming for synthesized frame bitfield members: a
+// frame container whose byte range is covered by a non-aggregate
+// FrameSlot (a DWARF local/param home slot like `unsigned flags`) gets
+// member names derived from the variable — `flags_b35_37` — with bit
+// positions absolute within the slot (little-endian LSB-first, matching
+// DwarfMember::bitOffset) so sub-word containers of wider slots stay
+// unique. Aggregate slots never reach here: their accesses were vetoed
+// from the scan and their bitfields already print `slot.member`. A
+// container only partially inside a slot keeps synthesized names.
+void applyFrameSlotBitfieldNames(StructMap& structs,
+                                 const FrameSlots* slots,
+                                 const ArchInfo& arch) {
+    if (!slots || slots->empty()) return;
+    for (auto& [reg, sd] : structs) {
+        // FrameSlots describe fbreg offsets relative to the frame
+        // pointer only; containers on other bases (sp-relative survivors,
+        // pointer bases) have no DWARF slot to name from.
+        if (!sd.isFrame || reg != arch.conv.framePointer ||
+            sd.bitfields.empty())
+            continue;
+        // Member names share the struct's namespace across bitfield
+        // groups (and with any named byte fields): seed the used set so
+        // DWARF-derived names cannot collide.
+        std::unordered_set<std::string> used;
+        for (const auto& f : sd.fields)
+            if (!f.name.empty()) used.insert(f.name);
+        for (const auto& g : sd.bitfields)
+            for (const auto& m : g.members) used.insert(m.name);
+        for (auto& g : sd.bitfields) {
+            // Group offsets are rebased to frameAnchor; recover the
+            // container's absolute fbreg delta.
+            const int64_t delta = g.offset + sd.frameAnchor;
+            const FrameSlot* hit = nullptr;
+            for (const FrameSlot& s : *slots) {
+                if (s.structName.empty() && s.structMembers.empty() &&
+                    !s.name.empty() && s.width > 0 &&
+                    s.fbreg <= delta &&
+                    delta + g.widthBytes <= s.fbreg + s.width) {
+                    hit = &s;
+                    break;
+                }
+            }
+            if (!hit) continue;
+            const std::string prefix = sanitizeName(hit->name);
+            if (prefix.empty()) continue;
+            const int64_t bitBase = (delta - hit->fbreg) * 8;
+            for (auto& m : g.members) {
+                const std::string base = prefix + "_b" +
+                                         std::to_string(bitBase + m.lo) +
+                                         "_" + std::to_string(bitBase + m.hi);
+                std::string nm = base;
+                for (int n = 2; !used.insert(nm).second; ++n)
+                    nm = base + "_" + std::to_string(n);
+                m.name = std::move(nm);
+            }
         }
     }
 }
