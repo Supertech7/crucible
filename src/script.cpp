@@ -331,6 +331,16 @@ Result<ScriptContext> ScriptContext::fromImage(BinaryImage image,
     return Result<ScriptContext>::success(ScriptContext(std::move(impl)));
 }
 
+Result<ScriptContext> ScriptContext::fromImageAnyArch(
+        BinaryImage image, std::string label) {
+    // No arch gate: the Impl tolerates a missing ArchInfo (haveArch =
+    // false) so image/function queries, db mutations, and plugin host
+    // services still work for registry-resolved arches (plugin ids,
+    // SLEIGH). decompile() reports the missing descriptor cleanly.
+    auto impl = std::make_unique<Impl>(std::move(image), std::move(label));
+    return Result<ScriptContext>::success(ScriptContext(std::move(impl)));
+}
+
 Result<ScriptContext> ScriptContext::openReproj(const std::string& path) {
     std::error_code ec;
     if (!std::filesystem::exists(path, ec) || ec) {
@@ -363,7 +373,8 @@ const ReprojDb* ScriptContext::db() const {
     return impl_->db ? &*impl_->db : nullptr;
 }
 
-Result<void> ScriptContext::attachDb(const std::string& path) {
+Result<void> ScriptContext::attachDb(const std::string& path,
+                                     bool allowImport) {
     if (impl_->db) {
         return Result<void>::failure("a database is already attached");
     }
@@ -416,6 +427,17 @@ Result<void> ScriptContext::attachDb(const std::string& path) {
             impl_->dbPath = path;
             return Result<void>::success();
         }
+    }
+
+    if (!allowImport) {
+        // No-import attach (CLI plugin bridge next to --db-decompile):
+        // the fingerprint gate above already rejected mismatches, so
+        // whatever remains is safe to edit in place. Skipping
+        // importFromImage matters — it clears image-derived tables
+        // (symbols included) and would clobber analyst rows.
+        impl_->db.emplace(std::move(db));
+        impl_->dbPath = path;
+        return Result<void>::success();
     }
 
     if (auto imp = db.importFromImage(impl_->img); !imp) {
@@ -788,6 +810,20 @@ Result<bool> ScriptContext::redo() {
     auto r = impl_->db->redo();
     if (!r) return Result<bool>::failure(r.error);
     return Result<bool>::success(true);
+}
+
+const std::unordered_map<Addr, std::string>&
+ScriptContext::renameOverrides() const {
+    return impl_->renames;
+}
+
+const TypeOverrides& ScriptContext::typeOverrides() const {
+    return impl_->typeOverrides;
+}
+
+void ScriptContext::emitEvent(ScriptEvent event, Addr addr,
+                              const std::string& detail) {
+    fire(event, addr, detail);
 }
 
 // ---- hooks ---------------------------------------------------------------

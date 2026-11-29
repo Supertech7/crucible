@@ -8,22 +8,26 @@
 // both the dc:: namespace proper and the emit/passes detail namespaces,
 // so they cannot collide with symbols in other translation units.
 
+#include "dc/arch.hpp"
 #include "dc/cfg.hpp"
 #include "dc/dwarf.hpp"
 #include "dc/elf.hpp"
 #include "dc/emit.hpp"
 #include "dc/gopcln.hpp"
+#include "dc/image.hpp"  // BinaryImage (PluginBridge::init takes it by value)
 #include "dc/interp.hpp"
 #include "dc/ir.hpp"
 #include "dc/mcp.hpp"
 #include "dc/passes.hpp"
 #include "dc/pdb.hpp"
+#include "dc/plugin.hpp"
 #include "dc/project.hpp"
 #include "dc/retrace.hpp"
 #include "dc/resig.hpp"
 #include "dc/retypes.hpp"
 #include "dc/riscv.hpp"
 #include "dc/rust.hpp"
+#include "dc/script.hpp"
 #include "dc/sig.hpp"
 
 #include <algorithm>
@@ -483,14 +487,18 @@ struct CliOptions {
     // basename. Empty = auto-discover <stem>.cspec sibling.
     std::string sleighCspecPath;
     // --plugin FILE (repeatable): paths to versioned C-ABI plugin DLLs
-    // (dc/plugin.hpp). Requires --image: runImagePipeline loads each
-    // through an UNBOUND dc::PluginManager (no ScriptContext exists on
-    // the CLI path), so dc_plugin_init runs and arch-backend
-    // registration (API v3, arch_id 7..15 via
-    // register_arch_backend_v2) works, while host queries return
-    // DC_PLUGIN_ERR_BAD_ARGUMENT and pass/hook registrations never
-    // fire. Select a plugin arch with --arch-id N (recorded through
-    // archHint like --arch; honored by --raw flat images).
+    // (dc/plugin.hpp). Both decompile paths (runPipeline ELF32 and
+    // runImagePipeline --image) load each through a PluginBridge: a
+    // PluginManager bound to a ScriptContext that wraps a copy of the
+    // input image for plugin services only. dc_plugin_init runs with a
+    // full dc_host_api table, so host queries, hook subscriptions, and
+    // API-v3 arch-backend registration (arch_id 7..15 via
+    // register_arch_backend_v2, selectable on --image --raw with
+    // --arch-id N) all work; registered IR observer passes run per
+    // function just before program emission and the v2 mutation
+    // callbacks (add_comment/rename_function/set_type) fold back into
+    // the current run — persisted to the .reproj when --db-decompile
+    // attaches one, session-only otherwise.
     std::vector<std::string> pluginPaths;
     // --image: treat the positional input as a generic binary image
     // (ELF64/PE/Mach-O/IHex/SRec via BinaryImage) decompiled through
@@ -682,6 +690,56 @@ struct PipelineContext {
     bool retainBuiltCache = false;
     std::unordered_map<const dc::ElfSymbol*, BuiltFunction> builtCache;
     std::mutex builtCacheMu;
+};
+
+// ---- --plugin CLI bridge ---------------------------------------------------
+// Binds loaded C-ABI plugin DLLs to a ScriptContext so the decompile
+// pipelines can serve plugin host queries, v2 mutations, and hook
+// events, and can run registered IR observer passes per function.
+// The ScriptContext wraps a COPY of the input image purely for plugin
+// services — the pipeline's own ElfFile/ImageProgramView is untouched,
+// and mutations are folded back explicitly (flushMutations).
+//
+// Member order matters: `ctx` is declared before `mgr` so the
+// PluginManager destructor unloadAll()s plugins — detaching their
+// ScriptContext hook subscriptions — while the ScriptContext is still
+// alive. Defined/implemented in pipeline.cpp (both pipeline entries
+// share it).
+struct PluginBridge {
+    std::optional<dc::ScriptContext> ctx;
+    dc::PluginManager mgr;
+    bool active = false;
+
+    // Builds the ScriptContext over `img` (fromImageAnyArch — plugin/
+    // SLEIGH arches have no static ArchInfo but still serve queries),
+    // binds mgr BEFORE loading so dc_plugin_init sees a live host
+    // (queries + hook subscriptions work at init time), loads every DLL
+    // in pluginPaths with the same diagnostics the --image loader used,
+    // and attaches `dbPath` as the plugin mutation database when
+    // non-empty (a second WAL connection alongside --db-decompile's own
+    // ReprojDb; fingerprint-gated like attachDb). `img` is taken by
+    // value and moved into the context — callers pass a copy when they
+    // still need their own image. Returns a process exit code;
+    // `active` stays false on failure or an empty pluginPaths.
+    int init(BinaryImage img,
+             const std::vector<std::string>& pluginPaths,
+             const std::string& dbPath);
+
+    // Runs every registered plugin IR pass against one built function
+    // (dc_ir_view snapshot taken after the function's built-in pass
+    // chain — the ScriptContext::decompile() pass point) and then fires
+    // FunctionDecompiled to hook subscribers. Call serially, once per
+    // emitted function, before program emission.
+    void runFunction(const dc::Function& fn, const dc::ArchInfo& arch);
+
+    // Folds session-level plugin mutations back into the emission
+    // inputs after all passes ran: rename_function overrides rewrite
+    // fn.name, set_type overrides merge into typeOverrides (plugin
+    // values win outright — they are analyst edits, the same
+    // precedence class as --db-decompile merges). Call once, after the
+    // runFunction loop and before --save/emitProgram.
+    void flushMutations(std::vector<dc::Function>& built,
+                        dc::TypeOverrides& typeOverrides);
 };
 
 struct CliSessionCache {

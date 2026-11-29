@@ -597,8 +597,10 @@ public:
     bool stat(uint64_t pluginId, const char* name, uint64_t& value) const;
 
     // Runs every registered plugin pass against `view`. Called by
-    // ScriptContext::decompile() at the end of its pass chain; public so
-    // embedders/tests can drive passes directly. API-v2 passes may call
+    // ScriptContext::decompile() at the end of its pass chain and by
+    // the CLI decompile pipelines (PluginBridge in src/cli) at the
+    // equivalent pre-emission point; public so embedders/tests can
+    // drive passes directly. API-v2 passes may call
     // the host mutation callbacks (add_comment/rename_function/set_type)
     // reentrantly from inside this call. Exceptions thrown by a
     // misbehaving plugin are swallowed (same rule as ScriptContext hooks).

@@ -349,6 +349,103 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx) {
     return 0;
 }
 
+// ---- PluginBridge (dc/plugin.hpp CLI wiring) -------------------------------
+// See cli_internal.hpp for the design notes. The bridge's ScriptContext
+// is a service host only: it wraps a COPY of the input image so plugin
+// queries/mutations behave exactly like ScriptContext::open() while the
+// pipeline keeps its own ElfFile view. IR passes are driven explicitly
+// per built function (runFunction) and session mutations are folded
+// back once all passes ran (flushMutations) — the CLI never calls
+// ScriptContext::decompile(), so this is the honest equivalent of its
+// pass point (end of the built-in chain, before emission).
+
+int PluginBridge::init(BinaryImage img,
+                       const std::vector<std::string>& pluginPaths,
+                       const std::string& dbPath) {
+    if (pluginPaths.empty()) return 0;
+    auto c = ScriptContext::fromImageAnyArch(std::move(img),
+                                             "cli-plugin-host");
+    if (!c) {
+        std::cerr << "error: --plugin: " << c.error << "\n";
+        return 1;
+    }
+    ctx.emplace(std::move(*c));
+    // Bind BEFORE load: dc_plugin_init's host queries and hook
+    // subscriptions need a live ScriptContext (unbound plugins get
+    // DC_PLUGIN_ERR_BAD_ARGUMENT / subscribe_hook == 0).
+    mgr.bind(&*ctx);
+    for (const std::string& path : pluginPaths) {
+        auto loadRes = mgr.load(path);
+        if (!loadRes) {
+            std::cerr << "error: --plugin " << path << ": "
+                      << loadRes.error << "\n";
+            return 1;
+        }
+        std::cerr << "plugin: " << path << " loaded (id "
+                  << loadRes.value << ", " << mgr.size()
+                  << " plugin(s) total)\n";
+    }
+    if (!dbPath.empty()) {
+        // --db-decompile already fingerprint-checked this file; the
+        // plugin context opens a second WAL connection so v2 mutations
+        // (add_comment/rename_function/set_type) persist like analyst
+        // edits. allowImport=false: the db is already populated — a
+        // re-import would clear image-derived tables. A failure
+        // degrades to session-only mutations, not a failed decompile.
+        auto attached = ctx->attachDb(dbPath, false);
+        if (!attached) {
+            std::cerr << "warning: --plugin: cannot attach '" << dbPath
+                      << "' for mutation persistence (" << attached.error
+                      << "); v2 mutations stay session-only\n";
+        }
+    } else {
+        std::cerr << "note: --plugin v2 mutations are session-only "
+                     "(no .reproj attached; --db-decompile FILE persists "
+                     "them)\n";
+    }
+    active = true;
+    return 0;
+}
+
+void PluginBridge::runFunction(const Function& fn,
+                               const ArchInfo& arch) {
+    if (!active || !ctx) return;
+    dc_ir_view pv{};
+    pv.version = DC_IR_VIEW_VERSION;
+    pv.arch_id = static_cast<uint32_t>(arch.id);
+    pv.func_addr = fn.address;
+    pv.func_size = fn.size;
+    pv.func_name = fn.name.c_str();
+    pv.block_count = fn.blocks.size();
+    pv.term_count = fn.blocks.size();
+    for (const BasicBlock& b : fn.blocks) pv.stmt_count += b.stmts.size();
+    mgr.runPasses(pv);
+    // FunctionDecompiled: this function's IR pipeline is complete;
+    // program-level emission happens later for the whole batch (the
+    // same event ScriptContext::decompile() fires per function).
+    ctx->emitEvent(ScriptEvent::FunctionDecompiled, fn.address, fn.name);
+}
+
+void PluginBridge::flushMutations(std::vector<Function>& built,
+                                  TypeOverrides& typeOverrides) {
+    if (!active || !ctx) return;
+    const auto& renames = ctx->renameOverrides();
+    if (!renames.empty()) {
+        for (Function& fn : built) {
+            const auto it = renames.find(fn.address);
+            if (it != renames.end()) fn.name = it->second;
+        }
+    }
+    const auto& ovs = ctx->typeOverrides();
+    if (!ovs.empty()) {
+        // Plugin set_type values win outright: they are analyst edits,
+        // the same precedence class as the --db-decompile merge (which
+        // already ran — and, when a db is attached, recorded the same
+        // signature the plugin just persisted there).
+        for (const auto& [addr, ov] : ovs) typeOverrides[addr] = ov;
+    }
+}
+
 int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                        const std::chrono::steady_clock::time_point started) {
     // Cached context (built once per context key by buildContext).
@@ -866,6 +963,11 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     // Inventory/query flags above (--list/--json/--search/--emulate/
     // call-graph) still take precedence when combined.
     if (!opt.reprojPath.empty()) {
+        if (!opt.pluginPaths.empty()) {
+            std::cerr << "note: --plugin passes/hooks/mutations run during "
+                         "decompilation only; --reproj analyzes without "
+                         "decompiling, so plugin DLLs are not loaded\n";
+        }
         return runReprojBuild(opt, ctx);
     }
 
@@ -1604,6 +1706,38 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             goPclnLineInfo(*ctx.langInfo.go, fn, sourceLocs, lineMarks);
     }
 
+    // ---- --plugin FILE: C-ABI plugin DLLs (dc/plugin.hpp). The bridge
+    // wraps a copy of the image in a ScriptContext for plugin services
+    // (host queries at init, hook subscriptions, v2 mutations). With
+    // --db-decompile the plugin context attaches the same .reproj (a
+    // second WAL connection) so add_comment/rename_function/set_type
+    // persist like analyst edits; without it rename/set_type stay
+    // session-only (still folded into this run's output by
+    // flushMutations below) and add_comment honestly reports
+    // DC_PLUGIN_ERR_UNSUPPORTED to the plugin. Loaded HERE — after
+    // every inventory/query early-return above — so --list/--json/
+    // --search/--emulate/call-graph runs never touch plugin DLLs.
+    PluginBridge plugins;
+    if (!opt.pluginPaths.empty()) {
+        const int pluginRc = plugins.init(
+            BinaryImage::fromElf(*elf), opt.pluginPaths,
+            opt.dbDecompilePath);
+        if (pluginRc != 0) return pluginRc;
+    }
+
+    // ---- plugin IR observer passes (dc/plugin.hpp): run per function
+    // after every built-in transform — the same point
+    // ScriptContext::decompile() runs them (end of the pass chain,
+    // before emission). Serial by construction (this loop is
+    // single-threaded; PluginManager is not internally synchronized).
+    // flushMutations then folds session mutations (rename -> fn.name,
+    // set_type -> typeOverrides) back so they affect THIS run's
+    // emission; db-backed mutations already persisted during the pass.
+    if (plugins.active) {
+        for (const dc::Function& fn : built) plugins.runFunction(fn, viewArch);
+        plugins.flushMutations(built, typeOverrides);
+    }
+
     // --save FILE: serialize the final recovered metadata — post-merge
     // signature/struct/reg-name/frame-slot/source/line maps plus every
     // function and object symbol's current name (which captures --rename
@@ -1843,6 +1977,24 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
         }
     }
 
+    // --plugin only has an effect on the decompile paths (ELF32 and
+    // --image, where PluginBridge loads the DLLs and runs passes/hooks).
+    // The standalone modes dispatched below never decompile, so reject
+    // the combination instead of silently ignoring the flag. (--reproj
+    // is NOT in this list: it returns inside runPipeline/runImagePipeline
+    // where an honest "plugins not loaded" note is printed.)
+    if (!opt.pluginPaths.empty() &&
+        (!opt.sarifInOps.empty() || !opt.reprojInfoPath.empty() ||
+         !opt.reprojExportDb.empty() || !opt.reprojSearchPath.empty() ||
+         !opt.dbOps.empty() || !opt.diffPathA.empty() ||
+         !opt.diffPathB.empty())) {
+        std::cerr << "error: --plugin requires a decompile run (ELF input "
+                     "or --image); it has no effect with --sarif-in/"
+                     "--reproj-info/--reproj-export/--reproj-search/"
+                     "--db-*/--diff standalone modes\n";
+        return 2;
+    }
+
     // --sarif-in SARIF DB [--sarif-in ...] is likewise standalone: it
     // ingests a SARIF 2.1.0 report into the named .reproj database's
     // comments — no ELF input and no disassembly context needed. Placed
@@ -2045,18 +2197,12 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
         return 2;
     }
 
-    // --plugin likewise only has a consumer on the --image path:
-    // runImagePipeline owns the PluginManager that loads the DLLs and
-    // lets their API-v3 arch backends into the backendFor() registry.
-    // The ELF32 path (PipelineContext/runPipeline) never creates a
-    // ScriptContext, so a plugin loaded there could register a backend
-    // but nothing could select it (ELF32 hardcodes RV32) — reject the
-    // combination up front instead of silently ignoring the DLLs.
-    if (!opt.pluginPaths.empty() && !opt.imageMode) {
-        std::cerr << "error: --plugin requires --image (e.g. --image --raw "
-                     "0xADDR --plugin isa.dll --arch-id 7 binary)\n";
-        return 2;
-    }
+    // --plugin is NOT restricted to --image: both decompile paths bind
+    // the DLLs through PluginBridge (passes/hooks/v2 mutations; see
+    // runPipeline/runImagePipeline). Plugin arch backends only matter
+    // on --image, where --arch-id can select them; on the ELF32 path
+    // they register harmlessly (RV32 is hardwired, backendFor is never
+    // consulted for it).
 
     // --image: generic BinaryImage input (ELF64/PE/Mach-O/firmware/raw)
     // through ImageProgramView — bypasses the ElfFile-bound

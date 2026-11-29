@@ -743,7 +743,16 @@ struct PluginManager::Impl {
 PluginManager::PluginManager() : impl_(std::make_unique<Impl>()) {}
 PluginManager::~PluginManager() { (void)unloadAll(); }
 
-void PluginManager::bind(ScriptContext* ctx) { impl_->ctx = ctx; }
+void PluginManager::bind(ScriptContext* ctx) {
+    impl_->ctx = ctx;
+    // Propagate to already-loaded plugins: PluginHost::ctx is captured
+    // at load() time, so a manager bound (or re-bound) after load would
+    // otherwise leave every host service dead for those plugins. Note
+    // hook subscriptions attempted while unbound were already rejected
+    // inside dc_plugin_init (subscribe_hook returned 0) and are NOT
+    // retried — late binding revives queries/mutations/passes only.
+    for (auto& up : impl_->plugins) up->host.ctx = ctx;
+}
 ScriptContext* PluginManager::context() const { return impl_->ctx; }
 
 size_t PluginManager::size() const { return impl_->plugins.size(); }

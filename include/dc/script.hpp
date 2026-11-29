@@ -28,6 +28,7 @@
 // but the Impl is never relocated while views exist.
 
 #include "dc/db.hpp"
+#include "dc/emit.hpp"  // TypeOverrides (typeOverrides() accessor)
 #include "dc/image.hpp"
 #include "dc/result.hpp"
 
@@ -37,6 +38,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace dc {
@@ -111,6 +113,14 @@ public:
     // ReprojDb::toImage()). `label` is informational (diagnostics only).
     static Result<ScriptContext> fromImage(BinaryImage img,
                                            std::string label = {});
+    // Same as fromImage() but skips the eager ArchInfo gate — for images
+    // whose architecture resolves through the IArchBackend registry
+    // rather than archById() (plugin arch ids 7..15, SLEIGH). The CLI
+    // plugin bridge uses this so plugin services (queries, mutations,
+    // hooks) work on every --image input; decompile() still fails
+    // cleanly when the arch has no ArchInfo descriptor.
+    static Result<ScriptContext> fromImageAnyArch(BinaryImage img,
+                                                  std::string label = {});
     // Opens an existing .reproj database WITHOUT an image. Only db-backed
     // operations work (functions/xrefs/comments come from the database;
     // decompile/search need image bytes and fail cleanly). This is the
@@ -133,7 +143,13 @@ public:
     // on first use. Re-attaching to a database whose stored image
     // fingerprint matches is a no-op import (analyst edits preserved);
     // a fingerprint mismatch is an error — same rule as --reproj.
-    Result<void> attachDb(const std::string& path);
+    // `allowImport == false` attaches an EXISTING populated database
+    // without ever importing (used by the CLI plugin bridge alongside
+    // --db-decompile, whose own open already fingerprint-checked the
+    // file): a stored fingerprint that mismatches is still an error,
+    // but an absent fingerprint attaches as-is instead of triggering a
+    // re-import that would clear image-derived tables.
+    Result<void> attachDb(const std::string& path, bool allowImport = true);
     // Runs Analyzer::analyze() over the whole image into the database
     // (requires hasDb()). `jobs` > 1 enables the analyzer's worker pool;
     // output is identical either way. Fires AnalysisFinished on success.
@@ -201,6 +217,16 @@ public:
     Result<bool> undo();
     Result<bool> redo();
 
+    // ---- session override read-back (CLI plugin bridge) ---------------
+    // Read-only views of the session-level overrides accumulated by
+    // rename()/setType() — including writes made through the plugin v2
+    // mutation callbacks, which call the same methods. CLI hosts that
+    // run their own emission pipeline (src/cli) fold these back into
+    // their own override maps so plugin mutations affect the current
+    // run, not just later ScriptContext::decompile() calls.
+    const std::unordered_map<Addr, std::string>& renameOverrides() const;
+    const TypeOverrides& typeOverrides() const;
+
     // ---- plugin hooks -------------------------------------------------
     // Registers a callback fired (synchronously, on the calling thread)
     // after the named engine event. Returns a hook id for unregisterHook.
@@ -209,6 +235,14 @@ public:
     // would marshal these across the binding boundary instead.
     uint64_t registerHook(ScriptEvent event, ScriptHook callback);
     bool unregisterHook(uint64_t id);
+
+    // Fires `event` to registerHook() subscribers (and plugin hook
+    // callbacks) WITHOUT performing the associated engine operation —
+    // for CLI hosts that drive the decompile pipeline themselves and
+    // report per-function completion through the same channel
+    // ScriptContext::decompile() uses. `detail` follows the same
+    // payload conventions (function name for FunctionDecompiled).
+    void emitEvent(ScriptEvent event, Addr addr, const std::string& detail);
 
     // ---- plugins (dc/plugin.hpp — C-ABI PluginManager) -----------------
     // Loads a versioned C-ABI plugin DLL. The plugin receives host

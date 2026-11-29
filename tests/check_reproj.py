@@ -282,7 +282,128 @@ def main() -> int:
         check(bad5.returncode != 0 and b"different image" in bad5.stderr,
               "--db-decompile accepted a fingerprint-mismatched db")
 
-        # 8. --db-asm / --db-patch-hex: in-place byte edits. Assembled or
+        # 8. --plugin FILE on the decompile path: PluginBridge binds the
+        #    DLL to a ScriptContext so IR observer passes, hook
+        #    subscriptions, and v2 mutations run like ScriptContext::
+        #    decompile(). dc_test_plugin.dll is built into the same
+        #    output dir as the binary; skip when absent.
+        plug = None
+        for cand in ("dc_test_plugin.dll", "dc_test_plugin.so",
+                     "libdc_test_plugin.so"):
+            p = os.path.join(os.path.dirname(os.path.abspath(args.decomp)),
+                             cand)
+            if os.path.exists(p):
+                plug = p
+                break
+        if plug:
+            saved_api = os.environ.pop("DC_TEST_PLUGIN_API_VERSION", None)
+            try:
+                # a) Plain ELF decompile: the v2 mutation pass renames
+                #    complex functions (>= 3 blocks -> "_cx"); sum_to
+                #    qualifies, add does not. Session-only: stderr notes
+                #    no .reproj is attached.
+                pj = run(args.decomp, "--json", args.elf)
+                check(pj.returncode == 0,
+                      f"--json for plugin checks failed: "
+                      f"{pj.stderr.decode()}")
+                pfuncs = json.loads(pj.stdout.decode())["functions"]
+                sum_addr = next((f["addr"] for f in pfuncs
+                                 if f["name"] == "sum_to"), None)
+                check(sum_addr is not None, "sum_to not in --json output")
+
+                pa = run(args.decomp, args.elf, "--plugin", plug,
+                         "--func", "sum_to")
+                check(pa.returncode == 0,
+                      f"--plugin decompile failed: {pa.stderr.decode()}")
+                check(b"plugin:" in pa.stderr and b"loaded" in pa.stderr,
+                      "--plugin DLL was not reported as loaded")
+                check(b"session-only" in pa.stderr,
+                      "missing session-only mutation note on stderr")
+                check(b"sum_to_cx" in pa.stdout,
+                      "plugin rename_function was not folded into output")
+
+                pb = run(args.decomp, args.elf, "--plugin", plug,
+                         "--func", "add")
+                check(pb.returncode == 0,
+                      f"--plugin --func add failed: {pb.stderr.decode()}")
+                check(b"add_cx" not in pb.stdout,
+                      "plugin renamed a below-threshold function")
+
+                # b) Inventory runs must not load plugin DLLs at all.
+                pc = run(args.decomp, args.elf, "--list", "--plugin", plug)
+                check(pc.returncode == 0,
+                      f"--list --plugin failed: {pc.stderr.decode()}")
+                check(b"plugin:" not in pc.stderr,
+                      "--list unexpectedly loaded the plugin DLL")
+
+                # c) --reproj analyzes without decompiling: plugins are
+                #    skipped with an honest note, not an error.
+                pd = run(args.decomp, args.elf, "--reproj",
+                         os.path.join(td, "plug.reproj"),
+                         "--plugin", plug)
+                check(pd.returncode == 0,
+                      f"--reproj --plugin failed: {pd.stderr.decode()}")
+                check(b"not loaded" in pd.stderr,
+                      "--reproj --plugin missing the not-loaded note")
+
+                # d) Standalone modes reject --plugin instead of
+                #    silently ignoring it.
+                pe = run(args.decomp, "--reproj-info", reproj,
+                         "--plugin", plug)
+                check(pe.returncode == 2,
+                      "--reproj-info accepted --plugin silently")
+
+                # e) --db-decompile: the plugin context attaches the
+                #    same .reproj (second WAL connection), so v2
+                #    add_comment/rename_function persist like analyst
+                #    edits. The comment is NOT in this run's output
+                #    (the db merge ran before the pass) but IS in the
+                #    db afterwards — verify via --reproj-info and a
+                #    follow-up --db-decompile.
+                # Fresh baseline: sections 6-7 already mutated the db.
+                pinfo0 = run(args.decomp, "--reproj-info", reproj)
+                check(pinfo0.returncode == 0,
+                      "--reproj-info pre-plugin failed")
+                comments_before = table_rows(pinfo0.stdout.decode(),
+                                             "comments")
+                check(comments_before >= 0,
+                      "could not parse pre-plugin comment count")
+
+                pf = run(args.decomp, args.elf, "--db-decompile", reproj,
+                         "--plugin", plug, "--func", sum_addr)
+                check(pf.returncode == 0,
+                      f"--db-decompile --plugin failed: "
+                      f"{pf.stderr.decode()}")
+                check(b"cannot attach" not in pf.stderr,
+                      "plugin context failed to attach the .reproj")
+                # The db may already carry an analyst rename for this
+                # function (earlier sections), so the plugin's "_cx"
+                # suffix lands on whatever name is current.
+                check(b"_cx" in pf.stdout,
+                      "plugin rename missing under --db-decompile")
+
+                pi = run(args.decomp, "--reproj-info", reproj)
+                check(pi.returncode == 0, "--reproj-info post-plugin failed")
+                check(table_rows(pi.stdout.decode(), "comments") >
+                      comments_before,
+                      "plugin add_comment did not persist to the .reproj")
+
+                # Follow-up decompile (no plugin): the persisted comment
+                # and rename must surface through the normal db merge.
+                pg = run(args.decomp, args.elf, "--db-decompile", reproj,
+                         "--func", sum_addr)
+                check(pg.returncode == 0,
+                      f"follow-up --db-decompile failed: "
+                      f"{pg.stderr.decode()}")
+                check(b"suspicious" in pg.stdout,
+                      "persisted plugin comment missing from decompile")
+                check(b"_cx" in pg.stdout,
+                      "persisted plugin rename missing from decompile")
+            finally:
+                if saved_api is not None:
+                    os.environ["DC_TEST_PLUGIN_API_VERSION"] = saved_api
+
+        # 9. --db-asm / --db-patch-hex: in-place byte edits. Assembled or
         #    raw-hex bytes are patched into the stored image and the
         #    covering functions are dirty-marked for the next
         #    analyze(). Done last: the patch intentionally corrupts the
@@ -310,8 +431,8 @@ def main() -> int:
         check(bad8.returncode != 0,
               "--db-patch-hex accepted an odd-length hex string")
 
-    print("reproj: build/info/idempotent/mismatch/edit/decompile/asm "
-          "checks OK")
+    print("reproj: build/info/idempotent/mismatch/edit/decompile/plugin/"
+          "asm checks OK")
     return 0
 
 

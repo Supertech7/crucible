@@ -868,39 +868,6 @@ int runImagePipeline(const CliOptions& opt,
                   << "-endian " << sleighSpec->addrBits << "-bit\n";
     }
 
-    // ---- --plugin FILE (repeatable): load each C-ABI plugin DLL through
-    // an UNBOUND dc::PluginManager. The CLI never creates a
-    // ScriptContext (the ELF32 pipeline is PipelineContext-based and
-    // --image bypasses it entirely), so there is nothing to bind() —
-    // and PluginManager::load() supports that: dc_plugin_init still
-    // runs with a full dc_host_api table, so API-v3 plugins can call
-    // register_arch_backend_v2 and land an IArchBackend in the
-    // backendFor() registry (arch ids 7..15). What does NOT work
-    // unbound, by design: host queries (get_image_info/
-    // get_function*) return DC_PLUGIN_ERR_BAD_ARGUMENT, and
-    // subscribe_hook returns 0 so event hooks never fire; registered
-    // passes are recorded but nothing on this path calls runPasses().
-    // That is the honest v1 scope: --plugin exists to reach plugin
-    // arch backends (the documented gap), not to host script plugins.
-    //
-    // LIFETIME: pluginMgr MUST outlive every backendFor() call below —
-    // its destructor unloadAll()s the DLLs and tombstones the leaked
-    // PluginArchBackend adapters, so declare it in function scope like
-    // sleighSpec/sleighBackend (all worker-thread builds join inside
-    // this function).
-    dc::PluginManager pluginMgr;
-    for (const std::string& pluginPath : opt.pluginPaths) {
-        auto loadRes = pluginMgr.load(pluginPath);
-        if (!loadRes) {
-            std::cerr << "error: --plugin " << pluginPath << ": "
-                      << loadRes.error << "\n";
-            return 1;
-        }
-        std::cerr << "plugin: " << pluginPath << " loaded (id "
-                  << loadRes.value << ", " << pluginMgr.size()
-                  << " plugin(s) total)\n";
-    }
-
     // ---- load: generic image dispatcher (ELF32 included — --image on an
     // ELF32 file goes through fromElf + ImageProgramView, which is a
     // supported reduced-feature path) ----
@@ -924,6 +891,54 @@ int runImagePipeline(const CliOptions& opt,
     // ImageProgramView::arch() (and every backendFor() keyed on it)
     // resolves to the registered SleighBackend.
     if (sleighBackend) img.setArch(ArchId::SLEIGH);
+
+    // ---- --rename phase A: image symbol/import tables (pre-view, so the
+    // names flow into ImageProgramView's converted records). Runs before
+    // plugin loading so the bridge's ScriptContext copy sees the renamed
+    // names in its function queries. Stripped images have no image
+    // symbols: renames that match nothing there are deferred and applied
+    // to the discoverFunctions() result afterwards (same precedence as
+    // the ELF path — symbol tables first, discovered copies second).
+    std::vector<std::pair<std::string, std::string>> deferredRenames;
+    for (const auto& [oldName, newName] : opt.renames) {
+        Addr renameAddr = 0;
+        const bool oldIsAddr = parseAddress(oldName, renameAddr);
+        auto hits = collectImageRenameHits(img, oldName, false, 0);
+        const bool byAddr = hits.empty() && oldIsAddr;
+        if (byAddr) hits = collectImageRenameHits(img, oldName, true, renameAddr);
+        if (hits.empty()) {
+            deferredRenames.emplace_back(oldName, newName);
+            continue;
+        }
+        if (const int rc =
+                applyImageRename(img, oldName, newName, hits, byAddr,
+                                 renameAddr);
+            rc != 0)
+            return rc;
+    }
+
+    // ---- --plugin FILE (repeatable): PluginBridge wraps a COPY of img
+    // in a ScriptContext and binds the PluginManager to it BEFORE
+    // loading, so dc_plugin_init sees a live host — image/function
+    // queries, hook subscriptions, and the v2 mutation callbacks all
+    // work, and API-v3 plugins can still call
+    // register_arch_backend_v2 to land an IArchBackend in the
+    // backendFor() registry (arch ids 7..15) ahead of the arch gate
+    // below. Registered IR observer passes run per function just
+    // before emitProgram (see the plugins.runFunction loop there);
+    // mutations stay session-only on this path (--db-decompile is
+    // ELF-only), so add_comment reports DC_PLUGIN_ERR_UNSUPPORTED.
+    //
+    // LIFETIME: `plugins` is function-local like sleighSpec/
+    // sleighBackend — its destructor unloadAll()s the DLLs and
+    // tombstones the leaked PluginArchBackend adapters, so it MUST
+    // outlive every backendFor() call below (all worker-thread builds
+    // join inside this function).
+    PluginBridge plugins;
+    if (!opt.pluginPaths.empty()) {
+        const int pluginRc = plugins.init(img, opt.pluginPaths, "");
+        if (pluginRc != 0) return pluginRc;
+    }
 
     // ---- arch gate: ArchInfo descriptor (RV32/RV64/X64/AARCH64 have
     // static ones via archById). A missing descriptor means no STATIC
@@ -962,25 +977,9 @@ int runImagePipeline(const CliOptions& opt,
     if (img.arch() == ArchId::X64) (void)dc::x64Backend();
     if (img.arch() == ArchId::AARCH64) (void)dc::arm64Backend();
 
-    // ---- --rename phase A: image symbol/import tables (pre-view, so the
-    // names flow into ImageProgramView's converted records). ----
-    std::vector<std::pair<std::string, std::string>> deferredRenames;
-    for (const auto& [oldName, newName] : opt.renames) {
-        Addr renameAddr = 0;
-        const bool oldIsAddr = parseAddress(oldName, renameAddr);
-        auto hits = collectImageRenameHits(img, oldName, false, 0);
-        const bool byAddr = hits.empty() && oldIsAddr;
-        if (byAddr) hits = collectImageRenameHits(img, oldName, true, renameAddr);
-        if (hits.empty()) {
-            deferredRenames.emplace_back(oldName, newName);
-            continue;
-        }
-        if (const int rc =
-                applyImageRename(img, oldName, newName, hits, byAddr,
-                                 renameAddr);
-            rc != 0)
-            return rc;
-    }
+    // ---- --rename phase A already ran above (before plugin loading so
+    // the bridge's ScriptContext copy sees the renamed names); phase B
+    // for discovered-only renames runs after function discovery below.
 
     ImageProgramView view(img);
 
@@ -1207,6 +1206,11 @@ int runImagePipeline(const CliOptions& opt,
     // ---- --reproj FILE: Analyzer consumes ProgramView directly; the
     // already-loaded BinaryImage supplies import + fingerprinting. ----
     if (!opt.reprojPath.empty()) {
+        if (!opt.pluginPaths.empty()) {
+            std::cerr << "note: --plugin passes/hooks/mutations run during "
+                         "decompilation only; --reproj analyzes without "
+                         "decompiling, so plugin passes do not run\n";
+        }
         return runReprojBuildImage(
             opt, img, view, discovered.empty() ? nullptr : &discovered);
     }
@@ -1827,6 +1831,18 @@ int runImagePipeline(const CliOptions& opt,
     if (pdb.pdbFile) {
         for (const dc::Function& fn : built)
             pdbLineInfo(*pdb.pdbFile, img, fn, sourceLocs, lineMarks);
+    }
+
+    // ---- plugin IR observer passes (dc/plugin.hpp): run per function
+    // after every built-in transform — the ScriptContext::decompile()
+    // pass point. Serial (single-threaded loop; PluginManager is not
+    // internally synchronized). flushMutations folds session mutations
+    // (rename -> fn.name, set_type -> typeOverrides) back so they
+    // affect THIS run's emission; there is no db on this path, so
+    // add_comment mutations were refused UNSUPPORTED during the pass.
+    if (plugins.active) {
+        for (const dc::Function& fn : built) plugins.runFunction(fn, arch);
+        plugins.flushMutations(built, typeOverrides);
     }
 
     const dc::EmitDocument outputDoc = dc::emitProgram(
