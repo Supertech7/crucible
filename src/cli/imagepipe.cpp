@@ -708,12 +708,57 @@ DwarfInfo parseImageDwarf(const BinaryImage& img) {
         if (const auto s = imageDwarfSection(img, name)) return *s;
         return {};
     };
+    const auto infoSec = pick(".debug_info");
+    const auto abbrevSec = pick(".debug_abbrev");
+    const auto strSec = pick(".debug_str");
+    const auto lineStrSec = pick(".debug_line_str");
+    const auto lineSec = pick(".debug_line");
+    const auto loclistsSec = pick(".debug_loclists");
+    const auto addrSec = pick(".debug_addr");
+    const auto locSec = pick(".debug_loc");
+    const auto strOffsetsSec = pick(".debug_str_offsets");
+    const auto rnglistsSec = pick(".debug_rnglists");
+    const auto namesSec = pick(".debug_names");
+    const auto arangesSec = pick(".debug_aranges");
+    // .dwp package index sections are never ".dwo"-suffixed; parse them
+    // whenever present so DwarfInfo::cuIndex/tuIndex expose the tables
+    // even when no .dwo DIE sections accompany them — mirrors
+    // parseDwarf(ElfFile).
+    std::span<const uint8_t> cuIndexSec;
+    std::span<const uint8_t> tuIndexSec;
+    if (const auto s = img.sectionBytes(".debug_cu_index"))
+        cuIndexSec = *s;
+    if (const auto s = img.sectionBytes(".debug_tu_index")) tuIndexSec = *s;
+    // Split-DWARF second stream: only when a plain skeleton .debug_info
+    // coexists with .debug_info.dwo in the same image. When the image IS
+    // a .dwp (or a lone .dwo), pick() already routed the .dwo sections
+    // into the primary spans — parsing them again as `dwo` would
+    // double-harvest every unit.
+    DwarfDwoSections dwo;
+    if (img.sectionBytes(".debug_info") &&
+        img.sectionBytes(".debug_info.dwo")) {
+        const auto dpick = [&](const char* name) -> std::span<const uint8_t> {
+            const auto s =
+                img.sectionBytes(std::string(name) + ".dwo");
+            return s ? *s : std::span<const uint8_t>{};
+        };
+        dwo.info = dpick(".debug_info");
+        dwo.abbrev = dpick(".debug_abbrev");
+        dwo.str = dpick(".debug_str");
+        dwo.lineStr = dpick(".debug_line_str");
+        dwo.line = dpick(".debug_line");
+        dwo.loclists = dpick(".debug_loclists");
+        dwo.addr = dpick(".debug_addr");
+        dwo.loc = dpick(".debug_loc");
+        dwo.strOffsets = dpick(".debug_str_offsets");
+        dwo.rnglists = dpick(".debug_rnglists");
+        dwo.names = dpick(".debug_names");
+        dwo.aranges = dpick(".debug_aranges");
+    }
     return parseDwarfSections(
-        pick(".debug_info"), pick(".debug_abbrev"), pick(".debug_str"),
-        pick(".debug_line_str"), pick(".debug_line"),
-        pick(".debug_loclists"), pick(".debug_addr"), pick(".debug_loc"),
-        pick(".debug_str_offsets"), pick(".debug_rnglists"),
-        pick(".debug_names"), pick(".debug_aranges"));
+        infoSec, abbrevSec, strSec, lineStrSec, lineSec, loclistsSec,
+        addrSec, locSec, strOffsetsSec, rnglistsSec, namesSec, arangesSec,
+        cuIndexSec, tuIndexSec, dwo);
 }
 
 // DWARF register number -> dc IR register id for `arch`. Returns -1 for
