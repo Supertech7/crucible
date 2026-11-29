@@ -2024,6 +2024,137 @@ swdupm_words = [
 text += b"".join(word.to_bytes(4, "little") for word in swdupm_words)
 assert len(text) == SWDUPM_ADDR - TEXT_ADDR + 0x5C
 
+# int swcone(int a) { int r = a; switch (a) { case 0: r += 2; break;
+#   case 1: r += 1; if (*(int *)sp >= 0) r += 10; else r -= 1; break;
+#   case 2: r += 4; break; default: r = -1; if (*(int *)sp >= 0) r += 10;
+#   else r -= 1; } r += 100; switch (r) { case 0: r += 1; case 1: r += 2;
+#   default: r += 3; } return r; }
+# Branching exit cone: SHARED is a conditional diamond reached both from
+# case 1's body and from default, so it has an outside predecessor and
+# stays OUTSIDE each body's private region — it is an exit block, not
+# region code. Every path through the diamond reaches the join J, so the
+# bounded cone proof inlines it inside the arm (default reaches the same
+# diamond through a `goto` onto the label retrofitted inside case 1).
+# The diamond condition reads *sp: a loaded value the simplify pass's
+# exit-facts cannot fold (a register condition on a0 was being folded to
+# a constant here). J's continuation holds a SECOND jump-table switch:
+# that IndirectJump vetoes the shallower "join = SHARED" candidate,
+# forcing the deep join.
+SWCONE_ADDR = 0x1D10
+SWCONE_CASE0 = SWCONE_ADDR + 0x20    # 0x1d30
+SWCONE_CASE1 = SWCONE_ADDR + 0x28    # 0x1d38
+SWCONE_CASE2 = SWCONE_ADDR + 0x30    # 0x1d40
+SWCONE_SHARED = SWCONE_ADDR + 0x38   # 0x1d48  diamond header (lw)
+SWCONE_DE = SWCONE_ADDR + 0x40       # 0x1d50
+SWCONE_DT = SWCONE_ADDR + 0x48       # 0x1d58
+SWCONE_DEFAULT = SWCONE_ADDR + 0x50  # 0x1d60
+SWCONE_JOIN = SWCONE_ADDR + 0x58     # 0x1d68
+SWCONE_S2C0 = SWCONE_ADDR + 0x7C     # 0x1d8c
+SWCONE_S2C1 = SWCONE_ADDR + 0x84     # 0x1d94
+SWCONE_S2DEF = SWCONE_ADDR + 0x8C    # 0x1d9c
+SWCONE_TABLE = 0x2180
+SWCONE2_TABLE = 0x2190
+swcone_words = [
+    sltiu(T0, A0, 3),                                       # 0x1d10
+    beq(T0, ZERO, SWCONE_DEFAULT - (SWCONE_ADDR + 4)),     # 0x1d14 -> default
+    slli(T1, A0, 2),                                        # 0x1d18
+    lui(T2, SWCONE_TABLE >> 12),                            # 0x1d1c  0x2000
+    addi(T2, T2, SWCONE_TABLE & 0xFFF),                     # 0x1d20  0x2180
+    add(T2, T2, T1),                                        # 0x1d24
+    lw(T3, 0, T2),                                          # 0x1d28
+    jalr(ZERO, T3, 0),                                      # 0x1d2c
+    addi(A0, A0, 2),                                        # 0x1d30  case 0
+    jal(ZERO, SWCONE_JOIN - (SWCONE_ADDR + 0x24)),          # 0x1d34 -> join
+    addi(A0, A0, 1),                                        # 0x1d38  case 1
+    jal(ZERO, SWCONE_SHARED - (SWCONE_ADDR + 0x2C)),        # 0x1d3c -> shared
+    addi(A0, A0, 4),                                        # 0x1d40  case 2
+    jal(ZERO, SWCONE_JOIN - (SWCONE_ADDR + 0x34)),          # 0x1d44 -> join
+    lw(T0, 0, SP),                                          # 0x1d48  shared: t0 = *sp
+    bge(T0, ZERO, SWCONE_DT - (SWCONE_ADDR + 0x3C)),        # 0x1d4c  t0 >= 0 -> DT
+    addi(A0, A0, -1),                                       # 0x1d50  DE: r -= 1
+    jal(ZERO, SWCONE_JOIN - (SWCONE_ADDR + 0x44)),          # 0x1d54 -> join
+    addi(A0, A0, 10),                                       # 0x1d58  DT: r += 10
+    jal(ZERO, SWCONE_JOIN - (SWCONE_ADDR + 0x4C)),          # 0x1d5c -> join
+    addi(A0, ZERO, -1),                                     # 0x1d60  default
+    jal(ZERO, SWCONE_SHARED - (SWCONE_ADDR + 0x54)),        # 0x1d64 -> shared
+    addi(A0, A0, 100),                                      # 0x1d68  join: r += 100
+    sltiu(T0, A0, 2),                                       # 0x1d6c  second switch
+    beq(T0, ZERO, SWCONE_S2DEF - (SWCONE_ADDR + 0x60)),     # 0x1d70
+    slli(T1, A0, 2),                                        # 0x1d74
+    lui(T2, SWCONE2_TABLE >> 12),                           # 0x1d78  0x2000
+    addi(T2, T2, SWCONE2_TABLE & 0xFFF),                    # 0x1d7c  0x2190
+    add(T2, T2, T1),                                        # 0x1d80
+    lw(T3, 0, T2),                                          # 0x1d84
+    jalr(ZERO, T3, 0),                                      # 0x1d88
+    addi(A0, A0, 1),                                        # 0x1d8c  s2 case 0
+    ret(),                                                  # 0x1d90
+    addi(A0, A0, 2),                                        # 0x1d94  s2 case 1
+    ret(),                                                  # 0x1d98
+    addi(A0, A0, 3),                                        # 0x1d9c  s2 default
+    ret(),                                                  # 0x1da0
+]
+text += b"".join(word.to_bytes(4, "little") for word in swcone_words)
+assert len(text) == SWCONE_ADDR - TEXT_ADDR + 0x94
+
+# int swconem(int a) { same shape as swcone, but the diamond's else arm
+# escapes into case 2's body instead of reaching the join — one path
+# never reaches J, so every occurrence must stay a `goto` arm.
+SWCONEM_ADDR = 0x1DA4
+SWCONEM_CASE0 = SWCONEM_ADDR + 0x20   # 0x1dc4
+SWCONEM_CASE1 = SWCONEM_ADDR + 0x28   # 0x1dcc
+SWCONEM_CASE2 = SWCONEM_ADDR + 0x30   # 0x1dd4
+SWCONEM_SHARED = SWCONEM_ADDR + 0x38  # 0x1ddc
+SWCONEM_DE = SWCONEM_ADDR + 0x40      # 0x1de4
+SWCONEM_DT = SWCONEM_ADDR + 0x48      # 0x1dec
+SWCONEM_DEFAULT = SWCONEM_ADDR + 0x50 # 0x1df4
+SWCONEM_JOIN = SWCONEM_ADDR + 0x58    # 0x1dfc
+SWCONEM_S2C0 = SWCONEM_ADDR + 0x7C    # 0x1e20
+SWCONEM_S2C1 = SWCONEM_ADDR + 0x84    # 0x1e28
+SWCONEM_S2DEF = SWCONEM_ADDR + 0x8C   # 0x1e30
+SWCONEM_TABLE = 0x21A0
+SWCONEM2_TABLE = 0x21B0
+swconem_words = [
+    sltiu(T0, A0, 3),                                       # 0x1da4
+    beq(T0, ZERO, SWCONEM_DEFAULT - (SWCONEM_ADDR + 4)),   # 0x1da8 -> default
+    slli(T1, A0, 2),                                        # 0x1dac
+    lui(T2, SWCONEM_TABLE >> 12),                           # 0x1db0  0x2000
+    addi(T2, T2, SWCONEM_TABLE & 0xFFF),                    # 0x1db4  0x21a0
+    add(T2, T2, T1),                                        # 0x1db8
+    lw(T3, 0, T2),                                          # 0x1dbc
+    jalr(ZERO, T3, 0),                                      # 0x1dc0
+    addi(A0, A0, 2),                                        # 0x1dc4  case 0
+    jal(ZERO, SWCONEM_JOIN - (SWCONEM_ADDR + 0x24)),        # 0x1dc8 -> join
+    addi(A0, A0, 1),                                        # 0x1dcc  case 1
+    jal(ZERO, SWCONEM_SHARED - (SWCONEM_ADDR + 0x2C)),      # 0x1dd0 -> shared
+    addi(A0, A0, 4),                                        # 0x1dd4  case 2
+    jal(ZERO, SWCONEM_JOIN - (SWCONEM_ADDR + 0x34)),        # 0x1dd8 -> join
+    lw(T0, 0, SP),                                          # 0x1ddc  shared: t0 = *sp
+    bge(T0, ZERO, SWCONEM_DT - (SWCONEM_ADDR + 0x3C)),      # 0x1de0  t0 >= 0 -> DT
+    addi(A0, A0, -1),                                       # 0x1de4  DE: r -= 1
+    jal(ZERO, SWCONEM_DEFAULT - (SWCONEM_ADDR + 0x44)),     # 0x1de8 -> default (escape)
+    addi(A0, A0, 10),                                       # 0x1dec  DT: r += 10
+    jal(ZERO, SWCONEM_JOIN - (SWCONEM_ADDR + 0x4C)),        # 0x1df0 -> join
+    addi(A0, ZERO, -1),                                     # 0x1df4  default
+    jal(ZERO, SWCONEM_SHARED - (SWCONEM_ADDR + 0x54)),      # 0x1df8 -> shared
+    addi(A0, A0, 100),                                      # 0x1dfc  join: r += 100
+    sltiu(T0, A0, 2),                                       # 0x1e00  second switch
+    beq(T0, ZERO, SWCONEM_S2DEF - (SWCONEM_ADDR + 0x60)),   # 0x1e04
+    slli(T1, A0, 2),                                        # 0x1e08
+    lui(T2, SWCONEM2_TABLE >> 12),                          # 0x1e0c  0x2000
+    addi(T2, T2, SWCONEM2_TABLE & 0xFFF),                   # 0x1e10  0x21b0
+    add(T2, T2, T1),                                        # 0x1e14
+    lw(T3, 0, T2),                                          # 0x1e18
+    jalr(ZERO, T3, 0),                                      # 0x1e1c
+    addi(A0, A0, 1),                                        # 0x1e20  s2 case 0
+    ret(),                                                  # 0x1e24
+    addi(A0, A0, 2),                                        # 0x1e28  s2 case 1
+    ret(),                                                  # 0x1e2c
+    addi(A0, A0, 3),                                        # 0x1e30  s2 default
+    ret(),                                                  # 0x1e34
+]
+text += b"".join(word.to_bytes(4, "little") for word in swconem_words)
+assert len(text) == SWCONEM_ADDR - TEXT_ADDR + 0x94
+
 # Jump table for switchfn: four case-body addresses, placed in .rodata.
 rodata_words = [SWITCH_CASE0, SWITCH_CASE1, SWITCH_CASE2, SWITCH_CASE3,
                 SWJOIN_CASE0, SWJOIN_CASE1, SWIF_CASE0, SWIF_CASE1]
@@ -2124,6 +2255,24 @@ assert len(rodata) == 0x170
 rodata += b"".join(w.to_bytes(4, "little") for w in
                    [SWDUPM_CASE0, SWDUPM_SHARED, SWDUPM_SHARED])
 assert len(rodata) == 0x17C
+# swcone: three slots (case 0/1/2), then a two-slot second-switch table.
+rodata += b"\0" * (0x180 - len(rodata))
+rodata += b"".join(w.to_bytes(4, "little") for w in
+                   [SWCONE_CASE0, SWCONE_CASE1, SWCONE_CASE2])
+assert len(rodata) == 0x18C
+rodata += b"\0" * (0x190 - len(rodata))
+rodata += b"".join(w.to_bytes(4, "little") for w in
+                   [SWCONE_S2C0, SWCONE_S2C1])
+assert len(rodata) == 0x198
+# swconem: same layout - three slots, then a two-slot second-switch table.
+rodata += b"\0" * (0x1A0 - len(rodata))
+rodata += b"".join(w.to_bytes(4, "little") for w in
+                   [SWCONEM_CASE0, SWCONEM_CASE1, SWCONEM_CASE2])
+assert len(rodata) == 0x1AC
+rodata += b"\0" * (0x1B0 - len(rodata))
+rodata += b"".join(w.to_bytes(4, "little") for w in
+                   [SWCONEM_S2C0, SWCONEM_S2C1])
+assert len(rodata) == 0x1B8
 
 
 def align(value, alignment):
@@ -2134,7 +2283,7 @@ def build_elf(path):
     text_off = 0x1000
     rodata_off = align(text_off + len(text), 4)
     symtab_off = align(rodata_off + len(rodata), 4)
-    symtab_size = 95 * 16
+    symtab_size = 97 * 16
     strtab_off = symtab_off + symtab_size
 
     strtab = b"\0add\0max\0sum_to\0main\0wrap\0divzero\0mulhigh\0tail\0ifelse\0loopbreak\0loopcont\0nested\0loopexit\0locals\0keepslot\0byteframe\0rvc\0rvc2\0rvbranch\0idioms\0deadcall\0poke\0switchfn\0computed\0deadstore\0livestore\0callstore\0xblock\0narrow\0udiv\0swjoin\0parr\0fldx\0catb\0swif\0sdiv\0guard\0absld\0rodata\0retu32\0callu32\0msg\0msgld\0parrb\0callmax\0callsum\0mulhu\0mulhsu\0"
@@ -2230,6 +2379,10 @@ def build_elf(path):
     strtab += b"swdup\0"
     name_swdupm = len(strtab)
     strtab += b"swdupm\0"
+    name_swcone = len(strtab)
+    strtab += b"swcone\0"
+    name_swconem = len(strtab)
+    strtab += b"swconem\0"
     name_add = 1
     name_max = 5
     name_sum = 9
@@ -2416,6 +2569,8 @@ def build_elf(path):
         (name_tabguard, TABGUARD_ADDR, 0x44, 0x12, 1),
         (name_swdup, SWDUP_ADDR, 0x48, 0x12, 1),
         (name_swdupm, SWDUPM_ADDR, 0x5C, 0x12, 1),
+        (name_swcone, SWCONE_ADDR, 0x94, 0x12, 1),
+        (name_swconem, SWCONEM_ADDR, 0x94, 0x12, 1),
     ]
     for index, (name, value, size, info, shndx) in enumerate(symbols):
         struct.pack_into("<IIIBBH", data, symtab_off + index * 16, name, value, size, info, 0, shndx)

@@ -250,3 +250,21 @@ set_tests_properties(decompile_swdupm PROPERTIES
     FIXTURES_REQUIRED sample_elf
     PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 1: goto L_1cdc.*case 2: goto L_1cdc"
     FAIL_REGULAR_EXPRESSION "goto \\*")
+
+# swcone: case 1's exit is a shared conditional diamond (also reached
+# from default, so it sits outside the body's private region) whose
+# every path reaches the join — the bounded exit-cone proof inlines the
+# whole diamond inside the arm. default reaches the same diamond through
+# a `goto` onto the label retrofitted inside case 1's arm.
+add_test(NAME decompile_swcone COMMAND $<TARGET_FILE:riscv-decomp> --func swcone ${DC_FIXTURE})
+set_tests_properties(decompile_swcone PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 1:.*a0 \\+= 1;.*if \\(\\*sp >= 0\\).*a0 \\+= 10;.*a0 -= 1;.*break;.*default:.*goto L_1d48")
+
+# swconem: near-miss — the same diamond's else arm escapes into the
+# default arm instead of reaching the join, so the all-paths proof
+# fails and every body stays a `goto` arm.
+add_test(NAME decompile_swconem COMMAND $<TARGET_FILE:riscv-decomp> --func swconem ${DC_FIXTURE})
+set_tests_properties(decompile_swconem PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "case 0: goto L_1dc4.*case 1: goto L_1dcc.*case 2: goto L_1dd4.*default: goto L_1df4")

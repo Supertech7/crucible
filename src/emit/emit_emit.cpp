@@ -1672,6 +1672,83 @@ private:
                             }
                             return -1;
                         };
+                        // Blocks belonging to ANY recovered loop (header,
+                        // pre-header, latch, exit, body): emitSeq structures
+                        // them as for/while/do-while whose break/continue
+                        // bind the LOOP — inside a switch arm those keywords
+                        // would bind the SWITCH instead, so a cone touching
+                        // loop machinery must stay a goto arm.
+                        std::unordered_set<int> loopBlocks;
+                        for (const auto& [h, L] : loops_) {
+                            loopBlocks.insert(h);
+                            loopBlocks.insert(L.preHeader);
+                            loopBlocks.insert(L.latch);
+                            loopBlocks.insert(L.exit);
+                            for (int b : L.body) loopBlocks.insert(b);
+                        }
+                        // Bounded branching-cone proof (the deferred
+                        // multi-exit case): true when EVERY path from exit
+                        // block e reaches J, through a small region emitSeq
+                        // can structure inline — conditional diamonds and
+                        // nested if/else, NOT loops or nested switches. A
+                        // cone block vetoes when it is a case entry (would
+                        // be consumed twice), the dispatch block, already
+                        // emitted, an outer stop (the arm's stop set
+                        // replaces, not unions, the outer one — emitSeq
+                        // would inline post-region code inside the arm),
+                        // loop machinery (break/continue would bind the
+                        // switch), an IndirectJump (goto * can't be proven),
+                        // or has NO successors — a return/tail-call/function
+                        // exit does NOT reach J, same rule fwdToJoin applies
+                        // (its single-continuation walk dies at a
+                        // terminator), so shared return-tails keep the
+                        // bodies as goto arms rather than vacuously
+                        // "reaching" every candidate join. A back-edge cycle
+                        // that never reaches J also vetoes (gray revisit),
+                        // as do cones larger than kMaxConeBlocks. Disabled
+                        // inside a loop context: advance()'s
+                        // break/continue/goto choice there is ambiguous
+                        // under a switch arm.
+                        constexpr int kMaxConeBlocks = 24;
+                        const auto coneToJoin = [&](int e, int J) -> bool {
+                            if (e == J || fwdToJoin(e, J)) return true;
+                            if (!ctx_.empty()) return false;
+                            int budget = kMaxConeBlocks;
+                            std::unordered_map<int, char> memo;
+                            std::unordered_set<int> onstack;
+                            const std::function<bool(int)> reachJ =
+                                [&](int x) -> bool {
+                                    if (x == J) return true;
+                                    if (x < 0 || x >= nB ||
+                                        bodyIdSet.count(x) || x == cur ||
+                                        consumed_[x] || stop.count(x) ||
+                                        loopBlocks.count(x)) {
+                                        return false;
+                                    }
+                                    const auto mi = memo.find(x);
+                                    if (mi != memo.end()) return mi->second == 1;
+                                    if (!onstack.insert(x).second ||
+                                        --budget < 0) {
+                                        return false;
+                                    }
+                                    const BasicBlock& bb = fn_.blocks[x];
+                                    bool ok = bb.term.kind !=
+                                                  TermKind::IndirectJump &&
+                                              !rsucc_[x].empty();
+                                    if (ok) {
+                                        for (int s : rsucc_[x]) {
+                                            if (!reachJ(s)) {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    onstack.erase(x);
+                                    memo[x] = ok ? 1 : 2;
+                                    return ok;
+                                };
+                            return reachJ(e);
+                        };
                         int expJoin = joinBlock;
                         if (expJoin == -1) {
                             // Candidate joins: every raw exit first (stopping
@@ -1680,9 +1757,9 @@ private:
                             // stubs to a shared join). A candidate is viable
                             // only when EVERY exit of EVERY armed body is the
                             // candidate or forwards to it.
-                            std::vector<int> candRaw, candSink;
+                            std::vector<int> candRaw, candSink, candIpdom;
                             {
-                                std::set<int> raw, sinks;
+                                std::set<int> raw, sinks, ipdoms;
                                 for (int i = 0; i < nb; ++i) {
                                     if (!arm[i] || bodies[i].id < 0 ||
                                         dupLater[i])
@@ -1692,6 +1769,28 @@ private:
                                         const int s = sinkOf(e);
                                         if (s != -1) sinks.insert(s);
                                     }
+                                }
+                                // Postdominator candidates: the immediate
+                                // postdominator of a body entry or of a
+                                // branching exit is the natural merge point
+                                // of a cone-shaped body — every path from
+                                // the entry passes it, so viable() tends to
+                                // accept it. It is only a proposal; the
+                                // per-exit coneToJoin proof still decides.
+                                const auto ipdomCand = [&](int x) {
+                                    if (x < 0 || x >= static_cast<int>(ipdom_.size()))
+                                        return;
+                                    const int d = ipdom_[x];
+                                    if (d >= 0 && d < nB && !bodyIdSet.count(d) &&
+                                        d != cur)
+                                        ipdoms.insert(d);
+                                };
+                                for (int i = 0; i < nb; ++i) {
+                                    if (!arm[i] || bodies[i].id < 0 ||
+                                        dupLater[i])
+                                        continue;
+                                    ipdomCand(bodies[i].id);
+                                    for (int e : exitsOf[i]) ipdomCand(e);
                                 }
                                 for (int c : raw) {
                                     if (c >= 0 && c < nB && !bodyIdSet.count(c) &&
@@ -1705,6 +1804,13 @@ private:
                                                   c) == candRaw.end())
                                         candSink.push_back(c);
                                 }
+                                for (int c : ipdoms) {
+                                    if (std::find(candRaw.begin(), candRaw.end(),
+                                                  c) == candRaw.end() &&
+                                        std::find(candSink.begin(), candSink.end(),
+                                                  c) == candSink.end())
+                                        candIpdom.push_back(c);
+                                }
                             }
                             auto viable = [&](int c) {
                                 for (int i = 0; i < nb; ++i) {
@@ -1712,7 +1818,7 @@ private:
                                         dupLater[i])
                                         continue;
                                     for (int e : exitsOf[i]) {
-                                        if (e != c && !fwdToJoin(e, c))
+                                        if (e != c && !coneToJoin(e, c))
                                             return false;
                                     }
                                 }
@@ -1723,6 +1829,11 @@ private:
                             }
                             if (expJoin == -1) {
                                 for (int c : candSink) {
+                                    if (viable(c)) { expJoin = c; break; }
+                                }
+                            }
+                            if (expJoin == -1) {
+                                for (int c : candIpdom) {
                                     if (viable(c)) { expJoin = c; break; }
                                 }
                             }
@@ -1744,7 +1855,7 @@ private:
                             if (!ok && expJoin != -1 && !bodyIdSet.count(expJoin)) {
                                 ok = true;
                                 for (int e : ex) {
-                                    if (e != expJoin && !fwdToJoin(e, expJoin)) {
+                                    if (e != expJoin && !coneToJoin(e, expJoin)) {
                                         ok = false;
                                         break;
                                     }
