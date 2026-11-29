@@ -186,6 +186,7 @@ uint64_t Arm64GdbEmu::traceCapacity() const {
     return emu_.traceCapacity();
 }
 bool Arm64GdbEmu::rewind(uint64_t nSteps) { return emu_.rewind(nSteps); }
+bool Arm64GdbEmu::rewindTo(Addr pc) { return emu_.rewindTo(pc); }
 
 // ---------------------------------------------------------------------------
 // Rv64GdbEmu
@@ -308,6 +309,7 @@ uint64_t Rv64GdbEmu::traceCapacity() const {
     return emu_.traceCapacity();
 }
 bool Rv64GdbEmu::rewind(uint64_t nSteps) { return emu_.rewind(nSteps); }
+bool Rv64GdbEmu::rewindTo(Addr pc) { return emu_.rewindTo(pc); }
 
 // ---------------------------------------------------------------------------
 // X64GdbEmu
@@ -500,5 +502,6 @@ uint64_t X64GdbEmu::traceCapacity() const {
     return emu_.traceCapacity();
 }
 bool X64GdbEmu::rewind(uint64_t nSteps) { return emu_.rewind(nSteps); }
+bool X64GdbEmu::rewindTo(Addr pc) { return emu_.rewindTo(pc); }
 
 }  // namespace dc

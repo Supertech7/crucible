@@ -1067,6 +1067,9 @@ struct McpSession {
 //   debug_set_pc    {session, address}                jump pc
 //   debug_watch     {session, address, size?, kind?}  rv32-only watchpoint
 //   debug_unwatch   {session}                         clear watchpoints
+//   debug_break     {session, address}                pc-match breakpoint
+//   debug_unbreak   {session, address?}               remove bp (all if omitted)
+//   debug_breaks    {session}                         list breakpoints
 //   debug_rewind    {session, steps?}                 reverse N traced steps
 //   debug_rewind_to {session, address}                rewind to before pc
 //   debug_reset     {session, entry?, args?}          re-prime the machine
@@ -1075,16 +1078,21 @@ struct McpSession {
 //
 // The daemon's stop codes (emuStep/emuRun "rc"): 0 running, 1 halt,
 // -1 fault, -2 step budget, -3 syscall/exception, -4 unsupported,
-// -5 watchpoint hit (rv32 only). Reverse execution (debug_rewind /
-// debug_rewind_to) works on every arch: emuOpen/emuReset record a
-// bounded WritesOnly trace automatically (4096 records by default),
-// so only the most recent ~traceCap steps are reachable.
+// -5 watchpoint hit (rv32 only), -6 breakpoint hit. Breakpoints set via
+// debug_break are enforced by the daemon after every step, so they stop
+// debug_step and both debug_continue paths (emuRun steps internally and
+// checks pc per step — there is no un-hooked native run). Reverse
+// execution (debug_rewind / debug_rewind_to) works on every arch:
+// emuOpen/emuReset record a bounded WritesOnly trace automatically
+// (4096 records by default), so only the most recent ~traceCap steps
+// are reachable.
 // debug_continue semantics: without until_address it is one emuRun to a
-// terminal rc or the absolute step cap; with until_address it steps one
-// instruction per RPC until pc == until_address (checked at instruction
-// boundaries, so the instruction AT the address has not executed), a
-// terminal rc, or the cap — slower by design since emuRun cannot stop
-// mid-run at an address.
+// terminal rc, a breakpoint, or the absolute step cap; with
+// until_address it steps one instruction per RPC until pc ==
+// until_address (checked at instruction boundaries, so the instruction
+// AT the address has not executed), a terminal rc, a breakpoint, or
+// the cap — slower by design since until_address is a client-side
+// check.
 
 // Scalar argument as text: strings pass through, numbers keep their
 // literal (numRaw) so >2^53 addresses round-trip exactly.
@@ -1869,6 +1877,80 @@ Json debugCallTool(McpSession& s, const std::string& name, const Json& args,
         return debugTextResult(out, false);
     }
 
+    if (name == "debug_break" || name == "debug_unbreak" ||
+        name == "debug_breaks") {
+        if (name == "debug_breaks") {
+            Json res;
+            std::string err;
+            if (!debugRpc(*ds, "emuBreaks", Json::objectV(), res, err)) {
+                return rpcFail("debug_breaks", err);
+            }
+            std::string out = "session " + ds->id + ": breakpoints";
+            const Json* list = res.find("breakpoints");
+            if (list && list->type == Json::Type::Arr &&
+                !list->arr.empty()) {
+                out += " (" + std::to_string(list->arr.size()) + ")";
+                for (const Json& b : list->arr) {
+                    out += " ";
+                    out += debugRegText(b);
+                }
+            } else {
+                out += ": none";
+            }
+            out += '\n';
+            return debugTextResult(out, false);
+        }
+        if (name == "debug_break") {
+            std::string addrTxt;
+            if (!argText(args, "address", addrTxt) || addrTxt.empty()) {
+                errMsg = "missing or invalid argument: address";
+                return Json{};
+            }
+            uint64_t addr = 0;
+            if (!parseAddrText(addrTxt, addr)) {
+                errMsg = "debug_break: invalid \"address\": " + addrTxt;
+                return Json{};
+            }
+            Json params = Json::objectV();
+            params.set("addr", Json::stringV(hex64(addr)));
+            Json res;
+            std::string err;
+            if (!debugRpc(*ds, "emuBreak", std::move(params), res, err)) {
+                return rpcFail("debug_break", err);
+            }
+            std::string out = "session " + ds->id + ": breakpoint set at " +
+                              hex64(addr) +
+                              " — stops debug_step/debug_continue "
+                              "(rc=-6) when pc reaches it\n";
+            return debugTextResult(out, false);
+        }
+        // debug_unbreak: "address" removes one; omitted clears all.
+        Json params = Json::objectV();
+        std::string addrTxt;
+        const bool one = argText(args, "address", addrTxt) &&
+                         !addrTxt.empty();
+        if (one) {
+            uint64_t addr = 0;
+            if (!parseAddrText(addrTxt, addr)) {
+                errMsg = "debug_unbreak: invalid \"address\": " + addrTxt;
+                return Json{};
+            }
+            params.set("addr", Json::stringV(hex64(addr)));
+        }
+        Json res;
+        std::string err;
+        if (!debugRpc(*ds, "emuUnbreak", std::move(params), res, err)) {
+            return rpcFail("debug_unbreak", err);
+        }
+        double removed = 0;
+        if (const Json* rm = res.find("removed"))
+            if (rm->type == Json::Type::Num) removed = rm->number;
+        std::string out = "session " + ds->id + ": removed " +
+                          std::to_string(static_cast<uint64_t>(removed)) +
+                          (one ? " breakpoint\n" : " breakpoint(s)\n");
+        return debugTextResult(out, false);
+    }
+
     if (name == "debug_rewind" || name == "debug_rewind_to") {
         Json params = Json::objectV();
         std::string method;
@@ -2603,7 +2685,10 @@ Json toolsList() {
             "debug_step",
             "Step a debug session forward \"count\" instructions "
             "(default 1). Returns stop reason (running/halt/fault/"
-            "budget/syscall/unsupported), pc, and cumulative steps.",
+            "budget/syscall/unsupported/breakpoint rc=-6/watchpoint "
+            "rc=-5), pc, and cumulative steps. Honors breakpoints set "
+            "via debug_break — a hit stops with stop=breakpoint before "
+            "the instruction at the address executes.",
             toolSchema({{"session", dbgSession},
                         {"count", numProp("instructions to step")}},
                        {"session"})));
@@ -2611,12 +2696,13 @@ Json toolsList() {
         tools.arr.push_back(makeTool(
             "debug_continue",
             "Continue a debug session until halt/fault/syscall/"
-            "unsupported or the step cap. \"max_steps\" is the absolute "
-            "cumulative budget since debug_start/debug_reset (default "
-            "10M). With \"until_address\" it stops when pc reaches that "
-            "address (checked per instruction — the insn at the address "
-            "has not executed); that mode steps one insn per RPC and is "
-            "capped at 1M steps.",
+            "unsupported, a debug_break breakpoint (rc=-6), or the "
+            "step cap. \"max_steps\" is the absolute cumulative budget "
+            "since debug_start/debug_reset (default 10M). With "
+            "\"until_address\" it stops when pc reaches that address "
+            "(checked per instruction — the insn at the address has "
+            "not executed) or a breakpoint hits; that mode steps one "
+            "insn per RPC and is capped at 1M steps.",
             toolSchema({{"session", dbgSession},
                         {"until_address", dbgAddr},
                         {"max_steps", numProp(
@@ -2674,6 +2760,35 @@ Json toolsList() {
             toolSchema({{"session", dbgSession},
                         {"address", dbgAddr}},
                        {"session", "address"})));
+
+        tools.arr.push_back(makeTool(
+            "debug_break",
+            "Set a pc-match breakpoint at \"address\" (0xADDR or "
+            "decimal) in a debug session. Breakpoints are enforced "
+            "after every step on all arches: debug_step, "
+            "debug_continue (both the emuRun fast path and the "
+            "until_address per-insn path) stop with rc=-6 / "
+            "stop=breakpoint when execution lands on the address — "
+            "the instruction there has not executed yet. Breakpoints "
+            "are cleared by debug_reset and die with the session "
+            "(debug_stop).",
+            toolSchema({{"session", dbgSession},
+                        {"address", dbgAddr}},
+                       {"session", "address"})));
+
+        tools.arr.push_back(makeTool(
+            "debug_unbreak",
+            "Remove a breakpoint from a debug session: \"address\" "
+            "removes that one; omit it to clear all breakpoints.",
+            toolSchema({{"session", dbgSession},
+                        {"address", dbgAddr}},
+                       {"session"})));
+
+        tools.arr.push_back(makeTool(
+            "debug_breaks",
+            "List a debug session's breakpoints (addresses set via "
+            "debug_break).",
+            toolSchema({{"session", dbgSession}}, {"session"})));
 
         tools.arr.push_back(makeTool(
             "debug_watch",

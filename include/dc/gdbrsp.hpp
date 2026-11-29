@@ -390,6 +390,13 @@ public:
     virtual bool rewind(uint64_t nSteps) {
         (void)nSteps; return false;
     }
+    // rewindTo(pc): targeted rewind — restores state to just before the
+    // most recent recorded execution of the instruction at `pc` (pc ==
+    // pc afterwards). All four engines implement it; the default
+    // returns false for adapters without rewind-to-pc support.
+    virtual bool rewindTo(Addr pc) {
+        (void)pc; return false;
+    }
 };
 
 // RV32 adapter over dc::Emulator — declared here, defined in gdbrsp.cpp
@@ -459,6 +466,7 @@ public:
         return emu_.trace();
     }
     bool rewind(uint64_t n) override { return emu_.rewind(n); }
+    bool rewindTo(Addr pc) override { return emu_.rewindTo(pc); }
 private:
     Emulator& emu_;
 };
@@ -505,6 +513,7 @@ public:
     TraceMode traceMode() const override;
     uint64_t traceCapacity() const override;
     bool rewind(uint64_t nSteps) override;
+    bool rewindTo(Addr pc) override;
 private:
     Arm64Emu& emu_;
     int lastRc_ = 0;  // rc of the most recent step() (fault classify)
@@ -543,6 +552,7 @@ public:
     TraceMode traceMode() const override;
     uint64_t traceCapacity() const override;
     bool rewind(uint64_t nSteps) override;
+    bool rewindTo(Addr pc) override;
 private:
     Rv64Emu& emu_;
     int lastRc_ = 0;  // rc of the most recent step() (fault classify)
@@ -584,6 +594,7 @@ public:
     TraceMode traceMode() const override;
     uint64_t traceCapacity() const override;
     bool rewind(uint64_t nSteps) override;
+    bool rewindTo(Addr pc) override;
 private:
     X64Emu& emu_;
     int lastRc_ = 0;

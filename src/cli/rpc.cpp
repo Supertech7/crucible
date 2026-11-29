@@ -54,13 +54,18 @@
 //   emuMemWrite{elf, addr, data|value+size}
 //   emuWatch   {elf, addr, size?, kind?}  rv32-only data watchpoint
 //   emuUnwatch {elf}              clear all watchpoints + hit history
+//   emuBreak   {elf, addr}        add a pc-match breakpoint
+//   emuUnbreak {elf, addr?}       remove one breakpoint (all if addr
+//                                 omitted)
+//   emuBreaks  {elf}              list the session's breakpoints
 //   emuRewind  {elf, steps?}      reverse-execute n traced steps
 //   emuRewindTo{elf, pc|addr}     rewind to just before pc last ran
 //   emuReset   {elf, entry?, args?, trace?, traceCap?}
 //   emuClose   {elf}
 // Results carry {stop, rc, pc, steps[, ret, error]}; stop codes match
 // the engines' step() convention (1 halt, -1 fault, -2 budget,
-// -3 syscall/exception, -4 unsupported, -5 watchpoint hit).
+// -3 syscall/exception, -4 unsupported, -5 watchpoint hit, -6
+// breakpoint hit).
 //
 // Transport rules: stdout carries ONLY protocol frames — every pipeline
 // diagnostic (the language hint, progress, warnings) is captured per call
@@ -100,6 +105,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <set>
 #include <stdexcept>
 #include <type_traits>
 
@@ -139,6 +145,9 @@ namespace {
 //   emuWatch   {elf, addr, size?, kind?}  rv32-only data watchpoint
 //                                    (kind: write|read|readwrite)
 //   emuUnwatch {elf}                 clear watchpoints + hit history
+//   emuBreak   {elf, addr}        add a pc-match breakpoint
+//   emuUnbreak {elf, addr?}       remove one (all when addr omitted)
+//   emuBreaks  {elf}              list breakpoints
 //   emuRewind  {elf, steps?}         reverse-execute n traced steps
 //   emuRewindTo{elf, pc|addr}        rewind to just before pc last ran
 //   emuReset   {elf, entry?, args?, trace?, traceCap?}
@@ -148,16 +157,32 @@ namespace {
 // plus a `stop` string: 0 running, 1 halt (link/return sentinel),
 // -1 fault (fetch/decode/memory), -2 step budget, -3 syscall/exception/
 // system insn, -4 unsupported IR/intrinsic, -5 watchpoint hit (rv32
-// only — the image emus expose no memory-access hooks). A -5 result
-// also carries a `watch` object {addr, watch, pc, size, value, write}
-// describing the last WatchHit.
+// only — the image emus expose no memory-access hooks), -6 breakpoint
+// hit. A -5 result also carries a `watch` object {addr, watch, pc,
+// size, value, write} describing the last WatchHit; a -6 result
+// carries a `bp` object {addr, pc, steps} naming the matched
+// breakpoint.
+//
+// Breakpoints are server-side pc-match checks (like the GDB server's
+// Z0/Z1 set): emuBreak/emuUnbreak/emuBreaks manage a per-session
+// address set on EmuSession, and emuStepUntil compares the engine pc
+// against it after EVERY step(). Because emuStep, emuRun, and any
+// step-loop all funnel through emuStepUntil, breakpoints are honored
+// on every forward-run path — emuRun included (it steps internally,
+// so there is no un-hooked native run). A hit stops BEFORE the
+// instruction at the breakpoint executes (pc-match on arrival — the
+// same boundary rule as debug_continue's until_address). Breakpoints
+// are cleared by emuReset and die with the session (emuClose /
+// emuOpen-replace); they do not fire during rewind (rewind restores
+// recorded state — it is not forward execution).
 //
 // Reverse execution: every engine keeps a rewind-capable trace, so
 // emuOpen/emuReset automatically start a WritesOnly trace (capacity
 // params.traceCap records, default 4096) unless params.trace == false
 // or traceCap == 0. emuRewind{steps} calls the adapter's rewind(n);
-// emuRewindTo{pc|addr} dispatches to the concrete engine's
-// rewindTo(pc). History is bounded by the ring: rewinding further
+// emuRewindTo{pc|addr} calls the adapter's rewindTo(pc) virtual (all
+// four engines implement it — see gdbrsp.hpp). History is bounded by
+// the ring: rewinding further
 // back than the retained records fails with an RpcError. Caveats
 // (same as the GDB server): host-side register/pc writes and
 // emuMemWrite pokes are not trace records, so rewinding across them
@@ -188,6 +213,12 @@ struct EmuSession {
     std::vector<uint64_t> args;
     // name -> address candidates for emuOpen's func resolution.
     std::vector<std::pair<std::string, Addr>> symbols;
+    // Server-side pc-match breakpoints (emuBreak/emuUnbreak/emuBreaks),
+    // enforced by emuStepUntil after every step(). Cleared by emuReset;
+    // destroyed with the session on emuClose/emuOpen-replace.
+    std::set<Addr> breakpoints;
+    // Breakpoint address that produced the most recent rc -6 stop.
+    Addr lastBpHit = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -533,6 +564,7 @@ const char* emuStopName(int rc) {
         case -3: return "syscall";
         case -4: return "unsupported";
         case -5: return "watchpoint";
+        case -6: return "breakpoint";
         default: return "error";
     }
 }
@@ -580,6 +612,16 @@ Json emuStatusJson(EmuSession& s, int rc) {
             r.set("watch", std::move(w));
         }
     }
+    if (rc == -6) {
+        // pc-match breakpoint stop: report the matched address plus the
+        // pc/steps at the stop (pc == addr — the insn there has not run).
+        Json b = Json::objectV();
+        b.set("addr", Json::stringV(emuHex64(s.lastBpHit)));
+        b.set("pc", Json::stringV(emuHex64(s.view->pc())));
+        b.set("steps",
+              Json::numberV(static_cast<double>(s.view->steps())));
+        r.set("bp", std::move(b));
+    }
     if (rc != 0) {
         const std::string err = emuEngineError(s);
         if (!err.empty()) r.set("error", Json::stringV(err));
@@ -598,18 +640,28 @@ EmuSession& emuSessionFor(ElfSession& sess) {
 // rc arrives. Guards against a pathological step() that neither faults
 // nor advances the counter. On rv32 sessions with watchpoints armed a
 // step that grows the engine's WatchHit FIFO stops the run with rc -5
-// (the watchpoint stop code — see emuStopName).
+// (the watchpoint stop code — see emuStopName). When breakpoints are
+// armed, a step that lands pc ON a breakpoint address stops the run
+// with rc -6 (the instruction at the breakpoint has not executed yet —
+// pc-match on arrival). emuStep/emuRun/emuRewind* all funnel through
+// here, so every forward-run path honors the set.
 int emuStepUntil(EmuSession& s, uint64_t target) {
     int rc = 0;
     const bool watch = s.view->watchpointsSupported();
     const size_t hitsBefore =
         watch ? s.view->watchHits().size() : 0;
+    const bool bps = !s.breakpoints.empty();
     while (s.view->steps() < target) {
         const uint64_t before = s.view->steps();
         rc = s.view->step();
         if (rc != 0 || s.view->steps() == before) break;
         if (watch && s.view->watchHits().size() > hitsBefore) {
             rc = -5;
+            break;
+        }
+        if (bps && s.breakpoints.count(s.view->pc()) != 0) {
+            s.lastBpHit = s.view->pc();
+            rc = -6;
             break;
         }
     }
@@ -796,6 +848,10 @@ Json emuMethod(const std::string& method, ElfSession& sess,
         emuStartTrace(s, params);  // after reset: reset clears the trace
         s.entry = entry;
         s.args = args;
+        // Breakpoints are session state tied to the current run — a
+        // reset drops them (unlike gdb, which keeps them; documented).
+        s.breakpoints.clear();
+        s.lastBpHit = 0;
         Json r = Json::objectV();
         r.set("ok", Json::booleanV(true));
         r.set("entry", Json::stringV(emuHex64(entry)));
@@ -934,6 +990,61 @@ Json emuMethod(const std::string& method, ElfSession& sess,
         r.set("cleared", Json::booleanV(true));
         return r;
     }
+    if (method == "emuBreak" || method == "emuUnbreak" ||
+        method == "emuBreaks") {
+        // Server-side pc-match breakpoint set (see the block comment
+        // above EmuSession). Enforcement lives in emuStepUntil, so the
+        // breakpoints apply to emuStep/emuRun alike.
+        if (method == "emuBreaks") {
+            Json r = Json::objectV();
+            Json list = Json::arrayV();
+            for (Addr b : s.breakpoints)
+                list.arr.push_back(Json::stringV(emuHex64(b)));
+            r.set("breakpoints", std::move(list));
+            r.set("count",
+                  Json::numberV(
+                      static_cast<double>(s.breakpoints.size())));
+            return r;
+        }
+        const std::string t = rpcParamString(params, "addr");
+        if (method == "emuBreak") {
+            if (t.empty())
+                throw RpcError("emuBreak requires params.addr");
+            Addr a = 0;
+            if (!parseAddress(t, a))
+                throw RpcError("emuBreak: bad addr '" + t + "'");
+            s.breakpoints.insert(a);
+            Json r = Json::objectV();
+            r.set("ok", Json::booleanV(true));
+            r.set("addr", Json::stringV(emuHex64(a)));
+            Json list = Json::arrayV();
+            for (Addr b : s.breakpoints)
+                list.arr.push_back(Json::stringV(emuHex64(b)));
+            r.set("breakpoints", std::move(list));
+            return r;
+        }
+        // emuUnbreak: addr present -> remove that one; absent -> clear
+        // the whole set.
+        size_t removed = 0;
+        if (t.empty()) {
+            removed = s.breakpoints.size();
+            s.breakpoints.clear();
+        } else {
+            Addr a = 0;
+            if (!parseAddress(t, a))
+                throw RpcError("emuUnbreak: bad addr '" + t + "'");
+            removed = s.breakpoints.erase(a);
+        }
+        s.lastBpHit = 0;
+        Json r = Json::objectV();
+        r.set("ok", Json::booleanV(true));
+        r.set("removed", Json::numberV(static_cast<double>(removed)));
+        Json list = Json::arrayV();
+        for (Addr b : s.breakpoints)
+            list.arr.push_back(Json::stringV(emuHex64(b)));
+        r.set("breakpoints", std::move(list));
+        return r;
+    }
     if (method == "emuRewind" || method == "emuRewindTo") {
         if (!s.view->reverseSupported()) {
             throw RpcError(std::string(method) +
@@ -960,13 +1071,9 @@ Json emuMethod(const std::string& method, ElfSession& sess,
             Addr pc = 0;
             if (!parseAddress(t, pc))
                 throw RpcError("emuRewindTo: bad pc '" + t + "'");
-            // The GdbEmu adapter exposes rewind(n) but not rewindTo(pc);
-            // dispatch to the concrete engine's rewindTo (all four
-            // implement the same contract — see the interp headers).
-            if (s.rv32) ok = s.rv32->rewindTo(pc);
-            else if (s.arm64) ok = s.arm64->rewindTo(pc);
-            else if (s.x64) ok = s.x64->rewindTo(pc);
-            else if (s.rv64) ok = s.rv64->rewindTo(pc);
+            // GdbEmu::rewindTo(pc) virtual — every adapter forwards to
+            // its engine's rewindTo (same contract; see gdbrsp.hpp).
+            ok = s.view->rewindTo(pc);
             if (!ok) {
                 throw RpcError("emuRewindTo: no recorded instruction at " +
                                emuHex64(pc) +
@@ -1458,7 +1565,8 @@ struct RpcServer {
             "dot", "loadProject", "saveProject", "lookup", "locate",
             "emuOpen", "emuStep", "emuRun", "emuRegs", "emuMemRead",
             "emuMemWrite", "emuReset", "emuClose", "emuRegWrite",
-            "emuSetPc", "emuWatch", "emuUnwatch", "emuRewind",
+            "emuSetPc", "emuWatch", "emuUnwatch", "emuBreak",
+            "emuUnbreak", "emuBreaks", "emuRewind",
             "emuRewindTo"};
         if (!kMethods.count(method)) {
             throw RpcError("unknown method '" + method + "'");
@@ -1477,6 +1585,8 @@ struct RpcServer {
             method == "emuReset" || method == "emuClose" ||
             method == "emuRegWrite" || method == "emuSetPc" ||
             method == "emuWatch" || method == "emuUnwatch" ||
+            method == "emuBreak" || method == "emuUnbreak" ||
+            method == "emuBreaks" ||
             method == "emuRewind" || method == "emuRewindTo") {
             return emuMethod(method, sess, elf, params, rawBase);
         }
