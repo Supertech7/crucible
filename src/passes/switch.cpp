@@ -3,6 +3,161 @@
 namespace dc {
 using namespace detail;
 
+namespace {
+
+// ---------------------------------------------------------------------------
+// Disjoint proven-range sets for guard-chain switch recovery.
+//
+// collectBounds (detail_recovery.cpp) folds a guard condition into a flat
+// list of conjunctive RawBounds, which boundsToIndexRange can only fold
+// into ONE inclusive interval. Real switches whose proven index set is a
+// union — e.g. `a0 <=u 3 || (a0 >=u 8 && a0 <=u 11)` proving
+// [0,3] U [8,11] — were rejected outright. The helpers below keep the same
+// leaf semantics but collect bounds in disjunctive normal form: each
+// alternative is one conjunction of RawBounds (one interval after
+// boundsToIndexRange), and the outer list is the union of alternatives.
+// ---------------------------------------------------------------------------
+
+using BoundAlt = std::vector<RawBound>;
+using BoundAlts = std::vector<BoundAlt>;
+
+// Leaf comparison -> single RawBound. Mirrors the tail of collectBounds:
+// immediate on the right (swapped compare when it was on the left), the
+// proven-range space picked by sameExpr against value/idxRaw/indexExpr,
+// Eq/Ne yielding only exact points, and polarity applied via
+// boundNegateCmp on the false side.
+bool collectBoundLeaf(const ExprPtr& cond, bool truth, const ExprPtr& idxRaw,
+                      const ExprPtr& indexExpr, const ExprPtr& value,
+                      RawBound& out, const ArchInfo& arch) {
+    if (!cond || cond->kind != Expr::Kind::Bin) return false;
+    const BinOp op = cond->binOp;
+    if (!isIntCompare(op, arch)) return false;
+
+    const ExprPtr* valSide = nullptr;
+    int64_t k = 0;
+    BinOp cop = op;
+    if (cond->rhs && cond->rhs->kind == Expr::Kind::Imm) {
+        valSide = &cond->lhs;
+        k = cond->rhs->imm;
+    } else if (cond->lhs && cond->lhs->kind == Expr::Kind::Imm) {
+        valSide = &cond->rhs;
+        k = cond->lhs->imm;
+        cop = boundSwapCmp(op, arch);
+    } else {
+        return false;
+    }
+    if (!*valSide) return false;
+
+    BoundSpace space;
+    if (sameExpr(*valSide, value)) {
+        space = BoundSpace::kValue;
+    } else if (sameExpr(*valSide, idxRaw) || sameExpr(*valSide, indexExpr)) {
+        space = BoundSpace::kIndex;
+    } else {
+        return false;
+    }
+
+    if (cop == BinOp::Eq || cop == BinOp::Ne) {
+        // Only equality yields a usable point; disequality cannot bound.
+        const bool equal = (cop == BinOp::Eq) == truth;
+        if (!equal) return false;
+        out = {space, BinOp::Eq, k, true};
+        return true;
+    }
+    if (!truth) cop = boundNegateCmp(cop, arch);
+    out = {space, cop, k, false};
+    return true;
+}
+
+// DNF recursive worker: appends the alternatives proving `cond == truth`
+// to `out`. And-true / Or-false are conjunctions (cross product of the
+// sides' alternatives); And-false / Or-true are disjunctions (union).
+// `(cmp) == 0` / `!= 0` wrappers unwrap exactly like collectBounds.
+bool collectBoundsDnfRec(const ExprPtr& cond, bool truth,
+                         const ExprPtr& idxRaw, const ExprPtr& indexExpr,
+                         const ExprPtr& value, BoundAlts& out,
+                         const ArchInfo& arch) {
+    if (!cond) return false;
+    if (cond->kind == Expr::Kind::Un && cond->unOp == UnOp::LogNot)
+        return collectBoundsDnfRec(cond->lhs, !truth, idxRaw, indexExpr,
+                                   value, out, arch);
+    if (cond->kind != Expr::Kind::Bin) return false;
+    const BinOp op = cond->binOp;
+    if (op == BinOp::And || op == BinOp::Or) {
+        const bool conjunctive = (op == BinOp::And) == truth;
+        BoundAlts la, ra;
+        if (!collectBoundsDnfRec(cond->lhs, truth, idxRaw, indexExpr, value,
+                                 la, arch) ||
+            !collectBoundsDnfRec(cond->rhs, truth, idxRaw, indexExpr, value,
+                                 ra, arch))
+            return false;
+        if (conjunctive) {
+            for (const auto& a : la) {
+                for (const auto& b : ra) {
+                    BoundAlt m = a;
+                    m.insert(m.end(), b.begin(), b.end());
+                    out.push_back(std::move(m));
+                    if (out.size() > 32) return false;  // DNF blow-up cap
+                }
+            }
+        } else {
+            out.insert(out.end(), la.begin(), la.end());
+            out.insert(out.end(), ra.begin(), ra.end());
+            if (out.size() > 32) return false;
+        }
+        return true;
+    }
+    // `(cmp) == 0` / `(cmp) != 0` wrappers around a comparison.
+    if ((op == BinOp::Eq || op == BinOp::Ne) &&
+        ((cond->rhs && cond->rhs->kind == Expr::Kind::Imm &&
+          cond->rhs->imm == 0) ||
+         (cond->lhs && cond->lhs->kind == Expr::Kind::Imm &&
+          cond->lhs->imm == 0))) {
+        const ExprPtr& inner =
+            (cond->rhs && cond->rhs->kind == Expr::Kind::Imm &&
+             cond->rhs->imm == 0)
+                ? cond->lhs
+                : cond->rhs;
+        // cond == truth  <=>  inner == (op == Ne ? truth : !truth)
+        return collectBoundsDnfRec(inner, op == BinOp::Ne ? truth : !truth,
+                                   idxRaw, indexExpr, value, out, arch);
+    }
+    RawBound b;
+    if (!collectBoundLeaf(cond, truth, idxRaw, indexExpr, value, b, arch))
+        return false;
+    out.push_back({b});
+    return true;
+}
+
+// collectBounds in DNF: `out` receives the union of bound conjunctions
+// proven when `cond` evaluates to `truth`. Returns false on any
+// unsupported shape — same all-or-nothing contract as collectBounds.
+bool collectBoundsDnf(const ExprPtr& cond, bool truth, const ExprPtr& idxRaw,
+                      const ExprPtr& indexExpr, const ExprPtr& value,
+                      BoundAlts& out, const ArchInfo& arch) {
+    out.clear();
+    return collectBoundsDnfRec(cond, truth, idxRaw, indexExpr, value, out,
+                               arch);
+}
+
+// Sorts and merges overlapping or touching inclusive intervals. Adjacent
+// runs ([0,3] + [4,7]) merge because their union IS contiguous.
+void normalizeRanges(std::vector<std::pair<int64_t, int64_t>>& rs) {
+    std::sort(rs.begin(), rs.end());
+    std::vector<std::pair<int64_t, int64_t>> m;
+    for (const auto& r : rs) {
+        if (r.first > r.second) continue;
+        if (!m.empty() && r.first <= m.back().second + 1) {
+            m.back().second = std::max(m.back().second, r.second);
+        } else {
+            m.push_back(r);
+        }
+    }
+    rs = std::move(m);
+}
+
+}  // namespace
+
 
 // Tableless affine dispatch: `jr base + idx * stride` where idx is a
 // bitmask-bounded value (`x & m`, m <= 15) — every possible target
@@ -148,18 +303,33 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
         }
 
         // Shared commit for every recovery attempt: validates the proven
-        // index interval, resolves/splits the switch index, verifies
-        // freshness, reads the table (absolute or anchor-relative entries),
+        // index interval SET (a sorted list of disjoint inclusive ranges —
+        // guards can prove unions like [0,3] U [8,11]), resolves/splits the
+        // switch index, verifies freshness, reads the table slots of every
+        // proven range only (unproven gaps are never claimed as cases),
         // rewrites the terminator, wires successors, and collapses the
-        // guards that the proven range subsumes.
-        auto commitSwitch = [&](int64_t idxLo, int64_t idxHi, Addr defaultAddr,
+        // guards that the proven ranges subsume.
+        auto commitSwitch = [&](const std::vector<std::pair<int64_t, int64_t>>& ranges,
+                                Addr defaultAddr,
                                 const std::vector<std::pair<BasicBlock*, Addr>>& collapse,
                                 const std::vector<const std::vector<Stmt>*>& resolveOrder,
                                 const std::vector<std::pair<const std::vector<Stmt>*, size_t>>& freshWin,
                                 bool autoDefault) -> bool {
-            const int64_t count = idxHi - idxLo + 1;
-            if (idxLo < 0 || idxHi > 0xFFFFFFFFll || count < 1 || count > 1024)
-                return false;
+            // Flatten the proven set into the index values whose table
+            // slots must be read. Gaps between ranges are deliberately
+            // absent: they are unproven and must fall to `default`.
+            std::vector<int64_t> slots;
+            int64_t total = 0;
+            for (const auto& rg : ranges) {
+                if (rg.first < 0 || rg.second > 0xFFFFFFFFll || rg.first > rg.second)
+                    return false;
+                const int64_t c = rg.second - rg.first + 1;
+                if (c < 1 || total + c > 1024) return false;
+                total += c;
+                for (int64_t v = rg.first; v <= rg.second; ++v)
+                    slots.push_back(v);
+            }
+            if (slots.empty()) return false;
             for (const auto& cg : collapse)
                 if (!blockAt.count(cg.second)) return false;
 
@@ -172,15 +342,15 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                 if (!switchIndexFresh(switchIndex, *w.first, w.second, nullptr, 0, arch))
                     return false;
 
-            // Read every slot first so an automatic default can be the modal
-            // target (the compiler's default-fill entry).
+            // Read every proven slot first so an automatic default can be
+            // the modal target (the compiler's default-fill entry).
             std::vector<Addr> tgts;
-            tgts.reserve(static_cast<size_t>(count));
-            for (int64_t i = 0; i < count; ++i) {
+            tgts.reserve(slots.size());
+            for (int64_t slot : slots) {
                 // Table address arithmetic in 64 bits: a `base` near the top
                 // of the 32-bit space must not wrap into a readable address.
                 const uint64_t entryAddr = static_cast<uint64_t>(td.base) +
-                                           static_cast<uint64_t>(idxLo + i) * 4;
+                                           static_cast<uint64_t>(slot) * 4;
                 // The slot address must fit the image's address space
                 // (32-bit tables reject entries past 4 GiB; RV64 allows
                 // the full 64-bit range).
@@ -209,14 +379,14 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
             if (!blockAt.count(defAddr)) return false;
 
             std::vector<std::pair<int64_t, Addr>> cases;
-            for (int64_t i = 0; i < count; ++i) {
-                const Addr tgt = tgts[static_cast<size_t>(i)];
+            for (size_t i = 0; i < slots.size(); ++i) {
+                const Addr tgt = tgts[i];
                 // Slots already targeting the default arm are covered by it:
                 // skipping them keeps sparse/ranged tables from emitting
                 // duplicate `case` labels to the same body.
                 if (tgt == defAddr) continue;
                 if (!blockAt.count(tgt)) return false;
-                const uint32_t v = static_cast<uint32_t>(idxLo + i);
+                const uint32_t v = static_cast<uint32_t>(slots[i]);
                 const uint32_t caseBits = v - static_cast<uint32_t>(indexDelta);
                 cases.emplace_back(static_cast<int64_t>(static_cast<int32_t>(caseBits)), tgt);
             }
@@ -291,7 +461,7 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                         } else if (targetDefIdx >= 0) {
                             fw = {{&block.stmts, static_cast<size_t>(targetDefIdx)}};
                         }
-                        if (commitSwitch(0, count - 1, defaultAddr,
+                        if (commitSwitch({{0, count - 1}}, defaultAddr,
                                          {{guard, block.start}}, order, fw, false))
                             continue;
                     }
@@ -299,12 +469,16 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
             }
         }
 
-        // ---- Attempt B: guard chain proving an index interval ----
+        // ---- Attempt B: guard chain proving an index range SET ----
         // Compilers emit multi-way range checks as several conditional blocks
-        // (`if (a < 5) goto D; if (a >= 9) goto D;`) or as unsigned wraps that
-        // parseSwitchBound cannot read. collectBounds proves the index
-        // interval across the whole dominating chain; every guard is then
-        // redundant and collapses into the dispatch.
+        // (`if (a < 5) goto D; if (a >= 9) goto D;`), as unsigned wraps that
+        // parseSwitchBound cannot read, or as a single disjunctive guard
+        // (`a <=u 3 || (a >=u 8 && a <=u 11)`) proving a UNION of ranges.
+        // collectBoundsDnf keeps every proven alternative; the guard-chain
+        // intersection is distributed over the alternatives and each merged
+        // conjunction folds to one interval, so the proven set is a sorted
+        // list of disjoint intervals. Every guard is then redundant and
+        // collapses into the dispatch.
         {
             std::vector<GuardStep> guards;
             Addr defAddr = 0;
@@ -319,19 +493,55 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                 ExprPtr value;
                 int64_t delta = 0;
                 splitSwitchIndex(ri.expr, value, delta, arch);
-                std::vector<RawBound> bounds;
                 bool ok = value != nullptr;
+                // The proven set is the INTERSECTION over guards of each
+                // guard's DNF union. Intersection distributes over the
+                // unions, so `proven` accumulates one merged RawBound
+                // conjunction per combination: for purely conjunctive
+                // guards this degenerates to the single concatenated bound
+                // list the old interval-only code folded, while a
+                // disjunctive guard multiplies the alternatives. Every
+                // combination must fold through boundsToIndexRange —
+                // dropping or partially folding one would shrink the
+                // proven set and misroute real cases to default.
+                BoundAlts proven(1);
+                for (const GuardStep& gs : guards) {
+                    if (!ok) break;
+                    BoundAlts alts;
+                    if (!collectBoundsDnf(gs.block->term.cond,
+                                          gs.continueOnTaken, td.idx, ri.expr,
+                                          value, alts, arch)) {
+                        ok = false;
+                        break;
+                    }
+                    BoundAlts next;
+                    for (const auto& p : proven) {
+                        for (const auto& a : alts) {
+                            BoundAlt m = p;
+                            m.insert(m.end(), a.begin(), a.end());
+                            next.push_back(std::move(m));
+                            if (next.size() > 64) { ok = false; break; }
+                        }
+                        if (!ok) break;
+                    }
+                    if (!ok || next.empty()) { ok = false; break; }
+                    proven = std::move(next);
+                }
+                std::vector<std::pair<int64_t, int64_t>> ranges;
                 if (ok) {
-                    for (const GuardStep& gs : guards) {
-                        if (!collectBounds(gs.block->term.cond, gs.continueOnTaken,
-                                           td.idx, ri.expr, value, bounds, arch)) {
+                    for (const auto& alt : proven) {
+                        int64_t lo = 0, hi = -1;
+                        if (!boundsToIndexRange(alt, delta, lo, hi, arch)) {
                             ok = false;
                             break;
                         }
+                        ranges.push_back({lo, hi});
+                    }
+                    if (ok) {
+                        normalizeRanges(ranges);
+                        if (ranges.empty()) ok = false;
                     }
                 }
-                int64_t lo = 0, hi = -1;
-                if (ok) ok = boundsToIndexRange(bounds, delta, lo, hi, arch);
                 if (ok) {
                     // Leaf stability is needed from each guard's condition to
                     // the terminator: all guard bodies except the outermost
@@ -346,7 +556,7 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                         collapse.push_back({guards[i].block,
                             i + 1 < guards.size() ? guards[i + 1].block->start
                                                    : block.start});
-                    if (commitSwitch(lo, hi, defAddr, collapse, order, fw, false))
+                    if (commitSwitch(ranges, defAddr, collapse, order, fw, false))
                         continue;
                 }
             }
@@ -394,7 +604,7 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                         const std::vector<std::pair<const std::vector<Stmt>*, size_t>> fw = {
                             {&block.stmts,
                              static_cast<size_t>(targetDefIdx >= 0 ? targetDefIdx : 0)}};
-                        if (commitSwitch(0, m, guardDef, {}, {&block.stmts}, fw, autoDef))
+                        if (commitSwitch({{0, m}}, guardDef, {}, {&block.stmts}, fw, autoDef))
                             recoveredAny = true;
                     }
                 }

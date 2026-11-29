@@ -1160,6 +1160,19 @@ if(MINGW)
 endif()
 add_test(NAME dc_icall_resolve_tests COMMAND dc_icall_resolve_tests)
 
+# Disjoint proven-range switch recovery tests (src/passes/switch.cpp
+# Attempt B DNF guard bounds -> sparse case labels).
+add_executable(dc_switch_ranges_tests tests/switch_ranges_tests.cpp)
+target_link_libraries(dc_switch_ranges_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_switch_ranges_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_switch_ranges_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_switch_ranges_tests>")
+endif()
+add_test(NAME dc_switch_ranges_tests COMMAND dc_switch_ranges_tests)
+
 # Static archive (.a / .lib) parser tests (Phase 1 loader coverage):
 # synthetic in-code archives — normal members, "//" long names, BSD
 # "#1/" names, symbol tables, thin archives, and malformed inputs.

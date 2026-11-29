@@ -1,0 +1,352 @@
+// Disjoint proven-range switch recovery tests (src/passes/switch.cpp
+// Attempt B): guard conditions in disjunctive normal form prove UNION
+// sets like [0,3] U [8,11], which recover as sparse case labels over only
+// the proven table slots — unproven gap indices must fall to default and
+// must never be claimed as cases. Self-contained CHECK harness; built as
+// its own executable (dc_switch_ranges_tests).
+
+#include "dc/elf.hpp"
+#include "dc/ir.hpp"
+#include "dc/passes.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <set>
+#include <utility>
+#include <vector>
+
+namespace {
+
+int failures = 0;
+
+#define CHECK(condition)                                                          \
+    do {                                                                          \
+        if (!(condition)) {                                                       \
+            std::fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__,           \
+                         __LINE__, #condition);                                   \
+            ++failures;                                                           \
+        }                                                                         \
+    } while (false)
+
+using namespace dc;
+
+// Minimal ELF with a single allocated .rodata section holding the jump
+// table (same shape as tests/switch_tests.cpp's makeTableElf).
+ElfFile makeTableElf(uint32_t base, const std::vector<uint32_t>& words) {
+    const size_t rosize = words.size() * 4;
+    const size_t shstr_off = 52 + rosize;
+    const char* names = "\0.rodata\0.shstrtab\0";  // 19 bytes
+    const size_t shoff = (shstr_off + 19 + 3) & ~static_cast<size_t>(3);
+    std::vector<uint8_t> bytes(shoff + 120, 0);
+    const auto put16 = [&](size_t off, uint16_t v) {
+        bytes[off] = static_cast<uint8_t>(v);
+        bytes[off + 1] = static_cast<uint8_t>(v >> 8);
+    };
+    const auto put32 = [&](size_t off, uint32_t v) {
+        for (int i = 0; i < 4; ++i)
+            bytes[off + i] = static_cast<uint8_t>(v >> (8 * i));
+    };
+    bytes[0] = 0x7f; bytes[1] = 'E'; bytes[2] = 'L'; bytes[3] = 'F';
+    bytes[4] = 1; bytes[5] = 1; bytes[6] = 1;
+    put16(16, 2);     // ET_EXEC
+    put16(18, 243);   // EM_RISCV
+    put32(20, 1);
+    put32(32, static_cast<uint32_t>(shoff));
+    put16(40, 52);
+    put16(46, 40);
+    put16(48, 3);     // shnum
+    put16(50, 2);     // shstrndx
+    for (size_t i = 0; i < words.size(); ++i) put32(52 + 4 * i, words[i]);
+    for (int i = 0; i < 19; ++i) bytes[shstr_off + i] = static_cast<uint8_t>(names[i]);
+    // .rodata shdr: name=1 PROGBITS ALLOC addr=base off=52 size=rosize
+    put32(shoff + 40 + 0, 1); put32(shoff + 40 + 4, 1); put32(shoff + 40 + 8, 2);
+    put32(shoff + 40 + 12, base); put32(shoff + 40 + 16, 52);
+    put32(shoff + 40 + 20, static_cast<uint32_t>(rosize));
+    // .shstrtab shdr: name=9 STRTAB off=shstr_off size=19
+    put32(shoff + 80 + 0, 9); put32(shoff + 80 + 4, 3);
+    put32(shoff + 80 + 16, static_cast<uint32_t>(shstr_off));
+    put32(shoff + 80 + 20, 19);
+
+    const char* path = "dc_test_sw_ranges.elf";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    auto elfRes = ElfFile::load(path);
+    std::remove(path);
+    if (!elfRes)
+        std::fprintf(stderr, "makeTableElf load failed: %s\n",
+                     elfRes.error.c_str());
+    return elfRes.ok ? std::move(elfRes.value) : ElfFile{};
+}
+
+BasicBlock retBlock(int id, uint32_t start) {
+    BasicBlock b;
+    b.id = id;
+    b.start = start;
+    b.end = start + 8;
+    b.term.kind = TermKind::Return;
+    b.term.retVal = Expr::makeImm(0);
+    return b;
+}
+
+BasicBlock condBlock(int id, uint32_t start, ExprPtr cond, uint32_t target,
+                     uint32_t fallthrough, std::vector<int> succ) {
+    BasicBlock b;
+    b.id = id;
+    b.start = start;
+    b.end = start + 0x10;
+    b.term.kind = TermKind::CondJump;
+    b.term.cond = std::move(cond);
+    b.term.target = target;
+    b.term.fallthrough = fallthrough;
+    b.succ = std::move(succ);
+    return b;
+}
+
+// Dispatch block: `t3 = *(0x2000 + a0*4); goto *t3`.
+BasicBlock dispatchBlock(int id, uint32_t start, uint32_t end) {
+    BasicBlock b;
+    b.id = id;
+    b.start = start;
+    b.end = end;
+    ExprPtr addr = Expr::makeBin(
+        BinOp::Add, Expr::makeImm(0x2000),
+        Expr::makeBin(BinOp::Shl, Expr::makeReg(rv::A0), Expr::makeImm(2)));
+    b.stmts.push_back(Stmt::makeAssign(rv::T3, Expr::makeLoad(addr, 4, true)));
+    b.term.kind = TermKind::IndirectJump;
+    b.term.targetExpr = Expr::makeReg(rv::T3);
+    return b;
+}
+
+ExprPtr cmp(BinOp op, int64_t imm) {
+    return Expr::makeBin(op, Expr::makeReg(rv::A0), Expr::makeImm(imm));
+}
+
+ExprPtr andE(const ExprPtr& a, const ExprPtr& b) {
+    return Expr::makeBin(BinOp::And, a, b);
+}
+
+ExprPtr orE(const ExprPtr& a, const ExprPtr& b) {
+    return Expr::makeBin(BinOp::Or, a, b);
+}
+
+std::set<int64_t> caseValues(const Terminator& t) {
+    std::set<int64_t> s;
+    for (const auto& c : t.switchCases) s.insert(c.first);
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+// Fixture 1: single disjunctive guard proving [0,3] U [8,11].
+//
+//   G:  if (a0 <=u 3 || (a0 >=u 8 && a0 <=u 11)) goto D; else goto DEF
+//   D:  t3 = *(0x2000 + a0*4); goto *t3
+//
+// Table (12 slots): 0-3 -> case blocks C0..C3, 4-7 -> GAPX (a real block
+// leader that is NOT the default — a buggy contiguous read would claim
+// these as cases), 8-11 -> case blocks C8..C11.
+// ---------------------------------------------------------------------------
+Function makeDisjointFn() {
+    Function fn;
+    fn.name = "swdisjoint";
+    fn.address = 0x1000;
+    fn.size = 0x90;
+    fn.hasIndirectJump = true;
+
+    constexpr uint32_t G = 0x1000, D = 0x1010, DEF = 0x1060, GAPX = 0x1070;
+    constexpr uint32_t caseAddr[8] = {0x1020, 0x1028, 0x1030, 0x1038,
+                                      0x1040, 0x1048, 0x1050, 0x1058};
+
+    // a0 <=u 3  ||  (a0 >=u 8 && a0 <=u 11)
+    ExprPtr cond = orE(
+        cmp(BinOp::LeU, 3),
+        andE(cmp(BinOp::GeU, 8), cmp(BinOp::LeU, 11)));
+    fn.blocks.push_back(condBlock(0, G, cond, D, DEF, {1, 7}));
+    fn.blocks.push_back(dispatchBlock(1, D, 0x1020));
+    for (int i = 0; i < 8; ++i)
+        fn.blocks.push_back(retBlock(2 + i, caseAddr[i]));
+    fn.blocks.push_back(retBlock(10, DEF));
+    fn.blocks.push_back(retBlock(11, GAPX));
+    fn.entry = 0;
+    return fn;
+}
+
+void testDisjointRangesRecover() {
+    // Slots 0-3 and 8-11 hold the eight case bodies; gap slots 4-7 hold
+    // GAPX (0x1070), which must NOT become a case.
+    const std::vector<uint32_t> words = {
+        0x1020, 0x1028, 0x1030, 0x1038,   // cases 0-3
+        0x1070, 0x1070, 0x1070, 0x1070,   // gap -> non-default leader
+        0x1040, 0x1048, 0x1050, 0x1058,   // cases 8-11
+    };
+    auto elf = makeTableElf(0x2000, words);
+    auto fn = makeDisjointFn();
+    recoverSwitches(fn, elf);
+
+    const Terminator& t = fn.blocks[1].term;
+    CHECK(t.isSwitch);
+    CHECK(t.switchIndex && t.switchIndex->kind == Expr::Kind::Reg &&
+          t.switchIndex->reg == rv::A0);
+    CHECK(t.switchCases.size() == 8);
+    CHECK(t.switchDefault == 0x1060);
+    // Exactly the two proven runs: {0,1,2,3} and {8,9,10,11}.
+    CHECK(caseValues(t) ==
+          (std::set<int64_t>{0, 1, 2, 3, 8, 9, 10, 11}));
+    // No gap value is claimed and GAPX never appears as a target.
+    for (const auto& c : t.switchCases) {
+        CHECK(c.first < 4 || c.first > 7);
+        CHECK(c.second != 0x1070);
+    }
+    // The guard collapsed into an unconditional jump toward the dispatch.
+    CHECK(fn.blocks[0].term.kind == TermKind::Jump &&
+          fn.blocks[0].term.target == 0x1010);
+    // Idempotent.
+    recoverSwitches(fn, elf);
+    CHECK(fn.blocks[1].term.switchCases.size() == 8);
+}
+
+// Same fixture but the gap slots point at the DEFAULT arm: recovery must
+// still emit exactly the eight proven cases.
+void testDisjointRangesDefaultFilledGap() {
+    const std::vector<uint32_t> words = {
+        0x1020, 0x1028, 0x1030, 0x1038,
+        0x1060, 0x1060, 0x1060, 0x1060,   // gap -> default
+        0x1040, 0x1048, 0x1050, 0x1058,
+    };
+    auto elf = makeTableElf(0x2000, words);
+    auto fn = makeDisjointFn();
+    recoverSwitches(fn, elf);
+    const Terminator& t = fn.blocks[1].term;
+    CHECK(t.isSwitch);
+    CHECK(t.switchCases.size() == 8);
+    CHECK(caseValues(t) ==
+          (std::set<int64_t>{0, 1, 2, 3, 8, 9, 10, 11}));
+    CHECK(t.switchDefault == 0x1060);
+}
+
+// ---------------------------------------------------------------------------
+// Fixture 2: two-guard chain proving a contiguous interval — the classic
+// shape must keep working through the new interval-set path.
+//   G0: if (a0 <s 5) goto DEF;  G1: if (a0 >=s 9) goto DEF;  D: table[a0-5]
+// ---------------------------------------------------------------------------
+Function makeChainFn() {
+    Function fn;
+    fn.name = "swchain";
+    fn.address = 0x1000;
+    fn.size = 0x70;
+    fn.hasIndirectJump = true;
+
+    constexpr uint32_t G0 = 0x1000, G1 = 0x1010, D = 0x1020, DEF = 0x1050;
+    constexpr uint32_t caseAddr[4] = {0x1030, 0x1038, 0x1040, 0x1048};
+
+    fn.blocks.push_back(condBlock(0, G0, cmp(BinOp::Lt, 5), DEF, G1, {7, 1}));
+    fn.blocks.push_back(condBlock(1, G1, cmp(BinOp::Ge, 9), DEF, D, {7, 2}));
+
+    BasicBlock d = dispatchBlock(2, D, 0x1030);
+    // Rebuild the address with the biased index `a0 - 5`.
+    const ExprPtr idx = Expr::makeBin(BinOp::Sub, Expr::makeReg(rv::A0),
+                                    Expr::makeImm(5));
+    ExprPtr addr = Expr::makeBin(
+        BinOp::Add, Expr::makeImm(0x2000),
+        Expr::makeBin(BinOp::Shl, idx, Expr::makeImm(2)));
+    d.stmts.clear();
+    d.stmts.push_back(Stmt::makeAssign(rv::T3, Expr::makeLoad(addr, 4, true)));
+    fn.blocks.push_back(d);
+
+    for (int i = 0; i < 4; ++i)
+        fn.blocks.push_back(retBlock(3 + i, caseAddr[i]));
+    fn.blocks.push_back(retBlock(7, DEF));
+    fn.entry = 0;
+    return fn;
+}
+
+void testContiguousChainBaseline() {
+    const std::vector<uint32_t> words = {0x1030, 0x1038, 0x1040, 0x1048};
+    auto elf = makeTableElf(0x2000, words);
+    auto fn = makeChainFn();
+    recoverSwitches(fn, elf);
+    const Terminator& t = fn.blocks[2].term;
+    CHECK(t.isSwitch);
+    CHECK(t.switchCases.size() == 4);
+    CHECK(caseValues(t) == (std::set<int64_t>{5, 6, 7, 8}));
+    CHECK(t.switchDefault == 0x1050);
+    CHECK(fn.blocks[0].term.kind == TermKind::Jump &&
+          fn.blocks[0].term.target == 0x1010);
+    CHECK(fn.blocks[1].term.kind == TermKind::Jump &&
+          fn.blocks[1].term.target == 0x1020);
+}
+
+// ---------------------------------------------------------------------------
+// Reject paths: the proven set must stay all-or-nothing.
+// ---------------------------------------------------------------------------
+void testUnprovenRejects() {
+    const std::vector<uint32_t> words = {
+        0x1020, 0x1028, 0x1030, 0x1038,
+        0x1070, 0x1070, 0x1070, 0x1070,
+        0x1040, 0x1048, 0x1050, 0x1058,
+    };
+    // Guard constrains an unrelated register: proves nothing about a0.
+    {
+        auto elf = makeTableElf(0x2000, words);
+        auto fn = makeDisjointFn();
+        fn.blocks[0].term.cond = orE(
+            Expr::makeBin(BinOp::LeU, Expr::makeReg(rv::A1),
+                          Expr::makeImm(3)),
+            andE(Expr::makeBin(BinOp::GeU, Expr::makeReg(rv::A1),
+                               Expr::makeImm(8)),
+                 Expr::makeBin(BinOp::LeU, Expr::makeReg(rv::A1),
+                               Expr::makeImm(11))));
+        recoverSwitches(fn, elf);
+        CHECK(!fn.blocks[1].term.isSwitch);
+    }
+    // No guard at all: the dispatch has no conditional predecessor.
+    {
+        auto elf = makeTableElf(0x2000, words);
+        auto fn = makeDisjointFn();
+        fn.blocks.erase(fn.blocks.begin());
+        fn.blocks[0].id = 0;
+        recoverSwitches(fn, elf);
+        CHECK(!fn.blocks[0].term.isSwitch);
+    }
+    // Guard proves only a partial bound that leaves most of the table
+    // unproven AND the condition itself is not index-related at all
+    // (bare truthy test): still rejects.
+    {
+        auto elf = makeTableElf(0x2000, words);
+        auto fn = makeDisjointFn();
+        fn.blocks[0].term.cond = Expr::makeReg(rv::A1);
+        recoverSwitches(fn, elf);
+        CHECK(!fn.blocks[1].term.isSwitch);
+    }
+}
+
+// A disjunction where one alternative is unbounded above produces a
+// proven set too large to enumerate (>1024 slots): must reject rather
+// than claim the whole table.
+void testOversizedProvenSetRejects() {
+    auto elf = makeTableElf(0x2000, {0x1020});
+    auto fn = makeDisjointFn();
+    // a0 <=u 3 || a0 >=u 8  ->  [0,3] U [8, 0xFFFFFFFF]
+    fn.blocks[0].term.cond = orE(cmp(BinOp::LeU, 3), cmp(BinOp::GeU, 8));
+    recoverSwitches(fn, elf);
+    CHECK(!fn.blocks[1].term.isSwitch);
+}
+
+}  // namespace
+
+int main() {
+    testDisjointRangesRecover();
+    testDisjointRangesDefaultFilledGap();
+    testContiguousChainBaseline();
+    testUnprovenRejects();
+    testOversizedProvenSetRejects();
+    if (failures != 0) {
+        std::fprintf(stderr, "%d switch-ranges test(s) failed\n", failures);
+        return 1;
+    }
+    std::printf("switch_ranges_tests: all checks passed\n");
+    return 0;
+}
