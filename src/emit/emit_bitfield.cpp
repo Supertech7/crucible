@@ -51,6 +51,80 @@ const ExprPtr* bitContainer(const ExprPtr& x, const BitTempLookup* temps) {
 }
 
 
+// Imm operand as u32, or nullopt for non-Imm expressions.
+std::optional<uint32_t> immU32(const ExprPtr& x) {
+    if (x && x->kind == Expr::Kind::Imm)
+        return static_cast<uint32_t>(x->imm);
+    return std::nullopt;
+}
+
+
+// Follows a register through qualified value temps to its defining
+// expression (depth-capped; value-temp defs never mention other temp
+// candidates, so chains cannot form — the cap is just defensive).
+ExprPtr resolveValueTemp(const ExprPtr& x, const BitTempLookup* temps) {
+    ExprPtr cur = x;
+    for (int d = 0; d < 8 && cur && cur->kind == Expr::Kind::Reg && temps;
+         ++d) {
+        const ExprPtr* ep = temps->valueTemp(cur->reg);
+        if (!ep) break;
+        cur = *ep;
+    }
+    return cur;
+}
+
+
+// Matches `lhs >> n` extract idioms where `lhs` may hide qualified value
+// temps and nested logical shifts: `(t) >> n` with `t = E` observes
+// `(E) >> n`, and `(w >> a) >> b` == `w >> (a + b)`. Returns the
+// container-bit range [lo, hi] (always zero-extending) or nullopt.
+std::optional<BitExtract> matchShrExtract(const ExprPtr& lhs, int n,
+                                        const BitTempLookup* temps) {
+    ExprPtr m = lhs;
+    int shift = n;
+    for (int d = 0; d < 8; ++d) {
+        if (m->kind == Expr::Kind::Reg && temps) {
+            if (const ExprPtr* ep = temps->valueTemp(m->reg)) {
+                m = *ep;
+                continue;
+            }
+        }
+        if (m->kind == Expr::Kind::Bin && m->binOp == BinOp::Shr) {
+            const auto n2 = immU32(m->rhs);
+            if (n2 && shift + static_cast<int>(*n2) <= 31) {
+                shift += static_cast<int>(*n2);
+                m = m->lhs;
+                continue;
+            }
+        }
+        break;
+    }
+    if (shift < 1 || shift > 31) return std::nullopt;
+    // `(L & M) >> shift`: M's set bits at positions >= shift must form a
+    // contiguous run [shift, shift+k); bits below shift are shifted out
+    // and do not matter.
+    if (m->kind == Expr::Kind::Bin && m->binOp == BinOp::And) {
+        auto parts = andImmParts(m);
+        if (parts) {
+            const ExprPtr core = resolveValueTemp(parts->first, temps);
+            if (const ExprPtr* lp = bitContainer(core, temps)) {
+                const uint32_t fm = parts->second;
+                const uint32_t shifted = fm >> shift;
+                int k = 0;
+                if (lowOnesMask(shifted, k) &&
+                    static_cast<uint64_t>(k) + shift <= 32)
+                    return BitExtract{*lp, shift, shift + k - 1};
+            }
+        }
+    }
+    // Bare `L >> shift`: the logical shift fills zeros, so the result is
+    // exactly bits [shift, 31] of the container.
+    if (const ExprPtr* lp = bitContainer(m, temps))
+        return BitExtract{*lp, shift, 31};
+    return std::nullopt;
+}
+
+
 // Recognizes bitfield extract idioms on an expression:
 //   (x >> n) & ((1<<k)-1)     -> bits [n, n+k), zero-extended
 //   x & ((1<<k)-1)            -> bits [0, k), zero-extended
@@ -58,8 +132,8 @@ const ExprPtr* bitContainer(const ExprPtr& x, const BitTempLookup* temps) {
 //   x >> n (bare logical shr)-> bits [n, 31]  (x's high bits only)
 //   (x << s) >>s s            -> bits [0, 31-s], SIGN-extended
 // The container must be a Load node (or a qualified load temp resolving
-// to one); callers verify it lands on a recovered struct field. Anything
-// else returns nullopt.
+// to one); qualified value temps are seen through wherever a register
+// sits in container/value position. Anything else returns nullopt.
 std::optional<BitExtract> matchBitExtract(const ExprPtr& e,
                                            const BitTempLookup* temps) {
     if (!e || e->kind != Expr::Kind::Bin) return std::nullopt;
@@ -80,15 +154,37 @@ std::optional<BitExtract> matchBitExtract(const ExprPtr& e,
         } else {
             return std::nullopt;
         }
+        // See through qualified value temps and fold nested `& imm`
+        // masks: `(t & m)` where `t = E` observes `(E & m)`, and
+        // `(y & m1) & m2` observes `y & (m1 & m2)`.
+        for (int d = 0; d < 8; ++d) {
+            if (auto ap = andImmParts(x)) {
+                mask &= ap->second;
+                x = ap->first;
+                continue;
+            }
+            if (x->kind == Expr::Kind::Reg && temps) {
+                if (const ExprPtr* ep = temps->valueTemp(x->reg)) {
+                    x = *ep;
+                    continue;
+                }
+            }
+            break;
+        }
         int k = 0;
         if (!lowOnesMask(mask, k)) return std::nullopt;
         if (x->kind == Expr::Kind::Bin && x->binOp == BinOp::Shr) {
             const auto n = immOf(x->rhs);
-            const ExprPtr* lp = n ? bitContainer(x->lhs, temps) : nullptr;
-            if (!n || *n < 1 || *n > 31 || !lp)
-                return std::nullopt;
-            return BitExtract{*lp, static_cast<int>(*n),
-                              static_cast<int>(*n) + k - 1};
+            if (!n || *n < 1 || *n > 31) return std::nullopt;
+            // `(X >> n) & (2^k - 1)` keeps the low k bits of the shifted
+            // value: container bits [lo, lo + min(k, width) - 1].
+            if (auto r = matchShrExtract(x->lhs, static_cast<int>(*n),
+                                         temps)) {
+                const int keep =
+                    std::min(k, r->hi - r->lo + 1);
+                return BitExtract{r->load, r->lo, r->lo + keep - 1};
+            }
+            return std::nullopt;
         }
         if (const ExprPtr* lp = bitContainer(x, temps))
             return BitExtract{*lp, 0, k - 1};
@@ -97,29 +193,7 @@ std::optional<BitExtract> matchBitExtract(const ExprPtr& e,
     if (e->binOp == BinOp::Shr) {
         const auto n = immOf(e->rhs);
         if (!n || *n < 1 || *n > 31) return std::nullopt;
-        // `(L & (M << n)) >> n`: the mask sits at the field's bit position.
-        const ExprPtr& m = e->lhs;
-        if (m->kind == Expr::Kind::Bin && m->binOp == BinOp::And) {
-            auto parts = andImmParts(m);
-            if (parts) {
-                if (const ExprPtr* lp =
-                        bitContainer(parts->first, temps)) {
-                    const uint32_t fm = parts->second;
-                    const uint32_t low = (uint32_t(1) << *n) - 1;
-                    const uint32_t shifted = fm >> *n;
-                    int k = 0;
-                    if ((fm & low) == 0 && lowOnesMask(shifted, k) &&
-                        static_cast<uint64_t>(k) + *n <= 32)
-                        return BitExtract{*lp, static_cast<int>(*n),
-                                          static_cast<int>(*n) + k - 1};
-                }
-            }
-        }
-        // Bare `L >> n`: the logical shift fills zeros, so the result is
-        // exactly bits [n, 31] of the container.
-        if (const ExprPtr* lp = bitContainer(m, temps))
-            return BitExtract{*lp, static_cast<int>(*n), 31};
-        return std::nullopt;
+        return matchShrExtract(e->lhs, static_cast<int>(*n), temps);
     }
     if (e->binOp == BinOp::Sar) {
         // `(x << s) >>s s`: sign-extension idiom. The logical left shift
@@ -195,6 +269,11 @@ bool exprFitsMask(const ExprPtr& v, uint32_t fieldMask,
         if (!lowOnesMask(fieldMask, k)) return false;
         return ex->hi - ex->lo + 1 <= k;
     }
+    // Qualified value temp: `t = E` fits exactly when E does.
+    if (v->kind == Expr::Kind::Reg && temps) {
+        if (const ExprPtr* ep = temps->valueTemp(v->reg))
+            return exprFitsMask(*ep, fieldMask, temps, depth + 1);
+    }
     return false;
 }
 
@@ -228,6 +307,13 @@ std::optional<BitInsert> matchBitInsert(const ExprPtr& e, const ExprPtr& addr,
             !sameExpr((*lp)->lhs, addr))
             continue;
         auto sh = insertShape(inserted);
+        if (!sh && temps) {
+            // Value temp: `t = E` supplies the inserted bits — match E's
+            // shape (its value expression is what the member store
+            // prints, proven stable by the temp's qualification).
+            const ExprPtr resolved = resolveValueTemp(inserted, temps);
+            if (resolved != inserted) sh = insertShape(resolved);
+        }
         if (!sh) continue;
         // The preserve mask's zero bits are exactly the field's bit range:
         // fm = ~pm must be a contiguous run starting at sh->n.
@@ -354,7 +440,7 @@ bool noteExtractSign(BitRangeAcc& acc, bool signExt) {
 void scanBitfieldExpr(const ExprPtr& e, StructMap& structs,
                       BitfieldScan& scan, const BitTempLookup* temps,
                       const FrameSlots* slots, int depth,
-                      const ArchInfo& arch) {
+                      const ArchInfo& arch, bool tempDefLoads) {
     if (!e || depth > 24) return;
     if (e->kind == Expr::Kind::Bin) {
         if (auto ex = matchBitExtract(e, temps)) {
@@ -384,37 +470,54 @@ void scanBitfieldExpr(const ExprPtr& e, StructMap& structs,
                 // The container load is consumed; only its address may
                 // hide further accesses.
                 scanBitfieldExpr(ex->load->lhs, structs, scan, temps,
-                                 slots, depth + 1, arch);
+                                 slots, depth + 1, arch, tempDefLoads);
                 return;
             }
         }
-        scanBitfieldExpr(e->lhs, structs, scan, temps, slots, depth + 1, arch);
-        scanBitfieldExpr(e->rhs, structs, scan, temps, slots, depth + 1, arch);
+        scanBitfieldExpr(e->lhs, structs, scan, temps, slots, depth + 1,
+                         arch, tempDefLoads);
+        scanBitfieldExpr(e->rhs, structs, scan, temps, slots, depth + 1,
+                         arch, tempDefLoads);
         return;
     }
     if (e->kind == Expr::Kind::Un) {
-        scanBitfieldExpr(e->lhs, structs, scan, temps, slots, depth + 1, arch);
+        scanBitfieldExpr(e->lhs, structs, scan, temps, slots, depth + 1,
+                         arch, tempDefLoads);
         return;
     }
     if (e->kind == Expr::Kind::Select || e->kind == Expr::Kind::Fma) {
-        scanBitfieldExpr(e->lhs, structs, scan, temps, slots, depth + 1, arch);
-        scanBitfieldExpr(e->rhs, structs, scan, temps, slots, depth + 1, arch);
-        scanBitfieldExpr(e->selElse, structs, scan, temps, slots, depth + 1, arch);
+        scanBitfieldExpr(e->lhs, structs, scan, temps, slots, depth + 1,
+                         arch, tempDefLoads);
+        scanBitfieldExpr(e->rhs, structs, scan, temps, slots, depth + 1,
+                         arch, tempDefLoads);
+        scanBitfieldExpr(e->selElse, structs, scan, temps, slots,
+                         depth + 1, arch, tempDefLoads);
         return;
     }
     if (e->kind == Expr::Kind::Load) {
         uint32_t base = 0;
         int64_t off = 0;
         if (structFieldAt(structs, e->lhs, e->width, base, off, arch)) {
-            scan.byBase[base][off].plain = true;
+            // Inside a qualified value temp's defining expr the load is
+            // consumed by the temp (uses re-read through member
+            // accesses), so it records tempDef rather than plain —
+            // exactly like a load temp's defining load.
+            if (tempDefLoads)
+                scan.byBase[base][off].tempDef = true;
+            else
+                scan.byBase[base][off].plain = true;
         } else if (!e->fpSize &&
                    frameContainerKey(structs, slots, e->lhs, e->width,
                                      base, off, arch)) {
             auto& oi = scan.byBase[base][off];
             noteFrameWidth(oi, e->width);
-            oi.plain = true;
+            if (tempDefLoads)
+                oi.tempDef = true;
+            else
+                oi.plain = true;
         }
-        scanBitfieldExpr(e->lhs, structs, scan, temps, slots, depth + 1, arch);
+        scanBitfieldExpr(e->lhs, structs, scan, temps, slots, depth + 1,
+                         arch, tempDefLoads);
         return;
     }
 }
@@ -455,6 +558,18 @@ void scanBitfieldStmt(const Stmt& stmt, StructMap& structs,
                                          temps, slots, 0, arch);
                         break;
                     }
+                }
+            }
+            // Qualified value temp: the defining expr's container loads
+            // are consumed by the temp — its (barrier-checked) uses
+            // re-read them through bitfield member accesses, so they
+            // record tempDef rather than plain, like a load temp's def.
+            if (temps && temps->vflat && stmt.value) {
+                const auto vit = temps->vflat->find(stmt.dst);
+                if (vit != temps->vflat->end()) {
+                    scanBitfieldExpr(stmt.value, structs, scan, temps,
+                                     slots, 0, arch, true);
+                    break;
                 }
             }
             scanBitfieldExpr(stmt.value, structs, scan, temps, slots, 0, arch);
@@ -1366,12 +1481,294 @@ ChainScan collectChainTemps(const Function& fn, StructMap& structs,
 }
 
 
+// ---- Value-temp splitting -------------------------------------------------
+// Bitfield idioms often compute the inserted/extracted value in a separate
+// statement: `t = x & mask; *p = (w & ~mask) | (t << n)` or
+// `t = w & maskAtN; y = (t >> n) & fieldMask`. The register `t` is defined
+// exactly once by an Assign whose expr is not a container load, so the
+// load/chain temp machinery cannot see through it — today the matcher
+// hits a bare `Reg` leaf and the whole container vetoes back to a byte
+// field.
+//
+// A "value temp" qualifies under the same veto discipline as load temps:
+// every use a bitfield matcher could resolve through the register (an
+// "exposed" use — the matchers look through `t` to `t`'s defining expr)
+// must sit in the definition's block after it with no memory-writing
+// statement and no redefinition of any register the defining expr
+// mentions in between. The last check matters because a resolved insert
+// prints the defining expr's registers/loads at the use site: they must
+// still hold definition-time values. Plain (non-exposed) uses just read
+// the register and are always safe.
+//
+// Transitivity is excluded by construction: a candidate's defining expr
+// may not mention ANY single-definition-Assign register (the "temp-shaped"
+// set — load temps, chain update temps, and other value temps all have
+// that shape). Otherwise a use of `t2 = (t1 & m)` could expose `t1`'s
+// container without `t1`'s own barrier validation ever seeing it. With
+// the restriction every qualified temp is independent: its exposed uses
+// are exactly the uses that name it, and per-temp window checks compose
+// correctly.
+
+// Saturating node count for the qualification size bound.
+int exprCost(const ExprPtr& e, int depth) {
+    if (!e || depth > 24) return 0;
+    int c = 1;
+    switch (e->kind) {
+        case Expr::Kind::Bin:
+            c += exprCost(e->lhs, depth + 1) + exprCost(e->rhs, depth + 1);
+            break;
+        case Expr::Kind::Un:
+        case Expr::Kind::Load:
+            c += exprCost(e->lhs, depth + 1);
+            break;
+        case Expr::Kind::Select:
+        case Expr::Kind::Fma:
+            c += exprCost(e->lhs, depth + 1) +
+                 exprCost(e->rhs, depth + 1) +
+                 exprCost(e->selElse, depth + 1);
+            break;
+        default:
+            break;
+    }
+    return c > 64 ? 64 : c;
+}
+
+
+// Every Reg leaf in `e`.
+void collectExprRegs(const ExprPtr& e, std::unordered_set<uint32_t>& out,
+                     int depth = 0) {
+    if (!e || depth > 24) return;
+    switch (e->kind) {
+        case Expr::Kind::Reg:
+            out.insert(e->reg);
+            return;
+        case Expr::Kind::Bin:
+            collectExprRegs(e->lhs, out, depth + 1);
+            collectExprRegs(e->rhs, out, depth + 1);
+            return;
+        case Expr::Kind::Un:
+        case Expr::Kind::Load:
+            collectExprRegs(e->lhs, out, depth + 1);
+            return;
+        case Expr::Kind::Select:
+        case Expr::Kind::Fma:
+            collectExprRegs(e->lhs, out, depth + 1);
+            collectExprRegs(e->rhs, out, depth + 1);
+            collectExprRegs(e->selElse, out, depth + 1);
+            return;
+        default:
+            return;
+    }
+}
+
+
+// Reg leaves of a statement's evaluated expressions (same positions
+// collectStmtRegUsePos walks, without the position bookkeeping).
+void exprRegLeaves(const ExprPtr& e, std::vector<uint32_t>& out,
+                   int depth = 0) {
+    if (!e || depth > 24) return;
+    switch (e->kind) {
+        case Expr::Kind::Reg:
+            out.push_back(e->reg);
+            return;
+        case Expr::Kind::Bin:
+            exprRegLeaves(e->lhs, out, depth + 1);
+            exprRegLeaves(e->rhs, out, depth + 1);
+            return;
+        case Expr::Kind::Un:
+        case Expr::Kind::Load:
+            exprRegLeaves(e->lhs, out, depth + 1);
+            return;
+        case Expr::Kind::Select:
+        case Expr::Kind::Fma:
+            exprRegLeaves(e->lhs, out, depth + 1);
+            exprRegLeaves(e->rhs, out, depth + 1);
+            exprRegLeaves(e->selElse, out, depth + 1);
+            return;
+        default:
+            return;
+    }
+}
+
+
+void stmtRegLeaves(const Stmt& stmt, std::vector<uint32_t>& out) {
+    switch (stmt.kind) {
+        case StmtKind::Assign:
+            exprRegLeaves(stmt.value, out);
+            break;
+        case StmtKind::Store:
+            exprRegLeaves(stmt.addr, out);
+            exprRegLeaves(stmt.value, out);
+            exprRegLeaves(stmt.mask, out);
+            break;
+        case StmtKind::Call:
+            exprRegLeaves(stmt.callee, out);
+            for (const auto& a : stmt.args) exprRegLeaves(a, out);
+            break;
+        default:
+            break;
+    }
+}
+
+
+// One use of a value-temp candidate: a statement position (sp set, stmt
+// is the index) or a terminator expression (stmt == -1, term set).
+struct VTempUse {
+    int block = 0;
+    int stmt = -1;
+    const Stmt* sp = nullptr;
+    ExprPtr term;
+};
+
+
+// Qualifies value temps (see the block comment above). `temps` is the
+// final load/chain temp map; candidates already in it are skipped.
+LoadTempMap collectValueTemps(const Function& fn,
+                              const LoadTempMap& temps,
+                              const ArchInfo& arch) {
+    LoadTempMap vtemps;
+    // Pass 1: definition counts and single-Assign positions (same
+    // collectStmtDefs model as collectLoadTemps/collectChainTemps).
+    std::unordered_map<uint32_t, int> defCount;
+    std::unordered_map<uint32_t, std::pair<int, int>> defPos;
+    for (size_t b = 0; b < fn.blocks.size(); ++b) {
+        const auto& blk = fn.blocks[b];
+        for (size_t i = 0; i < blk.stmts.size(); ++i) {
+            const Stmt& s = blk.stmts[i];
+            std::unordered_set<uint32_t> defs;
+            collectStmtDefs(s, defs);
+            for (uint32_t r : defs) ++defCount[r];
+            if (s.kind == StmtKind::Assign)
+                defPos[s.dst] = {static_cast<int>(b),
+                                 static_cast<int>(i)};
+        }
+    }
+    // Temp-shaped registers: exactly one definition, an Assign. See the
+    // block comment for why candidate exprs may not mention them.
+    std::unordered_set<uint32_t> tempShaped;
+    for (const auto& [reg, pos] : defPos)
+        if (defCount[reg] == 1) tempShaped.insert(reg);
+    struct Cand {
+        uint32_t reg = 0;
+        int block = -1, stmt = -1;
+        ExprPtr expr;
+        std::unordered_set<uint32_t> regs;
+    };
+    std::vector<Cand> cands;
+    LoadTempMap candMap;  // over-approximation for exposure tests
+    for (const auto& [reg, pos] : defPos) {
+        if (defCount[reg] != 1 || temps.count(reg)) continue;
+        const Stmt& s = fn.blocks[pos.first].stmts[pos.second];
+        if (!s.value || s.dst == arch.conv.zeroReg ||
+            s.dst == arch.conv.stackPointer || arch.regs.isFp(s.dst))
+            continue;
+        if (exprCost(s.value, 0) > 48) continue;
+        std::unordered_set<uint32_t> rs;
+        collectExprRegs(s.value, rs);
+        bool wrapsTemp = false;
+        for (uint32_t r : rs) {
+            if (tempShaped.count(r)) {
+                wrapsTemp = true;
+                break;
+            }
+        }
+        if (wrapsTemp) continue;
+        cands.push_back(Cand{reg, pos.first, pos.second, s.value,
+                             std::move(rs)});
+        candMap.emplace(reg, s.value);
+    }
+    if (cands.empty()) return vtemps;
+    const BitTempLookup candLookup{&temps, nullptr, &candMap};
+    // Per-block memory barriers and per-statement def sets for the
+    // (def, use) window checks.
+    std::vector<std::vector<char>> barriers(fn.blocks.size());
+    std::vector<std::vector<std::unordered_set<uint32_t>>> stmtDefs(
+        fn.blocks.size());
+    for (size_t b = 0; b < fn.blocks.size(); ++b) {
+        const auto& blk = fn.blocks[b];
+        barriers[b].assign(blk.stmts.size(), 0);
+        stmtDefs[b].resize(blk.stmts.size());
+        for (size_t i = 0; i < blk.stmts.size(); ++i) {
+            barriers[b][i] = bitMemBarrier(blk.stmts[i]) ? 1 : 0;
+            collectStmtDefs(blk.stmts[i], stmtDefs[b][i]);
+        }
+    }
+    // Use positions for every candidate in one pass over the function.
+    std::unordered_map<uint32_t, std::vector<VTempUse>> uses;
+    for (size_t b = 0; b < fn.blocks.size(); ++b) {
+        const auto& blk = fn.blocks[b];
+        for (size_t i = 0; i < blk.stmts.size(); ++i) {
+            std::vector<uint32_t> rs;
+            stmtRegLeaves(blk.stmts[i], rs);
+            for (uint32_t r : rs) {
+                if (candMap.count(r))
+                    uses[r].push_back(
+                        VTempUse{static_cast<int>(b), static_cast<int>(i),
+                                 &blk.stmts[i], ExprPtr{}});
+            }
+        }
+        const Terminator& t = blk.term;
+        std::vector<ExprPtr> texprs{t.cond, t.targetExpr, t.retVal,
+                                    t.switchIndex};
+        texprs.insert(texprs.end(), t.tailArgs.begin(), t.tailArgs.end());
+        for (const auto& e : texprs) {
+            if (!e) continue;
+            std::vector<uint32_t> rs;
+            exprRegLeaves(e, rs);
+            for (uint32_t r : rs) {
+                if (candMap.count(r))
+                    uses[r].push_back(
+                        VTempUse{static_cast<int>(b), -1, nullptr, e});
+            }
+        }
+    }
+    // Validate each candidate: every EXPOSED use must be in the def's
+    // block after the def, with no memory barrier and no redefinition of
+    // a register the defining expr mentions in between.
+    for (const auto& c : cands) {
+        const auto uit = uses.find(c.reg);
+        if (uit == uses.end()) continue;  // unused: nothing to qualify
+        const int nStmts =
+            static_cast<int>(fn.blocks[c.block].stmts.size());
+        bool ok = true;
+        for (const VTempUse& u : uit->second) {
+            const bool exposed =
+                u.stmt >= 0 ? stmtExposesTemp(*u.sp, c.reg, candLookup)
+                            : exprExposesTemp(u.term, c.reg, candLookup);
+            if (!exposed) continue;
+            if (u.block != c.block ||
+                (u.stmt >= 0 && u.stmt <= c.stmt)) {
+                ok = false;
+                break;
+            }
+            const int hi = u.stmt >= 0 ? u.stmt : nStmts;
+            for (int k = c.stmt + 1; k < hi && ok; ++k) {
+                if (barriers[c.block][static_cast<size_t>(k)]) {
+                    ok = false;
+                    break;
+                }
+                for (uint32_t d : stmtDefs[c.block][static_cast<size_t>(k)]) {
+                    if (c.regs.count(d)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!ok) break;
+        }
+        if (ok) vtemps.emplace(c.reg, c.expr);
+    }
+    return vtemps;
+}
+
+
 void recoverBitfields(const Function& fn, StructMap& structs,
                       const FrameSlots* slots, const ArchInfo& arch) {
     LoadTempMap temps = collectLoadTemps(fn, structs, slots, arch);
     const ChainScan chains =
         collectChainTemps(fn, structs, slots, temps, arch);
-    const BitTempLookup tlookup{&temps, nullptr};
+    const LoadTempMap vtemps = collectValueTemps(fn, temps, arch);
+    const BitTempLookup tlookup{&temps, nullptr, &vtemps};
     BitfieldScan scan;
     for (size_t b = 0; b < fn.blocks.size(); ++b) {
         const auto& blk = fn.blocks[b];
@@ -1584,6 +1981,15 @@ void recoverBitfields(const Function& fn, StructMap& structs,
         sd.bitfields = std::move(groups);
     }
     buildFrameBitfieldGroups(scan, structs);
+    // Publish qualified value temps to every struct: they are
+    // function-wide (a temp's defining expr may load from several
+    // containers), so the printer's per-struct lookup finds them no
+    // matter which struct the temp's uses target.
+    if (!vtemps.empty()) {
+        for (auto& [b, sd] : structs) {
+            for (const auto& [r, e] : vtemps) sd.valueTemps.emplace(r, e);
+        }
+    }
 }
 
 

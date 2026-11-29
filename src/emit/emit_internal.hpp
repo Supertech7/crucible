@@ -260,6 +260,12 @@ struct StructDef {
     // `Reg -> Load` for extract/insert idiom matching without signature
     // changes. Maps are disjoint across structs (a temp has one load).
     LoadTempMap loadTemps;
+    // Qualified value temps (reg -> single defining expression) for the
+    // bitfield matchers' value-temp splitting (see LoadTempMap). Unlike
+    // loadTemps these are function-wide, not per-container: every struct
+    // carries the same set so the printer's per-struct lookup resolves a
+    // temp no matter which container the temp's own loads target.
+    LoadTempMap valueTemps;
     // Frame-slot (stack object) aggregate synthesized by the frame
     // bitfield pass: accesses through `reg + frameAnchor + group.offset`
     // (e.g. `s0 - 20` -> reg=s0, frameAnchor=-20) print as bitfield member
@@ -278,6 +284,10 @@ using StructMap = std::unordered_map<uint32_t, StructDef>;
 struct BitTempLookup {
     const LoadTempMap* flat = nullptr;
     const StructMap* byStruct = nullptr;
+    // Qualified value temps for the recovery scan (reg -> defining
+    // expression). The emitter reaches the same temps through
+    // StructDef::valueTemps instead.
+    const LoadTempMap* vflat = nullptr;
     const ExprPtr* operator()(uint32_t reg) const {
         if (flat) {
             const auto it = flat->find(reg);
@@ -287,6 +297,21 @@ struct BitTempLookup {
             for (const auto& [base, sd] : *byStruct) {
                 const auto it = sd.loadTemps.find(reg);
                 if (it != sd.loadTemps.end()) return &it->second;
+            }
+        }
+        return nullptr;
+    }
+    // Resolves a value temp to its single defining expression: the flat
+    // scan map first, then every struct's valueTemps (the emitter path).
+    const ExprPtr* valueTemp(uint32_t reg) const {
+        if (vflat) {
+            const auto it = vflat->find(reg);
+            if (it != vflat->end()) return &it->second;
+        }
+        if (byStruct) {
+            for (const auto& [base, sd] : *byStruct) {
+                const auto it = sd.valueTemps.find(reg);
+                if (it != sd.valueTemps.end()) return &it->second;
             }
         }
         return nullptr;
@@ -399,7 +424,8 @@ bool noteExtractSign(BitRangeAcc& acc, bool signExt);
 void scanBitfieldExpr(const ExprPtr& e, StructMap& structs,
                       BitfieldScan& scan, const BitTempLookup* temps,
                       const FrameSlots* slots, int depth = 0,
-                      const ArchInfo& arch = rv32Arch());
+                      const ArchInfo& arch = rv32Arch(),
+                      bool tempDefLoads = false);
 void scanBitfieldStmt(const Stmt& stmt, StructMap& structs,
                       BitfieldScan& scan, const BitTempLookup* temps,
                       const FrameSlots* slots,
