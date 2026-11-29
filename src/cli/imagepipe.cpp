@@ -1011,6 +1011,9 @@ int runImagePipeline(const CliOptions& opt,
         printEntropyReport(view);
         return 0;
     }
+    if (!opt.unpackEntry.empty()) {
+        return runUnpackCli(opt, view);
+    }
     if (opt.listObjects) {
         std::vector<const ElfSymbol*> objects;
         for (const auto& sym : view.objects()) objects.push_back(&sym);

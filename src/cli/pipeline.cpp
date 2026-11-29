@@ -471,6 +471,10 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         return 0;
     }
 
+    if (!opt.unpackEntry.empty()) {
+        return runUnpackCli(opt, *elf);
+    }
+
     if (listObjects) {
         std::vector<const dc::ElfSymbol*> objects;
         for (const auto& sym : elf->objects()) objects.push_back(&sym);

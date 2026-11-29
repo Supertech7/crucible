@@ -165,6 +165,7 @@ add_executable(riscv-decomp
     src/cli/reproj.cpp
     src/cli/dbemit.cpp
     src/cli/pdbpipe.cpp
+    src/cli/unpackcli.cpp
 )
 # dc_x86 is linked so --image can decompile x86-64 BinaryImages and
 # dc_arm for AArch64 Mach-O/PE images: each backend self-registers with
@@ -174,7 +175,8 @@ add_executable(riscv-decomp
 # execution engines behind --image --emulate/--gdb (defined later in this
 # file; CMake resolves target names at generate time).
 target_link_libraries(riscv-decomp PRIVATE dc dc_x86 dc_arm dc_arm_emu
-                                        dc_x64_emu dc_rv64_emu dc_gdbemu)
+                                        dc_x64_emu dc_rv64_emu dc_gdbemu
+                                        dc_unpack)
 
 if(MINGW)
     # Keep the tools self-contained when built with the MinGW toolchain.
@@ -335,6 +337,12 @@ if(Python3_Interpreter_FOUND)
     # --entropy prints a packed/encrypted-region report instead of pseudo-C.
     add_test(NAME entropy_report COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_entropy.py --decomp $<TARGET_FILE:riscv-decomp> --elf ${DC_FIXTURE})
     set_tests_properties(entropy_report PROPERTIES
+        FIXTURES_REQUIRED sample_elf)
+
+    # --unpack runs bounded emulation at a fixture function entry and
+    # reports stop reason/steps/writes on stderr (0x1018 = sum_to).
+    add_test(NAME unpack_report COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_unpack.py --decomp $<TARGET_FILE:riscv-decomp> --elf ${DC_FIXTURE} --entry 0x1018)
+    set_tests_properties(unpack_report PROPERTIES
         FIXTURES_REQUIRED sample_elf)
 
     # --progress reports per-function build order on stderr only.
@@ -2314,3 +2322,29 @@ target_include_directories(dc_rv64_emu PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/dc_arch/include)
 target_link_libraries(dc_rv64_emu PUBLIC dc_arch)
+
+# ===========================================================================
+# Bounded-emulation unpacking (src/unpack.cpp, include/dc/unpack.hpp):
+# maps a ProgramView's SHF_ALLOC sections into Rv64Emu/X64Emu/Arm64Emu (or
+# dc::Emulator for RV32 ElfFile views) and single-steps a caller-chosen
+# entry under a hard budget, harvesting memory-write intervals or a
+# post-run region dump. Own library for the same static-lib-cycle reason
+# as dc_gdbemu: it instantiates all three emu engines, which reach back
+# into dc through dc_arch/dc_x86/dc_arm. Self-contained EOF block.
+# ===========================================================================
+add_library(dc_unpack STATIC src/unpack.cpp)
+target_include_directories(dc_unpack PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/dc_arch/include)
+target_link_libraries(dc_unpack PUBLIC dc_arm_emu dc_x64_emu dc_rv64_emu)
+
+add_executable(dc_unpack_tests tests/unpack_tests.cpp)
+target_link_libraries(dc_unpack_tests PRIVATE dc_unpack)
+if(MINGW)
+    target_link_options(dc_unpack_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_unpack_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_unpack_tests>")
+endif()
+add_test(NAME dc_unpack_tests COMMAND dc_unpack_tests)

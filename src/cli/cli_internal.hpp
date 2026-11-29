@@ -374,6 +374,17 @@ struct CliOptions {
     // image's allocated file-backed sections (packed/encrypted-region
     // detection) instead of decompiling. See printEntropyReport.
     bool entropyReport = false;
+    // --unpack ENTRY: bounded-emulate the code at ENTRY (hex 0x../dec)
+    // under the instruction engines and report the stop reason, step
+    // count, and captured memory writes. --unpack-dump ADDR:SIZE
+    // snapshots that region post-run; --unpack-out FILE writes the dump
+    // bytes (otherwise a capped hex dump goes to stderr);
+    // --unpack-max-steps N overrides the instruction budget.
+    // See runUnpackCli in unpackcli.cpp.
+    std::string unpackEntry;
+    std::string unpackDump;
+    std::string unpackOut;
+    std::string unpackMaxSteps;
     std::string jobsArg;
     std::string depthArg;
     bool jobsSet = false;
@@ -699,6 +710,11 @@ bool loadSigCorpusFile(const std::string& path, dc::SigCorpus& out,
 // or a corpus-build failure returns 1; zero exported signatures is a
 // stderr warning, not an error. Returns a process exit code.
 int runSigBuildExport(const CliOptions& opt, const dc::ProgramView& view);
+
+// --unpack CLI: bounded emulation of a caller-chosen entry under the
+// instruction engines (dc/unpack.hpp). Prints a stderr report; returns
+// process-style exit code (0 ok / 1 usage-or-engine failure).
+int runUnpackCli(const CliOptions& opt, const dc::ProgramView& view);
 // "sig: FILE: N sigs (M for arch X)" — the corpus-load summary line.
 std::string sigCorpusSummary(const std::string& path,
                              const dc::SigCorpus& corpus, dc::ArchId arch);

@@ -290,6 +290,13 @@ void usage() {
                  "  --entropy         print a Shannon-entropy report over the\n"
                  "                    image's allocated sections (packed/\n"
                  "                    encrypted-region detection)\n"
+                 "  --unpack ADDR      bounded-emulate code at ADDR under the\n"
+                 "                    instruction engines; report stop reason,\n"
+                 "                    steps, and captured memory writes\n"
+                 "  --unpack-dump A:S  snapshot region A:S after emulation\n"
+                 "                    (--unpack-out FILE for raw bytes, else\n"
+                 "                    a capped hex dump on stderr)\n"
+                 "  --unpack-max-steps N  instruction budget (default 2000000)\n"
                  "  --jobs N          use up to N worker threads for non-recursive builds (default: auto)\n"
                  "  --depth N         limit --with-callees/--transitive depth (0 = roots only)\n"
                  "  DWARF: -g binaries also recover signatures, names, layouts,\n"
@@ -337,6 +344,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     bool stats = false;
     bool progress = false;
     bool entropyReport = false;
+    std::string unpackEntry, unpackDump, unpackOut, unpackMaxSteps;
     std::string jobsArg;
     std::string depthArg;
     bool jobsSet = false, depthSet = false, funcSet = false;
@@ -507,6 +515,38 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
             progress = true;
         } else if (arg == "--entropy") {
             entropyReport = true;
+        } else if (arg == "--unpack") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --unpack requires an address\n";
+                exitCode = 2; return false;
+            }
+            unpackEntry = argv[++i];
+        } else if (arg.rfind("--unpack=", 0) == 0) {
+            unpackEntry = arg.substr(9);
+        } else if (arg == "--unpack-dump") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --unpack-dump requires ADDR:SIZE\n";
+                exitCode = 2; return false;
+            }
+            unpackDump = argv[++i];
+        } else if (arg.rfind("--unpack-dump=", 0) == 0) {
+            unpackDump = arg.substr(14);
+        } else if (arg == "--unpack-out") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --unpack-out requires a file path\n";
+                exitCode = 2; return false;
+            }
+            unpackOut = argv[++i];
+        } else if (arg.rfind("--unpack-out=", 0) == 0) {
+            unpackOut = arg.substr(13);
+        } else if (arg == "--unpack-max-steps") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --unpack-max-steps requires a count\n";
+                exitCode = 2; return false;
+            }
+            unpackMaxSteps = argv[++i];
+        } else if (arg.rfind("--unpack-max-steps=", 0) == 0) {
+            unpackMaxSteps = arg.substr(19);
         } else if (arg == "--jobs") {
             if (i + 1 >= argc) {
                 std::cerr << "error: --jobs requires an argument\n";
@@ -1122,6 +1162,10 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.stats = stats;
     opt.progress = progress;
     opt.entropyReport = entropyReport;
+    opt.unpackEntry = unpackEntry;
+    opt.unpackDump = unpackDump;
+    opt.unpackOut = unpackOut;
+    opt.unpackMaxSteps = unpackMaxSteps;
     opt.jobsArg = jobsArg;
     opt.depthArg = depthArg;
     opt.jobsSet = jobsSet;
