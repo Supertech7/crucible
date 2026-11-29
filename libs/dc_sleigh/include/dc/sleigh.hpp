@@ -149,7 +149,10 @@
 // macros, `export`/`build` actions, token `(...)` size syntax and
 // `field = (lo,hi)` declarations), constructor arguments other than
 // bare field names, delayed slots, endianness-per-field overrides,
-// .sla binary specs, every p-code op not listed above
+// .sla binary specs (a compiled "sla"+version-byte blob, an ELF
+// object, or any NUL-containing input is rejected up front by
+// binarySpecReason with a named diagnostic instead of garbage
+// line-numbered parse errors), every p-code op not listed above
 // (FLOAT_CEIL/FLOOR/ROUND, CPUI_*, CALLOTHER, MULTIEQUAL, etc. parse as
 // Unknown -> lift diagnostic), space-qualified LOAD/STORE
 // ('space:offset' varnode) forms, and 'define pcodeop'-declared user
@@ -896,7 +899,11 @@ struct SleighSpec {
 //     <?xml ...?> prolog, <!-- --> comments, <![CDATA[ ]]> sections
 //     (skipped as text), <!DOCTYPE ...> (skipped)
 //     <data_organization>: <pointer_size>, <machine_alignment>,
-//       <default_alignment>, <default_pointer_alignment> values
+//       <default_alignment>, <default_pointer_alignment> values.
+//       <pointer_size> is cross-checked against the spec's addrsize
+//       when a cspec is merged (parseSleighSpecWithCspec /
+//       parseSleighSpecFileWithCspec): a mismatch fails the parse —
+//       it almost always means the wrong .cspec was paired.
 //     <stackpointer register="R" space="S" [growth] [reversejustify]/>
 //     <returnaddress>: a single varnode child — <register name="R"/>
 //       (recorded as the link/return-address register) or
@@ -953,7 +960,11 @@ Result<SleighSpec> parseSleighSpecWithDir(std::string_view text,
                                           const std::string& includeDir);
 
 // Parse a spec FILE: `.include` resolves relative to the file's
-// directory. I/O failures come back as Result::error.
+// directory. I/O failures come back as Result::error. The file (and
+// every .include'd file) is sniffed for binary content first: a
+// compiled .sla ("sla"+version header), an ELF object, or NUL bytes
+// produce a named "not a text spec" diagnostic rather than line-N
+// parse garbage.
 //
 // .cspec auto-discovery (v6): after the .slaspec parses, this ALSO
 // looks for a same-basename sibling "<stem>.cspec" (the extension is

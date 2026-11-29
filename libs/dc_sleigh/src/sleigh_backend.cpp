@@ -365,6 +365,17 @@ ExprPtr flagOp(TranslateCtx& cx, const PStmt& st, const PExpr& ex,
     return Expr::makeFlag(fop, std::move(a), std::move(b));
 }
 
+// Fallback access width (bytes) for LOAD/STORE when the value's varnode
+// size is unknown (0) or outside the documented 1..16-byte window:
+// the spec's address size in bytes. v2 hardcoded 4, which silently
+// emitted 32-bit accesses for addrsize=64 specs; addrBits/8 gives 8
+// there and preserves 4 for 32-bit specs. Clamped defensively.
+uint32_t defaultAccessWidthBytes(const SleighSpec& spec) {
+    uint32_t w = spec.addrBits / 8;
+    if (w == 0 || w > 16) w = 4;
+    return w;
+}
+
 // Byte size of a p-code operand for width-sensitive ops: Var args use
 // their declared sizeBytes; anything else (Imm / nested expr) falls
 // back to `fallback`. See the FLOAT width rule in sleigh.hpp.
@@ -431,8 +442,9 @@ ExprPtr translateExpr(TranslateCtx& cx, const PExpr& ex, const PStmt& st,
                 return nullptr;
             ExprPtr addr = translateArg(cx, ex.args[0], st, dstSizeBytes);
             if (cx.failed() || !addr) return nullptr;
-            uint32_t width = dstSizeBytes ? dstSizeBytes : 4;
-            if (width == 0 || width > 16) width = 4;
+            uint32_t width = dstSizeBytes;
+            if (width == 0 || width > 16)
+                width = defaultAccessWidthBytes(cx.spec);
             return Expr::makeLoad(std::move(addr), width, false, 0);
         }
         case POp::Store:
@@ -801,7 +813,8 @@ void translateStmt(TranslateCtx& cx, const PStmt& st) {
                 width = cx.ctor.vars[static_cast<size_t>(st.storeVal.var)]
                             .sizeBytes;
             }
-            if (width == 0 || width > 16) width = 4;
+            if (width == 0 || width > 16)
+                width = defaultAccessWidthBytes(cx.spec);
             Stmt s = Stmt::makeStore(std::move(addr), std::move(val), width);
             s.insnAddr = cx.pc;
             cx.out.stmts.push_back(std::move(s));

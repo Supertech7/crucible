@@ -228,6 +228,36 @@ std::string errAtLoc(const std::string& file, size_t line,
 // path is used as-is. Bounds: depth <= 16, per-file size <= 8 MiB,
 // include-stack cycle detection, and a 4k-entry include stack guard.
 
+// Returns a diagnostic when `text` is not a text SLEIGH spec: a
+// compiled .sla binary (Ghidra sla output starts with the bytes "sla"
+// followed by a small format-version byte — SlaFormat.writeSlaHeader),
+// an ELF object (e.g. someone pointing --sleigh at a binary/image), or
+// any blob containing NUL bytes (text specs never do). Empty string =
+// plausibly a text spec; real grammar errors are left to the parser.
+std::string binarySpecReason(std::string_view text) {
+    if (text.size() >= 4 && text[0] == 's' && text[1] == 'l' &&
+        text[2] == 'a' && text[3] >= 1 && text[3] <= 8) {
+        return "file is a compiled .sla spec (Ghidra 'sla' compiler "
+               "output) — only .slaspec/.sinc SOURCE specs are "
+               "supported; recompile or locate the .slaspec/.pspec "
+               "source instead";
+    }
+    if (text.size() >= 4 && text[0] == '\x7f' && text[1] == 'E' &&
+        text[2] == 'L' && text[3] == 'F') {
+        return "file is an ELF binary, not a SLEIGH spec — --sleigh "
+               "takes a .slaspec/.sinc text spec (the INPUT image is "
+               "the --image operand)";
+    }
+    const size_t probe = text.size() < 4096 ? text.size() : 4096;
+    for (size_t i = 0; i < probe; ++i) {
+        if (text[i] == '\0') {
+            return "file contains NUL bytes — binary content, not a "
+                   "text .slaspec/.sinc spec";
+        }
+    }
+    return {};
+}
+
 constexpr size_t kMaxIncludeDepth = 16;
 constexpr uint64_t kMaxIncludeFileBytes = 8ull << 20;
 constexpr size_t kMaxIncludeStack = 4096;
@@ -238,6 +268,14 @@ struct IncludeLoader {
     bool load(std::string_view text, const std::string& baseDir,
               const std::string& fileLabel, int depth,
               std::vector<Line>& out, std::string& err) {
+        // Binary guard: compiled .sla output, ELF objects, and other
+        // non-text blobs get a named diagnostic instead of being lexed
+        // into garbage "line N" parse errors. Runs for the root spec
+        // AND every .include'd file (recursion re-enters here).
+        if (const std::string why = binarySpecReason(text); !why.empty()) {
+            err = errAtLoc(fileLabel, 0, why);
+            return false;
+        }
         if (depth > static_cast<int>(kMaxIncludeDepth)) {
             err = errAtLoc(fileLabel, 0,
                            "include depth exceeds " +
@@ -3842,6 +3880,25 @@ ArchInfo SleighSpec::archInfo() const {
     return a;
 }
 
+// .cspec <pointer_size> is the byte width of a pointer; it must agree
+// with the spec's addrsize. A mismatch almost always means the wrong
+// .cspec was paired (e.g. a 32-bit cspec on a 64-bit spec) and conv
+// would silently describe the wrong ABI — a hard error, not a warning.
+// Returns "" when consistent (or when the cspec omits pointer_size).
+static std::string cspecAddrsizeMismatch(const SleighSpec& spec,
+                                         const char* cspecLabel) {
+    if (!spec.hasCspec) return {};
+    const uint32_t ps = spec.cspec.pointerSizeBytes;
+    if (ps == 0) return {};
+    const uint32_t addrBytes = spec.addrBits / 8;
+    if (ps == addrBytes) return {};
+    return std::string("cspec '") + cspecLabel +
+           "' pointer_size=" + std::to_string(ps) +
+           " does not match spec addrsize=" + std::to_string(spec.addrBits) +
+           " (expected pointer_size=" + std::to_string(addrBytes) +
+           ") — likely a mismatched .cspec pairing";
+}
+
 Result<SleighSpec> parseSleighSpecWithDir(std::string_view text,
                                           const std::string& includeDir) {
     IncludeLoader loader;
@@ -3864,6 +3921,9 @@ Result<SleighSpec> parseSleighSpecWithCspec(std::string_view text,
     if (!c.ok) return Result<SleighSpec>::failure(c.error);
     r.value.hasCspec = true;
     r.value.cspec = std::move(c.value);
+    if (const std::string bad = cspecAddrsizeMismatch(r.value, "<memory>");
+        !bad.empty())
+        return Result<SleighSpec>::failure(bad);
     return r;
 }
 
@@ -3927,6 +3987,9 @@ Result<SleighSpec> parseSleighSpecFileWithCspec(const std::string& path,
                 "cspec '" + cs + "': " + c.error);
         specRes.value.hasCspec = true;
         specRes.value.cspec = std::move(c.value);
+        if (const std::string bad = cspecAddrsizeMismatch(specRes.value, cs.c_str());
+            !bad.empty())
+            return Result<SleighSpec>::failure(bad);
     }
     return specRes;
 }

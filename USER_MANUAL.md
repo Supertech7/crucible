@@ -496,7 +496,10 @@ Decompilation backends (decode → lift → shared IR pipeline):
   ops); `FLOAT_CEIL/FLOOR/ROUND`, `CPUI_*`, internal SSA ops
   (`MULTIEQUAL`/`CALLOTHER`/…), `with` dataflow, top-level `with`
   blocks, parameterized `macro name(args)`, and `.sla` compiled-spec
-  loading are unsupported. Plugin lift is bounded (no `dc::Expr`
+  loading are unsupported (a compiled `.sla`/ELF/NUL-containing spec
+  file is rejected up front with a named diagnostic — only
+  `.slaspec`/`.sinc` source is accepted). Plugin lift is bounded
+  (no `dc::Expr`
   trees across the ABI — `OPAQUE` is the escape hatch).
 - **x86-64** — `--image` ELF64 `EM_X86_64`, PE x64, Mach-O x86_64 slices,
   or `--raw --arch x64` (Zydis decode, EVEX/AVX-512 lift).

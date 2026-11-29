@@ -2480,6 +2480,293 @@ void testIndexedRegOperands() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// addrsize = 64: 8-byte registers/spaces, >32-bit immediates, and the
+// addrBits/8 LOAD/STORE width fallback (v6 hardcoded 4).
+// ---------------------------------------------------------------------------
+
+std::string makeSpec64() {
+    return R"(
+define endian = little
+define addrsize = 64
+define alignment = 8
+
+define space ram type=ram_space size=8 ;
+define space register type=register_space size=8 ;
+define register offset=0 size=8 [ r0 r1 r2 _ r4 ] ;
+
+# 8-byte instruction token: op:8 rs:8 rt:8 rd:8 imm:32
+define token insn offset=0 size=8 {
+  op  : 8
+  rs  : 8
+  rt  : 8
+  rd  : 8
+  imm : 32
+}
+
+# wide-immediate token: op:16 imm:48
+define token wt offset=0 size=8 {
+  op  : 16
+  imm : 48
+}
+
+define pattern st {
+  token = insn
+  fix op = 3
+  field rd
+  reg   rd
+  field imm
+}
+# Literal-valued store: exercises the addrBits/8 width fallback.
+define pattern stl {
+  token = insn
+  fix op = 4
+  field rd
+  reg   rd
+  field imm
+}
+define pattern wide {
+  token = wt
+  fix op = 0
+  field imm
+}
+
+define constructor st {
+  STORE(rd, imm);
+}
+define constructor stl {
+  STORE(rd, 0x11223344);
+}
+define constructor wide {
+  r0 = imm;
+}
+)";
+}
+
+void testAddrsize64() {
+    auto r = dc::sleigh::parseSleighSpec(makeSpec64());
+    if (!r.ok) {
+        std::fprintf(stderr, "spec64 parse: %s\n", r.error.c_str());
+    }
+    CHECK(r.ok);
+    if (!r.ok) return;
+    const auto& s = r.value;
+    CHECK(s.addrBits == 64);
+    CHECK(s.archInfo().addrBits == 64);
+    // '_' gap consumed a slot: 4 named registers declared.
+    CHECK(s.registers.size() == 4);
+    CHECK(s.registers[0].sizeBytes == 8);
+    CHECK(s.registerByName("r4") != nullptr);
+    CHECK(s.registerByName("r3") == nullptr);  // '_' gap
+
+    dc::sleigh::SleighBackend be(s);
+
+    // st: op=3, rd=1 (r1), imm=0x11223344 -> STORE(r1, imm_var).
+    // The stored value is a 32-bit immediate FIELD, so width = var
+    // size = 4 (the value varnode is 4 bytes — not addrsize).
+    {
+        std::vector<uint8_t> bytes;
+        // LE 8-byte word: op[63:56] rs[55:48] rt[47:40] rd[39:32] imm[31:0]
+        uint64_t w = (uint64_t{3} << 56) | (uint64_t{1} << 32) |
+                     0x11223344ull;
+        for (int i = 0; i < 8; ++i) bytes.push_back(uint8_t(w >> (8 * i)));
+        auto dec = be.decode(bytes, 0x5000);
+        CHECK(dec.ok);
+        if (!dec.ok) {
+            std::fprintf(stderr, "st decode: %s\n", dec.error.c_str());
+            return;
+        }
+        auto lr = be.liftDecodedResult(*dec);
+        CHECK(lr.ok);
+        if (lr.ok) {
+            bool sawStore = false;
+            for (const auto& st8 : lr->stmts) {
+                if (st8.kind == dc::StmtKind::Store) {
+                    sawStore = true;
+                    CHECK(st8.width == 4);
+                }
+            }
+            CHECK(sawStore);
+        }
+    }
+
+    // stl: op=4, rd=1 -> STORE(r1, <literal>). A literal (non-var)
+    // store value has no varnode size, so the width falls back to
+    // addrBits/8 = 8 — the v6 code hardcoded 4 here.
+    {
+        std::vector<uint8_t> bytes;
+        uint64_t w = (uint64_t{4} << 56) | (uint64_t{1} << 32);
+        for (int i = 0; i < 8; ++i) bytes.push_back(uint8_t(w >> (8 * i)));
+        auto dec = be.decode(bytes, 0x5100);
+        CHECK(dec.ok);
+        if (!dec.ok) {
+            std::fprintf(stderr, "stl decode: %s\n", dec.error.c_str());
+            return;
+        }
+        auto lr = be.liftDecodedResult(*dec);
+        CHECK(lr.ok);
+        if (lr.ok) {
+            bool sawStore = false;
+            for (const auto& st8 : lr->stmts) {
+                if (st8.kind == dc::StmtKind::Store) {
+                    sawStore = true;
+                    CHECK(st8.width == 8);
+                }
+            }
+            CHECK(sawStore);
+        }
+    }
+
+    // wide: imm = 0x123456789AB (48-bit) -> r0 = Imm(0x123456789AB).
+    {
+        std::vector<uint8_t> bytes;
+        uint64_t w = (uint64_t{0x123456789AB} & 0xffffffffffffull);
+        for (int i = 0; i < 8; ++i) bytes.push_back(uint8_t(w >> (8 * i)));
+        auto dec = be.decode(bytes, 0x6000);
+        CHECK(dec.ok);
+        if (!dec.ok) {
+            std::fprintf(stderr, "wide decode: %s\n", dec.error.c_str());
+            return;
+        }
+        auto lr = be.liftDecodedResult(*dec);
+        CHECK(lr.ok);
+        if (lr.ok) {
+            CHECK(lr->stmts.size() == 1);
+            if (!lr->stmts.empty()) {
+                CHECK(lr->stmts[0].dst == dc::sleigh::kSleighRegIdBase + 0);
+                CHECK(lr->stmts[0].value->kind == dc::Expr::Kind::Imm);
+                CHECK(lr->stmts[0].value->imm ==
+                      int64_t{0x123456789AB});
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binary-spec rejection: compiled .sla output, ELF objects, and NUL-
+// containing blobs get a named diagnostic instead of line-N parse
+// garbage. Applies to the root spec, in-memory text, and .include'd
+// files alike (the guard lives in IncludeLoader::load).
+// ---------------------------------------------------------------------------
+
+void writeFile(const std::filesystem::path& p, const std::string& bytes) {
+    std::ofstream f(p, std::ios::binary);
+    f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+void testBinarySpecRejection() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() /
+                   ("dc_sleigh_bin_" + std::to_string(
+                       static_cast<unsigned long long>(
+                           std::chrono::steady_clock::now()
+                               .time_since_epoch().count())));
+    fs::create_directories(dir);
+
+    // 1. Compiled .sla: "sla" + format-version byte (SlaFormat v4) +
+    //    deflate payload bytes.
+    {
+        std::string blob = "sla";
+        blob.push_back(char(4));
+        blob.append("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03", 10);
+        writeFile(dir / "cpu.sla", blob);
+    }
+    // 2. ELF object.
+    {
+        std::string blob = "\x7f"
+                           "ELF"
+                           "\x02\x01\x01\x00";
+        blob.append(64, '\0');
+        writeFile(dir / "cpu.elf", blob);
+    }
+    // 3. NUL-containing text-ish blob (explicit length — a const char*
+    //    std::string would truncate at the first NUL).
+    writeFile(dir / "cpu.bin",
+              std::string("define endian = little\n\x00\x01garbage", 32));
+    // 4. Binary .sinc pulled in via .include.
+    writeFile(dir / "blob.sinc", std::string("sla", 3) + char(4) + "xx");
+    writeFile(dir / "incuser.sl",
+              ".include \"blob.sinc\"\ndefine endian = little\n");
+
+    auto r1 = dc::sleigh::parseSleighSpecFile(
+        (dir / "cpu.sla").generic_string());
+    CHECK(!r1.ok);
+    if (!r1.ok)
+        CHECK(r1.error.find(".sla") != std::string::npos);
+
+    auto r2 = dc::sleigh::parseSleighSpecFile(
+        (dir / "cpu.elf").generic_string());
+    CHECK(!r2.ok);
+    if (!r2.ok)
+        CHECK(r2.error.find("ELF") != std::string::npos);
+
+    auto r3 = dc::sleigh::parseSleighSpecFile(
+        (dir / "cpu.bin").generic_string());
+    CHECK(!r3.ok);
+    if (!r3.ok)
+        CHECK(r3.error.find("NUL") != std::string::npos);
+
+    // Binary content inside an .include'd file is caught too.
+    auto r4 = dc::sleigh::parseSleighSpecFile(
+        (dir / "incuser.sl").generic_string());
+    CHECK(!r4.ok);
+    if (!r4.ok)
+        CHECK(r4.error.find(".sla") != std::string::npos);
+
+    // In-memory entry point gets the same guard.
+    auto r5 = dc::sleigh::parseSleighSpec(
+        std::string("sla", 3) + char(4) + "payload");
+    CHECK(!r5.ok);
+    if (!r5.ok)
+        CHECK(r5.error.find(".sla") != std::string::npos);
+
+    // Sanity: ordinary text still parses.
+    auto r6 = dc::sleigh::parseSleighSpec("define endian = little\n");
+    CHECK(r6.ok);
+
+    fs::remove_all(dir);
+}
+
+// .cspec <pointer_size> must agree with spec addrsize — a mismatch is
+// a pairing error, not a silent wrong-ABI conv.
+void testCspecPointerSizeCheck() {
+    const char* cspecPtr8 =
+        "<compiler_spec><data_organization>"
+        "<pointer_size value=\"8\"/>"
+        "</data_organization></compiler_spec>";
+    const char* cspecPtr4 =
+        "<compiler_spec><data_organization>"
+        "<pointer_size value=\"4\"/>"
+        "</data_organization></compiler_spec>";
+
+    // 32-bit spec + pointer_size=8 -> mismatch error.
+    auto bad = dc::sleigh::parseSleighSpecWithCspec(
+        makeSpec("little"), "", cspecPtr8);
+    CHECK(!bad.ok);
+    if (!bad.ok)
+        CHECK(bad.error.find("pointer_size") != std::string::npos);
+
+    // 32-bit spec + pointer_size=4 -> ok.
+    auto good = dc::sleigh::parseSleighSpecWithCspec(
+        makeSpec("little"), "", cspecPtr4);
+    CHECK(good.ok);
+    if (good.ok) CHECK(good.value.hasCspec);
+
+    // 64-bit spec + pointer_size=8 -> ok.
+    auto good64 = dc::sleigh::parseSleighSpecWithCspec(
+        makeSpec64(), "", cspecPtr8);
+    CHECK(good64.ok);
+
+    // cspec without pointer_size -> no check, still ok.
+    const char* cspecNoPtr =
+        "<compiler_spec><data_organization>"
+        "<machine_alignment value=\"4\"/>"
+        "</data_organization></compiler_spec>";
+    auto noPtr = dc::sleigh::parseSleighSpecWithCspec(
+        makeSpec64(), "", cspecNoPtr);
+    CHECK(noPtr.ok);
+}
+
 }  // namespace
 
 int main() {
@@ -2512,6 +2799,9 @@ int main() {
     testCspecFileAssociation();
     testCspecLiftSmoke();
     testIndexedRegOperands();
+    testAddrsize64();
+    testBinarySpecRejection();
+    testCspecPointerSizeCheck();
 
     if (failures == 0) {
         std::printf("sleigh_tests: all checks passed\n");
