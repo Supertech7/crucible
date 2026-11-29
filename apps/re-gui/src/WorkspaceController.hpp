@@ -100,6 +100,52 @@ public:
     QList<FunctionInfo> functions() const;
     // (address, text) pairs from ProgramView::strings().
     QList<QPair<dc::Addr, QString>> strings() const;
+    // STT_OBJECT-equivalent data-symbol inventory (ProgramView::objects()),
+    // same FunctionInfo row shape as functions(). Session rename overrides
+    // do NOT apply (they are function-scoped).
+    QList<FunctionInfo> objects() const;
+
+    // ---- comments (session analysis db) ----
+    // One comment row from the session ReprojDb comments table. The db is
+    // ":memory:"-backed and populated by the background Analyzer, so
+    // comments are session-scoped like renames — lost when the image
+    // closes. `kind` is the display-kind name
+    // (pre|post|eol|repeatable|function).
+    struct CommentInfo {
+        quint64 id = 0;
+        dc::Addr addr = 0;
+        QString kind;
+        QString text;
+    };
+
+    // Comments anchored exactly at `addr` (db commentsAt). Empty when no
+    // image is loaded or analysis has not populated db_ yet. The caller
+    // must hold the queryLock_ read side (or be on the GUI thread, where
+    // openImage is serialized anyway) — same contract as the other
+    // synchronous query methods.
+    QList<CommentInfo> commentsAt(dc::Addr addr) const;
+    // Every comment in the session db, capped at `limit` rows
+    // (commentsInRange over the full address space). Same locking
+    // contract as commentsAt.
+    QList<CommentInfo> allComments(quint64 limit = 1000) const;
+
+    // Adds a comment at `addr` into the session db. `kind` is one of
+    // pre|post|eol|repeatable|function (empty = eol). Returns false with
+    // `error` filled on empty text, an unknown kind, no image, or when
+    // the analysis db is not ready. Takes the queryLock_ WRITE side
+    // internally (db_ mutation, same as renameFunction) — call WITHOUT
+    // holding a queryLock_ read lock.
+    bool addComment(dc::Addr addr, const QString& kind,
+                    const QString& text, QString* error = nullptr);
+
+    // Exposes the query read-write lock so off-GUI-thread callers (the
+    // GuiBridge worker thread) can hold the read side across the
+    // synchronous query API exactly like the internal queryPool_
+    // workers do. Mutating entry points that take the write side
+    // themselves (renameFunction, addComment, openImage,
+    // stopAnalysis) must be called WITHOUT holding a read lock on this —
+    // a same-thread read->write upgrade deadlocks.
+    QReadWriteLock& queryLock() { return queryLock_; }
 
     // ---- entropy / signature / bsim panels (Phase 6 reports) ----
     // One packed/encrypted-region row from the --entropy engine

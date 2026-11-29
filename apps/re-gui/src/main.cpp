@@ -2,6 +2,7 @@
 #include "WorkspaceController.hpp"
 
 #include "AiAssist.hpp"
+#include "GuiBridge.hpp"
 #include "AiAssistDock.hpp"
 #include "CfgView.hpp"
 #include "CompareView.hpp"
@@ -19,6 +20,9 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QStatusBar>
 #include <QSettings>
 #include <QTimer>
@@ -1668,6 +1672,246 @@ int selfTestGui(int argc, char** argv, const QString& path) {
         QFile::remove(iniPath);
     }
 
+    // ---- MCP->GUI bridge (Phase 7) ----
+    // Starts the real GuiBridge on an ephemeral loopback port and
+    // exercises the wire protocol end-to-end through
+    // GuiBridge::roundTrip — a genuine TCP client, so framing, JSON
+    // (de)serialization, op dispatch, and the queryLock_ read hold are
+    // all covered. Ops under test map 1:1 onto the WorkspaceController
+    // calls the GUI itself uses.
+    {
+        GuiBridge bridge(ctl, &window);
+        QString berr;
+        const bool started = bridge.start(0, &berr);
+        int bridgeChecks = 0, bridgeFails = 0;
+        auto check = [&](bool ok, const char* what) {
+            ++bridgeChecks;
+            if (!ok) {
+                ++bridgeFails;
+                std::fprintf(stderr, "selftest-gui: bridge check failed: "
+                                     "%s\n", what);
+            }
+        };
+        auto reqJson = [](int id, const char* op,
+                          const QJsonObject& args = {}) {
+            QJsonObject o;
+            o.insert(QStringLiteral("id"), id);
+            o.insert(QStringLiteral("op"), QString::fromLatin1(op));
+            o.insert(QStringLiteral("args"), args);
+            return QString::fromUtf8(
+                QJsonDocument(o).toJson(QJsonDocument::Compact));
+        };
+        auto call = [&](const QString& req, int timeoutMs = 30000,
+                        QJsonObject* respObj = nullptr) {
+            bool ok = false;
+            const QString line =
+                GuiBridge::roundTrip(bridge.port(), req, timeoutMs, &ok);
+            if (!ok || respObj == nullptr) return ok;
+            const QJsonDocument d = QJsonDocument::fromJson(line.toUtf8());
+            if (d.isObject()) *respObj = d.object();
+            return ok;
+        };
+        auto resultObj = [](const QJsonObject& resp) {
+            return resp.value(QStringLiteral("result")).toObject();
+        };
+        auto resultVal = [](const QJsonObject& resp) {
+            return resp.value(QStringLiteral("result"));
+        };
+        auto okFlag = [](const QJsonObject& resp) {
+            return resp.value(QStringLiteral("ok")).toBool(false);
+        };
+
+        if (!started) {
+            std::fprintf(stderr,
+                         "selftest-gui: bridge start failed: %s\n",
+                         berr.toUtf8().constData());
+            ++failures;
+        } else {
+            QJsonObject r;
+
+            // ping + malformed frame + unknown op (protocol edges).
+            check(call(reqJson(1, "ping"), 10000, &r) && okFlag(r) &&
+                      resultObj(r).value(QStringLiteral("pong")).toBool(),
+                  "ping");
+            {
+                bool ok = false;
+                const QString bad = GuiBridge::roundTrip(
+                    bridge.port(), QStringLiteral("{not json"), 10000,
+                    &ok);
+                check(ok && bad.contains(QStringLiteral("\"ok\":false")),
+                      "malformed frame -> ok:false");
+            }
+            check(call(reqJson(2, "bogus_op"), 10000, &r) &&
+                      !okFlag(r) &&
+                      r.value(QStringLiteral("error")).toString()
+                          .contains(QStringLiteral("unknown op")),
+                  "unknown op -> ok:false");
+
+            // status: live image state mirrors the controller.
+            check(call(reqJson(3, "status"), 10000, &r) && okFlag(r) &&
+                      resultObj(r).value(QStringLiteral("hasImage"))
+                          .toBool() &&
+                      resultObj(r)
+                              .value(QStringLiteral("functionCount"))
+                              .toInt(-1) == funcs.size(),
+                  "status");
+
+            // functions inventory: row count matches the dock's source
+            // (the op result is a bare JSON array of rows).
+            check(call(reqJson(4, "functions"), 30000, &r) && okFlag(r) &&
+                      resultVal(r).toArray().size() == funcs.size(),
+                  "functions");
+
+            // disasm + read_bytes + xrefs on the first function —
+            // real WorkspaceController decode paths over the wire.
+            if (!funcs.isEmpty()) {
+                QJsonObject a;
+                a.insert(QStringLiteral("address"),
+                         QStringLiteral("0x%1")
+                             .arg(funcs[0].addr, 0, 16));
+                check(call(reqJson(5, "disasm", a), 60000, &r) &&
+                          okFlag(r) &&
+                          !resultObj(r)
+                               .value(QStringLiteral("lines"))
+                               .toArray()
+                               .isEmpty(),
+                      "disasm");
+                check(call(reqJson(6, "xrefs", a), 60000, &r) &&
+                          okFlag(r),
+                      "xrefs");
+                QJsonObject b;
+                b.insert(QStringLiteral("address"),
+                         QStringLiteral("0x%1")
+                             .arg(funcs[0].addr, 0, 16));
+                b.insert(QStringLiteral("size"), 32);
+                check(call(reqJson(7, "read_bytes", b), 30000, &r) &&
+                          okFlag(r) &&
+                          !resultObj(r)
+                               .value(QStringLiteral("hex"))
+                               .toString()
+                               .isEmpty(),
+                      "read_bytes");
+            }
+
+            // search: substring over the inventory must find the
+            // first function's own name (literal contains, CI).
+            if (!funcs.isEmpty() && !funcs[0].name.isEmpty()) {
+                QJsonObject a;
+                a.insert(QStringLiteral("pattern"), funcs[0].name);
+                a.insert(QStringLiteral("in"),
+                         QStringLiteral("functions"));
+                check(call(reqJson(8, "search", a), 30000, &r) &&
+                          okFlag(r) &&
+                          resultObj(r)
+                                  .value(QStringLiteral("count"))
+                                  .toInt(0) >= 1,
+                      "search");
+            }
+
+            // mutations: type_override -> signature -> clear, then
+            // add_comment -> comments round-trip in the session db.
+            if (!funcs.isEmpty()) {
+                QJsonObject a;
+                a.insert(QStringLiteral("address"),
+                         QStringLiteral("0x%1")
+                             .arg(funcs[0].addr, 0, 16));
+                a.insert(QStringLiteral("signature"),
+                         QStringLiteral("uint32_t(uint32_t)"));
+                check(call(reqJson(9, "type_override", a), 30000, &r) &&
+                          okFlag(r) &&
+                          resultObj(r)
+                                  .value(QStringLiteral("hasOverride"))
+                                  .toBool(),
+                      "type_override");
+                check(call(reqJson(10, "signature", a), 30000, &r) &&
+                          okFlag(r) &&
+                          resultObj(r)
+                                  .value(QStringLiteral("signature"))
+                                  .toString()
+                                  .contains(QStringLiteral("uint32_t")),
+                      "signature readback");
+                a.insert(QStringLiteral("signature"), QString());
+                check(call(reqJson(11, "type_override", a), 30000, &r) &&
+                          okFlag(r) &&
+                          !resultObj(r)
+                               .value(QStringLiteral("hasOverride"))
+                               .toBool(),
+                      "type_override clear");
+
+                QJsonObject c;
+                c.insert(QStringLiteral("address"),
+                         QStringLiteral("0x%1")
+                             .arg(funcs[0].addr, 0, 16));
+                c.insert(QStringLiteral("kind"),
+                         QStringLiteral("eol"));
+                c.insert(QStringLiteral("text"),
+                         QStringLiteral("bridge selftest comment"));
+                check(call(reqJson(12, "add_comment", c), 30000, &r) &&
+                          okFlag(r),
+                      "add_comment");
+                bool commentsOk = false;
+                if (call(reqJson(13, "comments", c), 30000, &r) &&
+                    okFlag(r)) {
+                    const QJsonArray rows =
+                        resultObj(r)
+                            .value(QStringLiteral("comments"))
+                            .toArray();
+                    for (const QJsonValue& row : rows) {
+                        if (row.toObject()
+                                .value(QStringLiteral("text"))
+                                .toString()
+                                .contains(QStringLiteral(
+                                    "bridge selftest"))) {
+                            commentsOk = true;
+                            break;
+                        }
+                    }
+                }
+                check(commentsOk, "comments readback");
+
+                // rename last: it mutates the session inventory.
+                QJsonObject rn;
+                rn.insert(QStringLiteral("address"),
+                          QStringLiteral("0x%1")
+                              .arg(funcs[0].addr, 0, 16));
+                rn.insert(QStringLiteral("name"),
+                          QStringLiteral("zz_bridge_probe"));
+                check(call(reqJson(14, "rename", rn), 30000, &r) &&
+                          okFlag(r),
+                      "rename");
+            }
+
+            // findings with a bogus db must fail cleanly (error path).
+            {
+                QJsonObject a;
+                a.insert(QStringLiteral("db"),
+                         QStringLiteral("Z:/no/such/findings.reproj"));
+                check(call(reqJson(15, "findings", a), 30000, &r) &&
+                          !okFlag(r),
+                      "findings bad db -> ok:false");
+            }
+
+            // decompile over the wire (heaviest op; generous timeout).
+            if (!funcs.isEmpty()) {
+                QJsonObject a;
+                a.insert(QStringLiteral("function"),
+                         QStringLiteral("zz_bridge_probe"));
+                check(call(reqJson(16, "decompile", a), 180000, &r) &&
+                          okFlag(r) &&
+                          !resultObj(r)
+                               .value(QStringLiteral("text"))
+                               .toString()
+                               .isEmpty(),
+                      "decompile");
+            }
+
+            std::printf("selftest-gui: bridge port=%d checks=%d "
+                        "failures=%d\n",
+                        bridge.port(), bridgeChecks, bridgeFails);
+            failures += bridgeFails;
+        }
+    }
+
     std::printf("selftest-gui: %s (%d failures)\n",
                 failures == 0 ? "PASS" : "FAIL", failures);
     return failures;
@@ -1694,13 +1938,69 @@ int main(int argc, char** argv) {
     QApplication::setOrganizationName(QStringLiteral("dc"));
     QApplication::setApplicationVersion(QStringLiteral("0.1.0"));
 
+    // Argument scan: --gui-bridge PORT (alias --mcp-bridge, also
+    // --gui-bridge=PORT) opens the Phase-7 MCP->GUI JSON-lines bridge
+    // on 127.0.0.1; the first non-flag argument is the image to open
+    // (same positional convention as before).
+    quint16 bridgePort = 0;
+    int imageArg = -1;
+    for (int i = 1; i < argc; ++i) {
+        const QString a = QString::fromLocal8Bit(argv[i]);
+        QString portText;
+        if (a == QLatin1String("--gui-bridge") ||
+            a == QLatin1String("--mcp-bridge")) {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr,
+                             "re-gui: %s requires a port number\n",
+                             a.toUtf8().constData());
+                return 2;
+            }
+            portText = QString::fromLocal8Bit(argv[++i]);
+        } else if (a.startsWith(QLatin1String("--gui-bridge=")) ||
+                   a.startsWith(QLatin1String("--mcp-bridge="))) {
+            portText = a.mid(a.indexOf(QLatin1Char('=')) + 1);
+        } else if (!a.startsWith(QLatin1Char('-')) && imageArg < 0) {
+            imageArg = i;
+            continue;
+        } else {
+            continue;  // unknown flag: ignore (forward-compat)
+        }
+        bool ok = false;
+        const int p = portText.toInt(&ok);
+        if (!ok || p < 1 || p > 65535) {
+            std::fprintf(stderr,
+                         "re-gui: invalid bridge port '%s' "
+                         "(want 1..65535)\n",
+                         portText.toUtf8().constData());
+            return 2;
+        }
+        bridgePort = static_cast<quint16>(p);
+    }
+
     MainWindow window;
     window.show();
 
     // Optional positional arg: binary to open immediately (handy for
     // smoke tests: `re-gui sample.elf`).
-    if (argc > 1) {
-        window.openImage(QString::fromLocal8Bit(argv[1]));
+    if (imageArg >= 0) {
+        window.openImage(QString::fromLocal8Bit(argv[imageArg]));
+    }
+
+    if (bridgePort != 0) {
+        // Parent to the window so the bridge (and its worker thread)
+        // dies with the GUI session.
+        auto* bridge = new GuiBridge(window.controller(), &window);
+        QString berr;
+        if (bridge->start(bridgePort, &berr)) {
+            std::fprintf(stderr,
+                         "re-gui: MCP->GUI bridge listening on "
+                         "127.0.0.1:%d (loopback only)\n",
+                         bridge->port());
+        } else {
+            std::fprintf(stderr, "re-gui: gui bridge failed: %s\n",
+                         berr.toUtf8().constData());
+            delete bridge;
+        }
     }
 
     return app.exec();

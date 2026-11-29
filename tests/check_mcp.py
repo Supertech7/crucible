@@ -9,8 +9,10 @@ tools/call.
 
 import argparse
 import json
+import socket
 import subprocess
 import sys
+import threading
 
 
 def fail(msg):
@@ -228,6 +230,217 @@ def main():
         "arguments": {"function": "main", "args": ["-1"]}})
     if r.get("error", {}).get("code") != -32602:
         fail("flag-like emulate arg not rejected: %r" % r)
+
+    # ---- gui_* tools against a fake re-gui bridge (Phase 7) ----
+    # A minimal Python implementation of the GuiBridge wire protocol
+    # (newline JSON {"id","op","args"} -> {"id","ok","result"|"error"})
+    # on 127.0.0.1. Exercises the MCP-side client: connect/status/
+    # disconnect lifecycle, op forwarding + result formatting, auto-
+    # reconnect state, and the clean error paths (no live GUI needed).
+    class FakeGuiBridge:
+        OPS = {
+            "ping": lambda a: {"pong": True, "protocol": "gui-bridge/1"},
+            "status": lambda a: {
+                "protocol": "gui-bridge/1", "image": "fake.elf",
+                "hasImage": True, "entryPoint": "0x1000",
+                "functionCount": 2, "stringCount": 1,
+                "objectCount": 0, "analysisReady": True,
+                "analysisRunning": False, "mutableSymbols": True},
+            "functions": lambda a: [
+                {"addr": "0x1000", "name": "main", "size": 64},
+                {"addr": "0x1040", "name": "add", "size": 16}],
+            "strings": lambda a: [{"addr": "0x2000", "text": "hello"}],
+            "objects": lambda a: [],
+            "entropy": lambda a: [],
+            "decompile": lambda a: {
+                "address": "0x1000", "name": "main",
+                "text": "int main() { return 0; }\n"},
+            "disasm": lambda a: {"address": "0x1000", "lines": [
+                {"addr": "0x1000", "bytes": "00 00", "text": "ret"}]},
+            "cfg": lambda a: {"name": "main", "entry": "0x1000",
+                              "ok": True, "error": "",
+                              "blocks": [{"start": "0x1000",
+                                          "end": "0x1010",
+                                          "insnCount": 2,
+                                          "external": False,
+                                          "term": "ret"}],
+                              "edges": []},
+            "xrefs": lambda a: {"address": "0x1000", "name": "main",
+                                "rows": []},
+            "read_bytes": lambda a: {"address": "0x1000", "size": 4,
+                                     "hex": "00000000"},
+            "rename": lambda a: {"address": "0x1040",
+                                 "name": a.get("name", "?"),
+                                 "mutableSymbols": True},
+            "type_override": lambda a: {
+                "address": "0x1040", "name": "add",
+                "signature": a.get("signature", ""),
+                "hasOverride": bool(a.get("signature"))},
+            "signature": lambda a: {
+                "address": "0x1040", "name": "add",
+                "signature": "uint32_t(uint32_t)",
+                "hasOverride": True},
+            "add_comment": lambda a: {
+                "address": a.get("address", "0x0"),
+                "kind": a.get("kind", "eol"),
+                "text": a.get("text", "")},
+            "comments": lambda a: {
+                "comments": [{"id": 1, "addr": "0x1000", "kind": "eol",
+                              "text": "bridge note"}],
+                "count": 1, "truncated": False},
+            "findings": lambda a: (_ for _ in ()).throw(
+                RuntimeError("no such file")),
+            "search": lambda a: {
+                "pattern": a.get("pattern", ""),
+                "hits": [{"kind": "function", "addr": "0x1040",
+                          "name": "add", "text": ""}],
+                "count": 1, "truncated": False},
+        }
+
+        def __init__(self):
+            self._srv = socket.socket()
+            self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._srv.bind(("127.0.0.1", 0))
+            self._srv.listen(8)
+            self.port = self._srv.getsockname()[1]
+            self._stop = False
+            self._thread = threading.Thread(target=self._accept_loop,
+                                            daemon=True)
+            self._thread.start()
+
+        def close(self):
+            self._stop = True
+            try:
+                self._srv.close()
+            except OSError:
+                pass
+
+        def _accept_loop(self):
+            while not self._stop:
+                try:
+                    conn, _ = self._srv.accept()
+                except OSError:
+                    return
+                threading.Thread(target=self._serve, args=(conn,),
+                                 daemon=True).start()
+
+        def _serve(self, conn):
+            try:
+                f = conn.makefile("rw", encoding="utf-8", newline="\n")
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        req = json.loads(line)
+                        rid = req.get("id")
+                        op = req.get("op")
+                        args = req.get("args") or {}
+                        if op == "ping":
+                            resp = {"id": rid, "ok": True,
+                                    "result": self.OPS["ping"](args)}
+                        elif op in self.OPS:
+                            try:
+                                resp = {"id": rid, "ok": True,
+                                        "result": self.OPS[op](args)}
+                            except Exception as e:
+                                resp = {"id": rid, "ok": False,
+                                        "error": str(e)}
+                        else:
+                            resp = {"id": rid, "ok": False,
+                                    "error": "unknown op: %s" % op}
+                    except Exception:
+                        resp = {"id": None, "ok": False,
+                                "error": "parse error"}
+                    f.write(json.dumps(resp) + "\n")
+                    f.flush()
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    bridge = FakeGuiBridge()
+    try:
+        def gui_call(i, tool, arguments=None):
+            return rpc(i, "tools/call", {
+                "name": tool, "arguments": arguments or {}})["result"]
+
+        def gui_text(r):
+            return r["content"][0]["text"]
+
+        # Unconnected: clean isError text, not a protocol failure.
+        r = gui_call(30, "gui_functions")
+        if "isError" not in r or "not connected" not in gui_text(r):
+            fail("gui_functions unconnected did not fail cleanly: %r" % r)
+
+        # Connect (the fake bridge answers ping), then inventory.
+        r = gui_call(31, "gui_connect", {"port": bridge.port})
+        if "isError" in r or "connected" not in gui_text(r):
+            fail("gui_connect failed: %r" % r)
+        r = gui_call(32, "gui_status")
+        if "isError" in r or "hasImage" not in gui_text(r):
+            fail("gui_status failed: %r" % r)
+        r = gui_call(33, "gui_functions")
+        if "isError" in r or "main" not in gui_text(r) or \
+                "0x1000" not in gui_text(r):
+            fail("gui_functions output unexpected: %r" % r)
+
+        # Op forwarding + result formatting.
+        r = gui_call(34, "gui_decompile", {"function": "main"})
+        if "isError" in r or "int main" not in gui_text(r):
+            fail("gui_decompile failed: %r" % r)
+        r = gui_call(35, "gui_rename",
+                     {"address": "0x1040", "name": "zz_renamed"})
+        if "isError" in r or "zz_renamed" not in gui_text(r):
+            fail("gui_rename failed: %r" % r)
+        r = gui_call(36, "gui_type_override",
+                     {"function": "add",
+                      "signature": "uint32_t(uint32_t)"})
+        if "isError" in r:
+            fail("gui_type_override failed: %r" % r)
+        r = gui_call(37, "gui_signature", {"function": "add"})
+        if "isError" in r or "uint32_t" not in gui_text(r):
+            fail("gui_signature failed: %r" % r)
+        r = gui_call(38, "gui_add_comment",
+                     {"address": "0x1000", "text": "bridge note"})
+        if "isError" in r:
+            fail("gui_add_comment failed: %r" % r)
+        r = gui_call(39, "gui_comments", {"address": "0x1000"})
+        if "isError" in r or "bridge note" not in gui_text(r):
+            fail("gui_comments failed: %r" % r)
+        r = gui_call(40, "gui_search",
+                     {"pattern": "add", "in": "functions"})
+        if "isError" in r or "hit" not in gui_text(r):
+            fail("gui_search failed: %r" % r)
+        r = gui_call(41, "gui_cfg", {"function": "main"})
+        if "isError" in r or "blocks" not in gui_text(r):
+            fail("gui_cfg failed: %r" % r)
+
+        # Bridge-level op failure -> isError tool result.
+        r = gui_call(42, "gui_findings", {"db": "Z:/no/such.reproj"})
+        if "isError" not in r:
+            fail("gui_findings bad db did not produce isError: %r" % r)
+
+        # Disconnect, then a dead-port connect must fail cleanly.
+        r = gui_call(43, "gui_disconnect")
+        if "isError" in r:
+            fail("gui_disconnect failed: %r" % r)
+        dead = socket.socket()
+        dead.bind(("127.0.0.1", 0))
+        dead_port = dead.getsockname()[1]
+        dead.close()
+        r = gui_call(44, "gui_connect", {"port": dead_port})
+        if "isError" not in r:
+            fail("gui_connect to dead port did not produce isError: %r"
+                 % r)
+        r = gui_call(45, "gui_status")
+        if "isError" in r or "not connected" not in gui_text(r):
+            fail("gui_status after disconnect unexpected: %r" % r)
+    finally:
+        bridge.close()
 
     proc.stdin.close()
     try:

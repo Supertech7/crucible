@@ -38,6 +38,9 @@
 #include <vector>
 
 #ifdef _WIN32
+// winsock2 must precede windows.h (windows.h pulls winsock.h otherwise).
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #else
 #include <signal.h>
@@ -996,6 +999,39 @@ bool RpcChild::call(const std::string& method, const Json& params,
 }
 
 // ---------------------------------------------------------------------------
+// gui_* tools: live re-gui WorkspaceController bridge (Phase 7)
+// ---------------------------------------------------------------------------
+//
+// `re-gui --gui-bridge PORT` serves a newline-delimited JSON op protocol
+// on 127.0.0.1 only (apps/re-gui/src/GuiBridge.cpp). The gui_* tools are
+// an explicit client for it — NO transparent routing: the headless
+// tools (decompile/disasm/xrefs/rename/...) are untouched, and gui_*
+// calls hit the live GUI session's WorkspaceController state (its
+// renames, signature overrides, and session comments) instead of a
+// fresh --rpc/CLI child.
+//
+// Degradation: with no endpoint configured the gui_* tools return a
+// clear "not connected" error; gui_connect stores the endpoint and a
+// dead socket is re-established automatically (once per call) so a GUI
+// closed mid-session surfaces as a clean error, never a hang — socket
+// I/O uses a 300s recv timeout and a 5s connect timeout.
+
+struct GuiSession {
+    std::string host = "127.0.0.1";
+    uint16_t port = 0;
+    std::string endpoint;    // "host:port" display + reconnect key
+    bool endpointSet = false;
+#ifdef _WIN32
+    SOCKET sock = INVALID_SOCKET;
+#else
+    int sockFd = -1;         // POSIX stub: always fails to connect
+#endif
+    std::string buf;         // partial-line accumulator
+    uint64_t nextId = 1;
+    std::string lastError;
+};
+
+// ---------------------------------------------------------------------------
 // MCP session
 // ---------------------------------------------------------------------------
 
@@ -1017,6 +1053,8 @@ struct McpSession {
     std::map<std::string, std::unique_ptr<DebugSession>> debugSessions;
     uint64_t debugClock = 0;
     uint64_t nextDebugId = 1;
+    // Live re-gui bridge client (gui_* tools). Empty until gui_connect.
+    GuiSession gui;
 
     std::string resolvePath(const Json& args, std::string& err) const {
         std::string p;
@@ -1994,6 +2032,642 @@ Json debugCallTool(McpSession& s, const std::string& name, const Json& args,
     return Json{};
 }
 
+// ---------------------------------------------------------------------------
+// gui_* tools: client for the re-gui --gui-bridge JSON-lines server
+// ---------------------------------------------------------------------------
+//
+// Wire protocol (mirrors apps/re-gui/src/GuiBridge.cpp): one request
+// {"id":N,"op":"<op>","args":{...}} per '\n'-terminated line; one reply
+// {"id":N,"ok":true,"result":{...}} or {"id":N,"ok":false,"error":".."}.
+// Ops are curated WorkspaceController calls — see the gui_* tool
+// schemas in toolsList() for the surface.
+
+#ifdef _WIN32
+bool guiWsaInit() {
+    static const bool ok = [] {
+        WSADATA wsa;
+        return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    }();
+    return ok;
+}
+
+void guiDisconnect(GuiSession& g) {
+    if (g.sock != INVALID_SOCKET) {
+        closesocket(g.sock);
+        g.sock = INVALID_SOCKET;
+    }
+    g.buf.clear();
+    g.lastError.clear();
+}
+
+// Non-blocking connect with a 5s select timeout, then back to blocking
+// mode with a 300s recv timeout (single-function decompiles can be
+// slow; the MCP call is synchronous anyway).
+bool guiConnect(GuiSession& g, const std::string& host, uint16_t port,
+                std::string& err) {
+    guiDisconnect(g);
+    if (!guiWsaInit()) {
+        err = "WSAStartup failed";
+        return false;
+    }
+    addrinfo hints{};
+    hints.ai_family = AF_INET;   // bridge binds IPv4 loopback only
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    const std::string portStr = std::to_string(port);
+    addrinfo* res = nullptr;
+    if (getaddrinfo(host.c_str(), portStr.c_str(), &hints, &res) != 0 ||
+        res == nullptr) {
+        err = "cannot resolve host: " + host;
+        return false;
+    }
+    SOCKET s = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (s == INVALID_SOCKET) {
+        freeaddrinfo(res);
+        err = "socket() failed: " + std::to_string(WSAGetLastError());
+        return false;
+    }
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    const int rc = connect(s, res->ai_addr,
+                           static_cast<int>(res->ai_addrlen));
+    freeaddrinfo(res);
+    if (rc == SOCKET_ERROR) {
+        const int werr = WSAGetLastError();
+        if (werr != WSAEWOULDBLOCK && werr != WSAEINPROGRESS) {
+            closesocket(s);
+            err = "connect failed: " + std::to_string(werr);
+            return false;
+        }
+        fd_set wf;
+        FD_ZERO(&wf);
+        FD_SET(s, &wf);
+        timeval tv;
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        const int sel = select(0, nullptr, &wf, nullptr, &tv);
+        if (sel <= 0) {
+            closesocket(s);
+            err = sel == 0 ? "connect timed out (5s)"
+                           : "connect select failed: " +
+                                 std::to_string(WSAGetLastError());
+            return false;
+        }
+        int soerr = 0;
+        int slen = sizeof(soerr);
+        getsockopt(s, SOL_SOCKET, SO_ERROR,
+                   reinterpret_cast<char*>(&soerr), &slen);
+        if (soerr != 0) {
+            closesocket(s);
+            err = "connect failed: " + std::to_string(soerr) +
+                  " (is re-gui running with --gui-bridge " +
+                  std::to_string(port) + "?)";
+            return false;
+        }
+    }
+    nb = 0;
+    ioctlsocket(s, FIONBIO, &nb);
+    const DWORD rcvMs = 300000;  // 5 min: big-function decompiles
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
+               reinterpret_cast<const char*>(&rcvMs), sizeof(rcvMs));
+    g.sock = s;
+    g.buf.clear();
+    g.lastError.clear();
+    return true;
+}
+
+bool guiSockSendAll(GuiSession& g, const char* data, size_t n) {
+    while (n > 0) {
+        const int w = send(g.sock, data, static_cast<int>(n), 0);
+        if (w <= 0) return false;
+        data += w;
+        n -= static_cast<size_t>(w);
+    }
+    return true;
+}
+
+bool guiSockReadLine(GuiSession& g, std::string& line) {
+    for (;;) {
+        const size_t nl = g.buf.find('\n');
+        if (nl != std::string::npos) {
+            line.assign(g.buf, 0, nl);
+            g.buf.erase(0, nl + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            return true;
+        }
+        if (g.buf.size() > (size_t{16} << 20)) return false;
+        char tmp[8192];
+        const int got = recv(g.sock, tmp, sizeof(tmp), 0);
+        if (got <= 0) return false;
+        g.buf.append(tmp, static_cast<size_t>(got));
+    }
+}
+#else
+// POSIX stub: the GUI bridge client is Windows-only for now (the GUI
+// itself is Windows-targeted this phase). Fails cleanly.
+void guiDisconnect(GuiSession&) {}
+bool guiConnect(GuiSession&, const std::string&, uint16_t,
+                std::string& err) {
+    err = "gui bridge client is only supported on Windows";
+    return false;
+}
+#endif
+
+// Sends one op and reads the single response line. Returns true with
+// `resp` = the full response object on transport success; `ok` receives
+// the bridge's ok flag and `err` the bridge error text (or transport
+// error). Transport failures disconnect the session.
+bool guiRoundTrip(GuiSession& g, const std::string& op,
+                  const Json& args, Json& resp, bool& ok,
+                  std::string& err) {
+    ok = false;
+    Json req = Json::objectV();
+    req.set("id", Json::numberV(static_cast<double>(g.nextId++)));
+    req.set("op", Json::stringV(op));
+    req.set("args", args);
+    std::string line = jsonDump(req);
+    line += '\n';
+    (void)line;  // consumed only on the _WIN32 path below
+#ifdef _WIN32
+    if (g.sock == INVALID_SOCKET) {
+        err = "not connected";
+        return false;
+    }
+    if (!guiSockSendAll(g, line.data(), line.size())) {
+        guiDisconnect(g);
+        err = "send failed (connection lost)";
+        g.lastError = err;
+        return false;
+    }
+    std::string rline;
+    if (!guiSockReadLine(g, rline)) {
+        guiDisconnect(g);
+        err = "recv failed/timeout (connection lost)";
+        g.lastError = err;
+        return false;
+    }
+#else
+    (void)g;
+    err = "gui bridge unsupported on this platform";
+    return false;
+#endif
+    if (!JsonParser::parse(rline, resp) || resp.type != Json::Type::Obj) {
+        err = "bridge sent a malformed frame: " + rline.substr(0, 120);
+        g.lastError = err;
+        return false;
+    }
+    if (const Json* e = resp.find("error")) {
+        // Envelope-level failure (parse/unknown op/bridge-side error):
+        // still a well-formed response — surface the text, ok stays
+        // false so callers take their normal error path.
+        if (e->type == Json::Type::Str) err = e->str;
+        else {
+            const Json* m = e->find("message");
+            err = (m && m->type == Json::Type::Str) ? m->str
+                                                    : "bridge error";
+        }
+        return true;
+    }
+    const Json* okv = resp.find("ok");
+    ok = okv && okv->type == Json::Type::Bool && okv->boolean;
+    if (ok) {
+        const Json* res = resp.find("result");
+        if (res) {
+            // Copy through a temp: `res` points INTO resp, so a direct
+            // `resp = *res` would be a self-referential copy (the map
+            // assignment can destroy the source element mid-copy).
+            const Json payload = *res;
+            resp = payload;
+        }
+    } else {
+        const Json* e = resp.find("error");
+        if (e && e->type == Json::Type::Str) err = e->str;
+        else err = "bridge op failed";
+    }
+    return true;
+}
+
+// Small Json field readers for result formatting.
+std::string jfStr(const Json& j, const char* key,
+                  const std::string& fallback = "") {
+    const Json* v = j.find(key);
+    return (v && v->type == Json::Type::Str) ? v->str : fallback;
+}
+double jfNum(const Json& j, const char* key, double fallback = 0) {
+    const Json* v = j.find(key);
+    return (v && v->type == Json::Type::Num) ? v->number : fallback;
+}
+bool jfBool(const Json& j, const char* key, bool fallback = false) {
+    const Json* v = j.find(key);
+    return (v && v->type == Json::Type::Bool) ? v->boolean : fallback;
+}
+const Json* jfArr(const Json& j, const char* key) {
+    const Json* v = j.find(key);
+    return (v && v->type == Json::Type::Arr) ? v : nullptr;
+}
+
+std::string guiAddrText(const Json& j, const char* key) {
+    // Bridge emits addresses as "0x.." strings; tolerate numbers too.
+    const Json* v = j.find(key);
+    if (!v) return "?";
+    if (v->type == Json::Type::Str) return v->str;
+    if (v->type == Json::Type::Num) return hex64(
+        static_cast<uint64_t>(v->number));
+    return "?";
+}
+
+// Formats a bridge result payload as MCP tool-result text.
+std::string guiFormatResult(const std::string& op, const Json& res) {
+    std::string out;
+    if (op == "decompile") {
+        out = jfStr(res, "text");
+        const std::string nm = jfStr(res, "name");
+        if (!nm.empty()) out = "/* " + nm + " */\n" + out;
+        return out;
+    }
+    if (op == "functions" || op == "objects" || op == "strings" ||
+        op == "entropy" || op == "comments" || op == "findings" ||
+        op == "search" || op == "hits") {
+        // Bare-array results (functions/objects/strings/entropy) or
+        // object-wrapped lists (comments/findings/search).
+        const Json* arr = nullptr;
+        std::string key;
+        if (res.type == Json::Type::Arr) {
+            arr = &res;
+        } else {
+            for (const char* k : {"comments", "findings", "hits"}) {
+                if ((arr = jfArr(res, k)) != nullptr) {
+                    key = k;
+                    break;
+                }
+            }
+        }
+        if (!arr) return jsonDump(res) + "\n";
+        if (!key.empty()) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%s (%zu):\n",
+                          key.c_str(), arr->arr.size());
+            out = buf;
+        }
+        size_t shown = 0;
+        for (const Json& item : arr->arr) {
+            if (op == "functions" || op == "objects") {
+                out += guiAddrText(item, "addr") + "  " +
+                       jfStr(item, "name") + "  size=" +
+                       std::to_string(
+                           static_cast<uint64_t>(jfNum(item, "size"))) +
+                       "\n";
+            } else if (op == "strings") {
+                out += guiAddrText(item, "addr") + "  \"" +
+                       jfStr(item, "text") + "\"\n";
+            } else if (op == "entropy") {
+                out += guiAddrText(item, "start") + "-" +
+                       guiAddrText(item, "end") + "  " +
+                       jfStr(item, "section") + "  H=" +
+                       std::to_string(jfNum(item, "meanEntropy")) +
+                       (jfBool(item, "executable") ? "  x" : "") + "\n";
+            } else if (op == "comments") {
+                out += guiAddrText(item, "addr") + "  [" +
+                       jfStr(item, "kind") + "] " +
+                       jfStr(item, "text") + "\n";
+            } else if (op == "findings") {
+                out += guiAddrText(item, "addr") + "  [" +
+                       jfStr(item, "ruleId") + "] " +
+                       jfStr(item, "level") + ": " +
+                       jfStr(item, "message") +
+                       (jfStr(item, "function").empty()
+                            ? ""
+                            : "  (" + jfStr(item, "function") + ")") +
+                       "\n";
+            } else {  // search hits
+                out += jfStr(item, "kind") + "  " +
+                       guiAddrText(item, "addr") + "  " +
+                       jfStr(item, "name") +
+                       (jfStr(item, "text").empty()
+                            ? ""
+                            : "  \"" + jfStr(item, "text") + "\"") +
+                       "\n";
+            }
+            if (++shown >= 2000) {
+                out += "... (truncated at 2000 rows)\n";
+                break;
+            }
+        }
+        if (op == "search") {
+            out = "search \"" + jfStr(res, "pattern") + "\": " +
+                  std::to_string(
+                      static_cast<size_t>(jfNum(res, "count"))) +
+                  " hit(s)" +
+                  (jfBool(res, "truncated") ? " (truncated)" : "") + "\n" +
+                  out;
+        }
+        return out;
+    }
+    if (op == "status") {
+        out = "re-gui bridge status\n";
+        for (const char* k :
+             {"protocol", "image", "hasImage", "entryPoint",
+              "functionCount", "stringCount", "objectCount",
+              "analysisReady", "analysisRunning", "mutableSymbols"}) {
+            const Json* v = res.find(k);
+            if (!v) continue;
+            out += "  ";
+            out += k;
+            out += " = ";
+            if (v->type == Json::Type::Str) out += v->str;
+            else if (v->type == Json::Type::Bool)
+                out += v->boolean ? "true" : "false";
+            else if (v->type == Json::Type::Num) {
+                char buf[40];
+                std::snprintf(buf, sizeof(buf), "%.0f", v->number);
+                out += buf;
+            }
+            out += "\n";
+        }
+        return out;
+    }
+    if (op == "disasm") {
+        const Json* lines = jfArr(res, "lines");
+        if (!lines) return jsonDump(res) + "\n";
+        out = "disasm " + guiAddrText(res, "address") + ": " +
+              std::to_string(lines->arr.size()) + " line(s)\n";
+        for (const Json& l : lines->arr) {
+            out += "  " + guiAddrText(l, "addr") + "  " +
+                   jfStr(l, "bytes") + "  " + jfStr(l, "text") + "\n";
+            if (out.size() > 200000) {
+                out += "  ... (truncated)\n";
+                break;
+            }
+        }
+        return out;
+    }
+    if (op == "cfg") {
+        out = "cfg " + jfStr(res, "name") + " entry=" +
+              guiAddrText(res, "entry") +
+              (jfBool(res, "ok") ? "" : "  FAILED") + "\n";
+        const std::string gerr = jfStr(res, "error");
+        if (!gerr.empty()) out += "  error: " + gerr + "\n";
+        const Json* blocks = jfArr(res, "blocks");
+        const Json* edges = jfArr(res, "edges");
+        if (blocks) {
+            out += "blocks (" + std::to_string(blocks->arr.size()) +
+                   "):\n";
+            for (const Json& b : blocks->arr) {
+                out += "  [" + std::to_string(
+                           static_cast<int>(jfNum(b, "insnCount"))) +
+                       "] " + guiAddrText(b, "start") + "-" +
+                       guiAddrText(b, "end") + "  " +
+                       jfStr(b, "term") +
+                       (jfBool(b, "external") ? "  (external)" : "") +
+                       "\n";
+            }
+        }
+        if (edges) {
+            out += "edges (" + std::to_string(edges->arr.size()) +
+                   "):\n";
+            for (const Json& e : edges->arr) {
+                out += "  " + std::to_string(
+                           static_cast<int>(jfNum(e, "from"))) +
+                       " -> " +
+                       std::to_string(static_cast<int>(jfNum(e, "to"))) +
+                       "  " + jfStr(e, "kind") + "  " + jfStr(e, "label") +
+                       "\n";
+            }
+        }
+        return out;
+    }
+    if (op == "xrefs") {
+        out = "xrefs for " + guiAddrText(res, "address") + " (" +
+              jfStr(res, "name") + "):\n";
+        const Json* rows = jfArr(res, "rows");
+        if (!rows || rows->arr.empty()) {
+            out += "  (none)\n";
+            return out;
+        }
+        for (const Json& x : rows->arr) {
+            // caller rows: the producing site is `from`; callee rows:
+            // the target is `to` (mirrors XrefsDock's jumpTo choice).
+            const std::string side =
+                jfStr(x, "direction") == "caller" ? jfStr(x, "fromText")
+                                                 : jfStr(x, "toText");
+            out += "  " + jfStr(x, "direction") + "  " +
+                   jfStr(x, "kind") + "  " + guiAddrText(x, "from") +
+                   " -> " + guiAddrText(x, "to") + "  (" + side +
+                   ")\n";
+        }
+        return out;
+    }
+    if (op == "read_bytes") {
+        const std::string hex = jfStr(res, "hex");
+        out = guiAddrText(res, "address") + "  " +
+              std::to_string(static_cast<uint64_t>(jfNum(res, "size"))) +
+              " byte(s)\n";
+        // Cap the echoed hex — read_bytes allows up to 1 MiB.
+        const size_t maxHex = 8192;
+        out += hex.substr(0, maxHex);
+        if (hex.size() > maxHex)
+            out += "\n... (" + std::to_string(hex.size() - maxHex) +
+                   " more hex chars truncated)";
+        out += "\n";
+        return out;
+    }
+    if (op == "rename") {
+        return "renamed " + guiAddrText(res, "address") + " -> " +
+               jfStr(res, "name") +
+               (jfBool(res, "mutableSymbols")
+                    ? " (symbol table)\n"
+                    : " (session override — decompile text keeps the "
+                      "file spelling)\n");
+    }
+    if (op == "type_override" || op == "signature") {
+        out = guiAddrText(res, "address") + "  " + jfStr(res, "name") +
+              "\n  signature: " +
+              (jfStr(res, "signature").empty()
+                   ? std::string("(none)")
+                   : jfStr(res, "signature")) +
+              "\n";
+        return out;
+    }
+    if (op == "add_comment") {
+        return "comment [" + jfStr(res, "kind") + "] @ " +
+               guiAddrText(res, "address") + ": " +
+               jfStr(res, "text") + "\n";
+    }
+    // Fallback: compact JSON dump for any op without a formatter.
+    return jsonDump(res) + "\n";
+}
+
+// Runs a gui_* tool. Protocol-level problems (bad args) set errMsg for
+// a JSON-RPC -32602; bridge/op failures return an isError tool result.
+Json guiCallTool(McpSession& s, const std::string& name, const Json& args,
+                 std::string& errMsg) {
+    GuiSession& g = s.gui;
+
+    auto text = [](const std::string& t, bool isErr) {
+        return debugTextResult(t, isErr);
+    };
+
+    if (name == "gui_connect") {
+        std::string host;
+        if (!argString(args, "host", host) || host.empty())
+            host = "127.0.0.1";
+        long long port = 0;
+        std::string portStr;
+        if (argInt(args, "port", port)) {
+            portStr = std::to_string(port);
+        } else if (argString(args, "port", portStr)) {
+            port = std::strtoll(portStr.c_str(), nullptr, 0);
+        }
+        if (port < 1 || port > 65535) {
+            errMsg = "gui_connect: \"port\" must be 1..65535";
+            return Json{};
+        }
+        std::string err;
+        if (!guiConnect(g, host, static_cast<uint16_t>(port), err)) {
+            return text("gui_connect: " + err, true);
+        }
+        g.host = host;
+        g.port = static_cast<uint16_t>(port);
+        g.endpoint = host + ":" + std::to_string(port);
+        g.endpointSet = true;
+        // Verify the peer speaks the bridge protocol.
+        Json resp;
+        bool ok = false;
+        std::string oerr;
+        if (!guiRoundTrip(g, "ping", Json::objectV(), resp, ok, oerr) ||
+            !ok) {
+            guiDisconnect(g);
+            return text("gui_connect: connected to " + g.endpoint +
+                            " but ping failed: " + oerr,
+                        true);
+        }
+        return text("connected to re-gui bridge at " + g.endpoint +
+                        " (loopback JSON-lines, gui-bridge/1)\n",
+                    false);
+    }
+
+    if (name == "gui_disconnect") {
+        guiDisconnect(g);
+        g.endpointSet = false;
+        g.host.clear();
+        g.port = 0;
+        g.endpoint.clear();
+        return text("gui bridge disconnected\n", false);
+    }
+
+    if (name == "gui_status") {
+#ifdef _WIN32
+        const bool connected = g.sock != INVALID_SOCKET;
+#else
+        const bool connected = false;
+#endif
+        if (!connected) {
+            return text(g.endpointSet
+                            ? "gui bridge: not connected (endpoint " +
+                                  g.endpoint +
+                                  "; will auto-reconnect on next gui_* "
+                                  "call)\n"
+                            : "gui bridge: not connected — call "
+                              "gui_connect {\"host\",\"port\"} first\n",
+                        false);
+        }
+        Json resp;
+        bool ok = false;
+        std::string err;
+        if (!guiRoundTrip(g, "status", Json::objectV(), resp, ok, err) ||
+            !ok) {
+            return text("gui_status: " + err, true);
+        }
+        return text("connected: " + g.endpoint + "\n" +
+                        guiFormatResult("status", resp),
+                    false);
+    }
+
+    // All remaining gui_* tools forward one bridge op. Auto-reconnect
+    // once when an endpoint is known (GUI restart on the same port).
+#ifdef _WIN32
+    if (g.sock == INVALID_SOCKET) {
+#else
+    if (true) {
+#endif
+        if (!g.endpointSet) {
+            return text("gui: not connected — call gui_connect "
+                        "{\"host\",\"port\"} first\n",
+                        true);
+        }
+        std::string err;
+        if (!guiConnect(g, g.host, g.port, err)) {
+            return text("gui: reconnect to " + g.endpoint +
+                            " failed: " + err + "\n",
+                        true);
+        }
+    }
+
+    // Map tool name -> bridge op. Args are forwarded VERBATIM (the
+    // whole arguments object): the bridge ignores keys it does not
+    // know, and copying Json preserves numRaw so >2^53 addresses
+    // round-trip exactly.
+    static const std::map<std::string, std::string> kToolOps = {
+        {"gui_functions", "functions"},
+        {"gui_strings", "strings"},
+        {"gui_objects", "objects"},
+        {"gui_entropy", "entropy"},
+        {"gui_decompile", "decompile"},
+        {"gui_disasm", "disasm"},
+        {"gui_cfg", "cfg"},
+        {"gui_xrefs", "xrefs"},
+        {"gui_read_bytes", "read_bytes"},
+        {"gui_rename", "rename"},
+        {"gui_type_override", "type_override"},
+        {"gui_signature", "signature"},
+        {"gui_add_comment", "add_comment"},
+        {"gui_comments", "comments"},
+        {"gui_findings", "findings"},
+        {"gui_search", "search"},
+    };
+    const auto it = kToolOps.find(name);
+    if (it == kToolOps.end()) {
+        errMsg = "unknown tool: " + name;
+        return Json{};
+    }
+    const std::string op = it->second;
+    const Json opArgs = args;
+
+    // Client-side required-arg checks for the destructive/mutating ops
+    // (the bridge validates too; failing fast gives a cleaner -32602).
+    if (name == "gui_rename" &&
+        (!member(args, "name") ||
+         (member(args, "name")->type == Json::Type::Str &&
+          member(args, "name")->str.empty()))) {
+        errMsg = "gui_rename: missing or empty \"name\"";
+        return Json{};
+    }
+    if (name == "gui_type_override" && !member(args, "signature")) {
+        errMsg = "gui_type_override: missing \"signature\" "
+                 "(pass \"\" to clear the override)";
+        return Json{};
+    }
+    if (name == "gui_add_comment" && !member(args, "text")) {
+        errMsg = "gui_add_comment: missing \"text\"";
+        return Json{};
+    }
+    if (name == "gui_search" && !member(args, "pattern")) {
+        errMsg = "gui_search: missing \"pattern\"";
+        return Json{};
+    }
+
+    Json resp;
+    bool ok = false;
+    std::string err;
+    if (!guiRoundTrip(g, op, opArgs, resp, ok, err)) {
+        return text("gui " + op + ": " + err, true);
+    }
+    if (!ok) {
+        return text("gui " + op + " failed: " + err, true);
+    }
+    return text(guiFormatResult(op, resp), false);
+}
+
 // Runs a tool: builds argv, invokes the CLI, wraps output as an MCP
 // tool result. On protocol-level problems (bad args, unknown tool)
 // returns a Null Json and sets errMsg for a JSON-RPC error instead.
@@ -2057,6 +2731,12 @@ Json callTool(McpSession& s, const std::string& name, const Json& args,
     // never build a CLI argv.
     if (name.rfind("debug_", 0) == 0) {
         return debugCallTool(s, name, args, errMsg);
+    }
+
+    // gui_* tools drive a live re-gui --gui-bridge session; they never
+    // build a CLI argv either.
+    if (name.rfind("gui_", 0) == 0) {
+        return guiCallTool(s, name, args, errMsg);
     }
 
     if (name == "decompile") {
@@ -3060,6 +3740,161 @@ Json toolsList() {
         "clear_overrides",
         "Clear session rename/type/load overrides.",
         toolSchema({}, {})));
+
+    // ---- gui_* tools: live re-gui --gui-bridge session (Phase 7) ----
+    //
+    // Explicit client for `re-gui --gui-bridge PORT` (loopback-only
+    // newline-JSON TCP server over WorkspaceController). These tools
+    // do NOT route the headless tools — they hit the live GUI
+    // session's state (its renames/signature-overrides/comments)
+    // instead of a fresh CLI/--rpc child. gui_connect stores the
+    // endpoint; a dead socket auto-reconnects once per call.
+    {
+        const Json guiHost = strProp("bridge host (default 127.0.0.1)");
+        const Json guiPort =
+            strProp("bridge port (1..65535; the re-gui --gui-bridge "
+                    "PORT value)");
+        const Json gaddr = strProp(
+            "address (0xADDR hex or decimal; interior addresses resolve "
+            "to the function entry)");
+        const Json gfunc = strProp(
+            "function name (exact, unique substring, or sub_<hex>)");
+        tools.arr.push_back(makeTool(
+            "gui_connect",
+            "Connect to a running re-gui instance's --gui-bridge "
+            "server (re-gui --gui-bridge PORT; loopback only). Sends a "
+            "ping to verify the peer. The endpoint is remembered: a "
+            "dead socket auto-reconnects on the next gui_* call.",
+            toolSchema({{"host", guiHost}, {"port", guiPort}},
+                       {"port"})));
+        tools.arr.push_back(makeTool(
+            "gui_disconnect",
+            "Close the gui bridge connection and forget the endpoint.",
+            toolSchema({}, {})));
+        tools.arr.push_back(makeTool(
+            "gui_status",
+            "Report the gui bridge connection state, or — when "
+            "connected — the live WorkspaceController status (image "
+            "path, entry point, inventory counts, analysis state).",
+            toolSchema({}, {})));
+        tools.arr.push_back(makeTool(
+            "gui_functions",
+            "List the live GUI session's function inventory "
+            "(address, name incl. session renames, size).",
+            toolSchema({}, {})));
+        tools.arr.push_back(makeTool(
+            "gui_strings",
+            "List the live GUI session's discovered strings "
+            "(address, text).",
+            toolSchema({}, {})));
+        tools.arr.push_back(makeTool(
+            "gui_objects",
+            "List the live GUI session's data objects (STT_OBJECT "
+            "equivalents: address, name, size).",
+            toolSchema({}, {})));
+        tools.arr.push_back(makeTool(
+            "gui_entropy",
+            "Shannon-entropy regions of the live GUI session's image "
+            "(packed/encrypted-region report).",
+            toolSchema({}, {})));
+        tools.arr.push_back(makeTool(
+            "gui_decompile",
+            "Decompile a function in the LIVE GUI session "
+            "(WorkspaceController::decompileFunction — honors the "
+            "GUI's Decompile-options toggles and session "
+            "renames/signature overrides). \"address\" or \"function\" "
+            "required.",
+            toolSchema({{"address", gaddr}, {"function", gfunc}}, {})));
+        tools.arr.push_back(makeTool(
+            "gui_disasm",
+            "Linear disassembly from the live GUI session: the "
+            "function containing \"address\"/\"function\", or an "
+            "explicit \"start\"/\"end\" range (\"max_lines\" caps it, "
+            "default 200000).",
+            toolSchema({{"address", gaddr}, {"function", gfunc},
+                        {"start", gaddr}, {"end", gaddr},
+                        {"max_lines", numProp("instruction cap")}}, {})));
+        tools.arr.push_back(makeTool(
+            "gui_cfg",
+            "Control-flow graph of the live GUI session's function "
+            "(blocks, terminators, edges; external call targets as "
+            "pseudo-nodes).",
+            toolSchema({{"address", gaddr}, {"function", gfunc}}, {})));
+        tools.arr.push_back(makeTool(
+            "gui_xrefs",
+            "Xrefs for a function in the live GUI session: incoming "
+            "call/jump edges from the analyzer db plus outgoing call "
+            "edges from the lifted IR.",
+            toolSchema({{"address", gaddr}, {"function", gfunc}}, {})));
+        tools.arr.push_back(makeTool(
+            "gui_read_bytes",
+            "Read \"size\" raw bytes (default 256, max 1MiB) at "
+            "\"address\" from the live GUI session's image; hex "
+            "output (display capped).",
+            toolSchema({{"address", gaddr},
+                        {"size", numProp("bytes to read")}},
+                       {"address"})));
+        tools.arr.push_back(makeTool(
+            "gui_rename",
+            "Rename a function in the LIVE GUI session "
+            "(WorkspaceController::renameFunction — mutates ELF32 "
+            "symbol tables where possible, else a session override). "
+            "Applies to the GUI itself, unlike the headless 'rename' "
+            "tool.",
+            toolSchema({{"address", gaddr}, {"function", gfunc},
+                        {"name", strProp("new symbol name")}},
+                       {"name"})));
+        tools.arr.push_back(makeTool(
+            "gui_type_override",
+            "Set/clear a function signature override in the LIVE GUI "
+            "session (the GUI's Set Function Signature… path). Pass "
+            "\"signature\": \"\" or \"auto\" to clear. \"signature\" "
+            "is required (may be empty).",
+            toolSchema({{"address", gaddr}, {"function", gfunc},
+                        {"signature", strProp(
+                            "SIG grammar, e.g. uint32_t(uint32_t); "
+                            "empty clears")}},
+                       {"signature"})));
+        tools.arr.push_back(makeTool(
+            "gui_signature",
+            "Read the live GUI session's signature override for a "
+            "function (\"\" when none).",
+            toolSchema({{"address", gaddr}, {"function", gfunc}}, {})));
+        tools.arr.push_back(makeTool(
+            "gui_add_comment",
+            "Add a comment at \"address\" in the live GUI session's "
+            "analysis db (session-scoped, like GUI renames). \"kind\": "
+            "pre|post|eol|repeatable|function (default eol).",
+            toolSchema({{"address", gaddr},
+                        {"text", strProp("comment text")},
+                        {"kind", strProp(
+                            "pre|post|eol|repeatable|function")}},
+                       {"address", "text"})));
+        tools.arr.push_back(makeTool(
+            "gui_comments",
+            "List comments in the live GUI session's analysis db: at "
+            "\"address\" when given, else all (capped).",
+            toolSchema({{"address", gaddr},
+                        {"limit", numProp("max rows (default 1000)")}},
+                       {})));
+        tools.arr.push_back(makeTool(
+            "gui_findings",
+            "SARIF findings ([sarif:...] comments) from a .reproj "
+            "database — the Findings dock's data. \"db\" optional: "
+            "defaults to the image's sibling .reproj probe "
+            "(\"<image>.reproj\" then \"<base>.reproj\").",
+            toolSchema({{"db", strProp(".reproj database path")}}, {})));
+        tools.arr.push_back(makeTool(
+            "gui_search",
+            "Case-insensitive substring search over the live GUI "
+            "session's inventory: function names, object names, and "
+            "string contents. \"in\": all (default)|functions|"
+            "objects|strings.",
+            toolSchema({{"pattern", strProp("substring to find")},
+                        {"in", strProp(
+                            "all|functions|objects|strings")}},
+                       {"pattern"})));
+    }
 
     return tools;
 }

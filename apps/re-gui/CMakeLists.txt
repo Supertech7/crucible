@@ -83,3 +83,8 @@ target_sources(re-gui PRIVATE src/FindingsDock.cpp)
 # compatible /chat/completions + Anthropic /v1/messages); AiAssistDock
 # is the UI with per-message context attachment.
 target_sources(re-gui PRIVATE src/AiAssist.cpp src/AiAssistDock.cpp)
+
+# MCP->GUI bridge (Phase 7): --gui-bridge PORT opens a loopback-only
+# (127.0.0.1) newline-JSON TCP server exposing WorkspaceController ops
+# to the riscv-decomp MCP server's gui_* tools.
+target_sources(re-gui PRIVATE src/GuiBridge.cpp)

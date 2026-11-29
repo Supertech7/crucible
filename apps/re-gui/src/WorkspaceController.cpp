@@ -295,6 +295,144 @@ QList<QPair<dc::Addr, QString>> WorkspaceController::strings() const {
     return out;
 }
 
+QList<WorkspaceController::FunctionInfo> WorkspaceController::objects() const {
+    QList<FunctionInfo> out;
+    if (!view_) return out;
+
+    // Same read-lock pattern as functions(): one acquisition for the
+    // whole inventory.
+    QReadLocker nlocker(&namesLock_);
+    for (const dc::ElfSymbol& s : view_->objects()) {
+        FunctionInfo fi;
+        fi.addr = s.value;
+        fi.name = QString::fromUtf8(s.name.c_str());
+        if (fi.name.isEmpty()) {
+            fi.name = QStringLiteral("sub_0x%1").arg(fi.addr, 0, 16);
+        }
+        fi.size = s.size;
+        out.append(fi);
+    }
+    std::sort(out.begin(), out.end(),
+              [](const FunctionInfo& a, const FunctionInfo& b) { return a.addr < b.addr; });
+    return out;
+}
+
+// ---- comments (session analysis db) ---------------------------------------
+//
+// The session ReprojDb (db_) is ":memory:"-backed and filled by the
+// background Analyzer; its comments table is the same store the CLI's
+// --db-comment writes into a .reproj file. Reads mirror xrefsFor's
+// `db_ && analysisReady_` gate; writes take the queryLock_ write side
+// like renameFunction's db_ mutation.
+
+namespace {
+
+const char* commentKindName(uint8_t kind) {
+    switch (kind) {
+        case dc::kCommentPre:             return "pre";
+        case dc::kCommentPost:            return "post";
+        case dc::kCommentEol:             return "eol";
+        case dc::kCommentRepeatable:      return "repeatable";
+        case dc::kCommentFunctionHeader:  return "function";
+        default:                          return "unknown";
+    }
+}
+
+// Empty kind maps to eol (the db default / --db-comment default).
+bool parseCommentKind(const QString& kind, uint8_t& out) {
+    const QString k = kind.trimmed().toLower();
+    if (k.isEmpty() || k == QLatin1String("eol")) {
+        out = dc::kCommentEol;
+        return true;
+    }
+    if (k == QLatin1String("pre")) { out = dc::kCommentPre; return true; }
+    if (k == QLatin1String("post")) { out = dc::kCommentPost; return true; }
+    if (k == QLatin1String("repeatable")) {
+        out = dc::kCommentRepeatable;
+        return true;
+    }
+    if (k == QLatin1String("function")) {
+        out = dc::kCommentFunctionHeader;
+        return true;
+    }
+    return false;
+}
+
+WorkspaceController::CommentInfo toCommentInfo(const dc::Comment& c) {
+    WorkspaceController::CommentInfo ci;
+    ci.id = c.id;
+    ci.addr = c.addr;
+    ci.kind = QString::fromLatin1(commentKindName(c.kind));
+    ci.text = QString::fromUtf8(c.text.c_str());
+    return ci;
+}
+
+}  // namespace
+
+QList<WorkspaceController::CommentInfo>
+WorkspaceController::commentsAt(dc::Addr addr) const {
+    QList<CommentInfo> out;
+    if (!view_ || !db_ || !analysisReady_) return out;
+    auto cs = db_->commentsAt(addr);
+    if (!cs) return out;
+    for (const dc::Comment& c : *cs) out.append(toCommentInfo(c));
+    return out;
+}
+
+QList<WorkspaceController::CommentInfo>
+WorkspaceController::allComments(quint64 limit) const {
+    QList<CommentInfo> out;
+    if (!view_ || !db_ || !analysisReady_) return out;
+    // commentsInRange binds its bounds as int64_t, so the widest usable
+    // end is INT64_MAX (same clamp sarifFindings uses).
+    auto cs = db_->commentsInRange(
+        0, static_cast<dc::Addr>(std::numeric_limits<int64_t>::max()));
+    if (!cs) return out;
+    for (const dc::Comment& c : *cs) {
+        if (static_cast<quint64>(out.size()) >= limit) break;
+        out.append(toCommentInfo(c));
+    }
+    return out;
+}
+
+bool WorkspaceController::addComment(dc::Addr addr, const QString& kind,
+                                     const QString& text,
+                                     QString* error) {
+    if (!view_) {
+        if (error) *error = QStringLiteral("no image loaded");
+        return false;
+    }
+    if (text.trimmed().isEmpty()) {
+        if (error) *error = QStringLiteral("empty comment text");
+        return false;
+    }
+    uint8_t k = dc::kCommentEol;
+    if (!parseCommentKind(kind, k)) {
+        if (error)
+            *error = QStringLiteral(
+                "invalid comment kind '%1' (pre|post|eol|repeatable|"
+                "function)").arg(kind);
+        return false;
+    }
+    // Write side of queryLock_: db_ readers (xrefsFor et al.) hold the
+    // read side, so the mutation must exclude in-flight queries — same
+    // rule as renameFunction's db_->renameFunction.
+    QWriteLocker locker(&queryLock_);
+    if (!db_ || !analysisReady_) {
+        if (error)
+            *error = QStringLiteral(
+                "no session database (image analysis not ready)");
+        return false;
+    }
+    const std::string utf8 = text.toUtf8().toStdString();
+    auto r = db_->addComment(addr, k, utf8);
+    if (!r) {
+        if (error) *error = QString::fromUtf8(r.error.c_str());
+        return false;
+    }
+    return true;
+}
+
 QList<WorkspaceController::EntropyRegionInfo>
 WorkspaceController::entropyRegions() const {
     QList<EntropyRegionInfo> out;
