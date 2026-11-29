@@ -176,6 +176,50 @@ void printStats(const std::vector<dc::Function>& built, int failures,
 void printEntropyReport(const dc::ProgramView& view);
 
 // ---------------------------------------------------------------------------
+// --sarif FILE: SARIF 2.1.0 export (sarif.cpp)
+// ---------------------------------------------------------------------------
+// One function the decompile build loop failed on — recorded verbatim
+// (name/address/error) by runPipeline/runImagePipeline's build loops.
+struct SarifDecompileFailure {
+    std::string name;
+    dc::Addr addr = 0;
+    std::string error;
+};
+
+// One real detected condition worth a SARIF result. ruleId selects the
+// rule metadata/level; addr anchors the finding in the input image (0 =
+// artifact-level). section/sizeBytes/peakEntropy carry the
+// high-entropy-region details when the finding came from scanEntropy.
+struct SarifFinding {
+    std::string ruleId;
+    std::string level;  // SARIF level: "error" | "warning" | "note"
+    std::string message;
+    dc::Addr addr = 0;
+    std::string section;
+    size_t sizeBytes = 0;
+    double peakEntropy = -1.0;
+};
+
+// Converts recorded decompile failures into "decompile-failed" findings.
+std::vector<SarifFinding> sarifDecompileFindings(
+    const std::vector<SarifDecompileFailure>& failures);
+// Runs dc::scanEntropy over the view and converts each region into a
+// "high-entropy-region" warning finding (same scan --entropy prints).
+std::vector<SarifFinding> sarifEntropyFindings(const dc::ProgramView& view);
+// Writes the SARIF 2.1.0 log: $schema/version, one run whose
+// tool.driver is "riscv-decomp" with rules[] metadata, run.properties
+// carrying inventory stats (attempted/decompiled/failure counts — meta
+// stats are NOT results), and one result per finding
+// (physicalLocation.artifactLocation.uri = artifactPath; the vaddr and
+// section travel in result.properties since binary inputs have no line
+// mapping). `path` is the output file; `view` feeds the entropy scan.
+// Returns a process-style exit code (0 ok / 1 io failure).
+int writeSarifReport(const std::string& path, const dc::ProgramView& view,
+                     const std::string& artifactPath,
+                     const std::vector<SarifDecompileFailure>& failures,
+                     size_t functionsAttempted, size_t functionsBuilt);
+
+// ---------------------------------------------------------------------------
 // Heuristic symbol naming for stripped binaries (heuristics.cpp)
 // ---------------------------------------------------------------------------
 
@@ -374,6 +418,12 @@ struct CliOptions {
     // image's allocated file-backed sections (packed/encrypted-region
     // detection) instead of decompiling. See printEntropyReport.
     bool entropyReport = false;
+    // --sarif FILE: after the decompile pipeline runs, write a SARIF
+    // 2.1.0 report of detected findings (decompile failures +
+    // high-entropy regions) to FILE. Implies whole-program analysis
+    // when neither --func nor --all is given (like --xrefs/--refs).
+    // See writeSarifReport in sarif.cpp.
+    std::string sarifPath;
     // --unpack ENTRY: bounded-emulate the code at ENTRY (hex 0x../dec)
     // under the instruction engines and report the stop reason, step
     // count, and captured memory writes. --unpack-dump ADDR:SIZE

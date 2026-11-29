@@ -1268,7 +1268,10 @@ int runImagePipeline(const CliOptions& opt,
     const std::string& wanted = opt.wanted;
 
     std::vector<const ElfSymbol*> selected;
-    if (all) {
+    // --sarif is a whole-program export like --xrefs on the ELF path:
+    // with no --func/--all every discovered function is analyzed so the
+    // report's findings cover the whole image.
+    if (all || (!opt.sarifPath.empty() && wanted.empty())) {
         selected = functions;
     } else if (!wanted.empty()) {
         int code = 0;
@@ -1295,6 +1298,8 @@ int runImagePipeline(const CliOptions& opt,
 
     std::vector<Function> built;
     int failures = 0;
+    // --sarif: per-function failure records for the SARIF report.
+    std::vector<SarifDecompileFailure> sarifFailures;
     // Pre-fold object access widths for emitProgram's object typing
     // (foldConstDataLoads erases the load addresses it consumes).
     dc::ObjectAccessWidths preFoldAccesses;
@@ -1355,6 +1360,11 @@ int runImagePipeline(const CliOptions& opt,
             if (!result.fn) {
                 std::cerr << "error: " << result.error << "\n";
                 ++failures;
+                if (!opt.sarifPath.empty()) {
+                    const ElfSymbol* sym = queue[result.index].sym;
+                    sarifFailures.push_back(
+                        {sym->name, sym->value, result.error});
+                }
                 continue;
             }
             Function fn = std::move(*result.fn);
@@ -1375,6 +1385,10 @@ int runImagePipeline(const CliOptions& opt,
             if (!bf.fn) {
                 std::cerr << "error: " << bf.error << "\n";
                 ++failures;
+                if (!opt.sarifPath.empty()) {
+                    sarifFailures.push_back({sym->name, sym->value,
+                                             bf.error});
+                }
                 continue;
             }
             Function fn = std::move(*bf.fn);
@@ -1408,6 +1422,15 @@ int runImagePipeline(const CliOptions& opt,
             if (dumpCfg) dumpCFG(fn);
             built.push_back(std::move(fn));
         }
+    }
+
+    // --sarif FILE: write the report once every attempted function's
+    // outcome is known (before the emit path; also covers built.empty()).
+    if (!opt.sarifPath.empty()) {
+        const int sarifRc = writeSarifReport(
+            opt.sarifPath, view, opt.path, sarifFailures, queue.size(),
+            built.size());
+        if (sarifRc != 0) return sarifRc;
     }
 
     if (built.empty()) return 1;

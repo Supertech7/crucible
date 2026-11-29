@@ -907,8 +907,11 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
 
     std::vector<const dc::ElfSymbol*> selected;
     // --xrefs/--refs are whole-program queries: without an explicit --func
-    // they scan every function rather than listing and exiting.
-    if (all || ((xrefsOut || refsTarget) && wanted.empty())) {
+    // they scan every function rather than listing and exiting. --sarif is
+    // likewise a whole-program export: its findings cover every function
+    // the analysis attempted, so it defaults to --all when --func is absent.
+    if (all || ((xrefsOut || refsTarget || !opt.sarifPath.empty()) &&
+                wanted.empty())) {
         selected = functions;
     } else if (!wanted.empty()) {
         Addr address = 0;
@@ -967,6 +970,10 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
 
     std::vector<dc::Function> built;
     int failures = 0;
+    // --sarif: per-function failure records for the SARIF report (only
+    // populated when the flag is set — the error strings are already
+    // computed for stderr either way).
+    std::vector<SarifDecompileFailure> sarifFailures;
     // --xrefs collects data-address immediates at build time: later folds
     // (foldConstDataLoads etc.) erase the address constants they consume.
     std::unordered_map<Addr, std::unordered_set<Addr>> dataRefs;
@@ -1056,6 +1063,11 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             if (!result.fn) {
                 std::cerr << "error: " << result.error << "\n";
                 ++failures;
+                if (!opt.sarifPath.empty()) {
+                    const dc::ElfSymbol* sym = queue[result.index].sym;
+                    sarifFailures.push_back(
+                        {sym->name, sym->value, result.error});
+                }
                 continue;
             }
             dc::Function fn = std::move(*result.fn);
@@ -1078,6 +1090,10 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             if (!bf.fn) {
                 std::cerr << "error: " << bf.error << "\n";
                 ++failures;
+                if (!opt.sarifPath.empty()) {
+                    sarifFailures.push_back({sym->name, sym->value,
+                                             bf.error});
+                }
                 continue;
             }
             dc::Function fn = std::move(*bf.fn);
@@ -1112,6 +1128,18 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             if (dumpCfg) dumpCFG(fn);
             built.push_back(std::move(fn));
         }
+    }
+
+    // --sarif FILE: every attempted function's outcome is known now —
+    // write the report before the emit/xrefs/refs paths diverge (it also
+    // covers the built.empty() early return: an all-failures run is
+    // still a valid report). queue.size() is the final attempted count
+    // (--with-callees expansion included).
+    if (!opt.sarifPath.empty()) {
+        const int sarifRc = writeSarifReport(
+            opt.sarifPath, *elf, opt.path, sarifFailures, queue.size(),
+            built.size());
+        if (sarifRc != 0) return sarifRc;
     }
 
     if (built.empty()) return 1;
@@ -1780,6 +1808,31 @@ dc::Result<dc::CliCaptureResult> runCliInProcess(
 // the post-parse body of the old main(); `cache == nullptr` forces a fresh
 // context (plain CLI invocations).
 int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
+    // --sarif is a decompile-pipeline export: it cannot combine with the
+    // standalone modes that return before any function is built (their
+    // dispatch is below), nor with the inventory/emulate early-returns
+    // inside runPipeline/runImagePipeline. Checked up front so the flag
+    // is never silently ignored.
+    if (!opt.sarifPath.empty()) {
+        if (!opt.reprojInfoPath.empty() || !opt.reprojExportDb.empty() ||
+            !opt.reprojSearchPath.empty() || !opt.dbOps.empty() ||
+            !opt.diffPathA.empty() || !opt.diffPathB.empty() ||
+            !opt.reprojPath.empty()) {
+            std::cerr << "error: --sarif cannot be combined with "
+                         "standalone modes (--reproj*/--db-*/--diff)\n";
+            return 2;
+        }
+        if (opt.list || opt.listObjects || opt.listStrings || opt.jsonOut ||
+            opt.fidOut || opt.entropyReport || !opt.unpackEntry.empty() ||
+            opt.searchPattern || opt.searchSection ||
+            !opt.emulateWanted.empty()) {
+            std::cerr << "error: --sarif requires a decompile run; cannot "
+                         "be combined with --list/--json/--fid/--entropy/"
+                         "--search/--unpack/--emulate\n";
+            return 2;
+        }
+    }
+
     // --reproj-info FILE is a standalone database query: it needs no ELF
     // input, so it bypasses the positional-path requirement entirely.
     if (!opt.reprojInfoPath.empty()) {

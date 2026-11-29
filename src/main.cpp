@@ -299,6 +299,12 @@ void usage() {
                  "  --entropy         print a Shannon-entropy report over the\n"
                  "                    image's allocated sections (packed/\n"
                  "                    encrypted-region detection)\n"
+                 "  --sarif FILE      run the decompile pipeline, then write a\n"
+                 "                    SARIF 2.1.0 report of detected findings\n"
+                 "                    (failed decompiles, high-entropy regions)\n"
+                 "                    to FILE. With no --func/--all every\n"
+                 "                    function is analyzed, like --xrefs;\n"
+                 "                    works on ELF and --image inputs\n"
                  "  --unpack ADDR      bounded-emulate code at ADDR under the\n"
                  "                    instruction engines; report stop reason,\n"
                  "                    steps, and captured memory writes\n"
@@ -353,6 +359,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     bool stats = false;
     bool progress = false;
     bool entropyReport = false;
+    std::string sarifPath;
     std::string unpackEntry, unpackDump, unpackOut, unpackMaxSteps;
     std::string jobsArg;
     std::string depthArg;
@@ -541,6 +548,22 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
             progress = true;
         } else if (arg == "--entropy") {
             entropyReport = true;
+        } else if (arg == "--sarif") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --sarif requires a file path\n";
+                exitCode = 2; return false;
+            }
+            sarifPath = argv[++i];
+            if (sarifPath.empty()) {
+                std::cerr << "error: --sarif requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg.rfind("--sarif=", 0) == 0) {
+            sarifPath = arg.substr(8);
+            if (sarifPath.empty()) {
+                std::cerr << "error: --sarif requires a file path\n";
+                exitCode = 2; return false;
+            }
         } else if (arg == "--unpack") {
             if (i + 1 >= argc) {
                 std::cerr << "error: --unpack requires an address\n";
@@ -1188,6 +1211,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.stats = stats;
     opt.progress = progress;
     opt.entropyReport = entropyReport;
+    opt.sarifPath = sarifPath;
     opt.unpackEntry = unpackEntry;
     opt.unpackDump = unpackDump;
     opt.unpackOut = unpackOut;
@@ -1497,8 +1521,9 @@ int main(int argc, char** argv) {
             if (!parseCliArgs(static_cast<int>(pargv.size()), pargv.data(),
                               opt, parseCode))
                 return parseCode;
-            if (opt.mcpMode || opt.rpcMode) {
-                std::cerr << "error: --gdb cannot be combined with --mcp/--rpc\n";
+            if (opt.mcpMode || opt.rpcMode || !opt.sarifPath.empty()) {
+                std::cerr << "error: --gdb cannot be combined with "
+                             "--mcp/--rpc/--sarif\n";
                 return 2;
             }
             return runGdbCli(opt, gdbPort);
