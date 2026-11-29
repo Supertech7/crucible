@@ -1437,7 +1437,6 @@ private:
                     }
 
                     const int nb = static_cast<int>(bodies.size());
-                    const int nBlocks = static_cast<int>(fn_.blocks.size());
                     // Case values may share one target block. Only the
                     // FIRST occurrence of a duplicated id may inline: the
                     // later `case N: goto L_<addr>` arms jump to the label
@@ -1465,127 +1464,54 @@ private:
                                 dupLater[i] = 1;
                         }
                     }
+                    // Bodies that stay pure `goto` arms: unresolved or
+                    // self-referential targets, already-emitted blocks,
+                    // outer-stop members, and non-first occurrences of
+                    // duplicated ids (the representative inlines; the
+                    // `goto L_<addr>` arms land on its recorded position).
+                    // Every other body inlines through emitSeq with a
+                    // per-body stop set: Jump/Fall/Return bodies keep
+                    // their old shapes (break / fallthrough / return),
+                    // CondJump and nested-switch bodies now structure
+                    // inline as well, and exits that are not
+                    // join-compatible become `goto L_<exit>` stops — the
+                    // target is still emitted exactly once, which covers
+                    // shared tails with outside predecessors and jumps
+                    // into non-adjacent case bodies.
                     std::vector<char> arm(nb, 0);
-                    std::vector<int> fallTarget(nb, -1);
-                    std::unordered_map<int, int> idToIdx;
-                    std::set<int> bodyIds;
                     for (int i = 0; i < nb; ++i) {
                         const int id = bodies[i].id;
                         if (id < 0 || id == cur || consumed_[id] || stop.count(id) ||
-                            dupLater[i] || idToIdx.count(id)) {
+                            dupLater[i]) {
                             arm[i] = 1;
-                        } else {
-                            idToIdx[id] = i;
-                            bodyIds.insert(id);
                         }
                     }
 
-                    // Monotone classification: hard term/pred failures arm a
-                    // body; join conflicts and bad fallthroughs arm more.
-                    // Arms only grow, so this reaches a fixpoint.
-                    for (bool changed = true; changed;) {
-                        changed = false;
-                        for (int i = 0; i < nb && !arm[i]; ++i) {
-                            const auto& bb = fn_.blocks[bodies[i].id];
-                            bool bad = false;
-                            switch (bb.term.kind) {
-                                case TermKind::Return:
-                                case TermKind::TailCall:
-                                    break;
-                                case TermKind::Jump:
-                                    for (int s : bb.succ) {
-                                        if (s < 0 || s >= nBlocks || bodyIds.count(s)) bad = true;
-                                    }
-                                    break;
-                                case TermKind::Fall: {
-                                    auto it = blockAt_.find(bb.end);
-                                    if (it == blockAt_.end()) {
-                                        bad = true;
-                                    } else {
-                                        fallTarget[i] = it->second;
-                                    }
-                                    break;
-                                }
-                                default:
-                                    bad = true;
-                                    break;
-                            }
-                            if (!bad) {
-                                for (int p : rpreds_[bodies[i].id]) {
-                                    if (p == cur) continue;
-                                    const auto pit = idToIdx.find(p);
-                                    if (pit == idToIdx.end() || arm[pit->second]) {
-                                        bad = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (bad) {
-                                arm[i] = 1;
-                                changed = true;
-                            }
-                        }
-                        // Join targets among surviving Jump bodies.
-                        std::set<int> joins;
-                        for (int i = 0; i < nb; ++i) {
-                            if (arm[i]) continue;
-                            const auto& bb = fn_.blocks[bodies[i].id];
-                            if (bb.term.kind != TermKind::Jump) continue;
-                            for (int s : bb.succ) joins.insert(s);
-                        }
-                        const bool joinConflict = joins.size() > 1;
-                        const int joinBlock = joins.size() == 1 ? *joins.begin() : -1;
-                        for (int i = 0; i < nb && !arm[i]; ++i) {
-                            const auto& bb = fn_.blocks[bodies[i].id];
-                            if (bb.term.kind == TermKind::Jump && joinConflict) {
-                                arm[i] = 1;
-                                changed = true;
-                                continue;
-                            }
-                            if (bb.term.kind == TermKind::Fall && fallTarget[i] != -1) {
-                                const int expected = i + 1 < nb ? bodies[i + 1].id : joinBlock;
-                                if (expected == -1 || fallTarget[i] != expected) {
-                                    arm[i] = 1;
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-
-                    // Recompute the join among the final inline Jump bodies.
                     int joinBlock = -1;
-                    {
-                        std::set<int> joins;
-                        for (int i = 0; i < nb; ++i) {
-                            if (arm[i]) continue;
-                            const auto& b = fn_.blocks[bodies[i].id];
-                            if (b.term.kind == TermKind::Jump) {
-                                for (int s : b.succ) joins.insert(s);
-                            }
-                        }
-                        if (joins.size() == 1) joinBlock = *joins.begin();
-                    }
-
-                    // Multi-block body expansion: an armed body may still
-                    // inline when its private region — blocks reachable only
-                    // through the body entry — exits solely to the join (or
-                    // nowhere, i.e. every path returns). A successor joins
-                    // the region only when ALL its preds are already inside,
-                    // which rejects shared tails, the join itself, and every
-                    // other case entry. Exits to anything else (the next
-                    // case, loop actions, outer stops, labels) disqualify
-                    // the body: emitSeq's internal branches may only stop at
-                    // ONE join, so fallthrough is left to single-block bodies.
-                    std::vector<char> multi(nb, 0);
+                    std::vector<std::set<int>> bstop(nb);
+                    const auto nextBody = [&](int i) -> int {
+                        return i + 1 < nb ? bodies[i + 1].id : -1;
+                    };
                     {
                         const int nB = static_cast<int>(fn_.blocks.size());
                         std::set<int> bodyIdSet;
                         for (const auto& b : bodies) {
                             if (b.id >= 0) bodyIdSet.insert(b.id);
                         }
+                        // Private-region expansion + exit computation for
+                        // every inlinable body: a successor joins the
+                        // region only when ALL its preds are already
+                        // inside, which rejects shared tails, other case
+                        // entries, the join itself, and the dispatch
+                        // block — those become exits instead. Exits are
+                        // not vetoes: each lands in the body's emitSeq
+                        // stop set and prints as `break` (the join),
+                        // verified fallthrough (the next case entry), or
+                        // `goto L_<exit>` — the shared tail is still
+                        // emitted exactly once by the outer walk.
                         std::vector<std::set<int>> exitsOf(nb);
                         for (int i = 0; i < nb; ++i) {
-                            if (!arm[i] || bodies[i].id < 0) continue;
+                            if (arm[i] || bodies[i].id < 0) continue;
                             std::set<int> region{bodies[i].id};
                             std::set<int>& exits = exitsOf[i];
                             std::vector<int> wl{bodies[i].id};
@@ -1679,12 +1605,21 @@ private:
                         // would bind the SWITCH instead, so a cone touching
                         // loop machinery must stay a goto arm.
                         std::unordered_set<int> loopBlocks;
+                        // Loop headers and pre-headers are NOT valid goto
+                        // exits: a `goto L_<header>` lands before the
+                        // `for (`/`while (` line and re-runs the init (or
+                        // re-tests a while — only accidentally correct),
+                        // and a pre-header edge re-runs the init stmts.
+                        // Bodies exiting to them stay goto arms.
+                        std::unordered_set<int> loopEntry;
                         for (const auto& [h, L] : loops_) {
                             loopBlocks.insert(h);
                             loopBlocks.insert(L.preHeader);
                             loopBlocks.insert(L.latch);
                             loopBlocks.insert(L.exit);
                             for (int b : L.body) loopBlocks.insert(b);
+                            if (h >= 0) loopEntry.insert(h);
+                            if (L.preHeader >= 0) loopEntry.insert(L.preHeader);
                         }
                         // Bounded branching-cone proof (the deferred
                         // multi-exit case): true when EVERY path from exit
@@ -1749,121 +1684,231 @@ private:
                                 };
                             return reachJ(e);
                         };
-                        int expJoin = joinBlock;
-                        if (expJoin == -1) {
-                            // Candidate joins: every raw exit first (stopping
-                            // earlier inlines less), then each exit's ultimate
-                            // sink (covers exits that are themselves forward
-                            // stubs to a shared join). A candidate is viable
-                            // only when EVERY exit of EVERY armed body is the
-                            // candidate or forwards to it.
-                            std::vector<int> candRaw, candSink, candIpdom;
-                            {
-                                std::set<int> raw, sinks, ipdoms;
-                                for (int i = 0; i < nb; ++i) {
-                                    if (!arm[i] || bodies[i].id < 0 ||
-                                        dupLater[i])
-                                        continue;
-                                    for (int e : exitsOf[i]) {
-                                        raw.insert(e);
-                                        const int s = sinkOf(e);
-                                        if (s != -1) sinks.insert(s);
-                                    }
-                                }
-                                // Postdominator candidates: the immediate
-                                // postdominator of a body entry or of a
-                                // branching exit is the natural merge point
-                                // of a cone-shaped body — every path from
-                                // the entry passes it, so viable() tends to
-                                // accept it. It is only a proposal; the
-                                // per-exit coneToJoin proof still decides.
-                                const auto ipdomCand = [&](int x) {
-                                    if (x < 0 || x >= static_cast<int>(ipdom_.size()))
-                                        return;
-                                    const int d = ipdom_[x];
-                                    if (d >= 0 && d < nB && !bodyIdSet.count(d) &&
-                                        d != cur)
-                                        ipdoms.insert(d);
-                                };
-                                for (int i = 0; i < nb; ++i) {
-                                    if (!arm[i] || bodies[i].id < 0 ||
-                                        dupLater[i])
-                                        continue;
-                                    ipdomCand(bodies[i].id);
-                                    for (int e : exitsOf[i]) ipdomCand(e);
-                                }
-                                for (int c : raw) {
-                                    if (c >= 0 && c < nB && !bodyIdSet.count(c) &&
-                                        c != cur)
-                                        candRaw.push_back(c);
-                                }
-                                for (int c : sinks) {
-                                    if (c >= 0 && c < nB && !bodyIdSet.count(c) &&
-                                        c != cur &&
-                                        std::find(candRaw.begin(), candRaw.end(),
-                                                  c) == candRaw.end())
-                                        candSink.push_back(c);
-                                }
-                                for (int c : ipdoms) {
-                                    if (std::find(candRaw.begin(), candRaw.end(),
-                                                  c) == candRaw.end() &&
-                                        std::find(candSink.begin(), candSink.end(),
-                                                  c) == candSink.end())
-                                        candIpdom.push_back(c);
+                        // Exits that cannot be goto targets keep the body
+                        // a goto arm: loop headers/pre-headers (a goto
+                        // there re-runs the init clause or mis-binds
+                        // break/continue) and consumed blocks with no
+                        // recorded emission position (the label retrofit
+                        // would dangle). Unconditional Jumps whose target
+                        // is not a known block would throw inside emitSeq.
+                        for (int i = 0; i < nb; ++i) {
+                            if (arm[i] || bodies[i].id < 0) continue;
+                            bool bad = false;
+                            for (int e : exitsOf[i]) {
+                                if (loopEntry.count(e) != 0 ||
+                                    (consumed_[e] && !blockPos_.count(e))) {
+                                    bad = true;
+                                    break;
                                 }
                             }
-                            auto viable = [&](int c) {
-                                for (int i = 0; i < nb; ++i) {
-                                    if (!arm[i] || bodies[i].id < 0 ||
-                                        dupLater[i])
-                                        continue;
-                                    for (int e : exitsOf[i]) {
-                                        if (e != c && !coneToJoin(e, c))
-                                            return false;
-                                    }
-                                }
-                                return true;
-                            };
-                            for (int c : candRaw) {
-                                if (viable(c)) { expJoin = c; break; }
-                            }
-                            if (expJoin == -1) {
-                                for (int c : candSink) {
-                                    if (viable(c)) { expJoin = c; break; }
+                            if (!bad) {
+                                const Terminator& bt =
+                                    fn_.blocks[bodies[i].id].term;
+                                if (bt.kind == TermKind::Jump &&
+                                    blockAt_.find(bt.target) ==
+                                        blockAt_.end()) {
+                                    bad = true;
                                 }
                             }
-                            if (expJoin == -1) {
-                                for (int c : candIpdom) {
-                                    if (viable(c)) { expJoin = c; break; }
-                                }
-                            }
-                            if (expJoin == -1 && !candRaw.empty() &&
-                                !candSink.empty()) {
-                                expJoin = -2;  // conflicting joins: no expansion
-                            }
+                            if (bad) arm[i] = 1;
                         }
-                        for (int i = 0; i < nb && expJoin != -2; ++i) {
-                            // Non-first occurrences of a duplicated id stay
-                            // pure gotos: expanding the same block under two
-                            // case labels via emitSeq would emit it twice
-                            // and corrupt blockPos_. The representative's
-                            // blockPos_ is where their `goto L_<addr>` lands.
-                            if (!arm[i] || bodies[i].id < 0 || dupLater[i])
-                                continue;
-                            const auto& ex = exitsOf[i];
-                            bool ok = ex.empty();
-                            if (!ok && expJoin != -1 && !bodyIdSet.count(expJoin)) {
-                                ok = true;
-                                for (int e : ex) {
-                                    if (e != expJoin && !coneToJoin(e, expJoin)) {
-                                        ok = false;
+
+                        // An exit is "joinable" when it is not already
+                        // handled by a goto/fallthrough stop: case entries,
+                        // the dispatch block, consumed blocks, and outer
+                        // stops are excluded — coneToJoin would veto them
+                        // anyway, and skipping them here keeps a single
+                        // inter-case edge from poisoning the global join.
+                        const auto joinable = [&](int e) -> bool {
+                            return e >= 0 && e < nB &&
+                                   !bodyIdSet.count(e) && e != cur &&
+                                   !consumed_[e] && !stop.count(e);
+                        };
+
+                        // Join candidates for one body's exit set: raw
+                        // exits first (stopping earlier inlines less),
+                        // then each exit's ultimate single-continuation
+                        // sink, then immediate-postdominator candidates
+                        // (only proposals — coneToJoin still decides).
+                        const auto ipdomCand = [&](int x,
+                                                   std::set<int>& ipdoms) {
+                            if (x < 0 ||
+                                x >= static_cast<int>(ipdom_.size()))
+                                return;
+                            const int d = ipdom_[x];
+                            if (d >= 0 && d < nB && !bodyIdSet.count(d) &&
+                                d != cur)
+                                ipdoms.insert(d);
+                        };
+                        const auto candidatesFor =
+                            [&](int i, std::set<int>& raw,
+                                std::set<int>& sinks,
+                                std::set<int>& ipdoms) {
+                                for (int e : exitsOf[i]) {
+                                    if (!joinable(e)) continue;
+                                    raw.insert(e);
+                                    const int s = sinkOf(e);
+                                    if (s != -1) sinks.insert(s);
+                                }
+                                ipdomCand(bodies[i].id, ipdoms);
+                                for (int e : exitsOf[i])
+                                    ipdomCand(e, ipdoms);
+                            };
+
+                        // Global join: a candidate that EVERY joinable exit
+                        // of EVERY inlinable body reaches (itself or
+                        // through the bounded cone proof). This is the
+                        // block the switch's `break`s exit to.
+                        int joinG = -1;
+                        {
+                            bool anyJoinable = false;
+                            for (int i = 0; i < nb && !anyJoinable; ++i) {
+                                if (arm[i] || bodies[i].id < 0) continue;
+                                for (int e : exitsOf[i]) {
+                                    if (joinable(e)) {
+                                        anyJoinable = true;
                                         break;
                                     }
                                 }
                             }
-                            if (ok) {
-                                multi[i] = 1;
-                                if (joinBlock == -1 && expJoin != -1) joinBlock = expJoin;
+                            if (anyJoinable) {
+                                std::set<int> gRaw, gSink, gIpdom;
+                                for (int i = 0; i < nb; ++i) {
+                                    if (arm[i] || bodies[i].id < 0)
+                                        continue;
+                                    candidatesFor(i, gRaw, gSink, gIpdom);
+                                }
+                                const auto viableAll = [&](int c) {
+                                    for (int i = 0; i < nb; ++i) {
+                                        if (arm[i] || bodies[i].id < 0)
+                                            continue;
+                                        for (int e : exitsOf[i]) {
+                                            if (!joinable(e)) continue;
+                                            if (e != c &&
+                                                !coneToJoin(e, c))
+                                                return false;
+                                        }
+                                    }
+                                    return true;
+                                };
+                                for (int c : gRaw) {
+                                    if (viableAll(c)) { joinG = c; break; }
+                                }
+                                if (joinG == -1) {
+                                    for (int c : gSink) {
+                                        if (viableAll(c)) {
+                                            joinG = c;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (joinG == -1) {
+                                    for (int c : gIpdom) {
+                                        if (viableAll(c)) {
+                                            joinG = c;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Per-body join: prefer the global join when this
+                        // body's exits all reach it (the common case —
+                        // cones inline and `break` exits the switch);
+                        // otherwise search this body's own candidates so a
+                        // body with a private merge still inlines its cone
+                        // even when siblings disagree.
+                        std::vector<int> joinOf(nb, -1);
+                        for (int i = 0; i < nb; ++i) {
+                            if (arm[i] || bodies[i].id < 0) continue;
+                            bool hasJoinable = false;
+                            for (int e : exitsOf[i]) {
+                                if (joinable(e)) {
+                                    hasJoinable = true;
+                                    break;
+                                }
+                            }
+                            if (!hasJoinable) continue;
+                            if (joinG != -1) {
+                                bool ok = true;
+                                for (int e : exitsOf[i]) {
+                                    if (joinable(e) && e != joinG &&
+                                        !coneToJoin(e, joinG)) {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if (ok) {
+                                    joinOf[i] = joinG;
+                                    continue;
+                                }
+                            }
+                            std::set<int> raw, sinks, ipdoms;
+                            candidatesFor(i, raw, sinks, ipdoms);
+                            const auto viable = [&](int c) {
+                                for (int e : exitsOf[i]) {
+                                    if (joinable(e) && e != c &&
+                                        !coneToJoin(e, c))
+                                        return false;
+                                }
+                                return true;
+                            };
+                            int j = -1;
+                            for (int c : raw) {
+                                if (viable(c)) { j = c; break; }
+                            }
+                            if (j == -1) {
+                                for (int c : sinks) {
+                                    if (viable(c)) { j = c; break; }
+                                }
+                            }
+                            if (j == -1) {
+                                for (int c : ipdoms) {
+                                    if (viable(c)) { j = c; break; }
+                                }
+                            }
+                            joinOf[i] = j;
+                        }
+
+                        // Stop sets. joinOf[i] is always a stop (emitSeq
+                        // halts there and the arm prints break/goto);
+                        // joinable exits that coneToJoin it inline their
+                        // cone instead; every other exit — case entries,
+                        // consumed blocks, outer stops — is a goto stop.
+                        for (int i = 0; i < nb; ++i) {
+                            if (arm[i] || bodies[i].id < 0) continue;
+                            const int j = joinOf[i];
+                            std::set<int> st;
+                            if (j != -1) st.insert(j);
+                            for (int e : exitsOf[i]) {
+                                if (e == j) continue;
+                                if (j != -1 && joinable(e) &&
+                                    coneToJoin(e, j))
+                                    continue;
+                                st.insert(e);
+                            }
+                            bstop[i] = std::move(st);
+                        }
+                        joinBlock = joinG;
+                        if (joinBlock == -1) {
+                            // No global merge: `break` targets the most
+                            // common per-body join (any choice is correct
+                            // — arms whose join differs emit `goto`).
+                            std::unordered_map<int, int> votes;
+                            std::vector<int> order;
+                            for (int i = 0; i < nb; ++i) {
+                                const int j = joinOf[i];
+                                if (j < 0 || arm[i]) continue;
+                                if (!votes.count(j)) order.push_back(j);
+                                ++votes[j];
+                            }
+                            int best = 0;
+                            for (int j : order) {
+                                if (votes[j] > best) {
+                                    best = votes[j];
+                                    joinBlock = j;
+                                }
                             }
                         }
                     }
@@ -1885,63 +1930,33 @@ private:
 
                     for (int i = 0; i < nb; ++i) {
                         const SwitchBody& body = bodies[i];
-                        if (multi[i]) {
-                            line(body.isDefault ? "default:"
-                                                : "case " + caseValueText(cur, body.value) + ":");
-                            std::set<int> bstop;
-                            if (joinBlock != -1) bstop.insert(joinBlock);
-                            depth_++;
-                            const int r = emitSeq(body.id, bstop);
-                            depth_--;
-                            if (r >= 0 && r == joinBlock)
-                                line("break;", term.insnAddr);
-                            // r == -1 means every path returned or looped away.
-                            continue;
-                        }
                         if (arm[i]) {
                             armGoto(body.isDefault ? "default: "
                                                    : "case " + caseValueText(cur, body.value) + ": ",
                                     body);
                             continue;
                         }
-                        const int targetId = body.id;
-                        consumed_[targetId] = true;
-                        // Record the emission position so a `goto` into this
-                        // body (case->case edge, shared forwarder) retrofits a
-                        // label here instead of dangling.
-                        blockPos_[targetId] = out_.size();
-                        const BasicBlock& cb = fn_.blocks[targetId];
                         line(body.isDefault ? "default:"
                                             : "case " + caseValueText(cur, body.value) + ":");
                         depth_++;
-                        emitStmts(targetId);
-                        switch (cb.term.kind) {
-                            case TermKind::Return:
-                                if (!returnsViaCall(cb, elf_, calleeTypes_))
-                                    line(returnStmt(cb.term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_, arch_),
-                                         cb.term.insnAddr);
-                                break;
-                            case TermKind::TailCall:
-                                line(retCallText(elf_, calleeTypes_, cb.term.target,
-                                                 cb.term.argCount, cb.term.fpArgCount, types_,
-                                                 cb.term.tailArgs.empty()
-                                                     ? nullptr
-                                                     : &cb.term.tailArgs,
-                                                 structs_, scalarObjs_, names_,
-                                                 slots_, fpReturn_, arch_),
-                                     cb.term.insnAddr);
-                                break;
-                            case TermKind::Jump:
-                                line("break;", cb.term.insnAddr);
-                                break;
-                            case TermKind::Fall:
-                                break;  // verified fallthrough to next body/join
-                            default:
-                                line("goto L_" + hexDigits(cb.start) + ";",
-                                     cb.term.insnAddr);
-                                break;
-                        }
+                        const int r = emitSeq(body.id, bstop[i]);
                         depth_--;
+                        if (r >= 0) {
+                            if (r == joinBlock) {
+                                line("break;", term.insnAddr);
+                            } else if (r != nextBody(i)) {
+                                // Shared tail, non-adjacent case entry,
+                                // outer code: the target is emitted once
+                                // elsewhere, so a goto preserves the edge.
+                                line(gotoTargetText(r), term.insnAddr);
+                            }
+                            // r == nextBody(i): the CFG edge lands on the
+                            // next case entry — C fallthrough into the
+                            // next `case`/`default` label is exact (the
+                            // label is emitted immediately after, whatever
+                            // shape that body takes).
+                        }
+                        // r == -1 means every path returned or looped away.
                     }
                     depth_--;
                     line("}");

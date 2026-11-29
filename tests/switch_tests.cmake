@@ -241,15 +241,17 @@ set_tests_properties(decompile_swdup_body PROPERTIES
     PASS_REGULAR_EXPRESSION "case 2:.*return a0 \\+ 103"
     FAIL_REGULAR_EXPRESSION "goto \\*")
 
-# swdupm: near-miss — slots 1 and 2 alias a shared body whose exits land
+# swdupm: slots 1 and 2 alias a shared multi-block body whose exits land
 # on TWO distinct non-join blocks (F1/F2, both with outside predecessors
-# and side effects so they survive tail folding). Every occurrence must
-# stay a `goto` arm; nothing may inline.
+# and side effects so they survive tail folding). The goto-only cone
+# proof fails, but the body still inlines inside case 1's arm; case 2
+# keeps a `goto` onto the retrofitted label and F1/F2 are emitted once
+# after the switch.
 add_test(NAME decompile_swdupm COMMAND $<TARGET_FILE:riscv-decomp> --func swdupm ${DC_FIXTURE})
 set_tests_properties(decompile_swdupm PROPERTIES
     FIXTURES_REQUIRED sample_elf
-    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 1: goto L_1cdc.*case 2: goto L_1cdc"
-    FAIL_REGULAR_EXPRESSION "goto \\*")
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 1:\nL_1cdc.*case 2: goto L_1cdc"
+    FAIL_REGULAR_EXPRESSION "goto \\*|case 1: goto")
 
 # swcone: case 1's exit is a shared conditional diamond (also reached
 # from default, so it sits outside the body's private region) whose
@@ -261,10 +263,31 @@ set_tests_properties(decompile_swcone PROPERTIES
     FIXTURES_REQUIRED sample_elf
     PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 1:.*a0 \\+= 1;.*if \\(\\*sp >= 0\\).*a0 \\+= 10;.*a0 -= 1;.*break;.*default:.*goto L_1d48")
 
-# swconem: near-miss — the same diamond's else arm escapes into the
-# default arm instead of reaching the join, so the all-paths proof
-# fails and every body stays a `goto` arm.
+# swconem: the same diamond's else arm escapes into the default arm
+# instead of reaching the join, so the all-paths proof fails — the
+# shared diamond stays outside the switch and bodies exit through `goto`
+# onto its retrofitted label. Each arm still inlines its private prefix.
 add_test(NAME decompile_swconem COMMAND $<TARGET_FILE:riscv-decomp> --func swconem ${DC_FIXTURE})
 set_tests_properties(decompile_swconem PROPERTIES
     FIXTURES_REQUIRED sample_elf
-    PASS_REGULAR_EXPRESSION "case 0: goto L_1dc4.*case 1: goto L_1dcc.*case 2: goto L_1dd4.*default: goto L_1df4")
+    PASS_REGULAR_EXPRESSION "case 1:.*a0 \\+= 1;.*goto L_1ddc.*default:.*a0 = -1;.*goto L_1ddc"
+    FAIL_REGULAR_EXPRESSION "case [0-9]: goto|default: goto")
+
+# swft: inter-case fallthrough through a MULTI-block private region —
+# case 1's two blocks exit only into case 2's entry, so the arm emits
+# both adds with no break/goto; C fallthrough into `case 2:` is exact.
+add_test(NAME decompile_swft COMMAND $<TARGET_FILE:riscv-decomp> --func swft ${DC_FIXTURE})
+set_tests_properties(decompile_swft PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "case 1:.*a0 \\+= 2;.*a0 \\+= 3;\n    case 2:"
+    FAIL_REGULAR_EXPRESSION "goto \\*|case 1: goto")
+
+# swftm: near-miss — same body, but its exit lands on default (non-adjacent:
+# case 2's label intervenes), so the arm inlines its blocks then emits a
+# `goto` onto the label retrofitted inside the default arm instead of
+# falling through.
+add_test(NAME decompile_swftm COMMAND $<TARGET_FILE:riscv-decomp> --func swftm ${DC_FIXTURE})
+set_tests_properties(decompile_swftm PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "case 1:.*a0 \\+= 2;.*a0 \\+= 3;.*goto L_1ed4.*default:"
+    FAIL_REGULAR_EXPRESSION "goto \\*|case 1: goto")

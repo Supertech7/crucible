@@ -1986,7 +1986,9 @@ assert len(text) == SWDUP_ADDR - TEXT_ADDR + 0x48
 # F1/F2 are shared tails WITH side effects (stores), so they cannot be
 # tail-folded into returns: the shared body's exits land on TWO distinct
 # non-join blocks (F1 preds {SNEG,DEF}, F2 preds {CASE0,SPOS}), and the
-# join candidates conflict — every occurrence must stay a `goto` arm.
+# join candidates conflict — the shared body still inlines inside the
+# first occurrence's arm (goto-only exit sets no longer veto), while
+# later occurrences keep `goto` arms onto its retrofitted label.
 SWDUPM_ADDR = 0x1CB4
 SWDUPM_CASE0 = SWDUPM_ADDR + 0x20    # 0x1cd4
 SWDUPM_SHARED = SWDUPM_ADDR + 0x28   # 0x1cdc  slots 1 and 2
@@ -2098,7 +2100,8 @@ assert len(text) == SWCONE_ADDR - TEXT_ADDR + 0x94
 
 # int swconem(int a) { same shape as swcone, but the diamond's else arm
 # escapes into case 2's body instead of reaching the join — one path
-# never reaches J, so every occurrence must stay a `goto` arm.
+# never reaches J, so the shared diamond cannot inline: arms emit their
+# private prefixes then `goto` onto the diamond's retrofitted label.
 SWCONEM_ADDR = 0x1DA4
 SWCONEM_CASE0 = SWCONEM_ADDR + 0x20   # 0x1dc4
 SWCONEM_CASE1 = SWCONEM_ADDR + 0x28   # 0x1dcc
@@ -2154,6 +2157,92 @@ swconem_words = [
 ]
 text += b"".join(word.to_bytes(4, "little") for word in swconem_words)
 assert len(text) == SWCONEM_ADDR - TEXT_ADDR + 0x94
+
+# int swft(int a) { int r = a; switch (a) { case 0: r += 1; break;
+#   case 1: r += 2; r += 3;   /* falls into case 2 */
+#   case 2: r += 4; break; default: r = -1; }
+#   gvar = r; return r + 100; }   /* gvar store defeats return folding */
+# Inter-case fallthrough through a MULTI-block body: case 1's private
+# region is two non-adjacent blocks (C1B2 sits after case 2 in memory)
+# whose only exit is case 2's entry. The arm must emit both adds with no
+# break/goto — C fallthrough into `case 2:` is the exact CFG edge.
+SWFT_ADDR = 0x1E38
+SWFT_CASE0 = SWFT_ADDR + 0x20    # 0x1e58
+SWFT_CASE1 = SWFT_ADDR + 0x28    # 0x1e60
+SWFT_CASE2 = SWFT_ADDR + 0x30    # 0x1e68
+SWFT_C1B2 = SWFT_ADDR + 0x38     # 0x1e70  case1 block2 -> case2 entry
+SWFT_DEFAULT = SWFT_ADDR + 0x40  # 0x1e78
+SWFT_JOIN = SWFT_ADDR + 0x48     # 0x1e80
+SWFT_TABLE = 0x21C0
+text += b"\0" * (SWFT_ADDR - TEXT_ADDR - len(text))
+swft_words = [
+    sltiu(T0, A0, 3),                                    # 0x1e38
+    beq(T0, ZERO, SWFT_DEFAULT - (SWFT_ADDR + 4)),      # 0x1e3c -> default
+    slli(T1, A0, 2),                                     # 0x1e40
+    lui(T2, SWFT_TABLE >> 12),                           # 0x1e44  0x2000
+    addi(T2, T2, SWFT_TABLE & 0xFFF),                    # 0x1e48  0x21c0
+    add(T2, T2, T1),                                     # 0x1e4c
+    lw(T3, 0, T2),                                       # 0x1e50
+    jalr(ZERO, T3, 0),                                   # 0x1e54
+    addi(A0, A0, 1),                                     # 0x1e58  case 0
+    jal(ZERO, SWFT_JOIN - (SWFT_ADDR + 0x24)),           # 0x1e5c -> join
+    addi(A0, A0, 2),                                     # 0x1e60  case 1
+    jal(ZERO, SWFT_C1B2 - (SWFT_ADDR + 0x2C)),           # 0x1e64 -> b2
+    addi(A0, A0, 4),                                     # 0x1e68  case 2
+    jal(ZERO, SWFT_JOIN - (SWFT_ADDR + 0x34)),           # 0x1e6c -> join
+    addi(A0, A0, 3),                                     # 0x1e70  b2: r += 3
+    jal(ZERO, SWFT_CASE2 - (SWFT_ADDR + 0x3C)),          # 0x1e74 -> case2!
+    addi(A0, ZERO, -1),                                  # 0x1e78  default
+    jal(ZERO, SWFT_JOIN - (SWFT_ADDR + 0x44)),           # 0x1e7c -> join
+    lui(T0, GVAR_ADDR >> 12),                            # 0x1e80  join: gvar = r
+    addi(T0, T0, GVAR_ADDR & 0xFFF),                     # 0x1e84
+    sw(A0, 0, T0),                                       # 0x1e88
+    addi(A0, A0, 100),                                   # 0x1e8c  r += 100
+    ret(),                                               # 0x1e90
+]
+text += b"".join(word.to_bytes(4, "little") for word in swft_words)
+assert len(text) == SWFT_ADDR - TEXT_ADDR + 0x5C
+
+# int swftm(int a) { same layout as swft, but case 1's second block jumps
+# to DEFAULT — a NON-adjacent case entry (case 2's label intervenes), so
+# C fallthrough cannot express the edge: the arm must emit `goto` onto
+# the default body's label instead of falling through.
+SWFTM_ADDR = 0x1E94
+SWFTM_CASE0 = SWFTM_ADDR + 0x20   # 0x1eb4
+SWFTM_CASE1 = SWFTM_ADDR + 0x28   # 0x1ebc
+SWFTM_CASE2 = SWFTM_ADDR + 0x30   # 0x1ec4
+SWFTM_C1B2 = SWFTM_ADDR + 0x38    # 0x1ecc  case1 block2 -> default
+SWFTM_DEFAULT = SWFTM_ADDR + 0x40  # 0x1ed4
+SWFTM_JOIN = SWFTM_ADDR + 0x48    # 0x1edc
+SWFTM_TABLE = 0x21D0
+text += b"\0" * (SWFTM_ADDR - TEXT_ADDR - len(text))
+swftm_words = [
+    sltiu(T0, A0, 3),                                    # 0x1e94
+    beq(T0, ZERO, SWFTM_DEFAULT - (SWFTM_ADDR + 4)),    # 0x1e98 -> default
+    slli(T1, A0, 2),                                     # 0x1e9c
+    lui(T2, SWFTM_TABLE >> 12),                          # 0x1ea0  0x2000
+    addi(T2, T2, SWFTM_TABLE & 0xFFF),                   # 0x1ea4  0x21d0
+    add(T2, T2, T1),                                     # 0x1ea8
+    lw(T3, 0, T2),                                       # 0x1eac
+    jalr(ZERO, T3, 0),                                   # 0x1eb0
+    addi(A0, A0, 1),                                     # 0x1eb4  case 0
+    jal(ZERO, SWFTM_JOIN - (SWFTM_ADDR + 0x24)),         # 0x1eb8 -> join
+    addi(A0, A0, 2),                                     # 0x1ebc  case 1
+    jal(ZERO, SWFTM_C1B2 - (SWFTM_ADDR + 0x2C)),         # 0x1ec0 -> b2
+    addi(A0, A0, 4),                                     # 0x1ec4  case 2
+    jal(ZERO, SWFTM_JOIN - (SWFTM_ADDR + 0x34)),         # 0x1ec8 -> join
+    addi(A0, A0, 3),                                     # 0x1ecc  b2: r += 3
+    jal(ZERO, SWFTM_DEFAULT - (SWFTM_ADDR + 0x3C)),      # 0x1ed0 -> default!
+    addi(A0, ZERO, -1),                                  # 0x1ed4  default
+    jal(ZERO, SWFTM_JOIN - (SWFTM_ADDR + 0x44)),         # 0x1ed8 -> join
+    lui(T0, GVAR_ADDR >> 12),                            # 0x1edc  join: gvar = r
+    addi(T0, T0, GVAR_ADDR & 0xFFF),                     # 0x1ee0
+    sw(A0, 0, T0),                                       # 0x1ee4
+    addi(A0, A0, 100),                                   # 0x1ee8  r += 100
+    ret(),                                               # 0x1eec
+]
+text += b"".join(word.to_bytes(4, "little") for word in swftm_words)
+assert len(text) == SWFTM_ADDR - TEXT_ADDR + 0x5C
 
 # Jump table for switchfn: four case-body addresses, placed in .rodata.
 rodata_words = [SWITCH_CASE0, SWITCH_CASE1, SWITCH_CASE2, SWITCH_CASE3,
@@ -2273,6 +2362,16 @@ rodata += b"\0" * (0x1B0 - len(rodata))
 rodata += b"".join(w.to_bytes(4, "little") for w in
                    [SWCONEM_S2C0, SWCONEM_S2C1])
 assert len(rodata) == 0x1B8
+# swft: three slots; case 1's multi-block body falls into case 2.
+rodata += b"\0" * (0x1C0 - len(rodata))
+rodata += b"".join(w.to_bytes(4, "little") for w in
+                   [SWFT_CASE0, SWFT_CASE1, SWFT_CASE2])
+assert len(rodata) == 0x1CC
+# swftm: same slots; case 1's body exits to default (non-adjacent).
+rodata += b"\0" * (0x1D0 - len(rodata))
+rodata += b"".join(w.to_bytes(4, "little") for w in
+                   [SWFTM_CASE0, SWFTM_CASE1, SWFTM_CASE2])
+assert len(rodata) == 0x1DC
 
 
 def align(value, alignment):
@@ -2283,7 +2382,7 @@ def build_elf(path):
     text_off = 0x1000
     rodata_off = align(text_off + len(text), 4)
     symtab_off = align(rodata_off + len(rodata), 4)
-    symtab_size = 97 * 16
+    symtab_size = 99 * 16
     strtab_off = symtab_off + symtab_size
 
     strtab = b"\0add\0max\0sum_to\0main\0wrap\0divzero\0mulhigh\0tail\0ifelse\0loopbreak\0loopcont\0nested\0loopexit\0locals\0keepslot\0byteframe\0rvc\0rvc2\0rvbranch\0idioms\0deadcall\0poke\0switchfn\0computed\0deadstore\0livestore\0callstore\0xblock\0narrow\0udiv\0swjoin\0parr\0fldx\0catb\0swif\0sdiv\0guard\0absld\0rodata\0retu32\0callu32\0msg\0msgld\0parrb\0callmax\0callsum\0mulhu\0mulhsu\0"
@@ -2383,6 +2482,10 @@ def build_elf(path):
     strtab += b"swcone\0"
     name_swconem = len(strtab)
     strtab += b"swconem\0"
+    name_swft = len(strtab)
+    strtab += b"swft\0"
+    name_swftm = len(strtab)
+    strtab += b"swftm\0"
     name_add = 1
     name_max = 5
     name_sum = 9
@@ -2571,6 +2674,8 @@ def build_elf(path):
         (name_swdupm, SWDUPM_ADDR, 0x5C, 0x12, 1),
         (name_swcone, SWCONE_ADDR, 0x94, 0x12, 1),
         (name_swconem, SWCONEM_ADDR, 0x94, 0x12, 1),
+        (name_swft, SWFT_ADDR, 0x5C, 0x12, 1),
+        (name_swftm, SWFTM_ADDR, 0x5C, 0x12, 1),
     ]
     for index, (name, value, size, info, shndx) in enumerate(symbols):
         struct.pack_into("<IIIBBH", data, symtab_off + index * 16, name, value, size, info, 0, shndx)
