@@ -22,6 +22,7 @@ consumes the engine in-process through `dc::ProgramView` /
 | Signatures dock | Real — `.resig` bundle (`DCRS`) and DCSG corpus (binary/text) matching via `WorkspaceController::requestSigMatch`; score/function/signature/engine rows with jump-to-function. |
 | Diff dock | Real — cross-image BSim matching: loads a second image in its own `WorkspaceController`, extracts `FuncFeature`s via `requestBsimFeatures`, runs `dc::matchFunctions`, and double-click decompiles the pair into the Compare dock. |
 | Findings dock | Real — SARIF findings re-parsed from `[sarif:<rule>] <level>: <msg>` comments in a `.reproj` database (`WorkspaceController::sarifFindings`; written by the CLI's `--sarif-in` import). Auto-loads a sibling `<image>.reproj`/`<base>.reproj` on image open; View → Load Findings Database… picks any other file. Double-click jumps to the finding's address. |
+| AI Assist dock | Real — Phase 7 LLM chat panel (`AiAssist` + `AiAssistDock`). Provider-agnostic: OpenAI-compatible `/chat/completions` (OpenAI, Azure-style gateways, LM Studio, Ollama `/v1`, OpenRouter, …) and Anthropic `/v1/messages`. Disabled by default; the collapsible Provider settings block takes base URL, model, API key, optional system prompt, and an Enable checkbox. Per-message "Attach decompiled C" / "Attach disassembly" checkboxes inject the active function's context (bounded, truncation noted). The API key is stored only in `QSettings` (`dc`/`re-gui`, group `aiAssist`) and sent solely as the auth header — never in bodies or logs. Replies are labelled AI-generated and never applied back to the database. |
 | Menus/layout | File→Open/Exit, Edit→Rename/Signature/Find, Decompile→option toggles + Export All, View→CFG export/Compare; dockable panels, geometry persistence via QSettings. |
 
 ## Building
@@ -44,6 +45,36 @@ subdirectory is skipped and `ctest` results are unchanged.
 `compareFunctions`, `setSignatureAt`, `setDecompileOptions`,
 `matchSignatureCorpus`, `diffOpenCompareImage`/`diffExtractFeatures`/
 `diffRunMatch`, `exportAllDecompilation`, `loadFindingsDatabase`) headlessly.
+
+## AI Assist (Phase 7)
+
+The **AI Assist** dock (right column, tabbed with Findings) chats with
+an LLM about the currently displayed function. It is off until
+configured:
+
+1. Expand **Provider settings** in the dock.
+2. Pick a provider — **OpenAI-compatible** covers OpenAI, Azure-style
+   gateways, LM Studio, Ollama (`http://localhost:11434/v1`),
+   OpenRouter, etc.; **Anthropic** speaks the Messages API
+   (`https://api.anthropic.com`).
+3. Enter the base URL (the `/v1` prefix for OpenAI-style servers),
+   model name, and API key. Local servers typically need no key —
+   leave it empty.
+4. Tick **Enable AI Assist** and **Save**. **Test connection** pings
+   the provider's model-listing endpoint.
+
+On send, the typed question goes to the provider together with any
+attached context: the active function's decompiled C and/or linear
+disassembly (each bounded — oversized functions are truncated with a
+`[… truncated …]` marker, and the dock shows what was attached).
+Nothing is transmitted without an explicit Send, and replies are
+labelled `Assistant (AI generated)` — they are never written back to
+the database or the image.
+
+The API key persists in `QSettings` (`dc`/`re-gui`, group `aiAssist`)
+only — it is sent exclusively as the provider auth header
+(`Authorization: Bearer` / `x-api-key`) and never appears in request
+bodies, the transcript, or logs.
 
 ## Architecture notes for follow-up agents
 

@@ -1,6 +1,8 @@
 #include "MainWindow.hpp"
 #include "WorkspaceController.hpp"
 
+#include "AiAssist.hpp"
+#include "AiAssistDock.hpp"
 #include "CfgView.hpp"
 #include "CompareView.hpp"
 #include "DecompileSearchBar.hpp"
@@ -18,6 +20,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QStatusBar>
+#include <QSettings>
 #include <QTimer>
 
 #include <algorithm>
@@ -1607,6 +1610,62 @@ int selfTestGui(int argc, char** argv, const QString& path) {
                     window.diffFeatureCountB(), rowsOk ? 1 : 0,
                     matchRows, rowsOk ? "ok" : "FAIL");
         if (!opened || !feats || !rowsOk) ++failures;
+    }
+
+    // ---- AI assist dock (Phase 7) ----
+    // Widget existence + provider-settings round-trip through a temp
+    // INI — deliberately no network I/O (no live endpoint calls).
+    {
+        auto* aiDock = window.findChild<AiAssistDock*>();
+        const bool dockOk =
+            aiDock != nullptr && aiDock->assist() != nullptr;
+
+        const QString iniPath = QDir::temp().filePath(
+            QStringLiteral("re-gui-selftest-ai-%1.ini")
+                .arg(QCoreApplication::applicationPid()));
+        QFile::remove(iniPath);
+        QSettings store(iniPath, QSettings::IniFormat);
+
+        AiAssist::Config cfg;
+        cfg.enabled = true;
+        cfg.provider = AiAssist::Provider::Anthropic;
+        cfg.baseUrl = QStringLiteral("https://example.invalid");
+        cfg.model = QStringLiteral("selftest-model");
+        cfg.apiKey = QStringLiteral("dummy-selftest-key");
+        cfg.systemPrompt = QStringLiteral("selftest prompt");
+        AiAssist writer;
+        writer.setConfig(cfg);
+        writer.saveSettings(&store);
+
+        AiAssist reader;
+        reader.loadSettings(&store);
+        const AiAssist::Config& rc = reader.config();
+        const bool roundTrip =
+            rc.enabled &&
+            rc.provider == AiAssist::Provider::Anthropic &&
+            rc.baseUrl == cfg.baseUrl && rc.model == cfg.model &&
+            rc.apiKey == cfg.apiKey &&
+            rc.systemPrompt == cfg.systemPrompt && reader.isReady();
+
+        // A default (disabled) adapter must reject sends without
+        // touching the network.
+        AiAssist unconfigured;
+        const bool rejects =
+            unconfigured.sendChat(
+                {{QStringLiteral("user"), QStringLiteral("ping")}}) == 0;
+
+        // URL validation gate used by isReady().
+        const bool urlOk =
+            AiAssist::isValidBaseUrl(QStringLiteral("https://x")) &&
+            !AiAssist::isValidBaseUrl(QStringLiteral("ftp://x")) &&
+            !AiAssist::isValidBaseUrl(QStringLiteral(""));
+
+        std::printf("selftest-gui: ai-dock=%d settings-rt=%d "
+                    "reject-unconfigured=%d url-check=%d\n",
+                    dockOk ? 1 : 0, roundTrip ? 1 : 0,
+                    rejects ? 1 : 0, urlOk ? 1 : 0);
+        if (!dockOk || !roundTrip || !rejects || !urlOk) ++failures;
+        QFile::remove(iniPath);
     }
 
     std::printf("selftest-gui: %s (%d failures)\n",

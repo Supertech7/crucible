@@ -7,7 +7,7 @@
 # Requirements once enabled: Qt 6.5+ Widgets (6.8 LTS recommended), MSVC
 # or MinGW with a matching Qt kit. See README.md for setup.
 
-find_package(Qt6 6.5 COMPONENTS Widgets QUIET)
+find_package(Qt6 6.5 COMPONENTS Widgets Network QUIET)
 if(NOT Qt6_FOUND)
     message(STATUS
         "apps/re-gui: Qt 6 Widgets not found — skipping GUI target "
@@ -39,7 +39,8 @@ target_link_libraries(re-gui PRIVATE
     dc
     dc_x86
     dc_arm
-    Qt6::Widgets)
+    Qt6::Widgets
+    Qt6::Network)
 
 set_target_properties(re-gui PROPERTIES
     WIN32_EXECUTABLE TRUE
@@ -76,3 +77,9 @@ target_sources(re-gui PRIVATE src/EntropyDock.cpp src/SigDock.cpp)
 # a .reproj database (WorkspaceController::sarifFindings; the CLI's
 # --sarif-in import is the writer).
 target_sources(re-gui PRIVATE src/FindingsDock.cpp)
+
+# AI Assist dock (Phase 7): provider-agnostic LLM chat panel.
+# AiAssist is the QNetworkAccessManager-backed adapter (OpenAI-
+# compatible /chat/completions + Anthropic /v1/messages); AiAssistDock
+# is the UI with per-message context attachment.
+target_sources(re-gui PRIVATE src/AiAssist.cpp src/AiAssistDock.cpp)

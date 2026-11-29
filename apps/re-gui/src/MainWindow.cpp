@@ -1,5 +1,6 @@
 #include "MainWindow.hpp"
 
+#include "AiAssistDock.hpp"
 #include "DecompileView.hpp"
 #include "CompareView.hpp"
 #include "CfgView.hpp"
@@ -192,6 +193,16 @@ void MainWindow::buildUi() {
     addDockWidget(Qt::RightDockWidgetArea, findingsDock_);
     connect(findingsDock_, &FindingsDock::findingActivated,
             this, &MainWindow::onFindingActivated);
+
+    // AI Assist dock (Phase 7): LLM chat about the active function's
+    // decompilation. Disabled until the user configures a provider in
+    // the dock's settings block; sends only happen on explicit Send.
+    aiDock_ = new AiAssistDock(this);
+    aiDock_->setController(controller_);
+    addDockWidget(Qt::RightDockWidgetArea, aiDock_);
+    connect(aiDock_, &AiAssistDock::statusMessage, this,
+            &MainWindow::onDiffStatus);
+    tabifyDockWidget(findingsDock_, aiDock_);
 
     // Menu bar.
     QMenu* fileMenu = menuBar()->addMenu(QStringLiteral("&File"));
@@ -410,6 +421,7 @@ void MainWindow::onImageLoadFailed(const QString& path,
 void MainWindow::onFunctionActivated(dc::Addr addr) {
     if (!controller_->hasImage() || addr == 0) return;
     activeAddr_ = addr;
+    if (aiDock_) aiDock_->setCurrentFunction(addr);
 
     // All heavyweight queries run on the controller's worker pool;
     // results land in the *Finished slots which drop stale addrs.
