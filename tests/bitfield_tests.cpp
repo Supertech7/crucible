@@ -606,6 +606,175 @@ void testValueTempSignExtractMaskVetoes() {
     CHECK(out.find("int32_t f_0;") != std::string::npos);
 }
 
+void testValueTempLoadTempExtract() {
+    // Load temp inside a value temp, extract side:
+    //   t0 = *a1;          (qualified load temp)
+    //   t1 = t0 & 0x38;    (value temp whose def expr mentions the load
+    //                       temp — resolves to the container word)
+    //   a0 = (t1 >> 3) & 7 -> container bits [3,5]
+    // The load temp's def->use window (stmt 0 -> stmt 2) is barrier-free,
+    // so the temp qualifies and the extract prints the member.
+    Fixture f;
+    std::vector<Stmt> stmts{
+        Stmt::makeAssign(dc::rv::T0, load4Of(addrOf(dc::rv::A1, 0))),
+        Stmt::makeAssign(dc::rv::T1,
+                         Expr::makeBin(BinOp::And, Expr::makeReg(dc::rv::T0),
+                                       Expr::makeImm(0x38))),
+        Stmt::makeAssign(
+            dc::rv::A0,
+            Expr::makeBin(BinOp::And,
+                          Expr::makeBin(BinOp::Shr,
+                                        Expr::makeReg(dc::rv::T1),
+                                        Expr::makeImm(3)),
+                          Expr::makeImm(7)))};
+    for (auto& s : f.secondField()) stmts.push_back(std::move(s));
+    auto fn = f.oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+    const std::string out = f.emit(fn);
+    CHECK(out.find("f_0_b3_5 : 3;") != std::string::npos);
+    CHECK(out.find("->f_0_b3_5") != std::string::npos);
+    CHECK(out.find(">> 3) & 7") == std::string::npos);
+}
+
+void testValueTempLoadTempInsert() {
+    // Load temp inside a value temp feeding an insert store:
+    //   t0 = *a1;
+    //   t1 = (t0 >> 3) & 7;   (extract bits [3,5] through two temp layers)
+    //   *a1 = (*a1 & ~0xF00) | (t1 << 8)  -> insert field [8,11]
+    // The def's own extract records [3,5]; the store records the [8,11]
+    // insert — disjoint ranges, both recover.
+    Fixture f;
+    std::vector<Stmt> stmts{
+        Stmt::makeAssign(dc::rv::T0, load4Of(addrOf(dc::rv::A1, 0))),
+        Stmt::makeAssign(
+            dc::rv::T1,
+            Expr::makeBin(BinOp::And,
+                          Expr::makeBin(BinOp::Shr,
+                                        Expr::makeReg(dc::rv::T0),
+                                        Expr::makeImm(3)),
+                          Expr::makeImm(7))),
+        Stmt::makeStore(
+            addrOf(dc::rv::A1, 0),
+            Expr::makeBin(
+                BinOp::Or,
+                Expr::makeBin(BinOp::And, load4Of(addrOf(dc::rv::A1, 0)),
+                              Expr::makeImm(-3841)),  // ~0xF00
+                Expr::makeBin(BinOp::Shl, Expr::makeReg(dc::rv::T1),
+                              Expr::makeImm(8))),
+            4)};
+    for (auto& s : f.secondField()) stmts.push_back(std::move(s));
+    auto fn = f.oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+    const std::string out = f.emit(fn);
+    CHECK(out.find("f_0_b3_5 : 3;") != std::string::npos);
+    CHECK(out.find("f_0_b8_11 : 4;") != std::string::npos);
+    CHECK(out.find("->f_0_b8_11 = t1 & 15;") != std::string::npos);
+}
+
+void testValueTempLoadTempBarrierVetoes() {
+    // Same load-temp-in-value-temp extract, but a foreign store sits
+    // between the LOAD temp's definition and the value temp's use: the
+    // member access printed at the use site would re-read memory the
+    // load-temp snapshot may not match, so the value temp is rejected.
+    // The load temp itself stays qualified (its own uses are plain),
+    // leaving only tempDef marks — the offset keeps its byte field.
+    Fixture f;
+    std::vector<Stmt> stmts{
+        Stmt::makeAssign(dc::rv::T0, load4Of(addrOf(dc::rv::A1, 0))),
+        // Foreign full-word store: a memory barrier inside the
+        // load-temp -> use window.
+        Stmt::makeStore(addrOf(dc::rv::A1, 8), Expr::makeReg(dc::rv::A2),
+                        4),
+        Stmt::makeAssign(dc::rv::T1,
+                         Expr::makeBin(BinOp::And, Expr::makeReg(dc::rv::T0),
+                                       Expr::makeImm(0x38))),
+        Stmt::makeAssign(
+            dc::rv::A0,
+            Expr::makeBin(BinOp::And,
+                          Expr::makeBin(BinOp::Shr,
+                                        Expr::makeReg(dc::rv::T1),
+                                        Expr::makeImm(3)),
+                          Expr::makeImm(7)))};
+    for (auto& s : f.secondField()) stmts.push_back(std::move(s));
+    auto fn = f.oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+    const std::string out = f.emit(fn);
+    CHECK(out.find("_b3_5") == std::string::npos);
+    CHECK(out.find("int32_t f_0;") != std::string::npos);
+}
+
+void testValueTempLoadTempCrossBlockVetoes() {
+    // The load temp is defined in block 0 while the value temp (and its
+    // use) live in block 1: the load temp's window cannot be proven
+    // barrier-free across the block boundary, so the mention vetoes.
+    Fixture f;
+    dc::Function fn;
+    fn.name = "bf";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    dc::BasicBlock b0;
+    b0.id = 0;
+    b0.start = 0x1000;
+    b0.end = 0x1008;
+    b0.stmts = {Stmt::makeAssign(dc::rv::T0,
+                                 load4Of(addrOf(dc::rv::A1, 0)))};
+    b0.term.kind = dc::TermKind::Jump;
+    b0.term.target = 0x1008;
+    dc::BasicBlock b1;
+    b1.id = 1;
+    b1.start = 0x1008;
+    b1.end = 0x1010;
+    b1.stmts = {
+        Stmt::makeAssign(dc::rv::T1,
+                         Expr::makeBin(BinOp::And,
+                                       Expr::makeReg(dc::rv::T0),
+                                       Expr::makeImm(0x38))),
+        Stmt::makeAssign(
+            dc::rv::A0,
+            Expr::makeBin(BinOp::And,
+                          Expr::makeBin(BinOp::Shr,
+                                        Expr::makeReg(dc::rv::T1),
+                                        Expr::makeImm(3)),
+                          Expr::makeImm(7)))};
+    for (auto& s : f.secondField()) b1.stmts.push_back(std::move(s));
+    b1.term.kind = dc::TermKind::Return;
+    b1.term.retVal = Expr::makeReg(dc::rv::A0);
+    fn.blocks = {b0, b1};
+    const std::string out = f.emit(fn);
+    CHECK(out.find("_b3_5") == std::string::npos);
+    CHECK(out.find("int32_t f_0;") != std::string::npos);
+}
+
+void testValueTempChainTempMentionVetoes() {
+    // Chain update temp inside a value temp still vetoes: u1's register
+    // carries the pending insert bits (memory does not have them yet),
+    // and collectValueTemps has no per-use pending state to prove the
+    // member access printed through v1 would observe the same bits.
+    //   t0 = *a1;
+    //   u1 = (t0 & ~0x38) | ((a2 & 7) << 3);   (chain update temp)
+    //   v1 = u1 & 0x38;                        (value temp mentioning u1)
+    //   a0 = (v1 >> 3) & 7
+    Fixture f;
+    std::vector<Stmt> stmts{
+        Stmt::makeAssign(dc::rv::T0, load4Of(addrOf(dc::rv::A1, 0))),
+        Stmt::makeAssign(dc::rv::T1,
+                         upd(dc::rv::T0, 0xFFFFFFC7u,
+                             insMasked(dc::rv::A2, 7, 3))),
+        Stmt::makeAssign(dc::rv::T2,
+                         Expr::makeBin(BinOp::And,
+                                       Expr::makeReg(dc::rv::T1),
+                                       Expr::makeImm(0x38))),
+        Stmt::makeAssign(
+            dc::rv::A0,
+            Expr::makeBin(BinOp::And,
+                          Expr::makeBin(BinOp::Shr,
+                                        Expr::makeReg(dc::rv::T2),
+                                        Expr::makeImm(3)),
+                          Expr::makeImm(7)))};
+    for (auto& s : f.secondField()) stmts.push_back(std::move(s));
+    auto fn = f.oneBlock(std::move(stmts), Expr::makeReg(dc::rv::A0));
+    const std::string out = f.emit(fn);
+    CHECK(out.find("_b3_5") == std::string::npos);
+    CHECK(out.find("int32_t f_0;") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -625,6 +794,11 @@ int main() {
     testValueTempChainMultiDefVetoes();
     testValueTempSignExtract();
     testValueTempSignExtractMaskVetoes();
+    testValueTempLoadTempExtract();
+    testValueTempLoadTempInsert();
+    testValueTempLoadTempBarrierVetoes();
+    testValueTempLoadTempCrossBlockVetoes();
+    testValueTempChainTempMentionVetoes();
     if (failures == 0) {
         std::printf("dc_bitfield_tests: all checks passed\n");
         return 0;

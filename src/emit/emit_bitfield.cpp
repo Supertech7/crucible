@@ -1532,10 +1532,20 @@ ChainScan collectChainTemps(const Function& fn, StructMap& structs,
 // qualified independently, and the outer temp's use window is extended
 // to the chain's earliest definition and transitive register set, so a
 // use resolving through several temp layers still observes memory and
-// register values pinned since the innermost definition. Mentions of
-// any other temp-shaped register — load temps, chain update temps, or
-// single-def assigns that are not candidates — still veto: those were
-// qualified under windows that never saw this use.
+// register values pinned since the innermost definition. Def exprs may
+// also mention a PURE LOAD TEMP (a qualified temp whose defining
+// statement's value IS the recorded Load — chain update temps are
+// excluded: their register carries pending insert bits memory does not
+// have yet, and this pass has no per-use pending state to prove the
+// printed member access would observe the same bits). The load temp's
+// own def->use window is folded into the candidate's: its definition
+// must sit strictly earlier in the same block, the stability window
+// reaches back to it, and the container address registers its Load
+// mentions join the stable set — so the member access printed at the
+// candidate's use site re-reads memory proven unchanged since the load
+// observed it. Mentions of any other temp-shaped register — chain
+// update temps or single-def assigns that are not candidates — still
+// veto: those were qualified under windows that never saw this use.
 
 // Saturating node count for the qualification size bound.
 int exprCost(const ExprPtr& e, int depth) {
@@ -1683,6 +1693,12 @@ LoadTempMap collectValueTemps(const Function& fn,
         std::unordered_set<uint32_t> regs;  // direct Reg leaves
         // Candidate registers this expr mentions (temp-of-temp chains).
         std::vector<uint32_t> deps;
+        // Pure load temps this expr mentions (reg -> defining Load in
+        // `temps` whose def stmt value IS that Load). Each must be
+        // defined strictly earlier in the same block; the use window
+        // extends back to the earliest one and the load's address
+        // registers join stableRegs.
+        std::vector<uint32_t> loadDeps;
         // Every dep must be defined strictly earlier in the same block;
         // mentions of any other temp-shaped register still veto.
         bool depOrderOk = true;
@@ -1708,17 +1724,22 @@ LoadTempMap collectValueTemps(const Function& fn,
         candIndex.emplace(reg, cands.size());
         candMap.emplace(reg, s.value);
         cands.push_back(Cand{reg, pos.first, pos.second, s.value,
-                             std::move(rs), {}, true, {}, -1, false});
+                             std::move(rs), {}, {}, true, {}, -1, false});
     }
     if (cands.empty()) return vtemps;
     // Dependency edges (see the block comment): a candidate may mention
     // another candidate only when that candidate is defined strictly
     // earlier in the same block — single-definition registers give one
     // deterministic resolution path, and the ordering lets each link's
-    // qualification gate the next. A mention of any OTHER temp-shaped
-    // register (load temps, chain update temps, single-def assigns that
-    // are not candidates) still vetoes, as do self references and
-    // forward/cross-block deps.
+    // qualification gate the next. A mention of a PURE LOAD TEMP is
+    // allowed under the same earlier-same-block rule: the temp's def
+    // statement value must be pointer-identical to the Load recorded in
+    // `temps` (this excludes chain update temps, whose recorded Load is
+    // the container inside their update expr — their register value
+    // carries pending insert bits this pass cannot prove stable at the
+    // candidate's use site). Any OTHER temp-shaped register (chain
+    // update temps, single-def assigns that are not candidates) still
+    // vetoes, as do self references and forward/cross-block deps.
     for (auto& c : cands) {
         for (uint32_t r : c.regs) {
             if (r == c.reg) {
@@ -1734,8 +1755,24 @@ LoadTempMap collectValueTemps(const Function& fn,
                 }
                 c.deps.push_back(r);
             } else if (tempShaped.count(r)) {
-                c.depOrderOk = false;
-                break;
+                const auto tit = temps.find(r);
+                const auto pit = defPos.find(r);
+                bool pureLoad = false;
+                if (tit != temps.end() && pit != defPos.end() &&
+                    pit->second.first == c.block &&
+                    pit->second.second < c.stmt) {
+                    const Stmt& ls =
+                        fn.blocks[pit->second.first]
+                            .stmts[pit->second.second];
+                    pureLoad = ls.kind == StmtKind::Assign && ls.value &&
+                               ls.value == tit->second;
+                }
+                if (pureLoad) {
+                    c.loadDeps.push_back(r);
+                } else {
+                    c.depOrderOk = false;
+                    break;
+                }
             }
         }
     }
@@ -1813,11 +1850,30 @@ LoadTempMap collectValueTemps(const Function& fn,
         // must stay stable are every non-candidate leaf in the chain's
         // def exprs (candidate regs are single-definition and cannot be
         // redefined anyway), and the stability window starts at the
-        // earliest def in the closure.
+        // earliest def in the closure. Pure load temps mentioned by the
+        // def exprs extend the window the same way: their container
+        // load observed memory at THEIR definition, and the member
+        // access printed at this candidate's use site re-reads it, so
+        // the barrier/redef-free span must reach back to the earliest
+        // load-temp def — and the address registers inside each load's
+        // Load expr must stay stable for the re-computed access to
+        // name the same container.
         c.stableRegs.clear();
         c.rootStmt = c.stmt;
         for (uint32_t r : c.regs) {
             if (!candIndex.count(r)) c.stableRegs.insert(r);
+        }
+        for (uint32_t ld : c.loadDeps) {
+            // The load temp itself is single-definition — it cannot be
+            // redefined — and its own def statement sits inside the
+            // extended window, so it must not trip the redef check.
+            c.stableRegs.erase(ld);
+            const auto pit = defPos.find(ld);
+            if (pit != defPos.end())
+                c.rootStmt = std::min(c.rootStmt, pit->second.second);
+            const auto tit = temps.find(ld);
+            if (tit != temps.end())
+                collectExprRegs(tit->second, c.stableRegs);
         }
         for (uint32_t d : c.deps) {
             const Cand& dc = cands[candIndex[d]];
