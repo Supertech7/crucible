@@ -9,6 +9,7 @@ add_library(dc
     src/ir.cpp
     src/arch.cpp
     src/archive.cpp
+    src/coff.cpp
     src/elf.cpp
     src/elf64.cpp
     src/firmware.cpp
@@ -1676,6 +1677,16 @@ if(Python3_Interpreter_FOUND)
                 --siggen $<TARGET_FILE:re-siggen>
                 --workdir ${CMAKE_CURRENT_BINARY_DIR}/siggen_check)
     set_tests_properties(siggen_cli PROPERTIES TIMEOUT 60)
+
+    # re-siggen COFF path: synthesizes an AMD64 .obj + SysV ar wrapper
+    # in-test, asserts a DCRS bundle with the expected function names,
+    # plus bare-.obj input and bad-machine rejection.
+    add_test(NAME sigcoff_cli
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_sigcoff.py
+                --siggen $<TARGET_FILE:re-siggen>
+                --workdir ${CMAKE_CURRENT_BINARY_DIR}/sigcoff_check)
+    set_tests_properties(sigcoff_cli PROPERTIES TIMEOUT 60)
 endif()
 
 # PDB -> --image line-info tests (Phase 3): pdbSectionVa section-number

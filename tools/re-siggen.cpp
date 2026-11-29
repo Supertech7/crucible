@@ -15,6 +15,8 @@
 // Standalone tool — not part of the riscv-decomp binary.
 
 #include "dc/archive.hpp"
+#include "dc/arch_backend.hpp"
+#include "dc/coff.hpp"
 #include "dc/elf.hpp"
 #include "dc/image.hpp"
 #include "dc/resig.hpp"
@@ -101,7 +103,9 @@ struct ObjectView {
 
 // Try the ELF32 pipeline loader first (keeps ElfFile's symbol/discovery
 // semantics), then the format-sniffing BinaryImage dispatcher (ELF64,
-// PE, Mach-O, firmware, raw).
+// PE, Mach-O, firmware, raw), then the COFF object parser (.obj files
+// and .lib members carry no magic — the COFF machine u16 plus header
+// plausibility is the sniff).
 bool loadObject(const std::string& path, ObjectView& out,
                 std::string& err) {
     auto elfRes = dc::ElfFile::load(path);
@@ -117,7 +121,18 @@ bool loadObject(const std::string& path, ObjectView& out,
             std::make_unique<dc::ImageProgramView>(*out.image);
         return true;
     }
-    err = elfRes.error + "; " + imgRes.error;
+    // COFF objects carry no magic bytes; the parser's machine-type +
+    // header-plausibility checks reject everything else cheaply.
+    auto coffRes = dc::CoffObject::load(path);
+    if (coffRes) {
+        out.image =
+            std::make_unique<dc::BinaryImage>(coffRes->toImage());
+        out.view =
+            std::make_unique<dc::ImageProgramView>(*out.image);
+        return true;
+    }
+    err = elfRes.error + "; " + imgRes.error + "; coff: " +
+          coffRes.error;
     return false;
 }
 
@@ -286,6 +301,14 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    // Force-link the foreign arch backends: X64 (dc_x86) and AARCH64
+    // (dc_arm) self-register with backendFor() from static initializers
+    // inside their own TUs, which static-linker dead-stripping drops
+    // unless the symbols are referenced (same trick as
+    // src/cli/imagepipe.cpp). RV32/RV64 are hardcoded in backendFor().
+    (void)dc::x64Backend();
+    (void)dc::arm64Backend();
+
     dc::ResigBundle merged;
     merged.version = 1;
     std::set<std::tuple<int, std::string, std::vector<uint8_t>>> seen;
@@ -364,7 +387,8 @@ int main(int argc, char** argv) {
                   b[3] == 0xfe) ||
                  (b[0] == 0xca && b[1] == 0xfe && b[2] == 0xba &&
                   (b[3] == 0xbe || b[3] == 0xbf)));
-            if (!elf && !mz && !macho) {
+            const bool coff = dc::CoffObject::looksLikeCoff(b, n);
+            if (!elf && !mz && !macho && !coff) {
                 ++stats.membersSkipped;
                 continue;
             }
