@@ -1,5 +1,6 @@
-// PluginManager implementation (Phase 7 plugin SDK v1) — see
-// include/dc/plugin.hpp for the ABI contract and capability notes.
+// PluginManager implementation (Phase 7 plugin SDK v1+v2) — see
+// include/dc/plugin.hpp for the ABI contract, version negotiation, and
+// capability/mutation notes.
 //
 // Windows: LoadLibraryW/GetProcAddress/FreeLibrary. The C ABI means the
 // plugin may be built with any CRT — all cross-boundary allocation that
@@ -208,8 +209,49 @@ void hostFree(void* user, void* ptr) {
     std::free(ptr);
 }
 
-void fillHostApi(dc_host_api& api, PluginHost& host) {
-    api.version = DC_HOST_API_VERSION;
+// ---- v2 structured mutations ---------------------------------------------
+// Thin forwards onto ScriptContext's analyst-edit API — the same db ops
+// the CLI uses, so undo/redo/audit/events behave identically. All are
+// safe during pass/hook callbacks (single-threaded context; see
+// plugin.hpp reentrancy notes).
+
+int32_t hostAddComment(void* user, uint64_t addr, uint32_t kind,
+                       const char* text) {
+    PluginHost* h = static_cast<PluginHost*>(user);
+    if (!h || !h->ctx || !text) return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    if (kind > DC_COMMENT_KIND_MAX) return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    if (!h->ctx->hasDb()) return DC_PLUGIN_ERR_UNSUPPORTED;
+    auto r = h->ctx->comment(static_cast<Addr>(addr),
+                             static_cast<uint8_t>(kind), text);
+    return r ? DC_PLUGIN_OK : DC_PLUGIN_ERR_GENERIC;
+}
+
+int32_t hostRenameFunction(void* user, uint64_t addr, const char* name) {
+    PluginHost* h = static_cast<PluginHost*>(user);
+    if (!h || !h->ctx || !name || !*name) {
+        return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    }
+    auto r = h->ctx->rename(static_cast<Addr>(addr), name);
+    return r ? DC_PLUGIN_OK : DC_PLUGIN_ERR_GENERIC;
+}
+
+int32_t hostSetType(void* user, uint64_t addr, const char* typestr) {
+    PluginHost* h = static_cast<PluginHost*>(user);
+    if (!h || !h->ctx || !typestr || !*typestr) {
+        return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    }
+    // ScriptContext::setType resolves name-or-address strings; a decimal
+    // spelling hits the address path in Impl::resolve.
+    auto r = h->ctx->setType(std::to_string(addr), typestr);
+    return r ? DC_PLUGIN_OK : DC_PLUGIN_ERR_GENERIC;
+}
+
+// `servedVersion` is the negotiated API version
+// (min(desc.api_version, DC_HOST_API_VERSION)): v1 plugins get 1 and a
+// table whose v2 tail they never touch; v2 plugins get 2.
+void fillHostApi(dc_host_api& api, PluginHost& host,
+                 uint32_t servedVersion) {
+    api.version = servedVersion;
     api.user = &host;
     api.log = hostLog;
     api.get_image_info = hostGetImageInfo;
@@ -223,6 +265,9 @@ void fillHostApi(dc_host_api& api, PluginHost& host) {
     api.set_stat = hostSetStat;
     api.alloc = hostAlloc;
     api.free = hostFree;
+    api.add_comment = hostAddComment;
+    api.rename_function = hostRenameFunction;
+    api.set_type = hostSetType;
 }
 
 #if defined(_WIN32)
@@ -350,7 +395,14 @@ Result<uint64_t> PluginManager::load(const std::string& path) {
     p->host.ctx = impl_->ctx;
     p->host.pluginId = p->id;
     p->host.pluginName = p->descName;
-    fillHostApi(p->host.api, p->host);
+    // Version negotiation: the plugin declared the highest API it
+    // understands; serve min(that, host max). A v1 plugin sees
+    // api.version == 1 and only the v1 prefix of the table is meaningful
+    // to it (the appended v2 fields are simply never dereferenced).
+    const uint32_t servedApi =
+        desc->api_version < DC_HOST_API_VERSION ? desc->api_version
+                                                : DC_HOST_API_VERSION;
+    fillHostApi(p->host.api, p->host, servedApi);
 
     const int32_t rc = p->init(&p->host.api);
     if (rc != DC_PLUGIN_OK) {

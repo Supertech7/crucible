@@ -185,6 +185,11 @@ public:
     // Fires TypeChanged.
     Result<void> setType(const std::string& func, const std::string& sig);
     Result<void> comment(Addr addr, const std::string& text);
+    // Kind-aware form: `kind` is a dc::kComment* slot selector
+    // (kCommentEol default in the two-arg overload). Exposed to plugins
+    // through dc_host_api::add_comment (API v2).
+    Result<void> comment(Addr addr, uint8_t kind,
+                         const std::string& text);
     Result<void> makeCode(Addr addr, uint32_t len);
     Result<void> makeData(Addr addr, uint32_t len, int32_t typeId = -1,
                           uint32_t count = 0);
@@ -208,9 +213,12 @@ public:
     // ---- plugins (dc/plugin.hpp — C-ABI PluginManager) -----------------
     // Loads a versioned C-ABI plugin DLL. The plugin receives host
     // callbacks (log, image/function queries, IR-pass and hook
-    // registration, host-CRT alloc). Plugin IR passes run at the end of
-    // decompile()'s pass chain; hook subscribers fire on the same
-    // ScriptEvent channel as registerHook. Returns the plugin id.
+    // registration, host-CRT alloc, and — for api_version >= 2 —
+    // structured mutations: add_comment/rename_function/set_type, the
+    // same db ops exposed below). Plugin IR passes run at the end of
+    // decompile()'s pass chain and may call those mutators reentrantly;
+    // hook subscribers fire on the same ScriptEvent channel as
+    // registerHook. Returns the plugin id.
     Result<uint64_t> loadPlugin(const std::string& path);
     Result<void> unloadPlugin(uint64_t id);
     Result<void> unloadPlugins();

@@ -728,10 +728,14 @@ Result<void> ScriptContext::setType(const std::string& func,
 }
 
 Result<void> ScriptContext::comment(Addr addr, const std::string& text) {
+    return comment(addr, kCommentEol, text);
+}
+Result<void> ScriptContext::comment(Addr addr, uint8_t kind,
+                                    const std::string& text) {
     if (!impl_->db) {
         return Result<void>::failure("comment() requires a database");
     }
-    auto r = impl_->db->setComment(addr, kCommentEol, text);
+    auto r = impl_->db->setComment(addr, kind, text);
     if (!r) return Result<void>::failure(r.error);
     return Result<void>::success();
 }

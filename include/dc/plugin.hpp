@@ -1,6 +1,6 @@
 #pragma once
 
-// Versioned C-ABI plugin interface (BUILD_PLAN Phase 7, plugin SDK v1).
+// Versioned C-ABI plugin interface (BUILD_PLAN Phase 7, plugin SDK v1+v2).
 //
 // Design rules:
 //   * Everything crossing the DLL boundary is plain C: fixed-width
@@ -12,27 +12,71 @@
 //     the STRUCT LAYOUTS in this header (bump on any field change);
 //     `api_version` versions the host callback table's semantics. A host
 //     accepts abi_version == DC_PLUGIN_ABI_VERSION and
-//     api_version <= DC_PLUGIN_API_VERSION.
+//     1 <= api_version <= DC_PLUGIN_API_VERSION.
 //   * Plugins export three functions (see the DC_PLUGIN_*_SYM names
 //     below): dc_plugin_get_desc / dc_plugin_init / dc_plugin_deinit.
 //     init() receives a dc_host_api callback table; every host service
 //     is reached through it.
 //
-// Live capabilities in v1 (host returns DC_PLUGIN_OK):
+// Version negotiation (v2): dc_plugin_desc::api_version declares the
+// HIGHEST host API the plugin understands. The host validates it and
+// serves dc_host_api.version = min(desc.api_version, host max), so:
+//     * a v1 plugin (api_version == 1, compiled against the v1 header)
+//       receives version == 1 and sees only the original 12 callbacks —
+//       the v2 fields appended at the END of dc_host_api are simply
+//       never touched (its struct type is smaller; the host's table is
+//       heap-side and larger, which is safe because the plugin never
+//       allocates or writes the table);
+//     * a v2 plugin (api_version == 2) receives version == 2 and may
+//       call the mutation callbacks appended at the end of the table.
+//
+// Live capabilities:
 //   * DC_PLUGIN_CAP_HOST_QUERY  — image info + function list queries.
 //   * DC_PLUGIN_CAP_PASSES      — IR observer passes run at the end of
 //     ScriptContext::decompile()'s pass chain (read-only dc_ir_view).
+//     In API v2 passes additionally get STRUCTURED MUTATIONS through
+//     host->add_comment / rename_function / set_type — see below.
 //   * DC_PLUGIN_CAP_HOOKS       — event subscribers on the same
 //     ScriptEvent channel as ScriptContext::registerHook.
 //   * set_stat — per-plugin named counters the host exposes for tests
 //     and UIs.
 //
-// Declared but NOT live in v1:
+// v2 mutation model — structured edits, NOT raw IR rewriting:
+//   dc_ir_view remains a counts-only snapshot; there is still no C
+//   representation of dc::Function/BasicBlock/Stmt, so a pass cannot
+//   rewrite IR. What it CAN do is annotate: the v2 callbacks forward to
+//   the same ScriptContext/ReprojDb operations the CLI uses
+//   (comment / rename / signature override), so pass-driven edits are
+//   undoable, auditable, and event-emitting exactly like analyst edits.
+//   Arbitrary IR mutation remains future work pending C IR reprs.
+//
+// Reentrancy rules:
+//   * ScriptContext is single-threaded; ALL plugin callbacks (init,
+//     pass, hook) run synchronously on the thread that called
+//     loadPlugin()/decompile()/etc. A pass or hook may call any host
+//     callback, including the v2 mutators — they are plain ScriptContext
+//     calls.
+//   * Mutators may fire ScriptEvents synchronously (rename ->
+//     FunctionRenamed, set_type -> TypeChanged), which re-enters OTHER
+//     plugins' hook subscribers — including this plugin's own. Hook
+//     reentrancy is bounded only by plugin logic; keep callbacks cheap
+//     and non-recursive.
+//   * There is deliberately NO host callback that starts decompile() or
+//     analyze(): a pass cannot recurse into the pass chain. Do not
+//     assume pass order across plugins is stable beyond registration
+//     order.
+//   * set_type called from a pass takes effect for the CURRENT
+//     decompile: type overrides are applied at emission, after the pass
+//     chain runs.
+//   * A plugin must NOT call host callbacks from dc_plugin_deinit (the
+//     ScriptContext may already be tearing down) — unchanged from v1.
+//
+// Declared but NOT live:
 //   * DC_PLUGIN_CAP_ARCH_BACKEND — custom arch backends need C
 //     representations of Insn/LiftedInsn to bridge into IArchBackend;
 //     the adapter is deferred. register_arch_backend() always returns
-//     DC_PLUGIN_ERR_UNSUPPORTED in v1 (the dc_arch_backend_v1 struct is
-//     already ABI-frozen for v2).
+//     DC_PLUGIN_ERR_UNSUPPORTED (the dc_arch_backend_v1 struct is
+//     already ABI-frozen for a later version).
 //
 // Thread-safety: like ScriptContext, PluginManager is NOT internally
 // synchronized. All load/unload/pass/hook traffic must be serialized by
@@ -53,9 +97,10 @@ extern "C" {
 
 // ---- versioning ---------------------------------------------------------
 
-#define DC_PLUGIN_ABI_VERSION 1u   // struct-layout version
-#define DC_PLUGIN_API_VERSION 1u   // host-callback semantics version
-#define DC_HOST_API_VERSION  1u    // dc_host_api.version value
+#define DC_PLUGIN_ABI_VERSION 1u   // struct-layout version (unchanged in v2:
+                                   // dc_host_api grew only by appending)
+#define DC_PLUGIN_API_VERSION 2u   // host-callback semantics version
+#define DC_HOST_API_VERSION  2u    // dc_host_api.version value (host max)
 #define DC_IR_VIEW_VERSION   1u    // dc_ir_view.version value
 #define DC_IMAGE_INFO_VERSION 1u   // dc_image_info.version value
 
@@ -134,9 +179,11 @@ typedef struct dc_function_info {
 
 // Read-only IR summary handed to registered passes at the end of
 // ScriptContext::decompile()'s pass chain (after all built-in transforms,
-// before emission). v1 is OBSERVER-ONLY: the plugin cannot mutate the IR —
-// mutation passes need a C representation of dc::Function and are
-// deferred to a later ABI version.
+// before emission). OBSERVER-ONLY: the plugin cannot mutate the IR
+// through this struct — there is no C representation of dc::Function.
+// API-v2 hosts additionally expose structured mutations (add_comment /
+// rename_function / set_type) so passes can annotate what they observed;
+// arbitrary IR mutation remains deferred to a later ABI version.
 typedef struct dc_ir_view {
     uint32_t version;        // DC_IR_VIEW_VERSION
     uint32_t arch_id;        // dc::ArchId numeric value
@@ -176,12 +223,24 @@ typedef void (*dc_hook_fn)(struct dc_host_api* host, void* user,
                            uint32_t event, uint64_t addr,
                            const char* detail);
 
+// Comment kinds for dc_host_api::add_comment. Mirrors the dc::kComment*
+// constants in dc/db.hpp; duplicated here so this header stays
+// dependency-free (pure C, no dc headers).
+#define DC_COMMENT_PRE 0u
+#define DC_COMMENT_POST 1u
+#define DC_COMMENT_EOL 2u
+#define DC_COMMENT_REPEATABLE 3u
+#define DC_COMMENT_FUNCTION_HEADER 4u
+#define DC_COMMENT_KIND_MAX DC_COMMENT_FUNCTION_HEADER
+
 // ---- host callback table ---------------------------------------------------
 
-// Filled by the host and handed to dc_plugin_init. `version` is
-// DC_HOST_API_VERSION; `user` is an opaque host-side token the plugin
+// Filled by the host and handed to dc_plugin_init. `version` is the
+// NEGOTIATED API version: min(dc_plugin_desc::api_version,
+// DC_HOST_API_VERSION) — 1 for v1 plugins, 2 when the plugin declared
+// api_version >= 2. `user` is an opaque host-side token the plugin
 // must pass back as the first argument of every callback. All callbacks
-// are required (non-NULL) in v1.
+// up to the negotiated version are required (non-NULL).
 typedef struct dc_host_api {
     uint32_t version;        // DC_HOST_API_VERSION
     void* user;              // opaque host token — pass to every callback
@@ -225,6 +284,37 @@ typedef struct dc_host_api {
     // strings the host must outlive the call). ALWAYS pair with host->free.
     void* (*alloc)(void* user, size_t size);
     void (*free)(void* user, void* ptr);
+
+    // ---- v2: structured analyst mutations (api.version >= 2 only) --------
+    //
+    // These are the v2 mutation channel: NOT raw IR rewriting (impossible
+    // — dc_ir_view is counts-only) but the same ScriptContext/ReprojDb
+    // edits the CLI performs, so they are undoable/auditable and fire
+    // the matching ScriptEvents. Safe to call from pass AND hook
+    // callbacks; see the reentrancy rules in the header comment.
+    //
+    // add_comment: upserts a comment at `addr`. `kind` is a DC_COMMENT_*
+    // value; `text` is NUL-terminated (may be empty, not NULL).
+    // Requires an attached project database — returns
+    // DC_PLUGIN_ERR_UNSUPPORTED when the context has none.
+    // rename_function: renames the function at `addr` (session override
+    // plus db symbol row when a database is attached). Fires
+    // DC_EVENT_FUNCTION_RENAMED. `name` must be a valid C identifier
+    // the emitter accepts; empty/NULL -> DC_PLUGIN_ERR_BAD_ARGUMENT.
+    // set_type: applies an emitter signature override to the function
+    // containing `addr`. `typestr` grammar mirrors ScriptContext::setType
+    // ("void" | "TYPE" | "TYPE(p0,...)", "..." = variadic). Fires
+    // DC_EVENT_TYPE_CHANGED; when called during a pass it affects the
+    // CURRENT decompile's emission (overrides are read after the pass
+    // chain). Works without a database (session override only).
+    //
+    // All three return DC_PLUGIN_OK or a dc_plugin_status error code.
+    int32_t (*add_comment)(void* user, uint64_t addr, uint32_t kind,
+                           const char* text);
+    int32_t (*rename_function)(void* user, uint64_t addr,
+                               const char* name);
+    int32_t (*set_type)(void* user, uint64_t addr,
+                        const char* typestr);
 } dc_host_api;
 
 // ---- plugin entry points ----------------------------------------------------
@@ -303,7 +393,9 @@ public:
 
     // Runs every registered plugin pass against `view`. Called by
     // ScriptContext::decompile() at the end of its pass chain; public so
-    // embedders/tests can drive passes directly. Exceptions thrown by a
+    // embedders/tests can drive passes directly. API-v2 passes may call
+    // the host mutation callbacks (add_comment/rename_function/set_type)
+    // reentrantly from inside this call. Exceptions thrown by a
     // misbehaving plugin are swallowed (same rule as ScriptContext hooks).
     void runPasses(const dc_ir_view& view);
 
