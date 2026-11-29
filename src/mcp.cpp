@@ -25,10 +25,13 @@
 #include <cerrno>
 #include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -37,6 +40,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <signal.h>
+#include <sys/types.h>
 #include <unistd.h>
 #include <sys/wait.h>
 #define DC_POPEN  popen
@@ -666,6 +671,331 @@ CliResult runCli(const std::string& exePath, const std::string& argv0,
 }
 
 // ---------------------------------------------------------------------------
+// Debug sessions: persistent `--rpc` children driving live emulation
+// ---------------------------------------------------------------------------
+//
+// The debug_* tools need a live emulator, which the one-shot CLI spawn
+// cannot provide. `riscv-decomp --rpc` (src/cli/rpc.cpp) already exposes a
+// session-scoped live-emulation API — emuOpen/emuStep/emuRun/emuRegs/
+// emuMemRead/emuMemWrite/emuReset/emuClose — over every engine the
+// --image --emulate path supports (RV32 ELF/raw, RV64, AArch64, x86-64;
+// see EmuSession in rpc.cpp). Each MCP debug session therefore owns one
+// `<exe> --rpc` child process and forwards newline-delimited JSON
+// requests; the child loads the image lazily at emuOpen. This keeps
+// mcp.cpp (lib dc) free of any dependency on the instruction-engine
+// libraries, which only the executable links.
+//
+// Sessions are keyed by caller-chosen ids ("dbg1", ...), capped at
+// kMaxDebugSessions with LRU eviction; debug_stop — or server shutdown —
+// kills the child. Child stderr is inherited so daemon diagnostics reach
+// the MCP host's stderr channel like every other diagnostic here.
+
+constexpr size_t kMaxDebugSessions = 8;
+
+// One `exe --rpc` child with synchronous request/response exchange:
+// one JSON line out, one JSON line back. Blocking like runCli — a long
+// emuRun simply blocks the MCP loop, same as a long decompile does.
+class RpcChild {
+  public:
+    RpcChild() = default;
+    ~RpcChild() { close(); }
+    RpcChild(const RpcChild&) = delete;
+    RpcChild& operator=(const RpcChild&) = delete;
+
+    // Spawns `<exe> --rpc`. `err` receives a human-readable reason on
+    // failure. The child's stdin/stdout are pipes; stderr is inherited.
+    bool spawn(const std::string& exe, std::string& err);
+    void close();
+    bool alive() const { return alive_; }
+
+    // Sends {"id":N,"method":M,"params":P}\n and reads the single
+    // response line. On success returns true and `result` holds the
+    // response's "result" member; daemon/transport failures return false
+    // with `err` set (the session is then dead).
+    bool call(const std::string& method, const Json& params,
+              Json& result, std::string& err);
+
+  private:
+    bool writeAll(const char* data, size_t n);
+    bool readLine(std::string& line);
+
+#ifdef _WIN32
+    HANDLE inW_ = nullptr;   // parent writes -> child stdin
+    HANDLE outR_ = nullptr;  // parent reads  <- child stdout
+    HANDLE proc_ = nullptr;
+    HANDLE thread_ = nullptr;
+#else
+    int inFd_ = -1;
+    int outFd_ = -1;
+    pid_t pid_ = -1;
+#endif
+    std::string buf_;        // partial-line accumulator for readLine
+    uint64_t nextId_ = 1;
+    bool alive_ = false;
+};
+
+struct DebugSession {
+    std::string id;
+    std::string elf;
+    std::unique_ptr<RpcChild> child;
+    std::string arch;
+    std::string pc;      // last reported pc (hex text from the daemon)
+    double steps = 0;    // last reported cumulative step count
+    uint64_t lastUsed = 0;
+};
+
+bool RpcChild::spawn(const std::string& exe, std::string& err) {
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = nullptr;
+    sa.bInheritHandle = TRUE;
+    HANDLE inRead = nullptr;
+    HANDLE inWrite = nullptr;
+    HANDLE outRead = nullptr;
+    HANDLE outWrite = nullptr;
+    if (!CreatePipe(&inRead, &inWrite, &sa, 0) ||
+        !CreatePipe(&outRead, &outWrite, &sa, 0)) {
+        err = "CreatePipe failed";
+        if (inRead) CloseHandle(inRead);
+        if (inWrite) CloseHandle(inWrite);
+        if (outRead) CloseHandle(outRead);
+        if (outWrite) CloseHandle(outWrite);
+        return false;
+    }
+    // The parent ends must not be inherited by the child.
+    SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
+
+    std::string cmdline;
+    std::string q;
+    if (!shellQuote(exe, q)) {
+        err = "executable path contains a quote";
+        CloseHandle(inRead); CloseHandle(inWrite);
+        CloseHandle(outRead); CloseHandle(outWrite);
+        return false;
+    }
+    cmdline = q;
+    cmdline += " \"--rpc\"";
+
+    STARTUPINFOA si;
+    std::memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.hStdInput = inRead;
+    si.hStdOutput = outWrite;
+    // Daemon diagnostics ("rpc: daemon ready", warnings) go to our stderr.
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    std::memset(&pi, 0, sizeof(pi));
+
+    std::vector<char> cmdBuf(cmdline.begin(), cmdline.end());
+    cmdBuf.push_back('\0');
+    const BOOL created = CreateProcessA(
+        nullptr, cmdBuf.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(inRead);
+    CloseHandle(outWrite);
+    if (!created) {
+        err = "failed to spawn --rpc child (" +
+              std::to_string(GetLastError()) + ")";
+        CloseHandle(inWrite);
+        CloseHandle(outRead);
+        return false;
+    }
+    inW_ = inWrite;
+    outR_ = outRead;
+    proc_ = pi.hProcess;
+    thread_ = pi.hThread;
+    alive_ = true;
+    return true;
+#else
+    int inPipe[2] = {-1, -1};
+    int outPipe[2] = {-1, -1};
+    if (pipe(inPipe) != 0 || pipe(outPipe) != 0) {
+        err = "pipe failed";
+        if (inPipe[0] >= 0) ::close(inPipe[0]);
+        if (inPipe[1] >= 0) ::close(inPipe[1]);
+        if (outPipe[0] >= 0) ::close(outPipe[0]);
+        if (outPipe[1] >= 0) ::close(outPipe[1]);
+        return false;
+    }
+    const pid_t pid = fork();
+    if (pid < 0) {
+        err = "fork failed";
+        ::close(inPipe[0]); ::close(inPipe[1]);
+        ::close(outPipe[0]); ::close(outPipe[1]);
+        return false;
+    }
+    if (pid == 0) {
+        // Child: stdin <- inPipe[0], stdout -> outPipe[1]; stderr stays
+        // inherited so daemon diagnostics reach the MCP host's stderr.
+        dup2(inPipe[0], STDIN_FILENO);
+        dup2(outPipe[1], STDOUT_FILENO);
+        ::close(inPipe[0]); ::close(inPipe[1]);
+        ::close(outPipe[0]); ::close(outPipe[1]);
+        char* argv[] = {const_cast<char*>(exe.c_str()),
+                        const_cast<char*>("--rpc"), nullptr};
+        execvp(argv[0], argv);
+        _exit(127);   // exec failed
+    }
+    ::close(inPipe[0]);
+    ::close(outPipe[1]);
+    inFd_ = inPipe[1];
+    outFd_ = outPipe[0];
+    pid_ = pid;
+    alive_ = true;
+    return true;
+#endif
+}
+
+void RpcChild::close() {
+#ifdef _WIN32
+    if (inW_) {
+        CloseHandle(inW_);
+        inW_ = nullptr;
+    }
+    if (proc_) {
+        // Closing stdin makes runRpcServer exit on EOF; give it a moment,
+        // then force it down — emu state is disposable either way.
+        if (WaitForSingleObject(proc_, 1000) == WAIT_TIMEOUT) {
+            TerminateProcess(proc_, 1);
+        }
+        CloseHandle(proc_);
+        proc_ = nullptr;
+        if (thread_) {
+            CloseHandle(thread_);
+            thread_ = nullptr;
+        }
+    }
+    if (outR_) {
+        CloseHandle(outR_);
+        outR_ = nullptr;
+    }
+#else
+    if (inFd_ >= 0) {
+        ::close(inFd_);
+        inFd_ = -1;
+    }
+    if (pid_ > 0) {
+        int status = 0;
+        pid_t r = waitpid(pid_, &status, WNOHANG);
+        for (int i = 0; r == 0 && i < 100; ++i) {   // ~2s grace
+            usleep(20000);
+            r = waitpid(pid_, &status, WNOHANG);
+        }
+        if (r == 0) {
+            kill(pid_, SIGKILL);
+            waitpid(pid_, &status, 0);
+        }
+        pid_ = -1;
+    }
+    if (outFd_ >= 0) {
+        ::close(outFd_);
+        outFd_ = -1;
+    }
+#endif
+    alive_ = false;
+    buf_.clear();
+}
+
+bool RpcChild::writeAll(const char* data, size_t n) {
+    while (n > 0) {
+#ifdef _WIN32
+        DWORD wrote = 0;
+        if (!WriteFile(inW_, data, static_cast<DWORD>(n), &wrote,
+                       nullptr) ||
+            wrote == 0) {
+            return false;
+        }
+        data += wrote;
+        n -= wrote;
+#else
+        const ssize_t w = ::write(inFd_, data, n);
+        if (w <= 0) return false;
+        data += w;
+        n -= static_cast<size_t>(w);
+#endif
+    }
+    return true;
+}
+
+bool RpcChild::readLine(std::string& line) {
+    for (;;) {
+        const size_t nl = buf_.find('\n');
+        if (nl != std::string::npos) {
+            line.assign(buf_, 0, nl);
+            buf_.erase(0, nl + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            return true;
+        }
+        // Cap the pending buffer: a daemon emitting a giant line is a
+        // protocol bug, not something to buffer without bound.
+        if (buf_.size() > (size_t{16} << 20)) return false;
+        char tmp[8192];
+#ifdef _WIN32
+        DWORD got = 0;
+        if (!ReadFile(outR_, tmp, sizeof(tmp), &got, nullptr) || got == 0) {
+            return false;
+        }
+        buf_.append(tmp, got);
+#else
+        const ssize_t got = ::read(outFd_, tmp, sizeof(tmp));
+        if (got <= 0) return false;
+        buf_.append(tmp, static_cast<size_t>(got));
+#endif
+    }
+}
+
+bool RpcChild::call(const std::string& method, const Json& params,
+                    Json& result, std::string& err) {
+    if (!alive_) {
+        err = "debug child is not running";
+        return false;
+    }
+    Json req = Json::objectV();
+    req.set("id", Json::numberV(static_cast<double>(nextId_++)));
+    req.set("method", Json::stringV(method));
+    req.set("params", params);
+    std::string line = jsonDump(req);
+    line += '\n';
+    if (!writeAll(line.data(), line.size())) {
+        alive_ = false;
+        err = "debug child stdin write failed";
+        return false;
+    }
+    std::string resp;
+    if (!readLine(resp)) {
+        alive_ = false;
+        err = "debug child closed stdout (process exited?)";
+        return false;
+    }
+    Json r;
+    if (!JsonParser::parse(resp, r) || r.type != Json::Type::Obj) {
+        // The daemon emits only protocol frames; a non-JSON line means
+        // the stream is desynced — fail the session rather than guess.
+        alive_ = false;
+        err = "debug child sent a malformed frame: " +
+              resp.substr(0, 120);
+        return false;
+    }
+    if (const Json* e = r.find("error")) {
+        const Json* m = e->find("message");
+        err = (m && m->type == Json::Type::Str) ? m->str
+                                              : "debug rpc error";
+        return false;
+    }
+    const Json* res = r.find("result");
+    if (!res) {
+        err = "debug rpc: response has neither result nor error";
+        return false;
+    }
+    result = *res;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // MCP session
 // ---------------------------------------------------------------------------
 
@@ -681,6 +1011,12 @@ struct McpSession {
     // to every subsequent invocation, like repeated flags on the command
     // line.
     std::vector<std::string> sessionArgs;
+    // Live-debug sessions (debug_* tools): each owns a persistent
+    // `<exe> --rpc` child; capped at kMaxDebugSessions with LRU eviction.
+    // See the debug section below.
+    std::map<std::string, std::unique_ptr<DebugSession>> debugSessions;
+    uint64_t debugClock = 0;
+    uint64_t nextDebugId = 1;
 
     std::string resolvePath(const Json& args, std::string& err) const {
         std::string p;
@@ -714,6 +1050,679 @@ struct McpSession {
         return argv;
     }
 };
+
+// ---------------------------------------------------------------------------
+// debug_* tools: live emulation over per-session `--rpc` children
+// ---------------------------------------------------------------------------
+//
+// Tool surface (all ELF-bound — they need "path" or the server default,
+// resolved exactly like emulate's):
+//   debug_start     {path?, function?|address?, args?} -> {session, arch, ..}
+//   debug_step      {session, count?}                 step N insns (default 1)
+//   debug_continue  {session, until_address?, max_steps?}
+//   debug_read_mem  {session, address, size?}
+//   debug_write_mem {session, address, data?|value?, size?}
+//   debug_read_reg  {session, reg?}                   reg dump / single reg
+//   debug_reset     {session, entry?, args?}          re-prime the machine
+//   debug_stop      {session}                          kill the child
+//   debug_list      {}                                 list live sessions
+//
+// The daemon's stop codes (emuStep/emuRun "rc"): 0 running, 1 halt,
+// -1 fault, -2 step budget, -3 syscall/exception, -4 unsupported.
+// debug_continue semantics: without until_address it is one emuRun to a
+// terminal rc or the absolute step cap; with until_address it steps one
+// instruction per RPC until pc == until_address (checked at instruction
+// boundaries, so the instruction AT the address has not executed), a
+// terminal rc, or the cap — slower by design since emuRun cannot stop
+// mid-run at an address.
+
+// Scalar argument as text: strings pass through, numbers keep their
+// literal (numRaw) so >2^53 addresses round-trip exactly.
+bool argText(const Json& args, const char* key, std::string& out) {
+    const Json* v = member(args, key);
+    if (!v) return false;
+    if (v->type == Json::Type::Str) {
+        out = v->str;
+        return true;
+    }
+    if (v->type == Json::Type::Num) {
+        if (!v->numRaw.empty()) {
+            out = v->numRaw;
+        } else {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%.0f", v->number);
+            out = buf;
+        }
+        return true;
+    }
+    return false;
+}
+
+// "0x.." hex or decimal text -> uint64. No symbol names (the daemon
+// resolves those only inside emuOpen).
+bool parseAddrText(const std::string& s, uint64_t& out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long v = std::strtoull(s.c_str(), &end, 0);
+    if (end == s.c_str() || *end != '\0') return false;
+    out = static_cast<uint64_t>(v);
+    return true;
+}
+
+Json debugTextResult(const std::string& text, bool isErr) {
+    Json result = Json::objectV();
+    Json content = Json::arrayV();
+    Json item = Json::objectV();
+    item.set("type", Json::stringV("text"));
+    item.set("text", Json::stringV(text));
+    content.arr.push_back(std::move(item));
+    result.set("content", std::move(content));
+    if (isErr) result.set("isError", Json::booleanV(true));
+    return result;
+}
+
+// Copies the daemon's status fields (pc/steps/arch) onto the session.
+void debugNoteState(DebugSession& ds, const Json& res) {
+    if (const Json* pc = res.find("pc")) {
+        if (pc->type == Json::Type::Str) ds.pc = pc->str;
+    }
+    if (const Json* st = res.find("steps")) {
+        if (st->type == Json::Type::Num) ds.steps = st->number;
+    }
+    if (const Json* a = res.find("arch")) {
+        if (a->type == Json::Type::Str) ds.arch = a->str;
+    }
+}
+
+// Looks up a live session by the "session" argument. Returns nullptr and
+// sets errMsg (-32602) on missing/unknown/dead sessions.
+DebugSession* debugFindSession(McpSession& s, const Json& args,
+                               std::string& errMsg) {
+    std::string id;
+    if (!argString(args, "session", id) || id.empty()) {
+        errMsg = "missing or invalid argument: session";
+        return nullptr;
+    }
+    auto it = s.debugSessions.find(id);
+    if (it == s.debugSessions.end()) {
+        errMsg = "unknown debug session: " + id;
+        return nullptr;
+    }
+    DebugSession* ds = it->second.get();
+    if (!ds->child->alive()) {
+        errMsg = "debug session " + id +
+                 ": child process exited (call debug_start again)";
+        return nullptr;
+    }
+    ds->lastUsed = ++s.debugClock;
+    return ds;
+}
+
+// Sends one request to the session's --rpc child; every request carries
+// params.elf so the daemon keys its ElfSession correctly.
+bool debugRpc(DebugSession& ds, const std::string& method, Json params,
+              Json& result, std::string& err) {
+    params.set("elf", Json::stringV(ds.elf));
+    return ds.child->call(method, params, result, err);
+}
+
+void debugEvictLru(McpSession& s) {
+    if (s.debugSessions.size() < kMaxDebugSessions) return;
+    auto oldest = s.debugSessions.begin();
+    for (auto it = s.debugSessions.begin(); it != s.debugSessions.end();
+         ++it) {
+        if (it->second->lastUsed < oldest->second->lastUsed) oldest = it;
+    }
+    s.debugSessions.erase(oldest);   // ~RpcChild kills the child
+}
+
+// Formats the daemon's {stop,rc,pc,steps[,ret][,error]} status object as
+// human-readable text. `prefix` names the operation (e.g. "step").
+std::string debugStatusText(const std::string& prefix, const Json& res) {
+    std::string out = prefix;
+    auto put = [&](const char* key) {
+        if (const Json* v = res.find(key)) {
+            out += ' ';
+            out += key;
+            out += '=';
+            if (v->type == Json::Type::Str) {
+                out += v->str;
+            } else if (v->type == Json::Type::Num) {
+                char buf[40];
+                std::snprintf(buf, sizeof(buf), "%.0f", v->number);
+                out += buf;
+            } else {
+                out += jsonDump(*v);
+            }
+        }
+    };
+    put("stop");
+    put("rc");
+    put("pc");
+    put("steps");
+    put("halted");
+    put("ret");
+    if (const Json* e = res.find("error")) {
+        out += " error=";
+        out += jsonDump(*e);
+    }
+    out += '\n';
+    return out;
+}
+
+// Scalar register value -> text (regs may be >64-bit vectors).
+std::string debugRegText(const Json& v) {
+    if (v.type == Json::Type::Str) return v.str;
+    if (v.type == Json::Type::Arr) {
+        std::string s = "[";
+        for (size_t i = 0; i < v.arr.size(); ++i) {
+            if (i) s += ", ";
+            s += jsonDump(v.arr[i]);
+        }
+        s += "]";
+        return s;
+    }
+    return jsonDump(v);
+}
+
+// Byte count -> "0x.." hex (lowercase, no padding games — parseAddress
+// on the daemon side accepts both).
+std::string hex64(uint64_t v) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "0x%llx",
+                  static_cast<unsigned long long>(v));
+    return buf;
+}
+
+// Classic 16-byte hexdump of `hex` (2 chars/byte) starting at `addr`.
+std::string debugHexDump(uint64_t addr, const std::string& hex) {
+    std::string out;
+    const size_t n = hex.size() / 2;
+    static const char* kDigits = "0123456789abcdef";
+    char line[128];
+    for (size_t off = 0; off < n; off += 16) {
+        const size_t chunk = std::min<size_t>(16, n - off);
+        char* p = line;
+        p += std::snprintf(p, sizeof(line) - (p - line), "%016llx  ",
+                           static_cast<unsigned long long>(addr + off));
+        char ascii[17];
+        size_t ai = 0;
+        for (size_t i = 0; i < chunk; ++i) {
+            const size_t hb = (off + i) * 2;
+            unsigned byte = 0;
+            for (int k = 0; k < 2; ++k) {
+                const char c = hex[hb + k];
+                byte <<= 4;
+                if (c >= '0' && c <= '9') byte |= c - '0';
+                else if (c >= 'a' && c <= 'f') byte |= c - 'a' + 10;
+                else if (c >= 'A' && c <= 'F') byte |= c - 'A' + 10;
+            }
+            p += std::snprintf(p, sizeof(line) - (p - line), "%02x ", byte);
+            ascii[ai++] = (byte >= 0x20 && byte < 0x7f)
+                              ? static_cast<char>(byte) : '.';
+            if (i == 7) {
+                p += std::snprintf(p, sizeof(line) - (p - line), " ");
+            }
+        }
+        for (size_t i = chunk; i < 16; ++i) {
+            p += std::snprintf(p, sizeof(line) - (p - line), "   ");
+            if (i == 7)
+                p += std::snprintf(p, sizeof(line) - (p - line), " ");
+        }
+        ascii[ai] = '\0';
+        p += std::snprintf(p, sizeof(line) - (p - line), " |%s|", ascii);
+        out.append(line, static_cast<size_t>(p - line));
+        out += '\n';
+    }
+    return out;
+}
+
+// Runs a debug_* tool. Returns the tool-result Json, or a Null Json with
+// errMsg set for -32602 protocol errors (bad/missing args).
+Json debugCallTool(McpSession& s, const std::string& name, const Json& args,
+                   std::string& errMsg) {
+    auto rpcFail = [&](const std::string& what, const std::string& err) {
+        return debugTextResult(what + ": " + err, true);
+    };
+
+    if (name == "debug_start") {
+        std::string pathErr;
+        const std::string elf = s.resolvePath(args, pathErr);
+        if (elf.empty()) {
+            errMsg = pathErr;
+            return Json{};
+        }
+        std::string func, addrTxt;
+        argString(args, "function", func);
+        argText(args, "address", addrTxt);
+        if (addrTxt.empty()) argText(args, "entry", addrTxt);  // alias
+        if (!func.empty() && !addrTxt.empty()) {
+            errMsg = "debug_start: \"function\" and \"address\" are "
+                     "mutually exclusive";
+            return Json{};
+        }
+
+        debugEvictLru(s);
+        auto ds = std::make_unique<DebugSession>();
+        ds->id = "dbg" + std::to_string(s.nextDebugId++);
+        ds->elf = elf;
+        ds->child = std::make_unique<RpcChild>();
+        const std::string exe =
+            s.exePath.empty() ? s.argv0 : s.exePath;
+        std::string spawnErr;
+        if (!ds->child->spawn(exe, spawnErr)) {
+            return debugTextResult("debug_start: " + spawnErr, true);
+        }
+
+        Json params = Json::objectV();
+        if (!func.empty()) {
+            params.set("func", Json::stringV(func));
+        } else if (!addrTxt.empty()) {
+            uint64_t a = 0;
+            if (!parseAddrText(addrTxt, a)) {
+                errMsg = "debug_start: invalid \"address\": " + addrTxt;
+                return Json{};
+            }
+            params.set("addr", Json::stringV(hex64(a)));
+        }
+        if (const Json* emuArgs = member(args, "args")) {
+            if (emuArgs->type != Json::Type::Arr) {
+                errMsg = "debug_start: \"args\" must be an array";
+                return Json{};
+            }
+            for (const Json& a : emuArgs->arr) {
+                if (a.type != Json::Type::Str &&
+                    a.type != Json::Type::Num &&
+                    a.type != Json::Type::Bool) {
+                    errMsg = "debug_start: \"args\" elements must be "
+                             "strings or numbers";
+                    return Json{};
+                }
+            }
+            params.set("args", *emuArgs);
+        }
+        if (s.rawBase) {
+            params.set("rawBase",
+                       Json::stringV(hex64(*s.rawBase)));
+        }
+
+        Json open;
+        std::string err;
+        if (!debugRpc(*ds, "emuOpen", std::move(params), open, err)) {
+            return rpcFail("debug_start", err);
+        }
+        debugNoteState(*ds, open);
+        ds->lastUsed = ++s.debugClock;
+
+        std::string out = "debug session " + ds->id + " open\n";
+        out += "  elf:   " + elf + "\n";
+        if (const Json* a = open.find("arch"))
+            out += "  arch:  " + debugRegText(*a) + "\n";
+        if (const Json* e = open.find("entry"))
+            out += "  entry: " + debugRegText(*e) + "\n";
+        out += "  pc:    " + ds->pc + "\n";
+        if (const Json* regs = open.find("regions")) {
+            if (regs->type == Json::Type::Arr) {
+                out += "  regions (" + std::to_string(regs->arr.size()) +
+                       "):\n";
+                for (const Json& r : regs->arr) {
+                    const Json* b = r.find("base");
+                    const Json* z = r.find("size");
+                    out += "    ";
+                    out += b && b->type == Json::Type::Str ? b->str : "?";
+                    out += " + ";
+                    if (z && z->type == Json::Type::Num) {
+                        char buf[32];
+                        std::snprintf(buf, sizeof(buf), "0x%llx",
+                                      static_cast<unsigned long long>(
+                                          z->number));
+                        out += buf;
+                    } else {
+                        out += "?";
+                    }
+                    out += '\n';
+                }
+            }
+        }
+        const std::string id = ds->id;
+        s.debugSessions.emplace(id, std::move(ds));
+        return debugTextResult(out, false);
+    }
+
+    if (name == "debug_stop" || name == "debug_list") {
+        if (name == "debug_list") {
+            if (s.debugSessions.empty()) {
+                return debugTextResult("no debug sessions\n", false);
+            }
+            std::string out;
+            for (const auto& [id, ds] : s.debugSessions) {
+                out += id + ": elf=" + ds->elf;
+                if (!ds->arch.empty()) out += " arch=" + ds->arch;
+                if (!ds->pc.empty()) out += " pc=" + ds->pc;
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), " steps=%.0f",
+                              ds->steps);
+                out += buf;
+                out += ds->child->alive() ? "\n" : " (child dead)\n";
+            }
+            return debugTextResult(out, false);
+        }
+        std::string id;
+        if (!argString(args, "session", id) || id.empty()) {
+            errMsg = "missing or invalid argument: session";
+            return Json{};
+        }
+        const auto it = s.debugSessions.find(id);
+        if (it == s.debugSessions.end()) {
+            errMsg = "unknown debug session: " + id;
+            return Json{};
+        }
+        s.debugSessions.erase(it);   // ~RpcChild kills the --rpc child
+        return debugTextResult("debug session " + id + " stopped\n",
+                               false);
+    }
+
+    // All remaining debug tools require a live session.
+    DebugSession* ds = debugFindSession(s, args, errMsg);
+    if (!ds) return Json{};
+
+    if (name == "debug_step") {
+        long long n = 1;
+        if (argInt(args, "count", n)) {
+            if (n < 1 || n > 10000000) {
+                errMsg = "debug_step: \"count\" must be 1..10000000";
+                return Json{};
+            }
+        }
+        Json params = Json::objectV();
+        params.set("n", Json::numberV(static_cast<double>(n)));
+        Json res;
+        std::string err;
+        if (!debugRpc(*ds, "emuStep", std::move(params), res, err)) {
+            return rpcFail("debug_step", err);
+        }
+        debugNoteState(*ds, res);
+        const std::string text = debugStatusText(
+            "session " + ds->id + ": stepped", res);
+        const Json* stop = res.find("stop");
+        const bool bad = stop && stop->type == Json::Type::Str &&
+                         (stop->str == "fault" ||
+                          stop->str == "unsupported");
+        return debugTextResult(text, bad);
+    }
+
+    if (name == "debug_continue") {
+        uint64_t maxSteps = 10000000;
+        std::string msTxt;
+        if (argText(args, "max_steps", msTxt) && !msTxt.empty()) {
+            if (!parseAddrText(msTxt, maxSteps) || maxSteps == 0) {
+                errMsg = "debug_continue: invalid \"max_steps\": " + msTxt;
+                return Json{};
+            }
+            if (maxSteps > 10000000) maxSteps = 10000000;
+        }
+        std::string untilTxt;
+        const bool hasUntil = argText(args, "until_address", untilTxt) &&
+                              !untilTxt.empty();
+        uint64_t until = 0;
+        if (hasUntil && !parseAddrText(untilTxt, until)) {
+            errMsg = "debug_continue: invalid \"until_address\": " +
+                     untilTxt;
+            return Json{};
+        }
+
+        if (!hasUntil) {
+            // Fast path: the daemon loops natively until a terminal rc
+            // or the absolute cumulative step cap.
+            Json params = Json::objectV();
+            params.set("maxSteps", Json::stringV(
+                std::to_string(maxSteps)));
+            Json res;
+            std::string err;
+            if (!debugRpc(*ds, "emuRun", std::move(params), res, err)) {
+                return rpcFail("debug_continue", err);
+            }
+            debugNoteState(*ds, res);
+            return debugTextResult(
+                debugStatusText("session " + ds->id + ": continue", res),
+                false);
+        }
+
+        // until_address: emuRun cannot stop at an address, so step one
+        // instruction per RPC until pc == until (checked at instruction
+        // boundaries — the insn AT `until` has not executed), a terminal
+        // rc, the cap, or no forward progress.
+        uint64_t pcNow = 0;
+        parseAddrText(ds->pc, pcNow);
+        if (pcNow == until) {
+            return debugTextResult(
+                "session " + ds->id + ": already at until_address " +
+                    hex64(until) + " (pc=" + ds->pc + ", steps=" +
+                    std::to_string(static_cast<uint64_t>(ds->steps)) +
+                    ")\n",
+                false);
+        }
+        const uint64_t untilCap =
+            maxSteps > 1000000 ? 1000000 : maxSteps;   // RPC-per-insn bound
+        std::string stopReason = "step_cap";
+        Json last;
+        uint64_t prevSteps = static_cast<uint64_t>(ds->steps);
+        for (;;) {
+            Json params = Json::objectV();
+            params.set("n", Json::numberV(1));
+            std::string err;
+            if (!debugRpc(*ds, "emuStep", std::move(params), last, err)) {
+                return rpcFail("debug_continue", err);
+            }
+            debugNoteState(*ds, last);
+            const uint64_t steps =
+                static_cast<uint64_t>(ds->steps);
+            int rc = 0;
+            if (const Json* r = last.find("rc"))
+                if (r->type == Json::Type::Num) rc = static_cast<int>(r->number);
+            uint64_t pc = 0;
+            if (const Json* p = last.find("pc"))
+                if (p->type == Json::Type::Str) parseAddrText(p->str, pc);
+            if (rc != 0) {
+                if (const Json* st = last.find("stop"))
+                    if (st->type == Json::Type::Str) stopReason = st->str;
+                else
+                    stopReason = "halt";
+                break;
+            }
+            if (pc == until) {
+                stopReason = "address";
+                break;
+            }
+            if (steps >= untilCap || steps == prevSteps) {
+                stopReason = steps == prevSteps ? "stalled" : "step_cap";
+                break;
+            }
+            prevSteps = steps;
+        }
+        const std::string prefix =
+            "session " + ds->id + ": continue -> stop=" + stopReason +
+            " until=" + hex64(until);
+        return debugTextResult(debugStatusText(prefix, last), false);
+    }
+
+    if (name == "debug_read_mem") {
+        std::string addrTxt;
+        if (!argText(args, "address", addrTxt) || addrTxt.empty()) {
+            errMsg = "missing or invalid argument: address";
+            return Json{};
+        }
+        uint64_t addr = 0;
+        if (!parseAddrText(addrTxt, addr)) {
+            errMsg = "debug_read_mem: invalid \"address\": " + addrTxt;
+            return Json{};
+        }
+        long long size = 64;
+        if (argInt(args, "size", size)) {
+            if (size < 1 || size > 1048576) {
+                errMsg = "debug_read_mem: \"size\" must be 1..1048576";
+                return Json{};
+            }
+        }
+        Json params = Json::objectV();
+        params.set("addr", Json::stringV(hex64(addr)));
+        params.set("len", Json::numberV(static_cast<double>(size)));
+        Json res;
+        std::string err;
+        if (!debugRpc(*ds, "emuMemRead", std::move(params), res, err)) {
+            return rpcFail("debug_read_mem", err);
+        }
+        const Json* data = res.find("data");
+        const std::string hex =
+            (data && data->type == Json::Type::Str) ? data->str : "";
+        std::string out = "session " + ds->id + ": mem[" + hex64(addr) +
+                          ", " + std::to_string(size) + " bytes]\n";
+        out += debugHexDump(addr, hex);
+        return debugTextResult(out, false);
+    }
+
+    if (name == "debug_write_mem") {
+        std::string addrTxt;
+        if (!argText(args, "address", addrTxt) || addrTxt.empty()) {
+            errMsg = "missing or invalid argument: address";
+            return Json{};
+        }
+        uint64_t addr = 0;
+        if (!parseAddrText(addrTxt, addr)) {
+            errMsg = "debug_write_mem: invalid \"address\": " + addrTxt;
+            return Json{};
+        }
+        Json params = Json::objectV();
+        params.set("addr", Json::stringV(hex64(addr)));
+        std::string dataHex;
+        if (argString(args, "data", dataHex) && !dataHex.empty()) {
+            if (dataHex.size() % 2 != 0) {
+                errMsg = "debug_write_mem: \"data\" must be even-length hex";
+                return Json{};
+            }
+            for (const char c : dataHex) {
+                const bool ok = (c >= '0' && c <= '9') ||
+                                (c >= 'a' && c <= 'f') ||
+                                (c >= 'A' && c <= 'F');
+                if (!ok) {
+                    errMsg = "debug_write_mem: \"data\" must be hex";
+                    return Json{};
+                }
+            }
+            params.set("data", Json::stringV(dataHex));
+        } else {
+            std::string valTxt;
+            if (!argText(args, "value", valTxt) || valTxt.empty()) {
+                errMsg = "debug_write_mem: requires \"data\" (hex) or "
+                         "\"value\"";
+                return Json{};
+            }
+            long long sz = 8;
+            if (argInt(args, "size", sz)) {
+                if (sz < 1 || sz > 8) {
+                    errMsg = "debug_write_mem: \"size\" must be 1..8";
+                    return Json{};
+                }
+            }
+            params.set("value", Json::stringV(valTxt));
+            params.set("size", Json::numberV(static_cast<double>(sz)));
+        }
+        Json res;
+        std::string err;
+        if (!debugRpc(*ds, "emuMemWrite", std::move(params), res, err)) {
+            return rpcFail("debug_write_mem", err);
+        }
+        double written = 0;
+        if (const Json* w = res.find("written"))
+            if (w->type == Json::Type::Num) written = w->number;
+        return debugTextResult(
+            "session " + ds->id + ": wrote " +
+                std::to_string(static_cast<uint64_t>(written)) +
+                " bytes at " + hex64(addr) + "\n",
+            false);
+    }
+
+    if (name == "debug_read_reg") {
+        Json params = Json::objectV();
+        std::string regName;
+        const bool one = argString(args, "reg", regName) &&
+                         !regName.empty();
+        Json res;
+        std::string err;
+        if (!debugRpc(*ds, "emuRegs", std::move(params), res, err)) {
+            return rpcFail("debug_read_reg", err);
+        }
+        debugNoteState(*ds, res);
+        const Json* regs = res.find("regs");
+        if (!regs || regs->type != Json::Type::Obj) {
+            return debugTextResult(
+                "session " + ds->id + ": emuRegs returned no regs\n",
+                true);
+        }
+        if (one) {
+            for (const auto& [k, v] : regs->obj) {
+                if (k == regName) {
+                    return debugTextResult(
+                        "session " + ds->id + ": " + k + " = " +
+                            debugRegText(v) + "\n",
+                        false);
+                }
+            }
+            std::string names;
+            for (const auto& [k, v] : regs->obj) {
+                (void)v;
+                if (!names.empty()) names += ", ";
+                names += k;
+            }
+            errMsg = "debug_read_reg: unknown register '" + regName +
+                     "' (valid: " + names + ")";
+            return Json{};
+        }
+        std::string out = "session " + ds->id + ": regs\n";
+        out += "  arch=" + (ds->arch.empty() ? "?" : ds->arch);
+        out += " pc=" + (ds->pc.empty() ? "?" : ds->pc);
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), " steps=%.0f\n", ds->steps);
+        out += buf;
+        for (const auto& [k, v] : regs->obj) {
+            out += "  " + k + " = " + debugRegText(v) + "\n";
+        }
+        return debugTextResult(out, false);
+    }
+
+    if (name == "debug_reset") {
+        Json params = Json::objectV();
+        std::string entryTxt;
+        if (argText(args, "entry", entryTxt) && !entryTxt.empty()) {
+            uint64_t e = 0;
+            if (!parseAddrText(entryTxt, e)) {
+                errMsg = "debug_reset: invalid \"entry\": " + entryTxt;
+                return Json{};
+            }
+            params.set("entry", Json::stringV(hex64(e)));
+        }
+        if (const Json* emuArgs = member(args, "args")) {
+            if (emuArgs->type != Json::Type::Arr) {
+                errMsg = "debug_reset: \"args\" must be an array";
+                return Json{};
+            }
+            params.set("args", *emuArgs);
+        }
+        Json res;
+        std::string err;
+        if (!debugRpc(*ds, "emuReset", std::move(params), res, err)) {
+            return rpcFail("debug_reset", err);
+        }
+        debugNoteState(*ds, res);
+        ds->steps = 0;   // reset re-primes the machine: steps restart
+        return debugTextResult(
+            debugStatusText("session " + ds->id + ": reset", res), false);
+    }
+
+    errMsg = "unknown tool: " + name;
+    return Json{};
+}
 
 // Runs a tool: builds argv, invokes the CLI, wraps output as an MCP
 // tool result. On protocol-level problems (bad args, unknown tool)
@@ -773,6 +1782,12 @@ Json callTool(McpSession& s, const std::string& name, const Json& args,
     const bool isSessionTool =
         name == "rename" || name == "type_override" ||
         name == "load_project" || name == "clear_overrides";
+
+    // debug_* tools drive persistent `--rpc` emulator children; they
+    // never build a CLI argv.
+    if (name.rfind("debug_", 0) == 0) {
+        return debugCallTool(s, name, args, errMsg);
+    }
 
     if (name == "decompile") {
         argv = s.argvFor(args, err);
@@ -1372,6 +2387,109 @@ Json toolsList() {
                         {"rewind", numProp("records to step back (needs replay)")},
                         {"rewind_to", strProp("rewind to address (needs replay)")}},
                        {"function"})));
+    }
+
+    {
+        Json dbgSession = strProp("debug session id from debug_start");
+        Json dbgAddr = strProp("address (0xADDR or decimal)");
+        Json dbgArgs = Json::objectV();
+        dbgArgs.set("type", Json::stringV("array"));
+        dbgArgs.set("description",
+                    Json::stringV("numeric args for a0..a7 (debug_start "
+                                  "only)"));
+        tools.arr.push_back(makeTool(
+            "debug_start",
+            "Open a live-emulation debug session on the input image "
+            "(spawns a private --rpc engine child; all arches "
+            "--image --emulate supports: rv32, rv64, aarch64, x86-64). "
+            "Optional \"function\" or \"address\" picks the entry "
+            "(default: image entry); \"args\" primes a0..a7. Returns a "
+            "session id for the other debug_* tools. Max 8 sessions, "
+            "LRU eviction.",
+            toolSchema({{"path", pathProp}, {"function", funcProp},
+                        {"address", dbgAddr},
+                        {"entry", dbgAddr},
+                        {"args", std::move(dbgArgs)}}, {})));
+
+        tools.arr.push_back(makeTool(
+            "debug_step",
+            "Step a debug session forward \"count\" instructions "
+            "(default 1). Returns stop reason (running/halt/fault/"
+            "budget/syscall/unsupported), pc, and cumulative steps.",
+            toolSchema({{"session", dbgSession},
+                        {"count", numProp("instructions to step")}},
+                       {"session"})));
+
+        tools.arr.push_back(makeTool(
+            "debug_continue",
+            "Continue a debug session until halt/fault/syscall/"
+            "unsupported or the step cap. \"max_steps\" is the absolute "
+            "cumulative budget since debug_start/debug_reset (default "
+            "10M). With \"until_address\" it stops when pc reaches that "
+            "address (checked per instruction — the insn at the address "
+            "has not executed); that mode steps one insn per RPC and is "
+            "capped at 1M steps.",
+            toolSchema({{"session", dbgSession},
+                        {"until_address", dbgAddr},
+                        {"max_steps", numProp(
+                            "absolute step budget since reset")}},
+                       {"session"})));
+
+        tools.arr.push_back(makeTool(
+            "debug_read_mem",
+            "Read \"size\" bytes (default 64, max 1MiB) of emulated "
+            "memory at \"address\" as a hexdump.",
+            toolSchema({{"session", dbgSession},
+                        {"address", dbgAddr},
+                        {"size", numProp("bytes to read")}},
+                       {"session", "address"})));
+
+        tools.arr.push_back(makeTool(
+            "debug_write_mem",
+            "Write emulated memory at \"address\": either \"data\" as an "
+            "even-length hex string, or \"value\" + \"size\" (1..8 bytes, "
+            "little-endian).",
+            toolSchema({{"session", dbgSession},
+                        {"address", dbgAddr},
+                        {"data", strProp("even-length hex bytes")},
+                        {"value", strProp("scalar value, LE bytes")},
+                        {"size", numProp("value width 1..8 (default 8)")}},
+                       {"session", "address"})));
+
+        tools.arr.push_back(makeTool(
+            "debug_read_reg",
+            "Dump the debug session's register file, or a single "
+            "register by name (e.g. a0, ra, sp, pc; names are the "
+            "daemon's GDB-conventional per-arch table).",
+            toolSchema({{"session", dbgSession},
+                        {"reg", strProp("register name")}},
+                       {"session"})));
+
+        tools.arr.push_back(makeTool(
+            "debug_reset",
+            "Re-prime a debug session's machine (like emuReset): "
+            "optional \"entry\" address and \"args\" for a0..a7; steps "
+            "restart at 0.",
+            toolSchema({{"session", dbgSession},
+                        {"entry", dbgAddr},
+                        {"args", [&] {
+                            Json a = Json::objectV();
+                            a.set("type", Json::stringV("array"));
+                            a.set("description",
+                                  Json::stringV("numeric args a0..a7"));
+                            return a;
+                        }()}},
+                       {"session"})));
+
+        tools.arr.push_back(makeTool(
+            "debug_stop",
+            "Stop a debug session and kill its emulation child.",
+            toolSchema({{"session", dbgSession}}, {"session"})));
+
+        tools.arr.push_back(makeTool(
+            "debug_list",
+            "List live debug sessions (id, elf, arch, pc, steps).",
+            toolSchema({}, {})));
     }
 
     tools.arr.push_back(makeTool(
