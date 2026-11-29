@@ -2400,3 +2400,28 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_unpack_tests>")
 endif()
 add_test(NAME dc_unpack_tests COMMAND dc_unpack_tests)
+
+# ===========================================================================
+# dc_sleigh — SLEIGH-to-IR bridge v1 (Phase 7): .slaspec subset parser +
+# constructor-style pattern matcher + IArchBackend impl in
+# libs/dc_sleigh/. Specs are dynamic (per-file), so SleighBackend is NOT
+# statically registered — consumers instantiate via makeSleighBackend().
+# Self-contained EOF block; existing lines untouched.
+# ===========================================================================
+add_library(dc_sleigh STATIC
+    libs/dc_sleigh/src/sleigh.cpp
+    libs/dc_sleigh/src/sleigh_backend.cpp)
+target_include_directories(dc_sleigh PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/dc_sleigh/include)
+target_link_libraries(dc_sleigh PUBLIC dc_arch)
+
+add_executable(dc_sleigh_tests tests/sleigh_tests.cpp)
+target_link_libraries(dc_sleigh_tests PRIVATE dc_sleigh dc)
+if(MINGW)
+    target_link_options(dc_sleigh_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_sleigh_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_sleigh_tests>")
+endif()
+add_test(NAME dc_sleigh_tests COMMAND dc_sleigh_tests)
