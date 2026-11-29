@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -531,6 +532,24 @@ CREATE TABLE IF NOT EXISTS comments(
     text TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_comments_addr ON comments(addr);
+-- Structured findings (SARIF --sarif-in today; future native scanners).
+-- `src` tags the producer so bulk clears stay scoped; `props` is a raw
+-- JSON object carrying producer extras (section/peakEntropy/
+-- fingerprints). `addr` is the finding's own anchor (0 = unanchored) —
+-- unlike comments it is NOT snapped to a function entry.
+CREATE TABLE IF NOT EXISTS findings(
+    id INTEGER PRIMARY KEY,
+    addr INTEGER NOT NULL,
+    rule_id TEXT NOT NULL,
+    level TEXT NOT NULL,
+    message TEXT NOT NULL,
+    uri TEXT NOT NULL,
+    props TEXT NOT NULL,
+    src TEXT NOT NULL,
+    ord INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_findings_addr ON findings(addr);
+CREATE INDEX IF NOT EXISTS idx_findings_src ON findings(src);
 CREATE TABLE IF NOT EXISTS bookmarks(
     addr INTEGER PRIMARY KEY,
     name TEXT NOT NULL
@@ -2190,6 +2209,103 @@ Result<bool> ReprojDb::deleteComment(uint64_t id) {
         });
         if (!r) return Result<bool>::failure(r.error);
         return Result<bool>::success(true);
+    });
+}
+
+// ============================ findings ============================
+// Structured scan/SARIF results. Same undo model as comments: every
+// write goes through loggedWrite inside withTx, so a caller-wrapped
+// user transaction (e.g. "sarif import") is one undo step.
+
+Result<uint64_t> ReprojDb::addFinding(const Finding& f) {
+    return withTx("add finding", [&]() -> Result<uint64_t> {
+        uint64_t id = 0;
+        auto r = loggedWrite("findings", -1, [&]() -> Result<void> {
+            auto st = prepare(
+                "INSERT INTO findings(addr,rule_id,level,message,uri,"
+                "props,src,ord) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)");
+            if (!st) return Result<void>::failure(st.error);
+            if (auto b = bindInt(st->s, 1, static_cast<int64_t>(f.addr));
+                !b) return b;
+            if (auto b = bindText(st->s, 2, f.ruleId); !b) return b;
+            if (auto b = bindText(st->s, 3, f.level); !b) return b;
+            if (auto b = bindText(st->s, 4, f.message); !b) return b;
+            if (auto b = bindText(st->s, 5, f.uri); !b) return b;
+            if (auto b = bindText(st->s, 6, f.propsJson); !b) return b;
+            if (auto b = bindText(st->s, 7, f.src); !b) return b;
+            if (auto b = bindInt(st->s, 8, f.ord); !b) return b;
+            auto done = stepDone(st->s, db_);
+            if (!done) return done;
+            id = static_cast<uint64_t>(sqlite3_last_insert_rowid(db_));
+            return Result<void>::success();
+        });
+        if (!r) return Result<uint64_t>::failure(r.error);
+        return Result<uint64_t>::success(id);
+    });
+}
+
+Result<std::vector<Finding>> ReprojDb::findings() {
+    return findingsInRange(0,
+        static_cast<Addr>(std::numeric_limits<int64_t>::max()));
+}
+
+Result<std::vector<Finding>> ReprojDb::findingsInRange(Addr start,
+                                                     Addr end) {
+    auto st = prepare(
+        "SELECT id,addr,rule_id,level,message,uri,props,src,ord FROM "
+        "findings WHERE addr>=?1 AND addr<?2 ORDER BY addr,ord,id");
+    if (!st) return Result<std::vector<Finding>>::failure(st.error);
+    if (auto b = bindInt(st->s, 1, static_cast<int64_t>(start)); !b)
+        return Result<std::vector<Finding>>::failure(b.error);
+    if (auto b = bindInt(st->s, 2, static_cast<int64_t>(end)); !b)
+        return Result<std::vector<Finding>>::failure(b.error);
+    std::vector<Finding> out;
+    while (true) {
+        auto r = stepRow(st->s, db_);
+        if (!r) return Result<std::vector<Finding>>::failure(r.error);
+        if (!*r) break;
+        Finding f;
+        f.id = static_cast<uint64_t>(colInt(st->s, 0));
+        f.addr = static_cast<Addr>(colInt(st->s, 1));
+        f.ruleId = colText(st->s, 2);
+        f.level = colText(st->s, 3);
+        f.message = colText(st->s, 4);
+        f.uri = colText(st->s, 5);
+        f.propsJson = colText(st->s, 6);
+        f.src = colText(st->s, 7);
+        f.ord = static_cast<uint32_t>(colInt(st->s, 8));
+        out.push_back(std::move(f));
+    }
+    return Result<std::vector<Finding>>::success(std::move(out));
+}
+
+Result<uint64_t> ReprojDb::deleteFindingsBySrc(const std::string& src) {
+    return withTx("delete findings", [&]() -> Result<uint64_t> {
+        // Collect rowids first (deleting while iterating skips rows) —
+        // same pattern as removeXrefsFromRange.
+        std::vector<int64_t> rids;
+        {
+            auto st = prepare("SELECT id FROM findings WHERE src=?1");
+            if (!st) return Result<uint64_t>::failure(st.error);
+            if (auto b = bindText(st->s, 1, src); !b)
+                return Result<uint64_t>::failure(b.error);
+            while (true) {
+                auto r = stepRow(st->s, db_);
+                if (!r) return Result<uint64_t>::failure(r.error);
+                if (!*r) break;
+                rids.push_back(colInt(st->s, 0));
+            }
+        }
+        for (int64_t rid : rids) {
+            auto d = loggedWrite("findings", rid, [&]() -> Result<void> {
+                auto st = prepare("DELETE FROM findings WHERE id=?1");
+                if (!st) return Result<void>::failure(st.error);
+                if (auto b = bindInt(st->s, 1, rid); !b) return b;
+                return stepDone(st->s, db_);
+            });
+            if (!d) return Result<uint64_t>::failure(d.error);
+        }
+        return Result<uint64_t>::success(rids.size());
     });
 }
 

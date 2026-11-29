@@ -31,6 +31,7 @@
 #include "dc/riscv_asm.hpp"
 
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <memory>
 
@@ -560,7 +561,34 @@ int runReprojInfo(const std::string& path) {
         }
         if (v->has_value()) std::cout << "  " << key << ": " << **v << "\n";
     }
-    return printTableCounts(db);
+    const int rc = printTableCounts(db);
+    if (rc != 0) return rc;
+    // Structured-findings breakdown (tableCounts already printed the
+    // raw row total under "findings:"): group by producer src, then
+    // SARIF level, so --sarif-in output is visible at a glance.
+    auto fnd = db.findingsInRange(
+        0, static_cast<dc::Addr>(std::numeric_limits<int64_t>::max()));
+    if (!fnd) {
+        std::cerr << "error: " << fnd.error << "\n";
+        return 1;
+    }
+    if (!fnd->empty()) {
+        std::map<std::string, std::map<std::string, uint64_t>> bySrc;
+        for (const dc::Finding& f : *fnd) ++bySrc[f.src][f.level];
+        std::cout << "  findings detail:";
+        for (const auto& [src, levels] : bySrc) {
+            std::cout << " " << src << "[";
+            bool first = true;
+            for (const auto& [level, n] : levels) {
+                if (!first) std::cout << ",";
+                std::cout << level << "=" << n;
+                first = false;
+            }
+            std::cout << "]";
+        }
+        std::cout << "\n";
+    }
+    return 0;
 }
 
 // Applies --sig matches to a freshly analyzed database: only functions

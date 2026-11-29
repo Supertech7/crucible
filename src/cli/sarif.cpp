@@ -221,36 +221,43 @@ int writeSarifReport(const std::string& path, const ProgramView& view,
 
 // ============================ --sarif-in import ============================
 //
-// Ingests an external SARIF 2.1.0 log into a .reproj database. There is no
-// findings table in the db schema (and src/db.cpp is not ours to extend),
-// so findings land in the comments table — the same analyst-edit surface
-// --db-comment/--db-decompile already consume:
+// Ingests an external SARIF 2.1.0 log into a .reproj database. Findings
+// are DUAL-WRITTEN:
 //
-//   * Each result becomes one comment whose text is
-//     "[sarif:<ruleId>] <level>: <message.text>" — the "[sarif:" prefix is
-//     the ownership tag that makes re-import idempotent.
-//   * The comment anchors at the ENTRY of the function containing the
-//     result's address (functions table scan); when no function contains
-//     it the raw address is used. --db-decompile's commentsInRange merge
-//     then surfaces the finding inside that function's FnComments.
-//   * Address extraction, in order: result.properties.address,
-//     result.properties.addr, then physicalLocation.address.address —
-//     each as a "0x"-hex/decimal string or a JSON number. This reads back
-//     what writeSarifReport emits (properties.address), so
-//     --sarif out.sarif X && --sarif-in out.sarif db.reproj round-trips.
+//   * CANONICAL: one structured row per result in the `findings` table
+//     (src="sarif") — rule_id, level, message, artifact uri, the raw
+//     result address, producer `ord`, and a props JSON object carrying
+//     result.properties verbatim plus fingerprints/partialFingerprints.
+//   * DISPLAY FALLBACK: one EOL comment per result, text
+//     "[sarif:<ruleId>] <level>: <message.text>", anchored at the ENTRY
+//     of the containing function — the surface re-gui's FindingsDock and
+//     --db-decompile already parse. The dock predates the findings
+//     table; migrating it to db.findings()/findingsInRange() is a GUI
+//     lane follow-up. Until then the comment channel MUST keep being
+//     written or the dock goes blank.
+//
+// Address extraction, in order: result.properties.address,
+// result.properties.addr, then physicalLocation.address.address —
+// each as a "0x"-hex/decimal string or a JSON number. This reads back
+// what writeSarifReport emits (properties.address), so
+// --sarif out.sarif X && --sarif-in out.sarif db.reproj round-trips.
+// The findings row keeps the RAW extracted address; only the comment
+// is snapped to a function entry (for --db-decompile attribution).
 //   * Results with no usable address (line/column-only source SARIF —
 //     uri + region.startLine has no binary mapping) are skipped and
 //     counted; they are NOT silently dropped.
+//   * artifact_uri comes from
+//     locations[0].physicalLocation.artifactLocation.uri ("" when the
+//     result carries no location).
 //
-// Idempotency: before writing, EVERY existing comment whose text starts
-// with "[sarif:" is deleted database-wide, then the new set is added —
-// re-import fully replaces prior sarif-tagged comments (latest report
-// wins), while analyst comments are untouched. The whole import is one
-// "sarif import" user transaction = one undo step.
-//
-// run.properties / rule metadata / fingerprints are not persisted (the
-// comment channel has no structured fields); the SARIF file remains the
-// authoritative artifact.
+// Idempotency: before writing, every findings row with src="sarif" is
+// deleted (deleteFindingsBySrc) AND every existing comment whose text
+// starts with "[sarif:" is deleted database-wide, then the new set is
+// added — re-import fully replaces prior sarif output (latest report
+// wins), while analyst comments/findings of other srcs are untouched.
+// The whole import is one "sarif import" user transaction = one undo
+// step (undo restores BOTH the deleted rows and removes the new ones —
+// the findings table is undo-logged like every other table).
 
 namespace {
 
@@ -319,6 +326,45 @@ bool sarifResultAddress(const Json& result, Addr& out) {
     return false;
 }
 
+// artifactLocation.uri of the result's first location ("" when absent).
+std::string sarifResultUri(const Json& result) {
+    const Json* locs = result.find("locations");
+    if (!locs || locs->type != Json::Type::Arr || locs->arr.empty())
+        return {};
+    const Json* phys = locs->arr.front().find("physicalLocation");
+    if (!phys) return {};
+    const Json* artifact = phys->find("artifactLocation");
+    if (!artifact) return {};
+    const Json* uri = sarifFindStr(*artifact, "uri");
+    return uri ? uri->str : std::string();
+}
+
+// Builds the findings.props JSON object: the result's own `properties`
+// bag verbatim (it already carries address/section/sizeBytes/
+// peakEntropy for our exports), plus `fingerprints` /
+// `partialFingerprints` when present. Returns "" when the result has
+// neither — an absent bag stays absent rather than emitting '{}'.
+std::string sarifResultPropsJson(const Json& result) {
+    Json merged = Json::objectV();
+    bool any = false;
+    if (const Json* props = result.find("properties")) {
+        if (props->type == Json::Type::Obj) {
+            for (const auto& [k, v] : props->obj) {
+                merged.set(k, v);
+                any = true;
+            }
+        }
+    }
+    for (const char* key : {"fingerprints", "partialFingerprints"}) {
+        const Json* fp = result.find(key);
+        if (fp && fp->type == Json::Type::Obj && !fp->obj.empty()) {
+            merged.set(key, *fp);
+            any = true;
+        }
+    }
+    return any ? jsonDump(merged) : std::string();
+}
+
 // Collapses whitespace runs (incl. newlines) so a finding stays one
 // comment line.
 std::string sarifOneLine(std::string s) {
@@ -365,8 +411,14 @@ int sarifImportOne(const std::string& sarifPath, const std::string& dbPath) {
     }
 
     struct Pending {
-        Addr addr = 0;
-        std::string text;
+        Addr addr = 0;        // raw result address -> findings.addr
+        uint32_t ord = 0;     // document order -> findings.ord
+        std::string ruleId;
+        std::string level;
+        std::string message;  // raw message.text -> findings.message
+        std::string uri;      // artifactLocation.uri -> findings.uri
+        std::string propsJson;// result.properties+fingerprints -> findings.props
+        std::string comment;  // "[sarif:...] level: msg" -> comments.text
     };
     std::vector<Pending> pending;
     size_t noAddr = 0;
@@ -379,27 +431,31 @@ int sarifImportOne(const std::string& sarifPath, const std::string& dbPath) {
                 ++noAddr;
                 continue;
             }
-            std::string rule = "unknown";
+            Pending p;
+            p.addr = addr;
+            p.ord = static_cast<uint32_t>(pending.size());
+            p.ruleId = "unknown";
             if (const Json* rid = sarifFindStr(r, "ruleId")) {
-                rule = rid->str;
+                p.ruleId = rid->str;
             } else if (const Json* ruleObj = r.find("rule")) {
                 if (const Json* rid = sarifFindStr(*ruleObj, "id"))
-                    rule = rid->str;
+                    p.ruleId = rid->str;
             }
-            std::string level = "warning";  // SARIF defaultResult.level
-            if (const Json* lv = sarifFindStr(r, "level")) level = lv->str;
-            std::string msg;
+            p.level = "warning";  // SARIF defaultResult.level
+            if (const Json* lv = sarifFindStr(r, "level")) p.level = lv->str;
             if (const Json* message = r.find("message")) {
                 if (const Json* t = sarifFindStr(*message, "text"))
-                    msg = t->str;
+                    p.message = t->str;
             }
-            std::string text = "[sarif:" + rule + "] " + level + ": ";
-            if (msg.empty()) {
-                text += "(no message)";
+            p.uri = sarifResultUri(r);
+            p.propsJson = sarifResultPropsJson(r);
+            p.comment = "[sarif:" + p.ruleId + "] " + p.level + ": ";
+            if (p.message.empty()) {
+                p.comment += "(no message)";
             } else {
-                text += sarifOneLine(msg);
+                p.comment += sarifOneLine(p.message);
             }
-            pending.push_back({addr, std::move(text)});
+            pending.push_back(std::move(p));
         }
     }
 
@@ -436,7 +492,7 @@ int sarifImportOne(const std::string& sarifPath, const std::string& dbPath) {
 
     std::map<Addr, std::vector<std::string>> byAddr;
     for (const Pending& p : pending) {
-        byAddr[anchorFor(p.addr)].push_back(p.text);
+        byAddr[anchorFor(p.addr)].push_back(p.comment);
     }
 
     if (auto r = db.beginUserTransaction("sarif import"); !r) {
@@ -444,8 +500,16 @@ int sarifImportOne(const std::string& sarifPath, const std::string& dbPath) {
         return 1;
     }
     bool ok = true;
-    // Idempotent replace: drop every prior sarif-tagged comment first.
+    // Idempotent replace: drop every prior sarif-tagged finding row and
+    // every prior "[sarif:" comment first.
     {
+        auto delF = db.deleteFindingsBySrc("sarif");
+        if (!delF) {
+            std::cerr << "error: " << delF.error << "\n";
+            ok = false;
+        }
+    }
+    if (ok) {
         // commentsInRange binds its bounds as int64_t, so the widest
         // usable end is INT64_MAX (UINT64_MAX would bind as -1).
         auto all = db.commentsInRange(
@@ -467,17 +531,36 @@ int sarifImportOne(const std::string& sarifPath, const std::string& dbPath) {
     }
     size_t written = 0;
     if (ok) {
-        for (const auto& [addr, lines] : byAddr) {
-            for (const std::string& line : lines) {
-                auto id = db.addComment(addr, kCommentEol, line);
-                if (!id) {
-                    std::cerr << "error: " << id.error << "\n";
-                    ok = false;
-                    break;
-                }
-                ++written;
+        for (const Pending& p : pending) {
+            Finding f;
+            f.addr = p.addr;
+            f.ruleId = p.ruleId;
+            f.level = p.level;
+            f.message = p.message;
+            f.uri = p.uri;
+            f.propsJson = p.propsJson;
+            f.src = "sarif";
+            f.ord = p.ord;
+            auto id = db.addFinding(f);
+            if (!id) {
+                std::cerr << "error: " << id.error << "\n";
+                ok = false;
+                break;
             }
-            if (!ok) break;
+            ++written;
+        }
+        if (ok) {
+            for (const auto& [addr, lines] : byAddr) {
+                for (const std::string& line : lines) {
+                    auto id = db.addComment(addr, kCommentEol, line);
+                    if (!id) {
+                        std::cerr << "error: " << id.error << "\n";
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) break;
+            }
         }
     }
     if (!ok) {
@@ -489,7 +572,8 @@ int sarifImportOne(const std::string& sarifPath, const std::string& dbPath) {
         return 1;
     }
     std::cerr << "sarif-in: " << sarifPath << " -> " << dbPath << ": "
-              << written << " comment(s) at " << byAddr.size()
+              << written << " finding(s) (+ " << written
+              << " display comment(s)) at " << byAddr.size()
               << " address(es) from " << pending.size() << " addressed "
               << "result(s); " << noAddr << " result(s) skipped (no "
               << "address)\n";

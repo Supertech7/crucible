@@ -6,7 +6,8 @@
 // ReprojDb is the "single source of truth" for the future GUI/disassembler:
 // segments (with materialized bytes), analyst byte patches, the item map
 // (Code/Data/String/Unexplored intervals), functions, symbols, the
-// bidirectional xref graph, comments, bookmarks, opaque type blobs, and a
+// bidirectional xref graph, comments, findings (structured scan/SARIF
+// results), bookmarks, opaque type blobs, and a
 // persisted undo/redo log — all inside one SQLite database (WAL mode).
 //
 // Storage engine: vendored SQLite 3.51.1 amalgamation
@@ -149,6 +150,26 @@ struct Bookmark {
     std::string name;
 };
 
+// findings row — a structured analysis/scan result (SARIF import today;
+// future native scanners). Unlike comments there is no display-kind:
+// `level`/`ruleId`/`uri` are first-class fields and producer extras
+// (section, peakEntropy, fingerprints, ...) ride in `propsJson` as a
+// raw JSON object ("" = none). `src` is the producer tag — "sarif" for
+// --sarif-in — so bulk clears (deleteFindingsBySrc) never touch other
+// producers' rows. `addr` is the finding's own anchor (0 = unanchored);
+// `ord` preserves producer ordering within an import batch.
+struct Finding {
+    uint64_t id = 0;
+    Addr addr = 0;
+    std::string ruleId;
+    std::string level;        // SARIF level vocabulary, free-form
+    std::string message;
+    std::string uri;          // artifactLocation.uri, "" when absent
+    std::string propsJson;    // JSON object text, "" = none
+    std::string src;          // producer tag, e.g. "sarif"
+    uint32_t ord = 0;
+};
+
 struct BytePatch {
     uint64_t id = 0;
     Addr addr = 0;
@@ -197,6 +218,10 @@ struct DbTableCount {
 
 // Current on-disk schema version. open() refuses databases stamped with a
 // newer version (forward-compat error, never silent corruption).
+// NOTE: additive tables (e.g. `findings`, added post-v1) do NOT bump this
+// — kSchemaSql runs CREATE TABLE IF NOT EXISTS on every open, so existing
+// v1 databases gain new tables transparently and remain readable by older
+// builds (which simply ignore the extra table).
 inline constexpr uint32_t kReprojSchemaVersion = 1;
 
 class ReprojDb {
@@ -391,6 +416,21 @@ public:
     // removed. Returns true when at least one row was deleted.
     Result<bool> deleteCommentAt(Addr addr,
                                  std::optional<uint8_t> kind = std::nullopt);
+
+    // ---- findings (structured results; undo-logged like comments) ----
+    // Appends one findings row; returns the row id. `f.id` is ignored
+    // (assigned). All mutations run through the same user-transaction /
+    // loggedWrite path as every other table, so a batch wrapped in
+    // beginUserTransaction() is a single undo step.
+    Result<uint64_t> addFinding(const Finding& f);
+    // All finding rows, ordered by addr then ord then id.
+    Result<std::vector<Finding>> findings();
+    // Findings whose addr lies in [start, end), same ordering.
+    Result<std::vector<Finding>> findingsInRange(Addr start, Addr end);
+    // Deletes every finding tagged `src` (e.g. "sarif") and returns the
+    // row count — the idempotent-reimport primitive. Analyst/other-src
+    // rows are untouched.
+    Result<uint64_t> deleteFindingsBySrc(const std::string& src);
 
     // Manual xref insert (same row shape as addXref; kept as a named
     // op so edit callers get the "add manual xref" undo label).
