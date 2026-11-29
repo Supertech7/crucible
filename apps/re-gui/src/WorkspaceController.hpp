@@ -132,6 +132,34 @@ public:
         size_t tailTotal = 0;
     };
 
+    // ---- SARIF findings (.reproj comments) ----
+    // One finding row parsed from a "[sarif:<ruleId>] <level>: <msg>"
+    // comment — the shape src/cli/sarif.cpp's --sarif-in import writes
+    // into a .reproj database's comments table. `kind` is "sarif" for
+    // well-formed lines and "sarif (raw)" when the comment carries the
+    // "[sarif:" tag but not the full "<rule>] <level>: <msg>" grammar
+    // (the raw comment text is preserved in `message` either way).
+    struct FindingInfo {
+        QString ruleId;
+        QString level;     // error / warning / note / none / "(raw)"
+        QString message;
+        dc::Addr addr = 0; // comment anchor (function entry when imported)
+        QString function;  // resolved function name, "" when unknown
+        QString kind;
+    };
+
+    // Scans a .reproj database's comments for "[sarif:" findings.
+    // Synchronous and cheap (one range scan); safe to call on the GUI
+    // thread for typical databases. Returns an empty list and fills
+    // `error` when the file is missing, not a database, or unreadable.
+    // NOTE: this opens the file through ReprojDb::open, which creates
+    // the reproj schema in a valid-but-empty SQLite file — pass real
+    // .reproj paths only. Findings are anchored at the comment's
+    // address; `function` resolves through the db's functions table
+    // first, then the loaded image's inventory.
+    QList<FindingInfo> sarifFindings(const QString& dbPath,
+                                     QString* error = nullptr) const;
+
     // BSim feature set for cross-image diffing: one FuncFeature per
     // inventoried function plus the parallel entry-address vector
     // (FuncFeature carries no address). addrs[i] <-> features[i].

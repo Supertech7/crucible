@@ -21,6 +21,7 @@ consumes the engine in-process through `dc::ProgramView` /
 | Entropy dock | Real — `dc::scanEntropy` packed/encrypted-region table (mean/peak bits-per-byte, section, exec flag); row jump to hex/disasm. |
 | Signatures dock | Real — `.resig` bundle (`DCRS`) and DCSG corpus (binary/text) matching via `WorkspaceController::requestSigMatch`; score/function/signature/engine rows with jump-to-function. |
 | Diff dock | Real — cross-image BSim matching: loads a second image in its own `WorkspaceController`, extracts `FuncFeature`s via `requestBsimFeatures`, runs `dc::matchFunctions`, and double-click decompiles the pair into the Compare dock. |
+| Findings dock | Real — SARIF findings re-parsed from `[sarif:<rule>] <level>: <msg>` comments in a `.reproj` database (`WorkspaceController::sarifFindings`; written by the CLI's `--sarif-in` import). Auto-loads a sibling `<image>.reproj`/`<base>.reproj` on image open; View → Load Findings Database… picks any other file. Double-click jumps to the finding's address. |
 | Menus/layout | File→Open/Exit, Edit→Rename/Signature/Find, Decompile→option toggles + Export All, View→CFG export/Compare; dockable panels, geometry persistence via QSettings. |
 
 ## Building
@@ -42,7 +43,7 @@ subdirectory is skipped and `ctest` results are unchanged.
 `--selftest-gui` drives the prompt-less hooks (`renameFunctionAt`,
 `compareFunctions`, `setSignatureAt`, `setDecompileOptions`,
 `matchSignatureCorpus`, `diffOpenCompareImage`/`diffExtractFeatures`/
-`diffRunMatch`, `exportAllDecompilation`) headlessly.
+`diffRunMatch`, `exportAllDecompilation`, `loadFindingsDatabase`) headlessly.
 
 ## Architecture notes for follow-up agents
 

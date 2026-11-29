@@ -906,6 +906,79 @@ int selfTestGui(int argc, char** argv, const QString& path) {
                 static_cast<long long>(entropyRegs.size()));
     if (entropyRows != entropyRegs.size()) ++failures;
 
+    // Findings dock auto-probe: onImageLoaded already scanned for a
+    // sibling "<image>.reproj"/"<base>.reproj". Report what it found
+    // (0 is expected unless the test image has a sibling .reproj —
+    // the explicit loadFindingsDatabase check below covers parsing).
+    std::printf("selftest-gui: findings auto-probe rows=%d\n",
+                window.findingCount());
+
+    // ---- findings dock ----
+    // Builds a throwaway .reproj carrying two comments in the exact
+    // shape --sarif-in writes — one well-formed "[sarif:rule] level:
+    // msg" and one malformed "[sarif:" line — then drives the
+    // prompt-less loadFindingsDatabase() path and checks the parsed
+    // rows (the dock itself is a plain QTableWidget; rowCount +
+    // controller-side field checks cover it).
+    if (!funcs.isEmpty()) {
+        const QString reprojPath = QDir::temp().filePath(
+            QStringLiteral("re-gui-selftest-findings-%1.reproj")
+                .arg(QCoreApplication::applicationPid()));
+        for (const QString& suffix :
+             {QString(), QStringLiteral("-wal"), QStringLiteral("-shm")})
+            QFile::remove(reprojPath + suffix);
+        bool dbOk = false;
+        {
+            auto opened = dc::ReprojDb::open(
+                reprojPath.toUtf8().toStdString());
+            if (opened) {
+                dbOk = opened.value
+                           .addComment(
+                               funcs[0].addr, dc::kCommentEol,
+                               "[sarif:gui-test-rule] warning: findings "
+                               "probe message")
+                           .has_value() &&
+                       opened.value
+                           .addComment(
+                               funcs[0].addr, dc::kCommentEol,
+                               "[sarif:broken-no-close")
+                           .has_value();
+                opened.value.close();
+            }
+        }
+        const bool loaded = window.loadFindingsDatabase(reprojPath);
+        const auto findings = ctl->sarifFindings(reprojPath);
+        bool fieldsOk = findings.size() == 2;
+        if (fieldsOk) {
+            const auto& good = findings[0];
+            const auto& raw = findings[1];
+            fieldsOk = good.ruleId == QLatin1String("gui-test-rule") &&
+                       good.level == QLatin1String("warning") &&
+                       good.message.contains(
+                           QLatin1String("findings probe")) &&
+                       good.addr == funcs[0].addr &&
+                       !good.function.isEmpty() &&
+                       good.kind == QLatin1String("sarif") &&
+                       raw.kind == QLatin1String("sarif") &&
+                       raw.ruleId == QLatin1String("(unparsed)") &&
+                       raw.message ==
+                           QLatin1String("[sarif:broken-no-close");
+        }
+        const bool dockOk =
+            window.findingCount() == findings.size();
+        std::printf("selftest-gui: findings db-ok=%d loaded=%d rows=%lld "
+                    "dock=%d fields-ok=%d\n",
+                    dbOk ? 1 : 0, loaded ? 1 : 0,
+                    static_cast<long long>(findings.size()),
+                    dockOk ? 1 : 0, fieldsOk ? 1 : 0);
+        if (!dbOk || !loaded || findings.size() != 2 || !dockOk ||
+            !fieldsOk)
+            ++failures;
+        for (const QString& suffix :
+             {QString(), QStringLiteral("-wal"), QStringLiteral("-shm")})
+            QFile::remove(reprojPath + suffix);
+    }
+
     // ---- filter boxes ----
     funcsDock->setFilterText(QStringLiteral("zzz_no_such_function_zzz"));
     if (funcsDock->visibleCount() != 0) ++failures;

@@ -71,3 +71,8 @@ target_sources(re-gui PRIVATE src/DiffDock.cpp)
 # match results (.resig bundles and DCSG corpora via
 # WorkspaceController::requestSigMatch).
 target_sources(re-gui PRIVATE src/EntropyDock.cpp src/SigDock.cpp)
+
+# Findings dock: SARIF results re-parsed from "[sarif:...]" comments in
+# a .reproj database (WorkspaceController::sarifFindings; the CLI's
+# --sarif-in import is the writer).
+target_sources(re-gui PRIVATE src/FindingsDock.cpp)

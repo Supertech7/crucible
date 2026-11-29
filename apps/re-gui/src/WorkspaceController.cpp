@@ -9,6 +9,7 @@
 #include "dc/sig.hpp"
 
 #include <QFile>
+#include <QFileInfo>
 #include <QMetaObject>
 #include <QReadWriteLock>
 #include <QRunnable>
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <thread>
@@ -487,6 +489,129 @@ std::optional<dc::EmitDocument> WorkspaceController::decompileFunction(
         /*frameSlots=*/nullptr, /*sourceLocs=*/nullptr,
         /*lineMarks=*/nullptr, arch);
     return doc;
+}
+
+// ---- SARIF findings (.reproj comments) ------------------------------------
+//
+// --sarif-in (src/cli/sarif.cpp) stores each SARIF result as a comment
+// whose text is "[sarif:<ruleId>] <level>: <message>" anchored at the
+// entry of the function containing the result address. There is no
+// findings table in the db schema, so the comments table IS the
+// findings store — this scan re-parses that encoding. The "[sarif:"
+// prefix is the ownership tag the importer itself uses for idempotent
+// re-import, so it is also the filter here.
+
+namespace {
+
+// Parses "[sarif:<ruleId>] <level>: <message>". Tolerant by design:
+// rule ids and messages may contain almost anything except the ']'
+// delimiter and the level ':' separator; whitespace inside the message
+// is preserved (the importer already collapsed newlines). Returns
+// false when the bracket/level scaffolding is absent — the caller
+// still surfaces the comment as a raw row.
+bool parseSarifCommentText(const QString& text,
+                           WorkspaceController::FindingInfo& f) {
+    constexpr QLatin1String kPrefix("[sarif:");
+    if (!text.startsWith(kPrefix)) return false;
+    const int close = text.indexOf(QLatin1Char(']'), kPrefix.size());
+    if (close < 0) return false;
+    f.ruleId = text.mid(kPrefix.size(), close - kPrefix.size());
+
+    // After ']': " <level>: <message>". The level is the first
+    // whitespace-free token before the first ':'.
+    int i = close + 1;
+    while (i < text.size() && text[i].isSpace()) ++i;
+    const int levelStart = i;
+    while (i < text.size() && text[i] != QLatin1Char(':') &&
+           !text[i].isSpace())
+        ++i;
+    if (i >= text.size() || text[i] != QLatin1Char(':')) return false;
+    f.level = text.mid(levelStart, i - levelStart);
+    if (f.level.isEmpty()) return false;
+    f.message = text.mid(i + 1).trimmed();
+    if (f.message.isEmpty()) f.message = QStringLiteral("(no message)");
+    return true;
+}
+
+}  // namespace
+
+QList<WorkspaceController::FindingInfo>
+WorkspaceController::sarifFindings(const QString& dbPath,
+                                   QString* error) const {
+    QList<FindingInfo> out;
+    if (!QFileInfo::exists(dbPath)) {
+        if (error)
+            *error = QStringLiteral("no such file: %1").arg(dbPath);
+        return out;
+    }
+    auto opened =
+        dc::ReprojDb::open(dbPath.toUtf8().toStdString());
+    if (!opened) {
+        if (error)
+            *error = QString::fromUtf8(opened.error.c_str());
+        return out;
+    }
+    dc::ReprojDb db = std::move(opened.value);
+
+    // commentsInRange binds its bounds as int64_t, so the widest usable
+    // end is INT64_MAX (same clamp src/cli/sarif.cpp uses).
+    auto comments = db.commentsInRange(
+        0, static_cast<dc::Addr>(std::numeric_limits<int64_t>::max()));
+    if (!comments) {
+        if (error)
+            *error = QString::fromUtf8(comments.error.c_str());
+        return out;
+    }
+
+    // Function-name resolution: the .reproj's own functions table
+    // first (it is the db the comments live in), then the loaded
+    // image's inventory as a fallback for hand-anchored comments.
+    std::vector<dc::FunctionRow> dbFns;
+    if (auto fns = db.functions(); fns) dbFns = std::move(*fns);
+    auto dbFnName = [&](dc::Addr addr) -> QString {
+        for (const dc::FunctionRow& fr : dbFns) {
+            const bool inside =
+                fr.end > fr.addr ? (addr >= fr.addr && addr < fr.end)
+                                 : (addr == fr.addr);
+            if (inside && !fr.name.empty())
+                return QString::fromUtf8(fr.name.c_str());
+        }
+        return QString();
+    };
+    // Image inventory fallback: functions() is sorted by entry; match
+    // entry exactly or an interior address within [addr, addr+size).
+    const auto imgFns = functions();
+    auto imgFnName = [&](dc::Addr addr) -> QString {
+        for (const FunctionInfo& f : imgFns) {
+            if (f.addr == addr) return f.name;
+        }
+        for (const FunctionInfo& f : imgFns) {
+            if (f.size != 0 && addr >= f.addr && addr < f.addr + f.size)
+                return f.name;
+        }
+        return QString();
+    };
+
+    for (const dc::Comment& c : *comments) {
+        const QString text = QString::fromUtf8(c.text.c_str());
+        if (!text.startsWith(QLatin1String("[sarif:"))) continue;
+        FindingInfo f;
+        f.addr = c.addr;
+        f.kind = QStringLiteral("sarif");
+        if (!parseSarifCommentText(text, f)) {
+            // Malformed sarif-tagged comment: keep the row (dropping
+            // analyst data silently is worse) with the raw text.
+            f.ruleId = QStringLiteral("(unparsed)");
+            f.level = QStringLiteral("(raw)");
+            f.message = text;
+        }
+        f.function = dbFnName(f.addr);
+        if (f.function.isEmpty()) f.function = imgFnName(f.addr);
+        if (f.function.isEmpty())
+            f.function = QStringLiteral("0x%1").arg(f.addr, 0, 16);
+        out.append(f);
+    }
+    return out;
 }
 
 // ---- xrefs ----------------------------------------------------------------

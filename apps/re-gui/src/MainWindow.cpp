@@ -5,6 +5,7 @@
 #include "CfgView.hpp"
 #include "DiffDock.hpp"
 #include "EntropyDock.hpp"
+#include "FindingsDock.hpp"
 #include "FunctionListDock.hpp"
 #include "HexView.hpp"
 #include "LinearDisasmView.hpp"
@@ -182,6 +183,16 @@ void MainWindow::buildUi() {
     tabifyDockWidget(entropyDock_, sigDock_);
     tabifyDockWidget(sigDock_, diffDock_);
 
+    // Findings dock (right column, tabbed with the report docks):
+    // SARIF results that --sarif-in stored as "[sarif:...]" comments
+    // in a .reproj database. Populated on image load when a sibling
+    // .reproj is found, or explicitly via View → Load Findings
+    // Database….
+    findingsDock_ = new FindingsDock(this);
+    addDockWidget(Qt::RightDockWidgetArea, findingsDock_);
+    connect(findingsDock_, &FindingsDock::findingActivated,
+            this, &MainWindow::onFindingActivated);
+
     // Menu bar.
     QMenu* fileMenu = menuBar()->addMenu(QStringLiteral("&File"));
     QAction* openAct = fileMenu->addAction(QStringLiteral("&Open…"));
@@ -272,6 +283,14 @@ void MainWindow::buildUi() {
     compareAct->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_C));
     connect(compareAct, &QAction::triggered, this,
             &MainWindow::onCompareFunction);
+    viewMenu->addSeparator();
+    // Findings come from a .reproj database (CLI --sarif-in target);
+    // there is no fixed naming convention, so the user picks the file.
+    QAction* findingsAct = viewMenu->addAction(
+        QStringLiteral("Load Findings Database (.reproj)…"));
+    findingsAct->setObjectName(QStringLiteral("loadFindingsDatabase"));
+    connect(findingsAct, &QAction::triggered, this,
+            &MainWindow::onLoadFindingsDatabase);
 
     statusBar()->showMessage(QStringLiteral("No image loaded — File → Open"));
 }
@@ -311,6 +330,46 @@ void MainWindow::onImageLoaded(const QString& path) {
     entropyDock_->setRegions(controller_->entropyRegions());
     sigDock_->clearRows();
     diffDock_->clearResults();
+
+    // Findings dock: --sarif-in writes "[sarif:...]" comments into a
+    // .reproj database, which is a separate file from the image. Probe
+    // the two conventional sibling names ("<image>.reproj" then
+    // "<base>.reproj"); View → Load Findings Database… covers any
+    // other location. No file watching — re-run after re-import.
+    findingsDbPath_.clear();
+    const QString imgPath = controller_->imagePath();
+    const QString baseReproj =
+        QFileInfo(imgPath).absoluteDir().filePath(
+            QFileInfo(imgPath).completeBaseName() +
+            QStringLiteral(".reproj"));
+    for (const QString& cand :
+         {imgPath + QStringLiteral(".reproj"), baseReproj}) {
+        if (QFileInfo::exists(cand)) {
+            findingsDbPath_ = cand;
+            break;
+        }
+    }
+    if (!findingsDbPath_.isEmpty()) {
+        QString ferr;
+        const auto rows =
+            controller_->sarifFindings(findingsDbPath_, &ferr);
+        if (ferr.isEmpty()) {
+            findingsDock_->setFindings(rows);
+            findingsDock_->setNote(
+                QStringLiteral("%1 finding(s) — %2")
+                    .arg(rows.size())
+                    .arg(QFileInfo(findingsDbPath_).fileName()));
+        } else {
+            findingsDock_->clearFindings();
+            findingsDock_->setNote(
+                QStringLiteral("findings scan failed: %1").arg(ferr));
+        }
+    } else {
+        findingsDock_->clearFindings();
+        findingsDock_->setNote(QStringLiteral(
+            "no sibling .reproj found — View → Load Findings "
+            "Database…"));
+    }
 
     // Auto-select the entry point (or first function) for a useful first
     // frame.
@@ -991,6 +1050,70 @@ int MainWindow::diffFeatureCountB() const {
 
 int MainWindow::diffMatchRowCount() const {
     return diffDock_ ? diffDock_->matchRowCount() : 0;
+}
+
+void MainWindow::onLoadFindingsDatabase() {
+    const QString path = QFileDialog::getOpenFileName(
+        this, QStringLiteral("Load Findings Database"), QString(),
+        QStringLiteral("reproj database (*.reproj);;All files (*)"));
+    if (!path.isEmpty()) loadFindingsDatabase(path);
+}
+
+bool MainWindow::loadFindingsDatabase(const QString& path) {
+    if (!controller_->hasImage()) {
+        statusBar()->showMessage(
+            QStringLiteral("Findings need a loaded image"), 5000);
+        return false;
+    }
+    if (path.isEmpty()) {
+        statusBar()->showMessage(
+            QStringLiteral("Findings database path is empty"), 5000);
+        return false;
+    }
+    QString error;
+    const auto rows = controller_->sarifFindings(path, &error);
+    if (!error.isEmpty()) {
+        statusBar()->showMessage(
+            QStringLiteral("Findings load failed: %1").arg(error),
+            10000);
+        return false;
+    }
+    findingsDbPath_ = path;
+    findingsDock_->setFindings(rows);
+    findingsDock_->setNote(
+        QStringLiteral("%1 finding(s) — %2")
+            .arg(rows.size())
+            .arg(QFileInfo(path).fileName()));
+    statusBar()->showMessage(
+        QStringLiteral("Findings: %1 row(s) from %2")
+            .arg(rows.size())
+            .arg(QFileInfo(path).fileName()),
+        5000);
+    return true;
+}
+
+int MainWindow::findingCount() const {
+    return findingsDock_ ? findingsDock_->rowCount() : 0;
+}
+
+void MainWindow::onFindingActivated(dc::Addr addr) {
+    if (!controller_->hasImage() || addr == 0) return;
+    // Findings are anchored at function entries by --sarif-in, but a
+    // hand-written comment can point anywhere: full decompile path for
+    // function addresses, bounded decode window otherwise (same split
+    // as entropy/string activation).
+    const dc::Addr entry = controller_->functionEntryFor(addr);
+    if (entry != 0) {
+        onFunctionActivated(entry);
+    } else {
+        disasmView_->setLines(
+            controller_->disassembleRange(addr, addr + 0x400, 128));
+        hexView_->followAddress(addr);
+        statusBar()->showMessage(
+            QStringLiteral("Finding at 0x%1 (not a function)")
+                .arg(addr, 0, 16),
+            5000);
+    }
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {

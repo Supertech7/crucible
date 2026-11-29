@@ -26,6 +26,7 @@ class XrefsDock;
 class EntropyDock;
 class SigDock;
 class DiffDock;
+class FindingsDock;
 class QDockWidget;
 
 class MainWindow : public QMainWindow {
@@ -107,6 +108,16 @@ public:
     int diffFeatureCountB() const;
     int diffMatchRowCount() const;
 
+    // Prompt-less Findings-dock drives for --selftest-gui. Findings
+    // come from a .reproj database's "[sarif:...]" comments (written
+    // by the CLI's --sarif-in import); the dock does not watch files.
+    // loadFindingsDatabase() is the same path View → Load Findings
+    // Database… runs minus the file dialog. Returns false when the
+    // path is empty/unreadable. findingCount() is the dock's row
+    // count (0 before a database loads).
+    bool loadFindingsDatabase(const QString& path);
+    int findingCount() const;
+
     // Prompt-less batch export — the same code path as Decompile →
     // Export All Decompilation… minus the QFileDialog. Queues
     // WorkspaceController::requestDecompileAll() and writes the
@@ -178,6 +189,11 @@ private slots:
     void onSigMatchActivated(dc::Addr addr);
     void onDiffComparePair(dc::Addr a, dc::Addr b);
     void onDiffStatus(const QString& text);
+    // Findings dock row jump (finding's anchor address).
+    void onFindingActivated(dc::Addr addr);
+    // View → Load Findings Database… (file dialog, then the
+    // prompt-less loadFindingsDatabase() path).
+    void onLoadFindingsDatabase();
 
 private:
     void buildUi();
@@ -201,6 +217,8 @@ private:
     EntropyDock* entropyDock_;
     SigDock* sigDock_;
     DiffDock* diffDock_;
+    FindingsDock* findingsDock_ = nullptr;
+    QString findingsDbPath_;  // .reproj the Findings dock shows
     dc::Addr lastXrefAddr_ = 0;  // function the xrefs panel shows
     dc::Addr activeAddr_ = 0;    // function the async query slots reflect
 
