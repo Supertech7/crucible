@@ -17,10 +17,18 @@
 #include "dc/plugin.hpp"
 #include "dc/script.hpp"
 
+// IArchBackend lives in the dc_arch static lib, whose PUBLIC include dir
+// is not on this target's include path (dc links dc_arch PRIVATE, so the
+// objects are linked but the headers are not propagated). The relative
+// include reaches libs/dc_arch/include; its own "dc/..." includes still
+// resolve through dc's public include dir.
+#include "../libs/dc_arch/include/dc/arch_backend.hpp"
+
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <vector>
 
 using namespace dc;
 
@@ -247,6 +255,176 @@ void testV1NoMutation(const char* elf, const char* dll) {
     CHECK(ctx->unloadPlugin(pid));
 }
 
+// v3 path: api_version=3 -> the sample plugin registers its toy
+// 4-byte-fixed-width arch backend (arch_id 7). The test reaches it
+// through backendFor() — the same registry the pipeline's
+// viewBackend() consults — and exercises decode/format/lift directly.
+// (Full buildFunction() coverage is not reachable here: ProgramView::
+// arch comes from the ELF header, which can only produce RV32/RV64, so
+// the plugin arch is exercised at the IArchBackend level.) Also covers
+// the unload tombstone: after unloadPlugin the leaked adapter must fail
+// cleanly instead of calling into the freed DLL.
+void testArchBackend(const char* elf, const char* dll) {
+    setPluginApi("3");
+    auto ctx = ScriptContext::open(elf);
+    CHECK(ctx);
+    if (!ctx) return;
+
+    auto loaded = ctx->loadPlugin(dll);
+    CHECK(loaded);
+    if (!loaded) return;
+    const uint64_t pid = *loaded;
+    CHECK(stat(*ctx, pid, "api_version") == 3);
+    CHECK(stat(*ctx, pid, "v2_enabled") == 1);
+    CHECK(stat(*ctx, pid, "arch_backend_rc") == 0);
+    const uint64_t archId = stat(*ctx, pid, "arch_backend_id");
+    CHECK(archId >= 7 && archId <= 15);
+
+    const IArchBackend* be = backendFor(static_cast<ArchId>(archId));
+    CHECK(be != nullptr);
+    if (!be) return;
+    CHECK(be->archId() == static_cast<ArchId>(archId));
+    CHECK(be->archInfo().name == "toy-isa");
+    CHECK(be->archInfo().addrBits == 32);
+    CHECK(be->maxInsnBytes() == 4);
+    CHECK(be->minInsnBytes() == 4);
+    CHECK(be->registerFile().find(4) != nullptr);   // "r3"
+    CHECK(be->callingConventions().intArgRegs.size() == 4);
+
+    // Toy encoding: byte0=opcode, byte1 lo nibble=rd-1, hi nibble=rs1-1,
+    // bytes2-3 = signed imm16 (LE).
+    const auto enc = [](uint32_t op, uint32_t rd, uint32_t rs1,
+                        int32_t imm) {
+        return std::vector<uint8_t>{
+            static_cast<uint8_t>(op),
+            static_cast<uint8_t>(((rs1 - 1) << 4) | (rd - 1)),
+            static_cast<uint8_t>(imm & 0xFF),
+            static_cast<uint8_t>((imm >> 8) & 0xFF)};
+    };
+
+    const uint64_t pc = 0x1000;
+
+    // li r3, 42  (rd id 4 -> "r3")
+    {
+        auto bytes = enc(0x01, 4, 1, 42);
+        auto dec = be->decode(bytes, pc);
+        CHECK(dec);
+        if (!dec) return;
+        CHECK(dec->insn.length == 4);
+        CHECK(dec->insn.pc == pc);
+        CHECK(dec->bytes.size() == 4);
+        CHECK(be->formatDecoded(*dec) == "li r3, 42");
+        const LiftedInsn li = be->liftDecoded(*dec);
+        CHECK(li.stmts.size() == 1);
+        CHECK(li.stmts[0].kind == StmtKind::Assign);
+        CHECK(li.stmts[0].dst == 4);
+        CHECK(li.stmts[0].value && li.stmts[0].value->kind ==
+                                   Expr::Kind::Imm);
+        CHECK(li.stmts[0].value->imm == 42);
+        CHECK(li.term.kind == TermKind::Fall);
+    }
+
+    // add r2, r4, 7  -> dst = Bin(Add, Reg(5), Imm(7))
+    // (positive imm: makeBin canonicalizes `x + -c` to `x - c`, so a
+    // negative immediate would legitimately surface as BinOp::Sub.)
+    {
+        auto bytes = enc(0x02, 3, 5, 7);
+        auto dec = be->decode(bytes, pc + 4);
+        CHECK(dec);
+        if (!dec) return;
+        CHECK(be->formatInsn(dec->insn) == "add r2, r4, 7");
+        const LiftedInsn li = be->lift(dec->insn);
+        CHECK(li.stmts.size() == 1);
+        CHECK(li.stmts[0].dst == 3);
+        CHECK(li.stmts[0].value &&
+              li.stmts[0].value->kind == Expr::Kind::Bin);
+        CHECK(li.stmts[0].value->binOp == BinOp::Add);
+        CHECK(li.stmts[0].value->lhs &&
+              li.stmts[0].value->lhs->kind == Expr::Kind::Reg);
+        CHECK(li.stmts[0].value->lhs->reg == 5);
+        CHECK(li.stmts[0].value->rhs &&
+              li.stmts[0].value->rhs->kind == Expr::Kind::Imm);
+        CHECK(li.stmts[0].value->rhs->imm == 7);
+        CHECK(li.term.kind == TermKind::Fall);
+    }
+
+    // jmp +8 at pc -> Jump terminator to pc+8
+    {
+        auto bytes = enc(0x04, 1, 1, 8);
+        auto dec = be->decode(bytes, pc);
+        CHECK(dec);
+        if (!dec) return;
+        CHECK(be->formatDecoded(*dec) == "jmp 0x1008");
+        const LiftedInsn li = be->liftDecoded(*dec);
+        CHECK(li.stmts.empty());
+        CHECK(li.term.kind == TermKind::Jump);
+        CHECK(li.term.target == pc + 8);
+    }
+
+    // ret -> Return terminator reading r1 (id 2)
+    {
+        auto bytes = enc(0x05, 1, 1, 0);
+        auto dec = be->decode(bytes, pc + 12);
+        CHECK(dec);
+        if (!dec) return;
+        CHECK(be->formatDecoded(*dec) == "ret");
+        const LiftedInsn li = be->liftDecoded(*dec);
+        CHECK(li.term.kind == TermKind::Return);
+        CHECK(li.term.retVal && li.term.retVal->kind == Expr::Kind::Reg);
+        CHECK(li.term.retVal->reg == 2);
+    }
+
+    // Undecodable opcode -> decode error, no crash.
+    {
+        auto bytes = enc(0x7F, 1, 1, 0);
+        auto dec = be->decode(bytes, pc);
+        CHECK(!dec);
+    }
+
+    // Callbacks actually ran plugin-side.
+    CHECK(stat(*ctx, pid, "be_decode_calls") >= 5);
+    CHECK(stat(*ctx, pid, "be_format_calls") >= 4);
+    CHECK(stat(*ctx, pid, "be_lift_calls") >= 4);
+
+    // Unload tombstones the backend: backendFor still returns the slot
+    // (registry has no unregister) but decode must fail cleanly rather
+    // than call into the freed DLL.
+    CHECK(ctx->unloadPlugin(pid));
+    CHECK(ctx->pluginCount() == 0);
+    {
+        auto bytes = enc(0x01, 4, 1, 1);
+        auto dec = be->decode(bytes, pc);
+        CHECK(!dec);
+        // format/lift degrade to placeholders, never crash.
+        Insn dead;
+        dead.pc = pc;
+        dead.funct3 = 0x01;
+        dead.rd = 4;
+        dead.imm = 1;
+        dead.length = 4;
+        CHECK(be->formatInsn(dead).find("dc-plugin-insn") !=
+              std::string::npos);
+        const LiftedInsn li = be->lift(dead);
+        CHECK(li.term.kind == TermKind::Fall);
+    }
+
+    // Re-registering the same arch_id revives the slot (last-wins).
+    auto reloaded = ctx->loadPlugin(dll);
+    CHECK(reloaded);
+    if (reloaded) {
+        const IArchBackend* be2 =
+            backendFor(static_cast<ArchId>(archId));
+        CHECK(be2 != nullptr);
+        if (be2) {
+            auto bytes = enc(0x00, 1, 1, 0);  // nop
+            auto dec = be2->decode(bytes, pc);
+            CHECK(dec);
+            if (dec) CHECK(be2->formatDecoded(*dec) == "nop");
+        }
+        CHECK(ctx->unloadPlugin(*reloaded));
+    }
+}
+
 void testUnloadAllOnDestroy(const char* elf, const char* dll) {
     setPluginApi("1");
     {
@@ -287,6 +465,7 @@ int main(int argc, char** argv) {
     testLoadAndQuery(argv[1], argv[2]);
     testV2Mutations(argv[1], argv[2]);
     testV1NoMutation(argv[1], argv[2]);
+    testArchBackend(argv[1], argv[2]);
     testUnloadAllOnDestroy(argv[1], argv[2]);
     if (failures == 0) {
         std::cout << "dc_plugin_tests: all checks passed\n";

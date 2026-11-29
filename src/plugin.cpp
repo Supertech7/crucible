@@ -12,8 +12,11 @@
 #include "dc/plugin.hpp"
 
 #include "dc/arch.hpp"
+#include "dc/arch_backend.hpp"
 #include "dc/script.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +33,9 @@
 
 namespace dc {
 namespace {
+
+struct PluginHost;
+class PluginArchBackend;  // defined below; tombstoned on unload (see note)
 
 // Per-plugin host-side state. dc_host_api::user points here; every host
 // callback recovers it. Owned by the Plugin record and freed only after
@@ -59,6 +65,15 @@ struct PluginHost {
     std::vector<Hook> hooks;
     uint64_t nextLocalId = 1;
 
+    // Plugin arch backends registered through register_arch_backend_v2.
+    // The IArchBackend registry (dc::registerArchBackend) has NO
+    // unregister, so these adapter objects are deliberately leaked and
+    // tombstoned on unload: PluginArchBackend::kill() flips `alive` and
+    // every method then fails cleanly instead of calling into the
+    // unloaded DLL. The slot stays claimed until another backend
+    // registers the same arch_id (last-wins).
+    std::vector<PluginArchBackend*> archBackends;
+
     // Named stats set via dc_host_api::set_stat.
     std::unordered_map<std::string, uint64_t> stats;
 };
@@ -78,6 +93,374 @@ struct Plugin {
 };
 
 uint64_t makeLocalId(PluginHost& h) { return h.nextLocalId++; }
+
+// ---- plugin arch backend adapter (API v3) ---------------------------------
+//
+// Bridges dc_arch_backend_v2's flat C descriptors into dc::IArchBackend.
+// The dc::Insn carrier is RV32-shaped but every field is a plain integer,
+// so a plugin backend's dc_plugin_insn packs into it losslessly:
+//   pc->pc, opcode->funct3, aux->funct7, rd/rs1/rs2 direct,
+//   imm (int64) split across imm (low 32) and word (high 32 — repurposed;
+//   a plugin backend's Insn is opaque, raw bytes live in
+//   DecodedInsn::bytes), length->length, id=InsnId::Invalid marker.
+// formatInsn/lift only ever see this packed Insn, so unpack is exact.
+
+namespace {
+
+constexpr uint32_t kPluginArchIdMin = 7;    // 0/1=RV32/RV64 hardwired,
+constexpr uint32_t kPluginArchIdMax = 15;   // 3/5=x64/arm64, 2/4/6 rsvd
+constexpr uint32_t kPluginMaxInsnBytes = 64;
+constexpr uint32_t kPluginLiftUnknownSyscall = 0xFFFFFFF0u;
+
+Insn packPluginInsn(const dc_plugin_insn& p) {
+    Insn in;
+    in.pc = p.pc;
+    in.id = InsnId::Invalid;  // marker: not a RISC-V insn id
+    in.rd = p.rd;
+    in.rs1 = p.rs1;
+    in.rs2 = p.rs2;
+    in.funct3 = p.opcode;
+    in.funct7 = p.aux;
+    in.imm = static_cast<int32_t>(static_cast<uint32_t>(p.imm));
+    in.word = static_cast<uint32_t>(
+        static_cast<uint64_t>(p.imm) >> 32);  // imm high bits
+    in.length = p.length;
+    return in;
+}
+
+dc_plugin_insn unpackPluginInsn(const Insn& in) {
+    dc_plugin_insn p{};
+    p.version = DC_PLUGIN_INSN_VERSION;
+    p.pc = in.pc;
+    p.opcode = in.funct3;
+    p.rd = in.rd;
+    p.rs1 = in.rs1;
+    p.rs2 = in.rs2;
+    p.aux = in.funct7;
+    p.imm = static_cast<int64_t>(
+        (static_cast<uint64_t>(static_cast<uint32_t>(in.word)) << 32) |
+        static_cast<uint64_t>(static_cast<uint32_t>(in.imm)));
+    p.length = in.length;
+    return p;
+}
+
+void fillPluginInsnRaw(dc_plugin_insn& p, const uint8_t* raw, size_t n) {
+    const size_t c = n < DC_PLUGIN_INSN_RAW ? n : DC_PLUGIN_INSN_RAW;
+    if (c) std::memcpy(p.raw, raw, c);
+}
+
+BinOp pluginBinOp(uint32_t op) {
+    switch (static_cast<dc_plugin_binop>(op)) {
+        case DC_BINOP_ADD: return BinOp::Add;
+        case DC_BINOP_SUB: return BinOp::Sub;
+        case DC_BINOP_MUL: return BinOp::Mul;
+        case DC_BINOP_AND: return BinOp::And;
+        case DC_BINOP_OR:  return BinOp::Or;
+        case DC_BINOP_XOR: return BinOp::Xor;
+        case DC_BINOP_SHL: return BinOp::Shl;
+        case DC_BINOP_SHR: return BinOp::Shr;
+        case DC_BINOP_SAR: return BinOp::Sar;
+        case DC_BINOP_EQ:  return BinOp::Eq;
+        case DC_BINOP_NE:  return BinOp::Ne;
+        case DC_BINOP_LT:  return BinOp::Lt;
+        case DC_BINOP_LE:  return BinOp::Le;
+        case DC_BINOP_GT:  return BinOp::Gt;
+        case DC_BINOP_GE:  return BinOp::Ge;
+        case DC_BINOP_LTU: return BinOp::LtU;
+        case DC_BINOP_LEU: return BinOp::LeU;
+        case DC_BINOP_GTU: return BinOp::GtU;
+        case DC_BINOP_GEU: return BinOp::GeU;
+        default:           return BinOp::Add;  // unreachable (pre-checked)
+    }
+}
+
+bool pluginBinOpKnown(uint32_t op) {
+    return op <= static_cast<uint32_t>(DC_BINOP_GEU);
+}
+
+}  // namespace
+
+class PluginArchBackend final : public IArchBackend {
+public:
+    PluginArchBackend(const dc_arch_backend_v2& desc, dc_host_api& api)
+        : desc_(desc), api_(&api) {
+        buildArchInfo();
+        maxBytes_ = desc_.max_insn_bytes;
+        minBytes_ = desc_.min_insn_bytes ? desc_.min_insn_bytes : 1;
+        if (minBytes_ > maxBytes_) minBytes_ = maxBytes_;
+    }
+
+    void kill() { alive_ = false; }
+
+    ArchId archId() const override {
+        return static_cast<ArchId>(desc_.arch_id);
+    }
+    const ArchInfo& archInfo() const override { return info_; }
+    size_t maxInsnBytes() const override { return maxBytes_; }
+    size_t minInsnBytes() const override { return minBytes_; }
+
+    Result<DecodedInsn> decode(std::span<const uint8_t> bytes,
+                               Addr pc) const override {
+        if (!alive_) {
+            return Result<DecodedInsn>::failure(
+                "plugin arch backend unloaded");
+        }
+        if (!desc_.decode) {
+            return Result<DecodedInsn>::failure(
+                "plugin backend has no decode callback");
+        }
+        dc_plugin_insn pin{};
+        int32_t rc = DC_PLUGIN_ERR_GENERIC;
+        try {
+            rc = desc_.decode(api_, desc_.user, pc, bytes.data(),
+                              static_cast<uint32_t>(bytes.size()), &pin);
+        } catch (...) {
+            return Result<DecodedInsn>::failure(
+                "plugin decode callback threw");
+        }
+        if (rc != DC_PLUGIN_OK) {
+            return Result<DecodedInsn>::failure(
+                "plugin decode failed rc=" + std::to_string(rc));
+        }
+        if (pin.length == 0 || pin.length > bytes.size() ||
+            pin.length > maxBytes_) {
+            return Result<DecodedInsn>::failure(
+                "plugin decode returned bad length " +
+                std::to_string(pin.length));
+        }
+        DecodedInsn out;
+        out.insn = packPluginInsn(pin);
+        out.bytes.assign(bytes.begin(),
+                         bytes.begin() + static_cast<std::ptrdiff_t>(
+                                               pin.length));
+        return Result<DecodedInsn>::success(std::move(out));
+    }
+
+    std::string formatInsn(const Insn& insn,
+                           const InsnSymResolver* /*symResolver*/)
+        const override {
+        return formatPin(unpackPluginInsn(insn));
+    }
+
+    std::string formatDecoded(const DecodedInsn& decoded,
+                              const InsnSymResolver* /*symResolver*/)
+        const override {
+        dc_plugin_insn pin = unpackPluginInsn(decoded.insn);
+        fillPluginInsnRaw(pin, decoded.bytes.data(), decoded.bytes.size());
+        return formatPin(pin);
+    }
+
+    LiftedInsn lift(const Insn& insn) const override {
+        return liftPin(unpackPluginInsn(insn));
+    }
+
+    LiftedInsn liftDecoded(const DecodedInsn& decoded) const override {
+        dc_plugin_insn pin = unpackPluginInsn(decoded.insn);
+        fillPluginInsnRaw(pin, decoded.bytes.data(), decoded.bytes.size());
+        return liftPin(pin);
+    }
+
+private:
+    const dc_arch_backend_v2 desc_;
+    dc_host_api* api_ = nullptr;
+    ArchInfo info_;
+    size_t maxBytes_ = 4;
+    size_t minBytes_ = 2;
+    bool alive_ = true;
+
+    void buildArchInfo() {
+        info_.id = archId();
+        info_.name = desc_.name ? desc_.name : "dc-plugin";
+        const dc_plugin_arch* a = desc_.arch;
+        if (!a || a->version != DC_PLUGIN_ARCH_VERSION) {
+            info_.addrBits = 64;  // safe default: maskAddr pass-through
+            return;
+        }
+        info_.addrBits = static_cast<uint8_t>(
+            a->addr_bits ? a->addr_bits : 64);
+        // The arch descriptor's name is the arch tag ("toy-isa"); the
+        // backend record's name is the adapter's display name.
+        if (a->name[0]) {
+            // Fixed buffer may lack a NUL — bound the scan.
+            size_t nl = 0;
+            while (nl < DC_PLUGIN_NAME_LEN && a->name[nl]) ++nl;
+            info_.name.assign(a->name, nl);
+        }
+
+        RegisterFile& rf = info_.regs;
+        const uint32_t n =
+            a->reg_count > DC_PLUGIN_MAX_REGS ? DC_PLUGIN_MAX_REGS
+                                              : a->reg_count;
+        for (uint32_t i = 0; i < n; ++i) {
+            const dc_plugin_reg& r = a->regs[i];
+            RegisterInfo ri;
+            ri.id = r.id;
+            ri.isFp = r.is_fp != 0;
+            size_t nl = 0;
+            while (nl < sizeof r.name && r.name[nl]) ++nl;
+            ri.name.assign(r.name, nl);
+            rf.entries.push_back(std::move(ri));
+        }
+        std::sort(rf.entries.begin(), rf.entries.end(),
+                  [](const RegisterInfo& x, const RegisterInfo& y) {
+                      return x.id < y.id;
+                  });
+
+        CallingConv& c = info_.conv;
+        auto copyRegs = [](const uint32_t* src, uint32_t count,
+                           uint32_t cap, std::vector<uint32_t>& dst) {
+            const uint32_t m = count > cap ? cap : count;
+            dst.assign(src, src + m);
+        };
+        copyRegs(a->int_arg_regs, a->int_arg_count,
+                 DC_PLUGIN_MAX_ARG_REGS, c.intArgRegs);
+        copyRegs(a->fp_arg_regs, a->fp_arg_count,
+                 DC_PLUGIN_MAX_ARG_REGS, c.fpArgRegs);
+        c.retReg = a->ret_reg;
+        c.fpRetReg = a->fp_ret_reg;
+        c.stackPointer = a->stack_pointer;
+        c.framePointer = a->frame_pointer;
+        c.linkRegister = a->link_register;
+        c.zeroReg = a->zero_reg;
+        c.intRegCount = a->int_reg_count;
+        c.fpRegCount = a->fp_reg_count;
+        c.variadic = a->variadic != 0;
+        auto fillSet = [](const uint32_t* src, uint32_t count,
+                          uint32_t cap,
+                          std::unordered_set<uint32_t>& dst) {
+            const uint32_t m = count > cap ? cap : count;
+            dst.clear();
+            for (uint32_t i = 0; i < m; ++i) dst.insert(src[i]);
+        };
+        fillSet(a->caller_saved, a->caller_saved_count,
+                DC_PLUGIN_MAX_SAVED_REGS, c.callerSaved);
+        fillSet(a->callee_saved, a->callee_saved_count,
+                DC_PLUGIN_MAX_SAVED_REGS, c.calleeSaved);
+        const uint32_t sc = a->scratch_count > DC_PLUGIN_MAX_SAVED_REGS
+                                ? DC_PLUGIN_MAX_SAVED_REGS
+                                : a->scratch_count;
+        c.scratchRegs.assign(a->scratch_regs, a->scratch_regs + sc);
+    }
+
+    std::string formatPin(const dc_plugin_insn& pin) const {
+        if (alive_ && desc_.format) {
+            char buf[256];
+            buf[0] = '\0';
+            int32_t rc = DC_PLUGIN_ERR_GENERIC;
+            try {
+                rc = desc_.format(api_, desc_.user, &pin, buf,
+                                  sizeof buf);
+            } catch (...) {
+                return "<plugin format threw>";
+            }
+            if (rc == DC_PLUGIN_OK && buf[0]) return buf;
+        }
+        // Fallback (no format callback, dead backend, or plugin error):
+        // still useful for debugging, never crashes.
+        char tmp[96];
+        std::snprintf(tmp, sizeof tmp, "dc-plugin-insn op=%u pc=0x%llx",
+                      static_cast<unsigned>(pin.opcode),
+                      static_cast<unsigned long long>(pin.pc));
+        return tmp;
+    }
+
+    LiftedInsn liftPin(const dc_plugin_insn& pin) const {
+        LiftedInsn out;
+        dc_plugin_lift pl{};
+        // No lift callback (or dead backend) -> documented NOP+Fall.
+        // A lift callback that FAILS -> unknown kind -> opaque syscall
+        // marker below, so a broken plugin cannot silently drop insns.
+        uint32_t kind = static_cast<uint32_t>(DC_PLIFT_NOP);
+        if (alive_ && desc_.lift) {
+            bool ok = false;
+            try {
+                ok = desc_.lift(api_, desc_.user, &pin, &pl) ==
+                         DC_PLUGIN_OK &&
+                     pl.version == DC_PLUGIN_LIFT_VERSION;
+            } catch (...) {
+                ok = false;
+            }
+            kind = ok ? pl.kind : UINT32_MAX;
+        }
+        switch (static_cast<dc_plugin_lift_kind>(kind)) {
+            case DC_PLIFT_NOP:
+            case DC_PLIFT_JUMP:      // terminator-only kinds: no stmts
+            case DC_PLIFT_RETURN:
+                break;
+            case DC_PLIFT_ASSIGN_IMM: {
+                Stmt s = Stmt::makeAssign(pl.dst, Expr::makeImm(pl.imm));
+                s.insnAddr = pin.pc;
+                out.stmts.push_back(std::move(s));
+                break;
+            }
+            case DC_PLIFT_ASSIGN_REG: {
+                Stmt s =
+                    Stmt::makeAssign(pl.dst, Expr::makeReg(pl.src1));
+                s.insnAddr = pin.pc;
+                out.stmts.push_back(std::move(s));
+                break;
+            }
+            case DC_PLIFT_BINOP:
+                if (pluginBinOpKnown(pl.binop)) {
+                    const ExprPtr rhs =
+                        (pl.flags & DC_PLIFT_BINOP_REG_SRC2)
+                            ? Expr::makeReg(pl.src2)
+                            : Expr::makeImm(pl.imm);
+                    Stmt s = Stmt::makeAssign(
+                        pl.dst,
+                        Expr::makeBin(pluginBinOp(pl.binop),
+                                      Expr::makeReg(pl.src1), rhs));
+                    s.insnAddr = pin.pc;
+                    out.stmts.push_back(std::move(s));
+                    break;
+                }
+                [[fallthrough]];
+            case DC_PLIFT_OPAQUE: {
+                Stmt s = Stmt::makeAssign(pl.dst, Expr::makeOpaque());
+                s.insnAddr = pin.pc;
+                out.stmts.push_back(std::move(s));
+                break;
+            }
+            default: {
+                // Unknown lift kind or failed callback: an opaque
+                // side-effect marker beats silently dropping the insn.
+                Stmt s =
+                    Stmt::makeSyscall(kPluginLiftUnknownSyscall);
+                s.insnAddr = pin.pc;
+                out.stmts.push_back(std::move(s));
+                break;
+            }
+        }
+
+        Terminator& t = out.term;
+        t.insnAddr = pin.pc;
+        switch (static_cast<dc_plugin_lift_kind>(kind)) {
+            case DC_PLIFT_JUMP:
+                t.kind = TermKind::Jump;
+                t.target = maskAddr(pl.target, info_.addrBits);
+                break;
+            case DC_PLIFT_RETURN:
+                t.kind = TermKind::Return;
+                t.retIsFp = false;
+                switch (pl.ret_sel) {
+                    case DC_PLIFT_RET_IMM:
+                        t.retVal = Expr::makeImm(pl.imm);
+                        break;
+                    case DC_PLIFT_RET_REG:
+                        t.retVal = Expr::makeReg(pl.src1);
+                        break;
+                    default:
+                        t.retVal = nullptr;
+                        break;
+                }
+                break;
+            default:
+                t.kind = TermKind::Fall;
+                break;
+        }
+        return out;
+    }
+};
 
 // ---- dc_host_api callback implementations ---------------------------------
 // All take the PluginHost* as `user` (dc_host_api::user).
@@ -188,9 +571,42 @@ int32_t hostUnsubscribeHook(void* user, uint64_t id) {
 int32_t hostRegisterArchBackend(void* user, const dc_arch_backend_v1* be) {
     (void)user;
     (void)be;
-    // v1: bridging a C-ABI backend into dc::IArchBackend requires C
-    // representations of Insn/DecodedInsn/LiftedInsn — deferred to ABI v2.
+    // v1 descriptor has no callbacks — the v3 bridge is
+    // register_arch_backend_v2 below. Keep rejecting the v1 entry point.
     return DC_PLUGIN_ERR_UNSUPPORTED;
+}
+
+int32_t hostRegisterArchBackendV2(void* user,
+                                  const dc_arch_backend_v2* be) {
+    PluginHost* h = static_cast<PluginHost*>(user);
+    if (!h || !be) return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    if (be->version != DC_ARCH_BACKEND_V2_VERSION) {
+        return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    }
+    if (!be->decode) return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    if (be->arch_id < kPluginArchIdMin || be->arch_id > kPluginArchIdMax) {
+        // 0/1 are hardwired RV32/RV64 in backendFor()'s switch (the
+        // registry is never consulted for them); 3/5 are claimed by
+        // dc_x86/dc_arm self-registration; 2/4/6 are reserved.
+        return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    }
+    if (be->max_insn_bytes == 0 ||
+        be->max_insn_bytes > kPluginMaxInsnBytes) {
+        return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    }
+    const uint32_t minB = be->min_insn_bytes ? be->min_insn_bytes : 1;
+    if (minB > be->max_insn_bytes) return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    if (be->arch && be->arch->version != DC_PLUGIN_ARCH_VERSION) {
+        return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    }
+    // The adapter is intentionally leaked: dc::registerArchBackend has
+    // no unregister, so the object must outlive the plugin DLL. On
+    // unload detachPlugin() tombstones it (alive_=false -> every method
+    // fails cleanly) until another backend claims the arch_id slot.
+    auto* backend = new PluginArchBackend(*be, h->api);
+    dc::registerArchBackend(static_cast<ArchId>(be->arch_id), *backend);
+    h->archBackends.push_back(backend);
+    return DC_PLUGIN_OK;
 }
 
 void hostSetStat(void* user, const char* name, uint64_t value) {
@@ -268,6 +684,7 @@ void fillHostApi(dc_host_api& api, PluginHost& host,
     api.add_comment = hostAddComment;
     api.rename_function = hostRenameFunction;
     api.set_type = hostSetType;
+    api.register_arch_backend_v2 = hostRegisterArchBackendV2;
 }
 
 #if defined(_WIN32)
@@ -313,6 +730,11 @@ struct PluginManager::Impl {
         }
         p.host.hooks.clear();
         p.host.passes.clear();
+        // Tombstone arch backends: the IArchBackend registry has no
+        // unregister, so the (leaked) adapter stays reachable through
+        // backendFor() but must never call into the unloaded DLL.
+        for (PluginArchBackend* be : p.host.archBackends) be->kill();
+        p.host.archBackends.clear();
     }
 };
 

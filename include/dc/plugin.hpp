@@ -27,8 +27,10 @@
 //       never touched (its struct type is smaller; the host's table is
 //       heap-side and larger, which is safe because the plugin never
 //       allocates or writes the table);
-//     * a v2 plugin (api_version == 2) receives version == 2 and may
-//       call the mutation callbacks appended at the end of the table.
+//     * a v3 plugin (api_version == 3) receives version == 3 and may
+//       additionally register an arch backend through the appended
+//       register_arch_backend_v2 callback — see "Arch backend bridge"
+//       below.
 //
 // Live capabilities:
 //   * DC_PLUGIN_CAP_HOST_QUERY  — image info + function list queries.
@@ -71,12 +73,39 @@
 //   * A plugin must NOT call host callbacks from dc_plugin_deinit (the
 //     ScriptContext may already be tearing down) — unchanged from v1.
 //
-// Declared but NOT live:
-//   * DC_PLUGIN_CAP_ARCH_BACKEND — custom arch backends need C
-//     representations of Insn/LiftedInsn to bridge into IArchBackend;
-//     the adapter is deferred. register_arch_backend() always returns
-//     DC_PLUGIN_ERR_UNSUPPORTED (the dc_arch_backend_v1 struct is
-//     already ABI-frozen for a later version).
+//   * DC_PLUGIN_CAP_ARCH_BACKEND — custom arch backends, live in API v3
+//     through dc_host_api::register_arch_backend_v2 (the v1
+//     register_arch_backend callback still always returns
+//     DC_PLUGIN_ERR_UNSUPPORTED; its dc_arch_backend_v1 struct remains
+//     ABI-frozen). See "Arch backend bridge (API v3)" below.
+//
+// Arch backend bridge (API v3) — decode/format/lift, bounded lift:
+//   A plugin arch backend plugs into dc::IArchBackend through three
+//   plugin-side callbacks and flat C descriptors:
+//     * decode(pc, bytes, len) -> dc_plugin_insn (flat operand fields +
+//       raw encoding bytes);
+//     * format(insn) -> text into a caller buffer;
+//     * lift(insn) -> dc_plugin_lift, a BOUNDED IR description the host
+//       maps onto dc::Stmt/dc::Terminator (nop / assign-imm / assign-reg
+//       / binop / jump / return / opaque-assign). There is still no C
+//       representation of the dc::Expr tree, so arbitrary expression
+//       lifting remains future work — a plugin that needs richer IR
+//       cannot express it yet.
+//   The host packs dc_plugin_insn losslessly into the dc::Insn carrier
+//   (opcode -> funct3, aux -> funct7, imm's high 32 bits -> word,
+//   rd/rs1/rs2/imm-lo/length direct) so the Insn-based IArchBackend
+//   hooks round-trip every field. formatDecoded/liftDecoded additionally
+//   see the consumed raw bytes.
+//   archInfo() is served from an optional dc_plugin_arch descriptor
+//   (register file + calling convention as flat arrays); without one
+//   the backend gets a minimal ArchInfo (name + addrBits only).
+//   LIFETIME: the backend registry (dc::registerArchBackend) has NO
+//   unregister. The host keeps the adapter alive after unload as a
+//   tombstone — every method then fails cleanly instead of calling
+//   into freed plugin code — until another backend claims the same
+//   arch_id slot. Plugins should treat arch_id 7..15 as theirs
+//   (0/1 are hardcoded RV32/RV64; 3/5 are claimed by dc_x86/dc_arm).
+//   unregister_arch_backend does not exist yet; see plugin.cpp.
 //
 // Thread-safety: like ScriptContext, PluginManager is NOT internally
 // synchronized. All load/unload/pass/hook traffic must be serialized by
@@ -97,10 +126,10 @@ extern "C" {
 
 // ---- versioning ---------------------------------------------------------
 
-#define DC_PLUGIN_ABI_VERSION 1u   // struct-layout version (unchanged in v2:
+#define DC_PLUGIN_ABI_VERSION 1u   // struct-layout version (unchanged:
                                    // dc_host_api grew only by appending)
-#define DC_PLUGIN_API_VERSION 2u   // host-callback semantics version
-#define DC_HOST_API_VERSION  2u    // dc_host_api.version value (host max)
+#define DC_PLUGIN_API_VERSION 3u   // host-callback semantics version
+#define DC_HOST_API_VERSION  3u    // dc_host_api.version value (host max)
 #define DC_IR_VIEW_VERSION   1u    // dc_ir_view.version value
 #define DC_IMAGE_INFO_VERSION 1u   // dc_image_info.version value
 
@@ -206,6 +235,166 @@ typedef struct dc_arch_backend_v1 {
     uint32_t max_insn_bytes;
     uint64_t reserved[8];
 } dc_arch_backend_v1;
+
+// ---- arch backend bridge (API v3) ------------------------------------------
+//
+struct dc_host_api;  // defined below; callbacks receive it like pass fns
+
+// Flat C descriptors the host adapts into dc::IArchBackend. All strings
+// are NUL-terminated fixed buffers or call-scoped const char*; all
+// integers are fixed-width. Ownership: every struct is READ by the host
+// during the registering call (dc_arch_backend_v2 / dc_plugin_arch) or
+// during the plugin's own callback — the host never retains pointers
+// into plugin memory beyond the callback.
+
+#define DC_PLUGIN_INSN_VERSION  1u
+#define DC_PLUGIN_LIFT_VERSION  1u
+#define DC_PLUGIN_ARCH_VERSION  1u
+#define DC_ARCH_BACKEND_V2_VERSION 1u
+
+#define DC_PLUGIN_MAX_REGS        64u   // register-file entries
+#define DC_PLUGIN_MAX_ARG_REGS    16u   // int/fp argument sequences
+#define DC_PLUGIN_MAX_SAVED_REGS  64u   // caller/callee-saved + scratch
+#define DC_PLUGIN_INSN_RAW        16u   // raw encoding bytes carried
+#define DC_PLUGIN_NAME_LEN        32u   // arch/backend display name
+
+// One decoded instruction, plugin -> host. Field semantics are
+// plugin-defined EXCEPT the carrier contract: the host packs this into
+// dc::Insn losslessly (opcode->funct3, aux->funct7, imm hi/lo ->
+// word/imm, rd/rs1/rs2/length/pc direct) and unpacks it again for the
+// format/lift callbacks, so every field must round-trip.
+typedef struct dc_plugin_insn {
+    uint32_t version;        // DC_PLUGIN_INSN_VERSION
+    uint32_t opcode;         // plugin opcode id
+    uint64_t pc;             // instruction address
+    int64_t  imm;            // primary immediate / payload (full 64 bits)
+    uint32_t rd;             // destination register id (plugin numbering)
+    uint32_t rs1;
+    uint32_t rs2;
+    uint32_t aux;            // generic second operand field (funct7/flags)
+    uint32_t length;         // bytes consumed; 1..max_insn_bytes
+    uint8_t  raw[DC_PLUGIN_INSN_RAW];  // encoding bytes, zero-padded
+    uint64_t reserved[4];    // must be zero; ABI growth room
+} dc_plugin_insn;
+
+// Bounded lift description, plugin -> host. The host maps `kind` onto a
+// dc::LiftedInsn (stmts + terminator); anything not expressible here is
+// future work (no C dc::Expr tree exists).
+typedef enum dc_plugin_lift_kind : uint32_t {
+    DC_PLIFT_NOP = 0,         // no statements; Fall terminator
+    DC_PLIFT_ASSIGN_IMM,      // dst = imm
+    DC_PLIFT_ASSIGN_REG,      // dst = src1 (register id)
+    DC_PLIFT_BINOP,           // dst = src1 <binop> (imm | src2 when
+                              //   flags & DC_PLIFT_BINOP_REG_SRC2)
+    DC_PLIFT_JUMP,            // terminator Jump -> target
+    DC_PLIFT_RETURN,          // terminator Return (ret_sel picks value)
+    DC_PLIFT_OPAQUE,          // dst = <opaque expr> — honest "unknown"
+                              //   marker for undecodable semantics
+} dc_plugin_lift_kind;
+
+// dc_plugin_lift::flags bit: BINOP's right operand is Reg(src2) instead
+// of Imm(imm).
+#define DC_PLIFT_BINOP_REG_SRC2 0x01u
+
+// Return-value selector for DC_PLIFT_RETURN.
+#define DC_PLIFT_RET_NONE 0u   // bare `return`
+#define DC_PLIFT_RET_IMM  1u   // return imm
+#define DC_PLIFT_RET_REG  2u   // return src1 (register id)
+
+// Binary operators the host can express as dc::BinOp. Ordered to match
+// nothing host-side — the host maps each explicitly; unknown values
+// degrade to DC_PLIFT_OPAQUE.
+typedef enum dc_plugin_binop : uint32_t {
+    DC_BINOP_ADD = 0, DC_BINOP_SUB, DC_BINOP_MUL,
+    DC_BINOP_AND, DC_BINOP_OR, DC_BINOP_XOR,
+    DC_BINOP_SHL, DC_BINOP_SHR, DC_BINOP_SAR,
+    DC_BINOP_EQ, DC_BINOP_NE, DC_BINOP_LT, DC_BINOP_LE,
+    DC_BINOP_GT, DC_BINOP_GE,
+    DC_BINOP_LTU, DC_BINOP_LEU, DC_BINOP_GTU, DC_BINOP_GEU,
+} dc_plugin_binop;
+
+typedef struct dc_plugin_lift {
+    uint32_t version;        // DC_PLUGIN_LIFT_VERSION
+    uint32_t kind;           // dc_plugin_lift_kind
+    uint32_t binop;          // dc_plugin_binop (kind == DC_PLIFT_BINOP)
+    uint32_t dst;            // destination register id
+    uint32_t src1;           // source reg / value selector
+    uint32_t src2;           // second source reg (BINOP reg form)
+    uint32_t ret_sel;        // DC_PLIFT_RET_* (kind == DC_PLIFT_RETURN)
+    uint32_t flags;          // DC_PLIFT_* bits
+    int64_t  imm;
+    uint64_t target;         // absolute branch target (DC_PLIFT_JUMP)
+    uint64_t reserved[4];    // must be zero
+} dc_plugin_lift;
+
+// One architectural register for dc_plugin_arch::regs.
+typedef struct dc_plugin_reg {
+    uint32_t id;             // register id in the plugin's numbering
+    uint32_t is_fp;          // nonzero = FP/SIMD file
+    char     name[16];       // ABI spelling, NUL-terminated
+    uint32_t reserved;       // must be zero
+} dc_plugin_reg;
+
+// Optional ArchInfo descriptor: register file + calling convention as
+// flat arrays. Read ONCE at registration; the host converts it into a
+// dc::ArchInfo. All counts are clamped to the array bounds — excess
+// entries are ignored (not an error).
+typedef struct dc_plugin_arch {
+    uint32_t version;        // DC_PLUGIN_ARCH_VERSION
+    uint32_t arch_id;        // dc::ArchId value (must match backend's)
+    uint32_t addr_bits;      // address width: 32 or 64 (0 -> 64)
+    char     name[DC_PLUGIN_NAME_LEN];  // arch tag, e.g. "toy-isa"
+    uint32_t reg_count;      // <= DC_PLUGIN_MAX_REGS
+    dc_plugin_reg regs[DC_PLUGIN_MAX_REGS];
+    // Calling convention (all counts may be 0).
+    uint32_t int_arg_count;  // <= DC_PLUGIN_MAX_ARG_REGS
+    uint32_t fp_arg_count;
+    uint32_t int_arg_regs[DC_PLUGIN_MAX_ARG_REGS];
+    uint32_t fp_arg_regs[DC_PLUGIN_MAX_ARG_REGS];
+    uint32_t ret_reg;
+    uint32_t fp_ret_reg;
+    uint32_t stack_pointer;
+    uint32_t frame_pointer;
+    uint32_t link_register;
+    uint32_t zero_reg;
+    uint32_t int_reg_count;  // architectural int regs (0 = unspecified)
+    uint32_t fp_reg_count;
+    uint32_t caller_saved_count;   // <= DC_PLUGIN_MAX_SAVED_REGS
+    uint32_t callee_saved_count;
+    uint32_t scratch_count;
+    uint32_t caller_saved[DC_PLUGIN_MAX_SAVED_REGS];
+    uint32_t callee_saved[DC_PLUGIN_MAX_SAVED_REGS];
+    uint32_t scratch_regs[DC_PLUGIN_MAX_SAVED_REGS];
+    uint32_t variadic;       // nonzero = callee may use a varargs area
+    uint32_t reserved[8];    // must be zero
+} dc_plugin_arch;
+
+// Backend registration record for dc_host_api::register_arch_backend_v2.
+// `decode` is REQUIRED; `format`/`lift` may be NULL (the host then
+// synthesizes a placeholder disassembly / NOP-fallthrough lift).
+// Callbacks receive the plugin's dc_host_api (same table as init) plus
+// `user` (this struct's user field). Strings/structs are valid for the
+// duration of the call only.
+typedef struct dc_arch_backend_v2 {
+    uint32_t version;        // DC_ARCH_BACKEND_V2_VERSION
+    const char* name;        // backend display name (call-scoped)
+    uint32_t arch_id;        // dc::ArchId value to claim: 7..15 only
+                             // (0/1 hardcoded RV32/RV64; 3/5 taken by
+                             // dc_x86/dc_arm; 2/4/6 reserved)
+    uint32_t max_insn_bytes; // decode() window cap, 1..64
+    uint32_t min_insn_bytes; // smallest insn, >=1 (0 -> host uses 1)
+    const dc_plugin_arch* arch;  // optional ArchInfo descriptor
+    void* user;              // opaque plugin data -> callbacks
+    int32_t (*decode)(struct dc_host_api* host, void* user,
+                      uint64_t pc, const uint8_t* bytes,
+                      uint32_t len, dc_plugin_insn* out);
+    int32_t (*format)(struct dc_host_api* host, void* user,
+                      const dc_plugin_insn* insn,
+                      char* buf, uint32_t buflen);
+    int32_t (*lift)(struct dc_host_api* host, void* user,
+                    const dc_plugin_insn* insn, dc_plugin_lift* out);
+    uint64_t reserved[8];    // must be zero; ABI growth room
+} dc_arch_backend_v2;
 
 // ---- callback signatures ---------------------------------------------------
 
@@ -315,6 +504,22 @@ typedef struct dc_host_api {
                                const char* name);
     int32_t (*set_type)(void* user, uint64_t addr,
                         const char* typestr);
+
+    // ---- v3: arch backends (api.version >= 3 only) ----------------------
+    //
+    // Registers a plugin-provided dc::IArchBackend bridge (see the
+    // dc_arch_backend_v2/dc_plugin_insn/dc_plugin_lift/dc_plugin_arch
+    // types above). The backend serves decode/format/lift through the
+    // plugin's callbacks; archInfo() comes from the optional
+    // dc_plugin_arch descriptor. arch_id must be in [7,15]: 0/1 are
+    // hardwired RV32/RV64 in backendFor(), 3/5 are claimed by dc_x86/
+    // dc_arm self-registration, 2/4/6 are reserved for planned backends.
+    // Registration is LAST-WINS per arch_id slot and there is NO
+    // unregister: on plugin unload the host tombstones the adapter (its
+    // methods then fail cleanly) until another backend claims the slot.
+    // Returns DC_PLUGIN_OK or a dc_plugin_status error.
+    int32_t (*register_arch_backend_v2)(void* user,
+                                        const dc_arch_backend_v2* backend);
 } dc_host_api;
 
 // ---- plugin entry points ----------------------------------------------------

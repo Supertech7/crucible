@@ -6,11 +6,21 @@
 // v2 structured-edit callbacks (add_comment / rename_function).
 //
 // API negotiation demo: dc_plugin_get_desc reads the env var
-// DC_TEST_PLUGIN_API_VERSION ("1" or "2", default = host max) so the
-// SAME dll can be loaded as a v1 or v2 plugin — the host then serves
+// DC_TEST_PLUGIN_API_VERSION ("1".."3", default = host max) so the
+// SAME dll can be loaded as a v1/v2/v3 plugin — the host then serves
 // dc_host_api.version = min(desc.api_version, host max) and the plugin
-// only touches v2 callbacks when version >= 2. (Env lookup is a test
-// hook; real plugins would just declare their compiled-in max.)
+// only touches newer callbacks when version permits. (Env lookup is a
+// test hook; real plugins would just declare their compiled-in max.)
+//
+// API v3 demo: when the host negotiates version >= 3 the plugin also
+// registers a toy 4-byte-fixed-width arch backend (arch_id 7) through
+// register_arch_backend_v2 — decode/format/lift all run plugin-side.
+//
+// Toy ISA encoding (one 32-bit little-endian word per insn):
+//   bits [7:0]   opcode    bits [11:8]  rd     bits [15:12] rs1
+//   bits [31:16] imm16 (signed)
+// Opcodes: 0x00 nop, 0x01 li rd,imm, 0x02 add rd,rs1,imm, 0x03 mov
+// rd,rs1, 0x04 jmp pc+imm, 0x05 ret. Register ids are 1..16 ("r0".."r15").
 //
 // Built with the same toolchain here, but the ABI is pure C so a
 // different CRT would load identically.
@@ -39,6 +49,11 @@ uint64_t g_commentsAdded = 0;
 uint64_t g_renamesDone = 0;
 uint64_t g_v2Runs = 0;
 uint64_t g_lastBlocks = 0;
+uint64_t g_backendRc = UINT64_MAX;   // register_arch_backend_v2 rc
+uint64_t g_backendId = 0;            // arch_id claimed on success
+uint64_t g_decodeCalls = 0;
+uint64_t g_formatCalls = 0;
+uint64_t g_liftCalls = 0;
 char g_lastDetail[128] = {};
 
 void reportStats() {
@@ -55,6 +70,11 @@ void reportStats() {
     g_host->set_stat(g_host->user, "renames_done", g_renamesDone);
     g_host->set_stat(g_host->user, "v2_pass_runs", g_v2Runs);
     g_host->set_stat(g_host->user, "last_blocks", g_lastBlocks);
+    g_host->set_stat(g_host->user, "arch_backend_rc", g_backendRc);
+    g_host->set_stat(g_host->user, "arch_backend_id", g_backendId);
+    g_host->set_stat(g_host->user, "be_decode_calls", g_decodeCalls);
+    g_host->set_stat(g_host->user, "be_format_calls", g_formatCalls);
+    g_host->set_stat(g_host->user, "be_lift_calls", g_liftCalls);
 }
 
 // IR observer pass (v1): accumulate stmt_count across decompiles and
@@ -143,6 +163,189 @@ void onEvent(dc_host_api* host, void* /*user*/, uint32_t event,
     reportStats();
 }
 
+// ---- toy arch backend (API v3) --------------------------------------------
+// See the file header for the encoding. Reg ids are 1..16 = "r0".."r15".
+
+constexpr uint32_t kToyArchId = 7;   // first plugin-reserved ArchId slot
+
+uint32_t toyOpcode(const uint8_t* b) { return b[0] & 0xFFu; }
+int32_t toyImm(const uint8_t* b) {
+    const uint32_t v =
+        (static_cast<uint32_t>(b[2])) | (static_cast<uint32_t>(b[3]) << 8);
+    return static_cast<int32_t>(v << 16) >> 16;  // sign-extend imm16
+}
+uint32_t toyRd(const uint8_t* b) { return (b[1] & 0x0Fu) + 1; }
+uint32_t toyRs1(const uint8_t* b) { return (b[1] >> 4) + 1; }
+const char* toyRegName(uint32_t id, char* buf, size_t n) {
+    if (id >= 1 && id <= 16) {
+        std::snprintf(buf, n, "r%u", static_cast<unsigned>(id - 1));
+    } else {
+        std::snprintf(buf, n, "r%u?", static_cast<unsigned>(id));
+    }
+    return buf;
+}
+
+void bumpStat(dc_host_api* host, const char* name, uint64_t* counter) {
+    if (!host || !counter) return;
+    ++*counter;
+    host->set_stat(host->user, name, *counter);
+}
+
+int32_t toyDecode(dc_host_api* host, void* /*user*/, uint64_t pc,
+                  const uint8_t* bytes, uint32_t len,
+                  dc_plugin_insn* out) {
+    bumpStat(host, "be_decode_calls", &g_decodeCalls);
+    if (!bytes || !out || len < 4) return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    const uint32_t op = toyOpcode(bytes);
+    if (op > 0x05) return DC_PLUGIN_ERR_GENERIC;  // undecodable
+    dc_plugin_insn p{};
+    p.version = DC_PLUGIN_INSN_VERSION;
+    p.pc = pc;
+    p.opcode = op;
+    p.rd = toyRd(bytes);
+    p.rs1 = toyRs1(bytes);
+    p.imm = toyImm(bytes);
+    p.length = 4;
+    std::memcpy(p.raw, bytes, 4);
+    *out = p;
+    return DC_PLUGIN_OK;
+}
+
+int32_t toyFormat(dc_host_api* host, void* /*user*/,
+                  const dc_plugin_insn* insn, char* buf,
+                  uint32_t buflen) {
+    bumpStat(host, "be_format_calls", &g_formatCalls);
+    if (!insn || !buf || buflen == 0) return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    char r0[16], r1[16];
+    switch (insn->opcode) {
+        case 0x00:
+            std::snprintf(buf, buflen, "nop");
+            break;
+        case 0x01:
+            std::snprintf(buf, buflen, "li %s, %lld",
+                          toyRegName(insn->rd, r0, sizeof r0),
+                          static_cast<long long>(insn->imm));
+            break;
+        case 0x02:
+            std::snprintf(buf, buflen, "add %s, %s, %lld",
+                          toyRegName(insn->rd, r0, sizeof r0),
+                          toyRegName(insn->rs1, r1, sizeof r1),
+                          static_cast<long long>(insn->imm));
+            break;
+        case 0x03:
+            std::snprintf(buf, buflen, "mov %s, %s",
+                          toyRegName(insn->rd, r0, sizeof r0),
+                          toyRegName(insn->rs1, r1, sizeof r1));
+            break;
+        case 0x04:
+            std::snprintf(buf, buflen, "jmp 0x%llx",
+                          static_cast<unsigned long long>(
+                              insn->pc + insn->imm));
+            break;
+        case 0x05:
+            std::snprintf(buf, buflen, "ret");
+            break;
+        default:
+            return DC_PLUGIN_ERR_GENERIC;
+    }
+    return DC_PLUGIN_OK;
+}
+
+int32_t toyLift(dc_host_api* host, void* /*user*/,
+                const dc_plugin_insn* insn, dc_plugin_lift* out) {
+    bumpStat(host, "be_lift_calls", &g_liftCalls);
+    if (!insn || !out) return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    dc_plugin_lift l{};
+    l.version = DC_PLUGIN_LIFT_VERSION;
+    switch (insn->opcode) {
+        case 0x00:
+            l.kind = DC_PLIFT_NOP;
+            break;
+        case 0x01:
+            l.kind = DC_PLIFT_ASSIGN_IMM;
+            l.dst = insn->rd;
+            l.imm = insn->imm;
+            break;
+        case 0x02:
+            l.kind = DC_PLIFT_BINOP;
+            l.binop = DC_BINOP_ADD;
+            l.dst = insn->rd;
+            l.src1 = insn->rs1;
+            l.imm = insn->imm;
+            break;
+        case 0x03:
+            l.kind = DC_PLIFT_ASSIGN_REG;
+            l.dst = insn->rd;
+            l.src1 = insn->rs1;
+            break;
+        case 0x04:
+            l.kind = DC_PLIFT_JUMP;
+            l.target = static_cast<uint64_t>(insn->pc + insn->imm);
+            break;
+        case 0x05:
+            l.kind = DC_PLIFT_RETURN;
+            l.ret_sel = DC_PLIFT_RET_REG;
+            l.src1 = 2;  // r1 — the toy return register
+            break;
+        default:
+            return DC_PLUGIN_ERR_GENERIC;
+    }
+    *out = l;
+    return DC_PLUGIN_OK;
+}
+
+// Static storage: the host reads the arch descriptor once at
+// registration and the backend record once per callback setup, so
+// plugin-lifetime statics are sufficient.
+dc_plugin_arch g_toyArch = {};
+dc_arch_backend_v2 g_toyBackend = {};
+
+void initToyArch() {
+    dc_plugin_arch& a = g_toyArch;
+    a.version = DC_PLUGIN_ARCH_VERSION;
+    a.arch_id = kToyArchId;
+    a.addr_bits = 32;
+    std::snprintf(a.name, sizeof a.name, "toy-isa");
+    a.reg_count = 16;
+    for (uint32_t i = 0; i < 16; ++i) {
+        dc_plugin_reg& r = a.regs[i];
+        r.id = i + 1;
+        r.is_fp = 0;
+        std::snprintf(r.name, sizeof r.name, "r%u",
+                      static_cast<unsigned>(i));
+    }
+    // Toy calling convention: r1..r4 args, r1 return, r0 hardwired zero,
+    // r14 sp, r13 fp, r2 link; r1..r8 caller-saved, r9..r12 callee-saved.
+    a.int_arg_count = 4;
+    a.int_arg_regs[0] = 2; a.int_arg_regs[1] = 3;
+    a.int_arg_regs[2] = 4; a.int_arg_regs[3] = 5;
+    a.ret_reg = 2;
+    a.stack_pointer = 15;
+    a.frame_pointer = 14;
+    a.link_register = 3;
+    a.zero_reg = 1;
+    a.int_reg_count = 16;
+    a.fp_reg_count = 0;
+    a.caller_saved_count = 8;
+    for (uint32_t i = 0; i < 8; ++i) a.caller_saved[i] = i + 1;
+    a.callee_saved_count = 4;
+    for (uint32_t i = 0; i < 4; ++i) a.callee_saved[i] = i + 9;
+}
+
+void initToyBackend() {
+    dc_arch_backend_v2& b = g_toyBackend;
+    b.version = DC_ARCH_BACKEND_V2_VERSION;
+    b.name = "dc-toy-backend";
+    b.arch_id = kToyArchId;
+    b.max_insn_bytes = 4;
+    b.min_insn_bytes = 4;
+    b.arch = &g_toyArch;
+    b.user = nullptr;
+    b.decode = &toyDecode;
+    b.format = &toyFormat;
+    b.lift = &toyLift;
+}
+
 // Highest host API this plugin build understands, possibly clamped by
 // the DC_TEST_PLUGIN_API_VERSION test hook (see file header).
 uint32_t declaredApiVersion() {
@@ -167,7 +370,7 @@ DC_PLUGIN_EXPORT const dc_plugin_desc* dc_plugin_get_desc(void) {
         "dc-test-plugin",
         "1.1",
         DC_PLUGIN_CAP_HOST_QUERY | DC_PLUGIN_CAP_PASSES |
-            DC_PLUGIN_CAP_HOOKS,
+            DC_PLUGIN_CAP_HOOKS | DC_PLUGIN_CAP_ARCH_BACKEND,
     };
     desc.api_version = declaredApiVersion();
     return &desc;
@@ -235,6 +438,28 @@ DC_PLUGIN_EXPORT int32_t dc_plugin_init(dc_host_api* host) {
         host->log(host->user, 1, "api v1 negotiated — mutation pass off");
     }
 
+    // v3 arch backend — only when the host negotiated API >= 3 (the
+    // register_arch_backend_v2 field does not exist for v1/v2 plugins).
+    if (host->version >= 3 && host->register_arch_backend_v2) {
+        initToyArch();
+        initToyBackend();
+        const int32_t brc =
+            host->register_arch_backend_v2(host->user, &g_toyBackend);
+        g_backendRc = static_cast<uint64_t>(brc);
+        if (brc == DC_PLUGIN_OK) {
+            g_backendId = kToyArchId;
+            host->log(host->user, 1, "toy arch backend registered");
+        } else {
+            char msg[96];
+            std::snprintf(msg, sizeof msg,
+                          "register_arch_backend_v2 rc=%d", brc);
+            host->log(host->user, 2, msg);
+        }
+    } else {
+        host->log(host->user, 1,
+                  "api < v3 — arch backend registration skipped");
+    }
+
     // Subscribe to every event.
     for (uint32_t ev = 0; ev <= DC_EVENT_TYPE_CHANGED; ++ev) {
         if (host->subscribe_hook(host->user, ev, &onEvent, nullptr) == 0) {
@@ -254,6 +479,8 @@ DC_PLUGIN_EXPORT void dc_plugin_deinit(void) {
     }
     g_host = nullptr;
     g_apiVersion = 0;
+    g_backendRc = UINT64_MAX;
+    g_backendId = 0;
 }
 
 }  // extern "C"
