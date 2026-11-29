@@ -2443,9 +2443,14 @@ private:
     }
 
     // attach variables <fieldlist> <registerlist> ;
-    // Each list is a single name or '[ name ... ]'; entries pair
-    // positionally (field/operand name -> register name). '_' entries in
-    // the register list are skipped.
+    // REAL SLEIGH semantics (v7): the register list is a VALUE TABLE
+    // shared by EVERY field in the field list — the field's decoded
+    // integer value selects the register at that position ('_' entries
+    // are gaps that still occupy a slot). The two lists are therefore
+    // independent lengths (e.g. x86: `attach variables [ r32 reg32
+    // base index ] [ EAX ECX EDX EBX ESP EBP ESI EDI ]`). One
+    // SleighAttachVariables record is stored per field, each carrying
+    // the whole shared table.
     Result<void> parseAttachVars(const Line& open,
                                  const std::vector<std::string>& toks) {
         auto parseNameList = [&](size_t& k,
@@ -2463,19 +2468,23 @@ private:
             return failV(open, "trailing tokens in 'attach variables'");
         if (fields.empty() || regs.empty())
             return failV(open, "'attach variables' lists must be nonempty");
-        if (fields.size() != regs.size())
-            return failV(open, "'attach variables' field/register lists "
-                                  "must have equal length");
-        for (size_t n = 0; n < fields.size(); ++n) {
-            if (fields[n] == "_")
+        for (const auto& f : fields) {
+            if (f == "_")
                 return failV(open, "'_' is not valid in the field list");
-            if (!validName(fields[n]))
-                return failV(open, "invalid field name '" + fields[n] + "'");
-            if (regs[n] == "_") continue;  // gap: no binding
-            if (!validName(regs[n]))
-                return failV(open, "invalid register name '" + regs[n] +
-                                      "'");
-            spec_->varAttach.emplace_back(fields[n], regs[n]);
+            if (!validName(f))
+                return failV(open, "invalid field name '" + f + "'");
+        }
+        for (const auto& g : regs) {
+            if (g != "_" && !validName(g))
+                return failV(open, "invalid register name '" + g + "'");
+        }
+        for (const auto& f : fields) {
+            SleighAttachVariables av;
+            av.field = f;
+            av.regs = regs;  // the whole table binds to this field
+            av.line = open.number;
+            av.file = open.file;
+            spec_->varAttach.push_back(std::move(av));
         }
         return Result<void>::success();
     }
@@ -2615,25 +2624,29 @@ private:
             return Result<void>::success();
         };
 
-        // v3 register binding helpers. A 'reg <field>' operand resolves
-        // to a real SleighRegister by (1) 'attach variables' field->
-        // register mapping (explicit binding wins), then (2) field name
-        // == register name. Additionally, an 'attach variables' entry
-        // ALONE makes the operand a register reference even without the
-        // 'reg' marker — that is the real SLEIGH semantics (fields are
-        // integers unless attached to varnodes). Bound vars take the
-        // register's declared size (clamped to the 16-byte LOAD/STORE
-        // width ceiling); unbound operands keep the v2 synthetic-id +
-        // addrBits/8 behavior.
-        auto attachRegIndex = [&](const std::string& fname) -> int32_t {
-            for (const auto& pr : spec.varAttach)
-                if (pr.first == fname)
-                    return spec.registerIndexByName(pr.second);
-            return -1;
+        // v3/v7 register binding helpers. A 'reg <field>' operand (or
+        // any field with an 'attach variables' binding — attach alone
+        // makes the field a varnode in real SLEIGH) resolves to a real
+        // SleighRegister. v7 INDEXED SEMANTICS: an 'attach variables'
+        // register list is a VALUE TABLE shared by every attached
+        // field; the field's decoded value selects the register at
+        // that position at LIFT time (PCtorVar::regIndexTable). The
+        // LAST 'attach variables' statement for a field wins (real
+        // specs re-attach a field to refine its table, e.g. x86 creg).
+        // Without an attach table the operand binds by name (field
+        // name == register name) or falls back to a synthetic id.
+        // Bound vars take the register's declared size (clamped to the
+        // 16-byte LOAD/STORE width ceiling); indexed vars take the max
+        // size across the resolved table; unbound operands keep the v2
+        // synthetic-id + addrBits/8 behavior.
+        auto attachTableFor = [&](const std::string& fname)
+            -> const std::vector<std::string>* {
+            const std::vector<std::string>* out = nullptr;
+            for (const auto& av : spec.varAttach)
+                if (av.field == fname) out = &av.regs;
+            return out;
         };
         auto regIndexForField = [&](const std::string& fname) -> int32_t {
-            int32_t ri = attachRegIndex(fname);
-            if (ri >= 0) return ri;
             return spec.registerIndexByName(fname);
         };
         auto boundRegSize = [&](int32_t ri) -> uint32_t {
@@ -2702,18 +2715,35 @@ private:
             bool markedReg = std::find(pat->regFields.begin(),
                                        pat->regFields.end(),
                                        fname) != pat->regFields.end();
-            // 'reg <field>' marker: bind by attach-then-name, falling
-            // back to a synthetic id when nothing resolves. 'attach
-            // variables' alone (no marker) also yields a register ref
-            // when the attached register name resolves.
-            int32_t ri = markedReg ? regIndexForField(fname)
-                                   : attachRegIndex(fname);
-            if (markedReg || ri >= 0) {
+            const std::vector<std::string>* table = attachTableFor(fname);
+            // 'reg <field>' marker or an 'attach variables' binding:
+            // the operand is a register reference. With an attach table
+            // the field VALUE indexes it at lift time (v7); otherwise
+            // the operand binds by name or stays synthetic.
+            if (markedReg || table != nullptr) {
                 v.kind = PVarKind::OperandReg;
                 v.sizeBytes = addrBytes;
-                if (ri >= 0) {
-                    v.regIndex = ri;
-                    v.sizeBytes = boundRegSize(ri);
+                if (table != nullptr) {
+                    // Indexed operand: resolve each table entry to a
+                    // spec.registers index now ('_' gaps and unknown
+                    // names stay -1 -> lift-time diagnostic if hit).
+                    v.regIndexTable.reserve(table->size());
+                    uint32_t maxSz = 0;
+                    for (const auto& rn : *table) {
+                        int32_t ri = -1;
+                        if (rn != "_") ri = regIndexForField(rn);
+                        v.regIndexTable.push_back(ri);
+                        if (ri >= 0)
+                            maxSz = std::max<uint32_t>(
+                                maxSz, boundRegSize(ri));
+                    }
+                    if (maxSz != 0) v.sizeBytes = maxSz;
+                } else {
+                    int32_t ri = regIndexForField(fname);
+                    if (ri >= 0) {
+                        v.regIndex = ri;
+                        v.sizeBytes = boundRegSize(ri);
+                    }
                 }
             } else {
                 v.kind = PVarKind::OperandImm;
@@ -3462,10 +3492,12 @@ private:
         bool ok = forEachChild("prototype", [&](const XTok& c) {
             if (c.kind != XKind::Open) return skipOne();
             if (c.name == "input") {
-                return parsePentryList(c, p.intInputs, p.fpInputs);
+                return parsePentryList(c, p.intInputs, p.fpInputs,
+                                       &p.stackArgs);
             }
             if (c.name == "output") {
-                return parsePentryList(c, p.intOutputs, p.fpOutputs);
+                return parsePentryList(c, p.intOutputs, p.fpOutputs,
+                                       nullptr);
             }
             if (c.name == "unaffected") {
                 return parseRegList(c, p.unaffected);
@@ -3483,15 +3515,19 @@ private:
     // <input>/<output>: ordered <pentry> elements. For each pentry the
     // FIRST <register name="R"/> child supplies the register name;
     // storage="hiddenret" pentries are skipped; float classification
-    // comes from storage/metatype/extension == "float".
+    // comes from storage/metatype/extension == "float". `stackOut`,
+    // when non-null (<input> only), collects the offset of each
+    // register-less pentry's first <addr offset="N"> child — the
+    // stack-passed parameter slots (v7, recorded only).
     bool parsePentryList(const XTok& openTok,
                          std::vector<std::string>& ints,
-                         std::vector<std::string>& fps) {
+                         std::vector<std::string>& fps,
+                         std::vector<int64_t>* stackOut) {
         ++pos_;  // consume '<input ...>' / '<output ...>'
         return forEachChild(openTok.name, [&](const XTok& c) {
             if (c.kind != XKind::Open || c.name != "pentry")
                 return skipOne();
-            return parsePentry(c, ints, fps);
+            return parsePentry(c, ints, fps, stackOut);
         });
     }
 
@@ -3499,7 +3535,8 @@ private:
     // <register name> child, skip everything else.
     bool parsePentry(const XTok& c,
                      std::vector<std::string>& ints,
-                     std::vector<std::string>& fps) {
+                     std::vector<std::string>& fps,
+                     std::vector<int64_t>* stackOut) {
         const std::string* storage = attr(c, "storage");
         const std::string* metatype = attr(c, "metatype");
         const std::string* extension = attr(c, "extension");
@@ -3508,6 +3545,7 @@ private:
                        (metatype && *metatype == "float") ||
                        (extension && *extension == "float");
         std::string regName;
+        int64_t addrOffset = -1;
         ++pos_;  // consume '<pentry ...>'
         bool ok = forEachChild("pentry", [&](const XTok& g) {
             if (g.name == "register" && regName.empty()) {
@@ -3516,11 +3554,32 @@ private:
                 // Consume: Empty -> ++pos_, Open -> skip body.
                 return skipOne();
             }
+            if (g.name == "addr" && addrOffset < 0) {
+                if (const std::string* v = attr(g, "offset")) {
+                    uint64_t u;
+                    // <addr offset> may be signed; plain u64 first,
+                    // then a leading-'-' form.
+                    if (parseU64(*v, u) && u <=
+                            static_cast<uint64_t>(INT64_MAX)) {
+                        addrOffset = static_cast<int64_t>(u);
+                    } else if (!v->empty() && (*v)[0] == '-' &&
+                               parseU64(v->substr(1), u) &&
+                               u <= static_cast<uint64_t>(INT64_MAX)) {
+                        addrOffset = -static_cast<int64_t>(u);
+                    }
+                }
+                return skipOne();
+            }
             return skipOne();
         });
         if (!ok) return false;
         if (!isHidden && !regName.empty())
             (isFloat ? fps : ints).push_back(std::move(regName));
+        // Stack-passed parameter slot: a non-hidden pentry with no
+        // register child but an <addr> child. Recorded for <input>
+        // only (stackOut != nullptr); never reaches conv (no model).
+        if (stackOut && !isHidden && regName.empty() && addrOffset >= 0)
+            stackOut->push_back(addrOffset);
         return true;
     }
 

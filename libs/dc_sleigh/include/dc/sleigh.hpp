@@ -152,9 +152,8 @@
 // .sla binary specs, every p-code op not listed above
 // (FLOAT_CEIL/FLOOR/ROUND, CPUI_*, CALLOTHER, MULTIEQUAL, etc. parse as
 // Unknown -> lift diagnostic), space-qualified LOAD/STORE
-// ('space:offset' varnode) forms, non-byte-aligned 'define bitrange'
-// varnodes used inside constructors (recorded; lift diagnostic), and
-// 'define pcodeop'-declared user operations (recorded; lift diagnostic).
+// ('space:offset' varnode) forms, and 'define pcodeop'-declared user
+// operations (recorded; lift diagnostic).
 // The imaginary `define register <name>
 // {...}` / `define register <name> : ...` forms are NOT valid SLEIGH
 // and are rejected like any other unsupported define.
@@ -201,10 +200,11 @@
 //     normal overlapping varnode: such entries are synthesized into
 //     SleighSpec::registers (space/offset/size of the base register)
 //     before constructor finalization, so they resolve everywhere a
-//     register does. NON-byte-aligned entries stay recorded-only: a
-//     constructor referencing one gets a PVarKind::BitRange var and
-//     lift produces a diagnostic (the p-code for bit manipulation is
-//     not modeled).
+//     register does. NON-byte-aligned entries become PVarKind::BitRange
+//     vars and are LOWERED at lift time (v7): reads produce
+//     Extract(base, loBit, sizeBits); writes produce a
+//     read-modify-write Concat/Extract sequence on the base register
+//     (the IR has no bit-insert op — see the v7 conventions below).
 //   define pcodeop name ... ;  Records SleighSpec::pcodeops. A
 //     constructor call `name(args)` whose name matches gets
 //     POp::UserOp (was POp::Unknown): lift diagnostics can now say
@@ -254,13 +254,18 @@
 // TRANSLATED P-CODE -> IR CONVENTIONS (v2/v3, documented approximations)
 // -----------------------------------------------------------------
 //   * Operand fields are values extracted from the token. Fields listed
-//     in a pattern's 'reg' items become register references: when the
-//     spec declares registers, the operand resolves to a REAL register
-//     — by name match (field name == register name), then by 'attach
-//     variables' binding, preferring register-type spaces — and its IR
-//     id is kSleighRegIdBase+index with sizeBytes taken from the
-//     register's declared size. Otherwise it falls back to a synthetic
-//     id (kSleighOperandRegBase + operand index) with addrBits/8 size.
+//     in a pattern's 'reg' items become register references. v7 INDEXED
+//     SEMANTICS: when the field has an 'attach variables' binding, the
+//     register list is a VALUE TABLE shared by every attached field
+//     (real SLEIGH — e.g. x86 `attach variables [ r32 reg32 base index ]
+//     [ EAX ECX ... ]`); the field's decoded value selects the register
+//     at that position. An out-of-range value, a '_' gap, or an
+//     attached name that does not resolve to a register is a lift
+//     DIAGNOSTIC — never a guess at a neighbouring register. Without an
+//     attach binding the operand resolves to a register by name match
+//     (field name == register name), else a synthetic id
+//     (kSleighOperandRegBase + operand index) with addrBits/8 size.
+//     Bound operand vars take the register's declared sizeBytes.
 //     (v6 note: the CallingConv is filled from a parsed .cspec — see
 //     the CSPEC section below; specs without one keep it empty.)
 //     All other operand fields become Imm constants of their extracted
@@ -356,6 +361,21 @@
 //     of scope for v2.
 //   * CALL args: only trailing explicit args are forwarded; p-code
 //     CALLARGS-style varargs are not modeled.
+//   * NON-BYTE-ALIGNED BITRANGE varnodes (v7): a read of a
+//     PVarKind::BitRange var lowers to
+//     Extract(Reg(base), bitLoBit, bitSizeBits) — the same Extract the
+//     SUBPIECE mapping uses, but at BIT granularity. A write
+//     (`bitrange = expr`) lowers to a read-modify-write on the base
+//     register because the IR has no bit-insert op:
+//       base' = Concat( Concat( Extract(base, lo+size, hiBits),
+//                              Extract(expr, 0, size) ),
+//                       Extract(base, 0, lo) )
+//     with zero-width slices omitted (Concat is binary hi:lo). The
+//     inserted value is truncated to `size` bits via Extract; bits
+//     above `size` in `expr` are dropped (documented approximation —
+//     p-code bitrange writes are defined only over the range width).
+//     Unresolvable base registers or out-of-range bit offsets are lift
+//     diagnostics, never silent miscompiles.
 //
 // REGISTER/ABI MODEL (v3)
 // -----------------------
@@ -384,9 +404,9 @@
 //     MIPS32/PPC/TriCore/Xtensa can be consumed without re-parsing.
 //  4. Constructor specificity ordering + multi-token (prefix) ISAs,
 //     top-level 'with' blocks / parameterized 'macro' definitions /
-//     the real five-section constructor syntax, non-byte-aligned
-//     bitrange lowering, 'define pcodeop' semantics, and lift use of
-//     'attach names'/'attach values' tables.
+//     the real five-section constructor syntax, 'define pcodeop'
+//     semantics, lift use of 'attach names'/'attach values' tables,
+//     and stack-passed <addr> pentry support in CallingConv.
 
 #include "dc/arch_backend.hpp"
 #include "dc/result.hpp"
@@ -482,10 +502,13 @@ struct SleighDecode {
 //         varnode's register is flagged isContext.
 //
 //   attach variables <fieldlist> <registerlist> ;
-//       — maps constructor operand/field names to register names
-//         positionally (the real SLEIGH operand->register binding).
-//         Recorded on SleighSpec::varAttach; applied when a pattern's
-//         'reg <field>' operand is resolved.
+//       — maps constructor operand/field names to register VALUE
+//         TABLES (the real SLEIGH operand->register binding): the
+//         register list is shared by every listed field and the
+//         field's decoded integer value selects the entry at that
+//         position ('_' = gap). Recorded on SleighSpec::varAttach;
+//         applied when a pattern's 'reg <field>' operand (or an
+//         attach-bound field) is resolved — see the v7 notes below.
 //
 // 'define bitrange', 'define pcodeop', 'attach names'/'attach values',
 // top-level 'with' blocks, parameterized 'macro name(args) { }'
@@ -554,6 +577,20 @@ struct SleighBitRange {
     std::string registerName;  // base SleighRegister::name
     uint32_t loBit = 0;
     uint32_t sizeBits = 0;
+    size_t line = 0;
+    std::string file;
+};
+
+// `attach variables <fieldlist> <registerlist> ;` — REAL SLEIGH
+// semantics (verified against Ghidra specs like x86's ia.sinc and the
+// sleigh_context doc): the register list is a VALUE TABLE shared by
+// EVERY field in the field list; the field's decoded integer value
+// selects the register at that position ('_' entries are gaps that
+// still occupy a slot). One SleighAttachVariables record is stored per
+// field, each carrying the whole shared table.
+struct SleighAttachVariables {
+    std::string field;
+    std::vector<std::string> regs;  // shared value->register table
     size_t line = 0;
     std::string file;
 };
@@ -670,9 +707,11 @@ enum class PVarKind : uint8_t {
                  // (constructor used the register name as an identifier)
     BitRange,    // NON-byte-aligned 'define bitrange' name: recorded
                  // with the base register index + bit offsets; lift
-                 // produces a diagnostic (bit-manipulation p-code is
-                 // not modeled). Byte-aligned bitranges never reach
-                 // this kind — they are synthesized into `registers`.
+                 // lowers reads to Extract(base, loBit, sizeBits) and
+                 // writes to a read-modify-write Concat/Extract
+                 // sequence on the base register (v7). Byte-aligned
+                 // bitranges never reach this kind — they are
+                 // synthesized into `registers`.
 };
 
 struct PCtorVar {
@@ -686,9 +725,15 @@ struct PCtorVar {
     std::string fieldName;       // Operand*: token field name (value lookup)
     int32_t regIndex = -1;       // OperandReg/Register/BitRange: index
                                  // into SleighSpec::registers
-                                 // (-1 = synthetic / none)
+                                 // (-1 = synthetic / none / indexed)
+    // OperandReg only, v7: non-empty => the operand's DECODED field
+    // value indexes this table of spec.registers indices (one entry
+    // per 'attach variables' register-list slot; -1 = '_' gap or a
+    // name that did not resolve to a register). Empty => fixed
+    // name/attach binding via regIndex or the synthetic id.
+    std::vector<int32_t> regIndexTable;
     // PVarKind::BitRange only: bit offset + width within the base
-    // register named by regIndex (diagnostics / future lowering).
+    // register named by regIndex.
     uint32_t bitLoBit = 0;
     uint32_t bitSizeBits = 0;
 };
@@ -727,6 +772,10 @@ struct SleighCspecProto {
     std::vector<std::string> fpOutputs;   // <output> float-storage regs
     std::vector<std::string> killedByCall;  // <killedbycall> reg names
     std::vector<std::string> unaffected;    // <unaffected> reg names
+    // <input> pentries with an <addr space="stack" offset="N"/> child
+    // and NO <register> child: stack-passed parameter offsets in
+    // document order (v7, recorded only — conv has no stack model).
+    std::vector<int64_t> stackArgs;
     size_t line = 0;         // 1-based XML line of <prototype>
 };
 
@@ -779,9 +828,10 @@ struct SleighSpec {
     std::vector<SleighBitRange> bitranges;
     // 'define pcodeop <name>' user-operation declarations (v5).
     std::vector<std::string> pcodeops;
-    // (operand/field name -> register name) pairs from
-    // 'attach variables <fieldlist> <registerlist> ;'.
-    std::vector<std::pair<std::string, std::string>> varAttach;
+    // 'attach variables' field->shared-register-table bindings (v7;
+    // the field's decoded VALUE indexes the table — see
+    // SleighAttachVariables). Recorded one entry per field.
+    std::vector<SleighAttachVariables> varAttach;
     // 'attach names' / 'attach values' field->table bindings (v5;
     // recorded positionally, unused by lift).
     std::vector<SleighAttachNames> attachNames;
@@ -858,7 +908,10 @@ struct SleighSpec {
 //       <input> / <output>: the ordered <pentry> list. For each pentry
 //       the FIRST <register name="R"/> child is taken (later varnode
 //       children — <addr>, <varnode>, join-piece <addr space="join"
-//       piece1 piece2> — are ignored). A pentry is classified FLOAT
+//       piece1 piece2> — are ignored), EXCEPT <addr offset="N"
+//       space="S"/> which is recorded on SleighCspecProto::stackArgs
+//       (v7 — stack-passed params; CallingConv has no stack-slot
+//       model, so recorded only). A pentry is classified FLOAT
 //       when storage="float" OR metatype="float" OR extension="float";
 //       storage="hiddenret" pentries (the hidden struct-return pointer,
 //       e.g. AArch64 x8) are SKIPPED entirely; everything else is a

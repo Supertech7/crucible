@@ -850,10 +850,16 @@ void testSpacesAndRegisters() {
     CHECK(!s.contexts[0].fields[1].flow);
     CHECK(!s.contexts[0].fields[1].hex);   // 'dec' qualifier
 
-    // attach variables recorded.
+    // attach variables recorded — v7 real semantics: the register list
+    // is a VALUE TABLE shared by every field (dst and src each index
+    // {r0, r1} by their decoded value).
     CHECK(s.varAttach.size() == 2);
-    CHECK(s.varAttach[0].first == "dst" && s.varAttach[0].second == "r0");
-    CHECK(s.varAttach[1].first == "src" && s.varAttach[1].second == "r1");
+    CHECK(s.varAttach[0].field == "dst");
+    CHECK(s.varAttach[0].regs.size() == 2);
+    CHECK(s.varAttach[0].regs[0] == "r0");
+    CHECK(s.varAttach[0].regs[1] == "r1");
+    CHECK(s.varAttach[1].field == "src");
+    CHECK(s.varAttach[1].regs.size() == 2);
 
     // Real-spec style: every define ';'-terminated, glued '=' forms.
     auto rs = dc::sleigh::parseSleighSpec(
@@ -869,17 +875,25 @@ void testSpacesAndRegisters() {
         CHECK(rs.value.registerByName("r1")->offset == 4);
     }
 
-    // Constructor var binding: mov's dst/src operands bind via attach.
+    // Constructor var binding: mov's dst/src operands are INDEXED
+    // register operands (v7) — each carries the resolved
+    // spec.registers table {r0->0, r1->1}; regIndex stays -1.
     const auto* mov = s.constructorByName("mov");
     CHECK(mov != nullptr);
     CHECK(mov->vars.size() == 3);
     CHECK(mov->vars[0].kind == dc::sleigh::PVarKind::OperandReg);
-    CHECK(mov->vars[0].regIndex == 0);          // r0
-    CHECK(mov->vars[0].sizeBytes == 2);         // declared reg size!
-    CHECK(mov->vars[1].regIndex == 1);          // r1
+    CHECK(mov->vars[0].regIndex == -1);         // indexed, not fixed
+    CHECK(mov->vars[0].regIndexTable.size() == 2);
+    CHECK(mov->vars[0].regIndexTable[0] == 0);  // r0
+    CHECK(mov->vars[0].regIndexTable[1] == 1);  // r1
+    CHECK(mov->vars[0].sizeBytes == 2);         // max declared reg size
+    CHECK(mov->vars[1].regIndexTable.size() == 2);
+    CHECK(mov->vars[1].regIndexTable[0] == 0);
+    CHECK(mov->vars[1].regIndexTable[1] == 1);
     CHECK(mov->vars[1].sizeBytes == 2);
     CHECK(mov->vars[2].kind == dc::sleigh::PVarKind::OperandImm);
     CHECK(mov->vars[2].regIndex == -1);
+    CHECK(mov->vars[2].regIndexTable.empty());
 
     // bump: pc referenced directly -> PVarKind::Register var appended.
     const auto* bump = s.constructorByName("bump");
@@ -947,10 +961,12 @@ void testRegisterStatementRejections() {
          "attach names [a] [ \"x\" ;\n"},
         {"attach values bad entry",
          "attach values [a] [ notanint ];\n"},
-        {"attach length mismatch",
-         "define space s size=4;\n"
-         "define s offset=0 size=4 [ r0 ];\n"
-         "attach variables [ a b ] [ r0 ];\n"},
+        // 'attach variables' lists are independent lengths under real
+        // SLEIGH semantics (v7) — this is VALID now, not a mismatch.
+        {"attach missing reg list",
+         "attach variables [ a ] ;\n"},
+        {"attach empty field list",
+         "attach variables [ ] [ r0 ];\n"},
         {"attach missing semi",
          "attach variables [ a ] [ r0 ]\n"},
     };
@@ -971,14 +987,15 @@ void testRegisterLift() {
     if (!r.ok) { std::fprintf(stderr, "spec: %s\n", r.error.c_str()); return; }
     dc::sleigh::SleighBackend backend(r.value);
 
-    // mov: dst=3 src=5 imm=0x1234, op=0 -> dst = src + imm
-    // dst binds to r0 (irId 0x9000, 2 bytes), src to r1 (0x9001).
+    // mov: dst=0 src=1 imm=0x1234, op=0 -> dst = src + imm.
+    // v7: dst/src are INDEXED operands — dst=0 selects r0 (irId
+    // base+0), src=1 selects r1 (base+1) from the shared attach table.
     std::vector<uint8_t> bytes;
-    emitLe(bytes, itypeWord2(0, 3, 5, 0x1234));
+    emitLe(bytes, itypeWord2(0, 0, 1, 0x1234));
     auto dec = backend.decode(bytes, 0x2000);
     CHECK(dec.ok);
     if (!dec.ok) { std::fprintf(stderr, "decode: %s\n", dec.error.c_str()); return; }
-    CHECK(backend.formatDecoded(*dec) == "mov dst=3 src=5 imm=4660");
+    CHECK(backend.formatDecoded(*dec) == "mov dst=0 src=1 imm=4660");
 
     auto lr = backend.liftDecodedResult(*dec);
     CHECK(lr.ok);
@@ -999,8 +1016,9 @@ void testRegisterLift() {
 
     // bump: dst = LOAD(src + imm)  (2-byte load into 2-byte r0);
     //       pc = pc + dst          (direct register references)
+    // dst=0 -> r0, src=1 -> r1 via the indexed attach table.
     std::vector<uint8_t> b2;
-    emitLe(b2, itypeWord2(1, 2, 7, 0x100));
+    emitLe(b2, itypeWord2(1, 0, 1, 0x100));
     auto dec2 = backend.decode(b2, 0x2010);
     CHECK(dec2.ok);
     if (dec2.ok) {
@@ -1503,6 +1521,14 @@ define pattern pu {
   reg a
   reg b
 }
+define pattern ps {
+  token = t
+  fix op = 5
+  field a
+  field b
+  reg a
+  reg b
+}
 define constructor pz {
   t = INT_ADD(a, zf);
 }
@@ -1515,6 +1541,9 @@ define constructor pw {
 }
 define constructor pu {
   t = myop(a, b);
+}
+define constructor ps {
+  zf = INT_AND(a, b);
 }
 )";
 }
@@ -1639,7 +1668,9 @@ void testBitrangePcodeopWith() {
         }
     }
 
-    // pz (op=1): non-aligned bitrange read -> honest diagnostic.
+    // pz (op=1): non-aligned bitrange READ -> v7 Extract lowering.
+    // zf = statusreg[10,1): rhs of INT_ADD is Extract(Reg(statusreg),
+    // loBit=10, bits=1); statusreg is registers[0] -> irId base+0.
     {
         std::vector<uint8_t> bytes;
         emitLe(bytes, v5Word(1, 3, 5));
@@ -1647,10 +1678,65 @@ void testBitrangePcodeopWith() {
         CHECK(dec.ok);
         if (dec.ok) {
             auto lr = be.liftDecodedResult(*dec);
-            CHECK(!lr.ok);
-            if (!lr.ok) {
-                CHECK(lr.error.find("zf") != std::string::npos);
-                CHECK(lr.error.find("bit-range") != std::string::npos);
+            CHECK(lr.ok);
+            if (!lr.ok)
+                std::fprintf(stderr, "pz lift: %s\n", lr.error.c_str());
+            if (lr.ok) {
+                CHECK(lr->stmts.size() == 1);
+                const dc::Expr& rhs = *lr->stmts[0].value->rhs;
+                CHECK(rhs.kind == dc::Expr::Kind::Extract);
+                CHECK(rhs.loBit == 10);
+                CHECK(rhs.bits == 1);
+                CHECK(rhs.lhs->kind == dc::Expr::Kind::Reg);
+                CHECK(rhs.lhs->reg == dc::sleigh::kSleighRegIdBase + 0);
+            }
+        }
+    }
+
+    // ps (op=5): bitrange WRITE `zf = INT_AND(a, b)` -> read-modify-
+    // write on statusreg (base+0, 32 bits): zf is [10,1) so
+    //   statusreg' = Concat(Concat(Extract(base,11,21),
+    //                              Extract(and,0,1)),
+    //                       Extract(base,0,10))
+    {
+        std::vector<uint8_t> bytes;
+        emitLe(bytes, v5Word(5, 3, 5));
+        auto dec = be.decode(bytes, 0x7400);
+        CHECK(dec.ok);
+        if (dec.ok) {
+            auto lr = be.liftDecodedResult(*dec);
+            CHECK(lr.ok);
+            if (!lr.ok)
+                std::fprintf(stderr, "ps lift: %s\n", lr.error.c_str());
+            if (lr.ok) {
+                CHECK(lr->stmts.size() == 1);
+                const dc::Stmt& s = lr->stmts[0];
+                CHECK(s.kind == dc::StmtKind::Assign);
+                CHECK(s.dst == dc::sleigh::kSleighRegIdBase + 0);
+                // Outer Concat: hi = Concat(hiExtract, ins),
+                //               lo = Extract(base, 0, 10).
+                CHECK(s.value->kind == dc::Expr::Kind::Concat);
+                CHECK(s.value->rhs->kind == dc::Expr::Kind::Extract);
+                CHECK(s.value->rhs->loBit == 0);
+                CHECK(s.value->rhs->bits == 10);
+                CHECK(s.value->rhs->lhs->reg ==
+                      dc::sleigh::kSleighRegIdBase + 0);
+                // Inner Concat: hi = Extract(base, 11, 21),
+                //               lo = Extract(and-result, 0, 1).
+                const dc::Expr& hi = *s.value->lhs;
+                CHECK(hi.kind == dc::Expr::Kind::Concat);
+                CHECK(hi.lhs->kind == dc::Expr::Kind::Extract);
+                CHECK(hi.lhs->loBit == 11);
+                CHECK(hi.lhs->bits == 21);
+                CHECK(hi.lhs->lhs->reg ==
+                      dc::sleigh::kSleighRegIdBase + 0);
+                CHECK(hi.rhs->kind == dc::Expr::Kind::Extract);
+                CHECK(hi.rhs->loBit == 0);
+                CHECK(hi.rhs->bits == 1);
+                // The inserted value is INT_AND(a, b) truncated to 1
+                // bit — a Bin And under an Extract.
+                CHECK(hi.rhs->lhs->kind == dc::Expr::Kind::Bin);
+                CHECK(hi.rhs->lhs->binOp == dc::BinOp::And);
             }
         }
     }
@@ -1806,6 +1892,19 @@ void testAttachNamesValuesRejections() {
     CHECK(r2.ok);
     if (r2.ok)
         CHECK(r2.value.attachValues[0].values[0] == 7);
+
+    // v7: 'attach variables' lists are independent lengths — the
+    // register table is shared by every field (real SLEIGH).
+    auto r3 = dc::sleigh::parseSleighSpec(
+        "attach variables [ a b ] [ r0 r1 r2 ];\n");
+    CHECK(r3.ok);
+    if (r3.ok) {
+        CHECK(r3.value.varAttach.size() == 2);
+        CHECK(r3.value.varAttach[0].field == "a");
+        CHECK(r3.value.varAttach[0].regs.size() == 3);
+        CHECK(r3.value.varAttach[1].field == "b");
+        CHECK(r3.value.varAttach[1].regs.size() == 3);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1983,6 +2082,11 @@ void testCspecParse() {
     CHECK(p.unaffected[1] == "s0");
     CHECK(p.killedByCall.size() == 6);
     CHECK(p.killedByCall.back() == "ra");
+    // v7: the register-less <addr offset="0" space="stack"/> input
+    // pentry is recorded as a stack-passed parameter slot (the
+    // CallingConv has no stack model — recorded only).
+    CHECK(p.stackArgs.size() == 1);
+    CHECK(p.stackArgs[0] == 0);
 }
 
 void testCspecRejections() {
@@ -2201,6 +2305,181 @@ void testCspecLiftSmoke() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// v7: 'reg' operands indexed by the encoded field value
+// ('attach variables' register list = shared value->register table)
+// ---------------------------------------------------------------------------
+
+// 4-register space; dst/src share the table {r0 r1 _ r3} — position 2
+// is a '_' gap. `idx` is attached but NOT 'reg'-marked: attach alone
+// still makes it a register operand (real SLEIGH).
+std::string makeIndexedSpec() {
+    return R"(
+define endian = little
+define addrsize = 32
+
+define space register type=register_space size=4;
+define register offset=0 size=4 [ r0 r1 r2 r3 ];
+
+define token t offset=0 size=4 {
+  op  : 8
+  dst : 3
+  src : 3
+  imm : 18
+}
+define token t2 offset=0 size=4 {
+  op  : 8
+  dst : 3
+  idx : 3
+  imm : 18
+}
+
+attach variables [ dst src ] [ r0 r1 _ r3 ];
+attach variables [ idx ] [ r0 r1 r2 ];
+
+define pattern mov {
+  token = t
+  fix op = 1
+  field dst
+  field src
+  field imm
+  reg dst
+  reg src
+}
+define pattern movi {
+  token = t2
+  fix op = 3
+  field dst
+  field idx
+  field imm
+  reg dst
+}
+define constructor mov {
+  dst = INT_ADD(src, imm);
+}
+define constructor movi {
+  dst = INT_ADD(idx, imm);
+}
+)";
+}
+
+uint32_t idxWord(uint32_t op, uint32_t f1, uint32_t f2,
+                 uint32_t imm) {
+    return (op << 24) | (f1 << 21) | (f2 << 18) | (imm & 0x3ffff);
+}
+
+void testIndexedRegOperands() {
+    auto r = dc::sleigh::parseSleighSpec(makeIndexedSpec());
+    CHECK(r.ok);
+    if (!r.ok) { std::fprintf(stderr, "idx spec: %s\n", r.error.c_str()); return; }
+    const auto& s = r.value;
+    dc::sleigh::SleighBackend be(s);
+    const uint32_t B = dc::sleigh::kSleighRegIdBase;
+
+    // mov dst=0 src=1 imm=0x1234 -> r0 = r1 + 0x1234.
+    {
+        std::vector<uint8_t> bytes;
+        emitLe(bytes, idxWord(1, 0, 1, 0x1234));
+        auto dec = be.decode(bytes, 0x8000);
+        CHECK(dec.ok);
+        if (dec.ok) {
+            auto lr = be.liftDecodedResult(*dec);
+            CHECK(lr.ok);
+            if (!lr.ok)
+                std::fprintf(stderr, "mov lift: %s\n", lr.error.c_str());
+            if (lr.ok && lr->stmts.size() == 1) {
+                CHECK(lr->stmts[0].dst == B + 0);   // dst=0 -> r0
+                CHECK(lr->stmts[0].value->kind ==
+                      dc::Expr::Kind::Bin);
+                CHECK(lr->stmts[0].value->binOp == dc::BinOp::Add);
+                CHECK(lr->stmts[0].value->lhs->kind ==
+                      dc::Expr::Kind::Reg);
+                CHECK(lr->stmts[0].value->lhs->reg == B + 1);  // r1
+                CHECK(lr->stmts[0].value->rhs->kind ==
+                      dc::Expr::Kind::Imm);
+                CHECK(lr->stmts[0].value->rhs->imm == 0x1234);
+            }
+        }
+    }
+    // mov dst=3 src=0 -> r3 = r0 + imm (top table slot).
+    {
+        std::vector<uint8_t> bytes;
+        emitLe(bytes, idxWord(1, 3, 0, 7));
+        auto dec = be.decode(bytes, 0x8100);
+        CHECK(dec.ok);
+        if (dec.ok) {
+            auto lr = be.liftDecodedResult(*dec);
+            CHECK(lr.ok);
+            if (lr.ok && lr->stmts.size() == 1) {
+                CHECK(lr->stmts[0].dst == B + 3);   // dst=3 -> r3
+                CHECK(lr->stmts[0].value->lhs->reg == B + 0);  // r0
+            }
+        }
+    }
+    // mov dst=5 -> out-of-range index -> diagnostic, never a guess.
+    {
+        std::vector<uint8_t> bytes;
+        emitLe(bytes, idxWord(1, 5, 0, 0));
+        auto dec = be.decode(bytes, 0x8200);
+        CHECK(dec.ok);
+        if (dec.ok) {
+            auto lr = be.liftDecodedResult(*dec);
+            CHECK(!lr.ok);
+            if (!lr.ok)
+                CHECK(lr.error.find("out of range") != std::string::npos);
+            // Marker fallback stays honest.
+            auto lm = be.liftDecoded(*dec);
+            CHECK(lm.stmts.size() == 1);
+            CHECK(lm.stmts[0].syscallNum ==
+                  dc::sleigh::kSleighUnsupportedSyscall);
+        }
+    }
+    // mov src=2 -> '_' gap in the table -> diagnostic.
+    {
+        std::vector<uint8_t> bytes;
+        emitLe(bytes, idxWord(1, 0, 2, 0));
+        auto dec = be.decode(bytes, 0x8300);
+        CHECK(dec.ok);
+        if (dec.ok) {
+            auto lr = be.liftDecodedResult(*dec);
+            CHECK(!lr.ok);
+            if (!lr.ok)
+                CHECK(lr.error.find("does not resolve") !=
+                      std::string::npos);
+        }
+    }
+    // movi dst=1 idx=2 imm=9 -> r1 = r2 + 9: 'idx' was attached but
+    // never 'reg'-marked — attach alone makes it a register operand.
+    {
+        std::vector<uint8_t> bytes;
+        emitLe(bytes, idxWord(3, 1, 2, 9));
+        auto dec = be.decode(bytes, 0x8400);
+        CHECK(dec.ok);
+        if (dec.ok) {
+            auto lr = be.liftDecodedResult(*dec);
+            CHECK(lr.ok);
+            if (!lr.ok)
+                std::fprintf(stderr, "movi lift: %s\n", lr.error.c_str());
+            if (lr.ok && lr->stmts.size() == 1) {
+                CHECK(lr->stmts[0].dst == B + 1);   // dst=1 -> r1
+                CHECK(lr->stmts[0].value->lhs->reg == B + 2);  // r2
+                CHECK(lr->stmts[0].value->rhs->imm == 9);
+            }
+        }
+    }
+    // movi idx=3 -> out of range for the 3-entry idx table.
+    {
+        std::vector<uint8_t> bytes;
+        emitLe(bytes, idxWord(3, 0, 3, 0));
+        auto dec = be.decode(bytes, 0x8500);
+        CHECK(dec.ok);
+        if (dec.ok) {
+            auto lr = be.liftDecodedResult(*dec);
+            CHECK(!lr.ok);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2232,6 +2511,7 @@ int main() {
     testCspecArchInfo();
     testCspecFileAssociation();
     testCspecLiftSmoke();
+    testIndexedRegOperands();
 
     if (failures == 0) {
         std::printf("sleigh_tests: all checks passed\n");

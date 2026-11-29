@@ -73,19 +73,70 @@ struct TranslateCtx {
 // Register id for a constructor var. OperandReg/Register vars bound to
 // a 'define register' varnode (regIndex >= 0) return that register's
 // real IR id (kSleighRegIdBase+n, listed in ArchInfo::regs); unbound
-// vars keep the v2 synthetic bases. Returns 0 and sets *bad for
-// OperandImm (not a register) and out-of-range indices.
-uint32_t varRegId(const SleighSpec& spec, const ConstructorDef& ctor,
-                  int32_t varIdx, bool& bad) {
+// vars keep the v2 synthetic bases. v7 INDEXED operands
+// (PCtorVar::regIndexTable non-empty): the field's decoded value
+// selects the register — an out-of-range index, a '_' gap, or an
+// attached name that never resolved is a lift diagnostic via cx.fail,
+// NEVER a guess at a neighbouring register. Returns 0 and sets *bad
+// for OperandImm (not a register) and out-of-range indices.
+uint32_t varRegId(TranslateCtx& cx, int32_t varIdx, const PStmt& st,
+                  bool& bad);
+
+// Operand-field value lookup for OperandImm vars.
+const std::pair<std::string, uint64_t>* findOperand(
+    const SleighDecode& d, const std::string& field) {
+    for (const auto& op : d.operands)
+        if (op.first == field) return &op;
+    return nullptr;
+}
+
+uint32_t varRegId(TranslateCtx& cx, int32_t varIdx, const PStmt& st,
+                  bool& bad) {
     bad = false;
     if (varIdx < 0 ||
-        varIdx >= static_cast<int32_t>(ctor.vars.size())) {
+        varIdx >= static_cast<int32_t>(cx.ctor.vars.size())) {
         bad = true;
         return 0;
     }
-    const PCtorVar& v = ctor.vars[static_cast<size_t>(varIdx)];
+    const SleighSpec& spec = cx.spec;
+    const PCtorVar& v = cx.ctor.vars[static_cast<size_t>(varIdx)];
     switch (v.kind) {
         case PVarKind::OperandReg:
+            if (!v.regIndexTable.empty()) {
+                // v7 indexed operand: the decoded field value selects
+                // the register in the 'attach variables' table.
+                const auto* op = findOperand(cx.dec, v.fieldName);
+                if (!op) {
+                    cx.fail(st, "indexed register operand '" + v.fieldName +
+                                   "' has no decoded value");
+                    bad = true;
+                    return 0;
+                }
+                const uint64_t idx = op->second;
+                if (idx >= v.regIndexTable.size()) {
+                    cx.fail(st, "register index " +
+                                   std::to_string(idx) + " for field '" +
+                                   v.fieldName + "' is out of range "
+                                   "(attach table has " +
+                                   std::to_string(v.regIndexTable.size()) +
+                                   " entries)");
+                    bad = true;
+                    return 0;
+                }
+                const int32_t ri = v.regIndexTable[static_cast<size_t>(idx)];
+                if (ri < 0 ||
+                    ri >= static_cast<int32_t>(spec.registers.size())) {
+                    cx.fail(st, "register index " +
+                                   std::to_string(idx) + " for field '" +
+                                   v.fieldName +
+                                   "' does not resolve to a register "
+                                   "('_' gap or unknown name in "
+                                   "'attach variables')");
+                    bad = true;
+                    return 0;
+                }
+                return spec.registers[static_cast<size_t>(ri)].irId;
+            }
             if (v.regIndex >= 0 &&
                 v.regIndex <
                     static_cast<int32_t>(spec.registers.size()))
@@ -106,7 +157,7 @@ uint32_t varRegId(const SleighSpec& spec, const ConstructorDef& ctor,
         case PVarKind::Temp:
             return kSleighTempRegBase + static_cast<uint32_t>(varIdx);
         case PVarKind::OperandImm:
-        case PVarKind::BitRange:  // recorded only; never a register id
+        case PVarKind::BitRange:  // never a plain register id
             bad = true;
             return 0;
     }
@@ -114,12 +165,89 @@ uint32_t varRegId(const SleighSpec& spec, const ConstructorDef& ctor,
     return 0;
 }
 
-// Operand-field value lookup for OperandImm vars.
-const std::pair<std::string, uint64_t>* findOperand(
-    const SleighDecode& d, const std::string& field) {
-    for (const auto& op : d.operands)
-        if (op.first == field) return &op;
-    return nullptr;
+// v7: read lowering for a non-byte-aligned 'define bitrange' var —
+// Extract(baseReg, bitLoBit, bitSizeBits). Fails (diagnostic) when the
+// base register or bit geometry is unusable.
+ExprPtr bitRangeReadExpr(TranslateCtx& cx, const PCtorVar& v,
+                         const PStmt& st) {
+    if (v.regIndex < 0 ||
+        v.regIndex >=
+            static_cast<int32_t>(cx.spec.registers.size())) {
+        cx.fail(st, "bit-range varnode '" + v.name +
+                       "' has no resolvable base register");
+        return nullptr;
+    }
+    const SleighRegister& base =
+        cx.spec.registers[static_cast<size_t>(v.regIndex)];
+    const uint32_t baseBits = base.sizeBytes * 8;
+    if (baseBits == 0 || baseBits > 0xfff0 || v.bitSizeBits == 0 ||
+        v.bitLoBit + v.bitSizeBits > baseBits) {
+        cx.fail(st, "bit-range varnode '" + v.name +
+                       "' bit geometry is out of range for base '" +
+                       base.name + "'");
+        return nullptr;
+    }
+    return Expr::makeExtract(Expr::makeReg(base.irId),
+                             static_cast<int>(v.bitLoBit),
+                             static_cast<int>(v.bitSizeBits));
+}
+
+// v7: write lowering for `bitrange = expr` — read-modify-write on the
+// base register (the IR has no bit-insert op):
+//   base' = Concat( Concat( Extract(base, lo+size, hiBits),
+//                          Extract(expr, 0, size) ),
+//                   Extract(base, 0, lo) )
+// Zero-width slices are omitted. The inserted value is truncated to
+// `size` bits via Extract (documented approximation). Emits the assign
+// stmt(s) into cx.out; returns false on diagnostic.
+bool bitRangeWriteStmt(TranslateCtx& cx, const PStmt& st,
+                       const PCtorVar& v, ExprPtr val) {
+    if (v.regIndex < 0 ||
+        v.regIndex >=
+            static_cast<int32_t>(cx.spec.registers.size())) {
+        cx.fail(st, "bit-range varnode '" + v.name +
+                       "' has no resolvable base register");
+        return false;
+    }
+    const SleighRegister& base =
+        cx.spec.registers[static_cast<size_t>(v.regIndex)];
+    const uint32_t baseBits = base.sizeBytes * 8;
+    if (baseBits == 0 || baseBits > 0xfff0 || v.bitSizeBits == 0 ||
+        v.bitSizeBits > 0xfff0 ||
+        v.bitLoBit + v.bitSizeBits > baseBits) {
+        cx.fail(st, "bit-range varnode '" + v.name +
+                       "' bit geometry is out of range for base '" +
+                       base.name + "'");
+        return false;
+    }
+    ExprPtr baseE = Expr::makeReg(base.irId);
+    // Inserted field: exactly `size` low bits of the value.
+    ExprPtr ins =
+        Expr::makeExtract(std::move(val), 0,
+                          static_cast<int>(v.bitSizeBits));
+    const uint32_t hiLo = v.bitLoBit + v.bitSizeBits;
+    const uint32_t hiBits = baseBits - hiLo;
+    ExprPtr mid;
+    if (hiBits != 0) {
+        mid = Expr::makeConcat(
+            Expr::makeExtract(baseE, static_cast<int>(hiLo),
+                              static_cast<int>(hiBits)),
+            std::move(ins));
+    } else {
+        mid = std::move(ins);
+    }
+    ExprPtr res;
+    if (v.bitLoBit != 0) {
+        res = Expr::makeConcat(
+            std::move(mid),
+            Expr::makeExtract(baseE, 0, static_cast<int>(v.bitLoBit)));
+    } else {
+        res = std::move(mid);
+    }
+    Stmt s = Stmt::makeAssign(base.irId, std::move(res));
+    s.insnAddr = cx.pc;
+    cx.out.stmts.push_back(std::move(s));
+    return true;
 }
 
 ExprPtr translateArg(TranslateCtx& cx, const PArg& a, const PStmt& st,
@@ -131,9 +259,11 @@ ExprPtr varExpr(TranslateCtx& cx, int32_t varIdx, const PStmt& st) {
     const PCtorVar& v = cx.ctor.vars[static_cast<size_t>(varIdx)];
     switch (v.kind) {
         case PVarKind::OperandReg:
-        case PVarKind::Register: {
+        case PVarKind::Register:
+        case PVarKind::Local:
+        case PVarKind::Temp: {
             bool bad;
-            uint32_t id = varRegId(cx.spec, cx.ctor, varIdx, bad);
+            uint32_t id = varRegId(cx, varIdx, st, bad);
             if (bad) {
                 cx.fail(st, "internal: bad register var");
                 return nullptr;
@@ -149,21 +279,10 @@ ExprPtr varExpr(TranslateCtx& cx, int32_t varIdx, const PStmt& st) {
             }
             return Expr::makeImm(static_cast<int64_t>(op->second));
         }
-        case PVarKind::Local:
-        case PVarKind::Temp: {
-            bool bad;
-            uint32_t id = varRegId(cx.spec, cx.ctor, varIdx, bad);
-            if (bad) {
-                cx.fail(st, "internal: bad var index");
-                return nullptr;
-            }
-            return Expr::makeReg(id);
-        }
         case PVarKind::BitRange:
-            cx.fail(st, "bit-range varnode '" + v.name +
-                           "' (non-byte-aligned 'define bitrange') is "
-                           "recorded but not yet lifted");
-            return nullptr;
+            // v7: non-byte-aligned bitrange read -> Extract of the
+            // base register's bit slice.
+            return bitRangeReadExpr(cx, v, st);
     }
     return nullptr;
 }
@@ -622,16 +741,16 @@ void translateStmt(TranslateCtx& cx, const PStmt& st) {
                 return;
             }
             const PCtorVar& v = cx.ctor.vars[static_cast<size_t>(st.dst)];
-            if (v.kind == PVarKind::BitRange) {
-                cx.fail(st, "cannot assign to bit-range varnode '" +
-                               v.name + "' (non-byte-aligned 'define "
-                               "bitrange' is recorded but not lifted)");
-                return;
-            }
             ExprPtr val = translateExpr(cx, st.expr, st, v.sizeBytes, true);
             if (cx.failed() || !val) return;
+            if (v.kind == PVarKind::BitRange) {
+                // v7: write to a non-byte-aligned bitrange ->
+                // read-modify-write on the base register.
+                bitRangeWriteStmt(cx, st, v, std::move(val));
+                return;
+            }
             bool bad;
-            uint32_t id = varRegId(cx.spec, cx.ctor, st.dst, bad);
+            uint32_t id = varRegId(cx, st.dst, st, bad);
             if (bad) {
                 cx.fail(st, "cannot assign to immediate operand '" +
                                v.name + "'");
@@ -648,16 +767,16 @@ void translateStmt(TranslateCtx& cx, const PStmt& st) {
                 return;
             }
             const PCtorVar& v = cx.ctor.vars[static_cast<size_t>(st.dst)];
-            if (v.kind == PVarKind::BitRange) {
-                cx.fail(st, "cannot assign to bit-range varnode '" +
-                               v.name + "' (non-byte-aligned 'define "
-                               "bitrange' is recorded but not lifted)");
-                return;
-            }
             ExprPtr val = translateExpr(cx, st.expr, st, v.sizeBytes, true);
             if (cx.failed() || !val) return;
+            if (v.kind == PVarKind::BitRange) {
+                // v7: write to a non-byte-aligned bitrange ->
+                // read-modify-write on the base register.
+                bitRangeWriteStmt(cx, st, v, std::move(val));
+                return;
+            }
             bool bad;
-            uint32_t id = varRegId(cx.spec, cx.ctor, st.dst, bad);
+            uint32_t id = varRegId(cx, st.dst, st, bad);
             if (bad) {
                 cx.fail(st, "cannot assign to immediate operand '" +
                                v.name + "'");
