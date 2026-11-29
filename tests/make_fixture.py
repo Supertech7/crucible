@@ -1944,6 +1944,86 @@ tabguard_words = [
 text += b"".join(word.to_bytes(4, "little") for word in tabguard_words)
 assert len(text) == TABGUARD_ADDR - TEXT_ADDR + 0x44
 
+# int swdup(int a) { int r = a; switch (a) { case 0: r += 1; break;
+#   case 1: r += 2; break; case 2: case 3: r += 3; break;
+#   default: r = -1; } return r + 100; }
+# Duplicated case targets: table slots 2 and 3 alias the same body block.
+# The representative (case 2, first occurrence) inlines; case 3 stays a
+# `goto` arm whose label retrofits to the shared body's emission position.
+SWDUP_ADDR = 0x1C6C
+SWDUP_CASE0 = SWDUP_ADDR + 0x20   # 0x1c8c
+SWDUP_CASE1 = SWDUP_ADDR + 0x28   # 0x1c94
+SWDUP_CASE23 = SWDUP_ADDR + 0x30  # 0x1c9c  shared by slots 2 and 3
+SWDUP_DEFAULT = SWDUP_ADDR + 0x38  # 0x1ca4
+SWDUP_JOIN = SWDUP_ADDR + 0x40     # 0x1cac
+SWDUP_TABLE = 0x2160
+text += b"\0" * (SWDUP_ADDR - TEXT_ADDR - len(text))
+swdup_words = [
+    sltiu(T0, A0, 4),                                    # 0x1c6c
+    beq(T0, ZERO, SWDUP_DEFAULT - (SWDUP_ADDR + 4)),    # 0x1c70 -> default
+    slli(T1, A0, 2),                                     # 0x1c74
+    lui(T2, SWDUP_TABLE >> 12),                          # 0x1c78  0x2000
+    addi(T2, T2, SWDUP_TABLE & 0xFFF),                   # 0x1c7c  0x2160
+    add(T2, T2, T1),                                     # 0x1c80
+    lw(T3, 0, T2),                                       # 0x1c84
+    jalr(ZERO, T3, 0),                                   # 0x1c88
+    addi(A0, A0, 1),                                     # 0x1c8c  case 0
+    jal(ZERO, SWDUP_JOIN - (SWDUP_ADDR + 0x24)),         # 0x1c90 -> join
+    addi(A0, A0, 2),                                     # 0x1c94  case 1
+    jal(ZERO, SWDUP_JOIN - (SWDUP_ADDR + 0x2C)),         # 0x1c98 -> join
+    addi(A0, A0, 3),                                     # 0x1c9c  case 2/3 shared
+    jal(ZERO, SWDUP_JOIN - (SWDUP_ADDR + 0x34)),         # 0x1ca0 -> join
+    addi(A0, ZERO, -1),                                  # 0x1ca4  default
+    jal(ZERO, SWDUP_JOIN - (SWDUP_ADDR + 0x3C)),         # 0x1ca8 -> join
+    addi(A0, A0, 100),                                   # 0x1cac  join
+    ret(),                                               # 0x1cb0
+]
+text += b"".join(word.to_bytes(4, "little") for word in swdup_words)
+assert len(text) == SWDUP_ADDR - TEXT_ADDR + 0x48
+
+# int swdupm(int a) { switch (a) { case 0: ->F2; case 1: case 2:
+#   if (a >= 0) ->SPOS(+1 ->F2) else ->SNEG(-1 ->F1); default: ->F1 } }
+# F1/F2 are shared tails WITH side effects (stores), so they cannot be
+# tail-folded into returns: the shared body's exits land on TWO distinct
+# non-join blocks (F1 preds {SNEG,DEF}, F2 preds {CASE0,SPOS}), and the
+# join candidates conflict — every occurrence must stay a `goto` arm.
+SWDUPM_ADDR = 0x1CB4
+SWDUPM_CASE0 = SWDUPM_ADDR + 0x20    # 0x1cd4
+SWDUPM_SHARED = SWDUPM_ADDR + 0x28   # 0x1cdc  slots 1 and 2
+SWDUPM_SNEG = SWDUPM_ADDR + 0x2C     # 0x1ce0
+SWDUPM_SPOS = SWDUPM_ADDR + 0x34     # 0x1ce8
+SWDUPM_F1 = SWDUPM_ADDR + 0x3C       # 0x1cf0
+SWDUPM_F2 = SWDUPM_ADDR + 0x48       # 0x1cfc
+SWDUPM_DEFAULT = SWDUPM_ADDR + 0x54  # 0x1d08
+SWDUPM_TABLE = 0x2170
+swdupm_words = [
+    sltiu(T0, A0, 3),                                       # 0x1cb4
+    beq(T0, ZERO, SWDUPM_DEFAULT - (SWDUPM_ADDR + 4)),     # 0x1cb8 -> default
+    slli(T1, A0, 2),                                        # 0x1cbc
+    lui(T2, SWDUPM_TABLE >> 12),                            # 0x1cc0  0x2000
+    addi(T2, T2, SWDUPM_TABLE & 0xFFF),                     # 0x1cc4  0x2170
+    add(T2, T2, T1),                                        # 0x1cc8
+    lw(T3, 0, T2),                                          # 0x1ccc
+    jalr(ZERO, T3, 0),                                      # 0x1cd0
+    addi(A0, ZERO, 10),                                     # 0x1cd4  case 0 -> F2
+    jal(ZERO, SWDUPM_F2 - (SWDUPM_ADDR + 0x24)),            # 0x1cd8
+    bge(A0, ZERO, SWDUPM_SPOS - (SWDUPM_ADDR + 0x28)),      # 0x1cdc  a >= 0 -> SPOS
+    addi(A0, A0, -1),                                       # 0x1ce0  SNEG: r -= 1
+    jal(ZERO, SWDUPM_F1 - (SWDUPM_ADDR + 0x30)),            # 0x1ce4 -> F1
+    addi(A0, A0, 1),                                        # 0x1ce8  SPOS: r += 1
+    jal(ZERO, SWDUPM_F2 - (SWDUPM_ADDR + 0x38)),            # 0x1cec -> F2
+    addi(A0, A0, 100),                                      # 0x1cf0  F1: r += 100
+    sw(A0, 0, SP),                                          # 0x1cf4  *sp = r
+    ret(),                                                  # 0x1cf8
+    addi(A0, A0, 200),                                      # 0x1cfc  F2: r += 200
+    sw(A0, 4, SP),                                          # 0x1d00  sp[1] = r
+    ret(),                                                  # 0x1d04
+    addi(A0, ZERO, -9),                                     # 0x1d08  default -> F1
+    jal(ZERO, SWDUPM_F1 - (SWDUPM_ADDR + 0x58)),            # 0x1d0c
+]
+text += b"".join(word.to_bytes(4, "little") for word in swdupm_words)
+assert len(text) == SWDUPM_ADDR - TEXT_ADDR + 0x5C
+
 # Jump table for switchfn: four case-body addresses, placed in .rodata.
 rodata_words = [SWITCH_CASE0, SWITCH_CASE1, SWITCH_CASE2, SWITCH_CASE3,
                 SWJOIN_CASE0, SWJOIN_CASE1, SWIF_CASE0, SWIF_CASE1]
@@ -2035,6 +2115,15 @@ assert len(rodata) == 0x14C
 rodata += b"".join(w.to_bytes(4, "little") for w in
                    [ADD_ADDR, MAX_ADDR, SUM_ADDR, MAIN_ADDR])
 assert len(rodata) == 0x15C
+# swdup: four slots; slots 2 and 3 alias the shared case-2/3 body.
+rodata += b"\0" * (0x160 - len(rodata))
+rodata += b"".join(w.to_bytes(4, "little") for w in
+                   [SWDUP_CASE0, SWDUP_CASE1, SWDUP_CASE23, SWDUP_CASE23])
+assert len(rodata) == 0x170
+# swdupm: three slots; slots 1 and 2 alias the shared multi-exit body.
+rodata += b"".join(w.to_bytes(4, "little") for w in
+                   [SWDUPM_CASE0, SWDUPM_SHARED, SWDUPM_SHARED])
+assert len(rodata) == 0x17C
 
 
 def align(value, alignment):
@@ -2045,7 +2134,7 @@ def build_elf(path):
     text_off = 0x1000
     rodata_off = align(text_off + len(text), 4)
     symtab_off = align(rodata_off + len(rodata), 4)
-    symtab_size = 93 * 16
+    symtab_size = 95 * 16
     strtab_off = symtab_off + symtab_size
 
     strtab = b"\0add\0max\0sum_to\0main\0wrap\0divzero\0mulhigh\0tail\0ifelse\0loopbreak\0loopcont\0nested\0loopexit\0locals\0keepslot\0byteframe\0rvc\0rvc2\0rvbranch\0idioms\0deadcall\0poke\0switchfn\0computed\0deadstore\0livestore\0callstore\0xblock\0narrow\0udiv\0swjoin\0parr\0fldx\0catb\0swif\0sdiv\0guard\0absld\0rodata\0retu32\0callu32\0msg\0msgld\0parrb\0callmax\0callsum\0mulhu\0mulhsu\0"
@@ -2137,6 +2226,10 @@ def build_elf(path):
     strtab += b"tabone\0"
     name_tabguard = len(strtab)
     strtab += b"tabguard\0"
+    name_swdup = len(strtab)
+    strtab += b"swdup\0"
+    name_swdupm = len(strtab)
+    strtab += b"swdupm\0"
     name_add = 1
     name_max = 5
     name_sum = 9
@@ -2321,6 +2414,8 @@ def build_elf(path):
         (name_tabcall, TABCALL_ADDR, 0x30, 0x12, 1),
         (name_tabone, TABONE_ADDR, 0x30, 0x12, 1),
         (name_tabguard, TABGUARD_ADDR, 0x44, 0x12, 1),
+        (name_swdup, SWDUP_ADDR, 0x48, 0x12, 1),
+        (name_swdupm, SWDUPM_ADDR, 0x5C, 0x12, 1),
     ]
     for index, (name, value, size, info, shndx) in enumerate(symbols):
         struct.pack_into("<IIIBBH", data, symtab_off + index * 16, name, value, size, info, 0, shndx)

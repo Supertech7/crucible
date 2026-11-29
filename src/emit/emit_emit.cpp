@@ -1438,17 +1438,33 @@ private:
 
                     const int nb = static_cast<int>(bodies.size());
                     const int nBlocks = static_cast<int>(fn_.blocks.size());
-                    // Case values may share one target block. Every occurrence
-                    // of a duplicated id must take the armed `goto` path:
-                    // inlining the first occurrence would consume the block
-                    // without recording blockPos_, leaving the later `goto
-                    // L_<addr>` with no label to land on.
+                    // Case values may share one target block. Only the
+                    // FIRST occurrence of a duplicated id may inline: the
+                    // later `case N: goto L_<addr>` arms jump to the label
+                    // retrofitted at the representative's blockPos_ (both
+                    // inline paths record it), so the shared body is still
+                    // emitted exactly once. Emitting it under every label —
+                    // or inlining a non-first occurrence — would consume
+                    // the block repeatedly and corrupt blockPos_.
                     std::unordered_map<int, int> bodyIdCount;
                     for (const auto& b : bodies)
                         if (b.id >= 0) ++bodyIdCount[b.id];
                     std::unordered_set<int> dupBodyIds;
                     for (const auto& [id, cnt] : bodyIdCount)
                         if (cnt > 1) dupBodyIds.insert(id);
+                    // dupLater[i]: bodies[i] is a NON-first occurrence of a
+                    // duplicated id — it stays a pure `goto` arm even when
+                    // the representative inlines.
+                    std::vector<char> dupLater(nb, 0);
+                    {
+                        std::unordered_set<int> seenDup;
+                        for (int i = 0; i < nb; ++i) {
+                            const int id = bodies[i].id;
+                            if (id >= 0 && dupBodyIds.count(id) &&
+                                !seenDup.insert(id).second)
+                                dupLater[i] = 1;
+                        }
+                    }
                     std::vector<char> arm(nb, 0);
                     std::vector<int> fallTarget(nb, -1);
                     std::unordered_map<int, int> idToIdx;
@@ -1456,7 +1472,7 @@ private:
                     for (int i = 0; i < nb; ++i) {
                         const int id = bodies[i].id;
                         if (id < 0 || id == cur || consumed_[id] || stop.count(id) ||
-                            dupBodyIds.count(id) || idToIdx.count(id)) {
+                            dupLater[i] || idToIdx.count(id)) {
                             arm[i] = 1;
                         } else {
                             idToIdx[id] = i;
@@ -1669,7 +1685,7 @@ private:
                                 std::set<int> raw, sinks;
                                 for (int i = 0; i < nb; ++i) {
                                     if (!arm[i] || bodies[i].id < 0 ||
-                                        dupBodyIds.count(bodies[i].id))
+                                        dupLater[i])
                                         continue;
                                     for (int e : exitsOf[i]) {
                                         raw.insert(e);
@@ -1693,7 +1709,7 @@ private:
                             auto viable = [&](int c) {
                                 for (int i = 0; i < nb; ++i) {
                                     if (!arm[i] || bodies[i].id < 0 ||
-                                        dupBodyIds.count(bodies[i].id))
+                                        dupLater[i])
                                         continue;
                                     for (int e : exitsOf[i]) {
                                         if (e != c && !fwdToJoin(e, c))
@@ -1716,11 +1732,13 @@ private:
                             }
                         }
                         for (int i = 0; i < nb && expJoin != -2; ++i) {
-                            // Duplicated ids stay pure gotos: expanding the
-                            // same block under two case labels via emitSeq
-                            // would emit it twice and corrupt blockPos_.
-                            if (!arm[i] || bodies[i].id < 0 ||
-                                dupBodyIds.count(bodies[i].id)) continue;
+                            // Non-first occurrences of a duplicated id stay
+                            // pure gotos: expanding the same block under two
+                            // case labels via emitSeq would emit it twice
+                            // and corrupt blockPos_. The representative's
+                            // blockPos_ is where their `goto L_<addr>` lands.
+                            if (!arm[i] || bodies[i].id < 0 || dupLater[i])
+                                continue;
                             const auto& ex = exitsOf[i];
                             bool ok = ex.empty();
                             if (!ok && expJoin != -1 && !bodyIdSet.count(expJoin)) {

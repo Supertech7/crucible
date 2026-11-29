@@ -224,3 +224,29 @@ set_tests_properties(decompile_swmask PROPERTIES
     FIXTURES_REQUIRED sample_elf
     PASS_REGULAR_EXPRESSION "switch \\(a0 & 7\\).*case E_swmask_0_7:.*default:"
     FAIL_REGULAR_EXPRESSION "goto \\*")
+
+# swdup: table slots 2 and 3 alias the same case body (`case 2: case 3:`
+# grouping). The first occurrence (case 2) inlines; case 3 stays a `goto`
+# arm whose label retrofits to the shared body's emission position — the
+# body is emitted exactly once.
+add_test(NAME decompile_swdup COMMAND $<TARGET_FILE:riscv-decomp> --func swdup ${DC_FIXTURE})
+set_tests_properties(decompile_swdup PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 3: goto L_"
+    FAIL_REGULAR_EXPRESSION "goto \\*|case 2: goto")
+
+add_test(NAME decompile_swdup_body COMMAND $<TARGET_FILE:riscv-decomp> --func swdup ${DC_FIXTURE})
+set_tests_properties(decompile_swdup_body PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "case 2:.*return a0 \\+ 103"
+    FAIL_REGULAR_EXPRESSION "goto \\*")
+
+# swdupm: near-miss — slots 1 and 2 alias a shared body whose exits land
+# on TWO distinct non-join blocks (F1/F2, both with outside predecessors
+# and side effects so they survive tail folding). Every occurrence must
+# stay a `goto` arm; nothing may inline.
+add_test(NAME decompile_swdupm COMMAND $<TARGET_FILE:riscv-decomp> --func swdupm ${DC_FIXTURE})
+set_tests_properties(decompile_swdupm PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 1: goto L_1cdc.*case 2: goto L_1cdc"
+    FAIL_REGULAR_EXPRESSION "goto \\*")
