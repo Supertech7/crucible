@@ -35,11 +35,11 @@ def main():
     args = ap.parse_args()
 
     # 1. Exact pattern over .rodata: "Decompile" sits inside the named
-    #    STT_OBJECT `msg` at 0x2020.
+    #    STT_OBJECT `msg` at 0x3020.
     r = run(args.decomp, ["--search", "44 65 63 6f 6d 70 69 6c 65", args.elf])
     if r.returncode != 0:
         fail("exact search exited %d: %s" % (r.returncode, r.stderr.strip()))
-    if not re.search(r"^0x00002020: 44 65 63 6f 6d 70 69 6c 65 .*\[\.rodata\] msg",
+    if not re.search(r"^0x00003020: 44 65 63 6f 6d 70 69 6c 65 .*\[\.rodata\] msg",
                      r.stdout, re.M):
         fail("exact search missing expected .rodata/msg hit:\n" + r.stdout)
 
@@ -64,7 +64,7 @@ def main():
         fail("--search-in .text produced hits: %r" % r.stdout)
     r = run(args.decomp, ["--search", "44 65 63",
                           "--search-in", ".rodata", args.elf])
-    if r.returncode != 0 or "0x00002020" not in r.stdout:
+    if r.returncode != 0 or "0x00003020" not in r.stdout:
         fail("--search-in .rodata missed the string hit:\n" + r.stdout)
 
     # 4. Unknown section name is a hard error.
@@ -105,11 +105,11 @@ def main():
         fail("bytes: search missing .text/add hit:\n" + r.stdout)
 
     # 9. str: substring over section bytes — "Decompile" sits inside the
-    #    `msg` object at 0x2020; output quotes printable context.
+    #    `msg` object at 0x3020; output quotes printable context.
     r = run(args.decomp, ["--search", 'str:"Decompile"', args.elf])
     if r.returncode != 0:
         fail("str: search exited %d: %s" % (r.returncode, r.stderr.strip()))
-    if not re.search(r'^0x00002020: "Decompile me!" \[\.rodata\] msg',
+    if not re.search(r'^0x00003020: "Decompile me!" \[\.rodata\] msg',
                      r.stdout, re.M):
         fail("str: search missing .rodata/msg hit:\n" + r.stdout)
     # str: without quotes works too; a missing substring exits 0 empty.

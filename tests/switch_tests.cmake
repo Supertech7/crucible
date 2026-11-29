@@ -327,3 +327,32 @@ set_tests_properties(decompile_swchain6n PROPERTIES
     FIXTURES_REQUIRED sample_elf
     PASS_REGULAR_EXPRESSION "swchain6n"
     FAIL_REGULAR_EXPRESSION "switch \\(")
+
+# swmid: NON-LEADER table target. Case 1's table slot points into the
+# MIDDLE of the case-0 block (case 0 falls through into case 1's body
+# with no terminator between), so the raw CFG has no leader at the case-1
+# entry. Recovery must split the host block at the instruction boundary
+# before admitting the arm. The split is semantics-critical: entering at
+# the mid-block address skips case 0's `r += 1`, so case 1 must yield
+# a0 + 102 — NOT the a0 + 103 the fall-through path computes.
+add_test(NAME decompile_swmid COMMAND $<TARGET_FILE:riscv-decomp> --func swmid ${DC_FIXTURE})
+set_tests_properties(decompile_swmid PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 0:.*case 1:.*case 2:.*default:"
+    FAIL_REGULAR_EXPRESSION "goto \\*")
+
+add_test(NAME decompile_swmid_midcase COMMAND $<TARGET_FILE:riscv-decomp> --func swmid ${DC_FIXTURE})
+set_tests_properties(decompile_swmid_midcase PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "case 1:.*return a0 \\+ 102"
+    FAIL_REGULAR_EXPRESSION "case 1:.*return a0 \\+ 103")
+
+# swmidn: near-miss twin — identical layout including the mid-block table
+# target, but the bounds check constrains a1 instead of a0. No attempt can
+# prove the index range, so recovery must refuse: the computed goto
+# survives and no gratuitous block split may appear either.
+add_test(NAME decompile_swmidn COMMAND $<TARGET_FILE:riscv-decomp> --func swmidn ${DC_FIXTURE})
+set_tests_properties(decompile_swmidn PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "goto \\*"
+    FAIL_REGULAR_EXPRESSION "switch \\(")

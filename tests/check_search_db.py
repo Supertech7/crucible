@@ -50,7 +50,7 @@ def main():
 
         # str: finds the .rodata string.
         r = run(args.decomp, "--reproj-search", reproj, "str:Decompile")
-        check(r.returncode == 0 and b"0x00002020" in r.stdout,
+        check(r.returncode == 0 and b"0x00003020" in r.stdout,
               "--reproj-search str: missed the string:\n"
               + r.stdout.decode())
 
@@ -86,16 +86,16 @@ def main():
               and b"0x00001024" not in r.stdout,
               "--search-range did not restrict hits:\n" + r.stdout.decode())
         r = run(args.decomp, "--reproj-search", reproj, "mn:add",
-                "--search-range", "0x2000", "0x2100")
+                "--search-range", "0x3000", "0x3100")
         check(r.returncode == 0 and not r.stdout.strip(),
               "--search-range over non-exec produced insn hits")
         r = run(args.decomp, "--reproj-search", reproj,
-                "str:Decompile", "--search-range", "0x2000", "0x2021")
+                "str:Decompile", "--search-range", "0x3000", "0x3021")
         check(r.returncode == 0 and not r.stdout.strip(),
               "--search-range clipped a str: hit that should fit")
         r = run(args.decomp, "--reproj-search", reproj,
-                "str:Decompile", "--search-range", "0x2010", "0x2030")
-        check(r.returncode == 0 and b"0x00002020" in r.stdout,
+                "str:Decompile", "--search-range", "0x3010", "0x3030")
+        check(r.returncode == 0 and b"0x00003020" in r.stdout,
               "--search-range rejected a str: hit inside the range")
 
         # Error paths.

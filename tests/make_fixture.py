@@ -357,18 +357,22 @@ UARRSET_ADDR = 0x16FA
 IPCALL_ADDR = 0x1706
 ALIASST_ADDR = 0x172A
 WSTEP_ADDR = 0x174A
-GVAR_ADDR = 0x2050
-IARR_ADDR = 0x2060
-UARR_ADDR = 0x2070
-STRHID_ADDR = 0x2040
+# .rodata lives at 0x3000 (was 0x2000): the swmid/swmidn functions appended
+# at the end of .text needed the room — every rodata-derived address below
+# moved up by 0x1000. All uses go through these constants (or `& 0xFFF`,
+# which is base-invariant), so only the definitions change.
+GVAR_ADDR = 0x3050
+IARR_ADDR = 0x3060
+UARR_ADDR = 0x3070
+STRHID_ADDR = 0x3040
 SWOFF_CASE0 = SWOFF_ADDR + 0x24  # 0x15aa
 SWOFF_CASE1 = SWOFF_ADDR + 0x2C  # 0x15b2
 SWOFF_CASE2 = SWOFF_ADDR + 0x34  # 0x15BA
 SWOFF_CASE3 = SWOFF_ADDR + 0x3C  # 0x15C2
 SWOFF_DEFAULT = SWOFF_ADDR + 0x44  # 0x15CA
-SWOFF_TABLE_ADDR = 0x2030
-MSG_ADDR = 0x2020
-RODATA_ADDR = 0x2000
+SWOFF_TABLE_ADDR = 0x3030
+MSG_ADDR = 0x3020
+RODATA_ADDR = 0x3000
 TEXT_ADDR = 0x1000
 
 text_words = [
@@ -1750,7 +1754,7 @@ def auipc(rd, imm20):
 # Two signed guards (`a <s 5`, `a >=s 9`) prove the range jointly — the
 # single-guard parseSwitchBound cannot read either one alone.
 SWGRANGE_ADDR = 0x1A62
-SWGRANGE_TABLE = 0x20E4
+SWGRANGE_TABLE = 0x30E4
 SWGRANGE_DEF = SWGRANGE_ADDR + 0x4C
 swgrange_words = [
     addi(T0, ZERO, 5),                                     # 0x1a64
@@ -1780,7 +1784,7 @@ assert len(text) == SWGRANGE_ADDR - TEXT_ADDR + 0x54
 
 # int swgrangeu(int a) { same shape with unsigned guards (bltu/bgeu). }
 SWGRANGEU_ADDR = 0x1AB6
-SWGRANGEU_TABLE = 0x20F4
+SWGRANGEU_TABLE = 0x30F4
 SWGRANGEU_DEF = SWGRANGEU_ADDR + 0x4C
 swgrangeu_words = [
     addi(T0, ZERO, 5),                                     # 0x1ab8
@@ -1814,7 +1818,7 @@ assert len(text) == SWGRANGEU_ADDR - TEXT_ADDR + 0x54
 # (`target = anchor + *table`), the shape GCC emits for position-independent
 # code. The decompiler must recover absolute targets before table matching.
 SWPIC_ADDR = 0x1B0A
-SWPIC_TABLE = 0x2104
+SWPIC_TABLE = 0x3104
 SWPIC_DEF = SWPIC_ADDR + 0x48
 swpic_words = [
     sltiu(T0, A0, 4),                                      # 0x1b0c  a0 <u 4
@@ -1847,7 +1851,7 @@ assert len(text) == SWPIC_ADDR - TEXT_ADDR + 0x50
 # table needs no range proof — only the (still emitted, redundant) bounds
 # check supplies the default arm.
 SWMASK_ADDR = 0x1B5A
-SWMASK_TABLE = 0x2114
+SWMASK_TABLE = 0x3114
 SWMASK_DEF = SWMASK_ADDR + 0x64
 swmask_words = [
     sltiu(T0, A0, 8),                                     # 0x1b5c  a0 <u 8
@@ -1956,7 +1960,7 @@ SWDUP_CASE1 = SWDUP_ADDR + 0x28   # 0x1c94
 SWDUP_CASE23 = SWDUP_ADDR + 0x30  # 0x1c9c  shared by slots 2 and 3
 SWDUP_DEFAULT = SWDUP_ADDR + 0x38  # 0x1ca4
 SWDUP_JOIN = SWDUP_ADDR + 0x40     # 0x1cac
-SWDUP_TABLE = 0x2160
+SWDUP_TABLE = 0x3160
 text += b"\0" * (SWDUP_ADDR - TEXT_ADDR - len(text))
 swdup_words = [
     sltiu(T0, A0, 4),                                    # 0x1c6c
@@ -1997,7 +2001,7 @@ SWDUPM_SPOS = SWDUPM_ADDR + 0x34     # 0x1ce8
 SWDUPM_F1 = SWDUPM_ADDR + 0x3C       # 0x1cf0
 SWDUPM_F2 = SWDUPM_ADDR + 0x48       # 0x1cfc
 SWDUPM_DEFAULT = SWDUPM_ADDR + 0x54  # 0x1d08
-SWDUPM_TABLE = 0x2170
+SWDUPM_TABLE = 0x3170
 swdupm_words = [
     sltiu(T0, A0, 3),                                       # 0x1cb4
     beq(T0, ZERO, SWDUPM_DEFAULT - (SWDUPM_ADDR + 4)),     # 0x1cb8 -> default
@@ -2054,8 +2058,8 @@ SWCONE_JOIN = SWCONE_ADDR + 0x58     # 0x1d68
 SWCONE_S2C0 = SWCONE_ADDR + 0x7C     # 0x1d8c
 SWCONE_S2C1 = SWCONE_ADDR + 0x84     # 0x1d94
 SWCONE_S2DEF = SWCONE_ADDR + 0x8C    # 0x1d9c
-SWCONE_TABLE = 0x2180
-SWCONE2_TABLE = 0x2190
+SWCONE_TABLE = 0x3180
+SWCONE2_TABLE = 0x3190
 swcone_words = [
     sltiu(T0, A0, 3),                                       # 0x1d10
     beq(T0, ZERO, SWCONE_DEFAULT - (SWCONE_ADDR + 4)),     # 0x1d14 -> default
@@ -2114,8 +2118,8 @@ SWCONEM_JOIN = SWCONEM_ADDR + 0x58    # 0x1dfc
 SWCONEM_S2C0 = SWCONEM_ADDR + 0x7C    # 0x1e20
 SWCONEM_S2C1 = SWCONEM_ADDR + 0x84    # 0x1e28
 SWCONEM_S2DEF = SWCONEM_ADDR + 0x8C   # 0x1e30
-SWCONEM_TABLE = 0x21A0
-SWCONEM2_TABLE = 0x21B0
+SWCONEM_TABLE = 0x31A0
+SWCONEM2_TABLE = 0x31B0
 swconem_words = [
     sltiu(T0, A0, 3),                                       # 0x1da4
     beq(T0, ZERO, SWCONEM_DEFAULT - (SWCONEM_ADDR + 4)),   # 0x1da8 -> default
@@ -2173,7 +2177,7 @@ SWFT_CASE2 = SWFT_ADDR + 0x30    # 0x1e68
 SWFT_C1B2 = SWFT_ADDR + 0x38     # 0x1e70  case1 block2 -> case2 entry
 SWFT_DEFAULT = SWFT_ADDR + 0x40  # 0x1e78
 SWFT_JOIN = SWFT_ADDR + 0x48     # 0x1e80
-SWFT_TABLE = 0x21C0
+SWFT_TABLE = 0x31C0
 text += b"\0" * (SWFT_ADDR - TEXT_ADDR - len(text))
 swft_words = [
     sltiu(T0, A0, 3),                                    # 0x1e38
@@ -2214,7 +2218,7 @@ SWFTM_CASE2 = SWFTM_ADDR + 0x30   # 0x1ec4
 SWFTM_C1B2 = SWFTM_ADDR + 0x38    # 0x1ecc  case1 block2 -> default
 SWFTM_DEFAULT = SWFTM_ADDR + 0x40  # 0x1ed4
 SWFTM_JOIN = SWFTM_ADDR + 0x48    # 0x1edc
-SWFTM_TABLE = 0x21D0
+SWFTM_TABLE = 0x31D0
 text += b"\0" * (SWFTM_ADDR - TEXT_ADDR - len(text))
 swftm_words = [
     sltiu(T0, A0, 3),                                    # 0x1e94
@@ -2327,7 +2331,7 @@ assert len(text) == STRUCTSHARE2_ADDR - TEXT_ADDR + 24
 # reject, so this shape was unrecoverable before the adaptive deep-chain
 # walk. Sized to keep .text below the .rodata section at 0x2000.
 SWCHAIN6_ADDR = 0x1F70
-SWCHAIN6_TABLE = 0x21E0
+SWCHAIN6_TABLE = 0x31E0
 SWCHAIN6_DEF = SWCHAIN6_ADDR + 0x48
 SWCHAIN6_CASE = SWCHAIN6_ADDR + 0x40
 swchain6_words = [
@@ -2382,6 +2386,78 @@ swchain6n_words = [
 ]
 text += b"".join(word.to_bytes(4, "little") for word in swchain6n_words)
 assert len(text) == SWCHAIN6N_ADDR - TEXT_ADDR + 0x44
+
+# int swmid(int a) { int r = a; switch (a) { case 0: r += 1;
+#   /* fallthrough */ case 1: r += 2; break; case 2: r += 4; break;
+#   default: r = -1; } return r + 100; }
+# NON-LEADER table target: case 1's entry (SWMID_CASE1MID) points into the
+# MIDDLE of the case-0 block — case 0's `r += 1` falls through into case
+# 1's `r += 2` with no terminator between, so the CFG sees one block
+# [0x2020..0x202c). Recovery must split that block at the instruction
+# boundary to admit the slot as a case arm.
+SWMID_ADDR = 0x2000
+SWMID_CASE0 = SWMID_ADDR + 0x20    # 0x2020  leader (post-jalr fallthrough)
+SWMID_CASE1MID = SWMID_ADDR + 0x24  # 0x2024  NON-leader: mid-block!
+SWMID_CASE2 = SWMID_ADDR + 0x2C    # 0x202c  leader (post-jal fallthrough)
+SWMID_DEFAULT = SWMID_ADDR + 0x34  # 0x2034
+SWMID_JOIN = SWMID_ADDR + 0x3C     # 0x203c
+SWMID_TABLE = RODATA_ADDR + 0x200  # 0x3200
+swmid_words = [
+    sltiu(T0, A0, 3),                                    # 0x2000  a <u 3
+    beq(T0, ZERO, SWMID_DEFAULT - (SWMID_ADDR + 4)),    # 0x2004 -> default
+    slli(T1, A0, 2),                                     # 0x2008
+    lui(T2, SWMID_TABLE >> 12),                          # 0x200c  0x3000
+    addi(T2, T2, SWMID_TABLE & 0xFFF),                   # 0x2010  0x3200
+    add(T2, T2, T1),                                     # 0x2014
+    lw(T3, 0, T2),                                       # 0x2018
+    jalr(ZERO, T3, 0),                                   # 0x201c  jr t3
+    addi(A0, A0, 1),                                     # 0x2020  case 0: r += 1
+    # NO jump: case 0 falls through into case 1's entry — the mid-block
+    # table target at 0x2024.
+    addi(A0, A0, 2),                                     # 0x2024  case 1: r += 2
+    jal(ZERO, SWMID_JOIN - (SWMID_ADDR + 0x28)),         # 0x2028 -> join
+    addi(A0, A0, 4),                                     # 0x202c  case 2: r += 4
+    jal(ZERO, SWMID_JOIN - (SWMID_ADDR + 0x30)),         # 0x2030 -> join
+    addi(A0, ZERO, -1),                                  # 0x2034  default: r=-1
+    jal(ZERO, SWMID_JOIN - (SWMID_ADDR + 0x38)),         # 0x2038 -> join
+    addi(A0, A0, 100),                                   # 0x203c  join: r + 100
+    ret(),                                               # 0x2040
+]
+text += b"".join(word.to_bytes(4, "little") for word in swmid_words)
+assert len(text) == SWMID_ADDR - TEXT_ADDR + 0x44
+
+# Near-miss twin of swmid: identical layout including the mid-block table
+# target, but the bounds check constrains a1 instead of a0 — no attempt
+# can prove the index range, so recovery must refuse and the computed
+# goto survives (and no gratuitous block split may appear either).
+SWMIDN_ADDR = 0x2044
+SWMIDN_CASE0 = SWMIDN_ADDR + 0x20   # 0x2064
+SWMIDN_CASE1MID = SWMIDN_ADDR + 0x24  # 0x2068  mid-block
+SWMIDN_CASE2 = SWMIDN_ADDR + 0x2C   # 0x2070
+SWMIDN_DEF = SWMIDN_ADDR + 0x34     # 0x2078
+SWMIDN_JOIN = SWMIDN_ADDR + 0x3C    # 0x2080
+SWMIDN_TABLE = RODATA_ADDR + 0x20C  # 0x320C
+swmidn_words = [
+    sltiu(T0, A1, 3),                                    # 0x2044  a1 <u 3 (wrong reg)
+    beq(T0, ZERO, SWMIDN_DEF - (SWMIDN_ADDR + 4)),      # 0x2048 -> default
+    slli(T1, A0, 2),                                     # 0x204c
+    lui(T2, SWMIDN_TABLE >> 12),                         # 0x2050  0x3000
+    addi(T2, T2, SWMIDN_TABLE & 0xFFF),                  # 0x2054  0x320c
+    add(T2, T2, T1),                                     # 0x2058
+    lw(T3, 0, T2),                                       # 0x205c
+    jalr(ZERO, T3, 0),                                   # 0x2060  jr t3
+    addi(A0, A0, 1),                                     # 0x2064  case 0
+    addi(A0, A0, 2),                                     # 0x2068  case 1 (mid-block)
+    jal(ZERO, SWMIDN_JOIN - (SWMIDN_ADDR + 0x28)),       # 0x206c -> join
+    addi(A0, A0, 4),                                     # 0x2070  case 2
+    jal(ZERO, SWMIDN_JOIN - (SWMIDN_ADDR + 0x30)),       # 0x2074 -> join
+    addi(A0, ZERO, -1),                                  # 0x2078  default
+    jal(ZERO, SWMIDN_JOIN - (SWMIDN_ADDR + 0x38)),       # 0x207c -> join
+    addi(A0, A0, 100),                                   # 0x2080  join
+    ret(),                                               # 0x2084
+]
+text += b"".join(word.to_bytes(4, "little") for word in swmidn_words)
+assert len(text) == SWMIDN_ADDR - TEXT_ADDR + 0x44
 
 # Jump table for switchfn: four case-body addresses, placed in .rodata.
 rodata_words = [SWITCH_CASE0, SWITCH_CASE1, SWITCH_CASE2, SWITCH_CASE3,
@@ -2519,6 +2595,15 @@ rodata += b"".join(w.to_bytes(4, "little") for w in [
     SWCHAIN6_DEF, SWCHAIN6_DEF, SWCHAIN6_DEF,
     SWCHAIN6_CASE, SWCHAIN6_CASE, SWCHAIN6_CASE])
 assert len(rodata) == 0x1F8
+# swmid: three slots; slot 1 (case 1) is the mid-block target 0x2024.
+rodata += b"\0" * (0x200 - len(rodata))
+rodata += b"".join(w.to_bytes(4, "little") for w in
+                   [SWMID_CASE0, SWMID_CASE1MID, SWMID_CASE2])
+assert len(rodata) == 0x20C
+# swmidn: same shape pointing into its own body (proof fails regardless).
+rodata += b"".join(w.to_bytes(4, "little") for w in
+                   [SWMIDN_CASE0, SWMIDN_CASE1MID, SWMIDN_CASE2])
+assert len(rodata) == 0x218
 
 
 def align(value, alignment):
@@ -2643,6 +2728,10 @@ def build_elf(path):
     strtab += b"swchain6\0"
     name_swchain6n = len(strtab)
     strtab += b"swchain6n\0"
+    name_swmid = len(strtab)
+    strtab += b"swmid\0"
+    name_swmidn = len(strtab)
+    strtab += b"swmidn\0"
     name_add = 1
     name_max = 5
     name_sum = 9
@@ -2836,6 +2925,8 @@ def build_elf(path):
         (name_bfchain, BFCHAIN_ADDR, 0x50, 0x12, 1),
         (name_swchain6, SWCHAIN6_ADDR, 0x4C, 0x12, 1),
         (name_swchain6n, SWCHAIN6N_ADDR, 0x44, 0x12, 1),
+        (name_swmid, SWMID_ADDR, 0x44, 0x12, 1),
+        (name_swmidn, SWMIDN_ADDR, 0x44, 0x12, 1),
         (name_structshare, STRUCTSHARE_ADDR, 24, 0x12, 1),
         (name_structshare2, STRUCTSHARE2_ADDR, 24, 0x12, 1),
     ]

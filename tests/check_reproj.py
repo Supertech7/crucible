@@ -112,7 +112,7 @@ def main() -> int:
               "--reproj-search mn:add (exact) matched addi")
         s3 = run(args.decomp, "--reproj-search", reproj,
                  "str:Decompile")
-        check(s3.returncode == 0 and b"0x00002020" in s3.stdout,
+        check(s3.returncode == 0 and b"0x00003020" in s3.stdout,
               "--reproj-search str: missed the .rodata string")
         s4 = run(args.decomp, "--reproj-search", reproj, "imm:2")
         check(s4.returncode == 0 and b"0x00001040: addi a0, zero, 2" in s4.stdout,
@@ -129,7 +129,7 @@ def main() -> int:
               and b"0x00001024" not in s6.stdout,
               "--search-range did not restrict --reproj-search hits")
         s7 = run(args.decomp, "--reproj-search", reproj, "mn:add",
-                 "--search-range", "0x2000", "0x2100")
+                 "--search-range", "0x3000", "0x3100")
         check(s7.returncode == 0 and not s7.stdout.strip(),
               "--search-range over .rodata produced insn hits")
         # Error paths: missing db, bad pattern, ELF positional rejected,

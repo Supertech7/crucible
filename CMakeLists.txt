@@ -521,7 +521,7 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME decompile_strref COMMAND $<TARGET_FILE:riscv-decomp> --func strref ${DC_FIXTURE})
     set_tests_properties(decompile_strref PROPERTIES
         FIXTURES_REQUIRED sample_elf
-        PASS_REGULAR_EXPRESSION "char str_2040\\[15\\] = \"Hidden string!\".*uint8_t \\* strref\\(void\\).*return \\(uint8_t \\*\\)\\(str_2040")
+        PASS_REGULAR_EXPRESSION "char str_3040\\[15\\] = \"Hidden string!\".*uint8_t \\* strref\\(void\\).*return \\(uint8_t \\*\\)\\(str_3040")
 
     # gvar is a 4-byte STT_OBJECT accessed only as int32_t: it collapses to
     # a scalar global and references print the bare name.
@@ -933,20 +933,20 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME list_strings COMMAND $<TARGET_FILE:riscv-decomp> --list-strings ${DC_FIXTURE})
     set_tests_properties(list_strings PROPERTIES
         FIXTURES_REQUIRED sample_elf
-        PASS_REGULAR_EXPRESSION "0x2040  \"Hidden string!\"")
+        PASS_REGULAR_EXPRESSION "0x3040  \"Hidden string!\"")
 
     add_test(NAME xrefs_strref COMMAND $<TARGET_FILE:riscv-decomp>
         --xrefs --func strref ${DC_FIXTURE})
     set_tests_properties(xrefs_strref PROPERTIES
         FIXTURES_REQUIRED sample_elf
-        PASS_REGULAR_EXPRESSION "strref @ 0x0000160e:.*str_2040 @ 0x00002040"
+        PASS_REGULAR_EXPRESSION "strref @ 0x0000160e:.*str_3040 @ 0x00003040"
 )
 
     add_test(NAME xrefs_msgld COMMAND $<TARGET_FILE:riscv-decomp>
         --xrefs --func msgld ${DC_FIXTURE})
     set_tests_properties(xrefs_msgld PROPERTIES
         FIXTURES_REQUIRED sample_elf
-        PASS_REGULAR_EXPRESSION "msgld @ 0x00001492:.*msg @ 0x00002020"
+        PASS_REGULAR_EXPRESSION "msgld @ 0x00001492:.*msg @ 0x00003020"
 )
 
     add_test(NAME xrefs_empty COMMAND $<TARGET_FILE:riscv-decomp>
@@ -959,14 +959,14 @@ if(Python3_Interpreter_FOUND)
         --refs msg ${DC_FIXTURE})
     set_tests_properties(refs_msg PROPERTIES
         FIXTURES_REQUIRED sample_elf
-        PASS_REGULAR_EXPRESSION "refs to msg @ 0x00002020:.*msgld @ 0x00001492 -> msg @ 0x00002020"
+        PASS_REGULAR_EXPRESSION "refs to msg @ 0x00003020:.*msgld @ 0x00001492 -> msg @ 0x00003020"
 )
 
     add_test(NAME refs_string COMMAND $<TARGET_FILE:riscv-decomp>
-        --refs str_2040 ${DC_FIXTURE})
+        --refs str_3040 ${DC_FIXTURE})
     set_tests_properties(refs_string PROPERTIES
         FIXTURES_REQUIRED sample_elf
-        PASS_REGULAR_EXPRESSION "refs to str_2040 @ 0x00002040:.*strref @ 0x0000160e -> str_2040 @ 0x00002040"
+        PASS_REGULAR_EXPRESSION "refs to str_3040 @ 0x00003040:.*strref @ 0x0000160e -> str_3040 @ 0x00003040"
 )
 
     add_test(NAME refs_missing COMMAND $<TARGET_FILE:riscv-decomp>
@@ -999,9 +999,9 @@ if(Python3_Interpreter_FOUND)
         WILL_FAIL TRUE)
 
     # zpend's derived-pointer loop sums n bytes from p and returns s + n:
-    # "Decom" = 488 + 5 = 493 = 0x1ed over the msg string at 0x2020.
+    # "Decom" = 488 + 5 = 493 = 0x1ed over the msg string at 0x3020.
     add_test(NAME emulate_zpend COMMAND $<TARGET_FILE:riscv-decomp>
-        --emulate zpend 0x2020 5 ${DC_FIXTURE})
+        --emulate zpend 0x3020 5 ${DC_FIXTURE})
     set_tests_properties(emulate_zpend PROPERTIES
         FIXTURES_REQUIRED sample_elf
         PASS_REGULAR_EXPRESSION "a0 = 0x000001ed")

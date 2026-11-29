@@ -583,6 +583,115 @@ void testDeepChainHeavyGuardRejects() {
     CHECK(!fn.blocks[6].term.isSwitch);
 }
 
+// ---------------------------------------------------------------------------
+// Fixture 6: non-leader table target — slot 1 points strictly inside the
+// "fat" block at 0x1034, an instruction boundary between two of its
+// statements (the shared-tail/fallthrough-into-case shape). The mask-
+// bounded index needs no guard proof, so commitSwitch runs and the
+// leader split must promote 0x1034 to a real case arm.
+//
+//   D  @0x1000: t1 = a0 & 3; t3 = *(0x2000 + t1*4); goto *t3
+//   FAT@0x1030: three assigns (insnAddr 0x1030/0x1034/0x1038) -> j JOIN
+//   B2 @0x1040: return block      DEF @0x1050: return block
+//   JOIN@0x1060: return block
+// Table @0x2000: {DEF, 0x1034, B2, DEF} — DEF is the modal default.
+// ---------------------------------------------------------------------------
+Function makeMidBlockFn(bool withInsnAddr) {
+    Function fn;
+    fn.name = "swmid";
+    fn.address = 0x1000;
+    fn.size = 0x80;
+    fn.hasIndirectJump = true;
+
+    constexpr uint32_t D = 0x1000, FAT = 0x1030, B2 = 0x1040, DEF = 0x1050,
+                       JOIN = 0x1060;
+
+    // Dispatch: mask-bounded index `a0 & 3` (Attempt C, autoDefault).
+    BasicBlock d;
+    d.id = 0; d.start = D; d.end = 0x1010;
+    d.stmts.push_back(Stmt::makeAssign(
+        rv::T1, Expr::makeBin(BinOp::And, Expr::makeReg(rv::A0),
+                              Expr::makeImm(3))));
+    ExprPtr addr = Expr::makeBin(
+        BinOp::Add, Expr::makeImm(0x2000),
+        Expr::makeBin(BinOp::Shl, Expr::makeReg(rv::T1), Expr::makeImm(2)));
+    d.stmts.push_back(Stmt::makeAssign(rv::T3, Expr::makeLoad(addr, 4, true)));
+    d.term.kind = TermKind::IndirectJump;
+    d.term.targetExpr = Expr::makeReg(rv::T3);
+    fn.blocks.push_back(d);
+
+    // The fat block: three straight-line assigns then an unconditional
+    // jump to JOIN. 0x1034 is an instruction boundary mid-block.
+    BasicBlock fat;
+    fat.id = 1; fat.start = FAT; fat.end = B2;
+    for (int i = 0; i < 3; ++i) {
+        Stmt s = Stmt::makeAssign(rv::T0, Expr::makeImm(i));
+        if (withInsnAddr) s.insnAddr = FAT + 4 * i;
+        fat.stmts.push_back(s);
+    }
+    fat.term.kind = TermKind::Jump;
+    fat.term.target = JOIN;
+    fat.succ = {4};
+    fn.blocks.push_back(fat);
+
+    fn.blocks.push_back(retBlock(2, B2));
+    fn.blocks.push_back(retBlock(3, DEF));
+    fn.blocks.push_back(retBlock(4, JOIN));
+    fn.entry = 0;
+    return fn;
+}
+
+void testMidBlockTargetSplits() {
+    const std::vector<uint32_t> words = {0x1050, 0x1034, 0x1040, 0x1050};
+    auto elf = makeTableElf(0x2000, words);
+    auto fn = makeMidBlockFn(true);
+    recoverSwitches(fn, elf);
+
+    const Terminator& t = fn.blocks[0].term;
+    CHECK(t.isSwitch);
+    CHECK(t.switchCases.size() == 2);
+    CHECK(caseValues(t) == (std::set<int64_t>{1, 2}));
+    CHECK(t.switchDefault == 0x1050);
+    // The mid-block target became a real leader: a tail block starts at
+    // 0x1034 and the head ends in an unconditional jump to it.
+    bool foundTail = false;
+    for (const auto& b : fn.blocks)
+        if (b.start == 0x1034) foundTail = true;
+    CHECK(foundTail);
+    // (The head's synthetic Jump may be folded away by simplifyFunction's
+    // dead-store/jump-to-return passes — the leader itself is the proof.)
+    // The case-1 arm targets the tail block.
+    bool case1Tail = false;
+    for (const auto& c : t.switchCases)
+        if (c.first == 1 && c.second == 0x1034) case1Tail = true;
+    CHECK(case1Tail);
+    // Idempotent.
+    recoverSwitches(fn, elf);
+    CHECK(fn.blocks[0].term.switchCases.size() == 2);
+}
+
+// Near-miss: identical layout but the fat block's statements carry no
+// insnAddr provenance — the instruction boundary is unproven, so the
+// split must veto and the whole recovery stays a computed goto.
+void testMidBlockNoProvenanceRejects() {
+    const std::vector<uint32_t> words = {0x1050, 0x1034, 0x1040, 0x1050};
+    auto elf = makeTableElf(0x2000, words);
+    auto fn = makeMidBlockFn(false);
+    recoverSwitches(fn, elf);
+    CHECK(!fn.blocks[0].term.isSwitch);
+}
+
+// Near-miss: the mid-block target lands inside the DISPATCH block
+// itself — the one block a commit can never split (its stmt vectors
+// back the freshness windows). Recovery must veto.
+void testMidBlockProtectedHostRejects() {
+    const std::vector<uint32_t> words = {0x1050, 0x1008, 0x1040, 0x1050};
+    auto elf = makeTableElf(0x2000, words);
+    auto fn = makeMidBlockFn(true);
+    recoverSwitches(fn, elf);
+    CHECK(!fn.blocks[0].term.isSwitch);
+}
+
 }  // namespace
 
 int main() {
@@ -597,6 +706,9 @@ int main() {
     testDeepChainWrongRegRejects();
     testDeepChainBrokenDefaultRejects();
     testDeepChainHeavyGuardRejects();
+    testMidBlockTargetSplits();
+    testMidBlockNoProvenanceRejects();
+    testMidBlockProtectedHostRejects();
     if (failures != 0) {
         std::fprintf(stderr, "%d switch-ranges test(s) failed\n", failures);
         return 1;

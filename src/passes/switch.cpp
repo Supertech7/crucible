@@ -1,5 +1,9 @@
 #include "passes_internal.hpp"
 #include "bounds_dnf.hpp"
+#include "dc/arch_backend.hpp"
+
+#include <optional>
+#include <span>
 
 namespace dc {
 using namespace detail;
@@ -268,9 +272,163 @@ bool collectGuardChainDeep(Function& fn, BasicBlock& dispatch,
 }
 
 
+namespace {
+
+// Cap on block splits recoverSwitches may perform while promoting
+// non-leader table targets. recoverSwitches reserves exactly this much
+// spare capacity in fn.blocks up front, so the push_backs below never
+// reallocate and every BasicBlock*/Terminator&/stmt-vector pointer held
+// across commitSwitch stays valid; targets past the cap keep the old
+// blockAt veto.
+constexpr size_t kMaxLeaderSplits = 256;
+
+// Split the block strictly containing `addr` into a head [start,addr)
+// and a tail [addr,end) at an instruction boundary, making `addr` a
+// block leader. Jump-table entries can point into the middle of a block
+// — shared-tail case entries that fall through into the next case's
+// code are the common shape — and every recovery attempt vetoes on
+// `!blockAt.count(target)`. This is the semantics-preserving fix: the
+// head keeps its statements and gains an unconditional Jump to the
+// tail; the tail inherits the original terminator, successors, and the
+// disasm lines of its instructions.
+//
+// Returns false — leaving the CFG untouched — unless every proof
+// obligation holds:
+//   * `addr` lies strictly inside exactly one block (already a leader,
+//     inside a gap between blocks, or ambiguous overlap all veto),
+//   * the host is not in `prot` — the dispatch block and the guard
+//     blocks a commit is about to collapse, whose stmt vectors back
+//     the live freshness windows,
+//   * every stmt carries a nonzero insnAddr forming a non-decreasing
+//     sequence, and the first stmt at-or-after `addr` starts exactly at
+//     `addr`: the target instruction produced surviving IR. A target at
+//     a stmt-less instruction (nop/fence) or mid-instruction stays
+//     vetoed — conservative, never wrong,
+//   * when the block carries disasm provenance, re-decoding [start,end)
+//     lands exactly on `addr`, ends at `end`, and consumes exactly
+//     disasm.size() instructions — pinning the disasm line split against
+//     the real byte stream.
+bool splitBlockAtLeader(Function& fn, const ProgramView& elf,
+                        const ArchInfo& arch,
+                        std::unordered_map<Addr, int>& blockAt, Addr addr,
+                        const std::unordered_set<const BasicBlock*>& prot) {
+    BasicBlock* host = nullptr;
+    for (auto& b : fn.blocks) {
+        if (addr > b.start && addr < b.end) {
+            if (host) return false;  // overlapping extents: ambiguous
+            host = &b;
+        }
+    }
+    if (!host || prot.count(host)) return false;
+
+    // Locate the statement cut. insnAddr is the producing instruction's
+    // pc (0 = unattributable/synthetic), so a nonzero non-decreasing
+    // sequence with a stmt starting exactly at `addr` proves an
+    // instruction boundary that produced IR.
+    const std::vector<Stmt>& hstmts = host->stmts;
+    size_t cut = hstmts.size();
+    {
+        Addr prev = 0;
+        for (size_t i = 0; i < hstmts.size(); ++i) {
+            const Addr a = hstmts[i].insnAddr;
+            if (a == 0 || (i != 0 && a < prev)) return false;
+            prev = a;
+            if (a >= addr) {
+                if (a != addr) return false;
+                cut = i;
+                break;
+            }
+        }
+        if (cut == hstmts.size()) return false;
+    }
+
+    // Disasm provenance is one line per decoded instruction; re-decode
+    // the host extent to find the line split and re-verify the boundary
+    // against the actual byte stream (same fetch/decode discipline as
+    // buildFunction).
+    size_t headLines = 0;
+    if (!host->disasm.empty()) {
+        const IArchBackend* backend = backendFor(elf.arch());
+        if (!backend) return false;
+        const size_t maxFetch = backend->maxInsnBytes();
+        const size_t minFetch = backend->minInsnBytes();
+        Addr pc = host->start;
+        size_t total = 0;
+        bool hit = false;
+        while (pc < host->end) {
+            std::optional<std::span<const uint8_t>> bytes;
+            size_t want = std::min<size_t>(
+                maxFetch, static_cast<size_t>(host->end - pc));
+            for (; want >= minFetch; --want) {
+                bytes = elf.view(pc, want);
+                if (bytes) break;
+            }
+            if (!bytes || bytes->empty()) return false;
+            const auto dec = backend->decode(*bytes, pc);
+            if (!dec.ok) return false;
+            const uint32_t len = dec->insn.length != 0
+                                     ? dec->insn.length
+                                     : static_cast<uint32_t>(dec->bytes.size());
+            if (len == 0) return false;
+            if (pc == addr) {
+                hit = true;
+            } else if (pc < addr) {
+                ++headLines;
+            } else if (!hit) {
+                return false;  // addr lies inside an instruction
+            }
+            // pc > addr with hit already set: a tail instruction, not
+            // counted toward the head's disasm lines.
+            pc = maskAddr(pc + len, arch.addrBits);
+            ++total;
+        }
+        if (!hit || pc != host->end || total != host->disasm.size())
+            return false;
+    }
+
+    const int tailId = static_cast<int>(fn.blocks.size());
+    BasicBlock tail;
+    tail.id = tailId;
+    tail.start = addr;
+    tail.end = host->end;
+    tail.stmts.assign(
+        std::make_move_iterator(host->stmts.begin() +
+                                static_cast<std::ptrdiff_t>(cut)),
+        std::make_move_iterator(host->stmts.end()));
+    host->stmts.resize(cut);
+    if (!host->disasm.empty()) {
+        tail.disasm.assign(
+            host->disasm.begin() + static_cast<std::ptrdiff_t>(headLines),
+            host->disasm.end());
+        host->disasm.resize(headLines);
+    }
+    tail.term = host->term;
+    tail.succ = host->succ;
+    host->end = addr;
+    Terminator jt;
+    jt.kind = TermKind::Jump;
+    jt.target = addr;
+    host->term = jt;
+    host->succ.assign(1, tailId);
+    blockAt[addr] = tailId;
+    fn.blocks.push_back(std::move(tail));
+    return true;
+}
+
+}  // namespace
+
+
 void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch) {
     std::unordered_map<Addr, int> blockAt;
     for (const auto& b : fn.blocks) blockAt[b.start] = b.id;
+
+    // Leader splits inside commitSwitch push_back into fn.blocks; the
+    // reserve keeps storage stable so no BasicBlock*/Terminator&/stmt
+    // pointer held across a commit dangles (ids are append-only, so
+    // existing succ/id wiring is untouched).
+    if (fn.hasIndirectJump)
+        fn.blocks.reserve(fn.blocks.size() + kMaxLeaderSplits);
+    size_t splitsDone = 0;
 
     bool recoveredAny = false;
     for (auto& block : fn.blocks) {
@@ -310,7 +468,31 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
             target = it->second.second;
             targetDefIdx = it->second.first;
         }
+        // The hop loop only unwraps the terminator's own register chain;
+        // registers INSIDE the resolved expression (a table load's address
+        // operands, the index itself) still name scratch temporaries whose
+        // defs sit earlier in the same block. When the unsubstituted form
+        // does not classify, retry with those registers resolved through
+        // the block's composed environment so classifyTableTarget sees the
+        // folded `base + idx*4` shape — on raw lifted IR the address is
+        // still `Reg(T2)` and classification would otherwise fail until
+        // simplifyFunction ran, which is too late for non-leader table
+        // targets (their host blocks may already be folded). The fallback
+        // keeps the unsubstituted td for every shape that already
+        // classified (resolveSwitchIndex/freshness windows depend on the
+        // exact index expr), and widens the freshness window to the whole
+        // block: the substituted expr observes defs anywhere in it.
         TableDispatch td;
+        if (!classifyTableTarget(target, td, arch)) {
+            if (target) {
+                const auto benv = exprEnvFromStmts(block.stmts, arch);
+                ExprPtr resolved = substRegEnvTainted(target, benv, arch);
+                if (resolved && classifyTableTarget(resolved, td, arch)) {
+                    target = std::move(resolved);
+                    targetDefIdx = 0;
+                }
+            }
+        }
         if (!classifyTableTarget(target, td, arch)) {
             // Not a table load — try the tableless affine form.
             if (tryAffineSwitch(block, defs, blockAt, arch)) recoveredAny = true;
@@ -378,6 +560,37 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                 tgts.push_back(td.offsetTable
                     ? maskAddr(td.anchor + *word, arch.addrBits)
                     : static_cast<Addr>(*word));
+            }
+
+            // Non-leader table targets: a proven slot can point strictly
+            // inside a block (shared-tail case entries that fall through
+            // into the next case's code). Promote such addresses to real
+            // leaders by splitting their host block at the instruction
+            // boundary — semantics-preserving, and the only change needed
+            // for the blockAt checks below to admit them as arms. The
+            // dispatch block and the collapse guards are protected: their
+            // stmt vectors back the freshness windows. Anything
+            // unsplittable keeps the old veto.
+            {
+                std::vector<Addr> uniq = tgts;
+                std::sort(uniq.begin(), uniq.end());
+                uniq.erase(std::unique(uniq.begin(), uniq.end()),
+                           uniq.end());
+                bool needsSplit = false;
+                for (Addr t : uniq)
+                    if (!blockAt.count(t)) { needsSplit = true; break; }
+                if (needsSplit) {
+                    std::unordered_set<const BasicBlock*> prot;
+                    prot.insert(&block);
+                    for (const auto& cg : collapse) prot.insert(cg.first);
+                    for (Addr t : uniq) {
+                        if (splitsDone >= kMaxLeaderSplits) break;
+                        if (blockAt.count(t)) continue;
+                        if (splitBlockAtLeader(fn, elf, arch, blockAt, t,
+                                               prot))
+                            ++splitsDone;
+                    }
+                }
             }
 
             Addr defAddr = defaultAddr;
@@ -454,7 +667,22 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
             if (guard) {
                 int64_t count = 0;
                 bool trueInRange = false;
-                if (parseSwitchBound(guard->term.cond, td.idx, count, trueInRange, arch) &&
+                // The raw lifted guard compares a scratch register
+                // (`sltiu t0, idx, n; beq t0, zero`) — resolve the
+                // condition through the guard's own assignments so the
+                // bound parses before simplifyFunction folds the pair.
+                // Recovery must happen this early: a table target that is
+                // not yet a block leader needs its host block split while
+                // the per-instruction statements (and their insnAddr
+                // provenance) still exist — post-simplify the case bodies
+                // may already be folded into a single return and the split
+                // boundary is unrecoverable.
+                ExprPtr guardCond = guard->term.cond;
+                if (guardCond) {
+                    const auto genv = exprEnvFromStmts(guard->stmts, arch);
+                    guardCond = substRegEnvTainted(guardCond, genv, arch);
+                }
+                if (parseSwitchBound(guardCond, td.idx, count, trueInRange, arch) &&
                     count >= 2 && count <= 1024) {
                     // The edge into this block is the in-range (table) path;
                     // the other edge of the guard is the default.

@@ -153,7 +153,7 @@ void testAnalyzeImported(const ElfFile& elf, const char* path) {
 
     // .rodata carries Data items in the gaps between strings
     {
-        auto range = db.itemsInRange(0x2000, 0x2200);
+        auto range = db.itemsInRange(0x3000, 0x3200);
         CHECK(range);
         if (range) {
             bool sawData = false, sawString = false;
