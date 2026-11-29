@@ -34,12 +34,18 @@
 //   * `crc` is CRC-16/CCITT-FALSE over the significant bytes only —
 //     a cheap prefilter before byte-wise masked comparison.
 //   * `tails` records the values found in wildcarded pointer
-//     positions (hex "0x<addr>" strings) — the raw material for the
-//     tail-reference prefix trie; v1 matching does not consume it.
+//     positions (hex "0x<addr>" strings).
+//   * `tailRefs` (v2) resolves each tail to the bundle-entry index of
+//     the function it points at — kTailRefNone when the target is not
+//     a bundled function or the bundle was built one-entry-at-a-time.
+//     Indices are positional into ResigBundle::entries, so they are
+//     only meaningful within the bundle that produced them.
 //
-// Codec: binary "DCRS" + u32 version(1). Per entry: u8 arch,
+// Codec: binary "DCRS" + u32 version. v1: per entry u8 arch,
 // u32 features, u16 nameLen+name, u32 tailCount + per-tail
 // u16 len+bytes, u16 patLen, pat bytes, mask bytes, u16 crc.
+// v2 appends u32 tailRef per tail (same order). v1 files still load
+// (tailRefs empty); v2 files are rejected by v1-only readers.
 // Caps on load: 1M entries, 4KiB pattern, 1KiB name, 4KiB tails,
 // 512B per tail string.
 //
@@ -53,6 +59,13 @@
 // (entry.arch must equal view.arch()). Signatures are matched as
 // PREFIXES: the pattern covers the function head, so a candidate
 // scores on the overlapping window regardless of total size.
+//
+// Tail references (opt-in via ResigMatchOptions::useTailRefs): after
+// byte-pattern matching, each emitted match is checked for
+// confirmations — a candidate tail value equal to the target-side
+// address where the referenced bundle entry also matched. Hits are
+// reported on ResigMatch::tailHits/tailTotal; they do not alter
+// `score` or filtering.
 
 #include "dc/program_view.hpp"
 #include "dc/result.hpp"
@@ -74,7 +87,14 @@ struct ResigEntry {
     uint16_t crc = 0;                  // CRC-16/CCITT-FALSE over kept bytes
     uint32_t features = 0;             // SigFeature bits (advisory)
     std::vector<std::string> tails;    // pointer values wildcarded out
+    // Parallel to `tails` (same order): bundle-entry index each tail
+    // value points at, or kTailRefNone. Empty when unresolved (v1
+    // bundles, single-entry builds, non-function targets).
+    std::vector<uint32_t> tailRefs;
 };
+
+// tailRefs sentinel: tail value does not reference a bundled entry.
+inline constexpr uint32_t kTailRefNone = 0xFFFFFFFFu;
 
 struct ResigBundle {
     uint32_t version = 1;
@@ -137,6 +157,13 @@ struct ResigMatchOptions {
     size_t maxResults = 128;
     size_t maxFunctions = 0;         // 0 = unlimited
     unsigned maxVerifications = 200000;
+    // When true, spend a second pass resolving tail references:
+    // ResigMatch::tailHits counts how many of the entry's resolved
+    // tailRefs are confirmed by the candidate's own wildcarded
+    // pointer values (a candidate tail equal to an address where the
+    // referenced entry also matched). Default false — pure byte
+    // matching, zero extra cost.
+    bool useTailRefs = false;
 };
 
 struct ResigMatch {
@@ -146,6 +173,11 @@ struct ResigMatch {
     double score = 0;          // matching kept bytes / entry kept bytes
     size_t matchedBytes = 0;
     size_t keptBytes = 0;      // significant bytes in the entry pattern
+    // Tail-reference confirmation (only populated with
+    // ResigMatchOptions::useTailRefs): tailHits of tailTotal resolved
+    // references confirmed by the candidate's pointer values.
+    size_t tailHits = 0;
+    size_t tailTotal = 0;
 };
 
 // Scan every candidate function on `view` (functions() +

@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -196,7 +197,8 @@ void appendHex(std::vector<std::string>& tails, uint64_t v) {
 void maskPattern(Addr fnAddr, const std::vector<uint8_t>& bytes,
                  const std::vector<InsnSpan>& spans,
                  const std::vector<FileRange>& ranges,
-                 std::vector<uint8_t>& mask, std::vector<std::string>& tails) {
+                 std::vector<uint8_t>& mask, std::vector<std::string>& tails,
+                 std::unordered_set<Addr>* tailVals = nullptr) {
     mask.assign(bytes.size(), 0xFF);
 
     // 1) Trailing up-to-4 bytes of every Branch*/Call*/Jump* insn.
@@ -220,6 +222,7 @@ void maskPattern(Addr fnAddr, const std::vector<uint8_t>& bytes,
             if (valueInRanges(v, ranges)) {
                 for (size_t j = o; j < o + 8; ++j) mask[j] = 0;
                 appendHex(tails, v);
+                if (tailVals) tailVals->insert(v);
                 continue;
             }
         }
@@ -228,6 +231,7 @@ void maskPattern(Addr fnAddr, const std::vector<uint8_t>& bytes,
             if (valueInRanges(v, ranges)) {
                 for (size_t j = o; j < o + 4; ++j) mask[j] = 0;
                 appendHex(tails, v);
+                if (tailVals) tailVals->insert(v);
             }
         }
     }
@@ -342,7 +346,8 @@ Result<ResigEntry> buildResigEntryImpl(const ProgramView& view, Addr addr,
 // ---------------------------------------------------------------------------
 
 constexpr char kResigMagic[4] = {'D', 'C', 'R', 'S'};
-constexpr uint32_t kResigVersion = 1;
+constexpr uint32_t kResigVersion = 2;
+constexpr uint32_t kResigMinVersion = 1;
 constexpr size_t kMaxEntries = 1u << 20;
 constexpr size_t kMaxPatLen = 4096;
 constexpr size_t kMaxNameLen = 1024;
@@ -404,10 +409,46 @@ bool entrySerializable(const ResigEntry& e, std::string& why) {
     if (e.tails.size() > kMaxTailCount) { why = "too many tails"; return false; }
     for (const std::string& t : e.tails)
         if (t.size() > kMaxTailLen) { why = "tail over cap"; return false; }
+    if (!e.tailRefs.empty() && e.tailRefs.size() != e.tails.size()) {
+        why = "tailRefs/tails size mismatch";
+        return false;
+    }
     return true;
 }
 
 }  // namespace
+
+// Resolve each entry's wildcarded pointer values (tails, stored as
+// "0x<hex>" strings) to the bundle-entry index of the function they
+// point at. `entryAddrs[i]` is the source address entry i was built
+// from; only tails landing exactly on a bundled function entry
+// resolve — interior/data pointers stay kTailRefNone. Runs once per
+// bundle after all entries exist (indices are positional).
+void resolveTailRefs(std::vector<ResigEntry>& entries,
+                     const std::vector<Addr>& entryAddrs) {
+    std::unordered_map<Addr, uint32_t> addrToIdx;
+    addrToIdx.reserve(entryAddrs.size() * 2);
+    for (size_t i = 0; i < entryAddrs.size() && i < entries.size(); ++i)
+        addrToIdx.emplace(entryAddrs[i], static_cast<uint32_t>(i));
+    for (size_t i = 0; i < entries.size(); ++i) {
+        ResigEntry& e = entries[i];
+        if (e.tails.empty()) continue;
+        e.tailRefs.assign(e.tails.size(), kTailRefNone);
+        for (size_t j = 0; j < e.tails.size(); ++j) {
+            const uint64_t v =
+                std::strtoull(e.tails[j].c_str(), nullptr, 0);
+            auto it = addrToIdx.find(v);
+            if (it != addrToIdx.end()) e.tailRefs[j] = it->second;
+        }
+        // Canonical form: an all-unresolved ref list is stored empty
+        // (matches v1 bundles and single-entry builds; the codec
+        // writes kTailRefNone per tail either way and the loader
+        // normalizes back).
+        if (std::all_of(e.tailRefs.begin(), e.tailRefs.end(),
+                        [](uint32_t r) { return r == kTailRefNone; }))
+            e.tailRefs.clear();
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Public: build
@@ -423,14 +464,17 @@ Result<ResigBundle> buildResig(const ProgramView& view,
                                const ResigBuildOptions& opt) {
     ResigBundle bundle;
     bundle.version = kResigVersion;
+    std::vector<Addr> addrs;
     for (const ViewTarget& t : viewTargets(view, opt.maxFunctions)) {
         const Addr endHint =
             t.size != 0 && t.addr + t.size > t.addr ? t.addr + t.size : 0;
         auto e = buildResigEntryImpl(view, t.addr, endHint, t.name, opt);
         if (!e.ok) continue;  // undecodable heads are skipped, not fatal
         if (keptCount(e.value.mask) < opt.minKeptBytes) continue;
+        addrs.push_back(t.addr);
         bundle.entries.push_back(std::move(e.value));
     }
+    resolveTailRefs(bundle.entries, addrs);
     return Result<ResigBundle>::success(std::move(bundle));
 }
 
@@ -440,6 +484,7 @@ Result<ResigBundle> buildResig(const ProgramView& view,
     ResigBundle bundle;
     bundle.version = kResigVersion;
     std::unordered_set<Addr> seen;
+    std::vector<Addr> addrs;
     for (const SigBuildTarget& t : targets) {
         if (t.addr == 0 || !seen.insert(t.addr).second) continue;
         const Addr endHint =
@@ -447,8 +492,10 @@ Result<ResigBundle> buildResig(const ProgramView& view,
         auto e = buildResigEntryImpl(view, t.addr, endHint, t.name, opt);
         if (!e.ok) continue;
         if (keptCount(e.value.mask) < opt.minKeptBytes) continue;
+        addrs.push_back(t.addr);
         bundle.entries.push_back(std::move(e.value));
     }
+    resolveTailRefs(bundle.entries, addrs);
     return Result<ResigBundle>::success(std::move(bundle));
 }
 
@@ -478,6 +525,12 @@ Result<void> saveResigFile(const std::string& path,
             putU16(b, static_cast<uint16_t>(t.size()));
             b.insert(b.end(), t.begin(), t.end());
         }
+        // v2: one u32 tailRef per tail, parallel order. Entries with
+        // unresolved refs serialize kTailRefNone.
+        for (size_t j = 0; j < e.tails.size(); ++j)
+            putU32(b, e.tailRefs.size() == e.tails.size()
+                          ? e.tailRefs[j]
+                          : kTailRefNone);
         putU16(b, static_cast<uint16_t>(e.bytes.size()));
         b.insert(b.end(), e.bytes.begin(), e.bytes.end());
         b.insert(b.end(), e.mask.begin(), e.mask.end());
@@ -499,8 +552,12 @@ Result<ResigBundle> loadResigFile(const std::string& path) {
     if (data.size() < 8 ||
         std::memcmp(data.data(), kResigMagic, 4) != 0)
         return Result<ResigBundle>::failure(path + ": bad magic");
-    if (static_cast<uint8_t>(data[4]) != kResigVersion || data[5] != 0 ||
-        data[6] != 0 || data[7] != 0)
+    uint32_t fileVersion = 0;
+    for (int i = 0; i < 4; ++i)
+        fileVersion |= static_cast<uint32_t>(
+                           static_cast<uint8_t>(data[4 + i]))
+                       << (8 * i);
+    if (fileVersion < kResigMinVersion || fileVersion > kResigVersion)
         return Result<ResigBundle>::failure(path + ": unsupported version");
 
     Reader r{reinterpret_cast<const uint8_t*>(data.data()) + 8,
@@ -510,7 +567,7 @@ Result<ResigBundle> loadResigFile(const std::string& path) {
         return Result<ResigBundle>::failure(path + ": bad entry count");
 
     ResigBundle bundle;
-    bundle.version = kResigVersion;
+    bundle.version = fileVersion;
     bundle.entries.reserve(std::min<size_t>(count, 4096));
     for (uint32_t i = 0; i < count; ++i) {
         ResigEntry e;
@@ -541,6 +598,23 @@ Result<ResigBundle> loadResigFile(const std::string& path) {
                 return Result<ResigBundle>::failure(
                     path + ": truncated tail " + std::to_string(i));
             e.tails.push_back(std::move(tail));
+        }
+        // v2 records one u32 tailRef per tail; v1 files end the record
+        // after the tail strings (tailRefs stays empty).
+        if (fileVersion >= 2) {
+            e.tailRefs.reserve(ntail);
+            for (uint32_t t = 0; t < ntail; ++t) {
+                uint32_t ref = 0;
+                if (!r.u32(ref))
+                    return Result<ResigBundle>::failure(
+                        path + ": truncated tailRef in entry " +
+                        std::to_string(i));
+                e.tailRefs.push_back(ref);
+            }
+            // All-kTailRefNone is the canonical "unresolved" form.
+            if (std::all_of(e.tailRefs.begin(), e.tailRefs.end(),
+                            [](uint32_t r) { return r == kTailRefNone; }))
+                e.tailRefs.clear();
         }
         if (!r.u16(patLen) || patLen > kMaxPatLen ||
             !r.bytes(e.bytes, patLen) ||
@@ -641,10 +715,20 @@ Result<std::vector<ResigMatch>> matchResig(
     }();
     const std::vector<FileRange> ranges = fileBackedRanges(view);
 
+    // Tail-reference pass only runs when the bundle actually carries
+    // resolved refs — skip the candidate tail-value bookkeeping
+    // otherwise.
+    bool anyTailRefs = false;
+    for (const EntryInfo& i : infos)
+        if (!i.e->tailRefs.empty()) { anyTailRefs = true; break; }
+
     // ---- candidate functions (same enumeration as build/match) ----
     std::vector<ViewTarget> funcs = viewTargets(view, opt.maxFunctions);
 
     std::vector<ResigMatch> matches;
+    // candidate addr -> wildcarded pointer values, kept only for
+    // functions that produced a match (tail-ref confirmation pass).
+    std::unordered_map<Addr, std::unordered_set<Addr>> candTails;
     std::vector<uint32_t> seen(infos.size(), 0);
     uint32_t stamp = 0;
     unsigned verifications = 0;
@@ -665,8 +749,10 @@ Result<std::vector<ResigMatch>> matchResig(
         if (!hd.ok || hd->bytes.empty()) continue;
 
         std::vector<uint8_t> cmask;
-        std::vector<std::string> ctails;  // unused at match time
-        maskPattern(cf.addr, hd->bytes, hd->spans, ranges, cmask, ctails);
+        std::vector<std::string> ctails;
+        std::unordered_set<Addr> ctvals;
+        maskPattern(cf.addr, hd->bytes, hd->spans, ranges, cmask, ctails,
+                    opt.useTailRefs && anyTailRefs ? &ctvals : nullptr);
 
         // Probe keys: the candidate's own first-4-significant-values
         // key plus its raw head u32 — union with the always-checked
@@ -693,6 +779,7 @@ Result<std::vector<ResigMatch>> matchResig(
                 cand.push_back(ei);
             }
         if (cand.empty()) continue;
+        const size_t matchBase = matches.size();
 
         for (uint32_t ei : cand) {
             if (verifications >= opt.maxVerifications) break;
@@ -731,6 +818,8 @@ Result<std::vector<ResigMatch>> matchResig(
             m.keptBytes = info.kept;
             matches.push_back(std::move(m));
         }
+        if (matches.size() > matchBase && !ctvals.empty())
+            candTails.emplace(cf.addr, std::move(ctvals));
         if (verifications >= opt.maxVerifications) break;
     }
 
@@ -739,6 +828,39 @@ Result<std::vector<ResigMatch>> matchResig(
                          if (a.score != b.score) return a.score > b.score;
                          return a.entry < b.entry;
                      });
+
+    // Tail-reference confirmation: entry.tailRefs[j] names the bundle
+    // entry the j-th wildcarded pointer should point at. A reference
+    // is confirmed when the candidate's own wildcarded pointer values
+    // contain an address where that referenced entry also matched.
+    // Runs on the full sorted set (pre-cap) so refs to entries whose
+    // own match ranks below maxResults still confirm.
+    if (opt.useTailRefs && anyTailRefs) {
+        std::unordered_map<uint32_t, std::unordered_set<Addr>> refTargets;
+        for (const ResigMatch& m : matches)
+            refTargets[static_cast<uint32_t>(m.entry)].insert(m.addr);
+        for (ResigMatch& m : matches) {
+            const ResigEntry& e = bundle.entries[m.entry];
+            if (e.tailRefs.empty()) continue;
+            auto ci = candTails.find(m.addr);
+            if (ci == candTails.end()) continue;
+            const size_t n =
+                std::min(e.tailRefs.size(), e.tails.size());
+            for (size_t j = 0; j < n; ++j) {
+                const uint32_t r = e.tailRefs[j];
+                if (r == kTailRefNone) continue;
+                ++m.tailTotal;
+                auto ri = refTargets.find(r);
+                if (ri == refTargets.end()) continue;
+                for (const Addr v : ci->second)
+                    if (ri->second.count(v) != 0) {
+                        ++m.tailHits;
+                        break;
+                    }
+            }
+        }
+    }
+
     if (matches.size() > opt.maxResults) matches.resize(opt.maxResults);
     return Result<std::vector<ResigMatch>>::success(std::move(matches));
 }

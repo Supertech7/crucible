@@ -252,7 +252,7 @@ bool sameEntries(const dc::ResigBundle& x, const dc::ResigBundle& y) {
         const dc::ResigEntry& b = y.entries[i];
         if (a.name != b.name || a.arch != b.arch || a.features != b.features ||
             a.bytes != b.bytes || a.mask != b.mask || a.crc != b.crc ||
-            a.tails != b.tails)
+            a.tails != b.tails || a.tailRefs != b.tailRefs)
             return false;
     }
     return true;
@@ -358,7 +358,7 @@ void testBuildBundle() {
     auto b = dc::buildResig(t.v);
     CHECK(b.ok);
     if (!b.ok) return;
-    CHECK(b.value.version == 1);
+    CHECK(b.value.version == 2);
     CHECK(b.value.entries.size() == 2);
     if (b.value.entries.size() == 2) {
         CHECK(b.value.entries[0].name == "func_a");
@@ -458,10 +458,10 @@ void testCodecMalformed() {
         writeFile(bad, d);
         CHECK(!dc::loadResigFile(bad).ok);
     }
-    // Unsupported version.
+    // Unsupported version (2 is current; 3 must reject).
     {
         auto d = bytes;
-        d[4] = 2;
+        d[4] = 3;
         writeFile(bad, d);
         CHECK(!dc::loadResigFile(bad).ok);
     }
@@ -563,6 +563,107 @@ void testShortCandidate() {
     CHECK(m.value.empty());
 }
 
+// ------------------------------------------------------------------
+// Tail references (codec v2): a caller whose masked pointer window
+// holds the callee's entry address gets tailRefs resolved at build
+// time, and matchResig's useTailRefs pass confirms the reference.
+// The pointer word 0x00001020 decodes as `sh x0,0(x0)` (STORE opcode,
+// funct3=1) so the linear decode survives it.
+// ------------------------------------------------------------------
+void testTailRefs() {
+    StubView v;
+    v.base = 0x1000;
+    // The tail value must equal the callee's entry address AND, seen
+    // as an instruction word inside the caller, decode cleanly. A
+    // 4-aligned address gives low2=00 (illegal); ≡3 mod 4 gives a
+    // 32-bit insn — 0x1003 decodes as `lh x0,0(x0)` (LOAD funct3=1).
+    // So the callee sits unaligned at 0x1003 behind 3 filler bytes.
+    v.mem = {0x13, 0x00, 0x00};
+    const dc::Addr callee = 0x1003;
+    const std::vector<uint8_t> fb = makeFuncB();
+    v.mem.insert(v.mem.end(), fb.begin(), fb.end());
+    const dc::Addr caller = 0x101c;  // 4-aligned, past callee's 24B
+    // caller: 4 nops, pointer word (== callee addr), 2 nops, ret.
+    for (int i = 0; i < 4; ++i) emit32(v.mem, kNop);
+    emit32(v.mem, 0x00001003u);
+    emit32(v.mem, kNop);
+    emit32(v.mem, kNop);
+    emit32(v.mem, iType(0, 1, 0, 0, 0x67));  // jalr x0,0(ra) -> Return
+    v.secs = {mkSec(".text", v.base, v.mem.size(), kAlloc | kExec)};
+    v.syms = {mkSym("caller", caller, 32),
+              mkSym("callee", callee, fb.size())};
+
+    auto b = dc::buildResig(v);
+    CHECK(b.ok);
+    if (!b.ok || b.value.entries.size() != 2) return;
+    CHECK(b.value.version == 2);
+    const dc::ResigEntry& ce = b.value.entries[0];
+    CHECK(ce.tails.size() == 1);
+    if (!ce.tails.empty())
+        CHECK(ce.tails[0] == "0x1003");
+    CHECK(ce.tailRefs.size() == ce.tails.size());
+    if (ce.tailRefs.size() == 1)
+        CHECK(ce.tailRefs[0] == 1);  // callee is entry index 1
+    CHECK(b.value.entries[1].tailRefs.empty());
+
+    // Codec round-trip preserves tailRefs.
+    const std::string path = tmpPath("dc_resig_tailrefs.bin");
+    CHECK(dc::saveResigFile(path, b.value).ok);
+    auto ld = dc::loadResigFile(path);
+    CHECK(ld.ok);
+    if (ld.ok) {
+        CHECK(ld.value.entries.size() == 2);
+        if (ld.value.entries.size() == 2) {
+            CHECK(ld.value.entries[0].tailRefs == ce.tailRefs);
+            CHECK(ld.value.entries[0].tails == ce.tails);
+        }
+    }
+    std::filesystem::remove(path);
+
+    // matchResig without tail refs: fields stay zero.
+    auto m0 = dc::matchResig(v, b.value);
+    CHECK(m0.ok);
+    if (m0.ok && !m0.value.empty()) {
+        CHECK(m0.value.front().tailTotal == 0);
+        CHECK(m0.value.front().tailHits == 0);
+    }
+
+    // With useTailRefs the caller's match confirms its callee ref.
+    dc::ResigMatchOptions opt;
+    opt.useTailRefs = true;
+    auto m = dc::matchResig(v, b.value, opt);
+    CHECK(m.ok);
+    if (!m.ok) return;
+    bool sawCaller = false;
+    for (const dc::ResigMatch& hit : m.value) {
+        if (hit.entry == 0 && hit.addr == caller) {
+            sawCaller = true;
+            CHECK(hit.tailTotal == 1);
+            CHECK(hit.tailHits == 1);
+        }
+        if (hit.entry == 1)
+            CHECK(hit.tailTotal == 0);
+    }
+    CHECK(sawCaller);
+}
+
+// A v1 bundle (no tailRefs on the wire) still loads; entries simply
+// carry empty tailRefs and the tail-ref pass is a no-op.
+void testV1Compat() {
+    const std::string path = tmpPath("dc_resig_v1.bin");
+    // Header + zero entries, version 1.
+    const std::vector<uint8_t> d = {'D', 'C', 'R', 'S', 1, 0, 0, 0,
+                                    0, 0, 0, 0};
+    writeFile(path, d);
+    auto ld = dc::loadResigFile(path);
+    CHECK(ld.ok);
+    if (ld.ok) {
+        CHECK(ld.value.version == 1);
+        CHECK(ld.value.entries.empty());
+    }
+    std::filesystem::remove(path);
+}
+
 }  // namespace
 
 int main() {
@@ -575,6 +676,8 @@ int main() {
     testCodecMalformed();
     testMatch();
     testShortCandidate();
+    testTailRefs();
+    testV1Compat();
     if (failures == 0) {
         std::printf("dc_resig_tests: all checks passed\n");
         return 0;
