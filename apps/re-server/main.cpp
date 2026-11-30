@@ -5,7 +5,7 @@
 //
 //   re-server PROJECT.reproj [--host H] [--port P] [--author ID]
 //           [--max-clients N] [--save-ms N]
-//           [--tls --tls-cert FILE.pfx [--tls-cert-password PW]]
+//           [--tls --tls-cert FILE [--tls-cert-password PW]]
 //
 // The server owns the project db plus its <project>.reops op-log
 // sidecar: on startup it loads the existing sidecar into its engine
@@ -20,13 +20,15 @@
 // dc::CollabClient (the future re-gui sync dock speaks the same
 // protocol). See include/dc/collab_server.hpp for the frame format.
 //
-// TLS status: opt-in via --tls (Windows Schannel, see tls.h/tls.cpp —
-// zero new dependencies). The public listener terminates TLS and pipes
-// plaintext to an inner CollabServer bound to loopback; the op-log
-// protocol inside TLS is byte-identical. Server certs are PKCS#12 (.pfx)
-// bundles with private key (--tls-cert/--tls-cert-password). Plaintext
-// remains the default; a non-loopback plaintext bind still prints a loud
-// warning. On non-Windows platforms --tls fails loudly (no TLS backend).
+// TLS status: opt-in via --tls (Windows Schannel or OpenSSL when the
+// build found it — see tls.h/tls.cpp). The public listener terminates
+// TLS and pipes plaintext to an inner CollabServer bound to loopback;
+// the op-log protocol inside TLS is byte-identical. Server certs are
+// PKCS#12 (.pfx) bundles with private key, or a PEM bundle
+// (cert+key) on OpenSSL builds (--tls-cert/--tls-cert-password).
+// Plaintext remains the default; a non-loopback plaintext bind still
+// prints a loud warning. On builds without a TLS backend --tls fails
+// loudly (no silent plaintext downgrade).
 
 #include "dc/collab.hpp"
 #include "dc/collab_server.hpp"
@@ -60,10 +62,11 @@ void usage() {
         << "                   only recommended without --tls)\n"
         << "  --port P         TCP port (default 0 = ephemeral; the bound\n"
         << "                   port is printed on the listening line)\n"
-        << "  --tls            serve TLS (Windows Schannel) instead of\n"
-        << "                   plaintext TCP; requires --tls-cert\n"
-        << "  --tls-cert F     PKCS#12 (.pfx) server cert+key bundle\n"
-        << "  --tls-cert-password PW   PFX password (default: none)\n"
+        << "  --tls            serve TLS (Schannel/OpenSSL backend) instead\n"
+        << "                   of plaintext TCP; requires --tls-cert\n"
+        << "  --tls-cert F     server cert+key: PKCS#12 (.pfx) bundle, or\n"
+        << "                   PEM bundle (cert [+chain] + key) on OpenSSL\n"
+        << "  --tls-cert-password PW   PFX/PEM-key password (default: none)\n"
         << "  --author ID      server identity in op logs (default\n"
         << "                   're-server')\n"
         << "  --max-clients N  simultaneous client cap (default 32)\n"
@@ -197,7 +200,7 @@ int main(int argc, char** argv) {
     const std::string tlsCert = a.get("tls-cert");
     const std::string tlsPassword = a.get("tls-cert-password");
     if (useTls && tlsCert.empty()) {
-        std::cerr << "error: --tls requires --tls-cert FILE.pfx\n";
+        std::cerr << "error: --tls requires --tls-cert FILE\n";
         return 2;
     }
     if (!useTls &&
@@ -207,7 +210,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // Load the PFX up front so a bad cert fails before the db opens.
+    // Load the cert up front so a bad cert fails before the db opens.
     std::unique_ptr<re_tls::TlsServer> tlsServer;
     if (useTls) {
         auto tls = re_tls::TlsServer::load(tlsCert, tlsPassword);
@@ -233,7 +236,7 @@ int main(int argc, char** argv) {
     }
 
     // The CollabServer always binds loopback: in TLS mode it is the
-    // inner plaintext endpoint the Schannel front-end pipes to; in
+    // inner plaintext endpoint the TLS front-end pipes to; in
     // plaintext mode it IS the public endpoint (--host applies).
     dc::CollabServerOptions innerOpts = opts;
     if (useTls) innerOpts.bindHost = "127.0.0.1";

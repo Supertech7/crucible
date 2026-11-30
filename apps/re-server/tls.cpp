@@ -1,12 +1,16 @@
 // TLS transport for re-server / re-collab — see tls.h for the design.
 //
-// Windows implementation uses Schannel (SSPI, secur32.lib): zero extra
-// dependencies, cert private keys come from a PKCS#12 (.pfx) loaded via
-// PFXImportCertStore into an in-memory certificate store.
+// Two backends, selected at compile time:
+//   _WIN32            -> Schannel (SSPI, secur32): zero extra deps, cert
+//                        private keys come from a PKCS#12 (.pfx) loaded
+//                        via PFXImportCertStore into an in-memory store.
+//   RE_TLS_OPENSSL    -> OpenSSL (defined by CMake when find_package(
+//                        OpenSSL) succeeds on non-Windows): POSIX sockets,
+//                        PKCS#12 or PEM cert+key bundle via --tls-cert.
 //
-// Non-Windows platforms get loud-failure stubs: every public entry point
-// returns an error explaining TLS requires Windows Schannel. There is no
-// silent plaintext fallback.
+// Any other configuration gets loud-failure stubs: every public entry
+// point returns an error explaining no TLS backend is available. There
+// is no silent plaintext fallback.
 
 #include "tls.h"
 
@@ -979,15 +983,842 @@ void TlsClientRelay::stop() {
 
 }  // namespace re_tls
 
-#else  // !_WIN32 — loud-failure stubs
+#elif defined(RE_TLS_OPENSSL)
+
+// ---------------------------------------------------------------------------
+// OpenSSL backend (Linux/macOS/etc.). Same byte-pipe architecture as the
+// Schannel path: TLS wraps the TCP stream transparently in front of the
+// plaintext collab protocol. POSIX sockets + SSL*; the public API in
+// tls.h is unchanged.
+//
+// Certificates: --tls-cert FILE is tried as PKCS#12 first (same .pfx
+// workflow as Windows), then as a PEM bundle containing the server
+// certificate, any chain certificates, and the private key (PKCS#8
+// "PRIVATE KEY" or traditional "RSA/EC PRIVATE KEY"; an encrypted PEM
+// key uses --tls-cert-password via the PEM password callback).
+//
+// Clients verify the server chain against the OpenSSL default trust
+// store (SSL_CERT_FILE / SSL_CERT_DIR honored); --tls-insecure sets
+// SSL_VERIFY_NONE (still fully encrypted, no cert/hostname check).
+// ---------------------------------------------------------------------------
+
+#include <openssl/err.h>
+#include <openssl/pem.h>
+#include <openssl/pkcs12.h>
+#include <openssl/ssl.h>
+#include <openssl/x509_vfy.h>
+
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace re_tls {
+namespace {
+
+// OpenSSL 1.1.0+ has TLS_*_method and min-protocol setters; older 1.0.2
+// falls back to the versioned methods + OP_NO_* options.
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L
+#define RE_TLS_MIN_PROTO(ctx) \
+    SSL_CTX_set_min_proto_version((ctx), TLS1_2_VERSION)
+#define RE_TLS_SERVER_METHOD() TLS_server_method()
+#define RE_TLS_CLIENT_METHOD() TLS_client_method()
+#else
+#define RE_TLS_MIN_PROTO(ctx) \
+    SSL_CTX_set_options((ctx), SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | \
+                        SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1)
+#define RE_TLS_SERVER_METHOD() TLSv1_2_server_method()
+#define RE_TLS_CLIENT_METHOD() TLSv1_2_client_method()
+#endif
+
+// ---------------------------------------------------------------------------
+// Minimal POSIX socket helpers (mirrors the Winsock set above).
+// ---------------------------------------------------------------------------
+
+std::string sockErr(const char* what) {
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "%s: %s (errno %d)", what,
+                  std::strerror(errno), errno);
+    return buf;
+}
+
+// Blocking connect; returns -1 on failure.
+int tcpConnect(const std::string& host, uint16_t port) {
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    addrinfo* res = nullptr;
+    const std::string portStr = std::to_string(port);
+    if (::getaddrinfo(host.c_str(), portStr.c_str(), &hints, &res) != 0) {
+        return -1;
+    }
+    int out = -1;
+    for (addrinfo* ai = res; ai; ai = ai->ai_next) {
+        int s = ::socket(ai->ai_family, ai->ai_socktype,
+                         ai->ai_protocol);
+        if (s < 0) continue;
+        if (::connect(s, ai->ai_addr,
+                      static_cast<socklen_t>(ai->ai_addrlen)) == 0) {
+            const int one = 1;
+            setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            out = s;
+            break;
+        }
+        ::close(s);
+    }
+    ::freeaddrinfo(res);
+    return out;
+}
+
+bool sockSendAll(int s, const char* data, size_t n) {
+    size_t sent = 0;
+    while (sent < n) {
+        const ssize_t w = ::send(s, data + sent, n - sent, 0);
+        if (w <= 0) return false;
+        sent += static_cast<size_t>(w);
+    }
+    return true;
+}
+
+// Blocking recv wrapper: >0 bytes, 0 = peer closed, -1 = error.
+int sockRecv(int s, char* buf, size_t n) {
+    const ssize_t r = ::recv(s, buf, n, 0);
+    if (r == 0) return 0;
+    if (r < 0) return -1;
+    return static_cast<int>(r);
+}
+
+void sockClose(int& s) {
+    if (s >= 0) {
+        ::close(s);
+        s = -1;
+    }
+}
+
+void sockShutdown(int s, int how) {
+    if (s >= 0) ::shutdown(s, how);
+}
+
+// ---------------------------------------------------------------------------
+// TLS session wrapper. One per connection; SSL_read (tlsToPlain thread)
+// and SSL_write (plainToTls thread) run concurrently on the same SSL* —
+// OpenSSL 1.1.0+ explicitly supports one concurrent reader and one
+// concurrent writer per SSL object, so no extra locking is needed (and a
+// single mutex would deadlock: a blocked SSL_read must not stall
+// SSL_write).
+// ---------------------------------------------------------------------------
+
+struct TlsConn {
+    int sock = -1;    // TLS-facing socket
+    SSL* ssl = nullptr;
+    bool isServer = false;
+
+    ~TlsConn() { close(); }
+
+    void close() {
+        // No SSL_shutdown here: sendCloseNotify() is the explicit
+        // best-effort path (mirrors the Schannel backend, where
+        // ~TlsConn also skips close_notify).
+        if (ssl) {
+            SSL_free(ssl);
+            ssl = nullptr;
+        }
+        sockClose(sock);
+    }
+
+    bool handshake() {
+        if (!ssl) return false;
+        const int rc = isServer ? SSL_accept(ssl) : SSL_connect(ssl);
+        if (rc == 1) return true;
+        std::fprintf(stderr, "tls: %s handshake failed (%s)\n",
+                     isServer ? "server" : "client",
+                     isServer ? "SSL_accept" : "SSL_connect");
+        return false;
+    }
+
+    // Appends decrypted bytes to `out`. Returns bytes appended this call,
+    // 0 on clean TLS close_notify/TCP EOF, -1 on error.
+    int readPlain(std::vector<uint8_t>& out) {
+        const size_t base = out.size();
+        std::vector<uint8_t> tmp(16384);
+        const int r = SSL_read(ssl, tmp.data(),
+                               static_cast<int>(tmp.size()));
+        if (r > 0) {
+            out.insert(out.end(), tmp.begin(), tmp.begin() + r);
+            return static_cast<int>(out.size() - base);
+        }
+        const int err = SSL_get_error(ssl, r);
+        if (err == SSL_ERROR_ZERO_RETURN) {
+            return out.size() > base
+                       ? static_cast<int>(out.size() - base)
+                       : 0;
+        }
+        if (err == SSL_ERROR_SYSCALL && r == 0) {
+            // TCP EOF without close_notify: legal in TLS, treat as end
+            // of stream (same as the Schannel backend).
+            return out.size() > base
+                       ? static_cast<int>(out.size() - base)
+                       : 0;
+        }
+        // SSL_ERROR_SSL / WANT_* (shouldn't happen on blocking sockets)
+        // / SYSCALL with errno: hard error.
+        return -1;
+    }
+
+    bool writeAll(const uint8_t* data, size_t n) {
+        size_t off = 0;
+        while (off < n) {
+            const size_t chunk = std::min(n - off, static_cast<size_t>(1u << 20));
+            const int w = SSL_write(ssl, data + off,
+                                    static_cast<int>(chunk));
+            if (w <= 0) return false;
+            off += static_cast<size_t>(w);
+        }
+        return true;
+    }
+
+    // Best-effort TLS close_notify; errors ignored (socket closes anyway).
+    void sendCloseNotify() {
+        if (ssl) SSL_shutdown(ssl);
+    }
+};
+
+// Bidirectional pipe between a TlsConn and a plain socket. Returns when
+// both directions are done; closes the plain socket. ~TlsConn closes the
+// TLS socket + SSL object.
+void runPipe(TlsConn& c, int plain) {
+    std::thread tlsToPlain([&] {
+        std::vector<uint8_t> buf;
+        for (;;) {
+            buf.clear();
+            const int n = c.readPlain(buf);
+            if (n <= 0) break;
+            if (!sockSendAll(plain,
+                             reinterpret_cast<const char*>(buf.data()),
+                             buf.size())) {
+                break;
+            }
+        }
+        // TLS side ended: wake the other direction's recv, then let the
+        // join below close the socket exactly once.
+        sockShutdown(plain, SHUT_RDWR);
+    });
+
+    std::thread plainToTls([&] {
+        std::vector<uint8_t> buf(16384);
+        for (;;) {
+            const int n = sockRecv(plain,
+                                   reinterpret_cast<char*>(buf.data()),
+                                   buf.size());
+            if (n <= 0) break;
+            if (!c.writeAll(buf.data(), static_cast<size_t>(n))) break;
+        }
+        // Plain side ended: best-effort close_notify, then shut the TLS
+        // socket so the read thread's pending SSL_read wakes up.
+        c.sendCloseNotify();
+        sockShutdown(c.sock, SHUT_RDWR);
+    });
+
+    tlsToPlain.join();
+    plainToTls.join();
+    sockClose(plain);
+}
+
+// ---------------------------------------------------------------------------
+// Certificate loading (server credential): PKCS#12 first, then PEM bundle.
+// ---------------------------------------------------------------------------
+
+struct ServerCreds {
+    SSL_CTX* ctx = nullptr;
+    ~ServerCreds() {
+        if (ctx) SSL_CTX_free(ctx);
+    }
+};
+
+bool readFile(const std::string& path, std::vector<uint8_t>& out,
+              std::string& err) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        err = "cannot open '" + path + "'";
+        return false;
+    }
+    std::vector<uint8_t> data;
+    uint8_t chunk[65536];
+    for (;;) {
+        const size_t n = std::fread(chunk, 1, sizeof(chunk), f);
+        if (n > 0) {
+            data.insert(data.end(), chunk, chunk + n);
+            if (data.size() > (16u << 20)) {
+                std::fclose(f);
+                err = "file too large: '" + path + "'";
+                return false;
+            }
+        }
+        if (n < sizeof(chunk)) {
+            if (std::ferror(f)) {
+                std::fclose(f);
+                err = "cannot read '" + path + "'";
+                return false;
+            }
+            break;
+        }
+    }
+    std::fclose(f);
+    if (data.empty()) {
+        err = "empty file: '" + path + "'";
+        return false;
+    }
+    out = std::move(data);
+    return true;
+}
+
+int pemPasswordCb(char* buf, int size, int /*verify*/, void* u) {
+    const std::string* pw = static_cast<const std::string*>(u);
+    if (pw->empty() || size <= 1) return 0;
+    const size_t n = std::min(pw->size(), static_cast<size_t>(size - 1));
+    std::memcpy(buf, pw->data(), n);
+    buf[n] = '\0';
+    return static_cast<int>(n);
+}
+
+// Applies cert + key (+ optional chain) to ctx. Takes ownership
+// semantics per OpenSSL: SSL_CTX_use_certificate does NOT take ownership
+// (caller frees), SSL_CTX_add_extra_chain_cert DOES.
+bool ctxUseCertKey(SSL_CTX* ctx, X509* cert, EVP_PKEY* key,
+                   STACK_OF(X509)* chain) {
+    bool ok = cert && key &&
+              SSL_CTX_use_certificate(ctx, cert) == 1 &&
+              SSL_CTX_use_PrivateKey(ctx, key) == 1 &&
+              SSL_CTX_check_private_key(ctx) == 1;
+    if (ok && chain) {
+        for (int i = 0; i < sk_X509_num(chain); ++i) {
+            // add_extra_chain_cert consumes the X509; hand it a dup so
+            // the PKCS12-owned originals stay valid for PKCS12_free.
+            X509* dup = X509_dup(sk_X509_value(chain, i));
+            if (dup && SSL_CTX_add_extra_chain_cert(ctx, dup) != 1) {
+                X509_free(dup);
+            }
+        }
+    }
+    return ok;
+}
+
+bool loadServerCert(const std::string& path, const std::string& password,
+                    ServerCreds& out, std::string& err) {
+    std::vector<uint8_t> data;
+    if (!readFile(path, data, err)) return false;
+
+    out.ctx = SSL_CTX_new(RE_TLS_SERVER_METHOD());
+    if (!out.ctx) {
+        err = "SSL_CTX_new failed";
+        return false;
+    }
+    RE_TLS_MIN_PROTO(out.ctx);
+
+    // --- Attempt 1: PKCS#12 (.pfx) — same artifact as the Windows path.
+    {
+        const unsigned char* p = data.data();
+        PKCS12* p12 = d2i_PKCS12(nullptr, &p,
+                                 static_cast<long>(data.size()));
+        if (p12) {
+            EVP_PKEY* pkey = nullptr;
+            X509* cert = nullptr;
+            STACK_OF(X509)* chain = nullptr;
+            const int parsed = PKCS12_parse(
+                p12, password.c_str(), &pkey, &cert, &chain);
+            if (parsed == 1 && ctxUseCertKey(out.ctx, cert, pkey, chain)) {
+                PKCS12_free(p12);
+                return true;
+            }
+            if (pkey) EVP_PKEY_free(pkey);
+            if (cert) X509_free(cert);
+            // chain certs are owned by p12; freed with it.
+            PKCS12_free(p12);
+        }
+    }
+
+    // --- Attempt 2: PEM bundle (cert [chain...] + private key, any
+    //     order; encrypted keys use --tls-cert-password).
+    {
+        BIO* certBio = BIO_new_mem_buf(data.data(),
+                                       static_cast<int>(data.size()));
+        X509* cert = certBio
+                         ? PEM_read_bio_X509_AUX(certBio, nullptr,
+                                                 nullptr, nullptr)
+                         : nullptr;
+        if (!cert && certBio) {
+            // AUX covers plain "CERTIFICATE" too, but be explicit.
+            (void)BIO_reset(certBio);
+            cert = PEM_read_bio_X509(certBio, nullptr, nullptr, nullptr);
+        }
+        // Extra certs in the bundle become chain certs (consumed by
+        // SSL_CTX_add_extra_chain_cert via ctxUseCertKey's dup loop —
+        // but here they are PEM-allocated, so collect then free).
+        STACK_OF(X509)* chain = sk_X509_new_null();
+        X509* extra = nullptr;
+        if (certBio && chain) {
+            while ((extra = PEM_read_bio_X509(certBio, nullptr, nullptr,
+                                              nullptr)) != nullptr) {
+                sk_X509_push(chain, extra);
+            }
+        }
+        if (certBio) BIO_free(certBio);
+
+        BIO* keyBio = BIO_new_mem_buf(data.data(),
+                                      static_cast<int>(data.size()));
+        EVP_PKEY* pkey = keyBio
+                             ? PEM_read_bio_PrivateKey(
+                                   keyBio, nullptr, pemPasswordCb,
+                                   const_cast<std::string*>(&password))
+                             : nullptr;
+        if (keyBio) BIO_free(keyBio);
+
+        if (ctxUseCertKey(out.ctx, cert, pkey, chain)) {
+            // PEM-allocated originals: free everything not consumed.
+            if (chain) {
+                for (int i = 0; i < sk_X509_num(chain); ++i) {
+                    X509_free(sk_X509_value(chain, i));
+                }
+                sk_X509_free(chain);
+            }
+            X509_free(cert);
+            EVP_PKEY_free(pkey);
+            return true;
+        }
+        if (cert) X509_free(cert);
+        if (pkey) EVP_PKEY_free(pkey);
+        if (chain) {
+            for (int i = 0; i < sk_X509_num(chain); ++i) {
+                X509_free(sk_X509_value(chain, i));
+            }
+            sk_X509_free(chain);
+        }
+    }
+
+    err = "'" + path + "' is neither a readable PKCS#12 (.pfx) nor a "
+          "PEM bundle (certificate + private key)";
+    return false;
+}
+
+SSL_CTX* makeClientCtx(bool insecure, std::string& err) {
+    SSL_CTX* ctx = SSL_CTX_new(RE_TLS_CLIENT_METHOD());
+    if (!ctx) {
+        err = "SSL_CTX_new (client) failed";
+        return nullptr;
+    }
+    RE_TLS_MIN_PROTO(ctx);
+    // Verify peer cert chain against the default trust store unless
+    // --tls-insecure (SSL_VERIFY_NONE: encrypted but unverified).
+    SSL_CTX_set_verify(ctx, insecure ? SSL_VERIFY_NONE : SSL_VERIFY_PEER,
+                        nullptr);
+    // Default verify paths are loaded from the environment
+    // (SSL_CERT_FILE/SSL_CERT_DIR) by OpenSSL automatically.
+    return ctx;
+}
+
+// Sets SNI + expected hostname for post-handshake verification.
+// SSL_set1_host handles DNS names; IP literals go through
+// SSL_set1_ip_asc so IP SANs match.
+void setupClientHostname(SSL* ssl, const std::string& host) {
+    SSL_set_tlsext_host_name(ssl, host.c_str());
+    X509_VERIFY_PARAM* param = SSL_get0_param(ssl);
+    if (!param) return;
+    if (inet_pton(AF_INET, host.c_str(), nullptr) == 1 ||
+        inet_pton(AF_INET6, host.c_str(), nullptr) == 1) {
+        // IP literal: match iPAddress SANs.
+        (void)X509_VERIFY_PARAM_set1_ip_asc(param, host.c_str());
+    } else {
+        (void)X509_VERIFY_PARAM_set1_host(param, host.c_str(), 0);
+    }
+}
+
+}  // namespace
+
+// TlsServerImpl / TlsClientRelayImpl are named in tls.h, so they live at
+// re_tls scope. They reference TlsConn and ServerCreds, which remain
+// internal to the anonymous namespace above.
+struct TlsServerImpl {
+    std::shared_ptr<ServerCreds> creds;
+    int listenSock = -1;
+    std::string innerHost;
+    uint16_t innerPort = 0;
+    uint32_t maxConns = 32;
+    std::atomic<bool> stop{false};
+    std::atomic<size_t> conns{0};
+    std::mutex connsMu;
+    std::vector<TlsConn*> active;  // for stop() shutdown
+};
+
+struct TlsClientRelayImpl {
+    SSL_CTX* ctx = nullptr;
+    ~TlsClientRelayImpl() {
+        if (ctx) SSL_CTX_free(ctx);
+    }
+    std::string remoteHost;
+    uint16_t remotePort = 0;
+    bool insecure = false;
+    int listenSock = -1;
+    std::atomic<bool> stop{false};
+    std::atomic<size_t> conns{0};
+    std::mutex connsMu;
+    std::vector<TlsConn*> active;
+};
+
+namespace {
+
+void serverConnMain(std::shared_ptr<TlsServerImpl> impl, int outer) {
+    if (impl->conns.fetch_add(1) >= impl->maxConns) {
+        impl->conns.fetch_sub(1);
+        sockClose(outer);
+        return;
+    }
+    struct Dec {
+        TlsServerImpl* i;
+        ~Dec() { i->conns.fetch_sub(1); }
+    } dec{impl.get()};
+
+    TlsConn c;
+    c.sock = outer;
+    c.isServer = true;
+    {
+        std::lock_guard<std::mutex> lk(impl->connsMu);
+        impl->active.push_back(&c);
+    }
+    struct Unreg {
+        TlsServerImpl* i;
+        TlsConn* c;
+        ~Unreg() {
+            std::lock_guard<std::mutex> lk(i->connsMu);
+            auto it = std::find(i->active.begin(), i->active.end(), c);
+            if (it != i->active.end()) i->active.erase(it);
+        }
+    } unreg{impl.get(), &c};
+
+    // Connect to the inner plaintext CollabServer first: if it is down
+    // the client sees a clean TCP failure instead of a TLS reset.
+    int inner = tcpConnect(impl->innerHost, impl->innerPort);
+    if (inner < 0) return;  // ~TlsConn closes outer
+
+    c.ssl = SSL_new(impl->creds->ctx);
+    if (!c.ssl || SSL_set_fd(c.ssl, outer) != 1) {
+        sockClose(inner);
+        return;
+    }
+    if (!c.handshake()) {
+        sockClose(inner);
+        return;
+    }
+    runPipe(c, inner);
+}
+
+void relayConnMain(std::shared_ptr<TlsClientRelayImpl> impl, int local) {
+    if (impl->conns.fetch_add(1) >= 64) {
+        impl->conns.fetch_sub(1);
+        sockClose(local);
+        return;
+    }
+    struct Dec {
+        TlsClientRelayImpl* i;
+        ~Dec() { i->conns.fetch_sub(1); }
+    } dec{impl.get()};
+
+    int remote = tcpConnect(impl->remoteHost, impl->remotePort);
+    if (remote < 0) {
+        sockClose(local);
+        return;
+    }
+
+    TlsConn c;
+    c.sock = remote;
+    c.isServer = false;
+    {
+        std::lock_guard<std::mutex> lk(impl->connsMu);
+        impl->active.push_back(&c);
+    }
+    struct Unreg {
+        TlsClientRelayImpl* i;
+        TlsConn* c;
+        ~Unreg() {
+            std::lock_guard<std::mutex> lk(i->connsMu);
+            auto it = std::find(i->active.begin(), i->active.end(), c);
+            if (it != i->active.end()) i->active.erase(it);
+        }
+    } unreg{impl.get(), &c};
+
+    c.ssl = SSL_new(impl->ctx);
+    if (!c.ssl || SSL_set_fd(c.ssl, remote) != 1) {
+        sockClose(remote);
+        sockClose(local);
+        return;
+    }
+    if (!impl->insecure) setupClientHostname(c.ssl, impl->remoteHost);
+    if (!c.handshake()) {
+        sockClose(remote);
+        sockClose(local);
+        return;
+    }
+    runPipe(c, local);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// TlsServer public API
+// ---------------------------------------------------------------------------
+
+TlsServer::TlsServer(std::shared_ptr<TlsServerImpl> impl)
+    : impl_(std::move(impl)) {}
+
+TlsServer::~TlsServer() { stop(); }
+
+dc::Result<std::unique_ptr<TlsServer>> TlsServer::load(
+    const std::string& pfxPath, const std::string& password) {
+    auto impl = std::make_shared<TlsServerImpl>();
+    impl->creds = std::make_shared<ServerCreds>();
+    std::string err;
+    if (!loadServerCert(pfxPath, password, *impl->creds, err)) {
+        return dc::Result<std::unique_ptr<TlsServer>>::failure(
+            "tls: " + err);
+    }
+    return dc::Result<std::unique_ptr<TlsServer>>::success(
+        std::unique_ptr<TlsServer>(new TlsServer(std::move(impl))));
+}
+
+dc::Result<uint16_t> TlsServer::start(const std::string& host,
+                                  uint16_t port,
+                                  const std::string& innerHost,
+                                  uint16_t innerPort, uint32_t maxConns) {
+    if (running_) {
+        return dc::Result<uint16_t>::failure("tls server already running");
+    }
+    impl_->innerHost = innerHost;
+    impl_->innerPort = innerPort;
+    impl_->maxConns = maxConns ? maxConns : 1;
+
+    int ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (ls < 0) {
+        return dc::Result<uint16_t>::failure(sockErr("socket"));
+    }
+    const int one = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    // Match the Schannel backend: non-blocking listen socket + select()
+    // accept loop with a 100 ms stop poll.
+    const int flags = fcntl(ls, F_GETFL, 0);
+    if (flags >= 0) fcntl(ls, F_SETFL, flags | O_NONBLOCK);
+
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    addrinfo* res = nullptr;
+    if (::getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints,
+                      &res) != 0 ||
+        !res) {
+        ::close(ls);
+        return dc::Result<uint16_t>::failure(
+            "tls: cannot resolve bind host '" + host + "'");
+    }
+    bool bound = false;
+    for (addrinfo* ai = res; ai && !bound; ai = ai->ai_next) {
+        if (::bind(ls, ai->ai_addr,
+                   static_cast<socklen_t>(ai->ai_addrlen)) == 0) {
+            bound = true;
+        }
+    }
+    ::freeaddrinfo(res);
+    if (!bound || ::listen(ls, static_cast<int>(impl_->maxConns) + 4) != 0) {
+        ::close(ls);
+        return dc::Result<uint16_t>::failure(
+            "tls: bind/listen " + host + ":" + std::to_string(port));
+    }
+    sockaddr_in boundAddr{};
+    socklen_t blen = sizeof(boundAddr);
+    if (::getsockname(ls, reinterpret_cast<sockaddr*>(&boundAddr),
+                      &blen) == 0) {
+        port_ = ntohs(boundAddr.sin_port);
+    }
+    impl_->listenSock = ls;
+    running_ = true;
+
+    std::shared_ptr<TlsServerImpl> implCopy = impl_;
+    std::thread([implCopy] {
+        int ls2 = implCopy->listenSock;
+        while (!implCopy->stop.load(std::memory_order_relaxed)) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(ls2, &rfds);
+            timeval tv{};
+            tv.tv_usec = 100000;
+            const int r = ::select(ls2 + 1, &rfds, nullptr, nullptr, &tv);
+            if (r <= 0) continue;
+            for (;;) {
+                sockaddr_in peer{};
+                socklen_t plen = sizeof(peer);
+                int cs = ::accept(ls2, reinterpret_cast<sockaddr*>(&peer),
+                                  &plen);
+                if (cs < 0) break;  // EAGAIN/EWOULDBLOCK or error
+                const int one2 = 1;
+                setsockopt(cs, IPPROTO_TCP, TCP_NODELAY, &one2,
+                           sizeof(one2));
+                // Accepted sockets are blocking by default.
+                std::thread(serverConnMain, implCopy, cs).detach();
+            }
+        }
+        if (implCopy->listenSock >= 0) {
+            ::close(implCopy->listenSock);
+            implCopy->listenSock = -1;
+        }
+    }).detach();
+
+    return dc::Result<uint16_t>::success(port_);
+}
+
+void TlsServer::stop() {
+    if (!running_) return;
+    running_ = false;
+    impl_->stop.store(true, std::memory_order_relaxed);
+    // Closing the listen socket wakes the accept select() within ~100 ms.
+    if (impl_->listenSock >= 0) {
+        ::close(impl_->listenSock);
+        impl_->listenSock = -1;
+    }
+    // Wake every blocked session SSL_read/recv so pipe threads can exit.
+    {
+        std::lock_guard<std::mutex> lk(impl_->connsMu);
+        for (TlsConn* c : impl_->active) {
+            sockShutdown(c->sock, SHUT_RDWR);
+        }
+    }
+    // Session threads are detached and finish asynchronously; Impl (and
+    // the SSL_CTX it owns) stays alive via shared_ptr captures until the
+    // last thread exits.
+}
+
+size_t TlsServer::sessionCount() const { return impl_->conns.load(); }
+
+// ---------------------------------------------------------------------------
+// TlsClientRelay public API
+// ---------------------------------------------------------------------------
+
+TlsClientRelay::TlsClientRelay(std::shared_ptr<TlsClientRelayImpl> impl)
+    : impl_(std::move(impl)) {}
+
+TlsClientRelay::~TlsClientRelay() { stop(); }
+
+dc::Result<std::unique_ptr<TlsClientRelay>> TlsClientRelay::start(
+    const std::string& remoteHost, uint16_t remotePort, bool insecure) {
+    auto impl = std::make_shared<TlsClientRelayImpl>();
+    impl->remoteHost = remoteHost;
+    impl->remotePort = remotePort;
+    impl->insecure = insecure;
+
+    std::string err;
+    impl->ctx = makeClientCtx(insecure, err);
+    if (!impl->ctx) {
+        return dc::Result<std::unique_ptr<TlsClientRelay>>::failure(
+            "tls: " + err);
+    }
+
+    int ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (ls < 0) {
+        return dc::Result<std::unique_ptr<TlsClientRelay>>::failure(
+            sockErr("socket"));
+    }
+    const int one = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) !=
+            0 ||
+        ::listen(ls, 8) != 0) {
+        ::close(ls);
+        return dc::Result<std::unique_ptr<TlsClientRelay>>::failure(
+            "tls: relay bind failed");
+    }
+    sockaddr_in bound{};
+    socklen_t blen = sizeof(bound);
+    uint16_t relayPort = 0;
+    if (::getsockname(ls, reinterpret_cast<sockaddr*>(&bound), &blen) ==
+        0) {
+        relayPort = ntohs(bound.sin_port);
+    }
+    impl->listenSock = ls;
+
+    auto relay =
+        std::unique_ptr<TlsClientRelay>(new TlsClientRelay(impl));
+    relay->port_ = relayPort;
+    std::shared_ptr<TlsClientRelayImpl> implCopy = impl;
+    std::thread([implCopy, ls] {
+        int ls2 = ls;
+        while (!implCopy->stop.load(std::memory_order_relaxed)) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(ls2, &rfds);
+            timeval tv{};
+            tv.tv_usec = 100000;
+            const int r = ::select(ls2 + 1, &rfds, nullptr, nullptr, &tv);
+            if (r <= 0) continue;
+            for (;;) {
+                int cs = ::accept(ls2, nullptr, nullptr);
+                if (cs < 0) break;
+                std::thread(relayConnMain, implCopy, cs).detach();
+            }
+        }
+        if (implCopy->listenSock >= 0) {
+            ::close(implCopy->listenSock);
+            implCopy->listenSock = -1;
+        }
+    }).detach();
+
+    return dc::Result<std::unique_ptr<TlsClientRelay>>::success(
+        std::move(relay));
+}
+
+void TlsClientRelay::stop() {
+    impl_->stop.store(true, std::memory_order_relaxed);
+    if (impl_->listenSock >= 0) {
+        ::close(impl_->listenSock);
+        impl_->listenSock = -1;
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->connsMu);
+        for (TlsConn* c : impl_->active) {
+            sockShutdown(c->sock, SHUT_RDWR);
+        }
+    }
+    // SSL_CTX freed by ~TlsClientRelayImpl once the last session thread
+    // drops its shared_ptr.
+}
+
+}  // namespace re_tls
+
+#else  // no TLS backend — loud-failure stubs
 
 namespace re_tls {
 
 namespace {
 std::string noTls(const char* what) {
     return std::string("tls: ") + what +
-           " requires Windows Schannel; this platform has no TLS "
-           "backend (build is plaintext-only)";
+           " requires Windows Schannel or an OpenSSL-enabled build "
+           "(this build has no TLS backend; plaintext-only)";
 }
 }  // namespace
 

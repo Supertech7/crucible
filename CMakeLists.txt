@@ -1930,7 +1930,8 @@ add_test(NAME dc_collab_tests COMMAND dc_collab_tests)
 # over SyncEngine: CollabServer owns a ReprojDb+SyncEngine and serves
 # hello/pull/push/ops/ping to bounded per-client threads; CollabClient
 # auto-merges broadcast ops. Plain TCP by default; --tls (apps/re-server/
-# tls.cpp, Windows Schannel) fronts the same protocol with TLS.
+# tls.cpp: Schannel on Windows, OpenSSL elsewhere when found) fronts the
+# same protocol with TLS.
 # src/collab_server.cpp joins libdc here; the test is a standalone exe
 # doing in-process client/server sync over 127.0.0.1 ephemeral ports.
 # Self-contained EOF block appended to minimize merge friction.
@@ -1992,6 +1993,17 @@ if(DC_FUZZ_SANITIZE)
 endif()
 
 # ===========================================================================
+# TLS backend detection for re-server/re-collab --tls (apps/re-server/
+# tls.cpp). Windows uses Schannel (zero deps: secur32/ws2_32/crypt32);
+# on other platforms OpenSSL is used when found — otherwise tls.cpp
+# compiles its loud-failure stubs and --tls errors out at runtime.
+# Optional by design: a missing OpenSSL never breaks the build.
+# ===========================================================================
+if(NOT WIN32)
+    find_package(OpenSSL QUIET)
+endif()
+
+# ===========================================================================
 # re-collab: standalone CLI front-end for the Phase 7 collaboration op-log
 # engine (include/dc/collab.hpp) and re-server transport
 # (include/dc/collab_server.hpp). Subcommands: edit/export/import/info
@@ -2005,6 +2017,10 @@ target_link_libraries(re-collab PRIVATE dc)
 if(WIN32)
     # tls.cpp: Windows Schannel (secur32) + Winsock for --tls/--tls-insecure.
     target_link_libraries(re-collab PRIVATE secur32 ws2_32 crypt32)
+elseif(OpenSSL_FOUND)
+    # tls.cpp: OpenSSL backend (RE_TLS_OPENSSL selects it in the source).
+    target_compile_definitions(re-collab PRIVATE RE_TLS_OPENSSL=1)
+    target_link_libraries(re-collab PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 endif()
 if(MINGW)
     target_link_options(re-collab PRIVATE -static-libgcc -static-libstdc++)
@@ -2605,8 +2621,9 @@ endif()
 # dc::CollabServer line-delimited JSON op-log protocol over TCP for a
 # hosted .reproj project; op log persists to the <project>.reops sidecar.
 # Plaintext TCP by default (loopback bind + loud warning off-loopback);
-# --tls serves Schannel TLS via apps/re-server/tls.cpp (Windows only,
-# zero new deps) piping to an inner loopback CollabServer.
+# --tls serves TLS via apps/re-server/tls.cpp (Schannel on Windows,
+# OpenSSL when found elsewhere) piping to an inner loopback
+# CollabServer.
 # Wire-compatible with `re-collab serve/sync` and dc::CollabClient.
 # Self-contained EOF block appended to minimize merge friction.
 # ===========================================================================
@@ -2615,6 +2632,10 @@ target_link_libraries(re-server PRIVATE dc)
 if(WIN32)
     # tls.cpp: Windows Schannel (secur32) + Winsock for --tls.
     target_link_libraries(re-server PRIVATE secur32 ws2_32 crypt32)
+elseif(OpenSSL_FOUND)
+    # tls.cpp: OpenSSL backend (RE_TLS_OPENSSL selects it in the source).
+    target_compile_definitions(re-server PRIVATE RE_TLS_OPENSSL=1)
+    target_link_libraries(re-server PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 endif()
 if(MINGW)
     target_link_options(re-server PRIVATE -static-libgcc -static-libstdc++)

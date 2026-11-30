@@ -21,9 +21,9 @@ re-server PROJECT.reproj [--host H] [--port P] [--author ID]
 | `--author` | `re-server` | server identity recorded in op logs / welcome frames |
 | `--max-clients` | `32` | simultaneous client cap |
 | `--save-ms` | `500` | `.reops` sidecar save poll interval (also saved once on shutdown) |
-| `--tls` | off | serve TLS via Windows Schannel (`tls.cpp`) instead of plaintext TCP; requires `--tls-cert` |
-| `--tls-cert` | — | PKCS#12 (`.pfx`) bundle with the server certificate **and** its private key |
-| `--tls-cert-password` | none | password for the PFX |
+| `--tls` | off | serve TLS (`tls.cpp`: Windows Schannel, or OpenSSL on other platforms when the build found it) instead of plaintext TCP; requires `--tls-cert` |
+| `--tls-cert` | — | server cert+key bundle: PKCS#12 (`.pfx`) on all backends; PEM bundle (cert [+chain] + private key) also accepted on OpenSSL builds |
+| `--tls-cert-password` | none | password for the PFX / encrypted PEM key |
 
 Stop with Ctrl+C / SIGINT / SIGTERM.
 
@@ -57,15 +57,19 @@ no divergent semantics between transports.
 
 ## TLS
 
-`--tls` enables TLS on the public listener using **Windows Schannel**
-(`apps/re-server/tls.cpp`) — zero new dependencies (no OpenSSL/mbedTLS;
-`secur32`+`crypt32` are OS libraries). The public `--host`/`--port`
-socket terminates TLS and pipes plaintext to an inner `CollabServer`
-bound to `127.0.0.1` on an ephemeral port, so the op-log protocol
-inside TLS is byte-identical to plaintext mode.
+`--tls` enables TLS on the public listener via `apps/re-server/tls.cpp`:
+**Windows Schannel** (zero new dependencies — `secur32`+`crypt32` are OS
+libraries) or **OpenSSL** on other platforms when CMake's
+`find_package(OpenSSL)` succeeded at configure time. The public
+`--host`/`--port` socket terminates TLS and pipes plaintext to an inner
+`CollabServer` bound to `127.0.0.1` on an ephemeral port, so the op-log
+protocol inside TLS is byte-identical to plaintext mode.
 
-- **Cert**: `--tls-cert FILE.pfx` must be a PKCS#12 bundle containing
-  cert + private key. Generate a self-signed dev cert with openssl:
+- **Cert**: `--tls-cert FILE` — PKCS#12 bundle containing cert + private
+  key works on every backend; on OpenSSL builds a PEM bundle
+  (certificate, optional chain certs, private key — encrypted keys use
+  `--tls-cert-password`) is also accepted. Generate a self-signed dev
+  cert with openssl:
   ```
   openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem \
       -out cert.pem -days 365 -subj "/CN=localhost" \
@@ -74,13 +78,16 @@ inside TLS is byte-identical to plaintext mode.
   openssl pkcs12 -export -out server.pfx -inkey key.pem -in cert.pem \
       -passout pass:
   ```
-- **Clients**: `re-collab sync --tls` runs a loopback Schannel relay so
-  the plaintext-only `dc::CollabClient` can reach the TLS port.
-  Server-cert validation uses the Windows trusted-root store by
-  default; `--tls-insecure` skips validation (still fully encrypted —
-  for self-signed dev certs only).
-- **Limitations**: Windows-only (other platforms fail loudly, never
-  downgrade); TLS 1.2/1.3 via Schannel; no client-cert auth; plaintext
+- **Clients**: `re-collab sync --tls` runs a loopback TLS relay (same
+  backend as the server) so the plaintext-only `dc::CollabClient` can
+  reach the TLS port. Server-cert validation uses the platform trust
+  store (Windows trusted roots / OpenSSL default paths, honoring
+  `SSL_CERT_FILE`/`SSL_CERT_DIR`) plus hostname check; `--tls-insecure`
+  skips validation (still fully encrypted — for self-signed dev certs
+  only).
+- **Limitations**: Windows always has TLS (Schannel); other platforms
+  have it only in OpenSSL-enabled builds — otherwise `--tls` fails
+  loudly, never downgrades; TLS 1.2+; no client-cert auth; plaintext
   remains the default.
 
 Without `--tls`, the transport is **plaintext TCP**: the default bind

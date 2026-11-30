@@ -28,10 +28,11 @@
 #include "dc/db.hpp"
 #include "dc/result.hpp"
 
-// TLS transport (Windows Schannel) shared with re-server — see
-// apps/re-server/tls.h. sync --tls runs a loopback relay so the
-// plaintext-only dc::CollabClient can reach a TLS server; serve --tls
-// fronts CollabServer with the same Schannel acceptor re-server uses.
+// TLS transport (Schannel on Windows, OpenSSL elsewhere when the build
+// found it) shared with re-server — see apps/re-server/tls.h.
+// sync --tls runs a loopback relay so the plaintext-only
+// dc::CollabClient can reach a TLS server; serve --tls fronts
+// CollabServer with the same TLS acceptor re-server uses.
 #include "../re-server/tls.h"
 
 #include <atomic>
@@ -83,16 +84,17 @@ void usage() {
         << "  info DB\n"
         << "      print op-log statistics (ops/conflicted/max seq).\n"
         << "  serve DB [--host H] [--port P] [--author ID] [--max-clients N]\n"
-        << "      [--tls --tls-cert FILE.pfx [--tls-cert-password PW]]\n"
+        << "      [--tls --tls-cert FILE [--tls-cert-password PW]]\n"
         << "      run a re-server TCP endpoint until Ctrl+C.\n"
         << "      --port 0 (default) picks an ephemeral port; the bound\n"
-        << "      port is printed on stdout. --tls serves Schannel TLS\n"
-        << "      (Windows) in front of the plaintext protocol.\n"
+        << "      port is printed on stdout. --tls serves TLS\n"
+        << "      (Schannel on Windows, OpenSSL elsewhere when built\n"
+        << "      with it) in front of the plaintext protocol.\n"
         << "  sync DB --host H --port P [--author ID] [--tls]\n"
         << "      [--tls-insecure]\n"
         << "      connect to a re-server: catch up on remote ops, push\n"
         << "      local sidecar ops, save the merged log to the sidecar.\n"
-        << "      --tls speaks TLS to the server (Windows Schannel);\n"
+        << "      --tls speaks TLS to the server (Schannel/OpenSSL);\n"
         << "      --tls-insecure skips server-cert validation (self-\n"
         << "      signed dev certs — channel stays encrypted).\n"
         << "\n"
@@ -519,7 +521,7 @@ int cmdServe(const Args& a) {
     const std::string tlsCert = a.get("tls-cert");
     const std::string tlsPassword = a.get("tls-cert-password");
     if (useTls && tlsCert.empty()) {
-        std::cerr << "error: --tls requires --tls-cert FILE.pfx\n";
+        std::cerr << "error: --tls requires --tls-cert FILE\n";
         return 2;
     }
     if (!useTls &&
@@ -651,7 +653,7 @@ int cmdSync(const Args& a) {
     }
 
     // --tls: dc::CollabClient only speaks plaintext TCP, so run a
-    // loopback Schannel relay and point the client at it. The relay
+    // loopback TLS relay and point the client at it. The relay
     // object lives until cmdSync returns (destructor stops it); every
     // exit path below is covered.
     std::string connectHost = a.get("host");
