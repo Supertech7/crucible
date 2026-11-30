@@ -385,6 +385,42 @@ struct Win32ImageInfo {
     Addr entry = 0;           // image entry point (launch only; 0 on attach)
 };
 
+// One debuggee thread as reported by Win32DebuggerBackend::threads().
+// `pc` is the guest instruction pointer read through
+// GetThreadContext/Wow64GetThreadContext; it is only meaningful while
+// the debuggee is stopped at a pending debug event (the backend's
+// invariant state between public calls — see the class notes), and 0
+// when the context could not be read (e.g. a thread still in early
+// initialization).
+struct Win32ThreadInfo {
+    uint32_t tid = 0;
+    uint64_t pc = 0;
+    uint64_t sp = 0;          // guest stack pointer; 0 when unreadable
+    bool contextOk = false;   // pc/sp are real register values
+    bool isCurrent = false;   // thread that produced the pending stop
+};
+
+// One stack frame from Win32DebuggerBackend::stackTrace(). `pc` is
+// the frame's instruction pointer: the live pc for frame 0 (leaf),
+// the return address for deeper frames (points just past the call).
+// `function`/`functionAddr` name the nearest known symbol at or below
+// pc inside the containing module (PE exports + dbghelp PDB publics —
+// the same table symbols() exposes); both are empty/0 when no symbol
+// covers the address — `moduleBase`+pc offset still identifies it.
+struct Win32StackFrame {
+    uint64_t pc = 0;
+    uint64_t sp = 0;
+    uint64_t fp = 0;           // frame pointer/chain value; 0 when unknown
+    uint64_t moduleBase = 0;   // containing module base; 0 when unknown
+    std::string module;        // containing module filename; "" unknown
+    std::string function;      // nearest known symbol name; "" unknown
+    uint64_t functionAddr = 0; // VA `function` resolves to
+    uint64_t offset = 0;       // pc - functionAddr (or - moduleBase
+                               // when unnamed): the module-relative
+                               // displacement callers can add to a
+                               // rebased image
+};
+
 // Win32DebuggerBackend — debugs REAL processes through the Win32 Debug
 // API (DebugActiveProcess / CreateProcess DEBUG_ONLY_THIS_PROCESS,
 // WaitForDebugEvent, ContinueDebugEvent, Get/SetThreadContext,
@@ -582,6 +618,44 @@ public:
     // present when this is non-empty. Backend-specific — not part of
     // IDebuggerBackend.
     std::string symbolNote() const;
+
+    // ---- backend-specific thread/stack extensions ----
+    // (NOT part of IDebuggerBackend — same precedent as symbolNote().
+    // The emu backend is single-threaded and has no unwind surface.)
+    //
+    // threads(): every thread of the debuggee (Toolhelp32 snapshot)
+    // with pc/sp read via GetThreadContext/Wow64GetThreadContext.
+    // The backend only ever returns to the caller while the debuggee
+    // is frozen at a pending debug event — and debug-event suspension
+    // is process-wide — so every thread is already suspended and NO
+    // SuspendThread is needed or performed (suspending a thread that
+    // merely did not produce the event would corrupt the suspend
+    // count). Contexts are only fetched while an event is pending;
+    // otherwise entries report contextOk=false with pc/sp = 0.
+    std::vector<Win32ThreadInfo> threads() const;
+    //
+    // stackTrace(tid, maxFrames): call-stack unwind of one thread via
+    // dbghelp StackWalk64. Function-table access is served by .pdata
+    // (IMAGE_RUNTIME_FUNCTION_ENTRY) tables parsed from each loaded
+    // module's PE image at first use — NO dbghelp session, PDB, or
+    // symbol server is required, so unwinding works even when the
+    // symbol lane degraded to exports-only (or nothing). `tid` == 0
+    // selects the thread that produced the pending stop.
+    //
+    // Honest limits: only x86-64 guests on x64 hosts unwind today —
+    // WOW64 i386 contexts and ARM64 guests return {} (see
+    // unwindNote()). Leaf/dynamic frames without unwind info may be
+    // missing or approximate; frames whose pc cannot be read simply
+    // end the walk. Only meaningful at a stop (the backend's normal
+    // state between public calls). `maxFrames` 0 = default 64, hard
+    // cap 256.
+    std::vector<Win32StackFrame> stackTrace(uint32_t tid = 0,
+                                            size_t maxFrames = 0) const;
+    // Diagnostic for the most recent threads()/stackTrace() call (""
+    // when clean): e.g. "stackTrace: only x86-64 guests unwind",
+    // "dbghelp.dll StackWalk64 unavailable", "thread N has no
+    // readable context". Cleared at the start of each call.
+    std::string unwindNote() const;
 
 private:
     Win32DebuggerBackend();  // allocates Impl; use open()

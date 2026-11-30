@@ -58,6 +58,48 @@ int runChild(uint32_t parentPid) {
     return 0;
 }
 
+// ---- multithreaded child ("--win32-dbg-threads") -------------------------
+// Spawns a spinning writer thread and an event-parked thread, then the
+// main thread parks on the parent handle like runChild. The spin
+// thread's constant writes to g_thFlag give the parent a deterministic
+// DR-watchpoint stop with all three threads alive and frozen — the
+// state threads()/stackTrace() are exercised in. thSpinProc is
+// dllexported so the PE export lane gives stackTrace() a known symbol
+// to resolve frame names against.
+static volatile uint64_t g_thFlag = 0;
+static HANDLE g_thEvt = nullptr;
+
+extern "C" __declspec(dllexport) DWORD WINAPI thSpinProc(LPVOID) {
+    for (;;) {
+        g_thFlag += 1;
+        Sleep(0);
+    }
+    return 0;
+}
+
+extern "C" __declspec(dllexport) DWORD WINAPI thWaitProc(LPVOID) {
+    if (g_thEvt) WaitForSingleObject(g_thEvt, INFINITE);
+    return 0;
+}
+
+int runThreadsChild(uint32_t parentPid) {
+    g_thEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE t1 = CreateThread(nullptr, 0, thSpinProc, nullptr, 0,
+                             nullptr);
+    HANDLE t2 = CreateThread(nullptr, 0, thWaitProc, nullptr, 0,
+                             nullptr);
+    (void)t1;
+    (void)t2;
+    HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, parentPid);
+    if (parent) {
+        WaitForSingleObject(parent, INFINITE);
+        CloseHandle(parent);
+    } else {
+        for (;;) Sleep(1000);
+    }
+    return 0;
+}
+
 std::string selfExe() {
     char buf[MAX_PATH * 2] = {};
     const DWORD n = GetModuleFileNameA(nullptr, buf, sizeof(buf));
@@ -191,6 +233,11 @@ int main(int argc, char** argv) {
     if (argc >= 3 && std::strcmp(argv[1], "--win32-dbg-child") == 0) {
         return runChild(static_cast<uint32_t>(std::strtoul(argv[2],
                                                          nullptr, 10)));
+    }
+    if (argc >= 3 &&
+        std::strcmp(argv[1], "--win32-dbg-threads") == 0) {
+        return runThreadsChild(static_cast<uint32_t>(
+            std::strtoul(argv[2], nullptr, 10)));
     }
 
     // ---- open() validation failures (no debug session leaked) ----
@@ -502,6 +549,114 @@ int main(int argc, char** argv) {
             CloseHandle(probe);
         }
         killPid(pid);
+    }
+
+    // ---- thread enumeration + stack unwind (win32 native) -----------
+    // Launch the multithreaded child, drive it to a DR-watchpoint stop
+    // (the spin thread writes g_thFlag constantly, so run() halts fast
+    // with every thread frozen), then check threads() and stackTrace().
+    {
+        dc::Win32OpenParams p;
+        p.exePath = exe;
+        p.cmdArgs = {"--win32-dbg-threads",
+                     std::to_string(GetCurrentProcessId())};
+        dc::Win32ImageInfo info;
+        auto opened = dc::Win32DebuggerBackend::open(p, info);
+        CHECK(opened);
+        if (!opened) {
+            std::fprintf(stderr, "threads launch failed: %s\n",
+                         opened.error.c_str());
+        }
+        if (opened) {
+            dc::Win32DebuggerBackend& wdbg =
+                static_cast<dc::Win32DebuggerBackend&>(*opened.value);
+            const uint32_t pid = info.pid;
+            // At the initial system breakpoint only the main thread
+            // exists; threads() must still report it sanely.
+            {
+                const auto th0 = wdbg.threads();
+                CHECK(!th0.empty());
+                bool sawCurrent = false;
+                for (const auto& t : th0) {
+                    CHECK(t.tid != 0);
+                    if (t.isCurrent) sawCurrent = true;
+                }
+                CHECK(sawCurrent);
+            }
+            // Arm a write watchpoint on the spin thread's flag, then
+            // run: the hit freezes main + spin + wait threads.
+            const dc::Addr flagAddr =
+                info.imageBase +
+                reinterpret_cast<dc::Addr>(&g_thFlag) -
+                reinterpret_cast<dc::Addr>(GetModuleHandleA(nullptr));
+            CHECK(wdbg.addWatchpoint(flagAddr, 8, dc::WatchKind::Write));
+            dc::DebugRunResult rr = wdbg.run(0);
+            if (rr.rc != -5) {
+                std::fprintf(stderr,
+                             "threads watch run rc=%d pc=0x%llx "
+                             "err=%s note=%s\n",
+                             rr.rc, (unsigned long long)rr.pc,
+                             wdbg.lastError().c_str(),
+                             wdbg.unwindNote().c_str());
+            }
+            CHECK(rr.rc == -5);
+            wdbg.clearWatchpoints();
+
+            const auto th = wdbg.threads();
+            if (th.size() < 3) {
+                std::fprintf(stderr,
+                             "threads(): expected >=3, got %zu "
+                             "(note=%s)\n",
+                             th.size(), wdbg.unwindNote().c_str());
+            }
+            CHECK(th.size() >= 3);  // main + spin + wait
+            uint32_t currentTid = 0;
+            bool anyCtx = false;
+            for (const auto& t : th) {
+                if (t.isCurrent) currentTid = t.tid;
+                if (t.contextOk && t.pc != 0) anyCtx = true;
+            }
+            CHECK(currentTid != 0);
+            CHECK(anyCtx);
+
+            // stackTrace(0) unwinds the reporting (watch-hit) thread.
+            const auto frames0 = wdbg.stackTrace(0, 32);
+            if (frames0.empty()) {
+                std::fprintf(stderr,
+                             "stackTrace(0) empty (note=%s)\n",
+                             wdbg.unwindNote().c_str());
+            }
+            CHECK(!frames0.empty());
+            CHECK(frames0[0].pc != 0);
+
+            // Walk every thread: at least one must show a frame whose
+            // pc resolves to the exported thSpinProc symbol, every
+            // frame should name its containing module, and at least
+            // one thread must unwind past the leaf frame (real call
+            // chain: thSpinProc -> BaseThreadInitThunk -> ...).
+            bool sawSpinFrame = false, sawModule = false;
+            size_t maxFramesSeen = 0;
+            for (const auto& t : th) {
+                const auto frames = wdbg.stackTrace(t.tid, 32);
+                if (frames.size() > maxFramesSeen)
+                    maxFramesSeen = frames.size();
+                for (const auto& f : frames) {
+                    if (!f.module.empty()) sawModule = true;
+                    if (f.function == "thSpinProc") sawSpinFrame = true;
+                }
+            }
+            CHECK(sawModule);
+            CHECK(sawSpinFrame);
+            if (maxFramesSeen < 2) {
+                std::fprintf(stderr,
+                             "stackTrace shallow: maxFrames=%zu "
+                             "note=%s\n",
+                             maxFramesSeen, wdbg.unwindNote().c_str());
+            }
+            CHECK(maxFramesSeen >= 2);
+            opened.value.reset();  // detach; child keeps waiting
+            killPid(pid);
+        }
     }
 
     // ---- WOW64 (32-bit x86) launch: a SysWOW64 system binary ----

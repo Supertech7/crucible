@@ -359,6 +359,139 @@ bool peEnumerateExports(const std::string& path, uint64_t imageBase,
     return true;
 }
 
+// Reads the PE exception directory (data directory 3) — the
+// IMAGE_RUNTIME_FUNCTION_ENTRY (.pdata) array — into `out` as raw
+// {BeginAddress, EndAddress, UnwindInfoAddress} entries. All three
+// fields are RVAs relative to the module's preferred image base, kept
+// verbatim: dbghelp StackWalk64 pairs them with the GetModuleBase
+// callback to locate .xdata in the debuggee's address space, exactly
+// like RtlLookupFunctionEntry. Entries are sorted by BeginAddress for
+// binary search. Returns false only when the file cannot be opened or
+// parsed as a PE; a PE with no/bad exception dir yields an empty `out`
+// and true (module simply has no unwind info).
+bool peEnumeratePdata(const std::string& path,
+                      std::vector<RUNTIME_FUNCTION>& out) {
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    auto rd = [&](uint64_t off, void* dst, size_t n) -> bool {
+        return _fseeki64(fp, static_cast<__int64>(off), SEEK_SET) == 0 &&
+               std::fread(dst, 1, n, fp) == n;
+    };
+    auto rd32 = [&](uint64_t off, uint32_t& v) { return rd(off, &v, 4); };
+
+    struct Sec {
+        uint32_t vaddr, span, rawptr;
+    };
+    std::vector<Sec> secs;
+    uint32_t excRva = 0, excSize = 0;
+    bool ok = false, hasExc = false;
+    do {
+        uint8_t dos[64];
+        uint64_t peOff = 0;
+        if (!rd(0, dos, sizeof(dos)) || dos[0] != 'M' || dos[1] != 'Z')
+            break;
+        std::memcpy(&peOff, dos + 0x3c, 4);
+        uint8_t sig[4];
+        if (!rd(peOff, sig, 4) || sig[0] != 'P' || sig[1] != 'E')
+            break;
+        uint8_t coff[20];
+        if (!rd(peOff + 4, coff, sizeof(coff))) break;
+        const uint16_t machine =
+            static_cast<uint16_t>(coff[0] | (coff[1] << 8));
+        const uint16_t nsec =
+            static_cast<uint16_t>(coff[2] | (coff[3] << 8));
+        const uint16_t sizeOpt =
+            static_cast<uint16_t>(coff[16] | (coff[17] << 8));
+        if (machine != 0x14c && machine != 0x8664 && machine != 0xaa64)
+            break;  // i386/x64/arm64 PEs carry pdata; others skipped
+        const uint64_t optOff = peOff + 24;
+        std::vector<uint8_t> opt(sizeOpt);
+        if (!rd(optOff, opt.data(), opt.size())) break;
+        uint16_t magic = 0;
+        std::memcpy(&magic, opt.data(), 2);
+        const bool pe32plus = (magic == 0x20b);
+        if (!pe32plus && magic != 0x10b) break;
+        // DataDirectory[3] (exception): PE32+ dirs at opt+112,
+        // NumberOfRvaAndSizes at opt+108; PE32: opt+96 / opt+92.
+        const size_t dirBase = pe32plus ? 112 : 96;
+        const size_t numDirOff = pe32plus ? 108 : 92;
+        if (opt.size() < dirBase + 3 * 8 + 8) break;
+        uint32_t numDirs = 0;
+        std::memcpy(&numDirs, opt.data() + numDirOff, 4);
+        if (numDirs < 4) { ok = true; break; }  // no exception dir
+        std::memcpy(&excRva, opt.data() + dirBase + 3 * 8, 4);
+        std::memcpy(&excSize, opt.data() + dirBase + 3 * 8 + 4, 4);
+        if (excRva == 0 || excSize == 0) { ok = true; break; }
+        hasExc = true;
+        const uint64_t secOff = optOff + sizeOpt;
+        secs.reserve(nsec);
+        for (uint16_t i = 0; i < nsec; ++i) {
+            uint8_t sh[40];
+            if (!rd(secOff + static_cast<uint64_t>(i) * 40, sh,
+                   sizeof(sh)))
+                break;
+            Sec s{};
+            uint32_t vsize = 0, rawsize = 0;
+            std::memcpy(&vsize, sh + 8, 4);
+            std::memcpy(&s.vaddr, sh + 12, 4);
+            std::memcpy(&rawsize, sh + 16, 4);
+            std::memcpy(&s.rawptr, sh + 20, 4);
+            s.span = vsize > rawsize ? vsize : rawsize;
+            secs.push_back(s);
+        }
+        ok = true;
+    } while (false);
+    if (!ok) {
+        std::fclose(fp);
+        return false;
+    }
+    if (!hasExc) {
+        std::fclose(fp);
+        return true;  // valid PE, simply no exception directory
+    }
+    auto rvaToOff = [&](uint32_t rva, uint64_t& off) -> bool {
+        for (const Sec& s : secs) {
+            if (rva >= s.vaddr && rva - s.vaddr < s.span) {
+                off = static_cast<uint64_t>(s.rawptr) + (rva - s.vaddr);
+                return true;
+            }
+        }
+        if (!secs.empty() && rva < secs.front().vaddr) {
+            off = rva;  // headers map 1:1
+            return true;
+        }
+        return false;
+    };
+    // IMAGE_RUNTIME_FUNCTION_ENTRY is 12 bytes {Begin,End,UnwindInfo}.
+    constexpr size_t kEnt = sizeof(RUNTIME_FUNCTION);
+    static_assert(kEnt == 12, "RUNTIME_FUNCTION layout changed");
+    const uint64_t count = excSize / kEnt;
+    if (count == 0 || count > (1ull << 20)) {  // ~1M entries cap
+        std::fclose(fp);
+        return true;
+    }
+    uint64_t off = 0;
+    if (!rvaToOff(excRva, off)) {
+        std::fclose(fp);
+        return true;  // dir RVA outside sections: no unwind info
+    }
+    out.resize(static_cast<size_t>(count));
+    const bool readOk =
+        rd(off, out.data(), static_cast<size_t>(count) * kEnt);
+    std::fclose(fp);
+    if (!readOk) {
+        out.clear();
+        return true;  // truncated table: degrade to no unwind info
+    }
+    // .pdata is sorted by BeginAddress by convention; sort anyway so
+    // the binary search below never depends on file order.
+    std::sort(out.begin(), out.end(),
+              [](const RUNTIME_FUNCTION& a, const RUNTIME_FUNCTION& b) {
+                  return a.BeginAddress < b.BeginAddress;
+              });
+    return true;
+}
+
 // dbghelp.dll function table, resolved lazily by SymFuncs::load().
 // Every entry point dbghelp needs is fetched by name so partial or
 // ancient dbghelp builds fail the load() check cleanly.
@@ -368,6 +501,10 @@ struct SymFuncs {
     decltype(&::SymCleanup) Cleanup = nullptr;
     decltype(&::SymLoadModuleExW) LoadModuleEx = nullptr;
     decltype(&::SymEnumSymbolsW) EnumSymbols = nullptr;
+    // Optional: only needed by stackTrace()'s unwind. Fetched by name
+    // but NOT part of the required set — its absence degrades
+    // stackTrace() to {} + unwindNote(), never the symbol lane.
+    decltype(&::StackWalk64) StackWalk = nullptr;
     HMODULE mod = nullptr;
 
     bool load() {
@@ -384,6 +521,8 @@ struct SymFuncs {
             GetProcAddress(mod, "SymLoadModuleExW"));
         EnumSymbols = reinterpret_cast<decltype(EnumSymbols)>(
             GetProcAddress(mod, "SymEnumSymbolsW"));
+        StackWalk = reinterpret_cast<decltype(StackWalk)>(
+            GetProcAddress(mod, "StackWalk64"));
         if (!SetOptions || !Initialize || !Cleanup || !LoadModuleEx ||
             !EnumSymbols) {
             unload();
@@ -399,6 +538,7 @@ struct SymFuncs {
         Cleanup = nullptr;
         LoadModuleEx = nullptr;
         EnumSymbols = nullptr;
+        StackWalk = nullptr;
     }
 };
 
@@ -430,6 +570,79 @@ BOOL CALLBACK dbgSymEnumCb(PSYMBOL_INFOW sym, ULONG /*size*/,
     ctx->out->emplace_back(std::move(name),
                            static_cast<Addr>(sym->Address));
     return TRUE;
+}
+
+// ---- stack-unwind support (threads()/stackTrace()) ---------------------
+//
+// StackWalk64 needs three callbacks; none receive a user pointer, so
+// the active module table set is kept in the file-static `g_unwind`
+// slot — it is only live for the duration of one stackTrace() call
+// and the backend services one session per object (no concurrent
+// unwinds).
+
+// One loaded module's unwind + naming data.
+struct Win32PdataMod {
+    uint64_t base = 0;
+    uint64_t size = 0;
+    std::string name;   // module filename (Toolhelp szModule, UTF-8)
+    std::vector<RUNTIME_FUNCTION> funcs;  // sorted by BeginAddress
+};
+
+struct UnwindCtx {
+    const std::vector<std::unique_ptr<Win32PdataMod>>* mods = nullptr;
+};
+
+UnwindCtx g_unwind;
+
+// ReadProcessMemory adapter for StackWalk64's ReadMemoryRoutine
+// (PREAD_PROCESS_MEMORY_ROUTINE64: LPDWORD bytes-read, __stdcall).
+BOOL CALLBACK unwindReadMem(HANDLE hProcess, DWORD64 base, PVOID buf,
+                            DWORD size, LPDWORD read) {
+    SIZE_T n = 0;
+    const BOOL ok = ReadProcessMemory(
+        hProcess,
+        reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(base)), buf,
+        size, &n);
+    if (read) *read = static_cast<DWORD>(n);
+    return ok;
+}
+
+// Function-table access over our own .pdata tables
+// (PFUNCTION_TABLE_ACCESS_ROUTINE64 returns PVOID). `addr` is a VA in
+// the debuggee; entries store raw RVAs exactly like
+// RtlLookupFunctionEntry results (StackWalk64 resolves the module base
+// through unwindModuleBase for the .xdata read).
+PVOID CALLBACK unwindFuncTable(HANDLE /*hProcess*/, DWORD64 addr) {
+    const auto* mods = g_unwind.mods;
+    if (!mods) return nullptr;
+    for (const auto& m : *mods) {
+        if (addr < m->base || addr >= m->base + m->size) continue;
+        const uint32_t rva = static_cast<uint32_t>(addr - m->base);
+        const auto& f = m->funcs;
+        // Last entry with BeginAddress <= rva (funcs sorted).
+        auto it = std::upper_bound(
+            f.begin(), f.end(), rva,
+            [](uint32_t v, const RUNTIME_FUNCTION& e) {
+                return v < e.BeginAddress;
+            });
+        if (it == f.begin()) return nullptr;
+        --it;
+        if (rva >= it->EndAddress) return nullptr;
+        return const_cast<RUNTIME_FUNCTION*>(&*it);
+    }
+    return nullptr;
+}
+
+// Module base for the module containing `addr` (0 when unknown) —
+// StackWalk64 uses it to turn .pdata RVAs into debuggee VAs.
+DWORD64 CALLBACK unwindModuleBase(HANDLE /*hProcess*/, DWORD64 addr) {
+    const auto* mods = g_unwind.mods;
+    if (!mods) return 0;
+    for (const auto& m : *mods) {
+        if (addr >= m->base && addr < m->base + m->size)
+            return m->base;
+    }
+    return 0;
 }
 
 #endif  // _WIN32
@@ -586,6 +799,32 @@ struct Win32DebuggerBackend::Impl {
     // publics for the main module. Never fails open(): problems land
     // in `symbolNote` and symbols may be empty.
     void loadSymbols();
+
+    // ---- threads()/stackTrace() support ----
+    // Lazily-built per-module unwind tables: every loaded module's
+    // .pdata (parsed from its file on disk) plus its VA range, used by
+    // the StackWalk64 FunctionTableAccess/GetModuleBase callbacks and
+    // by frame naming. `funcs` vectors stay put after the build (the
+    // unique_ptr indirection keeps PdataMod objects stable too).
+    std::vector<std::unique_ptr<Win32PdataMod>> pdataMods;
+    bool pdataBuilt = false;
+    void buildPdataTables();
+    // pc/sp of an arbitrary (already-suspended) thread handle, per
+    // guest arch. False when the context cannot be read.
+    bool threadPcSp(HANDLE h, Addr& pc, Addr& sp);
+    // Lazily-sorted (addr -> name) copy of `symbols` for nearest-
+    // symbol frame naming.
+    bool symIndexBuilt = false;
+    std::vector<std::pair<Addr, std::string>> symIndex;
+    void buildSymIndex();
+    // Nearest symbol <= pcAddr with address inside [lo, hi); false
+    // when the module range holds no symbol at or below pcAddr.
+    bool lookupSymbolIn(Addr pcAddr, uint64_t lo, uint64_t hi,
+                        std::string& name, Addr& symAddr);
+    // Diagnostic for the most recent threads()/stackTrace() call
+    // ("" when clean) — deliberately separate from lastError, which
+    // tracks execution faults.
+    std::string unwindNote;
 
     ~Impl() {
         // dbghelp state must be released before hProcess closes.
@@ -1914,6 +2153,132 @@ void Win32DebuggerBackend::Impl::loadSymbols() {
     sym.Cleanup(hProcess);
     symInitDone = false;
     sym.unload();
+}
+
+// ---- threads()/stackTrace() implementation -------------------------------
+//
+// Thread enumeration is a Toolhelp32 snapshot + per-thread context
+// reads; unwinding is dbghelp StackWalk64 fed by our own .pdata tables
+// (no SymInitialize session needed — the callbacks below never touch
+// dbghelp state). Both only run while the debuggee is frozen at a
+// pending debug event, which is the backend's state after every public
+// call; no SuspendThread is ever issued (debug-event suspension is
+// process-wide — see debugger.hpp).
+
+void Win32DebuggerBackend::Impl::buildPdataTables() {
+    pdataBuilt = true;
+    pdataMods.clear();
+    if (!alive || pid == 0 || !hProcess) return;
+    HANDLE snap = CreateToolhelp32Snapshot(
+        TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    for (BOOL okm = Module32FirstW(snap, &me); okm;
+         okm = Module32NextW(snap, &me)) {
+        auto m = std::make_unique<Win32PdataMod>();
+        m->base = reinterpret_cast<uint64_t>(
+            reinterpret_cast<uintptr_t>(me.modBaseAddr));
+        m->size = me.modBaseSize;
+        // Module display name (UTF-8) for frame reporting.
+        int wn = WideCharToMultiByte(CP_UTF8, 0, me.szModule, -1,
+                                     nullptr, 0, nullptr, nullptr);
+        if (wn > 1) {
+            m->name.resize(static_cast<size_t>(wn - 1));
+            WideCharToMultiByte(CP_UTF8, 0, me.szModule, -1,
+                                m->name.data(), wn, nullptr, nullptr);
+        }
+        // Full path -> on-disk .pdata parse. Modules whose files are
+        // unreadable (or PEs without an exception directory) simply
+        // contribute an empty funcs table — module naming/base lookup
+        // still works.
+        int wp = WideCharToMultiByte(CP_UTF8, 0, me.szExePath, -1,
+                                     nullptr, 0, nullptr, nullptr);
+        if (wp > 1) {
+            std::string pathA(static_cast<size_t>(wp - 1), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, me.szExePath, -1,
+                                pathA.data(), wp, nullptr, nullptr);
+            peEnumeratePdata(pathA, m->funcs);
+        }
+        pdataMods.push_back(std::move(m));
+    }
+    CloseHandle(snap);
+}
+
+bool Win32DebuggerBackend::Impl::threadPcSp(HANDLE h, Addr& pc,
+                                            Addr& sp) {
+#if defined(_WIN64)
+    if (tarch == GuestArch::X86_32) {
+        if (!wow64GetCtx) return false;
+        WOW64_CONTEXT c{};
+        c.ContextFlags = WOW64_CONTEXT_CONTROL |
+                         WOW64_CONTEXT_INTEGER |
+                         WOW64_CONTEXT_SEGMENTS;
+        if (!wow64GetCtx(h, &c)) return false;
+        pc = c.Eip;
+        sp = c.Esp;
+        return true;
+    }
+#endif
+#if defined(_ARM64_)
+    if (tarch == GuestArch::ARM64) {
+        CONTEXT c{};
+        c.ContextFlags = kArm64CtxFlags;
+        if (!GetThreadContext(h, &c)) return false;
+        pc = c.Pc;
+        sp = c.Sp;
+        return true;
+    }
+#endif
+#if defined(_AMD64_)
+    CONTEXT c{};
+    c.ContextFlags = CONTEXT_AMD64 | CONTEXT_CONTROL |
+                     CONTEXT_INTEGER | CONTEXT_SEGMENTS;
+    if (!GetThreadContext(h, &c)) return false;
+    pc = c.Rip;
+    sp = c.Rsp;
+    return true;
+#else
+    (void)h;
+    (void)pc;
+    (void)sp;
+    return false;
+#endif
+}
+
+void Win32DebuggerBackend::Impl::buildSymIndex() {
+    symIndex.clear();
+    symIndex.reserve(symbols.size());
+    for (const auto& s : symbols) symIndex.emplace_back(s.second, s.first);
+    std::sort(symIndex.begin(), symIndex.end(),
+              [](const std::pair<Addr, std::string>& a,
+                 const std::pair<Addr, std::string>& b) {
+                  return a.first < b.first;
+              });
+    symIndexBuilt = true;
+}
+
+bool Win32DebuggerBackend::Impl::lookupSymbolIn(
+    Addr pcAddr, uint64_t lo, uint64_t hi, std::string& name,
+    Addr& symAddr) {
+    if (!symIndexBuilt) buildSymIndex();
+    // First symbol with addr >= lo, then scan while addr < hi keeping
+    // the last one <= pcAddr.
+    auto it = std::lower_bound(
+        symIndex.begin(), symIndex.end(),
+        std::make_pair(static_cast<Addr>(lo), std::string()),
+        [](const std::pair<Addr, std::string>& a,
+           const std::pair<Addr, std::string>& b) {
+            return a.first < b.first;
+        });
+    bool found = false;
+    for (; it != symIndex.end() && it->first < hi; ++it) {
+        if (it->first > pcAddr) break;
+        name = it->second;
+        symAddr = it->first;
+        found = true;
+    }
+    return found;
 }
 
 #endif  // _WIN32
@@ -3616,6 +3981,187 @@ uint32_t Win32DebuggerBackend::threadCount() const {
 #else
 uint32_t Win32DebuggerBackend::threadCount() const { return 0; }
 #endif
+
+std::vector<Win32ThreadInfo> Win32DebuggerBackend::threads() const {
+    std::vector<Win32ThreadInfo> out;
+#ifdef _WIN32
+    Impl& im = *impl_;
+    im.unwindNote.clear();
+    if (!im.alive || im.pid == 0) return out;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        im.unwindNote =
+            win32Err("threads: CreateToolhelp32Snapshot", GetLastError());
+        return out;
+    }
+    // While `pending` is set the debuggee is frozen at a debug event
+    // and that suspension is process-wide — every thread's context is
+    // readable with no SuspendThread (see debugger.hpp notes). When no
+    // event is pending (defensive path only) contexts are skipped and
+    // contextOk stays false rather than reading a running thread.
+    const bool frozen = im.pending;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    for (BOOL ok = Thread32First(snap, &te); ok;
+         ok = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != im.pid) continue;
+        Win32ThreadInfo ti{};
+        ti.tid = te.th32ThreadID;
+        ti.isCurrent = (ti.tid == im.curTid);
+        if (frozen) {
+            HANDLE h = im.threadHandle(ti.tid);
+            if (h) {
+                Addr pc = 0, sp = 0;
+                ti.contextOk = im.threadPcSp(h, pc, sp);
+                ti.pc = pc;
+                ti.sp = sp;
+            }
+        }
+        out.push_back(ti);
+    }
+    CloseHandle(snap);
+#endif
+    return out;
+}
+
+std::vector<Win32StackFrame> Win32DebuggerBackend::stackTrace(
+    uint32_t tid, size_t maxFrames) const {
+    std::vector<Win32StackFrame> out;
+#ifdef _WIN32
+    Impl& im = *impl_;
+    im.unwindNote.clear();
+    auto note = [&](const std::string& s) { im.unwindNote = s; };
+    if (!im.alive || !im.hProcess || im.pid == 0) {
+        note("stackTrace: no live debug session");
+        return out;
+    }
+    if (!im.pending) {
+        note("stackTrace: debuggee is not stopped at a debug event");
+        return out;
+    }
+    if (maxFrames == 0) maxFrames = 64;
+    if (maxFrames > 256) maxFrames = 256;
+#if defined(_AMD64_)
+    if (im.tarch != GuestArch::X64) {
+        note("stackTrace: only x86-64 guests unwind today "
+             "(WOW64 i386 / ARM64 guests unsupported)");
+        return out;
+    }
+    // dbghelp is only needed for StackWalk64 itself — the unwind
+    // tables come from our own .pdata parse, so no SymInitialize
+    // session, PDB, or symbol server is involved.
+    if (!im.sym.load() || !im.sym.StackWalk) {
+        note("stackTrace: dbghelp.dll StackWalk64 unavailable");
+        return out;
+    }
+    if (!im.pdataBuilt) im.buildPdataTables();
+    if (im.pdataMods.empty()) {
+        note("stackTrace: no module unwind info (.pdata)");
+        return out;
+    }
+    const DWORD target =
+        tid != 0 ? tid
+                 : (im.pendingTid != 0 ? im.pendingTid : im.curTid);
+    HANDLE hThread = im.threadHandle(target);
+    if (!hThread) {
+        note("stackTrace: cannot open thread " +
+             std::to_string(target));
+        return out;
+    }
+    CONTEXT ctx{};
+    ctx.ContextFlags = CONTEXT_AMD64 | CONTEXT_CONTROL |
+                       CONTEXT_INTEGER | CONTEXT_SEGMENTS;
+    if (!GetThreadContext(hThread, &ctx)) {
+        note(win32Err("stackTrace: GetThreadContext", GetLastError()));
+        return out;
+    }
+    // Publish the module table set for the StackWalk64 callbacks
+    // (they receive no user pointer — see UnwindCtx/g_unwind).
+    g_unwind.mods = &im.pdataMods;
+    STACKFRAME64 sf{};
+    sf.AddrPC.Offset = ctx.Rip;
+    sf.AddrPC.Mode = AddrModeFlat;
+    sf.AddrReturn.Mode = AddrModeFlat;
+    sf.AddrFrame.Offset = ctx.Rbp;
+    sf.AddrFrame.Mode = AddrModeFlat;
+    sf.AddrStack.Offset = ctx.Rsp;
+    sf.AddrStack.Mode = AddrModeFlat;
+    sf.AddrBStore.Mode = AddrModeFlat;
+    CONTEXT walkCtx = ctx;
+    // StackWalk64 contract (mirrors RtlVirtualUnwind-style walking):
+    // each successful call rewrites `sf` to describe the frame it just
+    // produced — AddrPC = that frame's pc (live Rip for frame 0, the
+    // caller's return address deeper down), AddrStack/AddrFrame the
+    // frame's sp/fp, and AddrReturn the NEXT frame's pc (0 at the top
+    // of the stack, which ends the walk on the following call).
+    uint64_t prevPc = 0;
+    for (size_t i = 0; i < maxFrames; ++i) {
+        if (!im.sym.StackWalk(
+                IMAGE_FILE_MACHINE_AMD64, im.hProcess, hThread, &sf,
+                &walkCtx, &unwindReadMem, &unwindFuncTable,
+                &unwindModuleBase, nullptr)) {
+            if (i == 0) {
+                note("stackTrace: StackWalk64 failed on the first "
+                     "frame (error " +
+                     std::to_string(GetLastError()) + ")");
+            }
+            break;
+        }
+        const uint64_t framePc = sf.AddrPC.Offset;
+        if (framePc == 0 || framePc == prevPc) break;
+        Win32StackFrame f;
+        f.pc = framePc;
+        f.sp = sf.AddrStack.Offset;
+        f.fp = sf.AddrFrame.Offset;
+        // Module + nearest-symbol naming for this pc.
+        const Win32PdataMod* mod = nullptr;
+        for (const auto& m : im.pdataMods) {
+            if (framePc >= m->base && framePc < m->base + m->size) {
+                mod = m.get();
+                break;
+            }
+        }
+        if (mod) {
+            f.moduleBase = mod->base;
+            f.module = mod->name;
+            std::string fname;
+            Addr faddr = 0;
+            if (im.lookupSymbolIn(framePc, mod->base,
+                                  mod->base + mod->size, fname, faddr)) {
+                f.function = std::move(fname);
+                f.functionAddr = faddr;
+                f.offset = framePc - faddr;
+            } else {
+                f.offset = framePc - mod->base;
+            }
+        }
+        out.push_back(std::move(f));
+        prevPc = framePc;
+    }
+    g_unwind.mods = nullptr;
+    if (out.empty()) {
+        note("stackTrace: StackWalk64 produced no frames "
+             "(missing unwind info or unreadable memory)");
+    }
+#else
+    (void)tid;
+    (void)maxFrames;
+    note("stackTrace: requires an x64 host build");
+#endif
+#else
+    (void)tid;
+    (void)maxFrames;
+#endif
+    return out;
+}
+
+std::string Win32DebuggerBackend::unwindNote() const {
+#ifdef _WIN32
+    return impl_->unwindNote;
+#else
+    return "";
+#endif
+}
 
 Win32DebuggerBackend::~Win32DebuggerBackend() {
 #ifdef _WIN32

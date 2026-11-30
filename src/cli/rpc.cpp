@@ -68,6 +68,14 @@
 //   emuBreaks  {elf}              list the session's breakpoints
 //   emuRewind  {elf, steps?}      reverse-execute n traced steps
 //   emuRewindTo{elf, pc|addr}     rewind to just before pc last ran
+//   emuThreads {elf}              -> {threads:[{tid,pc,sp,stopped,
+//                                 current}]} — win32 native sessions
+//                                 only (the emu backend reports its
+//                                 honest single-threaded count=1)
+//   emuStack   {elf, tid?, maxFrames?}
+//                                 -> {frames:[{pc,sp,fp,module,function,
+//                                 offset}]} — win32 native sessions
+//                                 only (StackWalk64 unwind)
 //   emuReset   {elf, entry?, args?, trace?, traceCap?}
 //   emuClose   {elf}
 // Results carry {stop, rc, pc, steps[, ret, error]}; stop codes match
@@ -928,6 +936,89 @@ Json emuMethod(const std::string& method, ElfSession& sess,
         r.set("breakpoints", std::move(list));
         return r;
     }
+    if (method == "emuThreads") {
+        // Real OS thread list — a Win32DebuggerBackend extension
+        // (threads() is not part of IDebuggerBackend). The emu
+        // backend is single-threaded: report the honest count=1.
+        Json r = Json::objectV();
+        auto* w = dynamic_cast<Win32DebuggerBackend*>(&s);
+        if (w) {
+            const auto th = w->threads();
+            Json list = Json::arrayV();
+            for (const Win32ThreadInfo& t : th) {
+                Json o = Json::objectV();
+                o.set("tid", Json::numberV(
+                               static_cast<double>(t.tid)));
+                o.set("pc", Json::stringV(emuHex64(t.pc)));
+                o.set("sp", Json::stringV(emuHex64(t.sp)));
+                o.set("stopped",
+                      Json::booleanV(t.contextOk));
+                o.set("current",
+                      Json::booleanV(t.isCurrent));
+                list.arr.push_back(std::move(o));
+            }
+            r.set("threads", std::move(list));
+            r.set("count",
+                  Json::numberV(static_cast<double>(th.size())));
+            const std::string note = w->unwindNote();
+            if (!note.empty()) r.set("note", Json::stringV(note));
+        } else {
+            r.set("threads", Json::arrayV());
+            r.set("count", Json::numberV(1));
+            r.set("note", Json::stringV(
+                "single-threaded emulation backend"));
+        }
+        return r;
+    }
+    if (method == "emuStack") {
+        // Call-stack unwind — Win32DebuggerBackend extension only
+        // (StackWalk64 over .pdata; x86-64 guests). tid 0 = the thread
+        // that produced the pending stop; maxFrames default 64.
+        auto* w = dynamic_cast<Win32DebuggerBackend*>(&s);
+        if (!w) {
+            throw RpcError(
+                "emuStack: only supported on win32 native sessions "
+                "(emuOpenNative)");
+        }
+        uint32_t tid = 0;
+        const std::string tidTxt = rpcParamString(params, "tid");
+        if (!tidTxt.empty()) {
+            Addr tv = 0;
+            if (!parseAddress(tidTxt, tv) || tv == 0 ||
+                tv > 0xffffffffull) {
+                throw RpcError("emuStack: bad tid '" + tidTxt + "'");
+            }
+            tid = static_cast<uint32_t>(tv);
+        }
+        const uint64_t maxFrames =
+            emuUintParam(params, "maxFrames", 64);
+        const auto frames = w->stackTrace(tid,
+                                          static_cast<size_t>(maxFrames));
+        Json r = Json::objectV();
+        Json list = Json::arrayV();
+        for (const Win32StackFrame& f : frames) {
+            Json o = Json::objectV();
+            o.set("pc", Json::stringV(emuHex64(f.pc)));
+            o.set("sp", Json::stringV(emuHex64(f.sp)));
+            o.set("fp", Json::stringV(emuHex64(f.fp)));
+            o.set("moduleBase",
+                  Json::stringV(emuHex64(f.moduleBase)));
+            o.set("module", Json::stringV(f.module));
+            o.set("function", Json::stringV(f.function));
+            o.set("functionAddr",
+                  Json::stringV(emuHex64(f.functionAddr)));
+            o.set("offset",
+                  Json::numberV(static_cast<double>(f.offset)));
+            list.arr.push_back(std::move(o));
+        }
+        r.set("frames", std::move(list));
+        r.set("count",
+              Json::numberV(static_cast<double>(frames.size())));
+        r.set("tid", Json::numberV(static_cast<double>(tid)));
+        const std::string note = w->unwindNote();
+        if (!note.empty()) r.set("note", Json::stringV(note));
+        return r;
+    }
     if (method == "emuRewind" || method == "emuRewindTo") {
         if (!s.supportsReverse()) {
             throw RpcError(std::string(method) +
@@ -1452,7 +1543,7 @@ struct RpcServer {
             "emuMemWrite", "emuReset", "emuClose", "emuRegWrite",
             "emuSetPc", "emuWatch", "emuUnwatch", "emuBreak",
             "emuUnbreak", "emuBreaks", "emuRewind",
-            "emuRewindTo"};
+            "emuRewindTo", "emuThreads", "emuStack"};
         if (!kMethods.count(method)) {
             throw RpcError("unknown method '" + method + "'");
         }
@@ -1475,7 +1566,8 @@ struct RpcServer {
             method == "emuWatch" || method == "emuUnwatch" ||
             method == "emuBreak" || method == "emuUnbreak" ||
             method == "emuBreaks" ||
-            method == "emuRewind" || method == "emuRewindTo") {
+            method == "emuRewind" || method == "emuRewindTo" ||
+            method == "emuThreads" || method == "emuStack") {
             return emuMethod(method, sess, elf, params, rawBase);
         }
 
