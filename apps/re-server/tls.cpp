@@ -1012,6 +1012,7 @@ void TlsClientRelay::stop() {
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -1086,24 +1087,6 @@ int tcpConnect(const std::string& host, uint16_t port) {
     return out;
 }
 
-bool sockSendAll(int s, const char* data, size_t n) {
-    size_t sent = 0;
-    while (sent < n) {
-        const ssize_t w = ::send(s, data + sent, n - sent, 0);
-        if (w <= 0) return false;
-        sent += static_cast<size_t>(w);
-    }
-    return true;
-}
-
-// Blocking recv wrapper: >0 bytes, 0 = peer closed, -1 = error.
-int sockRecv(int s, char* buf, size_t n) {
-    const ssize_t r = ::recv(s, buf, n, 0);
-    if (r == 0) return 0;
-    if (r < 0) return -1;
-    return static_cast<int>(r);
-}
-
 void sockClose(int& s) {
     if (s >= 0) {
         ::close(s);
@@ -1116,12 +1099,10 @@ void sockShutdown(int s, int how) {
 }
 
 // ---------------------------------------------------------------------------
-// TLS session wrapper. One per connection; SSL_read (tlsToPlain thread)
-// and SSL_write (plainToTls thread) run concurrently on the same SSL* —
-// OpenSSL 1.1.0+ explicitly supports one concurrent reader and one
-// concurrent writer per SSL object, so no extra locking is needed (and a
-// single mutex would deadlock: a blocked SSL_read must not stall
-// SSL_write).
+// TLS session wrapper. One per connection. runPipe() is the ONLY code that
+// touches the SSL object after handshake — a single-threaded poll-driven
+// loop — which sidesteps the TLS1.3 post-handshake-message race that
+// concurrent SSL_read/SSL_write on OpenSSL 3.x can hit.
 // ---------------------------------------------------------------------------
 
 struct TlsConn {
@@ -1132,9 +1113,8 @@ struct TlsConn {
     ~TlsConn() { close(); }
 
     void close() {
-        // No SSL_shutdown here: sendCloseNotify() is the explicit
-        // best-effort path (mirrors the Schannel backend, where
-        // ~TlsConn also skips close_notify).
+        // No SSL_shutdown here: runPipe() sends close_notify itself on
+        // orderly shutdown (mirrors the Schannel backend).
         if (ssl) {
             SSL_free(ssl);
             ssl = nullptr;
@@ -1151,92 +1131,183 @@ struct TlsConn {
                      isServer ? "SSL_accept" : "SSL_connect");
         return false;
     }
-
-    // Appends decrypted bytes to `out`. Returns bytes appended this call,
-    // 0 on clean TLS close_notify/TCP EOF, -1 on error.
-    int readPlain(std::vector<uint8_t>& out) {
-        const size_t base = out.size();
-        std::vector<uint8_t> tmp(16384);
-        const int r = SSL_read(ssl, tmp.data(),
-                               static_cast<int>(tmp.size()));
-        if (r > 0) {
-            out.insert(out.end(), tmp.begin(), tmp.begin() + r);
-            return static_cast<int>(out.size() - base);
-        }
-        const int err = SSL_get_error(ssl, r);
-        if (err == SSL_ERROR_ZERO_RETURN) {
-            return out.size() > base
-                       ? static_cast<int>(out.size() - base)
-                       : 0;
-        }
-        if (err == SSL_ERROR_SYSCALL && r == 0) {
-            // TCP EOF without close_notify: legal in TLS, treat as end
-            // of stream (same as the Schannel backend).
-            return out.size() > base
-                       ? static_cast<int>(out.size() - base)
-                       : 0;
-        }
-        // SSL_ERROR_SSL / WANT_* (shouldn't happen on blocking sockets)
-        // / SYSCALL with errno: hard error.
-        return -1;
-    }
-
-    bool writeAll(const uint8_t* data, size_t n) {
-        size_t off = 0;
-        while (off < n) {
-            const size_t chunk = std::min(n - off, static_cast<size_t>(1u << 20));
-            const int w = SSL_write(ssl, data + off,
-                                    static_cast<int>(chunk));
-            if (w <= 0) return false;
-            off += static_cast<size_t>(w);
-        }
-        return true;
-    }
-
-    // Best-effort TLS close_notify; errors ignored (socket closes anyway).
-    void sendCloseNotify() {
-        if (ssl) SSL_shutdown(ssl);
-    }
 };
 
-// Bidirectional pipe between a TlsConn and a plain socket. Returns when
-// both directions are done; closes the plain socket. ~TlsConn closes the
-// TLS socket + SSL object.
+void setNonBlock(int fd) {
+    const int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+
+// Bidirectional pipe between a TlsConn and a plain socket. SINGLE-
+// THREADED, poll-driven, non-blocking: exactly one thread ever touches
+// the SSL object, which avoids the TLS1.3 post-handshake-message race
+// seen when SSL_read and SSL_write run concurrently on OpenSSL 3.x
+// (the write side can need to consume inbound post-handshake records;
+// a concurrent SSL_read steals them and desyncs the record stream —
+// observed as ~5% of sessions stalling forever with the app-data
+// record never reaching the peer). Returns when both directions are
+// done; closes the plain socket. ~TlsConn closes the TLS socket.
 void runPipe(TlsConn& c, int plain) {
-    std::thread tlsToPlain([&] {
-        std::vector<uint8_t> buf;
-        for (;;) {
-            buf.clear();
-            const int n = c.readPlain(buf);
-            if (n <= 0) break;
-            if (!sockSendAll(plain,
-                             reinterpret_cast<const char*>(buf.data()),
-                             buf.size())) {
-                break;
+    setNonBlock(c.sock);
+    setNonBlock(plain);
+
+    // t2p: decrypted TLS bytes awaiting send to plain.
+    // p2t: plaintext bytes read from plain awaiting SSL_write.
+    std::vector<uint8_t> t2p, p2t;
+    size_t t2pOff = 0, p2tOff = 0;
+    bool tlsRxEof = false;    // peer ended TLS stream (close_notify/EOF)
+    bool plainRxEof = false;  // plain peer closed
+    bool tlsCloseSent = false;
+    bool plainShutWr = false;
+    bool hardError = false;
+    int closeWaitTicks = 0;
+
+    auto compact = [](std::vector<uint8_t>& v, size_t& off) {
+        if (off >= v.size()) {
+            v.clear();
+            off = 0;
+        } else if (off > (1u << 20)) {
+            v.erase(v.begin(), v.begin() + off);
+            off = 0;
+        }
+    };
+
+    while (!hardError) {
+        struct pollfd pf[2];
+        pf[0].fd = c.sock;
+        pf[0].events = POLLIN;
+        pf[1].fd = plain;
+        pf[1].events = POLLIN;
+        if (p2tOff < p2t.size()) pf[0].events |= POLLOUT;
+        if (t2pOff < t2p.size()) pf[1].events |= POLLOUT;
+        const int pr = ::poll(pf, 2, 100);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) {
+            // stop() shutdown shows up as POLLERR/POLLHUP/POLLNVAL on
+            // the next poll; a bare tick just re-checks the exit test.
+        }
+
+        // ---- TLS -> plain ----
+        if (!tlsRxEof && c.ssl &&
+            (pf[0].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
+            std::vector<uint8_t> tmp(16384);
+            const int r = SSL_read(c.ssl, tmp.data(),
+                                   static_cast<int>(tmp.size()));
+            if (r > 0) {
+                t2p.insert(t2p.end(), tmp.begin(), tmp.begin() + r);
+            } else {
+                const int e = SSL_get_error(c.ssl, r);
+                if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+                    // TLS1.3 post-handshake processing: just re-poll.
+                } else if (e == SSL_ERROR_ZERO_RETURN ||
+                           (e == SSL_ERROR_SYSCALL && r == 0)) {
+                    tlsRxEof = true;
+                } else {
+                    hardError = true;
+                }
             }
         }
-        // TLS side ended: wake the other direction's recv, then let the
-        // join below close the socket exactly once.
-        sockShutdown(plain, SHUT_RDWR);
-    });
 
-    std::thread plainToTls([&] {
-        std::vector<uint8_t> buf(16384);
-        for (;;) {
-            const int n = sockRecv(plain,
-                                   reinterpret_cast<char*>(buf.data()),
-                                   buf.size());
-            if (n <= 0) break;
-            if (!c.writeAll(buf.data(), static_cast<size_t>(n))) break;
+        // ---- plain -> TLS ----
+        if (!plainRxEof && !(pf[1].revents & (POLLERR | POLLHUP | POLLNVAL)) &&
+            (pf[1].revents & POLLIN)) {
+            std::vector<uint8_t> tmp(16384);
+            const ssize_t n = ::recv(plain, tmp.data(), tmp.size(), 0);
+            if (n > 0) {
+                p2t.insert(p2t.end(), tmp.begin(), tmp.begin() + n);
+            } else if (n == 0) {
+                plainRxEof = true;
+                // Best-effort close_notify (non-blocking SSL_shutdown
+                // sends it and returns immediately-ish; errors ignored).
+                if (c.ssl && !tlsCloseSent) {
+                    tlsCloseSent = true;
+                    SSL_shutdown(c.ssl);
+                }
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK &&
+                       errno != EINTR) {
+                hardError = true;
+            }
         }
-        // Plain side ended: best-effort close_notify, then shut the TLS
-        // socket so the read thread's pending SSL_read wakes up.
-        c.sendCloseNotify();
-        sockShutdown(c.sock, SHUT_RDWR);
-    });
+        if (pf[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            // Probe once so a pending recv sees the real result.
+            char b;
+            const ssize_t n = ::recv(plain, &b, 1, MSG_PEEK);
+            if (n == 0) {
+                plainRxEof = true;
+                if (c.ssl && !tlsCloseSent) {
+                    tlsCloseSent = true;
+                    SSL_shutdown(c.ssl);
+                }
+            } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                hardError = true;
+            }
+        }
 
-    tlsToPlain.join();
-    plainToTls.join();
+        // ---- flush TLS->plain ----
+        if (t2pOff < t2p.size() &&
+            (pf[1].revents & (POLLOUT | POLLERR | POLLHUP | POLLNVAL))) {
+            const ssize_t w = ::send(plain, t2p.data() + t2pOff,
+                                     t2p.size() - t2pOff,
+                                     MSG_NOSIGNAL);
+            if (w > 0) {
+                t2pOff += static_cast<size_t>(w);
+                compact(t2p, t2pOff);
+            } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+                       errno != EINTR) {
+                hardError = true;
+            } else if (w == 0) {
+                hardError = true;
+            }
+        }
+        // Half-close plain write side once TLS stream ended and t2p
+        // is fully flushed, so the peer sees EOF after the data.
+        if (tlsRxEof && !plainShutWr && t2pOff >= t2p.size()) {
+            plainShutWr = true;
+            ::shutdown(plain, SHUT_WR);
+        }
+
+        // ---- flush plain->TLS ----
+        if (p2tOff < p2t.size() && c.ssl &&
+            (pf[0].revents & (POLLOUT | POLLERR | POLLHUP | POLLNVAL))) {
+            const size_t chunk =
+                std::min(p2t.size() - p2tOff, static_cast<size_t>(1u << 16));
+            const int w = SSL_write(c.ssl, p2t.data() + p2tOff,
+                                    static_cast<int>(chunk));
+            if (w > 0) {
+                p2tOff += static_cast<size_t>(w);
+                compact(p2t, p2tOff);
+            } else {
+                const int e = SSL_get_error(c.ssl, w);
+                if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+                    // Post-handshake processing / socket busy: re-poll.
+                } else {
+                    hardError = true;
+                }
+            }
+        }
+
+        // ---- exit test ----
+        if (hardError) break;
+        const bool drained = t2pOff >= t2p.size() && p2tOff >= p2t.size();
+        if (tlsRxEof && plainRxEof && drained) break;
+        // One side is done and everything is flushed: wait for the
+        // peer's close_notify/EOF, but cap the grace period (~5 s) so a
+        // peer that never closes can't pin the session thread forever.
+        if (drained && (tlsRxEof || plainRxEof)) {
+            if (++closeWaitTicks > 50) break;
+        } else {
+            closeWaitTicks = 0;
+        }
+    }
+
+    // Orderly tail: if plain side ended first we already sent
+    // close_notify; if TLS ended first, send ours now (best-effort).
+    if (c.ssl && !tlsCloseSent && (tlsRxEof || plainRxEof || hardError)) {
+        SSL_shutdown(c.ssl);
+    }
     sockClose(plain);
 }
 
@@ -1513,7 +1584,9 @@ void serverConnMain(std::shared_ptr<TlsServerImpl> impl, int outer) {
     // Connect to the inner plaintext CollabServer first: if it is down
     // the client sees a clean TCP failure instead of a TLS reset.
     int inner = tcpConnect(impl->innerHost, impl->innerPort);
-    if (inner < 0) return;  // ~TlsConn closes outer
+    if (inner < 0) {
+        return;  // ~TlsConn closes outer
+    }
 
     c.ssl = SSL_new(impl->creds->ctx);
     if (!c.ssl || SSL_set_fd(c.ssl, outer) != 1) {

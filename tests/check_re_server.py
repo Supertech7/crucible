@@ -14,11 +14,11 @@ Drives the standalone binary against re-collab clients:
      the same .reproj, the op log survives via the .reops sidecar and
      a fresh client still catches up.
   4. A non-loopback bind prints the plaintext-TCP warning.
-  5. TLS (Windows Schannel, --tls): flag/cert validation, a real TLS
-     handshake + op-log sync via `re-collab sync --tls`, rejection of a
-     plaintext client, and an independent Python-ssl client check.
-     Skipped with a printed reason when openssl is unavailable for
-     in-test cert generation.
+  5. TLS (--tls; Schannel on Windows, OpenSSL elsewhere): flag/cert
+     validation, a real TLS handshake + op-log sync via
+     `re-collab sync --tls`, rejection of a plaintext client, and an
+     independent Python-ssl client check. Skipped with a printed
+     reason when openssl is unavailable for in-test cert generation.
 
 Requires --re-server and --re-collab.
 """
@@ -240,16 +240,22 @@ def main() -> int:
               f"{bad.stdout}\n{bad.stderr}")
 
         # -- 8. TLS end-to-end (needs openssl to mint a self-signed PFX).
-        #       The TLS backend is Windows Schannel only (tls.cpp fails
-        #       loudly elsewhere), so the handshake checks are Windows-
-        #       only; flag validation above still ran everywhere.
+        #       The TLS backend is Schannel on Windows and OpenSSL on
+        #       other platforms when the build found it (tls.cpp fails
+        #       loudly otherwise). Probe the binary first: a build with
+        #       no TLS backend reports "no TLS backend" from
+        #       TlsServer::load — skip the handshake checks there rather
+        #       than fail, since flag validation above still ran.
         openssl = shutil.which("openssl")
-        if os.name != "nt":
-            print("note: TLS backend is Windows-only — skipping TLS "
-                  "handshake checks (flag validation above still ran)")
-        elif not openssl:
-            print("note: openssl not found — skipping TLS handshake "
-                  "checks (flag validation above still ran)")
+        probe = run(srv, srv_db, "--tls", "--tls-cert",
+                    os.path.join(td, "missing.pfx"))
+        no_backend = (probe.returncode != 0 and
+                      "no TLS backend" in probe.stderr)
+        if not openssl or no_backend:
+            print("note: TLS handshake checks skipped "
+                  f"({'openssl' if openssl else 'openssl CLI'}, "
+                  f"{'no TLS backend in build' if no_backend else ''})"
+                  " — flag validation above still ran")
         else:
             cert = os.path.join(td, "cert.pem")
             key = os.path.join(td, "key.pem")
@@ -301,7 +307,8 @@ def main() -> int:
                       "TLS server")
 
                 # 8c. re-collab sync --tls --tls-insecure: full op-log
-                #     sync through the Schannel client relay.
+                #     sync through the TLS client relay (Schannel or
+                #     OpenSSL, whichever the build selected).
                 d_db = os.path.join(td, "dave.reproj")
                 must(rc, "edit", d_db, "--kind", "comment",
                      "--addr", "0x7000", "--text", "dave over tls",
