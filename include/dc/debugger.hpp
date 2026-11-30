@@ -521,12 +521,16 @@ struct Win32StackFrame {
 //     args (WOW64), x0..x3 (ARM64).
 //   * Symbols come from two lanes filled at open(): PE export-table
 //     parsing for EVERY loaded module (always attempted — needs only
-//     readable module files), plus dbghelp.dll PDB publics for the
-//     MAIN module only when dbghelp loads and a PDB is reachable via
-//     _NT_SYMBOL_PATH/default search. dbghelp is resolved dynamically:
-//     its absence degrades to exports-only, never a failed open.
-//     symbols() may legitimately be empty (e.g. a PDB-less exe with no
-//     exports); Impl::symbolNote records why.
+//     readable module files), plus dbghelp.dll PDB publics enumerated
+//     per module when dbghelp loads and PDBs are reachable via
+//     _NT_SYMBOL_PATH/default search. The module set is the Toolhelp32
+//     snapshot at open() — DLLs loaded later are not covered.
+//     Duplicate symbol names across modules resolve first-wins:
+//     exports precede PDB publics and earlier-loaded modules precede
+//     later ones (the exe is enumerated first). dbghelp is resolved
+//     dynamically: its absence degrades to exports-only, never a
+//     failed open. symbols() may legitimately be empty (e.g. a
+//     PDB-less exe with no exports); Impl::symbolNote records why.
 //   * The destructor detaches (DebugActiveProcessStop) — it never
 //     kills the debuggee — after restoring all patched breakpoint
 //     bytes. Removing the backend mid-run leaves the process running.
@@ -634,21 +638,24 @@ public:
     // otherwise entries report contextOk=false with pc/sp = 0.
     std::vector<Win32ThreadInfo> threads() const;
     //
-    // stackTrace(tid, maxFrames): call-stack unwind of one thread via
-    // dbghelp StackWalk64. Function-table access is served by .pdata
+    // stackTrace(tid, maxFrames): call-stack unwind of one thread.
+    // x86-64 guests on x64 hosts use dbghelp StackWalk64 with
+    // function-table access served by .pdata
     // (IMAGE_RUNTIME_FUNCTION_ENTRY) tables parsed from each loaded
     // module's PE image at first use — NO dbghelp session, PDB, or
     // symbol server is required, so unwinding works even when the
-    // symbol lane degraded to exports-only (or nothing). `tid` == 0
+    // symbol lane degraded to exports-only (or nothing). ARM64 guests
+    // on ARM64 hosts use a frame-pointer (x29/x30) chain walk — a
+    // heuristic, NOT .xdata packed-unwind decoding: leaf/FPO-compiled
+    // functions lose frames (see win32dbg::arm64FpChain). `tid` == 0
     // selects the thread that produced the pending stop.
     //
-    // Honest limits: only x86-64 guests on x64 hosts unwind today —
-    // WOW64 i386 contexts and ARM64 guests return {} (see
-    // unwindNote()). Leaf/dynamic frames without unwind info may be
-    // missing or approximate; frames whose pc cannot be read simply
-    // end the walk. Only meaningful at a stop (the backend's normal
-    // state between public calls). `maxFrames` 0 = default 64, hard
-    // cap 256.
+    // Honest limits: WOW64 i386 guests and cross-host arch
+    // combinations return {} (see unwindNote()). Leaf/dynamic frames
+    // without unwind info may be missing or approximate; frames whose
+    // pc cannot be read simply end the walk. Only meaningful at a
+    // stop (the backend's normal state between public calls).
+    // `maxFrames` 0 = default 64, hard cap 256.
     std::vector<Win32StackFrame> stackTrace(uint32_t tid = 0,
                                             size_t maxFrames = 0) const;
     // Diagnostic for the most recent threads()/stackTrace() call (""
@@ -880,5 +887,71 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// ---- win32dbg: pure helpers exposed for unit tests -----------------------
+// Platform-free pieces of src/win32_debugger.cpp's unwind support,
+// factored out so tests can exercise them on synthetic data without a
+// debug session. Not part of IDebuggerBackend; signatures may change.
+namespace win32dbg {
+
+// One frame from arm64FpChain(). `pc` is the live Pc for frame 0 and
+// the caller's return address (saved x30/LR, pointing just past the
+// `bl`) for deeper frames; `sp`/`fp` are that frame's stack/frame
+// pointer values (sp is exact for frame 0, fp+16 approximation for
+// deeper frames).
+struct Arm64FpFrame {
+    uint64_t pc = 0;
+    uint64_t sp = 0;
+    uint64_t fp = 0;
+};
+
+// AArch64 frame-pointer-chain unwind (x29/x30 convention): each frame
+// record is [x29+0] = caller x29, [x29+8] = saved x30 (return address
+// into the caller). `read(addr, buf, n)` must return true only when
+// all n bytes were read. The walk stops when fp is 0, a record read
+// fails, the saved LR is 0/misaligned, or the chain stops growing
+// upward (callers sit at higher addresses on the descending stack;
+// non-increasing or misaligned values mean the chain is corrupt or
+// the function kept no frame pointer). maxFrames 0 = 64, hard cap 256.
+//
+// Honest limits: this is the best-effort fallback, NOT a real
+// unwinder — AArch64 PE images carry unwind data in .xdata packed
+// UNWIND_INFO codes (different format from x64 .pdata) which this does
+// not parse, so leaf functions and FPO-compiled code (common on
+// ARM64, where x29 is not guaranteed) silently lose frames. Frames
+// are still emitted while the chain holds.
+template <typename ReadMem>
+std::vector<Arm64FpFrame> arm64FpChain(uint64_t pc, uint64_t sp,
+                                       uint64_t fp, size_t maxFrames,
+                                       ReadMem&& read) {
+    std::vector<Arm64FpFrame> out;
+    if (pc == 0) return out;
+    if (maxFrames == 0) maxFrames = 64;
+    if (maxFrames > 256) maxFrames = 256;
+    out.push_back({pc, sp, fp});
+    uint64_t curFp = fp;
+    while (out.size() < maxFrames && curFp != 0) {
+        uint64_t rec[2] = {};
+        if (!read(curFp, rec, sizeof(rec))) break;
+        const uint64_t nextFp = rec[0];
+        const uint64_t retPc = rec[1];
+        // Saved LR must be a plausible code address (4-aligned, nonzero)
+        // or there is no caller frame to emit. nextFp == 0 is the
+        // legitimate chain terminator — the record still yields the
+        // outermost frame's pc; a NONZERO nextFp must be higher than
+        // curFp (callers sit above on the descending stack) and at
+        // least 8-aligned, else the chain is corrupt.
+        if (retPc == 0 || (retPc & 3) != 0) break;
+        if (nextFp != 0 && (nextFp <= curFp || (nextFp & 7) != 0))
+            break;
+        // The caller's sp at the `bl` is the callee frame's top + 16
+        // (the stp x29,x30,[sp,#-16]! prologue makes fp == sp there).
+        out.push_back({retPc, curFp + 16, nextFp});
+        curFp = nextFp;
+    }
+    return out;
+}
+
+}  // namespace win32dbg
 
 }  // namespace dc

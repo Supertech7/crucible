@@ -198,19 +198,27 @@ bool peEntryRva(const std::string& path, uint32_t& entryRva,
 //      candidates. This lane always works while the module files are
 //      readable, and it is what dbghelp itself falls back to for
 //      exported functions when no PDB exists.
-//   2. dbghelp.dll PDB publics for the MAIN module only — resolved
-//      dynamically (LoadLibrary/GetProcAddress) so dbghelp absence is
-//      a clean degradation, not a load failure. SymInitialize honors
-//      _NT_SYMBOL_PATH (wide, via GetEnvironmentVariableW): unset ->
-//      dbghelp's built-in default search (module directories, no
-//      network server); set -> full sympath syntax including
-//      srv*<cache>*<server> download paths. There is deliberately NO
-//      implicit Microsoft symbol server: silently fetching PDBs for
-//      system DLLs on every attach would be slow and surprising.
-//      Only the main module is enumerated: a full SymEnumSymbols over
-//      every loaded DLL would pull/download megabytes of publics for
-//      marginal entry-resolution gain (exports already cover name ->
-//      addr for the rest).
+//   2. dbghelp.dll PDB publics for EVERY module loaded at open() —
+//      resolved dynamically (LoadLibrary/GetProcAddress) so dbghelp
+//      absence is a clean degradation, not a load failure.
+//      SymInitialize honors _NT_SYMBOL_PATH (wide, via
+//      GetEnvironmentVariableW): unset -> dbghelp's built-in default
+//      search (module directories, no network server); set -> full
+//      sympath syntax including srv*<cache>*<server> download paths.
+//      There is deliberately NO implicit Microsoft symbol server:
+//      silently fetching PDBs for system DLLs on every attach would
+//      be slow and surprising. Modules loaded AFTER open() (runtime
+//      LoadLibrary) are not covered — the module set is the
+//      Toolhelp32 snapshot taken while the debuggee sits at its
+//      initial stop.
+//
+//      Name collisions across modules resolve FIRST-WINS: symbols()
+//      is a (name, addr) list and duplicate names would make
+//      name -> addr resolution ambiguous. Lane order decides the
+//      winner — PE exports (Toolhelp load order, exe first) precede
+//      PDB publics (same order), so the earliest claim keeps the
+//      name; duplicates are dropped in a final dedup pass. Per-module
+//      enum failures are counted into symbolNote, never fatal.
 
 // Appends every non-forwarded export of the PE at `path` to `out` as
 // (name, imageBase + funcRva). Returns false only when the file cannot
@@ -796,8 +804,10 @@ struct Win32DebuggerBackend::Impl {
     // executed). Called by stepN() after each completed step.
     void rearmBreakpoints();
     // Fills `symbols` from PE export tables + (optionally) dbghelp PDB
-    // publics for the main module. Never fails open(): problems land
-    // in `symbolNote` and symbols may be empty.
+    // publics for every module in the open()-time snapshot. Never
+    // fails open(): problems land in `symbolNote` and symbols may be
+    // empty. Duplicate names across modules are dropped first-wins
+    // (exports before PDB publics; earlier-loaded modules first).
     void loadSymbols();
 
     // ---- threads()/stackTrace() support ----
@@ -821,6 +831,10 @@ struct Win32DebuggerBackend::Impl {
     // when the module range holds no symbol at or below pcAddr.
     bool lookupSymbolIn(Addr pcAddr, uint64_t lo, uint64_t hi,
                         std::string& name, Addr& symAddr);
+    // Fills the module/moduleBase/function/functionAddr/offset fields
+    // of `f` for `pc` from pdataMods + symIndex — shared by the
+    // StackWalk64 (x86-64) and frame-pointer (ARM64) unwind paths.
+    void nameFrame(uint64_t pc, Win32StackFrame& f);
     // Diagnostic for the most recent threads()/stackTrace() call
     // ("" when clean) — deliberately separate from lastError, which
     // tracks execution faults.
@@ -2099,68 +2113,117 @@ void Win32DebuggerBackend::Impl::loadSymbols() {
         peEnumerateExports(pathA, m.base, symbols, kSymCap);
     }
 
-    // Lane 2: dbghelp PDB publics for the main module only.
+    // Lane 2: dbghelp PDB publics for EVERY module in the snapshot.
     if (!sym.load()) {
         symbolNote =
             "dbghelp.dll unavailable; export-table symbols only";
-        return;
-    }
-    // UNDNAME: undecorated display names (matches ELF demangled
-    // convention); DEFERRED_LOADS: SymLoadModuleEx only records
-    // modules — PDBs load on first query (here: the main-module enum);
-    // DEBUG: dbghelp's own OutputDebugString diagnostics (inert unless
-    // THIS process is itself being debugged).
-    sym.SetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS |
-                   SYMOPT_DEBUG);
-    // Symbol path: _NT_SYMBOL_PATH verbatim when set (srv*cache*server
-    // syntax works); nullptr -> dbghelp defaults (module dirs, no
-    // implicit network server). See the policy comment above.
-    wchar_t wpath[32768] = {};
-    const DWORD wn = GetEnvironmentVariableW(L"_NT_SYMBOL_PATH",
-                                             wpath, 32767);
-    const PCWSTR userPath =
-        (wn > 0 && wn < 32767) ? static_cast<PCWSTR>(wpath) : nullptr;
-    if (!sym.Initialize(hProcess, userPath, FALSE)) {
-        symbolNote = "SymInitialize failed: " +
-                     win32Err("SymInitialize", GetLastError());
-        sym.unload();
-        return;
-    }
-    symInitDone = true;
-    // Register every module's base/size/path so dbghelp can map
-    // addresses; deferred loading keeps this cheap (no PDB fetch until
-    // a module is actually queried — only the main module is).
-    for (const Mod& m : mods) {
-        if (m.base == 0 || m.path.empty()) continue;
-        sym.LoadModuleEx(hProcess, nullptr, m.path.c_str(),
-                         m.name.empty() ? nullptr : m.name.c_str(),
-                         m.base, m.size, nullptr, 0);
-    }
-    const Mod* mainMod = nullptr;
-    for (const Mod& m : mods) {
-        if (m.main) {
-            mainMod = &m;
-            break;
+    } else {
+        // UNDNAME: undecorated display names (matches ELF demangled
+        // convention); DEFERRED_LOADS: SymLoadModuleEx only records
+        // modules — each module's PDB loads on its first query (the
+        // SymEnumSymbols below); DEBUG: dbghelp's own OutputDebugString
+        // diagnostics (inert unless THIS process is debugged).
+        sym.SetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS |
+                       SYMOPT_DEBUG);
+        // Symbol path: _NT_SYMBOL_PATH verbatim when set
+        // (srv*cache*server syntax works); nullptr -> dbghelp
+        // defaults (module dirs, no implicit network server). See the
+        // policy comment above.
+        wchar_t wpath[32768] = {};
+        const DWORD wn = GetEnvironmentVariableW(L"_NT_SYMBOL_PATH",
+                                                 wpath, 32767);
+        const PCWSTR userPath =
+            (wn > 0 && wn < 32767)
+                ? static_cast<PCWSTR>(wpath)
+                : nullptr;
+        if (!sym.Initialize(hProcess, userPath, FALSE)) {
+            symbolNote = "SymInitialize failed: " +
+                         win32Err("SymInitialize", GetLastError());
+            sym.unload();
+        } else {
+            symInitDone = true;
+            // Register every module's base/size/path so dbghelp can
+            // map addresses; deferred loading keeps this cheap (no
+            // PDB fetch until a module is actually queried — every
+            // module is queried below).
+            for (const Mod& m : mods) {
+                if (m.base == 0 || m.path.empty()) continue;
+                sym.LoadModuleEx(hProcess, nullptr, m.path.c_str(),
+                                 m.name.empty() ? nullptr
+                                                : m.name.c_str(),
+                                 m.base, m.size, nullptr, 0);
+            }
+            // Enumerate publics per module. `mods` is in Toolhelp
+            // load order with the exe first; two passes put
+            // `main`-flagged modules first so they win first-wins
+            // name dedup (below) even if snapshot order surprises us.
+            size_t pdbModules = 0, pdbFailed = 0;
+            bool pdbTruncated = false;
+            auto enumOne = [&](const Mod& m) {
+                // Mirror the SymLoadModuleEx filter: a module dbghelp
+                // never registered has no symbol lane to enumerate.
+                if (m.base == 0 || m.path.empty() ||
+                    symbols.size() >= kSymCap)
+                    return;
+                EnumSymCtx ec{&symbols, kSymCap};
+                const BOOL ok = sym.EnumSymbols(hProcess, m.base,
+                                                nullptr, &dbgSymEnumCb,
+                                                &ec);
+                ++pdbModules;
+                if (ec.truncated) {
+                    pdbTruncated = true;
+                } else if (!ok && GetLastError() != ERROR_SUCCESS) {
+                    // PDB-less modules normally still enumerate their
+                    // export symbols and return TRUE; a hard FALSE +
+                    // error means the module's symbol lane genuinely
+                    // failed.
+                    ++pdbFailed;
+                }
+            };
+            for (const Mod& m : mods)
+                if (m.main) enumOne(m);
+            for (const Mod& m : mods)
+                if (!m.main) enumOne(m);
+            if (pdbTruncated)
+                symbolNote = "symbol table truncated at entry cap";
+            if (pdbFailed != 0) {
+                if (!symbolNote.empty()) symbolNote += "; ";
+                symbolNote += "dbghelp PDB enum failed for " +
+                              std::to_string(pdbFailed) + " of " +
+                              std::to_string(pdbModules) +
+                              " module(s)";
+            }
+            sym.Cleanup(hProcess);
+            symInitDone = false;
+            sym.unload();
         }
     }
-    if (mainMod && mainMod->base != 0) {
-        EnumSymCtx ec{&symbols, kSymCap};
-        sym.EnumSymbols(hProcess, mainMod->base, nullptr,
-                        &dbgSymEnumCb, &ec);
-        if (ec.truncated)
-            symbolNote = "symbol table truncated at entry cap";
+
+    // First-wins name dedup: symbols() is (name, addr); identical
+    // names across modules (CRT/PDB publics like `main`, `printf`)
+    // would make name -> addr resolution ambiguous. Lane order
+    // decides the winner — PE exports precede PDB publics and
+    // earlier-loaded modules precede later ones (exe first).
+    {
+        std::unordered_set<std::string> seen;
+        seen.reserve(symbols.size());
+        size_t w = 0;
+        for (size_t i = 0; i < symbols.size(); ++i) {
+            if (seen.insert(symbols[i].first).second)
+                symbols[w++] = std::move(symbols[i]);
+        }
+        symbols.resize(w);
     }
-    sym.Cleanup(hProcess);
-    symInitDone = false;
-    sym.unload();
 }
 
 // ---- threads()/stackTrace() implementation -------------------------------
 //
 // Thread enumeration is a Toolhelp32 snapshot + per-thread context
 // reads; unwinding is dbghelp StackWalk64 fed by our own .pdata tables
-// (no SymInitialize session needed — the callbacks below never touch
-// dbghelp state). Both only run while the debuggee is frozen at a
+// on x86-64 guests (no SymInitialize session needed — the callbacks
+// below never touch dbghelp state) and an x29/x30 frame-pointer chain
+// walk on ARM64 guests. Both only run while the debuggee is frozen at
+// a
 // pending debug event, which is the backend's state after every public
 // call; no SuspendThread is ever issued (debug-event suspension is
 // process-wide — see debugger.hpp).
@@ -2279,6 +2342,30 @@ bool Win32DebuggerBackend::Impl::lookupSymbolIn(
         found = true;
     }
     return found;
+}
+
+void Win32DebuggerBackend::Impl::nameFrame(uint64_t pc,
+                                           Win32StackFrame& f) {
+    const Win32PdataMod* mod = nullptr;
+    for (const auto& m : pdataMods) {
+        if (pc >= m->base && pc < m->base + m->size) {
+            mod = m.get();
+            break;
+        }
+    }
+    if (!mod) return;
+    f.moduleBase = mod->base;
+    f.module = mod->name;
+    std::string fname;
+    Addr faddr = 0;
+    if (lookupSymbolIn(pc, mod->base, mod->base + mod->size, fname,
+                        faddr)) {
+        f.function = std::move(fname);
+        f.functionAddr = faddr;
+        f.offset = pc - faddr;
+    } else {
+        f.offset = pc - mod->base;
+    }
 }
 
 #endif  // _WIN32
@@ -2618,7 +2705,7 @@ Result<std::unique_ptr<IDebuggerBackend>> Win32DebuggerBackend::open(
     // Populate thread map for the initial thread.
     im.threadHandle(im.curTid);
     // Resolve name -> address candidates (PE exports always; dbghelp
-    // PDB publics for the main module when a PDB is reachable). Runs
+    // PDB publics per module when PDBs are reachable). Runs
     // while the debuggee is still frozen at its initial stop; symbol
     // problems degrade to `symbolNote` + possibly-empty symbols, never
     // a failed open.
@@ -3916,9 +4003,9 @@ const std::vector<std::pair<std::string, Addr>>&
 Win32DebuggerBackend::symbols() const {
 #ifdef _WIN32
     // Filled at open() by Impl::loadSymbols: PE export-table symbols
-    // for every module plus dbghelp PDB publics for the main module
-    // (empty when neither lane produced anything — e.g. no readable
-    // module files and no dbghelp.dll; see Impl::symbolNote).
+    // for every module plus dbghelp PDB publics per module (empty
+    // when neither lane produced anything — e.g. no readable module
+    // files and no dbghelp.dll; see Impl::symbolNote).
     return impl_->symbols;
 #else
     static const std::vector<std::pair<std::string, Addr>> kEmpty;
@@ -4043,8 +4130,8 @@ std::vector<Win32StackFrame> Win32DebuggerBackend::stackTrace(
     if (maxFrames > 256) maxFrames = 256;
 #if defined(_AMD64_)
     if (im.tarch != GuestArch::X64) {
-        note("stackTrace: only x86-64 guests unwind today "
-             "(WOW64 i386 / ARM64 guests unsupported)");
+        note("stackTrace: only x86-64 guests unwind on an x64 host "
+             "(WOW64 i386 unsupported)");
         return out;
     }
     // dbghelp is only needed for StackWalk64 itself — the unwind
@@ -4114,27 +4201,7 @@ std::vector<Win32StackFrame> Win32DebuggerBackend::stackTrace(
         f.sp = sf.AddrStack.Offset;
         f.fp = sf.AddrFrame.Offset;
         // Module + nearest-symbol naming for this pc.
-        const Win32PdataMod* mod = nullptr;
-        for (const auto& m : im.pdataMods) {
-            if (framePc >= m->base && framePc < m->base + m->size) {
-                mod = m.get();
-                break;
-            }
-        }
-        if (mod) {
-            f.moduleBase = mod->base;
-            f.module = mod->name;
-            std::string fname;
-            Addr faddr = 0;
-            if (im.lookupSymbolIn(framePc, mod->base,
-                                  mod->base + mod->size, fname, faddr)) {
-                f.function = std::move(fname);
-                f.functionAddr = faddr;
-                f.offset = framePc - faddr;
-            } else {
-                f.offset = framePc - mod->base;
-            }
-        }
+        im.nameFrame(framePc, f);
         out.push_back(std::move(f));
         prevPc = framePc;
     }
@@ -4143,10 +4210,67 @@ std::vector<Win32StackFrame> Win32DebuggerBackend::stackTrace(
         note("stackTrace: StackWalk64 produced no frames "
              "(missing unwind info or unreadable memory)");
     }
+#elif defined(_ARM64_)
+    if (im.tarch != GuestArch::ARM64) {
+        note("stackTrace: an ARM64 host build only debugs ARM64 "
+             "guests");
+        return out;
+    }
+    // ARM64 has no StackWalk64 path here — unwind via the x29/x30
+    // frame-pointer chain (win32dbg::arm64FpChain). pdataMods is
+    // still built for module naming (peEnumeratePdata accepts 0xaa64
+    // PEs); the packed .xdata UNWIND_INFO is not parsed, so leaf and
+    // FPO-compiled functions lose frames — the note below says so.
+    if (!im.pdataBuilt) im.buildPdataTables();
+    const DWORD target =
+        tid != 0 ? tid
+                 : (im.pendingTid != 0 ? im.pendingTid : im.curTid);
+    HANDLE hThread = im.threadHandle(target);
+    if (!hThread) {
+        note("stackTrace: cannot open thread " +
+             std::to_string(target));
+        return out;
+    }
+    CONTEXT ctx{};
+    ctx.ContextFlags = kArm64CtxFlags;
+    if (!GetThreadContext(hThread, &ctx)) {
+        note(win32Err("stackTrace: GetThreadContext", GetLastError()));
+        return out;
+    }
+    auto rpm = [&](uint64_t addr, void* buf, size_t n) -> bool {
+        SIZE_T got = 0;
+        return ReadProcessMemory(
+                   im.hProcess,
+                   reinterpret_cast<LPCVOID>(
+                       static_cast<uintptr_t>(addr)),
+                   buf, n, &got) &&
+               got == n;
+    };
+    const auto frames = win32dbg::arm64FpChain(ctx.Pc, ctx.Sp, ctx.Fp,
+                                             maxFrames, rpm);
+    for (const auto& fr : frames) {
+        Win32StackFrame f;
+        f.pc = fr.pc;
+        f.sp = fr.sp;
+        f.fp = fr.fp;
+        im.nameFrame(fr.pc, f);
+        out.push_back(std::move(f));
+    }
+    if (out.empty()) {
+        note("stackTrace: ARM64 frame-pointer walk produced no frames "
+             "(null pc or unreadable frame records)");
+    } else {
+        // Always surface the method caveat — emuStack reports unwindNote
+        // as "note", so callers see the heuristic rather than a
+        // silently-partial stack.
+        note("stackTrace: ARM64 x29/x30 frame-pointer walk only — no "
+             ".xdata/packed-unwind decoding; leaf/FPO frames may be "
+             "missing");
+    }
 #else
     (void)tid;
     (void)maxFrames;
-    note("stackTrace: requires an x64 host build");
+    note("stackTrace: unsupported host architecture");
 #endif
 #else
     (void)tid;

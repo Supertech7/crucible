@@ -228,6 +228,72 @@ __declspec(dllexport) void win32DbgSymbolsProbe() {}
 #endif
 
 int main(int argc, char** argv) {
+    // ---- pure-helper tests: ARM64 frame-pointer chain unwind ------
+    // dc::win32dbg::arm64FpChain (include/dc/debugger.hpp) is the
+    // separable core of Win32DebuggerBackend::stackTrace()'s ARM64
+    // path — exercised here on synthetic memory, no debug session.
+    {
+        // Frame record at x29: [fp+0]=caller fp, [fp+8]=saved LR.
+        std::vector<std::pair<uint64_t,
+                              std::pair<uint64_t, uint64_t>>> mem;
+        auto rd = [&](uint64_t addr, void* buf, size_t n) -> bool {
+            if (n != 16) return false;
+            uint64_t* o = static_cast<uint64_t*>(buf);
+            for (const auto& e : mem) {
+                if (e.first == addr) {
+                    o[0] = e.second.first;
+                    o[1] = e.second.second;
+                    return true;
+                }
+            }
+            return false;
+        };
+        // 3-deep chain: leaf fp=0x1000 -> 0x2000 -> 0x3000 -> terminator.
+        mem = {{0x1000, {0x2000, 0x4010}},
+               {0x2000, {0x3000, 0x4020}},
+               {0x3000, {0, 0x4030}}};
+        auto fr = dc::win32dbg::arm64FpChain(0x5000, 0x0FF0, 0x1000, 0,
+                                           rd);
+        CHECK(fr.size() == 4);
+        CHECK(fr[0].pc == 0x5000 && fr[0].sp == 0x0FF0 &&
+              fr[0].fp == 0x1000);
+        CHECK(fr[1].pc == 0x4010 && fr[1].fp == 0x2000 &&
+              fr[1].sp == 0x1010);
+        CHECK(fr[2].pc == 0x4020 && fr[2].fp == 0x3000 &&
+              fr[2].sp == 0x2010);
+        // nextFp==0 terminates the chain but still yields the outermost
+        // frame's pc (saved LR of the top record).
+        CHECK(fr[3].pc == 0x4030 && fr[3].fp == 0 && fr[3].sp == 0x3010);
+        // fp==0: leaf-only frame.
+        fr = dc::win32dbg::arm64FpChain(0x5000, 0x0FF0, 0, 0, rd);
+        CHECK(fr.size() == 1 && fr[0].pc == 0x5000);
+        // Corrupt chain: caller fp not increasing -> walk stops.
+        mem = {{0x1000, {0x0800, 0x4010}}};
+        fr = dc::win32dbg::arm64FpChain(0x5000, 0, 0x1000, 0, rd);
+        CHECK(fr.size() == 1);
+        // Zero saved LR -> no caller frame.
+        mem = {{0x1000, {0x2000, 0}}};
+        fr = dc::win32dbg::arm64FpChain(0x5000, 0, 0x1000, 0, rd);
+        CHECK(fr.size() == 1);
+        // Misaligned saved LR (not a plausible insn addr) -> stop.
+        mem = {{0x1000, {0x2000, 0x4011}}};
+        fr = dc::win32dbg::arm64FpChain(0x5000, 0, 0x1000, 0, rd);
+        CHECK(fr.size() == 1);
+        // Unreadable frame record -> leaf only.
+        mem.clear();
+        fr = dc::win32dbg::arm64FpChain(0x5000, 0, 0x1000, 0, rd);
+        CHECK(fr.size() == 1);
+        // maxFrames caps the walk.
+        mem = {{0x1000, {0x2000, 0x4010}},
+               {0x2000, {0x3000, 0x4020}},
+               {0x3000, {0, 0x4030}}};
+        fr = dc::win32dbg::arm64FpChain(0x5000, 0, 0x1000, 2, rd);
+        CHECK(fr.size() == 2);
+        // pc==0 -> empty.
+        fr = dc::win32dbg::arm64FpChain(0, 0, 0x1000, 0, rd);
+        CHECK(fr.empty());
+    }
+
 #ifdef _WIN32
     // Child mode: argv[1] == "--win32-dbg-child", argv[2] = parent pid.
     if (argc >= 3 && std::strcmp(argv[1], "--win32-dbg-child") == 0) {
