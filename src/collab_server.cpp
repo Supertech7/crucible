@@ -237,6 +237,16 @@ LineStatus readProtocolLine(intptr_t sock, std::string& pending,
     for (;;) {
         const size_t nl = pending.find('\n');
         if (nl != std::string::npos) {
+            // A '\n' can arrive in the same recv chunk that pushes
+            // pending past the cap — the size check below only sees
+            // pending WITHOUT a newline, so an over-cap line would
+            // otherwise be delivered whole and rejected later as
+            // "malformed" instead of "too long". Reject on line length.
+            if (nl >= kCollabMaxLineBytes) {
+                err = "line exceeds " +
+                      std::to_string(kCollabMaxLineBytes) + " bytes";
+                return LineStatus::kTooLong;
+            }
             line = pending.substr(0, nl);
             pending.erase(0, nl + 1);
             if (!line.empty() && line.back() == '\r') line.pop_back();

@@ -442,8 +442,12 @@ inline Buf makeSectionHeaderStream() {
     Buf s;
     auto coff = [&](const char* name8, uint32_t vs, uint32_t va,
                     uint32_t rawSize, uint32_t rawPtr, uint32_t chars) {
+        // Bound by strlen: indexing a string literal past its NUL is
+        // UB (MSVC happens to pad with zeros; GCC reads adjacent
+        // literals and produces garbage section names).
+        const size_t nl = std::strlen(name8);
         for (int i = 0; i < 8; ++i) {
-            s.u8(static_cast<uint8_t>(name8[i] ? name8[i] : 0));
+            s.u8(static_cast<uint8_t>(i < nl ? name8[i] : 0));
         }
         s.u32(vs);
         s.u32(va);

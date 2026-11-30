@@ -2732,6 +2732,8 @@ const std::vector<GdbRegDesc>& Win32DebuggerBackend::regDesc() const {
     //   ARM64   -> the 34-entry org.gnu.gdb.aarch64 layout of
     //              Arm64GdbEmu: x0..x30, sp, pc, pstate.
     Impl& im = *impl_;
+    (void)im;  // consulted only on _WIN32 builds (see guards below)
+#ifdef _WIN32
     if (im.tarch == GuestArch::X86_32) {
         static const std::vector<GdbRegDesc> kRegs32 = [] {
             std::vector<GdbRegDesc> v;
@@ -2784,7 +2786,10 @@ const std::vector<GdbRegDesc>& Win32DebuggerBackend::regDesc() const {
         }();
         return kRegsArm;
     }
-#endif
+#endif  // _ARM64_
+#endif  // _WIN32 — off Windows there is no guest arch; fall through
+        // to the amd64 table (open() fails there, so this is unreachable
+        // in practice but keeps regDesc() total).
     static const std::vector<GdbRegDesc> kRegs = [] {
         std::vector<GdbRegDesc> v;
         v.reserve(56);

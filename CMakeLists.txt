@@ -156,6 +156,11 @@ else()
     target_compile_options(dc_arch PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(dc_x86 PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(dc_arm PRIVATE -Wall -Wextra -Wpedantic)
+    # libs/dc_arm's arm64_asm.hpp spells the bounded sscanf as sscanf_s
+    # (MSVC name); its only call site uses %u conversions exclusively,
+    # so plain sscanf is a drop-in on POSIX hosts. PUBLIC so test exes
+    # that include the header get the same alias.
+    target_compile_definitions(dc_arm PUBLIC sscanf_s=sscanf)
 endif()
 
 add_executable(riscv-decomp

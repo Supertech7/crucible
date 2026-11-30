@@ -1,5 +1,7 @@
 #include "passes_internal.hpp"
 
+#include <limits>
+
 namespace dc {
 namespace detail {
 

@@ -49,6 +49,11 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #define DC_POPEN  popen
 #define DC_PCLOSE pclose
 #endif
@@ -1018,16 +1023,22 @@ bool RpcChild::call(const std::string& method, const Json& params,
 // closed mid-session surfaces as a clean error, never a hang — socket
 // I/O uses a 300s recv timeout and a 5s connect timeout.
 
+// Socket handle for the gui_* bridge client: SOCKET on Windows, fd on
+// POSIX. kGuiSockInvalid is the disconnected sentinel on both.
+#ifdef _WIN32
+using GuiSock = SOCKET;
+constexpr GuiSock kGuiSockInvalid = INVALID_SOCKET;
+#else
+using GuiSock = int;
+constexpr GuiSock kGuiSockInvalid = -1;
+#endif
+
 struct GuiSession {
     std::string host = "127.0.0.1";
     uint16_t port = 0;
     std::string endpoint;    // "host:port" display + reconnect key
     bool endpointSet = false;
-#ifdef _WIN32
-    SOCKET sock = INVALID_SOCKET;
-#else
-    int sockFd = -1;         // POSIX stub: always fails to connect
-#endif
+    GuiSock sock = kGuiSockInvalid;
     std::string buf;         // partial-line accumulator
     uint64_t nextId = 1;
     std::string lastError;
@@ -2288,9 +2299,9 @@ bool guiWsaInit() {
 }
 
 void guiDisconnect(GuiSession& g) {
-    if (g.sock != INVALID_SOCKET) {
+    if (g.sock != kGuiSockInvalid) {
         closesocket(g.sock);
-        g.sock = INVALID_SOCKET;
+        g.sock = kGuiSockInvalid;
     }
     g.buf.clear();
     g.lastError.clear();
@@ -2398,14 +2409,120 @@ bool guiSockReadLine(GuiSession& g, std::string& line) {
         g.buf.append(tmp, static_cast<size_t>(got));
     }
 }
-#else
-// POSIX stub: the GUI bridge client is Windows-only for now (the GUI
-// itself is Windows-targeted this phase). Fails cleanly.
-void guiDisconnect(GuiSession&) {}
-bool guiConnect(GuiSession&, const std::string&, uint16_t,
+#else  // POSIX: same protocol over BSD sockets
+
+bool guiWsaInit() { return true; }  // no WSAStartup needed
+
+void guiDisconnect(GuiSession& g) {
+    if (g.sock != kGuiSockInvalid) {
+        ::close(g.sock);
+        g.sock = kGuiSockInvalid;
+    }
+    g.buf.clear();
+    g.lastError.clear();
+}
+
+// Non-blocking connect with a 5s select timeout, then back to blocking
+// mode with a 300s recv timeout — mirrors the Windows path above.
+bool guiConnect(GuiSession& g, const std::string& host, uint16_t port,
                 std::string& err) {
-    err = "gui bridge client is only supported on Windows";
-    return false;
+    guiDisconnect(g);
+    addrinfo hints{};
+    hints.ai_family = AF_INET;   // bridge binds IPv4 loopback only
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    const std::string portStr = std::to_string(port);
+    addrinfo* res = nullptr;
+    if (getaddrinfo(host.c_str(), portStr.c_str(), &hints, &res) != 0 ||
+        res == nullptr) {
+        err = "cannot resolve host: " + host;
+        return false;
+    }
+    const int s = socket(res->ai_family, res->ai_socktype,
+                         res->ai_protocol);
+    if (s < 0) {
+        freeaddrinfo(res);
+        err = "socket() failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+    const int flags = fcntl(s, F_GETFL, 0);
+    fcntl(s, F_SETFL, flags | O_NONBLOCK);
+    const int rc = connect(s, res->ai_addr,
+                           static_cast<socklen_t>(res->ai_addrlen));
+    freeaddrinfo(res);
+    if (rc != 0) {
+        if (errno != EINPROGRESS) {
+            ::close(s);
+            err = "connect failed: " + std::string(std::strerror(errno));
+            return false;
+        }
+        fd_set wf;
+        FD_ZERO(&wf);
+        FD_SET(s, &wf);
+        timeval tv;
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        const int sel = select(s + 1, nullptr, &wf, nullptr, &tv);
+        if (sel <= 0) {
+            ::close(s);
+            err = sel == 0 ? "connect timed out (5s)"
+                           : "connect select failed";
+            return false;
+        }
+        int soerr = 0;
+        socklen_t slen = sizeof(soerr);
+        getsockopt(s, SOL_SOCKET, SO_ERROR,
+                   reinterpret_cast<void*>(&soerr), &slen);
+        if (soerr != 0) {
+            ::close(s);
+            err = "connect failed: " + std::to_string(soerr) +
+                  " (is re-gui running with --gui-bridge " +
+                  std::to_string(port) + "?)";
+            return false;
+        }
+    }
+    fcntl(s, F_SETFL, flags);  // restore blocking mode
+    const timeval rcv{300, 0};  // 5 min: big-function decompiles
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &rcv, sizeof(rcv));
+    g.sock = s;
+    g.buf.clear();
+    g.lastError.clear();
+    return true;
+}
+
+bool guiSockSendAll(GuiSession& g, const char* data, size_t n) {
+    while (n > 0) {
+        const ssize_t w = send(g.sock, data, n, 0);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        data += w;
+        n -= static_cast<size_t>(w);
+    }
+    return true;
+}
+
+bool guiSockReadLine(GuiSession& g, std::string& line) {
+    for (;;) {
+        const size_t nl = g.buf.find('\n');
+        if (nl != std::string::npos) {
+            line.assign(g.buf, 0, nl);
+            g.buf.erase(0, nl + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            return true;
+        }
+        if (g.buf.size() > (size_t{16} << 20)) return false;
+        char tmp[8192];
+        const ssize_t got = recv(g.sock, tmp, sizeof(tmp), 0);
+        if (got == 0) return false;
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        g.buf.append(tmp, static_cast<size_t>(got));
+    }
 }
 #endif
 
@@ -2423,9 +2540,8 @@ bool guiRoundTrip(GuiSession& g, const std::string& op,
     req.set("args", args);
     std::string line = jsonDump(req);
     line += '\n';
-    (void)line;  // consumed only on the _WIN32 path below
-#ifdef _WIN32
-    if (g.sock == INVALID_SOCKET) {
+    std::string rline;  // filled by guiSockReadLine
+    if (g.sock == kGuiSockInvalid) {
         err = "not connected";
         return false;
     }
@@ -2435,18 +2551,12 @@ bool guiRoundTrip(GuiSession& g, const std::string& op,
         g.lastError = err;
         return false;
     }
-    std::string rline;
     if (!guiSockReadLine(g, rline)) {
         guiDisconnect(g);
         err = "recv failed/timeout (connection lost)";
         g.lastError = err;
         return false;
     }
-#else
-    (void)g;
-    err = "gui bridge unsupported on this platform";
-    return false;
-#endif
     if (!JsonParser::parse(rline, resp) || resp.type != Json::Type::Obj) {
         err = "bridge sent a malformed frame: " + rline.substr(0, 120);
         g.lastError = err;
@@ -2792,11 +2902,7 @@ Json guiCallTool(McpSession& s, const std::string& name, const Json& args,
     }
 
     if (name == "gui_status") {
-#ifdef _WIN32
-        const bool connected = g.sock != INVALID_SOCKET;
-#else
-        const bool connected = false;
-#endif
+        const bool connected = g.sock != kGuiSockInvalid;
         if (!connected) {
             return text(g.endpointSet
                             ? "gui bridge: not connected (endpoint " +
@@ -2821,11 +2927,7 @@ Json guiCallTool(McpSession& s, const std::string& name, const Json& args,
 
     // All remaining gui_* tools forward one bridge op. Auto-reconnect
     // once when an endpoint is known (GUI restart on the same port).
-#ifdef _WIN32
-    if (g.sock == INVALID_SOCKET) {
-#else
-    if (true) {
-#endif
+    if (g.sock == kGuiSockInvalid) {
         if (!g.endpointSet) {
             return text("gui: not connected — call gui_connect "
                         "{\"host\",\"port\"} first\n",
@@ -3556,7 +3658,7 @@ Json toolSchema(std::initializer_list<std::pair<const char*, Json>> props,
     Json propsObj = Json::objectV();
     for (const auto& [k, v] : props) propsObj.set(k, std::move(v));
     schema.set("properties", std::move(propsObj));
-    if (!required.empty()) {
+    if (required.size() != 0) {  // initializer_list has no empty() pre-C++26
         Json req = Json::arrayV();
         for (const char* r : required) req.arr.push_back(Json::stringV(r));
         schema.set("required", std::move(req));

@@ -2,12 +2,11 @@
 // include/dc/plugin.hpp for the ABI contract, version negotiation, and
 // capability/mutation notes.
 //
-// Windows: LoadLibraryW/GetProcAddress/FreeLibrary. The C ABI means the
-// plugin may be built with any CRT — all cross-boundary allocation that
-// must outlive a call goes through host->alloc/host->free (host CRT).
-//
-// Non-Windows: every entry point compiles but load() reports
-// DC_PLUGIN_ERR_UNSUPPORTED; the rest are no-ops.
+// Windows: LoadLibraryW/GetProcAddress/FreeLibrary. POSIX: dlopen/
+// dlsym/dlclose (librt/dl is folded into libc on modern glibc). The C
+// ABI means the plugin may be built with any CRT — all cross-boundary
+// allocation that must outlive a call goes through host->alloc/
+// host->free (host CRT).
 
 #include "dc/plugin.hpp"
 
@@ -29,10 +28,22 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#else
+#include <dlfcn.h>
 #endif
 
 namespace dc {
 namespace {
+
+// Opaque shared-object handle: HMODULE on Windows, dlopen handle
+// (void*) on POSIX. pluginOpenModule/pluginModuleSym/pluginCloseModule
+// below wrap the platform loader so PluginManager::load/unload share
+// one code path.
+#if defined(_WIN32)
+using PluginModule = HMODULE;
+#else
+using PluginModule = void*;
+#endif
 
 struct PluginHost;
 class PluginArchBackend;  // defined below; tombstoned on unload (see note)
@@ -84,9 +95,7 @@ struct Plugin {
     dc_plugin_desc desc{};
     std::string descName;           // owned copy (desc.name is plugin mem)
     std::string descVersion;
-#if defined(_WIN32)
-    HMODULE module = nullptr;
-#endif
+    PluginModule module = nullptr;
     dc_plugin_init_fn init = nullptr;
     dc_plugin_deinit_fn deinit = nullptr;  // may be null
     PluginHost host;
@@ -702,6 +711,48 @@ std::wstring toWide(const std::string& utf8) {
     return w;
 }
 
+PluginModule pluginOpenModule(const std::string& path, std::string& err) {
+    const std::wstring wpath = toWide(path);
+    if (wpath.empty()) {
+        err = "plugin path is not valid UTF-8";
+        return nullptr;
+    }
+    HMODULE mod = LoadLibraryW(wpath.c_str());
+    if (!mod) {
+        char buf[16];
+        std::snprintf(buf, sizeof buf, "%lu",
+                      static_cast<unsigned long>(GetLastError()));
+        err = "LoadLibrary failed (error " + std::string(buf) + ")";
+    }
+    return mod;
+}
+
+void* pluginModuleSym(PluginModule m, const char* name) {
+    return reinterpret_cast<void*>(GetProcAddress(m, name));
+}
+
+void pluginCloseModule(PluginModule m) { FreeLibrary(m); }
+
+#else  // POSIX dlopen
+
+PluginModule pluginOpenModule(const std::string& path, std::string& err) {
+    // RTLD_LOCAL: plugin symbols must not interpose on the host's.
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        const char* e = dlerror();
+        err = std::string("dlopen failed: ") + (e ? e : "unknown error");
+    }
+    return h;
+}
+
+void* pluginModuleSym(PluginModule m, const char* name) {
+    return dlsym(m, name);
+}
+
+void pluginCloseModule(PluginModule m) {
+    if (m) dlclose(m);
+}
+
 #endif  // _WIN32
 
 }  // namespace
@@ -758,30 +809,22 @@ ScriptContext* PluginManager::context() const { return impl_->ctx; }
 size_t PluginManager::size() const { return impl_->plugins.size(); }
 
 Result<uint64_t> PluginManager::load(const std::string& path) {
-#if defined(_WIN32)
     if (path.empty()) {
         return Result<uint64_t>::failure("empty plugin path");
     }
-    const std::wstring wpath = toWide(path);
-    if (wpath.empty()) {
-        return Result<uint64_t>::failure("plugin path is not valid UTF-8");
-    }
-    HMODULE mod = LoadLibraryW(wpath.c_str());
+    std::string openErr;
+    PluginModule mod = pluginOpenModule(path, openErr);
     if (!mod) {
-        char buf[16];
-        std::snprintf(buf, sizeof buf, "%lu",
-                      static_cast<unsigned long>(GetLastError()));
-        return Result<uint64_t>::failure(
-            "LoadLibrary failed (error " + std::string(buf) + "): " + path);
+        return Result<uint64_t>::failure(openErr + ": " + path);
     }
     auto getDesc = reinterpret_cast<dc_plugin_get_desc_fn>(
-        GetProcAddress(mod, DC_PLUGIN_GET_DESC_SYM));
+        pluginModuleSym(mod, DC_PLUGIN_GET_DESC_SYM));
     auto init = reinterpret_cast<dc_plugin_init_fn>(
-        GetProcAddress(mod, DC_PLUGIN_INIT_SYM));
+        pluginModuleSym(mod, DC_PLUGIN_INIT_SYM));
     auto deinit = reinterpret_cast<dc_plugin_deinit_fn>(
-        GetProcAddress(mod, DC_PLUGIN_DEINIT_SYM));  // optional
+        pluginModuleSym(mod, DC_PLUGIN_DEINIT_SYM));  // optional
     if (!getDesc || !init) {
-        FreeLibrary(mod);
+        pluginCloseModule(mod);
         return Result<uint64_t>::failure(
             "missing plugin entry points (need " DC_PLUGIN_GET_DESC_SYM
             " and " DC_PLUGIN_INIT_SYM "): " + path);
@@ -796,12 +839,12 @@ Result<uint64_t> PluginManager::load(const std::string& path) {
 
     const dc_plugin_desc* desc = getDesc();
     if (!desc) {
-        FreeLibrary(mod);
+        pluginCloseModule(mod);
         return Result<uint64_t>::failure(
             "dc_plugin_get_desc returned null: " + path);
     }
     if (desc->abi_version != DC_PLUGIN_ABI_VERSION) {
-        FreeLibrary(mod);
+        pluginCloseModule(mod);
         return Result<uint64_t>::failure(
             "plugin ABI version mismatch (plugin=" +
             std::to_string(desc->abi_version) + " host=" +
@@ -809,7 +852,7 @@ Result<uint64_t> PluginManager::load(const std::string& path) {
     }
     if (desc->api_version == 0 ||
         desc->api_version > DC_PLUGIN_API_VERSION) {
-        FreeLibrary(mod);
+        pluginCloseModule(mod);
         return Result<uint64_t>::failure(
             "plugin API version " + std::to_string(desc->api_version) +
             " incompatible with host " + std::to_string(DC_PLUGIN_API_VERSION) +
@@ -838,7 +881,7 @@ Result<uint64_t> PluginManager::load(const std::string& path) {
     const int32_t rc = p->init(&p->host.api);
     if (rc != DC_PLUGIN_OK) {
         impl_->detachPlugin(*p);
-        FreeLibrary(mod);
+        pluginCloseModule(mod);
         return Result<uint64_t>::failure(
             "dc_plugin_init failed (rc=" + std::to_string(rc) + "): " + path);
     }
@@ -846,15 +889,9 @@ Result<uint64_t> PluginManager::load(const std::string& path) {
     const uint64_t id = p->id;
     impl_->plugins.push_back(std::move(p));
     return Result<uint64_t>::success(id);
-#else
-    (void)path;
-    return Result<uint64_t>::failure(
-        "plugin loading is not supported on this platform");
-#endif
 }
 
 Result<void> PluginManager::unload(uint64_t pluginId) {
-#if defined(_WIN32)
     Plugin* p = impl_->find(pluginId);
     if (!p) {
         return Result<void>::failure("no such plugin id " +
@@ -863,7 +900,7 @@ Result<void> PluginManager::unload(uint64_t pluginId) {
     // Detach FIRST: after this no host callback can reach the plugin.
     impl_->detachPlugin(*p);
     if (p->deinit) p->deinit();
-    FreeLibrary(p->module);
+    pluginCloseModule(p->module);
     for (auto it = impl_->plugins.begin(); it != impl_->plugins.end(); ++it) {
         if ((*it)->id == pluginId) {
             impl_->plugins.erase(it);
@@ -871,23 +908,14 @@ Result<void> PluginManager::unload(uint64_t pluginId) {
         }
     }
     return Result<void>::success();
-#else
-    (void)pluginId;
-    return Result<void>::failure(
-        "plugin loading is not supported on this platform");
-#endif
 }
 
 Result<void> PluginManager::unloadAll() {
-#if defined(_WIN32)
     while (!impl_->plugins.empty()) {
         auto r = unload(impl_->plugins.back()->id);
         if (!r) return r;
     }
     return Result<void>::success();
-#else
-    return Result<void>::success();
-#endif
 }
 
 bool PluginManager::stat(uint64_t pluginId, const char* name,

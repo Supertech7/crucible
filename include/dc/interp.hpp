@@ -167,6 +167,14 @@ public:
     // Runs `entry` with args in a0..a(n-1) (n <= 8), ra = kEmuHalt,
     // sp = stack top - 16. Returns a0 on normal halt; throws nothing —
     // check `faulted`/`steps` on the result.
+#if defined(__GNUC__) || defined(__clang__)
+    // GCC 15 promotes -Wchanges-meaning to a hard error: this nested
+    // `Result` shadows the dc::Result template used by create() above.
+    // The shadowing is intentional (Emulator::Result is the run() result
+    // type); silence the diagnostic around the declaration only.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wchanges-meaning"
+#endif
     struct Result {
         bool ok = false;        // reached kEmuHalt
         bool faulted = false;   // bad memory/encoding (budget exhaustion
@@ -176,6 +184,9 @@ public:
         Addr pc = 0;            // pc at halt/fault
         uint64_t steps = 0;
     };
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
     Result run(Addr entry, const std::vector<uint32_t>& args,
                uint64_t stepBudget = kStepBudget);
 

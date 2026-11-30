@@ -151,8 +151,14 @@ def main():
     exe = wd / ("difftest.exe" if os.name == "nt" else "difftest")
     # -fno-strict-aliasing: emitted pseudocode uses type-punned pointer
     # accesses; keep the native side aligned with the interpreter's model.
-    if run([cc, "-O0", "-fwrapv", "-fno-strict-aliasing", "-Dmain=dc_main",
-            "-c", str(decompiled_c), "-o", str(decompiled_o)]):
+    # GCC 14+ promotes -Wincompatible-pointer-types to an error; the
+    # emitted pseudocode relies on it staying a warning (MSVC already
+    # treats it as one), so demote it back on POSIX hosts.
+    cc_flags = ["-O0", "-fwrapv", "-fno-strict-aliasing", "-Dmain=dc_main"]
+    if os.name != "nt":
+        cc_flags.append("-Wno-error=incompatible-pointer-types")
+    cc_flags += ["-c", str(decompiled_c), "-o", str(decompiled_o)]
+    if run([cc] + cc_flags):
         return 1
     link = [cxx, "-O2", "-std=c++17", str(here / "difftest.cpp"), str(decompiled_o), "-o", str(exe)]
     if os.name == "nt":

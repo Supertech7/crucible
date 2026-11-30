@@ -168,6 +168,14 @@ try:
     HAVE_UNICORN = True
 except Exception:  # noqa: BLE001 - any import problem => skip
     HAVE_UNICORN = False
+    # Module-level constants below reference these names; main() exits
+    # 77 before any are used, but they must exist for import to succeed.
+    (UC_ERR_FETCH_UNMAPPED, UC_ERR_FETCH_UNALIGNED,
+     UC_ERR_READ_UNMAPPED, UC_ERR_WRITE_UNMAPPED,
+     UC_ERR_READ_UNALIGNED, UC_ERR_WRITE_UNALIGNED,
+     UC_ERR_READ_PROT, UC_ERR_WRITE_PROT,
+     UC_ERR_FETCH_PROT, UC_ERR_INSN_INVALID, UC_ERR_EXCEPTION,
+     UC_PROT_READ, UC_PROT_WRITE) = (-1,) * 13
 
 
 def xreg(i):

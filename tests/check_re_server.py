@@ -240,8 +240,14 @@ def main() -> int:
               f"{bad.stdout}\n{bad.stderr}")
 
         # -- 8. TLS end-to-end (needs openssl to mint a self-signed PFX).
+        #       The TLS backend is Windows Schannel only (tls.cpp fails
+        #       loudly elsewhere), so the handshake checks are Windows-
+        #       only; flag validation above still ran everywhere.
         openssl = shutil.which("openssl")
-        if not openssl:
+        if os.name != "nt":
+            print("note: TLS backend is Windows-only — skipping TLS "
+                  "handshake checks (flag validation above still ran)")
+        elif not openssl:
             print("note: openssl not found — skipping TLS handshake "
                   "checks (flag validation above still ran)")
         else:
