@@ -468,11 +468,12 @@ SlaLiftResult liftSlaPcode(const SlaDecodedSpec& spec,
                           Addr pc, uint32_t insnLen);
 
 // Build the IArchBackend-facing ArchInfo for a decoded spec: addrBits
-// from the file, one RegisterInfo per distinct lifted varnode (filled
-// lazily by liftSlaPcode's registry — call registerFileFor() AFTER a
-// lift, or use archInfoFor() which returns the static descriptor with
-// an empty reg file; pipelines that need names should prefer
-// liftSlaPcode's ids which are stable per spec instance).
+// from the file, plus one RegisterInfo per NAMED register-space
+// varnode_sym (id = kSlaRegIdBase + symbol order — the same ids
+// liftSlaPcode's registry assigns, so regName() prints the .sla symbol
+// name, e.g. "a0"/"ra"/"A"/"PC"). Unnamed varnodes still get synthetic
+// ids at lift time and keep the tmpN spelling. conv is intentionally
+// empty: a compiled .sla carries no calling-convention data.
 ArchInfo slaArchInfo(const SlaDecodedSpec& spec);
 
 // IArchBackend adapter over a decoded .sla spec (decode -> cache ->

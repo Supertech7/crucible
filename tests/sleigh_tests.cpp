@@ -3725,6 +3725,17 @@ void testSlaDecodeSpec() {
                           s1.value->rhs->imm == 0x44);
                     CHECK(s1.dst >= dc::sleigh::kSlaRegIdBase &&
                           s1.dst < dc::sleigh::kSlaRegIdBase + 0x1000);
+                    // Register naming: dst/src are the fixture's
+                    // varnode_sym registers rD (regs sp2 off 0x10) and
+                    // rS (off 0x18). slaArchInfo must carry their names
+                    // so regName() prints "rD"/"rS", not tmpN_512.
+                    const dc::ArchInfo& ai =
+                        dc::sleigh::slaArchInfo(s);
+                    CHECK(dc::regName(s1.dst, ai) == "rD");
+                    CHECK(s1.value->lhs->kind == dc::Expr::Kind::Reg);
+                    if (s1.value->lhs->kind == dc::Expr::Kind::Reg)
+                        CHECK(dc::regName(s1.value->lhs->reg, ai) ==
+                              "rS");
                 }
             }
         }
@@ -3983,6 +3994,15 @@ void testSlaDecodeSpec() {
                 CHECK(e.loBit == 0);
                 CHECK(e.bits == 32);
                 CHECK(e.lhs && e.lhs->kind == dc::Expr::Kind::Reg);
+                // Size-mismatch naming: the output varnode is rD's
+                // (space,offset) at size 4 while varnode_sym rD declares
+                // size 8 — the size-agnostic (space,offset) fallback
+                // must still name it "rD" (and "rS" for the source).
+                const dc::ArchInfo& ai =
+                    dc::sleigh::slaArchInfo(s);
+                CHECK(dc::regName(lr.insn.stmts[0].dst, ai) == "rD");
+                if (e.lhs->kind == dc::Expr::Kind::Reg)
+                    CHECK(dc::regName(e.lhs->reg, ai) == "rS");
             } else {
                 CHECK(false);
             }

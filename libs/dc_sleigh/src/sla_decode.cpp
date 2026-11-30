@@ -24,8 +24,10 @@
 #include "dc/sleigh.hpp"   // kSleighUnsupportedSyscall
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <unordered_map>
@@ -2512,6 +2514,100 @@ std::string formatSlaInsn(const SlaDecodedSpec& spec,
 // ===========================================================================
 namespace {
 
+// ---------------------------------------------------------------------------
+// Per-spec architectural register file (.sla varnode -> IR reg + name)
+// ---------------------------------------------------------------------------
+//
+// The packed symbol table carries a VarnodeSymbol for every architectural
+// register (and context register: pc/flags live in the same register-kind
+// spaces — verified on riscv/6502/z80 .sla files). Each such symbol fixes
+// a (space unique, offset, size) triple plus a printable name. We assign
+// every named register varnode a stable IR id up front — kSlaRegIdBase +
+// declaration order — so ArchInfo::regs (built by slaArchInfo) and the
+// lift agree on ids AND names: regName() prints "a0"/"ra"/"A"/"PC"
+// instead of the old tmpN_512 pseudo-spelling (the 0xA000 ids decode
+// through regName's >=0x2000 SSA-split branch when they are absent from
+// arch.regs).
+//
+// Lookup order in varExpr: exact (space,offset,size) match, then a
+// size-agnostic (space,offset) match (sub-register views like z80 AF vs
+// F/A, or a p-code varnode whose access width differs from the symbol's
+// declared size), then a fresh id appended after the named block.
+struct SlaRegFile {
+    std::mutex mu;
+    std::unordered_map<uint64_t, uint32_t> byTriple;
+    std::unordered_map<uint64_t, uint32_t> bySpaceOff;
+    std::unordered_map<uint32_t, std::string> names;
+    uint32_t next = kSlaRegIdBase;
+};
+
+// Hash keys: full varnode triple and the size-agnostic (space,offset)
+// pair. Same mixing style as the old LiftCtx::key.
+inline uint64_t slaTripleKey(int64_t space, uint64_t off, int32_t size) {
+    uint64_t h = (uint64_t)space * 0x9e3779b97f4a7c15ull;
+    h ^= off + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    h ^= (uint64_t)(uint32_t)size * 0xbf58476d1ce4e5b9ull;
+    return h;
+}
+inline uint64_t slaSpaceOffKey(int64_t space, uint64_t off) {
+    uint64_t h = (uint64_t)space * 0x9e3779b97f4a7c15ull;
+    h ^= off + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    return h;
+}
+
+// A register name is usable in emitted C-ish output only when it is a
+// plain identifier (Ghidra register names always are; guard anyway so a
+// hostile/odd symbol name degrades to the tmpN spelling, not bad code).
+inline bool slaNameUsable(const std::string& n) {
+    if (n.empty()) return false;
+    const auto idok = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_';
+    };
+    if (!(std::isalpha((unsigned char)n[0]) || n[0] == '_')) return false;
+    for (char c : n)
+        if (!idok(c)) return false;
+    return true;
+}
+
+// spec pointer -> its register file. The spec must outlive the backend
+// (same contract as SlaBackend); the file is built once under a global
+// mutex, then mutated under the file's own mutex.
+inline SlaRegFile* slaRegFileFor(const SlaDecodedSpec* s) {
+    static std::mutex mu;
+    static std::unordered_map<const SlaDecodedSpec*,
+                              std::unique_ptr<SlaRegFile>> files;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = files.find(s);
+        if (it != files.end()) return it->second.get();
+    }
+    // Build outside the global lock (symbol scan is read-only on spec),
+    // then publish. Two racing builders produce identical content; the
+    // loser's file is simply discarded.
+    auto f = std::make_unique<SlaRegFile>();
+    for (const auto& sym : s->symbols) {
+        if (sym.kind != SlaSymKind::Varnode || !slaNameUsable(sym.name) ||
+            sym.vnSize <= 0)
+            continue;
+        const SlaDecodedSpaceInfo* si = s->space(sym.vnSpaceUnique);
+        if (!si || si->kind != SlaSpaceKind::Register) continue;
+        const uint64_t kt = slaTripleKey(sym.vnSpaceUnique, sym.vnOffset,
+                                         (int32_t)sym.vnSize);
+        if (f->byTriple.count(kt)) continue;   // duplicate decl: first wins
+        const uint32_t id = f->next++;
+        f->byTriple[kt] = id;
+        f->bySpaceOff.try_emplace(
+            slaSpaceOffKey(sym.vnSpaceUnique, sym.vnOffset), id);
+        f->names[id] = sym.name;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto [it, inserted] = files.emplace(s, std::move(f));
+        return it->second.get();
+    }
+}
+
 struct LiftCtx {
     const SlaDecodedSpec& spec;
     const SlaDecodedInsn& insn;
@@ -2528,22 +2624,9 @@ struct LiftCtx {
     std::unordered_map<uint64_t, uint32_t> tempIds;
     uint32_t nextTemp = 0;
 
-    // Persistent registry: spec pointer -> (varnode key -> reg id).
-    // The spec must outlive the backend (same contract as SlaBackend).
-    static std::unordered_map<uint64_t, uint32_t>& archRegistry(
-        const SlaDecodedSpec* s) {
-        static std::mutex mu;
-        static std::unordered_map<const SlaDecodedSpec*,
-                                  std::unordered_map<uint64_t, uint32_t>> m;
-        std::lock_guard<std::mutex> lock(mu);
-        return m[s];
-    }
-    static uint32_t nextArchId(const SlaDecodedSpec* s) {
-        static std::mutex mu;
-        static std::unordered_map<const SlaDecodedSpec*, uint32_t> ctr;
-        std::lock_guard<std::mutex> lock(mu);
-        return kSlaRegIdBase + ctr[s]++;
-    }
+    // Persistent per-spec register file (named architectural varnodes
+    // first, then first-use unnamed ids). See slaRegFileFor above.
+    SlaRegFile* regFile = nullptr;
 
     // ---- LOAD/STORE address-space qualification ----
     // Ghidra p-code LOAD/STORE take a leading const-space varnode whose
@@ -2667,12 +2750,30 @@ struct LiftCtx {
                 tempIds[k] = id;
             } else id = it->second;
         } else {
-            auto& reg = archRegistry(&spec);
-            auto it = reg.find(k);
-            if (it == reg.end()) {
-                id = nextArchId(&spec);
-                reg[k] = id;
-            } else id = it->second;
+            if (!regFile) regFile = slaRegFileFor(&spec);
+            std::lock_guard<std::mutex> lock(regFile->mu);
+            const uint64_t kt =
+                slaTripleKey(v.spaceUnique, v.offset, v.size);
+            auto it = regFile->byTriple.find(kt);
+            if (it != regFile->byTriple.end()) {
+                id = it->second;
+            } else {
+                // Size-agnostic fallback: same space+offset under a
+                // different access width still names the same register
+                // (e.g. a 4-byte view of an 8-byte register symbol).
+                const uint64_t ko =
+                    slaSpaceOffKey(v.spaceUnique, v.offset);
+                auto it2 = regFile->bySpaceOff.find(ko);
+                if (it2 != regFile->bySpaceOff.end()) {
+                    id = it2->second;
+                } else {
+                    id = regFile->next++;
+                    regFile->byTriple[kt] = id;
+                    // Claim the (space,offset) slot too so later
+                    // width-variants of this unnamed varnode share the id.
+                    regFile->bySpaceOff.try_emplace(ko, id);
+                }
+            }
         }
         (void)widthHint;
         return Expr::makeReg(id);
@@ -3220,6 +3321,30 @@ ArchInfo slaArchInfo(const SlaDecodedSpec& spec) {
     // Endianness is not part of ArchInfo; the backend contract doesn't
     // need it for lift.
     (void)spec.bigEndian;
+    // Architectural register file: every named register-space
+    // VarnodeSymbol gets a RegisterInfo (id = kSlaRegIdBase + symbol
+    // order — the SAME ids liftSlaPcode's registry assigns, since both
+    // go through slaRegFileFor). isFp stays false: .sla varnodes carry
+    // no type info, matching the .slaspec backend's convention. This is
+    // what makes regName() print "a0"/"ra"/"A"/"PC" instead of the
+    // tmpN_512 pseudo-spelling for the 0xA000+ ids.
+    //
+    // conv stays EMPTY: a compiled .sla carries no calling-convention
+    // data (that lives in the separate .cspec, which --sleigh-cspec
+    // only supports for .slaspec text specs). With no retReg/argRegs,
+    // the IR's implicit ABI reads at Return/tail-call edges model
+    // nothing — register writes that are never read still DCE away
+    // (e.g. a leaf `mv a0,a1; ret` can still emit an empty body). That
+    // is an ABI-coverage gap, not a naming gap.
+    if (SlaRegFile* rf = slaRegFileFor(&spec)) {
+        std::vector<std::pair<uint32_t, std::string>> sorted(
+            rf->names.begin(), rf->names.end());
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const auto& x, const auto& y) { return x.first < y.first; });
+        a.regs.entries.reserve(sorted.size());
+        for (const auto& [id, nm] : sorted)
+            a.regs.entries.push_back({id, nm, false});
+    }
     return a;
 }
 
