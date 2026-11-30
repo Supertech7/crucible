@@ -70,6 +70,7 @@ add_library(dc
     src/gdbtcp.cpp
     src/win32_debugger.cpp
     src/ptrace_debugger.cpp
+    src/smt.cpp
 )
 target_include_directories(dc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
@@ -85,6 +86,41 @@ target_compile_definitions(dc_sqlite PRIVATE
 target_include_directories(dc_sqlite PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
 target_link_libraries(dc PRIVATE dc_sqlite)
+
+# Vendored Z3 5.4.1 (MIT, prebuilt binaries — see third_party/z3/README.md
+# for provenance and the VERSION pin). Always-on: the dc/smt.hpp wrapper
+# is part of the dc library surface for solver-backed path analysis.
+# Windows links the import lib + a build-wide target copies libz3.dll
+# next to the exes; Linux links libz3.so and propagates an rpath to it.
+add_library(z3 SHARED IMPORTED)
+if(WIN32)
+    set_target_properties(z3 PROPERTIES
+        IMPORTED_IMPLIB "${CMAKE_CURRENT_SOURCE_DIR}/third_party/z3/lib/libz3.lib"
+        IMPORTED_LOCATION "${CMAKE_CURRENT_SOURCE_DIR}/third_party/z3/lib/libz3.dll")
+else()
+    set_target_properties(z3 PROPERTIES
+        IMPORTED_LOCATION "${CMAKE_CURRENT_SOURCE_DIR}/third_party/z3/lib/libz3.so"
+        # Every exe links dc -> z3 transitively and gets a DT_NEEDED on
+        # libz3.so even if it never calls the solver; give all consumers
+        # an rpath to the vendored lib so nothing needs installing.
+        INTERFACE_LINK_OPTIONS "LINKER:-rpath,${CMAKE_CURRENT_SOURCE_DIR}/third_party/z3/lib")
+endif()
+set_target_properties(z3 PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/z3/include")
+# PUBLIC (not PRIVATE): include/dc/smt.hpp is a public dc header that
+# includes <z3.h>, so consumers need z3's include dir and link line too.
+target_link_libraries(dc PUBLIC z3)
+if(WIN32)
+    # libz3 is an IMPORTED SHARED lib; CMake does not stage the dll, and
+    # every exe links dc transitively. All targets output flat into the
+    # build dir, so one copy covers them (same trick as the MinGW
+    # runtime dll copies below).
+    add_custom_target(dc_z3_runtime ALL
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/z3/lib/libz3.dll"
+            "${CMAKE_BINARY_DIR}")
+    add_dependencies(dc_z3_runtime z3)
+endif()
 
 # Phase-2 architecture backend abstraction (BUILD_PLAN WS1): the
 # IArchBackend interface plus the RV32 adapter under libs/dc_arch/.
@@ -1777,6 +1813,14 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_bitfield_tests>")
 endif()
 add_test(NAME dc_bitfield_tests COMMAND dc_bitfield_tests)
+
+# Z3/SMT wrapper tests (include/dc/smt.hpp over vendored third_party/z3):
+# sat/unsat round-trips on bitvector constraint shapes a decompiler
+# analysis would emit — mask bounds, jump-table index proofs, model
+# reads. Links dc, which carries the z3 imported target privately.
+add_executable(dc_smt_tests tests/smt_tests.cpp)
+target_link_libraries(dc_smt_tests PRIVATE dc)
+add_test(NAME dc_smt_tests COMMAND dc_smt_tests)
 
 # re-siggen (Phase 6 WS1): standalone .resig bundle builder over .a/.lib
 # archives and .o/ELF objects — ArchiveFile member staging + ElfFile/
