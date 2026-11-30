@@ -63,6 +63,26 @@
 //     diagnostics — it does NOT reuse the PExpr/PStmt AST because the
 //     .sla varnode model (space+offset+size handles) does not align
 //     with constructor variables.
+//
+// LIFT OP COVERAGE (liftSlaPcode / liftExpr, PcodeOp ordinals)
+// ---------------------------------------------------------
+//   Emitted as IR:  COPY(1), LOAD(2), STORE(3), BRANCH(4),
+//     CBRANCH(5), BRANCHIND(6), CALL(7), CALLIND(8), RETURN(10),
+//     INT_EQUAL..INT_LESSEQUAL(11-16), INT_ZEXT/SEXT(17-18),
+//     INT_ADD/SUB/CARRY/SCARRY/SBORROW(19-23), INT_2COMP(24)=neg,
+//     INT_NEGATE(25)=bitwise ~, INT_XOR/AND/OR(26-28),
+//     INT_LEFT/RIGHT/SRIGHT(29-31), INT_MULT/DIV/SDIV/REM/SREM
+//     (32-36), BOOL_NEGATE/XOR/AND/OR(37-40), FLOAT_EQUAL/
+//     NOTEQUAL/LESS/LESSEQUAL(41-44), FLOAT_NAN(46)=unary isNaN,
+//     FLOAT_ADD/DIV/MULT/SUB(47-50), FLOAT_NEG/ABS/SQRT(51-53),
+//     FLOAT_INT2FLOAT/FLOAT2FLOAT/TRUNC(54-56), PIECE(62),
+//     SUBPIECE(63), POPCOUNT(72), LZCOUNT(73).
+//   Honest diagnostics (cx.failed): CALLOTHER(9, userop name in the
+//     message), FLOAT_CEIL/FLOOR/ROUND(57-59, no IR rounding op),
+//     CAST(64), SEGMENTOP(67), CPOOLREF(68), NEW(69), INSERT(70),
+//     ZPULL(71), SPULL(74), and anything unlisted.
+//   MULTIEQUAL(60)/INDIRECT(61)/PTRADD(65)/PTRSUB(66) are emission-
+//     time directives consumed by Emit::build, never reaching lift.
 
 #include "dc/arch_backend.hpp"
 #include "dc/result.hpp"

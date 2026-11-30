@@ -124,10 +124,30 @@ bool attrBool(const SlaElement& el, uint32_t id, bool dflt = false) {
 // readSpace/readUnsignedInteger on TYPECODE_ADDRESSSPACE: the payload
 // is the space UNIQUE number (PackedDecode.buildAddrSpaceArray indexes
 // AddressSpaces by getUnique(); const space is always unique 0).
+// TYPECODE_SPECIALSPACE (PackedDecode.SPECIALSPACE_*): Ghidra maps
+// 0->stack space, 1->join (AddressSpace.VARIABLE_SPACE), 4->null space
+// ("as if no space attribute"), and REJECTS 2/3 (fspec/iop) with a
+// DecoderException. We cannot reject mid-attribute, so each special
+// code gets a distinct synthetic unique number (documented, never
+// collides with real space uniques which are >= 0): previously every
+// special space collapsed to -1 and distinct spaces aliased.
+constexpr int64_t kSlaSpaceStackUnique = -1000;
+constexpr int64_t kSlaSpaceJoinUnique = -1001;
+constexpr int64_t kSlaSpaceFspecUnique = -1002;
+constexpr int64_t kSlaSpaceIopUnique = -1003;
 int64_t attrSpace(const SlaElement& el, uint32_t id, int64_t dflt = -1) {
     const SlaAttr* a = attrOf(el, id);
     if (!a) return dflt;
     if (a->type == SlaAttrType::AddressSpace) return (int64_t)a->uintValue;
+    if (a->type == SlaAttrType::SpecialSpace) {
+        switch (a->specialSpace) {
+            case kSlaSpecialStack: return kSlaSpaceStackUnique;
+            case kSlaSpecialJoin: return kSlaSpaceJoinUnique;
+            case kSlaSpecialFspec: return kSlaSpaceFspecUnique;
+            case kSlaSpecialIop: return kSlaSpaceIopUnique;
+            default: return -1;   // spacebase -> NO_ADDRESS (null)
+        }
+    }
     return attrSint(el, id, dflt);
 }
 const SlaAttr* attrStr(const SlaElement& el, uint32_t id) {
@@ -1596,7 +1616,18 @@ bool handleFix(Walk& w, const SlaHandleTpl& ht, FixedHandle& hand,
     hand.size = (int64_t)constFix(w, ht.size, state, state);
     hand.offOffset = (uint64_t)constFix(w, ht.ptroffset, state, state);
     int64_t ptrSp = constFixSpace(w, ht.ptrspace, state);
-    if (ptrSp == w.constSpaceUnique) {
+    if (ptrSp < 0) {
+        // Ghidra ConstTpl.fixSpace THROWS for non-space const types
+        // (anything but J_CURSPACE/SPACEID/J_FLOWREF/HANDLE+V_SPACE).
+        // Degrade to a static offset but record the anomaly.
+        diags.push_back("handle_tpl ptrspace is not a space const — "
+                        "treated as static offset");
+        hand.dyn = false;
+        hand.offSpaceUnique = -1;
+        hand.offSize = 0;
+        hand.tempSpaceUnique = -1;
+        hand.tempOffset = 0;
+    } else if (ptrSp == w.constSpaceUnique) {
         // Pointer space turned out constant: static offset scaled by
         // the addressable unit size.
         hand.dyn = false;
@@ -1794,14 +1825,60 @@ void fillSymbolHandle(Walk& w, const SlaDecSymbol& triple, CState* child,
             h.offOffset = triple.vnOffset;
             h.size = triple.vnSize;
             return;
-        case SlaSymKind::Value: case SlaSymKind::ValueMap:
-        case SlaSymKind::Name: case SlaSymKind::VarnodeList:
+        case SlaSymKind::Value:
+        case SlaSymKind::Name:
         case SlaSymKind::Context:
+            // ValueSymbol.getFixedHandle: const space, offset = raw
+            // pattern value, size 0. NameSymbol and ContextSymbol do
+            // NOT override it — their tables/bits only affect print
+            // and context bookkeeping, not the handle.
             h.spaceUnique = w.constSpaceUnique;
             h.dyn = false;
             h.offOffset = (uint64_t)symPatternValue(w, triple, child);
             h.size = 0;
             return;
+        case SlaSymKind::ValueMap: {
+            // ValueMapSymbol.getFixedHandle: the pattern value selects
+            // an index into valueTable; the handle offset is the
+            // SELECTED entry, not the raw pattern value.
+            int64_t ind = symPatternValue(w, triple, child);
+            int64_t val = 0;
+            if (ind >= 0 && (size_t)ind < triple.valueTable.size()) {
+                val = triple.valueTable[(size_t)ind];
+            } else {
+                diags.push_back("valuemap_sym '" + triple.name +
+                                "' pattern value " + std::to_string(ind) +
+                                " has no table entry");
+            }
+            h.spaceUnique = w.constSpaceUnique;
+            h.dyn = false;
+            h.offOffset = (uint64_t)val;
+            h.size = 0;
+            return;
+        }
+        case SlaSymKind::VarnodeList: {
+            // VarnodeListSymbol.getFixedHandle: pattern value selects a
+            // varnode_sym from varlist; the handle is that symbol's
+            // fixed varnode (space/offset/size), dyn = false.
+            int64_t ind = symPatternValue(w, triple, child);
+            int32_t vsymId = -1;
+            if (ind >= 0 && (size_t)ind < triple.varlist.size())
+                vsymId = triple.varlist[(size_t)ind];
+            const SlaDecSymbol* vs =
+                (vsymId >= 0) ? w.spec.symbol((uint32_t)vsymId) : nullptr;
+            if (vs && vs->kind == SlaSymKind::Varnode) {
+                h.spaceUnique = vs->vnSpaceUnique;
+                h.dyn = false;
+                h.offOffset = vs->vnOffset;
+                h.size = vs->vnSize;
+            } else {
+                h.setInvalid();
+                diags.push_back("varlist_sym '" + triple.name +
+                                "' pattern value " + std::to_string(ind) +
+                                " has no varnode entry");
+            }
+            return;
+        }
         case SlaSymKind::Start:
         case SlaSymKind::End:
         case SlaSymKind::Next2: {
@@ -1895,13 +1972,16 @@ struct Emit {
     // generatePointer for a dynamic varnode (PcodeEmit.generatePointer):
     // the pointer varnode is (hand.offset_space, hand.offset_offset,
     // hand.offset_size); returns hand.space — the space pointed INTO.
-    // V_OFFSET_PLUS adds a constant to the pointer (approximated as a
-    // raw offset add — exact for flat spaces).
+    // V_OFFSET_PLUS is NOT folded in here: PcodeEmit emits a separate
+    // INT_ADD into a unique-space runtime temp (generatePointerAdd)
+    // and uses that temp as the pointer — see emitPointerAdd.
     int64_t genPointer(const SlaVarnodeTpl& vn, CState* state,
                        SlaVarNode& ptr) {
         int hi = vn.offset.handleIndex;
         const FixedHandle& h = state->subs[(size_t)hi]->handle;
-        int64_t psz = h.offSize > 0 ? h.offSize : 4;
+        // PcodeEmit uses hand.offset_size verbatim (calc_mask[size]);
+        // negative sizes are clamped to 0 like genLocation's guard.
+        int64_t psz = h.offSize < 0 ? 0 : h.offSize;
         ptr.size = (int32_t)psz;
         uint64_t off = h.offOffset;
         int64_t sp = h.offSpaceUnique;
@@ -1915,13 +1995,31 @@ struct Emit {
             ptr.spaceUnique = sp;
             ptr.offset = truncateOffset(spec, sp, off);
         }
-        // V_OFFSET_PLUS: pointer += (real & 0xffff).
-        if (vn.offset.select == kSelOffsetPlus && vn.offset.real != 0) {
-            ptr.offset += (vn.offset.real & 0xffff);
-            if (ptr.spaceUnique == w.constSpaceUnique)
-                ptr.offset &= kCalcMask[psz > 8 ? 8 : (psz < 0 ? 0 : psz)];
-        }
         return h.spaceUnique;   // space pointed into
+    }
+
+    // PcodeEmit.generatePointerAdd: pointer += (real & 0xffff), computed
+    // as INT_ADD into a unique-space runtime temp varnode; returns the
+    // adjusted pointer varnode. offsetPlus == 0 -> no-op (returns ptr).
+    // The temp uses a reserved unique-space offset (Ghidra uses
+    // UniqueLayout.RUNTIME_BITRANGE_EA — a fixed runtime slot that is
+    // never a template varnode).
+    static constexpr uint64_t kPtrAddTempOffset = 0x0000FFFF0000ull;
+    SlaVarNode emitPointerAdd(const SlaVarnodeTpl& vn,
+                              const SlaVarNode& ptr) {
+        uint64_t plus = vn.offset.real & 0xffff;
+        if (plus == 0) return ptr;
+        SlaVarNode addend;
+        addend.spaceUnique = w.constSpaceUnique;
+        addend.offset = plus;
+        addend.size = ptr.size;
+        SlaVarNode sum;
+        sum.spaceUnique = (w.uniqSpaceUnique >= 0)
+                              ? w.uniqSpaceUnique : kSlaSpaceJoinUnique;
+        sum.offset = kPtrAddTempOffset;
+        sum.size = ptr.size;
+        emitOp(19 /*INT_ADD*/, true, sum, {ptr, addend});
+        return sum;
     }
 
     size_t emitOp(int opcode, bool hasOut, const SlaVarNode& outv,
@@ -1947,6 +2045,10 @@ struct Emit {
                 SlaVarNode dest = genLocation(vn, state);   // temp storage
                 SlaVarNode ptr;
                 int64_t pointedSpace = genPointer(vn, state, ptr);
+                // V_OFFSET_PLUS: adjusted pointer computed first
+                // (PcodeEmit.generatePointerAdd), then LOAD uses it.
+                if (vn.offset.select == kSelOffsetPlus)
+                    ptr = emitPointerAdd(vn, ptr);
                 // LOAD(spaceid=pointedSpace, ptr) -> dest
                 SlaVarNode spaceid;
                 spaceid.spaceUnique = w.constSpaceUnique;
@@ -1977,6 +2079,10 @@ struct Emit {
                 emitOp(opt.opcode, true, outv, incache);
                 SlaVarNode ptr;
                 int64_t pointedSpace = genPointer(opt.output, state, ptr);
+                // V_OFFSET_PLUS: pointer adjusted via INT_ADD temp
+                // AFTER the main op, BEFORE the STORE (PcodeEmit.dump).
+                if (opt.output.offset.select == kSelOffsetPlus)
+                    ptr = emitPointerAdd(opt.output, ptr);
                 SlaVarNode spaceid;
                 spaceid.spaceUnique = w.constSpaceUnique;
                 spaceid.offset = (uint64_t)pointedSpace;
@@ -2019,20 +2125,48 @@ struct Emit {
         if ((size_t)index >= state->subs.size() || !state->subs[index] ||
             !state->subs[index]->ct) return;
         CState* sub = state->subs[(size_t)index].get();
-        const SlaConstructTpl* t = nullptr;
         if (secnum >= 0) {
+            const SlaConstructTpl* t = nullptr;
             for (auto& nv : sub->ct->named)
                 if (nv.first == secnum) { t = &nv.second; break; }
-            if (!t) {
-                out.diagnostics.push_back(
-                    "named p-code section " + std::to_string(secnum) +
-                    " of ctor in subtable '" + tsym->name + "' is empty");
-                return;
+            if (t) {
+                build(*t, sub, secnum);
+            } else {
+                // PcodeEmit.appendBuild: missing named section falls
+                // back to buildEmpty (recurse into subtable operands).
+                buildEmpty(sub->ct, sub, secnum);
             }
         } else {
-            t = sub->ct->hasTempl ? &sub->ct->templ : nullptr;
+            if (sub->ct->hasTempl) {
+                build(sub->ct->templ, sub, -1);
+            } else {
+                out.diagnostics.push_back(
+                    "operand subtable '" + tsym->name +
+                    "' ctor has no main construct_tpl — MULTIEQUAL "
+                    "emitted nothing");
+            }
         }
-        if (t) build(*t, sub, secnum);
+    }
+
+    // PcodeEmit.buildEmpty: for each operand that resolves to a
+    // subtable ctor, emit its named section (or recurse when absent).
+    void buildEmpty(const SlaConstructor* ct, CState* state, int secnum) {
+        if (!ct) return;
+        for (size_t i = 0; i < ct->operands.size(); ++i) {
+            const SlaDecSymbol* osym = spec.symbol(ct->operands[i]);
+            const SlaDecSymbol* tsym =
+                (osym && osym->subsym) ? spec.symbol(osym->subsym)
+                                       : nullptr;
+            if (!tsym || tsym->kind != SlaSymKind::Subtable) continue;
+            if (i >= state->subs.size() || !state->subs[i] ||
+                !state->subs[i]->ct) continue;
+            CState* sub = state->subs[i].get();
+            const SlaConstructTpl* t = nullptr;
+            for (auto& nv : sub->ct->named)
+                if (nv.first == secnum) { t = &nv.second; break; }
+            if (t) build(*t, sub, secnum);
+            else buildEmpty(sub->ct, sub, secnum);
+        }
     }
 
     void build(const SlaConstructTpl& t, CState* state, int secnum) {
@@ -2232,12 +2366,42 @@ std::string printSymbolValue(Walk& w, const SlaDecSymbol& s, CState* state,
     if (depth > 8) return "...";
     switch (s.kind) {
         case SlaSymKind::Varnode: return s.name;
-        case SlaSymKind::Value: case SlaSymKind::ValueMap:
-        case SlaSymKind::Name: case SlaSymKind::VarnodeList:
-        case SlaSymKind::Context: {
+        case SlaSymKind::Value: case SlaSymKind::Context: {
             int64_t v = symPatternValue(w, s, state);
             if (v < 0) return "-0x" + hexU((uint64_t)(-v)).substr(2);
             return hexU((uint64_t)v);
+        }
+        case SlaSymKind::ValueMap: {
+            // ValueMapSymbol.print: hex of the SELECTED table entry.
+            int64_t ind = symPatternValue(w, s, state);
+            if (ind >= 0 && (size_t)ind < s.valueTable.size()) {
+                int64_t v = s.valueTable[(size_t)ind];
+                if (v < 0) return "-0x" + hexU((uint64_t)(-v)).substr(2);
+                return hexU((uint64_t)v);
+            }
+            return "?";
+        }
+        case SlaSymKind::Name: {
+            // NameSymbol.print: the selected name-table STRING itself
+            // (this is how register names reach the mnemonic).
+            int64_t ind = symPatternValue(w, s, state);
+            if (ind >= 0 && (size_t)ind < s.nameTable.size() &&
+                !s.nameTable[(size_t)ind].empty())
+                return s.nameTable[(size_t)ind];
+            return "?";
+        }
+        case SlaSymKind::VarnodeList: {
+            // VarnodeListSymbol.print: the selected varnode_sym's name.
+            int64_t ind = symPatternValue(w, s, state);
+            if (ind >= 0 && (size_t)ind < s.varlist.size()) {
+                int32_t vsymId = s.varlist[(size_t)ind];
+                if (vsymId >= 0) {
+                    if (const SlaDecSymbol* vs =
+                            w.spec.symbol((uint32_t)vsymId))
+                        return vs->name;
+                }
+            }
+            return "?";
         }
         case SlaSymKind::Start: case SlaSymKind::End:
         case SlaSymKind::Next2:
@@ -2550,21 +2714,18 @@ ExprPtr liftExpr(LiftCtx& cx, int opcode,
             else op = isD ? BinOp::FLeD : BinOp::FLeS;
             return cmpOp(cx, op, in[0], in[1]);
         }
-        case 46: {   // FLOAT_NAN(op1,op2): true iff NEITHER is NaN.
-            if (!need(2)) return nullptr;
-            bool isD = in[0].size == 8 || in[1].size == 8;
-            UnOp fc = isD ? UnOp::FClassD : UnOp::FClassS;
-            // RISC-V fclass NaN bits: 0x300 (qNaN|sNaN).
-            auto nan = [&](const SlaVarNode& v) {
-                ExprPtr cls = Expr::makeUn(fc, cx.varExpr(v, dstSize));
-                ExprPtr masked = Expr::makeBin(
-                    BinOp::And, std::move(cls), Expr::makeImm(0x300));
-                return Expr::makeBin(BinOp::Ne, std::move(masked),
-                                     Expr::makeImm(0));
-            };
-            return Expr::makeUn(UnOp::LogNot,
-                                Expr::makeBin(BinOp::Or, nan(in[0]),
-                                              nan(in[1])));
+        case 46: {   // FLOAT_NAN(x): TRUE iff x IS NaN — UNARY
+                     // (OpCode.CPUI_FLOAT_NAN "Return TRUE if op1 is
+                     // NaN"; pcodecompile emits nan(x) with one arg).
+                     // The earlier binary "neither is NaN" reading was
+                     // wrong. NaN bits in RISC-V fclass: 0x300.
+            if (!need(1)) return nullptr;
+            UnOp fc = in[0].size == 8 ? UnOp::FClassD : UnOp::FClassS;
+            ExprPtr cls = Expr::makeUn(fc, cx.varExpr(in[0], dstSize));
+            ExprPtr masked = Expr::makeBin(
+                BinOp::And, std::move(cls), Expr::makeImm(0x300));
+            return Expr::makeBin(BinOp::Ne, std::move(masked),
+                                 Expr::makeImm(0));
         }
         case 47: case 48: case 49: case 50: {   // FLOAT_ADD/DIV/MULT/SUB
             if (!need(2)) return nullptr;
@@ -2710,10 +2871,27 @@ SlaLiftResult liftSlaPcode(const SlaDecodedSpec& spec,
                 cx.out.stmts.push_back(std::move(s));
                 break;
             }
-            case 9:   // CALLOTHER
-                cx.diag("CALLOTHER not supported");
+            case 9: {   // CALLOTHER: in[0] = const varnode whose offset
+                        // is the userop index (PcodeCompile.
+                        // createUserOpNoOut). The IR has no userop
+                        // concept — honest diagnostic naming the op.
+                std::string msg = "CALLOTHER (userop call) not "
+                                  "supported";
+                if (!op.in.empty() && op.in[0].spaceUnique == 0) {
+                    int64_t uidx = (int64_t)op.in[0].offset;
+                    if (uidx >= 0 &&
+                        (size_t)uidx < spec.useropNames.size() &&
+                        !spec.useropNames[(size_t)uidx].empty())
+                        msg += ": '" + spec.useropNames[(size_t)uidx] +
+                               "'";
+                    else
+                        msg += " (userop index " +
+                               std::to_string(uidx) + ")";
+                }
+                cx.diag(msg);
                 cx.failed = true;
                 break;
+            }
             case 10: {   // RETURN
                 ExprPtr v = op.in.empty() ? Expr::makeImm(0)
                                           : cx.varExpr(op.in[0], 0);

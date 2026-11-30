@@ -3070,9 +3070,13 @@ constexpr uint32_t kConstReal = 1, kVarnodeTpl = 2, kConstSpaceId = 3,
                    kOperandSymHead = 14, kOper = 15, kDecision = 16,
                    kOpPrint = 17, kInstructPat = 18, kConstructor = 20,
                    kConstructTpl = 21, kScope = 22, kVarnodeSym = 23,
-                   kVarnodeSymHead = 24, kHandleTpl = 30, kIntb = 58,
-                   kValueSym = 39, kValueSymHead = 40, kSubtableSym = 71,
-                   kSubtableSymHead = 72;
+                   kVarnodeSymHead = 24, kUserop = 25, kUseropHead = 26,
+                   kHandleTpl = 30, kIntb = 58,
+                   kValueSym = 39, kValueSymHead = 40,
+                   kNameSym = 64, kNameSymHead = 65, kNameTab = 66,
+                   kSubtableSym = 71, kSubtableSymHead = 72,
+                   kValMapSym = 73, kValMapSymHead = 74, kValueTab = 75,
+                   kVarListSym = 76, kVarListSymHead = 77, kVar = 28;
 
 constexpr uint32_t kAVal = 2, kAId = 3, kASpace = 4, kAS = 5,
                    kAOff = 6, kACode = 7, kAMask = 8, kAIndex = 9,
@@ -3082,12 +3086,16 @@ constexpr uint32_t kAVal = 2, kAId = 3, kASpace = 4, kAS = 5,
                    kALength = 26, kAShift = 29, kAEndBit = 30,
                    kASignBit = 31, kAEndByte = 32, kAStartByte = 33,
                    kABigEndian = 35, kAScopeSize = 45, kASymbolSize = 46,
-                   kANumCt = 53;
+                   kANumCt = 53, kAPlus = 28;
 
 // Symbol ids used by the fixture.
 constexpr uint32_t kSymInstruction = 100, kSymDst = 101, kSymSrc = 102,
                    kSymImm = 103, kSymRD = 110, kSymRS = 111,
-                   kSymImmop = 200, kSymIv = 201, kSymImmval = 210;
+                   kSymRT = 112, kSymImmop = 200, kSymIv = 201,
+                   kSymImmval = 210, kSymMemop = 202, kSymPtr = 104,
+                   kSymLdD = 105, kSymImm2 = 106, kSymNm = 107,
+                   kSymVl = 108, kSymVmap = 211, kSymNmSym = 212,
+                   kSymVlSym = 213, kSymUdst = 109, kSymMyop = 214;
 constexpr int64_t kRegsSpace = 2;        // "regs" space unique number
 constexpr int64_t kUniqueSpace = 0x2000; // "unique" space unique number
 
@@ -3102,6 +3110,13 @@ inline void ctSpace(SlaWriter& w, int64_t uniq) {
 // HANDLE const: operand-state index + V_* selector (V_OFFSET = 1).
 inline void ctHandle(SlaWriter& w, int64_t idx, int64_t sel) {
     w.open(kConstHandle); w.attrS(kAVal, idx); w.attrS(kAS, sel);
+    w.close(kConstHandle);
+}
+// HANDLE const with V_OFFSET_PLUS (select 3): A_PLUS carries the
+// addend (ConstTpl.decode reads ATTRIB_PLUS only for select==3).
+inline void ctHandlePlus(SlaWriter& w, int64_t idx, uint64_t plus) {
+    w.open(kConstHandle); w.attrS(kAVal, idx); w.attrS(kAS, 3);
+    w.attrU(kAPlus, plus);
     w.close(kConstHandle);
 }
 // varnode_tpl: space const + offset const + size const.
@@ -3195,7 +3210,7 @@ std::string makeSlaPackedDecode() {
 
     w.open(38);  // <symbol_table>
     w.attrU(kAScopeSize, 1);   // one scope
-    w.attrU(kASymbolSize, 9);  // nine symbol heads
+    w.attrU(kASymbolSize, 21); // twenty-one symbol heads
 
     // ---- scope: global (parent == id) ----
     w.open(kScope);
@@ -3212,6 +3227,19 @@ std::string makeSlaPackedDecode() {
     symHead(w, kSubtableSymHead, kSymImmop, "immop");
     symHead(w, kOperandSymHead, kSymIv, "iv");
     symHead(w, kValueSymHead, kSymImmval, "immval");
+    // --- extension symbols: dynamic mem operand, table syms, userop ---
+    symHead(w, kOperandSymHead, kSymPtr, "ptr");
+    symHead(w, kOperandSymHead, kSymLdD, "dst2");
+    symHead(w, kSubtableSymHead, kSymMemop, "memop");
+    symHead(w, kOperandSymHead, kSymImm2, "imm2");
+    symHead(w, kOperandSymHead, kSymNm, "nm");
+    symHead(w, kOperandSymHead, kSymVl, "vl");
+    symHead(w, kValMapSymHead, kSymVmap, "vmap");
+    symHead(w, kNameSymHead, kSymNmSym, "nm_sym");
+    symHead(w, kVarListSymHead, kSymVlSym, "vl_sym");
+    symHead(w, kVarnodeSymHead, kSymRT, "rT");
+    symHead(w, kOperandSymHead, kSymUdst, "udst");
+    symHead(w, kUseropHead, kSymMyop, "myop");
 
     // ---- symbol bodies ----
     // varnode_sym rD: regs space, offset 0x10, size 8.
@@ -3239,6 +3267,48 @@ std::string makeSlaPackedDecode() {
     operandSym(kSymSrc, 1, kSymRS);
     operandSym(kSymImm, 2, kSymImmop);
     operandSym(kSymIv, 0, kSymImmval);
+    // varnode_sym rT: regs space, offset 0x20, size 8 (varlist target).
+    w.open(kVarnodeSym); w.attrU(kAId, kSymRT);
+    w.attrSpaceIdx(kASpace, (uint64_t)kRegsSpace);
+    w.attrS(kAOff, 0x20); w.attrS(kASize, 8);
+    w.close(kVarnodeSym);
+    // operand syms for the new ctors.
+    operandSym(kSymPtr, 0, kSymMemop);   // "ld" operand 0 -> memop
+    operandSym(kSymLdD, 1, kSymRD);      // "ld" operand 1 -> rD
+    operandSym(kSymImm2, 1, kSymVmap);   // "movi" operand 1 -> vmap
+    operandSym(kSymNm, 2, kSymNmSym);    // "movi" operand 2 -> name
+    operandSym(kSymVl, 3, kSymVlSym);    // "movi" operand 3 -> varlist
+    operandSym(kSymUdst, 0, kSymRD);     // "uop" operand 0 -> rD
+    // userop_sym myop: ATTRIB_INDEX = userop table index 0.
+    w.open(kUserop); w.attrU(kAId, kSymMyop); w.attrS(kAIndex, 0);
+    w.close(kUserop);
+    // Table-driven triple symbols: pattern = insn byte 3 (full byte),
+    // so insn word 0x0000000C selects index 12 in each table.
+    w.open(kValMapSym); w.attrU(kAId, kSymVmap);
+    tokenFieldByte3(w);
+    for (int i = 0; i < 13; ++i) {
+        w.open(kValueTab); w.attrS(kAVal, i == 12 ? 0xBEEF : 0);
+        w.close(kValueTab);
+    }
+    w.close(kValMapSym);
+    w.open(kNameSym); w.attrU(kAId, kSymNmSym);
+    tokenFieldByte3(w);
+    for (int i = 0; i < 13; ++i) {
+        w.open(kNameTab);
+        if (i == 12) w.attrStr(kAName, "rN");
+        w.close(kNameTab);
+    }
+    w.close(kNameSym);
+    w.open(kVarListSym); w.attrU(kAId, kSymVlSym);
+    tokenFieldByte3(w);
+    for (int i = 0; i < 13; ++i) {
+        if (i == 12) {
+            w.open(kVar); w.attrU(kAId, kSymRT); w.close(kVar);
+        } else {
+            w.open(kIntb); w.close(kIntb);   // '_' null entry
+        }
+    }
+    w.close(kVarListSym);
 
     // subtable "immop": one ctor "imm" + always-true decision.
     w.open(kSubtableSym); w.attrU(kAId, kSymImmop); w.attrU(kANumCt, 1);
@@ -3269,9 +3339,36 @@ std::string makeSlaPackedDecode() {
     }
     w.close(kSubtableSym);
 
-    // subtable "instruction": two ctors + terminal decision on word0.
+    // subtable "memop": one ctor, ZERO operands, result handle is a
+    // DYNAMIC (starred) handle: space=ram(1), size=8,
+    // ptrspace=regs(2) [non-const -> dyn], ptroffset=REAL(0x40),
+    // ptrsize=8, temp_space=unique(0x2000), temp_offset=0.
+    // handle_tpl child order: space,size,ptrspace,ptroffset,ptrsize,
+    //                        tempSpace,tempOffset.
+    w.open(kSubtableSym); w.attrU(kAId, kSymMemop); w.attrU(kANumCt, 1);
+    {
+        w.open(kConstructor); w.attrU(kAParent, kSymMemop);
+        w.attrS(kALength, 0);
+        w.open(kConstructTpl);
+        w.open(kHandleTpl);
+        ctSpace(w, 1 /*ram*/); ctReal(w, 8); ctSpace(w, kRegsSpace);
+        ctReal(w, 0x40); ctReal(w, 8);
+        ctSpace(w, kUniqueSpace); ctReal(w, 0);
+        w.close(kHandleTpl);
+        w.close(kConstructTpl);
+        w.close(kConstructor);
+    }
+    {
+        w.open(kDecision);
+        w.open(kPair); w.attrU(kAId, 0); instructPatAlways(w);
+        w.close(kPair);
+        w.close(kDecision);
+    }
+    w.close(kSubtableSym);
+
+    // subtable "instruction": five ctors + terminal decision on word0.
     w.open(kSubtableSym); w.attrU(kAId, kSymInstruction);
-    w.attrU(kANumCt, 2);
+    w.attrU(kANumCt, 5);
     // Shared operand triple: dst(0), src(1), imm(2).
     auto ctorHead = [&](const char* name) {
         w.open(kConstructor); w.attrU(kAParent, kSymInstruction);
@@ -3316,12 +3413,108 @@ std::string makeSlaPackedDecode() {
         w.close(kConstructTpl);
         w.close(kConstructor);
     }
-    {   // instruction decision: terminal, two pattern pairs
+    {   // ctor 2 "ld": dst2 = *(ram)[ptr + 0x20]
+        // operand 0 "ptr" resolves (via memop) to a DYNAMIC handle, so
+        // the memory-source varnode_tpl expands to INT_ADD(ptr,0x20) +
+        // LOAD + COPY. insn word 0xAABBCCDD.
+        w.open(kConstructor); w.attrU(kAParent, kSymInstruction);
+        w.attrS(kALength, 4);
+        w.open(kOper); w.attrU(kAId, kSymPtr); w.close(kOper);
+        w.open(kOper); w.attrU(kAId, kSymLdD); w.close(kOper);
+        w.open(kPrint); w.attrStr(kAPiece, "ld"); w.close(kPrint);
+        w.open(kOpPrint); w.attrU(kAId, 0); w.close(kOpPrint);
+        w.open(kPrint); w.attrStr(kAPiece, " "); w.close(kPrint);
+        w.open(kOpPrint); w.attrU(kAId, 1); w.close(kOpPrint);
+        w.open(kConstructTpl);
+        opTpl(w, 1 /*COPY*/, true, [&] {
+            // out: regs space, offset = HANDLE(1)=dst2 varnode, size 8
+            vnTpl(w, kRegsSpace, 1, 0, 8, true);
+            // in: ram space, offset = HANDLE(0)+0x20 (V_OFFSET_PLUS),
+            //     size 8 -> dynamic varnode
+            w.open(kVarnodeTpl);
+            ctSpace(w, 1 /*ram*/);
+            ctHandlePlus(w, 0, 0x20);
+            ctReal(w, 8);
+            w.close(kVarnodeTpl);
+        });
+        w.close(kConstructTpl);
+        w.close(kConstructor);
+    }
+    {   // ctor 3 "movi": exercises valuemap/name/varlist operand
+        // handles + prints. insn word 0x0000000C -> table index 12.
+        //   op1: rD = vmap-selected const (0xBEEF)
+        //   op2: rT = nm raw pattern value (12)
+        //   op3: rD = rT  (varlist-selected varnode as source)
+        w.open(kConstructor); w.attrU(kAParent, kSymInstruction);
+        w.attrS(kALength, 4);
+        w.open(kOper); w.attrU(kAId, kSymDst); w.close(kOper);
+        w.open(kOper); w.attrU(kAId, kSymImm2); w.close(kOper);
+        w.open(kOper); w.attrU(kAId, kSymNm); w.close(kOper);
+        w.open(kOper); w.attrU(kAId, kSymVl); w.close(kOper);
+        w.open(kPrint); w.attrStr(kAPiece, "movi"); w.close(kPrint);
+        for (int i = 0; i < 4; ++i) {
+            w.open(kOpPrint); w.attrU(kAId, i); w.close(kOpPrint);
+            if (i != 3) {
+                w.open(kPrint); w.attrStr(kAPiece, " "); w.close(kPrint);
+            }
+        }
+        w.open(kConstructTpl);
+        // COPY rD = const(vmap handle offset)
+        opTpl(w, 1, true, [&] {
+            vnTpl(w, kRegsSpace, 0, 0, 8, true);   // out = rD
+            w.open(kVarnodeTpl);
+            ctSpace(w, 0);                          // const space
+            ctHandle(w, 1, 1 /*V_OFFSET*/);          // imm2 handle
+            ctReal(w, 4);
+            w.close(kVarnodeTpl);
+        });
+        // COPY rT = const(nm handle offset = raw pattern value 12)
+        opTpl(w, 1, true, [&] {
+            vnTpl(w, kRegsSpace, 3, 0, 8, true);   // out = vl varnode rT
+            w.open(kVarnodeTpl);
+            ctSpace(w, 0);
+            ctHandle(w, 2, 1);
+            ctReal(w, 4);
+            w.close(kVarnodeTpl);
+        });
+        // COPY rD = rT
+        opTpl(w, 1, true, [&] {
+            vnTpl(w, kRegsSpace, 0, 0, 8, true);   // out = rD
+            vnTpl(w, kRegsSpace, 3, 0, 8, true);   // in = rT via vl
+        });
+        w.close(kConstructTpl);
+        w.close(kConstructor);
+    }
+    {   // ctor 4 "uop": CALLOTHER userop call -> honest lift diag.
+        // insn word 0x0000000D.
+        w.open(kConstructor); w.attrU(kAParent, kSymInstruction);
+        w.attrS(kALength, 4);
+        w.open(kOper); w.attrU(kAId, kSymUdst); w.close(kOper);
+        w.open(kPrint); w.attrStr(kAPiece, "uop"); w.close(kPrint);
+        w.open(kOpPrint); w.attrU(kAId, 0); w.close(kOpPrint);
+        w.open(kConstructTpl);
+        opTpl(w, 9 /*CALLOTHER*/, true, [&] {
+            vnTpl(w, kRegsSpace, 0, 0, 8, true);   // out = rD
+            // in0: const varnode offset 0 size 4 = userop index 0
+            vnTpl(w, 0, -1, 0, 4, false);
+            // in1: arg = rD
+            vnTpl(w, kRegsSpace, 0, 0, 8, true);
+        });
+        w.close(kConstructTpl);
+        w.close(kConstructor);
+    }
+    {   // instruction decision: terminal, five pattern pairs
         w.open(kDecision);
         w.open(kPair); w.attrU(kAId, 0);
         instructPatWord(w, 0x11223344u); w.close(kPair);
         w.open(kPair); w.attrU(kAId, 1);
         instructPatWord(w, 0x55667788u); w.close(kPair);
+        w.open(kPair); w.attrU(kAId, 2);
+        instructPatWord(w, 0xAABBCCDDu); w.close(kPair);
+        w.open(kPair); w.attrU(kAId, 3);
+        instructPatWord(w, 0x0000000Cu); w.close(kPair);
+        w.open(kPair); w.attrU(kAId, 4);
+        instructPatWord(w, 0x0000000Du); w.close(kPair);
         w.close(kDecision);
     }
     w.close(kSubtableSym);
@@ -3349,7 +3542,7 @@ void testSlaDecodeSpec() {
     const dc::sleigh::SlaDecodedSpec& s = spec.value;
     CHECK(s.rootSubtable != nullptr);
     CHECK(s.rootSubtable && s.rootSubtable->name == "instruction");
-    CHECK(s.rootSubtable && s.rootSubtable->ctors.size() == 2);
+    CHECK(s.rootSubtable && s.rootSubtable->ctors.size() == 5);
     CHECK(s.rootSubtable && s.rootSubtable->hasDecision);
     // Spaces: const(0), other(1), ram(1->overwritten? see note), regs(2),
     // unique(0x2000). The ram/other unique-1 collision is a fixture
@@ -3450,6 +3643,140 @@ void testSlaDecodeSpec() {
             }
         } else {
             std::fprintf(stderr, "decode insn2 failed: %s\n",
+                         d.error.c_str());
+        }
+    }
+
+    // ---- instruction 3: 0xAABBCCDD -> "ld" (dynamic LOAD + ptr add) ----
+    {
+        uint8_t bytes[4] = {0xAA, 0xBB, 0xCC, 0xDD};
+        dc::sleigh::SlaInsnInput in;
+        in.bytes = std::span<const uint8_t>(bytes, 4);
+        in.pc = 0x4000;
+        auto d = dc::sleigh::decodeSlaInstruction(s, in);
+        CHECK(d.ok);
+        if (d.ok) {
+            const auto& di = d.value;
+            CHECK(di.mnemonic.find("ld") != std::string::npos);
+            // COPY with a dynamic (pointer) input expands to:
+            //   INT_ADD ptr_sum = ptr + 0x20   (V_OFFSET_PLUS)
+            //   LOAD    tmp      = [ram](ptr_sum)
+            //   COPY    rD       = tmp
+            CHECK(di.ops.size() == 3);
+            if (di.ops.size() == 3) {
+                CHECK(di.ops[0].opcode == 19);   // INT_ADD
+                CHECK(di.ops[0].in.size() == 2);
+                if (di.ops[0].in.size() == 2) {
+                    CHECK(di.ops[0].in[1].spaceUnique == 0);
+                    CHECK(di.ops[0].in[1].offset == 0x20);
+                }
+                CHECK(di.ops[1].opcode == 2);    // LOAD
+                CHECK(di.ops[2].opcode == 1);    // COPY
+                CHECK(di.ops[2].out.spaceUnique == sla_dec::kRegsSpace);
+                CHECK(di.ops[2].out.offset == 0x10);
+            }
+            auto lr = dc::sleigh::liftSlaPcode(s, di, 0x4000, di.length);
+            CHECK(lr.ok);
+            // 3 assigns: ptr_sum, tmp(load), rD=tmp
+            CHECK(lr.insn.stmts.size() == 3);
+        } else {
+            std::fprintf(stderr, "decode insn3 (ld) failed: %s\n",
+                         d.error.c_str());
+        }
+    }
+
+    // ---- instruction 4: 0x0000000C -> "movi" (table syms) ----
+    {
+        uint8_t bytes[4] = {0x00, 0x00, 0x00, 0x0C};
+        dc::sleigh::SlaInsnInput in;
+        in.bytes = std::span<const uint8_t>(bytes, 4);
+        in.pc = 0x5000;
+        auto d = dc::sleigh::decodeSlaInstruction(s, in);
+        CHECK(d.ok);
+        if (d.ok) {
+            const auto& di = d.value;
+            CHECK(di.ctor && di.ctor->operands.size() == 4);
+            // Operand prints: dst->"rD", imm2->"0xbeef" (valuemap
+            // SELECTED entry, not raw pattern 12), nm->"rN" (name
+            // table string), vl->"rT" (varnode name).
+            CHECK(di.mnemonic.find("movi") != std::string::npos);
+            CHECK(di.mnemonic.find("0xbeef") != std::string::npos);
+            CHECK(di.mnemonic.find("rN") != std::string::npos);
+            CHECK(di.mnemonic.find("rT") != std::string::npos);
+            if (di.operands.size() == 4) {
+                CHECK(di.operands[1].text.find("0xbeef") !=
+                      std::string::npos);
+                CHECK(di.operands[2].text == "rN");
+                CHECK(di.operands[3].text == "rT");
+            }
+            // Emitted p-code: 3 COPYs. First copies the valuemap-
+            // selected constant 0xBEEF (NOT the raw pattern value 12).
+            CHECK(di.ops.size() == 3);
+            if (di.ops.size() == 3) {
+                CHECK(di.ops[0].opcode == 1);
+                CHECK(di.ops[0].in.size() == 1);
+                if (!di.ops[0].in.empty()) {
+                    CHECK(di.ops[0].in[0].spaceUnique == 0);
+                    CHECK(di.ops[0].in[0].offset == 0xBEEF);
+                }
+                // Second copies the name_sym raw pattern value 12.
+                CHECK(di.ops[1].in.size() == 1);
+                if (!di.ops[1].in.empty()) {
+                    CHECK(di.ops[1].in[0].offset == 12);
+                }
+                // Third copies the varlist-selected varnode rT.
+                CHECK(di.ops[2].in.size() == 1);
+                if (!di.ops[2].in.empty()) {
+                    CHECK(di.ops[2].in[0].spaceUnique == sla_dec::kRegsSpace);
+                    CHECK(di.ops[2].in[0].offset == 0x20);
+                }
+            }
+            auto lr = dc::sleigh::liftSlaPcode(s, di, 0x5000, di.length);
+            CHECK(lr.ok);
+            // rD = Imm(0xBEEF); rT = Imm(12); rD = rT-reg
+            CHECK(lr.insn.stmts.size() == 3);
+            if (lr.insn.stmts.size() == 3) {
+                CHECK(lr.insn.stmts[0].value &&
+                      lr.insn.stmts[0].value->kind ==
+                          dc::Expr::Kind::Imm);
+                if (lr.insn.stmts[0].value &&
+                    lr.insn.stmts[0].value->kind ==
+                        dc::Expr::Kind::Imm)
+                    CHECK(lr.insn.stmts[0].value->imm == 0xBEEF);
+                CHECK(lr.insn.stmts[1].value &&
+                      lr.insn.stmts[1].value->kind ==
+                          dc::Expr::Kind::Imm);
+                if (lr.insn.stmts[1].value &&
+                    lr.insn.stmts[1].value->kind ==
+                        dc::Expr::Kind::Imm)
+                    CHECK(lr.insn.stmts[1].value->imm == 12);
+            }
+        } else {
+            std::fprintf(stderr, "decode insn4 (movi) failed: %s\n",
+                         d.error.c_str());
+        }
+    }
+
+    // ---- instruction 5: 0x0000000D -> "uop" (CALLOTHER diag) ----
+    {
+        uint8_t bytes[4] = {0x00, 0x00, 0x00, 0x0D};
+        dc::sleigh::SlaInsnInput in;
+        in.bytes = std::span<const uint8_t>(bytes, 4);
+        in.pc = 0x6000;
+        auto d = dc::sleigh::decodeSlaInstruction(s, in);
+        CHECK(d.ok);
+        if (d.ok) {
+            const auto& di = d.value;
+            CHECK(di.ops.size() == 1);
+            if (!di.ops.empty()) CHECK(di.ops[0].opcode == 9);
+            auto lr = dc::sleigh::liftSlaPcode(s, di, 0x6000, di.length);
+            CHECK(!lr.ok);
+            bool named = false;
+            for (const auto& m : lr.diagnostics)
+                if (m.find("myop") != std::string::npos) named = true;
+            CHECK(named);
+        } else {
+            std::fprintf(stderr, "decode insn5 (uop) failed: %s\n",
                          d.error.c_str());
         }
     }
