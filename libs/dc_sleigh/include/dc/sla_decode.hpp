@@ -90,6 +90,7 @@
 #include "dc/arch_backend.hpp"
 #include "dc/result.hpp"
 #include "dc/sla.hpp"
+#include "dc/sleigh.hpp"   // SleighPspec (attached .pspec program model)
 
 #include <cstdint>
 #include <memory>
@@ -353,6 +354,42 @@ struct SlaDecodedSpec {
     uint64_t numSections = 0;
     int64_t specVersion = -1;
     std::string defaultSpace;
+
+    // Optional .pspec processor-spec data (Ghidra's .ldefs
+    // `processorspec`, or a same-basename sibling .pspec). The .sla
+    // container carries no program-model metadata, so decodeSlaSpec
+    // leaves this empty; the loader attaches it AFTER decode and
+    // BEFORE the first slaArchInfo()/SlaBackend use (the per-spec
+    // register-file cache in sla_decode.cpp is built lazily on first
+    // use and reads pspec register renames at that point).
+    //
+    // APPLIED subset (see dc/sleigh.hpp "PSPEC" section for the full
+    // field list):
+    //   * <register rename>: the .sla varnode-sym name keeps its IR
+    //     id; regName()/ArchInfo print the pspec rename (Ghidra's
+    //     RegisterBuilder.renameRegister — the program-model display
+    //     name; the .sla symbol table itself is unchanged).
+    //   * <programcounter>: resolved to the register-space varnode it
+    //     names (exact .sla name, then a pspec rename target, then an
+    //     alias — Ghidra resolves against program-model registers and
+    //     is document-order sensitive; we are order-insensitive and
+    //     match either spelling). p-code writes to that varnode
+    //     (matched size-agnostically on space+offset, so sub-register
+    //     views like PCL/PCH count) surface as a NON-FATAL lift
+    //     diagnostic: the IR has no program-counter-write semantics.
+    //   * <data_space>: preferred over spec.defaultSpace when
+    //     resolving the "ordinary data space" for LOAD/STORE space
+    //     qualification (Ghidra's defaultDataSpace).
+    //   * <register alias>: name-resolution aid only (the program-
+    //     counter lookup above); aliases do not merge varnodes.
+    // RECORDED, NOT APPLIED: hidden/volatile/group/vector_lane_sizes
+    // (Ghidra's TYPE_HIDDEN is a listing-layer flag; our IR still
+    // needs stable names for the registers), default_symbols (would
+    // only affect disassembly labels/function naming — the pipeline
+    // discovers functions itself), default_memory_blocks (program
+    // memory layout; the IR has a single flat address space).
+    bool hasPspec = false;
+    SleighPspec pspec;
 
     const SlaDecSymbol* symbol(uint32_t id) const;
     const SlaDecodedSpaceInfo* space(int64_t unique) const;

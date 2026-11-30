@@ -813,6 +813,7 @@ struct SleighCspec {
 
 // Parsed .slaspec subset. Immutable after parseSleighSpec() returns;
 // share via const SleighSpec& (the backend does not copy it).
+struct SleighPspec;  // defined in the PSPEC section below
 struct SleighSpec {
     bool bigEndian = false;
     uint32_t alignment = 1;
@@ -847,6 +848,12 @@ struct SleighSpec {
     // hasCspec=false and archInfo().conv empty as before.
     bool hasCspec = false;
     SleighCspec cspec;
+    // Optional .pspec processor-spec data (v9): attached post-parse
+    // when the spec was loaded through .ldefs/.pspec or a sibling
+    // .pspec file (see the PSPEC section below for the applied
+    // subset). shared_ptr because SleighPspec is declared later in
+    // this header; null = no pspec.
+    std::shared_ptr<SleighPspec> pspec;
 
     const TokenDef* tokenByName(std::string_view name) const;
     const InsnPattern* patternByName(std::string_view name) const;
@@ -1013,9 +1020,19 @@ Result<SleighCspec> parseSleighCspecFile(const std::string& path);
 //            <context_data>, <inferptrbounds>, <segmented_address>,
 //            <volatile>/<incidentalcopy>/<jumpassist>/<properties>.
 //            It does NOT name .slaspec/.sinc/.cspec files and cannot by
-//            itself produce a SleighSpec — dc records the fields that
-//            have meaning for decode/lift analysis (register renames
-//            could alias .slaspec registers; recorded only for now).
+//            itself produce a SleighSpec. The loader attaches the
+//            parsed pspec to the decoded spec (SlaDecodedSpec::pspec /
+//            SleighSpec::pspec); the APPLIED subset is:
+//              .sla path (sla_decode.cpp): register <rename> ->
+//                regName()/ArchInfo display names; <programcounter> ->
+//                resolved varnode + non-fatal diagnostic on p-code
+//                writes to it; <data_space> -> LOAD/STORE space
+//                qualification; <alias> -> name-resolution aid.
+//              .slaspec path (SleighSpec::archInfo): <rename> ->
+//                RegisterFile names + cspec register-name resolution.
+//            hidden/volatile/group/vector_lane_sizes,
+//            default_symbols and default_memory_blocks stay recorded-
+//            only (see SlaDecodedSpec::pspec for the rationale).
 //
 //   .ldefs  "language_definitions" XML — THE file-list layer. Each
 //            <language> element maps one language id to its files:

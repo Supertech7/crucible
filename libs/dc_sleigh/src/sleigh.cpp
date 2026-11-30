@@ -4444,6 +4444,31 @@ ArchInfo SleighSpec::archInfo() const {
     a.id = ArchId::SLEIGH;
     a.addrBits = static_cast<uint8_t>(addrBits);
     a.name = "sleigh";
+    // v9: .pspec <register rename> (Ghidra RegisterBuilder.
+    // renameRegister) changes the program-model display name of a
+    // register; the .slaspec name keeps its IR id. Applied to the
+    // RegisterFile names below and to cspec register-name resolution
+    // (compiler specs name program-model registers). A rename that is
+    // not a plain identifier is ignored — regName() feeds emitted C.
+    const SleighPspec* ps = pspec.get();
+    auto pspecDisplay = [&](const std::string& n) -> std::string {
+        if (!ps) return n;
+        for (const auto& r : ps->registers) {
+            if (r.name != n || r.rename.empty()) continue;
+            // Only accept identifier-shaped renames (validName allows
+            // '.', which regName output does not want in a C name —
+            // use the stricter alnum+'_' check).
+            const std::string& rn = r.rename;
+            bool ok = std::isalpha(static_cast<unsigned char>(rn[0])) ||
+                      rn[0] == '_';
+            for (char c : rn)
+                if (!std::isalnum(static_cast<unsigned char>(c)) &&
+                    c != '_')
+                    ok = false;
+            if (ok) return rn;
+        }
+        return n;
+    };
     // v3: 'define register' varnodes become real RegisterFile entries
     // (id = kSleighRegIdBase + declaration index, integer file — SLEIGH
     // varnodes carry no type info in this subset). Empty for specs
@@ -4451,7 +4476,7 @@ ArchInfo SleighSpec::archInfo() const {
     // are already sorted by id (irId assigned sequentially).
     a.regs.entries.reserve(registers.size());
     for (const auto& r : registers)
-        a.regs.entries.push_back({r.irId, r.name, false});
+        a.regs.entries.push_back({r.irId, pspecDisplay(r.name), false});
     // v6: fill CallingConv from the parsed .cspec (hasCspec). The
     // FIRST <prototype> supplies the ABI: int/fp argument registers in
     // <input> order, retReg/fpRetReg from the first <output> register
@@ -4462,6 +4487,15 @@ ArchInfo SleighSpec::archInfo() const {
     if (hasCspec) {
         auto regId = [&](const std::string& name) -> uint32_t {
             int32_t i = registerIndexByName(name);
+            // .cspec names program-model registers, so a pspec-renamed
+            // spelling resolves too (Ghidra applies renames before
+            // compiler specs are read).
+            if (i < 0 && ps)
+                for (size_t k = 0; k < registers.size(); ++k)
+                    if (pspecDisplay(registers[k].name) == name) {
+                        i = static_cast<int32_t>(k);
+                        break;
+                    }
             return i < 0 ? 0u : registers[static_cast<size_t>(i)].irId;
         };
         auto pushRegs = [&](const std::vector<std::string>& names,

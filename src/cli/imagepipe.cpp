@@ -861,6 +861,18 @@ int runImagePipeline(const CliOptions& opt,
         // .slaspec pipeline below.
         std::string sleighSpecPath = opt.sleighPath;
         std::string sleighCspecPath = opt.sleighCspecPath;
+        // Parsed .pspec program model (v9): attached to the decoded
+        // spec below so register renames/programcounter/data_space
+        // reach decode+lift. Sources, in precedence order: an
+        // explicit --sleigh <file>.pspec, the selected .ldefs
+        // language's processorspec attribute, then (direct .sla/
+        // .slaspec inputs only) a same-basename sibling .pspec — the
+        // same convention parseSleighSpecFileWithCspec uses for
+        // .cspec.
+        dc::sleigh::SleighPspec pspecInfo;
+        bool havePspec = false;
+        std::string pspecPathUsed;
+        bool specViaLdefs = false;
         {
             namespace fs = std::filesystem;
             const std::string& sp = opt.sleighPath;
@@ -869,9 +881,8 @@ int runImagePipeline(const CliOptions& opt,
             const bool isPspec = !isLdefs && sp.size() >= 6 &&
                 sp.compare(sp.size() - 6, 6, ".pspec") == 0;
             if (isLdefs || isPspec) {
+                specViaLdefs = true;
                 std::string ldefsPath = sp;
-                dc::sleigh::SleighPspec pspecInfo;
-                bool havePspec = false;
                 if (isPspec) {
                     // Parse the pspec for diagnostics, then look for a
                     // sibling <stem>.ldefs that references it.
@@ -883,6 +894,7 @@ int runImagePipeline(const CliOptions& opt,
                     }
                     pspecInfo = std::move(pr.value);
                     havePspec = true;
+                    pspecPathUsed = sp;
                     fs::path cand = fs::path(sp).parent_path() /
                                     (fs::path(sp).stem().string() +
                                      ".ldefs");
@@ -933,6 +945,23 @@ int runImagePipeline(const CliOptions& opt,
                     return 1;
                 }
                 sleighSpecPath = lang->specFile();
+                // The selected language's processorspec attribute is
+                // the pspec source when no explicit .pspec was given
+                // (Ghidra reads it per-language; two variants may share
+                // one pspec, e.g. 6502/65C02).
+                if (!havePspec && !lang->processorspec.empty()) {
+                    auto pr2 =
+                        dc::sleigh::parseSleighPspecFile(lang->processorspec);
+                    if (!pr2) {
+                        std::cerr << "error: --sleigh "
+                                  << lang->processorspec << ": "
+                                  << pr2.error << "\n";
+                        return 1;
+                    }
+                    pspecInfo = std::move(pr2.value);
+                    havePspec = true;
+                    pspecPathUsed = lang->processorspec;
+                }
                 if (sleighCspecPath.empty() && !lang->compilers.empty())
                     sleighCspecPath = lang->compilers.front().spec;
                 std::cerr << "sleigh-ldefs: " << ldefsPath << ": language '"
@@ -959,6 +988,31 @@ int runImagePipeline(const CliOptions& opt,
                                  "compiled .sla '" << lang->slafile << "'\n";
             }
         }
+        // Same-basename sibling .pspec for DIRECT .sla/.slaspec inputs
+        // (no .ldefs involved): mirrors the .cspec auto-discovery in
+        // parseSleighSpecFileWithCspec. "x.sla"/"x.slaspec"/"x.spec"
+        // all map to "x.pspec"; an extensionless path maps to
+        // "<path>.pspec".
+        if (!havePspec && !specViaLdefs) {
+            namespace fs = std::filesystem;
+            fs::path cand = fs::path(sleighSpecPath);
+            cand.replace_extension(".pspec");
+            if (cand == fs::path(sleighSpecPath))
+                cand += ".pspec";
+            std::error_code ec;
+            if (fs::exists(cand, ec) && !ec) {
+                auto pr = dc::sleigh::parseSleighPspecFile(
+                    cand.generic_string());
+                if (!pr) {
+                    std::cerr << "error: --sleigh " << cand.generic_string()
+                              << ": " << pr.error << "\n";
+                    return 1;
+                }
+                pspecInfo = std::move(pr.value);
+                havePspec = true;
+                pspecPathUsed = cand.generic_string();
+            }
+        }
         // Compiled .sla spec: inventory via the packed-element reader,
         // then decode constructors/decision trees/p-code templates via
         // dc/sla_decode.hpp and run the pipeline through SlaBackend.
@@ -983,6 +1037,14 @@ int runImagePipeline(const CliOptions& opt,
                 }
                 slaSpec = std::make_unique<dc::sleigh::SlaDecodedSpec>(
                     std::move(decRes.value));
+                // Attach the .pspec program model BEFORE the backend is
+                // built: register renames feed the lazy per-spec
+                // register file (slaArchInfo/lift regName), and
+                // programcounter/data_space feed the lift.
+                if (havePspec) {
+                    slaSpec->hasPspec = true;
+                    slaSpec->pspec = pspecInfo;
+                }
                 const auto& ds = *slaSpec;
                 // Inventory: spaces, symbol-kind histogram, subtable
                 // constructor counts, and a p-code op histogram over all
@@ -1066,6 +1128,12 @@ int runImagePipeline(const CliOptions& opt,
         }
         sleighSpec = std::make_unique<dc::sleigh::SleighSpec>(
             std::move(specRes.value));
+        // Same .pspec attachment for the .slaspec path: archInfo()
+        // applies register renames to RegisterFile names and to cspec
+        // register-name resolution.
+        if (havePspec)
+            sleighSpec->pspec =
+                std::make_shared<dc::sleigh::SleighPspec>(pspecInfo);
         sleighBackend = dc::sleigh::makeSleighBackend(*sleighSpec);
         dc::registerArchBackend(ArchId::SLEIGH, *sleighBackend);
         std::cerr << "sleigh: " << sleighSpecPath << ": "
@@ -1075,6 +1143,26 @@ int runImagePipeline(const CliOptions& opt,
                   << (sleighSpec->hasCspec ? " +cspec" : "") << ", "
                   << (sleighSpec->bigEndian ? "big" : "little")
                   << "-endian " << sleighSpec->addrBits << "-bit\n";
+        }
+        // Report what the attached .pspec actually changes downstream.
+        if (havePspec) {
+            size_t nRename = 0, nAlias = 0, nHidden = 0;
+            for (const auto& r : pspecInfo.registers) {
+                if (!r.rename.empty()) ++nRename;
+                if (!r.alias.empty()) ++nAlias;
+                if (r.hidden) ++nHidden;
+            }
+            std::cerr << "sleigh-pspec: " << pspecPathUsed
+                      << " attached: pc="
+                      << (pspecInfo.hasProgramCounter
+                              ? pspecInfo.programCounter
+                              : std::string("-"))
+                      << ", " << nRename << " renames, " << nAlias
+                      << " aliases, " << nHidden << " hidden, "
+                      << pspecInfo.defaultSymbols.size()
+                      << " default symbols (recorded), "
+                      << pspecInfo.memoryBlocks.size()
+                      << " memory blocks (recorded)\n";
         }
     }
 

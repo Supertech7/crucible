@@ -2586,6 +2586,16 @@ inline SlaRegFile* slaRegFileFor(const SlaDecodedSpec* s) {
     // then publish. Two racing builders produce identical content; the
     // loser's file is simply discarded.
     auto f = std::make_unique<SlaRegFile>();
+    // .pspec <register rename> (v9): Ghidra's RegisterBuilder.
+    // renameRegister gives the register a new program-model display
+    // name; the .sla varnode symbol keeps its name and IR id. Applied
+    // here so regName()/ArchInfo print the pspec spelling. A rename
+    // that is not a plain identifier is ignored (it would leak into
+    // emitted C as a bad token).
+    std::unordered_map<std::string, std::string> pspecRename;
+    if (s->hasPspec)
+        for (const auto& r : s->pspec.registers)
+            if (!r.rename.empty()) pspecRename[r.name] = r.rename;
     for (const auto& sym : s->symbols) {
         if (sym.kind != SlaSymKind::Varnode || !slaNameUsable(sym.name) ||
             sym.vnSize <= 0)
@@ -2599,7 +2609,11 @@ inline SlaRegFile* slaRegFileFor(const SlaDecodedSpec* s) {
         f->byTriple[kt] = id;
         f->bySpaceOff.try_emplace(
             slaSpaceOffKey(sym.vnSpaceUnique, sym.vnOffset), id);
-        f->names[id] = sym.name;
+        std::string nm = sym.name;
+        if (const auto it = pspecRename.find(nm); it != pspecRename.end() &&
+            slaNameUsable(it->second))
+            nm = it->second;
+        f->names[id] = std::move(nm);
     }
     {
         std::lock_guard<std::mutex> lock(mu);
@@ -2643,7 +2657,13 @@ struct LiftCtx {
     int64_t dataSpaceUnique() {
         if (dataSpaceUniqueCached != -2) return dataSpaceUniqueCached;
         int64_t u = -1;
-        if (!spec.defaultSpace.empty())
+        // .pspec <data_space> (v9) is Ghidra's defaultDataSpace — the
+        // authoritative "ordinary data space" for LOAD/STORE
+        // qualification; it wins over the .sla default space.
+        if (spec.hasPspec && spec.pspec.hasDataSpace)
+            for (const auto& s : spec.spaces)
+                if (s.name == spec.pspec.dataSpace) { u = s.unique; break; }
+        if (u < 0 && !spec.defaultSpace.empty())
             for (const auto& s : spec.spaces)
                 if (s.name == spec.defaultSpace) { u = s.unique; break; }
         if (u < 0)
@@ -3114,6 +3134,47 @@ ExprPtr liftExpr(LiftCtx& cx, int opcode,
     }
 }
 
+// ---------------------------------------------------------------------------
+// .pspec <programcounter> resolution (v9)
+// ---------------------------------------------------------------------------
+//
+// Ghidra resolves the attribute against program-model registers —
+// post-rename names, with aliases accepted (SleighLanguage.
+// setProgramCounter -> RegisterBuilder.getRegister, and the
+// register_data pass runs in document order, so Ghidra is
+// order-sensitive). Our symbol names are the pre-rename .sla names,
+// so we accept either spelling, order-insensitively:
+//   1. exact .sla varnode-sym name == programcounter attribute
+//   2. attribute == a pspec register's `rename` -> that register's name
+//   3. attribute == a pspec register's `alias`  -> that register's name
+// Returns the register-space varnode triple (size-agnostic match is
+// applied by the caller: sub-register views like PCL/PCH share the
+// program counter's storage).
+bool slaPspecPcVarnode(const SlaDecodedSpec& spec, SlaVarNode* out,
+                       std::string* nameOut) {
+    if (!spec.hasPspec || !spec.pspec.hasProgramCounter) return false;
+    const std::string& pc = spec.pspec.programCounter;
+    std::string want = pc;
+    for (const auto& r : spec.pspec.registers) {
+        if (r.rename == pc || r.alias == pc) { want = r.name; break; }
+    }
+    for (const auto& sym : spec.symbols) {
+        if (sym.kind != SlaSymKind::Varnode || sym.name != want ||
+            sym.vnSize <= 0)
+            continue;
+        const SlaDecodedSpaceInfo* si = spec.space(sym.vnSpaceUnique);
+        if (!si || si->kind != SlaSpaceKind::Register) continue;
+        if (out) {
+            out->spaceUnique = sym.vnSpaceUnique;
+            out->offset = sym.vnOffset;
+            out->size = (int32_t)sym.vnSize;
+        }
+        if (nameOut) *nameOut = sym.name;
+        return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 SlaLiftResult liftSlaPcode(const SlaDecodedSpec& spec,
@@ -3125,9 +3186,26 @@ SlaLiftResult liftSlaPcode(const SlaDecodedSpec& spec,
     // Architectural varnode reg ids come from the persistent per-spec
     // registry inside LiftCtx (stable across instructions); unique-space
     // temporaries are per-instruction.
+    // .pspec <programcounter> (v9): p-code writes to the PC varnode are
+    // control-flow the flat IR cannot express (Ghidra tracks them via
+    // the TYPE_PC register flag for flow analysis). Surface each as a
+    // non-fatal diagnostic naming the register instead of silently
+    // emitting a dead-looking assignment. Match is size-agnostic on
+    // space+offset so sub-register views (PCL/PCH of a 16-bit PC)
+    // count too.
+    SlaVarNode pcVn;
+    std::string pcName;
+    const bool hasPc = slaPspecPcVarnode(spec, &pcVn, &pcName);
     for (const auto& op : insn.ops) {
         if (op.opcode == 60 || op.opcode == 61 || op.opcode == 65 ||
             op.opcode == 66) continue;   // markers consumed at emit
+        if (hasPc && op.hasOutput &&
+            op.out.spaceUnique == pcVn.spaceUnique &&
+            op.out.offset == pcVn.offset) {
+            cx.diag("p-code write to program-counter register '" +
+                    pcName + "' (pspec <programcounter>) — direct PC "
+                    "writes are control flow the IR does not model");
+        }
         uint32_t dstSize = op.hasOutput ? (uint32_t)std::max<int32_t>(op.out.size, 1) : 0;
         switch (op.opcode) {
             case 4: {   // BRANCH

@@ -4504,6 +4504,184 @@ void testLdefsEndToEnd() {
     fs::remove_all(dir);
 }
 
+// .pspec application (v9): the parsed program model reaches the
+// .sla decode/lift path via SlaDecodedSpec::pspec — register renames
+// change regName()/ArchInfo output, <programcounter> flags p-code
+// writes to the PC varnode, <data_space> re-points LOAD/STORE space
+// qualification, and <alias> aids PC name resolution. hidden stays
+// recorded-only (documented: Ghidra's TYPE_HIDDEN is a listing-layer
+// flag; the IR still needs stable register names).
+void testSlaPspecApplied() {
+    auto decodeSpec = []() -> dc::Result<dc::sleigh::SlaDecodedSpec> {
+        const std::string packed = makeSlaPackedDecode();
+        std::vector<uint8_t> file = {'s', 'l', 'a', 3};
+        file.insert(file.end(), packed.begin(), packed.end());
+        auto r = dc::sleigh::parseSla(
+            std::string_view(reinterpret_cast<const char*>(file.data()),
+                             file.size()));
+        if (!r) return dc::Result<dc::sleigh::SlaDecodedSpec>::failure(
+            r.error);
+        return dc::sleigh::decodeSlaSpec(r.value);
+    };
+    auto liftAt = [](dc::sleigh::SlaDecodedSpec& s, dc::Addr pc,
+                     const uint8_t* bytes, size_t n)
+        -> dc::sleigh::SlaLiftResult {
+        dc::sleigh::SlaInsnInput in;
+        in.bytes = std::span<const uint8_t>(bytes, n);
+        in.pc = pc;
+        auto d = dc::sleigh::decodeSlaInstruction(s, in);
+        if (!d.ok) {
+            dc::sleigh::SlaLiftResult bad;
+            bad.diagnostics.push_back("decode: " + d.error);
+            return bad;
+        }
+        return dc::sleigh::liftSlaPcode(s, d.value, pc, d.value.length);
+    };
+    auto hasDiag = [](const dc::sleigh::SlaLiftResult& lr,
+                      const char* needle) {
+        for (const auto& m : lr.diagnostics)
+            if (m.find(needle) != std::string::npos) return true;
+        return false;
+    };
+    auto regNameOf = [](dc::sleigh::SlaDecodedSpec& s, uint32_t reg) {
+        const dc::ArchInfo& ai = dc::sleigh::slaArchInfo(s);
+        return dc::regName(reg, ai);
+    };
+
+    // insn words: addi=0x11223344 (writes rD=off 0x10), movi=0x0000000C
+    // (writes rT=off 0x20), st=0x0000000E (STORE to regs space).
+    const uint8_t addi[4] = {0x11, 0x22, 0x33, 0x44};
+    const uint8_t movi[4] = {0x00, 0x00, 0x00, 0x0C};
+    const uint8_t st[4]   = {0x00, 0x00, 0x00, 0x0E};
+
+    // ---- baseline: no pspec ----
+    auto baseRes = decodeSpec();
+    CHECK(baseRes.ok);
+    if (!baseRes.ok) {
+        std::fprintf(stderr, "pspec-apply: baseline decode failed: %s\n",
+                     baseRes.error.c_str());
+        return;
+    }
+    dc::sleigh::SlaDecodedSpec& base = baseRes.value;
+    {
+        auto lr = liftAt(base, 0x1000, addi, 4);
+        CHECK(lr.ok);
+        CHECK(lr.insn.stmts.size() == 2);
+        if (lr.insn.stmts.size() == 2) {
+            CHECK(regNameOf(base, lr.insn.stmts[1].dst) == "rD");
+        }
+        // No pspec -> no program-counter diagnostic on the movi lift.
+        auto lm = liftAt(base, 0x5000, movi, 4);
+        CHECK(!hasDiag(lm, "program-counter"));
+        // STORE to the register space is a non-rank space diagnostic
+        // under the default data-space resolution.
+        auto ls = liftAt(base, 0x7000, st, 4);
+        CHECK(hasDiag(ls, "address space"));
+    }
+
+    // ---- pspec: rename rD->rdX, hidden rS, alias link->rT, pc=rT,
+    //      data_space=regs ----
+    dc::sleigh::SleighPspec ps;
+    ps.hasProgramCounter = true;
+    ps.programCounter = "rT";
+    ps.hasDataSpace = true;
+    ps.dataSpace = "regs";
+    {
+        dc::sleigh::SleighPspecRegister r;
+        r.name = "rD"; r.rename = "rdX"; ps.registers.push_back(r);
+        r = dc::sleigh::SleighPspecRegister{};
+        r.name = "rS"; r.hidden = true; ps.registers.push_back(r);
+        r = dc::sleigh::SleighPspecRegister{};
+        r.name = "rT"; r.alias = "link"; ps.registers.push_back(r);
+    }
+    auto appRes = decodeSpec();
+    CHECK(appRes.ok);
+    if (!appRes.ok) return;
+    dc::sleigh::SlaDecodedSpec& app = appRes.value;
+    app.hasPspec = true;
+    app.pspec = ps;
+    {
+        // Rename: the rD write prints the pspec display name; the
+        // hidden rS source keeps its name (hidden is recorded-only).
+        auto lr = liftAt(app, 0x1000, addi, 4);
+        CHECK(lr.ok);
+        CHECK(lr.insn.stmts.size() == 2);
+        if (lr.insn.stmts.size() == 2) {
+            CHECK(regNameOf(app, lr.insn.stmts[1].dst) == "rdX");
+            if (lr.insn.stmts[1].value &&
+                lr.insn.stmts[1].value->kind == dc::Expr::Kind::Bin &&
+                lr.insn.stmts[1].value->lhs &&
+                lr.insn.stmts[1].value->lhs->kind == dc::Expr::Kind::Reg)
+                CHECK(regNameOf(app, lr.insn.stmts[1].value->lhs->reg) ==
+                      "rS");
+        }
+        // programcounter=rT: the movi lift writes rT -> diagnostic.
+        auto lm = liftAt(app, 0x5000, movi, 4);
+        CHECK(lm.ok);   // non-fatal
+        CHECK(hasDiag(lm, "program-counter"));
+        CHECK(hasDiag(lm, "rT"));
+        // data_space=regs: STORE to the regs space is now the
+        // qualified data space -> no space diagnostic.
+        auto ls = liftAt(app, 0x7000, st, 4);
+        CHECK(ls.ok);
+        CHECK(!hasDiag(ls, "address space"));
+    }
+
+    // ---- alias resolution: programcounter="link" (rT's alias) ----
+    {
+        auto aRes = decodeSpec();
+        CHECK(aRes.ok);
+        if (!aRes.ok) return;
+        dc::sleigh::SleighPspec ps2 = ps;
+        ps2.programCounter = "link";
+        aRes.value.hasPspec = true;
+        aRes.value.pspec = ps2;
+        auto lm = liftAt(aRes.value, 0x5000, movi, 4);
+        CHECK(hasDiag(lm, "program-counter"));
+        CHECK(hasDiag(lm, "rT"));
+    }
+
+    // ---- rename-aware PC: programcounter="rdX" (rD's rename) flags
+    //      writes to rD (the addi lift) ----
+    {
+        auto rRes = decodeSpec();
+        CHECK(rRes.ok);
+        if (!rRes.ok) return;
+        dc::sleigh::SleighPspec ps3 = ps;
+        ps3.programCounter = "rdX";
+        rRes.value.hasPspec = true;
+        rRes.value.pspec = ps3;
+        auto lr = liftAt(rRes.value, 0x1000, addi, 4);
+        CHECK(lr.ok);
+        CHECK(hasDiag(lr, "program-counter"));
+        CHECK(hasDiag(lr, "rD"));
+    }
+
+    // ---- .slaspec path: SleighSpec::pspec rename reaches archInfo() ----
+    {
+        auto sr = dc::sleigh::parseSleighSpec(makeRegSpec("little"));
+        CHECK(sr.ok);
+        if (sr.ok) {
+            dc::sleigh::SleighPspec sps;
+            dc::sleigh::SleighPspecRegister rr;
+            rr.name = "r0"; rr.rename = "r0x"; sps.registers.push_back(rr);
+            rr = dc::sleigh::SleighPspecRegister{};
+            rr.name = "pc"; rr.hidden = true; sps.registers.push_back(rr);
+            sr.value.pspec = std::make_shared<dc::sleigh::SleighPspec>(sps);
+            const dc::ArchInfo& ai = sr.value.archInfo();
+            bool sawR0x = false, sawR0 = false, sawPc = false;
+            for (const auto& e : ai.regs.entries) {
+                if (e.name == "r0x") sawR0x = true;
+                if (e.name == "r0") sawR0 = true;
+                if (e.name == "pc") sawPc = true;
+            }
+            CHECK(sawR0x);
+            CHECK(!sawR0);
+            CHECK(sawPc);   // hidden stays named (recorded-only)
+        }
+    }
+}
+
 int main() {
     testParseBasics();
     testParseBigEndian();
@@ -4546,6 +4724,7 @@ int main() {
     testLdefsParseAndResolve();
     testLdefsRejections();
     testLdefsEndToEnd();
+    testSlaPspecApplied();
 
     if (failures == 0) {
         std::printf("sleigh_tests: all checks passed\n");
