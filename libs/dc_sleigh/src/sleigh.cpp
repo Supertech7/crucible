@@ -3671,6 +3671,640 @@ Result<SleighCspec> parseSleighCspecFile(const std::string& path) {
 }
 
 // ---------------------------------------------------------------------------
+// .pspec / .ldefs XML parsers (v8) — see the PSPEC/LDEFS section of
+// sleigh.hpp for the covered subset and the skip/reject contract.
+// Reuses the cspec_detail XML tokenizer; each parser is a small
+// recursive-descent walk over the token stream that records only the
+// elements named in the header and skips everything else (subtrees
+// included). NOT a general XML library.
+// ---------------------------------------------------------------------------
+namespace pspec_detail {
+
+using cspec_detail::XKind;
+using cspec_detail::XTok;
+
+// Shared token-stream helpers.
+static bool onlyWs(const std::string& s) {
+    for (char c : s)
+        if (!std::isspace(static_cast<unsigned char>(c))) return false;
+    return true;
+}
+static const std::string* xattr(const XTok& t, const char* name) {
+    for (const auto& a : t.attrs)
+        if (a.first == name) return &a.second;
+    return nullptr;
+}
+static bool xbool(const XTok& t, const char* name, bool& out) {
+    const std::string* v = xattr(t, name);
+    if (!v) return true;   // absent: leave default
+    out = (*v == "true" || *v == "1" || *v == "yes");
+    return true;
+}
+static bool parseU64(const std::string& s, uint64_t& out) {
+    return parseUint(s, out);
+}
+
+// Consume the element at toks[pos] (pos points AT the token, not
+// past it): Empty/Close/anything-non-Open consumes one token; Open
+// consumes the open tag then skips to the matching Close, tracking a
+// name stack so nested elements are handled. False + err on EOF or a
+// mismatched close.
+template <typename Err>
+static bool skipXmlElement(const std::vector<XTok>& toks, size_t& pos,
+                           const XTok& open, Err&& err) {
+    if (open.kind != XKind::Open) { ++pos; return true; }
+    ++pos;  // consume the open tag
+    std::vector<std::string> stack(1, open.name);
+    while (pos < toks.size()) {
+        const XTok& t = toks[pos++];
+        if (t.kind == XKind::Open) {
+            stack.push_back(t.name);
+        } else if (t.kind == XKind::Close) {
+            if (t.name != stack.back()) {
+                err("mismatched closing tag </" + t.name + "> (expected </" +
+                     stack.back() + ">)");
+                return false;
+            }
+            stack.pop_back();
+            if (stack.empty()) return true;
+        }
+    }
+    err("unterminated <" + open.name + "> element");
+    return false;
+}
+
+// Iterate the children of an already-opened element until its Close.
+// pos must point at the first child token (the parent's Open already
+// consumed). Text tokens are handled here: whitespace skipped,
+// non-whitespace is an error. `body` is invoked for each element
+// token with pos still pointing AT it — the body must consume it
+// (via skipXmlElement or its own scan). Returns false on error.
+template <typename Body, typename Err>
+static bool forEachXmlChild(const std::vector<XTok>& toks, size_t& pos,
+                            const std::string& parentName,
+                            Body&& body, Err&& err) {
+    while (pos < toks.size()) {
+        const XTok& t = toks[pos];
+        if (t.kind == XKind::Text) {
+            if (!onlyWs(t.text)) {
+                err("unexpected text inside <" + parentName + ">");
+                return false;
+            }
+            ++pos;
+            continue;
+        }
+        if (t.kind == XKind::Close) {
+            if (t.name != parentName) {
+                err("unexpected closing tag </" + t.name +
+                    "> inside <" + parentName + ">");
+                return false;
+            }
+            ++pos;
+            return true;
+        }
+        if (!body(t)) return false;
+    }
+    err("unterminated <" + parentName + "> element");
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// .pspec parser
+// ---------------------------------------------------------------------------
+class PspecParser {
+public:
+    explicit PspecParser(std::vector<XTok> toks)
+        : toks_(std::move(toks)) {}
+
+    Result<SleighPspec> run() {
+        size_t i = 0;
+        for (; i < toks_.size(); ++i) {
+            const XTok& t = toks_[i];
+            if (t.kind == XKind::Text) {
+                if (!onlyWs(t.text))
+                    return failAt(t.line, "text before <processor_spec> "
+                                              "root element");
+            } else {
+                break;
+            }
+        }
+        if (i >= toks_.size() || toks_[i].name != "processor_spec") {
+            return failAt(i < toks_.size() ? toks_[i].line : 0,
+                          "expected <processor_spec> root element "
+                          "(.pspec files are XML)");
+        }
+        if (toks_[i].kind == XKind::Empty) {
+            return Result<SleighPspec>::success(std::move(spec_));
+        }
+        if (toks_[i].kind != XKind::Open) {
+            return failAt(toks_[i].line,
+                          "expected <processor_spec> root element");
+        }
+        pos_ = i + 1;
+        bool closed = false;
+        while (pos_ < toks_.size()) {
+            const XTok& t = toks_[pos_];
+            if (t.kind == XKind::Text) {
+                if (!onlyWs(t.text))
+                    return failAt(t.line, "unexpected text inside "
+                                              "<processor_spec>");
+                ++pos_;
+                continue;
+            }
+            if (t.kind == XKind::Close) {
+                if (t.name != "processor_spec")
+                    return failAt(t.line, "unexpected closing tag </" +
+                                              t.name + ">");
+                ++pos_;
+                closed = true;
+                break;
+            }
+            if (!parseTop(t)) return Result<SleighPspec>::failure(err_);
+        }
+        if (!closed)
+            return failAt(toks_[i].line, "unterminated <processor_spec> "
+                                          "element");
+        for (; pos_ < toks_.size(); ++pos_) {
+            const XTok& t = toks_[pos_];
+            if (t.kind == XKind::Text) {
+                if (!onlyWs(t.text))
+                    return failAt(t.line, "trailing content after "
+                                              "</processor_spec>");
+            } else {
+                return failAt(t.line, "trailing element after "
+                                          "</processor_spec>");
+            }
+        }
+        return Result<SleighPspec>::success(std::move(spec_));
+    }
+
+private:
+    std::vector<XTok> toks_;
+    size_t pos_ = 0;
+    SleighPspec spec_;
+    std::string err_;
+
+    Result<SleighPspec> failAt(size_t line, const std::string& msg) {
+        err_ = line ? errAt(line, msg) : "pspec: " + msg;
+        return Result<SleighPspec>::failure(err_);
+    }
+    bool fail(size_t line, const std::string& msg) {
+        err_ = line ? errAt(line, msg) : "pspec: " + msg;
+        return false;
+    }
+
+    // Dispatch one top-level child element of <processor_spec>.
+    // pos_ points AT `t`; each branch consumes it.
+    bool parseTop(const XTok& t) {
+        const std::string& n = t.name;
+        auto skipErr = [&](const std::string& m) {
+            return fail(t.line, m);
+        };
+        if (n == "programcounter") {
+            if (const std::string* v = xattr(t, "register")) {
+                spec_.hasProgramCounter = true;
+                spec_.programCounter = *v;
+            }
+            return skipXmlElement(toks_, pos_, t, skipErr);
+        }
+        if (n == "data_space") {
+            if (const std::string* v = xattr(t, "space")) {
+                spec_.hasDataSpace = true;
+                spec_.dataSpace = *v;
+            }
+            if (const std::string* v = xattr(t, "ptr_wordsize")) {
+                uint64_t u = 0;
+                if (parseU64(*v, u)) spec_.dataSpacePtrWordsize = u;
+            }
+            return skipXmlElement(toks_, pos_, t, skipErr);
+        }
+        if (n == "register_data") {
+            ++pos_;  // consume '<register_data ...>'
+            return parseRegisterData();
+        }
+        if (n == "default_symbols") {
+            ++pos_;  // consume '<default_symbols ...>'
+            return parseDefaultSymbols();
+        }
+        if (n == "default_memory_blocks") {
+            ++pos_;  // consume '<default_memory_blocks ...>'
+            return parseDefaultMemoryBlocks();
+        }
+        // Everything else in the schema (properties_type,
+        // inferptrbounds, segmented_address, segmentop_type,
+        // context_data, volatile, incidentalcopy, jumpassist): skip
+        // the whole subtree.
+        return skipXmlElement(toks_, pos_, t, skipErr);
+    }
+
+    // Children of <register_data> are <register .../> elements.
+    // pos_ points at the first child (open tag already consumed).
+    bool parseRegisterData() {
+        return forEachXmlChild(
+            toks_, pos_, "register_data",
+            [&](const XTok& c) -> bool {
+                if ((c.kind == XKind::Empty || c.kind == XKind::Open) &&
+                    c.name == "register") {
+                    SleighPspecRegister r;
+                    if (const std::string* v = xattr(c, "name"))
+                        r.name = *v;
+                    if (const std::string* v = xattr(c, "rename"))
+                        r.rename = *v;
+                    if (const std::string* v = xattr(c, "alias"))
+                        r.alias = *v;
+                    if (const std::string* v = xattr(c, "group"))
+                        r.group = *v;
+                    xbool(c, "hidden", r.hidden);
+                    xbool(c, "volatile", r.isVolatile);
+                    if (const std::string* v = xattr(c, "vector_lane_sizes"))
+                        r.vectorLaneSizes = *v;
+                    if (!r.name.empty())
+                        spec_.registers.push_back(r);
+                }
+                // Known or unknown child alike: consume the element.
+                return skipXmlElement(toks_, pos_, c,
+                                      [&](const std::string& m) {
+                                          return fail(c.line, m);
+                                      });
+            },
+            [&](const std::string& m) { return fail(0, m); });
+    }
+
+    bool parseDefaultSymbols() {
+        return forEachXmlChild(
+            toks_, pos_, "default_symbols",
+            [&](const XTok& c) -> bool {
+                if ((c.kind == XKind::Empty || c.kind == XKind::Open) &&
+                    c.name == "symbol") {
+                    SleighPspecSymbol s;
+                    if (const std::string* v = xattr(c, "name"))
+                        s.name = *v;
+                    if (const std::string* v = xattr(c, "address"))
+                        s.address = *v;
+                    if (const std::string* v = xattr(c, "size"))
+                        s.size = *v;
+                    xbool(c, "entry", s.entry);
+                    if (const std::string* v = xattr(c, "type"))
+                        s.type = *v;
+                    if (const std::string* v = xattr(c, "description"))
+                        s.description = *v;
+                    spec_.defaultSymbols.push_back(std::move(s));
+                }
+                return skipXmlElement(toks_, pos_, c,
+                                      [&](const std::string& m) {
+                                          return fail(c.line, m);
+                                      });
+            },
+            [&](const std::string& m) { return fail(0, m); });
+    }
+
+    bool parseDefaultMemoryBlocks() {
+        return forEachXmlChild(
+            toks_, pos_, "default_memory_blocks",
+            [&](const XTok& c) -> bool {
+                if ((c.kind == XKind::Empty || c.kind == XKind::Open) &&
+                    c.name == "memory_block") {
+                    SleighPspecMemoryBlock b;
+                    if (const std::string* v = xattr(c, "name"))
+                        b.name = *v;
+                    if (const std::string* v = xattr(c, "start_address"))
+                        b.startAddress = *v;
+                    if (const std::string* v = xattr(c, "length"))
+                        b.length = *v;
+                    if (const std::string* v = xattr(c, "initialized")) {
+                        b.hasInitialized = true;
+                        b.initialized =
+                            (*v == "true" || *v == "1" || *v == "yes");
+                    }
+                    if (const std::string* v = xattr(c, "mode"))
+                        b.mode = *v;
+                    xbool(c, "overlay", b.overlay);
+                    if (const std::string* v = xattr(c, "byte_mapped_address"))
+                        b.byteMappedAddress = *v;
+                    spec_.memoryBlocks.push_back(std::move(b));
+                }
+                return skipXmlElement(toks_, pos_, c,
+                                      [&](const std::string& m) {
+                                          return fail(c.line, m);
+                                      });
+            },
+            [&](const std::string& m) { return fail(0, m); });
+    }
+};
+
+// ---------------------------------------------------------------------------
+// .ldefs parser
+// ---------------------------------------------------------------------------
+class LdefsParser {
+public:
+    LdefsParser(std::vector<XTok> toks, std::string dir)
+        : toks_(std::move(toks)), dir_(std::move(dir)) {}
+
+    Result<SleighLdef> run() {
+        ldef_.dir = dir_;
+        size_t i = 0;
+        for (; i < toks_.size(); ++i) {
+            const XTok& t = toks_[i];
+            if (t.kind == XKind::Text) {
+                if (!onlyWs(t.text))
+                    return failAt(t.line, "text before <language_definitions> "
+                                              "root element");
+            } else {
+                break;
+            }
+        }
+        if (i >= toks_.size() || toks_[i].name != "language_definitions") {
+            return failAt(i < toks_.size() ? toks_[i].line : 0,
+                          "expected <language_definitions> root element "
+                          "(.ldefs files are XML)");
+        }
+        if (toks_[i].kind == XKind::Empty) {
+            return Result<SleighLdef>::success(std::move(ldef_));
+        }
+        if (toks_[i].kind != XKind::Open) {
+            return failAt(toks_[i].line,
+                          "expected <language_definitions> root element");
+        }
+        pos_ = i + 1;
+        bool closed = false;
+        while (pos_ < toks_.size()) {
+            const XTok& t = toks_[pos_];
+            if (t.kind == XKind::Text) {
+                if (!onlyWs(t.text))
+                    return failAt(t.line, "unexpected text inside "
+                                              "<language_definitions>");
+                ++pos_;
+                continue;
+            }
+            if (t.kind == XKind::Close) {
+                if (t.name != "language_definitions")
+                    return failAt(t.line, "unexpected closing tag </" +
+                                              t.name + ">");
+                ++pos_;
+                closed = true;
+                break;
+            }
+            if (!parseTop(t)) return Result<SleighLdef>::failure(err_);
+        }
+        if (!closed)
+            return failAt(toks_[i].line,
+                          "unterminated <language_definitions> element");
+        for (; pos_ < toks_.size(); ++pos_) {
+            const XTok& t = toks_[pos_];
+            if (t.kind == XKind::Text) {
+                if (!onlyWs(t.text))
+                    return failAt(t.line, "trailing content after "
+                                              "</language_definitions>");
+            } else {
+                return failAt(t.line, "trailing element after "
+                                          "</language_definitions>");
+            }
+        }
+        return Result<SleighLdef>::success(std::move(ldef_));
+    }
+
+private:
+    std::vector<XTok> toks_;
+    size_t pos_ = 0;
+    std::string dir_;
+    SleighLdef ldef_;
+    std::string err_;
+
+    Result<SleighLdef> failAt(size_t line, const std::string& msg) {
+        err_ = line ? errAt(line, msg) : "ldefs: " + msg;
+        return Result<SleighLdef>::failure(err_);
+    }
+    bool fail(size_t line, const std::string& msg) {
+        err_ = line ? errAt(line, msg) : "ldefs: " + msg;
+        return false;
+    }
+
+    // Resolve a file reference against the .ldefs directory; a ref
+    // with no extension gets `defExt` appended (Ghidra's findFile
+    // convention — the attributes always carry an extension in real
+    // files, this is belt-and-suspenders).
+    std::string resolveRef(const std::string& ref,
+                           const char* defExt) const {
+        if (ref.empty()) return "";
+        std::string r = ref;
+        if (fs::path(r).extension().empty()) r += defExt;
+        if (dir_.empty()) return r;
+        return (fs::path(dir_) / r).generic_string();
+    }
+
+    // pos_ points AT `t` (an element token — run() already filtered
+    // Text and Close). Each branch consumes it.
+    bool parseTop(const XTok& t) {
+        if (t.name != "language") {
+            // Unknown top-level element: skip subtree.
+            return skipXmlElement(toks_, pos_, t,
+                                  [&](const std::string& m) {
+                                      return fail(t.line, m);
+                                  });
+        }
+        return parseLanguage(t);
+    }
+
+    bool parseLanguage(const XTok& open) {
+        SleighLdefLanguage lang;
+        if (const std::string* v = xattr(open, "processor"))
+            lang.processor = *v;
+        if (const std::string* v = xattr(open, "endian"))
+            lang.endian = *v;
+        if (const std::string* v = xattr(open, "size")) {
+            uint64_t u = 0;
+            if (parseU64(*v, u) && u <= 0xffffffffu)
+                lang.addrBits = static_cast<uint32_t>(u);
+        }
+        if (const std::string* v = xattr(open, "variant"))
+            lang.variant = *v;
+        if (const std::string* v = xattr(open, "version"))
+            lang.version = *v;
+        if (const std::string* v = xattr(open, "id")) lang.id = *v;
+        const std::string rawSlafile =
+            xattr(open, "slafile") ? *xattr(open, "slafile") : "";
+        const std::string rawPspec =
+            xattr(open, "processorspec") ? *xattr(open, "processorspec")
+                                       : "";
+        lang.slafile = resolveRef(rawSlafile, ".sla");
+        lang.processorspec = resolveRef(rawPspec, ".pspec");
+
+        // Ghidra's rule (SleighLanguageProvider): the instruction spec
+        // source is "<stem>.slaspec" next to the slafile when it exists;
+        // otherwise the slafile itself (compiled .sla binary).
+        if (!lang.slafile.empty() && !dir_.empty()) {
+            fs::path sp(lang.slafile);
+            fs::path cand = sp.parent_path() /
+                            (sp.stem().string() + ".slaspec");
+            std::error_code ec;
+            if (fs::exists(cand, ec))
+                lang.slaspecPath = cand.generic_string();
+        } else if (!lang.slafile.empty()) {
+            // No dir context: stem guess without existence check is
+            // unsafe — leave slaspecPath empty (specFile() -> slafile).
+        }
+
+        // Children: <description> text, <compiler>, others skipped.
+        // pos_ points AT `open`; consume it first.
+        ++pos_;
+        if (open.kind == XKind::Empty) {
+            ldef_.languages.push_back(std::move(lang));
+            return true;
+        }
+        bool closed = false;
+        while (pos_ < toks_.size()) {
+            const XTok& c = toks_[pos_];
+            if (c.kind == XKind::Text) {
+                if (!onlyWs(c.text))
+                    return fail(c.line, "unexpected text inside "
+                                           "<language>");
+                ++pos_;
+                continue;
+            }
+            if (c.kind == XKind::Close) {
+                if (c.name != "language")
+                    return fail(c.line, "unexpected closing tag </" +
+                                           c.name + ">");
+                ++pos_;
+                closed = true;
+                break;
+            }
+            if (c.name == "description") {
+                if (c.kind == XKind::Empty) { ++pos_; continue; }
+                ++pos_;  // consume '<description ...>'
+                // Text content up to </description>.
+                std::string text;
+                bool dClosed = false;
+                while (pos_ < toks_.size()) {
+                    const XTok& d = toks_[pos_++];
+                    if (d.kind == XKind::Text) {
+                        text += d.text;
+                    } else if (d.kind == XKind::Close &&
+                               d.name == "description") {
+                        dClosed = true;
+                        break;
+                    } else if (d.kind == XKind::Open ||
+                               d.kind == XKind::Empty) {
+                        return fail(d.line, "nested element inside "
+                                               "<description>");
+                    } else {
+                        return fail(d.line, "malformed <description> "
+                                               "content");
+                    }
+                }
+                if (!dClosed)
+                    return fail(c.line, "unterminated <description>");
+                // Trim surrounding whitespace.
+                size_t b = text.find_first_not_of(" \t\r\n");
+                size_t e = text.find_last_not_of(" \t\r\n");
+                lang.description =
+                    b == std::string::npos ? "" : text.substr(b, e - b + 1);
+            } else if (c.name == "compiler") {
+                SleighLdefCompiler cp;
+                if (const std::string* v = xattr(c, "name")) cp.name = *v;
+                if (const std::string* v = xattr(c, "spec"))
+                    cp.spec = resolveRef(*v, ".cspec");
+                if (const std::string* v = xattr(c, "id")) cp.id = *v;
+                lang.compilers.push_back(std::move(cp));
+                if (!skipXmlElement(toks_, pos_, c,
+                                    [&](const std::string& m) {
+                                        return fail(c.line, m);
+                                    }))
+                    return false;
+            } else {
+                // external_name and anything else: skip subtree.
+                if (!skipXmlElement(toks_, pos_, c,
+                                    [&](const std::string& m) {
+                                        return fail(c.line, m);
+                                    }))
+                    return false;
+            }
+        }
+        if (!closed)
+            return fail(open.line, "unterminated <language> element");
+        ldef_.languages.push_back(std::move(lang));
+        return true;
+    }
+};
+
+}  // namespace pspec_detail
+
+Result<SleighPspec> parseSleighPspec(std::string_view text) {
+    cspec_detail::XmlScanner scan(text);
+    std::vector<cspec_detail::XTok> toks;
+    std::string err;
+    if (!scan.run(toks, err)) return Result<SleighPspec>::failure(err);
+    pspec_detail::PspecParser p(std::move(toks));
+    return p.run();
+}
+
+Result<SleighPspec> parseSleighPspecFile(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        return Result<SleighPspec>::failure(
+            "cannot open pspec file '" + path + "'");
+    }
+    std::streamoff sz = f.tellg();
+    if (sz < 0) {
+        return Result<SleighPspec>::failure(
+            "cannot size pspec file '" + path + "'");
+    }
+    std::string content(static_cast<size_t>(sz), '\0');
+    f.seekg(0);
+    f.read(content.data(), sz);
+    if (!f) {
+        return Result<SleighPspec>::failure(
+            "failed reading pspec file '" + path + "'");
+    }
+    return parseSleighPspec(content);
+}
+
+Result<SleighLdef> parseSleighLdefs(std::string_view text,
+                                    const std::string& dir) {
+    cspec_detail::XmlScanner scan(text);
+    std::vector<cspec_detail::XTok> toks;
+    std::string err;
+    if (!scan.run(toks, err)) return Result<SleighLdef>::failure(err);
+    pspec_detail::LdefsParser p(std::move(toks), dir);
+    return p.run();
+}
+
+Result<SleighLdef> parseSleighLdefsFile(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        return Result<SleighLdef>::failure(
+            "cannot open ldefs file '" + path + "'");
+    }
+    std::streamoff sz = f.tellg();
+    if (sz < 0) {
+        return Result<SleighLdef>::failure(
+            "cannot size ldefs file '" + path + "'");
+    }
+    std::string content(static_cast<size_t>(sz), '\0');
+    f.seekg(0);
+    f.read(content.data(), sz);
+    if (!f) {
+        return Result<SleighLdef>::failure(
+            "failed reading ldefs file '" + path + "'");
+    }
+    std::string dir = fs::path(path).parent_path().generic_string();
+    return parseSleighLdefs(content, dir);
+}
+
+const SleighLdefLanguage* selectSleighLanguage(
+    const SleighLdef& ldefs, std::string_view variant) {
+    if (ldefs.languages.empty()) return nullptr;
+    if (!variant.empty()) {
+        for (const auto& l : ldefs.languages)
+            if (l.variant == variant) return &l;
+        return nullptr;
+    }
+    for (const auto& l : ldefs.languages)
+        if (l.variant == "default") return &l;
+    return &ldefs.languages.front();
+}
+
+// ---------------------------------------------------------------------------
 // SleighSpec methods
 // ---------------------------------------------------------------------------
 

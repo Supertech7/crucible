@@ -4187,6 +4187,323 @@ void testSlaDecodeSpec() {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// .pspec / .ldefs (v8): processor_spec and language_definitions XML.
+// ---------------------------------------------------------------------------
+
+const char* kTestPspec = R"XML(<?xml version="1.0" encoding="UTF-8"?>
+<processor_spec>
+  <programcounter register="PC"/>
+  <data_space space="ram" ptr_wordsize="2"/>
+  <register_data>
+    <register name="A"/>
+    <register name="X" alias="INDEX"/>
+    <register name="SP" rename="STACKPTR" group="internal"/>
+    <register name="TMP" hidden="true" volatile="true"
+              vector_lane_sizes="1,2,4"/>
+  </register_data>
+  <context_data>
+    <context item1="x" item2="y"/>
+  </context_data>
+  <default_symbols>
+    <symbol name="NMI" address="FFFA" entry="true" type="code_ptr"/>
+    <symbol name="RES" address="FFFC" entry="true" type="code_ptr"
+            description="reset vector"/>
+    <symbol name="DATA" address="0200"/>
+  </default_symbols>
+  <default_memory_blocks>
+    <memory_block name="ZERO_PAGE" start_address="0x0000" length="0x0100"
+                  initialized="false"/>
+    <memory_block name="STACK" start_address="0x0100" length="0x0100"
+                  initialized="true" mode="ram" overlay="true"
+                  byte_mapped_address="ram:0100/1:2"/>
+  </default_memory_blocks>
+  <inferptrbounds>
+    <range space="ram" range="0x0000:0xffff"/>
+  </inferptrbounds>
+  <jumpassist>
+    <register_jumpassist register="PC"/>
+  </jumpassist>
+</processor_spec>
+)XML";
+
+void testPspecParse() {
+    auto r = dc::sleigh::parseSleighPspec(kTestPspec);
+    if (!r.ok) {
+        std::fprintf(stderr, "pspec parse: %s\n", r.error.c_str());
+        CHECK(false);
+        return;
+    }
+    const auto& p = r.value;
+    CHECK(p.hasProgramCounter);
+    CHECK(p.programCounter == "PC");
+    CHECK(p.hasDataSpace);
+    CHECK(p.dataSpace == "ram");
+    CHECK(p.dataSpacePtrWordsize == 2);
+    CHECK(p.registers.size() == 4);
+    CHECK(p.registers[0].name == "A");
+    CHECK(p.registers[0].rename.empty());
+    CHECK(p.registers[1].alias == "INDEX");
+    CHECK(p.registers[2].rename == "STACKPTR");
+    CHECK(p.registers[2].group == "internal");
+    CHECK(p.registers[3].hidden);
+    CHECK(p.registers[3].isVolatile);
+    CHECK(p.registers[3].vectorLaneSizes == "1,2,4");
+    CHECK(p.defaultSymbols.size() == 3);
+    CHECK(p.defaultSymbols[0].name == "NMI");
+    CHECK(p.defaultSymbols[0].address == "FFFA");   // raw string kept
+    CHECK(p.defaultSymbols[0].entry);
+    CHECK(p.defaultSymbols[0].type == "code_ptr");
+    CHECK(p.defaultSymbols[1].description == "reset vector");
+    CHECK(!p.defaultSymbols[2].entry);
+    CHECK(p.memoryBlocks.size() == 2);
+    CHECK(p.memoryBlocks[0].name == "ZERO_PAGE");
+    CHECK(p.memoryBlocks[0].startAddress == "0x0000");
+    CHECK(p.memoryBlocks[0].length == "0x0100");
+    CHECK(p.memoryBlocks[0].hasInitialized);
+    CHECK(!p.memoryBlocks[0].initialized);
+    CHECK(!p.memoryBlocks[0].overlay);
+    CHECK(p.memoryBlocks[1].initialized);
+    CHECK(p.memoryBlocks[1].mode == "ram");
+    CHECK(p.memoryBlocks[1].overlay);
+    CHECK(p.memoryBlocks[1].byteMappedAddress == "ram:0100/1:2");
+}
+
+void testPspecEmptyAndMinimal() {
+    auto e = dc::sleigh::parseSleighPspec("<processor_spec/>");
+    CHECK(e.ok);
+    if (e.ok) {
+        CHECK(!e.value.hasProgramCounter);
+        CHECK(e.value.registers.empty());
+        CHECK(e.value.defaultSymbols.empty());
+        CHECK(e.value.memoryBlocks.empty());
+    }
+    // Whitespace/comments/prolog tolerated.
+    auto m = dc::sleigh::parseSleighPspec(
+        "<?xml version=\"1.0\"?>\n<!-- c -->\n<processor_spec>\n"
+        "  <programcounter register=\"PC\"/>\n"
+        "</processor_spec>\n");
+    CHECK(m.ok);
+    if (m.ok) CHECK(m.value.programCounter == "PC");
+}
+
+void testPspecRejections() {
+    const char* bad[] = {
+        "",                                       // empty
+        "define endian = little;",                // not XML
+        "<processor_spec>",                       // unterminated root
+        "<notprocessor_spec></notprocessor_spec>",// wrong root
+        "<processor_spec><a></b></processor_spec>",// mismatched close
+        "<processor_spec>stray</processor_spec>", // non-ws text in root
+        "<processor_spec><register_data><register",// unterminated
+        "trailing <processor_spec/>",             // text before root
+    };
+    for (const char* b : bad) {
+        auto r = dc::sleigh::parseSleighPspec(b);
+        if (r.ok) {
+            std::fprintf(stderr, "%s:%d: expected pspec failure for '%s'\n",
+                         __FILE__, __LINE__, b);
+            ++failures;
+        }
+    }
+}
+
+// .ldefs fixture: two languages sharing one pspec, one .slaspec source
+// present, one .sla-binary-only, distinct compilers.
+const char* kTestLdefs = R"XML(<?xml version="1.0" encoding="UTF-8"?>
+<language_definitions>
+  <language processor="TestCPU"
+            endian="little"
+            size="32"
+            variant="default"
+            version="1.0"
+            slafile="testcpu.sla"
+            processorspec="testcpu.pspec"
+            id="TestCPU:LE:32:default">
+    <description>Test CPU default variant</description>
+    <compiler name="default" spec="testcpu.cspec" id="default"/>
+    <external_name tool="IDA-PRO" name="testcpu"/>
+  </language>
+  <language processor="TestCPU"
+            endian="big"
+            size="32"
+            variant="bigend"
+            version="1.0"
+            slafile="testcpu_be.sla"
+            processorspec="testcpu.pspec"
+            id="TestCPU:BE:32:bigend">
+    <description>Test CPU big-endian</description>
+    <compiler name="default" spec="testcpu_be.cspec" id="default"/>
+  </language>
+</language_definitions>
+)XML";
+
+void testLdefsParseAndResolve() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() /
+                   ("dc_sleigh_ldefs_" + std::to_string(
+                       static_cast<unsigned long long>(
+                           std::chrono::steady_clock::now()
+                               .time_since_epoch().count())));
+    fs::create_directories(dir);
+    // Language 1: .slaspec source present next to testcpu.sla ->
+    // specFile() must prefer it. Also write the cspec/pspec refs so
+    // resolution produces real paths (existence of cspec/pspec is not
+    // required by the parser).
+    {
+        std::ofstream f(dir / "testcpu.slaspec");
+        f << "define endian = little\n";
+        std::ofstream g(dir / "testcpu.cspec");
+        g << "<compiler_spec/>";
+        std::ofstream h(dir / "testcpu.pspec");
+        h << "<processor_spec/>";
+    }
+    // Language 2: NO testcpu_be.slaspec -> specFile() falls back to the
+    // .sla path itself.
+    {
+        std::ofstream f(dir / "testcpu_be.sla", std::ios::binary);
+        f << "sla\x01";
+        std::ofstream g(dir / "testcpu_be.cspec");
+        g << "<compiler_spec/>";
+    }
+    {
+        std::ofstream f(dir / "cpu.ldefs");
+        f << kTestLdefs;
+    }
+
+    auto r = dc::sleigh::parseSleighLdefsFile(
+        (dir / "cpu.ldefs").generic_string());
+    if (!r.ok) {
+        std::fprintf(stderr, "ldefs parse: %s\n", r.error.c_str());
+        CHECK(false);
+        fs::remove_all(dir);
+        return;
+    }
+    CHECK(r.value.dir == dir.generic_string());
+    CHECK(r.value.languages.size() == 2);
+    const auto& l0 = r.value.languages[0];
+    CHECK(l0.processor == "TestCPU");
+    CHECK(l0.endian == "little");
+    CHECK(l0.addrBits == 32);
+    CHECK(l0.variant == "default");
+    CHECK(l0.version == "1.0");
+    CHECK(l0.id == "TestCPU:LE:32:default");
+    CHECK(l0.description == "Test CPU default variant");
+    CHECK(l0.slafile == (dir / "testcpu.sla").generic_string());
+    CHECK(l0.processorspec == (dir / "testcpu.pspec").generic_string());
+    // .slaspec sibling exists -> preferred.
+    CHECK(l0.slaspecPath == (dir / "testcpu.slaspec").generic_string());
+    CHECK(l0.specFile() == l0.slaspecPath);
+    CHECK(!l0.specIsSlaBinary());
+    CHECK(l0.compilers.size() == 1);
+    CHECK(l0.compilers[0].name == "default");
+    CHECK(l0.compilers[0].spec == (dir / "testcpu.cspec").generic_string());
+    CHECK(l0.compilers[0].id == "default");
+
+    const auto& l1 = r.value.languages[1];
+    CHECK(l1.endian == "big");
+    CHECK(l1.variant == "bigend");
+    CHECK(l1.id == "TestCPU:BE:32:bigend");
+    CHECK(l1.description == "Test CPU big-endian");
+    // No .slaspec sibling -> specFile() is the .sla binary itself.
+    CHECK(l1.slaspecPath.empty());
+    CHECK(l1.specFile() == (dir / "testcpu_be.sla").generic_string());
+    CHECK(l1.specIsSlaBinary());
+    CHECK(l1.compilers[0].spec ==
+          (dir / "testcpu_be.cspec").generic_string());
+
+    // Selection: empty variant prefers "default".
+    CHECK(dc::sleigh::selectSleighLanguage(r.value, "") == &l0);
+    // Exact variant match.
+    CHECK(dc::sleigh::selectSleighLanguage(r.value, "bigend") == &l1);
+    // No match -> nullptr.
+    CHECK(dc::sleigh::selectSleighLanguage(r.value, "nope") == nullptr);
+
+    fs::remove_all(dir);
+}
+
+void testLdefsRejections() {
+    const char* bad[] = {
+        "",
+        "<language_definitions>",
+        "<wrong_root/>",
+        "<language_definitions><language></bad></language_definitions>",
+        "<language_definitions>text<language/></language_definitions>",
+    };
+    for (const char* b : bad) {
+        auto r = dc::sleigh::parseSleighLdefs(b, "");
+        if (r.ok) {
+            std::fprintf(stderr,
+                         "%s:%d: expected ldefs failure for '%s'\n",
+                         __FILE__, __LINE__, b);
+            ++failures;
+        }
+    }
+    // Empty root is valid: zero languages.
+    auto e = dc::sleigh::parseSleighLdefs("<language_definitions/>", "");
+    CHECK(e.ok);
+    if (e.ok) {
+        CHECK(e.value.languages.empty());
+        CHECK(dc::sleigh::selectSleighLanguage(e.value, "") == nullptr);
+    }
+    // Self-closing <language/> with no children is valid too.
+    auto s = dc::sleigh::parseSleighLdefs(
+        "<language_definitions><language processor=\"P\" "
+        "endian=\"little\" size=\"8\" slafile=\"p.sla\"/></language_definitions>",
+        "");
+    CHECK(s.ok);
+    if (s.ok) {
+        CHECK(s.value.languages.size() == 1);
+        CHECK(s.value.languages[0].processor == "P");
+        CHECK(s.value.languages[0].addrBits == 8);
+        CHECK(s.value.languages[0].slafile == "p.sla");
+    }
+}
+
+// End-to-end: an .ldefs whose selected language resolves to a real
+// .slaspec parses through the normal spec pipeline.
+void testLdefsEndToEnd() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() /
+                   ("dc_sleigh_ldefs_e2e_" + std::to_string(
+                       static_cast<unsigned long long>(
+                           std::chrono::steady_clock::now()
+                               .time_since_epoch().count())));
+    fs::create_directories(dir);
+    {
+        std::ofstream f(dir / "mini.slaspec");
+        f << makeSpec("little");
+    }
+    {
+        std::ofstream f(dir / "mini.ldefs");
+        f << R"XML(<?xml version="1.0"?>
+<language_definitions>
+  <language processor="Mini" endian="little" size="32"
+            variant="default" slafile="mini.sla"
+            processorspec="mini.pspec" id="Mini:LE:32:default">
+    <description>mini</description>
+  </language>
+</language_definitions>
+)XML";
+    }
+    auto lr = dc::sleigh::parseSleighLdefsFile(
+        (dir / "mini.ldefs").generic_string());
+    CHECK(lr.ok);
+    if (lr.ok) {
+        const auto* lang =
+            dc::sleigh::selectSleighLanguage(lr.value, "");
+        CHECK(lang != nullptr);
+        if (lang) {
+            CHECK(lang->specFile() ==
+                  (dir / "mini.slaspec").generic_string());
+            auto sr = dc::sleigh::parseSleighSpecFile(lang->specFile());
+            CHECK(sr.ok);
+            if (sr.ok) CHECK(sr.value.patterns.size() == 4);
+        }
+    }
+    fs::remove_all(dir);
+}
+
 int main() {
     testParseBasics();
     testParseBigEndian();
@@ -4223,6 +4540,12 @@ int main() {
     testSlaReader();
     testSlaRejections();
     testSlaDecodeSpec();
+    testPspecParse();
+    testPspecEmptyAndMinimal();
+    testPspecRejections();
+    testLdefsParseAndResolve();
+    testLdefsRejections();
+    testLdefsEndToEnd();
 
     if (failures == 0) {
         std::printf("sleigh_tests: all checks passed\n");

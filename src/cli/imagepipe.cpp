@@ -62,6 +62,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <filesystem>
 #include <fstream>
 #include <thread>
 
@@ -850,25 +851,133 @@ int runImagePipeline(const CliOptions& opt,
                          "defines the architecture)\n";
             return 2;
         }
+        // ---- .ldefs / .pspec resolution (v8): --sleigh also accepts a
+        // Ghidra .ldefs language-definition file (the file-list layer:
+        // maps each <language> to its .sla/.slaspec + .pspec + .cspec
+        // files, resolved relative to the .ldefs dir) or a bare .pspec
+        // (processor metadata only — no instruction spec; a sibling
+        // <stem>.ldefs is consulted, else this is an error). The
+        // resolved instruction-spec path feeds the same .sla-magic /
+        // .slaspec pipeline below.
+        std::string sleighSpecPath = opt.sleighPath;
+        std::string sleighCspecPath = opt.sleighCspecPath;
+        {
+            namespace fs = std::filesystem;
+            const std::string& sp = opt.sleighPath;
+            const bool isLdefs = sp.size() >= 6 &&
+                sp.compare(sp.size() - 6, 6, ".ldefs") == 0;
+            const bool isPspec = !isLdefs && sp.size() >= 6 &&
+                sp.compare(sp.size() - 6, 6, ".pspec") == 0;
+            if (isLdefs || isPspec) {
+                std::string ldefsPath = sp;
+                dc::sleigh::SleighPspec pspecInfo;
+                bool havePspec = false;
+                if (isPspec) {
+                    // Parse the pspec for diagnostics, then look for a
+                    // sibling <stem>.ldefs that references it.
+                    auto pr = dc::sleigh::parseSleighPspecFile(sp);
+                    if (!pr) {
+                        std::cerr << "error: --sleigh " << sp << ": "
+                                  << pr.error << "\n";
+                        return 1;
+                    }
+                    pspecInfo = std::move(pr.value);
+                    havePspec = true;
+                    fs::path cand = fs::path(sp).parent_path() /
+                                    (fs::path(sp).stem().string() +
+                                     ".ldefs");
+                    std::error_code ec;
+                    if (!fs::exists(cand, ec)) {
+                        std::cerr << "error: --sleigh " << sp << ": .pspec "
+                                     "is processor metadata only (no "
+                                     "instruction spec) and no sibling "
+                                     "'" << cand.filename().string()
+                                  << "' was found; point --sleigh at a "
+                                     ".slaspec/.sla/.ldefs file\n";
+                        return 1;
+                    }
+                    ldefsPath = cand.generic_string();
+                }
+                auto lr = dc::sleigh::parseSleighLdefsFile(ldefsPath);
+                if (!lr) {
+                    std::cerr << "error: --sleigh " << ldefsPath << ": "
+                              << lr.error << "\n";
+                    return 1;
+                }
+                if (lr->languages.empty()) {
+                    std::cerr << "error: --sleigh " << ldefsPath
+                              << ": no <language> definitions\n";
+                    return 1;
+                }
+                // Language selection: exact variant is not exposed on
+                // the CLI; prefer variant "default", else the first —
+                // same convention as selectSleighLanguage(""). When a
+                // .pspec was given, prefer the language whose
+                // processorspec resolves to that file.
+                const dc::sleigh::SleighLdefLanguage* lang = nullptr;
+                if (havePspec) {
+                    for (const auto& l : lr->languages) {
+                        if (l.processorspec == sp ||
+                            fs::path(l.processorspec).filename() ==
+                                fs::path(sp).filename()) {
+                            lang = &l;
+                            break;
+                        }
+                    }
+                }
+                if (!lang)
+                    lang = dc::sleigh::selectSleighLanguage(*lr, "");
+                if (!lang) {
+                    std::cerr << "error: --sleigh " << ldefsPath
+                              << ": no matching <language>\n";
+                    return 1;
+                }
+                sleighSpecPath = lang->specFile();
+                if (sleighCspecPath.empty() && !lang->compilers.empty())
+                    sleighCspecPath = lang->compilers.front().spec;
+                std::cerr << "sleigh-ldefs: " << ldefsPath << ": language '"
+                          << lang->id << "' (" << lang->description << ")"
+                          << " -> " << sleighSpecPath;
+                if (havePspec)
+                    std::cerr << " [pspec: pc="
+                              << (pspecInfo.hasProgramCounter
+                                      ? pspecInfo.programCounter
+                                      : std::string("?"))
+                              << ", " << pspecInfo.registers.size()
+                              << " registers, "
+                              << pspecInfo.defaultSymbols.size()
+                              << " symbols, "
+                              << pspecInfo.memoryBlocks.size()
+                              << " memory blocks]";
+                if (lr->languages.size() > 1)
+                    std::cerr << " (" << lr->languages.size()
+                              << " languages defined; "
+                              << lang->variant << " selected)";
+                std::cerr << "\n";
+                if (lang->specIsSlaBinary())
+                    std::cerr << "sleigh-ldefs: no .slaspec source; using "
+                                 "compiled .sla '" << lang->slafile << "'\n";
+            }
+        }
         // Compiled .sla spec: inventory via the packed-element reader,
         // then decode constructors/decision trees/p-code templates via
         // dc/sla_decode.hpp and run the pipeline through SlaBackend.
         {
-            std::ifstream slaProbe(opt.sleighPath, std::ios::binary);
+            std::ifstream slaProbe(sleighSpecPath, std::ios::binary);
             char magic[4] = {};
             slaProbe.read(magic, 4);
             if (slaProbe.gcount() == 4 && magic[0] == 's' &&
                 magic[1] == 'l' && magic[2] == 'a') {
-                auto slaRes = dc::sleigh::parseSlaFile(opt.sleighPath);
+                auto slaRes = dc::sleigh::parseSlaFile(sleighSpecPath);
                 if (!slaRes) {
-                    std::cerr << "error: --sleigh " << opt.sleighPath
+                    std::cerr << "error: --sleigh " << sleighSpecPath
                               << ": compiled .sla spec — " << slaRes.error
                               << "\n";
                     return 1;
                 }
                 auto decRes = dc::sleigh::decodeSlaSpec(*slaRes);
                 if (!decRes) {
-                    std::cerr << "error: --sleigh " << opt.sleighPath
+                    std::cerr << "error: --sleigh " << sleighSpecPath
                               << ": .sla decode — " << decRes.error << "\n";
                     return 1;
                 }
@@ -892,7 +1001,7 @@ int runImagePipeline(const CliOptions& opt,
                             }
                     }
                 }
-                std::cerr << "sleigh: " << opt.sleighPath << ": "
+                std::cerr << "sleigh: " << sleighSpecPath << ": "
                           << slaRes->describe() << "\n"
                           << "sleigh-sla: " << ds.spaces.size() << " spaces, "
                           << ds.symbols.size() << " symbols ("
@@ -945,13 +1054,13 @@ int runImagePipeline(const CliOptions& opt,
             }
         }
         if (!slaFileHandled) {
-        auto specRes = opt.sleighCspecPath.empty()
-            ? dc::sleigh::parseSleighSpecFile(opt.sleighPath)
+        auto specRes = sleighCspecPath.empty()
+            ? dc::sleigh::parseSleighSpecFile(sleighSpecPath)
             : dc::sleigh::parseSleighSpecFileWithCspec(
-                  opt.sleighPath, opt.sleighCspecPath);
+                  sleighSpecPath, sleighCspecPath);
         if (!specRes) {
             // Parser diagnostics already carry file:line prefixes.
-            std::cerr << "error: --sleigh " << opt.sleighPath << ": "
+            std::cerr << "error: --sleigh " << sleighSpecPath << ": "
                       << specRes.error << "\n";
             return 1;
         }
@@ -959,7 +1068,7 @@ int runImagePipeline(const CliOptions& opt,
             std::move(specRes.value));
         sleighBackend = dc::sleigh::makeSleighBackend(*sleighSpec);
         dc::registerArchBackend(ArchId::SLEIGH, *sleighBackend);
-        std::cerr << "sleigh: " << opt.sleighPath << ": "
+        std::cerr << "sleigh: " << sleighSpecPath << ": "
                   << sleighSpec->tokens.size() << " tokens, "
                   << sleighSpec->patterns.size() << " patterns, "
                   << sleighSpec->registers.size() << " registers"

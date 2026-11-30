@@ -996,6 +996,189 @@ Result<SleighCspec> parseSleighCspec(std::string_view text);
 // Parse a .cspec file. I/O failures come back as Result::error.
 Result<SleighCspec> parseSleighCspecFile(const std::string& path);
 
+// ---------------------------------------------------------------------------
+// .pspec / .ldefs processor-spec support (v8)
+// ---------------------------------------------------------------------------
+//
+// Ghidra's language-definition layer has THREE file kinds that are easy
+// to conflate (schema verified against Ghidra master
+// Framework/SoftwareModeling/data/languages/{processor_spec,
+// language_definitions}.rxg and SleighLanguageProvider.java):
+//
+//   .pspec   "processor_spec" XML — processor-level metadata consumed
+//            at PROGRAM LOAD time, NOT by the sleigh spec compiler:
+//            <programcounter register>, <data_space>, <register_data>
+//            (register renames/aliases/groups/hidden flags used by
+//            compiler specs), <default_symbols>, <default_memory_blocks>,
+//            <context_data>, <inferptrbounds>, <segmented_address>,
+//            <volatile>/<incidentalcopy>/<jumpassist>/<properties>.
+//            It does NOT name .slaspec/.sinc/.cspec files and cannot by
+//            itself produce a SleighSpec — dc records the fields that
+//            have meaning for decode/lift analysis (register renames
+//            could alias .slaspec registers; recorded only for now).
+//
+//   .ldefs  "language_definitions" XML — THE file-list layer. Each
+//            <language> element maps one language id to its files:
+//            slafile="X.sla" (the COMPILED spec; Ghidra prefers the
+//            sibling "X.slaspec" SOURCE when present — verified in
+//            SleighLanguageProvider.getLanguageFile: findFile(dir,
+//            slafile, ".slaspec") first, else the .sla binary itself),
+//            processorspec="Y.pspec", and <compiler spec="Z.cspec">
+//            children. endian/size/variant/id attributes describe the
+//            language variant (size = address bits).
+//
+//   .slaspec/.sinc — the actual instruction spec, already handled by
+//            parseSleighSpecFile* (this is what the .sla compiler and
+//            this library consume).
+//
+// WHAT THIS PARSES (bounded subset, everything else skipped, never an
+// error unless the XML itself is malformed):
+//
+//   .pspec:   <programcounter register>, <data_space space
+//             [ptr_wordsize]>, <register_data><register name [rename]
+//             [alias] [group] [hidden] [volatile] [vector_lane_sizes]>,
+//             <default_symbols><symbol name address [size] [entry]
+//             [type] [description]>, <default_memory_blocks>
+//             <memory_block name start_address length [initialized]
+//             [mode] [overlay] [byte_mapped_address]>. All other
+//             elements (context_data, inferptrbounds, segmented_address,
+//             segmentop, volatile, incidentalcopy, jumpassist,
+//             properties_type, ...) are skipped with their subtrees.
+//
+//   .ldefs:   <language_definitions><language processor endian size
+//             variant version slafile processorspec [manualindexfile]
+//             id> with <description>, <compiler name spec id>,
+//             <external_name> (recorded-then-skipped is NOT done —
+//             external_name children are skipped entirely).
+//
+//   REJECTED: non-XML input, wrong/missing root element, malformed
+//   tags/attributes, mismatched closes, unterminated elements, non-ws
+//   text where only elements are legal.
+//
+// FILE RESOLUTION (.ldefs): every file reference is resolved relative
+// to the .ldefs file's directory at parse time; a reference without an
+// extension gets the kind's default (".sla"/".pspec"/".cspec").
+// SleighLdefLanguage::specFile() applies Ghidra's rule: the
+// "<stem>.slaspec" sibling of slafile when it exists on disk, else the
+// slafile itself (which may be a compiled .sla — feed it to
+// parseSlaFile/decodeSlaSpec, not parseSleighSpecFile).
+
+// One <register> child of <register_data> in a .pspec. `name` is the
+// name as declared; `rename` (when present) is the name the compiler
+// specs and program model use instead.
+struct SleighPspecRegister {
+    std::string name;
+    std::string rename;
+    std::string alias;
+    std::string group;
+    bool hidden = false;
+    bool isVolatile = false;
+    std::string vectorLaneSizes;
+};
+
+// One <symbol> child of <default_symbols>. `address` is kept as the
+// raw attribute string (Ghidra accepts hex without a 0x prefix and
+// space-qualified forms — no reinterpretation is done here).
+struct SleighPspecSymbol {
+    std::string name;
+    std::string address;
+    std::string size;
+    bool entry = false;
+    std::string type;
+    std::string description;
+};
+
+// One <memory_block> child of <default_memory_blocks>.
+struct SleighPspecMemoryBlock {
+    std::string name;
+    std::string startAddress;
+    std::string length;
+    bool initialized = false;
+    bool hasInitialized = false;   // distinguishes absent vs false
+    std::string mode;
+    bool overlay = false;
+    std::string byteMappedAddress;
+};
+
+// Parsed .pspec (<processor_spec> root). See the section comment for
+// the covered subset and the skip/reject contract.
+struct SleighPspec {
+    bool hasProgramCounter = false;
+    std::string programCounter;    // <programcounter register="...">
+    bool hasDataSpace = false;
+    std::string dataSpace;         // <data_space space="...">
+    uint64_t dataSpacePtrWordsize = 0;  // 0 = attribute absent
+    std::vector<SleighPspecRegister> registers;
+    std::vector<SleighPspecSymbol> defaultSymbols;
+    std::vector<SleighPspecMemoryBlock> memoryBlocks;
+};
+
+// Parse a .pspec XML processor spec from memory.
+Result<SleighPspec> parseSleighPspec(std::string_view text);
+
+// Parse a .pspec file. I/O failures come back as Result::error.
+Result<SleighPspec> parseSleighPspecFile(const std::string& path);
+
+// One <compiler> child of an .ldefs <language>: name/id plus the
+// RESOLVED .cspec path (specFile resolved relative to the .ldefs dir).
+struct SleighLdefCompiler {
+    std::string name;
+    std::string spec;              // resolved .cspec path
+    std::string id;
+};
+
+// One <language> element of a .ldefs file, with file references
+// already resolved against the .ldefs directory.
+struct SleighLdefLanguage {
+    std::string processor;
+    std::string endian;            // "little" | "big" (raw attr)
+    uint32_t addrBits = 0;         // size attr, decimal bits; 0 = absent
+    std::string variant;           // "default" for most languages
+    std::string version;
+    std::string id;                // LanguageID, e.g. "6502:LE:16:default"
+    std::string description;
+    std::string slafile;           // resolved path of the slafile attr
+    std::string processorspec;     // resolved path of processorspec attr
+    std::string slaspecPath;       // resolved "<stem>.slaspec" sibling
+                                   // when it exists, else empty
+    std::vector<SleighLdefCompiler> compilers;
+
+    // The instruction-spec file to feed the pipeline: the .slaspec
+    // source when present, else the slafile itself (compiled .sla).
+    std::string specFile() const {
+        return slaspecPath.empty() ? slafile : slaspecPath;
+    }
+    bool specIsSlaBinary() const {
+        return slaspecPath.empty() &&
+               slafile.size() >= 4 &&
+               slafile.compare(slafile.size() - 4, 4, ".sla") == 0;
+    }
+};
+
+// A parsed .ldefs file: directory + language list.
+struct SleighLdef {
+    std::string dir;               // directory containing the .ldefs
+    std::vector<SleighLdefLanguage> languages;
+};
+
+// Parse .ldefs XML from memory. `dir` is the base directory used to
+// resolve file references (pass the .ldefs file's parent directory;
+// empty resolves refs verbatim with no directory prefix — filesystem
+// existence checks for the .slaspec-sibling rule are then skipped and
+// slaspecPath stays empty).
+Result<SleighLdef> parseSleighLdefs(std::string_view text,
+                                    const std::string& dir);
+
+// Parse a .ldefs file; file refs resolve relative to its directory.
+Result<SleighLdef> parseSleighLdefsFile(const std::string& path);
+
+// Select a language from a parsed .ldefs. `variant` empty picks the
+// first language whose variant is "default", else the first language;
+// a non-empty variant requires an exact match. Returns nullptr when
+// the list is empty or no variant matches.
+const SleighLdefLanguage* selectSleighLanguage(
+    const SleighLdef& ldefs, std::string_view variant);
+
 // Marker syscall number emitted by liftDecoded() until the p-code
 // translator lands (same convention as dc_x86's kUnsupportedSyscall).
 constexpr uint32_t kSleighUnsupportedSyscall = 0xffff;
