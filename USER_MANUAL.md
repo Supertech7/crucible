@@ -24,7 +24,7 @@ log see `Features/README.md` (architecture deep-dive) and `BUG_FIXES.md`
 ```powershell
 cmake -S . -B build-msvc -G Ninja
 cmake --build build-msvc
-ctest --test-dir build-msvc          # 262 tests
+ctest --test-dir build-msvc          # 264 tests
 ```
 
 The binary is `build-msvc/riscv-decomp.exe`. Test fixture:
@@ -225,6 +225,8 @@ query surface `search`, `objects`, `strings`, `fid`, `refs`, `path`,
 | `emuWatch` / `emuUnwatch` | `{elf, addr, size?, kind?}` → memory watchpoint (RV32 only — image emus have no access hooks; `kind`: `write`\|`read`\|`readwrite`). `emuUnwatch` clears all |
 | `emuRewind` / `emuRewindTo` | `{elf, steps?}` / `{elf, pc}` → reverse execution over the per-step delta undo trace (all four arches; depth bounded by the 4096-record ring, restarted on open/reset) |
 | `emuBreak` / `emuUnbreak` / `emuBreaks` | `{elf, addr}` → arm/clear/list pc-match breakpoints; honored by `emuStep`, `emuRun`, and every step-loop path |
+| `emuThreads` | `{elf}` → `{threads:[{tid,pc,sp,stopped,...}]}` — real OS thread list on `emuOpenNative` sessions (Toolhelp32 + per-thread context); emu backends report the honest single-threaded count=1 |
+| `emuStack` | `{elf, tid?, maxFrames?}` → call-stack frames via dbghelp `StackWalk64` + `.pdata` unwind (Win32 native sessions only; x86-64 guests) |
 
 Step/run results carry `{stop, rc, pc, steps[, ret, error]}`; `stop`
 codes match the engines' `step()` convention (1 halt, −1 fault, −2
@@ -597,7 +599,7 @@ input error.
 
 ## 11. Testing
 
-`ctest --test-dir build-msvc` runs 262 tests: unit tests (`dc_tests`),
+`ctest --test-dir build-msvc` runs 264 tests: unit tests (`dc_tests`),
 DWARF parser tests (`dc_dwarf_tests`), per-function end-to-end
 decompilation checks, switch/jump-table fixtures, stripped-binary
 discovery, call-graph queries, `--jobs` determinism, `--emulate`,
