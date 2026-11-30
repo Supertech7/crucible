@@ -20,6 +20,8 @@
 
 #include "dc/mcp.hpp"
 
+#include "dc/collab.hpp"  // SyncEngine/OpLog (collab_conflicts .reops reader)
+
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -1096,6 +1098,8 @@ struct McpSession {
 // Tool surface (all ELF-bound — they need "path" or the server default,
 // resolved exactly like emulate's):
 //   debug_start     {path?, function?|address?, args?} -> {session, arch, ..}
+//                   native mode: {pid?|exe?|target?, args?, backend?}
+//                   opens a REAL process (emuOpenNative win32|ptrace)
 //   debug_step      {session, count?}                 step N insns (default 1)
 //   debug_step_over {session}                          step over a call
 //   debug_step_out  {session}                          step out of the frame
@@ -1110,6 +1114,8 @@ struct McpSession {
 //   debug_break     {session, address}                pc-match breakpoint
 //   debug_unbreak   {session, address?}               remove bp (all if omitted)
 //   debug_breaks    {session}                         list breakpoints
+//   debug_threads   {session}                         OS thread list
+//   debug_stack     {session, tid?, max_frames?}      native-only unwind
 //   debug_rewind    {session, steps?}                 reverse N traced steps
 //   debug_rewind_to {session, address}                rewind to before pc
 //   debug_reset     {session, entry?, args?}          re-prime the machine
@@ -1354,11 +1360,35 @@ Json debugCallTool(McpSession& s, const std::string& name, const Json& args,
     };
 
     if (name == "debug_start") {
-        std::string pathErr;
-        const std::string elf = s.resolvePath(args, pathErr);
-        if (elf.empty()) {
-            errMsg = pathErr;
-            return Json{};
+        // Native sessions (emuOpenNative): "pid" attaches, "exe"/"target"
+        // launches a real process through the win32/ptrace backend —
+        // required for debug_threads/debug_stack (emuThreads/emuStack).
+        // Any of those args flips the open verb; the "path"/default ELF
+        // then only labels the daemon session key (it is NOT loaded).
+        const bool wantNative =
+            member(args, "pid") != nullptr ||
+            member(args, "exe") != nullptr ||
+            member(args, "target") != nullptr;
+        std::string elf;
+        if (wantNative) {
+            std::string p;
+            if (argString(args, "path", p) && !p.empty() &&
+                p.front() != '-') {
+                elf = p;
+            } else {
+                std::string t;
+                if (argString(args, "exe", t) && !t.empty()) elf = t;
+                else if (argString(args, "target", t) && !t.empty())
+                    elf = t;
+                else elf = "native";
+            }
+        } else {
+            std::string pathErr;
+            elf = s.resolvePath(args, pathErr);
+            if (elf.empty()) {
+                errMsg = pathErr;
+                return Json{};
+            }
         }
         std::string func, addrTxt;
         argString(args, "function", func);
@@ -1367,6 +1397,11 @@ Json debugCallTool(McpSession& s, const std::string& name, const Json& args,
         if (!func.empty() && !addrTxt.empty()) {
             errMsg = "debug_start: \"function\" and \"address\" are "
                      "mutually exclusive";
+            return Json{};
+        }
+        if (wantNative && (!func.empty() || !addrTxt.empty())) {
+            errMsg = "debug_start: native sessions take \"pid\"/\"exe\"/"
+                     "\"target\", not \"function\"/\"address\"";
             return Json{};
         }
 
@@ -1382,54 +1417,94 @@ Json debugCallTool(McpSession& s, const std::string& name, const Json& args,
             return debugTextResult("debug_start: " + spawnErr, true);
         }
 
-        Json params = Json::objectV();
-        if (!func.empty()) {
-            params.set("func", Json::stringV(func));
-        } else if (!addrTxt.empty()) {
-            uint64_t a = 0;
-            if (!parseAddrText(addrTxt, a)) {
-                errMsg = "debug_start: invalid \"address\": " + addrTxt;
-                return Json{};
-            }
-            params.set("addr", Json::stringV(hex64(a)));
-        }
-        if (const Json* emuArgs = member(args, "args")) {
-            if (emuArgs->type != Json::Type::Arr) {
-                errMsg = "debug_start: \"args\" must be an array";
-                return Json{};
-            }
-            for (const Json& a : emuArgs->arr) {
-                if (a.type != Json::Type::Str &&
-                    a.type != Json::Type::Num &&
-                    a.type != Json::Type::Bool) {
-                    errMsg = "debug_start: \"args\" elements must be "
-                             "strings or numbers";
-                    return Json{};
-                }
-            }
-            params.set("args", *emuArgs);
-        }
-        if (s.rawBase) {
-            params.set("rawBase",
-                       Json::stringV(hex64(*s.rawBase)));
-        }
-
         Json open;
         std::string err;
-        if (!debugRpc(*ds, "emuOpen", std::move(params), open, err)) {
-            return rpcFail("debug_start", err);
+        if (wantNative) {
+            Json params = Json::objectV();
+            std::string pidTxt;
+            if (argText(args, "pid", pidTxt) && !pidTxt.empty())
+                params.set("pid", Json::stringV(pidTxt));
+            for (const char* key : {"exe", "target"}) {
+                std::string v;
+                if (argString(args, key, v) && !v.empty())
+                    params.set(key, Json::stringV(v));
+            }
+            if (const Json* emuArgs = member(args, "args")) {
+                if (emuArgs->type != Json::Type::Arr) {
+                    errMsg = "debug_start: \"args\" must be an array";
+                    return Json{};
+                }
+                params.set("args", *emuArgs);
+            }
+            std::string backend;
+            if (argString(args, "backend", backend) && !backend.empty())
+                params.set("backend", Json::stringV(backend));
+            if (s.rawBase)
+                params.set("rawBase", Json::stringV(hex64(*s.rawBase)));
+            if (!debugRpc(*ds, "emuOpenNative", std::move(params), open,
+                          err)) {
+                return rpcFail("debug_start", err);
+            }
+        } else {
+            Json params = Json::objectV();
+            if (!func.empty()) {
+                params.set("func", Json::stringV(func));
+            } else if (!addrTxt.empty()) {
+                uint64_t a = 0;
+                if (!parseAddrText(addrTxt, a)) {
+                    errMsg = "debug_start: invalid \"address\": " + addrTxt;
+                    return Json{};
+                }
+                params.set("addr", Json::stringV(hex64(a)));
+            }
+            if (const Json* emuArgs = member(args, "args")) {
+                if (emuArgs->type != Json::Type::Arr) {
+                    errMsg = "debug_start: \"args\" must be an array";
+                    return Json{};
+                }
+                for (const Json& a : emuArgs->arr) {
+                    if (a.type != Json::Type::Str &&
+                        a.type != Json::Type::Num &&
+                        a.type != Json::Type::Bool) {
+                        errMsg = "debug_start: \"args\" elements must be "
+                                 "strings or numbers";
+                        return Json{};
+                    }
+                }
+                params.set("args", *emuArgs);
+            }
+            if (s.rawBase) {
+                params.set("rawBase",
+                           Json::stringV(hex64(*s.rawBase)));
+            }
+
+            if (!debugRpc(*ds, "emuOpen", std::move(params), open, err)) {
+                return rpcFail("debug_start", err);
+            }
         }
         debugNoteState(*ds, open);
         ds->lastUsed = ++s.debugClock;
 
-        std::string out = "debug session " + ds->id + " open\n";
-        out += "  elf:   " + elf + "\n";
+        std::string out = "debug session " + ds->id + " open" +
+                          (wantNative ? " (native)" : "") + "\n";
+        out += "  key:   " + elf + "\n";
+        if (const Json* be = open.find("backend"))
+            out += "  backend: " + debugRegText(*be) + "\n";
+        if (const Json* pid = open.find("pid"))
+            out += "  pid:   " + debugRegText(*pid) + "\n";
+        if (const Json* ex = open.find("exe"))
+            out += "  exe:   " + debugRegText(*ex) + "\n";
+        if (const Json* ib = open.find("imageBase"))
+            out += "  image: " + debugRegText(*ib) + "\n";
         if (const Json* a = open.find("arch"))
             out += "  arch:  " + debugRegText(*a) + "\n";
         if (const Json* e = open.find("entry"))
             out += "  entry: " + debugRegText(*e) + "\n";
         out += "  pc:    " + ds->pc + "\n";
-        if (const Json* regs = open.find("regions")) {
+        if (wantNative) {
+            if (const Json* note = open.find("note"))
+                out += "  note:  " + debugRegText(*note) + "\n";
+        } else if (const Json* regs = open.find("regions")) {
             if (regs->type == Json::Type::Arr) {
                 out += "  regions (" + std::to_string(regs->arr.size()) +
                        "):\n";
@@ -2075,6 +2150,120 @@ Json debugCallTool(McpSession& s, const std::string& name, const Json& args,
             false);
     }
 
+    if (name == "debug_threads") {
+        // emuThreads: real OS thread list on native (emuOpenNative)
+        // sessions; the emu backend honestly reports count=1.
+        Json res;
+        std::string err;
+        if (!debugRpc(*ds, "emuThreads", Json::objectV(), res, err)) {
+            return rpcFail("debug_threads", err);
+        }
+        std::string out = "session " + ds->id + ": threads";
+        if (const Json* c = res.find("count"))
+            if (c->type == Json::Type::Num)
+                out += " (count=" +
+                       std::to_string(static_cast<uint64_t>(c->number)) +
+                       ")";
+        out += "\n";
+        if (const Json* os = res.find("osThreads"))
+            if (os->type == Json::Type::Num)
+                out += "  osThreads=" +
+                       std::to_string(
+                           static_cast<uint64_t>(os->number)) + "\n";
+        const Json* list = res.find("threads");
+        if (list && list->type == Json::Type::Arr) {
+            for (const Json& t : list->arr) {
+                out += "  tid=";
+                if (const Json* tid = t.find("tid"))
+                    out += tid->type == Json::Type::Num
+                               ? std::to_string(
+                                     static_cast<uint64_t>(tid->number))
+                               : debugRegText(*tid);
+                if (const Json* pc = t.find("pc"))
+                    out += " pc=" + debugRegText(*pc);
+                if (const Json* sp = t.find("sp"))
+                    out += " sp=" + debugRegText(*sp);
+                if (const Json* st = t.find("stopped"))
+                    if (st->type == Json::Type::Bool)
+                        out += st->boolean ? " stopped" : " running";
+                if (const Json* cu = t.find("current"))
+                    if (cu->type == Json::Type::Bool && cu->boolean)
+                        out += " current";
+                out += "\n";
+            }
+        }
+        if (const Json* note = res.find("note"))
+            if (note->type == Json::Type::Str)
+                out += "note: " + note->str + "\n";
+        return debugTextResult(out, false);
+    }
+
+    if (name == "debug_stack") {
+        // emuStack: call-stack unwind — native (emuOpenNative)
+        // sessions only; the daemon rejects emu sessions with
+        // "only supported on native sessions", surfaced as isError.
+        Json params = Json::objectV();
+        std::string tidTxt;
+        if (argText(args, "tid", tidTxt) && !tidTxt.empty())
+            params.set("tid", Json::stringV(tidTxt));
+        long long maxFrames = -1;
+        if (argInt(args, "max_frames", maxFrames) && maxFrames > 0)
+            params.set("maxFrames",
+                       Json::numberV(static_cast<double>(maxFrames)));
+        Json res;
+        std::string err;
+        if (!debugRpc(*ds, "emuStack", std::move(params), res, err)) {
+            return rpcFail("debug_stack", err);
+        }
+        std::string out = "session " + ds->id + ": stack";
+        if (const Json* c = res.find("count"))
+            if (c->type == Json::Type::Num)
+                out += " (" +
+                       std::to_string(static_cast<uint64_t>(c->number)) +
+                       " frames)";
+        if (const Json* tid = res.find("tid"))
+            if (tid->type == Json::Type::Num)
+                out += " tid=" +
+                       std::to_string(static_cast<uint64_t>(tid->number));
+        out += "\n";
+        const Json* frames = res.find("frames");
+        if (frames && frames->type == Json::Type::Arr) {
+            size_t idx = 0;
+            for (const Json& f : frames->arr) {
+                out += "  #" + std::to_string(idx++) + " ";
+                if (const Json* fn = f.find("function"))
+                    if (fn->type == Json::Type::Str && !fn->str.empty()) {
+                        out += fn->str;
+                        if (const Json* off = f.find("offset"))
+                            if (off->type == Json::Type::Num)
+                                out += "+0x" +
+                                       ([&] {
+                                           char b[32];
+                                           std::snprintf(
+                                               b, sizeof(b), "%llx",
+                                               static_cast<
+                                                   unsigned long long>(
+                                                   off->number));
+                                           return std::string(b);
+                                       })();
+                        out += " ";
+                    }
+                if (const Json* pc = f.find("pc"))
+                    out += "pc=" + debugRegText(*pc) + " ";
+                if (const Json* sp = f.find("sp"))
+                    out += "sp=" + debugRegText(*sp);
+                if (const Json* mod = f.find("module"))
+                    if (mod->type == Json::Type::Str && !mod->str.empty())
+                        out += " [" + mod->str + "]";
+                out += "\n";
+            }
+        }
+        if (const Json* note = res.find("note"))
+            if (note->type == Json::Type::Str)
+                out += "note: " + note->str + "\n";
+        return debugTextResult(out, false);
+    }
+
     errMsg = "unknown tool: " + name;
     return Json{};
 }
@@ -2715,6 +2904,73 @@ Json guiCallTool(McpSession& s, const std::string& name, const Json& args,
     return text(guiFormatResult(op, resp), false);
 }
 
+// ---------------------------------------------------------------------------
+// collab_conflicts: read a .reops op-log sidecar in-process
+// ---------------------------------------------------------------------------
+//
+// The collab sync engine (include/dc/collab.hpp) records every analyst
+// edit as an Operation in an append-only log; ops that lost their
+// conflict key carry conflicted=true. re-collab persists the log as a
+// JSON-lines sidecar next to the .reproj ("x.reproj" -> "x.reops").
+// This tool loads that file record-only (SyncEngine with no attached
+// ReprojDb — loadLog never re-applies ops) and reports the conflicted
+// losers plus, for each, the live winner on the same conflict key.
+// "file" may name the .reops directly or the .reproj it sits beside.
+
+Json collabConflicts(const Json& args, std::string& errMsg) {
+    std::string file;
+    if (!argString(args, "file", file) || file.empty()) {
+        errMsg = "missing or invalid argument: file";
+        return Json{};
+    }
+    std::string path = file;
+    if (path.size() < 6 ||
+        path.compare(path.size() - 6, 6, ".reops") != 0) {
+        path = SyncEngine::sidecarPathFor(path);
+    }
+
+    SyncEngine eng("mcp", nullptr);   // record-only: no db to apply to
+    auto loaded = eng.loadLog(path);
+    if (!loaded) {
+        return debugTextResult("collab_conflicts: " + path + ": " +
+                                   loaded.error,
+                               true);
+    }
+
+    size_t total = 0;
+    size_t conflicted = 0;
+    std::string out = "op log " + path + ": " +
+                      std::to_string(*loaded) + " ops\n";
+    for (const auto& [seq, op] : eng.log().ops()) {
+        ++total;
+        if (!op.conflicted) continue;
+        ++conflicted;
+        out += "  conflicted seq=" + std::to_string(seq) +
+               " kind=" +
+               (opKindName(op.kind) ? opKindName(op.kind) : "?") +
+               " author=" + op.authorId +
+               " addr=" + hex64(op.addr) +
+               " lamport=" + std::to_string(op.lamport);
+        if (!op.str.empty()) out += " str=\"" + op.str + "\"";
+        if (op.len != 0)
+            out += " len=" + std::to_string(op.len);
+        const Operation* win =
+            eng.log().liveForKey(conflictKeyOf(op));
+        if (win && win->seq != seq) {
+            out += "  -> live winner: opId=" + win->opId +
+                   " author=" + win->authorId +
+                   " lamport=" + std::to_string(win->lamport);
+        }
+        out += "\n";
+    }
+    out += "summary: " + std::to_string(total) + " ops, " +
+           std::to_string(conflicted) + " conflicted, " +
+           std::to_string(total - conflicted) + " live\n";
+    if (conflicted == 0)
+        out += "no conflicted ops — every op won its conflict key\n";
+    return debugTextResult(out, false);
+}
+
 // Runs a tool: builds argv, invokes the CLI, wraps output as an MCP
 // tool result. On protocol-level problems (bad args, unknown tool)
 // returns a Null Json and sets errMsg for a JSON-RPC error instead.
@@ -2784,6 +3040,12 @@ Json callTool(McpSession& s, const std::string& name, const Json& args,
     // build a CLI argv either.
     if (name.rfind("gui_", 0) == 0) {
         return guiCallTool(s, name, args, errMsg);
+    }
+
+    // collab_conflicts reads a .reops op-log sidecar in-process; no CLI
+    // flag or argv exists for it.
+    if (name == "collab_conflicts") {
+        return collabConflicts(args, errMsg);
     }
 
     if (name == "decompile") {
@@ -3025,6 +3287,32 @@ Json callTool(McpSession& s, const std::string& name, const Json& args,
         argv.push_back("--sig-build");
         argv.push_back(file);
         if (flag("binary")) argv.push_back("--sig-build-binary");
+    } else if (name == "meta_export") {
+        // --meta-export FILE: dc-funcmeta (Lumina-style) JSON-lines DB
+        // over the post-naming function list. --list is appended so the
+        // call stays an inventory pass — the export itself runs during
+        // context build, before the --list early-return.
+        std::string file;
+        argv = s.argvFor(args, err);
+        if (argv.empty()) { errMsg = err; return Json{}; }
+        if (!need("file", file)) return Json{};
+        argv.push_back("--meta-export");
+        argv.push_back(file);
+        argv.push_back("--list");
+    } else if (name == "meta_import") {
+        // --meta-import FILE: match a dc-funcmeta DB against this image
+        // and upgrade synthesized sub_*/entry fallbacks (same
+        // fallback-only rule as --sig, plus an equal-score ambiguity
+        // gate). Optional "function"/"all" selector picks a decompile
+        // pass — which is also what prints the "meta:" match report;
+        // without one the call lists functions with applied names.
+        std::string file;
+        argv = s.argvFor(args, err);
+        if (argv.empty()) { errMsg = err; return Json{}; }
+        if (!need("file", file)) return Json{};
+        argv.push_back("--meta-import");
+        argv.push_back(file);
+        selector();
     } else if (name == "undo" || name == "redo") {
         // --db-undo/--db-redo are standalone .reproj edits: they take no
         // ELF positional and ignore session overrides, so argv stays bare.
@@ -3392,20 +3680,30 @@ Json toolsList() {
         Json dbgArgs = Json::objectV();
         dbgArgs.set("type", Json::stringV("array"));
         dbgArgs.set("description",
-                    Json::stringV("numeric args for a0..a7 (debug_start "
-                                  "only)"));
+                    Json::stringV("emu mode: numeric args for a0..a7; "
+                                  "native mode: extra command-line "
+                                  "arguments"));
         tools.arr.push_back(makeTool(
             "debug_start",
-            "Open a live-emulation debug session on the input image "
-            "(spawns a private --rpc engine child; all arches "
-            "--image --emulate supports: rv32, rv64, aarch64, x86-64). "
-            "Optional \"function\" or \"address\" picks the entry "
-            "(default: image entry); \"args\" primes a0..a7. Returns a "
-            "session id for the other debug_* tools. Max 8 sessions, "
-            "LRU eviction.",
+            "Open a live-debug session (spawns a private --rpc engine "
+            "child). Emulation mode (default): runs the input image "
+            "(\"path\" or the server default) under the instruction "
+            "engines — all arches --image --emulate supports: rv32, "
+            "rv64, aarch64, x86-64. Optional \"function\" or \"address\" "
+            "picks the entry (default: image entry); \"args\" primes "
+            "a0..a7. Native mode: pass \"pid\" (attach) or \"exe\"/"
+            "\"target\" (launch) — opens a REAL process via the "
+            "win32/ptrace backend (\"backend\": auto|win32|ptrace, "
+            "default auto); required for debug_threads/debug_stack. "
+            "Returns a session id for the other debug_* tools. Max 8 "
+            "sessions, LRU eviction.",
             toolSchema({{"path", pathProp}, {"function", funcProp},
                         {"address", dbgAddr},
                         {"entry", dbgAddr},
+                        {"pid", strProp("native: attach to process id")},
+                        {"exe", strProp("native: launch this executable")},
+                        {"target", strProp("native: launch target (alias)")},
+                        {"backend", strProp("native: auto|win32|ptrace")},
                         {"args", std::move(dbgArgs)}}, {})));
 
         tools.arr.push_back(makeTool(
@@ -3541,6 +3839,27 @@ Json toolsList() {
             "List a debug session's breakpoints (addresses set via "
             "debug_break).",
             toolSchema({{"session", dbgSession}}, {"session"})));
+
+        tools.arr.push_back(makeTool(
+            "debug_threads",
+            "List a debug session's threads (tid, pc, sp, stopped/"
+            "current). Native sessions (debug_start with \"pid\"/\"exe\"/"
+            "\"target\") report the real OS thread list; emulation "
+            "sessions honestly report count=1 (single-threaded).",
+            toolSchema({{"session", dbgSession}}, {"session"})));
+
+        tools.arr.push_back(makeTool(
+            "debug_stack",
+            "Unwind a debug session's call stack (pc/sp/fp, module, "
+            "function+offset per frame). Native sessions only "
+            "(debug_start with \"pid\"/\"exe\"/\"target\") — emulation "
+            "sessions return an isError naming the missing capability. "
+            "\"tid\" selects a thread (0 = current); \"max_frames\" caps "
+            "the unwind (daemon default 64).",
+            toolSchema({{"session", dbgSession},
+                        {"tid", strProp("thread id (default: current)")},
+                        {"max_frames", numProp("frame cap (default 64)")}},
+                       {"session"})));
 
         tools.arr.push_back(makeTool(
             "debug_watch",
@@ -3695,6 +4014,41 @@ Json toolsList() {
         toolSchema({{"path", pathProp},
                     {"file", strProp("output corpus path")},
                     {"binary", boolProp("write binary DCSG format")}},
+                   {"file"})));
+
+    tools.arr.push_back(makeTool(
+        "meta_export",
+        "Export a dc-funcmeta function-metadata database (Lumina-style "
+        "JSON-lines: per-function masked byte patterns + recovered "
+        "names) to \"file\". Covers the post-naming function list, so "
+        "session renames/meta_import results are captured. Runs as an "
+        "inventory pass (--list); re-importable via meta_import.",
+        toolSchema({{"path", pathProp},
+                    {"file", strProp("output .json meta DB path")}},
+                   {"file"})));
+
+    tools.arr.push_back(makeTool(
+        "meta_import",
+        "Match a dc-funcmeta database (\"file\", from meta_export or "
+        "--meta-export) against this image and upgrade synthesized "
+        "sub_*/entry fallback names — same fallback-only rule as "
+        "--sig, plus an equal-score/different-name ambiguity gate. "
+        "Optional \"function\"/\"all\" runs a decompile pass, which is "
+        "also what prints the \"meta:\" match report; without a "
+        "selector the call lists functions with applied names.",
+        toolSchema({{"path", pathProp}, {"function", funcProp},
+                    {"all", boolProp("apply + decompile every function")},
+                    {"file", strProp("dc-funcmeta DB path")}},
+                   {"file"})));
+
+    tools.arr.push_back(makeTool(
+        "collab_conflicts",
+        "List conflicted operations in a collaboration op log "
+        "(standalone; no ELF needed). \"file\" may name a .reops "
+        "sidecar directly or the .reproj it sits beside (\"x.reproj\" "
+        "-> \"x.reops\"). Reports each op that lost its conflict key "
+        "(LWW resolution) with kind/author/address and the live winner.",
+        toolSchema({{"file", strProp(".reops path or .reproj path")}},
                    {"file"})));
 
     tools.arr.push_back(makeTool(

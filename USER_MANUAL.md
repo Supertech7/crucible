@@ -297,24 +297,28 @@ pipeline, but the lifter still needs the ELF/`--raw` input (db
 |---|---|
 | `--mcp` | Run as an MCP (Model Context Protocol) server: newline-delimited JSON-RPC 2.0 on stdin/stdout. |
 
-Exposed tools (73), grouped:
+Exposed tools (78), grouped:
 
 - **Analysis**: `decompile`, `list_functions`, `list_objects`,
   `list_strings`, `fid`, `xrefs`, `refs`, `callees`, `callers`,
   `call_path`, `get_cfg`, `disasm`, `search`, `entropy`, `unpack`,
-  `call_graph`, `diff`, `bsim_query`, `sig_match`, `sig_build`.
+  `call_graph`, `diff`, `bsim_query`, `sig_match`, `sig_build`,
+  `meta_export`, `meta_import`.
 - **Project/db**: `reproj`, `db_decompile`, `reproj_info`,
   `reproj_export`, `reproj_search`, `undo`, `redo`, `add_comment`,
-  `rename`, `type_override`, `load_project`, `save_project`,
-  `clear_overrides`.
+  `collab_conflicts`, `rename`, `type_override`, `load_project`,
+  `save_project`, `clear_overrides`.
 - **Debug sessions** (each `debug_start` spawns a persistent
-  `--rpc` child; ids `dbg1`…): `debug_start`, `debug_step`,
+  `--rpc` child; ids `dbg1`…): `debug_start` (emulation by default;
+  `pid`/`exe`/`target` opens a native win32/ptrace process),
+  `debug_step`,
   `debug_step_over` (rv32 only — real call-step-over),
   `debug_step_out` (rv32/rv64/aarch64 link-register heuristic; x86-64
   reports unsupported), `debug_continue` (`until_address`/`max_steps`),
   `debug_read_mem`,
   `debug_write_mem`, `debug_read_reg`, `debug_write_reg`,
   `debug_set_pc`, `debug_break`, `debug_unbreak`, `debug_breaks`,
+  `debug_threads`, `debug_stack` (native sessions only),
   `debug_watch`, `debug_unwatch`, `debug_rewind`, `debug_rewind_to`,
   `debug_reset`, `debug_list`, `debug_stop`.
 - **Live GUI bridge** (`gui_*` — require a running `re-gui --gui-bridge

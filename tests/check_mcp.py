@@ -13,7 +13,9 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
+from pathlib import Path
 
 
 def fail(msg):
@@ -84,8 +86,10 @@ def main():
     for want in ("decompile", "list_functions", "list_strings", "xrefs",
                  "refs", "callees", "callers", "call_path", "rename",
                  "type_override", "load_project", "save_project",
+                 "meta_export", "meta_import", "collab_conflicts",
                  "debug_step", "debug_step_over", "debug_step_out",
-                 "debug_continue", "debug_stop"):
+                 "debug_continue", "debug_threads", "debug_stack",
+                 "debug_stop"):
         if want not in names:
             fail("missing tool %r in tools/list" % want)
     for t in tools:
@@ -491,6 +495,118 @@ def main():
     r = dbg(55, "debug_stop")
     if "isError" in r or "stopped" not in r["content"][0]["text"]:
         fail("debug_stop unexpected: %r" % r)
+
+    # ---- meta_export / meta_import (dc-funcmeta DB) ----
+    # meta_export runs --meta-export FILE --list: the DB lands on disk
+    # and the tool result carries the stderr summary + inventory.
+    # meta_import runs --meta-import FILE with a decompile selector so
+    # the "meta:" match report (stderr, merged into the result text)
+    # is emitted; names are already real on this fixture so the report
+    # shows matches with 0 renamed — the fallback-only rule.
+    with tempfile.TemporaryDirectory() as td:
+        meta_db = Path(td) / "meta.json"
+        r = rpc(60, "tools/call", {
+            "name": "meta_export",
+            "arguments": {"file": str(meta_db)}})["result"]
+        if "isError" in r:
+            fail("meta_export isError: %r" % r)
+        if not meta_db.exists():
+            fail("meta_export wrote no file")
+        rows = [json.loads(l) for l in
+                meta_db.read_text().splitlines() if l.strip()]
+        if not rows or rows[0].get("format") != "dc-funcmeta" \
+                or rows[0].get("version") != 1:
+            fail("meta_export: bad dc-funcmeta header: %r" % rows[:1])
+        if "add" not in {row.get("name") for row in rows[1:]}:
+            fail("meta_export: 'add' missing from DB")
+        if "meta-export:" not in r["content"][0]["text"]:
+            fail("meta_export: no summary in result: %r" % r)
+
+        r = rpc(61, "tools/call", {
+            "name": "meta_import",
+            "arguments": {"file": str(meta_db),
+                          "function": "add"}})["result"]
+        if "isError" in r:
+            fail("meta_import isError: %r" % r)
+        text = r["content"][0]["text"]
+        if "meta:" not in text or "matched" not in text:
+            fail("meta_import: no match report in result: %r" % r)
+        if "return a0 + a1" not in text:
+            fail("meta_import: decompile output missing: %r" % r)
+
+        # Missing DB -> clean isError, not a protocol failure.
+        r = rpc(62, "tools/call", {
+            "name": "meta_import",
+            "arguments": {"file": str(Path(td) / "nope.json"),
+                          "function": "add"}})["result"]
+        if "isError" not in r:
+            fail("meta_import missing file did not produce isError: %r"
+                 % r)
+
+        # ---- collab_conflicts (.reops op-log sidecar) ----
+        # Two renameFunction ops on the same conflict key (addr 0x1000):
+        # bob's higher lamport wins, alice's is marked conflicted.
+        reops = Path(td) / "shared.reops"
+        reops.write_text("\n".join([
+            json.dumps({"v": 1, "opId": "op-aaa", "author": "alice",
+                        "lamport": 3, "kind": "renameFunction",
+                        "addr": "0x1000", "str": "old_name",
+                        "conflicted": True}),
+            json.dumps({"v": 1, "opId": "op-bbb", "author": "bob",
+                        "lamport": 7, "kind": "renameFunction",
+                        "addr": "0x1000", "str": "new_name"}),
+        ]) + "\n")
+        r = rpc(63, "tools/call", {
+            "name": "collab_conflicts",
+            "arguments": {"file": str(reops)}})["result"]
+        if "isError" in r:
+            fail("collab_conflicts isError: %r" % r)
+        text = r["content"][0]["text"]
+        if "conflicted" not in text or "alice" not in text \
+                or "bob" not in text or "renameFunction" not in text:
+            fail("collab_conflicts output unexpected: %r" % r)
+
+        # .reproj operand derives the sibling .reops sidecar path.
+        (Path(td) / "proj.reops").write_text(
+            (Path(td) / "shared.reops").read_text())
+        r = rpc(64, "tools/call", {
+            "name": "collab_conflicts",
+            "arguments": {"file": str(Path(td) / "proj.reproj")}
+        })["result"]
+        if "isError" in r or "1 conflicted" not in \
+                r["content"][0]["text"]:
+            fail("collab_conflicts .reproj->sidecar failed: %r" % r)
+
+        # Missing op log -> clean isError.
+        r = rpc(65, "tools/call", {
+            "name": "collab_conflicts",
+            "arguments": {"file": str(Path(td) / "none.reops")}
+        })["result"]
+        if "isError" not in r:
+            fail("collab_conflicts missing file not isError: %r" % r)
+
+    # debug_threads on an emulation session: honest count=1.
+    ds = rpc(66, "tools/call", {
+        "name": "debug_start",
+        "arguments": {"function": "add"}})["result"]
+    if "isError" in ds:
+        fail("debug_start(2) isError: %r" % ds)
+    m = re.search(r"debug session (\S+) open", ds["content"][0]["text"])
+    sid2 = m.group(1)
+    r = rpc(67, "tools/call", {
+        "name": "debug_threads",
+        "arguments": {"session": sid2}})["result"]
+    if "isError" in r or "count=1" not in r["content"][0]["text"]:
+        fail("debug_threads unexpected: %r" % r)
+    # debug_stack is native-only: emulation sessions get a capability
+    # isError naming emuOpenNative.
+    r = rpc(68, "tools/call", {
+        "name": "debug_stack",
+        "arguments": {"session": sid2}})["result"]
+    if "isError" not in r or "native" not in r["content"][0]["text"]:
+        fail("debug_stack on emu session not capability-honest: %r" % r)
+    rpc(69, "tools/call", {
+        "name": "debug_stop", "arguments": {"session": sid2}})
 
     proc.stdin.close()
     try:
