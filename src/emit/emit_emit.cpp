@@ -4717,6 +4717,10 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
     // `/* targets: ... */` display. Runs after every IR transform so the
     // sets describe exactly the IR being emitted.
     annotateIndirectCallTargets(fn, elf, arch);
+    // Irreducible-entry node splitting runs truly last: it analyzes the
+    // final CFG (post compare-switch recovery) and only appends blocks /
+    // retargets edges, which no later transform depends on.
+    if (structure) splitIrreducibleEntries(fn, arch);
     Emitter emitter(fn, elf, structure, callReturns, callParams, typeOverrides,
                     scalarObjects, structOverrides, regNames, frameSlots,
                     sourceLocs, lineMarks, arch, comments, inlineMarks, rustFp,
@@ -5335,6 +5339,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         recoverIrPathSwitches(fn, elf, arch);
         recoverCompareSwitches(fn, arch);
         annotateIndirectCallTargets(fn, elf, arch);
+        if (structure) splitIrreducibleEntries(fn, arch);
         emitters[i] = std::make_unique<Emitter>(
             fn, elf, structure, &fnCallReturns[fn.address],
             &fnCallParams[fn.address], typeOverrides, &scalarObjs,

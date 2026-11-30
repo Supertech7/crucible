@@ -267,6 +267,12 @@ void eliminateCrossBlockCse(Function& fn, const ArchInfo& arch = rv32Arch());
 // init/header/body/latch shape. Pure CFG fission; semantics unchanged.
 void splitLoopSteps(Function& fn, const ArchInfo& arch = rv32Arch());
 
+// Emission aid: bounded node splitting for irreducible loops. Duplicates a
+// natural loop body per irreducible-entry edge so the retargeted edge enters
+// a private single-entry (reducible) copy; oversized or unexpressible cases
+// keep the structurer's `goto` fallback. Semantics-preserving.
+void splitIrreducibleEntries(Function& fn, const ArchInfo& arch = rv32Arch());
+
 // Emission aid: folds trailing a0..a7 arg-setup assigns before a TailCall
 // into Terminator::tailArgs so the emitter prints `return f(exprs)`.
 void foldTailCallArgs(Function& fn, const ArchInfo& arch = rv32Arch());

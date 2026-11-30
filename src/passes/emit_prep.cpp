@@ -166,4 +166,565 @@ void foldTailCallArgs(Function& fn, const ArchInfo& arch) {
     }
 }
 
+namespace {
+
+// ---------------------------------------------------------------------------
+// Irreducible-entry node splitting (emission aid).
+//
+// The structurer's TraceDAG bad-edge selection (Structurer::selectBadEdges
+// in src/emit/emit_emit.cpp) cuts the extra entry edges of irreducible
+// loops and prints each as a `goto`. This pass removes most of them ahead
+// of time by bounded node splitting: for a bad edge u->v whose target sits
+// inside a natural loop L of the filtered (reducible) graph, the whole loop
+// body is duplicated once and u is retargeted to the copy of v. The copy is
+// entered at exactly one point; every cycle inside it keeps the single
+// dominating header it had in L, so the copy is itself reducible and
+// structures normally, while the original loop loses the extra entry.
+// Exits of the copy still target the original successor blocks, so the
+// duplication is semantics-exact — it is the same machine code reached
+// through a private copy, like the switch-arm body duplication in emit_seq.
+//
+// Bounds: at most kMaxRounds splits per function, kMaxLoopBody blocks per
+// duplicated loop, kMaxDupTotal duplicated blocks overall. Anything larger,
+// or a region containing a computed-goto terminator, keeps the honest
+// `goto` fallback. The analysis below is a faithful port of the
+// structurer's own bad-edge selection so the two always agree on which
+// edges are irreducible entries.
+// ---------------------------------------------------------------------------
+
+uint64_t irredEdgeKey(int u, int v) {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(u)) << 32) |
+           static_cast<uint32_t>(v);
+}
+
+// Port of Structurer::rpoOf (emit_emit.cpp).
+std::vector<int> splitRpoOf(const std::vector<std::vector<int>>& adj,
+                            int entry) {
+    const int n = static_cast<int>(adj.size());
+    std::vector<bool> seen(n, false);
+    std::vector<int> order;
+    std::vector<std::pair<int, size_t>> stack;
+    if (entry >= 0 && entry < n) {
+        seen[entry] = true;
+        stack.emplace_back(entry, 0);
+    }
+    while (!stack.empty()) {
+        const size_t top = stack.size() - 1;
+        const int id = stack[top].first;
+        if (stack[top].second < adj[id].size()) {
+            const int s = adj[id][stack[top].second++];
+            if (s >= 0 && s < n && !seen[s]) {
+                seen[s] = true;
+                stack.emplace_back(s, 0);
+            }
+        } else {
+            order.push_back(id);
+            stack.pop_back();
+        }
+    }
+    std::reverse(order.begin(), order.end());
+    return order;
+}
+
+// Port of Structurer::domOf (emit_emit.cpp).
+std::vector<int> splitDomOf(const std::vector<std::vector<int>>& preds,
+                            int entry, const std::vector<int>& rpo) {
+    const int n = static_cast<int>(preds.size());
+    std::vector<int> idom(n, -1), rpoNum(n, -1);
+    for (size_t i = 0; i < rpo.size(); ++i) rpoNum[rpo[i]] = static_cast<int>(i);
+    if (entry >= 0 && entry < n) idom[entry] = entry;
+    const auto intersect = [&](int a, int b) {
+        while (a != b) {
+            while (rpoNum[a] > rpoNum[b]) a = idom[a];
+            while (rpoNum[b] > rpoNum[a]) b = idom[b];
+        }
+        return a;
+    };
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (int b : rpo) {
+            if (b == entry) continue;
+            int newIdom = -1;
+            for (int p : preds[b]) {
+                if (p < 0 || p >= n || idom[p] == -1) continue;
+                newIdom = newIdom == -1 ? p : intersect(p, newIdom);
+            }
+            if (newIdom != -1 && idom[b] != newIdom) {
+                idom[b] = newIdom;
+                changed = true;
+            }
+        }
+    }
+    return idom;
+}
+
+// Port of Structurer::selectBadEdges (emit_emit.cpp): Tarjan's reducibility
+// test via DFS spanning tree + reverse-preorder reachunder walk. Returns
+// the edge set whose removal leaves a reducible graph — exactly the edges
+// the structurer would print as `goto L_<addr>`.
+std::unordered_set<uint64_t> irreducibleEdges(
+    const std::vector<BasicBlock>& blocks, int entry) {
+    const int n = static_cast<int>(blocks.size());
+    std::unordered_set<uint64_t> bad;
+    if (n < 4) return bad;  // smallest irreducible cycle needs >= 4 blocks
+
+    constexpr uint8_t EF_TREE = 1, EF_BACK = 2, EF_IRRED = 4;
+    std::unordered_set<uint64_t> irred;
+    std::vector<int> pre(n), numdesc(n), copymap(n);
+    std::vector<char> done(n), mark(n);
+    std::vector<int> preorder;
+    preorder.reserve(n);
+    int rebuilds = 0;
+    bool needRebuild = true;
+
+    auto find = [&](int a) {
+        int r = a;
+        while (copymap[r] != r) r = copymap[r];
+        while (copymap[a] != a) {
+            const int p = copymap[a];
+            copymap[a] = r;
+            a = p;
+        }
+        return r;
+    };
+
+    while (needRebuild && rebuilds < 512) {
+        ++rebuilds;
+        needRebuild = false;
+
+        // Analysis adjacency: full graph minus already-marked edges.
+        std::vector<std::vector<int>> as(n), ap(n);
+        std::vector<std::unordered_map<int, uint8_t>> efl(n);
+        for (int u = 0; u < n; ++u) {
+            std::unordered_set<int> seen;
+            for (int v : blocks[u].succ) {
+                if (v < 0 || v >= n || !seen.insert(v).second) continue;
+                if (irred.count(irredEdgeKey(u, v))) continue;
+                as[u].push_back(v);
+                ap[v].push_back(u);
+            }
+        }
+        std::fill(pre.begin(), pre.end(), -1);
+        std::fill(done.begin(), done.end(), static_cast<char>(0));
+        std::fill(mark.begin(), mark.end(), static_cast<char>(0));
+        for (int i = 0; i < n; ++i) {
+            copymap[i] = i;
+            numdesc[i] = 1;
+        }
+        for (auto& m : efl) m.clear();
+        preorder.clear();
+
+        // Roots are blocks with no in-edges; the entry is visited last so
+        // it lands first in reverse postorder (structurer's DFS order).
+        std::vector<int> roots;
+        for (int i = 0; i < n; ++i)
+            if (ap[i].empty() && i != entry) roots.push_back(i);
+        if (entry >= 0 && entry < n && ap[entry].empty())
+            roots.push_back(entry);
+
+        std::vector<std::pair<int, size_t>> st;
+        auto dfs = [&](int s) {
+            pre[s] = static_cast<int>(preorder.size());
+            preorder.push_back(s);
+            st.emplace_back(s, 0);
+            while (!st.empty()) {
+                const int u = st.back().first;
+                size_t& ci = st.back().second;
+                if (ci >= as[u].size()) {
+                    done[u] = 1;
+                    st.pop_back();
+                    if (!st.empty())
+                        numdesc[st.back().first] += numdesc[u];
+                    continue;
+                }
+                const int v = as[u][ci++];
+                uint8_t& fl = efl[u][v];
+                if (pre[v] == -1) {
+                    fl |= EF_TREE;
+                    pre[v] = static_cast<int>(preorder.size());
+                    preorder.push_back(v);
+                    st.emplace_back(v, 0);
+                } else if (!done[v]) {
+                    fl |= EF_BACK;
+                }
+            }
+        };
+        for (int r : roots) {
+            if (pre[r] == -1) dfs(r);
+        }
+        for (int i = 0; i < n; ++i) {
+            if (pre[i] == -1) dfs(i);
+        }
+
+        std::vector<int> reachunder;
+        reachunder.reserve(n);
+        for (int xi = static_cast<int>(preorder.size()) - 1; xi >= 0; --xi) {
+            const int x = preorder[xi];
+            reachunder.clear();
+            for (int y : ap[x]) {
+                auto it = efl[y].find(x);
+                if (it == efl[y].end() || !(it->second & EF_BACK)) continue;
+                if (y == x) continue;
+                const int yr = find(y);
+                if (!mark[yr]) {
+                    mark[yr] = 1;
+                    reachunder.push_back(yr);
+                }
+            }
+            for (size_t q = 0; q < reachunder.size(); ++q) {
+                const int t = reachunder[q];
+                for (int y : ap[t]) {
+                    auto it = efl[y].find(t);
+                    if (it == efl[y].end() || (it->second & EF_IRRED))
+                        continue;
+                    const int yp = find(y);
+                    if (pre[x] > pre[yp] || pre[x] + numdesc[x] <= pre[yp]) {
+                        it->second |= EF_IRRED;
+                        irred.insert(irredEdgeKey(y, t));
+                        if (it->second & EF_TREE) needRebuild = true;
+                    } else if (!mark[yp] && yp != x) {
+                        mark[yp] = 1;
+                        reachunder.push_back(yp);
+                    }
+                }
+            }
+            for (int s : reachunder) {
+                mark[s] = 0;
+                copymap[s] = x;
+            }
+        }
+    }
+
+    bad = std::move(irred);
+    return bad;
+}
+
+// Port of Structurer::buildFilteredAdj + the body half of findLoops
+// (emit_emit.cpp): natural loops of the graph minus the bad edges, with a
+// synthetic super-root feeding the entry and any bad-edge target not
+// reachable through filtered edges. Returns header -> body block ids.
+std::unordered_map<int, std::set<int>> filteredLoopBodies(
+    const std::vector<BasicBlock>& blocks, int entry,
+    const std::unordered_set<uint64_t>& bad) {
+    const int n = static_cast<int>(blocks.size());
+    const int root = n;
+    std::unordered_map<int, std::set<int>> loops;
+    if (n <= 0) return loops;
+
+    std::vector<std::vector<int>> succ(n + 1), pred(n + 1);
+    for (int u = 0; u < n; ++u) {
+        for (int v : blocks[u].succ) {
+            if (v < 0 || v >= n || bad.count(irredEdgeKey(u, v))) continue;
+            succ[u].push_back(v);
+            pred[v].push_back(u);
+        }
+    }
+    // Reachability from the entry in the filtered graph.
+    std::vector<char> seen(n, 0);
+    std::vector<int> bfs;
+    if (entry >= 0 && entry < n) {
+        seen[entry] = 1;
+        bfs.push_back(entry);
+    }
+    for (size_t q = 0; q < bfs.size(); ++q) {
+        for (int v : succ[bfs[q]]) {
+            if (v >= 0 && v < n && !seen[v]) {
+                seen[v] = 1;
+                bfs.push_back(v);
+            }
+        }
+    }
+    std::vector<int> entries;
+    if (entry >= 0 && entry < n) entries.push_back(entry);
+    for (uint64_t k : bad) {
+        const int t = static_cast<int>(k & 0xffffffffull);
+        if (t >= 0 && t < n && !seen[t]) entries.push_back(t);
+    }
+    std::sort(entries.begin(), entries.end());
+    entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
+    for (int e : entries) {
+        succ[root].push_back(e);
+        pred[e].push_back(root);
+    }
+
+    const auto rpo = splitRpoOf(succ, root);
+    const auto idom = splitDomOf(pred, root, rpo);
+    const auto dominates = [&](int a, int b) {
+        while (b >= 0 && b < static_cast<int>(idom.size())) {
+            if (b == a) return true;
+            if (idom[b] == b || idom[b] == -1) break;
+            b = idom[b];
+        }
+        return false;
+    };
+
+    for (int u = 0; u < n; ++u) {
+        for (int h : succ[u]) {
+            if (h == root || h < 0 || h >= n) continue;
+            if (!dominates(h, u)) continue;  // backedge h <- u
+            std::set<int> body;
+            body.insert(h);
+            std::vector<int> stack{u};
+            while (!stack.empty()) {
+                const int x = stack.back();
+                stack.pop_back();
+                if (body.count(x)) continue;
+                body.insert(x);
+                for (int p : pred[x]) {
+                    if (p != root) stack.push_back(p);
+                }
+            }
+            auto& L = loops[h];
+            L.insert(body.begin(), body.end());
+        }
+    }
+    return loops;
+}
+
+// The irreducible cycle through `v`: nodes mutually reachable with it in
+// the FULL graph (bad edges included — they are what make the cycle
+// irreducible). Forward and backward BFS over `succ` give the SCC without
+// a full Tarjan pass; emission-time CFGs are small enough for this.
+std::set<int> sccOf(const std::vector<BasicBlock>& blocks, int v) {
+    const int n = static_cast<int>(blocks.size());
+    std::set<int> fwd, bwd;
+    {
+        std::vector<int> wl{v};
+        fwd.insert(v);
+        while (!wl.empty()) {
+            const int x = wl.back();
+            wl.pop_back();
+            for (int s : blocks[x].succ) {
+                if (s < 0 || s >= n || fwd.count(s)) continue;
+                fwd.insert(s);
+                wl.push_back(s);
+            }
+        }
+    }
+    {
+        // Reverse adjacency on the fly: predecessors of x are blocks whose
+        // succ lists contain x — build it once outside in practice, but n is
+        // small here so a per-call build keeps the helper self-contained.
+        std::vector<std::vector<int>> pred(n);
+        for (int x = 0; x < n; ++x)
+            for (int s : blocks[x].succ)
+                if (s >= 0 && s < n) pred[s].push_back(x);
+        std::vector<int> wl{v};
+        bwd.insert(v);
+        while (!wl.empty()) {
+            const int x = wl.back();
+            wl.pop_back();
+            for (int p : pred[x]) {
+                if (bwd.count(p)) continue;
+                bwd.insert(p);
+                wl.push_back(p);
+            }
+        }
+    }
+    std::set<int> scc;
+    for (int x : fwd)
+        if (bwd.count(x)) scc.insert(x);
+    return scc;
+}
+
+// Duplicates the natural loop body containing `v` so the bad edge u->v
+// enters a private, single-entry (hence reducible) copy. The duplicated
+// region must cover v's whole irreducible SCC: a smaller inner loop would
+// leave the copy's exits landing mid-outer-loop, trading the removed goto
+// for several new ones. Returns false — leaving the CFG untouched — when
+// no loop covers the SCC, the loop is too large, the source cannot be
+// retargeted, or the region holds a computed goto.
+bool splitBadEdgeLoop(Function& fn, int u, int v,
+                      const std::unordered_map<int, std::set<int>>& loops,
+                      size_t dupBudget) {
+    const int n = static_cast<int>(fn.blocks.size());
+    if (u < 0 || u >= n || v < 0 || v >= n || u == v) return false;
+
+    const std::set<int> scc = sccOf(fn.blocks, v);
+    // Smallest filtered-graph loop body that contains the entire SCC.
+    const std::set<int>* body = nullptr;
+    for (const auto& [h, b] : loops) {
+        if (b.size() < scc.size()) continue;
+        bool covers = true;
+        for (int x : scc) {
+            if (!b.count(x)) {
+                covers = false;
+                break;
+            }
+        }
+        if (!covers) continue;
+        if (!body || b.size() < body->size()) body = &b;
+    }
+    if (!body || body->empty()) return false;
+    constexpr size_t kMaxLoopBody = 64;
+    if (body->size() > kMaxLoopBody || body->size() > dupBudget) return false;
+    if (body->count(u)) return false;  // internal edge: retarget hits the copy
+
+    // The source's terminator must be able to express the retarget, and no
+    // copied block may carry a computed goto (its targets are addresses the
+    // copy cannot remap).
+    {
+        const Terminator& t = fn.blocks[u].term;
+        const Addr vStart = fn.blocks[v].start;
+        bool matched = false;
+        switch (t.kind) {
+            case TermKind::Jump:
+                matched = t.target == vStart;
+                break;
+            case TermKind::CondJump:
+                matched = t.target == vStart || t.fallthrough == vStart;
+                break;
+            case TermKind::Fall:
+                matched = fn.blocks[u].end == vStart;
+                break;
+            case TermKind::IndirectJump:
+                if (!t.isSwitch) return false;
+                if (t.switchDefault == vStart) matched = true;
+                for (const auto& c : t.switchCases)
+                    if (c.second == vStart) matched = true;
+                break;
+            default:
+                return false;
+        }
+        if (!matched) return false;
+    }
+    for (int x : *body) {
+        if (fn.blocks[x].term.kind == TermKind::IndirectJump) return false;
+    }
+
+    // Copy set in deterministic (id) order; synthetic addresses skip every
+    // existing block start, same discipline as splitLoopSteps.
+    std::vector<int> copyset(body->begin(), body->end());
+    std::unordered_set<Addr> used;
+    used.reserve(fn.blocks.size() * 2);
+    for (const auto& b : fn.blocks) used.insert(b.start);
+    Addr synth = 0xefff0000;
+    const int n0 = n;
+    std::unordered_map<int, int> idMap;
+    std::unordered_map<Addr, Addr> addrMap;
+    idMap.reserve(copyset.size() * 2);
+    addrMap.reserve(copyset.size() * 2);
+    for (size_t i = 0; i < copyset.size(); ++i) {
+        const int x = copyset[i];
+        while (used.count(synth)) ++synth;
+        const int nid = n0 + static_cast<int>(i);
+        idMap[x] = nid;
+        addrMap[fn.blocks[x].start] = synth;
+        used.insert(synth);
+        ++synth;
+    }
+    const auto mapAddr = [&](Addr a) {
+        const auto it = addrMap.find(a);
+        return it != addrMap.end() ? it->second : a;
+    };
+
+    // Retarget the bad edge u->v to u->v' before appending (indices stay
+    // valid either way; doing it first keeps the match check honest).
+    const int vCopy = idMap[v];
+    const Addr vCopyStart = addrMap[fn.blocks[v].start];
+    {
+        BasicBlock& ub = fn.blocks[u];
+        const auto retarget = [&](Addr& f) {
+            if (f == fn.blocks[v].start) f = vCopyStart;
+        };
+        switch (ub.term.kind) {
+            case TermKind::Jump:
+                retarget(ub.term.target);
+                break;
+            case TermKind::CondJump:
+                retarget(ub.term.target);
+                retarget(ub.term.fallthrough);
+                break;
+            case TermKind::Fall:
+                retarget(ub.end);
+                break;
+            case TermKind::IndirectJump:
+                for (auto& c : ub.term.switchCases) {
+                    if (c.second == fn.blocks[v].start) c.second = vCopyStart;
+                }
+                if (ub.term.switchDefault == fn.blocks[v].start)
+                    ub.term.switchDefault = vCopyStart;
+                break;
+            default:
+                break;
+        }
+        for (int& s : ub.succ)
+            if (s == v) s = vCopy;
+    }
+
+    // Append the private copies: identical statements/terminator shape with
+    // every in-region successor remapped to its copy and every exit left
+    // pointing at the original block.
+    std::vector<BasicBlock> copies;
+    copies.reserve(copyset.size());
+    for (int x : copyset) {
+        BasicBlock c = fn.blocks[x];  // stmts/disasm/term copy verbatim
+        c.id = idMap[x];
+        c.start = addrMap[fn.blocks[x].start];
+        c.end = mapAddr(c.end);
+        c.term.target = mapAddr(c.term.target);
+        c.term.fallthrough = mapAddr(c.term.fallthrough);
+        c.term.switchDefault = mapAddr(c.term.switchDefault);
+        for (auto& cs : c.term.switchCases) cs.second = mapAddr(cs.second);
+        for (int& s : c.succ) {
+            const auto it = idMap.find(s);
+            if (it != idMap.end()) s = it->second;
+        }
+        copies.push_back(std::move(c));
+    }
+    for (auto& c : copies) fn.blocks.push_back(std::move(c));
+    return true;
+}
+
+}  // namespace
+
+// Emission aid: bounded node splitting for irreducible loops. Each bad
+// (irreducible-entry) edge whose target lies inside a natural loop of the
+// filtered graph gets a private copy of that loop body; the edge is
+// retargeted into the copy, which is single-entry and therefore reducible.
+// Semantics are preserved exactly — the copy executes the same statements
+// on the same registers and shares every exit target with the original.
+// Edges that cannot be split (target outside any loop, oversized regions,
+// computed gotos) keep the structurer's `goto` fallback. Runs at emission
+// time after every analysis; idempotent (a split graph reports no bad
+// edges for the retargeted edge).
+void splitIrreducibleEntries(Function& fn, const ArchInfo& arch) {
+    (void)arch;
+    // Functions with computed gotos keep the honest goto form: reachability
+    // is unknowable there, fully splitting every entry would leave dead
+    // blocks the emitter must still print (they may be indirect targets),
+    // and the reducibility analysis is least reliable on those CFGs.
+    if (fn.hasIndirectJump) return;
+    constexpr int kMaxRounds = 16;
+    constexpr size_t kMaxDupTotal = 192;
+    size_t dupTotal = 0;
+    const int entry = (fn.entry >= 0 && fn.entry < static_cast<int>(fn.blocks.size()))
+                          ? fn.entry
+                          : 0;
+    for (int round = 0; round < kMaxRounds; ++round) {
+        const auto bad = irreducibleEdges(fn.blocks, entry);
+        if (bad.empty()) break;
+        const auto loops = filteredLoopBodies(fn.blocks, entry, bad);
+        // Deterministic candidate order: lowest (source,target) key first.
+        std::vector<uint64_t> edges(bad.begin(), bad.end());
+        std::sort(edges.begin(), edges.end());
+        bool progressed = false;
+        for (uint64_t k : edges) {
+            const int u = static_cast<int>(k >> 32);
+            const int v = static_cast<int>(k & 0xffffffffull);
+            const size_t before = fn.blocks.size();
+            if (splitBadEdgeLoop(fn, u, v, loops,
+                                 kMaxDupTotal - dupTotal > 0
+                                     ? kMaxDupTotal - dupTotal
+                                     : 0)) {
+                dupTotal += fn.blocks.size() - before;
+                progressed = true;
+                break;  // recompute analysis on the mutated graph
+            }
+        }
+        if (!progressed) break;
+    }
+}
+
 }  // namespace dc

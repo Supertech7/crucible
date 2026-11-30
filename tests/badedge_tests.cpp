@@ -295,6 +295,159 @@ std::string emitNestedReturnTernary() {
     return dc::emitFunction(fn, elf).text;
 }
 
+// ---------------------------------------------------------------------------
+// Fixture 5: reducible loop with TWO preheaders (if/else diamond feeding one
+// header). Reducible — the header is the single entry node — so node
+// splitting must not fire: the loop body may be emitted only once and no
+// gotos may appear.
+//
+//   b0: if (a0 > 0) goto b1 else goto b2
+//   b1: t2 = 1; goto b3
+//   b2: t2 = 2; goto b3
+//   b3: if (a1 > 0) goto b4 else goto b5     // header, two preds
+//   b4: t0 += 1; goto b3                     // latch
+//   b5: return
+// ---------------------------------------------------------------------------
+std::string emitTwoPreheaders() {
+    ElfFile elf;
+    Function fn;
+    fn.name = "pre2";
+    fn.address = 0x3000;
+    fn.entry = 0;
+
+    auto b0 = blk(0, 0x3000, 0x3004);
+    b0.term.kind = TermKind::CondJump;
+    b0.term.cond = gt0(dc::rv::A0);
+    b0.term.target = 0x3004;      // b1
+    b0.term.fallthrough = 0x300c; // b2
+    b0.succ = {1, 2};
+
+    auto b1 = blk(1, 0x3004, 0x3008);
+    b1.stmts.push_back(Stmt::makeAssign(dc::rv::T2, imm(1)));
+    b1.term.kind = TermKind::Jump;
+    b1.term.target = 0x3014;
+    b1.succ = {3};
+
+    auto b2 = blk(2, 0x300c, 0x3010);
+    // pad to 0x3014 via a second stmt-free block? keep addresses dense:
+    b2.stmts.push_back(Stmt::makeAssign(dc::rv::T2, imm(2)));
+    b2.term.kind = TermKind::Jump;
+    b2.term.target = 0x3014;
+    b2.succ = {3};
+
+    auto b3 = blk(3, 0x3014, 0x3018);  // loop header
+    b3.term.kind = TermKind::CondJump;
+    b3.term.cond = gt0(dc::rv::A1);
+    b3.term.target = 0x3018;      // b4 body
+    b3.term.fallthrough = 0x301c; // b5 exit
+    b3.succ = {4, 5};
+
+    auto b4 = blk(4, 0x3018, 0x301c);  // latch
+    b4.stmts.push_back(Stmt::makeAssign(
+        dc::rv::T0, Expr::makeBin(BinOp::Add, reg(dc::rv::T0), imm(1))));
+    b4.term.kind = TermKind::Jump;
+    b4.term.target = 0x3014;
+    b4.succ = {3};
+
+    auto b5 = blk(5, 0x301c, 0x3020);
+    b5.term.kind = TermKind::Return;
+
+    fn.blocks = {b0, b1, b2, b3, b4, b5};
+    return dc::emitFunction(fn, elf).text;
+}
+
+// ---------------------------------------------------------------------------
+// Fixture 6: irreducible loop entered from INSIDE an outer loop — the
+// realistic shape (a latch block of the outer loop jumps into the middle of
+// the inner cycle). Node splitting should still remove the irreducible
+// entry: the inner SCC gets a private copy for the outer-latch edge.
+//
+//   b0:  -> b1
+//   b1:  if (a0 > 0) goto b2 else goto b9        // outer header
+//   b2:  if (a1 > 0) goto b3 else goto b8        // -> inner pre-header / outer latch
+//   b3:  t0 += 1; goto b4                        // inner body A
+//   b4:  if (a2 > 0) goto b5 else goto b3        // inner cond / back edge
+//   b5:  t1 += 1; if (a3 > 0) goto b4 else goto b6  // inner body B / 2nd entry
+//   b6:  goto b7
+//   b7:  if (a4 > 0) goto b1 else goto b5        // outer latch; else -> b5 (2nd entry!)
+//   b8:  goto b1                                 // outer latch (a1 <= 0 path)
+//   b9:  return
+//
+// Inner SCC {b3,b4,b5}: entries b2->b3 and b7->b5 — irreducible.
+// ---------------------------------------------------------------------------
+std::string emitNestedIrreducible() {
+    ElfFile elf;
+    Function fn;
+    fn.name = "nirr";
+    fn.address = 0x4000;
+    fn.entry = 0;
+
+    auto b0 = blk(0, 0x4000, 0x4004);
+    b0.term.kind = TermKind::Jump;
+    b0.term.target = 0x4004;
+    b0.succ = {1};
+
+    auto b1 = blk(1, 0x4004, 0x4008);  // outer header
+    b1.term.kind = TermKind::CondJump;
+    b1.term.cond = gt0(dc::rv::A0);
+    b1.term.target = 0x4008;      // b2
+    b1.term.fallthrough = 0x4030; // b9
+    b1.succ = {2, 9};
+
+    auto b2 = blk(2, 0x4008, 0x400c);
+    b2.term.kind = TermKind::CondJump;
+    b2.term.cond = gt0(dc::rv::A1);
+    b2.term.target = 0x400c;      // b3 inner pre-header
+    b2.term.fallthrough = 0x4028; // b8 outer latch
+    b2.succ = {3, 8};
+
+    auto b3 = blk(3, 0x400c, 0x4010);  // inner body A
+    b3.stmts.push_back(Stmt::makeAssign(
+        dc::rv::T0, Expr::makeBin(BinOp::Add, reg(dc::rv::T0), imm(1))));
+    b3.term.kind = TermKind::Jump;
+    b3.term.target = 0x4010;
+    b3.succ = {4};
+
+    auto b4 = blk(4, 0x4010, 0x4014);  // inner cond
+    b4.term.kind = TermKind::CondJump;
+    b4.term.cond = gt0(dc::rv::A2);
+    b4.term.target = 0x4014;      // b5
+    b4.term.fallthrough = 0x400c; // b3 back edge
+    b4.succ = {5, 3};
+
+    auto b5 = blk(5, 0x4014, 0x4018);  // inner body B / second entry
+    b5.stmts.push_back(Stmt::makeAssign(
+        dc::rv::T1, Expr::makeBin(BinOp::Add, reg(dc::rv::T1), imm(1))));
+    b5.term.kind = TermKind::CondJump;
+    b5.term.cond = gt0(dc::rv::A3);
+    b5.term.target = 0x4010;      // b4
+    b5.term.fallthrough = 0x4018; // b6
+    b5.succ = {4, 6};
+
+    auto b6 = blk(6, 0x4018, 0x401c);
+    b6.term.kind = TermKind::Jump;
+    b6.term.target = 0x401c;
+    b6.succ = {7};
+
+    auto b7 = blk(7, 0x401c, 0x4020);  // outer latch / second entry src
+    b7.term.kind = TermKind::CondJump;
+    b7.term.cond = gt0(dc::rv::A4);
+    b7.term.target = 0x4004;      // b1 outer back edge
+    b7.term.fallthrough = 0x4014; // b5 second entry into inner SCC
+    b7.succ = {1, 5};
+
+    auto b8 = blk(8, 0x4028, 0x402c);
+    b8.term.kind = TermKind::Jump;
+    b8.term.target = 0x4004;  // b1
+    b8.succ = {1};
+
+    auto b9 = blk(9, 0x4030, 0x4034);
+    b9.term.kind = TermKind::Return;
+
+    fn.blocks = {b0, b1, b2, b3, b4, b5, b6, b7, b8, b9};
+    return dc::emitFunction(fn, elf).text;
+}
+
 }  // namespace
 
 int main() {
@@ -306,13 +459,14 @@ int main() {
     CHECK(irr.find("while") != std::string::npos ||
           irr.find("for (") != std::string::npos ||
           irr.find("do {") != std::string::npos);
-    // At most a couple of goto labels: one bad edge plus possibly the
-    // re-entry edge — far fewer than the ~6 a flat emission needs.
+    // Bounded node splitting (splitIrreducibleEntries) gives the bad edge's
+    // target loop a private single-entry copy, so the irreducible-entry goto
+    // is gone entirely; only the multi-exit loop's `goto L_<exit>` remains.
     int gotos = 0;
     for (size_t p = irr.find("goto L_"); p != std::string::npos;
          p = irr.find("goto L_", p + 1))
         ++gotos;
-    CHECK(gotos <= 3);
+    CHECK(gotos <= 1);
 
     // Fixture 2: reducible CFG — no bad edges, fully structured, no gotos.
     const std::string red = emitReducible();
@@ -341,6 +495,34 @@ int main() {
          p = tern.find("return", p + 1))
         ++returns;
     CHECK(returns == 1);
+
+    // Fixture 5: reducible two-preheader loop — splitting must not fire.
+    // The latch body (`t0 += 1`) may be emitted exactly once and no goto
+    // labels may appear.
+    const std::string pre2 = emitTwoPreheaders();
+    std::fprintf(stderr, "=== two preheaders ===\n%s\n", pre2.c_str());
+    CHECK(pre2.find("goto L_") == std::string::npos);
+    CHECK(pre2.find("while") != std::string::npos ||
+          pre2.find("for (") != std::string::npos);
+    int bodyStmts = 0;
+    for (size_t p = pre2.find("t0 += 1"); p != std::string::npos;
+         p = pre2.find("t0 += 1", p + 1))
+        ++bodyStmts;
+    CHECK(bodyStmts == 1);
+
+    // Fixture 6: irreducible inner loop entered from the outer latch —
+    // the split must still remove the irreducible entry (few gotos, loop
+    // structure present).
+    const std::string nirr = emitNestedIrreducible();
+    std::fprintf(stderr, "=== nested irreducible ===\n%s\n", nirr.c_str());
+    CHECK(nirr.find("while") != std::string::npos ||
+          nirr.find("for (") != std::string::npos ||
+          nirr.find("do {") != std::string::npos);
+    int ngotos = 0;
+    for (size_t p = nirr.find("goto L_"); p != std::string::npos;
+         p = nirr.find("goto L_", p + 1))
+        ++ngotos;
+    CHECK(ngotos <= 3);
 
     if (failures == 0) std::printf("dc_badedge_tests: all checks passed\n");
     return failures == 0 ? 0 : 1;
