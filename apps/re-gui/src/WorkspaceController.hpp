@@ -176,6 +176,13 @@ public:
         // resig tail-reference confirmation (0/0 for dcsg).
         size_t tailHits = 0;
         size_t tailTotal = 0;
+        // dc-funcmeta metadata-DB matches only (engine == "meta"):
+        // the session-aware display name currently at `addr` and
+        // whether it is a synthesized fallback spelling — i.e. whether
+        // applyMetaRenames() may upgrade it to sigName. Both stay
+        // empty/false for .resig/.dcsg corpus rows.
+        QString currentName;
+        bool fallbackName = false;
     };
 
     // ---- SARIF findings (.reproj findings table + legacy comments) ----
@@ -379,6 +386,45 @@ public:
     // request's result is emitted. Returns 0 with no image.
     quint64 requestSigMatch(const QString& corpusPath);
 
+    // Async dc-funcmeta metadata-DB match (the GUI half of
+    // --meta-import): loads `dbPath` — a JSON-lines
+    // {"format":"dc-funcmeta","version":1} file (see
+    // apps/re-gui/src/MetaDb.hpp) — into a ResigBundle and matches it
+    // with the same dc::matchResig engine --meta-import uses. Hits are
+    // normalized to SigMatchRow (engine == "meta", sigName = the DB
+    // name), ambiguity-filtered exactly like
+    // src/cli/metadb.cpp's filterAmbiguousMetaHits (several entries
+    // tying at the top score with different names drop the address),
+    // then enriched on the GUI thread with the session-aware current
+    // name + fallbackName flag. Supersede-on-new-request like the
+    // other tagged kinds. Returns 0 with no image.
+    quint64 requestMetaMatch(const QString& dbPath);
+
+    // Applies meta-DB match rows as renames under the --meta-import
+    // fallback-only rule: a row's sigName lands ONLY when the current
+    // function name is a synthesized fallback ("entry", "sub_<hex>",
+    // "sub_0x<hex>", "sub_<dec>" matching the entry) — symbol/DWARF/
+    // --rename/session-override names always win. DB names in the
+    // generated namespace (isGeneratedSymbolName port) and names
+    // already taken by another function are skipped, first-come per
+    // address (rows arrive score-sorted). Each applied rename goes
+    // through renameFunction() — same ElfFile/session-override paths
+    // as Edit → Rename. Runs synchronously on the calling (GUI)
+    // thread; call WITHOUT holding queryLock_. Returns the applied
+    // count; `error` summarizes skips/failures, `renamed` (optional)
+    // collects the resolved entry addresses.
+    int applyMetaRenames(const QList<SigMatchRow>& rows, QString* error,
+                         QVector<dc::Addr>* renamed = nullptr);
+
+    // Async dc-funcmeta metadata-DB export (the GUI half of
+    // --meta-export): snapshots the session-aware function inventory,
+    // builds one resig pattern per function via dc::buildResigEntry
+    // (skipping fallback/generated names like metaExportableName),
+    // and writes the JSON-lines file. Session renames therefore flow
+    // into the DB the same way --reproj export carries analyst names.
+    // Supersede-on-new-request. Returns 0 with no image / empty path.
+    quint64 requestMetaExport(const QString& outPath);
+
     // Async BSim feature extraction for cross-image diffing: lifts
     // every inventoried function with the raw buildFunction pipeline
     // (same recipe as cli/diffcli.cpp — no IR passes) and extracts a
@@ -535,6 +581,17 @@ signals:
     void sigMatchFinished(const QString& corpusPath,
                           const QList<SigMatchRow>& rows,
                           const QString& error);
+    // dc-funcmeta match completion (see requestMetaMatch). Emitted
+    // only for the newest request; `ambiguous` counts addresses
+    // dropped by the multi-name top-score tie rule (rows is empty on
+    // load/match failure, which `error` describes).
+    void metaMatchFinished(const QString& dbPath,
+                           const QList<SigMatchRow>& rows, int ambiguous,
+                           const QString& error);
+    // dc-funcmeta export completion (see requestMetaExport). Emitted
+    // only for the newest request; `entries` is the written row count.
+    void metaExportFinished(const QString& outPath, bool ok,
+                            const QString& error, int entries);
     // BSim feature-set completion (see requestBsimFeatures). Emitted
     // only for the newest request; `set.error` carries failures.
     void bsimFeaturesFinished(const BsimFeatureSet& set);
@@ -629,6 +686,8 @@ private:
     quint64 lastCompareReq_ = 0;
     quint64 lastExportReq_ = 0;
     quint64 lastSigMatchReq_ = 0;
+    quint64 lastMetaMatchReq_ = 0;
+    quint64 lastMetaExportReq_ = 0;
     quint64 lastBsimReq_ = 0;
     quint64 lastFindingsReq_ = 0;
 

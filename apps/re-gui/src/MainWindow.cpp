@@ -72,6 +72,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             this, &MainWindow::onExportAllFinished);
     connect(controller_, &WorkspaceController::sigMatchFinished,
             this, &MainWindow::onSigMatchFinished);
+    connect(controller_, &WorkspaceController::metaMatchFinished,
+            this, &MainWindow::onMetaMatchFinished);
+    connect(controller_, &WorkspaceController::metaExportFinished,
+            this, &MainWindow::onMetaExportFinished);
     connect(controller_, &WorkspaceController::findingsFinished,
             this, &MainWindow::onFindingsFinished);
 
@@ -173,6 +177,12 @@ void MainWindow::buildUi() {
     addDockWidget(Qt::RightDockWidgetArea, sigDock_);
     connect(sigDock_, &SigDock::corpusMatchRequested,
             this, &MainWindow::onSigCorpusMatchRequested);
+    connect(sigDock_, &SigDock::metaMatchRequested,
+            this, &MainWindow::onMetaMatchRequested);
+    connect(sigDock_, &SigDock::applyMetaRequested,
+            this, &MainWindow::onApplyMetaNames);
+    connect(sigDock_, &SigDock::matchApplyRequested,
+            this, &MainWindow::onMatchApplyRequested);
     connect(sigDock_, &SigDock::matchActivated,
             this, &MainWindow::onSigMatchActivated);
 
@@ -224,6 +234,15 @@ void MainWindow::buildUi() {
     QAction* openAct = fileMenu->addAction(QStringLiteral("&Open…"));
     openAct->setShortcut(QKeySequence::Open);
     connect(openAct, &QAction::triggered, this, &MainWindow::onOpenImage);
+    fileMenu->addSeparator();
+    // Function-metadata DB export — the GUI half of --meta-export:
+    // resig masked patterns + session-aware names as dc-funcmeta
+    // JSON-lines, importable here or by the CLI's --meta-import.
+    QAction* metaExportAct = fileMenu->addAction(
+        QStringLiteral("Export Function &Metadata (.dc-funcmeta)…"));
+    metaExportAct->setObjectName(QStringLiteral("exportFunctionMetadata"));
+    connect(metaExportAct, &QAction::triggered, this,
+            &MainWindow::onExportMetaDb);
     fileMenu->addSeparator();
     QAction* exitAct = fileMenu->addAction(QStringLiteral("E&xit"));
     exitAct->setShortcut(QKeySequence::Quit);
@@ -1017,6 +1036,141 @@ int MainWindow::entropyRegionCount() const {
 void MainWindow::onSigMatchActivated(dc::Addr addr) {
     // Match rows are function entries — full activation path.
     onFunctionActivated(addr);
+}
+
+// ---- dc-funcmeta metadata DB ---------------------------------------------
+
+void MainWindow::onMetaMatchRequested(const QString& path) {
+    if (!controller_->hasImage() || path.isEmpty()) {
+        statusBar()->showMessage(
+            QStringLiteral("Metadata match needs a loaded image"),
+            5000);
+        return;
+    }
+    sigDock_->setNote(QStringLiteral("matching metadata DB %1…")
+                          .arg(QFileInfo(path).fileName()));
+    controller_->requestMetaMatch(path);
+}
+
+void MainWindow::onMetaMatchFinished(
+    const QString& dbPath,
+    const QList<WorkspaceController::SigMatchRow>& rows, int ambiguous,
+    const QString& error) {
+    Q_UNUSED(dbPath);
+    if (!error.isEmpty()) {
+        sigDock_->clearRows();
+        sigDock_->setNote(QStringLiteral("metadata match failed: %1")
+                              .arg(error));
+        statusBar()->showMessage(
+            QStringLiteral("Metadata match failed: %1").arg(error),
+            10000);
+        return;
+    }
+    sigDock_->setRows(rows);
+    if (ambiguous > 0)
+        sigDock_->setNote(sigDock_->rows().isEmpty()
+                              ? QStringLiteral(
+                                    "%1 ambiguous skipped")
+                                    .arg(ambiguous)
+                              : QStringLiteral(
+                                    "%1 match(es), %2 ambiguous skipped")
+                                    .arg(rows.size())
+                                    .arg(ambiguous));
+    statusBar()->showMessage(
+        QStringLiteral("Metadata match: %1 hit(s), %2 ambiguous skipped")
+            .arg(rows.size())
+            .arg(ambiguous),
+        5000);
+}
+
+void MainWindow::onApplyMetaNames() {
+    applyMetaRows(sigDock_->rows());
+}
+
+void MainWindow::onMatchApplyRequested(dc::Addr addr,
+                                       const QString& dbName) {
+    WorkspaceController::SigMatchRow r;
+    r.addr = addr;
+    r.sigName = dbName;
+    r.engine = QStringLiteral("meta");
+    applyMetaRows({r});
+}
+
+void MainWindow::applyMetaRows(
+    const QList<WorkspaceController::SigMatchRow>& rows) {
+    if (!controller_->hasImage() || rows.isEmpty()) {
+        statusBar()->showMessage(
+            QStringLiteral("Metadata apply needs a loaded image"),
+            5000);
+        return;
+    }
+    QString err;
+    QVector<dc::Addr> renamed;
+    const int applied =
+        controller_->applyMetaRenames(rows, &err, &renamed);
+    if (applied > 0) {
+        populateFunctionList();
+        // Refresh the views only when the ACTIVE function was renamed
+        // (same scope as renameFunctionAt's refresh).
+        const dc::Addr activeEntry =
+            controller_->functionEntryFor(activeAddr_);
+        if (activeEntry != 0 && renamed.contains(activeEntry)) {
+            controller_->requestDisasmFunction(activeAddr_);
+            controller_->requestDecompile(activeAddr_);
+            cfgView_->setFunction(activeAddr_);
+            refreshXrefs(activeAddr_);
+        }
+        statusBar()->showMessage(
+            QStringLiteral("Metadata apply: %1").arg(err), 8000);
+    } else {
+        statusBar()->showMessage(
+            QStringLiteral("Metadata apply: nothing renamed — %1")
+                .arg(err),
+            8000);
+    }
+}
+
+void MainWindow::onExportMetaDb() {
+    if (!controller_->hasImage()) {
+        statusBar()->showMessage(
+            QStringLiteral("Metadata export needs a loaded image"),
+            5000);
+        return;
+    }
+    const QString suggested =
+        QFileInfo(controller_->imagePath()).completeBaseName() +
+        QStringLiteral(".dc-funcmeta");
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("Export function metadata"), suggested,
+        QStringLiteral("dc-funcmeta DB (*.db *.jsonl *.txt);;"
+                       "All files (*)"));
+    if (path.isEmpty()) return;
+    sigDock_->setNote(QStringLiteral("exporting metadata to %1…")
+                          .arg(QFileInfo(path).fileName()));
+    if (controller_->requestMetaExport(path) == 0) {
+        statusBar()->showMessage(
+            QStringLiteral("Metadata export rejected"), 5000);
+    }
+}
+
+void MainWindow::onMetaExportFinished(const QString& outPath, bool ok,
+                                      const QString& error,
+                                      int entries) {
+    Q_UNUSED(outPath);
+    if (!ok) {
+        sigDock_->setNote(QStringLiteral("metadata export failed: %1")
+                              .arg(error));
+        statusBar()->showMessage(
+            QStringLiteral("Metadata export failed: %1").arg(error),
+            10000);
+        return;
+    }
+    sigDock_->setNote(QStringLiteral("metadata DB written: %1 entries")
+                          .arg(entries));
+    statusBar()->showMessage(
+        QStringLiteral("Exported %1 function signatures to metadata DB")
+            .arg(entries),
+        entries ? 8000 : 10000);
 }
 
 void MainWindow::onDiffStatus(const QString& text) {

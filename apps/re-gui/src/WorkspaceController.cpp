@@ -1,11 +1,14 @@
 #include "WorkspaceController.hpp"
 
+#include "MetaDb.hpp"
+
 #include "dc/arch_backend.hpp"
 #include "dc/cfg.hpp"
 #include "dc/elf.hpp"
 #include "dc/entropy.hpp"
 #include "dc/passes.hpp"
 #include "dc/resig.hpp"
+#include "dc/rpcproto.hpp"
 #include "dc/sig.hpp"
 
 #include <QFile>
@@ -17,6 +20,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <map>
@@ -24,6 +28,7 @@
 #include <thread>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -1874,6 +1879,349 @@ quint64 WorkspaceController::requestSigMatch(const QString& corpusPath) {
                     if (gen != queryGen_ || id != lastSigMatchReq_)
                         return;
                     emit sigMatchFinished(corpusPath, rows, err);
+                },
+                Qt::QueuedConnection);
+        }));
+    return id;
+}
+
+// ---- dc-funcmeta metadata DB (GUI half of --meta-import/export) ---------
+//
+// The .db format and its match/apply semantics live in src/cli/metadb.cpp
+// + heuristics.cpp, which are not linked into this target; MetaDb.hpp
+// reimplements the loader and the fallback/generated-name gates on libdc
+// primitives, and the code below mirrors runMetaImportMatch /
+// applySigHitNames / exportMetaTargets row-for-row.
+
+namespace {
+
+// Ports src/cli/metadb.cpp's filterAmbiguousMetaHits onto SigMatchRow:
+// rows arrive score-sorted (best first); an address whose TOP-scoring
+// hits carry more than one distinct DB name is dropped entirely —
+// every hit for it, weaker second matches included. `ambiguous` counts
+// the dropped addresses.
+QList<WorkspaceController::SigMatchRow>
+filterAmbiguousMetaRows(const QList<WorkspaceController::SigMatchRow>& rows,
+                        int& ambiguous) {
+    ambiguous = 0;
+    if (rows.isEmpty()) return rows;
+    // Group row indices by address, preserving first-appearance order.
+    std::map<dc::Addr, QList<int>> byAddr;
+    for (int i = 0; i < rows.size(); ++i) byAddr[rows[i].addr].append(i);
+    std::vector<char> drop(rows.size(), 0);
+    for (const auto& [addr, idxs] : byAddr) {
+        (void)addr;
+        const double top = rows[idxs.first()].score;
+        std::unordered_set<std::string> topNames;
+        for (int i : idxs) {
+            if (rows[i].score != top) break;  // sorted: rest are weaker
+            topNames.insert(rows[i].sigName.toUtf8().toStdString());
+        }
+        if (topNames.size() > 1) {
+            ++ambiguous;
+            for (int i : idxs) drop[i] = 1;
+        }
+    }
+    QList<WorkspaceController::SigMatchRow> kept;
+    kept.reserve(rows.size() - ambiguous);
+    for (int i = 0; i < rows.size(); ++i)
+        if (!drop[i]) kept.append(rows[i]);
+    return kept;
+}
+
+}  // namespace
+
+int WorkspaceController::applyMetaRenames(
+    const QList<SigMatchRow>& rows, QString* error,
+    QVector<dc::Addr>* renamed) {
+    if (error) error->clear();
+    if (renamed) renamed->clear();
+    if (!view_) {
+        if (error) *error = QStringLiteral("no image loaded");
+        return 0;
+    }
+    if (rows.isEmpty()) return 0;
+
+    // wanted: addr -> DB name; rows arrive score-sorted so the first
+    // entry per address is the best one (applySigHitNames' emplace
+    // rule). DB names in the generated namespace never apply — same
+    // gate as applySigHitNames.
+    std::unordered_map<dc::Addr, std::string> wanted;
+    for (const SigMatchRow& r : rows) {
+        const std::string name = r.sigName.toUtf8().toStdString();
+        if (name.empty()) continue;
+        if (funmeta::isGeneratedDbName(name) ||
+            funmeta::isGeneratedDbName(dc::sanitizeName(name)))
+            continue;
+        wanted.emplace(r.addr, name);
+    }
+    if (wanted.empty()) {
+        if (error) *error = QStringLiteral("no applicable DB names");
+        return 0;
+    }
+
+    // taken: names already present on any function stay taken — a DB
+    // name colliding with a live symbol is skipped rather than emitted
+    // twice (renameFallbackFunctions' rule). `used` dedupes two
+    // addresses wanting the same name, first-come.
+    std::unordered_set<std::string> taken;
+    std::unordered_set<std::string> used;
+    std::unordered_map<dc::Addr, QString> display;
+    for (const FunctionInfo& f : functions()) {
+        display.emplace(f.addr, f.name);
+        const std::string n = f.name.toUtf8().toStdString();
+        taken.insert(n);
+        taken.insert(dc::sanitizeName(n));
+    }
+
+    int applied = 0, keptExplicit = 0, skipped = 0;
+    std::unordered_set<dc::Addr> done;
+    for (const SigMatchRow& r : rows) {
+        if (done.count(r.addr)) continue;
+        const auto wit = wanted.find(r.addr);
+        if (wit == wanted.end()) continue;
+        done.insert(r.addr);
+
+        const dc::Addr entry = functionEntryFor(r.addr);
+        if (entry == 0) {
+            ++skipped;
+            continue;
+        }
+        const auto nit = display.find(entry);
+        const std::string curName =
+            (nit != display.end() ? nit->second : QString())
+                .toUtf8()
+                .toStdString();
+        // Fallback-only gate: explicit names — symbol table, DWARF,
+        // --rename, session overrides — always win over a DB match.
+        if (!funmeta::isFallbackFuncName(curName, entry)) {
+            ++keptExplicit;
+            continue;
+        }
+        const std::string& name = wit->second;
+        const std::string san = dc::sanitizeName(name);
+        if (!isValidSymbolName(QString::fromUtf8(name.c_str())) ||
+            used.count(name) || used.count(san) || taken.count(name) ||
+            taken.count(san)) {
+            ++skipped;
+            continue;
+        }
+        QString rerr;
+        if (!renameFunction(entry, QString::fromUtf8(name.c_str()),
+                            &rerr)) {
+            ++skipped;
+            continue;
+        }
+        used.insert(name);
+        used.insert(san);
+        ++applied;
+        if (renamed) renamed->append(entry);
+    }
+    if (error) {
+        *error = QStringLiteral(
+                     "%1 renamed, %2 kept (explicit names), %3 skipped")
+                     .arg(applied)
+                     .arg(keptExplicit)
+                     .arg(skipped);
+    }
+    return applied;
+}
+
+quint64 WorkspaceController::requestMetaMatch(const QString& dbPath) {
+    if (!view_ || dbPath.isEmpty()) return 0;
+    const quint64 id = ++nextQueryId_;
+    const quint64 gen = queryGen_;
+    lastMetaMatchReq_ = id;
+    queryPool_.start(new QueryJob(
+        [this, dbPath, id, gen]() {
+            QList<SigMatchRow> rows;
+            int ambiguous = 0;
+            QString err;
+            {
+                QReadLocker locker(&queryLock_);
+                // dc-funcmeta v1 JSON-lines -> ResigBundle (MetaDb.hpp
+                // mirrors src/cli/metadb.cpp's loadMetaDbFile).
+                auto bundle =
+                    funmeta::loadFuncMetaDb(dbPath.toStdString());
+                if (!bundle) {
+                    err = QString::fromUtf8(bundle.error.c_str());
+                } else {
+                    // Same engine --meta-import drives via
+                    // matchSigCorpusAny; tailRefs are always empty in
+                    // meta DBs so useTailRefs is a no-op kept for
+                    // parity.
+                    dc::ResigMatchOptions opt;
+                    opt.useTailRefs = true;
+                    auto matches =
+                        dc::matchResig(*view_, *bundle, opt);
+                    if (!matches) {
+                        err = QString::fromUtf8(matches.error.c_str());
+                    } else {
+                        QList<SigMatchRow> raw;
+                        raw.reserve(static_cast<int>(matches->size()));
+                        for (const dc::ResigMatch& m : *matches) {
+                            SigMatchRow r;
+                            r.score = m.score;
+                            r.addr = m.addr;
+                            r.funcName = QString::fromUtf8(
+                                m.funcName.c_str());
+                            if (r.funcName.isEmpty()) {
+                                r.funcName = QStringLiteral("sub_0x%1")
+                                                 .arg(m.addr, 0, 16);
+                            }
+                            r.sigName = QString::fromUtf8(
+                                (m.entry < bundle->entries.size()
+                                     ? bundle->entries[m.entry].name
+                                     : std::string("?"))
+                                    .c_str());
+                            r.engine = QStringLiteral("meta");
+                            r.tailHits = m.tailHits;
+                            r.tailTotal = m.tailTotal;
+                            raw.append(r);
+                        }
+                        rows = filterAmbiguousMetaRows(raw, ambiguous);
+                    }
+                }
+            }
+            QMetaObject::invokeMethod(
+                this,
+                [this, dbPath, id, gen, rows = std::move(rows),
+                 ambiguous, err = std::move(err)]() mutable {
+                    if (gen != queryGen_ || id != lastMetaMatchReq_)
+                        return;
+                    // Enrich on the GUI thread with the session-aware
+                    // display name (rename overrides applied) and the
+                    // fallback-only flag applyMetaRenames will re-check.
+                    if (err.isEmpty() && !rows.isEmpty()) {
+                        std::unordered_map<dc::Addr, QString> names;
+                        for (const FunctionInfo& f : functions())
+                            names.emplace(f.addr, f.name);
+                        for (SigMatchRow& r : rows) {
+                            const auto it = names.find(r.addr);
+                            if (it == names.end()) continue;
+                            r.currentName = it->second;
+                            r.fallbackName = funmeta::isFallbackFuncName(
+                                it->second.toUtf8().toStdString(), r.addr);
+                        }
+                    }
+                    emit metaMatchFinished(dbPath, rows, ambiguous, err);
+                },
+                Qt::QueuedConnection);
+        }));
+    return id;
+}
+
+quint64 WorkspaceController::requestMetaExport(const QString& outPath) {
+    if (!view_ || outPath.isEmpty()) return 0;
+    const quint64 id = ++nextQueryId_;
+    const quint64 gen = queryGen_;
+    lastMetaExportReq_ = id;
+
+    // Snapshot the session-aware inventory on the GUI thread (same
+    // dedup-by-entry rule as requestDecompileAll) so the DB carries
+    // session renames/overrides and the worker never walks view_
+    // outside a read hold.
+    QList<FunctionInfo> funcs = functions();
+    {
+        std::set<dc::Addr> seen;
+        QList<FunctionInfo> uniq;
+        uniq.reserve(funcs.size());
+        for (const FunctionInfo& f : funcs) {
+            if (seen.insert(f.addr).second) uniq.append(f);
+        }
+        funcs = std::move(uniq);
+    }
+    if (funcs.isEmpty()) return 0;
+
+    queryPool_.start(new QueryJob(
+        [this, funcs = std::move(funcs), outPath, id, gen]() mutable {
+            int entries = 0, failed = 0;
+            QString err;
+            {
+                QReadLocker locker(&queryLock_);
+                // One buildResigEntry per target keeps entry<->target
+                // pairing exact (the multi-target buildResig overload
+                // skips failures and would misalign provenance) — same
+                // recipe as exportMetaTargets in src/cli/metadb.cpp.
+                std::vector<dc::ResigEntry> built;
+                std::vector<dc::Addr> addrs;
+                std::vector<quint64> sizes;
+                built.reserve(funcs.size());
+                addrs.reserve(funcs.size());
+                sizes.reserve(funcs.size());
+                for (const FunctionInfo& f : funcs) {
+                    const std::string name =
+                        f.name.toUtf8().toStdString();
+                    if (!funmeta::metaExportableName(name, f.addr))
+                        continue;
+                    auto e = dc::buildResigEntry(*view_, f.addr, name);
+                    if (!e) {
+                        ++failed;
+                        continue;
+                    }
+                    built.push_back(std::move(e.value));
+                    addrs.push_back(f.addr);
+                    sizes.push_back(f.size);
+                }
+                entries = static_cast<int>(built.size());
+
+                // JSON-lines codec identical to --meta-export:
+                // header line then one row per entry. tailRefs are
+                // positional within a source bundle and are not
+                // carried (documented format limitation).
+                std::ofstream out(outPath.toStdString(),
+                                  std::ios::binary | std::ios::trunc);
+                if (!out) {
+                    err = QStringLiteral("cannot write %1")
+                              .arg(outPath);
+                } else {
+                    dc::Json header = dc::Json::objectV();
+                    header.set("format",
+                               dc::Json::stringV("dc-funcmeta"));
+                    header.set("version", dc::Json::numberV(1));
+                    out << dc::jsonDump(header) << "\n";
+                    for (size_t i = 0; i < built.size(); ++i) {
+                        const dc::ResigEntry& e = built[i];
+                        dc::Json row = dc::Json::objectV();
+                        row.set("name", dc::Json::stringV(e.name));
+                        char addrBuf[24];
+                        std::snprintf(
+                            addrBuf, sizeof(addrBuf), "0x%llx",
+                            static_cast<unsigned long long>(addrs[i]));
+                        row.set("addr", dc::Json::stringV(addrBuf));
+                        row.set("size", dc::Json::numberV(
+                                         static_cast<double>(sizes[i])));
+                        row.set("arch", dc::Json::numberV(
+                                         static_cast<double>(
+                                             static_cast<uint8_t>(
+                                                 e.arch))));
+                        row.set("crc", dc::Json::numberV(e.crc));
+                        row.set("pat", dc::Json::stringV(
+                                         funmeta::hexEncode(e.bytes)));
+                        row.set("mask", dc::Json::stringV(
+                                         funmeta::hexEncode(e.mask)));
+                        out << dc::jsonDump(row) << "\n";
+                    }
+                    if (!out)
+                        err = QStringLiteral("write failed on %1")
+                                  .arg(outPath);
+                }
+                // Honest degradation: an image whose every pattern
+                // build failed is a failure, not an empty DB.
+                if (err.isEmpty() && entries == 0 && failed > 0)
+                    err = QStringLiteral(
+                        "no signatures produced (%1 build failures)")
+                              .arg(failed);
+            }
+            QMetaObject::invokeMethod(
+                this,
+                [this, outPath, id, gen, entries,
+                 err = std::move(err)]() mutable {
+                    if (gen != queryGen_ || id != lastMetaExportReq_)
+                        return;
+                    if (!err.isEmpty()) entries = 0;
+                    emit metaExportFinished(outPath, err.isEmpty(),
+                                            err, entries);
                 },
                 Qt::QueuedConnection);
         }));

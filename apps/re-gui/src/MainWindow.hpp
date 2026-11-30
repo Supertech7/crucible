@@ -193,6 +193,20 @@ private slots:
                                 rows,
                             const QString& error);
     void onSigMatchActivated(dc::Addr addr);
+    // dc-funcmeta metadata DB (Signatures dock "Match Meta DB…" +
+    // File → Export Function Metadata…): async match completion,
+    // fallback-only rename apply (batch + per-row context menu), and
+    // the export completion.
+    void onMetaMatchRequested(const QString& path);
+    void onMetaMatchFinished(
+        const QString& dbPath,
+        const QList<WorkspaceController::SigMatchRow>& rows,
+        int ambiguous, const QString& error);
+    void onApplyMetaNames();
+    void onMatchApplyRequested(dc::Addr addr, const QString& dbName);
+    void onExportMetaDb();
+    void onMetaExportFinished(const QString& outPath, bool ok,
+                              const QString& error, int entries);
     void onDiffComparePair(dc::Addr a, dc::Addr b);
     void onDiffStatus(const QString& text);
     // Findings dock row jump (finding's anchor address).
@@ -211,6 +225,10 @@ private:
     void buildUi();
     void populateFunctionList();
     void refreshXrefs(dc::Addr addr);
+    // Shared tail of the metadata-apply paths (batch button + per-row
+    // context menu): runs WorkspaceController::applyMetaRenames and
+    // refreshes the docks/views a rename invalidates.
+    void applyMetaRows(const QList<WorkspaceController::SigMatchRow>& rows);
     // Resolves user input for Compare Function…: hex address (0x… or
     // plain hex) wins, then exact function-name match, then a unique
     // substring match. Returns 0 when nothing resolves.

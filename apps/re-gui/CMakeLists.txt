@@ -73,6 +73,13 @@ target_sources(re-gui PRIVATE src/DiffDock.cpp)
 # WorkspaceController::requestSigMatch).
 target_sources(re-gui PRIVATE src/EntropyDock.cpp src/SigDock.cpp)
 
+# dc-funcmeta metadata DB (the GUI half of --meta-export/--meta-import):
+# JSON-lines loader + fallback/generated-name gates on libdc primitives
+# (src/cli/metadb.cpp + heuristics.cpp are not linked here). Consumed by
+# WorkspaceController::requestMetaMatch/requestMetaExport/
+# applyMetaRenames and the SigDock "Match Meta DB…"/"Apply Names" UI.
+target_sources(re-gui PRIVATE src/MetaDb.cpp)
+
 # Findings dock: SARIF results re-parsed from "[sarif:...]" comments in
 # a .reproj database (WorkspaceController::sarifFindings; the CLI's
 # --sarif-in import is the writer).

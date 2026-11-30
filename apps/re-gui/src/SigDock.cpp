@@ -6,6 +6,7 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QPushButton>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -15,7 +16,10 @@ SigDock::SigDock(QWidget* parent)
       table_(new QTableWidget),
       filter_(new QLineEdit),
       note_(new QLabel),
-      matchBtn_(new QPushButton(QStringLiteral("Match Corpus…"))) {
+      matchBtn_(new QPushButton(QStringLiteral("Match Corpus…"))),
+      metaBtn_(new QPushButton(QStringLiteral("Match Meta DB…"))),
+      applyBtn_(new QPushButton(
+          QStringLiteral("Apply Names (fallback only)"))) {
     setObjectName(QStringLiteral("SigDock"));
 
     auto* box = new QWidget(this);
@@ -26,6 +30,8 @@ SigDock::SigDock(QWidget* parent)
     auto* toolbar = new QHBoxLayout;
     toolbar->setContentsMargins(0, 0, 0, 0);
     toolbar->addWidget(matchBtn_);
+    toolbar->addWidget(metaBtn_);
+    toolbar->addWidget(applyBtn_);
     toolbar->addWidget(note_, 1);
     layout->addLayout(toolbar);
 
@@ -48,11 +54,20 @@ SigDock::SigDock(QWidget* parent)
     table_->verticalHeader()->setVisible(false);
     table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table_->setContextMenuPolicy(Qt::CustomContextMenu);
     table_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     table_->setAlternatingRowColors(true);
+    applyBtn_->setEnabled(false);
+    applyBtn_->setToolTip(QStringLiteral(
+        "Rename functions to the matched metadata-DB names. Only "
+        "synthesized fallback names (sub_*/entry) are upgraded — "
+        "symbol, DWARF and analyst names always win."));
 
     connect(matchBtn_, &QPushButton::clicked, this,
             &SigDock::pickCorpus);
+    connect(metaBtn_, &QPushButton::clicked, this, &SigDock::pickMetaDb);
+    connect(applyBtn_, &QPushButton::clicked, this,
+            &SigDock::applyMetaRequested);
     connect(filter_, &QLineEdit::textChanged, this,
             [this](const QString&) { applyFilter(); });
     connect(table_, &QTableWidget::itemDoubleClicked, this,
@@ -67,6 +82,8 @@ SigDock::SigDock(QWidget* parent)
             emit matchActivated(
                 item->data(Qt::UserRole).value<dc::Addr>());
     });
+    connect(table_, &QTableWidget::customContextMenuRequested, this,
+            &SigDock::showRowMenu);
 }
 
 void SigDock::pickCorpus() {
@@ -77,8 +94,46 @@ void SigDock::pickCorpus() {
     if (!path.isEmpty()) emit corpusMatchRequested(path);
 }
 
+void SigDock::pickMetaDb() {
+    const QString path = QFileDialog::getOpenFileName(
+        this, QStringLiteral("Match function metadata DB"), QString(),
+        QStringLiteral("dc-funcmeta DB (*.db *.jsonl *.json *.txt);;"
+                       "All files (*)"));
+    if (!path.isEmpty()) emit metaMatchRequested(path);
+}
+
+void SigDock::showRowMenu(const QPoint& pos) {
+    QTableWidgetItem* item = table_->itemAt(pos);
+    if (!item) return;
+    const int row = item->row();
+    const dc::Addr addr =
+        table_->item(row, 0)->data(Qt::UserRole).value<dc::Addr>();
+    const QString sigName =
+        table_->item(row, 2) ? table_->item(row, 2)->text() : QString();
+    const QString engine =
+        table_->item(row, 3) ? table_->item(row, 3)->text() : QString();
+
+    QMenu menu(this);
+    QAction* jump = menu.addAction(QStringLiteral("Jump to function"));
+    QAction* apply = nullptr;
+    if (engine == QLatin1String("meta") && !sigName.isEmpty()) {
+        // Per-row apply is offered for every meta row; the controller
+        // re-checks the fallback-only gate, so explicit names are kept
+        // even when the action is visible.
+        apply = menu.addAction(
+            QStringLiteral("Rename to '%1' (fallback only)").arg(sigName));
+    }
+    QAction* chosen = menu.exec(table_->viewport()->mapToGlobal(pos));
+    if (chosen == jump) {
+        emit matchActivated(addr);
+    } else if (apply && chosen == apply) {
+        emit matchApplyRequested(addr, sigName);
+    }
+}
+
 void SigDock::setRows(
     const QList<WorkspaceController::SigMatchRow>& rows) {
+    rows_ = rows;
     table_->setUpdatesEnabled(false);
     table_->setRowCount(rows.size());
     int r = 0;
@@ -96,7 +151,15 @@ void SigDock::setRows(
         table_->setItem(r, 2, new QTableWidgetItem(m.sigName));
         table_->setItem(r, 3, new QTableWidgetItem(m.engine));
         QString detail;
-        if (m.engine == QLatin1String("dcsg")) {
+        if (m.engine == QLatin1String("meta")) {
+            // Metadata rows carry the session-aware current name;
+            // non-fallback names are kept by applyMetaRenames().
+            detail = m.fallbackName
+                         ? QStringLiteral("was: %1 → apply ok")
+                               .arg(m.currentName)
+                         : QStringLiteral("was: %1 (kept)")
+                               .arg(m.currentName);
+        } else if (m.engine == QLatin1String("dcsg")) {
             detail = QStringLiteral("cov %1 · %2 tok")
                          .arg(m.coverage, 0, 'f', 2)
                          .arg(m.matchedTokens);
@@ -112,7 +175,18 @@ void SigDock::setRows(
     setNote(rows.isEmpty()
                 ? QStringLiteral("no signature matches")
                 : QStringLiteral("%1 match(es)").arg(rows.size()));
+    refreshApplyState();
     applyFilter();
+}
+
+void SigDock::refreshApplyState() {
+    bool any = false;
+    for (const auto& m : rows_)
+        if (m.engine == QLatin1String("meta") && !m.sigName.isEmpty()) {
+            any = true;
+            break;
+        }
+    applyBtn_->setEnabled(any);
 }
 
 void SigDock::setNote(const QString& note) {
@@ -121,9 +195,11 @@ void SigDock::setNote(const QString& note) {
 }
 
 void SigDock::clearRows() {
+    rows_.clear();
     table_->setRowCount(0);
     filter_->clear();
     note_->clear();
+    applyBtn_->setEnabled(false);
 }
 
 int SigDock::rowCount() const { return table_->rowCount(); }
