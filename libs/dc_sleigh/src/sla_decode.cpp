@@ -2855,6 +2855,120 @@ ExprPtr liftExpr(LiftCtx& cx, int opcode,
                     " (no rounding-mode IR op)");
             cx.failed = true;
             return nullptr;
+        case 64: {   // CAST: type-only cast (PcodeOp "Cast from one
+                     // type to another"). The IR is typeless, so the
+                     // bit-level meaning is "the input varnode's value
+                     // reinterpreted at the output varnode's width":
+                     // truncate when the input is wider, plain copy
+                     // otherwise. (CAST is not emitted by .slaspec
+                     // syntax; it appears only via internal templates.)
+            if (!need(1)) return nullptr;
+            ExprPtr v = cx.varExpr(in[0], dstSize);
+            uint32_t inBits = in[0].size > 0
+                                  ? (uint32_t)in[0].size * 8 : 0;
+            uint32_t outBits = dstSize * 8;
+            if (outBits != 0 && inBits > outBits)
+                return Expr::makeExtract(std::move(v), 0,
+                                         (int)outBits);
+            return v;
+        }
+        case 67: {   // SEGMENTOP(spaceid, segment, offset-ptr): Ghidra's
+                     // PrintC::opSegmentOp renders the op as just input
+                     // 2 — the offset pointer; the segment selector has
+                     // no meaning in the flat IR address space.
+            if (!need(3)) return nullptr;
+            cx.diag("SEGMENTOP segment qualifier has no IR "
+                    "representation — lifted as the offset pointer");
+            return cx.varExpr(in[2], dstSize);
+        }
+        case 70: {   // INSERT(container, value, bitPos, bitSize):
+                     // out = (container & ~mask) | ((value & lsbMask)
+                     //                            << bitPos), verified
+                     // against Ghidra bitfield.cc setInsertInputs +
+                     // expression.cc InsertExpression::getRangeMask.
+                     // in[2]/in[3] are const varnodes whose OFFSET
+                     // carries the bit position / bit count.
+            if (!need(4)) return nullptr;
+            if (in[2].spaceUnique != 0 || in[3].spaceUnique != 0) {
+                cx.diag("INSERT bit position/size is not constant");
+                cx.failed = true;
+                return nullptr;
+            }
+            const uint32_t lo = (uint32_t)in[2].offset;
+            const uint32_t sz = (uint32_t)in[3].offset;
+            uint32_t total = dstSize * 8;
+            if (total == 0 && in[0].size > 0)
+                total = (uint32_t)in[0].size * 8;
+            if (sz == 0 || total == 0 || total > 0xffff ||
+                lo > total || sz > total - lo) {
+                cx.diag("INSERT bit geometry out of range");
+                cx.failed = true;
+                return nullptr;
+            }
+            ExprPtr cont = cx.varExpr(in[0], dstSize);
+            ExprPtr val = cx.varExpr(in[1], dstSize);
+            // Inserted field: low `sz` bits of the value.
+            ExprPtr ins =
+                Expr::makeExtract(std::move(val), 0, (int)sz);
+            const uint32_t hiLo = lo + sz;
+            ExprPtr mid;
+            if (total - hiLo != 0) {
+                mid = Expr::makeConcat(
+                    Expr::makeExtract(cont, (int)hiLo,
+                                      (int)(total - hiLo)),
+                    std::move(ins));
+            } else {
+                mid = std::move(ins);
+            }
+            if (lo != 0) {
+                return Expr::makeConcat(
+                    std::move(mid),
+                    Expr::makeExtract(cont, 0, (int)lo));
+            }
+            return mid;
+        }
+        case 71: case 74: {   // ZPULL / SPULL(container, bitPos, bitSize)
+                     // Bit-field pull: extract `bitSize` bits at
+                     // `bitPos` from the container. in[1]/in[2] are
+                     // const varnodes whose OFFSET carries pos/size
+                     // (bitfield.cc applyRecord: newConstant(4,pos),
+                     // newConstant(4,numBits)). ZPULL zero-extends the
+                     // field to the output width; SPULL is the SIGNED
+                     // variant (bitfield.cc:1464 picks SPULL iff the
+                     // bitfield type is TYPE_INT).
+            if (!need(3)) return nullptr;
+            if (in[1].spaceUnique != 0 || in[2].spaceUnique != 0) {
+                cx.diag(std::string(cx.spec.pcodeOpName(opcode)) +
+                        " bit position/size is not constant");
+                cx.failed = true;
+                return nullptr;
+            }
+            const uint32_t lo = (uint32_t)in[1].offset;
+            const uint32_t sz = (uint32_t)in[2].offset;
+            const uint32_t dstBits = dstSize * 8;
+            const uint32_t contBits =
+                in[0].size > 0 ? (uint32_t)in[0].size * 8 : 0;
+            if (sz == 0 || dstBits == 0 || dstBits > 0xffff ||
+                lo > contBits || sz > contBits - lo) {
+                cx.diag(std::string(cx.spec.pcodeOpName(opcode)) +
+                        " bit geometry out of range");
+                cx.failed = true;
+                return nullptr;
+            }
+            ExprPtr field = Expr::makeExtract(cx.varExpr(in[0], dstSize),
+                                             (int)lo, (int)sz);
+            if (dstBits > sz) {
+                return opcode == 71
+                           ? Expr::makeZeroExt(std::move(field),
+                                               (int)dstBits)
+                           : Expr::makeSignExt(std::move(field),
+                                               (int)dstBits);
+            }
+            if (dstBits < sz)
+                return Expr::makeExtract(std::move(field), 0,
+                                         (int)dstBits);
+            return field;
+        }
         default:
             cx.diag(std::string("unsupported p-code op ") +
                     (cx.spec.pcodeOpName(opcode)

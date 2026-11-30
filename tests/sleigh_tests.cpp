@@ -3369,9 +3369,9 @@ std::string makeSlaPackedDecode() {
     }
     w.close(kSubtableSym);
 
-    // subtable "instruction": six ctors + terminal decision on word0.
+    // subtable "instruction": eleven ctors + terminal decision on word0.
     w.open(kSubtableSym); w.attrU(kAId, kSymInstruction);
-    w.attrU(kANumCt, 6);
+    w.attrU(kANumCt, 11);
     // Shared operand triple: dst(0), src(1), imm(2).
     auto ctorHead = [&](const char* name) {
         w.open(kConstructor); w.attrU(kAParent, kSymInstruction);
@@ -3530,7 +3530,83 @@ std::string makeSlaPackedDecode() {
         w.close(kConstructTpl);
         w.close(kConstructor);
     }
-    {   // instruction decision: terminal, six pattern pairs
+    // Shared two-operand head for the extension ctors: dst(0), src(1).
+    auto ctorHead2 = [&](const char* name) {
+        w.open(kConstructor); w.attrU(kAParent, kSymInstruction);
+        w.attrS(kALength, 4);
+        w.open(kOper); w.attrU(kAId, kSymDst); w.close(kOper);
+        w.open(kOper); w.attrU(kAId, kSymSrc); w.close(kOper);
+        w.open(kPrint); w.attrStr(kAPiece, name); w.close(kPrint);
+    };
+    {   // ctor 6 "cast": rD(4B) = CAST(rS) — input wider than output
+        // exercises the truncate-to-output-width path. insn 0x0000000F.
+        ctorHead2("cast");
+        w.open(kConstructTpl);
+        opTpl(w, 64 /*CAST*/, true, [&] {
+            vnTpl(w, kRegsSpace, 0, 0, 4, true);   // out = rD, size 4
+            vnTpl(w, kRegsSpace, 1, 0, 8, true);   // in = rS, size 8
+        });
+        w.close(kConstructTpl);
+        w.close(kConstructor);
+    }
+    {   // ctor 7 "ins": rD = INSERT(rS, 0xFF, bitpos=4, bitsize=12)
+        // in0=container rS(8B), in1=value const 0xFF, in2=pos const 4,
+        // in3=size const 12 — all const offsets per Ghidra
+        // bitfield.cc setInsertInputs. insn 0x00000010.
+        ctorHead2("ins");
+        w.open(kConstructTpl);
+        opTpl(w, 70 /*INSERT*/, true, [&] {
+            vnTpl(w, kRegsSpace, 0, 0, 8, true);   // out = rD
+            vnTpl(w, kRegsSpace, 1, 0, 8, true);   // in0 = rS container
+            vnTpl(w, 0, -1, 0xFF, 8, false);       // in1 = value const
+            vnTpl(w, 0, -1, 4, 4, false);          // in2 = bit pos const
+            vnTpl(w, 0, -1, 12, 4, false);         // in3 = bit size const
+        });
+        w.close(kConstructTpl);
+        w.close(kConstructor);
+    }
+    {   // ctor 8 "zpull": rD = ZPULL(rS, pos=4, nbits=12) — unsigned
+        // bit-field pull, zero-extended to the 8-byte output.
+        // insn 0x00000011.
+        ctorHead2("zpull");
+        w.open(kConstructTpl);
+        opTpl(w, 71 /*ZPULL*/, true, [&] {
+            vnTpl(w, kRegsSpace, 0, 0, 8, true);   // out = rD
+            vnTpl(w, kRegsSpace, 1, 0, 8, true);   // in0 = rS container
+            vnTpl(w, 0, -1, 4, 4, false);          // in1 = bit pos const
+            vnTpl(w, 0, -1, 12, 4, false);         // in2 = bit size const
+        });
+        w.close(kConstructTpl);
+        w.close(kConstructor);
+    }
+    {   // ctor 9 "spull": rD = SPULL(rS, pos=4, nbits=12) — signed
+        // bit-field pull, sign-extended. insn 0x00000012.
+        ctorHead2("spull");
+        w.open(kConstructTpl);
+        opTpl(w, 74 /*SPULL*/, true, [&] {
+            vnTpl(w, kRegsSpace, 0, 0, 8, true);   // out = rD
+            vnTpl(w, kRegsSpace, 1, 0, 8, true);   // in0 = rS container
+            vnTpl(w, 0, -1, 4, 4, false);          // in1 = bit pos const
+            vnTpl(w, 0, -1, 12, 4, false);         // in2 = bit size const
+        });
+        w.close(kConstructTpl);
+        w.close(kConstructor);
+    }
+    {   // ctor 10 "seg": rD = SEGMENTOP(spaceid, segment, rS) — lifts
+        // to a copy of the offset pointer + non-fatal diagnostic.
+        // insn 0x00000013.
+        ctorHead2("seg");
+        w.open(kConstructTpl);
+        opTpl(w, 67 /*SEGMENTOP*/, true, [&] {
+            vnTpl(w, kRegsSpace, 0, 0, 8, true);   // out = rD
+            vnTpl(w, 0, -1, 2, 4, false);          // in0 = spaceid const
+            vnTpl(w, 0, -1, 0x33, 4, false);       // in1 = segment const
+            vnTpl(w, kRegsSpace, 1, 0, 8, true);   // in2 = ptr = rS
+        });
+        w.close(kConstructTpl);
+        w.close(kConstructor);
+    }
+    {   // instruction decision: terminal, eleven pattern pairs
         w.open(kDecision);
         w.open(kPair); w.attrU(kAId, 0);
         instructPatWord(w, 0x11223344u); w.close(kPair);
@@ -3544,6 +3620,16 @@ std::string makeSlaPackedDecode() {
         instructPatWord(w, 0x0000000Du); w.close(kPair);
         w.open(kPair); w.attrU(kAId, 5);
         instructPatWord(w, 0x0000000Eu); w.close(kPair);
+        w.open(kPair); w.attrU(kAId, 6);
+        instructPatWord(w, 0x0000000Fu); w.close(kPair);
+        w.open(kPair); w.attrU(kAId, 7);
+        instructPatWord(w, 0x00000010u); w.close(kPair);
+        w.open(kPair); w.attrU(kAId, 8);
+        instructPatWord(w, 0x00000011u); w.close(kPair);
+        w.open(kPair); w.attrU(kAId, 9);
+        instructPatWord(w, 0x00000012u); w.close(kPair);
+        w.open(kPair); w.attrU(kAId, 10);
+        instructPatWord(w, 0x00000013u); w.close(kPair);
         w.close(kDecision);
     }
     w.close(kSubtableSym);
@@ -3571,7 +3657,7 @@ void testSlaDecodeSpec() {
     const dc::sleigh::SlaDecodedSpec& s = spec.value;
     CHECK(s.rootSubtable != nullptr);
     CHECK(s.rootSubtable && s.rootSubtable->name == "instruction");
-    CHECK(s.rootSubtable && s.rootSubtable->ctors.size() == 6);
+    CHECK(s.rootSubtable && s.rootSubtable->ctors.size() == 11);
     CHECK(s.rootSubtable && s.rootSubtable->hasDecision);
     // Spaces: const(0), other(1), ram(1->overwritten? see note), regs(2),
     // unique(0x2000). The ram/other unique-1 collision is a fixture
@@ -3869,6 +3955,202 @@ void testSlaDecodeSpec() {
             CHECK(lr.ok);
             for (const auto& m : lr.diagnostics)
                 CHECK(m.find("address space") == std::string::npos);
+        }
+    }
+
+    // ---- instruction 7: 0x0000000F -> "cast" (CAST=64) ----
+    {
+        uint8_t bytes[4] = {0x00, 0x00, 0x00, 0x0F};
+        dc::sleigh::SlaInsnInput in;
+        in.bytes = std::span<const uint8_t>(bytes, 4);
+        in.pc = 0x8000;
+        auto d = dc::sleigh::decodeSlaInstruction(s, in);
+        CHECK(d.ok);
+        if (d.ok) {
+            const auto& di = d.value;
+            CHECK(di.mnemonic.find("cast") != std::string::npos);
+            CHECK(di.ops.size() == 1);
+            if (!di.ops.empty()) CHECK(di.ops[0].opcode == 64);
+            auto lr = dc::sleigh::liftSlaPcode(s, di, 0x8000, di.length);
+            CHECK(lr.ok);
+            // rD(4B) = Extract(rS, 0, 32): input (8B) wider than the
+            // 4-byte output varnode -> truncate.
+            CHECK(lr.insn.stmts.size() == 1);
+            if (lr.insn.stmts.size() == 1 &&
+                lr.insn.stmts[0].value &&
+                lr.insn.stmts[0].value->kind == dc::Expr::Kind::Extract) {
+                const auto& e = *lr.insn.stmts[0].value;
+                CHECK(e.loBit == 0);
+                CHECK(e.bits == 32);
+                CHECK(e.lhs && e.lhs->kind == dc::Expr::Kind::Reg);
+            } else {
+                CHECK(false);
+            }
+        } else {
+            std::fprintf(stderr, "decode insn7 (cast) failed: %s\n",
+                         d.error.c_str());
+        }
+    }
+
+    // ---- instruction 8: 0x00000010 -> "ins" (INSERT=70) ----
+    {
+        uint8_t bytes[4] = {0x00, 0x00, 0x00, 0x10};
+        dc::sleigh::SlaInsnInput in;
+        in.bytes = std::span<const uint8_t>(bytes, 4);
+        in.pc = 0x9000;
+        auto d = dc::sleigh::decodeSlaInstruction(s, in);
+        CHECK(d.ok);
+        if (d.ok) {
+            const auto& di = d.value;
+            CHECK(di.mnemonic.find("ins") != std::string::npos);
+            CHECK(di.ops.size() == 1);
+            if (!di.ops.empty()) {
+                CHECK(di.ops[0].opcode == 70);
+                CHECK(di.ops[0].in.size() == 4);
+            }
+            auto lr = dc::sleigh::liftSlaPcode(s, di, 0x9000, di.length);
+            CHECK(lr.ok);
+            // rD = Concat( Concat( Extract(rS,16,48),
+            //                       Extract(0xFF,0,12) ),
+            //                  Extract(rS,0,4) )
+            CHECK(lr.insn.stmts.size() == 1);
+            const dc::Expr* e =
+                lr.insn.stmts.empty() ? nullptr
+                                      : lr.insn.stmts[0].value.get();
+            CHECK(e && e->kind == dc::Expr::Kind::Concat);
+            if (e && e->kind == dc::Expr::Kind::Concat) {
+                CHECK(e->rhs && e->rhs->kind == dc::Expr::Kind::Extract);
+                if (e->rhs && e->rhs->kind == dc::Expr::Kind::Extract) {
+                    CHECK(e->rhs->loBit == 0);
+                    CHECK(e->rhs->bits == 4);
+                }
+                CHECK(e->lhs && e->lhs->kind == dc::Expr::Kind::Concat);
+                if (e->lhs && e->lhs->kind == dc::Expr::Kind::Concat) {
+                    CHECK(e->lhs->lhs &&
+                          e->lhs->lhs->kind == dc::Expr::Kind::Extract);
+                    if (e->lhs->lhs &&
+                        e->lhs->lhs->kind == dc::Expr::Kind::Extract) {
+                        CHECK(e->lhs->lhs->loBit == 16);
+                        CHECK(e->lhs->lhs->bits == 48);
+                    }
+                    CHECK(e->lhs->rhs &&
+                          e->lhs->rhs->kind == dc::Expr::Kind::Extract);
+                    if (e->lhs->rhs &&
+                        e->lhs->rhs->kind == dc::Expr::Kind::Extract) {
+                        CHECK(e->lhs->rhs->bits == 12);
+                        CHECK(e->lhs->rhs->lhs &&
+                              e->lhs->rhs->lhs->kind ==
+                                  dc::Expr::Kind::Imm);
+                        if (e->lhs->rhs->lhs &&
+                            e->lhs->rhs->lhs->kind ==
+                                dc::Expr::Kind::Imm)
+                            CHECK(e->lhs->rhs->lhs->imm == 0xFF);
+                    }
+                }
+            }
+        } else {
+            std::fprintf(stderr, "decode insn8 (ins) failed: %s\n",
+                         d.error.c_str());
+        }
+    }
+
+    // ---- instruction 9: 0x00000011 -> "zpull" (ZPULL=71) ----
+    {
+        uint8_t bytes[4] = {0x00, 0x00, 0x00, 0x11};
+        dc::sleigh::SlaInsnInput in;
+        in.bytes = std::span<const uint8_t>(bytes, 4);
+        in.pc = 0xA000;
+        auto d = dc::sleigh::decodeSlaInstruction(s, in);
+        CHECK(d.ok);
+        if (d.ok) {
+            const auto& di = d.value;
+            CHECK(di.mnemonic.find("zpull") != std::string::npos);
+            CHECK(di.ops.size() == 1);
+            if (!di.ops.empty()) CHECK(di.ops[0].opcode == 71);
+            auto lr = dc::sleigh::liftSlaPcode(s, di, 0xA000, di.length);
+            CHECK(lr.ok);
+            // rD = ZeroExt( Extract(rS,4,12), 64 )
+            CHECK(lr.insn.stmts.size() == 1);
+            const dc::Expr* e =
+                lr.insn.stmts.empty() ? nullptr
+                                      : lr.insn.stmts[0].value.get();
+            CHECK(e && e->kind == dc::Expr::Kind::ZeroExt);
+            if (e && e->kind == dc::Expr::Kind::ZeroExt) {
+                CHECK(e->bits == 64);
+                CHECK(e->lhs && e->lhs->kind == dc::Expr::Kind::Extract);
+                if (e->lhs && e->lhs->kind == dc::Expr::Kind::Extract) {
+                    CHECK(e->lhs->loBit == 4);
+                    CHECK(e->lhs->bits == 12);
+                }
+            }
+        } else {
+            std::fprintf(stderr, "decode insn9 (zpull) failed: %s\n",
+                         d.error.c_str());
+        }
+    }
+
+    // ---- instruction 10: 0x00000012 -> "spull" (SPULL=74) ----
+    {
+        uint8_t bytes[4] = {0x00, 0x00, 0x00, 0x12};
+        dc::sleigh::SlaInsnInput in;
+        in.bytes = std::span<const uint8_t>(bytes, 4);
+        in.pc = 0xB000;
+        auto d = dc::sleigh::decodeSlaInstruction(s, in);
+        CHECK(d.ok);
+        if (d.ok) {
+            const auto& di = d.value;
+            CHECK(di.mnemonic.find("spull") != std::string::npos);
+            CHECK(di.ops.size() == 1);
+            if (!di.ops.empty()) CHECK(di.ops[0].opcode == 74);
+            auto lr = dc::sleigh::liftSlaPcode(s, di, 0xB000, di.length);
+            CHECK(lr.ok);
+            // rD = SignExt( Extract(rS,4,12), 64 )
+            CHECK(lr.insn.stmts.size() == 1);
+            const dc::Expr* e =
+                lr.insn.stmts.empty() ? nullptr
+                                      : lr.insn.stmts[0].value.get();
+            CHECK(e && e->kind == dc::Expr::Kind::SignExt);
+            if (e && e->kind == dc::Expr::Kind::SignExt) {
+                CHECK(e->bits == 64);
+            }
+        } else {
+            std::fprintf(stderr, "decode insn10 (spull) failed: %s\n",
+                         d.error.c_str());
+        }
+    }
+
+    // ---- instruction 11: 0x00000013 -> "seg" (SEGMENTOP=67) ----
+    {
+        uint8_t bytes[4] = {0x00, 0x00, 0x00, 0x13};
+        dc::sleigh::SlaInsnInput in;
+        in.bytes = std::span<const uint8_t>(bytes, 4);
+        in.pc = 0xC000;
+        auto d = dc::sleigh::decodeSlaInstruction(s, in);
+        CHECK(d.ok);
+        if (d.ok) {
+            const auto& di = d.value;
+            CHECK(di.mnemonic.find("seg") != std::string::npos);
+            CHECK(di.ops.size() == 1);
+            if (!di.ops.empty()) CHECK(di.ops[0].opcode == 67);
+            auto lr = dc::sleigh::liftSlaPcode(s, di, 0xC000, di.length);
+            CHECK(lr.ok);   // segment drop is a non-fatal diagnostic
+            CHECK(lr.insn.stmts.size() == 1);
+            // rD = rS (the offset pointer operand).
+            if (lr.insn.stmts.size() == 1 &&
+                lr.insn.stmts[0].value &&
+                lr.insn.stmts[0].value->kind == dc::Expr::Kind::Reg) {
+                CHECK(lr.insn.stmts[0].value->reg >=
+                      dc::sleigh::kSlaRegIdBase);
+            } else {
+                CHECK(false);
+            }
+            bool named = false;
+            for (const auto& m : lr.diagnostics)
+                if (m.find("SEGMENTOP") != std::string::npos) named = true;
+            CHECK(named);
+        } else {
+            std::fprintf(stderr, "decode insn11 (seg) failed: %s\n",
+                         d.error.c_str());
         }
     }
 

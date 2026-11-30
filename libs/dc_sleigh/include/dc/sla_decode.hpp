@@ -76,11 +76,14 @@
 //     NOTEQUAL/LESS/LESSEQUAL(41-44), FLOAT_NAN(46)=unary isNaN,
 //     FLOAT_ADD/DIV/MULT/SUB(47-50), FLOAT_NEG/ABS/SQRT(51-53),
 //     FLOAT_INT2FLOAT/FLOAT2FLOAT/TRUNC(54-56), PIECE(62),
-//     SUBPIECE(63), POPCOUNT(72), LZCOUNT(73).
+//     SUBPIECE(63), CAST(64)=truncate-to-output-width copy,
+//     SEGMENTOP(67)=offset pointer + non-fatal segment diagnostic,
+//     INSERT(70)=Extract/Concat bit-field write, ZPULL(71)=Extract +
+//     ZeroExt, POPCOUNT(72), LZCOUNT(73), SPULL(74)=Extract + SignExt.
 //   Honest diagnostics (cx.failed): CALLOTHER(9, userop name in the
 //     message), FLOAT_CEIL/FLOOR/ROUND(57-59, no IR rounding op),
-//     CAST(64), SEGMENTOP(67), CPOOLREF(68), NEW(69), INSERT(70),
-//     ZPULL(71), SPULL(74), and anything unlisted.
+//     CPOOLREF(68, needs the class-file CPoolRecord DB), NEW(69,
+//     allocation marker), and anything unlisted.
 //   MULTIEQUAL(60)/INDIRECT(61)/PTRADD(65)/PTRSUB(66) are emission-
 //     time directives consumed by Emit::build, never reaching lift.
 
