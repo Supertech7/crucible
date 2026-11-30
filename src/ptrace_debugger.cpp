@@ -11,10 +11,29 @@
 //     PTRACE_GETREGS / PTRACE_GETREGSET NT_PRSTATUS). ELF32 guests,
 //     cross-arch guests and non-ELF attach targets are refused at
 //     open() with a clear error.
-//   * single-threaded TRACEE scope: no PTRACE_O_TRACECLONE/FORK/
-//     VFORK, so only the launching/attached thread is traced; other
-//     threads run free. threadCount() reports the real OS count via
-//     /proc/<pid>/task; threads() lists only the traced thread.
+//   * clone/fork/vfork following (bounded): PTRACE_O_TRACECLONE|
+//     TRACEFORK|TRACEVFORK are set, so every thread/child the tracee
+//     creates is auto-attached and shows up as a PTRACE_EVENT_* /
+//     signal stop in waitpid(-1, __WALL). New tracees are tracked in
+//     Impl::tids and immediately PTRACE_CONTinued — they run freely
+//     alongside the leader. Only the LEADER tid (the launching /
+//     attached thread) drives DebugRunResult: step/run/breakpoints
+//     operate on it. Worker-thread stops are serviced inline:
+//     clone-event/fork-event stops are consumed, the initial
+//     ptrace-generated stop of each new tracee is suppressed,
+//     non-SIGTRAP signals are forwarded (job-control stop signals
+//     suppressed — documented), and SIGTRAPs get a real
+//     classification: a software-breakpoint hit on a worker (shared
+//     mm for clone threads) is restored/rewound on THAT tid and
+//     re-armed after a per-tid single-step; foreign SIGTRAPs are
+//     forwarded first-chance. threads() lists every known traced
+//     tid; pc/sp/contextOk are filled only for tids that happen to
+//     be ptrace-stopped at call time (the leader normally, parked
+//     workers occasionally) — running tids honestly report
+//     contextOk=false. fork/vfork CHILDREN have a different mm:
+//     they are tracked and listed but breakpoints/memory/registers
+//     do NOT apply to them (all memory ops target the leader's
+//     address space).
 //   * breakpoints are real trap patches — int3 (0xCC) on x86-64,
 //     `brk #0` on aarch64 — with restore-on-hit and re-arm after the
 //     restored instruction single-steps (same dance as the Win32
@@ -46,6 +65,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -107,6 +127,39 @@ constexpr GuestArch kGuestArch =
 #else
     GuestArch::A64;
 #endif
+
+// Register-file type for one traced tid. On x86-64 this is the
+// PTRACE_GETREGS user_regs_struct; on aarch64 the NT_PRSTATUS
+// user_pt_regs. Multi-tid support needs per-tid register access, so
+// the Impl plumbing is written against this alias rather than the
+// concrete type.
+#if defined(DC_PTRACE_X64)
+using RegFile = struct user_regs_struct;
+#else
+using RegFile = struct user_pt_regs;
+#endif
+
+inline Addr regPcOf(const RegFile& r) {
+#if defined(DC_PTRACE_X64)
+    return r.rip;
+#else
+    return r.pc;
+#endif
+}
+inline Addr regSpOf(const RegFile& r) {
+#if defined(DC_PTRACE_X64)
+    return r.rsp;
+#else
+    return r.sp;
+#endif
+}
+inline void regSetPcOf(RegFile& r, Addr pc) {
+#if defined(DC_PTRACE_X64)
+    r.rip = pc;
+#else
+    r.pc = pc;
+#endif
+}
 
 // Stop classification returned by the internal event pump (same
 // names/meaning as the Win32 backend's StopKind).
@@ -372,8 +425,9 @@ std::vector<const MapEntry*> exeMaps(const std::vector<MapEntry>& maps,
 
 struct PtraceDebuggerBackend::Impl {
 #ifdef DC_PTRACE_LINUX
-    pid_t pid = 0;             // traced thread id (== tgid: we trace only
-                               // the group leader — no clone options)
+    pid_t pid = 0;             // leader traced tid (the launching /
+                               // attached thread — stepping, regs,
+                               // memory and breakpoints target it)
     bool alive = false;        // process has not exited/been killed
     Addr entry = 0;
     uint64_t imageBase = 0;    // lowest exe map start (0 until known)
@@ -387,18 +441,36 @@ struct PtraceDebuggerBackend::Impl {
     std::string lastError;
     uint64_t steps = 0;
 
-    // Cached register file — always mirrors the (stopped) tracee.
-    // x86-64: PTRACE_GETREGS user_regs_struct + PTRACE_GETFPREGS
-    // user_fpregs_struct (xmm/mxcsr/fpu block). aarch64:
-    // PTRACE_GETREGSET NT_PRSTATUS user_pt_regs.
+    // Multi-tracee state (PTRACE_O_TRACECLONE|TRACEFORK|TRACEVFORK):
+    // `tids` lists every ptrace-attached tid we know about — the
+    // leader `pid` first (seeded in open()), then clone/fork/vfork
+    // children in discovery order. New tracees are auto-CONTinued
+    // so they run freely; only the leader's stops drive
+    // DebugRunResult. `unprimed` holds tids whose initial
+    // ptrace-generated stop has not been consumed yet (suppressed —
+    // it is not a guest signal). `stepTids` holds non-leader tids
+    // with an in-flight PTRACE_SINGLESTEP issued for breakpoint
+    // re-arm; `tidPendingRearm` is the per-tid parked-bp list (the
+    // leader keeps using bpPendingRearm). `tidTgid` caches each tid's
+    // thread-group id for threads() reporting.
+    std::vector<pid_t> tids;
+    std::unordered_set<pid_t> unprimed;
+    std::unordered_set<pid_t> stepTids;
+    std::unordered_map<pid_t, std::vector<Addr>> tidPendingRearm;
+    std::unordered_map<pid_t, uint32_t> tidTgid;
+
+    // Cached register file — always mirrors the (stopped) LEADER
+    // tracee. x86-64: PTRACE_GETREGS user_regs_struct +
+    // PTRACE_GETFPREGS user_fpregs_struct (xmm/mxcsr/fpu block).
+    // aarch64: PTRACE_GETREGSET NT_PRSTATUS user_pt_regs.
 #if defined(DC_PTRACE_X64)
-    struct user_regs_struct regs{};
+    RegFile regs{};
     struct user_fpregs_struct fpregs{};
     bool regsValid = false;
     bool fpValid = false;
     bool fpDirty = false;   // fpregs modified -> SETFPREGS on apply
 #else
-    struct user_pt_regs regs{};
+    RegFile regs{};
     bool regsValid = false;
 #endif
 
@@ -453,6 +525,11 @@ struct PtraceDebuggerBackend::Impl {
     std::string unwindNote;
 
     // ---- ptrace plumbing ----
+    // Raw per-tid register access (no lastError side effects —
+    // used by threads() polling where ESRCH on a running tid is
+    // expected, not an error).
+    bool readRegsInto(pid_t t, RegFile& out);
+    bool writeRegsFrom(pid_t t, const RegFile& in);
     bool getRegs();
     bool setRegs();
 #if defined(DC_PTRACE_X64)
@@ -491,9 +568,20 @@ struct PtraceDebuggerBackend::Impl {
     // Bookkeeping is handled inline; the tracee is always left
     // stopped when this returns.
     StopKind waitForStop(bool stepping);
+    // Multi-tid bookkeeping: noteTid registers a newly discovered
+    // tracee (tids + unprimed + tgid cache); hasTid/dropTid maintain
+    // the set; tgidOf reads /proc/<tid>/status (0 on failure).
+    bool hasTid(pid_t t) const;
+    void noteTid(pid_t t);
+    void dropTid(pid_t t);
+    uint32_t tgidOf(pid_t t);
+
     // Re-arms every bp parked in bpPendingRearm (the restored insn
     // has now executed). Called after each completed step.
     void rearmBreakpoints();
+    // Re-arms a single bp address (shared by the leader's
+    // bpPendingRearm path and per-tid worker re-arms).
+    void rearmAddr(Addr a);
     // Registers bpOrig's bytes back into the debuggee (destructor /
     // clearBreakpoints path).
     void restoreAllBreakpoints();
@@ -545,47 +633,50 @@ int stopRc(StopKind k) {
 
 // ---- Impl: ptrace plumbing -------------------------------------------------
 
-bool PtraceDebuggerBackend::Impl::getRegs() {
+bool PtraceDebuggerBackend::Impl::readRegsInto(pid_t t, RegFile& out) {
 #if defined(DC_PTRACE_X64)
-    if (ptrace(PTRACE_GETREGS, pid, nullptr, &regs) < 0) {
+    return ptrace(PTRACE_GETREGS, t, nullptr, &out) == 0;
+#else
+    struct iovec iov{};
+    iov.iov_base = &out;
+    iov.iov_len = sizeof(out);
+    return ptrace(PTRACE_GETREGSET, t,
+                  reinterpret_cast<void*>(NT_PRSTATUS),
+                  &iov) == 0;
+#endif
+}
+
+bool PtraceDebuggerBackend::Impl::writeRegsFrom(pid_t t,
+                                                const RegFile& in) {
+#if defined(DC_PTRACE_X64)
+    return ptrace(PTRACE_SETREGS, t, nullptr,
+                  const_cast<RegFile*>(&in)) == 0;
+#else
+    struct iovec iov{};
+    iov.iov_base = const_cast<RegFile*>(&in);
+    iov.iov_len = sizeof(in);
+    return ptrace(PTRACE_SETREGSET, t,
+                  reinterpret_cast<void*>(NT_PRSTATUS),
+                  &iov) == 0;
+#endif
+}
+
+bool PtraceDebuggerBackend::Impl::getRegs() {
+    if (!readRegsInto(pid, regs)) {
         lastError = ptraceErr("PTRACE_GETREGS");
         regsValid = false;
         return false;
     }
     regsValid = true;
     return true;
-#else
-    struct iovec iov{};
-    iov.iov_base = &regs;
-    iov.iov_len = sizeof(regs);
-    if (ptrace(PTRACE_GETREGSET, pid, reinterpret_cast<void*>(NT_PRSTATUS),
-               &iov) < 0) {
-        lastError = ptraceErr("PTRACE_GETREGSET(NT_PRSTATUS)");
-        regsValid = false;
-        return false;
-    }
-    regsValid = true;
-    return true;
-#endif
 }
 
 bool PtraceDebuggerBackend::Impl::setRegs() {
     if (!regsValid) return false;
-#if defined(DC_PTRACE_X64)
-    if (ptrace(PTRACE_SETREGS, pid, nullptr, &regs) < 0) {
+    if (!writeRegsFrom(pid, regs)) {
         lastError = ptraceErr("PTRACE_SETREGS");
         return false;
     }
-#else
-    struct iovec iov{};
-    iov.iov_base = &regs;
-    iov.iov_len = sizeof(regs);
-    if (ptrace(PTRACE_SETREGSET, pid, reinterpret_cast<void*>(NT_PRSTATUS),
-               &iov) < 0) {
-        lastError = ptraceErr("PTRACE_SETREGSET(NT_PRSTATUS)");
-        return false;
-    }
-#endif
     return true;
 }
 
@@ -943,13 +1034,74 @@ void PtraceDebuggerBackend::Impl::noteWatchHits() {
     clearDr6();
 }
 
+// ---- multi-tid bookkeeping ---------------------------------------------------
+
+// Reads /proc/<tid>/status for the Tgid: field (the thread-group
+// leader's tid). 0 on any failure. Threads of the main process
+// report tgid == leader pid; fork/vfork children report their own
+// pid as tgid.
+uint32_t PtraceDebuggerBackend::Impl::tgidOf(pid_t t) {
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/%d/status",
+                  static_cast<int>(t));
+    FILE* fp = std::fopen(path, "r");
+    if (!fp) return 0;
+    char line[256];
+    uint32_t tg = 0;
+    while (std::fgets(line, sizeof(line), fp)) {
+        if (std::strncmp(line, "Tgid:", 5) == 0) {
+            tg = static_cast<uint32_t>(
+                std::strtoul(line + 5, nullptr, 10));
+            break;
+        }
+    }
+    std::fclose(fp);
+    return tg;
+}
+
+bool PtraceDebuggerBackend::Impl::hasTid(pid_t t) const {
+    for (pid_t x : tids)
+        if (x == t) return true;
+    return false;
+}
+
+void PtraceDebuggerBackend::Impl::noteTid(pid_t t) {
+    if (t <= 0 || hasTid(t)) return;
+    tids.push_back(t);
+    unprimed.insert(t);
+    tidTgid[t] = tgidOf(t);
+}
+
+void PtraceDebuggerBackend::Impl::dropTid(pid_t t) {
+    for (size_t i = 0; i < tids.size(); ++i) {
+        if (tids[i] == t) {
+            tids.erase(tids.begin() + static_cast<long>(i));
+            break;
+        }
+    }
+    unprimed.erase(t);
+    stepTids.erase(t);
+    // A tid that dies with a breakpoint parked in tidPendingRearm
+    // will never run its re-arm step — re-arm immediately instead
+    // of leaving the bp silently disarmed (the restored insn is
+    // moot: the tid is gone; other tids hitting the bp get a fresh
+    // trap either way).
+    auto pi = tidPendingRearm.find(t);
+    if (pi != tidPendingRearm.end()) {
+        for (Addr a : pi->second) rearmAddr(a);
+        tidPendingRearm.erase(pi);
+    }
+    tidTgid.erase(t);
+}
+
 // ---- event pump ---------------------------------------------------------------
 
 StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
     for (;;) {
         int status = 0;
-        // __WALL: required for PTRACE_ATTACH'd non-child tracees;
-        // the pid filter below keeps events to our traced thread.
+        // __WALL: required for PTRACE_ATTACH'd non-child tracees AND
+        // for auto-attached clone/fork/vfork children (they are not
+        // our children in the waitpid sense).
         const pid_t w = waitpid(-1, &status, __WALL);
         if (w < 0) {
             if (errno == EINTR) continue;
@@ -957,23 +1109,27 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
             alive = false;
             return StopKind::ProcessExit;
         }
-        if (w != pid) {
-            // Stop/exit for another child or tracee — we only ever
-            // trace one thread, so this is another process's event;
-            // keep waiting (its status is consumed, which is fine:
-            // this tool owns no other traced children).
-            continue;
-        }
+        const bool leader = (w == pid);
+        // A tid we have never seen is an auto-attached clone/fork/
+        // vfork child (PTRACE_O_TRACE*). Register it; its initial
+        // ptrace-generated stop is suppressed below.
+        if (!leader && !hasTid(w)) noteTid(w);
         if (WIFEXITED(status) || WIFSIGNALED(status)) {
-            alive = false;
-            if (WIFSIGNALED(status)) {
-                char buf[96];
-                std::snprintf(buf, sizeof(buf),
-                              "tracee killed by signal %d",
-                              WTERMSIG(status));
-                lastError = buf;
+            if (leader) {
+                alive = false;
+                if (WIFSIGNALED(status)) {
+                    char buf[96];
+                    std::snprintf(buf, sizeof(buf),
+                                  "tracee killed by signal %d",
+                                  WTERMSIG(status));
+                    lastError = buf;
+                }
+                return StopKind::ProcessExit;
             }
-            return StopKind::ProcessExit;
+            // A worker/fork child exited — drop it and keep waiting
+            // for the leader.
+            dropTid(w);
+            continue;
         }
         if (!WIFSTOPPED(status)) continue;
         const int sig = WSTOPSIG(status);
@@ -981,11 +1137,14 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
         regionsValid = false;
 
         if (event != 0) {
-            // Ptrace event stop (we only enable TRACEEXEC +
-            // EXITKILL). EXEC: the image changed — refresh maps,
-            // re-arm DRs (the kernel drops them on execve) and
-            // reload symbols. Continue inline with no injection.
-            if (event == PTRACE_EVENT_EXEC) {
+            // Ptrace event stop. With TRACECLONE|TRACEFORK|TRACEVFORK
+            // these now include CLONE/FORK/VFORK (new tracee id in
+            // PTRACE_GETEVENTMSG) and EXIT; TRACEEXEC still reports
+            // image changes. Only the LEADER's EXEC does the full
+            // reload dance — a non-leader exec shares nothing we
+            // track (different mm is impossible for threads; a
+            // fork child's exec is simply not symbolized).
+            if (event == PTRACE_EVENT_EXEC && leader) {
                 drsApplied = false;
                 symIndexBuilt = false;
                 // The image changed under us: the cached register
@@ -1032,16 +1191,116 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
                         it = bpOrig.erase(it);
                     }
                 }
+            } else if (event == PTRACE_EVENT_CLONE ||
+                       event == PTRACE_EVENT_FORK ||
+                       event == PTRACE_EVENT_VFORK) {
+                // New tracee id is in the event message (the child
+                // also produces its own initial stop, consumed by
+                // the unprimed-suppress path below).
+                unsigned long msg = 0;
+                if (ptrace(PTRACE_GETEVENTMSG, w, nullptr, &msg) == 0 &&
+                    msg != 0 && msg != static_cast<unsigned long>(w))
+                    noteTid(static_cast<pid_t>(msg));
             }
-            if (ptrace(PTRACE_CONT, pid, nullptr, nullptr) < 0) {
-                lastError = ptraceErr("PTRACE_CONT(event)");
-                alive = false;
-                return StopKind::ProcessExit;
+            // PTRACE_EVENT_EXIT and any other event: nothing to
+            // classify — keep the tracee running.
+            if (ptrace(PTRACE_CONT, w, nullptr, nullptr) < 0) {
+                if (leader) {
+                    lastError = ptraceErr("PTRACE_CONT(event)");
+                    alive = false;
+                    return StopKind::ProcessExit;
+                }
+                dropTid(w);  // already gone
             }
             continue;
         }
 
+        // A newly discovered tracee's FIRST non-event stop is the
+        // ptrace-generated initial stop (SIGTRAP for clone/fork
+        // children under the TRACE* options, possibly a stop
+        // signal) — it is not a guest signal; suppress it so the
+        // tracee runs. Honest limit: if a brand-new tracee's very
+        // first real stop were a genuine guest signal it would be
+        // swallowed once — in practice the initial stop always
+        // precedes any guest code.
+        if (!leader && unprimed.erase(w) > 0) {
+            if (ptrace(PTRACE_CONT, w, nullptr, nullptr) < 0)
+                dropTid(w);
+            continue;
+        }
+
         if (sig == SIGTRAP) {
+            if (!leader) {
+                // ---- non-leader SIGTRAP --------------------------------
+                // Three cases: (a) the single-step we issued for
+                // breakpoint re-arm completed; (b) a software-
+                // breakpoint hit in this tid (clone threads share
+                // the leader's mm, so armed int3/brk patches are
+                // visible to them); (c) a foreign trap, forwarded
+                // first-chance like the leader's free-run path.
+                if (stepTids.erase(w) > 0) {
+                    auto it = tidPendingRearm.find(w);
+                    if (it != tidPendingRearm.end()) {
+                        for (Addr a : it->second) rearmAddr(a);
+                        tidPendingRearm.erase(it);
+                    }
+                    if (ptrace(PTRACE_CONT, w, nullptr, nullptr) < 0)
+                        dropTid(w);
+                    continue;
+                }
+                RegFile r{};
+                if (readRegsInto(w, r)) {
+                    const Addr pcv = regPcOf(r);
+                    const size_t blen = bpInsnLen();
+                    Addr bpAddr = 0;
+                    if (pcv >= blen && addrIn(bpArmed, pcv - blen)) {
+                        bpAddr = pcv - blen;
+                    } else if (addrIn(bpArmed, pcv)) {
+                        bpAddr = pcv;
+                    }
+                    if (bpAddr != 0) {
+                        // Same dance as the leader path, but parked
+                        // per-tid: restore bytes, rewind THIS tid's
+                        // pc, then single-step it once and re-arm
+                        // when its step trap arrives. The leader's
+                        // bpPendingRearm is untouched — a bp parked
+                        // for the leader must be stepped by the
+                        // leader before re-arm.
+                        auto it = bpOrig.find(bpAddr);
+                        const std::array<uint8_t, 4> orig =
+                            it != bpOrig.end() ? it->second
+                                               : std::array<uint8_t, 4>{};
+                        if (!pmemWrite(bpAddr, orig.data(), blen)) {
+                            lastError =
+                                ptraceErr("breakpoint restore");
+                        }
+                        vecErase(bpArmed, bpAddr);
+                        std::vector<Addr>& pend = tidPendingRearm[w];
+                        if (!addrIn(pend, bpAddr))
+                            pend.push_back(bpAddr);
+                        regSetPcOf(r, bpAddr);
+                        writeRegsFrom(w, r);
+                        lastBpHit = bpAddr;
+                        stepTids.insert(w);
+                        if (ptrace(PTRACE_SINGLESTEP, w, nullptr,
+                                   nullptr) < 0) {
+                            stepTids.erase(w);
+                            dropTid(w);
+                        }
+                        continue;
+                    }
+                }
+                // Foreign SIGTRAP on a worker thread: forward the
+                // signal (first-chance semantics, same as the
+                // leader's free-run path).
+                if (ptrace(PTRACE_CONT, w, nullptr,
+                           reinterpret_cast<void*>(
+                               static_cast<long>(sig))) < 0) {
+                    dropTid(w);
+                }
+                continue;
+            }
+            // ---- leader SIGTRAP: the original classification ---------
             // Refresh the cached register file for classification.
             if (!getRegs()) {
                 stepRequested = false;
@@ -1117,6 +1376,24 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
         // pending and is delivered on the next resume. During a free
         // run it is forwarded inline (first-chance semantics: the
         // tracee's handler runs, or the process dies -> exit).
+        if (!leader) {
+            // Worker/fork-child signal stop: forward real signals
+            // first-chance; suppress job-control stop signals
+            // (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU) — delivering them
+            // would just re-stop the tid and spin the event loop.
+            // Documented divergence: a worker cannot be stopped via
+            // job-control signals while traced.
+            int inject = sig;
+            if (sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN ||
+                sig == SIGTTOU)
+                inject = 0;
+            if (ptrace(PTRACE_CONT, w, nullptr,
+                       reinterpret_cast<void*>(
+                           static_cast<long>(inject))) < 0) {
+                dropTid(w);
+            }
+            continue;
+        }
         stepRequested = false;
         if (stepping) {
             pendingSignal = sig;
@@ -1132,18 +1409,20 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
     }
 }
 
-void PtraceDebuggerBackend::Impl::rearmBreakpoints() {
+void PtraceDebuggerBackend::Impl::rearmAddr(Addr a) {
     const size_t blen = bpInsnLen();
     const uint8_t* patch = bpInsnPatch();
-    for (Addr a : bpPendingRearm) {
-        if (pmemWrite(a, patch, blen)) {
-            bpArmed.push_back(a);
-        } else {
-            // Re-arm failed: drop the record so the bp does not
-            // linger half-registered.
-            bpOrig.erase(a);
-        }
+    if (pmemWrite(a, patch, blen)) {
+        bpArmed.push_back(a);
+    } else {
+        // Re-arm failed: drop the record so the bp does not
+        // linger half-registered.
+        bpOrig.erase(a);
     }
+}
+
+void PtraceDebuggerBackend::Impl::rearmBreakpoints() {
+    for (Addr a : bpPendingRearm) rearmAddr(a);
     bpPendingRearm.clear();
 }
 
@@ -1378,17 +1657,28 @@ Result<std::unique_ptr<IDebuggerBackend>> PtraceDebuggerBackend::open(
     }
 
     // Ptrace options for both paths: report execve stops (image
-    // changes), kill the tracee if we die, and nothing else — no
-    // clone/fork following (single-threaded tracee scope).
+    // changes), follow clone/fork/vfork children (new tracees are
+    // auto-attached and surface as PTRACE_EVENT_* stops + initial
+    // stops in waitForStop — tracked in Impl::tids and CONTinued so
+    // they run freely), kill the tracees if we die.
     if (ptrace(PTRACE_SETOPTIONS, im.pid, nullptr,
                reinterpret_cast<void*>(
                    static_cast<long>(PTRACE_O_TRACEEXEC |
+                                     PTRACE_O_TRACECLONE |
+                                     PTRACE_O_TRACEFORK |
+                                     PTRACE_O_TRACEVFORK |
                                      PTRACE_O_EXITKILL))) < 0) {
         const std::string e = ptraceErr("PTRACE_SETOPTIONS");
         ptrace(PTRACE_DETACH, im.pid, nullptr, nullptr);
         im.alive = false;
         return Out::failure("ptrace open: " + e);
     }
+
+    // Seed the traced-tid list with the leader BEFORE the tracee
+    // runs: it is already stopped, so it needs no unprimed
+    // suppression (its initial stop was consumed by open()).
+    im.tids.push_back(im.pid);
+    im.tidTgid[im.pid] = im.tgidOf(im.pid);
 
     // Maps -> imageBase + loadBias. imageBase = lowest mapping start
     // belonging to the exe file; loadBias = imageBase - minPT_LOAD
@@ -2444,8 +2734,11 @@ uint32_t PtraceDebuggerBackend::threadCount() const {
 #ifdef DC_PTRACE_LINUX
     Impl& im = *impl_;
     if (!im.alive || im.pid == 0) return 0;
-    // Real OS thread count. NOTE: only the traced thread (the group
-    // leader) is actually debugged — see the class notes.
+    // Real OS thread count of the leader's thread group via
+    // /proc/<pid>/task. NOTE: this counts THREADS, not traced
+    // tids — fork/vfork children (separate thread groups, also
+    // traced and listed by threads()) are not included. See the
+    // class notes for the traced/non-traced split.
     return countTasks(im.pid);
 #else
     return 0;
@@ -2458,14 +2751,35 @@ std::vector<PtraceThreadInfo> PtraceDebuggerBackend::threads() const {
     Impl& im = *impl_;
     im.unwindNote.clear();
     if (!im.alive || im.pid == 0) return out;
-    PtraceThreadInfo ti{};
-    ti.tid = static_cast<uint32_t>(im.pid);
-    ti.isCurrent = true;
-    if (!im.regsValid) im.getRegs();
-    ti.contextOk = im.regsValid;
-    ti.pc = im.curPc();
-    ti.sp = im.curSp();
-    out.push_back(ti);
+    // One entry per KNOWN traced tid (leader first, then
+    // clone/fork/vfork children in discovery order). pc/sp are
+    // filled only when the tid is currently ptrace-stopped — the
+    // leader normally (it is the tid every run/step leaves
+    // stopped), a worker only while parked on a breakpoint
+    // re-arm. Running tids honestly report contextOk=false; this
+    // function deliberately does NOT waitpid (reaping a stop here
+    // would swallow events waitForStop must classify).
+    for (pid_t t : im.tids) {
+        PtraceThreadInfo ti{};
+        ti.tid = static_cast<uint32_t>(t);
+        ti.isCurrent = (t == im.pid);
+        auto gi = im.tidTgid.find(t);
+        ti.tgid = gi != im.tidTgid.end() ? gi->second : 0;
+        if (t == im.pid) {
+            if (!im.regsValid) im.getRegs();
+            ti.contextOk = im.regsValid;
+            ti.pc = im.curPc();
+            ti.sp = im.curSp();
+        } else {
+            RegFile r{};
+            if (im.readRegsInto(t, r)) {
+                ti.contextOk = true;
+                ti.pc = regPcOf(r);
+                ti.sp = regSpOf(r);
+            }
+        }
+        out.push_back(ti);
+    }
 #endif
     return out;
 }
@@ -2473,8 +2787,11 @@ std::vector<PtraceThreadInfo> PtraceDebuggerBackend::threads() const {
 std::vector<PtraceStackFrame> PtraceDebuggerBackend::stackTrace(
     uint32_t tid, size_t maxFrames) const {
     std::vector<PtraceStackFrame> out;
-    (void)tid;    // single traced thread — the param exists for RPC
-                  // compatibility with the Win32 extension
+    (void)tid;    // leader-thread walk — the param exists for RPC
+                  // compatibility with the Win32 extension; worker
+                  // tids are not unwound (their regs/mm differ only
+                  // for fork children; clone threads share the mm
+                  // but have no stop-driven register cache here)
     (void)maxFrames;
 #ifdef DC_PTRACE_LINUX
     Impl& im = *impl_;
@@ -2589,8 +2906,18 @@ PtraceDebuggerBackend::~PtraceDebuggerBackend() {
     // debug registers would otherwise stay programmed.
     im.watchpoints.clear();
     im.applyDrs();
-    ptrace(PTRACE_DETACH, im.pid, nullptr,
-           reinterpret_cast<void*>(static_cast<long>(im.pendingSignal)));
+    // Detach EVERY known traced tid (leader + clone/fork/vfork
+    // children), not just the leader — otherwise followed children
+    // would stay attached/stopped. A surfaced-but-undelivered signal
+    // is injected on the leader's detach only; worker tids detach
+    // clean (they run freely and any pending signal was already
+    // forwarded by waitForStop).
+    for (pid_t t : im.tids) {
+        ptrace(PTRACE_DETACH, t, nullptr,
+               reinterpret_cast<void*>(
+                   static_cast<long>(t == im.pid ? im.pendingSignal
+                                                 : 0)));
+    }
     im.alive = false;
 #endif
 }

@@ -691,14 +691,29 @@ struct PtraceImageInfo {
 };
 
 // One traced thread as reported by PtraceDebuggerBackend::threads().
-// The backend follows a single-threaded-tracee model (no
-// PTRACE_O_TRACECLONE), so today this list holds exactly one entry —
-// the traced thread — while the rest of the process runs untraced.
+// The backend follows clone/fork/vfork children (PTRACE_O_TRACECLONE|
+// TRACEFORK|TRACEVFORK), so this list holds the leader tid plus every
+// auto-attached child discovered so far — NOT every OS thread (see
+// the class notes: only tids created after open() are followed, and
+// fork/vfork children are tracked but their address space is not
+// debuggable through the leader's memory/register accessors).
 struct PtraceThreadInfo {
     uint32_t tid = 0;
+    // Thread-group id (tgid) of this tid, read from
+    // /proc/<tid>/status at discovery: == the leader's pid for
+    // threads of the main process, == the child's own pid for
+    // fork/vfork children (separate thread groups). 0 when unknown.
+    uint32_t tgid = 0;
     uint64_t pc = 0;
     uint64_t sp = 0;
+    // True only when the tid was ptrace-stopped and its registers
+    // could be read at call time (the leader normally; a worker only
+    // while parked on a breakpoint re-arm). Running tids report
+    // contextOk=false with pc/sp=0 — the backend never blocks in
+    // waitpid from threads().
     bool contextOk = false;
+    // True for the leader tid — the thread that stepN/run/stepOver/
+    // stepOut/breakpoints/watchpoints act on.
     bool isCurrent = true;
 };
 
@@ -728,14 +743,25 @@ struct PtraceStackFrame {
 // guests, and non-ELF attach targets are refused honestly at open().
 //
 // Contract mapping & honest limits:
-//   * Single-threaded TRACEE scope: the backend sets only
-//     PTRACE_O_TRACEEXEC|PTRACE_O_EXITKILL — no TRACECLONE/FORK/
-//     VFORK — so only the thread that launched/attached is traced.
-//     Other process threads run free and untraced; threadCount()
-//     reports the real OS thread count (/proc/<pid>/task) while
-//     threads() reports only the traced thread. This is the same
-//     "single-threaded view" class as the emu backends, documented
-//     rather than faked.
+//   * Bounded multi-tracee scope: the backend sets
+//     PTRACE_O_TRACEEXEC|PTRACE_O_TRACECLONE|PTRACE_O_TRACEFORK|
+//     PTRACE_O_TRACEVFORK|PTRACE_O_EXITKILL, so clone/fork/vfork
+//     children are auto-attached and tracked (Impl::tids, surfaced
+//     via threads()). They are CONTinued immediately and run freely
+//     — this is NOT all-stop multi-thread debugging: only the
+//     LEADER tid (the launching/attached thread) produces
+//     DebugRunResults; worker stops are serviced inline in
+//     waitForStop (clone/fork events consumed, initial stops
+//     suppressed, signals forwarded — job-control stop signals on
+//     workers suppressed, documented — and SIGTRAPs classified:
+//     breakpoint hits on clone threads are restored/rewound on that
+//     tid and re-armed after a per-tid single-step, foreign SIGTRAPs
+//     forwarded). Breakpoints/watchpoints/memory/registers apply to
+//     the leader's address space: clone threads share it (so armed
+//     int3/brk patches DO fire in workers and are handled), fork/
+//     vfork children do NOT (they are listed but not debuggable).
+//     threadCount() reports the leader thread group's OS count
+//     (/proc/<pid>/task) and excludes fork/vfork children.
 //   * Breakpoints are REAL trap patching: int3 (0xCC) on x86-64,
 //     `brk #0` (0xD4200000) on aarch64, written via
 //     process_vm_writev/PTRACE_POKEDATA (FOLL_FORCE-equivalent —
@@ -767,9 +793,10 @@ struct PtraceStackFrame {
 //     the armed kind (DR6 does not record access direction). On
 //     aarch64 guests supportsWatchpoints() is honestly false —
 //     Linux exposes no user debug registers through ptrace there.
-//     Debug registers are programmed on the single traced thread at
+//     Debug registers are programmed on the LEADER thread only at
 //     addWatchpoint/clearWatchpoints time and re-armed after exec
-//     events (the kernel discards DRs across execve).
+//     events (the kernel discards DRs across execve) — worker
+//     threads run without watchpoints armed.
 //   * reset(entry,args) cannot re-prime a real process image: it
 //     records entry/args, clears breakpoints, sets pc=entry when
 //     entry!=0, and loads args per the host ABI — SysV rdi/rsi/rdx/
@@ -809,9 +836,10 @@ public:
     const char* name() const override { return "ptrace"; }
     // Guest arch = host arch: "x86-64" or "aarch64".
     std::string archName() const override;
-    // Real OS thread count via /proc/<pid>/task; 0 once dead. NOTE:
-    // only ONE thread is traced (see class notes) — this counts the
-    // process's threads, not traced threads.
+    // Real OS thread count of the leader's thread group via
+    // /proc/<pid>/task; 0 once dead. NOTE: counts threads, not
+    // traced tids — fork/vfork children (also traced, listed by
+    // threads()) are excluded. See the class notes.
     uint32_t threadCount() const override;
     // x86-64 debug registers only; false on aarch64/off-Linux.
     bool supportsWatchpoints() const override;
@@ -869,14 +897,21 @@ public:
 
     // ---- backend-specific thread/stack extensions ----
     // (NOT part of IDebuggerBackend — Win32DebuggerBackend precedent.)
-    // threads(): the single traced thread (tid == pid) with pc/sp
-    // read via PTRACE_GETREGS/GETREGSET while stopped. Other process
-    // threads are NOT traced and are not listed.
+    // threads(): every KNOWN traced tid — the leader (isCurrent,
+    // tid == the attached/launched tid) plus clone/fork/vfork
+    // children discovered since open(), leader first. pc/sp are
+    // read via PTRACE_GETREGS/GETREGSET only for tids that are
+    // ptrace-stopped at call time (the leader normally; workers
+    // only while parked on a breakpoint re-arm) — running tids
+    // report contextOk=false. Only tids created AFTER open() are
+    // followed: pre-existing threads of an attached process are
+    // not traced and not listed.
     std::vector<PtraceThreadInfo> threads() const;
-    // stackTrace(tid, maxFrames): frame-pointer walk of the traced
-    // thread (`tid` is accepted for RPC compatibility and ignored —
-    // there is exactly one traced thread). Only meaningful at a
-    // stop, which is the backend's normal state between calls.
+    // stackTrace(tid, maxFrames): frame-pointer walk of the LEADER
+    // thread (`tid` is accepted for RPC compatibility; only the
+    // leader's register file/memory is used — worker tids are
+    // ignored). Only meaningful at a stop, which is the backend's
+    // normal state between calls.
     std::vector<PtraceStackFrame> stackTrace(uint32_t tid = 0,
                                              size_t maxFrames = 0) const;
     // Diagnostic for the most recent stackTrace() call ("" when

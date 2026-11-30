@@ -165,6 +165,77 @@ static int runSpawnAttach(const char* exe, const char* arg) {
     return failures ? 1 : 0;
 }
 
+// Multithreaded phase: launch `<exe> mt` — the fixture spawns two
+// pthread workers BEFORE its first `call foo` site, so a breakpoint
+// there is reached only after the workers exist. PTRACE_O_TRACECLONE
+// must have auto-attached them: threads() should then list the
+// leader plus both workers (>= 3 tids, all sharing the leader's
+// tgid). Workers run freely — contextOk=false while running; the
+// stopped leader reports contextOk=true. Then run to process exit.
+static int runMt(const std::string& exe) {
+    PtraceOpenParams params;
+    params.exePath = exe;
+    params.cmdArgs = {"mt"};
+    PtraceImageInfo info;
+    auto res = PtraceDebuggerBackend::open(params, info);
+    CHECK(res.has_value(), "mt open failed: %s",
+          res.has_value() ? "" : res.error.c_str());
+    if (!res.has_value()) return 1;
+    std::unique_ptr<IDebuggerBackend> dbg = std::move(res.value);
+    const Addr mainAddr = findSym(dbg->symbols(), "main");
+    const Addr fooAddr = findSym(dbg->symbols(), "foo");
+    CHECK(mainAddr != 0 && fooAddr != 0, "mt symbols missing");
+    if (mainAddr == 0 || fooAddr == 0) return 1;
+    const auto sites = findCallSites(*dbg, mainAddr, fooAddr, 1);
+    CHECK(!sites.empty(), "mt: no `call foo` site found");
+    if (sites.empty()) return 1;
+    CHECK(dbg->addBreakpoint(sites[0]),
+          "mt addBreakpoint failed: %s", dbg->lastError().c_str());
+    DebugRunResult r = dbg->run(0);
+    CHECK(r.rc == -6 && dbg->pc() == sites[0],
+          "mt run->callsite rc=%d pc=0x%" PRIx64, r.rc, dbg->pc());
+    auto th = static_cast<PtraceDebuggerBackend*>(dbg.get())->threads();
+    std::printf("info  mt threads(): %zu tids\n", th.size());
+    for (const auto& t : th) {
+        std::printf("info    tid=%u tgid=%u pc=0x%" PRIx64
+                    " sp=0x%" PRIx64 " ctx=%d cur=%d\n",
+                    t.tid, t.tgid, t.pc, t.sp,
+                    t.contextOk ? 1 : 0, t.isCurrent ? 1 : 0);
+    }
+    CHECK(th.size() >= 3, "mt threads()=%zu want >=3", th.size());
+    uint32_t cur = 0, ctxOk = 0;
+    bool allSameTgid = true;
+    for (const auto& t : th) {
+        if (t.isCurrent) ++cur;
+        if (t.contextOk) ++ctxOk;
+        if (t.tgid != info.pid) allSameTgid = false;
+    }
+    CHECK(cur == 1, "mt isCurrent count=%u want 1", cur);
+    CHECK(ctxOk >= 1, "mt contextOk tids=%u want >=1", ctxOk);
+    CHECK(allSameTgid, "mt: tids with tgid!=%u present", info.pid);
+    CHECK(dbg->threadCount() >= 3, "mt threadCount=%u want >=3",
+          dbg->threadCount());
+
+    // Worker breakpoint hits: workers call foo() in their spin
+    // loop, so arming foo puts the shared int3 in front of worker
+    // tids too. The backend must restore/rewind/step/re-arm on the
+    // HITTING tid inside waitForStop without disturbing the
+    // leader's DebugRunResult stream. A few runs exercise both
+    // leader hits (rc -6) and the inline worker-hit path.
+    CHECK(dbg->addBreakpoint(fooAddr),
+          "mt addBreakpoint(foo) failed: %s", dbg->lastError().c_str());
+    for (int i = 0; i < 6; ++i) {
+        r = dbg->run(0);
+        if (r.rc == 1) break;  // process exited — done either way
+    }
+    dbg->removeBreakpoint(fooAddr);
+
+    // Continue to process exit: workers are killed by exit().
+    r = dbg->run(0);
+    CHECK(r.rc == 1, "mt run->exit rc=%d want 1", r.rc);
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     if (argc >= 3 && std::strcmp(argv[1], "--attach") == 0) {
         return runAttach(static_cast<uint32_t>(std::strtoul(argv[2],
@@ -316,7 +387,8 @@ int main(int argc, char** argv) {
               dbg->lastError().c_str());
         r = dbg->run(0);
         CHECK(r.rc == -6 && dbg->pc() == callsite1,
-              "run->callsite1 rc=%d pc=0x%" PRIx64, r.rc, dbg->pc());
+              "run->callsite1 rc=%d pc=0x%" PRIx64 " err=%s", r.rc,
+              dbg->pc(), dbg->lastError().c_str());
         uint64_t insn = 0;
         CHECK(dbg->readMem(callsite1, 8, insn), "readMem callsite1");
         CHECK((insn & 0xFF) == 0xE8,
@@ -405,6 +477,9 @@ int main(int argc, char** argv) {
     CHECK(true, "region enumeration ok (%zu regions)",
           dbg->regionCount());
     (void)sawExec;
+
+    // ---------- multithreaded clone-following phase ----------
+    runMt(exe);
 
     std::printf("\n%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
