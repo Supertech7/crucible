@@ -235,33 +235,51 @@ set_tests_properties(decompile_swmask_guard PROPERTIES
     FIXTURES_REQUIRED sample_elf
     PASS_REGULAR_EXPRESSION "a0\\) < \\(uint32_t\\)\\(8\\)\\)\\) \\{\n    switch \\(a0 & 7\\)")
 
-# swdup: table slots 2 and 3 alias the same case body (`case 2: case 3:`
-# grouping). The first occurrence (case 2) inlines; case 3 stays a `goto`
-# arm whose label retrofits to the shared body's emission position — the
-# body is emitted exactly once.
+# swdup: table slots 2 and 3 alias the same case body. Adjacent
+# duplicates emit as grouped labels — `case 2: case 3:` on consecutive
+# lines — with the body inlined exactly once and no goto arm at all.
 add_test(NAME decompile_swdup COMMAND $<TARGET_FILE:riscv-decomp> --func swdup ${DC_FIXTURE})
 set_tests_properties(decompile_swdup PROPERTIES
     FIXTURES_REQUIRED sample_elf
-    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 3: goto L_"
-    FAIL_REGULAR_EXPRESSION "goto \\*|case 2: goto")
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 2:\n    case 3:"
+    FAIL_REGULAR_EXPRESSION "goto \\*|case 2: goto|case 3: goto")
 
 add_test(NAME decompile_swdup_body COMMAND $<TARGET_FILE:riscv-decomp> --func swdup ${DC_FIXTURE})
 set_tests_properties(decompile_swdup_body PROPERTIES
     FIXTURES_REQUIRED sample_elf
-    PASS_REGULAR_EXPRESSION "case 2:.*return a0 \\+ 103"
+    PASS_REGULAR_EXPRESSION "case 3:\n      return a0 \\+ 103"
     FAIL_REGULAR_EXPRESSION "goto \\*")
+
+# swdupna: NON-adjacent duplicate — slots 1 and 3 alias a tiny shared
+# body with case 2's body between them, so labels cannot group. The
+# transactional duplication probe re-emits the small goto-free body
+# under `case 3:` (identical statements, same join) instead of a goto.
+add_test(NAME decompile_swdupna COMMAND $<TARGET_FILE:riscv-decomp> --func swdupna ${DC_FIXTURE})
+set_tests_properties(decompile_swdupna PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 3:\n      return a0 \\+ 102"
+    FAIL_REGULAR_EXPRESSION "goto \\*|case 3: goto")
+
+# swdupnb: near-miss — slots 1 and 3 alias a shared multi-block body
+# whose exits land on TWO distinct side-effect tails (F1/F2). Any copy
+# would need `goto`s, so the probe vetoes and case 3 stays a `goto` arm
+# onto the representative's retrofitted label.
+add_test(NAME decompile_swdupnb COMMAND $<TARGET_FILE:riscv-decomp> --func swdupnb ${DC_FIXTURE})
+set_tests_properties(decompile_swdupnb PROPERTIES
+    FIXTURES_REQUIRED sample_elf
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 3: goto L_"
+    FAIL_REGULAR_EXPRESSION "goto \\*|case 1: goto")
 
 # swdupm: slots 1 and 2 alias a shared multi-block body whose exits land
 # on TWO distinct non-join blocks (F1/F2, both with outside predecessors
-# and side effects so they survive tail folding). The goto-only cone
-# proof fails, but the body still inlines inside case 1's arm; case 2
-# keeps a `goto` onto the retrofitted label and F1/F2 are emitted once
-# after the switch.
+# and side effects so they survive tail folding). Adjacent duplicates
+# group into `case 1: case 2:`; the body still inlines once inside the
+# grouped arm and F1/F2 are emitted once after the switch.
 add_test(NAME decompile_swdupm COMMAND $<TARGET_FILE:riscv-decomp> --func swdupm ${DC_FIXTURE})
 set_tests_properties(decompile_swdupm PROPERTIES
     FIXTURES_REQUIRED sample_elf
-    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 1:\nL_1cdc.*case 2: goto L_1cdc"
-    FAIL_REGULAR_EXPRESSION "goto \\*|case 1: goto")
+    PASS_REGULAR_EXPRESSION "switch \\(a0\\).*case 1:\n    case 2:"
+    FAIL_REGULAR_EXPRESSION "goto \\*|case 1: goto|case 2: goto")
 
 # swcone: case 1's exit is a shared conditional diamond (also reached
 # from default, so it sits outside the body's private region) whose

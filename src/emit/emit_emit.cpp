@@ -1489,6 +1489,11 @@ private:
 
                     int joinBlock = -1;
                     std::vector<std::set<int>> bstop(nb);
+                    // Private region each inlinable body expanded to —
+                    // kept for the tiny shared-body duplication probe,
+                    // which re-emits exactly this set under a later
+                    // `goto` arm's own label.
+                    std::vector<std::set<int>> regionOf(nb);
                     const auto nextBody = [&](int i) -> int {
                         return i + 1 < nb ? bodies[i + 1].id : -1;
                     };
@@ -1539,6 +1544,7 @@ private:
                                     }
                                 }
                             }
+                            regionOf[i] = region;
                         }
                         // Join-forwarding: an exit block that reaches the join
                         // through only single-continuation edges (straight-line
@@ -1913,6 +1919,150 @@ private:
                         }
                     }
 
+                    // Consecutive bodies aliasing one target block share a
+                    // single emission: `case 2: case 3: <body>` is C's own
+                    // idiom for grouped labels, so a run of adjacent
+                    // same-id bodies prints every label then the body (or
+                    // one `goto`) once — strictly better than a `goto`
+                    // arm per extra label and exact, since every entry
+                    // lands on the same block either way. runAbsorb marks
+                    // non-first members of a run (skipped entirely);
+                    // runLast[i] is the last index of the run starting at
+                    // i, or -1 for singletons.
+                    std::vector<int> runAbsorb(nb, 0), runLast(nb, -1);
+                    for (int i = 0; i < nb;) {
+                        int j = i;
+                        if (bodies[i].id >= 0) {
+                            while (j + 1 < nb &&
+                                   bodies[j + 1].id == bodies[i].id)
+                                ++j;
+                        }
+                        if (j > i) {
+                            runLast[i] = j;
+                            for (int k = i + 1; k <= j; ++k)
+                                runAbsorb[k] = 1;
+                        }
+                        i = j + 1;
+                    }
+
+                    // Tiny shared-body duplication: a NON-adjacent
+                    // `dupLater` arm (`case N: goto L_x;`) whose target
+                    // body is a small private region can repeat the
+                    // body's statements under its own label instead —
+                    // every aliased entry ran the same machine code, so
+                    // the copy is semantics-exact. The probe is
+                    // transactional like the inverted-guard one: the
+                    // representative's region blocks are briefly
+                    // unmarked so emitSeq re-emits them fresh, and the
+                    // attempt commits only when the emitted tail is
+                    // goto/label-free, stays inside the region, fits the
+                    // size cap, and its continuation resolves to
+                    // break/fallthrough/return — never another goto.
+                    constexpr size_t kMaxDupBodyBytes = 384;
+                    constexpr int kMaxDupBodyLines = 8;
+                    const auto dupArm = [&](int i) -> bool {
+                        const SwitchBody& body = bodies[i];
+                        if (body.id < 0 || !dupLater[i] || runLast[i] >= 0 ||
+                            specDepth_ >= kMaxSpecDepth || specBudget_ <= 0)
+                            return false;
+                        int rep = -1;
+                        for (int k = 0; k < i; ++k) {
+                            if (bodies[k].id == body.id) {
+                                rep = k;
+                                break;
+                            }
+                        }
+                        if (rep < 0 || arm[rep]) return false;
+                        const std::set<int>& region = regionOf[rep];
+                        if (region.empty()) return false;
+                        const std::string savedOut = out_;
+                        const auto savedPos = blockPos_;
+                        const auto savedNeed = needLabel_;
+                        const auto savedConsumed = consumed_;
+                        const auto savedMerged = guardMerged_;
+                        const auto savedContPos = contLabelPos_;
+                        const auto savedLoopLbl = needLoopLabel_;
+                        const auto savedClause = clauseOwner_;
+                        const auto savedCtx = ctx_;
+                        const int savedDepth = depth_;
+                        const size_t savedMarks = stmtMarks_.size();
+                        const auto rollback = [&]() {
+                            out_ = savedOut;
+                            blockPos_ = savedPos;
+                            needLabel_ = savedNeed;
+                            consumed_ = savedConsumed;
+                            guardMerged_ = savedMerged;
+                            contLabelPos_ = savedContPos;
+                            needLoopLabel_ = savedLoopLbl;
+                            clauseOwner_ = savedClause;
+                            ctx_ = savedCtx;
+                            depth_ = savedDepth;
+                            stmtMarks_.resize(savedMarks);
+                        };
+                        for (int x : region) consumed_[x] = false;
+                        line(body.isDefault ? "default:"
+                                            : "case " + caseValueText(cur, body.value) + ":",
+                             term.insnAddr);
+                        const size_t bodyOff = out_.size();
+                        depth_++;
+                        ++specDepth_;
+                        const int r = emitSeq(body.id, bstop[rep]);
+                        --specDepth_;
+                        depth_--;
+                        const std::string tail = out_.substr(bodyOff);
+                        bool ok = tail.size() <= kMaxDupBodyBytes &&
+                                  std::count(tail.begin(), tail.end(), '\n') <=
+                                      kMaxDupBodyLines &&
+                                  tail.find("goto") == std::string::npos &&
+                                  tail.find("continue") == std::string::npos &&
+                                  tail.find("break") == std::string::npos &&
+                                  tail.find("case ") == std::string::npos &&
+                                  tail.find("default:") == std::string::npos &&
+                                  tail.find("switch (") == std::string::npos;
+                        // The continuation must be expressible without a
+                        // goto: the global join (break), this arm's own
+                        // next case entry (C fallthrough), or full
+                        // termination (-1).
+                        if (ok && !(r == -1 || r == joinBlock || r == nextBody(i)))
+                            ok = false;
+                        // The copy may re-emit ONLY the representative's
+                        // region: every region block must be consumed
+                        // again and nothing outside it may be newly
+                        // consumed (that would drag post-body code —
+                        // or another case — into the arm).
+                        if (ok) {
+                            for (int x : region) {
+                                if (!consumed_[x]) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (ok) {
+                            const int nB = static_cast<int>(fn_.blocks.size());
+                            for (int b = 0; b < nB && ok; ++b) {
+                                if (consumed_[b] && !savedConsumed[b] &&
+                                    !region.count(b)) {
+                                    ok = false;
+                                }
+                            }
+                        }
+                        if (!ok) {
+                            rollback();
+                            return false;
+                        }
+                        // Commit: keep the emitted copy. blockPos_/
+                        // needLabel_ stay at the representative's positions
+                        // so any pending `goto L_<addr>` still lands on
+                        // the first (identical) copy; nothing needs a
+                        // label for this arm's own id.
+                        blockPos_ = savedPos;
+                        needLabel_ = savedNeed;
+                        if (r >= 0 && r == joinBlock)
+                            line("break;", term.insnAddr);
+                        return true;
+                    };
+
                     auto armGoto = [&](const std::string& prefix, const SwitchBody& body) {
                         out_.append(static_cast<size_t>(depth_) * 2, ' ');
                         if (body.id >= 0) {
@@ -1929,32 +2079,51 @@ private:
                     };
 
                     for (int i = 0; i < nb; ++i) {
+                        if (runAbsorb[i]) continue;
                         const SwitchBody& body = bodies[i];
+                        const int last = runLast[i] >= 0 ? runLast[i] : i;
                         if (arm[i]) {
-                            armGoto(body.isDefault ? "default: "
-                                                   : "case " + caseValueText(cur, body.value) + ": ",
-                                    body);
+                            // A tiny non-adjacent duplicate may repeat its
+                            // body inline; anything else stays a goto arm
+                            // (grouped runs share one goto).
+                            if (dupArm(i)) continue;
+                            std::string prefix;
+                            for (int k = i; k <= last; ++k) {
+                                const SwitchBody& mb = bodies[k];
+                                prefix += mb.isDefault
+                                              ? "default: "
+                                              : "case " + caseValueText(cur, mb.value) + ": ";
+                            }
+                            armGoto(prefix, body);
                             continue;
                         }
-                        line(body.isDefault ? "default:"
-                                            : "case " + caseValueText(cur, body.value) + ":");
+                        for (int k = i; k <= last; ++k) {
+                            const SwitchBody& mb = bodies[k];
+                            line(mb.isDefault
+                                     ? "default:"
+                                     : "case " + caseValueText(cur, mb.value) + ":");
+                        }
                         depth_++;
                         const int r = emitSeq(body.id, bstop[i]);
                         depth_--;
+                        // Fallthrough is only exact into the case entry
+                        // after the WHOLE run — for a grouped run the
+                        // absorbed labels share this body's continuation.
+                        const int after = last + 1 < nb ? bodies[last + 1].id : -1;
                         if (r >= 0) {
                             if (r == joinBlock) {
                                 line("break;", term.insnAddr);
-                            } else if (r != nextBody(i)) {
+                            } else if (r != after) {
                                 // Shared tail, non-adjacent case entry,
                                 // outer code: the target is emitted once
                                 // elsewhere, so a goto preserves the edge.
                                 line(gotoTargetText(r), term.insnAddr);
                             }
-                            // r == nextBody(i): the CFG edge lands on the
-                            // next case entry — C fallthrough into the
-                            // next `case`/`default` label is exact (the
-                            // label is emitted immediately after, whatever
-                            // shape that body takes).
+                            // r == after: the CFG edge lands on the next
+                            // case entry — C fallthrough into the next
+                            // `case`/`default` label is exact (the label
+                            // is emitted immediately after, whatever shape
+                            // that body takes).
                         }
                         // r == -1 means every path returned or looped away.
                     }

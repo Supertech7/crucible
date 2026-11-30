@@ -2459,6 +2459,93 @@ swmidn_words = [
 text += b"".join(word.to_bytes(4, "little") for word in swmidn_words)
 assert len(text) == SWMIDN_ADDR - TEXT_ADDR + 0x44
 
+# int swdupna(int a) { int r = a; switch (a) { case 0: r += 1; break;
+#   case 1: r += 2; break; case 2: r += 3; break; case 3: r += 2; break;
+#   default: r = -1; } return r + 100; }
+# NON-adjacent duplicate case targets: slots 1 and 3 alias the same tiny
+# body block, but case 2's body sits between them so no shared label line
+# is possible. The representative (case 1) inlines; the emitter's
+# transactional duplication probe re-emits the small goto-free body
+# under `case 3:` instead of a `goto` arm.
+SWDUPNA_ADDR = 0x2088
+SWDUPNA_CASE0 = SWDUPNA_ADDR + 0x20   # 0x20a8
+SWDUPNA_SHARED = SWDUPNA_ADDR + 0x28  # 0x20b0  slots 1 and 3
+SWDUPNA_CASE2 = SWDUPNA_ADDR + 0x30   # 0x20b8
+SWDUPNA_DEFAULT = SWDUPNA_ADDR + 0x38  # 0x20c0
+SWDUPNA_JOIN = SWDUPNA_ADDR + 0x40    # 0x20c8
+SWDUPNA_TABLE = 0x3218
+text += b"\0" * (SWDUPNA_ADDR - TEXT_ADDR - len(text))
+swdupna_words = [
+    sltiu(T0, A0, 4),                                     # 0x2088
+    beq(T0, ZERO, SWDUPNA_DEFAULT - (SWDUPNA_ADDR + 4)),  # -> default
+    slli(T1, A0, 2),                                      # 0x2090
+    lui(T2, SWDUPNA_TABLE >> 12),                         # 0x2094  0x3000
+    addi(T2, T2, SWDUPNA_TABLE & 0xFFF),                  # 0x2098  0x1218
+    add(T2, T2, T1),                                      # 0x209c
+    lw(T3, 0, T2),                                        # 0x20a0
+    jalr(ZERO, T3, 0),                                    # 0x20a4
+    addi(A0, A0, 1),                                      # 0x20a8  case 0
+    jal(ZERO, SWDUPNA_JOIN - (SWDUPNA_ADDR + 0x24)),      # 0x20ac -> join
+    addi(A0, A0, 2),                                      # 0x20b0  case 1/3 shared
+    jal(ZERO, SWDUPNA_JOIN - (SWDUPNA_ADDR + 0x2C)),      # 0x20b4 -> join
+    addi(A0, A0, 3),                                      # 0x20b8  case 2
+    jal(ZERO, SWDUPNA_JOIN - (SWDUPNA_ADDR + 0x34)),      # 0x20bc -> join
+    addi(A0, ZERO, -1),                                   # 0x20c0  default
+    jal(ZERO, SWDUPNA_JOIN - (SWDUPNA_ADDR + 0x3C)),      # 0x20c4 -> join
+    addi(A0, A0, 100),                                    # 0x20c8  join
+    ret(),                                                # 0x20cc
+]
+text += b"".join(word.to_bytes(4, "little") for word in swdupna_words)
+assert len(text) == SWDUPNA_ADDR - TEXT_ADDR + 0x48
+
+# int swdupnb(int a) { switch (a) { case 0: ->F2(+10); case 1: case 3:
+#   if (a >= 0) ->SPOS(+1 ->F2) else ->SNEG(-1 ->F1); case 2: ->F1(+20);
+#   default: ->F1(-9) } }
+# Near-miss twin of swdupna: slots 1 and 3 are again non-adjacent aliases
+# of one body, but the shared body is a conditional diamond whose exits
+# land on TWO distinct side-effect tails (F1/F2, like swdupm). The
+# duplication probe's copy would need `goto`s, so case 3 must stay a
+# `goto` arm onto the representative's retrofitted label.
+SWDUPNB_ADDR = 0x20D0
+SWDUPNB_CASE0 = SWDUPNB_ADDR + 0x20    # 0x20f0
+SWDUPNB_SHARED = SWDUPNB_ADDR + 0x28   # 0x20f8  slots 1 and 3
+SWDUPNB_SNEG = SWDUPNB_ADDR + 0x2C     # 0x20fc
+SWDUPNB_SPOS = SWDUPNB_ADDR + 0x34     # 0x2104
+SWDUPNB_CASE2 = SWDUPNB_ADDR + 0x3C    # 0x210c
+SWDUPNB_DEFAULT = SWDUPNB_ADDR + 0x44  # 0x2114
+SWDUPNB_F1 = SWDUPNB_ADDR + 0x4C       # 0x211c
+SWDUPNB_F2 = SWDUPNB_ADDR + 0x58       # 0x2128
+SWDUPNB_TABLE = 0x3228
+swdupnb_words = [
+    sltiu(T0, A0, 4),                                       # 0x20d0
+    beq(T0, ZERO, SWDUPNB_DEFAULT - (SWDUPNB_ADDR + 4)),   # -> default
+    slli(T1, A0, 2),                                        # 0x20d4
+    lui(T2, SWDUPNB_TABLE >> 12),                           # 0x20d8  0x3000
+    addi(T2, T2, SWDUPNB_TABLE & 0xFFF),                    # 0x20dc  0x1228
+    add(T2, T2, T1),                                        # 0x20e0
+    lw(T3, 0, T2),                                          # 0x20e4
+    jalr(ZERO, T3, 0),                                      # 0x20e8
+    addi(A0, ZERO, 10),                                     # 0x20f0 case 0 -> F2
+    jal(ZERO, SWDUPNB_F2 - (SWDUPNB_ADDR + 0x24)),          # 0x20f4 -> F2
+    bge(A0, ZERO, SWDUPNB_SPOS - (SWDUPNB_ADDR + 0x28)),    # 0x20f8 shared hdr
+    addi(A0, A0, -1),                                       # 0x20fc SNEG: r -= 1
+    jal(ZERO, SWDUPNB_F1 - (SWDUPNB_ADDR + 0x30)),          # -> F1
+    addi(A0, A0, 1),                                        # SPOS: r += 1
+    jal(ZERO, SWDUPNB_F2 - (SWDUPNB_ADDR + 0x38)),          # -> F2
+    addi(A0, A0, 20),                                       # case 2 -> F1
+    jal(ZERO, SWDUPNB_F1 - (SWDUPNB_ADDR + 0x40)),          # -> F1
+    addi(A0, ZERO, -9),                                     # default -> F1
+    jal(ZERO, SWDUPNB_F1 - (SWDUPNB_ADDR + 0x48)),          # -> F1
+    addi(A0, A0, 100),                                      # F1: r += 100
+    sw(A0, 0, SP),                                          # *sp = r
+    ret(),                                                  # F1 end
+    addi(A0, A0, 200),                                      # F2: r += 200
+    sw(A0, 4, SP),                                          # sp[1] = r
+    ret(),                                                  # F2 end
+]
+text += b"".join(word.to_bytes(4, "little") for word in swdupnb_words)
+assert len(text) == SWDUPNB_ADDR - TEXT_ADDR + 0x64
+
 # Jump table for switchfn: four case-body addresses, placed in .rodata.
 rodata_words = [SWITCH_CASE0, SWITCH_CASE1, SWITCH_CASE2, SWITCH_CASE3,
                 SWJOIN_CASE0, SWJOIN_CASE1, SWIF_CASE0, SWIF_CASE1]
@@ -2604,6 +2691,16 @@ assert len(rodata) == 0x20C
 rodata += b"".join(w.to_bytes(4, "little") for w in
                    [SWMIDN_CASE0, SWMIDN_CASE1MID, SWMIDN_CASE2])
 assert len(rodata) == 0x218
+# swdupna: four slots; slots 1 and 3 alias the shared tiny body.
+rodata += b"".join(w.to_bytes(4, "little") for w in
+                   [SWDUPNA_CASE0, SWDUPNA_SHARED, SWDUPNA_CASE2,
+                    SWDUPNA_SHARED])
+assert len(rodata) == 0x228
+# swdupnb: four slots; slots 1 and 3 alias the shared multi-exit body.
+rodata += b"".join(w.to_bytes(4, "little") for w in
+                   [SWDUPNB_CASE0, SWDUPNB_SHARED, SWDUPNB_CASE2,
+                    SWDUPNB_SHARED])
+assert len(rodata) == 0x238
 
 
 def align(value, alignment):
@@ -2732,6 +2829,10 @@ def build_elf(path):
     strtab += b"swmid\0"
     name_swmidn = len(strtab)
     strtab += b"swmidn\0"
+    name_swdupna = len(strtab)
+    strtab += b"swdupna\0"
+    name_swdupnb = len(strtab)
+    strtab += b"swdupnb\0"
     name_add = 1
     name_max = 5
     name_sum = 9
@@ -2927,6 +3028,8 @@ def build_elf(path):
         (name_swchain6n, SWCHAIN6N_ADDR, 0x44, 0x12, 1),
         (name_swmid, SWMID_ADDR, 0x44, 0x12, 1),
         (name_swmidn, SWMIDN_ADDR, 0x44, 0x12, 1),
+        (name_swdupna, SWDUPNA_ADDR, 0x48, 0x12, 1),
+        (name_swdupnb, SWDUPNB_ADDR, 0x64, 0x12, 1),
         (name_structshare, STRUCTSHARE_ADDR, 24, 0x12, 1),
         (name_structshare2, STRUCTSHARE2_ADDR, 24, 0x12, 1),
     ]
