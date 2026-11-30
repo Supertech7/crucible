@@ -845,6 +845,10 @@ int runImagePipeline(const CliOptions& opt,
         std::cerr << "error: --sleigh-cspec requires --sleigh\n";
         return 2;
     }
+    if (!opt.sleighVariant.empty() && opt.sleighPath.empty()) {
+        std::cerr << "error: --sleigh-variant requires --sleigh\n";
+        return 2;
+    }
     if (!opt.sleighPath.empty()) {
         if (opt.archHint && *opt.archHint != ArchId::SLEIGH) {
             std::cerr << "error: --arch conflicts with --sleigh (the spec "
@@ -921,13 +925,16 @@ int runImagePipeline(const CliOptions& opt,
                               << ": no <language> definitions\n";
                     return 1;
                 }
-                // Language selection: exact variant is not exposed on
-                // the CLI; prefer variant "default", else the first —
-                // same convention as selectSleighLanguage(""). When a
-                // .pspec was given, prefer the language whose
+                // Language selection: --sleigh-variant is an exact
+                // variant match (selectSleighLanguage's non-empty path);
+                // when it is given the .pspec processorspec heuristic is
+                // skipped — the explicit variant wins. With no variant,
+                // prefer variant "default", else the first — same
+                // convention as selectSleighLanguage(""). When a .pspec
+                // was given (and no variant), prefer the language whose
                 // processorspec resolves to that file.
                 const dc::sleigh::SleighLdefLanguage* lang = nullptr;
-                if (havePspec) {
+                if (havePspec && opt.sleighVariant.empty()) {
                     for (const auto& l : lr->languages) {
                         if (l.processorspec == sp ||
                             fs::path(l.processorspec).filename() ==
@@ -938,10 +945,20 @@ int runImagePipeline(const CliOptions& opt,
                     }
                 }
                 if (!lang)
-                    lang = dc::sleigh::selectSleighLanguage(*lr, "");
+                    lang = dc::sleigh::selectSleighLanguage(
+                        *lr, opt.sleighVariant);
                 if (!lang) {
-                    std::cerr << "error: --sleigh " << ldefsPath
-                              << ": no matching <language>\n";
+                    std::cerr << "error: --sleigh " << ldefsPath;
+                    if (!opt.sleighVariant.empty()) {
+                        std::cerr << ": no <language> with variant '"
+                                  << opt.sleighVariant
+                                  << "' (available:";
+                        for (const auto& l : lr->languages)
+                            std::cerr << " " << l.variant;
+                        std::cerr << ")\n";
+                    } else {
+                        std::cerr << ": no matching <language>\n";
+                    }
                     return 1;
                 }
                 sleighSpecPath = lang->specFile();
@@ -987,6 +1004,12 @@ int runImagePipeline(const CliOptions& opt,
                     std::cerr << "sleigh-ldefs: no .slaspec source; using "
                                  "compiled .sla '" << lang->slafile << "'\n";
             }
+        }
+        if (!opt.sleighVariant.empty() && !specViaLdefs) {
+            std::cerr << "error: --sleigh-variant only applies when "
+                         "--sleigh names a .ldefs (or a .pspec resolved "
+                         "through a sibling .ldefs)\n";
+            return 1;
         }
         // Same-basename sibling .pspec for DIRECT .sla/.slaspec inputs
         // (no .ldefs involved): mirrors the .cspec auto-discovery in

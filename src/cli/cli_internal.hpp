@@ -493,6 +493,12 @@ struct CliOptions {
     // for --sleigh, for .ldefs-style names that differ from the spec
     // basename. Empty = auto-discover <stem>.cspec sibling.
     std::string sleighCspecPath;
+    // --sleigh-variant VARIANT: select a specific <language> variant
+    // when --sleigh names a .ldefs (or a .pspec resolved through a
+    // sibling .ldefs). Exact match on the variant attribute; no match
+    // is an error listing the available variants. Empty = prefer the
+    // "default" variant, else the first language.
+    std::string sleighVariant;
     // --plugin FILE (repeatable): paths to versioned C-ABI plugin DLLs
     // (dc/plugin.hpp). Both decompile paths (runPipeline ELF32 and
     // runImagePipeline --image) load each through a PluginBridge: a

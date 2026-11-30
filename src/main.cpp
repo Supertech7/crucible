@@ -287,6 +287,11 @@ void usage() {
                  "  --sleigh-cspec F   with --sleigh: explicit .cspec calling-\n"
                  "                    convention file (default: auto-discover\n"
                  "                    <stem>.cspec next to the spec)\n"
+                 "  --sleigh-variant V with --sleigh naming a .ldefs (or a\n"
+                 "                    .pspec with a sibling .ldefs): select the\n"
+                 "                    <language> variant exactly (e.g. the\n"
+                 "                    non-default endian variant). Default:\n"
+                 "                    prefer variant \"default\", else first\n"
                  "  --arch-id N        with --image --raw: numeric architecture\n"
                  "                    id for plugin backends (7-15; the range\n"
                  "                    dc::PluginManager reserves for C-ABI plugin\n"
@@ -596,6 +601,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     bool archSet = false;
     std::string sleighPath;
     std::string sleighCspecPath;
+    std::string sleighVariant;
     std::string archIdName;
     bool archIdSet = false;
     std::vector<std::string> pluginPaths;
@@ -756,6 +762,22 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
             sleighCspecPath = arg.substr(15);
             if (sleighCspecPath.empty()) {
                 std::cerr << "error: --sleigh-cspec requires a file path\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg == "--sleigh-variant") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --sleigh-variant requires a variant name\n";
+                exitCode = 2; return false;
+            }
+            sleighVariant = argv[++i];
+            if (sleighVariant.empty()) {
+                std::cerr << "error: --sleigh-variant requires a variant name\n";
+                exitCode = 2; return false;
+            }
+        } else if (arg.rfind("--sleigh-variant=", 0) == 0) {
+            sleighVariant = arg.substr(17);
+            if (sleighVariant.empty()) {
+                std::cerr << "error: --sleigh-variant requires a variant name\n";
                 exitCode = 2; return false;
             }
         } else if (arg == "--arch-id") {
@@ -1484,6 +1506,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     }
     opt.sleighPath = sleighPath;
     opt.sleighCspecPath = sleighCspecPath;
+    opt.sleighVariant = sleighVariant;
     opt.pluginPaths = pluginPaths;
     opt.xrefsOut = xrefsOut;
     opt.refsTarget = refsTarget;

@@ -4414,8 +4414,14 @@ void testLdefsParseAndResolve() {
 
     // Selection: empty variant prefers "default".
     CHECK(dc::sleigh::selectSleighLanguage(r.value, "") == &l0);
-    // Exact variant match.
+    // Exact variant match (the --sleigh-variant CLI path).
+    CHECK(dc::sleigh::selectSleighLanguage(r.value, "default") == &l0);
     CHECK(dc::sleigh::selectSleighLanguage(r.value, "bigend") == &l1);
+    // Matching is on the variant attribute only — a full language id
+    // is not a variant.
+    CHECK(dc::sleigh::selectSleighLanguage(r.value,
+                                           "TestCPU:BE:32:bigend") ==
+          nullptr);
     // No match -> nullptr.
     CHECK(dc::sleigh::selectSleighLanguage(r.value, "nope") == nullptr);
 
