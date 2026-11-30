@@ -516,7 +516,8 @@ namespace {
 // DR7 = control (L enables at bits 0-3, RW/LEN fields at bits
 // 16-31 — same layout the Win32 backend programs). Linux exposes
 // them through PTRACE_PEEK/POKEUSER on struct user::u_debugreg[]:
-// indices 0-3 = DR0-DR3, 4 = DR6, 5 = DR7 (ptrace(2) convention).
+// u_debugreg[i] maps to DRi — indices 0-3 = DR0-DR3, 6 = DR6,
+// 7 = DR7 (indices 4-5 are reserved DR4/DR5; writes fail EIO).
 
 // LEN field encoding: 00->1, 01->2, 10->8, 11->4 bytes.
 uint64_t drLenCode(uint32_t size) {
@@ -787,16 +788,19 @@ void PtraceDebuggerBackend::Impl::curSetPc(Addr pc) {
 
 // ---- watchpoints (x86-64 debug registers) ------------------------------------
 
-// u_debugreg[] byte offset for debug-register index i (0-3 = DR0-DR3,
-// 4 = DR6, 5 = DR7). offsetof() needs a constant designator, so the
-// array base offset plus i*sizeof(long) is used instead.
+// u_debugreg[] is indexed by debug-register NUMBER on Linux x86-64:
+// indices 0-3 = DR0-DR3 (watch addresses), 6 = DR6 (hit status),
+// 7 = DR7 (control). Indices 4-5 are DR4/DR5 — reserved for kernel
+// use; PTRACE_POKEUSER on them fails with EIO (verified on kernel
+// 6.18). offsetof() needs a constant designator, so the array base
+// offset plus i*sizeof(long) is used instead.
 #ifdef DC_PTRACE_X64
 size_t drRegOff(int i) {
     return offsetof(struct user, u_debugreg) +
            static_cast<size_t>(i) * sizeof(long);
 }
-constexpr int kDr6Idx = 4;
-constexpr int kDr7Idx = 5;
+constexpr int kDr6Idx = 6;
+constexpr int kDr7Idx = 7;
 #endif
 
 // Programs the current `watchpoints` set into the traced thread's
@@ -1392,7 +1396,11 @@ Result<std::unique_ptr<IDebuggerBackend>> PtraceDebuggerBackend::open(
     // for ET_DYN/PIE).
     std::vector<MapEntry> maps;
     if (readMaps(im.pid, maps)) {
+        // stat() the exe so exeMaps() can match mappings by
+        // (dev,inode) — robust against path renames; the pathname
+        // compare inside exeMaps() remains the fallback.
         struct stat st {};
+        if (!exeReal.empty()) stat(exeReal.c_str(), &st);
         const auto mine = exeMaps(maps, st, exeReal);
         uint64_t lowest = ~uint64_t{0};
         for (const MapEntry* m : mine) {

@@ -234,6 +234,25 @@ if(MINGW)
 endif()
 add_test(NAME dc_arch_tests COMMAND dc_arch_tests)
 
+# PtraceDebuggerBackend runtime test (src/ptrace_debugger.cpp): needs a
+# real ptrace(2)-capable Linux kernel, so the whole block is Linux-only.
+# The fixture is built -O0 -fno-omit-frame-pointer so `call foo` sites
+# and the rbp frame chain survive; the smoke binary finds the callsites
+# itself (E8 rel32 scan), so no objdump/nm fixture plumbing is needed.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(dc_ptrace_target tests/ptrace_target.c)
+    target_compile_options(dc_ptrace_target PRIVATE
+        -O0 -g -fno-omit-frame-pointer)
+    add_executable(dc_ptrace_smoke tests/ptrace_smoke.cpp)
+    target_link_libraries(dc_ptrace_smoke PRIVATE dc)
+    if(MINGW)
+        target_link_options(dc_ptrace_smoke PRIVATE
+            -static-libgcc -static-libstdc++)
+    endif()
+    add_test(NAME dc_ptrace_smoke
+        COMMAND dc_ptrace_smoke $<TARGET_FILE:dc_ptrace_target>)
+endif()
+
 # Auto-analysis engine tests (dc_disasm slice 1): needs the sample.elf
 # fixture, so it is a separate executable gated on FIXTURES_REQUIRED.
 add_executable(dc_disasm_tests tests/disasm_tests.cpp)

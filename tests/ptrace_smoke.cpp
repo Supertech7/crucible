@@ -1,0 +1,411 @@
+// ptrace_smoke — Linux-only runtime smoke test for
+// PtraceDebuggerBackend (src/ptrace_debugger.cpp). Exercises the real
+// ptrace paths end-to-end against a live process:
+//
+//   * launch via PTRACE_TRACEME + exec (open/PtraceOpenParams)
+//   * attach via PTRACE_ATTACH (--attach <pid>)
+//   * register read/write (GPRs + fp-regs lane), pc()/setPc()
+//   * guest memory read/write (process_vm_* + /proc/pid/mem paths)
+//   * int3 software breakpoints (add/run/lastBreakpointHit/restore)
+//   * PTRACE_SINGLESTEP stepping + stepOver (call detect + ret trap)
+//   * stepOut via the [rsp] return-address heuristic
+//   * DR0-DR3/DR7/DR6 hardware watchpoints (x86-64)
+//   * /proc maps region enumeration + FP-chain stackTrace + ELF
+//     symbol naming
+//   * process-exit and detach paths
+//
+// Usage:
+//   ptrace_smoke <exe> [callsite1_hex [callsite2_hex]]
+//   ptrace_smoke --attach <pid>
+//
+// <exe> should be an ELF64 x86-64 binary with symbols "main", "foo",
+// "g" and TWO `call foo` sites in main; callsite1/callsite2 are the
+// byte offsets from `main` to each call site (objdump), so PIE and
+// non-PIE both work. 0 skips a phase.
+//
+// Exit code 0 = all checks passed. Every check prints PASS/FAIL.
+
+#include "dc/debugger.hpp"
+
+#include <cinttypes>
+#include <cstdint>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
+
+using namespace dc;
+
+static int failures = 0;
+static int checks = 0;
+
+#define CHECK(cond, ...)                                              \
+    do {                                                               \
+        ++checks;                                                      \
+        if (cond) {                                                    \
+            std::printf("PASS  %s:%d  ", __func__, __LINE__);          \
+            std::printf(__VA_ARGS__);                                  \
+            std::printf("\n");                                         \
+        } else {                                                       \
+            ++failures;                                                \
+            std::printf("FAIL  %s:%d  ", __func__, __LINE__);          \
+            std::printf(__VA_ARGS__);                                  \
+            std::printf("\n");                                         \
+        }                                                              \
+    } while (0)
+
+static Addr findSym(const std::vector<std::pair<std::string, Addr>>& syms,
+                    const char* name) {
+    for (const auto& s : syms)
+        if (s.first == name) return s.second;
+    return 0;
+}
+
+// Finds `call foo` (E8 rel32) sites inside main by scanning its bytes:
+// a position p is a callsite when buf[p]==0xE8 and
+// p+5+rel32(p) == fooAddr. Returns up to `want` sites in order; used
+// when no explicit callsite offsets are passed (keeps the test free
+// of objdump/nm fixtures — works for PIE and non-PIE alike).
+static std::vector<Addr> findCallSites(IDebuggerBackend& dbg, Addr mainAddr,
+                                     Addr fooAddr, size_t want) {
+    std::vector<Addr> out;
+    if (mainAddr == 0 || fooAddr == 0) return out;
+    // Scan a generous window: -O0 main bodies are tiny; 4 KiB covers
+    // even much larger functions before the next symbol.
+    constexpr size_t kScan = 4096;
+    std::vector<uint8_t> buf(kScan);
+    for (size_t off = 0; off + 8 <= kScan; off += 8) {
+        uint64_t v = 0;
+        if (!dbg.readMem(mainAddr + off, 8, v)) break;
+        std::memcpy(buf.data() + off, &v, 8);
+    }
+    for (size_t i = 0; i + 5 <= kScan && out.size() < want; ++i) {
+        if (buf[i] != 0xE8) continue;
+        int32_t rel = 0;
+        std::memcpy(&rel, buf.data() + i + 1, 4);
+        const Addr target =
+            mainAddr + i + 5 + static_cast<int64_t>(rel);
+        if (target == fooAddr) out.push_back(mainAddr + i);
+    }
+    return out;
+}
+
+// Attach-mode run: minimal checks (regs + memory + detach).
+static int runAttach(uint32_t pid) {
+    PtraceOpenParams params;
+    params.pid = pid;
+    PtraceImageInfo info;
+    auto res = PtraceDebuggerBackend::open(params, info);
+    CHECK(res.has_value(), "attach open failed: %s",
+          res.has_value() ? "" : res.error.c_str());
+    if (!res.has_value()) return 1;
+    auto& dbg = res.value;  // unique_ptr<IDebuggerBackend>
+    CHECK(info.pid == pid, "attach info.pid=%u want %u", info.pid, pid);
+    CHECK(dbg->archName() == "x86-64", "attach arch=%s",
+          dbg->archName().c_str());
+    CHECK(dbg->pc() != 0, "attach pc=0x%" PRIx64, dbg->pc());
+    uint64_t v = 0;
+    CHECK(dbg->readMem(dbg->pc(), 4, v), "attach readMem@pc failed");
+    CHECK(dbg->threadCount() >= 1, "attach threadCount=%u",
+          dbg->threadCount());
+    // Destructor detaches without killing — caller verifies liveness.
+    return failures ? 1 : 0;
+}
+
+// Spawn-attach run: fork+exec `exe arg`, then PTRACE_ATTACH the child.
+// Needed under yama ptrace_scope=1 (attach is restricted to
+// descendants — a sibling attach correctly fails EPERM).
+static int runSpawnAttach(const char* exe, const char* arg) {
+    pid_t child = fork();
+    if (child < 0) {
+        std::fprintf(stderr, "fork failed\n");
+        return 2;
+    }
+    if (child == 0) {
+        execl(exe, exe, arg, static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    usleep(100000);  // let the child reach a steady state
+    PtraceOpenParams params;
+    params.pid = static_cast<uint32_t>(child);
+    PtraceImageInfo info;
+    auto res = PtraceDebuggerBackend::open(params, info);
+    CHECK(res.has_value(), "spawn-attach open failed: %s",
+          res.has_value() ? "" : res.error.c_str());
+    if (res.has_value()) {
+        auto& dbg = res.value;
+        CHECK(info.pid == static_cast<uint32_t>(child),
+              "spawn-attach info.pid=%u want %d", info.pid, child);
+        CHECK(dbg->archName() == "x86-64", "spawn-attach arch=%s",
+              dbg->archName().c_str());
+        CHECK(dbg->pc() != 0, "spawn-attach pc=0x%" PRIx64, dbg->pc());
+        uint64_t v = 0;
+        CHECK(dbg->readMem(dbg->pc(), 4, v),
+              "spawn-attach readMem@pc failed");
+        // Step a few instructions while attached.
+        DebugRunResult s = dbg->stepN(2);
+        CHECK(s.rc == 0, "spawn-attach stepN rc=%d", s.rc);
+        // `dbg` destructs here -> PTRACE_DETACH, child keeps running.
+    }
+    // Verify the tracee survived detach, then clean up.
+    usleep(100000);
+    if (kill(child, 0) == 0) {
+        CHECK(true, "tracee alive after detach");
+        kill(child, SIGKILL);
+    } else {
+        CHECK(false, "tracee died after detach");
+    }
+    int st = 0;
+    waitpid(child, &st, 0);
+    return failures ? 1 : 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc >= 3 && std::strcmp(argv[1], "--attach") == 0) {
+        return runAttach(static_cast<uint32_t>(std::strtoul(argv[2],
+                                                          nullptr, 0)));
+    }
+    if (argc >= 4 && std::strcmp(argv[1], "--spawn-attach") == 0) {
+        return runSpawnAttach(argv[2], argv[3]);
+    }
+    if (argc < 2) {
+        std::fprintf(stderr,
+                     "usage: %s <exe> [callsite1_hex [callsite2_hex]]\n"
+                     "       %s --attach <pid>\n",
+                     argv[0], argv[0]);
+        return 2;
+    }
+    const std::string exe = argv[1];
+    // Optional callsite byte-offsets from `main`; when both are 0 the
+    // harness auto-detects `call foo` (E8 rel32) sites itself.
+    const uint64_t callsite1Off =
+        argc >= 3 ? std::strtoull(argv[2], nullptr, 0) : 0;
+    const uint64_t callsite2Off =
+        argc >= 4 ? std::strtoull(argv[3], nullptr, 0) : 0;
+
+    // ---------- open (launch) ----------
+    PtraceOpenParams params;
+    params.exePath = exe;
+    PtraceImageInfo info;
+    auto res = PtraceDebuggerBackend::open(params, info);
+    CHECK(res.has_value(), "open failed: %s",
+          res.has_value() ? "" : res.error.c_str());
+    if (!res.has_value()) return 1;
+    std::unique_ptr<IDebuggerBackend> dbg = std::move(res.value);
+
+    CHECK(dbg->name() && std::strcmp(dbg->name(), "ptrace") == 0,
+          "name=%s", dbg->name());
+    CHECK(dbg->archName() == "x86-64", "arch=%s",
+          dbg->archName().c_str());
+    CHECK(info.pid != 0, "info.pid=0");
+    CHECK(info.entry != 0, "info.entry=0");
+    CHECK(info.imageBase != 0, "info.imageBase=0");
+    CHECK(dbg->supportsWatchpoints(), "supportsWatchpoints false");
+    CHECK(dbg->supportsStepOver(), "supportsStepOver false");
+    CHECK(dbg->supportsStepOut(), "supportsStepOut false");
+    CHECK(dbg->threadCount() >= 1, "threadCount=%u",
+          dbg->threadCount());
+    CHECK(dbg->regionCount() > 0, "regionCount=0");
+    CHECK(!dbg->symbols().empty(), "no symbols (note=%s)",
+          static_cast<PtraceDebuggerBackend*>(dbg.get())
+              ->symbolNote()
+              .c_str());
+
+    const Addr mainAddr = findSym(dbg->symbols(), "main");
+    const Addr fooAddr = findSym(dbg->symbols(), "foo");
+    const Addr gAddr = findSym(dbg->symbols(), "g");
+    CHECK(mainAddr != 0, "symbol 'main' missing");
+    CHECK(fooAddr != 0, "symbol 'foo' missing");
+    CHECK(gAddr != 0, "symbol 'g' missing");
+
+    // ---------- registers ----------
+    const auto& desc = dbg->regDesc();
+    CHECK(desc.size() == 56, "regDesc size=%zu want 56", desc.size());
+    uint8_t rb[8] = {};
+    CHECK(dbg->regRead(16, rb, 8), "regRead rip failed");
+    uint64_t rip = 0;
+    for (int i = 7; i >= 0; --i) rip = (rip << 8) | rb[i];
+    CHECK(rip == dbg->pc(), "rip reg 0x%" PRIx64 " != pc() 0x%" PRIx64,
+          rip, dbg->pc());
+    CHECK(dbg->regRead(7, rb, 8), "regRead rsp failed");
+    uint64_t rsp = 0;
+    for (int i = 7; i >= 0; --i) rsp = (rsp << 8) | rb[i];
+    CHECK(rsp != 0, "rsp=0");
+
+    // regWrite/regRead round-trip on rcx (idx 2) — clobbers a
+    // caller-saved reg at the exec stop; harmless.
+    const uint8_t rcxVal[8] = {0x41, 0x42, 0x43, 0x44,
+                               0x45, 0x46, 0x47, 0x48};
+    CHECK(dbg->regWrite(2, rcxVal, 8), "regWrite rcx failed");
+    uint8_t rb2[8] = {};
+    CHECK(dbg->regRead(2, rb2, 8) && std::memcmp(rb2, rcxVal, 8) == 0,
+          "rcx round-trip mismatch");
+
+    // ---------- memory ----------
+    if (gAddr != 0) {
+        CHECK(dbg->writeMem(gAddr, 4, 0x11223344ull),
+              "writeMem g failed");
+        uint64_t mv = 0;
+        CHECK(dbg->readMem(gAddr, 4, mv) &&
+                  (mv & 0xFFFFFFFFull) == 0x11223344ull,
+              "readMem g=0x%" PRIx64, mv);
+        dbg->writeMem(gAddr, 4, 0);
+    }
+    uint64_t spv = 0;
+    CHECK(dbg->readMem(rsp, 8, spv), "readMem [rsp] failed");
+
+    // ---------- stepping ----------
+    DebugRunResult s = dbg->stepN(4);
+    CHECK(s.rc == 0, "stepN(4) rc=%d", s.rc);
+    CHECK(dbg->steps() >= 4, "steps()=%" PRIu64, dbg->steps());
+    CHECK(dbg->pc() != rip, "pc unchanged after steps");
+
+    // ---------- breakpoint at main ----------
+    CHECK(mainAddr != 0 && dbg->addBreakpoint(mainAddr),
+          "addBreakpoint(main) failed: %s", dbg->lastError().c_str());
+    DebugRunResult r = dbg->run(0);
+    CHECK(r.rc == -6, "run->main rc=%d want -6 (err=%s)", r.rc,
+          dbg->lastError().c_str());
+    CHECK(dbg->lastBreakpointHit() == mainAddr,
+          "lastBreakpointHit=0x%" PRIx64 " want 0x%" PRIx64,
+          dbg->lastBreakpointHit(), mainAddr);
+    CHECK(dbg->pc() == mainAddr, "pc after bp=0x%" PRIx64,
+          dbg->pc());
+
+    // ---------- stackTrace inside main ----------
+    {
+        auto frames = static_cast<PtraceDebuggerBackend*>(dbg.get())
+                          ->stackTrace();
+        CHECK(!frames.empty(), "stackTrace empty (note=%s)",
+              static_cast<PtraceDebuggerBackend*>(dbg.get())
+                  ->unwindNote()
+                  .c_str());
+        if (!frames.empty()) {
+            CHECK(frames[0].pc == mainAddr, "frame0 pc=0x%" PRIx64,
+                  frames[0].pc);
+            CHECK(!frames[0].module.empty(), "frame0 module empty");
+            std::printf("info  frame0: pc=0x%" PRIx64 " mod=%s fn=%s\n",
+                        frames[0].pc, frames[0].module.c_str(),
+                        frames[0].function.c_str());
+        }
+    }
+
+    // ---------- stepOver across the FIRST `call foo` ----------
+    // Lands just past callsite1; foo has NOT been breakpointed yet —
+    // the second call below still reaches it.
+    Addr callsite1 = mainAddr + callsite1Off;
+    Addr callsite2 = mainAddr + callsite2Off;
+    if (callsite1Off == 0 && callsite2Off == 0 && mainAddr != 0) {
+        const auto sites = findCallSites(*dbg, mainAddr, fooAddr, 2);
+        if (sites.size() > 0) callsite1 = sites[0];
+        if (sites.size() > 1) callsite2 = sites[1];
+        std::printf("info  auto callsites: %zu found (cs1=0x%" PRIx64
+                    " cs2=0x%" PRIx64 ")\n",
+                    sites.size(), callsite1, callsite2);
+    }
+    const bool haveCs1 = callsite1 != mainAddr && callsite1 != 0;
+    const bool haveCs2 = callsite2 != mainAddr && callsite2 != 0;
+    if (haveCs1) {
+        CHECK(dbg->addBreakpoint(callsite1),
+              "addBreakpoint(callsite1) failed: %s",
+              dbg->lastError().c_str());
+        r = dbg->run(0);
+        CHECK(r.rc == -6 && dbg->pc() == callsite1,
+              "run->callsite1 rc=%d pc=0x%" PRIx64, r.rc, dbg->pc());
+        uint64_t insn = 0;
+        CHECK(dbg->readMem(callsite1, 8, insn), "readMem callsite1");
+        CHECK((insn & 0xFF) == 0xE8,
+              "callsite1 insn not E8 call: 0x%" PRIx64, insn & 0xFF);
+        const Addr expectedRet = callsite1 + 5;
+        DebugRunResult so = dbg->stepOver();
+        CHECK(so.rc == 0, "stepOver rc=%d (err=%s)", so.rc,
+              dbg->lastError().c_str());
+        CHECK(dbg->pc() == expectedRet,
+              "stepOver pc=0x%" PRIx64 " want 0x%" PRIx64, dbg->pc(),
+              expectedRet);
+        dbg->removeBreakpoint(callsite1);
+    }
+
+    // ---------- bp at foo (via 2nd call) + stepOut ----------
+    // Run to callsite2 first so pc sits at the second `call foo`;
+    // then a foo breakpoint + stepOut exercises the return-address
+    // heuristic back into main.
+    if (fooAddr != 0 && haveCs2) {
+        CHECK(dbg->addBreakpoint(callsite2),
+              "addBreakpoint(callsite2) failed: %s",
+              dbg->lastError().c_str());
+        r = dbg->run(0);
+        CHECK(r.rc == -6 && dbg->pc() == callsite2,
+              "run->callsite2 rc=%d pc=0x%" PRIx64, r.rc, dbg->pc());
+        CHECK(dbg->addBreakpoint(fooAddr),
+              "addBreakpoint(foo) failed: %s", dbg->lastError().c_str());
+        r = dbg->run(0);
+        CHECK(r.rc == -6 && dbg->pc() == fooAddr,
+              "run->foo rc=%d pc=0x%" PRIx64, r.rc, dbg->pc());
+        // stackTrace while stopped at foo's entry.
+        auto frames = static_cast<PtraceDebuggerBackend*>(dbg.get())
+                          ->stackTrace();
+        CHECK(!frames.empty(), "stackTrace@foo empty");
+        if (!frames.empty()) {
+            std::printf("info  @foo frame0: pc=0x%" PRIx64 " fn=%s "
+                        "nframes=%zu\n",
+                        frames[0].pc, frames[0].function.c_str(),
+                        frames.size());
+        }
+        DebugRunResult so = dbg->stepOut();
+        // stepOut returns to the insn after `call foo` in main.
+        CHECK(so.rc == 0, "stepOut rc=%d (err=%s)", so.rc,
+              dbg->lastError().c_str());
+        CHECK(dbg->pc() == callsite2 + 5,
+              "stepOut pc=0x%" PRIx64 " want 0x%" PRIx64, dbg->pc(),
+              callsite2 + 5);
+        dbg->removeBreakpoint(fooAddr);
+        dbg->removeBreakpoint(callsite2);
+    }
+
+    // ---------- hardware watchpoint on g ----------
+    if (gAddr != 0) {
+        dbg->clearWatchHits();
+        CHECK(dbg->addWatchpoint(gAddr, 4, WatchKind::Write),
+              "addWatchpoint failed: %s", dbg->lastError().c_str());
+        r = dbg->run(0);
+        CHECK(r.rc == -5, "run->watch rc=%d want -5 (err=%s)", r.rc,
+              dbg->lastError().c_str());
+        CHECK(!dbg->watchHits().empty(), "watchHits empty");
+        if (!dbg->watchHits().empty()) {
+            const WatchHit& h = dbg->watchHits().back();
+            CHECK(h.watchAddr == gAddr,
+                  "watchAddr=0x%" PRIx64 " want 0x%" PRIx64, h.watchAddr,
+                  gAddr);
+            std::printf("info  watch hit: addr=0x%" PRIx64 " pc=0x%" PRIx64
+                        " write=%d\n",
+                        h.addr, h.pc, h.write ? 1 : 0);
+        }
+        dbg->clearWatchpoints();
+        // Continue to exit: rc 1 = process exit.
+        r = dbg->run(0);
+        CHECK(r.rc == 1, "run->exit rc=%d want 1", r.rc);
+        CHECK(dbg->threadCount() == 0, "threadCount after exit=%u",
+              dbg->threadCount());
+    }
+
+    // ---------- regions sanity ----------
+    bool sawExec = false;
+    for (size_t i = 0; i < dbg->regionCount(); ++i) {
+        (void)dbg->regionBase(i);
+        (void)dbg->regionSize(i);
+        (void)dbg->regionWritable(i);
+    }
+    // (perms aren't exposed; just ensure enumeration didn't crash)
+    CHECK(true, "region enumeration ok (%zu regions)",
+          dbg->regionCount());
+    (void)sawExec;
+
+    std::printf("\n%d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
