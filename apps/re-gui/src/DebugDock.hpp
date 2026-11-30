@@ -8,10 +8,17 @@
 //
 //   - target row: ELF/exe path + optional entry/func + args, Connect
 //     (emuOpen for image emulation, emuOpenNative for a real process)
-//   - Step / Step Over / Run / Stop buttons (emuStep / emuStepOver /
-//     emuRun / emuClose)
-//   - registers table (emuRegs, refreshed after every stop)
+//   - Step / Step Over / Step Out / Run / Stop buttons (emuStep /
+//     emuStepOver / emuStepOut / emuRun / emuClose)
+//   - registers table (emuRegs, refreshed after every stop) + a
+//     set-register row (emuRegWrite; "pc" routes to emuSetPc)
+//   - threads list (emuThreads — real OS threads on emuOpenNative,
+//     honest count=1 on image emus) + native stack unwind
+//     (emuStack for the selected thread)
 //   - memory hex dump (emuMemRead addr+len)
+//   - watchpoint row + local list (emuWatch / emuUnwatch — rv32 image
+//     emus and x86 native DR watchpoints; disabled elsewhere)
+//   - rewind controls (emuRewind / emuRewindTo — image emus only)
 //   - breakpoint list + add/remove/clear (emuBreak / emuUnbreak /
 //     emuBreaks)
 //   - session status + RPC log
@@ -39,6 +46,7 @@
 #include <functional>
 
 class QCheckBox;
+class QComboBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -86,16 +94,27 @@ private:
                          const QString& error, const QString& kind);
     void onStep();
     void onStepOver();
+    void onStepOut();
     void onRun();
     void onStop();
+    void onRegSet();
+    void onStackRefresh();
+    void onWatchAdd();
+    void onWatchClear();
+    void onRewind();
+    void onRewindTo();
     void onMemRead();
     void onBpAdd();
     void onBpRemove();
     void onBpClear();
 
     void refreshRegs();
+    void refreshThreads();
+    void refreshStack();
     void refreshBreaks();
     void fillRegs(const dc::Json& result);
+    void fillThreads(const dc::Json& result);
+    void fillStack(const dc::Json& result);
     void fillMemory(const dc::Json& result);
     void fillBreaks(const dc::Json& result);
     void afterStop(const QString& what, const dc::Json& result);
@@ -110,6 +129,9 @@ private:
     void logLine(const QString& text);
     void setSessionOpen(bool open);
     void updateButtons();
+    // Recompute capsWatch_/capsRewind_/capsStack_ from the session
+    // kind + arch, then apply widget enablement.
+    void updateCapabilities();
     QString sessionKey() const { return key_; }
 
     // Widget tree.
@@ -121,10 +143,27 @@ private:
     QPushButton* connectBtn_ = nullptr;
     QPushButton* stepBtn_ = nullptr;
     QPushButton* stepOverBtn_ = nullptr;
+    QPushButton* stepOutBtn_ = nullptr;
     QPushButton* runBtn_ = nullptr;
     QPushButton* stopBtn_ = nullptr;
     QSpinBox* runMaxSpin_ = nullptr;
     QLabel* statusLabel_ = nullptr;
+    QLineEdit* regNameEdit_ = nullptr;
+    QLineEdit* regValueEdit_ = nullptr;
+    QPushButton* regSetBtn_ = nullptr;
+    QListWidget* threadsList_ = nullptr;
+    QPushButton* stackBtn_ = nullptr;
+    QListWidget* stackList_ = nullptr;
+    QLineEdit* watchAddrEdit_ = nullptr;
+    QSpinBox* watchSizeSpin_ = nullptr;
+    QComboBox* watchKindCombo_ = nullptr;
+    QPushButton* watchAddBtn_ = nullptr;
+    QPushButton* watchClearBtn_ = nullptr;
+    QListWidget* watchList_ = nullptr;
+    QSpinBox* rewindStepsSpin_ = nullptr;
+    QPushButton* rewindBtn_ = nullptr;
+    QLineEdit* rewindToEdit_ = nullptr;
+    QPushButton* rewindToBtn_ = nullptr;
     QTableWidget* regsTable_ = nullptr;
     QLabel* regsInfoLabel_ = nullptr;
     QLineEdit* memAddrEdit_ = nullptr;
@@ -145,5 +184,12 @@ private:
     QMap<int, RpcCallback> pending_;
     QString key_;        // params.elf session key (= target text)
     QString lastPc_;     // last reported pc (hex string) for mem default
+    QString sessionKind_;   // "emu" | "native" | "" (open path used)
+    QString sessionArch_;   // arch tag from emuOpen*/emuRegs result
     bool sessionOpen_ = false;
+    // Backend capability gates computed from sessionKind_/sessionArch_
+    // (see updateButtons); the RPC still reports real errors.
+    bool capsWatch_ = false;    // emuWatch/emuUnwatch usable
+    bool capsRewind_ = false;   // emuRewind/emuRewindTo usable
+    bool capsStack_ = false;    // emuStack usable (native only)
 };

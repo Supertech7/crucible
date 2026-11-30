@@ -3,6 +3,7 @@
 #include "dc/rpcproto.hpp"
 
 #include <QCheckBox>
+#include <QComboBox>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFontDatabase>
@@ -104,8 +105,24 @@ DebugDock::DebugDock(QWidget* parent) : QDockWidget(QStringLiteral("Debug"), par
     connect(stepBtn_, &QPushButton::clicked, this, &DebugDock::onStep);
     connect(stepOverBtn_, &QPushButton::clicked, this,
             &DebugDock::onStepOver);
+    connect(stepOutBtn_, &QPushButton::clicked, this,
+            &DebugDock::onStepOut);
     connect(runBtn_, &QPushButton::clicked, this, &DebugDock::onRun);
     connect(stopBtn_, &QPushButton::clicked, this, &DebugDock::onStop);
+    connect(regSetBtn_, &QPushButton::clicked, this,
+            &DebugDock::onRegSet);
+    connect(regValueEdit_, &QLineEdit::returnPressed, this,
+            &DebugDock::onRegSet);
+    connect(stackBtn_, &QPushButton::clicked, this,
+            &DebugDock::onStackRefresh);
+    connect(watchAddBtn_, &QPushButton::clicked, this,
+            &DebugDock::onWatchAdd);
+    connect(watchClearBtn_, &QPushButton::clicked, this,
+            &DebugDock::onWatchClear);
+    connect(rewindBtn_, &QPushButton::clicked, this,
+            &DebugDock::onRewind);
+    connect(rewindToBtn_, &QPushButton::clicked, this,
+            &DebugDock::onRewindTo);
     connect(memReadBtn_, &QPushButton::clicked, this, &DebugDock::onMemRead);
     connect(bpAddBtn_, &QPushButton::clicked, this, &DebugDock::onBpAdd);
     connect(bpRemoveBtn_, &QPushButton::clicked, this, &DebugDock::onBpRemove);
@@ -209,6 +226,13 @@ void DebugDock::buildUi() {
     stepBtn_->setObjectName(QStringLiteral("debugStep"));
     stepOverBtn_ = new QPushButton(QStringLiteral("Step Over"));
     stepOverBtn_->setObjectName(QStringLiteral("debugStepOver"));
+    stepOutBtn_ = new QPushButton(QStringLiteral("Step Out"));
+    stepOutBtn_->setObjectName(QStringLiteral("debugStepOut"));
+    stepOutBtn_->setToolTip(
+        QStringLiteral("emuStepOut — run until the link-register "
+                       "return address (rv32/rv64/aarch64 emus and "
+                       "native backends; x86-64 emu returns rc -4 "
+                       "unsupported)."));
     runBtn_ = new QPushButton(QStringLiteral("Run"));
     runBtn_->setObjectName(QStringLiteral("debugRun"));
     runMaxSpin_ = new QSpinBox;
@@ -224,6 +248,7 @@ void DebugDock::buildUi() {
                        "its own halt/budget."));
     ctlRow->addWidget(stepBtn_);
     ctlRow->addWidget(stepOverBtn_);
+    ctlRow->addWidget(stepOutBtn_);
     ctlRow->addWidget(runBtn_);
     ctlRow->addWidget(runMaxSpin_);
     ctlRow->addWidget(stopBtn_);
@@ -232,6 +257,34 @@ void DebugDock::buildUi() {
     statusLabel_->setObjectName(QStringLiteral("debugStatus"));
     ctlRow->addWidget(statusLabel_, 1);
     root->addLayout(ctlRow);
+
+    // ---- Rewind (image emus only; disabled on native sessions) -------
+    auto* rewindRow = new QHBoxLayout;
+    rewindRow->addWidget(new QLabel(QStringLiteral("rewind")));
+    rewindStepsSpin_ = new QSpinBox;
+    rewindStepsSpin_->setRange(1, 1000000);
+    rewindStepsSpin_->setValue(16);
+    rewindStepsSpin_->setMaximumWidth(90);
+    rewindStepsSpin_->setToolTip(
+        QStringLiteral("emuRewind steps — reverse-execute over the "
+                       "per-step undo trace (bounded by the 4096-record "
+                       "ring). Image emus only."));
+    rewindBtn_ = new QPushButton(QStringLiteral("Rewind"));
+    rewindBtn_->setObjectName(QStringLiteral("debugRewind"));
+    rewindToEdit_ = new QLineEdit;
+    rewindToEdit_->setPlaceholderText(QStringLiteral("pc (opt)"));
+    rewindToEdit_->setMaximumWidth(120);
+    rewindToEdit_->setToolTip(
+        QStringLiteral("emuRewindTo target pc (0x…/decimal); empty "
+                       "uses the last reported pc. Image emus only."));
+    rewindToBtn_ = new QPushButton(QStringLiteral("Rewind To"));
+    rewindToBtn_->setObjectName(QStringLiteral("debugRewindTo"));
+    rewindRow->addWidget(rewindStepsSpin_);
+    rewindRow->addWidget(rewindBtn_);
+    rewindRow->addWidget(rewindToEdit_);
+    rewindRow->addWidget(rewindToBtn_);
+    rewindRow->addStretch(1);
+    root->addLayout(rewindRow);
 
     // ---- Registers ------------------------------------------------------
     regsInfoLabel_ = new QLabel;
@@ -249,6 +302,49 @@ void DebugDock::buildUi() {
     regsTable_->setAlternatingRowColors(true);
     regsTable_->setMaximumHeight(180);
     root->addWidget(regsTable_);
+
+    // ---- Set register (emuRegWrite; "pc" routes to emuSetPc) -----------
+    auto* regRow = new QHBoxLayout;
+    regRow->addWidget(new QLabel(QStringLiteral("set reg")));
+    regNameEdit_ = new QLineEdit;
+    regNameEdit_->setPlaceholderText(
+        QStringLiteral("name (emuRegs key; 'pc' sets pc)"));
+    regNameEdit_->setMaximumWidth(180);
+    regRow->addWidget(regNameEdit_);
+    regValueEdit_ = new QLineEdit;
+    regValueEdit_->setPlaceholderText(QStringLiteral("value (0x…/dec)"));
+    regRow->addWidget(regValueEdit_, 1);
+    regSetBtn_ = new QPushButton(QStringLiteral("Set"));
+    regSetBtn_->setObjectName(QStringLiteral("debugRegSet"));
+    regRow->addWidget(regSetBtn_);
+    root->addLayout(regRow);
+
+    // ---- Threads + stack (emuThreads / emuStack) ------------------------
+    threadsList_ = new QListWidget;
+    threadsList_->setMaximumHeight(80);
+    threadsList_->setToolTip(
+        QStringLiteral("emuThreads — real OS threads on native "
+                       "sessions; image emus report a single "
+                       "threaded entry. Refreshed on every stop."));
+    root->addWidget(threadsList_);
+    auto* stackRow = new QHBoxLayout;
+    stackRow->addWidget(new QLabel(QStringLiteral("stack")));
+    stackBtn_ = new QPushButton(QStringLiteral("Refresh"));
+    stackBtn_->setObjectName(QStringLiteral("debugStack"));
+    stackBtn_->setToolTip(
+        QStringLiteral("emuStack — unwind the selected thread "
+                       "(tid 0 = thread that produced the pending "
+                       "stop). Native sessions only."));
+    stackRow->addWidget(stackBtn_);
+    stackRow->addStretch(1);
+    root->addLayout(stackRow);
+    stackList_ = new QListWidget;
+    stackList_->setMaximumHeight(110);
+    stackList_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    stackList_->setToolTip(
+        QStringLiteral("emuStack frames: pc sp fp module "
+                       "function+offset"));
+    root->addWidget(stackList_);
 
     // ---- Memory ---------------------------------------------------------
     auto* memRow = new QHBoxLayout;
@@ -274,6 +370,50 @@ void DebugDock::buildUi() {
     memView_->setMaximumHeight(160);
     memView_->setPlaceholderText(QStringLiteral("memory dump appears here"));
     root->addWidget(memView_);
+
+    // ---- Watchpoints (emuWatch / emuUnwatch) -----------------------------
+    // rv32 image emus + x86 native DR watchpoints; other backends get
+    // disabled controls (see updateCapabilities).
+    auto* watchRow = new QHBoxLayout;
+    watchRow->addWidget(new QLabel(QStringLiteral("watch @")));
+    watchAddrEdit_ = new QLineEdit;
+    watchAddrEdit_->setPlaceholderText(QStringLiteral("0x…"));
+    watchAddrEdit_->setMaximumWidth(140);
+    watchRow->addWidget(watchAddrEdit_);
+    watchRow->addWidget(new QLabel(QStringLiteral("size")));
+    watchSizeSpin_ = new QSpinBox;
+    watchSizeSpin_->setRange(1, 16);
+    watchSizeSpin_->setValue(4);
+    watchSizeSpin_->setMaximumWidth(60);
+    watchRow->addWidget(watchSizeSpin_);
+    watchRow->addWidget(new QLabel(QStringLiteral("kind")));
+    watchKindCombo_ = new QComboBox;
+    watchKindCombo_->addItems({QStringLiteral("write"),
+                               QStringLiteral("read"),
+                               QStringLiteral("readwrite")});
+    watchKindCombo_->setToolTip(
+        QStringLiteral("emuWatch kind — write|read|readwrite. "
+                       "Native ptrace/x86 DR watchpoints are "
+                       "write-only; unsupported kinds error out."));
+    watchRow->addWidget(watchKindCombo_);
+    watchAddBtn_ = new QPushButton(QStringLiteral("Add"));
+    watchAddBtn_->setObjectName(QStringLiteral("debugWatchAdd"));
+    watchClearBtn_ = new QPushButton(QStringLiteral("Clear"));
+    watchClearBtn_->setObjectName(QStringLiteral("debugWatchClear"));
+    watchClearBtn_->setToolTip(
+        QStringLiteral("emuUnwatch — clears ALL watchpoints and hit "
+                       "history server-side."));
+    watchRow->addWidget(watchAddBtn_);
+    watchRow->addWidget(watchClearBtn_);
+    watchRow->addStretch(1);
+    root->addLayout(watchRow);
+    watchList_ = new QListWidget;
+    watchList_->setMaximumHeight(70);
+    watchList_->setToolTip(
+        QStringLiteral("Watchpoints added this session (local list — "
+                       "the RPC has no enumerate verb; Clear issues "
+                       "emuUnwatch for all)."));
+    root->addWidget(watchList_);
 
     // ---- Breakpoints ----------------------------------------------------
     auto* bpRow = new QHBoxLayout;
@@ -446,8 +586,14 @@ void DebugDock::disconnectDaemon() {
     pending_.clear();
     outBuf_.clear();
     sessionOpen_ = false;
+    sessionKind_.clear();
+    sessionArch_.clear();
+    capsWatch_ = capsRewind_ = capsStack_ = false;
     lastPc_.clear();
     setSessionOpen(false);
+    threadsList_->clear();
+    stackList_->clear();
+    watchList_->clear();
     logLine(QStringLiteral("daemon stopped"));
 }
 
@@ -475,12 +621,21 @@ void DebugDock::onSessionOpened(bool ok, const dc::Json& r,
                     .arg(error));
         emit statusMessage(QStringLiteral("Debug: open failed — %1")
                                .arg(error));
+        sessionKind_.clear();
+        sessionArch_.clear();
         setSessionOpen(false);
         return;
     }
     auto* arch = r.find("arch");
     auto* pc = r.find("pc");
     auto* entry = r.find("entry");
+    // Capability gating inputs: which open path was used + the arch
+    // tag ("rv32"/"rv64"/"aarch64"/"x86-64" emu; "x86-64"/"x86-32"/
+    // "aarch64" native).
+    sessionKind_ = kind;
+    sessionArch_.clear();
+    if (arch && arch->type == dc::Json::Type::Str)
+        sessionArch_ = QString::fromStdString(arch->str);
     statusLabel_->setText(
         QStringLiteral("%1 %2 entry=%3 pc=%4")
             .arg(kind)
@@ -505,6 +660,8 @@ void DebugDock::onSessionOpened(bool ok, const dc::Json& r,
     emit statusMessage(QStringLiteral("Debug: %1 session open").arg(kind));
     refreshRegs();
     refreshBreaks();
+    refreshThreads();
+    if (capsStack_) refreshStack();
 }
 
 void DebugDock::setSessionOpen(bool open) {
@@ -515,15 +672,57 @@ void DebugDock::setSessionOpen(bool open) {
 void DebugDock::updateButtons() {
     const bool sess = sessionOpen_ && proc_ &&
                       proc_->state() == QProcess::Running;
+    updateCapabilities();
     stepBtn_->setEnabled(sess);
     stepOverBtn_->setEnabled(sess);
+    stepOutBtn_->setEnabled(sess);
     runBtn_->setEnabled(sess);
     runMaxSpin_->setEnabled(sess);
     stopBtn_->setEnabled(sess);
+    regSetBtn_->setEnabled(sess);
+    regNameEdit_->setEnabled(sess);
+    regValueEdit_->setEnabled(sess);
+    stackBtn_->setEnabled(sess && capsStack_);
     memReadBtn_->setEnabled(sess);
+    watchAddBtn_->setEnabled(sess && capsWatch_);
+    watchClearBtn_->setEnabled(sess && capsWatch_);
+    watchAddrEdit_->setEnabled(sess && capsWatch_);
+    watchSizeSpin_->setEnabled(sess && capsWatch_);
+    watchKindCombo_->setEnabled(sess && capsWatch_);
+    rewindBtn_->setEnabled(sess && capsRewind_);
+    rewindToBtn_->setEnabled(sess && capsRewind_);
+    rewindStepsSpin_->setEnabled(sess && capsRewind_);
+    rewindToEdit_->setEnabled(sess && capsRewind_);
     bpAddBtn_->setEnabled(sess);
     bpRemoveBtn_->setEnabled(sess);
     bpClearBtn_->setEnabled(sess);
+}
+
+// Backend capability gates, derived from which open path ran
+// (sessionKind_) and the reported arch tag. The RPC still returns real
+// errors for edge cases (e.g. ptrace read-kind watchpoints); these
+// flags only disable verbs the backend is KNOWN not to support.
+void DebugDock::updateCapabilities() {
+    const bool sess = sessionOpen_ && proc_ &&
+                      proc_->state() == QProcess::Running;
+    capsStack_ = sess && sessionKind_ == QLatin1String("native");
+    // Reverse execution: image emus keep a per-step undo trace on all
+    // four arches; both native backends report supportsReverse()=false.
+    capsRewind_ = sess && sessionKind_ == QLatin1String("emu");
+    // Watchpoints: rv32 image emus only (image emus expose no memory
+    // access hooks on the other arches). Native: win32 DR0-3 on x86
+    // guests (+ARM64 WVR/WCR when the SDK exposes them — arch tag
+    // "aarch64" stays disabled, the honest common case) and ptrace
+    // x86-64 DR watchpoints; aarch64 ptrace has none.
+    capsWatch_ = false;
+    if (sess) {
+        if (sessionKind_ == QLatin1String("emu")) {
+            capsWatch_ = sessionArch_ == QLatin1String("rv32");
+        } else if (sessionKind_ == QLatin1String("native")) {
+            capsWatch_ = sessionArch_.startsWith(
+                QLatin1String("x86"));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -619,9 +818,16 @@ void DebugDock::onProcFinished(int exitCode, int status) {
     proc_->deleteLater();
     proc_ = nullptr;
     sessionOpen_ = false;
+    sessionKind_.clear();
+    sessionArch_.clear();
+    capsWatch_ = capsRewind_ = capsStack_ = false;
     setSessionOpen(false);
     connectBtn_->setText(QStringLiteral("Connect"));
     statusLabel_->setText(QStringLiteral("no session"));
+    regsTable_->setRowCount(0);
+    threadsList_->clear();
+    stackList_->clear();
+    watchList_->clear();
     updateButtons();
     emit statusMessage(QStringLiteral("Debug: daemon exited"));
 }
@@ -663,6 +869,130 @@ void DebugDock::onStepOver() {
     });
 }
 
+void DebugDock::onStepOut() {
+    sendRequest(QStringLiteral("emuStepOut"), baseParams(),
+                [this](bool ok, const dc::Json& r, const QString& e) {
+        if (!ok) {
+            logLine(QStringLiteral("emuStepOut: %1").arg(e));
+            return;
+        }
+        afterStop(QStringLiteral("stepOut"), r);
+    });
+}
+
+void DebugDock::onRegSet() {
+    const QString reg = regNameEdit_->text().trimmed();
+    const QString value = regValueEdit_->text().trimmed();
+    if (reg.isEmpty() || value.isEmpty()) {
+        logLine(QStringLiteral("reg write: name and value required"));
+        return;
+    }
+    dc::Json p = baseParams();
+    p.set("reg", dc::Json::stringV(reg.toStdString()));
+    // Scalar string — the daemon's parseAddress accepts 0x…/decimal;
+    // "pc" as reg routes through emuSetPc server-side.
+    p.set("value", dc::Json::stringV(value.toStdString()));
+    sendRequest(QStringLiteral("emuRegWrite"), p,
+                [this, reg](bool ok, const dc::Json& r,
+                            const QString& e) {
+        if (!ok) {
+            logLine(QStringLiteral("emuRegWrite(%1): %2")
+                        .arg(reg, e));
+            return;
+        }
+        auto* v = r.find("value");
+        logLine(QStringLiteral("emuRegWrite %1 = %2")
+                    .arg(reg,
+                         v && v->type == dc::Json::Type::Str
+                             ? QString::fromStdString(v->str)
+                             : QStringLiteral("?")));
+        refreshRegs();
+    });
+}
+
+void DebugDock::onStackRefresh() {
+    if (!capsStack_) {
+        logLine(QStringLiteral("emuStack: native sessions only"));
+        return;
+    }
+    refreshStack();
+}
+
+void DebugDock::onWatchAdd() {
+    const QString addr = watchAddrEdit_->text().trimmed();
+    if (addr.isEmpty()) {
+        logLine(QStringLiteral("watch add: empty address"));
+        return;
+    }
+    dc::Json p = baseParams();
+    p.set("addr", dc::Json::stringV(addr.toStdString()));
+    p.set("size", dc::Json::numberV(
+                      static_cast<double>(watchSizeSpin_->value())));
+    p.set("kind", dc::Json::stringV(
+                      watchKindCombo_->currentText().toStdString()));
+    const QString desc = QStringLiteral("%1 %2B %3")
+                             .arg(addr)
+                             .arg(watchSizeSpin_->value())
+                             .arg(watchKindCombo_->currentText());
+    sendRequest(QStringLiteral("emuWatch"), p,
+                [this, desc](bool ok, const dc::Json&,
+                             const QString& e) {
+        if (!ok) {
+            logLine(QStringLiteral("emuWatch: %1").arg(e));
+            return;
+        }
+        watchList_->addItem(desc);
+        logLine(QStringLiteral("emuWatch: %1").arg(desc));
+    });
+}
+
+void DebugDock::onWatchClear() {
+    sendRequest(QStringLiteral("emuUnwatch"), baseParams(),
+                [this](bool ok, const dc::Json&, const QString& e) {
+        if (!ok) {
+            logLine(QStringLiteral("emuUnwatch: %1").arg(e));
+            return;
+        }
+        watchList_->clear();
+        logLine(QStringLiteral("emuUnwatch: all watchpoints cleared"));
+    });
+}
+
+void DebugDock::onRewind() {
+    dc::Json p = baseParams();
+    p.set("steps", dc::Json::numberV(
+                      static_cast<double>(rewindStepsSpin_->value())));
+    sendRequest(QStringLiteral("emuRewind"), p,
+                [this](bool ok, const dc::Json& r, const QString& e) {
+        if (!ok) {
+            logLine(QStringLiteral("emuRewind: %1").arg(e));
+            return;
+        }
+        afterStop(QStringLiteral("rewind"), r);
+    });
+}
+
+void DebugDock::onRewindTo() {
+    QString pc = rewindToEdit_->text().trimmed();
+    if (pc.isEmpty()) pc = lastPc_;
+    if (pc.isEmpty()) {
+        logLine(QStringLiteral("rewindTo: no pc — enter one or run a "
+                               "step first"));
+        return;
+    }
+    dc::Json p = baseParams();
+    p.set("pc", dc::Json::stringV(pc.toStdString()));
+    sendRequest(QStringLiteral("emuRewindTo"), p,
+                [this, pc](bool ok, const dc::Json& r,
+                           const QString& e) {
+        if (!ok) {
+            logLine(QStringLiteral("emuRewindTo(%1): %2").arg(pc, e));
+            return;
+        }
+        afterStop(QStringLiteral("rewindTo"), r);
+    });
+}
+
 void DebugDock::onRun() {
     dc::Json p = baseParams();
     p.set("maxSteps",
@@ -683,10 +1013,16 @@ void DebugDock::onStop() {
         }
         logLine(QStringLiteral("session closed (emuClose)"));
         setSessionOpen(false);
+        sessionKind_.clear();
+        sessionArch_.clear();
+        capsWatch_ = capsRewind_ = capsStack_ = false;
         statusLabel_->setText(QStringLiteral("no session"));
         regsTable_->setRowCount(0);
         regsInfoLabel_->clear();
         bpList_->clear();
+        threadsList_->clear();
+        stackList_->clear();
+        watchList_->clear();
         lastPc_.clear();
         emit statusMessage(QStringLiteral("Debug: session stopped"));
     });
@@ -725,6 +1061,8 @@ void DebugDock::afterStop(const QString& what, const dc::Json& r) {
                            .arg(what, stopName, pcStr));
     refreshRegs();
     refreshBreaks();
+    refreshThreads();
+    if (capsStack_) refreshStack();
 }
 
 void DebugDock::refreshRegs() {
@@ -777,6 +1115,102 @@ void DebugDock::fillRegs(const dc::Json& r) {
         ++row;
     }
     regsTable_->setUpdatesEnabled(true);
+}
+
+void DebugDock::refreshThreads() {
+    sendRequest(QStringLiteral("emuThreads"), baseParams(),
+                [this](bool ok, const dc::Json& r, const QString& e) {
+        if (!ok) {
+            logLine(QStringLiteral("emuThreads: %1").arg(e));
+            return;
+        }
+        fillThreads(r);
+    });
+}
+
+void DebugDock::fillThreads(const dc::Json& r) {
+    const dc::Json* list = r.find("threads");
+    threadsList_->clear();
+    if (!list || list->type != dc::Json::Type::Arr) return;
+    for (const dc::Json& t : list->arr) {
+        if (t.type != dc::Json::Type::Obj) continue;
+        auto* tid = t.find("tid");
+        auto* pc = t.find("pc");
+        auto* sp = t.find("sp");
+        auto* stopped = t.find("stopped");
+        auto* current = t.find("current");
+        const QString tidTxt =
+            tid && tid->type == dc::Json::Type::Num
+                ? QString::number(static_cast<qulonglong>(
+                      tid->number))
+                : QStringLiteral("?");
+        QString text = QStringLiteral("tid=%1 pc=%2 sp=%3")
+                           .arg(tidTxt,
+                                pc && pc->type == dc::Json::Type::Str
+                                    ? QString::fromStdString(pc->str)
+                                    : QStringLiteral("?"),
+                                sp && sp->type == dc::Json::Type::Str
+                                    ? QString::fromStdString(sp->str)
+                                    : QStringLiteral("?"));
+        if (stopped && stopped->type == dc::Json::Type::Bool &&
+            !stopped->boolean)
+            text += QStringLiteral(" (running)");
+        if (current && current->type == dc::Json::Type::Bool &&
+            current->boolean)
+            text += QStringLiteral(" *");
+        auto* item = new QListWidgetItem(text, threadsList_);
+        item->setData(Qt::UserRole, tidTxt);
+    }
+    if (const dc::Json* note = r.find("note"))
+        logLine(QStringLiteral("emuThreads: %1")
+                    .arg(QString::fromStdString(note->str)));
+}
+
+void DebugDock::refreshStack() {
+    dc::Json p = baseParams();
+    // Stack the thread selected in the threads list; no selection (or
+    // a non-numeric tid) means tid 0 = the thread that produced the
+    // pending stop.
+    if (QListWidgetItem* item = threadsList_->currentItem()) {
+        const QString tid = item->data(Qt::UserRole).toString();
+        if (!tid.isEmpty() && tid != QLatin1String("?"))
+            p.set("tid", dc::Json::stringV(tid.toStdString()));
+    }
+    p.set("maxFrames", dc::Json::numberV(64));
+    sendRequest(QStringLiteral("emuStack"), p,
+                [this](bool ok, const dc::Json& r, const QString& e) {
+        if (!ok) {
+            logLine(QStringLiteral("emuStack: %1").arg(e));
+            stackList_->clear();
+            return;
+        }
+        fillStack(r);
+    });
+}
+
+void DebugDock::fillStack(const dc::Json& r) {
+    const dc::Json* frames = r.find("frames");
+    stackList_->clear();
+    if (!frames || frames->type != dc::Json::Type::Arr) return;
+    for (const dc::Json& f : frames->arr) {
+        if (f.type != dc::Json::Type::Obj) continue;
+        auto get = [&f](const char* k) -> QString {
+            const dc::Json* v = f.find(k);
+            if (!v) return QStringLiteral("?");
+            if (v->type == dc::Json::Type::Str)
+                return QString::fromStdString(v->str);
+            if (v->type == dc::Json::Type::Num)
+                return QString::number(v->number, 'g', 16);
+            return QStringLiteral("?");
+        };
+        QString text = QStringLiteral("%1  sp=%2  %3!%4+0x%5")
+                           .arg(get("pc"), get("sp"), get("module"),
+                                get("function"), get("offset"));
+        stackList_->addItem(text);
+    }
+    if (const dc::Json* note = r.find("note"))
+        logLine(QStringLiteral("emuStack: %1")
+                    .arg(QString::fromStdString(note->str)));
 }
 
 void DebugDock::onMemRead() {
