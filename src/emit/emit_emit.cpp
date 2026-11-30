@@ -4721,6 +4721,10 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
     // final CFG (post compare-switch recovery) and only appends blocks /
     // retargets edges, which no later transform depends on.
     if (structure) splitIrreducibleEntries(fn, arch);
+    // Provably-redundant mask/extension cleanup is the final expression
+    // transform: it only deletes or narrows And/ZeroExt/Extract nodes whose
+    // range proof is exact, so it cannot disturb the CFG work above.
+    foldRedundantMasks(fn, arch);
     Emitter emitter(fn, elf, structure, callReturns, callParams, typeOverrides,
                     scalarObjects, structOverrides, regNames, frameSlots,
                     sourceLocs, lineMarks, arch, comments, inlineMarks, rustFp,
@@ -5340,6 +5344,9 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         recoverCompareSwitches(fn, arch);
         annotateIndirectCallTargets(fn, elf, arch);
         if (structure) splitIrreducibleEntries(fn, arch);
+        // Same final expression cleanup emitFunction runs — kept in
+        // lockstep so bodies stay byte-identical.
+        foldRedundantMasks(fn, arch);
         emitters[i] = std::make_unique<Emitter>(
             fn, elf, structure, &fnCallReturns[fn.address],
             &fnCallParams[fn.address], typeOverrides, &scalarObjs,

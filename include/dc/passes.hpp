@@ -279,6 +279,15 @@ void splitIrreducibleEntries(Function& fn, const ArchInfo& arch = rv32Arch());
 // into Terminator::tailArgs so the emitter prints `return f(exprs)`.
 void foldTailCallArgs(Function& fn, const ArchInfo& arch = rv32Arch());
 
+// Emission aid: drops provably-redundant mask/extension operations —
+// `x & imm` where every possibly-set bit of x lies inside imm, all-ones
+// masks, constant-mask merges `(x & c1) & c2` -> `x & (c1&c2)`, and
+// ZeroExt/low-Extract nodes whose operand already fits the slice width.
+// The range proof is intra-expression and budget-capped; anything
+// unproven is left untouched, so the pass is semantics-preserving and
+// idempotent. Runs once right before emission.
+void foldRedundantMasks(Function& fn, const ArchInfo& arch = rv32Arch());
+
 // Program-level constant folding: a `call f(consts)` consumed directly by
 // `return a0` becomes `return <value>` when f is a pure single-block leaf
 // present in `fns`. Runs after all selected functions are built and

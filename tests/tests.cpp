@@ -834,6 +834,129 @@ void testIdiomFolds() {
     CHECK(orNoMatch->kind == Expr::Kind::Bin && orNoMatch->binOp == BinOp::Or);
 }
 
+void testFoldRedundantMasks() {
+    // foldRedundantMasks: provably-redundant mask/extension removal.
+    // Helper: one-block function whose single Assign carries `value`.
+    const auto fnWith = [](dc::ExprPtr value) {
+        dc::Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        dc::BasicBlock block;
+        block.id = 0;
+        block.start = 0x1000;
+        block.end = 0x1010;
+        block.stmts.push_back(
+            dc::Stmt::makeAssign(dc::rv::A0, std::move(value)));
+        block.term.kind = dc::TermKind::Return;
+        fn.blocks.push_back(block);
+        return fn;
+    };
+    const auto folded = [](dc::Function& fn) -> dc::ExprPtr {
+        dc::foldRedundantMasks(fn);
+        return fn.blocks[0].stmts[0].value;
+    };
+
+    // (u8 load) & 0xff -> the load itself: a byte load's ones fit the mask.
+    {
+        auto ld = dc::Expr::makeLoad(dc::Expr::makeReg(dc::rv::A0), 1, false);
+        auto fn = fnWith(dc::Expr::makeBin(dc::BinOp::And, ld,
+                                         dc::Expr::makeImm(0xff)));
+        auto out = folded(fn);
+        CHECK(out->kind == dc::Expr::Kind::Load);
+    }
+    // ((u8 load) & 0xff) & 0xff -> the load: nested redundant masks collapse.
+    {
+        auto ld = dc::Expr::makeLoad(dc::Expr::makeReg(dc::rv::A0), 1, false);
+        auto inner = dc::Expr::makeBin(dc::BinOp::And, ld,
+                                     dc::Expr::makeImm(0xff));
+        auto fn = fnWith(dc::Expr::makeBin(dc::BinOp::And, inner,
+                                         dc::Expr::makeImm(0xff)));
+        auto out = folded(fn);
+        CHECK(out->kind == dc::Expr::Kind::Load);
+    }
+    // (u8 load + 1) & 0xff must SURVIVE: the sum reaches 0x100.
+    {
+        auto ld = dc::Expr::makeLoad(dc::Expr::makeReg(dc::rv::A0), 1, false);
+        auto sum = dc::Expr::makeBin(dc::BinOp::Add, ld, dc::Expr::makeImm(1));
+        auto fn = fnWith(dc::Expr::makeBin(dc::BinOp::And, sum,
+                                         dc::Expr::makeImm(0xff)));
+        auto out = folded(fn);
+        CHECK(out->kind == dc::Expr::Kind::Bin && out->binOp == dc::BinOp::And);
+    }
+    // ((u16zext << 7) & 0xffff + 0x100) & 0xffff must SURVIVE: the sum can
+    // reach 0x10080. This is the PIC16 address-mask shape.
+    {
+        auto z = dc::Expr::makeZeroExt(dc::Expr::makeSsa(512), 16);
+        auto shl = dc::Expr::makeBin(dc::BinOp::Shl, z, dc::Expr::makeImm(7));
+        auto masked = dc::Expr::makeBin(dc::BinOp::And, shl,
+                                      dc::Expr::makeImm(0xffff));
+        auto sum = dc::Expr::makeBin(dc::BinOp::Add, masked,
+                                   dc::Expr::makeImm(0x100));
+        auto fn = fnWith(dc::Expr::makeBin(dc::BinOp::And, sum,
+                                         dc::Expr::makeImm(0xffff)));
+        auto out = folded(fn);
+        CHECK(out->kind == dc::Expr::Kind::Bin && out->binOp == dc::BinOp::And);
+        CHECK(out->rhs && out->rhs->kind == dc::Expr::Kind::Imm &&
+              out->rhs->imm == 0xffff);
+    }
+    // ((u16zext << 7) & 0xffff + 64) & 0xffff must FOLD: the inner mask caps
+    // the sum at 0xff80 + 0x40 = 0xffc0 < 0x10000, so the outer mask is
+    // provably redundant.
+    {
+        auto z = dc::Expr::makeZeroExt(dc::Expr::makeSsa(512), 16);
+        auto shl = dc::Expr::makeBin(dc::BinOp::Shl, z, dc::Expr::makeImm(7));
+        auto masked = dc::Expr::makeBin(dc::BinOp::And, shl,
+                                      dc::Expr::makeImm(0xffff));
+        auto sum = dc::Expr::makeBin(dc::BinOp::Add, masked,
+                                   dc::Expr::makeImm(64));
+        auto fn = fnWith(dc::Expr::makeBin(dc::BinOp::And, sum,
+                                         dc::Expr::makeImm(0xffff)));
+        auto out = folded(fn);
+        CHECK(out->kind == dc::Expr::Kind::Bin && out->binOp == dc::BinOp::Add);
+    }
+    // Bare register & 0xffff must SURVIVE: register range is unproven.
+    {
+        auto x = dc::Expr::makeReg(dc::rv::A0);
+        auto fn = fnWith(dc::Expr::makeBin(dc::BinOp::And, x,
+                                         dc::Expr::makeImm(0xffff)));
+        auto out = folded(fn);
+        CHECK(out->kind == dc::Expr::Kind::Bin && out->binOp == dc::BinOp::And);
+    }
+    // (x & 0xff00) & 0x0ff0 -> x & 0x0f00: constant masks merge.
+    {
+        auto x = dc::Expr::makeReg(dc::rv::A0);
+        auto inner = dc::Expr::makeBin(dc::BinOp::And, x,
+                                     dc::Expr::makeImm(0xff00));
+        auto fn = fnWith(dc::Expr::makeBin(dc::BinOp::And, inner,
+                                         dc::Expr::makeImm(0x0ff0)));
+        auto out = folded(fn);
+        CHECK(out->kind == dc::Expr::Kind::Bin && out->binOp == dc::BinOp::And);
+        CHECK(out->rhs && out->rhs->kind == dc::Expr::Kind::Imm &&
+              out->rhs->imm == 0x0f00);
+    }
+    // ZeroExt(u16 load, 16) -> the load: ones already fit the slice.
+    {
+        auto ld = dc::Expr::makeLoad(dc::Expr::makeReg(dc::rv::A0), 2, false);
+        auto fn = fnWith(dc::Expr::makeZeroExt(ld, 16));
+        auto out = folded(fn);
+        CHECK(out->kind == dc::Expr::Kind::Load);
+    }
+    // ZeroExt(reg, 16) must SURVIVE: range unproven.
+    {
+        auto fn = fnWith(dc::Expr::makeZeroExt(dc::Expr::makeReg(dc::rv::A0),
+                                             16));
+        auto out = folded(fn);
+        CHECK(out->kind == dc::Expr::Kind::ZeroExt);
+    }
+    // SignExt is never range-folded: sign bit makes the proof unsafe.
+    {
+        auto ld = dc::Expr::makeLoad(dc::Expr::makeReg(dc::rv::A0), 2, false);
+        auto fn = fnWith(dc::Expr::makeSignExt(ld, 16));
+        auto out = folded(fn);
+        CHECK(out->kind == dc::Expr::Kind::SignExt);
+    }
+}
+
 void testTailCallArgsKept() {
     // Argument setup for a tail call must survive dead-assignment elimination.
     dc::Function fn;
@@ -17512,6 +17635,7 @@ int main() {
     testRv32DivRem();
     testMulHigh();
     testIdiomFolds();
+    testFoldRedundantMasks();
     testTailCallArgsKept();
     testPrepareCallsTrimsArgs();
     testCallArgSetupSurvivesPropagation();

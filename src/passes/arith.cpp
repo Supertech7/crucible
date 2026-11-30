@@ -386,6 +386,335 @@ ExprPtr ruleConcatExtract(const ExprPtr& e, const ArchInfo& arch) {
     return Expr::makeExtract(hi->lhs, lo->loBit, w);
 }
 
+// ---------------------------------------------------------------------------
+// Provable-range mask folding ("possible ones" analysis).
+//
+// possOnes(e) over-approximates the bit positions that may be 1 in e's
+// value inside the arch's value domain: every bit NOT in the returned mask
+// is provably 0. It powers folds that are exact only when the range proof
+// holds:
+//   (x & imm) -> x                     possOnes(x) has no bit outside imm
+//   x & domainMask -> x                all-ones mask in the value domain
+//   (x & c1) & c2 -> x & (c1 & c2)      constant-mask merge (always exact)
+//   ZeroExt(x, w) / Extract(x, 0, w) -> x   when x's ones fit w bits
+// Reg/Ssa/Opaque leaves are full-domain and the analysis is
+// intra-expression only; it is budget/depth capped, and exhaustion degrades
+// to the full domain — losing folds, never correctness. Signedness is
+// respected: SignExt is only folded through its own (conservative) rules,
+// never rewritten into a ZeroExt or dropped on a zero-range proof.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr int kPossMaxDepth = 96;
+constexpr int kPossBudget = 8192;
+
+// Value-domain width in bits. SLEIGH varnodes carry per-operand sizes the
+// typeless IR does not record on Reg/Ssa leaves, so unknowns there get the
+// full 64-bit domain — only structurally provable folds fire. RV32 wraps
+// at 32 bits, RV64/X64/AArch64 at 64.
+int possDomainBits(const ArchInfo& arch) {
+    if (arch.id == ArchId::SLEIGH || arch.addrBits >= 64) return 64;
+    return arch.addrBits > 0 ? arch.addrBits : 32;
+}
+
+uint64_t possDomainMask(int bits) {
+    return bits >= 64 ? ~uint64_t{0} : ((uint64_t{1} << bits) - 1);
+}
+
+// Contiguous low mask covering every bit position at or below v's
+// most-significant set bit (v == 0 -> 0): the tightest "value <= v"
+// superset expressible as a bitmask.
+uint64_t possFill(uint64_t v) {
+    v |= v >> 1;
+    v |= v >> 2;
+    v |= v >> 4;
+    v |= v >> 8;
+    v |= v >> 16;
+    v |= v >> 32;
+    return v;
+}
+
+uint64_t possWidthMask(int bits) {
+    return possDomainMask(bits < 0 ? 0 : bits > 64 ? 64 : bits);
+}
+
+uint64_t possOnesImpl(const ExprPtr& e, int dbits, uint64_t domain,
+                      std::unordered_map<const Expr*, uint64_t>& memo,
+                      int depth, int& budget) {
+    if (!e || depth > kPossMaxDepth) return domain;
+    if (const auto it = memo.find(e.get()); it != memo.end())
+        return it->second;
+    if (budget-- <= 0) return domain;
+    uint64_t r = domain;
+    const auto sub = [&](const ExprPtr& c) {
+        return possOnesImpl(c, dbits, domain, memo, depth + 1, budget);
+    };
+    switch (e->kind) {
+        case Expr::Kind::Imm:
+        case Expr::Kind::FImm:
+            // Raw bit pattern is fully known.
+            r = static_cast<uint64_t>(e->imm) & domain;
+            break;
+        case Expr::Kind::Reg:
+        case Expr::Kind::Ssa:
+        case Expr::Kind::Opaque:
+            break;  // r = domain
+        case Expr::Kind::Load:
+            // Unsigned sub-word loads provably occupy width*8 bits;
+            // sign-extended and FP-typed loads can set every domain bit.
+            if (!e->signExt && !e->fpSize && e->width > 0 && e->width < 8)
+                r = possWidthMask(static_cast<int>(e->width) * 8) & domain;
+            break;
+        case Expr::Kind::Bin: {
+            const uint64_t l = sub(e->lhs);
+            const uint64_t rr = sub(e->rhs);
+            switch (e->binOp) {
+                case BinOp::And: r = l & rr; break;
+                case BinOp::Or:  r = l | rr; break;
+                case BinOp::Xor: r = l | rr; break;
+                case BinOp::Shl:
+                    if (e->rhs->kind == Expr::Kind::Imm) {
+                        const int64_t k = e->rhs->imm;
+                        r = k <= 0 ? l
+                            : k >= dbits ? 0
+                                         : (l << k) & domain;
+                    } else {
+                        r = l == 0 ? 0 : domain;
+                    }
+                    break;
+                case BinOp::Shr:
+                    if (e->rhs->kind == Expr::Kind::Imm) {
+                        const int64_t k = e->rhs->imm;
+                        r = k <= 0 ? l
+                            : k >= dbits ? 0
+                                         : l >> k;
+                    } else {
+                        // Union over shift amounts 0..dbits-1: result bit i
+                        // is reachable iff some bit >= i of l may be set.
+                        r = l ? possFill(l) & domain : 0;
+                    }
+                    break;
+                case BinOp::Sar: {
+                    const uint64_t signBit = dbits >= 64
+                        ? (uint64_t{1} << 63)
+                        : (uint64_t{1} << (dbits - 1));
+                    const bool signOpen = (l & signBit) != 0;
+                    if (e->rhs->kind == Expr::Kind::Imm) {
+                        const int64_t k = e->rhs->imm;
+                        if (k <= 0) r = l;
+                        else if (k >= dbits) r = signOpen ? domain : 0;
+                        else r = signOpen ? domain : (l >> k);
+                    } else {
+                        r = signOpen ? domain
+                                     : (l ? possFill(l) & domain : 0);
+                    }
+                    break;
+                }
+                case BinOp::Add: {
+                    // Each operand's value is <= its possible-ones mask, so
+                    // the sum is <= l + rr; usable only while it stays
+                    // inside the domain (no wraparound).
+                    if (rr > domain - l) {
+                        r = domain;
+                    } else {
+                        r = possFill(l + rr) & domain;
+                    }
+                    break;
+                }
+                case BinOp::Sub:
+                    // a - b wraps negative for unknown b; only a
+                    // provably-zero subtrahend keeps the minuend's range.
+                    r = rr == 0 ? l : domain;
+                    break;
+                case BinOp::Mul: {
+                    // Same bound argument as Add on the unsigned product;
+                    // the domain check rejects wraps.
+                    if (l != 0 && rr > domain / l) {
+                        r = domain;
+                    } else {
+                        r = possFill(l * rr) & domain;
+                    }
+                    break;
+                }
+                default:
+                    // Comparisons (int and FP) yield exactly 0/1; every
+                    // other op (div/rem/mul-high/clmul/FP arithmetic)
+                    // gets the full domain.
+                    r = (isComparison(e->binOp) || isFpCompare(e->binOp))
+                            ? 1
+                            : domain;
+                    break;
+            }
+            break;
+        }
+        case Expr::Kind::Un: {
+            const uint64_t l = sub(e->lhs);
+            switch (e->unOp) {
+                case UnOp::LogNot: r = 1; break;
+                // clz/ctz/cpop results are <= dbits <= 64 -> 7 bits.
+                case UnOp::Clz: case UnOp::Ctz: case UnOp::CPop:
+                    r = 0x7f & domain;
+                    break;
+                case UnOp::Neg: r = l == 0 ? 0 : domain; break;
+                default: r = domain; break;
+            }
+            break;
+        }
+        case Expr::Kind::Select:
+            // The condition contributes no value bits; either arm may win.
+            r = sub(e->rhs) | sub(e->selElse);
+            break;
+        case Expr::Kind::Extract: {
+            const uint64_t l = sub(e->lhs);
+            r = e->loBit >= dbits
+                    ? 0
+                    : ((l >> e->loBit) & possWidthMask(e->bits)) & domain;
+            break;
+        }
+        case Expr::Kind::Concat: {
+            const uint64_t hi = sub(e->lhs);
+            const uint64_t lo = sub(e->rhs);
+            if (e->bits != 0 && e->rhs->bits != 0 &&
+                e->bits > e->rhs->bits && e->bits - e->rhs->bits < 64) {
+                const int sh = e->bits - e->rhs->bits;
+                r = (((hi << sh) | lo) & possWidthMask(e->bits)) & domain;
+            } else {
+                r = domain;
+            }
+            break;
+        }
+        case Expr::Kind::ZeroExt: {
+            // Result occupies `bits` low bits; bits above are cleared.
+            const uint64_t l = sub(e->lhs);
+            r = e->bits == 0 ? l
+                : (l & possWidthMask(e->bits)) & domain;
+            break;
+        }
+        case Expr::Kind::SignExt: {
+            // Sign-extends from the operand's declared width; without one
+            // the sign position is unknown -> full domain. A provably-clear
+            // sign bit makes it a plain narrow value.
+            const uint64_t l = sub(e->lhs);
+            const int sw = e->lhs ? e->lhs->bits : 0;
+            if (sw <= 0 || sw >= dbits) {
+                r = domain;
+            } else {
+                const uint64_t signBit = uint64_t{1} << (sw - 1);
+                r = (l & signBit) ? domain
+                                  : (l & possWidthMask(sw)) & domain;
+            }
+            break;
+        }
+        case Expr::Kind::Flag:
+            r = 1;  // flag ops yield a single 0/1 bit
+            break;
+        case Expr::Kind::Intrinsic:
+        case Expr::Kind::Fma:
+        default:
+            r = domain;
+            break;
+    }
+    r &= domain;
+    memo[e.get()] = r;
+    return r;
+}
+
+uint64_t possOnes(const ExprPtr& e, const ArchInfo& arch) {
+    if (!e) return 0;
+    const int dbits = possDomainBits(arch);
+    const uint64_t domain = possDomainMask(dbits);
+    std::unordered_map<const Expr*, uint64_t> memo;
+    int budget = kPossBudget;
+    return possOnesImpl(e, dbits, domain, memo, 0, budget);
+}
+
+// Splits `base & imm` / `imm & base` into (base, domain-masked imm);
+// false unless the node is an And with exactly one immediate side.
+bool maskAndParts(const ExprPtr& e, ExprPtr& base, uint64_t& mask,
+                  uint64_t domain) {
+    if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::And)
+        return false;
+    if (e->rhs && e->rhs->kind == Expr::Kind::Imm &&
+        e->lhs && e->lhs->kind != Expr::Kind::Imm) {
+        base = e->lhs;
+        mask = static_cast<uint64_t>(e->rhs->imm) & domain;
+        return true;
+    }
+    if (e->lhs && e->lhs->kind == Expr::Kind::Imm &&
+        e->rhs && e->rhs->kind != Expr::Kind::Imm) {
+        base = e->rhs;
+        mask = static_cast<uint64_t>(e->lhs->imm) & domain;
+        return true;
+    }
+    return false;
+}
+
+// Sign-extend a dbits-wide mask pattern into the int64 imm convention the
+// IR uses (32-bit domains keep values sign-extended from bit 31).
+int64_t maskToImm(uint64_t mask, int dbits, uint64_t domain) {
+    if (dbits >= 64) return static_cast<int64_t>(mask);
+    const uint64_t sign = uint64_t{1} << (dbits - 1);
+    return (mask & sign) != 0
+               ? static_cast<int64_t>(mask | ~domain)
+               : static_cast<int64_t>(mask);
+}
+
+}  // namespace
+
+// `x & imm` -> `x` when every possibly-set bit of x lies inside imm;
+// `x & domainMask` -> `x`; `(x & c1) & c2` -> `x & (c1 & c2)`.
+ExprPtr ruleMaskRange(const ExprPtr& e, const ArchInfo& arch) {
+    if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::And)
+        return nullptr;
+    const int dbits = possDomainBits(arch);
+    const uint64_t domain = possDomainMask(dbits);
+    ExprPtr base;
+    uint64_t mask = 0;
+    if (!maskAndParts(e, base, mask, domain)) return nullptr;
+    if (mask == domain) return base;
+    if (mask == 0) return nullptr;     // x & 0 -> 0 would drop x's eval
+    const uint64_t p = possOnes(base, arch);
+    if ((p & ~mask) == 0) {
+        return base;
+    }
+    // Constant-mask merge: (x & c1) & c2 == x & (c1 & c2). Reaching here
+    // means the outer mask is not fully redundant, so the merge strictly
+    // narrows the inner mask (or equals the outer one).
+    ExprPtr innerBase;
+    uint64_t innerMask = 0;
+    if (maskAndParts(base, innerBase, innerMask, domain)) {
+        const uint64_t merged = mask & innerMask;
+        if (merged != innerMask) {
+            return Expr::makeBin(BinOp::And, innerBase,
+                                 Expr::makeImm(maskToImm(merged, dbits,
+                                                         domain)));
+        }
+    }
+    return nullptr;
+}
+
+// `ZeroExt(x, w)` and `Extract(x, 0, w)` -> `x` when x's possible-one bits
+// already fit the w-bit slice (or w covers the whole value domain).
+// SignExt is deliberately absent: its result depends on the sign bit,
+// which a zero-range proof does not settle.
+ExprPtr ruleSliceRange(const ExprPtr& e, const ArchInfo& arch) {
+    if (!e || !e->lhs) return nullptr;
+    int w = 0;
+    if (e->kind == Expr::Kind::ZeroExt) {
+        w = e->bits;
+    } else if (e->kind == Expr::Kind::Extract && e->loBit == 0) {
+        w = e->bits;
+    } else {
+        return nullptr;
+    }
+    if (w <= 0) return nullptr;
+    const int dbits = possDomainBits(arch);
+    if (w >= dbits) return e->lhs;  // slice covers the whole domain
+    if ((possOnes(e->lhs, arch) & ~possWidthMask(w)) == 0) return e->lhs;
+    return nullptr;
+}
+
 void rewriteFunctionExprs(Function& fn, const RulePool& pool,
                           const ArchInfo& arch) {
     const auto rw = [&](ExprPtr& e) { e = pool.rewrite(e, arch); };
@@ -441,6 +770,20 @@ const RulePool& defaultRulePool() {
         return p;
     }();
     return pool;
+}
+
+
+void foldRedundantMasks(Function& fn, const ArchInfo& arch) {
+    // Dedicated pool: the range rules are emission-prep cleanups, kept out
+    // of defaultRulePool so simplifyFunction's fixpoint output is
+    // unchanged for passes that pattern-match mask shapes.
+    static const RulePool pool = [] {
+        RulePool p;
+        p.addRule({"mask_range", 70, ruleMaskRange});
+        p.addRule({"slice_range", 71, ruleSliceRange});
+        return p;
+    }();
+    rewriteFunctionExprs(fn, pool, arch);
 }
 
 
