@@ -528,13 +528,30 @@ std::set<int> sccOf(const std::vector<BasicBlock>& blocks, int v) {
     return scc;
 }
 
+// True when every IndirectJump terminator in fn names its COMPLETE target
+// set: a recovered jump-table or compare-chain switch (isSwitch) carries
+// every reachable target block in switchCases plus switchDefault — the
+// recovery proofs guarantee no index value escapes that set. A computed
+// goto (!isSwitch, or a switch missing its index expr) has an unknowable
+// target set: any block address, including one inside a region this pass
+// might duplicate, could be a hidden target, so those functions keep the
+// veto.
+bool indirectTargetsResolved(const Function& fn) {
+    for (const auto& b : fn.blocks) {
+        const Terminator& t = b.term;
+        if (t.kind != TermKind::IndirectJump) continue;
+        if (!t.isSwitch || !t.switchIndex) return false;
+    }
+    return true;
+}
+
 // Duplicates the natural loop body containing `v` so the bad edge u->v
 // enters a private, single-entry (hence reducible) copy. The duplicated
 // region must cover v's whole irreducible SCC: a smaller inner loop would
 // leave the copy's exits landing mid-outer-loop, trading the removed goto
 // for several new ones. Returns false — leaving the CFG untouched — when
 // no loop covers the SCC, the loop is too large, the source cannot be
-// retargeted, or the region holds a computed goto.
+// retargeted, or the region holds an unresolved computed goto.
 bool splitBadEdgeLoop(Function& fn, int u, int v,
                       const std::unordered_map<int, std::set<int>>& loops,
                       size_t dupBudget) {
@@ -562,8 +579,10 @@ bool splitBadEdgeLoop(Function& fn, int u, int v,
     if (body->count(u)) return false;  // internal edge: retarget hits the copy
 
     // The source's terminator must be able to express the retarget, and no
-    // copied block may carry a computed goto (its targets are addresses the
-    // copy cannot remap).
+    // copied block may carry an UNRESOLVED computed goto (its targets are
+    // addresses the copy cannot remap). A resolved switch inside the
+    // region is fine: the copy remaps its in-region case targets through
+    // addrMap below and shares the rest with the original.
     {
         const Terminator& t = fn.blocks[u].term;
         const Addr vStart = fn.blocks[v].start;
@@ -579,7 +598,7 @@ bool splitBadEdgeLoop(Function& fn, int u, int v,
                 matched = fn.blocks[u].end == vStart;
                 break;
             case TermKind::IndirectJump:
-                if (!t.isSwitch) return false;
+                if (!t.isSwitch || !t.switchIndex) return false;
                 if (t.switchDefault == vStart) matched = true;
                 for (const auto& c : t.switchCases)
                     if (c.second == vStart) matched = true;
@@ -590,15 +609,29 @@ bool splitBadEdgeLoop(Function& fn, int u, int v,
         if (!matched) return false;
     }
     for (int x : *body) {
-        if (fn.blocks[x].term.kind == TermKind::IndirectJump) return false;
+        const Terminator& t = fn.blocks[x].term;
+        if (t.kind == TermKind::IndirectJump &&
+            (!t.isSwitch || !t.switchIndex))
+            return false;
     }
 
     // Copy set in deterministic (id) order; synthetic addresses skip every
-    // existing block start, same discipline as splitLoopSteps.
+    // address any terminator can name — block starts plus switch case /
+    // default targets, which may point at non-leader addresses. Seeding
+    // `used` with the full target set keeps a synthetic copy address from
+    // ever colliding with an enumerable indirect-jump target (a case arm
+    // would otherwise silently retarget onto the copy).
     std::vector<int> copyset(body->begin(), body->end());
     std::unordered_set<Addr> used;
-    used.reserve(fn.blocks.size() * 2);
-    for (const auto& b : fn.blocks) used.insert(b.start);
+    used.reserve(fn.blocks.size() * 4);
+    for (const auto& b : fn.blocks) {
+        used.insert(b.start);
+        used.insert(b.end);
+        used.insert(b.term.target);
+        used.insert(b.term.fallthrough);
+        used.insert(b.term.switchDefault);
+        for (const auto& c : b.term.switchCases) used.insert(c.second);
+    }
     Addr synth = 0xefff0000;
     const int n0 = n;
     std::unordered_map<int, int> idMap;
@@ -691,11 +724,13 @@ bool splitBadEdgeLoop(Function& fn, int u, int v,
 // edges for the retargeted edge).
 void splitIrreducibleEntries(Function& fn, const ArchInfo& arch) {
     (void)arch;
-    // Functions with computed gotos keep the honest goto form: reachability
-    // is unknowable there, fully splitting every entry would leave dead
-    // blocks the emitter must still print (they may be indirect targets),
-    // and the reducibility analysis is least reliable on those CFGs.
-    if (fn.hasIndirectJump) return;
+    // Functions with UNRESOLVED computed gotos keep the honest goto form:
+    // their target sets are unknowable, so a duplicated block could be a
+    // hidden indirect target whose original must remain reachable, and the
+    // reducibility analysis is least reliable on those CFGs. When every
+    // indirect jump resolved to an enumerable switch target set, the
+    // argument above shows duplication is exact — proceed.
+    if (fn.hasIndirectJump && !indirectTargetsResolved(fn)) return;
     constexpr int kMaxRounds = 16;
     constexpr size_t kMaxDupTotal = 192;
     size_t dupTotal = 0;

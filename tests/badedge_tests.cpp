@@ -74,8 +74,7 @@ void addTo(uint32_t r, int64_t v) {
 // output is flat gotos; with it, one edge is cut and the reducible remainder
 // structures.
 // ---------------------------------------------------------------------------
-std::string emitIrreducible() {
-    ElfFile elf;
+Function irreducibleFn() {
     Function fn;
     fn.name = "irr";
     fn.address = 0x1000;
@@ -122,6 +121,75 @@ std::string emitIrreducible() {
     b5.term.kind = TermKind::Return;
 
     fn.blocks = {b0, b1, b2, b3, b4, b5};
+    return fn;
+}
+
+std::string emitIrreducible() {
+    ElfFile elf;
+    Function fn = irreducibleFn();
+    return dc::emitFunction(fn, elf).text;
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures 7/8: irreducible loops in functions with hasIndirectJump set.
+// Fixture 7's extra cycle entries are a RESOLVED switch dispatch
+// (isSwitch — enumerable target set): splitIrreducibleEntries must still
+// remove the irreducible entries, retargeting the switch's case arms into
+// private copies when the switch block is the bad edge's source.
+// Fixture 8 carries an UNRELATED unresolved computed goto (!isSwitch):
+// the target set is unknowable, so the pass must keep the honest `goto`
+// fallback and leave the irreducible-entry gotos in place.
+// ---------------------------------------------------------------------------
+// Fixture-1 cycle, but b0's else edge goes straight to the exit (b5) so
+// the ONLY entries into the {b2,b3,b4} cycle are b1->b2 (clean) and the
+// dispatch block's case arms — the irreducible entries the switch
+// retarget must absorb. b6: case 0 -> b3 (0x100c), case 1 -> b4 (0x1010),
+// default -> b5 (0x1014).
+Function irreducibleSwitchFn(bool resolved) {
+    Function fn = irreducibleFn();
+    fn.name = "irrsw";
+    fn.hasIndirectJump = true;
+    // b0: else -> b5 instead of b4 (0x1010 -> 0x1014); b1: else -> the
+    // dispatch block b6 (0x1014 -> 0x1018) so it sits in the main flow.
+    fn.blocks[0].term.fallthrough = 0x1014;
+    fn.blocks[0].succ = {1, 5};
+    fn.blocks[1].term.fallthrough = 0x1018;
+    fn.blocks[1].succ = {2, 6};
+
+    BasicBlock b = blk(6, 0x1018, 0x101c);
+    b.term.kind = TermKind::IndirectJump;
+    b.term.isSwitch = resolved;
+    if (resolved) {
+        b.term.switchIndex = reg(dc::rv::A0);
+        b.term.switchCases = {{0, 0x100c}, {1, 0x1010}};
+        b.term.switchDefault = 0x1014;
+        b.succ = {3, 4, 5};  // jump-table style: arms wired as successors
+    } else {
+        b.term.targetExpr = reg(dc::rv::A0);
+        b.succ = {};
+    }
+    fn.blocks.push_back(b);
+    return fn;
+}
+
+std::string emitIrreducibleSwitch(bool resolved) {
+    ElfFile elf;
+    Function fn = irreducibleSwitchFn(resolved);
+    return dc::emitFunction(fn, elf).text;
+}
+
+// Fixture 8 is the fixture-1 loop plus an UNRELATED unresolved computed
+// goto (invisible edges, succ empty — the veto must be function-wide):
+// hasIndirectJump with an unenumerable target set keeps the honest `goto`
+// fallback, so the irreducible-entry gotos fixture 7 removes stay.
+std::string emitIrreducibleComputedGoto() {
+    ElfFile elf;
+    Function fn = irreducibleFn();
+    fn.hasIndirectJump = true;
+    BasicBlock b = blk(6, 0x1018, 0x101c);
+    b.term.kind = TermKind::IndirectJump;
+    b.term.targetExpr = reg(dc::rv::A0);
+    fn.blocks.push_back(b);
     return dc::emitFunction(fn, elf).text;
 }
 
@@ -523,6 +591,35 @@ int main() {
          p = nirr.find("goto L_", p + 1))
         ++ngotos;
     CHECK(ngotos <= 3);
+
+    // Fixture 7: irreducible loop whose extra entries are a RESOLVED switch
+    // dispatch (hasIndirectJump with an enumerable target set). The split
+    // must still fire: the switch prints as `switch`, its mid-cycle case
+    // arms are retargeted into private copies, and no computed `goto *`
+    // appears.
+    const std::string swirr = emitIrreducibleSwitch(true);
+    std::fprintf(stderr, "=== irreducible + resolved switch ===\n%s\n",
+                 swirr.c_str());
+    CHECK(swirr.find("switch (") != std::string::npos);
+    CHECK(swirr.find("goto *") == std::string::npos);
+    CHECK(swirr.find("while") != std::string::npos);
+    // The irreducible-entry gotos are gone: no arm jumps into the middle of
+    // the shared loop (L_100c / L_1010 are the cycle's mid-body leaders).
+    // Remaining `goto L_` are ordinary loop-exit edges plus the retargeted
+    // case-1 arm onto its private copy (L_efff…).
+    CHECK(swirr.find("goto L_100c") == std::string::npos);
+    CHECK(swirr.find("goto L_1010") == std::string::npos);
+
+    // Fixture 8: identical loop but an unresolved computed goto anywhere in
+    // the function vetoes the whole pass — the irreducible-entry gotos
+    // remain, so this emits strictly more `goto L_` than fixture 7.
+    const std::string cgirr = emitIrreducibleComputedGoto();
+    std::fprintf(stderr, "=== irreducible + computed goto ===\n%s\n",
+                 cgirr.c_str());
+    CHECK(cgirr.find("goto *") != std::string::npos);
+    // Vetoed: the unsplit irreducible entry survives as a mid-loop goto.
+    CHECK(cgirr.find("goto L_1010") != std::string::npos ||
+          cgirr.find("goto L_100c") != std::string::npos);
 
     if (failures == 0) std::printf("dc_badedge_tests: all checks passed\n");
     return failures == 0 ? 0 : 1;
