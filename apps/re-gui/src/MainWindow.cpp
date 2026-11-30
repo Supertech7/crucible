@@ -3,6 +3,7 @@
 #include "AiAssistDock.hpp"
 #include "CollabDock.hpp"
 #include "DecompileView.hpp"
+#include "DebugDock.hpp"
 #include "CompareView.hpp"
 #include "CfgView.hpp"
 #include "DiffDock.hpp"
@@ -228,6 +229,16 @@ void MainWindow::buildUi() {
     connect(collabDock_, &CollabDock::statusMessage, this,
             &MainWindow::onDiffStatus);
     tabifyDockWidget(aiDock_, collabDock_);
+
+    // Debug dock (bottom, tabbed with Disassembly/Hex): drives a
+    // `riscv-decomp --rpc` child process for live emu/native debugging
+    // (step/regs/mem/breakpoints — see DebugDock.hpp for the verb map
+    // and honest limits).
+    debugDock_ = new DebugDock(this);
+    addDockWidget(Qt::BottomDockWidgetArea, debugDock_);
+    tabifyDockWidget(hexDock, debugDock_);
+    connect(debugDock_, &DebugDock::statusMessage, this,
+            &MainWindow::onDiffStatus);
 
     // Menu bar.
     QMenu* fileMenu = menuBar()->addMenu(QStringLiteral("&File"));
@@ -1320,6 +1331,8 @@ void MainWindow::onFindingActivated(dc::Addr addr) {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
+    // Kill the Debug dock's --rpc child before tearing down.
+    if (debugDock_) debugDock_->shutdown();
     QSettings settings(QStringLiteral("dc"), QStringLiteral("re-gui"));
     settings.setValue(QStringLiteral("geometry"), saveGeometry());
     settings.setValue(QStringLiteral("windowState"), saveState());

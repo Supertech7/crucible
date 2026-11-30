@@ -1,0 +1,912 @@
+#include "DebugDock.hpp"
+
+#include "dc/rpcproto.hpp"
+
+#include <QCheckBox>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFontDatabase>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QPlainTextEdit>
+#include <QDir>
+#include <QProcess>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QSettings>
+#include <QSpinBox>
+#include <QStandardPaths>
+#include <QTableWidget>
+#include <QVBoxLayout>
+#include <QWidget>
+
+#include <cstdio>
+
+namespace {
+
+QString decompExeName() {
+#ifdef Q_OS_WIN
+    return QStringLiteral("riscv-decomp.exe");
+#else
+    return QStringLiteral("riscv-decomp");
+#endif
+}
+
+// First existing candidate wins; returns empty when nothing is found.
+QString firstExisting(const QStringList& paths) {
+    for (const QString& p : paths) {
+        if (QFileInfo(p).isFile()) return p;
+    }
+    return QString();
+}
+
+// Discover the riscv-decomp binary (see header comment for order).
+QString findDecompBinary() {
+    const QString env = qEnvironmentVariable("DC_DECOMP_BIN");
+    if (!env.isEmpty() && QFileInfo(env).isFile()) return env;
+
+    const QString dir = QCoreApplication::applicationDirPath();
+    const QString exe = decompExeName();
+    QString found = firstExisting({dir + QLatin1Char('/') + exe});
+    if (!found.isEmpty()) return found;
+
+    // PATH lookup (QStandardPaths::findExecutable handles PATHEXT on
+    // Windows).
+    const QString onPath =
+        QStandardPaths::findExecutable(QStringLiteral("riscv-decomp"));
+    if (!onPath.isEmpty()) return onPath;
+
+    // Dev-build layouts: re-gui.exe sits in <build>/apps/re-gui while
+    // riscv-decomp.exe is at <build>/ or <repo>/build-rel/.
+    found = firstExisting({QDir::cleanPath(dir + QStringLiteral("/../../") +
+                                           exe),
+                           QDir::cleanPath(
+                               dir + QStringLiteral("/../../../build-rel/") +
+                               exe),
+                           QDir::cleanPath(
+                               dir + QStringLiteral("/../../../build-gui/") +
+                               exe)});
+    return found;
+}
+
+// "0x…" or all-digits -> numeric addr param; anything else -> func name.
+bool looksNumeric(const QString& text) {
+    const QString t = text.trimmed();
+    if (t.isEmpty()) return false;
+    if (t.startsWith(QStringLiteral("0x")) ||
+        t.startsWith(QStringLiteral("0X")))
+        return true;
+    for (const QChar c : t) {
+        if (!c.isDigit()) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+DebugDock::DebugDock(QWidget* parent) : QDockWidget(QStringLiteral("Debug"), parent) {
+    setObjectName(QStringLiteral("DebugDock"));
+    buildUi();
+
+    QSettings settings(QStringLiteral("dc"), QStringLiteral("re-gui"));
+    const QString savedBin =
+        settings.value(QStringLiteral("debugBin")).toString();
+    binEdit_->setText(!savedBin.isEmpty() ? savedBin : findDecompBinary());
+    const QString savedTarget =
+        settings.value(QStringLiteral("debugTarget")).toString();
+    if (!savedTarget.isEmpty()) targetEdit_->setText(savedTarget);
+
+    connect(connectBtn_, &QPushButton::clicked, this,
+            &DebugDock::onConnectClicked);
+    connect(stepBtn_, &QPushButton::clicked, this, &DebugDock::onStep);
+    connect(stepOverBtn_, &QPushButton::clicked, this,
+            &DebugDock::onStepOver);
+    connect(runBtn_, &QPushButton::clicked, this, &DebugDock::onRun);
+    connect(stopBtn_, &QPushButton::clicked, this, &DebugDock::onStop);
+    connect(memReadBtn_, &QPushButton::clicked, this, &DebugDock::onMemRead);
+    connect(bpAddBtn_, &QPushButton::clicked, this, &DebugDock::onBpAdd);
+    connect(bpRemoveBtn_, &QPushButton::clicked, this, &DebugDock::onBpRemove);
+    connect(bpClearBtn_, &QPushButton::clicked, this, &DebugDock::onBpClear);
+    connect(targetEdit_, &QLineEdit::editingFinished, this, [this] {
+        QSettings settings(QStringLiteral("dc"), QStringLiteral("re-gui"));
+        settings.setValue(QStringLiteral("debugTarget"),
+                          targetEdit_->text().trimmed());
+    });
+    connect(binEdit_, &QLineEdit::editingFinished, this, [this] {
+        QSettings settings(QStringLiteral("dc"), QStringLiteral("re-gui"));
+        settings.setValue(QStringLiteral("debugBin"),
+                          binEdit_->text().trimmed());
+    });
+
+    updateButtons();
+}
+
+DebugDock::~DebugDock() { shutdown(); }
+
+void DebugDock::shutdown() {
+    if (proc_ && proc_->state() != QProcess::NotRunning) {
+        proc_->kill();
+        proc_->waitForFinished(2000);
+    }
+}
+
+void DebugDock::buildUi() {
+    auto* box = new QWidget(this);
+    auto* root = new QVBoxLayout(box);
+    root->setContentsMargins(4, 4, 4, 4);
+    root->setSpacing(4);
+    setWidget(box);
+
+    // ---- Connection row: daemon binary + target -----------------------
+    auto* connRow = new QHBoxLayout;
+    connRow->addWidget(new QLabel(QStringLiteral("decomp:")));
+    binEdit_ = new QLineEdit;
+    binEdit_->setPlaceholderText(QStringLiteral(
+        "riscv-decomp path (env DC_DECOMP_BIN, same dir, PATH, "
+        "../../build-rel)"));
+    binEdit_->setToolTip(
+        QStringLiteral("Path to the riscv-decomp binary used for the "
+                       "--rpc debug daemon. Discovery order: "
+                       "$DC_DECOMP_BIN, beside re-gui.exe, PATH, "
+                       "../../ and ../../../build-rel//../../../build-gui "
+                       "relative to the exe."));
+    connRow->addWidget(binEdit_, 1);
+    auto* binBrowse = new QPushButton(QStringLiteral("…"));
+    binBrowse->setMaximumWidth(28);
+    connect(binBrowse, &QPushButton::clicked, this, [this] {
+        const QString p = QFileDialog::getOpenFileName(
+            this, QStringLiteral("Locate riscv-decomp"), binEdit_->text());
+        if (!p.isEmpty()) binEdit_->setText(p);
+    });
+    connRow->addWidget(binBrowse);
+    root->addLayout(connRow);
+
+    auto* targetRow = new QHBoxLayout;
+    targetRow->addWidget(new QLabel(QStringLiteral("target:")));
+    targetEdit_ = new QLineEdit;
+    targetEdit_->setPlaceholderText(
+        QStringLiteral("ELF path (emu) or pid/exe (native)"));
+    targetRow->addWidget(targetEdit_, 1);
+    auto* targetBrowse = new QPushButton(QStringLiteral("…"));
+    targetBrowse->setMaximumWidth(28);
+    connect(targetBrowse, &QPushButton::clicked, this, [this] {
+        const QString p = QFileDialog::getOpenFileName(
+            this, QStringLiteral("Select debug target"), targetEdit_->text());
+        if (!p.isEmpty()) targetEdit_->setText(p);
+    });
+    targetRow->addWidget(targetBrowse);
+    nativeCheck_ = new QCheckBox(QStringLiteral("native"));
+    nativeCheck_->setToolTip(
+        QStringLiteral("emuOpenNative: debug a real process via the "
+                       "win32/ptrace backend instead of emulating the "
+                       "image. Target = pid (digits) or exe path."));
+    targetRow->addWidget(nativeCheck_);
+    entryEdit_ = new QLineEdit;
+    entryEdit_->setPlaceholderText(QStringLiteral("entry/func (opt)"));
+    entryEdit_->setMaximumWidth(140);
+    entryEdit_->setToolTip(
+        QStringLiteral("emuOpen entry: 0x…/decimal address or function "
+                       "name (unique substring match). Empty = image "
+                       "entry."));
+    targetRow->addWidget(entryEdit_);
+    argsEdit_ = new QLineEdit;
+    argsEdit_->setPlaceholderText(QStringLiteral("args (opt)"));
+    argsEdit_->setToolTip(
+        QStringLiteral("Space-separated emu args (0x…/decimal) or native "
+                       "command-line args."));
+    targetRow->addWidget(argsEdit_, 1);
+    connectBtn_ = new QPushButton(QStringLiteral("Connect"));
+    connectBtn_->setObjectName(QStringLiteral("debugConnect"));
+    targetRow->addWidget(connectBtn_);
+    root->addLayout(targetRow);
+
+    // ---- Execution controls -------------------------------------------
+    auto* ctlRow = new QHBoxLayout;
+    stepBtn_ = new QPushButton(QStringLiteral("Step"));
+    stepBtn_->setObjectName(QStringLiteral("debugStep"));
+    stepOverBtn_ = new QPushButton(QStringLiteral("Step Over"));
+    stepOverBtn_->setObjectName(QStringLiteral("debugStepOver"));
+    runBtn_ = new QPushButton(QStringLiteral("Run"));
+    runBtn_->setObjectName(QStringLiteral("debugRun"));
+    runMaxSpin_ = new QSpinBox;
+    runMaxSpin_->setRange(1, 100000000);
+    runMaxSpin_->setValue(1000000);
+    runMaxSpin_->setToolTip(QStringLiteral("emuRun maxSteps budget"));
+    runMaxSpin_->setMaximumWidth(90);
+    stopBtn_ = new QPushButton(QStringLiteral("Stop"));
+    stopBtn_->setObjectName(QStringLiteral("debugStop"));
+    stopBtn_->setToolTip(
+        QStringLiteral("emuClose — ends the debug session. There is no "
+                       "async interrupt verb; a blocked emuRun returns on "
+                       "its own halt/budget."));
+    ctlRow->addWidget(stepBtn_);
+    ctlRow->addWidget(stepOverBtn_);
+    ctlRow->addWidget(runBtn_);
+    ctlRow->addWidget(runMaxSpin_);
+    ctlRow->addWidget(stopBtn_);
+    ctlRow->addStretch(1);
+    statusLabel_ = new QLabel(QStringLiteral("no session"));
+    statusLabel_->setObjectName(QStringLiteral("debugStatus"));
+    ctlRow->addWidget(statusLabel_, 1);
+    root->addLayout(ctlRow);
+
+    // ---- Registers ------------------------------------------------------
+    regsInfoLabel_ = new QLabel;
+    regsInfoLabel_->setObjectName(QStringLiteral("debugRegsInfo"));
+    root->addWidget(regsInfoLabel_);
+    regsTable_ = new QTableWidget(0, 2);
+    regsTable_->setHorizontalHeaderLabels(
+        {QStringLiteral("Register"), QStringLiteral("Value")});
+    regsTable_->horizontalHeader()->setStretchLastSection(true);
+    regsTable_->horizontalHeader()->setSectionResizeMode(
+        0, QHeaderView::ResizeToContents);
+    regsTable_->verticalHeader()->setVisible(false);
+    regsTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    regsTable_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    regsTable_->setAlternatingRowColors(true);
+    regsTable_->setMaximumHeight(180);
+    root->addWidget(regsTable_);
+
+    // ---- Memory ---------------------------------------------------------
+    auto* memRow = new QHBoxLayout;
+    memRow->addWidget(new QLabel(QStringLiteral("mem @")));
+    memAddrEdit_ = new QLineEdit;
+    memAddrEdit_->setPlaceholderText(QStringLiteral("0x… (blank = last pc)"));
+    memAddrEdit_->setMaximumWidth(160);
+    memRow->addWidget(memAddrEdit_);
+    memRow->addWidget(new QLabel(QStringLiteral("len")));
+    memLenSpin_ = new QSpinBox;
+    memLenSpin_->setRange(1, 4096);
+    memLenSpin_->setValue(256);
+    memLenSpin_->setMaximumWidth(80);
+    memRow->addWidget(memLenSpin_);
+    memReadBtn_ = new QPushButton(QStringLiteral("Read"));
+    memReadBtn_->setObjectName(QStringLiteral("debugMemRead"));
+    memRow->addWidget(memReadBtn_);
+    memRow->addStretch(1);
+    root->addLayout(memRow);
+    memView_ = new QPlainTextEdit;
+    memView_->setReadOnly(true);
+    memView_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    memView_->setMaximumHeight(160);
+    memView_->setPlaceholderText(QStringLiteral("memory dump appears here"));
+    root->addWidget(memView_);
+
+    // ---- Breakpoints ----------------------------------------------------
+    auto* bpRow = new QHBoxLayout;
+    bpRow->addWidget(new QLabel(QStringLiteral("bp @")));
+    bpAddrEdit_ = new QLineEdit;
+    bpAddrEdit_->setPlaceholderText(QStringLiteral("0x…"));
+    bpAddrEdit_->setMaximumWidth(160);
+    bpRow->addWidget(bpAddrEdit_);
+    bpAddBtn_ = new QPushButton(QStringLiteral("Add"));
+    bpAddBtn_->setObjectName(QStringLiteral("debugBpAdd"));
+    bpRemoveBtn_ = new QPushButton(QStringLiteral("Remove"));
+    bpRemoveBtn_->setObjectName(QStringLiteral("debugBpRemove"));
+    bpClearBtn_ = new QPushButton(QStringLiteral("Clear"));
+    bpClearBtn_->setObjectName(QStringLiteral("debugBpClear"));
+    bpRow->addWidget(bpAddBtn_);
+    bpRow->addWidget(bpRemoveBtn_);
+    bpRow->addWidget(bpClearBtn_);
+    bpRow->addStretch(1);
+    root->addLayout(bpRow);
+    bpList_ = new QListWidget;
+    bpList_->setMaximumHeight(90);
+    root->addWidget(bpList_);
+
+    // ---- Log ------------------------------------------------------------
+    logView_ = new QPlainTextEdit;
+    logView_->setReadOnly(true);
+    logView_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    logView_->setPlaceholderText(QStringLiteral("RPC log"));
+    logView_->setMaximumHeight(120);
+    root->addWidget(logView_);
+}
+
+// ---------------------------------------------------------------------------
+// Daemon lifecycle
+// ---------------------------------------------------------------------------
+
+void DebugDock::connectDaemon() {
+    QString bin = binEdit_->text().trimmed();
+    if (bin.isEmpty()) bin = findDecompBinary();
+    if (bin.isEmpty()) {
+        logLine(QStringLiteral("error: riscv-decomp binary not found — set "
+                               "the path above or $DC_DECOMP_BIN"));
+        emit statusMessage(QStringLiteral("Debug: decomp binary not found"));
+        return;
+    }
+    if (!QFileInfo(bin).isFile()) {
+        // Allow bare command names resolved via PATH.
+        const QString resolved =
+            QStandardPaths::findExecutable(bin);
+        if (resolved.isEmpty()) {
+            logLine(QStringLiteral("error: no such file: %1").arg(bin));
+            emit statusMessage(
+                QStringLiteral("Debug: %1 not found").arg(bin));
+            return;
+        }
+        bin = resolved;
+    }
+    binEdit_->setText(bin);
+    QSettings settings(QStringLiteral("dc"), QStringLiteral("re-gui"));
+    settings.setValue(QStringLiteral("debugBin"), bin);
+
+    proc_ = new QProcess(this);
+    proc_->setProcessChannelMode(QProcess::SeparateChannels);
+    connect(proc_, &QProcess::readyReadStandardOutput, this,
+            &DebugDock::onStdoutReady);
+    connect(proc_, &QProcess::readyReadStandardError, this,
+            &DebugDock::onStderrReady);
+    connect(
+        proc_,
+        QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+        [this](int code, QProcess::ExitStatus st) {
+            onProcFinished(code, static_cast<int>(st));
+        });
+    connect(proc_, &QProcess::errorOccurred, this,
+            [this](QProcess::ProcessError e) {
+                onProcError(static_cast<int>(e));
+            });
+
+    logLine(QStringLiteral("spawning: %1 --rpc").arg(bin));
+    proc_->start(bin, {QStringLiteral("--rpc")});
+    if (!proc_->waitForStarted(5000)) {
+        logLine(QStringLiteral("error: failed to start %1 (%2)")
+                    .arg(bin, proc_->errorString()));
+        proc_->deleteLater();
+        proc_ = nullptr;
+        emit statusMessage(QStringLiteral("Debug: spawn failed"));
+        return;
+    }
+
+    // Session key: emuOpen uses it as the image path; emuOpenNative uses
+    // it only as a label.
+    key_ = targetEdit_->text().trimmed();
+    if (key_.isEmpty()) {
+        logLine(QStringLiteral("error: target path/pid is empty"));
+        disconnectDaemon();
+        return;
+    }
+    settings.setValue(QStringLiteral("debugTarget"), key_);
+
+    dc::Json params = baseParams();
+    if (nativeCheck_->isChecked()) {
+        // pid (all digits) -> attach; anything else -> exe path launch.
+        bool isPid = true;
+        for (const QChar c : key_) {
+            if (!c.isDigit()) { isPid = false; break; }
+        }
+        if (isPid && !key_.isEmpty()) {
+            params.set("pid", dc::Json::stringV(key_.toStdString()));
+        } else {
+            params.set("exe", dc::Json::stringV(key_.toStdString()));
+        }
+        params.set("backend", dc::Json::stringV("auto"));
+        const QString args = argsEdit_->text().trimmed();
+        if (!args.isEmpty()) {
+            dc::Json arr = dc::Json::arrayV();
+            for (const QString& t : args.split(QRegularExpression(
+                     QStringLiteral("\\s+")), Qt::SkipEmptyParts))
+                arr.arr.push_back(dc::Json::stringV(t.toStdString()));
+            params.set("args", std::move(arr));
+        }
+        sendRequest(QStringLiteral("emuOpenNative"), params,
+                    [this](bool ok, const dc::Json& r, const QString& e) {
+            onSessionOpened(ok, r, e, QStringLiteral("native"));
+        });
+    } else {
+        const QString entry = entryEdit_->text().trimmed();
+        if (!entry.isEmpty()) {
+            params.set(looksNumeric(entry) ? "addr" : "func",
+                       dc::Json::stringV(entry.toStdString()));
+        }
+        const QString args = argsEdit_->text().trimmed();
+        if (!args.isEmpty()) {
+            dc::Json arr = dc::Json::arrayV();
+            for (const QString& t : args.split(QRegularExpression(
+                     QStringLiteral("\\s+")), Qt::SkipEmptyParts))
+                arr.arr.push_back(dc::Json::stringV(t.toStdString()));
+            params.set("args", std::move(arr));
+        }
+        sendRequest(QStringLiteral("emuOpen"), params,
+                    [this](bool ok, const dc::Json& r, const QString& e) {
+            onSessionOpened(ok, r, e, QStringLiteral("emu"));
+        });
+    }
+}
+
+void DebugDock::disconnectDaemon() {
+    if (proc_) {
+        if (proc_->state() == QProcess::Running) {
+            // Best-effort emuClose before killing the daemon.
+            if (sessionOpen_) {
+                dc::Json params = baseParams();
+                sendRequest(QStringLiteral("emuClose"), params,
+                            [](bool, const dc::Json&, const QString&) {});
+                proc_->waitForBytesWritten(500);
+            }
+            proc_->terminate();
+            if (!proc_->waitForFinished(1500)) proc_->kill();
+            proc_->waitForFinished(500);
+        }
+        // onProcFinished may already have run (waitForFinished emits
+        // finished) and nulled proc_. If the process still hasn't
+        // reported finished, block its signals so a late emission can't
+        // touch the nulled proc_.
+        if (proc_) {
+            proc_->blockSignals(true);
+            proc_->deleteLater();
+            proc_ = nullptr;
+        }
+    }
+    pending_.clear();
+    outBuf_.clear();
+    sessionOpen_ = false;
+    lastPc_.clear();
+    setSessionOpen(false);
+    logLine(QStringLiteral("daemon stopped"));
+}
+
+void DebugDock::onConnectClicked() {
+    if (proc_ && proc_->state() == QProcess::Running) {
+        disconnectDaemon();
+    } else {
+        connectDaemon();
+    }
+    connectBtn_->setText(
+        proc_ && proc_->state() == QProcess::Running
+            ? QStringLiteral("Disconnect")
+            : QStringLiteral("Connect"));
+}
+
+// Shared tail of the emuOpen / emuOpenNative responses.
+void DebugDock::onSessionOpened(bool ok, const dc::Json& r,
+                                const QString& error,
+                                const QString& kind) {
+    if (!ok) {
+        logLine(QStringLiteral("emuOpen%1 failed: %2")
+                    .arg(kind == QLatin1String("native")
+                             ? QStringLiteral("Native")
+                             : QString())
+                    .arg(error));
+        emit statusMessage(QStringLiteral("Debug: open failed — %1")
+                               .arg(error));
+        setSessionOpen(false);
+        return;
+    }
+    auto* arch = r.find("arch");
+    auto* pc = r.find("pc");
+    auto* entry = r.find("entry");
+    statusLabel_->setText(
+        QStringLiteral("%1 %2 entry=%3 pc=%4")
+            .arg(kind)
+            .arg(arch && arch->type == dc::Json::Type::Str
+                     ? QString::fromStdString(arch->str)
+                     : QStringLiteral("?"))
+            .arg(entry && entry->type == dc::Json::Type::Str
+                     ? QString::fromStdString(entry->str)
+                     : QStringLiteral("?"))
+            .arg(pc && pc->type == dc::Json::Type::Str
+                     ? QString::fromStdString(pc->str)
+                     : QStringLiteral("?")));
+    if (pc && pc->type == dc::Json::Type::Str)
+        lastPc_ = QString::fromStdString(pc->str);
+    logLine(QStringLiteral("session open (%1): arch=%2 pc=%3")
+                .arg(kind)
+                .arg(arch ? QString::fromStdString(arch->str)
+                          : QStringLiteral("?"))
+                .arg(pc ? QString::fromStdString(pc->str)
+                        : QStringLiteral("?")));
+    setSessionOpen(true);
+    emit statusMessage(QStringLiteral("Debug: %1 session open").arg(kind));
+    refreshRegs();
+    refreshBreaks();
+}
+
+void DebugDock::setSessionOpen(bool open) {
+    sessionOpen_ = open;
+    updateButtons();
+}
+
+void DebugDock::updateButtons() {
+    const bool sess = sessionOpen_ && proc_ &&
+                      proc_->state() == QProcess::Running;
+    stepBtn_->setEnabled(sess);
+    stepOverBtn_->setEnabled(sess);
+    runBtn_->setEnabled(sess);
+    runMaxSpin_->setEnabled(sess);
+    stopBtn_->setEnabled(sess);
+    memReadBtn_->setEnabled(sess);
+    bpAddBtn_->setEnabled(sess);
+    bpRemoveBtn_->setEnabled(sess);
+    bpClearBtn_->setEnabled(sess);
+}
+
+// ---------------------------------------------------------------------------
+// RPC transport
+// ---------------------------------------------------------------------------
+
+dc::Json DebugDock::baseParams() const {
+    dc::Json p = dc::Json::objectV();
+    p.set("elf", dc::Json::stringV(key_.toStdString()));
+    return p;
+}
+
+void DebugDock::sendRequest(const QString& method, const dc::Json& params,
+                            RpcCallback cb) {
+    if (!proc_ || proc_->state() != QProcess::Running) {
+        cb(false, dc::Json(), QStringLiteral("daemon not running"));
+        return;
+    }
+    dc::Json req = dc::Json::objectV();
+    req.set("id", dc::Json::numberV(static_cast<double>(nextId_)));
+    req.set("method", dc::Json::stringV(method.toStdString()));
+    req.set("params", params);
+    pending_.insert(nextId_, std::move(cb));
+    std::string line = dc::jsonDump(req);
+    line.push_back('\n');
+    proc_->write(QByteArray::fromStdString(line));
+    ++nextId_;
+}
+
+void DebugDock::onStdoutReady() {
+    outBuf_ += proc_->readAllStandardOutput();
+    int nl;
+    while ((nl = outBuf_.indexOf('\n')) >= 0) {
+        const QByteArray raw = outBuf_.left(nl);
+        outBuf_.remove(0, nl + 1);
+        const QString line = QString::fromUtf8(raw).trimmed();
+        if (line.isEmpty()) continue;
+        dc::Json j;
+        if (!dc::JsonParser::parse(line.toStdString(), j)) {
+            logLine(QStringLiteral("rpc: non-JSON line: %1").arg(line));
+            continue;
+        }
+        const dc::Json* idj = j.find("id");
+        if (!idj || idj->type != dc::Json::Type::Num) {
+            logLine(QStringLiteral("rpc: frame without numeric id: %1")
+                        .arg(line.left(200)));
+            continue;
+        }
+        const int id = static_cast<int>(idj->number);
+        auto it = pending_.find(id);
+        if (it == pending_.end()) continue;  // stale/duplicate
+        RpcCallback cb = std::move(it.value());
+        pending_.erase(it);
+        if (const dc::Json* err = j.find("error")) {
+            QString msg = QStringLiteral("rpc error");
+            if (const dc::Json* m = err->find("message"))
+                msg = QString::fromStdString(m->str);
+            cb(false, dc::Json(), msg);
+        } else {
+            const dc::Json* res = j.find("result");
+            cb(true, res ? *res : dc::Json(), QString());
+        }
+    }
+}
+
+void DebugDock::onStderrReady() {
+    const QString text =
+        QString::fromUtf8(proc_->readAllStandardError()).trimmed();
+    if (!text.isEmpty()) {
+        for (const QString& l : text.split(QLatin1Char('\n')))
+            if (!l.trimmed().isEmpty())
+                logLine(QStringLiteral("stderr: %1").arg(l));
+    }
+}
+
+void DebugDock::onProcError(int error) {
+    logLine(QStringLiteral("process error: %1 (%2)")
+                .arg(proc_ ? proc_->errorString()
+                           : QStringLiteral("?"))
+                .arg(static_cast<int>(error)));
+}
+
+void DebugDock::onProcFinished(int exitCode, int status) {
+    logLine(QStringLiteral("daemon exited (code %1, status %2)")
+                .arg(exitCode)
+                .arg(static_cast<int>(status)));
+    // Fail every outstanding request.
+    const auto pending = pending_;
+    pending_.clear();
+    for (auto it = pending.begin(); it != pending.end(); ++it)
+        it.value()(false, dc::Json(),
+                   QStringLiteral("daemon exited"));
+    proc_->deleteLater();
+    proc_ = nullptr;
+    sessionOpen_ = false;
+    setSessionOpen(false);
+    connectBtn_->setText(QStringLiteral("Connect"));
+    statusLabel_->setText(QStringLiteral("no session"));
+    updateButtons();
+    emit statusMessage(QStringLiteral("Debug: daemon exited"));
+}
+
+void DebugDock::logLine(const QString& text) {
+    logView_->appendPlainText(text);
+    // Bound the log: keep the last ~4000 lines.
+    const int max = 4000;
+    if (logView_->blockCount() > max) {
+        QString all = logView_->toPlainText();
+        const int cut = all.indexOf(QLatin1Char('\n'),
+                                    all.size() - all.size() / 2);
+        if (cut > 0) logView_->setPlainText(all.mid(cut + 1));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Emu verbs
+// ---------------------------------------------------------------------------
+
+void DebugDock::onStep() {
+    dc::Json p = baseParams();
+    p.set("n", dc::Json::numberV(1));
+    sendRequest(QStringLiteral("emuStep"), p,
+                [this](bool ok, const dc::Json& r, const QString& e) {
+        if (!ok) { logLine(QStringLiteral("emuStep: %1").arg(e)); return; }
+        afterStop(QStringLiteral("step"), r);
+    });
+}
+
+void DebugDock::onStepOver() {
+    sendRequest(QStringLiteral("emuStepOver"), baseParams(),
+                [this](bool ok, const dc::Json& r, const QString& e) {
+        if (!ok) {
+            logLine(QStringLiteral("emuStepOver: %1").arg(e));
+            return;
+        }
+        afterStop(QStringLiteral("stepOver"), r);
+    });
+}
+
+void DebugDock::onRun() {
+    dc::Json p = baseParams();
+    p.set("maxSteps",
+          dc::Json::numberV(static_cast<double>(runMaxSpin_->value())));
+    sendRequest(QStringLiteral("emuRun"), p,
+                [this](bool ok, const dc::Json& r, const QString& e) {
+        if (!ok) { logLine(QStringLiteral("emuRun: %1").arg(e)); return; }
+        afterStop(QStringLiteral("run"), r);
+    });
+}
+
+void DebugDock::onStop() {
+    sendRequest(QStringLiteral("emuClose"), baseParams(),
+                [this](bool ok, const dc::Json&, const QString& e) {
+        if (!ok) {
+            logLine(QStringLiteral("emuClose: %1").arg(e));
+            return;
+        }
+        logLine(QStringLiteral("session closed (emuClose)"));
+        setSessionOpen(false);
+        statusLabel_->setText(QStringLiteral("no session"));
+        regsTable_->setRowCount(0);
+        regsInfoLabel_->clear();
+        bpList_->clear();
+        lastPc_.clear();
+        emit statusMessage(QStringLiteral("Debug: session stopped"));
+    });
+}
+
+// Shared post-stop handler: log the stop reason, then refresh regs+bps.
+void DebugDock::afterStop(const QString& what, const dc::Json& r) {
+    auto* stop = r.find("stop");
+    auto* pc = r.find("pc");
+    auto* steps = r.find("steps");
+    const QString stopName =
+        stop && stop->type == dc::Json::Type::Str
+            ? QString::fromStdString(stop->str)
+            : QStringLiteral("?");
+    const QString pcStr =
+        pc && pc->type == dc::Json::Type::Str
+            ? QString::fromStdString(pc->str)
+            : QStringLiteral("?");
+    if (pc && pc->type == dc::Json::Type::Str) lastPc_ = pcStr;
+    QString line = QStringLiteral("%1: stop=%2 pc=%3")
+                       .arg(what, stopName, pcStr);
+    if (steps && steps->type == dc::Json::Type::Num)
+        line += QStringLiteral(" steps=%1").arg(steps->number, 0, 'f', 0);
+    if (const dc::Json* bp = r.find("bp")) {
+        if (const dc::Json* a = bp->find("addr"))
+            line += QStringLiteral(" bp=%1")
+                        .arg(QString::fromStdString(a->str));
+    }
+    if (const dc::Json* w = r.find("watch")) {
+        if (const dc::Json* a = w->find("addr"))
+            line += QStringLiteral(" watch@%1")
+                        .arg(QString::fromStdString(a->str));
+    }
+    logLine(line);
+    emit statusMessage(QStringLiteral("Debug: %1 — %2 @ %3")
+                           .arg(what, stopName, pcStr));
+    refreshRegs();
+    refreshBreaks();
+}
+
+void DebugDock::refreshRegs() {
+    sendRequest(QStringLiteral("emuRegs"), baseParams(),
+                [this](bool ok, const dc::Json& r, const QString& e) {
+        if (!ok) {
+            logLine(QStringLiteral("emuRegs: %1").arg(e));
+            return;
+        }
+        fillRegs(r);
+    });
+}
+
+void DebugDock::fillRegs(const dc::Json& r) {
+    auto* arch = r.find("arch");
+    auto* pc = r.find("pc");
+    auto* steps = r.find("steps");
+    QStringList info;
+    if (arch) info << QStringLiteral("arch=%1")
+                        .arg(QString::fromStdString(arch->str));
+    if (pc) {
+        info << QStringLiteral("pc=%1").arg(QString::fromStdString(pc->str));
+        lastPc_ = QString::fromStdString(pc->str);
+    }
+    if (steps && steps->type == dc::Json::Type::Num)
+        info << QStringLiteral("steps=%1").arg(steps->number, 0, 'f', 0);
+    regsInfoLabel_->setText(info.join(QStringLiteral("   ")));
+
+    const dc::Json* regs = r.find("regs");
+    if (!regs || regs->type != dc::Json::Type::Obj) return;
+    regsTable_->setUpdatesEnabled(false);
+    regsTable_->setRowCount(static_cast<int>(regs->obj.size()));
+    int row = 0;
+    for (const auto& [name, val] : regs->obj) {
+        QString text;
+        if (val.type == dc::Json::Type::Str) {
+            text = QString::fromStdString(val.str);
+        } else if (val.type == dc::Json::Type::Arr) {
+            QStringList words;
+            for (const dc::Json& w : val.arr)
+                if (w.type == dc::Json::Type::Str)
+                    words << QString::fromStdString(w.str);
+            text = words.join(QStringLiteral(" "));
+        } else if (val.type == dc::Json::Type::Num) {
+            text = QString::number(val.number, 'g', 16);
+        }
+        regsTable_->setItem(row, 0, new QTableWidgetItem(
+                                     QString::fromStdString(name)));
+        regsTable_->setItem(row, 1, new QTableWidgetItem(text));
+        ++row;
+    }
+    regsTable_->setUpdatesEnabled(true);
+}
+
+void DebugDock::onMemRead() {
+    QString addr = memAddrEdit_->text().trimmed();
+    if (addr.isEmpty()) {
+        if (lastPc_.isEmpty()) {
+            logLine(QStringLiteral("mem read: no address and no pc yet"));
+            return;
+        }
+        addr = lastPc_;
+    }
+    dc::Json p = baseParams();
+    p.set("addr", dc::Json::stringV(addr.toStdString()));
+    p.set("len",
+          dc::Json::numberV(static_cast<double>(memLenSpin_->value())));
+    sendRequest(QStringLiteral("emuMemRead"), p,
+                [this](bool ok, const dc::Json& r, const QString& e) {
+        if (!ok) {
+            logLine(QStringLiteral("emuMemRead: %1").arg(e));
+            memView_->setPlainText(QString());
+            return;
+        }
+        fillMemory(r);
+    });
+}
+
+void DebugDock::fillMemory(const dc::Json& r) {
+    auto* addrJ = r.find("addr");
+    auto* dataJ = r.find("data");
+    if (!addrJ || addrJ->type != dc::Json::Type::Str ||
+        !dataJ || dataJ->type != dc::Json::Type::Str) {
+        memView_->setPlainText(QStringLiteral("(bad emuMemRead result)"));
+        return;
+    }
+    bool ok = false;
+    const quint64 base =
+        QString::fromStdString(addrJ->str).toULongLong(&ok, 16);
+    const QByteArray hex =
+        QByteArray::fromStdString(dataJ->str).toLower();
+
+    QString out;
+    out.reserve(hex.size() / 2 + hex.size() / 16 * 16);
+    for (int i = 0; i < hex.size(); i += 32) {  // 16 bytes = 32 hex chars
+        const int nbytes = qMin(16, (hex.size() - i) / 2);
+        const quint64 a = base + static_cast<quint64>(i) / 2;
+        QString line = QStringLiteral("%1  ")
+                           .arg(a, 16, 16, QLatin1Char('0'));
+        QString ascii;
+        for (int b = 0; b < nbytes; ++b) {
+            const int off = i + b * 2;
+            const QString byte = hex.mid(off, 2);
+            line += byte + QLatin1Char(' ');
+            const int v = byte.toInt(&ok, 16);
+            ascii += (ok && v >= 0x20 && v < 0x7f)
+                         ? QChar(v)
+                         : QLatin1Char('.');
+        }
+        // Pad short final row to keep ascii column aligned.
+        for (int b = nbytes; b < 16; ++b) line += QStringLiteral("   ");
+        line += QStringLiteral(" |") + ascii + QStringLiteral("|");
+        out += line + QLatin1Char('\n');
+    }
+    memView_->setPlainText(out);
+}
+
+void DebugDock::refreshBreaks() {
+    sendRequest(QStringLiteral("emuBreaks"), baseParams(),
+                [this](bool ok, const dc::Json& r, const QString& e) {
+        if (!ok) {
+            logLine(QStringLiteral("emuBreaks: %1").arg(e));
+            return;
+        }
+        fillBreaks(r);
+    });
+}
+
+void DebugDock::fillBreaks(const dc::Json& r) {
+    const dc::Json* list = r.find("breakpoints");
+    bpList_->clear();
+    if (!list || list->type != dc::Json::Type::Arr) return;
+    for (const dc::Json& b : list->arr) {
+        if (b.type == dc::Json::Type::Str)
+            bpList_->addItem(QString::fromStdString(b.str));
+    }
+}
+
+void DebugDock::onBpAdd() {
+    const QString addr = bpAddrEdit_->text().trimmed();
+    if (addr.isEmpty()) {
+        logLine(QStringLiteral("bp add: empty address"));
+        return;
+    }
+    dc::Json p = baseParams();
+    p.set("addr", dc::Json::stringV(addr.toStdString()));
+    sendRequest(QStringLiteral("emuBreak"), p,
+                [this](bool ok, const dc::Json&, const QString& e) {
+        if (!ok) {
+            logLine(QStringLiteral("emuBreak: %1").arg(e));
+            return;
+        }
+        refreshBreaks();
+    });
+}
+
+void DebugDock::onBpRemove() {
+    QListWidgetItem* item = bpList_->currentItem();
+    if (!item) {
+        logLine(QStringLiteral("bp remove: nothing selected"));
+        return;
+    }
+    dc::Json p = baseParams();
+    p.set("addr",
+          dc::Json::stringV(item->text().toStdString()));
+    sendRequest(QStringLiteral("emuUnbreak"), p,
+                [this](bool ok, const dc::Json&, const QString& e) {
+        if (!ok) {
+            logLine(QStringLiteral("emuUnbreak: %1").arg(e));
+            return;
+        }
+        refreshBreaks();
+    });
+}
+
+void DebugDock::onBpClear() {
+    sendRequest(QStringLiteral("emuUnbreak"), baseParams(),
+                [this](bool ok, const dc::Json&, const QString& e) {
+        if (!ok) {
+            logLine(QStringLiteral("emuUnbreak(all): %1").arg(e));
+            return;
+        }
+        refreshBreaks();
+    });
+}

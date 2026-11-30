@@ -27,6 +27,7 @@ class EntropyDock;
 class SigDock;
 class DiffDock;
 class FindingsDock;
+class DebugDock;
 class AiAssistDock;
 class CollabDock;
 class QDockWidget;
@@ -248,6 +249,7 @@ private:
     SigDock* sigDock_;
     DiffDock* diffDock_;
     FindingsDock* findingsDock_ = nullptr;
+    DebugDock* debugDock_ = nullptr;
     AiAssistDock* aiDock_ = nullptr;
     CollabDock* collabDock_ = nullptr;
     QString findingsDbPath_;  // .reproj the Findings dock shows

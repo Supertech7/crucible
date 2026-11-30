@@ -85,6 +85,11 @@ target_sources(re-gui PRIVATE src/MetaDb.cpp)
 # --sarif-in import is the writer).
 target_sources(re-gui PRIVATE src/FindingsDock.cpp)
 
+# Debug dock: live emu/native debugging via a `riscv-decomp --rpc`
+# QProcess child speaking the newline-JSON emu* verbs (JSON value type
+# from dc/rpcproto.hpp — already in libdc).
+target_sources(re-gui PRIVATE src/DebugDock.cpp)
+
 # AI Assist dock (Phase 7): provider-agnostic LLM chat panel.
 # AiAssist is the QNetworkAccessManager-backed adapter (OpenAI-
 # compatible /chat/completions + Anthropic /v1/messages); AiAssistDock
