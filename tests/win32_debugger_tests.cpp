@@ -294,6 +294,311 @@ int main(int argc, char** argv) {
         CHECK(fr.empty());
     }
 
+    // ---- pure-helper tests: ARM64 .pdata/.xdata unwind ----
+    // dc::win32dbg's ARM64 packed-unwind decoder + UNWIND_INFO code
+    // interpreter (include/dc/debugger.hpp), exercised on synthetic
+    // records and a synthetic address space — no debug session, and
+    // no ARM64 hardware required (the logic is pure byte/memory math).
+    {
+        namespace wd = dc::win32dbg;
+        // Record-kind decoding: low 2 bits of the second word.
+        CHECK(wd::arm64PdataKind(0x2000) == wd::Arm64PdataKind::kXdata);
+        CHECK(wd::arm64PdataKind(0x416101ed) ==
+              wd::Arm64PdataKind::kPacked);
+        CHECK(wd::arm64PdataKind(0x2002) ==
+              wd::Arm64PdataKind::kPackedFragment);
+        CHECK(wd::arm64PdataKind(0x3003) == wd::Arm64PdataKind::kLink);
+        CHECK(wd::arm64PdataAuxRva(0x416101ed) == 0x416101ec);
+
+        // Packed decode — the MS doc's worked example 0x416101ed:
+        // "functionLength[492] RegF[0] RegI[1] H[0]
+        //  frameChainReturn[Chained] frameSize[2080]".
+        {
+            const auto p = wd::arm64DecodePackedUnwind(0x416101ed);
+            CHECK(p.funcLenBytes == 492);
+            CHECK(p.frameSizeBytes == 2080);
+            CHECK(p.cr == 3);
+            CHECK(p.regI == 1);
+            CHECK(p.regF == 0);
+            CHECK(!p.homesParams);
+            // Canonical prolog: 1 int save + chained alloc (locsz
+            // 2064 -> 3 insns).
+            CHECK(p.prologInstrs == 4);
+        }
+
+        // Entry lookup + link resolution.
+        {
+            std::vector<wd::Arm64PdataRec> ents = {
+                {0x1000, 0x2000, 0x3000},
+                {0x2000, 0x2001, 0x3008},
+                {0x4000, 0x2002, 0x3010},
+            };
+            CHECK(wd::arm64FindEntry(ents, 0x0fff) == -1);
+            CHECK(wd::arm64FindEntry(ents, 0x1000) == 0);
+            CHECK(wd::arm64FindEntry(ents, 0x1fff) == 0);
+            CHECK(wd::arm64FindEntry(ents, 0x2000) == 1);
+            CHECK(wd::arm64FindEntry(ents, 0x5000) == 2);
+            // Link: record0's unwindData = parent record RVA | 3.
+            // .pdata at RVA 0x3000; record1 sits at 0x3008.
+            ents[0].unwindData = 0x3008 | 3u;
+            wd::Arm64PdataRec out{};
+            CHECK(wd::arm64ResolveLink(ents, 0x3000, 0x100, ents[0],
+                                       out));
+            CHECK(out.beginRva == 0x2000);
+            // Out-of-range link target -> fail.
+            ents[0].unwindData = 0x3f00 | 3u;
+            CHECK(!wd::arm64ResolveLink(ents, 0x3000, 0x100, ents[0],
+                                        out));
+            // Non-link input passes through.
+            CHECK(wd::arm64ResolveLink(ents, 0x3000, 0x100, ents[1],
+                                       out));
+            CHECK(out.beginRva == 0x2000 &&
+                  out.unwindData == 0x2001);
+        }
+
+        // ---- packed unwind steps -----------------------------------
+        // Chained packed frame (doc example word): fp -> saved pair.
+        {
+            const uint64_t base = 0x180000000ull;
+            wd::Arm64PdataRec rec{0x1000, 0x416101ed, 0x3000};
+            // Memory: saved <x29,lr> at fp=0xE800.
+            std::vector<std::pair<uint64_t, uint64_t>> mem = {
+                {0xE800, 0x000000000000E000},
+                {0xE808, 0x0000000180001234},
+            };
+            auto rd = [&](uint64_t a, void* b, size_t n) -> bool {
+                uint64_t* o = static_cast<uint64_t*>(b);
+                if (n == 16) {  // <x29,x30> pair read
+                    bool f0 = false, f1 = false;
+                    for (const auto& e : mem) {
+                        if (e.first == a) { o[0] = e.second; f0 = true; }
+                        if (e.first == a + 8) { o[1] = e.second; f1 = true; }
+                    }
+                    return f0 && f1;
+                }
+                for (const auto& e : mem)
+                    if (e.first == a) { *o = e.second; return true; }
+                return false;
+            };
+            const uint64_t pc = base + 0x1000 + 0x40;  // body (instr 16)
+            auto st = wd::arm64UnwindPacked(base, rec, pc, 0xF000, 0xE800,
+                                            rd);
+            CHECK(st.ok);
+            CHECK(st.chained);
+            CHECK(st.haveCallerPc);
+            CHECK(st.callerPc == 0x180001234);
+            CHECK(st.callerFp == 0xE000);
+            CHECK(st.callerSp == 0xE800 + 2080);
+            // pc inside the canonical prolog -> honest bail.
+            st = wd::arm64UnwindPacked(base, rec, base + 0x1004, 0xF000,
+                                       0xE800, rd);
+            CHECK(!st.ok);
+            CHECK(st.note != nullptr);
+        }
+
+        // Unchained packed frame with saved lr (CR==1).
+        {
+            const uint64_t base = 0x180000000ull;
+            // ud: flag=1, funcLen field 0x20 (128B), RegI=2, CR=1,
+            // FrameSize field 8 (128B).
+            const uint32_t ud = 1u | (0x20u << 2) | (2u << 16) |
+                                (1u << 21) | (8u << 23);
+            wd::Arm64PdataRec rec{0x1000, ud, 0x3000};
+            // lr slot at sp + locsz + RegI*8 = sp + 96 + 16 = sp+112.
+            std::vector<std::pair<uint64_t, uint64_t>> mem = {
+                {0xF070, 0x0000000180005678},
+            };
+            auto rd = [&](uint64_t a, void* b, size_t n) -> bool {
+                (void)n;
+                uint64_t* o = static_cast<uint64_t*>(b);
+                for (const auto& e : mem)
+                    if (e.first == a) { *o = e.second; return true; }
+                return false;
+            };
+            const uint64_t pc = base + 0x1000 + 0x10;  // instr 4 >= 3
+            auto st = wd::arm64UnwindPacked(base, rec, pc, 0xF000, 0xE000,
+                                            rd);
+            CHECK(st.ok);
+            CHECK(!st.chained);
+            CHECK(st.haveCallerPc);
+            CHECK(st.callerPc == 0x180005678);
+            CHECK(st.callerSp == 0xF000 + 128);
+            CHECK(st.callerFp == 0xE000);  // unchained: fp unchanged
+        }
+
+        // ---- .xdata record: parse + decode + unwind ---------------
+        // Synthetic record mirroring the doc's Bar example:
+        //   prolog: stp x19,x20,[sp,#-16]! ; stp fp,lr,[sp,#-144]! ;
+        //           mov fp,sp
+        //   codes (undo order): set_fp, save_fplr_x(Z=17),
+        //           save_regp_x(Z=1), end  -> e1 91 cc 01 e4
+        //   epilog codes (same 5 bytes at code-array offset 5),
+        //   scope {startInstr=10, codeIdx=5}.
+        {
+            std::vector<uint8_t> xd(20, 0);
+            const uint32_t w0 = 0x40u | (1u << 22) | (3u << 27);
+            const uint32_t es = (5u << 22) | 10u;
+            const uint8_t codes[12] = {
+                0xe1, 0x91, 0xcc, 0x01, 0xe4,
+                0xe1, 0x91, 0xcc, 0x01, 0xe4, 0x00, 0x00,
+            };
+            std::memcpy(xd.data(), &w0, 4);
+            std::memcpy(xd.data() + 4, &es, 4);
+            std::memcpy(xd.data() + 8, codes, 12);
+            CHECK(wd::arm64XdataSize(xd.data()) == 20);
+            wd::Arm64XdataInfo xi;
+            CHECK(wd::arm64ParseXdata(xd.data(), xd.size(), xi));
+            CHECK(xi.ok);
+            CHECK(xi.funcLenBytes == 256);
+            CHECK(xi.headerWords == 1);
+            CHECK(xi.epilogCount == 1);
+            CHECK(xi.codeWords == 3);
+            CHECK(xi.codesOff == 8);
+            CHECK(xi.codesLen == 12);
+            CHECK(xi.epiStartInstr.size() == 1);
+            CHECK(xi.epiStartInstr[0] == 10);
+            CHECK(xi.epiCodeIdx[0] == 5);
+            // Decode the op stream.
+            const auto stream =
+                wd::arm64DecodeOps(xd.data() + xi.codesOff, xi.codesLen);
+            CHECK(!stream.truncated && !stream.unknown);
+            CHECK(stream.ops.size() >= 9);
+            CHECK(stream.ops[0].op == wd::A64Op::SetFp);
+            CHECK(stream.ops[1].op == wd::A64Op::SaveFplrX);
+            CHECK(stream.ops[1].u0 == 17);
+            CHECK(stream.ops[2].op == wd::A64Op::SpUndo);
+            CHECK(stream.ops[2].u0 == 16);
+            CHECK(stream.ops[3].op == wd::A64Op::End);
+
+            // Synthetic address space: xdata at 0x180002000, saved
+            // pair at sp_body=0xF000.
+            const uint64_t base = 0x180000000ull;
+            const uint64_t xdVa = base + 0x2000;
+            const uint64_t spBody = 0xF000;
+            std::vector<std::pair<uint64_t, std::vector<uint8_t>>>
+                regions = {
+                    {xdVa, xd},
+                    {spBody, {0x00, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                              0x34, 0x12, 0x00, 0x80, 0x01, 0x00, 0x00, 0x00}},
+                };
+            // saved fp=0xE000, lr=0x180001234 (LE bytes above)
+            auto rd = [&](uint64_t a, void* b, size_t n) -> bool {
+                for (const auto& r : regions) {
+                    if (a >= r.first && a + n <= r.first + r.second.size()) {
+                        std::memcpy(b, r.second.data() + (a - r.first), n);
+                        return true;
+                    }
+                }
+                return false;
+            };
+            wd::Arm64PdataRec rec{0x1000, 0x2000, 0x3000};  // kind 0
+            // Body unwind (instr 5): full prolog undo.
+            auto st = wd::arm64UnwindXdata(base, rec,
+                                           base + 0x1000 + 0x14, spBody,
+                                           0xE800, -1, rd);
+            CHECK(st.ok);
+            CHECK(!st.partial);
+            CHECK(st.haveCallerPc);
+            CHECK(st.callerPc == 0x180001234);
+            CHECK(st.callerFp == 0xE000);
+            CHECK(st.callerSp == spBody + 160);
+            CHECK(st.chained);
+            // Mid-prolog (instr 1): only the first stp executed ->
+            // undo just the 16-byte alloc; lr/fp not yet saved.
+            st = wd::arm64UnwindXdata(base, rec, base + 0x1004, spBody,
+                                      0xE800, -1, rd);
+            CHECK(st.ok);
+            CHECK(st.partial);
+            CHECK(!st.haveCallerPc);
+            CHECK(st.callerSp == spBody + 16);
+            // Epilog start (instr 10): full epilog-code unwind.
+            st = wd::arm64UnwindXdata(base, rec, base + 0x1000 + 0x28,
+                                      spBody, 0xE800, -1, rd);
+            CHECK(st.ok);
+            CHECK(st.partial);
+            CHECK(st.haveCallerPc);
+            CHECK(st.callerPc == 0x180001234);
+            CHECK(st.callerSp == spBody + 160);
+            // Two epilog instructions executed (instr 12): only the
+            // trailing 16-byte undo remains.
+            st = wd::arm64UnwindXdata(base, rec, base + 0x1000 + 0x30,
+                                      spBody, 0xE800, -1, rd);
+            CHECK(st.ok);
+            CHECK(st.partial);
+            CHECK(!st.haveCallerPc);
+            CHECK(st.callerSp == spBody + 16);
+        }
+
+        // ---- unwind-code decoder edge cases -------------------------
+        {
+            // alloc_s imm=3 -> 48 bytes; alloc_m {0xc0,0x10} ->
+            // ((0&7)<<8|0x10)*16 = 256; alloc_l; reserved opcode.
+            const uint8_t codes[] = {0x03, 0xc0, 0x10, 0xe0, 0x01, 0x02,
+                                     0x03, 0xe4, 0xf0};
+            const auto s = wd::arm64DecodeOps(codes, sizeof(codes));
+            CHECK(s.ops[0].op == wd::A64Op::Alloc && s.ops[0].u0 == 48);
+            CHECK(s.ops[1].op == wd::A64Op::Alloc && s.ops[1].u0 == 256);
+            CHECK(s.ops[2].op == wd::A64Op::Alloc &&
+                  s.ops[2].u0 == (0x010203 * 16));
+            CHECK(s.ops[3].op == wd::A64Op::End);
+            CHECK(s.unknown);  // 0xf0 reserved
+        }
+        // save_lrpair decode: 0xd6 0x00 -> lr at [sp+0*8+8].
+        {
+            const uint8_t codes[] = {0xd6, 0x00, 0xe4};
+            const auto s = wd::arm64DecodeOps(codes, sizeof(codes));
+            CHECK(s.ops[0].op == wd::A64Op::SaveLrPair);
+            CHECK(s.ops[0].u0 == 0);
+            // Apply against synthetic memory: lr value at sp+8.
+            wd::Arm64UnwindState st;
+            st.sp = 0xF000;
+            const uint64_t lrVal = 0x18000abc;
+            auto rd = [&](uint64_t a, void* b, size_t n) -> bool {
+                (void)n;
+                if (a == 0xF008) {
+                    *static_cast<uint64_t*>(b) = lrVal;
+                    return true;
+                }
+                return false;
+            };
+            wd::arm64ApplyOps(s, 0, s.ops.size(), 0, st, rd);
+            CHECK(!st.failed);
+            CHECK(st.haveLr && st.savedLr == lrVal);
+            CHECK(st.sp == 0xF000);  // no sp change for post-index save
+        }
+        // save_any_xreg saving x30 (lr) with positive offset.
+        {
+            // 0xe7, b1=0x1e (p=0,x=0,r=30), b2=0x00 (kind=xreg,o=0)
+            const uint8_t codes[] = {0xe7, 0x1e, 0x00, 0xe4};
+            const auto s = wd::arm64DecodeOps(codes, sizeof(codes));
+            CHECK(s.ops[0].op == wd::A64Op::SaveAny);
+            wd::Arm64UnwindState st;
+            st.sp = 0xF000;
+            const uint64_t lrVal = 0x18000def;
+            auto rd = [&](uint64_t a, void* b, size_t n) -> bool {
+                (void)n;
+                if (a == 0xF000) {
+                    *static_cast<uint64_t*>(b) = lrVal;
+                    return true;
+                }
+                return false;
+            };
+            wd::arm64ApplyOps(s, 0, s.ops.size(), 0, st, rd);
+            CHECK(!st.failed);
+            CHECK(st.haveLr && st.savedLr == lrVal);
+        }
+        // alloc_z -> apply fails honestly.
+        {
+            const uint8_t codes[] = {0xdf, 0x10, 0xe4};
+            const auto s = wd::arm64DecodeOps(codes, sizeof(codes));
+            wd::Arm64UnwindState st;
+            st.sp = 0xF000;
+            auto rd = [](uint64_t, void*, size_t) { return false; };
+            wd::arm64ApplyOps(s, 0, s.ops.size(), 0, st, rd);
+            CHECK(st.failed);
+        }
+    }
+
 #ifdef _WIN32
     // Child mode: argv[1] == "--win32-dbg-child", argv[2] = parent pid.
     if (argc >= 3 && std::strcmp(argv[1], "--win32-dbg-child") == 0) {

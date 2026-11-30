@@ -53,6 +53,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -950,6 +951,750 @@ std::vector<Arm64FpFrame> arm64FpChain(uint64_t pc, uint64_t sp,
         curFp = nextFp;
     }
     return out;
+}
+
+// ---- ARM64 .pdata/.xdata packed-unwind support --------------------------
+//
+// Real AArch64 PE unwind, mirroring what RtlLookupFunctionEntry +
+// RtlVirtualUnwind do on Windows ARM64. Unlike x64 (12-byte
+// RUNTIME_FUNCTION + UNWIND_INFO with fixed 2-byte codes), ARM64 PEs
+// carry 8-byte .pdata records whose second word is either an .xdata
+// RVA, packed canonical-unwind data, or a link to a parent record.
+// .xdata holds a variable-length header plus a byte array of 1-4 byte
+// unwind codes (MSDN "Arm64 exception handling" / Windows SDK
+// winnt.h). Everything below is pure header-only code operating on
+// caller-supplied bytes/memory so tests can drive it with synthetic
+// records — the Win32 backend feeds it ReadProcessMemory.
+//
+// Coverage (honest): the common MSVC/clang prologue vocabulary is
+// interpreted — stack allocations (alloc_s/m/l), pre-index register
+// saves (save_*_x), post-index saves, fp/lr pair saves, lr-pair
+// saves, set_fp/add_fp, nop, end/end_c chaining markers, pac_sign_lr,
+// and the Win11 save_any_* forms (including x29/x30 hits and their
+// sp effects). SVE allocs (alloc_z) and the custom-stack opcodes
+// (MSFT_OP_*) bail out; the driver then degrades to the x29/x30
+// frame-pointer walk for that frame.
+
+// One 8-byte ARM64 .pdata record: {beginRva, unwindData}.
+// unwindData low 2 bits select the kind; the upper 30 bits are the
+// .xdata RVA (kind 0), packed fields (kind 1/2), or parent .pdata
+// record RVA (kind 3 link).
+struct Arm64PdataRec {
+    uint32_t beginRva = 0;
+    uint32_t unwindData = 0;
+    uint32_t recRva = 0;   // RVA of this record inside .pdata (links)
+};
+
+enum class Arm64PdataKind : uint8_t {
+    kXdata = 0,          // unwindData & ~3 -> .xdata record RVA
+    kPacked = 1,         // canonical prolog+epilog, no .xdata
+    kPackedFragment = 2, // canonical, no prolog/epilog in this range
+    kLink = 3,           // unwindData & ~3 -> parent .pdata record RVA
+    kBad = 4,
+};
+
+inline Arm64PdataKind arm64PdataKind(uint32_t unwindData) {
+    switch (unwindData & 3u) {
+        case 0: return Arm64PdataKind::kXdata;
+        case 1: return Arm64PdataKind::kPacked;
+        case 2: return Arm64PdataKind::kPackedFragment;
+        case 3: return Arm64PdataKind::kLink;
+    }
+    return Arm64PdataKind::kBad;
+}
+
+// .xdata RVA for kind-0 records; parent-record RVA for kind-3 links.
+inline uint32_t arm64PdataAuxRva(uint32_t unwindData) {
+    return unwindData & ~3u;
+}
+
+// Decoded fields of a packed-unwind second word (kind 1/2).
+// Bit layout (verified against LLVM RuntimeFunctionARM64 and the MS
+// doc's worked example 0x416101ed):
+//   [1:0] flag, [12:2] FunctionLength/4, [20:13] RegF, [19:16] RegI,
+//   [20] H, [22:21] CR, [31:23] FrameSize/16.
+struct Arm64PackedUnwind {
+    uint32_t funcLenBytes = 0;    // FunctionLength field * 4
+    uint32_t frameSizeBytes = 0;  // FrameSize field * 16
+    uint32_t cr = 0;              // 0 unchained, 1 +lr saved,
+                                 // 2 chained+pacibsp, 3 chained
+    uint32_t regI = 0;            // saved int regs x19..x(19+regI-1)
+    uint32_t regF = 0;            // saved fp regs d8..d(8+regF)
+    bool homesParams = false;     // H: x0-x7 homed in frame
+    // Derived canonical-layout quantities (bytes):
+    uint32_t intsz = 0, fpsz = 0, savsz = 0, locsz = 0;
+    uint32_t prologInstrs = 0;    // canonical prolog instruction count
+};
+
+inline Arm64PackedUnwind arm64DecodePackedUnwind(uint32_t ud) {
+    Arm64PackedUnwind p;
+    p.funcLenBytes = ((ud >> 2) & 0x7ffu) << 2;
+    p.frameSizeBytes = ((ud >> 23) & 0x1ffu) << 4;
+    p.cr = (ud >> 21) & 3u;
+    p.homesParams = ((ud >> 20) & 1u) != 0;
+    p.regI = (ud >> 16) & 0xfu;
+    p.regF = (ud >> 13) & 7u;
+    p.intsz = p.regI * 8 + (p.cr == 1 ? 8 : 0);
+    p.fpsz = p.regF != 0 ? p.regF * 8 + 8 : 0;
+    p.savsz = (p.intsz + p.fpsz + (p.homesParams ? 64u : 0u) + 15u) &
+              ~15u;
+    p.locsz = p.frameSizeBytes > p.savsz
+                  ? p.frameSizeBytes - p.savsz
+                  : 0;
+    // Canonical prolog instruction count (MS doc step table):
+    //   pacibsp (CR==2) + int-reg saves + lr save + fp-reg saves +
+    //   home params + final alloc/fp-setup sequence.
+    uint32_t n = 0;
+    if (p.cr == 2) n += 1;  // pacibsp
+    if (p.regI != 0) n += p.regI / 2 + p.regI % 2;
+    // CR==1 saves lr; when RegI is odd it merges into the last int
+    // pair save (one instruction does both) -> no extra instruction.
+    if (p.cr == 1 && (p.regI % 2) == 0) n += 1;
+    if (p.regF != 0) n += (p.regF + 1) / 2 + (p.regF + 1) % 2;
+    if (p.homesParams) n += 4;
+    const bool chained = p.cr >= 2;
+    if (chained) {
+        if (p.locsz <= 512) n += 2;        // stp <x29,lr>! + mov fp,sp
+        else if (p.locsz <= 4080) n += 3;  // sub + stp + add fp,sp
+        else n += 4;                       // two subs + stp + add
+    } else {
+        n += p.locsz <= 4080 ? 1 : 2;      // sub sp allocations
+    }
+    p.prologInstrs = n;
+    return p;
+}
+
+// Parsed .xdata (ExceptionDataRecord) header + epilog scopes.
+// ARM64 layout (LLVM ExceptionDataRecord, isAArch64=true):
+//   w0[17:0]  FunctionLength (bytes = field << 2)
+//   w0[19:18] Vers (must be 0), w0[20] X, w0[21] E,
+//   w0[26:22] EpilogueCount (or single-epilog code index when E=1),
+//   w0[31:27] CodeWords (32-bit words of unwind codes)
+//   HeaderWords = (w0 & 0xffc00000) ? 1 : 2 (extension word w1 holds
+//   EpilogueCount[15:0] / CodeWords[23:16] when both small fields are 0)
+//   then EpilogueCount scope words (skipped when E=1), then
+//   CodeWords*4 bytes of unwind codes, then optional handler RVA.
+struct Arm64XdataInfo {
+    bool ok = false;
+    uint32_t funcLenBytes = 0;
+    bool singleEpilog = false;   // E flag
+    bool hasExceptionData = false;
+    uint32_t epilogCount = 0;    // scope count, or code index if E
+    uint32_t codeWords = 0;
+    uint32_t headerWords = 0;    // 1 or 2
+    uint32_t recordBytes = 0;    // total .xdata record size estimate
+    uint32_t codesOff = 0;       // byte offset of code array in record
+    uint32_t codesLen = 0;       // codeWords * 4
+    // Epilog scopes (only when !singleEpilog): parallel arrays.
+    // startInstr = offset field (already in instruction units, /4);
+    // codeIdx = byte index into the unwind-code array.
+    std::vector<uint32_t> epiStartInstr;
+    std::vector<uint32_t> epiCodeIdx;
+};
+
+// Total .xdata record size from its first 8 bytes (headerWords is
+// 1 or 2 words; the second word is only present for extended
+// headers). Returns 0 on a malformed header. Does NOT include any
+// variable-length exception-handler data that may follow.
+inline uint32_t arm64XdataSize(const uint8_t* hdr8) {
+    if (!hdr8) return 0;
+    uint32_t w0 = 0;
+    std::memcpy(&w0, hdr8, 4);
+    const uint32_t funcLenField = w0 & 0x3ffffu;
+    const uint32_t vers = (w0 >> 18) & 3u;
+    if (vers != 0) return 0;
+    const bool singleEpilog = ((w0 >> 21) & 1u) != 0;
+    const bool hasExc = ((w0 >> 20) & 1u) != 0;
+    uint32_t headerWords, epiCount, codeWords;
+    if ((w0 & 0xffc00000u) != 0) {
+        headerWords = 1;
+        epiCount = (w0 >> 22) & 0x1fu;
+        codeWords = (w0 >> 27) & 0x1fu;
+    } else {
+        headerWords = 2;
+        uint32_t w1 = 0;
+        std::memcpy(&w1, hdr8 + 4, 4);
+        epiCount = w1 & 0xffffu;
+        codeWords = (w1 >> 16) & 0xffu;
+    }
+    // Sanity caps: epilog count and code words are small by design;
+    // huge values mean a corrupt record.
+    if (epiCount > 4096 || codeWords > 1024) return 0;
+    uint32_t words = headerWords + (singleEpilog ? 0 : epiCount) +
+                     codeWords + (hasExc ? 1 : 0);
+    (void)funcLenField;
+    return words * 4;
+}
+
+// Full .xdata parse. `rec` must point at recordBytes >= arm64XdataSize
+// bytes (caller reads them via ReadProcessMemory or a synthetic
+// buffer). Fills header fields, epilog scope arrays, and the code
+// array location. Returns false on malformed input.
+inline bool arm64ParseXdata(const uint8_t* rec, uint32_t recBytes,
+                            Arm64XdataInfo& out) {
+    out = Arm64XdataInfo{};
+    if (!rec || recBytes < 4) return false;
+    uint32_t w0 = 0;
+    std::memcpy(&w0, rec, 4);
+    const uint32_t vers = (w0 >> 18) & 3u;
+    if (vers != 0) return false;
+    out.funcLenBytes = (w0 & 0x3ffffu) << 2;
+    out.hasExceptionData = ((w0 >> 20) & 1u) != 0;
+    out.singleEpilog = ((w0 >> 21) & 1u) != 0;
+    if ((w0 & 0xffc00000u) != 0) {
+        out.headerWords = 1;
+        out.epilogCount = (w0 >> 22) & 0x1fu;
+        out.codeWords = (w0 >> 27) & 0x1fu;
+    } else {
+        if (recBytes < 8) return false;  // extension word required
+        out.headerWords = 2;
+        uint32_t w1 = 0;
+        std::memcpy(&w1, rec + 4, 4);
+        out.epilogCount = w1 & 0xffffu;
+        out.codeWords = (w1 >> 16) & 0xffu;
+    }
+    if (out.epilogCount > 4096 || out.codeWords > 1024) return false;
+    const uint32_t scopeBytes =
+        out.singleEpilog ? 0 : out.epilogCount * 4;
+    out.codesOff = out.headerWords * 4 + scopeBytes;
+    if (out.codesOff > recBytes) return false;
+    out.codesLen = out.codeWords * 4;
+    const uint32_t avail = recBytes - out.codesOff;
+    if (out.codesLen > avail) out.codesLen = avail;  // truncated tail
+    out.recordBytes = out.codesOff + out.codeWords * 4 +
+                      (out.hasExceptionData ? 4 : 0);
+    out.epiStartInstr.reserve(out.epilogCount);
+    out.epiCodeIdx.reserve(out.epilogCount);
+    if (!out.singleEpilog) {
+        const uint8_t* sc = rec + out.headerWords * 4;
+        for (uint32_t i = 0; i < out.epilogCount; ++i) {
+            if (out.headerWords * 4 + i * 4 + 4 > recBytes) break;
+            uint32_t es = 0;
+            std::memcpy(&es, sc + i * 4, 4);
+            // ARM64 scope: [31:22] EpilogueStartIndex (10b),
+            //            [21:18] Res (4b), [17:0] StartOffset/4.
+            out.epiStartInstr.push_back(es & 0x3ffffu);
+            out.epiCodeIdx.push_back((es & 0xffc00000u) >> 22);
+        }
+    }
+    out.ok = true;
+    return true;
+}
+
+// ---- unwind-code stream -------------------------------------------------
+//
+// Decoded view of the .xdata code byte array. Each code is 1-4 bytes;
+// the first byte alone determines length and operation class. Codes
+// are stored in UNDO order (reverse prolog order); `End`/`EndC` are
+// sequence markers, not instructions.
+
+enum class A64Op : uint8_t {
+    Alloc,        // u0 = bytes to add back to sp (alloc_s/m/l undone)
+    AllocZ,       // SVE vector-length alloc — unsupported
+    SaveFplr,     // u0 = Z; <x29,x30> pair at [sp + Z*8]
+    SaveFplrX,    // u0 = Z; pair at [sp], then sp += (Z+1)*8
+    SaveLrPair,   // u0 = Z; lr at [sp + Z*8 + 8]
+    SaveAny,      // u0=reg, u1=class(0=x,1=d,2=q,3=sve),
+                  // u2=flags(bit0 pair, bit1 neg-preindex), u3=offset units
+    SpUndo,       // u0 = bytes to add back to sp (pre-index saves)
+    SetFp,        // mov x29,sp — marks fp write, no stack effect
+    AddFp,        // add x29,sp,#imm*8 — marks fp write
+    Nop,
+    End,          // end of unwind-code sequence
+    EndC,         // end of chained scope; phantom (parent) ops follow
+    PacSignLr,    // pacibsp signed the return address
+    Consume,      // decoded, stack-neutral, no fp/lr effect
+    Unknown,      // reserved/custom opcode — unwind must bail
+};
+
+struct Arm64UnwindOp {
+    A64Op op = A64Op::Unknown;
+    uint32_t u0 = 0, u1 = 0, u2 = 0, u3 = 0;
+    uint32_t byteOff = 0;   // offset within the code array
+};
+
+struct Arm64OpStream {
+    std::vector<Arm64UnwindOp> ops;
+    bool truncated = false;  // ran out of bytes mid-code
+    bool unknown = false;    // hit a reserved/custom opcode
+};
+
+// Decode the whole code array (len bytes, already word-padded by the
+// format). Stops at buffer end; marks truncated/unknown honestly.
+inline Arm64OpStream arm64DecodeOps(const uint8_t* codes, size_t len) {
+    Arm64OpStream out;
+    size_t i = 0;
+    while (i < len) {
+        const uint8_t b0 = codes[i];
+        const size_t off = i;
+        Arm64UnwindOp op;
+        op.byteOff = static_cast<uint32_t>(off);
+        auto need = [&](size_t n) -> bool {
+            if (i + n > len) { out.truncated = true; return false; }
+            return true;
+        };
+        auto b = [&](size_t k) -> uint32_t { return codes[i + k]; };
+        if (b0 <= 0x1f) {                    // alloc_s
+            op.op = A64Op::Alloc; op.u0 = (b0 & 0x1f) * 16; i += 1;
+        } else if (b0 <= 0x3f) {             // save_r19r20_x
+            op.op = A64Op::SpUndo; op.u0 = (b0 & 0x1f) * 8; i += 1;
+        } else if (b0 <= 0x7f) {             // save_fplr
+            op.op = A64Op::SaveFplr; op.u0 = b0 & 0x3f; i += 1;
+        } else if (b0 <= 0xbf) {             // save_fplr_x
+            op.op = A64Op::SaveFplrX; op.u0 = b0 & 0x3f; i += 1;
+        } else if (b0 <= 0xc7) {             // alloc_m
+            if (!need(2)) break;
+            op.op = A64Op::Alloc;
+            op.u0 = (((b0 & 7) << 8) | b(1)) * 16; i += 2;
+        } else if (b0 <= 0xcb) {             // save_regp (post-index)
+            if (!need(2)) break;
+            op.op = A64Op::Consume; i += 2;
+        } else if (b0 <= 0xcf) {             // save_regp_x
+            if (!need(2)) break;
+            op.op = A64Op::SpUndo; op.u0 = (b(1) & 0x3f) * 8 + 8; i += 2;
+        } else if (b0 <= 0xd3) {             // save_reg
+            if (!need(2)) break;
+            op.op = A64Op::Consume; i += 2;
+        } else if (b0 <= 0xd5) {             // save_reg_x
+            if (!need(2)) break;
+            op.op = A64Op::SpUndo; op.u0 = (b(1) & 0x1f) * 8 + 8; i += 2;
+        } else if (b0 <= 0xd7) {             // save_lrpair
+            if (!need(2)) break;
+            op.op = A64Op::SaveLrPair; op.u0 = b(1) & 0x3f; i += 2;
+        } else if (b0 <= 0xd9) {             // save_fregp
+            if (!need(2)) break;
+            op.op = A64Op::Consume; i += 2;
+        } else if (b0 <= 0xdb) {             // save_fregp_x
+            if (!need(2)) break;
+            op.op = A64Op::SpUndo; op.u0 = (b(1) & 0x3f) * 8 + 8; i += 2;
+        } else if (b0 <= 0xdd) {             // save_freg
+            if (!need(2)) break;
+            op.op = A64Op::Consume; i += 2;
+        } else if (b0 == 0xde) {             // save_freg_x
+            if (!need(2)) break;
+            op.op = A64Op::SpUndo; op.u0 = (b(1) & 0x1f) * 8 + 8; i += 2;
+        } else if (b0 == 0xdf) {             // alloc_z (SVE)
+            if (!need(2)) break;
+            op.op = A64Op::AllocZ; i += 2;
+        } else if (b0 == 0xe0) {             // alloc_l
+            if (!need(4)) break;
+            op.op = A64Op::Alloc;
+            op.u0 = ((b(1) << 16) | (b(2) << 8) | b(3)) * 16; i += 4;
+        } else if (b0 == 0xe1) {             // set_fp
+            op.op = A64Op::SetFp; i += 1;
+        } else if (b0 == 0xe2) {             // add_fp
+            if (!need(2)) break;
+            op.op = A64Op::AddFp; op.u0 = b(1) * 8; i += 2;
+        } else if (b0 == 0xe3) {             // nop
+            op.op = A64Op::Nop; i += 1;
+        } else if (b0 == 0xe4) {             // end
+            op.op = A64Op::End; i += 1;
+        } else if (b0 == 0xe5) {             // end_c
+            op.op = A64Op::EndC; i += 1;
+        } else if (b0 == 0xe6) {             // save_next
+            op.op = A64Op::Consume; i += 1;
+        } else if (b0 == 0xe7) {             // save_any_*
+            if (!need(3)) break;
+            const uint32_t b1 = b(1), b2 = b(2);
+            op.op = A64Op::SaveAny;
+            op.u0 = b1 & 0x1fu;                    // reg number
+            op.u1 = (b2 >> 6) & 3u;                // 0=x 1=d 2=q 3=sve
+            op.u2 = ((b1 >> 6) & 1u) | (((b1 >> 5) & 1u) << 1);
+            op.u3 = b2 & 0x3fu;                    // offset units
+            i += 3;
+        } else if (b0 == 0xfc) {             // pac_sign_lr
+            op.op = A64Op::PacSignLr; i += 1;
+        } else {
+            // 0xe8-0xef custom stack (MSFT_OP_*), 0xf0+ reserved.
+            op.op = A64Op::Unknown; i += 1;
+            out.unknown = true;
+        }
+        out.ops.push_back(op);
+        if (out.unknown) break;
+    }
+    return out;
+}
+
+// Mutable state threaded through arm64ApplyOps. `sp` starts at the
+// frame's current sp and ends at the caller's sp after all processed
+// ops are undone.
+struct Arm64UnwindState {
+    uint64_t sp = 0;
+    uint64_t savedLr = 0;
+    uint64_t savedFp = 0;
+    bool haveLr = false;
+    bool haveFp = false;
+    bool chained = false;      // an fp/lr pair save was seen
+    bool fpWritten = false;    // set_fp/add_fp seen
+    bool pacSigned = false;
+    bool failed = false;
+};
+
+// Execute unwind ops in `ops[begin, end)` (op indices, undo order)
+// against `st`. `skipInstrs` skips that many leading instruction
+// ops (non-marker) — used for partially-executed epilogs/prologs.
+// `read(addr, buf, n)` must return true only on a full read.
+// End/EndC markers are skipped without counting as instructions.
+template <typename ReadMem>
+void arm64ApplyOps(const Arm64OpStream& stream, size_t begin, size_t end,
+                   size_t skipInstrs, Arm64UnwindState& st,
+                   ReadMem&& read) {
+    const auto& ops = stream.ops;
+    if (end > ops.size()) end = ops.size();
+    size_t skipped = 0;
+    auto isMarker = [](A64Op o) {
+        return o == A64Op::End || o == A64Op::EndC;
+    };
+    for (size_t i = begin; i < end && !st.failed; ++i) {
+        const Arm64UnwindOp& op = ops[i];
+        if (isMarker(op.op)) continue;
+        if (skipped < skipInstrs) { ++skipped; continue; }
+        switch (op.op) {
+            case A64Op::Alloc:
+                st.sp += op.u0;
+                break;
+            case A64Op::AllocZ:
+                st.failed = true;  // SVE VL unknown — honest bail
+                break;
+            case A64Op::SaveFplr: {
+                const uint64_t a = st.sp + op.u0 * 8;
+                uint64_t v[2] = {};
+                if (!read(a, v, sizeof(v))) { st.failed = true; break; }
+                st.savedFp = v[0]; st.haveFp = true;
+                st.savedLr = v[1]; st.haveLr = true;
+                st.chained = true;
+                break;
+            }
+            case A64Op::SaveFplrX: {
+                uint64_t v[2] = {};
+                if (!read(st.sp, v, sizeof(v))) { st.failed = true; break; }
+                st.savedFp = v[0]; st.haveFp = true;
+                st.savedLr = v[1]; st.haveLr = true;
+                st.chained = true;
+                st.sp += (op.u0 + 1) * 8;
+                break;
+            }
+            case A64Op::SaveLrPair: {
+                const uint64_t a = st.sp + op.u0 * 8 + 8;
+                uint64_t v = 0;
+                if (!read(a, &v, 8)) { st.failed = true; break; }
+                st.savedLr = v; st.haveLr = true;
+                break;
+            }
+            case A64Op::SaveAny: {
+                const uint32_t cls = op.u1;
+                if (cls == 3) break;  // SVE/P-reg saves: no sp/fp/lr use
+                const bool pair = (op.u2 & 1u) != 0;
+                const bool negPre = (op.u2 & 2u) != 0;
+                const uint32_t regs = pair ? 2 : 1;
+                // offset scale: x=1 or p=1 -> *16 else *8 (qreg *16)
+                const uint32_t scale =
+                    (cls == 2 || negPre || pair) ? 16u : 8u;
+                const uint64_t off =
+                    static_cast<uint64_t>(op.u3) * scale;
+                const uint64_t base = negPre ? st.sp : st.sp + off;
+                if (cls == 0) {  // xreg: may carry x29/x30
+                    for (uint32_t j = 0; j < regs; ++j) {
+                        const uint32_t ri = op.u0 + j;
+                        if (ri != 29 && ri != 30) continue;
+                        uint64_t v = 0;
+                        if (!read(base + j * 8, &v, 8)) {
+                            st.failed = true;
+                            break;
+                        }
+                        if (ri == 30) { st.savedLr = v; st.haveLr = true; }
+                        else { st.savedFp = v; st.haveFp = true; }
+                    }
+                }
+                if (negPre) st.sp += off;
+                break;
+            }
+            case A64Op::SpUndo:
+                st.sp += op.u0;
+                break;
+            case A64Op::SetFp:
+            case A64Op::AddFp:
+                st.fpWritten = true;
+                break;
+            case A64Op::PacSignLr:
+                st.pacSigned = true;
+                break;
+            case A64Op::Nop:
+            case A64Op::Consume:
+            case A64Op::End:
+            case A64Op::EndC:
+                break;
+            case A64Op::Unknown:
+                st.failed = true;
+                break;
+        }
+    }
+}
+
+// Result of one ARM64 unwind step (one frame transition).
+struct Arm64UnwindStep {
+    bool ok = false;             // unwind info found & interpreted
+    bool haveCallerPc = false;   // saved lr recovered from the frame
+    uint64_t callerPc = 0;       // valid iff haveCallerPc
+    uint64_t callerSp = 0;
+    uint64_t callerFp = 0;       // input fp when not restored from stack
+    bool chained = false;        // frame uses the x29 chain
+    bool pacSigned = false;      // return address may carry PAC bits
+    bool partial = false;        // pc was inside prolog/epilog
+    const char* note = nullptr;  // static bail reason when !ok
+};
+
+// Index of the last entry with beginRva <= rva (entries sorted by
+// beginRva), or -1. Mirrors the x64 unwindFuncTable lookup.
+inline int arm64FindEntry(const std::vector<Arm64PdataRec>& entries,
+                          uint32_t rva) {
+    int lo = 0, hi = static_cast<int>(entries.size()) - 1, ans = -1;
+    while (lo <= hi) {
+        const int mid = (lo + hi) / 2;
+        if (entries[mid].beginRva <= rva) { ans = mid; lo = mid + 1; }
+        else hi = mid - 1;
+    }
+    return ans;
+}
+
+// Follow kind-3 link records to the parent .pdata record. `pdataRva`
+// is the exception-directory RVA (.pdata start); links store the
+// parent record's RVA, resolved to an index by (rva - pdataRva)/8.
+// Bounded hop count; returns false on malformed links.
+inline bool arm64ResolveLink(const std::vector<Arm64PdataRec>& entries,
+                             uint32_t pdataRva, uint32_t pdataSize,
+                             Arm64PdataRec rec, Arm64PdataRec& out) {
+    for (unsigned hops = 0; hops < 8; ++hops) {
+        if (arm64PdataKind(rec.unwindData) != Arm64PdataKind::kLink)
+            break;
+        const uint32_t target = arm64PdataAuxRva(rec.unwindData);
+        if (target < pdataRva || target >= pdataRva + pdataSize ||
+            ((target - pdataRva) & 7u) != 0)
+            return false;
+        const size_t idx = (target - pdataRva) / 8;
+        if (idx >= entries.size()) return false;
+        rec = entries[idx];
+        if (hops == 7) return false;  // ran out of hops on a link chain
+    }
+    out = rec;
+    return true;
+}
+
+// Packed-unwind (kind 1/2) frame step. `pc`/`sp`/`fp` are the frame's
+// live values; `pcRva` = pc - moduleBase. Only body unwinds are
+// exact — a pc inside the canonical prolog reports !ok with a note
+// so the caller can degrade honestly.
+template <typename ReadMem>
+Arm64UnwindStep arm64UnwindPacked(uint64_t moduleBase,
+                                  const Arm64PdataRec& rec, uint64_t pc,
+                                  uint64_t sp, uint64_t fp,
+                                  ReadMem&& read, bool island = false) {
+    Arm64UnwindStep st;
+    const Arm64PackedUnwind p = arm64DecodePackedUnwind(rec.unwindData);
+    const uint32_t begin = rec.beginRva;
+    const uint32_t pcRva = static_cast<uint32_t>(pc - moduleBase);
+    // `island` marks a kind-3 link target: the pc lives in a jump
+    // island sharing the parent's frame, so range checks and the
+    // mid-prolog guard are skipped (always a full body unwind).
+    if (!island &&
+        (p.funcLenBytes == 0 || pcRva < begin ||
+         pcRva - begin >= p.funcLenBytes)) {
+        st.note = "packed unwind: pc outside function";
+        return st;
+    }
+    const uint32_t instrIdx = (pcRva - begin) >> 2;
+    // Packed fragments (kind 2) carry no prolog in their own range —
+    // every pc is effectively body. Packed kind-1 records describe a
+    // canonical prolog whose instruction count we derived above.
+    const bool isFragment = (rec.unwindData & 3u) == 2u;
+    if (!island && !isFragment && instrIdx < p.prologInstrs) {
+        st.note = "packed unwind: pc inside canonical prolog";
+        return st;
+    }
+    st.ok = true;
+    st.callerSp = sp + p.frameSizeBytes;
+    if (p.cr >= 2) {
+        // Chained: x29 points at the saved <x29,lr> pair.
+        if (fp == 0) {
+            st.ok = false;
+            st.note = "packed unwind: chained frame with null fp";
+            return st;
+        }
+        uint64_t v[2] = {};
+        if (!read(fp, v, sizeof(v))) {
+            st.ok = false;
+            st.note = "packed unwind: frame record read failed";
+            return st;
+        }
+        st.callerFp = v[0];
+        st.callerPc = v[1];
+        st.haveCallerPc = true;
+        st.chained = true;
+        st.pacSigned = (p.cr == 2);
+        // caller sp: fp == caller_sp - frameSize for canonical packed
+        // prologs (the <x29,lr> store allocates the whole frame).
+        st.callerSp = fp + p.frameSizeBytes;
+    } else if (p.cr == 1) {
+        // Unchained, lr saved in the int save area. The save area is
+        // the top savsz bytes of the frame; int regs occupy its low
+        // end and lr sits at offset RegI*8 within it.
+        const uint64_t lrAddr =
+            sp + p.locsz + p.regI * 8;
+        uint64_t v = 0;
+        if (!read(lrAddr, &v, 8)) {
+            st.ok = false;
+            st.note = "packed unwind: saved-lr read failed";
+            return st;
+        }
+        st.callerPc = v;
+        st.haveCallerPc = true;
+        st.callerFp = fp;  // unchained: x29 untouched
+    } else {
+        // CR==0: leaf canonical — no lr save; caller pc is live lr
+        // (the driver substitutes it). sp/fp adjustments only.
+        st.callerFp = fp;
+    }
+    return st;
+}
+
+// .xdata (kind 0) frame step. Reads the record through `read`,
+// decodes the prolog/epilog code ranges for `pc`, and applies the
+// matching unwind ops. `instrIdxOverride` >= 0 forces body unwind at
+// that instruction index (used for link islands, which share the
+// parent's frame).
+template <typename ReadMem>
+Arm64UnwindStep arm64UnwindXdata(uint64_t moduleBase,
+                                 const Arm64PdataRec& rec, uint64_t pc,
+                                 uint64_t sp, uint64_t fp,
+                                 int64_t instrIdxOverride,
+                                 ReadMem&& read) {
+    Arm64UnwindStep st;
+    const uint64_t xdVa = moduleBase + arm64PdataAuxRva(rec.unwindData);
+    uint8_t hdr[8] = {};
+    if (!read(xdVa, hdr, sizeof(hdr))) {
+        st.note = "xdata: header read failed";
+        return st;
+    }
+    const uint32_t recBytes = arm64XdataSize(hdr);
+    if (recBytes == 0 || recBytes > 8192) {
+        st.note = "xdata: bad record size";
+        return st;
+    }
+    std::vector<uint8_t> buf(recBytes);
+    if (!read(xdVa, buf.data(), buf.size())) {
+        st.note = "xdata: record read failed";
+        return st;
+    }
+    Arm64XdataInfo xi;
+    if (!arm64ParseXdata(buf.data(), recBytes, xi) || !xi.ok) {
+        st.note = "xdata: parse failed";
+        return st;
+    }
+    const uint32_t begin = rec.beginRva;
+    const uint32_t pcRva = static_cast<uint32_t>(pc - moduleBase);
+    int64_t instrIdx;
+    if (instrIdxOverride >= 0) {
+        instrIdx = instrIdxOverride;
+    } else {
+        if (pcRva < begin || xi.funcLenBytes == 0 ||
+            pcRva - begin >= xi.funcLenBytes) {
+            st.note = "xdata: pc outside function";
+            return st;
+        }
+        instrIdx = static_cast<int64_t>((pcRva - begin) >> 2);
+    }
+    const Arm64OpStream stream =
+        arm64DecodeOps(buf.data() + xi.codesOff, xi.codesLen);
+    if (stream.truncated) {
+        st.note = "xdata: truncated unwind codes";
+        return st;
+    }
+    if (stream.unknown) {
+        st.note = "xdata: reserved/custom unwind opcode";
+        return st;
+    }
+    const auto& ops = stream.ops;
+    // Locate sequence boundaries: first marker (End/EndC) ends this
+    // record's own prolog ops; first End terminates the whole
+    // prolog+phantom sequence used for body unwinds.
+    size_t firstMark = ops.size(), firstEnd = ops.size();
+    for (size_t i = 0; i < ops.size(); ++i) {
+        if (firstMark == ops.size() &&
+            (ops[i].op == A64Op::End || ops[i].op == A64Op::EndC))
+            firstMark = i;
+        if (ops[i].op == A64Op::End) { firstEnd = i; break; }
+    }
+    // Instruction count of the record's OWN prolog: non-marker ops
+    // before the first marker. Ops after an EndC are a phantom
+    // (parent-region) prolog — they still execute for the unwind but
+    // are not this fragment's instructions.
+    uint32_t ownInstrs = 0;
+    for (size_t i = 0; i < firstMark; ++i) {
+        const A64Op o = ops[i].op;
+        if (o != A64Op::End && o != A64Op::EndC) ++ownInstrs;
+    }
+    Arm64UnwindState u;
+    u.sp = sp;
+    size_t applyBegin = 0, applyEnd = firstEnd;
+    size_t skipInstrs = 0;
+    bool partial = false;
+    if (instrIdxOverride < 0 && instrIdx < static_cast<int64_t>(ownInstrs)) {
+        // Mid-prolog: undo only the executed prefix. Ops are stored
+        // in undo order (index 0 = last prolog instruction), so the
+        // executed instructions map to the TAIL of the own-prolog
+        // range; phantom ops (after EndC) always apply in full.
+        applyBegin = firstMark - static_cast<size_t>(instrIdx);
+        partial = true;
+    } else if (instrIdxOverride < 0 && !xi.singleEpilog &&
+               xi.epiStartInstr.size() == xi.epiCodeIdx.size()) {
+        // Possibly inside an epilog scope: pick the scope with the
+        // largest start <= instrIdx.
+        int64_t best = -1;
+        for (size_t s = 0; s < xi.epiStartInstr.size(); ++s) {
+            if (static_cast<int64_t>(xi.epiStartInstr[s]) <= instrIdx)
+                best = static_cast<int64_t>(s);
+        }
+        if (best >= 0) {
+            const size_t s = static_cast<size_t>(best);
+            const uint32_t codeByteIdx = xi.epiCodeIdx[s];
+            if (codeByteIdx < xi.codesLen) {
+                // Map byte index -> op index.
+                size_t opIdx = ops.size();
+                for (size_t i = 0; i < ops.size(); ++i) {
+                    if (ops[i].byteOff >= codeByteIdx) { opIdx = i; break; }
+                }
+                // Epilog codes run forward until the next End.
+                size_t eEnd = ops.size();
+                for (size_t i = opIdx; i < ops.size(); ++i) {
+                    if (ops[i].op == A64Op::End) { eEnd = i; break; }
+                }
+                const int64_t m = instrIdx -
+                                  static_cast<int64_t>(xi.epiStartInstr[s]);
+                if (m >= 0) {
+                    applyBegin = opIdx;
+                    applyEnd = eEnd;
+                    skipInstrs = static_cast<size_t>(m);
+                    partial = true;
+                }
+            }
+        }
+    }
+    arm64ApplyOps(stream, applyBegin, applyEnd, skipInstrs, u, read);
+    if (u.failed) {
+        st.note = "xdata: unwind op failed (reserved op or bad read)";
+        return st;
+    }
+    st.ok = true;
+    st.partial = partial;
+    st.callerSp = u.sp;
+    st.callerFp = u.haveFp ? u.savedFp : fp;
+    st.haveCallerPc = u.haveLr;
+    st.callerPc = u.savedLr;
+    st.chained = u.chained || u.haveFp;
+    st.pacSigned = u.pacSigned;
+    if (st.pacSigned && st.haveCallerPc)
+        st.callerPc &= 0x0000ffffffffffffull;  // strip PAC slot
+    return st;
 }
 
 }  // namespace win32dbg

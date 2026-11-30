@@ -377,21 +377,29 @@ bool peEnumerateExports(const std::string& path, uint64_t imageBase,
 // binary search. Returns false only when the file cannot be opened or
 // parsed as a PE; a PE with no/bad exception dir yields an empty `out`
 // and true (module simply has no unwind info).
-bool peEnumeratePdata(const std::string& path,
-                      std::vector<RUNTIME_FUNCTION>& out) {
+// Parsed PE exception-directory (.pdata) location + section table,
+// shared by the x64 and ARM64 unwind-table readers below. ARM64 and
+// x64 PEs lay out .pdata differently (8-byte vs 12-byte records), so
+// the header walk is factored out once.
+struct PeExcDir {
+    bool ok = false;        // file opened & parsed as a supported PE
+    uint16_t machine = 0;
+    bool hasExc = false;    // exception directory present & nonempty
+    uint32_t excRva = 0, excSize = 0;
+    struct Sec {
+        uint32_t vaddr, span, rawptr;
+    };
+    std::vector<Sec> secs;
+};
+
+bool peReadExceptionDir(const std::string& path, PeExcDir& out) {
     FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) return false;
     auto rd = [&](uint64_t off, void* dst, size_t n) -> bool {
         return _fseeki64(fp, static_cast<__int64>(off), SEEK_SET) == 0 &&
                std::fread(dst, 1, n, fp) == n;
     };
-    auto rd32 = [&](uint64_t off, uint32_t& v) { return rd(off, &v, 4); };
 
-    struct Sec {
-        uint32_t vaddr, span, rawptr;
-    };
-    std::vector<Sec> secs;
-    uint32_t excRva = 0, excSize = 0;
     bool ok = false, hasExc = false;
     do {
         uint8_t dos[64];
@@ -404,13 +412,14 @@ bool peEnumeratePdata(const std::string& path,
             break;
         uint8_t coff[20];
         if (!rd(peOff + 4, coff, sizeof(coff))) break;
-        const uint16_t machine =
+        out.machine =
             static_cast<uint16_t>(coff[0] | (coff[1] << 8));
         const uint16_t nsec =
             static_cast<uint16_t>(coff[2] | (coff[3] << 8));
         const uint16_t sizeOpt =
             static_cast<uint16_t>(coff[16] | (coff[17] << 8));
-        if (machine != 0x14c && machine != 0x8664 && machine != 0xaa64)
+        if (out.machine != 0x14c && out.machine != 0x8664 &&
+            out.machine != 0xaa64)
             break;  // i386/x64/arm64 PEs carry pdata; others skipped
         const uint64_t optOff = peOff + 24;
         std::vector<uint8_t> opt(sizeOpt);
@@ -426,71 +435,90 @@ bool peEnumeratePdata(const std::string& path,
         if (opt.size() < dirBase + 3 * 8 + 8) break;
         uint32_t numDirs = 0;
         std::memcpy(&numDirs, opt.data() + numDirOff, 4);
-        if (numDirs < 4) { ok = true; break; }  // no exception dir
-        std::memcpy(&excRva, opt.data() + dirBase + 3 * 8, 4);
-        std::memcpy(&excSize, opt.data() + dirBase + 3 * 8 + 4, 4);
-        if (excRva == 0 || excSize == 0) { ok = true; break; }
-        hasExc = true;
+        if (numDirs >= 4) {
+            std::memcpy(&out.excRva, opt.data() + dirBase + 3 * 8, 4);
+            std::memcpy(&out.excSize,
+                        opt.data() + dirBase + 3 * 8 + 4, 4);
+            if (out.excRva != 0 && out.excSize != 0) hasExc = true;
+        }
         const uint64_t secOff = optOff + sizeOpt;
-        secs.reserve(nsec);
+        out.secs.reserve(nsec);
         for (uint16_t i = 0; i < nsec; ++i) {
             uint8_t sh[40];
             if (!rd(secOff + static_cast<uint64_t>(i) * 40, sh,
                    sizeof(sh)))
                 break;
-            Sec s{};
+            PeExcDir::Sec s{};
             uint32_t vsize = 0, rawsize = 0;
             std::memcpy(&vsize, sh + 8, 4);
             std::memcpy(&s.vaddr, sh + 12, 4);
             std::memcpy(&rawsize, sh + 16, 4);
             std::memcpy(&s.rawptr, sh + 20, 4);
             s.span = vsize > rawsize ? vsize : rawsize;
-            secs.push_back(s);
+            out.secs.push_back(s);
         }
         ok = true;
     } while (false);
-    if (!ok) {
-        std::fclose(fp);
-        return false;
-    }
-    if (!hasExc) {
-        std::fclose(fp);
-        return true;  // valid PE, simply no exception directory
-    }
-    auto rvaToOff = [&](uint32_t rva, uint64_t& off) -> bool {
-        for (const Sec& s : secs) {
-            if (rva >= s.vaddr && rva - s.vaddr < s.span) {
-                off = static_cast<uint64_t>(s.rawptr) + (rva - s.vaddr);
-                return true;
-            }
-        }
-        if (!secs.empty() && rva < secs.front().vaddr) {
-            off = rva;  // headers map 1:1
+    std::fclose(fp);
+    if (!ok) return false;
+    out.ok = true;
+    out.hasExc = hasExc;
+    return true;
+}
+
+// Maps an RVA to a file offset through the section table (headers
+// map 1:1 below the first section).
+bool peRvaToOff(const PeExcDir& pe, uint32_t rva, uint64_t& off) {
+    for (const auto& s : pe.secs) {
+        if (rva >= s.vaddr && rva - s.vaddr < s.span) {
+            off = static_cast<uint64_t>(s.rawptr) + (rva - s.vaddr);
             return true;
         }
-        return false;
+    }
+    if (!pe.secs.empty() && rva < pe.secs.front().vaddr) {
+        off = rva;  // headers map 1:1
+        return true;
+    }
+    return false;
+}
+
+// x64/i386 variant: reads the PE exception directory into `out` as
+// raw IMAGE_RUNTIME_FUNCTION_ENTRY (.pdata) entries. All three
+// fields are RVAs relative to the module's preferred image base,
+// kept verbatim: dbghelp StackWalk64 pairs them with the GetModuleBase
+// callback to locate .xdata in the debuggee's address space, exactly
+// like RtlLookupFunctionEntry. Entries are sorted by BeginAddress for
+// binary search. ARM64 PEs are handled by peEnumeratePdataArm64 —
+// their .pdata records are 8 bytes, not RUNTIME_FUNCTION.
+// Returns false only when the file cannot be opened or parsed as a
+// PE; a PE with no/bad exception dir yields an empty `out` and true.
+bool peEnumeratePdata(const std::string& path,
+                      std::vector<RUNTIME_FUNCTION>& out) {
+    PeExcDir pe;
+    if (!peReadExceptionDir(path, pe)) return false;
+    if (pe.machine == 0xaa64 || !pe.hasExc) return true;  // not ours
+    uint64_t off = 0;
+    if (!peRvaToOff(pe, pe.excRva, off)) return true;
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    auto rd = [&](uint64_t o, void* dst, size_t n) -> bool {
+        return _fseeki64(fp, static_cast<__int64>(o), SEEK_SET) == 0 &&
+               std::fread(dst, 1, n, fp) == n;
     };
     // IMAGE_RUNTIME_FUNCTION_ENTRY is 12 bytes {Begin,End,UnwindInfo}.
     constexpr size_t kEnt = sizeof(RUNTIME_FUNCTION);
     static_assert(kEnt == 12, "RUNTIME_FUNCTION layout changed");
-    const uint64_t count = excSize / kEnt;
+    const uint64_t count = pe.excSize / kEnt;
+    bool ok = true;
     if (count == 0 || count > (1ull << 20)) {  // ~1M entries cap
-        std::fclose(fp);
-        return true;
+        ok = false;
+    } else {
+        out.resize(static_cast<size_t>(count));
+        ok = rd(off, out.data(), static_cast<size_t>(count) * kEnt);
+        if (!ok) out.clear();
     }
-    uint64_t off = 0;
-    if (!rvaToOff(excRva, off)) {
-        std::fclose(fp);
-        return true;  // dir RVA outside sections: no unwind info
-    }
-    out.resize(static_cast<size_t>(count));
-    const bool readOk =
-        rd(off, out.data(), static_cast<size_t>(count) * kEnt);
     std::fclose(fp);
-    if (!readOk) {
-        out.clear();
-        return true;  // truncated table: degrade to no unwind info
-    }
+    if (!ok) return true;  // truncated table: degrade to no unwind info
     // .pdata is sorted by BeginAddress by convention; sort anyway so
     // the binary search below never depends on file order.
     std::sort(out.begin(), out.end(),
@@ -499,6 +527,58 @@ bool peEnumeratePdata(const std::string& path,
               });
     return true;
 }
+
+// ARM64 variant: reads the exception directory into `out` as raw
+// 8-byte records {beginRva, unwindData} (winnt.h has no named struct
+// for these; the second word's low 2 bits select .xdata / packed /
+// fragment / link — see dc::win32dbg::arm64PdataKind). `pdataRva`/
+// `pdataSize` receive the exception-directory RVA range, needed to
+// resolve kind-3 link records (which store a .pdata record RVA, not
+// a function RVA). Returns false only when the file cannot be opened
+// or parsed; non-ARM64 or absent dirs yield an empty `out` + true.
+bool peEnumeratePdataArm64(
+    const std::string& path,
+    std::vector<dc::win32dbg::Arm64PdataRec>& out, uint32_t* pdataRva,
+    uint32_t* pdataSize) {
+    PeExcDir pe;
+    if (!peReadExceptionDir(path, pe)) return false;
+    if (pdataRva) *pdataRva = pe.excRva;
+    if (pdataSize) *pdataSize = pe.excSize;
+    if (pe.machine != 0xaa64 || !pe.hasExc) return true;
+    uint64_t off = 0;
+    if (!peRvaToOff(pe, pe.excRva, off)) return true;
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    auto rd = [&](uint64_t o, void* dst, size_t n) -> bool {
+        return _fseeki64(fp, static_cast<__int64>(o), SEEK_SET) == 0 &&
+               std::fread(dst, 1, n, fp) == n;
+    };
+    constexpr size_t kEnt = 8;
+    const uint64_t count = pe.excSize / kEnt;
+    if (count == 0 || count > (1ull << 20) ||
+        pe.excSize % kEnt != 0) {
+        std::fclose(fp);
+        return true;  // odd/truncated dir: degrade to no unwind info
+    }
+    std::vector<uint32_t> raw(static_cast<size_t>(count) * 2);
+    const bool ok = rd(off, raw.data(), raw.size() * 4);
+    std::fclose(fp);
+    if (!ok) return true;
+    out.resize(static_cast<size_t>(count));
+    for (uint64_t i = 0; i < count; ++i) {
+        out[static_cast<size_t>(i)].beginRva = raw[i * 2];
+        out[static_cast<size_t>(i)].unwindData = raw[i * 2 + 1];
+        out[static_cast<size_t>(i)].recRva =
+            pe.excRva + static_cast<uint32_t>(i * 8);
+    }
+    std::sort(out.begin(), out.end(),
+              [](const dc::win32dbg::Arm64PdataRec& a,
+                 const dc::win32dbg::Arm64PdataRec& b) {
+                  return a.beginRva < b.beginRva;
+              });
+    return true;
+}
+
 
 // dbghelp.dll function table, resolved lazily by SymFuncs::load().
 // Every entry point dbghelp needs is fetched by name so partial or
@@ -594,6 +674,12 @@ struct Win32PdataMod {
     uint64_t size = 0;
     std::string name;   // module filename (Toolhelp szModule, UTF-8)
     std::vector<RUNTIME_FUNCTION> funcs;  // sorted by BeginAddress
+    // ARM64 guests only: 8-byte .pdata records {beginRva, unwindData}
+    // (packed/xdata/link — see dc::win32dbg) plus the exception-dir
+    // RVA range used to resolve kind-3 link records.
+    std::vector<dc::win32dbg::Arm64PdataRec> a64funcs;
+    uint32_t pdataRva = 0;
+    uint32_t pdataSize = 0;
 };
 
 struct UnwindCtx {
@@ -2262,6 +2348,10 @@ void Win32DebuggerBackend::Impl::buildPdataTables() {
             WideCharToMultiByte(CP_UTF8, 0, me.szExePath, -1,
                                 pathA.data(), wp, nullptr, nullptr);
             peEnumeratePdata(pathA, m->funcs);
+            if (tarch == GuestArch::ARM64) {
+                peEnumeratePdataArm64(pathA, m->a64funcs, &m->pdataRva,
+                                      &m->pdataSize);
+            }
         }
         pdataMods.push_back(std::move(m));
     }
@@ -4221,11 +4311,15 @@ std::vector<Win32StackFrame> Win32DebuggerBackend::stackTrace(
              "guests");
         return out;
     }
-    // ARM64 has no StackWalk64 path here — unwind via the x29/x30
-    // frame-pointer chain (win32dbg::arm64FpChain). pdataMods is
-    // still built for module naming (peEnumeratePdata accepts 0xaa64
-    // PEs); the packed .xdata UNWIND_INFO is not parsed, so leaf and
-    // FPO-compiled functions lose frames — the note below says so.
+    // ARM64 has no StackWalk64 path here. Unwind via the module's own
+    // .pdata/.xdata using dc::win32dbg's ARM64 packed-unwind decoder
+    // and unwind-code interpreter (8-byte .pdata records, kind-0
+    // .xdata code streams, kind-1/2 packed canonical frames, kind-3
+    // record links). When a pc has no usable unwind info — leaf
+    // functions carry no .pdata record, modules may be unreadable,
+    // or an opcode is reserved — that frame transition degrades to
+    // the x29/x30 frame-pointer chain (arm64FpChain semantics), so
+    // FPO code still walks as far as the chain holds.
     if (!im.pdataBuilt) im.buildPdataTables();
     const DWORD target =
         tid != 0 ? tid
@@ -4251,26 +4345,125 @@ std::vector<Win32StackFrame> Win32DebuggerBackend::stackTrace(
                    buf, n, &got) &&
                got == n;
     };
-    const auto frames = win32dbg::arm64FpChain(ctx.Pc, ctx.Sp, ctx.Fp,
-                                             maxFrames, rpm);
-    for (const auto& fr : frames) {
+    namespace wd = dc::win32dbg;
+    // x29/x30 via the X[] array — same convention as regReadA64
+    // (CONTEXT's named Fp/Lr members are not used elsewhere here).
+    uint64_t pc = ctx.Pc, sp = ctx.Sp;
+    uint64_t fp = ctx.X[29], lr = ctx.X[30];
+    bool usedUnwindInfo = false;  // >=1 .pdata/.xdata-driven step
+    bool usedFpFallback = false;  // >=1 x29/x30 chain step
+    bool sawPartial = false;      // mid-prolog/epilog approximation
+    for (size_t i = 0; i < maxFrames; ++i) {
         Win32StackFrame f;
-        f.pc = fr.pc;
-        f.sp = fr.sp;
-        f.fp = fr.fp;
-        im.nameFrame(fr.pc, f);
+        f.pc = pc;
+        f.sp = sp;
+        f.fp = fp;
+        im.nameFrame(pc, f);
         out.push_back(std::move(f));
+        // Resolve this pc's unwind info and compute the caller frame.
+        wd::Arm64UnwindStep step;
+        bool haveStep = false;
+        bool island = false;
+        const Win32PdataMod* mod = nullptr;
+        for (const auto& m : im.pdataMods) {
+            if (pc >= m->base && pc < m->base + m->size) {
+                mod = m.get();
+                break;
+            }
+        }
+        if (mod && !mod->a64funcs.empty()) {
+            const uint32_t rva = static_cast<uint32_t>(pc - mod->base);
+            const int ei = wd::arm64FindEntry(mod->a64funcs, rva);
+            if (ei >= 0) {
+                wd::Arm64PdataRec rec = mod->a64funcs[ei];
+                wd::Arm64PdataRec resolved;
+                if (wd::arm64ResolveLink(mod->a64funcs, mod->pdataRva,
+                                         mod->pdataSize, rec, resolved)) {
+                    island = wd::arm64PdataKind(rec.unwindData) ==
+                                 wd::Arm64PdataKind::kLink;
+                    rec = resolved;
+                }
+                const auto kind = wd::arm64PdataKind(rec.unwindData);
+                if (kind == wd::Arm64PdataKind::kPacked ||
+                    kind == wd::Arm64PdataKind::kPackedFragment) {
+                    step = wd::arm64UnwindPacked(mod->base, rec, pc, sp,
+                                                 fp, rpm, island);
+                    haveStep = step.ok;
+                } else if (kind == wd::Arm64PdataKind::kXdata) {
+                    // Link islands share the parent's frame: force a
+                    // full body unwind (huge instr index skips both
+                    // the partial-prolog and epilog selection).
+                    step = wd::arm64UnwindXdata(
+                        mod->base, rec, pc, sp, fp,
+                        island ? INT64_MAX : -1, rpm);
+                    haveStep = step.ok;
+                }
+            }
+        }
+        uint64_t npc = 0, nsp = 0, nfp = 0;
+        if (haveStep) {
+            usedUnwindInfo = true;
+            if (step.partial) sawPartial = true;
+            npc = step.haveCallerPc ? step.callerPc : 0;
+            nsp = step.callerSp;
+            nfp = step.callerFp;
+            if (!step.haveCallerPc) {
+                // No saved lr (leaf canonical / no lr save op): frame
+                // 0 uses the live lr register; deeper frames try the
+                // x29 frame record for the return address.
+                if (i == 0) {
+                    npc = lr;
+                } else if (fp != 0) {
+                    uint64_t frec[2] = {};
+                    if (rpm(fp, frec, sizeof(frec))) {
+                        npc = frec[1];
+                        nfp = frec[0];
+                    }
+                }
+            }
+            if (step.pacSigned && npc != 0)
+                npc &= 0x0000ffffffffffffull;  // strip PAC slot
+        } else {
+            // No usable unwind info: x29/x30 frame-record step, same
+            // semantics as win32dbg::arm64FpChain.
+            usedFpFallback = true;
+            if (fp == 0) break;
+            uint64_t frec[2] = {};
+            if (!rpm(fp, frec, sizeof(frec))) break;
+            npc = frec[1];
+            nfp = frec[0];
+            nsp = fp + 16;
+            // Corrupt-chain guards (callers sit above on the stack).
+            if (npc == 0 || (npc & 3) != 0) break;
+            if (nfp != 0 && (nfp <= fp || (nfp & 7) != 0)) break;
+        }
+        if (npc == 0 || (npc & 3) != 0) break;
+        if (npc == pc && nsp == sp && nfp == fp) break;  // no progress
+        pc = npc;
+        sp = nsp;
+        fp = nfp;
+        lr = npc;  // carried lr: only consumed by leaf frames, which
+                   // cannot appear mid-stack (documented approximation)
     }
     if (out.empty()) {
-        note("stackTrace: ARM64 frame-pointer walk produced no frames "
-             "(null pc or unreadable frame records)");
-    } else {
-        // Always surface the method caveat — emuStack reports unwindNote
-        // as "note", so callers see the heuristic rather than a
-        // silently-partial stack.
+        note("stackTrace: ARM64 unwind produced no frames "
+             "(null pc or unreadable memory)");
+    } else if (!usedUnwindInfo) {
+        // Pure frame-pointer walk — the pre-.xdata behavior.
         note("stackTrace: ARM64 x29/x30 frame-pointer walk only — no "
-             ".xdata/packed-unwind decoding; leaf/FPO frames may be "
+             "usable .pdata/.xdata unwind info; leaf/FPO frames may be "
              "missing");
+    } else {
+        std::string m =
+            "stackTrace: ARM64 .pdata/.xdata unwind";
+        if (usedFpFallback)
+            m += " with x29/x30 chain fallback for frames lacking "
+                 "unwind info";
+        if (sawPartial)
+            m += " (mid-prolog/epilog positions are approximate)";
+        m += "; SVE/custom-stack functions and PAC-signed returns may "
+             "be inaccurate";
+        note(m);
     }
 #else
     (void)tid;
