@@ -206,6 +206,17 @@ void SmtSolver::assertFormula(Z3_ast formula) {
 
 void SmtSolver::push() { Z3_solver_push(ctx_, solver_); }
 
+void SmtSolver::setTimeoutMs(unsigned ms) {
+    if (!ctx_ || !solver_) return;
+    Z3_params p = Z3_mk_params(ctx_);
+    if (!p) return;
+    Z3_params_set_uint(ctx_, p, Z3_mk_string_symbol(ctx_, "timeout"), ms);
+    Z3_solver_set_params(ctx_, solver_, p);
+    // Deliberately NOT dec_ref'ed: Z3_solver_set_params may retain the
+    // params object, and a stale pointer here corrupts the heap at the
+    // next check(). One small params object per solver is a fair price.
+}
+
 void SmtSolver::pop() {
     Z3_solver_pop(ctx_, solver_, 1);
     // Popped scopes invalidate the previous model.

@@ -71,6 +71,7 @@ add_library(dc
     src/win32_debugger.cpp
     src/ptrace_debugger.cpp
     src/smt.cpp
+    src/smt_expr.cpp
 )
 target_include_directories(dc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)

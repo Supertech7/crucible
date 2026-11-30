@@ -540,10 +540,13 @@ void testDeepGuardChainRecovers() {
     CHECK(fn.blocks[6].term.switchCases.size() == 6);
 }
 
-// Near-miss: one guard in the deep chain constrains a different register.
-// The structure still collects six links, but that link's DNF proof fails
-// — recovery must refuse rather than claim an unproven range.
-void testDeepChainWrongRegRejects() {
+// Near-miss turned solver win: the third guard constrains a1, not a0,
+// so the DNF proof still fails — but the SMT prover reads the whole
+// path condition and proves the a0 bound anyway (the unrelated a1
+// constraint only shrinks the model set). Recovery is sound precisely
+// because Attempt D leaves every guard in place as a CondJump: the
+// a1-guard's reject edge still routes to DEF.
+void testDeepChainWrongRegSolverRecovers() {
     const std::vector<uint32_t> words = {0x1070, 0x1078, 0x1080,
                                          0x1088, 0x1090, 0x1098};
     auto elf = makeTableElf(0x2000, words);
@@ -551,7 +554,17 @@ void testDeepChainWrongRegRejects() {
     fn.blocks[2].term.cond = Expr::makeBin(
         BinOp::Ge, Expr::makeReg(rv::A1), Expr::makeImm(9));
     recoverSwitches(fn, elf);
-    CHECK(!fn.blocks[6].term.isSwitch);
+    CHECK(fn.blocks[6].term.isSwitch);
+    CHECK(fn.blocks[6].term.switchCases.size() == 6);
+    // The a1-guard (block 2) must survive as a conditional branch: Attempt D
+    // proved the bound under the WHOLE path condition but must not collapse
+    // a guard on an unrelated register — its reject edge is still the only
+    // thing routing a1>=9 executions to the default arm. (simplifyFunction
+    // may legitimately fold other guards whose reject edge the earlier
+    // guards already make unreachable, and may merge the identical `return
+    // 0` bodies, so only this guard's survival is asserted.)
+    CHECK(fn.blocks[2].term.kind == TermKind::CondJump);
+    CHECK(fn.blocks[2].term.cond != nullptr);
 }
 
 // Near-miss: the third guard's far edge leaves the shared default, so the
@@ -692,23 +705,187 @@ void testMidBlockProtectedHostRejects() {
     CHECK(!fn.blocks[0].term.isSwitch);
 }
 
+// ---------------------------------------------------------------------------
+// Fixture 7: SMT prover gain — a multi-variable bound no syntactic proof
+// can read.
+//
+//   G:  if (a0 >=u 4 || a1 >=u 4) goto DEF;  else fall through to D
+//   D:  t3 = *(0x2000 + (a0 + a1)*4);  goto *t3
+//
+// The continue edge proves a0 <u 4 AND a1 <u 4, hence a0+a1 <= 6 — a
+// relation between TWO registers that collectBoundsDnf cannot express
+// (its bounds must bind to the index expression itself). Z3 proves
+// `a0+a1 < 7`, recovering all seven slots.
+// ---------------------------------------------------------------------------
+ExprPtr cmpReg(BinOp op, uint32_t reg, int64_t imm) {
+    return Expr::makeBin(op, Expr::makeReg(reg), Expr::makeImm(imm));
+}
+
+Function makeMultiVarFn() {
+    Function fn;
+    fn.name = "swmulti";
+    fn.address = 0x1000;
+    fn.size = 0x80;
+    fn.hasIndirectJump = true;
+
+    constexpr uint32_t G = 0x1000, D = 0x1010, DEF = 0x1060;
+    constexpr uint32_t caseAddr[7] = {0x1020, 0x1028, 0x1030, 0x1038,
+                                      0x1040, 0x1048, 0x1050};
+
+    // Out-of-range guard: a0 >=u 4 || a1 >=u 4 -> DEF.
+    ExprPtr cond = orE(cmpReg(BinOp::GeU, rv::A0, 4),
+                       cmpReg(BinOp::GeU, rv::A1, 4));
+    fn.blocks.push_back(condBlock(0, G, cond, DEF, D, {7, 1}));
+
+    BasicBlock d;
+    d.id = 1; d.start = D; d.end = 0x1020;
+    const ExprPtr idx = Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                                      Expr::makeReg(rv::A1));
+    ExprPtr addr = Expr::makeBin(
+        BinOp::Add, Expr::makeImm(0x2000),
+        Expr::makeBin(BinOp::Shl, idx, Expr::makeImm(2)));
+    d.stmts.push_back(Stmt::makeAssign(rv::T3, Expr::makeLoad(addr, 4, true)));
+    d.term.kind = TermKind::IndirectJump;
+    d.term.targetExpr = Expr::makeReg(rv::T3);
+    fn.blocks.push_back(d);
+
+    for (int i = 0; i < 7; ++i)
+        fn.blocks.push_back(retBlock(2 + i, caseAddr[i]));
+    fn.blocks.push_back(retBlock(9, DEF));
+    fn.entry = 0;
+    return fn;
+}
+
+void testMultiVarBoundRecovers() {
+    const std::vector<uint32_t> words = {0x1020, 0x1028, 0x1030, 0x1038,
+                                         0x1040, 0x1048, 0x1050};
+    auto elf = makeTableElf(0x2000, words);
+    auto fn = makeMultiVarFn();
+    recoverSwitches(fn, elf);
+    const Terminator& t = fn.blocks[1].term;
+    CHECK(t.isSwitch);
+    CHECK(t.switchCases.size() == 7);
+    CHECK(caseValues(t) ==
+          (std::set<int64_t>{0, 1, 2, 3, 4, 5, 6}));
+    CHECK(t.switchDefault == 0x1060);
+    // Attempt D never collapses guards: the a0/a1 bound guard stays a
+    // CondJump (its rejection must keep routing to DEF — only the
+    // solver's path condition made the bound provable).
+    CHECK(fn.blocks[0].term.kind == TermKind::CondJump);
+    // Idempotent.
+    recoverSwitches(fn, elf);
+    CHECK(fn.blocks[1].term.switchCases.size() == 7);
+}
+
+// ---------------------------------------------------------------------------
+// Fixture 8: genuinely unbounded index still falls back. Same shape as
+// Fixture 7 but the guard constrains only a0 — a1 (and hence a0+a1) is
+// free, so no K <= 1024 is provable and recovery must refuse.
+// ---------------------------------------------------------------------------
+void testMultiVarUnboundedRejects() {
+    const std::vector<uint32_t> words = {0x1020, 0x1028, 0x1030, 0x1038,
+                                         0x1040, 0x1048, 0x1050};
+    auto elf = makeTableElf(0x2000, words);
+    auto fn = makeMultiVarFn();
+    fn.blocks[0].term.cond = cmpReg(BinOp::GeU, rv::A0, 4);
+    recoverSwitches(fn, elf);
+    CHECK(!fn.blocks[1].term.isSwitch);
+}
+
+// ---------------------------------------------------------------------------
+// Fixture 9: intrinsic bound with NO guard at all — `idx = a0 %u 8` is
+// below 8 for every input, a fact only the solver sees (Attempt C only
+// knows `x & m`). The dispatch is the entry block; the default arm is
+// the modal table target, exactly like the mask path.
+//
+//   D:  t1 = a0 %u 8; t3 = *(0x2000 + t1*4); goto *t3
+// Table: slots 0-3 -> case blocks, slots 4-7 -> DEF (modal default).
+// ---------------------------------------------------------------------------
+Function makeRemFn() {
+    Function fn;
+    fn.name = "swrem";
+    fn.address = 0x1000;
+    fn.size = 0x60;
+    fn.hasIndirectJump = true;
+
+    constexpr uint32_t D = 0x1000, DEF = 0x1050;
+    constexpr uint32_t caseAddr[4] = {0x1010, 0x1018, 0x1020, 0x1028};
+
+    BasicBlock d;
+    d.id = 0; d.start = D; d.end = 0x1010;
+    d.stmts.push_back(Stmt::makeAssign(
+        rv::T1, Expr::makeBin(BinOp::RemU, Expr::makeReg(rv::A0),
+                              Expr::makeImm(8))));
+    ExprPtr addr = Expr::makeBin(
+        BinOp::Add, Expr::makeImm(0x2000),
+        Expr::makeBin(BinOp::Shl, Expr::makeReg(rv::T1), Expr::makeImm(2)));
+    d.stmts.push_back(Stmt::makeAssign(rv::T3, Expr::makeLoad(addr, 4, true)));
+    d.term.kind = TermKind::IndirectJump;
+    d.term.targetExpr = Expr::makeReg(rv::T3);
+    fn.blocks.push_back(d);
+
+    for (int i = 0; i < 4; ++i)
+        fn.blocks.push_back(retBlock(1 + i, caseAddr[i]));
+    fn.blocks.push_back(retBlock(5, DEF));
+    fn.entry = 0;
+    return fn;
+}
+
+void testIntrinsicRemBoundRecovers() {
+    const std::vector<uint32_t> words = {0x1010, 0x1018, 0x1020, 0x1028,
+                                         0x1050, 0x1050, 0x1050, 0x1050};
+    auto elf = makeTableElf(0x2000, words);
+    auto fn = makeRemFn();
+    recoverSwitches(fn, elf);
+    const Terminator& t = fn.blocks[0].term;
+    CHECK(t.isSwitch);
+    CHECK(t.switchCases.size() == 4);
+    CHECK(caseValues(t) == (std::set<int64_t>{0, 1, 2, 3}));
+    CHECK(t.switchDefault == 0x1050);
+}
+
+// ---------------------------------------------------------------------------
+// Fixture 10: translation failure degrades honestly. The guard condition
+// reads memory (`*(0x3000) <u 4`), which the translator refuses (no memory
+// theory) — the whole Attempt-D proof must bail out and leave the
+// computed goto untouched.
+// ---------------------------------------------------------------------------
+void testSmtLoadCondRejects() {
+    const std::vector<uint32_t> words = {0x1020, 0x1028, 0x1030, 0x1038,
+                                         0x1040, 0x1048, 0x1050};
+    auto elf = makeTableElf(0x2000, words);
+    auto fn = makeMultiVarFn();
+    fn.blocks[0].term.cond = Expr::makeBin(
+        BinOp::LtU,
+        Expr::makeLoad(Expr::makeImm(0x3000), 4, true),
+        Expr::makeImm(4));
+    recoverSwitches(fn, elf);
+    CHECK(!fn.blocks[1].term.isSwitch);
+}
+
 }  // namespace
 
 int main() {
-    testDisjointRangesRecover();
-    testDisjointRangesDefaultFilledGap();
-    testContiguousChainBaseline();
-    testUnprovenRejects();
-    testOversizedProvenSetRejects();
-    testGuardStmtBeforeIndexDefRecovers();
-    testStaleIndexInOuterGuardRejects();
-    testDeepGuardChainRecovers();
-    testDeepChainWrongRegRejects();
-    testDeepChainBrokenDefaultRejects();
-    testDeepChainHeavyGuardRejects();
-    testMidBlockTargetSplits();
-    testMidBlockNoProvenanceRejects();
-    testMidBlockProtectedHostRejects();
+#define T(name) do { name(); } while (0)
+    T(testDisjointRangesRecover);
+    T(testDisjointRangesDefaultFilledGap);
+    T(testContiguousChainBaseline);
+    T(testUnprovenRejects);
+    T(testOversizedProvenSetRejects);
+    T(testGuardStmtBeforeIndexDefRecovers);
+    T(testStaleIndexInOuterGuardRejects);
+    T(testDeepGuardChainRecovers);
+    T(testDeepChainWrongRegSolverRecovers);
+    T(testDeepChainBrokenDefaultRejects);
+    T(testDeepChainHeavyGuardRejects);
+    T(testMidBlockTargetSplits);
+    T(testMidBlockNoProvenanceRejects);
+    T(testMidBlockProtectedHostRejects);
+    T(testMultiVarBoundRecovers);
+    T(testMultiVarUnboundedRejects);
+    T(testIntrinsicRemBoundRecovers);
+    T(testSmtLoadCondRejects);
+#undef T
     if (failures != 0) {
         std::fprintf(stderr, "%d switch-ranges test(s) failed\n", failures);
         return 1;

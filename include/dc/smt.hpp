@@ -131,6 +131,12 @@ public:
     void push();
     void pop();
 
+    // Applies Z3's per-check `timeout` solver parameter (milliseconds).
+    // 0 restores the default (no timeout). A timed-out check() reports
+    // Status::Unknown. Safe to call between checks; affects subsequent
+    // check() calls only.
+    void setTimeoutMs(unsigned ms);
+
     // Runs the solver. On Sat the model stays attached to the wrapper
     // until the next check() or pop(); read it with modelAst/modelBvU64.
     Status check();

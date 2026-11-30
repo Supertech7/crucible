@@ -1,6 +1,8 @@
 #include "passes_internal.hpp"
 #include "bounds_dnf.hpp"
 #include "dc/arch_backend.hpp"
+#include "dc/smt.hpp"
+#include "dc/smt_expr.hpp"
 
 #include <optional>
 #include <span>
@@ -282,6 +284,12 @@ namespace {
 // blockAt veto.
 constexpr size_t kMaxLeaderSplits = 256;
 
+// Attempt D (SMT) budgets: at most this many solver-backed dispatch
+// proofs per function, each check() capped at kSmtTimeoutMs. BV queries
+// here are tiny; the caps only guard against pathological cases.
+constexpr int kMaxSmtProvers = 6;
+constexpr unsigned kSmtTimeoutMs = 100;
+
 // Split the block strictly containing `addr` into a head [start,addr)
 // and a tail [addr,end) at an instruction boundary, making `addr` a
 // block leader. Jump-table entries can point into the middle of a block
@@ -429,6 +437,11 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
     if (fn.hasIndirectJump)
         fn.blocks.reserve(fn.blocks.size() + kMaxLeaderSplits);
     size_t splitsDone = 0;
+
+    // Lazily-created solver shared by every Attempt-D proof in this
+    // function; `smtProversLeft` bounds how many dispatches may reach it.
+    std::optional<SmtSolver> smt;
+    int smtProversLeft = kMaxSmtProvers;
 
     bool recoveredAny = false;
     for (auto& block : fn.blocks) {
@@ -865,6 +878,315 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                              static_cast<size_t>(targetDefIdx >= 0 ? targetDefIdx : 0)}};
                         if (commitSwitch({{0, m}}, guardDef, {}, {&block.stmts}, fw, autoDef))
                             recoveredAny = true;
+                    }
+                }
+            }
+        }
+
+        // ---- Attempt D: SMT (Z3) bound proof ----
+        // Last resort for dispatches every syntactic prover rejected:
+        // ask the solver whether the dominating guard conditions — or,
+        // with no provable guard chain, the index expression alone —
+        // prove `idx < K` for some K <= 1024. Only Unsat answers are
+        // trusted; Sat, Unknown (timeout), and untranslatable expressions
+        // all leave the terminator untouched. The proven set is always
+        // the single interval [0, K-1]: BV indices are unsigned, so no
+        // lower bound is needed. Soundness rests on two facts: guard
+        // conditions are asserted only on the edge polarity that reaches
+        // this dispatch (the same domination proof Attempt B relies on),
+        // and under-constraining — Reg leaves the env substitution left
+        // free — only enlarges the model set, never shrinks it.
+        if (!term.isSwitch && smtProversLeft > 0) {
+            if (!smt) {
+                auto sr = SmtSolver::create();
+                if (sr.ok) {
+                    sr.value.setTimeoutMs(kSmtTimeoutMs);
+                    smt.emplace(std::move(sr.value));
+                }
+            }
+            if (smt) {
+                --smtProversLeft;
+                const unsigned word = wordBits(arch);
+
+                // Same dominating-chain collection as Attempt B. When it
+                // fails the proof runs with an EMPTY path condition —
+                // valid only for index expressions that are bounded for
+                // every input (e.g. `x % 8`), which is exactly the case
+                // the syntactic provers cannot see either.
+                std::vector<GuardStep> sguards;
+                Addr sdef = 0;
+                const bool haveChain = collectGuardChainDeep(
+                    fn, block, blockAt, sguards, sdef, arch);
+                // collectGuardChainDeep leaves its (structurally
+                // UNVALIDATED) candidate chain in `sguards` when it
+                // returns false — the assign happens before the sole-
+                // predecessor check. Attempt B never sees this because
+                // it only reads `guards` on success; here the stale
+                // entries must be dropped or their polarities would be
+                // asserted for a chain that does not dominate the
+                // dispatch — a vacuous, unsound proof.
+                if (!haveChain) {
+                    sguards.clear();
+                    sdef = 0;
+                }
+
+                // `order` is reverse execution order (dispatch first,
+                // guards innermost-first) — identical to Attempt B so
+                // commitSwitch resolves the same index expression the
+                // proof was made about.
+                std::vector<const std::vector<Stmt>*> sorder;
+                sorder.push_back(&block.stmts);
+                if (haveChain) {
+                    for (auto it = sguards.rbegin(); it != sguards.rend();
+                         ++it)
+                        sorder.push_back(&it->block->stmts);
+                }
+                const ResolvedIndex sri =
+                    resolveSwitchIndex(td.idx, sorder, arch);
+
+                // Compose register environments along the EXECUTION path
+                // (outermost guard -> ... -> innermost -> dispatch) so
+                // every expression handed to the solver is written over
+                // chain-entry registers. Per-block substitution alone
+                // would leave Reg(r) leaves denoting different values at
+                // different program points once a mid-chain block
+                // rewrites r — merging them into one solver variable
+                // could both weaken proofs and, worse, make the path
+                // condition itself unsatisfiable (a vacuous proof).
+                //
+                // `acc` maps reg -> expr over entry regs (nullptr =
+                // clobbered/unknown). For each block, exprEnvFromStmts
+                // yields the intra-block composition; substituting its
+                // entries through `acc` lifts them into entry-reg space.
+                // Guards are outermost-first in sguards, so execution
+                // order is sguards[0..n) then the dispatch block.
+                const std::vector<Stmt>* defScope =
+                    sri.seg >= 0 ? sorder[static_cast<size_t>(sri.seg)]
+                                 : nullptr;
+                SmtExprTranslator tr(*smt, word, nullptr);
+                std::unordered_map<uint32_t, ExprPtr> acc;
+                std::unordered_map<uint32_t, ExprPtr> defEnv;
+                bool defEnvReady = false;
+                std::vector<Z3_ast> path;
+                bool exprOk = sri.expr != nullptr;
+                Z3_ast idxZ3ForProof = nullptr;
+
+                // inner: reg -> expr over block-entry regs (or nullptr);
+                // outer: reg -> expr over chain-entry regs. Result maps
+                // every inner-defined reg to its entry-reg expression;
+                // regs the block does not write keep their outer value.
+                auto composeThrough =
+                    [&](const std::unordered_map<uint32_t, ExprPtr>& inner,
+                        const std::unordered_map<uint32_t, ExprPtr>& outer) {
+                        auto out = outer;
+                        for (const auto& [r, v] : inner)
+                            out[r] = v ? substRegEnvTainted(v, outer, arch)
+                                       : nullptr;
+                        return out;
+                    };
+
+                auto execBlock = [&](const std::vector<Stmt>& stmts,
+                                     const GuardStep* gs) {
+                    if (!exprOk) return;
+                    // If this block defines the switch index, snapshot
+                    // the environment at the definition statement:
+                    // acc-before-block composed with the intra-block
+                    // prefix [0, sri.stmt).
+                    if (defScope == &stmts && !defEnvReady) {
+                        std::vector<Stmt> pre(
+                            stmts.begin(),
+                            stmts.begin() +
+                                static_cast<std::ptrdiff_t>(std::min(
+                                    sri.stmt, stmts.size())));
+                        defEnv = composeThrough(exprEnvFromStmts(pre, arch),
+                                                acc);
+                        defEnvReady = true;
+                    }
+                    acc = composeThrough(exprEnvFromStmts(stmts, arch), acc);
+                    if (!gs) return;
+                    if (!gs->block->term.cond) {
+                        exprOk = false;
+                        return;
+                    }
+                    // The guard condition reads post-statement values,
+                    // i.e. the environment `acc` now holds.
+                    ExprPtr c = substRegEnvTainted(gs->block->term.cond, acc,
+                                                    arch);
+                    Z3_ast cb = c ? tr.toBool(c) : nullptr;
+                    if (!cb) {
+                        exprOk = false;
+                        return;
+                    }
+                    path.push_back(gs->continueOnTaken ? cb
+                                                       : smt->booleanNot(cb));
+                };
+
+                for (const GuardStep& gs : sguards)
+                    execBlock(gs.block->stmts, &gs);
+                execBlock(block.stmts, nullptr);
+
+                // The index expression is substituted through the
+                // environment at its definition point (or the final
+                // environment when it is not a bare resolved register).
+                if (exprOk) {
+                    const auto& ienv =
+                        sri.seg >= 0 ? defEnv : acc;
+                    ExprPtr idxExpr =
+                        substRegEnvTainted(sri.expr, ienv, arch);
+                    Z3_ast z = idxExpr ? tr.toBv(idxExpr, word) : nullptr;
+                    exprOk = z != nullptr;
+                    idxZ3ForProof = z;
+                }
+                Z3_ast idxZ3 = exprOk ? idxZ3ForProof : nullptr;
+
+                if (idxZ3) {
+                    smt->push();
+                    for (Z3_ast f : path) smt->assertFormula(f);
+                    // The path condition must be satisfiable: an UNSAT
+                    // (or undecided) path would make EVERY bound look
+                    // provable vacuously. With the composed env above
+                    // this should not happen for reachable dispatches,
+                    // but the check is one solver call and keeps the
+                    // proof honest even if a future env bug slips one
+                    // through.
+                    const bool pathSat =
+                        path.empty() ||
+                        smt->check() == SmtSolver::Status::Sat;
+
+                    // `idx >= K` satisfiable under the path condition
+                    // refutes the bound; Unsat proves `idx < K`.
+                    // Binary-search the smallest provable K in [1,1024]
+                    // (~10 checks); Unknown aborts honestly.
+                    auto query = [&](unsigned K) -> int {
+                        smt->push();
+                        smt->assertFormula(
+                            smt->bvUge(idxZ3, smt->bvConst(K, word)));
+                        const SmtSolver::Status st = smt->check();
+                        smt->pop();
+                        if (st == SmtSolver::Status::Unsat) return 1;
+                        if (st == SmtSolver::Status::Sat) return 0;
+                        return -1;
+                    };
+                    int bound = -1;
+                    if (pathSat && query(1024) == 1) {
+                        unsigned lo = 1, hi = 1024;
+                        bool aborted = false;
+                        while (lo < hi) {
+                            const unsigned mid = lo + (hi - lo) / 2;
+                            const int r = query(mid);
+                            if (r < 0) {
+                                aborted = true;
+                                break;
+                            }
+                            if (r == 1) {
+                                hi = mid;
+                            } else {
+                                lo = mid + 1;
+                            }
+                        }
+                        if (!aborted) bound = static_cast<int>(lo);
+                    }
+                    smt->pop();
+
+                    if (bound > 0) {
+                        // Freshness windows identical to Attempt B's
+                        // commit path. A guard may collapse into a Jump
+                        // only when the solver proves its reject edge
+                        // redundant: no execution that reaches the
+                        // dispatch with an in-range index was rejected by
+                        // it. Guards on unrelated registers or non-range
+                        // conditions (a `!=` check, a flag test) can carry
+                        // the index bound anyway — collapsing those would
+                        // route their reject executions into real cases,
+                        // a miscompile — so each candidate is verified.
+                        //
+                        // Per-guard screen: `all other continue polarities
+                        // ∧ this guard's reject polarity ∧ idx < bound`
+                        // must be UNSAT, i.e. under the rest of the path
+                        // condition this guard never rejects an in-range
+                        // index. The screen uses the FULL guard set, so a
+                        // passing guard is redundant no matter which
+                        // others later collapse.
+                        std::vector<bool> cand(sguards.size(), false);
+                        if (!sguards.empty() &&
+                            path.size() == sguards.size()) {
+                            const Z3_ast inRange = smt->bvUlt(
+                                idxZ3,
+                                smt->bvConst(
+                                    static_cast<uint64_t>(bound), word));
+                            for (size_t i = 0; i < sguards.size(); ++i) {
+                                smt->push();
+                                for (size_t k = 0; k < path.size(); ++k)
+                                    if (k != i) smt->assertFormula(path[k]);
+                                smt->assertFormula(
+                                    smt->booleanNot(path[i]));
+                                smt->assertFormula(inRange);
+                                const SmtSolver::Status st = smt->check();
+                                smt->pop();
+                                cand[i] = st == SmtSolver::Status::Unsat;
+                            }
+                            // Combined proof for the whole candidate set:
+                            // guards NOT in C still run as CondJumps, so an
+                            // execution reaches the dispatch iff it
+                            // satisfies their polarities AND none of the
+                            // collapsed guards' reject polarities fires.
+                            // `commonPols ∧ (OR of reject polarities) ∧
+                            // idx < bound` UNSAT proves every collapsed
+                            // guard redundant simultaneously — the per-
+                            // guard screens alone cannot be conjoined
+                            // because collapsing removes the very checks
+                            // they quantify over.
+                            bool anyCand = false;
+                            for (bool c : cand) anyCand |= c;
+                            if (anyCand) {
+                                smt->push();
+                                Z3_ast rej = nullptr;
+                                for (size_t i = 0; i < sguards.size(); ++i) {
+                                    if (cand[i]) {
+                                        const Z3_ast nr =
+                                            smt->booleanNot(path[i]);
+                                        rej = rej ? smt->booleanOr(rej, nr)
+                                                  : nr;
+                                    } else {
+                                        smt->assertFormula(path[i]);
+                                    }
+                                }
+                                smt->assertFormula(rej);
+                                smt->assertFormula(inRange);
+                                const SmtSolver::Status st = smt->check();
+                                smt->pop();
+                                if (st != SmtSolver::Status::Unsat)
+                                    std::fill(cand.begin(), cand.end(),
+                                              false);
+                            }
+                        }
+                        std::vector<std::pair<BasicBlock*, Addr>> collapse;
+                        for (size_t i = 0; i < sguards.size(); ++i) {
+                            if (!cand[i]) continue;
+                            collapse.push_back(
+                                {sguards[i].block,
+                                 i + 1 < sguards.size()
+                                     ? sguards[i + 1].block->start
+                                     : block.start});
+                        }
+                        std::vector<std::pair<const std::vector<Stmt>*,
+                                              size_t>> fw;
+                        if (sri.seg >= 0) {
+                            for (int p = 0; p < sri.seg; ++p)
+                                fw.push_back(
+                                    {sorder[static_cast<size_t>(p)], 0});
+                            fw.push_back({sorder[static_cast<size_t>(
+                                               sri.seg)],
+                                          sri.stmt});
+                        } else {
+                            for (size_t i = 1; i < sguards.size(); ++i)
+                                fw.push_back(
+                                    {&sguards[i].block->stmts, 0});
+                            fw.push_back({&block.stmts, 0});
+                        }
+                        commitSwitch({{0, static_cast<int64_t>(bound) - 1}},
+                                     haveChain ? sdef : 0, collapse, sorder,
+                                     fw, !haveChain);
                     }
                 }
             }
