@@ -1,6 +1,7 @@
 #include "MainWindow.hpp"
 
 #include "AiAssistDock.hpp"
+#include "CollabDock.hpp"
 #include "DecompileView.hpp"
 #include "CompareView.hpp"
 #include "CfgView.hpp"
@@ -206,6 +207,18 @@ void MainWindow::buildUi() {
             &MainWindow::onDiffStatus);
     tabifyDockWidget(findingsDock_, aiDock_);
 
+    // Collaboration dock (Phase 7): op-log conflict resolution. Owns a
+    // worker-thread CollabSession — either a dc::CollabClient
+    // connection to a re-server/`re-collab serve`, or an offline
+    // .reproj + .reops sidecar. Row activation jumps like xref rows.
+    collabDock_ = new CollabDock(this);
+    addDockWidget(Qt::RightDockWidgetArea, collabDock_);
+    connect(collabDock_, &CollabDock::conflictActivated, this,
+            &MainWindow::onXrefActivated);
+    connect(collabDock_, &CollabDock::statusMessage, this,
+            &MainWindow::onDiffStatus);
+    tabifyDockWidget(aiDock_, collabDock_);
+
     // Menu bar.
     QMenu* fileMenu = menuBar()->addMenu(QStringLiteral("&File"));
     QAction* openAct = fileMenu->addAction(QStringLiteral("&Open…"));
@@ -304,6 +317,15 @@ void MainWindow::buildUi() {
     findingsAct->setObjectName(QStringLiteral("loadFindingsDatabase"));
     connect(findingsAct, &QAction::triggered, this,
             &MainWindow::onLoadFindingsDatabase);
+    viewMenu->addSeparator();
+    // Collaboration session/conflict dock (Phase 7).
+    QAction* collabAct =
+        viewMenu->addAction(QStringLiteral("Collaboration Session…"));
+    collabAct->setObjectName(QStringLiteral("collaborationSession"));
+    connect(collabAct, &QAction::triggered, this, [this] {
+        collabDock_->show();
+        collabDock_->raise();
+    });
 
     statusBar()->showMessage(QStringLiteral("No image loaded — File → Open"));
 }

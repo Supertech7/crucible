@@ -1,0 +1,197 @@
+#pragma once
+
+// CollabSession — worker-thread QObject that owns one collaboration
+// session for the Collab dock (include/dc/collab.hpp +
+// include/dc/collab_server.hpp semantics).
+//
+// Two session modes, both built on the existing engine — NO protocol
+// or engine changes:
+//
+//   Server mode (openServer): a dc::CollabClient connected to a
+//   re-server / `re-collab serve` endpoint. The client is record-only
+//   (db == nullptr): the .reproj lives on the server side, ops the GUI
+//   submits are merged server-side and broadcast back, and the local
+//   engine keeps the converged op log the conflict list is built from.
+//   --tls rides the same loopback Schannel relay re-collab sync uses
+//   (apps/re-server/tls.{h,cpp} compiled into this target on Windows).
+//
+//   File mode (openFile): an offline .reproj + .reops sidecar opened
+//   directly through ReprojDb + SyncEngine — the same objects
+//   `re-collab edit/import/info` drive. Resolution ops submitted here
+//   apply to the local db AND are recorded into the sidecar, so they
+//   propagate on the next `re-collab sync`/`export`.
+//
+// Conflict model (from include/dc/collab.hpp — last-writer-wins per
+// conflict key): every op maps to a key (group|addr-or-name|aux); at
+// most one op per key is live. Ops that lose stay in the log with
+// conflicted=true — they are history, not pending merges. There is NO
+// "accept/reject" protocol verb: the deterministic resolution already
+// happened when the ops were merged. What the UI CAN do is submit a
+// fresh op (new lamport -> outranks the current winner) to flip the
+// resolution, or do nothing to keep the winner.
+//
+// Resolution actions exposed to the dock:
+//   KeepWinner — no op is sent (the winner is already live everywhere).
+//     The row is dismissed locally; the losing op stays conflicted in
+//     the log as history. This is the honest "accept theirs/current".
+//   UseMine   — resubmits the losing op's payload as a fresh local op
+//     (opId/seq/lamport/conflicted cleared so submit() re-issues
+//     identity). Only enabled when the losing op was authored by this
+//     session's authorId; the new op's lamport outranks the winner, so
+//     the winner becomes conflicted and our payload is applied. When
+//     OUR op is already the winner the action degenerates to a dismiss.
+//   KeepBoth  — comments only: resubmits the losing comment under a
+//     different commentKind (pre/post/eol/repeatable). commentKind is
+//     part of the conflict key's aux field, so the two comments occupy
+//     different keys and genuinely coexist. Disabled for every other
+//     OpKind — LWW keeps exactly one live op per key and there is no
+//     field-level merge (see collab.hpp header docs).
+//
+// Threading: the session lives on its own QThread; every slot runs
+// there, so blocking CollabClient::connect()/submit() never stalls the
+// GUI. The CollabClient reader thread merges incoming ops under
+// client->mutex(), which refresh() also takes while scanning the log.
+// A 1.5 s poll re-scans the log so broadcast ops surface without any
+// protocol change.
+
+#include "dc/arch.hpp"    // Addr
+#include "dc/collab.hpp"  // Operation (RowData holds it by value)
+#include "dc/result.hpp"  // Result
+
+#include <QList>
+#include <QObject>
+#include <QSet>
+#include <QString>
+#include <QVector>
+
+#include <memory>
+
+namespace dc {
+class CollabClient;
+class ReprojDb;
+class SyncEngine;
+}  // namespace dc
+
+#ifdef Q_OS_WIN
+namespace re_tls {
+class TlsClientRelay;
+}
+#endif
+
+class CollabSession : public QObject {
+    Q_OBJECT
+
+public:
+    // What the dock's per-row buttons ask for. Kept as plain ints in
+    // the queued signal path.
+    enum class Resolution : int {
+        KeepWinner = 0,  // accept the live winner; dismiss the row
+        UseMine = 1,     // resubmit our losing op so it outranks
+        KeepBoth = 2,    // comments only: resubmit under another kind
+    };
+
+    // One conflicted op (the loser) plus its live winner, flattened
+    // for the table. `loserSeq` is the stable row identity — op seqs
+    // are unique for the life of the log.
+    struct ConflictRow {
+        quint64 loserSeq = 0;
+        QString conflictKey;
+        QString kind;          // opKindName, e.g. "renameFunction"
+        QString loserAuthor;
+        QString winnerAuthor;
+        dc::Addr addr = 0;     // primary address (0 for name-keyed ops)
+        QString target;        // SetType name target, "" otherwise
+        QString loserSummary;  // human description of the losing op
+        QString winnerSummary; // human description of the winning op
+        bool crossAuthor = false;    // loser/winner authored by peers
+        bool mineIsLoser = false;    // losing op is OURS -> UseMine
+        bool mineIsWinner = false;   // winning op is OURS
+        bool keepBothEligible = false;  // Comment kind only
+        QString commentKind;      // losing op's comment kind name
+    };
+
+    explicit CollabSession(QObject* parent = nullptr);
+    ~CollabSession() override;
+
+public slots:
+    // Server mode: connect to host:port (a re-server / `re-collab
+    // serve` endpoint). authorId identifies this session in the op
+    // log. useTls/insecure are Windows-only (Schannel relay); on other
+    // platforms useTls fails loudly. Blocks on this thread until the
+    // handshake completes or fails.
+    void openServer(const QString& author, const QString& host,
+                    quint16 port, bool useTls, bool tlsInsecure);
+    // File mode: open `path` (.reproj) + its .reops sidecar through
+    // ReprojDb/SyncEngine. Fails when the file does not exist or the
+    // sidecar is corrupt.
+    void openFile(const QString& path, const QString& author);
+    // Idempotent: drops the client/db/engine and clears the table.
+    void closeSession();
+    // Blocking teardown for the owning thread's destruction path.
+    void shutdown();
+    // Re-scan the op log now (the 1.5 s poll calls this too).
+    void refresh();
+    // Apply a resolution to the row whose LOSING op has `loserSeq`.
+    // Results arrive via resolutionFinished; the table refreshes
+    // afterwards either way.
+    void resolveConflict(quint64 loserSeq, int action);
+
+signals:
+    // Emitted once per open attempt (ok=false carries the reason).
+    void sessionOpened(bool ok, const QString& detail);
+    void sessionClosed();
+    // Full snapshot of visible conflict rows + a one-line summary for
+    // the dock's note label. Emitted only when the snapshot changes.
+    void conflictsChanged(const QList<ConflictRow>& rows,
+                          const QString& summary);
+    // Emitted after every resolveConflict attempt.
+    void resolutionFinished(bool ok, const QString& message);
+
+private:
+    struct RowData {
+        ConflictRow row;
+        dc::Operation loser;
+        dc::Operation winner;
+    };
+
+    // Currently active engine, or nullptr when closed. Caller must
+    // hold the client mutex in server mode (refresh() does).
+    dc::SyncEngine* engine();
+    const dc::SyncEngine* engine() const;
+
+    void teardown();
+    void startPolling();
+    void stopPolling();
+    // Rebuilds rows_ from the engine log and emits conflictsChanged
+    // when the visible set changed.
+    void rescan();
+    // Submit `op` through the active session (client push in server
+    // mode, engine+sidecar in file mode). Returns the assigned seq.
+    dc::Result<uint64_t> submitOp(dc::Operation op);
+    // One-line description of an op's payload for the table.
+    static QString summarize(const dc::Operation& op);
+    static QString commentKindName(uint8_t kind);
+    // Returns a copy of `op` sanitized for re-submission as a NEW op:
+    // identity/clock fields cleared so submit() re-issues them (a
+    // carried-over opId would dedup, a carried-over conflicted flag
+    // would keep the op from ever going live).
+    static dc::Operation forResubmit(dc::Operation op);
+
+    QString authorId_;
+    QString modeDesc_;  // "server host:port" / "file path" for status
+
+    std::unique_ptr<dc::ReprojDb> fileDb_;
+    std::unique_ptr<dc::SyncEngine> fileEngine_;
+    std::unique_ptr<dc::CollabClient> client_;
+#ifdef Q_OS_WIN
+    std::unique_ptr<re_tls::TlsClientRelay> tlsRelay_;
+#endif
+
+    // Last emitted snapshot (indices line up with the emitted
+    // QList<ConflictRow>; rows_ additionally carries the full ops).
+    QVector<RowData> rows_;
+    QSet<quint64> dismissedSeqs_;  // KeepWinner'd loser seqs
+    QString lastFingerprint_;
+
+    class QTimer* pollTimer_ = nullptr;
+};

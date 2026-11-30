@@ -1,0 +1,96 @@
+#pragma once
+
+// CollabDock — collaboration conflict-resolution surface (Phase 7).
+//
+// Wraps a CollabSession (worker thread) that owns either a
+// dc::CollabClient connection to a re-server / `re-collab serve`
+// endpoint, or an offline .reproj + .reops sidecar opened through
+// ReprojDb + SyncEngine. The table lists ops that LOST their conflict
+// key (op.conflicted == true in the op log) next to the live winner —
+// the deterministic last-writer-wins resolution documented in
+// include/dc/collab.hpp.
+//
+// Per-row actions (emitted as resolveConflict(loserSeq, action)):
+//   "Use mine"    — resubmit our losing op so its fresh lamport
+//                   outranks the winner (only when the loser is ours).
+//   "Keep winner" — accept the live winner; no op is sent (there is
+//                   no reject verb in the protocol — the winner is
+//                   already applied everywhere).
+//   "Keep both"   — comments only: resubmit the losing comment under
+//                   a different commentKind so both coexist.
+//
+// Double-clicking a row asks the host to navigate to the op's address.
+
+#include "CollabSession.hpp"
+
+#include <QDockWidget>
+#include <QList>
+
+class QCheckBox;
+class QComboBox;
+class QLabel;
+class QLineEdit;
+class QPushButton;
+class QTableWidget;
+class QThread;
+
+class CollabDock : public QDockWidget {
+    Q_OBJECT
+
+public:
+    explicit CollabDock(QWidget* parent = nullptr);
+    ~CollabDock() override;
+
+    CollabDock(const CollabDock&) = delete;
+    CollabDock& operator=(const CollabDock&) = delete;
+
+    // Row count of the conflict table (for --selftest-gui hooks).
+    int conflictRowCount() const;
+
+signals:
+    // Double-click/Enter on a conflict row: navigate to `addr`.
+    void conflictActivated(dc::Addr addr);
+    // Free-form status text for the host's status bar.
+    void statusMessage(const QString& text);
+
+private slots:
+    void onConnectClicked();
+    void onDisconnectClicked();
+    void onBrowseFile();
+    void onSelectionChanged();
+    void onSessionOpened(bool ok, const QString& detail);
+    void onSessionClosed();
+    void onConflictsChanged(const QList<CollabSession::ConflictRow>& rows,
+                            const QString& summary);
+    void onResolutionFinished(bool ok, const QString& message);
+
+private:
+    void setConnectedUi(bool connected);
+    void applySelectionState();
+    // Snapshot of the row the action buttons act on (loserSeq).
+    quint64 selectedLoserSeq() const;
+
+    QThread* sessionThread_ = nullptr;
+    CollabSession* session_ = nullptr;
+
+    // Connection bar.
+    QComboBox* modeCombo_ = nullptr;   // 0 = server, 1 = file
+    QLineEdit* hostEdit_ = nullptr;
+    QLineEdit* portEdit_ = nullptr;
+    QLineEdit* fileEdit_ = nullptr;
+    QLineEdit* authorEdit_ = nullptr;
+    QCheckBox* tlsCheck_ = nullptr;
+    QCheckBox* tlsInsecureCheck_ = nullptr;
+    QPushButton* browseButton_ = nullptr;
+    QPushButton* connectButton_ = nullptr;
+    QPushButton* disconnectButton_ = nullptr;
+    QLabel* statusLabel_ = nullptr;
+
+    // Conflict table + actions.
+    QTableWidget* table_ = nullptr;
+    QLabel* noteLabel_ = nullptr;
+    QPushButton* useMineButton_ = nullptr;
+    QPushButton* keepWinnerButton_ = nullptr;
+    QPushButton* keepBothButton_ = nullptr;
+    QPushButton* refreshButton_ = nullptr;
+};

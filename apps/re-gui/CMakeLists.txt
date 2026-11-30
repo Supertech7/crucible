@@ -88,3 +88,15 @@ target_sources(re-gui PRIVATE src/AiAssist.cpp src/AiAssistDock.cpp)
 # (127.0.0.1) newline-JSON TCP server exposing WorkspaceController ops
 # to the riscv-decomp MCP server's gui_* tools.
 target_sources(re-gui PRIVATE src/GuiBridge.cpp)
+
+# Collaboration conflict dock (Phase 7): CollabSession owns a
+# worker-thread dc::CollabClient (re-server / `re-collab serve`) or an
+# offline .reproj+.reops SyncEngine session; CollabDock is the UI.
+# On Windows the same Schannel loopback TLS relay re-collab sync uses
+# (apps/re-server/tls.cpp — compiled in read-only, not modified) gives
+# the dock's TLS checkbox a transport; non-Windows hides it.
+target_sources(re-gui PRIVATE src/CollabSession.cpp src/CollabDock.cpp)
+if(WIN32)
+    target_sources(re-gui PRIVATE ../re-server/tls.cpp)
+    target_link_libraries(re-gui PRIVATE secur32 ws2_32 crypt32)
+endif()
