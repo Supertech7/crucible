@@ -507,10 +507,17 @@ Decompilation backends (decode → lift → shared IR pipeline):
   blocks, parameterized `macro name(args)` are unsupported. A
   compiled `.sla` file IS parsed (`libs/dc_sleigh/src/sla.cpp` —
   zlib inflate + packed element/symbol/space tables, verified
-  against Ghidra's format) and `--sleigh foo.sla` prints the spec
-  inventory, but p-code decode is not yet supported so it exits 1.
-  ELF/NUL-containing spec files are still rejected with a named
-  diagnostic. Plugin lift is bounded
+  against Ghidra's format) AND decoded end-to-end
+  (`libs/dc_sleigh/src/sla_decode.cpp` — packed decision-tree
+  instruction decode → mnemonic/operands → p-code → IR lift, all
+  through `SlaBackend` on the `--sleigh` path). `.sla` p-code lift
+  composes existing IR ops only — `CAST`/`SEGMENTOP`/`INSERT`/
+  `ZPULL`/`SPULL` are handled; `CPOOLREF`/`NEW`/`CALLOTHER`/
+  `FLOAT_CEIL`/`FLOOR`/`ROUND` and emission-directive ops remain
+  honest diagnostics. Coverage is validated on a synthetic fixture —
+  no real Ghidra-produced `.sla` is in the repo yet. ELF/NUL-
+  containing spec files are still rejected with a named diagnostic.
+  Plugin lift is bounded
   (no `dc::Expr`
   trees across the ABI — `OPAQUE` is the escape hatch).
 - **x86-64** — `--image` ELF64 `EM_X86_64`, PE x64, Mach-O x86_64 slices,
