@@ -171,6 +171,7 @@ add_executable(riscv-decomp
     src/cli/pdbpipe.cpp
     src/cli/unpackcli.cpp
     src/cli/sarif.cpp
+    src/cli/metadb.cpp
 )
 # dc_x86 is linked so --image can decompile x86-64 BinaryImages and
 # dc_arm for AArch64 Mach-O/PE images: each backend self-registers with
@@ -2593,4 +2594,22 @@ if(Python3_Interpreter_FOUND)
             --re-server $<TARGET_FILE:re-server>
             --re-collab $<TARGET_FILE:re-collab>)
     set_tests_properties(re_server_cli PROPERTIES TIMEOUT 120)
+endif()
+
+# ===========================================================================
+# --meta-export/--meta-import (dc-funcmeta JSON-lines DB, src/cli/metadb.cpp):
+# export learned function names+resig patterns from sample.elf, re-import
+# against stripped.elf (score=1.00 self-match, fallback renames), the
+# equal-score ambiguity gate, the --reproj export/import variants, and
+# error paths. Needs the sample.elf + stripped.elf fixtures.
+# Self-contained EOF block appended to minimize merge friction.
+# ===========================================================================
+if(Python3_Interpreter_FOUND)
+    add_test(NAME metadb_cli
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_metadb.py
+                --decomp $<TARGET_FILE:riscv-decomp>
+                --elf ${DC_FIXTURE})
+    set_tests_properties(metadb_cli PROPERTIES
+        FIXTURES_REQUIRED "sample_elf;stripped_elf" TIMEOUT 120)
 endif()

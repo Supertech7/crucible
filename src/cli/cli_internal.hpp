@@ -567,6 +567,18 @@ struct CliOptions {
     // See runSigBuildExport in heuristics.cpp.
     std::string sigBuildPath;
     bool sigBuildBinary = false;
+    // --meta-export FILE: Lumina-style function-metadata DB export
+    // (JSON-lines "dc-funcmeta" v1; resig masked patterns + recovered
+    // names + addr/size provenance). Runs on the ELF/--image decompile
+    // paths over the post-naming function list, and inside --reproj
+    // over the database's functions table (analyst renames included).
+    // See metadb.cpp.
+    std::string metaExportPath;
+    // --meta-import FILE: apply a dc-funcmeta DB to this input — resig
+    // signature matching with the --sig fallback-only rename rule plus
+    // an ambiguity gate (equal-top-score different names at one address
+    // are skipped and counted). Works on ELF/--image/--reproj inputs.
+    std::string metaImportPath;
     // --reproj FILE: build/refresh the .reproj project database for the
     // loaded image (import + auto-analysis; fingerprint-gated reopen).
     // --reproj-info FILE: standalone .reproj stats dump (no ELF needed).
@@ -675,6 +687,18 @@ struct PipelineContext {
     // hint. Empty unless opt.sigPath was given and the corpus loaded.
     std::optional<SigCorpusAny> sigCorpusAny;
     std::vector<SigHit> sigHits;
+
+    // --meta-import FILE results (metadb.cpp): corpus + ambiguity-
+    // filtered hits computed once in buildContext (skipped when --reproj
+    // handles --meta-import itself, mirroring --sig) and reported by
+    // runPipeline next to the sig block. metaCorpus set iff the import
+    // ran; metaAmbiguous counts skipped multi-name ties, metaRenamed
+    // the applied fallback renames.
+    std::string metaImportPath;
+    std::optional<SigCorpusAny> metaCorpus;
+    std::vector<SigHit> metaHits;
+    size_t metaAmbiguous = 0;
+    size_t metaRenamed = 0;
 
     // DWARF parse shared between buildContext's .debug_names naming pass
     // and runPipeline's emission-metadata merge (populated lazily: only
@@ -1089,6 +1113,43 @@ size_t applySigHitNames(const std::vector<SigHit>& hits,
                         const std::vector<const dc::ElfSymbol*>& functions,
                         std::vector<dc::ElfSymbol>& discovered,
                         dc::ElfFile* elf);
+
+// ---------------------------------------------------------------------------
+// --meta-export / --meta-import FILE: Lumina-style function-metadata DB
+// (metadb.cpp). JSON-lines "dc-funcmeta" v1: one resig masked pattern +
+// name + addr/size/arch per line — see metadb.cpp's header comment for
+// the format and match semantics.
+// ---------------------------------------------------------------------------
+
+// View-driven export over the pipeline's effective function list
+// (post-naming; only non-fallback names are written). No-op when
+// opt.metaExportPath is empty. Returns a process exit code.
+int runMetaExport(const CliOptions& opt, const dc::ProgramView& view,
+                  const std::vector<const dc::ElfSymbol*>& functions);
+// --reproj export: names from the database's functions/symbols tables
+// (analyst renames included), bytes through `view`. Returns a process
+// exit code.
+int runMetaExportFromDb(ReprojDb& db, const dc::ProgramView& view,
+                        const std::string& outPath);
+// Load + match one meta DB against `view`: fills `out` with the resig
+// corpus and the ambiguity-filtered hits. Returns a process exit code.
+struct MetaImportOutcome {
+    SigCorpusAny corpus;
+    std::vector<SigHit> hits;
+    size_t ambiguous = 0;
+};
+int runMetaImportMatch(const std::string& path,
+                       const dc::ProgramView& view,
+                       MetaImportOutcome& out);
+// Equal-top-score different-name groups at one address are dropped and
+// counted in `ambiguous`; everything else keeps score order.
+std::vector<SigHit> filterAmbiguousMetaHits(const std::vector<SigHit>& hits,
+                                            size_t& ambiguous);
+// "meta: ..." report — the --sig report shape with meta: labels.
+void printMetaMatchReport(const std::string& path,
+                          const SigCorpusAny& corpus,
+                          const std::vector<SigHit>& hits, size_t ambiguous,
+                          size_t renamed, dc::ArchId arch);
 
 // DWARF5 .debug_names -> synthesized-fallback function names
 // (heuristics.cpp). `dwarf` is the parseDwarf result for the loaded ELF;

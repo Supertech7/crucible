@@ -1202,6 +1202,36 @@ int runImagePipeline(const CliOptions& opt,
         sigLoaded = true;
     }
 
+    // ---- --meta-import FILE: function-metadata DB (metadb.cpp) — same
+    // fallback-only rename rule as --sig, plus the equal-score
+    // different-name ambiguity gate. Runs after --sig so corpus names
+    // keep precedence for the fallbacks they already claimed.
+    // --reproj defers to reprojBuildCore (Sig-priority db names).
+    SigCorpusAny metaCorpus;
+    std::vector<SigHit> metaHits;
+    size_t metaAmbiguous = 0;
+    size_t metaRenamed = 0;
+    bool metaLoaded = false;
+    if (!opt.metaImportPath.empty() && opt.reprojPath.empty()) {
+        std::unique_ptr<SigCandidateView> metaView;
+        const ProgramView* matchView = &view;
+        if (!discovered.empty()) {
+            metaView =
+                std::make_unique<SigCandidateView>(view, discovered);
+            matchView = metaView.get();
+        }
+        MetaImportOutcome mo;
+        const int metaRc =
+            runMetaImportMatch(opt.metaImportPath, *matchView, mo);
+        if (metaRc != 0) return metaRc;
+        metaRenamed =
+            applySigHitNames(mo.hits, functions, discovered, nullptr);
+        metaCorpus = std::move(mo.corpus);
+        metaHits = std::move(mo.hits);
+        metaAmbiguous = mo.ambiguous;
+        metaLoaded = true;
+    }
+
     // ---- --sig-build FILE: corpus export over the same candidate set
     // --sig matches — SigCandidateView exposes the CLI-local discovery
     // list (ImageProgramView::discoveredSymbols() is always empty).
@@ -1218,6 +1248,21 @@ int runImagePipeline(const CliOptions& opt,
         }
         const int sigBuildRc = runSigBuildExport(opt, *buildPv);
         if (sigBuildRc != 0) return sigBuildRc;
+    }
+
+    // ---- --meta-export FILE: function-metadata DB over the same
+    // post-naming candidate set (metadb.cpp). --reproj exports from the
+    // database's own function names inside reprojBuildCore instead.
+    if (opt.reprojPath.empty()) {
+        std::unique_ptr<SigCandidateView> metaBuildView;
+        const ProgramView* metaPv = &view;
+        if (!discovered.empty()) {
+            metaBuildView =
+                std::make_unique<SigCandidateView>(view, discovered);
+            metaPv = metaBuildView.get();
+        }
+        const int metaRc = runMetaExport(opt, *metaPv, functions);
+        if (metaRc != 0) return metaRc;
     }
 
     // ---- inventory flags (same precedence as runPipeline) ----
@@ -2061,6 +2106,10 @@ int runImagePipeline(const CliOptions& opt,
     // identical).
     if (sigLoaded) {
         printSigMatchesAny(opt.sigPath, sigCorpus, sigHits, view.arch());
+    }
+    if (metaLoaded) {
+        printMetaMatchReport(opt.metaImportPath, metaCorpus, metaHits,
+                             metaAmbiguous, metaRenamed, view.arch());
     }
     if (!pdbHint.empty()) std::cerr << pdbHint << "\n";
     std::cerr << lang.hint << "\n";

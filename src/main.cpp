@@ -147,6 +147,46 @@ bool parseDbOpFlag(const std::string& arg, char** argv, int& i, int argc,
     return true;
 }
 
+// Handles --meta-export/--meta-import (single-path operand each).
+// Extracted into a helper for the same MSVC nested-block reason as
+// parseDbOpFlag. `i` indexes argv at the flag; on return it indexes the
+// last consumed operand. Returns false with exitCode set on a usage
+// error.
+bool parseMetaFlag(const std::string& arg, char** argv, int& i, int argc,
+                   std::string& metaExportPath, std::string& metaImportPath,
+                   int& exitCode) {
+    const bool isExport = arg == "--meta-export" ||
+                          arg.rfind("--meta-export=", 0) == 0;
+    const bool isImport = arg == "--meta-import" ||
+                          arg.rfind("--meta-import=", 0) == 0;
+    if (!isExport && !isImport) {
+        std::cerr << "error: unknown option '" << arg << "'\n";
+        exitCode = 2;
+        return false;
+    }
+    std::string value;
+    // "--meta-export=" / "--meta-import=" are 14 chars; the flag alone
+    // is 13 and takes the next argv operand.
+    if (arg.size() > 13 && arg[13] == '=') {
+        value = arg.substr(14);
+    } else {
+        if (i + 1 >= argc) {
+            std::cerr << "error: " << arg << " requires a file path\n";
+            exitCode = 2;
+            return false;
+        }
+        value = argv[++i];
+    }
+    if (value.empty()) {
+        std::cerr << "error: " << arg << " requires a file path\n";
+        exitCode = 2;
+        return false;
+    }
+    if (isExport) metaExportPath = std::move(value);
+    else metaImportPath = std::move(value);
+    return true;
+}
+
 // Maps every materialized segment of `img` into `emu` (Arm64Emu/X64Emu
 // share the map(base, data, size) shape). Mirrors imagepipe.cpp's
 // mapImageSegmentsForEmu — duplicated here because that helper lives in
@@ -411,6 +451,21 @@ void usage() {
                  "                    text, re-importable via --sig FILE\n"
                  "  --sig-build-binary  with --sig-build, write the binary 'DCSG'\n"
                  "                    v1 corpus format instead of text\n"
+                 "  --meta-export FILE  export a function-metadata database\n"
+                 "                    (JSON-lines 'dc-funcmeta' v1: resig masked\n"
+                 "                    patterns + recovered names + addr/size)\n"
+                 "                    for every non-fallback-named function.\n"
+                 "                    Runs on ELF/--image inputs over the final\n"
+                 "                    naming state, and with --reproj over the\n"
+                 "                    database's function names. Composes with\n"
+                 "                    --list/--func/--all like --sig-build\n"
+                 "  --meta-import FILE  apply a --meta-export database to this\n"
+                 "                    input: resig signature matches fill\n"
+                 "                    synthesized sub_*/entry fallbacks only\n"
+                 "                    (symbol/DWARF/--load/--rename/--sig names\n"
+                 "                    win). Equal-score matches with different\n"
+                 "                    names at one address are skipped and\n"
+                 "                    counted; works on ELF/--image/--reproj\n"
                  "  --transitive      list reachable callees/callers instead of direct edges\n"
                  "  --func NAME|ADDR  decompile one function (name, 0xADDR, or decimal)\n"
                  "  --all             decompile every function symbol\n"
@@ -565,6 +620,8 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     std::string sigPath;
     std::string sigBuildPath;
     bool sigBuildBinary = false;
+    std::string metaExportPath;
+    std::string metaImportPath;
     std::string reprojPath;
     std::string reprojInfoPath;
     std::string reprojSearchPath;
@@ -1191,6 +1248,13 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
             }
         } else if (arg == "--sig-build-binary") {
             sigBuildBinary = true;
+        } else if (arg.rfind("--meta-", 0) == 0) {
+            // --meta-export/--meta-import share one helper (keeps this
+            // chain under MSVC's nested-block limit — see
+            // parseMetaFlag).
+            if (!parseMetaFlag(arg, argv, i, argc, metaExportPath,
+                               metaImportPath, exitCode))
+                return false;
         } else if (arg == "--reproj") {
             if (i + 1 >= argc) {
                 std::cerr << "error: --reproj requires a file path\n";
@@ -1442,6 +1506,8 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.sigPath = sigPath;
     opt.sigBuildPath = sigBuildPath;
     opt.sigBuildBinary = sigBuildBinary;
+    opt.metaExportPath = metaExportPath;
+    opt.metaImportPath = metaImportPath;
     opt.reprojPath = reprojPath;
     opt.reprojInfoPath = reprojInfoPath;
     opt.reprojSearchPath = reprojSearchPath;

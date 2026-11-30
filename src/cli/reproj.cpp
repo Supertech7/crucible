@@ -597,9 +597,11 @@ int runReprojInfo(const std::string& path) {
 // User/Debug analyst names always win and even Auto (real symbol) names
 // are never touched — the fallback gate excludes them first.
 // functions.name is updated only when it is itself a fallback spelling,
-// keeping the row consistent with the symbol table.
-void applySigHitNamesToDb(dc::ReprojDb& db,
-                          const std::vector<SigHit>& hits) {
+// keeping the row consistent with the symbol table. Returns the number
+// of symbols actually upserted.
+size_t applySigHitNamesToDb(dc::ReprojDb& db,
+                            const std::vector<SigHit>& hits) {
+    size_t applied = 0;
     std::unordered_set<std::string> used;
     for (const SigHit& h : hits) {
         const std::string& name = h.name;
@@ -622,6 +624,7 @@ void applySigHitNamesToDb(dc::ReprojDb& db,
         sym.src = top.src;
         sym.ord = top.ord;
         if (!db.upsertSymbol(sym)) continue;
+        ++applied;
         auto fn = db.getFunction(h.addr);
         if (fn && fn->has_value() &&
             isSigFallbackName((*fn)->name, h.addr)) {
@@ -629,6 +632,7 @@ void applySigHitNamesToDb(dc::ReprojDb& db,
             (void)db.upsertFunction(**fn);
         }
     }
+    return applied;
 }
 
 // Shared --reproj core: fingerprint gate -> import (skipped on match) ->
@@ -694,6 +698,28 @@ int reprojBuildCore(const CliOptions& opt, const dc::BinaryImage& img,
             return 1;
         }
         sigHits = std::move(*hits);
+    }
+
+    // --meta-import FILE: function-metadata DB (metadb.cpp) — same
+    // Sig-priority db application as --sig, plus the equal-score
+    // different-name ambiguity gate (filtered inside
+    // runMetaImportMatch). Names land only when this invocation runs
+    // the analysis, same rule as --sig.
+    MetaImportOutcome metaOutcome;
+    size_t metaRenamed = 0;
+    const bool metaRequested = !opt.metaImportPath.empty();
+    if (metaRequested) {
+        std::unique_ptr<SigCandidateView> metaView;
+        const ProgramView* metaMatchView = &view;
+        if (discovered && !discovered->empty()) {
+            metaView =
+                std::make_unique<SigCandidateView>(view, *discovered);
+            metaMatchView = metaView.get();
+        }
+        const int metaRc =
+            runMetaImportMatch(opt.metaImportPath, *metaMatchView,
+                               metaOutcome);
+        if (metaRc != 0) return metaRc;
     }
 
     bool skipImport = false;
@@ -813,10 +839,25 @@ int reprojBuildCore(const CliOptions& opt, const dc::BinaryImage& img,
         // --sig names land only on a database this invocation just
         // analyzed (see the sigRequested comment above).
         if (sigRequested) applySigHitNamesToDb(db, sigHits);
+        if (metaRequested) {
+            metaRenamed = applySigHitNamesToDb(db, metaOutcome.hits);
+        }
     }
     const int rc = printTableCounts(db);
     if (sigRequested) {
         printSigMatchesAny(opt.sigPath, sigCorpus, sigHits, view.arch());
+    }
+    if (metaRequested) {
+        printMetaMatchReport(opt.metaImportPath, metaOutcome.corpus,
+                             metaOutcome.hits, metaOutcome.ambiguous,
+                             metaRenamed, view.arch());
+    }
+    // --meta-export FILE with --reproj: export the database's learned
+    // function names (analyst renames included) as a dc-funcmeta DB.
+    if (!opt.metaExportPath.empty()) {
+        const int metaRc =
+            runMetaExportFromDb(db, view, opt.metaExportPath);
+        if (metaRc != 0) return metaRc;
     }
     return rc;
 }

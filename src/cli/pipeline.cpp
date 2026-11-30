@@ -286,6 +286,23 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx) {
         ctx.sigHits = std::move(*hits);
     }
 
+    // --meta-import FILE: function-metadata DB (dc-funcmeta JSON lines,
+    // metadb.cpp). Same slot and same fallback-only rename rule as
+    // --sig; runs after it so --sig names win ties for remaining
+    // fallbacks. --reproj defers to reprojBuildCore, which applies
+    // matches at Sig priority inside the database (mirroring --sig).
+    if (!opt.metaImportPath.empty() && opt.reprojPath.empty()) {
+        MetaImportOutcome mo;
+        const int metaRc = runMetaImportMatch(opt.metaImportPath, *elf, mo);
+        if (metaRc != 0) return metaRc;
+        ctx.metaRenamed =
+            applySigHitNames(mo.hits, functions, discovered, &*elf);
+        ctx.metaImportPath = opt.metaImportPath;
+        ctx.metaCorpus = std::move(mo.corpus);
+        ctx.metaHits = std::move(mo.hits);
+        ctx.metaAmbiguous = mo.ambiguous;
+    }
+
     // Heuristic `main` naming for stripped _start images: detects the single
     // function whose address _start materializes into a0 before calling
     // __libc_start_main. Runs before the sys_* pass so this more specific
@@ -523,6 +540,15 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     {
         const int sigBuildRc = runSigBuildExport(opt, *elf);
         if (sigBuildRc != 0) return sigBuildRc;
+    }
+
+    // --meta-export FILE: function-metadata DB over the post-naming
+    // function list (metadb.cpp). --reproj exports from the database's
+    // own function names inside reprojBuildCore instead, so guard it
+    // out here exactly like the --sig deferral above.
+    if (opt.reprojPath.empty()) {
+        const int metaRc = runMetaExport(opt, *elf, functions);
+        if (metaRc != 0) return metaRc;
     }
 
     if (list) {
@@ -1894,6 +1920,11 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         printSigMatchesAny(opt.sigPath, *ctx.sigCorpusAny, ctx.sigHits,
                            elf->arch());
     }
+    if (ctx.metaCorpus) {
+        printMetaMatchReport(ctx.metaImportPath, *ctx.metaCorpus,
+                             ctx.metaHits, ctx.metaAmbiguous, ctx.metaRenamed,
+                             elf->arch());
+    }
     std::cerr << ctx.langInfo.hint << "\n";
     return failures == 0 ? 0 : 1;
 }
@@ -1938,6 +1969,8 @@ static std::string contextKey(const CliOptions& opt) {
     contextKeyStamp(key, opt.retypesPath);
     contextKeyAdd(key, opt.sigPath);
     contextKeyStamp(key, opt.sigPath);
+    contextKeyAdd(key, opt.metaImportPath);
+    contextKeyStamp(key, opt.metaImportPath);
     for (const auto& [o, n] : opt.renames) {
         contextKeyAdd(key, o);
         contextKeyAdd(key, n);
@@ -2103,6 +2136,22 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
             return runSarifExport(opt);
         }
         return 0;
+    }
+
+    // --meta-export/--meta-import only take effect on the decompile /
+    // --reproj paths; combined with a standalone mode that returns
+    // before either runs, they would be silently ignored — reject.
+    if (!opt.metaExportPath.empty() || !opt.metaImportPath.empty()) {
+        if (!opt.sarifInOps.empty() || !opt.sarifOutOps.empty() ||
+            !opt.reprojInfoPath.empty() || !opt.reprojExportDb.empty() ||
+            !opt.reprojSearchPath.empty() || !opt.dbOps.empty() ||
+            !opt.diffPathA.empty() || !opt.diffPathB.empty()) {
+            std::cerr << "error: --meta-export/--meta-import cannot be "
+                         "combined with standalone modes (--sarif-in/"
+                         "--sarif-out/--reproj-info/--reproj-export/"
+                         "--reproj-search/--db-*/--diff)\n";
+            return 2;
+        }
     }
 
     // --reproj-info FILE is a standalone database query: it needs no ELF
