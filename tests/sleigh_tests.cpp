@@ -9,6 +9,7 @@
 
 #include "dc/sleigh.hpp"
 #include "dc/sla.hpp"
+#include "dc/sla_decode.hpp"
 
 #include "miniz.h"  // mz_compress2 — builds the synthetic .sla fixture
 
@@ -3038,6 +3039,432 @@ void testSlaRejections() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// .sla DECODE fixture (dc/sla_decode.hpp)
+// ---------------------------------------------------------------------------
+//
+// A second synthetic packed spec that exercises the full decode path:
+// symbol_table scopes + symbol heads/bodies, operand/varnode/value
+// symbols, two subtable decision trees (terminal pattern pairs),
+// constructors carrying construct_tpl p-code (op_tpl/varnode_tpl/
+// const_tpl: real/spaceid/handle), a MULTIEQUAL build directive that
+// inlines a subtable operand's template, and tokenfield pattern
+// expressions feeding p-code operands.
+//
+// ISA shape (all patterns are a single 32-bit mask/val word):
+//   insn 0x11223344 -> ctor "addi": dst = src + imm   (INT_ADD)
+//   insn 0x55667788 -> ctor "addx": dst = src - imm   (INT_SUB)
+// "imm" is operand 2 of both ctors: an operand_sym whose subsym is the
+// "immop" subtable; its ctor produces a const-space handle whose offset
+// is a tokenfield extract of instruction byte 3.
+//
+// Element/attribute ids below mirror slaformat.cc (same tables as
+// sla_decode.cpp's anonymous namespace).
+
+namespace sla_dec {
+
+constexpr uint32_t kConstReal = 1, kVarnodeTpl = 2, kConstSpaceId = 3,
+                   kConstHandle = 4, kOpTpl = 5, kMaskWord = 6,
+                   kPatBlock = 7, kPrint = 8, kPair = 9, kNull = 11,
+                   kTokenField = 27, kOperandSym = 13,
+                   kOperandSymHead = 14, kOper = 15, kDecision = 16,
+                   kOpPrint = 17, kInstructPat = 18, kConstructor = 20,
+                   kConstructTpl = 21, kScope = 22, kVarnodeSym = 23,
+                   kVarnodeSymHead = 24, kHandleTpl = 30, kIntb = 58,
+                   kValueSym = 39, kValueSymHead = 40, kSubtableSym = 71,
+                   kSubtableSymHead = 72;
+
+constexpr uint32_t kAVal = 2, kAId = 3, kASpace = 4, kAS = 5,
+                   kAOff = 6, kACode = 7, kAMask = 8, kAIndex = 9,
+                   kANonzero = 10, kAPiece = 11, kAName = 12,
+                   kAScope = 13, kAStartBit = 14, kASize = 15,
+                   kAMinLen = 18, kAParent = 22, kASubsym = 23,
+                   kALength = 26, kAShift = 29, kAEndBit = 30,
+                   kASignBit = 31, kAEndByte = 32, kAStartByte = 33,
+                   kABigEndian = 35, kAScopeSize = 45, kASymbolSize = 46,
+                   kANumCt = 53;
+
+// Symbol ids used by the fixture.
+constexpr uint32_t kSymInstruction = 100, kSymDst = 101, kSymSrc = 102,
+                   kSymImm = 103, kSymRD = 110, kSymRS = 111,
+                   kSymImmop = 200, kSymIv = 201, kSymImmval = 210;
+constexpr int64_t kRegsSpace = 2;        // "regs" space unique number
+constexpr int64_t kUniqueSpace = 0x2000; // "unique" space unique number
+
+// const_tpl leaf emitters (children of varnode_tpl/handle_tpl).
+inline void ctReal(SlaWriter& w, uint64_t v) {
+    w.open(kConstReal); w.attrU(kAVal, v); w.close(kConstReal);
+}
+inline void ctSpace(SlaWriter& w, int64_t uniq) {
+    w.open(kConstSpaceId); w.attrSpaceIdx(kASpace, (uint64_t)uniq);
+    w.close(kConstSpaceId);
+}
+// HANDLE const: operand-state index + V_* selector (V_OFFSET = 1).
+inline void ctHandle(SlaWriter& w, int64_t idx, int64_t sel) {
+    w.open(kConstHandle); w.attrS(kAVal, idx); w.attrS(kAS, sel);
+    w.close(kConstHandle);
+}
+// varnode_tpl: space const + offset const + size const.
+inline void vnTpl(SlaWriter& w, int64_t spaceUniq, int64_t handleIdx,
+                  uint64_t realOff, uint64_t sizeBytes, bool useHandle) {
+    w.open(kVarnodeTpl);
+    ctSpace(w, spaceUniq);
+    if (useHandle) ctHandle(w, handleIdx, 1 /*V_OFFSET*/);
+    else ctReal(w, realOff);
+    ctReal(w, sizeBytes);
+    w.close(kVarnodeTpl);
+}
+
+// op_tpl: attr code; children = [varnode_tpl out | null] + input tpls.
+// `emit` is a lambda appending the child elements in order.
+template <typename F>
+inline void opTpl(SlaWriter& w, int opcode, bool hasOut, F&& emit) {
+    w.open(kOpTpl); w.attrU(kACode, (uint64_t)opcode); emit();
+    w.close(kOpTpl);
+    (void)hasOut;
+}
+
+// A mask/val word pair inside pat_block.
+inline void maskWord(SlaWriter& w, uint32_t mask, uint32_t val) {
+    w.open(kMaskWord); w.attrU(kAMask, mask); w.attrU(kAVal, val);
+    w.close(kMaskWord);
+}
+// instruct_pat -> pat_block with one full-word mask/val (or nonzero=0
+// always-match when maskVal is nullptr).
+inline void instructPatWord(SlaWriter& w, uint32_t word) {
+    w.open(kInstructPat);
+    w.open(kPatBlock); w.attrS(kAOff, 0); w.attrS(kANonzero, 1);
+    maskWord(w, 0xffffffffu, word);
+    w.close(kPatBlock);
+    w.close(kInstructPat);
+}
+inline void instructPatAlways(SlaWriter& w) {
+    w.open(kInstructPat);
+    w.open(kPatBlock); w.attrS(kAOff, 0); w.attrS(kANonzero, 0);
+    w.close(kPatBlock);
+    w.close(kInstructPat);
+}
+
+// tokenfield pattern expression: byte 3, bits [7:0], no sign, LE flag
+// irrelevant for a 1-byte field.
+inline void tokenFieldByte3(SlaWriter& w) {
+    w.open(kTokenField);
+    w.attrS(kAStartByte, 3); w.attrS(kAEndByte, 3);
+    w.attrS(kAStartBit, 0); w.attrS(kAEndBit, 7);
+    w.attrS(kAShift, 0);
+    w.attrB(kABigEndian, false); w.attrB(kASignBit, false);
+    w.close(kTokenField);
+}
+
+inline void symHead(SlaWriter& w, uint32_t elem, uint32_t id,
+                    const char* name) {
+    w.open(elem); w.attrU(kAId, id); w.attrU(kAScope, 1);
+    w.attrStr(kAName, name); w.close(elem);
+}
+
+}  // namespace sla_dec
+
+// Packed payload for the decode fixture (v3 raw wrap is enough — the
+// container layer is already covered by makeSlaPacked).
+std::string makeSlaPackedDecode() {
+    using namespace sla_dec;
+    SlaWriter w;
+    w.open(33);  // <sleigh>
+    w.attrS(34, 4);     // version = 4
+    w.attrB(35, false); // bigendian = false
+    w.attrS(36, 4);     // align = 4
+    w.attrU(37, 0);     // uniqbase
+    w.attrU(39, 0);     // uniqmask
+    w.attrU(40, 2);     // numsections
+    w.open(35); w.open(36); w.attrStr(12, "synthetic.sla");
+    w.close(36); w.close(35);
+    w.open(34);  // <spaces>
+    w.attrStr(41, "ram");
+    w.open(45); w.close(45);  // <space_other/>
+    w.open(37);  // <space> "ram" (unique 1)
+    w.attrStr(12, "ram"); w.attrS(9, 1); w.attrS(15, 8); w.attrS(43, 4);
+    w.close(37);
+    w.open(37);  // <space> "regs" (unique 2, register kind: no delay)
+    w.attrStr(12, "regs"); w.attrS(9, 2); w.attrS(15, 8); w.attrS(43, 8);
+    w.close(37);
+    w.open(46);  // <space_unique> "unique" (unique 0x2000)
+    w.attrStr(12, "unique"); w.attrS(9, 0x2000); w.attrS(15, 8);
+    w.attrS(43, 8);
+    w.close(46);
+    w.close(34);
+
+    w.open(38);  // <symbol_table>
+    w.attrU(kAScopeSize, 1);   // one scope
+    w.attrU(kASymbolSize, 9);  // nine symbol heads
+
+    // ---- scope: global (parent == id) ----
+    w.open(kScope);
+    w.attrU(kAId, 1); w.attrU(kAParent, 1); w.attrStr(kAName, "global");
+    w.close(kScope);
+
+    // ---- symbol heads ----
+    symHead(w, kSubtableSymHead, kSymInstruction, "instruction");
+    symHead(w, kOperandSymHead, kSymDst, "dst");
+    symHead(w, kOperandSymHead, kSymSrc, "src");
+    symHead(w, kOperandSymHead, kSymImm, "imm");
+    symHead(w, kVarnodeSymHead, kSymRD, "rD");
+    symHead(w, kVarnodeSymHead, kSymRS, "rS");
+    symHead(w, kSubtableSymHead, kSymImmop, "immop");
+    symHead(w, kOperandSymHead, kSymIv, "iv");
+    symHead(w, kValueSymHead, kSymImmval, "immval");
+
+    // ---- symbol bodies ----
+    // varnode_sym rD: regs space, offset 0x10, size 8.
+    w.open(kVarnodeSym); w.attrU(kAId, kSymRD);
+    w.attrSpaceIdx(kASpace, (uint64_t)kRegsSpace);
+    w.attrS(kAOff, 0x10); w.attrS(kASize, 8);
+    w.close(kVarnodeSym);
+    // varnode_sym rS: regs space, offset 0x18, size 8.
+    w.open(kVarnodeSym); w.attrU(kAId, kSymRS);
+    w.attrSpaceIdx(kASpace, (uint64_t)kRegsSpace);
+    w.attrS(kAOff, 0x18); w.attrS(kASize, 8);
+    w.close(kVarnodeSym);
+    // value_sym immval: tokenfield = insn byte 3.
+    w.open(kValueSym); w.attrU(kAId, kSymImmval);
+    tokenFieldByte3(w);
+    w.close(kValueSym);
+    // operand_sym dst/src/imm: localexp intb 0; subsym -> varnode/subtable.
+    auto operandSym = [&](uint32_t id, int hand, uint32_t subsym) {
+        w.open(kOperandSym); w.attrU(kAId, id);
+        w.attrS(kAIndex, hand); w.attrU(kASubsym, subsym);
+        w.open(kIntb); w.attrS(kAVal, 0); w.close(kIntb);
+        w.close(kOperandSym);
+    };
+    operandSym(kSymDst, 0, kSymRD);
+    operandSym(kSymSrc, 1, kSymRS);
+    operandSym(kSymImm, 2, kSymImmop);
+    operandSym(kSymIv, 0, kSymImmval);
+
+    // subtable "immop": one ctor "imm" + always-true decision.
+    w.open(kSubtableSym); w.attrU(kAId, kSymImmop); w.attrU(kANumCt, 1);
+    {   // ctor "imm": result handle = const space, offset = operand 0.
+        w.open(kConstructor); w.attrU(kAParent, kSymImmop);
+        w.attrS(kALength, 0);
+        w.open(kOper); w.attrU(kAId, kSymIv); w.close(kOper);
+        w.open(kPrint); w.attrStr(kAPiece, "imm"); w.close(kPrint);
+        w.open(kConstructTpl);
+        // result handle_tpl: space=const(0), size=4, ptroffset=HANDLE0/V_OFF
+        w.open(kHandleTpl);
+        ctSpace(w, 0); ctReal(w, 4); ctReal(w, 0);
+        ctHandle(w, 0, 1); ctReal(w, 0); ctReal(w, 0); ctReal(w, 0);
+        w.close(kHandleTpl);
+        // COPY unique_temp = imm   (unique-space varnode exercises temps)
+        opTpl(w, 1 /*COPY*/, true, [&] {
+            vnTpl(w, kUniqueSpace, -1, 0, 4, false);
+            vnTpl(w, 0, 0, 0, 4, true);
+        });
+        w.close(kConstructTpl);
+        w.close(kConstructor);
+    }
+    {   // immop decision: single always-true pair -> ctor 0
+        w.open(kDecision);
+        w.open(kPair); w.attrU(kAId, 0); instructPatAlways(w);
+        w.close(kPair);
+        w.close(kDecision);
+    }
+    w.close(kSubtableSym);
+
+    // subtable "instruction": two ctors + terminal decision on word0.
+    w.open(kSubtableSym); w.attrU(kAId, kSymInstruction);
+    w.attrU(kANumCt, 2);
+    // Shared operand triple: dst(0), src(1), imm(2).
+    auto ctorHead = [&](const char* name) {
+        w.open(kConstructor); w.attrU(kAParent, kSymInstruction);
+        w.attrS(kALength, 4);
+        w.open(kOper); w.attrU(kAId, kSymDst); w.close(kOper);
+        w.open(kOper); w.attrU(kAId, kSymSrc); w.close(kOper);
+        w.open(kOper); w.attrU(kAId, kSymImm); w.close(kOper);
+        w.open(kPrint); w.attrStr(kAPiece, name); w.close(kPrint);
+        w.open(kOpPrint); w.attrU(kAId, 0); w.close(kOpPrint);
+        w.open(kPrint); w.attrStr(kAPiece, " "); w.close(kPrint);
+        w.open(kOpPrint); w.attrU(kAId, 1); w.close(kOpPrint);
+        w.open(kPrint); w.attrStr(kAPiece, " "); w.close(kPrint);
+        w.open(kOpPrint); w.attrU(kAId, 2); w.close(kOpPrint);
+    };
+    {   // ctor 0 "addi": MULTIEQUAL(imm) ; dst = src + imm  (INT_ADD=19)
+        ctorHead("addi");
+        w.open(kConstructTpl);
+        opTpl(w, 60 /*MULTIEQUAL*/, false, [&] {
+            w.open(kNull); w.close(kNull);
+            vnTpl(w, 0, -1, 2 /*operand index*/, 4, false);
+        });
+        opTpl(w, 19 /*INT_ADD*/, true, [&] {
+            vnTpl(w, kRegsSpace, 0, 0, 8, true);   // dst = HANDLE0 offset
+            vnTpl(w, kRegsSpace, 1, 0, 8, true);   // src = HANDLE1 offset
+            vnTpl(w, 0, 2, 0, 4, true);             // imm = HANDLE2 offset
+        });
+        w.close(kConstructTpl);
+        w.close(kConstructor);
+    }
+    {   // ctor 1 "addx": MULTIEQUAL(imm) ; dst = src - imm  (INT_SUB=20)
+        ctorHead("addx");
+        w.open(kConstructTpl);
+        opTpl(w, 60, false, [&] {
+            w.open(kNull); w.close(kNull);
+            vnTpl(w, 0, -1, 2, 4, false);
+        });
+        opTpl(w, 20 /*INT_SUB*/, true, [&] {
+            vnTpl(w, kRegsSpace, 0, 0, 8, true);
+            vnTpl(w, kRegsSpace, 1, 0, 8, true);
+            vnTpl(w, 0, 2, 0, 4, true);
+        });
+        w.close(kConstructTpl);
+        w.close(kConstructor);
+    }
+    {   // instruction decision: terminal, two pattern pairs
+        w.open(kDecision);
+        w.open(kPair); w.attrU(kAId, 0);
+        instructPatWord(w, 0x11223344u); w.close(kPair);
+        w.open(kPair); w.attrU(kAId, 1);
+        instructPatWord(w, 0x55667788u); w.close(kPair);
+        w.close(kDecision);
+    }
+    w.close(kSubtableSym);
+    w.close(38);
+    w.close(33);
+    return w.out;
+}
+
+void testSlaDecodeSpec() {
+    const std::string packed = makeSlaPackedDecode();
+    std::vector<uint8_t> file = {'s', 'l', 'a', 3};
+    file.insert(file.end(), packed.begin(), packed.end());
+    auto r = dc::sleigh::parseSla(
+        std::string_view(reinterpret_cast<const char*>(file.data()),
+                         file.size()));
+    CHECK(r.ok);
+    if (!r) { std::fprintf(stderr, "sla decode fixture parse failed\n"); return; }
+    auto spec = dc::sleigh::decodeSlaSpec(r.value);
+    CHECK(spec.ok);
+    if (!spec.ok) {
+        std::fprintf(stderr, "decodeSlaSpec failed: %s\n",
+                     spec.error.c_str());
+        return;
+    }
+    const dc::sleigh::SlaDecodedSpec& s = spec.value;
+    CHECK(s.rootSubtable != nullptr);
+    CHECK(s.rootSubtable && s.rootSubtable->name == "instruction");
+    CHECK(s.rootSubtable && s.rootSubtable->ctors.size() == 2);
+    CHECK(s.rootSubtable && s.rootSubtable->hasDecision);
+    // Spaces: const(0), other(1), ram(1->overwritten? see note), regs(2),
+    // unique(0x2000). The ram/other unique-1 collision is a fixture
+    // artifact; lookups by 2 and 0x2000 are unambiguous.
+    CHECK(s.space(0) && s.space(0)->kind == dc::sleigh::SlaSpaceKind::Const);
+    CHECK(s.space(2) && s.space(2)->kind == dc::sleigh::SlaSpaceKind::Register);
+    CHECK(s.space(0x2000) &&
+          s.space(0x2000)->kind == dc::sleigh::SlaSpaceKind::Unique);
+
+    // ---- instruction 1: 0x11223344 -> "addi" ----
+    {
+        uint8_t bytes[4] = {0x11, 0x22, 0x33, 0x44};
+        dc::sleigh::SlaInsnInput in;
+        in.bytes = std::span<const uint8_t>(bytes, 4);
+        in.pc = 0x1000;
+        auto d = dc::sleigh::decodeSlaInstruction(s, in);
+        CHECK(d.ok);
+        if (!d.ok) {
+            std::fprintf(stderr, "decode insn1 failed: %s\n",
+                         d.error.c_str());
+        } else {
+            const auto& di = d.value;
+            CHECK(di.length == 4);
+            CHECK(di.ctor && di.ctor->operands.size() == 3);
+            CHECK(di.mnemonic.find("addi") != std::string::npos);
+            // Emitted p-code: [COPY tmp=imm (MULTIEQUAL inline),
+            //                    INT_ADD dst = src + imm]
+            CHECK(di.ops.size() == 2);
+            if (di.ops.size() == 2) {
+                CHECK(di.ops[0].opcode == 1);    // COPY
+                CHECK(di.ops[0].out.spaceUnique == 0x2000);
+                CHECK(di.ops[1].opcode == 19);   // INT_ADD
+                CHECK(di.ops[1].hasOutput);
+                CHECK(di.ops[1].out.spaceUnique == 2);
+                CHECK(di.ops[1].out.offset == 0x10);
+                CHECK(di.ops[1].out.size == 8);
+                CHECK(di.ops[1].in.size() == 2);
+                CHECK(di.ops[1].in[0].spaceUnique == 2);
+                CHECK(di.ops[1].in[0].offset == 0x18);
+                CHECK(di.ops[1].in[1].spaceUnique == 0);
+                CHECK(di.ops[1].in[1].offset == 0x44);  // byte3 = 68
+                CHECK(di.ops[1].in[1].size == 4);
+            }
+            // Lift to IR.
+            auto lr = dc::sleigh::liftSlaPcode(s, di, 0x1000, di.length);
+            CHECK(lr.ok);
+            CHECK(lr.insn.stmts.size() == 2);
+            CHECK(lr.insn.term.kind == dc::TermKind::Fall);
+            if (lr.insn.stmts.size() == 2) {
+                const dc::Stmt& s0 = lr.insn.stmts[0];
+                const dc::Stmt& s1 = lr.insn.stmts[1];
+                // s0: temp = Imm(68)
+                CHECK(s0.dst >= dc::sleigh::kSlaTempRegBase &&
+                      s0.dst < dc::sleigh::kSlaTempRegBase + 0x1000);
+                CHECK(s0.value && s0.value->kind == dc::Expr::Kind::Imm);
+                CHECK(s0.value && s0.value->imm == 0x44);
+                // s1: rD-reg = Add(rS-reg, Imm(68))
+                CHECK(s1.value && s1.value->kind == dc::Expr::Kind::Bin);
+                if (s1.value && s1.value->kind == dc::Expr::Kind::Bin) {
+                    CHECK(s1.value->binOp == dc::BinOp::Add);
+                    CHECK(s1.value->lhs &&
+                          s1.value->lhs->kind == dc::Expr::Kind::Reg);
+                    CHECK(s1.value->rhs &&
+                          s1.value->rhs->kind == dc::Expr::Kind::Imm &&
+                          s1.value->rhs->imm == 0x44);
+                    CHECK(s1.dst >= dc::sleigh::kSlaRegIdBase &&
+                          s1.dst < dc::sleigh::kSlaRegIdBase + 0x1000);
+                }
+            }
+        }
+    }
+
+    // ---- instruction 2: 0x55667788 -> "addx" (INT_SUB) ----
+    {
+        uint8_t bytes[4] = {0x55, 0x66, 0x77, 0x88};
+        dc::sleigh::SlaInsnInput in;
+        in.bytes = std::span<const uint8_t>(bytes, 4);
+        in.pc = 0x2000;
+        auto d = dc::sleigh::decodeSlaInstruction(s, in);
+        CHECK(d.ok);
+        if (d.ok) {
+            const auto& di = d.value;
+            CHECK(di.ctor && di.mnemonic.find("addx") !=
+                                 std::string::npos);
+            CHECK(di.ops.size() == 2);
+            if (di.ops.size() == 2) {
+                CHECK(di.ops[1].opcode == 20);   // INT_SUB
+                CHECK(di.ops[1].in[1].offset == 0x88);  // byte3 = 136
+            }
+            auto lr = dc::sleigh::liftSlaPcode(s, di, 0x2000, di.length);
+            CHECK(lr.ok);
+            if (lr.insn.stmts.size() == 2 &&
+                lr.insn.stmts[1].value &&
+                lr.insn.stmts[1].value->kind == dc::Expr::Kind::Bin) {
+                CHECK(lr.insn.stmts[1].value->binOp == dc::BinOp::Sub);
+            } else {
+                CHECK(false);
+            }
+        } else {
+            std::fprintf(stderr, "decode insn2 failed: %s\n",
+                         d.error.c_str());
+        }
+    }
+
+    // ---- non-matching bytes fail to resolve ----
+    {
+        uint8_t bytes[4] = {0xde, 0xad, 0xbe, 0xef};
+        dc::sleigh::SlaInsnInput in;
+        in.bytes = std::span<const uint8_t>(bytes, 4);
+        in.pc = 0x3000;
+        auto d = dc::sleigh::decodeSlaInstruction(s, in);
+        CHECK(!d.ok);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3075,6 +3502,7 @@ int main() {
     testCspecPointerSizeCheck();
     testSlaReader();
     testSlaRejections();
+    testSlaDecodeSpec();
 
     if (failures == 0) {
         std::printf("sleigh_tests: all checks passed\n");

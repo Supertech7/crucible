@@ -57,6 +57,7 @@
 #include "dc/plugin.hpp"
 #include "dc/sleigh.hpp"
 #include "dc/sla.hpp"
+#include "dc/sla_decode.hpp"
 #include "dc/x64_interp.hpp"
 
 #include <atomic>
@@ -836,7 +837,9 @@ int runImagePipeline(const CliOptions& opt,
     // MUST outlive every backendFor() call below (all pipeline work,
     // including worker-thread builds, happens inside this function).
     std::unique_ptr<dc::sleigh::SleighSpec> sleighSpec;
+    std::unique_ptr<dc::sleigh::SlaDecodedSpec> slaSpec;
     std::unique_ptr<dc::IArchBackend> sleighBackend;
+    bool slaFileHandled = false;
     if (!opt.sleighCspecPath.empty() && opt.sleighPath.empty()) {
         std::cerr << "error: --sleigh-cspec requires --sleigh\n";
         return 2;
@@ -847,10 +850,9 @@ int runImagePipeline(const CliOptions& opt,
                          "defines the architecture)\n";
             return 2;
         }
-        // Compiled .sla spec: the text parser rejects it up front, but
-        // the dc_sleigh .sla reader (dc/sla.hpp) can still inventory the
-        // file. Report what was parsed, then stop — p-code decode/lift
-        // from the packed element stream is not implemented yet.
+        // Compiled .sla spec: inventory via the packed-element reader,
+        // then decode constructors/decision trees/p-code templates via
+        // dc/sla_decode.hpp and run the pipeline through SlaBackend.
         {
             std::ifstream slaProbe(opt.sleighPath, std::ios::binary);
             char magic[4] = {};
@@ -864,12 +866,85 @@ int runImagePipeline(const CliOptions& opt,
                               << "\n";
                     return 1;
                 }
+                auto decRes = dc::sleigh::decodeSlaSpec(*slaRes);
+                if (!decRes) {
+                    std::cerr << "error: --sleigh " << opt.sleighPath
+                              << ": .sla decode — " << decRes.error << "\n";
+                    return 1;
+                }
+                slaSpec = std::make_unique<dc::sleigh::SlaDecodedSpec>(
+                    std::move(decRes.value));
+                const auto& ds = *slaSpec;
+                // Inventory: spaces, symbol-kind histogram, subtable
+                // constructor counts, and a p-code op histogram over all
+                // main templates.
+                size_t nCtors = 0, nOps = 0, nSubtables = 0;
+                std::unordered_map<int, size_t> opHist;
+                for (const auto& s : ds.symbols) {
+                    if (s.kind == dc::sleigh::SlaSymKind::Subtable) {
+                        ++nSubtables;
+                        nCtors += s.ctors.size();
+                        for (const auto& c : s.ctors)
+                            if (c.hasTempl) {
+                                nOps += c.templ.ops.size();
+                                for (const auto& o : c.templ.ops)
+                                    ++opHist[o.opcode];
+                            }
+                    }
+                }
                 std::cerr << "sleigh: " << opt.sleighPath << ": "
-                          << slaRes->describe()
-                          << " — p-code decode not yet supported\n";
-                return 1;
+                          << slaRes->describe() << "\n"
+                          << "sleigh-sla: " << ds.spaces.size() << " spaces, "
+                          << ds.symbols.size() << " symbols ("
+                          << nSubtables << " subtables, " << nCtors
+                          << " constructors, " << nOps << " p-code ops)\n";
+                // Constructor listing (first 40).
+                size_t shown = 0;
+                for (const auto& s : ds.symbols) {
+                    if (s.kind != dc::sleigh::SlaSymKind::Subtable)
+                        continue;
+                    for (size_t ci = 0; ci < s.ctors.size(); ++ci) {
+                        if (shown >= 40) break;
+                        const auto& c = s.ctors[ci];
+                        std::cerr << "  " << s.name << "[" << ci << "]: "
+                                  << c.operands.size() << " operands, min "
+                                  << c.minLength << " bytes, "
+                                  << (c.hasTempl ? c.templ.ops.size() : 0)
+                                  << " ops, " << c.named.size()
+                                  << " named sections\n";
+                        ++shown;
+                    }
+                    if (shown >= 40) break;
+                }
+                if (nCtors > shown)
+                    std::cerr << "  ... " << (nCtors - shown)
+                              << " more constructors\n";
+                // Top p-code opcodes.
+                std::vector<std::pair<int, size_t>> tops(opHist.begin(),
+                                                      opHist.end());
+                std::sort(tops.begin(), tops.end(),
+                          [](const auto& a, const auto& b) {
+                              return a.second > b.second;
+                          });
+                std::cerr << "sleigh-sla p-code op histogram:";
+                for (size_t i = 0; i < tops.size() && i < 12; ++i) {
+                    const char* nm = dc::sleigh::SlaDecodedSpec::pcodeOpName(
+                        tops[i].first);
+                    std::cerr << " " << (nm ? nm : "?") << "=" << tops[i].second;
+                }
+                std::cerr << "\n";
+                std::cerr << "sleigh-sla: lift covers the int/float/call/"
+                             "branch p-code subset; unsupported ops and "
+                             "delay-slot/cross-build/context-commit "
+                             "directives decode to diagnostics/opaque "
+                             "markers\n";
+                sleighBackend = dc::sleigh::makeSlaBackend(*slaSpec);
+                dc::registerArchBackend(ArchId::SLEIGH, *sleighBackend);
+                slaFileHandled = true;
+                // Fall through to the normal image load + decompile.
             }
         }
+        if (!slaFileHandled) {
         auto specRes = opt.sleighCspecPath.empty()
             ? dc::sleigh::parseSleighSpecFile(opt.sleighPath)
             : dc::sleigh::parseSleighSpecFileWithCspec(
@@ -891,6 +966,7 @@ int runImagePipeline(const CliOptions& opt,
                   << (sleighSpec->hasCspec ? " +cspec" : "") << ", "
                   << (sleighSpec->bigEndian ? "big" : "little")
                   << "-endian " << sleighSpec->addrBits << "-bit\n";
+        }
     }
 
     // ---- load: generic image dispatcher (ELF32 included — --image on an

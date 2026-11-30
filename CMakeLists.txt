@@ -2468,6 +2468,7 @@ add_library(dc_sleigh STATIC
     libs/dc_sleigh/src/sleigh.cpp
     libs/dc_sleigh/src/sleigh_backend.cpp
     libs/dc_sleigh/src/sla.cpp
+    libs/dc_sleigh/src/sla_decode.cpp
     libs/dc_sleigh/third_party/miniz/miniz.c
     libs/dc_sleigh/third_party/miniz/miniz_tinfl.c
     libs/dc_sleigh/third_party/miniz/miniz_tdef.c)
