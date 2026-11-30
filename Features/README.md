@@ -160,8 +160,11 @@ decompiler/
 ### Prerequisites
 
 - **CMake** 3.25+
-- **Ninja** generator
-- **C++20 compiler**: `g++` (MinGW on Windows) or MSVC
+- **Ninja** or Make generator
+- **C++20 compiler**: `g++`/`clang++` (MinGW on Windows) or MSVC —
+  Linux builds are fully supported (WSL2-verified: whole suite green
+  incl. the `dc_ptrace_smoke` live ptrace test; `re-gui`/`re-headless`
+  remain Windows-only)
 - **Python 3** (required to generate the test fixture and run the differential test)
 - **gcc/g++** (optional; required only for the `differential` test, skipped otherwise with CTest return code 77)
 

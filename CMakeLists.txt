@@ -1701,6 +1701,16 @@ add_test(NAME dc_fuzz_smoke
     COMMAND dc_fuzz --iterations 200 --seed 1 --max-len 65536)
 set_tests_properties(dc_fuzz_smoke PROPERTIES TIMEOUT 120)
 
+# The in-process decompile watchdog (FUZZ_DECOMP_TIMEOUT_MS, default
+# 5000 ms) fires on real hangs only, but unoptimized (-O0/Debug/empty
+# CMAKE_BUILD_TYPE) builds decompile ~4x slower — one corpus mutant
+# legitimately exceeds 5 s there while finishing fine in Release.
+# Raise the watchdog on non-Release configs; Release keeps 5000.
+if(NOT CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
+    set_tests_properties(dc_fuzz_smoke PROPERTIES
+        ENVIRONMENT "FUZZ_DECOMP_TIMEOUT_MS=30000")
+endif()
+
 # --retypes-out round-trip + --diff BSim report CLI checks. Hand-encodes a
 # .retypes archive in-test (no fixture file needed), verifies export ->
 # re-import fidelity and self/stripped diff matches. Needs both the
@@ -2157,6 +2167,10 @@ add_test(NAME dc_fuzz_smoke_corpus
     COMMAND dc_fuzz --iterations 1200 --seed 7 --max-len 65536
             --corpus-dir ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus)
 set_tests_properties(dc_fuzz_smoke_corpus PROPERTIES TIMEOUT 600)
+if(NOT CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
+    set_tests_properties(dc_fuzz_smoke_corpus PROPERTIES
+        ENVIRONMENT "FUZZ_DECOMP_TIMEOUT_MS=30000")
+endif()
 
 # ===========================================================================
 # dc_fuzz coverage extension round 2: tests/fuzz/fuzz_driver.cpp now also
@@ -2180,6 +2194,10 @@ add_test(NAME dc_fuzz_smoke_corpus_deep
     COMMAND dc_fuzz --iterations 500 --seed 11 --max-len 65536
             --corpus-dir ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus)
 set_tests_properties(dc_fuzz_smoke_corpus_deep PROPERTIES TIMEOUT 300)
+if(NOT CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
+    set_tests_properties(dc_fuzz_smoke_corpus_deep PROPERTIES
+        ENVIRONMENT "FUZZ_DECOMP_TIMEOUT_MS=30000")
+endif()
 
 # ===========================================================================
 # RV32 execution differential test (Features/SLEIGH_DECISION.md oracle):

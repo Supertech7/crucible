@@ -18,13 +18,27 @@ log see `Features/README.md` (architecture deep-dive) and `BUG_FIXES.md`
 ## 1. Requirements and building
 
 - Windows: Visual Studio 2022+ build tools (MSVC), CMake ≥ 3.20, Ninja.
+- Linux: GCC/Clang with C++20 support (verified on g++ 15 / WSL2),
+  CMake ≥ 3.20, Make or Ninja. The CLI, engine, `re-collab`,
+  `re-server` (plaintext; `--tls` is Windows Schannel only),
+  `re-siggen`, and `re-headless` build — `re-headless` itself is
+  Windows-only (`CreateProcessW`), as is `re-gui` (Qt, `DC_GUI` off
+  by default on non-Windows). The ptrace debugger backend and the
+  `dc_ptrace_smoke` test are Linux-only.
 - The codebase is C++20 and self-contained — no third-party libraries.
-- Python 3 is needed only to *generate* test fixtures, not to run the tool.
+- Python 3 is needed only to *generate* test fixtures and run some
+  ctest checks, not to run the tool.
 
 ```powershell
 cmake -S . -B build-msvc -G Ninja
 cmake --build build-msvc
 ctest --test-dir build-msvc          # 265 tests
+```
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build                # 267 tests (dc_ptrace_smoke is Linux-only)
 ```
 
 The binary is `build-msvc/riscv-decomp.exe`. Test fixture:
