@@ -24,7 +24,7 @@ log see `Features/README.md` (architecture deep-dive) and `BUG_FIXES.md`
 ```powershell
 cmake -S . -B build-msvc -G Ninja
 cmake --build build-msvc
-ctest --test-dir build-msvc          # 264 tests
+ctest --test-dir build-msvc          # 265 tests
 ```
 
 The binary is `build-msvc/riscv-decomp.exe`. Test fixture:
@@ -151,6 +151,8 @@ candidate; unresolvable sites appear as `?indirect?` nodes.
 | `--sarif FILE` | Run the normal decompile pipeline, then write a SARIF 2.1.0 report. v1 findings: `decompile-failed` (error — functions `buildFunction` rejected) and `high-entropy-region` (warning — same `scanEntropy` data as `--entropy`). Function stats go to `run.properties`. Implies whole-program selection; conflicts with standalone modes and `--gdb`. |
 | `--sarif-in REPORT.sarif DB.reproj` | Import a SARIF 2.1.0 report into an existing `.reproj` (repeatable, standalone — no ELF needed). Address-based results (`properties.address`, `physicalLocation.address`) become structured `findings` rows **and** `[sarif:<ruleId>] level: message` eol comments (display fallback for the GUI Findings dock); line-only source results are skipped with a count. Idempotent — prior `sarif`-sourced findings/comments are cleared first; the whole import is one undoable `"sarif import"` transaction. |
 | `--sarif-out DB.reproj OUT.sarif` | Export a `.reproj` database's `findings` table as a SARIF 2.1.0 report (repeatable, standalone — no ELF needed; works on databases built by either the ELF or `--image` pipeline). One result per findings row: `ruleId`, `level` (remapped onto the SARIF `none`/`note`/`warning`/`error` enum, original kept in `properties.dcLevel` when remapped), `message.text`, `artifactLocation.uri`, and the address as both `properties.address` and `physicalLocation.address.address` — so `--sarif-in` → `--sarif-out` round-trips every addressed finding. `properties` carries the stored props bag verbatim (`fingerprints`/`partialFingerprints` return to their SARIF top-level homes) plus `function`/`functionAddress` of the containing function and `findingId`/`src` provenance. Unanchored rows (no address, no uri) still export — with no `locations` and a `properties.note` — rather than being dropped. Composes with `--sarif-in` in one invocation (imports run first). |
+| `--meta-export DB.reproj OUT.db` | Export learned function names+signatures to a `dc-funcmeta` v1 JSON-lines file (standalone — works on `.reproj` databases incl. analyst renames). One record per function: `{name, addr, size, arch, crc, pat, mask}` where `pat`/`mask` are the resig masked byte-pattern (build-dependent immediates wildcarded), so signatures survive recompilation. Only non-fallback names are exported; functions too small for a stable pattern are skipped and counted. |
+| `--meta-import DB.db` | Import a `dc-funcmeta` database on any decompile path (`--image`, `.reproj` core): functions whose resig signature matches a DB entry get the DB name — but only as a **fallback rename** (synthesized `sub_*`/`entry` names upgrade; symbol/DWARF/`--rename`/`--sig` names always win). Runs after `--sig`. Equal-top-score matches with different names are dropped as ambiguous and counted; a strictly-higher-score match applies (same trust model as `--sig`). Match report prints as `meta:` lines on stderr. |
 
 ### Emulation
 
@@ -211,7 +213,7 @@ query surface `search`, `objects`, `strings`, `fid`, `refs`, `path`,
 | Method | Params → result |
 |---|---|
 | `emuOpen` | `{elf, func?\|addr?\|entry?, args?, rawBase?, arch?}` → `{ok, arch, entry, pc, halted, regions[]}`; primes a live session (RV32 ELF/raw, AArch64, x86-64) |
-| `emuOpenNative` | `{elf, pid?\|exe?\|target?\|path?, args?}` → debug a **real process** via the Win32 Debug API (Windows only): `pid` attaches, `exe`/`target`/`path` launches. Guest arch auto-detected — x86-64 native, x86-32 WOW64 (i386 register table), aarch64 on ARM64 hosts (compile-verified, untested on hardware); ARM64EC/x64-emulated guests refused. `elf` is just the session key label. All `emu*` verbs operate on the live process — real `int3`/`brk #0` breakpoints (any thread), TF/`PSTATE.SS` single-step, `stepOver` (call-skip), `stepOut` (`[rsp]`/`[esp]`/x30-LR heuristics), DR0-3 watchpoints on x86 + ARM64 `WVR/WCR` slots (2 max, read-only kind allowed on ARM64 only), PE-export + dbghelp-PDB `symbols()` (main module), memory regions. Honestly unsupported: rewind, `run` can't enforce `maxSteps`, x86 `WatchKind::Read`, ARM64 watchpoints beyond one 8-byte block. The debuggee is detached (never killed) on `emuClose`/daemon exit |
+| `emuOpenNative` | `{elf, pid?\|exe?\|target?\|path?, args?, backend?}` → debug a **real process** via a native backend: `pid` attaches, `exe`/`target`/`path` launches. `backend`: `"auto"` (default — win32 on Windows, ptrace on Linux), `"win32"`, or `"ptrace"`. **Win32** (Windows only): guest arch auto-detected — x86-64 native, x86-32 WOW64 (i386 register table), aarch64 on ARM64 hosts (compile-verified, untested on hardware); ARM64EC/x64-emulated guests refused. **Ptrace** (Linux only): same-arch ELF64 guests (x86-64/aarch64 host); ELF32/cross-arch refused at open; single traced thread (no clone following). `elf` is just the session key label. All `emu*` verbs operate on the live process — real `int3`/`brk #0` breakpoints (any thread), TF/`PSTATE.SS` single-step, `stepOver` (call-skip), `stepOut` (`[rsp]`/`[esp]`/x30-LR heuristics), DR0-3 watchpoints on x86 + ARM64 `WVR/WCR` slots (2 max, read-only kind allowed on ARM64 only), PE-export + dbghelp-PDB `symbols()` (all loaded modules, first-wins dedup; module set is the open()-time snapshot), memory regions. Honestly unsupported: rewind, `run` can't enforce `maxSteps`, x86 `WatchKind::Read`, ARM64 watchpoints beyond one 8-byte block. The debuggee is detached (never killed) on `emuClose`/daemon exit |
 | `emuStep` | `{elf, n?}` → step up to `n` instructions (default 1) |
 | `emuStepOver` / `emuStepOut` | `{elf}` → step over a call / run until the link-register return address (rv32/rv64/aarch64; x86-64 returns `rc -4` unsupported — `ret` pops the stack). `stepOut` is a link-register heuristic: non-ABI callees may run to the step budget |
 | `emuRun` | `{elf, maxSteps?}` → run to halt/fault/syscall/unsupported |
@@ -225,8 +227,8 @@ query surface `search`, `objects`, `strings`, `fid`, `refs`, `path`,
 | `emuWatch` / `emuUnwatch` | `{elf, addr, size?, kind?}` → memory watchpoint (RV32 only — image emus have no access hooks; `kind`: `write`\|`read`\|`readwrite`). `emuUnwatch` clears all |
 | `emuRewind` / `emuRewindTo` | `{elf, steps?}` / `{elf, pc}` → reverse execution over the per-step delta undo trace (all four arches; depth bounded by the 4096-record ring, restarted on open/reset) |
 | `emuBreak` / `emuUnbreak` / `emuBreaks` | `{elf, addr}` → arm/clear/list pc-match breakpoints; honored by `emuStep`, `emuRun`, and every step-loop path |
-| `emuThreads` | `{elf}` → `{threads:[{tid,pc,sp,stopped,...}]}` — real OS thread list on `emuOpenNative` sessions (Toolhelp32 + per-thread context); emu backends report the honest single-threaded count=1 |
-| `emuStack` | `{elf, tid?, maxFrames?}` → call-stack frames via dbghelp `StackWalk64` + `.pdata` unwind (Win32 native sessions only; x86-64 guests) |
+| `emuThreads` | `{elf}` → `{threads:[{tid,pc,sp,stopped,...}]}` — real OS thread list on `emuOpenNative` sessions (Toolhelp32 + per-thread context on win32; traced-thread + `osThreads` count on ptrace); emu backends report the honest single-threaded count=1 |
+| `emuStack` | `{elf, tid?, maxFrames?}` → call-stack frames: dbghelp `StackWalk64` + `.pdata` unwind (win32, x86-64 guests), x29/x30 frame-pointer walk (win32 on ARM64 hosts, ARM64 guests — caveated, leaf/FPO frames may be missing), or ELF-symbol FP walk (ptrace). `note` field carries unwind caveats |
 
 Step/run results carry `{stop, rc, pc, steps[, ret, error]}`; `stop`
 codes match the engines' `step()` convention (1 halt, −1 fault, −2
@@ -599,7 +601,7 @@ input error.
 
 ## 11. Testing
 
-`ctest --test-dir build-msvc` runs 264 tests: unit tests (`dc_tests`),
+`ctest --test-dir build-msvc` runs 265 tests: unit tests (`dc_tests`),
 DWARF parser tests (`dc_dwarf_tests`), per-function end-to-end
 decompilation checks, switch/jump-table fixtures, stripped-binary
 discovery, call-graph queries, `--jobs` determinism, `--emulate`,
