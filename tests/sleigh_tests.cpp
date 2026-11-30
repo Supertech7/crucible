@@ -3095,7 +3095,8 @@ constexpr uint32_t kSymInstruction = 100, kSymDst = 101, kSymSrc = 102,
                    kSymImmval = 210, kSymMemop = 202, kSymPtr = 104,
                    kSymLdD = 105, kSymImm2 = 106, kSymNm = 107,
                    kSymVl = 108, kSymVmap = 211, kSymNmSym = 212,
-                   kSymVlSym = 213, kSymUdst = 109, kSymMyop = 214;
+                   kSymVlSym = 213, kSymUdst = 109, kSymMyop = 214,
+                   kSymStA = 215;
 constexpr int64_t kRegsSpace = 2;        // "regs" space unique number
 constexpr int64_t kUniqueSpace = 0x2000; // "unique" space unique number
 
@@ -3210,7 +3211,7 @@ std::string makeSlaPackedDecode() {
 
     w.open(38);  // <symbol_table>
     w.attrU(kAScopeSize, 1);   // one scope
-    w.attrU(kASymbolSize, 21); // twenty-one symbol heads
+    w.attrU(kASymbolSize, 22); // twenty-two symbol heads
 
     // ---- scope: global (parent == id) ----
     w.open(kScope);
@@ -3240,6 +3241,7 @@ std::string makeSlaPackedDecode() {
     symHead(w, kVarnodeSymHead, kSymRT, "rT");
     symHead(w, kOperandSymHead, kSymUdst, "udst");
     symHead(w, kUseropHead, kSymMyop, "myop");
+    symHead(w, kOperandSymHead, kSymStA, "sta");
 
     // ---- symbol bodies ----
     // varnode_sym rD: regs space, offset 0x10, size 8.
@@ -3279,6 +3281,7 @@ std::string makeSlaPackedDecode() {
     operandSym(kSymNm, 2, kSymNmSym);    // "movi" operand 2 -> name
     operandSym(kSymVl, 3, kSymVlSym);    // "movi" operand 3 -> varlist
     operandSym(kSymUdst, 0, kSymRD);     // "uop" operand 0 -> rD
+    operandSym(kSymStA, 0, kSymRT);      // "st" operand 0 -> rT (addr)
     // userop_sym myop: ATTRIB_INDEX = userop table index 0.
     w.open(kUserop); w.attrU(kAId, kSymMyop); w.attrS(kAIndex, 0);
     w.close(kUserop);
@@ -3366,9 +3369,9 @@ std::string makeSlaPackedDecode() {
     }
     w.close(kSubtableSym);
 
-    // subtable "instruction": five ctors + terminal decision on word0.
+    // subtable "instruction": six ctors + terminal decision on word0.
     w.open(kSubtableSym); w.attrU(kAId, kSymInstruction);
-    w.attrU(kANumCt, 5);
+    w.attrU(kANumCt, 6);
     // Shared operand triple: dst(0), src(1), imm(2).
     auto ctorHead = [&](const char* name) {
         w.open(kConstructor); w.attrU(kAParent, kSymInstruction);
@@ -3503,7 +3506,31 @@ std::string makeSlaPackedDecode() {
         w.close(kConstructTpl);
         w.close(kConstructor);
     }
-    {   // instruction decision: terminal, five pattern pairs
+    {   // ctor 5 "st": STORE to the regs space (unique 2, kind
+        // register) — exercises space-qualified STORE diagnostics.
+        // insn word 0x0000000E. operands: sta(0)->rT addr, src(1)->rS val.
+        w.open(kConstructor); w.attrU(kAParent, kSymInstruction);
+        w.attrS(kALength, 4);
+        w.open(kOper); w.attrU(kAId, kSymStA); w.close(kOper);
+        w.open(kOper); w.attrU(kAId, kSymSrc); w.close(kOper);
+        w.open(kPrint); w.attrStr(kAPiece, "st"); w.close(kPrint);
+        w.open(kOpPrint); w.attrU(kAId, 0); w.close(kOpPrint);
+        w.open(kPrint); w.attrStr(kAPiece, " "); w.close(kPrint);
+        w.open(kOpPrint); w.attrU(kAId, 1); w.close(kOpPrint);
+        w.open(kConstructTpl);
+        opTpl(w, 3 /*STORE*/, false, [&] {
+            w.open(kNull); w.close(kNull);
+            // in0: spaceid = const varnode, offset = regs unique (2)
+            vnTpl(w, 0, -1, kRegsSpace, 4, false);
+            // in1: addr = rT (regs space, HANDLE0 offset)
+            vnTpl(w, kRegsSpace, 0, 0, 8, true);
+            // in2: val = rS (regs space, HANDLE1 offset)
+            vnTpl(w, kRegsSpace, 1, 0, 8, true);
+        });
+        w.close(kConstructTpl);
+        w.close(kConstructor);
+    }
+    {   // instruction decision: terminal, six pattern pairs
         w.open(kDecision);
         w.open(kPair); w.attrU(kAId, 0);
         instructPatWord(w, 0x11223344u); w.close(kPair);
@@ -3515,6 +3542,8 @@ std::string makeSlaPackedDecode() {
         instructPatWord(w, 0x0000000Cu); w.close(kPair);
         w.open(kPair); w.attrU(kAId, 4);
         instructPatWord(w, 0x0000000Du); w.close(kPair);
+        w.open(kPair); w.attrU(kAId, 5);
+        instructPatWord(w, 0x0000000Eu); w.close(kPair);
         w.close(kDecision);
     }
     w.close(kSubtableSym);
@@ -3542,7 +3571,7 @@ void testSlaDecodeSpec() {
     const dc::sleigh::SlaDecodedSpec& s = spec.value;
     CHECK(s.rootSubtable != nullptr);
     CHECK(s.rootSubtable && s.rootSubtable->name == "instruction");
-    CHECK(s.rootSubtable && s.rootSubtable->ctors.size() == 5);
+    CHECK(s.rootSubtable && s.rootSubtable->ctors.size() == 6);
     CHECK(s.rootSubtable && s.rootSubtable->hasDecision);
     // Spaces: const(0), other(1), ram(1->overwritten? see note), regs(2),
     // unique(0x2000). The ram/other unique-1 collision is a fixture
@@ -3778,6 +3807,68 @@ void testSlaDecodeSpec() {
         } else {
             std::fprintf(stderr, "decode insn5 (uop) failed: %s\n",
                          d.error.c_str());
+        }
+    }
+
+    // ---- instruction 6: 0x0000000E -> "st" (STORE to regs space) ----
+    {
+        uint8_t bytes[4] = {0x00, 0x00, 0x00, 0x0E};
+        dc::sleigh::SlaInsnInput in;
+        in.bytes = std::span<const uint8_t>(bytes, 4);
+        in.pc = 0x7000;
+        auto d = dc::sleigh::decodeSlaInstruction(s, in);
+        CHECK(d.ok);
+        if (d.ok) {
+            const auto& di = d.value;
+            CHECK(di.mnemonic.find("st") != std::string::npos);
+            CHECK(di.ops.size() == 1);
+            if (!di.ops.empty()) {
+                CHECK(di.ops[0].opcode == 3);    // STORE
+                CHECK(di.ops[0].in.size() == 3);
+                if (di.ops[0].in.size() == 3) {
+                    // spaceid: const varnode, offset = regs unique (2)
+                    CHECK(di.ops[0].in[0].spaceUnique == 0);
+                    CHECK(di.ops[0].in[0].offset == sla_dec::kRegsSpace);
+                    CHECK(di.ops[0].in[0].size == 4);
+                    // addr: rT regs+0x20 size 8
+                    CHECK(di.ops[0].in[1].spaceUnique ==
+                          sla_dec::kRegsSpace);
+                    CHECK(di.ops[0].in[1].offset == 0x20);
+                    // val: rS regs+0x18 size 8
+                    CHECK(di.ops[0].in[2].offset == 0x18);
+                }
+            }
+            auto lr = dc::sleigh::liftSlaPcode(s, di, 0x7000, di.length);
+            CHECK(lr.ok);   // space diagnostic is non-fatal
+            CHECK(lr.insn.stmts.size() == 1);
+            // The store targets the register space (unique 2): the lift
+            // must record a NAMED, non-fatal address-space diagnostic.
+            bool named = false;
+            for (const auto& m : lr.diagnostics)
+                if (m.find("STORE") != std::string::npos &&
+                    m.find("regs") != std::string::npos)
+                    named = true;
+            CHECK(named);
+        } else {
+            std::fprintf(stderr, "decode insn6 (st) failed: %s\n",
+                         d.error.c_str());
+        }
+    }
+
+    // ---- instruction 3 lift: ram-space LOAD stays silent ----
+    {
+        uint8_t bytes[4] = {0xAA, 0xBB, 0xCC, 0xDD};
+        dc::sleigh::SlaInsnInput in;
+        in.bytes = std::span<const uint8_t>(bytes, 4);
+        in.pc = 0x4000;
+        auto d = dc::sleigh::decodeSlaInstruction(s, in);
+        CHECK(d.ok);
+        if (d.ok) {
+            auto lr = dc::sleigh::liftSlaPcode(s, d.value, 0x4000,
+                                             d.value.length);
+            CHECK(lr.ok);
+            for (const auto& m : lr.diagnostics)
+                CHECK(m.find("address space") == std::string::npos);
         }
     }
 

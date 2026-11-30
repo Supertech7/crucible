@@ -451,9 +451,12 @@ struct SlaLiftResult {
 // IR. Space semantics: const-space varnodes -> Imm; unique-space ->
 // synthetic temp regs; register/other named spaces -> persistent
 // synthetic reg ids (one per distinct space+offset+size, named after
-// the matching varnode_sym symbol when one exists). LOAD/STORE ignore
-// the space qualifier (the IR has a single address space) — recorded
-// as a diagnostic when the space is not the default/ram space.
+// the matching varnode_sym symbol when one exists). LOAD/STORE carry a
+// leading const-space space-id varnode (offset = AddressSpace unique);
+// accesses in ordinary data space (ram kind or the spec's resolved
+// default space) lift silently, while const/register/other/unique/
+// special/missing spaces produce a named non-fatal diagnostic — the
+// IR has a single flat address space.
 // Branch targets: non-const-space varnodes -> absolute Addr targets;
 // const-space label-relative targets are diagnostics (the IR Jump
 // needs an address and op-index deltas are not addresses).

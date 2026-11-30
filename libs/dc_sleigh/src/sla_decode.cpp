@@ -2521,6 +2521,83 @@ struct LiftCtx {
         return kSlaRegIdBase + ctr[s]++;
     }
 
+    // ---- LOAD/STORE address-space qualification ----
+    // Ghidra p-code LOAD/STORE take a leading const-space varnode whose
+    // offset is the target AddressSpace unique number (PackedDecode.
+    // buildAddrSpaceArray indexes spaces by getUnique()). The IR models
+    // a single flat address space, so accesses in ordinary data space
+    // (kind Ram, or the spec's resolved default space) lift silently;
+    // every other space — const, register, other, unique, the packed
+    // special spaces (stack/join/fspec/iop), or a unique missing from
+    // the space table — is recorded as a NON-FATAL diagnostic naming
+    // the space. -2 = not yet resolved.
+    int64_t dataSpaceUniqueCached = -2;
+
+    int64_t dataSpaceUnique() {
+        if (dataSpaceUniqueCached != -2) return dataSpaceUniqueCached;
+        int64_t u = -1;
+        if (!spec.defaultSpace.empty())
+            for (const auto& s : spec.spaces)
+                if (s.name == spec.defaultSpace) { u = s.unique; break; }
+        if (u < 0)
+            for (const auto& s : spec.spaces)
+                if (s.kind == SlaSpaceKind::Ram ||
+                    s.kind == SlaSpaceKind::Register) { u = s.unique; break; }
+        dataSpaceUniqueCached = (u >= 0) ? u : 0;   // else const space
+        return dataSpaceUniqueCached;
+    }
+
+    static const char* spaceKindLabel(SlaSpaceKind k) {
+        switch (k) {
+            case SlaSpaceKind::Const: return "const";
+            case SlaSpaceKind::Other: return "other";
+            case SlaSpaceKind::Ram: return "ram";
+            case SlaSpaceKind::Register: return "register";
+            case SlaSpaceKind::Unique: return "unique";
+        }
+        return "?";
+    }
+
+    static const char* specialSpaceLabel(int64_t u) {
+        switch (u) {
+            case kSlaSpaceStackUnique: return "stack";
+            case kSlaSpaceJoinUnique: return "join";
+            case kSlaSpaceFspecUnique: return "fspec";
+            case kSlaSpaceIopUnique: return "iop";
+            default: return nullptr;
+        }
+    }
+
+    // Validate op.in[0] (the space-id varnode) of a LOAD/STORE.
+    void checkMemSpace(const SlaResolvedOp& op, const char* opname) {
+        if (op.in.empty()) return;
+        const SlaVarNode& id = op.in[0];
+        if (id.spaceUnique != 0) {
+            diag(std::string(opname) +
+                 " space id is not a const-space varnode (dynamic "
+                 "space qualifier)");
+            return;
+        }
+        uint64_t mask = ~0ull;
+        if (id.size > 0 && id.size < 8) mask = (1ull << (id.size * 8)) - 1;
+        int64_t sid = (int64_t)(id.offset & mask);
+        if (sid == dataSpaceUnique()) return;
+        const SlaDecodedSpaceInfo* si = spec.space(sid);
+        if (si && si->kind == SlaSpaceKind::Ram) return;
+        std::string desc;
+        if (si) {
+            desc = "'" + si->name + "' (unique " + std::to_string(sid) +
+                   ", " + spaceKindLabel(si->kind) + ")";
+        } else {
+            const char* sp = specialSpaceLabel(sid);
+            desc = "unique " + std::to_string(sid) +
+                   (sp ? std::string(" (") + sp + ")"
+                       : " (not in space table)");
+        }
+        diag(std::string(opname) + " address space " + desc +
+             " — IR has a single flat address space");
+    }
+
     static uint64_t key(const SlaVarNode& v) {
         // space(16) | offset(40) | size(8) packed — offsets can exceed
         // 40 bits in theory; use a string-free hash combine instead.
@@ -2902,12 +2979,10 @@ SlaLiftResult liftSlaPcode(const SlaDecodedSpec& spec,
             }
             case 2: {   // LOAD: in[0]=spaceid const, in[1]=addr
                 if (op.in.size() < 2) { cx.failed = true; break; }
-                // Space qualifier: the IR has one address space; a
-                // non-default space id is recorded, not modeled.
-                if (op.in[0].spaceUnique != 0 &&
-                    op.in[0].offset != 0)
-                    cx.diag("LOAD from non-default address space " +
-                            std::to_string(op.in[0].offset));
+                // Space qualifier: resolved against the spec's space
+                // table; ordinary data space lifts silently, anything
+                // else is a named non-fatal diagnostic.
+                cx.checkMemSpace(op, "LOAD");
                 uint32_t width = dstSize ? dstSize : 4;
                 ExprPtr addr = cx.varExpr(op.in[1], 0);
                 ExprPtr ld = Expr::makeLoad(std::move(addr), width, false,
@@ -2923,6 +2998,9 @@ SlaLiftResult liftSlaPcode(const SlaDecodedSpec& spec,
             }
             case 3: {   // STORE: in[0]=spaceid, in[1]=addr, in[2]=val
                 if (op.in.size() < 3) { cx.failed = true; break; }
+                // Same space qualification as LOAD (previously STORE
+                // carried no space check at all).
+                cx.checkMemSpace(op, "STORE");
                 ExprPtr addr = cx.varExpr(op.in[1], 0);
                 ExprPtr val = cx.varExpr(op.in[2], 0);
                 uint32_t width = op.in[2].size > 0 ? (uint32_t)op.in[2].size
