@@ -1271,16 +1271,10 @@ int64_t contextFieldBytes(Walk& w, const SlaPatExpr& e) {
     return res;
 }
 
-// Locate the ConstructState in the resolved tree whose constructor is
-// `ctor` (operand_exp out-of-band lookup). Returns nullptr when absent
-// (Ghidra then evaluates against an offset-0 empty state).
-CState* findCtorState(CState* root, const SlaConstructor* ctor) {
-    if (!root || !ctor) return nullptr;
-    if (root->ct == ctor) return root;
-    for (auto& c : root->subs)
-        if (CState* r = findCtorState(c.get(), ctor)) return r;
-    return nullptr;
-}
+// NOTE: operand_exp (SlaPatKind::Operand) resolution does NOT use a
+// downward tree search — Ghidra's ParserWalker.setOutOfBandState walks
+// UP the ConstructState parent chain to the state whose constructor
+// matches the referenced (table, ctor) pair. See evalPat below.
 
 // The pattern expression a TripleSymbol exposes (getPatternExpression).
 const SlaPatExpr* symPatternExpr(const SlaDecSymbol& s) {
@@ -1318,9 +1312,13 @@ int64_t evalPat(Walk& w, const SlaPatExpr& e, CState* state,
             return e.signbit ? signExtend(res, width) : zeroExtend(res, width);
         }
         case SlaPatKind::Operand: {
-            // OperandValue.getValue: evaluate the referenced operand's
-            // defining expression in the out-of-band state for (table,
-            // ctorIndex, operandIndex).
+            // OperandValue.getValue -> ParserWalker.setOutOfBandState
+            // (expression/OperandValue.java + ParserWalker.java): the
+            // referenced (table, ctorIndex, operandIndex) triple names
+            // an operand of a constructor that appears as an ANCESTOR
+            // (or self) of the current ConstructState — walk UP the
+            // parent chain until pt->ct == ct; Ghidra stops at depth 0
+            // and evaluates at offset 0 when not found.
             const SlaDecSymbol* tsym = w.spec.symbol(e.tableSym);
             if (!tsym || tsym->kind != SlaSymKind::Subtable ||
                 e.ctorIndex >= tsym->ctors.size()) return 0;
@@ -1342,17 +1340,31 @@ int64_t evalPat(Walk& w, const SlaPatExpr& e, CState* state,
                 }
             }
             if (!pex) return 0;
+            // setOutOfBandState: tempstate.offset =
+            //   offsetBase < 0 ? pt.offset + sym.reloffset
+            //                  : pt.subs[operandIndex].offset
+            // tempstate.length = pt.length; ctor = ct.
             CState tmp;
-            tmp.offset = 0;
-            CState* target = state ? state : w.root;
-            CState* os = findCtorState(target, ct);
-            if (os) {
-                // Evaluate in the operand's own substate when present.
-                if (e.operandIndex < (int)os->subs.size() &&
-                    os->subs[e.operandIndex])
-                    return evalPat(w, *pex, os->subs[e.operandIndex].get(),
-                                   depth + 1);
-                return evalPat(w, *pex, os, depth + 1);
+            tmp.ct = const_cast<SlaConstructor*>(ct);
+            CState* pt = state ? state : w.root;
+            int guard = 0;
+            while (pt && pt->ct != ct && guard++ < 512)
+                pt = pt->parent;
+            if (pt) {
+                if (osym && osym->offsetbase < 0) {
+                    tmp.offset = pt->offset + osym->reloffset;
+                } else if (e.operandIndex < (int)pt->subs.size() &&
+                           pt->subs[(size_t)e.operandIndex]) {
+                    tmp.offset =
+                        pt->subs[(size_t)e.operandIndex]->offset;
+                } else {
+                    tmp.offset = pt->offset +
+                                 (osym ? osym->reloffset : 0);
+                }
+                tmp.length = pt->length;
+            } else {
+                tmp.offset = 0;
+                tmp.length = 0;
             }
             return evalPat(w, *pex, &tmp, depth + 1);
         }
@@ -1465,11 +1477,13 @@ int64_t spacePtrSize(const SlaDecodedSpec& spec, int64_t unique) {
     }
     return 4;
 }
-// AddressSpace.getAddressableUnitSize() (bytes per addressable unit;
-// 1 for byte-addressable spaces).
+// AddressSpace.getAddressableUnitSize() — SleighLanguage builds
+// GenericAddressSpace(name, 8*size, wordsize, ...), i.e. the unit size
+// is the space's ATTRIB_WORDSIZE (default 1 for byte-addressable).
+// NOT the pointer size: a 16-bit space is still byte granular.
 int64_t spaceUnitSize(const SlaDecodedSpec& spec, int64_t unique) {
     if (const SlaDecodedSpaceInfo* s = spec.space(unique)) {
-        if (s->sizeBytes > 0) return s->sizeBytes;
+        if (s->wordSize > 0) return s->wordSize;
     }
     return 1;
 }
@@ -2408,19 +2422,29 @@ std::string printSymbolValue(Walk& w, const SlaDecSymbol& s, CState* state,
             return hexU((uint64_t)symImplicitValue(w, s, state));
         case SlaSymKind::Epsilon: return "0";
         case SlaSymKind::Operand: {
-            // OperandSymbol.print: print the DEFINING symbol (subsym)
-            // or defining expression evaluated at the operand's own
-            // substate — the localexp operand_exp is for value
-            // contexts, not printing.
-            CState* sub = nullptr;
-            if (state && s.hand >= 0 &&
-                (size_t)s.hand < state->subs.size())
-                sub = state->subs[(size_t)s.hand].get();
-            CState* evalAt = sub ? sub : state;
-            if (s.subsym) {
-                if (const SlaDecSymbol* ds = w.spec.symbol(s.subsym))
-                    return printSymbolValue(w, *ds, evalAt, depth + 1);
+            // OperandSymbol.print (symbol/OperandSymbol.java): the
+            // caller has already descended to this operand's substate
+            // (equivalent to pushOperand(hand) — `state` IS that
+            // substate). Then:
+            //   * subsym is a SubtableSymbol -> print the constructor
+            //     resolved at this substate (walker.getConstructor());
+            //   * other defining triple -> triple.print(walker) at the
+            //     operand substate;
+            //   * no triple -> defexp.getValue(walker) rendered as hex.
+            const SlaDecSymbol* triple =
+                s.subsym ? w.spec.symbol(s.subsym) : nullptr;
+            if (triple && triple->kind == SlaSymKind::Subtable) {
+                if (state && state->ct)
+                    return renderPrint(w, *state->ct, state, depth + 1);
+                return triple->name;
             }
+            if (triple)
+                return printSymbolValue(w, *triple, state, depth + 1);
+            CState evalState;
+            evalState.offset = state ? state->offset : 0;
+            evalState.length = state ? state->length : 0;
+            if (state) evalState.handle = state->handle;
+            CState* evalAt = state ? state : &evalState;
             if (s.defExpr) {
                 int64_t v = evalPat(w, *s.defExpr, evalAt);
                 return v < 0 ? "-0x" + hexU((uint64_t)(-v)).substr(2)
@@ -2618,11 +2642,21 @@ struct LiftCtx {
     }
 
     ExprPtr varExpr(const SlaVarNode& v, uint32_t widthHint) {
-        if (isConst(v)) {
+        auto immOf = [&v]() {
             uint64_t val = v.offset;
             if (v.size > 0 && v.size < 8)
                 val &= ((1ull << (v.size * 8)) - 1);
             return Expr::makeImm((int64_t)val);
+        };
+        if (isConst(v)) return immOf();
+        // Non-const, non-register spaces (ram/other) only ever carry
+        // compile-time-fixed offsets — they denote absolute addresses
+        // (code targets, memory operands), not storage. Dynamic values
+        // live in unique space (temps) or register space.
+        if (const SlaDecodedSpaceInfo* si = spec.space(v.spaceUnique)) {
+            if (si->kind == SlaSpaceKind::Ram ||
+                si->kind == SlaSpaceKind::Other)
+                return immOf();
         }
         uint32_t id;
         uint64_t k = key(v);
@@ -3084,10 +3118,11 @@ SlaLiftResult liftSlaPcode(const SlaDecodedSpec& spec,
                 break;
             }
             case 10: {   // RETURN
-                ExprPtr v = op.in.empty() ? Expr::makeImm(0)
-                                          : cx.varExpr(op.in[0], 0);
+                // Sleigh `return [expr]` means "return to address
+                // expr" (ret/rts/iret idiom) — the input varnode is a
+                // code address, not a return value. There is no
+                // return-value channel in p-code; emit a plain exit.
                 cx.out.term.kind = TermKind::Return;
-                cx.out.term.retVal = std::move(v);
                 cx.out.term.insnAddr = pc;
                 break;
             }
@@ -3129,6 +3164,24 @@ SlaLiftResult liftSlaPcode(const SlaDecodedSpec& spec,
                 ExprPtr e = liftExpr(cx, op.opcode, op.in, dstSize);
                 if (cx.failed) break;
                 if (!e) break;
+                // p-code truncates every result to op.out.size bytes;
+                // our Exprs are 64-bit, so mask integer outputs to
+                // their width (float-producing ops 46..59 keep raw
+                // bit patterns and are excluded).
+                const uint32_t outBits = dstSize * 8;
+                bool widthGuaranteed =
+                    (e->kind == Expr::Kind::Extract && e->loBit == 0 &&
+                     e->bits == outBits) ||
+                    ((e->kind == Expr::Kind::ZeroExt ||
+                      e->kind == Expr::Kind::SignExt) &&
+                     e->bits == outBits);
+                if (op.hasOutput && dstSize > 0 && dstSize < 8 &&
+                    !(op.opcode >= 46 && op.opcode <= 59) &&
+                    !widthGuaranteed) {
+                    uint64_t m = (1ull << outBits) - 1;
+                    e = Expr::makeBin(BinOp::And, std::move(e),
+                                      Expr::makeImm((int64_t)m));
+                }
                 if (op.hasOutput) {
                     ExprPtr dst = cx.varExpr(op.out, dstSize);
                     uint32_t did = 0;
