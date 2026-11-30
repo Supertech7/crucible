@@ -1,5 +1,8 @@
 #include "DebugDock.hpp"
 
+#include "LinearDisasmView.hpp"
+#include "WorkspaceController.hpp"
+
 #include "dc/rpcproto.hpp"
 
 #include <QCheckBox>
@@ -73,6 +76,15 @@ QString findDecompBinary() {
     return found;
 }
 
+// Typical instruction size in bytes per session arch tag — used to
+// place roughly half of the emuDisasm window BEFORE pc (the verb
+// decodes forward only, so the pane anchors the sweep start).
+int typicalInsnBytes(const QString& arch) {
+    if (arch == QLatin1String("x86-64")) return 5;
+    if (arch == QLatin1String("x86-32")) return 4;
+    return 4;  // rv32/rv64/aarch64 and unknown fallbacks
+}
+
 // "0x…" or all-digits -> numeric addr param; anything else -> func name.
 bool looksNumeric(const QString& text) {
     const QString t = text.trimmed();
@@ -124,6 +136,10 @@ DebugDock::DebugDock(QWidget* parent) : QDockWidget(QStringLiteral("Debug"), par
     connect(rewindToBtn_, &QPushButton::clicked, this,
             &DebugDock::onRewindTo);
     connect(memReadBtn_, &QPushButton::clicked, this, &DebugDock::onMemRead);
+    connect(disasmRefreshBtn_, &QPushButton::clicked, this,
+            &DebugDock::onDisasmRefresh);
+    connect(disasmCountSpin_, &QSpinBox::valueChanged, this,
+            [this](int) { onDisasmRefresh(); });
     connect(bpAddBtn_, &QPushButton::clicked, this, &DebugDock::onBpAdd);
     connect(bpRemoveBtn_, &QPushButton::clicked, this, &DebugDock::onBpRemove);
     connect(bpClearBtn_, &QPushButton::clicked, this, &DebugDock::onBpClear);
@@ -371,6 +387,44 @@ void DebugDock::buildUi() {
     memView_->setPlaceholderText(QStringLiteral("memory dump appears here"));
     root->addWidget(memView_);
 
+    // ---- Disassembly (emuDisasm around pc) ----------------------------
+    auto* disasmRow = new QHBoxLayout;
+    disasmRow->addWidget(new QLabel(QStringLiteral("disasm @")));
+    disasmAddrEdit_ = new QLineEdit;
+    disasmAddrEdit_->setPlaceholderText(
+        QStringLiteral("0x… (blank = last pc - window)"));
+    disasmAddrEdit_->setMaximumWidth(170);
+    disasmAddrEdit_->setToolTip(
+        QStringLiteral("emuDisasm start address. Blank anchors the "
+                       "sweep so ~half the rows precede the current "
+                       "pc; an explicit address decodes forward from "
+                       "there."));
+    disasmRow->addWidget(disasmAddrEdit_);
+    disasmRow->addWidget(new QLabel(QStringLiteral("insns")));
+    disasmCountSpin_ = new QSpinBox;
+    disasmCountSpin_->setRange(8, 512);
+    disasmCountSpin_->setValue(96);
+    disasmCountSpin_->setMaximumWidth(70);
+    disasmCountSpin_->setToolTip(
+        QStringLiteral("emuDisasm count — instructions decoded per "
+                       "refresh (daemon caps at 4096)."));
+    disasmRow->addWidget(disasmCountSpin_);
+    disasmRefreshBtn_ = new QPushButton(QStringLiteral("Refresh"));
+    disasmRefreshBtn_->setObjectName(QStringLiteral("debugDisasm"));
+    disasmRefreshBtn_->setToolTip(
+        QStringLiteral("emuDisasm — re-decode the listing (also runs "
+                       "automatically after every stop)."));
+    disasmRow->addWidget(disasmRefreshBtn_);
+    disasmRow->addStretch(1);
+    root->addLayout(disasmRow);
+    disasmView_ = new LinearDisasmView;
+    disasmView_->setMaximumHeight(220);
+    disasmView_->setToolTip(
+        QStringLiteral("emuDisasm linear listing; the row containing "
+                       "the current pc is selected and scrolled into "
+                       "view after every stop."));
+    root->addWidget(disasmView_);
+
     // ---- Watchpoints (emuWatch / emuUnwatch) -----------------------------
     // rv32 image emus + x86 native DR watchpoints; other backends get
     // disabled controls (see updateCapabilities).
@@ -594,6 +648,7 @@ void DebugDock::disconnectDaemon() {
     threadsList_->clear();
     stackList_->clear();
     watchList_->clear();
+    disasmView_->clearLines();
     logLine(QStringLiteral("daemon stopped"));
 }
 
@@ -661,6 +716,7 @@ void DebugDock::onSessionOpened(bool ok, const dc::Json& r,
     refreshRegs();
     refreshBreaks();
     refreshThreads();
+    refreshDisasm();
     if (capsStack_) refreshStack();
 }
 
@@ -684,6 +740,9 @@ void DebugDock::updateButtons() {
     regValueEdit_->setEnabled(sess);
     stackBtn_->setEnabled(sess && capsStack_);
     memReadBtn_->setEnabled(sess);
+    disasmRefreshBtn_->setEnabled(sess);
+    disasmCountSpin_->setEnabled(sess);
+    disasmAddrEdit_->setEnabled(sess);
     watchAddBtn_->setEnabled(sess && capsWatch_);
     watchClearBtn_->setEnabled(sess && capsWatch_);
     watchAddrEdit_->setEnabled(sess && capsWatch_);
@@ -828,6 +887,7 @@ void DebugDock::onProcFinished(int exitCode, int status) {
     threadsList_->clear();
     stackList_->clear();
     watchList_->clear();
+    disasmView_->clearLines();
     updateButtons();
     emit statusMessage(QStringLiteral("Debug: daemon exited"));
 }
@@ -907,6 +967,7 @@ void DebugDock::onRegSet() {
                              ? QString::fromStdString(v->str)
                              : QStringLiteral("?")));
         refreshRegs();
+        refreshDisasm();  // a "pc" write moved the listing anchor
     });
 }
 
@@ -1024,6 +1085,7 @@ void DebugDock::onStop() {
         stackList_->clear();
         watchList_->clear();
         lastPc_.clear();
+        disasmView_->clearLines();
         emit statusMessage(QStringLiteral("Debug: session stopped"));
     });
 }
@@ -1062,6 +1124,7 @@ void DebugDock::afterStop(const QString& what, const dc::Json& r) {
     refreshRegs();
     refreshBreaks();
     refreshThreads();
+    refreshDisasm();
     if (capsStack_) refreshStack();
 }
 
@@ -1274,6 +1337,100 @@ void DebugDock::fillMemory(const dc::Json& r) {
         out += line + QLatin1Char('\n');
     }
     memView_->setPlainText(out);
+}
+
+void DebugDock::onDisasmRefresh() { refreshDisasm(); }
+
+void DebugDock::refreshDisasm() {
+    if (!sessionOpen_ || !proc_ ||
+        proc_->state() != QProcess::Running) {
+        disasmView_->clearLines();
+        return;
+    }
+    QString anchor = disasmAddrEdit_->text().trimmed();
+    if (anchor.isEmpty()) anchor = lastPc_;
+    if (anchor.isEmpty()) {
+        logLine(QStringLiteral("emuDisasm: no address and no pc yet"));
+        disasmView_->clearLines();
+        return;
+    }
+    bool ok = false;
+    quint64 anchorVal = anchor.toULongLong(&ok, 0);
+    if (!ok) {
+        logLine(QStringLiteral("emuDisasm: bad address '%1'").arg(anchor));
+        return;
+    }
+    const int count = disasmCountSpin_->value();
+    // Blank addr edit -> anchor so ~half the window precedes pc (the
+    // verb decodes forward only). An explicit address is used verbatim.
+    if (disasmAddrEdit_->text().trimmed().isEmpty()) {
+        const quint64 back =
+            static_cast<quint64>(count / 2) *
+            static_cast<quint64>(typicalInsnBytes(sessionArch_));
+        anchorVal = anchorVal > back ? anchorVal - back : 0;
+    }
+    dc::Json p = baseParams();
+    p.set("addr", dc::Json::stringV(
+                      QStringLiteral("0x%1")
+                          .arg(anchorVal, 16, 16, QLatin1Char('0'))
+                          .toStdString()));
+    p.set("count", dc::Json::numberV(static_cast<double>(count)));
+    sendRequest(QStringLiteral("emuDisasm"), p,
+                [this](bool ok, const dc::Json& r, const QString& e) {
+        if (!ok) {
+            logLine(QStringLiteral("emuDisasm: %1").arg(e));
+            disasmView_->clearLines();
+            return;
+        }
+        fillDisasm(r);
+    });
+}
+
+void DebugDock::fillDisasm(const dc::Json& r) {
+    const dc::Json* insns = r.find("insns");
+    QVector<WorkspaceController::DisasmLine> lines;
+    if (insns && insns->type == dc::Json::Type::Arr) {
+        lines.reserve(static_cast<int>(insns->arr.size()));
+        for (const dc::Json& ins : insns->arr) {
+            if (ins.type != dc::Json::Type::Obj) continue;
+            WorkspaceController::DisasmLine line;
+            auto* a = ins.find("addr");
+            auto* b = ins.find("bytes");
+            auto* t = ins.find("text");
+            if (a && a->type == dc::Json::Type::Str) {
+                bool aok = false;
+                line.addr = QString::fromStdString(a->str)
+                                .toULongLong(&aok, 16);
+                if (!aok) line.addr = 0;
+            }
+            line.bytes =
+                b && b->type == dc::Json::Type::Str
+                    ? QString::fromStdString(b->str)
+                    : QStringLiteral("(bad)");
+            line.text =
+                t && t->type == dc::Json::Type::Str
+                    ? QString::fromStdString(t->str)
+                    : QStringLiteral("?");
+            lines.append(line);
+        }
+    }
+    disasmView_->setLines(lines);
+
+    // Highlight + scroll to the row containing the session pc — only
+    // for pc-anchored listings (blank addr edit); an explicit address
+    // may not contain pc at all.
+    if (!disasmAddrEdit_->text().trimmed().isEmpty()) return;
+    bool pcOk = false;
+    const quint64 pcVal = lastPc_.toULongLong(&pcOk, 0);
+    if (!pcOk || lines.isEmpty()) return;
+    int row = -1;
+    for (int i = 0; i < lines.size(); ++i) {
+        if (lines[i].addr <= pcVal) row = i;
+        else break;
+    }
+    if (row < 0) return;
+    disasmView_->setCurrentCell(row, 0);
+    disasmView_->scrollTo(disasmView_->model()->index(row, 0));
 }
 
 void DebugDock::refreshBreaks() {

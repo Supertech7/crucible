@@ -16,6 +16,10 @@
 //     honest count=1 on image emus) + native stack unwind
 //     (emuStack for the selected thread)
 //   - memory hex dump (emuMemRead addr+len)
+//   - disassembly pane (emuDisasm — linear decode around the last pc,
+//     refreshed on every stop; works on image emus and native sessions
+//     whose guest arch has an IArchBackend — x86-32 native is the one
+//     honest gap)
 //   - watchpoint row + local list (emuWatch / emuUnwatch — rv32 image
 //     emus and x86 native DR watchpoints; disabled elsewhere)
 //   - rewind controls (emuRewind / emuRewindTo — image emus only)
@@ -25,8 +29,10 @@
 //
 // Honest limits: requests are serialized by the daemon, so a blocking
 // emuRun cannot be interrupted — "Stop" issues emuClose (the only
-// teardown verb). There is no per-address disassembly verb on the RPC
-// surface (`disasm` is function-scoped), so no disasm pane. No live
+// teardown verb). The disassembly pane uses the address-scoped
+// emuDisasm verb (bytes via readMem + the session arch's
+// IArchBackend); x86-32 native guests have no decoder and report an
+// RPC error. No live
 // memory/register refresh while the target runs — everything refreshes
 // on stop, matching the step-at-a-time emu model.
 //
@@ -55,6 +61,7 @@ class QProcess;
 class QPushButton;
 class QSpinBox;
 class QTableWidget;
+class LinearDisasmView;
 
 namespace dc {
 struct Json;
@@ -104,11 +111,13 @@ private:
     void onRewind();
     void onRewindTo();
     void onMemRead();
+    void onDisasmRefresh();
     void onBpAdd();
     void onBpRemove();
     void onBpClear();
 
     void refreshRegs();
+    void refreshDisasm();
     void refreshThreads();
     void refreshStack();
     void refreshBreaks();
@@ -116,6 +125,7 @@ private:
     void fillThreads(const dc::Json& result);
     void fillStack(const dc::Json& result);
     void fillMemory(const dc::Json& result);
+    void fillDisasm(const dc::Json& result);
     void fillBreaks(const dc::Json& result);
     void afterStop(const QString& what, const dc::Json& result);
 
@@ -170,6 +180,10 @@ private:
     QSpinBox* memLenSpin_ = nullptr;
     QPushButton* memReadBtn_ = nullptr;
     QPlainTextEdit* memView_ = nullptr;
+    QLineEdit* disasmAddrEdit_ = nullptr;
+    QSpinBox* disasmCountSpin_ = nullptr;
+    QPushButton* disasmRefreshBtn_ = nullptr;
+    LinearDisasmView* disasmView_ = nullptr;
     QLineEdit* bpAddrEdit_ = nullptr;
     QPushButton* bpAddBtn_ = nullptr;
     QPushButton* bpRemoveBtn_ = nullptr;

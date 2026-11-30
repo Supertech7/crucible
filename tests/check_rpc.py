@@ -25,6 +25,9 @@ def fail(msg):
     sys.exit(1)
 
 
+last_req = None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--decomp", required=True)
@@ -50,13 +53,17 @@ def main():
     def read_resp():
         line = proc.stdout.readline()
         if not line:
-            fail("daemon closed stdout")
+            err = proc.stderr.read() if proc.poll() is not None else ""
+            fail("daemon closed stdout after %r (rc=%s, stderr tail: %s)"
+                 % (last_req, proc.poll(), err[-1500:]))
         try:
             return json.loads(line)
         except json.JSONDecodeError as e:
             fail("non-JSON response: %r (%s)" % (line, e))
 
     def rpc(i, method, params=None):
+        global last_req
+        last_req = (i, method)
         msg = {"id": i, "method": method}
         if params is not None:
             msg["params"] = params
@@ -443,6 +450,28 @@ def main():
              {"elf": elf, "addr": "0x%08x" % (sp - 16), "len": 4})
     if mr3.get("data") != "01020304":
         fail("emuMemWrite(data) readback wrong: %r" % (mr3,))
+
+    # emuDisasm: address-scoped decode at the entry — `add` is
+    # add+ret, and the sweep decodes whatever bytes follow.
+    ds = ok(611, "emuDisasm",
+            {"elf": elf, "addr": op["entry"], "count": 4})
+    if ds.get("arch") != "rv32" or not isinstance(ds.get("insns"), list) \
+            or not ds["insns"]:
+        fail("emuDisasm shape unexpected: %r" % (ds,))
+    first = ds["insns"][0]
+    if first.get("addr") != op["entry"] or "text" not in first \
+            or "bytes" not in first:
+        fail("emuDisasm first insn unexpected: %r" % (first,))
+    if ds.get("count") != len(ds["insns"]):
+        fail("emuDisasm count mismatch: %r" % (ds,))
+    # Unmapped sweep start -> empty insns + stoppedAt, not an error.
+    ds2 = ok(612, "emuDisasm",
+             {"elf": elf, "addr": "0xdeadbeef", "count": 4})
+    if ds2.get("insns") != [] or "stoppedAt" not in ds2:
+        fail("emuDisasm unmapped unexpected: %r" % (ds2,))
+    r = rpc(613, "emuDisasm", {"elf": elf})
+    if "error" not in r or "params.addr" not in r["error"].get("message", ""):
+        fail("emuDisasm missing addr did not error: %r" % (r,))
 
     # Error frames: unmapped read, bad hex, session ops after close.
     r = rpc(62, "emuMemRead", {"elf": elf, "addr": "0xdeadbeef", "len": 4})

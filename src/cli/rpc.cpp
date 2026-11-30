@@ -68,6 +68,17 @@
 //   emuBreaks  {elf}              list the session's breakpoints
 //   emuRewind  {elf, steps?}      reverse-execute n traced steps
 //   emuRewindTo{elf, pc|addr}     rewind to just before pc last ran
+//   emuDisasm {elf, addr, count?}   decode `count` (default 64, max
+//                                 4096) instructions starting at addr
+//                                 through the session's arch backend;
+//                                 bytes come from readMem so it works on
+//                                 image emus AND native sessions. Result:
+//                                 {arch, addr, pc, count, insns:[{addr,
+//                                 bytes, text, len?}]}; undecodable bytes
+//                                 yield {addr, bad:true, text:".byte ..."}
+//                                 rows and the sweep resyncs by
+//                                 minInsnBytes; an unmapped fetch stops
+//                                 the sweep early (count < requested).
 //   emuThreads {elf}              -> {threads:[{tid,pc,sp,stopped,
 //                                 current}]} — win32 native sessions
 //                                 only (the emu backend reports its
@@ -109,6 +120,7 @@
 #include "dc/collab.hpp"        // Operation (op-log recording)
 #include "dc/db.hpp"            // ReprojDb (rename/setType persistence)
 #include "dc/debugger.hpp"      // IDebuggerBackend/EmuDebuggerBackend
+#include "dc/arch_backend.hpp"  // IArchBackend decode/formatDecoded
 #include "dc/rpcproto.hpp"      // Json/JsonParser/jsonDump + frame builder
 
 #include <charconv>
@@ -170,6 +182,8 @@ namespace {
 //   emuBreaks  {elf}              list breakpoints
 //   emuRewind  {elf, steps?}         reverse-execute n traced steps
 //   emuRewindTo{elf, pc|addr}        rewind to just before pc last ran
+//   emuDisasm  {elf, addr, count?}   address-scoped linear disassembly
+//                                    (see the schema note above)
 //   emuReset   {elf, entry?, args?, trace?, traceCap?}
 //   emuClose   {elf}
 //
@@ -1146,6 +1160,132 @@ Json emuMethod(const std::string& method, ElfSession& sess,
         if (!note.empty()) r.set("note", Json::stringV(note));
         return r;
     }
+    if (method == "emuDisasm") {
+        // Address-scoped linear disassembly (the `disasm` method is
+        // function-scoped and image-only; this decodes raw bytes at any
+        // address through the session backend's readMem, so it works on
+        // image emus AND native sessions alike). The session arch tag
+        // selects the IArchBackend decoder/formatter; "x86-32" native
+        // guests have no backend and fail honestly.
+        const std::string addrTxt = rpcParamString(params, "addr");
+        if (addrTxt.empty())
+            throw RpcError("emuDisasm requires params.addr");
+        Addr addr = 0;
+        if (!parseAddress(addrTxt, addr))
+            throw RpcError("emuDisasm: bad addr '" + addrTxt + "'");
+        const uint64_t count = emuUintParam(params, "count", 64);
+        if (count == 0 || count > 4096)
+            throw RpcError("emuDisasm: count must be 1..4096");
+
+        const std::string an = s.archName();
+        ArchId archId = ArchId::RV32;
+        if (an == "rv32") archId = ArchId::RV32;
+        else if (an == "rv64") archId = ArchId::RV64;
+        else if (an == "aarch64") archId = ArchId::AARCH64;
+        else if (an == "x86-64") archId = ArchId::X64;
+        else if (an == "x86-32") archId = ArchId::X86;
+        else {
+            throw RpcError("emuDisasm: unknown session arch '" + an + "'");
+        }
+        const IArchBackend* backend = backendFor(archId);
+        if (!backend) {
+            throw RpcError("emuDisasm: no instruction decoder for arch '" +
+                           an + "' (x86-32 native guests unsupported)");
+        }
+        const uint8_t addrBits = backend->archInfo().addrBits;
+
+        // addr -> name resolver for branch/call target formatting.
+        std::unordered_map<Addr, std::string> byAddr;
+        for (const auto& sym : s.symbols())
+            byAddr.emplace(sym.second, sym.first);
+        InsnSymResolver resolver = [&byAddr](Addr a) -> std::string {
+            const auto it = byAddr.find(a);
+            return it == byAddr.end() ? std::string() : it->second;
+        };
+
+        static const char* kDigits = "0123456789abcdef";
+        auto hexOf = [](const uint8_t* p, size_t n) {
+            std::string h;
+            h.reserve(n * 2);
+            for (size_t i = 0; i < n; ++i) {
+                h.push_back(kDigits[(p[i] >> 4) & 0xf]);
+                h.push_back(kDigits[p[i] & 0xf]);
+            }
+            return h;
+        };
+
+        Json insns = Json::arrayV();
+        size_t produced = 0;
+        Addr pc = addr;
+        while (produced < count) {
+            // Fetch window: readMem is <=8 bytes/call; grab up to
+            // maxInsnBytes, truncating at the first unreadable chunk
+            // (region/segment edge or unmapped page).
+            std::vector<uint8_t> buf;
+            const size_t fetchHint = backend->maxInsnBytes();
+            buf.reserve(fetchHint);
+            for (size_t off = 0; off < fetchHint; off += 8) {
+                const uint32_t n = static_cast<uint32_t>(
+                    std::min<size_t>(8, fetchHint - off));
+                uint64_t v = 0;
+                if (!s.readMem(pc + off, n, v)) break;
+                for (uint32_t i = 0; i < n; ++i)
+                    buf.push_back(static_cast<uint8_t>(v >> (8 * i)));
+            }
+            if (buf.empty()) break;  // unmapped: stop the sweep here
+
+            Json ins = Json::objectV();
+            ins.set("addr", Json::stringV(emuHex64(pc)));
+            auto dec = backend->decode(
+                std::span<const uint8_t>(buf.data(), buf.size()), pc);
+            if (dec) {
+                ins.set("bytes",
+                        Json::stringV(hexOf(dec->bytes.data(),
+                                            dec->bytes.size())));
+                ins.set("text", Json::stringV(
+                    backend->formatDecoded(*dec, &resolver)));
+                const uint64_t len =
+                    dec->insn.length != 0 ? dec->insn.length
+                                          : dec->bytes.size();
+                ins.set("len",
+                        Json::numberV(static_cast<double>(len)));
+                pc = maskAddr(pc + len, addrBits);
+            } else {
+                // Undecodable byte(s): emit a .byte row and resync by
+                // minInsnBytes — the same rule the GUI's decodeRange
+                // uses, so both surfaces agree on sweep behavior.
+                ins.set("bad", Json::booleanV(true));
+                ins.set("bytes",
+                        Json::stringV(hexOf(buf.data(),
+                                            backend->minInsnBytes() <
+                                                    buf.size()
+                                                ? backend->minInsnBytes()
+                                                : buf.size())));
+                std::string text = ".byte 0x";
+                text += hexOf(buf.data(), 1);
+                text += "  ; ";
+                text += dec.error;
+                ins.set("text", Json::stringV(std::move(text)));
+                pc = maskAddr(pc + backend->minInsnBytes(), addrBits);
+            }
+            insns.arr.push_back(std::move(ins));
+            ++produced;
+        }
+
+        Json r = Json::objectV();
+        r.set("arch", Json::stringV(an));
+        r.set("addr", Json::stringV(emuHex64(addr)));
+        r.set("pc", Json::stringV(emuHex64(s.pc())));
+        r.set("count",
+              Json::numberV(static_cast<double>(produced)));
+        if (produced < count) {
+            // Stopped early: either an unmapped fetch at `pc` or the
+            // count cap was not the limiter — report where it stopped.
+            r.set("stoppedAt", Json::stringV(emuHex64(pc)));
+        }
+        r.set("insns", std::move(insns));
+        return r;
+    }
     if (method == "emuRewind" || method == "emuRewindTo") {
         if (!s.supportsReverse()) {
             throw RpcError(std::string(method) +
@@ -1670,7 +1810,7 @@ struct RpcServer {
             "emuMemWrite", "emuReset", "emuClose", "emuRegWrite",
             "emuSetPc", "emuWatch", "emuUnwatch", "emuBreak",
             "emuUnbreak", "emuBreaks", "emuRewind",
-            "emuRewindTo", "emuThreads", "emuStack"};
+            "emuRewindTo", "emuThreads", "emuStack", "emuDisasm"};
         if (!kMethods.count(method)) {
             throw RpcError("unknown method '" + method + "'");
         }
@@ -1694,7 +1834,8 @@ struct RpcServer {
             method == "emuBreak" || method == "emuUnbreak" ||
             method == "emuBreaks" ||
             method == "emuRewind" || method == "emuRewindTo" ||
-            method == "emuThreads" || method == "emuStack") {
+            method == "emuThreads" || method == "emuStack" ||
+            method == "emuDisasm") {
             return emuMethod(method, sess, elf, params, rawBase);
         }
 
